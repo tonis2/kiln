@@ -1,0 +1,133 @@
+# MCP Server, Assembly Lint & Engine Integration
+
+`kiln` exposes a four-tool Model Context Protocol (MCP) server built on `mcp.c3l`, paired with `collision.c3l` triangle-level assembly linting and `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` collider export.
+
+## Starting the MCP Server
+
+```bash
+# Stdio transport (for Claude, Cursor, Antigravity, etc.)
+kiln --mcp --root /path/to/workspace
+
+# Loopback HTTP transport on http://127.0.0.1:8080/mcp
+kiln --mcp-http 8080 --root /path/to/workspace
+```
+
+### `--root` Sandbox Rules
+
+When `--root DIR` is supplied:
+
+- All output writes (`export_path`, `path`, `preview_path`, `maps_dir`) and all non-`std/` `.kiln` `import` paths are resolved relative to `DIR` (or validated if absolute).
+- Any path containing `..` segments, NUL bytes, or resolving outside `DIR` is rejected with a sandbox error.
+- Built-in `import "std/..."` libraries remain accessible regardless of `--root`.
+
+## The 4 MCP Tools
+
+### 1. `eval`
+
+Execute a `.kiln` script or incremental statements transactionally against the persistent session scene. Errors roll back geometry, variables, macros, and shaders atomically. Returns a JSON report plus an attached studio preview PNG by default.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `code` / `source` | `string` | *(required)* | `.kiln` script or statements to execute |
+| `preview` | `boolean` | `true` | Render and attach studio preview PNG when visible parts exist |
+| `view` | `string` | `"quad"` | `quad`, `iso`, `front`, `back`, `right`, `left`, `top` |
+| `width`, `height` | `integer` | `512` | Preview dimensions clamped to `64..2048` |
+| `wireframe` | `boolean` | `false` | Overlay triangle wireframe edges on the preview |
+| `export_path` | `string` | `""` | Optional `.glb` destination to export immediately on success |
+| `merge` | `boolean` | `false` | Merge visible parts into one glTF mesh/node on export |
+| `collider` | `string` | `"none"` | `none`, `box`, `sphere`, `capsule`, `convex`, `coacd`, `mesh`, `auto` |
+| `bake_res` | `integer` | `0` | PBR bake resolution (`32..2048`; `0` = fast unbaked flat preview) |
+| `ao_samples` | `integer` | `32` | Hemisphere contact AO rays per texel (`0` disables AO) |
+| `channel` | `string` | `"shaded"` | `shaded`, `albedo`, `normal`, `roughness`, `metallic`, `ao`, `uv` |
+| `maps_dir` | `string` | `""` | Optional directory to write baked PNG maps |
+| `preset` | `string` | `""` | Optional global smart material preset override |
+
+### 2. `inspect`
+
+Inspect scene topology, bounds, UV coverage, texel density, materials, budget `summary`, and optional triangle-level assembly lint — **or** fetch progressive `.kiln` reference docs by passing `topic`.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `part` | `string` | `""` | Optional part name filter; omit for all visible parts |
+| `topic` | `string` | `""` | Return concise `.kiln` spec text instead of scene metrics |
+| `lint` | `boolean` | `false` | Include triangle-level `contacts` and structured `lint` issues |
+
+### 3. `export`
+
+Export all visible parts (or a single named `part`) to a binary `.glb` file, optionally baking PBR maps, emitting physics colliders, and saving a preview PNG.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `path` | `string` | *(required)* | Destination `.glb` path |
+| `part` | `string` | `""` | Optional single part name |
+| `merge` | `boolean` | `false` | Merge visible parts into one glTF mesh/node |
+| `collider` | `string` | `"none"` | `none`, `box`, `sphere`, `capsule`, `convex`, `coacd`, `mesh`, `auto` |
+| `preview_path` | `string` | `""` | Optional studio preview `.png` path |
+| `view` | `string` | `"quad"` | Preview camera preset |
+| `bake_res` | `integer` | `0` | Bake resolution (`32..2048`; `0` exports flat materials) |
+| `ao_samples` | `integer` | `32` | AO ray samples per texel (`0` disables AO) |
+| `channel` | `string` | `"shaded"` | Preview debug channel |
+| `maps_dir` | `string` | `""` | Optional directory for baked PNG maps |
+| `preset` | `string` | `""` | Optional global smart preset override |
+
+### 4. `tx`
+
+Manage session transaction history:
+
+| Parameter | Type | Description |
+|---|---|---|
+| `action` | `string` *(required)* | `"checkpoint"`, `"rollback"`, `"undo"`, or `"reset"` |
+| `tag` | `string` | Checkpoint name (required for `checkpoint` and `rollback`) |
+
+## Progressive `spec` Discovery
+
+Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (or CLI `kiln spec --topic <name>`) on demand. All 12 topics total only **19.9 KB** (`118–335` words per topic):
+
+`core` (default), `modeling`, `booleans` (alias `csg`), `sculpt` (aliases `sdf`, `decimate`), `selectors`, `curves`, `deform`, `materials`, `presets`, `uv`, `expressions`, `mcp`.
+
+## Assembly Lint (`collision.c3l`)
+
+Running `kiln inspect <file.kiln> --lint` or MCP `inspect(lint=true)` builds a world-space `collision::TriBVH` per visible part and checks:
+
+- **Top-level `summary`**: `{ "parts", "tris", "verts", "draw_calls", "materials" }`.
+- **Per-part metrics**: vertex/face/tri/edge counts, `watertight`, `consistent_winding`, `ok`, `genus`, `volume`, `surface_area`, `min`/`max`/`size`/`center`/`pivot`, `has_uvs`, `uv_coverage`, `texel_density`, `material_count`, `grounded`, and `supported`.
+- **Pairwise `contacts`** (exact triangle-triangle distance, transverse crossing, and 3-ray parity containment):
+  - `contact`: surface distance `<= 2 mm` without piercing beyond `1 mm`
+  - `intersecting`: penetration depth `> 1 mm` (reports `penetration` in meters)
+  - `near_gap`: separation in `(2 mm, 20 mm]` (reports `distance` in meters)
+- **Diagnostic `lint` codes**:
+  - Errors: `non_watertight`, `nan_verts`, `degenerate_faces`, `zero_volume`
+  - Warnings: `floating` (above ground with no support path to a grounded part), `disjoint` (disconnected below ground), `uv_overlap`, `intersecting`, `near_gap`
+
+## Physics Colliders & `three.c3` Integration
+
+Passing `--collider <MODE>` (CLI) or `collider: "<MODE>"` (MCP) emits standard glTF `KHR_physics_rigid_bodies` and `KHR_implicit_shapes` data alongside visual geometry:
+
+| Mode | Emitted glTF Physics Representation |
+|---|---|
+| `none` | No colliders emitted (default) |
+| `box` | Deduplicated `KHR_implicit_shapes` box sized to local bounds (offset via invisible child node if off-origin) |
+| `sphere` | Deduplicated bounding sphere implicit shape |
+| `capsule` | Deduplicated Y-axis bounding capsule implicit shape |
+| `convex` (alias `hull`) | Single convex hull written as a collision-only glTF mesh (`convexHull: true`, never drawn visually) |
+| `coacd` | Approximate convex decomposition (`collision::COACD_MEDIUM`) into multiple collision-only hull child nodes |
+| `mesh` | Exact triangle-mesh collider referencing the visual mesh (`convexHull: false`) |
+| `auto` | Inspects convexity per part: emits a single `convex` hull for convex parts and `coacd` hulls for concave parts |
+
+### Loading in `three.c3`
+
+Export with colliders:
+
+```bash
+kiln bake examples/golem.kiln --res 512 --collider auto --out golem.glb
+```
+
+Instantiate directly in `three.c3` with physics enabled (native Y-up, meters, zero axis swizzling):
+
+```js
+const golemAsset = three.load('golem.glb');
+const golem = golemAsset.instantiate({ physics: true });
+scene.add(golem);
+```
+
+`three.c3` automatically attaches all `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` shapes and collision-only convex hull proxies for physics simulation and raycasting while keeping visual draw calls separate.

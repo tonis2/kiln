@@ -1,0 +1,167 @@
+# kiln
+
+Pure-CPU, headless 3D game-asset modeler, procedural PBR texture baker, and MCP server written in [C3 0.8.6](https://c3-lang.org/).
+
+`kiln` compiles concise `.kiln` scripts into watertight, game-ready binary glTF 2.0 (`.glb`) assets in native right-handed **Y-up** (`1.0 = 1m`) with optional `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` colliders ready for `three.c3`, `rigsmith`, and Blender — with zero GPU and zero Python/Blender runtime dependencies.
+
+## Features
+
+- **Pipe-based `.kiln` DSL**: Clean, transactional scripting with variables, `material` definitions, parametric `def` macros, list comprehensions, `import` modules, named checkpoints, and atomic rollback on error.
+- **Double-precision manifold mesh kernel**: Watertight 2-manifold primitives, transforms, alignment/stacking (`on`, `ground`, `align`, `mirror`, `array`, `radial`), 2D/curve solid builders (`extrude2d`, `lathe`, `loft`, `sweep`, `bezier`, `spline`), `.glb`/`.gltf` import (`load`), topology modifiers (`bevel`, `extrude`, `inset`, `shell`, `solidify`, `bisect`, `subsurf`, `subdivide`), and deformers (`bend`, `twist`, `taper`, `bulge`, `lattice`, `curve`, `displace`).
+- **Exact-predicate manifold CSG booleans**: `add`, `cut`, `intersect`, batched `at=[...]` placement, and `simplify_coplanar` n-gon merging preserving per-face materials and outward CCW winding.
+- **SDF organic sculpting & QEM decimation**: Analytic SDF primitives, smooth booleans (`smin`, `ssub`, `smax`), bilateral mirroring, displacement, Marching Tetrahedra extraction (`sdf_mesh`), and Garland-Heckbert QEM `decimate` to exact triangle budgets.
+- **Auto-UV, MikkTSpace & procedural PBR baking**: Conformal LSCM `unwrap`, parametric `uv_project`, shared `atlas` packing, MikkTSpace `TANGENT` generation, 13 built-in smart PBR presets, a zero-allocation 3D object-space Tex-Pipe bytecode VM, and multi-threaded BVH contact AO, convex edge-wear, and concave cavity baking.
+- **Pure-CPU GGX studio previewer**: Multi-view (`quad`, `iso`, `front`, `back`, `right`, `left`, `top`) Cook-Torrance GGX software renderer with ACES tonemapping, wireframe overlay, and PBR debug channels (`shaded`, `albedo`, `normal`, `roughness`, `metallic`, `ao`, `uv`).
+- **Assembly lint & physics colliders (`collision.c3l`)**: Triangle-level contact/intersection/near-gap/floating diagnostics (`inspect --lint`) and `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` collider export (`none`, `box`, `sphere`, `capsule`, `convex`, `coacd`, `mesh`, `auto`).
+- **22-macro `std/` library**: Ready-to-import parametric hardware (`std/hardware.kiln`), architecture (`std/arch.kiln`), and organic SDF props (`std/organic.kiln`).
+- **4-tool MCP server**: Token-lean `eval`, `inspect`, `export`, and `tx` tools over stdio or loopback HTTP with `--root` sandboxing and progressive `spec` documentation.
+
+## Building & Testing
+
+Requires [c3c](https://c3-lang.org/) 0.8.6+ and git submodules (`gltf.c3l`, `image.c3l`, `collision.c3l`, `mcp.c3l`):
+
+```bash
+git clone --recursive <repo-url> kiln
+cd kiln
+
+# Debug/safe build (contracts checked)
+c3c build
+
+# Release build (optimized native binary in ./build/release/kiln)
+c3c build --safe=no -O3 -g0 --output-dir ./build/release --obj-out ./build/release/obj
+
+# Fast test suite (without tracking leak allocator)
+c3c test --test-noleak
+
+# Full test suite with leak detection
+c3c test
+```
+
+## Quick Start
+
+```bash
+# Build unbaked geometry to .glb
+kiln build examples/sword.kiln --out sword.glb
+
+# Bake 512px procedural PBR textures + 4-view GGX preview PNG
+kiln bake examples/flange.kiln --res 512 --out flange.glb --preview flange.png
+
+# Merge all parts into one shared 512px atlas & draw call
+kiln bake examples/crate.kiln --res 512 --merge --out crate.glb
+
+# Bake + emit KHR_physics_rigid_bodies colliders (auto convex/CoACD)
+kiln bake examples/golem.kiln --res 512 --collider auto --out golem.glb
+
+# Inspect topology, budgets, UV coverage, and triangle-level assembly lint
+kiln inspect examples/golem.kiln --lint
+
+# List all 13 built-in smart PBR presets or print progressive DSL docs
+kiln presets
+kiln spec --topic core
+
+# Start MCP server (stdio or local HTTP on 127.0.0.1:8080/mcp)
+kiln --mcp --root .
+kiln --mcp-http 8080 --root .
+```
+
+## Example `.kiln` Script
+
+```python
+import "std/organic.kiln"
+
+material painted = preset("painted_metal", color="#3a4c5e", wear=0.6, grime=0.3)
+  | panel_lines(scale=3.0, width=0.02, depth=0.18)
+  | layer(color="#c4ccd4", rough=0.24, metal=0.94, mask=edge_wear)
+
+material rune = pbr(color="#0b3a48", rough=0.14, metal=0.15)
+  | emissive(color="#2af2ff", strength=3.5)
+
+pedestal = box(1.2, 0.24, 1.2)
+  | bevel(top_rim, 0.03, segs=2)
+  | cut(cyl(0.18, 0.4))
+  | ground()
+  | mat(painted)
+
+monolith = sdf_round_box(0.55, 1.1, 0.45, r=0.08)
+  | smin(sdf_sphere(0.32), k=0.12, at=(0, 0.45, 0))
+  | sdf_displace(amp=0.03, freq=3.2, octaves=3, seed=7, ridged=true)
+  | sdf_mesh(res=48)
+  | decimate(target_tris=1200)
+  | on(pedestal)
+  | mat(painted)
+
+crystal = crystal_cluster(scale_s=0.45) | on(monolith) | mat(rune)
+```
+
+## Examples & Standard Library
+
+### Showcase Examples (`examples/`)
+
+| File | Description | Highlights |
+|---|---|---|
+| [`examples/crate.kiln`](examples/crate.kiln) | Sci-fi supply crate | Bevels, insets, `on()` stacking, Tex-Pipe panel lines, edge-wear chipping, emissive LED |
+| [`examples/sword.kiln`](examples/sword.kiln) | Medieval broadsword | `loft`, `bezier` + `sweep`, `lathe`, `bulge` deformer, brushed steel & ruby emissive |
+| [`examples/pillar.kiln`](examples/pillar.kiln) | Mossy brick pillar | Procedural `bricks`, directional `+Y` moss masks, concrete & weathered copper presets |
+| [`examples/flange.kiln`](examples/flange.kiln) | Mechanical mounting hub | Exact manifold CSG `add` + batched `cut(..., at=[...])`, per-face materials, `hex` micro-pattern |
+| [`examples/golem.kiln`](examples/golem.kiln) | Ancient mossy rune golem | Analytic SDF sculpting, bilateral `mirror(x)`, QEM `decimate`, `import "std/organic.kiln"`, multi-layer PBR |
+
+### Standard Library (`std/`) — 22 Parametric Macros
+
+| Module | Macros |
+|---|---|
+| [`std/hardware.kiln`](std/hardware.kiln) (8) | `hex_bolt`, `rivet`, `washer`, `hex_nut`, `bracket_l`, `handle_bar`, `crate_latch`, `wheel` |
+| [`std/arch.kiln`](std/arch.kiln) (7) | `plank`, `beam`, `column_pillar`, `arch_block`, `stair_flight`, `window_frame`, `battlement` |
+| [`std/organic.kiln`](std/organic.kiln) (7) | `rock_boulder`, `rock_crag`, `mushroom`, `tree_trunk`, `canopy_cluster`, `crystal_spire`, `crystal_cluster` |
+
+## MCP Server Configuration
+
+`kiln` exposes four tools (`eval`, `inspect`, `export`, `tx`) over stdio or loopback HTTP (`127.0.0.1:<port>/mcp`). Pass `--root <dir>` to confine file writes and non-`std/` imports to your workspace:
+
+```json
+{
+  "mcpServers": {
+    "kiln": {
+      "command": "/path/to/kiln",
+      "args": ["--mcp", "--root", "."]
+    }
+  }
+}
+```
+
+Or run the HTTP transport locally:
+
+```bash
+kiln --mcp-http 8080 --root .
+```
+
+## Measured Release Benchmarks
+
+Measured on AMD Ryzen 7 7800X3D with `c3c 0.8.6` release build (`--safe=no -O3 -g0`, **2.0 MB** native Linux x86_64 binary; reproducible via `./tools/bench.sh`):
+
+| Metric / Workload | Measured Time | Peak RSS | Notes |
+|---|---:|---:|---|
+| Release binary size | — | — | **2.0 MB** native Linux x86_64 executable |
+| Cold start (`kiln --version`) | **1.13 ms** | — | Avg of 10 runs |
+| Cold start (`kiln spec --topic core`) | **0.94 ms** | — | Avg of 10 runs |
+| Unbaked build: `pillar.kiln` | **3 ms** | 4.2 MB | 4 parts, 404 tris |
+| Unbaked build: `sword.kiln` | **4 ms** | 5.1 MB | 7 parts, 3,276 tris |
+| Unbaked build: `crate.kiln` | **6 ms** | 4.9 MB | 9 parts, 2,972 tris |
+| Unbaked build: `flange.kiln` | **17 ms** | 7.2 MB | 4 exact manifold CSG booleans |
+| Unbaked build: `golem.kiln` | **544 ms** | 19.3 MB | SDF `res=60` + QEM decimation to 3,500 tris |
+| 512px PBR bake + `.glb` + 4-view GGX preview: `flange.kiln` | **805 ms** | 34.9 MB | Single merged hub, 2 materials |
+| 512px PBR bake + `.glb` + 4-view GGX preview: `crate.kiln --merge` | **861 ms** | — | Shared 512px atlas across all 9 parts |
+| 512px PBR bake + `.glb` + 4-view GGX preview: `pillar.kiln` | **1.48 s** | 86.0 MB | 4 separate parts |
+| 512px PBR bake + `.glb` + 4-view GGX preview: `golem.kiln` | **2.40 s** | 102.5 MB | 4 separate 512px texture sets |
+| Progressive MCP `spec` budget | — | — | 12 topics, `118–335` words each (**19.9 KB** total) |
+
+**Engine compatibility verified**: Exported `crate.glb` (`box`), `flange.glb` (`coacd`), and `golem.glb` (`auto`) were loaded directly in `three.c3` with `instantiate({ physics: true })` — yielding `14/14` draw calls, `130/130` colliders, `130` `collisionOnly` proxies, accurate physics raycasts, and Vulkan PBR rendering.
+
+## Documentation
+
+Read only the guide you need:
+
+- [`.kiln` Language Reference](docs/language.md) — syntax, Y-up conventions, statements, pipes, comprehensions, expressions, selectors, and checkpoints.
+- [Modeling, Booleans & SDF Sculpting](docs/modeling.md) — primitives, `load()`, transforms, 2D/curve builders, topology ops, deformers, manifold CSG, SDF sculpting, and QEM `decimate`.
+- [Materials, Presets & PBR Baking](docs/materials-and-pbr.md) — unified PBR model, all 13 smart presets, Tex-Pipe stages, context variables, 3D noises, UV unwrapping/atlasing, and preview channels.
+- [MCP Server, Lint & Engine Integration](docs/mcp-and-engine.md) — 4-tool MCP API, `--root` sandbox, progressive `spec`, `collision.c3l` assembly lint, physics collider export, and `three.c3` usage.
+- [Standard Library Catalog (`std/`)](docs/std-library.md) — full signatures, defaults, and examples for all 22 macros in `hardware`, `arch`, and `organic`.

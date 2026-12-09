@@ -70,7 +70,7 @@ led = sphere(0.022, segs=16, rings=12)
 
 # Side carry handles & rubber feet
 handles = handle_grip()
-  | move(0.625, 0.34, 0.0)
+  | move(0.622, 0.34, 0.0)
   | mirror(x)
 
 feet = cyl(0.06, 0.04, axis=y)

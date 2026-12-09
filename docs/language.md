@@ -1,0 +1,152 @@
+# `.kiln` Language Reference
+
+`.kiln` is a concise, pipe-oriented 3D modeling and procedural PBR shading language designed for both humans and AI agents. Every evaluation runs transactionally: a syntax or runtime error rolls back scene geometry, variables, macros, and compiled shaders atomically.
+
+## Coordinate Conventions
+
+- **Coordinate system**: Right-handed **Y-up** (`+Y` up, `+Z` forward, `+X` right), matching glTF 2.0 and `three.c3` directly.
+- **Units**: `1.0` = `1 meter`.
+- **Angles**: Degrees everywhere (`rot`, `bevel`, `by_normal`, `bend`, `twist`, `lathe`, `smooth`). Use `rad(deg)` / `deg(rad)` for trigonometric functions (`sin`, `cos`, `tan` take radians).
+- **Precision**: All mesh modeling runs in double precision (`double`), preserving watertight outward CCW winding; baking, previewing, and `.glb` export convert to 32-bit floats.
+
+## Statements
+
+Statements terminate at a newline or `;`. Comments start with `#` and run to end of line.
+
+```python
+# Bind a variable or named visible scene part (leading '_' keeps a mesh temporary/hidden)
+width = 1.2
+_helper = box(width, 0.4, 0.8)
+body = _helper | bevel(all, 0.03, segs=2) | ground()
+
+# Define a PBR material (flat or procedural Tex-Pipe)
+material steel = preset("brushed_steel", wear=0.5)
+
+# Define a reusable parametric macro
+def post(r=0.06, h=1.0) = cyl(r, h, segs=16) | ground()
+
+# Import macros and materials from std/ or a relative .kiln file
+import "std/hardware.kiln"
+
+# Standalone scene commands
+del("tmp_part")
+checkpoint("v1")
+rollback("v1")
+undo()
+```
+
+### `import` Resolution
+
+- `import "std/<name>.kiln"` searches (in order): explicit `std_dir`, the `KILN_STD_DIR` environment variable, `./std`, and up to 4 parent directories from the current script or working directory. `..` segments are rejected.
+- Relative imports resolve from the current script directory (or CWD). When running with `--root DIR`, non-`std/` imports cannot contain `..` or escape the sandbox root.
+- Cyclic imports are detected and rejected cleanly.
+
+## Pipe Chains
+
+The pipe operator `|` passes the left-hand value as the implicit first argument to the right-hand operation. A leading `|` on the next line continues the chain across blank lines and comments. Newlines are ignored freely inside `(...)` and `[...]`.
+
+```python
+crate = box(1.2, 0.6, 0.8)
+  | bevel(all, 0.04, segs=2)
+  | inset(top, 0.06, depth=-0.025)
+  | ground()
+  | mat(steel)
+```
+
+## Literals, Tuples, Lists & Comprehensions
+
+| Kind | Syntax | Notes |
+|---|---|---|
+| Numbers | `42`, `0.08`, `.5`, `1e-3`, `2.5E+2` | IEEE-754 `double` |
+| Booleans | `true`, `false` | |
+| Strings | `"text"`, `'text'` | Escapes: `\"`, `\'`, `\\`, `\n`, `\t`, `\r` |
+| Tuples | `(a, b)`, `(a, b, c)`, `(a,)`, `()` | `(a)` is grouping; 1-tuple needs trailing comma |
+| Lists | `[a, b, c]`, `[]` | Concatenatable with `+`, indexable with `xs[i]` |
+| Comprehensions | `[expr for x in iter]`, `[expr for x in iter if cond]` | Iterate over lists or `range(...)` |
+
+```python
+latches = [latch() | move(x, 0.58, 0.41) for x in [-0.38, 0.38]] | merge()
+posts   = [post() | move(x, 0, 0) for x in range(-2, 3) if x != 0] | merge()
+bolts   = [(cos(rad(i * 60)) * 0.56, 0, sin(rad(i * 60)) * 0.56) for i in range(6)]
+```
+
+### Property Access
+
+- **Tuples**: `.x`/`.r`, `.y`/`.g`, `.z`/`.b`, `.w`/`.a`
+- **Meshes**: `.min`, `.max`, `.size`, `.center` (each returns a 3-tuple `(x, y, z)`)
+- **Materials**: `.metallic`, `.roughness`, `.alpha`, `.emissive_strength`, `.double_sided`
+
+```python
+ribs = [
+  box(0.07, 0.035, 0.78) | move(x, lid.max.y + 0.0175, 0)
+  for x in [-0.42, -0.14, 0.14, 0.42]
+] | merge()
+```
+
+## Expressions, Precedence & Keywords
+
+Operator precedence from lowest to highest:
+
+1. Ternary: `cond ? then_expr : else_expr` (right-associative)
+2. Pipe: `a | b` (left-associative)
+3. Logical OR: `||`, `or`
+4. Logical AND: `&&`, `and`
+5. Equality: `==`, `!=`
+6. Comparison: `<`, `<=`, `>`, `>=`
+7. Additive: `+`, `-`
+8. Multiplicative: `*`, `/`, `%`
+9. Unary: `-`, `!`, `not`
+10. Postfix: `f(a, k=v)`, `xs[i]`, `obj.field`
+
+**Keywords (11)**: `def`, `material`, `import`, `for`, `in`, `if`, `true`, `false`, `and`, `or`, `not`.
+
+### Built-in Math & Helpers
+
+| Function | Description |
+|---|---|
+| `abs(x)`, `sqrt(x)`, `pow(a, b)` | Magnitude, square root, exponentiation |
+| `sin(r)`, `cos(r)`, `tan(r)`, `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)` | Trigonometry (radians) |
+| `rad(d)`, `deg(r)` | Degree/radian conversion |
+| `floor(x)`, `ceil(x)`, `round(x)` | Rounding |
+| `min(a, b)`, `max(a, b)`, `clamp(x, lo, hi)` | Clamping and bounds |
+| `lerp(a, b, t)` / `mix(a, b, t)` | Linear interpolation |
+| `step(edge, x)`, `smoothstep(e0, e1, x)` | Threshold and Hermite interpolation |
+| `rand(...)` | Deterministic pseudo-random number |
+| `range(stop)` / `range(start, stop[, step])` | Integer sequence list for comprehensions |
+| `len(xs)` | Length of a list, tuple, or string |
+
+## Selectors
+
+Selectors accept bare identifiers, strings, or constructor calls in native Y-up coordinates.
+
+### Face Selectors (`extrude`, `inset`, `shell open=`, `mat`/`color faces=`)
+
+| Selector | Matches |
+|---|---|
+| `all` | Every face |
+| `top` / `bottom` | `+Y` / `-Y` facing (`dot(n, axis) > 0.7`) |
+| `front` / `back` | `+Z` / `-Z` facing |
+| `right` / `left` | `+X` / `-X` facing |
+| `sides` | Non-top, non-bottom faces (`|n.y| <= 0.7`) |
+| `by_normal((nx, ny, nz), angle=30)` | Faces within `angle` degrees of the given normal (also accepts `nx, ny, nz`) |
+| `by_box((minx, miny, minz), (maxx, maxy, maxz))` | Faces whose centroid lies inside the world-space AABB |
+| `by_mat(mat_or_name)` | Faces currently assigned the given material or material name |
+
+### Edge Selectors (`bevel`)
+
+| Selector | Matches |
+|---|---|
+| `all` | Every manifold edge |
+| `vertical` / `horizontal` | `|dy| / len > 0.7` or `< 0.3` |
+| `top_rim` / `bottom_rim` | Edges bordering `top` or `bottom` faces |
+| `outer_rim` | Boundary edges plus convex sharp edges (`>= 30°`) |
+| `sharp` / `"sharp:45"` / `sharp(deg=30)` | Interior edges with dihedral angle `>= deg` |
+| `boundary` | Open boundary edges (1 incident face) |
+
+## Checkpoints, Undo & Transactional Safety
+
+- Every `eval()` call saves an undo snapshot before executing and rolls back completely if any statement fails.
+- `checkpoint("tag")` snapshots the entire evaluator state (scene parts, variables, macros, materials, compiled Tex-Pipe shaders).
+- `rollback("tag")` restores a named checkpoint (pushing pre-rollback state onto the undo stack).
+- `undo()` reverts the last `eval` or `rollback`.
+- `del("part_name")` removes a part from the scene.
