@@ -9,8 +9,11 @@ module kiln::lang;
 
 import std::collections::list;
 import std::collections::map;
+import std::io::file;
+import std::io::path;
 import std::math;
 import std::math::vector;
+import std::os::env;
 import kiln::kmath;
 import kiln::mesh;
 import kiln::glb;
@@ -44,9 +47,16 @@ enum ValueKind : char
 	TUPLE,
 	LIST,
 	MESH,
+	SDF,
 	MATERIAL,
 	FACE_SELECTOR,
 	EDGE_SELECTOR,
+}
+
+struct SdfValue @local
+{
+	mesh::SdfGraph graph;
+	mesh::SdfNodeId root;
 }
 
 alias ValueList = List {Value};
@@ -74,6 +84,8 @@ struct Value
 		ValueList* elems;
 		<* Owned geometry when `kind == MESH`. *>
 		PolyMesh mesh;
+		<* Owned SDF graph and root handle when `kind == SDF`. *>
+		SdfValue* sdf;
 		<* Material factors when `kind == MATERIAL` (`mat.name` owned when non-null). *>
 		MaterialDef mat;
 		<* Face selector when `kind == FACE_SELECTOR`. *>
@@ -183,6 +195,14 @@ struct Evaluator
 	bool did_undo_in_eval;
 	<* Snapshots popped by `undo()` during `eval`, restored if a later statement fails. *>
 	List {EvalSnapshot} eval_popped_undos;
+	<* Owned directory of the currently executing script (empty means CWD). *>
+	String base_dir;
+	<* Owned directory containing `std/*.kiln` (empty enables auto-discovery). *>
+	String std_dir;
+	<* Owned optional MCP sandbox root restricting non-`std/` imports. *>
+	String sandbox_root;
+	<* Active canonical paths currently being imported (cycle guard). *>
+	List {String} import_stack;
 }
 
 struct EvalCtx @local
@@ -243,6 +263,55 @@ fn Value val_mesh(PolyMesh m, Allocator allocator, bool smooth_set = false, bool
 	};
 }
 
+fn Value val_sdf_new(Allocator allocator) @local
+{
+	SdfValue* sv = alloc::new(allocator, SdfValue);
+	sv.graph.init(allocator);
+	sv.root = mesh::NO_SDF_NODE;
+	return {
+		.kind = SDF,
+		.allocator = allocator,
+		.sdf = sv,
+	};
+}
+
+fn mesh::SdfNodeId merge_sdf_node_rec(
+	mesh::SdfGraph* dst,
+	mesh::SdfGraph* src,
+	mesh::SdfNodeId id,
+	mesh::SdfNodeId[] remap
+) @local
+{
+	if (id == mesh::NO_SDF_NODE || !src.valid_node(id)) return mesh::NO_SDF_NODE;
+	if (remap[(sz)id] != mesh::NO_SDF_NODE) return remap[(sz)id];
+
+	mesh::SdfNode node = src.nodes[(sz)id];
+	mesh::SdfNode copy = node;
+	if (node.a != mesh::NO_SDF_NODE)
+	{
+		copy.a = merge_sdf_node_rec(dst, src, node.a, remap);
+	}
+	if (node.b != mesh::NO_SDF_NODE)
+	{
+		copy.b = merge_sdf_node_rec(dst, src, node.b, remap);
+	}
+	mesh::SdfNodeId new_id = (mesh::SdfNodeId)dst.nodes.len();
+	dst.nodes.push(copy);
+	remap[(sz)id] = new_id;
+	return new_id;
+}
+
+fn mesh::SdfNodeId merge_sdf_into(
+	mesh::SdfGraph* dst,
+	mesh::SdfGraph* src,
+	mesh::SdfNodeId src_root
+) @local => @pool()
+{
+	mesh::SdfNodeId[] remap = alloc::new_array(tmem, mesh::SdfNodeId, src.nodes.len());
+	foreach (&slot : remap) *slot = mesh::NO_SDF_NODE;
+	return merge_sdf_node_rec(dst, src, src_root, remap);
+}
+
 fn Value val_mat(MaterialDef def, Allocator allocator) @local
 {
 	MaterialDef copy = def;
@@ -294,6 +363,12 @@ fn void Value.free(&self)
 			}
 		case MESH:
 			self.mesh.free();
+		case SDF:
+			if (self.sdf != null)
+			{
+				self.sdf.graph.free();
+				alloc::free(self.allocator, self.sdf);
+			}
 		case MATERIAL:
 			free_owned_str(&self.mat.name, self.allocator);
 	}
@@ -327,6 +402,15 @@ fn Value Value.clone(&self, Allocator allocator)
 			return out;
 		case MESH:
 			return val_mesh(self.mesh.clone(allocator), allocator, self.smooth_set, self.pivot_set);
+		case SDF:
+			SdfValue* copy = alloc::new(allocator, SdfValue);
+			copy.graph = self.sdf.graph.clone(allocator);
+			copy.root = self.sdf.root;
+			return {
+				.kind = SDF,
+				.allocator = allocator,
+				.sdf = copy,
+			};
 		case MATERIAL:
 			return val_mat(self.mat, allocator);
 		case FACE_SELECTOR:
@@ -347,6 +431,7 @@ fn bool value_is_truthy(Value* v) @local
 		case TUPLE:
 		case LIST:          return v.elems != null && v.elems.len() > 0;
 		case MESH:          return true;
+		case SDF:           return true;
 		case MATERIAL:      return true;
 		case FACE_SELECTOR: return true;
 		case EDGE_SELECTOR: return true;
@@ -434,6 +519,29 @@ fn bool value_equals(Value* a, Value* b) @local
 			foreach (i, fi : a.mesh.face_verts)
 			{
 				if (fi != b.mesh.face_verts[i]) return false;
+			}
+			return true;
+		case SDF:
+			if (a.sdf == null || b.sdf == null) return a.sdf == b.sdf;
+			if (a.sdf.root != b.sdf.root || a.sdf.graph.nodes.len() != b.sdf.graph.nodes.len()) return false;
+			foreach (i, na : a.sdf.graph.nodes)
+			{
+				mesh::SdfNode nb = b.sdf.graph.nodes[i];
+				if (na.kind != nb.kind || na.a != nb.a || na.b != nb.b
+					|| na.v0 != nb.v0 || na.v1 != nb.v1
+					|| na.p0 != nb.p0 || na.p1 != nb.p1 || na.p2 != nb.p2
+					|| na.octaves != nb.octaves || na.seed != nb.seed
+					|| na.ridged != nb.ridged || na.axis != nb.axis)
+				{
+					return false;
+				}
+				if (na.kind == TRANSFORM)
+				{
+					for (sz m = 0; m < 16; m++)
+					{
+						if (na.fwd_matrix.m[m] != nb.fwd_matrix.m[m]) return false;
+					}
+				}
 			}
 			return true;
 		case MATERIAL:
@@ -696,6 +804,7 @@ fn void Evaluator.init(&self, Allocator allocator)
 	self.scopes.init(allocator);
 	self.err_buf.init(allocator);
 	self.eval_popped_undos.init(allocator);
+	self.import_stack.init(allocator);
 }
 
 <*
@@ -729,19 +838,72 @@ fn void Evaluator.free(&self)
 	foreach (&snap : self.eval_popped_undos) snap.free();
 	self.eval_popped_undos.free();
 
+	free_owned_str(&self.base_dir, self.allocator);
+	free_owned_str(&self.std_dir, self.allocator);
+	free_owned_str(&self.sandbox_root, self.allocator);
+	foreach (&p : self.import_stack) free_owned_str(p, self.allocator);
+	self.import_stack.free();
+
 	self.err_buf.free();
 }
 
 <*
+ Set the base directory used to resolve relative `import` statements.
+
+ @param [&inout] self : "Evaluator to configure"
+ @param [in] dir : "Directory path (copied; empty resets to CWD)"
+*>
+fn void Evaluator.set_base_dir(&self, String dir)
+{
+	free_owned_str(&self.base_dir, self.allocator);
+	self.base_dir = dup_owned_str(dir, self.allocator);
+}
+
+<*
+ Set the directory containing `std/*.kiln` modules for `import "std/..."`.
+
+ @param [&inout] self : "Evaluator to configure"
+ @param [in] dir : "Standard library directory path (copied; empty enables auto-discovery)"
+*>
+fn void Evaluator.set_std_dir(&self, String dir)
+{
+	free_owned_str(&self.std_dir, self.allocator);
+	self.std_dir = dup_owned_str(dir, self.allocator);
+}
+
+<*
+ Restrict non-`std/` `import` statements to paths within `root`.
+
+ @param [&inout] self : "Evaluator to configure"
+ @param [in] root : "Allowed sandbox root directory (copied; empty disables sandboxing)"
+*>
+fn void Evaluator.set_sandbox_root(&self, String root)
+{
+	free_owned_str(&self.sandbox_root, self.allocator);
+	self.sandbox_root = dup_owned_str(root, self.allocator);
+}
+
+<*
  Reset `self` back to a fresh empty scene with no variables, macros, history, or checkpoints.
+
+ Preserves configured `base_dir`, `std_dir`, and `sandbox_root`.
 
  @param [&inout] self : "Evaluator to reset"
 *>
 fn void Evaluator.reset(&self)
 {
 	Allocator alloc = self.allocator;
+	String saved_base = self.base_dir;
+	String saved_std = self.std_dir;
+	String saved_sandbox = self.sandbox_root;
+	self.base_dir = {};
+	self.std_dir = {};
+	self.sandbox_root = {};
 	self.free();
 	self.init(alloc);
+	self.base_dir = saved_base;
+	self.std_dir = saved_std;
+	self.sandbox_root = saved_sandbox;
 }
 
 <*
@@ -868,7 +1030,8 @@ fn EvalResult Evaluator.eval(&self, String code)
 			ev_push_undo_snapshot(self, restored);
 		}
 
-		if (!ev_program_referenced_by_checkpoints(self, prog_idx))
+		while (self.retained_programs.len() > prog_idx
+			&& !ev_program_referenced_by_checkpoints(self, self.retained_programs.len() - 1))
 		{
 			Program dropped = self.retained_programs.pop()!!;
 			dropped.free();
@@ -885,7 +1048,7 @@ fn EvalResult Evaluator.eval(&self, String code)
 	foreach (&s : self.eval_popped_undos) s.free();
 	self.eval_popped_undos.clear();
 
-	if (!has_def)
+	if (!has_def && self.retained_programs.len() == prog_idx + 1)
 	{
 		Program done = self.retained_programs.pop()!!;
 		done.free();
@@ -1008,6 +1171,10 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 
 		case MATERIAL:
 			self.eval_material_stmt(prog, stmt)!;
+			return;
+
+		case IMPORT:
+			self.eval_import_stmt(stmt)!;
 			return;
 
 		case ASSIGN:
@@ -1888,6 +2055,31 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "plane":
 			return self.eval_prim_builtin(prog, e, args, piped);
 
+		case "sdf_sphere":
+		case "sdf_box":
+		case "sdf_round_box":
+		case "sdf_capsule":
+		case "sdf_torus":
+		case "sdf_ellipsoid":
+		case "sdf_cone":
+		case "sdf_cyl":
+		case "sdf_plane":
+			return self.eval_sdf_prim_builtin(prog, e, args, piped);
+
+		case "smin":
+		case "sdf_union":
+		case "ssub":
+		case "sdf_sub":
+		case "smax":
+		case "sdf_intersect":
+		case "sdf_shell":
+		case "sdf_round":
+		case "sdf_displace":
+		case "sdf_mesh":
+		case "to_mesh":
+		case "sculpt":
+			return self.eval_sdf_op_builtin(prog, e, args, piped);
+
 		case "by_normal":
 		case "by_box":
 		case "by_mat":
@@ -1947,6 +2139,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "common":
 		case "simplify_coplanar":
 		case "merge_coplanar":
+		case "decimate":
 			return self.eval_mesh_op_builtin(prog, e, args, piped);
 
 		default:
@@ -3814,6 +4007,59 @@ fn Value? EvalCtx.extract_mesh_target(&self, Program* prog, Expr e, CallArg[] ar
 	return target;
 }
 
+fn bool is_sdf_overloaded_op(String name) @local
+{
+	switch (name)
+	{
+		case "move":
+		case "rot":
+		case "scale":
+		case "mirror":
+		case "shell":
+		case "displace":
+		case "add":
+		case "union":
+		case "cut":
+		case "subtract":
+		case "diff":
+		case "intersect":
+		case "common":
+			return true;
+		default:
+			return false;
+	}
+}
+
+fn Value? EvalCtx.extract_mesh_or_sdf_target(&self, Program* prog, Expr e, CallArg[] args, Value* piped, CallArg[]* rest_out)
+{
+	if (piped != null)
+	{
+		if (piped.kind != MESH && piped.kind != SDF)
+		{
+			self.set_errorf(e.line, e.col, "'%s' requires a mesh or SDF target", e.call.callee);
+			return EVAL_ERROR~;
+		}
+		*rest_out = args;
+		Value moved = *piped;
+		*piped = {};
+		return moved;
+	}
+	if (args.len == 0 || args[0].name.len > 0)
+	{
+		self.set_errorf(e.line, e.col, "'%s' requires a mesh or SDF as piped input or first argument", e.call.callee);
+		return EVAL_ERROR~;
+	}
+	Value target = self.eval_expr(prog, args[0].value)!;
+	if (target.kind != MESH && target.kind != SDF)
+	{
+		target.free();
+		self.set_errorf(args[0].line, args[0].col, "'%s' first argument must be a mesh or SDF", e.call.callee);
+		return EVAL_ERROR~;
+	}
+	*rest_out = args[1..];
+	return target;
+}
+
 fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
 {
 	String name = e.call.callee;
@@ -3824,8 +4070,15 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 	if (name == "flat") return self.eval_op_flat(prog, e, args, piped);
 
 	CallArg[] rest;
-	Value target = self.extract_mesh_target(prog, e, args, piped, &rest)!;
+	Value target = is_sdf_overloaded_op(name)
+		? self.extract_mesh_or_sdf_target(prog, e, args, piped, &rest)!
+		: self.extract_mesh_target(prog, e, args, piped, &rest)!;
 	defer target.free();
+
+	if (target.kind == SDF)
+	{
+		return self.eval_sdf_overloaded_op(prog, e, &target, rest);
+	}
 
 	switch (name)
 	{
@@ -3965,6 +4218,9 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "simplify_coplanar":
 		case "merge_coplanar":
 			return self.eval_op_simplify_coplanar(prog, e, &target, rest);
+
+		case "decimate":
+			return self.eval_op_decimate(prog, e, &target, rest);
 
 		default:
 			return EVAL_ERROR~;
@@ -7765,4 +8021,1668 @@ fn Value? EvalCtx.eval_op_simplify_coplanar(&self, Program* prog, Expr e, Value*
 	}
 	PolyMesh out = mesh::op_merge_coplanar(&target.mesh, tol, self.ev.allocator);
 	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+
+// --- File Import Statements ---
+
+fn bool eval_has_parent_segment(String raw) @local
+{
+	sz seg_start = 0;
+	for (sz i = 0; i <= raw.len; i++)
+	{
+		if (i < raw.len && raw[i] != '/' && raw[i] != '\\') continue;
+		if (i - seg_start == 2 && raw[seg_start] == '.' && raw[seg_start + 1] == '.')
+		{
+			return true;
+		}
+		seg_start = i + 1;
+	}
+	return false;
+}
+
+fn bool eval_path_is_within(String target, String root) @local
+{
+	String r = root;
+	while (r.len > 1 && (r[^1] == '/' || r[^1] == '\\')) r = r[:r.len - 1];
+	if (r.len == 1 && (r[0] == '/' || r[0] == '\\'))
+	{
+		return target.len > 1 && (target[0] == '/' || target[0] == '\\');
+	}
+	if (target.len <= r.len || !target.starts_with(r)) return false;
+	char sep = target[r.len];
+	return sep == '/' || sep == '\\';
+}
+
+fn bool try_join_existing_file(String base, String tail, DString* out) @local => @pool()
+{
+	if (base.len == 0) return false;
+	Path? p = path::tnew(base);
+	if (catch p) return false;
+	Path? full = p.tappend(tail);
+	if (catch full) return false;
+	if (!file::exists((String)full)) return false;
+	out.clear();
+	if (try abs = ((String)full).to_absolute_path(tmem))
+	{
+		out.append_string((String)abs);
+	}
+	else
+	{
+		out.append_string((String)full);
+	}
+	return true;
+}
+
+fn bool try_walk_up_std(String start_dir, String tail, DString* out) @local => @pool()
+{
+	if (start_dir.len == 0) return false;
+	Path? cur = start_dir.to_absolute_path(tmem);
+	if (catch cur) return false;
+	for (int step = 0; step <= 4; step++)
+	{
+		if (try std_p = cur.tappend("std"))
+		{
+			if (try_join_existing_file((String)std_p, tail, out)) return true;
+		}
+		Path? parent = cur.parent();
+		if (catch parent) break;
+		if ((String)parent == (String)cur) break;
+		cur = parent;
+	}
+	return false;
+}
+
+fn String? EvalCtx.resolve_import_path(&self, String raw_path, sz line, sz col)
+{
+	if (raw_path.len == 0)
+	{
+		self.set_error(line, col, "import path cannot be empty");
+		return EVAL_ERROR~;
+	}
+	foreach (ch : raw_path)
+	{
+		if (ch == '\0')
+		{
+			self.set_error(line, col, "import path cannot contain NUL bytes");
+			return EVAL_ERROR~;
+		}
+	}
+
+	DString resolved;
+	resolved.init(mem, 256);
+	defer resolved.free();
+
+	if (raw_path.starts_with("std/"))
+	{
+		if (eval_has_parent_segment(raw_path))
+		{
+			self.set_errorf(line, col, "Cannot import '%s': '..' segments are not allowed in std/ imports", raw_path);
+			return EVAL_ERROR~;
+		}
+		String tail = raw_path[4..];
+		if (tail.len == 0 || tail[0] == '/' || tail[0] == '\\')
+		{
+			self.set_errorf(line, col, "Invalid std/ import path '%s'", raw_path);
+			return EVAL_ERROR~;
+		}
+
+		bool found = false;
+		if (self.ev.std_dir.len > 0)
+		{
+			found = try_join_existing_file(self.ev.std_dir, tail, &resolved);
+		}
+		if (!found)
+		{
+			@pool()
+			{
+				if (try env_dir = env::tget_var("KILN_STD_DIR"))
+				{
+					if (env_dir.len > 0) found = try_join_existing_file(env_dir, tail, &resolved);
+				}
+			};
+		}
+		if (!found)
+		{
+			found = try_join_existing_file("std", tail, &resolved);
+		}
+		if (!found && self.ev.base_dir.len > 0)
+		{
+			found = try_walk_up_std(self.ev.base_dir, tail, &resolved);
+		}
+		if (!found)
+		{
+			@pool()
+			{
+				if (try cwd = path::tcwd())
+				{
+					found = try_walk_up_std((String)cwd, tail, &resolved);
+				}
+			};
+		}
+		if (!found)
+		{
+			self.set_errorf(line, col, "Cannot import '%s': file not found", raw_path);
+			return EVAL_ERROR~;
+		}
+		return resolved.copy_str(self.ev.allocator);
+	}
+
+	if (self.ev.sandbox_root.len > 0)
+	{
+		if (eval_has_parent_segment(raw_path))
+		{
+			self.set_errorf(line, col, "Cannot import '%s': '..' segments are not allowed under sandbox root", raw_path);
+			return EVAL_ERROR~;
+		}
+		@pool()
+		{
+			Path? root_abs = self.ev.sandbox_root.to_absolute_path(tmem);
+			if (catch root_abs)
+			{
+				self.set_errorf(line, col, "Invalid sandbox root '%s'", self.ev.sandbox_root);
+				return EVAL_ERROR~;
+			}
+			Path? raw_norm = path::tnew(raw_path);
+			if (catch raw_norm)
+			{
+				self.set_errorf(line, col, "Invalid import path '%s'", raw_path);
+				return EVAL_ERROR~;
+			}
+
+			bool is_abs = raw_norm.is_absolute() ?? false;
+			Path target;
+			if (is_abs)
+			{
+				target = raw_norm;
+			}
+			else
+			{
+				Path base_p = root_abs;
+				if (self.ev.base_dir.len > 0)
+				{
+					if (try b_abs = self.ev.base_dir.to_absolute_path(tmem))
+					{
+						if ((String)b_abs == (String)root_abs || eval_path_is_within((String)b_abs, (String)root_abs))
+						{
+							base_p = b_abs;
+						}
+					}
+				}
+				Path? joined = base_p.tappend((String)raw_norm);
+				if (catch joined)
+				{
+					self.set_errorf(line, col, "Cannot import '%s': invalid path", raw_path);
+					return EVAL_ERROR~;
+				}
+				target = joined;
+			}
+
+			String target_str = (String)target;
+			if (!eval_path_is_within(target_str, (String)root_abs))
+			{
+				self.set_errorf(line, col, "Cannot import '%s': path escapes sandbox root", raw_path);
+				return EVAL_ERROR~;
+			}
+			resolved.append_string(target_str);
+		};
+		return resolved.copy_str(self.ev.allocator);
+	}
+
+	// Unsandboxed user import: resolve relative to `base_dir` first, falling back to CWD.
+	@pool()
+	{
+		Path? raw_norm = path::tnew(raw_path);
+		bool is_abs = @ok(raw_norm) ? (raw_norm.is_absolute() ?? false) : false;
+		if (!is_abs && self.ev.base_dir.len > 0)
+		{
+			if (try_join_existing_file(self.ev.base_dir, raw_path, &resolved))
+			{
+				return resolved.copy_str(self.ev.allocator);
+			}
+		}
+		if (file::exists(raw_path))
+		{
+			if (try abs = raw_path.to_absolute_path(tmem))
+			{
+				resolved.append_string((String)abs);
+			}
+			else
+			{
+				resolved.append_string(raw_path);
+			}
+			return resolved.copy_str(self.ev.allocator);
+		}
+	};
+
+	self.set_errorf(line, col, "Cannot import '%s': file not found", raw_path);
+	return EVAL_ERROR~;
+}
+
+fn void? EvalCtx.eval_import_stmt(&self, Stmt stmt)
+{
+	// Copy raw path before pushing any programs to `retained_programs` (which could reallocate it).
+	String raw_path = dup_owned_str(stmt.import_stmt.path, self.ev.allocator);
+	defer free_owned_str(&raw_path, self.ev.allocator);
+
+	String resolved = self.resolve_import_path(raw_path, stmt.line, stmt.col)!;
+	defer free_owned_str(&resolved, self.ev.allocator);
+
+	foreach (active : self.ev.import_stack)
+	{
+		if (active == resolved)
+		{
+			self.set_errorf(stmt.line, stmt.col, "Circular import detected: '%s'", raw_path);
+			return EVAL_ERROR~;
+		}
+	}
+
+	char[]? bytes = file::load(mem, resolved);
+	if (catch bytes)
+	{
+		self.set_errorf(stmt.line, stmt.col, "Cannot import '%s': file not found", raw_path);
+		return EVAL_ERROR~;
+	}
+	defer alloc::free(mem, bytes);
+
+	DString imp_err;
+	imp_err.init(mem);
+	defer imp_err.free();
+
+	Program? imp_parsed = parse_program((String)bytes, self.ev.allocator, &imp_err);
+	if (catch imp_parsed)
+	{
+		self.set_errorf(
+			stmt.line,
+			stmt.col,
+			"Import '%s' failed: %s",
+			raw_path,
+			imp_err.len() > 0 ? imp_err.str_view() : "parse error"
+		);
+		return EVAL_ERROR~;
+	}
+
+	Program imp_prog = imp_parsed;
+	bool imp_has_def = false;
+	foreach (sub_sid : imp_prog.top_stmts)
+	{
+		if (imp_prog.stmt(sub_sid).kind == DEF)
+		{
+			imp_has_def = true;
+			break;
+		}
+	}
+
+	sz imp_prog_idx = self.ev.retained_programs.len();
+	self.ev.retained_programs.push(imp_prog);
+
+	self.ev.import_stack.push(dup_owned_str(resolved, self.ev.allocator));
+	defer
+	{
+		String popped = self.ev.import_stack.pop()!!;
+		free_owned_str(&popped, self.ev.allocator);
+	}
+
+	String prev_base = self.ev.base_dir;
+	String next_base = {};
+	if (try dir = resolved.path_dirname(self.ev.allocator))
+	{
+		next_base = dir;
+	}
+	self.ev.base_dir = next_base;
+	defer
+	{
+		free_owned_str(&self.ev.base_dir, self.ev.allocator);
+		self.ev.base_dir = prev_base;
+	}
+
+	sz imp_count = self.ev.retained_programs[imp_prog_idx].top_stmts.len();
+	for (sz i = 0; i < imp_count; i++)
+	{
+		StmtId sub_sid = self.ev.retained_programs[imp_prog_idx].top_stmts[i];
+		self.eval_stmt(imp_prog_idx, sub_sid)!;
+	}
+
+	if (!imp_has_def && self.ev.retained_programs.len() == imp_prog_idx + 1)
+	{
+		Program done = self.ev.retained_programs.pop()!!;
+		done.free();
+	}
+}
+
+// --- QEM Mesh Decimation ---
+
+fn Value? EvalCtx.eval_op_decimate(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	mesh::DecimateOptions opts = mesh::default_decimate_options();
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+
+		if (arg.name.len == 0)
+		{
+			if (pos == 0)
+			{
+				double val = self.expect_num(&v, arg.line, arg.col, "decimate ratio or target_tris")!;
+				if (val > 1.0)
+				{
+					if (math::floor(val) != val || val > 9007199254740992.0)
+					{
+						self.set_error(arg.line, arg.col, "decimate() ratio must be in (0, 1] or an integer target_tris > 1");
+						return EVAL_ERROR~;
+					}
+					opts.target_tris = (sz)val;
+				}
+				else
+				{
+					opts.ratio = val;
+					opts.target_tris = 0;
+				}
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "decimate() accepts at most 1 positional argument (ratio or target_tris); pass additional options as keywords");
+				return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "ratio":
+					opts.ratio = self.expect_num(&v, arg.line, arg.col, "decimate ratio")!;
+				case "target_tris": case "tris": case "target":
+					long n = self.expect_long(&v, arg.line, arg.col, "decimate target_tris")!;
+					if (n < 0)
+					{
+						self.set_error(arg.line, arg.col, "decimate() target_tris must be >= 0");
+						return EVAL_ERROR~;
+					}
+					opts.target_tris = (sz)n;
+				case "max_error": case "error":
+					opts.max_error = self.expect_num(&v, arg.line, arg.col, "decimate max_error")!;
+				case "preserve_boundary": case "boundary":
+					opts.preserve_boundary = self.expect_bool(&v, arg.line, arg.col, "decimate preserve_boundary")!;
+				case "preserve_uv": case "uv":
+					opts.preserve_uv = self.expect_bool(&v, arg.line, arg.col, "decimate preserve_uv")!;
+				case "preserve_materials": case "materials":
+					opts.preserve_materials = self.expect_bool(&v, arg.line, arg.col, "decimate preserve_materials")!;
+				case "angle": case "sharp_angle": case "sharp_angle_deg":
+					opts.sharp_angle_deg = self.expect_num(&v, arg.line, arg.col, "decimate angle")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'decimate'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? out = mesh::op_decimate(&target.mesh, opts, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "decimate() requires ratio in (0, 1] or target_tris > 0, max_error >= 0, and angle in [0, 180]");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+// --- SDF Primitives, Combinators, Modifiers, and Mesh Extraction ---
+
+fn Value? EvalCtx.eval_sdf_prim_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	String name = e.call.callee;
+	if (piped != null)
+	{
+		self.set_errorf(e.line, e.col, "SDF primitive '%s' cannot receive a piped target", name);
+		return EVAL_ERROR~;
+	}
+
+	switch (name)
+	{
+		case "sdf_sphere":    return self.eval_sdf_sphere(prog, e, args);
+		case "sdf_box":       return self.eval_sdf_box(prog, e, args);
+		case "sdf_round_box": return self.eval_sdf_round_box(prog, e, args);
+		case "sdf_capsule":   return self.eval_sdf_capsule(prog, e, args);
+		case "sdf_torus":     return self.eval_sdf_torus(prog, e, args);
+		case "sdf_ellipsoid": return self.eval_sdf_ellipsoid(prog, e, args);
+		case "sdf_cone":      return self.eval_sdf_cone(prog, e, args);
+		case "sdf_cyl":       return self.eval_sdf_cyl(prog, e, args);
+		case "sdf_plane":     return self.eval_sdf_plane(prog, e, args);
+		default:              return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_sdf_sphere(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double r = 0.5;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos != 0)
+			{
+				self.set_error(arg.line, arg.col, "sdf_sphere() accepts at most 1 positional argument (r=0.5)");
+				return EVAL_ERROR~;
+			}
+			r = self.expect_num(&v, arg.line, arg.col, "sdf_sphere radius")!;
+			pos++;
+		}
+		else if (arg.name == "r" || arg.name == "radius")
+		{
+			r = self.expect_num(&v, arg.line, arg.col, "sdf_sphere radius")!;
+		}
+		else
+		{
+			self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_sphere'", arg.name);
+			return EVAL_ERROR~;
+		}
+	}
+
+	if (r <= 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_sphere() radius must be > 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_sdf_new(self.ev.allocator);
+	out.sdf.root = out.sdf.graph.add_sphere(r);
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_box(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double w = 0.0;
+	double h = 0.0;
+	double d = 0.0;
+	bool has_w = false;
+	bool has_h = false;
+	bool has_d = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 0 && (v.kind == TUPLE || v.kind == LIST))
+			{
+				Vec3d dims = self.expect_vec3(&v, arg.line, arg.col, "sdf_box size")!;
+				w = dims.x;
+				h = dims.y;
+				d = dims.z;
+				has_w = true;
+				has_h = true;
+				has_d = true;
+			}
+			else
+			{
+				double num = self.expect_num(&v, arg.line, arg.col, "sdf_box dimension")!;
+				switch (pos)
+				{
+					case 0: w = num; has_w = true;
+					case 1: h = num; has_h = true;
+					case 2: d = num; has_d = true;
+					default:
+						self.set_error(arg.line, arg.col, "sdf_box() accepts (s) or (w, h, d)");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "w": case "width":  w = self.expect_num(&v, arg.line, arg.col, "sdf_box w")!; has_w = true;
+				case "h": case "height": h = self.expect_num(&v, arg.line, arg.col, "sdf_box h")!; has_h = true;
+				case "d": case "depth":  d = self.expect_num(&v, arg.line, arg.col, "sdf_box d")!; has_d = true;
+				case "s": case "size":
+					if (v.kind == TUPLE || v.kind == LIST)
+					{
+						Vec3d dims = self.expect_vec3(&v, arg.line, arg.col, "sdf_box size")!;
+						w = dims.x;
+						h = dims.y;
+						d = dims.z;
+					}
+					else
+					{
+						double s = self.expect_num(&v, arg.line, arg.col, "sdf_box size")!;
+						w = s;
+						h = s;
+						d = s;
+					}
+					has_w = true;
+					has_h = true;
+					has_d = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_box'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (pos == 1 && !has_h && !has_d)
+	{
+		h = w;
+		d = w;
+		has_h = true;
+		has_d = true;
+	}
+	if (!has_w || !has_h || !has_d)
+	{
+		self.set_error(e.line, e.col, "sdf_box() requires (s) or (w, h, d)");
+		return EVAL_ERROR~;
+	}
+	if (w <= 0.0 || h <= 0.0 || d <= 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_box() dimensions must be > 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_sdf_new(self.ev.allocator);
+	out.sdf.root = out.sdf.graph.add_box({ w * 0.5, h * 0.5, d * 0.5 });
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_round_box(&self, Program* prog, Expr e, CallArg[] args)
+{
+	sz n_pos = count_positional_args(args);
+	bool kw_has_d = false;
+	foreach (a : args)
+	{
+		if (a.name == "d" || a.name == "depth") kw_has_d = true;
+	}
+
+	double w = 0.0;
+	double h = 0.0;
+	double d = 0.0;
+	double r = 0.05;
+	bool has_w = false;
+	bool has_h = false;
+	bool has_d = false;
+	bool has_r = false;
+	bool first_was_tuple = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 0 && (v.kind == TUPLE || v.kind == LIST))
+			{
+				Vec3d dims = self.expect_vec3(&v, arg.line, arg.col, "sdf_round_box size")!;
+				w = dims.x;
+				h = dims.y;
+				d = dims.z;
+				has_w = true;
+				has_h = true;
+				has_d = true;
+				first_was_tuple = true;
+			}
+			else if (first_was_tuple)
+			{
+				if (pos == 1)
+				{
+					r = self.expect_num(&v, arg.line, arg.col, "sdf_round_box radius")!;
+					has_r = true;
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "sdf_round_box() accepts ((w, h, d), r=0.05)");
+					return EVAL_ERROR~;
+				}
+			}
+			else if (n_pos == 2 && !kw_has_d)
+			{
+				double num = self.expect_num(&v, arg.line, arg.col, "sdf_round_box argument")!;
+				if (pos == 0)
+				{
+					w = num;
+					h = num;
+					d = num;
+					has_w = true;
+					has_h = true;
+					has_d = true;
+				}
+				else
+				{
+					r = num;
+					has_r = true;
+				}
+			}
+			else
+			{
+				double num = self.expect_num(&v, arg.line, arg.col, "sdf_round_box argument")!;
+				switch (pos)
+				{
+					case 0: w = num; has_w = true;
+					case 1: h = num; has_h = true;
+					case 2: d = num; has_d = true;
+					case 3: r = num; has_r = true;
+					default:
+						self.set_error(arg.line, arg.col, "sdf_round_box() accepts (s, r=0.05) or (w, h, d, r=0.05)");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "w": case "width":  w = self.expect_num(&v, arg.line, arg.col, "sdf_round_box w")!; has_w = true;
+				case "h": case "height": h = self.expect_num(&v, arg.line, arg.col, "sdf_round_box h")!; has_h = true;
+				case "d": case "depth":  d = self.expect_num(&v, arg.line, arg.col, "sdf_round_box d")!; has_d = true;
+				case "s": case "size":
+					if (v.kind == TUPLE || v.kind == LIST)
+					{
+						Vec3d dims = self.expect_vec3(&v, arg.line, arg.col, "sdf_round_box size")!;
+						w = dims.x;
+						h = dims.y;
+						d = dims.z;
+					}
+					else
+					{
+						double s = self.expect_num(&v, arg.line, arg.col, "sdf_round_box size")!;
+						w = s;
+						h = s;
+						d = s;
+					}
+					has_w = true;
+					has_h = true;
+					has_d = true;
+				case "r": case "radius":
+					r = self.expect_num(&v, arg.line, arg.col, "sdf_round_box radius")!;
+					has_r = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_round_box'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (pos == 1 && !has_h && !has_d)
+	{
+		h = w;
+		d = w;
+		has_h = true;
+		has_d = true;
+	}
+	if (!has_w || !has_h || !has_d)
+	{
+		self.set_error(e.line, e.col, "sdf_round_box() requires (s, r=0.05) or (w, h, d, r=0.05)");
+		return EVAL_ERROR~;
+	}
+	if (w <= 0.0 || h <= 0.0 || d <= 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_round_box() dimensions must be > 0");
+		return EVAL_ERROR~;
+	}
+
+	Vec3d half = { w * 0.5, h * 0.5, d * 0.5 };
+	double min_half = math::min(half.x, math::min(half.y, half.z));
+	if (!has_r && r > min_half) r = min_half;
+	if (r < 0.0 || r > min_half)
+	{
+		self.set_error(e.line, e.col, "sdf_round_box() corner radius must be in [0, min(w, h, d) / 2]");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_sdf_new(self.ev.allocator);
+	out.sdf.root = out.sdf.graph.add_round_box(half, r);
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_capsule(&self, Program* prog, Expr e, CallArg[] args)
+{
+	bool is_segment = false;
+	foreach (a : args)
+	{
+		switch (a.name)
+		{
+			case "a": case "b": case "p0": case "p1": case "start": case "end":
+				is_segment = true;
+			default:
+				break;
+		}
+	}
+
+	Value first_val;
+	defer first_val.free();
+	bool have_first = false;
+	if (!is_segment && args.len > 0 && args[0].name.len == 0)
+	{
+		first_val = self.eval_expr(prog, args[0].value)!;
+		have_first = true;
+		if (first_val.kind == TUPLE || first_val.kind == LIST)
+		{
+			is_segment = true;
+		}
+	}
+
+	if (is_segment)
+	{
+		Vec3d pt_a = { 0, 0, 0 };
+		Vec3d pt_b = { 0, 0, 0 };
+		bool has_a = false;
+		bool has_b = false;
+		double r = 0.25;
+		sz pos = 0;
+
+		foreach (i, arg : args)
+		{
+			Value tmp;
+			defer tmp.free();
+			Value* vp;
+			if (i == 0 && have_first)
+			{
+				vp = &first_val;
+			}
+			else
+			{
+				tmp = self.eval_expr(prog, arg.value)!;
+				vp = &tmp;
+			}
+
+			if (arg.name.len == 0)
+			{
+				switch (pos)
+				{
+					case 0: pt_a = self.expect_vec3(vp, arg.line, arg.col, "sdf_capsule a")!; has_a = true;
+					case 1: pt_b = self.expect_vec3(vp, arg.line, arg.col, "sdf_capsule b")!; has_b = true;
+					case 2: r = self.expect_num(vp, arg.line, arg.col, "sdf_capsule radius")!;
+					default:
+						self.set_error(arg.line, arg.col, "sdf_capsule(a, b, r=0.25) accepts at most 3 positional arguments");
+						return EVAL_ERROR~;
+				}
+				pos++;
+			}
+			else
+			{
+				switch (arg.name)
+				{
+					case "a": case "p0": case "start":
+						pt_a = self.expect_vec3(vp, arg.line, arg.col, "sdf_capsule a")!;
+						has_a = true;
+					case "b": case "p1": case "end":
+						pt_b = self.expect_vec3(vp, arg.line, arg.col, "sdf_capsule b")!;
+						has_b = true;
+					case "r": case "radius":
+						r = self.expect_num(vp, arg.line, arg.col, "sdf_capsule radius")!;
+					default:
+						self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_capsule'", arg.name);
+						return EVAL_ERROR~;
+				}
+			}
+		}
+
+		if (!has_a || !has_b)
+		{
+			self.set_error(e.line, e.col, "sdf_capsule(a, b, r=0.25) requires both endpoints 'a' and 'b'");
+			return EVAL_ERROR~;
+		}
+		if (r <= 0.0)
+		{
+			self.set_error(e.line, e.col, "sdf_capsule() radius must be > 0");
+			return EVAL_ERROR~;
+		}
+
+		Value out = val_sdf_new(self.ev.allocator);
+		out.sdf.root = out.sdf.graph.add_capsule(pt_a, pt_b, r);
+		return out;
+	}
+
+	double r = 0.25;
+	double h = 1.0;
+	sz pos = 0;
+
+	foreach (i, arg : args)
+	{
+		Value tmp;
+		defer tmp.free();
+		Value* vp;
+		if (i == 0 && have_first)
+		{
+			vp = &first_val;
+		}
+		else
+		{
+			tmp = self.eval_expr(prog, arg.value)!;
+			vp = &tmp;
+		}
+
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: r = self.expect_num(vp, arg.line, arg.col, "sdf_capsule radius")!;
+				case 1: h = self.expect_num(vp, arg.line, arg.col, "sdf_capsule height")!;
+				default:
+					self.set_error(arg.line, arg.col, "sdf_capsule(r=0.25, h=1.0) accepts at most 2 positional arguments");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "r": case "radius": r = self.expect_num(vp, arg.line, arg.col, "sdf_capsule radius")!;
+				case "h": case "height": h = self.expect_num(vp, arg.line, arg.col, "sdf_capsule height")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_capsule'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (r <= 0.0 || h < 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_capsule() requires radius > 0 and height >= 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_sdf_new(self.ev.allocator);
+	out.sdf.root = out.sdf.graph.add_capsule_y(r, h);
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_torus(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double major_r = 0.5;
+	double minor_r = 0.15;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: major_r = self.expect_num(&v, arg.line, arg.col, "sdf_torus major")!;
+				case 1: minor_r = self.expect_num(&v, arg.line, arg.col, "sdf_torus minor")!;
+				default:
+					self.set_error(arg.line, arg.col, "sdf_torus() accepts at most 2 positional arguments (major=0.5, minor=0.15)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "major": case "major_r": major_r = self.expect_num(&v, arg.line, arg.col, "sdf_torus major")!;
+				case "minor": case "minor_r": minor_r = self.expect_num(&v, arg.line, arg.col, "sdf_torus minor")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_torus'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (major_r <= 0.0 || minor_r <= 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_torus() major and minor radii must be > 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_sdf_new(self.ev.allocator);
+	out.sdf.root = out.sdf.graph.add_torus(major_r, minor_r);
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_ellipsoid(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double rx = 0.0;
+	double ry = 0.0;
+	double rz = 0.0;
+	bool has_x = false;
+	bool has_y = false;
+	bool has_z = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 0 && (v.kind == TUPLE || v.kind == LIST))
+			{
+				Vec3d rad = self.expect_vec3(&v, arg.line, arg.col, "sdf_ellipsoid radii")!;
+				rx = rad.x;
+				ry = rad.y;
+				rz = rad.z;
+				has_x = true;
+				has_y = true;
+				has_z = true;
+			}
+			else
+			{
+				double num = self.expect_num(&v, arg.line, arg.col, "sdf_ellipsoid radius")!;
+				switch (pos)
+				{
+					case 0: rx = num; has_x = true;
+					case 1: ry = num; has_y = true;
+					case 2: rz = num; has_z = true;
+					default:
+						self.set_error(arg.line, arg.col, "sdf_ellipsoid() accepts (rx, ry, rz) or ((rx, ry, rz))");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "rx": case "x": rx = self.expect_num(&v, arg.line, arg.col, "sdf_ellipsoid rx")!; has_x = true;
+				case "ry": case "y": ry = self.expect_num(&v, arg.line, arg.col, "sdf_ellipsoid ry")!; has_y = true;
+				case "rz": case "z": rz = self.expect_num(&v, arg.line, arg.col, "sdf_ellipsoid rz")!; has_z = true;
+				case "r": case "radii":
+					Vec3d rad = self.expect_vec3(&v, arg.line, arg.col, "sdf_ellipsoid radii")!;
+					rx = rad.x;
+					ry = rad.y;
+					rz = rad.z;
+					has_x = true;
+					has_y = true;
+					has_z = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_ellipsoid'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_x || !has_y || !has_z)
+	{
+		self.set_error(e.line, e.col, "sdf_ellipsoid() requires (rx, ry, rz) or ((rx, ry, rz))");
+		return EVAL_ERROR~;
+	}
+	if (rx <= 0.0 || ry <= 0.0 || rz <= 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_ellipsoid() radii must be > 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_sdf_new(self.ev.allocator);
+	out.sdf.root = out.sdf.graph.add_ellipsoid({ rx, ry, rz });
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_cone(&self, Program* prog, Expr e, CallArg[] args)
+{
+	sz n_pos = count_positional_args(args);
+	bool kw_has_h = false;
+	foreach (a : args)
+	{
+		if (a.name == "h" || a.name == "height") kw_has_h = true;
+	}
+	bool two_arg_pointed = (n_pos == 2 && !kw_has_h);
+
+	double r_bot = 0.0;
+	double r_top = 0.0;
+	double h = 0.0;
+	bool has_r_bot = false;
+	bool has_h = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (two_arg_pointed)
+			{
+				switch (pos)
+				{
+					case 0: r_bot = self.expect_num(&v, arg.line, arg.col, "sdf_cone radius")!; has_r_bot = true;
+					case 1: h = self.expect_num(&v, arg.line, arg.col, "sdf_cone height")!; has_h = true;
+					default: break;
+				}
+			}
+			else
+			{
+				switch (pos)
+				{
+					case 0: r_bot = self.expect_num(&v, arg.line, arg.col, "sdf_cone r_bot")!; has_r_bot = true;
+					case 1: r_top = self.expect_num(&v, arg.line, arg.col, "sdf_cone r_top")!;
+					case 2: h = self.expect_num(&v, arg.line, arg.col, "sdf_cone height")!; has_h = true;
+					default:
+						self.set_error(arg.line, arg.col, "sdf_cone() accepts (r, h) or (r_bot, r_top, h)");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "r_bottom": case "r_bot": case "r": case "r1":
+					r_bot = self.expect_num(&v, arg.line, arg.col, "sdf_cone r_bot")!;
+					has_r_bot = true;
+				case "r_top": case "r2":
+					r_top = self.expect_num(&v, arg.line, arg.col, "sdf_cone r_top")!;
+				case "h": case "height":
+					h = self.expect_num(&v, arg.line, arg.col, "sdf_cone height")!;
+					has_h = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_cone'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_r_bot || !has_h)
+	{
+		self.set_error(e.line, e.col, "sdf_cone() requires (r, h) or (r_bot, r_top, h)");
+		return EVAL_ERROR~;
+	}
+	if (r_bot < 0.0 || r_top < 0.0 || (r_bot <= 0.0 && r_top <= 0.0) || h <= 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_cone() requires non-negative radii (at least one > 0) and height > 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_sdf_new(self.ev.allocator);
+	out.sdf.root = out.sdf.graph.add_cone(r_bot, r_top, h);
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_cyl(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double r = 0.5;
+	double h = 1.0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: r = self.expect_num(&v, arg.line, arg.col, "sdf_cyl radius")!;
+				case 1: h = self.expect_num(&v, arg.line, arg.col, "sdf_cyl height")!;
+				default:
+					self.set_error(arg.line, arg.col, "sdf_cyl() accepts at most 2 positional arguments (r=0.5, h=1.0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "r": case "radius": r = self.expect_num(&v, arg.line, arg.col, "sdf_cyl radius")!;
+				case "h": case "height": h = self.expect_num(&v, arg.line, arg.col, "sdf_cyl height")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_cyl'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (r <= 0.0 || h <= 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_cyl() radius and height must be > 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_sdf_new(self.ev.allocator);
+	out.sdf.root = out.sdf.graph.add_cyl(r, h);
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_plane(&self, Program* prog, Expr e, CallArg[] args)
+{
+	Vec3d normal = { 0.0, 1.0, 0.0 };
+	double offset = 0.0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "normal" || arg.name == "n")
+		{
+			normal = self.parse_normal_or_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 1)
+			{
+				offset = self.expect_num(&v, arg.line, arg.col, "sdf_plane offset")!;
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "sdf_plane() accepts at most 2 positional arguments (normal=(0,1,0), offset=0)");
+				return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else if (arg.name == "offset" || arg.name == "d")
+		{
+			offset = self.expect_num(&v, arg.line, arg.col, "sdf_plane offset")!;
+		}
+		else
+		{
+			self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_plane'", arg.name);
+			return EVAL_ERROR~;
+		}
+	}
+
+	if (!kmath::is_finite_vec3d(normal) || normal.dot(normal) <= 1e-24)
+	{
+		self.set_error(e.line, e.col, "sdf_plane() normal must be finite and non-zero");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_sdf_new(self.ev.allocator);
+	out.sdf.root = out.sdf.graph.add_plane(normal, offset);
+	return out;
+}
+
+fn Value? EvalCtx.extract_sdf_target(&self, Program* prog, Expr e, CallArg[] args, Value* piped, CallArg[]* rest_out)
+{
+	if (piped != null)
+	{
+		if (piped.kind != SDF)
+		{
+			self.set_errorf(e.line, e.col, "'%s' requires an SDF target", e.call.callee);
+			return EVAL_ERROR~;
+		}
+		*rest_out = args;
+		Value moved = *piped;
+		*piped = {};
+		return moved;
+	}
+	if (args.len == 0 || args[0].name.len > 0)
+	{
+		self.set_errorf(e.line, e.col, "'%s' requires an SDF as piped input or first argument", e.call.callee);
+		return EVAL_ERROR~;
+	}
+	Value target = self.eval_expr(prog, args[0].value)!;
+	if (target.kind != SDF)
+	{
+		target.free();
+		self.set_errorf(args[0].line, args[0].col, "'%s' first argument must be an SDF", e.call.callee);
+		return EVAL_ERROR~;
+	}
+	*rest_out = args[1..];
+	return target;
+}
+
+fn Value? EvalCtx.eval_sdf_op_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	CallArg[] rest;
+	Value target = self.extract_sdf_target(prog, e, args, piped, &rest)!;
+	defer target.free();
+
+	switch (e.call.callee)
+	{
+		case "smin":
+		case "sdf_union":
+			return self.eval_sdf_combinator(prog, e, &target, rest, UNION, 0.1);
+		case "ssub":
+		case "sdf_sub":
+			return self.eval_sdf_combinator(prog, e, &target, rest, SUBTRACT, 0.1);
+		case "smax":
+		case "sdf_intersect":
+			return self.eval_sdf_combinator(prog, e, &target, rest, INTERSECT, 0.1);
+		case "sdf_shell":
+			return self.eval_sdf_shell(prog, e, &target, rest);
+		case "sdf_round":
+			return self.eval_sdf_round(prog, e, &target, rest);
+		case "sdf_displace":
+			return self.eval_sdf_displace(prog, e, &target, rest);
+		case "sdf_mesh":
+		case "to_mesh":
+		case "sculpt":
+			return self.eval_sdf_mesh(prog, e, &target, rest);
+		default:
+			return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_sdf_overloaded_op(&self, Program* prog, Expr e, Value* target, CallArg[] rest)
+{
+	switch (e.call.callee)
+	{
+		case "move":
+			Vec3d d = self.parse_vec3_args(prog, rest, e.line, e.col, "move", 0.0)!;
+			target.sdf.root = target.sdf.graph.add_transform(target.sdf.root, kmath::mat4d_translate(d));
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "rot":
+			Vec3d r = self.parse_vec3_args(prog, rest, e.line, e.col, "rot", 0.0)!;
+			target.sdf.root = target.sdf.graph.add_transform(target.sdf.root, kmath::mat4d_rotate_euler_deg(r));
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "scale":
+			Vec3d s = self.parse_scale_args(prog, rest, e.line, e.col)!;
+			if (!kmath::is_finite_vec3d(s) || math::abs(s.x * s.y * s.z) <= 1e-18)
+			{
+				self.set_error(e.line, e.col, "scale() factors must be finite and non-zero");
+				return EVAL_ERROR~;
+			}
+			target.sdf.root = target.sdf.graph.add_transform(target.sdf.root, kmath::mat4d_scale(s));
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "mirror":
+			return self.eval_sdf_mirror(prog, e, target, rest);
+
+		case "shell":
+			return self.eval_sdf_shell(prog, e, target, rest);
+
+		case "displace":
+			return self.eval_sdf_displace(prog, e, target, rest);
+
+		case "add":
+		case "union":
+			return self.eval_sdf_combinator(prog, e, target, rest, UNION, 0.0);
+
+		case "cut":
+		case "subtract":
+		case "diff":
+			return self.eval_sdf_combinator(prog, e, target, rest, SUBTRACT, 0.0);
+
+		case "intersect":
+		case "common":
+			return self.eval_sdf_combinator(prog, e, target, rest, INTERSECT, 0.0);
+
+		default:
+			return EVAL_ERROR~;
+	}
+}
+
+fn mesh::SdfNodeId sdf_combine_nodes(mesh::SdfGraph* g, mesh::SdfNodeId a, mesh::SdfNodeId b, BoolOp op, double k) @local
+{
+	switch (op)
+	{
+		case UNION:     return g.add_union(a, b, k);
+		case SUBTRACT:  return g.add_subtract(a, b, k);
+		case INTERSECT: return g.add_intersect(a, b, k);
+	}
+}
+
+fn Value? EvalCtx.eval_sdf_combinator(
+	&self,
+	Program* prog,
+	Expr e,
+	Value* target,
+	CallArg[] args,
+	BoolOp op,
+	double default_k
+) => @pool()
+{
+	String op_name = e.call.callee;
+	Value other_val;
+	defer other_val.free();
+	bool has_other = false;
+	double k = default_k;
+	bool has_k = false;
+
+	bool has_single_at = false;
+	Vec3d single_at = { 0, 0, 0 };
+	bool has_batch_at = false;
+	List {Vec3d} offsets;
+	offsets.tinit();
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					if (has_other)
+					{
+						self.set_errorf(arg.line, arg.col, "Multiple values for '%s' SDF operand", op_name);
+						return EVAL_ERROR~;
+					}
+					other_val = v;
+					v = {};
+					has_other = true;
+				case 1:
+					if (v.kind == NUMBER)
+					{
+						k = self.expect_num(&v, arg.line, arg.col, "SDF blend k")!;
+						has_k = true;
+					}
+					else
+					{
+						if (has_single_at || has_batch_at)
+						{
+							self.set_errorf(arg.line, arg.col, "Multiple values for '%s' 'at' offset", op_name);
+							return EVAL_ERROR~;
+						}
+						self.parse_bool_at_value(&v, arg.line, arg.col, op_name, &has_single_at, &single_at, &has_batch_at, &offsets)!;
+					}
+				case 2:
+					if (!has_k && v.kind == NUMBER)
+					{
+						k = self.expect_num(&v, arg.line, arg.col, "SDF blend k")!;
+						has_k = true;
+					}
+					else if (!has_single_at && !has_batch_at)
+					{
+						self.parse_bool_at_value(&v, arg.line, arg.col, op_name, &has_single_at, &single_at, &has_batch_at, &offsets)!;
+					}
+					else
+					{
+						self.set_errorf(arg.line, arg.col, "%s() accepts (other, k=..., at=...)", op_name);
+						return EVAL_ERROR~;
+					}
+				default:
+					self.set_errorf(arg.line, arg.col, "%s() accepts at most 3 positional arguments (other, k=..., at=...)", op_name);
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "other": case "b": case "cutter": case "tool":
+					if (has_other)
+					{
+						self.set_errorf(arg.line, arg.col, "Multiple values for '%s' SDF operand", op_name);
+						return EVAL_ERROR~;
+					}
+					other_val = v;
+					v = {};
+					has_other = true;
+				case "k": case "smooth": case "blend": case "r": case "radius":
+					k = self.expect_num(&v, arg.line, arg.col, "SDF blend k")!;
+					has_k = true;
+				case "at": case "offset": case "offsets": case "pos":
+					if (has_single_at || has_batch_at)
+					{
+						self.set_errorf(arg.line, arg.col, "Multiple values for '%s' 'at' offset", op_name);
+						return EVAL_ERROR~;
+					}
+					self.parse_bool_at_value(&v, arg.line, arg.col, op_name, &has_single_at, &single_at, &has_batch_at, &offsets)!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, op_name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_other || other_val.kind != SDF)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires an SDF operand", op_name);
+		return EVAL_ERROR~;
+	}
+	if (k < 0.0)
+	{
+		self.set_errorf(e.line, e.col, "%s() blend radius 'k' must be >= 0", op_name);
+		return EVAL_ERROR~;
+	}
+
+	mesh::SdfGraph* g = &target.sdf.graph;
+	mesh::SdfNodeId cur = target.sdf.root;
+
+	if (has_batch_at)
+	{
+		if (offsets.len() > 0)
+		{
+			mesh::SdfNodeId b_base = merge_sdf_into(g, &other_val.sdf.graph, other_val.sdf.root);
+			foreach (off : offsets)
+			{
+				mesh::SdfNodeId shifted = g.add_transform(b_base, kmath::mat4d_translate(off));
+				cur = sdf_combine_nodes(g, cur, shifted, op, k);
+			}
+		}
+	}
+	else if (has_single_at)
+	{
+		mesh::SdfNodeId b_id = merge_sdf_into(g, &other_val.sdf.graph, other_val.sdf.root);
+		mesh::SdfNodeId shifted = g.add_transform(b_id, kmath::mat4d_translate(single_at));
+		cur = sdf_combine_nodes(g, cur, shifted, op, k);
+	}
+	else
+	{
+		mesh::SdfNodeId b_id = merge_sdf_into(g, &other_val.sdf.graph, other_val.sdf.root);
+		cur = sdf_combine_nodes(g, cur, b_id, op, k);
+	}
+
+	target.sdf.root = cur;
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_mirror(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Axis axis = X;
+	if (args.len > 1)
+	{
+		self.set_error(e.line, e.col, "mirror() on SDF accepts at most 1 argument (axis=x)");
+		return EVAL_ERROR~;
+	}
+	if (args.len == 1)
+	{
+		if (args[0].name.len > 0 && args[0].name != "axis")
+		{
+			self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for SDF 'mirror'", args[0].name);
+			return EVAL_ERROR~;
+		}
+		axis = self.parse_axis_arg(prog, args[0].value, args[0].line, args[0].col)!;
+	}
+
+	target.sdf.root = target.sdf.graph.add_mirror(target.sdf.root, axis);
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_shell(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	String op_name = e.call.callee;
+	if (args.len != 1) return self.arity_err(e, op_name, "1");
+	if (args[0].name.len > 0 && args[0].name != "thickness" && args[0].name != "t" && args[0].name != "thick")
+	{
+		self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for '%s'", args[0].name, op_name);
+		return EVAL_ERROR~;
+	}
+	Value v = self.eval_expr(prog, args[0].value)!;
+	defer v.free();
+	double thickness = self.expect_num(&v, args[0].line, args[0].col, "SDF shell thickness")!;
+	if (thickness <= 0.0)
+	{
+		self.set_errorf(e.line, e.col, "%s() thickness must be > 0", op_name);
+		return EVAL_ERROR~;
+	}
+
+	target.sdf.root = target.sdf.graph.add_shell(target.sdf.root, thickness);
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_round(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	if (args.len != 1) return self.arity_err(e, "sdf_round", "1");
+	if (args[0].name.len > 0 && args[0].name != "radius" && args[0].name != "r")
+	{
+		self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'sdf_round'", args[0].name);
+		return EVAL_ERROR~;
+	}
+	Value v = self.eval_expr(prog, args[0].value)!;
+	defer v.free();
+	double radius = self.expect_num(&v, args[0].line, args[0].col, "sdf_round radius")!;
+	if (radius < 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_round() radius must be >= 0");
+		return EVAL_ERROR~;
+	}
+
+	target.sdf.root = target.sdf.graph.add_round(target.sdf.root, radius);
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_displace(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	String op_name = e.call.callee;
+	double amp = 0.05;
+	double freq = 3.0;
+	int octaves = 3;
+	long seed = 0;
+	bool ridged = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: amp = self.expect_num(&v, arg.line, arg.col, "SDF displace amp")!;
+				case 1: freq = self.expect_num(&v, arg.line, arg.col, "SDF displace freq")!;
+				case 2: octaves = self.expect_int(&v, arg.line, arg.col, "SDF displace octaves")!;
+				case 3: seed = self.expect_long(&v, arg.line, arg.col, "SDF displace seed")!;
+				case 4: ridged = self.expect_bool(&v, arg.line, arg.col, "SDF displace ridged")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "%s() accepts at most 5 arguments (amp=0.05, freq=3.0, octaves=3, seed=0, ridged=false)", op_name);
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "amp": case "amplitude":
+					amp = self.expect_num(&v, arg.line, arg.col, "SDF displace amp")!;
+				case "freq": case "scale":
+					freq = self.expect_num(&v, arg.line, arg.col, "SDF displace freq")!;
+				case "octaves":
+					octaves = self.expect_int(&v, arg.line, arg.col, "SDF displace octaves")!;
+				case "seed":
+					seed = self.expect_long(&v, arg.line, arg.col, "SDF displace seed")!;
+				case "ridged":
+					ridged = self.expect_bool(&v, arg.line, arg.col, "SDF displace ridged")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, op_name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (freq <= 0.0 || octaves < 1 || octaves > 8)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires freq > 0 and octaves in 1..8", op_name);
+		return EVAL_ERROR~;
+	}
+
+	target.sdf.root = target.sdf.graph.add_displace(target.sdf.root, amp, freq, octaves, (uint)(ulong)seed, ridged);
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_mesh(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	String op_name = e.call.callee;
+	mesh::SdfExtractOptions opts = mesh::DEFAULT_SDF_EXTRACT_OPTIONS;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: opts.resolution = self.expect_int(&v, arg.line, arg.col, "sdf_mesh res")!;
+				case 1: opts.project_iters = self.expect_int(&v, arg.line, arg.col, "sdf_mesh project")!;
+				case 2: opts.smooth_angle_deg = (float)self.expect_num(&v, arg.line, arg.col, "sdf_mesh angle")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "%s() accepts at most 3 positional arguments (res=48, project=2, angle=60)", op_name);
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "res": case "resolution":
+					opts.resolution = self.expect_int(&v, arg.line, arg.col, "sdf_mesh res")!;
+				case "voxel_size": case "voxel":
+					opts.voxel_size = self.expect_num(&v, arg.line, arg.col, "sdf_mesh voxel_size")!;
+				case "iso": case "iso_level":
+					opts.iso_level = self.expect_num(&v, arg.line, arg.col, "sdf_mesh iso")!;
+				case "project": case "project_iters":
+					opts.project_iters = self.expect_int(&v, arg.line, arg.col, "sdf_mesh project")!;
+				case "angle": case "smooth_angle": case "smooth_angle_deg":
+					opts.smooth_angle_deg = (float)self.expect_num(&v, arg.line, arg.col, "sdf_mesh angle")!;
+				case "bounds":
+					if ((v.kind != TUPLE && v.kind != LIST) || v.elems.len() != 2)
+					{
+						self.set_error(arg.line, arg.col, "sdf_mesh() bounds must be ((min_x, min_y, min_z), (max_x, max_y, max_z))");
+						return EVAL_ERROR~;
+					}
+					Vec3d bmin = self.expect_vec3(v.elems.get_ref(0), arg.line, arg.col, "sdf_mesh bounds min")!;
+					Vec3d bmax = self.expect_vec3(v.elems.get_ref(1), arg.line, arg.col, "sdf_mesh bounds max")!;
+					opts.use_custom_bounds = true;
+					opts.custom_bounds = { .min = bmin, .max = bmax, .valid = true };
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, op_name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? extracted = mesh::sdf_extract_mesh(&target.sdf.graph, target.sdf.root, opts, self.ev.allocator);
+	if (catch err = extracted)
+	{
+		switch (err)
+		{
+			case mesh::INVALID_SDF_ARGS:
+				self.set_errorf(e.line, e.col, "%s() received invalid arguments (res in 8..160, project in 0..32, angle in 0..180)", op_name);
+			case mesh::SDF_EMPTY_SURFACE:
+				self.set_errorf(e.line, e.col, "%s() produced an empty surface", op_name);
+			case mesh::SDF_LIMIT_EXCEEDED:
+				self.set_errorf(e.line, e.col, "%s() bounds are unbounded or exceeded safety limits", op_name);
+			default:
+				self.set_errorf(e.line, e.col, "%s() extraction failed", op_name);
+		}
+		return EVAL_ERROR~;
+	}
+	return val_mesh(extracted, self.ev.allocator, smooth_set: true, pivot_set: false);
 }

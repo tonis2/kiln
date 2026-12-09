@@ -573,3 +573,57 @@ fn void test_max_parse_depth_guard()
 	test::@error(lang::parse_program(deep.str_view(), mem, &err), lang::PARSE_ERROR);
 	test::eq(err.str_view().contains("nesting depth"), true);
 }
+
+
+fn void test_import_stmt_and_sculpt_spec()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	String src =
+`import "std/hardware.kiln"
+import "sub\\part.kiln"
+x = sdf_sphere(0.5) | sdf_mesh(res=24) | decimate(0.5)
+`;
+	Program prog = lang::parse_program(src, &tracker, &err)!!;
+	test::eq(err.len(), 0);
+	test::eq(prog.top_stmts.len(), 3);
+
+	Stmt* s0 = prog.stmt(prog.top_stmts[0]);
+	test::eq(s0.kind, StmtKind.IMPORT);
+	test::eq(s0.import_stmt.path, "std/hardware.kiln");
+	test::eq(s0.line, 1);
+	test::eq(s0.col, 1);
+
+	Stmt* s1 = prog.stmt(prog.top_stmts[1]);
+	test::eq(s1.kind, StmtKind.IMPORT);
+	test::eq(s1.import_stmt.path, "sub\\part.kiln");
+	test::eq(prog.owned_strings.len(), 1);
+
+	prog.free();
+
+	// Missing string literal after `import` fails cleanly with zero leaks.
+	test::@error(lang::parse_program("import foo", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().starts_with("1:8:"), true);
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+
+	// Verify `sculpt` spec topic and aliases.
+	String sculpt_spec = lang::get_spec("sculpt");
+	test::eq(sculpt_spec, lang::get_spec("sdf"));
+	test::eq(sculpt_spec, lang::get_spec("decimate"));
+	test::eq(sculpt_spec.contains("sdf_sphere("), true);
+	test::eq(sculpt_spec.contains("smin("), true);
+	test::eq(sculpt_spec.contains("sdf_mesh("), true);
+	test::eq(sculpt_spec.contains("decimate("), true);
+	test::eq(lang::get_spec("core").contains("import"), true);
+	test::eq(lang::get_spec("core").contains("sculpt"), true);
+	test::eq(lang::get_spec("modeling").contains("decimate("), true);
+	test::eq(lang::get_spec("mcp").contains("collider"), true);
+	test::eq(lang::get_spec("nonexistent").contains("sculpt"), true);
+}

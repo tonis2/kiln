@@ -5,6 +5,7 @@ module kiln;
 
 import std::io;
 import std::io::file;
+import std::io::path;
 import std::math;
 import kiln::mesh;
 import kiln::tex;
@@ -23,22 +24,27 @@ Usage:
   kiln --mcp-http <port> [--root DIR]
   kiln eval <file.kiln> [--out out.glb] [--preview out.png] [--view VIEW]
             [--width N] [--height N] [--wireframe] [--merge] [--part NAME]
-            [--bake RES] [--ao-samples N] [--channel CH] [--maps-dir DIR] [--preset NAME]
-  kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME]
+            [--collider MODE] [--bake RES] [--ao-samples N] [--channel CH]
+            [--maps-dir DIR] [--preset NAME]
+  kiln build <file.kiln> [same options as eval]
+  kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--preview out.png] [--view VIEW] [--width N] [--height N] [--wireframe]
               [--bake RES] [--ao-samples N] [--channel CH] [--maps-dir DIR] [--preset NAME]
-  kiln bake <file.kiln> [--out out.glb] [--res 512] [--ao-samples 32]
+  kiln bake <file.kiln> [--out out.glb] [--res 512] [--ao-samples 32] [--collider MODE]
             [--preview out.png] [--view VIEW] [--width N] [--height N] [--wireframe]
             [--channel CH] [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
-  kiln spec [--topic core|modeling|booleans|selectors|curves|deform|materials|presets|uv|expressions|mcp]
+  kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|presets|uv|expressions|mcp]
 
 Views:
   quad (default), iso, front, back, right, left, top
 
 Channels:
-  shaded (default), albedo, normal, roughness, metallic, ao, uv`;
+  shaded (default), albedo, normal, roughness, metallic, ao, uv
+
+Colliders:
+  none (default), box, sphere, capsule, convex, coacd, mesh, auto`;
 
 fn void print_usage() @private
 {
@@ -114,10 +120,8 @@ fn int run_mcp_stdio(String[] sub_args) @private
 	ev.init(mem);
 	defer ev.free();
 
-	server::ServerHost host = {
-		.evaluator = &ev,
-		.root_dir = root_dir,
-	};
+	server::ServerHost host;
+	host.init(&ev, root_dir);
 	server::serve_stdio(&host);
 	return 0;
 }
@@ -167,10 +171,8 @@ fn int run_mcp_http(String[] sub_args) @private
 	ev.init(mem);
 	defer ev.free();
 
-	server::ServerHost host = {
-		.evaluator = &ev,
-		.root_dir = root_dir,
-	};
+	server::ServerHost host;
+	host.init(&ev, root_dir);
 	if (catch err = server::serve_http(&host, port))
 	{
 		io::eprintfn("error: failed to start MCP HTTP server on port %d: %s", port, err);
@@ -188,6 +190,14 @@ fn bool eval_file_into(lang::Evaluator* ev, String path) @private
 		return false;
 	}
 	defer alloc::free(mem, raw);
+
+	@pool()
+	{
+		if (try dir = path.path_tdirname())
+		{
+			ev.set_base_dir(dir);
+		}
+	};
 
 	EvalResult res = ev.eval((String)raw);
 	defer res.free();
@@ -219,6 +229,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	String preview_path = "";
 	String view_str = "quad";
 	String channel_str = "shaded";
+	String collider_str = "none";
 	String maps_dir = "";
 	String preset_name = "";
 	String part_name = "";
@@ -319,6 +330,12 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			if (catch val) return 1;
 			preset_name = val;
 		}
+		else if (arg == "--collider")
+		{
+			String? val = take_flag_value(sub_args, &i, "--collider");
+			if (catch val) return 1;
+			collider_str = val;
+		}
 		else if (arg.starts_with("-"))
 		{
 			io::eprintfn("error: unknown option for %s: '%s'", cmd, arg);
@@ -362,6 +379,13 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	if (catch channel)
 	{
 		io::eprintfn("error: invalid channel '%s' (expected shaded, albedo, normal, roughness, metallic, ao, or uv)", channel_str);
+		return 1;
+	}
+
+	glb::ColliderMode? collider_mode = glb::parse_collider_mode(collider_str);
+	if (catch collider_mode)
+	{
+		io::eprintfn("error: invalid collider '%s' (expected none, box, sphere, capsule, convex, coacd, mesh, or auto)", collider_str);
 		return 1;
 	}
 
@@ -433,21 +457,36 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		GlbExportStats? stats = glb::export_glb(
 			&ev.scene,
 			out_path,
-			{ .part_name = part_name, .merge_all = merge, .baked = has_baked ? &baked : null }
+			{ .part_name = part_name, .merge_all = merge, .baked = has_baked ? &baked : null, .collider_mode = collider_mode }
 		);
 		if (catch err = stats)
 		{
 			io::eprintfn("error: failed to export '%s': %s", out_path, err);
 			return 1;
 		}
-		io::printfn(
-			"exported %s (%d nodes, %d meshes, %d tris, %d bytes)",
-			out_path,
-			stats.nodes,
-			stats.meshes,
-			stats.triangles,
-			stats.bytes
-		);
+		if (stats.colliders > 0)
+		{
+			io::printfn(
+				"exported %s (%d nodes, %d meshes, %d tris, %d colliders, %d bytes)",
+				out_path,
+				stats.nodes,
+				stats.meshes,
+				stats.triangles,
+				stats.colliders,
+				stats.bytes
+			);
+		}
+		else
+		{
+			io::printfn(
+				"exported %s (%d nodes, %d meshes, %d tris, %d bytes)",
+				out_path,
+				stats.nodes,
+				stats.meshes,
+				stats.triangles,
+				stats.bytes
+			);
+		}
 	}
 
 	if (maps_dir.len > 0 && has_baked)
@@ -593,6 +632,9 @@ fn bool is_known_spec_topic(String topic) @private
 		case "modeling":
 		case "booleans":
 		case "csg":
+		case "sculpt":
+		case "sdf":
+		case "decimate":
 		case "selectors":
 		case "curves":
 		case "deform":
@@ -690,6 +732,8 @@ fn int main(String[] args)
 			return run_mcp_http(rest);
 		case "eval":
 			return run_script_cmd("eval", rest, EVAL);
+		case "build":
+			return run_script_cmd("build", rest, EVAL);
 		case "export":
 			return run_script_cmd("export", rest, EXPORT);
 		case "bake":

@@ -1,7 +1,7 @@
 <*
  Progressive, token-efficient `.kiln` language documentation for AI agents.
 
- Agents request only the topic they need (`core`, `modeling`, `booleans`, `selectors`,
+ Agents request only the topic they need (`core`, `modeling`, `booleans`, `sculpt`, `selectors`,
  `curves`, `deform`, `materials`, `presets`, `uv`, `expressions`, `mcp`) rather than
  loading the entire reference up front.
 *>
@@ -15,6 +15,7 @@ Conventions: right-handed Y-up (+Y up, +Z forward, +X right), 1.0 = 1 meter, ang
   name = expr                       # bind variable or named scene part (_name stays temporary)
   material name = expr              # define PBR material
   def fn_name(a, b=1.0) = expr      # reusable parametric helper
+  import "std/hardware.kiln"        # load shared macros/materials from std/ or relative path
   expr                              # standalone call or command (del, checkpoint, rollback, undo)
 Statements end at newline or ';'. Comments start with '#'.
 
@@ -32,7 +33,7 @@ Newlines are ignored freely inside (...) and [...].
   posts   = [post() | move(x, 0, 0) for x in range(-2, 3) if x != 0]
   flange  = plate | cut(cyl(0.08, 0.5), at=[(cos(rad(i*60))*0.5, 0, sin(rad(i*60))*0.5) for i in range(6)])
 
-Topics: core (default), modeling, booleans, selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
+Topics: core (default), modeling, booleans, sculpt, selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
 
 const String SPEC_MODELING =
 `# .kiln Modeling Reference
@@ -68,6 +69,7 @@ All geometry runs in double precision and preserves watertight outward CCW windi
   bisect(normal=(0,1,0), offset=0, clear_inner=false, cap=true)  # planar cut + cap
   subsurf(levels=1, crease=false, angle=45)   # Catmull-Clark subdivision
   subdivide(levels=1)                         # linear quad subdivision
+  decimate(ratio=0.5, target_tris=0, ...)     # Garland-Heckbert QEM edge-collapse (see "sculpt")
   smooth(angle=35) / flat()                   # crease-angle smooth or flat shading
   mat(name, faces=...) / color(hex, faces=...)# whole-mesh or per-face material assignment
 
@@ -77,7 +79,7 @@ All geometry runs in double precision and preserves watertight outward CCW windi
   intersect(other, at=..., merge_coplanar=true) # manifold intersection (alias: common)
   simplify_coplanar(tol=0.5)                    # merge coplanar faces (alias: merge_coplanar)
 
-See also: booleans, selectors, curves, deform, materials, presets, uv.`;
+See also: booleans, sculpt, selectors, curves, deform, materials, presets, uv.`;
 
 const String SPEC_BOOLEANS =
 `# .kiln Booleans (CSG) Reference
@@ -110,6 +112,51 @@ and watertight 2-manifold topology. All boolean ops are pipeable (a | op(b)) or 
 ## Requirements & Rollback
   Both operands must be watertight 2-manifold solids (open meshes like plane() fail cleanly
   with "boolean requires watertight manifold meshes" and roll back the scene transactionally).`;
+
+const String SPEC_SCULPT =
+`# .kiln SDF Sculpting & QEM Decimation Reference
+Build organic blended solids as analytic SDF graphs, extract watertight 2-manifold meshes
+via Marching Tetrahedra, then simplify to exact game-asset budgets with QEM decimation.
+
+## SDF Primitives (all centered at origin in Y-up meters)
+  sdf_sphere(r=0.5)
+  sdf_box(s) / sdf_box(w, h, d)               # full dimensions matching box()
+  sdf_round_box(s, r=0.05) / sdf_round_box(w, h, d, r=0.05)
+  sdf_capsule(r=0.25, h=1.0)                  # vertical Y-up capsule
+  sdf_capsule(a, b, r=0.25)                   # 3D segment capsule from a=(x,y,z) to b=(x,y,z)
+  sdf_torus(major=0.5, minor=0.15)            # ring in XZ plane
+  sdf_ellipsoid(rx, ry, rz)                   # semi-axis radii (or 3-tuple)
+  sdf_cone(r, h) / sdf_cone(r_bot, r_top, h)
+  sdf_cyl(r=0.5, h=1.0)
+  sdf_plane(normal=(0,1,0), offset=0)         # half-space (combine via intersect/ssub)
+
+## SDF Combinators (pipeable a | op(b, ...) or direct op(a, b, ...))
+  smin(other, k=0.1, at=...)                  # smooth union (alias: sdf_union)
+  ssub(other, k=0.1, at=...)                  # smooth subtract (alias: sdf_sub)
+  smax(other, k=0.1, at=...)                  # smooth intersect (alias: sdf_intersect)
+  add/union, cut/subtract/diff, intersect/common  # overloaded on SDF with default k=0.0
+  # at=(x,y,z) or at=[(x,y,z), ...] offsets 'other' before combining.
+
+## SDF Modifiers (pipeable or direct)
+  move(x, y, z) / rot(rx, ry, rz) / scale(s | sx, sy, sz)
+  mirror(axis=x)                              # symmetric reflection across axis plane
+  shell(thickness) / sdf_shell(thickness)     # hollow wall of given thickness
+  sdf_round(radius)                           # smooth outward inflation by radius
+  sdf_displace(amp=0.05, freq=3.0, octaves=3, seed=0, ridged=false)  # or displace(...)
+
+## Extraction & QEM Decimation
+  sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60)  # aliases: to_mesh, sculpt
+  decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true,
+           preserve_uv=true, preserve_materials=true, angle=35)
+    # Positional shorthand: decimate(0.3) sets ratio; decimate(1200) sets target_tris.
+
+## Example
+  rock = sdf_ellipsoid(0.6, 0.45, 0.5)
+    | smin(sdf_sphere(0.35), k=0.14, at=(0.35, 0.15, 0.1))
+    | sdf_displace(amp=0.06, freq=3.5, octaves=4, seed=7, ridged=true)
+    | sdf_mesh(res=56)
+    | decimate(target_tris=1200)
+    | ground()`;
 
 const String SPEC_SELECTORS =
 `# .kiln Selectors Reference
@@ -287,30 +334,32 @@ const String SPEC_EXPRESSIONS =
   9. Unary:          -, !, not
  10. Postfix:        f(a, k=v), xs[i], obj.field    (e.g. body.max.y, body.size)
 
-## Keywords (10)
-  def, material, for, in, if, true, false, and, or, not`;
+## Keywords (11)
+  def, material, import, for, in, if, true, false, and, or, not`;
 
 const String SPEC_MCP =
 `# .kiln MCP Agent Workflow
 1. Discover progressively: call inspect(topic="core"), then load "modeling", "booleans",
-   "selectors", "curves", "deform", "materials", "presets", "uv", or "expressions" only as needed.
-2. Build iteratively: evaluate .kiln scripts or incremental statements; failed runs
-   roll back scene, variables, macros, and compiled Tex-Pipe shaders atomically.
-3. Verify geometry: inspect part bounds (min/max/size), has_uvs, procedural materials,
-   triangle counts, and mesh invariants (watertight, consistent winding, zero non-manifold edges).
+   "sculpt", "selectors", "curves", "deform", "materials", "presets", "uv", or "expressions" as needed.
+2. Build iteratively: evaluate .kiln scripts or incremental statements (with import "std/..."),
+   knowing failed runs roll back scene, variables, macros, and Tex-Pipe shaders atomically.
+3. Verify geometry: inspect returns per-part bounds, UV coverage, texel density, material count,
+   grounded/supported flags, and a top-level budget summary (parts, tris, verts, draw_calls, materials).
+   Pass lint=true for triangle-level contacts (contact|intersecting|near_gap) and structured lint issues.
 4. Visually check & bake: render fast unbaked previews while blocking out, then pass
    bake_res (e.g. 256..1024), ao_samples, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv),
    and optional maps_dir to bake and inspect procedural PBR textures.
-5. Checkpoint & export: snapshot before risky edits and export final assets to .glb
-   with bake_res and optional maps_dir (Y-up meters, TEXCOORD_0, MikkTSpace TANGENT, embedded PNG PBR maps).`;
+5. Checkpoint & export: snapshot before risky edits and export final assets to .glb with
+   bake_res, optional maps_dir, and optional collider (none|box|sphere|capsule|convex|coacd|mesh|auto)
+   emitting KHR_physics_rigid_bodies / KHR_implicit_shapes colliders alongside visual geometry.`;
 
 const String SPEC_UNKNOWN =
-`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
+`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
 
 <*
  Return concise `.kiln` reference documentation for a progressive disclosure topic.
 
- @param [in] topic : "Topic name ('', 'core', 'modeling', 'booleans', 'csg', 'selectors', 'curves', 'deform', 'materials', 'presets', 'uv', 'expressions', 'mcp')"
+ @param [in] topic : "Topic name ('', 'core', 'modeling', 'booleans', 'csg', 'sculpt', 'sdf', 'decimate', 'selectors', 'curves', 'deform', 'materials', 'presets', 'uv', 'expressions', 'mcp')"
 
  @return "Static reference text (borrowed; do not free)"
 *>
@@ -323,6 +372,9 @@ fn String get_spec(String topic = "")
 		case "modeling":    return SPEC_MODELING;
 		case "booleans":
 		case "csg":         return SPEC_BOOLEANS;
+		case "sculpt":
+		case "sdf":
+		case "decimate":    return SPEC_SCULPT;
 		case "selectors":   return SPEC_SELECTORS;
 		case "curves":      return SPEC_CURVES;
 		case "deform":      return SPEC_DEFORM;

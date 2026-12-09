@@ -1,0 +1,999 @@
+<*
+ Triangle-level assembly lint and game-asset budget inspection using `collision.c3l`.
+
+ Builds a world-space `collision::Mesh` and `TriBVH` per visible part, classifies
+ every nearby pair as `CONTACT`, `INTERSECTING`, or `NEAR_GAP` via exact
+ triangle-triangle distance, transverse interior crossing, and 3-ray parity
+ containment, then solves the grounded support graph and emits structured issues.
+*>
+module kiln::mesh;
+
+import std::collections::list;
+import std::math;
+import std::math::vector;
+import collision;
+import kiln::kmath;
+
+<* Default surface distance (meters) below which non-piercing parts count as touching. *>
+const double DEFAULT_CONTACT_EPS = 2e-3;
+
+<* Default minimum overlap depth (meters) required to classify a pair as intersecting. *>
+const double DEFAULT_PENETRATION_EPS = 1e-3;
+
+<* Default maximum gap (meters) reported as a near-miss between nearby parts. *>
+const double DEFAULT_NEAR_GAP_EPS = 0.02;
+
+<* Pairwise spatial classification between two visible parts. *>
+enum ContactKind : char
+{
+	CONTACT,
+	INTERSECTING,
+	NEAR_GAP,
+}
+
+<*
+ Return the lowercase string name of a `ContactKind`.
+
+ @param self : "Contact classification"
+ @return "Lowercase label (`contact`, `intersecting`, or `near_gap`)"
+*>
+fn String ContactKind.label(self)
+{
+	switch (self)
+	{
+		case CONTACT: return "contact";
+		case INTERSECTING: return "intersecting";
+		case NEAR_GAP: return "near_gap";
+	}
+}
+
+<* Thresholds and optional part filter for `lint_scene`. *>
+struct LintOptions
+{
+	double contact_eps;      // <= this distance without piercing is CONTACT (default 2e-3 m)
+	double penetration_eps;  // > this overlap depth is INTERSECTING (default 1e-3 m)
+	double near_gap_eps;     // (contact_eps, near_gap_eps] is NEAR_GAP (default 0.02 m)
+	String part_name;        // optional part filter for emitted issues; contact graph always uses all visible parts
+}
+
+<*
+ Return `LintOptions` populated with the default assembly lint tolerances.
+
+ @return "Default lint options"
+*>
+fn LintOptions default_lint_options()
+{
+	return {
+		.contact_eps = DEFAULT_CONTACT_EPS,
+		.penetration_eps = DEFAULT_PENETRATION_EPS,
+		.near_gap_eps = DEFAULT_NEAR_GAP_EPS,
+		.part_name = "",
+	};
+}
+
+<* Per-part geometry invariants, UV coverage, and support state. *>
+struct PartLintInfo
+{
+	sz scene_index;             // index into `Scene.parts`
+	String name;                // part name, owned by `SceneLintReport.allocator`
+	MeshInvariants inv;         // topology, volume, area, and world AABB
+	sz material_count;          // distinct materials used by faces of this part
+	bool has_uvs;               // true when per-corner UVs match `face_verts`
+	double uv_coverage;         // sum of UV triangle areas in [0, 1]^2 when `has_uvs`
+	double texel_density_hint;  // sqrt(uv_coverage / surface_area) when both are positive
+	bool grounded;              // true when world bounds touch the y = 0 ground plane
+	bool supported;             // true when connected to a grounded part via CONTACT/INTERSECTING
+}
+
+<* Pairwise contact, intersection, or near-gap relation between two parts. *>
+struct PartRelation
+{
+	String part_a;       // first part name, owned by `SceneLintReport.allocator`
+	String part_b;       // second part name, owned by `SceneLintReport.allocator`
+	ContactKind kind;    // relationship classification
+	double distance;     // surface separation in meters (0.0 for intersecting or touching)
+	double penetration;  // estimated max penetration depth in meters for INTERSECTING, else 0.0
+}
+
+<* One geometry, UV, or assembly diagnostic emitted by `lint_scene`. *>
+struct LintIssue
+{
+	String part;        // subject part name, owned by `SceneLintReport.allocator`
+	String other_part;  // peer part name for pairwise issues, or empty (owned when non-empty)
+	String code;        // machine-readable diagnostic code, owned by `SceneLintReport.allocator`
+	String severity;    // `"error"` or `"warning"`, owned by `SceneLintReport.allocator`
+	String message;     // human-readable explanation, owned by `SceneLintReport.allocator`
+}
+
+<* Complete scene lint report owning all per-part info, relations, and issues. *>
+struct SceneLintReport
+{
+	Allocator allocator;          // owner of all lists and owned strings
+	List {PartLintInfo} parts;    // visible parts in scene order
+	List {PartRelation} relations; // pairwise non-disjoint relations
+	List {LintIssue} issues;      // emitted diagnostics
+	sz total_parts;               // visible part count
+	sz total_tris;                // sum of triangulated face counts
+	sz total_verts;               // sum of vertex counts
+	sz draw_calls;                // sum of per-part distinct material draw buckets
+	sz unique_materials;          // distinct materials referenced across all visible parts
+}
+
+<*
+ Initialize an empty `SceneLintReport` backed by `allocator`.
+
+ @param [&out] self : "Report to initialize"
+ @param [&inout] allocator : "Owner allocator for all lists and strings"
+*>
+fn void SceneLintReport.init(&self, Allocator allocator)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.parts.init(allocator);
+	self.relations.init(allocator);
+	self.issues.init(allocator);
+}
+
+<*
+ Release all containers and owned strings in `self`.
+
+ @param [&inout] self : "Report to free"
+*>
+fn void SceneLintReport.free(&self)
+{
+	if (self.allocator == null) return;
+	foreach (&p : self.parts)
+	{
+		if (p.name.len > 0) alloc::free(self.allocator, p.name);
+	}
+	self.parts.free();
+
+	foreach (&r : self.relations)
+	{
+		if (r.part_a.len > 0) alloc::free(self.allocator, r.part_a);
+		if (r.part_b.len > 0) alloc::free(self.allocator, r.part_b);
+	}
+	self.relations.free();
+
+	foreach (&iss : self.issues)
+	{
+		if (iss.part.len > 0) alloc::free(self.allocator, iss.part);
+		if (iss.other_part.len > 0) alloc::free(self.allocator, iss.other_part);
+		if (iss.code.len > 0) alloc::free(self.allocator, iss.code);
+		if (iss.severity.len > 0) alloc::free(self.allocator, iss.severity);
+		if (iss.message.len > 0) alloc::free(self.allocator, iss.message);
+	}
+	self.issues.free();
+	*self = {};
+}
+
+// ============================================================================
+// Narrow-phase triangle geometry helpers
+// ============================================================================
+
+struct TriPairHit @private
+{
+	bool touches;
+	bool pierces;
+	double pierce_depth;
+}
+
+struct PairResult @private
+{
+	bool related;
+	ContactKind kind;
+	double distance;
+	double penetration;
+}
+
+fn bool aabb3d_overlaps_eps(Aabb3d a, Aabb3d b, double eps) @private @inline
+{
+	if (!a.valid || !b.valid) return false;
+	return a.min.x <= b.max.x + eps && a.max.x >= b.min.x - eps
+		&& a.min.y <= b.max.y + eps && a.max.y >= b.min.y - eps
+		&& a.min.z <= b.max.z + eps && a.max.z >= b.min.z - eps;
+}
+
+fn bool aabb3d_contains_point(Aabb3d box, Vec3d p) @private @inline
+{
+	return box.valid
+		&& p.x >= box.min.x && p.x <= box.max.x
+		&& p.y >= box.min.y && p.y <= box.max.y
+		&& p.z >= box.min.z && p.z <= box.max.z;
+}
+
+fn double tri_tri_distance(collision::TriangleVerts ta, collision::TriangleVerts tb) @private
+{
+	float min_sq = float::max;
+
+	for (sz k = 0; k < 3; k++)
+	{
+		Vec3 cp = tb.closest_point(ta[k]);
+		Vec3 d = ta[k] - cp;
+		float dsq = d.dot(d);
+		if (dsq < min_sq) min_sq = dsq;
+	}
+
+	for (sz k = 0; k < 3; k++)
+	{
+		Vec3 cp = ta.closest_point(tb[k]);
+		Vec3 d = tb[k] - cp;
+		float dsq = d.dot(d);
+		if (dsq < min_sq) min_sq = dsq;
+	}
+
+	for (sz ea = 0; ea < 3; ea++)
+	{
+		Vec3 a0 = ta[ea];
+		Vec3 a1 = ta[(ea + 1) % 3];
+		for (sz eb = 0; eb < 3; eb++)
+		{
+			Vec3 b0 = tb[eb];
+			Vec3 b1 = tb[(eb + 1) % 3];
+			Vec3 c1;
+			Vec3 c2;
+			collision::closest_points_segments(a0, a1, b0, b1, &c1, &c2);
+			Vec3 d = c1 - c2;
+			float dsq = d.dot(d);
+			if (dsq < min_sq) min_sq = dsq;
+		}
+	}
+
+	return math::sqrt((double)min_sq);
+}
+
+fn bool tri_plane_interval(Vec3d[3] v, double[3] d, Vec3d dir, double* lo, double* hi) @private
+{
+	double min_t = double::max;
+	double max_t = -double::max;
+	bool has_point = false;
+
+	for (sz k = 0; k < 3; k++)
+	{
+		if (math::abs(d[k]) <= 1e-9)
+		{
+			double s = dir.dot(v[k]);
+			if (s < min_t) min_t = s;
+			if (s > max_t) max_t = s;
+			has_point = true;
+		}
+
+		sz next = (k + 1) % 3;
+		if ((d[k] < 0.0 && d[next] > 0.0) || (d[k] > 0.0 && d[next] < 0.0))
+		{
+			double frac = d[k] / (d[k] - d[next]);
+			Vec3d p = v[k] + (v[next] - v[k]) * frac;
+			double s = dir.dot(p);
+			if (s < min_t) min_t = s;
+			if (s > max_t) max_t = s;
+			has_point = true;
+		}
+	}
+
+	if (!has_point) return false;
+	*lo = min_t;
+	*hi = max_t;
+	return true;
+}
+
+// Non-coplanar Moller line-interval test distinguishing flush boundary touch from transverse piercing.
+fn TriPairHit tri_tri_pierce_test(collision::TriangleVerts ta, collision::TriangleVerts tb, double pen_eps) @private
+{
+	Vec3d[3] a = { kmath::vec3f_to_d(ta[0]), kmath::vec3f_to_d(ta[1]), kmath::vec3f_to_d(ta[2]) };
+	Vec3d[3] b = { kmath::vec3f_to_d(tb[0]), kmath::vec3f_to_d(tb[1]), kmath::vec3f_to_d(tb[2]) };
+
+	Vec3d n1 = kmath::vec3d_safe_norm((a[1] - a[0]).cross(a[2] - a[0]));
+	Vec3d n2 = kmath::vec3d_safe_norm((b[1] - b[0]).cross(b[2] - b[0]));
+	if (n1.dot(n1) < 0.5 || n2.dot(n2) < 0.5) return {};
+
+	double[3] da = { n2.dot(a[0] - b[0]), n2.dot(a[1] - b[0]), n2.dot(a[2] - b[0]) };
+	double min_da = math::min(da[0], math::min(da[1], da[2]));
+	double max_da = math::max(da[0], math::max(da[1], da[2]));
+	if (min_da > 1e-7 || max_da < -1e-7) return {};
+
+	double[3] db = { n1.dot(b[0] - a[0]), n1.dot(b[1] - a[0]), n1.dot(b[2] - a[0]) };
+	double min_db = math::min(db[0], math::min(db[1], db[2]));
+	double max_db = math::max(db[0], math::max(db[1], db[2]));
+	if (min_db > 1e-7 || max_db < -1e-7) return {};
+
+	Vec3d dir = n1.cross(n2);
+	double dir_len_sq = dir.dot(dir);
+	if (dir_len_sq < 1e-12) return {};
+	dir = dir / math::sqrt(dir_len_sq);
+
+	double t1_lo = 0.0;
+	double t1_hi = 0.0;
+	double t2_lo = 0.0;
+	double t2_hi = 0.0;
+	if (!tri_plane_interval(a, da, dir, &t1_lo, &t1_hi)) return {};
+	if (!tri_plane_interval(b, db, dir, &t2_lo, &t2_hi)) return {};
+
+	double ov_lo = math::max(t1_lo, t2_lo);
+	double ov_hi = math::min(t1_hi, t2_hi);
+	if (ov_hi < ov_lo - 1e-7) return {};
+
+	TriPairHit hit = { .touches = true };
+	double d1_in = -min_da;
+	double d1_out = max_da;
+	double d2_in = -min_db;
+	double d2_out = max_db;
+
+	if (d1_in > 1e-6 && d1_out > 1e-6 && d2_in > 1e-6 && d2_out > 1e-6 && (ov_hi - ov_lo) > 1e-6)
+	{
+		double d1 = math::min(d1_in, d1_out);
+		double d2 = math::min(d2_in, d2_out);
+		double depth = math::min(d1, d2);
+		if (depth > pen_eps)
+		{
+			hit.pierces = true;
+			hit.pierce_depth = depth;
+		}
+	}
+
+	return hit;
+}
+
+fn double aabb_point_dist_sq(collision::Aabb3 box, Vec3d p) @private @inline
+{
+	double dx = 0.0;
+	if (p.x < (double)box.min.x) { dx = (double)box.min.x - p.x; }
+	else if (p.x > (double)box.max.x) { dx = p.x - (double)box.max.x; }
+
+	double dy = 0.0;
+	if (p.y < (double)box.min.y) { dy = (double)box.min.y - p.y; }
+	else if (p.y > (double)box.max.y) { dy = p.y - (double)box.max.y; }
+
+	double dz = 0.0;
+	if (p.z < (double)box.min.z) { dz = (double)box.min.z - p.z; }
+	else if (p.z > (double)box.max.z) { dz = p.z - (double)box.max.z; }
+
+	return dx * dx + dy * dy + dz * dz;
+}
+
+// Iterative nearer-child-first BVH query returning exact distance from `p` to the mesh surface.
+fn double point_to_bvh_distance(Vec3d p, collision::TriBVH* bvh) @private
+{
+	if (bvh == null || bvh.nodes.len() == 0) return double::max;
+
+	collision::BvhNode* nodes = bvh.nodes.entries;
+	uint[collision::BVH_STACK_DEPTH] node_stack;
+	double[collision::BVH_STACK_DEPTH] dist_stack;
+
+	double best_sq = double::max;
+	Vec3 pf = kmath::vec3d_to_f(p);
+
+	node_stack[0] = 0;
+	dist_stack[0] = aabb_point_dist_sq(nodes[0].aabb, p);
+	sz stack_size = 1;
+
+	while (stack_size > 0)
+	{
+		--stack_size;
+		if (dist_stack[stack_size] >= best_sq) continue;
+		collision::BvhNode* node = &nodes[node_stack[stack_size]];
+
+		if (node.is_leaf())
+		{
+			for (uint i = 0; i < node.count; i++)
+			{
+				collision::TriangleVerts tri = bvh.leaf_tri(node, i);
+				Vec3 cp = tri.closest_point(pf);
+				Vec3d diff = p - kmath::vec3f_to_d(cp);
+				double dsq = diff.dot(diff);
+				if (dsq < best_sq) best_sq = dsq;
+			}
+			continue;
+		}
+
+		uint left = (uint)(node - nodes) + 1;
+		uint right = node.first;
+		double dl = aabb_point_dist_sq(nodes[left].aabb, p);
+		double dr = aabb_point_dist_sq(nodes[right].aabb, p);
+
+		if (dl <= dr)
+		{
+			if (dr < best_sq) { node_stack[stack_size] = right; dist_stack[stack_size++] = dr; }
+			if (dl < best_sq) { node_stack[stack_size] = left; dist_stack[stack_size++] = dl; }
+		}
+		else
+		{
+			if (dl < best_sq) { node_stack[stack_size] = left; dist_stack[stack_size++] = dl; }
+			if (dr < best_sq) { node_stack[stack_size] = right; dist_stack[stack_size++] = dr; }
+		}
+	}
+
+	return best_sq < double::max ? math::sqrt(best_sq) : double::max;
+}
+
+fn bool ray_box_hits_d(collision::Aabb3 box, Vec3d orig, Vec3d inv_dir) @private @inline
+{
+	double tmin = 0.0;
+	double tmax = double::max;
+	double[3] bmin = { (double)box.min.x, (double)box.min.y, (double)box.min.z };
+	double[3] bmax = { (double)box.max.x, (double)box.max.y, (double)box.max.z };
+
+	for (sz i = 0; i < 3; i++)
+	{
+		double t1 = (bmin[i] - orig[i]) * inv_dir[i];
+		double t2 = (bmax[i] - orig[i]) * inv_dir[i];
+		if (t1 > t2)
+		{
+			double tmp = t1;
+			t1 = t2;
+			t2 = tmp;
+		}
+		if (t1 > tmin) tmin = t1;
+		if (t2 < tmax) tmax = t2;
+		if (tmin > tmax) return false;
+	}
+	return tmax >= 0.0;
+}
+
+fn bool ray_tri_hit_d(Vec3d orig, Vec3d dir, collision::TriangleVerts tri) @private @inline
+{
+	Vec3d v0 = kmath::vec3f_to_d(tri[0]);
+	Vec3d v1 = kmath::vec3f_to_d(tri[1]);
+	Vec3d v2 = kmath::vec3f_to_d(tri[2]);
+
+	Vec3d e1 = v1 - v0;
+	Vec3d e2 = v2 - v0;
+	Vec3d h = dir.cross(e2);
+	double det = e1.dot(h);
+	if (math::abs(det) < 1e-12) return false;
+
+	double inv_det = 1.0 / det;
+	Vec3d s = orig - v0;
+	double u = inv_det * s.dot(h);
+	if (u < 0.0 || u > 1.0) return false;
+
+	Vec3d q = s.cross(e1);
+	double v = inv_det * dir.dot(q);
+	if (v < 0.0 || u + v > 1.0) return false;
+
+	double t = inv_det * e2.dot(q);
+	return t > 1e-9;
+}
+
+fn sz count_ray_hits(collision::TriBVH* bvh, Vec3d orig, Vec3d dir) @private
+{
+	if (bvh == null || bvh.nodes.len() == 0) return 0;
+
+	Vec3d inv_dir = { 1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z };
+	collision::BvhNode* nodes = bvh.nodes.entries;
+	uint[collision::BVH_STACK_DEPTH] stack;
+	if (!ray_box_hits_d(nodes[0].aabb, orig, inv_dir)) return 0;
+
+	stack[0] = 0;
+	sz stack_size = 1;
+	sz hits = 0;
+
+	while (stack_size > 0)
+	{
+		collision::BvhNode* node = &nodes[stack[--stack_size]];
+		if (node.is_leaf())
+		{
+			for (uint i = 0; i < node.count; i++)
+			{
+				if (ray_tri_hit_d(orig, dir, bvh.leaf_tri(node, i))) hits++;
+			}
+			continue;
+		}
+
+		uint left = (uint)(node - nodes) + 1;
+		uint right = node.first;
+		if (ray_box_hits_d(nodes[right].aabb, orig, inv_dir)) stack[stack_size++] = right;
+		if (ray_box_hits_d(nodes[left].aabb, orig, inv_dir)) stack[stack_size++] = left;
+	}
+
+	return hits;
+}
+
+// 3-ray skewed majority parity avoids edge/vertex double-counting degeneracies.
+fn bool point_inside_bvh(Vec3d p, collision::TriBVH* bvh) @private
+{
+	Vec3d[3] dirs = {
+		kmath::vec3d_safe_norm({ 0.731043, 0.519281, 0.440423 }),
+		kmath::vec3d_safe_norm({ -0.418271, 0.803119, -0.424321 }),
+		kmath::vec3d_safe_norm({ 0.321947, -0.489123, -0.810622 }),
+	};
+
+	int odd_votes = 0;
+	foreach (dir : dirs)
+	{
+		if ((count_ray_hits(bvh, p, dir) & 1) == 1) odd_votes++;
+	}
+	return odd_votes >= 2;
+}
+
+// Probe sample points from `src` strictly inside watertight `dst` deeper than `pen_eps`.
+fn double check_mesh_containment(
+	collision::Mesh* src,
+	bool src_solid,
+	collision::Mesh* dst,
+	Aabb3d overlap_box,
+	double pen_eps
+) @private
+{
+	if (dst.bvh == null || src.triangles.len() == 0) return 0.0;
+
+	double max_depth = 0.0;
+	double nudge = math::min(pen_eps * 0.25, 1e-4);
+	Vec3[] src_verts = src.vertices.array_view();
+	sz tri_count = src.triangles.len();
+	sz tri_stride = tri_count > 256 ? tri_count / 256 : 1;
+
+	for (sz ti = 0; ti < tri_count; ti += tri_stride)
+	{
+		collision::Triangle tri = src.triangles[ti];
+		if (!tri.in_range(src_verts.len)) continue;
+		collision::TriangleVerts tv = tri.verts(src_verts);
+		Vec3d v0 = kmath::vec3f_to_d(tv[0]);
+		Vec3d v1 = kmath::vec3f_to_d(tv[1]);
+		Vec3d v2 = kmath::vec3f_to_d(tv[2]);
+		Vec3d n = kmath::vec3d_safe_norm((v1 - v0).cross(v2 - v0));
+		if (n.dot(n) < 0.5) continue;
+
+		Vec3d c = (v0 + v1 + v2) * (1.0 / 3.0);
+		Vec3d probe = src_solid ? (c - n * nudge) : c;
+		if (!aabb3d_contains_point(overlap_box, probe)) continue;
+		if (src_solid && !point_inside_bvh(probe, src.bvh)) continue;
+		if (!point_inside_bvh(probe, dst.bvh)) continue;
+
+		double depth = point_to_bvh_distance(probe, dst.bvh);
+		if (depth > pen_eps && depth > max_depth) max_depth = depth;
+	}
+
+	// Also check vertices of `src` inside the overlap box (catches deep corner overlaps).
+	sz vert_count = src_verts.len;
+	sz vert_stride = vert_count > 256 ? vert_count / 256 : 1;
+	for (sz vi = 0; vi < vert_count; vi += vert_stride)
+	{
+		Vec3d vp = kmath::vec3f_to_d(src_verts[vi]);
+		if (!aabb3d_contains_point(overlap_box, vp)) continue;
+		if (!point_inside_bvh(vp, dst.bvh)) continue;
+
+		double depth = point_to_bvh_distance(vp, dst.bvh);
+		if (depth > pen_eps && depth > max_depth) max_depth = depth;
+	}
+
+	return max_depth;
+}
+
+fn PairResult classify_pair(
+	collision::Mesh* mesh_a,
+	MeshInvariants* inv_a,
+	collision::Mesh* mesh_b,
+	MeshInvariants* inv_b,
+	double contact_eps,
+	double pen_eps,
+	double near_gap_eps
+) @private
+{
+	if (mesh_a.bvh == null || mesh_b.bvh == null) return {};
+	if (!aabb3d_overlaps_eps(inv_a.bounds, inv_b.bounds, near_gap_eps + 1e-5)) return {};
+
+	double min_dist = double::max;
+	double max_pen = 0.0;
+	bool penetrating = false;
+
+	Vec3[] verts_a = mesh_a.vertices.array_view();
+	foreach (tri_idx : mesh_a.triangles)
+	{
+		if (!tri_idx.in_range(verts_a.len)) continue;
+		collision::TriangleVerts ta = tri_idx.verts(verts_a);
+		double query_pad = math::min(near_gap_eps, min_dist) + 1e-4;
+		if (query_pad < pen_eps + 1e-4) query_pad = pen_eps + 1e-4;
+		collision::Aabb3 query_box = ta.aabb().grow((float)query_pad);
+
+		mesh_b.bvh.@foreach_triangle(query_box; collision::TriangleVerts tb)
+		{
+			TriPairHit hit = tri_tri_pierce_test(ta, tb, pen_eps);
+			if (hit.touches)
+			{
+				min_dist = 0.0;
+				if (hit.pierces)
+				{
+					penetrating = true;
+					if (hit.pierce_depth > max_pen) max_pen = hit.pierce_depth;
+				}
+			}
+			else if (min_dist > 0.0)
+			{
+				double d = tri_tri_distance(ta, tb);
+				if (d < min_dist) min_dist = d;
+			}
+		};
+	}
+
+	// Containment & flush-side overlap check when AABBs overlap strictly deeper than `pen_eps`.
+	Aabb3d overlap = {
+		.min = {
+			math::max(inv_a.bounds.min.x, inv_b.bounds.min.x),
+			math::max(inv_a.bounds.min.y, inv_b.bounds.min.y),
+			math::max(inv_a.bounds.min.z, inv_b.bounds.min.z),
+		},
+		.max = {
+			math::min(inv_a.bounds.max.x, inv_b.bounds.max.x),
+			math::min(inv_a.bounds.max.y, inv_b.bounds.max.y),
+			math::min(inv_a.bounds.max.z, inv_b.bounds.max.z),
+		},
+		.valid = true,
+	};
+
+	Vec3d ov_size = overlap.max - overlap.min;
+	if (!penetrating && ov_size.x > pen_eps && ov_size.y > pen_eps && ov_size.z > pen_eps)
+	{
+		bool solid_a = inv_a.watertight && inv_a.volume > 1e-12;
+		bool solid_b = inv_b.watertight && inv_b.volume > 1e-12;
+
+		if (solid_b)
+		{
+			double d = check_mesh_containment(mesh_a, solid_a, mesh_b, overlap, pen_eps);
+			if (d > pen_eps)
+			{
+				penetrating = true;
+				if (d > max_pen) max_pen = d;
+			}
+		}
+		if (solid_a)
+		{
+			double d = check_mesh_containment(mesh_b, solid_b, mesh_a, overlap, pen_eps);
+			if (d > pen_eps)
+			{
+				penetrating = true;
+				if (d > max_pen) max_pen = d;
+			}
+		}
+		if (!penetrating && solid_a && solid_b)
+		{
+			Vec3d mid = overlap.center();
+			if (point_inside_bvh(mid, mesh_a.bvh) && point_inside_bvh(mid, mesh_b.bvh))
+			{
+				double da = point_to_bvh_distance(mid, mesh_a.bvh);
+				double db = point_to_bvh_distance(mid, mesh_b.bvh);
+				double depth = math::min(da, db);
+				if (depth > pen_eps)
+				{
+					penetrating = true;
+					max_pen = depth;
+				}
+			}
+		}
+	}
+
+	if (penetrating)
+	{
+		return { .related = true, .kind = INTERSECTING, .distance = 0.0, .penetration = max_pen };
+	}
+	if (min_dist <= contact_eps)
+	{
+		return { .related = true, .kind = CONTACT, .distance = min_dist, .penetration = 0.0 };
+	}
+	if (min_dist <= near_gap_eps)
+	{
+		return { .related = true, .kind = NEAR_GAP, .distance = min_dist, .penetration = 0.0 };
+	}
+	return {};
+}
+
+// Build a world-space `collision::Mesh` directly from `PolyMesh` vertices (which are already in world space).
+fn collision::Mesh build_world_collision_mesh(PolyMesh* mesh, Allocator allocator) @private
+{
+	collision::Mesh col;
+	col.init(allocator, mesh.verts.len(), mesh.tri_count());
+
+	foreach (v : mesh.verts) col.vertices.push(kmath::vec3d_to_f(v));
+
+	sz vcount = mesh.verts.len();
+	foreach (f : mesh.faces)
+	{
+		if (f.count < 3) continue;
+		uint v0 = mesh.face_verts[f.start];
+		if ((sz)v0 >= vcount) continue;
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			uint v1 = mesh.face_verts[f.start + k];
+			uint v2 = mesh.face_verts[f.start + k + 1];
+			if ((sz)v1 >= vcount || (sz)v2 >= vcount) continue;
+			if (v0 == v1 || v1 == v2 || v2 == v0) continue;
+			col.triangles.push({ v0, v1, v2 });
+		}
+	}
+
+	if (col.vertices.len() > 0) col.aabb = col.get_aabb();
+	if (col.triangles.len() > 0) col.build_bvh();
+	return col;
+}
+
+fn double compute_uv_coverage(PolyMesh* mesh) @private
+{
+	if (mesh.uvs.len() == 0 || mesh.uvs.len() != mesh.face_verts.len()) return 0.0;
+	double total = 0.0;
+	foreach (f : mesh.faces)
+	{
+		if (f.count < 3) continue;
+		Vec2f u0 = mesh.uvs[f.start];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			Vec2f u1 = mesh.uvs[f.start + k];
+			Vec2f u2 = mesh.uvs[f.start + k + 1];
+			double e1x = (double)(u1.x - u0.x);
+			double e1y = (double)(u1.y - u0.y);
+			double e2x = (double)(u2.x - u0.x);
+			double e2y = (double)(u2.y - u0.y);
+			total += 0.5 * math::abs(e1x * e2y - e1y * e2x);
+		}
+	}
+	return total;
+}
+
+fn void push_issue(
+	SceneLintReport* report,
+	String part,
+	String other_part,
+	String code,
+	String severity,
+	String message
+) @private
+{
+	Allocator a = report.allocator;
+	report.issues.push({
+		.part = part.len > 0 ? part.copy(a) : "",
+		.other_part = other_part.len > 0 ? other_part.copy(a) : "",
+		.code = code.copy(a),
+		.severity = severity.copy(a),
+		.message = message.copy(a),
+	});
+}
+
+<*
+ Inspect all visible parts of `scene` for topology invariants, UV budget, pairwise
+ triangle-level contact/intersection/near-gap relations, and ground support.
+
+ The contact and support graph always runs over every visible part in `scene` so
+ single-part filtering (`opts.part_name`) still reflects neighbors accurately.
+
+ @param [&in] scene : "Scene to audit"
+ @param opts : "Tolerances and optional part filter"
+ @param [&inout] allocator : "Owner allocator for the returned report"
+
+ @return "Owned lint report; release with `SceneLintReport.free`"
+*>
+fn SceneLintReport lint_scene(
+	Scene* scene,
+	LintOptions opts = default_lint_options(),
+	Allocator allocator = mem
+)
+{
+	SceneLintReport report;
+	report.init(allocator);
+
+	double contact_eps = opts.contact_eps > 0.0 ? opts.contact_eps : DEFAULT_CONTACT_EPS;
+	double pen_eps = opts.penetration_eps > 0.0 ? opts.penetration_eps : DEFAULT_PENETRATION_EPS;
+	double near_gap_eps = opts.near_gap_eps > 0.0 ? opts.near_gap_eps : DEFAULT_NEAR_GAP_EPS;
+	if (near_gap_eps < contact_eps) near_gap_eps = contact_eps;
+
+	List {collision::Mesh} col_meshes;
+	col_meshes.init(mem, scene.parts.len());
+	defer
+	{
+		foreach (&cm : col_meshes) cm.free();
+		col_meshes.free();
+	}
+
+	@pool()
+	{
+		sz mat_slots = math::max(scene.materials.len(), (sz)1);
+		bool[] scene_mat_used = alloc::new_array(tmem, bool, mat_slots);
+		bool[] part_mat_used = alloc::new_array(tmem, bool, mat_slots);
+
+		// 1. Collect visible parts, compute invariants, UV coverage, material budgets, and BVHs.
+		foreach (scene_idx, &part : scene.parts)
+		{
+			if (part.hidden) continue;
+
+			MeshInvariants inv = check_invariants(&part.mesh);
+			foreach (&slot : part_mat_used) *slot = false;
+			sz mat_count = 0;
+			foreach (f : part.mesh.faces)
+			{
+				if (f.count < 3) continue;
+				sz mid = (sz)f.material < scene.materials.len() ? (sz)f.material : 0;
+				if (!part_mat_used[mid])
+				{
+					part_mat_used[mid] = true;
+					mat_count++;
+				}
+				if (!scene_mat_used[mid])
+				{
+					scene_mat_used[mid] = true;
+					report.unique_materials++;
+				}
+			}
+
+			bool has_uvs = part.mesh.uvs.len() > 0 && part.mesh.uvs.len() == part.mesh.face_verts.len();
+			double uv_cov = has_uvs ? compute_uv_coverage(&part.mesh) : 0.0;
+			double texel_hint = (has_uvs && inv.surface_area > 0.0) ? math::sqrt(uv_cov / inv.surface_area) : 0.0;
+			bool grounded = inv.bounds.valid && inv.bounds.min.y <= contact_eps && inv.bounds.max.y >= -contact_eps;
+
+			report.parts.push({
+				.scene_index = scene_idx,
+				.name = part.name.copy(allocator),
+				.inv = inv,
+				.material_count = mat_count,
+				.has_uvs = has_uvs,
+				.uv_coverage = uv_cov,
+				.texel_density_hint = texel_hint,
+				.grounded = grounded,
+				.supported = grounded,
+			});
+
+			report.total_parts++;
+			report.total_tris += inv.tris;
+			report.total_verts += inv.verts;
+			report.draw_calls += mat_count;
+
+			// Never build a BVH over non-finite coordinates.
+			if (inv.nan_verts == 0 && part.mesh.verts.len() > 0 && part.mesh.faces.len() > 0)
+			{
+				col_meshes.push(build_world_collision_mesh(&part.mesh, mem));
+			}
+			else
+			{
+				collision::Mesh empty_col;
+				col_meshes.push(empty_col);
+			}
+		}
+
+		sz vis_count = report.parts.len();
+		if (vis_count == 0) return report;
+
+		// 2. Pairwise narrow-phase classification and adjacency list for BFS support propagation.
+		List {sz}[] adj = alloc::new_array(tmem, List {sz}, vis_count);
+		for (sz i = 0; i < vis_count; i++) adj[i].tinit();
+
+		for (sz i = 0; i < vis_count; i++)
+		{
+			for (sz j = i + 1; j < vis_count; j++)
+			{
+				PairResult pr = classify_pair(
+					col_meshes.get_ref(i),
+					&report.parts.get_ref(i).inv,
+					col_meshes.get_ref(j),
+					&report.parts.get_ref(j).inv,
+					contact_eps,
+					pen_eps,
+					near_gap_eps
+				);
+				if (!pr.related) continue;
+
+				report.relations.push({
+					.part_a = report.parts[i].name.copy(allocator),
+					.part_b = report.parts[j].name.copy(allocator),
+					.kind = pr.kind,
+					.distance = pr.distance,
+					.penetration = pr.penetration,
+				});
+
+				if (pr.kind == CONTACT || pr.kind == INTERSECTING)
+				{
+					adj[i].push(j);
+					adj[j].push(i);
+				}
+			}
+		}
+
+		// 3. BFS from grounded parts over CONTACT and INTERSECTING edges.
+		List {sz} queue;
+		queue.tinit(vis_count);
+		bool any_grounded = false;
+		for (sz i = 0; i < vis_count; i++)
+		{
+			if (report.parts[i].grounded)
+			{
+				any_grounded = true;
+				queue.push(i);
+			}
+		}
+
+		sz head = 0;
+		while (head < queue.len())
+		{
+			sz u = queue[head++];
+			foreach (v : adj[u])
+			{
+				if (report.parts[v].supported) continue;
+				report.parts.get_ref(v).supported = true;
+				queue.push(v);
+			}
+		}
+
+		// 4. Emit per-part issues (filtered by `opts.part_name` when non-empty).
+		foreach (&info : report.parts)
+		{
+			if (opts.part_name.len > 0 && info.name != opts.part_name) continue;
+
+			MeshInvariants inv = info.inv;
+			if (!inv.watertight)
+			{
+				String msg = string::tformat(
+					"Part '%s' is not watertight (boundary_edges=%d, non_manifold_edges=%d)",
+					info.name,
+					inv.boundary_edges,
+					inv.non_manifold_edges
+				);
+				push_issue(&report, info.name, "", "non_watertight", "error", msg);
+			}
+			if (inv.nan_verts > 0)
+			{
+				String msg = string::tformat("Part '%s' has %d non-finite vertex coordinate(s)", info.name, inv.nan_verts);
+				push_issue(&report, info.name, "", "nan_verts", "error", msg);
+			}
+			if (inv.degenerate_faces > 0)
+			{
+				String msg = string::tformat("Part '%s' has %d degenerate face(s)", info.name, inv.degenerate_faces);
+				push_issue(&report, info.name, "", "degenerate_faces", "error", msg);
+			}
+			if (inv.volume <= 1e-12)
+			{
+				String msg = string::tformat("Part '%s' has zero or non-positive volume (%.6g)", info.name, inv.volume);
+				push_issue(&report, info.name, "", "zero_volume", "error", msg);
+			}
+			if (inv.bounds.valid && !info.supported)
+			{
+				if (inv.bounds.min.y > contact_eps)
+				{
+					String msg = string::tformat(
+						"Part '%s' is floating above ground y=0 (min.y=%.4g)",
+						info.name,
+						inv.bounds.min.y
+					);
+					push_issue(&report, info.name, "", "floating", "warning", msg);
+				}
+				else if (vis_count > 1 && any_grounded)
+				{
+					String msg = string::tformat("Part '%s' is disjoint from grounded assembly", info.name);
+					push_issue(&report, info.name, "", "disjoint", "warning", msg);
+				}
+			}
+			if (info.has_uvs && info.uv_coverage > 1.05)
+			{
+				String msg = string::tformat(
+					"Part '%s' has overlapping UVs (coverage=%.3f > 1.0)",
+					info.name,
+					info.uv_coverage
+				);
+				push_issue(&report, info.name, "", "uv_overlap", "warning", msg);
+			}
+		}
+
+		// 5. Emit pairwise assembly issues once per pair touching the active filter.
+		foreach (&rel : report.relations)
+		{
+			if (opts.part_name.len > 0 && rel.part_a != opts.part_name && rel.part_b != opts.part_name) continue;
+			switch (rel.kind)
+			{
+				case CONTACT:
+					break;
+				case INTERSECTING:
+					String msg = string::tformat(
+						"Parts '%s' and '%s' intersect (penetration=%.4gm)",
+						rel.part_a,
+						rel.part_b,
+						rel.penetration
+					);
+					push_issue(&report, rel.part_a, rel.part_b, "intersecting", "warning", msg);
+				case NEAR_GAP:
+					String msg = string::tformat(
+						"Parts '%s' and '%s' have a small gap (distance=%.4gm)",
+						rel.part_a,
+						rel.part_b,
+						rel.distance
+					);
+					push_issue(&report, rel.part_a, rel.part_b, "near_gap", "warning", msg);
+			}
+		}
+	};
+
+	return report;
+}

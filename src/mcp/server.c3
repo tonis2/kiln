@@ -26,9 +26,6 @@ const String KILN_VERSION = "0.1.0";
 <* MCP tool handler error excuses. *>
 excuse TOOL_BAD_ARGS, TOOL_FAILED, TOOL_PATH_FORBIDDEN;
 
-<* Contact tolerance in meters for AABB ground and neighbor lint checks. *>
-const double LINT_TOUCH_EPS @private = 1e-3;
-
 <*
  Host state passed to MCP tool handlers. Must outlive the `mcp::Server`.
 *>
@@ -36,8 +33,28 @@ struct ServerHost
 {
 	<* Active `.kiln` evaluator owning the scene, variables, macros, and checkpoints. *>
 	lang::Evaluator* evaluator;
-	<* Optional directory sandbox for file writes; empty means unrestricted. *>
+	<* Optional directory sandbox for file writes and non-`std/` imports; empty means unrestricted. *>
 	String root_dir;
+}
+
+<*
+ Initialize `self` with `evaluator` and optional sandbox `root_dir`, wiring sandbox and base directory onto `evaluator`.
+
+ @param [&out] self : "ServerHost to initialize"
+ @param [&inout] evaluator : "Active evaluator instance"
+ @param [in] root_dir : "Optional sandbox root directory (empty disables sandboxing)"
+*>
+fn void ServerHost.init(&self, lang::Evaluator* evaluator, String root_dir = "")
+{
+	*self = {
+		.evaluator = evaluator,
+		.root_dir = root_dir,
+	};
+	if (root_dir.len > 0)
+	{
+		evaluator.set_sandbox_root(root_dir);
+		evaluator.set_base_dir(root_dir);
+	}
 }
 
 const String SCHEMA_EVAL @private =
@@ -51,6 +68,7 @@ const String SCHEMA_EVAL @private =
 	`"wireframe":{"type":"boolean","description":"Overlay triangle wireframe edges on the preview (default false)."},`
 	`"export_path":{"type":"string","description":"Optional .glb path to export immediately when eval succeeds."},`
 	`"merge":{"type":"boolean","description":"Merge all visible parts into one glTF mesh/node when exporting (default false)."},`
+	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","coacd","mesh","auto"],"description":"Optional KHR_physics_rigid_bodies collider mode for .glb export (default 'none')."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..2048; 0 disables baking, default 0)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv"],"description":"Preview output channel (default shaded; non-shaded channels auto-bake)."},`
@@ -61,8 +79,8 @@ const String SCHEMA_EVAL @private =
 const String SCHEMA_INSPECT @private =
 	`{"type":"object","properties":{`
 	`"part":{"type":"string","description":"Optional part name to inspect; omit for all visible parts."},`
-	`"topic":{"type":"string","enum":["core","modeling","selectors","curves","deform","materials","presets","uv","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
-	`"lint":{"type":"boolean","description":"Include geometric and assembly lint checks (default false)."}`
+	`"topic":{"type":"string","enum":["core","modeling","booleans","sculpt","selectors","curves","deform","materials","presets","uv","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
+	`"lint":{"type":"boolean","description":"Include triangle-level assembly contacts and geometry/assembly lint checks (default false)."}`
 	`}}`;
 
 const String SCHEMA_EXPORT @private =
@@ -70,6 +88,7 @@ const String SCHEMA_EXPORT @private =
 	`"path":{"type":"string","description":"Destination .glb file path."},`
 	`"part":{"type":"string","description":"Optional part name to export; omit for all visible parts."},`
 	`"merge":{"type":"boolean","description":"Merge visible parts into one glTF mesh/node (default false)."},`
+	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","coacd","mesh","auto"],"description":"Optional KHR_physics_rigid_bodies collider mode for .glb export (default 'none')."},`
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
 	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..2048; 0 exports flat materials, default 0)."},`
@@ -94,6 +113,12 @@ const String SCHEMA_TX @private =
 *>
 fn mcp::Server new_mcp_server(ServerHost* host)
 {
+	if (host != null && host.evaluator != null && host.root_dir.len > 0)
+	{
+		host.evaluator.set_sandbox_root(host.root_dir);
+		host.evaluator.set_base_dir(host.root_dir);
+	}
+
 	mcp::Server server = mcp::new_server({
 		.name = "kiln",
 		.version = KILN_VERSION,
@@ -112,8 +137,8 @@ fn mcp::Server new_mcp_server(ServerHost* host)
 
 	server.add_tool({
 		.name = "inspect",
-		.description = "Inspect scene topology, bounds, UVs, volume, materials, and optional geometry/assembly lint "
-			"checks — or pass `topic` (core, modeling, selectors, curves, deform, materials, presets, uv, expressions, mcp) to read concise .kiln docs.",
+		.description = "Inspect scene topology, bounds, UV coverage, texel density, budget summary, materials, and optional triangle-level contacts/lint "
+			"checks — or pass `topic` (core, modeling, booleans, sculpt, selectors, curves, deform, materials, presets, uv, expressions, mcp) to read concise .kiln docs.",
 		.input_schema = SCHEMA_INSPECT,
 		.handler = &tool_inspect,
 		.user_data = host,
@@ -240,13 +265,15 @@ fn void append_export_stats_fields(DString* out, String path_str, GlbExportStats
 	out.append_string(`"path":`);
 	append_json_string(out, path_str);
 	out.appendf(
-		`,"nodes":%d,"meshes":%d,"primitives":%d,"materials":%d,"vertices":%d,"triangles":%d,"bytes":%d`,
+		`,"nodes":%d,"meshes":%d,"primitives":%d,"materials":%d,"vertices":%d,"triangles":%d,"colliders":%d,"collider_meshes":%d,"bytes":%d`,
 		stats.nodes,
 		stats.meshes,
 		stats.primitives,
 		stats.materials,
 		stats.vertices,
 		stats.triangles,
+		stats.colliders,
+		stats.collider_meshes,
 		stats.bytes
 	);
 }
@@ -430,41 +457,74 @@ fn bool scene_has_visible_geometry(mesh::Scene* scene) @private
 // Inspection & lint formatting (shared by MCP `inspect` and CLI `kiln inspect`)
 // ============================================================================
 
-fn bool aabb_touches_ground(Aabb3d box) @private @inline
+fn void append_part_inspect_json(
+	DString* out,
+	ScenePart* part,
+	MeshInvariants inv,
+	bool has_uvs,
+	double uv_coverage,
+	double texel_density,
+	sz material_count,
+	bool grounded,
+	bool supported
+) @private
 {
-	return box.valid && box.min.y <= LINT_TOUCH_EPS && box.max.y >= -LINT_TOUCH_EPS;
-}
+	Vec3d bmin = inv.bounds.valid ? inv.bounds.min : (Vec3d){ 0, 0, 0 };
+	Vec3d bmax = inv.bounds.valid ? inv.bounds.max : (Vec3d){ 0, 0, 0 };
 
-fn bool aabb_touches(Aabb3d a, Aabb3d b) @private @inline
-{
-	if (!a.valid || !b.valid) return false;
-	return a.min.x <= b.max.x + LINT_TOUCH_EPS && a.max.x >= b.min.x - LINT_TOUCH_EPS
-		&& a.min.y <= b.max.y + LINT_TOUCH_EPS && a.max.y >= b.min.y - LINT_TOUCH_EPS
-		&& a.min.z <= b.max.z + LINT_TOUCH_EPS && a.max.z >= b.min.z - LINT_TOUCH_EPS;
-}
-
-fn void append_lint_issue(DString* out, sz* count, String part_name, String code, String message) @private
-{
-	if (*count > 0) out.append_char(',');
-	(*count)++;
-	out.append_string(`{"part":`);
-	append_json_string(out, part_name);
-	out.append_string(`,"code":`);
-	append_json_string(out, code);
-	out.append_string(`,"message":`);
-	append_json_string(out, message);
-	out.append_char('}');
+	out.append_string(`{"name":`);
+	append_json_string(out, part.name);
+	out.appendf(
+		`,"verts":%d,"faces":%d,"tris":%d,"edges":%d,"watertight":%s,"consistent_winding":%s,"ok":%s,`
+		`"boundary_edges":%d,"non_manifold_edges":%d,"genus":%d,"volume":`,
+		inv.verts,
+		inv.faces,
+		inv.tris,
+		inv.edges,
+		inv.watertight ? "true" : "false",
+		inv.consistent_winding ? "true" : "false",
+		inv.ok ? "true" : "false",
+		inv.boundary_edges,
+		inv.non_manifold_edges,
+		inv.genus
+	);
+	append_json_num(out, inv.volume);
+	out.append_string(`,"surface_area":`);
+	append_json_num(out, inv.surface_area);
+	out.append_string(`,"min":`);
+	append_json_vec3(out, bmin);
+	out.append_string(`,"max":`);
+	append_json_vec3(out, bmax);
+	out.append_string(`,"size":`);
+	append_json_vec3(out, inv.bounds.size());
+	out.append_string(`,"center":`);
+	append_json_vec3(out, inv.bounds.center());
+	out.append_string(`,"pivot":`);
+	append_json_vec3(out, part.mesh.pivot);
+	out.append_string(`,"has_uvs":`);
+	out.append_string(has_uvs ? "true" : "false");
+	out.append_string(`,"uv_coverage":`);
+	append_json_num(out, uv_coverage);
+	out.append_string(`,"texel_density":`);
+	append_json_num(out, texel_density);
+	out.appendf(
+		`,"material_count":%d,"grounded":%s,"supported":%s}`,
+		material_count,
+		grounded ? "true" : "false",
+		supported ? "true" : "false"
+	);
 }
 
 <*
- Format scene geometry invariants, materials, and optional assembly lint checks as JSON.
+ Format scene geometry invariants, budget summary, materials, and optional triangle-level
+ contacts and lint diagnostics as JSON.
 
  Shared by the MCP `inspect` tool and the `kiln inspect` CLI subcommand so both
  surfaces produce identical output.
 
  @param [&in] scene : "Scene to inspect"
  @param part_name : "Optional part name to filter to; empty inspects all visible parts"
- @param lint : "When true, append a `lint` array of geometry and floating/disjoint issues"
+ @param lint : "When true, append `lint` diagnostics and pairwise `contacts` arrays"
  @param [&inout] allocator : "Allocator owning the returned JSON string"
  @param [in] tex_programs : "Optional compiled Tex-Pipe shader map used to mark procedural materials"
 
@@ -478,75 +538,50 @@ fn String format_inspect_json(
 	HashMap {mesh::MatId, tex::TexProgram}* tex_programs = null
 )
 {
-	// Keep the output buffer on `mem` outside `@pool` so callers may safely pass `tmem`.
+	// Keep the output buffer and lint report on `mem` outside `@pool` so callers may safely pass `tmem`.
 	DString out;
 	out.init(mem, 2048);
 	defer out.free();
 
+	mesh::LintOptions lopts = mesh::default_lint_options();
+	lopts.part_name = part_name;
+	mesh::SceneLintReport report = mesh::lint_scene(scene, lopts, mem);
+	defer report.free();
+
 	@pool()
 	{
-		// Collect inspected part indices and their invariants once so both `parts` and `lint` reuse them.
-		List {sz} inspected;
-		inspected.tinit(scene.parts.len());
-		List {MeshInvariants} invs;
-		invs.tinit(scene.parts.len());
-
-		foreach (i, &part : scene.parts)
+		out.append_string(`{"parts":[`);
+		sz written_parts = 0;
+		foreach (&info : report.parts)
 		{
-			if (part_name.len > 0)
+			if (part_name.len > 0 && info.name != part_name) continue;
+			if (written_parts++ > 0) out.append_char(',');
+			ScenePart* part = scene.parts.get_ref(info.scene_index);
+			append_part_inspect_json(
+				&out,
+				part,
+				info.inv,
+				info.has_uvs,
+				info.uv_coverage,
+				info.texel_density_hint,
+				info.material_count,
+				info.grounded,
+				info.supported
+			);
+		}
+		// Fallback when caller explicitly inspects a hidden part (excluded from `report.parts`).
+		if (part_name.len > 0 && written_parts == 0)
+		{
+			foreach (&part : scene.parts)
 			{
 				if (part.name != part_name) continue;
+				MeshInvariants inv = mesh::check_invariants(&part.mesh);
+				bool has_uvs = part.mesh.uvs.len() > 0 && part.mesh.uvs.len() == part.mesh.face_verts.len();
+				append_part_inspect_json(&out, part, inv, has_uvs, 0.0, 0.0, 0, false, false);
+				break;
 			}
-			else if (part.hidden)
-			{
-				continue;
-			}
-			inspected.push(i);
-			invs.push(mesh::check_invariants(&part.mesh));
 		}
 
-		out.append_string(`{"parts":[`);
-		foreach (k, part_idx : inspected)
-		{
-			if (k > 0) out.append_char(',');
-			ScenePart* part = scene.parts.get_ref(part_idx);
-			MeshInvariants inv = invs[k];
-			Vec3d bmin = inv.bounds.valid ? inv.bounds.min : (Vec3d){ 0, 0, 0 };
-			Vec3d bmax = inv.bounds.valid ? inv.bounds.max : (Vec3d){ 0, 0, 0 };
-
-			out.append_string(`{"name":`);
-			append_json_string(&out, part.name);
-			out.appendf(
-				`,"verts":%d,"faces":%d,"tris":%d,"edges":%d,"watertight":%s,"consistent_winding":%s,`
-				`"boundary_edges":%d,"non_manifold_edges":%d,"genus":%d,"volume":`,
-				inv.verts,
-				inv.faces,
-				inv.tris,
-				inv.edges,
-				inv.watertight ? "true" : "false",
-				inv.consistent_winding ? "true" : "false",
-				inv.boundary_edges,
-				inv.non_manifold_edges,
-				inv.genus
-			);
-			append_json_num(&out, inv.volume);
-			out.append_string(`,"surface_area":`);
-			append_json_num(&out, inv.surface_area);
-			out.append_string(`,"min":`);
-			append_json_vec3(&out, bmin);
-			out.append_string(`,"max":`);
-			append_json_vec3(&out, bmax);
-			out.append_string(`,"size":`);
-			append_json_vec3(&out, inv.bounds.size());
-			out.append_string(`,"center":`);
-			append_json_vec3(&out, inv.bounds.center());
-			out.append_string(`,"pivot":`);
-			append_json_vec3(&out, part.mesh.pivot);
-			bool has_uvs = part.mesh.uvs.len() > 0 && part.mesh.uvs.len() == part.mesh.face_verts.len();
-			out.append_string(`,"has_uvs":`);
-			out.append_string(has_uvs ? "true" : "false");
-			out.append_char('}');
-		}
 		out.append_string(`],"materials":[`);
 
 		foreach (i, mat : scene.materials)
@@ -578,125 +613,56 @@ fn String format_inspect_json(
 			out.append_string(is_procedural ? "true" : "false");
 			out.append_char('}');
 		}
-		out.append_char(']');
+
+		out.appendf(
+			`],"summary":{"parts":%d,"tris":%d,"verts":%d,"draw_calls":%d,"materials":%d}`,
+			report.total_parts,
+			report.total_tris,
+			report.total_verts,
+			report.draw_calls,
+			report.unique_materials
+		);
 
 		if (lint)
 		{
-			// Build full visible-scene AABB support graph so single-part lint still knows its neighbors.
-			List {sz} vis_parts;
-			vis_parts.tinit(scene.parts.len());
-			List {Aabb3d} vis_boxes;
-			vis_boxes.tinit(scene.parts.len());
-
-			foreach (i, &part : scene.parts)
-			{
-				if (part.hidden) continue;
-				Aabb3d bb = part.mesh.aabb();
-				if (!bb.valid) continue;
-				vis_parts.push(i);
-				vis_boxes.push(bb);
-			}
-
-			sz vis_count = vis_parts.len();
-			bool[] grounded = vis_count > 0 ? alloc::new_array(tmem, bool, vis_count) : {};
-			List {sz} queue;
-			queue.tinit(vis_count);
-
-			for (sz i = 0; i < vis_count; i++)
-			{
-				if (aabb_touches_ground(vis_boxes[i]))
-				{
-					grounded[i] = true;
-					queue.push(i);
-				}
-			}
-
-			sz head = 0;
-			while (head < queue.len())
-			{
-				sz u = queue[head++];
-				for (sz v = 0; v < vis_count; v++)
-				{
-					if (grounded[v]) continue;
-					if (aabb_touches(vis_boxes[u], vis_boxes[v]))
-					{
-						grounded[v] = true;
-						queue.push(v);
-					}
-				}
-			}
-
 			out.append_string(`,"lint":[`);
-			sz issue_count = 0;
-
-			foreach (k, part_idx : inspected)
+			foreach (i, &iss : report.issues)
 			{
-				ScenePart* part = scene.parts.get_ref(part_idx);
-				MeshInvariants inv = invs[k];
-
-				if (!inv.watertight)
+				if (i > 0) out.append_char(',');
+				out.append_string(`{"part":`);
+				append_json_string(&out, iss.part);
+				if (iss.other_part.len > 0)
 				{
-					String msg = string::tformat(
-						"Part '%s' is not watertight (boundary_edges=%d, non_manifold_edges=%d)",
-						part.name,
-						inv.boundary_edges,
-						inv.non_manifold_edges
-					);
-					append_lint_issue(&out, &issue_count, part.name, "non_watertight", msg);
+					out.append_string(`,"other_part":`);
+					append_json_string(&out, iss.other_part);
 				}
-				if (inv.nan_verts > 0)
-				{
-					String msg = string::tformat("Part '%s' has %d non-finite vertex coordinate(s)", part.name, inv.nan_verts);
-					append_lint_issue(&out, &issue_count, part.name, "nan_verts", msg);
-				}
-				if (inv.degenerate_faces > 0)
-				{
-					String msg = string::tformat("Part '%s' has %d degenerate face(s)", part.name, inv.degenerate_faces);
-					append_lint_issue(&out, &issue_count, part.name, "degenerate_faces", msg);
-				}
-				if (inv.volume <= 1e-12)
-				{
-					String msg = string::tformat("Part '%s' has zero or non-positive volume (%.6g)", part.name, inv.volume);
-					append_lint_issue(&out, &issue_count, part.name, "zero_volume", msg);
-				}
-				if (inv.bounds.valid)
-				{
-					bool is_grounded = aabb_touches_ground(inv.bounds);
-					bool touches_other = false;
-
-					for (sz v = 0; v < vis_count; v++)
-					{
-						if (vis_parts[v] == part_idx)
-						{
-							if (grounded[v]) is_grounded = true;
-							continue;
-						}
-						if (aabb_touches(inv.bounds, vis_boxes[v]))
-						{
-							touches_other = true;
-							if (grounded[v]) is_grounded = true;
-						}
-					}
-
-					if (!is_grounded)
-					{
-						String msg = touches_other
-							? string::tformat("Part '%s' is floating above ground y=0 (min.y=%.4g)", part.name, inv.bounds.min.y)
-							: string::tformat(
-								"Part '%s' is floating and disjoint from ground y=0 and other parts (min.y=%.4g)",
-								part.name,
-								inv.bounds.min.y
-							);
-						append_lint_issue(&out, &issue_count, part.name, "floating", msg);
-					}
-					else if (vis_count > 1 && !touches_other)
-					{
-						String msg = string::tformat("Part '%s' is disjoint from all other visible parts", part.name);
-						append_lint_issue(&out, &issue_count, part.name, "disjoint", msg);
-					}
-				}
+				out.append_string(`,"code":`);
+				append_json_string(&out, iss.code);
+				out.append_string(`,"severity":`);
+				append_json_string(&out, iss.severity);
+				out.append_string(`,"message":`);
+				append_json_string(&out, iss.message);
+				out.append_char('}');
 			}
+			out.append_string(`],"contacts":[`);
 
+			sz rel_written = 0;
+			foreach (&rel : report.relations)
+			{
+				if (part_name.len > 0 && rel.part_a != part_name && rel.part_b != part_name) continue;
+				if (rel_written++ > 0) out.append_char(',');
+				out.append_string(`{"a":`);
+				append_json_string(&out, rel.part_a);
+				out.append_string(`,"b":`);
+				append_json_string(&out, rel.part_b);
+				out.append_string(`,"kind":`);
+				append_json_string(&out, rel.kind.label());
+				out.append_string(`,"distance":`);
+				append_json_num(&out, rel.distance);
+				out.append_string(`,"penetration":`);
+				append_json_num(&out, rel.penetration);
+				out.append_char('}');
+			}
 			out.append_char(']');
 		}
 
@@ -734,12 +700,19 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	bool wireframe = opt_bool(args, "wireframe", false, detail)!;
 	String export_path_raw = opt_string(args, "export_path", "", detail)!;
 	bool merge = opt_bool(args, "merge", false, detail)!;
+	String collider_str = opt_string(args, "collider", "none", detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
 	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
 	String channel_str = opt_string(args, "channel", "shaded", detail)!;
 	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
 	String preset_str = opt_string(args, "preset", "", detail)!;
 
+	glb::ColliderMode? parsed_collider = glb::parse_collider_mode(collider_str);
+	if (catch parsed_collider)
+	{
+		detail.appendf("invalid collider `%s`: expected none, box, sphere, capsule, convex, coacd, mesh, or auto", collider_str);
+		return TOOL_BAD_ARGS~;
+	}
 	PreviewView? parsed_view = preview::parse_view(view_str);
 	if (catch parsed_view)
 	{
@@ -794,6 +767,12 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		resolved_maps_dir = resolve_write_path(host, maps_dir_raw, tmem, detail)!;
 	}
 
+	if (host.root_dir.len > 0 && host.evaluator.sandbox_root != host.root_dir)
+	{
+		host.evaluator.set_sandbox_root(host.root_dir);
+		host.evaluator.set_base_dir(host.root_dir);
+	}
+
 	EvalResult res = host.evaluator.eval(code);
 	defer res.free();
 
@@ -839,7 +818,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		GlbExportStats? stats = glb::export_glb(
 			&host.evaluator.scene,
 			resolved_export_path,
-			{ .merge_all = merge, .baked = has_baked ? &baked : null }
+			{ .merge_all = merge, .baked = has_baked ? &baked : null, .collider_mode = parsed_collider }
 		);
 		if (catch err = stats)
 		{
@@ -1017,6 +996,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 
 	String part_name = opt_string(args, "part", "", detail)!;
 	bool merge = opt_bool(args, "merge", false, detail)!;
+	String collider_str = opt_string(args, "collider", "none", detail)!;
 	String preview_path_raw = opt_string(args, "preview_path", "", detail)!;
 	String view_str = opt_string(args, "view", "quad", detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
@@ -1025,6 +1005,12 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
 	String preset_str = opt_string(args, "preset", "", detail)!;
 
+	glb::ColliderMode? parsed_collider = glb::parse_collider_mode(collider_str);
+	if (catch parsed_collider)
+	{
+		detail.appendf("invalid collider `%s`: expected none, box, sphere, capsule, convex, coacd, mesh, or auto", collider_str);
+		return TOOL_BAD_ARGS~;
+	}
 	PreviewView? parsed_view = preview::parse_view(view_str);
 	if (catch parsed_view)
 	{
@@ -1117,7 +1103,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	GlbExportStats? stats = glb::export_glb(
 		&host.evaluator.scene,
 		resolved_path,
-		{ .part_name = part_name, .merge_all = merge, .baked = has_baked ? &baked : null }
+		{ .part_name = part_name, .merge_all = merge, .baked = has_baked ? &baked : null, .collider_mode = parsed_collider }
 	);
 	if (catch err = stats)
 	{

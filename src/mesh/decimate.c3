@@ -1,0 +1,1347 @@
+<*
+ Garland-Heckbert (1997) Quadric Error Metric (QEM) iterative edge-collapse mesh decimation.
+
+ Preserves 2-manifold topology and Euler genus via the exact simplicial link condition,
+ prevents triangle fold-over and zero-area faces, and protects open boundaries, material
+ boundaries, UV seams, and sharp creases.
+*>
+module kiln::mesh;
+
+import std::collections::list;
+import std::collections::map;
+import std::math;
+import std::math::vector;
+import kiln::kmath;
+
+<* Returned when decimation receives invalid target counts, ratio, error limit, or sharp angle. *>
+excuse INVALID_DECIMATE_ARGS;
+
+<* Configuration for Garland-Heckbert QEM mesh decimation. *>
+struct DecimateOptions
+{
+	sz target_tris;          // explicit target triangle count (> 0 overrides `ratio`; 0 uses `ratio`)
+	double ratio;            // fraction of input triangles to retain in `(0.0, 1.0]` when `target_tris == 0`
+	double max_error;        // stop once cheapest collapse exceeds this quadric error (`0.0` = unlimited)
+	bool preserve_boundary;  // anchor open mesh boundary edges and prevent boundary drift
+	bool preserve_uv;        // penalize UV seam drift and interpolate UVs independently per seam side
+	bool preserve_materials; // penalize material boundary drift and prevent deleting any material
+	double sharp_angle_deg;  // dihedral angle threshold in `[0, 180]` degrees (`0` or `180` disables crease locking)
+}
+
+const double DEC_BOUNDARY_WEIGHT @local = 100.0;
+const double DEC_MATERIAL_WEIGHT @local = 50.0;
+const double DEC_UV_SEAM_WEIGHT @local = 25.0;
+const double DEC_SHARP_WEIGHT @local = 10.0;
+const double DEC_MIN_TRI_AREA @local = 1e-11;
+const double DEC_MIN_NORMAL_DOT @local = 0.2;
+const float DEC_UV_SEAM_EPS @local = 1e-5f;
+
+<*
+ Build default QEM decimation options (50% target ratio, boundary/UV/material/35-degree crease preservation).
+
+ @return "Default decimation options"
+*>
+fn DecimateOptions default_decimate_options()
+{
+	return {
+		.target_tris = 0,
+		.ratio = 0.5,
+		.max_error = 0.0,
+		.preserve_boundary = true,
+		.preserve_uv = true,
+		.preserve_materials = true,
+		.sharp_angle_deg = 35.0,
+	};
+}
+
+// Symmetric 4x4 error quadric stored as upper-triangular entries:
+// [q00, q01, q02, q03, q11, q12, q13, q22, q23, q33].
+struct SymMat4 @local
+{
+	double[10] m;
+}
+
+fn SymMat4 sym_mat4_plane(Vec3d n, double d, double weight) @local @inline
+{
+	return {
+		.m = {
+			weight * n.x * n.x,
+			weight * n.x * n.y,
+			weight * n.x * n.z,
+			weight * n.x * d,
+			weight * n.y * n.y,
+			weight * n.y * n.z,
+			weight * n.y * d,
+			weight * n.z * n.z,
+			weight * n.z * d,
+			weight * d * d,
+		},
+	};
+}
+
+fn SymMat4 SymMat4.add(self, SymMat4 b) @inline
+{
+	SymMat4 out;
+	for (sz i = 0; i < 10; i++) out.m[i] = self.m[i] + b.m[i];
+	return out;
+}
+
+fn double SymMat4.eval(self, Vec3d v) @inline
+{
+	double x = v.x;
+	double y = v.y;
+	double z = v.z;
+	double err =
+		self.m[0] * x * x + 2.0 * self.m[1] * x * y + 2.0 * self.m[2] * x * z + 2.0 * self.m[3] * x +
+		self.m[4] * y * y + 2.0 * self.m[5] * y * z + 2.0 * self.m[6] * y +
+		self.m[7] * z * z + 2.0 * self.m[8] * z +
+		self.m[9];
+	return err < 0.0 ? 0.0 : err;
+}
+
+fn bool SymMat4.solve_optimal(self, Vec3d* out_p)
+{
+	double m0 = self.m[0];
+	double m1 = self.m[1];
+	double m2 = self.m[2];
+	double m3 = self.m[3];
+	double m4 = self.m[4];
+	double m5 = self.m[5];
+	double m6 = self.m[6];
+	double m7 = self.m[7];
+	double m8 = self.m[8];
+
+	double c00 = m4 * m7 - m5 * m5;
+	double c01 = m2 * m5 - m1 * m7;
+	double c02 = m1 * m5 - m2 * m4;
+	double c11 = m0 * m7 - m2 * m2;
+	double c12 = m1 * m2 - m0 * m5;
+	double c22 = m0 * m4 - m1 * m1;
+
+	double det = m0 * c00 + m1 * c01 + m2 * c02;
+	double trace = m0 + m4 + m7;
+	double scale = trace * trace * trace;
+	if (math::abs(det) <= 1e-12 * scale || math::abs(det) <= 1e-30) return false;
+
+	double inv_det = -1.0 / det;
+	Vec3d p = {
+		(c00 * m3 + c01 * m6 + c02 * m8) * inv_det,
+		(c01 * m3 + c11 * m6 + c12 * m8) * inv_det,
+		(c02 * m3 + c12 * m6 + c22 * m8) * inv_det,
+	};
+	if (!kmath::is_finite_vec3d(p)) return false;
+	*out_p = p;
+	return true;
+}
+
+fn double SymMat4.optimal_segment_t(self, Vec3d pu, Vec3d pv) @inline
+{
+	Vec3d d = pv - pu;
+	Vec3d ad = {
+		self.m[0] * d.x + self.m[1] * d.y + self.m[2] * d.z,
+		self.m[1] * d.x + self.m[4] * d.y + self.m[5] * d.z,
+		self.m[2] * d.x + self.m[5] * d.y + self.m[7] * d.z,
+	};
+	double alpha = d.dot(ad);
+	if (alpha <= 1e-24) return 0.5;
+
+	Vec3d ap_b = {
+		self.m[0] * pu.x + self.m[1] * pu.y + self.m[2] * pu.z + self.m[3],
+		self.m[1] * pu.x + self.m[4] * pu.y + self.m[5] * pu.z + self.m[6],
+		self.m[2] * pu.x + self.m[5] * pu.y + self.m[7] * pu.z + self.m[8],
+	};
+	double beta = d.dot(ap_b);
+	return math::clamp(-beta / alpha, 0.0, 1.0);
+}
+
+struct WorkTri @local
+{
+	uint[3] v;
+	Vec2f[3] uv;
+	MatId mat;
+	bool alive;
+}
+
+struct AdjNode @local
+{
+	sz tri;
+	sz next;
+}
+
+struct InitEdge @local
+{
+	uint a;
+	uint b;
+	sz t0;
+	sz t1;
+	uint count;
+}
+
+struct VertEdgeInfo @local
+{
+	uint w;
+	uint count;
+	MatId mat0;
+	MatId mat1;
+	Vec2f uv_u0;
+	Vec2f uv_w0;
+	Vec2f uv_u1;
+	Vec2f uv_w1;
+}
+
+struct VertStarInfo @local
+{
+	bool is_boundary;
+	sz mat_seams;
+	sz uv_seams;
+}
+
+struct HeapItem @local
+{
+	double cost;
+	uint u;
+	uint v;
+	uint ver_u;
+	uint ver_v;
+	Vec3d pos;
+}
+
+struct MinHeap @local
+{
+	List {HeapItem} items;
+}
+
+fn bool heap_less(HeapItem a, HeapItem b) @local @inline
+{
+	if (a.cost != b.cost) return a.cost < b.cost;
+	if (a.u != b.u) return a.u < b.u;
+	return a.v < b.v;
+}
+
+fn void MinHeap.tinit(&self, sz cap)
+{
+	self.items.tinit(cap);
+}
+
+fn bool MinHeap.empty(&self) @inline => self.items.len() == 0;
+
+fn void MinHeap.push(&self, HeapItem item)
+{
+	sz i = self.items.len();
+	self.items.push(item);
+	while (i > 0)
+	{
+		sz parent = (i - 1) / 2;
+		if (!heap_less(self.items[i], self.items[parent])) break;
+		HeapItem tmp = self.items[parent];
+		self.items[parent] = self.items[i];
+		self.items[i] = tmp;
+		i = parent;
+	}
+}
+
+fn HeapItem MinHeap.pop(&self)
+{
+	HeapItem top = self.items[0];
+	sz last = self.items.len() - 1;
+	if (last == 0)
+	{
+		(void)self.items.pop();
+		return top;
+	}
+	self.items[0] = self.items[last];
+	(void)self.items.pop();
+
+	sz n = self.items.len();
+	sz i = 0;
+	while (true)
+	{
+		sz left = 2 * i + 1;
+		if (left >= n) break;
+		sz right = left + 1;
+		sz best = left;
+		if (right < n && heap_less(self.items[right], self.items[left])) best = right;
+		if (!heap_less(self.items[best], self.items[i])) break;
+		HeapItem tmp = self.items[i];
+		self.items[i] = self.items[best];
+		self.items[best] = tmp;
+		i = best;
+	}
+	return top;
+}
+
+struct CandidatePos @local
+{
+	Vec3d pos;
+	double cost;
+	double seg_t;
+}
+
+struct CollapseEval @local
+{
+	bool valid;
+	double cost;
+	Vec3d pos;
+	double seg_t;
+	bool edge_is_uv_seam;
+	Vec2f uv_u0;
+	Vec2f uv_v0;
+	Vec2f uv_u1;
+	Vec2f uv_v1;
+	sz shared_count;
+	sz[2] shared_tris;
+}
+
+enum SharpKind : char @local
+{
+	NONE,
+	CREASE,
+	CORNER,
+}
+
+struct DecimateCtx @local
+{
+	DecimateOptions opts;
+	bool has_uvs;
+	bool detect_sharp;
+	Vec3d origin;
+	Vec3d[] pos;
+	SymMat4[] quadrics;
+	uint[] vert_ver;
+	bool[] vert_alive;
+	SharpKind[] vert_sharp;
+	sz[] vert_tri_head;
+	List {AdjNode} adj_nodes;
+	WorkTri[] tris;
+	sz live_tris;
+	HashMap {ulong, bool} sharp_edges;
+	HashMap {uint, sz} mat_counts;
+	MinHeap heap;
+	// Reusable per-evaluation scratch buffers.
+	List {sz} tris_u;
+	List {sz} tris_v;
+	List {VertEdgeInfo} edges_u;
+	List {VertEdgeInfo} edges_v;
+	List {uint} ring_verts;
+	List {ulong} link_edges;
+}
+
+fn void push_unique(List {Type}* list, Type val) <Type> @local
+{
+	foreach (item : *list)
+	{
+		if (item == val) return;
+	}
+	list.push(val);
+}
+
+fn ulong dec_edge_key(uint a, uint b) @local @inline
+{
+	uint lo = a < b ? a : b;
+	uint hi = a < b ? b : a;
+	return ((ulong)lo << 32) | (ulong)hi;
+}
+
+fn bool dec_uv_equal(Vec2f a, Vec2f b) @local @inline
+{
+	return math::abs(a.x - b.x) <= DEC_UV_SEAM_EPS && math::abs(a.y - b.y) <= DEC_UV_SEAM_EPS;
+}
+
+fn float dec_uv_dist_sq(Vec2f a, Vec2f b) @local @inline
+{
+	float dx = a.x - b.x;
+	float dy = a.y - b.y;
+	return dx * dx + dy * dy;
+}
+
+fn Vec2f dec_uv_lerp(Vec2f a, Vec2f b, double t) @local @inline
+{
+	if (t <= 0.0) return a;
+	if (t >= 1.0) return b;
+	float ft = (float)t;
+	return { a.x + (b.x - a.x) * ft, a.y + (b.y - a.y) * ft };
+}
+
+fn sz tri_find_corner(WorkTri* tri, uint v) @local @inline
+{
+	if (tri.v[0] == v) return 0;
+	if (tri.v[1] == v) return 1;
+	if (tri.v[2] == v) return 2;
+	return -1;
+}
+
+fn bool tri_has_directed_edge(WorkTri* tri, uint a, uint b) @local @inline
+{
+	return (tri.v[0] == a && tri.v[1] == b)
+		|| (tri.v[1] == a && tri.v[2] == b)
+		|| (tri.v[2] == a && tri.v[0] == b);
+}
+
+fn bool is_tri_edge_uv_seam(WorkTri* t0, WorkTri* t1, uint a, uint b) @local @inline
+{
+	sz a0 = tri_find_corner(t0, a);
+	sz b0 = tri_find_corner(t0, b);
+	sz a1 = tri_find_corner(t1, a);
+	sz b1 = tri_find_corner(t1, b);
+	if (a0 < 0 || b0 < 0 || a1 < 0 || b1 < 0) return false;
+	return !dec_uv_equal(t0.uv[a0], t1.uv[a1]) || !dec_uv_equal(t0.uv[b0], t1.uv[b1]);
+}
+
+fn void add_edge_perp_penalty(DecimateCtx* ctx, uint a, uint b, Vec3d ev, Vec3d n0, Vec3d n1, double total_weight) @local
+{
+	double half_w = total_weight * 0.5;
+	Vec3d pa = ctx.pos[a];
+
+	Vec3d p0 = kmath::vec3d_safe_norm(ev.cross(n0));
+	if (p0.dot(p0) > 0.5)
+	{
+		SymMat4 kp = sym_mat4_plane(p0, -p0.dot(pa), half_w);
+		ctx.quadrics[a] = ctx.quadrics[a].add(kp);
+		ctx.quadrics[b] = ctx.quadrics[b].add(kp);
+	}
+
+	Vec3d p1 = kmath::vec3d_safe_norm(ev.cross(n1));
+	if (p1.dot(p1) > 0.5)
+	{
+		SymMat4 kp = sym_mat4_plane(p1, -p1.dot(pa), half_w);
+		ctx.quadrics[a] = ctx.quadrics[a].add(kp);
+		ctx.quadrics[b] = ctx.quadrics[b].add(kp);
+	}
+}
+
+fn void record_star_edge(List {VertEdgeInfo}* edges, uint w, MatId mat, Vec2f uv_u, Vec2f uv_w) @local
+{
+	foreach (&e : *edges)
+	{
+		if (e.w == w)
+		{
+			if (e.count == 1)
+			{
+				e.mat1 = mat;
+				e.uv_u1 = uv_u;
+				e.uv_w1 = uv_w;
+			}
+			e.count++;
+			return;
+		}
+	}
+	edges.push({
+		.w = w,
+		.count = 1,
+		.mat0 = mat,
+		.uv_u0 = uv_u,
+		.uv_w0 = uv_w,
+	});
+}
+
+// Gather live incident triangles of `v` (pruning dead list nodes) and classify its 1-ring edges.
+fn VertStarInfo collect_vert_star(DecimateCtx* ctx, uint v, List {sz}* out_tris, List {VertEdgeInfo}* out_edges) @local
+{
+	out_tris.clear();
+	out_edges.clear();
+
+	sz prev = -1;
+	sz cur = ctx.vert_tri_head[v];
+	while (cur >= 0)
+	{
+		sz next = ctx.adj_nodes[cur].next;
+		sz ti = ctx.adj_nodes[cur].tri;
+		if (!ctx.tris[ti].alive)
+		{
+			if (prev < 0)
+			{
+				ctx.vert_tri_head[v] = next;
+			}
+			else
+			{
+				ctx.adj_nodes[prev].next = next;
+			}
+			cur = next;
+			continue;
+		}
+
+		out_tris.push(ti);
+		WorkTri* tri = &ctx.tris[ti];
+		sz k = tri_find_corner(tri, v);
+		if (k >= 0)
+		{
+			sz k1 = (k + 1) % 3;
+			sz k2 = (k + 2) % 3;
+			record_star_edge(out_edges, tri.v[k1], tri.mat, tri.uv[k], tri.uv[k1]);
+			record_star_edge(out_edges, tri.v[k2], tri.mat, tri.uv[k], tri.uv[k2]);
+		}
+
+		prev = cur;
+		cur = next;
+	}
+
+	VertStarInfo info;
+	foreach (&e : *out_edges)
+	{
+		if (e.count == 1)
+		{
+			info.is_boundary = true;
+		}
+		else if (e.count == 2)
+		{
+			if (ctx.opts.preserve_materials && e.mat0 != e.mat1) info.mat_seams++;
+			if (ctx.opts.preserve_uv && ctx.has_uvs
+				&& (!dec_uv_equal(e.uv_u0, e.uv_u1) || !dec_uv_equal(e.uv_w0, e.uv_w1)))
+			{
+				info.uv_seams++;
+			}
+		}
+	}
+	return info;
+}
+
+fn bool check_tri_list_flip(DecimateCtx* ctx, List {sz}* tri_list, uint moving_v, Vec3d cand, sz skip0, sz skip1) @local
+{
+	const double MIN_CROSS_SQ = 4.0 * DEC_MIN_TRI_AREA * DEC_MIN_TRI_AREA;
+	const double MIN_DOT_SQ = DEC_MIN_NORMAL_DOT * DEC_MIN_NORMAL_DOT;
+
+	foreach (ti : *tri_list)
+	{
+		if (ti == skip0 || ti == skip1) continue;
+		WorkTri* tri = &ctx.tris[ti];
+		Vec3d a0 = ctx.pos[tri.v[0]];
+		Vec3d b0 = ctx.pos[tri.v[1]];
+		Vec3d c0 = ctx.pos[tri.v[2]];
+		Vec3d old_cross = (b0 - a0).cross(c0 - a0);
+
+		Vec3d a1 = tri.v[0] == moving_v ? cand : a0;
+		Vec3d b1 = tri.v[1] == moving_v ? cand : b0;
+		Vec3d c1 = tri.v[2] == moving_v ? cand : c0;
+		Vec3d new_cross = (b1 - a1).cross(c1 - a1);
+
+		double new_sq = new_cross.dot(new_cross);
+		if (new_sq < MIN_CROSS_SQ || !math::is_finite(new_sq)) return false;
+
+		double old_sq = old_cross.dot(old_cross);
+		if (old_sq > 1e-30)
+		{
+			double d = old_cross.dot(new_cross);
+			if (d <= 0.0 || d * d < MIN_DOT_SQ * old_sq * new_sq) return false;
+		}
+	}
+	return true;
+}
+
+fn bool check_uv_seam_compat(DecimateCtx* ctx, uint u, uint v, CollapseEval* ev, double seg_t) @local
+{
+	if (!ctx.opts.preserve_uv || !ctx.has_uvs || !ev.edge_is_uv_seam) return true;
+
+	sz skip0 = ev.shared_tris[0];
+	sz skip1 = ev.shared_count > 1 ? ev.shared_tris[1] : -1;
+
+	if (seg_t > 0.0)
+	{
+		foreach (ti : ctx.tris_u)
+		{
+			if (ti == skip0 || ti == skip1) continue;
+			sz k = tri_find_corner(&ctx.tris[ti], u);
+			if (k < 0) continue;
+			Vec2f cur = ctx.tris[ti].uv[k];
+			if (!dec_uv_equal(cur, ev.uv_u0) && !dec_uv_equal(cur, ev.uv_u1)) return false;
+		}
+	}
+
+	if (seg_t < 1.0)
+	{
+		foreach (ti : ctx.tris_v)
+		{
+			if (ti == skip0 || ti == skip1) continue;
+			sz k = tri_find_corner(&ctx.tris[ti], v);
+			if (k < 0) continue;
+			Vec2f cur = ctx.tris[ti].uv[k];
+			if (!dec_uv_equal(cur, ev.uv_v0) && !dec_uv_equal(cur, ev.uv_v1)) return false;
+		}
+	}
+
+	return true;
+}
+
+fn bool tris_have_edge(DecimateCtx* ctx, List {sz}* tri_list, uint w0, uint w1, sz skip0, sz skip1) @local
+{
+	foreach (ti : *tri_list)
+	{
+		if (ti == skip0 || ti == skip1) continue;
+		if (tri_find_corner(&ctx.tris[ti], w0) >= 0 && tri_find_corner(&ctx.tris[ti], w1) >= 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
+{
+	CollapseEval res;
+	if (u == v || !ctx.vert_alive[u] || !ctx.vert_alive[v]) return res;
+
+	VertStarInfo star_u = collect_vert_star(ctx, u, &ctx.tris_u, &ctx.edges_u);
+	VertStarInfo star_v = collect_vert_star(ctx, v, &ctx.tris_v, &ctx.edges_v);
+
+	// Find live triangles shared by edge (u, v) and verify manifold orientation.
+	sz shared_count = 0;
+	sz[2] shared_tris = { -1, -1 };
+	uint[2] opp_verts = { 0, 0 };
+	uint fwd_dir = 0;
+	uint rev_dir = 0;
+
+	foreach (ti : ctx.tris_u)
+	{
+		WorkTri* tri = &ctx.tris[ti];
+		sz kv = tri_find_corner(tri, v);
+		if (kv < 0) continue;
+
+		if (shared_count >= 2) return res; // non-manifold edge (> 2 triangles)
+		shared_tris[shared_count] = ti;
+
+		for (sz k = 0; k < 3; k++)
+		{
+			if (tri.v[k] != u && tri.v[k] != v) opp_verts[shared_count] = tri.v[k];
+		}
+
+		if (tri_has_directed_edge(tri, u, v))
+		{
+			fwd_dir++;
+		}
+		else if (tri_has_directed_edge(tri, v, u))
+		{
+			rev_dir++;
+		}
+		shared_count++;
+	}
+
+	if (shared_count != 1 && shared_count != 2) return res;
+	if (shared_count == 2 && (fwd_dir != 1 || rev_dir != 1)) return res;
+
+	// Never collapse an isolated single triangle or pinch two boundary chains across an interior edge.
+	if (shared_count == 1 && ctx.tris_u.len() + ctx.tris_v.len() <= 2) return res;
+	if (shared_count == 2 && star_u.is_boundary && star_v.is_boundary) return res;
+
+	// Vertex link condition: |N(u) ∩ N(v)| == |T(u, v)|.
+	sz common_verts = 0;
+	foreach (&eu : ctx.edges_u)
+	{
+		if (eu.w == v) continue;
+		foreach (&ev_e : ctx.edges_v)
+		{
+			if (ev_e.w == eu.w)
+			{
+				common_verts++;
+				break;
+			}
+		}
+	}
+	if (common_verts != shared_count) return res;
+
+	// Edge link condition for closed/interior edges: forbid collapsing a 4-triangle tetrahedron shell.
+	if (shared_count == 2
+		&& tris_have_edge(ctx, &ctx.tris_u, opp_verts[0], opp_verts[1], shared_tris[0], shared_tris[1])
+		&& tris_have_edge(ctx, &ctx.tris_v, opp_verts[0], opp_verts[1], shared_tris[0], shared_tris[1]))
+	{
+		return res;
+	}
+
+	// Material preservation checks.
+	bool edge_is_mat_seam = shared_count == 2
+		&& ctx.tris[shared_tris[0]].mat != ctx.tris[shared_tris[1]].mat;
+	if (ctx.opts.preserve_materials)
+	{
+		if (star_u.mat_seams > 0 && star_v.mat_seams > 0 && !edge_is_mat_seam) return res;
+		if (edge_is_mat_seam && star_u.mat_seams != 2 && star_v.mat_seams != 2) return res;
+
+		// Ensure removing the shared triangles never eliminates a material completely.
+		uint m0 = (uint)ctx.tris[shared_tris[0]].mat;
+		if (shared_count == 1)
+		{
+			if ((ctx.mat_counts[m0] ?? 0) <= 1) return res;
+		}
+		else
+		{
+			uint m1 = (uint)ctx.tris[shared_tris[1]].mat;
+			if (m0 == m1)
+			{
+				if ((ctx.mat_counts[m0] ?? 0) <= 2) return res;
+			}
+			else
+			{
+				if ((ctx.mat_counts[m0] ?? 0) <= 1 || (ctx.mat_counts[m1] ?? 0) <= 1) return res;
+			}
+		}
+	}
+
+	// UV seam inspection and protection.
+	bool edge_is_uv_seam = false;
+	Vec2f uv_u0 = { 0, 0 };
+	Vec2f uv_v0 = { 0, 0 };
+	Vec2f uv_u1 = { 0, 0 };
+	Vec2f uv_v1 = { 0, 0 };
+	if (ctx.has_uvs)
+	{
+		WorkTri* t0 = &ctx.tris[shared_tris[0]];
+		uv_u0 = t0.uv[tri_find_corner(t0, u)];
+		uv_v0 = t0.uv[tri_find_corner(t0, v)];
+		uv_u1 = uv_u0;
+		uv_v1 = uv_v0;
+		if (shared_count == 2)
+		{
+			WorkTri* t1 = &ctx.tris[shared_tris[1]];
+			uv_u1 = t1.uv[tri_find_corner(t1, u)];
+			uv_v1 = t1.uv[tri_find_corner(t1, v)];
+			edge_is_uv_seam = !dec_uv_equal(uv_u0, uv_u1) || !dec_uv_equal(uv_v0, uv_v1);
+		}
+
+		if (ctx.opts.preserve_uv)
+		{
+			if (star_u.uv_seams > 0 && star_v.uv_seams > 0 && !edge_is_uv_seam) return res;
+			if (edge_is_uv_seam)
+			{
+				if (star_u.uv_seams != 2 && star_v.uv_seams != 2) return res;
+				// Reject dart tips where one endpoint is UV-split and the other is welded.
+				if (dec_uv_equal(uv_u0, uv_u1) != dec_uv_equal(uv_v0, uv_v1)) return res;
+			}
+		}
+	}
+
+	// Sharp crease protection.
+	bool edge_is_sharp = ctx.detect_sharp && ctx.sharp_edges.has_key(dec_edge_key(u, v));
+	if (ctx.detect_sharp)
+	{
+		if (ctx.vert_sharp[u] != NONE && ctx.vert_sharp[v] != NONE && !edge_is_sharp) return res;
+		if (ctx.vert_sharp[u] == CORNER && ctx.vert_sharp[v] == CORNER) return res;
+	}
+
+	// Determine endpoint pinning constraints so seams and junctions never drift.
+	bool pin_u = false;
+	bool pin_v = false;
+	if (ctx.opts.preserve_boundary)
+	{
+		if (star_u.is_boundary && !star_v.is_boundary) pin_u = true;
+		if (star_v.is_boundary && !star_u.is_boundary) pin_v = true;
+	}
+	if (ctx.opts.preserve_materials)
+	{
+		if (star_u.mat_seams > 0 && star_v.mat_seams == 0) pin_u = true;
+		if (star_v.mat_seams > 0 && star_u.mat_seams == 0) pin_v = true;
+		if (edge_is_mat_seam)
+		{
+			if (star_u.mat_seams != 2) pin_u = true;
+			if (star_v.mat_seams != 2) pin_v = true;
+		}
+	}
+	if (ctx.opts.preserve_uv && ctx.has_uvs)
+	{
+		if (star_u.uv_seams > 0 && star_v.uv_seams == 0) pin_u = true;
+		if (star_v.uv_seams > 0 && star_u.uv_seams == 0) pin_v = true;
+		if (edge_is_uv_seam)
+		{
+			if (star_u.uv_seams != 2) pin_u = true;
+			if (star_v.uv_seams != 2) pin_v = true;
+		}
+	}
+	if (ctx.detect_sharp)
+	{
+		if (ctx.vert_sharp[u] != NONE && ctx.vert_sharp[v] == NONE) pin_u = true;
+		if (ctx.vert_sharp[v] != NONE && ctx.vert_sharp[u] == NONE) pin_v = true;
+		if (ctx.vert_sharp[u] == CORNER) pin_u = true;
+		if (ctx.vert_sharp[v] == CORNER) pin_v = true;
+	}
+	if (pin_u && pin_v) return res;
+
+	// Build candidate target positions ordered by quadric error.
+	SymMat4 q = ctx.quadrics[u].add(ctx.quadrics[v]);
+	Vec3d pu = ctx.pos[u];
+	Vec3d pv = ctx.pos[v];
+	Vec3d mid = (pu + pv) * 0.5;
+	Vec3d edge_vec = pv - pu;
+	double edge_len_sq = edge_vec.dot(edge_vec);
+
+	CandidatePos[5] cands;
+	sz cand_count = 0;
+
+	if (pin_u)
+	{
+		cands[cand_count++] = { .pos = pu, .cost = q.eval(pu), .seg_t = 0.0 };
+	}
+	else if (pin_v)
+	{
+		cands[cand_count++] = { .pos = pv, .cost = q.eval(pv), .seg_t = 1.0 };
+	}
+	else
+	{
+		Vec3d p_opt;
+		if (q.solve_optimal(&p_opt))
+		{
+			Vec3d off = p_opt - mid;
+			if (off.dot(off) <= 2.25 * edge_len_sq + 1e-18)
+			{
+				double t_opt = edge_len_sq > 1e-24
+					? math::clamp((p_opt - pu).dot(edge_vec) / edge_len_sq, 0.0, 1.0)
+					: 0.5;
+				cands[cand_count++] = { .pos = p_opt, .cost = q.eval(p_opt), .seg_t = t_opt };
+			}
+		}
+
+		double t_seg = q.optimal_segment_t(pu, pv);
+		Vec3d p_seg = pu + edge_vec * t_seg;
+		cands[cand_count++] = { .pos = p_seg, .cost = q.eval(p_seg), .seg_t = t_seg };
+		cands[cand_count++] = { .pos = mid, .cost = q.eval(mid), .seg_t = 0.5 };
+		cands[cand_count++] = { .pos = pu, .cost = q.eval(pu), .seg_t = 0.0 };
+		cands[cand_count++] = { .pos = pv, .cost = q.eval(pv), .seg_t = 1.0 };
+
+		// Insertion-sort candidates by lowest quadric error.
+		for (sz i = 1; i < cand_count; i++)
+		{
+			CandidatePos key = cands[i];
+			sz j = i - 1;
+			while (j >= 0 && cands[j].cost > key.cost)
+			{
+				cands[j + 1] = cands[j];
+				j--;
+			}
+			cands[j + 1] = key;
+		}
+	}
+
+	res.edge_is_uv_seam = edge_is_uv_seam;
+	res.uv_u0 = uv_u0;
+	res.uv_v0 = uv_v0;
+	res.uv_u1 = uv_u1;
+	res.uv_v1 = uv_v1;
+	res.shared_count = shared_count;
+	res.shared_tris = shared_tris;
+
+	sz skip0 = shared_tris[0];
+	sz skip1 = shared_count > 1 ? shared_tris[1] : -1;
+
+	for (sz i = 0; i < cand_count; i++)
+	{
+		CandidatePos c = cands[i];
+		if (!kmath::is_finite_vec3d(c.pos) || !math::is_finite(c.cost)) continue;
+		if (!check_uv_seam_compat(ctx, u, v, &res, c.seg_t)) continue;
+		if (!check_tri_list_flip(ctx, &ctx.tris_u, u, c.pos, skip0, skip1)) continue;
+		if (!check_tri_list_flip(ctx, &ctx.tris_v, v, c.pos, skip0, skip1)) continue;
+
+		res.valid = true;
+		res.cost = c.cost;
+		res.pos = c.pos;
+		res.seg_t = c.seg_t;
+		return res;
+	}
+
+	return res;
+}
+
+fn void push_edge_candidate(DecimateCtx* ctx, uint a, uint b) @local
+{
+	uint u = a < b ? a : b;
+	uint v = a < b ? b : a;
+	CollapseEval ev = evaluate_collapse(ctx, u, v);
+	if (!ev.valid) return;
+	ctx.heap.push({
+		.cost = ev.cost,
+		.u = u,
+		.v = v,
+		.ver_u = ctx.vert_ver[u],
+		.ver_v = ctx.vert_ver[v],
+		.pos = ev.pos,
+	});
+}
+
+fn void update_corner_uv_seam(DecimateCtx* ctx, WorkTri* tri, sz corner, Vec2f ref0, Vec2f ref1, Vec2f new0, Vec2f new1) @local
+{
+	Vec2f cur = tri.uv[corner];
+	bool m0 = dec_uv_equal(cur, ref0);
+	bool m1 = dec_uv_equal(cur, ref1);
+	if (m0 && m1)
+	{
+		tri.uv[corner] = dec_uv_dist_sq(cur, ref0) <= dec_uv_dist_sq(cur, ref1) ? new0 : new1;
+	}
+	else if (m0)
+	{
+		tri.uv[corner] = new0;
+	}
+	else if (m1)
+	{
+		tri.uv[corner] = new1;
+	}
+	else if (!ctx.opts.preserve_uv)
+	{
+		tri.uv[corner] = new0;
+	}
+}
+
+fn void execute_collapse(DecimateCtx* ctx, uint u, uint v, CollapseEval* ev) @local
+{
+	// 1. Kill removed triangles and update material counts.
+	for (sz i = 0; i < ev.shared_count; i++)
+	{
+		sz ti = ev.shared_tris[i];
+		ctx.tris[ti].alive = false;
+		ctx.live_tris--;
+		if (ctx.opts.preserve_materials)
+		{
+			uint mat = (uint)ctx.tris[ti].mat;
+			sz cnt = ctx.mat_counts[mat] ?? 0;
+			if (cnt > 0) ctx.mat_counts[mat] = cnt - 1;
+		}
+	}
+
+	// 2. Merge vertex v into u.
+	ctx.pos[u] = ev.pos;
+	ctx.quadrics[u] = ctx.quadrics[u].add(ctx.quadrics[v]);
+	ctx.vert_alive[v] = false;
+	ctx.vert_ver[u]++;
+	ctx.vert_ver[v]++;
+
+	// 3. Transfer sharp edge flags from v to u.
+	if (ctx.detect_sharp)
+	{
+		(void)ctx.sharp_edges.remove(dec_edge_key(u, v));
+		sz sc = ctx.vert_tri_head[v];
+		while (sc >= 0)
+		{
+			sz ti = ctx.adj_nodes[sc].tri;
+			sc = ctx.adj_nodes[sc].next;
+			if (!ctx.tris[ti].alive) continue;
+			WorkTri* tri = &ctx.tris[ti];
+			for (sz k = 0; k < 3; k++)
+			{
+				uint w = tri.v[k];
+				if (w == u || w == v) continue;
+				ulong kv = dec_edge_key(v, w);
+				if (ctx.sharp_edges.has_key(kv))
+				{
+					(void)ctx.sharp_edges.remove(kv);
+					ctx.sharp_edges[dec_edge_key(u, w)] = true;
+				}
+			}
+		}
+		if (ctx.vert_sharp[v].ordinal > ctx.vert_sharp[u].ordinal) ctx.vert_sharp[u] = ctx.vert_sharp[v];
+	}
+
+	Vec2f uv_new0 = { 0, 0 };
+	Vec2f uv_new1 = { 0, 0 };
+	if (ctx.has_uvs)
+	{
+		uv_new0 = dec_uv_lerp(ev.uv_u0, ev.uv_v0, ev.seg_t);
+		uv_new1 = ev.edge_is_uv_seam ? dec_uv_lerp(ev.uv_u1, ev.uv_v1, ev.seg_t) : uv_new0;
+	}
+
+	// 4. Prune dead triangles from u's adjacency list and update u's corner UVs.
+	sz prev = -1;
+	sz cur = ctx.vert_tri_head[u];
+	while (cur >= 0)
+	{
+		sz next = ctx.adj_nodes[cur].next;
+		sz ti = ctx.adj_nodes[cur].tri;
+		if (!ctx.tris[ti].alive)
+		{
+			if (prev < 0)
+			{
+				ctx.vert_tri_head[u] = next;
+			}
+			else
+			{
+				ctx.adj_nodes[prev].next = next;
+			}
+			cur = next;
+			continue;
+		}
+
+		if (ctx.has_uvs && ev.seg_t > 0.0)
+		{
+			sz k = tri_find_corner(&ctx.tris[ti], u);
+			if (k >= 0)
+			{
+				if (ev.edge_is_uv_seam)
+				{
+					update_corner_uv_seam(ctx, &ctx.tris[ti], k, ev.uv_u0, ev.uv_u1, uv_new0, uv_new1);
+				}
+				else
+				{
+					ctx.tris[ti].uv[k] = uv_new0;
+				}
+			}
+		}
+
+		prev = cur;
+		cur = next;
+	}
+
+	// 5. Reassign v's surviving triangles to u and splice their adjacency nodes into u's list.
+	cur = ctx.vert_tri_head[v];
+	while (cur >= 0)
+	{
+		sz next = ctx.adj_nodes[cur].next;
+		sz ti = ctx.adj_nodes[cur].tri;
+		if (ctx.tris[ti].alive)
+		{
+			sz k = tri_find_corner(&ctx.tris[ti], v);
+			if (k >= 0)
+			{
+				ctx.tris[ti].v[k] = u;
+				if (ctx.has_uvs && ev.seg_t < 1.0)
+				{
+					if (ev.edge_is_uv_seam)
+					{
+						update_corner_uv_seam(ctx, &ctx.tris[ti], k, ev.uv_v0, ev.uv_v1, uv_new0, uv_new1);
+					}
+					else
+					{
+						ctx.tris[ti].uv[k] = uv_new0;
+					}
+				}
+			}
+			ctx.adj_nodes[cur].next = ctx.vert_tri_head[u];
+			ctx.vert_tri_head[u] = cur;
+		}
+		cur = next;
+	}
+	ctx.vert_tri_head[v] = -1;
+
+	// 6. Collect u's updated 1-ring vertices and link edges, then push fresh heap entries.
+	ctx.ring_verts.clear();
+	ctx.link_edges.clear();
+	cur = ctx.vert_tri_head[u];
+	while (cur >= 0)
+	{
+		sz ti = ctx.adj_nodes[cur].tri;
+		cur = ctx.adj_nodes[cur].next;
+		if (!ctx.tris[ti].alive) continue;
+
+		WorkTri* tri = &ctx.tris[ti];
+		sz k = tri_find_corner(tri, u);
+		if (k < 0) continue;
+
+		uint w1 = tri.v[(k + 1) % 3];
+		uint w2 = tri.v[(k + 2) % 3];
+
+		push_unique {uint}(&ctx.ring_verts, w1);
+		push_unique {uint}(&ctx.ring_verts, w2);
+		push_unique {ulong}(&ctx.link_edges, dec_edge_key(w1, w2));
+	}
+
+	foreach (w : ctx.ring_verts) push_edge_candidate(ctx, u, w);
+	foreach (lk : ctx.link_edges)
+	{
+		uint a = (uint)(lk >> 32);
+		uint b = (uint)(lk & 0xFFFFFFFF);
+		push_edge_candidate(ctx, a, b);
+	}
+}
+
+fn void classify_initial_edge(DecimateCtx* ctx, InitEdge ie, Vec3d[] tri_normals, double cos_sharp, uint[] sharp_deg) @local
+{
+	Vec3d ev = ctx.pos[ie.b] - ctx.pos[ie.a];
+	double len_sq = ev.dot(ev);
+	if (len_sq <= 1e-24) return;
+
+	if (ie.count == 1)
+	{
+		if (!ctx.opts.preserve_boundary) return;
+		Vec3d n_perp = kmath::vec3d_safe_norm(ev.cross(tri_normals[ie.t0]));
+		if (n_perp.dot(n_perp) <= 0.5) return;
+		SymMat4 kp = sym_mat4_plane(n_perp, -n_perp.dot(ctx.pos[ie.a]), DEC_BOUNDARY_WEIGHT * len_sq);
+		ctx.quadrics[ie.a] = ctx.quadrics[ie.a].add(kp);
+		ctx.quadrics[ie.b] = ctx.quadrics[ie.b].add(kp);
+		return;
+	}
+
+	if (ie.count != 2) return;
+
+	Vec3d n0 = tri_normals[ie.t0];
+	Vec3d n1 = tri_normals[ie.t1];
+
+	if (ctx.opts.preserve_materials && ctx.tris[ie.t0].mat != ctx.tris[ie.t1].mat)
+	{
+		add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_MATERIAL_WEIGHT * len_sq);
+	}
+
+	if (ctx.opts.preserve_uv && ctx.has_uvs && is_tri_edge_uv_seam(&ctx.tris[ie.t0], &ctx.tris[ie.t1], ie.a, ie.b))
+	{
+		add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_UV_SEAM_WEIGHT * len_sq);
+	}
+
+	if (ctx.detect_sharp && n0.dot(n0) > 0.5 && n1.dot(n1) > 0.5 && n0.dot(n1) < cos_sharp - 1e-6)
+	{
+		add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_SHARP_WEIGHT * len_sq);
+		ctx.sharp_edges[dec_edge_key(ie.a, ie.b)] = true;
+		sharp_deg[ie.a]++;
+		sharp_deg[ie.b]++;
+	}
+}
+
+<*
+ Decimate `mesh` via Garland-Heckbert Quadric Error Metric (QEM) iterative edge collapse.
+
+ Preserves 2-manifoldness, Euler genus, consistent winding, and (per `opts`) open
+ boundaries, material regions, UV seams, and sharp creases. Returns a lossless clone when
+ `mesh` already has `<= target` triangles.
+
+ @param [&in] mesh : "Input polygonal mesh"
+ @param opts : "Decimation target and preservation options"
+ @param [&inout] allocator : "Allocator for the returned decimated mesh"
+
+ @return "Owned decimated triangle mesh"
+ @return? INVALID_DECIMATE_ARGS
+*>
+fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocator = mem)
+{
+	if (opts.target_tris < 0) return INVALID_DECIMATE_ARGS~;
+	if (opts.target_tris == 0)
+	{
+		if (!math::is_finite(opts.ratio) || opts.ratio <= 0.0 || opts.ratio > 1.0)
+		{
+			return INVALID_DECIMATE_ARGS~;
+		}
+	}
+	if (!math::is_finite(opts.max_error) || opts.max_error < 0.0) return INVALID_DECIMATE_ARGS~;
+	if (!math::is_finite(opts.sharp_angle_deg) || opts.sharp_angle_deg < 0.0 || opts.sharp_angle_deg > 180.0)
+	{
+		return INVALID_DECIMATE_ARGS~;
+	}
+
+	sz input_tris = mesh.tri_count();
+	if (mesh.faces.len() == 0 || mesh.verts.len() == 0 || input_tris == 0)
+	{
+		return mesh.clone(allocator);
+	}
+
+	sz goal_tris = opts.target_tris > 0
+		? opts.target_tris
+		: (sz)math::round((double)input_tris * opts.ratio);
+	if (goal_tris < 1) goal_tris = 1;
+
+	if (input_tris <= goal_tris)
+	{
+		return mesh.clone(allocator);
+	}
+
+	PolyMesh out;
+	out.init(allocator);
+	out.smooth_shading = mesh.smooth_shading;
+	out.smooth_angle_deg = mesh.smooth_angle_deg;
+	out.pivot = mesh.pivot;
+
+	@pool()
+	{
+		sz vert_count = mesh.verts.len();
+		bool has_uvs = mesh.uvs.len() == mesh.face_verts.len() && mesh.uvs.len() > 0;
+		bool detect_sharp = opts.sharp_angle_deg > 0.0 && opts.sharp_angle_deg < 180.0;
+		double cos_sharp = detect_sharp ? math::cos(kmath::deg_to_rad(opts.sharp_angle_deg)) : -2.0;
+
+		// Shift working coordinates to the AABB center to preserve floating-point conditioning.
+		Vec3d origin = mesh.aabb().center();
+
+		DecimateCtx ctx;
+		ctx.opts = opts;
+		ctx.has_uvs = has_uvs;
+		ctx.detect_sharp = detect_sharp;
+		ctx.origin = origin;
+		ctx.pos = alloc::new_array(tmem, Vec3d, vert_count);
+		ctx.quadrics = alloc::new_array(tmem, SymMat4, vert_count);
+		ctx.vert_ver = alloc::new_array(tmem, uint, vert_count);
+		ctx.vert_alive = alloc::new_array(tmem, bool, vert_count);
+		ctx.vert_sharp = alloc::new_array(tmem, SharpKind, vert_count);
+		ctx.vert_tri_head = alloc::new_array(tmem, sz, vert_count);
+		ctx.adj_nodes.tinit(input_tris * 3 + 16);
+		ctx.tris = alloc::new_array(tmem, WorkTri, input_tris);
+		ctx.sharp_edges.tinit(detect_sharp ? input_tris + 16 : 4);
+		ctx.mat_counts.tinit(16);
+		ctx.heap.tinit(input_tris * 3 + 16);
+		ctx.tris_u.tinit(32);
+		ctx.tris_v.tinit(32);
+		ctx.edges_u.tinit(32);
+		ctx.edges_v.tinit(32);
+		ctx.ring_verts.tinit(32);
+		ctx.link_edges.tinit(32);
+
+		for (sz i = 0; i < vert_count; i++)
+		{
+			ctx.pos[i] = mesh.verts[i] - origin;
+			ctx.vert_alive[i] = true;
+			ctx.vert_tri_head[i] = -1;
+		}
+
+		// Fan-triangulate input polygon faces into working triangles.
+		sz tri_len = 0;
+		foreach (f : mesh.faces)
+		{
+			if (f.count < 3) continue;
+			uint v0 = mesh.face_verts[f.start];
+			Vec2f uv0 = has_uvs ? mesh.uvs[f.start] : (Vec2f){ 0, 0 };
+			for (sz k = 1; k + 1 < f.count; k++)
+			{
+				uint v1 = mesh.face_verts[f.start + k];
+				uint v2 = mesh.face_verts[f.start + k + 1];
+				if (v0 == v1 || v1 == v2 || v2 == v0) continue;
+
+				WorkTri wt = {
+					.v = { v0, v1, v2 },
+					.uv = {
+						uv0,
+						has_uvs ? mesh.uvs[f.start + k] : (Vec2f){ 0, 0 },
+						has_uvs ? mesh.uvs[f.start + k + 1] : (Vec2f){ 0, 0 },
+					},
+					.mat = f.material,
+					.alive = true,
+				};
+				sz ti = tri_len++;
+				ctx.tris[ti] = wt;
+				if (opts.preserve_materials)
+				{
+					uint mat = (uint)f.material;
+					ctx.mat_counts[mat] = (ctx.mat_counts[mat] ?? 0) + 1;
+				}
+			}
+		}
+		ctx.tris = ctx.tris[:tri_len];
+		ctx.live_tris = tri_len;
+
+		// Build per-vertex adjacency lists, area-weighted face quadrics, and initial edge table.
+		Vec3d[] tri_normals = alloc::new_array(tmem, Vec3d, tri_len);
+		HashMap {ulong, InitEdge} init_edges;
+		init_edges.tinit(tri_len * 3 + 16);
+
+		for (sz ti = 0; ti < tri_len; ti++)
+		{
+			WorkTri* tri = &ctx.tris[ti];
+			for (sz k = 0; k < 3; k++)
+			{
+				uint vi = tri.v[k];
+				sz node_idx = ctx.adj_nodes.len();
+				ctx.adj_nodes.push({ .tri = ti, .next = ctx.vert_tri_head[vi] });
+				ctx.vert_tri_head[vi] = node_idx;
+
+				uint vj = tri.v[(k + 1) % 3];
+				uint lo = vi < vj ? vi : vj;
+				uint hi = vi < vj ? vj : vi;
+				ulong ek = ((ulong)lo << 32) | (ulong)hi;
+				InitEdge ie = init_edges[ek] ?? { .a = lo, .b = hi, .t0 = -1, .t1 = -1 };
+				if (ie.count == 0)
+				{
+					ie.t0 = ti;
+				}
+				else if (ie.count == 1)
+				{
+					ie.t1 = ti;
+				}
+				ie.count++;
+				init_edges[ek] = ie;
+			}
+
+			Vec3d p0 = ctx.pos[tri.v[0]];
+			Vec3d p1 = ctx.pos[tri.v[1]];
+			Vec3d p2 = ctx.pos[tri.v[2]];
+			Vec3d cross = (p1 - p0).cross(p2 - p0);
+			double cross_len = math::sqrt(cross.dot(cross));
+			if (cross_len > 1e-15)
+			{
+				Vec3d n = cross / cross_len;
+				tri_normals[ti] = n;
+				double area = 0.5 * cross_len;
+				double weight = area > 1e-12 ? area : 1e-12;
+				SymMat4 kp = sym_mat4_plane(n, -n.dot(p0), weight);
+				ctx.quadrics[tri.v[0]] = ctx.quadrics[tri.v[0]].add(kp);
+				ctx.quadrics[tri.v[1]] = ctx.quadrics[tri.v[1]].add(kp);
+				ctx.quadrics[tri.v[2]] = ctx.quadrics[tri.v[2]].add(kp);
+			}
+		}
+
+		// Classify boundary, material, UV-seam, and sharp crease edges and add penalty planes.
+		uint[] sharp_deg = alloc::new_array(tmem, uint, vert_count);
+		init_edges.@each(; ulong _k, InitEdge ie)
+		{
+			classify_initial_edge(&ctx, ie, tri_normals, cos_sharp, sharp_deg);
+		};
+
+		if (detect_sharp)
+		{
+			for (sz i = 0; i < vert_count; i++)
+			{
+				if (sharp_deg[i] == 2)
+				{
+					ctx.vert_sharp[i] = CREASE;
+				}
+				else if (sharp_deg[i] == 1 || sharp_deg[i] >= 3)
+				{
+					ctx.vert_sharp[i] = CORNER;
+				}
+			}
+		}
+
+		// Seed the priority queue with every valid initial edge collapse.
+		init_edges.@each(; ulong _k, InitEdge ie)
+		{
+			push_edge_candidate(&ctx, ie.a, ie.b);
+		};
+
+		// Iteratively pop the lowest-error collapse until target or max_error is reached.
+		while (ctx.live_tris > goal_tris && !ctx.heap.empty())
+		{
+			HeapItem item = ctx.heap.pop();
+			if (!ctx.vert_alive[item.u] || !ctx.vert_alive[item.v]) continue;
+			if (item.ver_u != ctx.vert_ver[item.u] || item.ver_v != ctx.vert_ver[item.v]) continue;
+			if (opts.max_error > 0.0 && item.cost > opts.max_error) break;
+
+			CollapseEval ev = evaluate_collapse(&ctx, item.u, item.v);
+			if (!ev.valid) continue;
+
+			// Re-queue if a neighbor collapse raised this edge's true cost.
+			if (ev.cost > item.cost + 1e-12)
+			{
+				ctx.heap.push({
+					.cost = ev.cost,
+					.u = item.u,
+					.v = item.v,
+					.ver_u = ctx.vert_ver[item.u],
+					.ver_v = ctx.vert_ver[item.v],
+					.pos = ev.pos,
+				});
+				continue;
+			}
+
+			if (opts.max_error > 0.0 && ev.cost > opts.max_error) break;
+
+			execute_collapse(&ctx, item.u, item.v, &ev);
+		}
+
+		// Compact surviving vertices and triangles into the caller-owned output mesh.
+		uint[] vert_remap = alloc::new_array(tmem, uint, vert_count);
+		foreach (&r : vert_remap) *r = uint::max;
+
+		out.faces.reserve(ctx.live_tris);
+		out.face_verts.reserve(ctx.live_tris * 3);
+		if (has_uvs) out.uvs.reserve(ctx.live_tris * 3);
+
+		foreach (&tri : ctx.tris)
+		{
+			if (!tri.alive) continue;
+			uint[3] fv;
+			for (sz k = 0; k < 3; k++)
+			{
+				uint old_v = tri.v[k];
+				uint nv = vert_remap[old_v];
+				if (nv == uint::max)
+				{
+					nv = out.add_vert(ctx.pos[old_v] + origin);
+					vert_remap[old_v] = nv;
+				}
+				fv[k] = nv;
+			}
+			out.add_face(fv[..], tri.mat);
+			if (has_uvs)
+			{
+				out.uvs.push(tri.uv[0]);
+				out.uvs.push(tri.uv[1]);
+				out.uvs.push(tri.uv[2]);
+			}
+		}
+	};
+
+	return out;
+}

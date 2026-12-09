@@ -71,6 +71,7 @@ enum StmtKind : char
 	ASSIGN,
 	MATERIAL,
 	DEF,
+	IMPORT,
 	EXPR,
 }
 
@@ -211,6 +212,11 @@ struct Stmt
 			sz param_start;
 			sz param_count;
 			ExprId body;
+		}
+		<* Payload when `kind == IMPORT`. *>
+		struct import_stmt
+		{
+			String path;
 		}
 		<* Payload when `kind == EXPR`. *>
 		struct expr

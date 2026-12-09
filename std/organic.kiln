@@ -1,0 +1,112 @@
+# kiln Standard Library — Organic SDF & Natural Game Assets
+# Native Y-up, meters. Every macro returns a watertight 2-manifold, game-budget PolyMesh.
+
+# Natural weathered boulder with organic FBM surface displacement and flat seated base.
+def rock_boulder(r=0.6, seed=1, amp=0.12, freq=2.4, res=36, target_tris=600) =
+  sdf_ellipsoid(r * 1.12, r * 0.80, r * 0.96)
+    | smin(sdf_sphere(r * 0.56), k=r * 0.28, at=(r * 0.34, -r * 0.08, r * 0.16))
+    | sdf_displace(amp=amp, freq=freq, octaves=4, seed=seed, ridged=false)
+    | ssub(sdf_plane((0, 1, 0), -r * 0.48), k=r * 0.10)
+    | sdf_mesh(res=res)
+    | decimate(target_tris=target_tris)
+    | ground()
+
+# Jagged ridged rock crag spire with flanking stone shoulder, grounded at y = 0.
+def rock_crag(w=0.9, h=1.4, d=0.75, seed=7, res=38, target_tris=800) =
+  sdf_ellipsoid(w * 0.46, h * 0.44, d * 0.46)
+    | smin(
+        sdf_cone(min(w, d) * 0.38, min(w, d) * 0.08, h * 0.86),
+        k=min(w, d) * 0.16,
+        at=(-w * 0.05, h * 0.10, 0)
+      )
+    | smin(
+        sdf_ellipsoid(w * 0.30, h * 0.32, d * 0.28),
+        k=min(w, d) * 0.14,
+        at=(w * 0.22, -h * 0.14, d * 0.10)
+      )
+    | sdf_displace(amp=min(w, d) * 0.08, freq=2.2, octaves=3, seed=seed, ridged=true)
+    | ssub(sdf_plane((0, 1, 0), -h * 0.42), k=min(w, d) * 0.08)
+    | sdf_mesh(res=res)
+    | decimate(target_tris=target_tris)
+    | ground()
+
+# Organic woodland mushroom with curved smooth-blended stem and hollowed dome cap, grounded at y = 0.
+def mushroom(stem_r=0.08, stem_h=0.38, cap_r=0.28, res=36, target_tris=600) =
+  sdf_capsule((0, 0, 0), (stem_r * 0.55, stem_h * 0.52, 0), stem_r * 1.12)
+    | smin(
+        sdf_capsule((stem_r * 0.55, stem_h * 0.52, 0), (0, stem_h, 0), stem_r * 0.82),
+        k=stem_r * 0.70
+      )
+    | smin(sdf_sphere(stem_r * 1.30), k=stem_r * 0.55, at=(0, 0, 0))
+    | smin(
+        sdf_ellipsoid(cap_r, cap_r * 0.58, cap_r)
+          | ssub(sdf_plane((0, 1, 0), -cap_r * 0.04), k=cap_r * 0.07)
+          | ssub(sdf_ellipsoid(cap_r * 0.76, cap_r * 0.34, cap_r * 0.76), k=cap_r * 0.06, at=(0, -cap_r * 0.14, 0))
+          | move(0, stem_h, 0),
+        k=stem_r * 0.65
+      )
+    | ssub(sdf_plane((0, 1, 0), -stem_r * 0.35), k=stem_r * 0.20)
+    | sdf_mesh(res=res)
+    | decimate(target_tris=target_tris)
+    | ground()
+
+# Tapered organic tree trunk with flared root buttresses, upper fork stubs, and bark displacement.
+def tree_trunk(r_bot=0.24, r_top=0.12, h=2.4, seed=3, res=40, target_tris=900) =
+  sdf_cone(r_bot, r_top, h)
+    | smin(sdf_capsule((0, -h * 0.28, 0), (r_bot * 2.0, -h * 0.50, r_bot * 0.4), r_bot * 0.46), k=r_bot * 0.65)
+    | smin(sdf_capsule((0, -h * 0.28, 0), (-r_bot * 1.9, -h * 0.50, r_bot * 0.8), r_bot * 0.44), k=r_bot * 0.65)
+    | smin(sdf_capsule((0, -h * 0.28, 0), (-r_bot * 0.5, -h * 0.50, -r_bot * 2.0), r_bot * 0.45), k=r_bot * 0.65)
+    | smin(sdf_capsule((0, -h * 0.28, 0), (r_bot * 1.1, -h * 0.50, -r_bot * 1.6), r_bot * 0.42), k=r_bot * 0.65)
+    | smin(sdf_capsule((0, h * 0.34, 0), (r_top * 2.4, h * 0.52, r_top * 0.6), r_top * 0.68), k=r_top * 0.75)
+    | smin(sdf_capsule((0, h * 0.30, 0), (-r_top * 2.1, h * 0.48, -r_top * 0.9), r_top * 0.62), k=r_top * 0.75)
+    | sdf_displace(amp=r_bot * 0.11, freq=3.2, octaves=3, seed=seed, ridged=true)
+    | ssub(sdf_plane((0, 1, 0), -h * 0.47), k=r_bot * 0.16)
+    | sdf_mesh(res=res)
+    | decimate(target_tris=target_tris)
+    | ground()
+
+# Stylized foliage canopy puff built from 5 smooth-blended organic lobes and FBM displacement.
+def canopy_cluster(r=0.85, seed=5, res=36, target_tris=700) =
+  sdf_ellipsoid(r * 0.70, r * 0.56, r * 0.68)
+    | smin(
+        sdf_sphere(r * 0.48),
+        k=r * 0.28,
+        at=[
+          (r * 0.46, -r * 0.10, r * 0.22),
+          (-r * 0.44, -r * 0.08, r * 0.26),
+          (r * 0.16, -r * 0.12, -r * 0.44),
+          (-r * 0.28, r * 0.16, -r * 0.30),
+          (r * 0.04, r * 0.32, r * 0.04)
+        ]
+      )
+    | sdf_displace(amp=r * 0.10, freq=2.6, octaves=3, seed=seed, ridged=false)
+    | sdf_mesh(res=res)
+    | decimate(target_tris=target_tris)
+
+# Sharp flat-shaded faceted crystal spire grounded at y = 0.
+def crystal_spire(r=0.14, h=0.75, sides=6) =
+  lathe([
+    (0.0, 0.0),
+    (r * 0.88, 0.0),
+    (r, h * 0.72),
+    (0.0, h)
+  ], segs=sides)
+    | flat()
+
+# Three angled crystal spires unioned cleanly with a flat ground-seated base.
+def crystal_cluster(scale_s=1.0) =
+  crystal_spire(0.14 * scale_s, 0.82 * scale_s, sides=6)
+    | rot(4, 0, -3)
+    | add(
+        crystal_spire(0.105 * scale_s, 0.58 * scale_s, sides=6)
+          | rot(8, 25, 24)
+          | move(-0.07 * scale_s, -0.05 * scale_s, 0.03 * scale_s)
+      )
+    | add(
+        crystal_spire(0.095 * scale_s, 0.50 * scale_s, sides=6)
+          | rot(-18, -30, -20)
+          | move(0.08 * scale_s, -0.05 * scale_s, -0.05 * scale_s)
+      )
+    | bisect(normal=(0, 1, 0), offset=0.0, clear_inner=true, cap=true)
+    | flat()
+    | ground()

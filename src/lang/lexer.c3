@@ -22,6 +22,7 @@ enum TokenKind : int (String label)
 	// Keywords
 	KW_DEF      { "'def'" },
 	KW_MATERIAL { "'material'" },
+	KW_IMPORT   { "'import'" },
 	KW_FOR      { "'for'" },
 	KW_IN       { "'in'" },
 	KW_IF       { "'if'" },
@@ -124,6 +125,7 @@ fn TokenKind keyword_kind(String word) @local
 	{
 		case "def":      return KW_DEF;
 		case "material": return KW_MATERIAL;
+		case "import":   return KW_IMPORT;
 		case "for":      return KW_FOR;
 		case "in":       return KW_IN;
 		case "if":       return KW_IF;

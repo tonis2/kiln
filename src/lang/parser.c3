@@ -149,6 +149,8 @@ fn StmtId? Parser.parse_stmt(&self)
 
 	if (tok.kind == KW_DEF) return self.parse_def_stmt();
 
+	if (tok.kind == KW_IMPORT) return self.parse_import_stmt();
+
 	if (tok.kind == KW_MATERIAL && self.peek_at(1).kind != LPAREN)
 	{
 		return self.parse_material_stmt();
@@ -174,6 +176,21 @@ fn StmtId? Parser.parse_stmt(&self)
 		.line = tok.line,
 		.col = tok.col,
 		.expr = { .value = val },
+	});
+}
+
+fn StmtId? Parser.parse_import_stmt(&self)
+{
+	Token kw = self.advance();
+	Token path_tok = self.expect(STRING, "Expected string path after 'import'")!;
+	String path_str = path_tok.has_escapes
+		? self.prog.add_owned_string(unescape_string(path_tok.lexeme, self.prog.allocator))
+		: path_tok.lexeme[1 : path_tok.lexeme.len - 2];
+	return self.prog.add_stmt({
+		.kind = IMPORT,
+		.line = kw.line,
+		.col = kw.col,
+		.import_stmt = { .path = path_str },
 	});
 }
 

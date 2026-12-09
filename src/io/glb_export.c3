@@ -24,24 +24,27 @@ import kiln::tex;
 <* Export failure excuses. *>
 excuse EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_WRITE_FAILED;
 
-<* Options controlling which parts are exported, whether they are merged, and optional baked PBR maps. *>
+<* Options controlling which parts are exported, whether they are merged, optional baked PBR maps, and colliders. *>
 struct GlbExportOptions
 {
-	String part_name;        // empty = export all visible parts; non-empty = export that part only
-	bool merge_all;          // when true and part_name is empty, merge visible parts into one mesh/node
-	tex::BakedScene* baked;  // optional pre-baked PBR geometry + textures; null exports flat materials
+	String part_name;            // empty = export all visible parts; non-empty = export that part only
+	bool merge_all;              // when true and part_name is empty, merge visible parts into one mesh/node
+	tex::BakedScene* baked;      // optional pre-baked PBR geometry + textures; null exports flat materials
+	ColliderMode collider_mode;  // optional KHR_physics_rigid_bodies / KHR_implicit_shapes collider mode
 }
 
-<* Summary counts of geometry and bytes written to a `.glb` file. *>
+<* Summary counts of geometry, colliders, and bytes written to a `.glb` file. *>
 struct GlbExportStats
 {
-	sz nodes;       // glTF nodes emitted
-	sz meshes;      // glTF meshes emitted
-	sz primitives;  // glTF primitives emitted across all meshes
-	sz materials;   // unique glTF materials emitted
-	sz vertices;    // compacted vertices emitted across all primitives
-	sz triangles;   // triangles emitted across all primitives
-	sz bytes;       // `.glb` file size written to disk in bytes
+	sz nodes;            // glTF visual nodes emitted
+	sz meshes;           // glTF visual meshes emitted
+	sz primitives;       // glTF visual primitives emitted across all meshes
+	sz materials;        // unique glTF materials emitted
+	sz vertices;         // compacted visual vertices emitted across all primitives
+	sz triangles;        // visual triangles emitted across all primitives
+	sz colliders;        // KHR_physics_rigid_bodies colliders emitted
+	sz collider_meshes;  // collision-only glTF hull meshes emitted
+	sz bytes;            // `.glb` file size written to disk in bytes
 }
 
 fn MatId normalize_mat(mesh::Scene* scene, MatId id) @private @inline
@@ -438,6 +441,7 @@ fn bool? emit_tri_mesh(
 	tex::BakedPart* baked_part,
 	bool multi_part,
 	int* sampler_idx,
+	ColliderMode collider_mode,
 	GlbExportStats* stats
 ) @private
 {
@@ -463,6 +467,10 @@ fn bool? emit_tri_mesh(
 	builder.add_root(node);
 	stats.meshes++;
 	stats.nodes++;
+	if (collider_mode != NONE)
+	{
+		emit_node_collider(builder, node, (int)gltf_mesh, name, tri, collider_mode, stats);
+	}
 	return true;
 }
 
@@ -471,6 +479,7 @@ fn bool emit_scene_part(
 	mesh::Scene* scene,
 	int[] mat_remap,
 	ScenePart* part,
+	ColliderMode collider_mode,
 	GlbExportStats* stats
 ) @private => @pool()
 {
@@ -478,7 +487,9 @@ fn bool emit_scene_part(
 	if (tri.tri_materials.len() == 0) return false;
 	Vec3 pivot = kmath::vec3d_to_f(part.mesh.pivot);
 	int unused_sampler = -1;
-	return emit_tri_mesh(builder, scene, mat_remap, part.name, &tri, pivot, null, false, &unused_sampler, stats) ?? false;
+	return emit_tri_mesh(
+		builder, scene, mat_remap, part.name, &tri, pivot, null, false, &unused_sampler, collider_mode, stats
+	) ?? false;
 }
 
 fn void append_part_to_merged(
@@ -529,6 +540,7 @@ fn bool emit_merged_scene(
 	GltfBuilder* builder,
 	mesh::Scene* scene,
 	int[] mat_remap,
+	ColliderMode collider_mode,
 	GlbExportStats* stats
 ) @private
 {
@@ -547,7 +559,9 @@ fn bool emit_merged_scene(
 
 	if (merged.tri_materials.len() == 0) return false;
 	int unused_sampler = -1;
-	return emit_tri_mesh(builder, scene, mat_remap, "scene", &merged, { 0, 0, 0 }, null, false, &unused_sampler, stats) ?? false;
+	return emit_tri_mesh(
+		builder, scene, mat_remap, "scene", &merged, { 0, 0, 0 }, null, false, &unused_sampler, collider_mode, stats
+	) ?? false;
 }
 
 fn void? emit_baked_scene(
@@ -567,7 +581,9 @@ fn void? emit_baked_scene(
 		sz idx = baked.part_map[opts.part_name] ?? EXPORT_PART_NOT_FOUND~!;
 		tex::BakedPart* part = baked.parts.get_ref(idx);
 		Vec3 pivot = kmath::vec3d_to_f(part.pivot);
-		if (!emit_tri_mesh(builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, false, &sampler_idx, stats)!)
+		if (!emit_tri_mesh(
+			builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, false, &sampler_idx, opts.collider_mode, stats
+		)!)
 		{
 			return EXPORT_EMPTY_SCENE~;
 		}
@@ -609,13 +625,30 @@ fn void? emit_baked_scene(
 		builder.add_root(node);
 		stats.meshes++;
 		stats.nodes++;
+		if (opts.collider_mode != NONE)
+		{
+			TriMesh combined;
+			combined.init(mem);
+			defer combined.free();
+			foreach (&part : baked.parts)
+			{
+				if (part.tri.positions.len() == 0 || part.tri.indices.len() < 3) continue;
+				uint base_vert = (uint)combined.positions.len();
+				Vec3 offset = kmath::vec3d_to_f(part.pivot);
+				foreach (pos : part.tri.positions) combined.positions.push(pos + offset);
+				foreach (idx : part.tri.indices) combined.indices.push(idx + base_vert);
+			}
+			emit_node_collider(builder, node, (int)gltf_mesh, "merged", &combined, opts.collider_mode, stats);
+		}
 		return;
 	}
 
 	foreach (&part : baked.parts)
 	{
 		Vec3 pivot = kmath::vec3d_to_f(part.pivot);
-		(void)emit_tri_mesh(builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, multi_part, &sampler_idx, stats)!;
+		(void)emit_tri_mesh(
+			builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, multi_part, &sampler_idx, opts.collider_mode, stats
+		)!;
 	}
 	if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
 }
@@ -643,11 +676,11 @@ fn void? write_glb_file(String path, char[] data) @private
 
  @param [&in] scene : "Scene to export"
  @param path : "Destination `.glb` file path"
- @param opts : "Part filter, merge flag, and optional baked PBR scene"
+ @param opts : "Part filter, merge flag, optional baked PBR scene, and optional collider mode"
  @require path.len > 0 : "Export path cannot be empty"
  @require scene.materials.len() > 0 : "Scene must be initialized"
 
- @return "Exported node, mesh, primitive, material, vertex, triangle, and byte counts"
+ @return "Exported node, mesh, primitive, material, vertex, triangle, collider, and byte counts"
  @return? EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_WRITE_FAILED
 *>
 fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions opts = {})
@@ -669,14 +702,14 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 	else if (opts.part_name.len > 0)
 	{
 		sz idx = scene.part_map[opts.part_name] ?? EXPORT_PART_NOT_FOUND~!;
-		if (!emit_scene_part(&builder, scene, mat_remap, scene.parts.get_ref(idx), &stats))
+		if (!emit_scene_part(&builder, scene, mat_remap, scene.parts.get_ref(idx), opts.collider_mode, &stats))
 		{
 			return EXPORT_EMPTY_SCENE~;
 		}
 	}
 	else if (opts.merge_all)
 	{
-		if (!emit_merged_scene(&builder, scene, mat_remap, &stats))
+		if (!emit_merged_scene(&builder, scene, mat_remap, opts.collider_mode, &stats))
 		{
 			return EXPORT_EMPTY_SCENE~;
 		}
@@ -686,7 +719,7 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 		foreach (&part : scene.parts)
 		{
 			if (part.hidden) continue;
-			emit_scene_part(&builder, scene, mat_remap, part, &stats);
+			emit_scene_part(&builder, scene, mat_remap, part, opts.collider_mode, &stats);
 		}
 		if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
 	}
