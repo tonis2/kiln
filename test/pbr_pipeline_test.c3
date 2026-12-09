@@ -698,3 +698,173 @@ fn void test_pbr_pipeline_zero_leaks_under_tracking_allocator()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_multimaterial_per_material_full_atlas_and_cache()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	mesh::Scene scene;
+	scene.init(&tracker);
+
+	mesh::MatId hull_mat = scene.upsert_material({
+		.name = "hull_paint",
+		.base_color = { 0.25f, 0.36f, 0.42f, 1.0f },
+		.metallic = 0.15f,
+		.roughness = 0.45f,
+	});
+	mesh::MatId latch_mat = scene.upsert_material({
+		.name = "brass_latch",
+		.base_color = { 0.80f, 0.58f, 0.22f, 1.0f },
+		.metallic = 0.90f,
+		.roughness = 0.30f,
+	});
+	mesh::MatId badge_mat = scene.upsert_material({
+		.name = "copper_badge",
+		.base_color = { 0.76f, 0.44f, 0.28f, 1.0f },
+		.metallic = 0.85f,
+		.roughness = 0.40f,
+	});
+
+	// Build a single 3-material assembly with heavily asymmetric surface areas (~98% / ~1% / ~1%)
+	// and NO pre-existing UVs so per-material full-atlas unwrapping & baking activates automatically.
+	mesh::PolyMesh assembly = mesh::prim_box(2.0, 2.0, 2.0, &tracker)!!;
+	assembly.set_material(hull_mat);
+
+	mesh::PolyMesh latch = mesh::prim_box(0.20, 0.20, 0.20, &tracker)!!;
+	latch.transform(kmath::mat4d_translate({ 1.10, 0.0, 0.0 }));
+	latch.set_material(latch_mat);
+	assembly.append(&latch);
+	latch.free();
+
+	mesh::PolyMesh badge = mesh::prim_box(0.24, 0.08, 0.24, &tracker)!!;
+	badge.transform(kmath::mat4d_translate({ 0.0, 1.04, 0.0 }));
+	badge.set_material(badge_mat);
+	assembly.append(&badge);
+	badge.free();
+
+	scene.set_part("assembly", assembly);
+
+	HashMap {mesh::MatId, tex::TexProgram} shaders;
+	shaders.init(&tracker);
+	shaders[hull_mat] = tex::tex_program_from_preset(tex::default_preset_params(PAINTED_METAL), &tracker);
+	shaders[latch_mat] = tex::tex_program_from_preset(tex::default_preset_params(BRUSHED_STEEL), &tracker);
+	shaders[badge_mat] = tex::tex_program_from_preset(tex::default_preset_params(WEATHERED_COPPER), &tracker);
+
+	tex::BakeCache cache;
+	cache.init(&tracker);
+
+	tex::SceneBakeOptions opts = {
+		.bake = { .res = 128, .ao_samples = 8 },
+	};
+
+	tex::BakedScene baked1 = tex::bake_scene(&scene, &shaders, opts, &cache, &tracker)!!;
+	test::eq(baked1.parts.len(), (sz)1);
+	test::eq(baked1.parts[0].mat_ids.len(), (sz)3);
+	test::eq(baked1.parts[0].textures.len(), (sz)3);
+	test::eq(cache.misses, (sz)3);
+	test::eq(cache.hits, (sz)0);
+
+	// Verify EVERY material (including the ~1% area latch and badge) fills a large fraction of [0, 1]^2
+	// and receives crisp non-flat tangent-space normals.
+	tex::BakedPart* part1 = baked1.find_part("assembly")!!;
+	mesh::MatId[3] mats = { hull_mat, latch_mat, badge_mat };
+	sz tri_count = part1.tri.indices.len() / 3;
+
+	foreach (mid : mats)
+	{
+		double uv_area = 0.0;
+		float u_min = 1e9f;
+		float u_max = -1e9f;
+		float v_min = 1e9f;
+		float v_max = -1e9f;
+		for (sz ti = 0; ti < tri_count; ti++)
+		{
+			if (part1.tri.tri_materials[ti] != mid) continue;
+			Vec2f uv0 = part1.tri.uvs[part1.tri.indices[ti * 3 + 0]];
+			Vec2f uv1 = part1.tri.uvs[part1.tri.indices[ti * 3 + 1]];
+			Vec2f uv2 = part1.tri.uvs[part1.tri.indices[ti * 3 + 2]];
+			double tri_a = 0.5 * math::abs(
+				((double)uv1.x - (double)uv0.x) * ((double)uv2.y - (double)uv0.y)
+				- ((double)uv1.y - (double)uv0.y) * ((double)uv2.x - (double)uv0.x));
+			uv_area += tri_a;
+			Vec2f[3] pts = { uv0, uv1, uv2 };
+			foreach (p : pts)
+			{
+				if (p.x < u_min) u_min = p.x;
+				if (p.x > u_max) u_max = p.x;
+				if (p.y < v_min) v_min = p.y;
+				if (p.y > v_max) v_max = p.y;
+			}
+		}
+
+		// In a shared atlas the ~1% latch/badge would have UV area < 0.015; per-material atlas fills > 35%.
+		test::gt(uv_area, 0.35);
+		test::gt(u_max - u_min, 0.50f);
+		test::gt(v_max - v_min, 0.50f);
+
+		tex::BakedPbrTextures* btex = part1.find_texture(mid)!!;
+		test::eq(btex.width, 128u);
+		test::eq(btex.height, 128u);
+		uint nr_min = 255;
+		uint nr_max = 0;
+		uint ng_min = 255;
+		uint ng_max = 0;
+		for (sz i = 0; i < 128 * 128; i++)
+		{
+			uint nr = (uint)btex.normal_rgb[i * 3 + 0];
+			uint ng = (uint)btex.normal_rgb[i * 3 + 1];
+			uint nb = (uint)btex.normal_rgb[i * 3 + 2];
+			test::gt(nb, 128u);
+			if (nr < nr_min) nr_min = nr;
+			if (nr > nr_max) nr_max = nr;
+			if (ng < ng_min) ng_min = ng;
+			if (ng > ng_max) ng_max = ng;
+		}
+		assert((nr_max - nr_min) > 6 || (ng_max - ng_min) > 6, "Per-material normal map should be non-flat");
+	}
+
+	// Second call with identical geometry hits the BakeCache for all 3 materials and matches bit-for-bit.
+	tex::BakedScene baked2 = tex::bake_scene(&scene, &shaders, opts, &cache, &tracker)!!;
+	test::eq(cache.hits, (sz)3);
+	test::eq(cache.misses, (sz)3);
+
+	tex::BakedPart* part2 = baked2.find_part("assembly")!!;
+	foreach (mid : mats)
+	{
+		tex::BakedPbrTextures* t1 = part1.find_texture(mid)!!;
+		tex::BakedPbrTextures* t2 = part2.find_texture(mid)!!;
+		assert(mem::equals(t1.albedo_rgba, t2.albedo_rgba), "Cached per-material albedo mismatch");
+		assert(mem::equals(t1.orm_rgb, t2.orm_rgb), "Cached per-material ORM mismatch");
+		assert(mem::equals(t1.normal_rgb, t2.normal_rgb), "Cached per-material normal mismatch");
+	}
+
+	// Explicit user UVs keep backward-compatible single-atlas baking (1 geometry map entry in cache).
+	mesh::ScenePart* sp = scene.find_part("assembly")!!;
+	mesh::op_uv_unwrap(&sp.mesh, 45.0, 0.01)!!;
+
+	tex::BakeCache explicit_cache;
+	explicit_cache.init(&tracker);
+	tex::BakedScene baked_exp1 = tex::bake_scene(&scene, &shaders, opts, &explicit_cache, &tracker)!!;
+	tex::BakedScene baked_exp2 = tex::bake_scene(&scene, &shaders, opts, &explicit_cache, &tracker)!!;
+	test::eq(explicit_cache.misses, (sz)1);
+	test::eq(explicit_cache.hits, (sz)1);
+	test::eq(baked_exp1.parts[0].textures.len(), (sz)3);
+
+	baked_exp2.free();
+	baked_exp1.free();
+	explicit_cache.free();
+	baked2.free();
+	baked1.free();
+	cache.free();
+	shaders.@each_entry(; entry)
+	{
+		entry.value.free();
+	};
+	shaders.free();
+	scene.free();
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}

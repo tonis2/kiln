@@ -1,10 +1,12 @@
 module kiln_baker_test @test;
 
+import std::collections::list;
 import std::core::mem::allocators;
 import std::core::test;
 import std::math;
 import std::math::vector;
 import kiln::kmath;
+import kiln::lang;
 import kiln::mesh;
 import kiln::tex;
 
@@ -327,6 +329,7 @@ fn void test_multithreaded_determinism_bit_identical()
 	defer multi.free();
 
 	test::eq(single.mesh_hash, multi.mesh_hash);
+	test::eq(bitcast(single.texel_world_size, uint), bitcast(multi.texel_world_size, uint));
 	sz count = (sz)single.width * (sz)single.height;
 	for (sz i = 0; i < count; i++)
 	{
@@ -334,6 +337,7 @@ fn void test_multithreaded_determinism_bit_identical()
 		test::eq(bitcast(single.ao[i], uint), bitcast(multi.ao[i], uint));
 		test::eq(bitcast(single.edge_wear[i], uint), bitcast(multi.edge_wear[i], uint));
 		test::eq(bitcast(single.cavity[i], uint), bitcast(multi.cavity[i], uint));
+		test::eq(bitcast(single.curvature[i], uint), bitcast(multi.curvature[i], uint));
 	}
 }
 
@@ -491,4 +495,434 @@ fn void test_zero_leaks_single_and_multithreaded()
 
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), 0);
+}
+
+fn void test_curvature_smooth_sphere_and_beveled_box()
+{
+	// 1. Smooth UV sphere has zero >35 deg sharp edges yet strong positive curvature and edge_wear.
+	PolyMesh sphere = mesh::prim_sphere(1.0, 24, 16)!!;
+	defer sphere.free();
+	mesh::op_uv_unwrap(&sphere)!!;
+
+	@pool()
+	{
+		List {UndirectedEdge} edges = mesh::extract_edges(&sphere, tmem);
+		foreach (e : edges)
+		{
+			if (!e.is_boundary) test::lt(e.dihedral_deg, 35.0);
+		}
+	};
+
+	TriMesh sphere_tri = sphere.triangulate(mem);
+	defer sphere_tri.free();
+	BakedMaps smaps = tex::bake_geometry_maps(
+		&sphere,
+		&sphere_tri,
+		null,
+		{ .res = 96, .disable_ao = true, .no_dilation = true, .threads = 2 })!!;
+	defer smaps.free();
+
+	double sum_curv = 0.0;
+	double sum_wear = 0.0;
+	sz valid_n = 0;
+	sz scount = (sz)smaps.width * (sz)smaps.height;
+	for (sz i = 0; i < scount; i++)
+	{
+		if (!smaps.valid[i]) continue;
+		sum_curv += (double)smaps.curvature[i];
+		sum_wear += (double)smaps.edge_wear[i];
+		valid_n++;
+	}
+	test::gt(valid_n, (sz)100);
+	double avg_curv = sum_curv / (double)valid_n;
+	double avg_wear = sum_wear / (double)valid_n;
+	// A uniform smooth sphere has positive baseline curvature everywhere, while high-pass
+	// ridge wear stays low (so smooth pillars and boulders don't register as worn sharp edges).
+	test::gt(avg_curv, 0.04);
+	test::lt(avg_wear, 0.15);
+
+	// 2. Smooth 3-segment beveled box has zero >35 deg sharp edges; bevel fillets get strong
+	//    positive curvature and edge_wear while flat face centers remain near zero.
+	PolyMesh raw_box = mesh::prim_box(1.0, 1.0, 1.0)!!;
+	defer raw_box.free();
+	PolyMesh beveled = mesh::op_bevel_edges(&raw_box, { .kind = ALL }, 0.12, segs: 3)!!;
+	defer beveled.free();
+	mesh::op_uv_unwrap(&beveled)!!;
+
+	@pool()
+	{
+		List {UndirectedEdge} bedges = mesh::extract_edges(&beveled, tmem);
+		foreach (e : bedges)
+		{
+			if (!e.is_boundary) test::lt(e.dihedral_deg, 35.0);
+		}
+	};
+
+	TriMesh btri = beveled.triangulate(mem);
+	defer btri.free();
+	BakedMaps bmaps = tex::bake_geometry_maps(
+		&beveled,
+		&btri,
+		null,
+		{ .res = 128, .disable_ao = true, .no_dilation = true, .threads = 4 })!!;
+	defer bmaps.free();
+
+	double bevel_curv_sum = 0.0;
+	double bevel_wear_sum = 0.0;
+	sz bevel_n = 0;
+	double flat_curv_sum = 0.0;
+	double flat_wear_sum = 0.0;
+	sz flat_n = 0;
+	sz bcount = (sz)bmaps.width * (sz)bmaps.height;
+	for (sz i = 0; i < bcount; i++)
+	{
+		if (!bmaps.valid[i]) continue;
+		Vec3f p = bmaps.position[i];
+		if (math::abs(p.y) > 0.495f && math::abs(p.x) < 0.25f && math::abs(p.z) < 0.25f)
+		{
+			flat_curv_sum += (double)bmaps.curvature[i];
+			flat_wear_sum += (double)bmaps.edge_wear[i];
+			flat_n++;
+		}
+		else if (math::abs(p.x) > 0.39f && math::abs(p.y) > 0.39f && math::abs(p.z) < 0.25f)
+		{
+			bevel_curv_sum += (double)bmaps.curvature[i];
+			bevel_wear_sum += (double)bmaps.edge_wear[i];
+			bevel_n++;
+		}
+	}
+	test::gt(flat_n, (sz)20);
+	test::gt(bevel_n, (sz)20);
+
+	double bevel_curv = bevel_curv_sum / (double)bevel_n;
+	double bevel_wear = bevel_wear_sum / (double)bevel_n;
+	double flat_curv = flat_curv_sum / (double)flat_n;
+	double flat_wear = flat_wear_sum / (double)flat_n;
+	test::gt(bevel_curv, 0.45);
+	test::gt(bevel_wear, 0.45);
+	test::lt(math::abs(flat_curv), 0.15);
+	test::lt(flat_wear, 0.05);
+	test::gt(bevel_wear, flat_wear + 0.4);
+}
+
+fn void test_curvature_concave_l_shape_pocket_and_flat_plane()
+{
+	// 1. Flat plane produces near-zero curvature (|curv| < 0.05), edge_wear, and cavity.
+	PolyMesh quad = make_subrect_quad();
+	defer quad.free();
+	TriMesh qtri = quad.triangulate(mem);
+	defer qtri.free();
+	BakedMaps qmaps = tex::bake_geometry_maps(
+		&quad,
+		&qtri,
+		null,
+		{ .res = 64, .disable_ao = true, .no_dilation = true, .threads = 1 })!!;
+	defer qmaps.free();
+
+	sz qcount = (sz)qmaps.width * (sz)qmaps.height;
+	for (sz i = 0; i < qcount; i++)
+	{
+		if (!qmaps.valid[i]) continue;
+		test::lt(math::abs(qmaps.curvature[i]), 0.05f);
+		test::lt(qmaps.edge_wear[i], 0.05f);
+		test::lt(qmaps.cavity[i], 0.05f);
+	}
+
+	// 2. Concave L-shape crease produces negative curvature in the crease and zero on flat outer wall.
+	PolyMesh lmesh = make_uv_l_shape();
+	defer lmesh.free();
+	TriMesh ltri = lmesh.triangulate(mem);
+	defer ltri.free();
+	BakedMaps lmaps = tex::bake_geometry_maps(
+		&lmesh,
+		&ltri,
+		null,
+		{ .res = 128, .ao_samples = 16, .threads = 4 })!!;
+	defer lmaps.free();
+
+	sz crease_shelf = uv_to_texel(&lmaps, grid_face_uv(6, 4, 3, 0.98f, 0.5f));
+	sz crease_wall = uv_to_texel(&lmaps, grid_face_uv(7, 4, 3, 0.02f, 0.5f));
+	sz outer_center = uv_to_texel(&lmaps, grid_face_uv(9, 4, 3, 0.5f, 0.5f));
+	test::lt(lmaps.curvature[crease_shelf], -0.5f);
+	test::lt(lmaps.curvature[crease_wall], -0.5f);
+	test::gt(lmaps.cavity[crease_shelf], 0.65f);
+	test::lt(math::abs(lmaps.curvature[outer_center]), 0.05f);
+
+	// 3. Smooth indented concave pocket (zero >35 deg sharp edges) produces negative curvature and cavity.
+	PolyMesh pocket = mesh::prim_plane(2.0, 2.0, 16, 16)!!;
+	defer pocket.free();
+	foreach (&v : pocket.verts)
+	{
+		double r2 = v.x * v.x + v.z * v.z;
+		v.y = -0.35 * math::exp(-r2 / (2.0 * 0.35 * 0.35));
+	}
+	pocket.uvs.reserve(pocket.face_verts.len());
+	foreach (vi : pocket.face_verts)
+	{
+		Vec3d v = pocket.verts[vi];
+		pocket.uvs.push({ (float)((v.x + 1.0) * 0.5), (float)((v.z + 1.0) * 0.5) });
+	}
+
+	@pool()
+	{
+		List {UndirectedEdge} pedges = mesh::extract_edges(&pocket, tmem);
+		foreach (e : pedges)
+		{
+			if (!e.is_boundary) test::lt(e.dihedral_deg, 35.0);
+		}
+	};
+
+	TriMesh ptri = pocket.triangulate(mem);
+	defer ptri.free();
+	BakedMaps pmaps = tex::bake_geometry_maps(
+		&pocket,
+		&ptri,
+		null,
+		{ .res = 128, .disable_ao = true, .no_dilation = true, .threads = 4 })!!;
+	defer pmaps.free();
+
+	sz pocket_center = uv_to_texel(&pmaps, { 0.5f, 0.5f });
+	sz flat_corner = uv_to_texel(&pmaps, { 0.05f, 0.05f });
+	test::eq(pmaps.valid[pocket_center], true);
+	test::eq(pmaps.valid[flat_corner], true);
+	test::lt(pmaps.curvature[pocket_center], -0.45f);
+	test::gt(pmaps.cavity[pocket_center], 0.45f);
+	test::lt(math::abs(pmaps.curvature[flat_corner]), 0.08f);
+	test::lt(pmaps.cavity[flat_corner], 0.1f);
+}
+
+fn void test_material_filter_keeps_cross_material_ao_and_curvature()
+{
+	PolyMesh lmesh = make_uv_l_shape();
+	defer lmesh.free();
+
+	// Assign material 1 exclusively to Face 6 (+Y inner shelf) and material 2 to all other faces
+	// (including Face 7, the adjacent +X inner wall that casts AO and forms the concave crease).
+	foreach (fi, &f : lmesh.faces)
+	{
+		f.material = (fi == 6) ? (MatId)1 : (MatId)2;
+	}
+
+	ulong h_all = tex::compute_mesh_bake_hash(&lmesh, { .res = 128 });
+	ulong h_m1 = tex::compute_mesh_bake_hash(&lmesh, { .res = 128, .filter_material = true, .material_filter = 1 });
+	ulong h_m2 = tex::compute_mesh_bake_hash(&lmesh, { .res = 128, .filter_material = true, .material_filter = 2 });
+	test::ne(h_all, h_m1);
+	test::ne(h_all, h_m2);
+	test::ne(h_m1, h_m2);
+
+	TriMesh ltri = lmesh.triangulate(mem);
+	defer ltri.free();
+
+	BakedMaps mat1 = tex::bake_geometry_maps(
+		&lmesh,
+		&ltri,
+		null,
+		{
+			.res = 128,
+			.ao_samples = 32,
+			.no_dilation = true,
+			.threads = 4,
+			.filter_material = true,
+			.material_filter = 1,
+		})!!;
+	defer mat1.free();
+
+	sz crease_shelf = uv_to_texel(&mat1, grid_face_uv(6, 4, 3, 0.98f, 0.5f));
+	sz shelf_open = uv_to_texel(&mat1, grid_face_uv(6, 4, 3, 0.10f, 0.5f));
+	sz crease_wall = uv_to_texel(&mat1, grid_face_uv(7, 4, 3, 0.02f, 0.5f));
+	sz outer_center = uv_to_texel(&mat1, grid_face_uv(9, 4, 3, 0.5f, 0.5f));
+
+	// Only Face 6 (material 1) was rasterized.
+	test::eq(mat1.valid[crease_shelf], true);
+	test::eq(mat1.valid[shelf_open], true);
+	test::eq(mat1.valid[crease_wall], false);
+	test::eq(mat1.valid[outer_center], false);
+
+	// Full-mesh occluder & crease geometry still produce cross-material AO, negative curvature, and cavity.
+	test::lt(mat1.ao[crease_shelf], mat1.ao[shelf_open] - 0.15f);
+	test::lt(mat1.ao[crease_shelf], 0.70f);
+	test::lt(mat1.curvature[crease_shelf], -0.5f);
+	test::gt(mat1.cavity[crease_shelf], 0.65f);
+}
+
+fn void test_texel_world_size_scales_with_resolution()
+{
+	// Exact 1m x 1m quad covering [0.25, 0.75]^2 -> 32x32 texels at res=64, 64x64 at res=128.
+	PolyMesh quad = make_subrect_quad();
+	defer quad.free();
+	TriMesh qtri = quad.triangulate(mem);
+	defer qtri.free();
+
+	BakedMaps q64 = tex::bake_geometry_maps(
+		&quad, &qtri, null, { .res = 64, .disable_ao = true, .no_dilation = true })!!;
+	defer q64.free();
+	BakedMaps q128 = tex::bake_geometry_maps(
+		&quad, &qtri, null, { .res = 128, .disable_ao = true, .no_dilation = true })!!;
+	defer q128.free();
+
+	test::gt(q64.texel_world_size, 0.0f);
+	test::gt(q128.texel_world_size, 0.0f);
+	test::eq_approx(q64.texel_world_size, 1.0 / 32.0, delta: 1e-4);
+	test::eq_approx(q128.texel_world_size, 1.0 / 64.0, delta: 1e-4);
+	test::eq_approx((double)q128.texel_world_size / (double)q64.texel_world_size, 0.5, delta: 1e-3);
+
+	// Multi-chart box with default gutter dilation enabled still halves texel_world_size from 64 -> 128.
+	PolyMesh box = make_uv_box(1.0, 1.0, 1.0);
+	defer box.free();
+	TriMesh btri = box.triangulate(mem);
+	defer btri.free();
+
+	BakedMaps b64 = tex::bake_geometry_maps(&box, &btri, null, { .res = 64, .disable_ao = true })!!;
+	defer b64.free();
+	BakedMaps b128 = tex::bake_geometry_maps(&box, &btri, null, { .res = 128, .disable_ao = true })!!;
+	defer b128.free();
+
+	test::gt(b64.texel_world_size, 0.0f);
+	test::gt(b128.texel_world_size, 0.0f);
+	test::eq_approx((double)b128.texel_world_size / (double)b64.texel_world_size, 0.5, delta: 0.03);
+}
+
+fn void test_bake_occluder_reuse_bit_identical_and_zero_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		Scene scene;
+		scene.init(&tracker);
+		defer scene.free();
+
+		PolyMesh cube = make_uv_box(1.0, 1.0, 1.0, &tracker);
+		cube.transform(kmath::mat4d_translate({ 0.0, 0.5, 0.0 }));
+		foreach (fi, &f : cube.faces) f.material = (fi < 3) ? (MatId)1 : (MatId)2;
+
+		TriMesh cube_tri = cube.triangulate(&tracker);
+		defer cube_tri.free();
+
+		scene.set_part("cube", cube);
+		scene.set_part("floor", mesh::prim_plane(6.0, 6.0, 1, 1, &tracker)!!);
+		PolyMesh* cube_ref = &scene.find_part("cube")!!.mesh;
+
+		BakeOccluder occ;
+		occ.init(&scene, allocator: &tracker);
+		defer occ.free();
+
+		BakeOptions opts = { .res = 64, .ao_samples = 24, .threads = 4 };
+		BakedMaps direct = tex::bake_geometry_maps(cube_ref, &cube_tri, &scene, opts, &tracker)!!;
+		defer direct.free();
+
+		BakedMaps shared = tex::bake_geometry_maps_with_occluder(cube_ref, &cube_tri, &occ, opts, &tracker)!!;
+		defer shared.free();
+
+		test::eq(direct.mesh_hash, shared.mesh_hash);
+		test::eq(bitcast(direct.texel_world_size, uint), bitcast(shared.texel_world_size, uint));
+		sz count = (sz)direct.width * (sz)direct.height;
+		for (sz i = 0; i < count; i++)
+		{
+			test::eq(direct.valid[i], shared.valid[i]);
+			test::eq(bitcast(direct.ao[i], uint), bitcast(shared.ao[i], uint));
+			test::eq(bitcast(direct.edge_wear[i], uint), bitcast(shared.edge_wear[i], uint));
+			test::eq(bitcast(direct.cavity[i], uint), bitcast(shared.cavity[i], uint));
+			test::eq(bitcast(direct.curvature[i], uint), bitcast(shared.curvature[i], uint));
+		}
+
+		// Reuse the same occluder across two material-filtered bakes.
+		BakeOptions m1_opts = {
+			.res = 64, .ao_samples = 16, .no_dilation = true, .threads = 2,
+			.filter_material = true, .material_filter = 1,
+		};
+		BakeOptions m2_opts = {
+			.res = 64, .ao_samples = 16, .no_dilation = true, .threads = 2,
+			.filter_material = true, .material_filter = 2,
+		};
+		BakedMaps m1 = tex::bake_geometry_maps_with_occluder(cube_ref, &cube_tri, &occ, m1_opts, &tracker)!!;
+		defer m1.free();
+		BakedMaps m2 = tex::bake_geometry_maps_with_occluder(cube_ref, &cube_tri, &occ, m2_opts, &tracker)!!;
+		defer m2.free();
+
+		sz m1_valid = 0;
+		sz m2_valid = 0;
+		for (sz i = 0; i < count; i++)
+		{
+			assert(!(m1.valid[i] && m2.valid[i]), "Disjoint material bakes must not overlap in UV");
+			if (m1.valid[i]) m1_valid++;
+			if (m2.valid[i]) m2_valid++;
+		}
+		test::gt(m1_valid, (sz)100);
+		test::gt(m2_valid, (sz)100);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}
+
+fn void test_synth_uv_jacobian_normals_rotated_and_mirrored()
+{
+	// Verify that Pass 2 UV-Jacobian Scharr matches the analytical MikkTSpace tangent normal
+	// (and the boundary 3D finite-difference fallback) across standard, 90-deg rotated,
+	// and mirrored UV islands.
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	String src = "material ramp = pbr(color=\"#808080\", rough=0.5) | bump(amount=x * 2.0)\n";
+	lang::Program ast = lang::parse_program(src, mem, &err)!!;
+	defer ast.free();
+	lang::Stmt* s0 = ast.stmt(ast.top_stmts[0]);
+	TexProgram prog = tex::compile_tex_program(&ast, s0.material.value, {}, mem, &err)!!;
+	defer prog.free();
+
+	// Expected analytical normal for T=(+1,0,0), N=(0,+1,0), dh/dT = +2.0, bump_strength = 4.0:
+	// bbox_size=(1,0,1) -> avg_bbox=2/3 -> normal_scale = 4.0 * 0.04 = 0.16.
+	// nx = -0.32, ny = 0.0 -> tn = normalize(-0.32, 0, 1) -> R=89, G=128, B=249.
+	Vec2f[4][3] uv_layouts = {
+		// Standard
+		{ { 0.125f, 0.125f }, { 0.125f, 0.875f }, { 0.875f, 0.875f }, { 0.875f, 0.125f } },
+		// 90-degree rotated
+		{ { 0.875f, 0.125f }, { 0.125f, 0.125f }, { 0.125f, 0.875f }, { 0.875f, 0.875f } },
+		// Mirrored U
+		{ { 0.875f, 0.125f }, { 0.875f, 0.875f }, { 0.125f, 0.875f }, { 0.125f, 0.125f } },
+	};
+
+	foreach (layout : uv_layouts)
+	{
+		PolyMesh plane = mesh::prim_plane(1.0, 1.0, 1, 1)!!;
+		defer plane.free();
+		for (sz k = 0; k < 4; k++) plane.uvs.push(layout[k]);
+
+		TriMesh ptri = plane.triangulate(mem);
+		defer ptri.free();
+		for (sz i = 0; i < ptri.positions.len(); i++) ptri.tangents.push({ 1.0f, 0.0f, 0.0f, 1.0f });
+
+		BakedMaps maps = tex::bake_geometry_maps(
+			&plane,
+			&ptri,
+			null,
+			{ .res = 64, .disable_ao = true, .no_dilation = true, .threads = 2 })!!;
+		defer maps.free();
+
+		BakedPbrTextures out = tex::synthesize_pbr(&maps, &prog, { .bump_strength = 4.0f, .threads = 2 }, mem);
+		defer out.free();
+
+		// Interior texel (UV-Jacobian Scharr) and boundary texel (centered 3D finite diff).
+		sz interior = (sz)32 * 64 + 32;
+		sz boundary = (sz)32 * 64 + 8;
+		test::eq(maps.valid[interior], true);
+		test::eq(maps.valid[boundary], true);
+
+		int ir = (int)out.normal_rgb[interior * 3 + 0];
+		int ig = (int)out.normal_rgb[interior * 3 + 1];
+		int ib = (int)out.normal_rgb[interior * 3 + 2];
+		test::lt(math::abs(ir - 89), 2);
+		test::lt(math::abs(ig - 128), 2);
+		test::lt(math::abs(ib - 249), 2);
+
+		int br = (int)out.normal_rgb[boundary * 3 + 0];
+		int bg = (int)out.normal_rgb[boundary * 3 + 1];
+		int bb = (int)out.normal_rgb[boundary * 3 + 2];
+		test::lt(math::abs(br - 89), 2);
+		test::lt(math::abs(bg - 128), 2);
+		test::lt(math::abs(bb - 249), 2);
+	}
 }

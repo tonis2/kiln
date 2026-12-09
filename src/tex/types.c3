@@ -6,6 +6,7 @@
 *>
 module kiln::tex;
 
+import std::math;
 import kiln::kmath;
 
 <* UV-space baked 3D geometry maps consumed by procedural PBR presets and Tex-Pipe shaders. *>
@@ -19,10 +20,12 @@ struct BakedMaps
 	Vec4f[] tangent;        // MikkTSpace tangent `(tx, ty, tz, sign)` per texel
 	Vec3f[] bbox_norm;      // normalized `[0, 1]` bbox coordinates (`by` is Y-up height)
 	float[] ao;             // hemisphere-raytraced ambient occlusion in `[0, 1]` (1 = lit)
-	float[] edge_wear;      // sharp convex edge wear mask in `[0, 1]`
-	float[] cavity;         // sharp concave edge + tight crevice mask in `[0, 1]`
+	float[] edge_wear;      // convex edge wear + positive curvature mask in `[0, 1]`
+	float[] cavity;         // concave crease + negative curvature + tight crevice mask in `[0, 1]`
+	float[] curvature;      // signed multi-scale geometric mean curvature in `[-1, 1]` (+ convex, - concave)
 	bool[] valid;           // true where at least one UV triangle covered the texel
-	Vec3f bbox_size;        // world AABB extent (used to calibrate finite-difference bump step)
+	Vec3f bbox_size;        // world AABB extent (used to calibrate fallback bump step)
+	float texel_world_size; // average world-space meters per valid texel (`> 0` when baked)
 	ulong mesh_hash;        // topology + UV hash for cache reuse across shader tweaks
 }
 
@@ -33,10 +36,20 @@ struct EvalCtx
 	Vec3f bbox;             // normalized bbox `(bx, by, bz)` where `by` is Y-up height
 	Vec3f normal;           // unit surface normal `(nx, ny, nz)`
 	float ao;               // baked ambient occlusion `[0, 1]`
-	float edge_wear;        // baked sharp convex edge wear `[0, 1]`
+	float edge_wear;        // baked convex edge wear `[0, 1]`
 	float cavity;           // baked crevice/cavity mask `[0, 1]`
+	float curvature;        // baked signed geometric mean curvature `[-1, 1]`
 	float u;                // UV U coordinate `[0, 1]`
 	float v;                // UV V coordinate `[0, 1]`
+}
+
+<* Owned 8-bit sRGB RGBA image stored inside a `TexProgram` for triplanar texture sampling. *>
+struct TexImage
+{
+	Allocator allocator;    // owner of `rgba`
+	uint width;             // image width in pixels
+	uint height;            // image height in pixels
+	char[] rgba;            // display sRGB RGBA8 (`width * height * 4`)
 }
 
 <* Single-sample procedural PBR surface output before PNG packing. *>
@@ -89,6 +102,7 @@ fn void BakedMaps.init(&self, uint width, uint height, Allocator allocator)
 	self.ao = alloc::new_array(allocator, float, count);
 	self.edge_wear = alloc::new_array(allocator, float, count);
 	self.cavity = alloc::new_array(allocator, float, count);
+	self.curvature = alloc::new_array(allocator, float, count);
 	self.valid = alloc::new_array(allocator, bool, count);
 	for (sz i = 0; i < count; i++)
 	{
@@ -112,8 +126,80 @@ fn void BakedMaps.free(&self)
 	if (self.ao.len > 0) alloc::free(self.allocator, self.ao);
 	if (self.edge_wear.len > 0) alloc::free(self.allocator, self.edge_wear);
 	if (self.cavity.len > 0) alloc::free(self.allocator, self.cavity);
+	if (self.curvature.len > 0) alloc::free(self.allocator, self.curvature);
 	if (self.valid.len > 0) alloc::free(self.allocator, self.valid);
 	*self = {};
+}
+
+<*
+ Deep-copy `self` onto `allocator`.
+ @param [&in] self : "Source image"
+ @param [&inout] allocator : "Owner allocator for the copy"
+ @return "Independent copy of `self`"
+*>
+fn TexImage TexImage.clone(&self, Allocator allocator)
+{
+	if (self.width == 0 || self.height == 0 || self.rgba.len == 0) return {};
+	char[] copy = alloc::new_array(allocator, char, self.rgba.len);
+	copy[..] = self.rgba[..];
+	return {
+		.allocator = allocator,
+		.width = self.width,
+		.height = self.height,
+		.rgba = copy,
+	};
+}
+
+<*
+ Release pixel storage owned by `self`.
+ @param [&inout] self : "Image to free"
+*>
+fn void TexImage.free(&self)
+{
+	if (self.allocator != null && self.rgba.len > 0) alloc::free(self.allocator, self.rgba);
+	*self = {};
+}
+
+<*
+ Sample `self` with wrapped repeat UV coordinates and bilinear filtering in `[0, 1]` RGBA.
+ @param [&in] self : "Image to sample"
+ @param u : "Horizontal UV coordinate (wraps modulo 1)"
+ @param v : "Vertical UV coordinate (wraps modulo 1)"
+ @return "Filtered display sRGB RGBA color in `[0, 1]`"
+*>
+fn Vec4f TexImage.sample_bilinear(&self, float u, float v)
+{
+	if (self.width == 0 || self.height == 0 || self.rgba.len < (sz)self.width * (sz)self.height * 4)
+	{
+		return { 1.0f, 1.0f, 1.0f, 1.0f };
+	}
+	float fu = kmath::fract_f(u) * (float)self.width - 0.5f;
+	float fv = kmath::fract_f(v) * (float)self.height - 0.5f;
+	int w = (int)self.width;
+	int h = (int)self.height;
+	int x0 = (int)std::math::floor(fu);
+	int y0 = (int)std::math::floor(fv);
+	float tx = fu - (float)x0;
+	float ty = fv - (float)y0;
+	int ix0 = ((x0 % w) + w) % w;
+	int iy0 = ((y0 % h) + h) % h;
+	int ix1 = (ix0 + 1) % w;
+	int iy1 = (iy0 + 1) % h;
+
+	sz o00 = ((sz)iy0 * (sz)w + (sz)ix0) * 4;
+	sz o10 = ((sz)iy0 * (sz)w + (sz)ix1) * 4;
+	sz o01 = ((sz)iy1 * (sz)w + (sz)ix0) * 4;
+	sz o11 = ((sz)iy1 * (sz)w + (sz)ix1) * 4;
+
+	const float INV255 = 1.0f / 255.0f;
+	Vec4f c00 = { (float)self.rgba[o00] * INV255, (float)self.rgba[o00 + 1] * INV255, (float)self.rgba[o00 + 2] * INV255, (float)self.rgba[o00 + 3] * INV255 };
+	Vec4f c10 = { (float)self.rgba[o10] * INV255, (float)self.rgba[o10 + 1] * INV255, (float)self.rgba[o10 + 2] * INV255, (float)self.rgba[o10 + 3] * INV255 };
+	Vec4f c01 = { (float)self.rgba[o01] * INV255, (float)self.rgba[o01 + 1] * INV255, (float)self.rgba[o01 + 2] * INV255, (float)self.rgba[o01 + 3] * INV255 };
+	Vec4f c11 = { (float)self.rgba[o11] * INV255, (float)self.rgba[o11 + 1] * INV255, (float)self.rgba[o11 + 2] * INV255, (float)self.rgba[o11 + 3] * INV255 };
+
+	Vec4f top = c00 + (c10 - c00) * tx;
+	Vec4f bot = c01 + (c11 - c01) * tx;
+	return top + (bot - top) * ty;
 }
 
 <*

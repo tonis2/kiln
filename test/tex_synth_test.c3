@@ -573,3 +573,454 @@ fn void test_zero_leaks_under_tracking_allocator()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_vm_curvature_drips_cell_id_and_vary()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	// 1. `curvature` and `curv` alias bind directly to `ctx.curvature` in [-1, 1].
+	{
+		String src =
+			"material m = pbr(color=\"#808080\",\n"
+			"  rough=clamp(0.5 - curvature * 0.3, 0.05, 0.95),\n"
+			"  metal=clamp(curv, 0, 1))\n";
+		lang::Program ast = lang::parse_program(src, mem, &err)!!;
+		defer ast.free();
+		TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast), {}, mem, &err)!!;
+		defer prog.free();
+		test::eq(prog.is_procedural, true);
+
+		EvalCtx pos_c = { .pos = { 0.1f, 0.2f, 0.3f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .curvature = 0.8f };
+		EvalCtx zero_c = { .pos = { 0.1f, 0.2f, 0.3f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .curvature = 0.0f };
+		EvalCtx neg_c = { .pos = { 0.1f, 0.2f, 0.3f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .curvature = -0.8f };
+
+		PbrSample sp = prog.eval(&pos_c);
+		PbrSample s0 = prog.eval(&zero_c);
+		PbrSample sn = prog.eval(&neg_c);
+		test::eq_approx(sp.roughness, 0.26, delta: 1e-4);
+		test::eq_approx(sp.metallic, 0.80, delta: 1e-4);
+		test::eq_approx(s0.roughness, 0.50, delta: 1e-4);
+		test::eq_approx(s0.metallic, 0.00, delta: 1e-4);
+		test::eq_approx(sn.roughness, 0.74, delta: 1e-4);
+		test::eq_approx(sn.metallic, 0.00, delta: 1e-4);
+	}
+
+	// 2. `drips()` with 0, 1, 2, and 3 positional arguments matches `kmath::drips3`.
+	{
+		String[4] drip_srcs = {
+			"material d0 = pbr(color=\"#808080\", height=drips())",
+			"material d1 = pbr(color=\"#808080\", height=drips(6.0))",
+			"material d2 = pbr(color=\"#808080\", height=drips(6.0, 1.5))",
+			"material d3 = pbr(color=\"#808080\", height=drips(6.0, 1.5, 11))",
+		};
+		EvalCtx ctx = { .pos = { 0.37f, 0.42f, 0.19f }, .normal = { 0, 0, 1 }, .ao = 1.0f };
+		float[4] expected = {
+			kmath::drips3(ctx.pos, 4.0f, 1.0f, 0u),
+			kmath::drips3(ctx.pos, 6.0f, 1.0f, 0u),
+			kmath::drips3(ctx.pos, 6.0f, 1.5f, 0u),
+			kmath::drips3(ctx.pos, 6.0f, 1.5f, 11u),
+		};
+		for (sz i = 0; i < 4; i++)
+		{
+			lang::Program ast = lang::parse_program(drip_srcs[i], mem, &err)!!;
+			defer ast.free();
+			TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast), {}, mem, &err)!!;
+			defer prog.free();
+			float got = prog.eval(&ctx).height;
+			test::ge(got, 0.0f);
+			test::le(got, 1.0f);
+			test::eq_approx(got, expected[i], delta: 1e-5);
+		}
+	}
+
+	// 3. `cell_id()` with 0, 1, and 2 positional arguments matches `kmath::worley_cell3(...).y`.
+	{
+		String[3] cell_srcs = {
+			"material c0 = pbr(color=\"#808080\", height=cell_id())",
+			"material c1 = pbr(color=\"#808080\", height=cell_id(5.0))",
+			"material c2 = pbr(color=\"#808080\", height=cell_id(5.0, 17))",
+		};
+		EvalCtx ctx = { .pos = { 0.31f, 0.57f, 0.23f }, .normal = { 0, 1, 0 }, .ao = 1.0f };
+		float[3] expected = {
+			kmath::worley_cell3(ctx.pos * 4.0f, 0u).y,
+			kmath::worley_cell3(ctx.pos * 5.0f, 0u).y,
+			kmath::worley_cell3(ctx.pos * 5.0f, 17u).y,
+		};
+		for (sz i = 0; i < 3; i++)
+		{
+			lang::Program ast = lang::parse_program(cell_srcs[i], mem, &err)!!;
+			defer ast.free();
+			TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast), {}, mem, &err)!!;
+			defer prog.free();
+			float got = prog.eval(&ctx).height;
+			test::ge(got, 0.0f);
+			test::le(got, 1.0f);
+			test::eq_approx(got, expected[i], delta: 1e-5);
+		}
+	}
+
+	// 4. `bricks(vary=...)`: vary=0 gives uniform hue across blocks; vary=0.25 gives strong per-block variation.
+	{
+		String uniform_src =
+			"material b0 = pbr(color=\"#555555\")\n"
+			"  | bricks(scale=4, mortar=0.06, color=\"#905040\", rough=0.72, bump=0.20, vary=0.0)\n";
+		String varied_src =
+			"material b1 = pbr(color=\"#555555\")\n"
+			"  | bricks(scale=4, mortar=0.06, color=\"#905040\", rough=0.72, bump=0.20, vary=0.25)\n";
+		String default_src =
+			"material b2 = pbr(color=\"#555555\")\n"
+			"  | bricks(scale=4, mortar=0.06, color=\"#905040\", rough=0.72, bump=0.20)\n";
+
+		lang::Program ast0 = lang::parse_program(uniform_src, mem, &err)!!;
+		defer ast0.free();
+		TexProgram p0 = tex::compile_tex_program(&ast0, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast0), {}, mem, &err)!!;
+		defer p0.free();
+
+		lang::Program ast1 = lang::parse_program(varied_src, mem, &err)!!;
+		defer ast1.free();
+		TexProgram p1 = tex::compile_tex_program(&ast1, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast1), {}, mem, &err)!!;
+		defer p1.free();
+
+		lang::Program ast2 = lang::parse_program(default_src, mem, &err)!!;
+		defer ast2.free();
+		TexProgram p2 = tex::compile_tex_program(&ast2, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast2), {}, mem, &err)!!;
+		defer p2.free();
+
+		float ratio0_min = 1e9f;
+		float ratio0_max = -1e9f;
+		float ratio1_min = 1e9f;
+		float ratio1_max = -1e9f;
+		float ratio2_min = 1e9f;
+		float ratio2_max = -1e9f;
+		float r1_min = 1e9f;
+		float r1_max = -1e9f;
+		float h1_min = 1e9f;
+		float h1_max = -1e9f;
+
+		for (int row = 0; row < 4; row++)
+		{
+			float offset = ((row & 1) != 0) ? 0.5f : 0.0f;
+			for (int col = 0; col < 4; col++)
+			{
+				float px = ((float)col + 0.5f - offset) / 2.0f;
+				float py = ((float)row + 0.5f) / 4.0f;
+				EvalCtx c = { .pos = { px, py, 0.0f }, .normal = { 0, 0, 1 }, .ao = 1.0f };
+
+				PbrSample s0 = p0.eval(&c);
+				PbrSample s1 = p1.eval(&c);
+				PbrSample s2 = p2.eval(&c);
+
+				float r0 = s0.albedo.x / math::max(1e-4f, s0.albedo.z);
+				float r1 = s1.albedo.x / math::max(1e-4f, s1.albedo.z);
+				float r2 = s2.albedo.x / math::max(1e-4f, s2.albedo.z);
+				if (r0 < ratio0_min) ratio0_min = r0;
+				if (r0 > ratio0_max) ratio0_max = r0;
+				if (r1 < ratio1_min) ratio1_min = r1;
+				if (r1 > ratio1_max) ratio1_max = r1;
+				if (r2 < ratio2_min) ratio2_min = r2;
+				if (r2 > ratio2_max) ratio2_max = r2;
+				if (s1.roughness < r1_min) r1_min = s1.roughness;
+				if (s1.roughness > r1_max) r1_max = s1.roughness;
+				if (s1.height < h1_min) h1_min = s1.height;
+				if (s1.height > h1_max) h1_max = s1.height;
+			}
+		}
+
+		test::lt(ratio0_max - ratio0_min, 1e-3f);
+		test::gt(ratio1_max - ratio1_min, 0.25f);
+		test::gt(ratio2_max - ratio2_min, 0.06f);
+		test::gt(r1_max - r1_min, 0.15f);
+		test::gt(h1_max - h1_min, 0.02f);
+	}
+
+	// 5. `panel_lines(vary=...)`: vary=0 preserves uniform panel interiors; vary>0 modulates per panel.
+	{
+		String uniform_src =
+			"material p0 = pbr(color=\"#606870\", rough=0.45)\n"
+			"  | panel_lines(scale=3, width=0.02, vary=0.0)\n";
+		String varied_src =
+			"material p1 = pbr(color=\"#606870\", rough=0.45)\n"
+			"  | panel_lines(scale=3, width=0.02, vary=0.20)\n";
+		String default_src =
+			"material p2 = pbr(color=\"#606870\", rough=0.45)\n"
+			"  | panel_lines(scale=3, width=0.02)\n";
+
+		lang::Program ast0 = lang::parse_program(uniform_src, mem, &err)!!;
+		defer ast0.free();
+		TexProgram p0 = tex::compile_tex_program(&ast0, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast0), {}, mem, &err)!!;
+		defer p0.free();
+
+		lang::Program ast1 = lang::parse_program(varied_src, mem, &err)!!;
+		defer ast1.free();
+		TexProgram p1 = tex::compile_tex_program(&ast1, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast1), {}, mem, &err)!!;
+		defer p1.free();
+
+		lang::Program ast2 = lang::parse_program(default_src, mem, &err)!!;
+		defer ast2.free();
+		TexProgram p2 = tex::compile_tex_program(&ast2, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast2), {}, mem, &err)!!;
+		defer p2.free();
+
+		float a0_min = 1e9f;
+		float a0_max = -1e9f;
+		float a1_min = 1e9f;
+		float a1_max = -1e9f;
+		float a2_min = 1e9f;
+		float a2_max = -1e9f;
+		float r1_min = 1e9f;
+		float r1_max = -1e9f;
+
+		for (int py = 0; py < 3; py++)
+		{
+			for (int px = 0; px < 3; px++)
+			{
+				EvalCtx c = {
+					.pos = { ((float)px + 0.5f) / 3.0f, ((float)py + 0.5f) / 3.0f, 0.0f },
+					.normal = { 0, 0, 1 },
+					.ao = 1.0f,
+				};
+				PbrSample s0 = p0.eval(&c);
+				PbrSample s1 = p1.eval(&c);
+				PbrSample s2 = p2.eval(&c);
+				test::eq_approx(s0.roughness, 0.45, delta: 1e-5);
+				if (s0.albedo.x < a0_min) a0_min = s0.albedo.x;
+				if (s0.albedo.x > a0_max) a0_max = s0.albedo.x;
+				if (s1.albedo.x < a1_min) a1_min = s1.albedo.x;
+				if (s1.albedo.x > a1_max) a1_max = s1.albedo.x;
+				if (s2.albedo.x < a2_min) a2_min = s2.albedo.x;
+				if (s2.albedo.x > a2_max) a2_max = s2.albedo.x;
+				if (s1.roughness < r1_min) r1_min = s1.roughness;
+				if (s1.roughness > r1_max) r1_max = s1.roughness;
+			}
+		}
+
+		test::lt(a0_max - a0_min, 1e-5f);
+		test::gt(a1_max - a1_min, 0.06f);
+		test::gt(a2_max - a2_min, 0.015f);
+		test::gt(r1_max - r1_min, 0.08f);
+	}
+}
+
+fn void test_triplanar_image_stage_sandbox_and_leaks()
+{
+	// Write a valid 8x8 colored high-contrast quadrant PNG:
+	//   top-left (red), top-right (white), bottom-left (near-black), bottom-right (blue).
+	String png_path = "/tmp/kiln_test_triplanar.png";
+	defer (void)file::delete(png_path);
+
+	char[8 * 8 * 4] pixels;
+	for (uint y = 0; y < 8; y++)
+	{
+		for (uint x = 0; x < 8; x++)
+		{
+			sz o = ((sz)y * 8 + (sz)x) * 4;
+			if (y < 4 && x < 4)
+			{
+				pixels[o + 0] = 240; pixels[o + 1] = 20; pixels[o + 2] = 20; pixels[o + 3] = 255;
+			}
+			else if (y < 4 && x >= 4)
+			{
+				pixels[o + 0] = 245; pixels[o + 1] = 245; pixels[o + 2] = 245; pixels[o + 3] = 255;
+			}
+			else if (y >= 4 && x < 4)
+			{
+				pixels[o + 0] = 15; pixels[o + 1] = 15; pixels[o + 2] = 15; pixels[o + 3] = 255;
+			}
+			else
+			{
+				pixels[o + 0] = 20; pixels[o + 1] = 30; pixels[o + 2] = 240; pixels[o + 3] = 255;
+			}
+		}
+	}
+	Image src_img = {
+		.width = 8,
+		.height = 8,
+		.bit_depth = 8,
+		.format = RGBA,
+		.pixels = pixels[..],
+	};
+	image::png::save_file(&src_img, png_path)!!;
+
+	// 1. Compile, evaluate triplanar projections, and synthesize non-flat bump normals.
+	{
+		DString err;
+		err.init(mem);
+		defer err.free();
+
+		String src =
+			"material m = pbr(color=\"#808080\")\n"
+			"  | image(\"/tmp/kiln_test_triplanar.png\", scale=1.0, bump=0.1)\n";
+		lang::Program ast = lang::parse_program(src, mem, &err)!!;
+		defer ast.free();
+
+		TexProgram prog = tex::compile_tex_program(
+			&ast, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast), {}, mem, &err)!!;
+		defer prog.free();
+		test::eq(prog.is_procedural, true);
+		test::eq(prog.images.len(), (sz)1);
+
+		// Z projection samples (p.x, -p.y): top-left is red, bottom-right is blue.
+		EvalCtx z_red = { .pos = { 0.25f, -0.25f, 0.0f }, .normal = { 0, 0, 1 }, .ao = 1.0f };
+		EvalCtx z_blue = { .pos = { 0.75f, -0.75f, 0.0f }, .normal = { 0, 0, 1 }, .ao = 1.0f };
+		PbrSample sz_red = prog.eval(&z_red);
+		PbrSample sz_blue = prog.eval(&z_blue);
+		test::gt(sz_red.albedo.x, 0.85f);
+		test::lt(sz_red.albedo.z, 0.15f);
+		test::gt(sz_blue.albedo.z, 0.85f);
+		test::lt(sz_blue.albedo.x, 0.15f);
+
+		// Y projection samples (p.x, p.z): top-right is bright white (high height), bottom-left is dark (low height).
+		EvalCtx y_white = { .pos = { 0.75f, 0.0f, 0.25f }, .normal = { 0, 1, 0 }, .ao = 1.0f };
+		EvalCtx y_black = { .pos = { 0.25f, 0.0f, 0.75f }, .normal = { 0, 1, 0 }, .ao = 1.0f };
+		PbrSample sy_white = prog.eval(&y_white);
+		PbrSample sy_black = prog.eval(&y_black);
+		test::gt(sy_white.albedo.x, 0.85f);
+		test::gt(sy_white.albedo.y, 0.85f);
+		test::lt(sy_black.albedo.x, 0.15f);
+		test::gt(sy_white.height, sy_black.height + 0.05f);
+
+		// X projection samples (p.z, -p.y): top-left is red.
+		EvalCtx x_red = { .pos = { 0.0f, -0.25f, 0.25f }, .normal = { 1, 0, 0 }, .ao = 1.0f };
+		PbrSample sx_red = prog.eval(&x_red);
+		test::gt(sx_red.albedo.x, 0.85f);
+		test::lt(sx_red.albedo.z, 0.15f);
+
+		// Synthesize 32x32 PBR textures and confirm non-flat bump normals.
+		BakedMaps maps = kiln_tex_synth_test_helpers::make_synthetic_maps(32, 32, mem);
+		defer maps.free();
+		BakedPbrTextures out = tex::synthesize_pbr(&maps, &prog, { .threads = 2 }, mem);
+		defer out.free();
+
+		uint nr_min = 255;
+		uint nr_max = 0;
+		uint ng_min = 255;
+		uint ng_max = 0;
+		for (sz i = 0; i < 32 * 32; i++)
+		{
+			if (!maps.valid[i]) continue;
+			uint nr = (uint)out.normal_rgb[i * 3 + 0];
+			uint ng = (uint)out.normal_rgb[i * 3 + 1];
+			uint nb = (uint)out.normal_rgb[i * 3 + 2];
+			test::gt(nb, 128u);
+			if (nr < nr_min) nr_min = nr;
+			if (nr > nr_max) nr_max = nr;
+			if (ng < ng_min) ng_min = ng;
+			if (ng > ng_max) ng_max = ng;
+		}
+		assert((nr_max - nr_min) > 4 || (ng_max - ng_min) > 4, "Image bump normal map should not be flat");
+
+		// Test `tex(...)` alias with rough/metal/strength overrides.
+		String alias_src =
+			"material m2 = pbr(color=\"#808080\", rough=0.8, metal=0.0)\n"
+			"  | tex(\"/tmp/kiln_test_triplanar.png\", scale=1.0, strength=0.5, rough=0.2, metal=0.9, mask=1.0)\n";
+		lang::Program ast2 = lang::parse_program(alias_src, mem, &err)!!;
+		defer ast2.free();
+		TexProgram prog2 = tex::compile_tex_program(
+			&ast2, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast2), {}, mem, &err)!!;
+		defer prog2.free();
+		PbrSample s_alias = prog2.eval(&z_red);
+		test::eq_approx(s_alias.roughness, 0.50, delta: 0.02);
+		test::eq_approx(s_alias.metallic, 0.45, delta: 0.02);
+	}
+
+	// 2. Sandbox enforcement (direct compiler + end-to-end DSL Evaluator).
+	{
+		DString err;
+		err.init(mem);
+		defer err.free();
+
+		// Relative path inside sandbox succeeds.
+		String rel_src = "material ok = pbr(color=\"#808080\") | image(\"kiln_test_triplanar.png\", scale=1.0)";
+		lang::Program rel_ast = lang::parse_program(rel_src, mem, &err)!!;
+		defer rel_ast.free();
+		TexProgram rel_prog = tex::compile_tex_program(
+			&rel_ast, kiln_tex_synth_test_helpers::parse_single_material_expr(&rel_ast),
+			{}, mem, &err, "/tmp", "/tmp")!!;
+		defer rel_prog.free();
+		test::eq(rel_prog.images.len(), (sz)1);
+
+		// Parent traversal `..` is rejected cleanly under sandbox_root.
+		String trav_src = "material bad1 = pbr(color=\"#808080\") | image(\"../kiln_test_triplanar.png\")";
+		lang::Program trav_ast = lang::parse_program(trav_src, mem, &err)!!;
+		defer trav_ast.free();
+		TexProgram? trav_res = tex::compile_tex_program(
+			&trav_ast, kiln_tex_synth_test_helpers::parse_single_material_expr(&trav_ast),
+			{}, mem, &err, "/tmp", "/tmp");
+		test::@error(trav_res, tex::TEX_COMPILE_ERROR);
+		test::gt(err.len(), (sz)0);
+
+		// Absolute path is rejected cleanly under sandbox_root.
+		String abs_src = "material bad2 = pbr(color=\"#808080\") | image(\"/tmp/kiln_test_triplanar.png\")";
+		lang::Program abs_ast = lang::parse_program(abs_src, mem, &err)!!;
+		defer abs_ast.free();
+		TexProgram? abs_res = tex::compile_tex_program(
+			&abs_ast, kiln_tex_synth_test_helpers::parse_single_material_expr(&abs_ast),
+			{}, mem, &err, "/tmp", "/tmp");
+		test::@error(abs_res, tex::TEX_COMPILE_ERROR);
+		test::gt(err.len(), (sz)0);
+
+		// End-to-end Evaluator passes `ev.base_dir` and `ev.sandbox_root`.
+		lang::Evaluator ev;
+		ev.init(mem);
+		defer ev.free();
+		ev.set_sandbox_root("/tmp");
+		ev.set_base_dir("/tmp");
+
+		lang::EvalResult ok_res = ev.eval("material tex_ok = pbr(color=\"#808080\") | image(\"kiln_test_triplanar.png\", bump=0.1)\n");
+		defer ok_res.free();
+		test::eq(ok_res.ok, true);
+
+		lang::EvalResult bad_res = ev.eval("material tex_bad = pbr(color=\"#808080\") | image(\"../etc/passwd\")\n");
+		defer bad_res.free();
+		test::eq(bad_res.ok, false);
+		test::gt(bad_res.error.len, (sz)0);
+	}
+
+	// 3. Zero leaks under TrackingAllocator across compile, clone, synth, and error paths.
+	{
+		TrackingAllocator tracker;
+		tracker.init(mem);
+		defer tracker.free();
+
+		DString err;
+		err.init(&tracker);
+
+		String src =
+			"material m = pbr(color=\"#808080\")\n"
+			"  | image(\"/tmp/kiln_test_triplanar.png\", scale=1.0, bump=0.1)\n";
+		lang::Program ast = lang::parse_program(src, &tracker, &err)!!;
+		TexProgram prog = tex::compile_tex_program(
+			&ast, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast), {}, &tracker, &err)!!;
+		TexProgram cloned = prog.clone(&tracker);
+		test::eq(cloned.images.len(), (sz)1);
+
+		BakedMaps maps = kiln_tex_synth_test_helpers::make_synthetic_maps(16, 16, &tracker);
+		BakedPbrTextures out = tex::synthesize_pbr(&maps, &cloned, { .threads = 2 }, &tracker);
+		out.free();
+		maps.free();
+		cloned.free();
+		prog.free();
+		ast.free();
+
+		// Error paths must also leak zero bytes.
+		String[3] bad_imgs = {
+			"material e1 = pbr(\"#808080\") | image(\"/tmp/kiln_missing_does_not_exist.png\")",
+			"material e2 = pbr(\"#808080\") | image(\"../kiln_test_triplanar.png\")",
+			"material e3 = pbr(\"#808080\") | image(123)",
+		};
+		foreach (bsrc : bad_imgs)
+		{
+			lang::Program bast = lang::parse_program(bsrc, &tracker, &err)!!;
+			TexProgram? bres = tex::compile_tex_program(
+				&bast, kiln_tex_synth_test_helpers::parse_single_material_expr(&bast),
+				{}, &tracker, &err, "/tmp", "/tmp");
+			assert(!@ok(bres), "Expected image stage compile error");
+			bast.free();
+		}
+
+		err.free();
+		test::eq(tracker.has_leaks(), false);
+		test::eq(tracker.allocated(), (sz)0);
+	}
+}

@@ -265,6 +265,87 @@ fn float worley_edge3(Vec3f p, uint seed = 0) @inline
 }
 
 <*
+ 3D Worley / Voronoi cell query returning `{ f2 - f1, cell_hash }`.
+ Useful for per-stone, per-tile, or per-panel color and roughness variation paired with crack edges.
+ @param p : "3D sample coordinate"
+ @param seed : "Deterministic hash seed"
+ @return "Vec2f where `.x` is F2 - F1 border distance in [0, 1] and `.y` is deterministic cell hash in [0, 1]"
+*>
+fn Vec2f worley_cell3(Vec3f p, uint seed = 0)
+{
+	int ix = (int)math::floor(p.x);
+	int iy = (int)math::floor(p.y);
+	int iz = (int)math::floor(p.z);
+	float f1 = 1e9f;
+	float f2 = 1e9f;
+	int best_x = ix;
+	int best_y = iy;
+	int best_z = iz;
+
+	for (int dz = -1; dz <= 1; dz++)
+	{
+		for (int dy = -1; dy <= 1; dy++)
+		{
+			for (int dx = -1; dx <= 1; dx++)
+			{
+				int cx = ix + dx;
+				int cy = iy + dy;
+				int cz = iz + dz;
+				Vec3f pt = {
+					(float)cx + hash3_f32(cx, cy, cz, seed + 11u),
+					(float)cy + hash3_f32(cx, cy, cz, seed + 37u),
+					(float)cz + hash3_f32(cx, cy, cz, seed + 73u),
+				};
+				Vec3f diff = pt - p;
+				float d2 = diff.dot(diff);
+				if (d2 < f1)
+				{
+					f2 = f1;
+					f1 = d2;
+					best_x = cx;
+					best_y = cy;
+					best_z = cz;
+				}
+				else if (d2 < f2)
+				{
+					f2 = d2;
+				}
+			}
+		}
+	}
+
+	float d1 = math::sqrt(f1);
+	float d2 = math::sqrt(f2);
+	float cell_hash = hash3_f32(best_x, best_y, best_z, seed + 199u);
+	return { math::clamp(d2 - d1, 0.0f, 1.0f), cell_hash };
+}
+
+<*
+ Vertical gravity weathering streak mask running downward in `-Y` (rain stains, rust runs, patina drips).
+ @param p : "3D world/object sample coordinate in Y-up space"
+ @param scale : "Horizontal streak density multiplier (> 0)"
+ @param length : "Vertical streak elongation factor (> 0; larger = longer drips)"
+ @param seed : "Deterministic hash seed"
+ @return "Drip intensity in [0, 1]"
+*>
+fn float drips3(Vec3f p, float scale = 4.0f, float length = 1.0f, uint seed = 0)
+{
+	float sc = scale > 1e-4f ? scale : 4.0f;
+	float len_inv = 1.0f / math::max(0.15f, length);
+	// Slight horizontal domain warp prevents ruler-straight artificial vertical bands.
+	float wx = (fbm3(p * (sc * 0.45f) + (Vec3f){ 2.1f, 0.7f, 4.3f }, 2, seed + 811u) - 0.5f) * 0.35f;
+	float wz = (fbm3(p * (sc * 0.45f) + (Vec3f){ 6.7f, 3.1f, 1.9f }, 2, seed + 907u) - 0.5f) * 0.35f;
+
+	Vec3f q1 = { (p.x + wx) * sc, p.y * sc * 0.16f * len_inv, (p.z + wz) * sc };
+	Vec3f q2 = { (p.x - wz * 0.6f) * (sc * 2.1f), p.y * sc * 0.28f * len_inv, (p.z + wx * 0.6f) * (sc * 2.1f) };
+
+	float broad = smoothstep_f(0.42f, 0.84f, ridged3(q1, 3, seed + 1013u));
+	float fine = smoothstep_f(0.50f, 0.90f, ridged3(q2, 2, seed + 1109u));
+	float breakup = smoothstep_f(0.28f, 0.78f, fbm3(p * (sc * 0.30f) + (Vec3f){ 0.0f, p.y * 0.35f * len_inv, 0.0f }, 3, seed + 1217u));
+	return math::clamp((broad * 0.65f + fine * 0.55f) * breakup, 0.0f, 1.0f);
+}
+
+<*
  Anisotropic directional brushed grain noise in `[0, 1]`.
  @param p : "3D sample coordinate"
  @param scale : "Per-axis stretch scale (e.g. `{ 6, 48, 48 }` for streaks along X)"

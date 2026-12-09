@@ -9,8 +9,13 @@
 module kiln::tex;
 
 import std::collections::list;
+import std::io::file;
+import std::io::path;
 import std::math;
 import std::math::vector;
+import image;
+import image::jpeg;
+import image::png;
 import kiln::kmath;
 import kiln::lang;
 import kiln::mesh;
@@ -50,6 +55,7 @@ enum TexOpKind : char
 	LOAD_AO,
 	LOAD_EDGE_WEAR,
 	LOAD_CAVITY,
+	LOAD_CURVATURE,
 	LOAD_U,
 	LOAD_V,
 	ADD,
@@ -91,6 +97,8 @@ enum TexOpKind : char
 	NOISE_WORLEY_EDGE,
 	NOISE_BRUSHED,
 	NOISE_SCRATCHES,
+	NOISE_DRIPS,
+	NOISE_CELL_ID,
 }
 
 <* Single bytecode instruction stored in `TexProgram.code`. *>
@@ -163,6 +171,7 @@ enum TexLayerKind : char
 	PANEL_LINES,
 	EMISSIVE,
 	ALPHA,
+	IMAGE,
 }
 
 <* Single compiled stage in a `TexProgram` pipeline. *>
@@ -208,17 +217,25 @@ struct TexLayer
 	TexExprRef param_d;
 	<* Extra parameter (`scratches` for preset). *>
 	TexExprRef param_e;
+	<* Optional per-cell variation amplitude (`vary` for `bricks()` and `panel_lines()`). *>
+	TexExprRef vary;
+	<* Blend strength multiplier (`strength` for `image()`). *>
+	TexExprRef strength;
+	<* Index into `TexProgram.images` when `kind == IMAGE`. *>
+	sz image_idx;
 }
 
 <* Compiled zero-allocation procedural PBR shader program. *>
 struct TexProgram
 {
-	<* Allocator owning `code` and `layers`. *>
+	<* Allocator owning `code`, `layers`, and `images`. *>
 	Allocator allocator;
 	<* Flat bytecode buffer referenced by layer `TexExprRef` slices. *>
 	List {TexExprOp} code;
 	<* Ordered base and pipeline stages evaluated sequentially. *>
 	List {TexLayer} layers;
+	<* Owned 8-bit RGBA images referenced by `IMAGE` pipeline stages. *>
+	List {TexImage} images;
 	<* Global noise seed used by 3D noise instructions. *>
 	uint seed;
 	<* True when output varies across 3D position/surface maps; false for flat constant PBR. *>
@@ -229,7 +246,7 @@ struct TexProgram
  Initialize an empty `TexProgram` owned by `allocator`.
 
  @param [&out] self : "Program to initialize"
- @param [&inout] allocator : "Owner allocator for bytecode and layers"
+ @param [&inout] allocator : "Owner allocator for bytecode, layers, and images"
 *>
 fn void TexProgram.init(&self, Allocator allocator)
 {
@@ -237,10 +254,11 @@ fn void TexProgram.init(&self, Allocator allocator)
 	self.allocator = allocator;
 	self.code.init(allocator);
 	self.layers.init(allocator);
+	self.images.init(allocator);
 }
 
 <*
- Release bytecode and layer buffers owned by `self`.
+ Release bytecode, layer, and image buffers owned by `self`.
 
  @param [&inout] self : "Program to free"
 *>
@@ -249,6 +267,8 @@ fn void TexProgram.free(&self)
 	if (self.allocator == null) return;
 	self.code.free();
 	self.layers.free();
+	foreach (&img : self.images) img.free();
+	self.images.free();
 	*self = {};
 }
 
@@ -266,10 +286,12 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.allocator = allocator;
 	copy.code.init(allocator, self.code.len());
 	copy.layers.init(allocator, self.layers.len());
+	copy.images.init(allocator, self.images.len());
 	copy.seed = self.seed;
 	copy.is_procedural = self.is_procedural;
 	if (self.code.len() > 0) copy.code.push_all(self.code.array_view());
 	if (self.layers.len() > 0) copy.layers.push_all(self.layers.array_view());
+	foreach (&img : self.images) copy.images.push(img.clone(allocator));
 	return copy;
 }
 
@@ -373,6 +395,8 @@ fn float eval_bytecode(TexExprOp[] code, uint start, uint len, EvalCtx* ctx, uin
 				if (sp < TEX_VM_STACK_CAP) stack[sp++] = ctx.edge_wear;
 			case LOAD_CAVITY:
 				if (sp < TEX_VM_STACK_CAP) stack[sp++] = ctx.cavity;
+			case LOAD_CURVATURE:
+				if (sp < TEX_VM_STACK_CAP) stack[sp++] = ctx.curvature;
 			case LOAD_U:
 				if (sp < TEX_VM_STACK_CAP) stack[sp++] = ctx.u;
 			case LOAD_V:
@@ -522,6 +546,20 @@ fn float eval_bytecode(TexExprOp[] code, uint start, uint len, EvalCtx* ctx, uin
 				}
 			case NOISE_SCRATCHES:
 				if (sp >= 1) stack[sp - 1] = kmath::scratches3(ctx.pos, stack[sp - 1], seed);
+			case NOISE_DRIPS:
+				if (sp >= 3)
+				{
+					sp -= 2;
+					uint s_off = (uint)math::max(0.0f, math::round(stack[sp + 1]));
+					stack[sp - 1] = kmath::drips3(ctx.pos, stack[sp - 1], stack[sp], seed + s_off);
+				}
+			case NOISE_CELL_ID:
+				if (sp >= 2)
+				{
+					sp--;
+					uint s_off = (uint)math::max(0.0f, math::round(stack[sp]));
+					stack[sp - 1] = kmath::worley_cell3(ctx.pos * stack[sp - 1], seed + s_off).y;
+				}
 		}
 	}
 
@@ -584,6 +622,7 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 	PbrSample s = default_pbr_sample();
 	TexExprOp[] code = self.code.array_view();
 	TexLayer[] layers = self.layers.array_view();
+	TexImage[] images = self.images.array_view();
 	uint seed = self.seed;
 
 	foreach (&layer : layers)
@@ -787,20 +826,29 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				if (m <= 1e-6f) break;
 				float sc = math::max(1e-4f, eval_ref(code, layer.scale, ctx, seed, 6.0f));
 				float mortar = eval_ref(code, layer.param_a, ctx, seed, 0.08f);
+				float vary = math::clamp(eval_ref(code, layer.vary, ctx, seed, 0.08f), 0.0f, 1.0f);
 				BrickSample br = eval_bricks_3d(ctx.pos, ctx.normal, sc, mortar, seed + 131u);
 
 				Vec4f bc = eval_color_val(code, &layer.color_a, ctx, seed, { 0.56f, 0.24f, 0.18f, 1.0f });
 				Vec4f mc = eval_color_val(code, &layer.color_b, ctx, seed, { 0.62f, 0.60f, 0.55f, 1.0f });
 				float grain = kmath::fbm3(ctx.pos * (sc * 2.2f), 3, seed + 173u);
-				// Per-brick subtle luminance and warm/cool variation
-				Vec3f tint = (Vec3f){ 0.88f, 0.90f, 0.94f }.lerp({ 1.12f, 1.05f, 0.96f }, br.tint);
-				Vec3f brick_col = (Vec3f){ bc.x, bc.y, bc.z } * tint * (0.88f + 0.24f * grain);
+
+				// Per-block tint, lightness, roughness, proudness, and face tilt scaled by `vary`.
+				float v_tint = vary * 1.5f;
+				Vec3f tint_cool = { 1.0f - v_tint, 1.0f - v_tint * 0.80f, 1.0f - v_tint * 0.45f };
+				Vec3f tint_warm = { 1.0f + v_tint, 1.0f + v_tint * 0.45f, 1.0f - v_tint * 0.35f };
+				Vec3f tint = tint_cool.lerp(tint_warm, br.tint);
+				float block_luma = 1.0f + (br.relief_var - 0.5f) * 2.0f * vary;
+				Vec3f brick_col = (Vec3f){ bc.x, bc.y, bc.z } * tint * block_luma * (0.90f + 0.20f * grain);
 				Vec3f mortar_col = (Vec3f){ mc.x, mc.y, mc.z } * (0.90f + 0.18f * grain);
 				Vec3f final_col = mortar_col.lerp(brick_col, br.brick_mask);
 
 				float br_rough = math::clamp(eval_ref(code, layer.rough_a, ctx, seed, 0.84f), 0.02f, 1.0f);
-				float r_out = kmath::lerp_f(math::min(1.0f, br_rough + 0.10f), br_rough * (0.92f + 0.16f * (1.0f - grain)), br.brick_mask);
+				float rough_mod = (br.rough_var - 0.5f) * 2.0f * vary;
+				float r_brick = math::clamp(br_rough * (0.94f + 0.12f * (1.0f - grain)) + rough_mod, 0.02f, 1.0f);
+				float r_out = kmath::lerp_f(math::min(1.0f, br_rough + 0.10f), r_brick, br.brick_mask);
 				float b_amt = eval_ref(code, layer.bump, ctx, seed, 0.18f);
+				float block_relief = ((br.relief_var - 0.5f) * 0.8f * br.height + br.face_tilt * 0.45f) * vary;
 
 				s.albedo = s.albedo.lerp(clamp_rgb(final_col), m);
 				s.roughness = kmath::lerp_f(s.roughness, math::clamp(r_out, 0.02f, 1.0f), m);
@@ -809,7 +857,7 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 					float met = math::clamp(eval_ref(code, layer.metal, ctx, seed, s.metallic), 0.0f, 1.0f);
 					s.metallic = kmath::lerp_f(s.metallic, met * br.brick_mask, m);
 				}
-				s.height += ((br.height - 0.5f) * b_amt + (grain - 0.5f) * b_amt * 0.18f) * m;
+				s.height += ((br.height - 0.5f) * b_amt + block_relief * b_amt + (grain - 0.5f) * b_amt * 0.18f) * m;
 
 			case HEX:
 				float m = math::clamp(eval_ref(code, layer.mask, ctx, seed, 1.0f), 0.0f, 1.0f);
@@ -848,7 +896,23 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				float sc = math::max(1e-4f, eval_ref(code, layer.scale, ctx, seed, 3.0f));
 				float width = eval_ref(code, layer.param_a, ctx, seed, 0.02f);
 				float depth = eval_ref(code, layer.bump, ctx, seed, 0.18f);
-				float seam = eval_panel_lines_3d(ctx.pos, ctx.normal, sc, width) * base_m;
+				float vary = math::clamp(eval_ref(code, layer.vary, ctx, seed, 0.05f), 0.0f, 1.0f);
+				float seam_raw = eval_panel_lines_3d(ctx.pos, ctx.normal, sc, width);
+				float seam = seam_raw * base_m;
+
+				if (vary > 1e-6f)
+				{
+					float panel_m = (1.0f - seam_raw) * base_m;
+					if (panel_m > 1e-6f)
+					{
+						Vec2f pvar = eval_panel_cell_3d(ctx.pos, ctx.normal, sc, seed + 163u);
+						float alb_delta = (pvar.x - 0.5f) * 2.0f * vary;
+						float rgh_delta = (pvar.y - 0.5f) * 2.0f * vary;
+						s.albedo = clamp_rgb(s.albedo * (1.0f + alb_delta * panel_m));
+						s.roughness = math::clamp(s.roughness + rgh_delta * panel_m, 0.02f, 1.0f);
+					}
+				}
+
 				if (seam <= 1e-6f) break;
 
 				s.height -= depth * seam;
@@ -889,6 +953,42 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				if (m <= 1e-6f) break;
 				float a = math::clamp(eval_ref(code, layer.alpha, ctx, seed, 1.0f), 0.0f, 1.0f);
 				s.alpha = kmath::lerp_f(s.alpha, a, m);
+
+			case IMAGE:
+				float base_m = math::clamp(eval_ref(code, layer.mask, ctx, seed, 1.0f), 0.0f, 1.0f);
+				if (base_m <= 1e-6f) break;
+				if (layer.image_idx >= images.len) break;
+				float sc = math::max(1e-4f, eval_ref(code, layer.scale, ctx, seed, 1.0f));
+				float str = math::clamp(eval_ref(code, layer.strength, ctx, seed, 1.0f), 0.0f, 1.0f);
+
+				TexImage* img = &images[layer.image_idx];
+				Vec3f w = triplanar_weights(ctx.normal);
+				Vec3f p = ctx.pos;
+				Vec4f sx = img.sample_bilinear(p.z * sc, -p.y * sc);
+				Vec4f sy = img.sample_bilinear(p.x * sc, p.z * sc);
+				Vec4f samp_z = img.sample_bilinear(p.x * sc, -p.y * sc);
+				Vec4f sampled = sx * w.x + sy * w.y + samp_z * w.z;
+
+				float m = math::clamp(base_m * str * sampled.w, 0.0f, 1.0f);
+				if (m <= 1e-6f) break;
+
+				s.albedo = s.albedo.lerp(clamp_rgb({ sampled.x, sampled.y, sampled.z }), m);
+				if (layer.rough_a.valid)
+				{
+					float r = math::clamp(eval_ref(code, layer.rough_a, ctx, seed, s.roughness), 0.02f, 1.0f);
+					s.roughness = kmath::lerp_f(s.roughness, r, m);
+				}
+				if (layer.metal.valid)
+				{
+					float met = math::clamp(eval_ref(code, layer.metal, ctx, seed, s.metallic), 0.0f, 1.0f);
+					s.metallic = kmath::lerp_f(s.metallic, met, m);
+				}
+				float b_amt = eval_ref(code, layer.bump, ctx, seed, 0.0f);
+				if (b_amt != 0.0f)
+				{
+					float luma = sampled.x * 0.2126f + sampled.y * 0.7152f + sampled.z * 0.0722f;
+					s.height += (luma - 0.5f) * b_amt * m;
+				}
 		}
 	}
 
@@ -911,6 +1011,8 @@ struct TexCompiler @local
 	TexProgram* prog;
 	TexBinding[] bindings;
 	DString* err_out;
+	String base_dir;
+	String sandbox_root;
 	bool uses_ctx;
 	sz cur_stack;
 	sz max_stack;
@@ -997,6 +1099,9 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 					self.uses_ctx = true; self.push_stack(e, 1)!; self.emit({ .op = LOAD_EDGE_WEAR });
 				case "cavity":
 					self.uses_ctx = true; self.push_stack(e, 1)!; self.emit({ .op = LOAD_CAVITY });
+				case "curvature":
+				case "curv":
+					self.uses_ctx = true; self.push_stack(e, 1)!; self.emit({ .op = LOAD_CURVATURE });
 				case "u":
 					self.uses_ctx = true; self.push_stack(e, 1)!; self.emit({ .op = LOAD_U });
 				case "v":
@@ -1272,6 +1377,61 @@ fn void? TexCompiler.emit_scalar_call(&self, lang::Expr* e)
 			self.uses_ctx = true;
 			self.emit_scalar_node(args[0].value)!;
 			self.emit({ .op = NOISE_SCRATCHES });
+		case "drips":
+			self.require_pos_args(e, args, 0, 3)!;
+			self.uses_ctx = true;
+			if (args.len >= 1)
+			{
+				self.emit_scalar_node(args[0].value)!;
+			}
+			else
+			{
+				self.push_stack(e, 1)!;
+				self.emit({ .op = PUSH_CONST, .imm = 4.0f });
+			}
+			if (args.len >= 2)
+			{
+				self.emit_scalar_node(args[1].value)!;
+			}
+			else
+			{
+				self.push_stack(e, 1)!;
+				self.emit({ .op = PUSH_CONST, .imm = 1.0f });
+			}
+			if (args.len == 3)
+			{
+				self.emit_scalar_node(args[2].value)!;
+			}
+			else
+			{
+				self.push_stack(e, 1)!;
+				self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+			}
+			self.cur_stack -= 2;
+			self.emit({ .op = NOISE_DRIPS });
+		case "cell_id":
+			self.require_pos_args(e, args, 0, 2)!;
+			self.uses_ctx = true;
+			if (args.len >= 1)
+			{
+				self.emit_scalar_node(args[0].value)!;
+			}
+			else
+			{
+				self.push_stack(e, 1)!;
+				self.emit({ .op = PUSH_CONST, .imm = 4.0f });
+			}
+			if (args.len == 2)
+			{
+				self.emit_scalar_node(args[1].value)!;
+			}
+			else
+			{
+				self.push_stack(e, 1)!;
+				self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+			}
+			self.cur_stack--;
+			self.emit({ .op = NOISE_CELL_ID });
 		default:
 			self.fail_fmt(e, "Unknown texture scalar function '%s'", fn_name);
 			return TEX_COMPILE_ERROR~;
@@ -1812,6 +1972,8 @@ fn void? TexCompiler.compile_bricks_stage(&self, lang::Expr* e, lang::CallArg[] 
 				layer.metal = self.compile_scalar(arg.value)!;
 			case "bump":
 				layer.bump = self.compile_scalar(arg.value)!;
+			case "vary":
+				layer.vary = self.compile_scalar(arg.value)!;
 			case "mask":
 				layer.mask = self.compile_scalar(arg.value)!;
 			default:
@@ -1889,6 +2051,8 @@ fn void? TexCompiler.compile_panel_lines_stage(&self, lang::Expr* e, lang::CallA
 			case "metal":
 			case "metallic":
 				layer.metal = self.compile_scalar(arg.value)!;
+			case "vary":
+				layer.vary = self.compile_scalar(arg.value)!;
 			case "mask":
 				layer.mask = self.compile_scalar(arg.value)!;
 			default:
@@ -1962,6 +2126,321 @@ fn void? TexCompiler.compile_alpha_stage(&self, lang::Expr* e, lang::CallArg[] a
 	self.prog.layers.push(layer);
 }
 
+fn bool tex_has_parent_segment(String raw) @local
+{
+	sz seg_start = 0;
+	for (sz i = 0; i <= raw.len; i++)
+	{
+		if (i < raw.len && raw[i] != '/' && raw[i] != '\\') continue;
+		if (i - seg_start == 2 && raw[seg_start] == '.' && raw[seg_start + 1] == '.')
+		{
+			return true;
+		}
+		seg_start = i + 1;
+	}
+	return false;
+}
+
+fn bool tex_path_is_within(String target, String root) @local
+{
+	String r = root;
+	while (r.len > 1 && (r[^1] == '/' || r[^1] == '\\')) r = r[:r.len - 1];
+	if (r.len == 1 && (r[0] == '/' || r[0] == '\\'))
+	{
+		return target.len > 1 && (target[0] == '/' || target[0] == '\\');
+	}
+	if (target.len <= r.len || !target.starts_with(r)) return false;
+	char sep = target[r.len];
+	return sep == '/' || sep == '\\';
+}
+
+fn void? TexCompiler.resolve_image_path(&self, lang::Expr* e, String raw_path, DString* out)
+{
+	if (raw_path.len == 0)
+	{
+		self.fail(e, "image() path cannot be empty");
+		return TEX_COMPILE_ERROR~;
+	}
+	foreach (ch : raw_path)
+	{
+		if (ch == '\0')
+		{
+			self.fail(e, "image() path cannot contain NUL bytes");
+			return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	if (self.sandbox_root.len > 0)
+	{
+		if (tex_has_parent_segment(raw_path))
+		{
+			self.fail_fmt(e, "Cannot load image '%s': '..' segments are not allowed under sandbox root", raw_path);
+			return TEX_COMPILE_ERROR~;
+		}
+		if (raw_path[0] == '/' || raw_path[0] == '\\')
+		{
+			self.fail_fmt(e, "Cannot load image '%s': absolute paths are not allowed under sandbox root", raw_path);
+			return TEX_COMPILE_ERROR~;
+		}
+		@pool()
+		{
+			Path? root_abs = self.sandbox_root.to_absolute_path(tmem);
+			if (catch root_abs)
+			{
+				self.fail_fmt(e, "Invalid sandbox root '%s'", self.sandbox_root);
+				return TEX_COMPILE_ERROR~;
+			}
+			Path? raw_norm = path::tnew(raw_path);
+			if (catch raw_norm)
+			{
+				self.fail_fmt(e, "Invalid image path '%s'", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+			if (raw_norm.is_absolute() ?? false)
+			{
+				self.fail_fmt(e, "Cannot load image '%s': absolute paths are not allowed under sandbox root", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+
+			Path base_p = root_abs;
+			if (self.base_dir.len > 0)
+			{
+				if (try b_abs = self.base_dir.to_absolute_path(tmem))
+				{
+					if ((String)b_abs == (String)root_abs || tex_path_is_within((String)b_abs, (String)root_abs))
+					{
+						base_p = b_abs;
+					}
+				}
+			}
+
+			Path? joined = base_p.tappend((String)raw_norm);
+			if (catch joined)
+			{
+				self.fail_fmt(e, "Invalid image path '%s'", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+			String target_str = (String)joined;
+			if (!tex_path_is_within(target_str, (String)root_abs))
+			{
+				self.fail_fmt(e, "Cannot load image '%s': path escapes sandbox root", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+			if (!file::exists(target_str))
+			{
+				self.fail_fmt(e, "Cannot load image '%s': file not found", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+			out.clear();
+			out.append_string(target_str);
+		};
+		return;
+	}
+
+	bool found = false;
+	@pool()
+	{
+		Path? raw_norm = path::tnew(raw_path);
+		bool is_abs = @ok(raw_norm) ? (raw_norm.is_absolute() ?? false) : false;
+		if (!is_abs && self.base_dir.len > 0)
+		{
+			if (try bp = path::tnew(self.base_dir))
+			{
+				if (try full = bp.tappend(raw_path))
+				{
+					if (file::exists((String)full))
+					{
+						out.clear();
+						out.append_string((String)full);
+						found = true;
+					}
+				}
+			}
+		}
+		if (!found && file::exists(raw_path))
+		{
+			out.clear();
+			out.append_string(raw_path);
+			found = true;
+		}
+	};
+	if (!found)
+	{
+		self.fail_fmt(e, "Cannot load image '%s': file not found", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn char[]? image_to_rgba8(image::Image* img, Allocator allocator) @local
+{
+	if (img.bit_depth == 8) return img.to_rgba(allocator);
+	if (img.bit_depth != 16) return TEX_COMPILE_ERROR~;
+
+	sz pixel_count = (sz)img.width * (sz)img.height;
+	char[] out = alloc::new_array(allocator, char, pixel_count * 4);
+	// PNG 16-bit samples are big-endian; the high byte maps directly to 8-bit.
+	switch (img.format)
+	{
+		case RGBA:
+			for (sz p = 0; p < pixel_count; p++)
+			{
+				out[p * 4 + 0] = img.pixels[p * 8 + 0];
+				out[p * 4 + 1] = img.pixels[p * 8 + 2];
+				out[p * 4 + 2] = img.pixels[p * 8 + 4];
+				out[p * 4 + 3] = img.pixels[p * 8 + 6];
+			}
+		case RGB:
+			for (sz p = 0; p < pixel_count; p++)
+			{
+				out[p * 4 + 0] = img.pixels[p * 6 + 0];
+				out[p * 4 + 1] = img.pixels[p * 6 + 2];
+				out[p * 4 + 2] = img.pixels[p * 6 + 4];
+				out[p * 4 + 3] = 0xff;
+			}
+		case GRAYSCALE:
+			for (sz p = 0; p < pixel_count; p++)
+			{
+				char g = img.pixels[p * 2];
+				out[p * 4 : 3] = g;
+				out[p * 4 + 3] = 0xff;
+			}
+		case GRAYSCALE_ALPHA:
+			for (sz p = 0; p < pixel_count; p++)
+			{
+				out[p * 4 : 3] = img.pixels[p * 4];
+				out[p * 4 + 3] = img.pixels[p * 4 + 2];
+			}
+	}
+	return out;
+}
+
+fn TexImage? TexCompiler.load_tex_image(&self, lang::Expr* e, String raw_path)
+{
+	DString resolved;
+	resolved.init(self.prog.allocator, 128);
+	defer resolved.free();
+	self.resolve_image_path(e, raw_path, &resolved)!;
+
+	char[]? raw_bytes = file::load(self.prog.allocator, resolved.str_view());
+	if (catch raw_bytes)
+	{
+		self.fail_fmt(e, "Cannot read image '%s'", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+	defer alloc::free(self.prog.allocator, raw_bytes);
+
+	image::Image? decoded;
+	if (raw_bytes.len >= 8
+		&& raw_bytes[0] == 0x89 && raw_bytes[1] == 'P' && raw_bytes[2] == 'N' && raw_bytes[3] == 'G')
+	{
+		decoded = image::png::load_bytes(raw_bytes, self.prog.allocator);
+	}
+	else if (raw_bytes.len >= 2 && raw_bytes[0] == 0xFF && raw_bytes[1] == 0xD8)
+	{
+		decoded = image::jpeg::load_bytes(raw_bytes, self.prog.allocator);
+	}
+	else
+	{
+		self.fail_fmt(e, "Unsupported image format for '%s' (expected PNG or JPEG)", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+
+	if (catch decoded)
+	{
+		self.fail_fmt(e, "Failed to decode image '%s'", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+	defer decoded.free();
+
+	if (decoded.width == 0 || decoded.height == 0)
+	{
+		self.fail_fmt(e, "Image '%s' has empty dimensions", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+
+	char[]? rgba = image_to_rgba8(&decoded, self.prog.allocator);
+	if (catch rgba)
+	{
+		self.fail_fmt(e, "Unsupported bit depth in image '%s'", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+
+	return {
+		.allocator = self.prog.allocator,
+		.width = decoded.width,
+		.height = decoded.height,
+		.rgba = rgba,
+	};
+}
+
+fn void? TexCompiler.compile_image_stage(&self, lang::Expr* e, lang::CallArg[] args)
+{
+	TexLayer layer = { .kind = IMAGE };
+	String img_path = "";
+	bool has_path = false;
+	lang::Expr* path_expr = e;
+
+	foreach (i, arg : args)
+	{
+		String k = arg.name;
+		if ((k.len == 0 && i == 0) || k == "path")
+		{
+			if (has_path)
+			{
+				self.fail(e, "image() received duplicate path argument");
+				return TEX_COMPILE_ERROR~;
+			}
+			lang::Expr* pe = self.ast.expr(arg.value);
+			if (pe.kind != STRING)
+			{
+				self.fail(pe, "image() path must be a string literal");
+				return TEX_COMPILE_ERROR~;
+			}
+			img_path = pe.text;
+			path_expr = pe;
+			has_path = true;
+			continue;
+		}
+		if (k.len == 0)
+		{
+			self.fail(e, "image() takes keyword arguments after the texture path");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (k)
+		{
+			case "scale":
+				layer.scale = self.compile_scalar(arg.value)!;
+			case "strength":
+				layer.strength = self.compile_scalar(arg.value)!;
+			case "rough":
+			case "roughness":
+				layer.rough_a = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":
+				layer.metal = self.compile_scalar(arg.value)!;
+			case "bump":
+				layer.bump = self.compile_scalar(arg.value)!;
+			case "mask":
+				layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown image() argument '%s'", k);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	if (!has_path)
+	{
+		self.fail(e, "image() requires a texture path argument");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	TexImage img = self.load_tex_image(path_expr, img_path)!;
+	layer.image_idx = self.prog.images.len();
+	self.prog.images.push(img);
+	self.prog.is_procedural = true;
+	self.prog.layers.push(layer);
+}
+
 fn void? TexCompiler.compile_stage(&self, lang::ExprId id, bool is_first)
 {
 	lang::Expr* e = self.ast.expr(id);
@@ -2012,6 +2491,9 @@ fn void? TexCompiler.compile_stage(&self, lang::ExprId id, bool is_first)
 			self.compile_emissive_stage(e, args)!;
 		case "alpha":
 			self.compile_alpha_stage(e, args)!;
+		case "image":
+		case "tex":
+			self.compile_image_stage(e, args)!;
 		default:
 			self.fail_fmt(e, "Unknown Tex-Pipe stage '%s'", callee);
 			return TEX_COMPILE_ERROR~;
@@ -2038,6 +2520,8 @@ fn void collect_pipe_stages(lang::Program* ast, lang::ExprId id, List {lang::Exp
  @param [in] bindings : "Optional scalar and color variables visible from enclosing script scope"
  @param [&inout] allocator : "Owner allocator for the compiled `TexProgram`"
  @param [inout] err_out : "Optional buffer receiving `line:col: message` on failure"
+ @param [in] base_dir : "Optional script directory used to resolve relative `image()` paths"
+ @param [in] sandbox_root : "Optional sandbox directory restricting `image()` file access"
  @require root >= 0 && (sz)root < ast.exprs.len() : "Root ExprId out of range"
 
  @return "Compiled `TexProgram`. Caller frees with `TexProgram.free()`"
@@ -2048,7 +2532,9 @@ fn TexProgram? compile_tex_program(
 	lang::ExprId root,
 	TexBinding[] bindings = {},
 	Allocator allocator = mem,
-	DString* err_out = null)
+	DString* err_out = null,
+	String base_dir = "",
+	String sandbox_root = "")
 {
 	if (err_out != null) err_out.clear();
 
@@ -2066,6 +2552,8 @@ fn TexProgram? compile_tex_program(
 		.prog = &prog,
 		.bindings = bindings,
 		.err_out = err_out,
+		.base_dir = base_dir,
+		.sandbox_root = sandbox_root,
 	};
 
 	foreach (i, stage_id : stages)

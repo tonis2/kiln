@@ -1,10 +1,11 @@
 <*
  Multi-threaded CPU PBR texture synthesizer and PNG map writer.
 
- Evaluates a compiled `TexProgram` across baked 3D geometry maps, computes tangent-space
- OpenGL normal maps by finite-differencing procedural height along each texel's MikkTSpace
- `(T, B)` frame, packs ORM and HDR-normalized emissive channels, and dilates across UV
- gutters for clean mipmapping.
+ Evaluates a compiled `TexProgram` across baked 3D geometry maps in two deterministic
+ multi-threaded passes: Pass 1 evaluates surface channels and captures scalar micro-height;
+ Pass 2 synthesizes texel-sharp OpenGL tangent-space normal maps via 2x2 UV-Jacobian
+ Scharr differentiation on continuous interiors with centered 3D finite differences at
+ UV island boundaries and seams, then packs ORM/emissive and dilates across UV gutters.
 *>
 module kiln::tex;
 
@@ -40,6 +41,12 @@ fn Vec3f build_fallback_tangent(Vec3f n) @private @inline
 	return kmath::vec3f_safe_norm(up.cross(n));
 }
 
+enum SynthPass : char @private
+{
+	SURFACE,
+	NORMALS,
+}
+
 struct SynthWorkerJob @private
 {
 	BakedMaps* maps;
@@ -48,22 +55,67 @@ struct SynthWorkerJob @private
 	char[] orm_rgb;
 	char[] normal_rgb;
 	Vec3f[] hdr_emissive;
+	float[] height_buf;
+	SynthPass pass;
 	uint y_start;
 	uint y_end;
-	float eps;
-	float bump_k;
+	float texel_m;
+	float eps_3d;
+	float normal_scale;
 	Vec3f inv_bbox;
 	bool has_alpha;
 	bool has_emissive;
 	float peak_emissive;
 }
 
-fn void synth_scanline_range(SynthWorkerJob* job) @private
+fn EvalCtx build_eval_ctx(BakedMaps* maps, sz idx, sz count, float u, float v, Vec3f n) @private @inline
+{
+	float curv = maps.curvature.len >= count ? math::clamp(maps.curvature[idx], -1.0f, 1.0f) : 0.0f;
+	return {
+		.pos = maps.position[idx],
+		.bbox = maps.bbox_norm[idx],
+		.normal = n,
+		.ao = math::clamp(maps.ao[idx], 0.0f, 1.0f),
+		.edge_wear = math::clamp(maps.edge_wear[idx], 0.0f, 1.0f),
+		.cavity = math::clamp(maps.cavity[idx], 0.0f, 1.0f),
+		.curvature = curv,
+		.u = u,
+		.v = v,
+	};
+}
+
+fn Vec3f gradient_to_tangent_normal(float dh_dt, float dh_db, float normal_scale) @private @inline
+{
+	float nx = math::clamp(-dh_dt * normal_scale, -4.0f, 4.0f);
+	float ny = math::clamp(-dh_db * normal_scale, -4.0f, 4.0f);
+	Vec3f tn = kmath::vec3f_safe_norm({ nx, ny, 1.0f });
+	if (tn.dot(tn) < 0.5f) return { 0.0f, 0.0f, 1.0f };
+	return tn;
+}
+
+fn bool texel_continuous(
+	BakedMaps* maps,
+	sz nb_idx,
+	Vec3f pos_c,
+	Vec3f n_c,
+	float min_dist_sq,
+	float max_dist_sq) @private @inline
+{
+	if (!maps.valid[nb_idx]) return false;
+	Vec3f dp = maps.position[nb_idx] - pos_c;
+	float d2 = dp.dot(dp);
+	if (d2 < min_dist_sq || d2 > max_dist_sq) return false;
+	Vec3f nb_n = kmath::vec3f_safe_norm(maps.normal[nb_idx]);
+	return nb_n.dot(n_c) > 0.75f;
+}
+
+fn void synth_surface_range(SynthWorkerJob* job) @private
 {
 	BakedMaps* maps = job.maps;
 	TexProgram* prog = job.prog;
 	uint w = maps.width;
 	uint h = maps.height;
+	sz count = (sz)w * (sz)h;
 	float inv_w = 1.0f / (float)w;
 	float inv_h = 1.0f / (float)h;
 	bool is_proc = prog.is_procedural;
@@ -96,55 +148,15 @@ fn void synth_scanline_range(SynthWorkerJob* job) @private
 				job.normal_rgb[o3 + 1] = 128;
 				job.normal_rgb[o3 + 2] = 255;
 				job.hdr_emissive[idx] = { 0, 0, 0 };
+				if (is_proc) job.height_buf[idx] = 0.0f;
 				continue;
 			}
 
 			Vec3f n = kmath::vec3f_safe_norm(maps.normal[idx]);
 			if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
 
-			EvalCtx ctx = {
-				.pos = maps.position[idx],
-				.bbox = maps.bbox_norm[idx],
-				.normal = n,
-				.ao = math::clamp(maps.ao[idx], 0.0f, 1.0f),
-				.edge_wear = math::clamp(maps.edge_wear[idx], 0.0f, 1.0f),
-				.cavity = math::clamp(maps.cavity[idx], 0.0f, 1.0f),
-				.u = ((float)x + 0.5f) * inv_w,
-				.v = v,
-			};
-
+			EvalCtx ctx = build_eval_ctx(maps, idx, count, ((float)x + 0.5f) * inv_w, v, n);
 			PbrSample center = prog.eval(&ctx);
-
-			// Tangent-space normal via finite-difference height along MikkTSpace (T, B).
-			Vec3f tn = { 0.0f, 0.0f, 1.0f };
-			if (is_proc)
-			{
-				Vec4f t4 = maps.tangent[idx];
-				Vec3f t_raw = { t4.x, t4.y, t4.z };
-				Vec3f t = kmath::vec3f_safe_norm(t_raw - n * n.dot(t_raw));
-				if (t.dot(t) < 0.5f) t = build_fallback_tangent(n);
-				float sign = t4.w < 0.0f ? -1.0f : 1.0f;
-				Vec3f b = kmath::vec3f_safe_norm(n.cross(t) * sign);
-
-				Vec3f dt = t * job.eps;
-				EvalCtx ctx_t = ctx;
-				ctx_t.pos = ctx.pos + dt;
-				ctx_t.bbox = ctx.bbox + dt * job.inv_bbox;
-				float h_t = prog.eval(&ctx_t).height;
-
-				Vec3f db = b * job.eps;
-				EvalCtx ctx_b = ctx;
-				ctx_b.pos = ctx.pos + db;
-				ctx_b.bbox = ctx.bbox + db * job.inv_bbox;
-				float h_b = prog.eval(&ctx_b).height;
-
-				float dh_t = (h_t - center.height) / job.eps;
-				float dh_b = (h_b - center.height) / job.eps;
-				float nx = math::clamp(-dh_t * job.bump_k, -4.0f, 4.0f);
-				float ny = math::clamp(-dh_b * job.bump_k, -4.0f, 4.0f);
-				tn = kmath::vec3f_safe_norm({ nx, ny, 1.0f });
-				if (tn.dot(tn) < 0.5f) tn = { 0.0f, 0.0f, 1.0f };
-			}
 
 			char alpha_u8 = float_to_u8(center.alpha);
 			if (alpha_u8 < 255) local_alpha = true;
@@ -158,9 +170,16 @@ fn void synth_scanline_range(SynthWorkerJob* job) @private
 			job.orm_rgb[o3 + 1] = float_to_u8(math::clamp(center.roughness, 0.02f, 1.0f));
 			job.orm_rgb[o3 + 2] = float_to_u8(math::clamp(center.metallic, 0.0f, 1.0f));
 
-			job.normal_rgb[o3 + 0] = float_to_u8(tn.x * 0.5f + 0.5f);
-			job.normal_rgb[o3 + 1] = float_to_u8(tn.y * 0.5f + 0.5f);
-			job.normal_rgb[o3 + 2] = float_to_u8(tn.z * 0.5f + 0.5f);
+			if (is_proc)
+			{
+				job.height_buf[idx] = center.height;
+			}
+			else
+			{
+				job.normal_rgb[o3 + 0] = 128;
+				job.normal_rgb[o3 + 1] = 128;
+				job.normal_rgb[o3 + 2] = 255;
+			}
 
 			Vec3f hdr = center.emissive * math::max(0.0f, center.emissive_strength);
 			job.hdr_emissive[idx] = hdr;
@@ -179,14 +198,218 @@ fn void synth_scanline_range(SynthWorkerJob* job) @private
 	job.peak_emissive = local_peak;
 }
 
+fn Vec3f synth_texel_normal(
+	SynthWorkerJob* job,
+	uint x,
+	uint y,
+	sz idx,
+	sz count,
+	float u,
+	float v,
+	float min_dist_sq,
+	float max_dist_sq,
+	float max_diag_sq,
+	float min_det,
+	float inv_2eps) @private
+{
+	BakedMaps* maps = job.maps;
+	uint w = maps.width;
+	uint h = maps.height;
+
+	Vec3f pos_c = maps.position[idx];
+	Vec3f n = kmath::vec3f_safe_norm(maps.normal[idx]);
+	if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
+
+	Vec4f t4 = maps.tangent[idx];
+	Vec3f t_raw = { t4.x, t4.y, t4.z };
+	Vec3f t = kmath::vec3f_safe_norm(t_raw - n * n.dot(t_raw));
+	if (t.dot(t) < 0.5f) t = build_fallback_tangent(n);
+	float sign = t4.w < 0.0f ? -1.0f : 1.0f;
+	Vec3f b = kmath::vec3f_safe_norm(n.cross(t) * sign);
+
+	// Fast interior path: invert the local 2x2 UV->(T,B) Jacobian from continuous neighbors.
+	if (x > 0 && x + 1 < w && y > 0 && y + 1 < h)
+	{
+		sz i_l = idx - 1;
+		sz i_r = idx + 1;
+		sz i_u = idx - (sz)w;
+		sz i_d = idx + (sz)w;
+
+		if (texel_continuous(maps, i_l, pos_c, n, min_dist_sq, max_dist_sq)
+			&& texel_continuous(maps, i_r, pos_c, n, min_dist_sq, max_dist_sq)
+			&& texel_continuous(maps, i_u, pos_c, n, min_dist_sq, max_dist_sq)
+			&& texel_continuous(maps, i_d, pos_c, n, min_dist_sq, max_dist_sq))
+		{
+			Vec3f dp_u = (maps.position[i_r] - maps.position[i_l]) * 0.5f;
+			Vec3f dp_v = (maps.position[i_d] - maps.position[i_u]) * 0.5f;
+			float a = dp_u.dot(t);
+			float bv = dp_u.dot(b);
+			float c = dp_v.dot(t);
+			float d = dp_v.dot(b);
+			float det = a * d - bv * c;
+
+			if (math::abs(det) > min_det)
+			{
+				float h_l = job.height_buf[i_l];
+				float h_r = job.height_buf[i_r];
+				float h_u = job.height_buf[i_u];
+				float h_d = job.height_buf[i_d];
+
+				sz i_ul = i_u - 1;
+				sz i_ur = i_u + 1;
+				sz i_dl = i_d - 1;
+				sz i_dr = i_d + 1;
+
+				float dh_du;
+				float dh_dv;
+				if (texel_continuous(maps, i_ul, pos_c, n, min_dist_sq, max_diag_sq)
+					&& texel_continuous(maps, i_ur, pos_c, n, min_dist_sq, max_diag_sq)
+					&& texel_continuous(maps, i_dl, pos_c, n, min_dist_sq, max_diag_sq)
+					&& texel_continuous(maps, i_dr, pos_c, n, min_dist_sq, max_diag_sq))
+				{
+					float h_ul = job.height_buf[i_ul];
+					float h_ur = job.height_buf[i_ur];
+					float h_dl = job.height_buf[i_dl];
+					float h_dr = job.height_buf[i_dr];
+					dh_du = (3.0f * (h_ur - h_ul) + 10.0f * (h_r - h_l) + 3.0f * (h_dr - h_dl)) * (1.0f / 32.0f);
+					dh_dv = (3.0f * (h_dl - h_ul) + 10.0f * (h_d - h_u) + 3.0f * (h_dr - h_ur)) * (1.0f / 32.0f);
+				}
+				else
+				{
+					dh_du = (h_r - h_l) * 0.5f;
+					dh_dv = (h_d - h_u) * 0.5f;
+				}
+
+				float inv_det = 1.0f / det;
+				float dh_dt = ( d * dh_du - bv * dh_dv) * inv_det;
+				float dh_db = (-c * dh_du +  a * dh_dv) * inv_det;
+				return gradient_to_tangent_normal(dh_dt, dh_db, job.normal_scale);
+			}
+		}
+	}
+
+	// Exact boundary / UV-seam fallback: centered 3D finite differences along (T, B).
+	TexProgram* prog = job.prog;
+	EvalCtx ctx_base = build_eval_ctx(maps, idx, count, u, v, n);
+
+	Vec3f dt = t * job.eps_3d;
+	EvalCtx ctx_tp = ctx_base;
+	ctx_tp.pos = ctx_base.pos + dt;
+	ctx_tp.bbox = ctx_base.bbox + dt * job.inv_bbox;
+	float h_tp = prog.eval(&ctx_tp).height;
+
+	EvalCtx ctx_tm = ctx_base;
+	ctx_tm.pos = ctx_base.pos - dt;
+	ctx_tm.bbox = ctx_base.bbox - dt * job.inv_bbox;
+	float h_tm = prog.eval(&ctx_tm).height;
+
+	Vec3f db = b * job.eps_3d;
+	EvalCtx ctx_bp = ctx_base;
+	ctx_bp.pos = ctx_base.pos + db;
+	ctx_bp.bbox = ctx_base.bbox + db * job.inv_bbox;
+	float h_bp = prog.eval(&ctx_bp).height;
+
+	EvalCtx ctx_bm = ctx_base;
+	ctx_bm.pos = ctx_base.pos - db;
+	ctx_bm.bbox = ctx_base.bbox - db * job.inv_bbox;
+	float h_bm = prog.eval(&ctx_bm).height;
+
+	float dh_dt = (h_tp - h_tm) * inv_2eps;
+	float dh_db = (h_bp - h_bm) * inv_2eps;
+	return gradient_to_tangent_normal(dh_dt, dh_db, job.normal_scale);
+}
+
+fn void synth_normals_range(SynthWorkerJob* job) @private
+{
+	BakedMaps* maps = job.maps;
+	uint w = maps.width;
+	uint h = maps.height;
+	sz count = (sz)w * (sz)h;
+	float inv_w = 1.0f / (float)w;
+	float inv_h = 1.0f / (float)h;
+
+	float min_dist = job.texel_m * 0.01f;
+	float min_dist_sq = min_dist * min_dist;
+	float max_dist = job.texel_m * 4.5f;
+	float max_dist_sq = max_dist * max_dist;
+	float max_diag_sq = max_dist_sq * 2.0f;
+	float min_det = (job.texel_m * job.texel_m) * 0.01f;
+	float inv_2eps = 0.5f / job.eps_3d;
+
+	for (uint y = job.y_start; y < job.y_end; y++)
+	{
+		float v = ((float)y + 0.5f) * inv_h;
+		sz row_off = (sz)y * (sz)w;
+
+		for (uint x = 0; x < w; x++)
+		{
+			sz idx = row_off + (sz)x;
+			if (!maps.valid[idx]) continue;
+
+			Vec3f tn = synth_texel_normal(
+				job, x, y, idx, count, ((float)x + 0.5f) * inv_w, v,
+				min_dist_sq, max_dist_sq, max_diag_sq, min_det, inv_2eps);
+
+			sz o3 = idx * 3;
+			job.normal_rgb[o3 + 0] = float_to_u8(tn.x * 0.5f + 0.5f);
+			job.normal_rgb[o3 + 1] = float_to_u8(tn.y * 0.5f + 0.5f);
+			job.normal_rgb[o3 + 2] = float_to_u8(tn.z * 0.5f + 0.5f);
+		}
+	}
+}
+
+fn void run_synth_job(SynthWorkerJob* job) @private
+{
+	switch (job.pass)
+	{
+		case SURFACE: synth_surface_range(job);
+		case NORMALS: synth_normals_range(job);
+	}
+}
+
 fn int synth_worker_entry(void* raw) @private
 {
 	@pool_init(mem, 64 * 1024)
 	{
-		SynthWorkerJob* job = (SynthWorkerJob*)raw;
-		synth_scanline_range(job);
+		run_synth_job((SynthWorkerJob*)raw);
 	};
 	return 0;
+}
+
+fn void dispatch_synth_jobs(SynthWorkerJob[] jobs, SynthPass pass, Allocator allocator) @private
+{
+	foreach (&j : jobs) j.pass = pass;
+	if (jobs.len <= 1)
+	{
+		if (jobs.len == 1) run_synth_job(&jobs[0]);
+		return;
+	}
+
+	sz spawned_count = jobs.len - 1;
+	Thread[] threads = alloc::new_array(allocator, Thread, spawned_count);
+	defer alloc::free(allocator, threads);
+	bool[] started = alloc::new_array(allocator, bool, spawned_count);
+	defer alloc::free(allocator, started);
+
+	for (sz i = 1; i < jobs.len; i++)
+	{
+		if (try threads[i - 1].create(&synth_worker_entry, &jobs[i]))
+		{
+			started[i - 1] = true;
+		}
+		else
+		{
+			run_synth_job(&jobs[i]);
+		}
+	}
+
+	// Calling thread processes slice 0 while workers run slices 1..N-1.
+	run_synth_job(&jobs[0]);
+
+	for (sz i = 0; i < spawned_count; i++)
+	{
+		if (started[i]) (void)threads[i].join();
+	}
 }
 
 fn void dilate_pbr_gutters(BakedPbrTextures* tex, bool[] initial_valid, uint passes, Allocator allocator) @private
@@ -379,8 +602,11 @@ fn BakedPbrTextures synthesize_pbr(
 	Vec3f bs = maps.bbox_size;
 	float avg_bbox = (bs.x + bs.y + bs.z) / 3.0f;
 	if (avg_bbox <= 1e-6f) avg_bbox = 1.0f;
-	float eps = math::max(1e-4f, 0.0018f * avg_bbox);
-	float bump_k = bump_strength * (0.08f * avg_bbox);
+	float texel_m = maps.texel_world_size > 1e-6f
+		? maps.texel_world_size
+		: math::max(1e-4f, avg_bbox / (float)math::max(w, h));
+	float eps_3d = math::clamp(texel_m * 0.5f, 1e-4f, 0.002f * avg_bbox);
+	float normal_scale = bump_strength * math::clamp(0.06f * avg_bbox, 0.04f, 0.35f);
 	Vec3f inv_bbox = {
 		bs.x > 1e-6f ? 1.0f / bs.x : 0.0f,
 		bs.y > 1e-6f ? 1.0f / bs.y : 0.0f,
@@ -399,6 +625,13 @@ fn BakedPbrTextures synthesize_pbr(
 	Vec3f[] hdr_emissive = alloc::new_array(allocator, Vec3f, count);
 	defer alloc::free(allocator, hdr_emissive);
 
+	float[] height_buf;
+	if (prog.is_procedural)
+	{
+		height_buf = alloc::new_array(allocator, float, count);
+	}
+	defer if (height_buf.len > 0) alloc::free(allocator, height_buf);
+
 	SynthWorkerJob[] jobs = alloc::new_array(allocator, SynthWorkerJob, (sz)num_workers);
 	defer alloc::free(allocator, jobs);
 
@@ -411,45 +644,24 @@ fn BakedPbrTextures synthesize_pbr(
 			.orm_rgb = out.orm_rgb,
 			.normal_rgb = out.normal_rgb,
 			.hdr_emissive = hdr_emissive,
+			.height_buf = height_buf,
+			.pass = SURFACE,
 			.y_start = (h * i) / num_workers,
 			.y_end = (h * (i + 1)) / num_workers,
-			.eps = eps,
-			.bump_k = bump_k,
+			.texel_m = texel_m,
+			.eps_3d = eps_3d,
+			.normal_scale = normal_scale,
 			.inv_bbox = inv_bbox,
 		};
 	}
 
-	if (num_workers == 1)
+	// Pass 1: evaluate surface PBR channels and populate scalar height buffer.
+	dispatch_synth_jobs(jobs, SURFACE, allocator);
+
+	// Pass 2: synthesize tangent-space normal map from height buffer + seam fallback.
+	if (prog.is_procedural)
 	{
-		synth_scanline_range(&jobs[0]);
-	}
-	else
-	{
-		sz spawned_count = (sz)(num_workers - 1);
-		Thread[] threads = alloc::new_array(allocator, Thread, spawned_count);
-		defer alloc::free(allocator, threads);
-		bool[] started = alloc::new_array(allocator, bool, spawned_count);
-		defer alloc::free(allocator, started);
-
-		for (uint i = 1; i < num_workers; i++)
-		{
-			if (try threads[i - 1].create(&synth_worker_entry, &jobs[i]))
-			{
-				started[i - 1] = true;
-			}
-			else
-			{
-				synth_scanline_range(&jobs[i]);
-			}
-		}
-
-		// Calling thread processes slice 0 while workers run slices 1..N-1.
-		synth_scanline_range(&jobs[0]);
-
-		for (sz i = 0; i < spawned_count; i++)
-		{
-			if (started[i]) (void)threads[i].join();
-		}
+		dispatch_synth_jobs(jobs, NORMALS, allocator);
 	}
 
 	// Deterministic reduction over worker slices in fixed order.

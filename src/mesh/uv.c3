@@ -1,7 +1,7 @@
 <*
- Automatic conformal UV unwrapping (LSCM + skyline atlas packing), parametric UV
- projections (box, planar, cylindrical), multi-mesh shared atlas packing, and
- MikkTSpace-style per-corner tangent generation.
+ Automatic conformal UV unwrapping (LSCM + skyline atlas packing), per-material
+ full-atlas packing, parametric UV projections (box, planar, cylindrical),
+ multi-mesh shared atlas packing, and MikkTSpace-style per-corner tangent generation.
 *>
 module kiln::mesh;
 
@@ -87,6 +87,7 @@ struct LscmTri @local
 struct UvChart @local
 {
 	sz mesh_idx;
+	MatId material;
 	sz corner_start;
 	sz corner_count;
 	double width;
@@ -99,6 +100,8 @@ struct ChartOrder @local
 	double height;
 	double width;
 }
+
+alias ChartOrderCmp @local = fn int(ChartOrder, ChartOrder);
 
 struct PackPlacement @local
 {
@@ -155,6 +158,32 @@ fn int cmp_chart_order_desc(ChartOrder a, ChartOrder b) @local
 	if (a.height < b.height - 1e-12) return 1;
 	if (a.width > b.width + 1e-12) return -1;
 	if (a.width < b.width - 1e-12) return 1;
+	if (a.chart_idx < b.chart_idx) return -1;
+	if (a.chart_idx > b.chart_idx) return 1;
+	return 0;
+}
+
+fn int cmp_chart_order_area_desc(ChartOrder a, ChartOrder b) @local
+{
+	double area_a = a.width * a.height;
+	double area_b = b.width * b.height;
+	if (area_a > area_b + 1e-12) return -1;
+	if (area_a < area_b - 1e-12) return 1;
+	if (a.width > b.width + 1e-12) return -1;
+	if (a.width < b.width - 1e-12) return 1;
+	if (a.height > b.height + 1e-12) return -1;
+	if (a.height < b.height - 1e-12) return 1;
+	if (a.chart_idx < b.chart_idx) return -1;
+	if (a.chart_idx > b.chart_idx) return 1;
+	return 0;
+}
+
+fn int cmp_chart_order_width_desc(ChartOrder a, ChartOrder b) @local
+{
+	if (a.width > b.width + 1e-12) return -1;
+	if (a.width < b.width - 1e-12) return 1;
+	if (a.height > b.height + 1e-12) return -1;
+	if (a.height < b.height - 1e-12) return 1;
 	if (a.chart_idx < b.chart_idx) return -1;
 	if (a.chart_idx > b.chart_idx) return 1;
 	return 0;
@@ -786,6 +815,7 @@ fn void flatten_and_emit_chart(
 	sz nf = chart_faces.len;
 	if (nf == 0) return;
 
+	MatId chart_mat = m.faces[chart_faces[0]].material;
 	sz total_corners = 0;
 	sz total_tris = 0;
 	Vec3d avg_sum = { 0.0, 0.0, 0.0 };
@@ -1040,6 +1070,7 @@ fn void flatten_and_emit_chart(
 
 	charts.push({
 		.mesh_idx = mesh_idx,
+		.material = chart_mat,
 		.corner_start = corner_start,
 		.corner_count = total_corners,
 		.width = chart_w,
@@ -1339,6 +1370,176 @@ fn bool pack_skyline_try(
 	return true;
 }
 
+fn void? validate_unwrap_args(double angle_deg, double margin) @local
+{
+	if (!math::is_finite(angle_deg) || angle_deg <= 0.0 || angle_deg > 180.0)
+	{
+		return INVALID_UV_ARGS~;
+	}
+	if (!math::is_finite(margin) || margin < 0.0 || margin > 0.2)
+	{
+		return INVALID_UV_ARGS~;
+	}
+}
+
+fn double search_pack_scale(
+	UvChart[] charts,
+	ChartOrder[] order,
+	double s_lo,
+	double s_hi,
+	double m_eff,
+	double bin_size,
+	PackPlacement[] placements) @local
+{
+	double lo = s_lo;
+	double hi = s_hi;
+	for (int iter = 0; iter < UV_PACK_BSEARCH_ITERS; iter++)
+	{
+		double mid = 0.5 * (lo + hi);
+		if (pack_skyline_try(charts, order, mid, m_eff, bin_size, placements))
+		{
+			lo = mid;
+		}
+		else
+		{
+			hi = mid;
+		}
+	}
+	return lo;
+}
+
+// Pack `charts` into `[0, 1]^2` with gutter `margin` and scatter packed UVs into `meshes`.
+fn void? pack_charts_into_unit_square(
+	PolyMesh*[] meshes,
+	UvChart[] charts,
+	sz[] all_slots,
+	Vec2d[] all_uvs,
+	double margin) @local => @pool()
+{
+	sz n_charts = charts.len;
+	if (n_charts == 0) return;
+
+	ChartOrder[] best_order = alloc::new_array(tmem, ChartOrder, n_charts);
+	double max_dim = 0.0;
+	double sum_bbox_area = 0.0;
+	double sum_perim_half = 0.0;
+	for (sz i = 0; i < n_charts; i++)
+	{
+		UvChart c = charts[i];
+		best_order[i] = { .chart_idx = i, .height = c.height, .width = c.width };
+		if (c.width > max_dim) max_dim = c.width;
+		if (c.height > max_dim) max_dim = c.height;
+		sum_bbox_area += c.width * c.height;
+		sum_perim_half += c.width + c.height;
+	}
+	sort::quicksort(best_order, &cmp_chart_order_desc);
+
+	PackPlacement[] placements = alloc::new_array(tmem, PackPlacement, n_charts);
+
+	// Clamp effective margin when many small or thin charts would let gutters starve the scale,
+	// while keeping a clean positive gutter so charts of the same atlas never overlap.
+	double m_eff = margin;
+	if (n_charts > 1 && m_eff > 0.0)
+	{
+		double grid_slots = math::ceil(math::sqrt((double)n_charts)) + 1.0;
+		double max_gutter = 0.22 / grid_slots;
+		if (max_dim > 1e-12 && sum_bbox_area > 1e-18 && sum_perim_half > 1e-12)
+		{
+			double s_est = math::min(1.0 / max_dim, 1.0 / math::sqrt(sum_bbox_area));
+			double uv_perim_half = s_est * sum_perim_half;
+			if (uv_perim_half > 1e-12)
+			{
+				double perim_gutter = 0.30 / uv_perim_half;
+				if (perim_gutter < max_gutter) max_gutter = perim_gutter;
+			}
+		}
+		double gutter_floor = math::min(margin, 5e-4);
+		if (max_gutter < gutter_floor) max_gutter = gutter_floor;
+		if (m_eff > max_gutter) m_eff = max_gutter;
+	}
+
+	double bin_size = 1.0 - m_eff;
+	while (m_eff > 1e-6 && !pack_skyline_try(charts, best_order, 0.0, m_eff, bin_size, placements))
+	{
+		m_eff *= 0.5;
+		bin_size = 1.0 - m_eff;
+	}
+	if (!pack_skyline_try(charts, best_order, 0.0, m_eff, bin_size, placements))
+	{
+		m_eff = 0.0;
+		bin_size = 1.0;
+		if (!pack_skyline_try(charts, best_order, 0.0, m_eff, bin_size, placements))
+		{
+			return UV_UNWRAP_FAILED~;
+		}
+	}
+
+	double s_hi = 1.0;
+	if (max_dim > 1e-12)
+	{
+		double bound_dim = math::max(bin_size - m_eff, 0.0) / max_dim;
+		double bound_area = sum_bbox_area > 1e-18 ? (bin_size / math::sqrt(sum_bbox_area)) : bound_dim;
+		s_hi = math::min(bound_dim, bound_area);
+	}
+
+	double best_s = search_pack_scale(charts, best_order, 0.0, s_hi, m_eff, bin_size, placements);
+
+	// Probe alternate sort orders and binary-search only if they strictly improve `best_s`.
+	if (n_charts > 2 && best_s > 0.0 && best_s < s_hi * (1.0 - 1e-5))
+	{
+		ChartOrderCmp[2] alt_cmps = {
+			&cmp_chart_order_area_desc,
+			&cmp_chart_order_width_desc,
+		};
+		ChartOrder[] alt_order = alloc::new_array(tmem, ChartOrder, n_charts);
+		foreach (cmp : alt_cmps)
+		{
+			for (sz i = 0; i < n_charts; i++) alt_order[i] = best_order[i];
+			sort::quicksort(alt_order, cmp);
+
+			double probe = math::min(s_hi, best_s * (1.0 + 1e-4));
+			if (!pack_skyline_try(charts, alt_order, probe, m_eff, bin_size, placements)) continue;
+
+			double cand_s = search_pack_scale(charts, alt_order, probe, s_hi, m_eff, bin_size, placements);
+			if (cand_s > best_s)
+			{
+				best_s = cand_s;
+				for (sz i = 0; i < n_charts; i++) best_order[i] = alt_order[i];
+				if (best_s >= s_hi * (1.0 - 1e-5)) break;
+			}
+		}
+	}
+
+	// Pull back a hair from the binary-search boundary so float32 rounding never causes bbox contact.
+	double s_final = best_s * (1.0 - 1e-6);
+	if (!pack_skyline_try(charts, best_order, s_final, m_eff, bin_size, placements))
+	{
+		s_final = best_s;
+		if (!pack_skyline_try(charts, best_order, s_final, m_eff, bin_size, placements))
+		{
+			return UV_UNWRAP_FAILED~;
+		}
+	}
+
+	for (sz ci = 0; ci < n_charts; ci++)
+	{
+		UvChart ch = charts[ci];
+		PackPlacement pl = placements[ci];
+		PolyMesh* m = meshes[ch.mesh_idx];
+
+		for (sz k = 0; k < ch.corner_count; k++)
+		{
+			sz g = ch.corner_start + k;
+			Vec2d uv = all_uvs[g];
+			double lu = pl.rotated ? (ch.height - uv.y) : uv.x;
+			double lv = pl.rotated ? uv.x : uv.y;
+			float u = math::clamp((float)(pl.px + m_eff + s_final * lu), 0.0f, 1.0f);
+			float v = math::clamp((float)(pl.py + m_eff + s_final * lv), 0.0f, 1.0f);
+			m.uvs[all_slots[g]] = { u, v };
+		}
+	}
+}
+
 fn Vec3d fallback_tangent_for_normal(Vec3d n) @local @inline
 {
 	Vec3d ref_axis = math::abs(n.y) < 0.9 ? (Vec3d){ 0.0, 1.0, 0.0 } : (Vec3d){ 1.0, 0.0, 0.0 };
@@ -1604,6 +1805,93 @@ fn void? op_uv_unwrap(PolyMesh* m, double angle_deg = 45.0, double margin = 0.01
 }
 
 <*
+ Automatically unwrap `m` into conformal UV charts packed independently into `[0, 1]^2`
+ per distinct `MatId`, so each material fills its own full UV atlas with gutter `margin`.
+
+ @param [&inout] m : "Mesh to unwrap in place (populates `m.uvs`)"
+ @param angle_deg : "Maximum dihedral angle in degrees for chart merging (`(0, 180]`)"
+ @param margin : "Gutter and border padding in UV units (`[0, 0.2]`)"
+
+ @return? INVALID_UV_ARGS, UV_UNWRAP_FAILED
+*>
+fn void? op_uv_unwrap_per_material(PolyMesh* m, double angle_deg = 45.0, double margin = 0.01) => @pool()
+{
+	validate_unwrap_args(angle_deg, margin)!;
+
+	m.uvs.clear();
+	if (m.faces.len() == 0 || m.verts.len() == 0) return;
+
+	sz est_corners = m.face_verts.len();
+	List {UvChart} charts;
+	charts.tinit(64);
+	List {sz} all_slots;
+	all_slots.tinit(est_corners + 16);
+	List {Vec2d} all_uvs;
+	all_uvs.tinit(est_corners + 16);
+
+	segment_and_flatten_mesh(m, 0, angle_deg, &charts, &all_slots, &all_uvs);
+	if (charts.len() == 0) return;
+
+	m.uvs.reserve(est_corners);
+	for (sz i = 0; i < est_corners; i++) m.uvs.push({ 0.0f, 0.0f });
+	defer (catch err) m.uvs.clear();
+
+	PolyMesh*[1] single = { m };
+	UvChart[] chart_slice = charts.array_view();
+	sz[] slot_slice = all_slots.array_view();
+	Vec2d[] uv_slice = all_uvs.array_view();
+
+	// Discover distinct materials in deterministic first-seen chart order.
+	HashMap {uint, sz} mat_to_group;
+	mat_to_group.tinit(16);
+	List {sz} group_counts;
+	group_counts.tinit(16);
+
+	foreach (ch : chart_slice)
+	{
+		uint key = (uint)ch.material;
+		if (try g = mat_to_group[key])
+		{
+			group_counts[g]++;
+		}
+		else
+		{
+			mat_to_group[key] = group_counts.len();
+			group_counts.push(1);
+		}
+	}
+
+	sz n_groups = group_counts.len();
+	if (n_groups <= 1)
+	{
+		pack_charts_into_unit_square(single[..], chart_slice, slot_slice, uv_slice, margin)!;
+		return;
+	}
+
+	// Bucket charts by material while preserving first-seen order within each group.
+	sz[] offsets = alloc::new_array(tmem, sz, n_groups + 1);
+	sz[] cursor = alloc::new_array(tmem, sz, n_groups);
+	for (sz g = 0; g < n_groups; g++)
+	{
+		offsets[g + 1] = offsets[g] + group_counts[g];
+		cursor[g] = offsets[g];
+	}
+
+	UvChart[] grouped = alloc::new_array(tmem, UvChart, chart_slice.len);
+	foreach (ch : chart_slice)
+	{
+		sz g = mat_to_group[(uint)ch.material] ?? 0;
+		grouped[cursor[g]++] = ch;
+	}
+
+	for (sz g = 0; g < n_groups; g++)
+	{
+		UvChart[] sub_charts = grouped[offsets[g] : group_counts[g]];
+		pack_charts_into_unit_square(single[..], sub_charts, slot_slice, uv_slice, margin)!;
+	}
+}
+
+<*
  Unwrap every non-empty mesh in `meshes`, normalize texel density globally across all parts,
  and pack every chart together into one shared `[0, 1]^2` UV atlas with gutter `margin`.
 
@@ -1615,14 +1903,7 @@ fn void? op_uv_unwrap(PolyMesh* m, double angle_deg = 45.0, double margin = 0.01
 *>
 fn void? op_atlas_pack(PolyMesh*[] meshes, double angle_deg = 45.0, double margin = 0.01) => @pool()
 {
-	if (!math::is_finite(angle_deg) || angle_deg <= 0.0 || angle_deg > 180.0)
-	{
-		return INVALID_UV_ARGS~;
-	}
-	if (!math::is_finite(margin) || margin < 0.0 || margin > 0.2)
-	{
-		return INVALID_UV_ARGS~;
-	}
+	validate_unwrap_args(angle_deg, margin)!;
 
 	sz est_corners = 0;
 	foreach (m : meshes)
@@ -1647,78 +1928,6 @@ fn void? op_atlas_pack(PolyMesh*[] meshes, double angle_deg = 45.0, double margi
 
 	if (charts.len() == 0) return;
 
-	UvChart[] chart_slice = charts.array_view();
-	sz n_charts = chart_slice.len;
-
-	ChartOrder[] order = alloc::new_array(tmem, ChartOrder, n_charts);
-	double max_dim = 0.0;
-	double sum_bbox_area = 0.0;
-	for (sz i = 0; i < n_charts; i++)
-	{
-		UvChart c = chart_slice[i];
-		order[i] = { .chart_idx = i, .height = c.height, .width = c.width };
-		if (c.width > max_dim) max_dim = c.width;
-		if (c.height > max_dim) max_dim = c.height;
-		sum_bbox_area += c.width * c.height;
-	}
-	sort::quicksort(order, &cmp_chart_order_desc);
-
-	PackPlacement[] placements = alloc::new_array(tmem, PackPlacement, n_charts);
-
-	// Clamp effective margin when `n_charts` is so high that gutters would consume > 35% of the
-	// atlas width, ensuring charts always retain positive texel area without ever overlapping.
-	double m_eff = margin;
-	if (n_charts > 1)
-	{
-		double grid_slots = math::ceil(math::sqrt((double)n_charts)) + 1.0;
-		double max_gutter = 0.35 / grid_slots;
-		if (m_eff > max_gutter) m_eff = max_gutter;
-	}
-	double bin_size = 1.0 - m_eff;
-	while (m_eff > 1e-6 && !pack_skyline_try(chart_slice, order, 0.0, m_eff, bin_size, placements))
-	{
-		m_eff *= 0.5;
-		bin_size = 1.0 - m_eff;
-	}
-	if (!pack_skyline_try(chart_slice, order, 0.0, m_eff, bin_size, placements))
-	{
-		m_eff = 0.0;
-		bin_size = 1.0;
-		if (!pack_skyline_try(chart_slice, order, 0.0, m_eff, bin_size, placements))
-		{
-			return UV_UNWRAP_FAILED~;
-		}
-	}
-
-	double s_hi = 1.0;
-	if (max_dim > 1e-12)
-	{
-		double bound_dim = math::max(bin_size - m_eff, 0.0) / max_dim;
-		double bound_area = sum_bbox_area > 1e-18 ? (bin_size / math::sqrt(sum_bbox_area)) : bound_dim;
-		s_hi = math::min(bound_dim, bound_area);
-	}
-
-	double s_lo = 0.0;
-	for (int iter = 0; iter < UV_PACK_BSEARCH_ITERS; iter++)
-	{
-		double mid = 0.5 * (s_lo + s_hi);
-		if (pack_skyline_try(chart_slice, order, mid, m_eff, bin_size, placements))
-		{
-			s_lo = mid;
-		}
-		else
-		{
-			s_hi = mid;
-		}
-	}
-
-	// Pull back a hair from the binary-search boundary so float32 rounding never causes bbox contact.
-	double s_final = s_lo * (1.0 - 1e-6);
-	if (!pack_skyline_try(chart_slice, order, s_final, m_eff, bin_size, placements))
-	{
-		return UV_UNWRAP_FAILED~;
-	}
-
 	// Pre-allocate each mesh's `uvs` buffer and scatter its packed chart coordinates.
 	foreach (m : meshes)
 	{
@@ -1727,24 +1936,17 @@ fn void? op_atlas_pack(PolyMesh*[] meshes, double angle_deg = 45.0, double margi
 		m.uvs.reserve(total);
 		for (sz i = 0; i < total; i++) m.uvs.push({ 0.0f, 0.0f });
 	}
-
-	for (sz ci = 0; ci < n_charts; ci++)
+	defer (catch err)
 	{
-		UvChart ch = chart_slice[ci];
-		PackPlacement pl = placements[ci];
-		PolyMesh* m = meshes[ch.mesh_idx];
-
-		for (sz k = 0; k < ch.corner_count; k++)
+		foreach (m : meshes)
 		{
-			sz g = ch.corner_start + k;
-			Vec2d uv = all_uvs[g];
-			double lu = pl.rotated ? (ch.height - uv.y) : uv.x;
-			double lv = pl.rotated ? uv.x : uv.y;
-			float u = math::clamp((float)(pl.px + m_eff + s_final * lu), 0.0f, 1.0f);
-			float v = math::clamp((float)(pl.py + m_eff + s_final * lv), 0.0f, 1.0f);
-			m.uvs[all_slots[g]] = { u, v };
+			if (m != null) m.uvs.clear();
 		}
 	}
+
+	pack_charts_into_unit_square(
+		meshes, charts.array_view(),
+		all_slots.array_view(), all_uvs.array_view(), margin)!;
 }
 
 <*

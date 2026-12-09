@@ -203,6 +203,201 @@ macro void @assert_valid_unwrap(PolyMesh* m, double min_coverage = 0.15)
 	}
 }
 
+macro double @material_uv_area(PolyMesh* m, MatId mat)
+{
+	double total = 0.0;
+	for (sz fi = 0; fi < m.faces.len(); fi++)
+	{
+		Face f = m.faces[fi];
+		if (f.material != mat) continue;
+		Vec2f uv0 = m.uvs[f.start];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			Vec2f uv1 = m.uvs[f.start + k];
+			Vec2f uv2 = m.uvs[f.start + k + 1];
+			total += 0.5 * (((double)uv1.x - (double)uv0.x) * ((double)uv2.y - (double)uv0.y)
+				- ((double)uv1.y - (double)uv0.y) * ((double)uv2.x - (double)uv0.x));
+		}
+	}
+	return total;
+}
+
+macro void @extract_material_uv_islands(PolyMesh* m, MatId mat, List {UvIslandBox}* islands)
+{
+	@pool()
+	{
+		sz fc = m.faces.len();
+		if (fc == 0) return;
+
+		HashMap {ulong, sz} edge_head;
+		edge_head.tinit(m.face_verts.len() + 16);
+		List {TestEdgeUse} uses;
+		uses.tinit(m.face_verts.len() + 16);
+
+		for (sz fi = 0; fi < fc; fi++)
+		{
+			Face f = m.faces[fi];
+			if (f.material != mat) continue;
+			for (sz k = 0; k < f.count; k++)
+			{
+				sz s0 = f.start + k;
+				sz s1 = f.start + (k + 1) % f.count;
+				uint v0 = m.face_verts[s0];
+				uint v1 = m.face_verts[s1];
+				if (v0 == v1) continue;
+
+				uint lo = v0 < v1 ? v0 : v1;
+				uint hi = v0 < v1 ? v1 : v0;
+				Vec2f uv_lo = v0 < v1 ? m.uvs[s0] : m.uvs[s1];
+				Vec2f uv_hi = v0 < v1 ? m.uvs[s1] : m.uvs[s0];
+				ulong key = ((ulong)lo << 32) | (ulong)hi;
+
+				sz prev = edge_head[key] ?? -1;
+				sz idx = uses.len();
+				uses.push({
+					.face_idx = fi,
+					.uv_lo = uv_lo,
+					.uv_hi = uv_hi,
+					.next = prev,
+				});
+				edge_head[key] = idx;
+			}
+		}
+
+		bool[] visited = alloc::new_array(tmem, bool, fc);
+		List {sz} queue;
+		queue.tinit(fc);
+
+		for (sz start = 0; start < fc; start++)
+		{
+			if (visited[start] || m.faces[start].material != mat) continue;
+			visited[start] = true;
+			queue.clear();
+			queue.push(start);
+
+			UvIslandBox box = {
+				.min_u = float::max,
+				.max_u = -float::max,
+				.min_v = float::max,
+				.max_v = -float::max,
+				.mat = mat,
+				.single_material = true,
+				.face_count = 0,
+			};
+
+			sz qh = 0;
+			while (qh < queue.len())
+			{
+				sz cur = queue[qh++];
+				Face f = m.faces[cur];
+				box.face_count++;
+
+				for (sz k = 0; k < f.count; k++)
+				{
+					Vec2f uv = m.uvs[f.start + k];
+					if (uv.x < box.min_u) box.min_u = uv.x;
+					if (uv.x > box.max_u) box.max_u = uv.x;
+					if (uv.y < box.min_v) box.min_v = uv.y;
+					if (uv.y > box.max_v) box.max_v = uv.y;
+
+					sz s0 = f.start + k;
+					sz s1 = f.start + (k + 1) % f.count;
+					uint v0 = m.face_verts[s0];
+					uint v1 = m.face_verts[s1];
+					if (v0 == v1) continue;
+
+					uint lo = v0 < v1 ? v0 : v1;
+					uint hi = v0 < v1 ? v1 : v0;
+					Vec2f uv_lo = v0 < v1 ? m.uvs[s0] : m.uvs[s1];
+					Vec2f uv_hi = v0 < v1 ? m.uvs[s1] : m.uvs[s0];
+					ulong key = ((ulong)lo << 32) | (ulong)hi;
+
+					if (try head = edge_head[key])
+					{
+						for (sz u_idx = head; u_idx >= 0; u_idx = uses[u_idx].next)
+						{
+							TestEdgeUse u = uses[u_idx];
+							if (visited[u.face_idx]) continue;
+							if (@uv_near(uv_lo, u.uv_lo) && @uv_near(uv_hi, u.uv_hi))
+							{
+								visited[u.face_idx] = true;
+								queue.push(u.face_idx);
+							}
+						}
+					}
+				}
+			}
+
+			islands.push(box);
+		}
+	};
+}
+
+macro void @assert_valid_per_material_unwrap(PolyMesh* m, double min_per_mat_coverage = 0.20)
+{
+	test::eq(m.uvs.len(), m.face_verts.len());
+	test::gt(m.uvs.len(), 0);
+
+	foreach (uv : m.uvs)
+	{
+		test::eq(math::is_finite(uv.x), true);
+		test::eq(math::is_finite(uv.y), true);
+		test::ge(uv.x, 0.0f);
+		test::le(uv.x, 1.0f);
+		test::ge(uv.y, 0.0f);
+		test::le(uv.y, 1.0f);
+	}
+
+	HashMap {uint, bool} seen_mats;
+	seen_mats.init(mem);
+	defer seen_mats.free();
+	List {MatId} mats;
+	mats.init(mem);
+	defer mats.free();
+
+	for (sz fi = 0; fi < m.faces.len(); fi++)
+	{
+		Face f = m.faces[fi];
+		if (!seen_mats.has_key((uint)f.material))
+		{
+			seen_mats[(uint)f.material] = true;
+			mats.push(f.material);
+		}
+		Vec2f uv0 = m.uvs[f.start];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			Vec2f uv1 = m.uvs[f.start + k];
+			Vec2f uv2 = m.uvs[f.start + k + 1];
+			double area = 0.5 * (((double)uv1.x - (double)uv0.x) * ((double)uv2.y - (double)uv0.y)
+				- ((double)uv1.y - (double)uv0.y) * ((double)uv2.x - (double)uv0.x));
+			test::gt(area, 1e-9);
+		}
+	}
+
+	List {UvIslandBox} islands;
+	islands.init(mem);
+	defer islands.free();
+
+	foreach (mat : mats)
+	{
+		double mat_area = @material_uv_area(m, mat);
+		test::gt(mat_area, min_per_mat_coverage);
+		test::le(mat_area, 1.0 + 1e-4);
+
+		islands.clear();
+		@extract_material_uv_islands(m, mat, &islands);
+		test::gt(islands.len(), 0);
+
+		for (sz i = 0; i < islands.len(); i++)
+		{
+			for (sz j = i + 1; j < islands.len(); j++)
+			{
+				test::eq(@boxes_overlap(islands[i], islands[j]), false);
+			}
+		}
+	}
+}
+
 macro void @assert_valid_tangents(TriMesh* tri)
 {
 	test::eq(tri.tangents.len(), tri.positions.len());
@@ -671,6 +866,199 @@ fn void test_uv_empty_invalid_args_and_no_leaks()
 
 	torus.free();
 	cyl.free();
+	box.free();
+	empty.free();
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}
+
+fn void test_uv_unwrap_per_material_asymmetric_box()
+{
+	// 4 x 1 x 1 box: mat 0 has 5 faces (area 17), mat 1 has 1 small end cap (area 1).
+	PolyMesh shared = mesh::prim_box(4.0, 1.0, 1.0)!!;
+	defer shared.free();
+	mesh::op_set_faces_material(&shared, { .kind = RIGHT }, 1);
+
+	PolyMesh per_mat = shared.clone(mem);
+	defer per_mat.free();
+
+	mesh::op_uv_unwrap(&shared, angle_deg: 45.0, margin: 0.01)!!;
+	mesh::op_uv_unwrap_per_material(&per_mat, angle_deg: 45.0, margin: 0.01)!!;
+
+	@assert_valid_unwrap(&shared, 0.30);
+	@assert_valid_per_material_unwrap(&per_mat, 0.45);
+
+	double shared_m1 = @material_uv_area(&shared, 1);
+	double per_mat_m1 = @material_uv_area(&per_mat, 1);
+	double per_mat_m0 = @material_uv_area(&per_mat, 0);
+
+	// Under shared unwrap, mat 1 gets a tiny fraction (< 0.25); per-material fills ~96% of [0, 1]^2.
+	test::lt(shared_m1, 0.15);
+	test::gt(per_mat_m1, 0.90);
+	test::gt(per_mat_m1, shared_m1 * 10.0);
+	test::gt(per_mat_m0, 0.45);
+
+	// Verify mat 0 keeps uniform texel density across its 5 faces (4:1 area ratio).
+	double min_d = double::max;
+	double max_d = 0.0;
+	for (sz fi = 0; fi < per_mat.faces.len(); fi++)
+	{
+		Face f = per_mat.faces[fi];
+		if (f.material != 0) continue;
+		double area_3d = per_mat.face_area(fi);
+		double area_uv = 0.0;
+		Vec2f uv0 = per_mat.uvs[f.start];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			Vec2f uv1 = per_mat.uvs[f.start + k];
+			Vec2f uv2 = per_mat.uvs[f.start + k + 1];
+			area_uv += 0.5 * (((double)uv1.x - (double)uv0.x) * ((double)uv2.y - (double)uv0.y)
+				- ((double)uv1.y - (double)uv0.y) * ((double)uv2.x - (double)uv0.x));
+		}
+		double d = area_uv / area_3d;
+		if (d < min_d) min_d = d;
+		if (d > max_d) max_d = d;
+	}
+	test::eq_approx(max_d / min_d, 1.0, delta: 1e-3);
+
+	// Verify mat 1 respects border margin 0.01 on all 4 sides.
+	List {UvIslandBox} m1_islands;
+	m1_islands.init(mem);
+	defer m1_islands.free();
+	@extract_material_uv_islands(&per_mat, 1, &m1_islands);
+	test::eq(m1_islands.len(), 1);
+	test::ge(m1_islands[0].min_u, 0.01f - 1e-4f);
+	test::le(m1_islands[0].max_u, 0.99f + 1e-4f);
+	test::ge(m1_islands[0].min_v, 0.01f - 1e-4f);
+	test::le(m1_islands[0].max_v, 0.99f + 1e-4f);
+}
+
+fn void test_uv_unwrap_per_material_three_material_assembly()
+{
+	PolyMesh big = mesh::prim_box(3.0, 2.0, 2.0)!!;
+	defer big.free();
+	big.set_material(0);
+
+	PolyMesh cyl = mesh::prim_cyl(0.5, 1.5, segs: 20)!!;
+	defer cyl.free();
+	mesh::op_move(&cyl, 3.0, 0.0, 0.0);
+	cyl.set_material(1);
+
+	PolyMesh small = mesh::prim_box(0.4, 0.4, 0.4)!!;
+	defer small.free();
+	mesh::op_move(&small, -2.5, 0.0, 0.0);
+	small.set_material(5); // non-consecutive MatId to verify sparse material bucketing
+
+	PolyMesh[3] parts = { big, cyl, small };
+	PolyMesh shared = mesh::op_merge(parts[..], mem);
+	defer shared.free();
+
+	PolyMesh per_mat = shared.clone(mem);
+	defer per_mat.free();
+
+	mesh::op_uv_unwrap(&shared, angle_deg: 45.0, margin: 0.01)!!;
+	mesh::op_uv_unwrap_per_material(&per_mat, angle_deg: 45.0, margin: 0.01)!!;
+
+	@assert_valid_unwrap(&shared, 0.30);
+	@assert_valid_per_material_unwrap(&per_mat, 0.35);
+
+	// Small accent part (mat 5) and cylinder (mat 1) gain massive UV area under per-material packing.
+	double shared_m1 = @material_uv_area(&shared, 1);
+	double shared_m5 = @material_uv_area(&shared, 5);
+	double per_mat_m0 = @material_uv_area(&per_mat, 0);
+	double per_mat_m1 = @material_uv_area(&per_mat, 1);
+	double per_mat_m5 = @material_uv_area(&per_mat, 5);
+
+	test::lt(shared_m5, 0.05);
+	test::gt(per_mat_m5, 0.55);
+	test::lt(shared_m1, 0.25);
+	test::gt(per_mat_m1, 0.35);
+	test::gt(per_mat_m0, 0.45);
+	test::gt(per_mat_m5, shared_m5 * 10.0);
+}
+
+fn void test_uv_unwrap_per_material_single_material_and_many_charts()
+{
+	// Single-material mesh must produce valid UVs matching `op_uv_unwrap` identically.
+	PolyMesh box = mesh::prim_box(1.0, 1.0, 1.0)!!;
+	defer box.free();
+	PolyMesh bevel_a = mesh::op_bevel_edges(&box, { .kind = ALL }, 0.08, segs: 2)!!;
+	defer bevel_a.free();
+	PolyMesh bevel_b = bevel_a.clone(mem);
+	defer bevel_b.free();
+
+	mesh::op_uv_unwrap(&bevel_a, angle_deg: 45.0, margin: 0.01)!!;
+	mesh::op_uv_unwrap_per_material(&bevel_b, angle_deg: 45.0, margin: 0.01)!!;
+
+	@assert_valid_unwrap(&bevel_b, 0.25);
+	test::eq(bevel_a.uvs.len(), bevel_b.uvs.len());
+	for (sz i = 0; i < bevel_a.uvs.len(); i++)
+	{
+		test::eq_approx(bevel_a.uvs[i].x, bevel_b.uvs[i].x, delta: 1e-6f);
+		test::eq_approx(bevel_a.uvs[i].y, bevel_b.uvs[i].y, delta: 1e-6f);
+	}
+
+	// Many small charts in one material group (320 split icosphere triangles) + a 6-chart material:
+	// gutter clamping must keep packing tight without starving scale or causing overlap.
+	PolyMesh ico = mesh::prim_icosphere(1.0, subdiv: 2)!!;
+	defer ico.free();
+	ico.set_material(0);
+
+	PolyMesh accent = mesh::prim_box(0.5, 0.5, 0.5)!!;
+	defer accent.free();
+	mesh::op_move(&accent, 2.5, 0.0, 0.0);
+	accent.set_material(1);
+
+	PolyMesh[2] parts = { ico, accent };
+	PolyMesh dense = mesh::op_merge(parts[..], mem);
+	defer dense.free();
+
+	mesh::op_uv_unwrap_per_material(&dense, angle_deg: 5.0, margin: 0.02)!!;
+	@assert_valid_per_material_unwrap(&dense, 0.25);
+	test::gt(@material_uv_area(&dense, 1), 0.55);
+}
+
+fn void test_uv_unwrap_per_material_args_empty_and_no_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	PolyMesh empty;
+	empty.init(&tracker);
+	mesh::op_uv_unwrap_per_material(&empty)!!;
+	test::eq(empty.uvs.len(), 0);
+
+	PolyMesh box = mesh::prim_box(2.0, 1.0, 1.0, &tracker)!!;
+	mesh::op_set_faces_material(&box, { .kind = TOP }, 1);
+	mesh::op_set_faces_material(&box, { .kind = BOTTOM }, 2);
+
+	// Invalid argument guards must match `op_uv_unwrap`.
+	test::@error(mesh::op_uv_unwrap_per_material(&box, angle_deg: 0.0), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap_per_material(&box, angle_deg: -5.0), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap_per_material(&box, angle_deg: 181.0), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap_per_material(&box, angle_deg: double::nan), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap_per_material(&box, angle_deg: double::inf), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap_per_material(&box, margin: -0.01), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap_per_material(&box, margin: 0.25), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap_per_material(&box, margin: double::nan), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap_per_material(&box, margin: double::inf), mesh::INVALID_UV_ARGS);
+
+	// Happy paths: multi-material and single-material under TrackingAllocator.
+	mesh::op_uv_unwrap_per_material(&box, angle_deg: 45.0, margin: 0.01)!!;
+	test::eq(box.uvs.len(), box.face_verts.len());
+
+	PolyMesh single = mesh::prim_cyl(0.5, 1.0, segs: 16, allocator: &tracker)!!;
+	mesh::op_uv_unwrap_per_material(&single, angle_deg: 45.0, margin: 0.01)!!;
+	test::eq(single.uvs.len(), single.face_verts.len());
+
+	// Unwrapping a mesh with 0 faces must clear any stale UVs cleanly.
+	empty.uvs.push({ 0.25f, 0.75f });
+	mesh::op_uv_unwrap_per_material(&empty)!!;
+	test::eq(empty.uvs.len(), 0);
+
+	single.free();
 	box.free();
 	empty.free();
 

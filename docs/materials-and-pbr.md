@@ -33,9 +33,10 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 | `stripe` | `stripe(axis=by, pos=0.5, width=0.1, soft=0.008, color=, rough=, metal=, bump=, emissive=, mask=)` — band along `x`/`y`/`z`/`bx`/`by`/`bz` |
 | `weave` | `weave(scale=24, color_a=, color_b=, rough_a=, rough_b=, metal=, bump=, mask=)` — woven cross-hatch pattern |
 | `checker` | `checker(scale=8, color_a=, color_b=, rough=, rough_b=, metal=, bump=, mask=)` — 3D checker pattern |
-| `bricks` | `bricks(scale=6, mortar=0.08, color=, mortar_color=, rough=, metal=, bump=, mask=)` — running-bond brick wall with recessed mortar |
+| `bricks` | `bricks(scale=6, mortar=0.08, vary=0.08, color=, mortar_color=, rough=, metal=, bump=, mask=)` — running-bond brick wall with recessed mortar and per-block tint, roughness, proudness, and tilt variation (`vary=0` for uniform bricks) |
 | `hex` | `hex(scale=12, gap=0.08, color=, gap_color=, rough=, metal=, bump=, mask=)` — hexagonal tile/grip micro-pattern |
-| `panel_lines` | `panel_lines(scale=3, width=0.02, depth=0.18, color=, rough=, metal=, mask=)` — recessed mechanical panel seams |
+| `panel_lines` | `panel_lines(scale=3, width=0.02, depth=0.18, vary=0.05, color=, rough=, metal=, mask=)` — recessed mechanical panel seams with deterministic per-panel albedo and roughness modulation |
+| `image` / `tex` | `image(path, scale=1.0, strength=1.0, rough=, metal=, bump=0.0, mask=1.0)` — triplanar-projected PNG or JPEG texture blending albedo (modulated by image alpha × `strength` × `mask`), optional roughness/metallic, and luminance height bump |
 | `emissive` | `emissive(color, strength=1.0, mask=)` — self-illuminated emission (`strength > 1` scales HDR preview glow) |
 | `alpha` | `alpha(value, mask=)` — opacity in `[0, 1]` |
 
@@ -54,7 +55,7 @@ cap  | color("#cc3322", faces=top)
 
 ## Smart Material Presets (13 Built-ins)
 
-All 13 presets evaluate seamlessly in 3D Y-up object space (no UV seam discontinuities) and react automatically to baked AO, convex `edge_wear`, and concave `cavity`. List them anytime with `kiln presets`.
+All 13 presets evaluate seamlessly in 3D Y-up object space (no UV seam discontinuities) and react automatically to baked AO, convex `edge_wear`, concave `cavity`, and signed `curvature`. List them anytime with `kiln presets`.
 
 | Preset Name | Surface Character |
 |---|---|
@@ -79,7 +80,7 @@ Any scalar parameter inside a Tex-Pipe stage (such as `rough=`, `bump=`, or `mas
 - **3D position**: `x`, `y`, `z` (world/object-space meters)
 - **Normalized bounding box (`[0, 1]`)**: `bx`, `by` (height along `+Y`), `bz`
 - **Unit surface normal**: `nx`, `ny` (`+1` facing straight up), `nz`
-- **Baked geometry masks**: `ao` (raytraced contact ambient occlusion), `edge_wear` (alias `wear`, convex edge proximity), `cavity` (concave crevice mask)
+- **Baked geometry masks**: `ao` (raytraced contact ambient occlusion), `edge_wear` (alias `wear`, convex edge proximity), `cavity` (concave crevice mask), `curvature` (alias `curv`, signed multi-scale geometric mean curvature in `[-1, 1]`, `+` convex ridges, `-` concave grooves)
 - **Texture coordinates**: `u`, `v`
 - **Math functions**: `sin`, `cos`, `abs`, `sqrt`, `floor`, `ceil`, `fract`, `pow`, `min`, `max`, `step`, `clamp`, `lerp` / `mix`, `smoothstep`
 - **3D procedural noises**:
@@ -88,12 +89,16 @@ Any scalar parameter inside a Tex-Pipe stage (such as `rough=`, `bump=`, or `mas
   - `ridged(scale, oct=4)` — ridged multifractal noise (cracks, wear edges, rock veins)
   - `warped(scale, warp=0.65)` — domain-warped organic noise
   - `worley(scale)` / `worley_edge(scale)` — cellular Voronoi distance / cell borders
+  - `cell_id(scale=4.0, seed=0)` — deterministic per-cell Worley/Voronoi hash in `[0, 1]`
+  - `drips(scale=4.0, length=1.0, seed=0)` — vertical `-Y` gravity weathering streak mask
   - `brushed(sx, sy, sz)` — anisotropic stretched brushing noise
   - `scratches(scale)` — sharp procedural surface scratches
 
+> **Image Path Sandbox**: Relative `image(...)` paths resolve against the executing `.kiln` script directory (`base_dir`). When running under an MCP `sandbox_root`, absolute paths and `..` traversal segments are rejected cleanly at compile time.
+
 ## UV Mapping & MikkTSpace Tangents
 
-Parts lacking UVs are automatically unwrapped when baked. Use explicit UV operators when you want custom seams, projection, or shared atlases:
+Parts lacking UVs are automatically unwrapped when baked: single-material parts pack into `[0, 1]^2`, while **multi-material parts (and `--merge` multi-material scenes) automatically run per-material full-atlas UV packing** so each distinct material fills 100% of its own `[0, 1]^2` UV atlas rather than competing for space in one cramped shared layout. Parts that already have explicit UVs from `unwrap()`, `uv_project()`, or `atlas()` preserve their single-atlas layout untouched. Use explicit UV operators when you want custom seams, projection, or shared atlases:
 
 ```python
 mesh | unwrap(angle=45.0, margin=0.01)            # conformal LSCM unwrap + skyline pack into [0,1]^2
@@ -107,14 +112,14 @@ During baking and `.glb` export, `kiln` computes per-vertex **MikkTSpace `TANGEN
 
 The baking pipeline runs across up to 8 worker threads (`res` in `32..2048`, default `512` for `kiln bake`):
 
-1. **UV-space geometry rasterization**: World position, smooth normal, MikkTSpace tangent, and `[0, 1]` bbox coordinates in glTF UV space.
-2. **Cross-part `TriBVH` contact baking**: Hemisphere raytraced ambient occlusion (`--ao-samples`, default `32`; `0` disables AO), sharp convex `edge_wear` (`35°` default crease), and concave `cavity`, cached across edits via geometry + occluder hashing.
-3. **Tex-Pipe synthesis & gutter dilation**: Evaluates compiled shaders per material, converts height/bump into OpenGL tangent-space normal maps, and runs 8-pass bias-free UV gutter dilation to prevent mipmap bleeding.
+1. **UV-space geometry rasterization**: World position, smooth normal, MikkTSpace tangent, `[0, 1]` bbox coordinates, and multi-scale signed geometric curvature in glTF UV space (filtered per material when per-material full-atlas mode is active).
+2. **Shared `TriBVH` contact baking**: Builds a single scene `TriBVH` occluder shared across all parts and materials to raytrace hemisphere ambient occlusion (`--ao-samples`, default `32`; `0` disables AO), sharp convex `edge_wear` (`35°` default crease), concave `cavity`, and signed `curvature`, cached across edits via geometry + material-filter + occluder hashing.
+3. **Tex-Pipe synthesis & UV-Jacobian Scharr normals**: Pass 1 evaluates compiled shaders per material and records scalar micro-height; Pass 2 converts micro-height into texel-sharp OpenGL tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (falling back to centered 3D finite differences at UV island boundaries and seams), followed by 8-pass bias-free UV gutter dilation to prevent mipmap bleeding.
 4. **Packed glTF maps**: Embeds PNG textures directly in `.glb` (and optionally writes `albedo.png`, `orm.png` with `R=AO, G=Roughness, B=Metallic`, `normal.png`, and `emissive.png` to `--maps-dir`).
 
 ### Performance Tip: Use `--merge` for Multi-Part Props
 
-Without `--merge`, baking synthesizes a separate texture set per part and per material. Passing `--merge` combines all visible parts into one shared `[0, 1]^2` UV atlas and single glTF node, cutting both bake time and runtime draw calls dramatically (for example, `examples/crate.kiln` bakes at 512px with 4-view GGX preview in **861 ms** with `--merge`).
+Without `--merge`, baking synthesizes a separate texture set per part and per material. Passing `--merge` combines all visible parts into one glTF node with one full `[0, 1]^2` UV atlas per distinct material (sharing a single `TriBVH` occluder), cutting both bake time and runtime draw calls while preserving full texture resolution for every material.
 
 ## Studio Software Preview & Debug Channels
 

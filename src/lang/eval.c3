@@ -2846,6 +2846,8 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 				case "bricks":
 				case "hex":
 				case "panel_lines":
+				case "image":
+				case "tex":
 					return true;
 				case "emissive":
 				case "alpha":
@@ -2975,7 +2977,9 @@ fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 		stmt.material.value,
 		bindings,
 		self.ev.allocator,
-		&tex_err
+		&tex_err,
+		self.ev.base_dir,
+		self.ev.sandbox_root
 	);
 	if (try tp = compiled)
 	{
@@ -4994,7 +4998,9 @@ fn bool? EvalCtx.try_compile_inline_tex_mat(
 		expr_id,
 		bindings,
 		self.ev.allocator,
-		err_out
+		err_out,
+		self.ev.base_dir,
+		self.ev.sandbox_root
 	);
 	if (try tp = compiled)
 	{

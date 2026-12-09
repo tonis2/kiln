@@ -1,14 +1,15 @@
 <*
  Multi-threaded UV-space geometry map baker (`BakedMaps`) for procedural PBR synthesis.
 
- Rasterizes world-space position, smooth normal, tangent, and normalized Y-up bounding-box
- coordinates in glTF 2.0 UV space (`(0,0)` top-left), then computes cross-part `TriBVH`
- hemisphere ambient occlusion, sharp convex edge wear, concave crevice cavity, and
- bias-free multi-pass UV gutter dilation.
+ Rasterizes world-space position, smooth normal, tangent, normalized Y-up bounding-box
+ coordinates, and multi-scale signed geometric mean curvature in glTF 2.0 UV space
+ (`(0,0)` top-left), then computes cross-part `TriBVH` hemisphere ambient occlusion,
+ convex edge wear, concave crevice cavity, and bias-free multi-pass UV gutter dilation.
 *>
 module kiln::tex;
 
 import std::collections::list;
+import std::collections::map;
 import std::math;
 import std::math::vector;
 import std::os;
@@ -44,15 +45,26 @@ const sz MAX_CONTACT_TRIS @local = 16;
 <* Configuration options for UV-space geometry map baking. *>
 struct BakeOptions
 {
-	uint res;              // 0 -> DEFAULT_BAKE_RES (clamped 32..2048)
-	uint ao_samples;       // 0 -> 32; set `disable_ao = true` to skip ray AO
-	bool disable_ao;       // true skips BVH AO raytracing (sets ao = 1.0)
-	float ao_radius;       // <= 0 -> auto 0.35 * bbox_diag
-	float sharp_angle_deg; // <= 0 -> 35.0 degrees
-	float edge_width;      // <= 0 -> auto 0.035 * bbox_diag
-	uint gutter_px;        // 0 -> 8 passes (set `no_dilation = true` to disable)
-	bool no_dilation;      // true skips multi-pass UV gutter dilation
-	uint threads;          // 0 -> auto (up to 8 workers, 1 for tiny <= 64 res)
+	uint res;                    // 0 -> DEFAULT_BAKE_RES (clamped 32..2048)
+	uint ao_samples;             // 0 -> 32; set `disable_ao = true` to skip ray AO
+	bool disable_ao;             // true skips BVH AO raytracing (sets ao = 1.0)
+	float ao_radius;             // <= 0 -> auto 0.35 * bbox_diag
+	float sharp_angle_deg;       // <= 0 -> 35.0 degrees
+	float edge_width;            // <= 0 -> auto 0.035 * bbox_diag
+	uint gutter_px;              // 0 -> 8 passes (set `no_dilation = true` to disable)
+	bool no_dilation;            // true skips multi-pass UV gutter dilation
+	uint threads;                // 0 -> auto (up to 8 workers, 1 for tiny <= 64 res)
+	bool filter_material;        // true rasterizes only triangles matching `material_filter`
+	mesh::MatId material_filter; // target material slot when `filter_material` is true
+}
+
+<* Reusable `TriBVH` ray-occlusion structure shared across multiple material or part bakes. *>
+struct BakeOccluder
+{
+	Allocator allocator;             // owner of occluder buffers and BVH
+	List {Vec3f} verts;              // world-space occluder vertices
+	List {collision::Triangle} tris; // occluder triangle index triples
+	collision::TriBVH* bvh;          // ray-query BVH (null if geometry is empty)
 }
 
 struct EdgeSegment @local
@@ -177,6 +189,7 @@ fn ulong compute_mesh_bake_hash(mesh::PolyMesh* m, BakeOptions opts = {})
 	{
 		hash_u64(&h, (ulong)f.start);
 		hash_u64(&h, (ulong)f.count);
+		if (opts.filter_material) hash_u64(&h, (ulong)f.material);
 	}
 
 	hash_u64(&h, (ulong)m.face_verts.len());
@@ -203,6 +216,8 @@ fn ulong compute_mesh_bake_hash(mesh::PolyMesh* m, BakeOptions opts = {})
 	hash_f32(&h, opts.edge_width <= 0.0f ? 0.0f : opts.edge_width);
 	hash_u64(&h, (ulong)resolve_gutter(opts));
 	hash_u64(&h, opts.no_dilation ? 1 : 0);
+	hash_u64(&h, opts.filter_material ? 1 : 0);
+	hash_u64(&h, opts.filter_material ? (ulong)opts.material_filter : 0);
 
 	return kmath::splitmix64(h);
 }
@@ -228,18 +243,374 @@ fn float edge_fn_2d(Vec2f a, Vec2f b, Vec2f p) @local @inline
 	return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
 }
 
+fn ulong weld_cell_key(long ix, long iy, long iz) @local @inline
+{
+	ulong hx = (ulong)ix * 73856093;
+	ulong hy = (ulong)iy * 19349663;
+	ulong hz = (ulong)iz * 83492791;
+	return kmath::splitmix64(hx ^ hy ^ hz);
+}
+
+fn sz lookup_welded_vert(
+	Vec3f p,
+	long cx,
+	long cy,
+	long cz,
+	float eps_sq,
+	HashMap {ulong, sz}* cell_head,
+	List {Vec3f}* welded_pos,
+	List {sz}* vert_next) @local
+{
+	for (long dx = -1; dx <= 1; dx++)
+	{
+		for (long dy = -1; dy <= 1; dy++)
+		{
+			for (long dz = -1; dz <= 1; dz++)
+			{
+				ulong key = weld_cell_key(cx + dx, cy + dy, cz + dz);
+				if (try head = (*cell_head)[key])
+				{
+					sz cur = head;
+					while (cur >= 0)
+					{
+						Vec3f diff = p - (*welded_pos)[cur];
+						if (diff.dot(diff) <= eps_sq) return cur;
+						cur = (*vert_next)[cur];
+					}
+				}
+			}
+		}
+	}
+	return -1;
+}
+
+fn float corner_angle_rad(Vec3f a, Vec3f b, Vec3f c) @local @inline
+{
+	Vec3f e1 = kmath::vec3f_safe_norm(b - a);
+	Vec3f e2 = kmath::vec3f_safe_norm(c - a);
+	if (e1.dot(e1) < 0.5f || e2.dot(e2) < 0.5f) return 0.0f;
+	return math::acos(math::clamp(e1.dot(e2), -1.0f, 1.0f));
+}
+
+fn void scatter_tri_curvature_to_corners(
+	float[] tri_val,
+	float[] corner_out,
+	sz tri_count,
+	Vec3f[] tri_n,
+	uint[] c_welded,
+	float[] c_weight,
+	sz[] c_tri,
+	sz[] c_next,
+	sz[] w_head,
+	uint[] w_deg,
+	Vec3f[] w_avg_n,
+	float cos_sharp) @local
+{
+	@pool()
+	{
+		sz w_count = w_head.len;
+		float[] w_avg_val = alloc::new_array(tmem, float, w_count);
+		for (sz w = 0; w < w_count; w++)
+		{
+			if (w_deg[w] <= 64) continue;
+			float sum_v = 0.0f;
+			float sum_w = 0.0f;
+			sz cur = w_head[w];
+			while (cur >= 0)
+			{
+				float wt = c_weight[cur];
+				sum_v += tri_val[c_tri[cur]] * wt;
+				sum_w += wt;
+				cur = c_next[cur];
+			}
+			w_avg_val[w] = sum_w > 1e-12f ? (sum_v / sum_w) : 0.0f;
+		}
+
+		for (sz ti = 0; ti < tri_count; ti++)
+		{
+			Vec3f fn_self = tri_n[ti];
+			if (fn_self.dot(fn_self) < 0.5f)
+			{
+				corner_out[ti * 3 + 0] = 0.0f;
+				corner_out[ti * 3 + 1] = 0.0f;
+				corner_out[ti * 3 + 2] = 0.0f;
+				continue;
+			}
+
+			float self_v = tri_val[ti];
+			for (sz k = 0; k < 3; k++)
+			{
+				sz c = ti * 3 + k;
+				uint w = c_welded[c];
+				if (w_deg[w] > 64)
+				{
+					corner_out[c] = fn_self.dot(w_avg_n[w]) >= cos_sharp ? w_avg_val[w] : self_v;
+					continue;
+				}
+
+				float sum_v = 0.0f;
+				float sum_w = 0.0f;
+				sz cur = w_head[w];
+				while (cur >= 0)
+				{
+					sz adj_ti = c_tri[cur];
+					if (fn_self.dot(tri_n[adj_ti]) >= cos_sharp)
+					{
+						float adj_v = tri_val[adj_ti];
+						float dh = adj_v - self_v;
+						// Bilateral curvature weight preserves C1 flat-panel-to-fillet transitions.
+						float wt = c_weight[cur] / (1.0f + 16.0f * dh * dh);
+						sum_v += adj_v * wt;
+						sum_w += wt;
+					}
+					cur = c_next[cur];
+				}
+				corner_out[c] = sum_w > 1e-12f ? (sum_v / sum_w) : self_v;
+			}
+		}
+	};
+}
+
+// Compute signed multi-scale geometric mean curvature per triangle corner in `[-1, 1]`.
+// Welds split UV/seam vertices by position, respects sharp creases >= `sharp_deg` so flat
+// faces stay flat, evaluates the exact triangle shape operator trace(G^-1 B), and combines
+// fine + 2-pass smoothed medium scales.
+fn void compute_corner_curvatures(
+	mesh::TriMesh* target_tri,
+	float avg_bbox,
+	float sharp_deg,
+	float[] corner_curv) @local => @pool()
+{
+	sz pos_count = target_tri.positions.len();
+	sz tri_count = target_tri.indices.len() / 3;
+	sz corner_count = tri_count * 3;
+	if (pos_count == 0 || tri_count == 0) return;
+
+	float weld_eps = math::max(1e-6f, avg_bbox * 1e-5f);
+	float inv_eps = 1.0f / weld_eps;
+	float weld_eps_sq = weld_eps * weld_eps;
+
+	List {Vec3f} welded_pos;
+	welded_pos.tinit(pos_count);
+	HashMap {ulong, sz} cell_head;
+	cell_head.tinit(pos_count * 2 + 16);
+	List {sz} vert_next;
+	vert_next.tinit(pos_count);
+	uint[] tri_to_welded = alloc::new_array(tmem, uint, pos_count);
+
+	for (sz vi = 0; vi < pos_count; vi++)
+	{
+		Vec3f p = target_tri.positions[vi];
+		long cx = (long)math::floor(p.x * inv_eps);
+		long cy = (long)math::floor(p.y * inv_eps);
+		long cz = (long)math::floor(p.z * inv_eps);
+
+		sz found = lookup_welded_vert(p, cx, cy, cz, weld_eps_sq, &cell_head, &welded_pos, &vert_next);
+		if (found >= 0)
+		{
+			tri_to_welded[vi] = (uint)found;
+			continue;
+		}
+
+		ulong key = weld_cell_key(cx, cy, cz);
+		sz prev = cell_head[key] ?? -1;
+		sz idx = welded_pos.len();
+		welded_pos.push(p);
+		vert_next.push(prev);
+		cell_head[key] = idx;
+		tri_to_welded[vi] = (uint)idx;
+	}
+
+	sz w_count = welded_pos.len();
+	sz[] w_head = alloc::new_array(tmem, sz, w_count);
+	foreach (&h : w_head) *h = -1;
+	uint[] w_deg = alloc::new_array(tmem, uint, w_count);
+	Vec3f[] w_avg_n = alloc::new_array(tmem, Vec3f, w_count);
+
+	sz[] c_next = alloc::new_array(tmem, sz, corner_count);
+	sz[] c_tri = alloc::new_array(tmem, sz, corner_count);
+	uint[] c_welded = alloc::new_array(tmem, uint, corner_count);
+	float[] c_weight = alloc::new_array(tmem, float, corner_count);
+	Vec3f[] tri_n = alloc::new_array(tmem, Vec3f, tri_count);
+
+	for (sz ti = 0; ti < tri_count; ti++)
+	{
+		uint w0 = tri_to_welded[target_tri.indices[ti * 3 + 0]];
+		uint w1 = tri_to_welded[target_tri.indices[ti * 3 + 1]];
+		uint w2 = tri_to_welded[target_tri.indices[ti * 3 + 2]];
+		c_welded[ti * 3 + 0] = w0;
+		c_welded[ti * 3 + 1] = w1;
+		c_welded[ti * 3 + 2] = w2;
+		if (w0 == w1 || w1 == w2 || w2 == w0) continue;
+
+		Vec3f p0 = welded_pos[w0];
+		Vec3f p1 = welded_pos[w1];
+		Vec3f p2 = welded_pos[w2];
+		Vec3f cross_v = (p1 - p0).cross(p2 - p0);
+		float cross_len = math::sqrt(cross_v.dot(cross_v));
+		if (cross_len <= 1e-12f) continue;
+
+		Vec3f fn_v = cross_v / cross_len;
+		float area = 0.5f * cross_len;
+		tri_n[ti] = fn_v;
+
+		// Weight by area * interior angle so quad triangulations stay diagonal-invariant.
+		float[3] wt = {
+			area * corner_angle_rad(p0, p1, p2),
+			area * corner_angle_rad(p1, p2, p0),
+			area * corner_angle_rad(p2, p0, p1),
+		};
+
+		for (sz k = 0; k < 3; k++)
+		{
+			sz c = ti * 3 + k;
+			uint w = c_welded[c];
+			c_tri[c] = ti;
+			c_weight[c] = wt[k];
+			c_next[c] = w_head[w];
+			w_head[w] = c;
+			w_deg[w]++;
+			w_avg_n[w] += fn_v * wt[k];
+		}
+	}
+
+	for (sz w = 0; w < w_count; w++)
+	{
+		w_avg_n[w] = kmath::vec3f_safe_norm(w_avg_n[w]);
+	}
+
+	float cos_sharp = (float)math::cos(kmath::deg_to_rad((double)sharp_deg));
+	Vec3f[] c_norm = alloc::new_array(tmem, Vec3f, corner_count);
+
+	for (sz ti = 0; ti < tri_count; ti++)
+	{
+		Vec3f fn_self = tri_n[ti];
+		if (fn_self.dot(fn_self) < 0.5f) continue;
+
+		for (sz k = 0; k < 3; k++)
+		{
+			sz c = ti * 3 + k;
+			uint w = c_welded[c];
+			if (w_deg[w] > 64)
+			{
+				Vec3f avg = w_avg_n[w];
+				c_norm[c] = (avg.dot(avg) > 0.5f && fn_self.dot(avg) >= cos_sharp) ? avg : fn_self;
+				continue;
+			}
+
+			Vec3f acc = { 0, 0, 0 };
+			sz cur = w_head[w];
+			while (cur >= 0)
+			{
+				sz adj_ti = c_tri[cur];
+				if (fn_self.dot(tri_n[adj_ti]) >= cos_sharp)
+				{
+					acc += tri_n[adj_ti] * c_weight[cur];
+				}
+				cur = c_next[cur];
+			}
+			Vec3f smoothed = kmath::vec3f_safe_norm(acc);
+			c_norm[c] = smoothed.dot(smoothed) > 0.5f ? smoothed : fn_self;
+		}
+	}
+
+	// Calibrate shape-operator curvature to bevel/feature scale so gentle broad cylinders
+	// and organic limbs don't saturate while beveled fillets and ridges stand out cleanly.
+	float scale_l = math::max(avg_bbox * 0.085f, 1e-4f);
+	float min_det = 1e-12f * scale_l * scale_l;
+	float[] h_tri = alloc::new_array(tmem, float, tri_count);
+
+	for (sz ti = 0; ti < tri_count; ti++)
+	{
+		if (tri_n[ti].dot(tri_n[ti]) < 0.5f) continue;
+		Vec3f p0 = welded_pos[c_welded[ti * 3 + 0]];
+		Vec3f p1 = welded_pos[c_welded[ti * 3 + 1]];
+		Vec3f p2 = welded_pos[c_welded[ti * 3 + 2]];
+
+		Vec3f e1 = p1 - p0;
+		Vec3f e2 = p2 - p0;
+		Vec3f dn1 = c_norm[ti * 3 + 1] - c_norm[ti * 3 + 0];
+		Vec3f dn2 = c_norm[ti * 3 + 2] - c_norm[ti * 3 + 0];
+
+		float g11 = e1.dot(e1);
+		float g12 = e1.dot(e2);
+		float g22 = e2.dot(e2);
+		float det_g = g11 * g22 - g12 * g12;
+		if (det_g <= min_det) continue;
+
+		float trace_s = (g22 * dn1.dot(e1) - g12 * (dn1.dot(e2) + dn2.dot(e1)) + g11 * dn2.dot(e2)) / det_g;
+		h_tri[ti] = math::clamp(0.5f * trace_s * scale_l, -8.0f, 8.0f);
+	}
+
+	float[] h_c_fine = alloc::new_array(tmem, float, corner_count);
+	scatter_tri_curvature_to_corners(
+		h_tri, h_c_fine, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp);
+
+	// 2 passes of crease-respecting Laplacian smoothing for smooth vertex curvature,
+	// plus 6 further passes for broad neighborhood curvature so high-pass ridge detection
+	// isolates bevels/ridges without flagging uniform cylinders or broad organic limbs.
+	float[] h_t_smooth = alloc::new_array(tmem, float, tri_count);
+	float[] h_c_med = alloc::new_array(tmem, float, corner_count);
+	float[] h_c_broad = alloc::new_array(tmem, float, corner_count);
+
+	for (sz ti = 0; ti < tri_count; ti++)
+	{
+		h_t_smooth[ti] = (h_c_fine[ti * 3 + 0] + h_c_fine[ti * 3 + 1] + h_c_fine[ti * 3 + 2]) * (1.0f / 3.0f);
+	}
+	scatter_tri_curvature_to_corners(
+		h_t_smooth, h_c_med, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp);
+
+	for (sz ti = 0; ti < tri_count; ti++)
+	{
+		h_t_smooth[ti] = (h_c_med[ti * 3 + 0] + h_c_med[ti * 3 + 1] + h_c_med[ti * 3 + 2]) * (1.0f / 3.0f);
+	}
+	scatter_tri_curvature_to_corners(
+		h_t_smooth, h_c_med, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp);
+
+	for (sz i = 0; i < corner_count; i++) h_c_broad[i] = h_c_med[i];
+	for (int pass = 0; pass < 6; pass++)
+	{
+		for (sz ti = 0; ti < tri_count; ti++)
+		{
+			h_t_smooth[ti] = (h_c_broad[ti * 3 + 0] + h_c_broad[ti * 3 + 1] + h_c_broad[ti * 3 + 2]) * (1.0f / 3.0f);
+		}
+		scatter_tri_curvature_to_corners(
+			h_t_smooth, h_c_broad, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp);
+	}
+
+	for (sz ti = 0; ti < tri_count; ti++)
+	{
+		for (sz k = 0; k < 3; k++)
+		{
+			sz c = ti * 3 + k;
+			// Sign-preserving high-pass contrast: suppresses constant-curvature cylinders/spheres
+			// and avoids opposite-sign halos on flat faces bordering bevels, while amplifying
+			// localized bevel fillets, sculpted ridges, and crevices.
+			float smooth_h = 0.50f * h_c_fine[c] + 0.50f * h_c_med[c];
+			float high_pass = smooth_h >= 0.0f
+				? math::max(0.0f, smooth_h - math::max(0.0f, h_c_broad[c]))
+				: -math::max(0.0f, -smooth_h - math::max(0.0f, -h_c_broad[c]));
+			float c_base = math::tanh(smooth_h * 1.15f);
+			float c_ridge = math::tanh(high_pass * 6.0f);
+			corner_curv[c] = math::clamp(c_base * 0.22f + c_ridge * 0.90f, -1.0f, 1.0f);
+		}
+	}
+}
+
 fn void write_raster_texel(
 	BakedMaps* maps,
 	sz idx,
 	Vec3f wp,
 	Vec3f n,
 	Vec4f tan,
+	float curv,
 	Vec3f bbox_min,
 	Vec3f bbox_size) @local @inline
 {
 	maps.position[idx] = wp;
 	maps.normal[idx] = n;
 	maps.tangent[idx] = tan;
+	maps.curvature[idx] = curv;
 	maps.bbox_norm[idx] = compute_bbox_norm(wp, bbox_min, bbox_size);
 	maps.valid[idx] = true;
 }
@@ -285,20 +656,31 @@ fn Vec4f compute_texel_tangent(
 	return orthonormal_tangent(n);
 }
 
-fn void rasterize_uv_attributes(
+fn double rasterize_uv_attributes(
 	mesh::TriMesh* target_tri,
+	float[] corner_curv,
 	Vec3f pivot_f,
 	Vec3f bbox_min,
 	Vec3f bbox_size,
+	bool filter_material,
+	mesh::MatId material_filter,
 	BakedMaps* maps) @local
 {
 	uint res = maps.width;
 	float f_res = (float)res;
 	bool has_tangents = target_tri.tangents.len() == target_tri.positions.len();
 	sz tri_count = target_tri.indices.len() / 3;
+	bool has_tri_mats = target_tri.tri_materials.len() == tri_count;
+	double total_area_3d = 0.0;
 
 	for (sz ti = 0; ti < tri_count; ti++)
 	{
+		if (filter_material)
+		{
+			mesh::MatId tri_mat = has_tri_mats ? target_tri.tri_materials[ti] : (mesh::MatId)0;
+			if (tri_mat != material_filter) continue;
+		}
+
 		uint i0 = target_tri.indices[ti * 3 + 0];
 		uint i1 = target_tri.indices[ti * 3 + 1];
 		uint i2 = target_tri.indices[ti * 3 + 2];
@@ -329,7 +711,13 @@ fn void rasterize_uv_attributes(
 		Vec3f n1 = target_tri.normals[i1];
 		Vec3f n2 = target_tri.normals[i2];
 
-		Vec3f geo_n = kmath::vec3f_safe_norm((v1 - v0).cross(v2 - v0));
+		float cv0 = corner_curv[ti * 3 + 0];
+		float cv1 = corner_curv[ti * 3 + 1];
+		float cv2 = corner_curv[ti * 3 + 2];
+
+		Vec3f tri_cross = (v1 - v0).cross(v2 - v0);
+		total_area_3d += 0.5 * (double)math::sqrt(tri_cross.dot(tri_cross));
+		Vec3f geo_n = kmath::vec3f_safe_norm(tri_cross);
 		if (geo_n.dot(geo_n) < 0.5f) geo_n = { 0.0f, 1.0f, 0.0f };
 
 		Vec4f t0 = {};
@@ -391,7 +779,8 @@ fn void rasterize_uv_attributes(
 
 				Vec4f tan = compute_texel_tangent(
 					n, has_tangents, t0, t1, t2, w0, w1, w2, has_tri_uv_tb, tri_t, tri_b);
-				write_raster_texel(maps, row_off + (sz)x, wp, n, tan, bbox_min, bbox_size);
+				float curv = math::clamp(cv0 * w0 + cv1 * w1 + cv2 * w2, -1.0f, 1.0f);
+				write_raster_texel(maps, row_off + (sz)x, wp, n, tan, curv, bbox_min, bbox_size);
 				any_hit = true;
 			}
 		}
@@ -412,11 +801,14 @@ fn void rasterize_uv_attributes(
 					if (n.dot(n) < 0.5f) n = geo_n;
 					Vec4f tan = compute_texel_tangent(
 						n, has_tangents, t0, t1, t2, w, w, w, has_tri_uv_tb, tri_t, tri_b);
-					write_raster_texel(maps, c_idx, wp, n, tan, bbox_min, bbox_size);
+					float curv = math::clamp((cv0 + cv1 + cv2) * w, -1.0f, 1.0f);
+					write_raster_texel(maps, c_idx, wp, n, tan, curv, bbox_min, bbox_size);
 				}
 			}
 		}
 	}
+
+	return total_area_3d;
 }
 
 fn Vec3d baker_directed_edge(mesh::PolyMesh* m, sz face_idx, uint a, uint b) @local
@@ -710,6 +1102,8 @@ fn void collect_occluder_mesh(
 		return;
 	}
 
+	if (target_tri == null) return;
+
 	verts.reserve(target_tri.positions.len());
 	foreach (p : target_tri.positions) verts.push(p + pivot_f);
 
@@ -723,6 +1117,47 @@ fn void collect_occluder_mesh(
 			target_tri.indices[ti * 3 + 2],
 		});
 	}
+}
+
+<*
+ Build a reusable `TriBVH` occluder from `occluder_scene` (skipping hidden parts),
+ or from `fallback_tri` (offset by `pivot`) when `occluder_scene` is null.
+
+ @param [&inout] self : "Occluder container to initialize"
+ @param [in] occluder_scene : "Optional scene providing cross-part occluder geometry"
+ @param [in] fallback_tri : "Fallback triangle mesh when `occluder_scene` is null"
+ @param pivot : "World pivot added to `fallback_tri` positions when `occluder_scene` is null"
+ @param [&inout] allocator : "Owner allocator for BVH buffers"
+*>
+fn void BakeOccluder.init(
+	&self,
+	mesh::Scene* occluder_scene,
+	mesh::TriMesh* fallback_tri = null,
+	Vec3f pivot = { 0, 0, 0 },
+	Allocator allocator = mem)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.verts.init(allocator);
+	self.tris.init(allocator);
+	collect_occluder_mesh(fallback_tri, pivot, occluder_scene, &self.verts, &self.tris);
+	if (self.tris.len() > 0)
+	{
+		self.bvh = collision::create_tri_bvh(self.verts.entries, self.tris.entries, self.tris.len(), allocator);
+	}
+}
+
+<*
+ Release all geometry buffers and BVH nodes owned by `self`.
+
+ @param [&inout] self : "Occluder container to free"
+*>
+fn void BakeOccluder.free(&self)
+{
+	if (self.bvh != null) self.bvh.free();
+	self.verts.free();
+	self.tris.free();
+	*self = {};
 }
 
 fn float texel_rot_angle(uint x, uint y) @local @inline
@@ -869,11 +1304,23 @@ fn void bake_scanline_band(BakeWorkerCtx* ctx) @local
 			}
 			maps.ao[idx] = ao;
 
-			maps.edge_wear[idx] = ctx.convex_edges.eval_proximity(pos, ctx.edge_width);
-
+			float sharp_convex = ctx.convex_edges.eval_proximity(pos, ctx.edge_width);
 			float concave = ctx.concave_edges.eval_proximity(pos, ctx.edge_width);
+			float curv_smooth = maps.curvature[idx];
+			float sharp_mag = math::max(sharp_convex, concave);
+			float curv = math::clamp(
+				curv_smooth * (1.0f - sharp_mag) + (sharp_convex - concave),
+				-1.0f,
+				1.0f);
+			maps.curvature[idx] = curv;
+
+			float curv_wear = kmath::smoothstep_f(0.28f, 0.72f, curv) * 0.85f;
+			maps.edge_wear[idx] = math::max(sharp_convex, curv_wear);
+
 			float ao_crevice = math::clamp((1.0f - ao) * 1.15f - 0.15f, 0.0f, 1.0f);
-			maps.cavity[idx] = math::clamp(concave + ao_crevice - concave * ao_crevice, 0.0f, 1.0f);
+			float base_cav = concave + ao_crevice - concave * ao_crevice;
+			float curv_cav = kmath::smoothstep_f(0.28f, 0.72f, -curv) * 0.85f;
+			maps.cavity[idx] = math::clamp(math::max(base_cav, curv_cav), 0.0f, 1.0f);
 		}
 	}
 }
@@ -925,6 +1372,7 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 				float ao_sum = 0.0f;
 				float wear_sum = 0.0f;
 				float cav_sum = 0.0f;
+				float curv_sum = 0.0f;
 				Vec3f fallback_n = { 0, 1, 0 };
 				int n_count = 0;
 
@@ -946,6 +1394,7 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 						ao_sum += maps.ao[n_idx];
 						wear_sum += maps.edge_wear[n_idx];
 						cav_sum += maps.cavity[n_idx];
+						curv_sum += maps.curvature[n_idx];
 						n_count++;
 					}
 				}
@@ -973,6 +1422,7 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 				maps.ao[idx] = ao_sum * inv;
 				maps.edge_wear[idx] = wear_sum * inv;
 				maps.cavity[idx] = cav_sum * inv;
+				maps.curvature[idx] = curv_sum * inv;
 				maps.valid[idx] = true;
 				any_filled = true;
 			}
@@ -982,26 +1432,7 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 	}
 }
 
-<*
- Bake UV-space 3D geometry maps (world position, smooth unit normal, tangent, normalized
- Y-up bounding-box coordinates, cross-part `TriBVH` ambient occlusion, sharp convex edge
- wear, and concave cavity) for `target_mesh`.
-
- @param [&in] target_mesh : "Source polygonal mesh (provides sharp feature edges and world pivot)"
- @param [&in] target_tri : "Triangulated target mesh carrying per-vertex UVs"
- @param [in] occluder_scene : "Optional scene for cross-part contact AO; defaults to `target_tri` when null"
- @param opts : "Resolution, AO, sharp edge, dilation, and threading options"
- @param [&inout] allocator : "Owner allocator for the returned `BakedMaps`"
-
- @return "Owned `BakedMaps`; caller must call `free()`"
- @return? BAKE_INVALID_ARGS, BAKE_NO_UVS
-*>
-fn BakedMaps? bake_geometry_maps(
-	mesh::PolyMesh* target_mesh,
-	mesh::TriMesh* target_tri,
-	mesh::Scene* occluder_scene = null,
-	BakeOptions opts = {},
-	Allocator allocator = mem)
+fn void? validate_bake_inputs(mesh::TriMesh* target_tri, BakeOptions opts) @local
 {
 	if (!math::is_finite(opts.ao_radius)
 		|| !math::is_finite(opts.sharp_angle_deg)
@@ -1015,12 +1446,36 @@ fn BakedMaps? bake_geometry_maps(
 	if (pos_count == 0 || idx_count < 3 || (idx_count % 3) != 0) return BAKE_INVALID_ARGS~;
 	if (target_tri.normals.len() != pos_count) return BAKE_INVALID_ARGS~;
 	if (target_tri.tangents.len() != 0 && target_tri.tangents.len() != pos_count) return BAKE_INVALID_ARGS~;
+	if (target_tri.tri_materials.len() != 0 && target_tri.tri_materials.len() != idx_count / 3) return BAKE_INVALID_ARGS~;
 	if (target_tri.uvs.len() != pos_count) return BAKE_NO_UVS~;
 
 	foreach (vi : target_tri.indices)
 	{
 		if ((sz)vi >= pos_count) return BAKE_INVALID_ARGS~;
 	}
+}
+
+<*
+ Bake UV-space 3D geometry maps using a pre-built `BakeOccluder` so multi-material
+ or multi-part bakes avoid rebuilding the `TriBVH` per layer.
+
+ @param [&in] target_mesh : "Source polygonal mesh (provides sharp feature edges and world pivot)"
+ @param [&in] target_tri : "Triangulated target mesh carrying per-vertex UVs"
+ @param [in] occluder : "Optional pre-built occluder BVH (null disables ray AO)"
+ @param opts : "Resolution, AO, sharp edge, material filter, dilation, and threading options"
+ @param [&inout] allocator : "Owner allocator for the returned `BakedMaps`"
+
+ @return "Owned `BakedMaps`; caller must call `free()`"
+ @return? BAKE_INVALID_ARGS, BAKE_NO_UVS
+*>
+fn BakedMaps? bake_geometry_maps_with_occluder(
+	mesh::PolyMesh* target_mesh,
+	mesh::TriMesh* target_tri,
+	BakeOccluder* occluder,
+	BakeOptions opts = {},
+	Allocator allocator = mem)
+{
+	validate_bake_inputs(target_tri, opts)!;
 
 	Vec3f pivot_f = kmath::vec3d_to_f(target_mesh.pivot);
 	Vec3f bbox_min = target_tri.positions[0] + pivot_f;
@@ -1033,6 +1488,8 @@ fn BakedMaps? bake_geometry_maps(
 	}
 	Vec3f bbox_size = bbox_max - bbox_min;
 	float bbox_diag = math::sqrt(bbox_size.dot(bbox_size));
+	float avg_bbox = (bbox_size.x + bbox_size.y + bbox_size.z) / 3.0f;
+	if (avg_bbox <= 1e-6f) avg_bbox = 1.0f;
 
 	uint res = resolve_res(opts.res);
 	uint ao_samples = resolve_ao_samples(opts);
@@ -1049,7 +1506,31 @@ fn BakedMaps? bake_geometry_maps(
 	maps.bbox_size = bbox_size;
 	maps.mesh_hash = compute_mesh_bake_hash(target_mesh, opts);
 
-	rasterize_uv_attributes(target_tri, pivot_f, bbox_min, bbox_size, &maps);
+	double total_area_3d = 0.0;
+	@pool()
+	{
+		float curv_sharp_deg = (target_mesh.smooth_shading && target_mesh.smooth_angle_deg > sharp_deg)
+			? target_mesh.smooth_angle_deg
+			: sharp_deg;
+		float[] corner_curv = alloc::new_array(tmem, float, target_tri.indices.len());
+		compute_corner_curvatures(target_tri, avg_bbox, curv_sharp_deg, corner_curv);
+		total_area_3d = rasterize_uv_attributes(
+			target_tri,
+			corner_curv,
+			pivot_f,
+			bbox_min,
+			bbox_size,
+			opts.filter_material,
+			opts.material_filter,
+			&maps);
+	};
+
+	sz valid_texels = 0;
+	foreach (v : maps.valid) if (v) valid_texels++;
+	float tws = (valid_texels > 0 && total_area_3d > 0.0)
+		? (float)math::sqrt(total_area_3d / (double)valid_texels)
+		: (avg_bbox / (float)res);
+	maps.texel_world_size = math::max(tws, 1e-6f);
 
 	EdgeAccel convex_edges;
 	EdgeAccel concave_edges;
@@ -1057,24 +1538,7 @@ fn BakedMaps? bake_geometry_maps(
 	defer convex_edges.free();
 	defer concave_edges.free();
 
-	List {Vec3f} bvh_verts;
-	bvh_verts.init(allocator);
-	defer bvh_verts.free();
-
-	List {collision::Triangle} bvh_tris;
-	bvh_tris.init(allocator);
-	defer bvh_tris.free();
-
-	collision::TriBVH* bvh = null;
-	if (ao_samples > 0)
-	{
-		collect_occluder_mesh(target_tri, pivot_f, occluder_scene, &bvh_verts, &bvh_tris);
-		if (bvh_tris.len() > 0)
-		{
-			bvh = collision::create_tri_bvh(bvh_verts.entries, bvh_tris.entries, bvh_tris.len(), allocator);
-		}
-	}
-	defer if (bvh != null) bvh.free();
+	collision::TriBVH* bvh = (ao_samples > 0 && occluder != null) ? occluder.bvh : null;
 
 	if (num_threads <= 1)
 	{
@@ -1144,4 +1608,41 @@ fn BakedMaps? bake_geometry_maps(
 
 	dilate_uv_gutters(&maps, gutter_px, allocator);
 	return maps;
+}
+
+<*
+ Bake UV-space 3D geometry maps (world position, smooth unit normal, tangent, normalized
+ Y-up bounding-box coordinates, multi-scale signed geometric curvature, cross-part `TriBVH`
+ ambient occlusion, convex edge wear, and concave cavity) for `target_mesh`.
+
+ @param [&in] target_mesh : "Source polygonal mesh (provides sharp feature edges and world pivot)"
+ @param [&in] target_tri : "Triangulated target mesh carrying per-vertex UVs"
+ @param [in] occluder_scene : "Optional scene for cross-part contact AO; defaults to `target_tri` when null"
+ @param opts : "Resolution, AO, sharp edge, material filter, dilation, and threading options"
+ @param [&inout] allocator : "Owner allocator for the returned `BakedMaps`"
+
+ @return "Owned `BakedMaps`; caller must call `free()`"
+ @return? BAKE_INVALID_ARGS, BAKE_NO_UVS
+*>
+fn BakedMaps? bake_geometry_maps(
+	mesh::PolyMesh* target_mesh,
+	mesh::TriMesh* target_tri,
+	mesh::Scene* occluder_scene = null,
+	BakeOptions opts = {},
+	Allocator allocator = mem)
+{
+	validate_bake_inputs(target_tri, opts)!;
+
+	BakeOccluder local_occ;
+	bool has_occ = false;
+	if (resolve_ao_samples(opts) > 0)
+	{
+		Vec3f pivot_f = kmath::vec3d_to_f(target_mesh.pivot);
+		local_occ.init(occluder_scene, target_tri, pivot_f, allocator);
+		has_occ = true;
+	}
+	defer if (has_occ) local_occ.free();
+
+	return bake_geometry_maps_with_occluder(
+		target_mesh, target_tri, has_occ ? &local_occ : null, opts, allocator);
 }

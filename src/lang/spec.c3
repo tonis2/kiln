@@ -240,7 +240,7 @@ All Tex-Pipe shaders compile to zero-allocation 3D object-space bytecode baked a
 ## Tex-Pipe Syntax (Base + Pipeline Stages)
   olive = "#434f3a"
   material crate = pbr(color=olive, rough=0.46, metal=0.18, seed=0)
-    | panel_lines(scale=3, width=0.03, depth=0.20)
+    | panel_lines(scale=3, width=0.03, depth=0.20, vary=0.05)
     | stripe(axis=by, pos=0.68, width=0.14, color="#e06020", rough=0.30, bump=0.05)
     | layer(color="#b8c0c8", rough=0.22, metal=0.95, bump=-0.05, mask=edge_wear)
     | coat(color="#141414", rough=0.90, mask=cavity * 0.8)
@@ -257,18 +257,20 @@ All Tex-Pipe shaders compile to zero-allocation 3D object-space bytecode baked a
   stripe(axis=by, pos=0.5, width=0.1, soft=0.008, color=, rough=, metal=, bump=, emissive=, mask=)
   weave(scale=24, color_a=, color_b=, rough_a=, rough_b=, metal=, bump=, mask=)
   checker(scale=8, color_a=, color_b=, rough=, rough_b=, metal=, bump=, mask=)
-  bricks(scale=6, mortar=0.08, color=, mortar_color=, rough=, metal=, bump=, mask=)
+  bricks(scale=6, mortar=0.08, vary=0.08, color=, mortar_color=, rough=, metal=, bump=, mask=)
   hex(scale=12, gap=0.08, color=, gap_color=, rough=, metal=, bump=, mask=)
-  panel_lines(scale=3, width=0.02, depth=0.18, color=, rough=, metal=, mask=)
+  panel_lines(scale=3, width=0.02, depth=0.18, vary=0.05, color=, rough=, metal=, mask=)
+  image / tex(path, scale=1, strength=1, rough=, metal=, bump=0, mask=1) # triplanar PNG/JPEG
   emissive(color, strength=1.0, mask=)                   # HDR emission when strength > 1
   alpha(value, mask=)                                    # opacity in [0, 1]
 
 ## Context Variables & 3D Noises (in any Tex-Pipe scalar expression)
   Vars:   x, y, z (3D pos), bx, by, bz (0..1 bbox, by=Y height), nx, ny, nz (unit normal),
-          ao (baked AO), edge_wear (convex edges), cavity (concave crevices), u, v
+          ao, edge_wear (wear), cavity, curvature (curv, -1..1), u, v
   Math:   sin, cos, abs, sqrt, floor, ceil, fract, pow, min, max, step, clamp, lerp/mix, smoothstep
   Noises: perlin(s), fbm(s, oct=4), ridged(s, oct=4), warped(s, warp=0.65),
-          worley(s), worley_edge(s), brushed(sx, sy, sz), scratches(s)
+          worley(s), worley_edge(s), cell_id(s=4, seed=0),
+          drips(s=4, length=1, seed=0), brushed(sx, sy, sz), scratches(s)
 
 ## Legacy Flat Modifiers & Assignment
   color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | double_sided(true)
@@ -280,7 +282,7 @@ All Tex-Pipe shaders compile to zero-allocation 3D object-space bytecode baked a
 const String SPEC_PRESETS =
 `# .kiln Smart Material Presets (13 Built-ins)
 Usage: preset("name", color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0)
-All presets run in 3D Y-up object space and respond to baked AO, edge_wear, and cavity.
+All presets run in 3D Y-up object space and respond to baked AO, edge_wear, cavity, and curvature.
 
   rusted_steel       Brushed steel with cavity-driven pitted iron-oxide rust blooms
   painted_metal      Satin industrial paint with chipped edges revealing scratched steel
