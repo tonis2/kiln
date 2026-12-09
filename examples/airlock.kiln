@@ -1,0 +1,187 @@
+# Sci-Fi Heavy Airlock / Modular Corridor Bay — Parametric Hard-Surface Showcase (native Y-up, meters)
+
+import "std/hardware.kiln"
+
+# ── Tunable Architectural Dimensions ──────────────────────────────────────────
+BAY_W     = 4.00; BAY_D     = 2.40; DECK_H    = 0.18    # Corridor floor bay (X, Z, thickness Y)
+WALL_W    = 3.80; WALL_H    = 3.00; WALL_D    = 0.78    # Bulkhead hull envelope
+WALL_TOP  = DECK_H + WALL_H;        WALL_CH   = 0.58    # 3.18 m crown height & 45-deg roof chamfer
+PORTAL_W  = 2.12; PORTAL_H  = 2.26; PORTAL_CH = 0.42    # Octagonal blast-door opening
+SILL_H    = 0.08; SILL_Y    = DECK_H + SILL_H           # 0.26 m armored door sill elevation
+LINTEL_Y  = SILL_Y + PORTAL_H;      DOOR_D    = 0.22    # 2.52 m lintel elevation & door thickness
+
+# ── Procedural 3D PBR Materials (Tex-Pipe) ────────────────────────────────────
+material hull_armor = pbr(color="#4b5f73", rough=0.40 + 0.12 * fbm(16, 3), metal=0.24, seed=11)
+  | panel_lines(scale=1.45, width=0.015, depth=0.20, color="#19232d", rough=0.72)
+  | layer(color="#9eb0c2", rough=0.26, metal=0.92, bump=-0.04, mask=smoothstep(0.46, 0.78, edge_wear * (0.48 + 0.52 * ridged(16, 3))) * 0.62)
+  | layer(color="#7a8c9e", rough=0.30, metal=0.75, bump=-0.02, mask=scratches(14) * 0.16)
+  | coat(color="#141a20", rough=0.86, metal=0.04, mask=clamp(cavity * 0.52 + smoothstep(0.14, 0.0, by) * 0.34, 0, 0.74))
+
+material frame_dark = pbr(color="#252f3a", rough=0.38 + 0.11 * fbm(18, 3), metal=0.38, seed=23)
+  | panel_lines(scale=1.9, width=0.014, depth=0.16, color="#10151b", rough=0.74)
+  | layer(color="#8c9cab", rough=0.26, metal=0.92, bump=-0.03, mask=smoothstep(0.50, 0.82, edge_wear * (0.48 + 0.52 * ridged(18, 3))) * 0.58)
+  | layer(color="#687684", rough=0.30, metal=0.80, bump=-0.02, mask=scratches(16) * 0.14)
+  | coat(color="#0d1116", rough=0.88, mask=cavity * 0.54)
+
+material door_armor = pbr(color="#323d44", rough=0.42 + 0.12 * fbm(18, 3), metal=0.26, seed=37)
+  | panel_lines(scale=2.0, width=0.016, depth=0.22, color="#13191d", rough=0.76)
+  | stripe(axis=by, pos=0.76, width=0.058, color="#d89618", rough=0.34, mask=step(0.55, abs(nz)))
+  | layer(color="#a6b2be", rough=0.24, metal=0.94, bump=-0.05, mask=smoothstep(0.44, 0.76, edge_wear * (0.48 + 0.56 * ridged(16, 3))) * 0.68)
+  | layer(color="#7e8c96", rough=0.30, metal=0.80, bump=-0.02, mask=scratches(14) * 0.18)
+  | coat(color="#111518", rough=0.86, mask=cavity * 0.58)
+
+material hazard_trim = pbr(color="#e4a016", rough=0.38 + 0.10 * fbm(18, 3), metal=0.14, seed=29)
+  | layer(color="#1a1e22", rough=0.58, metal=0.16, bump=-0.02, mask=smoothstep(-0.14, 0.14, sin((abs(x) + y - z) * 22.0)))
+  | layer(color="#9aa4ae", rough=0.28, metal=0.90, bump=-0.03, mask=smoothstep(0.50, 0.82, edge_wear * (0.48 + 0.52 * ridged(18, 3))) * 0.52)
+  | coat(color="#141310", rough=0.86, mask=cavity * 0.50)
+
+material deck_grate = preset("cast_iron", color="#20252b", wear=0.28, grime=0.32, rust=0.08, seed=41)
+  | hex(scale=10.5, gap=0.15, color="#3f4954", gap_color="#0a0d10", rough=0.38, metal=0.84, bump=0.28)
+  | layer(color="#8e9aa6", rough=0.28, metal=0.90, mask=smoothstep(0.56, 0.86, edge_wear) * 0.52)
+  | coat(color="#0d0f12", rough=0.90, mask=cavity * 0.62)
+
+material bare_steel = preset("brushed_steel", color="#c0cad4", wear=0.38, scratches=0.40, seed=53)
+  | coat(color="#1a1f24", rough=0.80, mask=cavity * 0.44)
+
+material cyan_holo = pbr(color="#062630", rough=0.12, metal=0.05)
+  | emissive(color="#1ae0ff", strength=3.8, mask=0.70 + 0.30 * smoothstep(-0.2, 0.2, sin(y * 135.0)))
+
+material amber_beacon = pbr(color="#301404", rough=0.14, metal=0.05) | emissive(color="#ff7410", strength=3.4)
+
+# ── Reusable Geometry Helpers ─────────────────────────────────────────────────
+def hazard_curb(x0, z0, z1) =
+  extrude2d([
+    (x0 - 0.09, DECK_H - 0.02), (x0 + 0.09, DECK_H - 0.02),
+    (x0 + 0.06, DECK_H + 0.054), (x0 - 0.06, DECK_H + 0.054)
+  ], z0, z1, axis=z) | simplify_coplanar() | bevel(sharp, 0.009, segs=1) | mat(hazard_trim)
+
+def wall_beacon(sx) =
+  box(0.16, 0.34, 0.10) | bevel(sharp, 0.014, segs=1) | move(sx, 2.09, WALL_D * 0.5 + 0.05) | mat(frame_dark)
+    | add(box(0.18, 0.035, 0.12) | bevel(sharp, 0.008, segs=1) | move(sx, 2.255, WALL_D * 0.5 + 0.06) | mat(frame_dark))
+    | cut(box(0.10, 0.11, 0.05) | move(sx, 2.15, WALL_D * 0.5 + 0.095) | mat(frame_dark))
+    | cut(box(0.10, 0.07, 0.05) | move(sx, 2.00, WALL_D * 0.5 + 0.095) | mat(frame_dark))
+    | add(box(0.088, 0.096, 0.032) | move(sx, 2.15, WALL_D * 0.5 + 0.082) | mat(cyan_holo))
+    | add(box(0.088, 0.056, 0.032) | move(sx, 2.00, WALL_D * 0.5 + 0.082) | mat(amber_beacon))
+
+# ── 1. Deck Floor (grounded y = 0, recessed hex walkway & chevron curbs) ──────
+_grate_recess = box(2.04, 0.068, 0.62) | move(0, DECK_H, 0.81) | mat(hull_armor)
+_grate_panel  = box(2.00, 0.036, 0.58) | bevel(top_rim, 0.008, segs=1) | move(0, DECK_H - 0.032, 0.81) | mat(deck_grate)
+_tread_bar    = box(1.98, 0.016, 0.048) | bevel(top_rim, 0.005, segs=1) | mat(hull_armor)
+_curbs        = hazard_curb(1.15, 0.50, 1.12) | mirror(x) | mirror(z)
+
+deck_floor = box(BAY_W, DECK_H, BAY_D) | bevel(vertical, 0.06, segs=1) | bevel(top_rim, 0.014, segs=1)
+  | ground() | mat(hull_armor)
+  | cut(_grate_recess, at=[(0, 0, 0), (0, 0, -1.62)])
+  | add(_grate_panel,  at=[(0, 0, 0), (0, 0, -1.62)])
+  | add(_tread_bar,    at=[(0, DECK_H - 0.012, z) for z in [-0.96, -0.66, 0.66, 0.96]])
+  | add(_curbs)
+
+# ── 2. Bulkhead Wall (octagonal portal, twin arch ribs, conduits & hex bolts) ─
+_pw = PORTAL_W * 0.5; _pc = PORTAL_CH; _cw = _pw + 0.16; _ct = LINTEL_Y + 0.14; _cc = _pc + 0.08
+_portal_oct = [
+  (-_pw + _pc, SILL_Y), (_pw - _pc, SILL_Y), (_pw, SILL_Y + _pc), (_pw, LINTEL_Y - _pc),
+  (_pw - _pc, LINTEL_Y), (-_pw + _pc, LINTEL_Y), (-_pw, LINTEL_Y - _pc), (-_pw, SILL_Y + _pc)
+]
+_wall_outer = [
+  (-WALL_W * 0.5, DECK_H), (WALL_W * 0.5, DECK_H), (WALL_W * 0.5, WALL_TOP - WALL_CH),
+  (WALL_W * 0.5 - WALL_CH, WALL_TOP), (-WALL_W * 0.5 + WALL_CH, WALL_TOP), (-WALL_W * 0.5, WALL_TOP - WALL_CH)
+]
+_collar_outer = [(-_cw, DECK_H), (_cw, DECK_H), (_cw, _ct - _cc), (_cw - _cc, _ct), (-_cw + _cc, _ct), (-_cw, _ct - _cc)]
+_arch_xy = [
+  (-1.94, DECK_H), (-1.94, WALL_TOP - WALL_CH + 0.04), (-1.34, WALL_TOP + 0.06),
+  ( 1.34, WALL_TOP + 0.06), ( 1.94, WALL_TOP - WALL_CH + 0.04), ( 1.94, DECK_H),
+  ( 1.70, DECK_H), ( 1.70, WALL_TOP - WALL_CH - 0.04), ( 1.22, WALL_TOP - 0.09),
+  (-1.22, WALL_TOP - 0.09), (-1.70, WALL_TOP - WALL_CH - 0.04), (-1.70, DECK_H)
+]
+_arches   = extrude2d(_arch_xy, 0.28, 0.54, axis=z) | simplify_coplanar() | bevel(sharp, 0.02, segs=1) | mat(frame_dark) | mirror(z)
+_boot_zy  = [(0.46, DECK_H), (0.82, DECK_H), (0.82, DECK_H + 0.24), (0.54, DECK_H + 0.48), (0.46, DECK_H + 0.48)]
+_boots    = extrude2d(_boot_zy, 1.70, 1.94, axis=x) | simplify_coplanar() | bevel(sharp, 0.018, segs=1) | mat(frame_dark) | mirror(x) | mirror(z)
+_side_rib = box(0.08, 0.12, 0.62) | bevel(sharp, 0.012, segs=1) | mat(frame_dark)
+_roof_rib = box(0.14, 0.09, 0.62) | bevel(sharp, 0.012, segs=1) | mat(frame_dark)
+_clamp    = box(0.08, 0.17, 0.13) | bevel(sharp, 0.01, segs=1) | mat(frame_dark)
+_rail     = box(1.22, 0.024, 0.036) | bevel(top_rim, 0.006, segs=1) | mat(bare_steel)
+_bolt     = hex_bolt(r=0.032, head_h=0.025, shaft_r=0.015, shaft_h=0.06) | rot(90, 0, 0) | mat(bare_steel)
+_bolt_pts = [
+  (-1.14, 0.85, 0.45), (-1.14, 1.40, 0.45), (-1.14, 1.95, 0.45), (-0.86, 2.48, 0.45),
+  ( 1.14, 0.85, 0.45), ( 1.14, 1.40, 0.45), ( 1.14, 1.95, 0.45), ( 0.86, 2.48, 0.45),
+  (-1.46, 2.46, 0.39), ( 1.46, 2.46, 0.39), (-1.46, 1.66, 0.39), ( 1.46, 1.66, 0.39)
+]
+
+bulkhead_wall = extrude2d(_wall_outer, -WALL_D * 0.5, WALL_D * 0.5, axis=z)
+  | simplify_coplanar() | bevel(sharp, 0.028, segs=1) | mat(hull_armor)
+  | add(extrude2d(_collar_outer, -0.45, 0.45, axis=z) | simplify_coplanar() | bevel(sharp, 0.022, segs=1) | mat(frame_dark))
+  | add(_arches) | add(_boots)
+  | add(_side_rib, at=[(-1.90, y, 0) for y in [0.98, 1.54, 2.10]] + [(1.90, y, 0) for y in [0.98, 1.54, 2.10]])
+  | add(_roof_rib, at=[(x, WALL_TOP + 0.01, 0) for x in [-0.72, 0.0, 0.72]])
+  | add(cyl(0.034, 2.84, segs=14, axis=x) | move(0, 2.93, 0.44) | mat(bare_steel))
+  | add(cyl(0.034, 2.66, segs=14, axis=x) | move(0, 3.02, 0.44) | mat(bare_steel))
+  | add(_clamp, at=[(x, 2.975, 0.415) for x in [-0.94, -0.34, 0.34, 0.94]])
+  | add(_bolt,  at=_bolt_pts)
+  | cut(extrude2d(_portal_oct, -1.0, 1.0, axis=z) | mat(frame_dark))
+  | cut(box(0.38, 0.05, 0.14) | move(-0.02, SILL_Y, 0) | mat(frame_dark))
+  | add(_rail, at=[(0, SILL_Y, -0.25), (0, SILL_Y, 0.25)])
+
+# ── 3. Blast Door (ajar opposing leaves with interlocking chevron teeth) ──────
+_leaf_l_poly = [
+  (-_pw + _pc, SILL_Y), (-0.26, SILL_Y), (-0.26, 0.98), (-0.12, 1.12), (-0.12, 1.66),
+  (-0.26, 1.80), (-0.26, LINTEL_Y), (-_pw + _pc, LINTEL_Y), (-_pw, LINTEL_Y - _pc), (-_pw, SILL_Y + _pc)
+]
+_leaf_r_poly = [
+  (0.22, SILL_Y), (_pw - _pc, SILL_Y), (_pw, SILL_Y + _pc), (_pw, LINTEL_Y - _pc), (_pw - _pc, LINTEL_Y),
+  (0.22, LINTEL_Y), (0.22, 1.84), (0.36, 1.70), (0.36, 1.08), (0.22, 0.94)
+]
+_grab    = handle_bar(span=0.34, stand_h=0.068, bar_r=0.017) | rot(90, 0, 0) | rot(0, 0, 90) | mat(bare_steel)
+_piston  = cyl(0.025, 0.42, segs=12, axis=x) | mat(bare_steel)
+_clevis  = box(0.11, 0.095, 0.075) | bevel(sharp, 0.01, segs=1) | mat(door_armor)
+_haz_bar = box(0.095, 0.56, 0.042) | bevel(sharp, 0.01, segs=1) | mat(hazard_trim)
+_lock_wheel = cyl(0.105, 0.045, segs=16, axis=z) | mat(door_armor)
+  | add(torus(0.125, 0.016, major_segs=18, minor_segs=8, axis=z) | move(0, 0, 0.028) | mat(bare_steel))
+  | add(cyl(0.012, 0.24, segs=8, axis=x) | move(0, 0, 0.028) | mat(bare_steel))
+  | add(cyl(0.012, 0.24, segs=8, axis=y) | move(0, 0, 0.028) | mat(bare_steel))
+  | add(cyl(0.036, 0.068, segs=12, axis=z) | move(0, 0, 0.018) | mat(bare_steel))
+
+_door_left = extrude2d(_leaf_l_poly, -DOOR_D * 0.5, DOOR_D * 0.5, axis=z)
+  | simplify_coplanar() | bevel(sharp, 0.016, segs=1) | mat(door_armor)
+  | add(box(0.46, 0.56, DOOR_D + 0.048) | bevel(sharp, 0.016, segs=1) | move(-0.62, 1.39, 0) | mat(door_armor))
+  | add(_haz_bar, at=[(-0.34, 0.62, 0.115), (-0.34, 2.14, 0.115)])
+  | add(_grab | move(-0.34, 1.39, 0.095))
+  | add(_lock_wheel | move(-0.62, 1.39, 0.135))
+  | add(_piston, at=[(-0.74, 0.72, 0.122), (-0.74, 2.04, 0.122)])
+  | add(_clevis, at=[(-0.56, 0.72, 0.115), (-0.56, 2.04, 0.115)])
+  | mat(hazard_trim, faces=by_box((-0.28, SILL_Y + 0.02, -DOOR_D), (-0.10, LINTEL_Y - 0.02, DOOR_D)))
+
+_door_right = extrude2d(_leaf_r_poly, -DOOR_D * 0.5, DOOR_D * 0.5, axis=z)
+  | simplify_coplanar() | bevel(sharp, 0.016, segs=1) | mat(door_armor)
+  | add(box(0.42, 0.56, DOOR_D + 0.048) | bevel(sharp, 0.016, segs=1) | move(0.68, 1.39, 0) | mat(door_armor))
+  | cut(box(0.24, 0.34, 0.05) | move(0.68, 1.39, 0.145) | mat(door_armor))
+  | add(box(0.18, 0.045, 0.045) | bevel(sharp, 0.008, segs=1) | move(0.68, 1.39, 0.125) | mat(bare_steel))
+  | add(_haz_bar, at=[(0.32, 0.62, 0.115), (0.32, 2.14, 0.115)])
+  | add(_grab | move(0.46, 1.39, 0.095))
+  | add(_piston, at=[(0.74, 0.72, 0.122), (0.74, 2.04, 0.122)])
+  | add(_clevis, at=[(0.56, 0.72, 0.115), (0.56, 2.04, 0.115)])
+  | mat(hazard_trim, faces=by_box((0.20, SILL_Y + 0.02, -DOOR_D), (0.38, LINTEL_Y - 0.02, DOOR_D)))
+
+blast_door = merge(_door_left, _door_right)
+
+# ── 4. Console & Lights (angled keypad holoscreen, overhead & side beacons) ───
+_cx = 1.46
+_pedestal_zy = [
+  (0.46, DECK_H), (0.78, DECK_H), (0.78, DECK_H + 0.11), (0.72, DECK_H + 0.17),
+  (0.76, 1.06), (0.60, 1.42), (0.46, 1.42), (0.46, DECK_H + 0.11)
+]
+_key = box(0.042, 0.028, 0.028) | bevel(sharp, 0.004, segs=1) | rot(-24, 0, 0)
+_console = extrude2d(_pedestal_zy, _cx - 0.16, _cx + 0.16, axis=x)
+  | simplify_coplanar() | bevel(sharp, 0.016, segs=1) | mat(frame_dark)
+  | add(box(0.14, 0.14, 0.14) | bevel(sharp, 0.012, segs=1) | move(_cx, 0.86, WALL_D * 0.5 + 0.07) | mat(frame_dark))
+  | cut(box(0.26, 0.23, 0.07) | rot(-24, 0, 0) | move(_cx, 1.24, 0.705) | mat(frame_dark))
+  | add(box(0.24, 0.21, 0.036) | rot(-24, 0, 0) | move(_cx, 1.24, 0.682) | mat(cyan_holo))
+  | add(_key | mat(cyan_holo), at=[(_cx + dx, 1.085, 0.752) for dx in [-0.08, -0.02, 0.04]])
+  | add(_key | mat(amber_beacon) | move(_cx + 0.10, 1.085, 0.752))
+
+_light_bar = box(1.32, 0.18, 0.12) | bevel(sharp, 0.016, segs=1) | move(0, 2.79, WALL_D * 0.5 + 0.06) | mat(frame_dark)
+  | cut(box(1.18, 0.095, 0.06) | move(0, 2.79, WALL_D * 0.5 + 0.11) | mat(frame_dark))
+  | add(box(1.16, 0.082, 0.038) | move(0, 2.79, WALL_D * 0.5 + 0.095) | mat(amber_beacon))
+  | add(box(0.045, 0.12, 0.055) | move(-0.38, 2.79, WALL_D * 0.5 + 0.096) | mat(frame_dark))
+  | add(box(0.045, 0.12, 0.055) | move( 0.38, 2.79, WALL_D * 0.5 + 0.096) | mat(frame_dark))
+
+console_and_lights = merge(_console, _light_bar | mirror(z), wall_beacon(-1.44), wall_beacon(1.44))

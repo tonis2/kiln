@@ -4,5 +4,6 @@ obj/
 *.obj
 *.glb
 *.png
+!docs/images/*.png
 .DS_Store
 plan.md

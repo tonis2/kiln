@@ -59,12 +59,15 @@ macro void p6_eval_example(Evaluator* ev, String script_path)
 
 fn void test_all_examples_evaluate_clean_and_manifold()
 {
-	String[5] examples = {
+	String[8] examples = {
 		"examples/crate.kiln",
 		"examples/sword.kiln",
 		"examples/pillar.kiln",
 		"examples/flange.kiln",
 		"examples/golem.kiln",
+		"examples/torii.kiln",
+		"examples/airlock.kiln",
+		"examples/temple.kiln",
 	};
 
 	foreach (script_path : examples)

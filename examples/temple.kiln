@@ -1,0 +1,189 @@
+# Classical Ruined Greek/Roman Temple Portico — kiln Architectural Showcase
+# Native Y-up, meters. Fluted Doric colonnade, triglyph frieze, recessed tympanum,
+# three-tier stepped ruin collapse, bronze sun medallion & glowing temple brazier.
+
+import "std/organic.kiln"
+
+# --- Multi-Layer Procedural PBR Materials ---
+
+material aged_marble = pbr(color="#d0c1a7", rough=0.58 + 0.14 * fbm(7, 3), metal=0.0, seed=1)
+  | bump(-0.06 * smoothstep(0.64, 0.90, ridged(4.6, 3)) + 0.035 * fbm(18, 3))
+  | layer(color="#ab9676", rough=0.68, mask=smoothstep(0.38, 0.72, warped(2.8, 0.85)) * 0.48)
+  | layer(color="#ece3d0", rough=0.44, bump=-0.03,
+          mask=smoothstep(0.28, 0.64, edge_wear * (0.60 + 0.50 * fbm(12, 3))))
+  | layer(color="#524738", rough=0.90, bump=0.04 * fbm(16, 2),
+          mask=clamp(cavity * 0.72 + (1.0 - ao) * 0.22, 0, 0.78))
+  | layer(color="#395824", rough=0.92, bump=0.09 * fbm(24, 3),
+          mask=smoothstep(0.50, 0.88, ny)
+            * smoothstep(0.36, 0.72, fbm(6.0, 4) * (0.62 + 0.45 * ridged(10, 3)))
+            * (0.38 + 0.62 * (1.0 - ao * 0.40)))
+
+material carved_limestone = preset("stone_brick", color="#bfaf94", grime=0.54, wear=0.55, scale=1.55, seed=7)
+  | bump(0.05 * fbm(16, 3) - 0.04 * smoothstep(0.65, 0.90, worley(8)))
+  | layer(color="#ddd0b8", rough=0.62, mask=smoothstep(0.30, 0.66, edge_wear * 0.85))
+  | layer(color="#385724", rough=0.92, bump=0.08 * fbm(24, 3),
+          mask=smoothstep(0.48, 0.86, ny) * smoothstep(0.34, 0.72, fbm(4.6, 4)) * (0.45 + 0.55 * ao))
+  | layer(color="#262d1c", rough=0.95,
+          mask=clamp(cavity * 0.76 + smoothstep(0.16, 0.0, by) * 0.50, 0, 0.86))
+
+material mossy_rubble = preset("concrete", color="#8f8370", grime=0.62, wear=0.55, scale=1.5, seed=13)
+  | bump(0.09 * ridged(9, 3) + 0.04 * fbm(20, 3))
+  | layer(color="#c2b49a", rough=0.68, mask=smoothstep(0.32, 0.68, edge_wear * 0.85))
+  | layer(color="#375724", rough=0.92, bump=0.09 * fbm(24, 3),
+          mask=smoothstep(0.36, 0.78, ny) * smoothstep(0.30, 0.70, fbm(6.0, 4)))
+  | layer(color="#24291b", rough=0.95,
+          mask=clamp(cavity * 0.76 + smoothstep(0.24, 0.0, by) * 0.55, 0, 0.88))
+
+material weathered_bronze = preset("weathered_copper", color="#9a723a", rust=0.62, wear=0.76, scale=1.8, seed=19)
+  | layer(color="#428270", rough=0.78, metal=0.12, bump=0.04 * fbm(22, 3),
+          mask=clamp(cavity * 0.72 + smoothstep(0.45, 0.82, fbm(7, 3)) * 0.30, 0, 0.78))
+  | layer(color="#ba8e4a", rough=0.32, metal=0.82,
+          mask=smoothstep(0.20, 0.75, ny) * (1.0 - cavity * 0.75) * 0.58)
+  | layer(color="#f0cc7a", rough=0.20, metal=0.94, bump=-0.03,
+          mask=smoothstep(0.24, 0.58, edge_wear * (0.65 + 0.50 * ridged(14, 3))))
+
+material brazier_embers = pbr(color="#1a0904", rough=0.94, metal=0.0, seed=5)
+  | bump(0.11 * ridged(14, 3) + 0.06 * worley(18))
+  | emissive(color="#ff4808", strength=3.8,
+             mask=clamp(smoothstep(0.32, 0.74, ridged(8, 3)) * 0.92 + smoothstep(0.42, 0.82, fbm(6, 3)) * 0.35, 0.10, 0.96))
+  | layer(color="#3b1204", rough=0.88, emissive="#ff7a14", emissive_strength=4.4,
+          mask=smoothstep(0.68, 0.90, ridged(11, 3)) * smoothstep(0.45, 0.88, ny))
+
+# --- Parametric Classical Helpers ---
+
+# 10-flute scalloped Doric ring with crisp arris ridges and concave carved troughs.
+def fluted_ring(r, n=10, depth=0.13) = [
+  (
+    cos(rad(i * 360.0 / (n * 3))) * (i % 3 == 0 ? r : r * (1.0 - depth)),
+    sin(rad(i * 360.0 / (n * 3))) * (i % 3 == 0 ? r : r * (1.0 - depth))
+  )
+  for i in range(n * 3)
+]
+
+# Carved Doric triglyph tablet with 3 vertical glyph ribs and 2 deep shadow channels.
+def triglyph(h=0.26) =
+  extrude2d([
+    (-0.100, -0.020), (0.100, -0.020), (0.100, 0.054), (0.054, 0.054),
+    (0.044, 0.016), (0.024, 0.016), (0.018, 0.054), (-0.018, 0.054),
+    (-0.024, 0.016), (-0.044, 0.016), (-0.054, 0.054), (-0.100, 0.054)
+  ], -h * 0.5, h * 0.5, axis=y)
+
+# --- 1. Three-Stepped Stylobate Platform with Grand Front Entry Stairs ---
+
+stylobate = box(4.80, 0.18, 2.84) | bevel(top_rim, 0.022, segs=1) | move(0, 0.09, 0)
+  | add(box(4.36, 0.20, 2.40) | bevel(top_rim, 0.022, segs=1) | move(0, 0.26, 0))
+  | add(box(3.92, 0.22, 1.96) | bevel(top_rim, 0.020, segs=1) | move(0, 0.43, 0))
+  | add(box(1.52, 0.09, 0.36) | bevel(top_rim, 0.012, segs=1) | move(0, 0.045, 1.40))
+  | add(box(1.52, 0.13, 0.30) | bevel(top_rim, 0.012, segs=1) | move(0, 0.205, 1.18))
+  | add(box(1.52, 0.13, 0.28) | bevel(top_rim, 0.012, segs=1) | move(0, 0.385, 0.96))
+  | add(box(0.18, 0.42, 0.64) | bevel(top_rim, 0.024, segs=1), at=[(-0.85, 0.21, 1.26), (0.85, 0.21, 1.26)])
+  | ground()
+  | mat(carved_limestone)
+
+# --- 2. Fluted Classical Colonnade (5 Intact + 1 Fractured Corner Column) ---
+
+_col_attic = lathe([
+  (0.0, 0.110), (0.272, 0.110), (0.282, 0.155), (0.232, 0.205),
+  (0.244, 0.240), (0.218, 0.268), (0.0, 0.268)
+], segs=12) | smooth(angle=55) | mat(aged_marble)
+
+_col_shaft = extrude2d(fluted_ring(0.212), 0.25, 2.26, axis=y)
+  | taper(y, factor=0.83) | smooth(angle=40) | mat(aged_marble)
+
+_col_echinus = lathe([
+  (0.0, 2.220), (0.178, 2.220), (0.198, 2.252),
+  (0.248, 2.350), (0.294, 2.420), (0.295, 2.450), (0.0, 2.450)
+], segs=12) | smooth(angle=55) | mat(aged_marble)
+
+_col_full = box(0.60, 0.13, 0.60) | bevel(top_rim, 0.018, segs=1) | move(0, 0.065, 0) | mat(carved_limestone)
+  | add(_col_attic) | add(_col_shaft) | add(_col_echinus)
+  | add(box(0.62, 0.13, 0.62) | bevel(all, 0.016, segs=1) | move(0, 2.495, 0) | mat(aged_marble))
+
+# Front-right column snaps at ~54% height with a two-plane faceted stone fracture.
+_col_broken = _col_full
+  | bisect(normal=(0.40, 1.0, 0.26), offset=1.28, clear_inner=false, cap=true)
+  | bisect(normal=(-0.48, 1.0, 0.36), offset=1.34, clear_inner=false, cap=true)
+
+columns = (
+  [_col_full | move(x, 0, 0.58) for x in [-1.60, -0.64, 0.64]]
+  + [_col_full | move(x, 0, -0.58) for x in [-1.60, 1.60]]
+  + [_col_broken | move(1.60, 0, 0.58)]
+) | merge() | on(stylobate)
+
+# --- 3. Three-Tier Stepped Ruin Entablature, Recessed Pediment & Sun Medallion ---
+
+_sun_ray = box(0.032, 0.115, 0.028) | taper(y, factor=0.20) | move(0, 0.202, 0.018) | radial(12, axis=z)
+
+_sun_medallion = lathe([
+  (0.0, -0.020), (0.175, -0.020), (0.175, 0.018), (0.144, 0.034),
+  (0.118, 0.022), (0.098, 0.050), (0.052, 0.068), (0.0, 0.074)
+], segs=16) | rot(90, 0, 0) | smooth(angle=48) | add(_sun_ray) | move(0, 1.00, 0.90) | mat(weathered_bronze)
+
+_pediment = extrude2d([(-2.06, 0.69), (-2.06, 0.76), (0.0, 1.48), (2.06, 0.76), (2.06, 0.69)], -1.03, 1.03, axis=z)
+  | cut(extrude2d([(-1.54, 0.77), (1.54, 0.77), (0.0, 1.29)], 0.89, 1.18, axis=z))
+  | add(extrude2d([(-2.18, 0.74), (-2.18, 0.81), (0.0, 1.55), (2.18, 0.81), (2.18, 0.74), (0.0, 1.46)], -1.10, 1.10, axis=z))
+  | add(box(0.15, 0.09, 2.20) | bevel(top_rim, 0.025, segs=1) | move(0, 1.55, 0))
+  | add(box(0.24, 0.14, 0.24) | bevel(top_rim, 0.025, segs=1) | move(0, 1.58, 0.96))
+  | add(lathe([(0.0, 0.0), (0.075, 0.0), (0.095, 0.08), (0.055, 0.16), (0.0, 0.22)], segs=10) | move(0, 1.63, 0.96))
+  | mat(aged_marble)
+  | add(_sun_medallion)
+  | bisect(normal=(0.86, 0.32, 0.39), offset=1.22, clear_inner=false, cap=true)
+
+_frieze_cornice = box(3.78, 0.32, 1.76) | move(0, 0.40, 0)
+  | add(triglyph(0.26), at=[(x, 0.41, 0.88) for x in [-1.60, -1.12, -0.64, 0.0, 0.64, 1.12, 1.60]])
+  | add(triglyph(0.26) | rot(0, -90, 0), at=[(-1.89, 0.41, z) for z in [-0.58, 0.0, 0.58]])
+  | add(triglyph(0.26) | rot(0, 90, 0), at=[(1.89, 0.41, z) for z in [-0.58, 0.0, 0.58]])
+  | add(box(0.10, 0.055, 0.08), at=[(-1.68 + i * 0.28, 0.575, 0.91) for i in range(13)])
+  | add(box(0.08, 0.055, 0.10), at=[(-1.92, 0.575, -0.70 + i * 0.28) for i in range(6)])
+  | add(box(0.08, 0.055, 0.10), at=[(1.92, 0.575, -0.70 + i * 0.28) for i in range(6)])
+  | add(box(4.20, 0.12, 2.14) | bevel(all, 0.018, segs=1) | move(0, 0.66, 0))
+  | mat(aged_marble)
+  | bisect(normal=(0.76, 0.18, 0.62), offset=1.32, clear_inner=false, cap=true)
+  | bisect(normal=(0.62, 0.52, 0.59), offset=1.44, clear_inner=false, cap=true)
+
+entablature = box(3.82, 0.24, 1.80) | bevel(vertical, 0.015, segs=1) | move(0, 0.12, 0)
+  | cut(box(2.40, 0.16, 0.44) | move(0, 0.04, 0))
+  | add(box(3.94, 0.06, 1.92) | bevel(all, 0.010, segs=1) | move(0, 0.25, 0))
+  | mat(aged_marble)
+  | bisect(normal=(0.74, 0.10, 0.66), offset=1.38, clear_inner=false, cap=true)
+  | add(_frieze_cornice)
+  | add(_pediment)
+  | on(columns)
+
+# --- 4. Glowing Bronze Altar Brazier, Fallen Column Drum & Mossy SDF Rubble ---
+
+_leg_path = bezier([(0.20, 0.15, 0.0), (0.28, 0.45, 0.0), (0.26, 0.78, 0.0)], segs=6)
+_tripod_legs = sweep([(-0.022, -0.016), (0.022, -0.016), (0.018, 0.016), (-0.018, 0.016)], _leg_path)
+  | radial(3, axis=y) | mat(weathered_bronze)
+
+_brazier_basin = lathe([
+  (0.0, 0.150), (0.195, 0.150), (0.180, 0.200), (0.080, 0.275), (0.068, 0.400),
+  (0.112, 0.460), (0.068, 0.535), (0.148, 0.630), (0.250, 0.710), (0.365, 0.820),
+  (0.408, 0.885), (0.388, 0.935), (0.338, 0.935), (0.270, 0.825), (0.0, 0.805)
+], segs=14) | smooth(angle=55) | mat(weathered_bronze)
+
+_embers = icosphere(0.300, subdiv=2) | scale(1.0, 0.38, 1.0)
+  | displace(amp=0.026, scale=6.0, octaves=3, seed=9) | move(0, 0.892, 0) | mat(brazier_embers)
+
+_brazier = cyl(0.31, 0.09, segs=8) | rot(0, 22.5, 0) | bevel(top_rim, 0.014, segs=1) | move(0, 0.045, 0) | mat(carved_limestone)
+  | add(cyl(0.25, 0.09, segs=8) | rot(0, 22.5, 0) | bevel(top_rim, 0.012, segs=1) | move(0, 0.115, 0) | mat(aged_marble))
+  | add(_brazier_basin) | add(_tripod_legs) | add(_embers) | move(0, 0, 0.25) | on(stylobate)
+
+_fallen_drum = extrude2d(fluted_ring(0.195), -0.46, 0.46, axis=y) | smooth(angle=40)
+  | bisect(normal=(0.45, 1.0, 0.15), offset=0.34, clear_inner=false, cap=true)
+  | rot(0, 0, 90) | rot(0, -34, 0) | move(0, 0.172, 0)
+  | bisect(normal=(0, 1, 0), offset=0.0, clear_inner=true, cap=true)
+  | ground() | move(2.96, 0, 0.86) | mat(aged_marble)
+
+_fallen_cornice = box(0.62, 0.34, 0.44) | bevel(all, 0.018, segs=1)
+  | add(box(0.68, 0.09, 0.50) | bevel(all, 0.012, segs=1) | move(0, 0.18, 0))
+  | add(triglyph(0.24) | move(0, -0.02, 0.22))
+  | bisect(normal=(0.65, 0.45, 0.30), offset=0.18, clear_inner=false, cap=true)
+  | rot(0, -24, 0) | ground() | move(2.86, 0, -0.34) | mat(aged_marble)
+
+ruins_and_brazier = [
+  _brazier, _fallen_drum, _fallen_cornice,
+  rock_crag(w=0.72, h=0.46, d=0.58, seed=11, res=24, target_tris=180) | rot(0, 35, 0) | move(2.86, 0, 1.56) | mat(mossy_rubble),
+  rock_boulder(r=0.25, seed=37, amp=0.070, freq=3.4, res=22, target_tris=150) | scale(1.22, 0.78, 0.92) | move(3.24, 0, 0.20) | mat(mossy_rubble),
+  rock_crag(w=0.66, h=0.42, d=0.52, seed=23, res=24, target_tris=170) | rot(0, -55, 0) | move(-2.86, 0, 1.14) | mat(mossy_rubble)
+] | merge()

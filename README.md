@@ -4,6 +4,47 @@ Pure-CPU, headless 3D game-asset modeler, procedural PBR texture baker, and MCP 
 
 `kiln` compiles concise `.kiln` scripts into watertight, game-ready binary glTF 2.0 (`.glb`) assets in native right-handed **Y-up** (`1.0 = 1m`) with optional `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` colliders ready for `three.c3`, `rigsmith`, and Blender — with zero GPU and zero Python/Blender runtime dependencies.
 
+## Showcase Gallery
+
+Every model below is built, auto-UV unwrapped, procedural PBR baked at **1024×1024** (Albedo + packed ORM + MikkTSpace Normal + Emissive), fitted with physics colliders, and rendered **100% on CPU** by `kiln` with **0 lint issues**:
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/torii.png" alt="Japanese Torii Gate & Stone Lantern" width="380" /><br/>
+      <b><a href="examples/torii.kiln">Japanese Torii Gate &amp; Tōrō Lantern</a></b><br/>
+      <code>197 lines · 5,160 tris · 4 parts · 97 colliders · 3.17 s (512px)</code><br/>
+      <sub>Lofted <i>sori</i> roof, CSG 6-window lantern, vermilion lacquer &amp; Zen granite courtyard</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/airlock.png" alt="Sci-Fi Heavy Airlock Bay" width="380" /><br/>
+      <b><a href="examples/airlock.kiln">Sci-Fi Heavy Airlock Bay</a></b><br/>
+      <code>187 lines · 6,188 tris · 4 parts · 112 colliders · 2.79 s (512px)</code><br/>
+      <sub>Exact CSG portal, interlocking chevron doors, hex grate, hazard stripes &amp; console</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/temple.png" alt="Classical Ruined Temple Portico" width="380" /><br/>
+      <b><a href="examples/temple.kiln">Ruined Temple Portico</a></b><br/>
+      <code>189 lines · 6,936 tris · 4 parts · 128 colliders · 3.69 s (512px)</code><br/>
+      <sub>Fluted Doric columns, <code>bisect</code> stepped ruin collapse, SDF rubble &amp; glowing brazier</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/golem.png" alt="Ancient Mossy Rune Golem" width="380" /><br/>
+      <b><a href="examples/golem.kiln">Ancient Mossy Rune Golem</a></b><br/>
+      <code>164 lines · 4,618 tris · 4 parts · 97 colliders · 2.45 s (512px)</code><br/>
+      <sub>Analytic SDF sculpt, bilateral <code>mirror(x)</code>, QEM <code>decimate</code> &amp; HDR rune glow</sub>
+    </td>
+  </tr>
+</table>
+
+Reproduce any showcase in one command (1024px `.glb` + `KHR_physics_rigid_bodies` colliders + preview PNG):
+
+```bash
+kiln bake examples/airlock.kiln --res 1024 --collider auto --out airlock.glb --preview airlock.png --view iso --width 1024 --height 1024
+```
+
 ## Features
 
 - **Pipe-based `.kiln` DSL**: Clean, transactional scripting with variables, `material` definitions, parametric `def` macros, list comprehensions, `import` modules, named checkpoints, and atomic rollback on error.
@@ -97,13 +138,16 @@ crystal = crystal_cluster(scale_s=0.45) | on(monolith) | mat(rune)
 
 ### Showcase Examples (`examples/`)
 
-| File | Description | Highlights |
-|---|---|---|
-| [`examples/crate.kiln`](examples/crate.kiln) | Sci-fi supply crate | Bevels, insets, `on()` stacking, Tex-Pipe panel lines, edge-wear chipping, emissive LED |
-| [`examples/sword.kiln`](examples/sword.kiln) | Medieval broadsword | `loft`, `bezier` + `sweep`, `lathe`, `bulge` deformer, brushed steel & ruby emissive |
-| [`examples/pillar.kiln`](examples/pillar.kiln) | Mossy brick pillar | Procedural `bricks`, directional `+Y` moss masks, concrete & weathered copper presets |
-| [`examples/flange.kiln`](examples/flange.kiln) | Mechanical mounting hub | Exact manifold CSG `add` + batched `cut(..., at=[...])`, per-face materials, `hex` micro-pattern |
-| [`examples/golem.kiln`](examples/golem.kiln) | Ancient mossy rune golem | Analytic SDF sculpting, bilateral `mirror(x)`, QEM `decimate`, `import "std/organic.kiln"`, multi-layer PBR |
+| File | Lines | Tris | Description | Highlights |
+|---|---:|---:|---|---|
+| [`examples/torii.kiln`](examples/torii.kiln) | 197 | 5,160 | Japanese Torii gate & Tōrō lantern | Lofted *sori* lintel, inward-leaning pillars, CSG 6-window glowing lantern, Zen gravel & SDF boulders |
+| [`examples/airlock.kiln`](examples/airlock.kiln) | 187 | 6,188 | Sci-fi heavy airlock bay | Exact CSG octagonal doorway, interlocking chevron blast doors, hex grate, hazard stripes, console |
+| [`examples/temple.kiln`](examples/temple.kiln) | 189 | 6,936 | Classical ruined temple portico | 10-flute Doric columns, triglyph frieze, `bisect` stepped ruin collapse, SDF rubble, bronze brazier |
+| [`examples/golem.kiln`](examples/golem.kiln) | 164 | 4,618 | Ancient mossy rune golem | Analytic SDF sculpting, bilateral `mirror(x)`, QEM `decimate`, `import "std/organic.kiln"`, HDR glow |
+| [`examples/crate.kiln`](examples/crate.kiln) | 80 | 2,972 | Sci-fi supply crate | Bevels, insets, `on()` stacking, Tex-Pipe panel lines, edge-wear chipping, emissive LED |
+| [`examples/flange.kiln`](examples/flange.kiln) | 34 | 1,012 | Mechanical mounting hub | Exact manifold CSG `add` + batched `cut(..., at=[...])`, per-face materials, `hex` micro-pattern |
+| [`examples/sword.kiln`](examples/sword.kiln) | 59 | 3,276 | Medieval broadsword | `loft`, `bezier` + `sweep`, `lathe`, `bulge` deformer, brushed steel & ruby emissive |
+| [`examples/pillar.kiln`](examples/pillar.kiln) | 38 | 404 | Mossy brick pillar | Procedural `bricks`, directional `+Y` moss masks, concrete & weathered copper presets |
 
 ### Standard Library (`std/`) — 22 Parametric Macros
 
@@ -147,11 +191,17 @@ Measured on AMD Ryzen 7 7800X3D with `c3c 0.8.6` release build (`--safe=no -O3 -
 | Unbaked build: `sword.kiln` | **4 ms** | 5.1 MB | 7 parts, 3,276 tris |
 | Unbaked build: `crate.kiln` | **6 ms** | 4.9 MB | 9 parts, 2,972 tris |
 | Unbaked build: `flange.kiln` | **17 ms** | 7.2 MB | 4 exact manifold CSG booleans |
+| Unbaked build: `airlock.kiln` | **99 ms** | — | 4 parts, 6,188 tris (CSG portal + hardware) |
+| Unbaked build: `temple.kiln` | **161 ms** | — | 4 parts, 6,936 tris (fluted columns + `bisect` + SDF rubble) |
+| Unbaked build: `torii.kiln` | **198 ms** | — | 4 parts, 5,160 tris (lofted *sori* + CSG lantern + SDF boulders) |
 | Unbaked build: `golem.kiln` | **544 ms** | 19.3 MB | SDF `res=60` + QEM decimation to 3,500 tris |
-| 512px PBR bake + `.glb` + 4-view GGX preview: `flange.kiln` | **805 ms** | 34.9 MB | Single merged hub, 2 materials |
-| 512px PBR bake + `.glb` + 4-view GGX preview: `crate.kiln --merge` | **861 ms** | — | Shared 512px atlas across all 9 parts |
-| 512px PBR bake + `.glb` + 4-view GGX preview: `pillar.kiln` | **1.48 s** | 86.0 MB | 4 separate parts |
-| 512px PBR bake + `.glb` + 4-view GGX preview: `golem.kiln` | **2.40 s** | 102.5 MB | 4 separate 512px texture sets |
+| 512px PBR bake + `.glb` + preview: `flange.kiln` | **805 ms** | 34.9 MB | Single merged hub, 2 materials |
+| 512px PBR bake + `.glb` + preview: `crate.kiln --merge` | **861 ms** | — | Shared 512px atlas across all 9 parts |
+| 512px PBR bake + `.glb` + preview: `pillar.kiln` | **1.48 s** | 86.0 MB | 4 separate parts |
+| 512px PBR bake + `.glb` + auto colliders + 768px preview: `golem.kiln` | **2.45 s** | 102.5 MB | 4 parts, 97 colliders |
+| 512px PBR bake + `.glb` + auto colliders + 768px preview: `airlock.kiln` | **2.79 s** | — | 4 parts, 112 colliders |
+| 512px PBR bake + `.glb` + auto colliders + 768px preview: `torii.kiln` | **3.17 s** | — | 4 parts, 97 colliders |
+| 512px PBR bake + `.glb` + auto colliders + 768px preview: `temple.kiln` | **3.69 s** | — | 4 parts, 128 colliders |
 | Progressive MCP `spec` budget | — | — | 12 topics, `118–335` words each (**19.9 KB** total) |
 
 **Engine compatibility verified**: Exported `crate.glb` (`box`), `flange.glb` (`coacd`), and `golem.glb` (`auto`) were loaded directly in `three.c3` with `instantiate({ physics: true })` — yielding `14/14` draw calls, `130/130` colliders, `130` `collisionOnly` proxies, accurate physics raycasts, and Vulkan PBR rendering.

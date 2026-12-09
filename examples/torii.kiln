@@ -1,0 +1,197 @@
+# Japanese Myojin Torii Shrine Gate & Mossy Stone Lantern (Toro)
+# Native Y-up, meters. Parametric showcase: lofted sori eaves, CSG lantern firebox,
+# SDF mossy garden boulders, and multi-layer procedural PBR materials.
+
+import "std/organic.kiln"
+
+# --- Top-Level Parametric Dimensions ---
+gate_span   = 2.60    # center-to-center pillar spacing at plinth base
+gate_h      = 3.05    # pillar height from plinth deck to underside of shimaki
+pillar_lean = 2.6     # inward korobi lean angle of pillars (degrees)
+gate_z      = -0.32   # gate Z offset on terrace (generous front shrine approach)
+dais_w      = 5.10    # granite shrine terrace width (X)
+dais_d      = 3.10    # granite shrine terrace depth (Z)
+dais_h      = 0.18    # granite shrine terrace height (Y)
+lantern_x   = 1.86    # stone Toro lantern on front-right terrace (clear in all views)
+lantern_z   = 0.98
+
+# --- Procedural PBR Materials (High-Contrast Sacred Shrine Palette) ---
+material vermilion_lacquer = pbr(color="#ba2616", rough=0.30, metal=0.04, seed=3)
+  | bump(0.015 * brushed(18, 2.0, 18) + 0.008 * fbm(14, 3))
+  | layer(color="#8e1a0e", rough=0.38, metal=0.02, mask=smoothstep(0.30, 0.78, brushed(14, 1.6, 14) * 0.7 + fbm(8, 3) * 0.3) * 0.50)
+  | layer(color="#dc824c", rough=0.52, metal=0.0, bump=-0.02, mask=smoothstep(0.36, 0.72, edge_wear * (0.65 + 0.50 * fbm(12, 3))))
+  | coat(color="#280805", rough=0.86, mask=clamp(cavity * 0.75 + (1.0 - ao) * 0.30, 0, 0.84))
+
+material dark_lacquer = pbr(color="#181b20", rough=0.32, metal=0.28, seed=7)
+  | bump(0.012 * fbm(10, 2) + 0.006 * brushed(16, 4, 16))
+  | layer(color="#252a32", rough=0.28, metal=0.36, mask=smoothstep(0.42, 0.82, ny) * 0.40)
+  | layer(color="#4a5360", rough=0.24, metal=0.62, bump=-0.01, mask=smoothstep(0.48, 0.82, edge_wear))
+  | coat(color="#0b0d10", rough=0.86, mask=clamp(cavity * 0.70, 0, 0.76))
+
+material gilded_bronze = pbr(color="#b28634", rough=0.28, metal=0.90, seed=19)
+  | bump(0.010 * fbm(18, 2))
+  | layer(color="#f2cd72", rough=0.18, metal=0.96, mask=smoothstep(0.20, 0.62, edge_wear * 0.85 + ny * 0.30))
+  | coat(color="#3d2c14", rough=0.72, metal=0.45, mask=clamp(cavity * 0.72, 0, 0.78))
+
+material shrine_gravel = pbr(color="#b8b3a8", rough=0.88, metal=0.0, seed=5)
+  | bump(0.022 * sin(z * 42.0) * smoothstep(0.75, 0.96, ny) + 0.026 * fbm(46, 3) + 0.014 * worley(52))
+  | layer(color="#9c968a", rough=0.92, metal=0.0, mask=smoothstep(0.32, 0.76, fbm(18, 3)) * 0.45)
+  | layer(color="#6c6960", rough=0.86, metal=0.0, bump=0.02 * fbm(24, 2), mask=smoothstep(0.45, 0.15, ny))
+  | layer(color="#d0cbc0", rough=0.76, metal=0.0, mask=smoothstep(0.38, 0.74, edge_wear))
+  | coat(color="#3d5232", rough=0.94, mask=smoothstep(0.65, 0.95, ny) * smoothstep(0.28, 0.72, 1.0 - ao) * smoothstep(0.36, 0.72, fbm(8, 3)) * 0.65)
+  | coat(color="#252420", rough=0.95, mask=clamp(cavity * 0.68 + (1.0 - ao) * 0.28, 0, 0.78))
+
+material shrine_flagstone = pbr(color="#5d6166", rough=0.74, metal=0.02, seed=13)
+  | bump(0.032 * ridged(12, 3) + 0.020 * fbm(32, 3))
+  | layer(color="#4a4e53", rough=0.82, metal=0.0, mask=smoothstep(0.34, 0.72, warped(4.5, 0.6)) * 0.50)
+  | layer(color="#8d9196", rough=0.58, metal=0.0, bump=-0.02, mask=smoothstep(0.30, 0.66, edge_wear * (0.65 + 0.45 * fbm(14, 2))))
+  | coat(color="#202422", rough=0.94, mask=clamp(cavity * 0.75 + (1.0 - ao) * 0.25, 0, 0.82))
+
+material lantern_granite = pbr(color="#a9a499", rough=0.82, metal=0.0, seed=17)
+  | bump(0.034 * ridged(16, 3) + 0.024 * fbm(38, 3))
+  | layer(color="#888378", rough=0.86, metal=0.0, mask=smoothstep(0.35, 0.75, fbm(24, 3)) * 0.42)
+  | layer(color="#cdc8be", rough=0.66, metal=0.0, bump=-0.02, mask=smoothstep(0.32, 0.68, edge_wear * (0.65 + 0.45 * fbm(14, 2))))
+  | layer(color="#3f5d2c", rough=0.93, metal=0.0, bump=0.05 * fbm(28, 3), mask=smoothstep(0.55, 0.90, ny) * smoothstep(0.58, 0.84, by) * smoothstep(0.38, 0.76, fbm(6.5, 3)) * 0.85)
+  | coat(color="#262822", rough=0.94, mask=clamp(cavity * 0.72 + smoothstep(0.10, 0.0, by) * 0.30, 0, 0.82))
+
+material garden_moss_rock = pbr(color="#686a64", rough=0.84, metal=0.0, seed=23)
+  | bump(0.055 * ridged(12, 3) + 0.028 * fbm(28, 3))
+  | layer(color="#91948c", rough=0.72, metal=0.0, mask=smoothstep(0.34, 0.70, edge_wear))
+  | layer(color="#395b27", rough=0.93, metal=0.0, bump=0.06 * fbm(24, 3), mask=smoothstep(0.45, 0.82, ny) * smoothstep(0.32, 0.70, fbm(5.5, 3)))
+  | coat(color="#1f251b", rough=0.95, mask=clamp(cavity * 0.74 + smoothstep(0.18, 0.0, by) * 0.45, 0, 0.86))
+
+material washi_glow = pbr(color="#ffc266", rough=0.48, metal=0.0, seed=2)
+  | bump(0.014 * fbm(24, 3))
+  | emissive(color="#ff9422", strength=4.8, mask=0.72 + 0.28 * sin(by * 3.14159))
+
+# --- Parametric Curve & Ring Helpers ---
+def sori(t, lift) = lift * pow(abs(t), 2.35)
+
+def ring_circle(cx, cy, cz, r, segs=18) = [
+  (cx + cos(rad(i * 360.0 / segs)) * r, cy, cz - sin(rad(i * 360.0 / segs)) * r)
+  for i in range(segs)
+]
+
+def hex_roof_ring(y_c, y_m, r_c, r_m) = [
+  (cos(rad(i * 30.0)) * ((i % 2 == 0) ? r_c : r_m), (i % 2 == 0) ? y_c : y_m, -sin(rad(i * 30.0)) * ((i % 2 == 0) ? r_c : r_m))
+  for i in range(12)
+]
+
+# --- 1. Shrine Terrace, Flagstone Approach, Kamebara Plinths & Mossy SDF Boulders ---
+_x_bot        = gate_span * 0.5
+_plinth_top_y = dais_h + 0.28
+
+_plinth_one = cyl(0.37, 0.12, segs=8) | rot(0, 22.5, 0) | bevel(top_rim, 0.022, segs=1) | move(_x_bot, dais_h + 0.04, gate_z)
+  | add(cone(0.32, 0.255, 0.20, segs=8) | rot(0, 22.5, 0) | bevel(top_rim, 0.018, segs=1) | move(_x_bot, dais_h + 0.18, gate_z))
+  | mat(shrine_flagstone)
+
+_flagstones = [
+  box(1.18, 0.06, 0.58) | bevel(top_rim, 0.018, segs=1) | move(0, dais_h + 0.002, z_pos) | mat(shrine_flagstone)
+  for z_pos in [-1.02, -0.34, 0.34, 1.02]
+] | merge()
+
+_garden_boulders = [
+  rock_boulder(r=0.38, seed=11, amp=0.095, freq=2.7, res=26, target_tris=280)
+    | scale(1.22, 0.80, 0.90) | rot(0, 18, 0) | move(-1.82, dais_h, 0.86),
+  rock_boulder(r=0.32, seed=41, amp=0.082, freq=2.9, res=24, target_tris=220)
+    | scale(1.18, 0.78, 0.88) | rot(0, -56, 0) | move(1.98, dais_h, -0.96)
+] | merge() | mat(garden_moss_rock)
+
+shrine_base = box(dais_w, dais_h, dais_d)
+  | bevel(vertical, 0.06, segs=2) | bevel(top_rim, 0.028, segs=2)
+  | move(0, dais_h * 0.5, 0) | mat(shrine_gravel)
+  | add(box(1.72, dais_h * 0.58, 0.46) | bevel(vertical, 0.03, segs=1) | bevel(top_rim, 0.02, segs=1) | move(0, dais_h * 0.29, dais_d * 0.5 + 0.16) | mat(shrine_flagstone))
+  | add(_flagstones)
+  | add(_plinth_one | mirror(x))
+  | merge(_garden_boulders)
+  | ground()
+
+# --- 2. Myojin Torii Gate (Seated Flush on Carved Stone Plinths) ---
+_lintel_y  = _plinth_top_y + gate_h
+_x_top     = _x_bot - gate_h * sin(rad(pillar_lean))
+_shim_hw   = gate_span * 0.78
+_kasa_hw   = gate_span * 0.86
+_y_pil_top = _lintel_y + sori(_x_top / _shim_hw, 0.35)
+_y_nuki    = _plinth_top_y + gate_h * 0.765
+_x_nuki    = _x_bot + (_x_top - _x_bot) * 0.765
+_y_plaque  = (_y_nuki + 0.105 + _lintel_y) * 0.5
+
+def shimaki_ring(t) = [
+  (t * _shim_hw + t * 0.03, _lintel_y + sori(t, 0.35),                                gate_z - 0.125 * (1.0 + 0.10 * t * t)),
+  (t * _shim_hw + t * 0.03, _lintel_y + sori(t, 0.35),                                gate_z + 0.125 * (1.0 + 0.10 * t * t)),
+  (t * _shim_hw + t * 0.10, _lintel_y + sori(t, 0.35) + 0.165 * (1.0 + 0.18 * t * t), gate_z + 0.162 * (1.0 + 0.12 * t * t)),
+  (t * _shim_hw + t * 0.10, _lintel_y + sori(t, 0.35) + 0.165 * (1.0 + 0.18 * t * t), gate_z - 0.162 * (1.0 + 0.12 * t * t))
+]
+
+def kasagi_ring(t) = [
+  (t * _kasa_hw + t * 0.06, _lintel_y + 0.135 + sori(t, 0.38),                        gate_z - 0.178 * (1.0 + 0.10 * t * t)),
+  (t * _kasa_hw + t * 0.06, _lintel_y + 0.135 + sori(t, 0.38),                        gate_z + 0.178 * (1.0 + 0.10 * t * t)),
+  (t * _kasa_hw + t * 0.16, _lintel_y + 0.285 + sori(t, 0.44) + 0.03 * t * t,         gate_z + 0.248 * (1.0 + 0.12 * t * t)),
+  (t * _kasa_hw + t * 0.20, _lintel_y + 0.375 + sori(t, 0.46) + 0.04 * t * t,         gate_z + 0.024),
+  (t * _kasa_hw + t * 0.20, _lintel_y + 0.375 + sori(t, 0.46) + 0.04 * t * t,         gate_z - 0.024),
+  (t * _kasa_hw + t * 0.16, _lintel_y + 0.285 + sori(t, 0.44) + 0.03 * t * t,         gate_z - 0.248 * (1.0 + 0.12 * t * t))
+]
+
+_pillar_one = cone(0.228, 0.200, 0.44, segs=18) | move(_x_bot, _plinth_top_y + 0.22, gate_z) | mat(dark_lacquer)
+  | add(cyl(0.214, 0.046, segs=18) | bevel(all, 0.010, segs=1) | move(_x_bot, _plinth_top_y + 0.435, gate_z) | mat(dark_lacquer))
+  | add(cyl(0.214, 0.028, segs=18) | move(_x_bot, _plinth_top_y + 0.355, gate_z) | mat(gilded_bronze))
+  | add(loft([
+      ring_circle(_x_bot, _plinth_top_y + 0.12, gate_z, 0.190, 18),
+      ring_circle((_x_bot + _x_top) * 0.5, _plinth_top_y + gate_h * 0.5, gate_z, 0.177, 18),
+      ring_circle(_x_top, _y_pil_top + 0.08, gate_z, 0.158, 18)
+    ]) | smooth(35) | mat(vermilion_lacquer))
+  | add(cyl(0.198, 0.125, segs=18) | bevel(all, 0.015, segs=1) | move(_x_top, _y_pil_top - 0.035, gate_z) | mat(dark_lacquer))
+  | add(cyl(0.188, 0.026, segs=18) | move(_x_top, _y_pil_top - 0.105, gate_z) | mat(gilded_bronze))
+  | add(box(0.46, 0.285, 0.158) | bevel(all, 0.014, segs=1) | move(_x_nuki, _y_nuki, gate_z) | mat(dark_lacquer))
+
+_hengaku = box(0.44, 0.55, 0.084) | bevel(all, 0.014, segs=1) | inset(front, 0.058, depth=-0.024) | mat(dark_lacquer)
+  | add(box(0.386, 0.496, 0.026) | cut(box(0.326, 0.436, 0.08)) | move(0, 0, 0.038) | mat(gilded_bronze))
+  | add(
+      box(0.034, 0.34, 0.026) | bevel(all, 0.004, segs=1)
+        | add(box(0.18, 0.030, 0.022) | bevel(all, 0.004, segs=1) | move(0, 0.115, 0))
+        | add(box(0.14, 0.028, 0.022) | bevel(all, 0.004, segs=1) | move(0, 0.015, 0))
+        | add(box(0.17, 0.028, 0.022) | bevel(all, 0.004, segs=1) | move(0, -0.095, 0))
+        | move(0, 0.0, 0.022) | mat(gilded_bronze)
+    )
+  | move(0, _y_plaque, gate_z + 0.062)
+
+torii_gate = _pillar_one | mirror(x)
+  | add(box(gate_span * 1.38, 0.205, 0.125) | bevel(all, 0.014, segs=1) | move(0, _y_nuki, gate_z) | mat(vermilion_lacquer))
+  | add(box(0.17, 0.68, 0.115) | bevel(vertical, 0.012, segs=1) | move(0, _y_plaque, gate_z) | mat(vermilion_lacquer))
+  | add(_hengaku)
+  | add(loft([shimaki_ring(i / 8.0 - 1.0) for i in range(17)]) | smooth(28) | mat(vermilion_lacquer))
+  | add(loft([kasagi_ring(i / 8.0 - 1.0) for i in range(17)]) | smooth(28) | mat(dark_lacquer))
+
+# --- 3. Classic Carved Stone Toro Lantern (Front-Right Terrace) ---
+_firebox = cyl(0.215, 0.31, segs=6) | move(0, 1.095, 0)
+  | cut(cyl(0.148, 0.22, segs=12) | move(0, 1.095, 0))
+  | cut(box(0.132, 0.22, 0.56) | move(0, 1.095, 0))
+  | cut(box(0.132, 0.22, 0.56) | rot(0, 60, 0) | move(0, 1.095, 0))
+  | cut(box(0.132, 0.22, 0.56) | rot(0, 120, 0) | move(0, 1.095, 0))
+
+_kasa_roof = loft([
+  hex_roof_ring(1.218, 1.218, 0.202, 0.175),
+  hex_roof_ring(1.262, 1.228, 0.418, 0.336),
+  hex_roof_ring(1.312, 1.266, 0.440, 0.352),
+  hex_roof_ring(1.352, 1.334, 0.285, 0.238),
+  hex_roof_ring(1.415, 1.407, 0.165, 0.142),
+  hex_roof_ring(1.458, 1.458, 0.092, 0.080)
+]) | smooth(25)
+
+_hoju_finial = lathe([
+  (0.000, 1.445), (0.092, 1.445), (0.068, 1.472), (0.096, 1.498),
+  (0.050, 1.515), (0.070, 1.548), (0.044, 1.586), (0.015, 1.615), (0.000, 1.635)
+], segs=12) | smooth(35)
+
+stone_lantern = cyl(0.30, 0.12, segs=6) | bevel(top_rim, 0.022, segs=1) | move(0, 0.06, 0)
+  | add(cone(0.24, 0.175, 0.12, segs=6) | bevel(top_rim, 0.015, segs=1) | move(0, 0.17, 0))
+  | add(cone(0.116, 0.098, 0.56, segs=12) | move(0, 0.49, 0))
+  | add(cyl(0.130, 0.056, segs=12) | bevel(all, 0.014, segs=1) | move(0, 0.49, 0))
+  | add(cone(0.115, 0.255, 0.14, segs=6) | bevel(top_rim, 0.016, segs=1) | move(0, 0.82, 0))
+  | add(cyl(0.270, 0.076, segs=6) | bevel(all, 0.014, segs=1) | move(0, 0.912, 0))
+  | add(_firebox) | add(_kasa_roof) | add(_hoju_finial)
+  | move(lantern_x, dais_h, lantern_z) | mat(lantern_granite)
+
+# --- 4. Glowing Amber Washi Core (Seated Flush on Firebox Floor) ---
+lantern_glow = cyl(0.112, 0.192, segs=6) | bevel(top_rim, 0.012, segs=1)
+  | move(lantern_x, dais_h + 0.985 + 0.096, lantern_z) | mat(washi_glow)
