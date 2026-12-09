@@ -13,6 +13,7 @@ import std::math;
 import std::math::vector;
 import kiln::kmath;
 import kiln::mesh;
+import kiln::glb;
 
 <* Returned when evaluation encounters a runtime type, range, arity, or name error. *>
 excuse EVAL_ERROR;
@@ -43,6 +44,8 @@ enum ValueKind : char
 	LIST,
 	MESH,
 	MATERIAL,
+	FACE_SELECTOR,
+	EDGE_SELECTOR,
 }
 
 alias ValueList = List {Value};
@@ -72,6 +75,10 @@ struct Value
 		PolyMesh mesh;
 		<* Material factors when `kind == MATERIAL` (`mat.name` owned when non-null). *>
 		MaterialDef mat;
+		<* Face selector when `kind == FACE_SELECTOR`. *>
+		FaceSelector face_sel;
+		<* Edge selector when `kind == EDGE_SELECTOR`. *>
+		EdgeSelector edge_sel;
 	}
 }
 
@@ -241,6 +248,10 @@ fn Value val_mat(MaterialDef def, Allocator allocator) @local
 	};
 }
 
+fn Value val_face_sel(FaceSelector sel) @local => { .kind = FACE_SELECTOR, .face_sel = sel };
+
+fn Value val_edge_sel(EdgeSelector sel) @local => { .kind = EDGE_SELECTOR, .edge_sel = sel };
+
 fn Value val_vec3_tuple(Vec3d v, Allocator allocator) @local
 {
 	Value tup = val_seq(TUPLE, allocator, 3);
@@ -262,6 +273,8 @@ fn void Value.free(&self)
 		case NONE:
 		case NUMBER:
 		case BOOL:
+		case FACE_SELECTOR:
+		case EDGE_SELECTOR:
 			break;
 		case STRING:
 			free_owned_str(&self.str, self.allocator);
@@ -310,6 +323,10 @@ fn Value Value.clone(&self, Allocator allocator)
 			return val_mesh(self.mesh.clone(allocator), allocator, self.smooth_set, self.pivot_set);
 		case MATERIAL:
 			return val_mat(self.mat, allocator);
+		case FACE_SELECTOR:
+			return val_face_sel(self.face_sel);
+		case EDGE_SELECTOR:
+			return val_edge_sel(self.edge_sel);
 	}
 }
 
@@ -317,14 +334,54 @@ fn bool value_is_truthy(Value* v) @local
 {
 	switch (v.kind)
 	{
-		case NONE:     return false;
-		case NUMBER:   return v.num != 0.0;
-		case BOOL:     return v.flag;
-		case STRING:   return v.str.len > 0;
+		case NONE:          return false;
+		case NUMBER:        return v.num != 0.0;
+		case BOOL:          return v.flag;
+		case STRING:        return v.str.len > 0;
 		case TUPLE:
-		case LIST:     return v.elems != null && v.elems.len() > 0;
-		case MESH:     return true;
-		case MATERIAL: return true;
+		case LIST:          return v.elems != null && v.elems.len() > 0;
+		case MESH:          return true;
+		case MATERIAL:      return true;
+		case FACE_SELECTOR: return true;
+		case EDGE_SELECTOR: return true;
+	}
+}
+
+fn bool face_selector_equals(FaceSelector a, FaceSelector b) @local
+{
+	if (a.kind != b.kind) return false;
+	switch (a.kind)
+	{
+		case BY_NORMAL: return a.normal == b.normal && a.angle_deg == b.angle_deg;
+		case BY_BOX:    return a.box.valid == b.box.valid && a.box.min == b.box.min && a.box.max == b.box.max;
+		case BY_MAT:    return a.material == b.material;
+		case ALL:
+		case TOP:
+		case BOTTOM:
+		case FRONT:
+		case BACK:
+		case LEFT:
+		case RIGHT:
+		case SIDES:
+			return true;
+	}
+}
+
+fn bool edge_selector_equals(EdgeSelector a, EdgeSelector b) @local
+{
+	if (a.kind != b.kind) return false;
+	switch (a.kind)
+	{
+		case SHARP:
+		case OUTER_RIM:
+			return a.sharp_deg == b.sharp_deg;
+		case ALL:
+		case VERTICAL:
+		case HORIZONTAL:
+		case TOP_RIM:
+		case BOTTOM_RIM:
+		case BOUNDARY:
+			return true;
 	}
 }
 
@@ -375,6 +432,10 @@ fn bool value_equals(Value* a, Value* b) @local
 			return true;
 		case MATERIAL:
 			return a.mat.name == b.mat.name && material_props_equal(a.mat, b.mat);
+		case FACE_SELECTOR:
+			return face_selector_equals(a.face_sel, b.face_sel);
+		case EDGE_SELECTOR:
+			return edge_selector_equals(a.edge_sel, b.edge_sel);
 	}
 }
 
@@ -864,6 +925,9 @@ fn Value? EvalCtx.lookup_ident(&self, String name, sz line, sz col)
 
 	if (name == "pi") return val_num(math::PI);
 	if (name == "tau") return val_num(math::TAU);
+
+	if (try fs = mesh::parse_face_selector(name)) return val_face_sel(fs);
+	if (try es = mesh::parse_edge_selector(name)) return val_edge_sel(es);
 
 	self.set_errorf(line, col, "Undefined identifier '%s'", name);
 	return EVAL_ERROR~;
@@ -1402,6 +1466,18 @@ fn bool? EvalCtx.expect_bool(&self, Value* v, sz line, sz col, String what)
 	return v.flag;
 }
 
+fn Vec2d? EvalCtx.expect_vec2(&self, Value* v, sz line, sz col, String what)
+{
+	if ((v.kind != TUPLE && v.kind != LIST) || v.elems.len() != 2)
+	{
+		self.set_errorf(line, col, "%s must be a 2-tuple (x, y)", what);
+		return EVAL_ERROR~;
+	}
+	double x = self.expect_num(v.elems.get_ref(0), line, col, what)!;
+	double y = self.expect_num(v.elems.get_ref(1), line, col, what)!;
+	return { x, y };
+}
+
 fn Vec3d? EvalCtx.expect_vec3(&self, Value* v, sz line, sz col, String what)
 {
 	if ((v.kind != TUPLE && v.kind != LIST) || v.elems.len() != 3)
@@ -1413,6 +1489,108 @@ fn Vec3d? EvalCtx.expect_vec3(&self, Value* v, sz line, sz col, String what)
 	double y = self.expect_num(v.elems.get_ref(1), line, col, what)!;
 	double z = self.expect_num(v.elems.get_ref(2), line, col, what)!;
 	return { x, y, z };
+}
+
+fn void? EvalCtx.expect_vec2_list(&self, Value* v, sz line, sz col, String what, List {Vec2d}* out)
+{
+	if (v.kind != LIST && v.kind != TUPLE)
+	{
+		self.set_errorf(line, col, "%s must be a list of 2-tuples (x, y)", what);
+		return EVAL_ERROR~;
+	}
+	out.clear();
+	out.reserve(v.elems.len());
+	foreach (&el : *v.elems)
+	{
+		out.push(self.expect_vec2(el, line, col, what)!);
+	}
+}
+
+fn void? EvalCtx.expect_vec3_list(&self, Value* v, sz line, sz col, String what, List {Vec3d}* out)
+{
+	if (v.kind != LIST && v.kind != TUPLE)
+	{
+		self.set_errorf(line, col, "%s must be a list of 3-tuples (x, y, z)", what);
+		return EVAL_ERROR~;
+	}
+	out.clear();
+	out.reserve(v.elems.len());
+	foreach (&el : *v.elems)
+	{
+		out.push(self.expect_vec3(el, line, col, what)!);
+	}
+}
+
+fn FaceSelector? EvalCtx.resolve_face_selector_value(&self, Value* v, sz line, sz col)
+{
+	if (v.kind == FACE_SELECTOR) return v.face_sel;
+	if (v.kind == STRING)
+	{
+		if (try fs = mesh::parse_face_selector(v.str)) return fs;
+		self.set_errorf(line, col, "Unknown face selector '%s'", v.str);
+		return EVAL_ERROR~;
+	}
+	self.set_error(line, col, "Expected a face selector (top, bottom, front, back, left, right, sides, all, by_normal(...), by_box(...), or by_mat(...))");
+	return EVAL_ERROR~;
+}
+
+fn FaceSelector? EvalCtx.parse_face_selector_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT)
+	{
+		if (try fs = mesh::parse_face_selector(arg.name))
+		{
+			if (self.has_bound_ident(arg.name))
+			{
+				Value v = self.eval_expr(prog, eid)!;
+				defer v.free();
+				if (v.kind == FACE_SELECTOR) return v.face_sel;
+				if (v.kind == STRING) return self.resolve_face_selector_value(&v, line, col);
+			}
+			return fs;
+		}
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	return self.resolve_face_selector_value(&v, line, col);
+}
+
+fn EdgeSelector? EvalCtx.resolve_edge_selector_value(&self, Value* v, sz line, sz col)
+{
+	if (v.kind == EDGE_SELECTOR) return v.edge_sel;
+	if (v.kind == FACE_SELECTOR && v.face_sel.kind == ALL) return { .kind = EdgeSelectorKind.ALL };
+	if (v.kind == STRING)
+	{
+		if (try es = mesh::parse_edge_selector(v.str)) return es;
+		self.set_errorf(line, col, "Unknown edge selector '%s'", v.str);
+		return EVAL_ERROR~;
+	}
+	self.set_error(line, col, "Expected an edge selector (all, vertical, horizontal, top_rim, bottom_rim, outer_rim, sharp, 'sharp:deg', sharp(deg), or boundary)");
+	return EVAL_ERROR~;
+}
+
+fn EdgeSelector? EvalCtx.parse_edge_selector_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT)
+	{
+		if (try es = mesh::parse_edge_selector(arg.name))
+		{
+			if (self.has_bound_ident(arg.name))
+			{
+				Value v = self.eval_expr(prog, eid)!;
+				defer v.free();
+				if (v.kind == EDGE_SELECTOR) return v.edge_sel;
+				if (v.kind == FACE_SELECTOR && v.face_sel.kind == ALL) return { .kind = EdgeSelectorKind.ALL };
+				if (v.kind == STRING) return self.resolve_edge_selector_value(&v, line, col);
+			}
+			return es;
+		}
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	return self.resolve_edge_selector_value(&v, line, col);
 }
 
 fn Vec4f? EvalCtx.expect_color(&self, Value* v, sz line, sz col, String what)
@@ -1662,6 +1840,21 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "plane":
 			return self.eval_prim_builtin(prog, e, args, piped);
 
+		case "by_normal":
+		case "by_box":
+		case "by_mat":
+		case "sharp":
+			return self.eval_selector_builtin(prog, e, args, piped);
+
+		case "bezier":
+		case "spline":
+		case "extrude2d":
+		case "lathe":
+		case "loft":
+		case "sweep":
+		case "load":
+			return self.eval_builder_builtin(prog, e, args, piped);
+
 		case "move":
 		case "rot":
 		case "scale":
@@ -1680,6 +1873,21 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "smooth":
 		case "flat":
 		case "mat":
+		case "extrude":
+		case "extrude_faces":
+		case "inset":
+		case "bevel":
+		case "shell":
+		case "solidify":
+		case "bisect":
+		case "subsurf":
+		case "subdivide":
+		case "deform":
+		case "bend":
+		case "twist":
+		case "taper":
+		case "bulge":
+		case "displace":
 			return self.eval_mesh_op_builtin(prog, e, args, piped);
 
 		default:
@@ -2571,23 +2779,72 @@ fn Vec4f? EvalCtx.parse_color_args(&self, Program* prog, CallArg[] args, Value* 
 	return EVAL_ERROR~;
 }
 
+fn Vec4f? EvalCtx.parse_mesh_color_args(
+	&self,
+	Program* prog,
+	CallArg[] args,
+	sz line,
+	sz col,
+	FaceSelector* faces_out,
+	bool* has_faces_out)
+{
+	*has_faces_out = false;
+	CallArg[4] color_args;
+	sz n_color = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "faces")
+		{
+			*faces_out = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			*has_faces_out = true;
+		}
+		else if (arg.name.len > 0)
+		{
+			self.set_errorf(arg.line, arg.col, "'color' does not accept keyword argument '%s'", arg.name);
+			return EVAL_ERROR~;
+		}
+		else
+		{
+			if (n_color >= 4)
+			{
+				self.set_error(arg.line, arg.col, "color() expects '#hex', (r, g, b[, a]), or 3-4 numeric channels");
+				return EVAL_ERROR~;
+			}
+			color_args[n_color++] = arg;
+		}
+	}
+
+	return self.parse_color_args(prog, color_args[:n_color], null, line, col);
+}
+
 fn Value? EvalCtx.eval_color_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
 {
 	if (piped != null)
 	{
-		Vec4f rgba = self.parse_color_args(prog, args, null, e.line, e.col)!;
 		if (piped.kind == MESH)
 		{
+			FaceSelector faces_sel;
+			bool has_faces = false;
+			Vec4f rgba = self.parse_mesh_color_args(prog, args, e.line, e.col, &faces_sel, &has_faces)!;
 			MaterialDef def = mesh::default_material();
 			def.base_color = rgba;
 			MatId id = self.upsert_inline_material(def);
 			Value out = *piped;
 			*piped = {};
-			out.mesh.set_material(id);
+			if (has_faces)
+			{
+				mesh::op_set_faces_material(&out.mesh, faces_sel, id);
+			}
+			else
+			{
+				out.mesh.set_material(id);
+			}
 			return out;
 		}
 		if (piped.kind == MATERIAL)
 		{
+			Vec4f rgba = self.parse_color_args(prog, args, null, e.line, e.col)!;
 			MaterialDef mat = piped.mat;
 			mat.name = {};
 			mat.base_color = rgba;
@@ -2610,13 +2867,22 @@ fn Value? EvalCtx.eval_color_builtin(&self, Program* prog, Expr e, CallArg[] arg
 
 	if (eval_first && first.kind == MESH)
 	{
-		Vec4f rgba = self.parse_color_args(prog, args[1..], null, e.line, e.col)!;
+		FaceSelector faces_sel;
+		bool has_faces = false;
+		Vec4f rgba = self.parse_mesh_color_args(prog, args[1..], e.line, e.col, &faces_sel, &has_faces)!;
 		MaterialDef def = mesh::default_material();
 		def.base_color = rgba;
 		MatId id = self.upsert_inline_material(def);
 		Value out = first;
 		first = {};
-		out.mesh.set_material(id);
+		if (has_faces)
+		{
+			mesh::op_set_faces_material(&out.mesh, faces_sel, id);
+		}
+		else
+		{
+			out.mesh.set_material(id);
+		}
 		return out;
 	}
 	if (eval_first && first.kind == MATERIAL)
@@ -3241,6 +3507,49 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "mat":
 			return self.eval_op_mat(prog, e, &target, rest);
+
+		case "extrude":
+		case "extrude_faces":
+			return self.eval_op_extrude(prog, e, &target, rest);
+
+		case "inset":
+			return self.eval_op_inset(prog, e, &target, rest);
+
+		case "bevel":
+			return self.eval_op_bevel(prog, e, &target, rest);
+
+		case "shell":
+			return self.eval_op_shell(prog, e, &target, rest);
+
+		case "solidify":
+			return self.eval_op_solidify(prog, e, &target, rest);
+
+		case "bisect":
+			return self.eval_op_bisect(prog, e, &target, rest);
+
+		case "subsurf":
+			return self.eval_op_subsurf(prog, e, &target, rest);
+
+		case "subdivide":
+			return self.eval_op_subdivide(prog, e, &target, rest);
+
+		case "deform":
+			return self.eval_op_deform(prog, e, &target, rest);
+
+		case "bend":
+			return self.eval_deform_bend(prog, e, &target, rest);
+
+		case "twist":
+			return self.eval_deform_twist(prog, e, &target, rest);
+
+		case "taper":
+			return self.eval_deform_taper(prog, e, &target, rest);
+
+		case "bulge":
+			return self.eval_deform_bulge(prog, e, &target, rest);
+
+		case "displace":
+			return self.eval_deform_displace(prog, e, &target, rest);
 
 		default:
 			return EVAL_ERROR~;
@@ -4011,6 +4320,8 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 	defer first_pos.free();
 	bool has_first_pos = false;
 	bool has_overrides = false;
+	bool has_faces = false;
+	FaceSelector faces_sel;
 	bool has_alpha_kw = false;
 	float alpha_override = 1.0f;
 
@@ -4028,10 +4339,21 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 			has_first_pos = true;
 			pos++;
 		}
+		else if (arg.name == "faces")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			has_faces = true;
+		}
 		else
 		{
 			has_overrides = true;
 		}
+	}
+
+	if (!has_first_pos && !has_overrides)
+	{
+		self.set_error(e.line, e.col, "mat() requires a material, material name, or PBR keyword properties");
+		return EVAL_ERROR~;
 	}
 
 	MaterialDef mat = mesh::default_material();
@@ -4090,7 +4412,7 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 
 	foreach (arg : args)
 	{
-		if (arg.name.len == 0) continue;
+		if (arg.name.len == 0 || arg.name == "faces") continue;
 		Value v = self.eval_expr(prog, arg.value)!;
 		defer v.free();
 		if (arg.name == "alpha")
@@ -4121,8 +4443,2215 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 		mat_id = self.upsert_inline_material(mat);
 	}
 
-	target.mesh.set_material(mat_id);
+	if (has_faces)
+	{
+		mesh::op_set_faces_material(&target.mesh, faces_sel, mat_id);
+	}
+	else
+	{
+		target.mesh.set_material(mat_id);
+	}
 	Value out = *target;
 	*target = {};
 	return out;
+}
+
+
+// --- Selector constructors ---
+
+fn Value? EvalCtx.eval_selector_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	String name = e.call.callee;
+	if (piped != null)
+	{
+		self.set_errorf(e.line, e.col, "Selector '%s' cannot receive a piped target", name);
+		return EVAL_ERROR~;
+	}
+
+	switch (name)
+	{
+		case "by_normal": return self.eval_sel_by_normal(prog, e, args);
+		case "by_box":    return self.eval_sel_by_box(prog, e, args);
+		case "by_mat":    return self.eval_sel_by_mat(prog, e, args);
+		case "sharp":     return self.eval_sel_sharp(prog, e, args);
+		default:          return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_sel_by_normal(&self, Program* prog, Expr e, CallArg[] args)
+{
+	Vec3d normal = { 0, 0, 0 };
+	bool has_normal = false;
+	bool scalar_normal = false;
+	int scalar_count = 0;
+	double angle = mesh::DEFAULT_NORMAL_ANGLE_DEG;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 0)
+			{
+				if (v.kind == TUPLE || v.kind == LIST)
+				{
+					normal = self.expect_vec3(&v, arg.line, arg.col, "by_normal normal")!;
+					has_normal = true;
+				}
+				else
+				{
+					normal.x = self.expect_num(&v, arg.line, arg.col, "by_normal nx")!;
+					scalar_normal = true;
+					scalar_count = 1;
+				}
+			}
+			else if (scalar_normal)
+			{
+				switch (pos)
+				{
+					case 1:
+						normal.y = self.expect_num(&v, arg.line, arg.col, "by_normal ny")!;
+						scalar_count = 2;
+					case 2:
+						normal.z = self.expect_num(&v, arg.line, arg.col, "by_normal nz")!;
+						scalar_count = 3;
+						has_normal = true;
+					case 3:
+						angle = self.expect_num(&v, arg.line, arg.col, "by_normal angle")!;
+					default:
+						self.set_error(arg.line, arg.col, "by_normal() accepts ((nx, ny, nz), angle=30) or (nx, ny, nz, angle=30)");
+						return EVAL_ERROR~;
+				}
+			}
+			else if (pos == 1)
+			{
+				angle = self.expect_num(&v, arg.line, arg.col, "by_normal angle")!;
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "by_normal() accepts ((nx, ny, nz), angle=30) or (nx, ny, nz, angle=30)");
+				return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "normal": case "n": case "dir":
+					normal = self.expect_vec3(&v, arg.line, arg.col, "by_normal normal")!;
+					has_normal = true;
+				case "angle": case "angle_deg": case "tol":
+					angle = self.expect_num(&v, arg.line, arg.col, "by_normal angle")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'by_normal'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_normal || (scalar_normal && scalar_count != 3))
+	{
+		self.set_error(e.line, e.col, "by_normal() requires a normal vector (nx, ny, nz)");
+		return EVAL_ERROR~;
+	}
+	if (normal.dot(normal) <= 1e-24)
+	{
+		self.set_error(e.line, e.col, "by_normal() normal vector cannot be zero");
+		return EVAL_ERROR~;
+	}
+	if (!math::is_finite(angle) || angle <= 0.0 || angle > 180.0)
+	{
+		self.set_error(e.line, e.col, "by_normal() angle must be in (0, 180] degrees");
+		return EVAL_ERROR~;
+	}
+
+	return val_face_sel({ .kind = BY_NORMAL, .normal = normal, .angle_deg = angle });
+}
+
+fn Value? EvalCtx.eval_sel_by_box(&self, Program* prog, Expr e, CallArg[] args)
+{
+	Vec3d lo = { 0, 0, 0 };
+	Vec3d hi = { 0, 0, 0 };
+	bool has_lo = false;
+	bool has_hi = false;
+	bool scalar_mode = false;
+	int scalar_count = 0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 0)
+			{
+				if (v.kind == TUPLE || v.kind == LIST)
+				{
+					lo = self.expect_vec3(&v, arg.line, arg.col, "by_box min")!;
+					has_lo = true;
+				}
+				else
+				{
+					lo.x = self.expect_num(&v, arg.line, arg.col, "by_box min_x")!;
+					scalar_mode = true;
+					scalar_count = 1;
+				}
+			}
+			else if (scalar_mode)
+			{
+				switch (pos)
+				{
+					case 1: lo.y = self.expect_num(&v, arg.line, arg.col, "by_box min_y")!; scalar_count = 2;
+					case 2: lo.z = self.expect_num(&v, arg.line, arg.col, "by_box min_z")!; scalar_count = 3; has_lo = true;
+					case 3: hi.x = self.expect_num(&v, arg.line, arg.col, "by_box max_x")!; scalar_count = 4;
+					case 4: hi.y = self.expect_num(&v, arg.line, arg.col, "by_box max_y")!; scalar_count = 5;
+					case 5: hi.z = self.expect_num(&v, arg.line, arg.col, "by_box max_z")!; scalar_count = 6; has_hi = true;
+					default:
+						self.set_error(arg.line, arg.col, "by_box() accepts ((minx, miny, minz), (maxx, maxy, maxz))");
+						return EVAL_ERROR~;
+				}
+			}
+			else if (pos == 1)
+			{
+				hi = self.expect_vec3(&v, arg.line, arg.col, "by_box max")!;
+				has_hi = true;
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "by_box() accepts ((minx, miny, minz), (maxx, maxy, maxz))");
+				return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "min": case "lo":
+					lo = self.expect_vec3(&v, arg.line, arg.col, "by_box min")!;
+					has_lo = true;
+				case "max": case "hi":
+					hi = self.expect_vec3(&v, arg.line, arg.col, "by_box max")!;
+					has_hi = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'by_box'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_lo || !has_hi || (scalar_mode && scalar_count != 6))
+	{
+		self.set_error(e.line, e.col, "by_box() requires min and max 3-tuples");
+		return EVAL_ERROR~;
+	}
+	if (lo.x > hi.x || lo.y > hi.y || lo.z > hi.z)
+	{
+		self.set_error(e.line, e.col, "by_box() min coordinates cannot exceed max coordinates");
+		return EVAL_ERROR~;
+	}
+
+	return val_face_sel({
+		.kind = BY_BOX,
+		.box = { .min = lo, .max = hi, .valid = true },
+	});
+}
+
+fn Value? EvalCtx.eval_sel_by_mat(&self, Program* prog, Expr e, CallArg[] args)
+{
+	if (args.len != 1) return self.arity_err(e, "by_mat", "1");
+	if (args[0].name.len > 0 && args[0].name != "mat" && args[0].name != "material" && args[0].name != "name")
+	{
+		self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'by_mat'", args[0].name);
+		return EVAL_ERROR~;
+	}
+
+	Value v = self.eval_expr(prog, args[0].value)!;
+	defer v.free();
+
+	MatId mat_id = 0;
+	if (v.kind == MATERIAL)
+	{
+		if (v.mat.name.len > 0)
+		{
+			if (try found = self.ev.scene.find_material(v.mat.name))
+			{
+				mat_id = found;
+				return val_face_sel({ .kind = BY_MAT, .material = mat_id });
+			}
+		}
+		foreach (i, &existing : self.ev.scene.materials)
+		{
+			if (material_props_equal(*existing, v.mat))
+			{
+				return val_face_sel({ .kind = BY_MAT, .material = (MatId)i });
+			}
+		}
+		self.set_error(args[0].line, args[0].col, "by_mat(): material is not registered in the scene");
+		return EVAL_ERROR~;
+	}
+	if (v.kind == STRING)
+	{
+		MatId? found = self.ev.scene.find_material(v.str);
+		if (catch found)
+		{
+			self.set_errorf(args[0].line, args[0].col, "by_mat(): unknown material '%s'", v.str);
+			return EVAL_ERROR~;
+		}
+		return val_face_sel({ .kind = BY_MAT, .material = found });
+	}
+	if (v.kind == NUMBER)
+	{
+		long idx = self.expect_long(&v, args[0].line, args[0].col, "by_mat slot")!;
+		if (idx < 0 || idx >= (long)self.ev.scene.materials.len())
+		{
+			self.set_errorf(args[0].line, args[0].col, "by_mat(): material slot %d out of range", idx);
+			return EVAL_ERROR~;
+		}
+		return val_face_sel({ .kind = BY_MAT, .material = (MatId)idx });
+	}
+
+	self.set_error(args[0].line, args[0].col, "by_mat() expects a material, material name string, or material slot index");
+	return EVAL_ERROR~;
+}
+
+fn Value? EvalCtx.eval_sel_sharp(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double deg = mesh::DEFAULT_SHARP_DEG;
+	if (args.len > 1) return self.arity_err(e, "sharp", "0 or 1");
+	if (args.len == 1)
+	{
+		if (args[0].name.len > 0 && args[0].name != "deg" && args[0].name != "angle")
+		{
+			self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'sharp'", args[0].name);
+			return EVAL_ERROR~;
+		}
+		Value v = self.eval_expr(prog, args[0].value)!;
+		defer v.free();
+		deg = self.expect_num(&v, args[0].line, args[0].col, "sharp deg")!;
+	}
+	if (!math::is_finite(deg) || deg <= 0.0 || deg > 180.0)
+	{
+		self.set_error(e.line, e.col, "sharp() angle must be in (0, 180] degrees");
+		return EVAL_ERROR~;
+	}
+	return val_edge_sel({ .kind = SHARP, .sharp_deg = deg });
+}
+
+// --- 2D & Curve Solid Builders + GLB Import ---
+
+fn Value? EvalCtx.eval_builder_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	String name = e.call.callee;
+	if (piped != null)
+	{
+		self.set_errorf(e.line, e.col, "'%s' cannot receive a piped target", name);
+		return EVAL_ERROR~;
+	}
+
+	switch (name)
+	{
+		case "bezier":    return self.eval_builder_bezier(prog, e, args);
+		case "spline":    return self.eval_builder_spline(prog, e, args);
+		case "extrude2d": return self.eval_builder_extrude2d(prog, e, args);
+		case "lathe":     return self.eval_builder_lathe(prog, e, args);
+		case "loft":      return self.eval_builder_loft(prog, e, args);
+		case "sweep":     return self.eval_builder_sweep(prog, e, args);
+		case "load":      return self.eval_builder_load(prog, e, args);
+		default:          return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_builder_bezier(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	List {Vec3d} pts;
+	pts.tinit();
+	bool has_pts = false;
+	int segs = 24;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					self.expect_vec3_list(&v, arg.line, arg.col, "bezier pts", &pts)!;
+					has_pts = true;
+				case 1:
+					segs = self.expect_int(&v, arg.line, arg.col, "bezier segs")!;
+				default:
+					self.set_error(arg.line, arg.col, "bezier() accepts at most 2 arguments (pts, segs=24)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "pts": case "points": case "control_pts":
+					self.expect_vec3_list(&v, arg.line, arg.col, "bezier pts", &pts)!;
+					has_pts = true;
+				case "segs": case "segments":
+					segs = self.expect_int(&v, arg.line, arg.col, "bezier segs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'bezier'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_pts)
+	{
+		self.set_error(e.line, e.col, "bezier() requires control points 'pts'");
+		return EVAL_ERROR~;
+	}
+
+	List {Vec3d}? sampled = mesh::eval_bezier(pts.array_view(), segs, tmem);
+	if (catch sampled)
+	{
+		self.set_error(e.line, e.col, "bezier() requires >= 2 finite 3D points and segs in 1..256");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_seq(LIST, self.ev.allocator, sampled.len());
+	foreach (p : sampled) out.elems.push(val_vec3_tuple(p, self.ev.allocator));
+	return out;
+}
+
+fn Value? EvalCtx.eval_builder_spline(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	List {Vec3d} pts;
+	pts.tinit();
+	bool has_pts = false;
+	int segs = 24;
+	bool closed = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					self.expect_vec3_list(&v, arg.line, arg.col, "spline pts", &pts)!;
+					has_pts = true;
+				case 1:
+					segs = self.expect_int(&v, arg.line, arg.col, "spline segs")!;
+				case 2:
+					closed = self.expect_bool(&v, arg.line, arg.col, "spline closed")!;
+				default:
+					self.set_error(arg.line, arg.col, "spline() accepts at most 3 arguments (pts, segs=24, closed=false)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "pts": case "points": case "control_pts":
+					self.expect_vec3_list(&v, arg.line, arg.col, "spline pts", &pts)!;
+					has_pts = true;
+				case "segs": case "segments":
+					segs = self.expect_int(&v, arg.line, arg.col, "spline segs")!;
+				case "closed":
+					closed = self.expect_bool(&v, arg.line, arg.col, "spline closed")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'spline'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_pts)
+	{
+		self.set_error(e.line, e.col, "spline() requires control points 'pts'");
+		return EVAL_ERROR~;
+	}
+
+	List {Vec3d}? sampled = mesh::eval_spline(pts.array_view(), segs, closed, tmem);
+	if (catch sampled)
+	{
+		self.set_error(e.line, e.col, "spline() requires >= 2 finite 3D points and segs in 1..256");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_seq(LIST, self.ev.allocator, sampled.len());
+	foreach (p : sampled) out.elems.push(val_vec3_tuple(p, self.ev.allocator));
+	return out;
+}
+
+fn void? EvalCtx.parse_holes_list(&self, Value* v, sz line, sz col, List {Vec2d[]}* out_holes)
+{
+	if (v.kind != LIST && v.kind != TUPLE)
+	{
+		self.set_error(line, col, "extrude2d() 'holes' must be a list of 2D point lists");
+		return EVAL_ERROR~;
+	}
+	out_holes.clear();
+	foreach (&hole_val : *v.elems)
+	{
+		List {Vec2d} ring;
+		ring.tinit();
+		self.expect_vec2_list(hole_val, line, col, "extrude2d hole", &ring)!;
+		out_holes.push(ring.array_view());
+	}
+}
+
+fn Value? EvalCtx.eval_builder_extrude2d(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	sz n_pos = count_positional_args(args);
+	bool kw_has_h0 = false;
+	bool kw_has_h1 = false;
+	foreach (a : args)
+	{
+		if (a.name == "h0") kw_has_h0 = true;
+		if (a.name == "h1") kw_has_h1 = true;
+	}
+
+	List {Vec2d} outer;
+	outer.tinit();
+	List {Vec2d[]} holes;
+	holes.tinit();
+	bool has_outer = false;
+	bool has_h0 = false;
+	bool has_h1 = false;
+	bool used_height_shorthand = false;
+	double h0 = 0.0;
+	double h1 = 0.0;
+	Axis axis = Y;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "axis"
+			|| (arg.name.len == 0 && ((!used_height_shorthand && pos == 4) || (used_height_shorthand && pos == 3))))
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					self.expect_vec2_list(&v, arg.line, arg.col, "extrude2d outer", &outer)!;
+					has_outer = true;
+				case 1:
+					double num = self.expect_num(&v, arg.line, arg.col, "extrude2d height")!;
+					if (n_pos == 2 && !kw_has_h0 && !kw_has_h1)
+					{
+						h0 = 0.0;
+						h1 = num;
+						has_h0 = true;
+						has_h1 = true;
+						used_height_shorthand = true;
+					}
+					else
+					{
+						h0 = num;
+						has_h0 = true;
+					}
+				case 2:
+					if (v.kind == LIST && !kw_has_h0 && !kw_has_h1)
+					{
+						h1 = h0;
+						h0 = 0.0;
+						has_h1 = true;
+						used_height_shorthand = true;
+						self.parse_holes_list(&v, arg.line, arg.col, &holes)!;
+					}
+					else
+					{
+						h1 = self.expect_num(&v, arg.line, arg.col, "extrude2d h1")!;
+						has_h1 = true;
+					}
+				case 3:
+					self.parse_holes_list(&v, arg.line, arg.col, &holes)!;
+				default:
+					self.set_error(arg.line, arg.col, "extrude2d() accepts at most 5 positional arguments (outer, h0, h1, holes=[], axis=y)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "outer": case "profile": case "pts":
+					self.expect_vec2_list(&v, arg.line, arg.col, "extrude2d outer", &outer)!;
+					has_outer = true;
+				case "h0":
+					h0 = self.expect_num(&v, arg.line, arg.col, "extrude2d h0")!;
+					has_h0 = true;
+				case "h1":
+					h1 = self.expect_num(&v, arg.line, arg.col, "extrude2d h1")!;
+					has_h1 = true;
+				case "h": case "height":
+					h0 = 0.0;
+					h1 = self.expect_num(&v, arg.line, arg.col, "extrude2d height")!;
+					has_h0 = true;
+					has_h1 = true;
+				case "holes":
+					self.parse_holes_list(&v, arg.line, arg.col, &holes)!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'extrude2d'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_outer || !has_h0 || !has_h1)
+	{
+		self.set_error(e.line, e.col, "extrude2d() requires (outer, height) or (outer, h0, h1)");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? m = mesh::build_extrude2d(outer.array_view(), h0, h1, holes.array_view(), axis, self.ev.allocator);
+	if (catch m)
+	{
+		self.set_error(e.line, e.col, "extrude2d() received degenerate polygon, holes, or zero height");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_builder_lathe(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	List {Vec2d} profile;
+	profile.tinit();
+	bool has_profile = false;
+	int segs = 32;
+	double angle = 360.0;
+	Axis axis = Y;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 3) || arg.name == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					self.expect_vec2_list(&v, arg.line, arg.col, "lathe profile", &profile)!;
+					has_profile = true;
+				case 1:
+					segs = self.expect_int(&v, arg.line, arg.col, "lathe segs")!;
+				case 2:
+					angle = self.expect_num(&v, arg.line, arg.col, "lathe angle")!;
+				default:
+					self.set_error(arg.line, arg.col, "lathe() accepts at most 4 arguments (profile, segs=32, angle=360, axis=y)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "profile": case "pts":
+					self.expect_vec2_list(&v, arg.line, arg.col, "lathe profile", &profile)!;
+					has_profile = true;
+				case "segs": case "segments":
+					segs = self.expect_int(&v, arg.line, arg.col, "lathe segs")!;
+				case "angle": case "angle_deg":
+					angle = self.expect_num(&v, arg.line, arg.col, "lathe angle")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'lathe'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_profile)
+	{
+		self.set_error(e.line, e.col, "lathe() requires a 2D (r, h) profile list");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? m = mesh::build_lathe(profile.array_view(), segs, angle, axis, self.ev.allocator);
+	if (catch m)
+	{
+		self.set_error(e.line, e.col, "lathe() received invalid profile, segment count, or angle");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_builder_loft(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	Value sections_val;
+	defer sections_val.free();
+	bool has_sections = false;
+	bool closed_caps = true;
+	bool closed_loop = false;
+	Axis axis = Y;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 3) || arg.name == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "sections")
+		{
+			sections_val.free();
+			sections_val = self.eval_expr(prog, arg.value)!;
+			has_sections = true;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 1: closed_caps = self.expect_bool(&v, arg.line, arg.col, "loft closed_caps")!;
+				case 2: closed_loop = self.expect_bool(&v, arg.line, arg.col, "loft closed_loop")!;
+				default:
+					self.set_error(arg.line, arg.col, "loft() accepts at most 4 arguments (sections, closed_caps=true, closed_loop=false, axis=y)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "closed_caps": case "caps":
+					closed_caps = self.expect_bool(&v, arg.line, arg.col, "loft closed_caps")!;
+				case "closed_loop": case "loop": case "closed":
+					closed_loop = self.expect_bool(&v, arg.line, arg.col, "loft closed_loop")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'loft'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_sections || (sections_val.kind != LIST && sections_val.kind != TUPLE) || sections_val.elems.len() < 2)
+	{
+		self.set_error(e.line, e.col, "loft() requires a list of at least 2 cross-sections");
+		return EVAL_ERROR~;
+	}
+
+	sz count = sections_val.elems.len();
+	Value* first = sections_val.elems.get_ref(0);
+	bool is_2d_sections = (first.kind == TUPLE || first.kind == LIST)
+		&& first.elems.len() == 2
+		&& first.elems.get_ref(0).kind == NUMBER
+		&& (first.elems.get_ref(1).kind == LIST || first.elems.get_ref(1).kind == TUPLE);
+
+	if (is_2d_sections)
+	{
+		double[] heights = alloc::new_array(tmem, double, count);
+		Vec2d[][] profiles = alloc::new_array(tmem, Vec2d[], count);
+		for (sz i = 0; i < count; i++)
+		{
+			Value* sec = sections_val.elems.get_ref(i);
+			if ((sec.kind != TUPLE && sec.kind != LIST) || sec.elems.len() != 2)
+			{
+				self.set_error(e.line, e.col, "loft() 2D section must be a (height, 2d_points) tuple");
+				return EVAL_ERROR~;
+			}
+			heights[i] = self.expect_num(sec.elems.get_ref(0), e.line, e.col, "loft section height")!;
+			List {Vec2d} ring;
+			ring.tinit();
+			self.expect_vec2_list(sec.elems.get_ref(1), e.line, e.col, "loft 2D profile", &ring)!;
+			profiles[i] = ring.array_view();
+		}
+
+		PolyMesh? m = mesh::build_loft_2d(heights, profiles, axis, closed_caps, self.ev.allocator);
+		if (catch m)
+		{
+			self.set_error(e.line, e.col, "loft() received invalid or degenerate 2D cross-sections");
+			return EVAL_ERROR~;
+		}
+		return val_mesh(m, self.ev.allocator);
+	}
+
+	Vec3d[][] rings = alloc::new_array(tmem, Vec3d[], count);
+	for (sz i = 0; i < count; i++)
+	{
+		List {Vec3d} ring;
+		ring.tinit();
+		self.expect_vec3_list(sections_val.elems.get_ref(i), e.line, e.col, "loft 3D section", &ring)!;
+		rings[i] = ring.array_view();
+	}
+
+	PolyMesh? m = mesh::build_loft(rings, closed_caps, closed_loop, self.ev.allocator);
+	if (catch m)
+	{
+		self.set_error(e.line, e.col, "loft() received invalid or degenerate 3D cross-sections");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_builder_sweep(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	List {Vec2d} profile;
+	profile.tinit();
+	List {Vec3d} path;
+	path.tinit();
+	bool has_profile = false;
+	bool has_path = false;
+	double scale_end = 1.0;
+	double twist = 0.0;
+	bool closed = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					self.expect_vec2_list(&v, arg.line, arg.col, "sweep profile", &profile)!;
+					has_profile = true;
+				case 1:
+					self.expect_vec3_list(&v, arg.line, arg.col, "sweep path", &path)!;
+					has_path = true;
+				case 2:
+					scale_end = self.expect_num(&v, arg.line, arg.col, "sweep scale_end")!;
+				case 3:
+					twist = self.expect_num(&v, arg.line, arg.col, "sweep twist")!;
+				case 4:
+					closed = self.expect_bool(&v, arg.line, arg.col, "sweep closed")!;
+				default:
+					self.set_error(arg.line, arg.col, "sweep() accepts at most 5 arguments (profile, path, scale_end=1.0, twist=0.0, closed=false)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "profile":
+					self.expect_vec2_list(&v, arg.line, arg.col, "sweep profile", &profile)!;
+					has_profile = true;
+				case "path":
+					self.expect_vec3_list(&v, arg.line, arg.col, "sweep path", &path)!;
+					has_path = true;
+				case "scale_end": case "taper":
+					scale_end = self.expect_num(&v, arg.line, arg.col, "sweep scale_end")!;
+				case "twist": case "twist_deg":
+					twist = self.expect_num(&v, arg.line, arg.col, "sweep twist")!;
+				case "closed":
+					closed = self.expect_bool(&v, arg.line, arg.col, "sweep closed")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sweep'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_profile || !has_path)
+	{
+		self.set_error(e.line, e.col, "sweep() requires a 2D profile and a 3D path");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? m = mesh::build_sweep(profile.array_view(), path.array_view(), scale_end, twist, closed, self.ev.allocator);
+	if (catch m)
+	{
+		self.set_error(e.line, e.col, "sweep() received invalid profile, path, scale_end, or twist");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_builder_load(&self, Program* prog, Expr e, CallArg[] args)
+{
+	Value path_val;
+	defer path_val.free();
+	Value node_val;
+	defer node_val.free();
+	bool has_path = false;
+	bool weld = true;
+	double weld_eps = 1e-6;
+	bool import_materials = true;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					if (v.kind != STRING || v.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "load() path must be a non-empty string");
+						return EVAL_ERROR~;
+					}
+					path_val.free();
+					path_val = v;
+					v = {};
+					has_path = true;
+				case 1:
+					weld = self.expect_bool(&v, arg.line, arg.col, "load weld")!;
+				case 2:
+					if (v.kind != STRING)
+					{
+						self.set_error(arg.line, arg.col, "load() node must be a string");
+						return EVAL_ERROR~;
+					}
+					node_val.free();
+					node_val = v;
+					v = {};
+				default:
+					self.set_error(arg.line, arg.col, "load() accepts at most 3 arguments (path, weld=true, node=\"\")");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "path":
+					if (v.kind != STRING || v.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "load() path must be a non-empty string");
+						return EVAL_ERROR~;
+					}
+					path_val.free();
+					path_val = v;
+					v = {};
+					has_path = true;
+				case "weld":
+					weld = self.expect_bool(&v, arg.line, arg.col, "load weld")!;
+				case "weld_eps":
+					weld_eps = self.expect_num(&v, arg.line, arg.col, "load weld_eps")!;
+				case "node": case "node_name":
+					if (v.kind != STRING)
+					{
+						self.set_error(arg.line, arg.col, "load() node must be a string");
+						return EVAL_ERROR~;
+					}
+					node_val.free();
+					node_val = v;
+					v = {};
+				case "import_materials":
+					import_materials = self.expect_bool(&v, arg.line, arg.col, "load import_materials")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'load'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_path)
+	{
+		self.set_error(e.line, e.col, "load() requires a file path string");
+		return EVAL_ERROR~;
+	}
+
+	String node_name = node_val.kind == STRING ? node_val.str : "";
+	PolyMesh? loaded = glb::import_glb(
+		path_val.str,
+		&self.ev.scene,
+		{ .weld = weld, .weld_eps = weld_eps, .import_materials = import_materials, .node_name = node_name },
+		self.ev.allocator
+	);
+	if (catch err = loaded)
+	{
+		switch (err)
+		{
+			case glb::IMPORT_OPEN_FAILED:
+				self.set_errorf(e.line, e.col, "load(): failed to open or parse '%s'", path_val.str);
+			case glb::IMPORT_EMPTY_MESH:
+				self.set_errorf(e.line, e.col, "load(): no mesh geometry found in '%s'", path_val.str);
+			case glb::IMPORT_BUDGET_EXCEEDED:
+				self.set_errorf(e.line, e.col, "load(): '%s' exceeds maximum face or node budget", path_val.str);
+			default:
+				self.set_errorf(e.line, e.col, "load(): failed to import '%s'", path_val.str);
+		}
+		return EVAL_ERROR~;
+	}
+	return val_mesh(loaded, self.ev.allocator);
+}
+
+// --- Topology Modifiers ---
+
+fn Value? EvalCtx.eval_op_extrude(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	FaceSelector sel;
+	bool has_sel = false;
+	double dist = 0.0;
+	bool has_dist = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "faces" || arg.name == "sel")
+		{
+			sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			has_sel = true;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 1)
+			{
+				dist = self.expect_num(&v, arg.line, arg.col, "extrude dist")!;
+				has_dist = true;
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "extrude() accepts 2 arguments (faces, dist)");
+				return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else if (arg.name == "dist" || arg.name == "d" || arg.name == "distance")
+		{
+			dist = self.expect_num(&v, arg.line, arg.col, "extrude dist")!;
+			has_dist = true;
+		}
+		else
+		{
+			self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, e.call.callee);
+			return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_sel || !has_dist)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires face selector and distance (faces, dist)", e.call.callee);
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? out = mesh::op_extrude_faces(&target.mesh, sel, dist, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_errorf(e.line, e.col, "%s() failed: invalid distance", e.call.callee);
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_op_inset(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	FaceSelector sel;
+	bool has_sel = false;
+	double amount = 0.0;
+	bool has_amount = false;
+	double depth = 0.0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "faces" || arg.name == "sel")
+		{
+			sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			has_sel = true;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 1: amount = self.expect_num(&v, arg.line, arg.col, "inset amount")!; has_amount = true;
+				case 2: depth = self.expect_num(&v, arg.line, arg.col, "inset depth")!;
+				default:
+					self.set_error(arg.line, arg.col, "inset() accepts at most 3 arguments (faces, amount, depth=0.0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "amount": case "amt":
+					amount = self.expect_num(&v, arg.line, arg.col, "inset amount")!;
+					has_amount = true;
+				case "depth": case "d":
+					depth = self.expect_num(&v, arg.line, arg.col, "inset depth")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'inset'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_sel || !has_amount)
+	{
+		self.set_error(e.line, e.col, "inset() requires face selector and positive amount (faces, amount, depth=0.0)");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? out = mesh::op_inset_faces(&target.mesh, sel, amount, depth, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "inset() amount must be finite and > 0");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_op_bevel(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	EdgeSelector sel = { .kind = SHARP, .sharp_deg = mesh::DEFAULT_SHARP_DEG };
+	bool has_sel = false;
+	bool width_first_shorthand = false;
+	double width = 0.0;
+	bool has_width = false;
+	int segs = 1;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "edges" || arg.name == "sel")
+		{
+			sel = self.parse_edge_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			has_sel = true;
+			continue;
+		}
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Expr first_e = *prog.expr(arg.value);
+			if (first_e.kind == IDENT && @ok(mesh::parse_edge_selector(first_e.name)))
+			{
+				sel = self.parse_edge_selector_arg(prog, arg.value, arg.line, arg.col)!;
+				has_sel = true;
+				pos++;
+				continue;
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			if (v.kind == NUMBER)
+			{
+				// Allow `bevel(width, segs=1)` shorthand defaulting to sharp edges.
+				width = self.expect_num(&v, arg.line, arg.col, "bevel width")!;
+				has_width = true;
+				width_first_shorthand = true;
+			}
+			else
+			{
+				sel = self.resolve_edge_selector_value(&v, arg.line, arg.col)!;
+				has_sel = true;
+			}
+			pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (width_first_shorthand)
+			{
+				if (pos == 1)
+				{
+					segs = self.expect_int(&v, arg.line, arg.col, "bevel segs")!;
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "bevel() accepts (edges, width, segs=1)");
+					return EVAL_ERROR~;
+				}
+			}
+			else
+			{
+				switch (pos)
+				{
+					case 1: width = self.expect_num(&v, arg.line, arg.col, "bevel width")!; has_width = true;
+					case 2: segs = self.expect_int(&v, arg.line, arg.col, "bevel segs")!;
+					default:
+						self.set_error(arg.line, arg.col, "bevel() accepts at most 3 arguments (edges, width, segs=1)");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "width": case "w": case "amount":
+					width = self.expect_num(&v, arg.line, arg.col, "bevel width")!;
+					has_width = true;
+				case "segs": case "segments":
+					segs = self.expect_int(&v, arg.line, arg.col, "bevel segs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'bevel'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_width)
+	{
+		self.set_error(e.line, e.col, "bevel() requires edge selector and positive width (edges, width, segs=1)");
+		return EVAL_ERROR~;
+	}
+	if (!has_sel && !width_first_shorthand)
+	{
+		sel = { .kind = SHARP, .sharp_deg = mesh::DEFAULT_SHARP_DEG };
+	}
+
+	PolyMesh? out = mesh::op_bevel_edges(&target.mesh, sel, width, segs, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_errorf(e.line, e.col, "bevel() requires width > 0 and segs in 1..%d", mesh::MAX_BEVEL_SEGS);
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn bool str_is_none(String s) @local => @pool()
+{
+	return s.to_lower_tcopy() == "none";
+}
+
+fn void? EvalCtx.parse_shell_open_arg(
+	&self,
+	Program* prog,
+	ExprId eid,
+	sz line,
+	sz col,
+	FaceSelector* sel_out,
+	bool* has_open_out)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT)
+	{
+		if (str_is_none(arg.name) && !self.has_bound_ident(arg.name))
+		{
+			*has_open_out = false;
+			*sel_out = {};
+			return;
+		}
+		if (try fs = mesh::parse_face_selector(arg.name))
+		{
+			if (self.has_bound_ident(arg.name))
+			{
+				Value v = self.eval_expr(prog, eid)!;
+				defer v.free();
+				if (v.kind == FACE_SELECTOR)
+				{
+					*sel_out = v.face_sel;
+					*has_open_out = true;
+					return;
+				}
+				if (v.kind == BOOL)
+				{
+					*has_open_out = v.flag;
+					*sel_out = { .kind = TOP };
+					return;
+				}
+				if (v.kind == STRING)
+				{
+					if (str_is_none(v.str))
+					{
+						*has_open_out = false;
+						*sel_out = {};
+						return;
+					}
+					*sel_out = self.resolve_face_selector_value(&v, line, col)!;
+					*has_open_out = true;
+					return;
+				}
+			}
+			*sel_out = fs;
+			*has_open_out = true;
+			return;
+		}
+	}
+
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == BOOL)
+	{
+		*has_open_out = v.flag;
+		*sel_out = { .kind = TOP };
+		return;
+	}
+	if (v.kind == STRING && str_is_none(v.str))
+	{
+		*has_open_out = false;
+		*sel_out = {};
+		return;
+	}
+	*sel_out = self.resolve_face_selector_value(&v, line, col)!;
+	*has_open_out = true;
+}
+
+fn Value? EvalCtx.eval_op_shell(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	double thickness = 0.0;
+	bool has_thickness = false;
+	FaceSelector open_sel = { .kind = TOP };
+	bool open_has_faces = true;
+	bool explicit_open = false;
+	bool explicit_open_top = false;
+	bool open_top_val = true;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "open" || arg.name == "open_faces" || arg.name == "faces"
+			|| (arg.name.len == 0 && pos == 1))
+		{
+			self.parse_shell_open_arg(prog, arg.value, arg.line, arg.col, &open_sel, &open_has_faces)!;
+			explicit_open = true;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 0)
+			{
+				thickness = self.expect_num(&v, arg.line, arg.col, "shell thickness")!;
+				has_thickness = true;
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "shell() accepts (thickness, open=top, open_top=true)");
+				return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "thickness": case "t": case "thick":
+					thickness = self.expect_num(&v, arg.line, arg.col, "shell thickness")!;
+					has_thickness = true;
+				case "open_top":
+					open_top_val = self.expect_bool(&v, arg.line, arg.col, "shell open_top")!;
+					explicit_open_top = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'shell'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_thickness)
+	{
+		self.set_error(e.line, e.col, "shell() requires positive wall thickness");
+		return EVAL_ERROR~;
+	}
+
+	bool final_has_open = true;
+	FaceSelector final_sel = { .kind = TOP };
+	if (explicit_open)
+	{
+		final_has_open = open_has_faces;
+		final_sel = open_sel;
+	}
+	else if (explicit_open_top)
+	{
+		final_has_open = open_top_val;
+		final_sel = { .kind = TOP };
+	}
+
+	PolyMesh? out = mesh::op_shell(&target.mesh, thickness, final_sel, final_has_open, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "shell() failed: thickness must be > 0 and mesh must retain at least one face");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_op_solidify(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	if (args.len != 1) return self.arity_err(e, "solidify", "1");
+	if (args[0].name.len > 0 && args[0].name != "thickness" && args[0].name != "t" && args[0].name != "thick")
+	{
+		self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'solidify'", args[0].name);
+		return EVAL_ERROR~;
+	}
+	Value v = self.eval_expr(prog, args[0].value)!;
+	defer v.free();
+	double thickness = self.expect_num(&v, args[0].line, args[0].col, "solidify thickness")!;
+
+	PolyMesh? out = mesh::op_shell(&target.mesh, thickness, {}, false, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "solidify() requires positive thickness on a non-empty mesh");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Vec3d? EvalCtx.parse_normal_or_axis_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try ax = parse_axis_string(arg.name))
+		{
+			switch (ax)
+			{
+				case X: return { 1.0, 0.0, 0.0 };
+				case Y: return { 0.0, 1.0, 0.0 };
+				case Z: return { 0.0, 0.0, 1.0 };
+			}
+		}
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	return self.expect_vec3(&v, line, col, "bisect normal");
+}
+
+fn Value? EvalCtx.eval_op_bisect(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Vec3d normal = { 0.0, 1.0, 0.0 };
+	double offset = 0.0;
+	bool clear_inner = false;
+	bool cap = true;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "normal" || arg.name == "n")
+		{
+			normal = self.parse_normal_or_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 1: offset = self.expect_num(&v, arg.line, arg.col, "bisect offset")!;
+				case 2: clear_inner = self.expect_bool(&v, arg.line, arg.col, "bisect clear_inner")!;
+				case 3: cap = self.expect_bool(&v, arg.line, arg.col, "bisect cap")!;
+				default:
+					self.set_error(arg.line, arg.col, "bisect() accepts at most 4 arguments (normal=(0,1,0), offset=0.0, clear_inner=false, cap=true)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "offset": case "d":
+					offset = self.expect_num(&v, arg.line, arg.col, "bisect offset")!;
+				case "clear_inner":
+					clear_inner = self.expect_bool(&v, arg.line, arg.col, "bisect clear_inner")!;
+				case "cap":
+					cap = self.expect_bool(&v, arg.line, arg.col, "bisect cap")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'bisect'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? out = mesh::op_bisect(&target.mesh, normal, offset, clear_inner, cap, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "bisect() requires a non-zero finite normal and finite offset");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+// --- Subdivision & Deformers ---
+
+fn Value? EvalCtx.eval_op_subsurf(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	int levels = 1;
+	bool crease = false;
+	double angle = 45.0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: levels = self.expect_int(&v, arg.line, arg.col, "subsurf levels")!;
+				case 1: crease = self.expect_bool(&v, arg.line, arg.col, "subsurf crease")!;
+				case 2: angle = self.expect_num(&v, arg.line, arg.col, "subsurf angle")!;
+				default:
+					self.set_error(arg.line, arg.col, "subsurf() accepts at most 3 arguments (levels=1, crease=false, angle=45.0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "levels": case "level": case "n":
+					levels = self.expect_int(&v, arg.line, arg.col, "subsurf levels")!;
+				case "crease":
+					crease = self.expect_bool(&v, arg.line, arg.col, "subsurf crease")!;
+				case "angle": case "crease_angle": case "crease_angle_deg":
+					angle = self.expect_num(&v, arg.line, arg.col, "subsurf angle")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'subsurf'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? out = mesh::op_subsurf(&target.mesh, levels, crease, angle, self.ev.allocator);
+	if (catch err = out)
+	{
+		if (err == mesh::SUBSURF_LIMIT_EXCEEDED)
+		{
+			self.set_errorf(e.line, e.col, "subsurf() exceeds maximum face limit (%d)", mesh::MAX_SUBSURF_FACES);
+		}
+		else
+		{
+			self.set_errorf(e.line, e.col, "subsurf() requires levels in 1..%d and angle in [0, 180]", mesh::MAX_SUBSURF_LEVELS);
+		}
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_op_subdivide(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	int levels = 1;
+	if (args.len > 1) return self.arity_err(e, "subdivide", "0 or 1");
+	if (args.len == 1)
+	{
+		if (args[0].name.len > 0 && args[0].name != "levels" && args[0].name != "subdivs" && args[0].name != "n")
+		{
+			self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'subdivide'", args[0].name);
+			return EVAL_ERROR~;
+		}
+		Value v = self.eval_expr(prog, args[0].value)!;
+		defer v.free();
+		levels = self.expect_int(&v, args[0].line, args[0].col, "subdivide levels")!;
+	}
+
+	PolyMesh? out = mesh::op_subdivide_linear(&target.mesh, levels, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_errorf(e.line, e.col, "subdivide() requires levels in 0..%d within face limit", mesh::MAX_DEFORM_SUBDIVS);
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_op_deform(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	if (args.len == 0)
+	{
+		self.set_error(e.line, e.col, "deform() requires a deformer kind ('bend', 'twist', 'taper', 'bulge', 'lattice', 'curve', or 'displace')");
+		return EVAL_ERROR~;
+	}
+
+	sz kind_idx = -1;
+	foreach (i, arg : args)
+	{
+		if ((i == 0 && arg.name.len == 0) || arg.name == "kind")
+		{
+			if (kind_idx >= 0)
+			{
+				self.set_error(arg.line, arg.col, "Multiple values for deform() kind");
+				return EVAL_ERROR~;
+			}
+			kind_idx = i;
+		}
+	}
+	if (kind_idx < 0)
+	{
+		self.set_error(e.line, e.col, "deform() requires a deformer kind string");
+		return EVAL_ERROR~;
+	}
+
+	Value kind_val;
+	defer kind_val.free();
+	String kind_str = "";
+	Expr kind_expr = *prog.expr(args[kind_idx].value);
+	if (kind_expr.kind == IDENT && !self.has_bound_ident(kind_expr.name))
+	{
+		kind_str = kind_expr.name;
+	}
+	else
+	{
+		kind_val = self.eval_expr(prog, args[kind_idx].value)!;
+		if (kind_val.kind != STRING)
+		{
+			self.set_error(args[kind_idx].line, args[kind_idx].col, "deform() kind must be a string");
+			return EVAL_ERROR~;
+		}
+		kind_str = kind_val.str;
+	}
+
+	CallArg[] sub_args = alloc::new_array(tmem, CallArg, args.len - 1);
+	sz dst = 0;
+	foreach (i, arg : args)
+	{
+		if (i != kind_idx) sub_args[dst++] = arg;
+	}
+
+	switch (kind_str.to_lower_tcopy())
+	{
+		case "bend":     return self.eval_deform_bend(prog, e, target, sub_args);
+		case "twist":    return self.eval_deform_twist(prog, e, target, sub_args);
+		case "taper":    return self.eval_deform_taper(prog, e, target, sub_args);
+		case "bulge":    return self.eval_deform_bulge(prog, e, target, sub_args);
+		case "lattice":  return self.eval_deform_lattice(prog, e, target, sub_args);
+		case "curve":    return self.eval_deform_curve(prog, e, target, sub_args);
+		case "displace": return self.eval_deform_displace(prog, e, target, sub_args);
+		default:
+			self.set_errorf(args[kind_idx].line, args[kind_idx].col, "Unknown deformer kind '%s'", kind_str);
+			return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_deform_bend(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Axis axis = Y;
+	Axis dir = X;
+	bool has_dir = false;
+	double angle = 90.0;
+	int subdivs = 0;
+	bool angle_first = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		if (arg.name == "dir" || arg.name == "bend_dir")
+		{
+			dir = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			has_dir = true;
+			continue;
+		}
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Expr first_e = *prog.expr(arg.value);
+			if (first_e.kind == IDENT)
+			{
+				if (try ax = parse_axis_string(first_e.name))
+				{
+					axis = ax;
+					pos++;
+					continue;
+				}
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			if (v.kind == STRING)
+			{
+				if (try ax = parse_axis_string(v.str))
+				{
+					axis = ax;
+					pos++;
+					continue;
+				}
+			}
+			angle = self.expect_num(&v, arg.line, arg.col, "bend angle")!;
+			angle_first = true;
+			pos++;
+			continue;
+		}
+		if (arg.name.len == 0 && !angle_first && pos == 1)
+		{
+			dir = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			has_dir = true;
+			pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (angle_first)
+			{
+				if (pos == 1)
+				{
+					subdivs = self.expect_int(&v, arg.line, arg.col, "bend subdivs")!;
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "bend() accepts (axis=y, dir=x, angle=90, subdivs=0)");
+					return EVAL_ERROR~;
+				}
+			}
+			else
+			{
+				switch (pos)
+				{
+					case 2: angle = self.expect_num(&v, arg.line, arg.col, "bend angle")!;
+					case 3: subdivs = self.expect_int(&v, arg.line, arg.col, "bend subdivs")!;
+					default:
+						self.set_error(arg.line, arg.col, "bend() accepts at most 4 arguments (axis=y, dir=x, angle=90, subdivs=0)");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "angle": case "angle_deg":
+					angle = self.expect_num(&v, arg.line, arg.col, "bend angle")!;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "bend subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'bend'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_dir && axis == X) dir = Y;
+
+	PolyMesh? out = mesh::op_deform_bend(&target.mesh, axis, dir, angle, subdivs, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "bend() requires axis != dir, finite angle, and subdivs in 0..4");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_deform_twist(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Axis axis = Y;
+	double angle = 90.0;
+	int subdivs = 0;
+	bool num_first = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Expr first_e = *prog.expr(arg.value);
+			if (first_e.kind == IDENT)
+			{
+				if (try ax = parse_axis_string(first_e.name))
+				{
+					axis = ax;
+					pos++;
+					continue;
+				}
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			if (v.kind == STRING)
+			{
+				if (try ax = parse_axis_string(v.str))
+				{
+					axis = ax;
+					pos++;
+					continue;
+				}
+			}
+			angle = self.expect_num(&v, arg.line, arg.col, "twist angle")!;
+			num_first = true;
+			pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (num_first)
+			{
+				if (pos == 1)
+				{
+					subdivs = self.expect_int(&v, arg.line, arg.col, "twist subdivs")!;
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "twist() accepts (axis=y, angle=90, subdivs=0)");
+					return EVAL_ERROR~;
+				}
+			}
+			else
+			{
+				switch (pos)
+				{
+					case 1: angle = self.expect_num(&v, arg.line, arg.col, "twist angle")!;
+					case 2: subdivs = self.expect_int(&v, arg.line, arg.col, "twist subdivs")!;
+					default:
+						self.set_error(arg.line, arg.col, "twist() accepts at most 3 arguments (axis=y, angle=90, subdivs=0)");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "angle": case "angle_deg":
+					angle = self.expect_num(&v, arg.line, arg.col, "twist angle")!;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "twist subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'twist'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? out = mesh::op_deform_twist(&target.mesh, axis, angle, subdivs, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "twist() requires finite angle and subdivs in 0..4");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_deform_taper(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Axis axis = Y;
+	double factor = 0.5;
+	int subdivs = 0;
+	bool num_first = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Expr first_e = *prog.expr(arg.value);
+			if (first_e.kind == IDENT)
+			{
+				if (try ax = parse_axis_string(first_e.name))
+				{
+					axis = ax;
+					pos++;
+					continue;
+				}
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			if (v.kind == STRING)
+			{
+				if (try ax = parse_axis_string(v.str))
+				{
+					axis = ax;
+					pos++;
+					continue;
+				}
+			}
+			factor = self.expect_num(&v, arg.line, arg.col, "taper factor")!;
+			num_first = true;
+			pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (num_first)
+			{
+				if (pos == 1)
+				{
+					subdivs = self.expect_int(&v, arg.line, arg.col, "taper subdivs")!;
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "taper() accepts (axis=y, factor=0.5, subdivs=0)");
+					return EVAL_ERROR~;
+				}
+			}
+			else
+			{
+				switch (pos)
+				{
+					case 1: factor = self.expect_num(&v, arg.line, arg.col, "taper factor")!;
+					case 2: subdivs = self.expect_int(&v, arg.line, arg.col, "taper subdivs")!;
+					default:
+						self.set_error(arg.line, arg.col, "taper() accepts at most 3 arguments (axis=y, factor=0.5, subdivs=0)");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "factor": case "scale":
+					factor = self.expect_num(&v, arg.line, arg.col, "taper factor")!;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "taper subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'taper'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? out = mesh::op_deform_taper(&target.mesh, axis, factor, subdivs, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "taper() requires factor > 0 and subdivs in 0..4");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_deform_bulge(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Axis axis = Y;
+	double amount = 0.25;
+	int subdivs = 0;
+	bool num_first = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Expr first_e = *prog.expr(arg.value);
+			if (first_e.kind == IDENT)
+			{
+				if (try ax = parse_axis_string(first_e.name))
+				{
+					axis = ax;
+					pos++;
+					continue;
+				}
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			if (v.kind == STRING)
+			{
+				if (try ax = parse_axis_string(v.str))
+				{
+					axis = ax;
+					pos++;
+					continue;
+				}
+			}
+			amount = self.expect_num(&v, arg.line, arg.col, "bulge amount")!;
+			num_first = true;
+			pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (num_first)
+			{
+				if (pos == 1)
+				{
+					subdivs = self.expect_int(&v, arg.line, arg.col, "bulge subdivs")!;
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "bulge() accepts (axis=y, amount=0.25, subdivs=0)");
+					return EVAL_ERROR~;
+				}
+			}
+			else
+			{
+				switch (pos)
+				{
+					case 1: amount = self.expect_num(&v, arg.line, arg.col, "bulge amount")!;
+					case 2: subdivs = self.expect_int(&v, arg.line, arg.col, "bulge subdivs")!;
+					default:
+						self.set_error(arg.line, arg.col, "bulge() accepts at most 3 arguments (axis=y, amount=0.25, subdivs=0)");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "amount": case "amt":
+					amount = self.expect_num(&v, arg.line, arg.col, "bulge amount")!;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "bulge subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'bulge'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? out = mesh::op_deform_bulge(&target.mesh, axis, amount, subdivs, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "bulge() requires amount > -0.95 and subdivs in 0..4");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_deform_lattice(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	Vec3d[8] corners;
+	bool has_corners = false;
+	int subdivs = 0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					List {Vec3d} pts;
+					pts.tinit();
+					self.expect_vec3_list(&v, arg.line, arg.col, "lattice corners", &pts)!;
+					if (pts.len() != 8)
+					{
+						self.set_error(arg.line, arg.col, "deform('lattice') corners must contain exactly 8 3-tuples");
+						return EVAL_ERROR~;
+					}
+					for (sz i = 0; i < 8; i++) corners[i] = pts[i];
+					has_corners = true;
+				case 1:
+					subdivs = self.expect_int(&v, arg.line, arg.col, "lattice subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "deform('lattice') accepts (corners, subdivs=0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "corners":
+					List {Vec3d} pts;
+					pts.tinit();
+					self.expect_vec3_list(&v, arg.line, arg.col, "lattice corners", &pts)!;
+					if (pts.len() != 8)
+					{
+						self.set_error(arg.line, arg.col, "deform('lattice') corners must contain exactly 8 3-tuples");
+						return EVAL_ERROR~;
+					}
+					for (sz i = 0; i < 8; i++) corners[i] = pts[i];
+					has_corners = true;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "lattice subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for deform('lattice')", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_corners)
+	{
+		self.set_error(e.line, e.col, "deform('lattice') requires 'corners' (8 3-tuples)");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? out = mesh::op_deform_lattice(&target.mesh, corners, subdivs, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "deform('lattice') received invalid corners or subdivs");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_deform_curve(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	List {Vec3d} path;
+	path.tinit();
+	bool has_path = false;
+	Axis axis = Y;
+	int subdivs = 0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 1) || arg.name == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					self.expect_vec3_list(&v, arg.line, arg.col, "curve path", &path)!;
+					has_path = true;
+				case 2:
+					subdivs = self.expect_int(&v, arg.line, arg.col, "curve subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "deform('curve') accepts (path, axis=y, subdivs=0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "path": case "pts":
+					self.expect_vec3_list(&v, arg.line, arg.col, "curve path", &path)!;
+					has_path = true;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "curve subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for deform('curve')", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_path)
+	{
+		self.set_error(e.line, e.col, "deform('curve') requires a 3D 'path' polyline");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? out = mesh::op_deform_curve(&target.mesh, path.array_view(), axis, subdivs, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "deform('curve') requires a non-degenerate path (>= 2 points) and subdivs in 0..4");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_deform_displace(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	double amplitude = 0.05;
+	double scale = 2.0;
+	int octaves = 3;
+	long seed = 0;
+	int subdivs = 0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: amplitude = self.expect_num(&v, arg.line, arg.col, "displace amplitude")!;
+				case 1: scale = self.expect_num(&v, arg.line, arg.col, "displace scale")!;
+				case 2: octaves = self.expect_int(&v, arg.line, arg.col, "displace octaves")!;
+				case 3: seed = self.expect_long(&v, arg.line, arg.col, "displace seed")!;
+				case 4: subdivs = self.expect_int(&v, arg.line, arg.col, "displace subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "displace() accepts at most 5 arguments (amplitude=0.05, scale=2.0, octaves=3, seed=0, subdivs=0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "amplitude": case "amp":
+					amplitude = self.expect_num(&v, arg.line, arg.col, "displace amplitude")!;
+				case "scale": case "freq":
+					scale = self.expect_num(&v, arg.line, arg.col, "displace scale")!;
+				case "octaves":
+					octaves = self.expect_int(&v, arg.line, arg.col, "displace octaves")!;
+				case "seed":
+					seed = self.expect_long(&v, arg.line, arg.col, "displace seed")!;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "displace subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'displace'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? out = mesh::op_deform_displace(&target.mesh, amplitude, scale, octaves, seed, subdivs, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "displace() requires finite amplitude, scale > 0, octaves in 1..16, and subdivs in 0..4");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
 }

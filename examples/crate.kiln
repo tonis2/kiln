@@ -17,13 +17,16 @@ def latch(w=0.09, h=0.16, d=0.045) =
 def handle_grip(r=0.022, span=0.22) =
   capsule(r, span, axis=z) | mat(latch_steel)
 
-# Main crate body seated at y = 0
+# Main crate body seated at y = 0 with rounded fillets and recessed top lip
 body = box(1.20, 0.58, 0.80)
+  | bevel(all, 0.042, segs=2)
+  | inset(top, 0.06, depth=-0.025)
   | ground()
   | mat(hull_olive)
 
-# Corner protective bumpers (mirrored across X and Z)
+# Corner protective bumpers (beveled & mirrored across X and Z)
 _corner = bumper(0.13, 0.60)
+  | bevel(vertical, 0.022, segs=2)
   | move(0.56, 0.30, 0.36)
 bumpers = _corner
   | mirror(x)
@@ -32,11 +35,13 @@ bumpers = _corner
 
 # Hazard accent band around middle
 band = box(1.21, 0.065, 0.81)
-  | move(0.0, 0.36, 0.0)
+  | bevel(vertical, 0.042, segs=2)
+  | move(0.0, 0.34, 0.0)
   | mat(stripe_amber)
 
-# Stacked lid on top of body
+# Stacked beveled lid on top of body
 lid = box(1.24, 0.11, 0.84)
+  | bevel(top_rim, 0.032, segs=2)
   | on(body, gap=0.004)
   | mat(hull_olive)
 

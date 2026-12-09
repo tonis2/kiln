@@ -1,0 +1,59 @@
+# Medieval Broadsword — Phase 2 kiln showcase (loft, bevel, lathe, bulge, native Y-up)
+
+material blade_steel = preset("brushed_steel")
+material guard_bronze = pbr(color="#8b6b3e", rough=0.34, metal=0.88)
+material grip_leather = pbr(color="#3d2618", rough=0.78, metal=0.04)
+material gem_ruby = pbr(color="#b01528", rough=0.14, metal=0.10)
+  | emissive(color="#ff2040", strength=1.6)
+
+# Diamond cross-section helper for the double-edged blade
+def diamond(w, t) = [(w, 0), (0, t), (-w, 0), (0, -t)]
+
+# Lofted double-edged tapered blade with tip
+blade = loft([
+  (0.00, diamond(0.052, 0.015)),
+  (0.55, diamond(0.044, 0.013)),
+  (0.84, diamond(0.028, 0.009)),
+  (0.95, diamond(0.002, 0.002))
+]) | move(0, 0.34, 0) | mat(blade_steel)
+
+# Swept curved crossguard (quillon arms)
+_guard_path = bezier([(-0.18, 0.36, 0), (-0.07, 0.32, 0), (0.07, 0.32, 0), (0.18, 0.36, 0)], segs=20)
+_guard_prof = [(-0.016, -0.020), (0.016, -0.020), (0.012, 0.020), (-0.012, 0.020)]
+crossguard = sweep(_guard_prof, _guard_path)
+  | mat(guard_bronze)
+
+# Beveled center collar block with inset ruby gem
+collar = box(0.088, 0.064, 0.054)
+  | bevel(all, 0.009, segs=2)
+  | move(0, 0.33, 0)
+  | mat(guard_bronze)
+
+gem = icosphere(0.016, subdiv=2)
+  | scale(1.0, 1.25, 0.55)
+  | move(0, 0.33, 0.026)
+  | mirror(z)
+  | mat(gem_ruby)
+
+# Ergonomic bulged leather grip
+grip = cyl(0.022, 0.24, segs=20)
+  | bulge(y, 0.24, subdivs=2)
+  | scale(1.15, 1.0, 0.85)
+  | move(0, 0.19, 0)
+  | mat(grip_leather)
+
+# Decorative grip rings
+rings = [
+  torus(0.026, 0.005, major_segs=20, minor_segs=10) | scale(1.12, 1.0, 0.86) | move(0, y, 0) | mat(guard_bronze)
+  for y in [0.11, 0.19, 0.27]
+] | merge()
+
+# Turned lathe pommel seated at y = 0
+pommel = lathe([
+  (0.000, 0.000),
+  (0.028, 0.006),
+  (0.042, 0.028),
+  (0.036, 0.052),
+  (0.022, 0.068),
+  (0.000, 0.072)
+], segs=24) | ground() | mat(guard_bronze)
