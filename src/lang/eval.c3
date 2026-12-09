@@ -1938,6 +1938,15 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "displace":
 		case "unwrap":
 		case "uv_project":
+		case "add":
+		case "union":
+		case "cut":
+		case "subtract":
+		case "diff":
+		case "intersect":
+		case "common":
+		case "simplify_coplanar":
+		case "merge_coplanar":
 			return self.eval_mesh_op_builtin(prog, e, args, piped);
 
 		default:
@@ -3939,6 +3948,23 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "uv_project":
 			return self.eval_op_uv_project(prog, e, &target, rest);
+
+		case "add":
+		case "union":
+			return self.eval_op_boolean(prog, e, &target, rest, UNION);
+
+		case "cut":
+		case "subtract":
+		case "diff":
+			return self.eval_op_boolean(prog, e, &target, rest, SUBTRACT);
+
+		case "intersect":
+		case "common":
+			return self.eval_op_boolean(prog, e, &target, rest, INTERSECT);
+
+		case "simplify_coplanar":
+		case "merge_coplanar":
+			return self.eval_op_simplify_coplanar(prog, e, &target, rest);
 
 		default:
 			return EVAL_ERROR~;
@@ -7468,4 +7494,275 @@ fn Value? EvalCtx.eval_op_atlas(&self, Program* prog, Expr e, CallArg[] args, Va
 
 	foreach (mname : mod_names) result_add_modified_part(self.res, mname);
 	return val_none();
+}
+
+// --- Manifold CSG Boolean & Coplanar Simplification Operators ---
+
+fn Value? EvalCtx.csg_err(&self, sz line, sz col, String op_name, fault err)
+{
+	switch (err)
+	{
+		case mesh::CSG_NON_MANIFOLD_INPUT:
+			self.set_errorf(line, col, "%s(): boolean requires watertight manifold meshes", op_name);
+		case mesh::CSG_FAILED:
+			self.set_errorf(line, col, "%s(): boolean operation failed to produce a watertight manifold", op_name);
+		case mesh::CSG_INVALID_INPUT:
+			self.set_errorf(line, col, "%s(): boolean received empty or invalid mesh input", op_name);
+		default:
+			self.set_errorf(line, col, "%s(): boolean operation failed", op_name);
+	}
+	return EVAL_ERROR~;
+}
+
+fn void? EvalCtx.parse_bool_at_value(
+	&self,
+	Value* v,
+	sz line,
+	sz col,
+	String op_name,
+	bool* has_single,
+	Vec3d* single_out,
+	bool* has_batch,
+	List {Vec3d}* offsets_out)
+{
+	if (v.kind != TUPLE && v.kind != LIST)
+	{
+		self.set_errorf(line, col, "%s() 'at' must be a 3-tuple (x, y, z) or a list of 3-tuples", op_name);
+		return EVAL_ERROR~;
+	}
+
+	sz n = v.elems.len();
+	if (n == 0)
+	{
+		if (v.kind == LIST)
+		{
+			offsets_out.clear();
+			*has_batch = true;
+			return;
+		}
+		self.set_errorf(line, col, "%s() 'at' must be a 3-tuple (x, y, z) or a list of 3-tuples", op_name);
+		return EVAL_ERROR~;
+	}
+
+	// Distinguish a single 3-vector `(x, y, z)` / `[x, y, z]` from a list of 3-tuples `[(x, y, z), ...]`.
+	ValueKind first_kind = v.elems.get_ref(0).kind;
+	if (n == 3 && first_kind == NUMBER)
+	{
+		*single_out = self.expect_vec3(v, line, col, "boolean 'at' offset")!;
+		*has_single = true;
+		return;
+	}
+
+	if (v.kind == LIST || first_kind == TUPLE || first_kind == LIST)
+	{
+		self.expect_vec3_list(v, line, col, "boolean 'at' offsets", offsets_out)!;
+		*has_batch = true;
+		return;
+	}
+
+	self.set_errorf(line, col, "%s() 'at' must be a 3-tuple (x, y, z) or a list of 3-tuples", op_name);
+	return EVAL_ERROR~;
+}
+
+fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, CallArg[] args, BoolOp op) => @pool()
+{
+	String op_name = e.call.callee;
+	Value other_val;
+	defer other_val.free();
+	bool has_other = false;
+
+	bool has_single_at = false;
+	Vec3d single_at = { 0, 0, 0 };
+	bool has_batch_at = false;
+	List {Vec3d} offsets;
+	offsets.tinit();
+
+	bool merge_coplanar = true;
+	double coplanar_tol = 0.5;
+	bool custom_tol = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					if (has_other)
+					{
+						self.set_errorf(arg.line, arg.col, "Multiple values for '%s' mesh operand", op_name);
+						return EVAL_ERROR~;
+					}
+					other_val = v;
+					v = {};
+					has_other = true;
+				case 1:
+					if (v.kind == BOOL)
+					{
+						merge_coplanar = v.flag;
+					}
+					else
+					{
+						if (has_single_at || has_batch_at)
+						{
+							self.set_errorf(arg.line, arg.col, "Multiple values for '%s' 'at' offset", op_name);
+							return EVAL_ERROR~;
+						}
+						self.parse_bool_at_value(&v, arg.line, arg.col, op_name, &has_single_at, &single_at, &has_batch_at, &offsets)!;
+					}
+				case 2:
+					merge_coplanar = self.expect_bool(&v, arg.line, arg.col, "merge_coplanar")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "%s() accepts at most 3 positional arguments (other, at=..., merge_coplanar=true)", op_name);
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "other": case "cutter": case "tool": case "b": case "mesh":
+					if (has_other)
+					{
+						self.set_errorf(arg.line, arg.col, "Multiple values for '%s' mesh operand", op_name);
+						return EVAL_ERROR~;
+					}
+					other_val = v;
+					v = {};
+					has_other = true;
+				case "at": case "offset": case "offsets": case "pos":
+					if (has_single_at || has_batch_at)
+					{
+						self.set_errorf(arg.line, arg.col, "Multiple values for '%s' 'at' offset", op_name);
+						return EVAL_ERROR~;
+					}
+					self.parse_bool_at_value(&v, arg.line, arg.col, op_name, &has_single_at, &single_at, &has_batch_at, &offsets)!;
+				case "merge_coplanar": case "simplify":
+					merge_coplanar = self.expect_bool(&v, arg.line, arg.col, "merge_coplanar")!;
+				case "tol": case "coplanar_tol": case "tol_deg":
+					coplanar_tol = self.expect_num(&v, arg.line, arg.col, "coplanar tolerance")!;
+					custom_tol = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, op_name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_other)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires a mesh operand or part name", op_name);
+		return EVAL_ERROR~;
+	}
+	if (!math::is_finite(coplanar_tol) || coplanar_tol < 0.0 || coplanar_tol > 180.0)
+	{
+		self.set_errorf(e.line, e.col, "%s() coplanar tolerance must be in [0, 180] degrees", op_name);
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh* other_mesh = null;
+	if (other_val.kind == MESH)
+	{
+		other_mesh = &other_val.mesh;
+	}
+	else if (other_val.kind == STRING)
+	{
+		ScenePart*? part = self.ev.scene.find_part(other_val.str);
+		if (catch part)
+		{
+			self.set_errorf(e.line, e.col, "%s(): part '%s' not found in scene", op_name, other_val.str);
+			return EVAL_ERROR~;
+		}
+		other_mesh = &part.mesh;
+	}
+	else
+	{
+		self.set_errorf(e.line, e.col, "%s() operand must be a mesh or a part name string", op_name);
+		return EVAL_ERROR~;
+	}
+
+	BoolOptions opts = {
+		.merge_coplanar = merge_coplanar,
+		.coplanar_tol_deg = coplanar_tol,
+		.require_watertight_input = true,
+	};
+
+	if (has_batch_at)
+	{
+		if (offsets.len() == 0)
+		{
+			Value out = *target;
+			*target = {};
+			return out;
+		}
+		if (op != INTERSECT && merge_coplanar && !custom_tol)
+		{
+			PolyMesh? out = mesh::op_bool_batch(&target.mesh, other_mesh, offsets.array_view(), op, self.ev.allocator);
+			if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
+			return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+		}
+		// Sequential evaluation for `INTERSECT` (where batch-merging cutters would union them) or custom options.
+		PolyMesh cur = target.mesh.clone(self.ev.allocator);
+		defer (catch err) cur.free();
+		foreach (i, off : offsets)
+		{
+			if (i > 0 && cur.faces.len() == 0) break;
+			PolyMesh shifted = other_mesh.clone(self.ev.allocator);
+			defer shifted.free();
+			mesh::op_move(&shifted, off.x, off.y, off.z);
+			PolyMesh? next = mesh::op_boolean(&cur, &shifted, op, opts, self.ev.allocator);
+			if (catch err = next) return self.csg_err(e.line, e.col, op_name, err);
+			cur.free();
+			cur = next;
+		}
+		return val_mesh(cur, self.ev.allocator, target.smooth_set, target.pivot_set);
+	}
+
+	if (has_single_at)
+	{
+		PolyMesh shifted = other_mesh.clone(self.ev.allocator);
+		defer shifted.free();
+		mesh::op_move(&shifted, single_at.x, single_at.y, single_at.z);
+		PolyMesh? out = mesh::op_boolean(&target.mesh, &shifted, op, opts, self.ev.allocator);
+		if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
+		return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	}
+
+	PolyMesh? out = mesh::op_boolean(&target.mesh, other_mesh, op, opts, self.ev.allocator);
+	if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+fn Value? EvalCtx.eval_op_simplify_coplanar(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	String op_name = e.call.callee;
+	double tol = 0.5;
+	if (args.len > 1)
+	{
+		self.set_errorf(e.line, e.col, "%s() accepts at most 1 argument (tol=0.5)", op_name);
+		return EVAL_ERROR~;
+	}
+	if (args.len == 1)
+	{
+		if (args[0].name.len > 0 && args[0].name != "tol" && args[0].name != "tol_deg" && args[0].name != "angle")
+		{
+			self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for '%s'", args[0].name, op_name);
+			return EVAL_ERROR~;
+		}
+		Value v = self.eval_expr(prog, args[0].value)!;
+		defer v.free();
+		tol = self.expect_num(&v, args[0].line, args[0].col, "simplify_coplanar tol")!;
+	}
+	if (!math::is_finite(tol) || tol < 0.0 || tol > 180.0)
+	{
+		self.set_errorf(e.line, e.col, "%s() tolerance must be in [0, 180] degrees", op_name);
+		return EVAL_ERROR~;
+	}
+	PolyMesh out = mesh::op_merge_coplanar(&target.mesh, tol, self.ev.allocator);
+	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
 }

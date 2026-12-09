@@ -1,0 +1,34 @@
+# Mechanical Mounting Hub — Phase 4 Manifold CSG + Phase 3 Procedural PBR Showcase
+
+material bronze_hub = preset("weathered_copper", rust=0.58, wear=0.55)
+  | hex(scale=14, gap=0.09, bump=0.16, mask=step(abs(ny), 0.35))
+  | layer(color="#d8b890", rough=0.22, metal=0.95, bump=-0.04,
+          mask=smoothstep(0.32, 0.65, edge_wear * (0.60 + 0.60 * ridged(18, 3))))
+
+material bore_steel = preset("brushed_steel", wear=0.60, scratches=0.50)
+
+# Base octagonal/beveled flange plate with central boss unioned, then bored & bolted via batched CSG
+_plate = box(1.50, 0.22, 1.50)
+  | bevel(vertical, 0.22, segs=3)
+  | bevel(top_rim, 0.03, segs=2)
+
+_boss = cyl(0.46, 0.42, segs=32)
+  | bevel(top_rim, 0.035, segs=2)
+  | move(0, 0.14, 0)
+
+_bolt_positions = [
+  (cos(rad(i * 60)) * 0.56, 0.0, sin(rad(i * 60)) * 0.56)
+  for i in range(6)
+]
+
+_center_bore = cyl(0.24, 1.20, segs=32) | mat(bore_steel)
+_bolt_hole = cyl(0.085, 0.80, segs=20) | mat(bore_steel)
+_keyway = box(0.10, 1.20, 0.20) | move(0.24, 0.0, 0.0) | mat(bore_steel)
+
+hub = _plate
+  | mat(bronze_hub)
+  | add(_boss | mat(bronze_hub))
+  | cut(_center_bore)
+  | cut(_keyway)
+  | cut(_bolt_hole, at=_bolt_positions)
+  | ground()

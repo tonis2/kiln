@@ -1,9 +1,9 @@
 <*
  Progressive, token-efficient `.kiln` language documentation for AI agents.
 
- Agents request only the topic they need (`core`, `modeling`, `selectors`, `curves`,
- `deform`, `materials`, `presets`, `uv`, `expressions`, `mcp`) rather than loading
- the entire reference up front.
+ Agents request only the topic they need (`core`, `modeling`, `booleans`, `selectors`,
+ `curves`, `deform`, `materials`, `presets`, `uv`, `expressions`, `mcp`) rather than
+ loading the entire reference up front.
 *>
 module kiln::lang;
 
@@ -30,8 +30,9 @@ Newlines are ignored freely inside (...) and [...].
 ## Lists & Comprehensions
   latches = [latch() | move(x, 0.58, 0.41) for x in [-0.38, 0.38]] | merge()
   posts   = [post() | move(x, 0, 0) for x in range(-2, 3) if x != 0]
+  flange  = plate | cut(cyl(0.08, 0.5), at=[(cos(rad(i*60))*0.5, 0, sin(rad(i*60))*0.5) for i in range(6)])
 
-Topics: core (default), modeling, selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
+Topics: core (default), modeling, booleans, selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
 
 const String SPEC_MODELING =
 `# .kiln Modeling Reference
@@ -70,7 +71,45 @@ All geometry runs in double precision and preserves watertight outward CCW windi
   smooth(angle=35) / flat()                   # crease-angle smooth or flat shading
   mat(name, faces=...) / color(hex, faces=...)# whole-mesh or per-face material assignment
 
-See also: selectors, curves, deform, materials, presets, uv.`;
+## Booleans (CSG; see topic "booleans")
+  add(other, at=..., merge_coplanar=true)       # manifold union (alias: union)
+  cut(other, at=..., merge_coplanar=true)       # manifold subtract (aliases: subtract, diff)
+  intersect(other, at=..., merge_coplanar=true) # manifold intersection (alias: common)
+  simplify_coplanar(tol=0.5)                    # merge coplanar faces (alias: merge_coplanar)
+
+See also: booleans, selectors, curves, deform, materials, presets, uv.`;
+
+const String SPEC_BOOLEANS =
+`# .kiln Booleans (CSG) Reference
+Exact double-precision manifold CSG preserving per-face materials, outward CCW winding,
+and watertight 2-manifold topology. All boolean ops are pipeable (a | op(b)) or direct (op(a, b)).
+
+## Operators
+  add(other, at=..., merge_coplanar=true)       # union (a U b); alias: union
+  cut(other, at=..., merge_coplanar=true)       # difference (a \ b); aliases: subtract, diff
+  intersect(other, at=..., merge_coplanar=true) # intersection (a n b); alias: common
+  simplify_coplanar(tol=0.5)                    # merge coplanar faces into clean n-gons; alias: merge_coplanar
+
+## Operands & Placement (at=)
+  other             Mesh expression or string name of an existing scene part (e.g. cut("bolt"))
+  at=(x, y, z)      Shift a copy of 'other' by (x, y, z) before applying the boolean
+  at=[(x,y,z), ...] Batch multiple instances via list comprehensions:
+                      add/cut group disjoint offsets into fast batched CSG passes;
+                      intersect applies each offset sequentially.
+  merge_coplanar    True (default) simplifies coplanar same-material regions into clean n-gons
+                    so downstream bevel(sharp, ...) works cleanly; false keeps raw triangulation.
+
+## Examples
+  flange = box(1.6, 0.2, 1.6)
+    | bevel(vertical, 0.18, segs=3)
+    | cut(cyl(0.32, 0.6))
+    | cut(cyl(0.08, 0.6), at=[(cos(rad(i * 60)) * 0.56, 0, sin(rad(i * 60)) * 0.56) for i in range(6)])
+  dice    = box(1.0) | intersect(sphere(0.68))
+  bracket = box(1.2, 1.2, 0.4) | cut(box(0.8, 0.8, 0.8), at=(0.3, 0.3, 0)) | bevel(sharp, 0.04, segs=2)
+
+## Requirements & Rollback
+  Both operands must be watertight 2-manifold solids (open meshes like plane() fail cleanly
+  with "boolean requires watertight manifold meshes" and roll back the scene transactionally).`;
 
 const String SPEC_SELECTORS =
 `# .kiln Selectors Reference
@@ -253,8 +292,8 @@ const String SPEC_EXPRESSIONS =
 
 const String SPEC_MCP =
 `# .kiln MCP Agent Workflow
-1. Discover progressively: call inspect(topic="core"), then load "modeling", "selectors",
-   "curves", "deform", "materials", "presets", "uv", or "expressions" only as needed.
+1. Discover progressively: call inspect(topic="core"), then load "modeling", "booleans",
+   "selectors", "curves", "deform", "materials", "presets", "uv", or "expressions" only as needed.
 2. Build iteratively: evaluate .kiln scripts or incremental statements; failed runs
    roll back scene, variables, macros, and compiled Tex-Pipe shaders atomically.
 3. Verify geometry: inspect part bounds (min/max/size), has_uvs, procedural materials,
@@ -266,12 +305,12 @@ const String SPEC_MCP =
    with bake_res and optional maps_dir (Y-up meters, TEXCOORD_0, MikkTSpace TANGENT, embedded PNG PBR maps).`;
 
 const String SPEC_UNKNOWN =
-`Unknown spec topic. Valid topics: core (default), modeling, selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
+`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
 
 <*
  Return concise `.kiln` reference documentation for a progressive disclosure topic.
 
- @param [in] topic : "Topic name ('', 'core', 'modeling', 'selectors', 'curves', 'deform', 'materials', 'presets', 'uv', 'expressions', 'mcp')"
+ @param [in] topic : "Topic name ('', 'core', 'modeling', 'booleans', 'csg', 'selectors', 'curves', 'deform', 'materials', 'presets', 'uv', 'expressions', 'mcp')"
 
  @return "Static reference text (borrowed; do not free)"
 *>
@@ -282,6 +321,8 @@ fn String get_spec(String topic = "")
 		case "":
 		case "core":        return SPEC_CORE;
 		case "modeling":    return SPEC_MODELING;
+		case "booleans":
+		case "csg":         return SPEC_BOOLEANS;
 		case "selectors":   return SPEC_SELECTORS;
 		case "curves":      return SPEC_CURVES;
 		case "deform":      return SPEC_DEFORM;
