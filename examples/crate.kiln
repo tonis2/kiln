@@ -1,0 +1,73 @@
+# Sci-Fi Supply Crate — Phase 1 kiln example (native Y-up, meters)
+
+material hull_olive = pbr(color="#4a5842", rough=0.48, metal=0.18)
+material frame_dark = preset("cast_iron")
+material latch_steel = preset("brushed_steel")
+material stripe_amber = pbr(color="#dfa320", rough=0.34, metal=0.10)
+material led_green = pbr(color="#102b14", rough=0.20, metal=0.0)
+  | emissive(color="#35ff6b", strength=3.2)
+
+# Reusable corner bumper & latch macros
+def bumper(s=0.14, h=0.64) =
+  box(s, h, s) | mat(frame_dark)
+
+def latch(w=0.09, h=0.16, d=0.045) =
+  box(w, h, d) | mat(latch_steel)
+
+def handle_grip(r=0.022, span=0.22) =
+  capsule(r, span, axis=z) | mat(latch_steel)
+
+# Main crate body seated at y = 0
+body = box(1.20, 0.58, 0.80)
+  | ground()
+  | mat(hull_olive)
+
+# Corner protective bumpers (mirrored across X and Z)
+_corner = bumper(0.13, 0.60)
+  | move(0.56, 0.30, 0.36)
+bumpers = _corner
+  | mirror(x)
+  | mirror(z)
+  | ground()
+
+# Hazard accent band around middle
+band = box(1.21, 0.065, 0.81)
+  | move(0.0, 0.36, 0.0)
+  | mat(stripe_amber)
+
+# Stacked lid on top of body
+lid = box(1.24, 0.11, 0.84)
+  | on(body, gap=0.004)
+  | mat(hull_olive)
+
+# Top lid ribs via list comprehension
+ribs = [
+  box(0.07, 0.035, 0.78) | move(x, lid.max.y + 0.0175, 0.0) | mat(frame_dark)
+  for x in [-0.42, -0.14, 0.14, 0.42]
+] | merge()
+
+# Front latches + emissive status LED
+latches = [
+  latch() | move(x, 0.57, 0.415)
+  for x in [-0.34, 0.34]
+] | merge()
+
+led_bezel = cyl(0.032, 0.02, axis=z)
+  | move(0.0, 0.47, 0.405)
+  | mat(frame_dark)
+
+led = sphere(0.022, segs=16, rings=12)
+  | move(0.0, 0.47, 0.414)
+  | mat(led_green)
+
+# Side carry handles
+handles = handle_grip()
+  | move(0.625, 0.34, 0.0)
+  | mirror(x)
+
+# Four rubber feet at bottom corners
+feet = cyl(0.06, 0.04, axis=y)
+  | move(0.46, 0.02, 0.28)
+  | mirror(x)
+  | mirror(z)
+  | mat(preset("rubber_tire"))

@@ -1,0 +1,20 @@
+{
+	"langrev": "1",
+	"warnings": ["no-unused"],
+	"authors": [],
+	"version": "0.1.0",
+	"dependency-search-paths": ["lib"],
+	"dependencies": ["gltf", "image", "collision", "mcp"],
+	"features": [],
+	"wincrt": "dynamic",
+	"script-dir": "./",
+	"test-sources": ["test/**"],
+	"targets": {
+		"kiln": {
+			"type": "executable",
+			"opt": "O1",
+			"sources": ["src/**"]
+		}
+	},
+	"output": "./build"
+}

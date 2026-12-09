@@ -1,0 +1,8 @@
+build/
+obj/
+*.o
+*.obj
+*.glb
+*.png
+.DS_Store
+plan.md

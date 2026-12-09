@@ -1,0 +1,590 @@
+<*
+ Double-precision polygonal mesh (`PolyMesh`) and triangulated float render snapshot (`TriMesh`).
+
+ Faces are stored as slices into a single flat `face_verts` buffer so n-gons survive
+ modeling ops (`bevel`, `inset`, `subsurf`) without per-face heap allocations.
+*>
+module kiln::mesh;
+
+import std::collections::list;
+import std::collections::map;
+import std::math;
+import std::math::vector;
+import kiln::kmath;
+
+<* Index into `Scene.materials`; `0` is always the default neutral grey material. *>
+typedef MatId @constinit = uint;
+
+<* Principal coordinate axis in native Y-up space. *>
+enum Axis : char
+{
+	X,
+	Y,
+	Z,
+}
+
+<* Alignment anchor along an axis. *>
+enum AlignMode : char
+{
+	MIN,
+	CENTER,
+	MAX,
+}
+
+<* Export origin placement mode for a part's glTF node. *>
+enum PivotMode : char
+{
+	ORIGIN,
+	CENTER,
+	BASE,
+	CUSTOM,
+}
+
+<* One polygon face slicing `PolyMesh.face_verts[start:count]`. *>
+struct Face
+{
+	sz start;        // first index in `PolyMesh.face_verts`
+	sz count;        // vertex count (>= 3)
+	MatId material;  // material slot for this face
+}
+
+<*
+ Double-precision n-gon mesh. Owns its lists through `allocator`.
+*>
+struct PolyMesh
+{
+	Allocator allocator;         // owner of all dynamic buffers
+	List {Vec3d} verts;          // 3D vertices in native Y-up meters
+	List {uint} face_verts;      // flat polygon loop vertex indices
+	List {Face} faces;           // face descriptors into `face_verts`
+	List {Vec2f} uvs;            // optional per-corner UVs (empty or matches `face_verts.len()`)
+	bool smooth_shading;         // false = flat face normals, true = angle-weighted smooth normals
+	float smooth_angle_deg;      // crease threshold in degrees when `smooth_shading` is true
+	Vec3d pivot;                 // local export origin in mesh space
+}
+
+<*
+ Triangulated single-precision mesh ready for glTF export, software preview, or BVH build.
+ Vertices are already split along flat/crease/UV seams so every vertex has one normal.
+*>
+struct TriMesh
+{
+	Allocator allocator;         // owner of all buffers
+	List {Vec3f} positions;      // vertex positions in Y-up meters
+	List {Vec3f} normals;        // unit vertex normals
+	List {Vec2f} uvs;            // optional vertex UVs (empty if source had no UVs)
+	List {Vec4f} tangents;       // optional vertex tangents (populated in Phase 3)
+	List {uint} indices;         // triangle indices (`3 * tri_count`)
+	List {MatId} tri_materials;  // material id per triangle (`tri_count`)
+}
+
+<*
+ Initialize an empty `PolyMesh` backed by `allocator`.
+ @param [&inout] self : "Mesh to initialize"
+ @param [&inout] allocator : "Allocator for mesh buffers"
+*>
+fn void PolyMesh.init(&self, Allocator allocator)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.verts.init(allocator);
+	self.face_verts.init(allocator);
+	self.faces.init(allocator);
+	self.uvs.init(allocator);
+	self.smooth_shading = true;
+	self.smooth_angle_deg = 35.0f;
+}
+
+<*
+ Release all memory owned by `self`.
+ @param [&inout] self : "Mesh to free"
+*>
+fn void PolyMesh.free(&self)
+{
+	self.verts.free();
+	self.face_verts.free();
+	self.faces.free();
+	self.uvs.free();
+}
+
+<*
+ Remove all geometry while keeping allocated capacity.
+ @param [&inout] self : "Mesh to clear"
+*>
+fn void PolyMesh.clear(&self)
+{
+	self.verts.clear();
+	self.face_verts.clear();
+	self.faces.clear();
+	self.uvs.clear();
+}
+
+<*
+ Deep-copy `self` using `allocator`.
+ @param [&in] self : "Source mesh"
+ @param [&inout] allocator : "Allocator for the copy"
+ @return "Independent copy of `self`"
+*>
+fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
+{
+	PolyMesh copy;
+	copy.init(allocator);
+	copy.verts.push_all(self.verts.array_view());
+	copy.face_verts.push_all(self.face_verts.array_view());
+	copy.faces.push_all(self.faces.array_view());
+	copy.uvs.push_all(self.uvs.array_view());
+	copy.smooth_shading = self.smooth_shading;
+	copy.smooth_angle_deg = self.smooth_angle_deg;
+	copy.pivot = self.pivot;
+	return copy;
+}
+
+<*
+ Append a vertex and return its index.
+ @param [&inout] self : "Target mesh"
+ @param p : "Vertex position in Y-up meters"
+ @return "New vertex index"
+*>
+fn uint PolyMesh.add_vert(&self, Vec3d p)
+{
+	self.verts.push(p);
+	return (uint)(self.verts.len() - 1);
+}
+
+<*
+ Append a polygon face referencing existing vertex indices.
+ @param [&inout] self : "Target mesh"
+ @param [in] indices : "CCW vertex indices (`indices.len >= 3`)"
+ @param mat : "Material slot id"
+ @require indices.len >= 3 : "Face needs at least three vertices"
+*>
+fn void PolyMesh.add_face(&self, uint[] indices, MatId mat = 0)
+{
+	sz start = self.face_verts.len();
+	self.face_verts.push_all(indices);
+	self.faces.push({ .start = start, .count = indices.len, .material = mat });
+}
+
+<*
+ Return the borrowed slice of vertex indices belonging to `face_idx`.
+ @param [&in] self : "Mesh to query"
+ @param face_idx : "Face index"
+ @require face_idx >= 0 && face_idx < self.faces.len() : "Face index out of range"
+ @return "Borrowed slice of vertex indices; invalid after adding faces"
+*>
+fn uint[] PolyMesh.face_indices(&self, sz face_idx) @inline
+{
+	Face f = self.faces[face_idx];
+	return self.face_verts.array_view()[f.start:f.count];
+}
+
+<*
+ Compute the unit outward normal of `face_idx` via Newell's method (robust for n-gons).
+ @param [&in] self : "Mesh to query"
+ @param face_idx : "Face index"
+ @require face_idx >= 0 && face_idx < self.faces.len() : "Face index out of range"
+ @return "Unit normal or zero vector for degenerate faces"
+*>
+fn Vec3d PolyMesh.face_normal(&self, sz face_idx)
+{
+	uint[] loop = self.face_indices(face_idx);
+	Vec3d n = { 0, 0, 0 };
+	sz count = loop.len;
+	for (sz i = 0; i < count; i++)
+	{
+		Vec3d a = self.verts[loop[i]];
+		Vec3d b = self.verts[loop[(i + 1) % count]];
+		n.x += (a.y - b.y) * (a.z + b.z);
+		n.y += (a.z - b.z) * (a.x + b.x);
+		n.z += (a.x - b.x) * (a.y + b.y);
+	}
+	return kmath::vec3d_safe_norm(n);
+}
+
+<*
+ Compute the area of `face_idx` by projecting onto its Newell normal.
+ @param [&in] self : "Mesh to query"
+ @param face_idx : "Face index"
+ @require face_idx >= 0 && face_idx < self.faces.len() : "Face index out of range"
+ @return "Non-negative face area"
+*>
+fn double PolyMesh.face_area(&self, sz face_idx)
+{
+	uint[] loop = self.face_indices(face_idx);
+	if (loop.len < 3) return 0.0;
+	Vec3d sum = { 0, 0, 0 };
+	Vec3d origin = self.verts[loop[0]];
+	for (sz i = 1; i + 1 < loop.len; i++)
+	{
+		Vec3d e1 = self.verts[loop[i]] - origin;
+		Vec3d e2 = self.verts[loop[i + 1]] - origin;
+		sum += e1.cross(e2);
+	}
+	return 0.5 * std::math::sqrt(sum.dot(sum));
+}
+
+<*
+ Compute the axis-aligned bounding box of all vertices in `self`.
+ @param [&in] self : "Mesh to bound"
+ @return "Bounding box (invalid if mesh has no vertices)"
+*>
+fn Aabb3d PolyMesh.aabb(&self)
+{
+	Aabb3d box;
+	foreach (v : self.verts) box.expand(v);
+	return box;
+}
+
+<*
+ Count triangles produced by fan-triangulating every polygon face.
+ @param [&in] self : "Mesh to inspect"
+ @return "Total triangle count"
+*>
+fn sz PolyMesh.tri_count(&self)
+{
+	sz tris = 0;
+	foreach (f : self.faces)
+	{
+		if (f.count >= 3) tris += f.count - 2;
+	}
+	return tris;
+}
+
+<*
+ Assign material slot `mat` to every face in `self`.
+ @param [&inout] self : "Target mesh"
+ @param mat : "Material slot id"
+*>
+fn void PolyMesh.set_material(&self, MatId mat)
+{
+	foreach (&f : self.faces) f.material = mat;
+}
+
+<*
+ Reverse every face's vertex loop (flips inward/outward winding).
+ @param [&inout] self : "Target mesh"
+*>
+fn void PolyMesh.flip_winding(&self)
+{
+	bool has_uvs = self.uvs.len() == self.face_verts.len() && self.uvs.len() > 0;
+	foreach (f : self.faces)
+	{
+		for (sz i = 0; i < f.count / 2; i++)
+		{
+			sz a = f.start + i;
+			sz b = f.start + f.count - 1 - i;
+			uint tmp = self.face_verts[a];
+			self.face_verts[a] = self.face_verts[b];
+			self.face_verts[b] = tmp;
+			if (has_uvs)
+			{
+				Vec2f u = self.uvs[a];
+				self.uvs[a] = self.uvs[b];
+				self.uvs[b] = u;
+			}
+		}
+	}
+}
+
+<*
+ Transform all vertices (and `pivot`) by `m`, flipping winding if `m` mirrors space.
+ @param [&inout] self : "Mesh to transform in place"
+ @param m : "4x4 affine transform"
+*>
+fn void PolyMesh.transform(&self, Mat4d m)
+{
+	foreach (&v : self.verts) *v = m.mul_point(*v);
+	self.pivot = m.mul_point(self.pivot);
+	if (m.det3() < 0.0) self.flip_winding();
+}
+
+<*
+ Append another mesh's vertices and faces into `self`.
+ @param [&inout] self : "Destination mesh"
+ @param [&in] other : "Source mesh to append"
+*>
+fn void PolyMesh.append(&self, PolyMesh* other)
+{
+	if (other.verts.len() == 0 || other.faces.len() == 0) return;
+	uint base_vert = (uint)self.verts.len();
+	bool self_has_uv = self.uvs.len() == self.face_verts.len() && self.face_verts.len() > 0;
+	bool other_has_uv = other.uvs.len() == other.face_verts.len() && other.face_verts.len() > 0;
+
+	// Only preserve UVs when every part carries them; partial UVs are dropped until unwrap.
+	if (self_has_uv != other_has_uv && self.face_verts.len() > 0)
+	{
+		self.uvs.clear();
+		self_has_uv = false;
+	}
+
+	self.verts.push_all(other.verts.array_view());
+	foreach (f : other.faces)
+	{
+		sz start = self.face_verts.len();
+		for (sz i = 0; i < f.count; i++)
+		{
+			self.face_verts.push(other.face_verts[f.start + i] + base_vert);
+			if (other_has_uv && (self_has_uv || start == 0))
+			{
+				self.uvs.push(other.uvs[f.start + i]);
+			}
+		}
+		self.faces.push({ .start = start, .count = f.count, .material = f.material });
+	}
+}
+
+fn ulong cell_hash_key(long ix, long iy, long iz) @private @inline
+{
+	ulong hx = (ulong)ix * 73856093;
+	ulong hy = (ulong)iy * 19349663;
+	ulong hz = (ulong)iz * 83492791;
+	return kmath::splitmix64(hx ^ hy ^ hz);
+}
+
+<*
+ Weld coincident vertices within `eps` and drop faces that collapse below 3 distinct vertices.
+ @param [&inout] self : "Mesh to weld in place"
+ @param eps : "Distance tolerance in meters"
+ @require eps > 0.0 : "Weld tolerance must be positive"
+*>
+fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
+{
+	if (self.verts.len() == 0) return;
+
+	double inv_eps = 1.0 / eps;
+	List {Vec3d} new_verts;
+	new_verts.tinit(self.verts.len());
+
+	// Spatial hash bucket: map quantized cell -> index into `bucket_heads`.
+	HashMap {ulong, sz} cell_head;
+	cell_head.tinit(self.verts.len() * 2 + 16);
+	List {sz} vert_next;
+	vert_next.tinit(self.verts.len());
+
+	uint[] remap = alloc::new_array(tmem, uint, self.verts.len());
+	double eps_sq = eps * eps;
+
+	foreach (vi, p : self.verts)
+	{
+		long cx = (long)std::math::floor(p.x * inv_eps);
+		long cy = (long)std::math::floor(p.y * inv_eps);
+		long cz = (long)std::math::floor(p.z * inv_eps);
+
+		uint found_idx = (uint)new_verts.len();
+		bool matched = false;
+
+		for (long dx = -1; dx <= 1 && !matched; dx++)
+		{
+			for (long dy = -1; dy <= 1 && !matched; dy++)
+			{
+				for (long dz = -1; dz <= 1 && !matched; dz++)
+				{
+					ulong key = cell_hash_key(cx + dx, cy + dy, cz + dz);
+					if (try head = cell_head[key])
+					{
+						sz cur = head;
+						while (cur >= 0)
+						{
+							Vec3d q = new_verts[cur];
+							Vec3d diff = p - q;
+							if (diff.dot(diff) <= eps_sq)
+							{
+								found_idx = (uint)cur;
+								matched = true;
+								break;
+							}
+							cur = vert_next[cur];
+						}
+					}
+				}
+			}
+		}
+
+		if (!matched)
+		{
+			ulong key = cell_hash_key(cx, cy, cz);
+			sz prev = cell_head[key] ?? -1;
+			sz idx = new_verts.len();
+			new_verts.push(p);
+			vert_next.push(prev);
+			cell_head[key] = idx;
+			found_idx = (uint)idx;
+		}
+		remap[vi] = found_idx;
+	}
+
+	bool has_uvs = self.uvs.len() == self.face_verts.len() && self.uvs.len() > 0;
+	List {uint} new_fverts;
+	new_fverts.tinit(self.face_verts.len());
+	List {Vec2f} new_uvs;
+	new_uvs.tinit(has_uvs ? self.uvs.len() : 0);
+	List {Face} new_faces;
+	new_faces.tinit(self.faces.len());
+
+	List {uint} scratch;
+	scratch.tinit(16);
+	List {Vec2f} scratch_uv;
+	scratch_uv.tinit(16);
+
+	foreach (f : self.faces)
+	{
+		scratch.clear();
+		scratch_uv.clear();
+		for (sz i = 0; i < f.count; i++)
+		{
+			uint v = remap[self.face_verts[f.start + i]];
+			if (scratch.len() > 0 && scratch[^1] == v) continue;
+			scratch.push(v);
+			if (has_uvs) scratch_uv.push(self.uvs[f.start + i]);
+		}
+		while (scratch.len() > 1 && scratch[^1] == scratch[0])
+		{
+			(void)scratch.pop();
+			if (has_uvs) (void)scratch_uv.pop();
+		}
+		if (scratch.len() < 3) continue;
+
+		sz start = new_fverts.len();
+		new_fverts.push_all(scratch.array_view());
+		if (has_uvs) new_uvs.push_all(scratch_uv.array_view());
+		new_faces.push({ .start = start, .count = scratch.len(), .material = f.material });
+	}
+
+	self.verts.clear();
+	self.verts.push_all(new_verts.array_view());
+	self.face_verts.clear();
+	self.face_verts.push_all(new_fverts.array_view());
+	self.faces.clear();
+	self.faces.push_all(new_faces.array_view());
+	self.uvs.clear();
+	if (has_uvs) self.uvs.push_all(new_uvs.array_view());
+}
+
+<*
+ Initialize an empty `TriMesh` backed by `allocator`.
+ @param [&inout] self : "Triangle mesh to initialize"
+ @param [&inout] allocator : "Allocator for mesh buffers"
+*>
+fn void TriMesh.init(&self, Allocator allocator)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.positions.init(allocator);
+	self.normals.init(allocator);
+	self.uvs.init(allocator);
+	self.tangents.init(allocator);
+	self.indices.init(allocator);
+	self.tri_materials.init(allocator);
+}
+
+<*
+ Release all buffers owned by `self`.
+ @param [&inout] self : "Triangle mesh to free"
+*>
+fn void TriMesh.free(&self)
+{
+	self.positions.free();
+	self.normals.free();
+	self.uvs.free();
+	self.tangents.free();
+	self.indices.free();
+	self.tri_materials.free();
+}
+
+<*
+ Triangulate `self` into a render/export-ready `TriMesh` with either flat or
+ crease-angle-weighted smooth vertex normals.
+
+ @param [&in] self : "Source polygonal mesh"
+ @param [&inout] allocator : "Allocator for the returned `TriMesh`"
+ @return "Owned triangulated mesh"
+*>
+fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
+{
+	TriMesh out;
+	out.init(allocator);
+	if (self.faces.len() == 0 || self.verts.len() == 0) return out;
+
+	bool has_uvs = self.uvs.len() == self.face_verts.len() && self.uvs.len() > 0;
+	sz face_count = self.faces.len();
+
+	// Precompute face normals once in scratch memory.
+	Vec3d[] fnormals = alloc::new_array(tmem, Vec3d, face_count);
+	for (sz fi = 0; fi < face_count; fi++) fnormals[fi] = self.face_normal(fi);
+
+	// For smooth shading, build vertex -> incident face adjacency list.
+	sz[] vert_face_head = {};
+	sz[] face_corner_next = {};
+	sz[] face_corner_face = {};
+	double cos_thresh = 1.0;
+
+	if (self.smooth_shading)
+	{
+		cos_thresh = math::cos(kmath::deg_to_rad((double)self.smooth_angle_deg));
+		vert_face_head = alloc::new_array(tmem, sz, self.verts.len());
+		foreach (&h : vert_face_head) *h = -1;
+		face_corner_next = alloc::new_array(tmem, sz, self.face_verts.len());
+		face_corner_face = alloc::new_array(tmem, sz, self.face_verts.len());
+
+		for (sz fi = 0; fi < face_count; fi++)
+		{
+			Face f = self.faces[fi];
+			for (sz k = 0; k < f.count; k++)
+			{
+				sz slot = f.start + k;
+				uint vi = self.face_verts[slot];
+				face_corner_next[slot] = vert_face_head[vi];
+				face_corner_face[slot] = fi;
+				vert_face_head[vi] = slot;
+			}
+		}
+	}
+
+	for (sz fi = 0; fi < face_count; fi++)
+	{
+		Face f = self.faces[fi];
+		if (f.count < 3) continue;
+		Vec3d fn_d = fnormals[fi];
+		uint base_out = (uint)out.positions.len();
+
+		for (sz k = 0; k < f.count; k++)
+		{
+			sz slot = f.start + k;
+			uint vi = self.face_verts[slot];
+			Vec3d n = fn_d;
+
+			if (self.smooth_shading)
+			{
+				Vec3d acc = { 0, 0, 0 };
+				sz cur = vert_face_head[vi];
+				while (cur >= 0)
+				{
+					sz adj_fi = face_corner_face[cur];
+					Vec3d adj_n = fnormals[adj_fi];
+					if (fn_d.dot(adj_n) >= cos_thresh)
+					{
+						acc += adj_n;
+					}
+					cur = face_corner_next[cur];
+				}
+				Vec3d smoothed = kmath::vec3d_safe_norm(acc);
+				if (smoothed.dot(smoothed) > 0.5) n = smoothed;
+			}
+
+			out.positions.push(kmath::vec3d_to_f(self.verts[vi] - self.pivot));
+			out.normals.push(kmath::vec3d_to_f(n));
+			if (has_uvs) out.uvs.push(self.uvs[slot]);
+		}
+
+		// Fan-triangulate convex / star-shaped n-gon faces.
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			out.indices.push(base_out);
+			out.indices.push(base_out + (uint)k);
+			out.indices.push(base_out + (uint)(k + 1));
+			out.tri_materials.push(f.material);
+		}
+	}
+
+	return out;
+}

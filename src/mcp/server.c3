@@ -1,0 +1,1019 @@
+<*
+ MCP server exposing `kiln` through four fused, token-lean tools (`eval`, `inspect`,
+ `export`, `tx`) over stdio or local loopback HTTP (`127.0.0.1:<port>/mcp`).
+*>
+module kiln::server;
+
+import std::collections::list;
+import std::collections::object;
+import std::encoding::base64;
+import std::io;
+import std::io::path;
+import std::math;
+import std::thread;
+import mcp;
+import kiln::kmath;
+import kiln::mesh;
+import kiln::glb;
+import kiln::preview;
+import kiln::lang;
+
+<* Semantic version reported by the CLI and MCP `initialize` handshake. *>
+const String KILN_VERSION = "0.1.0";
+
+<* MCP tool handler error excuses. *>
+excuse TOOL_BAD_ARGS, TOOL_FAILED, TOOL_PATH_FORBIDDEN;
+
+<* Contact tolerance in meters for AABB ground and neighbor lint checks. *>
+const double LINT_TOUCH_EPS @private = 1e-3;
+
+<*
+ Host state passed to MCP tool handlers. Must outlive the `mcp::Server`.
+*>
+struct ServerHost
+{
+	<* Active `.kiln` evaluator owning the scene, variables, macros, and checkpoints. *>
+	lang::Evaluator* evaluator;
+	<* Optional directory sandbox for file writes; empty means unrestricted. *>
+	String root_dir;
+}
+
+const String SCHEMA_EVAL @private =
+	`{"type":"object","properties":{`
+	`"code":{"type":"string","description":"The .kiln script or incremental statements to execute."},`
+	`"source":{"type":"string","description":"Alias of code."},`
+	`"preview":{"type":"boolean","description":"Render and attach a studio preview PNG when visible parts exist (default true)."},`
+	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Preview camera preset (default quad)."},`
+	`"width":{"type":"integer","description":"Preview width in pixels, clamped to 64..2048 (default 512)."},`
+	`"height":{"type":"integer","description":"Preview height in pixels, clamped to 64..2048 (default 512)."},`
+	`"wireframe":{"type":"boolean","description":"Overlay triangle wireframe edges on the preview (default false)."},`
+	`"export_path":{"type":"string","description":"Optional .glb path to export immediately when eval succeeds."},`
+	`"merge":{"type":"boolean","description":"Merge all visible parts into one glTF mesh/node when exporting (default false)."}`
+	`},"anyOf":[{"required":["code"]},{"required":["source"]}]}`;
+
+const String SCHEMA_INSPECT @private =
+	`{"type":"object","properties":{`
+	`"part":{"type":"string","description":"Optional part name to inspect; omit for all visible parts."},`
+	`"topic":{"type":"string","enum":["core","modeling","materials","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
+	`"lint":{"type":"boolean","description":"Include geometric and assembly lint checks (default false)."}`
+	`}}`;
+
+const String SCHEMA_EXPORT @private =
+	`{"type":"object","properties":{`
+	`"path":{"type":"string","description":"Destination .glb file path."},`
+	`"part":{"type":"string","description":"Optional part name to export; omit for all visible parts."},`
+	`"merge":{"type":"boolean","description":"Merge visible parts into one glTF mesh/node (default false)."},`
+	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
+	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."}`
+	`},"required":["path"]}`;
+
+const String SCHEMA_TX @private =
+	`{"type":"object","properties":{`
+	`"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"],"description":"Transaction action to execute."},`
+	`"tag":{"type":"string","description":"Checkpoint tag name (required for checkpoint and rollback)."}`
+	`},"required":["action"]}`;
+
+<*
+ Build an `mcp::Server` wired to `host` with the `eval`, `inspect`, `export`, and `tx` tools.
+
+ @param [&inout] host : "Host state owning the evaluator and optional write sandbox; must outlive the server"
+
+ @return "Configured MCP server ready for `handle_message`, `serve`, or `Listener.pump`"
+*>
+fn mcp::Server new_mcp_server(ServerHost* host)
+{
+	mcp::Server server = mcp::new_server({
+		.name = "kiln",
+		.version = KILN_VERSION,
+	});
+
+	server.add_tool({
+		.name = "eval",
+		.description = "Execute a .kiln modeling script transactionally against the persistent scene "
+			"(rolls back atomically on error). Returns a JSON report with part stats and, by default, "
+			"a studio preview PNG. Optionally exports .glb in the same call.",
+		.input_schema = SCHEMA_EVAL,
+		.handler = &tool_eval,
+		.user_data = host,
+		.raw_content = true,
+	});
+
+	server.add_tool({
+		.name = "inspect",
+		.description = "Inspect scene topology, bounds, volume, materials, and optional geometry/assembly lint "
+			"checks — or pass `topic` (core, modeling, materials, expressions, mcp) to read concise .kiln docs.",
+		.input_schema = SCHEMA_INSPECT,
+		.handler = &tool_inspect,
+		.user_data = host,
+	});
+
+	server.add_tool({
+		.name = "export",
+		.description = "Export visible scene geometry (or a single named part) to a binary glTF 2.0 (.glb) file, "
+			"and optionally write a rendered studio preview PNG.",
+		.input_schema = SCHEMA_EXPORT,
+		.handler = &tool_export,
+		.user_data = host,
+	});
+
+	server.add_tool({
+		.name = "tx",
+		.description = "Manage scene transaction state: save a named checkpoint, roll back to one, "
+			"undo the last eval/rollback, or reset the scene completely.",
+		.input_schema = SCHEMA_TX,
+		.handler = &tool_tx,
+		.user_data = host,
+	});
+
+	return server;
+}
+
+<*
+ Run the MCP JSON-RPC server over stdin/stdout until EOF.
+
+ @param [&inout] host : "Server host owning the evaluator"
+*>
+fn void serve_stdio(ServerHost* host)
+{
+	mcp::Server server = new_mcp_server(host);
+	server.serve();
+}
+
+<*
+ Run the MCP server on loopback HTTP (`127.0.0.1:<port>/mcp`) until stopped.
+
+ @param [&inout] host : "Server host owning the evaluator"
+ @param port : "TCP port to bind on 127.0.0.1 (`1..65535`)"
+
+ @return? TOOL_BAD_ARGS, mcp::Listener.start!
+*>
+fn void? serve_http(ServerHost* host, int port)
+{
+	if (port <= 0 || port > 65535) return TOOL_BAD_ARGS~;
+
+	mcp::Server server = new_mcp_server(host);
+	mcp::Listener listener;
+	listener.start(port)!;
+	defer listener.stop();
+
+	io::eprintfn("kiln %s MCP HTTP server listening on http://127.0.0.1:%d/mcp", KILN_VERSION, port);
+
+	while (listener.listening())
+	{
+		if (listener.pump(&server) == 0)
+		{
+			(void)thread::sleep_ms(5);
+		}
+	}
+}
+
+// ============================================================================
+// JSON formatting helpers
+// ============================================================================
+
+fn void append_json_string(DString* out, String text) @private
+{
+	out.append_char('"');
+	mcp::json_escape_into(out, text);
+	out.append_char('"');
+}
+
+fn void append_json_num(DString* out, double v) @private
+{
+	if (!math::is_finite(v) || math::abs(v) < 1e-12)
+	{
+		out.append_char('0');
+		return;
+	}
+	out.appendf("%.6g", v);
+}
+
+fn void append_json_vec3(DString* out, Vec3d v) @private
+{
+	out.append_char('[');
+	append_json_num(out, v.x);
+	out.append_char(',');
+	append_json_num(out, v.y);
+	out.append_char(',');
+	append_json_num(out, v.z);
+	out.append_char(']');
+}
+
+fn void append_json_vec3f(DString* out, Vec3f v) @private
+{
+	out.append_char('[');
+	append_json_num(out, (double)v.x);
+	out.append_char(',');
+	append_json_num(out, (double)v.y);
+	out.append_char(',');
+	append_json_num(out, (double)v.z);
+	out.append_char(']');
+}
+
+fn void append_json_vec4f(DString* out, Vec4f v) @private
+{
+	out.append_char('[');
+	append_json_num(out, (double)v.x);
+	out.append_char(',');
+	append_json_num(out, (double)v.y);
+	out.append_char(',');
+	append_json_num(out, (double)v.z);
+	out.append_char(',');
+	append_json_num(out, (double)v.w);
+	out.append_char(']');
+}
+
+fn void append_export_stats_fields(DString* out, String path_str, GlbExportStats stats) @private
+{
+	out.append_string(`"path":`);
+	append_json_string(out, path_str);
+	out.appendf(
+		`,"nodes":%d,"meshes":%d,"primitives":%d,"materials":%d,"vertices":%d,"triangles":%d,"bytes":%d`,
+		stats.nodes,
+		stats.meshes,
+		stats.primitives,
+		stats.materials,
+		stats.vertices,
+		stats.triangles,
+		stats.bytes
+	);
+}
+
+// ============================================================================
+// Argument and path validation helpers
+// ============================================================================
+
+fn ServerHost*? require_host(void* user_data, DString* detail) @private
+{
+	ServerHost* host = (ServerHost*)user_data;
+	if (host == null || host.evaluator == null)
+	{
+		detail.append_string("server host has no active evaluator");
+		return TOOL_FAILED~;
+	}
+	return host;
+}
+
+fn bool? opt_bool(Object* args, String key, bool fallback, DString* detail) @private
+{
+	if (args == null || !args.has_key(key)) return fallback;
+	if (try obj = args.get(key))
+	{
+		if (obj.is_null()) return fallback;
+	}
+	bool? val = args.get_bool(key);
+	if (catch val)
+	{
+		detail.appendf("argument `%s` must be a boolean", key);
+		return TOOL_BAD_ARGS~;
+	}
+	return val;
+}
+
+fn int? opt_int(Object* args, String key, int fallback, DString* detail) @private
+{
+	if (args == null || !args.has_key(key)) return fallback;
+	if (try obj = args.get(key))
+	{
+		if (obj.is_null()) return fallback;
+	}
+	int? val = args.get_int(key);
+	if (catch val)
+	{
+		detail.appendf("argument `%s` must be an integer", key);
+		return TOOL_BAD_ARGS~;
+	}
+	return val;
+}
+
+fn String? opt_string(Object* args, String key, String fallback, DString* detail) @private
+{
+	if (args == null || !args.has_key(key)) return fallback;
+	if (try obj = args.get(key))
+	{
+		if (obj.is_null()) return fallback;
+	}
+	String? val = args.get_string(key);
+	if (catch val)
+	{
+		detail.appendf("argument `%s` must be a string", key);
+		return TOOL_BAD_ARGS~;
+	}
+	return val;
+}
+
+fn bool has_parent_segment(String raw) @private
+{
+	sz seg_start = 0;
+	for (sz i = 0; i <= raw.len; i++)
+	{
+		if (i < raw.len && raw[i] != '/' && raw[i] != '\\') continue;
+		if (i - seg_start == 2 && raw[seg_start] == '.' && raw[seg_start + 1] == '.')
+		{
+			return true;
+		}
+		seg_start = i + 1;
+	}
+	return false;
+}
+
+fn bool path_is_within(String target, String root) @private
+{
+	String r = root;
+	while (r.len > 1 && (r[^1] == '/' || r[^1] == '\\')) r = r[:r.len - 1];
+	if (r.len == 1 && (r[0] == '/' || r[0] == '\\'))
+	{
+		return target.len > 1 && (target[0] == '/' || target[0] == '\\');
+	}
+	if (target.len <= r.len || !target.starts_with(r)) return false;
+	char sep = target[r.len];
+	return sep == '/' || sep == '\\';
+}
+
+fn String? resolve_write_path(ServerHost* host, String raw_path, Allocator allocator, DString* detail) @private
+{
+	if (raw_path.len == 0)
+	{
+		detail.append_string("output path cannot be empty");
+		return TOOL_BAD_ARGS~;
+	}
+	foreach (ch : raw_path)
+	{
+		if (ch == '\0')
+		{
+			detail.append_string("output path contains a NUL byte");
+			return TOOL_PATH_FORBIDDEN~;
+		}
+	}
+
+	if (host.root_dir.len == 0) return raw_path.copy(allocator);
+
+	if (has_parent_segment(raw_path))
+	{
+		detail.appendf("path `%s` is forbidden: `..` segments are not allowed under root `%s`", raw_path, host.root_dir);
+		return TOOL_PATH_FORBIDDEN~;
+	}
+
+	// Copy the normalized result out of scratch before returning so callers may safely pass `tmem`.
+	DString resolved;
+	resolved.init(mem, 256);
+	defer resolved.free();
+
+	@pool()
+	{
+		Path? root_abs = host.root_dir.to_absolute_path(tmem);
+		if (catch root_abs)
+		{
+			detail.appendf("invalid server root directory `%s`", host.root_dir);
+			return TOOL_PATH_FORBIDDEN~;
+		}
+
+		Path? raw_norm = path::tnew(raw_path);
+		if (catch raw_norm)
+		{
+			detail.appendf("invalid output path `%s`", raw_path);
+			return TOOL_PATH_FORBIDDEN~;
+		}
+
+		bool is_abs = raw_norm.is_absolute() ?? false;
+		Path target;
+		if (is_abs)
+		{
+			target = raw_norm;
+		}
+		else
+		{
+			Path? joined = root_abs.tappend((String)raw_norm);
+			if (catch joined)
+			{
+				detail.appendf("could not resolve output path `%s` under `%s`", raw_path, host.root_dir);
+				return TOOL_PATH_FORBIDDEN~;
+			}
+			target = joined;
+		}
+
+		String target_str = (String)target;
+		if (!path_is_within(target_str, (String)root_abs))
+		{
+			detail.appendf("path `%s` escapes allowed root directory `%s`", raw_path, (String)root_abs);
+			return TOOL_PATH_FORBIDDEN~;
+		}
+
+		resolved.append_string(target_str);
+	};
+
+	return resolved.copy_str(allocator);
+}
+
+fn bool scene_has_visible_geometry(mesh::Scene* scene) @private
+{
+	foreach (&part : scene.parts)
+	{
+		if (!part.hidden && part.mesh.faces.len() > 0 && part.mesh.verts.len() > 0) return true;
+	}
+	return false;
+}
+
+// ============================================================================
+// Inspection & lint formatting (shared by MCP `inspect` and CLI `kiln inspect`)
+// ============================================================================
+
+fn bool aabb_touches_ground(Aabb3d box) @private @inline
+{
+	return box.valid && box.min.y <= LINT_TOUCH_EPS && box.max.y >= -LINT_TOUCH_EPS;
+}
+
+fn bool aabb_touches(Aabb3d a, Aabb3d b) @private @inline
+{
+	if (!a.valid || !b.valid) return false;
+	return a.min.x <= b.max.x + LINT_TOUCH_EPS && a.max.x >= b.min.x - LINT_TOUCH_EPS
+		&& a.min.y <= b.max.y + LINT_TOUCH_EPS && a.max.y >= b.min.y - LINT_TOUCH_EPS
+		&& a.min.z <= b.max.z + LINT_TOUCH_EPS && a.max.z >= b.min.z - LINT_TOUCH_EPS;
+}
+
+fn void append_lint_issue(DString* out, sz* count, String part_name, String code, String message) @private
+{
+	if (*count > 0) out.append_char(',');
+	(*count)++;
+	out.append_string(`{"part":`);
+	append_json_string(out, part_name);
+	out.append_string(`,"code":`);
+	append_json_string(out, code);
+	out.append_string(`,"message":`);
+	append_json_string(out, message);
+	out.append_char('}');
+}
+
+<*
+ Format scene geometry invariants, materials, and optional assembly lint checks as JSON.
+
+ Shared by the MCP `inspect` tool and the `kiln inspect` CLI subcommand so both
+ surfaces produce identical output.
+
+ @param [&in] scene : "Scene to inspect"
+ @param part_name : "Optional part name to filter to; empty inspects all visible parts"
+ @param lint : "When true, append a `lint` array of geometry and floating/disjoint issues"
+ @param [&inout] allocator : "Allocator owning the returned JSON string"
+
+ @return "Owned JSON string; release with `alloc::free(allocator, str)`"
+*>
+fn String format_inspect_json(
+	mesh::Scene* scene,
+	String part_name = "",
+	bool lint = false,
+	Allocator allocator = mem
+)
+{
+	// Keep the output buffer on `mem` outside `@pool` so callers may safely pass `tmem`.
+	DString out;
+	out.init(mem, 2048);
+	defer out.free();
+
+	@pool()
+	{
+		// Collect inspected part indices and their invariants once so both `parts` and `lint` reuse them.
+		List {sz} inspected;
+		inspected.tinit(scene.parts.len());
+		List {MeshInvariants} invs;
+		invs.tinit(scene.parts.len());
+
+		foreach (i, &part : scene.parts)
+		{
+			if (part_name.len > 0)
+			{
+				if (part.name != part_name) continue;
+			}
+			else if (part.hidden)
+			{
+				continue;
+			}
+			inspected.push(i);
+			invs.push(mesh::check_invariants(&part.mesh));
+		}
+
+		out.append_string(`{"parts":[`);
+		foreach (k, part_idx : inspected)
+		{
+			if (k > 0) out.append_char(',');
+			ScenePart* part = scene.parts.get_ref(part_idx);
+			MeshInvariants inv = invs[k];
+			Vec3d bmin = inv.bounds.valid ? inv.bounds.min : (Vec3d){ 0, 0, 0 };
+			Vec3d bmax = inv.bounds.valid ? inv.bounds.max : (Vec3d){ 0, 0, 0 };
+
+			out.append_string(`{"name":`);
+			append_json_string(&out, part.name);
+			out.appendf(
+				`,"verts":%d,"faces":%d,"tris":%d,"edges":%d,"watertight":%s,"consistent_winding":%s,`
+				`"boundary_edges":%d,"non_manifold_edges":%d,"genus":%d,"volume":`,
+				inv.verts,
+				inv.faces,
+				inv.tris,
+				inv.edges,
+				inv.watertight ? "true" : "false",
+				inv.consistent_winding ? "true" : "false",
+				inv.boundary_edges,
+				inv.non_manifold_edges,
+				inv.genus
+			);
+			append_json_num(&out, inv.volume);
+			out.append_string(`,"surface_area":`);
+			append_json_num(&out, inv.surface_area);
+			out.append_string(`,"min":`);
+			append_json_vec3(&out, bmin);
+			out.append_string(`,"max":`);
+			append_json_vec3(&out, bmax);
+			out.append_string(`,"size":`);
+			append_json_vec3(&out, inv.bounds.size());
+			out.append_string(`,"center":`);
+			append_json_vec3(&out, inv.bounds.center());
+			out.append_string(`,"pivot":`);
+			append_json_vec3(&out, part.mesh.pivot);
+			out.append_char('}');
+		}
+		out.append_string(`],"materials":[`);
+
+		foreach (i, mat : scene.materials)
+		{
+			if (i > 0) out.append_char(',');
+			out.append_string(`{"name":`);
+			append_json_string(&out, mat.name);
+			out.append_string(`,"base_color":`);
+			append_json_vec4f(&out, mat.base_color);
+			out.append_string(`,"metallic":`);
+			append_json_num(&out, (double)mat.metallic);
+			out.append_string(`,"roughness":`);
+			append_json_num(&out, (double)mat.roughness);
+			out.append_string(`,"emissive":`);
+			append_json_vec3f(&out, mat.emissive);
+			out.append_string(`,"emissive_strength":`);
+			append_json_num(&out, (double)mat.emissive_strength);
+			out.append_string(`,"double_sided":`);
+			out.append_string(mat.double_sided ? "true" : "false");
+			out.append_char('}');
+		}
+		out.append_char(']');
+
+		if (lint)
+		{
+			// Build full visible-scene AABB support graph so single-part lint still knows its neighbors.
+			List {sz} vis_parts;
+			vis_parts.tinit(scene.parts.len());
+			List {Aabb3d} vis_boxes;
+			vis_boxes.tinit(scene.parts.len());
+
+			foreach (i, &part : scene.parts)
+			{
+				if (part.hidden) continue;
+				Aabb3d bb = part.mesh.aabb();
+				if (!bb.valid) continue;
+				vis_parts.push(i);
+				vis_boxes.push(bb);
+			}
+
+			sz vis_count = vis_parts.len();
+			bool[] grounded = vis_count > 0 ? alloc::new_array(tmem, bool, vis_count) : {};
+			List {sz} queue;
+			queue.tinit(vis_count);
+
+			for (sz i = 0; i < vis_count; i++)
+			{
+				if (aabb_touches_ground(vis_boxes[i]))
+				{
+					grounded[i] = true;
+					queue.push(i);
+				}
+			}
+
+			sz head = 0;
+			while (head < queue.len())
+			{
+				sz u = queue[head++];
+				for (sz v = 0; v < vis_count; v++)
+				{
+					if (grounded[v]) continue;
+					if (aabb_touches(vis_boxes[u], vis_boxes[v]))
+					{
+						grounded[v] = true;
+						queue.push(v);
+					}
+				}
+			}
+
+			out.append_string(`,"lint":[`);
+			sz issue_count = 0;
+
+			foreach (k, part_idx : inspected)
+			{
+				ScenePart* part = scene.parts.get_ref(part_idx);
+				MeshInvariants inv = invs[k];
+
+				if (!inv.watertight)
+				{
+					String msg = string::tformat(
+						"Part '%s' is not watertight (boundary_edges=%d, non_manifold_edges=%d)",
+						part.name,
+						inv.boundary_edges,
+						inv.non_manifold_edges
+					);
+					append_lint_issue(&out, &issue_count, part.name, "non_watertight", msg);
+				}
+				if (inv.nan_verts > 0)
+				{
+					String msg = string::tformat("Part '%s' has %d non-finite vertex coordinate(s)", part.name, inv.nan_verts);
+					append_lint_issue(&out, &issue_count, part.name, "nan_verts", msg);
+				}
+				if (inv.degenerate_faces > 0)
+				{
+					String msg = string::tformat("Part '%s' has %d degenerate face(s)", part.name, inv.degenerate_faces);
+					append_lint_issue(&out, &issue_count, part.name, "degenerate_faces", msg);
+				}
+				if (inv.volume <= 1e-12)
+				{
+					String msg = string::tformat("Part '%s' has zero or non-positive volume (%.6g)", part.name, inv.volume);
+					append_lint_issue(&out, &issue_count, part.name, "zero_volume", msg);
+				}
+				if (inv.bounds.valid)
+				{
+					bool is_grounded = aabb_touches_ground(inv.bounds);
+					bool touches_other = false;
+
+					for (sz v = 0; v < vis_count; v++)
+					{
+						if (vis_parts[v] == part_idx)
+						{
+							if (grounded[v]) is_grounded = true;
+							continue;
+						}
+						if (aabb_touches(inv.bounds, vis_boxes[v]))
+						{
+							touches_other = true;
+							if (grounded[v]) is_grounded = true;
+						}
+					}
+
+					if (!is_grounded)
+					{
+						String msg = touches_other
+							? string::tformat("Part '%s' is floating above ground y=0 (min.y=%.4g)", part.name, inv.bounds.min.y)
+							: string::tformat(
+								"Part '%s' is floating and disjoint from ground y=0 and other parts (min.y=%.4g)",
+								part.name,
+								inv.bounds.min.y
+							);
+						append_lint_issue(&out, &issue_count, part.name, "floating", msg);
+					}
+					else if (vis_count > 1 && !touches_other)
+					{
+						String msg = string::tformat("Part '%s' is disjoint from all other visible parts", part.name);
+						append_lint_issue(&out, &issue_count, part.name, "disjoint", msg);
+					}
+				}
+			}
+
+			out.append_char(']');
+		}
+
+		out.append_char('}');
+	};
+
+	return out.copy_str(allocator);
+}
+
+// ============================================================================
+// Tool handlers
+// ============================================================================
+
+fn String? tool_eval(Object* args, void* user_data, DString* detail) @private => @pool()
+{
+	ServerHost* host = require_host(user_data, detail)!;
+	if (args == null)
+	{
+		detail.append_string("eval requires a `code` (or `source`) string");
+		return TOOL_BAD_ARGS~;
+	}
+
+	String? code = args.get_string("code");
+	if (catch code) code = args.get_string("source");
+	if (catch code)
+	{
+		detail.append_string("eval requires a `code` (or `source`) string");
+		return TOOL_BAD_ARGS~;
+	}
+
+	bool want_preview = opt_bool(args, "preview", true, detail)!;
+	String view_str = opt_string(args, "view", "quad", detail)!;
+	int width = opt_int(args, "width", (int)preview::DEFAULT_WIDTH, detail)!;
+	int height = opt_int(args, "height", (int)preview::DEFAULT_HEIGHT, detail)!;
+	bool wireframe = opt_bool(args, "wireframe", false, detail)!;
+	String export_path_raw = opt_string(args, "export_path", "", detail)!;
+	bool merge = opt_bool(args, "merge", false, detail)!;
+
+	PreviewView? parsed_view = preview::parse_view(view_str);
+	if (catch parsed_view)
+	{
+		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, or top", view_str);
+		return TOOL_BAD_ARGS~;
+	}
+	if (width <= 0 || height <= 0)
+	{
+		detail.append_string("`width` and `height` must be positive integers");
+		return TOOL_BAD_ARGS~;
+	}
+
+	String resolved_export_path = "";
+	if (export_path_raw.len > 0)
+	{
+		resolved_export_path = resolve_write_path(host, export_path_raw, tmem, detail)!;
+	}
+
+	EvalResult res = host.evaluator.eval(code);
+	defer res.free();
+
+	bool did_export = false;
+	GlbExportStats export_stats;
+	if (resolved_export_path.len > 0 && res.ok)
+	{
+		GlbExportStats? stats = glb::export_glb(
+			&host.evaluator.scene,
+			resolved_export_path,
+			{ .merge_all = merge }
+		);
+		if (catch err = stats)
+		{
+			detail.appendf("export to `%s` failed: %s", resolved_export_path, err);
+			return TOOL_FAILED~;
+		}
+		export_stats = stats;
+		did_export = true;
+	}
+
+	DString report;
+	report.init(tmem, 2048);
+
+	report.append_string(`{"ok":`);
+	report.append_string(res.ok ? "true" : "false");
+
+	if (!res.ok)
+	{
+		report.append_string(`,"error":`);
+		append_json_string(&report, res.error);
+	}
+
+	report.append_string(`,"modified":[`);
+	foreach (i, name : res.modified_parts)
+	{
+		if (i > 0) report.append_char(',');
+		append_json_string(&report, name);
+	}
+	report.append_string(`],"parts":[`);
+
+	sz part_written = 0;
+	foreach (&part : host.evaluator.scene.parts)
+	{
+		if (part.hidden) continue;
+		if (part_written++ > 0) report.append_char(',');
+		MeshInvariants inv = mesh::check_invariants(&part.mesh);
+		report.append_string(`{"name":`);
+		append_json_string(&report, part.name);
+		report.appendf(
+			`,"verts":%d,"tris":%d,"watertight":%s,"size":`,
+			inv.verts,
+			inv.tris,
+			inv.watertight ? "true" : "false"
+		);
+		append_json_vec3(&report, inv.bounds.size());
+		report.append_char('}');
+	}
+	report.append_char(']');
+
+	if (res.warnings.len() > 0)
+	{
+		report.append_string(`,"warnings":[`);
+		foreach (i, w : res.warnings)
+		{
+			if (i > 0) report.append_char(',');
+			append_json_string(&report, w);
+		}
+		report.append_char(']');
+	}
+
+	if (did_export)
+	{
+		report.append_string(`,"exported":{`);
+		append_export_stats_fields(&report, resolved_export_path, export_stats);
+		report.append_char('}');
+	}
+
+	report.append_char('}');
+
+	String b64_png = "";
+	if (want_preview && scene_has_visible_geometry(&host.evaluator.scene))
+	{
+		char[]? png_bytes = preview::render_scene_png(
+			&host.evaluator.scene,
+			{
+				.view = parsed_view,
+				.width = (uint)width,
+				.height = (uint)height,
+				.wireframe = wireframe,
+			},
+			tmem
+		);
+		if (try bytes = png_bytes)
+		{
+			b64_png = base64::tencode(bytes);
+		}
+	}
+
+	DString out;
+	out.init(tmem, 4096 + b64_png.len);
+	out.append_string(`[{"type":"text","text":`);
+	append_json_string(&out, report.str_view());
+	out.append_char('}');
+
+	if (b64_png.len > 0)
+	{
+		out.append_string(`,{"type":"image","mimeType":"image/png","data":"`);
+		out.append_string(b64_png);
+		out.append_string(`"}`);
+	}
+
+	out.append_char(']');
+	return out.copy_str(mem);
+}
+
+fn String? tool_inspect(Object* args, void* user_data, DString* detail) @private => @pool()
+{
+	ServerHost* host = require_host(user_data, detail)!;
+
+	String topic = opt_string(args, "topic", "", detail)!;
+	if (topic.len > 0)
+	{
+		return lang::get_spec(topic).copy(mem);
+	}
+
+	String part_name = opt_string(args, "part", "", detail)!;
+	bool lint = opt_bool(args, "lint", false, detail)!;
+
+	if (part_name.len > 0)
+	{
+		if (catch host.evaluator.scene.find_part(part_name))
+		{
+			detail.appendf("part `%s` not found in scene", part_name);
+			return TOOL_FAILED~;
+		}
+	}
+
+	return format_inspect_json(&host.evaluator.scene, part_name, lint, mem);
+}
+
+fn String? tool_export(Object* args, void* user_data, DString* detail) @private => @pool()
+{
+	ServerHost* host = require_host(user_data, detail)!;
+	if (args == null)
+	{
+		detail.append_string("export requires a `path` string");
+		return TOOL_BAD_ARGS~;
+	}
+
+	String? raw_path = args.get_string("path");
+	if (catch raw_path)
+	{
+		detail.append_string("export requires a non-empty `path` string");
+		return TOOL_BAD_ARGS~;
+	}
+	if (raw_path.len == 0)
+	{
+		detail.append_string("export requires a non-empty `path` string");
+		return TOOL_BAD_ARGS~;
+	}
+
+	String part_name = opt_string(args, "part", "", detail)!;
+	bool merge = opt_bool(args, "merge", false, detail)!;
+	String preview_path_raw = opt_string(args, "preview_path", "", detail)!;
+	String view_str = opt_string(args, "view", "quad", detail)!;
+
+	PreviewView? parsed_view = preview::parse_view(view_str);
+	if (catch parsed_view)
+	{
+		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, or top", view_str);
+		return TOOL_BAD_ARGS~;
+	}
+
+	String resolved_path = resolve_write_path(host, raw_path, tmem, detail)!;
+	String resolved_preview = "";
+	if (preview_path_raw.len > 0)
+	{
+		resolved_preview = resolve_write_path(host, preview_path_raw, tmem, detail)!;
+	}
+
+	GlbExportStats? stats = glb::export_glb(
+		&host.evaluator.scene,
+		resolved_path,
+		{ .part_name = part_name, .merge_all = merge }
+	);
+	if (catch err = stats)
+	{
+		detail.appendf("export to `%s` failed: %s", resolved_path, err);
+		return TOOL_FAILED~;
+	}
+
+	if (resolved_preview.len > 0)
+	{
+		if (catch err = preview::render_scene_to_file(
+			&host.evaluator.scene,
+			resolved_preview,
+			{ .view = parsed_view, .part_name = part_name }
+		))
+		{
+			detail.appendf("preview render to `%s` failed: %s", resolved_preview, err);
+			return TOOL_FAILED~;
+		}
+	}
+
+	DString out;
+	out.init(tmem, 256);
+	out.append_string(`{"ok":true,`);
+	append_export_stats_fields(&out, resolved_path, stats);
+	if (resolved_preview.len > 0)
+	{
+		out.append_string(`,"preview_path":`);
+		append_json_string(&out, resolved_preview);
+	}
+	out.append_char('}');
+	return out.copy_str(mem);
+}
+
+fn String? tool_tx(Object* args, void* user_data, DString* detail) @private => @pool()
+{
+	ServerHost* host = require_host(user_data, detail)!;
+	if (args == null)
+	{
+		detail.append_string("tx requires an `action` string (checkpoint, rollback, undo, or reset)");
+		return TOOL_BAD_ARGS~;
+	}
+
+	String? action = args.get_string("action");
+	if (catch action)
+	{
+		detail.append_string("tx requires an `action` string (checkpoint, rollback, undo, or reset)");
+		return TOOL_BAD_ARGS~;
+	}
+	if (action.len == 0)
+	{
+		detail.append_string("tx requires an `action` string (checkpoint, rollback, undo, or reset)");
+		return TOOL_BAD_ARGS~;
+	}
+
+	String tag = opt_string(args, "tag", "", detail)!;
+
+	switch (action)
+	{
+		case "checkpoint":
+			if (tag.len == 0)
+			{
+				detail.append_string("tx action `checkpoint` requires a non-empty `tag` string");
+				return TOOL_BAD_ARGS~;
+			}
+			if (catch err = host.evaluator.checkpoint(tag))
+			{
+				detail.appendf("checkpoint `%s` failed: %s", tag, err);
+				return TOOL_FAILED~;
+			}
+		case "rollback":
+			if (tag.len == 0)
+			{
+				detail.append_string("tx action `rollback` requires a non-empty `tag` string");
+				return TOOL_BAD_ARGS~;
+			}
+			if (catch err = host.evaluator.rollback(tag))
+			{
+				detail.appendf("rollback to `%s` failed: %s", tag, err);
+				return TOOL_FAILED~;
+			}
+		case "undo":
+			if (catch err = host.evaluator.undo())
+			{
+				detail.appendf("undo failed: %s", err);
+				return TOOL_FAILED~;
+			}
+		case "reset":
+			host.evaluator.reset();
+		default:
+			detail.appendf("invalid tx action `%s`: expected checkpoint, rollback, undo, or reset", action);
+			return TOOL_BAD_ARGS~;
+	}
+
+	DString out;
+	out.init(tmem, 128);
+	out.append_string(`{"ok":true,"action":`);
+	append_json_string(&out, action);
+	out.appendf(`,"part_count":%d`, host.evaluator.scene.parts.len());
+	if (tag.len > 0 && (action == "checkpoint" || action == "rollback"))
+	{
+		out.append_string(`,"tag":`);
+		append_json_string(&out, tag);
+	}
+	out.append_char('}');
+	return out.copy_str(mem);
+}

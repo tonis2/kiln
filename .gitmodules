@@ -1,0 +1,16 @@
+[submodule "lib/gltf.c3l"]
+	path = lib/gltf.c3l
+	url = https://github.com/tonis2/gltf.c3.git
+	branch = main
+[submodule "lib/image.c3l"]
+	path = lib/image.c3l
+	url = https://github.com/tonis2/image.c3.git
+	branch = main
+[submodule "lib/collision.c3l"]
+	path = lib/collision.c3l
+	url = https://github.com/tonis2/collision.c3.git
+	branch = main
+[submodule "lib/mcp.c3l"]
+	path = lib/mcp.c3l
+	url = https://github.com/tonis2/mcp.c3l.git
+	branch = main
