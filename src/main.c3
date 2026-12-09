@@ -5,7 +5,9 @@ module kiln;
 
 import std::io;
 import std::io::file;
+import std::math;
 import kiln::mesh;
+import kiln::tex;
 import kiln::glb;
 import kiln::preview;
 import kiln::lang;
@@ -21,13 +23,22 @@ Usage:
   kiln --mcp-http <port> [--root DIR]
   kiln eval <file.kiln> [--out out.glb] [--preview out.png] [--view VIEW]
             [--width N] [--height N] [--wireframe] [--merge] [--part NAME]
+            [--bake RES] [--ao-samples N] [--channel CH] [--maps-dir DIR] [--preset NAME]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME]
               [--preview out.png] [--view VIEW] [--width N] [--height N] [--wireframe]
+              [--bake RES] [--ao-samples N] [--channel CH] [--maps-dir DIR] [--preset NAME]
+  kiln bake <file.kiln> [--out out.glb] [--res 512] [--ao-samples 32]
+            [--preview out.png] [--view VIEW] [--width N] [--height N] [--wireframe]
+            [--channel CH] [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME]
+  kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
-  kiln spec [--topic core|modeling|materials|expressions|mcp]
+  kiln spec [--topic core|modeling|selectors|curves|deform|materials|presets|uv|expressions|mcp]
 
 Views:
-  quad (default), iso, front, back, right, left, top`;
+  quad (default), iso, front, back, right, left, top
+
+Channels:
+  shaded (default), albedo, normal, roughness, metallic, ao, uv`;
 
 fn void print_usage() @private
 {
@@ -56,6 +67,22 @@ fn int? parse_positive_int(String raw, String label) @private
 	if (parsed <= 0)
 	{
 		io::eprintfn("error: invalid %s '%s' (expected a positive integer)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	return parsed;
+}
+
+fn int? parse_nonneg_int(String raw, String label) @private
+{
+	int? parsed = raw.to_int();
+	if (catch parsed)
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a non-negative integer)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	if (parsed < 0)
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a non-negative integer)", label, raw);
 		return server::TOOL_BAD_ARGS~;
 	}
 	return parsed;
@@ -178,15 +205,27 @@ fn bool eval_file_into(lang::Evaluator* ev, String path) @private
 	return true;
 }
 
-fn int run_script_cmd(String cmd, String[] sub_args, bool require_out) @private
+enum ScriptCmdMode : char @private
+{
+	EVAL,
+	EXPORT,
+	BAKE,
+}
+
+fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @private
 {
 	String input_path = "";
 	String out_path = "";
 	String preview_path = "";
 	String view_str = "quad";
+	String channel_str = "shaded";
+	String maps_dir = "";
+	String preset_name = "";
 	String part_name = "";
 	uint width = 0;
 	uint height = 0;
+	uint bake_res = mode == BAKE ? tex::DEFAULT_BAKE_RES : 0;
+	int ao_samples = 32;
 	bool wireframe = false;
 	bool merge = false;
 
@@ -246,6 +285,40 @@ fn int run_script_cmd(String cmd, String[] sub_args, bool require_out) @private
 			if (catch val) return 1;
 			part_name = val;
 		}
+		else if (arg == "--bake" || arg == "--res")
+		{
+			String? val = take_flag_value(sub_args, &i, arg);
+			if (catch val) return 1;
+			int? n = parse_positive_int(val, "bake resolution");
+			if (catch n) return 1;
+			bake_res = (uint)n;
+		}
+		else if (arg == "--ao-samples")
+		{
+			String? val = take_flag_value(sub_args, &i, "--ao-samples");
+			if (catch val) return 1;
+			int? n = parse_nonneg_int(val, "ao-samples");
+			if (catch n) return 1;
+			ao_samples = n;
+		}
+		else if (arg == "--channel")
+		{
+			String? val = take_flag_value(sub_args, &i, "--channel");
+			if (catch val) return 1;
+			channel_str = val;
+		}
+		else if (arg == "--maps-dir")
+		{
+			String? val = take_flag_value(sub_args, &i, "--maps-dir");
+			if (catch val) return 1;
+			maps_dir = val;
+		}
+		else if (arg == "--preset")
+		{
+			String? val = take_flag_value(sub_args, &i, "--preset");
+			if (catch val) return 1;
+			preset_name = val;
+		}
 		else if (arg.starts_with("-"))
 		{
 			io::eprintfn("error: unknown option for %s: '%s'", cmd, arg);
@@ -267,9 +340,14 @@ fn int run_script_cmd(String cmd, String[] sub_args, bool require_out) @private
 		io::eprintfn("error: %s requires a <file.kiln> path", cmd);
 		return 1;
 	}
-	if (require_out && out_path.len == 0)
+	if (mode == EXPORT && out_path.len == 0)
 	{
 		io::eprintfn("error: export requires --out <out.glb>");
+		return 1;
+	}
+	if (mode == BAKE && out_path.len == 0 && preview_path.len == 0 && maps_dir.len == 0)
+	{
+		io::eprintfn("error: bake requires at least one of --out <out.glb>, --preview <out.png>, or --maps-dir <dir>");
 		return 1;
 	}
 
@@ -278,6 +356,28 @@ fn int run_script_cmd(String cmd, String[] sub_args, bool require_out) @private
 	{
 		io::eprintfn("error: invalid view '%s' (expected quad, iso, front, back, right, left, or top)", view_str);
 		return 1;
+	}
+
+	PreviewChannel? channel = preview::parse_channel(channel_str);
+	if (catch channel)
+	{
+		io::eprintfn("error: invalid channel '%s' (expected shaded, albedo, normal, roughness, metallic, ao, or uv)", channel_str);
+		return 1;
+	}
+
+	tex::TexProgram override_prog;
+	bool has_override = false;
+	defer if (has_override) override_prog.free();
+	if (preset_name.len > 0)
+	{
+		tex::PresetKind? pk = tex::parse_preset(preset_name);
+		if (catch pk)
+		{
+			io::eprintfn("error: unknown preset '%s' (run `kiln presets` to list available presets)", preset_name);
+			return 1;
+		}
+		override_prog = tex::tex_program_from_preset(tex::default_preset_params(pk), mem);
+		has_override = true;
 	}
 
 	lang::Evaluator ev;
@@ -295,12 +395,45 @@ fn int run_script_cmd(String cmd, String[] sub_args, bool require_out) @private
 		}
 	}
 
+	tex::BakedScene baked;
+	bool has_baked = false;
+	defer if (has_baked) baked.free();
+
+	bool need_bake = (mode == BAKE)
+		|| (bake_res > 0)
+		|| (maps_dir.len > 0)
+		|| has_override
+		|| (preview_path.len > 0 && channel != SHADED);
+	if (need_bake)
+	{
+		uint eff_res = bake_res > 0 ? bake_res : (mode == BAKE ? tex::DEFAULT_BAKE_RES : 256);
+		uint actual_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
+		tex::SceneBakeOptions bake_opts = {
+			.bake = {
+				.res = actual_res,
+				.ao_samples = ao_samples > 0 ? (uint)ao_samples : 0,
+				.disable_ao = (ao_samples == 0),
+			},
+			.part_name = part_name,
+			.merge_all = merge,
+			.override_shader = has_override ? &override_prog : null,
+		};
+		tex::BakedScene? b_res = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, &ev.bake_cache, mem);
+		if (catch err = b_res)
+		{
+			io::eprintfn("error: failed to bake '%s': %s", input_path, err);
+			return 1;
+		}
+		baked = b_res;
+		has_baked = true;
+	}
+
 	if (out_path.len > 0)
 	{
 		GlbExportStats? stats = glb::export_glb(
 			&ev.scene,
 			out_path,
-			{ .part_name = part_name, .merge_all = merge }
+			{ .part_name = part_name, .merge_all = merge, .baked = has_baked ? &baked : null }
 		);
 		if (catch err = stats)
 		{
@@ -317,6 +450,16 @@ fn int run_script_cmd(String cmd, String[] sub_args, bool require_out) @private
 		);
 	}
 
+	if (maps_dir.len > 0 && has_baked)
+	{
+		if (catch err = tex::write_baked_scene_maps(&baked, maps_dir, &ev.scene))
+		{
+			io::eprintfn("error: failed to write PBR maps to '%s': %s", maps_dir, err);
+			return 1;
+		}
+		io::printfn("wrote PBR maps to %s", maps_dir);
+	}
+
 	if (preview_path.len > 0)
 	{
 		if (catch err = preview::render_scene_to_file(
@@ -328,16 +471,18 @@ fn int run_script_cmd(String cmd, String[] sub_args, bool require_out) @private
 				.height = height,
 				.part_name = part_name,
 				.wireframe = wireframe,
+				.baked = has_baked ? &baked : null,
+				.channel = channel,
 			}
 		))
 		{
 			io::eprintfn("error: failed to render preview '%s': %s", preview_path, err);
 			return 1;
 		}
-		io::printfn("rendered preview %s (%s)", preview_path, view_str);
+		io::printfn("rendered preview %s (%s, %s)", preview_path, view_str, channel_str);
 	}
 
-	if (out_path.len == 0 && preview_path.len == 0)
+	if (out_path.len == 0 && preview_path.len == 0 && maps_dir.len == 0)
 	{
 		sz visible = 0;
 		foreach (&p : ev.scene.parts)
@@ -347,6 +492,28 @@ fn int run_script_cmd(String cmd, String[] sub_args, bool require_out) @private
 		io::printfn("ok: %s (%d visible parts, %d materials)", input_path, visible, ev.scene.materials.len());
 	}
 
+	return 0;
+}
+
+fn int run_presets_cmd(String[] sub_args) @private
+{
+	for (sz i = 0; i < sub_args.len; i++)
+	{
+		String arg = sub_args[i];
+		if (arg == "-h" || arg == "--help")
+		{
+			print_usage();
+			return 0;
+		}
+		io::eprintfn("error: unexpected argument for presets: '%s'", arg);
+		return 1;
+	}
+
+	for (int i = 0; i < tex::PresetKind::len; i++)
+	{
+		tex::PresetKind kind = tex::PresetKind::from_ordinal(i);
+		io::printfn("%-18s %s", kind.id(), kind.summary());
+	}
 	return 0;
 }
 
@@ -411,7 +578,7 @@ fn int run_inspect_cmd(String[] sub_args) @private
 		}
 	}
 
-	String report = server::format_inspect_json(&ev.scene, part_name, lint, mem);
+	String report = server::format_inspect_json(&ev.scene, part_name, lint, mem, &ev.tex_programs);
 	defer alloc::free(mem, report);
 	io::printn(report);
 	return 0;
@@ -424,7 +591,12 @@ fn bool is_known_spec_topic(String topic) @private
 		case "":
 		case "core":
 		case "modeling":
+		case "selectors":
+		case "curves":
+		case "deform":
 		case "materials":
+		case "presets":
+		case "uv":
 		case "expressions":
 		case "mcp":
 			return true;
@@ -515,9 +687,13 @@ fn int main(String[] args)
 		case "--mcp-http":
 			return run_mcp_http(rest);
 		case "eval":
-			return run_script_cmd("eval", rest, false);
+			return run_script_cmd("eval", rest, EVAL);
 		case "export":
-			return run_script_cmd("export", rest, true);
+			return run_script_cmd("export", rest, EXPORT);
+		case "bake":
+			return run_script_cmd("bake", rest, BAKE);
+		case "presets":
+			return run_presets_cmd(rest);
 		case "inspect":
 			return run_inspect_cmd(rest);
 		case "spec":

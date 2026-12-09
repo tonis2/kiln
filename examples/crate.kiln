@@ -1,53 +1,56 @@
-# Sci-Fi Supply Crate — Phase 1 kiln example (native Y-up, meters)
+# Sci-Fi Supply Crate — Unified .kiln Geometry + 3D Procedural PBR Shader (native Y-up, meters)
 
-material hull_olive = pbr(color="#4a5842", rough=0.48, metal=0.18)
-material frame_dark = preset("cast_iron")
-material latch_steel = preset("brushed_steel")
-material stripe_amber = pbr(color="#dfa320", rough=0.34, metal=0.10)
-material led_green = pbr(color="#102b14", rough=0.20, metal=0.0)
-  | emissive(color="#35ff6b", strength=3.2)
+olive = "#434f3a"
+amber = "#d9a21b"
+bare_steel = "#b4bcc4"
+mud_dark = "#231f18"
 
-# Reusable corner bumper & latch macros
-def bumper(s=0.14, h=0.64) =
-  box(s, h, s) | mat(frame_dark)
+material crate_paint = pbr(color=olive, rough=0.44 + 0.12 * fbm(20, 3), metal=0.16)
+  | panel_lines(scale=3.2, width=0.022, depth=0.22, color="#191e16")
+  | stripe(axis=by, pos=0.64, width=0.07, color=amber, rough=0.34, mask=(abs(ny) < 0.45))
+  | layer(color=bare_steel, rough=0.24, metal=0.94, bump=-0.10,
+          mask=smoothstep(0.26, 0.55, edge_wear * (0.55 + 0.70 * ridged(16, 3))))
+  | layer(color=mud_dark, rough=0.88, metal=0.0, bump=0.03 * fbm(18, 2),
+          mask=clamp(cavity * 0.72 + smoothstep(0.20, 0.0, by) * 0.55, 0, 0.85))
+
+material frame_iron = preset("cast_iron", wear=0.65, rust=0.25)
+material latch_steel = preset("brushed_steel", wear=0.55, scratches=0.45)
+material rubber_foot = preset("rubber_tire", grime=0.50)
+material led_green = pbr(color="#102b14", rough=0.18, metal=0.0)
+  | emissive(color="#35ff6b", strength=3.5)
+
+def bumper(s=0.14, h=0.60) =
+  box(s, h, s) | bevel(vertical, 0.022, segs=2) | mat(frame_iron)
 
 def latch(w=0.09, h=0.16, d=0.045) =
-  box(w, h, d) | mat(latch_steel)
+  box(w, h, d) | bevel(all, 0.008, segs=2) | mat(latch_steel)
 
 def handle_grip(r=0.022, span=0.22) =
   capsule(r, span, axis=z) | mat(latch_steel)
 
-# Main crate body seated at y = 0 with rounded fillets and recessed top lip
+# Main crate body with fillets and recessed top lip
 body = box(1.20, 0.58, 0.80)
   | bevel(all, 0.042, segs=2)
   | inset(top, 0.06, depth=-0.025)
   | ground()
-  | mat(hull_olive)
+  | mat(crate_paint)
 
-# Corner protective bumpers (beveled & mirrored across X and Z)
+# Corner protective bumpers (mirrored across X and Z)
 _corner = bumper(0.13, 0.60)
-  | bevel(vertical, 0.022, segs=2)
   | move(0.56, 0.30, 0.36)
 bumpers = _corner
   | mirror(x)
   | mirror(z)
   | ground()
 
-# Hazard accent band around middle
-band = box(1.21, 0.065, 0.81)
-  | bevel(vertical, 0.042, segs=2)
-  | move(0.0, 0.34, 0.0)
-  | mat(stripe_amber)
-
-# Stacked beveled lid on top of body
+# Stacked beveled lid with top ribs
 lid = box(1.24, 0.11, 0.84)
   | bevel(top_rim, 0.032, segs=2)
   | on(body, gap=0.004)
-  | mat(hull_olive)
+  | mat(crate_paint)
 
-# Top lid ribs via list comprehension
 ribs = [
-  box(0.07, 0.035, 0.78) | move(x, lid.max.y + 0.0175, 0.0) | mat(frame_dark)
+  box(0.07, 0.035, 0.78) | bevel(top_rim, 0.008, segs=1) | move(x, lid.max.y + 0.0175, 0.0) | mat(frame_iron)
   for x in [-0.42, -0.14, 0.14, 0.42]
 ] | merge()
 
@@ -59,20 +62,19 @@ latches = [
 
 led_bezel = cyl(0.032, 0.02, axis=z)
   | move(0.0, 0.47, 0.405)
-  | mat(frame_dark)
+  | mat(frame_iron)
 
 led = sphere(0.022, segs=16, rings=12)
   | move(0.0, 0.47, 0.414)
   | mat(led_green)
 
-# Side carry handles
+# Side carry handles & rubber feet
 handles = handle_grip()
   | move(0.625, 0.34, 0.0)
   | mirror(x)
 
-# Four rubber feet at bottom corners
 feet = cyl(0.06, 0.04, axis=y)
   | move(0.46, 0.02, 0.28)
   | mirror(x)
   | mirror(z)
-  | mat(preset("rubber_tire"))
+  | mat(rubber_foot)

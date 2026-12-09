@@ -1,0 +1,38 @@
+# Mossy Brick Pillar & Verdigris Bronze Cap — Phase 3 Procedural PBR Showcase
+
+material mossy_bricks = pbr(color="#8a4b38", rough=0.84, metal=0.0)
+  | bricks(scale=5.0, mortar=0.09, color="#8d4936", mortar_color="#5c574f", rough=0.86, bump=0.22)
+  | layer(color="#365928", rough=0.90, metal=0.0, bump=0.08 * fbm(24, 3),
+          mask=smoothstep(0.35, 0.75, ny) * smoothstep(0.30, 0.72, fbm(8, 3)))
+  | layer(color="#283d1d", rough=0.92, metal=0.0, bump=0.05 * fbm(20, 2),
+          mask=clamp(smoothstep(0.25, 0.0, by) * 0.70 + cavity * 0.50, 0, 0.85))
+
+material plinth_stone = preset("concrete", grime=0.65, wear=0.55)
+material bronze_cap = preset("weathered_copper", rust=0.65, wear=0.50)
+
+base = box(0.92, 0.24, 0.92)
+  | bevel(top_rim, 0.04, segs=2)
+  | ground()
+  | mat(plinth_stone)
+
+shaft = box(0.68, 1.55, 0.68)
+  | bevel(vertical, 0.035, segs=2)
+  | on(base)
+  | mat(mossy_bricks)
+
+capital = box(0.94, 0.20, 0.94)
+  | bevel(all, 0.035, segs=2)
+  | on(shaft)
+  | mat(plinth_stone)
+
+finial = lathe([
+  (0.00, 0.00),
+  (0.26, 0.00),
+  (0.24, 0.06),
+  (0.14, 0.14),
+  (0.18, 0.24),
+  (0.10, 0.34),
+  (0.00, 0.42)
+], segs=24)
+  | on(capital)
+  | mat(bronze_cap)

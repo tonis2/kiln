@@ -2,7 +2,8 @@
  Progressive, token-efficient `.kiln` language documentation for AI agents.
 
  Agents request only the topic they need (`core`, `modeling`, `selectors`, `curves`,
- `deform`, `materials`, `expressions`, `mcp`) rather than loading the entire reference up front.
+ `deform`, `materials`, `presets`, `uv`, `expressions`, `mcp`) rather than loading
+ the entire reference up front.
 *>
 module kiln::lang;
 
@@ -30,7 +31,7 @@ Newlines are ignored freely inside (...) and [...].
   latches = [latch() | move(x, 0.58, 0.41) for x in [-0.38, 0.38]] | merge()
   posts   = [post() | move(x, 0, 0) for x in range(-2, 3) if x != 0]
 
-Topics: core (default), modeling, selectors, curves, deform, materials, expressions, mcp.`;
+Topics: core (default), modeling, selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
 
 const String SPEC_MODELING =
 `# .kiln Modeling Reference
@@ -69,7 +70,7 @@ All geometry runs in double precision and preserves watertight outward CCW windi
   smooth(angle=35) / flat()                   # crease-angle smooth or flat shading
   mat(name, faces=...) / color(hex, faces=...)# whole-mesh or per-face material assignment
 
-See also: selectors, curves, deform, materials.`;
+See also: selectors, curves, deform, materials, presets, uv.`;
 
 const String SPEC_SELECTORS =
 `# .kiln Selectors Reference
@@ -145,32 +146,85 @@ Pass subdivs=1..4 to linearly subdivide coarse meshes before deforming smoothly.
   displace(amplitude=0.05, scale=2.0, octaves=3, seed=0, subdivs=0)`;
 
 const String SPEC_MATERIALS =
-`# .kiln Materials Reference
-Materials use glTF 2.0 PBR metallic-roughness. Colors are authored in sRGB and
+`# .kiln Materials & Tex-Pipe Reference
+Materials use glTF 2.0 PBR metallic-roughness. Colors are authored in display sRGB and
 converted to linear light on preview/export. Slot 0 is always "default" grey.
+All Tex-Pipe shaders compile to zero-allocation 3D object-space bytecode baked across UVs.
 
-## Definition Syntax
-  material dark_wood = color("#6b4423") | roughness(0.75)
-  material iron = color("#3a3a3a")
-    | metallic(0.85)
-    | roughness(0.35)
-  material lamp = color("#fff4d6")
-    | emissive("#ffcc66", strength=3.0)
-  material steel = preset("brushed_steel", roughness=0.25)
+## Tex-Pipe Syntax (Base + Pipeline Stages)
+  olive = "#434f3a"
+  material crate = pbr(color=olive, rough=0.46, metal=0.18, seed=0)
+    | panel_lines(scale=3, width=0.03, depth=0.20)
+    | stripe(axis=by, pos=0.68, width=0.14, color="#e06020", rough=0.30, bump=0.05)
+    | layer(color="#b8c0c8", rough=0.22, metal=0.95, bump=-0.05, mask=edge_wear)
+    | coat(color="#141414", rough=0.90, mask=cavity * 0.8)
+    | emissive(color="#00e5ff", strength=2.5, mask=smoothstep(0.84, 0.92, by))
+  material hull = preset("painted_metal", color="#3a4c5e", wear=0.6, grime=0.3)
 
-## Material Modifiers
-  color("#rrggbb")                  # hex (#rgb, #rrggbb, #rrggbbaa) or color(r, g, b[, a])
-  pbr(color, rough, metal, ...)     # full PBR constructor
-  metallic(m) / metal(m)            # [0, 1] dielectric (0) to bare metal (1)
-  roughness(r) / rough(r)           # [0, 1] mirror (0) to matte (1)
-  alpha(a)                          # [0, 1] opacity
-  emissive(hex_or_rgb, strength=1)  # HDR emission when strength > 1
-  double_sided(true)                # disable backface culling in glTF
+## Base Stages
+  pbr(color, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=, seed=)
+  preset(name, color=, rust=, wear=, grime=, scratches=, scale=, seed=) # see topic "presets"
 
-## Assignment
-  mesh | mat(iron)                  # assign material to all faces of mesh
-  mesh | mat(glass, faces=front)    # assign material only to selected faces
-  mesh | color("#cc3322", faces=top)# inline color on selected faces`;
+## Pipeline Stages (all accept optional mask=expr)
+  layer / coat(color=, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=, mask=)
+  bump(amount, mask=)                                    # add micro-height into normal map
+  stripe(axis=by, pos=0.5, width=0.1, soft=0.008, color=, rough=, metal=, bump=, emissive=, mask=)
+  weave(scale=24, color_a=, color_b=, rough_a=, rough_b=, metal=, bump=, mask=)
+  checker(scale=8, color_a=, color_b=, rough=, rough_b=, metal=, bump=, mask=)
+  bricks(scale=6, mortar=0.08, color=, mortar_color=, rough=, metal=, bump=, mask=)
+  hex(scale=12, gap=0.08, color=, gap_color=, rough=, metal=, bump=, mask=)
+  panel_lines(scale=3, width=0.02, depth=0.18, color=, rough=, metal=, mask=)
+  emissive(color, strength=1.0, mask=)                   # HDR emission when strength > 1
+  alpha(value, mask=)                                    # opacity in [0, 1]
+
+## Context Variables & 3D Noises (in any Tex-Pipe scalar expression)
+  Vars:   x, y, z (3D pos), bx, by, bz (0..1 bbox, by=Y height), nx, ny, nz (unit normal),
+          ao (baked AO), edge_wear (convex edges), cavity (concave crevices), u, v
+  Math:   sin, cos, abs, sqrt, floor, ceil, fract, pow, min, max, step, clamp, lerp/mix, smoothstep
+  Noises: perlin(s), fbm(s, oct=4), ridged(s, oct=4), warped(s, warp=0.65),
+          worley(s), worley_edge(s), brushed(sx, sy, sz), scratches(s)
+
+## Legacy Flat Modifiers & Assignment
+  color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | double_sided(true)
+  mesh | mat(crate)                                      # assign named material
+  mesh | mat(preset("weathered_copper") | hex(scale=12)) # inline procedural material
+  mesh | mat(pbr("#664433") | bricks(scale=6), faces=sides)
+  mesh | color("#cc3322", faces=top)`;
+
+const String SPEC_PRESETS =
+`# .kiln Smart Material Presets (13 Built-ins)
+Usage: preset("name", color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0)
+All presets run in 3D Y-up object space and respond to baked AO, edge_wear, and cavity.
+
+  rusted_steel       Brushed steel with cavity-driven pitted iron-oxide rust blooms
+  painted_metal      Satin industrial paint with chipped edges revealing scratched steel
+  brushed_steel      Anisotropic directional brushed steel with micro-scratches and oiled crevices
+  weathered_copper   Warm metallic copper with matte teal verdigris patina in cavities and streaks
+  anodized_aluminum  Bead-blasted anodized aluminum with bright raw metallic edge scuffs
+  rally_paint        Automotive paint with orange-peel clearcoat, chipped edges, and lower-Y road grime
+  cast_iron          Rough dark sand-cast pitted iron with burnished metallic edges
+  concrete           Poured architectural concrete with aggregate pores, mottling, and damp moss
+  oak_wood           3D cylindrical oak growth rings with anisotropic wood fiber grain and satin varnish
+  rubber_tire        Matte dark vulcanized rubber with micro-pebble grain and lower-Y road dust
+  stone_brick        3D triplanar running-bond dressed stone blocks with recessed mortar and moss
+  fabric             3D woven cloth cross-hatch fibers with soft roughness and fold variation
+  stylized_paint     Painterly hand-brushed color modulation with crisp edge rim highlights and cavity shading`;
+
+const String SPEC_UV =
+`# .kiln UV Mapping & Procedural PBR Baking Reference
+Parts are automatically unwrapped when baked if they lack UVs; use UV ops for explicit control.
+
+## UV Operators
+  mesh | unwrap(angle=45.0, margin=0.01)          # conformal LSCM unwrap + skyline packing into [0,1]^2
+  mesh | uv_project(mode="box", scale=1.0, axis=y)# parametric projection: box, planar, cylindrical
+  atlas(parts=[], angle=45.0, margin=0.01)        # pack listed parts (or all visible) into shared [0,1]^2 atlas
+
+## Baking & Debug Channels (MCP eval/export & CLI bake/eval/export)
+  bake_res    Texture resolution in texels (32..2048; 0 = fast unbaked flat preview; CLI bake default 512)
+  ao_samples  Hemisphere raytraced contact AO samples per texel (default 32; 0 disables AO)
+  channel     Preview channel: shaded (default), albedo, normal, roughness, metallic, ao, uv
+  maps_dir    Optional directory to write albedo.png, orm.png (R=AO G=Rough B=Metal), normal.png, emissive.png
+  preset      Optional global smart preset override applied to every baked material`;
 
 const String SPEC_EXPRESSIONS =
 `# .kiln Expressions & Grammar
@@ -199,24 +253,25 @@ const String SPEC_EXPRESSIONS =
 
 const String SPEC_MCP =
 `# .kiln MCP Agent Workflow
-1. Discover progressively: call spec("core"), then load "modeling", "selectors",
-   "curves", "deform", "materials", or "expressions" only as needed.
+1. Discover progressively: call inspect(topic="core"), then load "modeling", "selectors",
+   "curves", "deform", "materials", "presets", "uv", or "expressions" only as needed.
 2. Build iteratively: evaluate .kiln scripts or incremental statements; failed runs
-   roll back the scene atomically without corrupting prior state.
-3. Verify geometry: inspect part bounds (min/max/size), triangle counts, and mesh
-   invariants (watertight, consistent winding, zero non-manifold edges).
-4. Visually check: render multi-angle preview views to confirm silhouette, alignment,
-   and proportions before finishing.
+   roll back scene, variables, macros, and compiled Tex-Pipe shaders atomically.
+3. Verify geometry: inspect part bounds (min/max/size), has_uvs, procedural materials,
+   triangle counts, and mesh invariants (watertight, consistent winding, zero non-manifold edges).
+4. Visually check & bake: render fast unbaked previews while blocking out, then pass
+   bake_res (e.g. 256..1024), ao_samples, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv),
+   and optional maps_dir to bake and inspect procedural PBR textures.
 5. Checkpoint & export: snapshot before risky edits and export final assets to .glb
-   (Y-up meters, PBR materials, clean normals).`;
+   with bake_res and optional maps_dir (Y-up meters, TEXCOORD_0, MikkTSpace TANGENT, embedded PNG PBR maps).`;
 
 const String SPEC_UNKNOWN =
-`Unknown spec topic. Valid topics: core (default), modeling, selectors, curves, deform, materials, expressions, mcp.`;
+`Unknown spec topic. Valid topics: core (default), modeling, selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
 
 <*
  Return concise `.kiln` reference documentation for a progressive disclosure topic.
 
- @param [in] topic : "Topic name ('', 'core', 'modeling', 'selectors', 'curves', 'deform', 'materials', 'expressions', 'mcp')"
+ @param [in] topic : "Topic name ('', 'core', 'modeling', 'selectors', 'curves', 'deform', 'materials', 'presets', 'uv', 'expressions', 'mcp')"
 
  @return "Static reference text (borrowed; do not free)"
 *>
@@ -231,6 +286,8 @@ fn String get_spec(String topic = "")
 		case "curves":      return SPEC_CURVES;
 		case "deform":      return SPEC_DEFORM;
 		case "materials":   return SPEC_MATERIALS;
+		case "presets":     return SPEC_PRESETS;
+		case "uv":          return SPEC_UV;
 		case "expressions": return SPEC_EXPRESSIONS;
 		case "mcp":         return SPEC_MCP;
 		default:            return SPEC_UNKNOWN;

@@ -5,6 +5,7 @@
 module kiln::server;
 
 import std::collections::list;
+import std::collections::map;
 import std::collections::object;
 import std::encoding::base64;
 import std::io;
@@ -14,6 +15,7 @@ import std::thread;
 import mcp;
 import kiln::kmath;
 import kiln::mesh;
+import kiln::tex;
 import kiln::glb;
 import kiln::preview;
 import kiln::lang;
@@ -48,13 +50,18 @@ const String SCHEMA_EVAL @private =
 	`"height":{"type":"integer","description":"Preview height in pixels, clamped to 64..2048 (default 512)."},`
 	`"wireframe":{"type":"boolean","description":"Overlay triangle wireframe edges on the preview (default false)."},`
 	`"export_path":{"type":"string","description":"Optional .glb path to export immediately when eval succeeds."},`
-	`"merge":{"type":"boolean","description":"Merge all visible parts into one glTF mesh/node when exporting (default false)."}`
+	`"merge":{"type":"boolean","description":"Merge all visible parts into one glTF mesh/node when exporting (default false)."},`
+	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..2048; 0 disables baking, default 0)."},`
+	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
+	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv"],"description":"Preview output channel (default shaded; non-shaded channels auto-bake)."},`
+	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps (albedo, orm, normal, emissive)."},`
+	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."}`
 	`},"anyOf":[{"required":["code"]},{"required":["source"]}]}`;
 
 const String SCHEMA_INSPECT @private =
 	`{"type":"object","properties":{`
 	`"part":{"type":"string","description":"Optional part name to inspect; omit for all visible parts."},`
-	`"topic":{"type":"string","enum":["core","modeling","materials","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
+	`"topic":{"type":"string","enum":["core","modeling","selectors","curves","deform","materials","presets","uv","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
 	`"lint":{"type":"boolean","description":"Include geometric and assembly lint checks (default false)."}`
 	`}}`;
 
@@ -64,7 +71,12 @@ const String SCHEMA_EXPORT @private =
 	`"part":{"type":"string","description":"Optional part name to export; omit for all visible parts."},`
 	`"merge":{"type":"boolean","description":"Merge visible parts into one glTF mesh/node (default false)."},`
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
-	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."}`
+	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."},`
+	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..2048; 0 exports flat materials, default 0)."},`
+	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
+	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv"],"description":"Preview channel for preview_path (default shaded)."},`
+	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps alongside the .glb."},`
+	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."}`
 	`},"required":["path"]}`;
 
 const String SCHEMA_TX @private =
@@ -100,8 +112,8 @@ fn mcp::Server new_mcp_server(ServerHost* host)
 
 	server.add_tool({
 		.name = "inspect",
-		.description = "Inspect scene topology, bounds, volume, materials, and optional geometry/assembly lint "
-			"checks — or pass `topic` (core, modeling, materials, expressions, mcp) to read concise .kiln docs.",
+		.description = "Inspect scene topology, bounds, UVs, volume, materials, and optional geometry/assembly lint "
+			"checks — or pass `topic` (core, modeling, selectors, curves, deform, materials, presets, uv, expressions, mcp) to read concise .kiln docs.",
 		.input_schema = SCHEMA_INSPECT,
 		.handler = &tool_inspect,
 		.user_data = host,
@@ -454,6 +466,7 @@ fn void append_lint_issue(DString* out, sz* count, String part_name, String code
  @param part_name : "Optional part name to filter to; empty inspects all visible parts"
  @param lint : "When true, append a `lint` array of geometry and floating/disjoint issues"
  @param [&inout] allocator : "Allocator owning the returned JSON string"
+ @param [in] tex_programs : "Optional compiled Tex-Pipe shader map used to mark procedural materials"
 
  @return "Owned JSON string; release with `alloc::free(allocator, str)`"
 *>
@@ -461,7 +474,8 @@ fn String format_inspect_json(
 	mesh::Scene* scene,
 	String part_name = "",
 	bool lint = false,
-	Allocator allocator = mem
+	Allocator allocator = mem,
+	HashMap {mesh::MatId, tex::TexProgram}* tex_programs = null
 )
 {
 	// Keep the output buffer on `mem` outside `@pool` so callers may safely pass `tmem`.
@@ -528,6 +542,9 @@ fn String format_inspect_json(
 			append_json_vec3(&out, inv.bounds.center());
 			out.append_string(`,"pivot":`);
 			append_json_vec3(&out, part.mesh.pivot);
+			bool has_uvs = part.mesh.uvs.len() > 0 && part.mesh.uvs.len() == part.mesh.face_verts.len();
+			out.append_string(`,"has_uvs":`);
+			out.append_string(has_uvs ? "true" : "false");
 			out.append_char('}');
 		}
 		out.append_string(`],"materials":[`);
@@ -549,6 +566,16 @@ fn String format_inspect_json(
 			append_json_num(&out, (double)mat.emissive_strength);
 			out.append_string(`,"double_sided":`);
 			out.append_string(mat.double_sided ? "true" : "false");
+			bool is_procedural = false;
+			if (tex_programs != null)
+			{
+				if (try tp = tex_programs.get_ref((MatId)i))
+				{
+					is_procedural = tp.is_procedural;
+				}
+			}
+			out.append_string(`,"procedural":`);
+			out.append_string(is_procedural ? "true" : "false");
 			out.append_char('}');
 		}
 		out.append_char(']');
@@ -707,6 +734,11 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	bool wireframe = opt_bool(args, "wireframe", false, detail)!;
 	String export_path_raw = opt_string(args, "export_path", "", detail)!;
 	bool merge = opt_bool(args, "merge", false, detail)!;
+	int bake_res = opt_int(args, "bake_res", 0, detail)!;
+	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
+	String channel_str = opt_string(args, "channel", "shaded", detail)!;
+	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
+	String preset_str = opt_string(args, "preset", "", detail)!;
 
 	PreviewView? parsed_view = preview::parse_view(view_str);
 	if (catch parsed_view)
@@ -714,10 +746,41 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, or top", view_str);
 		return TOOL_BAD_ARGS~;
 	}
+	PreviewChannel? parsed_channel = preview::parse_channel(channel_str);
+	if (catch parsed_channel)
+	{
+		detail.appendf("invalid channel `%s`: expected shaded, albedo, normal, roughness, metallic, ao, or uv", channel_str);
+		return TOOL_BAD_ARGS~;
+	}
 	if (width <= 0 || height <= 0)
 	{
 		detail.append_string("`width` and `height` must be positive integers");
 		return TOOL_BAD_ARGS~;
+	}
+	if (bake_res < 0)
+	{
+		detail.append_string("`bake_res` must be a non-negative integer");
+		return TOOL_BAD_ARGS~;
+	}
+	if (ao_samples < 0)
+	{
+		detail.append_string("`ao_samples` must be a non-negative integer");
+		return TOOL_BAD_ARGS~;
+	}
+
+	tex::TexProgram override_prog;
+	bool has_override = false;
+	defer if (has_override) override_prog.free();
+	if (preset_str.len > 0)
+	{
+		tex::PresetKind? pk = tex::parse_preset(preset_str);
+		if (catch pk)
+		{
+			detail.appendf("unknown preset `%s`", preset_str);
+			return TOOL_BAD_ARGS~;
+		}
+		override_prog = tex::tex_program_from_preset(tex::default_preset_params(pk), mem);
+		has_override = true;
 	}
 
 	String resolved_export_path = "";
@@ -725,9 +788,49 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	{
 		resolved_export_path = resolve_write_path(host, export_path_raw, tmem, detail)!;
 	}
+	String resolved_maps_dir = "";
+	if (maps_dir_raw.len > 0)
+	{
+		resolved_maps_dir = resolve_write_path(host, maps_dir_raw, tmem, detail)!;
+	}
 
 	EvalResult res = host.evaluator.eval(code);
 	defer res.free();
+
+	uint actual_baked_res = 0;
+	tex::BakedScene baked;
+	bool has_baked = false;
+	defer if (has_baked) baked.free();
+
+	bool need_bake = (bake_res > 0) || (parsed_channel != SHADED) || (resolved_maps_dir.len > 0) || has_override;
+	if (need_bake && scene_has_visible_geometry(&host.evaluator.scene) && (res.ok || want_preview))
+	{
+		uint eff_res = bake_res > 0 ? (uint)bake_res : 256;
+		actual_baked_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
+		tex::SceneBakeOptions bake_opts = {
+			.bake = {
+				.res = actual_baked_res,
+				.ao_samples = ao_samples > 0 ? (uint)ao_samples : 0,
+				.disable_ao = (ao_samples == 0),
+			},
+			.merge_all = (resolved_export_path.len > 0 && merge),
+			.override_shader = has_override ? &override_prog : null,
+		};
+		tex::BakedScene? b_res = tex::bake_scene(
+			&host.evaluator.scene,
+			&host.evaluator.tex_programs,
+			bake_opts,
+			&host.evaluator.bake_cache,
+			mem
+		);
+		if (catch err = b_res)
+		{
+			detail.appendf("bake failed: %s", err);
+			return TOOL_FAILED~;
+		}
+		baked = b_res;
+		has_baked = true;
+	}
 
 	bool did_export = false;
 	GlbExportStats export_stats;
@@ -736,7 +839,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		GlbExportStats? stats = glb::export_glb(
 			&host.evaluator.scene,
 			resolved_export_path,
-			{ .merge_all = merge }
+			{ .merge_all = merge, .baked = has_baked ? &baked : null }
 		);
 		if (catch err = stats)
 		{
@@ -745,6 +848,17 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		}
 		export_stats = stats;
 		did_export = true;
+	}
+
+	bool wrote_maps = false;
+	if (resolved_maps_dir.len > 0 && res.ok && has_baked)
+	{
+		if (catch err = tex::write_baked_scene_maps(&baked, resolved_maps_dir, &host.evaluator.scene))
+		{
+			detail.appendf("writing PBR maps to `%s` failed: %s", resolved_maps_dir, err);
+			return TOOL_FAILED~;
+		}
+		wrote_maps = true;
 	}
 
 	DString report;
@@ -797,6 +911,17 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		report.append_char(']');
 	}
 
+	if (has_baked)
+	{
+		report.appendf(`,"baked_res":%d`, actual_baked_res);
+	}
+
+	if (wrote_maps)
+	{
+		report.append_string(`,"maps_dir":`);
+		append_json_string(&report, resolved_maps_dir);
+	}
+
 	if (did_export)
 	{
 		report.append_string(`,"exported":{`);
@@ -816,6 +941,8 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 				.width = (uint)width,
 				.height = (uint)height,
 				.wireframe = wireframe,
+				.baked = has_baked ? &baked : null,
+				.channel = parsed_channel,
 			},
 			tmem
 		);
@@ -864,7 +991,7 @@ fn String? tool_inspect(Object* args, void* user_data, DString* detail) @private
 		}
 	}
 
-	return format_inspect_json(&host.evaluator.scene, part_name, lint, mem);
+	return format_inspect_json(&host.evaluator.scene, part_name, lint, mem, &host.evaluator.tex_programs);
 }
 
 fn String? tool_export(Object* args, void* user_data, DString* detail) @private => @pool()
@@ -892,12 +1019,48 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	bool merge = opt_bool(args, "merge", false, detail)!;
 	String preview_path_raw = opt_string(args, "preview_path", "", detail)!;
 	String view_str = opt_string(args, "view", "quad", detail)!;
+	int bake_res = opt_int(args, "bake_res", 0, detail)!;
+	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
+	String channel_str = opt_string(args, "channel", "shaded", detail)!;
+	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
+	String preset_str = opt_string(args, "preset", "", detail)!;
 
 	PreviewView? parsed_view = preview::parse_view(view_str);
 	if (catch parsed_view)
 	{
 		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, or top", view_str);
 		return TOOL_BAD_ARGS~;
+	}
+	PreviewChannel? parsed_channel = preview::parse_channel(channel_str);
+	if (catch parsed_channel)
+	{
+		detail.appendf("invalid channel `%s`: expected shaded, albedo, normal, roughness, metallic, ao, or uv", channel_str);
+		return TOOL_BAD_ARGS~;
+	}
+	if (bake_res < 0)
+	{
+		detail.append_string("`bake_res` must be a non-negative integer");
+		return TOOL_BAD_ARGS~;
+	}
+	if (ao_samples < 0)
+	{
+		detail.append_string("`ao_samples` must be a non-negative integer");
+		return TOOL_BAD_ARGS~;
+	}
+
+	tex::TexProgram override_prog;
+	bool has_override = false;
+	defer if (has_override) override_prog.free();
+	if (preset_str.len > 0)
+	{
+		tex::PresetKind? pk = tex::parse_preset(preset_str);
+		if (catch pk)
+		{
+			detail.appendf("unknown preset `%s`", preset_str);
+			return TOOL_BAD_ARGS~;
+		}
+		override_prog = tex::tex_program_from_preset(tex::default_preset_params(pk), mem);
+		has_override = true;
 	}
 
 	String resolved_path = resolve_write_path(host, raw_path, tmem, detail)!;
@@ -906,11 +1069,55 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	{
 		resolved_preview = resolve_write_path(host, preview_path_raw, tmem, detail)!;
 	}
+	String resolved_maps_dir = "";
+	if (maps_dir_raw.len > 0)
+	{
+		resolved_maps_dir = resolve_write_path(host, maps_dir_raw, tmem, detail)!;
+	}
+
+	uint actual_baked_res = 0;
+	tex::BakedScene baked;
+	bool has_baked = false;
+	defer if (has_baked) baked.free();
+
+	bool need_bake = (bake_res > 0)
+		|| (resolved_maps_dir.len > 0)
+		|| has_override
+		|| (resolved_preview.len > 0 && parsed_channel != SHADED);
+	if (need_bake)
+	{
+		uint eff_res = bake_res > 0 ? (uint)bake_res : 256;
+		actual_baked_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
+		tex::SceneBakeOptions bake_opts = {
+			.bake = {
+				.res = actual_baked_res,
+				.ao_samples = ao_samples > 0 ? (uint)ao_samples : 0,
+				.disable_ao = (ao_samples == 0),
+			},
+			.part_name = part_name,
+			.merge_all = merge,
+			.override_shader = has_override ? &override_prog : null,
+		};
+		tex::BakedScene? b_res = tex::bake_scene(
+			&host.evaluator.scene,
+			&host.evaluator.tex_programs,
+			bake_opts,
+			&host.evaluator.bake_cache,
+			mem
+		);
+		if (catch err = b_res)
+		{
+			detail.appendf("bake failed: %s", err);
+			return TOOL_FAILED~;
+		}
+		baked = b_res;
+		has_baked = true;
+	}
 
 	GlbExportStats? stats = glb::export_glb(
 		&host.evaluator.scene,
 		resolved_path,
-		{ .part_name = part_name, .merge_all = merge }
+		{ .part_name = part_name, .merge_all = merge, .baked = has_baked ? &baked : null }
 	);
 	if (catch err = stats)
 	{
@@ -923,10 +1130,24 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 		if (catch err = preview::render_scene_to_file(
 			&host.evaluator.scene,
 			resolved_preview,
-			{ .view = parsed_view, .part_name = part_name }
+			{
+				.view = parsed_view,
+				.part_name = part_name,
+				.baked = has_baked ? &baked : null,
+				.channel = parsed_channel,
+			}
 		))
 		{
 			detail.appendf("preview render to `%s` failed: %s", resolved_preview, err);
+			return TOOL_FAILED~;
+		}
+	}
+
+	if (resolved_maps_dir.len > 0 && has_baked)
+	{
+		if (catch err = tex::write_baked_scene_maps(&baked, resolved_maps_dir, &host.evaluator.scene))
+		{
+			detail.appendf("writing PBR maps to `%s` failed: %s", resolved_maps_dir, err);
 			return TOOL_FAILED~;
 		}
 	}
@@ -935,10 +1156,19 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	out.init(tmem, 256);
 	out.append_string(`{"ok":true,`);
 	append_export_stats_fields(&out, resolved_path, stats);
+	if (has_baked)
+	{
+		out.appendf(`,"baked_res":%d`, actual_baked_res);
+	}
 	if (resolved_preview.len > 0)
 	{
 		out.append_string(`,"preview_path":`);
 		append_json_string(&out, resolved_preview);
+	}
+	if (resolved_maps_dir.len > 0 && has_baked)
+	{
+		out.append_string(`,"maps_dir":`);
+		append_json_string(&out, resolved_maps_dir);
 	}
 	out.append_char('}');
 	return out.copy_str(mem);

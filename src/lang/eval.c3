@@ -14,6 +14,7 @@ import std::math::vector;
 import kiln::kmath;
 import kiln::mesh;
 import kiln::glb;
+import kiln::tex;
 
 <* Returned when evaluation encounters a runtime type, range, arity, or name error. *>
 excuse EVAL_ERROR;
@@ -115,6 +116,7 @@ struct EvalSnapshot @local
 	Scene scene;
 	VarMap vars;
 	MacroMap macros;
+	HashMap {mesh::MatId, tex::TexProgram} tex_programs;
 	Vec3d default_pivot_custom;
 }
 
@@ -159,6 +161,10 @@ struct Evaluator
 	VarMap vars;
 	<* Persistent user-defined `def` macros indexed into `retained_programs`. *>
 	MacroMap macros;
+	<* Compiled procedural Tex-Pipe shaders indexed by scene `MatId`. *>
+	HashMap {mesh::MatId, tex::TexProgram} tex_programs;
+	<* Geometry-map bake cache reused across shader tweaks and preview/export bakes. *>
+	tex::BakeCache bake_cache;
 	<* Parsed programs retained so ASTs for persistent `def` macros stay valid across calls. *>
 	List {Program} retained_programs;
 	<* Bounded LIFO undo history of pre-call snapshots. *>
@@ -552,11 +558,52 @@ fn MacroMap macro_map_clone(MacroMap* src, Allocator allocator) @local
 	return copy;
 }
 
+fn void tex_map_set(HashMap {mesh::MatId, tex::TexProgram}* map, MatId id, tex::TexProgram prog) @local
+{
+	if (try existing = map.get_ref(id))
+	{
+		existing.free();
+		*existing = prog;
+		return;
+	}
+	(*map)[id] = prog;
+}
+
+fn void tex_map_remove(HashMap {mesh::MatId, tex::TexProgram}* map, MatId id) @local
+{
+	if (try existing = map.get_ref(id))
+	{
+		existing.free();
+		(void)map.remove(id);
+	}
+}
+
+fn void tex_map_free(HashMap {mesh::MatId, tex::TexProgram}* map) @local
+{
+	map.@each_entry(; entry)
+	{
+		entry.value.free();
+	};
+	map.free();
+}
+
+fn HashMap {mesh::MatId, tex::TexProgram} tex_map_clone(HashMap {mesh::MatId, tex::TexProgram}* src, Allocator allocator) @local
+{
+	HashMap {mesh::MatId, tex::TexProgram} copy;
+	copy.init(allocator);
+	src.@each_entry(; entry)
+	{
+		copy[entry.key] = entry.value.clone(allocator);
+	};
+	return copy;
+}
+
 fn void EvalSnapshot.free(&self)
 {
 	self.scene.free();
 	var_map_free(&self.vars);
 	self.macros.free();
+	tex_map_free(&self.tex_programs);
 }
 
 fn EvalSnapshot EvalSnapshot.clone(&self, Allocator allocator)
@@ -566,6 +613,7 @@ fn EvalSnapshot EvalSnapshot.clone(&self, Allocator allocator)
 		.scene = self.scene.clone(allocator),
 		.vars = var_map_clone(&self.vars, allocator),
 		.macros = macro_map_clone(&self.macros, allocator),
+		.tex_programs = tex_map_clone(&self.tex_programs, allocator),
 		.default_pivot_custom = self.default_pivot_custom,
 	};
 }
@@ -577,6 +625,7 @@ fn EvalSnapshot ev_capture_snapshot(Evaluator* ev) @local
 		.scene = ev.scene.clone(ev.allocator),
 		.vars = var_map_clone(&ev.vars, ev.allocator),
 		.macros = macro_map_clone(&ev.macros, ev.allocator),
+		.tex_programs = tex_map_clone(&ev.tex_programs, ev.allocator),
 		.default_pivot_custom = ev.default_pivot_custom,
 	};
 }
@@ -586,10 +635,12 @@ fn void ev_restore_snapshot(Evaluator* ev, EvalSnapshot snap) @local
 	ev.scene.free();
 	var_map_free(&ev.vars);
 	ev.macros.free();
+	tex_map_free(&ev.tex_programs);
 
 	ev.scene = snap.scene;
 	ev.vars = snap.vars;
 	ev.macros = snap.macros;
+	ev.tex_programs = snap.tex_programs;
 	ev.default_pivot_custom = snap.default_pivot_custom;
 }
 
@@ -637,6 +688,8 @@ fn void Evaluator.init(&self, Allocator allocator)
 	self.scene.init(allocator);
 	self.vars.init(allocator);
 	self.macros.init(allocator);
+	self.tex_programs.init(allocator);
+	self.bake_cache.init(allocator);
 	self.retained_programs.init(allocator);
 	self.undo_stack.init(allocator);
 	self.checkpoints.init(allocator);
@@ -655,6 +708,8 @@ fn void Evaluator.free(&self)
 	self.scene.free();
 	var_map_free(&self.vars);
 	self.macros.free();
+	tex_map_free(&self.tex_programs);
+	self.bake_cache.free();
 
 	foreach (&p : self.retained_programs) p.free();
 	self.retained_programs.free();
@@ -952,17 +1007,7 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 			return;
 
 		case MATERIAL:
-			Value val = self.eval_expr(prog, stmt.material.value)!;
-			defer val.free();
-			if (val.kind != MATERIAL)
-			{
-				self.set_error(stmt.line, stmt.col, "'material' statement requires a material expression");
-				return EVAL_ERROR~;
-			}
-			MaterialDef def = val.mat;
-			def.name = stmt.material.name;
-			(void)self.ev.scene.upsert_material(def);
-			var_map_set(&self.ev.vars, stmt.material.name, val_mat(def, self.ev.allocator));
+			self.eval_material_stmt(prog, stmt)!;
 			return;
 
 		case ASSIGN:
@@ -1788,6 +1833,9 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "undo":
 			return self.eval_scene_cmd(prog, e, args, piped);
 
+		case "atlas":
+			return self.eval_op_atlas(prog, e, args, piped);
+
 		case "abs":
 		case "sqrt":
 		case "sin":
@@ -1888,6 +1936,8 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "taper":
 		case "bulge":
 		case "displace":
+		case "unwrap":
+		case "uv_project":
 			return self.eval_mesh_op_builtin(prog, e, args, piped);
 
 		default:
@@ -2420,7 +2470,7 @@ fn void? EvalCtx.apply_material_kwarg(&self, MaterialDef* mat, String kw, Value*
 	}
 }
 
-fn MaterialDef? find_preset_def(String name) @local
+fn MaterialDef? find_legacy_preset_def(String name) @local
 {
 	foreach (p : MATERIAL_PRESETS)
 	{
@@ -2438,6 +2488,339 @@ fn MaterialDef? find_preset_def(String name) @local
 		}
 	}
 	return EVAL_ERROR~;
+}
+
+fn MaterialDef? find_preset_def(String name) @local
+{
+	if (try legacy = find_legacy_preset_def(name)) return legacy;
+
+	if (try kind = tex::parse_preset(name))
+	{
+		if (try legacy = find_legacy_preset_def(kind.id())) return legacy;
+
+		tex::EvalCtx neutral = {
+			.pos = { 0.37f, 0.5f, 0.29f },
+			.bbox = { 0.5f, 0.5f, 0.5f },
+			.normal = { 0.0f, 1.0f, 0.0f },
+			.ao = 1.0f,
+			.edge_wear = 0.0f,
+			.cavity = 0.0f,
+			.u = 0.5f,
+			.v = 0.5f,
+		};
+		tex::PresetParams params = tex::default_preset_params(kind);
+		tex::PbrSample s = tex::eval_preset(&neutral, &params);
+		return {
+			.name = kind.id(),
+			.base_color = { s.albedo.x, s.albedo.y, s.albedo.z, s.alpha },
+			.metallic = s.metallic,
+			.roughness = s.roughness,
+			.emissive = s.emissive,
+			.emissive_strength = s.emissive_strength,
+			.double_sided = false,
+		};
+	}
+
+	return EVAL_ERROR~;
+}
+
+// --- Tex-Pipe procedural material compilation helpers ---
+
+fn bool try_value_to_tex_binding(String name, Value* v, tex::TexBinding* out) @local
+{
+	switch (v.kind)
+	{
+		case NUMBER:
+			if (!math::is_finite(v.num)) return false;
+			*out = {
+				.name = name,
+				.is_color = false,
+				.scalar = (float)v.num,
+			};
+			return true;
+
+		case STRING:
+			if (try col = kmath::parse_hex_color(v.str))
+			{
+				*out = {
+					.name = name,
+					.is_color = true,
+					.color = col,
+				};
+				return true;
+			}
+			return false;
+
+		case TUPLE:
+			if (v.elems == null) return false;
+			sz n = v.elems.len();
+			if (n != 3 && n != 4) return false;
+			double[4] ch = { 0.0, 0.0, 0.0, 1.0 };
+			for (sz i = 0; i < n; i++)
+			{
+				Value* el = v.elems.get_ref(i);
+				if (el.kind != NUMBER || !math::is_finite(el.num)) return false;
+				ch[i] = math::clamp(el.num, 0.0, 1.0);
+			}
+			*out = {
+				.name = name,
+				.is_color = true,
+				.color = { (float)ch[0], (float)ch[1], (float)ch[2], (float)ch[3] },
+			};
+			return true;
+
+		default:
+			return false;
+	}
+}
+
+fn tex::TexBinding[] EvalCtx.collect_tex_bindings(&self, Allocator allocator)
+{
+	List {tex::TexBinding} out;
+	out.init(allocator);
+
+	HashMap {String, bool} seen;
+	seen.tinit();
+
+	for (sz i = self.ev.scopes.len() - 1; i >= self.ev.scope_base; i--)
+	{
+		VarMap* frame = self.ev.scopes.get_ref(i);
+		frame.@each_entry(; entry)
+		{
+			if (!seen.has_key(entry.key))
+			{
+				seen[entry.key] = true;
+				tex::TexBinding binding;
+				if (try_value_to_tex_binding(entry.key, &entry.value, &binding))
+				{
+					out.push(binding);
+				}
+			}
+		};
+	}
+
+	self.ev.vars.@each_entry(; entry)
+	{
+		if (!seen.has_key(entry.key))
+		{
+			seen[entry.key] = true;
+			tex::TexBinding binding;
+			if (try_value_to_tex_binding(entry.key, &entry.value, &binding))
+			{
+				out.push(binding);
+			}
+		}
+	};
+
+	return out.array_view();
+}
+
+fn bool expr_starts_with_tex_base(Program* prog, ExprId id) @local
+{
+	Expr* cur = prog.expr(id);
+	while (cur.kind == PIPE)
+	{
+		cur = prog.expr(cur.pipe.left);
+	}
+	return cur.kind == CALL && (cur.call.callee == "pbr" || cur.call.callee == "preset");
+}
+
+fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
+{
+	Expr* cur = prog.expr(id);
+	while (cur.kind == PIPE)
+	{
+		Expr* rhs = prog.expr(cur.pipe.right);
+		if (rhs.kind == CALL)
+		{
+			switch (rhs.call.callee)
+			{
+				case "layer":
+				case "coat":
+				case "bump":
+				case "stripe":
+				case "weave":
+				case "checker":
+				case "bricks":
+				case "hex":
+				case "panel_lines":
+					return true;
+				case "emissive":
+				case "alpha":
+					CallArg[] rargs = prog.call_arg_slice(rhs.call.arg_start, rhs.call.arg_count);
+					foreach (a : rargs)
+					{
+						if (a.name == "mask") return true;
+					}
+				default:
+					break;
+			}
+		}
+		cur = prog.expr(cur.pipe.left);
+	}
+
+	if (cur.kind == CALL)
+	{
+		CallArg[] base_args = prog.call_arg_slice(cur.call.arg_start, cur.call.arg_count);
+		if (cur.call.callee == "preset")
+		{
+			foreach (a : base_args)
+			{
+				switch (a.name)
+				{
+					case "rust":
+					case "wear":
+					case "grime":
+					case "scratches":
+					case "scale":
+					case "seed":
+						return true;
+					default:
+						break;
+				}
+			}
+		}
+		else if (cur.call.callee == "pbr")
+		{
+			foreach (a : base_args)
+			{
+				switch (a.name)
+				{
+					case "height":
+					case "bump":
+					case "ao":
+					case "seed":
+						return true;
+					default:
+						break;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+fn MaterialDef material_def_from_tex_program(String name, tex::TexProgram* prog) @local
+{
+	tex::EvalCtx neutral = {
+		.pos = { 0.37f, 0.5f, 0.29f },
+		.bbox = { 0.5f, 0.5f, 0.5f },
+		.normal = { 0.0f, 1.0f, 0.0f },
+		.ao = 1.0f,
+		.edge_wear = 0.0f,
+		.cavity = 0.0f,
+		.u = 0.5f,
+		.v = 0.5f,
+	};
+	tex::PbrSample s = prog.eval(&neutral);
+	MaterialDef def = {
+		.name = name,
+		.base_color = { s.albedo.x, s.albedo.y, s.albedo.z, s.alpha },
+		.metallic = s.metallic,
+		.roughness = s.roughness,
+		.emissive = s.emissive,
+		.emissive_strength = s.emissive_strength,
+		.double_sided = false,
+	};
+
+	// Keep unbaked display factors identical to Phase 1 flat presets for untuned single-layer `preset(...)`.
+	if (prog.layers.len() == 1 && prog.layers[0].kind == BASE_PRESET)
+	{
+		tex::TexLayer* base = prog.layers.get_ref(0);
+		bool untuned = !base.scale.valid && !base.param_b.valid && !base.param_c.valid
+			&& !base.param_d.valid && !base.param_e.valid;
+		if (untuned)
+		{
+			if (try legacy = find_legacy_preset_def(base.preset.kind.id()))
+			{
+				def.base_color = legacy.base_color;
+				def.metallic = legacy.metallic;
+				def.roughness = legacy.roughness;
+				if (base.color_a.valid && !base.color_a.is_dynamic)
+				{
+					def.base_color = base.color_a.const_color;
+				}
+			}
+		}
+	}
+
+	return def;
+}
+
+fn MatId EvalCtx.upsert_inline_tex_material(&self, tex::TexProgram tp) => @pool()
+{
+	sz n = self.ev.scene.materials.len();
+	String cname = string::tformat("__tex_mat_%d", n);
+	while (self.ev.scene.mat_map.has_key(cname))
+	{
+		n++;
+		cname = string::tformat("__tex_mat_%d", n);
+	}
+	MaterialDef def = material_def_from_tex_program(cname, &tp);
+	MatId id = self.ev.scene.upsert_material(def);
+	tex_map_set(&self.ev.tex_programs, id, tp);
+	return id;
+}
+
+fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
+{
+	tex::TexBinding[] bindings = self.collect_tex_bindings(tmem);
+	DString tex_err;
+	tex_err.tinit();
+
+	tex::TexProgram? compiled = tex::compile_tex_program(
+		prog,
+		stmt.material.value,
+		bindings,
+		self.ev.allocator,
+		&tex_err
+	);
+	if (try tp = compiled)
+	{
+		MaterialDef def = material_def_from_tex_program(stmt.material.name, &tp);
+		MatId id = self.ev.scene.upsert_material(def);
+		tex_map_set(&self.ev.tex_programs, id, tp);
+		var_map_set(&self.ev.vars, stmt.material.name, val_mat(def, self.ev.allocator));
+		return;
+	}
+
+	if (expr_uses_tex_pipe_ops(prog, stmt.material.value))
+	{
+		if (tex_err.len() > 0)
+		{
+			self.ev.err_buf.clear();
+			self.ev.err_buf.append_string(tex_err.str_view());
+		}
+		else
+		{
+			self.set_error(stmt.line, stmt.col, "Failed to compile procedural Tex-Pipe material");
+		}
+		return EVAL_ERROR~;
+	}
+
+	Value? val = self.eval_expr(prog, stmt.material.value);
+	if (catch err = val)
+	{
+		if (expr_starts_with_tex_base(prog, stmt.material.value) && tex_err.len() > 0)
+		{
+			self.ev.err_buf.clear();
+			self.ev.err_buf.append_string(tex_err.str_view());
+		}
+		return err~;
+	}
+	defer val.free();
+
+	if (val.kind != MATERIAL)
+	{
+		self.set_error(stmt.line, stmt.col, "'material' statement requires a material expression");
+		return EVAL_ERROR~;
+	}
+
+	MaterialDef def = val.mat;
+	def.name = stmt.material.name;
+	MatId id = self.ev.scene.upsert_material(def);
+	tex_map_remove(&self.ev.tex_programs, id);
+	var_map_set(&self.ev.vars, stmt.material.name, val_mat(def, self.ev.allocator));
 }
 
 fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
@@ -3551,6 +3934,12 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "displace":
 			return self.eval_deform_displace(prog, e, &target, rest);
 
+		case "unwrap":
+			return self.eval_op_unwrap(prog, e, &target, rest);
+
+		case "uv_project":
+			return self.eval_op_uv_project(prog, e, &target, rest);
+
 		default:
 			return EVAL_ERROR~;
 	}
@@ -4308,6 +4697,44 @@ fn Value? EvalCtx.eval_op_flat(&self, Program* prog, Expr e, CallArg[] args, Val
 	return val_none();
 }
 
+fn bool? EvalCtx.try_compile_inline_tex_mat(
+	&self,
+	Program* prog,
+	ExprId expr_id,
+	sz line,
+	sz col,
+	MatId* out_id,
+	DString* err_out) => @pool()
+{
+	tex::TexBinding[] bindings = self.collect_tex_bindings(tmem);
+	tex::TexProgram? compiled = tex::compile_tex_program(
+		prog,
+		expr_id,
+		bindings,
+		self.ev.allocator,
+		err_out
+	);
+	if (try tp = compiled)
+	{
+		*out_id = self.upsert_inline_tex_material(tp);
+		return true;
+	}
+	if (expr_uses_tex_pipe_ops(prog, expr_id))
+	{
+		if (err_out.len() > 0)
+		{
+			self.ev.err_buf.clear();
+			self.ev.err_buf.append_string(err_out.str_view());
+		}
+		else
+		{
+			self.set_error(line, col, "Failed to compile inline procedural Tex-Pipe material");
+		}
+		return EVAL_ERROR~;
+	}
+	return false;
+}
+
 fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallArg[] args)
 {
 	if (args.len == 0)
@@ -4316,9 +4743,10 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 		return EVAL_ERROR~;
 	}
 
-	Value first_pos;
-	defer first_pos.free();
 	bool has_first_pos = false;
+	ExprId first_pos_expr = NO_EXPR;
+	sz first_pos_line = e.line;
+	sz first_pos_col = e.col;
 	bool has_overrides = false;
 	bool has_faces = false;
 	FaceSelector faces_sel;
@@ -4335,7 +4763,9 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 				self.set_error(arg.line, arg.col, "mat() accepts at most 1 positional material/name argument");
 				return EVAL_ERROR~;
 			}
-			first_pos = self.eval_expr(prog, arg.value)!;
+			first_pos_expr = arg.value;
+			first_pos_line = arg.line;
+			first_pos_col = arg.col;
 			has_first_pos = true;
 			pos++;
 		}
@@ -4354,6 +4784,49 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 	{
 		self.set_error(e.line, e.col, "mat() requires a material, material name, or PBR keyword properties");
 		return EVAL_ERROR~;
+	}
+
+	// Inline procedural Tex-Pipe expressions (e.g. `mat(preset("weathered_copper") | hex(scale=12))`).
+	DString tex_err;
+	tex_err.init(self.ev.allocator);
+	defer tex_err.free();
+	bool tried_tex = false;
+
+	if (has_first_pos && !has_overrides && expr_starts_with_tex_base(prog, first_pos_expr))
+	{
+		tried_tex = true;
+		MatId tex_mat_id = 0;
+		if (self.try_compile_inline_tex_mat(prog, first_pos_expr, first_pos_line, first_pos_col, &tex_mat_id, &tex_err)!)
+		{
+			if (has_faces)
+			{
+				mesh::op_set_faces_material(&target.mesh, faces_sel, tex_mat_id);
+			}
+			else
+			{
+				target.mesh.set_material(tex_mat_id);
+			}
+			Value out = *target;
+			*target = {};
+			return out;
+		}
+	}
+
+	Value first_pos;
+	defer first_pos.free();
+	if (has_first_pos)
+	{
+		Value? eval_pos = self.eval_expr(prog, first_pos_expr);
+		if (catch err = eval_pos)
+		{
+			if (tried_tex && tex_err.len() > 0)
+			{
+				self.ev.err_buf.clear();
+				self.ev.err_buf.append_string(tex_err.str_view());
+			}
+			return err~;
+		}
+		first_pos = eval_pos;
 	}
 
 	MaterialDef mat = mesh::default_material();
@@ -6654,4 +7127,345 @@ fn Value? EvalCtx.eval_deform_displace(&self, Program* prog, Expr e, Value* targ
 		return EVAL_ERROR~;
 	}
 	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+}
+
+// --- UV Mapping & Atlas Operators ---
+
+fn Value? EvalCtx.eval_op_unwrap(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	double angle = 45.0;
+	double margin = 0.01;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: angle = self.expect_num(&v, arg.line, arg.col, "unwrap angle")!;
+				case 1: margin = self.expect_num(&v, arg.line, arg.col, "unwrap margin")!;
+				default:
+					self.set_error(arg.line, arg.col, "unwrap() accepts at most 2 arguments (angle=45.0, margin=0.01)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "angle": case "angle_deg":
+					angle = self.expect_num(&v, arg.line, arg.col, "unwrap angle")!;
+				case "margin": case "gutter": case "padding":
+					margin = self.expect_num(&v, arg.line, arg.col, "unwrap margin")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'unwrap'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (catch err = mesh::op_uv_unwrap(&target.mesh, angle, margin))
+	{
+		if (err == mesh::INVALID_UV_ARGS)
+		{
+			self.set_error(e.line, e.col, "unwrap() requires angle in (0, 180] and margin in [0, 0.2]");
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "unwrap() failed to pack UV charts");
+		}
+		return EVAL_ERROR~;
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn UvProjection? EvalCtx.parse_uv_proj_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try proj = mesh::parse_uv_projection(arg.name)) return proj;
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (try proj = mesh::parse_uv_projection(v.str)) return proj;
+		self.set_errorf(line, col, "Unknown uv_project mode '%s' (expected 'box', 'planar', or 'cylindrical')", v.str);
+		return EVAL_ERROR~;
+	}
+	self.set_error(line, col, "uv_project() mode must be 'box', 'planar', or 'cylindrical'");
+	return EVAL_ERROR~;
+}
+
+fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	UvProjection proj = BOX;
+	double scale = 1.0;
+	Axis axis = Y;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "mode" || arg.name == "proj" || arg.name == "projection")
+		{
+			proj = self.parse_uv_proj_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos == 2) || arg.name == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 1)
+			{
+				scale = self.expect_num(&v, arg.line, arg.col, "uv_project scale")!;
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "uv_project() accepts at most 3 arguments (mode='box', scale=1.0, axis=y)");
+				return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else if (arg.name == "scale")
+		{
+			scale = self.expect_num(&v, arg.line, arg.col, "uv_project scale")!;
+		}
+		else
+		{
+			self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'uv_project'", arg.name);
+			return EVAL_ERROR~;
+		}
+	}
+
+	if (catch mesh::op_uv_project(&target.mesh, proj, scale, axis))
+	{
+		self.set_error(e.line, e.col, "uv_project() requires finite scale > 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn void? EvalCtx.collect_atlas_part_names(&self, Program* prog, ExprId eid, sz line, sz col, List {String}* out_names)
+{
+	Expr pe = *prog.expr(eid);
+	if (pe.kind == LIST || pe.kind == TUPLE)
+	{
+		ExprId[] items = prog.expr_arg_slice(pe.elems.elem_start, pe.elems.elem_count);
+		foreach (item_id : items)
+		{
+			Expr item = *prog.expr(item_id);
+			if (item.kind == IDENT)
+			{
+				if (self.ev.scene.part_map.has_key(item.name) && !self.has_bound_ident(item.name))
+				{
+					out_names.push(item.name.tcopy());
+					continue;
+				}
+				if (!self.has_bound_ident(item.name))
+				{
+					self.set_errorf(item.line, item.col, "atlas(): part '%s' not found in scene", item.name);
+					return EVAL_ERROR~;
+				}
+			}
+			Value v = self.eval_expr(prog, item_id)!;
+			defer v.free();
+			if (v.kind != STRING || v.str.len == 0)
+			{
+				self.set_error(item.line, item.col, "atlas() parts list must contain part names or part identifiers");
+				return EVAL_ERROR~;
+			}
+			out_names.push(v.str.tcopy());
+		}
+		return;
+	}
+
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind != LIST && v.kind != TUPLE)
+	{
+		self.set_error(line, col, "atlas() 'parts' must be a list of part names or part identifiers");
+		return EVAL_ERROR~;
+	}
+	foreach (&el : *v.elems)
+	{
+		if (el.kind != STRING || el.str.len == 0)
+		{
+			self.set_error(line, col, "atlas() 'parts' elements must be non-empty part name strings");
+			return EVAL_ERROR~;
+		}
+		out_names.push(el.str.tcopy());
+	}
+}
+
+fn Value? EvalCtx.eval_op_atlas(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
+{
+	if (piped != null)
+	{
+		self.set_error(e.line, e.col, "'atlas' cannot be used in a pipe");
+		return EVAL_ERROR~;
+	}
+
+	List {String} explicit_names;
+	explicit_names.tinit();
+	double angle = 45.0;
+	double margin = 0.01;
+	bool num_first = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "parts")
+		{
+			explicit_names.clear();
+			self.collect_atlas_part_names(prog, arg.value, arg.line, arg.col, &explicit_names)!;
+			continue;
+		}
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Expr first_e = *prog.expr(arg.value);
+			if (first_e.kind == LIST || first_e.kind == TUPLE)
+			{
+				self.collect_atlas_part_names(prog, arg.value, arg.line, arg.col, &explicit_names)!;
+				pos++;
+				continue;
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			if (v.kind == NUMBER)
+			{
+				angle = self.expect_num(&v, arg.line, arg.col, "atlas angle")!;
+				num_first = true;
+				pos++;
+				continue;
+			}
+			if (v.kind == LIST || v.kind == TUPLE)
+			{
+				foreach (&el : *v.elems)
+				{
+					if (el.kind != STRING || el.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "atlas() 'parts' elements must be non-empty part name strings");
+						return EVAL_ERROR~;
+					}
+					explicit_names.push(el.str.tcopy());
+				}
+				pos++;
+				continue;
+			}
+			self.set_error(arg.line, arg.col, "atlas() first argument must be a parts list or angle number");
+			return EVAL_ERROR~;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (num_first)
+			{
+				if (pos == 1)
+				{
+					margin = self.expect_num(&v, arg.line, arg.col, "atlas margin")!;
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "atlas() accepts (parts=[], angle=45.0, margin=0.01)");
+					return EVAL_ERROR~;
+				}
+			}
+			else
+			{
+				switch (pos)
+				{
+					case 1: angle = self.expect_num(&v, arg.line, arg.col, "atlas angle")!;
+					case 2: margin = self.expect_num(&v, arg.line, arg.col, "atlas margin")!;
+					default:
+						self.set_error(arg.line, arg.col, "atlas() accepts at most 3 arguments (parts=[], angle=45.0, margin=0.01)");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "angle": case "angle_deg":
+					angle = self.expect_num(&v, arg.line, arg.col, "atlas angle")!;
+				case "margin": case "gutter": case "padding":
+					margin = self.expect_num(&v, arg.line, arg.col, "atlas margin")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'atlas'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	List {PolyMesh*} meshes;
+	meshes.tinit();
+	List {String} mod_names;
+	mod_names.tinit();
+
+	if (explicit_names.len() > 0)
+	{
+		HashMap {String, bool} seen;
+		seen.tinit();
+		foreach (pname : explicit_names)
+		{
+			ScenePart*? sp = self.ev.scene.find_part(pname);
+			if (catch sp)
+			{
+				self.set_errorf(e.line, e.col, "atlas(): part '%s' not found in scene", pname);
+				return EVAL_ERROR~;
+			}
+			if (!seen.has_key(sp.name))
+			{
+				seen[sp.name] = true;
+				meshes.push(&sp.mesh);
+				mod_names.push(sp.name);
+			}
+		}
+	}
+	else
+	{
+		foreach (&sp : self.ev.scene.parts)
+		{
+			if (sp.hidden || sp.mesh.verts.len() == 0 || sp.mesh.faces.len() == 0) continue;
+			meshes.push(&sp.mesh);
+			mod_names.push(sp.name);
+		}
+	}
+
+	if (catch err = mesh::op_atlas_pack(meshes.array_view(), angle, margin))
+	{
+		if (err == mesh::INVALID_UV_ARGS)
+		{
+			self.set_error(e.line, e.col, "atlas() requires angle in (0, 180] and margin in [0, 0.2]");
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "atlas() failed to pack shared UV atlas");
+		}
+		return EVAL_ERROR~;
+	}
+
+	foreach (mname : mod_names) result_add_modified_part(self.res, mname);
+	return val_none();
 }

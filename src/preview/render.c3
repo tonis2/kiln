@@ -1,10 +1,11 @@
 <*
- Pure-CPU studio software preview renderer for `Scene`.
+ Pure-CPU studio software preview renderer for `Scene` and `BakedScene`.
 
  Renders single orthographic/perspective views or a 2x2 quad sheet (`ISO`, `FRONT`,
- `RIGHT`, `TOP`) with Cook-Torrance GGX PBR shading, studio 3-point + hemisphere
- softbox lighting, ACES filmic tonemapping, depth-discontinuity silhouette darkening,
- and optional wireframe overlay.
+ `RIGHT`, `TOP`) with Cook-Torrance GGX PBR shading, bilinear normal/ORM/albedo/emissive
+ sampling, MikkTSpace tangent-space normal mapping, PBR debug channels, studio 3-point +
+ hemisphere softbox lighting, ACES filmic tonemapping, depth-discontinuity silhouette
+ darkening, and optional wireframe overlay.
 *>
 module kiln::preview;
 
@@ -16,8 +17,9 @@ import image;
 import image::png;
 import kiln::kmath;
 import kiln::mesh;
+import kiln::tex;
 
-excuse RENDER_EMPTY_SCENE, RENDER_INVALID_VIEW, RENDER_ENCODE_FAILED;
+excuse RENDER_EMPTY_SCENE, RENDER_INVALID_VIEW, RENDER_INVALID_CHANNEL, RENDER_ENCODE_FAILED;
 
 <* Default output width in pixels when `PreviewOptions.width` is zero. *>
 const uint DEFAULT_WIDTH = 512;
@@ -52,14 +54,28 @@ enum PreviewView : char
 	TOP,
 }
 
+<* Output shading or PBR debug inspection channel. *>
+enum PreviewChannel : char
+{
+	SHADED,
+	ALBEDO,
+	NORMAL,
+	ROUGHNESS,
+	METALLIC,
+	AO,
+	UV,
+}
+
 <* Configuration for software studio preview rendering. *>
 struct PreviewOptions
 {
-	PreviewView view;   // camera preset; defaults to QUAD
-	uint width;         // output width in pixels; 0 uses 512, otherwise clamped to 64..2048
-	uint height;        // output height in pixels; 0 uses 512, otherwise clamped to 64..2048
-	String part_name;   // empty renders all visible parts; non-empty isolates that part
-	bool wireframe;     // overlay triangle edge lines over shaded geometry
+	PreviewView view;        // camera preset; defaults to QUAD
+	uint width;              // output width in pixels; 0 uses 512, otherwise clamped to 64..2048
+	uint height;             // output height in pixels; 0 uses 512, otherwise clamped to 64..2048
+	String part_name;        // empty renders all visible parts; non-empty isolates that part
+	bool wireframe;          // overlay triangle edge lines over shaded geometry
+	tex::BakedScene* baked;  // optional baked PBR geometry + texture maps; null uses flat materials
+	PreviewChannel channel;  // visualization channel; defaults to SHADED
 }
 
 struct Viewport @private
@@ -94,11 +110,13 @@ struct Camera @private
 struct LinearMaterial @private
 {
 	Vec3f albedo;
+	Vec3f albedo_srgb;
 	Vec3f f0;
 	Vec3f diffuse_color;
 	Vec3f emissive;
 	float metallic;
 	float roughness;
+	float raw_roughness;
 	float alpha2;
 	float k_direct;
 	bool double_sided;
@@ -109,9 +127,12 @@ struct RenderGeometry @private
 	Allocator allocator;
 	List {Vec3f} positions;
 	List {Vec3f} normals;
+	List {Vec2f} uvs;
+	List {Vec4f} tangents;
 	List {uint} indices;
 	List {MatId} tri_materials;
 	List {int} tri_part_ids;
+	List {tex::BakedPbrTextures*} tri_textures;
 	Aabb3d bounds;
 }
 
@@ -123,6 +144,8 @@ struct ProjectedVert @private
 	float inv_z;
 	Vec3f world_pos;
 	Vec3f normal;
+	Vec2f uv;
+	Vec4f tangent;
 }
 
 struct Framebuffer @private
@@ -140,18 +163,24 @@ fn void RenderGeometry.init(&self, Allocator allocator)
 	self.allocator = allocator;
 	self.positions.init(allocator);
 	self.normals.init(allocator);
+	self.uvs.init(allocator);
+	self.tangents.init(allocator);
 	self.indices.init(allocator);
 	self.tri_materials.init(allocator);
 	self.tri_part_ids.init(allocator);
+	self.tri_textures.init(allocator);
 }
 
 fn void RenderGeometry.free(&self)
 {
 	self.positions.free();
 	self.normals.free();
+	self.uvs.free();
+	self.tangents.free();
 	self.indices.free();
 	self.tri_materials.free();
 	self.tri_part_ids.free();
+	self.tri_textures.free();
 }
 
 <*
@@ -179,20 +208,76 @@ fn PreviewView? parse_view(String name) => @pool()
 	}
 }
 
+<*
+ Parse a preview channel name (`"shaded"`, `"albedo"`, `"normal"`, `"roughness"`,
+ `"metallic"`, `"ao"`, `"uv"`), matching ASCII case-insensitively.
+
+ @param name : "Preview channel name"
+
+ @return "Parsed `PreviewChannel`"
+ @return? RENDER_INVALID_CHANNEL
+*>
+fn PreviewChannel? parse_channel(String name) => @pool()
+{
+	String lower = name.to_lower_tcopy();
+	switch (lower)
+	{
+		case "shaded":
+		case "pbr":
+		case "lit":
+			return SHADED;
+		case "albedo":
+		case "color":
+		case "basecolor":
+			return ALBEDO;
+		case "normal":
+		case "normals":
+			return NORMAL;
+		case "roughness":
+		case "rough":
+			return ROUGHNESS;
+		case "metallic":
+		case "metal":
+			return METALLIC;
+		case "ao":
+		case "occlusion":
+			return AO;
+		case "uv":
+		case "uvs":
+			return UV;
+		default:
+			return RENDER_INVALID_CHANNEL~;
+	}
+}
+
 fn uint clamp_dim(uint requested, uint fallback) @private @inline
 {
 	if (requested == 0) return fallback;
 	return math::clamp(requested, MIN_DIMENSION, MAX_DIMENSION);
 }
 
+fn Vec4f fallback_tangent_for_normal(Vec3f n) @private @inline
+{
+	Vec3f ref_ax = math::abs(n.y) < 0.99f ? (Vec3f){ 0.0f, 1.0f, 0.0f } : (Vec3f){ 1.0f, 0.0f, 0.0f };
+	Vec3f t = kmath::vec3f_safe_norm(ref_ax.cross(n));
+	if (t.dot(t) < 0.5f) t = { 1.0f, 0.0f, 0.0f };
+	return { t.x, t.y, t.z, 1.0f };
+}
+
 fn LinearMaterial make_linear_material(MaterialDef mat) @private
 {
+	Vec3f albedo_srgb = {
+		math::clamp(mat.base_color.x, 0.0f, 1.0f),
+		math::clamp(mat.base_color.y, 0.0f, 1.0f),
+		math::clamp(mat.base_color.z, 0.0f, 1.0f),
+	};
 	Vec3f albedo = {
 		kmath::srgb_to_linear(mat.base_color.x),
 		kmath::srgb_to_linear(mat.base_color.y),
 		kmath::srgb_to_linear(mat.base_color.z),
 	};
 	float metallic = math::clamp(mat.metallic, 0.0f, 1.0f);
+	float raw_roughness = math::clamp(mat.roughness, 0.0f, 1.0f);
 	float roughness = math::clamp(mat.roughness, 0.045f, 1.0f);
 	float alpha = roughness * roughness;
 	float r1 = roughness + 1.0f;
@@ -210,34 +295,42 @@ fn LinearMaterial make_linear_material(MaterialDef mat) @private
 
 	return {
 		.albedo = albedo,
+		.albedo_srgb = albedo_srgb,
 		.f0 = f0,
 		.diffuse_color = albedo * (1.0f - metallic),
 		.emissive = emissive,
 		.metallic = metallic,
 		.roughness = roughness,
+		.raw_roughness = raw_roughness,
 		.alpha2 = alpha * alpha,
 		.k_direct = (r1 * r1) * 0.125f,
 		.double_sided = mat.double_sided,
 	};
 }
 
-fn void append_part_geometry(RenderGeometry* geom, ScenePart* part, int part_id) @private
+fn void append_trimesh_geometry(
+	RenderGeometry* geom,
+	TriMesh* tri,
+	Vec3d pivot,
+	int part_id,
+	tex::BakedPart* baked_part) @private
 {
-	if (part.mesh.faces.len() == 0 || part.mesh.verts.len() == 0) return;
-
-	TriMesh tri = part.mesh.triangulate(geom.allocator);
-	defer tri.free();
-	if (tri.indices.len() < 3) return;
+	if (tri.indices.len() < 3 || tri.positions.len() == 0) return;
 
 	// `PolyMesh.triangulate` shifts vertices by `-pivot` for glTF local space; restore world coordinates.
-	Vec3f pivot_f = kmath::vec3d_to_f(part.mesh.pivot);
+	Vec3f pivot_f = kmath::vec3d_to_f(pivot);
 	uint base_vert = (uint)geom.positions.len();
+	bool has_uvs = tri.uvs.len() == tri.positions.len();
+	bool has_tans = tri.tangents.len() == tri.positions.len();
 
 	for (sz i = 0; i < tri.positions.len(); i++)
 	{
 		Vec3f p = tri.positions[i] + pivot_f;
+		Vec3f n = tri.normals[i];
 		geom.positions.push(p);
-		geom.normals.push(tri.normals[i]);
+		geom.normals.push(n);
+		geom.uvs.push(has_uvs ? tri.uvs[i] : (Vec2f){ 0.0f, 0.0f });
+		geom.tangents.push(has_tans ? tri.tangents[i] : fallback_tangent_for_normal(n));
 		if (math::is_finite(p.x) && math::is_finite(p.y) && math::is_finite(p.z))
 		{
 			geom.bounds.expand(kmath::vec3f_to_d(p));
@@ -247,32 +340,60 @@ fn void append_part_geometry(RenderGeometry* geom, ScenePart* part, int part_id)
 	sz tri_count = tri.indices.len() / 3;
 	for (sz t = 0; t < tri_count; t++)
 	{
+		MatId mid = tri.tri_materials[t];
 		geom.indices.push(tri.indices[t * 3 + 0] + base_vert);
 		geom.indices.push(tri.indices[t * 3 + 1] + base_vert);
 		geom.indices.push(tri.indices[t * 3 + 2] + base_vert);
-		geom.tri_materials.push(tri.tri_materials[t]);
+		geom.tri_materials.push(mid);
 		geom.tri_part_ids.push(part_id);
+		tex::BakedPbrTextures* btex = baked_part != null ? (baked_part.find_texture(mid) ?? null) : null;
+		geom.tri_textures.push(btex);
 	}
 }
 
-fn RenderGeometry? build_render_geometry(Scene* scene, String part_name, Allocator allocator) @private
+fn void append_part_geometry(RenderGeometry* geom, ScenePart* part, int part_id) @private
+{
+	if (part.mesh.faces.len() == 0 || part.mesh.verts.len() == 0) return;
+
+	TriMesh tri = part.mesh.triangulate(geom.allocator);
+	defer tri.free();
+	append_trimesh_geometry(geom, &tri, part.mesh.pivot, part_id, null);
+}
+
+fn RenderGeometry? build_render_geometry(
+	Scene* scene,
+	tex::BakedScene* baked,
+	String part_name,
+	Allocator allocator) @private
 {
 	RenderGeometry geom;
 	geom.init(allocator);
 	defer (catch err) geom.free();
 
-	for (sz i = 0; i < scene.parts.len(); i++)
+	if (baked != null)
 	{
-		ScenePart* part = scene.parts.get_ref(i);
-		if (part_name.len > 0)
+		for (sz i = 0; i < baked.parts.len(); i++)
 		{
-			if (part.name != part_name) continue;
+			tex::BakedPart* bpart = baked.parts.get_ref(i);
+			if (part_name.len > 0 && bpart.part_name != part_name) continue;
+			append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)i, bpart);
 		}
-		else if (part.hidden)
+	}
+	else
+	{
+		for (sz i = 0; i < scene.parts.len(); i++)
 		{
-			continue;
+			ScenePart* part = scene.parts.get_ref(i);
+			if (part_name.len > 0)
+			{
+				if (part.name != part_name) continue;
+			}
+			else if (part.hidden)
+			{
+				continue;
+			}
+			append_part_geometry(&geom, part, (int)i);
 		}
-		append_part_geometry(&geom, part, (int)i);
 	}
 
 	if (geom.indices.len() < 3 || !geom.bounds.valid) return RENDER_EMPTY_SCENE~;
@@ -390,7 +511,13 @@ fn Camera build_camera(PreviewView view, Viewport vp, RenderGeometry* geom) @pri
 	return cam;
 }
 
-fn ProjectedVert project_vertex(Camera* cam, Viewport vp, Vec3f world_pos, Vec3f normal) @private @inline
+fn ProjectedVert project_vertex(
+	Camera* cam,
+	Viewport vp,
+	Vec3f world_pos,
+	Vec3f normal,
+	Vec2f uv,
+	Vec4f tangent) @private @inline
 {
 	Vec3f rel = world_pos - cam.eye;
 	float cz = rel.dot(cam.forward);
@@ -423,6 +550,8 @@ fn ProjectedVert project_vertex(Camera* cam, Viewport vp, Vec3f world_pos, Vec3f
 		.inv_z = inv_z,
 		.world_pos = world_pos,
 		.normal = normal,
+		.uv = uv,
+		.tangent = tangent,
 	};
 }
 
@@ -430,6 +559,136 @@ fn ProjectedVert project_vertex(Camera* cam, Viewport vp, Vec3f world_pos, Vec3f
 fn float edge_fn(float ax, float ay, float bx, float by, float px, float py) @private @inline
 {
 	return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+}
+
+fn float resolve_uv_coord(float c) @private @inline
+{
+	if (!math::is_finite(c)) return 0.0f;
+	if (c >= 0.0f && c <= 1.0f) return c;
+	return c - math::floor(c);
+}
+
+fn void calc_bilinear_coords(
+	Vec2f uv,
+	uint w,
+	uint h,
+	int* x0,
+	int* x1,
+	int* y0,
+	int* y1,
+	float* tx,
+	float* ty) @private @inline
+{
+	// Match glTF top-left `(0, 0)` UV convention and `baker.c3` texel centers `(x + 0.5) / w`.
+	float su = resolve_uv_coord(uv.x);
+	float sv = resolve_uv_coord(uv.y);
+	float fx = su * (float)w - 0.5f;
+	float fy = sv * (float)h - 0.5f;
+	int ix0 = (int)math::floor(fx);
+	int iy0 = (int)math::floor(fy);
+	*tx = fx - (float)ix0;
+	*ty = fy - (float)iy0;
+	*x0 = math::clamp(ix0, 0, (int)w - 1);
+	*x1 = math::clamp(ix0 + 1, 0, (int)w - 1);
+	*y0 = math::clamp(iy0, 0, (int)h - 1);
+	*y1 = math::clamp(iy0 + 1, 0, (int)h - 1);
+}
+
+fn Vec3f sample_rgb_bilinear(char[] buf, uint w, uint h, Vec2f uv) @private @inline
+{
+	if (w == 0 || h == 0 || buf.len < (sz)w * (sz)h * 3) return { 0.0f, 0.0f, 0.0f };
+	int x0;
+	int x1;
+	int y0;
+	int y1;
+	float tx;
+	float ty;
+	calc_bilinear_coords(uv, w, h, &x0, &x1, &y0, &y1, &tx, &ty);
+
+	sz r0 = (sz)y0 * (sz)w;
+	sz r1 = (sz)y1 * (sz)w;
+	sz i00 = (r0 + (sz)x0) * 3;
+	sz i10 = (r0 + (sz)x1) * 3;
+	sz i01 = (r1 + (sz)x0) * 3;
+	sz i11 = (r1 + (sz)x1) * 3;
+
+	float omx = 1.0f - tx;
+	float omy = 1.0f - ty;
+	float w00 = omx * omy;
+	float w10 = tx * omy;
+	float w01 = omx * ty;
+	float w11 = tx * ty;
+	const float INV255 = 1.0f / 255.0f;
+
+	return {
+		((float)buf[i00 + 0] * w00 + (float)buf[i10 + 0] * w10 + (float)buf[i01 + 0] * w01 + (float)buf[i11 + 0] * w11) * INV255,
+		((float)buf[i00 + 1] * w00 + (float)buf[i10 + 1] * w10 + (float)buf[i01 + 1] * w01 + (float)buf[i11 + 1] * w11) * INV255,
+		((float)buf[i00 + 2] * w00 + (float)buf[i10 + 2] * w10 + (float)buf[i01 + 2] * w01 + (float)buf[i11 + 2] * w11) * INV255,
+	};
+}
+
+fn Vec4f sample_rgba_bilinear(char[] buf, uint w, uint h, Vec2f uv) @private @inline
+{
+	if (w == 0 || h == 0 || buf.len < (sz)w * (sz)h * 4) return { 0.0f, 0.0f, 0.0f, 1.0f };
+	int x0;
+	int x1;
+	int y0;
+	int y1;
+	float tx;
+	float ty;
+	calc_bilinear_coords(uv, w, h, &x0, &x1, &y0, &y1, &tx, &ty);
+
+	sz r0 = (sz)y0 * (sz)w;
+	sz r1 = (sz)y1 * (sz)w;
+	sz i00 = (r0 + (sz)x0) * 4;
+	sz i10 = (r0 + (sz)x1) * 4;
+	sz i01 = (r1 + (sz)x0) * 4;
+	sz i11 = (r1 + (sz)x1) * 4;
+
+	float omx = 1.0f - tx;
+	float omy = 1.0f - ty;
+	float w00 = omx * omy;
+	float w10 = tx * omy;
+	float w01 = omx * ty;
+	float w11 = tx * ty;
+	const float INV255 = 1.0f / 255.0f;
+
+	return {
+		((float)buf[i00 + 0] * w00 + (float)buf[i10 + 0] * w10 + (float)buf[i01 + 0] * w01 + (float)buf[i11 + 0] * w11) * INV255,
+		((float)buf[i00 + 1] * w00 + (float)buf[i10 + 1] * w10 + (float)buf[i01 + 1] * w01 + (float)buf[i11 + 1] * w11) * INV255,
+		((float)buf[i00 + 2] * w00 + (float)buf[i10 + 2] * w10 + (float)buf[i01 + 2] * w01 + (float)buf[i11 + 2] * w11) * INV255,
+		((float)buf[i00 + 3] * w00 + (float)buf[i10 + 3] * w10 + (float)buf[i01 + 3] * w01 + (float)buf[i11 + 3] * w11) * INV255,
+	};
+}
+
+fn Vec3f sample_world_normal(
+	tex::BakedPbrTextures* btex,
+	Vec2f uv,
+	Vec3f normal,
+	Vec3f tan_xyz,
+	float tan_w,
+	bool flipped) @private @inline
+{
+	Vec3f n_raw = sample_rgb_bilinear(btex.normal_rgb, btex.width, btex.height, uv);
+	Vec3f tn = kmath::vec3f_safe_norm({
+		n_raw.x * 2.0f - 1.0f,
+		n_raw.y * 2.0f - 1.0f,
+		n_raw.z * 2.0f - 1.0f,
+	});
+	if (tn.dot(tn) < 0.5f) return normal;
+
+	Vec3f t_ortho = kmath::vec3f_safe_norm(tan_xyz - normal * normal.dot(tan_xyz));
+	if (t_ortho.dot(t_ortho) < 0.5f)
+	{
+		Vec4f fb = fallback_tangent_for_normal(normal);
+		t_ortho = { fb.x, fb.y, fb.z };
+	}
+	float sign = tan_w < 0.0f ? -1.0f : 1.0f;
+	if (flipped) sign = -sign;
+	Vec3f bitan = kmath::vec3f_safe_norm(normal.cross(t_ortho) * sign);
+	Vec3f world_n = kmath::vec3f_safe_norm(t_ortho * tn.x + bitan * tn.y + normal * tn.z);
+	if (world_n.dot(world_n) < 0.5f) return normal;
+	return world_n;
 }
 
 fn Vec3f aces_tonemap(Vec3f x) @private @inline
@@ -449,7 +708,7 @@ fn Vec3f aces_tonemap(Vec3f x) @private @inline
 	};
 }
 
-fn Vec3f shade_pbr(Camera* cam, LinearMaterial* mat, Vec3f world_pos, Vec3f n) @private @inline
+fn Vec3f shade_pbr(Camera* cam, LinearMaterial* mat, Vec3f world_pos, Vec3f n, float ao = 1.0f) @private @inline
 {
 	Vec3f v = cam.perspective ? kmath::vec3f_safe_norm(cam.eye - world_pos) : cam.back;
 	float n_dot_v = math::max(n.dot(v), 1e-4f);
@@ -512,7 +771,7 @@ fn Vec3f shade_pbr(Camera* cam, LinearMaterial* mat, Vec3f world_pos, Vec3f n) @
 	Vec3f amb_fresnel = mat.f0 + (max_f - mat.f0) * nv5;
 	Vec3f amb_spec = env * amb_fresnel * (1.0f - mat.roughness * 0.45f);
 
-	radiance += amb_diff + amb_spec;
+	radiance += (amb_diff + amb_spec) * math::clamp(ao, 0.0f, 1.0f);
 
 	Vec3f mapped = aces_tonemap(radiance);
 	return {
@@ -520,6 +779,110 @@ fn Vec3f shade_pbr(Camera* cam, LinearMaterial* mat, Vec3f world_pos, Vec3f n) @
 		kmath::linear_to_srgb(mapped.y),
 		kmath::linear_to_srgb(mapped.z),
 	};
+}
+
+fn Vec3f shade_fragment(
+	Camera* cam,
+	LinearMaterial* mat,
+	tex::BakedPbrTextures* btex,
+	PreviewChannel channel,
+	Vec3f world_pos,
+	Vec3f normal,
+	Vec2f uv,
+	Vec3f tan_xyz,
+	float tan_w,
+	bool flipped) @private @inline
+{
+	switch (channel)
+	{
+		case SHADED:
+			if (btex == null) return shade_pbr(cam, mat, world_pos, normal, 1.0f);
+
+			Vec4f alb_srgb = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, uv);
+			Vec3f orm = sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, uv);
+			Vec3f world_n = sample_world_normal(btex, uv, normal, tan_xyz, tan_w, flipped);
+
+			Vec3f lin_albedo = {
+				kmath::srgb_to_linear(alb_srgb.x),
+				kmath::srgb_to_linear(alb_srgb.y),
+				kmath::srgb_to_linear(alb_srgb.z),
+			};
+			float rough = math::clamp(orm.y, 0.045f, 1.0f);
+			float metal = math::clamp(orm.z, 0.0f, 1.0f);
+			float alpha = rough * rough;
+			float r1 = rough + 1.0f;
+
+			Vec3f emissive = { 0.0f, 0.0f, 0.0f };
+			if (btex.has_emissive && btex.emissive_rgb.len >= (sz)btex.width * (sz)btex.height * 3)
+			{
+				Vec3f e_srgb = sample_rgb_bilinear(btex.emissive_rgb, btex.width, btex.height, uv);
+				float e_str = btex.emissive_strength > 0.0f ? btex.emissive_strength : 1.0f;
+				emissive = (Vec3f){
+					kmath::srgb_to_linear(e_srgb.x),
+					kmath::srgb_to_linear(e_srgb.y),
+					kmath::srgb_to_linear(e_srgb.z),
+				} * e_str;
+			}
+
+			LinearMaterial px_mat = {
+				.albedo = lin_albedo,
+				.albedo_srgb = { alb_srgb.x, alb_srgb.y, alb_srgb.z },
+				.f0 = (Vec3f){ 0.04f, 0.04f, 0.04f } * (1.0f - metal) + lin_albedo * metal,
+				.diffuse_color = lin_albedo * (1.0f - metal),
+				.emissive = emissive,
+				.metallic = metal,
+				.roughness = rough,
+				.raw_roughness = orm.y,
+				.alpha2 = alpha * alpha,
+				.k_direct = (r1 * r1) * 0.125f,
+				.double_sided = mat.double_sided,
+			};
+			return shade_pbr(cam, &px_mat, world_pos, world_n, orm.x);
+
+		case ALBEDO:
+			if (btex != null)
+			{
+				Vec4f a = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, uv);
+				return { a.x, a.y, a.z };
+			}
+			return mat.albedo_srgb;
+
+		case NORMAL:
+			Vec3f n_vis = btex != null
+				? sample_world_normal(btex, uv, normal, tan_xyz, tan_w, flipped)
+				: normal;
+			return {
+				math::clamp(n_vis.x * 0.5f + 0.5f, 0.0f, 1.0f),
+				math::clamp(n_vis.y * 0.5f + 0.5f, 0.0f, 1.0f),
+				math::clamp(n_vis.z * 0.5f + 0.5f, 0.0f, 1.0f),
+			};
+
+		case ROUGHNESS:
+			float r = btex != null
+				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, uv).y
+				: mat.raw_roughness;
+			return { r, r, r };
+
+		case METALLIC:
+			float m = btex != null
+				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, uv).z
+				: mat.metallic;
+			return { m, m, m };
+
+		case AO:
+			float ao = btex != null
+				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, uv).x
+				: 1.0f;
+			return { ao, ao, ao };
+
+		case UV:
+			float su = resolve_uv_coord(uv.x);
+			float sv = resolve_uv_coord(uv.y);
+			int cx = (int)math::floor(uv.x * 16.0f);
+			int cy = (int)math::floor(uv.y * 16.0f);
+			float checker = ((cx + cy) & 1) != 0 ? 0.35f : 1.0f;
+			return { su * checker, sv * checker, 0.25f * checker };
+	}
 }
 
 fn void fill_viewport_gradient(Framebuffer* fb, Viewport vp) @private
@@ -545,6 +908,8 @@ fn void rasterize_triangle(
 	Viewport vp,
 	Camera* cam,
 	LinearMaterial* mat,
+	tex::BakedPbrTextures* btex,
+	PreviewChannel channel,
 	ProjectedVert v0,
 	ProjectedVert v1,
 	ProjectedVert v2,
@@ -595,6 +960,7 @@ fn void rasterize_triangle(
 	Vec3f n2 = flipped ? -v2.normal : v2.normal;
 
 	float inv_area = 1.0f / area;
+	bool need_uv_tan = btex != null || channel == UV;
 
 	// Precompute perspective-weighted attributes once per triangle.
 	Vec3f n0_w = n0 * v0.inv_z;
@@ -603,6 +969,19 @@ fn void rasterize_triangle(
 	Vec3f p0_w = v0.world_pos * v0.inv_z;
 	Vec3f p1_w = v1.world_pos * v1.inv_z;
 	Vec3f p2_w = v2.world_pos * v2.inv_z;
+
+	Vec2f uv0_w = v0.uv * v0.inv_z;
+	Vec2f uv1_w = v1.uv * v1.inv_z;
+	Vec2f uv2_w = v2.uv * v2.inv_z;
+	Vec3f t0_raw = { v0.tangent.x, v0.tangent.y, v0.tangent.z };
+	Vec3f t1_raw = { v1.tangent.x, v1.tangent.y, v1.tangent.z };
+	Vec3f t2_raw = { v2.tangent.x, v2.tangent.y, v2.tangent.z };
+	Vec3f t0_w = t0_raw * v0.inv_z;
+	Vec3f t1_w = t1_raw * v1.inv_z;
+	Vec3f t2_w = t2_raw * v2.inv_z;
+	float tw0_w = v0.tangent.w * v0.inv_z;
+	float tw1_w = v1.tangent.w * v1.inv_z;
+	float tw2_w = v2.tangent.w * v2.inv_z;
 
 	for (int py = min_y; py <= max_y; py++)
 	{
@@ -626,6 +1005,9 @@ fn void rasterize_triangle(
 			float depth;
 			Vec3f world_pos;
 			Vec3f normal;
+			Vec2f uv = { 0.0f, 0.0f };
+			Vec3f tan_xyz = { 1.0f, 0.0f, 0.0f };
+			float tan_w = 1.0f;
 
 			if (cam.perspective)
 			{
@@ -634,12 +1016,24 @@ fn void rasterize_triangle(
 				depth = 1.0f / inv_z;
 				world_pos = (p0_w * w0 + p1_w * w1 + p2_w * w2) * depth;
 				normal = kmath::vec3f_safe_norm((n0_w * w0 + n1_w * w1 + n2_w * w2) * depth);
+				if (need_uv_tan)
+				{
+					uv = (uv0_w * w0 + uv1_w * w1 + uv2_w * w2) * depth;
+					tan_xyz = (t0_w * w0 + t1_w * w1 + t2_w * w2) * depth;
+					tan_w = (tw0_w * w0 + tw1_w * w1 + tw2_w * w2) * depth;
+				}
 			}
 			else
 			{
 				depth = w0 * v0.z + w1 * v1.z + w2 * v2.z;
 				world_pos = v0.world_pos * w0 + v1.world_pos * w1 + v2.world_pos * w2;
 				normal = kmath::vec3f_safe_norm(n0 * w0 + n1 * w1 + n2 * w2);
+				if (need_uv_tan)
+				{
+					uv = v0.uv * w0 + v1.uv * w1 + v2.uv * w2;
+					tan_xyz = t0_raw * w0 + t1_raw * w1 + t2_raw * w2;
+					tan_w = v0.tangent.w * w0 + v1.tangent.w * w1 + v2.tangent.w * w2;
+				}
 			}
 
 			sz idx = row_off + (sz)px;
@@ -648,7 +1042,7 @@ fn void rasterize_triangle(
 			if (normal.dot(normal) < 0.5f) normal = tri_geo_n;
 			fb.depths[idx] = depth;
 			fb.part_ids[idx] = part_id;
-			fb.colors[idx] = shade_pbr(cam, mat, world_pos, normal);
+			fb.colors[idx] = shade_fragment(cam, mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped);
 		}
 	}
 }
@@ -813,6 +1207,7 @@ fn void render_viewport(
 	Framebuffer* fb,
 	Viewport vp,
 	PreviewView view,
+	PreviewChannel channel,
 	RenderGeometry* geom,
 	LinearMaterial[] materials,
 	bool[] wire_drawn) @private
@@ -832,15 +1227,19 @@ fn void render_viewport(
 		sz mat_idx = (sz)geom.tri_materials[t];
 		if (mat_idx >= materials.len) mat_idx = 0;
 		LinearMaterial* mat = &materials[mat_idx];
+		tex::BakedPbrTextures* btex = geom.tri_textures[t];
 
-		ProjectedVert v0 = project_vertex(&cam, vp, geom.positions[i0], geom.normals[i0]);
-		ProjectedVert v1 = project_vertex(&cam, vp, geom.positions[i1], geom.normals[i1]);
-		ProjectedVert v2 = project_vertex(&cam, vp, geom.positions[i2], geom.normals[i2]);
+		ProjectedVert v0 = project_vertex(&cam, vp, geom.positions[i0], geom.normals[i0], geom.uvs[i0], geom.tangents[i0]);
+		ProjectedVert v1 = project_vertex(&cam, vp, geom.positions[i1], geom.normals[i1], geom.uvs[i1], geom.tangents[i1]);
+		ProjectedVert v2 = project_vertex(&cam, vp, geom.positions[i2], geom.normals[i2], geom.uvs[i2], geom.tangents[i2]);
 
-		rasterize_triangle(fb, vp, &cam, mat, v0, v1, v2, geom.tri_part_ids[t]);
+		rasterize_triangle(fb, vp, &cam, mat, btex, channel, v0, v1, v2, geom.tri_part_ids[t]);
 	}
 
-	apply_silhouette_pass(fb, vp, depth_scale);
+	if (channel == SHADED)
+	{
+		apply_silhouette_pass(fb, vp, depth_scale);
+	}
 
 	if (wire_drawn.len > 0)
 	{
@@ -855,9 +1254,9 @@ fn void render_viewport(
 			if (mat_idx >= materials.len) mat_idx = 0;
 			LinearMaterial* mat = &materials[mat_idx];
 
-			ProjectedVert v0 = project_vertex(&cam, vp, geom.positions[i0], geom.normals[i0]);
-			ProjectedVert v1 = project_vertex(&cam, vp, geom.positions[i1], geom.normals[i1]);
-			ProjectedVert v2 = project_vertex(&cam, vp, geom.positions[i2], geom.normals[i2]);
+			ProjectedVert v0 = project_vertex(&cam, vp, geom.positions[i0], geom.normals[i0], geom.uvs[i0], geom.tangents[i0]);
+			ProjectedVert v1 = project_vertex(&cam, vp, geom.positions[i1], geom.normals[i1], geom.uvs[i1], geom.tangents[i1]);
+			ProjectedVert v2 = project_vertex(&cam, vp, geom.positions[i2], geom.normals[i2], geom.uvs[i2], geom.tangents[i2]);
 
 			if (v0.z <= 1e-5f || v1.z <= 1e-5f || v2.z <= 1e-5f) continue;
 			float area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
@@ -892,7 +1291,7 @@ fn char to_u8(float c) @private @inline
  Render `scene` into an 8-bit RGB `image::Image` owned by `allocator`.
 
  @param [&in] scene : "Scene to render"
- @param opts : "Preview view, resolution, part filter, and wireframe options"
+ @param opts : "Preview view, resolution, part filter, wireframe, baked PBR scene, and channel"
  @param [&inout] allocator : "Allocator that owns the returned image pixel buffer"
 
  @return "Rendered 8-bit RGB image; free it with `Image.free()`"
@@ -903,24 +1302,24 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 	uint width = clamp_dim(opts.width, DEFAULT_WIDTH);
 	uint height = clamp_dim(opts.height, DEFAULT_HEIGHT);
 
-	RenderGeometry geom = build_render_geometry(scene, opts.part_name, mem)!;
+	RenderGeometry geom = build_render_geometry(scene, opts.baked, opts.part_name, allocator)!;
 	defer geom.free();
 
 	sz mat_count = math::max(scene.materials.len(), (sz)1);
-	LinearMaterial[] materials = alloc::new_array(mem, LinearMaterial, mat_count);
-	defer alloc::free(mem, materials);
+	LinearMaterial[] materials = alloc::new_array(allocator, LinearMaterial, mat_count);
+	defer alloc::free(allocator, materials);
 	for (sz i = 0; i < mat_count; i++)
 	{
 		materials[i] = make_linear_material(scene.material_of((MatId)i));
 	}
 
 	sz pixel_count = (sz)width * (sz)height;
-	Vec3f[] colors = alloc::new_array(mem, Vec3f, pixel_count);
-	defer alloc::free(mem, colors);
-	float[] depths = alloc::new_array(mem, float, pixel_count);
-	defer alloc::free(mem, depths);
-	int[] part_ids = alloc::new_array(mem, int, pixel_count);
-	defer alloc::free(mem, part_ids);
+	Vec3f[] colors = alloc::new_array(allocator, Vec3f, pixel_count);
+	defer alloc::free(allocator, colors);
+	float[] depths = alloc::new_array(allocator, float, pixel_count);
+	defer alloc::free(allocator, depths);
+	int[] part_ids = alloc::new_array(allocator, int, pixel_count);
+	defer alloc::free(allocator, part_ids);
 
 	Framebuffer fb = {
 		.width = width,
@@ -930,8 +1329,8 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 		.part_ids = part_ids,
 	};
 
-	bool[] wire_drawn = opts.wireframe ? alloc::new_array(mem, bool, pixel_count) : {};
-	defer if (wire_drawn.len > 0) alloc::free(mem, wire_drawn);
+	bool[] wire_drawn = opts.wireframe ? alloc::new_array(allocator, bool, pixel_count) : {};
+	defer if (wire_drawn.len > 0) alloc::free(allocator, wire_drawn);
 
 	if (opts.view == QUAD)
 	{
@@ -940,15 +1339,15 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 		uint right_w = width - mid_x - 1;
 		uint bot_h = height - mid_y - 1;
 
-		render_viewport(&fb, { 0, 0, mid_x, mid_y }, ISO, &geom, materials, wire_drawn);
-		render_viewport(&fb, { mid_x + 1, 0, right_w, mid_y }, FRONT, &geom, materials, wire_drawn);
-		render_viewport(&fb, { 0, mid_y + 1, mid_x, bot_h }, RIGHT, &geom, materials, wire_drawn);
-		render_viewport(&fb, { mid_x + 1, mid_y + 1, right_w, bot_h }, TOP, &geom, materials, wire_drawn);
+		render_viewport(&fb, { 0, 0, mid_x, mid_y }, ISO, opts.channel, &geom, materials, wire_drawn);
+		render_viewport(&fb, { mid_x + 1, 0, right_w, mid_y }, FRONT, opts.channel, &geom, materials, wire_drawn);
+		render_viewport(&fb, { 0, mid_y + 1, mid_x, bot_h }, RIGHT, opts.channel, &geom, materials, wire_drawn);
+		render_viewport(&fb, { mid_x + 1, mid_y + 1, right_w, bot_h }, TOP, opts.channel, &geom, materials, wire_drawn);
 		draw_quad_dividers(&fb, mid_x, mid_y);
 	}
 	else
 	{
-		render_viewport(&fb, { 0, 0, width, height }, opts.view, &geom, materials, wire_drawn);
+		render_viewport(&fb, { 0, 0, width, height }, opts.view, opts.channel, &geom, materials, wire_drawn);
 	}
 
 	char[] pixels = alloc::new_array(allocator, char, pixel_count * 3);
@@ -974,7 +1373,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
  Render `scene` and encode the result as PNG bytes owned by `allocator`.
 
  @param [&in] scene : "Scene to render"
- @param opts : "Preview view, resolution, part filter, and wireframe options"
+ @param opts : "Preview view, resolution, part filter, wireframe, baked PBR scene, and channel"
  @param [&inout] allocator : "Allocator that owns the returned PNG byte buffer"
 
  @return "Encoded PNG file bytes; free with `alloc::free(allocator, bytes)`"
@@ -982,7 +1381,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 *>
 fn char[]? render_scene_png(Scene* scene, PreviewOptions opts = {}, Allocator allocator = mem)
 {
-	Image img = render_scene_image(scene, opts, mem)!;
+	Image img = render_scene_image(scene, opts, allocator)!;
 	defer img.free();
 	return image::png::save_bytes(&img, allocator) ?? RENDER_ENCODE_FAILED~!;
 }
@@ -992,7 +1391,7 @@ fn char[]? render_scene_png(Scene* scene, PreviewOptions opts = {}, Allocator al
 
  @param [&in] scene : "Scene to render"
  @param path : "Destination file path"
- @param opts : "Preview view, resolution, part filter, and wireframe options"
+ @param opts : "Preview view, resolution, part filter, wireframe, baked PBR scene, and channel"
  @require path.len > 0 : "Output path cannot be empty"
 
  @return? RENDER_EMPTY_SCENE, RENDER_ENCODE_FAILED, file::save!

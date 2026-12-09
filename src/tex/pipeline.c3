@@ -1,0 +1,553 @@
+<*
+ End-to-end Phase 3 scene bake orchestrator and geometry-map cache.
+
+ Ensures every target part has valid `[0, 1]^2` UVs and MikkTSpace tangents, bakes or
+ reuses cached UV-space 3D geometry maps (with cross-part contact AO invalidation),
+ and synthesizes per-material 8-bit PBR texture sets for `.glb` export and preview.
+*>
+module kiln::tex;
+
+import std::collections::list;
+import std::collections::map;
+import std::io::path;
+import std::math;
+import kiln::kmath;
+import kiln::mesh;
+
+<* Returned when scene baking finds no visible geometry, a missing part, or an unbaked material slot. *>
+excuse BAKE_EMPTY_SCENE, BAKE_PART_NOT_FOUND, BAKE_TEXTURE_NOT_FOUND;
+
+<*
+ Hash `MatId` by its underlying `uint` so `HashMap {MatId, TexProgram}` works directly.
+
+ @param self : "Material slot id"
+ @return "32-bit hash value"
+*>
+fn uint mesh::MatId.hash(self) @inline => ((uint)self).hash();
+
+const double DEFAULT_UNWRAP_ANGLE_DEG @local = 45.0;
+const double DEFAULT_UNWRAP_MARGIN @local = 0.01;
+
+<* Cache of baked UV-space geometry maps keyed by mesh, occluder scene, and bake-options hash. *>
+struct BakeCache
+{
+	Allocator allocator;                 // owner of `geom_maps` and every cached `BakedMaps`
+	HashMap {ulong, BakedMaps} geom_maps;
+	sz hits;                             // cache hits served by `bake_scene`
+	sz misses;                           // cache misses baked and inserted
+}
+
+<* Triangulated part geometry with UVs, MikkTSpace tangents, and synthesized PBR textures per material. *>
+struct BakedPart
+{
+	String part_name;                    // owned by `BakedScene.allocator`
+	Vec3d pivot;                         // world export origin matching `part.mesh.pivot` (or `{0,0,0}` if merged)
+	mesh::TriMesh tri;                   // triangulated local-space mesh with `uvs` and MikkTSpace `tangents`
+	List {mesh::MatId} mat_ids;          // distinct material IDs synthesized for this part (1:1 with `textures`)
+	List {BakedPbrTextures} textures;    // synthesized PBR texture sets matching `mat_ids`
+}
+
+<* Collection of baked parts and PBR texture sets ready for `.glb` export and GGX software preview. *>
+struct BakedScene
+{
+	Allocator allocator;                 // owner of all part names, meshes, textures, and maps
+	List {BakedPart} parts;              // insertion-ordered baked parts
+	HashMap {String, sz} part_map;       // part name -> index in `parts`
+	bool merged;                         // true when all visible parts were merged into one baked mesh
+}
+
+<* Configuration for `bake_scene`. *>
+struct SceneBakeOptions
+{
+	BakeOptions bake;                    // geometry map bake settings (res, AO, sharp edges, dilation)
+	SynthOptions synth;                  // PBR synthesis settings (bump strength, gutter, threads)
+	double unwrap_angle_deg;             // auto-unwrap chart angle threshold (`<= 0` -> `45.0`)
+	double unwrap_margin;                // auto-unwrap UV gutter margin (`<= 0` -> `0.01`)
+	String part_name;                    // empty = bake all visible parts; non-empty = isolate that part
+	bool merge_all;                      // when true and `part_name` empty, merge visible parts into `"merged"`
+	bool skip_flat_materials;            // when true, skip synthesizing maps for materials absent from `shaders`
+	TexProgram* override_shader;         // optional global shader overriding per-material lookup
+}
+
+<*
+ Initialize an empty `BakeCache` backed by `allocator`.
+
+ @param [&out] self : "Cache to initialize"
+ @param [&inout] allocator : "Owner allocator for cached geometry maps"
+*>
+fn void BakeCache.init(&self, Allocator allocator)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.geom_maps.init(allocator);
+}
+
+<*
+ Free all cached `BakedMaps` entries while keeping the cache usable.
+
+ @param [&inout] self : "Cache to clear"
+*>
+fn void BakeCache.clear(&self)
+{
+	if (self.allocator == null) return;
+	self.geom_maps.@each_entry(; entry)
+	{
+		entry.value.free();
+	};
+	self.geom_maps.clear();
+	self.hits = 0;
+	self.misses = 0;
+}
+
+<*
+ Release every cached `BakedMaps` entry and the backing hash map.
+
+ @param [&inout] self : "Cache to free"
+*>
+fn void BakeCache.free(&self)
+{
+	if (self.allocator == null) return;
+	self.geom_maps.@each_entry(; entry)
+	{
+		entry.value.free();
+	};
+	self.geom_maps.free();
+	*self = {};
+}
+
+<*
+ Look up the synthesized PBR texture set for `mat_id` on `self`.
+
+ @param [&inout] self : "Baked part to search"
+ @param mat_id : "Material slot id"
+
+ @return "Borrowed pointer to the texture set; invalid after `BakedScene.free()`"
+ @return? BAKE_TEXTURE_NOT_FOUND
+*>
+fn BakedPbrTextures*? BakedPart.find_texture(&self, mesh::MatId mat_id)
+{
+	foreach (i, mid : self.mat_ids)
+	{
+		if (mid == mat_id) return self.textures.get_ref(i);
+	}
+	return BAKE_TEXTURE_NOT_FOUND~;
+}
+
+fn void free_baked_part(BakedPart* self, Allocator allocator) @local
+{
+	if (self.part_name.len > 0) alloc::free(allocator, self.part_name);
+	self.tri.free();
+	self.mat_ids.free();
+	foreach (&tex : self.textures) tex.free();
+	self.textures.free();
+	*self = {};
+}
+
+<*
+ Initialize an empty `BakedScene` owned by `allocator`.
+
+ @param [&out] self : "Baked scene to initialize"
+ @param [&inout] allocator : "Owner allocator for parts, meshes, and textures"
+*>
+fn void BakedScene.init(&self, Allocator allocator)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.parts.init(allocator);
+	self.part_map.init(allocator);
+}
+
+<*
+ Release every baked part, mesh, texture set, and lookup map owned by `self`.
+
+ @param [&inout] self : "Baked scene to free"
+*>
+fn void BakedScene.free(&self)
+{
+	if (self.allocator == null) return;
+	foreach (&part : self.parts) free_baked_part(part, self.allocator);
+	self.parts.free();
+	self.part_map.free();
+	*self = {};
+}
+
+<*
+ Look up a baked part by name.
+
+ @param [&inout] self : "Baked scene to search"
+ @param name : "Part name"
+
+ @return "Borrowed pointer to the baked part; invalid after `BakedScene.free()`"
+ @return? BAKE_PART_NOT_FOUND
+*>
+fn BakedPart*? BakedScene.find_part(&self, String name)
+{
+	sz idx = self.part_map[name] ?? BAKE_PART_NOT_FOUND~!;
+	return self.parts.get_ref(idx);
+}
+
+fn ulong pipe_mix_u64(ulong h, ulong v) @local @inline
+{
+	h ^= v;
+	return h * 0x100000001b3;
+}
+
+fn ulong pipe_mix_f64(ulong h, double v) @local @inline
+{
+	double norm = v == 0.0 ? 0.0 : v;
+	return pipe_mix_u64(h, bitcast(norm, ulong));
+}
+
+// Hash all visible scene occluders so moving a neighboring part invalidates cross-part AO cache entries.
+fn ulong compute_occluder_scene_hash(mesh::Scene* scene) @local
+{
+	ulong h = 0xcbf29ce484222325;
+	foreach (&part : scene.parts)
+	{
+		if (part.hidden) continue;
+		mesh::PolyMesh* m = &part.mesh;
+		if (m.verts.len() == 0 || m.faces.len() == 0) continue;
+
+		h = pipe_mix_u64(h, (ulong)m.verts.len());
+		foreach (v : m.verts)
+		{
+			h = pipe_mix_f64(h, v.x);
+			h = pipe_mix_f64(h, v.y);
+			h = pipe_mix_f64(h, v.z);
+		}
+		h = pipe_mix_u64(h, (ulong)m.faces.len());
+		foreach (f : m.faces)
+		{
+			h = pipe_mix_u64(h, (ulong)f.start);
+			h = pipe_mix_u64(h, (ulong)f.count);
+		}
+		h = pipe_mix_u64(h, (ulong)m.face_verts.len());
+		foreach (vi : m.face_verts) h = pipe_mix_u64(h, (ulong)vi);
+	}
+	return kmath::splitmix64(h);
+}
+
+fn bool mesh_has_valid_uvs(mesh::PolyMesh* m) @local @inline
+{
+	return m.uvs.len() > 0 && m.uvs.len() == m.face_verts.len();
+}
+
+fn mesh::MatId normalize_scene_mat(mesh::Scene* scene, mesh::MatId id) @local @inline
+{
+	return (sz)id < scene.materials.len() ? id : (mesh::MatId)0;
+}
+
+fn BakedPart? bake_one_mesh(
+	mesh::Scene* scene,
+	String part_name,
+	mesh::PolyMesh* src_mesh,
+	mesh::Scene* occluder_scene,
+	bool has_occluder_hash,
+	ulong occluder_hash,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	double unwrap_angle,
+	double unwrap_margin,
+	BakeCache* cache,
+	Allocator allocator) @local
+{
+	mesh::PolyMesh work_copy;
+	bool cloned = false;
+	defer if (cloned) work_copy.free();
+
+	mesh::PolyMesh* work_mesh = src_mesh;
+	if (!mesh_has_valid_uvs(src_mesh))
+	{
+		work_copy = src_mesh.clone(allocator);
+		cloned = true;
+		mesh::op_uv_unwrap(&work_copy, unwrap_angle, unwrap_margin)!;
+		work_mesh = &work_copy;
+	}
+
+	BakedPart out = {
+		.part_name = part_name.copy(allocator),
+		.pivot = work_mesh.pivot,
+		.tri = work_mesh.triangulate(allocator),
+	};
+	out.mat_ids.init(allocator);
+	out.textures.init(allocator);
+	defer (catch err) free_baked_part(&out, allocator);
+
+	if (out.tri.positions.len() == 0 || out.tri.indices.len() < 3) return BAKE_EMPTY_SCENE~;
+
+	// Compute MikkTSpace tangents before baking so normal-map synthesis and export share one TBN basis.
+	mesh::compute_tangents(&out.tri);
+
+	ulong cache_key = compute_mesh_bake_hash(work_mesh, opts.bake);
+	if (has_occluder_hash)
+	{
+		cache_key = kmath::splitmix64(cache_key ^ (occluder_hash * 0x9e3779b97f4a7c15));
+	}
+
+	BakedMaps local_maps;
+	defer local_maps.free();
+	BakedMaps* maps_ptr = null;
+
+	if (cache != null)
+	{
+		if (try cached = cache.geom_maps.get_ref(cache_key))
+		{
+			maps_ptr = cached;
+			cache.hits++;
+		}
+		else
+		{
+			BakedMaps fresh = bake_geometry_maps(work_mesh, &out.tri, occluder_scene, opts.bake, cache.allocator)!;
+			cache.geom_maps[cache_key] = fresh;
+			cache.misses++;
+			maps_ptr = cache.geom_maps.get_ref(cache_key)!!;
+		}
+	}
+	else
+	{
+		local_maps = bake_geometry_maps(work_mesh, &out.tri, occluder_scene, opts.bake, allocator)!;
+		maps_ptr = &local_maps;
+	}
+
+	// Collect distinct materials in deterministic first-seen triangle order.
+	@pool()
+	{
+		List {mesh::MatId} distinct;
+		distinct.tinit();
+		bool[] seen_mat = alloc::new_array(tmem, bool, scene.materials.len());
+
+		foreach (raw_mid : out.tri.tri_materials)
+		{
+			mesh::MatId mid = normalize_scene_mat(scene, raw_mid);
+			if (!seen_mat[(sz)mid])
+			{
+				seen_mat[(sz)mid] = true;
+				distinct.push(mid);
+			}
+		}
+
+		foreach (mid : distinct)
+		{
+			TexProgram flat_prog;
+			bool owns_flat = false;
+			defer if (owns_flat) flat_prog.free();
+
+			TexProgram* prog_ptr = null;
+			if (opts.override_shader != null)
+			{
+				prog_ptr = opts.override_shader;
+			}
+			else if (shaders != null && shaders.has_key(mid))
+			{
+				prog_ptr = shaders.get_ref(mid)!!;
+			}
+			else if (!opts.skip_flat_materials)
+			{
+				flat_prog = tex_program_from_flat(scene.material_of(mid), allocator);
+				owns_flat = true;
+				prog_ptr = &flat_prog;
+			}
+
+			if (prog_ptr == null) continue;
+
+			BakedPbrTextures textures = synthesize_pbr(maps_ptr, prog_ptr, opts.synth, allocator);
+			out.mat_ids.push(mid);
+			out.textures.push(textures);
+		}
+	};
+
+	return out;
+}
+
+<*
+ Unwrap (when needed), bake 3D geometry maps (with optional cache reuse), and synthesize
+ per-material PBR textures for visible parts of `scene`.
+
+ @param [&in] scene : "Source scene containing geometry and materials"
+ @param [in] shaders : "Optional map from `MatId` to compiled procedural `TexProgram`"
+ @param opts : "Bake, synthesis, unwrap, filtering, merge, and override options"
+ @param [inout] cache : "Optional initialized `BakeCache` for reusing geometry maps across shader tweaks"
+ @param [&inout] allocator : "Owner allocator for the returned `BakedScene`"
+ @require scene.materials.len() > 0 : "Scene must be initialized"
+
+ @return "Owned `BakedScene`; release with `BakedScene.free()`"
+ @return? BAKE_EMPTY_SCENE, BAKE_PART_NOT_FOUND, BAKE_INVALID_ARGS, BAKE_NO_UVS, mesh::INVALID_UV_ARGS, mesh::UV_UNWRAP_FAILED
+*>
+fn BakedScene? bake_scene(
+	mesh::Scene* scene,
+	HashMap {mesh::MatId, TexProgram}* shaders = null,
+	SceneBakeOptions opts = {},
+	BakeCache* cache = null,
+	Allocator allocator = mem)
+{
+	if (cache != null && cache.allocator == null) return BAKE_INVALID_ARGS~;
+	if (!math::is_finite(opts.unwrap_angle_deg) || !math::is_finite(opts.unwrap_margin))
+	{
+		return BAKE_INVALID_ARGS~;
+	}
+
+	double unwrap_angle = opts.unwrap_angle_deg > 0.0 ? opts.unwrap_angle_deg : DEFAULT_UNWRAP_ANGLE_DEG;
+	double unwrap_margin = opts.unwrap_margin > 0.0 ? opts.unwrap_margin : DEFAULT_UNWRAP_MARGIN;
+
+	BakedScene baked;
+	baked.init(allocator);
+	defer (catch err) baked.free();
+
+	sz visible_non_empty = 0;
+	foreach (&part : scene.parts)
+	{
+		if (!part.hidden && part.mesh.verts.len() > 0 && part.mesh.faces.len() > 0)
+		{
+			visible_non_empty++;
+		}
+	}
+
+	bool has_occluder_hash = visible_non_empty > 1 && !opts.bake.disable_ao;
+	ulong occluder_hash = has_occluder_hash ? compute_occluder_scene_hash(scene) : 0;
+
+	if (opts.part_name.len > 0)
+	{
+		sz idx = scene.part_map[opts.part_name] ?? BAKE_PART_NOT_FOUND~!;
+		mesh::ScenePart* part = scene.parts.get_ref(idx);
+		if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) return BAKE_EMPTY_SCENE~;
+
+		BakedPart bp = bake_one_mesh(
+			scene,
+			part.name,
+			&part.mesh,
+			scene,
+			has_occluder_hash,
+			occluder_hash,
+			shaders,
+			opts,
+			unwrap_angle,
+			unwrap_margin,
+			cache,
+			allocator)!;
+		baked.part_map[bp.part_name] = 0;
+		baked.parts.push(bp);
+		return baked;
+	}
+
+	if (opts.merge_all)
+	{
+		mesh::PolyMesh merged;
+		merged.init(allocator);
+		defer merged.free();
+		merged.smooth_shading = scene.default_smooth;
+		merged.smooth_angle_deg = scene.default_smooth_angle;
+		merged.pivot = { 0, 0, 0 };
+
+		sz merged_count = 0;
+		foreach (&part : scene.parts)
+		{
+			if (part.hidden) continue;
+			if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
+			merged.append(&part.mesh);
+			merged_count++;
+		}
+		if (merged_count == 0 || merged.faces.len() == 0) return BAKE_EMPTY_SCENE~;
+
+		// Merged geometry already includes every visible occluder, so self-occlusion equals full-scene AO.
+		BakedPart bp = bake_one_mesh(
+			scene,
+			"merged",
+			&merged,
+			null,
+			false,
+			0,
+			shaders,
+			opts,
+			unwrap_angle,
+			unwrap_margin,
+			cache,
+			allocator)!;
+		baked.merged = true;
+		baked.part_map[bp.part_name] = 0;
+		baked.parts.push(bp);
+		return baked;
+	}
+
+	foreach (&part : scene.parts)
+	{
+		if (part.hidden) continue;
+		if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
+
+		BakedPart bp = bake_one_mesh(
+			scene,
+			part.name,
+			&part.mesh,
+			scene,
+			has_occluder_hash,
+			occluder_hash,
+			shaders,
+			opts,
+			unwrap_angle,
+			unwrap_margin,
+			cache,
+			allocator)!;
+		sz slot = baked.parts.len();
+		baked.part_map[bp.part_name] = slot;
+		baked.parts.push(bp);
+	}
+
+	if (baked.parts.len() == 0) return BAKE_EMPTY_SCENE~;
+	return baked;
+}
+
+fn String sanitize_filename_token(String raw) @local
+{
+	if (raw.len == 0) return "unnamed";
+	char[] out = alloc::new_array(tmem, char, raw.len);
+	for (sz i = 0; i < raw.len; i++)
+	{
+		char c = raw[i];
+		bool safe = (c >= 'a' && c <= 'z')
+			|| (c >= 'A' && c <= 'Z')
+			|| (c >= '0' && c <= '9')
+			|| c == '-' || c == '_' || c == '.';
+		out[i] = safe ? c : '_';
+	}
+	return (String)out;
+}
+
+<*
+ Write all synthesized PBR texture maps in `baked` as PNG files into `dir`.
+
+ Uses bare `albedo.png` / `orm.png` / `normal.png` / `emissive.png` names when `baked`
+ contains a single part with a single material; otherwise writes `<part>_<mat>_*.png`.
+ Creates `dir` recursively if it does not yet exist.
+
+ @param [&in] baked : "Baked scene to export"
+ @param [in] dir : "Destination directory path"
+ @param [in] scene : "Optional source scene used to resolve material names"
+ @require dir.len > 0 : "Output directory cannot be empty"
+
+ @return? path::mkdir!, write_pbr_maps_dir!
+*>
+fn void? write_baked_scene_maps(BakedScene* baked, String dir, mesh::Scene* scene = null) => @pool()
+{
+	path::mkdir(dir, recursive: true)!;
+
+	sz total_sets = 0;
+	foreach (&part : baked.parts) total_sets += part.textures.len();
+	bool bare_names = baked.parts.len() == 1 && total_sets == 1;
+
+	foreach (&part : baked.parts)
+	{
+		String part_tok = sanitize_filename_token(part.part_name);
+		for (sz i = 0; i < part.textures.len(); i++)
+		{
+			String prefix = "";
+			if (!bare_names)
+			{
+				mesh::MatId mid = part.mat_ids[i];
+				String mat_name = (scene != null && (sz)mid < scene.materials.len())
+					? scene.material_of(mid).name
+					: string::tformat("mat%d", (uint)mid);
+				prefix = string::tformat("%s_%s_", part_tok, sanitize_filename_token(mat_name));
+			}
+			write_pbr_maps_dir(part.textures.get_ref(i), dir, prefix)!;
+		}
+	}
+}

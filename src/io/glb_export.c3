@@ -2,8 +2,10 @@
  Binary glTF 2.0 (`.glb`) exporter for `kiln` scenes.
 
  `kiln` uses native right-handed Y-up coordinates in meters, matching glTF 2.0 directly.
- Materials are converted from display sRGB to linear light and emitted only when referenced
- by exported primitives.
+ Unbaked materials are converted from display sRGB to linear light and emitted only when
+ referenced by exported primitives. When a `BakedScene` is attached, per-part PBR PNG maps
+ (albedo, shared ORM occlusion/metallic-roughness, OpenGL tangent-space normal, and optional
+ emissive) plus `TEXCOORD_0` and MikkTSpace `TANGENT` attributes are embedded directly.
 *>
 module kiln::glb;
 
@@ -13,17 +15,21 @@ import std::io::file;
 import std::math;
 import std::math::vector;
 import gltf;
+import image;
+import image::png;
 import kiln::kmath;
 import kiln::mesh;
+import kiln::tex;
 
 <* Export failure excuses. *>
 excuse EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_WRITE_FAILED;
 
-<* Options controlling which parts are exported and whether they are merged. *>
+<* Options controlling which parts are exported, whether they are merged, and optional baked PBR maps. *>
 struct GlbExportOptions
 {
-	String part_name;   // empty = export all visible parts; non-empty = export that part only
-	bool merge_all;     // when true and part_name is empty, merge visible parts into one mesh/node
+	String part_name;        // empty = export all visible parts; non-empty = export that part only
+	bool merge_all;          // when true and part_name is empty, merge visible parts into one mesh/node
+	tex::BakedScene* baked;  // optional pre-baked PBR geometry + textures; null exports flat materials
 }
 
 <* Summary counts of geometry and bytes written to a `.glb` file. *>
@@ -99,13 +105,153 @@ fn uint resolve_material(
 	return gltf_mat;
 }
 
-fn void emit_primitive_bucket(
+fn uint? add_png_texture(
+	GltfBuilder* builder,
+	String name,
+	image::Image* img,
+	int sampler_idx
+) @private => @pool()
+{
+	char[]? png_bytes = image::png::save_bytes(img, tmem);
+	if (catch png_bytes) return EXPORT_WRITE_FAILED~;
+	uint img_idx = builder.add_image(name, png_bytes, gltf::ImageType.IMAGE_PNG);
+	return builder.add_texture(img_idx, sampler_idx);
+}
+
+fn uint? add_albedo_png_texture(
+	GltfBuilder* builder,
+	String name,
+	tex::BakedPbrTextures* btex,
+	int sampler_idx
+) @private => @pool()
+{
+	if (btex.has_alpha)
+	{
+		image::Image img = {
+			.width = btex.width,
+			.height = btex.height,
+			.bit_depth = 8,
+			.format = RGBA,
+			.pixels = btex.albedo_rgba,
+		};
+		return add_png_texture(builder, name, &img, sampler_idx);
+	}
+
+	sz pixel_count = (sz)btex.width * (sz)btex.height;
+	char[] rgb = alloc::new_array(tmem, char, pixel_count * 3);
+	for (sz i = 0; i < pixel_count; i++)
+	{
+		rgb[i * 3 + 0] = btex.albedo_rgba[i * 4 + 0];
+		rgb[i * 3 + 1] = btex.albedo_rgba[i * 4 + 1];
+		rgb[i * 3 + 2] = btex.albedo_rgba[i * 4 + 2];
+	}
+	image::Image img = {
+		.width = btex.width,
+		.height = btex.height,
+		.bit_depth = 8,
+		.format = RGB,
+		.pixels = rgb,
+	};
+	return add_png_texture(builder, name, &img, sampler_idx);
+}
+
+fn uint? emit_baked_material(
 	GltfBuilder* builder,
 	mesh::Scene* scene,
-	int[] mat_remap,
-	uint gltf_mesh,
+	String part_name,
+	bool multi_part,
 	MatId mat_id,
+	tex::BakedPbrTextures* btex,
+	int* sampler_idx,
+	GlbExportStats* stats
+) @private => @pool()
+{
+	if (*sampler_idx < 0)
+	{
+		*sampler_idx = (int)builder.add_texture_sampler();
+	}
+	int samp = *sampler_idx;
+
+	MaterialDef mat_def = scene.material_of(mat_id);
+	String mat_label = multi_part ? string::tformat("%s_%s", part_name, mat_def.name) : mat_def.name;
+	sz pixel_count = (sz)btex.width * (sz)btex.height;
+
+	uint albedo_tex = add_albedo_png_texture(
+		builder,
+		string::tformat("%s_albedo", mat_label),
+		btex,
+		samp)!;
+
+	image::Image orm_img = {
+		.width = btex.width,
+		.height = btex.height,
+		.bit_depth = 8,
+		.format = RGB,
+		.pixels = btex.orm_rgb,
+	};
+	uint orm_tex = add_png_texture(builder, string::tformat("%s_orm", mat_label), &orm_img, samp)!;
+
+	image::Image normal_img = {
+		.width = btex.width,
+		.height = btex.height,
+		.bit_depth = 8,
+		.format = RGB,
+		.pixels = btex.normal_rgb,
+	};
+	uint normal_tex = add_png_texture(builder, string::tformat("%s_normal", mat_label), &normal_img, samp)!;
+
+	bool has_emissive = btex.has_emissive && btex.emissive_rgb.len >= pixel_count * 3;
+	WriteTextureRef emissive_ref = gltf::NO_TEXTURE_REF;
+	Vec3 emissive_factor = { 0.0f, 0.0f, 0.0f };
+	if (has_emissive)
+	{
+		image::Image emissive_img = {
+			.width = btex.width,
+			.height = btex.height,
+			.bit_depth = 8,
+			.format = RGB,
+			.pixels = btex.emissive_rgb,
+		};
+		uint emissive_tex = add_png_texture(
+			builder,
+			string::tformat("%s_emissive", mat_label),
+			&emissive_img,
+			samp)!;
+		emissive_ref = gltf::texture_ref((int)emissive_tex);
+		emissive_factor = { 1.0f, 1.0f, 1.0f };
+	}
+
+	AlphaMode alpha_mode = btex.has_alpha ? AlphaMode.BLEND : AlphaMode.OPAQUE;
+	uint gltf_mat = builder.add_material(
+		mat_label,
+		base_color: { 1.0f, 1.0f, 1.0f, 1.0f },
+		metallic: 1.0f,
+		roughness: 1.0f,
+		base_color_texture: gltf::texture_ref((int)albedo_tex),
+		double_sided: mat_def.double_sided,
+		alpha_mode: alpha_mode
+	);
+
+	// Occlusion (R) and metallic-roughness (G/B) share the single packed ORM texture.
+	builder.set_material_maps(
+		gltf_mat,
+		normal: gltf::texture_ref((int)normal_tex),
+		occlusion: gltf::texture_ref((int)orm_tex),
+		emissive: emissive_ref,
+		emissive_factor: emissive_factor,
+		metallic_roughness: gltf::texture_ref((int)orm_tex)
+	);
+
+	stats.materials++;
+	return gltf_mat;
+}
+
+fn void emit_primitive_bucket(
+	GltfBuilder* builder,
+	uint gltf_mesh,
+	uint gltf_mat,
 	TriMesh* tri,
+	Vec3 pos_offset,
 	sz[] bucket_tris,
 	bool has_uvs,
 	bool has_tangents,
@@ -141,7 +287,7 @@ fn void emit_primitive_bucket(
 				dst = (uint)prim_pos.len();
 				seen[src] = tag;
 				remap[src] = dst;
-				prim_pos.push(tri.positions[src]);
+				prim_pos.push(tri.positions[src] + pos_offset);
 				prim_norm.push(tri.normals[src]);
 				if (has_uvs) prim_uv.push(tri.uvs[src]);
 				if (has_tangents) prim_tan.push(tri.tangents[src]);
@@ -164,7 +310,6 @@ fn void emit_primitive_bucket(
 	}
 
 	uint idx_acc = builder.add_indices(prim_idx.array_view());
-	uint gltf_mat = resolve_material(builder, scene, mat_remap, mat_id, stats);
 	builder.add_primitive(gltf_mesh, attrs[0:attr_count], indices: (int)idx_acc, material: (int)gltf_mat);
 
 	stats.primitives++;
@@ -172,23 +317,22 @@ fn void emit_primitive_bucket(
 	stats.triangles += bucket_tris.len;
 }
 
-<*
- Emit one mesh and root node from `tri`, partitioning triangles by material id.
- @require tri.normals.len() == tri.positions.len() : "Normals must match positions"
-*>
-fn bool emit_tri_mesh(
+fn sz? emit_tri_primitives(
 	GltfBuilder* builder,
 	mesh::Scene* scene,
 	int[] mat_remap,
-	String name,
+	uint gltf_mesh,
 	TriMesh* tri,
-	Vec3 translation,
+	Vec3 pos_offset,
+	tex::BakedPart* baked_part,
+	bool multi_part,
+	int* sampler_idx,
 	GlbExportStats* stats
 ) @private => @pool()
 {
 	sz vert_count = tri.positions.len();
 	sz tri_count = math::min(tri.tri_materials.len(), tri.indices.len() / 3);
-	if (vert_count == 0 || tri_count == 0) return false;
+	if (vert_count == 0 || tri_count == 0) return 0;
 
 	bool has_uvs = tri.uvs.len() == vert_count;
 	bool has_tangents = tri.tangents.len() == vert_count;
@@ -235,20 +379,38 @@ fn bool emit_tri_mesh(
 		ordered_tris[cursor[b]++] = ti;
 	}
 
-	uint gltf_mesh = builder.add_mesh(name);
 	uint[] remap = alloc::new_array(tmem, uint, vert_count);
 	uint[] seen = alloc::new_array(tmem, uint, vert_count);
 
 	for (sz b = 0; b < bucket_count; b++)
 	{
+		MatId mid = prim_mats[b];
+		uint gltf_mat;
+		tex::BakedPbrTextures* btex = baked_part != null ? (baked_part.find_texture(mid) ?? null) : null;
+		if (btex != null)
+		{
+			gltf_mat = emit_baked_material(
+				builder,
+				scene,
+				baked_part.part_name,
+				multi_part,
+				mid,
+				btex,
+				sampler_idx,
+				stats)!;
+		}
+		else
+		{
+			gltf_mat = resolve_material(builder, scene, mat_remap, mid, stats);
+		}
+
 		sz[] bucket_tris = ordered_tris[offsets[b]:mat_counts[b]];
 		emit_primitive_bucket(
 			builder,
-			scene,
-			mat_remap,
 			gltf_mesh,
-			prim_mats[b],
+			gltf_mat,
 			tri,
+			pos_offset,
 			bucket_tris,
 			has_uvs,
 			has_tangents,
@@ -258,6 +420,44 @@ fn bool emit_tri_mesh(
 			stats
 		);
 	}
+
+	return bucket_count;
+}
+
+<*
+ Emit one mesh and root node from `tri`, partitioning triangles by material id.
+ @require tri.normals.len() == tri.positions.len() : "Normals must match positions"
+*>
+fn bool? emit_tri_mesh(
+	GltfBuilder* builder,
+	mesh::Scene* scene,
+	int[] mat_remap,
+	String name,
+	TriMesh* tri,
+	Vec3 translation,
+	tex::BakedPart* baked_part,
+	bool multi_part,
+	int* sampler_idx,
+	GlbExportStats* stats
+) @private
+{
+	sz vert_count = tri.positions.len();
+	sz tri_count = math::min(tri.tri_materials.len(), tri.indices.len() / 3);
+	if (vert_count == 0 || tri_count == 0) return false;
+
+	uint gltf_mesh = builder.add_mesh(name);
+	sz emitted = emit_tri_primitives(
+		builder,
+		scene,
+		mat_remap,
+		gltf_mesh,
+		tri,
+		{ 0, 0, 0 },
+		baked_part,
+		multi_part,
+		sampler_idx,
+		stats)!;
+	if (emitted == 0) return false;
 
 	uint node = builder.add_node(name, mesh: (int)gltf_mesh, translation: translation);
 	builder.add_root(node);
@@ -277,7 +477,8 @@ fn bool emit_scene_part(
 	TriMesh tri = part.mesh.triangulate(tmem);
 	if (tri.tri_materials.len() == 0) return false;
 	Vec3 pivot = kmath::vec3d_to_f(part.mesh.pivot);
-	return emit_tri_mesh(builder, scene, mat_remap, part.name, &tri, pivot, stats);
+	int unused_sampler = -1;
+	return emit_tri_mesh(builder, scene, mat_remap, part.name, &tri, pivot, null, false, &unused_sampler, stats) ?? false;
 }
 
 fn void append_part_to_merged(
@@ -345,7 +546,78 @@ fn bool emit_merged_scene(
 	}
 
 	if (merged.tri_materials.len() == 0) return false;
-	return emit_tri_mesh(builder, scene, mat_remap, "scene", &merged, { 0, 0, 0 }, stats);
+	int unused_sampler = -1;
+	return emit_tri_mesh(builder, scene, mat_remap, "scene", &merged, { 0, 0, 0 }, null, false, &unused_sampler, stats) ?? false;
+}
+
+fn void? emit_baked_scene(
+	GltfBuilder* builder,
+	mesh::Scene* scene,
+	tex::BakedScene* baked,
+	GlbExportOptions opts,
+	int[] mat_remap,
+	GlbExportStats* stats
+) @private
+{
+	int sampler_idx = -1;
+	bool multi_part = baked.parts.len() > 1;
+
+	if (opts.part_name.len > 0)
+	{
+		sz idx = baked.part_map[opts.part_name] ?? EXPORT_PART_NOT_FOUND~!;
+		tex::BakedPart* part = baked.parts.get_ref(idx);
+		Vec3 pivot = kmath::vec3d_to_f(part.pivot);
+		if (!emit_tri_mesh(builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, false, &sampler_idx, stats)!)
+		{
+			return EXPORT_EMPTY_SCENE~;
+		}
+		return;
+	}
+
+	if (opts.merge_all && !baked.merged)
+	{
+		bool any_tris = false;
+		foreach (&part : baked.parts)
+		{
+			if (part.tri.positions.len() > 0 && part.tri.tri_materials.len() > 0 && part.tri.indices.len() >= 3)
+			{
+				any_tris = true;
+				break;
+			}
+		}
+		if (!any_tris) return EXPORT_EMPTY_SCENE~;
+
+		uint gltf_mesh = builder.add_mesh("merged");
+		foreach (&part : baked.parts)
+		{
+			Vec3 offset = kmath::vec3d_to_f(part.pivot);
+			(void)emit_tri_primitives(
+				builder,
+				scene,
+				mat_remap,
+				gltf_mesh,
+				&part.tri,
+				offset,
+				part,
+				multi_part,
+				&sampler_idx,
+				stats)!;
+		}
+		if (stats.primitives == 0) return EXPORT_EMPTY_SCENE~;
+
+		uint node = builder.add_node("merged", mesh: (int)gltf_mesh, translation: { 0, 0, 0 });
+		builder.add_root(node);
+		stats.meshes++;
+		stats.nodes++;
+		return;
+	}
+
+	foreach (&part : baked.parts)
+	{
+		Vec3 pivot = kmath::vec3d_to_f(part.pivot);
+		(void)emit_tri_mesh(builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, multi_part, &sampler_idx, stats)!;
+	}
+	if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
 }
 
 fn void? write_glb_file(String path, char[] data) @private
@@ -365,9 +637,13 @@ fn void? write_glb_file(String path, char[] data) @private
 <*
  Export visible scene geometry (or one named part) to a binary glTF 2.0 `.glb` file.
 
+ When `opts.baked` is non-null, exports baked triangulated meshes with `TEXCOORD_0` and
+ MikkTSpace `TANGENT` attributes plus embedded PNG PBR textures (albedo, packed ORM,
+ OpenGL tangent-space normal, and optional emissive).
+
  @param [&in] scene : "Scene to export"
  @param path : "Destination `.glb` file path"
- @param opts : "Part filter and merge options"
+ @param opts : "Part filter, merge flag, and optional baked PBR scene"
  @require path.len > 0 : "Export path cannot be empty"
  @require scene.materials.len() > 0 : "Scene must be initialized"
 
@@ -386,7 +662,11 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 
 	GlbExportStats stats;
 
-	if (opts.part_name.len > 0)
+	if (opts.baked != null)
+	{
+		emit_baked_scene(&builder, scene, opts.baked, opts, mat_remap, &stats)!;
+	}
+	else if (opts.part_name.len > 0)
 	{
 		sz idx = scene.part_map[opts.part_name] ?? EXPORT_PART_NOT_FOUND~!;
 		if (!emit_scene_part(&builder, scene, mat_remap, scene.parts.get_ref(idx), &stats))

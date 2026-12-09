@@ -1,0 +1,1872 @@
+<*
+ Automatic conformal UV unwrapping (LSCM + skyline atlas packing), parametric UV
+ projections (box, planar, cylindrical), multi-mesh shared atlas packing, and
+ MikkTSpace-style per-corner tangent generation.
+*>
+module kiln::mesh;
+
+import std::collections::list;
+import std::collections::map;
+import std::math;
+import std::math::vector;
+import std::sort;
+import kiln::kmath;
+
+<* Returned when a UV operation receives invalid parameters or an unknown projection name. *>
+excuse INVALID_UV_ARGS;
+
+<* Returned when automatic UV unwrapping or atlas packing cannot produce a valid layout. *>
+excuse UV_UNWRAP_FAILED;
+
+<* Parametric UV projection mode for `op_uv_project`. *>
+enum UvProjection : char
+{
+	BOX,
+	PLANAR,
+	CYLINDRICAL,
+}
+
+const double UV_PLANAR_COS_THRESH @local = 0.9993908270190958; // cos(2 deg)
+const double UV_MIN_SPREAD_DEG @local = 80.0;
+const double UV_MAX_SPREAD_DEG @local = 84.0;
+const int UV_MAX_SPLIT_DEPTH @local = 4;
+const int UV_PACK_BSEARCH_ITERS @local = 28;
+
+struct SegEdge @local
+{
+	uint v0;
+	uint v1;
+	sz face_left;
+	sz face_right;
+	uint fwd_count;
+	uint rev_count;
+}
+
+struct FaceAdjNode @local
+{
+	sz neighbor;
+	sz next;
+}
+
+struct FaceAreaOrder @local
+{
+	sz face_idx;
+	double area;
+}
+
+struct LocalHalfEdge @local
+{
+	sz c0_fwd;
+	sz c1_fwd;
+	sz c0_rev;
+	sz c1_rev;
+	uint fwd_count;
+	uint rev_count;
+}
+
+struct LocalTri @local
+{
+	uint i0;
+	uint i1;
+	uint i2;
+	double area_3d;
+}
+
+struct LscmTri @local
+{
+	uint i0;
+	uint i1;
+	uint i2;
+	double wx0;
+	double wx1;
+	double wy0;
+	double wy1;
+	double wy2;
+}
+
+struct UvChart @local
+{
+	sz mesh_idx;
+	sz corner_start;
+	sz corner_count;
+	double width;
+	double height;
+}
+
+struct ChartOrder @local
+{
+	sz chart_idx;
+	double height;
+	double width;
+}
+
+struct PackPlacement @local
+{
+	double px;
+	double py;
+	bool rotated;
+}
+
+struct SkylineSeg @local
+{
+	double x;
+	double y;
+	double w;
+}
+
+fn ulong uv_edge_key(uint a, uint b) @local @inline
+{
+	uint lo = a < b ? a : b;
+	uint hi = a < b ? b : a;
+	return ((ulong)lo << 32) | (ulong)hi;
+}
+
+fn double uv_tri_signed_area(Vec2d a, Vec2d b, Vec2d c) @local @inline
+{
+	return 0.5 * ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x));
+}
+
+fn double uv_cross2d(Vec2d o, Vec2d a, Vec2d b) @local @inline
+{
+	return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+
+fn int cmp_face_area_desc(FaceAreaOrder a, FaceAreaOrder b) @local
+{
+	if (a.area > b.area) return -1;
+	if (a.area < b.area) return 1;
+	if (a.face_idx < b.face_idx) return -1;
+	if (a.face_idx > b.face_idx) return 1;
+	return 0;
+}
+
+fn int cmp_vec2d_lex(Vec2d a, Vec2d b) @local
+{
+	if (a.x < b.x) return -1;
+	if (a.x > b.x) return 1;
+	if (a.y < b.y) return -1;
+	if (a.y > b.y) return 1;
+	return 0;
+}
+
+fn int cmp_chart_order_desc(ChartOrder a, ChartOrder b) @local
+{
+	if (a.height > b.height + 1e-12) return -1;
+	if (a.height < b.height - 1e-12) return 1;
+	if (a.width > b.width + 1e-12) return -1;
+	if (a.width < b.width - 1e-12) return 1;
+	if (a.chart_idx < b.chart_idx) return -1;
+	if (a.chart_idx > b.chart_idx) return 1;
+	return 0;
+}
+
+// Build a deterministic orthonormal frame `(t1, t2)` perpendicular to unit normal `n` with `t1 x t2 = n`.
+fn void uv_orthonormal_basis(Vec3d n, Vec3d* out_t1, Vec3d* out_t2) @local
+{
+	Vec3d unit_n = kmath::vec3d_safe_norm(n);
+	if (unit_n.dot(unit_n) <= 0.5) unit_n = { 0.0, 1.0, 0.0 };
+	Vec3d ref_axis = math::abs(unit_n.y) < 0.9 ? (Vec3d){ 0.0, 1.0, 0.0 } : (Vec3d){ 1.0, 0.0, 0.0 };
+	Vec3d t1 = kmath::vec3d_safe_norm(ref_axis.cross(unit_n));
+	if (t1.dot(t1) <= 0.5) t1 = { 1.0, 0.0, 0.0 };
+	Vec3d t2 = kmath::vec3d_safe_norm(unit_n.cross(t1));
+	*out_t1 = t1;
+	*out_t2 = t2;
+}
+
+fn sz dsu_find(sz[] parent, sz x) @local
+{
+	sz r = x;
+	while (parent[r] != r) r = parent[r];
+	sz cur = x;
+	while (parent[cur] != r)
+	{
+		sz next = parent[cur];
+		parent[cur] = r;
+		cur = next;
+	}
+	return r;
+}
+
+fn void dsu_union(sz[] parent, sz a, sz b) @local
+{
+	sz ra = dsu_find(parent, a);
+	sz rb = dsu_find(parent, b);
+	if (ra != rb) parent[rb] = ra;
+}
+
+// Project chart vertices onto the plane perpendicular to `n_proj`, aligned to 2D PCA axes.
+fn void project_chart_planar(
+	Vec3d[] positions,
+	Vec3d n_proj,
+	Vec2d[] out_uv) @local
+{
+	Vec3d b1;
+	Vec3d b2;
+	uv_orthonormal_basis(n_proj, &b1, &b2);
+
+	Vec3d center = { 0.0, 0.0, 0.0 };
+	foreach (p : positions) center += p;
+	if (positions.len > 0) center /= (double)positions.len;
+
+	double cxx = 0.0;
+	double cxy = 0.0;
+	double cyy = 0.0;
+	foreach (p : positions)
+	{
+		Vec3d d = p - center;
+		double x = d.dot(b1);
+		double y = d.dot(b2);
+		cxx += x * x;
+		cxy += x * y;
+		cyy += y * y;
+	}
+
+	double theta = 0.5 * math::atan2(2.0 * cxy, cxx - cyy);
+	double ct = math::cos(theta);
+	double st = math::sin(theta);
+	Vec3d t1 = b1 * ct + b2 * st;
+	Vec3d t2 = -b1 * st + b2 * ct;
+
+	foreach (i, p : positions)
+	{
+		Vec3d d = p - center;
+		out_uv[i] = { d.dot(t1), d.dot(t2) };
+	}
+}
+
+fn double min_tri_normal_dot(Vec3d[] positions, LocalTri[] tris, Vec3d ref_n) @local
+{
+	double min_dot = 1.0;
+	foreach (t : tris)
+	{
+		if (t.area_3d <= 1e-14) continue;
+		Vec3d e1 = positions[t.i1] - positions[t.i0];
+		Vec3d e2 = positions[t.i2] - positions[t.i0];
+		Vec3d tn = kmath::vec3d_safe_norm(e1.cross(e2));
+		if (tn.dot(tn) <= 0.5) continue;
+		double d = tn.dot(ref_n);
+		if (d < min_dot) min_dot = d;
+	}
+	return min_dot;
+}
+
+// Matrix-free evaluation of `out = (A^T A) * x` restricted to free (non-pinned) vertices.
+fn void lscm_apply_ata(
+	LscmTri[] tris,
+	Vec2d[] x,
+	Vec2d[] out,
+	sz pin_a,
+	sz pin_b) @local
+{
+	foreach (&v : out) *v = { 0.0, 0.0 };
+
+	foreach (t : tris)
+	{
+		Vec2d p0 = x[t.i0];
+		Vec2d p1 = x[t.i1];
+		Vec2d p2 = x[t.i2];
+
+		double r1 = (t.wx0 * p0.x + t.wx1 * p1.x) - (t.wy0 * p0.y + t.wy1 * p1.y + t.wy2 * p2.y);
+		double r2 = (t.wy0 * p0.x + t.wy1 * p1.x + t.wy2 * p2.x) + (t.wx0 * p0.y + t.wx1 * p1.y);
+
+		out[t.i0].x += t.wx0 * r1 + t.wy0 * r2;
+		out[t.i0].y += -t.wy0 * r1 + t.wx0 * r2;
+
+		out[t.i1].x += t.wx1 * r1 + t.wy1 * r2;
+		out[t.i1].y += -t.wy1 * r1 + t.wx1 * r2;
+
+		out[t.i2].x += t.wy2 * r2;
+		out[t.i2].y += -t.wy2 * r1;
+	}
+
+	out[pin_a] = { 0.0, 0.0 };
+	out[pin_b] = { 0.0, 0.0 };
+}
+
+fn double vec2d_slice_dot(Vec2d[] a, Vec2d[] b) @local @inline
+{
+	double sum = 0.0;
+	for (sz i = 0; i < a.len; i++)
+	{
+		sum += a[i].x * b[i].x + a[i].y * b[i].y;
+	}
+	return sum;
+}
+
+// Validate that UV coordinates are finite, positively oriented (flipping V if needed),
+// and free of folded or collapsed non-degenerate triangles.
+fn bool validate_and_orient_uvs(
+	Vec2d[] uvs,
+	LocalTri[] tris,
+	double total_area_3d,
+	double* out_uv_area) @local
+{
+	foreach (u : uvs)
+	{
+		if (!math::is_finite(u.x) || !math::is_finite(u.y)) return false;
+	}
+
+	double signed_area = 0.0;
+	foreach (t : tris)
+	{
+		if (t.area_3d <= 1e-14) continue;
+		signed_area += uv_tri_signed_area(uvs[t.i0], uvs[t.i1], uvs[t.i2]);
+	}
+
+	if (!math::is_finite(signed_area) || math::abs(signed_area) <= 1e-14) return false;
+
+	if (signed_area < 0.0)
+	{
+		foreach (&u : uvs) u.y = -u.y;
+		signed_area = -signed_area;
+	}
+
+	double min_ratio = 1e-7;
+	foreach (t : tris)
+	{
+		if (t.area_3d <= 1e-14) continue;
+		double ta = uv_tri_signed_area(uvs[t.i0], uvs[t.i1], uvs[t.i2]);
+		if (ta <= 0.0) return false;
+		if (total_area_3d > 1e-14)
+		{
+			double expected = signed_area * (t.area_3d / total_area_3d);
+			if (ta < min_ratio * expected) return false;
+		}
+	}
+
+	*out_uv_area = signed_area;
+	return true;
+}
+
+// Solve Least Squares Conformal Maps via matrix-free Jacobi-preconditioned Conjugate Gradient.
+// Returns true when the conformal map is finite and fold-free; false triggers planar fallback.
+fn bool solve_chart_lscm(
+	Vec3d[] positions,
+	LocalTri[] tris,
+	Vec2d[] init_uv,
+	double total_area_3d,
+	Vec2d[] out_uv,
+	double* out_uv_area) @local => @pool()
+{
+	sz n_v = positions.len;
+	if (n_v <= 3 || tris.len == 0) return false;
+
+	// Pin the two vertices farthest apart along the chart's primary PCA axis.
+	sz pin_a = 0;
+	sz pin_b = 0;
+	for (sz i = 1; i < n_v; i++)
+	{
+		if (init_uv[i].x < init_uv[pin_a].x
+			|| (init_uv[i].x == init_uv[pin_a].x && init_uv[i].y < init_uv[pin_a].y))
+		{
+			pin_a = i;
+		}
+		if (init_uv[i].x > init_uv[pin_b].x
+			|| (init_uv[i].x == init_uv[pin_b].x && init_uv[i].y > init_uv[pin_b].y))
+		{
+			pin_b = i;
+		}
+	}
+	if (pin_a == pin_b) return false;
+
+	Vec2d pin_diff = init_uv[pin_b] - init_uv[pin_a];
+	if (pin_diff.dot(pin_diff) <= 1e-18) return false;
+
+	// Build local isometric triangle frames and conformal gradient weights.
+	List {LscmTri} lscm_tris;
+	lscm_tris.tinit(tris.len);
+	double[] diag = alloc::new_array(tmem, double, n_v);
+
+	foreach (t : tris)
+	{
+		Vec3d p0 = positions[t.i0];
+		Vec3d p1 = positions[t.i1];
+		Vec3d p2 = positions[t.i2];
+		Vec3d e1 = p1 - p0;
+		double len1 = math::sqrt(e1.dot(e1));
+		if (len1 <= 1e-12) continue;
+
+		Vec3d x_ax = e1 / len1;
+		Vec3d e2 = p2 - p0;
+		Vec3d n_vec = x_ax.cross(e2);
+		double area2 = math::sqrt(n_vec.dot(n_vec));
+		if (area2 <= 1e-14) continue;
+
+		Vec3d n_unit = n_vec / area2;
+		Vec3d y_ax = n_unit.cross(x_ax);
+
+		double x1 = len1;
+		double x2 = e2.dot(x_ax);
+		double y2 = e2.dot(y_ax);
+		if (y2 <= 1e-14) continue;
+
+		double s = 1.0 / math::sqrt(2.0 * area2);
+		double wx0 = -y2 * s;
+		double wx1 = y2 * s;
+		double wy0 = (x2 - x1) * s;
+		double wy1 = -x2 * s;
+		double wy2 = x1 * s;
+
+		lscm_tris.push({
+			.i0 = t.i0,
+			.i1 = t.i1,
+			.i2 = t.i2,
+			.wx0 = wx0,
+			.wx1 = wx1,
+			.wy0 = wy0,
+			.wy1 = wy1,
+			.wy2 = wy2,
+		});
+
+		diag[t.i0] += wx0 * wx0 + wy0 * wy0;
+		diag[t.i1] += wx1 * wx1 + wy1 * wy1;
+		diag[t.i2] += wy2 * wy2;
+	}
+
+	if (lscm_tris.len() == 0) return false;
+
+	double[] inv_diag = alloc::new_array(tmem, double, n_v);
+	for (sz i = 0; i < n_v; i++)
+	{
+		inv_diag[i] = (i == pin_a || i == pin_b || diag[i] <= 1e-24) ? 0.0 : (1.0 / diag[i]);
+	}
+
+	// Start PCG from the tangent-plane projection so orientation and scale are already close.
+	for (sz i = 0; i < n_v; i++) out_uv[i] = init_uv[i];
+
+	Vec2d[] r = alloc::new_array(tmem, Vec2d, n_v);
+	Vec2d[] z = alloc::new_array(tmem, Vec2d, n_v);
+	Vec2d[] p = alloc::new_array(tmem, Vec2d, n_v);
+	Vec2d[] ap = alloc::new_array(tmem, Vec2d, n_v);
+
+	LscmTri[] lt_slice = lscm_tris.array_view();
+	lscm_apply_ata(lt_slice, out_uv, r, pin_a, pin_b);
+	for (sz i = 0; i < n_v; i++)
+	{
+		r[i] = { -r[i].x, -r[i].y };
+		z[i] = { r[i].x * inv_diag[i], r[i].y * inv_diag[i] };
+		p[i] = z[i];
+	}
+
+	double rz = vec2d_slice_dot(r, z);
+	double rz0 = rz;
+	if (!math::is_finite(rz0)) return false;
+
+	if (rz0 > 1e-24)
+	{
+		sz free_dof = (n_v - 2) * 2;
+		sz max_iters = math::clamp(free_dof + 32, (sz)120, (sz)400);
+
+		for (sz iter = 0; iter < max_iters; iter++)
+		{
+			lscm_apply_ata(lt_slice, p, ap, pin_a, pin_b);
+			double pap = vec2d_slice_dot(p, ap);
+			if (!math::is_finite(pap) || pap <= 1e-30) break;
+
+			double alpha = rz / pap;
+			if (!math::is_finite(alpha)) return false;
+
+			for (sz i = 0; i < n_v; i++)
+			{
+				out_uv[i].x += alpha * p[i].x;
+				out_uv[i].y += alpha * p[i].y;
+				r[i].x -= alpha * ap[i].x;
+				r[i].y -= alpha * ap[i].y;
+				z[i].x = r[i].x * inv_diag[i];
+				z[i].y = r[i].y * inv_diag[i];
+			}
+
+			double rz_new = vec2d_slice_dot(r, z);
+			if (!math::is_finite(rz_new)) return false;
+			if (rz_new <= 1e-20 * rz0 || rz_new <= 1e-28) break;
+
+			double beta = rz_new / rz;
+			for (sz i = 0; i < n_v; i++)
+			{
+				p[i].x = z[i].x + beta * p[i].x;
+				p[i].y = z[i].y + beta * p[i].y;
+			}
+			rz = rz_new;
+		}
+	}
+
+	return validate_and_orient_uvs(out_uv, tris, total_area_3d, out_uv_area);
+}
+
+// Rotate `uvs` by the exact minimum-area enclosing rectangle (from its 2D convex hull),
+// orient landscape (`width >= height`), scale to exact 3D area, and shift min corner to `(0, 0)`.
+fn void orient_and_scale_chart(
+	Vec2d[] uvs,
+	double area_3d,
+	double area_uv,
+	double* out_w,
+	double* out_h) @local => @pool()
+{
+	if (uvs.len == 0)
+	{
+		*out_w = 0.0;
+		*out_h = 0.0;
+		return;
+	}
+
+	// Build 2D convex hull via Andrew's monotone chain.
+	Vec2d[] sorted = alloc::new_array(tmem, Vec2d, uvs.len);
+	for (sz i = 0; i < uvs.len; i++) sorted[i] = uvs[i];
+	sort::quicksort(sorted, &cmp_vec2d_lex);
+
+	List {Vec2d} uniq;
+	uniq.tinit(sorted.len);
+	foreach (pt : sorted)
+	{
+		if (uniq.len() > 0)
+		{
+			Vec2d d = pt - uniq[^1];
+			if (d.dot(d) <= 1e-22) continue;
+		}
+		uniq.push(pt);
+	}
+
+	double best_ca = 1.0;
+	double best_sa = 0.0;
+
+	if (uniq.len() >= 3)
+	{
+		List {Vec2d} hull;
+		hull.tinit(uniq.len() * 2);
+
+		foreach (pt : uniq)
+		{
+			while (hull.len() >= 2 && uv_cross2d(hull[^2], hull[^1], pt) <= 0.0)
+			{
+				(void)hull.pop();
+			}
+			hull.push(pt);
+		}
+		sz lower_len = hull.len();
+		for (sz i = uniq.len() - 2; i >= 0; i--)
+		{
+			Vec2d pt = uniq[i];
+			while (hull.len() > lower_len && uv_cross2d(hull[^2], hull[^1], pt) <= 0.0)
+			{
+				(void)hull.pop();
+			}
+			hull.push(pt);
+		}
+		if (hull.len() > 1) (void)hull.pop();
+
+		if (hull.len() >= 3)
+		{
+			double best_area = double::max;
+			sz hlen = hull.len();
+			for (sz i = 0; i < hlen; i++)
+			{
+				Vec2d edge = hull[(i + 1) % hlen] - hull[i];
+				double elen = math::sqrt(edge.dot(edge));
+				if (elen <= 1e-14) continue;
+				double ca = edge.x / elen;
+				double sa = edge.y / elen;
+
+				double min_u = double::max;
+				double max_u = -double::max;
+				double min_v = double::max;
+				double max_v = -double::max;
+				foreach (hp : hull)
+				{
+					double ru = hp.x * ca + hp.y * sa;
+					double rv = -hp.x * sa + hp.y * ca;
+					if (ru < min_u) min_u = ru;
+					if (ru > max_u) max_u = ru;
+					if (rv < min_v) min_v = rv;
+					if (rv > max_v) max_v = rv;
+				}
+				double box_area = (max_u - min_u) * (max_v - min_v);
+				if (box_area < best_area)
+				{
+					best_area = box_area;
+					best_ca = ca;
+					best_sa = sa;
+				}
+			}
+		}
+	}
+
+	// Apply rigid rotation (det = +1), area-normalize, and translate to [0, w] x [0, h].
+	double density_scale = (area_3d > 1e-16 && area_uv > 1e-16) ? math::sqrt(area_3d / area_uv) : 1.0;
+
+	double min_u = double::max;
+	double max_u = -double::max;
+	double min_v = double::max;
+	double max_v = -double::max;
+	foreach (&p : uvs)
+	{
+		double ru = (p.x * best_ca + p.y * best_sa) * density_scale;
+		double rv = (-p.x * best_sa + p.y * best_ca) * density_scale;
+		p.x = ru;
+		p.y = rv;
+		if (ru < min_u) min_u = ru;
+		if (ru > max_u) max_u = ru;
+		if (rv < min_v) min_v = rv;
+		if (rv > max_v) max_v = rv;
+	}
+
+	double w = max_u - min_u;
+	double h = max_v - min_v;
+	foreach (&p : uvs)
+	{
+		p.x -= min_u;
+		p.y -= min_v;
+	}
+
+	// Rotate 90 deg CCW (det = +1) when taller than wide so shelves pack flatter.
+	if (h > w + 1e-12)
+	{
+		foreach (&p : uvs)
+		{
+			double nu = h - p.y;
+			double nv = p.x;
+			p.x = nu;
+			p.y = nv;
+		}
+		double tmp = w;
+		w = h;
+		h = tmp;
+	}
+
+	*out_w = w;
+	*out_h = h;
+}
+
+// Split a non-disk or folding curved chart into edge-connected halves along its longest axis.
+fn void split_chart_and_recurse(
+	PolyMesh* m,
+	sz mesh_idx,
+	Vec3d[] fnormals,
+	double[] fareas,
+	sz[] chart_faces,
+	Vec3d seed_normal,
+	int depth,
+	List {UvChart}* charts,
+	List {sz}* all_slots,
+	List {Vec2d}* all_uvs) @local => @pool()
+{
+	sz nf = chart_faces.len;
+	Vec3d[] centroids = alloc::new_array(tmem, Vec3d, nf);
+	Vec3d mean = { 0.0, 0.0, 0.0 };
+	for (sz i = 0; i < nf; i++)
+	{
+		centroids[i] = face_centroid(m, chart_faces[i]);
+		mean += centroids[i];
+	}
+	mean /= (double)nf;
+
+	// Choose axis toward the centroid farthest from the chart mean (cleanly bisects rings).
+	Vec3d split_dir = { 1.0, 0.0, 0.0 };
+	double best_d2 = -1.0;
+	for (sz i = 0; i < nf; i++)
+	{
+		Vec3d d = centroids[i] - mean;
+		double d2 = d.dot(d);
+		if (d2 > best_d2)
+		{
+			best_d2 = d2;
+			split_dir = d;
+		}
+	}
+	split_dir = kmath::vec3d_safe_norm(split_dir);
+	if (split_dir.dot(split_dir) <= 0.5) split_dir = { 1.0, 0.0, 0.0 };
+
+	// Assign side flag 0 or 1; if degenerate, split by index midpoint.
+	char[] side = alloc::new_array(tmem, char, nf);
+	sz count_a = 0;
+	sz count_b = 0;
+	for (sz i = 0; i < nf; i++)
+	{
+		if ((centroids[i] - mean).dot(split_dir) >= 0.0)
+		{
+			side[i] = 0;
+			count_a++;
+		}
+		else
+		{
+			side[i] = 1;
+			count_b++;
+		}
+	}
+	if (count_a == 0 || count_b == 0)
+	{
+		sz mid = nf / 2;
+		for (sz i = 0; i < nf; i++) side[i] = i < mid ? 0 : 1;
+	}
+
+	// Build intra-subset face adjacency to extract connected sub-charts on each side.
+	HashMap {ulong, sz} edge_owner;
+	edge_owner.tinit(nf * 4 + 16);
+	sz[] adj_head = alloc::new_array(tmem, sz, nf);
+	foreach (&h : adj_head) *h = -1;
+	List {FaceAdjNode} adj_nodes;
+	adj_nodes.tinit(nf * 6 + 16);
+
+	for (sz local_f = 0; local_f < nf; local_f++)
+	{
+		uint[] loop = m.face_indices(chart_faces[local_f]);
+		for (sz k = 0; k < loop.len; k++)
+		{
+			uint v0 = loop[k];
+			uint v1 = loop[(k + 1) % loop.len];
+			if (v0 == v1) continue;
+			ulong key = uv_edge_key(v0, v1);
+			if (try other = edge_owner[key])
+			{
+				if (other != local_f && side[other] == side[local_f])
+				{
+					adj_nodes.push({ .neighbor = other, .next = adj_head[local_f] });
+					adj_head[local_f] = adj_nodes.len() - 1;
+					adj_nodes.push({ .neighbor = local_f, .next = adj_head[other] });
+					adj_head[other] = adj_nodes.len() - 1;
+				}
+			}
+			else
+			{
+				edge_owner[key] = local_f;
+			}
+		}
+	}
+
+	bool[] visited = alloc::new_array(tmem, bool, nf);
+	List {sz} queue;
+	queue.tinit(nf);
+	List {sz} sub_faces;
+	sub_faces.tinit(nf);
+
+	for (sz start = 0; start < nf; start++)
+	{
+		if (visited[start]) continue;
+		visited[start] = true;
+		queue.clear();
+		sub_faces.clear();
+		queue.push(start);
+
+		sz qhead = 0;
+		while (qhead < queue.len())
+		{
+			sz cur = queue[qhead++];
+			sub_faces.push(chart_faces[cur]);
+			for (sz e = adj_head[cur]; e >= 0; e = adj_nodes[e].next)
+			{
+				sz nb = adj_nodes[e].neighbor;
+				if (!visited[nb])
+				{
+					visited[nb] = true;
+					queue.push(nb);
+				}
+			}
+		}
+
+		Vec3d sub_seed = fnormals[sub_faces[0]];
+		flatten_and_emit_chart(
+			m, mesh_idx, fnormals, fareas,
+			sub_faces.array_view(), sub_seed, depth + 1,
+			charts, all_slots, all_uvs);
+	}
+}
+
+// Flatten one connected chart (planar projection or LSCM) and append its normalized UVs.
+fn void flatten_and_emit_chart(
+	PolyMesh* m,
+	sz mesh_idx,
+	Vec3d[] fnormals,
+	double[] fareas,
+	sz[] chart_faces,
+	Vec3d seed_normal,
+	int depth,
+	List {UvChart}* charts,
+	List {sz}* all_slots,
+	List {Vec2d}* all_uvs) @local => @pool()
+{
+	sz nf = chart_faces.len;
+	if (nf == 0) return;
+
+	sz total_corners = 0;
+	sz total_tris = 0;
+	Vec3d avg_sum = { 0.0, 0.0, 0.0 };
+	double total_area_3d = 0.0;
+
+	foreach (fi : chart_faces)
+	{
+		Face f = m.faces[fi];
+		if (f.count < 3) continue;
+		total_corners += f.count;
+		total_tris += f.count - 2;
+		double a = fareas[fi];
+		total_area_3d += a;
+		avg_sum += fnormals[fi] * math::max(a, 1e-12);
+	}
+	if (total_corners < 3 || total_tris == 0) return;
+
+	Vec3d n_avg = kmath::vec3d_safe_norm(avg_sum);
+	if (n_avg.dot(n_avg) <= 0.5) n_avg = seed_normal;
+	if (n_avg.dot(n_avg) <= 0.5) n_avg = { 0.0, 1.0, 0.0 };
+
+	double min_dot = 1.0;
+	foreach (fi : chart_faces)
+	{
+		double d = fnormals[fi].dot(n_avg);
+		if (d < min_dot) min_dot = d;
+	}
+	bool is_planar = min_dot >= UV_PLANAR_COS_THRESH;
+
+	// Build chart-local vertices by unioning corners across manifold internal edges.
+	// This automatically splits any non-manifold pinch vertex touching two disconnected fans.
+	sz[] corner_slots = alloc::new_array(tmem, sz, total_corners);
+	uint[] corner_mesh_v = alloc::new_array(tmem, uint, total_corners);
+	sz[] dsu_parent = alloc::new_array(tmem, sz, total_corners);
+	for (sz i = 0; i < total_corners; i++) dsu_parent[i] = i;
+
+	HashMap {ulong, sz} edge_idx_map;
+	edge_idx_map.tinit(total_corners * 2 + 16);
+	List {LocalHalfEdge} half_edges;
+	half_edges.tinit(total_corners + 16);
+
+	sz[] face_corner_off = alloc::new_array(tmem, sz, nf);
+	sz cur_c = 0;
+	for (sz cf = 0; cf < nf; cf++)
+	{
+		Face f = m.faces[chart_faces[cf]];
+		face_corner_off[cf] = cur_c;
+		if (f.count < 3) continue;
+
+		for (sz k = 0; k < f.count; k++)
+		{
+			sz slot = f.start + k;
+			corner_slots[cur_c + k] = slot;
+			corner_mesh_v[cur_c + k] = m.face_verts[slot];
+		}
+
+		for (sz k = 0; k < f.count; k++)
+		{
+			sz c0 = cur_c + k;
+			sz c1 = cur_c + (k + 1) % f.count;
+			uint v0 = corner_mesh_v[c0];
+			uint v1 = corner_mesh_v[c1];
+			if (v0 == v1) continue;
+
+			uint lo = v0 < v1 ? v0 : v1;
+			ulong key = uv_edge_key(v0, v1);
+			sz ei;
+			if (try existing = edge_idx_map[key])
+			{
+				ei = existing;
+			}
+			else
+			{
+				ei = half_edges.len();
+				half_edges.push({});
+				edge_idx_map[key] = ei;
+			}
+
+			LocalHalfEdge* he = &half_edges[ei];
+			if (v0 == lo)
+			{
+				if (he.fwd_count == 0)
+				{
+					he.c0_fwd = c0;
+					he.c1_fwd = c1;
+				}
+				he.fwd_count++;
+			}
+			else
+			{
+				if (he.rev_count == 0)
+				{
+					he.c0_rev = c0;
+					he.c1_rev = c1;
+				}
+				he.rev_count++;
+			}
+		}
+
+		cur_c += f.count;
+	}
+
+	foreach (he : half_edges)
+	{
+		if (he.fwd_count == 1 && he.rev_count == 1)
+		{
+			// v0 -> v1 on fwd pairs with v1 -> v0 on rev: c0_fwd == c1_rev (at v0), c1_fwd == c0_rev (at v1).
+			dsu_union(dsu_parent, he.c0_fwd, he.c1_rev);
+			dsu_union(dsu_parent, he.c1_fwd, he.c0_rev);
+		}
+	}
+
+	sz[] root_to_lv = alloc::new_array(tmem, sz, total_corners);
+	foreach (&r : root_to_lv) *r = -1;
+	uint[] corner_lv = alloc::new_array(tmem, uint, total_corners);
+	List {Vec3d} local_pos;
+	local_pos.tinit(total_corners);
+
+	for (sz c = 0; c < total_corners; c++)
+	{
+		sz root = dsu_find(dsu_parent, c);
+		if (root_to_lv[root] < 0)
+		{
+			root_to_lv[root] = local_pos.len();
+			local_pos.push(m.verts[corner_mesh_v[c]]);
+		}
+		corner_lv[c] = (uint)root_to_lv[root];
+	}
+
+	sz n_v = local_pos.len();
+
+	// Split curved non-disk charts (e.g. torus annuli with Euler != 1) into topological disks.
+	if (!is_planar && depth < UV_MAX_SPLIT_DEPTH && nf > 2)
+	{
+		HashMap {ulong, bool} local_edges;
+		local_edges.tinit(total_corners * 2 + 16);
+		for (sz cf = 0; cf < nf; cf++)
+		{
+			Face f = m.faces[chart_faces[cf]];
+			if (f.count < 3) continue;
+			sz base = face_corner_off[cf];
+			for (sz k = 0; k < f.count; k++)
+			{
+				uint a = corner_lv[base + k];
+				uint b = corner_lv[base + (k + 1) % f.count];
+				if (a != b) local_edges[uv_edge_key(a, b)] = true;
+			}
+		}
+		sz euler = n_v - (sz)local_edges.len() + nf;
+		if (euler != 1)
+		{
+			split_chart_and_recurse(
+				m, mesh_idx, fnormals, fareas,
+				chart_faces, seed_normal, depth,
+				charts, all_slots, all_uvs);
+			return;
+		}
+	}
+
+	// Fan-triangulate each face identically to `PolyMesh.triangulate`.
+	List {LocalTri} tris;
+	tris.tinit(total_tris);
+	Vec3d[] pos_slice = local_pos.array_view();
+
+	for (sz cf = 0; cf < nf; cf++)
+	{
+		Face f = m.faces[chart_faces[cf]];
+		if (f.count < 3) continue;
+		sz base = face_corner_off[cf];
+		uint i0 = corner_lv[base];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			uint i1 = corner_lv[base + k];
+			uint i2 = corner_lv[base + k + 1];
+			Vec3d e1 = pos_slice[i1] - pos_slice[i0];
+			Vec3d e2 = pos_slice[i2] - pos_slice[i0];
+			Vec3d cr = e1.cross(e2);
+			double area_3d = 0.5 * math::sqrt(cr.dot(cr));
+			tris.push({ .i0 = i0, .i1 = i1, .i2 = i2, .area_3d = area_3d });
+		}
+	}
+
+	LocalTri[] tri_slice = tris.array_view();
+
+	// Choose the safer projection normal between `n_avg` and `seed_normal` for zero-fold tangent projection.
+	Vec3d n_proj = n_avg;
+	if (!is_planar && seed_normal.dot(seed_normal) > 0.5)
+	{
+		double dot_avg = min_tri_normal_dot(pos_slice, tri_slice, n_avg);
+		double dot_seed = min_tri_normal_dot(pos_slice, tri_slice, seed_normal);
+		if (dot_seed > dot_avg) n_proj = seed_normal;
+	}
+
+	Vec2d[] proj_uv = alloc::new_array(tmem, Vec2d, n_v);
+	project_chart_planar(pos_slice, n_proj, proj_uv);
+
+	Vec2d[] chosen_uv = proj_uv;
+	double chosen_uv_area = 0.0;
+	bool valid = false;
+
+	if (is_planar || n_v <= 3 || tri_slice.len <= 1)
+	{
+		valid = validate_and_orient_uvs(proj_uv, tri_slice, total_area_3d, &chosen_uv_area);
+	}
+	else
+	{
+		Vec2d[] lscm_uv = alloc::new_array(tmem, Vec2d, n_v);
+		if (solve_chart_lscm(pos_slice, tri_slice, proj_uv, total_area_3d, lscm_uv, &chosen_uv_area))
+		{
+			chosen_uv = lscm_uv;
+			valid = true;
+		}
+		else
+		{
+			valid = validate_and_orient_uvs(proj_uv, tri_slice, total_area_3d, &chosen_uv_area);
+		}
+	}
+
+	// If a pathological curved chart folded under both LSCM and projection, bisect it further.
+	if (!valid && nf > 1 && depth < UV_MAX_SPLIT_DEPTH)
+	{
+		split_chart_and_recurse(
+			m, mesh_idx, fnormals, fareas,
+			chart_faces, seed_normal, depth,
+			charts, all_slots, all_uvs);
+		return;
+	}
+
+	// Ensure positive orientation even for degenerate fallback charts.
+	if (!valid)
+	{
+		double sa = 0.0;
+		foreach (t : tri_slice) sa += uv_tri_signed_area(chosen_uv[t.i0], chosen_uv[t.i1], chosen_uv[t.i2]);
+		if (sa < 0.0)
+		{
+			foreach (&u : chosen_uv) u.y = -u.y;
+			sa = -sa;
+		}
+		chosen_uv_area = sa;
+	}
+
+	double chart_w = 0.0;
+	double chart_h = 0.0;
+	orient_and_scale_chart(chosen_uv, total_area_3d, chosen_uv_area, &chart_w, &chart_h);
+
+	sz corner_start = all_slots.len();
+	for (sz c = 0; c < total_corners; c++)
+	{
+		all_slots.push(corner_slots[c]);
+		all_uvs.push(chosen_uv[corner_lv[c]]);
+	}
+
+	charts.push({
+		.mesh_idx = mesh_idx,
+		.corner_start = corner_start,
+		.corner_count = total_corners,
+		.width = chart_w,
+		.height = chart_h,
+	});
+}
+
+// Segment a single mesh into angle- and material-bounded charts, flatten each chart,
+// and append its normalized UVs to the global atlas arrays.
+fn void segment_and_flatten_mesh(
+	PolyMesh* m,
+	sz mesh_idx,
+	double angle_deg,
+	List {UvChart}* charts,
+	List {sz}* all_slots,
+	List {Vec2d}* all_uvs) @local => @pool()
+{
+	sz face_count = m.faces.len();
+	if (face_count == 0 || m.verts.len() == 0) return;
+
+	Vec3d[] fnormals = alloc::new_array(tmem, Vec3d, face_count);
+	double[] fareas = alloc::new_array(tmem, double, face_count);
+	FaceAreaOrder[] seed_order = alloc::new_array(tmem, FaceAreaOrder, face_count);
+
+	for (sz fi = 0; fi < face_count; fi++)
+	{
+		fnormals[fi] = m.face_normal(fi);
+		fareas[fi] = m.face_area(fi);
+		seed_order[fi] = { .face_idx = fi, .area = fareas[fi] };
+	}
+	sort::quicksort(seed_order, &cmp_face_area_desc);
+
+	// Extract manifold-consistent shared edges.
+	HashMap {ulong, uint} edge_map;
+	edge_map.tinit(m.face_verts.len() + 16);
+	List {SegEdge} edges;
+	edges.tinit(m.face_verts.len() / 2 + 16);
+
+	for (sz fi = 0; fi < face_count; fi++)
+	{
+		uint[] loop = m.face_indices(fi);
+		if (loop.len < 3) continue;
+		for (sz k = 0; k < loop.len; k++)
+		{
+			uint v0 = loop[k];
+			uint v1 = loop[(k + 1) % loop.len];
+			if (v0 == v1) continue;
+
+			uint lo = v0 < v1 ? v0 : v1;
+			uint hi = v0 < v1 ? v1 : v0;
+			ulong key = uv_edge_key(lo, hi);
+
+			uint ei;
+			if (try existing = edge_map[key])
+			{
+				ei = existing;
+			}
+			else
+			{
+				ei = (uint)edges.len();
+				edges.push({
+					.v0 = lo,
+					.v1 = hi,
+					.face_left = -1,
+					.face_right = -1,
+				});
+				edge_map[key] = ei;
+			}
+
+			SegEdge* e = &edges[ei];
+			if (v0 == lo)
+			{
+				if (e.fwd_count == 0) e.face_left = fi;
+				e.fwd_count++;
+			}
+			else
+			{
+				if (e.rev_count == 0) e.face_right = fi;
+				e.rev_count++;
+			}
+		}
+	}
+
+	// Build face adjacency graph across edges meeting dihedral and material criteria.
+	sz[] adj_head = alloc::new_array(tmem, sz, face_count);
+	foreach (&h : adj_head) *h = -1;
+	List {FaceAdjNode} adj_nodes;
+	adj_nodes.tinit(edges.len() * 2 + 16);
+
+	double cos_dihedral = math::cos(kmath::deg_to_rad(angle_deg));
+	foreach (e : edges)
+	{
+		if (e.fwd_count != 1 || e.rev_count != 1) continue;
+		if (e.face_left < 0 || e.face_right < 0 || e.face_left == e.face_right) continue;
+		if (m.faces[e.face_left].material != m.faces[e.face_right].material) continue;
+
+		Vec3d na = fnormals[e.face_left];
+		Vec3d nb = fnormals[e.face_right];
+		if (na.dot(na) <= 0.5 || nb.dot(nb) <= 0.5) continue;
+
+		// Strict `< angle_deg`: keep sharp creases (e.g. 90 deg cube edges) split cleanly.
+		if (na.dot(nb) <= cos_dihedral + 1e-9) continue;
+
+		adj_nodes.push({ .neighbor = e.face_right, .next = adj_head[e.face_left] });
+		adj_head[e.face_left] = adj_nodes.len() - 1;
+		adj_nodes.push({ .neighbor = e.face_left, .next = adj_head[e.face_right] });
+		adj_head[e.face_right] = adj_nodes.len() - 1;
+	}
+
+	// Cap angular spread from both seed and running chart normal so closed curved solids
+	// (cylinders, spheres, tori, beveled boxes) split cleanly into fold-free open patches.
+	double spread_cap = math::min(math::max(angle_deg * 1.4, UV_MIN_SPREAD_DEG), UV_MAX_SPREAD_DEG);
+	double cos_spread = math::cos(kmath::deg_to_rad(spread_cap));
+
+	bool[] visited = alloc::new_array(tmem, bool, face_count);
+	List {sz} queue;
+	queue.tinit(face_count);
+
+	foreach (seed_item : seed_order)
+	{
+		sz seed = seed_item.face_idx;
+		if (visited[seed]) continue;
+		if (m.faces[seed].count < 3) continue;
+
+		visited[seed] = true;
+		queue.clear();
+		queue.push(seed);
+
+		Vec3d seed_n = fnormals[seed];
+		Vec3d avg_sum = seed_n * math::max(fareas[seed], 1e-12);
+
+		sz qhead = 0;
+		while (qhead < queue.len())
+		{
+			sz cur = queue[qhead++];
+			for (sz node = adj_head[cur]; node >= 0; node = adj_nodes[node].next)
+			{
+				sz nb = adj_nodes[node].neighbor;
+				if (visited[nb]) continue;
+
+				Vec3d nb_n = fnormals[nb];
+				if (seed_n.dot(nb_n) < cos_spread) continue;
+
+				Vec3d cur_avg = kmath::vec3d_safe_norm(avg_sum);
+				if (cur_avg.dot(nb_n) < cos_spread) continue;
+
+				visited[nb] = true;
+				queue.push(nb);
+				avg_sum += nb_n * math::max(fareas[nb], 1e-12);
+			}
+		}
+
+		flatten_and_emit_chart(
+			m, mesh_idx, fnormals, fareas,
+			queue.array_view(), seed_n, 0,
+			charts, all_slots, all_uvs);
+	}
+}
+
+// Try packing all charts at global scale `s` into `[0, bin_size]^2` using Skyline Bottom-Left.
+// Each chart occupies `(s * w + m_eff, s * h + m_eff)` so actual charts get exact `m_eff` gutters.
+fn bool pack_skyline_try(
+	UvChart[] charts,
+	ChartOrder[] order,
+	double scale,
+	double m_eff,
+	double bin_size,
+	PackPlacement[] out_placements) @local => @pool()
+{
+	List {SkylineSeg} sky;
+	sky.tinit(charts.len * 2 + 8);
+	List {SkylineSeg} next_sky;
+	next_sky.tinit(charts.len * 2 + 8);
+	sky.push({ .x = 0.0, .y = 0.0, .w = bin_size });
+
+	foreach (ord : order)
+	{
+		sz ci = ord.chart_idx;
+		UvChart ch = charts[ci];
+
+		double best_top = double::max;
+		double best_y = double::max;
+		double best_x = double::max;
+		double best_rw = 0.0;
+		double best_rh = 0.0;
+		bool best_rot = false;
+		bool placed = false;
+
+		int orient_count = math::abs(ch.width - ch.height) > 1e-9 ? 2 : 1;
+		for (int rot = 0; rot < orient_count; rot++)
+		{
+			double rw = scale * (rot == 0 ? ch.width : ch.height) + m_eff;
+			double rh = scale * (rot == 0 ? ch.height : ch.width) + m_eff;
+			if (rw > bin_size + 1e-12 || rh > bin_size + 1e-12) continue;
+
+			sz slen = sky.len();
+			for (sz i = 0; i < slen; i++)
+			{
+				double x = sky[i].x;
+				double x_end = x + rw;
+				if (x_end > bin_size + 1e-12) break;
+
+				double y_max = 0.0;
+				for (sz k = i; k < slen; k++)
+				{
+					if (sky[k].x >= x_end - 1e-13) break;
+					if (sky[k].y > y_max) y_max = sky[k].y;
+				}
+
+				double top = y_max + rh;
+				if (top > bin_size + 1e-12) continue;
+
+				if (!placed
+					|| top < best_top - 1e-12
+					|| (math::abs(top - best_top) <= 1e-12 && y_max < best_y - 1e-12)
+					|| (math::abs(top - best_top) <= 1e-12 && math::abs(y_max - best_y) <= 1e-12 && x < best_x))
+				{
+					placed = true;
+					best_top = top;
+					best_y = y_max;
+					best_x = x;
+					best_rw = rw;
+					best_rh = rh;
+					best_rot = (rot == 1);
+				}
+			}
+		}
+
+		if (!placed) return false;
+
+		out_placements[ci] = {
+			.px = best_x,
+			.py = best_y,
+			.rotated = best_rot,
+		};
+
+		// Rebuild skyline with `[best_x, best_x + best_rw]` raised to `best_top`.
+		double nx = best_x;
+		double nx_end = best_x + best_rw;
+		next_sky.clear();
+		bool inserted = false;
+
+		foreach (seg : sky)
+		{
+			double s0 = seg.x;
+			double s1 = seg.x + seg.w;
+			if (s1 <= nx + 1e-13)
+			{
+				next_sky.push(seg);
+			}
+			else if (s0 >= nx_end - 1e-13)
+			{
+				if (!inserted)
+				{
+					next_sky.push({ .x = nx, .y = best_top, .w = best_rw });
+					inserted = true;
+				}
+				next_sky.push(seg);
+			}
+			else
+			{
+				if (s0 < nx - 1e-13)
+				{
+					next_sky.push({ .x = s0, .y = seg.y, .w = nx - s0 });
+				}
+				if (!inserted)
+				{
+					next_sky.push({ .x = nx, .y = best_top, .w = best_rw });
+					inserted = true;
+				}
+				if (s1 > nx_end + 1e-13)
+				{
+					next_sky.push({ .x = nx_end, .y = seg.y, .w = s1 - nx_end });
+				}
+			}
+		}
+		if (!inserted)
+		{
+			next_sky.push({ .x = nx, .y = best_top, .w = best_rw });
+		}
+
+		sky.clear();
+		foreach (seg : next_sky)
+		{
+			if (seg.w <= 1e-13) continue;
+			if (sky.len() > 0 && math::abs(sky[^1].y - seg.y) <= 1e-12)
+			{
+				sky[^1].w += seg.w;
+			}
+			else
+			{
+				sky.push(seg);
+			}
+		}
+	}
+
+	return true;
+}
+
+fn Vec3d fallback_tangent_for_normal(Vec3d n) @local @inline
+{
+	Vec3d ref_axis = math::abs(n.y) < 0.9 ? (Vec3d){ 0.0, 1.0, 0.0 } : (Vec3d){ 1.0, 0.0, 0.0 };
+	Vec3d t = kmath::vec3d_safe_norm(ref_axis.cross(n));
+	if (t.dot(t) <= 0.5) return { 1.0, 0.0, 0.0 };
+	return t;
+}
+
+<*
+ Parse a case-insensitive UV projection mode name (`box`, `planar`, or `cylindrical`).
+
+ @param [in] name : "Projection mode name"
+
+ @return "Parsed projection mode"
+ @return? INVALID_UV_ARGS
+*>
+fn UvProjection? parse_uv_projection(String name) => @pool()
+{
+	String lower = name.to_lower_tcopy();
+	switch (lower)
+	{
+		case "box":         return BOX;
+		case "planar":      return PLANAR;
+		case "cylindrical": return CYLINDRICAL;
+		default:            return INVALID_UV_ARGS~;
+	}
+}
+
+<*
+ Assign parametric UVs to every face corner of `m` using box (triplanar), planar, or
+ seam-corrected cylindrical projection.
+
+ @param [&inout] m : "Mesh whose `uvs` buffer will be populated"
+ @param proj : "Projection mode"
+ @param scale : "Uniform UV coordinate multiplier (> 0, finite)"
+ @param axis : "Principal axis for `PLANAR` and `CYLINDRICAL` projections"
+
+ @return? INVALID_UV_ARGS
+*>
+fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis axis = Y) => @pool()
+{
+	if (!math::is_finite(scale) || scale <= 0.0) return INVALID_UV_ARGS~;
+
+	m.uvs.clear();
+	sz total_corners = m.face_verts.len();
+	sz face_count = m.faces.len();
+	if (face_count == 0 || total_corners == 0) return;
+
+	m.uvs.reserve(total_corners);
+	for (sz i = 0; i < total_corners; i++) m.uvs.push({ 0.0f, 0.0f });
+
+	switch (proj)
+	{
+		case BOX:
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				Face f = m.faces[fi];
+				if (f.count < 3) continue;
+				Vec3d n = m.face_normal(fi);
+				double ax = math::abs(n.x);
+				double ay = math::abs(n.y);
+				double az = math::abs(n.z);
+
+				for (sz ci = 0; ci < f.count; ci++)
+				{
+					sz slot = f.start + ci;
+					Vec3d p = m.verts[m.face_verts[slot]];
+					double u;
+					double v;
+					if (ax >= ay && ax >= az)
+					{
+						u = (n.x >= 0.0 ? -p.z : p.z) * scale;
+						v = p.y * scale;
+					}
+					else if (ay >= az)
+					{
+						u = p.x * scale;
+						v = (n.y >= 0.0 ? -p.z : p.z) * scale;
+					}
+					else
+					{
+						u = (n.z >= 0.0 ? p.x : -p.x) * scale;
+						v = p.y * scale;
+					}
+					m.uvs[slot] = { (float)u, (float)v };
+				}
+			}
+
+		case PLANAR:
+			Vec3d e_u;
+			Vec3d e_v;
+			switch (axis)
+			{
+				case X:
+					e_u = { 0.0, 0.0, -1.0 };
+					e_v = { 0.0, 1.0, 0.0 };
+				case Y:
+					e_u = { 1.0, 0.0, 0.0 };
+					e_v = { 0.0, 0.0, -1.0 };
+				case Z:
+					e_u = { 1.0, 0.0, 0.0 };
+					e_v = { 0.0, 1.0, 0.0 };
+			}
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				Face f = m.faces[fi];
+				for (sz ci = 0; ci < f.count; ci++)
+				{
+					sz slot = f.start + ci;
+					Vec3d p = m.verts[m.face_verts[slot]];
+					m.uvs[slot] = { (float)(p.dot(e_u) * scale), (float)(p.dot(e_v) * scale) };
+				}
+			}
+
+		case CYLINDRICAL:
+			Vec3d e_r0;
+			Vec3d e_r1;
+			Vec3d e_ax;
+			switch (axis)
+			{
+				case X:
+					e_r0 = { 0.0, -1.0, 0.0 };
+					e_r1 = { 0.0, 0.0, -1.0 };
+					e_ax = { 1.0, 0.0, 0.0 };
+				case Y:
+					e_r0 = { 1.0, 0.0, 0.0 };
+					e_r1 = { 0.0, 0.0, -1.0 };
+					e_ax = { 0.0, 1.0, 0.0 };
+				case Z:
+					e_r0 = { 1.0, 0.0, 0.0 };
+					e_r1 = { 0.0, 1.0, 0.0 };
+					e_ax = { 0.0, 0.0, 1.0 };
+			}
+
+			Vec3d center = m.aabb().center();
+			double max_r = 1e-6;
+			foreach (vp : m.verts)
+			{
+				Vec3d d = vp - center;
+				double rx = d.dot(e_r0);
+				double ry = d.dot(e_r1);
+				double r = math::sqrt(rx * rx + ry * ry);
+				if (r > max_r) max_r = r;
+			}
+			double inv_circ = 1.0 / (2.0 * math::PI * max_r);
+
+			List {double} face_u;
+			face_u.tinit(32);
+			List {double} face_h;
+			face_h.tinit(32);
+			List {double} face_rx;
+			face_rx.tinit(32);
+			List {double} face_ry;
+			face_ry.tinit(32);
+			List {bool} face_axial;
+			face_axial.tinit(32);
+
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				Face f = m.faces[fi];
+				if (f.count < 3) continue;
+
+				face_u.clear();
+				face_h.clear();
+				face_rx.clear();
+				face_ry.clear();
+				face_axial.clear();
+
+				double u_min = double::max;
+				double u_max = -double::max;
+				sz non_axial = 0;
+
+				for (sz ci = 0; ci < f.count; ci++)
+				{
+					Vec3d d = m.verts[m.face_verts[f.start + ci]] - center;
+					double rx = d.dot(e_r0);
+					double ry = d.dot(e_r1);
+					double h = d.dot(e_ax);
+					bool axial = (rx * rx + ry * ry) <= 1e-20;
+					double u = axial ? 0.0 : (math::atan2(ry, rx) / (2.0 * math::PI) + 0.5);
+
+					face_rx.push(rx);
+					face_ry.push(ry);
+					face_h.push(h);
+					face_axial.push(axial);
+					face_u.push(u);
+
+					if (!axial)
+					{
+						if (u < u_min) u_min = u;
+						if (u > u_max) u_max = u;
+						non_axial++;
+					}
+				}
+
+				if (non_axial == 0)
+				{
+					for (sz ci = 0; ci < f.count; ci++)
+					{
+						m.uvs[f.start + ci] = { 0.0f, (float)(face_h[ci] * scale) };
+					}
+					continue;
+				}
+
+				// Unwrap seam-straddling faces by shifting angles below 0.5 up by +1.0.
+				if (u_max - u_min > 0.5)
+				{
+					u_min = double::max;
+					u_max = -double::max;
+					for (sz ci = 0; ci < f.count; ci++)
+					{
+						if (face_axial[ci]) continue;
+						if (face_u[ci] < 0.5) face_u[ci] += 1.0;
+						if (face_u[ci] < u_min) u_min = face_u[ci];
+						if (face_u[ci] > u_max) u_max = face_u[ci];
+					}
+				}
+
+				// Faces wrapping > 180 deg around the axis (e.g. cylinder end-cap n-gons) cannot
+				// be seam-unwrapped in angle space; project planarly at matching circumferential density.
+				if (u_max - u_min > 0.5)
+				{
+					double sign_v = m.face_normal(fi).dot(e_ax) >= 0.0 ? 1.0 : -1.0;
+					for (sz ci = 0; ci < f.count; ci++)
+					{
+						double u = (0.5 + face_rx[ci] * inv_circ) * scale;
+						double v = (0.5 + sign_v * face_ry[ci] * inv_circ) * scale;
+						m.uvs[f.start + ci] = { (float)u, (float)v };
+					}
+					continue;
+				}
+
+				double u_mean = 0.0;
+				for (sz ci = 0; ci < f.count; ci++)
+				{
+					if (!face_axial[ci]) u_mean += face_u[ci];
+				}
+				u_mean /= (double)non_axial;
+
+				for (sz ci = 0; ci < f.count; ci++)
+				{
+					double u = face_axial[ci] ? u_mean : face_u[ci];
+					m.uvs[f.start + ci] = { (float)(u * scale), (float)(face_h[ci] * scale) };
+				}
+			}
+	}
+}
+
+<*
+ Automatically unwrap `m` into non-overlapping, area-normalized conformal UV charts
+ packed tightly inside `[0, 1]^2` with gutter padding `margin`.
+
+ @param [&inout] m : "Mesh to unwrap in place (populates `m.uvs`)"
+ @param angle_deg : "Maximum dihedral angle in degrees for chart merging (`(0, 180]`)"
+ @param margin : "Gutter and border padding in UV units (`[0, 0.2]`)"
+
+ @return? INVALID_UV_ARGS, UV_UNWRAP_FAILED
+*>
+fn void? op_uv_unwrap(PolyMesh* m, double angle_deg = 45.0, double margin = 0.01)
+{
+	PolyMesh*[1] single = { m };
+	return op_atlas_pack(single[..], angle_deg, margin);
+}
+
+<*
+ Unwrap every non-empty mesh in `meshes`, normalize texel density globally across all parts,
+ and pack every chart together into one shared `[0, 1]^2` UV atlas with gutter `margin`.
+
+ @param [in] meshes : "Slice of meshes to unwrap and pack into a shared atlas"
+ @param angle_deg : "Maximum dihedral angle in degrees for chart merging (`(0, 180]`)"
+ @param margin : "Gutter and border padding in UV units (`[0, 0.2]`)"
+
+ @return? INVALID_UV_ARGS, UV_UNWRAP_FAILED
+*>
+fn void? op_atlas_pack(PolyMesh*[] meshes, double angle_deg = 45.0, double margin = 0.01) => @pool()
+{
+	if (!math::is_finite(angle_deg) || angle_deg <= 0.0 || angle_deg > 180.0)
+	{
+		return INVALID_UV_ARGS~;
+	}
+	if (!math::is_finite(margin) || margin < 0.0 || margin > 0.2)
+	{
+		return INVALID_UV_ARGS~;
+	}
+
+	sz est_corners = 0;
+	foreach (m : meshes)
+	{
+		if (m != null) est_corners += m.face_verts.len();
+	}
+
+	List {UvChart} charts;
+	charts.tinit(64);
+	List {sz} all_slots;
+	all_slots.tinit(est_corners + 16);
+	List {Vec2d} all_uvs;
+	all_uvs.tinit(est_corners + 16);
+
+	foreach (mi, m : meshes)
+	{
+		if (m == null) continue;
+		m.uvs.clear();
+		if (m.faces.len() == 0 || m.verts.len() == 0) continue;
+		segment_and_flatten_mesh(m, mi, angle_deg, &charts, &all_slots, &all_uvs);
+	}
+
+	if (charts.len() == 0) return;
+
+	UvChart[] chart_slice = charts.array_view();
+	sz n_charts = chart_slice.len;
+
+	ChartOrder[] order = alloc::new_array(tmem, ChartOrder, n_charts);
+	double max_dim = 0.0;
+	double sum_bbox_area = 0.0;
+	for (sz i = 0; i < n_charts; i++)
+	{
+		UvChart c = chart_slice[i];
+		order[i] = { .chart_idx = i, .height = c.height, .width = c.width };
+		if (c.width > max_dim) max_dim = c.width;
+		if (c.height > max_dim) max_dim = c.height;
+		sum_bbox_area += c.width * c.height;
+	}
+	sort::quicksort(order, &cmp_chart_order_desc);
+
+	PackPlacement[] placements = alloc::new_array(tmem, PackPlacement, n_charts);
+
+	// Clamp effective margin when `n_charts` is so high that gutters would consume > 35% of the
+	// atlas width, ensuring charts always retain positive texel area without ever overlapping.
+	double m_eff = margin;
+	if (n_charts > 1)
+	{
+		double grid_slots = math::ceil(math::sqrt((double)n_charts)) + 1.0;
+		double max_gutter = 0.35 / grid_slots;
+		if (m_eff > max_gutter) m_eff = max_gutter;
+	}
+	double bin_size = 1.0 - m_eff;
+	while (m_eff > 1e-6 && !pack_skyline_try(chart_slice, order, 0.0, m_eff, bin_size, placements))
+	{
+		m_eff *= 0.5;
+		bin_size = 1.0 - m_eff;
+	}
+	if (!pack_skyline_try(chart_slice, order, 0.0, m_eff, bin_size, placements))
+	{
+		m_eff = 0.0;
+		bin_size = 1.0;
+		if (!pack_skyline_try(chart_slice, order, 0.0, m_eff, bin_size, placements))
+		{
+			return UV_UNWRAP_FAILED~;
+		}
+	}
+
+	double s_hi = 1.0;
+	if (max_dim > 1e-12)
+	{
+		double bound_dim = math::max(bin_size - m_eff, 0.0) / max_dim;
+		double bound_area = sum_bbox_area > 1e-18 ? (bin_size / math::sqrt(sum_bbox_area)) : bound_dim;
+		s_hi = math::min(bound_dim, bound_area);
+	}
+
+	double s_lo = 0.0;
+	for (int iter = 0; iter < UV_PACK_BSEARCH_ITERS; iter++)
+	{
+		double mid = 0.5 * (s_lo + s_hi);
+		if (pack_skyline_try(chart_slice, order, mid, m_eff, bin_size, placements))
+		{
+			s_lo = mid;
+		}
+		else
+		{
+			s_hi = mid;
+		}
+	}
+
+	// Pull back a hair from the binary-search boundary so float32 rounding never causes bbox contact.
+	double s_final = s_lo * (1.0 - 1e-6);
+	if (!pack_skyline_try(chart_slice, order, s_final, m_eff, bin_size, placements))
+	{
+		return UV_UNWRAP_FAILED~;
+	}
+
+	// Pre-allocate each mesh's `uvs` buffer and scatter its packed chart coordinates.
+	foreach (m : meshes)
+	{
+		if (m == null || m.faces.len() == 0 || m.face_verts.len() == 0) continue;
+		sz total = m.face_verts.len();
+		m.uvs.reserve(total);
+		for (sz i = 0; i < total; i++) m.uvs.push({ 0.0f, 0.0f });
+	}
+
+	for (sz ci = 0; ci < n_charts; ci++)
+	{
+		UvChart ch = chart_slice[ci];
+		PackPlacement pl = placements[ci];
+		PolyMesh* m = meshes[ch.mesh_idx];
+
+		for (sz k = 0; k < ch.corner_count; k++)
+		{
+			sz g = ch.corner_start + k;
+			Vec2d uv = all_uvs[g];
+			double lu = pl.rotated ? (ch.height - uv.y) : uv.x;
+			double lv = pl.rotated ? uv.x : uv.y;
+			float u = math::clamp((float)(pl.px + m_eff + s_final * lu), 0.0f, 1.0f);
+			float v = math::clamp((float)(pl.py + m_eff + s_final * lv), 0.0f, 1.0f);
+			m.uvs[all_slots[g]] = { u, v };
+		}
+	}
+}
+
+<*
+ Compute MikkTSpace-style angle-weighted orthonormal vertex tangents (`xyz` + handedness `w`)
+ for `tri`, populating `tri.tangents` with `tri.positions.len()` entries.
+
+ Falls back to a deterministic unit tangent perpendicular to `normal` with `w = +1` whenever
+ UVs are absent or degenerate.
+
+ @param [&inout] tri : "Triangulated mesh to receive vertex tangents"
+*>
+fn void compute_tangents(TriMesh* tri) => @pool()
+{
+	tri.tangents.clear();
+	sz vert_count = tri.positions.len();
+	if (vert_count == 0) return;
+
+	tri.tangents.reserve(vert_count);
+	bool has_normals = tri.normals.len() == vert_count;
+	bool has_uvs = tri.uvs.len() == vert_count;
+
+	if (!has_uvs || tri.indices.len() < 3)
+	{
+		for (sz vi = 0; vi < vert_count; vi++)
+		{
+			Vec3d n = has_normals
+				? kmath::vec3d_safe_norm(kmath::vec3f_to_d(tri.normals[vi]))
+				: (Vec3d){ 0.0, 1.0, 0.0 };
+			if (n.dot(n) <= 0.5) n = { 0.0, 1.0, 0.0 };
+			Vec3d t = fallback_tangent_for_normal(n);
+			tri.tangents.push({ (float)t.x, (float)t.y, (float)t.z, 1.0f });
+		}
+		return;
+	}
+
+	Vec3d[] acc_t = alloc::new_array(tmem, Vec3d, vert_count);
+	Vec3d[] acc_b = alloc::new_array(tmem, Vec3d, vert_count);
+	double[] acc_w = alloc::new_array(tmem, double, vert_count);
+
+	sz idx_len = tri.indices.len();
+	for (sz ti = 0; ti + 2 < idx_len; ti += 3)
+	{
+		uint i0 = tri.indices[ti];
+		uint i1 = tri.indices[ti + 1];
+		uint i2 = tri.indices[ti + 2];
+		if ((sz)i0 >= vert_count || (sz)i1 >= vert_count || (sz)i2 >= vert_count) continue;
+
+		Vec3d p0 = kmath::vec3f_to_d(tri.positions[i0]);
+		Vec3d p1 = kmath::vec3f_to_d(tri.positions[i1]);
+		Vec3d p2 = kmath::vec3f_to_d(tri.positions[i2]);
+
+		Vec3d dp1 = p1 - p0;
+		Vec3d dp2 = p2 - p0;
+
+		Vec2f uv0 = tri.uvs[i0];
+		Vec2f uv1 = tri.uvs[i1];
+		Vec2f uv2 = tri.uvs[i2];
+
+		double du1 = (double)uv1.x - (double)uv0.x;
+		double dv1 = (double)uv1.y - (double)uv0.y;
+		double du2 = (double)uv2.x - (double)uv0.x;
+		double dv2 = (double)uv2.y - (double)uv0.y;
+
+		double det = du1 * dv2 - du2 * dv1;
+		if (!math::is_finite(det) || math::abs(det) <= 1e-18) continue;
+
+		double inv_det = 1.0 / det;
+		Vec3d t_dir = kmath::vec3d_safe_norm((dp1 * dv2 - dp2 * dv1) * inv_det);
+		Vec3d b_dir = kmath::vec3d_safe_norm((dp2 * du1 - dp1 * du2) * inv_det);
+		if (t_dir.dot(t_dir) <= 0.5 || b_dir.dot(b_dir) <= 0.5) continue;
+
+		Vec3d e01 = kmath::vec3d_safe_norm(dp1);
+		Vec3d e02 = kmath::vec3d_safe_norm(dp2);
+		Vec3d e12 = kmath::vec3d_safe_norm(p2 - p1);
+		if (e01.dot(e01) <= 0.5 || e02.dot(e02) <= 0.5 || e12.dot(e12) <= 0.5) continue;
+
+		double[3] angles = {
+			math::acos(math::clamp(e01.dot(e02), -1.0, 1.0)),
+			math::acos(math::clamp((-e01).dot(e12), -1.0, 1.0)),
+			math::acos(math::clamp((-e02).dot(-e12), -1.0, 1.0)),
+		};
+		uint[3] vids = { i0, i1, i2 };
+		Vec3d n_face = kmath::vec3d_safe_norm(dp1.cross(dp2));
+
+		for (sz k = 0; k < 3; k++)
+		{
+			double ang = angles[k];
+			if (ang <= 1e-12) continue;
+			uint vi = vids[k];
+
+			Vec3d nv = has_normals
+				? kmath::vec3d_safe_norm(kmath::vec3f_to_d(tri.normals[vi]))
+				: n_face;
+			if (nv.dot(nv) <= 0.5) nv = n_face;
+
+			double sign = nv.cross(t_dir).dot(b_dir) < 0.0 ? -1.0 : 1.0;
+			acc_t[vi] += t_dir * ang;
+			acc_b[vi] += b_dir * ang;
+			acc_w[vi] += sign * ang;
+		}
+	}
+
+	for (sz vi = 0; vi < vert_count; vi++)
+	{
+		Vec3d n = has_normals
+			? kmath::vec3d_safe_norm(kmath::vec3f_to_d(tri.normals[vi]))
+			: (Vec3d){ 0.0, 1.0, 0.0 };
+		if (n.dot(n) <= 0.5) n = { 0.0, 1.0, 0.0 };
+
+		Vec3d t = acc_t[vi];
+		Vec3d t_unit = kmath::vec3d_safe_norm(t - n * n.dot(t));
+		if (!kmath::is_finite_vec3d(t_unit) || t_unit.dot(t_unit) <= 0.5)
+		{
+			Vec3d fb = fallback_tangent_for_normal(n);
+			tri.tangents.push({ (float)fb.x, (float)fb.y, (float)fb.z, 1.0f });
+			continue;
+		}
+
+		double dot_b = n.cross(t_unit).dot(acc_b[vi]);
+		float w = math::abs(dot_b) > 1e-12
+			? (dot_b < 0.0 ? -1.0f : 1.0f)
+			: (acc_w[vi] < 0.0 ? -1.0f : 1.0f);
+		tri.tangents.push({ (float)t_unit.x, (float)t_unit.y, (float)t_unit.z, w });
+	}
+}

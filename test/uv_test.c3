@@ -1,0 +1,679 @@
+module kiln_uv_test @test;
+
+import std::collections::list;
+import std::collections::map;
+import std::core::test;
+import std::math;
+import std::math::vector;
+import kiln::kmath;
+import kiln::mesh;
+
+struct UvIslandBox
+{
+	float min_u;
+	float max_u;
+	float min_v;
+	float max_v;
+	MatId mat;
+	bool single_material;
+	sz face_count;
+}
+
+struct TestEdgeUse
+{
+	sz face_idx;
+	Vec2f uv_lo;
+	Vec2f uv_hi;
+	sz next;
+}
+
+macro bool @uv_near(Vec2f a, Vec2f b)
+{
+	return math::abs(a.x - b.x) < 1e-4f && math::abs(a.y - b.y) < 1e-4f;
+}
+
+macro bool @boxes_overlap(UvIslandBox a, UvIslandBox b)
+{
+	const float EPS = 1e-5f;
+	if (a.max_u <= b.min_u + EPS || b.max_u <= a.min_u + EPS) return false;
+	if (a.max_v <= b.min_v + EPS || b.max_v <= a.min_v + EPS) return false;
+	return true;
+}
+
+macro void @extract_uv_islands(PolyMesh* m, List {UvIslandBox}* islands)
+{
+	@pool()
+	{
+		sz fc = m.faces.len();
+		if (fc == 0) return;
+
+		HashMap {ulong, sz} edge_head;
+		edge_head.tinit(m.face_verts.len() + 16);
+		List {TestEdgeUse} uses;
+		uses.tinit(m.face_verts.len() + 16);
+
+		for (sz fi = 0; fi < fc; fi++)
+		{
+			Face f = m.faces[fi];
+			for (sz k = 0; k < f.count; k++)
+			{
+				sz s0 = f.start + k;
+				sz s1 = f.start + (k + 1) % f.count;
+				uint v0 = m.face_verts[s0];
+				uint v1 = m.face_verts[s1];
+				if (v0 == v1) continue;
+
+				uint lo = v0 < v1 ? v0 : v1;
+				uint hi = v0 < v1 ? v1 : v0;
+				Vec2f uv_lo = v0 < v1 ? m.uvs[s0] : m.uvs[s1];
+				Vec2f uv_hi = v0 < v1 ? m.uvs[s1] : m.uvs[s0];
+				ulong key = ((ulong)lo << 32) | (ulong)hi;
+
+				sz prev = edge_head[key] ?? -1;
+				sz idx = uses.len();
+				uses.push({
+					.face_idx = fi,
+					.uv_lo = uv_lo,
+					.uv_hi = uv_hi,
+					.next = prev,
+				});
+				edge_head[key] = idx;
+			}
+		}
+
+		bool[] visited = alloc::new_array(tmem, bool, fc);
+		List {sz} queue;
+		queue.tinit(fc);
+
+		for (sz start = 0; start < fc; start++)
+		{
+			if (visited[start]) continue;
+			visited[start] = true;
+			queue.clear();
+			queue.push(start);
+
+			UvIslandBox box = {
+				.min_u = float::max,
+				.max_u = -float::max,
+				.min_v = float::max,
+				.max_v = -float::max,
+				.mat = m.faces[start].material,
+				.single_material = true,
+				.face_count = 0,
+			};
+
+			sz qh = 0;
+			while (qh < queue.len())
+			{
+				sz cur = queue[qh++];
+				Face f = m.faces[cur];
+				box.face_count++;
+				if (f.material != box.mat) box.single_material = false;
+
+				for (sz k = 0; k < f.count; k++)
+				{
+					Vec2f uv = m.uvs[f.start + k];
+					if (uv.x < box.min_u) box.min_u = uv.x;
+					if (uv.x > box.max_u) box.max_u = uv.x;
+					if (uv.y < box.min_v) box.min_v = uv.y;
+					if (uv.y > box.max_v) box.max_v = uv.y;
+
+					sz s0 = f.start + k;
+					sz s1 = f.start + (k + 1) % f.count;
+					uint v0 = m.face_verts[s0];
+					uint v1 = m.face_verts[s1];
+					if (v0 == v1) continue;
+
+					uint lo = v0 < v1 ? v0 : v1;
+					uint hi = v0 < v1 ? v1 : v0;
+					Vec2f uv_lo = v0 < v1 ? m.uvs[s0] : m.uvs[s1];
+					Vec2f uv_hi = v0 < v1 ? m.uvs[s1] : m.uvs[s0];
+					ulong key = ((ulong)lo << 32) | (ulong)hi;
+
+					if (try head = edge_head[key])
+					{
+						for (sz u_idx = head; u_idx >= 0; u_idx = uses[u_idx].next)
+						{
+							TestEdgeUse u = uses[u_idx];
+							if (visited[u.face_idx]) continue;
+							if (@uv_near(uv_lo, u.uv_lo) && @uv_near(uv_hi, u.uv_hi))
+							{
+								visited[u.face_idx] = true;
+								queue.push(u.face_idx);
+							}
+						}
+					}
+				}
+			}
+
+			islands.push(box);
+		}
+	};
+}
+
+macro void @assert_valid_unwrap(PolyMesh* m, double min_coverage = 0.15)
+{
+	test::eq(m.uvs.len(), m.face_verts.len());
+	test::gt(m.uvs.len(), 0);
+
+	foreach (uv : m.uvs)
+	{
+		test::eq(math::is_finite(uv.x), true);
+		test::eq(math::is_finite(uv.y), true);
+		test::ge(uv.x, 0.0f);
+		test::le(uv.x, 1.0f);
+		test::ge(uv.y, 0.0f);
+		test::le(uv.y, 1.0f);
+	}
+
+	double total_uv_area = 0.0;
+	for (sz fi = 0; fi < m.faces.len(); fi++)
+	{
+		Face f = m.faces[fi];
+		Vec2f uv0 = m.uvs[f.start];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			Vec2f uv1 = m.uvs[f.start + k];
+			Vec2f uv2 = m.uvs[f.start + k + 1];
+			double area = 0.5 * (((double)uv1.x - (double)uv0.x) * ((double)uv2.y - (double)uv0.y)
+				- ((double)uv1.y - (double)uv0.y) * ((double)uv2.x - (double)uv0.x));
+			test::gt(area, 1e-9);
+			total_uv_area += area;
+		}
+	}
+	test::gt(total_uv_area, min_coverage);
+	test::le(total_uv_area, 1.0 + 1e-4);
+
+	List {UvIslandBox} islands;
+	islands.init(mem);
+	defer islands.free();
+	@extract_uv_islands(m, &islands);
+	test::gt(islands.len(), 0);
+
+	foreach (isl : islands)
+	{
+		test::eq(isl.single_material, true);
+	}
+	for (sz i = 0; i < islands.len(); i++)
+	{
+		for (sz j = i + 1; j < islands.len(); j++)
+		{
+			test::eq(@boxes_overlap(islands[i], islands[j]), false);
+		}
+	}
+}
+
+macro void @assert_valid_tangents(TriMesh* tri)
+{
+	test::eq(tri.tangents.len(), tri.positions.len());
+	test::gt(tri.tangents.len(), 0);
+
+	for (sz i = 0; i < tri.tangents.len(); i++)
+	{
+		Vec4f t4 = tri.tangents[i];
+		test::eq(math::is_finite(t4.x), true);
+		test::eq(math::is_finite(t4.y), true);
+		test::eq(math::is_finite(t4.z), true);
+		test::eq(math::is_finite(t4.w), true);
+
+		Vec3f t = { t4.x, t4.y, t4.z };
+		float len = math::sqrt(t.dot(t));
+		test::eq_approx(len, 1.0f, delta: 1e-4f);
+
+		Vec3f n = tri.normals[i];
+		float d = math::abs(t.dot(n));
+		test::lt(d, 1e-4f);
+
+		bool valid_w = math::abs(t4.w - 1.0f) < 1e-6f || math::abs(t4.w + 1.0f) < 1e-6f;
+		test::eq(valid_w, true);
+	}
+}
+
+fn void test_parse_uv_projection()
+{
+	test::eq(mesh::parse_uv_projection("box")!!, UvProjection.BOX);
+	test::eq(mesh::parse_uv_projection("BOX")!!, UvProjection.BOX);
+	test::eq(mesh::parse_uv_projection("Planar")!!, UvProjection.PLANAR);
+	test::eq(mesh::parse_uv_projection("CYLINDRICAL")!!, UvProjection.CYLINDRICAL);
+	test::@error(mesh::parse_uv_projection("spherical"), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::parse_uv_projection(""), mesh::INVALID_UV_ARGS);
+}
+
+fn void test_uv_unwrap_box()
+{
+	PolyMesh box = mesh::prim_box(4.0, 1.0, 0.25)!!;
+	defer box.free();
+
+	mesh::op_uv_unwrap(&box, margin: 0.02)!!;
+	@assert_valid_unwrap(&box, 0.35);
+
+	List {UvIslandBox} islands;
+	islands.init(mem);
+	defer islands.free();
+	@extract_uv_islands(&box, &islands);
+	test::eq(islands.len(), 6);
+
+	// Verify exact margin gutter >= 0.02 between every pair of island bboxes and outer borders.
+	foreach (isl : islands)
+	{
+		test::ge(isl.min_u, 0.02f - 1e-4f);
+		test::le(isl.max_u, 0.98f + 1e-4f);
+		test::ge(isl.min_v, 0.02f - 1e-4f);
+		test::le(isl.max_v, 0.98f + 1e-4f);
+	}
+	for (sz i = 0; i < islands.len(); i++)
+	{
+		for (sz j = i + 1; j < islands.len(); j++)
+		{
+			UvIslandBox a = islands[i];
+			UvIslandBox b = islands[j];
+			float sep_u = math::max(b.min_u - a.max_u, a.min_u - b.max_u);
+			float sep_v = math::max(b.min_v - a.max_v, a.min_v - b.max_v);
+			test::ge(math::max(sep_u, sep_v), 0.02f - 2e-4f);
+		}
+	}
+
+	// Verify uniform texel density across 16:1 face area ratio (4.0 vs 1.0 vs 0.25).
+	double min_density = double::max;
+	double max_density = 0.0;
+	for (sz fi = 0; fi < box.faces.len(); fi++)
+	{
+		Face f = box.faces[fi];
+		double area_3d = box.face_area(fi);
+		double area_uv = 0.0;
+		Vec2f uv0 = box.uvs[f.start];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			Vec2f uv1 = box.uvs[f.start + k];
+			Vec2f uv2 = box.uvs[f.start + k + 1];
+			area_uv += 0.5 * (((double)uv1.x - (double)uv0.x) * ((double)uv2.y - (double)uv0.y)
+				- ((double)uv1.y - (double)uv0.y) * ((double)uv2.x - (double)uv0.x));
+		}
+		double ratio = area_uv / area_3d;
+		if (ratio < min_density) min_density = ratio;
+		if (ratio > max_density) max_density = ratio;
+	}
+	test::eq_approx(max_density / min_density, 1.0, delta: 1e-3);
+}
+
+fn void test_uv_unwrap_beveled_box()
+{
+	PolyMesh box = mesh::prim_box(1.0, 1.0, 1.0)!!;
+	defer box.free();
+
+	PolyMesh beveled = mesh::op_bevel_edges(&box, { .kind = ALL }, 0.08, segs: 2)!!;
+	defer beveled.free();
+
+	mesh::op_uv_unwrap(&beveled)!!;
+	@assert_valid_unwrap(&beveled, 0.25);
+}
+
+fn void test_uv_unwrap_cylinder()
+{
+	PolyMesh cyl = mesh::prim_cyl(0.5, 1.5, segs: 24)!!;
+	defer cyl.free();
+
+	mesh::op_uv_unwrap(&cyl)!!;
+	@assert_valid_unwrap(&cyl, 0.30);
+
+	// LSCM unrolls a cylinder's developable curved sides nearly isometrically:
+	// verify side quads have uniform texel density (planar fallback would squash edges by >3x).
+	double min_side_density = double::max;
+	double max_side_density = 0.0;
+	for (sz fi = 0; fi < cyl.faces.len(); fi++)
+	{
+		if (math::abs(cyl.face_normal(fi).y) > 0.5) continue; // skip end caps
+		Face f = cyl.faces[fi];
+		double area_3d = cyl.face_area(fi);
+		double area_uv = 0.0;
+		Vec2f uv0 = cyl.uvs[f.start];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			Vec2f uv1 = cyl.uvs[f.start + k];
+			Vec2f uv2 = cyl.uvs[f.start + k + 1];
+			area_uv += 0.5 * (((double)uv1.x - (double)uv0.x) * ((double)uv2.y - (double)uv0.y)
+				- ((double)uv1.y - (double)uv0.y) * ((double)uv2.x - (double)uv0.x));
+		}
+		double ratio = area_uv / area_3d;
+		if (ratio < min_side_density) min_side_density = ratio;
+		if (ratio > max_side_density) max_side_density = ratio;
+	}
+	test::lt(max_side_density / min_side_density, 1.10);
+}
+
+fn void test_uv_unwrap_sphere()
+{
+	PolyMesh sphere = mesh::prim_sphere(1.0, segs: 24, rings: 16)!!;
+	defer sphere.free();
+
+	mesh::op_uv_unwrap(&sphere)!!;
+	@assert_valid_unwrap(&sphere, 0.25);
+}
+
+fn void test_uv_unwrap_torus()
+{
+	PolyMesh torus = mesh::prim_torus(1.0, 0.3, major_segs: 32, minor_segs: 16)!!;
+	defer torus.free();
+
+	mesh::op_uv_unwrap(&torus)!!;
+	@assert_valid_unwrap(&torus, 0.20);
+}
+
+fn void test_uv_unwrap_additional_primitives_and_margins()
+{
+	PolyMesh ico = mesh::prim_icosphere(1.0, subdiv: 2)!!;
+	defer ico.free();
+	mesh::op_uv_unwrap(&ico)!!;
+	@assert_valid_unwrap(&ico, 0.25);
+
+	PolyMesh capsule = mesh::prim_capsule(0.4, 1.0, segs: 20, rings: 6)!!;
+	defer capsule.free();
+	mesh::op_uv_unwrap(&capsule)!!;
+	@assert_valid_unwrap(&capsule, 0.25);
+
+	PolyMesh cone = mesh::prim_cone(0.6, 0.0, 1.2, segs: 20)!!;
+	defer cone.free();
+	mesh::op_uv_unwrap(&cone)!!;
+	@assert_valid_unwrap(&cone, 0.25);
+
+	PolyMesh plane = mesh::prim_plane(2.0, 3.0, segs_x: 4, segs_z: 4)!!;
+	defer plane.free();
+	mesh::op_uv_unwrap(&plane, margin: 0.0)!!;
+	@assert_valid_unwrap(&plane, 0.60);
+
+	// Extreme margin (0.2) on a multi-chart mesh must still succeed cleanly without overlap.
+	PolyMesh ico_tight = mesh::prim_icosphere(1.0, subdiv: 1)!!;
+	defer ico_tight.free();
+	mesh::op_uv_unwrap(&ico_tight, angle_deg: 5.0, margin: 0.2)!!;
+	@assert_valid_unwrap(&ico_tight, 0.15);
+}
+
+fn void test_uv_unwrap_multi_material_box()
+{
+	PolyMesh box = mesh::prim_box(1.0, 1.0, 1.0)!!;
+	defer box.free();
+
+	// Assign distinct materials to top, bottom, and sides, then unwrap with high angle threshold
+	// (120 deg > 90 deg cube creases) to prove material boundaries strictly split charts.
+	mesh::op_set_faces_material(&box, { .kind = TOP }, 1);
+	mesh::op_set_faces_material(&box, { .kind = BOTTOM }, 2);
+
+	mesh::op_uv_unwrap(&box, angle_deg: 120.0, margin: 0.02)!!;
+	@assert_valid_unwrap(&box, 0.20);
+
+	List {UvIslandBox} islands;
+	islands.init(mem);
+	defer islands.free();
+	@extract_uv_islands(&box, &islands);
+
+	test::ge(islands.len(), 3);
+	for (sz i = 0; i < islands.len(); i++)
+	{
+		test::eq(islands[i].single_material, true);
+		for (sz j = i + 1; j < islands.len(); j++)
+		{
+			if (islands[i].mat != islands[j].mat)
+			{
+				test::eq(@boxes_overlap(islands[i], islands[j]), false);
+			}
+		}
+	}
+}
+
+fn void test_uv_atlas_pack_shared_meshes()
+{
+	PolyMesh box = mesh::prim_box(1.0, 1.0, 1.0)!!;
+	defer box.free();
+	PolyMesh cyl = mesh::prim_cyl(0.4, 1.2, segs: 20)!!;
+	defer cyl.free();
+
+	PolyMesh*[2] parts = { &box, &cyl };
+	mesh::op_atlas_pack(parts[..], angle_deg: 45.0, margin: 0.015)!!;
+
+	// Each individual mesh must have valid, non-overlapping positive-area UVs in [0, 1]^2.
+	@assert_valid_unwrap(&box, 0.05);
+	@assert_valid_unwrap(&cyl, 0.05);
+
+	List {UvIslandBox} box_islands;
+	box_islands.init(mem);
+	defer box_islands.free();
+	@extract_uv_islands(&box, &box_islands);
+
+	List {UvIslandBox} cyl_islands;
+	cyl_islands.init(mem);
+	defer cyl_islands.free();
+	@extract_uv_islands(&cyl, &cyl_islands);
+
+	test::gt(box_islands.len(), 0);
+	test::gt(cyl_islands.len(), 0);
+
+	// No chart bbox from `box` may overlap any chart bbox from `cyl`.
+	foreach (bi : box_islands)
+	{
+		foreach (ci : cyl_islands)
+		{
+			test::eq(@boxes_overlap(bi, ci), false);
+		}
+	}
+
+	// Combined UV coverage across both meshes should fill the shared atlas tightly.
+	double combined_area = 0.0;
+	foreach (m : parts)
+	{
+		for (sz fi = 0; fi < m.faces.len(); fi++)
+		{
+			Face f = m.faces[fi];
+			Vec2f uv0 = m.uvs[f.start];
+			for (sz k = 1; k + 1 < f.count; k++)
+			{
+				Vec2f uv1 = m.uvs[f.start + k];
+				Vec2f uv2 = m.uvs[f.start + k + 1];
+				combined_area += 0.5 * (((double)uv1.x - (double)uv0.x) * ((double)uv2.y - (double)uv0.y)
+					- ((double)uv1.y - (double)uv0.y) * ((double)uv2.x - (double)uv0.x));
+			}
+		}
+	}
+	test::gt(combined_area, 0.30);
+	test::le(combined_area, 1.0 + 1e-4);
+}
+
+fn void test_uv_project_box_planar_cylindrical()
+{
+	// BOX projection on a unit box scaled by 2.0 produces exact 2x2 face extents.
+	PolyMesh box = mesh::prim_box(1.0, 1.0, 1.0)!!;
+	defer box.free();
+	mesh::op_uv_project(&box, BOX, scale: 2.0)!!;
+	test::eq(box.uvs.len(), box.face_verts.len());
+	for (sz fi = 0; fi < box.faces.len(); fi++)
+	{
+		Face f = box.faces[fi];
+		Vec2f uv0 = box.uvs[f.start];
+		Vec2f uv1 = box.uvs[f.start + 1];
+		Vec2f uv2 = box.uvs[f.start + 2];
+		double area = 0.5 * (((double)uv1.x - (double)uv0.x) * ((double)uv2.y - (double)uv0.y)
+			- ((double)uv1.y - (double)uv0.y) * ((double)uv2.x - (double)uv0.x));
+		test::eq_approx(area, 2.0, delta: 1e-5);
+	}
+
+	// PLANAR projection along Y on a 4x2 XZ plane maps X and -Z directly.
+	PolyMesh plane = mesh::prim_plane(4.0, 2.0, segs_x: 2, segs_z: 2)!!;
+	defer plane.free();
+	mesh::op_uv_project(&plane, PLANAR, scale: 0.5, axis: Y)!!;
+	test::eq(plane.uvs.len(), plane.face_verts.len());
+	double min_u = double::max;
+	double max_u = -double::max;
+	double min_v = double::max;
+	double max_v = -double::max;
+	foreach (uv : plane.uvs)
+	{
+		if ((double)uv.x < min_u) min_u = (double)uv.x;
+		if ((double)uv.x > max_u) max_u = (double)uv.x;
+		if ((double)uv.y < min_v) min_v = (double)uv.y;
+		if ((double)uv.y > max_v) max_v = (double)uv.y;
+	}
+	test::eq_approx(max_u - min_u, 2.0, delta: 1e-5);
+	test::eq_approx(max_v - min_v, 1.0, delta: 1e-5);
+
+	// CYLINDRICAL projection on both even- and odd-segment cylinders + sphere must be seam-free:
+	// no triangle may span `du > 0.5`.
+	PolyMesh cyl_even = mesh::prim_cyl(0.5, 1.0, segs: 24, axis: Y)!!;
+	defer cyl_even.free();
+	PolyMesh cyl_odd = mesh::prim_cyl(0.5, 1.0, segs: 23, axis: Z)!!;
+	defer cyl_odd.free();
+	PolyMesh sphere = mesh::prim_sphere(1.0, segs: 24, rings: 12)!!;
+	defer sphere.free();
+
+	mesh::op_uv_project(&cyl_even, CYLINDRICAL, scale: 1.0, axis: Y)!!;
+	mesh::op_uv_project(&cyl_odd, CYLINDRICAL, scale: 1.0, axis: Z)!!;
+	mesh::op_uv_project(&sphere, CYLINDRICAL, scale: 1.0, axis: Y)!!;
+
+	PolyMesh*[3] cyl_meshes = { &cyl_even, &cyl_odd, &sphere };
+	foreach (cm : cyl_meshes)
+	{
+		test::eq(cm.uvs.len(), cm.face_verts.len());
+		TriMesh tri = cm.triangulate(mem);
+		defer tri.free();
+		for (sz ti = 0; ti + 2 < tri.indices.len(); ti += 3)
+		{
+			Vec2f u0 = tri.uvs[tri.indices[ti]];
+			Vec2f u1 = tri.uvs[tri.indices[ti + 1]];
+			Vec2f u2 = tri.uvs[tri.indices[ti + 2]];
+			float lo_u = math::min(u0.x, math::min(u1.x, u2.x));
+			float hi_u = math::max(u0.x, math::max(u1.x, u2.x));
+			test::le(hi_u - lo_u, 0.5f);
+		}
+	}
+}
+
+fn void test_compute_tangents_unwrapped_and_fallback()
+{
+	// 1. Unwrapped sphere + beveled box: finite unit tangents orthogonal to smooth normals.
+	PolyMesh sphere = mesh::prim_sphere(1.0, segs: 20, rings: 12)!!;
+	defer sphere.free();
+	mesh::op_uv_unwrap(&sphere)!!;
+
+	TriMesh tri_s = sphere.triangulate(mem);
+	defer tri_s.free();
+	mesh::compute_tangents(&tri_s);
+	@assert_valid_tangents(&tri_s);
+
+	// 2. Fallback when `tri.uvs` is empty (no UV unwrap performed).
+	PolyMesh box_no_uv = mesh::prim_box(1.0, 1.0, 1.0)!!;
+	defer box_no_uv.free();
+	TriMesh tri_no_uv = box_no_uv.triangulate(mem);
+	defer tri_no_uv.free();
+	test::eq(tri_no_uv.uvs.len(), 0);
+
+	mesh::compute_tangents(&tri_no_uv);
+	@assert_valid_tangents(&tri_no_uv);
+	foreach (t4 : tri_no_uv.tangents)
+	{
+		test::eq_approx(t4.w, 1.0f, delta: 1e-6f);
+	}
+
+	// 3. Handedness sign check: right-handed UVs give w = +1, mirrored UVs give w = -1.
+	PolyMesh quad = mesh::prim_plane(1.0, 1.0)!!;
+	defer quad.free();
+	mesh::op_uv_project(&quad, PLANAR, scale: 1.0, axis: Y)!!;
+
+	TriMesh tri_pos = quad.triangulate(mem);
+	defer tri_pos.free();
+	mesh::compute_tangents(&tri_pos);
+	@assert_valid_tangents(&tri_pos);
+	foreach (t4 : tri_pos.tangents)
+	{
+		test::eq_approx(t4.x, 1.0f, delta: 1e-4f);
+		test::eq_approx(t4.w, 1.0f, delta: 1e-6f);
+	}
+
+	// Flip U on the quad to invert UV handedness -> w must become -1.0f.
+	foreach (&uv : quad.uvs) uv.x = -uv.x;
+	TriMesh tri_neg = quad.triangulate(mem);
+	defer tri_neg.free();
+	mesh::compute_tangents(&tri_neg);
+	@assert_valid_tangents(&tri_neg);
+	foreach (t4 : tri_neg.tangents)
+	{
+		test::eq_approx(t4.x, -1.0f, delta: 1e-4f);
+		test::eq_approx(t4.w, -1.0f, delta: 1e-6f);
+	}
+
+	// 4. Degenerate (all-zero) UVs must cleanly fall back to orthonormal unit tangents with w = +1.
+	foreach (&uv : tri_neg.uvs) *uv = { 0.0f, 0.0f };
+	mesh::compute_tangents(&tri_neg);
+	@assert_valid_tangents(&tri_neg);
+	foreach (t4 : tri_neg.tangents)
+	{
+		test::eq_approx(t4.w, 1.0f, delta: 1e-6f);
+	}
+
+	// 5. Empty TriMesh is a safe no-op.
+	TriMesh tri_empty;
+	tri_empty.init(mem);
+	defer tri_empty.free();
+	mesh::compute_tangents(&tri_empty);
+	test::eq(tri_empty.tangents.len(), 0);
+}
+
+fn void test_uv_empty_invalid_args_and_no_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	PolyMesh empty;
+	empty.init(&tracker);
+	mesh::op_uv_unwrap(&empty)!!;
+	test::eq(empty.uvs.len(), 0);
+	mesh::op_uv_project(&empty, BOX)!!;
+	test::eq(empty.uvs.len(), 0);
+
+	PolyMesh box = mesh::prim_box(1.0, 1.0, 1.0, &tracker)!!;
+	PolyMesh cyl = mesh::prim_cyl(0.5, 1.0, segs: 16, allocator: &tracker)!!;
+	PolyMesh torus = mesh::prim_torus(1.0, 0.3, major_segs: 24, minor_segs: 12, allocator: &tracker)!!;
+
+	// Invalid argument error paths.
+	test::@error(mesh::op_uv_project(&box, BOX, scale: 0.0), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_project(&box, PLANAR, scale: -1.0), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_project(&box, CYLINDRICAL, scale: double::nan), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_project(&box, BOX, scale: double::inf), mesh::INVALID_UV_ARGS);
+
+	test::@error(mesh::op_uv_unwrap(&box, angle_deg: 0.0), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap(&box, angle_deg: -10.0), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap(&box, angle_deg: 181.0), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap(&box, angle_deg: double::nan), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap(&box, margin: -0.01), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap(&box, margin: 0.25), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_uv_unwrap(&box, margin: double::inf), mesh::INVALID_UV_ARGS);
+
+	PolyMesh*[2] pair = { &box, &cyl };
+	test::@error(mesh::op_atlas_pack(pair[..], angle_deg: 0.0), mesh::INVALID_UV_ARGS);
+	test::@error(mesh::op_atlas_pack(pair[..], margin: 0.3), mesh::INVALID_UV_ARGS);
+
+	PolyMesh*[1] only_empty = { &empty };
+	mesh::op_atlas_pack(only_empty[..])!!;
+	test::eq(empty.uvs.len(), 0);
+
+	// Happy paths across all APIs backed by TrackingAllocator.
+	mesh::op_uv_project(&box, BOX, scale: 1.0)!!;
+	mesh::op_uv_project(&cyl, CYLINDRICAL, scale: 1.0)!!;
+	mesh::op_uv_unwrap(&torus, angle_deg: 45.0, margin: 0.01)!!;
+	PolyMesh*[3] mixed = { &empty, &box, &cyl };
+	mesh::op_atlas_pack(mixed[..], angle_deg: 45.0, margin: 0.01)!!;
+	test::eq(empty.uvs.len(), 0);
+	test::eq(box.uvs.len(), box.face_verts.len());
+	test::eq(cyl.uvs.len(), cyl.face_verts.len());
+
+	TriMesh tri = torus.triangulate(&tracker);
+	mesh::compute_tangents(&tri);
+	@assert_valid_tangents(&tri);
+	tri.free();
+
+	torus.free();
+	cyl.free();
+	box.free();
+	empty.free();
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}

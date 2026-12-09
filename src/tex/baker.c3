@@ -1,0 +1,1147 @@
+<*
+ Multi-threaded UV-space geometry map baker (`BakedMaps`) for procedural PBR synthesis.
+
+ Rasterizes world-space position, smooth normal, tangent, and normalized Y-up bounding-box
+ coordinates in glTF 2.0 UV space (`(0,0)` top-left), then computes cross-part `TriBVH`
+ hemisphere ambient occlusion, sharp convex edge wear, concave crevice cavity, and
+ bias-free multi-pass UV gutter dilation.
+*>
+module kiln::tex;
+
+import std::collections::list;
+import std::math;
+import std::math::vector;
+import std::os;
+import std::thread;
+import collision;
+import kiln::kmath;
+import kiln::mesh;
+
+<* Returned when bake arguments or mesh topology are invalid. *>
+excuse BAKE_INVALID_ARGS;
+
+<* Returned when the target mesh lacks per-vertex UV coordinates. *>
+excuse BAKE_NO_UVS;
+
+<* Minimum supported bake resolution in texels. *>
+const uint MIN_BAKE_RES = 32;
+
+<* Maximum supported bake resolution in texels. *>
+const uint MAX_BAKE_RES = 2048;
+
+<* Default bake resolution when `BakeOptions.res == 0`. *>
+const uint DEFAULT_BAKE_RES = 512;
+
+const uint DEFAULT_AO_SAMPLES @local = 32;
+const float DEFAULT_SHARP_ANGLE_DEG @local = 35.0f;
+const uint DEFAULT_GUTTER_PX @local = 8;
+const float GOLDEN_ANGLE @local = 2.399963229728653f;
+const float BARY_EPS @local = -1e-5f;
+const sz FLAT_EDGE_LIMIT @local = 16;
+const int MAX_EDGE_GRID_DIM @local = 16;
+const sz MAX_CONTACT_TRIS @local = 16;
+
+<* Configuration options for UV-space geometry map baking. *>
+struct BakeOptions
+{
+	uint res;              // 0 -> DEFAULT_BAKE_RES (clamped 32..2048)
+	uint ao_samples;       // 0 -> 32; set `disable_ao = true` to skip ray AO
+	bool disable_ao;       // true skips BVH AO raytracing (sets ao = 1.0)
+	float ao_radius;       // <= 0 -> auto 0.35 * bbox_diag
+	float sharp_angle_deg; // <= 0 -> 35.0 degrees
+	float edge_width;      // <= 0 -> auto 0.035 * bbox_diag
+	uint gutter_px;        // 0 -> 8 passes (set `no_dilation = true` to disable)
+	bool no_dilation;      // true skips multi-pass UV gutter dilation
+	uint threads;          // 0 -> auto (up to 8 workers, 1 for tiny <= 64 res)
+}
+
+struct EdgeSegment @local
+{
+	Vec3f a;
+	Vec3f ab;
+	float inv_ab_sq;
+	Vec3f bb_min;
+	Vec3f bb_max;
+	float strength;
+}
+
+struct EdgeAccel @local
+{
+	Allocator allocator;
+	EdgeSegment[] segs;
+	Vec3f grid_min;
+	Vec3f grid_max;
+	Vec3f inv_cell;
+	int nx;
+	int ny;
+	int nz;
+	uint[] cell_offsets;
+	uint[] cell_indices;
+	bool has_grid;
+}
+
+struct BakeWorkerCtx @local
+{
+	BakedMaps* maps;
+	collision::TriBVH* bvh;
+	EdgeAccel* convex_edges;
+	EdgeAccel* concave_edges;
+	uint y_start;
+	uint y_end;
+	uint ao_samples;
+	float ao_radius;
+	float ao_bias;
+	float edge_width;
+}
+
+fn uint resolve_res(uint res) @local @inline
+{
+	if (res == 0) return DEFAULT_BAKE_RES;
+	return math::clamp(res, MIN_BAKE_RES, MAX_BAKE_RES);
+}
+
+fn uint resolve_ao_samples(BakeOptions opts) @local @inline
+{
+	if (opts.disable_ao) return 0;
+	return opts.ao_samples == 0 ? DEFAULT_AO_SAMPLES : opts.ao_samples;
+}
+
+fn float resolve_sharp_deg(float deg) @local @inline
+{
+	if (deg <= 0.0f) return DEFAULT_SHARP_ANGLE_DEG;
+	return math::clamp(deg, 0.01f, 180.0f);
+}
+
+fn uint resolve_gutter(BakeOptions opts) @local @inline
+{
+	if (opts.no_dilation) return 0;
+	return opts.gutter_px == 0 ? DEFAULT_GUTTER_PX : opts.gutter_px;
+}
+
+fn uint resolve_threads(uint requested, uint res) @local
+{
+	uint count = requested;
+	if (count == 0)
+	{
+		if (res <= 64) return 1;
+		int cpus = 4;
+		$if $defined(os::num_cpu):
+			cpus = os::num_cpu();
+		$endif
+		count = (uint)math::clamp(cpus, 1, 8);
+	}
+	return math::clamp(count, 1u, res);
+}
+
+fn void hash_u64(ulong* h, ulong v) @local @inline
+{
+	*h ^= v;
+	*h *= 0x100000001b3;
+}
+
+fn void hash_f32(ulong* h, float v) @local @inline
+{
+	float norm = v == 0.0f ? 0.0f : v;
+	hash_u64(h, (ulong)bitcast(norm, uint));
+}
+
+fn void hash_f64(ulong* h, double v) @local @inline
+{
+	double norm = v == 0.0 ? 0.0 : v;
+	hash_u64(h, bitcast(norm, ulong));
+}
+
+<*
+ Compute a deterministic 64-bit hash over `m`'s geometry, UVs, pivot, shading settings,
+ and effective bake options (excluding thread count) for bake-cache reuse.
+
+ @param [&in] m : "Mesh to hash"
+ @param opts : "Bake options affecting output maps"
+
+ @return "Deterministic 64-bit bake cache key"
+*>
+fn ulong compute_mesh_bake_hash(mesh::PolyMesh* m, BakeOptions opts = {})
+{
+	ulong h = 0xcbf29ce484222325;
+
+	hash_u64(&h, (ulong)m.verts.len());
+	foreach (v : m.verts)
+	{
+		hash_f64(&h, v.x);
+		hash_f64(&h, v.y);
+		hash_f64(&h, v.z);
+	}
+
+	hash_u64(&h, (ulong)m.faces.len());
+	foreach (f : m.faces)
+	{
+		hash_u64(&h, (ulong)f.start);
+		hash_u64(&h, (ulong)f.count);
+	}
+
+	hash_u64(&h, (ulong)m.face_verts.len());
+	foreach (vi : m.face_verts) hash_u64(&h, (ulong)vi);
+
+	hash_u64(&h, (ulong)m.uvs.len());
+	foreach (uv : m.uvs)
+	{
+		hash_f32(&h, uv.x);
+		hash_f32(&h, uv.y);
+	}
+
+	hash_f64(&h, m.pivot.x);
+	hash_f64(&h, m.pivot.y);
+	hash_f64(&h, m.pivot.z);
+	hash_u64(&h, m.smooth_shading ? 1 : 0);
+	hash_f32(&h, m.smooth_angle_deg);
+
+	hash_u64(&h, (ulong)resolve_res(opts.res));
+	hash_u64(&h, (ulong)resolve_ao_samples(opts));
+	hash_u64(&h, opts.disable_ao ? 1 : 0);
+	hash_f32(&h, opts.ao_radius <= 0.0f ? 0.0f : opts.ao_radius);
+	hash_f32(&h, resolve_sharp_deg(opts.sharp_angle_deg));
+	hash_f32(&h, opts.edge_width <= 0.0f ? 0.0f : opts.edge_width);
+	hash_u64(&h, (ulong)resolve_gutter(opts));
+	hash_u64(&h, opts.no_dilation ? 1 : 0);
+
+	return kmath::splitmix64(h);
+}
+
+fn Vec4f orthonormal_tangent(Vec3f n) @local @inline
+{
+	Vec3f ref_axis = math::abs(n.y) < 0.99f ? (Vec3f){ 0.0f, 1.0f, 0.0f } : (Vec3f){ 1.0f, 0.0f, 0.0f };
+	Vec3f t = kmath::vec3f_safe_norm(ref_axis.cross(n));
+	if (t.dot(t) < 0.5f) t = { 1.0f, 0.0f, 0.0f };
+	return { t.x, t.y, t.z, 1.0f };
+}
+
+fn Vec3f compute_bbox_norm(Vec3f wp, Vec3f bbox_min, Vec3f bbox_size) @local @inline
+{
+	float bx = bbox_size.x > 1e-6f ? math::clamp((wp.x - bbox_min.x) / bbox_size.x, 0.0f, 1.0f) : 0.5f;
+	float by = bbox_size.y > 1e-6f ? math::clamp((wp.y - bbox_min.y) / bbox_size.y, 0.0f, 1.0f) : 0.5f;
+	float bz = bbox_size.z > 1e-6f ? math::clamp((wp.z - bbox_min.z) / bbox_size.z, 0.0f, 1.0f) : 0.5f;
+	return { bx, by, bz };
+}
+
+fn float edge_fn_2d(Vec2f a, Vec2f b, Vec2f p) @local @inline
+{
+	return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+}
+
+fn void write_raster_texel(
+	BakedMaps* maps,
+	sz idx,
+	Vec3f wp,
+	Vec3f n,
+	Vec4f tan,
+	Vec3f bbox_min,
+	Vec3f bbox_size) @local @inline
+{
+	maps.position[idx] = wp;
+	maps.normal[idx] = n;
+	maps.tangent[idx] = tan;
+	maps.bbox_norm[idx] = compute_bbox_norm(wp, bbox_min, bbox_size);
+	maps.valid[idx] = true;
+}
+
+fn Vec4f compute_texel_tangent(
+	Vec3f n,
+	bool has_vertex_tangents,
+	Vec4f t0,
+	Vec4f t1,
+	Vec4f t2,
+	float w0,
+	float w1,
+	float w2,
+	bool has_tri_uv_tb,
+	Vec3f tri_t,
+	Vec3f tri_b) @local @inline
+{
+	if (has_vertex_tangents)
+	{
+		Vec3f ti = {
+			t0.x * w0 + t1.x * w1 + t2.x * w2,
+			t0.y * w0 + t1.y * w1 + t2.y * w2,
+			t0.z * w0 + t1.z * w1 + t2.z * w2,
+		};
+		Vec3f ortho = kmath::vec3f_safe_norm(ti - n * n.dot(ti));
+		if (ortho.dot(ortho) > 0.5f)
+		{
+			float sign = (t0.w * w0 + t1.w * w1 + t2.w * w2) < 0.0f ? -1.0f : 1.0f;
+			return { ortho.x, ortho.y, ortho.z, sign };
+		}
+	}
+
+	if (has_tri_uv_tb)
+	{
+		Vec3f ortho = kmath::vec3f_safe_norm(tri_t - n * n.dot(tri_t));
+		if (ortho.dot(ortho) > 0.5f)
+		{
+			float sign = n.cross(ortho).dot(tri_b) < 0.0f ? -1.0f : 1.0f;
+			return { ortho.x, ortho.y, ortho.z, sign };
+		}
+	}
+
+	return orthonormal_tangent(n);
+}
+
+fn void rasterize_uv_attributes(
+	mesh::TriMesh* target_tri,
+	Vec3f pivot_f,
+	Vec3f bbox_min,
+	Vec3f bbox_size,
+	BakedMaps* maps) @local
+{
+	uint res = maps.width;
+	float f_res = (float)res;
+	bool has_tangents = target_tri.tangents.len() == target_tri.positions.len();
+	sz tri_count = target_tri.indices.len() / 3;
+
+	for (sz ti = 0; ti < tri_count; ti++)
+	{
+		uint i0 = target_tri.indices[ti * 3 + 0];
+		uint i1 = target_tri.indices[ti * 3 + 1];
+		uint i2 = target_tri.indices[ti * 3 + 2];
+
+		Vec2f uv0 = target_tri.uvs[i0];
+		Vec2f uv1 = target_tri.uvs[i1];
+		Vec2f uv2 = target_tri.uvs[i2];
+
+		Vec2f p0 = uv0 * f_res;
+		Vec2f p1 = uv1 * f_res;
+		Vec2f p2 = uv2 * f_res;
+
+		float area = edge_fn_2d(p0, p1, p2);
+		if (math::abs(area) < 1e-8f) continue;
+		float inv_area = 1.0f / area;
+
+		int min_x = math::max(0, (int)math::floor(math::min(p0.x, math::min(p1.x, p2.x))));
+		int max_x = math::min((int)res - 1, (int)math::ceil(math::max(p0.x, math::max(p1.x, p2.x))));
+		int min_y = math::max(0, (int)math::floor(math::min(p0.y, math::min(p1.y, p2.y))));
+		int max_y = math::min((int)res - 1, (int)math::ceil(math::max(p0.y, math::max(p1.y, p2.y))));
+		if (min_x > max_x || min_y > max_y) continue;
+
+		Vec3f v0 = target_tri.positions[i0] + pivot_f;
+		Vec3f v1 = target_tri.positions[i1] + pivot_f;
+		Vec3f v2 = target_tri.positions[i2] + pivot_f;
+
+		Vec3f n0 = target_tri.normals[i0];
+		Vec3f n1 = target_tri.normals[i1];
+		Vec3f n2 = target_tri.normals[i2];
+
+		Vec3f geo_n = kmath::vec3f_safe_norm((v1 - v0).cross(v2 - v0));
+		if (geo_n.dot(geo_n) < 0.5f) geo_n = { 0.0f, 1.0f, 0.0f };
+
+		Vec4f t0 = {};
+		Vec4f t1 = {};
+		Vec4f t2 = {};
+		if (has_tangents)
+		{
+			t0 = target_tri.tangents[i0];
+			t1 = target_tri.tangents[i1];
+			t2 = target_tri.tangents[i2];
+		}
+
+		// Derive a UV-aligned triangle tangent basis when MikkTSpace tangents are absent.
+		Vec3f tri_t = { 0, 0, 0 };
+		Vec3f tri_b = { 0, 0, 0 };
+		bool has_tri_uv_tb = false;
+		if (!has_tangents)
+		{
+			Vec3f dp1 = v1 - v0;
+			Vec3f dp2 = v2 - v0;
+			Vec2f duv1 = uv1 - uv0;
+			Vec2f duv2 = uv2 - uv0;
+			float det = duv1.x * duv2.y - duv2.x * duv1.y;
+			if (math::abs(det) > 1e-10f)
+			{
+				float inv_det = 1.0f / det;
+				tri_t = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
+				tri_b = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
+				has_tri_uv_tb = true;
+			}
+		}
+
+		bool any_hit = false;
+		for (int y = min_y; y <= max_y; y++)
+		{
+			float py = (float)y + 0.5f;
+			sz row_off = (sz)y * (sz)res;
+			for (int x = min_x; x <= max_x; x++)
+			{
+				Vec2f pt = { (float)x + 0.5f, py };
+				float w0 = edge_fn_2d(p1, p2, pt) * inv_area;
+				float w1 = edge_fn_2d(p2, p0, pt) * inv_area;
+				float w2 = 1.0f - w0 - w1;
+				if (w0 < BARY_EPS || w1 < BARY_EPS || w2 < BARY_EPS) continue;
+
+				w0 = math::max(w0, 0.0f);
+				w1 = math::max(w1, 0.0f);
+				w2 = math::max(w2, 0.0f);
+				float w_sum = w0 + w1 + w2;
+				if (w_sum <= 1e-8f) continue;
+				float inv_w = 1.0f / w_sum;
+				w0 *= inv_w;
+				w1 *= inv_w;
+				w2 *= inv_w;
+
+				Vec3f wp = v0 * w0 + v1 * w1 + v2 * w2;
+				Vec3f n = kmath::vec3f_safe_norm(n0 * w0 + n1 * w1 + n2 * w2);
+				if (n.dot(n) < 0.5f) n = geo_n;
+
+				Vec4f tan = compute_texel_tangent(
+					n, has_tangents, t0, t1, t2, w0, w1, w2, has_tri_uv_tb, tri_t, tri_b);
+				write_raster_texel(maps, row_off + (sz)x, wp, n, tan, bbox_min, bbox_size);
+				any_hit = true;
+			}
+		}
+
+		// Keep sub-texel UV slivers from vanishing completely if their centroid is uncovered.
+		if (!any_hit)
+		{
+			int cx = (int)math::floor((p0.x + p1.x + p2.x) * (1.0f / 3.0f));
+			int cy = (int)math::floor((p0.y + p1.y + p2.y) * (1.0f / 3.0f));
+			if (cx >= 0 && cx < (int)res && cy >= 0 && cy < (int)res)
+			{
+				sz c_idx = (sz)cy * (sz)res + (sz)cx;
+				if (!maps.valid[c_idx])
+				{
+					float w = 1.0f / 3.0f;
+					Vec3f wp = (v0 + v1 + v2) * w;
+					Vec3f n = kmath::vec3f_safe_norm((n0 + n1 + n2) * w);
+					if (n.dot(n) < 0.5f) n = geo_n;
+					Vec4f tan = compute_texel_tangent(
+						n, has_tangents, t0, t1, t2, w, w, w, has_tri_uv_tb, tri_t, tri_b);
+					write_raster_texel(maps, c_idx, wp, n, tan, bbox_min, bbox_size);
+				}
+			}
+		}
+	}
+}
+
+fn Vec3d baker_directed_edge(mesh::PolyMesh* m, sz face_idx, uint a, uint b) @local
+{
+	uint[] loop = m.face_indices(face_idx);
+	for (sz i = 0; i < loop.len; i++)
+	{
+		uint u = loop[i];
+		uint v = loop[(i + 1) % loop.len];
+		if (u == a && v == b) return m.verts[b] - m.verts[a];
+		if (u == b && v == a) return m.verts[a] - m.verts[b];
+	}
+	return { 0, 0, 0 };
+}
+
+fn bool baker_is_convex_edge(mesh::PolyMesh* m, mesh::UndirectedEdge e, Vec3d na, Vec3d nb) @local
+{
+	Vec3d dir = baker_directed_edge(m, e.face_a, e.a, e.b);
+	double triple = na.cross(nb).dot(dir);
+	if (math::abs(triple) > 1e-12) return triple > 0.0;
+	Vec3d ca = mesh::face_centroid(m, e.face_a);
+	Vec3d cb = mesh::face_centroid(m, e.face_b);
+	return (cb - ca).dot(na) < 0.0;
+}
+
+fn void EdgeAccel.free(&self)
+{
+	if (self.allocator == null) return;
+	if (self.segs.len > 0) alloc::free(self.allocator, self.segs);
+	if (self.cell_offsets.len > 0) alloc::free(self.allocator, self.cell_offsets);
+	if (self.cell_indices.len > 0) alloc::free(self.allocator, self.cell_indices);
+	*self = {};
+}
+
+fn void EdgeAccel.init_from_list(&self, List {EdgeSegment}* src, float edge_width, Allocator allocator)
+{
+	*self = {};
+	self.allocator = allocator;
+	if (src.len() == 0) return;
+
+	sz n = src.len();
+	self.segs = alloc::new_array(allocator, EdgeSegment, n);
+	Vec3f gmin = (*src)[0].bb_min;
+	Vec3f gmax = (*src)[0].bb_max;
+	for (sz i = 0; i < n; i++)
+	{
+		EdgeSegment s = (*src)[i];
+		self.segs[i] = s;
+		gmin = math::min(gmin, s.bb_min);
+		gmax = math::max(gmax, s.bb_max);
+	}
+	self.grid_min = gmin;
+	self.grid_max = gmax;
+
+	if (n <= FLAT_EDGE_LIMIT) return;
+
+	Vec3f ext = gmax - gmin;
+	float max_ext = math::max(ext.x, math::max(ext.y, ext.z));
+	float cell_size = math::max(edge_width * 2.0f, max_ext / (float)MAX_EDGE_GRID_DIM);
+	if (cell_size < 1e-5f) cell_size = 1e-5f;
+
+	self.nx = math::clamp((int)math::ceil(ext.x / cell_size), 1, MAX_EDGE_GRID_DIM);
+	self.ny = math::clamp((int)math::ceil(ext.y / cell_size), 1, MAX_EDGE_GRID_DIM);
+	self.nz = math::clamp((int)math::ceil(ext.z / cell_size), 1, MAX_EDGE_GRID_DIM);
+	self.inv_cell = {
+		ext.x > 1e-6f ? (float)self.nx / ext.x : 0.0f,
+		ext.y > 1e-6f ? (float)self.ny / ext.y : 0.0f,
+		ext.z > 1e-6f ? (float)self.nz / ext.z : 0.0f,
+	};
+
+	sz cell_count = (sz)self.nx * (sz)self.ny * (sz)self.nz;
+	self.cell_offsets = alloc::new_array(allocator, uint, cell_count + 1);
+
+	@pool()
+	{
+		uint[] counts = alloc::new_array(tmem, uint, cell_count);
+		for (sz i = 0; i < n; i++)
+		{
+			EdgeSegment s = self.segs[i];
+			int x0 = math::clamp((int)math::floor((s.bb_min.x - gmin.x) * self.inv_cell.x), 0, self.nx - 1);
+			int x1 = math::clamp((int)math::floor((s.bb_max.x - gmin.x) * self.inv_cell.x), 0, self.nx - 1);
+			int y0 = math::clamp((int)math::floor((s.bb_min.y - gmin.y) * self.inv_cell.y), 0, self.ny - 1);
+			int y1 = math::clamp((int)math::floor((s.bb_max.y - gmin.y) * self.inv_cell.y), 0, self.ny - 1);
+			int z0 = math::clamp((int)math::floor((s.bb_min.z - gmin.z) * self.inv_cell.z), 0, self.nz - 1);
+			int z1 = math::clamp((int)math::floor((s.bb_max.z - gmin.z) * self.inv_cell.z), 0, self.nz - 1);
+
+			for (int cz = z0; cz <= z1; cz++)
+			{
+				for (int cy = y0; cy <= y1; cy++)
+				{
+					sz base = ((sz)cz * (sz)self.ny + (sz)cy) * (sz)self.nx;
+					for (int cx = x0; cx <= x1; cx++) counts[base + (sz)cx]++;
+				}
+			}
+		}
+
+		uint total = 0;
+		for (sz c = 0; c < cell_count; c++)
+		{
+			self.cell_offsets[c] = total;
+			total += counts[c];
+			counts[c] = 0;
+		}
+		self.cell_offsets[cell_count] = total;
+		self.cell_indices = alloc::new_array(allocator, uint, (sz)total);
+
+		for (sz i = 0; i < n; i++)
+		{
+			EdgeSegment s = self.segs[i];
+			int x0 = math::clamp((int)math::floor((s.bb_min.x - gmin.x) * self.inv_cell.x), 0, self.nx - 1);
+			int x1 = math::clamp((int)math::floor((s.bb_max.x - gmin.x) * self.inv_cell.x), 0, self.nx - 1);
+			int y0 = math::clamp((int)math::floor((s.bb_min.y - gmin.y) * self.inv_cell.y), 0, self.ny - 1);
+			int y1 = math::clamp((int)math::floor((s.bb_max.y - gmin.y) * self.inv_cell.y), 0, self.ny - 1);
+			int z0 = math::clamp((int)math::floor((s.bb_min.z - gmin.z) * self.inv_cell.z), 0, self.nz - 1);
+			int z1 = math::clamp((int)math::floor((s.bb_max.z - gmin.z) * self.inv_cell.z), 0, self.nz - 1);
+
+			for (int cz = z0; cz <= z1; cz++)
+			{
+				for (int cy = y0; cy <= y1; cy++)
+				{
+					sz base = ((sz)cz * (sz)self.ny + (sz)cy) * (sz)self.nx;
+					for (int cx = x0; cx <= x1; cx++)
+					{
+						sz cell = base + (sz)cx;
+						uint dst = self.cell_offsets[cell] + counts[cell];
+						counts[cell]++;
+						self.cell_indices[dst] = (uint)i;
+					}
+				}
+			}
+		}
+	};
+
+	self.has_grid = true;
+}
+
+fn float eval_edge_segment(EdgeSegment seg, Vec3f p, float edge_width, float edge_width_sq) @local @inline
+{
+	if (p.x < seg.bb_min.x || p.x > seg.bb_max.x
+		|| p.y < seg.bb_min.y || p.y > seg.bb_max.y
+		|| p.z < seg.bb_min.z || p.z > seg.bb_max.z)
+	{
+		return 0.0f;
+	}
+	Vec3f ap = p - seg.a;
+	float t = math::clamp(ap.dot(seg.ab) * seg.inv_ab_sq, 0.0f, 1.0f);
+	Vec3f diff = ap - seg.ab * t;
+	float d2 = diff.dot(diff);
+	if (d2 >= edge_width_sq) return 0.0f;
+	float d = math::sqrt(d2);
+	return (1.0f - kmath::smoothstep_f(0.0f, edge_width, d)) * seg.strength;
+}
+
+fn float EdgeAccel.eval_proximity(&self, Vec3f p, float edge_width)
+{
+	if (self.segs.len == 0) return 0.0f;
+	if (p.x < self.grid_min.x || p.x > self.grid_max.x
+		|| p.y < self.grid_min.y || p.y > self.grid_max.y
+		|| p.z < self.grid_min.z || p.z > self.grid_max.z)
+	{
+		return 0.0f;
+	}
+
+	float edge_width_sq = edge_width * edge_width;
+	float best = 0.0f;
+
+	if (!self.has_grid)
+	{
+		foreach (seg : self.segs)
+		{
+			float w = eval_edge_segment(seg, p, edge_width, edge_width_sq);
+			if (w > best) best = w;
+		}
+		return best;
+	}
+
+	int cx = math::clamp((int)math::floor((p.x - self.grid_min.x) * self.inv_cell.x), 0, self.nx - 1);
+	int cy = math::clamp((int)math::floor((p.y - self.grid_min.y) * self.inv_cell.y), 0, self.ny - 1);
+	int cz = math::clamp((int)math::floor((p.z - self.grid_min.z) * self.inv_cell.z), 0, self.nz - 1);
+	sz cell = ((sz)cz * (sz)self.ny + (sz)cy) * (sz)self.nx + (sz)cx;
+	uint start = self.cell_offsets[cell];
+	uint end = self.cell_offsets[cell + 1];
+
+	for (uint k = start; k < end; k++)
+	{
+		float w = eval_edge_segment(self.segs[self.cell_indices[k]], p, edge_width, edge_width_sq);
+		if (w > best) best = w;
+	}
+	return best;
+}
+
+fn void extract_sharp_edge_accels(
+	mesh::PolyMesh* m,
+	float sharp_deg,
+	float edge_width,
+	EdgeAccel* convex_out,
+	EdgeAccel* concave_out,
+	Allocator allocator) @local
+{
+	*convex_out = {};
+	*concave_out = {};
+	sz face_count = m.faces.len();
+	if (face_count == 0 || m.verts.len() == 0) return;
+
+	@pool()
+	{
+		Vec3d[] fnormals = alloc::new_array(tmem, Vec3d, face_count);
+		for (sz fi = 0; fi < face_count; fi++) fnormals[fi] = m.face_normal(fi);
+
+		List {mesh::UndirectedEdge} edges = mesh::extract_edges(m, tmem);
+
+		List {EdgeSegment} convex;
+		convex.tinit(32);
+		List {EdgeSegment} concave;
+		concave.tinit(32);
+
+		Vec3f pad = { edge_width, edge_width, edge_width };
+		double thresh_d = (double)sharp_deg;
+
+		foreach (e : edges)
+		{
+			if (e.is_boundary || e.face_b < 0) continue;
+			if (e.dihedral_deg < thresh_d - 1e-6) continue;
+
+			Vec3f a = kmath::vec3d_to_f(m.verts[e.a]);
+			Vec3f b = kmath::vec3d_to_f(m.verts[e.b]);
+			Vec3f ab = b - a;
+			float ab_sq = ab.dot(ab);
+			if (ab_sq <= 1e-12f) continue;
+
+			float strength = 1.0f;
+			if (sharp_deg < 89.0f)
+			{
+				strength = math::clamp(((float)e.dihedral_deg - sharp_deg) / (90.0f - sharp_deg), 0.25f, 1.0f);
+			}
+
+			EdgeSegment seg = {
+				.a = a,
+				.ab = ab,
+				.inv_ab_sq = 1.0f / ab_sq,
+				.bb_min = math::min(a, b) - pad,
+				.bb_max = math::max(a, b) + pad,
+				.strength = strength,
+			};
+
+			if (baker_is_convex_edge(m, e, fnormals[e.face_a], fnormals[e.face_b]))
+			{
+				convex.push(seg);
+			}
+			else
+			{
+				concave.push(seg);
+			}
+		}
+
+		convex_out.init_from_list(&convex, edge_width, allocator);
+		concave_out.init_from_list(&concave, edge_width, allocator);
+	};
+}
+
+fn void collect_occluder_mesh(
+	mesh::TriMesh* target_tri,
+	Vec3f pivot_f,
+	mesh::Scene* occluder_scene,
+	List {Vec3f}* verts,
+	List {collision::Triangle}* tris) @local
+{
+	if (occluder_scene != null)
+	{
+		foreach (&part : occluder_scene.parts)
+		{
+			if (part.hidden) continue;
+			mesh::PolyMesh* pm = &part.mesh;
+			if (pm.verts.len() == 0 || pm.faces.len() == 0) continue;
+
+			uint base_v = (uint)verts.len();
+			foreach (v : pm.verts) verts.push(kmath::vec3d_to_f(v));
+
+			foreach (f : pm.faces)
+			{
+				if (f.count < 3) continue;
+				uint v0 = base_v + pm.face_verts[f.start];
+				for (sz k = 1; k + 1 < f.count; k++)
+				{
+					uint v1 = base_v + pm.face_verts[f.start + k];
+					uint v2 = base_v + pm.face_verts[f.start + k + 1];
+					tris.push({ v0, v1, v2 });
+				}
+			}
+		}
+		return;
+	}
+
+	verts.reserve(target_tri.positions.len());
+	foreach (p : target_tri.positions) verts.push(p + pivot_f);
+
+	sz tri_count = target_tri.indices.len() / 3;
+	tris.reserve(tri_count);
+	for (sz ti = 0; ti < tri_count; ti++)
+	{
+		tris.push({
+			target_tri.indices[ti * 3 + 0],
+			target_tri.indices[ti * 3 + 1],
+			target_tri.indices[ti * 3 + 2],
+		});
+	}
+}
+
+fn float texel_rot_angle(uint x, uint y) @local @inline
+{
+	ulong key = (((ulong)x << 32) | (ulong)y) ^ 0x517cc1b727220a95;
+	ulong h = kmath::splitmix64(key);
+	float u = (float)(h >> 40) * (1.0f / 16777216.0f);
+	return u * (2.0f * (float)math::PI);
+}
+
+fn void try_collect_contact_tri(
+	collision::TriangleVerts tri,
+	Vec3f pos,
+	Vec3f n,
+	float contact_rad_sq,
+	float back_tol,
+	collision::TriangleVerts[] out_tris,
+	sz* count) @local @inline
+{
+	if (*count >= out_tris.len) return;
+	Vec3f tn = kmath::vec3f_safe_norm((tri[1] - tri[0]).cross(tri[2] - tri[0]));
+	if (tn.dot(n) >= -0.3f) return;
+
+	Vec3f closest = tri.closest_point(pos);
+	Vec3f diff = closest - pos;
+	if (diff.dot(diff) > contact_rad_sq) return;
+	// Reject opposing back-walls strictly behind a thin shell.
+	if (diff.dot(n) < -back_tol) return;
+
+	out_tris[*count] = tri;
+	(*count)++;
+}
+
+fn float compute_texel_ao(
+	collision::TriBVH* bvh,
+	Vec3f pos,
+	Vec3f n,
+	uint x,
+	uint y,
+	uint samples,
+	float ao_radius,
+	float bias) @local
+{
+	Vec3f up = math::abs(n.y) < 0.99f ? (Vec3f){ 0.0f, 1.0f, 0.0f } : (Vec3f){ 1.0f, 0.0f, 0.0f };
+	Vec3f b1 = kmath::vec3f_safe_norm(up.cross(n));
+	if (b1.dot(b1) < 0.5f) b1 = { 1.0f, 0.0f, 0.0f };
+	Vec3f b2 = n.cross(b1);
+
+	// Detect opposing surfaces resting flush against `pos` (within the ray bias slab)
+	// so thin ground planes and contacting parts cast true contact shadows.
+	float contact_rad = bias * 1.5f;
+	float contact_rad_sq = contact_rad * contact_rad;
+	float back_tol = math::max(1e-5f, bias * 0.02f);
+	collision::Aabb3 probe_box = {
+		.min = pos - (Vec3f){ contact_rad, contact_rad, contact_rad },
+		.max = pos + (Vec3f){ contact_rad, contact_rad, contact_rad },
+	};
+	collision::TriangleVerts[MAX_CONTACT_TRIS] contact_tris;
+	sz contact_count = 0;
+
+	bvh.@foreach_triangle(probe_box; collision::TriangleVerts tri)
+	{
+		try_collect_contact_tri(tri, pos, n, contact_rad_sq, back_tol, contact_tris[..], &contact_count);
+	};
+
+	float rot = texel_rot_angle(x, y);
+	Vec3f ray_origin = pos + n * bias;
+	float min_hit = bias * 0.5f;
+	float d_back = math::max(1e-4f, bias * 0.25f);
+	float occ = 0.0f;
+
+	for (uint k = 0; k < samples; k++)
+	{
+		float u = ((float)k + 0.5f) / (float)samples;
+		float r = math::sqrt(u);
+		float phi = (float)k * GOLDEN_ANGLE + rot;
+		float lx = r * math::cos(phi);
+		float ly = r * math::sin(phi);
+		float lz = math::sqrt(math::max(0.0f, 1.0f - u));
+		Vec3f dir = kmath::vec3f_safe_norm(b1 * lx + b2 * ly + n * lz);
+
+		float best_dist = ao_radius;
+		bool hit_any = false;
+
+		if (contact_count > 0)
+		{
+			collision::Ray c_ray = { .origin = pos - dir * d_back, .direction = dir };
+			for (sz ci = 0; ci < contact_count; ci++)
+			{
+				float ct;
+				if (contact_tris[ci].ray_t(c_ray, &ct) && ct >= d_back * 0.25f)
+				{
+					float d = math::max(0.0f, ct - d_back);
+					if (d < best_dist)
+					{
+						best_dist = d;
+						hit_any = true;
+					}
+				}
+			}
+		}
+
+		if (!hit_any || best_dist > bias)
+		{
+			collision::Ray ray = { .origin = ray_origin, .direction = dir };
+			collision::HitInfo hit = bvh.ray_intersects(ray);
+			if (hit.collided && hit.depth > min_hit && hit.depth < best_dist)
+			{
+				best_dist = hit.depth;
+				hit_any = true;
+			}
+		}
+
+		if (hit_any && best_dist < ao_radius)
+		{
+			float atten = 1.0f - best_dist / ao_radius;
+			occ += atten * math::sqrt(atten);
+		}
+	}
+
+	return math::clamp(1.0f - occ / (float)samples, 0.0f, 1.0f);
+}
+
+fn void bake_scanline_band(BakeWorkerCtx* ctx) @local
+{
+	BakedMaps* maps = ctx.maps;
+	uint res = maps.width;
+
+	for (uint y = ctx.y_start; y < ctx.y_end; y++)
+	{
+		sz row = (sz)y * (sz)res;
+		for (uint x = 0; x < res; x++)
+		{
+			sz idx = row + (sz)x;
+			if (!maps.valid[idx]) continue;
+
+			Vec3f pos = maps.position[idx];
+			Vec3f n = maps.normal[idx];
+
+			float ao = 1.0f;
+			if (ctx.bvh != null && ctx.ao_samples > 0)
+			{
+				ao = compute_texel_ao(ctx.bvh, pos, n, x, y, ctx.ao_samples, ctx.ao_radius, ctx.ao_bias);
+			}
+			maps.ao[idx] = ao;
+
+			maps.edge_wear[idx] = ctx.convex_edges.eval_proximity(pos, ctx.edge_width);
+
+			float concave = ctx.concave_edges.eval_proximity(pos, ctx.edge_width);
+			float ao_crevice = math::clamp((1.0f - ao) * 1.15f - 0.15f, 0.0f, 1.0f);
+			maps.cavity[idx] = math::clamp(concave + ao_crevice - concave * ao_crevice, 0.0f, 1.0f);
+		}
+	}
+}
+
+fn int bake_worker_entry(void* arg) @local
+{
+	@pool_init(mem, 64 * 1024)
+	{
+		BakeWorkerCtx* ctx = (BakeWorkerCtx*)arg;
+		bake_scanline_band(ctx);
+	};
+	return 0;
+}
+
+fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @local
+{
+	if (passes == 0) return;
+
+	uint w = maps.width;
+	uint h = maps.height;
+	sz count = (sz)w * (sz)h;
+	bool[] cur_valid = alloc::new_array(allocator, bool, count);
+	defer alloc::free(allocator, cur_valid);
+
+	for (uint pass = 0; pass < passes; pass++)
+	{
+		mem::copy(cur_valid.ptr, maps.valid.ptr, count);
+		bool any_filled = false;
+
+		for (uint y = 0; y < h; y++)
+		{
+			int y0 = y > 0 ? (int)y - 1 : 0;
+			int y1 = y + 1 < h ? (int)y + 1 : (int)h - 1;
+			sz row = (sz)y * (sz)w;
+
+			for (uint x = 0; x < w; x++)
+			{
+				sz idx = row + (sz)x;
+				if (cur_valid[idx]) continue;
+
+				int x0 = x > 0 ? (int)x - 1 : 0;
+				int x1 = x + 1 < w ? (int)x + 1 : (int)w - 1;
+
+				Vec3f pos_sum = { 0, 0, 0 };
+				Vec3f norm_sum = { 0, 0, 0 };
+				Vec3f tan_sum = { 0, 0, 0 };
+				float tan_w_sum = 0.0f;
+				Vec3f bbox_sum = { 0, 0, 0 };
+				float ao_sum = 0.0f;
+				float wear_sum = 0.0f;
+				float cav_sum = 0.0f;
+				Vec3f fallback_n = { 0, 1, 0 };
+				int n_count = 0;
+
+				for (int ny = y0; ny <= y1; ny++)
+				{
+					sz nrow = (sz)ny * (sz)w;
+					for (int nx = x0; nx <= x1; nx++)
+					{
+						sz n_idx = nrow + (sz)nx;
+						if (!cur_valid[n_idx]) continue;
+						if (n_count == 0) fallback_n = maps.normal[n_idx];
+
+						pos_sum += maps.position[n_idx];
+						norm_sum += maps.normal[n_idx];
+						Vec4f nt = maps.tangent[n_idx];
+						tan_sum += (Vec3f){ nt.x, nt.y, nt.z };
+						tan_w_sum += nt.w;
+						bbox_sum += maps.bbox_norm[n_idx];
+						ao_sum += maps.ao[n_idx];
+						wear_sum += maps.edge_wear[n_idx];
+						cav_sum += maps.cavity[n_idx];
+						n_count++;
+					}
+				}
+
+				if (n_count == 0) continue;
+
+				float inv = 1.0f / (float)n_count;
+				maps.position[idx] = pos_sum * inv;
+
+				Vec3f n = kmath::vec3f_safe_norm(norm_sum);
+				if (n.dot(n) < 0.5f) n = fallback_n;
+				maps.normal[idx] = n;
+
+				Vec3f t_ortho = kmath::vec3f_safe_norm(tan_sum - n * n.dot(tan_sum));
+				if (t_ortho.dot(t_ortho) > 0.5f)
+				{
+					maps.tangent[idx] = { t_ortho.x, t_ortho.y, t_ortho.z, tan_w_sum < 0.0f ? -1.0f : 1.0f };
+				}
+				else
+				{
+					maps.tangent[idx] = orthonormal_tangent(n);
+				}
+
+				maps.bbox_norm[idx] = bbox_sum * inv;
+				maps.ao[idx] = ao_sum * inv;
+				maps.edge_wear[idx] = wear_sum * inv;
+				maps.cavity[idx] = cav_sum * inv;
+				maps.valid[idx] = true;
+				any_filled = true;
+			}
+		}
+
+		if (!any_filled) break;
+	}
+}
+
+<*
+ Bake UV-space 3D geometry maps (world position, smooth unit normal, tangent, normalized
+ Y-up bounding-box coordinates, cross-part `TriBVH` ambient occlusion, sharp convex edge
+ wear, and concave cavity) for `target_mesh`.
+
+ @param [&in] target_mesh : "Source polygonal mesh (provides sharp feature edges and world pivot)"
+ @param [&in] target_tri : "Triangulated target mesh carrying per-vertex UVs"
+ @param [in] occluder_scene : "Optional scene for cross-part contact AO; defaults to `target_tri` when null"
+ @param opts : "Resolution, AO, sharp edge, dilation, and threading options"
+ @param [&inout] allocator : "Owner allocator for the returned `BakedMaps`"
+
+ @return "Owned `BakedMaps`; caller must call `free()`"
+ @return? BAKE_INVALID_ARGS, BAKE_NO_UVS
+*>
+fn BakedMaps? bake_geometry_maps(
+	mesh::PolyMesh* target_mesh,
+	mesh::TriMesh* target_tri,
+	mesh::Scene* occluder_scene = null,
+	BakeOptions opts = {},
+	Allocator allocator = mem)
+{
+	if (!math::is_finite(opts.ao_radius)
+		|| !math::is_finite(opts.sharp_angle_deg)
+		|| !math::is_finite(opts.edge_width))
+	{
+		return BAKE_INVALID_ARGS~;
+	}
+
+	sz pos_count = target_tri.positions.len();
+	sz idx_count = target_tri.indices.len();
+	if (pos_count == 0 || idx_count < 3 || (idx_count % 3) != 0) return BAKE_INVALID_ARGS~;
+	if (target_tri.normals.len() != pos_count) return BAKE_INVALID_ARGS~;
+	if (target_tri.tangents.len() != 0 && target_tri.tangents.len() != pos_count) return BAKE_INVALID_ARGS~;
+	if (target_tri.uvs.len() != pos_count) return BAKE_NO_UVS~;
+
+	foreach (vi : target_tri.indices)
+	{
+		if ((sz)vi >= pos_count) return BAKE_INVALID_ARGS~;
+	}
+
+	Vec3f pivot_f = kmath::vec3d_to_f(target_mesh.pivot);
+	Vec3f bbox_min = target_tri.positions[0] + pivot_f;
+	Vec3f bbox_max = bbox_min;
+	foreach (p : target_tri.positions)
+	{
+		Vec3f wp = p + pivot_f;
+		bbox_min = math::min(bbox_min, wp);
+		bbox_max = math::max(bbox_max, wp);
+	}
+	Vec3f bbox_size = bbox_max - bbox_min;
+	float bbox_diag = math::sqrt(bbox_size.dot(bbox_size));
+
+	uint res = resolve_res(opts.res);
+	uint ao_samples = resolve_ao_samples(opts);
+	float ao_radius = opts.ao_radius > 0.0f ? opts.ao_radius : math::max(0.35f * bbox_diag, 1e-3f);
+	float ao_bias = math::max(1e-4f, 0.0015f * bbox_diag);
+	float sharp_deg = resolve_sharp_deg(opts.sharp_angle_deg);
+	float edge_width = opts.edge_width > 0.0f ? opts.edge_width : math::max(0.035f * bbox_diag, 1e-4f);
+	uint gutter_px = resolve_gutter(opts);
+	uint num_threads = resolve_threads(opts.threads, res);
+
+	BakedMaps maps;
+	maps.init(res, res, allocator);
+	defer (catch err) maps.free();
+	maps.bbox_size = bbox_size;
+	maps.mesh_hash = compute_mesh_bake_hash(target_mesh, opts);
+
+	rasterize_uv_attributes(target_tri, pivot_f, bbox_min, bbox_size, &maps);
+
+	EdgeAccel convex_edges;
+	EdgeAccel concave_edges;
+	extract_sharp_edge_accels(target_mesh, sharp_deg, edge_width, &convex_edges, &concave_edges, allocator);
+	defer convex_edges.free();
+	defer concave_edges.free();
+
+	List {Vec3f} bvh_verts;
+	bvh_verts.init(allocator);
+	defer bvh_verts.free();
+
+	List {collision::Triangle} bvh_tris;
+	bvh_tris.init(allocator);
+	defer bvh_tris.free();
+
+	collision::TriBVH* bvh = null;
+	if (ao_samples > 0)
+	{
+		collect_occluder_mesh(target_tri, pivot_f, occluder_scene, &bvh_verts, &bvh_tris);
+		if (bvh_tris.len() > 0)
+		{
+			bvh = collision::create_tri_bvh(bvh_verts.entries, bvh_tris.entries, bvh_tris.len(), allocator);
+		}
+	}
+	defer if (bvh != null) bvh.free();
+
+	if (num_threads <= 1)
+	{
+		BakeWorkerCtx ctx = {
+			.maps = &maps,
+			.bvh = bvh,
+			.convex_edges = &convex_edges,
+			.concave_edges = &concave_edges,
+			.y_start = 0,
+			.y_end = res,
+			.ao_samples = ao_samples,
+			.ao_radius = ao_radius,
+			.ao_bias = ao_bias,
+			.edge_width = edge_width,
+		};
+		bake_scanline_band(&ctx);
+	}
+	else
+	{
+		@pool()
+		{
+			uint worker_count = num_threads - 1;
+			Thread[] workers = alloc::new_array(tmem, Thread, (sz)worker_count);
+			bool[] launched = alloc::new_array(tmem, bool, (sz)worker_count);
+			BakeWorkerCtx[] ctxs = alloc::new_array(tmem, BakeWorkerCtx, (sz)num_threads);
+
+			for (uint ti = 0; ti < num_threads; ti++)
+			{
+				uint y0 = (uint)(((ulong)ti * (ulong)res) / (ulong)num_threads);
+				uint y1 = (uint)(((ulong)(ti + 1) * (ulong)res) / (ulong)num_threads);
+				ctxs[ti] = {
+					.maps = &maps,
+					.bvh = bvh,
+					.convex_edges = &convex_edges,
+					.concave_edges = &concave_edges,
+					.y_start = y0,
+					.y_end = y1,
+					.ao_samples = ao_samples,
+					.ao_radius = ao_radius,
+					.ao_bias = ao_bias,
+					.edge_width = edge_width,
+				};
+			}
+
+			for (uint wi = 0; wi < worker_count; wi++)
+			{
+				if (catch err = workers[wi].create(&bake_worker_entry, &ctxs[wi]))
+				{
+					// Fall back to inline execution if thread creation is constrained.
+					bake_scanline_band(&ctxs[wi]);
+				}
+				else
+				{
+					launched[wi] = true;
+				}
+			}
+
+			// Run the final scanline band on the caller thread while workers execute.
+			bake_scanline_band(&ctxs[worker_count]);
+
+			for (uint wi = 0; wi < worker_count; wi++)
+			{
+				if (launched[wi]) (void)workers[wi].join();
+			}
+		};
+	}
+
+	dilate_uv_gutters(&maps, gutter_px, allocator);
+	return maps;
+}
