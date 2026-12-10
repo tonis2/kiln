@@ -261,3 +261,13 @@ Read only the guide you need:
 - [Materials, Presets & PBR Baking](docs/materials-and-pbr.md) — unified PBR model, all 13 smart presets, Tex-Graph nodes (`cell_uv`, 2D SDFs, `tiler`/`splatter`, spatial filters/HBAO), seamless `tileable` + `KHR_texture_transform`, KTX2 (`KHR_texture_basisu`) compression, and preview channels.
 - [MCP Server, Lint & Engine Integration](docs/mcp-and-engine.md) — 4-tool MCP API, `--root` sandbox, progressive `spec`, `collision.c3l` assembly lint, and per-part `collider(...)` export.
 - [Standard Library Catalog (`std/`)](docs/std-library.md) — full signatures, defaults, and examples for all 37 macros across `hardware`, `arch`, `organic`, `masks`, and `materials`.
+
+## License
+
+Copyright (c) 2026 Tonis.
+
+`kiln` is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE) for the full text.
+
+- You are free to use `kiln` (including commercially) to create 3D models and textures; the `.glb` meshes, textures, and renders you export belong to you, not the AGPL.
+- If you distribute modified versions of `kiln`, or run a modified version as a network/cloud service (including over HTTP/MCP), you must make the corresponding source code available under AGPL-3.0.
+- Submodules in `lib/` (`gltf.c3l`, `image.c3l`, `collision.c3l`, `mcp.c3l`, `ktx.c3l`) remain under their own MIT / Apache-2.0 licenses.
