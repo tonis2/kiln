@@ -2,7 +2,7 @@
 
 Pure-CPU, headless 3D game-asset modeler, procedural PBR texture baker, and MCP server written in [C3 0.8.6](https://c3-lang.org/).
 
-`kiln` compiles concise `.kiln` scripts into watertight, game-ready binary glTF 2.0 (`.glb`) assets in native right-handed **Y-up** (`1.0 = 1m`) with optional `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` colliders ready for `three.c3`, `rigsmith`, and Blender — with zero GPU and zero Python/Blender runtime dependencies.
+`kiln` compiles concise `.kiln` scripts into watertight, game-ready binary glTF 2.0 (`.glb`) assets in native right-handed **Y-up** (`1.0 = 1m`) with optional `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` colliders — with zero GPU and zero Python/Blender runtime dependencies.
 
 ## Showcase Gallery
 
