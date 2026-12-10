@@ -89,10 +89,10 @@ _corner_guards = box(_g, H, _g)
   | mirror(z)
 
 # Rivets along every front/back strap: 6 smooth-shaded sides (36 tris) read as round at prop scale
-rivet_pos = [(band_x[i % 2], 0.05 + floor(i / 2) * 0.12) for i in range(8)]
 _rivets = [
-  rivet(r=0.011, h=0.007, segs=6, rings=2) | rot(90, 0, 0) | move(p.x, p.y, R + T) | mirror(z)
-  for p in rivet_pos
+  rivet(r=0.011, h=0.007, segs=6, rings=2) | rot(90, 0, 0) | move(x, 0.05 + row * 0.12, R + T) | mirror(z)
+  for x in band_x
+  for row in range(4)
 ] | merge()
 
 _guard_rivets = [

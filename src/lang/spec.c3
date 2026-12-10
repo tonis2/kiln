@@ -369,7 +369,7 @@ const String SPEC_EXPRESSIONS =
   Strings: "text", 'text' (escapes: \", \', \\, \n, \t, \r)
   Tuples:  (a, b), (a, b, c), (a,) for 1-tuple, () for empty; (a) is grouping
   Lists:   [a, b, c], []
-  Comps:   [expr for x in iter] or [expr for x in iter if cond]
+  Comps:   [expr for x in a if c1 for y in b if c2] (chain for/if)
 
 ## Precedence (lowest to highest)
   1. Ternary:        cond ? then_expr : else_expr   (right-assoc)

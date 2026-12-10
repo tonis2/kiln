@@ -163,10 +163,12 @@ struct Expr
 		<* Payload when `kind == LIST_COMP`. *>
 		struct list_comp
 		{
-			ExprId body;
 			String var_name;
+			ExprId body;
 			ExprId iter;
 			ExprId filter;
+			<* Next chained `for` clause (`LIST_COMP`), or `NO_EXPR` on the innermost clause. *>
+			ExprId next;
 		}
 		<* Payload when `kind == INDEX`. *>
 		struct index_op

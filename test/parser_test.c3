@@ -989,3 +989,67 @@ fn void test_block_errors_and_no_leaks()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), 0);
 }
+
+fn void test_nested_list_comprehensions()
+{
+	String src =
+`grid = [
+  (x, y)
+  for x in xs if x > 0
+  for y in ys if y != x if y < 10
+]
+cube = [a + b + c for a in xs for b in ys for c in zs]
+`;
+	Program prog = lang::parse_program(src, mem)!!;
+	defer prog.free();
+	test::eq(prog.top_stmts.len(), 2);
+
+	Expr* grid = prog.expr(prog.stmt(prog.top_stmts[0]).assign.value);
+	test::eq(grid.kind, ExprKind.LIST_COMP);
+	test::eq(grid.list_comp.var_name, "x");
+	test::eq(prog.expr(grid.list_comp.body).kind, ExprKind.TUPLE);
+	test::eq(prog.expr(grid.list_comp.iter).name, "xs");
+	test::eq(prog.expr(grid.list_comp.filter).binary.op, BinaryOp.GT);
+	test::ne(grid.list_comp.next, lang::NO_EXPR);
+
+	Expr* grid_inner = prog.expr(grid.list_comp.next);
+	test::eq(grid_inner.kind, ExprKind.LIST_COMP);
+	test::eq(grid_inner.list_comp.var_name, "y");
+	test::eq(grid_inner.list_comp.body, lang::NO_EXPR);
+	test::eq(prog.expr(grid_inner.list_comp.iter).name, "ys");
+	test::eq(prog.expr(grid_inner.list_comp.filter).binary.op, BinaryOp.AND);
+	test::eq(grid_inner.list_comp.next, lang::NO_EXPR);
+
+	Expr* c0 = prog.expr(prog.stmt(prog.top_stmts[1]).assign.value);
+	test::eq(c0.list_comp.var_name, "a");
+	test::eq(c0.list_comp.filter, lang::NO_EXPR);
+	Expr* c1 = prog.expr(c0.list_comp.next);
+	test::eq(c1.list_comp.var_name, "b");
+	Expr* c2 = prog.expr(c1.list_comp.next);
+	test::eq(c2.list_comp.var_name, "c");
+	test::eq(c2.list_comp.next, lang::NO_EXPR);
+
+	// Error cases and clause-depth guard leak zero bytes
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	test::@error(lang::parse_program("a = [x for x in xs for y ys]", &tracker, &err), lang::PARSE_ERROR);
+	test::@error(lang::parse_program("a = [x for x in xs for y in ys 123]", &tracker, &err), lang::PARSE_ERROR);
+
+	DString deep;
+	deep.init(mem);
+	defer deep.free();
+	deep.append("a = [x");
+	for (int i = 0; i < 70; i++) deep.append(" for x in xs");
+	deep.append_char(']');
+	test::@error(lang::parse_program(deep.str_view(), &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().contains("clause depth"), true);
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}

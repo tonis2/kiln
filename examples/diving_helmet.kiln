@@ -307,10 +307,9 @@ def porthole_bezel_z(r_out, r_in, depth) =
 
 def grid_grille_2x2(r_in, bow, bar_r=0.0030) =
     merge([
-        grille_bar_z(r_in * 0.96, bow, bar_r,  r_in * 0.34),
-        grille_bar_z(r_in * 0.96, bow, bar_r, -r_in * 0.34),
-        grille_bar_z(r_in * 0.96, bow, bar_r,  r_in * 0.34) | rot(0, 0, 90),
-        grille_bar_z(r_in * 0.96, bow, bar_r, -r_in * 0.34) | rot(0, 0, 90),
+        grille_bar_z(r_in * 0.96, bow, bar_r, s * r_in * 0.34) | rot(0, 0, deg)
+        for deg in [0, 90]
+        for s in [1, -1]
     ])
 
 def bezel_screws_z(r_ring, z_pos, r_sc=0.0040) =
@@ -491,10 +490,9 @@ _top_bail = sweep(circle_2d(0.0092, 12), _bail_curve) | smooth(45) | mat(aged_br
 _front_bezel = porthole_bezel_z(0.090, 0.060, 0.050)
 _front_screws = bezel_screws_z(0.080, 0.019, 0.0044)
 _front_grille = merge([
-    grille_bar_z(0.060, 0.023, 0.0039,  0.022) | rot(0, 0,  45),
-    grille_bar_z(0.060, 0.023, 0.0039, -0.022) | rot(0, 0,  45),
-    grille_bar_z(0.060, 0.023, 0.0039,  0.022) | rot(0, 0, -45),
-    grille_bar_z(0.060, 0.023, 0.0039, -0.022) | rot(0, 0, -45),
+    grille_bar_z(0.060, 0.023, 0.0039, off) | rot(0, 0, deg)
+    for deg in [45, -45]
+    for off in [0.022, -0.022]
 ]) | move(0, 0, 0.044)
 
 _front_hinge = cyl(0.0098, 0.046, segs=14) | move(-0.088, 0.0, 0.036)

@@ -40,6 +40,14 @@ fn void ParseDiagnostic.format(&self, DString* out)
 	out.appendf("%d:%d: %s", self.line, self.col, self.message);
 }
 
+struct CompClause @local
+{
+	Token tok;
+	String var_name;
+	ExprId iter;
+	ExprId filter;
+}
+
 struct Parser @local
 {
 	Program* prog;
@@ -670,30 +678,7 @@ fn ExprId? Parser.parse_list_or_comp(&self)
 
 	if (self.current().kind == KW_FOR)
 	{
-		self.advance();
-		Token var_tok = self.expect(IDENT, "Expected loop variable after 'for'")!;
-		self.expect(KW_IN, "Expected 'in' after comprehension variable")!;
-		ExprId iter = self.parse_expr()!;
-
-		ExprId filter = NO_EXPR;
-		if (self.current().kind == KW_IF)
-		{
-			self.advance();
-			filter = self.parse_expr()!;
-		}
-
-		self.leave_group(RBRACKET, "after list comprehension")!;
-		return self.prog.add_expr({
-			.kind = LIST_COMP,
-			.line = open.line,
-			.col = open.col,
-			.list_comp = {
-				.body = first,
-				.var_name = var_tok.lexeme,
-				.iter = iter,
-				.filter = filter,
-			},
-		});
+		return self.parse_list_comp(open, first);
 	}
 
 	List {ExprId} tmp_elems;
@@ -718,6 +703,76 @@ fn ExprId? Parser.parse_list_or_comp(&self)
 		.col = open.col,
 		.elems = { .elem_start = elem_start, .elem_count = tmp_elems.len() },
 	});
+}
+
+fn ExprId? Parser.parse_list_comp(&self, Token open, ExprId body)
+{
+	List {CompClause} clauses;
+	clauses.init(self.prog.allocator);
+	defer clauses.free();
+
+	while (self.current().kind == KW_FOR)
+	{
+		if (clauses.len() >= MAX_PARSE_DEPTH)
+		{
+			self.fail_at(self.current(), "Maximum comprehension clause depth exceeded");
+			return PARSE_ERROR~;
+		}
+
+		Token for_tok = self.advance();
+		Token var_tok = self.expect(IDENT, "Expected loop variable after 'for'")!;
+		self.expect(KW_IN, "Expected 'in' after comprehension variable")!;
+		ExprId iter = self.parse_expr()!;
+
+		ExprId filter = NO_EXPR;
+		while (self.current().kind == KW_IF)
+		{
+			Token if_tok = self.advance();
+			ExprId cond = self.parse_expr()!;
+			if (filter == NO_EXPR)
+			{
+				filter = cond;
+			}
+			else
+			{
+				filter = self.prog.add_expr({
+					.kind = BINARY,
+					.line = if_tok.line,
+					.col = if_tok.col,
+					.binary = { .op = AND, .left = filter, .right = cond },
+				});
+			}
+		}
+
+		clauses.push({
+			.tok = for_tok,
+			.var_name = var_tok.lexeme,
+			.iter = iter,
+			.filter = filter,
+		});
+	}
+
+	self.leave_group(RBRACKET, "after list comprehension")!;
+
+	// Emit innermost-to-outermost so each clause stores the next clause's ExprId.
+	ExprId next_id = NO_EXPR;
+	foreach_r (i, c : clauses)
+	{
+		bool is_outer = (i == 0);
+		next_id = self.prog.add_expr({
+			.kind = LIST_COMP,
+			.line = is_outer ? open.line : c.tok.line,
+			.col = is_outer ? open.col : c.tok.col,
+			.list_comp = {
+				.var_name = c.var_name,
+				.body = is_outer ? body : NO_EXPR,
+				.iter = c.iter,
+				.filter = c.filter,
+				.next = next_id,
+			},
+		});
+	}
+	return next_id;
 }
 
 fn StmtId? Parser.parse_block_stmt(&self)

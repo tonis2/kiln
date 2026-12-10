@@ -62,11 +62,12 @@ crate = box(1.2, 0.6, 0.8)
 | Strings | `"text"`, `'text'` | Escapes: `\"`, `\'`, `\\`, `\n`, `\t`, `\r` |
 | Tuples | `(a, b)`, `(a, b, c)`, `(a,)`, `()` | `(a)` is grouping; 1-tuple needs trailing comma |
 | Lists | `[a, b, c]`, `[]` | Concatenatable with `+`, indexable with `xs[i]` |
-| Comprehensions | `[expr for x in iter]`, `[expr for x in iter if cond]` | Iterate over lists or `range(...)` |
+| Comprehensions | `[expr for x in iter]`, `[expr for x in a if c1 for y in b if c2]` | Iterate over lists/tuples/`range(...)`; chain multiple `for`/`if` clauses (flat order) |
 
 ```python
 latches = [latch() | move(x, 0.58, 0.41) for x in [-0.38, 0.38]] | merge()
 posts   = [post() | move(x, 0, 0) for x in range(-2, 3) if x != 0] | merge()
+rivets  = [rivet() | move(x, y, 0.3) for x in [-0.3, 0.3] for y in [0.1, 0.3]] | merge()
 bolts   = [(cos(rad(i * 60)) * 0.56, 0, sin(rad(i * 60)) * 0.56) for i in range(6)]
 ```
 

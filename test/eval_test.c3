@@ -711,3 +711,95 @@ fn void test_error_diagnostics_and_undo_cap()
 	}
 	test::@error(ev.undo(), lang::EVAL_NOTHING_TO_UNDO);
 }
+
+fn void test_nested_list_comprehensions()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		EvalResult res = ev.eval(
+`pairs = [x * 10 + y for x in [1, 2] for y in [3, 4, 5]]
+triples = [a * 100 + b * 10 + c for a in range(2) for b in range(2) for c in range(2)]
+tri = [i * 10 + j for i in range(4) for j in range(i)]
+guarded = [y for x in [0, 2] if x != 0 for y in [10 / x, 20 / x]]
+filtered = [
+  x * 10 + y
+  for x in range(4) if x > 0
+  for y in range(4) if y != x if (x + y) % 2 == 0
+]
+empty_outer = [x + y for x in [] for y in [1, 2]]
+empty_inner = [x + y for x in [1, 2] for y in []]
+x = 99
+shadow = [x for x in [1, 2] for x in [x * 10, x * 10 + 1]]
+grid_mesh = [box(0.1) | move(gx, gy, 0) for gx in [-1, 1] for gy in [0, 1]] | merge()
+`);
+		defer res.free();
+		test::eq(res.ok, true);
+
+		Value pairs = ev.vars["pairs"]!!;
+		double[*] want_pairs = { 13, 14, 15, 23, 24, 25 };
+		test::eq(pairs.elems.len(), (sz)want_pairs.len);
+		foreach (i, w : want_pairs) test::eq_approx((*pairs.elems)[i].num, w, delta: 1e-9);
+
+		Value triples = ev.vars["triples"]!!;
+		double[*] want_triples = { 0, 1, 10, 11, 100, 101, 110, 111 };
+		test::eq(triples.elems.len(), (sz)want_triples.len);
+		foreach (i, w : want_triples) test::eq_approx((*triples.elems)[i].num, w, delta: 1e-9);
+
+		Value tri = ev.vars["tri"]!!;
+		double[*] want_tri = { 10, 20, 21, 30, 31, 32 };
+		test::eq(tri.elems.len(), (sz)want_tri.len);
+		foreach (i, w : want_tri) test::eq_approx((*tri.elems)[i].num, w, delta: 1e-9);
+
+		Value guarded = ev.vars["guarded"]!!;
+		test::eq(guarded.elems.len(), (sz)2);
+		test::eq_approx((*guarded.elems)[0].num, 5.0, delta: 1e-9);
+		test::eq_approx((*guarded.elems)[1].num, 10.0, delta: 1e-9);
+
+		Value filtered = ev.vars["filtered"]!!;
+		double[*] want_filtered = { 13, 20, 31 };
+		test::eq(filtered.elems.len(), (sz)want_filtered.len);
+		foreach (i, w : want_filtered) test::eq_approx((*filtered.elems)[i].num, w, delta: 1e-9);
+
+		test::eq(ev.vars["empty_outer"]!!.elems.len(), (sz)0);
+		test::eq(ev.vars["empty_inner"]!!.elems.len(), (sz)0);
+
+		Value shadow = ev.vars["shadow"]!!;
+		double[*] want_shadow = { 10, 11, 20, 21 };
+		test::eq(shadow.elems.len(), (sz)want_shadow.len);
+		foreach (i, w : want_shadow) test::eq_approx((*shadow.elems)[i].num, w, delta: 1e-9);
+		test::eq_approx(ev.vars["x"]!!.num, 99.0, delta: 1e-9);
+
+		test::eq(ev.scene.find_part("grid_mesh")!!.mesh.faces.len(), (sz)24);
+
+		// Non-iterable inner clause points at the offending inner 'for' line
+		EvalResult r_bad_iter = ev.eval("bad = [\n  x + y\n  for x in [1, 2]\n  for y in 42\n]");
+		test::eq(r_bad_iter.ok, false);
+		test::eq(r_bad_iter.error.starts_with("4:"), true);
+		test::eq(r_bad_iter.error.contains("iterable"), true);
+		r_bad_iter.free();
+
+		// Mid-loop failure after allocating meshes rolls back cleanly without leaking
+		EvalResult r_mid = ev.eval("bad_m = [box(1 / (x - y)) for x in [1, 2] for y in [0, 1]]");
+		test::eq(r_mid.ok, false);
+		r_mid.free();
+
+		// Safety cap prevents runaway Cartesian products
+		EvalResult r_cap = ev.eval("too_big = [0 for i in range(300) for j in range(300)]");
+		test::eq(r_cap.ok, false);
+		test::eq(r_cap.error.contains("maximum length"), true);
+		r_cap.free();
+
+		// Rollback preserved prior state intact
+		test::eq_approx(ev.vars["x"]!!.num, 99.0, delta: 1e-9);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}
