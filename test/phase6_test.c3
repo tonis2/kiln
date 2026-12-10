@@ -202,40 +202,43 @@ fn void test_glb_merged_and_collider_export_all_examples()
 		test::eq(s.gltf.shapes[0].type, gltf::ShapeType.BOX);
 	}
 
-	// 2. `examples/flange.kiln`: concave CSG hub exported with CoACD convex decomposition.
+	// 2. `examples/flange.kiln`: CSG hub exported with QuickHull CONVEX and exact MESH colliders.
 	{
 		Evaluator ev;
 		ev.init(mem);
 		defer ev.free();
 		p6_eval_example(&ev, "examples/flange.kiln");
 
-		String path = "/tmp/kiln_p6_flange_coacd.glb";
-		defer (void)file::delete(path);
+		String path_hull = "/tmp/kiln_p6_flange_convex.glb";
+		defer (void)file::delete(path_hull);
 
 		GlbExportStats stats = glb::export_glb(
 			&ev.scene,
-			path,
-			{ .collider_mode = COACD }
+			path_hull,
+			{ .collider_mode = CONVEX }
 		)!!;
 		test::eq(stats.nodes, (sz)1);
 		test::eq(stats.meshes, (sz)1);
 		test::ge(stats.materials, (sz)2);
-		test::ge(stats.colliders, (sz)2);
-		test::eq(stats.collider_meshes, stats.colliders);
+		test::eq(stats.colliders, (sz)1);
+		test::eq(stats.collider_meshes, (sz)1);
 		test::gt(stats.bytes, (sz)1024);
 
-		GltfStream s = gltf::open(path)!!;
+		GltfStream s = gltf::open(path_hull)!!;
 		defer s.close();
 		s.load_all_buffers()!!;
 		test::eq(s.gltf.materials.len(), stats.materials);
-		test::eq(s.gltf.colliders.len(), stats.colliders);
-		test::eq(s.gltf.meshes.len(), (sz)1 + stats.collider_meshes);
-		foreach (col : s.gltf.colliders)
-		{
-			test::eq(col.convex_hull, true);
-			test::eq(col.has_mesh(), true);
-			test::eq(col.has_shape(), false);
-		}
+		test::eq(s.gltf.colliders.len(), (sz)1);
+		test::eq(s.gltf.meshes.len(), (sz)2);
+		test::eq(s.gltf.colliders[0].convex_hull, true);
+		test::eq(s.gltf.colliders[0].has_mesh(), true);
+		test::eq(s.gltf.colliders[0].has_shape(), false);
+
+		String path_mesh = "/tmp/kiln_p6_flange_mesh.glb";
+		defer (void)file::delete(path_mesh);
+		GlbExportStats st_mesh = glb::export_glb(&ev.scene, path_mesh, { .collider_mode = MESH })!!;
+		test::eq(st_mesh.colliders, (sz)1);
+		test::eq(st_mesh.collider_meshes, (sz)0);
 	}
 
 	// 3. `examples/sword.kiln` (merged + CONVEX) and `examples/pillar.kiln` (multi-part + BOX).

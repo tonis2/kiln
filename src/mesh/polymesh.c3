@@ -31,6 +31,9 @@ enum AlignMode : char
 	MAX,
 }
 
+<* Returned by `parse_collider_mode` for an unrecognized mode name. *>
+excuse INVALID_COLLIDER_MODE;
+
 <* Export origin placement mode for a part's glTF node. *>
 enum PivotMode : char
 {
@@ -38,6 +41,68 @@ enum PivotMode : char
 	CENTER,
 	BASE,
 	CUSTOM,
+}
+
+<* Authored physics collider shape emitted during `.glb` export (`NONE` = omit). *>
+enum ColliderMode : char
+{
+	NONE,
+	BOX,
+	SPHERE,
+	CAPSULE,
+	CONVEX,
+	MESH,
+}
+
+<*
+ Parse a collider mode name (ASCII case-insensitive): `none`, `box`, `sphere`, `capsule`,
+ `convex` / `quickhull` / `hull`, or `mesh`.
+
+ @param name : "Mode name string"
+
+ @return "Parsed `ColliderMode`"
+ @return? INVALID_COLLIDER_MODE
+*>
+fn ColliderMode? parse_collider_mode(String name) => @pool()
+{
+	char[] lower = alloc::new_array(tmem, char, name.len);
+	foreach (i, ch : name)
+	{
+		lower[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
+	}
+	switch ((String)lower)
+	{
+		case "none": return NONE;
+		case "box": return BOX;
+		case "sphere": return SPHERE;
+		case "capsule": return CAPSULE;
+		case "convex":
+		case "hull":
+		case "quickhull":
+			return CONVEX;
+		case "mesh": return MESH;
+		default: return INVALID_COLLIDER_MODE~;
+	}
+}
+
+<*
+ Return the canonical lowercase name of a `ColliderMode`.
+
+ @param self : "Collider mode"
+
+ @return "Canonical lowercase label"
+*>
+fn String ColliderMode.label(self)
+{
+	switch (self)
+	{
+		case NONE: return "none";
+		case BOX: return "box";
+		case SPHERE: return "sphere";
+		case CAPSULE: return "capsule";
+		case CONVEX: return "convex";
+		case MESH: return "mesh";
+	}
 }
 
 <* One polygon face slicing `PolyMesh.face_verts[start:count]`. *>
@@ -61,6 +126,8 @@ struct PolyMesh
 	bool smooth_shading;         // false = flat face normals, true = angle-weighted smooth normals
 	float smooth_angle_deg;      // crease threshold in degrees when `smooth_shading` is true
 	Vec3d pivot;                 // local export origin in mesh space
+	<* Authored physics collider shape emitted during `.glb` export (`NONE` = omit). *>
+	ColliderMode collider;
 }
 
 <*
@@ -136,6 +203,7 @@ fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
 	copy.smooth_shading = self.smooth_shading;
 	copy.smooth_angle_deg = self.smooth_angle_deg;
 	copy.pivot = self.pivot;
+	copy.collider = self.collider;
 	return copy;
 }
 

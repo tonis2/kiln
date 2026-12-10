@@ -456,7 +456,8 @@ fn bool? emit_tri_mesh(
 	bool multi_part,
 	int* sampler_idx,
 	ColliderMode collider_mode,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	uint* out_node = null
 ) @private
 {
 	sz vert_count = tri.positions.len();
@@ -479,6 +480,7 @@ fn bool? emit_tri_mesh(
 
 	uint node = builder.add_node(name, mesh: (int)gltf_mesh, translation: translation);
 	builder.add_root(node);
+	if (out_node != null) *out_node = node;
 	stats.meshes++;
 	stats.nodes++;
 	if (collider_mode != NONE)
@@ -488,21 +490,62 @@ fn bool? emit_tri_mesh(
 	return true;
 }
 
+fn ColliderMode resolve_collider_mode(ColliderMode override_mode, ColliderMode authored_mode) @private @inline
+{
+	return override_mode != NONE ? override_mode : authored_mode;
+}
+
+fn void emit_scene_part_world_collider(
+	GltfBuilder* builder,
+	uint parent_node,
+	ScenePart* part,
+	GlbExportStats* stats
+) @private => @pool()
+{
+	if (part.mesh.collider == NONE) return;
+	TriMesh tri = part.mesh.triangulate(tmem);
+	if (tri.positions.len() == 0 || tri.indices.len() < 3) return;
+	Vec3 offset = kmath::vec3d_to_f(part.mesh.pivot);
+	if (offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f)
+	{
+		foreach (&p : tri.positions) *p += offset;
+	}
+	emit_child_collider(builder, parent_node, part.name, &tri, part.mesh.collider, stats);
+}
+
+fn void emit_baked_part_world_collider(
+	GltfBuilder* builder,
+	uint parent_node,
+	tex::BakedPart* part,
+	GlbExportStats* stats
+) @private => @pool()
+{
+	if (part.collider == NONE || part.tri.positions.len() == 0 || part.tri.indices.len() < 3) return;
+	TriMesh world_tri;
+	world_tri.init(tmem);
+	Vec3 offset = kmath::vec3d_to_f(part.pivot);
+	world_tri.positions.reserve(part.tri.positions.len());
+	foreach (pos : part.tri.positions) world_tri.positions.push(pos + offset);
+	world_tri.indices.push_all(part.tri.indices.array_view());
+	emit_child_collider(builder, parent_node, part.part_name, &world_tri, part.collider, stats);
+}
+
 fn bool emit_scene_part(
 	GltfBuilder* builder,
 	mesh::Scene* scene,
 	int[] mat_remap,
 	ScenePart* part,
-	ColliderMode collider_mode,
+	ColliderMode override_mode,
 	GlbExportStats* stats
 ) @private => @pool()
 {
 	TriMesh tri = part.mesh.triangulate(tmem);
 	if (tri.tri_materials.len() == 0) return false;
 	Vec3 pivot = kmath::vec3d_to_f(part.mesh.pivot);
+	ColliderMode eff = resolve_collider_mode(override_mode, part.mesh.collider);
 	int unused_sampler = -1;
 	return emit_tri_mesh(
-		builder, scene, mat_remap, part.name, &tri, pivot, null, false, &unused_sampler, collider_mode, stats
+		builder, scene, mat_remap, part.name, &tri, pivot, null, false, &unused_sampler, eff, stats
 	) ?? false;
 }
 
@@ -573,9 +616,21 @@ fn bool emit_merged_scene(
 
 	if (merged.tri_materials.len() == 0) return false;
 	int unused_sampler = -1;
-	return emit_tri_mesh(
-		builder, scene, mat_remap, "scene", &merged, { 0, 0, 0 }, null, false, &unused_sampler, collider_mode, stats
+	uint merged_node = 0;
+	bool ok = emit_tri_mesh(
+		builder, scene, mat_remap, "scene", &merged, { 0, 0, 0 }, null, false, &unused_sampler, collider_mode, stats, &merged_node
 	) ?? false;
+	if (!ok) return false;
+
+	if (collider_mode == NONE)
+	{
+		foreach (&part : scene.parts)
+		{
+			if (part.hidden) continue;
+			emit_scene_part_world_collider(builder, merged_node, part, stats);
+		}
+	}
+	return true;
 }
 
 fn void? emit_baked_scene(
@@ -595,8 +650,9 @@ fn void? emit_baked_scene(
 		sz idx = baked.part_map[opts.part_name] ?? EXPORT_PART_NOT_FOUND~!;
 		tex::BakedPart* part = baked.parts.get_ref(idx);
 		Vec3 pivot = kmath::vec3d_to_f(part.pivot);
+		ColliderMode eff = resolve_collider_mode(opts.collider_mode, part.collider);
 		if (!emit_tri_mesh(
-			builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, false, &sampler_idx, opts.collider_mode, stats
+			builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, false, &sampler_idx, eff, stats
 		)!)
 		{
 			return EXPORT_EMPTY_SCENE~;
@@ -654,14 +710,44 @@ fn void? emit_baked_scene(
 			}
 			emit_node_collider(builder, node, (int)gltf_mesh, "merged", &combined, opts.collider_mode, stats);
 		}
+		else
+		{
+			foreach (&part : baked.parts)
+			{
+				emit_baked_part_world_collider(builder, node, part, stats);
+			}
+		}
+		return;
+	}
+
+	if (baked.merged)
+	{
+		foreach (&part : baked.parts)
+		{
+			Vec3 pivot = kmath::vec3d_to_f(part.pivot);
+			uint merged_node = 0;
+			bool emitted = emit_tri_mesh(
+				builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, false, &sampler_idx, opts.collider_mode, stats, &merged_node
+			)!;
+			if (emitted && opts.collider_mode == NONE)
+			{
+				foreach (&sp : scene.parts)
+				{
+					if (sp.hidden) continue;
+					emit_scene_part_world_collider(builder, merged_node, sp, stats);
+				}
+			}
+		}
+		if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
 		return;
 	}
 
 	foreach (&part : baked.parts)
 	{
 		Vec3 pivot = kmath::vec3d_to_f(part.pivot);
+		ColliderMode eff = resolve_collider_mode(opts.collider_mode, part.collider);
 		(void)emit_tri_mesh(
-			builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, multi_part, &sampler_idx, opts.collider_mode, stats
+			builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, multi_part, &sampler_idx, eff, stats
 		)!;
 	}
 	if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;

@@ -2,9 +2,10 @@
  `KHR_physics_rigid_bodies` and `KHR_implicit_shapes` collider emission for glTF 2.0 export.
 
  Matches `three.c3` conventions: implicit primitives (`BOX`, `SPHERE`, `CAPSULE`) are
- deduplicated and offset via an invisible child node when not centered at the local origin;
- convex hulls (`CONVEX`, `COACD`, `AUTO`) are written as collision-only glTF meshes
- referenced only by `KHR_physics_rigid_bodies` colliders so nothing draws them visually.
+ deduplicated and offset via an invisible child node when not centered at the local origin
+ (or always when attached as a compound child collider on a merged mesh); convex hulls
+ (`CONVEX`) and compound trimeshes are written as collision-only glTF meshes referenced only
+ by `KHR_physics_rigid_bodies` colliders so nothing draws them visually.
 *>
 module kiln::glb;
 
@@ -16,73 +17,27 @@ import gltf;
 import kiln::kmath;
 import kiln::mesh;
 
-<* Returned by `parse_collider_mode` for an unrecognized mode name. *>
-excuse INVALID_COLLIDER_MODE;
+<* Re-exported physics collider shape enum defined on `kiln::mesh`. *>
+alias ColliderMode = mesh::ColliderMode;
 
-<* Physics collider generation mode for exported glTF nodes. *>
-enum ColliderMode : char
-{
-	NONE,
-	BOX,
-	SPHERE,
-	CAPSULE,
-	CONVEX,
-	COACD,
-	MESH,
-	AUTO,
-}
+<* Re-exported excuse returned by `parse_collider_mode` for unrecognized names. *>
+const fault INVALID_COLLIDER_MODE = mesh::INVALID_COLLIDER_MODE;
 
 <*
- Parse a collider mode name (case-insensitive): `none`, `box`, `sphere`, `capsule`,
- `convex` / `hull`, `coacd`, `mesh`, or `auto`.
+ Parse a collider mode name (ASCII case-insensitive): `none`, `box`, `sphere`, `capsule`,
+ `convex` / `quickhull` / `hull`, or `mesh`.
 
  @param name : "Mode name string"
+
  @return "Parsed `ColliderMode`"
- @return? INVALID_COLLIDER_MODE
+ @return? mesh::INVALID_COLLIDER_MODE
 *>
-fn ColliderMode? parse_collider_mode(String name) => @pool()
-{
-	char[] lower = alloc::new_array(tmem, char, name.len);
-	foreach (i, ch : name)
-	{
-		lower[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
-	}
-	String s = (String)lower;
-	switch (s)
-	{
-		case "none": return NONE;
-		case "box": return BOX;
-		case "sphere": return SPHERE;
-		case "capsule": return CAPSULE;
-		case "convex":
-		case "hull":
-			return CONVEX;
-		case "coacd": return COACD;
-		case "mesh": return MESH;
-		case "auto": return AUTO;
-		default: return INVALID_COLLIDER_MODE~;
-	}
-}
+fn ColliderMode? parse_collider_mode(String name) => mesh::parse_collider_mode(name);
 
-<*
- Return the canonical lowercase name of a `ColliderMode`.
-
- @param self : "Collider mode"
- @return "Canonical lowercase label"
-*>
-fn String ColliderMode.label(self)
+enum ColliderAttach : char @private
 {
-	switch (self)
-	{
-		case NONE: return "none";
-		case BOX: return "box";
-		case SPHERE: return "sphere";
-		case CAPSULE: return "capsule";
-		case CONVEX: return "convex";
-		case COACD: return "coacd";
-		case MESH: return "mesh";
-		case AUTO: return "auto";
-	}
+	DIRECT,
+	CHILD,
 }
 
 // Absent indices in `gltf::Collider` must be `-1`, not `0`.
@@ -124,12 +79,40 @@ fn void attach_implicit_collider(
 	String name,
 	Vec3 center,
 	gltf::Collider col,
+	ColliderAttach attach,
 	GlbExportStats* stats
 ) @private => @pool()
 {
-	if (center.length() > 1e-4f)
+	if (attach == CHILD || center.length() > 1e-4f)
 	{
 		uint child = builder.add_node(string::tformat("%s.collider", name), mesh: -1, translation: center);
+		builder.add_child(node_idx, child);
+		builder.add_collider(child, col);
+	}
+	else
+	{
+		builder.add_collider(node_idx, col);
+	}
+	stats.colliders++;
+}
+
+fn void attach_mesh_collider(
+	GltfBuilder* builder,
+	uint node_idx,
+	String name,
+	int mesh_idx,
+	bool convex_hull,
+	ColliderAttach attach,
+	GlbExportStats* stats
+) @private => @pool()
+{
+	if (mesh_idx < 0) return;
+	gltf::Collider col = empty_collider();
+	col.mesh = mesh_idx;
+	col.convex_hull = convex_hull;
+	if (attach == CHILD)
+	{
+		uint child = builder.add_node(string::tformat("%s.collider", name), mesh: -1);
 		builder.add_child(node_idx, child);
 		builder.add_collider(child, col);
 	}
@@ -206,12 +189,69 @@ fn int emit_collision_mesh(
 	return (int)gltf_mesh;
 }
 
+// Emit a collision-only triangle glTF mesh directly from a `TriMesh` with flat face normals.
+fn int emit_collision_trimesh(
+	GltfBuilder* builder,
+	String name,
+	TriMesh* tri,
+	GlbExportStats* stats
+) @private => @pool()
+{
+	sz vert_count = tri.positions.len();
+	sz tri_count = tri.indices.len() / 3;
+	if (vert_count == 0 || tri_count == 0) return -1;
+
+	List {Vec3} positions;
+	positions.tinit(tri_count * 3);
+	List {Vec3} normals;
+	normals.tinit(tri_count * 3);
+	List {uint} indices;
+	indices.tinit(tri_count * 3);
+
+	for (sz ti = 0; ti < tri_count; ti++)
+	{
+		uint i0 = tri.indices[ti * 3 + 0];
+		uint i1 = tri.indices[ti * 3 + 1];
+		uint i2 = tri.indices[ti * 3 + 2];
+		if ((sz)i0 >= vert_count || (sz)i1 >= vert_count || (sz)i2 >= vert_count) continue;
+		Vec3 a = tri.positions[i0];
+		Vec3 b = tri.positions[i1];
+		Vec3 c = tri.positions[i2];
+		Vec3 n = kmath::vec3f_safe_norm((b - a).cross(c - a));
+		if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
+
+		uint base = (uint)positions.len();
+		positions.push(a);
+		positions.push(b);
+		positions.push(c);
+		normals.push(n);
+		normals.push(n);
+		normals.push(n);
+		indices.push(base);
+		indices.push(base + 1);
+		indices.push(base + 2);
+	}
+
+	if (indices.len() == 0) return -1;
+
+	uint gltf_mesh = builder.add_mesh(name);
+	WriteAttribute[2] attrs = {
+		{ .name = "POSITION", .accessor = builder.add_positions(positions.array_view()) },
+		{ .name = "NORMAL", .accessor = builder.add_vec3(normals.array_view()) },
+	};
+	uint idx_acc = builder.add_indices(indices.array_view());
+	builder.add_primitive(gltf_mesh, attrs[..], indices: (int)idx_acc, material: -1);
+	stats.collider_meshes++;
+	return (int)gltf_mesh;
+}
+
 fn void emit_convex_collider(
 	GltfBuilder* builder,
 	uint node_idx,
 	int visual_mesh_idx,
 	String name,
 	TriMesh* tri,
+	ColliderAttach attach,
 	GlbExportStats* stats
 ) @private => @pool()
 {
@@ -220,95 +260,27 @@ fn void emit_convex_collider(
 
 	if (hull.triangles.len() == 0)
 	{
-		if (visual_mesh_idx < 0) return;
-		gltf::Collider col = empty_collider();
-		col.mesh = visual_mesh_idx;
-		col.convex_hull = true;
-		builder.add_collider(node_idx, col);
-		stats.colliders++;
+		int fallback_mesh = attach == CHILD
+			? emit_collision_trimesh(builder, string::tformat("%s.collider", name), tri, stats)
+			: visual_mesh_idx;
+		attach_mesh_collider(builder, node_idx, name, fallback_mesh, true, attach, stats);
 		return;
 	}
 
 	int hull_mesh = emit_collision_mesh(builder, string::tformat("%s.collider", name), &hull, stats);
-	if (hull_mesh < 0) return;
-
-	gltf::Collider col = empty_collider();
-	col.mesh = hull_mesh;
-	col.convex_hull = true;
-	builder.add_collider(node_idx, col);
-	stats.colliders++;
+	attach_mesh_collider(builder, node_idx, name, hull_mesh, true, attach, stats);
 }
 
-fn void emit_coacd_from_mesh(
-	GltfBuilder* builder,
-	uint node_idx,
-	int visual_mesh_idx,
-	String name,
-	TriMesh* tri,
-	collision::Mesh* col_mesh,
-	GlbExportStats* stats
-) @private => @pool()
-{
-	collision::MeshList hulls = collision::coacd_decompose(col_mesh, collision::COACD_MEDIUM);
-	defer hulls.release();
-
-	if (hulls.len() == 0)
-	{
-		emit_convex_collider(builder, node_idx, visual_mesh_idx, name, tri, stats);
-		return;
-	}
-
-	if (hulls.len() == 1)
-	{
-		int hull_mesh = emit_collision_mesh(builder, string::tformat("%s.collider", name), hulls.get_ref(0), stats);
-		if (hull_mesh < 0) return;
-		gltf::Collider col = empty_collider();
-		col.mesh = hull_mesh;
-		col.convex_hull = true;
-		builder.add_collider(node_idx, col);
-		stats.colliders++;
-		return;
-	}
-
-	for (sz k = 0; k < hulls.len(); k++)
-	{
-		int hull_mesh = emit_collision_mesh(builder, string::tformat("%s.hull_%d", name, k), hulls.get_ref(k), stats);
-		if (hull_mesh < 0) continue;
-
-		uint child = builder.add_node(string::tformat("%s.collider_%d", name, k), mesh: -1);
-		builder.add_child(node_idx, child);
-		gltf::Collider col = empty_collider();
-		col.mesh = hull_mesh;
-		col.convex_hull = true;
-		builder.add_collider(child, col);
-		stats.colliders++;
-	}
-}
-
-<*
- Emit `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` collider(s) for an exported glTF node.
-
- `tri.positions` must already be in `node_idx`'s local coordinate frame (the same space written
- to the visual `POSITION` accessor).
-
- @param [&inout] builder : "Target glTF builder"
- @param node_idx : "Index of the visual glTF node returned by `builder.add_node`"
- @param visual_mesh_idx : "Index of the node's visual glTF mesh, or `-1`"
- @param name : "Base name for collider child nodes and collision-only meshes"
- @param [&in] tri : "Node-local triangulated geometry"
- @param mode : "Collider shape / decomposition mode"
- @param [&inout] stats : "Export statistics incremented with emitted colliders and hull meshes"
- @require (sz)node_idx < builder.nodes.len() : "Node index out of bounds"
-*>
-fn void emit_node_collider(
+fn void emit_collider_impl(
 	GltfBuilder* builder,
 	uint node_idx,
 	int visual_mesh_idx,
 	String name,
 	TriMesh* tri,
 	ColliderMode mode,
+	ColliderAttach attach,
 	GlbExportStats* stats
-)
+) @private
 {
 	if (mode == NONE || tri.positions.len() == 0) return;
 
@@ -325,7 +297,7 @@ fn void emit_node_collider(
 			uint shape_idx = add_unique_shape(builder, { .type = BOX, .size = size });
 			gltf::Collider col = empty_collider();
 			col.shape = (int)shape_idx;
-			attach_implicit_collider(builder, node_idx, name, center, col, stats);
+			attach_implicit_collider(builder, node_idx, name, center, col, attach, stats);
 		case SPHERE:
 			Vec3 bmin;
 			Vec3 bmax;
@@ -342,7 +314,7 @@ fn void emit_node_collider(
 			uint shape_idx = add_unique_shape(builder, { .type = SPHERE, .radius = radius });
 			gltf::Collider col = empty_collider();
 			col.shape = (int)shape_idx;
-			attach_implicit_collider(builder, node_idx, name, center, col, stats);
+			attach_implicit_collider(builder, node_idx, name, center, col, attach, stats);
 		case CAPSULE:
 			Vec3 bmin;
 			Vec3 bmax;
@@ -359,30 +331,76 @@ fn void emit_node_collider(
 			});
 			gltf::Collider col = empty_collider();
 			col.shape = (int)shape_idx;
-			attach_implicit_collider(builder, node_idx, name, center, col, stats);
+			attach_implicit_collider(builder, node_idx, name, center, col, attach, stats);
 		case CONVEX:
-			emit_convex_collider(builder, node_idx, visual_mesh_idx, name, tri, stats);
-		case COACD:
-			collision::Mesh col_mesh = collision::create_mesh(tri.positions.array_view(), tri.indices.array_view(), mem);
-			defer col_mesh.free();
-			emit_coacd_from_mesh(builder, node_idx, visual_mesh_idx, name, tri, &col_mesh, stats);
+			emit_convex_collider(builder, node_idx, visual_mesh_idx, name, tri, attach, stats);
 		case MESH:
-			if (visual_mesh_idx < 0) return;
-			gltf::Collider col = empty_collider();
-			col.mesh = visual_mesh_idx;
-			col.convex_hull = false;
-			builder.add_collider(node_idx, col);
-			stats.colliders++;
-		case AUTO:
-			collision::Mesh col_mesh = collision::create_mesh(tri.positions.array_view(), tri.indices.array_view(), mem);
-			defer col_mesh.free();
-			if (col_mesh.is_convex())
+			if (attach == CHILD)
 			{
-				emit_convex_collider(builder, node_idx, visual_mesh_idx, name, tri, stats);
+				@pool()
+				{
+					int col_mesh = emit_collision_trimesh(builder, string::tformat("%s.collider", name), tri, stats);
+					attach_mesh_collider(builder, node_idx, name, col_mesh, false, CHILD, stats);
+				};
 			}
 			else
 			{
-				emit_coacd_from_mesh(builder, node_idx, visual_mesh_idx, name, tri, &col_mesh, stats);
+				attach_mesh_collider(builder, node_idx, name, visual_mesh_idx, false, DIRECT, stats);
 			}
 	}
+}
+
+<*
+ Emit a `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` collider for an exported glTF node.
+
+ `tri.positions` must already be in `node_idx`'s local coordinate frame (the same space written
+ to the visual `POSITION` accessor).
+
+ @param [&inout] builder : "Target glTF builder"
+ @param node_idx : "Index of the visual glTF node returned by `builder.add_node`"
+ @param visual_mesh_idx : "Index of the node's visual glTF mesh, or `-1`"
+ @param name : "Base name for collider child nodes and collision-only meshes"
+ @param [&in] tri : "Node-local triangulated geometry"
+ @param mode : "Collider shape mode"
+ @param [&inout] stats : "Export statistics incremented with emitted colliders and hull meshes"
+ @require (sz)node_idx < builder.nodes.len() : "Node index out of bounds"
+*>
+fn void emit_node_collider(
+	GltfBuilder* builder,
+	uint node_idx,
+	int visual_mesh_idx,
+	String name,
+	TriMesh* tri,
+	ColliderMode mode,
+	GlbExportStats* stats
+)
+{
+	emit_collider_impl(builder, node_idx, visual_mesh_idx, name, tri, mode, DIRECT, stats);
+}
+
+<*
+ Emit a compound `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` collider on a dedicated
+ `<name>.collider` child node under `parent_node_idx`.
+
+ Always attaches to a child node so multiple per-part colliders on a merged visual node never
+ overwrite each other. `tri.positions` must be in `parent_node_idx`'s local coordinate frame.
+
+ @param [&inout] builder : "Target glTF builder"
+ @param parent_node_idx : "Index of the parent visual glTF node returned by `builder.add_node`"
+ @param name : "Base name for the `<name>.collider` child node and collision-only mesh"
+ @param [&in] tri : "Parent-local triangulated geometry for this collider part"
+ @param mode : "Collider shape mode"
+ @param [&inout] stats : "Export statistics incremented with emitted colliders and hull meshes"
+ @require (sz)parent_node_idx < builder.nodes.len() : "Parent node index out of bounds"
+*>
+fn void emit_child_collider(
+	GltfBuilder* builder,
+	uint parent_node_idx,
+	String name,
+	TriMesh* tri,
+	ColliderMode mode,
+	GlbExportStats* stats
+)
+{
+	emit_collider_impl(builder, parent_node_idx, -1, name, tri, mode, CHILD, stats);
 }

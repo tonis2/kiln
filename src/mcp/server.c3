@@ -68,7 +68,7 @@ const String SCHEMA_EVAL @private =
 	`"wireframe":{"type":"boolean","description":"Overlay triangle wireframe edges on the preview (default false)."},`
 	`"export_path":{"type":"string","description":"Optional .glb path to export immediately when eval succeeds."},`
 	`"merge":{"type":"boolean","description":"Merge all visible parts into one glTF mesh/node when exporting (default false)."},`
-	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","coacd","mesh","auto"],"description":"Optional KHR_physics_rigid_bodies collider mode for .glb export (default 'none')."},`
+	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 disables baking, default 0)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
@@ -89,7 +89,7 @@ const String SCHEMA_EXPORT @private =
 	`"path":{"type":"string","description":"Destination .glb file path."},`
 	`"part":{"type":"string","description":"Optional part name to export; omit for all visible parts."},`
 	`"merge":{"type":"boolean","description":"Merge visible parts into one glTF mesh/node (default false)."},`
-	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","coacd","mesh","auto"],"description":"Optional KHR_physics_rigid_bodies collider mode for .glb export (default 'none')."},`
+	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
 	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 exports flat materials, default 0)."},`
@@ -525,6 +525,8 @@ fn void append_part_inspect_json(
 	append_json_num(out, uv_coverage);
 	out.append_string(`,"texel_density":`);
 	append_json_num(out, texel_density);
+	out.append_string(`,"collider":`);
+	append_json_string(out, part.mesh.collider.label());
 	out.appendf(
 		`,"material_count":%d,"grounded":%s,"supported":%s}`,
 		material_count,
@@ -729,7 +731,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	glb::ColliderMode? parsed_collider = glb::parse_collider_mode(collider_str);
 	if (catch parsed_collider)
 	{
-		detail.appendf("invalid collider `%s`: expected none, box, sphere, capsule, convex, coacd, mesh, or auto", collider_str);
+		detail.appendf("invalid collider `%s`: expected none, box, sphere, capsule, convex, quickhull, or mesh", collider_str);
 		return TOOL_BAD_ARGS~;
 	}
 	PreviewView? parsed_view = preview::parse_view(view_str);
@@ -902,6 +904,11 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 			inv.watertight ? "true" : "false"
 		);
 		append_json_vec3(&report, inv.bounds.size());
+		if (part.mesh.collider != NONE)
+		{
+			report.append_string(`,"collider":`);
+			append_json_string(&report, part.mesh.collider.label());
+		}
 		report.append_char('}');
 	}
 	report.append_char(']');
@@ -1036,7 +1043,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	glb::ColliderMode? parsed_collider = glb::parse_collider_mode(collider_str);
 	if (catch parsed_collider)
 	{
-		detail.appendf("invalid collider `%s`: expected none, box, sphere, capsule, convex, coacd, mesh, or auto", collider_str);
+		detail.appendf("invalid collider `%s`: expected none, box, sphere, capsule, convex, quickhull, or mesh", collider_str);
 		return TOOL_BAD_ARGS~;
 	}
 	PreviewView? parsed_view = preview::parse_view(view_str);

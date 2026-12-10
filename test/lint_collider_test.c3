@@ -8,6 +8,7 @@ import std::math::vector;
 import gltf;
 import kiln::glb;
 import kiln::kmath;
+import kiln::lang;
 import kiln::mesh;
 import kiln::tex;
 
@@ -283,25 +284,30 @@ fn void test_lint_budget_draw_calls_and_uv_metrics()
 
 fn void test_parse_collider_mode_and_labels()
 {
-	test::eq(glb::parse_collider_mode("none")!!, ColliderMode.NONE);
-	test::eq(glb::parse_collider_mode("BOX")!!, ColliderMode.BOX);
-	test::eq(glb::parse_collider_mode("sphere")!!, ColliderMode.SPHERE);
-	test::eq(glb::parse_collider_mode("Capsule")!!, ColliderMode.CAPSULE);
-	test::eq(glb::parse_collider_mode("convex")!!, ColliderMode.CONVEX);
-	test::eq(glb::parse_collider_mode("hull")!!, ColliderMode.CONVEX);
-	test::eq(glb::parse_collider_mode("coacd")!!, ColliderMode.COACD);
-	test::eq(glb::parse_collider_mode("mesh")!!, ColliderMode.MESH);
-	test::eq(glb::parse_collider_mode("auto")!!, ColliderMode.AUTO);
-	test::@error(glb::parse_collider_mode("banana"), glb::INVALID_COLLIDER_MODE);
+	test::eq(mesh::parse_collider_mode("none")!!, mesh::ColliderMode.NONE);
+	test::eq(mesh::parse_collider_mode("BOX")!!, mesh::ColliderMode.BOX);
+	test::eq(mesh::parse_collider_mode("sphere")!!, mesh::ColliderMode.SPHERE);
+	test::eq(mesh::parse_collider_mode("Capsule")!!, mesh::ColliderMode.CAPSULE);
+	test::eq(mesh::parse_collider_mode("convex")!!, mesh::ColliderMode.CONVEX);
+	test::eq(mesh::parse_collider_mode("hull")!!, mesh::ColliderMode.CONVEX);
+	test::eq(mesh::parse_collider_mode("quickhull")!!, mesh::ColliderMode.CONVEX);
+	test::eq(mesh::parse_collider_mode("QuickHull")!!, mesh::ColliderMode.CONVEX);
+	test::eq(mesh::parse_collider_mode("mesh")!!, mesh::ColliderMode.MESH);
+	test::@error(mesh::parse_collider_mode("coacd"), mesh::INVALID_COLLIDER_MODE);
+	test::@error(mesh::parse_collider_mode("auto"), mesh::INVALID_COLLIDER_MODE);
+	test::@error(mesh::parse_collider_mode("banana"), mesh::INVALID_COLLIDER_MODE);
 
-	test::eq(ColliderMode.NONE.label(), "none");
-	test::eq(ColliderMode.BOX.label(), "box");
-	test::eq(ColliderMode.SPHERE.label(), "sphere");
-	test::eq(ColliderMode.CAPSULE.label(), "capsule");
-	test::eq(ColliderMode.CONVEX.label(), "convex");
-	test::eq(ColliderMode.COACD.label(), "coacd");
-	test::eq(ColliderMode.MESH.label(), "mesh");
-	test::eq(ColliderMode.AUTO.label(), "auto");
+	// Re-exported `kiln::glb` alias/parser stays consistent.
+	test::eq(glb::parse_collider_mode("quickhull")!!, glb::ColliderMode.CONVEX);
+	test::@error(glb::parse_collider_mode("coacd"), glb::INVALID_COLLIDER_MODE);
+	test::@error(glb::parse_collider_mode("auto"), glb::INVALID_COLLIDER_MODE);
+
+	test::eq(mesh::ColliderMode.NONE.label(), "none");
+	test::eq(mesh::ColliderMode.BOX.label(), "box");
+	test::eq(mesh::ColliderMode.SPHERE.label(), "sphere");
+	test::eq(mesh::ColliderMode.CAPSULE.label(), "capsule");
+	test::eq(mesh::ColliderMode.CONVEX.label(), "convex");
+	test::eq(mesh::ColliderMode.MESH.label(), "mesh");
 }
 
 fn void test_collider_export_none_and_implicit_shapes()
@@ -432,14 +438,14 @@ fn void test_collider_export_none_and_implicit_shapes()
 	}
 }
 
-fn void test_collider_export_convex_mesh_and_auto_convex()
+fn void test_collider_export_convex_and_mesh()
 {
 	mesh::Scene scene;
 	scene.init(mem);
 	defer scene.free();
 	scene.set_part("box", make_grounded_box(1.0, 1.0, 1.0));
 
-	// 1. CONVEX: collision-only hull mesh, not referenced by any visual node.
+	// 1. CONVEX (QuickHull): collision-only hull mesh, not referenced by any visual node.
 	String path_convex = "/tmp/kiln_col_convex.glb";
 	defer (void)file::delete(path_convex);
 	GlbExportStats st_cvx = glb::export_glb(&scene, path_convex, { .collider_mode = CONVEX })!!;
@@ -495,85 +501,330 @@ fn void test_collider_export_convex_mesh_and_auto_convex()
 		test::eq(col.convex_hull, false);
 		test::eq(col.has_shape(), false);
 	}
+}
 
-	// 3. AUTO on convex box -> single convex hull collider.
-	String path_auto = "/tmp/kiln_col_auto_box.glb";
-	defer (void)file::delete(path_auto);
-	GlbExportStats st_auto = glb::export_glb(&scene, path_auto, { .collider_mode = AUTO })!!;
-	test::eq(st_auto.colliders, 1);
-	test::eq(st_auto.collider_meshes, 1);
+fn void test_lang_collider_authored_mixed_parts_and_override()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`p_box     = box(1.0, 2.0, 0.6) | ground() | collider("box")
+p_sphere  = sphere(0.5) | move(2.0, 0.5, 0.0) | collider(mode="sphere")
+p_capsule = collider(cyl(0.3, 1.4) | move(4.0, 0.7, 0.0), "capsule")
+p_hull    = collider(icosphere(0.45, subdiv=1) | move(6.0, 0.45, 0.0), mode="quickhull")
+p_mesh    = box(0.8, 0.8, 0.8) | move(8.0, 0.4, 0.0) | collider("mesh")
+p_none    = box(0.5, 0.5, 0.5) | move(10.0, 0.25, 0.0) | collider("box") | collider("none")
+p_default = box(0.5, 0.5, 0.5) | move(12.0, 0.25, 0.0)
+`;
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	// Verify lint report exposes each part's authored collider.
+	SceneLintReport rep = mesh::lint_scene(&ev.scene);
+	defer rep.free();
+	test::eq(rep.parts.len(), (sz)7);
+	test::eq(rep.parts[0].collider, mesh::ColliderMode.BOX);
+	test::eq(rep.parts[1].collider, mesh::ColliderMode.SPHERE);
+	test::eq(rep.parts[2].collider, mesh::ColliderMode.CAPSULE);
+	test::eq(rep.parts[3].collider, mesh::ColliderMode.CONVEX);
+	test::eq(rep.parts[4].collider, mesh::ColliderMode.MESH);
+	test::eq(rep.parts[5].collider, mesh::ColliderMode.NONE);
+	test::eq(rep.parts[6].collider, mesh::ColliderMode.NONE);
+
+	// Default export (`collider_mode = NONE`) emits exact authored colliders and omits `none` parts.
+	String path_authored = "/tmp/kiln_col_authored_mixed.glb";
+	defer (void)file::delete(path_authored);
+	GlbExportStats st = glb::export_glb(&ev.scene, path_authored)!!;
+	test::eq(st.nodes, (sz)7);
+	test::eq(st.meshes, (sz)7);
+	test::eq(st.colliders, (sz)5);
+	test::eq(st.collider_meshes, (sz)1);
+
 	{
-		GltfStream s = gltf::open(path_auto)!!;
+		GltfStream s = gltf::open(path_authored)!!;
 		defer s.close();
-		test::eq(s.gltf.colliders.len(), 1);
-		test::eq(s.gltf.colliders[0].convex_hull, true);
-		test::eq(s.gltf.colliders[0].has_mesh(), true);
+		s.load_all_buffers()!!;
+		gltf::Gltf* doc = &s.gltf;
+		test::eq(doc.colliders.len(), (sz)5);
+		test::eq(doc.shapes.len(), (sz)3);
+		test::eq(doc.meshes.len(), (sz)8); // 7 visual + 1 quickhull collision-only
+
+		bool saw_box = false;
+		bool saw_sphere = false;
+		bool saw_capsule = false;
+		bool saw_hull = false;
+		bool saw_trimesh = false;
+
+		foreach (ni, n : doc.nodes)
+		{
+			if (n.name == "p_none" || n.name == "p_default")
+			{
+				test::eq(n.has_collider(), false);
+				test::eq(n.children.len(), (sz)0);
+			}
+			if (n.name == "p_box.collider")
+			{
+				gltf::Collider col = doc.colliders[(uint)n.collider];
+				test::eq(doc.shapes[(uint)col.shape].type, gltf::ShapeType.BOX);
+				saw_box = true;
+			}
+			else if (n.name == "p_sphere.collider")
+			{
+				gltf::Collider col = doc.colliders[(uint)n.collider];
+				test::eq(doc.shapes[(uint)col.shape].type, gltf::ShapeType.SPHERE);
+				saw_sphere = true;
+			}
+			else if (n.name == "p_capsule.collider")
+			{
+				gltf::Collider col = doc.colliders[(uint)n.collider];
+				test::eq(doc.shapes[(uint)col.shape].type, gltf::ShapeType.CAPSULE);
+				saw_capsule = true;
+			}
+			else if (n.name == "p_hull")
+			{
+				test::eq(n.has_collider(), true);
+				gltf::Collider col = doc.colliders[(uint)n.collider];
+				test::eq(col.convex_hull, true);
+				test::eq(col.has_mesh(), true);
+				test::ne(col.mesh, n.mesh);
+				foreach (vn : doc.nodes) test::ne(vn.mesh, col.mesh);
+				saw_hull = true;
+			}
+			else if (n.name == "p_mesh")
+			{
+				test::eq(n.has_collider(), true);
+				gltf::Collider col = doc.colliders[(uint)n.collider];
+				test::eq(col.convex_hull, false);
+				test::eq(col.mesh, n.mesh);
+				saw_trimesh = true;
+			}
+		}
+
+		test::eq(saw_box, true);
+		test::eq(saw_sphere, true);
+		test::eq(saw_capsule, true);
+		test::eq(saw_hull, true);
+		test::eq(saw_trimesh, true);
+	}
+
+	// Explicit export override replaces every part's collider (including `none` parts).
+	String path_override = "/tmp/kiln_col_override_sphere.glb";
+	defer (void)file::delete(path_override);
+	GlbExportStats st_ovr = glb::export_glb(&ev.scene, path_override, { .collider_mode = SPHERE })!!;
+	test::eq(st_ovr.colliders, (sz)7);
+	test::eq(st_ovr.collider_meshes, (sz)0);
+	{
+		GltfStream s = gltf::open(path_override)!!;
+		defer s.close();
+		test::eq(s.gltf.colliders.len(), (sz)7);
+		foreach (col : s.gltf.colliders)
+		{
+			test::eq(col.has_shape(), true);
+			test::eq(s.gltf.shapes[(uint)col.shape].type, gltf::ShapeType.SPHERE);
+		}
 	}
 }
 
-fn void test_collider_export_coacd_and_auto_concave()
+fn void test_lang_collider_preservation_macros_and_rollback()
 {
-	mesh::Scene scene;
-	scene.init(mem);
-	defer scene.free();
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
 
-	PolyMesh lshape = make_concave_l_prism();
-	MeshInvariants inv = mesh::check_invariants(&lshape);
-	test::eq(inv.ok, true);
-	scene.set_part("bracket", lshape);
+	String script =
+`material iron = pbr(color="#778088", rough=0.4, metal=0.9)
+def crate_piece(s=1.0) = box(s, s, s) | collider("box") | bevel(all, 0.05)
 
-	ColliderMode[2] modes = { COACD, AUTO };
-	String[2] paths = { "/tmp/kiln_col_coacd_l.glb", "/tmp/kiln_col_auto_l.glb" };
+from_macro = crate_piece(1.0)
+  | move(0.5, 0.0, 0.0)
+  | rot(0, 15, 0)
+  | scale(1.0, 1.2, 1.0)
+  | mat(iron)
+  | ground()
 
-	for (sz mi = 0; mi < 2; mi++)
+from_ops = box(1.0, 1.0, 1.0)
+  | collider("capsule")
+  | inset(top, 0.1, depth=-0.05)
+  | extrude(top, 0.2)
+  | subdivide(1)
+  | bend(axis=y, dir=x, angle=15)
+  | cut(cyl(0.15, 2.0))
+  | decimate(0.8)
+
+from_convex = box(0.6) | collider("hull") | mirror(x)
+cleared     = from_macro | collider("none")
+`;
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	test::eq(ev.scene.find_part("from_macro")!!.mesh.collider, mesh::ColliderMode.BOX);
+	test::eq(ev.scene.find_part("from_ops")!!.mesh.collider, mesh::ColliderMode.CAPSULE);
+	test::eq(ev.scene.find_part("from_convex")!!.mesh.collider, mesh::ColliderMode.CONVEX);
+	test::eq(ev.scene.find_part("cleared")!!.mesh.collider, mesh::ColliderMode.NONE);
+
+	// Scene.clone preserves collider metadata.
+	mesh::Scene cloned = ev.scene.clone(mem);
+	defer cloned.free();
+	test::eq(cloned.find_part("from_macro")!!.mesh.collider, mesh::ColliderMode.BOX);
+	test::eq(cloned.find_part("from_ops")!!.mesh.collider, mesh::ColliderMode.CAPSULE);
+
+	// Checkpoint / rollback / undo & transactional rollback on invalid modes (`coacd`, `auto`).
+	ev.checkpoint("v1")!!;
+
+	lang::EvalResult r_coacd = ev.eval(`from_macro = from_macro | collider("coacd")`);
+	test::eq(r_coacd.ok, false);
+	test::eq(r_coacd.error.contains("coacd"), true);
+	r_coacd.free();
+	test::eq(ev.scene.find_part("from_macro")!!.mesh.collider, mesh::ColliderMode.BOX);
+
+	lang::EvalResult r_auto = ev.eval(`from_macro = from_macro | collider("auto")`);
+	test::eq(r_auto.ok, false);
+	r_auto.free();
+	test::eq(ev.scene.find_part("from_macro")!!.mesh.collider, mesh::ColliderMode.BOX);
+
+	lang::EvalResult r_mut = ev.eval(`from_macro = from_macro | collider("sphere")`);
+	assert(r_mut.ok, "%s", r_mut.error);
+	r_mut.free();
+	test::eq(ev.scene.find_part("from_macro")!!.mesh.collider, mesh::ColliderMode.SPHERE);
+
+	ev.rollback("v1")!!;
+	test::eq(ev.scene.find_part("from_macro")!!.mesh.collider, mesh::ColliderMode.BOX);
+	ev.undo()!!;
+	test::eq(ev.scene.find_part("from_macro")!!.mesh.collider, mesh::ColliderMode.SPHERE);
+}
+
+fn void test_lang_collider_merged_compound_unbaked_and_baked()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	// `base` is centered at the world origin (0,0,0) to verify compound merged colliders
+	// always emit dedicated child nodes and never overwrite each other on the merged root.
+	String script =
+`base   = box(2.0, 0.4, 1.0) | collider("box")
+pillar = cyl(0.25, 1.2) | move(0.6, 0.8, 0.0) | collider("capsule")
+dome   = icosphere(0.4, subdiv=1) | move(-0.6, 0.6, 0.0) | collider("quickhull")
+trim   = box(0.3, 0.3, 0.3) | move(0.0, 0.35, 0.3) | collider("mesh")
+decal  = box(0.1, 0.1, 0.1) | move(0.0, 0.25, -0.3)
+`;
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	tex::BakedScene baked_parts = tex::bake_scene(
+		&ev.scene, null,
+		{ .bake = { .res = 32, .disable_ao = true, .gutter_px = 1 }, .merge_all = false },
+		null, mem
+	)!!;
+	defer baked_parts.free();
+
+	tex::BakedScene baked_merged = tex::bake_scene(
+		&ev.scene, null,
+		{ .bake = { .res = 32, .disable_ao = true, .gutter_px = 1 }, .merge_all = true },
+		null, mem
+	)!!;
+	defer baked_merged.free();
+
+	GlbExportOptions[3] cases = {
+		{ .merge_all = true },
+		{ .merge_all = true, .baked = &baked_parts },
+		{ .merge_all = true, .baked = &baked_merged },
+	};
+	String[3] paths = {
+		"/tmp/kiln_col_compound_unbaked.glb",
+		"/tmp/kiln_col_compound_baked_parts.glb",
+		"/tmp/kiln_col_compound_baked_merged.glb",
+	};
+
+	for (sz ci = 0; ci < 3; ci++)
 	{
-		defer (void)file::delete(paths[mi]);
-		GlbExportStats stats = glb::export_glb(&scene, paths[mi], { .collider_mode = modes[mi] })!!;
-		test::eq(stats.nodes, 1);
-		test::eq(stats.meshes, 1);
-		test::ge(stats.colliders, 2);
-		test::eq(stats.collider_meshes, stats.colliders);
+		defer (void)file::delete(paths[ci]);
+		GlbExportStats stats = glb::export_glb(&ev.scene, paths[ci], cases[ci])!!;
+		test::eq(stats.nodes, (sz)1);
+		test::eq(stats.meshes, (sz)1);
+		test::eq(stats.colliders, (sz)4);
+		test::eq(stats.collider_meshes, (sz)2); // dome (convex) + trim (mesh)
 
-		GltfStream s = gltf::open(paths[mi])!!;
+		GltfStream s = gltf::open(paths[ci])!!;
 		defer s.close();
 		s.load_all_buffers()!!;
 		gltf::Gltf* doc = &s.gltf;
 
-		test::ge(doc.colliders.len(), 2);
-		test::eq(doc.colliders.len(), stats.colliders);
+		test::eq(doc.colliders.len(), (sz)4);
+		test::eq(doc.shapes.len(), (sz)2); // BOX + CAPSULE
+		test::eq(doc.meshes.len(), (sz)3); // 1 visual + 2 collision-only
 
-		// Exactly one visual node (`bracket`) with children holding the convex hull colliders.
-		sz visual_nodes = 0;
-		foreach (n : doc.nodes)
+		gltf::Node root = doc.nodes[0];
+		test::eq(root.has_mesh(), true);
+		test::eq(root.has_collider(), false);
+		test::eq(root.children.len(), (sz)4);
+
+		sz body_colliders = 0;
+		bool saw_base = false;
+		bool saw_pillar = false;
+		bool saw_dome = false;
+		bool saw_trim = false;
+
+		doc.@each_collider_for_body(0; gltf::Collider col, uint col_idx, gltf::Node node, uint node_idx)
 		{
-			if (n.has_mesh()) visual_nodes++;
-		}
-		test::eq(visual_nodes, 1);
+			body_colliders++;
+			test::eq(node.has_mesh(), false);
+			switch (node.name)
+			{
+				case "base.collider":
+					test::eq(col.has_shape(), true);
+					test::eq(doc.shapes[(uint)col.shape].type, gltf::ShapeType.BOX);
+					gltf::Aabb bb = doc.collider_aabb(node_idx);
+					test::eq_approx(bb.min.x, -1.0f, delta: 1e-4);
+					test::eq_approx(bb.max.x,  1.0f, delta: 1e-4);
+					test::eq_approx(bb.min.y, -0.2f, delta: 1e-4);
+					test::eq_approx(bb.max.y,  0.2f, delta: 1e-4);
+					test::eq_approx(bb.min.z, -0.5f, delta: 1e-4);
+					test::eq_approx(bb.max.z,  0.5f, delta: 1e-4);
+					saw_base = true;
+				case "pillar.collider":
+					test::eq(col.has_shape(), true);
+					gltf::Shape sh = doc.shapes[(uint)col.shape];
+					test::eq(sh.type, gltf::ShapeType.CAPSULE);
+					test::eq_approx(sh.radius_top, 0.25f, delta: 1e-3);
+					test::eq_approx(sh.height, 0.7f, delta: 1e-3);
+					test::eq_approx(node.translation.x, 0.6f, delta: 1e-4);
+					test::eq_approx(node.translation.y, 0.8f, delta: 1e-4);
+					saw_pillar = true;
+				case "dome.collider":
+					test::eq(col.has_mesh(), true);
+					test::eq(col.convex_hull, true);
+					test::ne(col.mesh, root.mesh);
+					saw_dome = true;
+				case "trim.collider":
+					test::eq(col.has_mesh(), true);
+					test::eq(col.convex_hull, false);
+					test::ne(col.mesh, root.mesh);
+					saw_trim = true;
+				default:
+					assert(false, "Unexpected compound collider node '%s'", node.name);
+			}
+		};
 
-		gltf::Node parent = doc.nodes[0];
-		test::eq(parent.name, "bracket");
-		test::eq(parent.mesh, 0);
-		test::eq(parent.children.len(), doc.colliders.len());
-
-		foreach (child_idx : parent.children)
-		{
-			gltf::Node child = doc.nodes[child_idx];
-			test::eq(child.has_mesh(), false);
-			test::eq(child.has_collider(), true);
-			gltf::Collider col = doc.colliders[(uint)child.collider];
-			test::eq(col.convex_hull, true);
-			test::eq(col.has_mesh(), true);
-			test::eq(col.has_shape(), false);
-			test::ne(col.mesh, parent.mesh);
-
-			gltf::Mesh hm = doc.meshes[(uint)col.mesh];
-			test::eq(hm.primitives.len(), 1);
-			gltf::Accessor pos = doc.accessors[hm.primitives[0].attributes["POSITION"]!!];
-			gltf::Accessor idx = doc.accessors[hm.primitives[0].attributes["indices"]!!];
-			test::ge(pos.count, 12u);
-			test::ge(idx.count, 12u);
-		}
+		test::eq(body_colliders, (sz)4);
+		test::eq(saw_base, true);
+		test::eq(saw_pillar, true);
+		test::eq(saw_dome, true);
+		test::eq(saw_trim, true);
 	}
+
+	// Explicit override under `--merge` emits 1 single collider instead of compound children.
+	String path_ovr = "/tmp/kiln_col_compound_override.glb";
+	defer (void)file::delete(path_ovr);
+	GlbExportStats st_ovr = glb::export_glb(&ev.scene, path_ovr, { .merge_all = true, .collider_mode = BOX })!!;
+	test::eq(st_ovr.nodes, (sz)1);
+	test::eq(st_ovr.colliders, (sz)1);
+	test::eq(st_ovr.collider_meshes, (sz)0);
 }
 
 fn void test_collider_export_baked_merged()
@@ -749,7 +1000,7 @@ fn void test_lint_and_collider_export_zero_leaks()
 		test::gt(rep.relations.len(), 0);
 		rep.free();
 
-		ColliderMode[7] modes = { NONE, BOX, SPHERE, CAPSULE, CONVEX, COACD, AUTO };
+		mesh::ColliderMode[6] modes = { NONE, BOX, SPHERE, CAPSULE, CONVEX, MESH };
 		foreach (i, mode : modes)
 		{
 			String path = string::tformat("/tmp/kiln_leak_col_%d.glb", i);
@@ -757,6 +1008,27 @@ fn void test_lint_and_collider_export_zero_leaks()
 			GlbExportStats st = glb::export_glb(&scene, path, { .collider_mode = mode })!!;
 			test::gt(st.bytes, 0);
 		}
+
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+		lang::EvalResult res = ev.eval(
+`a = box(1, 1, 1) | ground() | collider("box")
+b = cyl(0.3, 1.0) | move(1.5, 0.5, 0) | collider("capsule")
+c = icosphere(0.4, subdiv=1) | move(-1.5, 0.4, 0) | collider("quickhull")
+d = box(0.4, 0.4, 0.4) | move(0, 0.2, 1.2) | collider("mesh")
+`);
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		String p_sep = "/tmp/kiln_leak_lang_col_sep.glb";
+		String p_mrg = "/tmp/kiln_leak_lang_col_mrg.glb";
+		defer (void)file::delete(p_sep);
+		defer (void)file::delete(p_mrg);
+		GlbExportStats st_sep = glb::export_glb(&ev.scene, p_sep)!!;
+		test::eq(st_sep.colliders, (sz)4);
+		GlbExportStats st_mrg = glb::export_glb(&ev.scene, p_mrg, { .merge_all = true })!!;
+		test::eq(st_mrg.colliders, (sz)4);
 	};
 
 	test::eq(tracker.has_leaks(), false);

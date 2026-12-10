@@ -72,6 +72,7 @@ All geometry runs in double precision and preserves watertight outward CCW windi
   decimate(ratio=0.5, target_tris=0, ...)     # Garland-Heckbert QEM edge-collapse (see "sculpt")
   smooth(angle=35) / flat()                   # crease-angle smooth or flat shading
   mat(name, faces=...) / color(hex, faces=...)# whole-mesh or per-face material assignment
+  collider("none|box|sphere|capsule|convex|quickhull|mesh") # per-part .glb physics collider
 
 ## Booleans (CSG; see topic "booleans")
   add(other, at=..., merge_coplanar=true)       # manifold union (alias: union)
@@ -396,8 +397,8 @@ const String SPEC_MCP =
    bake_res (e.g. 256..1024), ao_samples, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv),
    and optional maps_dir to bake and inspect procedural PBR textures.
 5. Checkpoint & export: snapshot before risky edits and export final assets to .glb with
-   bake_res, optional maps_dir, and optional collider (none|box|sphere|capsule|convex|coacd|mesh|auto)
-   emitting KHR_physics_rigid_bodies / KHR_implicit_shapes colliders alongside visual geometry.`;
+   bake_res, optional maps_dir, and optional collider override (none|box|sphere|capsule|convex|quickhull|mesh);
+   per-part collider(...) shapes emit automatically as KHR_physics_rigid_bodies / KHR_implicit_shapes.`;
 
 const String SPEC_UNKNOWN =
 `Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, expressions, mcp.`;

@@ -263,6 +263,12 @@ fn Value val_mesh(PolyMesh m, Allocator allocator, bool smooth_set = false, bool
 	};
 }
 
+fn Value val_mesh_from(PolyMesh m, Value* src, Allocator allocator) @local
+{
+	m.collider = src.mesh.collider;
+	return val_mesh(m, allocator, src.smooth_set, src.pivot_set);
+}
+
 fn Value val_sdf_new(Allocator allocator) @local
 {
 	SdfValue* sv = alloc::new(allocator, SdfValue);
@@ -2142,6 +2148,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "smooth":
 		case "flat":
 		case "mat":
+		case "collider":
 		case "extrude":
 		case "extrude_faces":
 		case "inset":
@@ -4330,6 +4337,9 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "mat":
 			return self.eval_op_mat(prog, e, &target, rest);
 
+		case "collider":
+			return self.eval_op_collider(prog, e, &target, rest);
+
 		case "extrude":
 		case "extrude_faces":
 			return self.eval_op_extrude(prog, e, &target, rest);
@@ -4791,7 +4801,7 @@ fn Value? EvalCtx.eval_op_mirror(&self, Program* prog, Expr e, Value* target, Ca
 	}
 
 	PolyMesh mirrored = mesh::op_mirror(&target.mesh, axis, keep, weld, self.ev.allocator);
-	return val_mesh(mirrored, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(mirrored, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_op_array(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -4878,7 +4888,7 @@ fn Value? EvalCtx.eval_op_array(&self, Program* prog, Expr e, Value* target, Cal
 		self.set_errorf(e.line, e.col, "%s() count must be in 1..%d with finite step", e.call.callee, mesh::MAX_ARRAY_COUNT);
 		return EVAL_ERROR~;
 	}
-	return val_mesh(arrayed, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(arrayed, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_op_radial(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -4936,7 +4946,7 @@ fn Value? EvalCtx.eval_op_radial(&self, Program* prog, Expr e, Value* target, Ca
 		self.set_errorf(e.line, e.col, "%s() count must be in 1..%d with finite radius", e.call.callee, mesh::MAX_ARRAY_COUNT);
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn void? EvalCtx.collect_merge_meshes(&self, Value* v, List {PolyMesh}* out_meshes, bool* first_smooth, bool* first_pivot, bool* have_first, sz line, sz col)
@@ -4997,7 +5007,52 @@ fn Value? EvalCtx.eval_op_merge(&self, Program* prog, Expr e, CallArg[] args, Va
 	}
 
 	PolyMesh merged = mesh::op_merge(collected.array_view(), self.ev.allocator);
+	if (collected.len() > 0) merged.collider = collected[0].collider;
 	return val_mesh(merged, self.ev.allocator, first_smooth, first_pivot);
+}
+
+fn mesh::ColliderMode? EvalCtx.parse_collider_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try mode = mesh::parse_collider_mode(arg.name)) return mode;
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (try mode = mesh::parse_collider_mode(v.str)) return mode;
+		self.set_errorf(
+			line, col,
+			"Unknown collider mode '%s' (expected 'none', 'box', 'sphere', 'capsule', 'convex', 'quickhull', 'hull', or 'mesh')",
+			v.str
+		);
+		return EVAL_ERROR~;
+	}
+	self.set_error(
+		line, col,
+		"collider() mode must be 'none', 'box', 'sphere', 'capsule', 'convex', 'quickhull', 'hull', or 'mesh'"
+	);
+	return EVAL_ERROR~;
+}
+
+fn Value? EvalCtx.eval_op_collider(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	if (args.len != 1)
+	{
+		self.set_error(e.line, e.col, "collider() expects 1 argument (mode='none'|'box'|'sphere'|'capsule'|'convex'|'quickhull'|'hull'|'mesh')");
+		return EVAL_ERROR~;
+	}
+	if (args[0].name.len > 0 && args[0].name != "mode")
+	{
+		self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'collider'", args[0].name);
+		return EVAL_ERROR~;
+	}
+	target.mesh.collider = self.parse_collider_arg(prog, args[0].value, args[0].line, args[0].col)!;
+	Value out = *target;
+	*target = {};
+	return out;
 }
 
 fn Value? EvalCtx.eval_op_smooth(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
@@ -6417,7 +6472,7 @@ fn Value? EvalCtx.eval_op_extrude(&self, Program* prog, Expr e, Value* target, C
 		self.set_errorf(e.line, e.col, "%s() failed: invalid distance", e.call.callee);
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_op_inset(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -6480,7 +6535,7 @@ fn Value? EvalCtx.eval_op_inset(&self, Program* prog, Expr e, Value* target, Cal
 		self.set_error(e.line, e.col, "inset() amount must be finite and > 0");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_op_bevel(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -6590,7 +6645,7 @@ fn Value? EvalCtx.eval_op_bevel(&self, Program* prog, Expr e, Value* target, Cal
 		self.set_errorf(e.line, e.col, "bevel() requires width > 0 and segs in 1..%d", mesh::MAX_BEVEL_SEGS);
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn bool str_is_none(String s) @local => @pool()
@@ -6751,7 +6806,7 @@ fn Value? EvalCtx.eval_op_shell(&self, Program* prog, Expr e, Value* target, Cal
 		self.set_error(e.line, e.col, "shell() failed: thickness must be > 0 and mesh must retain at least one face");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_op_solidify(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -6772,7 +6827,7 @@ fn Value? EvalCtx.eval_op_solidify(&self, Program* prog, Expr e, Value* target, 
 		self.set_error(e.line, e.col, "solidify() requires positive thickness on a non-empty mesh");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Vec3d? EvalCtx.parse_normal_or_axis_arg(&self, Program* prog, ExprId eid, sz line, sz col)
@@ -6849,7 +6904,7 @@ fn Value? EvalCtx.eval_op_bisect(&self, Program* prog, Expr e, Value* target, Ca
 		self.set_error(e.line, e.col, "bisect() requires a non-zero finite normal and finite offset");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 // --- Subdivision & Deformers ---
@@ -6908,7 +6963,7 @@ fn Value? EvalCtx.eval_op_subsurf(&self, Program* prog, Expr e, Value* target, C
 		}
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_op_subdivide(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -6933,7 +6988,7 @@ fn Value? EvalCtx.eval_op_subdivide(&self, Program* prog, Expr e, Value* target,
 		self.set_errorf(e.line, e.col, "subdivide() requires levels in 0..%d within face limit", mesh::MAX_DEFORM_SUBDIVS);
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_op_deform(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
@@ -7115,7 +7170,7 @@ fn Value? EvalCtx.eval_deform_bend(&self, Program* prog, Expr e, Value* target, 
 		self.set_error(e.line, e.col, "bend() requires axis != dir, finite angle, and subdivs in 0..4");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_deform_twist(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -7212,7 +7267,7 @@ fn Value? EvalCtx.eval_deform_twist(&self, Program* prog, Expr e, Value* target,
 		self.set_error(e.line, e.col, "twist() requires finite angle and subdivs in 0..4");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_deform_taper(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -7309,7 +7364,7 @@ fn Value? EvalCtx.eval_deform_taper(&self, Program* prog, Expr e, Value* target,
 		self.set_error(e.line, e.col, "taper() requires factor > 0 and subdivs in 0..4");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_deform_bulge(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -7406,7 +7461,7 @@ fn Value? EvalCtx.eval_deform_bulge(&self, Program* prog, Expr e, Value* target,
 		self.set_error(e.line, e.col, "bulge() requires amount > -0.95 and subdivs in 0..4");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_deform_lattice(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
@@ -7479,7 +7534,7 @@ fn Value? EvalCtx.eval_deform_lattice(&self, Program* prog, Expr e, Value* targe
 		self.set_error(e.line, e.col, "deform('lattice') received invalid corners or subdivs");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_deform_curve(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
@@ -7544,7 +7599,7 @@ fn Value? EvalCtx.eval_deform_curve(&self, Program* prog, Expr e, Value* target,
 		self.set_error(e.line, e.col, "deform('curve') requires a non-degenerate path (>= 2 points) and subdivs in 0..4");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_deform_displace(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -7602,7 +7657,7 @@ fn Value? EvalCtx.eval_deform_displace(&self, Program* prog, Expr e, Value* targ
 		self.set_error(e.line, e.col, "displace() requires finite amplitude, scale > 0, octaves in 1..16, and subdivs in 0..4");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 // --- UV Mapping & Atlas Operators ---
@@ -8154,7 +8209,7 @@ fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, C
 		{
 			PolyMesh? out = mesh::op_bool_batch(&target.mesh, other_mesh, offsets.array_view(), op, self.ev.allocator);
 			if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
-			return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+			return val_mesh_from(out, target, self.ev.allocator);
 		}
 		// Sequential evaluation for `INTERSECT` (where batch-merging cutters would union them) or custom options.
 		PolyMesh cur = target.mesh.clone(self.ev.allocator);
@@ -8170,7 +8225,7 @@ fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, C
 			cur.free();
 			cur = next;
 		}
-		return val_mesh(cur, self.ev.allocator, target.smooth_set, target.pivot_set);
+		return val_mesh_from(cur, target, self.ev.allocator);
 	}
 
 	if (has_single_at)
@@ -8180,12 +8235,12 @@ fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, C
 		mesh::op_move(&shifted, single_at.x, single_at.y, single_at.z);
 		PolyMesh? out = mesh::op_boolean(&target.mesh, &shifted, op, opts, self.ev.allocator);
 		if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
-		return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+		return val_mesh_from(out, target, self.ev.allocator);
 	}
 
 	PolyMesh? out = mesh::op_boolean(&target.mesh, other_mesh, op, opts, self.ev.allocator);
 	if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_op_simplify_coplanar(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -8214,7 +8269,7 @@ fn Value? EvalCtx.eval_op_simplify_coplanar(&self, Program* prog, Expr e, Value*
 		return EVAL_ERROR~;
 	}
 	PolyMesh out = mesh::op_merge_coplanar(&target.mesh, tol, self.ev.allocator);
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 
@@ -8620,7 +8675,7 @@ fn Value? EvalCtx.eval_op_decimate(&self, Program* prog, Expr e, Value* target, 
 		self.set_error(e.line, e.col, "decimate() requires ratio in (0, 1] or target_tris > 0, max_error >= 0, and angle in [0, 180]");
 		return EVAL_ERROR~;
 	}
-	return val_mesh(out, self.ev.allocator, target.smooth_set, target.pivot_set);
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 // --- SDF Primitives, Combinators, Modifiers, and Mesh Extraction ---

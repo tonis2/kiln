@@ -83,6 +83,7 @@ struct PartLintInfo
 	double texel_density_hint;  // sqrt(uv_coverage / surface_area) when both are positive
 	bool grounded;              // true when world bounds touch the y = 0 ground plane
 	bool supported;             // true when connected to a grounded part via CONTACT/INTERSECTING
+	ColliderMode collider;      // authored physics collider shape emitted during `.glb` export
 }
 
 <* Pairwise contact, intersection, or near-gap relation between two parts. *>
@@ -826,6 +827,7 @@ fn SceneLintReport lint_scene(
 				.texel_density_hint = texel_hint,
 				.grounded = grounded,
 				.supported = grounded,
+				.collider = part.mesh.collider,
 			});
 
 			report.total_parts++;

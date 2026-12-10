@@ -45,7 +45,7 @@ Channels:
   shaded (default), albedo, normal, roughness, metallic, ao, uv
 
 Colliders:
-  none (default), box, sphere, capsule, convex, coacd, mesh, auto`;
+  none (default), box, sphere, capsule, convex (quickhull), mesh`;
 
 fn void print_usage() @private
 {
@@ -411,7 +411,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	glb::ColliderMode? collider_mode = glb::parse_collider_mode(collider_str);
 	if (catch collider_mode)
 	{
-		io::eprintfn("error: invalid collider '%s' (expected none, box, sphere, capsule, convex, coacd, mesh, or auto)", collider_str);
+		io::eprintfn("error: invalid collider '%s' (expected none, box, sphere, capsule, convex, quickhull, or mesh)", collider_str);
 		return 1;
 	}
 

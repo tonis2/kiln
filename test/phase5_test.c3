@@ -594,60 +594,108 @@ fn void test_mcp_inspect_lint_and_export_colliders()
 	test::eq(saw_lint_gap, true);
 	test::eq(saw_lint_float, true);
 
-	// Reset and build a concave L-bracket to test MCP export with collider="coacd" and collider="box".
+	// Reset and author per-part colliders in `.kiln`, inspect via MCP, export authored/compound/override, and reject coacd/auto.
 	ev.reset();
 	Object* r_l = p5_rpc_call(
 		&srv,
 		`{"jsonrpc":"2.0","id":603,"method":"tools/call","params":{"name":"eval","arguments":{`
-		`"code":"import \"std/hardware.kiln\"\nbracket = bracket_l(0.8, 0.8, 0.4, 0.2) | ground()","preview":false}}}`
+		`"code":"import \"std/hardware.kiln\"\n`
+		`base = box(1.0, 0.4, 1.0) | ground() | collider(\"box\")\n`
+		`bracket = bracket_l(0.8, 0.8, 0.4, 0.2) | on(base) | collider(\"quickhull\")","preview":false}}}`
 	);
 	defer r_l.free();
 	Object* d_l = json::parse(mem, p5_text_payload(r_l))!!;
 	defer d_l.free();
 	test::eq(d_l.get_bool("ok")!!, true);
 
-	String coacd_path = "/tmp/kiln_p5_mcp_coacd.glb";
-	String box_path   = "/tmp/kiln_p5_mcp_box.glb";
-	defer (void)file::delete(coacd_path);
-	defer (void)file::delete(box_path);
-
-	Object* r_coacd = p5_rpc_call(
+	// MCP inspect reports per-part authored `collider` strings.
+	Object* r_insp_col = p5_rpc_call(
 		&srv,
-		`{"jsonrpc":"2.0","id":604,"method":"tools/call","params":{"name":"export","arguments":{`
-		`"path":"/tmp/kiln_p5_mcp_coacd.glb","collider":"coacd"}}}`
+		`{"jsonrpc":"2.0","id":604,"method":"tools/call","params":{"name":"inspect","arguments":{}}}`
 	);
-	defer r_coacd.free();
-	Object* d_coacd = json::parse(mem, p5_text_payload(r_coacd))!!;
-	defer d_coacd.free();
-	test::eq(d_coacd.get_bool("ok")!!, true);
-	test::ge(d_coacd.get_int("colliders")!!, 2);
-	test::ge(d_coacd.get_int("collider_meshes")!!, 2);
+	defer r_insp_col.free();
+	Object* d_insp_col = json::parse(mem, p5_text_payload(r_insp_col))!!;
+	defer d_insp_col.free();
+	Object* insp_parts = d_insp_col.get("parts")!!;
+	test::eq(insp_parts.get_len(), (sz)2);
+	test::eq(insp_parts.get_at(0).get_string("collider")!!, "box");
+	test::eq(insp_parts.get_at(1).get_string("collider")!!, "convex");
 
-	{
-		GltfStream s = gltf::open(coacd_path)!!;
-		defer s.close();
-		test::ge(s.gltf.colliders.len(), (sz)2);
-		test::gt(s.gltf.meshes.len(), (sz)1);
-	}
+	String authored_path = "/tmp/kiln_p5_mcp_authored.glb";
+	String merged_path   = "/tmp/kiln_p5_mcp_merged_compound.glb";
+	String qh_path       = "/tmp/kiln_p5_mcp_quickhull.glb";
+	defer (void)file::delete(authored_path);
+	defer (void)file::delete(merged_path);
+	defer (void)file::delete(qh_path);
 
-	Object* r_box = p5_rpc_call(
+	// Omitting `collider` emits per-part authored colliders automatically.
+	Object* r_auth = p5_rpc_call(
 		&srv,
 		`{"jsonrpc":"2.0","id":605,"method":"tools/call","params":{"name":"export","arguments":{`
-		`"path":"/tmp/kiln_p5_mcp_box.glb","collider":"box"}}}`
+		`"path":"/tmp/kiln_p5_mcp_authored.glb"}}}`
 	);
-	defer r_box.free();
-	Object* d_box = json::parse(mem, p5_text_payload(r_box))!!;
-	defer d_box.free();
-	test::eq(d_box.get_bool("ok")!!, true);
-	test::eq(d_box.get_int("colliders")!!, 1);
-
+	defer r_auth.free();
+	Object* d_auth = json::parse(mem, p5_text_payload(r_auth))!!;
+	defer d_auth.free();
+	test::eq(d_auth.get_bool("ok")!!, true);
+	test::eq(d_auth.get_int("colliders")!!, 2);
+	test::eq(d_auth.get_int("collider_meshes")!!, 1);
 	{
-		GltfStream s = gltf::open(box_path)!!;
+		GltfStream s = gltf::open(authored_path)!!;
 		defer s.close();
-		test::eq(s.gltf.colliders.len(), (sz)1);
+		test::eq(s.gltf.colliders.len(), (sz)2);
 		test::eq(s.gltf.shapes.len(), (sz)1);
 		test::eq(s.gltf.shapes[0].type, gltf::ShapeType.BOX);
 	}
+
+	// Merged export without `collider` emits 1 visual mesh + 2 compound child colliders.
+	Object* r_mrg = p5_rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":606,"method":"tools/call","params":{"name":"export","arguments":{`
+		`"path":"/tmp/kiln_p5_mcp_merged_compound.glb","merge":true}}}`
+	);
+	defer r_mrg.free();
+	Object* d_mrg = json::parse(mem, p5_text_payload(r_mrg))!!;
+	defer d_mrg.free();
+	test::eq(d_mrg.get_bool("ok")!!, true);
+	test::eq(d_mrg.get_int("nodes")!!, 1);
+	test::eq(d_mrg.get_int("colliders")!!, 2);
+	test::eq(d_mrg.get_int("collider_meshes")!!, 1);
+	{
+		GltfStream s = gltf::open(merged_path)!!;
+		defer s.close();
+		test::eq(s.gltf.colliders.len(), (sz)2);
+		test::eq(s.gltf.nodes[0].children.len(), (sz)2);
+	}
+
+	// Explicit `collider:"quickhull"` override works; `coacd` and `auto` are rejected cleanly.
+	Object* r_qh = p5_rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":607,"method":"tools/call","params":{"name":"export","arguments":{`
+		`"path":"/tmp/kiln_p5_mcp_quickhull.glb","collider":"quickhull"}}}`
+	);
+	defer r_qh.free();
+	Object* d_qh = json::parse(mem, p5_text_payload(r_qh))!!;
+	defer d_qh.free();
+	test::eq(d_qh.get_bool("ok")!!, true);
+	test::eq(d_qh.get_int("colliders")!!, 2);
+	test::eq(d_qh.get_int("collider_meshes")!!, 2);
+
+	Object* r_bad_coacd = p5_rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":608,"method":"tools/call","params":{"name":"export","arguments":{`
+		`"path":"/tmp/kiln_p5_mcp_bad.glb","collider":"coacd"}}}`
+	);
+	defer r_bad_coacd.free();
+	test::eq(r_bad_coacd.has_key("error"), true);
+
+	Object* r_bad_auto = p5_rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":609,"method":"tools/call","params":{"name":"export","arguments":{`
+		`"path":"/tmp/kiln_p5_mcp_bad.glb","collider":"auto"}}}`
+	);
+	defer r_bad_auto.free();
+	test::eq(r_bad_auto.has_key("error"), true);
 }
 
 // ============================================================================
@@ -691,7 +739,7 @@ fn void test_showcase_golem_invariants_bake_and_colliders()
 	defer rep.free();
 	test::eq(rep.issues.len(), (sz)0);
 
-	// Bake procedural PBR textures at 128px and export GLB with AUTO colliders.
+	// Bake procedural PBR textures at 128px and export GLB with QuickHull CONVEX colliders.
 	tex::SceneBakeOptions bake_opts = {
 		.bake = { .res = 128, .ao_samples = 8 },
 	};
@@ -704,7 +752,7 @@ fn void test_showcase_golem_invariants_bake_and_colliders()
 	GlbExportStats stats = glb::export_glb(
 		&ev.scene,
 		glb_path,
-		{ .baked = &baked, .collider_mode = AUTO }
+		{ .baked = &baked, .collider_mode = CONVEX }
 	)!!;
 	test::eq(stats.nodes, visible_parts);
 	test::gt(stats.colliders, (sz)0);

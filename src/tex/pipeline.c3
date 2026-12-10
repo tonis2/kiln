@@ -42,6 +42,7 @@ struct BakedPart
 {
 	String part_name;                    // owned by `BakedScene.allocator`
 	Vec3d pivot;                         // world export origin matching `part.mesh.pivot` (or `{0,0,0}` if merged)
+	mesh::ColliderMode collider;         // authored physics collider copied from `part.mesh.collider`
 	mesh::TriMesh tri;                   // triangulated local-space mesh with `uvs` and MikkTSpace `tangents`
 	List {mesh::MatId} mat_ids;          // distinct material IDs synthesized for this part (1:1 with `textures`)
 	List {BakedPbrTextures} textures;    // synthesized PBR texture sets matching `mat_ids`
@@ -476,6 +477,7 @@ fn BakedPart? bake_one_mesh(
 	BakedPart out = {
 		.part_name = part_name.copy(allocator),
 		.pivot = work_mesh.pivot,
+		.collider = work_mesh.collider,
 		.tri = work_mesh.triangulate(allocator),
 	};
 	out.mat_ids.init(allocator);
