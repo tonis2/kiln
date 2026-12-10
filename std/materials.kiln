@@ -30,48 +30,51 @@ def smart_moss(base, amount=0.48, scale=11.0, contrast=0.75, seed=0) {
       )
 }
 
-# Pipeable iron-oxide rust modifier with crevice blooms, pitted roughness, and downward streaks.
+# Pipeable iron-oxide rust modifier with strictly dielectric pitted corrosion, rough crust, and downward streaks.
 def smart_rust(base, amount=0.48, drips_amt=0.45, scale=10.0, contrast=0.78, seed=0) {
   pit = warped(scale, 0.65, seed=seed)
   crust = ridged(scale * 2.2, 3, seed=seed + 23)
+  pits = micro_pitting(scale * 5.5, 0.48, seed=seed + 41)
   base
     | layer(
-        color=clamp(pit * 0.62 + crust * 0.38, 0, 1)
+        color=clamp(pit * 0.58 + crust * 0.34 - pits * 0.22, 0, 1)
           | gradient([
-              (0.00, "#321409"),
-              (0.35, "#682810"),
-              (0.72, "#9c4318"),
-              (1.00, "#be6424")
+              (0.00, "#2c1108"),
+              (0.35, "#64260e"),
+              (0.72, "#9a4117"),
+              (1.00, "#bc6223")
             ]),
-        rough=clamp(0.76 + (1.0 - crust) * 0.20, 0.65, 0.98),
-        metal=0.04,
-        height=clamp(0.38 + pit * 0.14 + crust * 0.12, 0, 1),
-        bump=(crust - 0.5) * 0.08,
-        mask=mask_rust(cav=cavity, ao_in=ao, grunge=pit, drips_amt=drips_amt, level=amount, contrast=0.68, seed=seed),
+        rough=clamp(0.80 + (1.0 - crust) * 0.14 + pits * 0.06, 0.78, 0.98),
+        metal=0.0,
+        height=clamp(0.38 + pit * 0.14 + crust * 0.12 - pits * 0.18, 0, 1),
+        bump=(crust - 0.5) * 0.07 - pits * 0.055,
+        detail=(crust - 0.5) * 0.025 - pits * 0.038,
+        mask=mask_rust(cav=cavity, ao_in=ao, grunge=pit, drips_amt=drips_amt, level=amount, contrast=0.80, seed=seed),
         blend="height",
         height_contrast=contrast
       )
 }
 
-# Pipeable edge-chipping modifier exposing bare substrate with a subtle flaking primer rim on convex edges.
-def smart_edge_chip(base, under_color="#b8c0c8", under_rough=0.24, under_metal=0.92, curv=curvature, level=0.46, contrast=0.74, seed=0) {
+# Pipeable edge-chipping modifier exposing bare raw metal with a subtle dielectric primer rim on convex edges.
+def smart_edge_chip(base, under_color="#CFD4D9", under_rough=0.18, under_metal=1.0, curv=curvature, level=0.46, contrast=0.74, seed=0) {
   chip_noise = ridged(15.0, 3, seed=seed)
   chip_m = mask_edge_wear(curv=curv, wear=edge_wear, grunge=chip_noise, level=level, contrast=contrast, grunge_amount=0.58)
   base
     | layer(
         color="#9a9892",
-        rough=0.68,
+        rough=0.78,
+        metal=0.0,
         bump=0.015,
-        mask=smoothstep(0.05, 0.45, chip_m) * (1.0 - smoothstep(0.45, 0.85, chip_m)),
+        mask=smoothstep(0.06, 0.40, chip_m) * (1.0 - smoothstep(0.42, 0.76, chip_m)),
         opacity=0.45,
         color_blend="soft_light"
       )
     | layer(
-        color=under_color | tint("#ffffff", amount=chip_noise * 0.06),
-        rough=clamp(under_rough + (1.0 - chip_noise) * 0.10, 0.04, 0.98),
+        color=under_color | tint("#ffffff", amount=chip_noise * 0.05),
+        rough=clamp(under_rough + (1.0 - chip_noise) * 0.08, 0.04, 0.98),
         metal=clamp(under_metal, 0, 1),
         bump=-0.055,
-        mask=smoothstep(0.35, 0.78, chip_m)
+        mask=smoothstep(0.38, 0.66, chip_m)
       )
 }
 
@@ -149,58 +152,62 @@ def smart_stone_wall(scale=4.0, ratio=2.0, moss=0.35, seed=0) {
     | smart_moss(amount=moss, scale=scale * 2.5, contrast=0.76, seed=seed + 41)
 }
 
-# Weathered architectural bronze with brushed metallic base, height-blended teal verdigris patina, and burnished edge wear.
+# Weathered architectural bronze with measured metallic F0, dielectric crevice tarnish, height-blended verdigris patina, and burnished edges.
 def smart_aged_bronze(patina=0.52, wear=0.50, seed=0) {
-  grain = brushed(18.0, 4.0, 18.0, seed=seed)
-  mottle = fbm(7.5, 4, seed=seed + 19)
+  aniso = fbm_aniso(18.0, 4.0, 18.0, 4, seed=seed)
+  g_stain = grunge(7.5, seed=seed + 19)
   pat_noise = warped(9.0, 0.65, seed=seed + 37)
   a_in = ao
   c_in = cavity
+  tight_ao = clamp(contact_ao > 0.0001 ? contact_ao : a_in, 0, 1)
   crev = clamp(max(clamp(c_in, 0, 1), 1.0 - clamp(a_in, 0, 1)), 0, 1)
+  crev_tight = clamp(max(clamp(c_in, 0, 1), 1.0 - tight_ao), 0, 1)
   pbr(
-    color=clamp(mottle * 0.65 + grain * 0.35, 0, 1)
+    color=clamp(g_stain * 0.55 + aniso * 0.45, 0, 1)
       | gradient([
-          (0.00, "#2b1d12"),
-          (0.35, "#4d3420"),
-          (0.72, "#755131"),
-          (1.00, "#9b6f42")
+          (0.00, "#C9AC6B"),
+          (0.50, "#DEC486"),
+          (1.00, "#F2DC9E")
         ]),
-    rough=clamp(0.34 + (1.0 - grain) * 0.16 + mottle * 0.10, 0.22, 0.62),
-    metal=0.92,
-    height=clamp(0.46 + mottle * 0.16 + grain * 0.12, 0, 1)
+    rough=clamp(0.16 + g_stain * 0.20 + (1.0 - aniso) * 0.10, 0.16, 0.46),
+    metal=1.0,
+    height=clamp(0.50 + (aniso - 0.5) * 0.04 + (g_stain - 0.5) * 0.03, 0, 1),
+    detail=(aniso - 0.5) * 0.018
   )
     | layer(
-        color=clamp(pat_noise * 0.68 + mottle * 0.32, 0, 1)
-          | gradient([
-              (0.00, "#1c4a42"),
-              (0.38, "#2e7366"),
-              (0.75, "#4e9d8a"),
-              (1.00, "#7ec4b0")
-            ]),
-        rough=clamp(0.80 + (1.0 - pat_noise) * 0.15, 0.72, 0.96),
-        metal=0.05,
-        height=clamp(0.42 + pat_noise * 0.18, 0, 1),
-        bump=(pat_noise - 0.5) * 0.04,
-        mask=clamp(
-          crev * 0.58
-            + pat_noise * (0.36 + 0.40 * crev)
-            + clamp(bent_ny, 0, 1) * 0.18
-            + mask_drips(scale=6.5, length=1.35, cav=c_in, ao_in=a_in, level=clamp(patina * 0.90, 0, 1), contrast=0.66, seed=seed + 53) * 0.42,
-          0, 1
-        ) | hist_scan(pos=patina, contrast=0.70),
-        blend="height",
-        height_contrast=0.76
+        color="#231c10",
+        rough=0.86,
+        metal=0.0,
+        height=clamp(0.42 + g_stain * 0.06, 0, 1),
+        mask=smoothstep(0.32, 0.62, crev_tight * (0.65 + 0.55 * g_stain))
       )
     | layer(
-        color=clamp(grain * 0.60 + mottle * 0.40, 0, 1)
+        color=clamp(pat_noise * 0.68 + g_stain * 0.32, 0, 1)
           | gradient([
-              (0.00, "#b88a44"),
-              (0.55, "#d8ac5e"),
-              (1.00, "#efd088")
+              (0.00, "#2f685c"),
+              (0.55, "#4c897a"),
+              (1.00, "#6ca896")
             ]),
-        rough=clamp(0.18 + (1.0 - grain) * 0.10, 0.12, 0.32),
-        metal=0.97,
-        bump=0.02,
-        mask=mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(16.0, 3, seed=seed + 71), level=wear, contrast=0.74, grunge_amount=0.50)
+        rough=clamp(0.86 + (1.0 - pat_noise) * 0.08, 0.84, 0.96),
+        metal=0.0,
+        height=clamp(0.50 + pat_noise * 0.16, 0, 1),
+        bump=(pat_noise - 0.5) * 0.045,
+        detail=(pat_noise - 0.5) * 0.032,
+        mask=clamp(
+          crev * 0.68
+            + pat_noise * (0.12 + 0.44 * crev)
+            + clamp(bent_ny, 0, 1) * 0.22 * (0.35 + 0.65 * pat_noise)
+            + mask_drips(scale=6.5, length=1.35, cav=c_in, ao_in=a_in, level=clamp(patina * 0.85, 0, 1), contrast=0.76, seed=seed + 53) * 0.46,
+          0, 1
+        ) | hist_scan(pos=patina, contrast=0.82),
+        blend="height",
+        height_contrast=0.84
+      )
+    | layer(
+        color="#F7E4AD",
+        rough=clamp(0.14 + (1.0 - aniso) * 0.04, 0.12, 0.20),
+        metal=1.0,
+        bump=0.015,
+        mask=mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(16.0, 3, seed=seed + 71), level=wear, contrast=0.78, grunge_amount=0.45)
       )
 }

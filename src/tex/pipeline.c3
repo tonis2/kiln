@@ -266,22 +266,101 @@ fn void SharedOccluder.free(&self)
 	}
 }
 
-fn sz count_distinct_mesh_materials(mesh::Scene* scene, mesh::PolyMesh* m) @local => @pool()
+fn bool is_material_tileable(
+	mesh::MatId mid,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts) @local
 {
-	if (m.faces.len() == 0) return 0;
+	if (opts.override_shader != null) return opts.override_shader.tileable;
+	if (shaders != null && shaders.has_key(mid)) return shaders.get_ref(mid)!!.tileable;
+	return false;
+}
+
+fn void count_mesh_material_modes(
+	mesh::Scene* scene,
+	mesh::PolyMesh* m,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	sz* out_tileable,
+	sz* out_non_tileable) @local => @pool()
+{
+	*out_tileable = 0;
+	*out_non_tileable = 0;
+	if (m.faces.len() == 0) return;
 	bool[] seen = alloc::new_array(tmem, bool, scene.materials.len());
-	sz count = 0;
 	foreach (f : m.faces)
 	{
 		if (f.count < 3) continue;
 		mesh::MatId mid = normalize_scene_mat(scene, f.material);
-		if (!seen[(sz)mid])
+		if (seen[(sz)mid]) continue;
+		seen[(sz)mid] = true;
+		if (is_material_tileable(mid, shaders, opts))
 		{
-			seen[(sz)mid] = true;
-			count++;
+			(*out_tileable)++;
+		}
+		else
+		{
+			(*out_non_tileable)++;
 		}
 	}
-	return count;
+}
+
+fn void apply_tileable_box_uvs(
+	mesh::PolyMesh* m,
+	mesh::Scene* scene,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts) @local
+{
+	sz total_corners = m.face_verts.len();
+	if (total_corners == 0 || m.faces.len() == 0) return;
+
+	if (m.uvs.len() != total_corners)
+	{
+		m.uvs.clear();
+		m.uvs.reserve(total_corners);
+		for (sz i = 0; i < total_corners; i++) m.uvs.push({ 0.0f, 0.0f });
+	}
+
+	for (sz fi = 0; fi < m.faces.len(); fi++)
+	{
+		mesh::Face f = m.faces[fi];
+		if (f.count < 3) continue;
+		mesh::MatId mid = normalize_scene_mat(scene, f.material);
+		if (!is_material_tileable(mid, shaders, opts)) continue;
+
+		Vec3d n = m.face_normal(fi);
+		double ax = math::abs(n.x);
+		double ay = math::abs(n.y);
+		double az = math::abs(n.z);
+
+		// Bias slightly toward Y so 45-degree chamfered bevels share continuous top-down (x, z) grain.
+		bool use_y = ay >= ax * 0.85 && ay >= az * 0.85;
+		bool use_x = !use_y && ax >= az;
+
+		for (sz ci = 0; ci < f.count; ci++)
+		{
+			sz slot = f.start + ci;
+			Vec3d v = m.verts[m.face_verts[slot]];
+			float u;
+			float v_coord;
+			if (use_y)
+			{
+				u = (float)v.x;
+				v_coord = (float)v.z;
+			}
+			else if (use_x)
+			{
+				u = (float)v.z;
+				v_coord = (float)-v.y;
+			}
+			else
+			{
+				u = (float)v.x;
+				v_coord = (float)-v.y;
+			}
+			m.uvs[slot] = { u, v_coord };
+		}
+	}
 }
 
 fn BakedMaps*? lookup_or_bake_maps(
@@ -365,22 +444,34 @@ fn BakedPart? bake_one_mesh(
 	{
 		work_copy = src_mesh.clone(allocator);
 		cloned = true;
-		if (count_distinct_mesh_materials(scene, src_mesh) > 1)
+		sz n_tileable;
+		sz n_non_tileable;
+		count_mesh_material_modes(scene, src_mesh, shaders, opts, &n_tileable, &n_non_tileable);
+		if (n_non_tileable > 0)
 		{
-			foreach (&f : work_copy.faces)
+			if (n_tileable + n_non_tileable > 1)
 			{
-				f.material = normalize_scene_mat(scene, f.material);
+				foreach (&f : work_copy.faces)
+				{
+					f.material = normalize_scene_mat(scene, f.material);
+				}
+				// Pack each non-tileable material independently into its own full [0, 1]^2 atlas.
+				mesh::op_uv_unwrap_per_material(&work_copy, unwrap_angle, unwrap_margin)!;
+				per_material_atlas = true;
 			}
-			// Pack each material independently into its own full [0, 1]^2 atlas.
-			mesh::op_uv_unwrap_per_material(&work_copy, unwrap_angle, unwrap_margin)!;
-			per_material_atlas = true;
+			else
+			{
+				mesh::op_uv_unwrap(&work_copy, unwrap_angle, unwrap_margin)!;
+			}
 		}
-		else
+		if (n_tileable > 0)
 		{
-			mesh::op_uv_unwrap(&work_copy, unwrap_angle, unwrap_margin)!;
+			apply_tileable_box_uvs(&work_copy, scene, shaders, opts);
 		}
 		work_mesh = &work_copy;
 	}
+
+	uint tile_res = opts.bake.res > 0 ? math::clamp(opts.bake.res, MIN_BAKE_RES, MAX_BAKE_RES) : DEFAULT_BAKE_RES;
 
 	BakedPart out = {
 		.part_name = part_name.copy(allocator),
@@ -426,6 +517,14 @@ fn BakedPart? bake_one_mesh(
 				scene, mid, shaders, opts, &flat_prog, &owns_flat, allocator);
 			if (prog_ptr == null) continue;
 
+			if (prog_ptr.tileable)
+			{
+				BakedPbrTextures textures = synthesize_tileable_pbr(prog_ptr, tile_res, opts.synth, allocator);
+				out.mat_ids.push(mid);
+				out.textures.push(textures);
+				continue;
+			}
+
 			BakeOptions mat_bake = opts.bake;
 			mat_bake.filter_material = true;
 			mat_bake.material_filter = mid;
@@ -452,42 +551,55 @@ fn BakedPart? bake_one_mesh(
 	}
 
 	bool any_material_active = false;
+	bool any_non_tileable = false;
 	bool need_thickness = opts.bake.bake_thickness;
 	foreach (mid : distinct)
 	{
 		if (opts.override_shader != null)
 		{
 			any_material_active = true;
-			if (opts.override_shader.uses_thickness) need_thickness = true;
+			if (!opts.override_shader.tileable)
+			{
+				any_non_tileable = true;
+				if (opts.override_shader.uses_thickness) need_thickness = true;
+			}
 		}
 		else if (shaders != null && shaders.has_key(mid))
 		{
 			any_material_active = true;
 			TexProgram* sh = shaders.get_ref(mid)!!;
-			if (sh.uses_thickness) need_thickness = true;
+			if (!sh.tileable)
+			{
+				any_non_tileable = true;
+				if (sh.uses_thickness) need_thickness = true;
+			}
 		}
 		else if (!opts.skip_flat_materials)
 		{
 			any_material_active = true;
+			any_non_tileable = true;
 		}
 	}
 	if (!any_material_active) return out;
 
-	BakeOptions shared_bake = opts.bake;
-	shared_bake.bake_thickness = need_thickness;
-
 	BakedMaps local_maps;
 	defer local_maps.free();
-	BakedMaps* maps_ptr = lookup_or_bake_maps(
-		work_mesh,
-		&out.tri,
-		occluder,
-		shared_bake,
-		has_occluder_hash,
-		occluder_hash,
-		cache,
-		&local_maps,
-		allocator)!;
+	BakedMaps* maps_ptr = null;
+	if (any_non_tileable)
+	{
+		BakeOptions shared_bake = opts.bake;
+		shared_bake.bake_thickness = need_thickness;
+		maps_ptr = lookup_or_bake_maps(
+			work_mesh,
+			&out.tri,
+			occluder,
+			shared_bake,
+			has_occluder_hash,
+			occluder_hash,
+			cache,
+			&local_maps,
+			allocator)!;
+	}
 
 	foreach (mid : distinct)
 	{
@@ -499,7 +611,9 @@ fn BakedPart? bake_one_mesh(
 			scene, mid, shaders, opts, &flat_prog, &owns_flat, allocator);
 		if (prog_ptr == null) continue;
 
-		BakedPbrTextures textures = synthesize_pbr(maps_ptr, prog_ptr, opts.synth, allocator);
+		BakedPbrTextures textures = prog_ptr.tileable
+			? synthesize_tileable_pbr(prog_ptr, tile_res, opts.synth, allocator)
+			: synthesize_pbr(maps_ptr, prog_ptr, opts.synth, allocator);
 		out.mat_ids.push(mid);
 		out.textures.push(textures);
 	}

@@ -101,7 +101,7 @@ fn PresetParams default_preset_params(PresetKind kind)
 	switch (kind)
 	{
 		case RUSTED_STEEL:
-			p.color = { 0.55f, 0.57f, 0.60f };
+			p.color = { 0.78f, 0.80f, 0.83f };
 			p.rust = 0.58f;
 			p.wear = 0.45f;
 			p.grime = 0.35f;
@@ -113,19 +113,19 @@ fn PresetParams default_preset_params(PresetKind kind)
 			p.grime = 0.30f;
 			p.scratches = 0.35f;
 		case BRUSHED_STEEL:
-			p.color = { 0.68f, 0.70f, 0.73f };
+			p.color = { 0.79f, 0.81f, 0.84f };
 			p.rust = 0.05f;
 			p.wear = 0.25f;
 			p.grime = 0.28f;
 			p.scratches = 0.45f;
 		case WEATHERED_COPPER:
-			p.color = { 0.76f, 0.44f, 0.28f };
+			p.color = { 0.94f, 0.74f, 0.64f };
 			p.rust = 0.55f;
 			p.wear = 0.35f;
 			p.grime = 0.30f;
 			p.scratches = 0.25f;
 		case ANODIZED_ALUMINUM:
-			p.color = { 0.30f, 0.39f, 0.50f };
+			p.color = { 0.68f, 0.76f, 0.86f };
 			p.rust = 0.0f;
 			p.wear = 0.40f;
 			p.grime = 0.15f;
@@ -137,7 +137,7 @@ fn PresetParams default_preset_params(PresetKind kind)
 			p.grime = 0.50f;
 			p.scratches = 0.30f;
 		case CAST_IRON:
-			p.color = { 0.19f, 0.20f, 0.21f };
+			p.color = { 0.74f, 0.76f, 0.79f };
 			p.rust = 0.20f;
 			p.wear = 0.50f;
 			p.grime = 0.35f;
@@ -588,24 +588,29 @@ fn PbrSample eval_rusted_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust
 	float eff_cav = effective_cavity(ctx);
 	float vert = vertical_factor(ctx.normal);
 
-	float brush = kmath::brushed3(p, { 5.0f, 40.0f, 40.0f }, seed + 11u);
+	float brush = kmath::fbm_aniso3(p, { 4.5f, 34.0f, 34.0f }, 4, seed + 11u);
 	float sc = kmath::scratches3(p, 12.0f, seed + 23u) * scratch_amt;
+	float grunge = kmath::grunge_stains3(p, 5.5f, seed + 29u);
 	float n_macro = kmath::warped_fbm3(p * 3.2f, 0.50f, 4, seed + 37u);
 	float n_detail = kmath::ridged3(p * 9.5f, 3, seed + 53u);
+	float pits = kmath::micro_pitting3(p, 52.0f, 0.42f, seed + 61u);
 	Vec2f wor = kmath::worley3(p * 7.5f, seed + 71u);
 	float drip = kmath::drips3(p, 4.6f, 1.45f, seed + 89u);
 
-	// Brushed metallic steel base
-	Vec3f steel_col = base_col * (0.86f + 0.24f * brush);
-	steel_col = steel_col.lerp({ 0.80f, 0.82f, 0.85f }, sc * 0.65f);
-	float steel_r = math::clamp(0.24f + 0.14f * (1.0f - brush) + 0.08f * sc, 0.14f, 0.65f);
-	float steel_h = (brush - 0.5f) * 0.032f - sc * 0.055f;
+	// Bright physical steel F0; surface aging is driven by roughness breakup rather than dark albedo.
+	Vec3f burnish_col = clamp_rgb(base_col * 1.08f + (Vec3f){ 0.03f, 0.03f, 0.04f });
+	Vec3f steel_col = clamp_rgb(base_col * (0.95f + 0.09f * brush));
+	steel_col = steel_col.lerp(burnish_col, sc * 0.55f);
+	float steel_r = math::clamp(0.19f + 0.14f * (1.0f - brush) + 0.13f * grunge + 0.06f * sc, 0.14f, 0.52f);
+	float steel_h = 0.020f + (brush - 0.5f) * 0.016f - sc * 0.034f;
+	float steel_detail = (brush - 0.5f) * 0.020f - sc * 0.030f;
 
 	// Rust blooms concentrate in cavities, occluded creases, Worley pockets, and -Y oxide drips.
 	float rust_drip = drip * vert * (0.35f + 0.65f * math::clamp(eff_cav + (1.0f - ctx.ao) * 0.65f, 0.0f, 1.0f));
-	float rust_field = n_macro * 0.44f + (1.0f - wor.x) * 0.24f + eff_cav * 0.48f + (1.0f - ctx.ao) * 0.24f + rust_drip * 0.48f;
+	float rust_field = n_macro * 0.42f + (1.0f - wor.x) * 0.22f + eff_cav * 0.50f + (1.0f - ctx.ao) * 0.26f + rust_drip * 0.46f;
+	float rust_lo = 0.56f - 0.34f * rust;
 	float rust_mask = rust > 0.001f
-		? kmath::smoothstep_f(0.50f - 0.34f * rust, 0.78f - 0.26f * rust, rust_field)
+		? kmath::smoothstep_f(rust_lo, rust_lo + 0.15f, rust_field)
 		: 0.0f;
 
 	Vec3f rust_dark = { 0.20f, 0.07f, 0.03f };
@@ -613,26 +618,32 @@ fn PbrSample eval_rusted_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust
 	Vec3f rust_orange = { 0.64f, 0.27f, 0.08f };
 	Vec3f rust_col = rust_dark.lerp(rust_mid, kmath::smoothstep_f(0.20f, 0.65f, n_detail));
 	rust_col = rust_col.lerp(rust_orange, kmath::smoothstep_f(0.45f, 0.88f, n_detail * 0.55f + rust_drip * 0.55f));
-	float pit = (1.0f - wor.x) * 0.09f + (n_detail - 0.5f) * 0.065f;
-	float rust_h = -0.065f - pit * 0.75f + (n_macro - 0.5f) * 0.05f;
+	rust_col *= (1.0f - pits * 0.32f);
+	float pit_depth = (1.0f - wor.x) * 0.085f + (n_detail - 0.5f) * 0.060f + pits * 0.065f;
+	float rust_h = -0.070f - pit_depth * 0.78f + (n_macro - 0.5f) * 0.045f;
+	float rust_detail = (n_detail - 0.5f) * 0.030f - pits * 0.045f;
 
-	// Burnished bare steel cuts back through crusty oxide on convex edges and ridges.
-	float edge_burnish = kmath::smoothstep_f(0.20f, 0.72f, eff_wear * (0.65f + 0.50f * n_detail)) * kmath::smoothstep_f(0.0f, 0.60f, wear);
-	float eff_rust = rust_mask * (1.0f - edge_burnish * 0.85f);
+	// Burnished bare steel cuts cleanly back through crusty dielectric oxide on convex edges.
+	float edge_burnish = kmath::smoothstep_f(0.22f, 0.68f, eff_wear * (0.65f + 0.50f * n_detail)) * kmath::smoothstep_f(0.0f, 0.60f, wear);
+	float eff_rust = rust_mask * (1.0f - edge_burnish * 0.92f);
+	float rust_dielectric = kmath::smoothstep_f(0.18f, 0.45f, eff_rust);
 
 	Vec3f col = steel_col.lerp(rust_col, eff_rust);
-	float rough = kmath::lerp_f(steel_r, 0.85f + 0.10f * n_macro, eff_rust);
-	float metal = kmath::lerp_f(0.96f, 0.0f, kmath::smoothstep_f(0.12f, 0.65f, eff_rust));
+	float rough = kmath::lerp_f(steel_r, 0.84f + 0.10f * n_macro + 0.04f * pits, eff_rust);
+	float metal = kmath::lerp_f(1.0f, 0.0f, rust_dielectric);
 	float h = kmath::lerp_f(steel_h, rust_h, eff_rust);
+	float detail_b = kmath::lerp_f(steel_detail, rust_detail, eff_rust);
 
-	// Bright glossy edge burnish + dark crevice grime
-	col = col.lerp({ 0.80f, 0.82f, 0.86f }, edge_burnish * 0.65f);
-	rough = kmath::lerp_f(rough, 0.18f, edge_burnish * 0.78f);
-	metal = kmath::lerp_f(metal, 0.97f, edge_burnish * 0.82f);
+	// Bright glossy edge burnish
+	col = col.lerp(burnish_col, edge_burnish * 0.72f);
+	rough = kmath::lerp_f(rough, 0.14f, edge_burnish * 0.82f);
+	metal = kmath::lerp_f(metal, 1.0f, kmath::smoothstep_f(0.20f, 0.55f, edge_burnish));
 
-	float dirt = math::clamp(eff_cav * grime * (0.50f + 0.50f * n_macro), 0.0f, 1.0f);
-	col = col.lerp({ 0.08f, 0.07f, 0.06f }, dirt * 0.55f);
-	rough = kmath::lerp_f(rough, 0.92f, dirt * 0.45f);
+	// Crisp dielectric crevice grime drops metallic to 0 rather than darkening metal F0.
+	float dirt = kmath::smoothstep_f(0.20f, 0.52f, eff_cav * grime * (0.50f + 0.50f * n_macro));
+	col = col.lerp({ 0.09f, 0.08f, 0.07f }, dirt * 0.84f);
+	rough = kmath::lerp_f(rough, 0.90f, dirt * 0.88f);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.15f, 0.45f, dirt));
 
 	return {
 		.albedo = clamp_rgb(col),
@@ -641,6 +652,8 @@ fn PbrSample eval_rusted_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust
 		.metallic = math::clamp(metal, 0.0f, 1.0f),
 		.ao = 1.0f,
 		.height = h,
+		.detail_bump = detail_b,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -662,45 +675,47 @@ fn PbrSample eval_painted_metal(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rus
 
 	Vec3f paint_col = base_col * (0.91f + 0.16f * mottle_s);
 	float paint_r = 0.28f + 0.16f * smudge_s + 0.06f * (1.0f - mottle_s) + 0.03f * orange_peel + 0.14f * sc;
-	float paint_h = 0.12f + (orange_peel - 0.5f) * 0.022f - sc * 0.055f;
+	float paint_h = 0.12f + (orange_peel - 0.5f) * 0.018f - sc * 0.048f;
+	float paint_detail = (orange_peel - 0.5f) * 0.022f - sc * 0.028f;
 
-	// Two-stage chipped paint: pale matte primer perimeter ring around shiny scratched bare steel.
+	// Two-stage chipped paint: pale matte dielectric primer rim around bright bare steel.
 	float chip_drive = eff_wear * (0.42f + 0.98f * wear) * (0.42f + 0.88f * ridge) + sc * 0.40f * wear;
-	float primer_mask = kmath::smoothstep_f(0.28f, 0.38f, chip_drive);
-	float bare_mask = kmath::smoothstep_f(0.40f, 0.54f, chip_drive);
+	float primer_mask = kmath::smoothstep_f(0.28f, 0.37f, chip_drive);
+	float bare_mask = kmath::smoothstep_f(0.39f, 0.51f, chip_drive);
 
-	Vec3f primer_col = (Vec3f){ 0.62f, 0.62f, 0.60f } * (0.92f + 0.14f * smudge);
-	float steel_brush = kmath::brushed3(p, { 7.0f, 42.0f, 42.0f }, seed + 79u);
-	Vec3f steel_col = (Vec3f){ 0.68f, 0.70f, 0.74f } * (0.88f + 0.22f * steel_brush);
+	Vec3f primer_col = (Vec3f){ 0.64f, 0.64f, 0.62f } * (0.92f + 0.14f * smudge);
+	float steel_brush = kmath::fbm_aniso3(p, { 6.5f, 38.0f, 38.0f }, 4, seed + 79u);
+	Vec3f steel_col = clamp_rgb((Vec3f){ 0.80f, 0.82f, 0.85f } * (0.95f + 0.09f * steel_brush));
 
 	Vec3f col = paint_col.lerp(primer_col, primer_mask);
 	col = col.lerp(steel_col, bare_mask);
 	// Hairline scratches scuff intact paint slightly even where they do not reach steel.
 	col = col.lerp(primer_col, sc * (1.0f - primer_mask) * 0.24f);
 
-	float rough = kmath::lerp_f(paint_r, 0.74f, primer_mask);
-	rough = kmath::lerp_f(rough, 0.21f + 0.08f * (1.0f - steel_brush) + 0.10f * sc, bare_mask);
-	float metal = kmath::lerp_f(0.04f, 0.06f, primer_mask);
-	metal = kmath::lerp_f(metal, 0.94f, bare_mask);
+	float rough = kmath::lerp_f(paint_r, 0.78f, primer_mask);
+	rough = kmath::lerp_f(rough, 0.18f + 0.09f * (1.0f - steel_brush) + 0.08f * sc, bare_mask);
+	float metal = kmath::lerp_f(0.0f, 1.0f, kmath::smoothstep_f(0.18f, 0.48f, bare_mask));
 	float h = kmath::lerp_f(paint_h, 0.045f, primer_mask);
-	h = kmath::lerp_f(h, -0.055f - sc * 0.05f, bare_mask);
+	h = kmath::lerp_f(h, -0.055f - sc * 0.045f, bare_mask);
+	float detail_b = kmath::lerp_f(paint_detail, (steel_brush - 0.5f) * 0.016f - sc * 0.025f, bare_mask);
 
-	// Vertical -Y oil and grime streaks leaking beneath cavities and bolts
-	float oil_streak = drip * vert * grime * math::clamp(eff_cav * 0.90f + (1.0f - ctx.ao) * 0.65f, 0.0f, 1.0f);
-	col = col.lerp({ 0.09f, 0.08f, 0.07f }, oil_streak * 0.62f);
-	rough = kmath::lerp_f(rough, 0.44f, oil_streak * 0.45f);
-	metal = kmath::lerp_f(metal, 0.10f, oil_streak * 0.55f);
+	// Vertical -Y dielectric oil and grime streaks leaking beneath cavities and bolts
+	float oil_streak = kmath::smoothstep_f(0.16f, 0.50f, drip * vert * grime * math::clamp(eff_cav * 0.90f + (1.0f - ctx.ao) * 0.65f, 0.0f, 1.0f));
+	col = col.lerp({ 0.09f, 0.08f, 0.07f }, oil_streak * 0.76f);
+	rough = kmath::lerp_f(rough, 0.44f, oil_streak * 0.65f);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.15f, 0.45f, oil_streak));
 
-	// Optional touch of rust in deep crevices and exposed chips
-	float cav_rust = math::clamp((eff_cav * 0.85f + bare_mask * 0.30f) * rust * kmath::fbm3(p * 7.5f, 3, seed + 97u) * 1.45f, 0.0f, 1.0f);
-	col = col.lerp({ 0.40f, 0.16f, 0.06f }, cav_rust * 0.78f);
-	rough = kmath::lerp_f(rough, 0.88f, cav_rust * 0.75f);
-	metal = kmath::lerp_f(metal, 0.0f, cav_rust * 0.85f);
+	// Optional dielectric iron-oxide rust in deep crevices and exposed chips
+	float cav_rust = kmath::smoothstep_f(0.18f, 0.50f, (eff_cav * 0.85f + bare_mask * 0.30f) * rust * kmath::fbm3(p * 7.5f, 3, seed + 97u) * 1.45f);
+	col = col.lerp({ 0.42f, 0.16f, 0.06f }, cav_rust * 0.88f);
+	rough = kmath::lerp_f(rough, 0.89f, cav_rust * 0.88f);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.15f, 0.42f, cav_rust));
 
-	// Crevice grime
-	float dirt = math::clamp((eff_cav * 0.85f + (1.0f - ctx.ao) * 0.25f) * grime * (0.55f + 0.45f * mottle), 0.0f, 1.0f);
-	col = col.lerp({ 0.10f, 0.09f, 0.08f }, dirt * 0.65f);
-	rough = kmath::lerp_f(rough, 0.88f, dirt * 0.55f);
+	// Dielectric crevice grime
+	float dirt = kmath::smoothstep_f(0.18f, 0.52f, (eff_cav * 0.85f + (1.0f - ctx.ao) * 0.25f) * grime * (0.55f + 0.45f * mottle));
+	col = col.lerp({ 0.10f, 0.09f, 0.08f }, dirt * 0.82f);
+	rough = kmath::lerp_f(rough, 0.90f, dirt * 0.85f);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.15f, 0.45f, dirt));
 
 	return {
 		.albedo = clamp_rgb(col),
@@ -709,6 +724,8 @@ fn PbrSample eval_painted_metal(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rus
 		.metallic = math::clamp(metal, 0.0f, 1.0f),
 		.ao = 1.0f,
 		.height = h,
+		.detail_bump = detail_b,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -719,37 +736,41 @@ fn PbrSample eval_brushed_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rus
 	float vert = vertical_factor(ctx.normal);
 
 	Vec3f w = triplanar_weights(ctx.normal);
-	float bx = kmath::brushed3(p, { 36.0f, 36.0f, 4.5f }, seed + 11u);
-	float by = kmath::brushed3(p, { 4.5f, 36.0f, 36.0f }, seed + 23u);
-	float bz = kmath::brushed3(p, { 4.5f, 36.0f, 36.0f }, seed + 37u);
+	float bx = kmath::fbm_aniso3(p, { 34.0f, 34.0f, 3.8f }, 4, seed + 11u);
+	float by = kmath::fbm_aniso3(p, { 3.8f, 34.0f, 34.0f }, 4, seed + 23u);
+	float bz = kmath::fbm_aniso3(p, { 3.8f, 34.0f, 34.0f }, 4, seed + 37u);
 	float brush = bx * w.x + by * w.y + bz * w.z;
 
-	float sheen = kmath::fbm3(p * 3.8f, 3, seed + 47u);
+	float grunge = kmath::grunge_stains3(p, 4.5f, seed + 47u);
 	float sc = kmath::scratches3(p, 15.0f, seed + 53u) * scratch_amt;
 	float oil = kmath::fbm3(p * 5.5f, 3, seed + 71u);
 	float drip = kmath::drips3(p, 5.5f, 1.35f, seed + 89u);
 
-	float sheen_s = kmath::smoothstep_f(0.28f, 0.72f, sheen);
-	float edge_gleam = kmath::smoothstep_f(0.18f, 0.68f, eff_wear * (0.70f + 0.45f * brush)) * kmath::smoothstep_f(0.0f, 0.45f, wear);
-	Vec3f col = base_col * (0.86f + 0.24f * brush) * (0.94f + 0.12f * sheen_s);
-	col = col.lerp({ 0.88f, 0.90f, 0.93f }, sc * 0.55f + edge_gleam * 0.48f);
-	float rough = 0.18f + 0.14f * (1.0f - brush) + 0.10f * (1.0f - sheen_s) + 0.12f * sc;
-	rough = kmath::lerp_f(rough, 0.15f, edge_gleam * 0.70f);
-	float metal = 0.97f;
-	float h = (brush - 0.5f) * 0.068f - sc * 0.075f;
+	float brush_s = kmath::smoothstep_f(0.28f, 0.72f, brush);
+	float edge_gleam = kmath::smoothstep_f(0.20f, 0.66f, eff_wear * (0.70f + 0.45f * brush_s)) * kmath::smoothstep_f(0.0f, 0.45f, wear);
+	Vec3f gleam_col = clamp_rgb(base_col * 1.08f + (Vec3f){ 0.04f, 0.04f, 0.05f });
+	Vec3f col = clamp_rgb(base_col * (0.94f + 0.10f * brush_s));
+	col = col.lerp(gleam_col, sc * 0.45f + edge_gleam * 0.55f);
+	float rough = 0.16f + 0.13f * (1.0f - brush_s) + 0.12f * grunge + 0.07f * sc;
+	rough = kmath::lerp_f(rough, 0.13f, edge_gleam * 0.78f);
+	float metal = 1.0f;
+	// Clean directional brushing grooves with crisp micro-scratches and zero isotropic sandpaper noise.
+	float h = (brush_s - 0.5f) * 0.038f - sc * 0.052f;
+	float detail_b = (brush_s - 0.5f) * 0.024f - sc * 0.034f;
 
-	// Oiled crevice darkening + subtle vertical oil runs
+	// Crisp dielectric crevice oil/grime buildup + vertical oil runs
 	float oil_drip = drip * vert * math::clamp(eff_cav * 0.90f + (1.0f - ctx.ao) * 0.55f, 0.0f, 1.0f);
-	float crevice = math::clamp((eff_cav * 0.92f + (1.0f - ctx.ao) * 0.35f + oil_drip * 0.45f) * kmath::smoothstep_f(0.0f, 0.45f, grime) * (0.60f + 0.40f * oil), 0.0f, 1.0f);
-	col = col.lerp({ 0.10f, 0.10f, 0.11f }, crevice * 0.74f);
-	rough = kmath::lerp_f(rough, 0.52f, crevice * 0.65f);
-	metal = kmath::lerp_f(metal, 0.32f, crevice * 0.68f);
+	float crev_raw = (eff_cav * 0.92f + (1.0f - ctx.ao) * 0.35f + oil_drip * 0.45f) * kmath::smoothstep_f(0.0f, 0.45f, grime) * (0.60f + 0.40f * oil);
+	float crevice = kmath::smoothstep_f(0.22f, 0.54f, crev_raw);
+	col = col.lerp({ 0.10f, 0.10f, 0.11f }, crevice * 0.86f);
+	rough = kmath::lerp_f(rough, 0.82f, crevice * 0.85f);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.16f, 0.46f, crevice));
 
-	// Light surface tarnish if rust > 0
-	float tarnish = math::clamp((eff_cav + oil_drip * 0.50f) * rust * oil, 0.0f, 1.0f);
-	col = col.lerp({ 0.38f, 0.19f, 0.09f }, tarnish * 0.58f);
-	rough = kmath::lerp_f(rough, 0.82f, tarnish * 0.60f);
-	metal = kmath::lerp_f(metal, 0.10f, tarnish * 0.70f);
+	// Optional dielectric surface rust in crevices if rust > 0
+	float tarnish = kmath::smoothstep_f(0.20f, 0.52f, (eff_cav + oil_drip * 0.50f) * rust * oil * 1.4f);
+	col = col.lerp({ 0.40f, 0.18f, 0.08f }, tarnish * 0.86f);
+	rough = kmath::lerp_f(rough, 0.88f, tarnish * 0.88f);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.15f, 0.45f, tarnish));
 
 	return {
 		.albedo = clamp_rgb(col),
@@ -758,6 +779,8 @@ fn PbrSample eval_brushed_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rus
 		.metallic = math::clamp(metal, 0.0f, 1.0f),
 		.ao = 1.0f,
 		.height = h,
+		.detail_bump = detail_b,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -767,48 +790,56 @@ fn PbrSample eval_weathered_copper(EvalCtx* ctx, Vec3f base_col, Vec3f p, float 
 	float eff_cav = effective_cavity(ctx);
 	float vert = vertical_factor(ctx.normal);
 
-	float warp = kmath::warped_fbm3(p * 3.0f, 0.65f, 4, seed + 17u);
+	float warp = kmath::warped_fbm3(p * 3.0f, 0.60f, 4, seed + 17u);
+	float grunge = kmath::grunge_stains3(p, 5.5f, seed + 31u);
 	float fine = kmath::fbm3(p * 18.0f, 3, seed + 47u);
 	float sc = kmath::scratches3(p, 13.0f, seed + 61u) * scratch_amt;
 	float drip = kmath::drips3(p, 4.4f, 1.55f, seed + 83u);
 
-	// Warm aged bronze/copper base
+	// Bright warm physical copper F0; aging reads naturally through roughness variation.
 	float warp_s = kmath::smoothstep_f(0.28f, 0.72f, warp);
-	Vec3f dark_copper = base_col * (Vec3f){ 0.46f, 0.42f, 0.40f };
-	Vec3f col = dark_copper.lerp(base_col, 0.38f + 0.62f * warp_s);
-	float rough = 0.20f + 0.22f * (1.0f - warp_s) + 0.07f * (1.0f - fine) + 0.10f * sc;
-	float metal = 0.96f;
-	float h = (warp - 0.5f) * 0.045f + (fine - 0.5f) * 0.025f - sc * 0.045f;
+	Vec3f aged_copper = base_col * (Vec3f){ 0.92f, 0.86f, 0.82f };
+	Vec3f bright_copper = clamp_rgb(base_col * (Vec3f){ 1.04f, 1.07f, 1.12f });
+	Vec3f col = aged_copper.lerp(bright_copper, 0.35f + 0.65f * warp_s);
+	float rough = 0.16f + 0.16f * (1.0f - warp_s) + 0.14f * grunge + 0.06f * sc;
+	float metal = 1.0f;
+	float copper_h = (warp - 0.5f) * 0.028f - sc * 0.036f;
+	float copper_detail = (fine - 0.5f) * 0.010f - sc * 0.024f;
 
 	// Verdigris patina collects in cavities, upward faces, and vertical -Y rain drips.
 	float drip_run = drip * vert * (0.50f + 0.50f * math::clamp(eff_cav + (1.0f - ctx.ao) * 0.70f, 0.0f, 1.0f));
-	float up_bias = math::max(0.0f, ctx.normal.y) * 0.36f + kmath::smoothstep_f(0.35f, 0.95f, ctx.bbox.y) * 0.20f * warp;
-	float pat_field = eff_cav * 0.62f + drip_run * 0.76f + up_bias + (1.0f - ctx.ao) * 0.24f;
+	float up_bias = math::max(0.0f, ctx.normal.y) * 0.34f + kmath::smoothstep_f(0.35f, 0.95f, ctx.bbox.y) * 0.18f * warp;
+	float pat_field = eff_cav * 0.64f + drip_run * 0.76f + up_bias + (1.0f - ctx.ao) * 0.24f;
+	float pat_lo = 0.54f - 0.34f * rust;
 	float patina = rust > 0.001f
-		? kmath::smoothstep_f(0.50f - 0.34f * rust, 0.82f - 0.26f * rust, pat_field)
+		? kmath::smoothstep_f(pat_lo, pat_lo + 0.16f, pat_field)
 		: 0.0f;
 
-	// Shiny burnished copper ridges cut cleanly back through chalky matte patina.
-	float edge_polish = kmath::smoothstep_f(0.18f, 0.68f, eff_wear * (0.68f + 0.45f * warp)) * kmath::smoothstep_f(0.0f, 0.50f, wear);
-	patina *= (1.0f - edge_polish * 0.88f);
+	// Shiny burnished copper ridges cut cleanly back through chalky matte dielectric patina.
+	float edge_polish = kmath::smoothstep_f(0.18f, 0.66f, eff_wear * (0.68f + 0.45f * warp)) * kmath::smoothstep_f(0.0f, 0.50f, wear);
+	patina *= (1.0f - edge_polish * 0.92f);
 
-	Vec3f teal_deep = { 0.18f, 0.48f, 0.43f };
-	Vec3f teal_chalk = { 0.44f, 0.72f, 0.61f };
+	Vec3f teal_deep = { 0.18f, 0.44f, 0.39f };
+	Vec3f teal_chalk = { 0.44f, 0.70f, 0.60f };
 	Vec3f pat_col = teal_deep.lerp(teal_chalk, kmath::smoothstep_f(0.25f, 0.80f, fine * 0.65f + drip * 0.35f));
 
 	col = col.lerp(pat_col, patina);
-	rough = kmath::lerp_f(rough, 0.84f + 0.10f * fine, patina);
-	metal = kmath::lerp_f(metal, 0.02f, kmath::smoothstep_f(0.12f, 0.62f, patina));
-	h += patina * (0.055f + 0.035f * fine);
+	rough = kmath::lerp_f(rough, 0.85f + 0.10f * fine, patina);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.18f, 0.44f, patina));
+	float h = copper_h + patina * (0.050f + 0.030f * fine);
+	float detail_b = kmath::lerp_f(copper_detail, (fine - 0.5f) * 0.032f, patina);
 
-	// Burnished edge highlight + dark crevice tarnish
-	col = col.lerp(clamp_rgb(base_col * 1.26f + (Vec3f){ 0.05f, 0.03f, 0.01f }), edge_polish * 0.65f);
-	rough = kmath::lerp_f(rough, 0.17f, edge_polish * 0.78f);
-	metal = kmath::lerp_f(metal, 0.98f, edge_polish * 0.80f);
+	// Bright burnished copper edge highlight
+	Vec3f edge_col = clamp_rgb(base_col * (Vec3f){ 1.06f, 1.12f, 1.18f });
+	col = col.lerp(edge_col, edge_polish * 0.76f);
+	rough = kmath::lerp_f(rough, 0.14f, edge_polish * 0.84f);
+	metal = kmath::lerp_f(metal, 1.0f, kmath::smoothstep_f(0.20f, 0.55f, edge_polish));
 
-	float dirt = math::clamp(eff_cav * grime * (0.55f + 0.45f * warp), 0.0f, 1.0f);
-	col = col.lerp({ 0.09f, 0.07f, 0.06f }, dirt * 0.50f);
-	rough = kmath::lerp_f(rough, 0.86f, dirt * 0.45f);
+	// Crisp dielectric dark-umber crevice grime
+	float dirt = kmath::smoothstep_f(0.20f, 0.54f, eff_cav * grime * (0.55f + 0.45f * warp));
+	col = col.lerp({ 0.10f, 0.08f, 0.06f }, dirt * 0.82f);
+	rough = kmath::lerp_f(rough, 0.88f, dirt * 0.88f);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.16f, 0.46f, dirt));
 
 	return {
 		.albedo = clamp_rgb(col),
@@ -817,6 +848,8 @@ fn PbrSample eval_weathered_copper(EvalCtx* ctx, Vec3f base_col, Vec3f p, float 
 		.metallic = math::clamp(metal, 0.0f, 1.0f),
 		.ao = 1.0f,
 		.height = h,
+		.detail_bump = detail_b,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -833,25 +866,27 @@ fn PbrSample eval_anodized_aluminum(EvalCtx* ctx, Vec3f base_col, Vec3f p, float
 	float drip = kmath::drips3(p, 5.5f, 1.30f, seed + 83u);
 
 	float handle_s = kmath::smoothstep_f(0.28f, 0.72f, handle);
-	Vec3f col = base_col * (0.93f + 0.12f * mottle);
-	float rough = 0.26f + 0.08f * (1.0f - bead_fine) + 0.09f * handle_s;
-	float metal = 0.88f;
-	float h = (bead_fine - 0.5f) * 0.048f;
+	Vec3f col = clamp_rgb(base_col * (0.96f + 0.07f * mottle));
+	float rough = 0.25f + 0.07f * (1.0f - bead_fine) + 0.08f * handle_s;
+	float metal = 0.96f;
+	float h = (bead_fine - 0.5f) * 0.024f;
+	float detail_b = (bead_fine - 0.5f) * 0.026f;
 
-	// Bright raw silver aluminum scuffs along sharp edges, bevels, and micro-scratches.
-	float edge_scuff = kmath::smoothstep_f(0.18f, 0.66f, eff_wear * (0.65f + 0.55f * mottle)) * kmath::smoothstep_f(0.0f, 0.55f, wear);
-	float scuff = math::clamp(math::max(edge_scuff, kmath::smoothstep_f(0.25f, 0.68f, sc * 0.85f)), 0.0f, 1.0f);
-	col = col.lerp({ 0.85f, 0.87f, 0.90f }, scuff * 0.88f);
-	rough = kmath::lerp_f(rough, 0.17f, scuff * 0.80f);
-	metal = kmath::lerp_f(metal, 0.98f, scuff * 0.88f);
-	h -= scuff * 0.035f + sc * 0.065f;
+	// Bright raw silver aluminum F0 scuffs along sharp edges, bevels, and micro-scratches.
+	float edge_scuff = kmath::smoothstep_f(0.20f, 0.62f, eff_wear * (0.65f + 0.55f * mottle)) * kmath::smoothstep_f(0.0f, 0.55f, wear);
+	float scuff = math::clamp(math::max(edge_scuff, kmath::smoothstep_f(0.25f, 0.62f, sc * 0.85f)), 0.0f, 1.0f);
+	col = col.lerp({ 0.91f, 0.93f, 0.95f }, scuff * 0.92f);
+	rough = kmath::lerp_f(rough, 0.15f, scuff * 0.84f);
+	metal = kmath::lerp_f(metal, 1.0f, scuff);
+	h -= scuff * 0.026f + sc * 0.044f;
+	detail_b -= sc * 0.036f;
 
-	// Crevice handling grime + subtle vertical condensation streaks
+	// Crisp dielectric crevice handling grime + subtle vertical condensation streaks
 	float streak = drip * vert * math::clamp(eff_cav + (1.0f - ctx.ao) * 0.50f, 0.0f, 1.0f);
-	float dirt = math::clamp((eff_cav * 0.85f + streak * 0.40f) * grime * (0.50f + 0.50f * mottle), 0.0f, 1.0f);
-	col = col.lerp({ 0.09f, 0.10f, 0.12f }, dirt * 0.52f);
-	rough = kmath::lerp_f(rough, 0.68f, dirt * 0.55f);
-	metal = kmath::lerp_f(metal, 0.35f, dirt * 0.55f);
+	float dirt = kmath::smoothstep_f(0.20f, 0.54f, (eff_cav * 0.85f + streak * 0.40f) * grime * (0.50f + 0.50f * mottle));
+	col = col.lerp({ 0.10f, 0.11f, 0.13f }, dirt * 0.82f);
+	rough = kmath::lerp_f(rough, 0.84f, dirt * 0.86f);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.16f, 0.46f, dirt));
 
 	return {
 		.albedo = clamp_rgb(col),
@@ -860,6 +895,8 @@ fn PbrSample eval_anodized_aluminum(EvalCtx* ctx, Vec3f base_col, Vec3f p, float
 		.metallic = math::clamp(metal, 0.0f, 1.0f),
 		.ao = 1.0f,
 		.height = h,
+		.detail_bump = detail_b,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -882,26 +919,27 @@ fn PbrSample eval_rally_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear,
 	float rough = 0.16f + 0.09f * dust_film + 0.04f * orange_peel + 0.22f * sc;
 	float metal = 0.22f;
 	float h = 0.10f + (orange_peel - 0.5f) * 0.024f - sc * 0.045f;
+	float detail_b = (orange_peel - 0.5f) * 0.020f - sc * 0.024f;
 
-	// Two-stage stone chips: pale matte primer ring around shiny bare steel core.
+	// Two-stage stone chips: pale matte dielectric primer ring around shiny raw steel core.
 	float chip_drive = eff_wear * (0.35f + 0.90f * wear) * (0.48f + 0.82f * ridge) + sc * 0.35f * wear;
 	float primer_mask = kmath::smoothstep_f(0.32f, 0.42f, chip_drive);
 	float bare_mask = kmath::smoothstep_f(0.43f, 0.56f, chip_drive);
 
 	col = col.lerp({ 0.66f, 0.67f, 0.68f }, primer_mask);
-	col = col.lerp({ 0.70f, 0.72f, 0.76f }, bare_mask);
-	rough = kmath::lerp_f(rough, 0.70f, primer_mask);
-	rough = kmath::lerp_f(rough, 0.22f + 0.10f * sc, bare_mask);
-	metal = kmath::lerp_f(metal, 0.05f, primer_mask);
-	metal = kmath::lerp_f(metal, 0.93f, bare_mask);
+	col = col.lerp({ 0.80f, 0.82f, 0.85f }, bare_mask);
+	rough = kmath::lerp_f(rough, 0.76f, primer_mask);
+	rough = kmath::lerp_f(rough, 0.18f + 0.09f * sc, bare_mask);
+	metal = kmath::lerp_f(metal, 0.0f, primer_mask);
+	metal = kmath::lerp_f(metal, 1.0f, kmath::smoothstep_f(0.18f, 0.48f, bare_mask));
 	h = kmath::lerp_f(h, 0.04f, primer_mask);
 	h = kmath::lerp_f(h, -0.05f - sc * 0.03f, bare_mask);
 
 	// Vertical -Y oil and grime streaks leaking below trim crevices
 	float oil_streak = drip * vert * grime * math::clamp(eff_cav * 0.95f + (1.0f - ctx.ao) * 0.70f, 0.0f, 1.0f);
-	col = col.lerp({ 0.14f, 0.12f, 0.10f }, oil_streak * 0.60f);
-	rough = kmath::lerp_f(rough, 0.56f, oil_streak * 0.50f);
-	metal = kmath::lerp_f(metal, 0.05f, oil_streak * 0.55f);
+	col = col.lerp({ 0.14f, 0.12f, 0.10f }, oil_streak * 0.65f);
+	rough = kmath::lerp_f(rough, 0.56f, oil_streak * 0.55f);
+	metal = kmath::lerp_f(metal, 0.0f, oil_streak * 0.75f);
 
 	// Lower-Y road grime and mud splatter (Y-up: `ctx.bbox.y` near 0 is wheel/ground level).
 	float low_y = kmath::smoothstep_f(0.30f, 0.0f, ctx.bbox.y);
@@ -923,6 +961,8 @@ fn PbrSample eval_rally_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear,
 		.metallic = math::clamp(metal, 0.0f, 1.0f),
 		.ao = 1.0f,
 		.height = h,
+		.detail_bump = detail_b,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -932,35 +972,47 @@ fn PbrSample eval_cast_iron(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, f
 	float eff_cav = effective_cavity(ctx);
 	float vert = vertical_factor(ctx.normal);
 
-	// Smooth sand-cast micro-dimples avoid high-frequency specular aliasing dots.
+	// Smooth sand-cast dimples and corrosion micro-pits avoid high-frequency specular aliasing.
 	float cast_macro = kmath::fbm3(p * 6.5f, 3, seed + 19u);
 	float cast_dimple = kmath::fbm3(p * 17.0f, 2, seed + 37u);
 	float cast_cell = kmath::smoothstep_f(0.18f, 0.72f, kmath::worley3(p * 14.0f, seed + 59u).x);
+	float pits = kmath::micro_pitting3(p, 48.0f, 0.42f, seed + 67u);
 	float drip = kmath::drips3(p, 4.8f, 1.30f, seed + 79u);
 
-	float h = (cast_macro - 0.5f) * 0.055f + (cast_dimple - 0.5f) * 0.042f + (cast_cell - 0.5f) * 0.038f;
+	float h = (cast_macro - 0.5f) * 0.048f + (cast_dimple - 0.5f) * 0.032f + (cast_cell - 0.5f) * 0.032f - pits * 0.055f;
+	float detail_b = (cast_dimple - 0.5f) * 0.024f - pits * 0.042f;
 
-	Vec3f col = base_col * (0.84f + 0.26f * cast_macro) * (0.90f + 0.14f * cast_cell);
-	float rough = 0.58f + 0.16f * (1.0f - cast_cell) + 0.10f * (1.0f - cast_dimple);
-	float metal = 0.82f;
+	// Heavy raw cast iron reads dark through high roughness (0.42..0.56) while preserving physical iron F0.
+	Vec3f col = clamp_rgb(base_col * (0.95f + 0.08f * cast_macro));
+	float rough = 0.42f + 0.10f * (1.0f - cast_cell) + 0.06f * (1.0f - cast_dimple);
+	float metal = 0.98f;
 
-	// Sleek gunmetal-burnished edges and convex ridges
-	float burnish = kmath::smoothstep_f(0.16f, 0.66f, eff_wear * (0.68f + 0.45f * cast_macro)) * kmath::smoothstep_f(0.0f, 0.60f, wear);
-	col = col.lerp({ 0.54f, 0.57f, 0.62f }, burnish * 0.82f);
-	rough = kmath::lerp_f(rough, 0.20f, burnish * 0.84f);
-	metal = kmath::lerp_f(metal, 0.96f, burnish * 0.82f);
-	h = kmath::lerp_f(h, 0.035f, burnish * 0.50f);
+	// Recessed sand-cast pores hold dark matte dielectric mill-scale instead of dark metallic mud.
+	float burnish = kmath::smoothstep_f(0.18f, 0.62f, eff_wear * (0.68f + 0.45f * cast_macro)) * kmath::smoothstep_f(0.0f, 0.60f, wear);
+	float scale_mask = kmath::smoothstep_f(0.46f, 0.72f, (1.0f - cast_cell) * 0.50f + pits * 0.85f) * (1.0f - burnish * 0.92f);
+	col = col.lerp({ 0.16f, 0.17f, 0.19f }, scale_mask * 0.90f);
+	rough = kmath::lerp_f(rough, 0.86f, scale_mask * 0.90f);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.18f, 0.46f, scale_mask));
 
-	// Rust and oxide in cavities plus vertical -Y oxide streaks
+	// Burnished bright raw-iron edges and convex ridges
+	Vec3f burnish_col = clamp_rgb(base_col * 1.08f + (Vec3f){ 0.04f, 0.04f, 0.05f });
+	col = col.lerp(burnish_col, burnish * 0.82f);
+	rough = kmath::lerp_f(rough, 0.16f, burnish * 0.86f);
+	metal = kmath::lerp_f(metal, 1.0f, kmath::smoothstep_f(0.20f, 0.52f, burnish));
+	h = kmath::lerp_f(h, 0.032f, burnish * 0.55f);
+
+	// Crisp dielectric iron-oxide rust in cavities plus vertical -Y oxide streaks
 	float drip_ox = drip * vert * math::clamp(eff_cav + (1.0f - ctx.ao) * 0.55f, 0.0f, 1.0f);
-	float cav_ox = math::clamp((eff_cav * 0.85f + drip_ox * 0.55f) * rust * (0.50f + 0.50f * cast_macro), 0.0f, 1.0f);
-	col = col.lerp({ 0.34f, 0.14f, 0.06f }, cav_ox * 0.72f);
-	rough = kmath::lerp_f(rough, 0.90f, cav_ox * 0.75f);
-	metal = kmath::lerp_f(metal, 0.04f, cav_ox * 0.85f);
+	float cav_ox = kmath::smoothstep_f(0.18f, 0.50f, (eff_cav * 0.85f + drip_ox * 0.55f) * rust * (0.55f + 0.55f * cast_macro) * 1.4f);
+	col = col.lerp({ 0.36f, 0.14f, 0.06f }, cav_ox * 0.88f);
+	rough = kmath::lerp_f(rough, 0.90f, cav_ox * 0.90f);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.15f, 0.42f, cav_ox));
 
-	float soot = math::clamp((eff_cav * 0.75f + drip_ox * 0.35f) * grime, 0.0f, 1.0f);
-	col = col.lerp({ 0.06f, 0.06f, 0.07f }, soot * 0.60f);
-	rough = kmath::lerp_f(rough, 0.86f, soot * 0.45f);
+	// Crisp dielectric soot/grime in deep crevices
+	float soot = kmath::smoothstep_f(0.20f, 0.54f, (eff_cav * 0.78f + drip_ox * 0.35f) * grime);
+	col = col.lerp({ 0.07f, 0.07f, 0.08f }, soot * 0.84f);
+	rough = kmath::lerp_f(rough, 0.90f, soot * 0.88f);
+	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.16f, 0.45f, soot));
 
 	return {
 		.albedo = clamp_rgb(col),
@@ -969,6 +1021,8 @@ fn PbrSample eval_cast_iron(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, f
 		.metallic = math::clamp(metal, 0.0f, 1.0f),
 		.ao = 1.0f,
 		.height = h,
+		.detail_bump = detail_b,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -1039,6 +1093,8 @@ fn PbrSample eval_concrete(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, fl
 		.metallic = 0.0f,
 		.ao = math::clamp(1.0f - micro_crack * 0.22f - damp * 0.10f, 0.65f, 1.0f),
 		.height = h,
+		.detail_bump = (fine - 0.5f) * 0.022f,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -1104,6 +1160,8 @@ fn PbrSample eval_oak_wood(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, fl
 		.metallic = 0.0f,
 		.ao = math::clamp(1.0f - pore_groove * 0.14f - (1.0f - plank_mask) * 0.18f, 0.65f, 1.0f),
 		.height = h,
+		.detail_bump = (fiber - 0.5f) * 0.020f - pore_groove * 0.028f,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -1145,6 +1203,8 @@ fn PbrSample eval_rubber_tire(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear,
 		.metallic = 0.0f,
 		.ao = 1.0f,
 		.height = h,
+		.detail_bump = (grain - 0.5f) * 0.022f,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -1238,6 +1298,8 @@ fn PbrSample eval_stone_brick(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust,
 		.metallic = 0.0f,
 		.ao = math::clamp(1.0f - mortar_mask * 0.45f - stone_vein * 0.12f, 0.45f, 1.0f),
 		.height = h,
+		.detail_bump = br.brick_mask * (rock_grain - 0.5f) * 0.026f + mortar_mask * (mortar_grit - 0.5f) * 0.028f,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -1275,6 +1337,8 @@ fn PbrSample eval_fabric(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, floa
 		.metallic = 0.0f,
 		.ao = math::clamp(cw.gap_ao * 0.35f + 0.65f, 0.70f, 1.0f),
 		.height = h,
+		.detail_bump = (slub - 0.5f) * 0.020f,
+		.normal_strength = 1.0f,
 	};
 }
 
@@ -1325,6 +1389,8 @@ fn PbrSample eval_stylized_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float we
 		.metallic = 0.05f,
 		.ao = 1.0f,
 		.height = h,
+		.detail_bump = (bristle - 0.5f) * 0.020f,
+		.normal_strength = 1.0f,
 	};
 }
 

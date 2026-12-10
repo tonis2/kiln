@@ -158,6 +158,19 @@ fn uint? add_albedo_png_texture(
 	return add_png_texture(builder, name, &img, sampler_idx);
 }
 
+fn WriteTextureRef texture_ref_transformed(uint tex_idx, tex::BakedPbrTextures* btex) @private @inline
+{
+	Vec2 scale = (btex.uv_scale.x != 0.0f || btex.uv_scale.y != 0.0f)
+		? (Vec2){ btex.uv_scale.x, btex.uv_scale.y }
+		: (Vec2){ 1.0f, 1.0f };
+	return {
+		.texture = (int)tex_idx,
+		.rotation = btex.uv_rot,
+		.offset = { btex.uv_offset.x, btex.uv_offset.y },
+		.scale = scale,
+	};
+}
+
 fn uint? emit_baked_material(
 	GltfBuilder* builder,
 	mesh::Scene* scene,
@@ -220,7 +233,7 @@ fn uint? emit_baked_material(
 			string::tformat("%s_emissive", mat_label),
 			&emissive_img,
 			samp)!;
-		emissive_ref = gltf::texture_ref((int)emissive_tex);
+		emissive_ref = texture_ref_transformed(emissive_tex, btex);
 		emissive_factor = { 1.0f, 1.0f, 1.0f };
 	}
 
@@ -230,19 +243,20 @@ fn uint? emit_baked_material(
 		base_color: { 1.0f, 1.0f, 1.0f, 1.0f },
 		metallic: 1.0f,
 		roughness: 1.0f,
-		base_color_texture: gltf::texture_ref((int)albedo_tex),
+		base_color_texture: texture_ref_transformed(albedo_tex, btex),
 		double_sided: mat_def.double_sided,
 		alpha_mode: alpha_mode
 	);
 
 	// Occlusion (R) and metallic-roughness (G/B) share the single packed ORM texture.
+	WriteTextureRef orm_ref = texture_ref_transformed(orm_tex, btex);
 	builder.set_material_maps(
 		gltf_mat,
-		normal: gltf::texture_ref((int)normal_tex),
-		occlusion: gltf::texture_ref((int)orm_tex),
+		normal: texture_ref_transformed(normal_tex, btex),
+		occlusion: orm_ref,
 		emissive: emissive_ref,
 		emissive_factor: emissive_factor,
-		metallic_roughness: gltf::texture_ref((int)orm_tex)
+		metallic_roughness: orm_ref
 	);
 
 	stats.materials++;

@@ -113,6 +113,10 @@ struct TexCompiler @local
 	int macro_depth;
 	int reemit_depth;
 	int infer_depth;
+	bool has_tileable_set;
+	bool has_uv_scale_set;
+	bool has_uv_offset_set;
+	bool has_uv_rot_set;
 }
 
 // --- Error & stack helpers ---
@@ -612,6 +616,8 @@ fn bool is_material_stage_callee(String name) @local
 		case "image":
 		case "tex":
 		case "mat_blend":
+		case "tile":
+		case "uv_transform":
 			return true;
 		default:
 			return false;
@@ -789,6 +795,7 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 				case "hsl":
 				case "tint":
 				case "image_color":
+				case "metal_f0":
 					return TY_COLOR;
 				case "blend":
 				case "warp":
@@ -3467,6 +3474,54 @@ fn void? TexCompiler.emit_color_call_or_pipe(
 			self.emit_warp_call(e, args, has_piped, piped_expr, is_color: true)!;
 			return;
 
+		case "metal_f0":
+			if (has_piped)
+			{
+				self.fail(e, "'metal_f0' cannot receive a piped input");
+				return TEX_COMPILE_ERROR~;
+			}
+			lang::ExprId name_id = lang::NO_EXPR;
+			foreach (i, arg : args)
+			{
+				if ((arg.name.len == 0 && i == 0) || arg.name == "name")
+				{
+					if (name_id != lang::NO_EXPR)
+					{
+						self.fail(e, "metal_f0() received duplicate name argument");
+						return TEX_COMPILE_ERROR~;
+					}
+					name_id = arg.value;
+					continue;
+				}
+				if (arg.name.len == 0)
+				{
+					self.fail(e, "metal_f0() expects a single metal name argument");
+					return TEX_COMPILE_ERROR~;
+				}
+				self.fail_fmt(e, "Unknown metal_f0() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+			}
+			if (name_id == lang::NO_EXPR)
+			{
+				self.fail(e, "metal_f0() requires a metal name (e.g. \"gold\", \"copper\", \"brass\")");
+				return TEX_COMPILE_ERROR~;
+			}
+			String mname = self.resolve_string_arg(name_id, "metal_f0() name")!;
+			Vec4f? col = metal_f0_color(mname);
+			if (catch col)
+			{
+				self.fail_fmt(
+					self.ast.expr(name_id),
+					"Unknown metal_f0() name '%s' (expected gold, copper, brass, bronze, silver, aluminum, chrome, steel, iron, or titanium)",
+					mname);
+				return TEX_COMPILE_ERROR~;
+			}
+			int cidx = (int)self.prog.const_colors.len();
+			self.prog.const_colors.push(col);
+			self.push_cstack(e, 1)!;
+			self.emit({ .op = PUSH_COLOR, .target = cidx });
+			return;
+
 		case "image_color":
 			if (has_piped)
 			{
@@ -4470,6 +4525,28 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 	if (ext.uses_thickness) self.prog.uses_thickness = true;
 	if (ext.uses_detail_bump) self.prog.uses_detail_bump = true;
 	if (ext.uses_normal_strength) self.prog.uses_normal_strength = true;
+	if (!self.has_tileable_set && ext.tileable)
+	{
+		self.prog.tileable = true;
+		if (dst_mreg == 0u) self.has_tileable_set = true;
+	}
+	if (!self.has_uv_scale_set
+		&& (ext.uv_scale.x != 0.0f || ext.uv_scale.y != 0.0f)
+		&& (ext.uv_scale.x != 1.0f || ext.uv_scale.y != 1.0f))
+	{
+		self.prog.uv_scale = ext.uv_scale;
+		if (dst_mreg == 0u) self.has_uv_scale_set = true;
+	}
+	if (!self.has_uv_offset_set && (ext.uv_offset.x != 0.0f || ext.uv_offset.y != 0.0f))
+	{
+		self.prog.uv_offset = ext.uv_offset;
+		if (dst_mreg == 0u) self.has_uv_offset_set = true;
+	}
+	if (!self.has_uv_rot_set && ext.uv_rot != 0.0f)
+	{
+		self.prog.uv_rot = ext.uv_rot;
+		if (dst_mreg == 0u) self.has_uv_rot_set = true;
+	}
 }
 
 fn void TexCompiler.emit_flat_material_into(&self, mesh::MaterialDef mat, uint dst_mreg)
@@ -4500,6 +4577,103 @@ fn void TexCompiler.emit_flat_material_into(&self, mesh::MaterialDef mat, uint d
 }
 
 // --- Material stage compilation ---
+
+fn bool? TexCompiler.compile_const_bool_arg(&self, lang::ExprId id, String what)
+{
+	TexExprRef r = self.compile_scalar(id)!;
+	if (!r.is_const)
+	{
+		self.fail_fmt(self.ast.expr(id), "%s must be a constant boolean", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	return r.const_val != 0.0f;
+}
+
+fn Vec2f? TexCompiler.compile_const_vec2_arg(&self, lang::ExprId id, String what, bool allow_scalar, bool reject_zero)
+{
+	lang::Expr* e = self.ast.expr(id);
+	if (e.kind == IDENT)
+	{
+		if (try sym = self.find_sym(e.name))
+		{
+			if (sym.kind == SYM_AST_REF && self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
+			{
+				lang::Program* prev_ast = self.ast;
+				sz prev_floor = self.sym_floor;
+				sz prev_limit = self.sym_limit;
+				self.reemit_depth++;
+				self.ast = sym.def_ast;
+				self.sym_floor = sym.def_sym_floor;
+				self.sym_limit = sym.def_sym_limit;
+				defer
+				{
+					self.ast = prev_ast;
+					self.sym_floor = prev_floor;
+					self.sym_limit = prev_limit;
+					self.reemit_depth--;
+				}
+				return self.compile_const_vec2_arg(sym.def_expr, what, allow_scalar, reject_zero);
+			}
+		}
+	}
+
+	Vec2f out;
+	if (e.kind == TUPLE)
+	{
+		lang::ExprId[] elems = self.ast.expr_arg_slice(e.elems.elem_start, e.elems.elem_count);
+		if (elems.len != 2)
+		{
+			self.fail_fmt(e, "%s tuple must have 2 components (u, v)", what);
+			return TEX_COMPILE_ERROR~;
+		}
+		TexExprRef rx = self.compile_scalar(elems[0])!;
+		TexExprRef ry = self.compile_scalar(elems[1])!;
+		if (!rx.is_const || !ry.is_const)
+		{
+			self.fail_fmt(e, "%s components must be constant numbers", what);
+			return TEX_COMPILE_ERROR~;
+		}
+		out = { rx.const_val, ry.const_val };
+	}
+	else if (allow_scalar)
+	{
+		TexExprRef r = self.compile_scalar(id)!;
+		if (!r.is_const)
+		{
+			self.fail_fmt(e, "%s must be a constant number or (u, v) tuple", what);
+			return TEX_COMPILE_ERROR~;
+		}
+		out = { r.const_val, r.const_val };
+	}
+	else
+	{
+		self.fail_fmt(e, "%s expects a (u, v) 2-tuple", what);
+		return TEX_COMPILE_ERROR~;
+	}
+
+	if (!math::is_finite(out.x) || !math::is_finite(out.y))
+	{
+		self.fail_fmt(e, "%s must be finite numbers", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	if (reject_zero && (math::abs(out.x) <= 1e-6f || math::abs(out.y) <= 1e-6f))
+	{
+		self.fail_fmt(e, "%s components must be non-zero", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	return out;
+}
+
+fn float? TexCompiler.compile_const_deg_arg(&self, lang::ExprId id, String what)
+{
+	TexExprRef r = self.compile_scalar(id)!;
+	if (!r.is_const || !math::is_finite(r.const_val))
+	{
+		self.fail_fmt(self.ast.expr(id), "%s must be a constant angle in degrees", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	return (float)kmath::deg_to_rad((double)r.const_val);
+}
 
 fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
 {
@@ -4561,6 +4735,18 @@ fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] arg
 					return TEX_COMPILE_ERROR~;
 				}
 				self.prog.seed = (uint)math::max(0.0f, sref.const_val);
+			case "tileable":
+				self.prog.tileable = self.compile_const_bool_arg(arg.value, "pbr(tileable=...)")!;
+				self.has_tileable_set = true;
+			case "uv_scale":
+				self.prog.uv_scale = self.compile_const_vec2_arg(arg.value, "pbr(uv_scale=...)", allow_scalar: true, reject_zero: true)!;
+				self.has_uv_scale_set = true;
+			case "uv_offset":
+				self.prog.uv_offset = self.compile_const_vec2_arg(arg.value, "pbr(uv_offset=...)", allow_scalar: false, reject_zero: false)!;
+				self.has_uv_offset_set = true;
+			case "uv_rot":
+				self.prog.uv_rot = self.compile_const_deg_arg(arg.value, "pbr(uv_rot=...)")!;
+				self.has_uv_rot_set = true;
 			default:
 				self.fail_fmt(e, "Unknown pbr() argument '%s'", k);
 				return TEX_COMPILE_ERROR~;
@@ -4650,6 +4836,18 @@ fn void? TexCompiler.compile_preset_stage(&self, lang::Expr* e, lang::CallArg[] 
 				uint s_val = (uint)math::max(0.0f, sref.const_val);
 				layer.preset.seed = s_val;
 				self.prog.seed = s_val;
+			case "tileable":
+				self.prog.tileable = self.compile_const_bool_arg(arg.value, "preset(tileable=...)")!;
+				self.has_tileable_set = true;
+			case "uv_scale":
+				self.prog.uv_scale = self.compile_const_vec2_arg(arg.value, "preset(uv_scale=...)", allow_scalar: true, reject_zero: true)!;
+				self.has_uv_scale_set = true;
+			case "uv_offset":
+				self.prog.uv_offset = self.compile_const_vec2_arg(arg.value, "preset(uv_offset=...)", allow_scalar: false, reject_zero: false)!;
+				self.has_uv_offset_set = true;
+			case "uv_rot":
+				self.prog.uv_rot = self.compile_const_deg_arg(arg.value, "preset(uv_rot=...)")!;
+				self.has_uv_rot_set = true;
 			default:
 				self.fail_fmt(e, "Unknown preset() argument '%s'", k);
 				return TEX_COMPILE_ERROR~;
@@ -5197,6 +5395,57 @@ fn void? TexCompiler.compile_image_stage(&self, lang::Expr* e, lang::CallArg[] a
 	self.prog.layers.push(layer);
 }
 
+fn void? TexCompiler.compile_tile_stage(&self, lang::Expr* e, lang::CallArg[] args, bool is_tile_stage)
+{
+	String stage_name = is_tile_stage ? "tile()" : "uv_transform()";
+	bool seamless_set = false;
+	bool seamless_val = true;
+
+	foreach (i, arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (i == 0)
+			{
+				self.prog.uv_scale = self.compile_const_vec2_arg(arg.value, stage_name, allow_scalar: true, reject_zero: true)!;
+				self.has_uv_scale_set = true;
+				continue;
+			}
+			self.fail_fmt(e, "%s accepts at most one positional argument (scale)", stage_name);
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "scale":
+			case "uv_scale":
+				self.prog.uv_scale = self.compile_const_vec2_arg(arg.value, "scale", allow_scalar: true, reject_zero: true)!;
+				self.has_uv_scale_set = true;
+			case "offset":
+			case "uv_offset":
+				self.prog.uv_offset = self.compile_const_vec2_arg(arg.value, "offset", allow_scalar: false, reject_zero: false)!;
+				self.has_uv_offset_set = true;
+			case "rot":
+			case "uv_rot":
+			case "rotation":
+				self.prog.uv_rot = self.compile_const_deg_arg(arg.value, "rot")!;
+				self.has_uv_rot_set = true;
+			case "seamless":
+			case "tileable":
+				seamless_val = self.compile_const_bool_arg(arg.value, arg.name)!;
+				seamless_set = true;
+			default:
+				self.fail_fmt(e, is_tile_stage ? "Unknown tile() argument '%s'" : "Unknown uv_transform() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	if (is_tile_stage || seamless_set)
+	{
+		self.prog.tileable = seamless_val;
+		self.has_tileable_set = true;
+	}
+}
+
 fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, uint dst_mreg)
 {
 	lang::Expr* e = self.ast.expr(stage_id);
@@ -5236,6 +5485,10 @@ fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, 
 		case "image":
 		case "tex":
 			self.compile_image_stage(e, args, dst_mreg)!;
+		case "tile":
+			self.compile_tile_stage(e, args, is_tile_stage: true)!;
+		case "uv_transform":
+			self.compile_tile_stage(e, args, is_tile_stage: false)!;
 		default:
 			if (try m = self.find_macro(callee))
 			{

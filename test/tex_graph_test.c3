@@ -98,18 +98,102 @@ fn Vec3f unpack_world_normal_at(BakedMaps* maps, BakedPbrTextures* pbr, sz idx)
 	return kmath::vec3f_safe_norm(t * tn.x + b * tn.y + n * tn.z);
 }
 
+// Compute mean absolute per-channel difference across wrapped X border (0 <-> w-1) vs interior X steps.
+fn void measure_seam_x(char[] buf, uint w, uint h, sz stride, sz chans, double* out_border, double* out_interior)
+{
+	double border_sum = 0.0;
+	sz border_n = 0;
+	double inner_sum = 0.0;
+	sz inner_n = 0;
+	for (uint y = 0; y < h; y++)
+	{
+		sz row = (sz)y * (sz)w;
+		sz i0 = (row + 0) * stride;
+		sz i1 = (row + (sz)(w - 1)) * stride;
+		for (sz c = 0; c < chans; c++)
+		{
+			border_sum += (double)math::abs((int)buf[i0 + c] - (int)buf[i1 + c]);
+			border_n++;
+		}
+		for (uint x = 1; x < w; x++)
+		{
+			sz a = (row + (sz)(x - 1)) * stride;
+			sz b = (row + (sz)x) * stride;
+			for (sz c = 0; c < chans; c++)
+			{
+				inner_sum += (double)math::abs((int)buf[a + c] - (int)buf[b + c]);
+				inner_n++;
+			}
+		}
+	}
+	*out_border = border_n > 0 ? border_sum / (double)border_n : 0.0;
+	*out_interior = inner_n > 0 ? inner_sum / (double)inner_n : 0.0;
+}
+
+// Compute mean absolute per-channel difference across wrapped Y border (0 <-> h-1) vs interior Y steps.
+fn void measure_seam_y(char[] buf, uint w, uint h, sz stride, sz chans, double* out_border, double* out_interior)
+{
+	double border_sum = 0.0;
+	sz border_n = 0;
+	double inner_sum = 0.0;
+	sz inner_n = 0;
+	sz r_top = 0;
+	sz r_bot = (sz)(h - 1) * (sz)w;
+	for (uint x = 0; x < w; x++)
+	{
+		sz i0 = (r_top + (sz)x) * stride;
+		sz i1 = (r_bot + (sz)x) * stride;
+		for (sz c = 0; c < chans; c++)
+		{
+			border_sum += (double)math::abs((int)buf[i0 + c] - (int)buf[i1 + c]);
+			border_n++;
+		}
+	}
+	for (uint y = 1; y < h; y++)
+	{
+		sz ra = (sz)(y - 1) * (sz)w;
+		sz rb = (sz)y * (sz)w;
+		for (uint x = 0; x < w; x++)
+		{
+			sz a = (ra + (sz)x) * stride;
+			sz b = (rb + (sz)x) * stride;
+			for (sz c = 0; c < chans; c++)
+			{
+				inner_sum += (double)math::abs((int)buf[a + c] - (int)buf[b + c]);
+				inner_n++;
+			}
+		}
+	}
+	*out_border = border_n > 0 ? border_sum / (double)border_n : 0.0;
+	*out_interior = inner_n > 0 ? inner_sum / (double)inner_n : 0.0;
+}
+
+fn String extract_glb_json_chunk(char[] glb_bytes)
+{
+	if (glb_bytes.len < 20) return "";
+	uint json_len = (uint)glb_bytes[12]
+		| ((uint)glb_bytes[13] << 8)
+		| ((uint)glb_bytes[14] << 16)
+		| ((uint)glb_bytes[15] << 24);
+	if (20 + (sz)json_len > glb_bytes.len) return "";
+	return (String)glb_bytes[20 : json_len];
+}
+
 module kiln_tex_graph_test @test;
 
 import std::collections::object;
 import std::encoding::json;
 import std::io::file;
 import std::math;
+import gltf;
 import image;
 import image::png;
 import mcp;
+import kiln::glb;
 import kiln::kmath;
 import kiln::lang;
 import kiln::mesh;
+import kiln::preview;
 import kiln::server;
 import kiln::tex;
 import kiln_tex_graph_test_helpers;
@@ -597,7 +681,7 @@ fn void test_image_gray_image_color_and_sandbox_rejection()
 			}
 		}
 	}
-	Image img = { .width = 4, .height = 4, .bit_depth = 8, .format = RGBA, .pixels = px[..] };
+	image::Image img = { .width = 4, .height = 4, .bit_depth = 8, .format = RGBA, .pixels = px[..] };
 	image::png::save_file(&img, png_path)!!;
 
 	DString err;
@@ -1352,6 +1436,502 @@ fn void test_contact_ao_and_five_micro_surface_nodes_zero_leaks()
 		out.free();
 		maps.free();
 		cloned.free();
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_metal_f0_compile_time_folding_and_unknown_name_error()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	String[12] metals = {
+		"gold", "brass", "copper", "bronze", "steel", "iron",
+		"silver", "aluminum", "aluminium", "chrome", "chromium", "titanium",
+	};
+
+	foreach (name : metals)
+	{
+		String src = string::tformat(
+			"material m = pbr(color=metal_f0(\"%s\"), rough=0.22, metal=1.0)\n", name);
+		lang::Program ast = lang::parse_program(src, mem, &err)!!;
+		defer ast.free();
+		TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
+		defer prog.free();
+
+		// Compile-time constant folding: zero bytecode instructions, zero runtime cost.
+		test::eq(prog.code.len(), (sz)0);
+		test::eq(prog.is_procedural, false);
+		test::eq(prog.layers.len(), (sz)1);
+		test::eq(prog.layers[0].color_a.is_dynamic, false);
+
+		Vec4f expected = tex::metal_f0_color(name)!!;
+		Vec4f actual = prog.layers[0].color_a.const_color;
+		test::eq_approx(actual.x, expected.x, delta: 1e-5);
+		test::eq_approx(actual.y, expected.y, delta: 1e-5);
+		test::eq_approx(actual.z, expected.z, delta: 1e-5);
+		test::eq_approx(actual.w, 1.0, delta: 1e-5);
+	}
+
+	// Composes inside hsl(), gradient(), and case-insensitive names.
+	{
+		String src =
+			"material m {\n"
+			"    c1 = metal_f0(\"COPPER\") | hsl(sat=-0.05, light=0.02)\n"
+			"    c2 = bx | gradient([(0.0, metal_f0(\"Brass\")), (1.0, metal_f0(\"Gold\"))])\n"
+			"    pbr(color=mix(c1, c2, step(0.5, by)), rough=0.25, metal=1.0)\n"
+			"}\n";
+		lang::Program ast = lang::parse_program(src, mem, &err)!!;
+		defer ast.free();
+		TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
+		defer prog.free();
+
+		EvalCtx c_lo = { .bbox = { 0.0f, 0.9f, 0.5f }, .normal = { 0, 1, 0 } };
+		EvalCtx c_hi = { .bbox = { 1.0f, 0.9f, 0.5f }, .normal = { 0, 1, 0 } };
+		PbrSample s_lo = prog.eval(&c_lo);
+		PbrSample s_hi = prog.eval(&c_hi);
+		Vec4f brass = tex::metal_f0_color("brass")!!;
+		Vec4f gold = tex::metal_f0_color("gold")!!;
+		test::eq_approx(s_lo.albedo.x, brass.x, delta: 1e-4);
+		test::eq_approx(s_hi.albedo.x, gold.x, delta: 1e-4);
+	}
+
+	// Unknown metal name fails with a clear compile diagnostic listing valid names.
+	{
+		String bad_src = "material bad = pbr(color=metal_f0(\"mithril\"), metal=1.0)\n";
+		lang::Program ast = lang::parse_program(bad_src, mem, &err)!!;
+		defer ast.free();
+		TexProgram? res = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err);
+		test::@error(res, tex::TEX_COMPILE_ERROR);
+		String msg = err.str_view();
+		assert(msg.contains("mithril"), "Expected unknown metal name in error: %s", msg);
+		assert(msg.contains("gold") && msg.contains("titanium"), "Expected valid metal list in error: %s", msg);
+	}
+}
+
+fn void test_ao_in_albedo_preserves_metallic_f0_and_darkens_dielectrics()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	const uint RES = 32;
+	BakedMaps maps = kiln_tex_graph_test_helpers::make_front_quad_maps(RES, mirrored_uv: false, allocator: mem);
+	defer maps.free();
+
+	// Left half unoccluded; right half deep crevice.
+	for (uint y = 0; y < RES; y++)
+	{
+		for (uint x = 0; x < RES; x++)
+		{
+			sz idx = (sz)y * (sz)RES + (sz)x;
+			if (x < RES / 2)
+			{
+				maps.ao[idx] = 1.0f;
+				maps.contact_ao[idx] = 1.0f;
+			}
+			else
+			{
+				maps.ao[idx] = 0.40f;
+				maps.contact_ao[idx] = 0.10f;
+			}
+		}
+	}
+
+	// 1. Pure raw metal (`metal=1.0`): `ao_in_albedo` MUST NOT darken F0 albedo at all.
+	String metal_src = "material brass = pbr(color=metal_f0(\"brass\"), rough=0.22, metal=1.0)\n";
+	lang::Program ast_m = lang::parse_program(metal_src, mem, &err)!!;
+	defer ast_m.free();
+	TexProgram prog_m = tex::compile_tex_program(&ast_m, kiln_tex_graph_test_helpers::first_material_expr(&ast_m), {}, mem, &err)!!;
+	defer prog_m.free();
+
+	BakedPbrTextures m_no_ao = tex::synthesize_pbr(&maps, &prog_m, { .ao_in_albedo = 0.0f, .threads = 2 }, mem);
+	defer m_no_ao.free();
+	BakedPbrTextures m_with_ao = tex::synthesize_pbr(&maps, &prog_m, { .ao_in_albedo = 0.70f, .threads = 2 }, mem);
+	defer m_with_ao.free();
+
+	assert(mem::equals(m_no_ao.albedo_rgba, m_with_ao.albedo_rgba), "Pure metallic F0 albedo must remain identical regardless of ao_in_albedo");
+
+	sz idx_lit = (sz)16 * (sz)RES + 8;
+	sz idx_crev = (sz)16 * (sz)RES + 24;
+	// ORM occlusion channel still faithfully carries baked AO in crevices.
+	test::gt((uint)m_with_ao.orm_rgb[idx_lit * 3 + 0], 245u);
+	test::lt((uint)m_with_ao.orm_rgb[idx_crev * 3 + 0], 120u);
+	test::eq(m_with_ao.orm_rgb[idx_crev * 3 + 2], (char)255);
+
+	// 2. Pure dielectric (`metal=0.0`): `ao_in_albedo` darkens crevices strongly.
+	String diel_src = "material stone = pbr(color=(0.8, 0.8, 0.8), rough=0.8, metal=0.0)\n";
+	lang::Program ast_d = lang::parse_program(diel_src, mem, &err)!!;
+	defer ast_d.free();
+	TexProgram prog_d = tex::compile_tex_program(&ast_d, kiln_tex_graph_test_helpers::first_material_expr(&ast_d), {}, mem, &err)!!;
+	defer prog_d.free();
+
+	BakedPbrTextures d_with_ao = tex::synthesize_pbr(&maps, &prog_d, { .ao_in_albedo = 0.70f, .threads = 2 }, mem);
+	defer d_with_ao.free();
+	float d_lit = (float)d_with_ao.albedo_rgba[idx_lit * 4 + 0] / 255.0f;
+	float d_crev = (float)d_with_ao.albedo_rgba[idx_crev * 4 + 0] / 255.0f;
+	test::gt(d_lit - d_crev, 0.18f);
+
+	// 3. Partial metal (`metal=0.5`): darkens smoothly by half the dielectric factor.
+	String half_src = "material half_m = pbr(color=(0.8, 0.8, 0.8), rough=0.5, metal=0.5)\n";
+	lang::Program ast_h = lang::parse_program(half_src, mem, &err)!!;
+	defer ast_h.free();
+	TexProgram prog_h = tex::compile_tex_program(&ast_h, kiln_tex_graph_test_helpers::first_material_expr(&ast_h), {}, mem, &err)!!;
+	defer prog_h.free();
+
+	BakedPbrTextures h_with_ao = tex::synthesize_pbr(&maps, &prog_h, { .ao_in_albedo = 0.70f, .threads = 2 }, mem);
+	defer h_with_ao.free();
+	float h_crev = (float)h_with_ao.albedo_rgba[idx_crev * 4 + 0] / 255.0f;
+	test::gt(h_crev, d_crev + 0.05f);
+	test::lt(h_crev, d_lit - 0.05f);
+}
+
+fn void test_seamless_tileable_pbr_border_continuity_and_periodic_vm()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	// Rich tileable shader exercising wood_grain, hammered, tile_grid, height_ao, blur, and RNM detail.
+	// Use gap=0.14 so mortar seams span > 2 texels at RES=64 and smooth transition across u=0/v=0 is resolved.
+	String src =
+		"material seamless_mix {\n"
+		"    wg = wood_grain(ring_scale=6, pore_scale=24, warp=0.35, splits=0.2, seed=5)\n"
+		"    tg = tile_grid(scale=4, ratio=2, stagger=0.5, gap=0.14, bevel=0.12, vary=0.25, seed=9)\n"
+		"    hm = hammered(scale=6, depth=0.9, seed=13)\n"
+		"    h_raw = wg.height * 0.40 + tg.height * 0.35 + hm * 0.25\n"
+		"    h_soft = h_raw | blur(radius=2)\n"
+		"    h_ao = height_ao(h_soft, radius=3, strength=1.2)\n"
+		"    col = (wg.tone * 0.6 + tg.cell_id * tg.mask * 0.4)\n"
+		"      | gradient([(0.0, \"#3a2515\"), (0.5, \"#8b5a2b\"), (1.0, \"#d4a36a\")])\n"
+		"    pbr(\n"
+		"        color=col,\n"
+		"        rough=clamp(0.25 + 0.55 * (1.0 - hm), 0.05, 0.95),\n"
+		"        metal=clamp(hm * 0.3, 0.0, 1.0),\n"
+		"        ao=h_ao,\n"
+		"        height=h_soft,\n"
+		"        detail=wg.pores * 0.12 + fbm(8, 3) * 0.08,\n"
+		"        tileable=true\n"
+		"    )\n"
+		"}\n";
+	lang::Program ast = lang::parse_program(src, mem, &err)!!;
+	defer ast.free();
+	TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
+	defer prog.free();
+	test::eq(prog.tileable, true);
+	test::eq(prog.uses_detail_bump, true);
+
+	// Direct VM periodic identity check: pos=(u, 0, v) vs (u+1, 0, v+2) under tile_mode=true.
+	{
+		String all_noises_src =
+			"material periodic_ops {\n"
+			"    tg = tile_grid(scale=4, seed=1)\n"
+			"    vo = voronoi(scale=4, seed=2)\n"
+			"    pl = planks(scale=4, ratio=2, seed=3)\n"
+			"    cr = cracks(scale=3, seed=4)\n"
+			"    wg = wood_grain(ring_scale=6, pore_scale=24, seed=5)\n"
+			"    s1 = perlin(4) + fbm(4, 3) + ridged(4, 3) + warped(4, 0.5)\n"
+			"    s2 = worley(4) + worley_edge(4) + cell_id(4) + drips(4, 1.0)\n"
+			"    s3 = brushed(4, 4, 8) + scratches(6) + fbm_aniso(4, 4, 8, 3)\n"
+			"    s4 = hammered(6, 1.0) + micro_pitting(8, 0.5) + grunge(4)\n"
+			"    pbr(\n"
+			"        color=rgb(clamp(tg.height, 0, 1), clamp(vo.height, 0, 1), clamp(pl.height, 0, 1)),\n"
+			"        rough=clamp(0.1 + 0.8 * cr.height, 0.05, 0.95),\n"
+			"        metal=clamp(wg.tone, 0, 1),\n"
+			"        height=(s1 + s2 + s3 + s4) * 0.05\n"
+			"    )\n"
+			"}\n";
+		lang::Program past = lang::parse_program(all_noises_src, mem, &err)!!;
+		defer past.free();
+		TexProgram pprog = tex::compile_tex_program(&past, kiln_tex_graph_test_helpers::first_material_expr(&past), {}, mem, &err)!!;
+		defer pprog.free();
+
+		EvalCtx c0 = { .pos = { 0.17f, 0.0f, 0.63f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+		EvalCtx c1 = { .pos = { 1.17f, 0.0f, 2.63f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+		PbrSample s0 = pprog.eval(&c0);
+		PbrSample s1 = pprog.eval(&c1);
+		test::eq_approx(s0.albedo.x, s1.albedo.x, delta: 1e-4);
+		test::eq_approx(s0.albedo.y, s1.albedo.y, delta: 1e-4);
+		test::eq_approx(s0.albedo.z, s1.albedo.z, delta: 1e-4);
+		test::eq_approx(s0.roughness, s1.roughness, delta: 1e-4);
+		test::eq_approx(s0.metallic, s1.metallic, delta: 1e-4);
+		test::eq_approx(s0.height, s1.height, delta: 1e-4);
+	}
+
+	const uint RES = 64;
+	BakedPbrTextures tile_t1 = tex::synthesize_tileable_pbr(&prog, RES, { .bump_strength = 2.0f, .threads = 1 }, mem);
+	defer tile_t1.free();
+	BakedPbrTextures tile_t4 = tex::synthesize_tileable_pbr(&prog, RES, { .bump_strength = 2.0f, .threads = 4 }, mem);
+	defer tile_t4.free();
+
+	test::eq(tile_t1.tileable, true);
+	// Bit-identical across thread counts.
+	assert(mem::equals(tile_t1.albedo_rgba, tile_t4.albedo_rgba), "Tileable albedo differs across threads");
+	assert(mem::equals(tile_t1.orm_rgb, tile_t4.orm_rgb), "Tileable ORM differs across threads");
+	assert(mem::equals(tile_t1.normal_rgb, tile_t4.normal_rgb), "Tileable normal differs across threads");
+
+	// Verify opposite borders transition smoothly with no seam jump across albedo, ORM, and normals.
+	double bx_alb, ix_alb, by_alb, iy_alb;
+	kiln_tex_graph_test_helpers::measure_seam_x(tile_t1.albedo_rgba, RES, RES, 4, 3, &bx_alb, &ix_alb);
+	kiln_tex_graph_test_helpers::measure_seam_y(tile_t1.albedo_rgba, RES, RES, 4, 3, &by_alb, &iy_alb);
+	test::gt(ix_alb, 0.5);
+	test::lt(bx_alb, ix_alb * 1.45 + 1.5);
+	test::lt(by_alb, iy_alb * 1.45 + 1.5);
+
+	double bx_orm, ix_orm, by_orm, iy_orm;
+	kiln_tex_graph_test_helpers::measure_seam_x(tile_t1.orm_rgb, RES, RES, 3, 3, &bx_orm, &ix_orm);
+	kiln_tex_graph_test_helpers::measure_seam_y(tile_t1.orm_rgb, RES, RES, 3, 3, &by_orm, &iy_orm);
+	test::gt(ix_orm, 0.5);
+	test::lt(bx_orm, ix_orm * 1.45 + 1.5);
+	test::lt(by_orm, iy_orm * 1.45 + 1.5);
+
+	double bx_nrm, ix_nrm, by_nrm, iy_nrm;
+	kiln_tex_graph_test_helpers::measure_seam_x(tile_t1.normal_rgb, RES, RES, 3, 3, &bx_nrm, &ix_nrm);
+	kiln_tex_graph_test_helpers::measure_seam_y(tile_t1.normal_rgb, RES, RES, 3, 3, &by_nrm, &iy_nrm);
+	test::gt(ix_nrm, 1.0);
+	test::lt(bx_nrm, ix_nrm * 1.45 + 2.0);
+	test::lt(by_nrm, iy_nrm * 1.45 + 2.0);
+
+	// Exact toroidal half-tile shift invariance across ALL 64x64 pixels (moves border seam into image center).
+	// Also exercises toroidal `bevel_map` alongside `blur`, `height_ao`, and wrapped Scharr RNM normals.
+	BakedMaps shifted_maps;
+	shifted_maps.init(RES, RES, mem);
+	defer shifted_maps.free();
+	shifted_maps.tile_mode = true;
+	shifted_maps.bbox_size = { 1.0f, 1.0f, 1.0f };
+	float inv_res = 1.0f / (float)RES;
+	shifted_maps.texel_world_size = inv_res;
+	uint half = RES / 2;
+	for (uint y = 0; y < RES; y++)
+	{
+		float v = kmath::fract_f(((float)y + 0.5f) * inv_res + 0.5f);
+		for (uint x = 0; x < RES; x++)
+		{
+			float u = kmath::fract_f(((float)x + 0.5f) * inv_res + 0.5f);
+			sz idx = (sz)y * (sz)RES + (sz)x;
+			shifted_maps.valid[idx] = true;
+			shifted_maps.position[idx] = { u, 0.0f, v };
+			shifted_maps.bbox_norm[idx] = { u, 0.5f, v };
+			shifted_maps.normal[idx] = { 0.0f, 1.0f, 0.0f };
+			shifted_maps.bent_normal[idx] = { 0.0f, 1.0f, 0.0f };
+			shifted_maps.tangent[idx] = { 1.0f, 0.0f, 0.0f, 1.0f };
+			shifted_maps.ao[idx] = 1.0f;
+			shifted_maps.contact_ao[idx] = 1.0f;
+			shifted_maps.thickness[idx] = 1.0f;
+		}
+	}
+	BakedPbrTextures tile_shifted = tex::synthesize_pbr(&shifted_maps, &prog, { .bump_strength = 2.0f, .threads = 2 }, mem);
+	defer tile_shifted.free();
+
+	int max_alb_diff = 0;
+	int max_orm_diff = 0;
+	int max_nrm_diff = 0;
+	for (uint y = 0; y < RES; y++)
+	{
+		uint sy = (y + half) % RES;
+		for (uint x = 0; x < RES; x++)
+		{
+			uint sx = (x + half) % RES;
+			sz i_shift = (sz)y * (sz)RES + (sz)x;
+			sz i_orig = (sz)sy * (sz)RES + (sz)sx;
+			for (sz c = 0; c < 3; c++)
+			{
+				int da = math::abs((int)tile_shifted.albedo_rgba[i_shift * 4 + c] - (int)tile_t1.albedo_rgba[i_orig * 4 + c]);
+				int do_v = math::abs((int)tile_shifted.orm_rgb[i_shift * 3 + c] - (int)tile_t1.orm_rgb[i_orig * 3 + c]);
+				int dn = math::abs((int)tile_shifted.normal_rgb[i_shift * 3 + c] - (int)tile_t1.normal_rgb[i_orig * 3 + c]);
+				if (da > max_alb_diff) max_alb_diff = da;
+				if (do_v > max_orm_diff) max_orm_diff = do_v;
+				if (dn > max_nrm_diff) max_nrm_diff = dn;
+			}
+		}
+	}
+	// Difference can only come from ±1 LSB TPDF dither at distinct (x, y) pixel coords (<= 2 LSB).
+	test::le(max_alb_diff, 2);
+	test::le(max_orm_diff, 2);
+	test::le(max_nrm_diff, 2);
+}
+
+fn void test_glb_khr_texture_transform_roundtrip_and_tileable_pipeline()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+		"material tiled_brass {\n"
+		"    hm = hammered(scale=8, depth=0.8)\n"
+		"    pbr(\n"
+		"        color=metal_f0(\"brass\"),\n"
+		"        rough=0.22 + 0.14 * (1 - hm),\n"
+		"        metal=1.0,\n"
+		"        height=hm * 0.4,\n"
+		"        emissive=\"#221100\",\n"
+		"        emissive_strength=0.4\n"
+		"    ) | tile(scale=(2.0, 3.0), offset=(0.25, -0.5), rot=30.0)\n"
+		"}\n"
+		"material plain_mat = pbr(color=\"#556677\", rough=0.45, metal=0.0)\n"
+		"plinth = box(1.2, 0.4, 0.8) | bevel(top_rim, 0.08, segs=1) | mat(tiled_brass)\n"
+		"plain_box = box(0.6) | move(2.0, 0.0, 0.0) | mat(plain_mat)\n";
+
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	mesh::MatId brass_id = ev.scene.mat_map["tiled_brass"]!!;
+	TexProgram* brass_prog = ev.tex_programs.get_ref(brass_id)!!;
+	test::eq(brass_prog.tileable, true);
+	test::eq_approx(brass_prog.uv_scale.x, 2.0, delta: 1e-5);
+	test::eq_approx(brass_prog.uv_scale.y, 3.0, delta: 1e-5);
+	test::eq_approx(brass_prog.uv_offset.x, 0.25, delta: 1e-5);
+	test::eq_approx(brass_prog.uv_offset.y, -0.5, delta: 1e-5);
+	float expected_rot = (float)kmath::deg_to_rad(30.0);
+	test::eq_approx(brass_prog.uv_rot, expected_rot, delta: 1e-5);
+
+	// 1. Baking ONLY the tileable part skips geometry-map baking completely (cache.misses == 0).
+	tex::BakeCache cache;
+	cache.init(mem);
+	defer cache.free();
+
+	BakedScene tiled_baked = tex::bake_scene(
+		&ev.scene,
+		&ev.tex_programs,
+		{ .part_name = "plinth", .bake = { .res = 64, .ao_samples = 4, .threads = 2 }, .synth = { .threads = 2 } },
+		&cache,
+		mem)!!;
+	defer tiled_baked.free();
+	test::eq(cache.misses, (sz)0);
+	test::eq(cache.hits, (sz)0);
+
+	BakedPart* plinth_bp = tiled_baked.find_part("plinth")!!;
+	BakedPbrTextures* plinth_tex = plinth_bp.find_texture(brass_id)!!;
+	test::eq(plinth_tex.tileable, true);
+	test::eq_approx(plinth_tex.uv_scale.x, 2.0, delta: 1e-5);
+	test::eq_approx(plinth_tex.uv_scale.y, 3.0, delta: 1e-5);
+	// World-scale box UVs generated automatically on un-UV'd tileable plinth (matches world bounds).
+	test::eq(plinth_bp.tri.uvs.len(), plinth_bp.tri.positions.len());
+
+	// Render preview with transformed + repeating UVs to verify preview sampler path.
+	image::Image prev_img = preview::render_scene_image(
+		&ev.scene,
+		{ .view = ISO, .width = 64, .height = 64, .part_name = "plinth", .baked = &tiled_baked },
+		mem)!!;
+	defer prev_img.free();
+	test::eq(prev_img.width, 64u);
+	test::eq(prev_img.height, 64u);
+
+	// Export transformed GLB and verify KHR_texture_transform round-trips via gltf::open.
+	String tiled_glb = "/tmp/kiln_tile_transform_test.glb";
+	defer (void)file::delete(tiled_glb);
+	(void)glb::export_glb(&ev.scene, tiled_glb, { .part_name = "plinth", .baked = &tiled_baked })!!;
+
+	char[] tiled_bytes = file::load(mem, tiled_glb)!!;
+	defer alloc::free(mem, tiled_bytes);
+	String tiled_json = kiln_tex_graph_test_helpers::extract_glb_json_chunk(tiled_bytes);
+	assert(tiled_json.contains("KHR_texture_transform"), "Expected KHR_texture_transform in transformed GLB JSON");
+
+	gltf::GltfStream tstream = gltf::open(tiled_glb)!!;
+	defer tstream.close();
+	test::eq(tstream.gltf.materials.len(), (sz)1);
+	gltf::Material tmat = tstream.gltf.materials[0];
+	gltf::TextureInfo[5] slots = {
+		tmat.baseColorTexture,
+		tmat.metallicRoughnessTexture,
+		tmat.normalTexture,
+		tmat.occlusionTexture,
+		tmat.emissiveTexture,
+	};
+	foreach (slot : slots)
+	{
+		test::ge(slot.source, 0);
+		test::eq_approx(slot.scale.x, 2.0, delta: 1e-4);
+		test::eq_approx(slot.scale.y, 3.0, delta: 1e-4);
+		test::eq_approx(slot.offset.x, 0.25, delta: 1e-4);
+		test::eq_approx(slot.offset.y, -0.50, delta: 1e-4);
+		test::eq_approx(slot.rotation, expected_rot, delta: 1e-4);
+	}
+
+	// 2. Non-transformed material MUST omit KHR_texture_transform from GLB.
+	BakedScene plain_baked = tex::bake_scene(
+		&ev.scene,
+		&ev.tex_programs,
+		{ .part_name = "plain_box", .bake = { .res = 32, .disable_ao = true, .threads = 1 }, .synth = { .threads = 1 } },
+		null,
+		mem)!!;
+	defer plain_baked.free();
+
+	String plain_glb = "/tmp/kiln_plain_notransform_test.glb";
+	defer (void)file::delete(plain_glb);
+	(void)glb::export_glb(&ev.scene, plain_glb, { .part_name = "plain_box", .baked = &plain_baked })!!;
+
+	char[] plain_bytes = file::load(mem, plain_glb)!!;
+	defer alloc::free(mem, plain_bytes);
+	String plain_json = kiln_tex_graph_test_helpers::extract_glb_json_chunk(plain_bytes);
+	assert(!plain_json.contains("KHR_texture_transform"), "Non-transformed GLB must omit KHR_texture_transform");
+
+	gltf::GltfStream pstream = gltf::open(plain_glb)!!;
+	defer pstream.close();
+	test::eq(pstream.gltf.materials.len(), (sz)1);
+	gltf::Material pmat = pstream.gltf.materials[0];
+	test::eq_approx(pmat.baseColorTexture.scale.x, 1.0, delta: 1e-5);
+	test::eq_approx(pmat.baseColorTexture.scale.y, 1.0, delta: 1e-5);
+	test::eq_approx(pmat.baseColorTexture.offset.x, 0.0, delta: 1e-5);
+	test::eq_approx(pmat.baseColorTexture.offset.y, 0.0, delta: 1e-5);
+	test::eq_approx(pmat.baseColorTexture.rotation, 0.0, delta: 1e-5);
+}
+
+fn void test_tileable_metal_f0_and_uv_transform_zero_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"material base_gold = pbr(color=metal_f0(\"gold\"), rough=0.18, metal=1.0, height=hammered(8, 0.8))\n"
+			"  | tile(scale=2.0, offset=(0.1, 0.2), rot=15)\n"
+			"material derived_gold = base_gold | uv_transform(scale=(3.0, 4.0))\n"
+			"material preset_tile = preset(\"oak_wood\", tileable=true, uv_scale=1.5, uv_offset=(0.0, 0.25), uv_rot=45)\n"
+			"bar = box(1.0, 0.2, 0.4) | mat(derived_gold) | mat(preset_tile, faces=bottom)\n";
+
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		mesh::MatId dg_id = ev.scene.mat_map["derived_gold"]!!;
+		TexProgram* dg = ev.tex_programs.get_ref(dg_id)!!;
+		// Inherited `tileable=true`, `uv_offset`, and `uv_rot` from `base_gold`, overridden `uv_scale`.
+		test::eq(dg.tileable, true);
+		test::eq_approx(dg.uv_scale.x, 3.0, delta: 1e-5);
+		test::eq_approx(dg.uv_scale.y, 4.0, delta: 1e-5);
+		test::eq_approx(dg.uv_offset.x, 0.1, delta: 1e-5);
+		test::eq_approx(dg.uv_offset.y, 0.2, delta: 1e-5);
+		test::eq_approx(dg.uv_rot, (float)kmath::deg_to_rad(15.0), delta: 1e-5);
+
+		TexProgram cloned = dg.clone(&tracker);
+		test::eq(cloned.tileable, true);
+		test::eq_approx(cloned.uv_scale.x, 3.0, delta: 1e-5);
+		test::eq_approx(cloned.uv_rot, (float)kmath::deg_to_rad(15.0), delta: 1e-5);
+		cloned.free();
+
+		BakedScene baked = tex::bake_scene(
+			&ev.scene,
+			&ev.tex_programs,
+			{ .bake = { .res = 32, .threads = 2 }, .synth = { .ao_in_albedo = 0.30f, .threads = 2 } },
+			null,
+			&tracker)!!;
+		image::Image img = preview::render_scene_image(
+			&ev.scene,
+			{ .view = ISO, .width = 64, .height = 64, .baked = &baked },
+			&tracker)!!;
+		img.free();
+		baked.free();
 	}
 
 	test::eq(tracker.has_leaks(), false);

@@ -31,6 +31,7 @@ struct BakedMaps
 	Vec3f bbox_size;        // world AABB extent (used to calibrate fallback bump step)
 	float texel_world_size; // average world-space meters per valid texel (`> 0` when baked)
 	ulong mesh_hash;        // topology + UV hash for cache reuse across shader tweaks
+	bool tile_mode;         // true when rasterized as a seamless periodic `[0, 1)^2` tile plane
 }
 
 <* Per-texel evaluation context passed into procedural presets and the Tex-Pipe VM. *>
@@ -50,6 +51,7 @@ struct EvalCtx
 	float v;                // UV V coordinate `[0, 1]`
 	float[][] spatial_bufs; // borrowed multi-pass spatial buffers during synthesis (empty standalone)
 	sz texel_idx;           // current flat texel index for `spatial_bufs` lookup
+	bool tile_mode;         // true during tileable synthesis so VM calls periodic `*_tile` noises & patterns
 }
 
 <* Owned 8-bit sRGB RGBA image stored inside a `TexProgram` for triplanar texture sampling. *>
@@ -89,6 +91,10 @@ struct BakedPbrTextures
 	bool has_emissive;      // true if any texel emitted non-zero light
 	bool has_alpha;         // true if any texel has opacity < 1.0
 	float emissive_strength;// peak emissive strength factor for glTF material
+	bool tileable;          // true when baked as a seamless repeating 2D tile
+	Vec2f uv_scale;         // glTF `KHR_texture_transform` scale (`{ 1, 1 }` = identity)
+	Vec2f uv_offset;        // glTF `KHR_texture_transform` offset (`{ 0, 0 }` = identity)
+	float uv_rot;           // glTF `KHR_texture_transform` rotation in radians (`0` = identity)
 }
 
 <*

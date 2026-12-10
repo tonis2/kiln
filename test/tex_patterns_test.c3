@@ -38,9 +38,46 @@ fn bool vec4_near(Vec4f a, Vec4f b, float eps)
 		&& math::abs(a.w - b.w) <= eps;
 }
 
+fn bool sample_near(PatternSample a, PatternSample b, float eps)
+{
+	return math::abs(a.height - b.height) <= eps
+		&& math::abs(a.mask - b.mask) <= eps
+		&& math::abs(a.cell_id - b.cell_id) <= eps
+		&& math::abs(a.edge_dist - b.edge_dist) <= eps
+		&& math::abs(a.tilt - b.tilt) <= eps;
+}
+
+fn float sample_max_diff(PatternSample a, PatternSample b)
+{
+	float d = math::abs(a.height - b.height);
+	d = math::max(d, math::abs(a.mask - b.mask));
+	d = math::max(d, math::abs(a.cell_id - b.cell_id));
+	d = math::max(d, math::abs(a.edge_dist - b.edge_dist));
+	d = math::max(d, math::abs(a.tilt - b.tilt));
+	return d;
+}
+
+fn float sample_cont_diff(PatternSample a, PatternSample b)
+{
+	float d = math::abs(a.height - b.height);
+	d = math::max(d, math::abs(a.mask - b.mask));
+	d = math::max(d, math::abs(a.edge_dist - b.edge_dist));
+	d = math::max(d, math::abs(a.tilt - b.tilt));
+	return d;
+}
+
+struct MetalExpected
+{
+	String name;
+	float r;
+	float g;
+	float b;
+}
+
 module kiln_tex_patterns_test @test;
 
 import std::core::test;
+import std::io;
 import std::math;
 import kiln::kmath;
 import kiln::tex;
@@ -735,4 +772,247 @@ fn void test_height_blend_weight_and_modes()
 	test::eq_approx(tex::apply_height_blend(TexHeightBlendMode.MIN, 0.3f, 0.8f, 1.0f), 0.3, delta: 1e-6);
 	test::eq_approx(tex::apply_height_blend(TexHeightBlendMode.MIN, 0.8f, 0.3f, 1.0f), 0.3, delta: 1e-6);
 	test::eq_approx(tex::apply_height_blend(TexHeightBlendMode.MIN, 0.8f, 0.3f, 0.5f), 0.55, delta: 1e-6);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Measured PBR metal F0 lookup
+// ---------------------------------------------------------------------------
+
+fn void test_metal_f0_color_all_metals_and_unknown()
+{
+	MetalExpected[12] cases = {
+		{ "gold",      255.0f / 255.0f, 227.0f / 255.0f, 157.0f / 255.0f },
+		{ "copper",    250.0f / 255.0f, 209.0f / 255.0f, 194.0f / 255.0f },
+		{ "brass",     222.0f / 255.0f, 196.0f / 255.0f, 134.0f / 255.0f },
+		{ "bronze",    217.0f / 255.0f, 179.0f / 255.0f, 128.0f / 255.0f },
+		{ "silver",    252.0f / 255.0f, 250.0f / 255.0f, 245.0f / 255.0f },
+		{ "aluminum",  245.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f },
+		{ "aluminium", 245.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f },
+		{ "chrome",    214.0f / 255.0f, 217.0f / 255.0f, 220.0f / 255.0f },
+		{ "chromium",  214.0f / 255.0f, 217.0f / 255.0f, 220.0f / 255.0f },
+		{ "steel",     204.0f / 255.0f, 207.0f / 255.0f, 210.0f / 255.0f },
+		{ "iron",      197.0f / 255.0f, 199.0f / 255.0f, 200.0f / 255.0f },
+		{ "titanium",  196.0f / 255.0f, 191.0f / 255.0f, 184.0f / 255.0f },
+	};
+
+	foreach (c : cases)
+	{
+		Vec4f col = tex::metal_f0_color(c.name)!!;
+		test::eq_approx(col.x, (double)c.r, delta: 1e-6);
+		test::eq_approx(col.y, (double)c.g, delta: 1e-6);
+		test::eq_approx(col.z, (double)c.b, delta: 1e-6);
+		test::eq_approx(col.w, 1.0, delta: 1e-6);
+
+		// Physically measured bare metals are always bright sRGB reflectors (>= 0.70 max channel).
+		float peak = math::max(col.x, math::max(col.y, col.z));
+		test::ge(peak, 0.70f);
+		test::le(peak, 1.0f);
+	}
+
+	// Case-insensitive lookup matches canonical swatches.
+	Vec4f gold_upper = tex::metal_f0_color("GOLD")!!;
+	Vec4f gold_lower = tex::metal_f0_color("gold")!!;
+	assert(helpers::vec4_near(gold_upper, gold_lower, 1e-6f), "Case-insensitive gold F0 mismatch");
+	Vec4f steel_mixed = tex::metal_f0_color("Steel")!!;
+	Vec4f steel_lower = tex::metal_f0_color("steel")!!;
+	assert(helpers::vec4_near(steel_mixed, steel_lower, 1e-6f), "Case-insensitive steel F0 mismatch");
+
+	// Unknown names return UNKNOWN_METAL_F0.
+	test::@error(tex::metal_f0_color(""), tex::UNKNOWN_METAL_F0);
+	test::@error(tex::metal_f0_color("unobtanium"), tex::UNKNOWN_METAL_F0);
+	test::@error(tex::metal_f0_color("wood"), tex::UNKNOWN_METAL_F0);
+	test::@error(tex::metal_f0_color("super_long_unknown_metal_name"), tex::UNKNOWN_METAL_F0);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Seamless 2D-tileable periodic pattern evaluators
+// ---------------------------------------------------------------------------
+
+fn void test_tile_patterns_exact_periodic_wrap_and_continuity()
+{
+	const int N = 64;
+	const float H = 0.001f;
+	const float H_TINY = 0.0001f;
+	const float EPS = 1e-4f;
+
+	float max_err_grid = 0.0f;
+	float max_err_voronoi = 0.0f;
+	float max_err_planks = 0.0f;
+	float max_err_cracks = 0.0f;
+
+	float max_shift_grid = 0.0f;
+	float max_shift_voronoi = 0.0f;
+	float max_shift_planks = 0.0f;
+	float max_shift_cracks = 0.0f;
+
+	float max_step_grid = 0.0f;
+	float max_step_voronoi = 0.0f;
+	float max_step_planks = 0.0f;
+	float max_step_cracks = 0.0f;
+
+	for (int i = 0; i < N; i++)
+	{
+		float t = ((float)i + 0.37f) / (float)N;
+		for (int axis = 0; axis < 2; axis++)
+		{
+			Vec3f p0 = axis == 0 ? (Vec3f){ 0.0f, 0.0f, t } : (Vec3f){ t, 0.0f, 0.0f };
+			Vec3f p1 = axis == 0 ? (Vec3f){ 1.0f, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f };
+			Vec3f pm = axis == 0 ? (Vec3f){ 1.0f - H, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f - H };
+			Vec3f pp = axis == 0 ? (Vec3f){ H, 0.0f, t } : (Vec3f){ t, 0.0f, H };
+			Vec3f pmt = axis == 0 ? (Vec3f){ 1.0f - H_TINY, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f - H_TINY };
+			Vec3f ppt = axis == 0 ? (Vec3f){ H_TINY, 0.0f, t } : (Vec3f){ t, 0.0f, H_TINY };
+			Vec3f ps = axis == 0 ? (Vec3f){ 2.0f, 0.0f, t - 3.0f } : (Vec3f){ t - 2.0f, 0.0f, 3.0f };
+
+			// 1. tile_grid_tile (odd scale=5.0 + stagger=0.5 snaps to 6 even rows!)
+			PatternSample g0 = tex::tile_grid_tile(p0, 5.0f, 2.0f, 0.5f, 0.08f, 0.08f, 0.6f, 17u);
+			PatternSample g1 = tex::tile_grid_tile(p1, 5.0f, 2.0f, 0.5f, 0.08f, 0.08f, 0.6f, 17u);
+			PatternSample gm = tex::tile_grid_tile(pm, 5.0f, 2.0f, 0.5f, 0.08f, 0.08f, 0.6f, 17u);
+			PatternSample gp = tex::tile_grid_tile(pp, 5.0f, 2.0f, 0.5f, 0.08f, 0.08f, 0.6f, 17u);
+			PatternSample gs = tex::tile_grid_tile(ps, 5.0f, 2.0f, 0.5f, 0.08f, 0.08f, 0.6f, 17u);
+			assert(helpers::sample_in_range(g0), "tile_grid_tile sample out of range");
+			float e = helpers::sample_max_diff(g0, g1);
+			if (e > max_err_grid) max_err_grid = e;
+			float es = helpers::sample_max_diff(g0, gs);
+			if (es > max_shift_grid) max_shift_grid = es;
+			float st = helpers::sample_cont_diff(gp, gm);
+			if (st > max_step_grid) max_step_grid = st;
+
+			// 2. voronoi_tile (tiny step checks sharp gap mask transitions cleanly across boundary)
+			PatternSample v0 = tex::voronoi_tile(p0, 5.4f, 0.85f, 0.10f, 0.12f, 31u);
+			PatternSample v1 = tex::voronoi_tile(p1, 5.4f, 0.85f, 0.10f, 0.12f, 31u);
+			PatternSample vm = tex::voronoi_tile(pmt, 5.4f, 0.85f, 0.10f, 0.12f, 31u);
+			PatternSample vp = tex::voronoi_tile(ppt, 5.4f, 0.85f, 0.10f, 0.12f, 31u);
+			PatternSample vs = tex::voronoi_tile(ps, 5.4f, 0.85f, 0.10f, 0.12f, 31u);
+			assert(helpers::sample_in_range(v0), "voronoi_tile sample out of range");
+			e = helpers::sample_max_diff(v0, v1);
+			if (e > max_err_voronoi) max_err_voronoi = e;
+			es = helpers::sample_max_diff(v0, vs);
+			if (es > max_shift_voronoi) max_shift_voronoi = es;
+			st = helpers::sample_cont_diff(vp, vm);
+			if (st > max_step_voronoi) max_step_voronoi = st;
+
+			// 3. planks_tile
+			PatternSample k0 = tex::planks_tile(p0, 6.0f, 3.0f, 0.5f, 0.06f, 0.06f, 0.5f, 0.8f, 19u);
+			PatternSample k1 = tex::planks_tile(p1, 6.0f, 3.0f, 0.5f, 0.06f, 0.06f, 0.5f, 0.8f, 19u);
+			PatternSample km = tex::planks_tile(pm, 6.0f, 3.0f, 0.5f, 0.06f, 0.06f, 0.5f, 0.8f, 19u);
+			PatternSample kp = tex::planks_tile(pp, 6.0f, 3.0f, 0.5f, 0.06f, 0.06f, 0.5f, 0.8f, 19u);
+			PatternSample ks = tex::planks_tile(ps, 6.0f, 3.0f, 0.5f, 0.06f, 0.06f, 0.5f, 0.8f, 19u);
+			assert(helpers::sample_in_range(k0), "planks_tile sample out of range");
+			e = helpers::sample_max_diff(k0, k1);
+			if (e > max_err_planks) max_err_planks = e;
+			es = helpers::sample_max_diff(k0, ks);
+			if (es > max_shift_planks) max_shift_planks = es;
+			st = helpers::sample_cont_diff(kp, km);
+			if (st > max_step_planks) max_step_planks = st;
+
+			// 4. cracks_tile
+			PatternSample c0 = tex::cracks_tile(p0, 4.0f, 0.14f, 0.75f, 0.35f, 3, 23u);
+			PatternSample c1 = tex::cracks_tile(p1, 4.0f, 0.14f, 0.75f, 0.35f, 3, 23u);
+			PatternSample cm = tex::cracks_tile(pmt, 4.0f, 0.14f, 0.75f, 0.35f, 3, 23u);
+			PatternSample cp = tex::cracks_tile(ppt, 4.0f, 0.14f, 0.75f, 0.35f, 3, 23u);
+			PatternSample cs = tex::cracks_tile(ps, 4.0f, 0.14f, 0.75f, 0.35f, 3, 23u);
+			assert(helpers::sample_in_range(c0), "cracks_tile sample out of range");
+			e = helpers::sample_max_diff(c0, c1);
+			if (e > max_err_cracks) max_err_cracks = e;
+			es = helpers::sample_max_diff(c0, cs);
+			if (es > max_shift_cracks) max_shift_cracks = es;
+			st = helpers::sample_cont_diff(cp, cm);
+			if (st > max_step_cracks) max_step_cracks = st;
+		}
+	}
+
+	io::printfn(
+		"pattern *_tile exact 0<->1 wrap errs: grid=%.2e voronoi=%.2e planks=%.2e cracks=%.2e | shifted errs: grid=%.2e voronoi=%.2e planks=%.2e cracks=%.2e",
+		max_err_grid, max_err_voronoi, max_err_planks, max_err_cracks,
+		max_shift_grid, max_shift_voronoi, max_shift_planks, max_shift_cracks
+	);
+	io::printfn(
+		"pattern *_tile boundary continuity step: grid=%.2e voronoi=%.2e planks=%.2e cracks=%.2e",
+		max_step_grid, max_step_voronoi, max_step_planks, max_step_cracks
+	);
+
+	test::lt(max_err_grid, EPS);
+	test::lt(max_err_voronoi, EPS);
+	test::lt(max_err_planks, EPS);
+	test::lt(max_err_cracks, EPS);
+
+	test::lt(max_shift_grid, EPS);
+	test::lt(max_shift_voronoi, EPS);
+	test::lt(max_shift_planks, EPS);
+	test::lt(max_shift_cracks, EPS);
+
+	test::lt(max_step_grid, 0.08f);
+	test::lt(max_step_voronoi, 0.08f);
+	test::lt(max_step_planks, 0.08f);
+	test::lt(max_step_cracks, 0.08f);
+}
+
+fn void test_tile_patterns_semantics_stagger_grain_and_warp()
+{
+	// 1. tile_grid_tile: odd scale=3 with stagger=0.5 snaps to 4 rows, ratio=2 -> 2 cols.
+	// Row 1 (v in [0.25, 0.50]) is staggered by 0.5, so u=0.0 sits in the center of a wrapped brick!
+	PatternSample wrapped_left = tex::tile_grid_tile({ 0.999f, 0.0f, 0.375f }, 3.0f, 2.0f, 0.5f, 0.08f, 0.06f, 0.5f, 7u);
+	PatternSample wrapped_mid = tex::tile_grid_tile({ 0.0f, 0.0f, 0.375f }, 3.0f, 2.0f, 0.5f, 0.08f, 0.06f, 0.5f, 7u);
+	PatternSample wrapped_right = tex::tile_grid_tile({ 0.001f, 0.0f, 0.375f }, 3.0f, 2.0f, 0.5f, 0.08f, 0.06f, 0.5f, 7u);
+	test::eq_approx(wrapped_mid.mask, 1.0, delta: 1e-5);
+	test::eq(wrapped_left.cell_id, wrapped_mid.cell_id);
+	test::eq(wrapped_right.cell_id, wrapped_mid.cell_id);
+	// Last row (row 3, v=0.875) must be staggered differently from row 0 (v=0.125) so running bond tiles cleanly.
+	PatternSample row0_u0 = tex::tile_grid_tile({ 0.0f, 0.0f, 0.125f }, 3.0f, 2.0f, 0.5f, 0.08f, 0.06f, 0.0f, 7u);
+	PatternSample row3_u0 = tex::tile_grid_tile({ 0.0f, 0.0f, 0.875f }, 3.0f, 2.0f, 0.5f, 0.08f, 0.06f, 0.0f, 7u);
+	test::eq_approx(row0_u0.mask, 0.0, delta: 1e-5);
+	test::eq_approx(row3_u0.mask, 1.0, delta: 1e-5);
+
+	// 2. voronoi_tile: jitter=0 on y=0 produces crisp 2D square cells (no 3D y=0 face tie!).
+	PatternSample vc = tex::voronoi_tile({ 0.125f, 0.0f, 0.125f }, 4.0f, 0.0f, 0.10f, 0.12f, 11u);
+	PatternSample vs = tex::voronoi_tile({ 0.25f, 0.0f, 0.125f }, 4.0f, 0.0f, 0.10f, 0.12f, 11u);
+	PatternSample vn = tex::voronoi_tile({ 0.375f, 0.0f, 0.125f }, 4.0f, 0.0f, 0.10f, 0.12f, 11u);
+	test::eq_approx(vc.mask, 1.0, delta: 1e-5);
+	test::eq_approx(vc.edge_dist, 1.0, delta: 1e-5);
+	test::gt(vc.height, 0.7f);
+	test::eq_approx(vs.mask, 0.0, delta: 1e-5);
+	test::eq_approx(vs.height, 0.0, delta: 1e-5);
+	test::ne(vc.cell_id, vn.cell_id);
+
+	// scale=1 edge case stays in range and periodic.
+	PatternSample v_one0 = tex::voronoi_tile({ 0.0f, 0.0f, 0.33f }, 1.0f, 0.9f, 0.10f, 0.10f, 13u);
+	PatternSample v_one1 = tex::voronoi_tile({ 1.0f, 0.0f, 0.33f }, 1.0f, 0.9f, 0.10f, 0.10f, 13u);
+	assert(helpers::sample_in_range(v_one0), "voronoi_tile scale=1 out of range");
+	assert(helpers::sample_near(v_one0, v_one1, 1e-5f), "voronoi_tile scale=1 must wrap");
+
+	// 3. planks_tile: grain injects measurable relief and ratio<=0 defaults to 5.0.
+	float max_grain_diff = 0.0f;
+	for (int i = 0; i < 20; i++)
+	{
+		float z = 0.04f + (float)i * 0.004f;
+		PatternSample p_nog = tex::planks_tile({ 0.45f, 0.0f, z }, 6.0f, 3.0f, 0.5f, 0.06f, 0.05f, 0.0f, 0.0f, 19u);
+		PatternSample p_gr = tex::planks_tile({ 0.45f, 0.0f, z }, 6.0f, 3.0f, 0.5f, 0.06f, 0.05f, 0.0f, 1.0f, 19u);
+		assert(helpers::sample_in_range(p_gr), "planks_tile grain sample out of range");
+		float d = math::abs(p_gr.height - p_nog.height);
+		if (d > max_grain_diff) max_grain_diff = d;
+	}
+	test::gt(max_grain_diff, 0.04f);
+	PatternSample p_r5 = tex::planks_tile({ 0.31f, 0.0f, 0.27f }, 10.0f, 5.0f, 0.5f, 0.06f, 0.05f, 0.4f, 0.6f, 19u);
+	PatternSample p_r0 = tex::planks_tile({ 0.31f, 0.0f, 0.27f }, 10.0f, 0.0f, 0.5f, 0.06f, 0.05f, 0.4f, 0.6f, 19u);
+	assert(helpers::samples_equal(p_r5, p_r0), "planks_tile ratio <= 0 must default to 5.0");
+
+	// 4. cracks_tile: warp displaces fractures, cracks recess height, depth=0 preserves height=1.
+	float max_cmask = 0.0f;
+	float min_ch = 1.0f;
+	bool saw_warp = false;
+	for (int i = 0; i < 160; i++)
+	{
+		Vec3f p = { ((float)(i % 16) + 0.5f) / 16.0f, 0.0f, ((float)(i / 16) + 0.5f) / 10.0f };
+		PatternSample cw = tex::cracks_tile(p, 4.0f, 0.14f, 0.80f, 0.35f, 3, 23u);
+		PatternSample cn = tex::cracks_tile(p, 4.0f, 0.14f, 0.80f, 0.0f, 3, 23u);
+		assert(helpers::sample_in_range(cw), "cracks_tile sample out of range");
+		if (cw.mask > max_cmask) max_cmask = cw.mask;
+		if (cw.height < min_ch) min_ch = cw.height;
+		if (math::abs(cw.mask - cn.mask) > 0.1f) saw_warp = true;
+	}
+	test::gt(max_cmask, 0.5f);
+	test::lt(min_ch, 0.6f);
+	assert(saw_warp, "cracks_tile domain warp must visibly displace cracks");
+	PatternSample c_flat = tex::cracks_tile({ 0.25f, 0.0f, 0.4f }, 4.0f, 0.2f, 0.0f, 0.25f, 2, 23u);
+	test::eq_approx(c_flat.height, 1.0, delta: 1e-5);
 }

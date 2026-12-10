@@ -157,6 +157,7 @@ fn void gauss_h_range(SpatialWorkerJob* job) @local
 {
 	BakedMaps* maps = job.maps;
 	uint w = maps.width;
+	bool tile_mode = maps.tile_mode;
 	float[] src = job.src_a;
 	float[] dst = job.dst;
 	float[] weights = job.weights;
@@ -169,7 +170,7 @@ fn void gauss_h_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!maps.valid[idx])
+			if (!tile_mode && !maps.valid[idx])
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -178,30 +179,44 @@ fn void gauss_h_range(SpatialWorkerJob* job) @local
 			float sum = src[idx];
 			float wsum = 1.0f;
 
-			sz prev = idx;
-			for (int step = 1; step <= r_px; step++)
+			if (tile_mode)
 			{
-				int nx = (int)x - step;
-				if (nx < 0) break;
-				sz curr = row + (sz)nx;
-				if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
-				float wt = weights[step];
-				sum += src[curr] * wt;
-				wsum += wt;
-				prev = curr;
+				for (int step = 1; step <= r_px; step++)
+				{
+					int nxl = kmath::wrap_period_i((int)x - step, (int)w);
+					int nxr = kmath::wrap_period_i((int)x + step, (int)w);
+					float wt = weights[step];
+					sum += (src[row + (sz)nxl] + src[row + (sz)nxr]) * wt;
+					wsum += wt * 2.0f;
+				}
 			}
-
-			prev = idx;
-			for (int step = 1; step <= r_px; step++)
+			else
 			{
-				int nx = (int)x + step;
-				if (nx >= (int)w) break;
-				sz curr = row + (sz)nx;
-				if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
-				float wt = weights[step];
-				sum += src[curr] * wt;
-				wsum += wt;
-				prev = curr;
+				sz prev = idx;
+				for (int step = 1; step <= r_px; step++)
+				{
+					int nx = (int)x - step;
+					if (nx < 0) break;
+					sz curr = row + (sz)nx;
+					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					float wt = weights[step];
+					sum += src[curr] * wt;
+					wsum += wt;
+					prev = curr;
+				}
+
+				prev = idx;
+				for (int step = 1; step <= r_px; step++)
+				{
+					int nx = (int)x + step;
+					if (nx >= (int)w) break;
+					sz curr = row + (sz)nx;
+					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					float wt = weights[step];
+					sum += src[curr] * wt;
+					wsum += wt;
+					prev = curr;
+				}
 			}
 
 			dst[idx] = sum / wsum;
@@ -214,6 +229,7 @@ fn void gauss_v_range(SpatialWorkerJob* job) @local
 	BakedMaps* maps = job.maps;
 	uint w = maps.width;
 	uint h = maps.height;
+	bool tile_mode = maps.tile_mode;
 	float[] src = job.src_a;
 	float[] dst = job.dst;
 	float[] weights = job.weights;
@@ -226,7 +242,7 @@ fn void gauss_v_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!maps.valid[idx])
+			if (!tile_mode && !maps.valid[idx])
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -235,30 +251,44 @@ fn void gauss_v_range(SpatialWorkerJob* job) @local
 			float sum = src[idx];
 			float wsum = 1.0f;
 
-			sz prev = idx;
-			for (int step = 1; step <= r_px; step++)
+			if (tile_mode)
 			{
-				int ny = (int)y - step;
-				if (ny < 0) break;
-				sz curr = (sz)ny * (sz)w + (sz)x;
-				if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
-				float wt = weights[step];
-				sum += src[curr] * wt;
-				wsum += wt;
-				prev = curr;
+				for (int step = 1; step <= r_px; step++)
+				{
+					int nyu = kmath::wrap_period_i((int)y - step, (int)h);
+					int nyd = kmath::wrap_period_i((int)y + step, (int)h);
+					float wt = weights[step];
+					sum += (src[(sz)nyu * (sz)w + (sz)x] + src[(sz)nyd * (sz)w + (sz)x]) * wt;
+					wsum += wt * 2.0f;
+				}
 			}
-
-			prev = idx;
-			for (int step = 1; step <= r_px; step++)
+			else
 			{
-				int ny = (int)y + step;
-				if (ny >= (int)h) break;
-				sz curr = (sz)ny * (sz)w + (sz)x;
-				if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
-				float wt = weights[step];
-				sum += src[curr] * wt;
-				wsum += wt;
-				prev = curr;
+				sz prev = idx;
+				for (int step = 1; step <= r_px; step++)
+				{
+					int ny = (int)y - step;
+					if (ny < 0) break;
+					sz curr = (sz)ny * (sz)w + (sz)x;
+					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					float wt = weights[step];
+					sum += src[curr] * wt;
+					wsum += wt;
+					prev = curr;
+				}
+
+				prev = idx;
+				for (int step = 1; step <= r_px; step++)
+				{
+					int ny = (int)y + step;
+					if (ny >= (int)h) break;
+					sz curr = (sz)ny * (sz)w + (sz)x;
+					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					float wt = weights[step];
+					sum += src[curr] * wt;
+					wsum += wt;
+					prev = curr;
+				}
 			}
 
 			dst[idx] = sum / wsum;
@@ -351,6 +381,7 @@ fn void bevel_march_range(SpatialWorkerJob* job) @local
 	BakedMaps* maps = job.maps;
 	uint w = maps.width;
 	uint h = maps.height;
+	bool tile_mode = maps.tile_mode;
 	float[] raw = job.src_a;
 	float[] dst = job.dst;
 	int r_px = job.r_px;
@@ -363,7 +394,7 @@ fn void bevel_march_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!maps.valid[idx])
+			if (!tile_mode && !maps.valid[idx])
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -389,10 +420,19 @@ fn void bevel_march_range(SpatialWorkerJob* job) @local
 					int dy = (int)math::round(dir.dy * (float)step);
 					int nx = (int)x + dx;
 					int ny = (int)y + dy;
-					if (nx < 0 || nx >= (int)w || ny < 0 || ny >= (int)h) break;
-
-					sz curr_idx = (sz)ny * (sz)w + (sz)nx;
-					if (!spatial_step_continuous(maps, prev_idx, curr_idx, max_step_sq)) break;
+					sz curr_idx;
+					if (tile_mode)
+					{
+						nx = kmath::wrap_period_i(nx, (int)w);
+						ny = kmath::wrap_period_i(ny, (int)h);
+						curr_idx = (sz)ny * (sz)w + (sz)nx;
+					}
+					else
+					{
+						if (nx < 0 || nx >= (int)w || ny < 0 || ny >= (int)h) break;
+						curr_idx = (sz)ny * (sz)w + (sz)nx;
+						if (!spatial_step_continuous(maps, prev_idx, curr_idx, max_step_sq)) break;
+					}
 
 					float curr_d = math::sqrt((float)(dx * dx + dy * dy));
 					float curr_v = raw[curr_idx];

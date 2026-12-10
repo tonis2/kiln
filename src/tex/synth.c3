@@ -141,6 +141,7 @@ fn EvalCtx build_eval_ctx(
 		.v = v,
 		.spatial_bufs = spatial_bufs,
 		.texel_idx = idx,
+		.tile_mode = maps.tile_mode,
 	};
 }
 
@@ -226,15 +227,20 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 			Vec3f alb = center.albedo;
 			if (job.ao_in_albedo > 1e-5f)
 			{
-				float tight = math::clamp(center.ao * ctx.contact_ao, 0.0f, 1.0f);
-				float broad = math::clamp(center.ao * ctx.ao, 0.0f, 1.0f);
-				float eff_ao = tight * 0.72f + broad * 0.28f;
-				float mul = kmath::lerp_f(1.0f, eff_ao, job.ao_in_albedo);
-				alb = {
-					kmath::linear_to_srgb(kmath::srgb_to_linear(alb.x) * mul),
-					kmath::linear_to_srgb(kmath::srgb_to_linear(alb.y) * mul),
-					kmath::linear_to_srgb(kmath::srgb_to_linear(alb.z) * mul),
-				};
+				// Only darken dielectric albedo so pure metallic F0 reflectance is never muddied.
+				float dielectric = 1.0f - math::clamp(center.metallic, 0.0f, 1.0f);
+				if (dielectric > 1e-5f)
+				{
+					float tight = math::clamp(center.ao * ctx.contact_ao, 0.0f, 1.0f);
+					float broad = math::clamp(center.ao * ctx.ao, 0.0f, 1.0f);
+					float eff_ao = tight * 0.72f + broad * 0.28f;
+					float mul = kmath::lerp_f(1.0f, eff_ao, job.ao_in_albedo * dielectric);
+					alb = {
+						kmath::linear_to_srgb(kmath::srgb_to_linear(alb.x) * mul),
+						kmath::linear_to_srgb(kmath::srgb_to_linear(alb.y) * mul),
+						kmath::linear_to_srgb(kmath::srgb_to_linear(alb.z) * mul),
+					};
+				}
 			}
 
 			job.albedo_rgba[o4 + 0] = float_to_u8_dither(alb.x, x, y, 1u);
@@ -321,6 +327,42 @@ fn Vec3f sample_buf_normal_interior(
 	return gradient_to_tangent_normal(dh_dt, dh_db, scale);
 }
 
+fn Vec3f sample_buf_normal_tile_scharr(
+	float[] buf,
+	uint x,
+	uint y,
+	uint w,
+	uint h,
+	float inv_texel_m,
+	float scale) @private @inline
+{
+	uint xl = (x + w - 1) % w;
+	uint xr = (x + 1) % w;
+	uint yu = (y + h - 1) % h;
+	uint yd = (y + 1) % h;
+
+	sz r_u = (sz)yu * (sz)w;
+	sz r_c = (sz)y * (sz)w;
+	sz r_d = (sz)yd * (sz)w;
+
+	float h_ul = buf[r_u + (sz)xl];
+	float h_u  = buf[r_u + (sz)x];
+	float h_ur = buf[r_u + (sz)xr];
+	float h_l  = buf[r_c + (sz)xl];
+	float h_r  = buf[r_c + (sz)xr];
+	float h_dl = buf[r_d + (sz)xl];
+	float h_d  = buf[r_d + (sz)x];
+	float h_dr = buf[r_d + (sz)xr];
+
+	float dh_du = (3.0f * (h_ur - h_ul) + 10.0f * (h_r - h_l) + 3.0f * (h_dr - h_dl)) * (1.0f / 32.0f);
+	float dh_dv = (3.0f * (h_dl - h_ul) + 10.0f * (h_d - h_u) + 3.0f * (h_dr - h_ur)) * (1.0f / 32.0f);
+
+	// OpenGL tangent-space: +T runs right (+u) and +B runs up (-v).
+	float dh_dt = dh_du * inv_texel_m;
+	float dh_db = -dh_dv * inv_texel_m;
+	return gradient_to_tangent_normal(dh_dt, dh_db, scale);
+}
+
 fn Vec3f synth_texel_normal(
 	SynthWorkerJob* job,
 	uint x,
@@ -342,6 +384,15 @@ fn Vec3f synth_texel_normal(
 	uint w = maps.width;
 	uint h = maps.height;
 	bool has_detail = job.detail_buf.len > 0;
+
+	if (maps.tile_mode)
+	{
+		float inv_texel_m = 1.0f / job.texel_m;
+		Vec3f n_macro = sample_buf_normal_tile_scharr(job.height_buf, x, y, w, h, inv_texel_m, local_scale);
+		if (!has_detail) return n_macro;
+		Vec3f n_detail = sample_buf_normal_tile_scharr(job.detail_buf, x, y, w, h, inv_texel_m, local_scale * 1.15f);
+		return combine_normals_rnm(n_macro, n_detail);
+	}
 
 	Vec3f pos_c = maps.position[idx];
 	Vec3f n = kmath::vec3f_safe_norm(maps.normal[idx]);
@@ -750,6 +801,10 @@ fn BakedPbrTextures synthesize_pbr(
 		.albedo_rgba = alloc::new_array(allocator, char, count * 4),
 		.orm_rgb = alloc::new_array(allocator, char, count * 3),
 		.normal_rgb = alloc::new_array(allocator, char, count * 3),
+		.tileable = prog.tileable || maps.tile_mode,
+		.uv_scale = (prog.uv_scale.x != 0.0f || prog.uv_scale.y != 0.0f) ? prog.uv_scale : (Vec2f){ 1.0f, 1.0f },
+		.uv_offset = prog.uv_offset,
+		.uv_rot = prog.uv_rot,
 	};
 
 	Vec3f[] hdr_emissive = alloc::new_array(allocator, Vec3f, count);
@@ -839,8 +894,64 @@ fn BakedPbrTextures synthesize_pbr(
 		}
 	}
 
-	dilate_pbr_gutters(&out, maps.valid, gutter_px, allocator);
+	if (!maps.tile_mode)
+	{
+		dilate_pbr_gutters(&out, maps.valid, gutter_px, allocator);
+	}
 	return out;
+}
+
+<*
+ Synthesize a seamless repeating 2D PBR texture set on a periodic `[0, 1)^2` tile plane.
+
+ Evaluates periodic `*_tile` noises, patterns, toroidal spatial passes, and wrapped 3x3 Scharr
+ OpenGL tangent-space normals directly without mesh geometry baking or BVH raytracing.
+
+ @param [&in] prog : "Compiled procedural PBR program"
+ @param res : "Square tile resolution in texels (`> 0`, default `512`)"
+ @param opts : "Bump strength, worker thread count, and dielectric albedo AO options"
+ @param [&inout] allocator : "Owner allocator for returned pixel buffers"
+ @require res > 0 : "Tile resolution must be positive"
+
+ @return "Synthesized seamless texture set. Caller releases with `BakedPbrTextures.free()`"
+*>
+fn BakedPbrTextures synthesize_tileable_pbr(
+	TexProgram* prog,
+	uint res = 512,
+	SynthOptions opts = {},
+	Allocator allocator = mem)
+{
+	BakedMaps maps;
+	maps.init(res, res, allocator);
+	defer maps.free();
+
+	maps.tile_mode = true;
+	maps.bbox_size = { 1.0f, 1.0f, 1.0f };
+	float inv_res = 1.0f / (float)res;
+	maps.texel_world_size = inv_res;
+
+	for (uint y = 0; y < res; y++)
+	{
+		float v = ((float)y + 0.5f) * inv_res;
+		sz row = (sz)y * (sz)res;
+		for (uint x = 0; x < res; x++)
+		{
+			float u = ((float)x + 0.5f) * inv_res;
+			sz idx = row + (sz)x;
+			maps.valid[idx] = true;
+			maps.position[idx] = { u, 0.0f, v };
+			maps.bbox_norm[idx] = { u, 0.5f, v };
+			maps.normal[idx] = { 0.0f, 1.0f, 0.0f };
+			maps.bent_normal[idx] = { 0.0f, 1.0f, 0.0f };
+			// `cross((0,1,0), (1,0,0)) * (+1) = (0,0,-1) = -dP/dv` matching OpenGL +G up.
+			maps.tangent[idx] = { 1.0f, 0.0f, 0.0f, 1.0f };
+			maps.ao[idx] = 1.0f;
+			maps.contact_ao[idx] = 1.0f;
+			maps.thickness[idx] = 1.0f;
+		}
+	}
+
+	return synthesize_pbr(&maps, prog, opts, allocator);
 }
 
 <*

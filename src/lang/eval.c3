@@ -2983,6 +2983,8 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 				case "panel_lines":
 				case "image":
 				case "tex":
+				case "tile":
+				case "uv_transform":
 					return true;
 				case "emissive":
 				case "alpha":
@@ -3014,6 +3016,10 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 					case "scratches":
 					case "scale":
 					case "seed":
+					case "tileable":
+					case "uv_scale":
+					case "uv_offset":
+					case "uv_rot":
 						return true;
 					default:
 						break;
@@ -3030,6 +3036,13 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 					case "bump":
 					case "ao":
 					case "seed":
+					case "detail":
+					case "detail_bump":
+					case "normal_strength":
+					case "tileable":
+					case "uv_scale":
+					case "uv_offset":
+					case "uv_rot":
 						return true;
 					default:
 						break;

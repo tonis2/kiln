@@ -1,6 +1,7 @@
 module kiln_noise_test @test;
 
 import std::core::test;
+import std::io;
 import std::math;
 import kiln::kmath;
 import kiln::tex;
@@ -395,4 +396,455 @@ fn void test_grunge_stains3_dynamic_range()
 	test::lt(min_g, 0.12f);
 	test::gt(max_g, 0.88f);
 	test::lt(max_step_delta, 0.05f);
+}
+
+fn void test_periodic_lattice_helpers()
+{
+	test::eq(kmath::wrap_period_i(0, 4), 0);
+	test::eq(kmath::wrap_period_i(3, 4), 3);
+	test::eq(kmath::wrap_period_i(4, 4), 0);
+	test::eq(kmath::wrap_period_i(9, 4), 1);
+	test::eq(kmath::wrap_period_i(-1, 4), 3);
+	test::eq(kmath::wrap_period_i(-4, 4), 0);
+	test::eq(kmath::wrap_period_i(-9, 4), 3);
+	test::eq(kmath::wrap_period_i(-7, 1), 0);
+
+	test::eq(kmath::snap_period(0.0f), 1);
+	test::eq(kmath::snap_period(0.3f), 1);
+	test::eq(kmath::snap_period(1.4f), 1);
+	test::eq(kmath::snap_period(1.6f), 2);
+	test::eq(kmath::snap_period(-7.6f), 8);
+	test::eq(kmath::snap_period(24.0f), 24);
+	test::eq(kmath::snap_period(1e9f), 65536);
+}
+
+fn void test_tile_noises_exact_periodic_wrap_and_continuity()
+{
+	const int N = 64;
+	const float H = 0.001f;
+	const float H_MICRO = 0.00001f;
+	const float EPS = 1e-4f;
+
+	float max_err_perlin = 0.0f;
+	float max_err_perlin01 = 0.0f;
+	float max_err_fbm = 0.0f;
+	float max_err_ridged = 0.0f;
+	float max_err_warped = 0.0f;
+	float max_err_aniso = 0.0f;
+	float max_err_brushed = 0.0f;
+	float max_err_scratches = 0.0f;
+	float max_err_worley = 0.0f;
+	float max_err_worley_edge = 0.0f;
+	float max_err_worley_cell = 0.0f;
+	float max_err_hammered = 0.0f;
+	float max_err_wood = 0.0f;
+	float max_err_pitting = 0.0f;
+	float max_err_grunge = 0.0f;
+	float max_err_drips = 0.0f;
+
+	float max_err_shifted = 0.0f;
+	float max_d2_perlin = 0.0f;
+	float max_d2_fbm = 0.0f;
+	float max_d2_warped = 0.0f;
+	float max_d2_aniso = 0.0f;
+	float max_d2_brushed = 0.0f;
+	float max_d2_hammered = 0.0f;
+
+	float max_step_ridged = 0.0f;
+	float max_step_scratches_tiny = 0.0f;
+	float max_step_worley = 0.0f;
+	float max_step_worley_edge = 0.0f;
+	float max_step_worley_edge_tiny = 0.0f;
+	float max_step_worley_cell_f = 0.0f;
+	float max_step_wood = 0.0f;
+	float max_step_pitting = 0.0f;
+	float max_step_grunge = 0.0f;
+	float max_step_drips = 0.0f;
+
+	for (int i = 0; i < N; i++)
+	{
+		float t = ((float)i + 0.37f) / (float)N;
+		// Test both X-wrap (0, 0, t) vs (1, 0, t) and Z-wrap (t, 0, 0) vs (t, 0, 1).
+		for (int axis = 0; axis < 2; axis++)
+		{
+			Vec3f p0 = axis == 0 ? (Vec3f){ 0.0f, 0.0f, t } : (Vec3f){ t, 0.0f, 0.0f };
+			Vec3f p1 = axis == 0 ? (Vec3f){ 1.0f, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f };
+			Vec3f pm = axis == 0 ? (Vec3f){ 1.0f - H, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f - H };
+			Vec3f pp = axis == 0 ? (Vec3f){ H, 0.0f, t } : (Vec3f){ t, 0.0f, H };
+			Vec3f pm4 = axis == 0 ? (Vec3f){ 1.0f - 0.0001f, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f - 0.0001f };
+			Vec3f pp4 = axis == 0 ? (Vec3f){ 0.0001f, 0.0f, t } : (Vec3f){ t, 0.0f, 0.0001f };
+			Vec3f pmt = axis == 0 ? (Vec3f){ 1.0f - H_MICRO, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f - H_MICRO };
+			Vec3f ppt = axis == 0 ? (Vec3f){ H_MICRO, 0.0f, t } : (Vec3f){ t, 0.0f, H_MICRO };
+			Vec3f ps = axis == 0 ? (Vec3f){ 3.0f, 0.0f, t - 2.0f } : (Vec3f){ t + 2.0f, 0.0f, -3.0f };
+
+			// 1. perlin3_tile (non-integer scale 6.4f tests snapping)
+			float v0 = kmath::perlin3_tile(p0, 6.4f, 11u);
+			float v1 = kmath::perlin3_tile(p1, 6.4f, 11u);
+			float vm = kmath::perlin3_tile(pm, 6.4f, 11u);
+			float vp = kmath::perlin3_tile(pp, 6.4f, 11u);
+			float vs = kmath::perlin3_tile(ps, 6.4f, 11u);
+			test::ge(v0, -1.0f); test::le(v0, 1.0f);
+			float e = math::abs(v0 - v1);
+			if (e > max_err_perlin) max_err_perlin = e;
+			float es = math::abs(v0 - vs);
+			if (es > max_err_shifted) max_err_shifted = es;
+			float d2 = math::abs(vp - 2.0f * v0 + vm);
+			if (d2 > max_d2_perlin) max_d2_perlin = d2;
+
+			// 2. perlin3_01_tile
+			v0 = kmath::perlin3_01_tile(p0, 7.6f, 13u);
+			v1 = kmath::perlin3_01_tile(p1, 7.6f, 13u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_perlin01) max_err_perlin01 = e;
+
+			// 3. fbm3_tile
+			v0 = kmath::fbm3_tile(p0, 5.7f, 5, 17u);
+			v1 = kmath::fbm3_tile(p1, 5.7f, 5, 17u);
+			vm = kmath::fbm3_tile(pm, 5.7f, 5, 17u);
+			vp = kmath::fbm3_tile(pp, 5.7f, 5, 17u);
+			vs = kmath::fbm3_tile(ps, 5.7f, 5, 17u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_fbm) max_err_fbm = e;
+			es = math::abs(v0 - vs);
+			if (es > max_err_shifted) max_err_shifted = es;
+			d2 = math::abs(vp - 2.0f * v0 + vm);
+			if (d2 > max_d2_fbm) max_d2_fbm = d2;
+
+			// 4. ridged3_tile
+			v0 = kmath::ridged3_tile(p0, 5.3f, 4, 19u);
+			v1 = kmath::ridged3_tile(p1, 5.3f, 4, 19u);
+			vm = kmath::ridged3_tile(pm, 5.3f, 4, 19u);
+			vp = kmath::ridged3_tile(pp, 5.3f, 4, 19u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_ridged) max_err_ridged = e;
+			float st = math::abs(vp - vm);
+			if (st > max_step_ridged) max_step_ridged = st;
+
+			// 5. warped_fbm3_tile
+			v0 = kmath::warped_fbm3_tile(p0, 6.0f, 0.65f, 23u);
+			v1 = kmath::warped_fbm3_tile(p1, 6.0f, 0.65f, 23u);
+			vm = kmath::warped_fbm3_tile(pm, 6.0f, 0.65f, 23u);
+			vp = kmath::warped_fbm3_tile(pp, 6.0f, 0.65f, 23u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_warped) max_err_warped = e;
+			d2 = math::abs(vp - 2.0f * v0 + vm);
+			if (d2 > max_d2_warped) max_d2_warped = d2;
+
+			// 6. fbm_aniso3_tile
+			Vec3f aniso_sc = { 3.4f, 16.0f, 18.6f };
+			v0 = kmath::fbm_aniso3_tile(p0, aniso_sc, 5, 29u);
+			v1 = kmath::fbm_aniso3_tile(p1, aniso_sc, 5, 29u);
+			vm = kmath::fbm_aniso3_tile(pm, aniso_sc, 5, 29u);
+			vp = kmath::fbm_aniso3_tile(pp, aniso_sc, 5, 29u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_aniso) max_err_aniso = e;
+			d2 = math::abs(vp - 2.0f * v0 + vm);
+			if (d2 > max_d2_aniso) max_d2_aniso = d2;
+
+			// 7. brushed3_tile
+			Vec3f brush_sc = { 4.0f, 24.0f, 24.0f };
+			v0 = kmath::brushed3_tile(p0, brush_sc, 31u);
+			v1 = kmath::brushed3_tile(p1, brush_sc, 31u);
+			vm = kmath::brushed3_tile(pm, brush_sc, 31u);
+			vp = kmath::brushed3_tile(pp, brush_sc, 31u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_brushed) max_err_brushed = e;
+			d2 = math::abs(vp - 2.0f * v0 + vm);
+			if (d2 > max_d2_brushed) max_d2_brushed = d2;
+
+			// 8. scratches3_tile (sub-texel micro-hairlines: verify 0.99999 -> 0.00001 continuity)
+			v0 = kmath::scratches3_tile(p0, 12.0f, 37u);
+			v1 = kmath::scratches3_tile(p1, 12.0f, 37u);
+			vm = kmath::scratches3_tile(pmt, 12.0f, 37u);
+			vp = kmath::scratches3_tile(ppt, 12.0f, 37u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_scratches) max_err_scratches = e;
+			st = math::abs(vp - vm);
+			if (st > max_step_scratches_tiny) max_step_scratches_tiny = st;
+
+			// 9. worley3_tile
+			Vec2f w0 = kmath::worley3_tile(p0, 7.0f, 41u);
+			Vec2f w1 = kmath::worley3_tile(p1, 7.0f, 41u);
+			Vec2f wm = kmath::worley3_tile(pm, 7.0f, 41u);
+			Vec2f wp = kmath::worley3_tile(pp, 7.0f, 41u);
+			test::ge(w0.x, 0.0f); test::le(w0.x, 1.0f);
+			test::ge(w0.y, 0.0f); test::le(w0.y, 1.0f);
+			e = math::max(math::abs(w0.x - w1.x), math::abs(w0.y - w1.y));
+			if (e > max_err_worley) max_err_worley = e;
+			st = math::max(math::abs(wp.x - wm.x), math::abs(wp.y - wm.y));
+			if (st > max_step_worley) max_step_worley = st;
+
+			// 10. worley_edge3_tile
+			v0 = kmath::worley_edge3_tile(p0, 7.0f, 41u);
+			v1 = kmath::worley_edge3_tile(p1, 7.0f, 41u);
+			vm = kmath::worley_edge3_tile(pm, 7.0f, 41u);
+			vp = kmath::worley_edge3_tile(pp, 7.0f, 41u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_worley_edge) max_err_worley_edge = e;
+			st = math::abs(vp - vm);
+			if (st > max_step_worley_edge) max_step_worley_edge = st;
+			float st4 = math::abs(kmath::worley_edge3_tile(pp4, 7.0f, 41u) - kmath::worley_edge3_tile(pm4, 7.0f, 41u));
+			if (st4 > max_step_worley_edge_tiny) max_step_worley_edge_tiny = st4;
+
+			// 11. worley_cell3_tile
+			Vec2f wc0 = kmath::worley_cell3_tile(p0, 7.0f, 43u);
+			Vec2f wc1 = kmath::worley_cell3_tile(p1, 7.0f, 43u);
+			Vec2f wcm = kmath::worley_cell3_tile(pm, 7.0f, 43u);
+			Vec2f wcp = kmath::worley_cell3_tile(pp, 7.0f, 43u);
+			test::ge(wc0.x, 0.0f); test::le(wc0.x, 1.0f);
+			test::ge(wc0.y, 0.0f); test::le(wc0.y, 1.0f);
+			e = math::max(math::abs(wc0.x - wc1.x), math::abs(wc0.y - wc1.y));
+			if (e > max_err_worley_cell) max_err_worley_cell = e;
+			st = math::abs(wcp.x - wcm.x);
+			if (st > max_step_worley_cell_f) max_step_worley_cell_f = st;
+
+			// 12. hammered3_tile
+			v0 = kmath::hammered3_tile(p0, 16.0f, 1.0f, 47u);
+			v1 = kmath::hammered3_tile(p1, 16.0f, 1.0f, 47u);
+			vm = kmath::hammered3_tile(pm, 16.0f, 1.0f, 47u);
+			vp = kmath::hammered3_tile(pp, 16.0f, 1.0f, 47u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_hammered) max_err_hammered = e;
+			d2 = math::abs(vp - 2.0f * v0 + vm);
+			if (d2 > max_d2_hammered) max_d2_hammered = d2;
+
+			// 13. wood_grain3_tile
+			Vec4f wg0 = kmath::wood_grain3_tile(p0, 18.0f, 140.0f, 0.45f, 0.35f, 53u);
+			Vec4f wg1 = kmath::wood_grain3_tile(p1, 18.0f, 140.0f, 0.45f, 0.35f, 53u);
+			Vec4f wgm = kmath::wood_grain3_tile(pm, 18.0f, 140.0f, 0.45f, 0.35f, 53u);
+			Vec4f wgp = kmath::wood_grain3_tile(pp, 18.0f, 140.0f, 0.45f, 0.35f, 53u);
+			test::ge(wg0.x, 0.0f); test::le(wg0.x, 1.0f);
+			test::ge(wg0.y, 0.0f); test::le(wg0.y, 1.0f);
+			test::ge(wg0.z, 0.0f); test::le(wg0.z, 1.0f);
+			test::ge(wg0.w, 0.0f); test::le(wg0.w, 1.0f);
+			e = math::max(
+				math::max(math::abs(wg0.x - wg1.x), math::abs(wg0.y - wg1.y)),
+				math::max(math::abs(wg0.z - wg1.z), math::abs(wg0.w - wg1.w))
+			);
+			if (e > max_err_wood) max_err_wood = e;
+			// Compare tone & height step across wrap boundary.
+			st = math::max(math::abs(wgp.x - wgm.x), math::abs(wgp.y - wgm.y));
+			if (st > max_step_wood) max_step_wood = st;
+
+			// 14. micro_pitting3_tile (fine pits at 2.15*scale: check 0.9999 -> 0.0001 continuity)
+			v0 = kmath::micro_pitting3_tile(p0, 40.0f, 0.55f, 59u);
+			v1 = kmath::micro_pitting3_tile(p1, 40.0f, 0.55f, 59u);
+			vm = kmath::micro_pitting3_tile(pm4, 40.0f, 0.55f, 59u);
+			vp = kmath::micro_pitting3_tile(pp4, 40.0f, 0.55f, 59u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_pitting) max_err_pitting = e;
+			st = math::abs(vp - vm);
+			if (st > max_step_pitting) max_step_pitting = st;
+
+			// 15. grunge_stains3_tile
+			v0 = kmath::grunge_stains3_tile(p0, 8.0f, 61u);
+			v1 = kmath::grunge_stains3_tile(p1, 8.0f, 61u);
+			vm = kmath::grunge_stains3_tile(pm, 8.0f, 61u);
+			vp = kmath::grunge_stains3_tile(pp, 8.0f, 61u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_grunge) max_err_grunge = e;
+			st = math::abs(vp - vm);
+			if (st > max_step_grunge) max_step_grunge = st;
+
+			// 16. drips3_tile
+			v0 = kmath::drips3_tile(p0, 6.0f, 1.2f, 67u);
+			v1 = kmath::drips3_tile(p1, 6.0f, 1.2f, 67u);
+			vm = kmath::drips3_tile(pm, 6.0f, 1.2f, 67u);
+			vp = kmath::drips3_tile(pp, 6.0f, 1.2f, 67u);
+			test::ge(v0, 0.0f); test::le(v0, 1.0f);
+			e = math::abs(v0 - v1);
+			if (e > max_err_drips) max_err_drips = e;
+			st = math::abs(vp - vm);
+			if (st > max_step_drips) max_step_drips = st;
+		}
+	}
+
+	io::printfn(
+		"noise *_tile max wrap errs: perlin=%.2e perlin01=%.2e fbm=%.2e ridged=%.2e warped=%.2e aniso=%.2e brushed=%.2e scratches=%.2e",
+		max_err_perlin, max_err_perlin01, max_err_fbm, max_err_ridged, max_err_warped, max_err_aniso, max_err_brushed, max_err_scratches
+	);
+	io::printfn(
+		"noise *_tile max wrap errs: worley=%.2e edge=%.2e cell=%.2e hammered=%.2e wood=%.2e pit=%.2e grunge=%.2e drips=%.2e",
+		max_err_worley, max_err_worley_edge, max_err_worley_cell, max_err_hammered, max_err_wood, max_err_pitting, max_err_grunge, max_err_drips
+	);
+	io::printfn(
+		"noise *_tile C1 d2 across 0.999->0.001: perlin=%.2e fbm=%.2e warped=%.2e aniso=%.2e brushed=%.2e hammered=%.2e | shifted=%.2e edge_1e-4=%.2e pit_1e-4=%.2e scratches_1e-5=%.2e",
+		max_d2_perlin, max_d2_fbm, max_d2_warped, max_d2_aniso, max_d2_brushed, max_d2_hammered,
+		max_err_shifted, max_step_worley_edge_tiny, max_step_pitting, max_step_scratches_tiny
+	);
+
+	// Exact boundary equality (< 1e-4) across both U and V for all 16 *_tile noises.
+	test::lt(max_err_shifted, EPS);
+	test::lt(max_err_perlin, EPS);
+	test::lt(max_err_perlin01, EPS);
+	test::lt(max_err_fbm, EPS);
+	test::lt(max_err_ridged, EPS);
+	test::lt(max_err_warped, EPS);
+	test::lt(max_err_aniso, EPS);
+	test::lt(max_err_brushed, EPS);
+	test::lt(max_err_scratches, EPS);
+	test::lt(max_err_worley, EPS);
+	test::lt(max_err_worley_edge, EPS);
+	test::lt(max_err_worley_cell, EPS);
+	test::lt(max_err_hammered, EPS);
+	test::lt(max_err_wood, EPS);
+	test::lt(max_err_pitting, EPS);
+	test::lt(max_err_grunge, EPS);
+	test::lt(max_err_drips, EPS);
+
+	// Smooth C1 derivative continuity (tiny second difference) across wrap boundary.
+	test::lt(max_d2_perlin, 1e-3f);
+	test::lt(max_d2_fbm, 5e-3f);
+	test::lt(max_d2_warped, 1e-2f);
+	test::lt(max_d2_aniso, 2e-2f);
+	test::lt(max_d2_brushed, 2e-2f);
+	test::lt(max_d2_hammered, 2e-2f);
+
+	// Lipschitz small-step continuity across wrap boundary for sharp/cellular noises.
+	test::lt(max_step_ridged, 0.20f);
+	test::lt(max_step_scratches_tiny, 0.10f);
+	test::lt(max_step_worley, 0.05f);
+	test::lt(max_step_worley_edge, 0.32f);
+	test::lt(max_step_worley_edge_tiny, 0.04f);
+	test::lt(max_step_worley_cell_f, 0.05f);
+	test::lt(max_step_wood, 0.35f);
+	test::lt(max_step_pitting, 0.15f);
+	test::lt(max_step_grunge, 0.25f);
+	test::lt(max_step_drips, 0.25f);
+}
+
+fn void test_tile_noises_quality_anisotropy_and_edge_cases()
+{
+	// Scale = 1 (minimum period) and huge scale / extreme octaves stay finite and strictly periodic.
+	Vec3f p0 = { 0.0f, 0.0f, 0.41f };
+	Vec3f p1 = { 1.0f, 0.0f, 0.41f };
+	test::lt(math::abs(kmath::perlin3_tile(p0, 1.0f, 3u) - kmath::perlin3_tile(p1, 1.0f, 3u)), 1e-5f);
+	test::lt(math::abs(kmath::fbm3_tile(p0, 10000.0f, 99, 3u) - kmath::fbm3_tile(p1, 10000.0f, 99, 3u)), 1e-5f);
+	test::lt(math::abs(kmath::ridged3_tile(p0, 10000.0f, -5, 3u) - kmath::ridged3_tile(p1, 10000.0f, -5, 3u)), 1e-5f);
+	test::lt(math::abs(kmath::worley3_tile(p0, 1.0f, 3u).x - kmath::worley3_tile(p1, 1.0f, 3u).x), 1e-5f);
+	test::lt(math::abs(kmath::worley_cell3_tile(p0, 1.0f, 3u).y - kmath::worley_cell3_tile(p1, 1.0f, 3u).y), 1e-5f);
+	test::eq(kmath::hammered3_tile({ 0.3f, 0.0f, 0.7f }, 16.0f, 0.0f, 5u), 1.0f);
+	test::eq(kmath::micro_pitting3_tile({ 0.3f, 0.0f, 0.7f }, 40.0f, 0.0f, 5u), 0.0f);
+
+	// Periodic wood_grain3_tile: rings, anisotropy along Z, natural fine pores (mostly clean), sparse splits.
+	float min_tone = 10.0f;
+	float max_tone = -10.0f;
+	float min_h = 10.0f;
+	float max_h = -10.0f;
+	float max_pores = 0.0f;
+	float pore_sum = 0.0f;
+	float max_split_off = 0.0f;
+	float max_split_on = 0.0f;
+	int split_low = 0;
+
+	float min_grunge = 10.0f;
+	float max_grunge = -10.0f;
+	float max_scratch = 0.0f;
+	int scratch_low = 0;
+	float max_pit = 0.0f;
+	int pit_low = 0;
+	float min_ham = 10.0f;
+	float max_ham = -10.0f;
+	float max_drip = 0.0f;
+
+	const int GRID = 48;
+	const int TOTAL = GRID * GRID;
+	for (int iz = 0; iz < GRID; iz++)
+	{
+		for (int ix = 0; ix < GRID; ix++)
+		{
+			Vec3f p = { ((float)ix + 0.5f) / (float)GRID, 0.0f, ((float)iz + 0.5f) / (float)GRID };
+			Vec4f wg = kmath::wood_grain3_tile(p, 18.0f, 140.0f, 0.45f, 0.55f, 55u);
+			if (wg.x < min_tone) min_tone = wg.x;
+			if (wg.x > max_tone) max_tone = wg.x;
+			if (wg.y < min_h) min_h = wg.y;
+			if (wg.y > max_h) max_h = wg.y;
+			if (wg.z > max_pores) max_pores = wg.z;
+			pore_sum += wg.z;
+			if (wg.w > max_split_on) max_split_on = wg.w;
+			if (wg.w < 0.05f) split_low++;
+			Vec4f wg_off = kmath::wood_grain3_tile(p, 18.0f, 140.0f, 0.45f, 0.0f, 55u);
+			if (wg_off.w > max_split_off) max_split_off = wg_off.w;
+
+			float gs = kmath::grunge_stains3_tile(p, 8.0f, 71u);
+			if (gs < min_grunge) min_grunge = gs;
+			if (gs > max_grunge) max_grunge = gs;
+
+			float sc = kmath::scratches3_tile(p, 12.0f, 73u);
+			if (sc > max_scratch) max_scratch = sc;
+			if (sc < 0.10f) scratch_low++;
+
+			float mp = kmath::micro_pitting3_tile(p, 32.0f, 0.55f, 79u);
+			if (mp > max_pit) max_pit = mp;
+			if (mp < 0.05f) pit_low++;
+
+			float hm = kmath::hammered3_tile(p, 16.0f, 1.0f, 83u);
+			if (hm < min_ham) min_ham = hm;
+			if (hm > max_ham) max_ham = hm;
+
+			float dr = kmath::drips3_tile(p, 8.0f, 1.2f, 89u);
+			if (dr > max_drip) max_drip = dr;
+		}
+	}
+
+	test::lt(min_tone, 0.25f);
+	test::gt(max_tone, 0.75f);
+	test::gt(max_h - min_h, 0.30f);
+	test::gt(max_pores, 0.45f);
+	// Fine natural pores: mean pore occupancy stays subtle (< 0.28), not wide ink stripes.
+	test::lt(pore_sum / (float)TOTAL, 0.28f);
+	test::eq(max_split_off, 0.0f);
+	test::gt(max_split_on, 0.10f);
+	test::gt(split_low, (TOTAL * 8) / 10);
+
+	test::lt(min_grunge, 0.15f);
+	test::gt(max_grunge, 0.85f);
+	test::gt(max_scratch, 0.30f);
+	test::gt(scratch_low, (TOTAL * 7) / 10);
+	test::gt(max_pit, 0.65f);
+	test::gt(pit_low, (TOTAL * 7) / 10);
+	test::gt(max_ham - min_ham, 0.35f);
+	test::gt(max_drip, 0.45f);
+
+	// Anisotropy checks: wood_grain3_tile and drips3_tile vary much faster across X than along Z;
+	// brushed3_tile with { 4, 32, 32 } varies much faster across Z than along X.
+	float dx_wood = 0.0f;
+	float dz_wood = 0.0f;
+	float dx_drip = 0.0f;
+	float dz_drip = 0.0f;
+	float dx_brush = 0.0f;
+	float dz_brush = 0.0f;
+	float step = 0.005f;
+	for (int i = 0; i < 160; i++)
+	{
+		Vec3f p = { ((float)i * 0.037f), 0.0f, ((float)i * 0.053f) };
+		Vec4f wb = kmath::wood_grain3_tile(p, 18.0f, 140.0f, 0.45f, 0.25f, 55u);
+		Vec4f wx = kmath::wood_grain3_tile(p + (Vec3f){ step, 0.0f, 0.0f }, 18.0f, 140.0f, 0.45f, 0.25f, 55u);
+		Vec4f wz = kmath::wood_grain3_tile(p + (Vec3f){ 0.0f, 0.0f, step }, 18.0f, 140.0f, 0.45f, 0.25f, 55u);
+		dx_wood += math::abs(wx.x - wb.x);
+		dz_wood += math::abs(wz.x - wb.x);
+
+		float db = kmath::drips3_tile(p, 8.0f, 1.5f, 89u);
+		dx_drip += math::abs(kmath::drips3_tile(p + (Vec3f){ step, 0.0f, 0.0f }, 8.0f, 1.5f, 89u) - db);
+		dz_drip += math::abs(kmath::drips3_tile(p + (Vec3f){ 0.0f, 0.0f, step }, 8.0f, 1.5f, 89u) - db);
+
+		Vec3f bsc = { 4.0f, 32.0f, 32.0f };
+		float bb = kmath::brushed3_tile(p, bsc, 31u);
+		dx_brush += math::abs(kmath::brushed3_tile(p + (Vec3f){ step, 0.0f, 0.0f }, bsc, 31u) - bb);
+		dz_brush += math::abs(kmath::brushed3_tile(p + (Vec3f){ 0.0f, 0.0f, step }, bsc, 31u) - bb);
+	}
+	test::gt(dx_wood, dz_wood * 3.0f);
+	test::gt(dx_drip, dz_drip * 2.5f);
+	test::gt(dz_brush, dx_brush * 3.0f);
 }

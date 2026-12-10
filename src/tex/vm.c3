@@ -398,6 +398,14 @@ struct TexProgram
 	bool uses_detail_bump;
 	<* True when any stage assigns `normal_strength`, enabling per-texel normal scaling. *>
 	bool uses_normal_strength;
+	<* True when baked as a seamless repeating 2D tile instead of UV-space geometry maps. *>
+	bool tileable;
+	<* glTF `KHR_texture_transform` UV scale (`{ 1, 1 }` = identity). *>
+	Vec2f uv_scale;
+	<* glTF `KHR_texture_transform` UV offset (`{ 0, 0 }` = identity). *>
+	Vec2f uv_offset;
+	<* glTF `KHR_texture_transform` UV rotation in radians (`0` = identity). *>
+	float uv_rot;
 }
 
 <*
@@ -410,6 +418,7 @@ fn void TexProgram.init(&self, Allocator allocator)
 {
 	*self = {};
 	self.allocator = allocator;
+	self.uv_scale = { 1.0f, 1.0f };
 	self.code.init(allocator);
 	self.layers.init(allocator);
 	self.images.init(allocator);
@@ -470,6 +479,10 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.uses_thickness = self.uses_thickness;
 	copy.uses_detail_bump = self.uses_detail_bump;
 	copy.uses_normal_strength = self.uses_normal_strength;
+	copy.tileable = self.tileable;
+	copy.uv_scale = (self.uv_scale.x != 0.0f || self.uv_scale.y != 0.0f) ? self.uv_scale : (Vec2f){ 1.0f, 1.0f };
+	copy.uv_offset = self.uv_offset;
+	copy.uv_rot = self.uv_rot;
 
 	if (self.code.len() > 0) copy.code.push_all(self.code.array_view());
 	if (self.layers.len() > 0) copy.layers.push_all(self.layers.array_view());
@@ -875,6 +888,7 @@ fn void exec_code_slice(
 	TexWarpDesc[] warps = prog.warps.array_view();
 	TexSpatialPass[] passes = prog.spatial_passes.array_view();
 	uint seed = prog.seed;
+	bool tile_mode = ctx.tile_mode;
 
 	sz pc = start;
 	sz end = start + len;
@@ -964,11 +978,18 @@ fn void exec_code_slice(
 					vm.sp -= 7;
 					int b = vm.sp;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 6]));
-					PatternSample pat = tile_grid3(
-						cur_pos, ctx.normal,
-						vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
-						vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5],
-						seed + s_off + (uint)(ins.aux >> 3));
+					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
+					PatternSample pat = tile_mode
+						? tile_grid_tile(
+							cur_pos,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5],
+							pat_seed)
+						: tile_grid3(
+							cur_pos, ctx.normal,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5],
+							pat_seed);
 					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
 					{
 						vm.pregs[ins.target] = pat;
@@ -984,10 +1005,16 @@ fn void exec_code_slice(
 					vm.sp -= 5;
 					int b = vm.sp;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 4]));
-					PatternSample pat = voronoi3(
-						cur_pos,
-						vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
-						seed + s_off + (uint)(ins.aux >> 3));
+					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
+					PatternSample pat = tile_mode
+						? voronoi_tile(
+							cur_pos,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+							pat_seed)
+						: voronoi3(
+							cur_pos,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+							pat_seed);
 					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
 					{
 						vm.pregs[ins.target] = pat;
@@ -1003,11 +1030,18 @@ fn void exec_code_slice(
 					vm.sp -= 8;
 					int b = vm.sp;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 7]));
-					PatternSample pat = planks3(
-						cur_pos, ctx.normal,
-						vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
-						vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
-						seed + s_off + (uint)(ins.aux >> 3));
+					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
+					PatternSample pat = tile_mode
+						? planks_tile(
+							cur_pos,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
+							pat_seed)
+						: planks3(
+							cur_pos, ctx.normal,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
+							pat_seed);
 					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
 					{
 						vm.pregs[ins.target] = pat;
@@ -1023,11 +1057,17 @@ fn void exec_code_slice(
 					vm.sp -= 6;
 					int b = vm.sp;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 5]));
-					PatternSample pat = cracks3(
-						cur_pos,
-						vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
-						vm.sstack[b + 3], (int)math::round(vm.sstack[b + 4]),
-						seed + s_off + (uint)(ins.aux >> 3));
+					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
+					int oct = (int)math::round(vm.sstack[b + 4]);
+					PatternSample pat = tile_mode
+						? cracks_tile(
+							cur_pos,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+							vm.sstack[b + 3], oct, pat_seed)
+						: cracks3(
+							cur_pos,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+							vm.sstack[b + 3], oct, pat_seed);
 					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
 					{
 						vm.pregs[ins.target] = pat;
@@ -1043,10 +1083,16 @@ fn void exec_code_slice(
 					vm.sp -= 5;
 					int b = vm.sp;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 4]));
-					Vec4f wg = kmath::wood_grain3(
-						cur_pos,
-						vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
-						seed + s_off + (uint)(ins.aux >> 3));
+					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
+					Vec4f wg = tile_mode
+						? kmath::wood_grain3_tile(
+							cur_pos,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+							pat_seed)
+						: kmath::wood_grain3(
+							cur_pos,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+							pat_seed);
 					PatternSample pat = {
 						.height = wg.y,
 						.mask = wg.z,
@@ -1231,45 +1277,69 @@ fn void exec_code_slice(
 				{
 					vm.sp--;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
-					vm.sstack[vm.sp - 1] = kmath::perlin3_01(cur_pos * vm.sstack[vm.sp - 1], seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					float sc = vm.sstack[vm.sp - 1];
+					vm.sstack[vm.sp - 1] = tile_mode
+						? kmath::perlin3_01_tile(cur_pos, sc, s)
+						: kmath::perlin3_01(cur_pos * sc, s);
 				}
 			case NOISE_FBM:
 				if (vm.sp >= 3)
 				{
 					vm.sp -= 2;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp + 1]));
-					vm.sstack[vm.sp - 1] = kmath::fbm3(
-						cur_pos * vm.sstack[vm.sp - 1], (int)math::round(vm.sstack[vm.sp]), seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					float sc = vm.sstack[vm.sp - 1];
+					int oct = (int)math::round(vm.sstack[vm.sp]);
+					vm.sstack[vm.sp - 1] = tile_mode
+						? kmath::fbm3_tile(cur_pos, sc, oct, s)
+						: kmath::fbm3(cur_pos * sc, oct, s);
 				}
 			case NOISE_RIDGED:
 				if (vm.sp >= 3)
 				{
 					vm.sp -= 2;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp + 1]));
-					vm.sstack[vm.sp - 1] = kmath::ridged3(
-						cur_pos * vm.sstack[vm.sp - 1], (int)math::round(vm.sstack[vm.sp]), seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					float sc = vm.sstack[vm.sp - 1];
+					int oct = (int)math::round(vm.sstack[vm.sp]);
+					vm.sstack[vm.sp - 1] = tile_mode
+						? kmath::ridged3_tile(cur_pos, sc, oct, s)
+						: kmath::ridged3(cur_pos * sc, oct, s);
 				}
 			case NOISE_WARPED:
 				if (vm.sp >= 3)
 				{
 					vm.sp -= 2;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp + 1]));
-					vm.sstack[vm.sp - 1] = kmath::warped_fbm3(
-						cur_pos * vm.sstack[vm.sp - 1], vm.sstack[vm.sp], 4, seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					float sc = vm.sstack[vm.sp - 1];
+					float w = vm.sstack[vm.sp];
+					vm.sstack[vm.sp - 1] = tile_mode
+						? kmath::warped_fbm3_tile(cur_pos, sc, w, s)
+						: kmath::warped_fbm3(cur_pos * sc, w, 4, s);
 				}
 			case NOISE_WORLEY:
 				if (vm.sp >= 2)
 				{
 					vm.sp--;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
-					vm.sstack[vm.sp - 1] = kmath::worley3(cur_pos * vm.sstack[vm.sp - 1], seed + s_off + (uint)ins.aux).x;
+					uint s = seed + s_off + (uint)ins.aux;
+					float sc = vm.sstack[vm.sp - 1];
+					vm.sstack[vm.sp - 1] = tile_mode
+						? kmath::worley3_tile(cur_pos, sc, s).x
+						: kmath::worley3(cur_pos * sc, s).x;
 				}
 			case NOISE_WORLEY_EDGE:
 				if (vm.sp >= 2)
 				{
 					vm.sp--;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
-					vm.sstack[vm.sp - 1] = kmath::worley_edge3(cur_pos * vm.sstack[vm.sp - 1], seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					float sc = vm.sstack[vm.sp - 1];
+					vm.sstack[vm.sp - 1] = tile_mode
+						? kmath::worley_edge3_tile(cur_pos, sc, s)
+						: kmath::worley_edge3(cur_pos * sc, s);
 				}
 			case NOISE_BRUSHED:
 				if (vm.sp >= 4)
@@ -1277,30 +1347,45 @@ fn void exec_code_slice(
 					vm.sp -= 3;
 					int b = vm.sp - 1;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 3]));
-					vm.sstack[b] = kmath::brushed3(
-						cur_pos, { vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] }, seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					Vec3f sc = { vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] };
+					vm.sstack[b] = tile_mode
+						? kmath::brushed3_tile(cur_pos, sc, s)
+						: kmath::brushed3(cur_pos, sc, s);
 				}
 			case NOISE_SCRATCHES:
 				if (vm.sp >= 2)
 				{
 					vm.sp--;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
-					vm.sstack[vm.sp - 1] = kmath::scratches3(cur_pos, vm.sstack[vm.sp - 1], seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					float sc = vm.sstack[vm.sp - 1];
+					vm.sstack[vm.sp - 1] = tile_mode
+						? kmath::scratches3_tile(cur_pos, sc, s)
+						: kmath::scratches3(cur_pos, sc, s);
 				}
 			case NOISE_DRIPS:
 				if (vm.sp >= 3)
 				{
 					vm.sp -= 2;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp + 1]));
-					vm.sstack[vm.sp - 1] = kmath::drips3(
-						cur_pos, vm.sstack[vm.sp - 1], vm.sstack[vm.sp], seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					float sc = vm.sstack[vm.sp - 1];
+					float len_v = vm.sstack[vm.sp];
+					vm.sstack[vm.sp - 1] = tile_mode
+						? kmath::drips3_tile(cur_pos, sc, len_v, s)
+						: kmath::drips3(cur_pos, sc, len_v, s);
 				}
 			case NOISE_CELL_ID:
 				if (vm.sp >= 2)
 				{
 					vm.sp--;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
-					vm.sstack[vm.sp - 1] = kmath::worley_cell3(cur_pos * vm.sstack[vm.sp - 1], seed + s_off + (uint)ins.aux).y;
+					uint s = seed + s_off + (uint)ins.aux;
+					float sc = vm.sstack[vm.sp - 1];
+					vm.sstack[vm.sp - 1] = tile_mode
+						? kmath::worley_cell3_tile(cur_pos, sc, s).y
+						: kmath::worley_cell3(cur_pos * sc, s).y;
 				}
 			case NOISE_FBM_ANISO:
 				if (vm.sp >= 5)
@@ -1308,11 +1393,12 @@ fn void exec_code_slice(
 					vm.sp -= 4;
 					int b = vm.sp - 1;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 4]));
-					vm.sstack[b] = kmath::fbm_aniso3(
-						cur_pos,
-						{ vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] },
-						(int)math::round(vm.sstack[b + 3]),
-						seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					Vec3f sc = { vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] };
+					int oct = (int)math::round(vm.sstack[b + 3]);
+					vm.sstack[b] = tile_mode
+						? kmath::fbm_aniso3_tile(cur_pos, sc, oct, s)
+						: kmath::fbm_aniso3(cur_pos, sc, oct, s);
 				}
 			case NOISE_HAMMERED:
 				if (vm.sp >= 3)
@@ -1320,8 +1406,10 @@ fn void exec_code_slice(
 					vm.sp -= 2;
 					int b = vm.sp - 1;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 2]));
-					vm.sstack[b] = kmath::hammered3(
-						cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					vm.sstack[b] = tile_mode
+						? kmath::hammered3_tile(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s)
+						: kmath::hammered3(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s);
 				}
 			case NOISE_MICRO_PITTING:
 				if (vm.sp >= 3)
@@ -1329,15 +1417,21 @@ fn void exec_code_slice(
 					vm.sp -= 2;
 					int b = vm.sp - 1;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 2]));
-					vm.sstack[b] = kmath::micro_pitting3(
-						cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					vm.sstack[b] = tile_mode
+						? kmath::micro_pitting3_tile(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s)
+						: kmath::micro_pitting3(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s);
 				}
 			case NOISE_GRUNGE:
 				if (vm.sp >= 2)
 				{
 					vm.sp--;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
-					vm.sstack[vm.sp - 1] = kmath::grunge_stains3(cur_pos, vm.sstack[vm.sp - 1], seed + s_off + (uint)ins.aux);
+					uint s = seed + s_off + (uint)ins.aux;
+					float sc = vm.sstack[vm.sp - 1];
+					vm.sstack[vm.sp - 1] = tile_mode
+						? kmath::grunge_stains3_tile(cur_pos, sc, s)
+						: kmath::grunge_stains3(cur_pos, sc, s);
 				}
 
 			case PUSH_COLOR:

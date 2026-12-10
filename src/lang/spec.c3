@@ -288,7 +288,7 @@ Substance-style 3D/2D node graphs compiled to zero-allocation bytecode.
 
 ## Material Blocks & Macros
   material name { ... }          # local bindings (scalar/color/pattern/material) + trailing expr or 'out = ...'
-  def fn(a, b=1) { ... }         # reusable mask/color/pattern/material macro (supports piped 1st arg)
+  def fn(a, b=1) { ... }         # reusable macro (supports piped 1st arg)
   import "std/masks.kiln"        # mask_edge_wear, mask_dirt, mask_dust, mask_rust, mask_ground, mask_light, mask_drips
   import "std/materials.kiln"    # smart_moss, smart_rust, smart_edge_chip, smart_grime, smart_stone_wall, smart_aged_bronze
 
@@ -299,37 +299,34 @@ Substance-style 3D/2D node graphs compiled to zero-allocation bytecode.
   cracks(scale=3, width=0.04, depth=0.80, warp=0.45, oct=3, seed=0)
   wood_grain(ring_scale=18, pore_scale=140, warp=0.45, splits=0.25, seed=0) # .tone/.height/.pores/.splits
 
-## Micro-Surface Noises & RNM Detail
-  fbm_aniso(sx, sy, sz, oct=5, seed=0)   hammered(scale=24, depth=1, seed=0)
-  micro_pitting(scale=65, density=0.45, seed=0)   grunge(scale=8, seed=0)
+## Micro-Surface Noises, Metal F0 & RNM Detail
+  fbm_aniso(sx, sy, sz, oct=5, seed=0)  hammered(scale=24, depth=1, seed=0)
+  micro_pitting(scale=65, density=0.45, seed=0)  grunge(scale=8, seed=0)
+  metal_f0("gold|copper|brass|bronze|silver|aluminum|chrome|steel|iron|titanium") # measured sRGB F0
   pbr/layer(..., detail=, normal_strength=1) # RNM micro-normal over height
 
 ## Value & Color Filters (direct or piped 'x | op(...)')
   levels(in_low=0, in_high=1, gamma=1, out_low=0, out_high=1)  invert()
-  hist_scan(pos=0.5, contrast=0.5)   hist_range(pos=0.5, range=0.5)   curve([(x,y), ...])
-  gradient([(pos, col), ...])        hsl(hue=0, sat=0, light=0)       tint(col, amount=0.5)
-  rgb(r, g, b) / rgba(r, g, b, a=1)  # unpack color channels with .r .g .b .a .luma
-  blend(mode, other, opacity=1)      # scalar/color; normal|multiply|screen|overlay|soft_light|add|sub|min|max
+  hist_scan(pos=0.5, contrast=0.5)  hist_range(pos=0.5, range=0.5)  curve([(x,y), ...])
+  gradient([(pos, col), ...])  hsl(hue=0, sat=0, light=0)  tint(col, amount=0.5)
+  rgb(r, g, b) / rgba(r, g, b, a=1) # unpack with .r .g .b .a .luma
+  blend(mode, other, opacity=1) # normal|multiply|screen|overlay|soft_light|add|sub|min|max
 
-## 3D Domain Warps (scalar or color, direct or piped)
-  warp(field, intensity=0.05)        # or warp(dx, dy, dz, intensity=0.05)
-  dir_warp(field, dir=(0,-1,0), intensity=0.08)   # dir: 3-tuple or +/-x|y|z
-  slope_blur(slope, intensity=0.05, samples=4, mode="min")  # samples 1..8; mode: min|max|avg
+## 3D Warps & 2D Spatial Passes (radius 1..32; toroidal when tileable)
+  warp(field, intensity=0.05)  warp(dx, dy, dz, intensity=0.05)  dir_warp(field, dir=(0,-1,0), intensity=0.08)
+  slope_blur(slope, intensity=0.05, samples=4, mode="min|max|avg")
+  blur(radius=2)  sharpen(radius=2, amount=1)  bevel_map(mask, radius=3)
+  height_curv(h, radius=3, strength=1)  height_ao(h, radius=4, strength=1)
 
-## 2D Spatial Anchor Passes (UV-seam guarded; radius 1..32 texels)
-  blur(radius=2)   sharpen(radius=2, amount=1)   bevel_map(mask, radius=3)
-  height_curv(h, radius=3, strength=1)           height_ao(h, radius=4, strength=1)
+## Seamless Tileable PBR & UV Transforms (KHR_texture_transform)
+  pbr/preset(..., tileable=true, uv_scale=s|(sx,sy), uv_offset=(ox,oy), uv_rot=deg)
+  | tile(scale=, offset=, rot=, seamless=true)   | uv_transform(scale=, offset=, rot=, tileable=)
 
-## Images & Baked Signals
-  image_gray(path, scale=1, channel="luma", mode="triplanar")  # channel: luma|r|g|b|a; mode: triplanar|uv
-  image_color(path, scale=1, mode="triplanar")                 # sandboxed PNG/JPEG
-  Baked vars: contact_ao (tight crevice AO), bent_nx/ny/nz, thickness (lazy 0..1)
-
-## Physical Height Blending & Material Composition
-  layer(..., blend="height", height_contrast=0.75, height_offset=0, opacity=1,
-        color_blend=, rough_blend=, height_blend=)             # height_blend: replace|add|max|min
-  mat_blend(other, mask=1, opacity=1, blend="normal|height", height_contrast=0.75, height_offset=0,
-            color_blend=, rough_blend=, height_blend=)         # pipeable or direct; accepts named materials`;
+## Images, Baked Signals & Height Blending
+  image_gray(path, scale=1, channel="luma|r|g|b|a", mode="triplanar|uv")  image_color(path, scale=1, mode=)
+  Baked vars: contact_ao, bent_nx/ny/nz, thickness (lazy 0..1); ao_in_albedo darkens dielectrics only (1-metal)
+  layer/mat_blend(..., blend="normal|height", height_contrast=0.75, height_offset=0, opacity=1,
+                  color_blend=, rough_blend=, height_blend="replace|add|max|min")`;
 
 const String SPEC_PRESETS =
 `# .kiln Smart Material Presets (13 Built-ins)
@@ -362,7 +359,7 @@ Parts are automatically unwrapped when baked if they lack UVs; use UV ops for ex
 ## Baking & Debug Channels (MCP eval/export & CLI bake/eval/export)
   bake_res    Texture resolution in texels (32..4096; 0 = fast unbaked flat preview; CLI bake default 512)
   ao_samples  Hemisphere raytraced contact AO samples per texel (default 32; 0 disables AO)
-  ao_in_albedo Linear crevice AO grounding in albedo (0..1; CLI/MCP default 0.30; 0 disables)
+  ao_in_albedo Dielectric-only (1-metal) crevice AO in albedo (0..1; default 0.30; 0 disables)
   channel     Preview channel: shaded (default), albedo, normal, roughness, metallic, ao, uv
   maps_dir    Optional directory to write albedo.png, orm.png (R=AO G=Rough B=Metal), normal.png, emissive.png
   preset      Optional global smart preset override applied to every baked material`;

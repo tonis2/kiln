@@ -19,8 +19,8 @@ material crate_paint = pbr(color=olive, rough=0.44 + 0.12 * fbm(20, 3), metal=0.
 
 ### Base Stages
 
-- `pbr(color, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, seed=)`
-- `preset(name, color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0)`
+- `pbr(color, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=)`
+- `preset(name, color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0, tileable=, uv_scale=, uv_offset=, uv_rot=)`
 
 ### Pipeline Stages
 
@@ -40,6 +40,8 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 | `image` / `tex` | `image(path, scale=1.0, strength=1.0, rough=, metal=, bump=0.0, mask=1.0)` — triplanar-projected PNG or JPEG texture blending albedo (modulated by image alpha × `strength` × `mask`), optional roughness/metallic, and luminance height bump |
 | `emissive` | `emissive(color, strength=1.0, mask=)` — self-illuminated emission (`strength > 1` scales HDR preview glow) |
 | `alpha` | `alpha(value, mask=)` — opacity in `[0, 1]` |
+| `tile` | `tile(scale=, offset=, rot=, seamless=true)` — mark a material for seamless 2D repeating tile baking (`seamless=true` by default) and configure glTF `KHR_texture_transform` UV scale, offset, and rotation (degrees) |
+| `uv_transform` | `uv_transform(scale=, offset=, rot=, tileable=)` — configure glTF `KHR_texture_transform` UV scale (`s` or `(sx, sy)`), offset `(ox, oy)`, and rotation (degrees) without changing `tileable` unless passed explicitly |
 
 ### Legacy Flat Modifiers & Assignment
 
@@ -105,7 +107,7 @@ Pattern generators evaluate once per texel into a pattern register and expose fi
 Filters work either directly (`op(x, ...)`) or piped (`x | op(...)`):
 
 - **Scalar remapping**: `levels(in_low=0, in_high=1, gamma=1, out_low=0, out_high=1)`, `hist_scan(pos=0.5, contrast=0.5)`, `hist_range(pos=0.5, range=0.5)`, `invert()`, `curve([(x, y), ...])`.
-- **Color synthesis & adjustment**: `gradient([(pos, col), ...])` (maps scalar `[0, 1]` to RGBA color), `hsl(hue=0, sat=0, light=0)`, `tint(col, amount=0.5)`, `rgb(r, g, b)` / `rgba(r, g, b, a=1)`, and color channel unpacking via `.r`, `.g`, `.b`, `.a`, `.luma`.
+- **Color synthesis & adjustment**: `metal_f0(name)` (compile-time folded physically measured metallic `F0` sRGB swatch: `"gold"`, `"copper"`, `"brass"`, `"bronze"`, `"silver"`, `"aluminum"`/`"aluminium"`, `"chrome"`/`"chromium"`, `"steel"`, `"iron"`, `"titanium"`), `gradient([(pos, col), ...])` (maps scalar `[0, 1]` to RGBA color), `hsl(hue=0, sat=0, light=0)`, `tint(col, amount=0.5)`, `rgb(r, g, b)` / `rgba(r, g, b, a=1)`, and color channel unpacking via `.r`, `.g`, `.b`, `.a`, `.luma`.
 - **Compositing**: `blend(mode, other, opacity=1)` works on both scalars and colors with modes `normal`, `multiply`, `screen`, `overlay`, `soft_light`, `add`, `sub`, `min`, `max` (`lerp`/`mix` also accept colors).
 
 ### 3D Domain Warps & Slope Blur
@@ -148,6 +150,22 @@ In addition to the `image(...)` material stage, PNG/JPEG textures can feed any s
 
 - **`detail=` (alias `detail_bump=`)**: Available on `pbr(...)` and `layer(...)` / `coat(...)`. Differentiated independently from macro `height` and combined via **Reoriented Normal Mapping (RNM)** so fine surface micro-grain wraps cleanly over macro bevels and panels without flattening macro tilt. Layers stack `detail=` additively weighted by their blend mask.
 - **`normal_strength=`**: Per-texel normal map strength multiplier (`[0, 8]`, default `1.0`) available on `pbr(...)` and `layer(...)` / `coat(...)`.
+
+### Seamless 2D Tileable PBR & `KHR_texture_transform`
+
+Materials can bake directly onto a seamless repeating `[0, 1)^2` tile plane via `pbr(..., tileable=true, uv_scale=..., uv_offset=..., uv_rot=...)`, `preset(..., tileable=true, ...)`, or by piping `| tile(scale=..., offset=..., rot=..., seamless=true)` / `| uv_transform(...)`:
+
+```python
+material hammered_brass {
+  dimples = hammered(scale=24, depth=0.9)
+  pbr(color=metal_f0("brass"), rough=0.22 + 0.14 * (1 - dimples), metal=1.0, height=dimples * 0.4)
+    | tile(scale=2.0)
+}
+```
+
+- **Exact periodic evaluation**: During tileable synthesis, all 3D noises and multi-output patterns (`wood_grain`, `hammered`, `tile_grid`, `voronoi`, `planks`, `cracks`, `fbm`, `ridged`, `warped`, `worley`, `brushed`, `scratches`, `drips`, `fbm_aniso`, `micro_pitting`, `grunge`) dispatch to periodic `*_tile` lattice evaluators, 2D spatial anchor passes (`blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`) wrap toroidally across borders, and Pass 2 computes wrapped 3×3 Scharr OpenGL normals (including RNM `detail=`) across every border texel.
+- **Fast baking & world-scale box UVs**: Tileable materials skip mesh geometry rasterization and BVH raytracing completely. Parts without explicit UVs receive distortion-free world-scale (`1.0` UV = `1.0 m`) box projection on tileable faces (with slight Y-bias so 45° chamfer bevels share continuous top-down grain), while explicit `uv_project()`/`unwrap()` UVs are preserved untouched.
+- **glTF & preview transforms**: Non-identity `uv_scale`, `uv_offset`, and `uv_rot` (authored in degrees, stored in radians) are emitted via glTF 2.0 `KHR_texture_transform` on all active texture slots and applied with wrapped bilinear sampling in the software previewer. Identity transforms omit `KHR_texture_transform` from the `.glb`.
 
 ## Smart Material Presets (13 Built-ins)
 
@@ -214,7 +232,7 @@ The baking pipeline runs across up to 8 worker threads (`res` in `32..4096`, def
 
 1. **UV-space geometry rasterization**: World position, smooth normal, MikkTSpace tangent, `[0, 1]` bbox coordinates, and multi-scale signed geometric curvature in glTF UV space (filtered per material when per-material full-atlas mode is active).
 2. **Shared `TriBVH` contact baking**: Builds a single scene `TriBVH` occluder shared across all parts and materials to raytrace hemisphere ambient occlusion + tight `contact_ao` + `bent_normal` (`--ao-samples`, default `32`; `0` disables AO), lazy inverted-normal `thickness` (when referenced by a shader), sharp convex `edge_wear` (`35°` default crease), concave `cavity`, and signed `curvature`, cached across edits via geometry + material-filter + occluder hashing.
-3. **Tex-Graph / Tex-Pipe synthesis, RNM normals & TPDF dithering**: Evaluates any 2D UV-continuity-guarded spatial anchor passes (`blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`) in topological order, then evaluates compiled material programs per texel—optionally grounding crevices into linear-space albedo (`--ao-in-albedo` / MCP `ao_in_albedo`, range `0..1`, default `0.30`; `0` disables)—and records macro `height`, optional RNM `detail_bump`, and per-texel `normal_strength`. Converts height fields into OpenGL green-up tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (falling back to centered 3D finite differences at UV island boundaries and seams), layers micro-detail via RNM, quantizes albedo/ORM/normals with deterministic TPDF dithering (preserving exact `(128, 128, 255)` on flat surfaces), and runs 8-pass bias-free UV gutter dilation to prevent mipmap bleeding.
+3. **Tex-Graph / Tex-Pipe synthesis, RNM normals & TPDF dithering**: Evaluates any 2D UV-continuity-guarded (or toroidal in tileable mode) spatial anchor passes (`blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`) in topological order, then evaluates compiled material programs per texel—optionally grounding crevices into linear-space dielectric albedo weighted by `1 - metallic` so pure metallic `F0` reflectance is never darkened (`--ao-in-albedo` / MCP `ao_in_albedo`, range `0..1`, default `0.30`; `0` disables)—and records macro `height`, optional RNM `detail_bump`, and per-texel `normal_strength`. Converts height fields into OpenGL green-up tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (wrapped toroidally in tileable mode; falling back to centered 3D finite differences at UV island boundaries and seams), layers micro-detail via RNM, quantizes albedo/ORM/normals with deterministic TPDF dithering (preserving exact `(128, 128, 255)` on flat surfaces), and runs 8-pass bias-free UV gutter dilation (skipped in tileable mode) to prevent mipmap bleeding.
 4. **Packed glTF maps**: Embeds PNG textures directly in `.glb` (and optionally writes `albedo.png`, `orm.png` with `R=AO, G=Roughness, B=Metallic`, `normal.png`, and `emissive.png` to `--maps-dir`).
 
 ### Performance Tip: Use `--merge` for Multi-Part Props

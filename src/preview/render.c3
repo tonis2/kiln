@@ -568,10 +568,35 @@ fn float resolve_uv_coord(float c) @private @inline
 	return c - math::floor(c);
 }
 
+fn Vec2f apply_tex_uv_transform(Vec2f uv, tex::BakedPbrTextures* btex) @private @inline
+{
+	Vec2f s = (btex.uv_scale.x != 0.0f || btex.uv_scale.y != 0.0f) ? btex.uv_scale : (Vec2f){ 1.0f, 1.0f };
+	float su = uv.x * s.x;
+	float sv = uv.y * s.y;
+	if (btex.uv_rot == 0.0f)
+	{
+		return { su + btex.uv_offset.x, sv + btex.uv_offset.y };
+	}
+	float c = math::cos(btex.uv_rot);
+	float sn = math::sin(btex.uv_rot);
+	return { su * c + sv * sn + btex.uv_offset.x, -su * sn + sv * c + btex.uv_offset.y };
+}
+
+fn bool tex_uses_repeat_wrap(tex::BakedPbrTextures* btex) @private @inline
+{
+	if (btex == null) return false;
+	Vec2f s = (btex.uv_scale.x != 0.0f || btex.uv_scale.y != 0.0f) ? btex.uv_scale : (Vec2f){ 1.0f, 1.0f };
+	return btex.tileable
+		|| s.x != 1.0f || s.y != 1.0f
+		|| btex.uv_offset.x != 0.0f || btex.uv_offset.y != 0.0f
+		|| btex.uv_rot != 0.0f;
+}
+
 fn void calc_bilinear_coords(
 	Vec2f uv,
 	uint w,
 	uint h,
+	bool wrap,
 	int* x0,
 	int* x1,
 	int* y0,
@@ -580,21 +605,31 @@ fn void calc_bilinear_coords(
 	float* ty) @private @inline
 {
 	// Match glTF top-left `(0, 0)` UV convention and `baker.c3` texel centers `(x + 0.5) / w`.
-	float su = resolve_uv_coord(uv.x);
-	float sv = resolve_uv_coord(uv.y);
+	float su = wrap ? kmath::fract_f(math::is_finite(uv.x) ? uv.x : 0.0f) : resolve_uv_coord(uv.x);
+	float sv = wrap ? kmath::fract_f(math::is_finite(uv.y) ? uv.y : 0.0f) : resolve_uv_coord(uv.y);
 	float fx = su * (float)w - 0.5f;
 	float fy = sv * (float)h - 0.5f;
 	int ix0 = (int)math::floor(fx);
 	int iy0 = (int)math::floor(fy);
 	*tx = fx - (float)ix0;
 	*ty = fy - (float)iy0;
-	*x0 = math::clamp(ix0, 0, (int)w - 1);
-	*x1 = math::clamp(ix0 + 1, 0, (int)w - 1);
-	*y0 = math::clamp(iy0, 0, (int)h - 1);
-	*y1 = math::clamp(iy0 + 1, 0, (int)h - 1);
+	if (wrap)
+	{
+		*x0 = kmath::wrap_period_i(ix0, (int)w);
+		*x1 = kmath::wrap_period_i(ix0 + 1, (int)w);
+		*y0 = kmath::wrap_period_i(iy0, (int)h);
+		*y1 = kmath::wrap_period_i(iy0 + 1, (int)h);
+	}
+	else
+	{
+		*x0 = math::clamp(ix0, 0, (int)w - 1);
+		*x1 = math::clamp(ix0 + 1, 0, (int)w - 1);
+		*y0 = math::clamp(iy0, 0, (int)h - 1);
+		*y1 = math::clamp(iy0 + 1, 0, (int)h - 1);
+	}
 }
 
-fn Vec3f sample_rgb_bilinear(char[] buf, uint w, uint h, Vec2f uv) @private @inline
+fn Vec3f sample_rgb_bilinear(char[] buf, uint w, uint h, Vec2f uv, bool wrap = false) @private @inline
 {
 	if (w == 0 || h == 0 || buf.len < (sz)w * (sz)h * 3) return { 0.0f, 0.0f, 0.0f };
 	int x0;
@@ -603,7 +638,7 @@ fn Vec3f sample_rgb_bilinear(char[] buf, uint w, uint h, Vec2f uv) @private @inl
 	int y1;
 	float tx;
 	float ty;
-	calc_bilinear_coords(uv, w, h, &x0, &x1, &y0, &y1, &tx, &ty);
+	calc_bilinear_coords(uv, w, h, wrap, &x0, &x1, &y0, &y1, &tx, &ty);
 
 	sz r0 = (sz)y0 * (sz)w;
 	sz r1 = (sz)y1 * (sz)w;
@@ -627,7 +662,7 @@ fn Vec3f sample_rgb_bilinear(char[] buf, uint w, uint h, Vec2f uv) @private @inl
 	};
 }
 
-fn Vec4f sample_rgba_bilinear(char[] buf, uint w, uint h, Vec2f uv) @private @inline
+fn Vec4f sample_rgba_bilinear(char[] buf, uint w, uint h, Vec2f uv, bool wrap = false) @private @inline
 {
 	if (w == 0 || h == 0 || buf.len < (sz)w * (sz)h * 4) return { 0.0f, 0.0f, 0.0f, 1.0f };
 	int x0;
@@ -636,7 +671,7 @@ fn Vec4f sample_rgba_bilinear(char[] buf, uint w, uint h, Vec2f uv) @private @in
 	int y1;
 	float tx;
 	float ty;
-	calc_bilinear_coords(uv, w, h, &x0, &x1, &y0, &y1, &tx, &ty);
+	calc_bilinear_coords(uv, w, h, wrap, &x0, &x1, &y0, &y1, &tx, &ty);
 
 	sz r0 = (sz)y0 * (sz)w;
 	sz r1 = (sz)y1 * (sz)w;
@@ -664,12 +699,13 @@ fn Vec4f sample_rgba_bilinear(char[] buf, uint w, uint h, Vec2f uv) @private @in
 fn Vec3f sample_world_normal(
 	tex::BakedPbrTextures* btex,
 	Vec2f uv,
+	bool wrap,
 	Vec3f normal,
 	Vec3f tan_xyz,
 	float tan_w,
 	bool flipped) @private @inline
 {
-	Vec3f n_raw = sample_rgb_bilinear(btex.normal_rgb, btex.width, btex.height, uv);
+	Vec3f n_raw = sample_rgb_bilinear(btex.normal_rgb, btex.width, btex.height, uv, wrap);
 	Vec3f tn = kmath::vec3f_safe_norm({
 		n_raw.x * 2.0f - 1.0f,
 		n_raw.y * 2.0f - 1.0f,
@@ -793,14 +829,17 @@ fn Vec3f shade_fragment(
 	float tan_w,
 	bool flipped) @private @inline
 {
+	Vec2f tuv = btex != null ? apply_tex_uv_transform(uv, btex) : uv;
+	bool wrap = tex_uses_repeat_wrap(btex);
+
 	switch (channel)
 	{
 		case SHADED:
 			if (btex == null) return shade_pbr(cam, mat, world_pos, normal, 1.0f);
 
-			Vec4f alb_srgb = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, uv);
-			Vec3f orm = sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, uv);
-			Vec3f world_n = sample_world_normal(btex, uv, normal, tan_xyz, tan_w, flipped);
+			Vec4f alb_srgb = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, tuv, wrap);
+			Vec3f orm = sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, tuv, wrap);
+			Vec3f world_n = sample_world_normal(btex, tuv, wrap, normal, tan_xyz, tan_w, flipped);
 
 			Vec3f lin_albedo = {
 				kmath::srgb_to_linear(alb_srgb.x),
@@ -815,7 +854,7 @@ fn Vec3f shade_fragment(
 			Vec3f emissive = { 0.0f, 0.0f, 0.0f };
 			if (btex.has_emissive && btex.emissive_rgb.len >= (sz)btex.width * (sz)btex.height * 3)
 			{
-				Vec3f e_srgb = sample_rgb_bilinear(btex.emissive_rgb, btex.width, btex.height, uv);
+				Vec3f e_srgb = sample_rgb_bilinear(btex.emissive_rgb, btex.width, btex.height, tuv, wrap);
 				float e_str = btex.emissive_strength > 0.0f ? btex.emissive_strength : 1.0f;
 				emissive = (Vec3f){
 					kmath::srgb_to_linear(e_srgb.x),
@@ -842,14 +881,14 @@ fn Vec3f shade_fragment(
 		case ALBEDO:
 			if (btex != null)
 			{
-				Vec4f a = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, uv);
+				Vec4f a = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, tuv, wrap);
 				return { a.x, a.y, a.z };
 			}
 			return mat.albedo_srgb;
 
 		case NORMAL:
 			Vec3f n_vis = btex != null
-				? sample_world_normal(btex, uv, normal, tan_xyz, tan_w, flipped)
+				? sample_world_normal(btex, tuv, wrap, normal, tan_xyz, tan_w, flipped)
 				: normal;
 			return {
 				math::clamp(n_vis.x * 0.5f + 0.5f, 0.0f, 1.0f),
@@ -859,27 +898,27 @@ fn Vec3f shade_fragment(
 
 		case ROUGHNESS:
 			float r = btex != null
-				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, uv).y
+				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, tuv, wrap).y
 				: mat.raw_roughness;
 			return { r, r, r };
 
 		case METALLIC:
 			float m = btex != null
-				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, uv).z
+				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, tuv, wrap).z
 				: mat.metallic;
 			return { m, m, m };
 
 		case AO:
 			float ao = btex != null
-				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, uv).x
+				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, tuv, wrap).x
 				: 1.0f;
 			return { ao, ao, ao };
 
 		case UV:
-			float su = resolve_uv_coord(uv.x);
-			float sv = resolve_uv_coord(uv.y);
-			int cx = (int)math::floor(uv.x * 16.0f);
-			int cy = (int)math::floor(uv.y * 16.0f);
+			float su = resolve_uv_coord(tuv.x);
+			float sv = resolve_uv_coord(tuv.y);
+			int cx = (int)math::floor(tuv.x * 16.0f);
+			int cy = (int)math::floor(tuv.y * 16.0f);
 			float checker = ((cx + cy) & 1) != 0 ? 0.35f : 1.0f;
 			return { su * checker, sv * checker, 0.25f * checker };
 	}

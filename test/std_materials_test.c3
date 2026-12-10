@@ -53,6 +53,7 @@ fn BakedMaps make_baked_cube_maps(uint res, Allocator allocator = mem)
 		float crev_band = 1.0f - kmath::smoothstep_f(0.0f, 0.25f, b.y);
 		maps.cavity[i] = math::clamp(math::max(maps.cavity[i], crev_band * 0.85f), 0.0f, 1.0f);
 		maps.ao[i] = math::clamp(math::min(maps.ao[i], 1.0f - crev_band * 0.65f), 0.15f, 1.0f);
+		maps.contact_ao[i] = math::clamp(math::min(maps.contact_ao[i], 1.0f - crev_band * 0.55f), 0.20f, 1.0f);
 	}
 	return maps;
 }
@@ -297,6 +298,10 @@ fn void test_all_six_std_smart_materials_behavior_and_composition()
 		"    pbr(color=\"#224477\", rough=0.55, metal=0.0, height=0.50)\n"
 		"      | smart_edge_chip(under_color=\"#d0d6dc\", under_rough=0.20, under_metal=0.95, level=0.50, contrast=0.74, seed=6)\n"
 		"}\n"
+		"material m_chip_def {\n"
+		"    pbr(color=\"#224477\", rough=0.55, metal=0.0, height=0.50)\n"
+		"      | smart_edge_chip(level=0.50, contrast=0.74, seed=6)\n"
+		"}\n"
 		"material m_grime {\n"
 		"    pbr(color=\"#c8c4bc\", rough=0.35, metal=0.0, height=0.50)\n"
 		"      | smart_grime(amount=0.55, reach=0.24, color=\"#1a1712\", seed=8)\n"
@@ -308,6 +313,7 @@ fn void test_all_six_std_smart_materials_behavior_and_composition()
 		"material m_stone = smart_stone_wall(scale=4.0, ratio=2.0, moss=0.35, seed=7)\n"
 		"material m_stone_dry = smart_stone_wall(scale=4.0, ratio=2.0, moss=0.0, seed=7)\n"
 		"material m_bronze = smart_aged_bronze(patina=0.52, wear=0.50, seed=9)\n"
+		"material m_bronze_dry = smart_aged_bronze(patina=0.0, wear=0.50, seed=9)\n"
 		"material m_chained {\n"
 		"    smart_stone_wall(scale=4.0, ratio=2.0, moss=0.30, seed=3)\n"
 		"      | smart_grime(amount=0.40, reach=0.20, seed=5)\n"
@@ -356,24 +362,31 @@ fn void test_all_six_std_smart_materials_behavior_and_composition()
 	PbrSample s_rf = p_rust.eval(&c_rust_flat);
 	assert(kiln_std_materials_test_helpers::pbr_in_range(s_rc), "rust crevice invalid");
 	test::gt(s_rc.albedo.x, s_rc.albedo.z + 0.12f);
-	test::gt(s_rc.roughness, 0.70f);
-	test::lt(s_rc.metallic, 0.15f);
+	test::gt(s_rc.roughness, 0.75f);
+	test::lt(s_rc.metallic, 0.05f);
 	test::gt(s_rf.metallic, s_rc.metallic + 0.50f);
 	test::eq_approx(p_rust0.eval(&c_rust_crev).metallic, 0.95, delta: 1e-4);
 
 	// 3. smart_edge_chip: intact paint on flat areas, recessed shiny bare metal on convex edges.
 	TexProgram* p_chip = ev.tex_programs.get_ref(ev.scene.mat_map["m_chip"]!!)!!;
+	TexProgram* p_chip_def = ev.tex_programs.get_ref(ev.scene.mat_map["m_chip_def"]!!)!!;
 	EvalCtx c_chip_flat = { .pos = { 0.41f, 0.29f, 0.33f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .curvature = 0.0f, .edge_wear = 0.0f };
 	EvalCtx c_chip_edge = { .pos = { 0.41f, 0.29f, 0.33f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .curvature = 0.95f, .edge_wear = 0.95f };
 	PbrSample s_cf = p_chip.eval(&c_chip_flat);
 	PbrSample s_ce = p_chip.eval(&c_chip_edge);
+	PbrSample s_ced = p_chip_def.eval(&c_chip_edge);
 	assert(kiln_std_materials_test_helpers::pbr_in_range(s_cf), "chip flat invalid");
 	assert(kiln_std_materials_test_helpers::pbr_in_range(s_ce), "chip edge invalid");
+	assert(kiln_std_materials_test_helpers::pbr_in_range(s_ced), "chip default edge invalid");
 	test::eq_approx(s_cf.metallic, 0.0, delta: 1e-3);
 	test::eq_approx(s_cf.roughness, 0.55, delta: 1e-3);
 	test::gt(s_ce.metallic, 0.85f);
 	test::lt(s_ce.roughness, 0.35f);
 	test::lt(s_ce.height, s_cf.height - 0.02f);
+	// Default smart_edge_chip reveals bright physically-accurate raw steel F0 (`#CFD4D9`, metal=1.0).
+	test::ge(s_ced.albedo.x, 0.72f);
+	test::ge(s_ced.metallic, 0.95f);
+	test::le(s_ced.roughness, 0.30f);
 
 	// 4. smart_grime: multiplies/darkens and roughens ground splash and crevices; amount=0 preserves base.
 	TexProgram* p_gr = ev.tex_programs.get_ref(ev.scene.mat_map["m_grime"]!!)!!;
@@ -401,25 +414,37 @@ fn void test_all_six_std_smart_materials_behavior_and_composition()
 	assert(kiln_std_materials_test_helpers::pbr_in_range(p_stone.eval(&c_stone_top)), "stone invalid");
 	assert(kiln_std_materials_test_helpers::pbr_in_range(p_stone_dry.eval(&c_stone_top)), "stone dry invalid");
 
-	// 6. smart_aged_bronze: metallic bronze base, matte teal patina in crevices, burnished golden edges.
+	// 6. smart_aged_bronze: bright physical metallic F0 on clean faces, matte dielectric teal patina in cavities, burnished edges.
 	TexProgram* p_br = ev.tex_programs.get_ref(ev.scene.mat_map["m_bronze"]!!)!!;
-	EvalCtx c_br_open = { .pos = { 0.31f, 0.42f, 0.17f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0, 1 }, .ao = 1.0f, .cavity = 0.0f, .curvature = 0.0f, .edge_wear = 0.0f };
-	EvalCtx c_br_crev = { .pos = { 0.31f, 0.42f, 0.17f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.5f, 0.86f }, .ao = 0.12f, .cavity = 0.90f, .curvature = -0.3f, .edge_wear = 0.0f };
-	EvalCtx c_br_edge = { .pos = { 0.31f, 0.42f, 0.17f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0, 1 }, .ao = 1.0f, .cavity = 0.0f, .curvature = 0.95f, .edge_wear = 0.95f };
+	TexProgram* p_br_dry = ev.tex_programs.get_ref(ev.scene.mat_map["m_bronze_dry"]!!)!!;
+	EvalCtx c_br_open = { .pos = { 0.31f, 0.42f, 0.17f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0, 1 }, .ao = 1.0f, .contact_ao = 1.0f, .cavity = 0.0f, .curvature = 0.0f, .edge_wear = 0.0f };
+	EvalCtx c_br_crev = { .pos = { 0.31f, 0.42f, 0.17f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.5f, 0.86f }, .ao = 0.12f, .contact_ao = 0.12f, .cavity = 0.90f, .curvature = -0.3f, .edge_wear = 0.0f };
+	EvalCtx c_br_edge = { .pos = { 0.31f, 0.42f, 0.17f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0, 1 }, .ao = 1.0f, .contact_ao = 1.0f, .cavity = 0.0f, .curvature = 0.95f, .edge_wear = 0.95f };
 	PbrSample s_bo = p_br.eval(&c_br_open);
 	PbrSample s_bc = p_br.eval(&c_br_crev);
 	PbrSample s_be = p_br.eval(&c_br_edge);
+	PbrSample s_bd = p_br_dry.eval(&c_br_crev);
 	assert(kiln_std_materials_test_helpers::pbr_in_range(s_bo), "bronze open invalid");
 	assert(kiln_std_materials_test_helpers::pbr_in_range(s_bc), "bronze crevice invalid");
 	assert(kiln_std_materials_test_helpers::pbr_in_range(s_be), "bronze edge invalid");
-	// Crevice patina is matte dielectric teal (G > R, low metal, high roughness).
+	assert(kiln_std_materials_test_helpers::pbr_in_range(s_bd), "bronze dry crevice invalid");
+	// Clean exposed bronze face has bright metallic F0 and high metalness.
+	test::ge(s_bo.albedo.x, 0.65f);
+	test::ge(s_bo.metallic, 0.90f);
+	test::le(s_bo.roughness, 0.50f);
+	// Crevice patina drops to matte dielectric teal (G > R, low metal, high roughness).
 	test::gt(s_bc.albedo.y, s_bc.albedo.x + 0.05f);
-	test::lt(s_bc.metallic, 0.25f);
+	test::lt(s_bc.metallic, 0.35f);
 	test::gt(s_bc.roughness, 0.70f);
+	// Tight dry crevices without patina still hold dark olive-umber dielectric tarnish.
+	test::lt(s_bd.metallic, 0.15f);
+	test::gt(s_bd.roughness, 0.75f);
+	test::lt(s_bd.albedo.x, 0.30f);
 	// Convex burnished edge is bright golden metal (high metal, low roughness, brighter than base bronze).
-	test::gt(s_be.metallic, 0.90f);
-	test::lt(s_be.roughness, 0.32f);
-	test::gt(s_be.albedo.x, s_bo.albedo.x + 0.15f);
+	test::ge(s_be.metallic, 0.90f);
+	test::lt(s_be.roughness, 0.25f);
+	test::ge(s_be.albedo.x, 0.90f);
+	test::gt(s_be.albedo.x, s_bo.albedo.x);
 
 	// 7. Chained multi-stage smart compositions (including stacking all 4 modifiers) stay well within register budgets.
 	TexProgram* p_ch1 = ev.tex_programs.get_ref(ev.scene.mat_map["m_chained"]!!)!!;
@@ -523,4 +548,68 @@ fn void test_synthesize_pbr_64x64_and_zero_leaks_for_all_six_std_materials()
 
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_metallic_presets_pbr_physics_and_normal_strength()
+{
+	EvalCtx clean_ctx = { .pos = { 0.31f, 0.47f, 0.23f }, .bbox = { 0.5f, 0.5f, 0.5f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0, 1 }, .ao = 1.0f, .contact_ao = 1.0f, .edge_wear = 0.0f, .cavity = 0.0f };
+	EvalCtx worn_edge = { .pos = { 0.31f, 0.47f, 0.23f }, .bbox = { 0.5f, 0.5f, 0.5f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0, 1 }, .ao = 1.0f, .contact_ao = 1.0f, .edge_wear = 1.0f, .cavity = 0.0f, .curvature = 0.95f };
+	EvalCtx deep_cav  = { .pos = { 0.22f, 0.14f, 0.33f }, .bbox = { 0.5f, 0.10f, 0.5f }, .normal = { 0, 1, 0 }, .bent_normal = { 0, 1, 0 }, .ao = 0.15f, .contact_ao = 0.15f, .edge_wear = 0.0f, .cavity = 0.95f, .curvature = -0.6f };
+
+	// 1. All 13 presets initialize normal_strength to 1.0 and keep detail_bump finite.
+	for (int i = 0; i < PresetKind::len; i++)
+	{
+		PresetParams p = tex::default_preset_params(PresetKind::from_ordinal(i));
+		PbrSample s = tex::eval_preset(&clean_ctx, &p);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(s), "Preset sample invalid");
+		test::eq_approx(s.normal_strength, 1.0, delta: 1e-5);
+		test::eq(math::is_finite(s.detail_bump), true);
+	}
+
+	// 2. Raw metallic presets preserve bright physical F0 (>= 0.72 sRGB luminance) and high metalness (>= 0.96).
+	PresetKind[5] raw_metals = { RUSTED_STEEL, BRUSHED_STEEL, WEATHERED_COPPER, ANODIZED_ALUMINUM, CAST_IRON };
+	foreach (kind : raw_metals)
+	{
+		PresetParams p = tex::default_preset_params(kind);
+		p.rust = 0.0f;
+		p.grime = 0.0f;
+		// Sample an exposed metallic surface point (worn_edge guarantees exposed iron on cast_iron without mill-scale pits).
+		EvalCtx* probe = (kind == CAST_IRON) ? &worn_edge : &clean_ctx;
+		PbrSample s = tex::eval_preset(probe, &p);
+		float luma = s.albedo.x * 0.2126f + s.albedo.y * 0.7152f + s.albedo.z * 0.0722f;
+		assert(luma >= 0.72f, "Metallic preset %s raw F0 too dark (luma=%.3f)", kind.id(), luma);
+		assert(s.metallic >= 0.96f, "Metallic preset %s raw metallic too low (metal=%.3f)", kind.id(), s.metallic);
+	}
+
+	// 3. Corroded/patinated cavities drop cleanly to matte dielectric (metallic < 0.20, roughness > 0.75).
+	PresetParams rs = tex::default_preset_params(RUSTED_STEEL);
+	rs.rust = 0.85f;
+	PbrSample rs_cav = tex::eval_preset(&deep_cav, &rs);
+	test::lt(rs_cav.metallic, 0.20f);
+	test::gt(rs_cav.roughness, 0.75f);
+
+	PresetParams wc = tex::default_preset_params(WEATHERED_COPPER);
+	wc.rust = 0.85f;
+	PbrSample wc_cav = tex::eval_preset(&deep_cav, &wc);
+	test::lt(wc_cav.metallic, 0.20f);
+	test::gt(wc_cav.roughness, 0.78f);
+
+	// 4. Painted metal bare-steel edge chips expose bright physical raw steel F0 and metallic >= 0.96.
+	PresetParams pm = tex::default_preset_params(PAINTED_METAL);
+	pm.wear = 0.95f;
+	pm.rust = 0.0f;
+	PbrSample pm_edge = tex::eval_preset(&worn_edge, &pm);
+	float pm_luma = pm_edge.albedo.x * 0.2126f + pm_edge.albedo.y * 0.7152f + pm_edge.albedo.z * 0.0722f;
+	test::ge(pm_luma, 0.72f);
+	test::ge(pm_edge.metallic, 0.96f);
+
+	// 5. Custom color override tints metallic presets cleanly.
+	PresetParams custom_cu = tex::default_preset_params(WEATHERED_COPPER);
+	custom_cu.rust = 0.0f;
+	custom_cu.grime = 0.0f;
+	custom_cu.has_color = true;
+	custom_cu.color = { 0.88f, 0.78f, 0.42f };
+	PbrSample cu_s = tex::eval_preset(&clean_ctx, &custom_cu);
+	test::gt(cu_s.albedo.x, cu_s.albedo.z + 0.35f);
+	test::ge(cu_s.metallic, 0.96f);
 }
