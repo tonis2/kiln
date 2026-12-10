@@ -45,19 +45,6 @@ Reproduce any showcase in one command (1024px `.glb` + preview PNG):
 kiln bake examples/airlock.kiln --res 1024 --out airlock.glb --preview airlock.png --view iso --width 1024 --height 1024
 ```
 
-## Features
-
-- **Pipe-based `.kiln` DSL**: Clean, transactional scripting with variables, block-scoped `material name { ... }` graphs, parametric `def` macros, list comprehensions, `import` modules, named checkpoints, and atomic rollback on error.
-- **Double-precision manifold mesh kernel**: Watertight 2-manifold primitives, transforms, alignment/stacking (`on`, `ground`, `align`, `mirror`, `array`, `radial`), 2D/curve solid builders (`extrude2d`, `lathe`, `loft`, `sweep`, `bezier`, `spline`), `.glb`/`.gltf` import (`load`), topology modifiers (`bevel`, `extrude`, `inset`, `shell`, `solidify`, `bisect`, `subsurf`, `subdivide`), deformers (`bend`, `twist`, `taper`, `bulge`, `lattice`, `curve`, `displace`), and per-part physics colliders (`collider("box|sphere|capsule|convex|quickhull|mesh")`).
-- **Exact-predicate manifold CSG booleans**: `add`, `cut`, `intersect`, batched `at=[...]` placement, and `simplify_coplanar` n-gon merging preserving per-face materials and outward CCW winding.
-- **SDF organic sculpting & QEM decimation**: Analytic SDF primitives, smooth booleans (`smin`, `ssub`, `smax`), bilateral mirroring, displacement, Marching Tetrahedra extraction (`sdf_mesh`), and Garland-Heckbert QEM `decimate` to exact triangle budgets.
-- **Substance / Material Maker–style Tex-Graph & PBR baking**: Zero-allocation compiled bytecode VM supporting 13 built-in smart presets, multi-output 3D & periodic patterns (`tile_grid`, `uneven_bricks`, `voronoi`, `planks`, `weave_grid`, `cracks`, `wood_grain`, `tiler`, `splatter`) with `.local_u`/`.local_v` and `cell_uv(...)` per-cell transforms, 2D analytic SDF shapes (`sd_*`), multi-layer tapered `scratches`/`fibers`/`hammered`/`grunge`, 3D warps & `slope_blur`, 2D UV-guarded spatial passes (`blur`, `dir_blur`, `sharpen`, `edge_detect`, `dilate`/`erode`, 16-direction horizon `height_ao`, `height_curv`, `bevel_map`, `buffer`), RNM layered micro-normals, measured `metal_f0(...)` swatches, dielectric-only `ao_in_albedo`, physical height-blended `mat_blend`, and seamless `tileable=true` synthesis with glTF `KHR_texture_transform`.
-- **Auto-UV, MikkTSpace & KTX2 (`KHR_texture_basisu`) export**: Front-seam-free conformal LSCM `unwrap`, parametric `uv_project`, shared `atlas` packing, OpenGL MikkTSpace `TANGENT` generation, multi-threaded BVH dual-scale `ao`/`contact_ao`, `bent_normal`, lazy `thickness`, `edge_wear`, and `cavity` baking up to **4096×4096**, exporting adaptive-filtered lossless PNGs or GPU-transcodable **KTX2** (`--textures ktx2|uastc|etc1s` via `ktx.c3l`, using smart hybrid **ETC1S** for sRGB albedo/emissive and **UASTC 4×4 + Zstd** for linear normal/ORM with full sRGB & renormalized mip chains, plus per-material `ktx="auto|uastc|etc1s"` hints).
-- **Pure-CPU GGX studio previewer**: Multi-view (`quad`, `iso`, `front`, `back`, `right`, `left`, `top`) Cook-Torrance GGX software renderer with ACES tonemapping, wireframe overlay, and PBR debug channels (`shaded`, `albedo`, `normal`, `roughness`, `metallic`, `ao`, `uv`).
-- **Assembly lint & per-part colliders (`collision.c3l`)**: Triangle-level contact, intersection, near-gap, and floating-part diagnostics (`inspect --lint`), plus authored `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` colliders (including compound child colliders under `--merge`).
-- **37-macro `std/` library**: Ready-to-import parametric hardware (`std/hardware.kiln`), architecture (`std/arch.kiln`), organic SDF props (`std/organic.kiln`), smart geometry masks (`std/masks.kiln`), and composable smart materials (`std/materials.kiln`).
-- **4-tool MCP server**: Token-lean `eval`, `inspect`, `export`, and `tx` tools over stdio or loopback HTTP with `--root` sandboxing and progressive `spec` documentation.
-
 ## Install
 
 Install the latest prebuilt release (macOS arm64, Linux x64, or Windows x64 via Git Bash / MSYS2) with one command:
@@ -78,6 +65,20 @@ curl -fsSL https://raw.githubusercontent.com/tonis2/kiln/main/install.sh | sh -s
 # Uninstall
 curl -fsSL https://raw.githubusercontent.com/tonis2/kiln/main/install.sh | sh -s -- --uninstall
 ```
+
+## Features
+
+- **Pipe-based `.kiln` DSL**: Clean, transactional scripting with variables, block-scoped `material name { ... }` graphs, parametric `def` macros, list comprehensions, `import` modules, named checkpoints, and atomic rollback on error.
+- **Double-precision manifold mesh kernel**: Watertight 2-manifold primitives, transforms, alignment/stacking (`on`, `ground`, `align`, `mirror`, `array`, `radial`), 2D/curve solid builders (`extrude2d`, `lathe`, `loft`, `sweep`, `bezier`, `spline`), `.glb`/`.gltf` import (`load`), topology modifiers (`bevel`, `extrude`, `inset`, `shell`, `solidify`, `bisect`, `subsurf`, `subdivide`), deformers (`bend`, `twist`, `taper`, `bulge`, `lattice`, `curve`, `displace`), and per-part physics colliders (`collider("box|sphere|capsule|convex|quickhull|mesh")`).
+- **Exact-predicate manifold CSG booleans**: `add`, `cut`, `intersect`, batched `at=[...]` placement, and `simplify_coplanar` n-gon merging preserving per-face materials and outward CCW winding.
+- **SDF organic sculpting & QEM decimation**: Analytic SDF primitives, smooth booleans (`smin`, `ssub`, `smax`), bilateral mirroring, displacement, Marching Tetrahedra extraction (`sdf_mesh`), and Garland-Heckbert QEM `decimate` to exact triangle budgets.
+- **Substance / Material Maker–style Tex-Graph & PBR baking**: Zero-allocation compiled bytecode VM supporting 13 built-in smart presets, multi-output 3D & periodic patterns (`tile_grid`, `uneven_bricks`, `voronoi`, `planks`, `weave_grid`, `cracks`, `wood_grain`, `tiler`, `splatter`) with `.local_u`/`.local_v` and `cell_uv(...)` per-cell transforms, 2D analytic SDF shapes (`sd_*`), multi-layer tapered `scratches`/`fibers`/`hammered`/`grunge`, 3D warps & `slope_blur`, 2D UV-guarded spatial passes (`blur`, `dir_blur`, `sharpen`, `edge_detect`, `dilate`/`erode`, 16-direction horizon `height_ao`, `height_curv`, `bevel_map`, `buffer`), RNM layered micro-normals, measured `metal_f0(...)` swatches, dielectric-only `ao_in_albedo`, physical height-blended `mat_blend`, and seamless `tileable=true` synthesis with glTF `KHR_texture_transform`.
+- **Auto-UV, MikkTSpace & KTX2 (`KHR_texture_basisu`) export**: Front-seam-free conformal LSCM `unwrap`, parametric `uv_project`, shared `atlas` packing, OpenGL MikkTSpace `TANGENT` generation, multi-threaded BVH dual-scale `ao`/`contact_ao`, `bent_normal`, lazy `thickness`, `edge_wear`, and `cavity` baking up to **4096×4096**, exporting adaptive-filtered lossless PNGs or GPU-transcodable **KTX2** (`--textures ktx2|uastc|etc1s` via `ktx.c3l`, using smart hybrid **ETC1S** for sRGB albedo/emissive and **UASTC 4×4 + Zstd** for linear normal/ORM with full sRGB & renormalized mip chains, plus per-material `ktx="auto|uastc|etc1s"` hints).
+- **Pure-CPU GGX studio previewer**: Multi-view (`quad`, `iso`, `front`, `back`, `right`, `left`, `top`) Cook-Torrance GGX software renderer with ACES tonemapping, wireframe overlay, and PBR debug channels (`shaded`, `albedo`, `normal`, `roughness`, `metallic`, `ao`, `uv`).
+- **Assembly lint & per-part colliders (`collision.c3l`)**: Triangle-level contact, intersection, near-gap, and floating-part diagnostics (`inspect --lint`), plus authored `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` colliders (including compound child colliders under `--merge`).
+- **37-macro `std/` library**: Ready-to-import parametric hardware (`std/hardware.kiln`), architecture (`std/arch.kiln`), organic SDF props (`std/organic.kiln`), smart geometry masks (`std/masks.kiln`), and composable smart materials (`std/materials.kiln`).
+- **4-tool MCP server**: Token-lean `eval`, `inspect`, `export`, and `tx` tools over stdio or loopback HTTP with `--root` sandboxing and progressive `spec` documentation.
+
 
 ## Building & Testing
 
