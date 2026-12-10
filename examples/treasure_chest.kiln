@@ -1,0 +1,147 @@
+# Fantasy Treasure Chest — oak planks, wrought-iron straps, gold lock & ruby (native Y-up, meters)
+
+import "std/hardware.kiln"
+import "std/masks.kiln"
+import "std/materials.kiln"
+
+W = 0.90          # chest width  (X)
+D = 0.56          # chest depth  (Z)
+H = 0.44          # body height  (Y)
+R = D * 0.5       # barrel-lid radius
+T = 0.012         # iron strap thickness
+band_x = [-0.30, 0.30]
+LID_SEGS = 24     # lid and its straps must share segments so they stay flush
+
+# ---------------------------------------------------------------- materials
+
+material chest_oak {
+  p  = planks(scale=8, ratio=9, stagger=0.4, gap=0.012, bevel=0.03, vary=0.25, grain=0)
+  wg = wood_grain(ring_scale=14, pore_scale=110, warp=0.5, splits=0.3)
+    | cell_uv(p, rot=90, jitter_rot=2.0, jitter_offset=1, jitter_scale=0.15)
+  h  = clamp(p.height * 0.75 + wg.height * 0.25 * p.mask, 0, 1)
+  col = wg.tone
+    | gradient([(0.0, "#2e1d11"), (0.5, "#5e3f24"), (1.0, "#8d6740")])
+    | hsl(light=(p.cell_id - 0.5) * 0.10)
+  oak = pbr(color=col, rough=0.62 + wg.pores * 0.22, metal=0.0,
+            height=h * 0.10, detail=-wg.pores * 0.03,
+            ao=height_ao(h, radius=5, strength=1.1))
+  oak | smart_grime(amount=0.42, reach=0.18)
+}
+
+# Straps are narrower than the default edge-wear band, so burnish follows convex curvature instead
+material wrought_iron {
+  pits = micro_pitting(scale=70, density=0.4)
+  burnish = smoothstep(0.35, 0.8, clamp(curvature, 0, 1)) * smoothstep(0.45, 0.75, ridged(18, 3))
+  pbr(color="#262524", rough=0.62 + 0.18 * fbm(22, 3), metal=0.75,
+      detail=-pits * 0.02 + hammered(scale=20, depth=0.6) * 0.012)
+    | layer(color=metal_f0("iron"), rough=0.32, metal=1.0, mask=burnish * 0.45)
+    | smart_rust(amount=0.26, drips_amt=0.3)
+}
+
+material old_gold {
+  sc = scratches(scale=30, layers=4, length=0.5, width=0.03)
+  pbr(color=metal_f0("gold"), rough=0.20 + sc * 0.12 + 0.06 * fbm(18, 3), metal=1.0,
+      detail=-sc * 0.01 + hammered(scale=26, depth=0.5) * 0.01)
+    | coat(color="#3a2a10", rough=0.85, metal=0.0, mask=clamp(cavity * 0.8 + (1 - ao) * 0.4, 0, 0.8))
+}
+
+# Keep emission dim and blue-free: bright HDR red tonemaps toward pink
+material ruby = pbr(color="#8c0010", rough=0.05, metal=0.0)
+  | emissive(color="#b00008", strength=0.8, mask=smoothstep(0.3, 0.9, fbm(40, 2)))
+
+# ---------------------------------------------------------------- body & lid
+
+# Only vertical edges are filleted so the lid and straps seat flush on the top rim
+body = box(W, H, D)
+  | bevel(vertical, 0.014, segs=2)
+  | ground()
+  | mat(chest_oak)
+
+# Half-cylinder barrel lid hinged on the body's top face
+lid = cyl(R, W, segs=LID_SEGS, axis=x)
+  | bisect(normal=(0, -1, 0), offset=0, cap=true)
+  | move(0, H, 0)
+  | mat(chest_oak)
+
+# ---------------------------------------------------------------- iron straps
+
+# Front/back vertical straps on the body
+_body_straps = [
+  box(0.07, H, T) | bevel(all, 0.003) | ground() | move(x, 0, R + T * 0.5) | mirror(z)
+  for x in band_x
+] | merge()
+
+# Arched straps wrapping over the lid
+_lid_straps = [
+  cyl(R + T, 0.07, segs=LID_SEGS, axis=x)
+    | cut(cyl(R, 0.10, segs=LID_SEGS, axis=x))
+    | bisect(normal=(0, -1, 0), offset=0, cap=true)
+    | move(x, H, 0)
+  for x in band_x
+] | merge()
+
+# L-shaped corner guards on all four vertical edges
+_g = 0.075
+_corner_guards = box(_g, H, _g)
+  | move(W * 0.5 - _g * 0.5 + T, H * 0.5, R - _g * 0.5 + T)
+  | cut(box(W, H + 0.1, D) | move(0, H * 0.5, 0))
+  | mirror(x)
+  | mirror(z)
+
+# Rivets along every front/back strap: 6 smooth-shaded sides (36 tris) read as round at prop scale
+rivet_pos = [(band_x[i % 2], 0.05 + floor(i / 2) * 0.12) for i in range(8)]
+_rivets = [
+  rivet(r=0.011, h=0.007, segs=6, rings=2) | rot(90, 0, 0) | move(p.x, p.y, R + T) | mirror(z)
+  for p in rivet_pos
+] | merge()
+
+_guard_rivets = [
+  rivet(r=0.010, h=0.006, segs=6, rings=2) | rot(90, 0, 0) | move(W * 0.5 - _g * 0.5 + T * 1.5, y, R + T)
+  for y in [0.07, 0.37]
+] | merge() | mirror(x) | mirror(z)
+
+# One ironwork part: fewer draw calls and no strap-to-rivet proximity noise in lint
+# smooth(70): 6-sided rivets shade round, while the straps' 90-degree edges stay hard
+ironwork = merge(_body_straps, _lid_straps, _corner_guards, _rivets, _guard_rivets) | smooth(70) | mat(wrought_iron)
+
+# Side carry handles (+X/-X)
+handles = handle_bar(span=0.22, stand_h=0.055, bar_r=0.013, segs=8, bend_segs=4)
+  | rot(0, 0, -90)
+  | rot(90, 0, 0)
+  | move(W * 0.5, H * 0.62, 0)
+  | mirror(x)
+  | mat(wrought_iron)
+
+# ---------------------------------------------------------------- gold lock & ruby
+
+_keyhole = cyl(0.012, 0.1, segs=16, axis=z)
+  | add(box(0.010, 0.026, 0.1) | move(0, -0.014, 0))
+_lock_plate = box(0.15, 0.17, 0.022)
+  | bevel(all, 0.006, segs=2)
+  | cut(_keyhole, at=(0, -0.025, 0))
+  | move(0, H - 0.02, R + 0.011)
+
+_gem_setting = cyl(0.032, 0.012, segs=16, axis=z)
+  | bevel(sharp, 0.003)
+  | move(0, H + 0.035, R + 0.022 + 0.006)
+
+lock = merge(_lock_plate, _gem_setting) | mat(old_gold)
+
+gem = icosphere(0.024, subdiv=1)
+  | scale(1, 1, 0.6)
+  | flat()
+  | move(0, H + 0.035, R + 0.034 + 0.0144)
+  | mat(ruby)
+
+# ---------------------------------------------------------------- loot
+
+coins = [
+  cyl(0.028, 0.007, segs=12)
+    | rot(0, i * 37, 0)
+    | move(0.62 + (i % 2) * 0.003, 0.0035 + i * 0.007, 0.12 - (i % 3) * 0.002)
+  for i in range(6)
+] + [
+  cyl(0.028, 0.007, segs=12) | move(0.66, 0.0035, 0.20),
+  cyl(0.028, 0.007, segs=12) | move(0.57, 0.0035, 0.21)
+]
+coin_pile = coins | merge() | mat(old_gold)
