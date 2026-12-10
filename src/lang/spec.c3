@@ -270,7 +270,7 @@ All Tex-Pipe shaders compile to zero-allocation 3D object-space bytecode baked a
   Math:   sin, cos, abs, sqrt, floor, ceil, fract, pow, min, max, step, clamp, lerp/mix, smoothstep
   Noises: perlin(s), fbm(s, oct=4), ridged(s, oct=4), warped(s, warp=0.65),
           worley(s), worley_edge(s), cell_id(s=4, seed=0),
-          drips(s=4, length=1, seed=0), brushed(sx, sy, sz), scratches(s)
+          drips(s=4, length=1, seed=0), brushed(sx, sy, sz), scratches(s, ...), fibers(s, ...)
 
 ## Legacy Flat Modifiers & Assignment
   color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | double_sided(true)
@@ -283,50 +283,44 @@ All Tex-Pipe shaders compile to zero-allocation 3D object-space bytecode baked a
   material name { ... } / def fn(...) { ... }  # patterns, filters, warps, 2D passes, height blend, mat_blend`;
 
 const String SPEC_TEX_NODES =
-`# .kiln Tex-Graph Material Node Reference
-Substance-style 3D/2D node graphs compiled to zero-allocation bytecode.
-
-## Material Blocks & Macros
-  material name { ... }          # local bindings (scalar/color/pattern/material) + trailing expr or 'out = ...'
-  def fn(a, b=1) { ... }         # reusable macro (supports piped 1st arg)
-  import "std/masks.kiln"        # mask_edge_wear, mask_dirt, mask_dust, mask_rust, mask_ground, mask_light, mask_drips
-  import "std/materials.kiln"    # smart_moss, smart_rust, smart_edge_chip, smart_grime, smart_stone_wall, smart_aged_bronze
-
-## Multi-Output 3D Patterns (.height, .mask, .cell_id, .edge_dist, .tilt)
-  tile_grid(scale=4, ratio=2, stagger=0.5, gap=0.05, bevel=0.08, vary=0.25, seed=0)
-  voronoi(scale=4, jitter=0.9, gap=0.06, bevel=0.10, seed=0)
-  planks(scale=3, ratio=5, stagger=0.35, gap=0.03, bevel=0.06, vary=0.30, grain=1, seed=0)
-  cracks(scale=3, width=0.04, depth=0.80, warp=0.45, oct=3, seed=0)
-  wood_grain(ring_scale=18, pore_scale=140, warp=0.45, splits=0.25, seed=0) # .tone/.height/.pores/.splits
-
-## Micro-Surface Noises, Metal F0 & RNM Detail
-  fbm_aniso(sx, sy, sz, oct=5, seed=0)  hammered(scale=24, depth=1, seed=0)
-  micro_pitting(scale=65, density=0.45, seed=0)  grunge(scale=8, seed=0)
-  metal_f0("gold|copper|brass|bronze|silver|aluminum|chrome|steel|iron|titanium") # measured sRGB F0
-  pbr/layer(..., detail=, normal_strength=1) # RNM micro-normal over height
-
-## Value & Color Filters (direct or piped 'x | op(...)')
-  levels(in_low=0, in_high=1, gamma=1, out_low=0, out_high=1)  invert()
-  hist_scan(pos=0.5, contrast=0.5)  hist_range(pos=0.5, range=0.5)  curve([(x,y), ...])
-  gradient([(pos, col), ...])  hsl(hue=0, sat=0, light=0)  tint(col, amount=0.5)
-  rgb(r, g, b) / rgba(r, g, b, a=1) # unpack with .r .g .b .a .luma
-  blend(mode, other, opacity=1) # normal|multiply|screen|overlay|soft_light|add|sub|min|max
-
-## 3D Warps & 2D Spatial Passes (radius 1..32; toroidal when tileable)
-  warp(field, intensity=0.05)  warp(dx, dy, dz, intensity=0.05)  dir_warp(field, dir=(0,-1,0), intensity=0.08)
-  slope_blur(slope, intensity=0.05, samples=4, mode="min|max|avg")
-  blur(radius=2)  sharpen(radius=2, amount=1)  bevel_map(mask, radius=3)
-  height_curv(h, radius=3, strength=1)  height_ao(h, radius=4, strength=1)
-
-## Seamless Tileable PBR & UV Transforms (KHR_texture_transform)
-  pbr/preset(..., tileable=true, uv_scale=s|(sx,sy), uv_offset=(ox,oy), uv_rot=deg)
-  | tile(scale=, offset=, rot=, seamless=true)   | uv_transform(scale=, offset=, rot=, tileable=)
-
-## Images, Baked Signals & Height Blending
-  image_gray(path, scale=1, channel="luma|r|g|b|a", mode="triplanar|uv")  image_color(path, scale=1, mode=)
-  Baked vars: contact_ao, bent_nx/ny/nz, thickness (lazy 0..1); ao_in_albedo darkens dielectrics only (1-metal)
-  layer/mat_blend(..., blend="normal|height", height_contrast=0.75, height_offset=0, opacity=1,
-                  color_blend=, rough_blend=, height_blend="replace|add|max|min")`;
+`# .kiln Tex-Graph Nodes
+## Blocks
+material m{...} def f(a,b=1){...} # local vars; out=
+std/masks.kiln: mask_{edge_wear,dirt,dust,rust,ground,light,drips}
+std/materials.kiln: smart_{moss,rust,edge_chip,grime,stone_wall,aged_bronze,oak_planks,woven_cloth}
+## Patterns (.height/.mask/.cell_id/.edge_dist/.tilt/.local_u/.local_v; seed=0)
+tile_grid(scale=4,ratio=2,stagger=.5,gap=.05,bevel=.08,vary=.25)
+uneven_bricks(scale=4,ratio=2,min_len=.45,max_len=1.55,gap=.05,bevel=.08,vary=.25)
+voronoi(scale=4,jitter=.9,gap=.06,bevel=.1) cracks(scale=3,width=.04,depth=.8,warp=.45,oct=3)
+planks(scale=3,ratio=5,stagger=.35,gap=.03,bevel=.06,vary=.3,grain=1)
+weave_grid(scale=12,width=.72,stitch=1,bevel=.25,vary=.15)
+wood_grain(ring_scale=18,pore_scale=140,warp=.45,splits=.25) # .tone/.height/.pores/.splits
+tiler(s,cols=4,rows=4,scale=.7,jitter=.15,rot=0,rot_jitter=0,scale_jitter=.15,vary=.25,bevel=.12)
+splatter(s,count=6,layers=3,density=.65,scale=.65,rot=0,rot_jitter=180,scale_jitter=.35,vary=.35,bevel=.15)
+# s="circle|box|hex|ring|capsule|cross|dome"|scalar stamp (piped)
+## 2D SDFs (neg inside; cx=.5,cy=.5; ops piped)
+sd_circle(r=.35) sd_box(w=.5,h=.5,r=0) sd_ring(r=.35,width=.08)
+sd_polygon(sides=6,r=.35,round=0,rot=0) sd_capsule(len=.4,r=.12,rot=0) sd_cross(size=.4,arm=.12,round=0)
+sd_{union,sub,intersect}(a,b) sd_{smin,smax}(a,b,k=.05) sd_annular(d,r=.05) sd_show(d,bevel=.05)
+## Noises & F0 (seed=0)
+fbm_aniso(sx,sy,sz,oct=5) hammered(scale=24,depth=1) micro_pitting(scale=65,density=.45) grunge(scale=8)
+scratches(scale=12,layers=4,length=.55,width=.055,waviness=.18,angle=0,jitter=1)
+fibers(scale=28,length=.65,width=.08,waviness=.25,angle=0,jitter=.35)
+metal_f0("gold|copper|brass|bronze|silver|aluminum|chrome|steel|iron|titanium") RNM:detail=,normal_strength=1
+## Filters (piped)
+levels(in_low=0,in_high=1,gamma=1,out_low=0,out_high=1) invert() hist_scan(pos=.5,contrast=.5) hist_range(pos=.5,range=.5) curve([(x,y),...])
+gradient([(pos,col),...]) hsl(hue=0,sat=0,light=0) tint(col,amount=.5) rgb/rgba(r,g,b,a=1) .r/.g/.b/.a/.luma
+blend(mode,other,opacity=1) # normal|multiply|screen|overlay|soft_light|add|sub|min|max
+## Scope, Warps & Passes (1..32px; toroidal tileable)
+cell_uv(target,pat,rot=0,jitter_rot=0,jitter_offset=1,jitter_scale=0,scale=1) # piped; scalar/color/pat; seamless
+warp(field|dx,dy,dz,intensity=.05) dir_warp(field,dir=(0,-1,0),intensity=.08) slope_blur(slope,intensity=.05,samples=4,mode="min|max|avg")
+blur(radius=2) sharpen(radius=2,amount=1) bevel_map(mask,radius=3) height_curv(h,radius=3,strength=1) height_ao(h,radius=4,strength=1)#HBAO
+dir_blur(x,angle=0,radius=6) edge_detect(x,width=2,threshold=.15,strength=1) dilate/erode(x,radius=3) buffer(x)#tile-warp cache
+## Tile & Blend
+pbr/preset(...,tileable=true,uv_scale=,uv_offset=,uv_rot=)|tile(scale=,offset=,rot=,seamless=true)|uv_transform(...)
+image_gray(path,scale=1,channel="luma|r|g|b|a",mode="triplanar|uv") image_color(path,scale=1,mode=)
+Vars: contact_ao,bent_nx/ny/nz,thickness; ao_in_albedo(1-metal)
+layer/mat_blend(...,blend="normal|height",height_contrast=.75,height_offset=0,opacity=1,color_blend=,rough_blend=,height_blend="replace|add|max|min")`;
 
 const String SPEC_PRESETS =
 `# .kiln Smart Material Presets (13 Built-ins)

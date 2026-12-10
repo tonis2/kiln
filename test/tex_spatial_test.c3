@@ -138,6 +138,36 @@ fn BakedMaps make_normal_crease_maps(uint w, uint h, Allocator allocator = mem)
 	return maps;
 }
 
+fn BakedMaps make_tile_maps(uint res, float shift_u = 0.0f, float shift_v = 0.0f, Allocator allocator = mem)
+{
+	BakedMaps maps;
+	maps.init(res, res, allocator);
+	maps.tile_mode = true;
+	maps.bbox_size = { 1.0f, 1.0f, 1.0f };
+	float inv_res = 1.0f / (float)res;
+	maps.texel_world_size = inv_res;
+
+	for (uint y = 0; y < res; y++)
+	{
+		float v = kmath::fract_f(((float)y + 0.5f) * inv_res + shift_v);
+		for (uint x = 0; x < res; x++)
+		{
+			float u = kmath::fract_f(((float)x + 0.5f) * inv_res + shift_u);
+			sz idx = (sz)y * (sz)res + (sz)x;
+			maps.valid[idx] = true;
+			maps.position[idx] = { u, 0.0f, v };
+			maps.bbox_norm[idx] = { u, 0.5f, v };
+			maps.normal[idx] = { 0.0f, 1.0f, 0.0f };
+			maps.bent_normal[idx] = { 0.0f, 1.0f, 0.0f };
+			maps.tangent[idx] = { 1.0f, 0.0f, 0.0f, 1.0f };
+			maps.ao[idx] = 1.0f;
+			maps.contact_ao[idx] = 1.0f;
+			maps.thickness[idx] = 1.0f;
+		}
+	}
+	return maps;
+}
+
 fn float eval_raw_pass_at(BakedMaps* maps, TexProgram* prog, sz pass_idx, uint x, uint y)
 {
 	uint w = maps.width;
@@ -754,4 +784,654 @@ fn void test_multithreaded_bit_identical_determinism_and_zero_leaks()
 
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_hbao_flat_plateau_groove_strength_seam_toroidal_and_determinism()
+{
+	// Part A: Flat plane == 1.0 exact; raised plateau near recessed groove == 1.0 (zero fake halo);
+	// deep groove darkened cleanly; higher strength darkens groove further.
+	{
+		const uint RES = 128;
+		BakedMaps maps = kiln_tex_spatial_test_helpers::make_planar_maps(RES, RES);
+		defer maps.free();
+
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material hbao_check {\n"
+			"    flat_h = 0.5\n"
+			"    groove_h = (abs(u - 0.5) < 0.02) ? 0.0 : 1.0\n"
+			"    ao_flat = height_ao(flat_h, radius=24, strength=1.5)\n"
+			"    ao_weak = height_ao(groove_h, radius=24, strength=0.8)\n"
+			"    ao_strong = height_ao(groove_h, radius=24, strength=1.6)\n"
+			"    pbr(color=rgb(ao_flat, ao_weak, ao_strong), ao=ao_strong, height=groove_h)\n"
+			"}\n");
+		defer prog.free();
+
+		test::eq(prog.spatial_passes.len(), (sz)3);
+		test::eq(prog.spatial_passes[0].op, SpatialOpKind.HEIGHT_AO);
+
+		SpatialBuffers sb1 = tex::eval_spatial_passes(&maps, &prog, 1, maps.texel_world_size, mem);
+		defer sb1.free();
+		SpatialBuffers sb4 = tex::eval_spatial_passes(&maps, &prog, 4, maps.texel_world_size, mem);
+		defer sb4.free();
+
+		// Bit-identical across 1 vs 4 workers.
+		for (sz k = 0; k < sb1.buffers.len; k++)
+		{
+			for (sz i = 0; i < sb1.buffers[k].len; i++) test::eq(sb1.buffers[k][i], sb4.buffers[k][i]);
+		}
+
+		float[] ao_flat = sb1.buffers[0];
+		float[] ao_weak = sb1.buffers[1];
+		float[] ao_strong = sb1.buffers[2];
+
+		// Flat plane is exact 1.0 everywhere.
+		foreach (v : ao_flat) test::eq_approx(v, 1.0, delta: 1e-6);
+
+		sz row = (sz)(RES / 2) * (sz)RES;
+		// Raised plateau (right up to the groove lips at x=60 and x=67) has dh <= 0 -> exact 1.0 (zero bright/dark halo).
+		for (uint x = 8; x <= 60; x++)
+		{
+			test::eq_approx(ao_weak[row + (sz)x], 1.0, delta: 1e-6);
+			test::eq_approx(ao_strong[row + (sz)x], 1.0, delta: 1e-6);
+		}
+		for (uint x = 67; x < 120; x++)
+		{
+			test::eq_approx(ao_weak[row + (sz)x], 1.0, delta: 1e-6);
+			test::eq_approx(ao_strong[row + (sz)x], 1.0, delta: 1e-6);
+		}
+
+		// Groove center (x == 64) is noticeably darkened and strictly darker with higher strength.
+		float groove_weak = ao_weak[row + 64];
+		float groove_strong = ao_strong[row + 64];
+		test::lt(groove_weak, 0.80f);
+		test::gt(groove_weak, 0.0f);
+		test::lt(groove_strong, groove_weak - 0.10f);
+		test::ge(groove_strong, 0.0f);
+	}
+
+	// Part B: UV seam protection (a higher neighbor across a UV island jump must NOT occlude).
+	{
+		const uint RES = 64;
+		BakedMaps maps = kiln_tex_spatial_test_helpers::make_two_island_pos_jump_maps(RES, RES);
+		defer maps.free();
+
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material hbao_seam {\n"
+			"    h = step(1.0, z)\n"
+			"    ao_m = height_ao(h, radius=24, strength=2.0)\n"
+			"    pbr(color=rgb(ao_m, ao_m, ao_m))\n"
+			"}\n");
+		defer prog.free();
+
+		SpatialBuffers sb = tex::eval_spatial_passes(&maps, &prog, 2, maps.texel_world_size, mem);
+		defer sb.free();
+		foreach (v : sb.buffers[0]) test::eq_approx(v, 1.0, delta: 1e-6);
+	}
+
+	// Part C: Exact toroidal periodicity (`0.00e+00` error under half-tile shift in `tile_mode`).
+	{
+		const uint RES = 64;
+		BakedMaps maps_a = kiln_tex_spatial_test_helpers::make_tile_maps(RES, 0.0f, 0.0f);
+		defer maps_a.free();
+		BakedMaps maps_b = kiln_tex_spatial_test_helpers::make_tile_maps(RES, 0.5f, 0.5f);
+		defer maps_b.free();
+
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material hbao_tile {\n"
+			"    tg = tile_grid(scale=4, gap=0.12, bevel=0.05, seed=11)\n"
+			"    ma = height_ao(tg.height, radius=16, strength=1.2)\n"
+			"    pbr(color=rgb(ma, ma, ma), ao=ma, tileable=true)\n"
+			"}\n");
+		defer prog.free();
+
+		SpatialBuffers sa = tex::eval_spatial_passes(&maps_a, &prog, 2, maps_a.texel_world_size, mem);
+		defer sa.free();
+		SpatialBuffers sb = tex::eval_spatial_passes(&maps_b, &prog, 2, maps_b.texel_world_size, mem);
+		defer sb.free();
+
+		uint half = RES / 2;
+		float max_err = 0.0f;
+		for (uint y = 0; y < RES; y++)
+		{
+			uint sy = (y + half) % RES;
+			for (uint x = 0; x < RES; x++)
+			{
+				uint sx = (x + half) % RES;
+				float err = math::abs(sb.buffers[0][(sz)y * (sz)RES + (sz)x] - sa.buffers[0][(sz)sy * (sz)RES + (sz)sx]);
+				if (err > max_err) max_err = err;
+			}
+		}
+		test::le(max_err, 1e-6f);
+	}
+}
+
+fn void test_dir_blur_anisotropy_toroidal_wrap_and_uv_seam_guard()
+{
+	// Part A: Horizontal blur (`angle=0`) smears vertical stripe horizontally without blurring vertically;
+	// vertical blur (`angle=90`) smears horizontal stripe vertically without blurring horizontally.
+	{
+		const uint RES = 128;
+		BakedMaps maps = kiln_tex_spatial_test_helpers::make_planar_maps(RES, RES);
+		defer maps.free();
+
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material db {\n"
+			"    v_stripe = (abs(u - 0.5) < 0.02) ? 1.0 : 0.0\n"
+			"    h_stripe = (abs(v - 0.5) < 0.02) ? 1.0 : 0.0\n"
+			"    bx_v = dir_blur(v_stripe, angle=0, radius=24)\n"
+			"    by_v = v_stripe | dir_blur(90, 24)\n"
+			"    by_h = h_stripe | dir_blur(angle=90, radius=24)\n"
+			"    bx_h = dir_blur(h_stripe, 0, 24)\n"
+			"    pbr(color=rgb(bx_v, by_v, by_h), rough=clamp(bx_h, 0.1, 0.9))\n"
+			"}\n");
+		defer prog.free();
+
+		test::eq(prog.spatial_passes.len(), (sz)4);
+		test::eq(prog.spatial_passes[0].op, SpatialOpKind.DIR_BLUR);
+		test::eq_approx(prog.spatial_passes[0].angle, 0.0, delta: 1e-5);
+		test::eq_approx(prog.spatial_passes[1].angle, 90.0, delta: 1e-5);
+
+		SpatialBuffers sb = tex::eval_spatial_passes(&maps, &prog, 2, maps.texel_world_size, mem);
+		defer sb.free();
+
+		float[] bx_v = sb.buffers[0];
+		float[] by_v = sb.buffers[1];
+		float[] by_h = sb.buffers[2];
+		float[] bx_h = sb.buffers[3];
+
+		// Vertical stripe occupies ~x = 62..65. 4 pixels outside (x=68, y=64):
+		// horizontal blur smears energy into x=68, while vertical blur stays exact 0.0!
+		sz mid_y = (sz)(RES / 2);
+		test::gt(bx_v[mid_y * (sz)RES + 68], 0.05f);
+		test::eq_approx(by_v[mid_y * (sz)RES + 68], 0.0, delta: 1e-6);
+		// Inside the vertical stripe (x=64, y=64): horizontal blur reduces peak < 1.0, vertical blur stays 1.0!
+		test::lt(bx_v[mid_y * (sz)RES + 64], 0.95f);
+		test::eq_approx(by_v[mid_y * (sz)RES + 64], 1.0, delta: 1e-6);
+
+		// Horizontal stripe occupies ~y = 62..65. 4 pixels outside (x=64, y=68):
+		// vertical blur smears energy into y=68, while horizontal blur stays exact 0.0!
+		test::gt(by_h[68 * (sz)RES + 64], 0.05f);
+		test::eq_approx(bx_h[68 * (sz)RES + 64], 0.0, delta: 1e-6);
+		test::lt(by_h[64 * (sz)RES + 64], 0.95f);
+		test::eq_approx(bx_h[64 * (sz)RES + 64], 1.0, delta: 1e-6);
+	}
+
+	// Part B: Exact toroidal half-tile shift invariance for diagonal `dir_blur(angle=37, radius=16)`.
+	{
+		const uint RES = 64;
+		BakedMaps maps_a = kiln_tex_spatial_test_helpers::make_tile_maps(RES, 0.0f, 0.0f);
+		defer maps_a.free();
+		BakedMaps maps_b = kiln_tex_spatial_test_helpers::make_tile_maps(RES, 0.5f, 0.5f);
+		defer maps_b.free();
+
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material db_tile {\n"
+			"    d = fbm(4, 3) | dir_blur(angle=37, radius=24)\n"
+			"    pbr(color=rgb(d, d, d), tileable=true)\n"
+			"}\n");
+		defer prog.free();
+
+		SpatialBuffers sa = tex::eval_spatial_passes(&maps_a, &prog, 2, maps_a.texel_world_size, mem);
+		defer sa.free();
+		SpatialBuffers sb = tex::eval_spatial_passes(&maps_b, &prog, 2, maps_b.texel_world_size, mem);
+		defer sb.free();
+
+		uint half = RES / 2;
+		float max_err = 0.0f;
+		for (uint y = 0; y < RES; y++)
+		{
+			uint sy = (y + half) % RES;
+			for (uint x = 0; x < RES; x++)
+			{
+				uint sx = (x + half) % RES;
+				float err = math::abs(sb.buffers[0][(sz)y * (sz)RES + (sz)x] - sa.buffers[0][(sz)sy * (sz)RES + (sz)sx]);
+				if (err > max_err) max_err = err;
+			}
+		}
+		test::le(max_err, 1e-5f);
+	}
+
+	// Part C: UV seam guard blocks cross-island bleed for both horizontal and diagonal `dir_blur`.
+	{
+		const uint RES = 64;
+		BakedMaps maps = kiln_tex_spatial_test_helpers::make_two_island_pos_jump_maps(RES, RES);
+		defer maps.free();
+
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material db_seam {\n"
+			"    m = step(z, 1.0)\n"
+			"    b0 = m | dir_blur(angle=0, radius=24)\n"
+			"    b45 = m | dir_blur(angle=45, radius=24)\n"
+			"    pbr(color=rgb(b0, b45, m))\n"
+			"}\n");
+		defer prog.free();
+
+		SpatialBuffers sb = tex::eval_spatial_passes(&maps, &prog, 2, maps.texel_world_size, mem);
+		defer sb.free();
+
+		for (uint y = 0; y < RES; y++)
+		{
+			for (uint x = 0; x < RES; x++)
+			{
+				sz idx = (sz)y * (sz)RES + (sz)x;
+				double expected = x < RES / 2 ? 1.0 : 0.0;
+				test::eq_approx(sb.buffers[0][idx], expected, delta: 1e-6);
+				test::eq_approx(sb.buffers[1][idx], expected, delta: 1e-6);
+			}
+		}
+	}
+}
+
+fn void test_edge_detect_step_peak_uv_seam_immunity_and_toroidal_wrap()
+{
+	// Part A: Uniform region == 0; sharp step boundary produces crisp bright edge peak > 0.7;
+	// standalone pointwise fallback responds at the step boundary too.
+	{
+		const uint RES = 128;
+		BakedMaps maps = kiln_tex_spatial_test_helpers::make_planar_maps(RES, RES);
+		defer maps.free();
+
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material ed {\n"
+			"    raw = step(0.5, u)\n"
+			"    e1 = edge_detect(raw, width=2, threshold=0.15)\n"
+			"    e2 = raw | edge_detect(radius=2, thresh=0.15, strength=1.0)\n"
+			"    pbr(color=rgb(e1, e2, raw))\n"
+			"}\n");
+		defer prog.free();
+
+		test::eq(prog.spatial_passes.len(), (sz)2);
+		test::eq(prog.spatial_passes[0].op, SpatialOpKind.EDGE_DETECT);
+		test::eq_approx(prog.spatial_passes[0].threshold, 0.15, delta: 1e-5);
+
+		SpatialBuffers sb = tex::eval_spatial_passes(&maps, &prog, 2, maps.texel_world_size, mem);
+		defer sb.free();
+
+		float[] e1 = sb.buffers[0];
+		float[] e2 = sb.buffers[1];
+		sz row = (sz)(RES / 2) * (sz)RES;
+
+		// Uniform interiors away from the step are exact 0.0.
+		for (uint x = 8; x < 56; x++)
+		{
+			test::eq_approx(e1[row + (sz)x], 0.0, delta: 1e-6);
+			test::eq_approx(e2[row + (sz)x], 0.0, delta: 1e-6);
+		}
+		for (uint x = 72; x < 120; x++)
+		{
+			test::eq_approx(e1[row + (sz)x], 0.0, delta: 1e-6);
+			test::eq_approx(e2[row + (sz)x], 0.0, delta: 1e-6);
+		}
+
+		// Step edge at x = 63 / 64 has crisp peak > 0.7 (actually 1.0).
+		test::gt(e1[row + 63], 0.7f);
+		test::gt(e1[row + 64], 0.7f);
+		test::eq_approx(e1[row + 64], e2[row + 64], delta: 1e-6);
+
+		// Standalone pointwise fallback (empty spatial_bufs) on a 3D step boundary.
+		TexProgram fb_prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material ed_fb {\n"
+			"    e = edge_detect(step(0.5, x), width=2, threshold=0.15)\n"
+			"    pbr(color=rgb(e, e, e))\n"
+			"}\n");
+		defer fb_prog.free();
+		EvalCtx c_flat = { .pos = { 0.2f, 0.5f, 0.0f }, .normal = { 0, 0, 1 }, .ao = 1.0f };
+		EvalCtx c_edge = { .pos = { 0.5f, 0.5f, 0.0f }, .normal = { 0, 0, 1 }, .ao = 1.0f };
+		test::eq_approx(fb_prog.eval(&c_flat).albedo.x, 0.0, delta: 1e-5);
+		test::gt(fb_prog.eval(&c_edge).albedo.x, 0.7f);
+	}
+
+	// Part B: UV island seam (position jump & 90-degree normal crease) must NOT trigger false edges.
+	{
+		const uint RES = 64;
+		BakedMaps maps_jump = kiln_tex_spatial_test_helpers::make_two_island_pos_jump_maps(RES, RES);
+		defer maps_jump.free();
+		BakedMaps maps_fold = kiln_tex_spatial_test_helpers::make_normal_crease_maps(RES, RES);
+		defer maps_fold.free();
+
+		TexProgram prog_jump = kiln_tex_spatial_test_helpers::compile_material(
+			"material ed_seam_j {\n"
+			"    m = step(z, 1.0)\n"
+			"    e = edge_detect(m, width=8, threshold=0.15)\n"
+			"    pbr(color=rgb(e, e, e))\n"
+			"}\n");
+		defer prog_jump.free();
+
+		TexProgram prog_fold = kiln_tex_spatial_test_helpers::compile_material(
+			"material ed_seam_f {\n"
+			"    m = step(nx, 0.5)\n"
+			"    e = edge_detect(m, width=8, threshold=0.15)\n"
+			"    pbr(color=rgb(e, e, e))\n"
+			"}\n");
+		defer prog_fold.free();
+
+		SpatialBuffers sb_j = tex::eval_spatial_passes(&maps_jump, &prog_jump, 2, maps_jump.texel_world_size, mem);
+		defer sb_j.free();
+		SpatialBuffers sb_f = tex::eval_spatial_passes(&maps_fold, &prog_fold, 2, maps_fold.texel_world_size, mem);
+		defer sb_f.free();
+
+		foreach (v : sb_j.buffers[0]) test::eq_approx(v, 0.0, delta: 1e-6);
+		foreach (v : sb_f.buffers[0]) test::eq_approx(v, 0.0, delta: 1e-6);
+	}
+
+	// Part C: Exact toroidal wrap in `tile_mode`.
+	{
+		const uint RES = 64;
+		BakedMaps maps_a = kiln_tex_spatial_test_helpers::make_tile_maps(RES, 0.0f, 0.0f);
+		defer maps_a.free();
+		BakedMaps maps_b = kiln_tex_spatial_test_helpers::make_tile_maps(RES, 0.5f, 0.5f);
+		defer maps_b.free();
+
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material ed_tile {\n"
+			"    tg = tile_grid(scale=4, gap=0.12, bevel=0.0, seed=3)\n"
+			"    e = edge_detect(tg.mask, width=2, threshold=0.15)\n"
+			"    pbr(color=rgb(e, e, e), tileable=true)\n"
+			"}\n");
+		defer prog.free();
+
+		SpatialBuffers sa = tex::eval_spatial_passes(&maps_a, &prog, 2, maps_a.texel_world_size, mem);
+		defer sa.free();
+		SpatialBuffers sb = tex::eval_spatial_passes(&maps_b, &prog, 2, maps_b.texel_world_size, mem);
+		defer sb.free();
+
+		uint half = RES / 2;
+		float max_err = 0.0f;
+		for (uint y = 0; y < RES; y++)
+		{
+			uint sy = (y + half) % RES;
+			for (uint x = 0; x < RES; x++)
+			{
+				uint sx = (x + half) % RES;
+				float err = math::abs(sb.buffers[0][(sz)y * (sz)RES + (sz)x] - sa.buffers[0][(sz)sy * (sz)RES + (sz)sx]);
+				if (err > max_err) max_err = err;
+			}
+		}
+		test::le(max_err, 1e-6f);
+	}
+}
+
+fn void test_dilate_and_erode_expansion_shrink_seam_guard_and_toroidal_wrap()
+{
+	// Part A: Single bright pixel expands to (2*r+1)x(2*r+1) under `dilate(radius=2)` at RES=512
+	// and vanishes cleanly under `erode(radius=2)`; a 7x7 bright block shrinks to 3x3 under `erode(radius=2)`.
+	{
+		const uint RES = 512;
+		BakedMaps maps = kiln_tex_spatial_test_helpers::make_planar_maps(RES, RES);
+		defer maps.free();
+
+		// Pixel (256, 256) center is (256.5 / 512, 256.5 / 512) = (0.5009765625, 0.5009765625).
+		// Half-pixel tolerance is 0.25 / 512 = 0.00048828125.
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material morph {\n"
+			"    dot = (abs(u - 0.5009765625) < 0.00048828125 && abs(v - 0.5009765625) < 0.00048828125) ? 1.0 : 0.0\n"
+			"    d = dilate(dot, radius=2)\n"
+			"    e_dot = dot | erode(radius=2)\n"
+			"    e_dil = d | erode(2)\n"
+			"    pbr(color=rgb(d, e_dot, e_dil))\n"
+			"}\n");
+		defer prog.free();
+
+		test::eq(prog.spatial_passes.len(), (sz)3);
+		test::eq(prog.spatial_passes[0].op, SpatialOpKind.DILATE);
+		test::eq(prog.spatial_passes[1].op, SpatialOpKind.ERODE);
+		test::eq(prog.spatial_passes[2].op, SpatialOpKind.ERODE);
+
+		SpatialBuffers sb = tex::eval_spatial_passes(&maps, &prog, 4, maps.texel_world_size, mem);
+		defer sb.free();
+
+		float[] d_buf = sb.buffers[0];
+		float[] e_dot = sb.buffers[1];
+		float[] e_dil = sb.buffers[2];
+
+		// `dilate(dot, radius=2)` expands 1px at (256, 256) to exact 5x5 square [254..258] x [254..258].
+		sz d_lit = 0;
+		for (uint y = 250; y <= 262; y++)
+		{
+			for (uint x = 250; x <= 262; x++)
+			{
+				sz idx = (sz)y * (sz)RES + (sz)x;
+				bool in_5x5 = x >= 254 && x <= 258 && y >= 254 && y <= 258;
+				test::eq_approx(d_buf[idx], in_5x5 ? 1.0 : 0.0, delta: 1e-6);
+				if (d_buf[idx] > 0.5f) d_lit++;
+			}
+		}
+		test::eq(d_lit, (sz)25);
+
+		// `erode(dot, radius=2)` erases the 1px dot completely.
+		test::eq_approx(e_dot[(sz)256 * (sz)RES + 256], 0.0, delta: 1e-6);
+
+		// Morphological closing (`erode(dilate(dot, 2), 2)`) recovers the exact single pixel at (256, 256)!
+		for (uint y = 252; y <= 260; y++)
+		{
+			for (uint x = 252; x <= 260; x++)
+			{
+				sz idx = (sz)y * (sz)RES + (sz)x;
+				bool is_center = x == 256 && y == 256;
+				test::eq_approx(e_dil[idx], is_center ? 1.0 : 0.0, delta: 1e-6);
+			}
+		}
+	}
+
+	// Part B: UV seam guard blocks cross-island bleed for both `dilate` and `erode`.
+	{
+		const uint RES = 64;
+		BakedMaps maps = kiln_tex_spatial_test_helpers::make_two_island_pos_jump_maps(RES, RES);
+		defer maps.free();
+
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material morph_seam {\n"
+			"    m = step(z, 1.0)\n"
+			"    d = m | dilate(radius=24)\n"
+			"    e = m | erode(radius=24)\n"
+			"    pbr(color=rgb(d, e, m))\n"
+			"}\n");
+		defer prog.free();
+
+		SpatialBuffers sb = tex::eval_spatial_passes(&maps, &prog, 2, maps.texel_world_size, mem);
+		defer sb.free();
+
+		for (uint y = 0; y < RES; y++)
+		{
+			for (uint x = 0; x < RES; x++)
+			{
+				sz idx = (sz)y * (sz)RES + (sz)x;
+				double expected = x < RES / 2 ? 1.0 : 0.0;
+				test::eq_approx(sb.buffers[0][idx], expected, delta: 1e-6);
+				test::eq_approx(sb.buffers[1][idx], expected, delta: 1e-6);
+			}
+		}
+	}
+
+	// Part C: Exact toroidal wrap across border in `tile_mode`.
+	{
+		const uint RES = 64;
+		BakedMaps maps_a = kiln_tex_spatial_test_helpers::make_tile_maps(RES, 0.0f, 0.0f);
+		defer maps_a.free();
+		BakedMaps maps_b = kiln_tex_spatial_test_helpers::make_tile_maps(RES, 0.5f, 0.5f);
+		defer maps_b.free();
+
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material morph_tile {\n"
+			"    tg = tile_grid(scale=4, gap=0.18, bevel=0.0, seed=5)\n"
+			"    d = dilate(tg.mask, radius=16)\n"
+			"    e = erode(tg.mask, radius=16)\n"
+			"    pbr(color=rgb(d, e, tg.mask), tileable=true)\n"
+			"}\n");
+		defer prog.free();
+
+		SpatialBuffers sa = tex::eval_spatial_passes(&maps_a, &prog, 2, maps_a.texel_world_size, mem);
+		defer sa.free();
+		SpatialBuffers sb = tex::eval_spatial_passes(&maps_b, &prog, 2, maps_b.texel_world_size, mem);
+		defer sb.free();
+
+		uint half = RES / 2;
+		for (sz k = 0; k < 2; k++)
+		{
+			float max_err = 0.0f;
+			for (uint y = 0; y < RES; y++)
+			{
+				uint sy = (y + half) % RES;
+				for (uint x = 0; x < RES; x++)
+				{
+					uint sx = (x + half) % RES;
+					float err = math::abs(sb.buffers[k][(sz)y * (sz)RES + (sz)x] - sa.buffers[k][(sz)sy * (sz)RES + (sz)sx]);
+					if (err > max_err) max_err = err;
+				}
+			}
+			test::le(max_err, 1e-6f);
+		}
+	}
+}
+
+fn void test_buffer_cache_direct_and_bilinear_warp_slope_blur_in_tile_mode()
+{
+	// Part A: `buffer()` compiles to a single `SpatialOpKind.CACHE` pass, matches direct expression
+	// identically at `pos_sp == 0`, and emits only 1 `CACHE` pass even when used inside `warp()` and `slope_blur()`.
+	{
+		TexProgram prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material buf_warp {\n"
+			"    tg = tile_grid(scale=4, gap=0.12, bevel=0.06, seed=7)\n"
+			"    b = buffer(tg.height)\n"
+			"    w = warp(b, fbm(4, 2), intensity=0.05)\n"
+			"    s = b | slope_blur(fbm(6, 2), intensity=0.04, samples=4, mode=\"min\")\n"
+			"    pbr(color=rgb(b, w, s), rough=clamp(0.3 + 0.5 * w, 0.05, 0.95), height=s, tileable=true)\n"
+			"}\n");
+		defer prog.free();
+
+		test::eq(prog.spatial_passes.len(), (sz)1);
+		test::eq(prog.spatial_passes[0].op, SpatialOpKind.CACHE);
+
+		const uint RES = 64;
+		BakedMaps maps = kiln_tex_spatial_test_helpers::make_tile_maps(RES, 0.0f, 0.0f);
+		defer maps.free();
+
+		SpatialBuffers sbufs = tex::eval_spatial_passes(&maps, &prog, 2, maps.texel_world_size, mem);
+		defer sbufs.free();
+		test::eq(sbufs.buffers.len, (sz)1);
+
+		// At `pos_sp == 0`, `buffer()` matches the direct `eval_spatial_input` value identically.
+		for (uint y = 0; y < RES; y += 8)
+		{
+			for (uint x = 0; x < RES; x += 8)
+			{
+				sz idx = (sz)y * (sz)RES + (sz)x;
+				EvalCtx c = {
+					.pos = maps.position[idx],
+					.bbox = maps.bbox_norm[idx],
+					.normal = maps.normal[idx],
+					.bent_normal = maps.bent_normal[idx],
+					.ao = 1.0f,
+					.thickness = 1.0f,
+					.u = ((float)x + 0.5f) / (float)RES,
+					.v = ((float)y + 0.5f) / (float)RES,
+					.texel_idx = idx,
+					.tile_mode = true,
+				};
+				float direct = prog.eval_spatial_input(0, &c);
+				test::eq_approx(sbufs.buffers[0][idx], direct, delta: 1e-6);
+			}
+		}
+
+		// Verify `READ_BUF` inside `warp` genuinely reads the cached buffer bilinearly (not fallback!)
+		// by supplying a synthetic horizontal ramp `[0..1)` as `spatial_bufs[0]`.
+		float[64] ramp;
+		for (uint y = 0; y < 8; y++)
+		{
+			for (uint x = 0; x < 8; x++)
+			{
+				ramp[(sz)y * 8 + (sz)x] = 0.25f + 0.5f * ((float)x / 7.0f);
+			}
+		}
+		float[][1] custom_bufs = { ramp[..] };
+		TexProgram dir_buf_prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material buf_probe {\n"
+			"    b = 0.0 | buffer()\n"
+			"    w = dir_warp(b, 1.0, dir=\"x\", intensity=0.125)\n"
+			"    pbr(color=rgb(b, w, 0.0), tileable=true)\n"
+			"}\n");
+		defer dir_buf_prog.free();
+		test::eq(dir_buf_prog.spatial_passes.len(), (sz)1);
+		test::eq(dir_buf_prog.spatial_passes[0].op, SpatialOpKind.CACHE);
+
+		// At pixel x=2 (u = 2.5/8 = 0.3125), dir_warp shifts by +0.125 = +1.0 texel -> exact pixel x=3!
+		EvalCtx probe_ctx = {
+			.pos = { 2.5f / 8.0f, 0.0f, 3.5f / 8.0f },
+			.normal = { 0, 1, 0 },
+			.ao = 1.0f,
+			.u = 2.5f / 8.0f,
+			.v = 3.5f / 8.0f,
+			.spatial_bufs = custom_bufs[..],
+			.texel_idx = (sz)3 * 8 + 2,
+			.buf_width = 8,
+			.buf_height = 8,
+			.tile_mode = true,
+		};
+		PbrSample ps = dir_buf_prog.eval(&probe_ctx);
+		test::eq_approx(ps.albedo.x, ramp[3 * 8 + 2], delta: 1e-5);
+		test::eq_approx(ps.albedo.y, ramp[3 * 8 + 3], delta: 1e-5);
+
+		// Shift by +0.0625 = +0.5 texel -> exact midpoint bilinear interpolation between x=2 and x=3!
+		TexProgram half_probe_prog = kiln_tex_spatial_test_helpers::compile_material(
+			"material buf_half {\n"
+			"    b = buffer(0.0)\n"
+			"    w = dir_warp(b, 1.0, dir=\"x\", intensity=0.0625)\n"
+			"    pbr(color=rgb(b, w, 0.0), tileable=true)\n"
+			"}\n");
+		defer half_probe_prog.free();
+		PbrSample hs = half_probe_prog.eval(&probe_ctx);
+		test::eq_approx(hs.albedo.y, 0.5 * ((double)ramp[3 * 8 + 2] + (double)ramp[3 * 8 + 3]), delta: 1e-5);
+
+		// Full tileable synthesis with `buffer()` + `warp` + `slope_blur`:
+		// bit-identical across 1 vs 4 threads and exact half-tile toroidal shift invariance!
+		BakedPbrTextures t1 = tex::synthesize_tileable_pbr(&prog, RES, { .threads = 1 }, mem);
+		defer t1.free();
+		BakedPbrTextures t4 = tex::synthesize_tileable_pbr(&prog, RES, { .threads = 4 }, mem);
+		defer t4.free();
+		for (sz i = 0; i < t1.albedo_rgba.len; i++) test::eq(t1.albedo_rgba[i], t4.albedo_rgba[i]);
+		for (sz i = 0; i < t1.orm_rgb.len; i++) test::eq(t1.orm_rgb[i], t4.orm_rgb[i]);
+		for (sz i = 0; i < t1.normal_rgb.len; i++) test::eq(t1.normal_rgb[i], t4.normal_rgb[i]);
+
+		BakedMaps shifted = kiln_tex_spatial_test_helpers::make_tile_maps(RES, 0.5f, 0.5f);
+		defer shifted.free();
+		BakedPbrTextures ts = tex::synthesize_pbr(&shifted, &prog, { .threads = 2 }, mem);
+		defer ts.free();
+
+		uint half = RES / 2;
+		int max_alb_diff = 0;
+		int max_nrm_diff = 0;
+		for (uint y = 0; y < RES; y++)
+		{
+			uint sy = (y + half) % RES;
+			for (uint x = 0; x < RES; x++)
+			{
+				uint sx = (x + half) % RES;
+				sz i_s = (sz)y * (sz)RES + (sz)x;
+				sz i_o = (sz)sy * (sz)RES + (sz)sx;
+				for (sz c = 0; c < 3; c++)
+				{
+					int da = math::abs((int)ts.albedo_rgba[i_s * 4 + c] - (int)t1.albedo_rgba[i_o * 4 + c]);
+					int dn = math::abs((int)ts.normal_rgb[i_s * 3 + c] - (int)t1.normal_rgb[i_o * 3 + c]);
+					if (da > max_alb_diff) max_alb_diff = da;
+					if (dn > max_nrm_diff) max_nrm_diff = dn;
+				}
+			}
+		}
+		test::le(max_alb_diff, 2);
+		test::le(max_nrm_diff, 2);
+
+		// 3D mesh mode (`tile_mode == false`) still works via `fallback_expr` without leaks.
+		TrackingAllocator tracker;
+		tracker.init(mem);
+		defer tracker.free();
+		{
+			BakedMaps mesh_maps = kiln_tex_spatial_test_helpers::make_planar_maps(32, 32, &tracker);
+			defer mesh_maps.free();
+			BakedPbrTextures mesh_pbr = tex::synthesize_pbr(&mesh_maps, &prog, { .threads = 2 }, &tracker);
+			defer mesh_pbr.free();
+			test::eq(mesh_pbr.width, 32u);
+		}
+		test::eq(tracker.has_leaks(), false);
+		test::eq(tracker.allocated(), (sz)0);
+	}
 }

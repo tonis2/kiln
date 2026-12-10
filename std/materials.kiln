@@ -106,17 +106,18 @@ def smart_grime(base, amount=0.46, reach=0.22, color="#1a1712", seed=0) {
       )
 }
 
-# Dressed limestone masonry with chipped ashlar blocks, spatial curvature/AO anchors, mortar, wear, and optional moss.
+# Dressed limestone masonry with uneven ashlar blocks, per-stone micro-grain, spatial curvature/AO anchors, mortar, wear, and optional moss.
 def smart_stone_wall(scale=4.0, ratio=2.0, moss=0.35, seed=0) {
-  blocks = tile_grid(scale=scale, ratio=ratio, stagger=0.5, gap=0.055, bevel=0.08, vary=0.30, seed=seed)
+  blocks = uneven_bricks(scale=scale, ratio=ratio, min_len=0.45, max_len=1.55, gap=0.055, bevel=0.08, vary=0.30, seed=seed)
   chip_field = fbm(scale * 4.5, 4, seed=seed + 11)
-  stone_grain = ridged(scale * 6.5, 3, seed=seed + 29)
-  chipped_h = clamp((blocks.height | slope_blur(chip_field, intensity=0.045, samples=4, mode="min")) + stone_grain * 0.08 + blocks.tilt * 0.04, 0, 1)
+  stone_grain = fbm(4.0, 3, seed=seed + 29)
+    | cell_uv(blocks, rot=0.0, jitter_rot=35.0, jitter_offset=1.0, jitter_scale=0.18, scale=1.0)
+  chipped_h = clamp((blocks.height | slope_blur(chip_field, intensity=0.006, samples=4, mode="min")) + stone_grain * 0.045 + blocks.tilt * 0.04, 0, 1)
     | levels(in_low=0.06, in_high=0.94)
   micro_curv = height_curv(chipped_h, radius=3, strength=1.2)
   micro_ao = height_ao(chipped_h, radius=4, strength=1.2)
   pbr(
-    color=clamp(chipped_h * 0.72 + chip_field * 0.28, 0, 1)
+    color=clamp(chipped_h * 0.62 + chip_field * 0.18 + stone_grain * 0.20, 0, 1)
       | gradient([
           (0.00, "#2f2c26"),
           (0.32, "#6b655a"),
@@ -131,7 +132,9 @@ def smart_stone_wall(scale=4.0, ratio=2.0, moss=0.35, seed=0) {
     rough=chipped_h | invert() | hist_range(pos=0.78, range=0.22),
     metal=0.0,
     ao=micro_ao,
-    height=chipped_h
+    height=chipped_h,
+    detail=(stone_grain - 0.5) * 0.016,
+    normal_strength=0.60
   )
     | layer(
         color="#4a463d",
@@ -145,8 +148,8 @@ def smart_stone_wall(scale=4.0, ratio=2.0, moss=0.35, seed=0) {
     | layer(
         color="#d6cfc1",
         rough=0.66,
-        mask=mask_edge_wear(curv=clamp(curvature + micro_curv * 1.25, 0, 1), wear=edge_wear, grunge=stone_grain, level=0.46, contrast=0.70, grunge_amount=0.52),
-        opacity=0.36,
+        mask=mask_edge_wear(curv=clamp(curvature + micro_curv * 0.72, 0, 1), wear=edge_wear, grunge=clamp(stone_grain * 0.55 + chip_field * 0.45, 0, 1), level=0.46, contrast=0.70, grunge_amount=0.50),
+        opacity=0.28,
         color_blend="screen"
       )
     | smart_moss(amount=moss, scale=scale * 2.5, contrast=0.76, seed=seed + 41)
@@ -209,5 +212,96 @@ def smart_aged_bronze(patina=0.52, wear=0.50, seed=0) {
         metal=1.0,
         bump=0.015,
         mask=mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(16.0, 3, seed=seed + 71), level=wear, contrast=0.78, grunge_amount=0.45)
+      )
+}
+
+# Seamless tileable oak planks with per-board cell_uv cathedral grain, fibers, horizon height AO, fine wear scratches, and crevice darkening.
+def smart_oak_planks(base_color="#8a623c", scale=4.0, ratio=4.0, gap=0.024, wear=0.35, seed=0) {
+  w_amt = clamp(wear, 0.0, 1.0)
+  p = planks(scale=scale, ratio=ratio, stagger=0.38, gap=gap, bevel=0.055, vary=0.28, grain=0.0, seed=seed)
+  wg = wood_grain(ring_scale=10.0, pore_scale=84.0, warp=0.45, splits=0.10 + w_amt * 0.14, seed=seed + 11)
+    | cell_uv(p, rot=90.0, jitter_rot=2.5, jitter_offset=1.0, jitter_scale=0.14, scale=1.0)
+  fib = fibers(scale=36.0, length=0.72, width=0.06, waviness=0.18, angle=0.0, jitter=0.12, seed=seed + 23)
+    | cell_uv(p, rot=0.0, jitter_rot=2.0, jitter_offset=1.0, jitter_scale=0.10)
+  stain = grunge(scale=4.0, seed=seed + 37)
+  sc = scratches(scale=18.0, layers=3, length=0.48, width=0.036, waviness=0.16, angle=5.0, jitter=0.22, seed=seed + 53)
+  board_h = clamp(p.height * 0.78 + (wg.height * 0.18 + fib * 0.04) * p.mask, 0.0, 1.0)
+  wood_ao = height_ao(board_h, radius=6, strength=1.15)
+  plank_col = base_color
+    | hsl(
+        hue=(p.cell_id - 0.5) * 0.030 + (wg.tone - 0.5) * 0.014,
+        sat=(p.cell_id - 0.5) * 0.09 - w_amt * 0.06 + (0.5 - wg.tone) * 0.08,
+        light=(wg.tone - 0.5) * 0.24
+          + (fib - 0.5) * 0.07
+          - stain * w_amt * 0.08
+          + (p.edge_dist - 0.5) * 0.04
+          + (p.cell_id - 0.5) * 0.12
+      )
+  pbr(
+    color=plank_col,
+    rough=clamp(
+      0.48 + w_amt * 0.18 + wg.pores * 0.20 + wg.splits * 0.14 + stain * w_amt * 0.12 + sc * w_amt * 0.14 - fib * 0.04,
+      0.40, 0.94
+    ),
+    metal=0.0,
+    ao=wood_ao,
+    height=board_h,
+    detail=fib * 0.024 - wg.pores * 0.036 - wg.splits * 0.062 - sc * (0.008 + w_amt * 0.018),
+    normal_strength=0.15,
+    tileable=true
+  )
+    | layer(
+        color=base_color | hsl(sat=-0.05, light=-0.26),
+        rough=0.94,
+        metal=0.0,
+        mask=clamp(wg.pores * 0.28 + wg.splits * 0.55, 0.0, 0.65),
+        color_blend="multiply",
+        opacity=0.45
+      )
+    | layer(
+        color=base_color | hsl(sat=-0.12, light=-0.30),
+        rough=0.96,
+        metal=0.0,
+        mask=clamp((1.0 - p.mask) * 0.86 + clamp(0.86 - wood_ao, 0.0, 1.0) * 0.56, 0.0, 1.0)
+      )
+}
+
+# Seamless tileable woven fabric with arched warp/weft yarns, strand-aligned spun fibers, surface fuzz, and horizon height AO.
+def smart_woven_cloth(base_color="#4b5a68", scale=18.0, stitch=1, wear=0.25, seed=0) {
+  w_amt = clamp(wear, 0.0, 1.0)
+  w = weave_grid(scale=scale, width=0.88, stitch=stitch, bevel=0.34, vary=0.18, seed=seed)
+  yarn_fib = fibers(scale=12.0, length=0.78, width=0.09, waviness=0.22, angle=0.0, jitter=0.14, seed=seed + 13)
+    | cell_uv(w, rot=0.0, jitter_rot=5.0, jitter_offset=1.0, jitter_scale=0.12, scale=1.0)
+  fuzz = fibers(scale=scale * 2.2, length=0.62, width=0.08, waviness=0.35, angle=0.0, jitter=1.0, seed=seed + 29)
+  fade = fbm(4.0, 3, seed=seed + 41)
+  cloth_h = clamp(w.height * 0.84 + (yarn_fib * 0.12 + fuzz * 0.04) * w.mask, 0.0, 1.0)
+  weave_ao = height_ao(cloth_h, radius=4, strength=1.25)
+  cloth_col = base_color
+    | hsl(
+        hue=(w.cell_id - 0.5) * 0.022,
+        sat=(w.cell_id - 0.5) * 0.08 - w_amt * (0.06 + fade * 0.10),
+        light=(w.cell_id - 0.5) * 0.09
+          + (yarn_fib - 0.5) * 0.07
+          + (w.height - 0.55) * 0.10
+          + w_amt * (fade - 0.45) * 0.10
+      )
+  pbr(
+    color=cloth_col,
+    rough=clamp(
+      0.80 + fuzz * 0.11 + (1.0 - yarn_fib) * 0.06 + w_amt * 0.05 * fade,
+      0.74, 0.98
+    ),
+    metal=0.0,
+    ao=weave_ao,
+    height=cloth_h,
+    detail=(yarn_fib - 0.5) * 0.028 + fuzz * (0.012 + w_amt * 0.020),
+    normal_strength=0.22,
+    tileable=true
+  )
+    | layer(
+        color=base_color | hsl(sat=-0.10, light=-0.24),
+        rough=0.97,
+        metal=0.0,
+        mask=clamp((1.0 - w.mask) * 0.78 + clamp(0.84 - weave_ao, 0.0, 1.0) * 0.50, 0.0, 1.0)
       )
 }

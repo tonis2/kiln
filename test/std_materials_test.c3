@@ -105,10 +105,144 @@ fn SynthSpread measure_pbr_spread(BakedMaps* maps, BakedPbrTextures* texs)
 	return s;
 }
 
+<* Full-tile channel bounds and spread for synthesized tileable PBR textures. *>
+struct TileablePbrStats
+{
+	int albedo_range;
+	int rough_min;
+	int rough_max;
+	int rough_range;
+	int metal_max;
+	sz non_flat_normals;
+}
+
+<*
+ Measure albedo, roughness, metalness, and normal map variation across every texel of a tileable texture.
+
+ @param [&in] texs : "Synthesized tileable PBR textures"
+ @return "Aggregate channel bounds and non-flat normal texel count"
+*>
+fn TileablePbrStats measure_tileable_pbr_stats(BakedPbrTextures* texs)
+{
+	TileablePbrStats s = { .rough_min = 255 };
+	int a_min = 255;
+	int a_max = 0;
+	sz count = (sz)texs.width * (sz)texs.height;
+	for (sz i = 0; i < count; i++)
+	{
+		int luma = ((int)texs.albedo_rgba[i * 4 + 0] * 54
+			+ (int)texs.albedo_rgba[i * 4 + 1] * 183
+			+ (int)texs.albedo_rgba[i * 4 + 2] * 19) >> 8;
+		if (luma < a_min) a_min = luma;
+		if (luma > a_max) a_max = luma;
+
+		int rough = (int)texs.orm_rgb[i * 3 + 1];
+		if (rough < s.rough_min) s.rough_min = rough;
+		if (rough > s.rough_max) s.rough_max = rough;
+
+		int metal = (int)texs.orm_rgb[i * 3 + 2];
+		if (metal > s.metal_max) s.metal_max = metal;
+
+		int nx = (int)texs.normal_rgb[i * 3 + 0];
+		int ny = (int)texs.normal_rgb[i * 3 + 1];
+		if (math::abs(nx - 128) > 2 || math::abs(ny - 128) > 2)
+		{
+			s.non_flat_normals++;
+		}
+	}
+	if (count > 0)
+	{
+		s.albedo_range = a_max - a_min;
+		s.rough_range = s.rough_max - s.rough_min;
+	}
+	return s;
+}
+
+<*
+ Measure maximum 8-bit channel error across all texels under a half-tile toroidal shift `(u + 0.5, v + 0.5)`.
+
+ @param [&in] prog : "Compiled tileable texture program"
+ @param res : "Square texture resolution (must be even and positive)"
+ @param [&out] out_alb_diff : "Maximum RGB albedo channel error"
+ @param [&out] out_orm_diff : "Maximum ORM channel error"
+ @param [&out] out_nrm_diff : "Maximum normal map channel error"
+ @param [&inout] allocator : "Allocator for temporary synthesis buffers"
+ @require res >= 2 && (res & 1) == 0 : "Resolution must be even and >= 2"
+*>
+fn void measure_tileable_half_shift_diffs(
+	TexProgram* prog,
+	uint res,
+	int* out_alb_diff,
+	int* out_orm_diff,
+	int* out_nrm_diff,
+	Allocator allocator)
+{
+	BakedPbrTextures orig = tex::synthesize_tileable_pbr(prog, res, { .bump_strength = 2.0f, .threads = 2 }, allocator);
+	defer orig.free();
+
+	BakedMaps shifted_maps;
+	shifted_maps.init(res, res, allocator);
+	defer shifted_maps.free();
+	shifted_maps.tile_mode = true;
+	shifted_maps.bbox_size = { 1.0f, 1.0f, 1.0f };
+	float inv_res = 1.0f / (float)res;
+	shifted_maps.texel_world_size = inv_res;
+
+	for (uint y = 0; y < res; y++)
+	{
+		float v = kmath::fract_f(((float)y + 0.5f) * inv_res + 0.5f);
+		for (uint x = 0; x < res; x++)
+		{
+			float u = kmath::fract_f(((float)x + 0.5f) * inv_res + 0.5f);
+			sz idx = (sz)y * (sz)res + (sz)x;
+			shifted_maps.valid[idx] = true;
+			shifted_maps.position[idx] = { u, 0.0f, v };
+			shifted_maps.bbox_norm[idx] = { u, 0.5f, v };
+			shifted_maps.normal[idx] = { 0.0f, 1.0f, 0.0f };
+			shifted_maps.bent_normal[idx] = { 0.0f, 1.0f, 0.0f };
+			shifted_maps.tangent[idx] = { 1.0f, 0.0f, 0.0f, 1.0f };
+			shifted_maps.ao[idx] = 1.0f;
+			shifted_maps.contact_ao[idx] = 1.0f;
+			shifted_maps.thickness[idx] = 1.0f;
+		}
+	}
+
+	BakedPbrTextures shifted = tex::synthesize_pbr(&shifted_maps, prog, { .bump_strength = 2.0f, .threads = 2 }, allocator);
+	defer shifted.free();
+
+	uint half = res / 2;
+	int max_alb = 0;
+	int max_orm = 0;
+	int max_nrm = 0;
+	for (uint y = 0; y < res; y++)
+	{
+		uint sy = (y + half) % res;
+		for (uint x = 0; x < res; x++)
+		{
+			uint sx = (x + half) % res;
+			sz i_shift = (sz)y * (sz)res + (sz)x;
+			sz i_orig = (sz)sy * (sz)res + (sz)sx;
+			for (sz c = 0; c < 3; c++)
+			{
+				int da = math::abs((int)shifted.albedo_rgba[i_shift * 4 + c] - (int)orig.albedo_rgba[i_orig * 4 + c]);
+				int do_v = math::abs((int)shifted.orm_rgb[i_shift * 3 + c] - (int)orig.orm_rgb[i_orig * 3 + c]);
+				int dn = math::abs((int)shifted.normal_rgb[i_shift * 3 + c] - (int)orig.normal_rgb[i_orig * 3 + c]);
+				if (da > max_alb) max_alb = da;
+				if (do_v > max_orm) max_orm = do_v;
+				if (dn > max_nrm) max_nrm = dn;
+			}
+		}
+	}
+	*out_alb_diff = max_alb;
+	*out_orm_diff = max_orm;
+	*out_nrm_diff = max_nrm;
+}
+
 <* Verification test suite for `std/masks.kiln` and `std/materials.kiln`. *>
 module kiln_std_materials_test @test;
 
 import std::core::mem::allocators;
+import std::io::file;
 import std::math;
 import kiln::kmath;
 import kiln::lang;
@@ -612,4 +746,227 @@ fn void test_metallic_presets_pbr_physics_and_normal_strength()
 	PbrSample cu_s = tex::eval_preset(&clean_ctx, &custom_cu);
 	test::gt(cu_s.albedo.x, cu_s.albedo.z + 0.35f);
 	test::ge(cu_s.metallic, 0.96f);
+}
+
+fn void test_smart_oak_planks_and_woven_cloth_tileable_pbr_and_zero_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"import \"std/materials.kiln\"\n"
+			"material oak_def = smart_oak_planks()\n"
+			"material oak_worn = smart_oak_planks(base_color=\"#5c3d24\", scale=6.0, ratio=3.0, gap=0.03, wear=0.65, seed=11)\n"
+			"material oak_mossy = smart_oak_planks(seed=5) | smart_moss(amount=0.35, seed=9)\n"
+			"material cloth_plain = smart_woven_cloth()\n"
+			"material cloth_basket = smart_woven_cloth(base_color=\"#8c3830\", scale=16.0, stitch=2, wear=0.45, seed=19)\n"
+			"material cloth_grimy = smart_woven_cloth(seed=7) | smart_grime(amount=0.30, seed=13)\n";
+
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		String[4] tile_mats = { "oak_def", "oak_worn", "cloth_plain", "cloth_basket" };
+		foreach (name : tile_mats)
+		{
+			TexProgram* prog = ev.tex_programs.get_ref(ev.scene.mat_map[name]!!)!!;
+			test::eq(prog.tileable, true);
+			test::eq(prog.spatial_passes.len(), (sz)1);
+			test::eq(prog.spatial_passes[0].op, SpatialOpKind.HEIGHT_AO);
+			test::gt(prog.warps.len(), (sz)0);
+
+			// Sample across the tile torus and verify valid finite dielectric PBR outputs.
+			for (int iy = 0; iy < 4; iy++)
+			{
+				for (int ix = 0; ix < 4; ix++)
+				{
+					EvalCtx ctx = {
+						.pos = { ((float)ix + 0.37f) * 0.25f, 0.0f, ((float)iy + 0.41f) * 0.25f },
+						.bbox = { 0.5f, 0.5f, 0.5f },
+						.normal = { 0.0f, 1.0f, 0.0f },
+						.bent_normal = { 0.0f, 1.0f, 0.0f },
+						.ao = 1.0f,
+						.contact_ao = 1.0f,
+						.tile_mode = true,
+					};
+					PbrSample s = prog.eval(&ctx);
+					assert(kiln_std_materials_test_helpers::pbr_in_range(s), "%s sample invalid", name);
+					test::eq_approx(s.metallic, 0.0, delta: 1e-5);
+				}
+			}
+
+			BakedPbrTextures tile = tex::synthesize_tileable_pbr(prog, 64, { .bump_strength = 2.0f, .threads = 2 }, &tracker);
+			defer tile.free();
+			test::eq(tile.tileable, true);
+
+			TileablePbrStats stats = kiln_std_materials_test_helpers::measure_tileable_pbr_stats(&tile);
+			test::eq(stats.metal_max, 0);
+			assert(stats.albedo_range >= 20, "%s albedo too flat (range=%d)", name, stats.albedo_range);
+			assert(stats.rough_range >= 12, "%s roughness too flat (range=%d)", name, stats.rough_range);
+			assert(stats.non_flat_normals >= 120, "%s normals too flat (non_flat=%d)", name, stats.non_flat_normals);
+
+			if (name == "oak_def" || name == "oak_worn")
+			{
+				// Oak planks sit in realistic satin-to-matte wood roughness (~0.40..0.96 -> 102..245).
+				test::ge(stats.rough_min, 95);
+				test::le(stats.rough_max, 250);
+			}
+			else
+			{
+				// Woven cloth stays strictly matte fabric roughness (~0.74..0.98 -> 188..252).
+				test::ge(stats.rough_min, 180);
+				test::le(stats.rough_max, 254);
+			}
+
+			int da, do_v, dn;
+			kiln_std_materials_test_helpers::measure_tileable_half_shift_diffs(prog, 64, &da, &do_v, &dn, &tracker);
+			assert(da <= 2, "%s half-shift albedo seam error=%d", name, da);
+			assert(do_v <= 2, "%s half-shift ORM seam error=%d", name, do_v);
+			assert(dn <= 2, "%s half-shift normal seam error=%d", name, dn);
+		}
+
+		// Custom base_color visibly shifts the cloth palette (slate blue vs warm crimson) on yarn centers.
+		TexProgram* p_plain = ev.tex_programs.get_ref(ev.scene.mat_map["cloth_plain"]!!)!!;
+		TexProgram* p_basket = ev.tex_programs.get_ref(ev.scene.mat_map["cloth_basket"]!!)!!;
+		EvalCtx plain_yarn = { .pos = { 4.5f / 18.0f, 0.0f, 4.5f / 18.0f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+		EvalCtx basket_yarn = { .pos = { 4.5f / 16.0f, 0.0f, 4.5f / 16.0f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+		PbrSample sp_plain = p_plain.eval(&plain_yarn);
+		PbrSample sp_basket = p_basket.eval(&basket_yarn);
+		test::gt(sp_plain.albedo.z, sp_plain.albedo.x);
+		test::gt(sp_basket.albedo.x, sp_basket.albedo.z + 0.12f);
+
+		// Pipeable smart modifiers compose cleanly on top of the new tileable smart materials.
+		TexProgram* p_oak_moss = ev.tex_programs.get_ref(ev.scene.mat_map["oak_mossy"]!!)!!;
+		TexProgram* p_cloth_grime = ev.tex_programs.get_ref(ev.scene.mat_map["cloth_grimy"]!!)!!;
+		EvalCtx mod_ctx = { .pos = { 0.31f, 0.0f, 0.43f }, .bbox = { 0.5f, 0.08f, 0.5f }, .normal = { 0, 1, 0 }, .bent_normal = { 0, 1, 0 }, .ao = 0.45f, .cavity = 0.55f, .tile_mode = true };
+		assert(kiln_std_materials_test_helpers::pbr_in_range(p_oak_moss.eval(&mod_ctx)), "oak_mossy invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(p_cloth_grime.eval(&mod_ctx)), "cloth_grimy invalid");
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_diving_helmet_materials_compile_and_tileable_oak_seamless()
+{
+	char[] raw = file::load(mem, "examples/diving_helmet.kiln")!!;
+	defer alloc::free(mem, raw);
+
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+	ev.set_base_dir("examples");
+
+	lang::EvalResult res = ev.eval((String)raw);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+	test::eq(res.warnings.len(), (sz)0);
+
+	String[5] mat_names = {
+		"hammered_copper",
+		"aged_brass",
+		"brass_plaque",
+		"weathered_oak",
+		"ocean_glass",
+	};
+
+	EvalCtx c_open = {
+		.pos = { 0.17f, 0.32f, 0.11f },
+		.bbox = { 0.5f, 0.5f, 0.5f },
+		.normal = { 0.0f, 0.6f, 0.8f },
+		.bent_normal = { 0.0f, 0.6f, 0.8f },
+		.ao = 1.0f,
+		.contact_ao = 1.0f,
+		.cavity = 0.0f,
+		.curvature = 0.0f,
+		.edge_wear = 0.0f,
+	};
+	EvalCtx c_crev = {
+		.pos = { 0.17f, 0.32f, 0.11f },
+		.bbox = { 0.5f, 0.2f, 0.5f },
+		.normal = { 0.0f, 0.6f, 0.8f },
+		.bent_normal = { 0.0f, 0.6f, 0.8f },
+		.ao = 0.15f,
+		.contact_ao = 0.10f,
+		.cavity = 0.90f,
+		.curvature = -0.4f,
+		.edge_wear = 0.0f,
+	};
+	EvalCtx c_edge = {
+		.pos = { 0.17f, 0.32f, 0.11f },
+		.bbox = { 0.5f, 0.7f, 0.5f },
+		.normal = { 0.0f, 0.6f, 0.8f },
+		.bent_normal = { 0.0f, 0.6f, 0.8f },
+		.ao = 1.0f,
+		.contact_ao = 1.0f,
+		.cavity = 0.0f,
+		.curvature = 0.95f,
+		.edge_wear = 0.95f,
+	};
+
+	foreach (name : mat_names)
+	{
+		mesh::MatId mid = ev.scene.mat_map[name]!!;
+		TexProgram* prog = ev.tex_programs.get_ref(mid)!!;
+		assert(kiln_std_materials_test_helpers::pbr_in_range(prog.eval(&c_open)), "%s open invalid", name);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(prog.eval(&c_crev)), "%s crev invalid", name);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(prog.eval(&c_edge)), "%s edge invalid", name);
+	}
+
+	// Verify metallic materials retain bright measured F0 & dielectric crevice tarnish/patina.
+	TexProgram* p_cu = ev.tex_programs.get_ref(ev.scene.mat_map["hammered_copper"]!!)!!;
+	PbrSample cu_open = p_cu.eval(&c_open);
+	PbrSample cu_crev = p_cu.eval(&c_crev);
+	test::ge(cu_open.albedo.x, 0.70f);
+	test::ge(cu_open.metallic, 0.85f);
+	test::lt(cu_crev.metallic, 0.35f);
+	test::gt(cu_crev.roughness, 0.75f);
+
+	TexProgram* p_br = ev.tex_programs.get_ref(ev.scene.mat_map["aged_brass"]!!)!!;
+	PbrSample br_open = p_br.eval(&c_open);
+	PbrSample br_crev = p_br.eval(&c_crev);
+	test::ge(br_open.albedo.x, 0.72f);
+	test::ge(br_open.metallic, 0.90f);
+	test::lt(br_crev.metallic, 0.35f);
+	test::gt(br_crev.roughness, 0.68f);
+
+	TexProgram* p_pl = ev.tex_programs.get_ref(ev.scene.mat_map["brass_plaque"]!!)!!;
+	PbrSample pl_open = p_pl.eval(&c_open);
+	test::ge(pl_open.albedo.x, 0.80f);
+	test::ge(pl_open.metallic, 0.95f);
+	test::le(pl_open.roughness, 0.45f);
+
+	TexProgram* p_gl = ev.tex_programs.get_ref(ev.scene.mat_map["ocean_glass"]!!)!!;
+	PbrSample gl_open = p_gl.eval(&c_open);
+	test::gt(gl_open.albedo.z, gl_open.albedo.x);
+	test::le(gl_open.roughness, 0.25f);
+
+	// Verify weathered_oak multi-board plinth uses cell_uv + horizon height_ao and tiles seamlessly.
+	TexProgram* p_oak = ev.tex_programs.get_ref(ev.scene.mat_map["weathered_oak"]!!)!!;
+	test::eq(p_oak.tileable, true);
+	test::eq_approx(p_oak.uv_scale.x, 1.8, delta: 1e-4);
+	test::eq_approx(p_oak.uv_scale.y, 1.8, delta: 1e-4);
+	test::eq(p_oak.spatial_passes.len(), (sz)1);
+	test::eq(p_oak.spatial_passes[0].op, SpatialOpKind.HEIGHT_AO);
+	test::ge(p_oak.warps.len(), (sz)2);
+
+	BakedPbrTextures oak_tile = tex::synthesize_tileable_pbr(p_oak, 64, { .bump_strength = 2.0f, .threads = 2 }, mem);
+	defer oak_tile.free();
+	TileablePbrStats oak_stats = kiln_std_materials_test_helpers::measure_tileable_pbr_stats(&oak_tile);
+	test::eq(oak_stats.metal_max, 0);
+	test::ge(oak_stats.albedo_range, 35);
+	test::ge(oak_stats.rough_range, 20);
+	test::ge(oak_stats.non_flat_normals, (sz)200);
+
+	int da, do_v, dn;
+	kiln_std_materials_test_helpers::measure_tileable_half_shift_diffs(p_oak, 64, &da, &do_v, &dn, mem);
+	test::le(da, 2);
+	test::le(do_v, 2);
+	test::le(dn, 2);
 }

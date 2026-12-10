@@ -11,6 +11,8 @@ fn bool sample_in_range(PatternSample s)
 	if (!math::is_finite(s.cell_id) || s.cell_id < 0.0f || s.cell_id > 1.0f) return false;
 	if (!math::is_finite(s.edge_dist) || s.edge_dist < 0.0f || s.edge_dist > 1.0f) return false;
 	if (!math::is_finite(s.tilt) || s.tilt < -1.0f || s.tilt > 1.0f) return false;
+	if (!math::is_finite(s.local_u) || s.local_u < 0.0f || s.local_u > 1.0f) return false;
+	if (!math::is_finite(s.local_v) || s.local_v < 0.0f || s.local_v > 1.0f) return false;
 	return true;
 }
 
@@ -20,7 +22,9 @@ fn bool samples_equal(PatternSample a, PatternSample b)
 		&& a.mask == b.mask
 		&& a.cell_id == b.cell_id
 		&& a.edge_dist == b.edge_dist
-		&& a.tilt == b.tilt;
+		&& a.tilt == b.tilt
+		&& a.local_u == b.local_u
+		&& a.local_v == b.local_v;
 }
 
 fn bool vec3_near(Vec3f a, Vec3f b, float eps)
@@ -44,7 +48,9 @@ fn bool sample_near(PatternSample a, PatternSample b, float eps)
 		&& math::abs(a.mask - b.mask) <= eps
 		&& math::abs(a.cell_id - b.cell_id) <= eps
 		&& math::abs(a.edge_dist - b.edge_dist) <= eps
-		&& math::abs(a.tilt - b.tilt) <= eps;
+		&& math::abs(a.tilt - b.tilt) <= eps
+		&& math::abs(a.local_u - b.local_u) <= eps
+		&& math::abs(a.local_v - b.local_v) <= eps;
 }
 
 fn float sample_max_diff(PatternSample a, PatternSample b)
@@ -54,6 +60,8 @@ fn float sample_max_diff(PatternSample a, PatternSample b)
 	d = math::max(d, math::abs(a.cell_id - b.cell_id));
 	d = math::max(d, math::abs(a.edge_dist - b.edge_dist));
 	d = math::max(d, math::abs(a.tilt - b.tilt));
+	d = math::max(d, math::abs(a.local_u - b.local_u));
+	d = math::max(d, math::abs(a.local_v - b.local_v));
 	return d;
 }
 
@@ -1015,4 +1023,562 @@ fn void test_tile_patterns_semantics_stagger_grain_and_warp()
 	assert(saw_warp, "cracks_tile domain warp must visibly displace cracks");
 	PatternSample c_flat = tex::cracks_tile({ 0.25f, 0.0f, 0.4f }, 4.0f, 0.2f, 0.0f, 0.25f, 2, 23u);
 	test::eq_approx(c_flat.height, 1.0, delta: 1e-5);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Per-cell local_u / local_v coordinates on existing patterns
+// ---------------------------------------------------------------------------
+
+fn void test_pattern_local_uv_monotonicity_and_dominant_axis()
+{
+	Vec3f nz = { 0.0f, 0.0f, 1.0f };
+	Vec3f ny = { 0.0f, 1.0f, 0.0f };
+
+	// tile_grid3: row 0, col 0 spans x in [0, 2), y in [0, 1); local_u rises linearly 0->1 and resets at x=2.
+	float prev_u = -1.0f;
+	for (int i = 1; i <= 19; i++)
+	{
+		float x = (float)i * 0.1f;
+		PatternSample s = tex::tile_grid3({ x, 0.5f, 0.0f }, nz, 1.0f, 2.0f, 0.0f, 0.04f, 0.04f, 0.2f, 5u);
+		assert(helpers::sample_in_range(s), "tile_grid3 local_uv out of range");
+		test::gt(s.local_u, prev_u);
+		test::eq_approx(s.local_u, (double)(x / 2.0f), delta: 1e-5);
+		test::eq_approx(s.local_v, 0.5, delta: 1e-5);
+		prev_u = s.local_u;
+	}
+	PatternSample next_brick = tex::tile_grid3({ 2.1f, 0.5f, 0.0f }, nz, 1.0f, 2.0f, 0.0f, 0.04f, 0.04f, 0.2f, 5u);
+	test::lt(next_brick.local_u, 0.1f);
+
+	// tile_grid_tile: local_u and local_v rise monotonically across a tile and reset on next tile.
+	prev_u = -1.0f;
+	for (int i = 1; i <= 9; i++)
+	{
+		float x = (float)i * 0.05f; // scale=4, ratio=2 -> 4 rows, 2 cols -> col 0 spans x in [0, 0.5)
+		PatternSample s = tex::tile_grid_tile({ x, 0.0f, 0.125f }, 4.0f, 2.0f, 0.0f, 0.04f, 0.04f, 0.2f, 5u);
+		assert(helpers::sample_in_range(s), "tile_grid_tile local_uv out of range");
+		test::gt(s.local_u, prev_u);
+		test::eq_approx(s.local_u, (double)(x * 2.0f), delta: 1e-5);
+		test::eq_approx(s.local_v, 0.5, delta: 1e-5);
+		prev_u = s.local_u;
+	}
+	PatternSample next_tile = tex::tile_grid_tile({ 0.52f, 0.0f, 0.125f }, 4.0f, 2.0f, 0.0f, 0.04f, 0.04f, 0.2f, 5u);
+	test::lt(next_tile.local_u, 0.1f);
+
+	// planks3 & planks_tile: local_u rises along plank length and local_v rises across plank width.
+	prev_u = -1.0f;
+	for (int i = 1; i <= 9; i++)
+	{
+		float x = (float)i * 0.5f; // ratio=5 -> plank 0 spans x in [0, 5)
+		PatternSample s = tex::planks3({ x, 0.0f, 0.3f }, ny, 1.0f, 5.0f, 0.0f, 0.04f, 0.04f, 0.2f, 0.3f, 9u);
+		assert(helpers::sample_in_range(s), "planks3 local_uv out of range");
+		test::gt(s.local_u, prev_u);
+		test::eq_approx(s.local_u, (double)(x / 5.0f), delta: 1e-5);
+		test::eq_approx(s.local_v, 0.3, delta: 1e-5);
+		prev_u = s.local_u;
+	}
+	PatternSample next_plank = tex::planks3({ 5.2f, 0.0f, 0.3f }, ny, 1.0f, 5.0f, 0.0f, 0.04f, 0.04f, 0.2f, 0.3f, 9u);
+	test::lt(next_plank.local_u, 0.1f);
+
+	float prev_v = -1.0f;
+	for (int i = 1; i <= 9; i++)
+	{
+		float z = (float)i * 0.02f; // rows=4 -> row 0 spans z in [0, 0.25)
+		PatternSample s = tex::planks_tile({ 0.25f, 0.0f, z }, 4.0f, 2.0f, 0.0f, 0.04f, 0.04f, 0.2f, 0.3f, 9u);
+		assert(helpers::sample_in_range(s), "planks_tile local_uv out of range");
+		test::gt(s.local_v, prev_v);
+		prev_v = s.local_v;
+	}
+
+	// Triplanar dominant-axis selection: local_u/local_v match the dominant axis, never blended.
+	Vec3f pos = { 0.37f, 0.61f, 0.23f };
+	PatternSample diag = tex::tile_grid3(pos, { 0.85f, 0.45f, 0.25f }, 3.0f, 2.0f, 0.5f, 0.06f, 0.06f, 0.3f, 11u);
+	PatternSample pure_x = tex::tile_grid3(pos, { 1.0f, 0.0f, 0.0f }, 3.0f, 2.0f, 0.5f, 0.06f, 0.06f, 0.3f, 11u);
+	test::eq(diag.cell_id, pure_x.cell_id);
+	test::eq_approx(diag.local_u, (double)pure_x.local_u, delta: 1e-6);
+	test::eq_approx(diag.local_v, (double)pure_x.local_v, delta: 1e-6);
+
+	// Voronoi lattice center has local_u == 0.5, local_v == 0.5 and increases across the cell.
+	PatternSample vc3 = tex::voronoi3({ 0.5f, 0.5f, 0.5f }, 1.0f, 0.0f, 0.1f, 0.1f, 7u);
+	PatternSample vl3 = tex::voronoi3({ 0.2f, 0.5f, 0.5f }, 1.0f, 0.0f, 0.1f, 0.1f, 7u);
+	PatternSample vr3 = tex::voronoi3({ 0.8f, 0.5f, 0.5f }, 1.0f, 0.0f, 0.1f, 0.1f, 7u);
+	test::eq_approx(vc3.local_u, 0.5, delta: 1e-5);
+	test::eq_approx(vc3.local_v, 0.5, delta: 1e-5);
+	test::lt(vl3.local_u, vc3.local_u);
+	test::gt(vr3.local_u, vc3.local_u);
+
+	PatternSample vct = tex::voronoi_tile({ 0.125f, 0.0f, 0.125f }, 4.0f, 0.0f, 0.1f, 0.1f, 7u);
+	PatternSample vlt = tex::voronoi_tile({ 0.06f, 0.0f, 0.125f }, 4.0f, 0.0f, 0.1f, 0.1f, 7u);
+	PatternSample vrt = tex::voronoi_tile({ 0.19f, 0.0f, 0.125f }, 4.0f, 0.0f, 0.1f, 0.1f, 7u);
+	test::eq_approx(vct.local_u, 0.5, delta: 1e-5);
+	test::eq_approx(vct.local_v, 0.5, delta: 1e-5);
+	test::lt(vlt.local_u, vct.local_u);
+	test::gt(vrt.local_u, vct.local_u);
+}
+
+// ---------------------------------------------------------------------------
+// 11. uneven_bricks3 & uneven_bricks_tile tests
+// ---------------------------------------------------------------------------
+
+fn void test_uneven_bricks_variable_widths_uniform_mortar_and_periodicity()
+{
+	Vec3f nz = { 0.0f, 0.0f, 1.0f };
+
+	// Scan a single course of uneven_bricks3 to verify genuinely variable brick widths
+	// and monotonic local_u within every individual stone.
+	float min_width = 1e9f;
+	float max_width = 0.0f;
+	int stone_count = 0;
+	float cur_id = -1.0f;
+	float stone_start = 0.0f;
+	float prev_lu = -1.0f;
+
+	for (int i = 0; i <= 2000; i++)
+	{
+		float x = (float)i * 0.01f;
+		PatternSample s = tex::uneven_bricks3({ x, 0.5f, 0.0f }, nz, 1.0f, 2.0f, 0.45f, 1.55f, 0.06f, 0.06f, 0.35f, 13u);
+		assert(helpers::sample_in_range(s), "uneven_bricks3 sample out of range");
+
+		if (cur_id < 0.0f)
+		{
+			cur_id = s.cell_id;
+			stone_start = x;
+			prev_lu = s.local_u;
+		}
+		else if (math::abs(s.cell_id - cur_id) > 1e-5f)
+		{
+			if (stone_count > 0) // skip first partial stone at x=0
+			{
+				float w = x - stone_start;
+				if (w < min_width) min_width = w;
+				if (w > max_width) max_width = w;
+			}
+			stone_count++;
+			cur_id = s.cell_id;
+			stone_start = x;
+			prev_lu = s.local_u;
+		}
+		else
+		{
+			test::ge(s.local_u, prev_lu - 1e-5f);
+			prev_lu = s.local_u;
+		}
+	}
+	test::gt(stone_count, 6);
+	test::gt(max_width / math::max(min_width, 1e-4f), 1.5f);
+
+	// Uniform mortar width: horizontal joint at y=0 and vertical joint where cell_id transitions
+	// must both recess mask to 0 with comparable physical thickness.
+	PatternSample h_joint = tex::uneven_bricks3({ 1.23f, 0.0f, 0.0f }, nz, 1.0f, 2.0f, 0.45f, 1.55f, 0.08f, 0.06f, 0.25f, 13u);
+	test::eq_approx(h_joint.mask, 0.0, delta: 1e-5);
+	test::eq_approx(h_joint.height, 0.0, delta: 1e-5);
+
+	// Locate a vertical joint on row 0 and verify mortar mask is recessed on both sides within half_gap=0.04.
+	float joint_x = -1.0f;
+	float base_id = tex::uneven_bricks3({ 0.0f, 0.5f, 0.0f }, nz, 1.0f, 2.0f, 0.45f, 1.55f, 0.08f, 0.06f, 0.25f, 13u).cell_id;
+	for (int i = 1; i < 400; i++)
+	{
+		float x = (float)i * 0.01f;
+		float cid = tex::uneven_bricks3({ x, 0.5f, 0.0f }, nz, 1.0f, 2.0f, 0.45f, 1.55f, 0.08f, 0.06f, 0.25f, 13u).cell_id;
+		if (math::abs(cid - base_id) > 1e-5f)
+		{
+			joint_x = x;
+			break;
+		}
+	}
+	assert(joint_x > 0.0f, "Expected to find a vertical mortar joint in uneven_bricks3");
+	PatternSample v_joint = tex::uneven_bricks3({ joint_x, 0.5f, 0.0f }, nz, 1.0f, 2.0f, 0.45f, 1.55f, 0.08f, 0.06f, 0.25f, 13u);
+	test::lt(v_joint.mask, 0.05f);
+
+	// Seed sensitivity and triplanar continuity on uneven_bricks3.
+	PatternSample sb1 = tex::uneven_bricks3({ 1.3f, 0.5f, 0.2f }, nz, 3.0f, 2.0f, 0.45f, 1.55f, 0.05f, 0.08f, 0.3f, 7u);
+	PatternSample sb2 = tex::uneven_bricks3({ 1.3f, 0.5f, 0.2f }, nz, 3.0f, 2.0f, 0.45f, 1.55f, 0.05f, 0.08f, 0.3f, 77u);
+	test::ne(sb1.cell_id, sb2.cell_id);
+
+	// Exact 0.00e+00 wrap error and boundary continuity for uneven_bricks_tile across all 7 fields.
+	const int N = 64;
+	const float H = 0.001f;
+	float max_wrap_err = 0.0f;
+	float max_shift_err = 0.0f;
+	float max_cont_step = 0.0f;
+	for (int i = 0; i < N; i++)
+	{
+		float t = ((float)i + 0.31f) / (float)N;
+		for (int axis = 0; axis < 2; axis++)
+		{
+			Vec3f p0 = axis == 0 ? (Vec3f){ 0.0f, 0.0f, t } : (Vec3f){ t, 0.0f, 0.0f };
+			Vec3f p1 = axis == 0 ? (Vec3f){ 1.0f, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f };
+			Vec3f pm = axis == 0 ? (Vec3f){ 1.0f - H, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f - H };
+			Vec3f pp = axis == 0 ? (Vec3f){ H, 0.0f, t } : (Vec3f){ t, 0.0f, H };
+			Vec3f ps = axis == 0 ? (Vec3f){ 2.0f, 0.0f, t - 3.0f } : (Vec3f){ t - 2.0f, 0.0f, 3.0f };
+
+			PatternSample a0 = tex::uneven_bricks_tile(p0, 6.0f, 1.8f, 0.45f, 1.55f, 0.06f, 0.08f, 0.35f, 29u);
+			PatternSample a1 = tex::uneven_bricks_tile(p1, 6.0f, 1.8f, 0.45f, 1.55f, 0.06f, 0.08f, 0.35f, 29u);
+			PatternSample am = tex::uneven_bricks_tile(pm, 6.0f, 1.8f, 0.45f, 1.55f, 0.06f, 0.08f, 0.35f, 29u);
+			PatternSample ap = tex::uneven_bricks_tile(pp, 6.0f, 1.8f, 0.45f, 1.55f, 0.06f, 0.08f, 0.35f, 29u);
+			PatternSample ash = tex::uneven_bricks_tile(ps, 6.0f, 1.8f, 0.45f, 1.55f, 0.06f, 0.08f, 0.35f, 29u);
+
+			assert(helpers::sample_in_range(a0), "uneven_bricks_tile sample out of range");
+			float e = helpers::sample_max_diff(a0, a1);
+			if (e > max_wrap_err) max_wrap_err = e;
+			float es = helpers::sample_max_diff(a0, ash);
+			if (es > max_shift_err) max_shift_err = es;
+			float st = helpers::sample_cont_diff(ap, am);
+			if (st > max_cont_step) max_cont_step = st;
+		}
+	}
+	io::printfn("uneven_bricks_tile wrap=%.2e shift=%.2e cont_step=%.2e", max_wrap_err, max_shift_err, max_cont_step);
+	test::eq_approx(max_wrap_err, 0.0, delta: 1e-7);
+	test::lt(max_shift_err, 1e-4f);
+	test::lt(max_cont_step, 0.12f);
+
+	// Edge case cols=1 stays valid and exact-periodic.
+	PatternSample c1_a = tex::uneven_bricks_tile({ 0.0f, 0.0f, 0.37f }, 1.0f, 2.0f, 0.45f, 1.55f, 0.05f, 0.08f, 0.25f, 5u);
+	PatternSample c1_b = tex::uneven_bricks_tile({ 1.0f, 0.0f, 0.37f }, 1.0f, 2.0f, 0.45f, 1.55f, 0.05f, 0.08f, 0.25f, 5u);
+	assert(helpers::sample_in_range(c1_a), "uneven_bricks_tile cols=1 out of range");
+	assert(helpers::samples_equal(c1_a, c1_b), "uneven_bricks_tile cols=1 must wrap identically");
+}
+
+// ---------------------------------------------------------------------------
+// 12. weave_grid3 & weave_grid_tile tests
+// ---------------------------------------------------------------------------
+
+fn void test_weave_grid_over_under_gaps_and_periodicity()
+{
+	Vec3f ny = { 0.0f, 1.0f, 0.0f };
+
+	// Plain weave (stitch=1, scale=1):
+	// Cell (0, 0) center (0.5, 0, 0.5): warp over; cell (1, 0) center (1.5, 0, 0.5): weft over;
+	// cell (0, 1) center (0.5, 0, 1.5): weft over; cell (1, 1) center (1.5, 0, 1.5): warp over.
+	PatternSample c00 = tex::weave_grid3({ 0.5f, 0.0f, 0.5f }, ny, 1.0f, 0.72f, 1, 0.25f, 0.0f, 11u);
+	PatternSample c10 = tex::weave_grid3({ 1.5f, 0.0f, 0.5f }, ny, 1.0f, 0.72f, 1, 0.25f, 0.0f, 11u);
+	PatternSample c01 = tex::weave_grid3({ 0.5f, 0.0f, 1.5f }, ny, 1.0f, 0.72f, 1, 0.25f, 0.0f, 11u);
+	PatternSample c11 = tex::weave_grid3({ 1.5f, 0.0f, 1.5f }, ny, 1.0f, 0.72f, 1, 0.25f, 0.0f, 11u);
+	PatternSample c02 = tex::weave_grid3({ 0.5f, 0.0f, 2.5f }, ny, 1.0f, 0.72f, 1, 0.25f, 0.0f, 11u);
+	PatternSample gap = tex::weave_grid3({ 0.0f, 0.0f, 0.0f }, ny, 1.0f, 0.72f, 1, 0.25f, 0.0f, 11u);
+
+	assert(helpers::sample_in_range(c00), "weave_grid3 c00 out of range");
+	assert(helpers::sample_in_range(gap), "weave_grid3 gap out of range");
+
+	// Crossing peaks reach 1.0 with mask=1; open corners between threads have mask=0, height=0.
+	test::eq_approx(c00.height, 1.0, delta: 1e-5);
+	test::eq_approx(c00.mask, 1.0, delta: 1e-5);
+	test::eq_approx(c10.height, 1.0, delta: 1e-5);
+	test::eq_approx(gap.mask, 0.0, delta: 1e-5);
+	test::eq_approx(gap.height, 0.0, delta: 1e-5);
+	test::eq_approx(gap.edge_dist, 0.0, delta: 1e-5);
+	test::eq_approx(gap.tilt, 0.0, delta: 1e-5);
+
+	// Warp thread col 0 keeps the same cell_id at (0, 0) and (0, 2), distinct from crossing weft at (0, 1) and (1, 0).
+	test::eq(c00.cell_id, c02.cell_id);
+	test::ne(c00.cell_id, c10.cell_id);
+	test::ne(c00.cell_id, c01.cell_id);
+	test::ne(c00.cell_id, c11.cell_id);
+
+	// Warp emerging at cell edge (0.5, 0, 1.0) sits lower than crossing crown (arch mid-dip = 0.65).
+	PatternSample transition = tex::weave_grid3({ 0.5f, 0.0f, 1.0f }, ny, 1.0f, 0.72f, 1, 0.25f, 0.0f, 11u);
+	test::eq_approx(transition.mask, 1.0, delta: 1e-5);
+	test::lt(transition.height, 0.75f);
+	test::gt(transition.height, 0.55f);
+	test::eq(transition.cell_id, c00.cell_id);
+
+	// Negative coordinates must not mirror over/under parity across zero (stitch=2).
+	PatternSample neg_b = tex::weave_grid3({ -0.5f, 0.0f, 0.5f }, ny, 1.0f, 0.72f, 2, 0.25f, 0.0f, 11u);
+	PatternSample pos_b = tex::weave_grid3({ 0.5f, 0.0f, 0.5f }, ny, 1.0f, 0.72f, 2, 0.25f, 0.0f, 11u);
+	assert(helpers::sample_in_range(neg_b), "weave_grid3 negative coords out of range");
+	// col=-1 is block_c=-1 (weft over), col=0 is block_c=0 (warp over) -> different strand IDs.
+	test::ne(neg_b.cell_id, pos_b.cell_id);
+
+	// Exact 0.00e+00 wrap error and boundary continuity for weave_grid_tile across stitch=1,2,3.
+	const int N = 64;
+	const float H = 0.001f;
+	for (int stitch = 1; stitch <= 3; stitch++)
+	{
+		float max_wrap_err = 0.0f;
+		float max_shift_err = 0.0f;
+		float max_cont_step = 0.0f;
+		for (int i = 0; i < N; i++)
+		{
+			float t = ((float)i + 0.29f) / (float)N;
+			for (int axis = 0; axis < 2; axis++)
+			{
+				Vec3f p0 = axis == 0 ? (Vec3f){ 0.0f, 0.0f, t } : (Vec3f){ t, 0.0f, 0.0f };
+				Vec3f p1 = axis == 0 ? (Vec3f){ 1.0f, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f };
+				Vec3f pm = axis == 0 ? (Vec3f){ 1.0f - H, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f - H };
+				Vec3f pp = axis == 0 ? (Vec3f){ H, 0.0f, t } : (Vec3f){ t, 0.0f, H };
+				Vec3f ps = axis == 0 ? (Vec3f){ 2.0f, 0.0f, t - 3.0f } : (Vec3f){ t - 2.0f, 0.0f, 3.0f };
+
+				// Odd scale=7.0 tests period snapping to an exact multiple of 2*stitch.
+				PatternSample w0 = tex::weave_grid_tile(p0, 7.0f, 0.72f, stitch, 0.25f, 0.20f, 19u);
+				PatternSample w1 = tex::weave_grid_tile(p1, 7.0f, 0.72f, stitch, 0.25f, 0.20f, 19u);
+				PatternSample wm = tex::weave_grid_tile(pm, 7.0f, 0.72f, stitch, 0.25f, 0.20f, 19u);
+				PatternSample wp = tex::weave_grid_tile(pp, 7.0f, 0.72f, stitch, 0.25f, 0.20f, 19u);
+				PatternSample wsh = tex::weave_grid_tile(ps, 7.0f, 0.72f, stitch, 0.25f, 0.20f, 19u);
+
+				assert(helpers::sample_in_range(w0), "weave_grid_tile sample out of range");
+				float e = helpers::sample_max_diff(w0, w1);
+				if (e > max_wrap_err) max_wrap_err = e;
+				float es = helpers::sample_max_diff(w0, wsh);
+				if (es > max_shift_err) max_shift_err = es;
+				float st = helpers::sample_cont_diff(wp, wm);
+				if (st > max_cont_step) max_cont_step = st;
+			}
+		}
+		io::printfn("weave_grid_tile(stitch=%d) wrap=%.2e shift=%.2e cont_step=%.2e", stitch, max_wrap_err, max_shift_err, max_cont_step);
+		test::eq_approx(max_wrap_err, 0.0, delta: 1e-7);
+		test::lt(max_shift_err, 1e-4f);
+		test::lt(max_cont_step, 0.12f);
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 13. 2D Analytic SDF primitives, operators, and stamp shapes
+// ---------------------------------------------------------------------------
+
+fn void test_sdf2d_primitives_and_operators()
+{
+	// sd2d_circle: inside negative, boundary 0, outside positive.
+	test::eq_approx(tex::sd2d_circle({ 0.5f, 0.5f }, 0.35f), -0.35, delta: 1e-6);
+	test::eq_approx(tex::sd2d_circle({ 0.85f, 0.5f }, 0.35f), 0.0, delta: 1e-6);
+	test::eq_approx(tex::sd2d_circle({ 0.95f, 0.5f }, 0.35f), 0.10, delta: 1e-6);
+
+	// sd2d_box: sharp and rounded corners.
+	test::eq_approx(tex::sd2d_box({ 0.5f, 0.5f }, 0.5f, 0.4f, 0.0f), -0.20, delta: 1e-6);
+	test::eq_approx(tex::sd2d_box({ 0.75f, 0.5f }, 0.5f, 0.4f, 0.0f), 0.0, delta: 1e-6);
+	test::eq_approx(tex::sd2d_box({ 0.75f, 0.7f }, 0.5f, 0.4f, 0.0f), 0.0, delta: 1e-6);
+	test::gt(tex::sd2d_box({ 0.75f, 0.7f }, 0.5f, 0.4f, 0.05f), 0.01f); // rounded corner pulls inward
+	test::eq_approx(tex::sd2d_box({ 0.75f, 0.5f }, 0.5f, 0.4f, 0.05f), 0.0, delta: 1e-6);
+	test::eq_approx(tex::sd2d_box({ 0.95f, 0.5f }, 0.5f, 0.4f, 0.0f), 0.20, delta: 1e-6);
+
+	// sd2d_polygon: hexagon & triangle, apothem at edge, vertex at circumradius, rounding, rotation.
+	float hex_apothem = 0.35f * math::cos((float)math::PI / 6.0f);
+	test::eq_approx(tex::sd2d_polygon({ 0.5f, 0.5f }, 6, 0.35f), -(double)hex_apothem, delta: 1e-5);
+	test::eq_approx(tex::sd2d_polygon({ 0.5f + hex_apothem, 0.5f }, 6, 0.35f), 0.0, delta: 1e-5);
+	test::eq_approx(tex::sd2d_polygon({ 0.5f + hex_apothem + 0.1f, 0.5f }, 6, 0.35f), 0.1, delta: 1e-5);
+	// Vertex sits at angle PI/6, radius 0.35.
+	Vec2f hex_vert = { 0.5f + 0.35f * math::cos((float)math::PI / 6.0f), 0.5f + 0.35f * math::sin((float)math::PI / 6.0f) };
+	test::eq_approx(tex::sd2d_polygon(hex_vert, 6, 0.35f, 0.0f), 0.0, delta: 1e-5);
+	test::gt(tex::sd2d_polygon(hex_vert, 6, 0.35f, 0.05f), 0.005f);
+	// 4-sided polygon with rot_deg=0 is an axis-aligned square of half-width r*cos(PI/4).
+	float sq_ap = 0.4f * math::cos((float)math::PI / 4.0f);
+	test::eq_approx(tex::sd2d_polygon({ 0.5f + sq_ap, 0.5f }, 4, 0.4f, 0.0f, 0.0f), 0.0, delta: 1e-5);
+	test::lt(tex::sd2d_polygon({ 0.5f, 0.5f }, 3, 0.35f), -0.15f);
+	test::gt(tex::sd2d_polygon({ 0.95f, 0.95f }, 3, 0.35f), 0.25f);
+
+	// sd2d_capsule: horizontal vs 90-degree rotated.
+	test::eq_approx(tex::sd2d_capsule({ 0.5f, 0.5f }, 0.4f, 0.12f, 0.0f), -0.12, delta: 1e-6);
+	test::eq_approx(tex::sd2d_capsule({ 0.82f, 0.5f }, 0.4f, 0.12f, 0.0f), 0.0, delta: 1e-5); // 0.5 + 0.2 + 0.12
+	test::eq_approx(tex::sd2d_capsule({ 0.5f, 0.62f }, 0.4f, 0.12f, 0.0f), 0.0, delta: 1e-5);
+	test::gt(tex::sd2d_capsule({ 0.5f, 0.82f }, 0.4f, 0.12f, 0.0f), 0.15f);
+	test::eq_approx(tex::sd2d_capsule({ 0.5f, 0.82f }, 0.4f, 0.12f, 90.0f), 0.0, delta: 1e-5);
+
+	// sd2d_ring: positive in center hole, negative on centerline, 0 on inner/outer rims, positive outside.
+	test::eq_approx(tex::sd2d_ring({ 0.5f, 0.5f }, 0.35f, 0.08f), 0.31, delta: 1e-5);
+	test::eq_approx(tex::sd2d_ring({ 0.85f, 0.5f }, 0.35f, 0.08f), -0.04, delta: 1e-5);
+	test::eq_approx(tex::sd2d_ring({ 0.89f, 0.5f }, 0.35f, 0.08f), 0.0, delta: 1e-5);
+	test::eq_approx(tex::sd2d_ring({ 0.81f, 0.5f }, 0.35f, 0.08f), 0.0, delta: 1e-5);
+	test::eq_approx(tex::sd2d_ring({ 0.99f, 0.5f }, 0.35f, 0.08f), 0.10, delta: 1e-5);
+
+	// sd2d_cross: center, arm interior, arm tip, arm side, inner corner, diagonal pocket.
+	test::lt(tex::sd2d_cross({ 0.5f, 0.5f }, 0.4f, 0.12f), -0.15f);
+	test::eq_approx(tex::sd2d_cross({ 0.75f, 0.5f }, 0.4f, 0.12f), -0.12, delta: 1e-5);
+	test::eq_approx(tex::sd2d_cross({ 0.90f, 0.5f }, 0.4f, 0.12f), 0.0, delta: 1e-5);
+	test::eq_approx(tex::sd2d_cross({ 0.75f, 0.62f }, 0.4f, 0.12f), 0.0, delta: 1e-5);
+	test::eq_approx(tex::sd2d_cross({ 0.62f, 0.62f }, 0.4f, 0.12f), 0.0, delta: 1e-5);
+	test::eq_approx(tex::sd2d_cross({ 0.75f, 0.75f }, 0.4f, 0.12f), 0.13, delta: 1e-5);
+
+	// CSG and smooth operators.
+	test::eq_approx(tex::sd2d_union(-0.2f, 0.3f), -0.2, delta: 1e-6);
+	test::eq_approx(tex::sd2d_sub(-0.2f, -0.1f), 0.1, delta: 1e-6);
+	test::eq_approx(tex::sd2d_intersect(-0.2f, 0.3f), 0.3, delta: 1e-6);
+	test::lt(tex::sd2d_smin(0.1f, 0.1f, 0.08f), 0.1f);
+	test::eq_approx(tex::sd2d_smin(0.0f, 0.2f, 0.08f), 0.0, delta: 1e-6);
+	test::eq_approx(tex::sd2d_smin(0.1f, 0.12f, 0.0f), 0.1, delta: 1e-6);
+	test::gt(tex::sd2d_smax(0.1f, 0.1f, 0.08f), 0.1f);
+	test::eq_approx(tex::sd2d_smax(0.0f, 0.2f, 0.08f), 0.2, delta: 1e-6);
+	test::eq_approx(tex::sd2d_annular(0.0f, 0.05f), -0.05, delta: 1e-6);
+	test::eq_approx(tex::sd2d_annular(0.05f, 0.05f), 0.0, delta: 1e-6);
+	test::eq_approx(tex::sd2d_annular(-0.10f, 0.05f), 0.05, delta: 1e-6);
+
+	// sd2d_show: [0, 1] display profile for beveled and crisp modes.
+	test::eq_approx(tex::sd2d_show(-0.10f, 0.05f), 1.0, delta: 1e-6);
+	test::eq_approx(tex::sd2d_show(-0.025f, 0.05f), 0.5, delta: 1e-5);
+	test::eq_approx(tex::sd2d_show(0.0f, 0.05f), 0.0, delta: 1e-6);
+	test::eq_approx(tex::sd2d_show(0.10f, 0.05f), 0.0, delta: 1e-6);
+	test::eq_approx(tex::sd2d_show(-0.01f, 0.0f), 1.0, delta: 1e-6);
+	test::eq_approx(tex::sd2d_show(0.01f, 0.0f), 0.0, delta: 1e-6);
+
+	// StampShape parsing and built-in stamp evaluation.
+	test::eq((int)StampShape::len, 7);
+	test::eq(tex::parse_stamp_shape("circle")!!, StampShape.CIRCLE);
+	test::eq(tex::parse_stamp_shape("BOX")!!, StampShape.BOX);
+	test::eq(tex::parse_stamp_shape("Hex")!!, StampShape.HEX);
+	test::eq(tex::parse_stamp_shape("hexagon")!!, StampShape.HEX);
+	test::eq(tex::parse_stamp_shape("ring")!!, StampShape.RING);
+	test::eq(tex::parse_stamp_shape("Capsule")!!, StampShape.CAPSULE);
+	test::eq(tex::parse_stamp_shape("CROSS")!!, StampShape.CROSS);
+	test::eq(tex::parse_stamp_shape("dome")!!, StampShape.DOME);
+	test::@error(tex::parse_stamp_shape(""), tex::UNKNOWN_STAMP_SHAPE);
+	test::@error(tex::parse_stamp_shape("star"), tex::UNKNOWN_STAMP_SHAPE);
+	test::@error(tex::parse_stamp_shape("extremely_long_invalid_stamp_name"), tex::UNKNOWN_STAMP_SHAPE);
+
+	for (int i = 0; i < (int)StampShape::len; i++)
+	{
+		StampShape sh = StampShape::from_ordinal(i);
+		float corner = tex::eval_stamp_shape(sh, { 0.0f, 0.0f }, 0.10f);
+		float center = tex::eval_stamp_shape(sh, { 0.5f, 0.5f }, 0.10f);
+		test::eq_approx(corner, 0.0, delta: 1e-6);
+		if (sh == StampShape.RING)
+		{
+			test::eq_approx(center, 0.0, delta: 1e-6);
+			float crest = tex::eval_stamp_shape(sh, { 0.84f, 0.5f }, 0.10f);
+			test::eq_approx(crest, 1.0, delta: 1e-5);
+		}
+		else
+		{
+			test::eq_approx(center, 1.0, delta: 1e-5);
+		}
+	}
+	// DOME hemisphere check: mid-radius matches sqrt(1 - 0.5^2) = 0.866025.
+	test::eq_approx(tex::eval_stamp_shape(StampShape.DOME, { 0.5f + 0.225f, 0.5f }, 0.0f), math::sqrt(0.75), delta: 1e-5);
+}
+
+// ---------------------------------------------------------------------------
+// 14. Tiler & Splatter scatter patterns (3D & periodic *_tile)
+// ---------------------------------------------------------------------------
+
+fn void test_tiler_and_splatter_ranges_overlap_and_exact_periodicity()
+{
+	Vec3f ny = { 0.0f, 1.0f, 0.0f };
+
+	// eval_scatter_cell density culling and far-cell rejection.
+	ScatterCellXform culled = tex::eval_scatter_cell(0.5f, 0.5f, 0, 0, 4, 4, true, 0.7f, 0.0f, 0.0f, 0.0f, 0.0f, 0.2f, 0.0f, 1u);
+	assert(!culled.active, "density=0 must deactivate scatter cell");
+	ScatterCellXform far_cell = tex::eval_scatter_cell(0.5f, 0.5f, 5, 5, 8, 8, false, 0.7f, 0.0f, 0.0f, 0.0f, 0.0f, 0.2f, 1.0f, 1u);
+	assert(!far_cell.active, "distant cell outside local bounds must be culled");
+	ScatterCellXform hit_cell = tex::eval_scatter_cell(0.5f, 0.5f, 0, 0, 4, 4, true, 0.7f, 0.0f, 0.0f, 0.0f, 0.0f, 0.2f, 1.0f, 1u);
+	assert(hit_cell.active, "cell center must be active");
+	test::eq_approx(hit_cell.local_uv.x, 0.5, delta: 1e-6);
+	test::eq_approx(hit_cell.local_uv.y, 0.5, delta: 1e-6);
+
+	// Overlapping Z-buffer height-max test: two adjacent non-jittered domes scaled > 1.2 overlap at x=1.0.
+	// Cell (0,0) center is (0.5, 0.5), cell (1,0) center is (1.5, 0.5). With scale=1.35, radius=0.45*1.35=0.6075 > 0.5!
+	PatternSample ov = tex::tiler3({ 1.0f, 0.0f, 0.5f }, ny, StampShape.DOME, 1.0f, 1.0f, 1.35f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.1f, 3u);
+	PatternSample c0 = tex::tiler3({ 0.5f, 0.0f, 0.5f }, ny, StampShape.DOME, 1.0f, 1.0f, 1.35f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.1f, 3u);
+	PatternSample c1 = tex::tiler3({ 1.5f, 0.0f, 0.5f }, ny, StampShape.DOME, 1.0f, 1.0f, 1.35f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.1f, 3u);
+	assert(helpers::sample_in_range(ov), "tiler3 overlap sample out of range");
+	test::gt(ov.height, 0.25f);
+	test::eq_approx(ov.mask, 1.0, delta: 1e-5);
+	test::ne(c0.cell_id, c1.cell_id);
+	// Whichever dome is taller (higher height_scale) must win the cell_id at the exact midpoint!
+	float expected_winner_id = c0.height >= c1.height ? c0.cell_id : c1.cell_id;
+	test::eq(ov.cell_id, expected_winner_id);
+
+	// Sweep all 7 StampShapes on tiler3, splatter3, tiler_tile, splatter_tile for ranges & determinism.
+	for (int si = 0; si < (int)StampShape::len; si++)
+	{
+		StampShape sh = StampShape::from_ordinal(si);
+		bool saw_hit_tiler = false;
+		bool saw_gap_tiler = false;
+		bool saw_hit_splat = false;
+		for (int i = 0; i < 40; i++)
+		{
+			Vec3f p = { (float)i * 0.073f - 1.1f, (float)(i % 5) * 0.19f, (float)(i % 11) * 0.11f - 0.5f };
+			PatternSample t3 = tex::tiler3(p, ny, sh, 4.0f, 4.0f, 0.65f, 0.15f, 15.0f, 25.0f, 0.15f, 0.3f, 0.12f, 17u);
+			PatternSample t3_dup = tex::tiler3(p, ny, sh, 4.0f, 4.0f, 0.65f, 0.15f, 15.0f, 25.0f, 0.15f, 0.3f, 0.12f, 17u);
+			PatternSample sp3 = tex::splatter3(p, ny, sh, 5.0f, 3, 0.70f, 0.75f, 0.0f, 180.0f, 0.35f, 0.35f, 0.15f, 23u);
+			PatternSample sp3_dup = tex::splatter3(p, ny, sh, 5.0f, 3, 0.70f, 0.75f, 0.0f, 180.0f, 0.35f, 0.35f, 0.15f, 23u);
+
+			assert(helpers::sample_in_range(t3), "tiler3 sample out of range");
+			assert(helpers::samples_equal(t3, t3_dup), "tiler3 must be deterministic");
+			assert(helpers::sample_in_range(sp3), "splatter3 sample out of range");
+			assert(helpers::samples_equal(sp3, sp3_dup), "splatter3 must be deterministic");
+
+			if (t3.height > 0.3f) saw_hit_tiler = true;
+			if (t3.mask < 0.01f) saw_gap_tiler = true;
+			if (sp3.height > 0.3f) saw_hit_splat = true;
+		}
+		assert(saw_hit_tiler, "tiler3 must produce visible stamps for every StampShape");
+		assert(saw_gap_tiler, "tiler3 with scale=0.65 must leave background gaps");
+		assert(saw_hit_splat, "splatter3 must produce visible stamps for every StampShape");
+	}
+
+	// Exact 0.00e+00 periodicity across all 7 fields for tiler_tile and splatter_tile across every StampShape,
+	// including max jitter, large scale (verifying zero clipping at cell/tile borders), and non-square cols != rows.
+	const int N = 48;
+	const float H_TINY = 0.0001f;
+	float max_tiler_wrap = 0.0f;
+	float max_tiler_shift = 0.0f;
+	float max_tiler_hstep = 0.0f;
+	float max_splat_wrap = 0.0f;
+	float max_splat_shift = 0.0f;
+	float max_splat_hstep = 0.0f;
+
+	for (int si = 0; si < (int)StampShape::len; si++)
+	{
+		StampShape sh = StampShape::from_ordinal(si);
+		for (int i = 0; i < N; i++)
+		{
+			float t = ((float)i + 0.41f) / (float)N;
+			for (int axis = 0; axis < 2; axis++)
+			{
+				Vec3f p0 = axis == 0 ? (Vec3f){ 0.0f, 0.0f, t } : (Vec3f){ t, 0.0f, 0.0f };
+				Vec3f p1 = axis == 0 ? (Vec3f){ 1.0f, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f };
+				Vec3f pm = axis == 0 ? (Vec3f){ 1.0f - H_TINY, 0.0f, t } : (Vec3f){ t, 0.0f, 1.0f - H_TINY };
+				Vec3f pp = axis == 0 ? (Vec3f){ H_TINY, 0.0f, t } : (Vec3f){ t, 0.0f, H_TINY };
+				Vec3f ps = axis == 0 ? (Vec3f){ 2.0f, 0.0f, t - 3.0f } : (Vec3f){ t - 2.0f, 0.0f, 3.0f };
+
+				// Non-square 3x5 grid with max jitter and large scale tests zero clipping at borders.
+				PatternSample t0 = tex::tiler_tile(p0, sh, 3.0f, 5.0f, 1.05f, 0.45f, 20.0f, 90.0f, 0.25f, 0.35f, 0.14f, 41u);
+				PatternSample t1 = tex::tiler_tile(p1, sh, 3.0f, 5.0f, 1.05f, 0.45f, 20.0f, 90.0f, 0.25f, 0.35f, 0.14f, 41u);
+				PatternSample tm = tex::tiler_tile(pm, sh, 3.0f, 5.0f, 1.05f, 0.45f, 20.0f, 90.0f, 0.25f, 0.35f, 0.14f, 41u);
+				PatternSample tp = tex::tiler_tile(pp, sh, 3.0f, 5.0f, 1.05f, 0.45f, 20.0f, 90.0f, 0.25f, 0.35f, 0.14f, 41u);
+				PatternSample tsh = tex::tiler_tile(ps, sh, 3.0f, 5.0f, 1.05f, 0.45f, 20.0f, 90.0f, 0.25f, 0.35f, 0.14f, 41u);
+				assert(helpers::sample_in_range(t0), "tiler_tile sample out of range");
+
+				float te = helpers::sample_max_diff(t0, t1);
+				if (te > max_tiler_wrap) max_tiler_wrap = te;
+				float tes = helpers::sample_max_diff(t0, tsh);
+				if (tes > max_tiler_shift) max_tiler_shift = tes;
+				float th = math::abs(tp.height - tm.height);
+				if (th > max_tiler_hstep) max_tiler_hstep = th;
+
+				PatternSample s0 = tex::splatter_tile(p0, sh, 5.0f, 3, 0.70f, 0.85f, 0.0f, 180.0f, 0.35f, 0.40f, 0.15f, 59u);
+				PatternSample s1 = tex::splatter_tile(p1, sh, 5.0f, 3, 0.70f, 0.85f, 0.0f, 180.0f, 0.35f, 0.40f, 0.15f, 59u);
+				PatternSample sm = tex::splatter_tile(pm, sh, 5.0f, 3, 0.70f, 0.85f, 0.0f, 180.0f, 0.35f, 0.40f, 0.15f, 59u);
+				PatternSample sp = tex::splatter_tile(pp, sh, 5.0f, 3, 0.70f, 0.85f, 0.0f, 180.0f, 0.35f, 0.40f, 0.15f, 59u);
+				PatternSample ssh = tex::splatter_tile(ps, sh, 5.0f, 3, 0.70f, 0.85f, 0.0f, 180.0f, 0.35f, 0.40f, 0.15f, 59u);
+				assert(helpers::sample_in_range(s0), "splatter_tile sample out of range");
+
+				float se = helpers::sample_max_diff(s0, s1);
+				if (se > max_splat_wrap) max_splat_wrap = se;
+				float ses = helpers::sample_max_diff(s0, ssh);
+				if (ses > max_splat_shift) max_splat_shift = ses;
+				float sh_step = math::abs(sp.height - sm.height);
+				if (sh_step > max_splat_hstep) max_splat_hstep = sh_step;
+			}
+		}
+	}
+
+	io::printfn(
+		"tiler_tile wrap=%.2e shift=%.2e hstep=%.2e | splatter_tile wrap=%.2e shift=%.2e hstep=%.2e",
+		max_tiler_wrap, max_tiler_shift, max_tiler_hstep,
+		max_splat_wrap, max_splat_shift, max_splat_hstep
+	);
+	test::eq_approx(max_tiler_wrap, 0.0, delta: 1e-7);
+	test::lt(max_tiler_shift, 1e-3f);
+	test::lt(max_tiler_hstep, 0.06f);
+	test::eq_approx(max_splat_wrap, 0.0, delta: 1e-7);
+	test::lt(max_splat_shift, 1e-3f);
+	test::lt(max_splat_hstep, 0.06f);
+
+	// Period=1 edge cases stay valid and wrap identically.
+	PatternSample t1a = tex::tiler_tile({ 0.0f, 0.0f, 0.43f }, StampShape.HEX, 1.0f, 1.0f, 1.1f, 0.45f, 0.0f, 45.0f, 0.2f, 0.3f, 0.12f, 7u);
+	PatternSample t1b = tex::tiler_tile({ 1.0f, 0.0f, 0.43f }, StampShape.HEX, 1.0f, 1.0f, 1.1f, 0.45f, 0.0f, 45.0f, 0.2f, 0.3f, 0.12f, 7u);
+	assert(helpers::sample_in_range(t1a), "tiler_tile period=1 out of range");
+	assert(helpers::samples_equal(t1a, t1b), "tiler_tile period=1 must wrap identically");
+
+	PatternSample s1a = tex::splatter_tile({ 0.0f, 0.0f, 0.43f }, StampShape.CAPSULE, 1.0f, 2, 0.9f, 0.9f, 0.0f, 180.0f, 0.3f, 0.3f, 0.12f, 7u);
+	PatternSample s1b = tex::splatter_tile({ 1.0f, 0.0f, 0.43f }, StampShape.CAPSULE, 1.0f, 2, 0.9f, 0.9f, 0.0f, 180.0f, 0.3f, 0.3f, 0.12f, 7u);
+	assert(helpers::sample_in_range(s1a), "splatter_tile period=1 out of range");
+	assert(helpers::samples_equal(s1a, s1b), "splatter_tile period=1 must wrap identically");
 }

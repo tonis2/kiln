@@ -141,6 +141,8 @@ fn EvalCtx build_eval_ctx(
 		.v = v,
 		.spatial_bufs = spatial_bufs,
 		.texel_idx = idx,
+		.buf_width = spatial_bufs.len > 0 ? maps.width : 0u,
+		.buf_height = spatial_bufs.len > 0 ? maps.height : 0u,
 		.tile_mode = maps.tile_mode,
 	};
 }

@@ -31,6 +31,10 @@ struct PatternSample
 	float edge_dist;
 	<* Deterministic per-cell planar slope variation across the cell in `[-1, 1]`. *>
 	float tilt;
+	<* Normalized cell-local U coordinate in `[0, 1]`. *>
+	float local_u;
+	<* Normalized cell-local V coordinate in `[0, 1]`. *>
+	float local_v;
 }
 
 <* Compositing modes for scalar and RGB material blending. *>
@@ -87,7 +91,7 @@ struct CurvePoint
 // ---------------------------------------------------------------------------
 
 <* Mix three integer coordinates and a seed into a 32-bit hash. *>
-fn uint pat_hash3_u32(int x, int y, int z, uint seed) @local @inline
+fn uint pat_hash3_u32(int x, int y, int z, uint seed) @private @inline
 {
 	uint h = (uint)x * 374_761_393u
 		+ (uint)y * 668_265_263u
@@ -98,19 +102,27 @@ fn uint pat_hash3_u32(int x, int y, int z, uint seed) @local @inline
 }
 
 <* Map a 3D integer hash uniformly into `[0, 1)`. *>
-fn float pat_hash3_f32(int x, int y, int z, uint seed) @local @inline
+fn float pat_hash3_f32(int x, int y, int z, uint seed) @private @inline
 {
 	return (float)(pat_hash3_u32(x, y, z, seed) & 0x00FF_FFFFu) * (1.0f / 16_777_216.0f);
 }
 
 <* Map a 2D cell and triplanar plane index into `[0, 1)`. *>
-fn float pat_hash2_f32(int x, int y, int plane_id, uint seed) @local @inline
+fn float pat_hash2_f32(int x, int y, int plane_id, uint seed) @private @inline
 {
 	return pat_hash3_f32(x, y, plane_id, seed);
 }
 
+<* Euclidean floor division by a positive divisor so negative coordinates never mirror. *>
+fn int pat_floor_div(int a, int b) @local @inline
+{
+	int q = a / b;
+	int r = a % b;
+	return r < 0 ? (q - 1) : q;
+}
+
 <* Compute sharpened `pow(abs(n), 4)` triplanar blend weights summing to 1. *>
-fn Vec3f pat_triplanar_weights(Vec3f normal) @local @inline
+fn Vec3f pat_triplanar_weights(Vec3f normal) @private @inline
 {
 	Vec3f an = { math::abs(normal.x), math::abs(normal.y), math::abs(normal.z) };
 	float len_sq = an.dot(an);
@@ -257,6 +269,8 @@ fn PatternSample pat_tile_2d(
 		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
 		.edge_dist = edge_dist,
 		.tilt = math::clamp(tilt, -1.0f, 1.0f),
+		.local_u = math::clamp(fu, 0.0f, 1.0f),
+		.local_v = math::clamp(fv, 0.0f, 1.0f),
 	};
 }
 
@@ -336,10 +350,227 @@ fn PatternSample pat_plank_2d(
 		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
 		.edge_dist = edge_dist,
 		.tilt = math::clamp(tilt, -1.0f, 1.0f),
+		.local_u = math::clamp(fu, 0.0f, 1.0f),
+		.local_v = math::clamp(fv, 0.0f, 1.0f),
 	};
 }
 
-<* Blend active triplanar samples while keeping `cell_id` on the dominant axis. *>
+<* Compute one jittered vertical mortar joint position along a masonry course. *>
+fn float pat_uneven_bricks_joint(
+	int j,
+	int wrow,
+	int plane_id,
+	int cols,
+	float max_jitter,
+	uint seed) @local @inline
+{
+	int key_j = cols > 0 ? kmath::wrap_period_i(j, cols) : j;
+	float jit = (pat_hash2_f32(key_j, wrow, plane_id, seed + 29u) - 0.5f) * 2.0f * max_jitter;
+	return (float)j + jit;
+}
+
+<* Evaluate one masonry brick given wrapped row, shifted column coord, and optional period `cols`. *>
+fn PatternSample pat_uneven_bricks_eval(
+	float u_shifted,
+	float fv,
+	int wrow,
+	int plane_id,
+	int cols,
+	float eff_ratio,
+	float max_jitter,
+	float gap,
+	float bevel,
+	float vary,
+	uint seed) @local
+{
+	// |jitter| <= 0.42 guarantees joints are strictly increasing and u_shifted falls in [j0-1, j0+2].
+	int j0 = (int)math::floor(u_shifted);
+	float p0 = pat_uneven_bricks_joint(j0, wrow, plane_id, cols, max_jitter, seed);
+	float e_left;
+	float e_right;
+	int brick_idx;
+	if (u_shifted < p0)
+	{
+		e_left = pat_uneven_bricks_joint(j0 - 1, wrow, plane_id, cols, max_jitter, seed);
+		e_right = p0;
+		brick_idx = j0 - 1;
+	}
+	else
+	{
+		float p1 = pat_uneven_bricks_joint(j0 + 1, wrow, plane_id, cols, max_jitter, seed);
+		if (u_shifted < p1)
+		{
+			e_left = p0;
+			e_right = p1;
+			brick_idx = j0;
+		}
+		else
+		{
+			e_left = p1;
+			e_right = pat_uneven_bricks_joint(j0 + 2, wrow, plane_id, cols, max_jitter, seed);
+			brick_idx = j0 + 1;
+		}
+	}
+
+	int w_brick = cols > 0 ? kmath::wrap_period_i(brick_idx, cols) : brick_idx;
+	float bw = math::max(e_right - e_left, 1e-4f);
+	float fu = math::clamp((u_shifted - e_left) / bw, 0.0f, 1.0f);
+	float cfv = math::clamp(fv, 0.0f, 1.0f);
+
+	float du_phys = math::min(u_shifted - e_left, e_right - u_shifted) * eff_ratio;
+	float dv = math::min(cfv, 1.0f - cfv);
+	float d = math::min(du_phys, dv);
+	float d_max = math::min(0.5f, 0.5f * bw * eff_ratio);
+
+	float half_gap = math::min(gap * 0.5f, d_max * 0.9f);
+	float bevel_w = math::min(bevel, math::max(d_max - half_gap, 0.0f));
+
+	float mask = 1.0f;
+	if (half_gap > 1e-5f)
+	{
+		float aa = math::min(half_gap * 0.2f, 0.004f);
+		mask = kmath::smoothstep_f(half_gap - aa, half_gap + aa, d);
+	}
+	float profile = bevel_w > 1e-5f ? kmath::smoothstep_f(half_gap, half_gap + bevel_w, d) : mask;
+	float edge_dist = math::clamp((d - half_gap) / math::max(d_max - half_gap, 1e-5f), 0.0f, 1.0f);
+
+	float cell_id = pat_hash2_f32(w_brick, wrow, plane_id, seed + 17u);
+	float h_rand = pat_hash2_f32(w_brick, wrow, plane_id, seed + 53u);
+	float tx_rand = pat_hash2_f32(w_brick, wrow, plane_id, seed + 97u) * 2.0f - 1.0f;
+	float ty_rand = pat_hash2_f32(w_brick, wrow, plane_id, seed + 149u) * 2.0f - 1.0f;
+
+	float lu = fu * 2.0f - 1.0f;
+	float lv = cfv * 2.0f - 1.0f;
+	float raw_tilt = (lu * tx_rand + lv * ty_rand) * 0.5f;
+	float tilt = math::clamp(raw_tilt * vary, -1.0f, 1.0f) * mask;
+
+	float base_elev = 1.0f - vary * 0.35f * (1.0f - h_rand);
+	float tile_h = math::clamp(base_elev + raw_tilt * vary * 0.12f, 0.1f, 1.0f);
+	float height = math::clamp(profile * tile_h, 0.0f, 1.0f);
+
+	return {
+		.height = height,
+		.mask = math::clamp(mask, 0.0f, 1.0f),
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.edge_dist = edge_dist,
+		.tilt = math::clamp(tilt, -1.0f, 1.0f),
+		.local_u = fu,
+		.local_v = cfv,
+	};
+}
+
+<* Evaluate one non-periodic 2D triplanar slice of variable-length masonry bricks. *>
+fn PatternSample pat_uneven_bricks_2d(
+	float u,
+	float v,
+	int plane_id,
+	float ratio,
+	float max_jitter,
+	float gap,
+	float bevel,
+	float vary,
+	uint seed) @local
+{
+	int row = (int)math::floor(v);
+	float fv = v - (float)row;
+	float shift = pat_hash2_f32(row, 0, plane_id, seed + 13u);
+	float u_shifted = u / ratio + shift;
+	return pat_uneven_bricks_eval(u_shifted, fv, row, plane_id, 0, ratio, max_jitter, gap, bevel, vary, seed);
+}
+
+<* Evaluate one 2D woven warp/weft slice (`per > 0` wraps indices periodically modulo `per`). *>
+fn PatternSample pat_weave_2d(
+	float u,
+	float v,
+	int plane_id,
+	int per,
+	float width,
+	int st,
+	float bevel,
+	float vary,
+	uint seed) @local
+{
+	int col = (int)math::floor(u);
+	int row = (int)math::floor(v);
+	float fu = u - (float)col;
+	float fv = v - (float)row;
+
+	int wcol = per > 0 ? kmath::wrap_period_i(col, per) : col;
+	int wrow = per > 0 ? kmath::wrap_period_i(row, per) : row;
+
+	// Floor division ensures over/under parity never mirrors across zero on negative coords.
+	int block_c = pat_floor_div(wcol, st);
+	int block_r = pat_floor_div(wrow, st);
+	bool warp_over = ((block_c + block_r) & 1) == 0;
+
+	float half_w = width * 0.5f;
+	float bevel_w = math::min(bevel, half_w);
+	float aa = math::min(half_w * 0.05f, 0.004f);
+
+	float warp_d = half_w - math::abs(fu - 0.5f);
+	float weft_d = half_w - math::abs(fv - 0.5f);
+	float warp_mask = kmath::smoothstep_f(0.0f, aa, warp_d);
+	float weft_mask = kmath::smoothstep_f(0.0f, aa, weft_d);
+	float warp_prof = bevel_w > 1e-5f ? kmath::smoothstep_f(0.0f, bevel_w, warp_d) : warp_mask;
+	float weft_prof = bevel_w > 1e-5f ? kmath::smoothstep_f(0.0f, bevel_w, weft_d) : weft_mask;
+
+	// Continuous sine wave across alternating over/under blocks keeps height and slope C-infinity.
+	float warp_along = ((float)(wrow - block_r * st) + fv) / (float)st;
+	float weft_along = ((float)(wcol - block_c * st) + fu) / (float)st;
+	float warp_sin = math::sin(warp_along * (float)math::PI);
+	float weft_sin = math::sin(weft_along * (float)math::PI);
+	float warp_arch = warp_over ? (0.5f + 0.5f * warp_sin) : (0.5f - 0.5f * warp_sin);
+	float weft_arch = warp_over ? (0.5f - 0.5f * weft_sin) : (0.5f + 0.5f * weft_sin);
+	float warp_slope = (warp_over ? 1.0f : -1.0f) * math::cos(warp_along * (float)math::PI);
+	float weft_slope = (warp_over ? -1.0f : 1.0f) * math::cos(weft_along * (float)math::PI);
+
+	// Key strand hashes along the thread's axis so each yarn has consistent ID and height.
+	float warp_id = pat_hash2_f32(wcol, 0, plane_id, seed + 17u);
+	float weft_id = pat_hash2_f32(0, wrow, plane_id, seed + 131u);
+	float warp_hvar = 1.0f - vary * 0.20f * (1.0f - pat_hash2_f32(wcol, 1, plane_id, seed + 53u));
+	float weft_hvar = 1.0f - vary * 0.20f * (1.0f - pat_hash2_f32(1, wrow, plane_id, seed + 173u));
+
+	float h_warp = warp_prof * (0.30f + 0.70f * warp_arch) * warp_hvar;
+	float h_weft = weft_prof * (0.30f + 0.70f * weft_arch) * weft_hvar;
+
+	float height = math::clamp(math::max(h_warp, h_weft), 0.0f, 1.0f);
+	float mask = math::clamp(math::max(warp_mask, weft_mask), 0.0f, 1.0f);
+
+	bool warp_wins = (h_warp > 0.0f || h_weft > 0.0f) ? (h_warp >= h_weft) : (warp_d >= weft_d);
+	float cell_id;
+	float edge_dist;
+	float tilt;
+	float local_u;
+	float local_v;
+	if (warp_wins)
+	{
+		cell_id = warp_id;
+		edge_dist = math::clamp(warp_d / math::max(half_w, 1e-5f), 0.0f, 1.0f);
+		tilt = math::clamp(warp_slope * warp_mask, -1.0f, 1.0f);
+		local_u = math::clamp(warp_along, 0.0f, 1.0f);
+		local_v = math::clamp((fu - (0.5f - half_w)) / math::max(width, 1e-4f), 0.0f, 1.0f);
+	}
+	else
+	{
+		cell_id = weft_id;
+		edge_dist = math::clamp(weft_d / math::max(half_w, 1e-5f), 0.0f, 1.0f);
+		tilt = math::clamp(weft_slope * weft_mask, -1.0f, 1.0f);
+		local_u = math::clamp(weft_along, 0.0f, 1.0f);
+		local_v = math::clamp((fv - (0.5f - half_w)) / math::max(width, 1e-4f), 0.0f, 1.0f);
+	}
+
+	return {
+		.height = height,
+		.mask = mask,
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.edge_dist = edge_dist,
+		.tilt = tilt,
+		.local_u = local_u,
+		.local_v = local_v,
+	};
+}
+
+<* Blend active triplanar samples while keeping `cell_id`, `local_u`, and `local_v` on the dominant axis. *>
 fn PatternSample pat_combine_triplanar(
 	Vec3f w,
 	bool has_x,
@@ -347,7 +578,7 @@ fn PatternSample pat_combine_triplanar(
 	bool has_y,
 	PatternSample sy,
 	bool has_z,
-	PatternSample sz_sample) @local @inline
+	PatternSample sz_sample) @private @inline
 {
 	float w_sum = 0.0f;
 	float height = 0.0f;
@@ -355,6 +586,8 @@ fn PatternSample pat_combine_triplanar(
 	float edge_dist = 0.0f;
 	float tilt = 0.0f;
 	float cell_id = 0.0f;
+	float local_u = 0.0f;
+	float local_v = 0.0f;
 	float best_w = -1.0f;
 
 	if (has_x)
@@ -368,6 +601,8 @@ fn PatternSample pat_combine_triplanar(
 		{
 			best_w = w.x;
 			cell_id = sx.cell_id;
+			local_u = sx.local_u;
+			local_v = sx.local_v;
 		}
 	}
 	if (has_y)
@@ -381,6 +616,8 @@ fn PatternSample pat_combine_triplanar(
 		{
 			best_w = w.y;
 			cell_id = sy.cell_id;
+			local_u = sy.local_u;
+			local_v = sy.local_v;
 		}
 	}
 	if (has_z)
@@ -393,6 +630,8 @@ fn PatternSample pat_combine_triplanar(
 		if (w.z > best_w)
 		{
 			cell_id = sz_sample.cell_id;
+			local_u = sz_sample.local_u;
+			local_v = sz_sample.local_v;
 		}
 	}
 
@@ -403,6 +642,8 @@ fn PatternSample pat_combine_triplanar(
 		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
 		.edge_dist = math::clamp(edge_dist * inv_w, 0.0f, 1.0f),
 		.tilt = math::clamp(tilt * inv_w, -1.0f, 1.0f),
+		.local_u = math::clamp(local_u, 0.0f, 1.0f),
+		.local_v = math::clamp(local_v, 0.0f, 1.0f),
 	};
 }
 
@@ -507,6 +748,8 @@ fn PatternSample voronoi3(
 		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
 		.edge_dist = edge_dist,
 		.tilt = tilt,
+		.local_u = math::clamp(0.5f + hit.offset.x * 0.85f, 0.0f, 1.0f),
+		.local_v = math::clamp(0.5f + hit.offset.z * 0.85f, 0.0f, 1.0f),
 	};
 }
 
@@ -625,7 +868,110 @@ fn PatternSample cracks3(
 		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
 		.edge_dist = edge_dist,
 		.tilt = tilt,
+		.local_u = math::clamp(0.5f + hit.offset.x * 0.85f, 0.0f, 1.0f),
+		.local_v = math::clamp(0.5f + hit.offset.z * 0.85f, 0.0f, 1.0f),
 	};
+}
+
+<*
+ Evaluate a triplanar variable-length masonry/stonework grid in 3D Y-up space.
+
+ @param pos : "3D sample position"
+ @param normal : "Surface normal controlling triplanar projection"
+ @param scale : "Course frequency (rows per unit; values `<= 0` fall back to `1e-4`)"
+ @param ratio : "Average horizontal-to-vertical brick aspect ratio clamped `>= 0.1`"
+ @param min_len : "Minimum relative stone length clamped to `[0.2, 1.0]`"
+ @param max_len : "Maximum relative stone length clamped to `[min_len, 2.5]`"
+ @param gap : "Uniform mortar width clamped to `[0, 0.45]`"
+ @param bevel : "Chamfer transition width from mortar edge to brick face clamped to `[0, 0.45]`"
+ @param vary : "Per-stone elevation and planar tilt strength clamped to `[0, 1]`"
+ @param seed : "Deterministic hash seed"
+
+ @return "Multi-output pattern sample with per-brick `local_u`/`local_v` in `[0, 1]`"
+*>
+fn PatternSample uneven_bricks3(
+	Vec3f pos,
+	Vec3f normal,
+	float scale = 4.0f,
+	float ratio = 2.0f,
+	float min_len = 0.45f,
+	float max_len = 1.55f,
+	float gap = 0.05f,
+	float bevel = 0.08f,
+	float vary = 0.25f,
+	uint seed = 0)
+{
+	float sc = math::max(scale, 1e-4f);
+	float r = math::max(ratio, 0.1f);
+	float lo_l = math::clamp(min_len, 0.2f, 1.0f);
+	float hi_l = math::clamp(max_len, lo_l, 2.5f);
+	float max_jitter = math::clamp((hi_l - lo_l) / math::max(hi_l + lo_l, 0.01f), 0.0f, 0.42f);
+	float g = math::clamp(gap, 0.0f, 0.45f);
+	float b = math::clamp(bevel, 0.0f, 0.45f);
+	float v_amt = math::clamp(vary, 0.0f, 1.0f);
+
+	Vec3f p = pos * sc;
+	Vec3f w = pat_triplanar_weights(normal);
+
+	bool has_x = w.x > 1e-5f;
+	bool has_y = w.y > 1e-5f;
+	bool has_z = w.z > 1e-5f;
+
+	PatternSample sx;
+	PatternSample sy;
+	PatternSample sz_sample;
+	if (has_x) sx = pat_uneven_bricks_2d(p.z, p.y, 0, r, max_jitter, g, b, v_amt, seed);
+	if (has_y) sy = pat_uneven_bricks_2d(p.x, p.z, 1, r, max_jitter, g, b, v_amt, seed);
+	if (has_z) sz_sample = pat_uneven_bricks_2d(p.x, p.y, 2, r, max_jitter, g, b, v_amt, seed);
+
+	return pat_combine_triplanar(w, has_x, sx, has_y, sy, has_z, sz_sample);
+}
+
+<*
+ Evaluate a triplanar woven warp/weft fabric or basket weave pattern in 3D Y-up space.
+
+ @param pos : "3D sample position"
+ @param normal : "Surface normal controlling triplanar projection"
+ @param scale : "Thread frequency (strands per unit; values `<= 0` fall back to `1e-4`)"
+ @param width : "Strand width fraction of a cell clamped to `[0.15, 0.98]`"
+ @param stitch : "Cells per over/under span clamped to `1..4` (`1` plain weave, `2` basket)"
+ @param bevel : "Cross-section rounding width clamped to `[0, 0.5]`"
+ @param vary : "Per-strand elevation variation strength clamped to `[0, 1]`"
+ @param seed : "Deterministic hash seed"
+
+ @return "Multi-output pattern sample with arched strands, open gaps, and strand-aligned local UVs"
+*>
+fn PatternSample weave_grid3(
+	Vec3f pos,
+	Vec3f normal,
+	float scale = 12.0f,
+	float width = 0.72f,
+	int stitch = 1,
+	float bevel = 0.25f,
+	float vary = 0.15f,
+	uint seed = 0)
+{
+	float sc = math::max(scale, 1e-4f);
+	float wd = math::clamp(width, 0.15f, 0.98f);
+	int st = math::clamp(stitch, 1, 4);
+	float b = math::clamp(bevel, 0.0f, 0.5f);
+	float v_amt = math::clamp(vary, 0.0f, 1.0f);
+
+	Vec3f p = pos * sc;
+	Vec3f w = pat_triplanar_weights(normal);
+
+	bool has_x = w.x > 1e-5f;
+	bool has_y = w.y > 1e-5f;
+	bool has_z = w.z > 1e-5f;
+
+	PatternSample sx;
+	PatternSample sy;
+	PatternSample sz_sample;
+	if (has_x) sx = pat_weave_2d(p.z, p.y, 0, 0, wd, st, b, v_amt, seed);
+	if (has_y) sy = pat_weave_2d(p.x, p.z, 1, 0, wd, st, b, v_amt, seed);
+	if (has_z) sz_sample = pat_weave_2d(p.x, p.y, 2, 0, wd, st, b, v_amt, seed);
+
+	return pat_combine_triplanar(w, has_x, sx, has_y, sy, has_z, sz_sample);
 }
 
 // ---------------------------------------------------------------------------
@@ -798,6 +1144,8 @@ fn PatternSample tile_grid_tile(
 		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
 		.edge_dist = edge_dist,
 		.tilt = math::clamp(tilt, -1.0f, 1.0f),
+		.local_u = math::clamp(fu, 0.0f, 1.0f),
+		.local_v = math::clamp(fv, 0.0f, 1.0f),
 	};
 }
 
@@ -851,6 +1199,8 @@ fn PatternSample voronoi_tile(
 		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
 		.edge_dist = edge_dist,
 		.tilt = tilt,
+		.local_u = math::clamp(0.5f + hit.offset.x * 0.85f, 0.0f, 1.0f),
+		.local_v = math::clamp(0.5f + hit.offset.y * 0.85f, 0.0f, 1.0f),
 	};
 }
 
@@ -968,6 +1318,8 @@ fn PatternSample planks_tile(
 		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
 		.edge_dist = edge_dist,
 		.tilt = math::clamp(tilt, -1.0f, 1.0f),
+		.local_u = math::clamp(fu, 0.0f, 1.0f),
+		.local_v = math::clamp(fv, 0.0f, 1.0f),
 	};
 }
 
@@ -1035,7 +1387,109 @@ fn PatternSample cracks_tile(
 		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
 		.edge_dist = edge_dist,
 		.tilt = tilt,
+		.local_u = math::clamp(0.5f + hit.offset.x * 0.85f, 0.0f, 1.0f),
+		.local_v = math::clamp(0.5f + hit.offset.y * 0.85f, 0.0f, 1.0f),
 	};
+}
+
+<*
+ Evaluate a seamless 2D-tileable (`(u=pos.x, v=pos.z)` periodic modulo 1) variable-length masonry grid.
+
+ Snaps course count and column count to positive integers and wraps jittered vertical joints
+ modulo `cols` for exact periodicity on all 7 output channels.
+
+ @param pos : "Sample coordinate (uses `pos.x` and `pos.z` modulo 1)"
+ @param scale : "Target course count across `[0, 1)` (snapped to a positive integer)"
+ @param ratio : "Target average brick aspect ratio clamped `>= 0.1`"
+ @param min_len : "Minimum relative stone length clamped to `[0.2, 1.0]`"
+ @param max_len : "Maximum relative stone length clamped to `[min_len, 2.5]`"
+ @param gap : "Uniform mortar width clamped to `[0, 0.45]`"
+ @param bevel : "Chamfer transition width from mortar edge to brick face clamped to `[0, 0.45]`"
+ @param vary : "Per-stone elevation and planar tilt strength clamped to `[0, 1]`"
+ @param seed : "Deterministic hash seed"
+
+ @return "Periodic multi-output pattern sample with exact wrap on all fields"
+*>
+fn PatternSample uneven_bricks_tile(
+	Vec3f pos,
+	float scale = 4.0f,
+	float ratio = 2.0f,
+	float min_len = 0.45f,
+	float max_len = 1.55f,
+	float gap = 0.05f,
+	float bevel = 0.08f,
+	float vary = 0.25f,
+	uint seed = 0)
+{
+	float sc = math::max(scale, 1e-4f);
+	float r = math::max(ratio, 0.1f);
+	float lo_l = math::clamp(min_len, 0.2f, 1.0f);
+	float hi_l = math::clamp(max_len, lo_l, 2.5f);
+	float max_jitter = math::clamp((hi_l - lo_l) / math::max(hi_l + lo_l, 0.01f), 0.0f, 0.42f);
+	float g = math::clamp(gap, 0.0f, 0.45f);
+	float b = math::clamp(bevel, 0.0f, 0.45f);
+	float v_amt = math::clamp(vary, 0.0f, 1.0f);
+
+	int rows = kmath::snap_period(sc);
+	int cols = math::max(1, kmath::snap_period(sc / r));
+	float eff_ratio = (float)rows / (float)cols;
+	float fcols = (float)cols;
+
+	float ux = kmath::fract_f(pos.x);
+	float uz = kmath::fract_f(pos.z);
+
+	float v_scaled = uz * (float)rows;
+	int row = (int)math::floor(v_scaled);
+	float fv = v_scaled - (float)row;
+	int wrow = kmath::wrap_period_i(row, rows);
+
+	float shift = pat_hash2_f32(wrow, 0, 1, seed + 13u);
+	float u_raw = ux * fcols + shift;
+	float u_shifted = u_raw - math::floor(u_raw / fcols) * fcols;
+	if (u_shifted < 0.0f || u_shifted >= fcols) u_shifted = 0.0f;
+
+	return pat_uneven_bricks_eval(u_shifted, fv, wrow, 1, cols, eff_ratio, max_jitter, g, b, v_amt, seed);
+}
+
+<*
+ Evaluate a seamless 2D-tileable (`(u=pos.x, v=pos.z)` periodic modulo 1) warp/weft weave pattern.
+
+ Snaps the repeat period to a positive multiple of `2 * stitch` so over/under parity wraps
+ seamlessly across tile edges with zero discontinuity.
+
+ @param pos : "Sample coordinate (uses `pos.x` and `pos.z` modulo 1)"
+ @param scale : "Target thread count across `[0, 1)` (snapped to a multiple of `2 * stitch`)"
+ @param width : "Strand width fraction of a cell clamped to `[0.15, 0.98]`"
+ @param stitch : "Cells per over/under span clamped to `1..4` (`1` plain weave, `2` basket)"
+ @param bevel : "Cross-section rounding width clamped to `[0, 0.5]`"
+ @param vary : "Per-strand elevation variation strength clamped to `[0, 1]`"
+ @param seed : "Deterministic hash seed"
+
+ @return "Periodic multi-output pattern sample with exact wrap on all fields"
+*>
+fn PatternSample weave_grid_tile(
+	Vec3f pos,
+	float scale = 12.0f,
+	float width = 0.72f,
+	int stitch = 1,
+	float bevel = 0.25f,
+	float vary = 0.15f,
+	uint seed = 0)
+{
+	float sc = math::max(scale, 1e-4f);
+	float wd = math::clamp(width, 0.15f, 0.98f);
+	int st = math::clamp(stitch, 1, 4);
+	float b = math::clamp(bevel, 0.0f, 0.5f);
+	float v_amt = math::clamp(vary, 0.0f, 1.0f);
+
+	int step = 2 * st;
+	int raw_per = kmath::snap_period(sc);
+	int per = math::max(1, (raw_per + st) / step) * step;
+	float fper = (float)per;
+
+	float u = kmath::fract_f(pos.x) * fper;
+	float v = kmath::fract_f(pos.z) * fper;
+	return pat_weave_2d(u, v, 1, per, wd, st, b, v_amt, seed);
 }
 
 // ---------------------------------------------------------------------------

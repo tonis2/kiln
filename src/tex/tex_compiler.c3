@@ -81,6 +81,8 @@ struct TexSym @local
 	float const_scalar;
 	Vec4f const_color;
 	String str_val;
+	bool has_spatial_pass;
+	uint spatial_pass_idx;
 	lang::Program* def_ast;
 	lang::ExprId def_expr;
 	sz def_sym_floor;
@@ -110,6 +112,7 @@ struct TexCompiler @local
 	uint next_preg;
 	ushort mreg_used;
 	int warp_depth;
+	int fallback_depth;
 	int macro_depth;
 	int reemit_depth;
 	int infer_depth;
@@ -592,6 +595,10 @@ fn bool is_pattern_callee(String name) @local
 		case "planks":
 		case "cracks":
 		case "wood_grain":
+		case "uneven_bricks":
+		case "weave_grid":
+		case "tiler":
+		case "splatter":
 			return true;
 		default:
 			return false;
@@ -812,6 +819,30 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 						return t == TY_COLOR ? TY_COLOR : TY_SCALAR;
 					}
 					return TY_SCALAR;
+				case "cell_uv":
+					lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
+					lang::ExprId target_id = lang::NO_EXPR;
+					foreach (arg : args)
+					{
+						if (arg.name == "target")
+						{
+							target_id = arg.value;
+							break;
+						}
+						if (arg.name.len == 0 && target_id == lang::NO_EXPR)
+						{
+							target_id = arg.value;
+						}
+					}
+					if (target_id != lang::NO_EXPR)
+					{
+						self.infer_depth++;
+						TexExprType t = self.infer_expr_type(target_id);
+						self.infer_depth--;
+						if (t == TY_COLOR) return TY_COLOR;
+						if (t == TY_PATTERN) return TY_PATTERN;
+					}
+					return TY_SCALAR;
 				default:
 					if (try m = self.find_macro(callee))
 					{
@@ -835,6 +866,9 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 				case "hsl":
 				case "tint":
 					return TY_COLOR;
+				case "tiler":
+				case "splatter":
+					return TY_PATTERN;
 				case "invert":
 				case "levels":
 				case "hist_scan":
@@ -845,12 +879,28 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 				case "height_curv":
 				case "height_ao":
 				case "bevel_map":
+				case "dir_blur":
+				case "edge_detect":
+				case "dilate":
+				case "erode":
+				case "buffer":
+				case "sd_union":
+				case "sd_sub":
+				case "sd_intersect":
+				case "sd_smin":
+				case "sd_smax":
+				case "sd_annular":
+				case "sd_show":
 					return TY_SCALAR;
 				case "blend":
 				case "warp":
 				case "dir_warp":
 				case "slope_blur":
 					return lhs_ty == TY_COLOR ? TY_COLOR : TY_SCALAR;
+				case "cell_uv":
+					if (lhs_ty == TY_COLOR) return TY_COLOR;
+					if (lhs_ty == TY_PATTERN) return TY_PATTERN;
+					return TY_SCALAR;
 				default:
 					if (try m = self.find_macro(callee))
 					{
@@ -1454,28 +1504,355 @@ fn void? TexCompiler.emit_pattern_call(&self, lang::Expr* e, int pat_slot, int f
 			self.cur_sstack -= (pat_slot >= 0 ? 5 : 4);
 			self.emit({ .op = EVAL_WOOD_GRAIN, .target = pat_slot, .aux = field_idx });
 
+		case "uneven_bricks":
+			lang::ExprId[8] slots = {
+				lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+				lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+			};
+			float[8] defs = { 4.0f, 2.0f, 0.45f, 1.55f, 0.05f, 0.08f, 0.25f, 0.0f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 8) { self.fail(e, "Too many arguments to 'uneven_bricks'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "scale":   idx = 0;
+						case "ratio":   idx = 1;
+						case "min_len": idx = 2;
+						case "max_len": idx = 3;
+						case "gap":     idx = 4;
+						case "bevel":   idx = 5;
+						case "vary":    idx = 6;
+						case "seed":    idx = 7;
+						default:
+							self.fail_fmt(e, "Unknown uneven_bricks() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 8; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= (pat_slot >= 0 ? 8 : 7);
+			self.emit({ .op = EVAL_UNEVEN_BRICKS, .target = pat_slot, .aux = field_idx });
+
+		case "weave_grid":
+			lang::ExprId[6] slots = {
+				lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+				lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+			};
+			float[6] defs = { 12.0f, 0.72f, 1.0f, 0.25f, 0.15f, 0.0f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 6) { self.fail(e, "Too many arguments to 'weave_grid'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "scale":  idx = 0;
+						case "width":  idx = 1;
+						case "stitch": idx = 2;
+						case "bevel":  idx = 3;
+						case "vary":   idx = 4;
+						case "seed":   idx = 5;
+						default:
+							self.fail_fmt(e, "Unknown weave_grid() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 6; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= (pat_slot >= 0 ? 6 : 5);
+			self.emit({ .op = EVAL_WEAVE_GRID, .target = pat_slot, .aux = field_idx });
+
 		default:
 			self.fail_fmt(e, "Expected pattern generator, got '%s'", callee);
 			return TEX_COMPILE_ERROR~;
 	}
 }
 
+fn void? TexCompiler.emit_scatter_call(
+	&self,
+	lang::Expr* e,
+	lang::CallArg[] args,
+	bool has_piped,
+	lang::ExprId piped_expr,
+	int pat_slot,
+	int field_idx)
+{
+	bool is_splatter = e.call.callee == "splatter";
+	String callee = e.call.callee;
+	self.uses_ctx = true;
+
+	lang::ExprId stamp_id = has_piped ? piped_expr : lang::NO_EXPR;
+	lang::ExprId[10] slots = {
+		lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+		lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+	};
+	float[10] defs = is_splatter
+		? (float[10]){ 6.0f, 3.0f, 0.65f, 0.65f, 0.0f, 180.0f, 0.35f, 0.35f, 0.15f, 0.0f }
+		: (float[10]){ 4.0f, 4.0f, 0.70f, 0.15f, 0.0f,   0.0f, 0.15f, 0.25f, 0.12f, 0.0f };
+
+	sz pos = has_piped ? 1 : 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos == 0)
+			{
+				stamp_id = arg.value;
+				pos++;
+				continue;
+			}
+			sz idx = pos - 1;
+			if (idx >= 10)
+			{
+				self.fail_fmt(e, "Too many arguments to '%s'", callee);
+				return TEX_COMPILE_ERROR~;
+			}
+			slots[idx] = arg.value;
+			pos++;
+			continue;
+		}
+		if (arg.name == "shape" || arg.name == "stamp")
+		{
+			if (has_piped)
+			{
+				self.fail_fmt(e, "%s() already received a piped stamp input", callee);
+				return TEX_COMPILE_ERROR~;
+			}
+			stamp_id = arg.value;
+			continue;
+		}
+		sz idx;
+		if (is_splatter)
+		{
+			switch (arg.name)
+			{
+				case "count":        idx = 0;
+				case "layers":       idx = 1;
+				case "density":      idx = 2;
+				case "scale":        idx = 3;
+				case "rot":
+				case "rot_deg":
+				case "angle":        idx = 4;
+				case "rot_jitter":   idx = 5;
+				case "scale_jitter": idx = 6;
+				case "vary":         idx = 7;
+				case "bevel":        idx = 8;
+				case "seed":         idx = 9;
+				default:
+					self.fail_fmt(e, "Unknown splatter() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+			}
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "cols":
+				case "x":            idx = 0;
+				case "rows":
+				case "y":            idx = 1;
+				case "scale":        idx = 2;
+				case "jitter":
+				case "pos_jitter":   idx = 3;
+				case "rot":
+				case "rot_deg":
+				case "angle":        idx = 4;
+				case "rot_jitter":   idx = 5;
+				case "scale_jitter": idx = 6;
+				case "vary":         idx = 7;
+				case "bevel":        idx = 8;
+				case "seed":         idx = 9;
+				default:
+					self.fail_fmt(e, "Unknown tiler() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+			}
+		}
+		slots[idx] = arg.value;
+	}
+
+	bool use_builtin = stamp_id == lang::NO_EXPR;
+	StampShape shape = is_splatter ? DOME : CIRCLE;
+	if (!use_builtin && self.infer_expr_type(stamp_id) == TY_STRING)
+	{
+		String sname = self.resolve_string_arg(stamp_id, "stamp shape")!;
+		StampShape? parsed = parse_stamp_shape(sname);
+		if (catch parsed)
+		{
+			self.fail_fmt(
+				self.ast.expr(stamp_id),
+				"Unknown stamp shape '%s' (expected circle, box, hex, ring, capsule, cross, or dome)",
+				sname);
+			return TEX_COMPILE_ERROR~;
+		}
+		shape = parsed;
+		use_builtin = true;
+	}
+
+	if (use_builtin)
+	{
+		for (sz i = 0; i < 10; i++)
+		{
+			if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+		}
+		self.cur_sstack -= (pat_slot >= 0 ? 10 : 9);
+		self.emit({
+			.op = is_splatter ? EVAL_SPLATTER : EVAL_TILER,
+			.target = pat_slot,
+			.aux = ((int)shape.ordinal << 3) | (field_idx & 7),
+		});
+		return;
+	}
+
+	TexExprRef[10] refs;
+	for (sz i = 0; i < 10; i++)
+	{
+		refs[i] = slots[i] != lang::NO_EXPR
+			? self.compile_scalar(slots[i])!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = defs[i] };
+	}
+
+	TexScatterDesc desc = {
+		.is_splatter = is_splatter,
+		.cols = refs[0],
+		.rows = is_splatter ? refs[0] : refs[1],
+		.layers = is_splatter ? refs[1] : (TexExprRef){ .valid = true, .is_const = true, .const_val = 1.0f },
+		.density = is_splatter ? refs[2] : (TexExprRef){ .valid = true, .is_const = true, .const_val = 1.0f },
+		.scale = is_splatter ? refs[3] : refs[2],
+		.pos_jitter = is_splatter ? (TexExprRef){ .valid = true, .is_const = true, .const_val = 0.45f } : refs[3],
+		.rot_deg = refs[4],
+		.rot_jitter = refs[5],
+		.scale_jitter = refs[6],
+		.vary = refs[7],
+		.seed_off = refs[9],
+	};
+
+	// Re-emit local bindings inside the custom stamp so each scatter instance evaluates in cell-local UV space.
+	self.warp_depth++;
+	desc.stamp_expr = self.compile_scalar(stamp_id)!;
+	self.warp_depth--;
+
+	int sidx = (int)self.prog.scatters.len();
+	self.prog.scatters.push(desc);
+	self.prog.is_procedural = true;
+	if (pat_slot < 0)
+	{
+		self.push_sstack(e, 1)!;
+		self.emit({ .op = EVAL_SCATTER, .target = sidx, .aux = -(field_idx + 1) });
+	}
+	else
+	{
+		self.emit({ .op = EVAL_SCATTER, .target = sidx, .aux = pat_slot });
+	}
+}
+
+fn TexExprRef? TexCompiler.compile_pattern_slice(&self, lang::ExprId id, int pat_slot, int field_idx)
+{
+	List {TexExprOp} local_ops;
+	local_ops.init(self.prog.allocator);
+	defer local_ops.free();
+
+	List {TexExprOp}* prev_buf = self.cur_buf;
+	bool prev_uses_ctx = self.uses_ctx;
+	sz prev_sstack = self.cur_sstack;
+	sz prev_cstack = self.cur_cstack;
+
+	self.cur_buf = &local_ops;
+	self.uses_ctx = false;
+	self.cur_sstack = 0;
+	self.cur_cstack = 0;
+	defer
+	{
+		self.cur_buf = prev_buf;
+		self.uses_ctx = prev_uses_ctx;
+		self.cur_sstack = prev_sstack;
+		self.cur_cstack = prev_cstack;
+	}
+
+	self.emit_pattern_expr(id, pat_slot, field_idx)!;
+	self.prog.is_procedural = true;
+	return self.commit_code_slice(&local_ops);
+}
+
 fn void? TexCompiler.emit_pattern_expr(&self, lang::ExprId id, int pat_slot, int field_idx)
 {
 	lang::Expr* e = self.ast.expr(id);
-	if (e.kind == CALL && is_pattern_callee(e.call.callee))
-	{
-		self.emit_pattern_call(e, pat_slot, field_idx)!;
-		return;
-	}
 	if (e.kind == CALL)
 	{
-		if (try m = self.find_macro(e.call.callee))
+		String callee = e.call.callee;
+		lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
+		if (callee == "cell_uv")
 		{
-			lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
-			self.expand_macro_as_pattern(e, m, args, pat_slot, field_idx)!;
+			self.emit_cell_uv_pattern(e, args, has_piped: false, piped_expr: lang::NO_EXPR, pat_slot: pat_slot, field_idx: field_idx)!;
 			return;
 		}
+		if (callee == "tiler" || callee == "splatter")
+		{
+			self.emit_scatter_call(e, args, has_piped: false, piped_expr: lang::NO_EXPR, pat_slot: pat_slot, field_idx: field_idx)!;
+			return;
+		}
+		if (is_pattern_callee(callee))
+		{
+			self.emit_pattern_call(e, pat_slot, field_idx)!;
+			return;
+		}
+		if (try m = self.find_macro(callee))
+		{
+			self.expand_macro_as_pattern(e, m, args, false, lang::NO_EXPR, pat_slot, field_idx)!;
+			return;
+		}
+	}
+	if (e.kind == PIPE)
+	{
+		lang::Expr* rhs = self.ast.expr(e.pipe.right);
+		if (rhs.kind != CALL)
+		{
+			self.fail(rhs, "Pipe stage must be a function call");
+			return TEX_COMPILE_ERROR~;
+		}
+		String callee = rhs.call.callee;
+		lang::CallArg[] args = self.ast.call_arg_slice(rhs.call.arg_start, rhs.call.arg_count);
+		if (callee == "cell_uv")
+		{
+			self.emit_cell_uv_pattern(rhs, args, has_piped: true, piped_expr: e.pipe.left, pat_slot: pat_slot, field_idx: field_idx)!;
+			return;
+		}
+		if (callee == "tiler" || callee == "splatter")
+		{
+			self.emit_scatter_call(rhs, args, has_piped: true, piped_expr: e.pipe.left, pat_slot: pat_slot, field_idx: field_idx)!;
+			return;
+		}
+		if (try m = self.find_macro(callee))
+		{
+			self.expand_macro_as_pattern(rhs, m, args, true, e.pipe.left, pat_slot, field_idx)!;
+			return;
+		}
+		self.fail_fmt(rhs, "Unknown pattern pipe stage '%s'", callee);
+		return TEX_COMPILE_ERROR~;
 	}
 	if (e.kind == IDENT)
 	{
@@ -1527,7 +1904,7 @@ fn void? TexCompiler.emit_pattern_expr(&self, lang::ExprId id, int pat_slot, int
 		self.emit_pattern_expr(e.block.result, pat_slot, field_idx)!;
 		return;
 	}
-	self.fail(e, "Expected a pattern node (tile_grid, voronoi, planks, cracks, or wood_grain)");
+	self.fail(e, "Expected a pattern node (tile_grid, voronoi, planks, cracks, wood_grain, uneven_bricks, weave_grid, tiler, splatter, or cell_uv)");
 	return TEX_COMPILE_ERROR~;
 }
 
@@ -2020,6 +2397,224 @@ fn void? TexCompiler.emit_warp_call(
 	self.emit({ .op = EVAL_WARP, .target = widx });
 }
 
+struct CellUvArgs @local
+{
+	lang::ExprId target_id;
+	lang::ExprId pat_id;
+	lang::ExprId rot_id;
+	lang::ExprId jrot_id;
+	lang::ExprId joff_id;
+	lang::ExprId jscale_id;
+	lang::ExprId scale_id;
+}
+
+fn CellUvArgs? TexCompiler.parse_cell_uv_args(
+	&self,
+	lang::Expr* e,
+	lang::CallArg[] args,
+	bool has_piped,
+	lang::ExprId piped_expr)
+{
+	CellUvArgs out = {
+		.target_id = has_piped ? piped_expr : lang::NO_EXPR,
+		.pat_id = lang::NO_EXPR,
+		.rot_id = lang::NO_EXPR,
+		.jrot_id = lang::NO_EXPR,
+		.joff_id = lang::NO_EXPR,
+		.jscale_id = lang::NO_EXPR,
+		.scale_id = lang::NO_EXPR,
+	};
+
+	sz pos = has_piped ? 1 : 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: out.target_id = arg.value;
+				case 1: out.pat_id = arg.value;
+				case 2: out.rot_id = arg.value;
+				case 3: out.jrot_id = arg.value;
+				case 4: out.joff_id = arg.value;
+				case 5: out.jscale_id = arg.value;
+				case 6: out.scale_id = arg.value;
+				default:
+					self.fail(e, "Too many positional arguments to 'cell_uv'");
+					return TEX_COMPILE_ERROR~;
+			}
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "target":
+				if (has_piped)
+				{
+					self.fail(e, "cell_uv() already received a piped target input");
+					return TEX_COMPILE_ERROR~;
+				}
+				out.target_id = arg.value;
+			case "pat":
+			case "pattern":
+				out.pat_id = arg.value;
+			case "rot":
+			case "rot_deg":
+			case "angle":
+				out.rot_id = arg.value;
+			case "jitter_rot":
+			case "rot_jitter":
+				out.jrot_id = arg.value;
+			case "jitter_offset":
+			case "offset":
+				out.joff_id = arg.value;
+			case "jitter_scale":
+			case "scale_jitter":
+				out.jscale_id = arg.value;
+			case "scale":
+				out.scale_id = arg.value;
+			default:
+				self.fail_fmt(e, "Unknown cell_uv() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	if (out.target_id == lang::NO_EXPR || out.pat_id == lang::NO_EXPR)
+	{
+		self.fail(e, "cell_uv() requires target and pattern arguments");
+		return TEX_COMPILE_ERROR~;
+	}
+	return out;
+}
+
+fn int? TexCompiler.resolve_cell_uv_pat_reg(&self, lang::ExprId pat_id)
+{
+	lang::Expr* pe = self.ast.expr(pat_id);
+	if (pe.kind == IDENT && self.warp_depth == 0)
+	{
+		if (try sym = self.find_sym(pe.name))
+		{
+			if (sym.kind == SYM_PATTERN)
+			{
+				return (int)sym.reg;
+			}
+		}
+	}
+	uint tmp_preg = self.alloc_preg(pe)!;
+	self.emit_pattern_expr(pat_id, (int)tmp_preg, 0)!;
+	return (int)tmp_preg;
+}
+
+fn void? TexCompiler.emit_cell_uv_call(
+	&self,
+	lang::Expr* e,
+	lang::CallArg[] args,
+	bool has_piped,
+	lang::ExprId piped_expr,
+	bool is_color)
+{
+	self.uses_ctx = true;
+	CellUvArgs ca = self.parse_cell_uv_args(e, args, has_piped, piped_expr)!;
+	int pat_reg = self.resolve_cell_uv_pat_reg(ca.pat_id)!;
+
+	TexWarpDesc desc = {
+		.kind = is_color ? CELL_UV_COLOR : CELL_UV_SCALAR,
+		.pat_reg = pat_reg,
+		.rot_deg = ca.rot_id != lang::NO_EXPR
+			? self.compile_scalar(ca.rot_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 0.0f },
+		.jitter_rot = ca.jrot_id != lang::NO_EXPR
+			? self.compile_scalar(ca.jrot_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 0.0f },
+		.jitter_offset = ca.joff_id != lang::NO_EXPR
+			? self.compile_scalar(ca.joff_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 1.0f },
+		.jitter_scale = ca.jscale_id != lang::NO_EXPR
+			? self.compile_scalar(ca.jscale_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 0.0f },
+		.uv_scale = ca.scale_id != lang::NO_EXPR
+			? self.compile_scalar(ca.scale_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 1.0f },
+	};
+
+	self.warp_depth++;
+	if (is_color)
+	{
+		TexColorVal tc = self.compile_color(ca.target_id)!;
+		if (!tc.is_dynamic)
+		{
+			int cidx = (int)self.prog.const_colors.len();
+			self.prog.const_colors.push(tc.const_color);
+			sz start = self.prog.code.len();
+			self.prog.code.push({ .op = PUSH_COLOR, .target = cidx });
+			desc.target = { .valid = true, .is_const = false, .start = (uint)start, .len = 1 };
+		}
+		else
+		{
+			desc.target = tc.expr;
+		}
+		if (tc.has_alpha) self.cur_color_has_alpha = true;
+	}
+	else
+	{
+		desc.target = self.compile_scalar(ca.target_id)!;
+	}
+	self.warp_depth--;
+
+	int widx = (int)self.prog.warps.len();
+	self.prog.warps.push(desc);
+	self.prog.is_procedural = true;
+	if (is_color) { self.push_cstack(e, 1)!; } else { self.push_sstack(e, 1)!; }
+	self.emit({ .op = EVAL_WARP, .target = widx });
+}
+
+fn void? TexCompiler.emit_cell_uv_pattern(
+	&self,
+	lang::Expr* e,
+	lang::CallArg[] args,
+	bool has_piped,
+	lang::ExprId piped_expr,
+	int pat_slot,
+	int field_idx)
+{
+	self.uses_ctx = true;
+	CellUvArgs ca = self.parse_cell_uv_args(e, args, has_piped, piped_expr)!;
+	int pat_reg = self.resolve_cell_uv_pat_reg(ca.pat_id)!;
+
+	TexWarpDesc desc = {
+		.kind = pat_slot >= 0 ? CELL_UV_PATTERN : CELL_UV_SCALAR,
+		.pat_reg = pat_reg,
+		.dst_preg = pat_slot >= 0 ? pat_slot : 0,
+		.rot_deg = ca.rot_id != lang::NO_EXPR
+			? self.compile_scalar(ca.rot_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 0.0f },
+		.jitter_rot = ca.jrot_id != lang::NO_EXPR
+			? self.compile_scalar(ca.jrot_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 0.0f },
+		.jitter_offset = ca.joff_id != lang::NO_EXPR
+			? self.compile_scalar(ca.joff_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 1.0f },
+		.jitter_scale = ca.jscale_id != lang::NO_EXPR
+			? self.compile_scalar(ca.jscale_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 0.0f },
+		.uv_scale = ca.scale_id != lang::NO_EXPR
+			? self.compile_scalar(ca.scale_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 1.0f },
+	};
+
+	self.warp_depth++;
+	desc.target = pat_slot >= 0
+		? self.compile_pattern_slice(ca.target_id, pat_slot, 0)!
+		: self.compile_pattern_slice(ca.target_id, -1, field_idx)!;
+	self.warp_depth--;
+
+	int widx = (int)self.prog.warps.len();
+	self.prog.warps.push(desc);
+	self.prog.is_procedural = true;
+	if (pat_slot < 0) self.push_sstack(e, 1)!;
+	self.emit({ .op = EVAL_WARP, .target = widx });
+}
+
 fn void? TexCompiler.emit_spatial_call(
 	&self,
 	lang::Expr* e,
@@ -2037,20 +2632,61 @@ fn void? TexCompiler.emit_spatial_call(
 		case "height_curv": op = HEIGHT_CURV; def_radius = 3.0f;
 		case "height_ao":   op = HEIGHT_AO; def_radius = 4.0f;
 		case "bevel_map":   op = BEVEL_MAP; def_radius = 3.0f;
+		case "dir_blur":    op = DIR_BLUR; def_radius = 6.0f;
+		case "edge_detect": op = EDGE_DETECT; def_radius = 2.0f;
+		case "dilate":      op = DILATE; def_radius = 3.0f;
+		case "erode":       op = ERODE; def_radius = 3.0f;
+		case "buffer":      op = CACHE; def_radius = 1.0f;
 		default: unreachable();
 	}
 
 	lang::ExprId input_id = has_piped ? piped_expr : lang::NO_EXPR;
 	lang::ExprId radius_id = lang::NO_EXPR;
 	lang::ExprId strength_id = lang::NO_EXPR;
+	lang::ExprId angle_id = lang::NO_EXPR;
+	lang::ExprId threshold_id = lang::NO_EXPR;
 
 	sz pos = 0;
 	foreach (arg : args)
 	{
 		if (arg.name.len == 0)
 		{
-			if (input_id == lang::NO_EXPR && pos == 0) { input_id = arg.value; pos++; }
-			else if (radius_id == lang::NO_EXPR) { radius_id = arg.value; pos++; }
+			if (input_id == lang::NO_EXPR && pos == 0)
+			{
+				input_id = arg.value;
+				pos++;
+			}
+			else if (op == CACHE)
+			{
+				self.fail_fmt(e, "Too many positional arguments to '%s'", callee);
+				return TEX_COMPILE_ERROR~;
+			}
+			else if (op == DIR_BLUR)
+			{
+				if (angle_id == lang::NO_EXPR) { angle_id = arg.value; pos++; }
+				else if (radius_id == lang::NO_EXPR) { radius_id = arg.value; pos++; }
+				else
+				{
+					self.fail_fmt(e, "Too many positional arguments to '%s'", callee);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			else if (op == EDGE_DETECT)
+			{
+				if (radius_id == lang::NO_EXPR) { radius_id = arg.value; pos++; }
+				else if (threshold_id == lang::NO_EXPR) { threshold_id = arg.value; pos++; }
+				else if (strength_id == lang::NO_EXPR) { strength_id = arg.value; pos++; }
+				else
+				{
+					self.fail_fmt(e, "Too many positional arguments to '%s'", callee);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			else if (radius_id == lang::NO_EXPR)
+			{
+				radius_id = arg.value;
+				pos++;
+			}
 			else if (strength_id == lang::NO_EXPR && (op == SHARPEN || op == HEIGHT_CURV || op == HEIGHT_AO))
 			{
 				strength_id = arg.value;
@@ -2072,10 +2708,37 @@ fn void? TexCompiler.emit_spatial_call(
 				case "x":
 					input_id = arg.value;
 				case "radius":
+					if (op == CACHE)
+					{
+						self.fail_fmt(e, "Unknown spatial filter argument '%s'", arg.name);
+						return TEX_COMPILE_ERROR~;
+					}
 					radius_id = arg.value;
+				case "width":
+					if (op != EDGE_DETECT)
+					{
+						self.fail_fmt(e, "Unknown spatial filter argument '%s'", arg.name);
+						return TEX_COMPILE_ERROR~;
+					}
+					radius_id = arg.value;
+				case "angle":
+					if (op != DIR_BLUR)
+					{
+						self.fail_fmt(e, "Unknown spatial filter argument '%s'", arg.name);
+						return TEX_COMPILE_ERROR~;
+					}
+					angle_id = arg.value;
+				case "threshold":
+				case "thresh":
+					if (op != EDGE_DETECT)
+					{
+						self.fail_fmt(e, "Unknown spatial filter argument '%s'", arg.name);
+						return TEX_COMPILE_ERROR~;
+					}
+					threshold_id = arg.value;
 				case "strength":
 				case "amount":
-					if (op == BLUR || op == BEVEL_MAP)
+					if (op == BLUR || op == BEVEL_MAP || op == DIR_BLUR || op == DILATE || op == ERODE || op == CACHE)
 					{
 						self.fail_fmt(e, "Unknown spatial filter argument '%s'", arg.name);
 						return TEX_COMPILE_ERROR~;
@@ -2118,22 +2781,51 @@ fn void? TexCompiler.emit_spatial_call(
 		strength = math::max(0.0f, sr.const_val);
 	}
 
-	// Inside a 3D warp or fallback re-emission, evaluate the scalar input directly instead of
-	// allocating a duplicate 2D UV spatial pass.
-	if (self.warp_depth > 0)
+	float angle = 0.0f;
+	if (angle_id != lang::NO_EXPR)
+	{
+		TexExprRef ar = self.compile_scalar(angle_id)!;
+		if (!ar.is_const)
+		{
+			self.fail_fmt(e, "%s(angle=...) must be a constant number", callee);
+			return TEX_COMPILE_ERROR~;
+		}
+		angle = ar.const_val;
+	}
+
+	float threshold = 0.15f;
+	if (threshold_id != lang::NO_EXPR)
+	{
+		TexExprRef tr = self.compile_scalar(threshold_id)!;
+		if (!tr.is_const)
+		{
+			self.fail_fmt(e, "%s(threshold=...) must be a constant number", callee);
+			return TEX_COMPILE_ERROR~;
+		}
+		threshold = math::clamp(tr.const_val, 0.005f, 1.0f);
+	}
+
+	// Inside fallback re-emission or non-buffer warp targets, evaluate scalar input directly
+	// instead of allocating duplicate 2D UV spatial passes.
+	if (self.fallback_depth > 0 || (self.warp_depth > 0 && op != CACHE))
 	{
 		self.emit_scalar_node(input_id)!;
 		return;
 	}
 
+	int prev_warp_depth = self.warp_depth;
+	self.warp_depth = 0;
 	TexExprRef input_ref = self.compile_scalar(input_id)!;
+
 	TexExprRef fallback_ref;
-	if (op == HEIGHT_CURV || op == HEIGHT_AO)
+	if (op == HEIGHT_CURV || op == HEIGHT_AO || op == EDGE_DETECT || op == CACHE)
 	{
-		self.warp_depth++;
+		self.warp_depth = prev_warp_depth > 0 ? prev_warp_depth : 1;
+		self.fallback_depth++;
 		fallback_ref = self.compile_scalar(input_id)!;
-		self.warp_depth--;
+		self.fallback_depth--;
 	}
+	self.warp_depth = prev_warp_depth;
 
 	uint pass_idx = (uint)self.prog.spatial_passes.len();
 	self.prog.spatial_passes.push({
@@ -2143,6 +2835,8 @@ fn void? TexCompiler.emit_spatial_call(
 		.setup_count = (uint)self.prog.setup_ops.len(),
 		.radius = radius,
 		.strength = strength,
+		.angle = angle,
+		.threshold = threshold,
 		.out_slot = pass_idx,
 	});
 
@@ -2181,7 +2875,6 @@ fn void? TexCompiler.emit_noise_call(&self, lang::Expr* e, lang::CallArg[] args)
 		case "perlin":
 		case "worley":
 		case "worley_edge":
-		case "scratches":
 			lang::ExprId sc_id = lang::NO_EXPR;
 			lang::ExprId seed_id = lang::NO_EXPR;
 			sz pos = 0;
@@ -2208,9 +2901,99 @@ fn void? TexCompiler.emit_noise_call(&self, lang::Expr* e, lang::CallArg[] args)
 			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
 			self.cur_sstack--;
 			TexOpKind op = fn_name == "perlin" ? NOISE_PERLIN
-				: (fn_name == "worley" ? NOISE_WORLEY
-				: (fn_name == "worley_edge" ? NOISE_WORLEY_EDGE : NOISE_SCRATCHES));
+				: (fn_name == "worley" ? NOISE_WORLEY : NOISE_WORLEY_EDGE);
 			self.emit({ .op = op });
+
+		case "scratches":
+			lang::ExprId[8] slots = {
+				lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+				lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+			};
+			float[8] defs = { 12.0f, 4.0f, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, 0.0f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 8) { self.fail(e, "Too many arguments to 'scratches'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "scale":        idx = 0;
+						case "layers":       idx = 1;
+						case "length":
+						case "len":          idx = 2;
+						case "width":        idx = 3;
+						case "waviness":
+						case "wave":         idx = 4;
+						case "angle":
+						case "angle_deg":    idx = 5;
+						case "jitter":
+						case "angle_jitter": idx = 6;
+						case "seed":         idx = 7;
+						default:
+							self.fail_fmt(e, "Unknown scratches() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 8; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= 7;
+			self.emit({ .op = NOISE_SCRATCHES });
+
+		case "fibers":
+			lang::ExprId[7] slots = {
+				lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+				lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+			};
+			float[7] defs = { 28.0f, 0.65f, 0.08f, 0.25f, 0.0f, 0.35f, 0.0f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 7) { self.fail(e, "Too many arguments to 'fibers'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "scale":        idx = 0;
+						case "length":
+						case "len":          idx = 1;
+						case "width":        idx = 2;
+						case "waviness":
+						case "wave":         idx = 3;
+						case "angle":
+						case "angle_deg":    idx = 4;
+						case "jitter":
+						case "angle_jitter": idx = 5;
+						case "seed":         idx = 6;
+						default:
+							self.fail_fmt(e, "Unknown fibers() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 7; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= 6;
+			self.emit({ .op = NOISE_FIBERS });
 
 		case "fbm":
 		case "ridged":
@@ -2516,6 +3299,409 @@ fn void? TexCompiler.emit_noise_call(&self, lang::Expr* e, lang::CallArg[] args)
 	}
 }
 
+fn void? TexCompiler.emit_sdf2d_call(
+	&self,
+	lang::Expr* e,
+	lang::CallArg[] args,
+	bool has_piped,
+	lang::ExprId piped_expr)
+{
+	String fn_name = e.call.callee;
+	switch (fn_name)
+	{
+		case "sd_circle":
+			if (has_piped) { self.fail(e, "sd_circle() cannot receive a piped input"); return TEX_COMPILE_ERROR~; }
+			self.uses_ctx = true;
+			lang::ExprId[3] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[3] defs = { 0.35f, 0.5f, 0.5f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 3) { self.fail(e, "Too many arguments to 'sd_circle'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "r":
+						case "radius": idx = 0;
+						case "cx":
+						case "x":      idx = 1;
+						case "cy":
+						case "y":      idx = 2;
+						default:
+							self.fail_fmt(e, "Unknown sd_circle() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 3; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= 2;
+			self.emit({ .op = SD_CIRCLE });
+
+		case "sd_box":
+			if (has_piped) { self.fail(e, "sd_box() cannot receive a piped input"); return TEX_COMPILE_ERROR~; }
+			self.uses_ctx = true;
+			lang::ExprId[5] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[5] defs = { 0.5f, 0.5f, 0.0f, 0.5f, 0.5f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 5) { self.fail(e, "Too many arguments to 'sd_box'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "w":
+						case "width":  idx = 0;
+						case "h":
+						case "height": idx = 1;
+						case "r":
+						case "round":
+						case "radius": idx = 2;
+						case "cx":
+						case "x":      idx = 3;
+						case "cy":
+						case "y":      idx = 4;
+						default:
+							self.fail_fmt(e, "Unknown sd_box() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 5; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= 4;
+			self.emit({ .op = SD_BOX });
+
+		case "sd_polygon":
+			if (has_piped) { self.fail(e, "sd_polygon() cannot receive a piped input"); return TEX_COMPILE_ERROR~; }
+			self.uses_ctx = true;
+			lang::ExprId[6] slots = {
+				lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+				lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR,
+			};
+			float[6] defs = { 6.0f, 0.35f, 0.0f, 0.0f, 0.5f, 0.5f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 6) { self.fail(e, "Too many arguments to 'sd_polygon'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "sides":
+						case "n":        idx = 0;
+						case "r":
+						case "radius":   idx = 1;
+						case "round":    idx = 2;
+						case "rot":
+						case "angle":
+						case "rotation": idx = 3;
+						case "cx":
+						case "x":        idx = 4;
+						case "cy":
+						case "y":        idx = 5;
+						default:
+							self.fail_fmt(e, "Unknown sd_polygon() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 6; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= 5;
+			self.emit({ .op = SD_POLYGON });
+
+		case "sd_capsule":
+			if (has_piped) { self.fail(e, "sd_capsule() cannot receive a piped input"); return TEX_COMPILE_ERROR~; }
+			self.uses_ctx = true;
+			lang::ExprId[5] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[5] defs = { 0.4f, 0.12f, 0.0f, 0.5f, 0.5f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 5) { self.fail(e, "Too many arguments to 'sd_capsule'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "len":
+						case "length":   idx = 0;
+						case "r":
+						case "radius":   idx = 1;
+						case "rot":
+						case "angle":
+						case "rotation": idx = 2;
+						case "cx":
+						case "x":        idx = 3;
+						case "cy":
+						case "y":        idx = 4;
+						default:
+							self.fail_fmt(e, "Unknown sd_capsule() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 5; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= 4;
+			self.emit({ .op = SD_CAPSULE });
+
+		case "sd_ring":
+			if (has_piped) { self.fail(e, "sd_ring() cannot receive a piped input"); return TEX_COMPILE_ERROR~; }
+			self.uses_ctx = true;
+			lang::ExprId[4] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[4] defs = { 0.35f, 0.08f, 0.5f, 0.5f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 4) { self.fail(e, "Too many arguments to 'sd_ring'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "r":
+						case "radius": idx = 0;
+						case "width":
+						case "w":      idx = 1;
+						case "cx":
+						case "x":      idx = 2;
+						case "cy":
+						case "y":      idx = 3;
+						default:
+							self.fail_fmt(e, "Unknown sd_ring() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 4; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= 3;
+			self.emit({ .op = SD_RING });
+
+		case "sd_cross":
+			if (has_piped) { self.fail(e, "sd_cross() cannot receive a piped input"); return TEX_COMPILE_ERROR~; }
+			self.uses_ctx = true;
+			lang::ExprId[5] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[5] defs = { 0.4f, 0.12f, 0.0f, 0.5f, 0.5f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 5) { self.fail(e, "Too many arguments to 'sd_cross'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "size":
+						case "s":     idx = 0;
+						case "arm":
+						case "width": idx = 1;
+						case "round":
+						case "r":     idx = 2;
+						case "cx":
+						case "x":     idx = 3;
+						case "cy":
+						case "y":     idx = 4;
+						default:
+							self.fail_fmt(e, "Unknown sd_cross() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 5; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= 4;
+			self.emit({ .op = SD_CROSS });
+
+		case "sd_union":
+		case "sd_sub":
+		case "sd_intersect":
+			lang::ExprId[2] slots = { has_piped ? piped_expr : lang::NO_EXPR, lang::NO_EXPR };
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 2) { self.fail_fmt(e, "Too many arguments to '%s'", fn_name); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else if (arg.name == "a") { idx = 0; }
+				else if (arg.name == "b") { idx = 1; }
+				else
+				{
+					self.fail_fmt(e, "Unknown %s() argument", fn_name);
+					return TEX_COMPILE_ERROR~;
+				}
+				slots[idx] = arg.value;
+			}
+			if (slots[0] == lang::NO_EXPR || slots[1] == lang::NO_EXPR)
+			{
+				self.fail_fmt(e, "'%s' requires two signed distance arguments (a, b)", fn_name);
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(slots[0])!;
+			self.emit_scalar_node(slots[1])!;
+			self.cur_sstack--;
+			TexOpKind op = fn_name == "sd_union" ? SD_UNION : (fn_name == "sd_sub" ? SD_SUB : SD_INTERSECT);
+			self.emit({ .op = op });
+
+		case "sd_smin":
+		case "sd_smax":
+			lang::ExprId[3] slots = { has_piped ? piped_expr : lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 3) { self.fail_fmt(e, "Too many arguments to '%s'", fn_name); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else if (arg.name == "a") { idx = 0; }
+				else if (arg.name == "b") { idx = 1; }
+				else if (arg.name == "k" || arg.name == "r" || arg.name == "radius") { idx = 2; }
+				else
+				{
+					self.fail_fmt(e, "Unknown %s() argument", fn_name);
+					return TEX_COMPILE_ERROR~;
+				}
+				slots[idx] = arg.value;
+			}
+			if (slots[0] == lang::NO_EXPR || slots[1] == lang::NO_EXPR)
+			{
+				self.fail_fmt(e, "'%s' requires two signed distance arguments (a, b)", fn_name);
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(slots[0])!;
+			self.emit_scalar_node(slots[1])!;
+			if (slots[2] != lang::NO_EXPR) { self.emit_scalar_node(slots[2])!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.05f }); }
+			self.cur_sstack -= 2;
+			self.emit({ .op = fn_name == "sd_smin" ? SD_SMIN : SD_SMAX });
+
+		case "sd_annular":
+			lang::ExprId[2] slots = { has_piped ? piped_expr : lang::NO_EXPR, lang::NO_EXPR };
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 2) { self.fail(e, "Too many arguments to 'sd_annular'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else if (arg.name == "d" || arg.name == "x") { idx = 0; }
+				else if (arg.name == "r" || arg.name == "width" || arg.name == "radius") { idx = 1; }
+				else
+				{
+					self.fail_fmt(e, "Unknown sd_annular() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+				slots[idx] = arg.value;
+			}
+			if (slots[0] == lang::NO_EXPR)
+			{
+				self.fail(e, "sd_annular() requires a signed distance input");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(slots[0])!;
+			if (slots[1] != lang::NO_EXPR) { self.emit_scalar_node(slots[1])!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.05f }); }
+			self.cur_sstack--;
+			self.emit({ .op = SD_ANNULAR });
+
+		case "sd_show":
+			lang::ExprId[2] slots = { has_piped ? piped_expr : lang::NO_EXPR, lang::NO_EXPR };
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 2) { self.fail(e, "Too many arguments to 'sd_show'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else if (arg.name == "d" || arg.name == "x") { idx = 0; }
+				else if (arg.name == "bevel" || arg.name == "b") { idx = 1; }
+				else
+				{
+					self.fail_fmt(e, "Unknown sd_show() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+				slots[idx] = arg.value;
+			}
+			if (slots[0] == lang::NO_EXPR)
+			{
+				self.fail(e, "sd_show() requires a signed distance input");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(slots[0])!;
+			if (slots[1] != lang::NO_EXPR) { self.emit_scalar_node(slots[1])!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.05f }); }
+			self.cur_sstack--;
+			self.emit({ .op = SD_SHOW });
+
+		default:
+			unreachable();
+	}
+}
+
 fn void? TexCompiler.emit_scalar_call_or_pipe(
 	&self,
 	lang::Expr* e,
@@ -2752,11 +3938,36 @@ fn void? TexCompiler.emit_scalar_call_or_pipe(
 			self.emit_warp_call(e, args, has_piped, piped_expr, is_color: false)!;
 			return;
 
+		case "cell_uv":
+			self.emit_cell_uv_call(e, args, has_piped, piped_expr, is_color: false)!;
+			return;
+
+		case "sd_circle":
+		case "sd_box":
+		case "sd_polygon":
+		case "sd_capsule":
+		case "sd_ring":
+		case "sd_cross":
+		case "sd_union":
+		case "sd_sub":
+		case "sd_intersect":
+		case "sd_smin":
+		case "sd_smax":
+		case "sd_annular":
+		case "sd_show":
+			self.emit_sdf2d_call(e, args, has_piped, piped_expr)!;
+			return;
+
 		case "blur":
 		case "sharpen":
 		case "height_curv":
 		case "height_ao":
 		case "bevel_map":
+		case "dir_blur":
+		case "edge_detect":
+		case "dilate":
+		case "erode":
+		case "buffer":
 			self.emit_spatial_call(e, args, has_piped, piped_expr)!;
 			return;
 
@@ -2922,6 +4133,7 @@ fn void? TexCompiler.emit_scalar_call_or_pipe(
 		case "worley_edge":
 		case "brushed":
 		case "scratches":
+		case "fibers":
 		case "drips":
 		case "cell_id":
 		case "fbm_aniso":
@@ -2959,6 +4171,39 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 						{
 							self.push_sstack(e, 1)!;
 							self.emit({ .op = PUSH_CONST, .imm = sym.const_scalar });
+							return;
+						}
+						if (self.warp_depth > 0 && sym.has_spatial_pass)
+						{
+							sz sp_idx = (sz)sym.spatial_pass_idx;
+							if (sp_idx < self.prog.spatial_passes.len()
+								&& !self.prog.spatial_passes[sp_idx].fallback_expr.valid
+								&& sym.def_ast != null
+								&& sym.def_expr != lang::NO_EXPR
+								&& self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
+							{
+								lang::Program* prev_ast = self.ast;
+								sz prev_floor = self.sym_floor;
+								sz prev_limit = self.sym_limit;
+								self.reemit_depth++;
+								self.fallback_depth++;
+								self.ast = sym.def_ast;
+								self.sym_floor = sym.def_sym_floor;
+								self.sym_limit = sym.def_sym_limit;
+								defer
+								{
+									self.ast = prev_ast;
+									self.sym_floor = prev_floor;
+									self.sym_limit = prev_limit;
+									self.fallback_depth--;
+									self.reemit_depth--;
+								}
+								TexExprRef fb = self.compile_scalar(sym.def_expr)!;
+								self.prog.spatial_passes.get_ref(sp_idx).fallback_expr = fb;
+							}
+							self.uses_ctx = true;
+							self.push_sstack(e, 1)!;
+							self.emit({ .op = READ_BUF, .target = (int)sym.spatial_pass_idx });
 							return;
 						}
 						if (self.warp_depth > 0 && sym.def_ast != null && sym.def_expr != lang::NO_EXPR)
@@ -3017,7 +4262,7 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 						self.fail_fmt(e, "Color variable '%s' cannot be used in a scalar expression", e.name);
 						return TEX_COMPILE_ERROR~;
 					case SYM_PATTERN:
-						self.fail_fmt(e, "Pattern variable '%s' requires a field (.height, .mask, .cell_id, .edge_dist, or .tilt)", e.name);
+						self.fail_fmt(e, "Pattern variable '%s' requires a field (.height, .mask, .cell_id, .edge_dist, .tilt, .local_u, or .local_v)", e.name);
 						return TEX_COMPILE_ERROR~;
 					case SYM_MATERIAL:
 						self.fail_fmt(e, "Material variable '%s' cannot be used in a scalar expression", e.name);
@@ -3089,6 +4334,8 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 				case "edge_dist":
 				case "splits":    self.emit_pattern_expr(e.field_op.target, -1, 3)!;
 				case "tilt":      self.emit_pattern_expr(e.field_op.target, -1, 4)!;
+				case "local_u":   self.emit_pattern_expr(e.field_op.target, -1, 5)!;
+				case "local_v":   self.emit_pattern_expr(e.field_op.target, -1, 6)!;
 				case "r":
 				case "g":
 				case "b":
@@ -3474,6 +4721,10 @@ fn void? TexCompiler.emit_color_call_or_pipe(
 			self.emit_warp_call(e, args, has_piped, piped_expr, is_color: true)!;
 			return;
 
+		case "cell_uv":
+			self.emit_cell_uv_call(e, args, has_piped, piped_expr, is_color: true)!;
+			return;
+
 		case "metal_f0":
 			if (has_piped)
 			{
@@ -3646,6 +4897,39 @@ fn void? TexCompiler.emit_color_node(&self, lang::ExprId id)
 							self.prog.const_colors.push(sym.const_color);
 							self.push_cstack(e, 1)!;
 							self.emit({ .op = PUSH_COLOR, .target = cidx });
+							return;
+						}
+						if (self.warp_depth > 0 && sym.has_spatial_pass)
+						{
+							sz sp_idx = (sz)sym.spatial_pass_idx;
+							if (sp_idx < self.prog.spatial_passes.len()
+								&& !self.prog.spatial_passes[sp_idx].fallback_expr.valid
+								&& sym.def_ast != null
+								&& sym.def_expr != lang::NO_EXPR
+								&& self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
+							{
+								lang::Program* prev_ast = self.ast;
+								sz prev_floor = self.sym_floor;
+								sz prev_limit = self.sym_limit;
+								self.reemit_depth++;
+								self.fallback_depth++;
+								self.ast = sym.def_ast;
+								self.sym_floor = sym.def_sym_floor;
+								self.sym_limit = sym.def_sym_limit;
+								defer
+								{
+									self.ast = prev_ast;
+									self.sym_floor = prev_floor;
+									self.sym_limit = prev_limit;
+									self.fallback_depth--;
+									self.reemit_depth--;
+								}
+								TexExprRef fb = self.compile_scalar(sym.def_expr)!;
+								self.prog.spatial_passes.get_ref(sp_idx).fallback_expr = fb;
+							}
+							self.uses_ctx = true;
+							self.push_sstack(e, 1)!;
+							self.emit({ .op = READ_BUF, .target = (int)sym.spatial_pass_idx });
 							return;
 						}
 						if (self.warp_depth > 0 && sym.def_ast != null && sym.def_expr != lang::NO_EXPR)
@@ -3940,6 +5224,24 @@ fn void? TexCompiler.bind_local_assign(&self, String name, lang::ExprId val_id)
 			{
 				uint reg = self.alloc_sreg(ve)!;
 				sz start = (sz)sr.start;
+				bool has_sp = false;
+				uint sp_idx = 0;
+				if (sr.len == 1 && self.prog.code[start].op == READ_BUF && self.prog.code[start].target >= 0)
+				{
+					has_sp = true;
+					sp_idx = (uint)self.prog.code[start].target;
+				}
+				else if (ve.kind == IDENT)
+				{
+					if (try existing = self.find_sym(ve.name))
+					{
+						if (existing.kind == SYM_SCALAR && existing.has_spatial_pass)
+						{
+							has_sp = true;
+							sp_idx = existing.spatial_pass_idx;
+						}
+					}
+				}
 				self.prog.code.push({ .op = STORE_SREG, .target = (int)reg });
 				self.prog.setup_ops.push({
 					.valid = true,
@@ -3951,6 +5253,8 @@ fn void? TexCompiler.bind_local_assign(&self, String name, lang::ExprId val_id)
 					.name = name,
 					.kind = SYM_SCALAR,
 					.reg = reg,
+					.has_spatial_pass = has_sp,
+					.spatial_pass_idx = sp_idx,
 					.def_ast = self.ast,
 					.def_expr = val_id,
 					.def_sym_floor = def_floor,
@@ -4261,10 +5565,12 @@ fn void? TexCompiler.expand_macro_as_pattern(
 	lang::Expr* call_expr,
 	TexMacroBinding* m,
 	lang::CallArg[] args,
+	bool has_piped,
+	lang::ExprId piped_expr,
 	int pat_slot,
 	int field_idx)
 {
-	MacroFrame frame = self.enter_macro_frame(call_expr, m, args, false, lang::NO_EXPR, false, 0)!;
+	MacroFrame frame = self.enter_macro_frame(call_expr, m, args, has_piped, piped_expr, false, 0)!;
 	defer self.leave_macro_frame(&frame);
 	self.emit_pattern_expr(m.body, pat_slot, field_idx)!;
 }
@@ -4322,10 +5628,27 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 			case EVAL_PLANKS:
 			case EVAL_CRACKS:
 			case EVAL_WOOD_GRAIN:
+			case EVAL_UNEVEN_BRICKS:
+			case EVAL_WEAVE_GRID:
+			case EVAL_TILER:
+			case EVAL_SPLATTER:
 			case LOAD_PAT_FIELD:
 				if (op.target >= 0 && (uint)op.target + 1 > max_preg_plus1) max_preg_plus1 = (uint)op.target + 1;
+			case EVAL_SCATTER:
+				if (op.aux >= 0 && (uint)op.aux + 1 > max_preg_plus1) max_preg_plus1 = (uint)op.aux + 1;
 			default:
 				break;
+		}
+	}
+	foreach (&w : ext.warps)
+	{
+		if (w.kind == CELL_UV_SCALAR || w.kind == CELL_UV_COLOR || w.kind == CELL_UV_PATTERN)
+		{
+			if (w.pat_reg >= 0 && (uint)w.pat_reg + 1 > max_preg_plus1) max_preg_plus1 = (uint)w.pat_reg + 1;
+		}
+		if (w.kind == CELL_UV_PATTERN)
+		{
+			if (w.dst_preg >= 0 && (uint)w.dst_preg + 1 > max_preg_plus1) max_preg_plus1 = (uint)w.dst_preg + 1;
 		}
 	}
 
@@ -4389,6 +5712,7 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 	int curve_base = (int)self.prog.curves.len();
 	int img_base = (int)self.prog.images.len();
 	int warp_base = (int)self.prog.warps.len();
+	int scatter_base = (int)self.prog.scatters.len();
 	int pass_base = (int)self.prog.spatial_passes.len();
 	uint setup_base = (uint)self.prog.setup_ops.len();
 	int seed_bias = (int)(ext.seed - self.prog.seed);
@@ -4418,9 +5742,19 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 			case EVAL_PLANKS:
 			case EVAL_CRACKS:
 			case EVAL_WOOD_GRAIN:
+			case EVAL_UNEVEN_BRICKS:
+			case EVAL_WEAVE_GRID:
 				if (op.target >= 0) op.target += (int)preg_base;
 				int old_bias = op.aux >> 3;
 				op.aux = ((old_bias + seed_bias) << 3) | (op.aux & 7);
+			case EVAL_TILER:
+			case EVAL_SPLATTER:
+				if (op.target >= 0) op.target += (int)preg_base;
+				int old_bias = op.aux >> 7;
+				op.aux = ((old_bias + seed_bias) << 7) | (op.aux & 0x7F);
+			case EVAL_SCATTER:
+				op.target += scatter_base;
+				if (op.aux >= 0) op.aux += (int)preg_base;
 			case LOAD_PAT_FIELD:
 				op.target += (int)preg_base;
 			case NOISE_PERLIN:
@@ -4431,6 +5765,7 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 			case NOISE_WORLEY_EDGE:
 			case NOISE_BRUSHED:
 			case NOISE_SCRATCHES:
+			case NOISE_FIBERS:
 			case NOISE_DRIPS:
 			case NOISE_CELL_ID:
 			case NOISE_FBM_ANISO:
@@ -4465,7 +5800,40 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 		relocate_expr_ref(&w.field_b, code_base);
 		relocate_expr_ref(&w.field_c, code_base);
 		relocate_expr_ref(&w.intensity, code_base);
+		relocate_expr_ref(&w.rot_deg, code_base);
+		relocate_expr_ref(&w.jitter_rot, code_base);
+		relocate_expr_ref(&w.jitter_offset, code_base);
+		relocate_expr_ref(&w.jitter_scale, code_base);
+		relocate_expr_ref(&w.uv_scale, code_base);
+		if (w.kind == CELL_UV_SCALAR || w.kind == CELL_UV_COLOR || w.kind == CELL_UV_PATTERN)
+		{
+			w.pat_reg += (int)preg_base;
+			w.seed_bias += seed_bias;
+		}
+		if (w.kind == CELL_UV_PATTERN)
+		{
+			w.dst_preg += (int)preg_base;
+		}
 		self.prog.warps.push(w);
+	}
+
+	foreach (raw_sc : ext.scatters)
+	{
+		TexScatterDesc sc = raw_sc;
+		relocate_expr_ref(&sc.stamp_expr, code_base);
+		relocate_expr_ref(&sc.cols, code_base);
+		relocate_expr_ref(&sc.rows, code_base);
+		relocate_expr_ref(&sc.layers, code_base);
+		relocate_expr_ref(&sc.density, code_base);
+		relocate_expr_ref(&sc.scale, code_base);
+		relocate_expr_ref(&sc.pos_jitter, code_base);
+		relocate_expr_ref(&sc.rot_deg, code_base);
+		relocate_expr_ref(&sc.rot_jitter, code_base);
+		relocate_expr_ref(&sc.scale_jitter, code_base);
+		relocate_expr_ref(&sc.vary, code_base);
+		relocate_expr_ref(&sc.seed_off, code_base);
+		sc.seed_bias += seed_bias;
+		self.prog.scatters.push(sc);
 	}
 
 	foreach (raw_p : ext.spatial_passes)

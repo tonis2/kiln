@@ -848,3 +848,381 @@ fn void test_tile_noises_quality_anisotropy_and_edge_cases()
 	test::gt(dx_drip, dz_drip * 2.5f);
 	test::gt(dz_brush, dx_brush * 3.0f);
 }
+
+fn void test_scratches3_ex_and_tile_ranges_contrast_and_determinism()
+{
+	// Default wrappers match explicit _ex defaults bit-for-bit.
+	Vec3f[4] probe_pts = {
+		{ 0.125f, 0.25f, 0.375f },
+		{ -123.4f, 56.7f, -89.1f },
+		{ 420.5f, -310.25f, 250.75f },
+		{ 0.0f, 0.0f, 0.0f },
+	};
+	foreach (p : probe_pts)
+	{
+		test::eq(
+			kmath::scratches3(p, 12.0f, 7u),
+			kmath::scratches3_ex(p, 12.0f, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, 7u)
+		);
+		test::eq(
+			kmath::scratches3_tile(p, 12.0f, 7u),
+			kmath::scratches3_tile_ex(p, 12.0f, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, 7u)
+		);
+	}
+
+	// Out-of-range parameters clamp safely and remain finite in [0, 1].
+	Vec3f q = { 0.31f, -0.47f, 0.83f };
+	float s_lo = kmath::scratches3_ex(q, -5.0f, -3, 0.0f, 0.0f, -1.0f, 30.0f, -2.0f, 11u);
+	float s_hi = kmath::scratches3_ex(q, 12.0f, 99, 5.0f, 5.0f, 5.0f, 30.0f, 5.0f, 11u);
+	float st_lo = kmath::scratches3_tile_ex(q, 0.0f, 0, -1.0f, -1.0f, -1.0f, 45.0f, -1.0f, 11u);
+	float st_hi = kmath::scratches3_tile_ex(q, 12.0f, 20, 4.0f, 4.0f, 4.0f, 45.0f, 4.0f, 11u);
+	assert(math::is_finite(s_lo) && math::is_finite(s_hi));
+	assert(math::is_finite(st_lo) && math::is_finite(st_hi));
+	test::ge(s_lo, 0.0f); test::le(s_lo, 1.0f);
+	test::ge(s_hi, 0.0f); test::le(s_hi, 1.0f);
+	test::ge(st_lo, 0.0f); test::le(st_lo, 1.0f);
+	test::ge(st_hi, 0.0f); test::le(st_hi, 1.0f);
+	test::eq(s_lo, kmath::scratches3_ex(q, 12.0f, 1, 0.05f, 0.004f, 0.0f, 30.0f, 0.0f, 11u));
+	test::eq(s_hi, kmath::scratches3_ex(q, 12.0f, 6, 0.90f, 0.35f, 1.0f, 30.0f, 1.0f, 11u));
+	test::eq(st_lo, kmath::scratches3_tile_ex(q, 12.0f, 1, 0.05f, 0.004f, 0.0f, 45.0f, 0.0f, 11u));
+	test::eq(st_hi, kmath::scratches3_tile_ex(q, 12.0f, 6, 0.90f, 0.35f, 1.0f, 45.0f, 1.0f, 11u));
+
+	// Sparse high-contrast strokes: mostly near-zero background with bright cores > 0.5, deterministic, seed-distinct.
+	const int GRID = 64;
+	const int TOTAL = GRID * GRID;
+	int bg_3d = 0;
+	int bg_tile = 0;
+	int bright_3d = 0;
+	int bright_tile = 0;
+	float max_3d = 0.0f;
+	float max_tile = 0.0f;
+	float diff_3d = 0.0f;
+	float diff_tile = 0.0f;
+
+	for (int iz = 0; iz < GRID; iz++)
+	{
+		for (int ix = 0; ix < GRID; ix++)
+		{
+			Vec3f p = { ((float)ix + 0.5f) / (float)GRID, 0.17f, ((float)iz + 0.5f) / (float)GRID };
+			float v3 = kmath::scratches3_ex(p, 12.0f, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, 19u);
+			float vt = kmath::scratches3_tile_ex(p, 12.0f, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, 19u);
+			assert(math::is_finite(v3) && math::is_finite(vt));
+			test::ge(v3, 0.0f); test::le(v3, 1.0f);
+			test::ge(vt, 0.0f); test::le(vt, 1.0f);
+
+			// Bit-exact determinism on repeat evaluation.
+			test::eq(v3, kmath::scratches3_ex(p, 12.0f, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, 19u));
+			test::eq(vt, kmath::scratches3_tile_ex(p, 12.0f, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, 19u));
+
+			if (v3 < 0.05f) bg_3d++;
+			if (vt < 0.05f) bg_tile++;
+			if (v3 > 0.50f) bright_3d++;
+			if (vt > 0.50f) bright_tile++;
+			if (v3 > max_3d) max_3d = v3;
+			if (vt > max_tile) max_tile = vt;
+
+			diff_3d += math::abs(v3 - kmath::scratches3_ex(p, 12.0f, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, 991u));
+			diff_tile += math::abs(vt - kmath::scratches3_tile_ex(p, 12.0f, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, 991u));
+		}
+	}
+
+	io::printfn(
+		"scratches3_ex stats: bg=%.1f%% bright(>0.5)=%d max=%.3f | tile: bg=%.1f%% bright(>0.5)=%d max=%.3f",
+		100.0f * (float)bg_3d / (float)TOTAL, bright_3d, max_3d,
+		100.0f * (float)bg_tile / (float)TOTAL, bright_tile, max_tile
+	);
+
+	test::gt(bg_3d, (TOTAL * 6) / 10);
+	test::gt(bg_tile, (TOTAL * 7) / 10);
+	test::gt(bright_3d, 20);
+	test::gt(bright_tile, 20);
+	test::gt(max_3d, 0.70f);
+	test::gt(max_tile, 0.70f);
+	test::gt(diff_3d, 20.0f);
+	test::gt(diff_tile, 20.0f);
+
+	// Verify 3D orthogonal faces (XY front wall and YZ side wall) also carry crisp high-contrast strokes.
+	float max_xy = 0.0f;
+	float max_yz = 0.0f;
+	int bg_xy = 0;
+	int bg_yz = 0;
+	for (int iy = 0; iy < 32; iy++)
+	{
+		for (int ix = 0; ix < 32; ix++)
+		{
+			float a = ((float)ix + 0.5f) / 32.0f;
+			float b = ((float)iy + 0.5f) / 32.0f;
+			float vxy = kmath::scratches3_ex({ a, b, 0.23f }, 12.0f, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, 19u);
+			float vyz = kmath::scratches3_ex({ 0.23f, a, b }, 12.0f, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, 19u);
+			if (vxy > max_xy) max_xy = vxy;
+			if (vyz > max_yz) max_yz = vyz;
+			if (vxy < 0.05f) bg_xy++;
+			if (vyz < 0.05f) bg_yz++;
+		}
+	}
+	test::gt(max_xy, 0.50f);
+	test::gt(max_yz, 0.50f);
+	test::gt(bg_xy, 500);
+	test::gt(bg_yz, 500);
+}
+
+fn void test_scratches3_tile_ex_exact_periodicity_and_boundary_continuity()
+{
+	float[4] scales = { 1.3f, 5.7f, 12.4f, 23.6f };
+	int[3] layer_counts = { 1, 3, 6 };
+	float[3] angles = { 0.0f, 37.0f, 90.0f };
+	float[3] jitters = { 0.0f, 0.4f, 1.0f };
+
+	float max_err = 0.0f;
+	for (int si = 0; si < 4; si++)
+	{
+		float sc = scales[si];
+		int layers = layer_counts[si % 3];
+		float ang = angles[si % 3];
+		float jit = jitters[si % 3];
+		uint seed = 31u + (uint)si * 17u;
+
+		// Dyadic grid points have exact float32 representation for both u and u + 1.0f.
+		for (int iz = 0; iz < 32; iz++)
+		{
+			float v = (float)iz / 32.0f;
+			for (int ix = 0; ix < 32; ix++)
+			{
+				float u = (float)ix / 32.0f;
+				float base = kmath::scratches3_tile_ex({ u, 0.25f, v }, sc, layers, 0.65f, 0.08f, 0.35f, ang, jit, seed);
+				float wrap_x = kmath::scratches3_tile_ex({ u + 1.0f, 0.25f, v }, sc, layers, 0.65f, 0.08f, 0.35f, ang, jit, seed);
+				float wrap_z = kmath::scratches3_tile_ex({ u, 0.25f, v + 1.0f }, sc, layers, 0.65f, 0.08f, 0.35f, ang, jit, seed);
+				float wrap_neg = kmath::scratches3_tile_ex({ u - 2.0f, 0.25f, v + 3.0f }, sc, layers, 0.65f, 0.08f, 0.35f, ang, jit, seed);
+				float ex = math::abs(base - wrap_x);
+				float ez = math::abs(base - wrap_z);
+				float en = math::abs(base - wrap_neg);
+				if (ex > max_err) max_err = ex;
+				if (ez > max_err) max_err = ez;
+				if (en > max_err) max_err = en;
+				test::eq(base, wrap_x);
+				test::eq(base, wrap_z);
+				test::eq(base, wrap_neg);
+			}
+		}
+	}
+
+	// Worst-case wide/long/wavy strokes remain continuous across integer cell walls (no 3x3 popping).
+	float eps = 1e-4f;
+	float max_cell_step = 0.0f;
+	for (int k = 0; k < 24; k++)
+	{
+		float u = (float)k / 12.0f;
+		for (int m = 0; m < 16; m++)
+		{
+			float v = ((float)m + 0.31f) / 16.0f;
+			float a = kmath::scratches3_tile_ex({ u - eps, 0.0f, v }, 12.0f, 4, 0.90f, 0.35f, 1.0f, 25.0f, 1.0f, 43u);
+			float b = kmath::scratches3_tile_ex({ u + eps, 0.0f, v }, 12.0f, 4, 0.90f, 0.35f, 1.0f, 25.0f, 1.0f, 43u);
+			float step = math::abs(b - a);
+			if (step > max_cell_step) max_cell_step = step;
+		}
+	}
+	io::printfn("scratches3_tile_ex max_wrap_err=%.2e max_cell_wall_step=%.2e", max_err, max_cell_step);
+	test::eq(max_err, 0.0f);
+	test::lt(max_cell_step, 0.12f);
+}
+
+fn void test_scratches_and_fibers_directional_alignment()
+{
+	// With angle_jitter == 0: angle_deg = 0 aligns strokes horizontally along X (dz >> dx),
+	// while angle_deg = 90 aligns strokes vertically along Z (dx >> dz).
+	float step = 0.002f;
+	float sc_dx_0 = 0.0f;
+	float sc_dz_0 = 0.0f;
+	float sc_dx_90 = 0.0f;
+	float sc_dz_90 = 0.0f;
+	float sct_dx_0 = 0.0f;
+	float sct_dz_0 = 0.0f;
+	float sct_dx_90 = 0.0f;
+	float sct_dz_90 = 0.0f;
+	float fb_dx_0 = 0.0f;
+	float fb_dz_0 = 0.0f;
+	float fb_dx_90 = 0.0f;
+	float fb_dz_90 = 0.0f;
+	float fbt_dx_0 = 0.0f;
+	float fbt_dz_0 = 0.0f;
+	float fbt_dx_90 = 0.0f;
+	float fbt_dz_90 = 0.0f;
+
+	for (int iz = 0; iz < 24; iz++)
+	{
+		for (int ix = 0; ix < 24; ix++)
+		{
+			Vec3f p = { ((float)ix + 0.37f) / 24.0f, 0.13f, ((float)iz + 0.61f) / 24.0f };
+			Vec3f px = p + (Vec3f){ step, 0.0f, 0.0f };
+			Vec3f pz = p + (Vec3f){ 0.0f, 0.0f, step };
+
+			float s0 = kmath::scratches3_ex(p, 12.0f, 4, 0.70f, 0.06f, 0.05f, 0.0f, 0.0f, 53u);
+			sc_dx_0 += math::abs(kmath::scratches3_ex(px, 12.0f, 4, 0.70f, 0.06f, 0.05f, 0.0f, 0.0f, 53u) - s0);
+			sc_dz_0 += math::abs(kmath::scratches3_ex(pz, 12.0f, 4, 0.70f, 0.06f, 0.05f, 0.0f, 0.0f, 53u) - s0);
+
+			float s90 = kmath::scratches3_ex(p, 12.0f, 4, 0.70f, 0.06f, 0.05f, 90.0f, 0.0f, 53u);
+			sc_dx_90 += math::abs(kmath::scratches3_ex(px, 12.0f, 4, 0.70f, 0.06f, 0.05f, 90.0f, 0.0f, 53u) - s90);
+			sc_dz_90 += math::abs(kmath::scratches3_ex(pz, 12.0f, 4, 0.70f, 0.06f, 0.05f, 90.0f, 0.0f, 53u) - s90);
+
+			float st0 = kmath::scratches3_tile_ex(p, 12.0f, 4, 0.70f, 0.06f, 0.05f, 0.0f, 0.0f, 53u);
+			sct_dx_0 += math::abs(kmath::scratches3_tile_ex(px, 12.0f, 4, 0.70f, 0.06f, 0.05f, 0.0f, 0.0f, 53u) - st0);
+			sct_dz_0 += math::abs(kmath::scratches3_tile_ex(pz, 12.0f, 4, 0.70f, 0.06f, 0.05f, 0.0f, 0.0f, 53u) - st0);
+
+			float st90 = kmath::scratches3_tile_ex(p, 12.0f, 4, 0.70f, 0.06f, 0.05f, 90.0f, 0.0f, 53u);
+			sct_dx_90 += math::abs(kmath::scratches3_tile_ex(px, 12.0f, 4, 0.70f, 0.06f, 0.05f, 90.0f, 0.0f, 53u) - st90);
+			sct_dz_90 += math::abs(kmath::scratches3_tile_ex(pz, 12.0f, 4, 0.70f, 0.06f, 0.05f, 90.0f, 0.0f, 53u) - st90);
+
+			float f0 = kmath::fibers3(p, 20.0f, 0.70f, 0.07f, 0.05f, 0.0f, 0.0f, 59u);
+			fb_dx_0 += math::abs(kmath::fibers3(px, 20.0f, 0.70f, 0.07f, 0.05f, 0.0f, 0.0f, 59u) - f0);
+			fb_dz_0 += math::abs(kmath::fibers3(pz, 20.0f, 0.70f, 0.07f, 0.05f, 0.0f, 0.0f, 59u) - f0);
+
+			float f90 = kmath::fibers3(p, 20.0f, 0.70f, 0.07f, 0.05f, 90.0f, 0.0f, 59u);
+			fb_dx_90 += math::abs(kmath::fibers3(px, 20.0f, 0.70f, 0.07f, 0.05f, 90.0f, 0.0f, 59u) - f90);
+			fb_dz_90 += math::abs(kmath::fibers3(pz, 20.0f, 0.70f, 0.07f, 0.05f, 90.0f, 0.0f, 59u) - f90);
+
+			float ft0 = kmath::fibers3_tile(p, 20.0f, 0.70f, 0.07f, 0.05f, 0.0f, 0.0f, 59u);
+			fbt_dx_0 += math::abs(kmath::fibers3_tile(px, 20.0f, 0.70f, 0.07f, 0.05f, 0.0f, 0.0f, 59u) - ft0);
+			fbt_dz_0 += math::abs(kmath::fibers3_tile(pz, 20.0f, 0.70f, 0.07f, 0.05f, 0.0f, 0.0f, 59u) - ft0);
+
+			float ft90 = kmath::fibers3_tile(p, 20.0f, 0.70f, 0.07f, 0.05f, 90.0f, 0.0f, 59u);
+			fbt_dx_90 += math::abs(kmath::fibers3_tile(px, 20.0f, 0.70f, 0.07f, 0.05f, 90.0f, 0.0f, 59u) - ft90);
+			fbt_dz_90 += math::abs(kmath::fibers3_tile(pz, 20.0f, 0.70f, 0.07f, 0.05f, 90.0f, 0.0f, 59u) - ft90);
+		}
+	}
+
+	io::printfn(
+		"directional ratios: sc0(dz/dx)=%.2f sc90(dx/dz)=%.2f | sct0=%.2f sct90=%.2f | fb0=%.2f fb90=%.2f | fbt0=%.2f fbt90=%.2f",
+		sc_dz_0 / sc_dx_0, sc_dx_90 / sc_dz_90,
+		sct_dz_0 / sct_dx_0, sct_dx_90 / sct_dz_90,
+		fb_dz_0 / fb_dx_0, fb_dx_90 / fb_dz_90,
+		fbt_dz_0 / fbt_dx_0, fbt_dx_90 / fbt_dz_90
+	);
+
+	test::gt(sc_dz_0, sc_dx_0 * 3.0f);
+	test::gt(sc_dx_90, sc_dz_90 * 3.0f);
+	test::gt(sct_dz_0, sct_dx_0 * 4.0f);
+	test::gt(sct_dx_90, sct_dz_90 * 4.0f);
+	test::gt(fb_dz_0, fb_dx_0 * 3.0f);
+	test::gt(fb_dx_90, fb_dz_90 * 3.0f);
+	test::gt(fbt_dz_0, fbt_dx_0 * 4.0f);
+	test::gt(fbt_dx_90, fbt_dz_90 * 4.0f);
+}
+
+fn void test_fibers3_and_tile_range_contrast_determinism_and_periodicity()
+{
+	const int GRID = 64;
+	const int TOTAL = GRID * GRID;
+	float min_3d = 10.0f;
+	float max_3d = -10.0f;
+	float sum_3d = 0.0f;
+	float min_tile = 10.0f;
+	float max_tile = -10.0f;
+	float sum_tile = 0.0f;
+	float diff_3d = 0.0f;
+	float diff_tile = 0.0f;
+	float scratch_sum = 0.0f;
+
+	for (int iz = 0; iz < GRID; iz++)
+	{
+		for (int ix = 0; ix < GRID; ix++)
+		{
+			Vec3f p = { ((float)ix + 0.5f) / (float)GRID, 0.21f, ((float)iz + 0.5f) / (float)GRID };
+			float f3 = kmath::fibers3(p, 28.0f, 0.65f, 0.08f, 0.25f, 0.0f, 0.35f, 71u);
+			float ft = kmath::fibers3_tile(p, 28.0f, 0.65f, 0.08f, 0.25f, 0.0f, 0.35f, 71u);
+			assert(math::is_finite(f3) && math::is_finite(ft));
+			test::ge(f3, 0.0f); test::le(f3, 1.0f);
+			test::ge(ft, 0.0f); test::le(ft, 1.0f);
+
+			// Bit-exact determinism.
+			test::eq(f3, kmath::fibers3(p, 28.0f, 0.65f, 0.08f, 0.25f, 0.0f, 0.35f, 71u));
+			test::eq(ft, kmath::fibers3_tile(p, 28.0f, 0.65f, 0.08f, 0.25f, 0.0f, 0.35f, 71u));
+
+			if (f3 < min_3d) min_3d = f3;
+			if (f3 > max_3d) max_3d = f3;
+			sum_3d += f3;
+			if (ft < min_tile) min_tile = ft;
+			if (ft > max_tile) max_tile = ft;
+			sum_tile += ft;
+
+			diff_3d += math::abs(f3 - kmath::fibers3(p, 28.0f, 0.65f, 0.08f, 0.25f, 0.0f, 0.35f, 773u));
+			diff_tile += math::abs(ft - kmath::fibers3_tile(p, 28.0f, 0.65f, 0.08f, 0.25f, 0.0f, 0.35f, 773u));
+			scratch_sum += kmath::scratches3_tile(p, 12.0f, 71u);
+		}
+	}
+
+	float mean_3d = sum_3d / (float)TOTAL;
+	float mean_tile = sum_tile / (float)TOTAL;
+	float mean_scratch = scratch_sum / (float)TOTAL;
+	io::printfn(
+		"fibers3 stats: min=%.3f mean=%.3f max=%.3f | tile: min=%.3f mean=%.3f max=%.3f | scratch_tile mean=%.3f",
+		min_3d, mean_3d, max_3d, min_tile, mean_tile, max_tile, mean_scratch
+	);
+
+	// Rich organic fiber mat contrast and denser coverage than sparse scratches.
+	test::lt(min_3d, 0.05f);
+	test::gt(max_3d, 0.70f);
+	test::lt(min_tile, 0.05f);
+	test::gt(max_tile, 0.70f);
+	test::gt(mean_tile, mean_scratch * 3.0f);
+	test::gt(diff_3d, 40.0f);
+	test::gt(diff_tile, 40.0f);
+
+	// Exact 0.00e+00 periodicity for fibers3_tile across fractional scales + small-step continuity across wrap border.
+	float[4] scales = { 1.4f, 9.6f, 28.3f, 45.7f };
+	float max_err = 0.0f;
+	float max_border_step = 0.0f;
+	const float H_MICRO = 0.00001f;
+
+	for (int si = 0; si < 4; si++)
+	{
+		float sc = scales[si];
+		uint seed = 83u + (uint)si * 19u;
+		for (int iz = 0; iz < 32; iz++)
+		{
+			float v = (float)iz / 32.0f;
+			for (int ix = 0; ix < 32; ix++)
+			{
+				float u = (float)ix / 32.0f;
+				float base = kmath::fibers3_tile({ u, 0.0f, v }, sc, 0.65f, 0.08f, 0.25f, 15.0f, 0.35f, seed);
+				float wrap_x = kmath::fibers3_tile({ u + 1.0f, 0.0f, v }, sc, 0.65f, 0.08f, 0.25f, 15.0f, 0.35f, seed);
+				float wrap_z = kmath::fibers3_tile({ u, 0.0f, v + 1.0f }, sc, 0.65f, 0.08f, 0.25f, 15.0f, 0.35f, seed);
+				float ex = math::abs(base - wrap_x);
+				float ez = math::abs(base - wrap_z);
+				if (ex > max_err) max_err = ex;
+				if (ez > max_err) max_err = ez;
+				test::eq(base, wrap_x);
+				test::eq(base, wrap_z);
+			}
+		}
+	}
+
+	for (int i = 0; i < 64; i++)
+	{
+		float t = ((float)i + 0.37f) / 64.0f;
+		float xm = kmath::fibers3_tile({ 1.0f - H_MICRO, 0.0f, t }, 28.0f, 0.65f, 0.08f, 0.25f, 0.0f, 0.35f, 97u);
+		float xp = kmath::fibers3_tile({ H_MICRO, 0.0f, t }, 28.0f, 0.65f, 0.08f, 0.25f, 0.0f, 0.35f, 97u);
+		float zm = kmath::fibers3_tile({ t, 0.0f, 1.0f - H_MICRO }, 28.0f, 0.65f, 0.08f, 0.25f, 0.0f, 0.35f, 97u);
+		float zp = kmath::fibers3_tile({ t, 0.0f, H_MICRO }, 28.0f, 0.65f, 0.08f, 0.25f, 0.0f, 0.35f, 97u);
+		float step_x = math::abs(xp - xm);
+		float step_z = math::abs(zp - zm);
+		if (step_x > max_border_step) max_border_step = step_x;
+		if (step_z > max_border_step) max_border_step = step_z;
+	}
+
+	io::printfn("fibers3_tile max_wrap_err=%.2e max_border_step_1e-5=%.2e", max_err, max_border_step);
+	test::eq(max_err, 0.0f);
+	test::lt(max_border_step, 0.10f);
+
+	// Out-of-range clamping for fibers3 / fibers3_tile stays finite and matches clamped bounds.
+	Vec3f q = { 0.37f, -0.51f, 0.69f };
+	float f_lo = kmath::fibers3(q, -2.0f, -1.0f, -1.0f, -1.0f, 20.0f, -1.0f, 13u);
+	float f_hi = kmath::fibers3(q, 28.0f, 4.0f, 4.0f, 4.0f, 20.0f, 4.0f, 13u);
+	float ft_lo = kmath::fibers3_tile(q, 0.0f, 0.0f, 0.0f, -2.0f, 20.0f, -2.0f, 13u);
+	float ft_hi = kmath::fibers3_tile(q, 28.0f, 5.0f, 5.0f, 5.0f, 20.0f, 5.0f, 13u);
+	assert(math::is_finite(f_lo) && math::is_finite(f_hi));
+	assert(math::is_finite(ft_lo) && math::is_finite(ft_hi));
+	test::eq(f_lo, kmath::fibers3(q, 28.0f, 0.05f, 0.004f, 0.0f, 20.0f, 0.0f, 13u));
+	test::eq(f_hi, kmath::fibers3(q, 28.0f, 0.90f, 0.35f, 1.0f, 20.0f, 1.0f, 13u));
+	test::eq(ft_lo, kmath::fibers3_tile(q, 28.0f, 0.05f, 0.004f, 0.0f, 20.0f, 0.0f, 13u));
+	test::eq(ft_hi, kmath::fibers3_tile(q, 28.0f, 0.90f, 0.35f, 1.0f, 20.0f, 1.0f, 13u));
+}

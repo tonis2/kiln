@@ -51,6 +51,8 @@ struct EvalCtx
 	float v;                // UV V coordinate `[0, 1]`
 	float[][] spatial_bufs; // borrowed multi-pass spatial buffers during synthesis (empty standalone)
 	sz texel_idx;           // current flat texel index for `spatial_bufs` lookup
+	uint buf_width;         // width of `spatial_bufs` textures (0 when standalone)
+	uint buf_height;        // height of `spatial_bufs` textures (0 when standalone)
 	bool tile_mode;         // true during tileable synthesis so VM calls periodic `*_tile` noises & patterns
 }
 

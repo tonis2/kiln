@@ -58,7 +58,7 @@ cap  | color("#cc3322", faces=top)
 
 ## Tex-Graph Material Node Pipeline (Substance-Style)
 
-Beyond single pipe chains, `material name { ... }` defines a scoped node graph with local scalar, color, pattern, and material bindings ending in either a trailing material expression or `out = ...`. Reusable shader helpers, custom masks, and smart material wrappers are authored with `def name(args...) { ... }` and expand directly into the same zero-allocation bytecode VM (with piped first-argument support). See [`std-library.md`](std-library.md) for the built-in `std/masks.kiln` and `std/materials.kiln` libraries, or inspect `kiln spec --topic tex_nodes`.
+Beyond single pipe chains, `material name { ... }` defines a scoped node graph with local scalar, color, pattern, and material bindings ending in either a trailing material expression or `out = ...`. Reusable shader helpers, custom masks, and smart material wrappers are authored with `def name(args...) { ... }` and expand directly into the same zero-allocation bytecode VM (with piped first-argument support). See [`std-library.md`](std-library.md) for the built-in `std/masks.kiln` (`mask_edge_wear`, `mask_dirt`, `mask_dust`, `mask_rust`, `mask_ground`, `mask_light`, `mask_drips`) and `std/materials.kiln` (`smart_moss`, `smart_rust`, `smart_edge_chip`, `smart_grime`, `smart_stone_wall`, `smart_aged_bronze`, `smart_oak_planks`, `smart_woven_cloth`) libraries, or inspect `kiln spec --topic tex_nodes`.
 
 ```python
 def moss_coat(base, amount=0.48) {
@@ -92,15 +92,95 @@ material temple_stone {
 
 ### Multi-Output 3D Patterns
 
-Pattern generators evaluate once per texel into a pattern register and expose five fields: `.height` (`[0, 1]` beveled elevation), `.mask` (`[0, 1]` interior vs. gap/crack), `.cell_id` (`[0, 1]` deterministic per-cell hash), `.edge_dist` (`[0, 1]` border-to-center distance), and `.tilt` (`[-1, 1]` per-cell planar slope).
+Pattern generators evaluate once per texel into a pattern register and expose seven fields:
+
+- `.height` — `[0, 1]` beveled surface elevation
+- `.mask` — `[0, 1]` interior mask (`1` on cell/tile/strand/stamp, `0` in gap/background)
+- `.cell_id` — `[0, 1]` deterministic per-cell hash
+- `.edge_dist` — `[0, 1]` normalized border-to-center distance
+- `.tilt` — `[-1, 1]` deterministic per-cell planar slope
+- `.local_u`, `.local_v` — `[0, 1]` normalized per-cell local UV coordinates
 
 | Pattern | Signature & Defaults |
 |---|---|
 | `tile_grid` | `tile_grid(scale=4, ratio=2, stagger=0.5, gap=0.05, bevel=0.08, vary=0.25, seed=0)` |
+| `uneven_bricks` | `uneven_bricks(scale=4, ratio=2, min_len=0.45, max_len=1.55, gap=0.05, bevel=0.08, vary=0.25, seed=0)` — variable-length coursed masonry/stonework with deterministic jittered vertical joints (`min_len` in `[0.2, 1.0]`, `max_len` in `[min_len, 2.5]`), uniform mortar gaps, beveled faces, and per-stone local UVs |
 | `voronoi` | `voronoi(scale=4, jitter=0.9, gap=0.06, bevel=0.10, seed=0)` |
 | `planks` | `planks(scale=3, ratio=5, stagger=0.35, gap=0.03, bevel=0.06, vary=0.30, grain=1, seed=0)` |
+| `weave_grid` | `weave_grid(scale=12, width=0.72, stitch=1, bevel=0.25, vary=0.15, seed=0)` — interlaced over/under warp and weft fabric/basket weave (`stitch` in `1..4`: `1` plain weave, `2` 2×2 basket weave) with arched strands, open gaps, and strand-aligned `.local_u`/`.local_v` |
 | `cracks` | `cracks(scale=3, width=0.04, depth=0.80, warp=0.45, oct=3, seed=0)` |
-| `wood_grain` | `wood_grain(ring_scale=18, pore_scale=140, warp=0.45, splits=0.25, seed=0)` — multi-channel 3D timber grain exposing `.tone` (`.cell_id`), `.height`, `.pores` (`.mask`), `.splits` (`.edge_dist`), and `.tilt` |
+| `wood_grain` | `wood_grain(ring_scale=18, pore_scale=140, warp=0.45, splits=0.25, seed=0)` — multi-channel 3D timber grain exposing `.tone` (`.cell_id`), `.height`, `.pores` (`.mask`), `.splits` (`.edge_dist`), `.tilt`, `.local_u`, and `.local_v` |
+| `tiler` | `tiler(shape\|stamp, cols=4, rows=4, scale=0.7, jitter=0.15, rot=0, rot_jitter=0, scale_jitter=0.15, vary=0.25, bevel=0.12, seed=0)` — regular/jittered 2D stamp grid composited via 3×3 height-max Z-buffering |
+| `splatter` | `splatter(shape\|stamp, count=6, layers=3, density=0.65, scale=0.65, rot=0, rot_jitter=180, scale_jitter=0.35, vary=0.35, bevel=0.15, seed=0)` — multi-layer randomized stamp scatter (`layers` in `1..8`, `density` in `[0, 1]`) composited via height-max Z-buffering |
+
+### Per-Cell Local UVs & `cell_uv` Coordinate Scope
+
+Because every multi-output pattern exposes `.local_u` and `.local_v` in `[0, 1]` alongside `.cell_id`, you can evaluate any downstream generator inside each cell's own independent coordinate frame using `cell_uv`:
+
+```python
+cell_uv(target, pat, rot=0, jitter_rot=0, jitter_offset=1, jitter_scale=0, scale=1)
+# or piped:
+expr | cell_uv(pat, rot=0, jitter_rot=0, jitter_offset=1, jitter_scale=0, scale=1)
+```
+
+- **Target types**: Works uniformly on **scalar**, **color**, and **multi-output pattern** targets. Rotating around `(0.5, 0.5)` by `rot ± jitter_rot` degrees, scaling by `scale * (1 ± jitter_scale)`, and offsetting `(u, v)` plus the 3D `Y`-slice from `pat.cell_id` via `jitter_offset` guarantees neighboring planks, stones, or tiles never share continuous grain or identical noise slices.
+- **Exact seamless tiling**: When `pat` is periodic (under `tileable=true`), `cell_uv` derives every cell coordinate purely from `pat`'s wrapped `.local_u`, `.local_v`, and `.cell_id`, preserving exact `0.00e+00` border error across tile edges even when the inner target is non-periodic.
+
+```python
+material oak_floor {
+  p = planks(scale=3, ratio=5, stagger=0.35, gap=0.03, bevel=0.06, vary=0.28)
+  # Each plank receives its own rotated, offset, scaled multi-channel wood_grain:
+  wg = wood_grain(ring_scale=16, pore_scale=120, warp=0.40, splits=0.20)
+    | cell_uv(p, rot=90, jitter_rot=2.5, jitter_offset=1, jitter_scale=0.15)
+  col = wg.tone
+    | gradient([(0.0, "#4b2e19"), (0.55, "#83542e"), (1.0, "#b07c49")])
+    | hsl(light=(p.cell_id - 0.5) * 0.14)
+  h = clamp(p.height * 0.80 + wg.height * 0.20 * p.mask, 0, 1)
+  pbr(color=col, rough=0.42 + 0.22 * wg.pores, height=h, ao=height_ao(h, radius=4, strength=1))
+    | tile(scale=1.0)
+}
+```
+
+### 2D Analytic SDF Toolkit & `tiler` / `splatter` Scatter Patterns
+
+Build crisp mechanical hardware, rivets, tiles, leaves, bolts, and custom stamps analytically in 2D without raster aliasing. Signed distances are negative inside the shape, `0` on the boundary, and positive outside. Globally they evaluate on `(fract(x), fract(z))` in `[0, 1)^2`; inside `cell_uv` or a custom `tiler`/`splatter` stamp they evaluate directly in cell/stamp-local `(u, v)` centered at `(0.5, 0.5)`.
+
+**2D SDF Primitives:**
+
+- `sd_circle(r=0.35, cx=0.5, cy=0.5)` — exact circle distance
+- `sd_box(w=0.5, h=0.5, r=0, cx=0.5, cy=0.5)` — axis-aligned box with optional corner rounding `r`
+- `sd_polygon(sides=6, r=0.35, round=0, rot=0, cx=0.5, cy=0.5)` — regular `3..16`-sided polygon (circumradius `r`, rotation `rot` in degrees)
+- `sd_capsule(len=0.4, r=0.12, rot=0, cx=0.5, cy=0.5)` — 2D capsule / stadium
+- `sd_ring(r=0.35, width=0.08, cx=0.5, cy=0.5)` — annular ring of centerline radius `r` and thickness `width`
+- `sd_cross(size=0.4, arm=0.12, round=0, cx=0.5, cy=0.5)` — symmetric plus/cross (`size` = arm half-length, `arm` = arm half-width)
+
+**2D SDF Operators (direct or piped `d | op(...)`):**
+
+- `sd_union(a, b)` (`min(a, b)`), `sd_sub(a, b)` (`max(a, -b)`), `sd_intersect(a, b)` (`max(a, b)`)
+- `sd_smin(a, b, k=0.05)` / `sd_smax(a, b, k=0.05)` — C1 quadratic polynomial smooth union / intersection
+- `sd_annular(d, r=0.05)` — convert any SDF into an outline shell (`abs(d) - r`)
+- `sd_show(d, bevel=0.05)` — convert a signed distance into a beveled `[0, 1]` height profile
+
+**`tiler` & `splatter` Scatter Patterns:**
+
+Both `tiler` and `splatter` accept either a built-in shape string (`"circle"`, `"box"`, `"hex"`/`"hexagon"`, `"ring"`, `"capsule"`, `"cross"`, `"dome"`; defaulting to `"circle"` for `tiler` and `"dome"` for `splatter`) OR any custom scalar stamp expression (direct `tiler(stamp, ...)` or piped `stamp | tiler(...)`). Each stamp instance evaluates in its own rotated, scaled local `[0, 1]^2` frame and composites over a 3×3 neighborhood via height-max Z-buffering (`jitter <= 0.45`, effective scale `<= 1.35` prevent cell-edge clipping; periodic wrap is exact in `tileable` mode).
+
+```python
+material bolted_plate {
+  # Custom chamfered hex-bolt stamp with recessed center socket:
+  bolt_stamp = sd_polygon(sides=6, r=0.38, round=0.03)
+    | sd_sub(sd_circle(r=0.15))
+    | sd_show(bevel=0.06)
+  bolts = bolt_stamp | tiler(cols=4, rows=4, scale=0.45, jitter=0.0, rot_jitter=60, vary=0.15)
+  pbr(
+    color=metal_f0("steel"),
+    rough=0.28 + 0.16 * (1 - bolts.mask),
+    metal=1.0,
+    height=0.20 + 0.80 * bolts.height,
+    ao=height_ao(bolts.height, radius=5, strength=1.1)
+  ) | tile(scale=1.0)
+}
+```
 
 ### Atomic Value & Color Filters
 
@@ -120,13 +200,17 @@ Warp nodes distort 3D evaluation coordinates seamlessly across UV seams (accepti
 
 ### 2D Spatial Anchor Passes
 
-2D neighborhood filters run in topological order ahead of PBR synthesis using UV-continuity guards (halting across UV island seams, normal creases, and invalid gutters so charts never bleed). `radius` is clamped to `1..32` texels:
+2D neighborhood filters run in topological order ahead of PBR synthesis using UV-continuity guards (halting across UV island seams, normal creases, and invalid gutters so charts never bleed) or exact toroidal wrap in `tileable` mode. `radius` is clamped to `1..32` texels (`width` in `1..8` texels for `edge_detect`):
 
 - `blur(radius=2)` — separable Gaussian blur.
+- `dir_blur(x, angle=0, radius=6)` — directional anisotropic Gaussian blur along `angle` (degrees; bilinear-sampled toroidally in `tileable` mode).
 - `sharpen(radius=2, amount=1)` — unsharp mask enhancement.
-- `height_curv(h, radius=3, strength=1)` — micro-curvature derived from a procedural height field.
-- `height_ao(h, radius=4, strength=1)` — crevice ambient occlusion derived from a procedural height field.
+- `height_curv(h, radius=3, strength=1)` — micro-curvature derived from a procedural height field (`[-1, 1]`).
+- `height_ao(h, radius=4, strength=1)` — **16-direction Horizon-Based Ambient Occlusion (HBAO)** marching outward from each texel to integrate elevation horizon angles with distance falloff, producing accurate cavity darkening with zero raised-lip halos around proud bricks, bevels, or rivets.
 - `bevel_map(mask, radius=3)` — 16-direction distance-field bevel from a binary/soft mask.
+- `edge_detect(x, width=2, threshold=0.15, strength=1)` — 3×3 Scharr gradient magnitude edge extractor (`width` = sample stride in `1..8` texels; smoothstepped against `threshold`).
+- `dilate(x, radius=3)` / `erode(x, radius=3)` — separable morphological max / min filters for expanding or shrinking masks and profiles.
+- `buffer(x)` — explicit intermediate 2D pass cache; pre-evaluates an expensive scalar expression once per texel, and inside `warp`/`dir_warp`/`slope_blur`/`cell_uv` in `tileable` mode reads the cached buffer via wrapped bilinear interpolation instead of re-evaluating the subgraph.
 
 ### Images as Signals
 
@@ -163,7 +247,7 @@ material hammered_brass {
 }
 ```
 
-- **Exact periodic evaluation**: During tileable synthesis, all 3D noises and multi-output patterns (`wood_grain`, `hammered`, `tile_grid`, `voronoi`, `planks`, `cracks`, `fbm`, `ridged`, `warped`, `worley`, `brushed`, `scratches`, `drips`, `fbm_aniso`, `micro_pitting`, `grunge`) dispatch to periodic `*_tile` lattice evaluators, 2D spatial anchor passes (`blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`) wrap toroidally across borders, and Pass 2 computes wrapped 3×3 Scharr OpenGL normals (including RNM `detail=`) across every border texel.
+- **Exact periodic evaluation**: During tileable synthesis, all 3D noises and multi-output patterns (`wood_grain`, `hammered`, `tile_grid`, `uneven_bricks`, `voronoi`, `planks`, `weave_grid`, `cracks`, `tiler`, `splatter`, `fbm`, `ridged`, `warped`, `worley`, `brushed`, `scratches`, `fibers`, `drips`, `fbm_aniso`, `micro_pitting`, `grunge`) dispatch to periodic `*_tile` lattice evaluators, `cell_uv` preserves exact `0.00e+00` border error whenever its driving pattern is periodic, 2D spatial anchor passes (`blur`, `dir_blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`, `edge_detect`, `dilate`, `erode`, `buffer`) wrap toroidally across borders, and Pass 2 computes wrapped 3×3 Scharr OpenGL normals (including RNM `detail=`) across every border texel.
 - **Fast baking & world-scale box UVs**: Tileable materials skip mesh geometry rasterization and BVH raytracing completely. Parts without explicit UVs receive distortion-free world-scale (`1.0` UV = `1.0 m`) box projection on tileable faces (with slight Y-bias so 45° chamfer bevels share continuous top-down grain), while explicit `uv_project()`/`unwrap()` UVs are preserved untouched.
 - **glTF & preview transforms**: Non-identity `uv_scale`, `uv_offset`, and `uv_rot` (authored in degrees, stored in radians) are emitted via glTF 2.0 `KHR_texture_transform` on all active texture slots and applied with wrapped bilinear sampling in the software previewer. Identity transforms omit `KHR_texture_transform` from the `.glb`.
 
@@ -207,7 +291,8 @@ Any scalar parameter inside a Tex-Pipe stage (such as `rough=`, `bump=`, or `mas
   - `cell_id(scale=4.0, seed=0)` — deterministic per-cell Worley/Voronoi hash in `[0, 1]`
   - `drips(scale=4.0, stretch=1.0, seed=0)` — vertical `-Y` gravity weathering streak mask
   - `brushed(sx, sy, sz)` — anisotropic stretched brushing noise
-  - `scratches(scale)` — sharp procedural surface scratches
+  - `scratches(scale=12, layers=4, length=0.55, width=0.055, waviness=0.18, angle=0, jitter=1, seed=0)` — multi-layer curved, tapered procedural scratches (`layers` in `1..6`, `waviness` in `[0, 1]`, `angle` in degrees, `jitter` angular spread fraction in `[0, 1]`; 1-arg `scratches(scale)` stays fully compatible)
+  - `fibers(scale=28, length=0.65, width=0.08, waviness=0.25, angle=0, jitter=0.35, seed=0)` — dense screen-blended 3D micro-fiber mat for woven cloth, felt, paper, and fine organic grain
   - `hammered(scale=24.0, depth=1.0, seed=0)` — C1-smooth hand-hammered metal dimples
   - `micro_pitting(scale=65.0, density=0.45, seed=0)` — clustered corrosion pits and cast-metal pinholes
   - `grunge(scale=8.0, seed=0)` (alias `grunge_stains`) — multi-frequency oxidation, tide-ring, and dusty-bloom grunge
@@ -232,7 +317,7 @@ The baking pipeline runs across up to 8 worker threads (`res` in `32..4096`, def
 
 1. **UV-space geometry rasterization**: World position, smooth normal, MikkTSpace tangent, `[0, 1]` bbox coordinates, and multi-scale signed geometric curvature in glTF UV space (filtered per material when per-material full-atlas mode is active).
 2. **Shared `TriBVH` contact baking**: Builds a single scene `TriBVH` occluder shared across all parts and materials to raytrace hemisphere ambient occlusion + tight `contact_ao` + `bent_normal` (`--ao-samples`, default `32`; `0` disables AO), lazy inverted-normal `thickness` (when referenced by a shader), sharp convex `edge_wear` (`35°` default crease), concave `cavity`, and signed `curvature`, cached across edits via geometry + material-filter + occluder hashing.
-3. **Tex-Graph / Tex-Pipe synthesis, RNM normals & TPDF dithering**: Evaluates any 2D UV-continuity-guarded (or toroidal in tileable mode) spatial anchor passes (`blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`) in topological order, then evaluates compiled material programs per texel—optionally grounding crevices into linear-space dielectric albedo weighted by `1 - metallic` so pure metallic `F0` reflectance is never darkened (`--ao-in-albedo` / MCP `ao_in_albedo`, range `0..1`, default `0.30`; `0` disables)—and records macro `height`, optional RNM `detail_bump`, and per-texel `normal_strength`. Converts height fields into OpenGL green-up tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (wrapped toroidally in tileable mode; falling back to centered 3D finite differences at UV island boundaries and seams), layers micro-detail via RNM, quantizes albedo/ORM/normals with deterministic TPDF dithering (preserving exact `(128, 128, 255)` on flat surfaces), and runs 8-pass bias-free UV gutter dilation (skipped in tileable mode) to prevent mipmap bleeding.
+3. **Tex-Graph / Tex-Pipe synthesis, RNM normals & TPDF dithering**: Evaluates any 2D UV-continuity-guarded (or toroidal in tileable mode) spatial anchor passes (`blur`, `dir_blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`, `edge_detect`, `dilate`, `erode`, `buffer`) in topological order, then evaluates compiled material programs per texel—optionally grounding crevices into linear-space dielectric albedo weighted by `1 - metallic` so pure metallic `F0` reflectance is never darkened (`--ao-in-albedo` / MCP `ao_in_albedo`, range `0..1`, default `0.30`; `0` disables)—and records macro `height`, optional RNM `detail_bump`, and per-texel `normal_strength`. Converts height fields into OpenGL green-up tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (wrapped toroidally in tileable mode; falling back to centered 3D finite differences at UV island boundaries and seams), layers micro-detail via RNM, quantizes albedo/ORM/normals with deterministic TPDF dithering (preserving exact `(128, 128, 255)` on flat surfaces), and runs 8-pass bias-free UV gutter dilation (skipped in tileable mode) to prevent mipmap bleeding.
 4. **Packed glTF maps**: Embeds PNG textures directly in `.glb` (and optionally writes `albedo.png`, `orm.png` with `R=AO, G=Roughness, B=Metallic`, `normal.png`, and `emissive.png` to `--maps-dir`).
 
 ### Performance Tip: Use `--merge` for Multi-Part Props

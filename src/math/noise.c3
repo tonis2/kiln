@@ -360,26 +360,321 @@ fn float brushed3(Vec3f p, Vec3f scale, uint seed = 0)
 	return math::clamp(a * 0.65f + b * 0.35f, 0.0f, 1.0f);
 }
 
-<*
- Multi-angle micro-scratch mask in `[0, 1]` suitable for worn metal and paint.
- @param p : "3D sample coordinate"
- @param scale : "Scratch density multiplier"
- @param seed : "Deterministic hash seed"
- @return "Scratch intensity in [0, 1]"
-*>
-fn float scratches3(Vec3f p, float scale = 12.0f, uint seed = 0)
+<* Clamped stroke geometry shared across curved scratch and fiber generators. *>
+struct StrokeParams @private
 {
-	Vec3f q = p * scale;
-	// Three rotated anisotropic ridge layers produce thin intersecting scratches.
-	Vec3f r1 = { q.x * 0.86f + q.z * 0.51f, q.y * 1.4f, (-q.x * 0.51f + q.z * 0.86f) * 9.5f };
-	Vec3f r2 = { (q.x * 0.42f - q.y * 0.91f) * 8.5f, q.x * 0.91f + q.y * 0.42f, q.z * 1.3f };
-	Vec3f r3 = { q.x * 1.2f, (q.y * 0.65f + q.z * 0.76f) * 9.0f, -q.y * 0.76f + q.z * 0.65f };
+	float length;
+	float half_w;
+	float waviness;
+	float angle_rad;
+	float angle_jitter;
+}
 
-	float s1 = smoothstep_f(0.84f, 0.97f, ridged3(r1, 2, seed + 401u));
-	float s2 = smoothstep_f(0.86f, 0.98f, ridged3(r2, 2, seed + 509u));
-	float s3 = smoothstep_f(0.87f, 0.98f, ridged3(r3, 2, seed + 617u));
-	float mask = fbm3(q * 0.35f, 2, seed + 701u);
-	return math::clamp(math::max(s1, math::max(s2, s3)) * smoothstep_f(0.32f, 0.68f, mask), 0.0f, 1.0f);
+<* Profile tuning constants separating crisp hairline scratches from soft organic fibers. *>
+struct StrokeStyle @private
+{
+	float len_min;
+	float len_span;
+	float wave_scale;
+	float width_scale;
+	float taper_floor;
+	float core_ratio;
+	float inten_min;
+	float inten_span;
+}
+
+const StrokeStyle SCRATCH_STYLE @private = {
+	.len_min = 0.45f,
+	.len_span = 0.65f,
+	.wave_scale = 0.28f,
+	.width_scale = 1.0f,
+	.taper_floor = 0.25f,
+	.core_ratio = 0.15f,
+	.inten_min = 0.45f,
+	.inten_span = 0.55f,
+};
+
+const StrokeStyle FIBER_STYLE @private = {
+	.len_min = 0.60f,
+	.len_span = 0.55f,
+	.wave_scale = 0.34f,
+	.width_scale = 1.60f,
+	.taper_floor = 0.35f,
+	.core_ratio = 0.0f,
+	.inten_min = 0.40f,
+	.inten_span = 0.45f,
+};
+
+const float[6] SCRATCH_LAYER_SCALES @private = { 1.0f, 1.11f, 1.23f, 1.37f, 1.51f, 1.67f };
+const float[6] SCRATCH_OFF_U @private = { 0.0f, 13.37f, 29.71f, 47.19f, 61.83f, 79.41f };
+const float[6] SCRATCH_OFF_V @private = { 0.0f, 19.63f, 37.29f, 53.81f, 71.17f, 89.59f };
+const float[6] SCRATCH_UV_U @private = { 0.0f, 0.37f, 0.71f, 0.19f, 0.83f, 0.41f };
+const float[6] SCRATCH_UV_V @private = { 0.0f, 0.63f, 0.29f, 0.81f, 0.17f, 0.59f };
+
+const float[3] FIBER_LAYER_SCALES @private = { 1.0f, 1.17f, 1.39f };
+const float[3] FIBER_OFF_U @private = { 0.0f, 17.43f, 41.79f };
+const float[3] FIBER_OFF_V @private = { 0.0f, 23.81f, 59.17f };
+const float[3] FIBER_UV_U @private = { 0.0f, 0.31f, 0.67f };
+const float[3] FIBER_UV_V @private = { 0.0f, 0.57f, 0.19f };
+
+<* Clamp and sanitize caller-supplied stroke parameters into safe 3x3-neighborhood bounds. *>
+fn StrokeParams make_stroke_params(
+	float length,
+	float width,
+	float waviness,
+	float angle_deg,
+	float angle_jitter,
+	float default_len,
+	float default_width,
+	float default_wave,
+	float default_jitter
+) @private @inline
+{
+	float len = math::is_finite(length) ? math::clamp(length, 0.05f, 0.90f) : default_len;
+	float wid = math::is_finite(width) ? math::clamp(width, 0.004f, 0.35f) : default_width;
+	float wav = math::is_finite(waviness) ? math::clamp(waviness, 0.0f, 1.0f) : default_wave;
+	float ang = math::is_finite(angle_deg) ? angle_deg * ((float)math::PI / 180.0f) : 0.0f;
+	float jit = math::is_finite(angle_jitter) ? math::clamp(angle_jitter, 0.0f, 1.0f) : default_jitter;
+	return {
+		.length = len,
+		.half_w = wid * 0.5f,
+		.waviness = wav,
+		.angle_rad = ang,
+		.angle_jitter = jit,
+	};
+}
+
+<* Evaluate one curved, tapered 2D stroke anchored in lattice cell `(cx, cy)` hashed by `(hx, hy)`. *>
+fn float eval_cell_stroke(
+	float u,
+	float v,
+	int cx,
+	int cy,
+	int hx,
+	int hy,
+	StrokeParams sp,
+	StrokeStyle st,
+	uint seed
+) @private @inline
+{
+	// Keep cell centers inside [0.15, 0.85]^2 so strokes outside the 3x3 neighborhood stay >= 1.15 away.
+	float ox = 0.15f + 0.70f * hash3_f32(hx, hy, 0, seed + 11u);
+	float oy = 0.15f + 0.70f * hash3_f32(hx, hy, 0, seed + 37u);
+	float du = u - ((float)cx + ox);
+	float dv = v - ((float)cy + oy);
+
+	float hl = hash3_f32(hx, hy, 0, seed + 131u);
+	float half_len = math::min(0.90f, sp.length * (st.len_min + st.len_span * hl));
+	float hw_r = hash3_f32(hx, hy, 0, seed + 199u);
+	float wave_s = (hw_r * 2.0f - 1.0f) * sp.waviness * st.wave_scale * half_len;
+	float eff_hw = sp.half_w * st.width_scale;
+
+	// Circular pre-reject skips trig calls for cells outside the rotated stroke bounding box.
+	float max_along = half_len + eff_hw;
+	float max_perp = eff_hw + math::abs(wave_s) + 0.02f;
+	if (du * du + dv * dv > max_along * max_along + max_perp * max_perp) return 0.0f;
+
+	float ha = hash3_f32(hx, hy, 0, seed + 73u);
+	float theta = sp.angle_rad + (ha * 2.0f - 1.0f) * (float)math::PI * sp.angle_jitter;
+	float cs = math::cos(theta);
+	float sn = math::sin(theta);
+
+	float along = du * cs + dv * sn;
+	if (math::abs(along) > max_along) return 0.0f;
+	float perp = -du * sn + dv * cs;
+	if (math::abs(perp) > max_perp) return 0.0f;
+
+	float t = math::clamp(along / half_len, -1.0f, 1.0f);
+	float taper = math::sqrt(math::max(0.0f, 1.0f - t * t));
+	if (taper <= 1e-6f) return 0.0f;
+
+	float curved_perp = perp - math::sin(t * (float)math::PI) * wave_s;
+	float dx_end = along - t * half_len;
+	float dist = math::sqrt(dx_end * dx_end + curved_perp * curved_perp);
+	float hw = math::max(0.002f, eff_hw * (st.taper_floor + (1.0f - st.taper_floor) * taper));
+	if (dist >= hw) return 0.0f;
+
+	float hi = hash3_f32(hx, hy, 0, seed + 281u);
+	float inten = st.inten_min + st.inten_span * hi;
+	return smoothstep_f(hw, hw * st.core_ratio, dist) * taper * inten;
+}
+
+<* Single non-periodic 2D layer of curved tapered hairline scratches combined via `max`. *>
+fn float scratch_layer_2d(float u, float v, StrokeParams sp, uint seed) @private
+{
+	int ix = (int)math::floor(u);
+	int iy = (int)math::floor(v);
+	float best = 0.0f;
+
+	for (int dy = -1; dy <= 1; dy++)
+	{
+		int cy = iy + dy;
+		for (int dx = -1; dx <= 1; dx++)
+		{
+			int cx = ix + dx;
+			float s = eval_cell_stroke(u, v, cx, cy, cx, cy, sp, SCRATCH_STYLE, seed);
+			if (s > best) best = s;
+		}
+	}
+	return best;
+}
+
+<* Multi-layer non-periodic 2D curved hairline scratches combined via `max`. *>
+fn float scratch_layers_2d(float u, float v, int count, StrokeParams sp, uint seed) @private
+{
+	float best = 0.0f;
+	for (int l = 0; l < count; l++)
+	{
+		float ls = SCRATCH_LAYER_SCALES[l];
+		float s = scratch_layer_2d(u * ls + SCRATCH_OFF_U[l], v * ls + SCRATCH_OFF_V[l], sp, seed + (uint)l * 1013u);
+		if (s > best) best = s;
+	}
+	return best;
+}
+
+<* Single dense non-periodic 2D layer of overlapping curved organic fibers combined via screen blend. *>
+fn float fiber_layer_2d(float u, float v, StrokeParams sp, uint seed) @private
+{
+	int ix = (int)math::floor(u);
+	int iy = (int)math::floor(v);
+	float acc = 0.0f;
+
+	for (int dy = -1; dy <= 1; dy++)
+	{
+		int cy = iy + dy;
+		for (int dx = -1; dx <= 1; dx++)
+		{
+			int cx = ix + dx;
+			for (int k = 0; k < 3; k++)
+			{
+				float s = eval_cell_stroke(u, v, cx, cy, cx, cy, sp, FIBER_STYLE, seed + (uint)k * 419u);
+				if (s > 0.0f) acc = 1.0f - (1.0f - acc) * (1.0f - s);
+			}
+		}
+	}
+	return acc;
+}
+
+<* Three-layer screen-blended non-periodic 2D curved micro-fiber mat. *>
+fn float fiber_layers_2d(float u, float v, StrokeParams sp, uint seed) @private
+{
+	float acc = 0.0f;
+	for (int l = 0; l < 3; l++)
+	{
+		float ls = FIBER_LAYER_SCALES[l];
+		float f = fiber_layer_2d(u * ls + FIBER_OFF_U[l], v * ls + FIBER_OFF_V[l], sp, seed + (uint)l * 1511u);
+		acc = 1.0f - (1.0f - acc) * (1.0f - f);
+	}
+	return acc;
+}
+
+<*
+ Multi-layer 3D curved, tapered hairline scratch mask in `[0, 1]` with full geometric controls.
+
+ Evaluates three orthogonal 2D stroke projections modulated by smooth 3D macro clustering so
+ hairline scratches stay sharp on every 3D face while preserving directional angle alignment
+ across the primary `(X, Z)` plane.
+
+ @param p : "3D sample coordinate"
+ @param scale : "Scratch density multiplier (> 0; defaults to 12.0)"
+ @param layers : "Number of overlapping stroke layers (clamped to 1..6)"
+ @param length : "Stroke half-length in cell units (clamped to 0.05..0.90)"
+ @param width : "Stroke peak width in cell units (clamped to 0.004..0.35)"
+ @param waviness : "Curvature deflection strength (clamped to 0..1)"
+ @param angle_deg : "Base stroke orientation in degrees"
+ @param angle_jitter : "Random angular spread as a fraction of +/-180 deg (clamped to 0..1)"
+ @param seed : "Deterministic hash seed"
+
+ @return "Scratch intensity in `[0, 1]`"
+*>
+fn float scratches3_ex(
+	Vec3f p,
+	float scale = 12.0f,
+	int layers = 4,
+	float length = 0.55f,
+	float width = 0.055f,
+	float waviness = 0.18f,
+	float angle_deg = 0.0f,
+	float angle_jitter = 1.0f,
+	uint seed = 0
+)
+{
+	float sc = math::is_finite(scale) && scale > 1e-4f ? scale : 12.0f;
+	int count = math::clamp(layers, 1, 6);
+	StrokeParams sp = make_stroke_params(length, width, waviness, angle_deg, angle_jitter, 0.55f, 0.055f, 0.18f, 1.0f);
+	Vec3f q = p * sc;
+
+	float s_xz = scratch_layers_2d(q.x, q.z, count, sp, seed);
+	float s_xy = scratch_layers_2d(q.x + 17.3f, q.y + 31.1f, count, sp, seed + 4099u);
+	float s_yz = scratch_layers_2d(q.y + 53.7f, q.z + 11.9f, count, sp, seed + 8191u);
+
+	// Smooth 3D clustering prevents grid uniformity and breaks up extrusion along orthogonal axes.
+	float m_xz = 0.40f + 0.60f * smoothstep_f(0.26f, 0.70f, fbm3(q * 0.22f, 2, seed + 12289u));
+	float m_xy = 0.85f * smoothstep_f(0.34f, 0.72f, perlin3_01(q * 0.26f + (Vec3f){ 4.7f, 9.1f, 2.3f }, seed + 13109u));
+	float m_yz = 0.85f * smoothstep_f(0.34f, 0.72f, perlin3_01(q * 0.26f + (Vec3f){ 8.3f, 1.9f, 6.7f }, seed + 14009u));
+
+	return math::clamp(math::max(s_xz * m_xz, math::max(s_xy * m_xy, s_yz * m_yz)), 0.0f, 1.0f);
+}
+
+<*
+ Multi-layer curved hairline micro-scratch mask in `[0, 1]` suitable for worn metal and paint.
+
+ @param p : "3D sample coordinate"
+ @param scale : "Scratch density multiplier (> 0)"
+ @param seed : "Deterministic hash seed"
+
+ @return "Scratch intensity in `[0, 1]`"
+*>
+fn float scratches3(Vec3f p, float scale = 12.0f, uint seed = 0) @inline
+{
+	return scratches3_ex(p, scale, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, seed);
+}
+
+<*
+ Dense 3D procedural micro-fiber mat in `[0, 1]` for paper, felt, cloth, and fine organic grain.
+
+ Screen-blends three dense overlapping curved fiber layers across orthogonal 3D projections
+ with soft cylindrical cross-sections so interwoven strands build up smoothly without harsh clipping.
+
+ @param p : "3D sample coordinate"
+ @param scale : "Fiber cell density multiplier (> 0; defaults to 28.0)"
+ @param length : "Fiber half-length in cell units (clamped to 0.05..0.90)"
+ @param width : "Fiber peak width in cell units (clamped to 0.004..0.35)"
+ @param waviness : "Curvature deflection strength (clamped to 0..1)"
+ @param angle_deg : "Base fiber alignment angle in degrees"
+ @param angle_jitter : "Random angular spread as a fraction of +/-180 deg (clamped to 0..1)"
+ @param seed : "Deterministic hash seed"
+
+ @return "Fiber mat density in `[0, 1]`"
+*>
+fn float fibers3(
+	Vec3f p,
+	float scale = 28.0f,
+	float length = 0.65f,
+	float width = 0.08f,
+	float waviness = 0.25f,
+	float angle_deg = 0.0f,
+	float angle_jitter = 0.35f,
+	uint seed = 0
+)
+{
+	float sc = math::is_finite(scale) && scale > 1e-4f ? scale : 28.0f;
+	StrokeParams sp = make_stroke_params(length, width, waviness, angle_deg, angle_jitter, 0.65f, 0.08f, 0.25f, 0.35f);
+	Vec3f q = p * sc;
+
+	float f_xz = fiber_layers_2d(q.x, q.z, sp, seed);
+	float f_xy = fiber_layers_2d(q.x + 17.3f, q.y + 31.1f, sp, seed + 5113u);
+	float f_yz = fiber_layers_2d(q.y + 53.7f, q.z + 11.9f, sp, seed + 10223u);
+
+	float m_xz = 0.55f + 0.45f * smoothstep_f(0.24f, 0.74f, perlin3_01(q * 0.18f, seed + 15313u));
+	float m_xy = 0.65f * smoothstep_f(0.42f, 0.78f, perlin3_01(q * 0.24f + (Vec3f){ 3.7f, 8.9f, 2.1f }, seed + 16333u));
+	float m_yz = 0.65f * smoothstep_f(0.42f, 0.78f, perlin3_01(q * 0.24f + (Vec3f){ 7.9f, 1.3f, 6.1f }, seed + 17351u));
+
+	float a = f_xz * m_xz;
+	float b = f_xy * m_xy;
+	float c = f_yz * m_yz;
+	float res = 1.0f - (1.0f - a) * (1.0f - b) * (1.0f - c);
+	return math::clamp(res, 0.0f, 1.0f);
 }
 
 <* Polynomial C1-continuous smooth minimum with blend radius `k > 0`. *>
@@ -1068,37 +1363,160 @@ fn float brushed3_tile(Vec3f p, Vec3f scale, uint seed = 0)
 	return math::clamp(a * 0.65f + b * 0.35f, 0.0f, 1.0f);
 }
 
-<*
- Seamless 2D-tileable (`(X, Z)` periodic modulo 1) multi-angle micro-scratch mask in `[0, 1]`.
+<* Single periodic 2D layer of curved tapered hairline scratches wrapped modulo `per`. *>
+fn float scratch_layer_2d_periodic(float u, float v, int per, StrokeParams sp, uint seed) @private
+{
+	int ix = (int)math::floor(u);
+	int iy = (int)math::floor(v);
+	float best = 0.0f;
 
- Uses orthogonal integer-lattice coordinate transforms so rotated thin scratches wrap
- exactly modulo 1 along both U and V without seams.
+	for (int dy = -1; dy <= 1; dy++)
+	{
+		int cy = iy + dy;
+		int wcy = wrap_period_i(cy, per);
+		for (int dx = -1; dx <= 1; dx++)
+		{
+			int cx = ix + dx;
+			int wcx = wrap_period_i(cx, per);
+			float s = eval_cell_stroke(u, v, cx, cy, wcx, wcy, sp, SCRATCH_STYLE, seed);
+			if (s > best) best = s;
+		}
+	}
+	return best;
+}
+
+<* Single periodic 2D layer of dense curved micro-fibers wrapped modulo `per` and screen-blended. *>
+fn float fiber_layer_2d_periodic(float u, float v, int per, StrokeParams sp, uint seed) @private
+{
+	int ix = (int)math::floor(u);
+	int iy = (int)math::floor(v);
+	float acc = 0.0f;
+
+	for (int dy = -1; dy <= 1; dy++)
+	{
+		int cy = iy + dy;
+		int wcy = wrap_period_i(cy, per);
+		for (int dx = -1; dx <= 1; dx++)
+		{
+			int cx = ix + dx;
+			int wcx = wrap_period_i(cx, per);
+			for (int k = 0; k < 3; k++)
+			{
+				float s = eval_cell_stroke(u, v, cx, cy, wcx, wcy, sp, FIBER_STYLE, seed + (uint)k * 419u);
+				if (s > 0.0f) acc = 1.0f - (1.0f - acc) * (1.0f - s);
+			}
+		}
+	}
+	return acc;
+}
+
+<*
+ Seamless 2D-tileable (`(X, Z)` periodic modulo 1) multi-layer curved tapered scratches in `[0, 1]`.
+
+ Snaps each layer's cell frequency to a positive integer period with wrapped cell hashing so
+ curved strokes cross `[0, 1)` tile edges with exact zero wrap error.
 
  @param p : "Sample coordinate (periodic in `p.x` and `p.z` over `[0, 1)`)"
- @param scale : "Scratch density multiplier"
+ @param scale : "Scratch density multiplier (> 0; defaults to 12.0)"
+ @param layers : "Number of overlapping stroke layers (clamped to 1..6)"
+ @param length : "Stroke half-length in cell units (clamped to 0.05..0.90)"
+ @param width : "Stroke peak width in cell units (clamped to 0.004..0.35)"
+ @param waviness : "Curvature deflection strength (clamped to 0..1)"
+ @param angle_deg : "Base stroke orientation in degrees"
+ @param angle_jitter : "Random angular spread as a fraction of +/-180 deg (clamped to 0..1)"
  @param seed : "Deterministic hash seed"
 
  @return "Periodic scratch intensity in `[0, 1]`"
 *>
-fn float scratches3_tile(Vec3f p, float scale = 12.0f, uint seed = 0)
+fn float scratches3_tile_ex(
+	Vec3f p,
+	float scale = 12.0f,
+	int layers = 4,
+	float length = 0.55f,
+	float width = 0.055f,
+	float waviness = 0.18f,
+	float angle_deg = 0.0f,
+	float angle_jitter = 1.0f,
+	uint seed = 0
+)
 {
-	float sc = scale > 1e-4f ? scale : 12.0f;
+	float sc = math::is_finite(scale) && scale > 1e-4f ? scale : 12.0f;
+	int count = math::clamp(layers, 1, 6);
+	StrokeParams sp = make_stroke_params(length, width, waviness, angle_deg, angle_jitter, 0.55f, 0.055f, 0.18f, 1.0f);
 	float ux = fract_f(p.x);
 	float uz = fract_f(p.z);
-	// Compensate for the Euclidean length of integer direction vectors (sqrt(5) and sqrt(2)).
-	int b2 = math::clamp(snap_period(sc * 0.4472136f), 1, 256);
-	int a2 = math::clamp(b2 * 8, 2, 2048);
-	int b1 = math::clamp(snap_period(sc * 0.7071068f), 1, 256);
-	int a1 = math::clamp(b1 * 8, 2, 2048);
+	float best = 0.0f;
 
-	float s1 = smoothstep_f(0.87f, 0.98f, ridged_aniso_periodic(ux + 2.0f * uz, p.y, 2.0f * ux - uz, b2, sc, a2, 2, seed + 401u));
-	float s2 = smoothstep_f(0.88f, 0.985f, ridged_aniso_periodic(2.0f * ux + uz, p.y, ux - 2.0f * uz, b2, sc, a2, 2, seed + 509u));
-	float s3 = smoothstep_f(0.88f, 0.985f, ridged_aniso_periodic(ux + uz, p.y, ux - uz, b1, sc, a1, 2, seed + 617u));
-	float s4 = smoothstep_f(0.88f, 0.985f, ridged_aniso_periodic(ux - uz, p.y, ux + uz, b1, sc, a1, 2, seed + 727u));
+	for (int l = 0; l < count; l++)
+	{
+		int per = math::clamp(snap_period(sc * SCRATCH_LAYER_SCALES[l]), 1, 16384);
+		float fper = (float)per;
+		float su = fract_f(ux + SCRATCH_UV_U[l]) * fper;
+		float sv = fract_f(uz + SCRATCH_UV_V[l]) * fper;
+		float s = scratch_layer_2d_periodic(su, sv, per, sp, seed + (uint)l * 1013u);
+		if (s > best) best = s;
+	}
+	return math::clamp(best, 0.0f, 1.0f);
+}
 
-	float mask = fbm3_tile({ ux, p.y, uz }, math::max(1.0f, sc * 0.35f), 2, seed + 809u);
-	float best = math::max(math::max(s1, s2), math::max(s3, s4));
-	return math::clamp(best * smoothstep_f(0.32f, 0.68f, mask), 0.0f, 1.0f);
+<*
+ Seamless 2D-tileable (`(X, Z)` periodic modulo 1) curved hairline micro-scratch mask in `[0, 1]`.
+
+ @param p : "Sample coordinate (periodic in `p.x` and `p.z` over `[0, 1)`)"
+ @param scale : "Scratch density multiplier (> 0)"
+ @param seed : "Deterministic hash seed"
+
+ @return "Periodic scratch intensity in `[0, 1]`"
+*>
+fn float scratches3_tile(Vec3f p, float scale = 12.0f, uint seed = 0) @inline
+{
+	return scratches3_tile_ex(p, scale, 4, 0.55f, 0.055f, 0.18f, 0.0f, 1.0f, seed);
+}
+
+<*
+ Seamless 2D-tileable (`(X, Z)` periodic modulo 1) dense organic micro-fiber mat in `[0, 1]`.
+
+ Screen-blends three overlapping periodic curved fiber layers so dense interwoven threads
+ tile seamlessly across `[0, 1)` borders with exact zero wrap error.
+
+ @param p : "Sample coordinate (periodic in `p.x` and `p.z` over `[0, 1)`)"
+ @param scale : "Fiber cell density multiplier (> 0; defaults to 28.0)"
+ @param length : "Fiber half-length in cell units (clamped to 0.05..0.90)"
+ @param width : "Fiber peak width in cell units (clamped to 0.004..0.35)"
+ @param waviness : "Curvature deflection strength (clamped to 0..1)"
+ @param angle_deg : "Base fiber alignment angle in degrees"
+ @param angle_jitter : "Random angular spread as a fraction of +/-180 deg (clamped to 0..1)"
+ @param seed : "Deterministic hash seed"
+
+ @return "Periodic fiber mat density in `[0, 1]`"
+*>
+fn float fibers3_tile(
+	Vec3f p,
+	float scale = 28.0f,
+	float length = 0.65f,
+	float width = 0.08f,
+	float waviness = 0.25f,
+	float angle_deg = 0.0f,
+	float angle_jitter = 0.35f,
+	uint seed = 0
+)
+{
+	float sc = math::is_finite(scale) && scale > 1e-4f ? scale : 28.0f;
+	StrokeParams sp = make_stroke_params(length, width, waviness, angle_deg, angle_jitter, 0.65f, 0.08f, 0.25f, 0.35f);
+	float ux = fract_f(p.x);
+	float uz = fract_f(p.z);
+	float acc = 0.0f;
+
+	for (int l = 0; l < 3; l++)
+	{
+		int per = math::clamp(snap_period(sc * FIBER_LAYER_SCALES[l]), 1, 16384);
+		float fper = (float)per;
+		float su = fract_f(ux + FIBER_UV_U[l]) * fper;
+		float sv = fract_f(uz + FIBER_UV_V[l]) * fper;
+		float f = fiber_layer_2d_periodic(su, sv, per, sp, seed + (uint)l * 1511u);
+		acc = 1.0f - (1.0f - acc) * (1.0f - f);
+	}
+	return math::clamp(acc, 0.0f, 1.0f);
 }
 
 <* Nearest-two periodic 3D Worley cell hit. *>

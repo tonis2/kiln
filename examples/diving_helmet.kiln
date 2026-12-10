@@ -11,7 +11,7 @@ material hammered_copper {
     dimples = hammered(scale=22.0, depth=1.0, seed=11)
     oxide_grunge = grunge(scale=7.5, seed=14)
     micro_brush = fbm_aniso(80.0, 28.0, 80.0, oct=4, seed=12)
-    micro_sc = scratches(34.0, seed=15)
+    micro_sc = scratches(scale=26.0, layers=4, length=0.52, width=0.038, waviness=0.20, angle=0.0, jitter=1.0, seed=15)
 
     # Physically accurate bright warm aged copper F0 (high red-orange luminance, never dark mud!)
     tone = dimples * 0.36 + fbm(9, 4, seed=16) * 0.42 + oxide_grunge * 0.22
@@ -23,9 +23,14 @@ material hammered_copper {
           (1.00, "#fad0b8"),
         ])
 
-    # Aging & dimple depth driven primarily by coherent Roughness contrast (0.15 burnished -> 0.50 tarnished)
-    copper_rough = (0.16 + (1.0 - dimples) * 0.16 + oxide_grunge * 0.24 + micro_brush * 0.08)
-      | levels(in_low=0.14, in_high=0.90, out_low=0.15, out_high=0.52)
+    # Aging & dimple depth driven primarily by coherent Roughness contrast (0.13 burnished -> 0.52 tarnished)
+    # Multi-layer tapered maritime hairline scratches carve crisp bright specular glints through the patina film
+    copper_rough = clamp(
+        ((0.16 + (1.0 - dimples) * 0.16 + oxide_grunge * 0.24 + micro_brush * 0.08)
+          | levels(in_low=0.14, in_high=0.90, out_low=0.15, out_high=0.52))
+        - micro_sc * 0.085,
+        0.13, 0.54
+      )
 
     # Strictly dielectric (metal=0.0) subtle pale dusty oxide bloom in sheltered blotches
     oxide_m = (oxide_grunge * 0.72 + fbm(16, 4, seed=17) * 0.28)
@@ -62,13 +67,13 @@ material hammered_copper {
     # Burnished high-polish bare copper highlights on convex ridges
     shine_m = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=fbm(18, 3, seed=22), level=0.34, contrast=0.76)
 
-    # Clean smooth macro hammered bowls + whisper-subtle scratches (NO sandpaper pitting!)
+    # Clean smooth macro hammered bowls + whisper-subtle tapered scratches (NO sandpaper pitting!)
     base = pbr(
         color=copper_col,
         rough=copper_rough,
         metal=1.0,
         height=dimples * 0.082,
-        detail=-micro_sc * 0.008 + micro_brush * 0.006,
+        detail=-micro_sc * 0.012 + micro_brush * 0.006,
         normal_strength=1.05,
     )
     base
@@ -89,7 +94,8 @@ material aged_brass {
     au_f0 = metal_f0("gold")
     brush = fbm_aniso(88.0, 20.0, 88.0, oct=4, seed=31)
     stain = grunge(scale=10.0, seed=32)
-    sc    = scratches(36.0, seed=34)
+    polish = scratches(scale=40.0, layers=2, length=0.58, width=0.032, waviness=0.10, angle=14.0, jitter=0.14, seed=33)
+    sc    = scratches(scale=28.0, layers=4, length=0.48, width=0.036, waviness=0.18, angle=0.0, jitter=1.0, seed=34)
 
     micro = brush * 0.46 + (1.0 - stain) * 0.38 + fbm(24, 3, seed=35) * 0.16
     brass_col = micro
@@ -100,9 +106,13 @@ material aged_brass {
           (1.00, au_f0),
         ])
 
-    # Coherent specular reflection breakup via Roughness (0.15 polished -> 0.48 handled/satin)
-    brass_rough = (0.15 + stain * 0.28 + (1.0 - brush) * 0.12)
-      | levels(in_low=0.14, in_high=0.90, out_low=0.15, out_high=0.48)
+    # Coherent specular reflection breakup via Roughness (0.13 polished -> 0.50 handled/satin)
+    brass_rough = clamp(
+        ((0.15 + stain * 0.28 + (1.0 - brush) * 0.12)
+          | levels(in_low=0.14, in_high=0.90, out_low=0.15, out_high=0.48))
+        - sc * 0.065 + polish * 0.04,
+        0.13, 0.50
+      )
 
     edge_m = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(20, 3, seed=36), level=0.42, contrast=0.78)
     crevice = clamp((1.0 - contact_ao) * 1.15 + cavity * 0.85 + (1.0 - ao) * 0.30, 0.0, 1.0)
@@ -120,7 +130,7 @@ material aged_brass {
         rough=brass_rough,
         metal=1.0,
         height=fbm(18, 2, seed=38) * 0.008,
-        detail=brush * 0.007 - sc * 0.008,
+        detail=brush * 0.006 - sc * 0.010 - polish * 0.003,
         normal_strength=0.90,
     )
       | layer(color="#305f53", rough=0.90, metal=0.0, detail=fbm(88, 3, seed=39) * 0.024,
@@ -134,6 +144,7 @@ material brass_plaque {
     # Gleaming satin-brushed brass/gold front nameplate (strict binary metalness, high F0)
     brush = fbm_aniso(14.0, 96.0, 96.0, oct=4, seed=41)
     stain = grunge(scale=12.0, seed=42)
+    plaque_sc = scratches(scale=36.0, layers=3, length=0.65, width=0.032, waviness=0.08, angle=0.0, jitter=0.08, seed=43)
     col = (brush * 0.65 + (1.0 - stain) * 0.35)
       | gradient([
           (0.00, metal_f0("brass")),
@@ -145,53 +156,80 @@ material brass_plaque {
 
     pbr(
         color=col,
-        rough=0.15 + stain * 0.16 + (1.0 - brush) * 0.08,
+        rough=clamp(0.15 + stain * 0.16 + (1.0 - brush) * 0.08 + plaque_sc * 0.045, 0.13, 0.42),
         metal=1.0,
-        detail=brush * 0.006 - scratches(42.0, seed=43) * 0.006,
+        detail=brush * 0.006 - plaque_sc * 0.007,
         normal_strength=0.85,
     )
       | layer(color="#2a2110", rough=0.84, metal=0.0, mask=tarnish_m * 0.65)
 }
 
 material weathered_oak {
-    # 100% seamless tileable weathered dark oak using world-scale box projection + KHR_texture_transform!
-    # Exports a live Mapping Node in Blender with zero UV stretching across top & 45-deg chamfer bevels.
-    wg = wood_grain(ring_scale=10.0, pore_scale=72.0, warp=0.36, splits=0.16, seed=51)
-    fine_fibers = fbm_aniso(72.0, 24.0, 8.0, oct=5, seed=52)
+    # 100% seamless tileable edge-joined weathered oak plinth boards with per-board cell_uv grain & horizon AO!
+    # Exports a live Mapping Node in Blender with zero UV stretching across top & 40-deg chamfer bevels.
+    p = planks(scale=5.0, ratio=5.0, stagger=0.0, gap=0.012, bevel=0.028, vary=0.14, grain=0.0, seed=50)
+    wg = wood_grain(ring_scale=15.0, pore_scale=105.0, warp=0.52, splits=0.16, seed=51)
+      | cell_uv(p, rot=90.0, jitter_rot=2.2, jitter_offset=1.0, jitter_scale=0.16, scale=1.0)
+    board_fibers = fibers(scale=42.0, length=0.72, width=0.055, waviness=0.16, angle=0.0, jitter=0.10, seed=52)
+      | cell_uv(p, rot=0.0, jitter_rot=1.8, jitter_offset=1.0, jitter_scale=0.10)
     stain = grunge(scale=4.0, seed=53)
+    wear_sc = scratches(scale=16.0, layers=3, length=0.45, width=0.032, waviness=0.16, angle=5.0, jitter=0.22, seed=54)
 
-    wood_ao = height_ao(wg.height, radius=3, strength=0.75)
-    oak_tone = wg.tone * 0.56 + fine_fibers * 0.28 + (1.0 - stain) * 0.16
+    board_h = clamp(p.height * 0.72 + (wg.height * 0.22 + board_fibers * 0.06) * p.mask, 0.0, 1.0)
+    wood_ao = height_ao(board_h, radius=5, strength=1.10)
+
+    oak_tone = clamp(wg.tone * 0.50 + board_fibers * 0.26 + (1.0 - stain) * 0.18 + p.edge_dist * 0.06, 0.0, 1.0)
     oak_col = oak_tone
       | gradient([
-          (0.00, "#24180f"),
-          (0.25, "#3d2a1c"),
-          (0.55, "#5b412b"),
-          (0.82, "#76573c"),
-          (1.00, "#8f6f50"),
+          (0.00, "#332216"),
+          (0.26, "#4c3523"),
+          (0.56, "#674a32"),
+          (0.82, "#806144"),
+          (1.00, "#9a7a5a"),
         ])
+      | hsl(
+          hue=(p.cell_id - 0.5) * 0.018,
+          sat=(p.cell_id - 0.5) * 0.05,
+          light=(p.cell_id - 0.5) * 0.065,
+        )
 
-    # Realistic satin-worn oak ridges (0.64) vs matte open wood pores (0.90)
-    oak_rough = clamp(0.64 + wg.pores * 0.22 + wg.splits * 0.16 + stain * 0.10, 0.58, 0.94)
+    # Realistic scuffed satin-worn oak ridges (0.58) vs matte open wood pores & splits (0.92)
+    oak_rough = clamp(
+        0.62 + wg.pores * 0.20 + wg.splits * 0.16 + stain * 0.09 - board_fibers * 0.04 + wear_sc * 0.09,
+        0.56, 0.92
+      )
 
     pbr(
         color=oak_col,
         rough=oak_rough,
         metal=0.0,
         ao=wood_ao,
-        height=wg.height * 0.095,
-        detail=fine_fibers * 0.036 - wg.pores * 0.042 - wg.splits * 0.075,
-        normal_strength=0.90,
+        height=board_h * 0.100,
+        detail=board_fibers * 0.024 - wg.pores * 0.034 - wg.splits * 0.062 - wear_sc * 0.014,
+        normal_strength=0.88,
         tileable=true,
-        uv_scale=(2.0, 2.0),
+        uv_scale=(1.8, 1.8),
     )
-      | layer(color="#22160c", rough=0.94, mask=clamp(wg.pores * 0.30 + wg.splits * 0.55, 0.0, 0.65),
-              color_blend="multiply", opacity=0.38)
+      | layer(
+          color="#24170d",
+          rough=0.94,
+          metal=0.0,
+          mask=clamp(wg.pores * 0.26 + wg.splits * 0.52, 0.0, 0.60),
+          color_blend="multiply",
+          opacity=0.38,
+        )
+      | layer(
+          color="#1a1009",
+          rough=0.96,
+          metal=0.0,
+          mask=clamp((1.0 - p.mask) * 0.80 + clamp(0.86 - wood_ao, 0.0, 1.0) * 0.48, 0.0, 1.0),
+        )
 }
 
 material ocean_glass {
     # Deep glossy tinted submarine viewport glass with subtle antique wave refraction & bezel shadow
     depth_v = clamp(0.42 + 0.36 * ny + 0.22 * fbm(12, 3, seed=61), 0.0, 1.0)
+    sc = scratches(scale=32.0, layers=3, length=0.42, width=0.030, waviness=0.14, angle=0.0, jitter=1.0, seed=64)
     col = depth_v
       | gradient([
           (0.00, "#031218"),
@@ -201,10 +239,10 @@ material ocean_glass {
         ])
     pbr(
         color=col,
-        rough=0.05 + 0.06 * grunge(scale=12.0, seed=62),
+        rough=clamp(0.05 + 0.06 * grunge(scale=12.0, seed=62) + sc * 0.04, 0.04, 0.22),
         metal=0.14,
         height=0.006 * fbm(9, 2, seed=63),
-        detail=scratches(40.0, seed=64) * 0.006,
+        detail=sc * 0.005,
     )
       | layer(color="#02090c", rough=0.22,
               mask=clamp((1.0 - contact_ao) * 0.80 + cavity * 0.55, 0.0, 0.85))

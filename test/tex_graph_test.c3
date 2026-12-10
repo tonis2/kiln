@@ -179,6 +179,76 @@ fn String extract_glb_json_chunk(char[] glb_bytes)
 	return (String)glb_bytes[20 : json_len];
 }
 
+// Measure maximum channel error across all pixels under a half-tile toroidal shift (u+0.5, v+0.5).
+fn void measure_tileable_half_shift_diffs(
+	TexProgram* prog,
+	uint res,
+	int* out_alb_diff,
+	int* out_orm_diff,
+	int* out_nrm_diff,
+	Allocator allocator)
+{
+	BakedPbrTextures orig = tex::synthesize_tileable_pbr(prog, res, { .bump_strength = 2.0f, .threads = 2 }, allocator);
+	defer orig.free();
+
+	BakedMaps shifted_maps;
+	shifted_maps.init(res, res, allocator);
+	defer shifted_maps.free();
+	shifted_maps.tile_mode = true;
+	shifted_maps.bbox_size = { 1.0f, 1.0f, 1.0f };
+	float inv_res = 1.0f / (float)res;
+	shifted_maps.texel_world_size = inv_res;
+
+	for (uint y = 0; y < res; y++)
+	{
+		float v = kmath::fract_f(((float)y + 0.5f) * inv_res + 0.5f);
+		for (uint x = 0; x < res; x++)
+		{
+			float u = kmath::fract_f(((float)x + 0.5f) * inv_res + 0.5f);
+			sz idx = (sz)y * (sz)res + (sz)x;
+			shifted_maps.valid[idx] = true;
+			shifted_maps.position[idx] = { u, 0.0f, v };
+			shifted_maps.bbox_norm[idx] = { u, 0.5f, v };
+			shifted_maps.normal[idx] = { 0.0f, 1.0f, 0.0f };
+			shifted_maps.bent_normal[idx] = { 0.0f, 1.0f, 0.0f };
+			shifted_maps.tangent[idx] = { 1.0f, 0.0f, 0.0f, 1.0f };
+			shifted_maps.ao[idx] = 1.0f;
+			shifted_maps.contact_ao[idx] = 1.0f;
+			shifted_maps.thickness[idx] = 1.0f;
+		}
+	}
+
+	BakedPbrTextures shifted = tex::synthesize_pbr(&shifted_maps, prog, { .bump_strength = 2.0f, .threads = 2 }, allocator);
+	defer shifted.free();
+
+	uint half = res / 2;
+	int max_alb = 0;
+	int max_orm = 0;
+	int max_nrm = 0;
+	for (uint y = 0; y < res; y++)
+	{
+		uint sy = (y + half) % res;
+		for (uint x = 0; x < res; x++)
+		{
+			uint sx = (x + half) % res;
+			sz i_shift = (sz)y * (sz)res + (sz)x;
+			sz i_orig = (sz)sy * (sz)res + (sz)sx;
+			for (sz c = 0; c < 3; c++)
+			{
+				int da = math::abs((int)shifted.albedo_rgba[i_shift * 4 + c] - (int)orig.albedo_rgba[i_orig * 4 + c]);
+				int do_v = math::abs((int)shifted.orm_rgb[i_shift * 3 + c] - (int)orig.orm_rgb[i_orig * 3 + c]);
+				int dn = math::abs((int)shifted.normal_rgb[i_shift * 3 + c] - (int)orig.normal_rgb[i_orig * 3 + c]);
+				if (da > max_alb) max_alb = da;
+				if (do_v > max_orm) max_orm = do_v;
+				if (dn > max_nrm) max_nrm = dn;
+			}
+		}
+	}
+	*out_alb_diff = max_alb;
+	*out_orm_diff = max_orm;
+	*out_nrm_diff = max_nrm;
+}
+
 module kiln_tex_graph_test @test;
 
 import std::collections::object;
@@ -1932,6 +2002,551 @@ fn void test_tileable_metal_f0_and_uv_transform_zero_leaks()
 			&tracker)!!;
 		img.free();
 		baked.free();
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_pattern_local_u_local_v_fields_all_patterns()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	String src =
+		"material local_uv_probe {\n"
+		"    tg = tile_grid(scale=4, ratio=2, stagger=0.5, gap=0.05, bevel=0.08, vary=0.2, seed=1)\n"
+		"    pl = planks(scale=4, ratio=3, stagger=0.5, gap=0.04, bevel=0.06, vary=0.2, grain=0.5, seed=2)\n"
+		"    ub = uneven_bricks(scale=4, ratio=2, min_len=0.45, max_len=1.55, gap=0.05, bevel=0.08, vary=0.25, seed=3)\n"
+		"    wg = weave_grid(scale=8, width=0.72, stitch=1, bevel=0.25, vary=0.15, seed=4)\n"
+		"    vo = voronoi(scale=4, jitter=0.9, gap=0.05, bevel=0.08, seed=5)\n"
+		"    ti = tiler(\"hex\", cols=4, rows=4, scale=0.85, jitter=0.1, seed=6)\n"
+		"    sp = splatter(\"dome\", count=4, layers=3, density=0.9, scale=0.85, seed=7)\n"
+		"    pbr(\n"
+		"        color=rgb(tg.local_u, pl.local_v, ub.local_u),\n"
+		"        rough=clamp(0.05 + 0.90 * wg.local_u, 0.05, 0.95),\n"
+		"        metal=vo.local_v,\n"
+		"        ao=ti.local_u,\n"
+		"        height=sp.local_u + sp.local_v + tile_grid(4, 2, 0.5, 0.05, 0.08, 0.2, 1).local_v\n"
+		"    )\n"
+		"}\n";
+
+	lang::Program ast = lang::parse_program(src, mem, &err)!!;
+	defer ast.free();
+	TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
+	defer prog.free();
+
+	Vec3f pos = { 0.31f, 0.0f, 0.67f };
+	Vec3f nrm = { 0.0f, 1.0f, 0.0f };
+	EvalCtx ctx3 = { .pos = pos, .normal = nrm, .ao = 1.0f, .tile_mode = false };
+	PbrSample s3 = prog.eval(&ctx3);
+
+	PatternSample tg3 = tex::tile_grid3(pos, nrm, 4.0f, 2.0f, 0.5f, 0.05f, 0.08f, 0.2f, 1u);
+	PatternSample pl3 = tex::planks3(pos, nrm, 4.0f, 3.0f, 0.5f, 0.04f, 0.06f, 0.2f, 0.5f, 2u);
+	PatternSample ub3 = tex::uneven_bricks3(pos, nrm, 4.0f, 2.0f, 0.45f, 1.55f, 0.05f, 0.08f, 0.25f, 3u);
+	PatternSample wg3 = tex::weave_grid3(pos, nrm, 8.0f, 0.72f, 1, 0.25f, 0.15f, 4u);
+	PatternSample vo3 = tex::voronoi3(pos, 4.0f, 0.9f, 0.05f, 0.08f, 5u);
+	PatternSample ti3 = tex::tiler3(pos, nrm, HEX, 4.0f, 4.0f, 0.85f, 0.1f, 0.0f, 0.0f, 0.15f, 0.25f, 0.12f, 6u);
+	PatternSample sp3 = tex::splatter3(pos, nrm, DOME, 4.0f, 3, 0.9f, 0.85f, 0.0f, 180.0f, 0.35f, 0.35f, 0.15f, 7u);
+
+	test::eq_approx(s3.albedo.x, tg3.local_u, delta: 1e-4);
+	test::eq_approx(s3.albedo.y, pl3.local_v, delta: 1e-4);
+	test::eq_approx(s3.albedo.z, ub3.local_u, delta: 1e-4);
+	test::eq_approx(s3.roughness, math::clamp(0.05f + 0.90f * wg3.local_u, 0.05f, 0.95f), delta: 1e-4);
+	test::eq_approx(s3.metallic, vo3.local_v, delta: 1e-4);
+	test::eq_approx(s3.ao, ti3.local_u, delta: 1e-4);
+	test::eq_approx(s3.height, (double)(sp3.local_u + sp3.local_v + tg3.local_v), delta: 1e-4);
+
+	// Also verify exact periodic identity for all 7 patterns under tile_mode=true.
+	EvalCtx ct0 = { .pos = { 0.19f, 0.0f, 0.73f }, .normal = nrm, .ao = 1.0f, .tile_mode = true };
+	EvalCtx ct1 = { .pos = { 2.19f, 0.0f, 1.73f }, .normal = nrm, .ao = 1.0f, .tile_mode = true };
+	PbrSample st0 = prog.eval(&ct0);
+	PbrSample st1 = prog.eval(&ct1);
+	test::eq_approx(st0.albedo.x, st1.albedo.x, delta: 1e-5);
+	test::eq_approx(st0.albedo.y, st1.albedo.y, delta: 1e-5);
+	test::eq_approx(st0.albedo.z, st1.albedo.z, delta: 1e-5);
+	test::eq_approx(st0.roughness, st1.roughness, delta: 1e-5);
+	test::eq_approx(st0.metallic, st1.metallic, delta: 1e-5);
+	test::eq_approx(st0.ao, st1.ao, delta: 1e-5);
+	test::eq_approx(st0.height, st1.height, delta: 1e-5);
+}
+
+fn void test_upgraded_scratches_and_fibers_3d_and_tileable()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	String src =
+		"material scratches_fibers {\n"
+		"    sc_def = scratches(14, seed=3)\n"
+		"    sc_ex = scratches(scale=14, layers=4, length=0.60, width=0.06, waviness=0.15, angle=30, jitter=0.1, seed=7)\n"
+		"    fb = fibers(scale=24, length=0.65, width=0.08, waviness=0.25, angle=15, jitter=0.2, seed=5)\n"
+		"    pbr(\n"
+		"        color=rgb(sc_def, sc_ex, fb),\n"
+		"        rough=clamp(0.2 + 0.6 * fb, 0.05, 0.95),\n"
+		"        height=sc_ex * 0.5 + fb * 0.5,\n"
+		"        tileable=true\n"
+		"    )\n"
+		"}\n";
+
+	lang::Program ast = lang::parse_program(src, mem, &err)!!;
+	defer ast.free();
+	TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
+	defer prog.free();
+
+	Vec3f pos = { 0.41f, 0.13f, 0.29f };
+	EvalCtx c3 = { .pos = pos, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = false };
+	PbrSample s3 = prog.eval(&c3);
+	test::eq_approx(s3.albedo.x, kmath::scratches3(pos, 14.0f, 3u), delta: 1e-5);
+	test::eq_approx(s3.albedo.y, kmath::scratches3_ex(pos, 14.0f, 4, 0.60f, 0.06f, 0.15f, 30.0f, 0.1f, 7u), delta: 1e-5);
+	test::eq_approx(s3.albedo.z, kmath::fibers3(pos, 24.0f, 0.65f, 0.08f, 0.25f, 15.0f, 0.2f, 5u), delta: 1e-5);
+
+	EvalCtx ct0 = { .pos = { 0.41f, 0.0f, 0.29f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+	EvalCtx ct1 = { .pos = { 1.41f, 0.0f, 3.29f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+	PbrSample st0 = prog.eval(&ct0);
+	PbrSample st1 = prog.eval(&ct1);
+	test::eq_approx(st0.albedo.x, kmath::scratches3_tile(ct0.pos, 14.0f, 3u), delta: 1e-5);
+	test::eq_approx(st0.albedo.y, kmath::scratches3_tile_ex(ct0.pos, 14.0f, 4, 0.60f, 0.06f, 0.15f, 30.0f, 0.1f, 7u), delta: 1e-5);
+	test::eq_approx(st0.albedo.z, kmath::fibers3_tile(ct0.pos, 24.0f, 0.65f, 0.08f, 0.25f, 15.0f, 0.2f, 5u), delta: 1e-5);
+	test::eq_approx(st0.albedo.x, st1.albedo.x, delta: 1e-5);
+	test::eq_approx(st0.albedo.y, st1.albedo.y, delta: 1e-5);
+	test::eq_approx(st0.albedo.z, st1.albedo.z, delta: 1e-5);
+
+	int da, do_v, dn;
+	kiln_tex_graph_test_helpers::measure_tileable_half_shift_diffs(&prog, 64, &da, &do_v, &dn, mem);
+	test::le(da, 2);
+	test::le(do_v, 2);
+	test::le(dn, 2);
+}
+
+fn void test_uneven_bricks_and_weave_grid_compiler_and_tileable()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	String src =
+		"material stone_and_cloth {\n"
+		"    ub = uneven_bricks(scale=6, ratio=2.2, min_len=0.45, max_len=1.6, gap=0.05, bevel=0.08, vary=0.3, seed=11)\n"
+		"    wg = weave_grid(scale=12, width=0.72, stitch=2, bevel=0.25, vary=0.15, seed=17)\n"
+		"    warped_ub = ub.height | warp(fbm(4, 2), 0.015)\n"
+		"    pbr(\n"
+		"        color=rgb(ub.height, ub.mask, wg.height),\n"
+		"        rough=clamp(0.1 + 0.8 * wg.mask, 0.05, 0.95),\n"
+		"        metal=ub.cell_id,\n"
+		"        ao=wg.edge_dist,\n"
+		"        height=ub.height * 0.5 + wg.height * 0.3 + warped_ub * 0.2,\n"
+		"        tileable=true\n"
+		"    )\n"
+		"}\n";
+
+	lang::Program ast = lang::parse_program(src, mem, &err)!!;
+	defer ast.free();
+	TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
+	defer prog.free();
+
+	Vec3f pos = { 0.23f, 0.11f, 0.58f };
+	Vec3f nrm = { 0.0f, 1.0f, 0.0f };
+	EvalCtx c3 = { .pos = pos, .normal = nrm, .ao = 1.0f, .tile_mode = false };
+	PbrSample s3 = prog.eval(&c3);
+
+	PatternSample ub3 = tex::uneven_bricks3(pos, nrm, 6.0f, 2.2f, 0.45f, 1.6f, 0.05f, 0.08f, 0.3f, 11u);
+	PatternSample wg3 = tex::weave_grid3(pos, nrm, 12.0f, 0.72f, 2, 0.25f, 0.15f, 17u);
+	test::eq_approx(s3.albedo.x, ub3.height, delta: 1e-4);
+	test::eq_approx(s3.albedo.y, ub3.mask, delta: 1e-4);
+	test::eq_approx(s3.albedo.z, wg3.height, delta: 1e-4);
+	test::eq_approx(s3.metallic, ub3.cell_id, delta: 1e-4);
+	test::eq_approx(s3.ao, wg3.edge_dist, delta: 1e-4);
+
+	int da, do_v, dn;
+	kiln_tex_graph_test_helpers::measure_tileable_half_shift_diffs(&prog, 64, &da, &do_v, &dn, mem);
+	test::le(da, 2);
+	test::le(do_v, 2);
+	test::le(dn, 2);
+}
+
+fn void test_sdf2d_primitives_and_operators_piped_and_direct()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	String src =
+		"material sdf2d_shapes {\n"
+		"    d_circ = sd_circle(r=0.30, cx=0.5, cy=0.5)\n"
+		"    d_box = sd_box(w=0.45, h=0.25, round=0.04, cx=0.5, cy=0.5)\n"
+		"    d_poly = sd_polygon(sides=6, r=0.28, round=0.02, rot=15, cx=0.5, cy=0.5)\n"
+		"    d_cap = sd_capsule(len=0.36, r=0.08, rot=30, cx=0.5, cy=0.5)\n"
+		"    d_ring = sd_ring(r=0.32, width=0.06, cx=0.5, cy=0.5)\n"
+		"    d_cross = sd_cross(size=0.35, arm=0.09, round=0.01, cx=0.5, cy=0.5)\n"
+		"    d_csg = d_circ | sd_smin(d_box, k=0.04) | sd_sub(sd_circle(0.10, 0.5, 0.5))\n"
+		"    d_out = d_poly | sd_union(d_cap) | sd_intersect(d_cross) | sd_smax(d_ring, k=0.03) | sd_annular(r=0.03)\n"
+		"    h_csg = d_csg | sd_show(bevel=0.05)\n"
+		"    h_out = sd_show(d_out, bevel=0.04)\n"
+		"    pbr(color=rgb(h_csg, h_out, clamp(d_ring + 0.5, 0, 1)), rough=0.4, height=h_csg, tileable=true)\n"
+		"}\n";
+
+	lang::Program ast = lang::parse_program(src, mem, &err)!!;
+	defer ast.free();
+	TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
+	defer prog.free();
+
+	Vec3f pos = { 0.58f, 0.0f, 0.44f };
+	EvalCtx ctx = { .pos = pos, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+	PbrSample s = prog.eval(&ctx);
+
+	Vec2f p2 = { kmath::fract_f(pos.x), kmath::fract_f(pos.z) };
+	float d_circ = tex::sd2d_circle(p2, 0.30f, 0.5f, 0.5f);
+	float d_box = tex::sd2d_box(p2, 0.45f, 0.25f, 0.04f, 0.5f, 0.5f);
+	float d_poly = tex::sd2d_polygon(p2, 6, 0.28f, 0.02f, 15.0f, 0.5f, 0.5f);
+	float d_cap = tex::sd2d_capsule(p2, 0.36f, 0.08f, 30.0f, 0.5f, 0.5f);
+	float d_ring = tex::sd2d_ring(p2, 0.32f, 0.06f, 0.5f, 0.5f);
+	float d_cross = tex::sd2d_cross(p2, 0.35f, 0.09f, 0.01f, 0.5f, 0.5f);
+	float d_csg = tex::sd2d_sub(tex::sd2d_smin(d_circ, d_box, 0.04f), tex::sd2d_circle(p2, 0.10f, 0.5f, 0.5f));
+	float d_out = tex::sd2d_annular(tex::sd2d_smax(tex::sd2d_intersect(tex::sd2d_union(d_poly, d_cap), d_cross), d_ring, 0.03f), 0.03f);
+	float expected_h_csg = tex::sd2d_show(d_csg, 0.05f);
+	float expected_h_out = tex::sd2d_show(d_out, 0.04f);
+
+	test::eq_approx(s.albedo.x, expected_h_csg, delta: 1e-5);
+	test::eq_approx(s.albedo.y, expected_h_out, delta: 1e-5);
+	test::eq_approx(s.albedo.z, math::clamp(d_ring + 0.5f, 0.0f, 1.0f), delta: 1e-5);
+	test::eq_approx(s.height, expected_h_csg, delta: 1e-5);
+
+	// Standalone 2D SDF wraps cleanly across integer boundaries.
+	EvalCtx ctx_wrap = { .pos = { pos.x + 2.0f, 0.0f, pos.z - 3.0f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+	PbrSample sw = prog.eval(&ctx_wrap);
+	test::eq_approx(sw.albedo.x, s.albedo.x, delta: 1e-5);
+	test::eq_approx(sw.albedo.y, s.albedo.y, delta: 1e-5);
+}
+
+fn void test_tiler_and_splatter_builtin_and_custom_stamps_seamless()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	String src =
+		"material scatter_mix {\n"
+		"    t_hex = tiler(\"hex\", cols=6, rows=6, scale=0.8, jitter=0.12, vary=0.25, bevel=0.08, seed=3)\n"
+		"    s_dome = splatter(shape=\"dome\", count=6, layers=2, density=0.75, scale=0.7, seed=5)\n"
+		"    t_cust = tiler(sd_box(0.55, 0.30, 0.05) | sd_show(0.06), cols=4, rows=4, scale=0.85, jitter=0.15, rot_jitter=35, seed=7)\n"
+		"    s_cust = (sd_cross(0.36, 0.11, 0.02) | sd_show(0.05)) | splatter(count=6, layers=2, density=0.7, scale=0.8, seed=9)\n"
+		"    inline_h = ((sd_circle(0.35) | sd_show(0.04)) | tiler(cols=4, rows=4, scale=0.8, jitter=0.1, seed=11)).height\n"
+		"    pbr(\n"
+		"        color=rgb(t_hex.height, s_dome.height, t_cust.height),\n"
+		"        rough=clamp(0.15 + 0.70 * s_cust.height, 0.05, 0.95),\n"
+		"        metal=t_cust.cell_id * t_cust.mask,\n"
+		"        ao=clamp(0.5 + 0.5 * inline_h, 0, 1),\n"
+		"        height=t_hex.height * 0.25 + s_dome.height * 0.25 + t_cust.height * 0.25 + s_cust.height * 0.25,\n"
+		"        tileable=true\n"
+		"    )\n"
+		"}\n";
+
+	lang::Program ast = lang::parse_program(src, mem, &err)!!;
+	defer ast.free();
+	TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
+	defer prog.free();
+
+	test::eq(prog.scatters.len(), (sz)3);
+
+	// Verify built-in tiler & splatter match direct sdf2d calls and custom stamps produce non-trivial relief.
+	{
+		EvalCtx c3 = { .pos = { 0.33f, 0.21f, 0.57f }, .normal = { 0.577f, 0.577f, 0.577f }, .ao = 1.0f, .tile_mode = false };
+		PbrSample s3 = prog.eval(&c3);
+		assert(kiln_tex_graph_test_helpers::pbr_in_range(s3), "3D triplanar scatter sample out of range");
+		PatternSample exp_hex3 = tex::tiler3(c3.pos, c3.normal, HEX, 6.0f, 6.0f, 0.8f, 0.12f, 0.0f, 0.0f, 0.15f, 0.25f, 0.08f, 3u);
+		PatternSample exp_dome3 = tex::splatter3(c3.pos, c3.normal, DOME, 6.0f, 2, 0.75f, 0.7f, 0.0f, 180.0f, 0.35f, 0.35f, 0.15f, 5u);
+		test::eq_approx(s3.albedo.x, exp_hex3.height, delta: 1e-4);
+		test::eq_approx(s3.albedo.y, exp_dome3.height, delta: 1e-4);
+	}
+
+	bool saw_t_cust_hit = false;
+	bool saw_s_cust_hit = false;
+	bool saw_t_cust_gap = false;
+	for (int iy = 0; iy < 16; iy++)
+	{
+		for (int ix = 0; ix < 16; ix++)
+		{
+			Vec3f pos = { ((float)ix + 0.5f) / 16.0f, 0.0f, ((float)iy + 0.5f) / 16.0f };
+			EvalCtx c0 = { .pos = pos, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+			EvalCtx c1 = { .pos = { pos.x + 1.0f, 0.0f, pos.z + 2.0f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+			PbrSample s0 = prog.eval(&c0);
+			PbrSample s1 = prog.eval(&c1);
+
+			PatternSample exp_hex = tex::tiler_tile(pos, HEX, 6.0f, 6.0f, 0.8f, 0.12f, 0.0f, 0.0f, 0.15f, 0.25f, 0.08f, 3u);
+			PatternSample exp_dome = tex::splatter_tile(pos, DOME, 6.0f, 2, 0.75f, 0.7f, 0.0f, 180.0f, 0.35f, 0.35f, 0.15f, 5u);
+			test::eq_approx(s0.albedo.x, exp_hex.height, delta: 1e-5);
+			test::eq_approx(s0.albedo.y, exp_dome.height, delta: 1e-5);
+
+			// Exact zero wrap error across integer shifts for both built-in and custom stamps.
+			test::eq_approx(s0.albedo.z, s1.albedo.z, delta: 1e-5);
+			test::eq_approx(s0.roughness, s1.roughness, delta: 1e-5);
+			test::eq_approx(s0.metallic, s1.metallic, delta: 1e-5);
+			test::eq_approx(s0.height, s1.height, delta: 1e-5);
+
+			if (s0.albedo.z > 0.4f) saw_t_cust_hit = true;
+			if (s0.albedo.z < 0.02f) saw_t_cust_gap = true;
+			if (s0.roughness > 0.45f) saw_s_cust_hit = true;
+		}
+	}
+	test::eq(saw_t_cust_hit, true);
+	test::eq(saw_t_cust_gap, true);
+	test::eq(saw_s_cust_hit, true);
+
+	// Exact half-tile shift invariance in full PBR synthesis.
+	int da, do_v, dn;
+	kiln_tex_graph_test_helpers::measure_tileable_half_shift_diffs(&prog, 64, &da, &do_v, &dn, mem);
+	test::le(da, 2);
+	test::le(do_v, 2);
+	test::le(dn, 2);
+
+	// Unknown built-in stamp shape reports a clean compiler diagnostic.
+	lang::Program bad_ast = lang::parse_program("material bad { t = tiler(\"starburst\", cols=4); pbr(height=t.height) }\n", mem, &err)!!;
+	defer bad_ast.free();
+	TexProgram? bad_prog = tex::compile_tex_program(&bad_ast, kiln_tex_graph_test_helpers::first_material_expr(&bad_ast), {}, mem, &err);
+	test::eq(@ok(bad_prog), false);
+	assert(err.str_view().contains("starburst"), "Expected unknown stamp shape diagnostic");
+}
+
+fn void test_cell_uv_scalar_color_pattern_and_plank_wood_seamless()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	// 1. All 3 target types: scalar, color, and multi-output pattern (+ re-emission inside outer warp).
+	String src =
+		"material oak_planks {\n"
+		"    p = planks(scale=4, ratio=2, stagger=0.5, gap=0.04, bevel=0.06, vary=0.25, grain=0.0, seed=7)\n"
+		"    sc_cell = fbm(8, 3) | cell_uv(p, jitter_offset=1.0, jitter_rot=25, jitter_scale=0.15)\n"
+		"    col_cell = (fbm(6, 3) | gradient([(0.0, \"#2a180a\"), (1.0, \"#d4a26a\")])) | cell_uv(p, rot=45, jitter_rot=15, jitter_offset=1.0)\n"
+		"    wg = wood_grain(ring_scale=16, pore_scale=120, warp=0.4, splits=0.2, seed=11)\n"
+		"      | cell_uv(p, rot=90, jitter_rot=3.0, jitter_offset=1.0, jitter_scale=0.15)\n"
+		"    wg_warped = wg.tone | warp(fbm(3, 2), 0.01)\n"
+		"    inline_sc = fbm(6, 2) | cell_uv(tile_grid(scale=4, ratio=1, stagger=0, gap=0.05, seed=3), jitter_offset=1.0)\n"
+		"    wood_col = wg.tone | gradient([(0.0, \"#3a2210\"), (0.5, \"#7c4d25\"), (1.0, \"#c89458\")])\n"
+		"    final_col = wood_col | tint(col_cell, amount=0.35)\n"
+		"    pbr(\n"
+		"        color=final_col,\n"
+		"        rough=clamp(0.25 + 0.45 * wg.pores + 0.15 * sc_cell, 0.05, 0.95),\n"
+		"        metal=clamp(wg_warped * 0.25 + inline_sc * 0.25, 0, 1),\n"
+		"        height=p.height * 0.65 + wg.height * 0.35 * p.mask,\n"
+		"        detail=wg.pores * 0.08 + wg.splits * 0.06,\n"
+		"        tileable=true\n"
+		"    )\n"
+		"}\n";
+
+	lang::Program ast = lang::parse_program(src, mem, &err)!!;
+	defer ast.free();
+	TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
+	defer prog.free();
+
+	// 2. Adjacent planks at identical local (lu, lv) MUST get distinctly different wood grain!
+	String plank_probe_src =
+		"material plank_probe {\n"
+		"    p = planks(scale=4, ratio=2, stagger=0.0, gap=0.04, bevel=0.04, vary=0.0, grain=0.0, seed=7)\n"
+		"    wg = wood_grain(ring_scale=16, pore_scale=120, warp=0.4, splits=0.2, seed=11)\n"
+		"      | cell_uv(p, rot=90, jitter_rot=3.0, jitter_offset=1.0, jitter_scale=0.15)\n"
+		"    sc = fbm(8, 3) | cell_uv(p, jitter_offset=1.0, jitter_rot=25)\n"
+		"    cc = (fbm(6, 3) | gradient([(0.0, \"#101010\"), (1.0, \"#f0f0f0\")])) | cell_uv(p, jitter_offset=1.0)\n"
+		"    pbr(color=rgb(wg.tone, sc, cc.r), rough=clamp(0.05 + 0.9 * wg.pores, 0.05, 0.95), height=wg.height, tileable=true)\n"
+		"}\n";
+	lang::Program past = lang::parse_program(plank_probe_src, mem, &err)!!;
+	defer past.free();
+	TexProgram pprog = tex::compile_tex_program(&past, kiln_tex_graph_test_helpers::first_material_expr(&past), {}, mem, &err)!!;
+	defer pprog.free();
+
+	// With scale=4, ratio=2, stagger=0: rows=4 (v step 0.25), cols=2 (u step 0.5).
+	// Points (0.25, 0, 0.125) and (0.25, 0, 0.375) lie at identical local (0.5, 0.5) of two adjacent planks!
+	EvalCtx p0 = { .pos = { 0.25f, 0.0f, 0.125f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+	EvalCtx p1 = { .pos = { 0.25f, 0.0f, 0.375f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+	PatternSample ps0 = tex::planks_tile(p0.pos, 4.0f, 2.0f, 0.0f, 0.04f, 0.04f, 0.0f, 0.0f, 7u);
+	PatternSample ps1 = tex::planks_tile(p1.pos, 4.0f, 2.0f, 0.0f, 0.04f, 0.04f, 0.0f, 0.0f, 7u);
+	test::eq_approx(ps0.local_u, ps1.local_u, delta: 1e-4);
+	test::eq_approx(ps0.local_v, ps1.local_v, delta: 1e-4);
+	test::gt((double)math::abs(ps0.cell_id - ps1.cell_id), 1e-3);
+
+	PbrSample s_p0 = pprog.eval(&p0);
+	PbrSample s_p1 = pprog.eval(&p1);
+	test::gt((double)math::abs(s_p0.albedo.x - s_p1.albedo.x), 1e-3);
+	test::gt((double)math::abs(s_p0.albedo.y - s_p1.albedo.y), 1e-3);
+	test::gt((double)math::abs(s_p0.albedo.z - s_p1.albedo.z), 1e-3);
+
+	// 3. Exact seamless toroidal continuity: direct VM periodic identity across integer shifts
+	// AND full 64x64 half-tile shift invariance across albedo, ORM, and Scharr RNM normals.
+	EvalCtx wrap_a = { .pos = { 0.005f, 0.0f, 0.995f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+	EvalCtx wrap_b = { .pos = { 1.005f, 0.0f, 1.995f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+	PbrSample sw_a = prog.eval(&wrap_a);
+	PbrSample sw_b = prog.eval(&wrap_b);
+	test::eq_approx(sw_a.albedo.x, sw_b.albedo.x, delta: 1e-5);
+	test::eq_approx(sw_a.albedo.y, sw_b.albedo.y, delta: 1e-5);
+	test::eq_approx(sw_a.albedo.z, sw_b.albedo.z, delta: 1e-5);
+	test::eq_approx(sw_a.roughness, sw_b.roughness, delta: 1e-5);
+	test::eq_approx(sw_a.height, sw_b.height, delta: 1e-5);
+
+	int da, do_v, dn;
+	kiln_tex_graph_test_helpers::measure_tileable_half_shift_diffs(&prog, 64, &da, &do_v, &dn, mem);
+	test::le(da, 2);
+	test::le(do_v, 2);
+	test::le(dn, 2);
+
+	// Verify within-plank continuity right across the wrapped X tile border:
+	// With rows=4, cols=2, stagger=0.5, odd rows (y=16..31, y=48..63) span continuously across x=63 <-> x=0,
+	// so their wrapped border step must stay smooth and match interior within-plank steps!
+	BakedPbrTextures tile = tex::synthesize_tileable_pbr(&prog, 64, { .bump_strength = 2.0f, .threads = 2 }, mem);
+	defer tile.free();
+	double odd_wrap_x = 0.0;
+	double odd_inner_x = 0.0;
+	sz odd_n = 0;
+	for (uint y = 18; y < 30; y++)
+	{
+		sz i0 = ((sz)y * 64 + 0) * 4;
+		sz i63 = ((sz)y * 64 + 63) * 4;
+		sz im0 = ((sz)y * 64 + 5) * 4;
+		sz im1 = ((sz)y * 64 + 6) * 4;
+		for (sz c = 0; c < 3; c++)
+		{
+			odd_wrap_x += (double)math::abs((int)tile.albedo_rgba[i0 + c] - (int)tile.albedo_rgba[i63 + c]);
+			odd_inner_x += (double)math::abs((int)tile.albedo_rgba[im0 + c] - (int)tile.albedo_rgba[im1 + c]);
+			odd_n++;
+		}
+	}
+	odd_wrap_x /= (double)odd_n;
+	odd_inner_x /= (double)odd_n;
+	test::lt(odd_wrap_x, odd_inner_x * 2.0 + 2.5);
+
+	// 4. Verify `vm.local_coords = true` disables `fract_f` wrap ghosts for SDFs evaluated inside `cell_uv`.
+	String no_ghost_src =
+		"material no_ghost {\n"
+		"    p = tile_grid(scale=2, ratio=1, stagger=0, gap=0.02, bevel=0.02, vary=0, seed=1)\n"
+		"    h = (sd_circle(r=0.25, cx=0.5, cy=0.5) | sd_show(0.02)) | cell_uv(p, jitter_offset=0.0, scale=2.0)\n"
+		"    pbr(color=rgb(h, h, h), rough=0.5, height=h, tileable=true)\n"
+		"}\n";
+	lang::Program ng_ast = lang::parse_program(no_ghost_src, mem, &err)!!;
+	defer ng_ast.free();
+	TexProgram ng_prog = tex::compile_tex_program(&ng_ast, kiln_tex_graph_test_helpers::first_material_expr(&ng_ast), {}, mem, &err)!!;
+	defer ng_prog.free();
+
+	// With scale=2.0 in cell_uv, local_u=0.05 maps to ru=(0.05-0.5)*2+0.5 = -0.40 (outside [0,1]).
+	// Without local_coords, fract(-0.40)=0.60 would falsely land INSIDE the circle (ghost)!
+	// With local_coords=true, raw distance from (0.5, 0.5) is ~0.90 > 0.25, so height MUST be 0.
+	EvalCtx c_center = { .pos = { 0.25f, 0.0f, 0.25f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+	EvalCtx c_corner = { .pos = { 0.04f, 0.0f, 0.25f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+	test::gt(ng_prog.eval(&c_center).height, 0.9f);
+	test::eq_approx(ng_prog.eval(&c_corner).height, 0.0, delta: 1e-4);
+
+	// 5. Verify direct (non-piped) `cell_uv(target, pat, ...)` matches piped `target | cell_uv(pat, ...)` across all 3 types.
+	String direct_vs_pipe_src =
+		"material direct_cell_uv {\n"
+		"    p = planks(scale=4, ratio=2, stagger=0.5, gap=0.04, bevel=0.06, vary=0.25, grain=0.0, seed=7)\n"
+		"    s_dir = cell_uv(fbm(8, 3), p, rot=30, jitter_rot=15, jitter_offset=1.0, jitter_scale=0.1, scale=1.2)\n"
+		"    s_pip = fbm(8, 3) | cell_uv(p, rot=30, jitter_rot=15, jitter_offset=1.0, jitter_scale=0.1, scale=1.2)\n"
+		"    c_dir = cell_uv(fbm(6, 2) | gradient([(0.0, \"#112233\"), (1.0, \"#ddeeff\")]), p, offset=0.8)\n"
+		"    c_pip = (fbm(6, 2) | gradient([(0.0, \"#112233\"), (1.0, \"#ddeeff\")])) | cell_uv(p, offset=0.8)\n"
+		"    w_dir = cell_uv(wood_grain(12, 80, 0.4, 0.2, 5), p, rot=90, jitter_rot=3)\n"
+		"    w_pip = wood_grain(12, 80, 0.4, 0.2, 5) | cell_uv(p, rot=90, jitter_rot=3)\n"
+		"    pbr(\n"
+		"        color=rgb(abs(s_dir - s_pip), abs(c_dir.r - c_pip.r), abs(w_dir.tone - w_pip.tone)),\n"
+		"        rough=0.5,\n"
+		"        height=abs(w_dir.height - w_pip.height),\n"
+		"        tileable=true\n"
+		"    )\n"
+		"}\n";
+	lang::Program dp_ast = lang::parse_program(direct_vs_pipe_src, mem, &err)!!;
+	defer dp_ast.free();
+	TexProgram dp_prog = tex::compile_tex_program(&dp_ast, kiln_tex_graph_test_helpers::first_material_expr(&dp_ast), {}, mem, &err)!!;
+	defer dp_prog.free();
+	EvalCtx dp_ctx = { .pos = { 0.37f, 0.0f, 0.61f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+	PbrSample dp_s = dp_prog.eval(&dp_ctx);
+	test::eq_approx(dp_s.albedo.x, 0.0, delta: 1e-6);
+	test::eq_approx(dp_s.albedo.y, 0.0, delta: 1e-6);
+	test::eq_approx(dp_s.albedo.z, 0.0, delta: 1e-6);
+	test::eq_approx(dp_s.height, 0.0, delta: 1e-6);
+}
+
+fn void test_mat_blend_clone_and_relocation_cell_uv_and_custom_scatter_zero_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"material m_wood {\n"
+			"    p = planks(scale=4, ratio=2, stagger=0.5, gap=0.04, bevel=0.05, vary=0.25, grain=0.0, seed=3)\n"
+			"    wg = wood_grain(ring_scale=14, pore_scale=90, warp=0.35, splits=0.15, seed=5) | cell_uv(p, rot=90, jitter_rot=4, jitter_offset=1.0)\n"
+			"    fib = fibers(scale=20, angle=0, jitter=0.3, seed=7)\n"
+			"    col = wg.tone | gradient([(0.0, \"#3a2210\"), (1.0, \"#c89458\")])\n"
+			"    pbr(color=col, rough=clamp(0.35 + 0.35 * wg.pores, 0.05, 0.95), height=p.height * 0.6 + wg.height * 0.3 + fib * 0.1, seed=11, tileable=true)\n"
+			"}\n"
+			"material m_studs {\n"
+			"    sp = (sd_box(0.5, 0.3, 0.05) | sd_show(0.06)) | splatter(count=6, layers=2, scale=0.75, seed=13)\n"
+			"    ub = uneven_bricks(scale=4, ratio=2, seed=17)\n"
+			"    sc = scratches(scale=12, layers=3, angle=30, jitter=0.2, seed=19)\n"
+			"    pbr(color=rgb(sp.height, ub.height, sc), rough=0.45, metal=sp.mask * 0.8, height=sp.height * 0.5 + ub.height * 0.5, seed=29, tileable=true)\n"
+			"}\n"
+			"material m_blended {\n"
+			"    q = weave_grid(scale=8, stitch=1, seed=23)\n"
+			"    m_wood | mat_blend(m_studs, mask=clamp(0.35 + 0.3 * q.mask, 0, 1))\n"
+			"}\n";
+
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		mesh::MatId id_wood = ev.scene.mat_map["m_wood"]!!;
+		mesh::MatId id_studs = ev.scene.mat_map["m_studs"]!!;
+		mesh::MatId id_blend = ev.scene.mat_map["m_blended"]!!;
+		TexProgram* p_wood = ev.tex_programs.get_ref(id_wood)!!;
+		TexProgram* p_studs = ev.tex_programs.get_ref(id_studs)!!;
+		TexProgram* p_blend = ev.tex_programs.get_ref(id_blend)!!;
+
+		test::gt(p_blend.warps.len(), (sz)0);
+		test::gt(p_blend.scatters.len(), (sz)0);
+
+		// Deep clone exercises TexProgram.clone across warps & scatters.
+		TexProgram cloned = p_blend.clone(&tracker);
+		defer cloned.free();
+
+		// Zero heap allocations during VM eval!
+		sz alloc_before = tracker.allocated();
+		EvalCtx ctx = { .pos = { 0.37f, 0.0f, 0.61f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .tile_mode = true };
+		PbrSample sw = p_wood.eval(&ctx);
+		PbrSample ss = p_studs.eval(&ctx);
+		PbrSample sb = p_blend.eval(&ctx);
+		PbrSample sc = cloned.eval(&ctx);
+		test::eq(tracker.allocated(), alloc_before);
+
+		// Verify cloned matches original bit-identically.
+		test::eq_approx(sb.albedo.x, sc.albedo.x, delta: 1e-6);
+		test::eq_approx(sb.albedo.y, sc.albedo.y, delta: 1e-6);
+		test::eq_approx(sb.albedo.z, sc.albedo.z, delta: 1e-6);
+		test::eq_approx(sb.roughness, sc.roughness, delta: 1e-6);
+		test::eq_approx(sb.metallic, sc.metallic, delta: 1e-6);
+		test::eq_approx(sb.height, sc.height, delta: 1e-6);
+
+		// Verify relocated blended output matches manual lerp of independent evaluations.
+		PatternSample q_s = tex::weave_grid_tile(ctx.pos, 8.0f, 0.72f, 1, 0.25f, 0.15f, 23u);
+		float m = math::clamp(0.35f + 0.3f * q_s.mask, 0.0f, 1.0f);
+		Vec3f exp_col = sw.albedo.lerp(ss.albedo, m);
+		test::eq_approx(sb.albedo.x, exp_col.x, delta: 1e-4);
+		test::eq_approx(sb.albedo.y, exp_col.y, delta: 1e-4);
+		test::eq_approx(sb.albedo.z, exp_col.z, delta: 1e-4);
+		test::eq_approx(sb.metallic, kmath::lerp_f(sw.metallic, ss.metallic, m), delta: 1e-4);
+		test::eq_approx(sb.height, kmath::lerp_f(sw.height, ss.height, m), delta: 1e-4);
+
+		// Verify half-tile shift invariance on the merged external material too.
+		int da, do_v, dn;
+		kiln_tex_graph_test_helpers::measure_tileable_half_shift_diffs(&cloned, 32, &da, &do_v, &dn, &tracker);
+		test::le(da, 2);
+		test::le(do_v, 2);
+		test::le(dn, 2);
 	}
 
 	test::eq(tracker.has_leaks(), false);

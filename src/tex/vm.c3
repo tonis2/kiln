@@ -85,6 +85,11 @@ enum TexOpKind : char
 	EVAL_PLANKS,
 	EVAL_CRACKS,
 	EVAL_WOOD_GRAIN,
+	EVAL_UNEVEN_BRICKS,
+	EVAL_WEAVE_GRID,
+	EVAL_TILER,
+	EVAL_SPLATTER,
+	EVAL_SCATTER,
 	LOAD_PAT_FIELD,
 	ADD,
 	SUB,
@@ -131,12 +136,26 @@ enum TexOpKind : char
 	NOISE_WORLEY_EDGE,
 	NOISE_BRUSHED,
 	NOISE_SCRATCHES,
+	NOISE_FIBERS,
 	NOISE_DRIPS,
 	NOISE_CELL_ID,
 	NOISE_FBM_ANISO,
 	NOISE_HAMMERED,
 	NOISE_MICRO_PITTING,
 	NOISE_GRUNGE,
+	SD_CIRCLE,
+	SD_BOX,
+	SD_POLYGON,
+	SD_CAPSULE,
+	SD_RING,
+	SD_CROSS,
+	SD_UNION,
+	SD_SUB,
+	SD_INTERSECT,
+	SD_SMIN,
+	SD_SMAX,
+	SD_ANNULAR,
+	SD_SHOW,
 	PUSH_COLOR,
 	PACK_RGB,
 	PACK_RGBA,
@@ -205,7 +224,7 @@ enum TexStripeAxis : char
 	BBOX_Z,
 }
 
-<* 3D domain-warping and tangent-plane slope-blur variant stored in `TexWarpDesc`. *>
+<* 3D domain-warping, tangent-plane slope-blur, and cell-local UV scope variant stored in `TexWarpDesc`. *>
 enum TexWarpKind : char
 {
 	WARP_SCALAR_FIELD,
@@ -216,14 +235,17 @@ enum TexWarpKind : char
 	DIR_WARP_COLOR,
 	SLOPE_BLUR_SCALAR,
 	SLOPE_BLUR_COLOR,
+	CELL_UV_SCALAR,
+	CELL_UV_COLOR,
+	CELL_UV_PATTERN,
 }
 
-<* Descriptor for a compiled 3D `warp`, `dir_warp`, or `slope_blur` instruction. *>
+<* Descriptor for a compiled 3D `warp`, `dir_warp`, `slope_blur`, or `cell_uv` instruction. *>
 struct TexWarpDesc
 {
-	<* Warp operation variant and scalar/color target kind. *>
+	<* Warp operation variant and scalar/color/pattern target kind. *>
 	TexWarpKind kind;
-	<* Target bytecode evaluated at shifted `pos_stack` coordinates. *>
+	<* Target bytecode evaluated at shifted or cell-local `pos_stack` coordinates. *>
 	TexExprRef target;
 	<* Primary scalar field (gradient warp, directional weight, slope field, or `dx`). *>
 	TexExprRef field_a;
@@ -239,6 +261,55 @@ struct TexWarpDesc
 	int samples;
 	<* Aggregation mode (`MIN`, `MAX`, `AVG`) for `SLOPE_BLUR_*`. *>
 	TexSlopeBlurMode mode;
+	<* Source pattern register index (`0..15`) providing `local_u`, `local_v`, and `cell_id` for `CELL_UV_*`. *>
+	int pat_reg;
+	<* Destination pattern register index (`0..15`) written by `CELL_UV_PATTERN`. *>
+	int dst_preg;
+	<* Base rotation in degrees for `CELL_UV_*`. *>
+	TexExprRef rot_deg;
+	<* Per-cell random rotation spread in degrees for `CELL_UV_*`. *>
+	TexExprRef jitter_rot;
+	<* Per-cell random UV and Y-slice offset strength for `CELL_UV_*`. *>
+	TexExprRef jitter_offset;
+	<* Per-cell random relative UV scale variation in `[0, 0.9]` for `CELL_UV_*`. *>
+	TexExprRef jitter_scale;
+	<* Base UV scale multiplier for `CELL_UV_*`. *>
+	TexExprRef uv_scale;
+	<* Seed bias added when merging an external `TexProgram` with a different global seed. *>
+	int seed_bias;
+}
+
+<* Descriptor for a compiled custom-stamp `tiler` or `splatter` scatter generator. *>
+struct TexScatterDesc
+{
+	<* True for multi-layer `splatter`; false for single-layer `tiler`. *>
+	bool is_splatter;
+	<* Scalar bytecode slice evaluating the custom stamp in `[0, 1]` at cell-local UV coordinates. *>
+	TexExprRef stamp_expr;
+	<* Horizontal cell frequency (`cols` for `tiler`, `count` for `splatter`). *>
+	TexExprRef cols;
+	<* Vertical cell frequency (`rows` for `tiler`, unused for `splatter`). *>
+	TexExprRef rows;
+	<* Overlapping layer count in `1..8` when `is_splatter` is true. *>
+	TexExprRef layers;
+	<* Per-cell stamp keep probability in `[0, 1]` when `is_splatter` is true. *>
+	TexExprRef density;
+	<* Base stamp scale clamped to `[0.05, 1.35]`. *>
+	TexExprRef scale;
+	<* Per-cell center jitter clamped to `[0, 0.45]` for `tiler`. *>
+	TexExprRef pos_jitter;
+	<* Base counter-clockwise stamp rotation in degrees. *>
+	TexExprRef rot_deg;
+	<* Per-instance random rotation spread in degrees. *>
+	TexExprRef rot_jitter;
+	<* Per-instance random relative scale spread clamped to `[0, 0.9]`. *>
+	TexExprRef scale_jitter;
+	<* Per-instance elevation and planar tilt variation clamped to `[0, 1]`. *>
+	TexExprRef vary;
+	<* Per-node deterministic seed offset. *>
+	TexExprRef seed_off;
+	<* Seed bias added when merging an external `TexProgram` with a different global seed. *>
+	int seed_bias;
 }
 
 <* 2D UV-space spatial filter pass kind executed ahead of surface synthesis in Phase C. *>
@@ -249,6 +320,11 @@ enum SpatialOpKind : char
 	HEIGHT_CURV,
 	HEIGHT_AO,
 	BEVEL_MAP,
+	DIR_BLUR,
+	EDGE_DETECT,
+	DILATE,
+	ERODE,
+	CACHE,
 }
 
 <* Descriptor for one 2D spatial filter pass backing `READ_BUF(out_slot)`. *>
@@ -266,6 +342,10 @@ struct TexSpatialPass
 	float radius;
 	<* Intensity multiplier (default `1.0`). *>
 	float strength;
+	<* Direction angle in degrees for `DIR_BLUR` (default `0.0`). *>
+	float angle;
+	<* Gradient contrast threshold for `EDGE_DETECT` (default `0.15`). *>
+	float threshold;
 	<* Destination slot index inside `EvalCtx.spatial_bufs`. *>
 	uint out_slot;
 }
@@ -380,8 +460,10 @@ struct TexProgram
 	List {GradientStop} gradients;
 	<* Flat sorted remap curve points referenced by `FN_CURVE`. *>
 	List {CurvePoint} curves;
-	<* Compiled 3D warp / directional warp / slope-blur descriptors referenced by `EVAL_WARP`. *>
+	<* Compiled 3D warp / directional warp / slope-blur / cell_uv descriptors referenced by `EVAL_WARP`. *>
 	List {TexWarpDesc} warps;
+	<* Compiled custom-stamp scatter descriptors referenced by `EVAL_SCATTER`. *>
+	List {TexScatterDesc} scatters;
 	<* Ordered 2D spatial filter passes evaluated before surface synthesis (empty if none). *>
 	List {TexSpatialPass} spatial_passes;
 	<* Register-populating bytecode slices evaluated once per texel before `layers`. *>
@@ -426,6 +508,7 @@ fn void TexProgram.init(&self, Allocator allocator)
 	self.gradients.init(allocator);
 	self.curves.init(allocator);
 	self.warps.init(allocator);
+	self.scatters.init(allocator);
 	self.spatial_passes.init(allocator);
 	self.setup_ops.init(allocator);
 }
@@ -446,6 +529,7 @@ fn void TexProgram.free(&self)
 	self.gradients.free();
 	self.curves.free();
 	self.warps.free();
+	self.scatters.free();
 	self.spatial_passes.free();
 	self.setup_ops.free();
 	*self = {};
@@ -470,6 +554,7 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.gradients.init(allocator, self.gradients.len());
 	copy.curves.init(allocator, self.curves.len());
 	copy.warps.init(allocator, self.warps.len());
+	copy.scatters.init(allocator, self.scatters.len());
 	copy.spatial_passes.init(allocator, self.spatial_passes.len());
 	copy.setup_ops.init(allocator, self.setup_ops.len());
 
@@ -491,6 +576,7 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	if (self.gradients.len() > 0) copy.gradients.push_all(self.gradients.array_view());
 	if (self.curves.len() > 0) copy.curves.push_all(self.curves.array_view());
 	if (self.warps.len() > 0) copy.warps.push_all(self.warps.array_view());
+	if (self.scatters.len() > 0) copy.scatters.push_all(self.scatters.array_view());
 	if (self.spatial_passes.len() > 0) copy.spatial_passes.push_all(self.spatial_passes.array_view());
 	if (self.setup_ops.len() > 0) copy.setup_ops.push_all(self.setup_ops.array_view());
 	return copy;
@@ -566,6 +652,7 @@ struct TexVmState @private
 	PbrSample[TEX_VM_MREG_CAP] mregs;
 	Vec3f[TEX_VM_POS_CAP] pos_stack;
 	int pos_sp;
+	bool local_coords;
 	float[TEX_VM_STACK_CAP] sstack;
 	int sp;
 	Vec4f[TEX_VM_CSTACK_CAP] cstack;
@@ -581,6 +668,8 @@ fn float pattern_field_value(PatternSample* p, int field_idx) @local @inline
 		case 2: return p.cell_id;
 		case 3: return p.edge_dist;
 		case 4: return p.tilt;
+		case 5: return p.local_u;
+		case 6: return p.local_v;
 		default: return p.height;
 	}
 }
@@ -660,11 +749,48 @@ fn Vec3f eval_tangent_tetra_grad(
 	return g_tan;
 }
 
+fn Vec3f compute_cell_uv_pos(TexProgram* prog, TexWarpDesc* d, EvalCtx* ctx, TexVmState* vm) @local
+{
+	PatternSample ps = (d.pat_reg >= 0 && d.pat_reg < (int)TEX_VM_PREG_CAP)
+		? vm.pregs[d.pat_reg]
+		: (PatternSample){};
+	float rot_deg = eval_scalar_ref(prog, d.rot_deg, ctx, vm, 0.0f);
+	float j_rot = eval_scalar_ref(prog, d.jitter_rot, ctx, vm, 0.0f);
+	float j_off = eval_scalar_ref(prog, d.jitter_offset, ctx, vm, 1.0f);
+	float j_sc = eval_scalar_ref(prog, d.jitter_scale, ctx, vm, 0.0f);
+	float uv_sc = eval_scalar_ref(prog, d.uv_scale, ctx, vm, 1.0f);
+
+	uint cid = (uint)math::round(math::clamp(ps.cell_id, 0.0f, 1.0f) * 16_777_215.0f);
+	int lo = (int)(cid & 0xFFFFu);
+	int hi = (int)(cid >> 16);
+	uint h_seed = prog.seed + (uint)d.seed_bias + 911u;
+
+	float h0 = pat_hash3_f32(lo, hi, 0, h_seed);
+	float h1 = pat_hash3_f32(lo, hi, 1, h_seed);
+	float h2 = pat_hash3_f32(lo, hi, 2, h_seed);
+	float h3 = pat_hash3_f32(lo, hi, 3, h_seed);
+	float h4 = pat_hash3_f32(lo, hi, 4, h_seed);
+
+	float off_u = (h0 * 2.0f - 1.0f) * j_off;
+	float off_v = (h1 * 2.0f - 1.0f) * j_off;
+	float cell_y = (h2 * 19.0f + 0.73f) * math::max(j_off, 0.25f);
+	float ang_rad = (rot_deg + (h3 * 2.0f - 1.0f) * j_rot) * (float)(math::PI / 180.0);
+	float sc = math::max(1e-4f, uv_sc * (1.0f + (h4 * 2.0f - 1.0f) * math::clamp(j_sc, 0.0f, 0.9f)));
+
+	float cos_a = math::cos(ang_rad);
+	float sin_a = math::sin(ang_rad);
+	float lu = ps.local_u - 0.5f;
+	float lv = ps.local_v - 0.5f;
+	float ru = (lu * cos_a - lv * sin_a) * sc + 0.5f + off_u;
+	float rv = (lu * sin_a + lv * cos_a) * sc + 0.5f + off_v;
+	return { ru, cell_y, rv };
+}
+
 fn void exec_warp_desc(TexProgram* prog, TexWarpDesc* d, EvalCtx* ctx, TexVmState* vm) @local
 {
 	Vec3f base_p = vm.pos_stack[vm.pos_sp];
 	bool can_push = vm.pos_sp < (int)TEX_VM_POS_CAP - 1;
-	float intensity = eval_scalar_ref(prog, d.intensity, ctx, vm, 0.05f);
+	float intensity = d.intensity.valid ? eval_scalar_ref(prog, d.intensity, ctx, vm, 0.05f) : 0.05f;
 
 	switch (d.kind)
 	{
@@ -822,7 +948,279 @@ fn void exec_warp_desc(TexProgram* prog, TexWarpDesc* d, EvalCtx* ctx, TexVmStat
 				if (d.mode == AVG) acc = acc * (1.0f / (float)(steps + 1));
 			}
 			if (vm.csp < (int)TEX_VM_CSTACK_CAP) vm.cstack[vm.csp++] = acc;
+
+		case CELL_UV_SCALAR:
+			Vec3f local_p = compute_cell_uv_pos(prog, d, ctx, vm);
+			float out_v;
+			if (can_push)
+			{
+				bool prev_local = vm.local_coords;
+				vm.local_coords = true;
+				vm.pos_stack[++vm.pos_sp] = local_p;
+				out_v = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
+				vm.pos_sp--;
+				vm.local_coords = prev_local;
+			}
+			else
+			{
+				out_v = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
+			}
+			if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = out_v;
+
+		case CELL_UV_COLOR:
+			Vec3f local_p = compute_cell_uv_pos(prog, d, ctx, vm);
+			Vec4f out_c;
+			if (can_push)
+			{
+				bool prev_local = vm.local_coords;
+				vm.local_coords = true;
+				vm.pos_stack[++vm.pos_sp] = local_p;
+				out_c = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
+				vm.pos_sp--;
+				vm.local_coords = prev_local;
+			}
+			else
+			{
+				out_c = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
+			}
+			if (vm.csp < (int)TEX_VM_CSTACK_CAP) vm.cstack[vm.csp++] = out_c;
+
+		case CELL_UV_PATTERN:
+			Vec3f local_p = compute_cell_uv_pos(prog, d, ctx, vm);
+			if (d.target.valid && !d.target.is_const && d.target.len > 0)
+			{
+				int base_sp = vm.sp;
+				int base_csp = vm.csp;
+				if (can_push)
+				{
+					bool prev_local = vm.local_coords;
+					vm.local_coords = true;
+					vm.pos_stack[++vm.pos_sp] = local_p;
+					exec_code_slice(prog, prog.code.array_view(), (sz)d.target.start, (sz)d.target.len, ctx, vm);
+					vm.pos_sp--;
+					vm.local_coords = prev_local;
+				}
+				else
+				{
+					exec_code_slice(prog, prog.code.array_view(), (sz)d.target.start, (sz)d.target.len, ctx, vm);
+				}
+				vm.sp = base_sp;
+				vm.csp = base_csp;
+			}
 	}
+}
+
+fn void exec_scatter_layer(
+	TexProgram* prog,
+	TexScatterDesc* desc,
+	PatternSample* acc,
+	EvalCtx* ctx,
+	TexVmState* vm,
+	float u,
+	float v,
+	int per_x,
+	int per_y,
+	bool periodic,
+	float scale,
+	float pos_jitter,
+	float rot_deg,
+	float rot_jitter,
+	float scale_jitter,
+	float vary,
+	float density,
+	uint layer_seed) @local
+{
+	if (vm.pos_sp >= (int)TEX_VM_POS_CAP - 1) return;
+
+	int ix = (int)math::floor(u);
+	int iy = (int)math::floor(v);
+	bool prev_local = vm.local_coords;
+	vm.local_coords = true;
+	vm.pos_sp++;
+
+	for (int dy = -1; dy <= 1; dy++)
+	{
+		for (int dx = -1; dx <= 1; dx++)
+		{
+			ScatterCellXform xf = eval_scatter_cell(
+				u, v, ix + dx, iy + dy, per_x, per_y, periodic,
+				scale, pos_jitter, rot_deg, rot_jitter, scale_jitter,
+				vary, density, layer_seed);
+			if (!xf.active) continue;
+
+			vm.pos_stack[vm.pos_sp] = { xf.local_uv.x, xf.cell_id * 17.3f, xf.local_uv.y };
+			float raw_h = eval_scalar_ref(prog, desc.stamp_expr, ctx, vm, 0.0f);
+			float clamped_raw = math::clamp(raw_h, 0.0f, 1.0f);
+			if (clamped_raw <= 1e-6f) continue;
+
+			float h_inst = clamped_raw * xf.height_scale;
+			float inst_mask = kmath::smoothstep_f(0.01f, 0.08f, h_inst);
+			if (inst_mask > acc.mask) acc.mask = inst_mask;
+			if (h_inst > acc.height)
+			{
+				acc.height = h_inst;
+				acc.cell_id = xf.cell_id;
+				acc.edge_dist = h_inst;
+				acc.tilt = math::clamp(xf.tilt * inst_mask, -1.0f, 1.0f);
+				acc.local_u = math::clamp(xf.local_uv.x, 0.0f, 1.0f);
+				acc.local_v = math::clamp(xf.local_uv.y, 0.0f, 1.0f);
+			}
+		}
+	}
+
+	vm.pos_sp--;
+	vm.local_coords = prev_local;
+}
+
+fn PatternSample exec_scatter_desc(
+	TexProgram* prog,
+	TexScatterDesc* desc,
+	EvalCtx* ctx,
+	TexVmState* vm,
+	bool eff_tile) @local
+{
+	Vec3f cur_pos = vm.pos_stack[vm.pos_sp];
+	float cols = eval_scalar_ref(prog, desc.cols, ctx, vm, desc.is_splatter ? 6.0f : 4.0f);
+	float rows = desc.is_splatter ? cols : eval_scalar_ref(prog, desc.rows, ctx, vm, 4.0f);
+	int layers = desc.is_splatter
+		? math::clamp((int)math::round(eval_scalar_ref(prog, desc.layers, ctx, vm, 3.0f)), 1, 8)
+		: 1;
+	float density = desc.is_splatter ? eval_scalar_ref(prog, desc.density, ctx, vm, 0.65f) : 1.0f;
+	float scale = eval_scalar_ref(prog, desc.scale, ctx, vm, desc.is_splatter ? 0.65f : 0.7f);
+	float pos_jitter = desc.is_splatter ? 0.45f : eval_scalar_ref(prog, desc.pos_jitter, ctx, vm, 0.15f);
+	float rot_deg = eval_scalar_ref(prog, desc.rot_deg, ctx, vm, 0.0f);
+	float rot_jitter = eval_scalar_ref(prog, desc.rot_jitter, ctx, vm, desc.is_splatter ? 180.0f : 0.0f);
+	float scale_jitter = eval_scalar_ref(prog, desc.scale_jitter, ctx, vm, desc.is_splatter ? 0.35f : 0.15f);
+	float vary = eval_scalar_ref(prog, desc.vary, ctx, vm, desc.is_splatter ? 0.35f : 0.25f);
+	uint s_off = (uint)math::max(0.0f, math::round(eval_scalar_ref(prog, desc.seed_off, ctx, vm, 0.0f)));
+	uint pat_seed = prog.seed + s_off + (uint)desc.seed_bias;
+
+	if (eff_tile)
+	{
+		PatternSample acc;
+		if (!desc.is_splatter)
+		{
+			int per_x = kmath::snap_period(cols);
+			int per_y = kmath::snap_period(rows);
+			float u = kmath::fract_f(cur_pos.x) * (float)per_x;
+			float v = kmath::fract_f(cur_pos.z) * (float)per_y;
+			exec_scatter_layer(
+				prog, desc, &acc, ctx, vm, u, v, per_x, per_y, true,
+				scale, pos_jitter, rot_deg, rot_jitter, scale_jitter, vary, 1.0f, pat_seed + 3571u);
+		}
+		else
+		{
+			int per = kmath::snap_period(cols);
+			float fper = (float)per;
+			float ux = kmath::fract_f(cur_pos.x);
+			float uz = kmath::fract_f(cur_pos.z);
+			for (int li = 0; li < layers; li++)
+			{
+				float off_x = pat_hash3_f32(li, 0, 1, pat_seed + 509u);
+				float off_y = pat_hash3_f32(0, li, 1, pat_seed + 563u);
+				float lu = kmath::fract_f(ux + off_x) * fper;
+				float lv = kmath::fract_f(uz + off_y) * fper;
+				uint layer_seed = pat_seed + (uint)li * 9973u + 3571u;
+				exec_scatter_layer(
+					prog, desc, &acc, ctx, vm, lu, lv, per, per, true,
+					scale, 0.45f, rot_deg, rot_jitter, scale_jitter, vary, density, layer_seed);
+			}
+		}
+		return acc;
+	}
+
+	float cf = math::max(cols, 1e-4f);
+	float rf = math::max(rows, 1e-4f);
+	Vec3f w = pat_triplanar_weights(ctx.normal);
+	bool has_x = w.x > 1e-5f;
+	bool has_y = w.y > 1e-5f;
+	bool has_z = w.z > 1e-5f;
+
+	PatternSample sx;
+	PatternSample sy;
+	PatternSample sz_sample;
+	if (!desc.is_splatter)
+	{
+		if (has_x)
+		{
+			exec_scatter_layer(
+				prog, desc, &sx, ctx, vm, cur_pos.z * cf, cur_pos.y * rf, 0, 0, false,
+				scale, pos_jitter, rot_deg, rot_jitter, scale_jitter, vary, 1.0f, pat_seed);
+		}
+		if (has_y)
+		{
+			exec_scatter_layer(
+				prog, desc, &sy, ctx, vm, cur_pos.x * cf, cur_pos.z * rf, 0, 0, false,
+				scale, pos_jitter, rot_deg, rot_jitter, scale_jitter, vary, 1.0f, pat_seed + 3571u);
+		}
+		if (has_z)
+		{
+			exec_scatter_layer(
+				prog, desc, &sz_sample, ctx, vm, cur_pos.x * cf, cur_pos.y * rf, 0, 0, false,
+				scale, pos_jitter, rot_deg, rot_jitter, scale_jitter, vary, 1.0f, pat_seed + 7142u);
+		}
+	}
+	else
+	{
+		float px = cur_pos.x * cf;
+		float py = cur_pos.y * cf;
+		float pz = cur_pos.z * cf;
+		for (int li = 0; li < layers; li++)
+		{
+			if (has_x)
+			{
+				float ox = pat_hash3_f32(li, 0, 0, pat_seed + 509u);
+				float oy = pat_hash3_f32(0, li, 0, pat_seed + 563u);
+				exec_scatter_layer(
+					prog, desc, &sx, ctx, vm, pz + ox, py + oy, 0, 0, false,
+					scale, 0.45f, rot_deg, rot_jitter, scale_jitter, vary, density, pat_seed + (uint)li * 9973u);
+			}
+			if (has_y)
+			{
+				float ox = pat_hash3_f32(li, 0, 1, pat_seed + 509u);
+				float oy = pat_hash3_f32(0, li, 1, pat_seed + 563u);
+				exec_scatter_layer(
+					prog, desc, &sy, ctx, vm, px + ox, pz + oy, 0, 0, false,
+					scale, 0.45f, rot_deg, rot_jitter, scale_jitter, vary, density, pat_seed + (uint)li * 9973u + 3571u);
+			}
+			if (has_z)
+			{
+				float ox = pat_hash3_f32(li, 0, 2, pat_seed + 509u);
+				float oy = pat_hash3_f32(0, li, 2, pat_seed + 563u);
+				exec_scatter_layer(
+					prog, desc, &sz_sample, ctx, vm, px + ox, py + oy, 0, 0, false,
+					scale, 0.45f, rot_deg, rot_jitter, scale_jitter, vary, density, pat_seed + (uint)li * 9973u + 7142u);
+			}
+		}
+	}
+	return pat_combine_triplanar(w, has_x, sx, has_y, sy, has_z, sz_sample);
+}
+
+fn float sample_spatial_buf_bilinear(float[] buf, uint w, uint h, float u, float v) @local @inline
+{
+	float fx = kmath::fract_f(u) * (float)w - 0.5f;
+	float fy = kmath::fract_f(v) * (float)h - 0.5f;
+	int iw = (int)w;
+	int ih = (int)h;
+	int x0 = (int)math::floor(fx);
+	int y0 = (int)math::floor(fy);
+	float tx = fx - (float)x0;
+	float ty = fy - (float)y0;
+	int ix0 = kmath::wrap_period_i(x0, iw);
+	int iy0 = kmath::wrap_period_i(y0, ih);
+	int ix1 = kmath::wrap_period_i(x0 + 1, iw);
+	int iy1 = kmath::wrap_period_i(y0 + 1, ih);
+
+	sz r0 = (sz)iy0 * (sz)w;
+	sz r1 = (sz)iy1 * (sz)w;
+	float v00 = buf[r0 + (sz)ix0];
+	float v10 = buf[r0 + (sz)ix1];
+	float v01 = buf[r1 + (sz)ix0];
+	float v11 = buf[r1 + (sz)ix1];
+
+	float top = v00 + (v10 - v00) * tx;
+	float bot = v01 + (v11 - v01) * tx;
+	return top + (bot - top) * ty;
 }
 
 fn float eval_spatial_fallback(TexProgram* prog, TexSpatialPass* spass, EvalCtx* ctx, TexVmState* vm) @local
@@ -837,7 +1235,12 @@ fn float eval_spatial_fallback(TexProgram* prog, TexSpatialPass* spass, EvalCtx*
 		case BLUR:
 		case SHARPEN:
 		case BEVEL_MAP:
+		case DIR_BLUR:
+		case DILATE:
+		case ERODE:
+		case CACHE:
 			return h_c;
+		case EDGE_DETECT:
 		case HEIGHT_CURV:
 		case HEIGHT_AO:
 			if (vm.pos_sp >= (int)TEX_VM_POS_CAP - 1)
@@ -864,6 +1267,15 @@ fn float eval_spatial_fallback(TexProgram* prog, TexSpatialPass* spass, EvalCtx*
 			float h3 = eval_scalar_ref(prog, ring_expr, ctx, vm, h_c);
 			vm.pos_sp--;
 
+			if (spass.op == EDGE_DETECT)
+			{
+				float gx = (h0 - h1) * 0.5f;
+				float gy = (h2 - h3) * 0.5f;
+				float grad = math::sqrt(gx * gx + gy * gy);
+				float thresh = math::clamp(spass.threshold, 0.005f, 1.0f);
+				return math::clamp(kmath::smoothstep_f(thresh * 0.5f, thresh, grad) * spass.strength, 0.0f, 1.0f);
+			}
+
 			float avg_ring = 0.25f * (h0 + h1 + h2 + h3);
 			if (spass.op == HEIGHT_CURV)
 			{
@@ -886,9 +1298,11 @@ fn void exec_code_slice(
 	CurvePoint[] curves = prog.curves.array_view();
 	TexImage[] images = prog.images.array_view();
 	TexWarpDesc[] warps = prog.warps.array_view();
+	TexScatterDesc[] scatters = prog.scatters.array_view();
 	TexSpatialPass[] passes = prog.spatial_passes.array_view();
 	uint seed = prog.seed;
 	bool tile_mode = ctx.tile_mode;
+	bool eff_tile = tile_mode && !vm.local_coords;
 
 	sz pc = start;
 	sz end = start + len;
@@ -979,7 +1393,7 @@ fn void exec_code_slice(
 					int b = vm.sp;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 6]));
 					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
-					PatternSample pat = tile_mode
+					PatternSample pat = eff_tile
 						? tile_grid_tile(
 							cur_pos,
 							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
@@ -1006,7 +1420,7 @@ fn void exec_code_slice(
 					int b = vm.sp;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 4]));
 					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
-					PatternSample pat = tile_mode
+					PatternSample pat = eff_tile
 						? voronoi_tile(
 							cur_pos,
 							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
@@ -1031,7 +1445,7 @@ fn void exec_code_slice(
 					int b = vm.sp;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 7]));
 					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
-					PatternSample pat = tile_mode
+					PatternSample pat = eff_tile
 						? planks_tile(
 							cur_pos,
 							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
@@ -1059,7 +1473,7 @@ fn void exec_code_slice(
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 5]));
 					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
 					int oct = (int)math::round(vm.sstack[b + 4]);
-					PatternSample pat = tile_mode
+					PatternSample pat = eff_tile
 						? cracks_tile(
 							cur_pos,
 							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
@@ -1084,7 +1498,7 @@ fn void exec_code_slice(
 					int b = vm.sp;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 4]));
 					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
-					Vec4f wg = tile_mode
+					Vec4f wg = eff_tile
 						? kmath::wood_grain3_tile(
 							cur_pos,
 							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
@@ -1099,6 +1513,8 @@ fn void exec_code_slice(
 						.cell_id = wg.x,
 						.edge_dist = wg.w,
 						.tilt = (wg.x - 0.5f) * 2.0f,
+						.local_u = kmath::fract_f(cur_pos.x),
+						.local_v = kmath::fract_f(cur_pos.z),
 					};
 					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
 					{
@@ -1107,6 +1523,131 @@ fn void exec_code_slice(
 					else if (vm.sp < (int)TEX_VM_STACK_CAP)
 					{
 						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
+					}
+				}
+			case EVAL_UNEVEN_BRICKS:
+				if (vm.sp >= 8)
+				{
+					vm.sp -= 8;
+					int b = vm.sp;
+					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 7]));
+					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
+					PatternSample pat = eff_tile
+						? uneven_bricks_tile(
+							cur_pos,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
+							pat_seed)
+						: uneven_bricks3(
+							cur_pos, ctx.normal,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
+							pat_seed);
+					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
+					{
+						vm.pregs[ins.target] = pat;
+					}
+					else if (vm.sp < (int)TEX_VM_STACK_CAP)
+					{
+						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
+					}
+				}
+			case EVAL_WEAVE_GRID:
+				if (vm.sp >= 6)
+				{
+					vm.sp -= 6;
+					int b = vm.sp;
+					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 5]));
+					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
+					int stitch = (int)math::round(vm.sstack[b + 2]);
+					PatternSample pat = eff_tile
+						? weave_grid_tile(
+							cur_pos,
+							vm.sstack[b + 0], vm.sstack[b + 1], stitch,
+							vm.sstack[b + 3], vm.sstack[b + 4],
+							pat_seed)
+						: weave_grid3(
+							cur_pos, ctx.normal,
+							vm.sstack[b + 0], vm.sstack[b + 1], stitch,
+							vm.sstack[b + 3], vm.sstack[b + 4],
+							pat_seed);
+					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
+					{
+						vm.pregs[ins.target] = pat;
+					}
+					else if (vm.sp < (int)TEX_VM_STACK_CAP)
+					{
+						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
+					}
+				}
+			case EVAL_TILER:
+				if (vm.sp >= 10)
+				{
+					vm.sp -= 10;
+					int b = vm.sp;
+					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 9]));
+					uint pat_seed = seed + s_off + (uint)(ins.aux >> 7);
+					StampShape shape = StampShape::from_ordinal(math::clamp((ins.aux >> 3) & 15, 0, (int)StampShape::len - 1));
+					PatternSample pat = eff_tile
+						? tiler_tile(
+							cur_pos, shape,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
+							vm.sstack[b + 8], pat_seed)
+						: tiler3(
+							cur_pos, ctx.normal, shape,
+							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
+							vm.sstack[b + 8], pat_seed);
+					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
+					{
+						vm.pregs[ins.target] = pat;
+					}
+					else if (vm.sp < (int)TEX_VM_STACK_CAP)
+					{
+						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
+					}
+				}
+			case EVAL_SPLATTER:
+				if (vm.sp >= 10)
+				{
+					vm.sp -= 10;
+					int b = vm.sp;
+					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 9]));
+					uint pat_seed = seed + s_off + (uint)(ins.aux >> 7);
+					StampShape shape = StampShape::from_ordinal(math::clamp((ins.aux >> 3) & 15, 0, (int)StampShape::len - 1));
+					int layers = (int)math::round(vm.sstack[b + 1]);
+					PatternSample pat = eff_tile
+						? splatter_tile(
+							cur_pos, shape,
+							vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
+							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
+							vm.sstack[b + 8], pat_seed)
+						: splatter3(
+							cur_pos, ctx.normal, shape,
+							vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
+							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
+							vm.sstack[b + 8], pat_seed);
+					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
+					{
+						vm.pregs[ins.target] = pat;
+					}
+					else if (vm.sp < (int)TEX_VM_STACK_CAP)
+					{
+						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
+					}
+				}
+			case EVAL_SCATTER:
+				if (ins.target >= 0 && (sz)ins.target < scatters.len)
+				{
+					PatternSample pat = exec_scatter_desc(prog, &scatters[ins.target], ctx, vm, eff_tile);
+					if (ins.aux >= 0 && ins.aux < (int)TEX_VM_PREG_CAP)
+					{
+						vm.pregs[ins.aux] = pat;
+					}
+					else if (ins.aux < 0 && vm.sp < (int)TEX_VM_STACK_CAP)
+					{
+						vm.sstack[vm.sp++] = pattern_field_value(&pat, -(ins.aux + 1));
 					}
 				}
 			case LOAD_PAT_FIELD:
@@ -1279,7 +1820,7 @@ fn void exec_code_slice(
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
 					uint s = seed + s_off + (uint)ins.aux;
 					float sc = vm.sstack[vm.sp - 1];
-					vm.sstack[vm.sp - 1] = tile_mode
+					vm.sstack[vm.sp - 1] = eff_tile
 						? kmath::perlin3_01_tile(cur_pos, sc, s)
 						: kmath::perlin3_01(cur_pos * sc, s);
 				}
@@ -1291,7 +1832,7 @@ fn void exec_code_slice(
 					uint s = seed + s_off + (uint)ins.aux;
 					float sc = vm.sstack[vm.sp - 1];
 					int oct = (int)math::round(vm.sstack[vm.sp]);
-					vm.sstack[vm.sp - 1] = tile_mode
+					vm.sstack[vm.sp - 1] = eff_tile
 						? kmath::fbm3_tile(cur_pos, sc, oct, s)
 						: kmath::fbm3(cur_pos * sc, oct, s);
 				}
@@ -1303,7 +1844,7 @@ fn void exec_code_slice(
 					uint s = seed + s_off + (uint)ins.aux;
 					float sc = vm.sstack[vm.sp - 1];
 					int oct = (int)math::round(vm.sstack[vm.sp]);
-					vm.sstack[vm.sp - 1] = tile_mode
+					vm.sstack[vm.sp - 1] = eff_tile
 						? kmath::ridged3_tile(cur_pos, sc, oct, s)
 						: kmath::ridged3(cur_pos * sc, oct, s);
 				}
@@ -1315,7 +1856,7 @@ fn void exec_code_slice(
 					uint s = seed + s_off + (uint)ins.aux;
 					float sc = vm.sstack[vm.sp - 1];
 					float w = vm.sstack[vm.sp];
-					vm.sstack[vm.sp - 1] = tile_mode
+					vm.sstack[vm.sp - 1] = eff_tile
 						? kmath::warped_fbm3_tile(cur_pos, sc, w, s)
 						: kmath::warped_fbm3(cur_pos * sc, w, 4, s);
 				}
@@ -1326,7 +1867,7 @@ fn void exec_code_slice(
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
 					uint s = seed + s_off + (uint)ins.aux;
 					float sc = vm.sstack[vm.sp - 1];
-					vm.sstack[vm.sp - 1] = tile_mode
+					vm.sstack[vm.sp - 1] = eff_tile
 						? kmath::worley3_tile(cur_pos, sc, s).x
 						: kmath::worley3(cur_pos * sc, s).x;
 				}
@@ -1337,7 +1878,7 @@ fn void exec_code_slice(
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
 					uint s = seed + s_off + (uint)ins.aux;
 					float sc = vm.sstack[vm.sp - 1];
-					vm.sstack[vm.sp - 1] = tile_mode
+					vm.sstack[vm.sp - 1] = eff_tile
 						? kmath::worley_edge3_tile(cur_pos, sc, s)
 						: kmath::worley_edge3(cur_pos * sc, s);
 				}
@@ -1349,20 +1890,40 @@ fn void exec_code_slice(
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 3]));
 					uint s = seed + s_off + (uint)ins.aux;
 					Vec3f sc = { vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] };
-					vm.sstack[b] = tile_mode
+					vm.sstack[b] = eff_tile
 						? kmath::brushed3_tile(cur_pos, sc, s)
 						: kmath::brushed3(cur_pos, sc, s);
 				}
 			case NOISE_SCRATCHES:
-				if (vm.sp >= 2)
+				if (vm.sp >= 8)
 				{
-					vm.sp--;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
+					vm.sp -= 7;
+					int b = vm.sp - 1;
+					int layers = (int)math::round(vm.sstack[b + 1]);
+					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 7]));
 					uint s = seed + s_off + (uint)ins.aux;
-					float sc = vm.sstack[vm.sp - 1];
-					vm.sstack[vm.sp - 1] = tile_mode
-						? kmath::scratches3_tile(cur_pos, sc, s)
-						: kmath::scratches3(cur_pos, sc, s);
+					vm.sstack[b] = eff_tile
+						? kmath::scratches3_tile_ex(
+							cur_pos, vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
+							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], s)
+						: kmath::scratches3_ex(
+							cur_pos, vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
+							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], s);
+				}
+			case NOISE_FIBERS:
+				if (vm.sp >= 7)
+				{
+					vm.sp -= 6;
+					int b = vm.sp - 1;
+					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 6]));
+					uint s = seed + s_off + (uint)ins.aux;
+					vm.sstack[b] = eff_tile
+						? kmath::fibers3_tile(
+							cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], s)
+						: kmath::fibers3(
+							cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], s);
 				}
 			case NOISE_DRIPS:
 				if (vm.sp >= 3)
@@ -1372,7 +1933,7 @@ fn void exec_code_slice(
 					uint s = seed + s_off + (uint)ins.aux;
 					float sc = vm.sstack[vm.sp - 1];
 					float len_v = vm.sstack[vm.sp];
-					vm.sstack[vm.sp - 1] = tile_mode
+					vm.sstack[vm.sp - 1] = eff_tile
 						? kmath::drips3_tile(cur_pos, sc, len_v, s)
 						: kmath::drips3(cur_pos, sc, len_v, s);
 				}
@@ -1383,7 +1944,7 @@ fn void exec_code_slice(
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
 					uint s = seed + s_off + (uint)ins.aux;
 					float sc = vm.sstack[vm.sp - 1];
-					vm.sstack[vm.sp - 1] = tile_mode
+					vm.sstack[vm.sp - 1] = eff_tile
 						? kmath::worley_cell3_tile(cur_pos, sc, s).y
 						: kmath::worley_cell3(cur_pos * sc, s).y;
 				}
@@ -1396,7 +1957,7 @@ fn void exec_code_slice(
 					uint s = seed + s_off + (uint)ins.aux;
 					Vec3f sc = { vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] };
 					int oct = (int)math::round(vm.sstack[b + 3]);
-					vm.sstack[b] = tile_mode
+					vm.sstack[b] = eff_tile
 						? kmath::fbm_aniso3_tile(cur_pos, sc, oct, s)
 						: kmath::fbm_aniso3(cur_pos, sc, oct, s);
 				}
@@ -1407,7 +1968,7 @@ fn void exec_code_slice(
 					int b = vm.sp - 1;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 2]));
 					uint s = seed + s_off + (uint)ins.aux;
-					vm.sstack[b] = tile_mode
+					vm.sstack[b] = eff_tile
 						? kmath::hammered3_tile(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s)
 						: kmath::hammered3(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s);
 				}
@@ -1418,7 +1979,7 @@ fn void exec_code_slice(
 					int b = vm.sp - 1;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 2]));
 					uint s = seed + s_off + (uint)ins.aux;
-					vm.sstack[b] = tile_mode
+					vm.sstack[b] = eff_tile
 						? kmath::micro_pitting3_tile(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s)
 						: kmath::micro_pitting3(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s);
 				}
@@ -1429,10 +1990,105 @@ fn void exec_code_slice(
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
 					uint s = seed + s_off + (uint)ins.aux;
 					float sc = vm.sstack[vm.sp - 1];
-					vm.sstack[vm.sp - 1] = tile_mode
+					vm.sstack[vm.sp - 1] = eff_tile
 						? kmath::grunge_stains3_tile(cur_pos, sc, s)
 						: kmath::grunge_stains3(cur_pos, sc, s);
 				}
+
+			case SD_CIRCLE:
+				if (vm.sp >= 3)
+				{
+					vm.sp -= 2;
+					int b = vm.sp - 1;
+					Vec2f p2 = vm.local_coords
+						? (Vec2f){ cur_pos.x, cur_pos.z }
+						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
+					vm.sstack[b] = sd2d_circle(p2, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2]);
+				}
+			case SD_BOX:
+				if (vm.sp >= 5)
+				{
+					vm.sp -= 4;
+					int b = vm.sp - 1;
+					Vec2f p2 = vm.local_coords
+						? (Vec2f){ cur_pos.x, cur_pos.z }
+						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
+					vm.sstack[b] = sd2d_box(
+						p2, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+						vm.sstack[b + 3], vm.sstack[b + 4]);
+				}
+			case SD_POLYGON:
+				if (vm.sp >= 6)
+				{
+					vm.sp -= 5;
+					int b = vm.sp - 1;
+					Vec2f p2 = vm.local_coords
+						? (Vec2f){ cur_pos.x, cur_pos.z }
+						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
+					int sides = (int)math::round(vm.sstack[b + 0]);
+					vm.sstack[b] = sd2d_polygon(
+						p2, sides, vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+						vm.sstack[b + 4], vm.sstack[b + 5]);
+				}
+			case SD_CAPSULE:
+				if (vm.sp >= 5)
+				{
+					vm.sp -= 4;
+					int b = vm.sp - 1;
+					Vec2f p2 = vm.local_coords
+						? (Vec2f){ cur_pos.x, cur_pos.z }
+						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
+					vm.sstack[b] = sd2d_capsule(
+						p2, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+						vm.sstack[b + 3], vm.sstack[b + 4]);
+				}
+			case SD_RING:
+				if (vm.sp >= 4)
+				{
+					vm.sp -= 3;
+					int b = vm.sp - 1;
+					Vec2f p2 = vm.local_coords
+						? (Vec2f){ cur_pos.x, cur_pos.z }
+						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
+					vm.sstack[b] = sd2d_ring(
+						p2, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3]);
+				}
+			case SD_CROSS:
+				if (vm.sp >= 5)
+				{
+					vm.sp -= 4;
+					int b = vm.sp - 1;
+					Vec2f p2 = vm.local_coords
+						? (Vec2f){ cur_pos.x, cur_pos.z }
+						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
+					vm.sstack[b] = sd2d_cross(
+						p2, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+						vm.sstack[b + 3], vm.sstack[b + 4]);
+				}
+			case SD_UNION:
+				if (vm.sp >= 2) { vm.sp--; vm.sstack[vm.sp - 1] = sd2d_union(vm.sstack[vm.sp - 1], vm.sstack[vm.sp]); }
+			case SD_SUB:
+				if (vm.sp >= 2) { vm.sp--; vm.sstack[vm.sp - 1] = sd2d_sub(vm.sstack[vm.sp - 1], vm.sstack[vm.sp]); }
+			case SD_INTERSECT:
+				if (vm.sp >= 2) { vm.sp--; vm.sstack[vm.sp - 1] = sd2d_intersect(vm.sstack[vm.sp - 1], vm.sstack[vm.sp]); }
+			case SD_SMIN:
+				if (vm.sp >= 3)
+				{
+					vm.sp -= 2;
+					int b = vm.sp - 1;
+					vm.sstack[b] = sd2d_smin(vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2]);
+				}
+			case SD_SMAX:
+				if (vm.sp >= 3)
+				{
+					vm.sp -= 2;
+					int b = vm.sp - 1;
+					vm.sstack[b] = sd2d_smax(vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2]);
+				}
+			case SD_ANNULAR:
+				if (vm.sp >= 2) { vm.sp--; vm.sstack[vm.sp - 1] = sd2d_annular(vm.sstack[vm.sp - 1], vm.sstack[vm.sp]); }
+			case SD_SHOW:
+				if (vm.sp >= 2) { vm.sp--; vm.sstack[vm.sp - 1] = sd2d_show(vm.sstack[vm.sp - 1], vm.sstack[vm.sp]); }
 
 			case PUSH_COLOR:
 				if (vm.csp < (int)TEX_VM_CSTACK_CAP && ins.target >= 0 && (sz)ins.target < const_colors.len)
@@ -1565,6 +2221,24 @@ fn void exec_code_slice(
 						&& vm.pos_sp == 0)
 					{
 						val = ctx.spatial_bufs[ins.target][ctx.texel_idx];
+					}
+					else if (vm.pos_sp > 0
+						&& eff_tile
+						&& ctx.buf_width > 0
+						&& ctx.buf_height > 0
+						&& ins.target >= 0
+						&& (sz)ins.target < ctx.spatial_bufs.len
+						&& ctx.spatial_bufs[ins.target].len >= (sz)ctx.buf_width * (sz)ctx.buf_height)
+					{
+						float su = cur_pos.x;
+						float sv = cur_pos.z;
+						if ((ctx.u > 0.0f || ctx.v > 0.0f) && (ctx.u != ctx.pos.x || ctx.v != ctx.pos.z))
+						{
+							su = ctx.u + (cur_pos.x - ctx.pos.x);
+							sv = ctx.v + (cur_pos.z - ctx.pos.z);
+						}
+						val = sample_spatial_buf_bilinear(
+							ctx.spatial_bufs[ins.target], ctx.buf_width, ctx.buf_height, su, sv);
 					}
 					else if (ins.target >= 0 && (sz)ins.target < passes.len)
 					{
