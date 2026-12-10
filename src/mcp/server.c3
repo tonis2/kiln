@@ -74,7 +74,9 @@ const String SCHEMA_EVAL @private =
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
 	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv"],"description":"Preview output channel (default shaded; non-shaded channels auto-bake)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps (albedo, orm, normal, emissive)."},`
-	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."}`
+	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
+	`"textures":{"type":"string","enum":["png","ktx2","uastc","etc1s"],"description":"Embedded glTF texture format when baking (default png; ktx2 uses ETC1S for color/emissive and UASTC for normal/ORM)."},`
+	`"ktx_quality":{"type":"integer","description":"KTX2 encoding quality in 1..100 (default 90)."}`
 	`},"anyOf":[{"required":["code"]},{"required":["source"]}]}`;
 
 const String SCHEMA_INSPECT @private =
@@ -97,7 +99,9 @@ const String SCHEMA_EXPORT @private =
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
 	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv"],"description":"Preview channel for preview_path (default shaded)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps alongside the .glb."},`
-	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."}`
+	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
+	`"textures":{"type":"string","enum":["png","ktx2","uastc","etc1s"],"description":"Embedded glTF texture format when baking (default png; ktx2 uses ETC1S for color/emissive and UASTC for normal/ORM)."},`
+	`"ktx_quality":{"type":"integer","description":"KTX2 encoding quality in 1..100 (default 90)."}`
 	`},"required":["path"]}`;
 
 const String SCHEMA_TX @private =
@@ -727,11 +731,24 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	String channel_str = opt_string(args, "channel", "shaded", detail)!;
 	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
 	String preset_str = opt_string(args, "preset", "", detail)!;
+	String textures_str = opt_string(args, "textures", "png", detail)!;
+	int ktx_quality = opt_int(args, "ktx_quality", 90, detail)!;
 
 	glb::ColliderMode? parsed_collider = glb::parse_collider_mode(collider_str);
 	if (catch parsed_collider)
 	{
 		detail.appendf("invalid collider `%s`: expected none, box, sphere, capsule, convex, quickhull, or mesh", collider_str);
+		return TOOL_BAD_ARGS~;
+	}
+	glb::TextureFormat? parsed_textures = glb::parse_texture_format(textures_str);
+	if (catch parsed_textures)
+	{
+		detail.appendf("invalid textures format `%s`: expected png, ktx2, uastc, or etc1s", textures_str);
+		return TOOL_BAD_ARGS~;
+	}
+	if (ktx_quality < 1 || ktx_quality > 100)
+	{
+		detail.append_string("`ktx_quality` must be an integer in 1..100");
 		return TOOL_BAD_ARGS~;
 	}
 	PreviewView? parsed_view = preview::parse_view(view_str);
@@ -847,7 +864,13 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		GlbExportStats? stats = glb::export_glb(
 			&host.evaluator.scene,
 			resolved_export_path,
-			{ .merge_all = merge, .baked = has_baked ? &baked : null, .collider_mode = parsed_collider }
+			{
+				.merge_all = merge,
+				.baked = has_baked ? &baked : null,
+				.collider_mode = parsed_collider,
+				.texture_format = parsed_textures,
+				.ktx_quality = ktx_quality,
+			}
 		);
 		if (catch err = stats)
 		{
@@ -1039,11 +1062,24 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	String channel_str = opt_string(args, "channel", "shaded", detail)!;
 	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
 	String preset_str = opt_string(args, "preset", "", detail)!;
+	String textures_str = opt_string(args, "textures", "png", detail)!;
+	int ktx_quality = opt_int(args, "ktx_quality", 90, detail)!;
 
 	glb::ColliderMode? parsed_collider = glb::parse_collider_mode(collider_str);
 	if (catch parsed_collider)
 	{
 		detail.appendf("invalid collider `%s`: expected none, box, sphere, capsule, convex, quickhull, or mesh", collider_str);
+		return TOOL_BAD_ARGS~;
+	}
+	glb::TextureFormat? parsed_textures = glb::parse_texture_format(textures_str);
+	if (catch parsed_textures)
+	{
+		detail.appendf("invalid textures format `%s`: expected png, ktx2, uastc, or etc1s", textures_str);
+		return TOOL_BAD_ARGS~;
+	}
+	if (ktx_quality < 1 || ktx_quality > 100)
+	{
+		detail.append_string("`ktx_quality` must be an integer in 1..100");
 		return TOOL_BAD_ARGS~;
 	}
 	PreviewView? parsed_view = preview::parse_view(view_str);
@@ -1146,7 +1182,14 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	GlbExportStats? stats = glb::export_glb(
 		&host.evaluator.scene,
 		resolved_path,
-		{ .part_name = part_name, .merge_all = merge, .baked = has_baked ? &baked : null, .collider_mode = parsed_collider }
+		{
+			.part_name = part_name,
+			.merge_all = merge,
+			.baked = has_baked ? &baked : null,
+			.collider_mode = parsed_collider,
+			.texture_format = parsed_textures,
+			.ktx_quality = ktx_quality,
+		}
 	);
 	if (catch err = stats)
 	{

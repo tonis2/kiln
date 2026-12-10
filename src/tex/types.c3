@@ -80,6 +80,14 @@ struct PbrSample
 	float emissive_strength;// emissive multiplier (`0` when unlit)
 }
 
+<* Optional per-material KTX2 compression preference applied when exporting with `--textures ktx2`. *>
+enum KtxHint : char
+{
+	AUTO,  // smart per-channel default: ETC1S for sRGB color/emissive, UASTC for linear normal/ORM
+	UASTC, // high-detail hero material: UASTC 4x4 + Zstd on all maps (including albedo/emissive)
+	ETC1S, // smallest-size background material: ETC1S + BasisLZ on all maps
+}
+
 <* Synthesized 8-bit PBR texture set ready for glTF `.glb` embedding and GGX preview sampling. *>
 struct BakedPbrTextures
 {
@@ -97,6 +105,7 @@ struct BakedPbrTextures
 	Vec2f uv_scale;         // glTF `KHR_texture_transform` scale (`{ 1, 1 }` = identity)
 	Vec2f uv_offset;        // glTF `KHR_texture_transform` offset (`{ 0, 0 }` = identity)
 	float uv_rot;           // glTF `KHR_texture_transform` rotation in radians (`0` = identity)
+	KtxHint ktx_hint;       // optional per-material KTX2 codec hint (`AUTO`, `UASTC`, or `ETC1S`)
 }
 
 <*

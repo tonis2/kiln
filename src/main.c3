@@ -26,14 +26,16 @@ Usage:
             [--width N] [--height N] [--wireframe] [--merge] [--part NAME]
             [--collider MODE] [--bake RES] [--ao-samples N] [--ao-in-albedo N]
             [--channel CH] [--maps-dir DIR] [--preset NAME]
+            [--textures FMT] [--ktx-quality N]
   kiln build <file.kiln> [same options as eval]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--preview out.png] [--view VIEW] [--width N] [--height N] [--wireframe]
               [--bake RES] [--ao-samples N] [--ao-in-albedo N] [--channel CH]
-              [--maps-dir DIR] [--preset NAME]
+              [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln bake <file.kiln> [--out out.glb] [--res 512] [--ao-samples 32] [--ao-in-albedo 0.30]
             [--collider MODE] [--preview out.png] [--view VIEW] [--width N] [--height N]
-            [--wireframe] [--channel CH] [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME]
+            [--wireframe] [--channel CH] [--maps-dir DIR] [--merge] [--part NAME]
+            [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|expressions|mcp]
@@ -45,7 +47,10 @@ Channels:
   shaded (default), albedo, normal, roughness, metallic, ao, uv
 
 Colliders:
-  none (default), box, sphere, capsule, convex (quickhull), mesh`;
+  none (default), box, sphere, capsule, convex (quickhull), mesh
+
+Textures:
+  png (default), ktx2 (ETC1S color + UASTC normal/ORM), uastc, etc1s`;
 
 fn void print_usage() @private
 {
@@ -247,6 +252,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	String view_str = "quad";
 	String channel_str = "shaded";
 	String collider_str = "none";
+	String textures_str = "png";
 	String maps_dir = "";
 	String preset_name = "";
 	String part_name = "";
@@ -255,6 +261,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	uint bake_res = mode == BAKE ? tex::DEFAULT_BAKE_RES : 0;
 	int ao_samples = 32;
 	float ao_in_albedo = 0.30f;
+	int ktx_quality = 90;
 	bool wireframe = false;
 	bool merge = false;
 
@@ -362,6 +369,25 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			if (catch val) return 1;
 			collider_str = val;
 		}
+		else if (arg == "--textures")
+		{
+			String? val = take_flag_value(sub_args, &i, "--textures");
+			if (catch val) return 1;
+			textures_str = val;
+		}
+		else if (arg == "--ktx-quality")
+		{
+			String? val = take_flag_value(sub_args, &i, "--ktx-quality");
+			if (catch val) return 1;
+			int? n = parse_positive_int(val, "ktx-quality");
+			if (catch n) return 1;
+			if (n > 100)
+			{
+				io::eprintfn("error: invalid ktx-quality '%s' (expected an integer in 1..100)", val);
+				return 1;
+			}
+			ktx_quality = n;
+		}
 		else if (arg.starts_with("-"))
 		{
 			io::eprintfn("error: unknown option for %s: '%s'", cmd, arg);
@@ -412,6 +438,13 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	if (catch collider_mode)
 	{
 		io::eprintfn("error: invalid collider '%s' (expected none, box, sphere, capsule, convex, quickhull, or mesh)", collider_str);
+		return 1;
+	}
+
+	glb::TextureFormat? tex_format = glb::parse_texture_format(textures_str);
+	if (catch tex_format)
+	{
+		io::eprintfn("error: invalid textures format '%s' (expected png, ktx2, uastc, or etc1s)", textures_str);
 		return 1;
 	}
 
@@ -486,7 +519,14 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		GlbExportStats? stats = glb::export_glb(
 			&ev.scene,
 			out_path,
-			{ .part_name = part_name, .merge_all = merge, .baked = has_baked ? &baked : null, .collider_mode = collider_mode }
+			{
+				.part_name = part_name,
+				.merge_all = merge,
+				.baked = has_baked ? &baked : null,
+				.collider_mode = collider_mode,
+				.texture_format = tex_format,
+				.ktx_quality = ktx_quality,
+			}
 		);
 		if (catch err = stats)
 		{

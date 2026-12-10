@@ -14,3 +14,7 @@
 	path = lib/mcp.c3l
 	url = https://github.com/tonis2/mcp.c3l.git
 	branch = main
+[submodule "lib/ktx.c3l"]
+	path = lib/ktx.c3l
+	url = https://github.com/tonis2/ktx.c3.git
+	branch = main

@@ -807,6 +807,7 @@ fn BakedPbrTextures synthesize_pbr(
 		.uv_scale = (prog.uv_scale.x != 0.0f || prog.uv_scale.y != 0.0f) ? prog.uv_scale : (Vec2f){ 1.0f, 1.0f },
 		.uv_offset = prog.uv_offset,
 		.uv_rot = prog.uv_rot,
+		.ktx_hint = prog.ktx_hint,
 	};
 
 	Vec3f[] hdr_emissive = alloc::new_array(allocator, Vec3f, count);

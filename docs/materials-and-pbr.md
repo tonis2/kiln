@@ -19,8 +19,8 @@ material crate_paint = pbr(color=olive, rough=0.44 + 0.12 * fbm(20, 3), metal=0.
 
 ### Base Stages
 
-- `pbr(color, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=)`
-- `preset(name, color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0, tileable=, uv_scale=, uv_offset=, uv_rot=)`
+- `pbr(color, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
+- `preset(name, color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
 
 ### Pipeline Stages
 
@@ -318,7 +318,30 @@ The baking pipeline runs across up to 8 worker threads (`res` in `32..4096`, def
 1. **UV-space geometry rasterization**: World position, smooth normal, MikkTSpace tangent, `[0, 1]` bbox coordinates, and multi-scale signed geometric curvature in glTF UV space (filtered per material when per-material full-atlas mode is active).
 2. **Shared `TriBVH` contact baking**: Builds a single scene `TriBVH` occluder shared across all parts and materials to raytrace hemisphere ambient occlusion + tight `contact_ao` + `bent_normal` (`--ao-samples`, default `32`; `0` disables AO), lazy inverted-normal `thickness` (when referenced by a shader), sharp convex `edge_wear` (`35°` default crease), concave `cavity`, and signed `curvature`, cached across edits via geometry + material-filter + occluder hashing.
 3. **Tex-Graph / Tex-Pipe synthesis, RNM normals & TPDF dithering**: Evaluates any 2D UV-continuity-guarded (or toroidal in tileable mode) spatial anchor passes (`blur`, `dir_blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`, `edge_detect`, `dilate`, `erode`, `buffer`) in topological order, then evaluates compiled material programs per texel—optionally grounding crevices into linear-space dielectric albedo weighted by `1 - metallic` so pure metallic `F0` reflectance is never darkened (`--ao-in-albedo` / MCP `ao_in_albedo`, range `0..1`, default `0.30`; `0` disables)—and records macro `height`, optional RNM `detail_bump`, and per-texel `normal_strength`. Converts height fields into OpenGL green-up tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (wrapped toroidally in tileable mode; falling back to centered 3D finite differences at UV island boundaries and seams), layers micro-detail via RNM, quantizes albedo/ORM/normals with deterministic TPDF dithering (preserving exact `(128, 128, 255)` on flat surfaces), and runs 8-pass bias-free UV gutter dilation (skipped in tileable mode) to prevent mipmap bleeding.
-4. **Packed glTF maps**: Embeds PNG textures directly in `.glb` (and optionally writes `albedo.png`, `orm.png` with `R=AO, G=Roughness, B=Metallic`, `normal.png`, and `emissive.png` to `--maps-dir`).
+4. **Packed glTF maps**: Embeds lossless PNG textures (default) or GPU-ready KTX2 (`KHR_texture_basisu`) textures directly in `.glb` (and optionally writes `albedo.png`, `orm.png` with `R=AO, G=Roughness, B=Metallic`, `normal.png`, and `emissive.png` to `--maps-dir`).
+
+## KTX2 Export & Smart Per-Channel Compression (`KHR_texture_basisu`)
+
+Export baked `.glb` assets with GPU-transcodable KTX2 textures (full mip chains with sRGB-aware color filtering and unit-length normal renormalization) via `--textures` / `--ktx-quality` on the CLI (`eval`, `build`, `export`, `bake`) or `textures` / `ktx_quality` on MCP `eval` and `export`:
+
+```bash
+kiln bake crate.kiln --out crate.glb --res 512 --textures ktx2 --ktx-quality 90
+```
+
+| Mode (`--textures` / MCP `textures`) | Albedo & Emissive (sRGB) | Normal & ORM (Linear) | Best For |
+|---|---|---|---|
+| `png` *(default)* | Lossless PNG | Lossless PNG | Core glTF 2.0 universal compatibility |
+| `ktx2` *(smart hybrid)* | **ETC1S + BasisLZ** (5×–10× smaller) | **UASTC 4×4 + Zstd** (artifact-free) | Default game/web delivery — sharp normals and independent ORM channels with compact color maps |
+| `uastc` | **UASTC 4×4 + Zstd** | **UASTC 4×4 + Zstd** | Hero close-up props, fast encoding, highest fidelity |
+| `etc1s` | **ETC1S + BasisLZ** | **ETC1S + BasisLZ** | Smallest download size for distant/background props |
+
+- **Why hybrid `ktx2` matters**: Linear normal maps suffer visible block faceting under ETC1S, and packed ORM maps store uncorrelated channels (`R=AO`, `G=Roughness`, `B=Metallic`) that bleed across ETC1S's shared RGB codebook. Using UASTC 4×4 + Zstd for linear data maps and ETC1S + BasisLZ for sRGB albedo/emissive preserves specular highlight quality while cutting `.glb` size dramatically.
+- **Per-material `ktx=` override**: Under `--textures ktx2`, individual materials can opt into a specific codec via `pbr(..., ktx="auto"|"uastc"|"etc1s")` or `preset(..., ktx="auto"|"uastc"|"etc1s")`:
+  - `ktx="auto"` *(default)*: smart per-channel hybrid (ETC1S color/emissive, UASTC normal/ORM).
+  - `ktx="uastc"`: promotes all maps (including albedo and emissive) to UASTC 4×4 + Zstd for hero materials with sharp decals or text.
+  - `ktx="etc1s"`: forces ETC1S + BasisLZ on all maps for low-priority background materials.
+- **Global overrides**: `--textures uastc` and `--textures etc1s` override per-material `ktx=` hints across the entire export. `--ktx-quality <1..100>` (default `90`) tunes ETC1S codebook quality.
+- **Mipmaps & alpha**: Every embedded KTX2 carries a full mip chain (`srgb=true` for albedo/emissive, `srgb=false, renormalize=true` for tangent normals). Opaque materials omit the alpha channel/slice automatically; `KHR_texture_transform` works seamlessly alongside `KHR_texture_basisu`.
 
 ### Performance Tip: Use `--merge` for Multi-Part Props
 

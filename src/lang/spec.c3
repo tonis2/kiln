@@ -249,8 +249,8 @@ All Tex-Pipe shaders compile to zero-allocation 3D object-space bytecode baked a
   material hull = preset("painted_metal", color="#3a4c5e", wear=0.6, grime=0.3)
 
 ## Base Stages
-  pbr(color, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=, seed=)
-  preset(name, color=, rust=, wear=, grime=, scratches=, scale=, seed=) # see topic "presets"
+  pbr(color, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=, seed=, ktx="auto|uastc|etc1s")
+  preset(name, color=, rust=, wear=, grime=, scratches=, scale=, seed=, ktx=) # see topic "presets"
 
 ## Pipeline Stages (all accept optional mask=expr)
   layer / coat(color=, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=, mask=)
@@ -318,7 +318,7 @@ warp(field|dx,dy,dz,intensity=.05) dir_warp(field,dir=(0,-1,0),intensity=.08) sl
 blur(radius=2) sharpen(radius=2,amount=1) bevel_map(mask,radius=3) height_curv(h,radius=3,strength=1) height_ao(h,radius=4,strength=1)#HBAO
 dir_blur(x,angle=0,radius=6) edge_detect(x,width=2,threshold=.15,strength=1) dilate/erode(x,radius=3) buffer(x)#tile-warp cache
 ## Tile & Blend
-pbr/preset(...,tileable=true,uv_scale=,uv_offset=,uv_rot=)|tile(scale=,offset=,rot=,seamless=true)|uv_transform(...)
+pbr/preset(...,tileable=true,uv_scale=,uv_offset=,uv_rot=,ktx=)|tile(scale=,offset=,rot=,seamless=true)|uv_transform(...)
 image_gray(path,scale=1,channel="luma|r|g|b|a",mode="triplanar|uv") image_color(path,scale=1,mode=)
 Vars: contact_ao,bent_nx/ny/nz,thickness; ao_in_albedo(1-metal)
 layer/mat_blend(...,blend="normal|height",height_contrast=.75,height_offset=0,opacity=1,color_blend=,rough_blend=,height_blend="replace|add|max|min")`;
@@ -357,7 +357,9 @@ Parts are automatically unwrapped when baked if they lack UVs; use UV ops for ex
   ao_in_albedo Dielectric-only (1-metal) crevice AO in albedo (0..1; default 0.30; 0 disables)
   channel     Preview channel: shaded (default), albedo, normal, roughness, metallic, ao, uv
   maps_dir    Optional directory to write albedo.png, orm.png (R=AO G=Rough B=Metal), normal.png, emissive.png
-  preset      Optional global smart preset override applied to every baked material`;
+  preset      Optional global smart preset override applied to every baked material
+  textures    GLB textures: png (default), ktx2 (ETC1S color+emissive, UASTC normal+ORM), uastc, etc1s
+  ktx_quality KTX2 quality (1..100, default 90)`;
 
 const String SPEC_EXPRESSIONS =
 `# .kiln Expressions & Grammar
@@ -397,7 +399,7 @@ const String SPEC_MCP =
    bake_res (e.g. 256..1024), ao_samples, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv),
    and optional maps_dir to bake and inspect procedural PBR textures.
 5. Checkpoint & export: snapshot before risky edits and export final assets to .glb with
-   bake_res, optional maps_dir, and optional collider override (none|box|sphere|capsule|convex|quickhull|mesh);
+   bake_res, textures (png|ktx2|uastc|etc1s), optional maps_dir, and collider override (none|box|sphere|capsule|convex|quickhull|mesh);
    per-part collider(...) shapes emit automatically as KHR_physics_rigid_bodies / KHR_implicit_shapes.`;
 
 const String SPEC_UNKNOWN =

@@ -1,0 +1,201 @@
+# Build a downloadable release bundle of kiln for macOS (arm64), Linux (x64),
+# and Windows (x64).
+#
+#   push a tag v*        build, test, and publish a GitHub release
+#   run it by hand       build, test, and keep the zips as workflow artifacts
+#                        (check `publish` to also attach them to a release)
+#
+# Each zip is self-contained: the release binary (`kiln` / `kiln.exe`, statically
+# linked against ktx.c3l's bundled libzstd with no system runtime dependencies),
+# `std/*.kiln`, `examples/*.kiln`, `docs/*.md`, and `README.md`.
+#
+# Because kiln is 100% pure-CPU headless, every platform runner runs the full
+# C3 test suite AND verifies the assembled bundle by running `--version`,
+# `--help`, `inspect --lint`, and a real KTX2 `.glb` bake from inside the bundle.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a GitHub release (tag builds do this anyway)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  C3C_VERSION: v0.8.6
+
+jobs:
+  build:
+    name: ${{ matrix.bundle }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - bundle: kiln-macos-arm64
+            runner: macos-15
+            c3c_asset: c3-macos.zip
+            target: macos-aarch64
+            exe: kiln
+
+          - bundle: kiln-linux-x64
+            runner: ubuntu-24.04
+            c3c_asset: c3-linux-static.tar.gz
+            target: linux-x64
+            exe: kiln
+
+          # project.json sets `"wincrt": "dynamic"`, matching ktx.c3l's
+          # bundled lib/windows-x64/zstd.lib (-MD).
+          - bundle: kiln-windows-x64
+            runner: windows-2022
+            c3c_asset: c3-windows.zip
+            target: windows-x64
+            exe: kiln.exe
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # ---------------------------------------------------------------- c3c --
+      - name: Install c3c
+        run: |
+          set -euo pipefail
+          url="https://github.com/c3lang/c3c/releases/download/${C3C_VERSION}/${{ matrix.c3c_asset }}"
+          echo "fetching $url"
+          curl -fsSL -o c3c-dist "$url"
+          mkdir -p "$HOME/c3c"
+          case "${{ matrix.c3c_asset }}" in
+            *.zip)     unzip -q c3c-dist -d "$HOME/c3c" ;;
+            *.tar.gz)  tar -xzf c3c-dist -C "$HOME/c3c" ;;
+          esac
+          rm -f c3c-dist
+          c3c_bin="$(find "$HOME/c3c" -type f \( -name c3c -o -name c3c.exe \) | head -1)"
+          test -n "$c3c_bin" || { echo "::error::no c3c in the archive"; find "$HOME/c3c" -maxdepth 2; exit 1; }
+          chmod +x "$c3c_bin" || true
+          c3c_dir="$(dirname "$c3c_bin")"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            c3c_dir="$(cygpath -w "$c3c_dir")"
+          fi
+          echo "$c3c_dir" >> "$GITHUB_PATH"
+
+      - name: c3c version
+        run: c3c --version
+
+      # ---------------------------------------------------------------- test --
+      - name: Run tests
+        run: c3c test --test-noleak
+
+      # --------------------------------------------------------------- build --
+      - name: Build release binary
+        run: c3c build --safe=no -O3 -g0
+
+      # ------------------------------------------------------------ assemble --
+      - name: Assemble bundle
+        id: assemble
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          case "$version" in
+            v*) version="${version#v}" ;;
+            *)  version="0.0.0-dev+$(git rev-parse --short HEAD)" ;;
+          esac
+          name="${{ matrix.bundle }}-${version}"
+          out="dist/${name}"
+          mkdir -p "$out"
+
+          cp "build/${{ matrix.exe }}" "$out/"
+          chmod +x "$out/${{ matrix.exe }}" || true
+
+          [ -f LICENSE ] && cp LICENSE "$out/"
+          cp README.md "$out/"
+
+          std_count=$({ ls std/*.kiln 2>/dev/null || true; } | wc -l | tr -d ' ')
+          [ "$std_count" -gt 0 ] || { echo "::error::std/ holds no .kiln files"; exit 1; }
+          mkdir -p "$out/std"
+          cp std/*.kiln "$out/std/"
+          echo "std: $std_count libraries"
+
+          ex_count=$({ ls examples/*.kiln 2>/dev/null || true; } | wc -l | tr -d ' ')
+          [ "$ex_count" -gt 0 ] || { echo "::error::examples/ holds no .kiln files"; exit 1; }
+          mkdir -p "$out/examples"
+          cp examples/*.kiln "$out/examples/"
+          echo "examples: $ex_count scripts"
+
+          doc_count=$({ ls docs/*.md 2>/dev/null || true; } | wc -l | tr -d ' ')
+          [ "$doc_count" -gt 0 ] || { echo "::error::docs/ holds no .md files"; exit 1; }
+          mkdir -p "$out/docs"
+          cp docs/*.md "$out/docs/"
+          echo "docs: $doc_count pages"
+
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "out=$out"   >> "$GITHUB_OUTPUT"
+          echo "--- bundle contents ---"
+          ls -la "$out"
+          du -sh "$out"
+
+      # -------------------------------------------------------------- verify --
+      - name: Smoke-test assembled bundle
+        run: |
+          set -euo pipefail
+          cd "${{ steps.assemble.outputs.out }}"
+
+          ./${{ matrix.exe }} --version
+          ./${{ matrix.exe }} --help > help.log 2>&1 || true
+          cat help.log
+          grep -q -- '--mcp' help.log || {
+            echo "::error::${{ matrix.exe }} did not start cleanly"
+            exit 1; }
+          rm -f help.log
+
+          ./${{ matrix.exe }} inspect examples/crate.kiln --lint
+          ./${{ matrix.exe }} bake examples/crate.kiln --out smoke_ktx2.glb --res 64 --textures ktx2
+          test -s smoke_ktx2.glb || { echo "::error::smoke_ktx2.glb was not written"; exit 1; }
+          rm -f smoke_ktx2.glb
+
+      # ----------------------------------------------------------------- zip --
+      - name: Zip bundle
+        run: |
+          set -euo pipefail
+          cd dist
+          if command -v zip >/dev/null 2>&1; then
+            zip -qry "${{ steps.assemble.outputs.name }}.zip" "${{ steps.assemble.outputs.name }}"
+          else
+            # Windows runners: System32 bsdtar writes a real zip archive with -a.
+            /c/Windows/System32/tar.exe -a -c -f "${{ steps.assemble.outputs.name }}.zip" "${{ steps.assemble.outputs.name }}"
+          fi
+          for z in *.zip; do
+            [ "$(head -c2 "$z")" = "PK" ] || { echo "::error::$z is not a zip archive"; exit 1; }
+          done
+          ls -la *.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.assemble.outputs.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # --------------------------------------------------------------- release --
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
+          fail_on_unmatched_files: true

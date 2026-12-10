@@ -120,6 +120,7 @@ struct TexCompiler @local
 	bool has_uv_scale_set;
 	bool has_uv_offset_set;
 	bool has_uv_rot_set;
+	bool has_ktx_hint_set;
 }
 
 // --- Error & stack helpers ---
@@ -452,6 +453,31 @@ fn int? TexCompiler.parse_image_mode(&self, lang::Expr* e, String raw)
 		case "uv":        return 1;
 		default:
 			self.fail_fmt(e, "Unknown image mode '%s' (expected triplanar or uv)", raw);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn KtxHint? TexCompiler.parse_ktx_hint(&self, lang::Expr* e, String raw)
+{
+	char[16] buf;
+	if (raw.len == 0 || raw.len > buf.len)
+	{
+		self.fail_fmt(e, "Unknown ktx compression hint '%s' (expected \"auto\", \"uastc\", or \"etc1s\")", raw);
+		return TEX_COMPILE_ERROR~;
+	}
+	for (sz i = 0; i < raw.len; i++)
+	{
+		char c = raw[i];
+		if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+		buf[i] = c;
+	}
+	switch ((String)buf[:raw.len])
+	{
+		case "auto":  return AUTO;
+		case "uastc": return UASTC;
+		case "etc1s": return ETC1S;
+		default:
+			self.fail_fmt(e, "Unknown ktx compression hint '%s' (expected \"auto\", \"uastc\", or \"etc1s\")", raw);
 			return TEX_COMPILE_ERROR~;
 	}
 }
@@ -5915,6 +5941,11 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 		self.prog.uv_rot = ext.uv_rot;
 		if (dst_mreg == 0u) self.has_uv_rot_set = true;
 	}
+	if (!self.has_ktx_hint_set && ext.ktx_hint != AUTO)
+	{
+		self.prog.ktx_hint = ext.ktx_hint;
+		if (dst_mreg == 0u) self.has_ktx_hint_set = true;
+	}
 }
 
 fn void TexCompiler.emit_flat_material_into(&self, mesh::MaterialDef mat, uint dst_mreg)
@@ -6115,6 +6146,10 @@ fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] arg
 			case "uv_rot":
 				self.prog.uv_rot = self.compile_const_deg_arg(arg.value, "pbr(uv_rot=...)")!;
 				self.has_uv_rot_set = true;
+			case "ktx":
+				String ktx_str = self.resolve_string_arg(arg.value, "pbr(ktx=...)")!;
+				self.prog.ktx_hint = self.parse_ktx_hint(self.ast.expr(arg.value), ktx_str)!;
+				self.has_ktx_hint_set = true;
 			default:
 				self.fail_fmt(e, "Unknown pbr() argument '%s'", k);
 				return TEX_COMPILE_ERROR~;
@@ -6216,6 +6251,10 @@ fn void? TexCompiler.compile_preset_stage(&self, lang::Expr* e, lang::CallArg[] 
 			case "uv_rot":
 				self.prog.uv_rot = self.compile_const_deg_arg(arg.value, "preset(uv_rot=...)")!;
 				self.has_uv_rot_set = true;
+			case "ktx":
+				String ktx_str = self.resolve_string_arg(arg.value, "preset(ktx=...)")!;
+				self.prog.ktx_hint = self.parse_ktx_hint(self.ast.expr(arg.value), ktx_str)!;
+				self.has_ktx_hint_set = true;
 			default:
 				self.fail_fmt(e, "Unknown preset() argument '%s'", k);
 				return TEX_COMPILE_ERROR~;

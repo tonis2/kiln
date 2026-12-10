@@ -3,9 +3,10 @@
 
  `kiln` uses native right-handed Y-up coordinates in meters, matching glTF 2.0 directly.
  Unbaked materials are converted from display sRGB to linear light and emitted only when
- referenced by exported primitives. When a `BakedScene` is attached, per-part PBR PNG maps
+ referenced by exported primitives. When a `BakedScene` is attached, per-part PBR maps
  (albedo, shared ORM occlusion/metallic-roughness, OpenGL tangent-space normal, and optional
- emissive) plus `TEXCOORD_0` and MikkTSpace `TANGENT` attributes are embedded directly.
+ emissive) plus `TEXCOORD_0` and MikkTSpace `TANGENT` attributes are embedded as core glTF PNG
+ or `KHR_texture_basisu` KTX2 textures.
 *>
 module kiln::glb;
 
@@ -17,6 +18,8 @@ import std::math::vector;
 import gltf;
 import image;
 import image::png;
+import ktx::basis;
+import ktx::mipgen;
 import kiln::kmath;
 import kiln::mesh;
 import kiln::tex;
@@ -24,13 +27,85 @@ import kiln::tex;
 <* Export failure excuses. *>
 excuse EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_WRITE_FAILED;
 
-<* Options controlling which parts are exported, whether they are merged, optional baked PBR maps, and colliders. *>
+<* Returned by `parse_texture_format` for an unrecognized format name. *>
+excuse INVALID_TEXTURE_FORMAT;
+
+<* Embedded glTF texture encoding format. *>
+enum TextureFormat : char
+{
+	PNG,        // Lossless adaptive-filtered PNG (core glTF 2.0, default)
+	KTX2,       // Smart KHR_texture_basisu hybrid: ETC1S for albedo/emissive, UASTC+Zstd for normal/ORM (respects material ktx= hint)
+	KTX2_UASTC, // UASTC 4x4 + Zstd for every map (highest fidelity, fast encode)
+	KTX2_ETC1S, // ETC1S + BasisLZ for every map (smallest download size)
+}
+
+<*
+ Parse a texture encoding format name (ASCII case-insensitive): `png`,
+ `ktx2` / `ktx` / `basisu` / `basis`, `uastc` / `ktx2-uastc` / `ktx2_uastc`,
+ or `etc1s` / `ktx2-etc1s` / `ktx2_etc1s`.
+
+ @param name : "Format name string"
+
+ @return "Parsed `TextureFormat`"
+ @return? INVALID_TEXTURE_FORMAT
+*>
+fn TextureFormat? parse_texture_format(String name) => @pool()
+{
+	if (name.len == 0) return INVALID_TEXTURE_FORMAT~;
+	char[] lower = alloc::new_array(tmem, char, name.len);
+	foreach (i, ch : name)
+	{
+		lower[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
+	}
+	switch ((String)lower)
+	{
+		case "png":
+			return PNG;
+		case "ktx2":
+		case "ktx":
+		case "basisu":
+		case "basis":
+			return KTX2;
+		case "uastc":
+		case "ktx2-uastc":
+		case "ktx2_uastc":
+			return KTX2_UASTC;
+		case "etc1s":
+		case "ktx2-etc1s":
+		case "ktx2_etc1s":
+			return KTX2_ETC1S;
+		default:
+			return INVALID_TEXTURE_FORMAT~;
+	}
+}
+
+<*
+ Return the canonical lowercase name of a `TextureFormat`.
+
+ @param self : "Texture format"
+
+ @return "Canonical lowercase label"
+*>
+fn String TextureFormat.label(self)
+{
+	switch (self)
+	{
+		case PNG:        return "png";
+		case KTX2:       return "ktx2";
+		case KTX2_UASTC: return "uastc";
+		case KTX2_ETC1S: return "etc1s";
+	}
+}
+
+<* Options controlling which parts are exported, whether they are merged, optional baked PBR maps, texture encoding, and colliders. *>
 struct GlbExportOptions
 {
-	String part_name;            // empty = export all visible parts; non-empty = export that part only
-	bool merge_all;              // when true and part_name is empty, merge visible parts into one mesh/node
-	tex::BakedScene* baked;      // optional pre-baked PBR geometry + textures; null exports flat materials
-	ColliderMode collider_mode;  // optional KHR_physics_rigid_bodies / KHR_implicit_shapes collider mode
+	String part_name;             // empty = export all visible parts; non-empty = export that part only
+	bool merge_all;               // when true and part_name is empty, merge visible parts into one mesh/node
+	tex::BakedScene* baked;       // optional pre-baked PBR geometry + textures; null exports flat materials
+	ColliderMode collider_mode;   // optional KHR_physics_rigid_bodies / KHR_implicit_shapes collider mode
+	TextureFormat texture_format; // embedded glTF texture format (PNG default, or KTX2 / KTX2_UASTC / KTX2_ETC1S)
+	int ktx_quality;              // KTX2 encoding quality (0 = default 90; clamped 1..100 when > 0)
 }
 
 <* Summary counts of geometry, colliders, and bytes written to a `.glb` file. *>
@@ -108,6 +183,46 @@ fn uint resolve_material(
 	return gltf_mat;
 }
 
+enum MapRole : char @private
+{
+	ALBEDO,
+	ORM,
+	NORMAL,
+	EMISSIVE,
+}
+
+struct TexEncodeOpts @private
+{
+	TextureFormat format;
+	int ktx_quality;
+}
+
+fn uint resolve_ktx_codec(TextureFormat fmt, tex::KtxHint hint, MapRole role) @private
+{
+	switch (fmt)
+	{
+		case PNG:        return basis::ETC1S;
+		case KTX2_UASTC: return basis::UASTC_4X4;
+		case KTX2_ETC1S: return basis::ETC1S;
+		case KTX2:
+			switch (hint)
+			{
+				case UASTC: return basis::UASTC_4X4;
+				case ETC1S: return basis::ETC1S;
+				case AUTO:
+					switch (role)
+					{
+						case NORMAL:
+						case ORM:
+							return basis::UASTC_4X4;
+						case ALBEDO:
+						case EMISSIVE:
+							return basis::ETC1S;
+					}
+			}
+	}
+}
+
 fn uint? add_png_texture(
 	GltfBuilder* builder,
 	String name,
@@ -119,6 +234,97 @@ fn uint? add_png_texture(
 	if (catch png_bytes) return EXPORT_WRITE_FAILED~;
 	uint img_idx = builder.add_image(name, png_bytes, gltf::ImageType.IMAGE_PNG);
 	return builder.add_texture(img_idx, sampler_idx);
+}
+
+fn uint? add_encoded_texture(
+	GltfBuilder* builder,
+	String name,
+	image::Image* img,
+	tex::KtxHint hint,
+	MapRole role,
+	int sampler_idx,
+	TexEncodeOpts enc,
+	bool force_opaque = false
+) @private => @pool()
+{
+	if (enc.format == PNG)
+	{
+		return add_png_texture(builder, name, img, sampler_idx);
+	}
+
+	sz pixel_count = (sz)img.width * (sz)img.height;
+	char[] rgba;
+	if (img.format == RGBA)
+	{
+		if (force_opaque)
+		{
+			bool all_opaque = true;
+			for (sz i = 3; i < pixel_count * 4; i += 4)
+			{
+				if (img.pixels[i] != 255)
+				{
+					all_opaque = false;
+					break;
+				}
+			}
+			if (all_opaque)
+			{
+				rgba = img.pixels[:pixel_count * 4];
+			}
+			else
+			{
+				rgba = alloc::new_array(tmem, char, pixel_count * 4);
+				rgba[..] = img.pixels[:pixel_count * 4];
+				for (sz i = 3; i < pixel_count * 4; i += 4) rgba[i] = 255;
+			}
+		}
+		else
+		{
+			rgba = img.pixels[:pixel_count * 4];
+		}
+	}
+	else
+	{
+		rgba = alloc::new_array(tmem, char, pixel_count * 4);
+		for (sz i = 0; i < pixel_count; i++)
+		{
+			rgba[i * 4 + 0] = img.pixels[i * 3 + 0];
+			rgba[i * 4 + 1] = img.pixels[i * 3 + 1];
+			rgba[i * 4 + 2] = img.pixels[i * 3 + 2];
+			rgba[i * 4 + 3] = 255;
+		}
+	}
+
+	bool is_srgb = (role == ALBEDO || role == EMISSIVE);
+	bool is_normal = (role == NORMAL);
+	mipgen::Options[1] mips = { { .srgb = is_srgb, .renormalize = is_normal } };
+	uint basis_fmt = resolve_ktx_codec(enc.format, hint, role);
+	CInt quality = (CInt)(enc.ktx_quality > 0 ? math::clamp(enc.ktx_quality, 1, 100) : 90);
+	CInt effort = basis_fmt == basis::UASTC_4X4 ? (CInt)5 : (CInt)2;
+	char[][1] one = { rgba };
+
+	// `basis::encode` / `container::write` run inside `@pool()`, so return bytes on `mem` to avoid popping them.
+	char[]? ktx2_bytes = basis::encode(
+		mem,
+		basis_fmt,
+		one[..],
+		img.width,
+		img.height,
+		basis::TexType.D2,
+		{
+			.quality = quality,
+			.effort = effort,
+			.srgb = is_srgb,
+			.mipmaps = true,
+			.image_mips = mips[..],
+		}
+	);
+	if (catch ktx2_bytes) return EXPORT_WRITE_FAILED~;
+	defer alloc::free(mem, ktx2_bytes);
+
+	uint img_idx = builder.add_image(name, ktx2_bytes, gltf::ImageType.IMAGE_KTX2);
+	builder.require_extension(gltf::TEXTURE_BASISU_EXTENSION);
+	return builder.add_texture(img_idx, sampler_idx, extension: gltf::TEXTURE_BASISU_EXTENSION);
 }
 
 fn uint? add_albedo_png_texture(
@@ -158,6 +364,37 @@ fn uint? add_albedo_png_texture(
 	return add_png_texture(builder, name, &img, sampler_idx);
 }
 
+fn uint? add_albedo_texture(
+	GltfBuilder* builder,
+	String name,
+	tex::BakedPbrTextures* btex,
+	int sampler_idx,
+	TexEncodeOpts enc
+) @private
+{
+	if (enc.format == PNG)
+	{
+		return add_albedo_png_texture(builder, name, btex, sampler_idx);
+	}
+	image::Image img = {
+		.width = btex.width,
+		.height = btex.height,
+		.bit_depth = 8,
+		.format = RGBA,
+		.pixels = btex.albedo_rgba,
+	};
+	return add_encoded_texture(
+		builder,
+		name,
+		&img,
+		btex.ktx_hint,
+		ALBEDO,
+		sampler_idx,
+		enc,
+		force_opaque: !btex.has_alpha
+	);
+}
+
 fn WriteTextureRef texture_ref_transformed(uint tex_idx, tex::BakedPbrTextures* btex) @private @inline
 {
 	Vec2 scale = (btex.uv_scale.x != 0.0f || btex.uv_scale.y != 0.0f)
@@ -179,6 +416,7 @@ fn uint? emit_baked_material(
 	MatId mat_id,
 	tex::BakedPbrTextures* btex,
 	int* sampler_idx,
+	TexEncodeOpts enc,
 	GlbExportStats* stats
 ) @private => @pool()
 {
@@ -192,11 +430,12 @@ fn uint? emit_baked_material(
 	String mat_label = multi_part ? string::tformat("%s_%s", part_name, mat_def.name) : mat_def.name;
 	sz pixel_count = (sz)btex.width * (sz)btex.height;
 
-	uint albedo_tex = add_albedo_png_texture(
+	uint albedo_tex = add_albedo_texture(
 		builder,
 		string::tformat("%s_albedo", mat_label),
 		btex,
-		samp)!;
+		samp,
+		enc)!;
 
 	image::Image orm_img = {
 		.width = btex.width,
@@ -205,7 +444,14 @@ fn uint? emit_baked_material(
 		.format = RGB,
 		.pixels = btex.orm_rgb,
 	};
-	uint orm_tex = add_png_texture(builder, string::tformat("%s_orm", mat_label), &orm_img, samp)!;
+	uint orm_tex = add_encoded_texture(
+		builder,
+		string::tformat("%s_orm", mat_label),
+		&orm_img,
+		btex.ktx_hint,
+		ORM,
+		samp,
+		enc)!;
 
 	image::Image normal_img = {
 		.width = btex.width,
@@ -214,7 +460,14 @@ fn uint? emit_baked_material(
 		.format = RGB,
 		.pixels = btex.normal_rgb,
 	};
-	uint normal_tex = add_png_texture(builder, string::tformat("%s_normal", mat_label), &normal_img, samp)!;
+	uint normal_tex = add_encoded_texture(
+		builder,
+		string::tformat("%s_normal", mat_label),
+		&normal_img,
+		btex.ktx_hint,
+		NORMAL,
+		samp,
+		enc)!;
 
 	bool has_emissive = btex.has_emissive && btex.emissive_rgb.len >= pixel_count * 3;
 	WriteTextureRef emissive_ref = gltf::NO_TEXTURE_REF;
@@ -228,11 +481,14 @@ fn uint? emit_baked_material(
 			.format = RGB,
 			.pixels = btex.emissive_rgb,
 		};
-		uint emissive_tex = add_png_texture(
+		uint emissive_tex = add_encoded_texture(
 			builder,
 			string::tformat("%s_emissive", mat_label),
 			&emissive_img,
-			samp)!;
+			btex.ktx_hint,
+			EMISSIVE,
+			samp,
+			enc)!;
 		emissive_ref = texture_ref_transformed(emissive_tex, btex);
 		emissive_factor = { 1.0f, 1.0f, 1.0f };
 	}
@@ -344,6 +600,7 @@ fn sz? emit_tri_primitives(
 	tex::BakedPart* baked_part,
 	bool multi_part,
 	int* sampler_idx,
+	TexEncodeOpts enc,
 	GlbExportStats* stats
 ) @private => @pool()
 {
@@ -414,6 +671,7 @@ fn sz? emit_tri_primitives(
 				mid,
 				btex,
 				sampler_idx,
+				enc,
 				stats)!;
 		}
 		else
@@ -457,7 +715,8 @@ fn bool? emit_tri_mesh(
 	int* sampler_idx,
 	ColliderMode collider_mode,
 	GlbExportStats* stats,
-	uint* out_node = null
+	uint* out_node = null,
+	TexEncodeOpts enc = {}
 ) @private
 {
 	sz vert_count = tri.positions.len();
@@ -475,6 +734,7 @@ fn bool? emit_tri_mesh(
 		baked_part,
 		multi_part,
 		sampler_idx,
+		enc,
 		stats)!;
 	if (emitted == 0) return false;
 
@@ -644,6 +904,7 @@ fn void? emit_baked_scene(
 {
 	int sampler_idx = -1;
 	bool multi_part = baked.parts.len() > 1;
+	TexEncodeOpts enc = { .format = opts.texture_format, .ktx_quality = opts.ktx_quality };
 
 	if (opts.part_name.len > 0)
 	{
@@ -652,7 +913,7 @@ fn void? emit_baked_scene(
 		Vec3 pivot = kmath::vec3d_to_f(part.pivot);
 		ColliderMode eff = resolve_collider_mode(opts.collider_mode, part.collider);
 		if (!emit_tri_mesh(
-			builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, false, &sampler_idx, eff, stats
+			builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, false, &sampler_idx, eff, stats, enc: enc
 		)!)
 		{
 			return EXPORT_EMPTY_SCENE~;
@@ -687,6 +948,7 @@ fn void? emit_baked_scene(
 				part,
 				multi_part,
 				&sampler_idx,
+				enc,
 				stats)!;
 		}
 		if (stats.primitives == 0) return EXPORT_EMPTY_SCENE~;
@@ -727,7 +989,7 @@ fn void? emit_baked_scene(
 			Vec3 pivot = kmath::vec3d_to_f(part.pivot);
 			uint merged_node = 0;
 			bool emitted = emit_tri_mesh(
-				builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, false, &sampler_idx, opts.collider_mode, stats, &merged_node
+				builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, false, &sampler_idx, opts.collider_mode, stats, &merged_node, enc
 			)!;
 			if (emitted && opts.collider_mode == NONE)
 			{
@@ -747,7 +1009,7 @@ fn void? emit_baked_scene(
 		Vec3 pivot = kmath::vec3d_to_f(part.pivot);
 		ColliderMode eff = resolve_collider_mode(opts.collider_mode, part.collider);
 		(void)emit_tri_mesh(
-			builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, multi_part, &sampler_idx, eff, stats
+			builder, scene, mat_remap, part.part_name, &part.tri, pivot, part, multi_part, &sampler_idx, eff, stats, enc: enc
 		)!;
 	}
 	if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
@@ -771,12 +1033,12 @@ fn void? write_glb_file(String path, char[] data) @private
  Export visible scene geometry (or one named part) to a binary glTF 2.0 `.glb` file.
 
  When `opts.baked` is non-null, exports baked triangulated meshes with `TEXCOORD_0` and
- MikkTSpace `TANGENT` attributes plus embedded PNG PBR textures (albedo, packed ORM,
- OpenGL tangent-space normal, and optional emissive).
+ MikkTSpace `TANGENT` attributes plus embedded PNG or KTX2 (`KHR_texture_basisu`) PBR textures
+ (albedo, packed ORM, OpenGL tangent-space normal, and optional emissive).
 
  @param [&in] scene : "Scene to export"
  @param path : "Destination `.glb` file path"
- @param opts : "Part filter, merge flag, optional baked PBR scene, and optional collider mode"
+ @param opts : "Part filter, merge flag, optional baked PBR scene, texture format, and collider mode"
  @require path.len > 0 : "Export path cannot be empty"
  @require scene.materials.len() > 0 : "Scene must be initialized"
 

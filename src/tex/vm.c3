@@ -488,6 +488,8 @@ struct TexProgram
 	Vec2f uv_offset;
 	<* glTF `KHR_texture_transform` UV rotation in radians (`0` = identity). *>
 	float uv_rot;
+	<* Optional per-material KTX2 compression hint (`AUTO`, `UASTC`, or `ETC1S`). *>
+	KtxHint ktx_hint;
 }
 
 <*
@@ -568,6 +570,7 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.uv_scale = (self.uv_scale.x != 0.0f || self.uv_scale.y != 0.0f) ? self.uv_scale : (Vec2f){ 1.0f, 1.0f };
 	copy.uv_offset = self.uv_offset;
 	copy.uv_rot = self.uv_rot;
+	copy.ktx_hint = self.ktx_hint;
 
 	if (self.code.len() > 0) copy.code.push_all(self.code.array_view());
 	if (self.layers.len() > 0) copy.layers.push_all(self.layers.array_view());
