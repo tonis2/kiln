@@ -95,8 +95,8 @@ Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (o
 
 Running `kiln inspect <file.kiln> --lint` or MCP `inspect(lint=true)` builds a world-space `collision::TriBVH` per visible part and checks:
 
-- **Top-level `summary`**: `{ "parts", "tris", "verts", "draw_calls", "materials" }`.
-- **Per-part metrics**: vertex/face/tri/edge counts, `watertight`, `consistent_winding`, `ok`, `genus`, `volume`, `surface_area`, `min`/`max`/`size`/`center`/`pivot`, `has_uvs`, `uv_coverage`, `texel_density`, `collider`, `material_count`, `grounded`, and `supported`.
+- **Top-level `summary`**: `{ "parts", "tris", "verts", "render_verts", "draw_calls", "materials" }`.
+- **Per-part metrics**: vertex/face/tri/edge counts, `watertight`, `consistent_winding`, `ok`, `genus`, `volume`, `surface_area`, `min`/`max`/`size`/`center`/`pivot`, `has_uvs`, `uv_coverage`, `texel_density`, `collider`, `material_count`, `grounded`, `supported`, `render_verts` (vertices the `.glb` exporter emits after welding identical corners; bake-time auto-unwrap seams add a few more), and `acmr` (post-transform cache misses per triangle after Forsyth ordering: `3.0` = no reuse, smooth meshes reach `~0.6–0.8`, hard-surface `~1.0–1.3`).
 - **Pairwise `contacts`** (exact triangle-triangle distance, transverse crossing, and 3-ray parity containment):
   - `contact`: surface distance `<= 2 mm` without piercing beyond `1 mm`
   - `intersecting`: penetration depth `> 1 mm` (reports `penetration` in meters)

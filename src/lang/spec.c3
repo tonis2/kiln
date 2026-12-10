@@ -393,7 +393,7 @@ const String SPEC_MCP =
 2. Build iteratively: evaluate .kiln scripts or incremental statements (with import "std/..."),
    knowing failed runs roll back scene, variables, macros, and Tex-Pipe shaders atomically.
 3. Verify geometry: inspect returns per-part bounds, UV coverage, texel density, material count,
-   grounded/supported flags, and a top-level budget summary (parts, tris, verts, draw_calls, materials).
+   grounded/supported flags, render_verts/acmr GPU cost, and a budget summary (parts, tris, verts, render_verts, draw_calls, materials).
    Pass lint=true for triangle-level contacts (contact|intersecting|near_gap) and structured lint issues.
 4. Visually check & bake: render fast unbaked previews while blocking out, then pass
    bake_res (e.g. 256..1024), ao_samples, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv),

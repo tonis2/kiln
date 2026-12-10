@@ -2026,9 +2026,78 @@ fn void? op_atlas_pack(PolyMesh*[] meshes, double angle_deg = 45.0, double margi
 		all_slots.array_view(), all_uvs.array_view(), margin)!;
 }
 
+enum UvSign : char @local
+{
+	NONE,
+	POS,
+	NEG,
+}
+
+// Welded vertices can be shared by triangles whose UVs wind in opposite directions (mirrored
+// UVs meeting at one point). One tangent can't carry both handednesses, so the minority side
+// gets its own copy of the vertex, as MikkTSpace does.
+fn void split_mirrored_uv_vertices(TriMesh* tri) @local => @pool()
+{
+	sz vert_count = tri.positions.len();
+	sz idx_len = tri.indices.len() - tri.indices.len() % 3;
+	if (vert_count == 0 || idx_len == 0) return;
+	bool has_normals = tri.normals.len() == vert_count;
+
+	double[] pos_w = alloc::new_array(tmem, double, vert_count);
+	double[] neg_w = alloc::new_array(tmem, double, vert_count);
+	UvSign[] corner_sign = alloc::new_array(tmem, UvSign, idx_len);
+
+	for (sz ti = 0; ti < idx_len; ti += 3)
+	{
+		uint[3] vids = { tri.indices[ti], tri.indices[ti + 1], tri.indices[ti + 2] };
+		if ((sz)vids[0] >= vert_count || (sz)vids[1] >= vert_count || (sz)vids[2] >= vert_count) continue;
+		Vec3d p0 = kmath::vec3f_to_d(tri.positions[vids[0]]);
+		Vec3d dp1 = kmath::vec3f_to_d(tri.positions[vids[1]]) - p0;
+		Vec3d dp2 = kmath::vec3f_to_d(tri.positions[vids[2]]) - p0;
+		Vec2f uv0 = tri.uvs[vids[0]];
+		double du1 = (double)tri.uvs[vids[1]].x - (double)uv0.x;
+		double dv1 = (double)tri.uvs[vids[1]].y - (double)uv0.y;
+		double du2 = (double)tri.uvs[vids[2]].x - (double)uv0.x;
+		double dv2 = (double)tri.uvs[vids[2]].y - (double)uv0.y;
+		double det = du1 * dv2 - du2 * dv1;
+		if (!math::is_finite(det) || math::abs(det) <= 1e-18) continue;
+
+		Vec3d t_dir = (dp1 * dv2 - dp2 * dv1) * (1.0 / det);
+		Vec3d b_dir = (dp1 * du2 - dp2 * du1) * (1.0 / det);
+		Vec3d n_face = kmath::vec3d_safe_norm(dp1.cross(dp2));
+		for (sz k = 0; k < 3; k++)
+		{
+			Vec3d nv = has_normals ? kmath::vec3f_to_d(tri.normals[vids[k]]) : n_face;
+			bool neg = nv.cross(t_dir).dot(b_dir) < 0.0;
+			corner_sign[ti + k] = neg ? UvSign.NEG : UvSign.POS;
+			double[] side_w = neg ? neg_w : pos_w;
+			side_w[vids[k]] += 1.0;
+		}
+	}
+
+	uint[] dup = alloc::new_array(tmem, uint, vert_count);
+	foreach (&d : dup) *d = uint::max;
+	for (sz c = 0; c < idx_len; c++)
+	{
+		uint vi = tri.indices[c];
+		if (corner_sign[c] == NONE || pos_w[vi] == 0.0 || neg_w[vi] == 0.0) continue;
+		UvSign minority = neg_w[vi] <= pos_w[vi] ? UvSign.NEG : UvSign.POS;
+		if (corner_sign[c] != minority) continue;
+		if (dup[vi] == uint::max)
+		{
+			dup[vi] = (uint)tri.positions.len();
+			tri.positions.push(tri.positions[vi]);
+			if (has_normals) tri.normals.push(tri.normals[vi]);
+			tri.uvs.push(tri.uvs[vi]);
+		}
+		tri.indices[c] = dup[vi];
+	}
+}
+
 <*
  Compute MikkTSpace-style angle-weighted orthonormal vertex tangents (`xyz` + handedness `w`)
- for `tri`, populating `tri.tangents` with `tri.positions.len()` entries.
+ for `tri`, populating `tri.tangents` with `tri.positions.len()` entries. Vertices shared by
+ mirrored-UV triangles are split first, so `tri` may gain vertices.
 
  Matches glTF 2.0 / OpenGL tangent-space handedness: glTF UVs put `(0, 0)` at top-left
  (`+V` running down the image) while OpenGL normal maps encode `+Green` pointing up (`-V`),
@@ -2043,6 +2112,7 @@ fn void? op_atlas_pack(PolyMesh*[] meshes, double angle_deg = 45.0, double margi
 fn void compute_tangents(TriMesh* tri) => @pool()
 {
 	tri.tangents.clear();
+	if (tri.uvs.len() == tri.positions.len()) split_mirrored_uv_vertices(tri);
 	sz vert_count = tri.positions.len();
 	if (vert_count == 0) return;
 

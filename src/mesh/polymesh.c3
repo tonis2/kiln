@@ -561,7 +561,8 @@ fn void TriMesh.free(&self)
 
 <*
  Triangulate `self` into a render/export-ready `TriMesh` with either flat or
- crease-angle-weighted smooth vertex normals.
+ crease-angle-weighted smooth vertex normals. Corners with identical position, normal, UV,
+ and material share one vertex.
 
  @param [&in] self : "Source polygonal mesh"
  @param [&inout] allocator : "Allocator for the returned `TriMesh`"
@@ -608,12 +609,22 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 		}
 	}
 
+	// Corners share an output vertex when source vertex, normal, UV, and material all match, so
+	// smooth surfaces export one vertex per position while hard edges and UV seams still split.
+	// Each source vertex chains its output vertices; chains stay short (one per seam/crease side).
+	uint[] out_head = alloc::new_array(tmem, uint, self.verts.len());
+	foreach (&h : out_head) *h = uint::max;
+	List {uint} out_next;
+	out_next.tinit(self.face_verts.len());
+	List {MatId} out_mat;
+	out_mat.tinit(self.face_verts.len());
+	uint[] corner_out = alloc::new_array(tmem, uint, self.face_verts.len());
+
 	for (sz fi = 0; fi < face_count; fi++)
 	{
 		Face f = self.faces[fi];
 		if (f.count < 3) continue;
 		Vec3d fn_d = fnormals[fi];
-		uint base_out = (uint)out.positions.len();
 
 		for (sz k = 0; k < f.count; k++)
 		{
@@ -639,17 +650,36 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 				if (smoothed.dot(smoothed) > 0.5) n = smoothed;
 			}
 
-			out.positions.push(kmath::vec3d_to_f(self.verts[vi] - self.pivot));
-			out.normals.push(kmath::vec3d_to_f(n));
-			if (has_uvs) out.uvs.push(self.uvs[slot]);
+			Vec3f nf = kmath::vec3d_to_f(n);
+			Vec2f uv = has_uvs ? self.uvs[slot] : (Vec2f){};
+			uint found = uint::max;
+			for (uint cur = out_head[vi]; cur != uint::max; cur = out_next[cur])
+			{
+				if (out_mat[cur] != f.material || out.normals[cur] != nf) continue;
+				if (has_uvs && out.uvs[cur] != uv) continue;
+				found = cur;
+				break;
+			}
+			if (found == uint::max)
+			{
+				found = (uint)out.positions.len();
+				out.positions.push(kmath::vec3d_to_f(self.verts[vi] - self.pivot));
+				out.normals.push(nf);
+				if (has_uvs) out.uvs.push(uv);
+				out_mat.push(f.material);
+				out_next.push(out_head[vi]);
+				out_head[vi] = found;
+			}
+			corner_out[slot] = found;
 		}
 
 		// Fan-triangulate convex / star-shaped n-gon faces.
+		uint base_out = corner_out[f.start];
 		for (sz k = 1; k + 1 < f.count; k++)
 		{
 			out.indices.push(base_out);
-			out.indices.push(base_out + (uint)k);
-			out.indices.push(base_out + (uint)(k + 1));
+			out.indices.push(corner_out[f.start + k]);
+			out.indices.push(corner_out[f.start + k + 1]);
 			out.tri_materials.push(f.material);
 		}
 	}

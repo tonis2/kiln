@@ -2,6 +2,8 @@ module kiln_glb_test @test;
 
 import std::core::test;
 import std::io::file;
+import std::collections::list;
+import std::math;
 import std::math::vector;
 import gltf;
 import kiln::glb;
@@ -246,6 +248,41 @@ fn void test_export_multi_part_multi_material()
 	test::eq_approx(mat_lamp.emissiveFactor.x, 1.0f, delta: 1e-5);
 	test::eq_approx(mat_lamp.emissiveFactor.y, kmath::srgb_to_linear(0.5f), delta: 1e-5);
 	test::eq_approx(mat_lamp.emissiveFactor.z, kmath::srgb_to_linear(0.25f), delta: 1e-5);
+}
+
+fn void test_export_smooth_part_shares_vertices_in_cache_order()
+{
+	mesh::Scene scene;
+	scene.init(mem);
+	defer scene.free();
+	scene.set_part("ball", mesh::prim_sphere(1.0, 32, 24)!!);
+
+	String out_path = "/tmp/kiln_test_smooth.glb";
+	GlbExportStats stats = glb::export_glb(&scene, out_path)!!;
+	// One vertex per position on a smooth closed surface: 32 * 23 rings + 2 poles.
+	test::eq(stats.vertices, 32 * 23 + 2);
+	test::eq(stats.triangles, 32 * 22 * 2 + 2 * 32);
+
+	GltfStream stream = gltf::open(out_path)!!;
+	defer stream.close();
+	stream.load_all_buffers()!!;
+	gltf::Primitive prim = stream.gltf.meshes[0].primitives[0];
+	List {uint} idx;
+	idx.init(mem);
+	defer idx.free();
+	stream.@each_index_as_ushort(prim; ushort iv, sz _i)
+	{
+		idx.push((uint)iv);
+	};
+	test::eq(idx.len(), stats.triangles * 3);
+	test::lt(mesh::acmr(idx.array_view(), stats.vertices), 0.8f);
+	// First-use vertex numbering: index i never jumps past the highest index seen so far + 1.
+	uint high = 0;
+	foreach (i, v : idx)
+	{
+		test::le(v, i == 0 ? 0u : high + 1);
+		high = math::max(high, v);
+	}
 }
 
 fn void test_export_single_part()

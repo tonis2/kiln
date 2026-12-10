@@ -479,6 +479,55 @@ fn bool scene_has_visible_geometry(mesh::Scene* scene) @private
 // Inspection & lint formatting (shared by MCP `inspect` and CLI `kiln inspect`)
 // ============================================================================
 
+struct RenderStats @private
+{
+	sz verts;   // vertices the exporter emits across all material primitives
+	float acmr; // cache misses per triangle after `optimize_vertex_cache`
+}
+
+// Mirror the exporter: one cache-ordered, first-use-compacted primitive per material. UV seams
+// added later by bake-time auto-unwrap are not included.
+fn RenderStats render_stats(mesh::PolyMesh* m) @private => @pool()
+{
+	mesh::TriMesh tri = m.triangulate(tmem);
+	sz tri_count = tri.tri_materials.len();
+	if (tri_count == 0) return {};
+
+	List {MatId} mats;
+	mats.tinit(4);
+	foreach (mat : tri.tri_materials)
+	{
+		if (!mats.contains(mat)) mats.push(mat);
+	}
+
+	sz nv = tri.positions.len();
+	uint[] local = alloc::new_array(tmem, uint, nv);
+	List {uint} idx;
+	idx.tinit(tri.indices.len());
+	RenderStats stats;
+	double misses = 0.0;
+	foreach (mat : mats)
+	{
+		idx.clear();
+		foreach (t, tm : tri.tri_materials)
+		{
+			if (tm == mat) idx.push_all(tri.indices.array_view()[t * 3 : 3]);
+		}
+		mesh::optimize_vertex_cache(idx.array_view(), nv);
+		foreach (&l : local) *l = uint::max;
+		uint used = 0;
+		foreach (&i : idx)
+		{
+			if (local[*i] == uint::max) local[*i] = used++;
+			*i = local[*i];
+		}
+		stats.verts += used;
+		misses += (double)mesh::acmr(idx.array_view(), used) * (double)(idx.len() / 3);
+	}
+	stats.acmr = (float)(misses / (double)tri_count);
+	return stats;
+}
+
 fn void append_part_inspect_json(
 	DString* out,
 	ScenePart* part,
@@ -488,11 +537,14 @@ fn void append_part_inspect_json(
 	double texel_density,
 	sz material_count,
 	bool grounded,
-	bool supported
+	bool supported,
+	sz* render_total
 ) @private
 {
 	Vec3d bmin = inv.bounds.valid ? inv.bounds.min : (Vec3d){ 0, 0, 0 };
 	Vec3d bmax = inv.bounds.valid ? inv.bounds.max : (Vec3d){ 0, 0, 0 };
+	RenderStats rs = render_stats(&part.mesh);
+	*render_total += rs.verts;
 
 	out.append_string(`{"name":`);
 	append_json_string(out, part.name);
@@ -532,11 +584,14 @@ fn void append_part_inspect_json(
 	out.append_string(`,"collider":`);
 	append_json_string(out, part.mesh.collider.label());
 	out.appendf(
-		`,"material_count":%d,"grounded":%s,"supported":%s}`,
+		`,"material_count":%d,"grounded":%s,"supported":%s,"render_verts":%d,"acmr":`,
 		material_count,
 		grounded ? "true" : "false",
-		supported ? "true" : "false"
+		supported ? "true" : "false",
+		rs.verts
 	);
+	append_json_num(out, (double)rs.acmr);
+	out.append_char('}');
 }
 
 <*
@@ -576,6 +631,7 @@ fn String format_inspect_json(
 	{
 		out.append_string(`{"parts":[`);
 		sz written_parts = 0;
+		sz render_verts = 0;
 		foreach (&info : report.parts)
 		{
 			if (part_name.len > 0 && info.name != part_name) continue;
@@ -590,7 +646,8 @@ fn String format_inspect_json(
 				info.texel_density_hint,
 				info.material_count,
 				info.grounded,
-				info.supported
+				info.supported,
+				&render_verts
 			);
 		}
 		// Fallback when caller explicitly inspects a hidden part (excluded from `report.parts`).
@@ -601,7 +658,7 @@ fn String format_inspect_json(
 				if (part.name != part_name) continue;
 				MeshInvariants inv = mesh::check_invariants(&part.mesh);
 				bool has_uvs = part.mesh.uvs.len() > 0 && part.mesh.uvs.len() == part.mesh.face_verts.len();
-				append_part_inspect_json(&out, part, inv, has_uvs, 0.0, 0.0, 0, false, false);
+				append_part_inspect_json(&out, part, inv, has_uvs, 0.0, 0.0, 0, false, false, &render_verts);
 				break;
 			}
 		}
@@ -639,10 +696,11 @@ fn String format_inspect_json(
 		}
 
 		out.appendf(
-			`],"summary":{"parts":%d,"tris":%d,"verts":%d,"draw_calls":%d,"materials":%d}`,
+			`],"summary":{"parts":%d,"tris":%d,"verts":%d,"render_verts":%d,"draw_calls":%d,"materials":%d}`,
 			report.total_parts,
 			report.total_tris,
 			report.total_verts,
+			render_verts,
 			report.draw_calls,
 			report.unique_materials
 		);

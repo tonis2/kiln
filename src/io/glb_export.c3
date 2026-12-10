@@ -545,28 +545,31 @@ fn void emit_primitive_bucket(
 	List {uint} prim_idx;
 	prim_idx.tinit(bucket_tris.len * 3);
 
-	foreach (ti : bucket_tris)
+	// Cache-order the triangles first; compacting in that order then numbers vertices by
+	// first use, so attribute fetches also stream sequentially.
+	List {uint} src_idx;
+	src_idx.tinit(bucket_tris.len * 3);
+	foreach (ti : bucket_tris) src_idx.push_all(tri.indices.array_view()[ti * 3 : 3]);
+	mesh::optimize_vertex_cache(src_idx.array_view(), tri.positions.len());
+
+	foreach (src : src_idx)
 	{
-		for (sz c = 0; c < 3; c++)
+		uint dst;
+		if (seen[src] == tag)
 		{
-			uint src = tri.indices[ti * 3 + c];
-			uint dst;
-			if (seen[src] == tag)
-			{
-				dst = remap[src];
-			}
-			else
-			{
-				dst = (uint)prim_pos.len();
-				seen[src] = tag;
-				remap[src] = dst;
-				prim_pos.push(tri.positions[src] + pos_offset);
-				prim_norm.push(tri.normals[src]);
-				if (has_uvs) prim_uv.push(tri.uvs[src]);
-				if (has_tangents) prim_tan.push(tri.tangents[src]);
-			}
-			prim_idx.push(dst);
+			dst = remap[src];
 		}
+		else
+		{
+			dst = (uint)prim_pos.len();
+			seen[src] = tag;
+			remap[src] = dst;
+			prim_pos.push(tri.positions[src] + pos_offset);
+			prim_norm.push(tri.normals[src]);
+			if (has_uvs) prim_uv.push(tri.uvs[src]);
+			if (has_tangents) prim_tan.push(tri.tangents[src]);
+		}
+		prim_idx.push(dst);
 	}
 
 	WriteAttribute[4] attrs;
