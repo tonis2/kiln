@@ -58,14 +58,35 @@ kiln bake examples/airlock.kiln --res 1024 --out airlock.glb --preview airlock.p
 - **37-macro `std/` library**: Ready-to-import parametric hardware (`std/hardware.kiln`), architecture (`std/arch.kiln`), organic SDF props (`std/organic.kiln`), smart geometry masks (`std/masks.kiln`), and composable smart materials (`std/materials.kiln`).
 - **4-tool MCP server**: Token-lean `eval`, `inspect`, `export`, and `tx` tools over stdio or loopback HTTP with `--root` sandboxing and progressive `spec` documentation.
 
+## Install
+
+Install the latest prebuilt release (macOS arm64, Linux x64, or Windows x64 via Git Bash / MSYS2) with one command:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tonis2/kiln/main/install.sh | sh
+```
+
+This downloads the latest self-contained bundle (`kiln`, `std/`, `examples/`, `docs/`) from [GitHub Releases](https://github.com/tonis2/kiln/releases) into `~/.local/share/kiln` and installs the `kiln` launcher into `~/.local/bin` (or `/usr/local/share/kiln` and `/usr/local/bin` when run as root) with `KILN_STD_DIR` preconfigured so `import "std/..."` works from any directory.
+
+```bash
+# Pin a specific release version
+curl -fsSL https://raw.githubusercontent.com/tonis2/kiln/main/install.sh | sh -s -- --version v0.1.0
+
+# Custom directories (or via KILN_BIN_DIR / KILN_INSTALL_DIR env vars)
+curl -fsSL https://raw.githubusercontent.com/tonis2/kiln/main/install.sh | sh -s -- --bin-dir /usr/local/bin
+
+# Uninstall
+curl -fsSL https://raw.githubusercontent.com/tonis2/kiln/main/install.sh | sh -s -- --uninstall
+```
+
 ## Building & Testing
 
-Prebuilt self-contained bundles for **macOS (arm64)**, **Linux (x64)**, and **Windows (x64)** (binary + `std/` + `examples/` + `docs/`) are published automatically on `v*` tags via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+Prebuilt self-contained bundles for **macOS (arm64)**, **Linux (x64)**, and **Windows (x64)** are built and published automatically on `v*` tags via [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 Building from source requires [c3c](https://c3-lang.org/) 0.8.6+ and git submodules (`gltf.c3l`, `image.c3l`, `collision.c3l`, `mcp.c3l`, `ktx.c3l` — `ktx.c3l` bundles prebuilt static `libzstd` per target, so no system dependencies are needed):
 
 ```bash
-git clone --recursive <repo-url> kiln
+git clone --recursive https://github.com/tonis2/kiln.git
 cd kiln
 
 # Debug/safe build (contracts checked)
