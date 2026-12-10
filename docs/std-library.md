@@ -14,17 +14,17 @@ import "std/materials.kiln"
 
 ## `std/hardware.kiln` (8 Macros)
 
-Parametric fasteners, brackets, latches, handles, and mechanical wheels.
+Parametric fasteners, brackets, latches, handles, and mechanical wheels. Round parts take `segs` (and `rings` / `bend_segs`) so small or distant detail can fit a low-poly triangle budget.
 
 | Macro & Signature | Geometry & Orientation |
 |---|---|
-| `hex_bolt(r=0.04, head_h=0.05, shaft_r=0.022, shaft_h=0.14)` | Beveled 6-sided hex head unioned with chamfered shaft; seating face under the head lies at `y = 0` (head `+Y`, shaft `-Y`) |
-| `rivet(r=0.025, h=0.018)` | Lathe-turned domed rivet head seated at `y = 0`, rising to `+h` |
+| `hex_bolt(r=0.04, head_h=0.05, shaft_r=0.022, shaft_h=0.14, segs=16)` | Beveled 6-sided hex head unioned with chamfered shaft; seating face under the head lies at `y = 0` (head `+Y`, shaft `-Y`) |
+| `rivet(r=0.025, h=0.018, segs=20, rings=5)` | Lathe-turned domed rivet head seated at `y = 0`, rising to `+h` (`segs=8, rings=2` → 48 tris for distant low-poly props) |
 | `washer(outer_r=0.055, inner_r=0.026, h=0.012, segs=20)` | Flat circular washer with central through-bore, centered at the origin |
-| `hex_nut(r=0.048, inner_r=0.024, h=0.036)` | Top- and bottom-chamfered hex nut with central bore, centered at the origin |
+| `hex_nut(r=0.048, inner_r=0.024, h=0.036, segs=16)` | Top- and bottom-chamfered hex nut with central bore, centered at the origin |
 | `bracket_l(w=0.25, h=0.25, d=0.16, t=0.035)` | Structural L-bracket with beveled sharp edges, centered around the origin |
-| `handle_bar(span=0.30, stand_h=0.06, bar_r=0.016)` | Swept D-shaped industrial grab handle with rounded bends; feet seated at `y = 0` |
-| `crate_latch(w=0.10, h=0.14, d=0.03)` | Beveled latch hasp plate with hinge barrel (`+Y`) and slotted clasp cutout |
+| `handle_bar(span=0.30, stand_h=0.06, bar_r=0.016, segs=12, bend_segs=5)` | Swept D-shaped industrial grab handle with rounded bends; feet seated at `y = 0` |
+| `crate_latch(w=0.10, h=0.14, d=0.03, segs=12)` | Beveled latch hasp plate with hinge barrel (`+Y`) and slotted clasp cutout |
 | `wheel(r=0.35, width=0.22, hub_r=0.16, segs=24)` | Upright beveled wheel with dual-sided recessed hub dish and axle boss (axle along `X`) |
 
 ### Example

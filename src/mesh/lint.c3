@@ -23,6 +23,67 @@ const double DEFAULT_PENETRATION_EPS = 1e-3;
 <* Default maximum gap (meters) reported as a near-miss between nearby parts. *>
 const double DEFAULT_NEAR_GAP_EPS = 0.02;
 
+// Budget hint thresholds: a connected piece is "dense" when it has at least this many triangles
+// and this many times the scene's average triangles per m^2 (e.g. 240-tri rivets on a crate).
+const sz DENSE_MIN_TRIS @local = 48;
+const double DENSE_FACTOR @local = 40.0;
+
+struct DenseDetail @local
+{
+	sz pieces;     // connected pieces above both thresholds
+	sz tris;       // triangles those pieces use
+	double factor; // highest density relative to the scene average
+}
+
+fn sz dense_find(sz[] parent, sz x) @local
+{
+	while (parent[x] != x)
+	{
+		parent[x] = parent[parent[x]];
+		x = parent[x];
+	}
+	return x;
+}
+
+// Connected pieces are vertex-connected face sets, so merged-but-separate detail (rivets, coins)
+// is judged on its own rather than diluted by the part it was merged into.
+fn DenseDetail find_dense_detail(PolyMesh* m, double scene_density) @local => @pool()
+{
+	sz nv = m.verts.len();
+	if (nv == 0 || scene_density <= 0.0) return {};
+	sz[] parent = alloc::new_array(tmem, sz, nv);
+	foreach (i, &p : parent) *p = i;
+	foreach (f : m.faces)
+	{
+		for (sz k = 1; k < f.count; k++)
+		{
+			sz a = dense_find(parent, m.face_verts[f.start]);
+			sz b = dense_find(parent, m.face_verts[f.start + k]);
+			if (a != b) parent[a] = b;
+		}
+	}
+	sz[] piece_tris = alloc::new_array(tmem, sz, nv);
+	double[] piece_area = alloc::new_array(tmem, double, nv);
+	foreach (fi, f : m.faces)
+	{
+		if (f.count < 3) continue;
+		sz root = dense_find(parent, m.face_verts[f.start]);
+		piece_tris[root] += f.count - 2;
+		piece_area[root] += m.face_area(fi);
+	}
+	DenseDetail out;
+	for (sz v = 0; v < nv; v++)
+	{
+		if (piece_tris[v] < DENSE_MIN_TRIS || piece_area[v] <= 0.0) continue;
+		double factor = (double)piece_tris[v] / piece_area[v] / scene_density;
+		if (factor < DENSE_FACTOR) continue;
+		out.pieces++;
+		out.tris += piece_tris[v];
+		out.factor = math::max(out.factor, factor);
+	}
+	return out;
+}
+
 <* Pairwise spatial classification between two visible parts. *>
 enum ContactKind : char
 {
@@ -102,7 +163,7 @@ struct LintIssue
 	String part;        // subject part name, owned by `SceneLintReport.allocator`
 	String other_part;  // peer part name for pairwise issues, or empty (owned when non-empty)
 	String code;        // machine-readable diagnostic code, owned by `SceneLintReport.allocator`
-	String severity;    // `"error"` or `"warning"`, owned by `SceneLintReport.allocator`
+	String severity;    // `"error"`, `"warning"`, or `"info"` (budget hints), owned by `SceneLintReport.allocator`
 	String message;     // human-readable explanation, owned by `SceneLintReport.allocator`
 }
 
@@ -787,6 +848,7 @@ fn SceneLintReport lint_scene(
 		sz mat_slots = math::max(scene.materials.len(), (sz)1);
 		bool[] scene_mat_used = alloc::new_array(tmem, bool, mat_slots);
 		bool[] part_mat_used = alloc::new_array(tmem, bool, mat_slots);
+		double total_area = 0.0;
 
 		// 1. Collect visible parts, compute invariants, UV coverage, material budgets, and BVHs.
 		foreach (scene_idx, &part : scene.parts)
@@ -832,6 +894,7 @@ fn SceneLintReport lint_scene(
 
 			report.total_parts++;
 			report.total_tris += inv.tris;
+			total_area += inv.surface_area;
 			report.total_verts += inv.verts;
 			report.draw_calls += mat_count;
 
@@ -966,6 +1029,22 @@ fn SceneLintReport lint_scene(
 					info.uv_coverage
 				);
 				push_issue(&report, info.name, "", "uv_overlap", "warning", msg);
+			}
+			if (total_area > 0.0)
+			{
+				DenseDetail dense = find_dense_detail(&scene.parts.get_ref(info.scene_index).mesh, (double)report.total_tris / total_area);
+				if (dense.pieces > 0 && dense.tris * 5 >= inv.tris)
+				{
+					String msg = string::tformat(
+						"Part '%s': %d small piece(s) use %d of %d tris (up to %.0fx the scene's triangle density); lower their segs or bake the detail into the normal map",
+						info.name,
+						dense.pieces,
+						dense.tris,
+						inv.tris,
+						dense.factor
+					);
+					push_issue(&report, info.name, "", "dense_detail", "info", msg);
+				}
 			}
 		}
 

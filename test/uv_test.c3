@@ -32,6 +32,73 @@ macro bool @uv_near(Vec2f a, Vec2f b)
 	return math::abs(a.x - b.x) < 1e-4f && math::abs(a.y - b.y) < 1e-4f;
 }
 
+macro bool @tri_separates(Vec2f a0, Vec2f a1, Vec2f a2, Vec2f b0, Vec2f b1, Vec2f b2)
+{
+	Vec2f[3] tri_a = { a0, a1, a2 };
+	Vec2f[3] tri_b = { b0, b1, b2 };
+	double area = ((double)a1.x - (double)a0.x) * ((double)a2.y - (double)a0.y)
+		- ((double)a1.y - (double)a0.y) * ((double)a2.x - (double)a0.x);
+	double orient = area < 0.0 ? -1.0 : 1.0;
+
+	for (sz e = 0; e < 3; e++)
+	{
+		Vec2f p = tri_a[e];
+		Vec2f q = tri_a[(e + 1) % 3];
+		double nx = ((double)q.y - (double)p.y) * orient;
+		double ny = -((double)q.x - (double)p.x) * orient;
+		bool all_out = true;
+		foreach (v : tri_b)
+		{
+			if (((double)v.x - (double)p.x) * nx + ((double)v.y - (double)p.y) * ny <= 0.0)
+			{
+				all_out = false;
+				break;
+			}
+		}
+		if (all_out) return true;
+	}
+	return false;
+}
+
+macro bool @uv_tris_overlap(Vec2f a0, Vec2f a1, Vec2f a2, Vec2f b0, Vec2f b1, Vec2f b2)
+{
+	float a_min_u = math::min(a0.x, math::min(a1.x, a2.x));
+	float a_max_u = math::max(a0.x, math::max(a1.x, a2.x));
+	float b_min_u = math::min(b0.x, math::min(b1.x, b2.x));
+	float b_max_u = math::max(b0.x, math::max(b1.x, b2.x));
+	if (a_max_u <= b_min_u || b_max_u <= a_min_u) return false;
+
+	float a_min_v = math::min(a0.y, math::min(a1.y, a2.y));
+	float a_max_v = math::max(a0.y, math::max(a1.y, a2.y));
+	float b_min_v = math::min(b0.y, math::min(b1.y, b2.y));
+	float b_max_v = math::max(b0.y, math::max(b1.y, b2.y));
+	if (a_max_v <= b_min_v || b_max_v <= a_min_v) return false;
+
+	if (@tri_separates(a0, a1, a2, b0, b1, b2)) return false;
+	if (@tri_separates(b0, b1, b2, a0, a1, a2)) return false;
+	return true;
+}
+
+macro bool @faces_uv_overlap(PolyMesh* ma, sz fa_idx, PolyMesh* mb, sz fb_idx)
+{
+	Face fa = ma.faces[fa_idx];
+	Face fb = mb.faces[fb_idx];
+	Vec2f a0 = ma.uvs[fa.start];
+	Vec2f b0 = mb.uvs[fb.start];
+	for (sz ka = 1; ka + 1 < fa.count; ka++)
+	{
+		Vec2f a1 = ma.uvs[fa.start + ka];
+		Vec2f a2 = ma.uvs[fa.start + ka + 1];
+		for (sz kb = 1; kb + 1 < fb.count; kb++)
+		{
+			Vec2f b1 = mb.uvs[fb.start + kb];
+			Vec2f b2 = mb.uvs[fb.start + kb + 1];
+			if (@uv_tris_overlap(a0, a1, a2, b0, b1, b2)) return true;
+		}
+	}
+	return false;
+}
+
 macro bool @boxes_overlap(UvIslandBox a, UvIslandBox b)
 {
 	const float EPS = 1e-5f;
@@ -40,7 +107,24 @@ macro bool @boxes_overlap(UvIslandBox a, UvIslandBox b)
 	return true;
 }
 
-macro void @extract_uv_islands(PolyMesh* m, List {UvIslandBox}* islands)
+macro void @assert_no_cross_island_uv_overlap(PolyMesh* m, List {UvIslandBox}* islands, sz[] face_island)
+{
+	sz fc = m.faces.len();
+	for (sz fa = 0; fa < fc; fa++)
+	{
+		sz ia = face_island[fa];
+		if (ia < 0) continue;
+		for (sz fb = fa + 1; fb < fc; fb++)
+		{
+			sz ib = face_island[fb];
+			if (ib < 0 || ib == ia) continue;
+			if (!@boxes_overlap((*islands)[ia], (*islands)[ib])) continue;
+			test::eq(@faces_uv_overlap(m, fa, m, fb), false);
+		}
+	}
+}
+
+macro void @extract_uv_islands_with_map(PolyMesh* m, List {UvIslandBox}* islands, sz[] face_island)
 {
 	@pool()
 	{
@@ -102,10 +186,12 @@ macro void @extract_uv_islands(PolyMesh* m, List {UvIslandBox}* islands)
 				.face_count = 0,
 			};
 
+			sz island_idx = islands.len();
 			sz qh = 0;
 			while (qh < queue.len())
 			{
 				sz cur = queue[qh++];
+				if (face_island.len > 0) face_island[cur] = island_idx;
 				Face f = m.faces[cur];
 				box.face_count++;
 				if (f.material != box.mat) box.single_material = false;
@@ -151,6 +237,11 @@ macro void @extract_uv_islands(PolyMesh* m, List {UvIslandBox}* islands)
 	};
 }
 
+macro void @extract_uv_islands(PolyMesh* m, List {UvIslandBox}* islands)
+{
+	@extract_uv_islands_with_map(m, islands, (sz[]){});
+}
+
 macro void @assert_valid_unwrap(PolyMesh* m, double min_coverage = 0.15)
 {
 	test::eq(m.uvs.len(), m.face_verts.len());
@@ -187,20 +278,19 @@ macro void @assert_valid_unwrap(PolyMesh* m, double min_coverage = 0.15)
 	List {UvIslandBox} islands;
 	islands.init(mem);
 	defer islands.free();
-	@extract_uv_islands(m, &islands);
-	test::gt(islands.len(), 0);
+	@pool()
+	{
+		sz[] face_island = alloc::new_array(tmem, sz, m.faces.len());
+		foreach (&fi : face_island) *fi = -1;
+		@extract_uv_islands_with_map(m, &islands, face_island);
+		test::gt(islands.len(), 0);
 
-	foreach (isl : islands)
-	{
-		test::eq(isl.single_material, true);
-	}
-	for (sz i = 0; i < islands.len(); i++)
-	{
-		for (sz j = i + 1; j < islands.len(); j++)
+		foreach (isl : islands)
 		{
-			test::eq(@boxes_overlap(islands[i], islands[j]), false);
+			test::eq(isl.single_material, true);
 		}
-	}
+		@assert_no_cross_island_uv_overlap(m, &islands, face_island);
+	};
 }
 
 macro double @material_uv_area(PolyMesh* m, MatId mat)
@@ -222,7 +312,7 @@ macro double @material_uv_area(PolyMesh* m, MatId mat)
 	return total;
 }
 
-macro void @extract_material_uv_islands(PolyMesh* m, MatId mat, List {UvIslandBox}* islands)
+macro void @extract_material_uv_islands_with_map(PolyMesh* m, MatId mat, List {UvIslandBox}* islands, sz[] face_island)
 {
 	@pool()
 	{
@@ -285,10 +375,12 @@ macro void @extract_material_uv_islands(PolyMesh* m, MatId mat, List {UvIslandBo
 				.face_count = 0,
 			};
 
+			sz island_idx = islands.len();
 			sz qh = 0;
 			while (qh < queue.len())
 			{
 				sz cur = queue[qh++];
+				if (face_island.len > 0) face_island[cur] = island_idx;
 				Face f = m.faces[cur];
 				box.face_count++;
 
@@ -331,6 +423,11 @@ macro void @extract_material_uv_islands(PolyMesh* m, MatId mat, List {UvIslandBo
 			islands.push(box);
 		}
 	};
+}
+
+macro void @extract_material_uv_islands(PolyMesh* m, MatId mat, List {UvIslandBox}* islands)
+{
+	@extract_material_uv_islands_with_map(m, mat, islands, (sz[]){});
 }
 
 macro void @assert_valid_per_material_unwrap(PolyMesh* m, double min_per_mat_coverage = 0.20)
@@ -385,16 +482,14 @@ macro void @assert_valid_per_material_unwrap(PolyMesh* m, double min_per_mat_cov
 		test::le(mat_area, 1.0 + 1e-4);
 
 		islands.clear();
-		@extract_material_uv_islands(m, mat, &islands);
-		test::gt(islands.len(), 0);
-
-		for (sz i = 0; i < islands.len(); i++)
+		@pool()
 		{
-			for (sz j = i + 1; j < islands.len(); j++)
-			{
-				test::eq(@boxes_overlap(islands[i], islands[j]), false);
-			}
-		}
+			sz[] face_island = alloc::new_array(tmem, sz, m.faces.len());
+			foreach (&fi : face_island) *fi = -1;
+			@extract_material_uv_islands_with_map(m, mat, &islands, face_island);
+			test::gt(islands.len(), 0);
+			@assert_no_cross_island_uv_overlap(m, &islands, face_island);
+		};
 	}
 }
 
@@ -642,12 +737,12 @@ fn void test_uv_atlas_pack_shared_meshes()
 	test::gt(box_islands.len(), 0);
 	test::gt(cyl_islands.len(), 0);
 
-	// No chart bbox from `box` may overlap any chart bbox from `cyl`.
-	foreach (bi : box_islands)
+	// No UV triangle from `box` may overlap any UV triangle from `cyl`.
+	for (sz fb = 0; fb < box.faces.len(); fb++)
 	{
-		foreach (ci : cyl_islands)
+		for (sz fc = 0; fc < cyl.faces.len(); fc++)
 		{
-			test::eq(@boxes_overlap(bi, ci), false);
+			test::eq(@faces_uv_overlap(&box, fb, &cyl, fc), false);
 		}
 	}
 
@@ -1367,4 +1462,102 @@ fn void test_uv_unwrap_front_hemisphere_seam_free()
 
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), 0);
+}
+
+fn void test_uv_exact_shape_nests_inside_hollow_ring()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	// One hollow square frame (outer 1.0 x 1.0, inner hole 0.72 x 0.72 -> area 0.4816) plus
+	// one solid square (0.60 x 0.60 -> area 0.36) that fits strictly inside the frame's hole.
+	// Rectangle-only packing cannot exceed 0.42 coverage (frame bbox 1.0 + square 0.36 -> max side 1.60);
+	// exact-shape nesting puts the square inside the hole and exceeds 0.70 coverage.
+	PolyMesh m;
+	m.init(&tracker);
+
+	// Outer ring (z = 0, +Y normal via XZ plane) built from 4 connected quads forming one planar chart.
+	double o = 0.5;
+	double h = 0.36;
+	m.add_vert({ -o, 0.0,  o }); // 0
+	m.add_vert({  o, 0.0,  o }); // 1
+	m.add_vert({  o, 0.0, -o }); // 2
+	m.add_vert({ -o, 0.0, -o }); // 3
+	m.add_vert({ -h, 0.0,  h }); // 4
+	m.add_vert({  h, 0.0,  h }); // 5
+	m.add_vert({  h, 0.0, -h }); // 6
+	m.add_vert({ -h, 0.0, -h }); // 7
+	m.add_face({ 0, 1, 5, 4 });
+	m.add_face({ 1, 2, 6, 5 });
+	m.add_face({ 2, 3, 7, 6 });
+	m.add_face({ 3, 0, 4, 7 });
+
+	// Separate solid square that fits comfortably inside the 0.72 x 0.72 hole.
+	double s = 0.30;
+	uint b = m.add_vert({ -s, 0.5,  s });
+	m.add_vert({  s, 0.5,  s });
+	m.add_vert({  s, 0.5, -s });
+	m.add_vert({ -s, 0.5, -s });
+	m.add_face({ b, b + 1, b + 2, b + 3 });
+
+	mesh::op_uv_unwrap(&m, angle_deg: 45.0, margin: 0.01)!!;
+	@assert_valid_unwrap(&m, 0.70);
+
+	// Determinism: a second unwrap produces bit-identical UVs.
+	PolyMesh m2 = m.clone(&tracker);
+	mesh::op_uv_unwrap(&m2, angle_deg: 45.0, margin: 0.01)!!;
+	test::eq(m.uvs.len(), m2.uvs.len());
+	for (sz i = 0; i < m.uvs.len(); i++)
+	{
+		test::eq(m.uvs[i].x, m2.uvs[i].x);
+		test::eq(m.uvs[i].y, m2.uvs[i].y);
+	}
+
+	m2.free();
+	m.free();
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}
+
+fn void test_uv_exact_shape_interlocks_l_brackets()
+{
+	// Two identical flat L-brackets (1.0 x 1.0, leg thickness 0.25 -> area 0.4375 each).
+	// Their minimum-area bboxes (~1.24 x 0.79) cap rectangle-only packing at ~35% coverage;
+	// 180-degree interlocking approaches the 1.25 x 1.25 geometric bound (~54% with margin).
+	PolyMesh lmesh;
+	lmesh.init(mem);
+	defer lmesh.free();
+
+	for (int k = 0; k < 2; k++)
+	{
+		double y = (double)k * 0.5;
+		uint b = lmesh.add_vert({ 0.0,  y,  1.0 });
+		lmesh.add_vert({ 1.0,  y,  1.0 });
+		lmesh.add_vert({ 1.0,  y,  0.75 });
+		lmesh.add_vert({ 0.25, y,  0.75 });
+		lmesh.add_vert({ 0.25, y,  0.0 });
+		lmesh.add_vert({ 0.0,  y,  0.0 });
+		lmesh.add_face({ b, b + 1, b + 2, b + 3 });
+		lmesh.add_face({ b, b + 3, b + 4, b + 5 });
+	}
+
+	mesh::op_uv_unwrap(&lmesh, angle_deg: 45.0, margin: 0.01)!!;
+	@assert_valid_unwrap(&lmesh, 0.50);
+
+	// Two right triangles (1.0 x 1.0, area 0.5 each): bbox-only packing caps at ~48% coverage,
+	// while 180-degree interlocking nests them into a single square (> 75% coverage).
+	PolyMesh tmesh;
+	tmesh.init(mem);
+	defer tmesh.free();
+	for (int k = 0; k < 2; k++)
+	{
+		double y = (double)k * 0.5;
+		uint b = tmesh.add_vert({ 0.0, y, 1.0 });
+		tmesh.add_vert({ 1.0, y, 1.0 });
+		tmesh.add_vert({ 0.0, y, 0.0 });
+		tmesh.add_face({ b, b + 1, b + 2 });
+	}
+	mesh::op_uv_unwrap(&tmesh, angle_deg: 45.0, margin: 0.01)!!;
+	@assert_valid_unwrap(&tmesh, 0.75);
 }

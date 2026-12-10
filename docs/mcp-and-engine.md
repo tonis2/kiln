@@ -104,6 +104,7 @@ Running `kiln inspect <file.kiln> --lint` or MCP `inspect(lint=true)` builds a w
 - **Diagnostic `lint` codes**:
   - Errors: `non_watertight`, `nan_verts`, `degenerate_faces`, `zero_volume`
   - Warnings: `floating` (above ground with no support path to a grounded part), `disjoint` (disconnected below ground), `uv_overlap`, `intersecting`, `near_gap`
+  - Info (budget hints): `dense_detail` (small connected pieces with >= 48 tris at >= 40x the scene's triangle density)
 
 ## Physics Colliders & `three.c3` Integration
 

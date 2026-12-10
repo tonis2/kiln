@@ -5,6 +5,7 @@
 *>
 module kiln::mesh;
 
+import std::bits;
 import std::collections::list;
 import std::collections::map;
 import std::math;
@@ -31,6 +32,9 @@ const double UV_MIN_SPREAD_DEG @local = 80.0;
 const double UV_MAX_SPREAD_DEG @local = 84.0;
 const int UV_MAX_SPLIT_DEPTH @local = 4;
 const int UV_PACK_BSEARCH_ITERS @local = 28;
+const int PACK_GRID_WORDS @local = 4;
+const int PACK_GRID_DIM @local = PACK_GRID_WORDS * 64;
+const int PACK_SHAPE_BSEARCH_ITERS @local = 11;
 
 struct SegEdge @local
 {
@@ -86,14 +90,24 @@ struct LscmTri @local
 	double wy2;
 }
 
+struct ChartTri @local
+{
+	sz c0;
+	sz c1;
+	sz c2;
+}
+
 struct UvChart @local
 {
 	sz mesh_idx;
 	MatId material;
 	sz corner_start;
 	sz corner_count;
+	sz tri_start;
+	sz tri_count;
 	double width;
 	double height;
+	double area;
 }
 
 struct ChartOrder @local
@@ -107,9 +121,9 @@ alias ChartOrderCmp @local = fn int(ChartOrder, ChartOrder);
 
 struct PackPlacement @local
 {
-	double px;
-	double py;
-	bool rotated;
+	double origin_u;
+	double origin_v;
+	char rot; // 0..3 multiples of 90 deg CCW (det = +1)
 }
 
 struct SkylineSeg @local
@@ -701,7 +715,8 @@ fn void split_chart_and_recurse(
 	int depth,
 	List {UvChart}* charts,
 	List {sz}* all_slots,
-	List {Vec2d}* all_uvs) @local => @pool()
+	List {Vec2d}* all_uvs,
+	List {ChartTri}* all_tris) @local => @pool()
 {
 	sz nf = chart_faces.len;
 	Vec3d[] centroids = alloc::new_array(tmem, Vec3d, nf);
@@ -849,7 +864,7 @@ fn void split_chart_and_recurse(
 		flatten_and_emit_chart(
 			m, mesh_idx, fnormals, fareas,
 			sub_faces.array_view(), sub_seed, depth + 1,
-			charts, all_slots, all_uvs);
+			charts, all_slots, all_uvs, all_tris);
 	}
 }
 
@@ -864,7 +879,8 @@ fn void flatten_and_emit_chart(
 	int depth,
 	List {UvChart}* charts,
 	List {sz}* all_slots,
-	List {Vec2d}* all_uvs) @local => @pool()
+	List {Vec2d}* all_uvs,
+	List {ChartTri}* all_tris) @local => @pool()
 {
 	sz nf = chart_faces.len;
 	if (nf == 0) return;
@@ -1024,7 +1040,7 @@ fn void flatten_and_emit_chart(
 			split_chart_and_recurse(
 				m, mesh_idx, fnormals, fareas,
 				chart_faces, seed_normal, depth,
-				charts, all_slots, all_uvs);
+				charts, all_slots, all_uvs, all_tris);
 			return;
 		}
 	}
@@ -1094,7 +1110,7 @@ fn void flatten_and_emit_chart(
 		split_chart_and_recurse(
 			m, mesh_idx, fnormals, fareas,
 			chart_faces, seed_normal, depth,
-			charts, all_slots, all_uvs);
+			charts, all_slots, all_uvs, all_tris);
 		return;
 	}
 
@@ -1122,13 +1138,33 @@ fn void flatten_and_emit_chart(
 		all_uvs.push(chosen_uv[corner_lv[c]]);
 	}
 
+	sz tri_start = all_tris.len();
+	double chart_area = 0.0;
+	for (sz cf = 0; cf < nf; cf++)
+	{
+		Face f = m.faces[chart_faces[cf]];
+		if (f.count < 3) continue;
+		sz base = corner_start + face_corner_off[cf];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			sz c0 = base;
+			sz c1 = base + k;
+			sz c2 = base + k + 1;
+			all_tris.push({ .c0 = c0, .c1 = c1, .c2 = c2 });
+			chart_area += math::abs(uv_tri_signed_area((*all_uvs)[c0], (*all_uvs)[c1], (*all_uvs)[c2]));
+		}
+	}
+
 	charts.push({
 		.mesh_idx = mesh_idx,
 		.material = chart_mat,
 		.corner_start = corner_start,
 		.corner_count = total_corners,
+		.tri_start = tri_start,
+		.tri_count = all_tris.len() - tri_start,
 		.width = chart_w,
 		.height = chart_h,
+		.area = chart_area,
 	});
 }
 
@@ -1140,7 +1176,8 @@ fn void segment_and_flatten_mesh(
 	double angle_deg,
 	List {UvChart}* charts,
 	List {sz}* all_slots,
-	List {Vec2d}* all_uvs) @local => @pool()
+	List {Vec2d}* all_uvs,
+	List {ChartTri}* all_tris) @local => @pool()
 {
 	sz face_count = m.faces.len();
 	if (face_count == 0 || m.verts.len() == 0) return;
@@ -1303,7 +1340,7 @@ fn void segment_and_flatten_mesh(
 		flatten_and_emit_chart(
 			m, mesh_idx, fnormals, fareas,
 			queue.array_view(), seed_n, 0,
-			charts, all_slots, all_uvs);
+			charts, all_slots, all_uvs, all_tris);
 	}
 }
 
@@ -1379,9 +1416,9 @@ fn bool pack_skyline_try(
 		if (!placed) return false;
 
 		out_placements[ci] = {
-			.px = best_x,
-			.py = best_y,
-			.rotated = best_rot,
+			.origin_u = best_x + m_eff,
+			.origin_v = best_y + m_eff,
+			.rot = best_rot ? 1 : 0,
 		};
 
 		// Rebuild skyline with `[best_x, best_x + best_rw]` raised to `best_top`.
@@ -1485,12 +1522,394 @@ fn double search_pack_scale(
 	return lo;
 }
 
+// Orientation-preserving 90-degree CCW rotations (`det = +1`) mapping `[0, w] x [0, h]`
+// onto `[0, w'] x [0, h']` without mirroring UV handedness.
+fn Vec2d rotate_chart_uv(Vec2d uv, double w, double h, char rot) @local @inline
+{
+	switch (rot & 3)
+	{
+		case 1: return { h - uv.y, uv.x };
+		case 2: return { w - uv.x, h - uv.y };
+		case 3: return { uv.y, w - uv.x };
+		default: return uv;
+	}
+}
+
+// Conservatively rasterize one chart expanded by `half_pad` onto the `PACK_GRID_DIM` bitboard.
+// Because every chart is expanded by `half_pad >= 0.5 * m_eff`, disjoint bitboards guarantee
+// >= `m_eff` separation between any pair of triangles from different charts.
+fn bool rasterize_chart_mask(
+	UvChart ch,
+	ChartTri[] all_tris,
+	Vec2d[] all_uvs,
+	double scale,
+	double half_pad,
+	char rot,
+	ulong[] mask,
+	int* out_cw,
+	int* out_ch,
+	int* out_ax,
+	int* out_ay) @local
+{
+	double rw = scale * ((rot & 1) == 0 ? ch.width : ch.height);
+	double rh = scale * ((rot & 1) == 0 ? ch.height : ch.width);
+	int cw = (int)math::ceil((rw + 2.0 * half_pad) * (double)PACK_GRID_DIM);
+	int ch_cells = (int)math::ceil((rh + 2.0 * half_pad) * (double)PACK_GRID_DIM);
+	if (cw < 1) cw = 1;
+	if (ch_cells < 1) ch_cells = 1;
+	if (cw > PACK_GRID_DIM || ch_cells > PACK_GRID_DIM) return false;
+
+	sz words_used = (sz)ch_cells * PACK_GRID_WORDS;
+	foreach (&w : mask[:words_used]) *w = 0;
+
+	double r = half_pad * (double)PACK_GRID_DIM;
+	double s_g = scale * (double)PACK_GRID_DIM;
+
+	for (sz ti = 0; ti < ch.tri_count; ti++)
+	{
+		ChartTri tri = all_tris[ch.tri_start + ti];
+		Vec2d p0 = rotate_chart_uv(all_uvs[tri.c0], ch.width, ch.height, rot) * s_g + (Vec2d){ r, r };
+		Vec2d p1 = rotate_chart_uv(all_uvs[tri.c1], ch.width, ch.height, rot) * s_g + (Vec2d){ r, r };
+		Vec2d p2 = rotate_chart_uv(all_uvs[tri.c2], ch.width, ch.height, rot) * s_g + (Vec2d){ r, r };
+
+		double sa = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+		if (sa < 0.0)
+		{
+			Vec2d tmp = p1;
+			p1 = p2;
+			p2 = tmp;
+			sa = -sa;
+		}
+
+		int bx0 = math::clamp((int)math::floor(math::min(p0.x, math::min(p1.x, p2.x)) - r), 0, cw - 1);
+		int bx1 = math::clamp((int)math::floor(math::max(p0.x, math::max(p1.x, p2.x)) + r), 0, cw - 1);
+		int by0 = math::clamp((int)math::floor(math::min(p0.y, math::min(p1.y, p2.y)) - r), 0, ch_cells - 1);
+		int by1 = math::clamp((int)math::floor(math::max(p0.y, math::max(p1.y, p2.y)) + r), 0, ch_cells - 1);
+
+		if (sa <= 1e-10)
+		{
+			for (int cy = by0; cy <= by1; cy++)
+			{
+				sz row_off = (sz)cy * PACK_GRID_WORDS;
+				for (int cx = bx0; cx <= bx1; cx++)
+				{
+					mask[row_off + (sz)(cx >> 6)] |= (1UL << (cx & 63));
+				}
+			}
+			continue;
+		}
+
+		// Exact 2D SAT between the CCW triangle and the cell square expanded by `r`:
+		// precompute each edge's inward normal and corner-bias constant once per triangle.
+		double nx0 = -(p1.y - p0.y);
+		double ny0 = p1.x - p0.x;
+		double c0 = (((nx0 >= 0.0 ? 1.0 + r : -r) - p0.x) * nx0) + (((ny0 >= 0.0 ? 1.0 + r : -r) - p0.y) * ny0);
+		double e0 = -1e-9 * (math::abs(nx0) + math::abs(ny0));
+
+		double nx1 = -(p2.y - p1.y);
+		double ny1 = p2.x - p1.x;
+		double c1 = (((nx1 >= 0.0 ? 1.0 + r : -r) - p1.x) * nx1) + (((ny1 >= 0.0 ? 1.0 + r : -r) - p1.y) * ny1);
+		double e1 = -1e-9 * (math::abs(nx1) + math::abs(ny1));
+
+		double nx2 = -(p0.y - p2.y);
+		double ny2 = p0.x - p2.x;
+		double c2 = (((nx2 >= 0.0 ? 1.0 + r : -r) - p2.x) * nx2) + (((ny2 >= 0.0 ? 1.0 + r : -r) - p2.y) * ny2);
+		double e2 = -1e-9 * (math::abs(nx2) + math::abs(ny2));
+
+		for (int cy = by0; cy <= by1; cy++)
+		{
+			sz row_off = (sz)cy * PACK_GRID_WORDS;
+			double yc0 = (double)cy * ny0 + c0;
+			double yc1 = (double)cy * ny1 + c1;
+			double yc2 = (double)cy * ny2 + c2;
+			for (int cx = bx0; cx <= bx1; cx++)
+			{
+				if ((double)cx * nx0 + yc0 >= e0
+					&& (double)cx * nx1 + yc1 >= e1
+					&& (double)cx * nx2 + yc2 >= e2)
+				{
+					mask[row_off + (sz)(cx >> 6)] |= (1UL << (cx & 63));
+				}
+			}
+		}
+	}
+
+	// Pick the densest row as the anchor so collisions reject early and empty-bit jumps skip full rows.
+	int best_pop = 0;
+	int ay = 0;
+	int ax = 0;
+	int cwords = (cw + 63) >> 6;
+	for (int cy = 0; cy < ch_cells; cy++)
+	{
+		sz row_off = (sz)cy * PACK_GRID_WORDS;
+		int pop = 0;
+		for (int w = 0; w < cwords; w++) pop += mask[row_off + (sz)w].popcount();
+		if (pop > best_pop)
+		{
+			best_pop = pop;
+			ay = cy;
+		}
+	}
+	if (best_pop == 0)
+	{
+		mask[0] = 1UL;
+	}
+	else
+	{
+		sz row_off = (sz)ay * PACK_GRID_WORDS;
+		for (int w = 0; w < cwords; w++)
+		{
+			if (mask[row_off + (sz)w] != 0)
+			{
+				ax = (w << 6) + mask[row_off + (sz)w].ctz();
+				break;
+			}
+		}
+	}
+
+	*out_cw = cw;
+	*out_ch = ch_cells;
+	*out_ax = ax;
+	*out_ay = ay;
+	return true;
+}
+
+fn bool bitboard_row_collides(
+	ulong[] atlas,
+	sz atlas_row,
+	ulong[] cmask,
+	sz chart_row,
+	int cwords,
+	int word_shift,
+	int bit_shift,
+	int inv_shift) @local @inline
+{
+	if (bit_shift == 0)
+	{
+		for (int w = 0; w < cwords; w++)
+		{
+			if ((atlas[atlas_row + (sz)(word_shift + w)] & cmask[chart_row + (sz)w]) != 0) return true;
+		}
+		return false;
+	}
+	for (int w = 0; w < cwords; w++)
+	{
+		ulong m = cmask[chart_row + (sz)w];
+		if (m == 0) continue;
+		if ((atlas[atlas_row + (sz)(word_shift + w)] & (m << bit_shift)) != 0) return true;
+		if (word_shift + w + 1 < PACK_GRID_WORDS
+			&& (atlas[atlas_row + (sz)(word_shift + w + 1)] & (m >> inv_shift)) != 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+fn bool bitboard_collides(
+	ulong[] atlas,
+	ulong[] cmask,
+	int cwords,
+	int ch_cells,
+	int gx,
+	int gy,
+	int ay) @local @inline
+{
+	int word_shift = gx >> 6;
+	int bit_shift = gx & 63;
+	int inv_shift = 64 - bit_shift;
+
+	if (bitboard_row_collides(
+		atlas, (sz)(gy + ay) * PACK_GRID_WORDS,
+		cmask, (sz)ay * PACK_GRID_WORDS,
+		cwords, word_shift, bit_shift, inv_shift))
+	{
+		return true;
+	}
+	for (int r = 0; r < ch_cells; r++)
+	{
+		if (r == ay) continue;
+		if (bitboard_row_collides(
+			atlas, (sz)(gy + r) * PACK_GRID_WORDS,
+			cmask, (sz)r * PACK_GRID_WORDS,
+			cwords, word_shift, bit_shift, inv_shift))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+fn void bitboard_stamp(
+	ulong[] atlas,
+	ulong[] cmask,
+	int cwords,
+	int ch_cells,
+	int gx,
+	int gy) @local
+{
+	int word_shift = gx >> 6;
+	int bit_shift = gx & 63;
+	int inv_shift = 64 - bit_shift;
+
+	for (int r = 0; r < ch_cells; r++)
+	{
+		sz a_row = (sz)(gy + r) * PACK_GRID_WORDS;
+		sz c_row = (sz)r * PACK_GRID_WORDS;
+		if (bit_shift == 0)
+		{
+			for (int w = 0; w < cwords; w++)
+			{
+				atlas[a_row + (sz)(word_shift + w)] |= cmask[c_row + (sz)w];
+			}
+		}
+		else
+		{
+			for (int w = 0; w < cwords; w++)
+			{
+				ulong m = cmask[c_row + (sz)w];
+				if (m == 0) continue;
+				atlas[a_row + (sz)(word_shift + w)] |= (m << bit_shift);
+				if (word_shift + w + 1 < PACK_GRID_WORDS)
+				{
+					atlas[a_row + (sz)(word_shift + w + 1)] |= (m >> inv_shift);
+				}
+			}
+		}
+	}
+}
+
+// Try packing exact chart silhouettes onto a `PACK_GRID_DIM^2` bitboard so charts nest inside
+// hollow frames, arches, L-brackets, and organic concavities while preserving `>= m_eff` gutters.
+fn bool pack_shape_try(
+	UvChart[] charts,
+	ChartTri[] all_tris,
+	Vec2d[] all_uvs,
+	ChartOrder[] order,
+	double scale,
+	double m_eff,
+	PackPlacement[] out_placements) @local => @pool()
+{
+	sz board_words = (sz)PACK_GRID_DIM * PACK_GRID_WORDS;
+	ulong[] atlas = alloc::new_array(tmem, ulong, board_words);
+	ulong[] cur_mask = alloc::new_array(tmem, ulong, board_words);
+	ulong[] best_mask = alloc::new_array(tmem, ulong, board_words);
+
+	double half_pad = 0.5 * m_eff + 1e-5;
+	double inv_g = 1.0 / (double)PACK_GRID_DIM;
+
+	foreach (ord : order)
+	{
+		sz ci = ord.chart_idx;
+		UvChart ch = charts[ci];
+		if (scale * math::max(ch.width, ch.height) + 2.0 * half_pad > 1.0 + 1e-9) return false;
+
+		double bbox_area = ch.width * ch.height;
+		bool is_rect = bbox_area <= 1e-18 || (ch.area / bbox_area) > 0.92;
+		int orient_count = is_rect ? (math::abs(ch.width - ch.height) > 1e-9 ? 2 : 1) : 4;
+
+		int best_top = PACK_GRID_DIM + 1;
+		int best_y = PACK_GRID_DIM + 1;
+		int best_x = PACK_GRID_DIM + 1;
+		int best_cw = 0;
+		int best_ch = 0;
+		char best_rot = 0;
+		bool placed = false;
+
+		for (int rot = 0; rot < orient_count; rot++)
+		{
+			int cw;
+			int ch_cells;
+			int ax;
+			int ay;
+			if (!rasterize_chart_mask(
+				ch, all_tris, all_uvs, scale, half_pad, (char)rot,
+				cur_mask, &cw, &ch_cells, &ax, &ay))
+			{
+				continue;
+			}
+
+			int max_y = PACK_GRID_DIM - ch_cells;
+			if (placed && best_top - ch_cells < max_y) max_y = best_top - ch_cells;
+			if (max_y < 0) continue;
+
+			int cwords = (cw + 63) >> 6;
+			int stride = 1;
+			if (charts.len >= 32 && cw > 32 && ch_cells > 32) stride = 2;
+			if (charts.len >= 64 && cw > 96 && ch_cells > 96) stride = 4;
+
+			int min_bit = ax;
+			int max_bit = ax + (PACK_GRID_DIM - cw);
+			int w_lo = min_bit >> 6;
+			int w_hi = max_bit >> 6;
+			ulong lo_mask = ~0UL << (min_bit & 63);
+			int hi_rem = max_bit & 63;
+			ulong hi_mask = hi_rem < 63 ? ((1UL << (hi_rem + 1)) - 1UL) : ~0UL;
+
+			for (int gy = 0; gy <= max_y; gy += stride)
+			{
+				sz anchor_row = (sz)(gy + ay) * PACK_GRID_WORDS;
+				bool found_row = false;
+				for (int w = w_lo; w <= w_hi && !found_row; w++)
+				{
+					ulong empty = ~atlas[anchor_row + (sz)w];
+					if (w == w_lo) empty &= lo_mask;
+					if (w == w_hi) empty &= hi_mask;
+
+					while (empty != 0)
+					{
+						int bit = empty.ctz();
+						empty &= empty - 1;
+						int gx = ((w << 6) + bit) - ax;
+						if (stride > 1 && (gx & (stride - 1)) != 0) continue;
+
+						if (!bitboard_collides(atlas, cur_mask, cwords, ch_cells, gx, gy, ay))
+						{
+							int top = gy + ch_cells;
+							if (!placed
+								|| top < best_top
+								|| (top == best_top && gy < best_y)
+								|| (top == best_top && gy == best_y && gx < best_x))
+							{
+								placed = true;
+								best_top = top;
+								best_y = gy;
+								best_x = gx;
+								best_cw = cw;
+								best_ch = ch_cells;
+								best_rot = (char)rot;
+								sz used = (sz)ch_cells * PACK_GRID_WORDS;
+								best_mask[:used] = cur_mask[:used];
+							}
+							found_row = true;
+							break;
+						}
+					}
+				}
+				// First valid row for this orientation already gives its minimum possible `top = gy + ch`.
+				if (found_row) break;
+			}
+		}
+
+		if (!placed) return false;
+		bitboard_stamp(atlas, best_mask, (best_cw + 63) >> 6, best_ch, best_x, best_y);
+		out_placements[ci] = {
+			.origin_u = (double)best_x * inv_g + half_pad,
+			.origin_v = (double)best_y * inv_g + half_pad,
+			.rot = best_rot,
+		};
+	}
+
+	return true;
+}
+
 // Pack `charts` into `[0, 1]^2` with gutter `margin` and scatter packed UVs into `meshes`.
 fn void? pack_charts_into_unit_square(
 	PolyMesh*[] meshes,
 	UvChart[] charts,
 	sz[] all_slots,
 	Vec2d[] all_uvs,
+	ChartTri[] all_tris,
 	double margin) @local => @pool()
 {
 	sz n_charts = charts.len;
@@ -1499,6 +1918,7 @@ fn void? pack_charts_into_unit_square(
 	ChartOrder[] best_order = alloc::new_array(tmem, ChartOrder, n_charts);
 	double max_dim = 0.0;
 	double sum_bbox_area = 0.0;
+	double sum_tri_area = 0.0;
 	double sum_perim_half = 0.0;
 	for (sz i = 0; i < n_charts; i++)
 	{
@@ -1507,6 +1927,7 @@ fn void? pack_charts_into_unit_square(
 		if (c.width > max_dim) max_dim = c.width;
 		if (c.height > max_dim) max_dim = c.height;
 		sum_bbox_area += c.width * c.height;
+		sum_tri_area += c.area;
 		sum_perim_half += c.width + c.height;
 	}
 	sort::quicksort(best_order, &cmp_chart_order_desc);
@@ -1587,7 +2008,7 @@ fn void? pack_charts_into_unit_square(
 		}
 	}
 
-	// Pull back a hair from the binary-search boundary so float32 rounding never causes bbox contact.
+	// Pull back a hair from Skyline's binary-search boundary so float32 rounding never causes contact.
 	double s_final = best_s * (1.0 - 1e-6);
 	if (!pack_skyline_try(charts, best_order, s_final, m_eff, bin_size, placements))
 	{
@@ -1595,6 +2016,63 @@ fn void? pack_charts_into_unit_square(
 		if (!pack_skyline_try(charts, best_order, s_final, m_eff, bin_size, placements))
 		{
 			return UV_UNWRAP_FAILED~;
+		}
+	}
+
+	// When charts have concave/hollow waste or Skyline left room on the table, try exact-shape
+	// bitboard packing with Skyline as a strict lower bound so coverage can only improve.
+	double sky_cov = s_final * s_final * sum_tri_area;
+	double shape_fill = sum_bbox_area > 1e-18 ? sum_tri_area / sum_bbox_area : 1.0;
+	double half_pad = 0.5 * m_eff + 1e-5;
+	double shape_dim_hi = max_dim > 1e-12 ? math::max(1.0 - 2.0 * half_pad, 0.0) / max_dim : 1.0;
+	double shape_area_hi = sum_tri_area > 1e-18 ? 1.0 / math::sqrt(sum_tri_area) : shape_dim_hi;
+	double shape_hi = math::min(shape_dim_hi, shape_area_hi);
+
+	if (n_charts > 1
+		&& s_final > 0.0
+		&& sky_cov < 0.90
+		&& shape_hi > s_final * 1.01
+		&& (shape_fill < 0.96 || s_final < s_hi * 0.96))
+	{
+		ChartOrderCmp[2] shape_cmps = {
+			&cmp_chart_order_area_desc,
+			&cmp_chart_order_width_desc,
+		};
+		ChartOrder[] shape_order = alloc::new_array(tmem, ChartOrder, n_charts);
+		PackPlacement[] cand_placements = alloc::new_array(tmem, PackPlacement, n_charts);
+
+		foreach (cmp : shape_cmps)
+		{
+			for (sz i = 0; i < n_charts; i++) shape_order[i] = best_order[i];
+			sort::quicksort(shape_order, cmp);
+
+			double probe = math::min(shape_hi, s_final * 1.01);
+			if (!pack_shape_try(charts, all_tris, all_uvs, shape_order, probe, m_eff, cand_placements))
+			{
+				continue;
+			}
+			s_final = probe;
+			placements[..] = cand_placements[..];
+
+			double lo = probe;
+			double hi = shape_hi;
+			for (int iter = 0; iter < PACK_SHAPE_BSEARCH_ITERS; iter++)
+			{
+				double mid = 0.5 * (lo + hi);
+				if (pack_shape_try(charts, all_tris, all_uvs, shape_order, mid, m_eff, cand_placements))
+				{
+					lo = mid;
+					if (mid > s_final)
+					{
+						s_final = mid;
+						placements[..] = cand_placements[..];
+					}
+				}
+				else
+				{
+					hi = mid;
+				}
+			}
 		}
 	}
 
@@ -1607,11 +2085,9 @@ fn void? pack_charts_into_unit_square(
 		for (sz k = 0; k < ch.corner_count; k++)
 		{
 			sz g = ch.corner_start + k;
-			Vec2d uv = all_uvs[g];
-			double lu = pl.rotated ? (ch.height - uv.y) : uv.x;
-			double lv = pl.rotated ? uv.x : uv.y;
-			float u = math::clamp((float)(pl.px + m_eff + s_final * lu), 0.0f, 1.0f);
-			float v = math::clamp((float)(pl.py + m_eff + s_final * lv), 0.0f, 1.0f);
+			Vec2d ruv = rotate_chart_uv(all_uvs[g], ch.width, ch.height, pl.rot);
+			float u = math::clamp((float)(pl.origin_u + s_final * ruv.x), 0.0f, 1.0f);
+			float v = math::clamp((float)(pl.origin_v + s_final * ruv.y), 0.0f, 1.0f);
 			m.uvs[all_slots[g]] = { u, v };
 		}
 	}
@@ -1905,8 +2381,10 @@ fn void? op_uv_unwrap_per_material(PolyMesh* m, double angle_deg = 45.0, double 
 	all_slots.tinit(est_corners + 16);
 	List {Vec2d} all_uvs;
 	all_uvs.tinit(est_corners + 16);
+	List {ChartTri} all_tris;
+	all_tris.tinit(m.tri_count() + 16);
 
-	segment_and_flatten_mesh(m, 0, angle_deg, &charts, &all_slots, &all_uvs);
+	segment_and_flatten_mesh(m, 0, angle_deg, &charts, &all_slots, &all_uvs, &all_tris);
 	if (charts.len() == 0) return;
 
 	m.uvs.reserve(est_corners);
@@ -1917,6 +2395,7 @@ fn void? op_uv_unwrap_per_material(PolyMesh* m, double angle_deg = 45.0, double 
 	UvChart[] chart_slice = charts.array_view();
 	sz[] slot_slice = all_slots.array_view();
 	Vec2d[] uv_slice = all_uvs.array_view();
+	ChartTri[] tri_slice = all_tris.array_view();
 
 	// Discover distinct materials in deterministic first-seen chart order.
 	HashMap {uint, sz} mat_to_group;
@@ -1941,7 +2420,7 @@ fn void? op_uv_unwrap_per_material(PolyMesh* m, double angle_deg = 45.0, double 
 	sz n_groups = group_counts.len();
 	if (n_groups <= 1)
 	{
-		pack_charts_into_unit_square(single[..], chart_slice, slot_slice, uv_slice, margin)!;
+		pack_charts_into_unit_square(single[..], chart_slice, slot_slice, uv_slice, tri_slice, margin)!;
 		return;
 	}
 
@@ -1964,7 +2443,7 @@ fn void? op_uv_unwrap_per_material(PolyMesh* m, double angle_deg = 45.0, double 
 	for (sz g = 0; g < n_groups; g++)
 	{
 		UvChart[] sub_charts = grouped[offsets[g] : group_counts[g]];
-		pack_charts_into_unit_square(single[..], sub_charts, slot_slice, uv_slice, margin)!;
+		pack_charts_into_unit_square(single[..], sub_charts, slot_slice, uv_slice, tri_slice, margin)!;
 	}
 }
 
@@ -1994,13 +2473,15 @@ fn void? op_atlas_pack(PolyMesh*[] meshes, double angle_deg = 45.0, double margi
 	all_slots.tinit(est_corners + 16);
 	List {Vec2d} all_uvs;
 	all_uvs.tinit(est_corners + 16);
+	List {ChartTri} all_tris;
+	all_tris.tinit(est_corners + 16);
 
 	foreach (mi, m : meshes)
 	{
 		if (m == null) continue;
 		m.uvs.clear();
 		if (m.faces.len() == 0 || m.verts.len() == 0) continue;
-		segment_and_flatten_mesh(m, mi, angle_deg, &charts, &all_slots, &all_uvs);
+		segment_and_flatten_mesh(m, mi, angle_deg, &charts, &all_slots, &all_uvs, &all_tris);
 	}
 
 	if (charts.len() == 0) return;
@@ -2023,7 +2504,7 @@ fn void? op_atlas_pack(PolyMesh*[] meshes, double angle_deg = 45.0, double margi
 
 	pack_charts_into_unit_square(
 		meshes, charts.array_view(),
-		all_slots.array_view(), all_uvs.array_view(), margin)!;
+		all_slots.array_view(), all_uvs.array_view(), all_tris.array_view(), margin)!;
 }
 
 enum UvSign : char @local

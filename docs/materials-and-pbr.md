@@ -304,7 +304,7 @@ Any scalar parameter inside a Tex-Pipe stage (such as `rough=`, `bump=`, or `mas
 Parts lacking UVs are automatically unwrapped when baked: single-material parts pack into `[0, 1]^2`, while **multi-material parts (and `--merge` multi-material scenes) automatically run per-material full-atlas UV packing** so each distinct material fills 100% of its own `[0, 1]^2` UV atlas rather than competing for space in one cramped shared layout. Parts that already have explicit UVs from `unwrap()`, `uv_project()`, or `atlas()` preserve their single-atlas layout untouched. Use explicit UV operators when you want custom seams, projection, or shared atlases:
 
 ```python
-mesh | unwrap(angle=45.0, margin=0.01)            # conformal LSCM unwrap + skyline pack into [0,1]^2
+mesh | unwrap(angle=45.0, margin=0.01)            # conformal LSCM unwrap + skyline/exact-shape pack into [0,1]^2
 mesh | uv_project(mode="box", scale=1.0, axis=y)  # parametric projection: "box", "planar", "cylindrical"
 atlas(parts=[], angle=45.0, margin=0.01)          # pack listed parts (or all visible) into a shared [0,1]^2 atlas
 ```

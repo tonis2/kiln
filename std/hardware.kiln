@@ -3,28 +3,25 @@
 
 # Hex-head bolt: beveled 6-sided head unioned with chamfered cylindrical shaft.
 # Seating face under the hex head rests at y = 0; head extends +Y, shaft -Y.
-def hex_bolt(r=0.04, head_h=0.05, shaft_r=0.022, shaft_h=0.14) =
+def hex_bolt(r=0.04, head_h=0.05, shaft_r=0.022, shaft_h=0.14, segs=16) =
   cyl(r, head_h, segs=6)
     | bevel(top_rim, min(r, head_h) * 0.20, segs=1)
     | move(0, head_h * 0.5, 0)
     | add(
-        cyl(shaft_r, shaft_h + head_h * 0.25, segs=16)
+        cyl(shaft_r, shaft_h + head_h * 0.25, segs=segs)
           | bevel(bottom_rim, min(shaft_r * 0.24, shaft_h * 0.15), segs=1)
           | move(0, (head_h * 0.25 - shaft_h) * 0.5, 0)
       )
 
 # Domed rivet head seated at y = 0, rising to +h.
-def rivet(r=0.025, h=0.018) =
-  lathe([
-    (0.0, 0.0),
-    (r, 0.0),
-    (r, h * 0.22),
-    (r * 0.94, h * 0.48),
-    (r * 0.78, h * 0.74),
-    (r * 0.52, h * 0.91),
-    (r * 0.24, h * 0.985),
-    (0.0, h)
-  ], segs=20)
+# `segs` = radial segments, `rings` = dome profile steps; segs=8, rings=2 suits distant low-poly props.
+def rivet(r=0.025, h=0.018, segs=20, rings=5) =
+  lathe(
+    [(0.0, 0.0), (r, 0.0), (r, h * 0.22)]
+      + [(r * cos(rad(i * 90.0 / rings)), h * 0.22 + h * 0.78 * sin(rad(i * 90.0 / rings))) for i in range(1, rings)]
+      + [(0.0, h)],
+    segs=segs
+  )
 
 # Flat circular washer with a central through-bore, centered at the origin.
 def washer(outer_r=0.055, inner_r=0.026, h=0.012, segs=20) =
@@ -32,11 +29,11 @@ def washer(outer_r=0.055, inner_r=0.026, h=0.012, segs=20) =
     | cut(cyl(inner_r, h * 2.5, segs=segs))
 
 # Chamfered hex nut with central bore, centered at the origin.
-def hex_nut(r=0.048, inner_r=0.024, h=0.036) =
+def hex_nut(r=0.048, inner_r=0.024, h=0.036, segs=16) =
   cyl(r, h, segs=6)
     | bevel(top_rim, min(r, h) * 0.14, segs=1)
     | bevel(bottom_rim, min(r, h) * 0.14, segs=1)
-    | cut(cyl(inner_r, h * 2.5, segs=16))
+    | cut(cyl(inner_r, h * 2.5, segs=segs))
 
 # Structural L-bracket with beveled sharp edges, centered around the origin.
 def bracket_l(w=0.25, h=0.25, d=0.16, t=0.035) =
@@ -45,31 +42,32 @@ def bracket_l(w=0.25, h=0.25, d=0.16, t=0.035) =
     | bevel(sharp, min(t, d) * 0.16, segs=1)
 
 # D-shaped industrial grab handle with rounded bends, feet seated at y = 0.
-def handle_bar(span=0.30, stand_h=0.06, bar_r=0.016) =
+# `segs` = bar cross-section sides, `bend_segs` = points per 90-degree bend (>= 2).
+def handle_bar(span=0.30, stand_h=0.06, bar_r=0.016, segs=12, bend_segs=5) =
   sweep(
-    [(cos(rad(i * 30)) * bar_r, sin(rad(i * 30)) * bar_r) for i in range(12)],
+    [(cos(rad(i * 360.0 / segs)) * bar_r, sin(rad(i * 360.0 / segs)) * bar_r) for i in range(segs)],
     [(-span * 0.5, 0.0, 0.0)]
       + [
           (
-            -span * 0.5 + min(stand_h * 0.48, span * 0.22) * (1.0 - cos(rad(i * 22.5))),
-            stand_h - min(stand_h * 0.48, span * 0.22) * (1.0 - sin(rad(i * 22.5))),
+            -span * 0.5 + min(stand_h * 0.48, span * 0.22) * (1.0 - cos(rad(i * 90.0 / (bend_segs - 1)))),
+            stand_h - min(stand_h * 0.48, span * 0.22) * (1.0 - sin(rad(i * 90.0 / (bend_segs - 1)))),
             0.0
           )
-          for i in range(5)
+          for i in range(bend_segs)
         ]
       + [
           (
-            span * 0.5 - min(stand_h * 0.48, span * 0.22) * (1.0 - sin(rad(i * 22.5))),
-            stand_h - min(stand_h * 0.48, span * 0.22) * (1.0 - cos(rad(i * 22.5))),
+            span * 0.5 - min(stand_h * 0.48, span * 0.22) * (1.0 - sin(rad(i * 90.0 / (bend_segs - 1)))),
+            stand_h - min(stand_h * 0.48, span * 0.22) * (1.0 - cos(rad(i * 90.0 / (bend_segs - 1)))),
             0.0
           )
-          for i in range(5)
+          for i in range(bend_segs)
         ]
       + [(span * 0.5, 0.0, 0.0)]
   )
 
 # Beveled crate latch hasp plate with hinge barrel and slotted clasp loop.
-def crate_latch(w=0.10, h=0.14, d=0.03) =
+def crate_latch(w=0.10, h=0.14, d=0.03, segs=12) =
   box(w, h, d * 0.50)
     | bevel(all, min(w, min(h, d)) * 0.12, segs=1)
     | add(
@@ -78,7 +76,7 @@ def crate_latch(w=0.10, h=0.14, d=0.03) =
           | move(0, -h * 0.04, d * 0.24)
       )
     | add(
-        cyl(d * 0.26, w * 0.78, segs=12, axis=x)
+        cyl(d * 0.26, w * 0.78, segs=segs, axis=x)
           | move(0, h * 0.34, d * 0.24)
       )
     | cut(box(w * 0.26, h * 0.24, d * 0.90), at=(0, -h * 0.16, d * 0.42))

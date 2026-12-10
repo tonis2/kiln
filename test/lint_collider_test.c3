@@ -1034,3 +1034,44 @@ d = box(0.4, 0.4, 0.4) | move(0, 0.2, 1.2) | collider("mesh")
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_lint_dense_detail_flags_tiny_high_poly_pieces()
+{
+	mesh::Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	// A 1 m crate with a separate (unwelded) 2 cm, 32x16 sphere merged in: the sphere is a tiny
+	// piece with ~1000x the crate's triangle density and most of the part's triangles.
+	PolyMesh crate = make_grounded_box(1.0, 1.0, 1.0);
+	PolyMesh knob = mesh::prim_sphere(0.02, 32, 16)!!;
+	defer knob.free();
+	mesh::op_move(&knob, 0.0, 0.5, 0.52);
+	crate.append(&knob);
+	scene.set_part("crate", crate);
+
+	SceneLintReport rep = mesh::lint_scene(&scene);
+	defer rep.free();
+	sz dense = 0;
+	foreach (iss : rep.issues)
+	{
+		if (iss.code != "dense_detail") continue;
+		dense++;
+		test::eq(iss.severity, "info");
+		test::eq(iss.part, "crate");
+	}
+	test::eq(dense, 1);
+
+	// The same knob at 6x4 segments (36 tris) stays under the minimum triangle count.
+	scene.free();
+	scene.init(mem);
+	PolyMesh crate2 = make_grounded_box(1.0, 1.0, 1.0);
+	PolyMesh knob2 = mesh::prim_sphere(0.02, 6, 4)!!;
+	defer knob2.free();
+	mesh::op_move(&knob2, 0.0, 0.5, 0.52);
+	crate2.append(&knob2);
+	scene.set_part("crate", crate2);
+	SceneLintReport rep2 = mesh::lint_scene(&scene);
+	defer rep2.free();
+	foreach (iss : rep2.issues) test::ne(iss.code, "dense_detail");
+}

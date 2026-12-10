@@ -26,7 +26,11 @@ excuse BAKE_EMPTY_SCENE, BAKE_PART_NOT_FOUND, BAKE_TEXTURE_NOT_FOUND;
 fn uint mesh::MatId.hash(self) @inline => ((uint)self).hash();
 
 const double DEFAULT_UNWRAP_ANGLE_DEG @local = 45.0;
-const double DEFAULT_UNWRAP_MARGIN @local = 0.01;
+// Auto gutter targets ~4 texels (one 4x4 KTX2 block) so seams stay bleed-free without
+// starving small charts or wasting atlas area at 1024-4096px.
+const double AUTO_GUTTER_TEXELS @local = 4.0;
+const double AUTO_MARGIN_MIN @local = 0.003;
+const double AUTO_MARGIN_MAX @local = 0.010;
 
 <* Cache of baked UV-space geometry maps keyed by mesh, occluder scene, and bake-options hash. *>
 struct BakeCache
@@ -63,7 +67,7 @@ struct SceneBakeOptions
 	BakeOptions bake;                    // geometry map bake settings (res, AO, sharp edges, dilation)
 	SynthOptions synth;                  // PBR synthesis settings (bump strength, gutter, threads)
 	double unwrap_angle_deg;             // auto-unwrap chart angle threshold (`<= 0` -> `45.0`)
-	double unwrap_margin;                // auto-unwrap UV gutter margin (`<= 0` -> `0.01`)
+	double unwrap_margin;                // auto-unwrap UV gutter margin (`<= 0` -> ~4 texels for bake res)
 	String part_name;                    // empty = bake all visible parts; non-empty = isolate that part
 	bool merge_all;                      // when true and `part_name` empty, merge visible parts into `"merged"`
 	bool skip_flat_materials;            // when true, skip synthesizing maps for materials absent from `shaders`
@@ -650,8 +654,10 @@ fn BakedScene? bake_scene(
 		return BAKE_INVALID_ARGS~;
 	}
 
+	uint bake_res = opts.bake.res > 0 ? math::clamp(opts.bake.res, MIN_BAKE_RES, MAX_BAKE_RES) : DEFAULT_BAKE_RES;
+	double auto_margin = math::clamp(AUTO_GUTTER_TEXELS / (double)bake_res, AUTO_MARGIN_MIN, AUTO_MARGIN_MAX);
 	double unwrap_angle = opts.unwrap_angle_deg > 0.0 ? opts.unwrap_angle_deg : DEFAULT_UNWRAP_ANGLE_DEG;
-	double unwrap_margin = opts.unwrap_margin > 0.0 ? opts.unwrap_margin : DEFAULT_UNWRAP_MARGIN;
+	double unwrap_margin = opts.unwrap_margin > 0.0 ? opts.unwrap_margin : auto_margin;
 
 	BakedScene baked;
 	baked.init(allocator);
