@@ -766,7 +766,8 @@ fn void test_compute_tangents_unwrapped_and_fallback()
 		test::eq_approx(t4.w, 1.0f, delta: 1e-6f);
 	}
 
-	// 3. Handedness sign check: right-handed UVs give w = +1, mirrored UVs give w = -1.
+	// 3. Handedness sign check under glTF 2.0 / OpenGL convention (B = cross(N, T) * w = -dP/dv).
+	// Planar Y projection sets u = +X and v = -Z, so N = +Y, T = +X, N x T = -Z, while -dP/dv = +Z -> w = -1.
 	PolyMesh quad = mesh::prim_plane(1.0, 1.0)!!;
 	defer quad.free();
 	mesh::op_uv_project(&quad, PLANAR, scale: 1.0, axis: Y)!!;
@@ -775,22 +776,36 @@ fn void test_compute_tangents_unwrapped_and_fallback()
 	defer tri_pos.free();
 	mesh::compute_tangents(&tri_pos);
 	@assert_valid_tangents(&tri_pos);
-	foreach (t4 : tri_pos.tangents)
+	for (sz i = 0; i < tri_pos.tangents.len(); i++)
 	{
+		Vec4f t4 = tri_pos.tangents[i];
+		Vec3f n = tri_pos.normals[i];
+		Vec3f t = { t4.x, t4.y, t4.z };
+		Vec3f b = n.cross(t) * t4.w;
 		test::eq_approx(t4.x, 1.0f, delta: 1e-4f);
-		test::eq_approx(t4.w, 1.0f, delta: 1e-6f);
+		test::eq_approx(t4.w, -1.0f, delta: 1e-6f);
+		test::eq_approx(b.x, 0.0f, delta: 1e-4f);
+		test::eq_approx(b.y, 0.0f, delta: 1e-4f);
+		test::eq_approx(b.z, 1.0f, delta: 1e-4f);
 	}
 
-	// Flip U on the quad to invert UV handedness -> w must become -1.0f.
+	// Flip U on the quad to invert UV handedness -> w flips to +1.0f while B = -dP/dv stays +Z.
 	foreach (&uv : quad.uvs) uv.x = -uv.x;
 	TriMesh tri_neg = quad.triangulate(mem);
 	defer tri_neg.free();
 	mesh::compute_tangents(&tri_neg);
 	@assert_valid_tangents(&tri_neg);
-	foreach (t4 : tri_neg.tangents)
+	for (sz i = 0; i < tri_neg.tangents.len(); i++)
 	{
+		Vec4f t4 = tri_neg.tangents[i];
+		Vec3f n = tri_neg.normals[i];
+		Vec3f t = { t4.x, t4.y, t4.z };
+		Vec3f b = n.cross(t) * t4.w;
 		test::eq_approx(t4.x, -1.0f, delta: 1e-4f);
-		test::eq_approx(t4.w, -1.0f, delta: 1e-6f);
+		test::eq_approx(t4.w, 1.0f, delta: 1e-6f);
+		test::eq_approx(b.x, 0.0f, delta: 1e-4f);
+		test::eq_approx(b.y, 0.0f, delta: 1e-4f);
+		test::eq_approx(b.z, 1.0f, delta: 1e-4f);
 	}
 
 	// 4. Degenerate (all-zero) UVs must cleanly fall back to orthonormal unit tangents with w = +1.
@@ -1061,6 +1076,294 @@ fn void test_uv_unwrap_per_material_args_empty_and_no_leaks()
 	single.free();
 	box.free();
 	empty.free();
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}
+
+macro sz @count_smooth_region_seams(PolyMesh* m, double min_z, double max_abs_x, double min_ndot)
+{
+	sz count = 0;
+	@pool()
+	{
+		sz fc = m.faces.len();
+		HashMap {ulong, sz} edge_head;
+		edge_head.tinit(m.face_verts.len() + 16);
+		List {TestEdgeUse} uses;
+		uses.tinit(m.face_verts.len() + 16);
+
+		for (sz fi = 0; fi < fc; fi++)
+		{
+			Face f = m.faces[fi];
+			for (sz k = 0; k < f.count; k++)
+			{
+				sz s0 = f.start + k;
+				sz s1 = f.start + (k + 1) % f.count;
+				uint v0 = m.face_verts[s0];
+				uint v1 = m.face_verts[s1];
+				if (v0 == v1) continue;
+				uint lo = v0 < v1 ? v0 : v1;
+				uint hi = v0 < v1 ? v1 : v0;
+				Vec2f uv_lo = v0 < v1 ? m.uvs[s0] : m.uvs[s1];
+				Vec2f uv_hi = v0 < v1 ? m.uvs[s1] : m.uvs[s0];
+				ulong key = ((ulong)lo << 32) | (ulong)hi;
+
+				sz prev = edge_head[key] ?? -1;
+				sz idx = uses.len();
+				uses.push({ .face_idx = fi, .uv_lo = uv_lo, .uv_hi = uv_hi, .next = prev });
+				edge_head[key] = idx;
+			}
+		}
+
+		for (sz fi = 0; fi < fc; fi++)
+		{
+			Face f = m.faces[fi];
+			for (sz k = 0; k < f.count; k++)
+			{
+				sz s0 = f.start + k;
+				sz s1 = f.start + (k + 1) % f.count;
+				uint v0 = m.face_verts[s0];
+				uint v1 = m.face_verts[s1];
+				if (v0 == v1) continue;
+				uint lo = v0 < v1 ? v0 : v1;
+				uint hi = v0 < v1 ? v1 : v0;
+				Vec2f uv_lo = v0 < v1 ? m.uvs[s0] : m.uvs[s1];
+				Vec2f uv_hi = v0 < v1 ? m.uvs[s1] : m.uvs[s0];
+				ulong key = ((ulong)lo << 32) | (ulong)hi;
+
+				for (sz u_idx = edge_head[key] ?? -1; u_idx >= 0; u_idx = uses[u_idx].next)
+				{
+					TestEdgeUse u = uses[u_idx];
+					if (u.face_idx <= fi) continue;
+					if (@uv_near(uv_lo, u.uv_lo) && @uv_near(uv_hi, u.uv_hi)) continue;
+
+					Vec3d mid = (m.verts[v0] + m.verts[v1]) * 0.5;
+					double ndot = m.face_normal(fi).dot(m.face_normal(u.face_idx));
+					if (mid.z > min_z && math::abs(mid.x) < max_abs_x && ndot > min_ndot)
+					{
+						count++;
+					}
+				}
+			}
+		}
+	};
+	return count;
+}
+
+fn void test_compute_tangents_gltf_opengl_handedness()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	// 1. Front-facing +Z quad with glTF top-left UVs: u increases along +X, v increases along -Y.
+	// OpenGL normal maps encode +G pointing UP the image (-dP/dv = +Y), so T = (+1,0,0), w = +1,
+	// and B = cross(N, T) * w = (0, +1, 0).
+	PolyMesh quad;
+	quad.init(&tracker);
+	quad.add_vert({ 0.0, 0.0, 0.0 });
+	quad.add_vert({ 1.0, 0.0, 0.0 });
+	quad.add_vert({ 1.0, 1.0, 0.0 });
+	quad.add_vert({ 0.0, 1.0, 0.0 });
+	quad.add_face({ 0, 1, 2, 3 });
+	quad.uvs.push({ 0.0f, 1.0f });
+	quad.uvs.push({ 1.0f, 1.0f });
+	quad.uvs.push({ 1.0f, 0.0f });
+	quad.uvs.push({ 0.0f, 0.0f });
+
+	TriMesh tri_std = quad.triangulate(&tracker);
+	mesh::compute_tangents(&tri_std);
+	@assert_valid_tangents(&tri_std);
+
+	for (sz i = 0; i < tri_std.tangents.len(); i++)
+	{
+		Vec4f t4 = tri_std.tangents[i];
+		Vec3f n = tri_std.normals[i];
+		Vec3f t = { t4.x, t4.y, t4.z };
+		Vec3f b = n.cross(t) * t4.w;
+
+		test::eq_approx(n.z, 1.0f, delta: 1e-4f);
+		test::eq_approx(t.x, 1.0f, delta: 1e-4f);
+		test::eq_approx(t.y, 0.0f, delta: 1e-4f);
+		test::eq_approx(t.z, 0.0f, delta: 1e-4f);
+		test::eq_approx(t4.w, 1.0f, delta: 1e-6f);
+		test::eq_approx(b.x, 0.0f, delta: 1e-4f);
+		test::eq_approx(b.y, 1.0f, delta: 1e-4f);
+		test::eq_approx(b.z, 0.0f, delta: 1e-4f);
+	}
+	tri_std.free();
+
+	// 2. Mirrored UV quad: u increases along -X, v still increases along -Y.
+	// T flips to (-1, 0, 0) and w flips to -1 so B = cross(N, T) * w stays (0, +1, 0).
+	quad.uvs[0] = { 1.0f, 1.0f };
+	quad.uvs[1] = { 0.0f, 1.0f };
+	quad.uvs[2] = { 0.0f, 0.0f };
+	quad.uvs[3] = { 1.0f, 0.0f };
+
+	TriMesh tri_mirror = quad.triangulate(&tracker);
+	mesh::compute_tangents(&tri_mirror);
+	@assert_valid_tangents(&tri_mirror);
+
+	for (sz i = 0; i < tri_mirror.tangents.len(); i++)
+	{
+		Vec4f t4 = tri_mirror.tangents[i];
+		Vec3f n = tri_mirror.normals[i];
+		Vec3f t = { t4.x, t4.y, t4.z };
+		Vec3f b = n.cross(t) * t4.w;
+
+		test::eq_approx(t.x, -1.0f, delta: 1e-4f);
+		test::eq_approx(t.y, 0.0f, delta: 1e-4f);
+		test::eq_approx(t.z, 0.0f, delta: 1e-4f);
+		test::eq_approx(t4.w, -1.0f, delta: 1e-6f);
+		test::eq_approx(b.x, 0.0f, delta: 1e-4f);
+		test::eq_approx(b.y, 1.0f, delta: 1e-4f);
+		test::eq_approx(b.z, 0.0f, delta: 1e-4f);
+	}
+	tri_mirror.free();
+
+	// 3. 90-degree rotated UV island on +Z quad: u along +Y, v along +X -> -dP/dv = (-1, 0, 0).
+	quad.uvs[0] = { 0.0f, 0.0f };
+	quad.uvs[1] = { 0.0f, 1.0f };
+	quad.uvs[2] = { 1.0f, 1.0f };
+	quad.uvs[3] = { 1.0f, 0.0f };
+
+	TriMesh tri_rot = quad.triangulate(&tracker);
+	mesh::compute_tangents(&tri_rot);
+	@assert_valid_tangents(&tri_rot);
+
+	for (sz i = 0; i < tri_rot.tangents.len(); i++)
+	{
+		Vec4f t4 = tri_rot.tangents[i];
+		Vec3f n = tri_rot.normals[i];
+		Vec3f t = { t4.x, t4.y, t4.z };
+		Vec3f b = n.cross(t) * t4.w;
+
+		test::eq_approx(t.x, 0.0f, delta: 1e-4f);
+		test::eq_approx(t.y, 1.0f, delta: 1e-4f);
+		test::eq_approx(t.z, 0.0f, delta: 1e-4f);
+		test::eq_approx(t4.w, 1.0f, delta: 1e-6f);
+		test::eq_approx(b.x, -1.0f, delta: 1e-4f);
+		test::eq_approx(b.y, 0.0f, delta: 1e-4f);
+		test::eq_approx(b.z, 0.0f, delta: 1e-4f);
+	}
+	tri_rot.free();
+	quad.free();
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}
+
+fn void test_uv_unwrap_front_hemisphere_seam_free()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	// 1. UV sphere + icosphere: entire center-front region (z > 0.5, |x| < 0.5) must be seam-free.
+	PolyMesh sphere = mesh::prim_sphere(1.0, segs: 24, rings: 16, allocator: &tracker)!!;
+	mesh::op_uv_unwrap(&sphere)!!;
+	@assert_valid_unwrap(&sphere, 0.25);
+	test::eq(@count_smooth_region_seams(&sphere, 0.5, 0.5, 0.707), 0);
+	sphere.free();
+
+	PolyMesh ico = mesh::prim_icosphere(1.0, subdiv: 2, allocator: &tracker)!!;
+	mesh::op_uv_unwrap(&ico)!!;
+	@assert_valid_unwrap(&ico, 0.25);
+	test::eq(@count_smooth_region_seams(&ico, 0.5, 0.5, 0.707), 0);
+	ico.free();
+
+	// 2. Revolved hemisphere dome with collar (diving helmet crown profile): front face & brow seam-free.
+	PolyMesh dome;
+	dome.init(&tracker);
+	int segs = 24;
+	int dome_rings = 10;
+	double step = (2.0 * math::PI) / (double)segs;
+
+	// Bottom pole + skirt base ring (y = 0) + dome rings (y = 0.3..1.3) + top pole.
+	uint bot_pole = dome.add_vert({ 0.0, 0.0, 0.0 });
+	for (int j = 0; j < segs; j++)
+	{
+		double theta = step * (double)j;
+		dome.add_vert({ math::cos(theta), 0.0, -math::sin(theta) });
+	}
+	for (int r = 0; r < dome_rings; r++)
+	{
+		double elev = (math::HALF_PI * (double)r) / (double)dome_rings;
+		double rad = math::cos(elev);
+		double y = 0.3 + math::sin(elev);
+		for (int j = 0; j < segs; j++)
+		{
+			double theta = step * (double)j;
+			dome.add_vert({ rad * math::cos(theta), y, -rad * math::sin(theta) });
+		}
+	}
+	uint top_pole = dome.add_vert({ 0.0, 1.3, 0.0 });
+
+	// Bottom cap fan (-Y), cylindrical skirt + curved dome quad rings, top pole fan (+Y).
+	for (int j = 0; j < segs; j++)
+	{
+		uint jn = (uint)((j + 1) % segs);
+		dome.add_face({ bot_pole, 1 + jn, 1 + (uint)j });
+	}
+	int total_rings = dome_rings + 1;
+	for (int r = 0; r + 1 < total_rings; r++)
+	{
+		uint lo = 1 + (uint)(r * segs);
+		uint hi = 1 + (uint)((r + 1) * segs);
+		for (int j = 0; j < segs; j++)
+		{
+			uint jn = (uint)((j + 1) % segs);
+			dome.add_face({ lo + (uint)j, lo + jn, hi + jn, hi + (uint)j });
+		}
+	}
+	uint top_ring = 1 + (uint)((total_rings - 1) * segs);
+	for (int j = 0; j < segs; j++)
+	{
+		uint jn = (uint)((j + 1) % segs);
+		dome.add_face({ top_pole, top_ring + (uint)j, top_ring + jn });
+	}
+
+	mesh::op_uv_unwrap(&dome)!!;
+	@assert_valid_unwrap(&dome, 0.25);
+	test::eq(@count_smooth_region_seams(&dome, 0.5, 0.5, 0.707), 0);
+	dome.free();
+
+	// 3. Open curved annular dome crown (euler == 0 -> directly exercises `split_chart_and_recurse`):
+	// front/back split along z = mean.z keeps the entire front half (z > 0.05) 100% seam-free.
+	PolyMesh annulus;
+	annulus.init(&tracker);
+	int ann_rings = 4;
+	for (int r = 0; r <= ann_rings; r++)
+	{
+		double elev = kmath::deg_to_rad(55.0 + 25.0 * (double)r / (double)ann_rings);
+		double rad = math::cos(elev);
+		double y = math::sin(elev);
+		for (int j = 0; j < segs; j++)
+		{
+			double theta = step * (double)j;
+			annulus.add_vert({ rad * math::cos(theta), y, -rad * math::sin(theta) });
+		}
+	}
+	for (int r = 0; r < ann_rings; r++)
+	{
+		uint lo = (uint)(r * segs);
+		uint hi = (uint)((r + 1) * segs);
+		for (int j = 0; j < segs; j++)
+		{
+			uint jn = (uint)((j + 1) % segs);
+			annulus.add_face({ lo + (uint)j, lo + jn, hi + jn, hi + (uint)j });
+		}
+	}
+
+	mesh::op_uv_unwrap(&annulus)!!;
+	@assert_valid_unwrap(&annulus, 0.25);
+	test::eq(@count_smooth_region_seams(&annulus, 0.05, 10.0, 0.5), 0);
+	List {UvIslandBox} ann_islands;
+	ann_islands.init(&tracker);
+	@extract_uv_islands(&annulus, &ann_islands);
+	test::eq(ann_islands.len(), 2);
+	ann_islands.free();
+	annulus.free();
 
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), 0);

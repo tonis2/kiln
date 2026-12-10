@@ -29,7 +29,7 @@ excuse BAKE_NO_UVS;
 const uint MIN_BAKE_RES = 32;
 
 <* Maximum supported bake resolution in texels. *>
-const uint MAX_BAKE_RES = 2048;
+const uint MAX_BAKE_RES = 4096;
 
 <* Default bake resolution when `BakeOptions.res == 0`. *>
 const uint DEFAULT_BAKE_RES = 512;
@@ -47,9 +47,9 @@ const sz MAX_CONTACT_TRIS @local = 16;
 <* Configuration options for UV-space geometry map baking. *>
 struct BakeOptions
 {
-	uint res;                    // 0 -> DEFAULT_BAKE_RES (clamped 32..2048)
+	uint res;                    // 0 -> DEFAULT_BAKE_RES (clamped 32..4096)
 	uint ao_samples;             // 0 -> 32; set `disable_ao = true` to skip ray AO
-	bool disable_ao;             // true skips BVH AO raytracing (sets ao = 1.0)
+	bool disable_ao;             // true skips BVH AO raytracing (sets ao = 1.0, contact_ao = 1.0)
 	float ao_radius;             // <= 0 -> auto 0.35 * bbox_diag
 	bool bake_thickness;         // true raytraces inverted-normal hemisphere thickness
 	float thickness_radius;      // <= 0 -> auto 0.35 * bbox_diag
@@ -99,6 +99,7 @@ struct EdgeAccel @local
 struct AoResult @local
 {
 	float ao;
+	float contact_ao;
 	Vec3f bent_normal;
 }
 
@@ -760,7 +761,8 @@ fn double rasterize_uv_attributes(
 			{
 				float inv_det = 1.0f / det;
 				tri_t = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
-				tri_b = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
+				// Negate dP/dv so fallback bitangent matches glTF/OpenGL green-up (-V).
+				tri_b = (dp1 * duv2.x - dp2 * duv1.x) * inv_det;
 				has_tri_uv_tb = true;
 			}
 		}
@@ -1247,7 +1249,9 @@ fn AoResult compute_texel_ao(
 	Vec3f ray_origin = pos + n * bias;
 	float min_hit = bias * 0.5f;
 	float d_back = math::max(1e-4f, bias * 0.25f);
+	float contact_radius = math::max(bias * 4.0f, ao_radius * 0.18f);
 	float occ = 0.0f;
+	float contact_occ = 0.0f;
 	Vec3f bent_sum = { 0, 0, 0 };
 
 	for (uint k = 0; k < samples; k++)
@@ -1301,11 +1305,18 @@ fn AoResult compute_texel_ao(
 		{
 			bent_sum += dir;
 		}
+
+		if (hit_any && best_dist < contact_radius)
+		{
+			float c_atten = 1.0f - best_dist / contact_radius;
+			contact_occ += c_atten * c_atten;
+		}
 	}
 
 	Vec3f bent_n = bent_sum.dot(bent_sum) > 1e-6f ? kmath::vec3f_safe_norm(bent_sum) : n;
 	return {
 		.ao = math::clamp(1.0f - occ / (float)samples, 0.0f, 1.0f),
+		.contact_ao = math::clamp(1.0f - contact_occ / (float)samples, 0.0f, 1.0f),
 		.bent_normal = bent_n,
 	};
 }
@@ -1374,15 +1385,18 @@ fn void bake_scanline_band(BakeWorkerCtx* ctx) @local
 			Vec3f n = maps.normal[idx];
 
 			float ao = 1.0f;
+			float contact_ao = 1.0f;
 			Vec3f bent_n = n;
 			if (ctx.bvh != null && ctx.ao_samples > 0)
 			{
 				AoResult ao_res = compute_texel_ao(
 					ctx.bvh, pos, n, x, y, ctx.ao_samples, ctx.ao_radius, ctx.ao_bias);
 				ao = ao_res.ao;
+				contact_ao = ao_res.contact_ao;
 				bent_n = ao_res.bent_normal;
 			}
 			maps.ao[idx] = ao;
+			maps.contact_ao[idx] = contact_ao;
 			maps.bent_normal[idx] = bent_n;
 
 			if (ctx.bake_thickness && ctx.bvh != null)
@@ -1460,6 +1474,7 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 				float tan_w_sum = 0.0f;
 				Vec3f bbox_sum = { 0, 0, 0 };
 				float ao_sum = 0.0f;
+				float contact_ao_sum = 0.0f;
 				float thick_sum = 0.0f;
 				float wear_sum = 0.0f;
 				float cav_sum = 0.0f;
@@ -1489,6 +1504,7 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 						tan_w_sum += nt.w;
 						bbox_sum += maps.bbox_norm[n_idx];
 						ao_sum += maps.ao[n_idx];
+						contact_ao_sum += maps.contact_ao[n_idx];
 						if (has_thickness) thick_sum += maps.thickness[n_idx];
 						wear_sum += maps.edge_wear[n_idx];
 						cav_sum += maps.cavity[n_idx];
@@ -1522,6 +1538,7 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 
 				maps.bbox_norm[idx] = bbox_sum * inv;
 				maps.ao[idx] = ao_sum * inv;
+				maps.contact_ao[idx] = contact_ao_sum * inv;
 				if (has_thickness) maps.thickness[idx] = thick_sum * inv;
 				maps.edge_wear[idx] = wear_sum * inv;
 				maps.cavity[idx] = cav_sum * inv;

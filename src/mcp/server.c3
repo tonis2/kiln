@@ -69,8 +69,9 @@ const String SCHEMA_EVAL @private =
 	`"export_path":{"type":"string","description":"Optional .glb path to export immediately when eval succeeds."},`
 	`"merge":{"type":"boolean","description":"Merge all visible parts into one glTF mesh/node when exporting (default false)."},`
 	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","coacd","mesh","auto"],"description":"Optional KHR_physics_rigid_bodies collider mode for .glb export (default 'none')."},`
-	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..2048; 0 disables baking, default 0)."},`
+	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 disables baking, default 0)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
+	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
 	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv"],"description":"Preview output channel (default shaded; non-shaded channels auto-bake)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps (albedo, orm, normal, emissive)."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."}`
@@ -91,8 +92,9 @@ const String SCHEMA_EXPORT @private =
 	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","coacd","mesh","auto"],"description":"Optional KHR_physics_rigid_bodies collider mode for .glb export (default 'none')."},`
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
 	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."},`
-	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..2048; 0 exports flat materials, default 0)."},`
+	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 exports flat materials, default 0)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
+	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
 	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv"],"description":"Preview channel for preview_path (default shaded)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps alongside the .glb."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."}`
@@ -320,6 +322,22 @@ fn int? opt_int(Object* args, String key, int fallback, DString* detail) @privat
 	if (catch val)
 	{
 		detail.appendf("argument `%s` must be an integer", key);
+		return TOOL_BAD_ARGS~;
+	}
+	return val;
+}
+
+fn double? opt_float(Object* args, String key, double fallback, DString* detail) @private
+{
+	if (args == null || !args.has_key(key)) return fallback;
+	if (try obj = args.get(key))
+	{
+		if (obj.is_null()) return fallback;
+	}
+	double? val = args.get_float(key);
+	if (catch val)
+	{
+		detail.appendf("argument `%s` must be a number", key);
 		return TOOL_BAD_ARGS~;
 	}
 	return val;
@@ -703,6 +721,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	String collider_str = opt_string(args, "collider", "none", detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
 	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
+	double ao_in_albedo = opt_float(args, "ao_in_albedo", 0.30, detail)!;
 	String channel_str = opt_string(args, "channel", "shaded", detail)!;
 	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
 	String preset_str = opt_string(args, "preset", "", detail)!;
@@ -738,6 +757,11 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	if (ao_samples < 0)
 	{
 		detail.append_string("`ao_samples` must be a non-negative integer");
+		return TOOL_BAD_ARGS~;
+	}
+	if (!math::is_finite(ao_in_albedo) || ao_in_albedo < 0.0 || ao_in_albedo > 1.0)
+	{
+		detail.append_string("`ao_in_albedo` must be a number in 0..1");
 		return TOOL_BAD_ARGS~;
 	}
 
@@ -791,6 +815,9 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 				.res = actual_baked_res,
 				.ao_samples = ao_samples > 0 ? (uint)ao_samples : 0,
 				.disable_ao = (ao_samples == 0),
+			},
+			.synth = {
+				.ao_in_albedo = (float)ao_in_albedo,
 			},
 			.merge_all = (resolved_export_path.len > 0 && merge),
 			.override_shader = has_override ? &override_prog : null,
@@ -1001,6 +1028,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	String view_str = opt_string(args, "view", "quad", detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
 	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
+	double ao_in_albedo = opt_float(args, "ao_in_albedo", 0.30, detail)!;
 	String channel_str = opt_string(args, "channel", "shaded", detail)!;
 	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
 	String preset_str = opt_string(args, "preset", "", detail)!;
@@ -1031,6 +1059,11 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	if (ao_samples < 0)
 	{
 		detail.append_string("`ao_samples` must be a non-negative integer");
+		return TOOL_BAD_ARGS~;
+	}
+	if (!math::is_finite(ao_in_albedo) || ao_in_albedo < 0.0 || ao_in_albedo > 1.0)
+	{
+		detail.append_string("`ao_in_albedo` must be a number in 0..1");
 		return TOOL_BAD_ARGS~;
 	}
 
@@ -1079,6 +1112,9 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 				.res = actual_baked_res,
 				.ao_samples = ao_samples > 0 ? (uint)ao_samples : 0,
 				.disable_ao = (ao_samples == 0),
+			},
+			.synth = {
+				.ao_in_albedo = (float)ao_in_albedo,
 			},
 			.part_name = part_name,
 			.merge_all = merge,

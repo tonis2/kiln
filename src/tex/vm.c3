@@ -69,6 +69,7 @@ enum TexOpKind : char
 	LOAD_BENT_NY,
 	LOAD_BENT_NZ,
 	LOAD_AO,
+	LOAD_CONTACT_AO,
 	LOAD_THICKNESS,
 	LOAD_EDGE_WEAR,
 	LOAD_CAVITY,
@@ -83,6 +84,7 @@ enum TexOpKind : char
 	EVAL_VORONOI,
 	EVAL_PLANKS,
 	EVAL_CRACKS,
+	EVAL_WOOD_GRAIN,
 	LOAD_PAT_FIELD,
 	ADD,
 	SUB,
@@ -131,6 +133,10 @@ enum TexOpKind : char
 	NOISE_SCRATCHES,
 	NOISE_DRIPS,
 	NOISE_CELL_ID,
+	NOISE_FBM_ANISO,
+	NOISE_HAMMERED,
+	NOISE_MICRO_PITTING,
+	NOISE_GRUNGE,
 	PUSH_COLOR,
 	PACK_RGB,
 	PACK_RGBA,
@@ -327,6 +333,10 @@ struct TexLayer
 	TexExprRef height;
 	<* Additive height offset (`bump` / `amount` / `depth`). *>
 	TexExprRef bump;
+	<* High-frequency micro-detail bump combined over macro `height` normal via RNM (`detail` / `detail_bump`). *>
+	TexExprRef detail_bump;
+	<* Per-texel normal map strength multiplier (`normal_strength`). *>
+	TexExprRef normal_strength;
 	<* Opacity factor (`alpha` / `value`). *>
 	TexExprRef alpha;
 	<* Ambient occlusion multiplier (`ao`). *>
@@ -384,6 +394,10 @@ struct TexProgram
 	bool is_procedural;
 	<* True when any instruction reads `LOAD_THICKNESS`, enabling lazy thickness baking. *>
 	bool uses_thickness;
+	<* True when any stage assigns `detail` / `detail_bump`, enabling Pass 2 RNM micro-normal synthesis. *>
+	bool uses_detail_bump;
+	<* True when any stage assigns `normal_strength`, enabling per-texel normal scaling. *>
+	bool uses_normal_strength;
 }
 
 <*
@@ -454,6 +468,8 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.seed = self.seed;
 	copy.is_procedural = self.is_procedural;
 	copy.uses_thickness = self.uses_thickness;
+	copy.uses_detail_bump = self.uses_detail_bump;
+	copy.uses_normal_strength = self.uses_normal_strength;
 
 	if (self.code.len() > 0) copy.code.push_all(self.code.array_view());
 	if (self.layers.len() > 0) copy.layers.push_all(self.layers.array_view());
@@ -898,6 +914,8 @@ fn void exec_code_slice(
 				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.bent_normal.z;
 			case LOAD_AO:
 				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.ao;
+			case LOAD_CONTACT_AO:
+				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.contact_ao;
 			case LOAD_THICKNESS:
 				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.thickness;
 			case LOAD_EDGE_WEAR:
@@ -1010,6 +1028,32 @@ fn void exec_code_slice(
 						vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
 						vm.sstack[b + 3], (int)math::round(vm.sstack[b + 4]),
 						seed + s_off + (uint)(ins.aux >> 3));
+					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
+					{
+						vm.pregs[ins.target] = pat;
+					}
+					else if (vm.sp < (int)TEX_VM_STACK_CAP)
+					{
+						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
+					}
+				}
+			case EVAL_WOOD_GRAIN:
+				if (vm.sp >= 5)
+				{
+					vm.sp -= 5;
+					int b = vm.sp;
+					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 4]));
+					Vec4f wg = kmath::wood_grain3(
+						cur_pos,
+						vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+						seed + s_off + (uint)(ins.aux >> 3));
+					PatternSample pat = {
+						.height = wg.y,
+						.mask = wg.z,
+						.cell_id = wg.x,
+						.edge_dist = wg.w,
+						.tilt = (wg.x - 0.5f) * 2.0f,
+					};
 					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
 					{
 						vm.pregs[ins.target] = pat;
@@ -1257,6 +1301,43 @@ fn void exec_code_slice(
 					vm.sp--;
 					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
 					vm.sstack[vm.sp - 1] = kmath::worley_cell3(cur_pos * vm.sstack[vm.sp - 1], seed + s_off + (uint)ins.aux).y;
+				}
+			case NOISE_FBM_ANISO:
+				if (vm.sp >= 5)
+				{
+					vm.sp -= 4;
+					int b = vm.sp - 1;
+					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 4]));
+					vm.sstack[b] = kmath::fbm_aniso3(
+						cur_pos,
+						{ vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] },
+						(int)math::round(vm.sstack[b + 3]),
+						seed + s_off + (uint)ins.aux);
+				}
+			case NOISE_HAMMERED:
+				if (vm.sp >= 3)
+				{
+					vm.sp -= 2;
+					int b = vm.sp - 1;
+					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 2]));
+					vm.sstack[b] = kmath::hammered3(
+						cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], seed + s_off + (uint)ins.aux);
+				}
+			case NOISE_MICRO_PITTING:
+				if (vm.sp >= 3)
+				{
+					vm.sp -= 2;
+					int b = vm.sp - 1;
+					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 2]));
+					vm.sstack[b] = kmath::micro_pitting3(
+						cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], seed + s_off + (uint)ins.aux);
+				}
+			case NOISE_GRUNGE:
+				if (vm.sp >= 2)
+				{
+					vm.sp--;
+					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
+					vm.sstack[vm.sp - 1] = kmath::grunge_stains3(cur_pos, vm.sstack[vm.sp - 1], seed + s_off + (uint)ins.aux);
 				}
 
 			case PUSH_COLOR:
@@ -1565,6 +1646,8 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				s.metallic = math::clamp(eval_scalar_ref(self, layer.metal, ctx, &vm, 0.0f), 0.0f, 1.0f);
 				s.ao = math::clamp(eval_scalar_ref(self, layer.ao, ctx, &vm, 1.0f), 0.0f, 1.0f);
 				s.height = eval_scalar_ref(self, layer.height, ctx, &vm, 0.0f) + eval_scalar_ref(self, layer.bump, ctx, &vm, 0.0f);
+				s.detail_bump = eval_scalar_ref(self, layer.detail_bump, ctx, &vm, 0.0f);
+				s.normal_strength = math::clamp(eval_scalar_ref(self, layer.normal_strength, ctx, &vm, 1.0f), 0.0f, 8.0f);
 				s.emissive = { 0, 0, 0 };
 				s.emissive_strength = 0.0f;
 				if (layer.color_b.valid)
@@ -1588,6 +1671,7 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				if (layer.param_d.valid) pp.grime = eval_scalar_ref(self, layer.param_d, ctx, &vm, pp.grime);
 				if (layer.param_e.valid) pp.scratches = eval_scalar_ref(self, layer.param_e, ctx, &vm, pp.scratches);
 				*s = eval_preset(ctx, &pp);
+				if (s.normal_strength <= 0.0f) s.normal_strength = 1.0f;
 
 			case MAT_COPY:
 				uint src_idx = layer.src_mat_reg < (uint)TEX_VM_MREG_CAP ? layer.src_mat_reg : 0u;
@@ -1617,6 +1701,8 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				s.ao = math::clamp(kmath::lerp_f(s.ao, src.ao, w), 0.0f, 1.0f);
 				s.alpha = math::clamp(kmath::lerp_f(s.alpha, src.alpha, w), 0.0f, 1.0f);
 				s.height = apply_height_blend(layer.height_blend, s.height, src.height, w);
+				s.detail_bump = kmath::lerp_f(s.detail_bump, src.detail_bump, w);
+				s.normal_strength = math::clamp(kmath::lerp_f(s.normal_strength, src.normal_strength, w), 0.0f, 8.0f);
 				blend_emissive_hdr(s, src.emissive, src.emissive_strength, w);
 
 			case LAYER:
@@ -1668,6 +1754,15 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				if (has_b)
 				{
 					s.height += bump_val * w;
+				}
+				if (layer.detail_bump.valid)
+				{
+					s.detail_bump += eval_scalar_ref(self, layer.detail_bump, ctx, &vm, 0.0f) * w;
+				}
+				if (layer.normal_strength.valid)
+				{
+					float ns = math::clamp(eval_scalar_ref(self, layer.normal_strength, ctx, &vm, s.normal_strength), 0.0f, 8.0f);
+					s.normal_strength = kmath::lerp_f(s.normal_strength, ns, w);
 				}
 				if (layer.alpha.valid)
 				{
@@ -1968,5 +2063,7 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 	out.emissive = clamp_rgb(out.emissive);
 	out.emissive_strength = math::max(0.0f, out.emissive_strength);
 	if (!math::is_finite(out.height)) out.height = 0.0f;
+	if (!math::is_finite(out.detail_bump)) out.detail_bump = 0.0f;
+	out.normal_strength = math::is_finite(out.normal_strength) ? math::clamp(out.normal_strength, 0.0f, 8.0f) : 1.0f;
 	return out;
 }

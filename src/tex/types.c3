@@ -21,6 +21,7 @@ struct BakedMaps
 	Vec4f[] tangent;        // MikkTSpace tangent `(tx, ty, tz, sign)` per texel
 	Vec3f[] bbox_norm;      // normalized `[0, 1]` bbox coordinates (`by` is Y-up height)
 	float[] ao;             // hemisphere-raytraced ambient occlusion in `[0, 1]` (1 = lit)
+	float[] contact_ao;     // tight micro-crevice contact ambient occlusion in `[0, 1]` (1 = unoccluded)
 	float[] thickness;      // inverted-normal raytraced thickness in `[0, 1]` (0 = thin, 1 = deep solid)
 	float[] edge_wear;      // convex edge wear + positive curvature mask in `[0, 1]`
 	float[] cavity;         // concave crease + negative curvature + tight crevice mask in `[0, 1]`
@@ -40,6 +41,7 @@ struct EvalCtx
 	Vec3f normal;           // unit surface normal `(nx, ny, nz)`
 	Vec3f bent_normal;      // average unoccluded world-space normal (defaults to `normal`)
 	float ao;               // baked ambient occlusion `[0, 1]`
+	float contact_ao;       // tight micro-crevice contact AO `[0, 1]` (`1.0` when unbaked)
 	float thickness;        // baked thickness `[0, 1]` (`1.0` when not baked)
 	float edge_wear;        // baked convex edge wear `[0, 1]`
 	float cavity;           // baked crevice/cavity mask `[0, 1]`
@@ -68,6 +70,8 @@ struct PbrSample
 	float metallic;         // PBR metalness in `[0, 1]`
 	float ao;               // final AO in `[0, 1]`
 	float height;           // scalar micro-height feeding finite-difference tangent normal map
+	float detail_bump;      // high-frequency micro-detail bump combined over macro `height` normal via RNM
+	float normal_strength;  // per-texel normal map strength multiplier (`<= 0` or default `1.0`)
 	Vec3f emissive;         // display sRGB emissive color in `[0, 1]`
 	float emissive_strength;// emissive multiplier (`0` when unlit)
 }
@@ -108,6 +112,7 @@ fn void BakedMaps.init(&self, uint width, uint height, Allocator allocator)
 	self.tangent = alloc::new_array(allocator, Vec4f, count);
 	self.bbox_norm = alloc::new_array(allocator, Vec3f, count);
 	self.ao = alloc::new_array(allocator, float, count);
+	self.contact_ao = alloc::new_array(allocator, float, count);
 	self.thickness = alloc::new_array(allocator, float, count);
 	self.edge_wear = alloc::new_array(allocator, float, count);
 	self.cavity = alloc::new_array(allocator, float, count);
@@ -119,6 +124,7 @@ fn void BakedMaps.init(&self, uint width, uint height, Allocator allocator)
 		self.bent_normal[i] = { 0, 1, 0 };
 		self.tangent[i] = { 1, 0, 0, 1 };
 		self.ao[i] = 1.0f;
+		self.contact_ao[i] = 1.0f;
 		self.thickness[i] = 1.0f;
 	}
 }
@@ -136,6 +142,7 @@ fn void BakedMaps.free(&self)
 	if (self.tangent.len > 0) alloc::free(self.allocator, self.tangent);
 	if (self.bbox_norm.len > 0) alloc::free(self.allocator, self.bbox_norm);
 	if (self.ao.len > 0) alloc::free(self.allocator, self.ao);
+	if (self.contact_ao.len > 0) alloc::free(self.allocator, self.contact_ao);
 	if (self.thickness.len > 0) alloc::free(self.allocator, self.thickness);
 	if (self.edge_wear.len > 0) alloc::free(self.allocator, self.edge_wear);
 	if (self.cavity.len > 0) alloc::free(self.allocator, self.cavity);
@@ -242,6 +249,8 @@ fn PbrSample default_pbr_sample() @inline
 		.metallic = 0.0f,
 		.ao = 1.0f,
 		.height = 0.0f,
+		.detail_bump = 0.0f,
+		.normal_strength = 1.0f,
 		.emissive = { 0, 0, 0 },
 		.emissive_strength = 0.0f,
 	};

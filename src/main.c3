@@ -24,15 +24,16 @@ Usage:
   kiln --mcp-http <port> [--root DIR]
   kiln eval <file.kiln> [--out out.glb] [--preview out.png] [--view VIEW]
             [--width N] [--height N] [--wireframe] [--merge] [--part NAME]
-            [--collider MODE] [--bake RES] [--ao-samples N] [--channel CH]
-            [--maps-dir DIR] [--preset NAME]
+            [--collider MODE] [--bake RES] [--ao-samples N] [--ao-in-albedo N]
+            [--channel CH] [--maps-dir DIR] [--preset NAME]
   kiln build <file.kiln> [same options as eval]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--preview out.png] [--view VIEW] [--width N] [--height N] [--wireframe]
-              [--bake RES] [--ao-samples N] [--channel CH] [--maps-dir DIR] [--preset NAME]
-  kiln bake <file.kiln> [--out out.glb] [--res 512] [--ao-samples 32] [--collider MODE]
-            [--preview out.png] [--view VIEW] [--width N] [--height N] [--wireframe]
-            [--channel CH] [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME]
+              [--bake RES] [--ao-samples N] [--ao-in-albedo N] [--channel CH]
+              [--maps-dir DIR] [--preset NAME]
+  kiln bake <file.kiln> [--out out.glb] [--res 512] [--ao-samples 32] [--ao-in-albedo 0.30]
+            [--collider MODE] [--preview out.png] [--view VIEW] [--width N] [--height N]
+            [--wireframe] [--channel CH] [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|expressions|mcp]
@@ -92,6 +93,22 @@ fn int? parse_nonneg_int(String raw, String label) @private
 		return server::TOOL_BAD_ARGS~;
 	}
 	return parsed;
+}
+
+fn float? parse_unit_float(String raw, String label) @private
+{
+	double? parsed = raw.to_double();
+	if (catch parsed)
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a number in 0..1)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	if (!math::is_finite(parsed) || parsed < 0.0 || parsed > 1.0)
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a number in 0..1)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	return (float)parsed;
 }
 
 fn int run_mcp_stdio(String[] sub_args) @private
@@ -237,6 +254,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	uint height = 0;
 	uint bake_res = mode == BAKE ? tex::DEFAULT_BAKE_RES : 0;
 	int ao_samples = 32;
+	float ao_in_albedo = 0.30f;
 	bool wireframe = false;
 	bool merge = false;
 
@@ -311,6 +329,14 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			int? n = parse_nonneg_int(val, "ao-samples");
 			if (catch n) return 1;
 			ao_samples = n;
+		}
+		else if (arg == "--ao-in-albedo")
+		{
+			String? val = take_flag_value(sub_args, &i, "--ao-in-albedo");
+			if (catch val) return 1;
+			float? f = parse_unit_float(val, "ao-in-albedo");
+			if (catch f) return 1;
+			ao_in_albedo = f;
 		}
 		else if (arg == "--channel")
 		{
@@ -437,6 +463,9 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 				.res = actual_res,
 				.ao_samples = ao_samples > 0 ? (uint)ao_samples : 0,
 				.disable_ao = (ao_samples == 0),
+			},
+			.synth = {
+				.ao_in_albedo = ao_in_albedo,
 			},
 			.part_name = part_name,
 			.merge_all = merge,

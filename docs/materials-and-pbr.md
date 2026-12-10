@@ -19,7 +19,7 @@ material crate_paint = pbr(color=olive, rough=0.44 + 0.12 * fbm(20, 3), metal=0.
 
 ### Base Stages
 
-- `pbr(color, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=, seed=)`
+- `pbr(color, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, seed=)`
 - `preset(name, color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0)`
 
 ### Pipeline Stages
@@ -28,7 +28,7 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 
 | Stage | Signature & Purpose |
 |---|---|
-| `layer` / `coat` | `layer(color=, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=, mask=, opacity=, blend=, height_contrast=, height_offset=, color_blend=, rough_blend=, height_blend=)` — blend a material layer using `mask` (supports `blend="height"` physical height blending and per-channel blend modes) |
+| `layer` / `coat` | `layer(color=, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, mask=, opacity=, blend=, height_contrast=, height_offset=, color_blend=, rough_blend=, height_blend=)` — blend a material layer using `mask` (supports `blend="height"` physical height blending, additive RNM `detail=` micro-normals, per-texel `normal_strength=`, and per-channel blend modes) |
 | `mat_blend` | `mat_blend(other, mask=1, opacity=1, blend="normal\|height", height_contrast=0.75, height_offset=0, color_blend=, rough_blend=, height_blend=)` — compose two full PBR materials (pipeable `base \| mat_blend(other, ...)` or direct `mat_blend(base, other, ...)`) |
 | `bump` | `bump(amount, mask=)` — add micro-height detail folded into the tangent-space normal map |
 | `stripe` | `stripe(axis=by, pos=0.5, width=0.1, soft=0.008, color=, rough=, metal=, bump=, emissive=, mask=)` — band along `x`/`y`/`z`/`bx`/`by`/`bz` |
@@ -98,6 +98,7 @@ Pattern generators evaluate once per texel into a pattern register and expose fi
 | `voronoi` | `voronoi(scale=4, jitter=0.9, gap=0.06, bevel=0.10, seed=0)` |
 | `planks` | `planks(scale=3, ratio=5, stagger=0.35, gap=0.03, bevel=0.06, vary=0.30, grain=1, seed=0)` |
 | `cracks` | `cracks(scale=3, width=0.04, depth=0.80, warp=0.45, oct=3, seed=0)` |
+| `wood_grain` | `wood_grain(ring_scale=18, pore_scale=140, warp=0.45, splits=0.25, seed=0)` — multi-channel 3D timber grain exposing `.tone` (`.cell_id`), `.height`, `.pores` (`.mask`), `.splits` (`.edge_dist`), and `.tilt` |
 
 ### Atomic Value & Color Filters
 
@@ -137,10 +138,16 @@ In addition to the `image(...)` material stage, PNG/JPEG textures can feed any s
 - **Height-aware `layer(...)`**: Pass `blend="height"` with `height_contrast` (default `0.75`, in `[0, 1]`), `height_offset` (default `0`), and `opacity` (default `1`) so higher features naturally poke through lower layers (e.g., stone proud of mortar, paint flaking over primer). Fine-tune channel compositing with `color_blend=`, `rough_blend=` (any `blend` mode), and `height_blend=` (`replace`, `add`, `max`, `min`).
 - **Full material blending (`mat_blend`)**: Combine any two materials—including previously defined scene materials referenced by name or local material variables inside a block—via `base | mat_blend(other, mask=..., blend="height", height_contrast=0.75, height_offset=0, opacity=1, color_blend=, rough_blend=, height_blend=)`.
 
-### Bent Normals & Lazy Thickness
+### Bent Normals, Contact AO & Lazy Thickness
 
+- **`contact_ao`**: Tight micro-crevice contact ambient occlusion in `[0, 1]` baked alongside broad `ao` (captures fine cracks and part-to-part contact seams).
 - **`bent_nx`, `bent_ny`, `bent_nz`**: Average unoccluded world-space hemisphere direction baked automatically alongside contact AO (ideal for directional sky/dust masks such as `bent_ny`).
 - **`thickness`**: Inverted-normal raytraced local thickness in `[0, 1]` (`0` = thin edges/shells, `1` = deep interior). Baked lazily only when a shader actually references `thickness`, so materials that do not use it pay zero extra raytracing cost.
+
+### Layered RNM Micro-Normals & Per-Texel Normal Strength
+
+- **`detail=` (alias `detail_bump=`)**: Available on `pbr(...)` and `layer(...)` / `coat(...)`. Differentiated independently from macro `height` and combined via **Reoriented Normal Mapping (RNM)** so fine surface micro-grain wraps cleanly over macro bevels and panels without flattening macro tilt. Layers stack `detail=` additively weighted by their blend mask.
+- **`normal_strength=`**: Per-texel normal map strength multiplier (`[0, 8]`, default `1.0`) available on `pbr(...)` and `layer(...)` / `coat(...)`.
 
 ## Smart Material Presets (13 Built-ins)
 
@@ -169,12 +176,13 @@ Any scalar parameter inside a Tex-Pipe stage (such as `rough=`, `bump=`, or `mas
 - **3D position**: `x`, `y`, `z` (world/object-space meters)
 - **Normalized bounding box (`[0, 1]`)**: `bx`, `by` (height along `+Y`), `bz`
 - **Unit surface normal**: `nx`, `ny` (`+1` facing straight up), `nz`
-- **Baked geometry masks**: `bent_nx`, `bent_ny`, `bent_nz` (average unoccluded world-space direction baked alongside AO), `ao` (raytraced contact ambient occlusion), `thickness` (inverted-normal raytraced thickness in `[0, 1]`, baked lazily only when referenced), `edge_wear` (alias `wear`, convex edge proximity), `cavity` (concave crevice mask), `curvature` (alias `curv`, signed multi-scale geometric mean curvature in `[-1, 1]`, `+` convex ridges, `-` concave grooves)
+- **Baked geometry masks**: `bent_nx`, `bent_ny`, `bent_nz` (average unoccluded world-space direction baked alongside AO), `ao` (raytraced broad hemisphere ambient occlusion), `contact_ao` (tight micro-crevice contact AO in `[0, 1]`), `thickness` (inverted-normal raytraced thickness in `[0, 1]`, baked lazily only when referenced), `edge_wear` (alias `wear`, convex edge proximity), `cavity` (concave crevice mask), `curvature` (alias `curv`, signed multi-scale geometric mean curvature in `[-1, 1]`, `+` convex ridges, `-` concave grooves)
 - **Texture coordinates**: `u`, `v`
 - **Math functions**: `sin`, `cos`, `abs`, `sqrt`, `floor`, `ceil`, `fract`, `pow`, `min`, `max`, `step`, `clamp`, `lerp` / `mix`, `smoothstep`
 - **3D procedural noises**:
   - `perlin(scale)` — 3D gradient Perlin noise
   - `fbm(scale, oct=4)` — fractal Brownian motion
+  - `fbm_aniso(sx, sy, sz, oct=5, seed=0)` — anisotropic stretched multi-octave FBM
   - `ridged(scale, oct=4)` — ridged multifractal noise (cracks, wear edges, rock veins)
   - `warped(scale, warp=0.65)` — domain-warped organic noise
   - `worley(scale)` / `worley_edge(scale)` — cellular Voronoi distance / cell borders
@@ -182,6 +190,9 @@ Any scalar parameter inside a Tex-Pipe stage (such as `rough=`, `bump=`, or `mas
   - `drips(scale=4.0, stretch=1.0, seed=0)` — vertical `-Y` gravity weathering streak mask
   - `brushed(sx, sy, sz)` — anisotropic stretched brushing noise
   - `scratches(scale)` — sharp procedural surface scratches
+  - `hammered(scale=24.0, depth=1.0, seed=0)` — C1-smooth hand-hammered metal dimples
+  - `micro_pitting(scale=65.0, density=0.45, seed=0)` — clustered corrosion pits and cast-metal pinholes
+  - `grunge(scale=8.0, seed=0)` (alias `grunge_stains`) — multi-frequency oxidation, tide-ring, and dusty-bloom grunge
 
 > **Image Path Sandbox**: Relative `image(...)` paths resolve against the executing `.kiln` script directory (`base_dir`). When running under an MCP `sandbox_root`, absolute paths and `..` traversal segments are rejected cleanly at compile time.
 
@@ -199,11 +210,11 @@ During baking and `.glb` export, `kiln` computes per-vertex **MikkTSpace `TANGEN
 
 ## Multi-Threaded Baking & `--merge` Atlas Best Practices
 
-The baking pipeline runs across up to 8 worker threads (`res` in `32..2048`, default `512` for `kiln bake`):
+The baking pipeline runs across up to 8 worker threads (`res` in `32..4096`, default `512` for `kiln bake`):
 
 1. **UV-space geometry rasterization**: World position, smooth normal, MikkTSpace tangent, `[0, 1]` bbox coordinates, and multi-scale signed geometric curvature in glTF UV space (filtered per material when per-material full-atlas mode is active).
-2. **Shared `TriBVH` contact baking**: Builds a single scene `TriBVH` occluder shared across all parts and materials to raytrace hemisphere ambient occlusion + `bent_normal` (`--ao-samples`, default `32`; `0` disables AO), lazy inverted-normal `thickness` (when referenced by a shader), sharp convex `edge_wear` (`35°` default crease), concave `cavity`, and signed `curvature`, cached across edits via geometry + material-filter + occluder hashing.
-3. **Tex-Graph / Tex-Pipe synthesis & UV-Jacobian Scharr normals**: Evaluates any 2D UV-continuity-guarded spatial anchor passes (`blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`) in topological order, then evaluates compiled material programs per texel and records scalar micro-height; converts micro-height into texel-sharp OpenGL tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (falling back to centered 3D finite differences at UV island boundaries and seams), followed by 8-pass bias-free UV gutter dilation to prevent mipmap bleeding.
+2. **Shared `TriBVH` contact baking**: Builds a single scene `TriBVH` occluder shared across all parts and materials to raytrace hemisphere ambient occlusion + tight `contact_ao` + `bent_normal` (`--ao-samples`, default `32`; `0` disables AO), lazy inverted-normal `thickness` (when referenced by a shader), sharp convex `edge_wear` (`35°` default crease), concave `cavity`, and signed `curvature`, cached across edits via geometry + material-filter + occluder hashing.
+3. **Tex-Graph / Tex-Pipe synthesis, RNM normals & TPDF dithering**: Evaluates any 2D UV-continuity-guarded spatial anchor passes (`blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`) in topological order, then evaluates compiled material programs per texel—optionally grounding crevices into linear-space albedo (`--ao-in-albedo` / MCP `ao_in_albedo`, range `0..1`, default `0.30`; `0` disables)—and records macro `height`, optional RNM `detail_bump`, and per-texel `normal_strength`. Converts height fields into OpenGL green-up tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (falling back to centered 3D finite differences at UV island boundaries and seams), layers micro-detail via RNM, quantizes albedo/ORM/normals with deterministic TPDF dithering (preserving exact `(128, 128, 255)` on flat surfaces), and runs 8-pass bias-free UV gutter dilation to prevent mipmap bleeding.
 4. **Packed glTF maps**: Embeds PNG textures directly in `.glb` (and optionally writes `albedo.png`, `orm.png` with `R=AO, G=Roughness, B=Metallic`, `normal.png`, and `emissive.png` to `--maps-dir`).
 
 ### Performance Tip: Use `--merge` for Multi-Part Props

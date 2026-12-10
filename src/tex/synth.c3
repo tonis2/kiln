@@ -29,12 +29,50 @@ struct SynthOptions
 	uint gutter_px;
 	<* Worker thread count (`0` = auto from `os::num_cpu()`). *>
 	uint threads;
+	<* Linear-space crevice AO grounding folded into albedo (`[0, 1]`, default `0.0`). *>
+	float ao_in_albedo;
 }
 
 fn char float_to_u8(float v) @private @inline
 {
 	float clamped = math::clamp(v, 0.0f, 1.0f);
 	return (char)math::clamp(math::floor(clamped * 255.0f + 0.5f), 0.0f, 255.0f);
+}
+
+fn uint mix_u32(uint h) @private @inline
+{
+	h ^= h >> 16;
+	h *= 0x7feb352du;
+	h ^= h >> 15;
+	h *= 0x846ca68bu;
+	h ^= h >> 16;
+	return h;
+}
+
+// Deterministic zero-mean triangular-PDF (±1 LSB) dithering breaks 8-bit gradient banding
+// while staying bit-identical across worker thread splits and preserving exact 0 / 255 endpoints.
+fn char float_to_u8_dither(float v, uint x, uint y, uint salt) @private @inline
+{
+	float clamped = math::clamp(v, 0.0f, 1.0f);
+	if (clamped <= 1e-4f) return 0;
+	if (clamped >= 1.0f - 1e-4f) return 255;
+	uint base = (x * 0x9e3779b1u) ^ (y * 0x85ebca77u) ^ (salt * 0xc2b2ae3du);
+	uint h1 = mix_u32(base ^ 0x27d4eb2fu);
+	uint h2 = mix_u32(base ^ 0x165667b1u);
+	const float INV24 = 1.0f / 16777215.0f;
+	float u1 = (float)(h1 >> 8) * INV24;
+	float u2 = (float)(h2 >> 8) * INV24;
+	float dither = (u1 - u2) * (0.95f / 255.0f);
+	return (char)math::clamp(math::floor((clamped + dither) * 255.0f + 0.5f), 0.0f, 255.0f);
+}
+
+fn Vec3f combine_normals_rnm(Vec3f base, Vec3f detail) @private @inline
+{
+	Vec3f t = { base.x, base.y, base.z + 1.0f };
+	Vec3f u = { -detail.x, -detail.y, detail.z };
+	Vec3f r = t * t.dot(u) - u * t.z;
+	Vec3f rn = kmath::vec3f_safe_norm(r);
+	return rn.dot(rn) < 0.5f ? base : rn;
 }
 
 fn Vec3f build_fallback_tangent(Vec3f n) @private @inline
@@ -59,12 +97,15 @@ struct SynthWorkerJob @private
 	char[] normal_rgb;
 	Vec3f[] hdr_emissive;
 	float[] height_buf;
+	float[] detail_buf;
+	float[] norm_str_buf;
 	SynthPass pass;
 	uint y_start;
 	uint y_end;
 	float texel_m;
 	float eps_3d;
 	float normal_scale;
+	float ao_in_albedo;
 	Vec3f inv_bbox;
 	bool has_alpha;
 	bool has_emissive;
@@ -84,12 +125,14 @@ fn EvalCtx build_eval_ctx(
 	Vec3f bn = maps.bent_normal.len >= count ? kmath::vec3f_safe_norm(maps.bent_normal[idx]) : n;
 	if (bn.dot(bn) < 0.5f) bn = n;
 	float thick = maps.thickness.len >= count ? math::clamp(maps.thickness[idx], 0.0f, 1.0f) : 1.0f;
+	float cao = maps.contact_ao.len >= count ? math::clamp(maps.contact_ao[idx], 0.0f, 1.0f) : math::clamp(maps.ao[idx], 0.0f, 1.0f);
 	return {
 		.pos = maps.position[idx],
 		.bbox = maps.bbox_norm[idx],
 		.normal = n,
 		.bent_normal = bn,
 		.ao = math::clamp(maps.ao[idx], 0.0f, 1.0f),
+		.contact_ao = cao,
 		.edge_wear = math::clamp(maps.edge_wear[idx], 0.0f, 1.0f),
 		.cavity = math::clamp(maps.cavity[idx], 0.0f, 1.0f),
 		.curvature = curv,
@@ -166,6 +209,8 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 				job.normal_rgb[o3 + 2] = 255;
 				job.hdr_emissive[idx] = { 0, 0, 0 };
 				if (is_proc) job.height_buf[idx] = 0.0f;
+				if (job.detail_buf.len > 0) job.detail_buf[idx] = 0.0f;
+				if (job.norm_str_buf.len > 0) job.norm_str_buf[idx] = 1.0f;
 				continue;
 			}
 
@@ -178,18 +223,34 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 			char alpha_u8 = float_to_u8(center.alpha);
 			if (alpha_u8 < 255) local_alpha = true;
 
-			job.albedo_rgba[o4 + 0] = float_to_u8(center.albedo.x);
-			job.albedo_rgba[o4 + 1] = float_to_u8(center.albedo.y);
-			job.albedo_rgba[o4 + 2] = float_to_u8(center.albedo.z);
+			Vec3f alb = center.albedo;
+			if (job.ao_in_albedo > 1e-5f)
+			{
+				float tight = math::clamp(center.ao * ctx.contact_ao, 0.0f, 1.0f);
+				float broad = math::clamp(center.ao * ctx.ao, 0.0f, 1.0f);
+				float eff_ao = tight * 0.72f + broad * 0.28f;
+				float mul = kmath::lerp_f(1.0f, eff_ao, job.ao_in_albedo);
+				alb = {
+					kmath::linear_to_srgb(kmath::srgb_to_linear(alb.x) * mul),
+					kmath::linear_to_srgb(kmath::srgb_to_linear(alb.y) * mul),
+					kmath::linear_to_srgb(kmath::srgb_to_linear(alb.z) * mul),
+				};
+			}
+
+			job.albedo_rgba[o4 + 0] = float_to_u8_dither(alb.x, x, y, 1u);
+			job.albedo_rgba[o4 + 1] = float_to_u8_dither(alb.y, x, y, 2u);
+			job.albedo_rgba[o4 + 2] = float_to_u8_dither(alb.z, x, y, 3u);
 			job.albedo_rgba[o4 + 3] = alpha_u8;
 
-			job.orm_rgb[o3 + 0] = float_to_u8(math::clamp(center.ao * ctx.ao, 0.0f, 1.0f));
-			job.orm_rgb[o3 + 1] = float_to_u8(math::clamp(center.roughness, 0.02f, 1.0f));
-			job.orm_rgb[o3 + 2] = float_to_u8(math::clamp(center.metallic, 0.0f, 1.0f));
+			job.orm_rgb[o3 + 0] = float_to_u8_dither(math::clamp(center.ao * ctx.ao, 0.0f, 1.0f), x, y, 4u);
+			job.orm_rgb[o3 + 1] = float_to_u8_dither(math::clamp(center.roughness, 0.02f, 1.0f), x, y, 5u);
+			job.orm_rgb[o3 + 2] = float_to_u8_dither(math::clamp(center.metallic, 0.0f, 1.0f), x, y, 6u);
 
 			if (is_proc)
 			{
 				job.height_buf[idx] = center.height;
+				if (job.detail_buf.len > 0) job.detail_buf[idx] = center.detail_bump;
+				if (job.norm_str_buf.len > 0) job.norm_str_buf[idx] = math::clamp(center.normal_strength, 0.0f, 8.0f);
 			}
 			else
 			{
@@ -215,6 +276,51 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 	job.peak_emissive = local_peak;
 }
 
+fn Vec3f sample_buf_normal_interior(
+	float[] buf,
+	sz i_l,
+	sz i_r,
+	sz i_u,
+	sz i_d,
+	bool use_scharr,
+	sz i_ul,
+	sz i_ur,
+	sz i_dl,
+	sz i_dr,
+	float a,
+	float bv,
+	float c,
+	float d,
+	float inv_det,
+	float scale) @private @inline
+{
+	float h_l = buf[i_l];
+	float h_r = buf[i_r];
+	float h_u = buf[i_u];
+	float h_d = buf[i_d];
+
+	float dh_du;
+	float dh_dv;
+	if (use_scharr)
+	{
+		float h_ul = buf[i_ul];
+		float h_ur = buf[i_ur];
+		float h_dl = buf[i_dl];
+		float h_dr = buf[i_dr];
+		dh_du = (3.0f * (h_ur - h_ul) + 10.0f * (h_r - h_l) + 3.0f * (h_dr - h_dl)) * (1.0f / 32.0f);
+		dh_dv = (3.0f * (h_dl - h_ul) + 10.0f * (h_d - h_u) + 3.0f * (h_dr - h_ur)) * (1.0f / 32.0f);
+	}
+	else
+	{
+		dh_du = (h_r - h_l) * 0.5f;
+		dh_dv = (h_d - h_u) * 0.5f;
+	}
+
+	float dh_dt = ( d * dh_du - bv * dh_dv) * inv_det;
+	float dh_db = (-c * dh_du +  a * dh_dv) * inv_det;
+	return gradient_to_tangent_normal(dh_dt, dh_db, scale);
+}
+
 fn Vec3f synth_texel_normal(
 	SynthWorkerJob* job,
 	uint x,
@@ -229,9 +335,13 @@ fn Vec3f synth_texel_normal(
 	float min_det,
 	float inv_2eps) @private
 {
+	float local_scale = job.normal_scale * (job.norm_str_buf.len > 0 ? job.norm_str_buf[idx] : 1.0f);
+	if (local_scale <= 1e-6f) return { 0.0f, 0.0f, 1.0f };
+
 	BakedMaps* maps = job.maps;
 	uint w = maps.width;
 	uint h = maps.height;
+	bool has_detail = job.detail_buf.len > 0;
 
 	Vec3f pos_c = maps.position[idx];
 	Vec3f n = kmath::vec3f_safe_norm(maps.normal[idx]);
@@ -267,40 +377,26 @@ fn Vec3f synth_texel_normal(
 
 			if (math::abs(det) > min_det)
 			{
-				float h_l = job.height_buf[i_l];
-				float h_r = job.height_buf[i_r];
-				float h_u = job.height_buf[i_u];
-				float h_d = job.height_buf[i_d];
-
 				sz i_ul = i_u - 1;
 				sz i_ur = i_u + 1;
 				sz i_dl = i_d - 1;
 				sz i_dr = i_d + 1;
 
-				float dh_du;
-				float dh_dv;
-				if (texel_continuous(maps, i_ul, pos_c, n, min_dist_sq, max_diag_sq)
+				bool use_scharr = texel_continuous(maps, i_ul, pos_c, n, min_dist_sq, max_diag_sq)
 					&& texel_continuous(maps, i_ur, pos_c, n, min_dist_sq, max_diag_sq)
 					&& texel_continuous(maps, i_dl, pos_c, n, min_dist_sq, max_diag_sq)
-					&& texel_continuous(maps, i_dr, pos_c, n, min_dist_sq, max_diag_sq))
-				{
-					float h_ul = job.height_buf[i_ul];
-					float h_ur = job.height_buf[i_ur];
-					float h_dl = job.height_buf[i_dl];
-					float h_dr = job.height_buf[i_dr];
-					dh_du = (3.0f * (h_ur - h_ul) + 10.0f * (h_r - h_l) + 3.0f * (h_dr - h_dl)) * (1.0f / 32.0f);
-					dh_dv = (3.0f * (h_dl - h_ul) + 10.0f * (h_d - h_u) + 3.0f * (h_dr - h_ur)) * (1.0f / 32.0f);
-				}
-				else
-				{
-					dh_du = (h_r - h_l) * 0.5f;
-					dh_dv = (h_d - h_u) * 0.5f;
-				}
+					&& texel_continuous(maps, i_dr, pos_c, n, min_dist_sq, max_diag_sq);
 
 				float inv_det = 1.0f / det;
-				float dh_dt = ( d * dh_du - bv * dh_dv) * inv_det;
-				float dh_db = (-c * dh_du +  a * dh_dv) * inv_det;
-				return gradient_to_tangent_normal(dh_dt, dh_db, job.normal_scale);
+				Vec3f n_macro = sample_buf_normal_interior(
+					job.height_buf, i_l, i_r, i_u, i_d, use_scharr, i_ul, i_ur, i_dl, i_dr,
+					a, bv, c, d, inv_det, local_scale);
+				if (!has_detail) return n_macro;
+
+				Vec3f n_detail = sample_buf_normal_interior(
+					job.detail_buf, i_l, i_r, i_u, i_d, use_scharr, i_ul, i_ur, i_dl, i_dr,
+					a, bv, c, d, inv_det, local_scale * 1.15f);
+				return combine_normals_rnm(n_macro, n_detail);
 			}
 		}
 	}
@@ -314,27 +410,33 @@ fn Vec3f synth_texel_normal(
 	EvalCtx ctx_tp = ctx_base;
 	ctx_tp.pos = ctx_base.pos + dt;
 	ctx_tp.bbox = ctx_base.bbox + dt * job.inv_bbox;
-	float h_tp = prog.eval(&ctx_tp).height;
+	PbrSample s_tp = prog.eval(&ctx_tp);
 
 	EvalCtx ctx_tm = ctx_base;
 	ctx_tm.pos = ctx_base.pos - dt;
 	ctx_tm.bbox = ctx_base.bbox - dt * job.inv_bbox;
-	float h_tm = prog.eval(&ctx_tm).height;
+	PbrSample s_tm = prog.eval(&ctx_tm);
 
 	Vec3f db = b * job.eps_3d;
 	EvalCtx ctx_bp = ctx_base;
 	ctx_bp.pos = ctx_base.pos + db;
 	ctx_bp.bbox = ctx_base.bbox + db * job.inv_bbox;
-	float h_bp = prog.eval(&ctx_bp).height;
+	PbrSample s_bp = prog.eval(&ctx_bp);
 
 	EvalCtx ctx_bm = ctx_base;
 	ctx_bm.pos = ctx_base.pos - db;
 	ctx_bm.bbox = ctx_base.bbox - db * job.inv_bbox;
-	float h_bm = prog.eval(&ctx_bm).height;
+	PbrSample s_bm = prog.eval(&ctx_bm);
 
-	float dh_dt = (h_tp - h_tm) * inv_2eps;
-	float dh_db = (h_bp - h_bm) * inv_2eps;
-	return gradient_to_tangent_normal(dh_dt, dh_db, job.normal_scale);
+	float dh_dt = (s_tp.height - s_tm.height) * inv_2eps;
+	float dh_db = (s_bp.height - s_bm.height) * inv_2eps;
+	Vec3f n_macro = gradient_to_tangent_normal(dh_dt, dh_db, local_scale);
+	if (!has_detail) return n_macro;
+
+	float dd_dt = (s_tp.detail_bump - s_tm.detail_bump) * inv_2eps;
+	float dd_db = (s_bp.detail_bump - s_bm.detail_bump) * inv_2eps;
+	Vec3f n_detail = gradient_to_tangent_normal(dd_dt, dd_db, local_scale * 1.15f);
+	return combine_normals_rnm(n_macro, n_detail);
 }
 
 fn void synth_normals_range(SynthWorkerJob* job) @private
@@ -369,9 +471,18 @@ fn void synth_normals_range(SynthWorkerJob* job) @private
 				min_dist_sq, max_dist_sq, max_diag_sq, min_det, inv_2eps);
 
 			sz o3 = idx * 3;
-			job.normal_rgb[o3 + 0] = float_to_u8(tn.x * 0.5f + 0.5f);
-			job.normal_rgb[o3 + 1] = float_to_u8(tn.y * 0.5f + 0.5f);
-			job.normal_rgb[o3 + 2] = float_to_u8(tn.z * 0.5f + 0.5f);
+			if (math::abs(tn.x) < 1e-5f && math::abs(tn.y) < 1e-5f && tn.z > 0.99999f)
+			{
+				job.normal_rgb[o3 + 0] = 128;
+				job.normal_rgb[o3 + 1] = 128;
+				job.normal_rgb[o3 + 2] = 255;
+			}
+			else
+			{
+				job.normal_rgb[o3 + 0] = float_to_u8_dither(tn.x * 0.5f + 0.5f, x, y, 7u);
+				job.normal_rgb[o3 + 1] = float_to_u8_dither(tn.y * 0.5f + 0.5f, x, y, 8u);
+				job.normal_rgb[o3 + 2] = float_to_u8_dither(tn.z * 0.5f + 0.5f, x, y, 9u);
+			}
 		}
 	}
 }
@@ -607,6 +718,7 @@ fn BakedPbrTextures synthesize_pbr(
 
 	float bump_strength = opts.bump_strength > 0.0f ? opts.bump_strength : 1.0f;
 	uint gutter_px = opts.gutter_px > 0 ? opts.gutter_px : 8;
+	float ao_in_albedo = math::is_finite(opts.ao_in_albedo) ? math::clamp(opts.ao_in_albedo, 0.0f, 1.0f) : 0.0f;
 
 	uint req_threads = opts.threads;
 	if (req_threads == 0)
@@ -644,11 +756,17 @@ fn BakedPbrTextures synthesize_pbr(
 	defer alloc::free(allocator, hdr_emissive);
 
 	float[] height_buf;
+	float[] detail_buf;
+	float[] norm_str_buf;
 	if (prog.is_procedural)
 	{
 		height_buf = alloc::new_array(allocator, float, count);
+		if (prog.uses_detail_bump) detail_buf = alloc::new_array(allocator, float, count);
+		if (prog.uses_normal_strength) norm_str_buf = alloc::new_array(allocator, float, count);
 	}
 	defer if (height_buf.len > 0) alloc::free(allocator, height_buf);
+	defer if (detail_buf.len > 0) alloc::free(allocator, detail_buf);
+	defer if (norm_str_buf.len > 0) alloc::free(allocator, norm_str_buf);
 
 	SpatialBuffers sbufs;
 	if (prog.spatial_passes.len() > 0)
@@ -671,12 +789,15 @@ fn BakedPbrTextures synthesize_pbr(
 			.normal_rgb = out.normal_rgb,
 			.hdr_emissive = hdr_emissive,
 			.height_buf = height_buf,
+			.detail_buf = detail_buf,
+			.norm_str_buf = norm_str_buf,
 			.pass = SURFACE,
 			.y_start = (h * i) / num_workers,
 			.y_end = (h * (i + 1)) / num_workers,
 			.texel_m = texel_m,
 			.eps_3d = eps_3d,
 			.normal_scale = normal_scale,
+			.ao_in_albedo = ao_in_albedo,
 			.inv_bbox = inv_bbox,
 		};
 	}

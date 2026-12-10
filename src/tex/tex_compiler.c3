@@ -568,7 +568,7 @@ fn bool is_shader_builtin_scalar_ident(String name) @local
 		case "bx": case "by": case "bz":
 		case "nx": case "ny": case "nz":
 		case "bent_nx": case "bent_ny": case "bent_nz":
-		case "ao": case "thickness":
+		case "ao": case "contact_ao": case "thickness":
 		case "edge_wear": case "wear":
 		case "cavity": case "curvature": case "curv":
 		case "u": case "v":
@@ -587,6 +587,7 @@ fn bool is_pattern_callee(String name) @local
 		case "voronoi":
 		case "planks":
 		case "cracks":
+		case "wood_grain":
 			return true;
 		default:
 			return false;
@@ -1408,6 +1409,44 @@ fn void? TexCompiler.emit_pattern_call(&self, lang::Expr* e, int pat_slot, int f
 			self.cur_sstack -= (pat_slot >= 0 ? 6 : 5);
 			self.emit({ .op = EVAL_CRACKS, .target = pat_slot, .aux = field_idx });
 
+		case "wood_grain":
+			lang::ExprId[5] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[5] defs = { 18.0f, 140.0f, 0.45f, 0.25f, 0.0f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 5) { self.fail(e, "Too many arguments to 'wood_grain'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "ring_scale":
+						case "scale":      idx = 0;
+						case "pore_scale": idx = 1;
+						case "warp":
+						case "warp_amt":   idx = 2;
+						case "splits":     idx = 3;
+						case "seed":       idx = 4;
+						default:
+							self.fail_fmt(e, "Unknown wood_grain() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 5; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= (pat_slot >= 0 ? 5 : 4);
+			self.emit({ .op = EVAL_WOOD_GRAIN, .target = pat_slot, .aux = field_idx });
+
 		default:
 			self.fail_fmt(e, "Expected pattern generator, got '%s'", callee);
 			return TEX_COMPILE_ERROR~;
@@ -1481,7 +1520,7 @@ fn void? TexCompiler.emit_pattern_expr(&self, lang::ExprId id, int pat_slot, int
 		self.emit_pattern_expr(e.block.result, pat_slot, field_idx)!;
 		return;
 	}
-	self.fail(e, "Expected a pattern node (tile_grid, voronoi, planks, or cracks)");
+	self.fail(e, "Expected a pattern node (tile_grid, voronoi, planks, cracks, or wood_grain)");
 	return TEX_COMPILE_ERROR~;
 }
 
@@ -2327,6 +2366,144 @@ fn void? TexCompiler.emit_noise_call(&self, lang::Expr* e, lang::CallArg[] args)
 			self.cur_sstack--;
 			self.emit({ .op = NOISE_CELL_ID });
 
+		case "fbm_aniso":
+			lang::ExprId[5] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 5) { self.fail(e, "Too many arguments to 'fbm_aniso'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "sx": idx = 0;
+						case "sy": idx = 1;
+						case "sz": idx = 2;
+						case "oct":
+						case "octaves": idx = 3;
+						case "seed": idx = 4;
+						default:
+							self.fail_fmt(e, "Unknown fbm_aniso() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			if (slots[0] == lang::NO_EXPR || slots[1] == lang::NO_EXPR || slots[2] == lang::NO_EXPR)
+			{
+				self.fail(e, "'fbm_aniso' requires 3 axis scale arguments (sx, sy, sz)");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(slots[0])!;
+			self.emit_scalar_node(slots[1])!;
+			self.emit_scalar_node(slots[2])!;
+			if (slots[3] != lang::NO_EXPR) { self.emit_scalar_node(slots[3])!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 5.0f }); }
+			if (slots[4] != lang::NO_EXPR) { self.emit_scalar_node(slots[4])!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+			self.cur_sstack -= 4;
+			self.emit({ .op = NOISE_FBM_ANISO });
+
+		case "hammered":
+			lang::ExprId sc_id = lang::NO_EXPR;
+			lang::ExprId depth_id = lang::NO_EXPR;
+			lang::ExprId seed_id = lang::NO_EXPR;
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { sc_id = arg.value; }
+					else if (pos == 1) { depth_id = arg.value; }
+					else if (pos == 2) { seed_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'hammered'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else if (arg.name == "scale") { sc_id = arg.value; }
+				else if (arg.name == "depth") { depth_id = arg.value; }
+				else if (arg.name == "seed")  { seed_id = arg.value; }
+				else
+				{
+					self.fail_fmt(e, "Unknown hammered() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (sc_id != lang::NO_EXPR) { self.emit_scalar_node(sc_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 24.0f }); }
+			if (depth_id != lang::NO_EXPR) { self.emit_scalar_node(depth_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 1.0f }); }
+			if (seed_id != lang::NO_EXPR) { self.emit_scalar_node(seed_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+			self.cur_sstack -= 2;
+			self.emit({ .op = NOISE_HAMMERED });
+
+		case "micro_pitting":
+			lang::ExprId sc_id = lang::NO_EXPR;
+			lang::ExprId dens_id = lang::NO_EXPR;
+			lang::ExprId seed_id = lang::NO_EXPR;
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { sc_id = arg.value; }
+					else if (pos == 1) { dens_id = arg.value; }
+					else if (pos == 2) { seed_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'micro_pitting'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else if (arg.name == "scale")   { sc_id = arg.value; }
+				else if (arg.name == "density") { dens_id = arg.value; }
+				else if (arg.name == "seed")    { seed_id = arg.value; }
+				else
+				{
+					self.fail_fmt(e, "Unknown micro_pitting() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (sc_id != lang::NO_EXPR) { self.emit_scalar_node(sc_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 65.0f }); }
+			if (dens_id != lang::NO_EXPR) { self.emit_scalar_node(dens_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.45f }); }
+			if (seed_id != lang::NO_EXPR) { self.emit_scalar_node(seed_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+			self.cur_sstack -= 2;
+			self.emit({ .op = NOISE_MICRO_PITTING });
+
+		case "grunge":
+		case "grunge_stains":
+			lang::ExprId sc_id = lang::NO_EXPR;
+			lang::ExprId seed_id = lang::NO_EXPR;
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { sc_id = arg.value; }
+					else if (pos == 1) { seed_id = arg.value; }
+					else { self.fail_fmt(e, "Too many arguments to '%s'", fn_name); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else if (arg.name == "scale") { sc_id = arg.value; }
+				else if (arg.name == "seed")  { seed_id = arg.value; }
+				else
+				{
+					self.fail_fmt(e, "Unknown grunge() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (sc_id != lang::NO_EXPR) { self.emit_scalar_node(sc_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 8.0f }); }
+			if (seed_id != lang::NO_EXPR) { self.emit_scalar_node(seed_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+			self.cur_sstack--;
+			self.emit({ .op = NOISE_GRUNGE });
+
 		default:
 			unreachable();
 	}
@@ -2740,6 +2917,11 @@ fn void? TexCompiler.emit_scalar_call_or_pipe(
 		case "scratches":
 		case "drips":
 		case "cell_id":
+		case "fbm_aniso":
+		case "hammered":
+		case "micro_pitting":
+		case "grunge":
+		case "grunge_stains":
 			self.emit_noise_call(e, args)!;
 		default:
 			self.fail_fmt(e, "Unknown texture scalar function '%s'", fn_name);
@@ -2853,7 +3035,8 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 				case "bent_nx":  self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_BENT_NX });
 				case "bent_ny":  self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_BENT_NY });
 				case "bent_nz":  self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_BENT_NZ });
-				case "ao":       self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_AO });
+				case "ao":         self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_AO });
+				case "contact_ao": self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_CONTACT_AO });
 				case "thickness":
 					self.uses_ctx = true;
 					self.prog.uses_thickness = true;
@@ -2892,9 +3075,12 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 			switch (e.field_op.field)
 			{
 				case "height":    self.emit_pattern_expr(e.field_op.target, -1, 0)!;
-				case "mask":      self.emit_pattern_expr(e.field_op.target, -1, 1)!;
-				case "cell_id":   self.emit_pattern_expr(e.field_op.target, -1, 2)!;
-				case "edge_dist": self.emit_pattern_expr(e.field_op.target, -1, 3)!;
+				case "mask":
+				case "pores":     self.emit_pattern_expr(e.field_op.target, -1, 1)!;
+				case "cell_id":
+				case "tone":      self.emit_pattern_expr(e.field_op.target, -1, 2)!;
+				case "edge_dist":
+				case "splits":    self.emit_pattern_expr(e.field_op.target, -1, 3)!;
 				case "tilt":      self.emit_pattern_expr(e.field_op.target, -1, 4)!;
 				case "r":
 				case "g":
@@ -4080,6 +4266,7 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 			case EVAL_VORONOI:
 			case EVAL_PLANKS:
 			case EVAL_CRACKS:
+			case EVAL_WOOD_GRAIN:
 			case LOAD_PAT_FIELD:
 				if (op.target >= 0 && (uint)op.target + 1 > max_preg_plus1) max_preg_plus1 = (uint)op.target + 1;
 			default:
@@ -4175,6 +4362,7 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 			case EVAL_VORONOI:
 			case EVAL_PLANKS:
 			case EVAL_CRACKS:
+			case EVAL_WOOD_GRAIN:
 				if (op.target >= 0) op.target += (int)preg_base;
 				int old_bias = op.aux >> 3;
 				op.aux = ((old_bias + seed_bias) << 3) | (op.aux & 7);
@@ -4190,6 +4378,10 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 			case NOISE_SCRATCHES:
 			case NOISE_DRIPS:
 			case NOISE_CELL_ID:
+			case NOISE_FBM_ANISO:
+			case NOISE_HAMMERED:
+			case NOISE_MICRO_PITTING:
+			case NOISE_GRUNGE:
 				op.aux += seed_bias;
 			case PUSH_COLOR:
 				op.target += color_base;
@@ -4258,6 +4450,8 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 		relocate_expr_ref(&l.metal, code_base);
 		relocate_expr_ref(&l.height, code_base);
 		relocate_expr_ref(&l.bump, code_base);
+		relocate_expr_ref(&l.detail_bump, code_base);
+		relocate_expr_ref(&l.normal_strength, code_base);
 		relocate_expr_ref(&l.alpha, code_base);
 		relocate_expr_ref(&l.ao, code_base);
 		relocate_expr_ref(&l.emissive_strength, code_base);
@@ -4274,6 +4468,8 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 
 	if (ext.is_procedural) self.prog.is_procedural = true;
 	if (ext.uses_thickness) self.prog.uses_thickness = true;
+	if (ext.uses_detail_bump) self.prog.uses_detail_bump = true;
+	if (ext.uses_normal_strength) self.prog.uses_normal_strength = true;
 }
 
 fn void TexCompiler.emit_flat_material_into(&self, mesh::MaterialDef mat, uint dst_mreg)
@@ -4341,6 +4537,14 @@ fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] arg
 				layer.height = self.compile_scalar(arg.value)!;
 			case "bump":
 				layer.bump = self.compile_scalar(arg.value)!;
+			case "detail":
+			case "detail_bump":
+				layer.detail_bump = self.compile_scalar(arg.value)!;
+				self.prog.uses_detail_bump = true;
+				self.prog.is_procedural = true;
+			case "normal_strength":
+				layer.normal_strength = self.compile_scalar(arg.value)!;
+				self.prog.uses_normal_strength = true;
 			case "alpha":
 				layer.alpha = self.compile_scalar(arg.value)!;
 			case "ao":
@@ -4479,6 +4683,13 @@ fn void? TexCompiler.compile_layer_stage(&self, lang::Expr* e, lang::CallArg[] a
 				layer.height = self.compile_scalar(arg.value)!;
 			case "bump":
 				layer.bump = self.compile_scalar(arg.value)!;
+			case "detail":
+			case "detail_bump":
+				layer.detail_bump = self.compile_scalar(arg.value)!;
+				self.prog.uses_detail_bump = true;
+			case "normal_strength":
+				layer.normal_strength = self.compile_scalar(arg.value)!;
+				self.prog.uses_normal_strength = true;
 			case "emissive":
 				layer.color_b = self.compile_color(arg.value)!;
 			case "emissive_strength":

@@ -265,12 +265,19 @@ fn void test_gltf_uv_origin_tangents_and_hidden_occluders()
 	// Hidden blocker did not darken the plane.
 	test::gt(maps.ao[tl], 0.95f);
 
-	// Hash canonicalization: res=0 == DEFAULT_BAKE_RES and res=4096 == MAX_BAKE_RES.
+	// Hash canonicalization: res=0 == DEFAULT_BAKE_RES, MAX_BAKE_RES == 4096, and res=8192 == MAX_BAKE_RES.
+	test::eq(tex::MAX_BAKE_RES, 4096u);
 	test::eq(
 		tex::compute_mesh_bake_hash(&plane, { .res = 0 }),
 		tex::compute_mesh_bake_hash(&plane, { .res = tex::DEFAULT_BAKE_RES }));
 	test::eq(
 		tex::compute_mesh_bake_hash(&plane, { .res = 4096 }),
+		tex::compute_mesh_bake_hash(&plane, { .res = tex::MAX_BAKE_RES }));
+	test::eq(
+		tex::compute_mesh_bake_hash(&plane, { .res = 8192 }),
+		tex::compute_mesh_bake_hash(&plane, { .res = tex::MAX_BAKE_RES }));
+	test::ne(
+		tex::compute_mesh_bake_hash(&plane, { .res = 2048 }),
 		tex::compute_mesh_bake_hash(&plane, { .res = tex::MAX_BAKE_RES }));
 }
 
@@ -338,6 +345,7 @@ fn void test_multithreaded_determinism_bit_identical()
 	{
 		test::eq(single.valid[i], multi.valid[i]);
 		test::eq(bitcast(single.ao[i], uint), bitcast(multi.ao[i], uint));
+		test::eq(bitcast(single.contact_ao[i], uint), bitcast(multi.contact_ao[i], uint));
 		test::eq(bitcast(single.bent_normal[i].x, uint), bitcast(multi.bent_normal[i].x, uint));
 		test::eq(bitcast(single.bent_normal[i].y, uint), bitcast(multi.bent_normal[i].y, uint));
 		test::eq(bitcast(single.bent_normal[i].z, uint), bitcast(multi.bent_normal[i].z, uint));
@@ -837,6 +845,7 @@ fn void test_bake_occluder_reuse_bit_identical_and_zero_leaks()
 		{
 			test::eq(direct.valid[i], shared.valid[i]);
 			test::eq(bitcast(direct.ao[i], uint), bitcast(shared.ao[i], uint));
+			test::eq(bitcast(direct.contact_ao[i], uint), bitcast(shared.contact_ao[i], uint));
 			test::eq(bitcast(direct.edge_wear[i], uint), bitcast(shared.edge_wear[i], uint));
 			test::eq(bitcast(direct.cavity[i], uint), bitcast(shared.cavity[i], uint));
 			test::eq(bitcast(direct.curvature[i], uint), bitcast(shared.curvature[i], uint));
@@ -1148,6 +1157,146 @@ fn void test_thickness_lazy_default_slab_vs_cube_and_zero_leaks()
 			}
 		}
 		test::gt(dilated_checked, (sz)50);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}
+
+fn void test_contact_ao_tight_crevice_vs_open_face_and_zero_leaks()
+{
+	PbrSample def_s = tex::default_pbr_sample();
+	test::eq_approx(def_s.detail_bump, 0.0, delta: 1e-6);
+	test::eq_approx(def_s.normal_strength, 1.0, delta: 1e-6);
+
+	EvalCtx ctx_check = { .contact_ao = 0.42f };
+	test::eq_approx(ctx_check.contact_ao, 0.42, delta: 1e-6);
+
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		Scene scene;
+		scene.init(&tracker);
+		defer scene.free();
+
+		// Floor box top face sits flush at y = 0 (`x, z in [-1, 1]`).
+		PolyMesh floor = make_uv_box(2.0, 0.2, 2.0, &tracker);
+		floor.transform(kmath::mat4d_translate({ 0.0, -0.1, 0.0 }));
+		TriMesh floor_tri = floor.triangulate(&tracker);
+		defer floor_tri.free();
+
+		// Small resting block sits flush on top of the floor at y = 0..0.5 (`x, z in [-0.25, 0.25]`).
+		PolyMesh block = make_uv_box(0.5, 0.5, 0.5, &tracker);
+		block.transform(kmath::mat4d_translate({ 0.0, 0.25, 0.0 }));
+		TriMesh block_tri = block.triangulate(&tracker);
+		defer block_tri.free();
+
+		scene.set_part("floor", floor);
+		scene.set_part("block", block);
+		PolyMesh* floor_ref = &scene.find_part("floor")!!.mesh;
+		PolyMesh* block_ref = &scene.find_part("block")!!.mesh;
+
+		// 1. Floor baked with threads = 1 vs threads = 4 must be bit-identical and finite in [0, 1].
+		BakedMaps floor_t1 = tex::bake_geometry_maps(
+			floor_ref,
+			&floor_tri,
+			&scene,
+			{ .res = 96, .ao_samples = 32, .gutter_px = 4, .threads = 1 },
+			&tracker)!!;
+		defer floor_t1.free();
+
+		BakedMaps floor_t4 = tex::bake_geometry_maps(
+			floor_ref,
+			&floor_tri,
+			&scene,
+			{ .res = 96, .ao_samples = 32, .gutter_px = 4, .threads = 4 },
+			&tracker)!!;
+		defer floor_t4.free();
+
+		sz floor_count = (sz)floor_t1.width * (sz)floor_t1.height;
+		for (sz i = 0; i < floor_count; i++)
+		{
+			float c1 = floor_t1.contact_ao[i];
+			assert(math::is_finite(c1) && c1 >= 0.0f && c1 <= 1.0f, "contact_ao must be finite in [0, 1]");
+			test::eq(bitcast(c1, uint), bitcast(floor_t4.contact_ao[i], uint));
+			test::ge(c1, floor_t1.ao[i] - 1e-5f);
+		}
+
+		// Directly under the resting block on the floor top face (face 4): sharp contact drop.
+		sz floor_under = uv_to_texel(&floor_t4, grid_face_uv(4, 3, 2, 0.5f, 0.5f));
+		// Mid-distance on the floor (`x = 0.55`, 0.30m from block: outside contact_radius ~0.18m, inside ao_radius ~0.99m).
+		sz floor_mid = uv_to_texel(&floor_t4, grid_face_uv(4, 3, 2, 0.775f, 0.5f));
+		// Open far corners of the floor top face: bright unoccluded contact_ao.
+		sz floor_corner_a = uv_to_texel(&floor_t4, grid_face_uv(4, 3, 2, 0.06f, 0.06f));
+		sz floor_corner_b = uv_to_texel(&floor_t4, grid_face_uv(4, 3, 2, 0.94f, 0.94f));
+		test::eq(floor_t4.valid[floor_under], true);
+		test::eq(floor_t4.valid[floor_mid], true);
+		test::eq(floor_t4.valid[floor_corner_a], true);
+		test::eq(floor_t4.valid[floor_corner_b], true);
+		test::lt(floor_t4.contact_ao[floor_under], 0.25f);
+		test::gt(floor_t4.contact_ao[floor_mid], 0.95f);
+		test::gt(floor_t4.contact_ao[floor_mid], floor_t4.ao[floor_mid] + 0.02f);
+		test::gt(floor_t4.contact_ao[floor_corner_a], 0.90f);
+		test::gt(floor_t4.contact_ao[floor_corner_b], 0.90f);
+
+		// 2. disable_ao = true keeps contact_ao == 1.0 everywhere.
+		BakedMaps floor_no_ao = tex::bake_geometry_maps(
+			floor_ref,
+			&floor_tri,
+			&scene,
+			{ .res = 64, .disable_ao = true, .no_dilation = true, .threads = 2 },
+			&tracker)!!;
+		defer floor_no_ao.free();
+
+		foreach (c : floor_no_ao.contact_ao) test::eq_approx(c, 1.0, delta: 1e-6);
+
+		// 3. Resting block: flush bottom contact and tight side-floor seam drop sharply while open
+		//    upper faces stay bright, and dark contact_ao dilates cleanly across UV gutters.
+		BakedMaps block_nodil = tex::bake_geometry_maps(
+			block_ref,
+			&block_tri,
+			&scene,
+			{ .res = 96, .ao_samples = 32, .no_dilation = true, .threads = 4 },
+			&tracker)!!;
+		defer block_nodil.free();
+
+		BakedMaps block_dil = tex::bake_geometry_maps(
+			block_ref,
+			&block_tri,
+			&scene,
+			{ .res = 96, .ao_samples = 32, .gutter_px = 4, .threads = 4 },
+			&tracker)!!;
+		defer block_dil.free();
+
+		// +Z side wall (face 0) bottom texel row at the floor contact seam (`t = 0.005`) vs upper wall (`t = 0.94`).
+		sz side_seam = uv_to_texel(&block_nodil, grid_face_uv(0, 3, 2, 0.5f, 0.005f));
+		sz side_high = uv_to_texel(&block_nodil, grid_face_uv(0, 3, 2, 0.5f, 0.94f));
+		sz block_top = uv_to_texel(&block_nodil, grid_face_uv(4, 3, 2, 0.5f, 0.5f));
+		sz block_bot = uv_to_texel(&block_nodil, grid_face_uv(5, 3, 2, 0.5f, 0.5f));
+		test::eq(block_nodil.valid[side_seam], true);
+		test::eq(block_nodil.valid[side_high], true);
+		test::eq(block_nodil.valid[block_top], true);
+		test::eq(block_nodil.valid[block_bot], true);
+		test::lt(block_nodil.contact_ao[side_seam], block_nodil.contact_ao[side_high] - 0.12f);
+		test::lt(block_nodil.contact_ao[block_bot], 0.25f);
+		test::gt(block_nodil.contact_ao[side_high], 0.90f);
+		test::gt(block_nodil.contact_ao[block_top], 0.90f);
+
+		sz block_count = (sz)block_dil.width * (sz)block_dil.height;
+		sz dark_gutter_texels = 0;
+		for (sz i = 0; i < block_count; i++)
+		{
+			float cd = block_dil.contact_ao[i];
+			assert(math::is_finite(cd) && cd >= 0.0f && cd <= 1.0f, "Dilated contact_ao must stay finite in [0, 1]");
+			if (!block_nodil.valid[i] && block_dil.valid[i])
+			{
+				test::eq_approx(block_nodil.contact_ao[i], 1.0, delta: 1e-6);
+				if (cd < 0.70f) dark_gutter_texels++;
+			}
+		}
+		test::gt(dark_gutter_texels, (sz)30);
 	}
 
 	test::eq(tracker.has_leaks(), false);

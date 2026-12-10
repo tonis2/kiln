@@ -381,3 +381,285 @@ fn float scratches3(Vec3f p, float scale = 12.0f, uint seed = 0)
 	float mask = fbm3(q * 0.35f, 2, seed + 701u);
 	return math::clamp(math::max(s1, math::max(s2, s3)) * smoothstep_f(0.32f, 0.68f, mask), 0.0f, 1.0f);
 }
+
+<* Polynomial C1-continuous smooth minimum with blend radius `k > 0`. *>
+fn float smin_poly(float a, float b, float k) @private @inline
+{
+	float h = math::max(k - math::abs(a - b), 0.0f) / k;
+	return math::min(a, b) - h * h * k * 0.25f;
+}
+
+<* Single layer of smooth-minimum 3D Worley parabolic hammer dimple bowls in `[0, 1]`. *>
+fn float hammered_layer3(Vec3f q, uint seed) @private
+{
+	int ix = (int)math::floor(q.x);
+	int iy = (int)math::floor(q.y);
+	int iz = (int)math::floor(q.z);
+	// Start at the raised rim plateau so cells beyond the 3x3x3 neighborhood stay > 1 + k and never pop.
+	float res = 1.0f;
+	const float K = 0.28f;
+
+	for (int dz = -1; dz <= 1; dz++)
+	{
+		for (int dy = -1; dy <= 1; dy++)
+		{
+			for (int dx = -1; dx <= 1; dx++)
+			{
+				int cx = ix + dx;
+				int cy = iy + dy;
+				int cz = iz + dz;
+				// Keeping jitter inside [0.12, 0.88] ensures out-of-neighborhood centers stay >= 1.12 away.
+				Vec3f pt = {
+					(float)cx + 0.12f + 0.76f * hash3_f32(cx, cy, cz, seed + 11u),
+					(float)cy + 0.12f + 0.76f * hash3_f32(cx, cy, cz, seed + 37u),
+					(float)cz + 0.12f + 0.76f * hash3_f32(cx, cy, cz, seed + 73u),
+				};
+				Vec3f diff = pt - q;
+				float d2 = diff.dot(diff);
+				float cell_hash = hash3_f32(cx, cy, cz, seed + 199u);
+				float strike = 0.85f + 0.30f * cell_hash;
+				// Harder strikes carve slightly wider and deeper concave bowls.
+				float bowl = d2 * (2.2f / strike) + (1.15f - strike) * 0.18f;
+				res = smin_poly(res, bowl, K);
+			}
+		}
+	}
+
+	return math::clamp(res, 0.0f, 1.0f);
+}
+
+<* Single scale of sparse circular Worley corrosion pits gated by a smooth cluster density. *>
+fn float pit_layer3(Vec3f q, float dens, float eff_dens, float base_r, uint seed) @private
+{
+	int ix = (int)math::floor(q.x);
+	int iy = (int)math::floor(q.y);
+	int iz = (int)math::floor(q.z);
+	float best = 0.0f;
+
+	for (int dz = -1; dz <= 1; dz++)
+	{
+		for (int dy = -1; dy <= 1; dy++)
+		{
+			for (int dx = -1; dx <= 1; dx++)
+			{
+				int cx = ix + dx;
+				int cy = iy + dy;
+				int cz = iz + dz;
+				float spawn = hash3_f32(cx, cy, cz, seed + 199u);
+				if (spawn >= dens) continue;
+				float gate = smoothstep_f(0.0f, 0.06f, eff_dens - spawn);
+				if (gate <= 1e-4f) continue;
+
+				Vec3f pt = {
+					(float)cx + 0.15f + 0.70f * hash3_f32(cx, cy, cz, seed + 11u),
+					(float)cy + 0.15f + 0.70f * hash3_f32(cx, cy, cz, seed + 37u),
+					(float)cz + 0.15f + 0.70f * hash3_f32(cx, cy, cz, seed + 73u),
+				};
+				float r_var = 0.65f + 0.50f * hash3_f32(cx, cy, cz, seed + 281u);
+				float pit_r = base_r * r_var;
+				Vec3f diff = pt - q;
+				float d2 = diff.dot(diff);
+				if (d2 >= pit_r * pit_r) continue;
+
+				float d = math::sqrt(d2);
+				float pit = smoothstep_f(pit_r, pit_r * 0.22f, d) * gate;
+				if (pit > best) best = pit;
+			}
+		}
+	}
+
+	return best;
+}
+
+<*
+ Multi-octave anisotropic 3D Fractal Brownian Motion returning values in `[0, 1]`.
+
+ @param p : "3D sample coordinate"
+ @param scale : "Per-axis stretch scale"
+ @param octaves : "Octave count (clamped to 1..8)"
+ @param seed : "Deterministic hash seed"
+
+ @return "Anisotropic FBM value in [0, 1]"
+*>
+fn float fbm_aniso3(Vec3f p, Vec3f scale, int octaves = 5, uint seed = 0)
+{
+	int count = math::clamp(octaves, 1, 8);
+	Vec3f base = { p.x * scale.x, p.y * scale.y, p.z * scale.z };
+	float sum = 0.0f;
+	float amp = 0.5f;
+	float norm = 0.0f;
+	float freq = 1.0f;
+	for (int i = 0; i < count; i++)
+	{
+		float fi = (float)i;
+		// Per-octave translation decorrelates stretched fibers across frequencies.
+		Vec3f offset = { fi * 13.7f, fi * 7.3f, fi * 19.1f };
+		sum += amp * perlin3_01(base * freq + offset, seed + (uint)i * 1031u);
+		norm += amp;
+		amp *= 0.52f;
+		freq *= 2.07f;
+	}
+	return norm > 0.0f ? math::clamp(sum / norm, 0.0f, 1.0f) : 0.5f;
+}
+
+<*
+ Seamless 3D hand-hammered metal planishing dimples in `[0, 1]`.
+
+ Uses polynomial smooth-minimum over jittered 3D Worley parabolic bowls to produce C1-smooth
+ beaten facets without polygonal Voronoi seams.
+
+ @param p : "3D sample coordinate"
+ @param scale : "Primary hammer strike density (> 0)"
+ @param depth : "Dimple relief multiplier around 1.0 (clamped to 0..2)"
+ @param seed : "Deterministic hash seed"
+
+ @return "Hammered height value in [0, 1] (0 = dimple bottom, 1 = raised rim)"
+*>
+fn float hammered3(Vec3f p, float scale = 24.0f, float depth = 1.0f, uint seed = 0)
+{
+	float sc = scale > 1e-4f ? scale : 24.0f;
+	float primary = hammered_layer3(p * sc, seed);
+	float secondary = hammered_layer3(p * (sc * 1.75f) + (Vec3f){ 17.3f, 31.7f, 43.1f }, seed + 1307u);
+	float raw = primary * 0.78f + secondary * 0.22f;
+	float d_amt = math::clamp(depth, 0.0f, 2.0f);
+	return math::clamp(1.0f - (1.0f - raw) * d_amt, 0.0f, 1.0f);
+}
+
+<*
+ Multi-channel 3D procedural timber grain oriented along `+Z` with knots, pores, and splits.
+
+ @param p : "3D sample coordinate"
+ @param ring_scale : "Annual growth ring frequency (> 0)"
+ @param pore_scale : "Micro-pore groove frequency (> 0)"
+ @param warp_amt : "Low-frequency grain and knot distortion strength"
+ @param splits : "Weathered grain split intensity (clamped to 0..1; 0 disables splits)"
+ @param seed : "Deterministic hash seed"
+
+ @return "Vec4f `{ tone, height, pores, split_mask }`, each channel in [0, 1]"
+*>
+fn Vec4f wood_grain3(Vec3f p, float ring_scale = 18.0f, float pore_scale = 140.0f, float warp_amt = 0.45f, float splits = 0.25f, uint seed = 0)
+{
+	float r_sc = ring_scale > 1e-4f ? ring_scale : 18.0f;
+	float p_sc = pore_scale > 1e-4f ? pore_scale : 140.0f;
+	float w_amt = math::clamp(warp_amt, 0.0f, 3.0f);
+	float sp_amt = math::clamp(splits, 0.0f, 1.0f);
+
+	// Slow warp along Z keeps planks continuous front-to-back while sweeping cathedral arches.
+	Vec3f warp_p = { p.x * 2.2f, p.y * 2.2f, p.z * 0.18f };
+	float wx = (fbm3(warp_p + (Vec3f){ 1.7f, 4.3f, 2.9f }, 3, seed + 101u) - 0.5f) * w_amt;
+	float wy = (fbm3(warp_p + (Vec3f){ 7.1f, 2.5f, 8.3f }, 3, seed + 211u) - 0.5f) * w_amt;
+
+	// Sparse elongated knots deflect nearby annual rings smoothly along the plank.
+	float knot_f1 = worley3({ p.x * 0.9f, p.y * 0.9f, p.z * 0.22f }, seed + 307u).x;
+	float knot_swirl = (1.0f - smoothstep_f(0.0f, 0.14f, knot_f1 * knot_f1)) * w_amt;
+
+	// Offset pith from the origin so coordinates around {0,0,0} show natural sweeping arches.
+	float px = p.x + 0.37f + wx * 0.38f;
+	float py = p.y + 0.23f + wy * 0.38f;
+	float radial = math::sqrt(px * px + py * py + 1e-6f);
+
+	float fine_warp = (fbm3({ p.x * 6.0f, p.y * 6.0f, p.z * 0.30f }, 2, seed + 409u) - 0.5f) * (0.30f * w_amt);
+	float phase = (radial * r_sc + fine_warp * 2.2f + knot_swirl * 3.0f) * (float)math::PI;
+	// Asymmetric harmonic creates broad earlywood transitioning into crisp dark latewood bands.
+	float wave = math::clamp(0.5f + 0.48f * math::sin(phase) - 0.10f * math::sin(phase * 2.0f), 0.0f, 1.0f);
+	float latewood = math::pow(wave, 3.0f);
+
+	// Subtle medullary ray flecks and broad heartwood tone shift.
+	float ray_n = fbm_aniso3(p, { r_sc * 0.45f, r_sc * 2.4f, r_sc * 0.35f }, 3, seed + 521u);
+	float rays = smoothstep_f(0.56f, 0.80f, ray_n) * 0.11f;
+	float heart = fbm3({ p.x * 1.4f, p.y * 1.4f, p.z * 0.18f }, 2, seed + 613u);
+	float tone = math::clamp((1.0f - latewood) * 0.82f + (heart - 0.5f) * 0.22f + 0.09f + rays, 0.0f, 1.0f);
+
+	// Elongated vessel pores and fine fibers run along Z.
+	Vec3f pore_warp = { p.x + wx * 0.08f, p.y + wy * 0.08f, p.z };
+	float fiber_n = fbm_aniso3(pore_warp, { p_sc * 0.55f, p_sc * 0.55f, p_sc * 0.045f }, 4, seed + 719u);
+	Vec3f vessel_q = { pore_warp.x * p_sc, pore_warp.y * p_sc, pore_warp.z * (p_sc * 0.07f) };
+	float open_pores = smoothstep_f(0.72f, 0.95f, ridged3(vessel_q, 2, seed + 823u));
+	float micro_grooves = smoothstep_f(0.58f, 0.86f, 1.0f - fiber_n) * 0.45f;
+	float early_bias = 0.65f + 0.35f * (1.0f - latewood);
+	float pores = math::clamp(math::max(open_pores * early_bias, micro_grooves), 0.0f, 1.0f);
+
+	// Sparse weathered checks stretched ~10:1 along Z.
+	float split_mask = 0.0f;
+	if (sp_amt > 1e-5f)
+	{
+		Vec3f split_p = {
+			(p.x + wx * 0.14f) * (r_sc * 0.55f),
+			(p.y + wy * 0.14f) * (r_sc * 0.55f),
+			p.z * (r_sc * 0.055f),
+		};
+		float crack_ridge = ridged3(split_p, 3, seed + 937u);
+		float crack_zone = fbm3({ p.x * 2.5f, p.y * 2.5f, p.z * 0.35f }, 2, seed + 1049u);
+		float raw_crack = smoothstep_f(0.78f, 0.94f, crack_ridge) * smoothstep_f(0.38f, 0.72f, crack_zone);
+		split_mask = math::clamp(raw_crack * sp_amt, 0.0f, 1.0f);
+	}
+
+	// Dense latewood stands proud while open pores and splits carve downward.
+	float height = math::clamp(
+		0.58f + latewood * 0.28f + (fiber_n - 0.5f) * 0.10f - pores * 0.36f - split_mask * 0.52f,
+		0.0f, 1.0f
+	);
+	return { tone, height, pores, split_mask };
+}
+
+<*
+ Sparse sharp 3D corrosion pits, cast-iron pores, and salt-water pinholes in `[0, 1]`.
+
+ Combines two jittered 3D Worley pit scales modulated by a low-frequency corrosion cluster
+ mask so pits congregate naturally instead of scattering uniformly.
+
+ @param p : "3D sample coordinate"
+ @param scale : "Primary pit grid frequency (> 0)"
+ @param density : "Pit coverage density (clamped to 0..1)"
+ @param seed : "Deterministic hash seed"
+
+ @return "Pit mask in [0, 1] (0 = smooth surface, 1 = pit center)"
+*>
+fn float micro_pitting3(Vec3f p, float scale = 65.0f, float density = 0.45f, uint seed = 0)
+{
+	float dens = math::clamp(density, 0.0f, 1.0f);
+	if (dens <= 1e-5f) return 0.0f;
+	float sc = scale > 1e-4f ? scale : 65.0f;
+
+	float cluster = fbm3(p * (sc * 0.08f) + (Vec3f){ 4.3f, 9.1f, 2.7f }, 3, seed + 503u);
+	float zone = smoothstep_f(0.28f, 0.72f, cluster);
+	float eff_dens = dens * (0.15f + 0.85f * zone);
+
+	float coarse = pit_layer3(p * sc, dens, eff_dens, 0.28f, seed);
+	float fine = pit_layer3(p * (sc * 2.15f) + (Vec3f){ 13.7f, 29.3f, 7.1f }, dens, eff_dens, 0.24f, seed + 733u);
+	return math::clamp(math::max(coarse, fine * 0.85f), 0.0f, 1.0f);
+}
+
+<*
+ Multi-frequency 3D organic oxidation, water-stain, and dusty-bloom grunge map in `[0, 1]`.
+
+ Combines broad domain-warped blotches, sharpened water/oxide tide-mark contour rings,
+ and high-frequency dusty micro-speckling with full usable dynamic range.
+
+ @param p : "3D sample coordinate"
+ @param scale : "Macro blotch frequency (> 0)"
+ @param seed : "Deterministic hash seed"
+
+ @return "Grunge intensity in [0, 1]"
+*>
+fn float grunge_stains3(Vec3f p, float scale = 8.0f, uint seed = 0)
+{
+	float sc = scale > 1e-4f ? scale : 8.0f;
+	Vec3f q = p * sc;
+
+	float broad_raw = warped_fbm3(q, 0.72f, 4, seed + 17u);
+	float broad = smoothstep_f(0.30f, 0.70f, broad_raw);
+
+	// Crisp tide-mark rings trace mid-contours of the warped stain field like dried mineral edges.
+	float ring_field = broad_raw * 0.72f + fbm3(q * 1.55f + (Vec3f){ 5.3f, 2.1f, 8.7f }, 3, seed + 197u) * 0.28f;
+	float contour = 1.0f - math::abs(ring_field * 2.0f - 1.0f);
+	float tide_rings = smoothstep_f(0.76f, 0.985f, contour);
+	tide_rings *= tide_rings;
+
+	float speck_raw = fbm3(p * (sc * 5.5f) + (Vec3f){ 11.4f, 3.7f, 6.9f }, 4, seed + 439u);
+	float speck = smoothstep_f(0.32f, 0.68f, speck_raw);
+
+	// Screen-blending broad blotches and tide rings keeps both stain cores and edges rich.
+	float stain = 1.0f - (1.0f - broad * 0.96f) * (1.0f - tide_rings * 0.68f);
+	return math::clamp(stain * 0.84f + speck * 0.16f, 0.0f, 1.0f);
+}

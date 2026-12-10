@@ -46,15 +46,71 @@ fn float average_valid_albedo_r(BakedPbrTextures* t)
 	return n > 0 ? (float)(sum / (double)n) : 0.0f;
 }
 
+// Build a real baked front-facing +Z quad in [0,1]x[0,1] at z=0 with MikkTSpace tangents.
+fn BakedMaps make_front_quad_maps(uint res, bool mirrored_uv, Allocator allocator)
+{
+	PolyMesh quad;
+	quad.init(allocator);
+	defer quad.free();
+	quad.add_vert({ 0.0, 0.0, 0.0 });
+	quad.add_vert({ 1.0, 0.0, 0.0 });
+	quad.add_vert({ 1.0, 1.0, 0.0 });
+	quad.add_vert({ 0.0, 1.0, 0.0 });
+	quad.add_face({ 0, 1, 2, 3 });
+	if (!mirrored_uv)
+	{
+		quad.uvs.push({ 0.0f, 1.0f });
+		quad.uvs.push({ 1.0f, 1.0f });
+		quad.uvs.push({ 1.0f, 0.0f });
+		quad.uvs.push({ 0.0f, 0.0f });
+	}
+	else
+	{
+		quad.uvs.push({ 1.0f, 1.0f });
+		quad.uvs.push({ 0.0f, 1.0f });
+		quad.uvs.push({ 0.0f, 0.0f });
+		quad.uvs.push({ 1.0f, 0.0f });
+	}
+
+	TriMesh tri = quad.triangulate(allocator);
+	defer tri.free();
+	mesh::compute_tangents(&tri);
+
+	return tex::bake_geometry_maps(
+		&quad,
+		&tri,
+		null,
+		{ .res = res, .disable_ao = true, .no_dilation = true, .threads = 1 },
+		allocator)!!;
+}
+
+fn Vec3f unpack_world_normal_at(BakedMaps* maps, BakedPbrTextures* pbr, sz idx)
+{
+	Vec3f tn = {
+		(float)pbr.normal_rgb[idx * 3 + 0] / 255.0f * 2.0f - 1.0f,
+		(float)pbr.normal_rgb[idx * 3 + 1] / 255.0f * 2.0f - 1.0f,
+		(float)pbr.normal_rgb[idx * 3 + 2] / 255.0f * 2.0f - 1.0f,
+	};
+	Vec3f n = kmath::vec3f_safe_norm(maps.normal[idx]);
+	Vec4f t4 = maps.tangent[idx];
+	Vec3f t = kmath::vec3f_safe_norm((Vec3f){ t4.x, t4.y, t4.z } - n * n.dot({ t4.x, t4.y, t4.z }));
+	Vec3f b = kmath::vec3f_safe_norm(n.cross(t) * (t4.w < 0.0f ? -1.0f : 1.0f));
+	return kmath::vec3f_safe_norm(t * tn.x + b * tn.y + n * tn.z);
+}
+
 module kiln_tex_graph_test @test;
 
+import std::collections::object;
+import std::encoding::json;
 import std::io::file;
 import std::math;
 import image;
 import image::png;
+import mcp;
 import kiln::kmath;
 import kiln::lang;
 import kiln::mesh;
+import kiln::server;
 import kiln::tex;
 import kiln_tex_graph_test_helpers;
 
@@ -872,6 +928,430 @@ fn void test_tex_graph_zero_leaks_under_tracking_allocator()
 			test::gt(br.error.len, (sz)0);
 			br.free();
 		}
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_opengl_green_up_normal_polarity_interior_and_seam_fallback()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	// Smooth dome bump centered at (x=0.5, y=0.5) on a front-facing +Z quad.
+	String src =
+		"material dome {\n"
+		"    dx = x - 0.5\n"
+		"    dy = y - 0.5\n"
+		"    h = clamp(1.0 - (dx * dx + dy * dy) * 3.5, 0.0, 1.0)\n"
+		"    pbr(color=\"#808080\", rough=0.5, height=h)\n"
+		"}\n";
+	lang::Program ast = lang::parse_program(src, mem, &err)!!;
+	defer ast.free();
+	TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
+	defer prog.free();
+
+	const uint RES = 64;
+	BakedMaps maps = kiln_tex_graph_test_helpers::make_front_quad_maps(RES, mirrored_uv: false, allocator: mem);
+	defer maps.free();
+
+	// 1. Interior Scharr path on upright front +Z face (T=+X, B_up=+Y, N=+Z).
+	BakedPbrTextures interior = tex::synthesize_pbr(&maps, &prog, { .bump_strength = 4.0f, .gutter_px = 1, .threads = 2 }, mem);
+	defer interior.free();
+
+	// Image row y=0 is top (world y~=1); row y=63 is bottom (world y~=0).
+	sz idx_top = (sz)20 * (sz)RES + 32; // world y > 0.5
+	sz idx_bot = (sz)44 * (sz)RES + 32; // world y < 0.5
+	sz idx_rgt = (sz)32 * (sz)RES + 44; // world x > 0.5
+	sz idx_lft = (sz)32 * (sz)RES + 20; // world x < 0.5
+
+	// True OpenGL green-up / red-right normal map polarity:
+	// TOP slope tilts +Y (G > 128), BOTTOM tilts -Y (G < 128),
+	// RIGHT slope tilts +X (R > 128), LEFT tilts -X (R < 128).
+	uint top_g = (uint)interior.normal_rgb[idx_top * 3 + 1];
+	uint bot_g = (uint)interior.normal_rgb[idx_bot * 3 + 1];
+	uint rgt_r = (uint)interior.normal_rgb[idx_rgt * 3 + 0];
+	uint lft_r = (uint)interior.normal_rgb[idx_lft * 3 + 0];
+	test::gt(top_g, 145u);
+	test::lt(bot_g, 110u);
+	test::gt(rgt_r, 145u);
+	test::lt(lft_r, 110u);
+	test::gt((uint)interior.normal_rgb[idx_top * 3 + 2], 128u);
+	test::gt((uint)interior.normal_rgb[idx_rgt * 3 + 2], 128u);
+
+	// Reconstructed world normals point radially outward from the bump peak.
+	Vec3f wn_top = kiln_tex_graph_test_helpers::unpack_world_normal_at(&maps, &interior, idx_top);
+	Vec3f wn_bot = kiln_tex_graph_test_helpers::unpack_world_normal_at(&maps, &interior, idx_bot);
+	Vec3f wn_rgt = kiln_tex_graph_test_helpers::unpack_world_normal_at(&maps, &interior, idx_rgt);
+	Vec3f wn_lft = kiln_tex_graph_test_helpers::unpack_world_normal_at(&maps, &interior, idx_lft);
+	test::gt(wn_top.y, 0.15f);
+	test::lt(wn_bot.y, -0.15f);
+	test::gt(wn_rgt.x, 0.15f);
+	test::lt(wn_lft.x, -0.15f);
+
+	// 2. Force 3D finite-diff seam fallback at the 4 slope texels by invalidating their cardinal neighbors.
+	sz[4] probes = { idx_top, idx_bot, idx_rgt, idx_lft };
+	foreach (p : probes)
+	{
+		maps.valid[p - 1] = false;
+		maps.valid[p + 1] = false;
+		maps.valid[p - (sz)RES] = false;
+		maps.valid[p + (sz)RES] = false;
+	}
+	BakedPbrTextures seam = tex::synthesize_pbr(&maps, &prog, { .bump_strength = 4.0f, .gutter_px = 1, .threads = 2 }, mem);
+	defer seam.free();
+
+	// Seam fallback must agree with interior Scharr on both polarity and magnitude.
+	test::gt((uint)seam.normal_rgb[idx_top * 3 + 1], 145u);
+	test::lt((uint)seam.normal_rgb[idx_bot * 3 + 1], 110u);
+	test::gt((uint)seam.normal_rgb[idx_rgt * 3 + 0], 145u);
+	test::lt((uint)seam.normal_rgb[idx_lft * 3 + 0], 110u);
+	test::le(math::abs((int)seam.normal_rgb[idx_top * 3 + 1] - (int)top_g), 4);
+	test::le(math::abs((int)seam.normal_rgb[idx_bot * 3 + 1] - (int)bot_g), 4);
+	test::le(math::abs((int)seam.normal_rgb[idx_rgt * 3 + 0] - (int)rgt_r), 4);
+	test::le(math::abs((int)seam.normal_rgb[idx_lft * 3 + 0] - (int)lft_r), 4);
+
+	// 3. Mirrored-UV front quad (T=-X, w=-1, B_up=+Y): reconstructed world normals still point radially outward.
+	BakedMaps mir = kiln_tex_graph_test_helpers::make_front_quad_maps(RES, mirrored_uv: true, allocator: mem);
+	defer mir.free();
+	BakedPbrTextures mir_tex = tex::synthesize_pbr(&mir, &prog, { .bump_strength = 4.0f, .gutter_px = 1, .threads = 2 }, mem);
+	defer mir_tex.free();
+
+	// Under mirrored U, world x > 0.5 sits at smaller image x (20), while world y > 0.5 is still top (row 20).
+	Vec3f m_top = kiln_tex_graph_test_helpers::unpack_world_normal_at(&mir, &mir_tex, idx_top);
+	Vec3f m_bot = kiln_tex_graph_test_helpers::unpack_world_normal_at(&mir, &mir_tex, idx_bot);
+	Vec3f m_rgt_world = kiln_tex_graph_test_helpers::unpack_world_normal_at(&mir, &mir_tex, idx_lft);
+	Vec3f m_lft_world = kiln_tex_graph_test_helpers::unpack_world_normal_at(&mir, &mir_tex, idx_rgt);
+	test::gt(m_top.y, 0.15f);
+	test::lt(m_bot.y, -0.15f);
+	test::gt(m_rgt_world.x, 0.15f);
+	test::lt(m_lft_world.x, -0.15f);
+}
+
+fn void test_rnm_layered_detail_and_per_texel_normal_strength()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	const uint RES = 64;
+	BakedMaps maps = kiln_tex_graph_test_helpers::make_front_quad_maps(RES, mirrored_uv: false, allocator: mem);
+	defer maps.free();
+
+	// 1. RNM layered micro-detail preserves macro Y-ramp tilt while layering high-frequency X ripples.
+	String macro_src = "material m = pbr(color=\"#808080\", rough=0.5, height=y * 0.8)\n";
+	String rnm_src =
+		"material m = pbr(color=\"#808080\", rough=0.5, height=y * 0.8, detail=sin(x * 24.0) * 0.08)\n"
+		"  | layer(detail=cos(x * 24.0) * 0.04, mask=0.5)\n";
+
+	lang::Program ast_m = lang::parse_program(macro_src, mem, &err)!!;
+	defer ast_m.free();
+	TexProgram prog_m = tex::compile_tex_program(&ast_m, kiln_tex_graph_test_helpers::first_material_expr(&ast_m), {}, mem, &err)!!;
+	defer prog_m.free();
+	test::eq(prog_m.uses_detail_bump, false);
+	test::eq(prog_m.uses_normal_strength, false);
+
+	lang::Program ast_r = lang::parse_program(rnm_src, mem, &err)!!;
+	defer ast_r.free();
+	TexProgram prog_r = tex::compile_tex_program(&ast_r, kiln_tex_graph_test_helpers::first_material_expr(&ast_r), {}, mem, &err)!!;
+	defer prog_r.free();
+	test::eq(prog_r.uses_detail_bump, true);
+	test::eq(prog_r.uses_normal_strength, false);
+
+	// Verify additive detail stacking in VM eval: base sin*0.08 + layer cos*0.04*0.5.
+	EvalCtx ev_c = { .pos = { 0.35f, 0.50f, 0.0f }, .normal = { 0, 0, 1 } };
+	float exp_detail = math::sin(0.35f * 24.0f) * 0.08f + math::cos(0.35f * 24.0f) * 0.02f;
+	test::eq_approx(prog_r.eval(&ev_c).detail_bump, exp_detail, delta: 1e-5);
+
+	BakedPbrTextures tex_m = tex::synthesize_pbr(&maps, &prog_m, { .bump_strength = 4.0f, .threads = 2 }, mem);
+	defer tex_m.free();
+	BakedPbrTextures tex_r = tex::synthesize_pbr(&maps, &prog_r, { .bump_strength = 4.0f, .threads = 2 }, mem);
+	defer tex_r.free();
+
+	uint r_min_m = 255;
+	uint r_max_m = 0;
+	uint r_min_r = 255;
+	uint r_max_r = 0;
+	double g_sum_m = 0.0;
+	double g_sum_r = 0.0;
+	sz n_samp = 0;
+	for (uint x = 10; x < RES - 10; x++)
+	{
+		sz idx = (sz)32 * (sz)RES + (sz)x;
+		uint rm = (uint)tex_m.normal_rgb[idx * 3 + 0];
+		uint rr = (uint)tex_r.normal_rgb[idx * 3 + 0];
+		if (rm < r_min_m) r_min_m = rm;
+		if (rm > r_max_m) r_max_m = rm;
+		if (rr < r_min_r) r_min_r = rr;
+		if (rr > r_max_r) r_max_r = rr;
+		g_sum_m += (double)tex_m.normal_rgb[idx * 3 + 1];
+		g_sum_r += (double)tex_r.normal_rgb[idx * 3 + 1];
+		n_samp++;
+	}
+	// Macro-only has virtually no R variation, while RNM combined adds strong X ripple variation
+	// AND preserves the negative Y-ramp tilt (mean G clearly below 128).
+	test::le(r_max_m - r_min_m, 3u);
+	test::gt(r_max_r - r_min_r, 35u);
+	double mean_gm = g_sum_m / (double)n_samp;
+	double mean_gr = g_sum_r / (double)n_samp;
+	test::lt(mean_gm, 116.0);
+	test::lt(mean_gr, 118.0);
+	test::le(math::abs(mean_gr - mean_gm), 4.0);
+
+	// 2. Per-texel `normal_strength`: 2.0 produces steeper normal tilt than 0.5, and 0.0 writes exact (128,128,255).
+	String str_lo_src = "material s = pbr(color=\"#808080\", height=x * 0.6, normal_strength=0.5)\n";
+	String str_hi_src =
+		"material s = pbr(color=\"#808080\", height=x * 0.6, normal_strength=2.0)\n"
+		"  | layer(normal_strength=0.0, mask=step(0.75, by))\n";
+
+	lang::Program ast_lo = lang::parse_program(str_lo_src, mem, &err)!!;
+	defer ast_lo.free();
+	TexProgram prog_lo = tex::compile_tex_program(&ast_lo, kiln_tex_graph_test_helpers::first_material_expr(&ast_lo), {}, mem, &err)!!;
+	defer prog_lo.free();
+	test::eq(prog_lo.uses_normal_strength, true);
+
+	lang::Program ast_hi = lang::parse_program(str_hi_src, mem, &err)!!;
+	defer ast_hi.free();
+	TexProgram prog_hi = tex::compile_tex_program(&ast_hi, kiln_tex_graph_test_helpers::first_material_expr(&ast_hi), {}, mem, &err)!!;
+	defer prog_hi.free();
+	test::eq(prog_hi.uses_normal_strength, true);
+
+	BakedPbrTextures tex_lo = tex::synthesize_pbr(&maps, &prog_lo, { .bump_strength = 3.0f, .threads = 2 }, mem);
+	defer tex_lo.free();
+	BakedPbrTextures tex_hi = tex::synthesize_pbr(&maps, &prog_hi, { .bump_strength = 3.0f, .threads = 2 }, mem);
+	defer tex_hi.free();
+
+	// Center texel (by ~= 0.5 < 0.75): hi has strength 2.0 vs lo 0.5.
+	sz mid_idx = (sz)32 * (sz)RES + 32;
+	int tilt_lo = math::abs((int)tex_lo.normal_rgb[mid_idx * 3 + 0] - 128);
+	int tilt_hi = math::abs((int)tex_hi.normal_rgb[mid_idx * 3 + 0] - 128);
+	test::gt(tilt_hi, tilt_lo * 2);
+
+	// Upper region (row y=4 -> by > 0.75): normal_strength=0.0 yields exact flat (128, 128, 255).
+	sz flat_idx = (sz)4 * (sz)RES + 32;
+	test::eq(tex_hi.normal_rgb[flat_idx * 3 + 0], (char)128);
+	test::eq(tex_hi.normal_rgb[flat_idx * 3 + 1], (char)128);
+	test::eq(tex_hi.normal_rgb[flat_idx * 3 + 2], (char)255);
+
+	// 3. Preset + layered `normal_strength` retains non-flat preset normals where layer mask == 0.
+	String pre_src = "material p = preset(\"brushed_steel\") | layer(normal_strength=2.0, mask=step(0.9, by))\n";
+	lang::Program ast_pre = lang::parse_program(pre_src, mem, &err)!!;
+	defer ast_pre.free();
+	TexProgram prog_pre = tex::compile_tex_program(&ast_pre, kiln_tex_graph_test_helpers::first_material_expr(&ast_pre), {}, mem, &err)!!;
+	defer prog_pre.free();
+	EvalCtx low_by = { .pos = { 0.25f, 0.25f, 0.0f }, .bbox = { 0.5f, 0.25f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 1.0f };
+	test::eq_approx(prog_pre.eval(&low_by).normal_strength, 1.0, delta: 1e-4);
+}
+
+fn void test_ao_in_albedo_crevice_grounding_and_tpdf_dithering()
+{
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	const uint RES = 32;
+	BakedMaps maps = kiln_tex_graph_test_helpers::make_front_quad_maps(RES, mirrored_uv: false, allocator: mem);
+	defer maps.free();
+
+	// Left half unoccluded (ao=1, contact_ao=1); right half deep crevice (ao=0.5, contact_ao=0.15).
+	for (uint y = 0; y < RES; y++)
+	{
+		for (uint x = 0; x < RES; x++)
+		{
+			sz idx = (sz)y * (sz)RES + (sz)x;
+			if (x < RES / 2)
+			{
+				maps.ao[idx] = 1.0f;
+				maps.contact_ao[idx] = 1.0f;
+			}
+			else
+			{
+				maps.ao[idx] = 0.50f;
+				maps.contact_ao[idx] = 0.15f;
+			}
+		}
+	}
+
+	// Flat procedural shader (constant height=0.5) lets us verify BOTH ao_in_albedo AND exact (128,128,255) normals.
+	String src = "material flat_g = pbr(color=(0.8, 0.8, 0.8), rough=0.5, metal=0.0, height=0.5)\n";
+	lang::Program ast = lang::parse_program(src, mem, &err)!!;
+	defer ast.free();
+	TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
+	defer prog.free();
+	prog.is_procedural = true;
+
+	BakedPbrTextures no_ao = tex::synthesize_pbr(&maps, &prog, { .ao_in_albedo = 0.0f, .threads = 1 }, mem);
+	defer no_ao.free();
+	BakedPbrTextures with_ao_t1 = tex::synthesize_pbr(&maps, &prog, { .ao_in_albedo = 0.5f, .threads = 1 }, mem);
+	defer with_ao_t1.free();
+	BakedPbrTextures with_ao_t4 = tex::synthesize_pbr(&maps, &prog, { .ao_in_albedo = 0.5f, .threads = 4 }, mem);
+	defer with_ao_t4.free();
+
+	// 1. TPDF dithering is 100% bit-identical across 1 vs 4 worker threads.
+	assert(mem::equals(with_ao_t1.albedo_rgba, with_ao_t4.albedo_rgba), "Dithered albedo differs across threads");
+	assert(mem::equals(with_ao_t1.orm_rgb, with_ao_t4.orm_rgb), "Dithered ORM differs across threads");
+	assert(mem::equals(with_ao_t1.normal_rgb, with_ao_t4.normal_rgb), "Normal map differs across threads");
+
+	// 2. Flat surface writes EXACT neutral (128, 128, 255) on every valid texel (no dither noise on flat normals).
+	for (sz i = 0; i < (sz)RES * (sz)RES; i++)
+	{
+		if (!maps.valid[i]) continue;
+		test::eq(with_ao_t1.normal_rgb[i * 3 + 0], (char)128);
+		test::eq(with_ao_t1.normal_rgb[i * 3 + 1], (char)128);
+		test::eq(with_ao_t1.normal_rgb[i * 3 + 2], (char)255);
+		// Metallic=0.0 endpoint must stay exact 0 (never dithered).
+		test::eq(with_ao_t1.orm_rgb[i * 3 + 2], (char)0);
+	}
+
+	// 3. Linear-space `ao_in_albedo`:
+	//    ao_in_albedo=0 leaves left and right equal (~0.8 sRGB);
+	//    ao_in_albedo=0.5 keeps left bright (~0.8) and darkens right crevice per exact linear sRGB math.
+	sz idx_lit = (sz)16 * (sz)RES + 8;
+	sz idx_crev = (sz)16 * (sz)RES + 24;
+	float lit_no_ao = (float)no_ao.albedo_rgba[idx_lit * 4 + 0] / 255.0f;
+	float crev_no_ao = (float)no_ao.albedo_rgba[idx_crev * 4 + 0] / 255.0f;
+	float lit_ao = (float)with_ao_t1.albedo_rgba[idx_lit * 4 + 0] / 255.0f;
+	float crev_ao = (float)with_ao_t1.albedo_rgba[idx_crev * 4 + 0] / 255.0f;
+
+	test::eq_approx(lit_no_ao, 0.80, delta: 0.01);
+	test::eq_approx(crev_no_ao, 0.80, delta: 0.01);
+	test::eq_approx(lit_ao, 0.80, delta: 0.01);
+
+	float eff_ao = 0.15f * 0.72f + 0.50f * 0.28f;
+	float mul = kmath::lerp_f(1.0f, eff_ao, 0.5f);
+	float expected_srgb = kmath::linear_to_srgb(kmath::srgb_to_linear(0.8f) * mul);
+	test::lt(crev_ao, lit_ao - 0.10f);
+	test::eq_approx(crev_ao, expected_srgb, delta: 0.01);
+
+	// 4. MCP `eval` accepts `ao_in_albedo` in [0, 1] and rejects out-of-range values.
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+	server::ServerHost host;
+	host.init(&ev);
+	mcp::Server srv = server::new_mcp_server(&host);
+
+	String ok_resp = srv.handle_message(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"eval","arguments":{"code":"b = box(1)","preview":false,"bake_res":32,"ao_samples":4,"ao_in_albedo":0.4}}}`);
+	defer alloc::free(mem, ok_resp);
+	Object* ok_json = json::parse(mem, ok_resp)!!;
+	defer ok_json.free();
+	test::eq(ok_json.has_key("error"), false);
+
+	String bad_resp = srv.handle_message(
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eval","arguments":{"code":"b = box(1)","preview":false,"bake_res":32,"ao_in_albedo":1.5}}}`);
+	defer alloc::free(mem, bad_resp);
+	Object* bad_json = json::parse(mem, bad_resp)!!;
+	defer bad_json.free();
+	test::eq(bad_json.has_key("error"), true);
+}
+
+fn void test_contact_ao_and_five_micro_surface_nodes_zero_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"material wood_sub {\n"
+			"    wg = wood_grain(ring_scale=16.0, pore_scale=120.0, warp=0.50, splits=0.35, seed=13)\n"
+			"    inline_tone = wood_grain(16.0, 120.0, 0.50, 0.35, 13).tone\n"
+			"    pbr(\n"
+			"        color=rgb(wg.tone, wg.pores, wg.splits),\n"
+			"        rough=clamp(0.2 + 0.6 * wg.height, 0.05, 0.95),\n"
+			"        metal=clamp(inline_tone - wg.cell_id + wg.mask * 0.5, 0.0, 1.0),\n"
+			"        ao=contact_ao,\n"
+			"        height=wg.height,\n"
+			"        detail=wg.pores * 0.05,\n"
+			"        normal_strength=1.5\n"
+			"    )\n"
+			"}\n"
+			"material micro_all {\n"
+			"    fa = fbm_aniso(sx=4.0, sy=24.0, sz=10.0, oct=5, seed=7)\n"
+			"    hm = hammered(scale=20.0, depth=1.2, seed=11)\n"
+			"    mp = micro_pitting(scale=55.0, density=0.60, seed=17)\n"
+			"    gr = grunge(scale=7.0, seed=19)\n"
+			"    gs = grunge_stains(scale=7.0, seed=19)\n"
+			"    base = pbr(\n"
+			"        color=rgb(fa, hm, mp),\n"
+			"        rough=clamp(gr, 0.05, 0.95),\n"
+			"        metal=clamp(abs(gr - gs) + contact_ao * 0.5, 0.0, 1.0),\n"
+			"        ao=contact_ao,\n"
+			"        height=hm * 0.4 + fa * 0.2,\n"
+			"        detail=mp * 0.08,\n"
+			"        normal_strength=1.25\n"
+			"    )\n"
+			"    base | mat_blend(wood_sub, mask=step(0.5, bx))\n"
+			"}\n";
+
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		mesh::MatId id_wood = ev.scene.mat_map["wood_sub"]!!;
+		mesh::MatId id_all = ev.scene.mat_map["micro_all"]!!;
+		TexProgram* pw = ev.tex_programs.get_ref(id_wood)!!;
+		TexProgram* pa = ev.tex_programs.get_ref(id_all)!!;
+
+		test::eq(pw.uses_detail_bump, true);
+		test::eq(pw.uses_normal_strength, true);
+		test::eq(pa.uses_detail_bump, true);
+		test::eq(pa.uses_normal_strength, true);
+
+		// Verify exact VM <-> kmath agreement on wood_grain + contact_ao.
+		Vec3f p = { 0.31f, 0.47f, 0.63f };
+		EvalCtx c_wood = { .pos = p, .bbox = { 0.9f, 0.5f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 0.9f, .contact_ao = 0.37f };
+		PbrSample sw = pw.eval(&c_wood);
+		Vec4f wg_ref = kmath::wood_grain3(p, 16.0f, 120.0f, 0.50f, 0.35f, 13u);
+		test::eq_approx(sw.albedo.x, wg_ref.x, delta: 1e-5);
+		test::eq_approx(sw.albedo.y, wg_ref.z, delta: 1e-5);
+		test::eq_approx(sw.albedo.z, wg_ref.w, delta: 1e-5);
+		test::eq_approx(sw.height, wg_ref.y, delta: 1e-5);
+		test::eq_approx((double)sw.metallic, (double)(wg_ref.z * 0.5f), delta: 1e-5);
+		test::eq_approx(sw.ao, 0.37, delta: 1e-5);
+		test::eq_approx((double)sw.detail_bump, (double)(wg_ref.z * 0.05f), delta: 1e-5);
+		test::eq_approx(sw.normal_strength, 1.5, delta: 1e-5);
+
+		// Verify exact VM <-> kmath agreement on fbm_aniso, hammered, micro_pitting, grunge/grunge_stains, and contact_ao.
+		EvalCtx c_micro = { .pos = p, .bbox = { 0.1f, 0.5f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 0.9f, .contact_ao = 0.42f };
+		PbrSample sm = pa.eval(&c_micro);
+		float fa_ref = kmath::fbm_aniso3(p, { 4.0f, 24.0f, 10.0f }, 5, 7u);
+		float hm_ref = kmath::hammered3(p, 20.0f, 1.2f, 11u);
+		float mp_ref = kmath::micro_pitting3(p, 55.0f, 0.60f, 17u);
+		float gr_ref = kmath::grunge_stains3(p, 7.0f, 19u);
+		test::eq_approx(sm.albedo.x, fa_ref, delta: 1e-5);
+		test::eq_approx(sm.albedo.y, hm_ref, delta: 1e-5);
+		test::eq_approx(sm.albedo.z, mp_ref, delta: 1e-5);
+		test::eq_approx(sm.roughness, math::clamp(gr_ref, 0.05f, 0.95f), delta: 1e-5);
+		// |gr - gs| == 0 so metallic == contact_ao * 0.5 == 0.21.
+		test::eq_approx(sm.metallic, 0.21, delta: 1e-5);
+		test::eq_approx(sm.ao, 0.42, delta: 1e-5);
+		test::eq_approx((double)sm.detail_bump, (double)(mp_ref * 0.08f), delta: 1e-5);
+		test::eq_approx(sm.normal_strength, 1.25, delta: 1e-5);
+
+		// Verify bx=0.9 selects merged `wood_sub` with relocated pattern register, detail_bump, and normal_strength.
+		PbrSample s_merged_wood = pa.eval(&c_wood);
+		test::eq_approx(s_merged_wood.albedo.x, wg_ref.x, delta: 1e-5);
+		test::eq_approx((double)s_merged_wood.detail_bump, (double)(wg_ref.z * 0.05f), delta: 1e-5);
+		test::eq_approx(s_merged_wood.normal_strength, 1.5, delta: 1e-5);
+
+		// Verify clone + full multi-threaded synthesis (with detail_buf, norm_str_buf, ao_in_albedo) leaks zero bytes.
+		TexProgram cloned = pa.clone(&tracker);
+		test::eq(cloned.uses_detail_bump, true);
+		test::eq(cloned.uses_normal_strength, true);
+
+		BakedMaps maps = kiln_tex_graph_test_helpers::make_front_quad_maps(32, mirrored_uv: false, allocator: &tracker);
+		BakedPbrTextures out = tex::synthesize_pbr(&maps, &cloned, { .ao_in_albedo = 0.30f, .threads = 2 }, &tracker);
+		out.free();
+		maps.free();
+		cloned.free();
 	}
 
 	test::eq(tracker.has_leaks(), false);

@@ -297,6 +297,12 @@ Substance-style 3D/2D node graphs compiled to zero-allocation bytecode.
   voronoi(scale=4, jitter=0.9, gap=0.06, bevel=0.10, seed=0)
   planks(scale=3, ratio=5, stagger=0.35, gap=0.03, bevel=0.06, vary=0.30, grain=1, seed=0)
   cracks(scale=3, width=0.04, depth=0.80, warp=0.45, oct=3, seed=0)
+  wood_grain(ring_scale=18, pore_scale=140, warp=0.45, splits=0.25, seed=0) # .tone/.height/.pores/.splits
+
+## Micro-Surface Noises & RNM Detail
+  fbm_aniso(sx, sy, sz, oct=5, seed=0)   hammered(scale=24, depth=1, seed=0)
+  micro_pitting(scale=65, density=0.45, seed=0)   grunge(scale=8, seed=0)
+  pbr/layer(..., detail=, normal_strength=1) # RNM micro-normal over height
 
 ## Value & Color Filters (direct or piped 'x | op(...)')
   levels(in_low=0, in_high=1, gamma=1, out_low=0, out_high=1)  invert()
@@ -317,7 +323,7 @@ Substance-style 3D/2D node graphs compiled to zero-allocation bytecode.
 ## Images & Baked Signals
   image_gray(path, scale=1, channel="luma", mode="triplanar")  # channel: luma|r|g|b|a; mode: triplanar|uv
   image_color(path, scale=1, mode="triplanar")                 # sandboxed PNG/JPEG
-  Baked vars: bent_nx/ny/nz (unoccluded normal); thickness (0..1, auto-baked lazily on use)
+  Baked vars: contact_ao (tight crevice AO), bent_nx/ny/nz, thickness (lazy 0..1)
 
 ## Physical Height Blending & Material Composition
   layer(..., blend="height", height_contrast=0.75, height_offset=0, opacity=1,
@@ -354,8 +360,9 @@ Parts are automatically unwrapped when baked if they lack UVs; use UV ops for ex
   atlas(parts=[], angle=45.0, margin=0.01)        # pack listed parts (or all visible) into shared [0,1]^2 atlas
 
 ## Baking & Debug Channels (MCP eval/export & CLI bake/eval/export)
-  bake_res    Texture resolution in texels (32..2048; 0 = fast unbaked flat preview; CLI bake default 512)
+  bake_res    Texture resolution in texels (32..4096; 0 = fast unbaked flat preview; CLI bake default 512)
   ao_samples  Hemisphere raytraced contact AO samples per texel (default 32; 0 disables AO)
+  ao_in_albedo Linear crevice AO grounding in albedo (0..1; CLI/MCP default 0.30; 0 disables)
   channel     Preview channel: shaded (default), albedo, normal, roughness, metallic, ao, uv
   maps_dir    Optional directory to write albedo.png, orm.png (R=AO G=Rough B=Metal), normal.png, emissive.png
   preset      Optional global smart preset override applied to every baked material`;

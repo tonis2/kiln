@@ -52,6 +52,8 @@ struct FaceAreaOrder @local
 {
 	sz face_idx;
 	double area;
+	Vec3d normal;
+	Vec3d centroid;
 }
 
 struct LocalHalfEdge @local
@@ -136,6 +138,27 @@ fn double uv_cross2d(Vec2d o, Vec2d a, Vec2d b) @local @inline
 
 fn int cmp_face_area_desc(FaceAreaOrder a, FaceAreaOrder b) @local
 {
+	if (a.area > b.area) return -1;
+	if (a.area < b.area) return 1;
+	if (a.normal.z > b.normal.z) return -1;
+	if (a.normal.z < b.normal.z) return 1;
+	if (a.centroid.z > b.centroid.z) return -1;
+	if (a.centroid.z < b.centroid.z) return 1;
+	if (a.normal.y > b.normal.y) return -1;
+	if (a.normal.y < b.normal.y) return 1;
+	if (a.face_idx < b.face_idx) return -1;
+	if (a.face_idx > b.face_idx) return 1;
+	return 0;
+}
+
+fn int cmp_face_front_desc(FaceAreaOrder a, FaceAreaOrder b) @local
+{
+	if (a.normal.z > b.normal.z) return -1;
+	if (a.normal.z < b.normal.z) return 1;
+	if (a.centroid.z > b.centroid.z) return -1;
+	if (a.centroid.z < b.centroid.z) return 1;
+	if (a.normal.y > b.normal.y) return -1;
+	if (a.normal.y < b.normal.y) return 1;
 	if (a.area > b.area) return -1;
 	if (a.area < b.area) return 1;
 	if (a.face_idx < b.face_idx) return -1;
@@ -665,7 +688,9 @@ fn void orient_and_scale_chart(
 	*out_h = h;
 }
 
-// Split a non-disk or folding curved chart into edge-connected halves along its longest axis.
+// Split a non-disk or folding curved chart into edge-connected halves.
+// Prefers a front/back split (`z = mean.z`) whenever the chart has real Z depth so the front
+// (+Z) half stays one continuous island and seams tuck onto the ±X silhouette / -Z back.
 fn void split_chart_and_recurse(
 	PolyMesh* m,
 	sz mesh_idx,
@@ -681,28 +706,57 @@ fn void split_chart_and_recurse(
 	sz nf = chart_faces.len;
 	Vec3d[] centroids = alloc::new_array(tmem, Vec3d, nf);
 	Vec3d mean = { 0.0, 0.0, 0.0 };
+	Vec3d min_c = { double::max, double::max, double::max };
+	Vec3d max_c = { -double::max, -double::max, -double::max };
+	Vec3d normal_sum = { 0.0, 0.0, 0.0 };
+	double area_sum = 0.0;
 	for (sz i = 0; i < nf; i++)
 	{
-		centroids[i] = face_centroid(m, chart_faces[i]);
-		mean += centroids[i];
+		sz fi = chart_faces[i];
+		Vec3d c = face_centroid(m, fi);
+		centroids[i] = c;
+		mean += c;
+		if (c.x < min_c.x) min_c.x = c.x;
+		if (c.y < min_c.y) min_c.y = c.y;
+		if (c.z < min_c.z) min_c.z = c.z;
+		if (c.x > max_c.x) max_c.x = c.x;
+		if (c.y > max_c.y) max_c.y = c.y;
+		if (c.z > max_c.z) max_c.z = c.z;
+		double w = math::max(fareas[fi], 1e-12);
+		normal_sum += fnormals[fi] * w;
+		area_sum += w;
 	}
 	mean /= (double)nf;
 
-	// Choose axis toward the centroid farthest from the chart mean (cleanly bisects rings).
+	double span_x = max_c.x - min_c.x;
+	double span_y = max_c.y - min_c.y;
+	double span_z = max_c.z - min_c.z;
+	double max_span = math::max(span_x, math::max(span_y, span_z));
+	double avg_nz = area_sum > 0.0 ? math::abs(normal_sum.z / area_sum) : 0.0;
+
 	Vec3d split_dir = { 1.0, 0.0, 0.0 };
-	double best_d2 = -1.0;
-	for (sz i = 0; i < nf; i++)
+	if (max_span > 1e-12 && span_z > 0.35 * max_span && avg_nz < 0.7)
 	{
-		Vec3d d = centroids[i] - mean;
-		double d2 = d.dot(d);
-		if (d2 > best_d2)
-		{
-			best_d2 = d2;
-			split_dir = d;
-		}
+		// Split front (+Z) from back (-Z) across the z = mean.z silhouette meridian.
+		split_dir = { 0.0, 0.0, 1.0 };
 	}
-	split_dir = kmath::vec3d_safe_norm(split_dir);
-	if (split_dir.dot(split_dir) <= 0.5) split_dir = { 1.0, 0.0, 0.0 };
+	else
+	{
+		// Fallback for flat or Z-facing charts: split toward the centroid farthest from mean.
+		double best_d2 = -1.0;
+		for (sz i = 0; i < nf; i++)
+		{
+			Vec3d d = centroids[i] - mean;
+			double d2 = d.dot(d);
+			if (d2 > best_d2)
+			{
+				best_d2 = d2;
+				split_dir = d;
+			}
+		}
+		split_dir = kmath::vec3d_safe_norm(split_dir);
+		if (split_dir.dot(split_dir) <= 0.5) split_dir = { 1.0, 0.0, 0.0 };
+	}
 
 	// Assign side flag 0 or 1; if degenerate, split by index midpoint.
 	char[] side = alloc::new_array(tmem, char, nf);
@@ -1099,9 +1153,32 @@ fn void segment_and_flatten_mesh(
 	{
 		fnormals[fi] = m.face_normal(fi);
 		fareas[fi] = m.face_area(fi);
-		seed_order[fi] = { .face_idx = fi, .area = fareas[fi] };
+		seed_order[fi] = {
+			.face_idx = fi,
+			.area = fareas[fi],
+			.normal = fnormals[fi],
+			.centroid = face_centroid(m, fi),
+		};
 	}
 	sort::quicksort(seed_order, &cmp_face_area_desc);
+
+	// Within each near-equal-area band (e.g. symmetric rings on spheres, domes, cylinders),
+	// seed front-facing (+Z) faces first so hero surfaces stay seamless and seams move to -Z.
+	sz band_start = 0;
+	while (band_start < face_count)
+	{
+		double min_band_area = seed_order[band_start].area * 0.85;
+		sz band_end = band_start + 1;
+		while (band_end < face_count && seed_order[band_end].area >= min_band_area)
+		{
+			band_end++;
+		}
+		if (band_end - band_start > 1)
+		{
+			sort::quicksort(seed_order[band_start : band_end - band_start], &cmp_face_front_desc);
+		}
+		band_start = band_end;
+	}
 
 	// Extract manifold-consistent shared edges.
 	HashMap {ulong, uint} edge_map;
@@ -1953,6 +2030,11 @@ fn void? op_atlas_pack(PolyMesh*[] meshes, double angle_deg = 45.0, double margi
  Compute MikkTSpace-style angle-weighted orthonormal vertex tangents (`xyz` + handedness `w`)
  for `tri`, populating `tri.tangents` with `tri.positions.len()` entries.
 
+ Matches glTF 2.0 / OpenGL tangent-space handedness: glTF UVs put `(0, 0)` at top-left
+ (`+V` running down the image) while OpenGL normal maps encode `+Green` pointing up (`-V`),
+ so the reference bitangent is `b_dir = -dP/dv` and `B = cross(N, T) * tangent.w` aligns with
+ `-dP/dv` (matching Blender's glTF MikkTSpace importer and `three.c3` `FLAG_UV_V_DOWN`).
+
  Falls back to a deterministic unit tangent perpendicular to `normal` with `w = +1` whenever
  UVs are absent or degenerate.
 
@@ -2015,7 +2097,8 @@ fn void compute_tangents(TriMesh* tri) => @pool()
 
 		double inv_det = 1.0 / det;
 		Vec3d t_dir = kmath::vec3d_safe_norm((dp1 * dv2 - dp2 * dv1) * inv_det);
-		Vec3d b_dir = kmath::vec3d_safe_norm((dp2 * du1 - dp1 * du2) * inv_det);
+		// glTF UVs run +V down from top-left while OpenGL normal maps encode +G up (-dP/dv).
+		Vec3d b_dir = kmath::vec3d_safe_norm((dp1 * du2 - dp2 * du1) * inv_det);
 		if (t_dir.dot(t_dir) <= 0.5 || b_dir.dot(b_dir) <= 0.5) continue;
 
 		Vec3d e01 = kmath::vec3d_safe_norm(dp1);
