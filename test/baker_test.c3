@@ -103,6 +103,35 @@ macro PolyMesh make_uv_l_shape(Allocator allocator = mem)
 	return m;
 }
 
+// Same 10-quad topology as `make_uv_l_shape`, but with legs `t` thick and `len` long so the
+// inner concave crease at `(t, t)` sits only `t` behind the outer `-Y` (face 4) and `-X` (face 9) walls.
+macro PolyMesh make_uv_thin_l(double t, double len, Allocator allocator = mem)
+{
+	PolyMesh m;
+	m.init(allocator);
+	foreach (z : (double[2]){ 0.5, -0.5 })
+	{
+		m.add_vert({ 0.0, 0.0, z });
+		m.add_vert({ len, 0.0, z });
+		m.add_vert({ len, t, z });
+		m.add_vert({ t, t, z });
+		m.add_vert({ t, len, z });
+		m.add_vert({ 0.0, len, z });
+	}
+	m.add_face({ 0, 1, 2, 3 });
+	m.add_face({ 0, 3, 4, 5 });
+	m.add_face({ 9, 8, 7, 6 });
+	m.add_face({ 11, 10, 9, 6 });
+	m.add_face({ 6, 7, 1, 0 });
+	m.add_face({ 7, 8, 2, 1 });
+	m.add_face({ 8, 9, 3, 2 });
+	m.add_face({ 9, 10, 4, 3 });
+	m.add_face({ 10, 11, 5, 4 });
+	m.add_face({ 11, 6, 0, 5 });
+	assign_grid_quad_uvs(&m, 4, 3);
+	return m;
+}
+
 macro PolyMesh make_subrect_quad(Allocator allocator = mem)
 {
 	PolyMesh q = mesh::prim_plane(1.0, 1.0, 1, 1, allocator)!!;
@@ -315,6 +344,41 @@ fn void test_concave_l_shape_crease_cavity()
 	test::lt(maps.cavity[outer_center], 0.1f);
 	// Concave crease should also have lower AO than the open outer wall.
 	test::lt(maps.ao[crease_shelf], maps.ao[outer_center]);
+}
+
+fn void test_thin_l_profile_edges_do_not_leak_through_walls()
+{
+	PolyMesh lmesh = make_uv_thin_l(0.02, 1.0);
+	defer lmesh.free();
+	test::eq(mesh::check_invariants(&lmesh).ok, true);
+	TriMesh ltri = lmesh.triangulate(mem);
+	defer ltri.free();
+
+	BakedMaps maps = tex::bake_geometry_maps(
+		&lmesh,
+		&ltri,
+		null,
+		{ .res = 512, .ao_samples = 16, .threads = 4 })!!;
+	defer maps.free();
+
+	// Outer walls ~0.03 m from the outer corner lie ~0.022 m from the inner crease, through 0.02 m of material.
+	sz outer_bottom = uv_to_texel(&maps, grid_face_uv(4, 4, 3, 0.03f, 0.5f));
+	sz outer_left = uv_to_texel(&maps, grid_face_uv(9, 4, 3, 0.97f, 0.5f));
+	sz crease_shelf = uv_to_texel(&maps, grid_face_uv(6, 4, 3, 0.98f, 0.5f));
+	sz crease_wall = uv_to_texel(&maps, grid_face_uv(7, 4, 3, 0.02f, 0.5f));
+	foreach (idx : (sz[4]){ outer_bottom, outer_left, crease_shelf, crease_wall }) test::eq(maps.valid[idx], true);
+
+	test::lt(maps.cavity[outer_bottom], 0.1f);
+	test::lt(maps.cavity[outer_left], 0.1f);
+	test::gt(maps.cavity[crease_shelf], 0.65f);
+	test::gt(maps.cavity[crease_wall], 0.65f);
+
+	// The outer convex corner must not wear the inner faces on the far side of the wall.
+	test::lt(maps.edge_wear[crease_shelf], 0.1f);
+	test::lt(maps.edge_wear[crease_wall], 0.1f);
+	// ...while the outer faces next to that corner keep their wear.
+	sz corner_bottom = uv_to_texel(&maps, grid_face_uv(4, 4, 3, 0.004f, 0.5f));
+	test::gt(maps.edge_wear[corner_bottom], 0.5f);
 }
 
 fn void test_multithreaded_determinism_bit_identical()

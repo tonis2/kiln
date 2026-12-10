@@ -43,6 +43,13 @@ const float BARY_EPS @local = -1e-5f;
 const sz FLAT_EDGE_LIMIT @local = 16;
 const int MAX_EDGE_GRID_DIM @local = 16;
 const sz MAX_CONTACT_TRIS @local = 16;
+// Edge proximity is only meaningful along the surface a texel sits on. A texel whose normal faces
+// away from both faces of an edge, or that reaches the edge mostly along its own normal, is on the
+// far side of a thin wall or across a gap, so the edge must not wear or crease it.
+const float EDGE_FACING_MIN @local = 0.05f;
+const float EDGE_FACING_FULL @local = 0.35f;
+const float EDGE_LATERAL_MIN @local = 0.5f;
+const float EDGE_LATERAL_MAX @local = 0.8f;
 
 <* Configuration options for UV-space geometry map baking. *>
 struct BakeOptions
@@ -79,6 +86,8 @@ struct EdgeSegment @local
 	Vec3f bb_min;
 	Vec3f bb_max;
 	float strength;
+	Vec3f n0; // unit normals of the two faces sharing the edge
+	Vec3f n1;
 }
 
 struct EdgeAccel @local
@@ -962,7 +971,7 @@ fn void EdgeAccel.init_from_list(&self, List {EdgeSegment}* src, float edge_widt
 	self.has_grid = true;
 }
 
-fn float eval_edge_segment(EdgeSegment seg, Vec3f p, float edge_width, float edge_width_sq) @local @inline
+fn float eval_edge_segment(EdgeSegment seg, Vec3f p, Vec3f n, float edge_width, float edge_width_sq) @local @inline
 {
 	if (p.x < seg.bb_min.x || p.x > seg.bb_max.x
 		|| p.y < seg.bb_min.y || p.y > seg.bb_max.y
@@ -970,16 +979,36 @@ fn float eval_edge_segment(EdgeSegment seg, Vec3f p, float edge_width, float edg
 	{
 		return 0.0f;
 	}
+	float facing = math::max(n.dot(seg.n0), n.dot(seg.n1));
+	if (facing <= EDGE_FACING_MIN) return 0.0f;
 	Vec3f ap = p - seg.a;
 	float t = math::clamp(ap.dot(seg.ab) * seg.inv_ab_sq, 0.0f, 1.0f);
 	Vec3f diff = ap - seg.ab * t;
 	float d2 = diff.dot(diff);
 	if (d2 >= edge_width_sq) return 0.0f;
 	float d = math::sqrt(d2);
-	return (1.0f - kmath::smoothstep_f(0.0f, edge_width, d)) * seg.strength;
+	float lateral = 1.0f;
+	if (d > 1e-6f)
+	{
+		lateral = 1.0f - kmath::smoothstep_f(EDGE_LATERAL_MIN, EDGE_LATERAL_MAX, math::abs(diff.dot(n)) / d);
+	}
+	return (1.0f - kmath::smoothstep_f(0.0f, edge_width, d))
+		* seg.strength
+		* kmath::smoothstep_f(EDGE_FACING_MIN, EDGE_FACING_FULL, facing)
+		* lateral;
 }
 
-fn float EdgeAccel.eval_proximity(&self, Vec3f p, float edge_width)
+<*
+ Strongest proximity in `[0, 1]` to any sharp edge reachable along the surface at `p`.
+
+ @param p : "World-space texel position"
+ @param n : "Unit shading normal at p"
+ @param edge_width : "Falloff distance in meters"
+ @require edge_width > 0.0f : "Edge width must be positive"
+
+ @return "0 when no edge is within edge_width on the texel's side of the surface"
+*>
+fn float EdgeAccel.eval_proximity(&self, Vec3f p, Vec3f n, float edge_width)
 {
 	if (self.segs.len == 0) return 0.0f;
 	if (p.x < self.grid_min.x || p.x > self.grid_max.x
@@ -996,7 +1025,7 @@ fn float EdgeAccel.eval_proximity(&self, Vec3f p, float edge_width)
 	{
 		foreach (seg : self.segs)
 		{
-			float w = eval_edge_segment(seg, p, edge_width, edge_width_sq);
+			float w = eval_edge_segment(seg, p, n, edge_width, edge_width_sq);
 			if (w > best) best = w;
 		}
 		return best;
@@ -1011,7 +1040,7 @@ fn float EdgeAccel.eval_proximity(&self, Vec3f p, float edge_width)
 
 	for (uint k = start; k < end; k++)
 	{
-		float w = eval_edge_segment(self.segs[self.cell_indices[k]], p, edge_width, edge_width_sq);
+		float w = eval_edge_segment(self.segs[self.cell_indices[k]], p, n, edge_width, edge_width_sq);
 		if (w > best) best = w;
 	}
 	return best;
@@ -1069,6 +1098,8 @@ fn void extract_sharp_edge_accels(
 				.bb_min = math::min(a, b) - pad,
 				.bb_max = math::max(a, b) + pad,
 				.strength = strength,
+				.n0 = kmath::vec3f_safe_norm(kmath::vec3d_to_f(fnormals[e.face_a])),
+				.n1 = kmath::vec3f_safe_norm(kmath::vec3d_to_f(fnormals[e.face_b])),
 			};
 
 			if (baker_is_convex_edge(m, e, fnormals[e.face_a], fnormals[e.face_b]))
@@ -1406,8 +1437,8 @@ fn void bake_scanline_band(BakeWorkerCtx* ctx) @local
 					ctx.bvh, pos, n, x, y, thick_samples, ctx.thickness_radius, ctx.ao_bias);
 			}
 
-			float sharp_convex = ctx.convex_edges.eval_proximity(pos, ctx.edge_width);
-			float concave = ctx.concave_edges.eval_proximity(pos, ctx.edge_width);
+			float sharp_convex = ctx.convex_edges.eval_proximity(pos, n, ctx.edge_width);
+			float concave = ctx.concave_edges.eval_proximity(pos, n, ctx.edge_width);
 			float curv_smooth = maps.curvature[idx];
 			float sharp_mag = math::max(sharp_convex, concave);
 			float curv = math::clamp(
