@@ -1,6 +1,6 @@
 # Standard Library Catalog (`std/`)
 
-`kiln` ships with 22 parametric, watertight 2-manifold geometry macros (`std/hardware.kiln`, `std/arch.kiln`, `std/organic.kiln`) and 13 procedural mask & smart-material shader macros (`std/masks.kiln`, `std/materials.kiln`). All geometry dimensions are in native right-handed **Y-up** meters.
+`kiln` ships with 22 parametric, watertight 2-manifold geometry macros (`std/hardware.kiln`, `std/arch.kiln`, `std/organic.kiln`) and 15 procedural mask & smart-material shader macros (`std/masks.kiln`, `std/materials.kiln`) — 37 macros total. All geometry dimensions are in native right-handed **Y-up** meters.
 
 ```python
 import "std/hardware.kiln"
@@ -135,18 +135,20 @@ material painted_armor {
 
 ---
 
-## `std/materials.kiln` (6 Macros)
+## `std/materials.kiln` (8 Macros)
 
-Composable Substance-style smart material layers (pipeable onto any base material) and standalone procedural materials.
+Composable Substance / Material Maker–style smart material layers (pipeable onto any base material) and standalone procedural materials.
 
 | Macro & Signature | Material Behavior |
 |---|---|
 | `smart_moss(base, amount=0.48, scale=11.0, contrast=0.75, seed=0)` | Pipeable sky-facing moss coat height-blended onto `base` using `bent_ny`, AO, and multi-tone foliage color |
-| `smart_rust(base, amount=0.48, drips_amt=0.45, scale=10.0, contrast=0.78, seed=0)` | Pipeable pitted iron-oxide rust layer with downward drips height-blended over `base` |
-| `smart_edge_chip(base, under_color="#b8c0c8", under_rough=0.24, under_metal=0.92, curv=curvature, level=0.46, contrast=0.74, seed=0)` | Pipeable chipped-paint edge wear exposing an underlying metal/primer surface along convex edges |
+| `smart_rust(base, amount=0.48, drips_amt=0.45, scale=10.0, contrast=0.78, seed=0)` | Pipeable pitted iron-oxide rust layer (`metal=0.0`) with downward drips height-blended over `base` |
+| `smart_edge_chip(base, under_color=metal_f0("steel"), under_rough=0.22, under_metal=1.0, curv=curvature, level=0.46, contrast=0.74, seed=0)` | Pipeable chipped-paint edge wear exposing an underlying physical metallic surface along convex edges |
 | `smart_grime(base, amount=0.46, reach=0.22, color="#1a1712", seed=0)` | Pipeable crevice dirt and lower-`by` ground grime weathering pass over `base` |
-| `smart_stone_wall(scale=4.0, ratio=2.0, moss=0.35, seed=0)` | Standalone running-bond dressed stone wall built with `tile_grid`, `slope_blur`, height AO/curvature, and optional moss |
-| `smart_aged_bronze(patina=0.52, wear=0.50, seed=0)` | Standalone cast bronze with matte teal verdigris patina in crevices and burnished metallic highlights on raised edges |
+| `smart_stone_wall(scale=4.0, ratio=2.0, moss=0.35, seed=0)` | Standalone variable-length dressed stone wall built with `uneven_bricks`, per-stone `cell_uv` grain, `slope_blur`, height curvature/HBAO, and optional moss |
+| `smart_aged_bronze(patina=0.52, wear=0.50, seed=0)` | Standalone cast bronze (`metal_f0("bronze")`) with strictly dielectric matte teal verdigris patina in crevices and burnished metallic highlights on raised edges |
+| `smart_oak_planks(base_color="#8a623c", scale=4.0, ratio=4.0, gap=0.024, wear=0.35, seed=0)` | Standalone seamless `tileable=true` oak floorboards with independent per-plank `cell_uv(wood_grain)` + `cell_uv(fibers)`, horizon `height_ao`, and fine `scratches` |
+| `smart_woven_cloth(base_color="#4b5a68", scale=18.0, stitch=1, wear=0.25, seed=0)` | Standalone seamless `tileable=true` interlaced fabric using `weave_grid`, aligned yarn `cell_uv(fibers)`, surface fuzz, and horizon `height_ao` |
 
 ### Example
 

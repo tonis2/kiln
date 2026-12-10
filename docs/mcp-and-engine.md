@@ -35,9 +35,12 @@ Execute a `.kiln` script or incremental statements transactionally against the p
 | `wireframe` | `boolean` | `false` | Overlay triangle wireframe edges on the preview |
 | `export_path` | `string` | `""` | Optional `.glb` destination to export immediately on success |
 | `merge` | `boolean` | `false` | Merge visible parts into one glTF mesh/node on export |
-| `collider` | `string` | `"none"` | `none`, `box`, `sphere`, `capsule`, `convex`, `coacd`, `mesh`, `auto` |
-| `bake_res` | `integer` | `0` | PBR bake resolution (`32..2048`; `0` = fast unbaked flat preview) |
+| `collider` | `string` | `"none"` | Optional export override: `none`, `box`, `sphere`, `capsule`, `convex` (`quickhull`), `mesh` (defaults to per-part `.kiln` `collider(...)`) |
+| `bake_res` | `integer` | `0` | PBR bake resolution (`32..4096`; `0` = fast unbaked flat preview) |
 | `ao_samples` | `integer` | `32` | Hemisphere contact AO rays per texel (`0` disables AO) |
+| `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`; `0` disables) |
+| `textures` | `string` | `"png"` | Embedded `.glb` texture format: `png`, `ktx2` (ETC1S color + UASTC normal/ORM), `uastc`, `etc1s` |
+| `ktx_quality` | `integer` | `90` | KTX2 ETC1S quality (`1..100`) when `textures` is `ktx2` or `etc1s` |
 | `channel` | `string` | `"shaded"` | `shaded`, `albedo`, `normal`, `roughness`, `metallic`, `ao`, `uv` |
 | `maps_dir` | `string` | `""` | Optional directory to write baked PNG maps |
 | `preset` | `string` | `""` | Optional global smart material preset override |
@@ -61,11 +64,14 @@ Export all visible parts (or a single named `part`) to a binary `.glb` file, opt
 | `path` | `string` | *(required)* | Destination `.glb` path |
 | `part` | `string` | `""` | Optional single part name |
 | `merge` | `boolean` | `false` | Merge visible parts into one glTF mesh/node |
-| `collider` | `string` | `"none"` | `none`, `box`, `sphere`, `capsule`, `convex`, `coacd`, `mesh`, `auto` |
+| `collider` | `string` | `"none"` | Optional export override: `none`, `box`, `sphere`, `capsule`, `convex` (`quickhull`), `mesh` (defaults to per-part `.kiln` `collider(...)`) |
 | `preview_path` | `string` | `""` | Optional studio preview `.png` path |
 | `view` | `string` | `"quad"` | Preview camera preset |
-| `bake_res` | `integer` | `0` | Bake resolution (`32..2048`; `0` exports flat materials) |
+| `bake_res` | `integer` | `0` | Bake resolution (`32..4096`; `0` exports flat materials) |
 | `ao_samples` | `integer` | `32` | AO ray samples per texel (`0` disables AO) |
+| `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`) |
+| `textures` | `string` | `"png"` | Embedded `.glb` texture format: `png`, `ktx2`, `uastc`, `etc1s` |
+| `ktx_quality` | `integer` | `90` | KTX2 ETC1S quality (`1..100`) |
 | `channel` | `string` | `"shaded"` | Preview debug channel |
 | `maps_dir` | `string` | `""` | Optional directory for baked PNG maps |
 | `preset` | `string` | `""` | Optional global smart preset override |
@@ -81,16 +87,16 @@ Manage session transaction history:
 
 ## Progressive `spec` Discovery
 
-Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (or CLI `kiln spec --topic <name>`) on demand. All 12 topics total only **19.9 KB** (`118–335` words per topic):
+Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (or CLI `kiln spec --topic <name>`) on demand. All 13 topics total **23.9 KB** (`121–376` words per topic):
 
-`core` (default), `modeling`, `booleans` (alias `csg`), `sculpt` (aliases `sdf`, `decimate`), `selectors`, `curves`, `deform`, `materials`, `presets`, `uv`, `expressions`, `mcp`.
+`core` (default), `modeling`, `booleans` (alias `csg`), `sculpt` (aliases `sdf`, `decimate`), `selectors`, `curves`, `deform`, `materials`, `tex_nodes` (aliases `nodes`, `tex_graph`, `graph`), `presets`, `uv`, `expressions`, `mcp`.
 
 ## Assembly Lint (`collision.c3l`)
 
 Running `kiln inspect <file.kiln> --lint` or MCP `inspect(lint=true)` builds a world-space `collision::TriBVH` per visible part and checks:
 
 - **Top-level `summary`**: `{ "parts", "tris", "verts", "draw_calls", "materials" }`.
-- **Per-part metrics**: vertex/face/tri/edge counts, `watertight`, `consistent_winding`, `ok`, `genus`, `volume`, `surface_area`, `min`/`max`/`size`/`center`/`pivot`, `has_uvs`, `uv_coverage`, `texel_density`, `material_count`, `grounded`, and `supported`.
+- **Per-part metrics**: vertex/face/tri/edge counts, `watertight`, `consistent_winding`, `ok`, `genus`, `volume`, `surface_area`, `min`/`max`/`size`/`center`/`pivot`, `has_uvs`, `uv_coverage`, `texel_density`, `collider`, `material_count`, `grounded`, and `supported`.
 - **Pairwise `contacts`** (exact triangle-triangle distance, transverse crossing, and 3-ray parity containment):
   - `contact`: surface distance `<= 2 mm` without piercing beyond `1 mm`
   - `intersecting`: penetration depth `> 1 mm` (reports `penetration` in meters)
@@ -101,25 +107,23 @@ Running `kiln inspect <file.kiln> --lint` or MCP `inspect(lint=true)` builds a w
 
 ## Physics Colliders & `three.c3` Integration
 
-Passing `--collider <MODE>` (CLI) or `collider: "<MODE>"` (MCP) emits standard glTF `KHR_physics_rigid_bodies` and `KHR_implicit_shapes` data alongside visual geometry:
+Parts can author their exact collider shape directly in `.kiln` (`plinth | collider("box")`, `dome | collider("quickhull")`, `post | collider("capsule")`), which emits standard glTF `KHR_physics_rigid_bodies` and `KHR_implicit_shapes` automatically on export — including compound per-part child colliders under `--merge`. Passing `--collider <MODE>` (CLI) or `collider: "<MODE>"` (MCP) overrides all exported parts globally:
 
 | Mode | Emitted glTF Physics Representation |
 |---|---|
-| `none` | No colliders emitted (default) |
+| `none` | No collider emitted (default) |
 | `box` | Deduplicated `KHR_implicit_shapes` box sized to local bounds (offset via invisible child node if off-origin) |
 | `sphere` | Deduplicated bounding sphere implicit shape |
 | `capsule` | Deduplicated Y-axis bounding capsule implicit shape |
-| `convex` (alias `hull`) | Single convex hull written as a collision-only glTF mesh (`convexHull: true`, never drawn visually) |
-| `coacd` | Approximate convex decomposition (`collision::COACD_MEDIUM`) into multiple collision-only hull child nodes |
+| `convex` (aliases `quickhull`, `hull`) | Single QuickHull convex hull written as a collision-only glTF mesh (`convexHull: true`, never drawn visually) |
 | `mesh` | Exact triangle-mesh collider referencing the visual mesh (`convexHull: false`) |
-| `auto` | Inspects convexity per part: emits a single `convex` hull for convex parts and `coacd` hulls for concave parts |
 
 ### Loading in `three.c3`
 
-Export with colliders:
+Export with KTX2 textures and colliders:
 
 ```bash
-kiln bake examples/golem.kiln --res 512 --collider auto --out golem.glb
+kiln bake examples/golem.kiln --res 512 --textures ktx2 --collider convex --out golem.glb
 ```
 
 Instantiate directly in `three.c3` with physics enabled (native Y-up, meters, zero axis swizzling):

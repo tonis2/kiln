@@ -5,6 +5,7 @@ import std::collections::object;
 import std::encoding::base64;
 import std::encoding::json;
 import std::io::file;
+import std::io::path;
 import gltf;
 import mcp;
 import kiln::lang;
@@ -404,7 +405,13 @@ fn void test_export_glb_preview_and_root_sandbox()
 	Object* ok_jailed_data = json::parse(mem, get_text_payload(ok_jailed))!!;
 	defer ok_jailed_data.free();
 	test::eq(ok_jailed_data.get_bool("ok")!!, true);
-	test::eq(ok_jailed_data.get_string("path")!!, safe_path);
+	String got_path = ok_jailed_data.get_string("path")!!;
+	@pool()
+	{
+		Path got_norm = path::tnew(got_path)!!;
+		Path want_norm = path::tnew(safe_path)!!;
+		test::eq((String)got_norm, (String)want_norm);
+	};
 	test::eq(file::exists(safe_path), true);
 }
 

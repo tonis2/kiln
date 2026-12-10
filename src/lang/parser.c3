@@ -14,7 +14,8 @@ import std::collections::list;
 excuse PARSE_ERROR;
 
 <* Guard against stack overflow on pathologically nested expressions. *>
-const int MAX_PARSE_DEPTH = 256;
+// Keep conservative so debug (-O0) recursive-descent parsing stays well inside Windows' 1 MB default stack.
+const int MAX_PARSE_DEPTH = 64;
 
 <* Structured diagnostic location and message for a lex or parse error. *>
 struct ParseDiagnostic
