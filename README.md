@@ -2,24 +2,24 @@
 
 Pure-CPU, headless 3D game-asset modeler, procedural PBR texture baker, and MCP server written in [C3 0.8.6](https://c3-lang.org/).
 
-`kiln` compiles concise `.kiln` scripts into watertight, game-ready binary glTF 2.0 (`.glb`) assets in native right-handed **Y-up** (`1.0 = 1m`) with optional `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` colliders — with zero GPU and zero Python/Blender runtime dependencies.
+`kiln` compiles concise `.kiln` scripts into watertight, game-ready binary glTF 2.0 (`.glb`) assets in native right-handed **Y-up** (`1.0 = 1m`) — with zero GPU and zero Python/Blender runtime dependencies.
 
 ## Showcase Gallery
 
-Every model below is built, auto-UV unwrapped, procedural PBR baked at **1024×1024** (Albedo + packed ORM + MikkTSpace Normal + Emissive), fitted with physics colliders, and rendered **100% on CPU** by `kiln` with **0 lint issues**:
+Every model below is built, auto-UV unwrapped, procedural PBR baked at **1024×1024** (Albedo + packed ORM + MikkTSpace Normal + Emissive), and rendered **100% on CPU** by `kiln` with **0 lint issues**:
 
 <table>
   <tr>
     <td align="center" width="50%">
       <img src="docs/images/torii.png" alt="Japanese Torii Gate & Stone Lantern" width="380" /><br/>
       <b><a href="examples/torii.kiln">Japanese Torii Gate &amp; Tōrō Lantern</a></b><br/>
-      <code>197 lines · 5,160 tris · 4 parts · 97 colliders · 3.17 s (512px)</code><br/>
+      <code>5,160 tris · 4 parts · 3.17 s (512px)</code><br/>
       <sub>Lofted <i>sori</i> roof, CSG 6-window lantern, vermilion lacquer &amp; Zen granite courtyard</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/images/airlock.png" alt="Sci-Fi Heavy Airlock Bay" width="380" /><br/>
       <b><a href="examples/airlock.kiln">Sci-Fi Heavy Airlock Bay</a></b><br/>
-      <code>187 lines · 6,188 tris · 4 parts · 112 colliders · 2.79 s (512px)</code><br/>
+      <code>6,188 tris · 4 parts · 2.79 s (512px)</code><br/>
       <sub>Exact CSG portal, interlocking chevron doors, hex grate, hazard stripes &amp; console</sub>
     </td>
   </tr>
@@ -27,22 +27,22 @@ Every model below is built, auto-UV unwrapped, procedural PBR baked at **1024×1
     <td align="center" width="50%">
       <img src="docs/images/temple.png" alt="Classical Ruined Temple Portico" width="380" /><br/>
       <b><a href="examples/temple.kiln">Ruined Temple Portico</a></b><br/>
-      <code>189 lines · 6,936 tris · 4 parts · 128 colliders · 3.69 s (512px)</code><br/>
+      <code>6,936 tris · 4 parts · 3.69 s (512px)</code><br/>
       <sub>Fluted Doric columns, <code>bisect</code> stepped ruin collapse, SDF rubble &amp; glowing brazier</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/images/golem.png" alt="Ancient Mossy Rune Golem" width="380" /><br/>
       <b><a href="examples/golem.kiln">Ancient Mossy Rune Golem</a></b><br/>
-      <code>164 lines · 4,618 tris · 4 parts · 97 colliders · 2.45 s (512px)</code><br/>
+      <code>4,618 tris · 4 parts · 2.45 s (512px)</code><br/>
       <sub>Analytic SDF sculpt, bilateral <code>mirror(x)</code>, QEM <code>decimate</code> &amp; HDR rune glow</sub>
     </td>
   </tr>
 </table>
 
-Reproduce any showcase in one command (1024px `.glb` + `KHR_physics_rigid_bodies` colliders + preview PNG):
+Reproduce any showcase in one command (1024px `.glb` + preview PNG):
 
 ```bash
-kiln bake examples/airlock.kiln --res 1024 --collider auto --out airlock.glb --preview airlock.png --view iso --width 1024 --height 1024
+kiln bake examples/airlock.kiln --res 1024 --out airlock.glb --preview airlock.png --view iso --width 1024 --height 1024
 ```
 
 ## Features
@@ -53,7 +53,7 @@ kiln bake examples/airlock.kiln --res 1024 --collider auto --out airlock.glb --p
 - **SDF organic sculpting & QEM decimation**: Analytic SDF primitives, smooth booleans (`smin`, `ssub`, `smax`), bilateral mirroring, displacement, Marching Tetrahedra extraction (`sdf_mesh`), and Garland-Heckbert QEM `decimate` to exact triangle budgets.
 - **Auto-UV, MikkTSpace & procedural PBR baking**: Conformal LSCM `unwrap`, parametric `uv_project`, shared `atlas` packing, MikkTSpace `TANGENT` generation, 13 built-in smart PBR presets, a zero-allocation 3D object-space Tex-Pipe bytecode VM, and multi-threaded BVH contact AO, convex edge-wear, and concave cavity baking.
 - **Pure-CPU GGX studio previewer**: Multi-view (`quad`, `iso`, `front`, `back`, `right`, `left`, `top`) Cook-Torrance GGX software renderer with ACES tonemapping, wireframe overlay, and PBR debug channels (`shaded`, `albedo`, `normal`, `roughness`, `metallic`, `ao`, `uv`).
-- **Assembly lint & physics colliders (`collision.c3l`)**: Triangle-level contact/intersection/near-gap/floating diagnostics (`inspect --lint`) and `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` collider export (`none`, `box`, `sphere`, `capsule`, `convex`, `coacd`, `mesh`, `auto`).
+- **Assembly lint (`collision.c3l`)**: Triangle-level contact, intersection, near-gap, and floating-part diagnostics (`inspect --lint`).
 - **22-macro `std/` library**: Ready-to-import parametric hardware (`std/hardware.kiln`), architecture (`std/arch.kiln`), and organic SDF props (`std/organic.kiln`).
 - **4-tool MCP server**: Token-lean `eval`, `inspect`, `export`, and `tx` tools over stdio or loopback HTTP with `--root` sandboxing and progressive `spec` documentation.
 
@@ -89,9 +89,6 @@ kiln bake examples/flange.kiln --res 512 --out flange.glb --preview flange.png
 
 # Merge all parts into one shared 512px atlas & draw call
 kiln bake examples/crate.kiln --res 512 --merge --out crate.glb
-
-# Bake + emit KHR_physics_rigid_bodies colliders (auto convex/CoACD)
-kiln bake examples/golem.kiln --res 512 --collider auto --out golem.glb
 
 # Inspect topology, budgets, UV coverage, and triangle-level assembly lint
 kiln inspect examples/golem.kiln --lint
@@ -198,13 +195,11 @@ Measured on AMD Ryzen 7 7800X3D with `c3c 0.8.6` release build (`--safe=no -O3 -
 | 512px PBR bake + `.glb` + preview: `flange.kiln` | **805 ms** | 34.9 MB | Single merged hub, 2 materials |
 | 512px PBR bake + `.glb` + preview: `crate.kiln --merge` | **861 ms** | — | Shared 512px atlas across all 9 parts |
 | 512px PBR bake + `.glb` + preview: `pillar.kiln` | **1.48 s** | 86.0 MB | 4 separate parts |
-| 512px PBR bake + `.glb` + auto colliders + 768px preview: `golem.kiln` | **2.45 s** | 102.5 MB | 4 parts, 97 colliders |
-| 512px PBR bake + `.glb` + auto colliders + 768px preview: `airlock.kiln` | **2.79 s** | — | 4 parts, 112 colliders |
-| 512px PBR bake + `.glb` + auto colliders + 768px preview: `torii.kiln` | **3.17 s** | — | 4 parts, 97 colliders |
-| 512px PBR bake + `.glb` + auto colliders + 768px preview: `temple.kiln` | **3.69 s** | — | 4 parts, 128 colliders |
-| Progressive MCP `spec` budget | — | — | 12 topics, `118–335` words each (**19.9 KB** total) |
-
-**Engine compatibility verified**: Exported `crate.glb` (`box`), `flange.glb` (`coacd`), and `golem.glb` (`auto`) were loaded directly in `three.c3` with `instantiate({ physics: true })` — yielding `14/14` draw calls, `130/130` colliders, `130` `collisionOnly` proxies, accurate physics raycasts, and Vulkan PBR rendering.
+| 512px PBR bake + `.glb` + 768px preview: `golem.kiln` | **2.45 s** | 102.5 MB | 4 parts |
+| 512px PBR bake + `.glb` + 768px preview: `airlock.kiln` | **2.79 s** | — | 4 parts |
+| 512px PBR bake + `.glb` + 768px preview: `torii.kiln` | **3.17 s** | — | 4 parts |
+| 512px PBR bake + `.glb` + 768px preview: `temple.kiln` | **3.69 s** | — | 4 parts |
+| Progressive MCP `spec` budget | — | — | 13 topics, `118–373` words each (**23.1 KB** total) |
 
 ## Documentation
 
@@ -212,6 +207,6 @@ Read only the guide you need:
 
 - [`.kiln` Language Reference](docs/language.md) — syntax, Y-up conventions, statements, pipes, comprehensions, expressions, selectors, and checkpoints.
 - [Modeling, Booleans & SDF Sculpting](docs/modeling.md) — primitives, `load()`, transforms, 2D/curve builders, topology ops, deformers, manifold CSG, SDF sculpting, and QEM `decimate`.
-- [Materials, Presets & PBR Baking](docs/materials-and-pbr.md) — unified PBR model, all 13 smart presets, Tex-Pipe stages, context variables, 3D noises, UV unwrapping/atlasing, and preview channels.
-- [MCP Server, Lint & Engine Integration](docs/mcp-and-engine.md) — 4-tool MCP API, `--root` sandbox, progressive `spec`, `collision.c3l` assembly lint, physics collider export, and `three.c3` usage.
+- [Materials, Presets & PBR Baking](docs/materials-and-pbr.md) — unified PBR model, all 13 smart presets, Tex-Graph material nodes, context variables, 3D noises, UV unwrapping/atlasing, and preview channels.
+- [MCP Server, Lint & Engine Integration](docs/mcp-and-engine.md) — 4-tool MCP API, `--root` sandbox, progressive `spec`, and `collision.c3l` assembly lint.
 - [Standard Library Catalog (`std/`)](docs/std-library.md) — full signatures, defaults, and examples for all 22 macros in `hardware`, `arch`, and `organic`.
