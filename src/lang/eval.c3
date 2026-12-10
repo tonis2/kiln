@@ -1331,7 +1331,36 @@ fn Value? EvalCtx.eval_expr(&self, Program* prog, ExprId eid)
 
 		case FIELD:
 			return self.eval_field(prog, e);
+
+		case BLOCK:
+			return self.eval_block(prog, e);
 	}
+}
+
+fn Value? EvalCtx.eval_block(&self, Program* prog, Expr e)
+{
+	self.push_scope();
+	defer self.pop_scope();
+	sz scope_idx = self.ev.scopes.len() - 1;
+
+	StmtId[] stmts = prog.block_stmt_slice(e.block.stmt_start, e.block.stmt_count);
+	foreach (sid : stmts)
+	{
+		Stmt st = *prog.stmt(sid);
+		switch (st.kind)
+		{
+			case ASSIGN:
+				Value v = self.eval_expr(prog, st.assign.value)!;
+				var_map_set(self.ev.scopes.get_ref(scope_idx), st.assign.name, v);
+			case EXPR:
+				Value v = self.eval_expr(prog, st.expr.value)!;
+				v.free();
+			default:
+				self.set_error(st.line, st.col, "Unsupported statement inside block expression");
+				return EVAL_ERROR~;
+		}
+	}
+	return self.eval_expr(prog, e.block.result);
 }
 
 fn Value? EvalCtx.checked_num(&self, double v, sz line, sz col)
@@ -2817,14 +2846,119 @@ fn tex::TexBinding[] EvalCtx.collect_tex_bindings(&self, Allocator allocator)
 	return out.array_view();
 }
 
-fn bool expr_starts_with_tex_base(Program* prog, ExprId id) @local
+fn tex::TexMacroBinding[] EvalCtx.collect_tex_macros(&self, Allocator allocator)
+{
+	List {tex::TexMacroBinding} out;
+	out.init(allocator);
+
+	self.ev.macros.@each_entry(; entry)
+	{
+		MacroDef m = entry.value;
+		if (m.prog_idx < self.ev.retained_programs.len())
+		{
+			out.push({
+				.name = entry.key,
+				.ast = self.ev.retained_programs.get_ref(m.prog_idx),
+				.param_start = m.param_start,
+				.param_count = m.param_count,
+				.body = m.body,
+			});
+		}
+	};
+
+	return out.array_view();
+}
+
+fn tex::TexMaterialBinding[] EvalCtx.collect_tex_materials(&self, Allocator allocator)
+{
+	List {tex::TexMaterialBinding} out;
+	out.init(allocator);
+
+	HashMap {String, bool} seen;
+	seen.tinit();
+
+	foreach (i, m : self.ev.scene.materials)
+	{
+		if (m.name.len == 0) continue;
+		mesh::MatId mid = (mesh::MatId)i;
+		tex::TexProgram* tp = null;
+		if (try found = self.ev.tex_programs.get_ref(mid))
+		{
+			tp = found;
+		}
+		seen[m.name] = true;
+		out.push({
+			.name = m.name,
+			.prog = tp,
+			.flat = m,
+		});
+	}
+
+	for (sz i = self.ev.scopes.len() - 1; i >= self.ev.scope_base; i--)
+	{
+		VarMap* frame = self.ev.scopes.get_ref(i);
+		frame.@each_entry(; entry)
+		{
+			if (!seen.has_key(entry.key) && entry.value.kind == MATERIAL)
+			{
+				seen[entry.key] = true;
+				out.push({
+					.name = entry.key,
+					.prog = null,
+					.flat = entry.value.mat,
+				});
+			}
+		};
+	}
+
+	self.ev.vars.@each_entry(; entry)
+	{
+		if (!seen.has_key(entry.key) && entry.value.kind == MATERIAL)
+		{
+			seen[entry.key] = true;
+			out.push({
+				.name = entry.key,
+				.prog = null,
+				.flat = entry.value.mat,
+			});
+		}
+	};
+
+	return out.array_view();
+}
+
+fn bool expr_starts_with_tex_base(
+	Program* prog,
+	ExprId id,
+	tex::TexMaterialBinding[] materials = {},
+	tex::TexMacroBinding[] macros = {}) @local
 {
 	Expr* cur = prog.expr(id);
 	while (cur.kind == PIPE)
 	{
 		cur = prog.expr(cur.pipe.left);
 	}
-	return cur.kind == CALL && (cur.call.callee == "pbr" || cur.call.callee == "preset");
+	if (cur.kind == BLOCK) return true;
+	if (cur.kind == CALL)
+	{
+		if (cur.call.callee == "pbr" || cur.call.callee == "preset" || cur.call.callee == "mat_blend")
+		{
+			return true;
+		}
+		foreach (&m : macros)
+		{
+			if (m.name == cur.call.callee) return true;
+		}
+		return false;
+	}
+	if (cur.kind == IDENT)
+	{
+		foreach (&mat : materials)
+		{
+			if (mat.name == cur.name) return true;
+		}
+	}
+	return false;
 }
 
 fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
@@ -2839,6 +2973,7 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 			{
 				case "layer":
 				case "coat":
+				case "mat_blend":
 				case "bump":
 				case "stripe":
 				case "weave":
@@ -2865,6 +3000,7 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 
 	if (cur.kind == CALL)
 	{
+		if (cur.call.callee == "mat_blend") return true;
 		CallArg[] base_args = prog.call_arg_slice(cur.call.arg_start, cur.call.arg_count);
 		if (cur.call.callee == "preset")
 		{
@@ -2910,7 +3046,9 @@ fn MaterialDef material_def_from_tex_program(String name, tex::TexProgram* prog)
 		.pos = { 0.37f, 0.5f, 0.29f },
 		.bbox = { 0.5f, 0.5f, 0.5f },
 		.normal = { 0.0f, 1.0f, 0.0f },
+		.bent_normal = { 0.0f, 1.0f, 0.0f },
 		.ao = 1.0f,
+		.thickness = 1.0f,
 		.edge_wear = 0.0f,
 		.cavity = 0.0f,
 		.u = 0.5f,
@@ -2928,7 +3066,7 @@ fn MaterialDef material_def_from_tex_program(String name, tex::TexProgram* prog)
 	};
 
 	// Keep unbaked display factors identical to Phase 1 flat presets for untuned single-layer `preset(...)`.
-	if (prog.layers.len() == 1 && prog.layers[0].kind == BASE_PRESET)
+	if (prog.setup_ops.len() == 0 && prog.layers.len() == 1 && prog.layers[0].kind == BASE_PRESET)
 	{
 		tex::TexLayer* base = prog.layers.get_ref(0);
 		bool untuned = !base.scale.valid && !base.param_b.valid && !base.param_c.valid
@@ -2969,25 +3107,47 @@ fn MatId EvalCtx.upsert_inline_tex_material(&self, tex::TexProgram tp) => @pool(
 fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 {
 	tex::TexBinding[] bindings = self.collect_tex_bindings(tmem);
+	tex::TexMacroBinding[] macros = self.collect_tex_macros(tmem);
+	tex::TexMaterialBinding[] materials = self.collect_tex_materials(tmem);
 	DString tex_err;
 	tex_err.tinit();
 
-	tex::TexProgram? compiled = tex::compile_tex_program(
-		prog,
-		stmt.material.value,
-		bindings,
-		self.ev.allocator,
-		&tex_err,
-		self.ev.base_dir,
-		self.ev.sandbox_root
-	);
-	if (try tp = compiled)
+	// Preserve `double_sided` when aliasing a flat material directly (`material b = a`).
+	bool preserve_flat_alias = false;
+	Expr* root_e = prog.expr(stmt.material.value);
+	if (root_e.kind == IDENT)
 	{
-		MaterialDef def = material_def_from_tex_program(stmt.material.name, &tp);
-		MatId id = self.ev.scene.upsert_material(def);
-		tex_map_set(&self.ev.tex_programs, id, tp);
-		var_map_set(&self.ev.vars, stmt.material.name, val_mat(def, self.ev.allocator));
-		return;
+		foreach (&mat : materials)
+		{
+			if (mat.name == root_e.name && mat.prog == null && mat.flat.double_sided)
+			{
+				preserve_flat_alias = true;
+				break;
+			}
+		}
+	}
+
+	if (!preserve_flat_alias)
+	{
+		tex::TexProgram? compiled = tex::compile_tex_program(
+			prog,
+			stmt.material.value,
+			bindings,
+			self.ev.allocator,
+			&tex_err,
+			self.ev.base_dir,
+			self.ev.sandbox_root,
+			macros,
+			materials
+		);
+		if (try tp = compiled)
+		{
+			MaterialDef def = material_def_from_tex_program(stmt.material.name, &tp);
+			MatId id = self.ev.scene.upsert_material(def);
+			tex_map_set(&self.ev.tex_programs, id, tp);
+			var_map_set(&self.ev.vars, stmt.material.name, val_mat(def, self.ev.allocator));
+			return;
+		}
 	}
 
 	if (expr_uses_tex_pipe_ops(prog, stmt.material.value))
@@ -3007,7 +3167,7 @@ fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 	Value? val = self.eval_expr(prog, stmt.material.value);
 	if (catch err = val)
 	{
-		if (expr_starts_with_tex_base(prog, stmt.material.value) && tex_err.len() > 0)
+		if (expr_starts_with_tex_base(prog, stmt.material.value, materials, macros) && tex_err.len() > 0)
 		{
 			self.ev.err_buf.clear();
 			self.ev.err_buf.append_string(tex_err.str_view());
@@ -4993,6 +5153,8 @@ fn bool? EvalCtx.try_compile_inline_tex_mat(
 	DString* err_out) => @pool()
 {
 	tex::TexBinding[] bindings = self.collect_tex_bindings(tmem);
+	tex::TexMacroBinding[] macros = self.collect_tex_macros(tmem);
+	tex::TexMaterialBinding[] materials = self.collect_tex_materials(tmem);
 	tex::TexProgram? compiled = tex::compile_tex_program(
 		prog,
 		expr_id,
@@ -5000,7 +5162,9 @@ fn bool? EvalCtx.try_compile_inline_tex_mat(
 		self.ev.allocator,
 		err_out,
 		self.ev.base_dir,
-		self.ev.sandbox_root
+		self.ev.sandbox_root,
+		macros,
+		materials
 	);
 	if (try tp = compiled)
 	{
@@ -5074,13 +5238,24 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 		return EVAL_ERROR~;
 	}
 
-	// Inline procedural Tex-Pipe expressions (e.g. `mat(preset("weathered_copper") | hex(scale=12))`).
+	// Inline procedural Tex-Pipe/graph expressions (e.g. `mat(preset(...) | hex(...))`, `mat({ ... })`, `mat(a | mat_blend(b))`).
 	DString tex_err;
 	tex_err.init(self.ev.allocator);
 	defer tex_err.free();
 	bool tried_tex = false;
 
-	if (has_first_pos && !has_overrides && expr_starts_with_tex_base(prog, first_pos_expr))
+	bool should_try_inline_tex = false;
+	if (has_first_pos && !has_overrides && prog.expr(first_pos_expr).kind != IDENT)
+	{
+		@pool()
+		{
+			tex::TexMacroBinding[] macros = self.collect_tex_macros(tmem);
+			tex::TexMaterialBinding[] materials = self.collect_tex_materials(tmem);
+			should_try_inline_tex = expr_starts_with_tex_base(prog, first_pos_expr, materials, macros);
+		};
+	}
+
+	if (should_try_inline_tex)
 	{
 		tried_tex = true;
 		MatId tex_mat_id = 0;

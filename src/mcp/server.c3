@@ -79,7 +79,7 @@ const String SCHEMA_EVAL @private =
 const String SCHEMA_INSPECT @private =
 	`{"type":"object","properties":{`
 	`"part":{"type":"string","description":"Optional part name to inspect; omit for all visible parts."},`
-	`"topic":{"type":"string","enum":["core","modeling","booleans","sculpt","selectors","curves","deform","materials","presets","uv","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
+	`"topic":{"type":"string","enum":["core","modeling","booleans","sculpt","selectors","curves","deform","materials","tex_nodes","presets","uv","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
 	`"lint":{"type":"boolean","description":"Include triangle-level assembly contacts and geometry/assembly lint checks (default false)."}`
 	`}}`;
 
@@ -138,7 +138,7 @@ fn mcp::Server new_mcp_server(ServerHost* host)
 	server.add_tool({
 		.name = "inspect",
 		.description = "Inspect scene topology, bounds, UV coverage, texel density, budget summary, materials, and optional triangle-level contacts/lint "
-			"checks — or pass `topic` (core, modeling, booleans, sculpt, selectors, curves, deform, materials, presets, uv, expressions, mcp) to read concise .kiln docs.",
+			"checks — or pass `topic` (core, modeling, booleans, sculpt, selectors, curves, deform, materials, tex_nodes, presets, uv, expressions, mcp) to read concise .kiln docs.",
 		.input_schema = SCHEMA_INSPECT,
 		.handler = &tool_inspect,
 		.user_data = host,

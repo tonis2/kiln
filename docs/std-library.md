@@ -1,11 +1,13 @@
 # Standard Library Catalog (`std/`)
 
-`kiln` ships with 22 parametric, watertight 2-manifold macros organized into three importable `.kiln` modules (`std/hardware.kiln`, `std/arch.kiln`, and `std/organic.kiln`). All dimensions are in native right-handed **Y-up** meters.
+`kiln` ships with 22 parametric, watertight 2-manifold geometry macros (`std/hardware.kiln`, `std/arch.kiln`, `std/organic.kiln`) and 13 procedural mask & smart-material shader macros (`std/masks.kiln`, `std/materials.kiln`). All geometry dimensions are in native right-handed **Y-up** meters.
 
 ```python
 import "std/hardware.kiln"
 import "std/arch.kiln"
 import "std/organic.kiln"
+import "std/masks.kiln"
+import "std/materials.kiln"
 ```
 
 ---
@@ -99,4 +101,62 @@ trunk = tree_trunk(r_bot=0.26, r_top=0.13, h=2.4, seed=9) | mat(bark)
 foliage = canopy_cluster(r=1.0, seed=12) | move(0, 2.55, 0) | mat(moss)
 boulder = rock_boulder(r=0.55, seed=4) | move(1.1, 0, 0.5)
 crystals = crystal_cluster(scale_s=0.7) | move(-0.9, 0, 0.4) | mat(crystal_mat)
+```
+
+---
+
+## `std/masks.kiln` (7 Macros)
+
+Procedural scalar mask generators (`[0, 1]`) driven by baked geometry maps (`curvature`, `edge_wear`, `ao`, `cavity`, `bent_ny`, `ny`, `by`) and 3D breakup noise for use inside `material name { ... }` blocks and `layer(mask=...)` stages.
+
+| Macro & Signature | Mask Output |
+|---|---|
+| `mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(14, 3), level=0.48, contrast=0.72, grunge_amount=0.55)` | Convex edge wear and chipping mask modulated by directional/ridged grunge |
+| `mask_dirt(ao_in=ao, cav=cavity, up=ny, grunge=fbm(9, 4), level=0.48, contrast=0.65)` | Occluded crevice and sheltered-cavity dirt accumulation mask |
+| `mask_dust(up=bent_ny, ao_in=ao, grunge=fbm(10, 3), level=0.52, contrast=0.68)` | Sky-facing surface dust settling driven by unoccluded `bent_ny` and AO |
+| `mask_rust(cav=cavity, ao_in=ao, grunge=warped(8, 0.7), drips_amt=0.45, level=0.50, contrast=0.68, seed=0)` | Crevice-seeded oxidation mask with domain-warped blooms and downward streaks |
+| `mask_ground(height=by, grunge=fbm(8, 3), reach=0.24, contrast=0.65)` | Lower-elevation ground contact splash/dampness gradient along normalized `by` |
+| `mask_light(dir_x=0.4, dir_y=0.8, dir_z=0.4, soft=0.35)` | Directional surface orientation mask relative to `(dir_x, dir_y, dir_z)` with softness `soft` |
+| `mask_drips(scale=6.0, length=1.3, cav=cavity, ao_in=ao, level=0.50, contrast=0.68, seed=0)` | Gravity-driven `-Y` rain/rust streak mask anchored to cavities and occluded seams |
+
+### Example
+
+```python
+import "std/masks.kiln"
+
+material painted_armor {
+  wear = mask_edge_wear(level=0.52, contrast=0.76)
+  dust = mask_dust(level=0.55)
+  pbr(color="#3c4c5c", rough=0.42, metal=0.20)
+    | layer(color="#bcc4cc", rough=0.22, metal=0.94, bump=-0.06, mask=wear)
+    | layer(color="#8c8376", rough=0.90, metal=0.0, mask=dust * 0.65)
+}
+```
+
+---
+
+## `std/materials.kiln` (6 Macros)
+
+Composable Substance-style smart material layers (pipeable onto any base material) and standalone procedural materials.
+
+| Macro & Signature | Material Behavior |
+|---|---|
+| `smart_moss(base, amount=0.48, scale=11.0, contrast=0.75, seed=0)` | Pipeable sky-facing moss coat height-blended onto `base` using `bent_ny`, AO, and multi-tone foliage color |
+| `smart_rust(base, amount=0.48, drips_amt=0.45, scale=10.0, contrast=0.78, seed=0)` | Pipeable pitted iron-oxide rust layer with downward drips height-blended over `base` |
+| `smart_edge_chip(base, under_color="#b8c0c8", under_rough=0.24, under_metal=0.92, curv=curvature, level=0.46, contrast=0.74, seed=0)` | Pipeable chipped-paint edge wear exposing an underlying metal/primer surface along convex edges |
+| `smart_grime(base, amount=0.46, reach=0.22, color="#1a1712", seed=0)` | Pipeable crevice dirt and lower-`by` ground grime weathering pass over `base` |
+| `smart_stone_wall(scale=4.0, ratio=2.0, moss=0.35, seed=0)` | Standalone running-bond dressed stone wall built with `tile_grid`, `slope_blur`, height AO/curvature, and optional moss |
+| `smart_aged_bronze(patina=0.52, wear=0.50, seed=0)` | Standalone cast bronze with matte teal verdigris patina in crevices and burnished metallic highlights on raised edges |
+
+### Example
+
+```python
+import "std/materials.kiln"
+
+material ruined_wall = smart_stone_wall(scale=4.5, ratio=2.2, moss=0.45, seed=3)
+material weathered_hull = pbr(color="#4a5d4e", rough=0.44, metal=0.18)
+  | smart_edge_chip(level=0.50)
+  | smart_rust(amount=0.42, drips_amt=0.50)
+  | smart_grime(amount=0.40, reach=0.25)
+material statue = smart_aged_bronze(patina=0.58, wear=0.55)
 ```

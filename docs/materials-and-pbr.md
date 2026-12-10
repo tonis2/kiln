@@ -28,7 +28,8 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 
 | Stage | Signature & Purpose |
 |---|---|
-| `layer` / `coat` | `layer(color=, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=, mask=)` — blend a material layer using `mask` |
+| `layer` / `coat` | `layer(color=, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=, mask=, opacity=, blend=, height_contrast=, height_offset=, color_blend=, rough_blend=, height_blend=)` — blend a material layer using `mask` (supports `blend="height"` physical height blending and per-channel blend modes) |
+| `mat_blend` | `mat_blend(other, mask=1, opacity=1, blend="normal\|height", height_contrast=0.75, height_offset=0, color_blend=, rough_blend=, height_blend=)` — compose two full PBR materials (pipeable `base \| mat_blend(other, ...)` or direct `mat_blend(base, other, ...)`) |
 | `bump` | `bump(amount, mask=)` — add micro-height detail folded into the tangent-space normal map |
 | `stripe` | `stripe(axis=by, pos=0.5, width=0.1, soft=0.008, color=, rough=, metal=, bump=, emissive=, mask=)` — band along `x`/`y`/`z`/`bx`/`by`/`bz` |
 | `weave` | `weave(scale=24, color_a=, color_b=, rough_a=, rough_b=, metal=, bump=, mask=)` — woven cross-hatch pattern |
@@ -52,6 +53,94 @@ hub  | mat(preset("weathered_copper") | hex(scale=14))
 wall | mat(pbr("#8a4b38") | bricks(scale=5), faces=sides)
 cap  | color("#cc3322", faces=top)
 ```
+
+## Tex-Graph Material Node Pipeline (Substance-Style)
+
+Beyond single pipe chains, `material name { ... }` defines a scoped node graph with local scalar, color, pattern, and material bindings ending in either a trailing material expression or `out = ...`. Reusable shader helpers, custom masks, and smart material wrappers are authored with `def name(args...) { ... }` and expand directly into the same zero-allocation bytecode VM (with piped first-argument support). See [`std-library.md`](std-library.md) for the built-in `std/masks.kiln` and `std/materials.kiln` libraries, or inspect `kiln spec --topic tex_nodes`.
+
+```python
+def moss_coat(base, amount=0.48) {
+  up_mask = (bent_ny * 0.65 + (1 - ao) * 0.35)
+    | blend("multiply", fbm(10, 4))
+    | hist_scan(amount, 0.72)
+  base | layer(
+    color=fbm(14, 3) | gradient([(0.0, "#233319"), (1.0, "#4e6b2f")]),
+    rough=0.88,
+    height=0.55 + 0.35 * fbm(18, 3),
+    mask=up_mask,
+    blend="height",
+    height_contrast=0.80
+  )
+}
+
+material temple_stone {
+  blocks = tile_grid(scale=4, ratio=2, stagger=0.5, gap=0.05, bevel=0.08, vary=0.25)
+  chipped = blocks.height | slope_blur(fbm(10, 3), intensity=0.04, samples=4, mode="min")
+  h = chipped + 0.08 * fbm(16, 4) * blocks.mask
+  micro_curv = height_curv(h, radius=3, strength=1.2)
+  micro_ao = height_ao(h, radius=4, strength=1.0)
+  col = blocks.cell_id
+    | gradient([(0.0, "#625d55"), (0.5, "#7d776d"), (1.0, "#8f887d")])
+    | tint("#b5afa3", clamp(micro_curv * 0.35, 0, 0.35))
+    | blend("multiply", rgb(micro_ao, micro_ao, micro_ao), opacity=0.45)
+  stone = pbr(color=col, rough=0.72 + 0.14 * (1 - blocks.mask), height=h, ao=micro_ao)
+  stone | moss_coat(amount=0.48)
+}
+```
+
+### Multi-Output 3D Patterns
+
+Pattern generators evaluate once per texel into a pattern register and expose five fields: `.height` (`[0, 1]` beveled elevation), `.mask` (`[0, 1]` interior vs. gap/crack), `.cell_id` (`[0, 1]` deterministic per-cell hash), `.edge_dist` (`[0, 1]` border-to-center distance), and `.tilt` (`[-1, 1]` per-cell planar slope).
+
+| Pattern | Signature & Defaults |
+|---|---|
+| `tile_grid` | `tile_grid(scale=4, ratio=2, stagger=0.5, gap=0.05, bevel=0.08, vary=0.25, seed=0)` |
+| `voronoi` | `voronoi(scale=4, jitter=0.9, gap=0.06, bevel=0.10, seed=0)` |
+| `planks` | `planks(scale=3, ratio=5, stagger=0.35, gap=0.03, bevel=0.06, vary=0.30, grain=1, seed=0)` |
+| `cracks` | `cracks(scale=3, width=0.04, depth=0.80, warp=0.45, oct=3, seed=0)` |
+
+### Atomic Value & Color Filters
+
+Filters work either directly (`op(x, ...)`) or piped (`x | op(...)`):
+
+- **Scalar remapping**: `levels(in_low=0, in_high=1, gamma=1, out_low=0, out_high=1)`, `hist_scan(pos=0.5, contrast=0.5)`, `hist_range(pos=0.5, range=0.5)`, `invert()`, `curve([(x, y), ...])`.
+- **Color synthesis & adjustment**: `gradient([(pos, col), ...])` (maps scalar `[0, 1]` to RGBA color), `hsl(hue=0, sat=0, light=0)`, `tint(col, amount=0.5)`, `rgb(r, g, b)` / `rgba(r, g, b, a=1)`, and color channel unpacking via `.r`, `.g`, `.b`, `.a`, `.luma`.
+- **Compositing**: `blend(mode, other, opacity=1)` works on both scalars and colors with modes `normal`, `multiply`, `screen`, `overlay`, `soft_light`, `add`, `sub`, `min`, `max` (`lerp`/`mix` also accept colors).
+
+### 3D Domain Warps & Slope Blur
+
+Warp nodes distort 3D evaluation coordinates seamlessly across UV seams (accepting scalar or color targets, direct or piped):
+
+- `warp(field, intensity=0.05)` — tetrahedral gradient warp along a scalar field, or `warp(dx, dy, dz, intensity=0.05)` for an explicit 3D displacement vector.
+- `dir_warp(field, dir=(0, -1, 0), intensity=0.08)` — directional offset along a constant 3-tuple or axis (`x`, `-x`, `y`, `-y`, `z`, `-z`).
+- `slope_blur(slope, intensity=0.05, samples=4, mode="min")` — tangent-plane slope erosion/dilation (`samples` in `1..8`, `mode` in `"min"`, `"max"`, `"avg"`).
+
+### 2D Spatial Anchor Passes
+
+2D neighborhood filters run in topological order ahead of PBR synthesis using UV-continuity guards (halting across UV island seams, normal creases, and invalid gutters so charts never bleed). `radius` is clamped to `1..32` texels:
+
+- `blur(radius=2)` — separable Gaussian blur.
+- `sharpen(radius=2, amount=1)` — unsharp mask enhancement.
+- `height_curv(h, radius=3, strength=1)` — micro-curvature derived from a procedural height field.
+- `height_ao(h, radius=4, strength=1)` — crevice ambient occlusion derived from a procedural height field.
+- `bevel_map(mask, radius=3)` — 16-direction distance-field bevel from a binary/soft mask.
+
+### Images as Signals
+
+In addition to the `image(...)` material stage, PNG/JPEG textures can feed any scalar mask, height, or color node directly (sandbox-enforced under MCP):
+
+- `image_gray(path, scale=1, channel="luma", mode="triplanar")` — `channel` in `luma|r|g|b|a`; `mode` in `triplanar|uv`.
+- `image_color(path, scale=1, mode="triplanar")` — returns an RGBA color value (`triplanar|uv`).
+
+### Physical Height Blending & Material Composition
+
+- **Height-aware `layer(...)`**: Pass `blend="height"` with `height_contrast` (default `0.75`, in `[0, 1]`), `height_offset` (default `0`), and `opacity` (default `1`) so higher features naturally poke through lower layers (e.g., stone proud of mortar, paint flaking over primer). Fine-tune channel compositing with `color_blend=`, `rough_blend=` (any `blend` mode), and `height_blend=` (`replace`, `add`, `max`, `min`).
+- **Full material blending (`mat_blend`)**: Combine any two materials—including previously defined scene materials referenced by name or local material variables inside a block—via `base | mat_blend(other, mask=..., blend="height", height_contrast=0.75, height_offset=0, opacity=1, color_blend=, rough_blend=, height_blend=)`.
+
+### Bent Normals & Lazy Thickness
+
+- **`bent_nx`, `bent_ny`, `bent_nz`**: Average unoccluded world-space hemisphere direction baked automatically alongside contact AO (ideal for directional sky/dust masks such as `bent_ny`).
+- **`thickness`**: Inverted-normal raytraced local thickness in `[0, 1]` (`0` = thin edges/shells, `1` = deep interior). Baked lazily only when a shader actually references `thickness`, so materials that do not use it pay zero extra raytracing cost.
 
 ## Smart Material Presets (13 Built-ins)
 
@@ -80,7 +169,7 @@ Any scalar parameter inside a Tex-Pipe stage (such as `rough=`, `bump=`, or `mas
 - **3D position**: `x`, `y`, `z` (world/object-space meters)
 - **Normalized bounding box (`[0, 1]`)**: `bx`, `by` (height along `+Y`), `bz`
 - **Unit surface normal**: `nx`, `ny` (`+1` facing straight up), `nz`
-- **Baked geometry masks**: `ao` (raytraced contact ambient occlusion), `edge_wear` (alias `wear`, convex edge proximity), `cavity` (concave crevice mask), `curvature` (alias `curv`, signed multi-scale geometric mean curvature in `[-1, 1]`, `+` convex ridges, `-` concave grooves)
+- **Baked geometry masks**: `bent_nx`, `bent_ny`, `bent_nz` (average unoccluded world-space direction baked alongside AO), `ao` (raytraced contact ambient occlusion), `thickness` (inverted-normal raytraced thickness in `[0, 1]`, baked lazily only when referenced), `edge_wear` (alias `wear`, convex edge proximity), `cavity` (concave crevice mask), `curvature` (alias `curv`, signed multi-scale geometric mean curvature in `[-1, 1]`, `+` convex ridges, `-` concave grooves)
 - **Texture coordinates**: `u`, `v`
 - **Math functions**: `sin`, `cos`, `abs`, `sqrt`, `floor`, `ceil`, `fract`, `pow`, `min`, `max`, `step`, `clamp`, `lerp` / `mix`, `smoothstep`
 - **3D procedural noises**:
@@ -90,7 +179,7 @@ Any scalar parameter inside a Tex-Pipe stage (such as `rough=`, `bump=`, or `mas
   - `warped(scale, warp=0.65)` — domain-warped organic noise
   - `worley(scale)` / `worley_edge(scale)` — cellular Voronoi distance / cell borders
   - `cell_id(scale=4.0, seed=0)` — deterministic per-cell Worley/Voronoi hash in `[0, 1]`
-  - `drips(scale=4.0, length=1.0, seed=0)` — vertical `-Y` gravity weathering streak mask
+  - `drips(scale=4.0, stretch=1.0, seed=0)` — vertical `-Y` gravity weathering streak mask
   - `brushed(sx, sy, sz)` — anisotropic stretched brushing noise
   - `scratches(scale)` — sharp procedural surface scratches
 
@@ -113,8 +202,8 @@ During baking and `.glb` export, `kiln` computes per-vertex **MikkTSpace `TANGEN
 The baking pipeline runs across up to 8 worker threads (`res` in `32..2048`, default `512` for `kiln bake`):
 
 1. **UV-space geometry rasterization**: World position, smooth normal, MikkTSpace tangent, `[0, 1]` bbox coordinates, and multi-scale signed geometric curvature in glTF UV space (filtered per material when per-material full-atlas mode is active).
-2. **Shared `TriBVH` contact baking**: Builds a single scene `TriBVH` occluder shared across all parts and materials to raytrace hemisphere ambient occlusion (`--ao-samples`, default `32`; `0` disables AO), sharp convex `edge_wear` (`35°` default crease), concave `cavity`, and signed `curvature`, cached across edits via geometry + material-filter + occluder hashing.
-3. **Tex-Pipe synthesis & UV-Jacobian Scharr normals**: Pass 1 evaluates compiled shaders per material and records scalar micro-height; Pass 2 converts micro-height into texel-sharp OpenGL tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (falling back to centered 3D finite differences at UV island boundaries and seams), followed by 8-pass bias-free UV gutter dilation to prevent mipmap bleeding.
+2. **Shared `TriBVH` contact baking**: Builds a single scene `TriBVH` occluder shared across all parts and materials to raytrace hemisphere ambient occlusion + `bent_normal` (`--ao-samples`, default `32`; `0` disables AO), lazy inverted-normal `thickness` (when referenced by a shader), sharp convex `edge_wear` (`35°` default crease), concave `cavity`, and signed `curvature`, cached across edits via geometry + material-filter + occluder hashing.
+3. **Tex-Graph / Tex-Pipe synthesis & UV-Jacobian Scharr normals**: Evaluates any 2D UV-continuity-guarded spatial anchor passes (`blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`) in topological order, then evaluates compiled material programs per texel and records scalar micro-height; converts micro-height into texel-sharp OpenGL tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (falling back to centered 3D finite differences at UV island boundaries and seams), followed by 8-pass bias-free UV gutter dilation to prevent mipmap bleeding.
 4. **Packed glTF maps**: Embeds PNG textures directly in `.glb` (and optionally writes `albedo.png`, `orm.png` with `R=AO, G=Roughness, B=Metallic`, `normal.png`, and `emissive.png` to `--maps-dir`).
 
 ### Performance Tip: Use `--merge` for Multi-Part Props

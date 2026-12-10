@@ -2,7 +2,7 @@
  Progressive, token-efficient `.kiln` language documentation for AI agents.
 
  Agents request only the topic they need (`core`, `modeling`, `booleans`, `sculpt`, `selectors`,
- `curves`, `deform`, `materials`, `presets`, `uv`, `expressions`, `mcp`) rather than
+ `curves`, `deform`, `materials`, `tex_nodes`, `presets`, `uv`, `expressions`, `mcp`) rather than
  loading the entire reference up front.
 *>
 module kiln::lang;
@@ -13,8 +13,8 @@ Conventions: right-handed Y-up (+Y up, +Z forward, +X right), 1.0 = 1 meter, ang
 
 ## Statements
   name = expr                       # bind variable or named scene part (_name stays temporary)
-  material name = expr              # define PBR material
-  def fn_name(a, b=1.0) = expr      # reusable parametric helper
+  material name = expr              # define PBR material (or material name { ... } node graph)
+  def fn_name(a, b=1.0) = expr      # reusable parametric/shader macro (or { ... } block)
   import "std/hardware.kiln"        # load shared macros/materials from std/ or relative path
   expr                              # standalone call or command (del, checkpoint, rollback, undo)
 Statements end at newline or ';'. Comments start with '#'.
@@ -33,7 +33,7 @@ Newlines are ignored freely inside (...) and [...].
   posts   = [post() | move(x, 0, 0) for x in range(-2, 3) if x != 0]
   flange  = plate | cut(cyl(0.08, 0.5), at=[(cos(rad(i*60))*0.5, 0, sin(rad(i*60))*0.5) for i in range(6)])
 
-Topics: core (default), modeling, booleans, sculpt, selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
+Topics: core (default), modeling, booleans, sculpt, selectors, curves, deform, materials, tex_nodes, presets, uv, expressions, mcp.`;
 
 const String SPEC_MODELING =
 `# .kiln Modeling Reference
@@ -266,7 +266,7 @@ All Tex-Pipe shaders compile to zero-allocation 3D object-space bytecode baked a
 
 ## Context Variables & 3D Noises (in any Tex-Pipe scalar expression)
   Vars:   x, y, z (3D pos), bx, by, bz (0..1 bbox, by=Y height), nx, ny, nz (unit normal),
-          ao, edge_wear (wear), cavity, curvature (curv, -1..1), u, v
+          bent_nx/ny/nz (unoccluded normal), ao, thickness (lazy), edge_wear (wear), cavity, curvature (curv, -1..1), u, v
   Math:   sin, cos, abs, sqrt, floor, ceil, fract, pow, min, max, step, clamp, lerp/mix, smoothstep
   Noises: perlin(s), fbm(s, oct=4), ridged(s, oct=4), warped(s, warp=0.65),
           worley(s), worley_edge(s), cell_id(s=4, seed=0),
@@ -277,7 +277,53 @@ All Tex-Pipe shaders compile to zero-allocation 3D object-space bytecode baked a
   mesh | mat(crate)                                      # assign named material
   mesh | mat(preset("weathered_copper") | hex(scale=12)) # inline procedural material
   mesh | mat(pbr("#664433") | bricks(scale=6), faces=sides)
-  mesh | color("#cc3322", faces=top)`;
+  mesh | color("#cc3322", faces=top)
+
+## Node Graphs (see topic "tex_nodes")
+  material name { ... } / def fn(...) { ... }  # patterns, filters, warps, 2D passes, height blend, mat_blend`;
+
+const String SPEC_TEX_NODES =
+`# .kiln Tex-Graph Material Node Reference
+Substance-style 3D/2D node graphs compiled to zero-allocation bytecode.
+
+## Material Blocks & Macros
+  material name { ... }          # local bindings (scalar/color/pattern/material) + trailing expr or 'out = ...'
+  def fn(a, b=1) { ... }         # reusable mask/color/pattern/material macro (supports piped 1st arg)
+  import "std/masks.kiln"        # mask_edge_wear, mask_dirt, mask_dust, mask_rust, mask_ground, mask_light, mask_drips
+  import "std/materials.kiln"    # smart_moss, smart_rust, smart_edge_chip, smart_grime, smart_stone_wall, smart_aged_bronze
+
+## Multi-Output 3D Patterns (.height, .mask, .cell_id, .edge_dist, .tilt)
+  tile_grid(scale=4, ratio=2, stagger=0.5, gap=0.05, bevel=0.08, vary=0.25, seed=0)
+  voronoi(scale=4, jitter=0.9, gap=0.06, bevel=0.10, seed=0)
+  planks(scale=3, ratio=5, stagger=0.35, gap=0.03, bevel=0.06, vary=0.30, grain=1, seed=0)
+  cracks(scale=3, width=0.04, depth=0.80, warp=0.45, oct=3, seed=0)
+
+## Value & Color Filters (direct or piped 'x | op(...)')
+  levels(in_low=0, in_high=1, gamma=1, out_low=0, out_high=1)  invert()
+  hist_scan(pos=0.5, contrast=0.5)   hist_range(pos=0.5, range=0.5)   curve([(x,y), ...])
+  gradient([(pos, col), ...])        hsl(hue=0, sat=0, light=0)       tint(col, amount=0.5)
+  rgb(r, g, b) / rgba(r, g, b, a=1)  # unpack color channels with .r .g .b .a .luma
+  blend(mode, other, opacity=1)      # scalar/color; normal|multiply|screen|overlay|soft_light|add|sub|min|max
+
+## 3D Domain Warps (scalar or color, direct or piped)
+  warp(field, intensity=0.05)        # or warp(dx, dy, dz, intensity=0.05)
+  dir_warp(field, dir=(0,-1,0), intensity=0.08)   # dir: 3-tuple or +/-x|y|z
+  slope_blur(slope, intensity=0.05, samples=4, mode="min")  # samples 1..8; mode: min|max|avg
+
+## 2D Spatial Anchor Passes (UV-seam guarded; radius 1..32 texels)
+  blur(radius=2)   sharpen(radius=2, amount=1)   bevel_map(mask, radius=3)
+  height_curv(h, radius=3, strength=1)           height_ao(h, radius=4, strength=1)
+
+## Images & Baked Signals
+  image_gray(path, scale=1, channel="luma", mode="triplanar")  # channel: luma|r|g|b|a; mode: triplanar|uv
+  image_color(path, scale=1, mode="triplanar")                 # sandboxed PNG/JPEG
+  Baked vars: bent_nx/ny/nz (unoccluded normal); thickness (0..1, auto-baked lazily on use)
+
+## Physical Height Blending & Material Composition
+  layer(..., blend="height", height_contrast=0.75, height_offset=0, opacity=1,
+        color_blend=, rough_blend=, height_blend=)             # height_blend: replace|add|max|min
+  mat_blend(other, mask=1, opacity=1, blend="normal|height", height_contrast=0.75, height_offset=0,
+            color_blend=, rough_blend=, height_blend=)         # pipeable or direct; accepts named materials`;
 
 const String SPEC_PRESETS =
 `# .kiln Smart Material Presets (13 Built-ins)
@@ -342,7 +388,7 @@ const String SPEC_EXPRESSIONS =
 const String SPEC_MCP =
 `# .kiln MCP Agent Workflow
 1. Discover progressively: call inspect(topic="core"), then load "modeling", "booleans",
-   "sculpt", "selectors", "curves", "deform", "materials", "presets", "uv", or "expressions" as needed.
+   "sculpt", "selectors", "curves", "deform", "materials", "tex_nodes", "presets", "uv", or "expressions" as needed.
 2. Build iteratively: evaluate .kiln scripts or incremental statements (with import "std/..."),
    knowing failed runs roll back scene, variables, macros, and Tex-Pipe shaders atomically.
 3. Verify geometry: inspect returns per-part bounds, UV coverage, texel density, material count,
@@ -356,12 +402,12 @@ const String SPEC_MCP =
    emitting KHR_physics_rigid_bodies / KHR_implicit_shapes colliders alongside visual geometry.`;
 
 const String SPEC_UNKNOWN =
-`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, presets, uv, expressions, mcp.`;
+`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, expressions, mcp.`;
 
 <*
  Return concise `.kiln` reference documentation for a progressive disclosure topic.
 
- @param [in] topic : "Topic name ('', 'core', 'modeling', 'booleans', 'csg', 'sculpt', 'sdf', 'decimate', 'selectors', 'curves', 'deform', 'materials', 'presets', 'uv', 'expressions', 'mcp')"
+ @param [in] topic : "Topic name ('', 'core', 'modeling', 'booleans', 'csg', 'sculpt', 'sdf', 'decimate', 'selectors', 'curves', 'deform', 'materials', 'tex_nodes', 'nodes', 'tex_graph', 'graph', 'presets', 'uv', 'expressions', 'mcp')"
 
  @return "Static reference text (borrowed; do not free)"
 *>
@@ -381,6 +427,10 @@ fn String get_spec(String topic = "")
 		case "curves":      return SPEC_CURVES;
 		case "deform":      return SPEC_DEFORM;
 		case "materials":   return SPEC_MATERIALS;
+		case "tex_nodes":
+		case "nodes":
+		case "tex_graph":
+		case "graph":       return SPEC_TEX_NODES;
 		case "presets":     return SPEC_PRESETS;
 		case "uv":          return SPEC_UV;
 		case "expressions": return SPEC_EXPRESSIONS;

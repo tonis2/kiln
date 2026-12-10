@@ -246,9 +246,9 @@ struct SharedOccluder @local
 	Allocator allocator;
 }
 
-fn BakeOccluder* SharedOccluder.acquire(&self, mesh::TriMesh* fallback_tri, Vec3f pivot)
+fn BakeOccluder* SharedOccluder.acquire(&self, mesh::TriMesh* fallback_tri, Vec3f pivot, bool need_bvh = false)
 {
-	if (!self.ao_enabled) return null;
+	if (!self.ao_enabled && !need_bvh) return null;
 	if (!self.initialized)
 	{
 		self.occ.init(self.scene, fallback_tri, pivot, self.allocator);
@@ -301,6 +301,7 @@ fn BakedMaps*? lookup_or_bake_maps(
 		cache_key = kmath::splitmix64(cache_key ^ (occluder_hash * 0x9e3779b97f4a7c15));
 	}
 
+	bool need_bvh = !bake_opts.disable_ao || bake_opts.bake_thickness;
 	if (cache != null)
 	{
 		if (try cached = cache.geom_maps.get_ref(cache_key))
@@ -308,14 +309,14 @@ fn BakedMaps*? lookup_or_bake_maps(
 			cache.hits++;
 			return cached;
 		}
-		BakeOccluder* occ = occluder.acquire(tri, kmath::vec3d_to_f(work_mesh.pivot));
+		BakeOccluder* occ = occluder.acquire(tri, kmath::vec3d_to_f(work_mesh.pivot), need_bvh);
 		BakedMaps fresh = bake_geometry_maps_with_occluder(work_mesh, tri, occ, bake_opts, cache.allocator)!;
 		cache.geom_maps[cache_key] = fresh;
 		cache.misses++;
 		return cache.geom_maps.get_ref(cache_key)!!;
 	}
 
-	BakeOccluder* occ = occluder.acquire(tri, kmath::vec3d_to_f(work_mesh.pivot));
+	BakeOccluder* occ = occluder.acquire(tri, kmath::vec3d_to_f(work_mesh.pivot), need_bvh);
 	*local_maps = bake_geometry_maps_with_occluder(work_mesh, tri, occ, bake_opts, allocator)!;
 	return local_maps;
 }
@@ -428,6 +429,7 @@ fn BakedPart? bake_one_mesh(
 			BakeOptions mat_bake = opts.bake;
 			mat_bake.filter_material = true;
 			mat_bake.material_filter = mid;
+			if (prog_ptr.uses_thickness) mat_bake.bake_thickness = true;
 
 			BakedMaps mat_local_maps;
 			defer mat_local_maps.free();
@@ -450,17 +452,29 @@ fn BakedPart? bake_one_mesh(
 	}
 
 	bool any_material_active = false;
+	bool need_thickness = opts.bake.bake_thickness;
 	foreach (mid : distinct)
 	{
-		if (opts.override_shader != null
-			|| (shaders != null && shaders.has_key(mid))
-			|| !opts.skip_flat_materials)
+		if (opts.override_shader != null)
 		{
 			any_material_active = true;
-			break;
+			if (opts.override_shader.uses_thickness) need_thickness = true;
+		}
+		else if (shaders != null && shaders.has_key(mid))
+		{
+			any_material_active = true;
+			TexProgram* sh = shaders.get_ref(mid)!!;
+			if (sh.uses_thickness) need_thickness = true;
+		}
+		else if (!opts.skip_flat_materials)
+		{
+			any_material_active = true;
 		}
 	}
 	if (!any_material_active) return out;
+
+	BakeOptions shared_bake = opts.bake;
+	shared_bake.bake_thickness = need_thickness;
 
 	BakedMaps local_maps;
 	defer local_maps.free();
@@ -468,7 +482,7 @@ fn BakedPart? bake_one_mesh(
 		work_mesh,
 		&out.tri,
 		occluder,
-		opts.bake,
+		shared_bake,
 		has_occluder_hash,
 		occluder_hash,
 		cache,
@@ -536,7 +550,17 @@ fn BakedScene? bake_scene(
 		}
 	}
 
-	bool has_occluder_hash = visible_non_empty > 1 && !opts.bake.disable_ao;
+	bool any_uses_thickness = opts.bake.bake_thickness
+		|| (opts.override_shader != null && opts.override_shader.uses_thickness);
+	if (!any_uses_thickness && shaders != null)
+	{
+		shaders.@each_entry(; entry)
+		{
+			if (entry.value.uses_thickness) any_uses_thickness = true;
+		};
+	}
+
+	bool has_occluder_hash = visible_non_empty > 1 && (!opts.bake.disable_ao || any_uses_thickness);
 	ulong occluder_hash = has_occluder_hash ? compute_occluder_scene_hash(scene) : 0;
 
 	if (opts.part_name.len > 0)

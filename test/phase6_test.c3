@@ -121,7 +121,7 @@ fn void test_all_examples_evaluate_clean_and_manifold()
 
 fn void test_spec_topics_progressive_token_budgets()
 {
-	String[12] topics = {
+	String[13] topics = {
 		"core",
 		"modeling",
 		"booleans",
@@ -130,6 +130,7 @@ fn void test_spec_topics_progressive_token_budgets()
 		"curves",
 		"deform",
 		"materials",
+		"tex_nodes",
 		"presets",
 		"uv",
 		"expressions",
@@ -144,6 +145,10 @@ fn void test_spec_topics_progressive_token_budgets()
 	test::eq(lang::get_spec("csg"), lang::get_spec("booleans"));
 	test::eq(lang::get_spec("sdf"), lang::get_spec("sculpt"));
 	test::eq(lang::get_spec("decimate"), lang::get_spec("sculpt"));
+	test::eq(lang::get_spec("nodes"), lang::get_spec("tex_nodes"));
+	test::eq(lang::get_spec("tex_graph"), lang::get_spec("tex_nodes"));
+	test::eq(lang::get_spec("graph"), lang::get_spec("tex_nodes"));
+	test::lt(lang::get_spec("tex_nodes").len, (sz)3200);
 
 	sz total_bytes = 0;
 	foreach (topic : topics)

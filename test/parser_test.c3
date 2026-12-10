@@ -627,3 +627,365 @@ x = sdf_sphere(0.5) | sdf_mesh(res=24) | decimate(0.5)
 	test::eq(lang::get_spec("mcp").contains("collider"), true);
 	test::eq(lang::get_spec("nonexistent").contains("sculpt"), true);
 }
+
+fn void test_block_material_def_and_out_form()
+{
+	String src =
+`material stone {
+  a = fbm(8, 3)
+  b = a | levels(0.1, 0.9)
+  pbr(color="#888", rough=b)
+}
+
+material m { x = 1; out = pbr("#fff") }
+
+def my_mask(level=0.5) {
+  g = fbm(12, 4)
+  g | hist_scan(pos=level)
+}
+
+material single { pbr("#123") }
+material single_out { out = pbr("#456"); }
+material reuse_out {
+  out = fbm(4, 2)
+  out | levels(0.2, 0.8)
+}
+`;
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	Program prog = lang::parse_program(src, mem, &err)!!;
+	defer prog.free();
+
+	test::eq(err.len(), 0);
+	test::eq(prog.top_stmts.len(), 6);
+
+	// 0: material stone { a = fbm(8, 3); b = a | levels(0.1, 0.9); pbr(...) }
+	Stmt* s0 = prog.stmt(prog.top_stmts[0]);
+	test::eq(s0.kind, StmtKind.MATERIAL);
+	test::eq(s0.material.name, "stone");
+	Expr* b0 = prog.expr(s0.material.value);
+	test::eq(b0.kind, ExprKind.BLOCK);
+	test::eq(b0.line, 1);
+	test::eq(b0.col, 16);
+	StmtId[] stmts0 = prog.block_stmt_slice(b0.block.stmt_start, b0.block.stmt_count);
+	test::eq(stmts0.len, 2);
+	Stmt* b0_s0 = prog.stmt(stmts0[0]);
+	test::eq(b0_s0.kind, StmtKind.ASSIGN);
+	test::eq(b0_s0.assign.name, "a");
+	test::eq(prog.expr(b0_s0.assign.value).kind, ExprKind.CALL);
+	test::eq(prog.expr(b0_s0.assign.value).call.callee, "fbm");
+	Stmt* b0_s1 = prog.stmt(stmts0[1]);
+	test::eq(b0_s1.kind, StmtKind.ASSIGN);
+	test::eq(b0_s1.assign.name, "b");
+	test::eq(prog.expr(b0_s1.assign.value).kind, ExprKind.PIPE);
+	Expr* b0_res = prog.expr(b0.block.result);
+	test::eq(b0_res.kind, ExprKind.CALL);
+	test::eq(b0_res.call.callee, "pbr");
+	CallArg[] pbr_args = prog.call_arg_slice(b0_res.call.arg_start, b0_res.call.arg_count);
+	test::eq(pbr_args.len, 2);
+	test::eq(pbr_args[0].name, "color");
+	test::eq(prog.expr(pbr_args[0].value).text, "#888");
+	test::eq(pbr_args[1].name, "rough");
+	test::eq(prog.expr(pbr_args[1].value).name, "b");
+
+	// 1: material m { x = 1; out = pbr("#fff") }
+	Stmt* s1 = prog.stmt(prog.top_stmts[1]);
+	test::eq(s1.kind, StmtKind.MATERIAL);
+	test::eq(s1.material.name, "m");
+	Expr* b1 = prog.expr(s1.material.value);
+	test::eq(b1.kind, ExprKind.BLOCK);
+	StmtId[] stmts1 = prog.block_stmt_slice(b1.block.stmt_start, b1.block.stmt_count);
+	test::eq(stmts1.len, 1);
+	test::eq(prog.stmt(stmts1[0]).kind, StmtKind.ASSIGN);
+	test::eq(prog.stmt(stmts1[0]).assign.name, "x");
+	test::eq_approx(prog.expr(prog.stmt(stmts1[0]).assign.value).num, 1.0, delta: 1e-12);
+	Expr* b1_res = prog.expr(b1.block.result);
+	test::eq(b1_res.kind, ExprKind.CALL);
+	test::eq(b1_res.call.callee, "pbr");
+
+	// 2: def my_mask(level=0.5) { g = fbm(12, 4); g | hist_scan(pos=level) }
+	Stmt* s2 = prog.stmt(prog.top_stmts[2]);
+	test::eq(s2.kind, StmtKind.DEF);
+	test::eq(s2.fn_def.name, "my_mask");
+	ParamDef[] params2 = prog.param_slice(s2.fn_def.param_start, s2.fn_def.param_count);
+	test::eq(params2.len, 1);
+	test::eq(params2[0].name, "level");
+	test::eq_approx(prog.expr(params2[0].default_value).num, 0.5, delta: 1e-12);
+	Expr* b2 = prog.expr(s2.fn_def.body);
+	test::eq(b2.kind, ExprKind.BLOCK);
+	StmtId[] stmts2 = prog.block_stmt_slice(b2.block.stmt_start, b2.block.stmt_count);
+	test::eq(stmts2.len, 1);
+	test::eq(prog.stmt(stmts2[0]).assign.name, "g");
+	Expr* b2_res = prog.expr(b2.block.result);
+	test::eq(b2_res.kind, ExprKind.PIPE);
+	test::eq(prog.expr(b2_res.pipe.left).name, "g");
+	test::eq(prog.expr(b2_res.pipe.right).call.callee, "hist_scan");
+
+	// 3 & 4: single-result blocks have 0 preceding statements
+	Expr* b3 = prog.expr(prog.stmt(prog.top_stmts[3]).material.value);
+	test::eq(b3.kind, ExprKind.BLOCK);
+	test::eq(b3.block.stmt_count, 0);
+	test::eq(prog.block_stmt_slice(b3.block.stmt_start, b3.block.stmt_count).len, 0);
+	test::eq(prog.expr(b3.block.result).call.callee, "pbr");
+
+	Expr* b4 = prog.expr(prog.stmt(prog.top_stmts[4]).material.value);
+	test::eq(b4.kind, ExprKind.BLOCK);
+	test::eq(b4.block.stmt_count, 0);
+	test::eq(prog.expr(b4.block.result).call.callee, "pbr");
+
+	// 5: earlier `out = ...` stays as a statement when followed by a final expression
+	Expr* b5 = prog.expr(prog.stmt(prog.top_stmts[5]).material.value);
+	test::eq(b5.kind, ExprKind.BLOCK);
+	StmtId[] stmts5 = prog.block_stmt_slice(b5.block.stmt_start, b5.block.stmt_count);
+	test::eq(stmts5.len, 1);
+	test::eq(prog.stmt(stmts5[0]).assign.name, "out");
+	test::eq(prog.expr(b5.block.result).kind, ExprKind.PIPE);
+}
+
+fn void test_inline_blocks_multiline_pipes_and_nesting()
+{
+	String src =
+`body | mat({ c = "#f00"; pbr(c) })
+
+body | mat(
+  {
+    # multiline block inside a multiline call
+    a = fbm(8, 3)
+    b = a
+      # comment inside pipe
+      | levels(0.1, 0.9)
+      | invert()
+    pts = [
+      0.2,
+      0.8,
+    ]
+    pbr(
+      color="#888",
+      rough=b,
+    );
+  }
+)
+
+material nested {
+  left = {
+    x = 1
+    x + 2
+  }
+  right = {
+    y = 3
+    z = 4
+    y * z
+  }
+  pbr(rough=left + right)
+}
+
+def wrap(m) {
+  box(1, 1, 1) | material(m)
+}
+
+piped = {
+  v = fbm(6, 2)
+  v
+}
+  | levels(0.1, 0.9)
+`;
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	Program prog = lang::parse_program(src, mem, &err)!!;
+	defer prog.free();
+
+	test::eq(err.len(), 0);
+	test::eq(prog.top_stmts.len(), 5);
+
+	// 0: body | mat({ c = "#f00"; pbr(c) })
+	Expr* p0 = prog.expr(prog.stmt(prog.top_stmts[0]).expr.value);
+	test::eq(p0.kind, ExprKind.PIPE);
+	Expr* mat0 = prog.expr(p0.pipe.right);
+	test::eq(mat0.kind, ExprKind.CALL);
+	test::eq(mat0.call.callee, "mat");
+	CallArg[] mat0_args = prog.call_arg_slice(mat0.call.arg_start, mat0.call.arg_count);
+	test::eq(mat0_args.len, 1);
+	Expr* blk0 = prog.expr(mat0_args[0].value);
+	test::eq(blk0.kind, ExprKind.BLOCK);
+	StmtId[] blk0_stmts = prog.block_stmt_slice(blk0.block.stmt_start, blk0.block.stmt_count);
+	test::eq(blk0_stmts.len, 1);
+	test::eq(prog.stmt(blk0_stmts[0]).assign.name, "c");
+	test::eq(prog.expr(prog.stmt(blk0_stmts[0]).assign.value).text, "#f00");
+	test::eq(prog.expr(blk0.block.result).call.callee, "pbr");
+
+	// 1: multiline inline block inside mat(...) with multiline pipes, comments, lists, and trailing ';'
+	Expr* p1 = prog.expr(prog.stmt(prog.top_stmts[1]).expr.value);
+	test::eq(p1.kind, ExprKind.PIPE);
+	Expr* mat1 = prog.expr(p1.pipe.right);
+	CallArg[] mat1_args = prog.call_arg_slice(mat1.call.arg_start, mat1.call.arg_count);
+	test::eq(mat1_args.len, 1);
+	Expr* blk1 = prog.expr(mat1_args[0].value);
+	test::eq(blk1.kind, ExprKind.BLOCK);
+	StmtId[] blk1_stmts = prog.block_stmt_slice(blk1.block.stmt_start, blk1.block.stmt_count);
+	test::eq(blk1_stmts.len, 3);
+	test::eq(prog.stmt(blk1_stmts[0]).assign.name, "a");
+	test::eq(prog.stmt(blk1_stmts[1]).assign.name, "b");
+	Expr* b_pipe = prog.expr(prog.stmt(blk1_stmts[1]).assign.value);
+	test::eq(b_pipe.kind, ExprKind.PIPE);
+	test::eq(prog.expr(b_pipe.pipe.right).call.callee, "invert");
+	test::eq(prog.expr(prog.expr(b_pipe.pipe.left).pipe.right).call.callee, "levels");
+	test::eq(prog.stmt(blk1_stmts[2]).assign.name, "pts");
+	test::eq(prog.expr(prog.stmt(blk1_stmts[2]).assign.value).kind, ExprKind.LIST);
+	test::eq(prog.expr(blk1.block.result).call.callee, "pbr");
+
+	// 2: nested blocks preserve contiguous non-interleaved block_stmt slices
+	Expr* outer = prog.expr(prog.stmt(prog.top_stmts[2]).material.value);
+	test::eq(outer.kind, ExprKind.BLOCK);
+	StmtId[] outer_stmts = prog.block_stmt_slice(outer.block.stmt_start, outer.block.stmt_count);
+	test::eq(outer_stmts.len, 2);
+	test::eq(prog.stmt(outer_stmts[0]).assign.name, "left");
+	test::eq(prog.stmt(outer_stmts[1]).assign.name, "right");
+
+	Expr* left_blk = prog.expr(prog.stmt(outer_stmts[0]).assign.value);
+	test::eq(left_blk.kind, ExprKind.BLOCK);
+	StmtId[] left_stmts = prog.block_stmt_slice(left_blk.block.stmt_start, left_blk.block.stmt_count);
+	test::eq(left_stmts.len, 1);
+	test::eq(prog.stmt(left_stmts[0]).assign.name, "x");
+	test::eq(prog.expr(left_blk.block.result).binary.op, BinaryOp.ADD);
+
+	Expr* right_blk = prog.expr(prog.stmt(outer_stmts[1]).assign.value);
+	test::eq(right_blk.kind, ExprKind.BLOCK);
+	StmtId[] right_stmts = prog.block_stmt_slice(right_blk.block.stmt_start, right_blk.block.stmt_count);
+	test::eq(right_stmts.len, 2);
+	test::eq(prog.stmt(right_stmts[0]).assign.name, "y");
+	test::eq(prog.stmt(right_stmts[1]).assign.name, "z");
+	test::eq(prog.expr(right_blk.block.result).binary.op, BinaryOp.MUL);
+
+	// 3: material(m) call inside a block is allowed
+	Expr* wrap_blk = prog.expr(prog.stmt(prog.top_stmts[3]).fn_def.body);
+	test::eq(wrap_blk.kind, ExprKind.BLOCK);
+	test::eq(wrap_blk.block.stmt_count, 0);
+	Expr* wrap_pipe = prog.expr(wrap_blk.block.result);
+	test::eq(wrap_pipe.kind, ExprKind.PIPE);
+	test::eq(prog.expr(wrap_pipe.pipe.right).call.callee, "material");
+
+	// 4: block piped onto next line
+	Expr* piped = prog.expr(prog.stmt(prog.top_stmts[4]).assign.value);
+	test::eq(piped.kind, ExprKind.PIPE);
+	test::eq(prog.expr(piped.pipe.left).kind, ExprKind.BLOCK);
+	test::eq(prog.expr(piped.pipe.right).call.callee, "levels");
+
+	// Additional forms: `=` with block body and multi-arg call with multiline inline blocks
+	String extra_src =
+`material eq_mat = { a = 1; pbr(rough=a) }
+def eq_def(x=1) = { y = x + 1; y }
+blend(
+  {
+    a = 1
+    a
+  }
+  ,
+  {
+    b = 2
+    b
+  }
+)
+`;
+	Program extra = lang::parse_program(extra_src, mem, &err)!!;
+	defer extra.free();
+	test::eq(extra.top_stmts.len(), 3);
+	test::eq(extra.expr(extra.stmt(extra.top_stmts[0]).material.value).kind, ExprKind.BLOCK);
+	test::eq(extra.expr(extra.stmt(extra.top_stmts[1]).fn_def.body).kind, ExprKind.BLOCK);
+	Expr* blend_call = extra.expr(extra.stmt(extra.top_stmts[2]).expr.value);
+	test::eq(blend_call.kind, ExprKind.CALL);
+	CallArg[] blend_args = extra.call_arg_slice(blend_call.call.arg_start, blend_call.call.arg_count);
+	test::eq(blend_args.len, 2);
+	test::eq(extra.expr(blend_args[0].value).kind, ExprKind.BLOCK);
+	test::eq(extra.expr(blend_args[1].value).kind, ExprKind.BLOCK);
+
+	// Direct tokenize check for `{` and `}`
+	List {Token} toks = lang::tokenize("{ a }", mem)!!;
+	defer toks.free();
+	test::eq(toks.len(), 4);
+	test::eq(toks[0].kind, TokenKind.LBRACE);
+	test::eq(toks[0].lexeme, "{");
+	test::eq(toks[2].kind, TokenKind.RBRACE);
+	test::eq(toks[2].lexeme, "}");
+}
+
+fn void test_block_errors_and_no_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	// Valid block with escaped string frees cleanly
+	Program ok = lang::parse_program("material s {\n  t = \"a\\nb\"\n  pbr(t)\n}\n", &tracker, &err)!!;
+	ok.free();
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+
+	// 1. Empty block
+	test::@error(lang::parse_program("material m {}", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().starts_with("1:12:"), true);
+	test::eq(err.str_view().contains("Block cannot be empty"), true);
+
+	// 2. Empty block with only comments/semicolons/newlines
+	test::@error(lang::parse_program("material m {\n  # nothing here\n  ;\n}", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().starts_with("1:12:"), true);
+	test::eq(err.str_view().contains("Block cannot be empty"), true);
+
+	// 3. Trailing non-out assignment
+	test::@error(lang::parse_program("material m {\n  a = 1\n}", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().starts_with("2:3:"), true);
+	test::eq(err.str_view().contains("Block must end with a result expression (or 'out = ...')"), true);
+
+	// 4. Unclosed '{' at EOF after newline
+	test::@error(lang::parse_program("material m {\n  a = 1\n  a\n", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().starts_with("1:12:"), true);
+	test::eq(err.str_view().contains("Unclosed '{' block"), true);
+
+	// 5. Unclosed '{' at EOF immediately after statement
+	test::@error(lang::parse_program("material m { a = 1", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().starts_with("1:12:"), true);
+	test::eq(err.str_view().contains("Unclosed '{' block"), true);
+
+	// 6. Nested `def` inside block
+	test::@error(lang::parse_program("material m {\n  def f(x) = x\n  pbr(\"#fff\")\n}", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().starts_with("2:3:"), true);
+	test::eq(err.str_view().contains("Nested 'def'"), true);
+
+	// 7. Nested `import` inside block
+	test::@error(lang::parse_program("material m {\n  import \"a.kiln\"\n  pbr(\"#fff\")\n}", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().starts_with("2:3:"), true);
+	test::eq(err.str_view().contains("Nested 'import'"), true);
+
+	// 8. Nested `material` declaration inside block (both `=` and `{}` forms)
+	test::@error(lang::parse_program("material m {\n  material inner = color(\"#fff\")\n  inner\n}", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().starts_with("2:3:"), true);
+	test::eq(err.str_view().contains("Nested 'material'"), true);
+	test::@error(lang::parse_program("material m {\n  material inner { color(\"#fff\") }\n  inner\n}", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().starts_with("2:3:"), true);
+	test::eq(err.str_view().contains("Nested 'material'"), true);
+
+	// 9. Missing statement separator inside block (with escaped string allocated first)
+	test::@error(lang::parse_program("material m { s = \"hi\\n\" a = 1; a }", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().starts_with("1:25:"), true);
+
+	// 10. Deeply nested blocks hit MAX_PARSE_DEPTH cleanly
+	DString deep_blocks;
+	deep_blocks.init(mem);
+	defer deep_blocks.free();
+	for (int i = 0; i < 300; i++) deep_blocks.append_char('{');
+	deep_blocks.append_char('1');
+	for (int i = 0; i < 300; i++) deep_blocks.append_char('}');
+	test::@error(lang::parse_program(deep_blocks.str_view(), &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().contains("nesting depth"), true);
+
+	// 11. All failed block parse paths leak zero bytes
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}

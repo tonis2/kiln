@@ -1,8 +1,10 @@
 # Japanese Myojin Torii Shrine Gate & Mossy Stone Lantern (Toro)
 # Native Y-up, meters. Parametric showcase: lofted sori eaves, CSG lantern firebox,
-# SDF mossy garden boulders, and multi-layer procedural PBR materials.
+# SDF mossy garden boulders, and Substance-style Tex-Graph procedural PBR materials.
 
 import "std/organic.kiln"
+import "std/masks.kiln"
+import "std/materials.kiln"
 
 # --- Top-Level Parametric Dimensions ---
 gate_span   = 2.60    # center-to-center pillar spacing at plinth base
@@ -15,54 +17,314 @@ dais_h      = 0.18    # granite shrine terrace height (Y)
 lantern_x   = 1.86    # stone Toro lantern on front-right terrace (clear in all views)
 lantern_z   = 0.98
 
-# --- Procedural PBR Materials (High-Contrast Sacred Shrine Palette) ---
-material vermilion_lacquer = pbr(color="#ba2616", rough=0.30, metal=0.04, seed=3)
-  | bump(0.015 * brushed(18, 2.0, 18) + 0.008 * fbm(14, 3))
-  | layer(color="#8e1a0e", rough=0.38, metal=0.02, mask=smoothstep(0.30, 0.78, brushed(14, 1.6, 14) * 0.7 + fbm(8, 3) * 0.3) * 0.50)
-  | layer(color="#dc824c", rough=0.52, metal=0.0, bump=-0.02, mask=smoothstep(0.36, 0.72, edge_wear * (0.65 + 0.50 * fbm(12, 3))))
-  | coat(color="#280805", rough=0.86, mask=clamp(cavity * 0.75 + (1.0 - ao) * 0.30, 0, 0.84))
+# --- Procedural PBR Materials (Tex-Graph Sacred Shrine Palette) ---
 
-material dark_lacquer = pbr(color="#181b20", rough=0.32, metal=0.28, seed=7)
-  | bump(0.012 * fbm(10, 2) + 0.006 * brushed(16, 4, 16))
-  | layer(color="#252a32", rough=0.28, metal=0.36, mask=smoothstep(0.42, 0.82, ny) * 0.40)
-  | layer(color="#4a5360", rough=0.24, metal=0.62, bump=-0.01, mask=smoothstep(0.48, 0.82, edge_wear))
-  | coat(color="#0b0d10", rough=0.86, mask=clamp(cavity * 0.70, 0, 0.76))
+material vermilion_lacquer {
+  grain = brushed(22.0, 1.8, 22.0, seed=3)
+  mottle = fbm(7.5, 3, seed=5)
+  tone = clamp(grain * 0.58 + mottle * 0.42, 0, 1)
+  lacquer_col = tone | gradient([
+    (0.00, "#8e190d"),
+    (0.42, "#a61e10"),
+    (0.82, "#b92314"),
+    (1.00, "#c82b18")
+  ])
+  h = 0.50 + (grain - 0.5) * 0.025 + (mottle - 0.5) * 0.014
+  edge_m = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(16.0, 3, seed=9), level=0.38, contrast=0.78, grunge_amount=0.55)
+  drip_m = clamp(
+    mask_drips(scale=7.5, length=1.4, cav=cavity, ao_in=ao, level=0.38, contrast=0.72, seed=11) * 0.50
+      + cavity * 0.65
+      + (1.0 - ao) * 0.20,
+    0, 0.72
+  )
+  pbr(
+    color=lacquer_col,
+    rough=tone | invert() | hist_range(pos=0.27, range=0.14),
+    metal=0.04,
+    height=h,
+    seed=3
+  )
+    | layer(color="#8f4625", rough=0.56, metal=0.0, bump=-0.015, mask=edge_m, opacity=0.66)
+    | layer(color="#2c0704", rough=0.74, metal=0.0, mask=drip_m, opacity=0.54, color_blend="multiply")
+}
 
-material gilded_bronze = pbr(color="#b28634", rough=0.28, metal=0.90, seed=19)
-  | bump(0.010 * fbm(18, 2))
-  | layer(color="#f2cd72", rough=0.18, metal=0.96, mask=smoothstep(0.20, 0.62, edge_wear * 0.85 + ny * 0.30))
-  | coat(color="#3d2c14", rough=0.72, metal=0.45, mask=clamp(cavity * 0.72, 0, 0.78))
+material dark_lacquer {
+  grain = brushed(18.0, 3.5, 18.0, seed=7)
+  mottle = fbm(8.5, 3, seed=13)
+  tone = clamp(mottle * 0.60 + grain * 0.40, 0, 1)
+  col = tone | gradient([
+    (0.00, "#12151a"),
+    (0.42, "#171c22"),
+    (0.80, "#1f252e"),
+    (1.00, "#262d38")
+  ])
+  h = 0.50 + (mottle - 0.5) * 0.022 + (grain - 0.5) * 0.015
+  edge_m = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(18.0, 3, seed=17), level=0.40, contrast=0.78, grunge_amount=0.45)
+  crev_m = clamp(
+    cavity * 0.72 + mask_dirt(ao_in=ao, cav=cavity, up=bent_ny, grunge=mottle, level=0.36, contrast=0.70) * 0.35,
+    0, 0.80
+  )
+  pbr(
+    color=col,
+    rough=tone | invert() | hist_range(pos=0.32, range=0.14),
+    metal=0.22,
+    height=h,
+    seed=7
+  )
+    | layer(color="#556070", rough=0.22, metal=0.72, bump=-0.010, mask=edge_m, opacity=0.72)
+    | layer(color="#090b0f", rough=0.84, metal=0.06, mask=crev_m, opacity=0.80, color_blend="multiply")
+}
 
-material shrine_gravel = pbr(color="#b8b3a8", rough=0.88, metal=0.0, seed=5)
-  | bump(0.022 * sin(z * 42.0) * smoothstep(0.75, 0.96, ny) + 0.026 * fbm(46, 3) + 0.014 * worley(52))
-  | layer(color="#9c968a", rough=0.92, metal=0.0, mask=smoothstep(0.32, 0.76, fbm(18, 3)) * 0.45)
-  | layer(color="#6c6960", rough=0.86, metal=0.0, bump=0.02 * fbm(24, 2), mask=smoothstep(0.45, 0.15, ny))
-  | layer(color="#d0cbc0", rough=0.76, metal=0.0, mask=smoothstep(0.38, 0.74, edge_wear))
-  | coat(color="#3d5232", rough=0.94, mask=smoothstep(0.65, 0.95, ny) * smoothstep(0.28, 0.72, 1.0 - ao) * smoothstep(0.36, 0.72, fbm(8, 3)) * 0.65)
-  | coat(color="#252420", rough=0.95, mask=clamp(cavity * 0.68 + (1.0 - ao) * 0.28, 0, 0.78))
+material gilded_bronze {
+  hammer = voronoi(scale=42.0, jitter=0.85, gap=0.0, bevel=0.22, seed=19)
+  sheen = brushed(24.0, 6.0, 24.0, seed=21)
+  mottle = fbm(12.0, 3, seed=23)
+  tone = clamp(mottle * 0.48 + sheen * 0.30 + hammer.height * 0.22, 0, 1)
+  col = tone | gradient([
+    (0.00, "#8c621b"),
+    (0.38, "#b98a2e"),
+    (0.76, "#dab04c"),
+    (1.00, "#f1d276")
+  ])
+  h = 0.50 + (hammer.height - 0.85) * 0.045 + (sheen - 0.5) * 0.014
+  wear_m = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(20.0, 3, seed=29), level=0.46, contrast=0.70, grunge_amount=0.38)
+  pbr(
+    color=col,
+    rough=tone | invert() | hist_range(pos=0.24, range=0.14),
+    metal=0.94,
+    height=h,
+    seed=19
+  )
+    | layer(color="#fae296", rough=0.14, metal=0.98, bump=0.010, mask=clamp(wear_m + smoothstep(0.45, 0.90, bent_ny) * 0.16, 0, 1))
+    | layer(color="#2e1e0b", rough=0.68, metal=0.35, mask=clamp(cavity * 0.76 + (1.0 - ao) * 0.26, 0, 0.78), opacity=0.78, color_blend="multiply")
+}
 
-material shrine_flagstone = pbr(color="#5d6166", rough=0.74, metal=0.02, seed=13)
-  | bump(0.032 * ridged(12, 3) + 0.020 * fbm(32, 3))
-  | layer(color="#4a4e53", rough=0.82, metal=0.0, mask=smoothstep(0.34, 0.72, warped(4.5, 0.6)) * 0.50)
-  | layer(color="#8d9196", rough=0.58, metal=0.0, bump=-0.02, mask=smoothstep(0.30, 0.66, edge_wear * (0.65 + 0.45 * fbm(14, 2))))
-  | coat(color="#202422", rough=0.94, mask=clamp(cavity * 0.75 + (1.0 - ao) * 0.25, 0, 0.82))
+material shrine_gravel {
+  top_m = smoothstep(0.76, 0.94, ny)
+  side_m = smoothstep(0.55, 0.20, ny)
+  rake = 0.5 + 0.5 * sin(z * 32.0)
+  pebble = voronoi(scale=58.0, jitter=0.95, gap=0.04, bevel=0.14, seed=5)
+  fine = fbm(44.0, 3, seed=7)
+  gravel_h = clamp(0.46 + (rake - 0.5) * 0.18 * top_m + (pebble.height - 0.85) * 0.08 + (fine - 0.5) * 0.04, 0.06, 0.96)
+  gravel_ao = height_ao(gravel_h, radius=3, strength=1.15)
+  speckle = clamp(pebble.cell_id * 0.58 + fine * 0.42, 0, 1)
+  gravel_col = speckle
+    | gradient([
+        (0.00, "#75726a"),
+        (0.24, "#aaa59b"),
+        (0.64, "#c9c4ba"),
+        (0.88, "#dcd7ce"),
+        (1.00, "#ebe7df")
+      ])
+    | hsl(light=(rake - 0.5) * 0.08 * top_m)
+    | blend("multiply", rgb(gravel_ao, gravel_ao, gravel_ao), opacity=0.45)
+  curb_grain = fbm(18.0, 3, seed=13)
+  curb_col = clamp(curb_grain * 0.65 + pebble.cell_id * 0.35, 0, 1) | gradient([
+    (0.00, "#31302d"),
+    (0.50, "#474540"),
+    (1.00, "#5e5b54")
+  ])
+  rim_wear = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(18.0, 3, seed=15), level=0.42, contrast=0.74, grunge_amount=0.45)
+  moss_n = fbm(9.0, 4, seed=29)
+  moss_det = ridged(18.0, 3, seed=31)
+  moss_m = clamp(top_m * smoothstep(0.18, 0.62, 1.0 - ao) * (0.42 + 0.72 * moss_n), 0, 1) | hist_scan(pos=0.48, contrast=0.72)
+  pbr(
+    color=gravel_col,
+    rough=speckle | invert() | hist_range(pos=0.88, range=0.14),
+    metal=0.0,
+    ao=gravel_ao,
+    height=gravel_h,
+    seed=5
+  )
+    | layer(color=curb_col, rough=0.84, metal=0.0, height=0.52 + (curb_grain - 0.5) * 0.05, mask=side_m)
+    | layer(color="#bdb8ae", rough=0.74, metal=0.0, mask=rim_wear * side_m, opacity=0.40)
+    | layer(
+        color=clamp(moss_n * 0.65 + moss_det * 0.35, 0, 1)
+          | gradient([
+              (0.00, "#192910"),
+              (0.45, "#2f491b"),
+              (1.00, "#506928")
+            ]),
+        rough=0.93,
+        metal=0.0,
+        height=clamp(0.45 + moss_n * 0.14 + moss_det * 0.08, 0, 1),
+        bump=moss_det * 0.03,
+        mask=moss_m,
+        blend="height",
+        height_contrast=0.82,
+        height_blend="max"
+      )
+    | layer(color="#24231f", rough=0.95, metal=0.0, mask=clamp(cavity * 0.62 + (1.0 - ao) * 0.24, 0, 0.72), opacity=0.65, color_blend="multiply")
+}
 
-material lantern_granite = pbr(color="#a9a499", rough=0.82, metal=0.0, seed=17)
-  | bump(0.034 * ridged(16, 3) + 0.024 * fbm(38, 3))
-  | layer(color="#888378", rough=0.86, metal=0.0, mask=smoothstep(0.35, 0.75, fbm(24, 3)) * 0.42)
-  | layer(color="#cdc8be", rough=0.66, metal=0.0, bump=-0.02, mask=smoothstep(0.32, 0.68, edge_wear * (0.65 + 0.45 * fbm(14, 2))))
-  | layer(color="#3f5d2c", rough=0.93, metal=0.0, bump=0.05 * fbm(28, 3), mask=smoothstep(0.55, 0.90, ny) * smoothstep(0.58, 0.84, by) * smoothstep(0.38, 0.76, fbm(6.5, 3)) * 0.85)
-  | coat(color="#262822", rough=0.94, mask=clamp(cavity * 0.72 + smoothstep(0.10, 0.0, by) * 0.30, 0, 0.82))
+material shrine_flagstone {
+  slabs = voronoi(scale=1.6, jitter=0.68, gap=0.014, bevel=0.045, seed=13)
+  erosion = fbm(10.0, 4, seed=17)
+  fine = fbm(28.0, 3, seed=23)
+  slab_h = slabs.height | slope_blur(erosion, intensity=0.018, samples=4, mode="min")
+  stone_ao = height_ao(slab_h, radius=3, strength=0.80)
+  stone_curv = height_curv(slab_h, radius=3, strength=0.60)
+  surf_h = clamp(0.48 + (slab_h - 0.85) * 0.22 + (erosion - 0.5) * 0.045 + (fine - 0.5) * 0.028, 0.14, 0.94)
+  col = clamp(erosion * 0.52 + fine * 0.28 + slab_h * 0.20, 0, 1)
+    | gradient([
+        (0.00, "#2c3138"),
+        (0.35, "#3e444d"),
+        (0.72, "#515862"),
+        (1.00, "#666e79")
+      ])
+    | hsl(
+        hue=(slabs.cell_id - 0.5) * 0.012,
+        sat=(slabs.cell_id - 0.5) * 0.035,
+        light=(slabs.cell_id - 0.5) * 0.075
+      )
+  wear_m = mask_edge_wear(curv=clamp(curvature + clamp(stone_curv, 0, 1) * 0.18, 0, 1), wear=edge_wear, grunge=erosion, level=0.40, contrast=0.76, grunge_amount=0.42)
+  moss_n = fbm(10.0, 4, seed=31)
+  moss_m = clamp(((1.0 - slabs.mask) * 0.65 + (1.0 - ao) * 0.42) * smoothstep(0.40, 0.88, bent_ny) * (0.40 + 0.65 * moss_n), 0, 1) | hist_scan(pos=0.38, contrast=0.78)
+  pbr(
+    color=col,
+    rough=clamp(erosion * 0.55 + fine * 0.45, 0, 1) | invert() | hist_range(pos=0.72, range=0.20),
+    metal=0.02,
+    ao=stone_ao,
+    height=surf_h,
+    seed=13
+  )
+    | layer(color="#838b96", rough=0.56, metal=0.0, bump=-0.010, mask=wear_m, opacity=0.48)
+    | layer(
+        color=moss_n | gradient([(0.00, "#1a2912"), (0.55, "#30481e"), (1.00, "#4c6429")]),
+        rough=0.93,
+        metal=0.0,
+        height=clamp(0.42 + moss_n * 0.12, 0, 1),
+        mask=moss_m,
+        blend="height",
+        height_contrast=0.84,
+        height_blend="max"
+      )
+    | layer(color="#1a1e1c", rough=0.94, metal=0.0, mask=clamp(cavity * 0.68 + (1.0 - ao) * 0.22, 0, 0.74), opacity=0.68, color_blend="multiply")
+}
 
-material garden_moss_rock = pbr(color="#686a64", rough=0.84, metal=0.0, seed=23)
-  | bump(0.055 * ridged(12, 3) + 0.028 * fbm(28, 3))
-  | layer(color="#91948c", rough=0.72, metal=0.0, mask=smoothstep(0.34, 0.70, edge_wear))
-  | layer(color="#395b27", rough=0.93, metal=0.0, bump=0.06 * fbm(24, 3), mask=smoothstep(0.45, 0.82, ny) * smoothstep(0.32, 0.70, fbm(5.5, 3)))
-  | coat(color="#1f251b", rough=0.95, mask=clamp(cavity * 0.74 + smoothstep(0.18, 0.0, by) * 0.45, 0, 0.86))
+material lantern_granite {
+  mineral = voronoi(scale=42.0, jitter=0.92, gap=0.015, bevel=0.08, seed=17)
+  weather = cracks(scale=4.5, width=0.018, depth=0.32, warp=0.48, oct=3, seed=21)
+  grain_n = fbm(22.0, 4, seed=25)
+  h = clamp(0.76 * weather.height + (mineral.height - 0.86) * 0.08 + (grain_n - 0.5) * 0.055, 0.25, 0.96)
+  micro_ao = height_ao(h, radius=3, strength=0.85)
+  tone = clamp(mineral.cell_id * 0.26 + grain_n * 0.52 + weather.height * 0.22, 0, 1)
+  col = tone
+    | gradient([
+        (0.00, "#757068"),
+        (0.32, "#9a958b"),
+        (0.70, "#bab4a8"),
+        (1.00, "#d7d2c7")
+      ])
+    | blend("multiply", rgb(micro_ao, micro_ao, micro_ao), opacity=0.28)
+  wear_m = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(16.0, 3, seed=27), level=0.42, contrast=0.74, grunge_amount=0.44)
+  moss_clump = fbm(5.2, 4, seed=31)
+  moss_det = ridged(16.0, 3, seed=33)
+  roof_up = smoothstep(0.64, 0.88, bent_ny) * smoothstep(0.54, 0.72, by)
+  moss_m = clamp(roof_up * (0.28 + 0.80 * moss_clump + weather.mask * 0.35), 0, 1) | hist_scan(pos=0.38, contrast=0.76)
+  pbr(
+    color=col,
+    rough=tone | invert() | hist_range(pos=0.80, range=0.16),
+    metal=0.0,
+    ao=micro_ao,
+    height=h,
+    seed=17
+  )
+    | layer(color="#e2ddd2", rough=0.64, metal=0.0, bump=-0.012, mask=wear_m, opacity=0.40)
+    | layer(
+        color=clamp(moss_clump * 0.65 + moss_det * 0.35, 0, 1)
+          | gradient([
+              (0.00, "#1c2c12"),
+              (0.45, "#2f491a"),
+              (0.82, "#456024"),
+              (1.00, "#5a722d")
+            ]),
+        rough=0.92,
+        metal=0.0,
+        height=clamp(0.54 + moss_clump * 0.16 + moss_det * 0.08, 0, 1),
+        bump=moss_det * 0.03,
+        mask=moss_m,
+        blend="height",
+        height_contrast=0.68,
+        height_blend="max"
+      )
+    | layer(
+        color="#262822",
+        rough=0.94,
+        metal=0.0,
+        mask=clamp(cavity * 0.65 + mask_ground(height=by, grunge=grain_n, reach=0.14, contrast=0.65) * 0.38, 0, 0.76),
+        opacity=0.65,
+        color_blend="multiply"
+      )
+}
 
-material washi_glow = pbr(color="#ffc266", rough=0.48, metal=0.0, seed=2)
-  | bump(0.014 * fbm(24, 3))
-  | emissive(color="#ff9422", strength=4.8, mask=0.72 + 0.28 * sin(by * 3.14159))
+material garden_moss_rock {
+  fissures = cracks(scale=3.6, width=0.040, depth=0.58, warp=0.52, oct=3, seed=23)
+  rock_n = fbm(11.0, 4, seed=27)
+  rock_r = ridged(13.0, 3, seed=29)
+  eroded_h = clamp((fissures.height | slope_blur(rock_n, intensity=0.032, samples=4, mode="min")) * 0.74 + rock_r * 0.12 + rock_n * 0.07, 0.10, 0.96)
+  rock_ao = height_ao(eroded_h, radius=4, strength=1.10)
+  rock_col = clamp(eroded_h * 0.50 + rock_n * 0.34 + fissures.cell_id * 0.16, 0, 1) | gradient([
+    (0.00, "#252926"),
+    (0.36, "#434944"),
+    (0.72, "#616760"),
+    (1.00, "#81877f")
+  ])
+  rock_mat = pbr(
+    color=rock_col,
+    rough=eroded_h | invert() | hist_range(pos=0.78, range=0.20),
+    metal=0.0,
+    ao=rock_ao,
+    height=eroded_h,
+    seed=23
+  )
+    | layer(color="#8f958c", rough=0.70, metal=0.0, mask=mask_edge_wear(curv=curvature, wear=edge_wear, grunge=rock_r, level=0.40, contrast=0.76), opacity=0.26)
+  moss_n = fbm(6.5, 4, seed=37)
+  moss_det = ridged(16.0, 3, seed=41)
+  moss_col = clamp(moss_n * 0.62 + moss_det * 0.38, 0, 1) | gradient([
+    (0.00, "#15230d"),
+    (0.38, "#284116"),
+    (0.75, "#425f21"),
+    (1.00, "#60782d")
+  ])
+  moss_mat = pbr(
+    color=moss_col,
+    rough=clamp(0.86 + (1.0 - moss_det) * 0.10, 0.80, 0.98),
+    metal=0.0,
+    height=clamp(0.50 + moss_n * 0.16 + moss_det * 0.08, 0, 1)
+  )
+  moss_m = clamp((smoothstep(0.24, 0.80, bent_ny) * 0.65 + fissures.mask * 0.48 + cavity * 0.30) * (0.38 + 0.72 * moss_n), 0, 1) | hist_scan(pos=0.47, contrast=0.72)
+  rock_mat
+    | mat_blend(moss_mat, mask=moss_m, blend="height", height_contrast=0.76, height_blend="max")
+    | smart_grime(amount=0.30, reach=0.20, color="#191e14", seed=43)
+}
+
+material washi_glow {
+  fibers = fbm(26.0, 4, seed=2) * 0.68 + ridged(42.0, 2, seed=5) * 0.32
+  thin = clamp(1.0 - thickness, 0, 1)
+  glow_t = clamp(thin * 0.62 + (1.0 - fibers) * 0.28 + sin(by * 3.14159) * 0.18, 0, 1)
+  paper_col = glow_t | gradient([
+    (0.00, "#d9781e"),
+    (0.45, "#f59d34"),
+    (0.82, "#ffbe59"),
+    (1.00, "#ffe08c")
+  ])
+  emit_col = glow_t | gradient([
+    (0.00, "#e05808"),
+    (0.45, "#ff7e1a"),
+    (0.82, "#ffb84d"),
+    (1.00, "#ffe28a")
+  ])
+  pbr(
+    color=paper_col,
+    rough=clamp(0.50 + fibers * 0.20, 0.44, 0.78),
+    metal=0.0,
+    height=0.50 + (fibers - 0.5) * 0.03,
+    emissive=emit_col,
+    emissive_strength=4.2 + glow_t * 3.6,
+    seed=2
+  )
+}
 
 # --- Parametric Curve & Ring Helpers ---
 def sori(t, lift) = lift * pow(abs(t), 2.35)

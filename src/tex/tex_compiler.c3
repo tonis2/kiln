@@ -1,0 +1,5212 @@
+<*
+ Typed Tex-Graph AST compiler targeting kiln's zero-allocation register bytecode VM.
+
+ Compiles `.kiln` material blocks (`material foo { ... }`), pipe expressions, multi-output
+ 3D pattern nodes, atomic value/color filters, 3D domain warps and tangent-plane slope blur,
+ 2D spatial anchor passes, sandboxed image nodes, user `def` macro expansions, and external
+ material reuse/blending into a self-contained `TexProgram`.
+*>
+module kiln::tex;
+
+import std::collections::list;
+import std::io::file;
+import std::io::path;
+import std::math;
+import std::math::vector;
+import image;
+import image::jpeg;
+import image::png;
+import kiln::kmath;
+import kiln::lang;
+import kiln::mesh;
+
+<* User or imported `def` macro descriptor visible during Tex-Graph compilation. *>
+struct TexMacroBinding
+{
+	<* Macro identifier name (borrowed during compilation). *>
+	String name;
+	<* Parsed AST program owning parameter definitions and body expression. *>
+	lang::Program* ast;
+	<* Starting offset in `ast.params`. *>
+	sz param_start;
+	<* Number of declared parameters. *>
+	sz param_count;
+	<* Body expression id inside `ast`. *>
+	lang::ExprId body;
+}
+
+<* Previously defined scene material visible for reuse or blending inside a Tex-Graph. *>
+struct TexMaterialBinding
+{
+	<* Material identifier name (borrowed during compilation). *>
+	String name;
+	<* Compiled procedural shader if available; `null` falls back to `flat`. *>
+	TexProgram* prog;
+	<* Flat PBR definition used when `prog == null`. *>
+	mesh::MaterialDef flat;
+}
+
+const int MAX_TEX_MACRO_DEPTH @local = 16;
+const int MAX_TEX_REEMIT_DEPTH @local = 16;
+const int MAX_TEX_INFER_DEPTH @local = 16;
+
+enum TexSymKind : char @local
+{
+	SYM_SCALAR,
+	SYM_COLOR,
+	SYM_PATTERN,
+	SYM_MATERIAL,
+	SYM_STRING,
+	SYM_AST_REF,
+}
+
+enum TexExprType : char @local
+{
+	TY_SCALAR,
+	TY_COLOR,
+	TY_PATTERN,
+	TY_MATERIAL,
+	TY_STRING,
+	TY_OTHER,
+}
+
+struct TexSym @local
+{
+	String name;
+	TexSymKind kind;
+	uint reg;
+	bool owns_mreg;
+	bool is_const;
+	bool has_alpha;
+	float const_scalar;
+	Vec4f const_color;
+	String str_val;
+	lang::Program* def_ast;
+	lang::ExprId def_expr;
+	sz def_sym_floor;
+	sz def_sym_limit;
+}
+
+struct TexCompiler @local
+{
+	lang::Program* ast;
+	TexProgram* prog;
+	TexBinding[] bindings;
+	TexMacroBinding[] macros;
+	TexMaterialBinding[] materials;
+	DString* err_out;
+	String base_dir;
+	String sandbox_root;
+	List {TexExprOp}* cur_buf;
+	bool uses_ctx;
+	bool cur_color_has_alpha;
+	sz cur_sstack;
+	sz cur_cstack;
+	List {TexSym} syms;
+	sz sym_floor;
+	sz sym_limit;
+	uint next_sreg;
+	uint next_creg;
+	uint next_preg;
+	ushort mreg_used;
+	int warp_depth;
+	int macro_depth;
+	int reemit_depth;
+	int infer_depth;
+}
+
+// --- Error & stack helpers ---
+
+fn void TexCompiler.fail(&self, lang::Expr* e, String msg)
+{
+	if (self.err_out == null) return;
+	self.err_out.clear();
+	self.err_out.appendf("%d:%d: %s", e.line, e.col, msg);
+}
+
+fn void TexCompiler.fail_at(&self, sz line, sz col, String msg)
+{
+	if (self.err_out == null) return;
+	self.err_out.clear();
+	self.err_out.appendf("%d:%d: %s", line, col, msg);
+}
+
+fn void TexCompiler.fail_fmt(&self, lang::Expr* e, String fmt, String arg)
+{
+	if (self.err_out == null) return;
+	self.err_out.clear();
+	self.err_out.appendf("%d:%d: ", e.line, e.col);
+	self.err_out.appendf(fmt, arg);
+}
+
+fn void? TexCompiler.push_sstack(&self, lang::Expr* e, sz delta)
+{
+	self.cur_sstack += delta;
+	if (self.cur_sstack > TEX_VM_STACK_CAP)
+	{
+		self.fail(e, "Texture expression exceeds maximum scalar VM stack depth (64)");
+		return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn void? TexCompiler.push_cstack(&self, lang::Expr* e, sz delta)
+{
+	self.cur_cstack += delta;
+	if (self.cur_cstack > TEX_VM_CSTACK_CAP)
+	{
+		self.fail(e, "Texture expression exceeds maximum color VM stack depth (16)");
+		return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn sz TexCompiler.emit(&self, TexExprOp ins)
+{
+	sz idx = self.cur_buf.len();
+	self.cur_buf.push(ins);
+	return idx;
+}
+
+// --- Register allocation & lookup ---
+
+fn uint? TexCompiler.alloc_sreg(&self, lang::Expr* e)
+{
+	if (self.next_sreg >= (uint)TEX_VM_SREG_CAP)
+	{
+		self.fail(e, "Material exceeds maximum scalar register limit (64)");
+		return TEX_COMPILE_ERROR~;
+	}
+	return self.next_sreg++;
+}
+
+fn uint? TexCompiler.alloc_creg(&self, lang::Expr* e)
+{
+	if (self.next_creg >= (uint)TEX_VM_CREG_CAP)
+	{
+		self.fail(e, "Material exceeds maximum color register limit (16)");
+		return TEX_COMPILE_ERROR~;
+	}
+	return self.next_creg++;
+}
+
+fn uint? TexCompiler.alloc_preg(&self, lang::Expr* e)
+{
+	if (self.next_preg >= (uint)TEX_VM_PREG_CAP)
+	{
+		self.fail(e, "Material exceeds maximum pattern register limit (16)");
+		return TEX_COMPILE_ERROR~;
+	}
+	return self.next_preg++;
+}
+
+fn uint? TexCompiler.alloc_mreg(&self, lang::Expr* e)
+{
+	for (uint i = 0; i < (uint)TEX_VM_MREG_CAP; i++)
+	{
+		ushort bit = (ushort)(1u << i);
+		if ((self.mreg_used & bit) == 0)
+		{
+			self.mreg_used |= bit;
+			return i;
+		}
+	}
+	self.fail(e, "Material exceeds maximum concurrent material register limit (16)");
+	return TEX_COMPILE_ERROR~;
+}
+
+fn void TexCompiler.free_mreg(&self, uint reg)
+{
+	if (reg < (uint)TEX_VM_MREG_CAP)
+	{
+		self.mreg_used &= ~(ushort)(1u << reg);
+	}
+}
+
+fn TexSym*? TexCompiler.find_sym(&self, String name)
+{
+	sz top = math::min(self.sym_limit, self.syms.len());
+	for (sz i = top - 1; i >= self.sym_floor; i--)
+	{
+		if (self.syms[i].name == name) return self.syms.get_ref(i);
+	}
+	return TEX_COMPILE_ERROR~;
+}
+
+fn TexBinding*? TexCompiler.find_binding(&self, String name)
+{
+	foreach (&b : self.bindings)
+	{
+		if (b.name == name) return b;
+	}
+	return TEX_COMPILE_ERROR~;
+}
+
+fn TexMacroBinding*? TexCompiler.find_macro(&self, String name)
+{
+	foreach (&m : self.macros)
+	{
+		if (m.name == name) return m;
+	}
+	return TEX_COMPILE_ERROR~;
+}
+
+fn TexMaterialBinding*? TexCompiler.find_material(&self, String name)
+{
+	foreach (&m : self.materials)
+	{
+		if (m.name == name) return m;
+	}
+	return TEX_COMPILE_ERROR~;
+}
+
+// --- Enum / string parsers ---
+
+fn String? TexCompiler.resolve_string_arg(&self, lang::ExprId id, String what, bool allow_ident = false)
+{
+	lang::Expr* e = self.ast.expr(id);
+	if (e.kind == STRING) return e.text;
+	if (e.kind == IDENT)
+	{
+		if (try sym = self.find_sym(e.name))
+		{
+			if (sym.kind == SYM_STRING) return sym.str_val;
+			if (sym.kind == SYM_AST_REF && self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
+			{
+				lang::Program* prev_ast = self.ast;
+				sz prev_floor = self.sym_floor;
+				sz prev_limit = self.sym_limit;
+				self.reemit_depth++;
+				self.ast = sym.def_ast;
+				self.sym_floor = sym.def_sym_floor;
+				self.sym_limit = sym.def_sym_limit;
+				defer
+				{
+					self.ast = prev_ast;
+					self.sym_floor = prev_floor;
+					self.sym_limit = prev_limit;
+					self.reemit_depth--;
+				}
+				return self.resolve_string_arg(sym.def_expr, what, allow_ident);
+			}
+		}
+		if (allow_ident) return e.name;
+	}
+	self.fail_fmt(e, "Expected string for %s", what);
+	return TEX_COMPILE_ERROR~;
+}
+
+fn TexBlendMode? TexCompiler.parse_blend_mode(&self, lang::Expr* e, String raw)
+{
+	char[32] buf;
+	if (raw.len == 0 || raw.len > buf.len)
+	{
+		self.fail_fmt(e, "Unknown blend mode '%s'", raw);
+		return TEX_COMPILE_ERROR~;
+	}
+	for (sz i = 0; i < raw.len; i++)
+	{
+		char c = raw[i];
+		if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+		buf[i] = c;
+	}
+	switch ((String)buf[:raw.len])
+	{
+		case "normal":
+		case "copy":
+			return NORMAL;
+		case "multiply":
+		case "mul":
+			return MULTIPLY;
+		case "screen":
+			return SCREEN;
+		case "overlay":
+			return OVERLAY;
+		case "soft_light":
+		case "softlight":
+			return SOFT_LIGHT;
+		case "add":
+		case "plus":
+			return ADD;
+		case "sub":
+		case "subtract":
+			return SUBTRACT;
+		case "min":
+		case "darken":
+			return MIN;
+		case "max":
+		case "lighten":
+			return MAX;
+		default:
+			self.fail_fmt(e, "Unknown blend mode '%s'", raw);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn TexHeightBlendMode? TexCompiler.parse_height_blend_mode(&self, lang::Expr* e, String raw)
+{
+	char[16] buf;
+	if (raw.len == 0 || raw.len > buf.len)
+	{
+		self.fail_fmt(e, "Unknown height_blend mode '%s'", raw);
+		return TEX_COMPILE_ERROR~;
+	}
+	for (sz i = 0; i < raw.len; i++)
+	{
+		char c = raw[i];
+		if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+		buf[i] = c;
+	}
+	switch ((String)buf[:raw.len])
+	{
+		case "replace": return REPLACE;
+		case "add":     return ADD;
+		case "max":     return MAX;
+		case "min":     return MIN;
+		default:
+			self.fail_fmt(e, "Unknown height_blend mode '%s' (expected replace, add, max, or min)", raw);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn TexSlopeBlurMode? TexCompiler.parse_slope_blur_mode(&self, lang::Expr* e, String raw)
+{
+	char[16] buf;
+	if (raw.len == 0 || raw.len > buf.len)
+	{
+		self.fail_fmt(e, "Unknown slope_blur mode '%s'", raw);
+		return TEX_COMPILE_ERROR~;
+	}
+	for (sz i = 0; i < raw.len; i++)
+	{
+		char c = raw[i];
+		if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+		buf[i] = c;
+	}
+	switch ((String)buf[:raw.len])
+	{
+		case "min":  return MIN;
+		case "max":  return MAX;
+		case "avg":
+		case "blur": return AVG;
+		default:
+			self.fail_fmt(e, "Unknown slope_blur mode '%s' (expected min, max, or avg)", raw);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn int? TexCompiler.parse_image_channel(&self, lang::Expr* e, String raw)
+{
+	char[16] buf;
+	if (raw.len == 0 || raw.len > buf.len)
+	{
+		self.fail_fmt(e, "Unknown image_gray channel '%s'", raw);
+		return TEX_COMPILE_ERROR~;
+	}
+	for (sz i = 0; i < raw.len; i++)
+	{
+		char c = raw[i];
+		if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+		buf[i] = c;
+	}
+	switch ((String)buf[:raw.len])
+	{
+		case "luma":
+		case "y":     return 0;
+		case "r":
+		case "red":   return 1;
+		case "g":
+		case "green": return 2;
+		case "b":
+		case "blue":  return 3;
+		case "a":
+		case "alpha": return 4;
+		default:
+			self.fail_fmt(e, "Unknown image_gray channel '%s' (expected luma, r, g, b, or a)", raw);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn int? TexCompiler.parse_image_mode(&self, lang::Expr* e, String raw)
+{
+	char[16] buf;
+	if (raw.len == 0 || raw.len > buf.len)
+	{
+		self.fail_fmt(e, "Unknown image projection mode '%s'", raw);
+		return TEX_COMPILE_ERROR~;
+	}
+	for (sz i = 0; i < raw.len; i++)
+	{
+		char c = raw[i];
+		if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+		buf[i] = c;
+	}
+	switch ((String)buf[:raw.len])
+	{
+		case "triplanar": return 0;
+		case "uv":        return 1;
+		default:
+			self.fail_fmt(e, "Unknown image mode '%s' (expected triplanar or uv)", raw);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn TexStripeAxis? TexCompiler.compile_stripe_axis(&self, lang::ExprId id)
+{
+	lang::Expr* e = self.ast.expr(id);
+	String raw = self.resolve_string_arg(id, "stripe axis", allow_ident: true)!;
+	if (raw.len == 0 || raw.len > 4)
+	{
+		self.fail_fmt(e, "Unknown stripe axis '%s'", raw);
+		return TEX_COMPILE_ERROR~;
+	}
+	char[4] buf;
+	for (sz i = 0; i < raw.len; i++)
+	{
+		char c = raw[i];
+		if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+		buf[i] = c;
+	}
+	switch ((String)buf[:raw.len])
+	{
+		case "x":  return RAW_X;
+		case "y":  return RAW_Y;
+		case "z":  return RAW_Z;
+		case "bx": return BBOX_X;
+		case "by": return BBOX_Y;
+		case "bz": return BBOX_Z;
+		default:
+			self.fail_fmt(e, "Unknown stripe axis '%s'", raw);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn Vec3f? TexCompiler.compile_dir_arg(&self, lang::ExprId id)
+{
+	lang::Expr* e = self.ast.expr(id);
+	if (e.kind == IDENT)
+	{
+		if (try sym = self.find_sym(e.name))
+		{
+			if (sym.kind == SYM_AST_REF && self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
+			{
+				lang::Program* prev_ast = self.ast;
+				sz prev_floor = self.sym_floor;
+				sz prev_limit = self.sym_limit;
+				self.reemit_depth++;
+				self.ast = sym.def_ast;
+				self.sym_floor = sym.def_sym_floor;
+				self.sym_limit = sym.def_sym_limit;
+				defer
+				{
+					self.ast = prev_ast;
+					self.sym_floor = prev_floor;
+					self.sym_limit = prev_limit;
+					self.reemit_depth--;
+				}
+				return self.compile_dir_arg(sym.def_expr);
+			}
+			if (sym.kind == SYM_STRING)
+			{
+				return self.parse_dir_string(e, sym.str_val);
+			}
+		}
+		return self.parse_dir_string(e, e.name);
+	}
+	if (e.kind == STRING)
+	{
+		return self.parse_dir_string(e, e.text);
+	}
+	if (e.kind == UNARY && e.unary.op == NEG)
+	{
+		Vec3f inner = self.compile_dir_arg(e.unary.operand)!;
+		return { -inner.x, -inner.y, -inner.z };
+	}
+	if (e.kind == TUPLE)
+	{
+		lang::ExprId[] elems = self.ast.expr_arg_slice(e.elems.elem_start, e.elems.elem_count);
+		if (elems.len != 3)
+		{
+			self.fail(e, "dir_warp(dir=...) tuple must have 3 components (x, y, z)");
+			return TEX_COMPILE_ERROR~;
+		}
+		TexExprRef rx = self.compile_scalar(elems[0])!;
+		TexExprRef ry = self.compile_scalar(elems[1])!;
+		TexExprRef rz = self.compile_scalar(elems[2])!;
+		if (!rx.is_const || !ry.is_const || !rz.is_const)
+		{
+			self.fail(e, "dir_warp(dir=...) components must be constant numbers");
+			return TEX_COMPILE_ERROR~;
+		}
+		Vec3f d = kmath::vec3f_safe_norm({ rx.const_val, ry.const_val, rz.const_val });
+		if (d.dot(d) < 0.5f) return { 0.0f, -1.0f, 0.0f };
+		return d;
+	}
+	self.fail(e, "dir_warp(dir=...) expects a 3-tuple (x, y, z) or axis (x, y, z)");
+	return TEX_COMPILE_ERROR~;
+}
+
+fn Vec3f? TexCompiler.parse_dir_string(&self, lang::Expr* e, String raw)
+{
+	switch (raw)
+	{
+		case "x": case "+x": case "X": return { 1.0f, 0.0f, 0.0f };
+		case "-x": case "-X":          return { -1.0f, 0.0f, 0.0f };
+		case "y": case "+y": case "Y": return { 0.0f, 1.0f, 0.0f };
+		case "-y": case "-Y":          return { 0.0f, -1.0f, 0.0f };
+		case "z": case "+z": case "Z": return { 0.0f, 0.0f, 1.0f };
+		case "-z": case "-Z":          return { 0.0f, 0.0f, -1.0f };
+		default:
+			self.fail_fmt(e, "Unknown dir_warp direction '%s'", raw);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn bool is_shader_builtin_scalar_ident(String name) @local
+{
+	switch (name)
+	{
+		case "x": case "y": case "z":
+		case "bx": case "by": case "bz":
+		case "nx": case "ny": case "nz":
+		case "bent_nx": case "bent_ny": case "bent_nz":
+		case "ao": case "thickness":
+		case "edge_wear": case "wear":
+		case "cavity": case "curvature": case "curv":
+		case "u": case "v":
+		case "pi": case "PI":
+			return true;
+		default:
+			return false;
+	}
+}
+
+fn bool is_pattern_callee(String name) @local
+{
+	switch (name)
+	{
+		case "tile_grid":
+		case "voronoi":
+		case "planks":
+		case "cracks":
+			return true;
+		default:
+			return false;
+	}
+}
+
+fn bool is_material_stage_callee(String name) @local
+{
+	switch (name)
+	{
+		case "layer":
+		case "coat":
+		case "bump":
+		case "stripe":
+		case "weave":
+		case "checker":
+		case "bricks":
+		case "hex":
+		case "panel_lines":
+		case "emissive":
+		case "alpha":
+		case "image":
+		case "tex":
+		case "mat_blend":
+			return true;
+		default:
+			return false;
+	}
+}
+
+fn TexSymKind expr_type_to_sym_kind(TexExprType t) @local
+{
+	switch (t)
+	{
+		case TY_SCALAR:   return SYM_SCALAR;
+		case TY_COLOR:    return SYM_COLOR;
+		case TY_PATTERN:  return SYM_PATTERN;
+		case TY_MATERIAL: return SYM_MATERIAL;
+		case TY_STRING:   return SYM_STRING;
+		case TY_OTHER:    return SYM_AST_REF;
+	}
+}
+
+// --- Static expression type inference ---
+
+fn TexExprType TexCompiler.infer_macro_call_type(&self, TexMacroBinding* m, lang::CallArg[] args, bool has_piped, TexExprType piped_ty)
+{
+	if (self.infer_depth >= MAX_TEX_INFER_DEPTH) return TY_SCALAR;
+	self.infer_depth++;
+	defer self.infer_depth--;
+
+	lang::ParamDef[] params = m.ast.param_slice(m.param_start, m.param_count);
+	sz saved_syms_len = self.syms.len();
+	lang::Program* prev_ast = self.ast;
+	sz prev_floor = self.sym_floor;
+	sz prev_limit = self.sym_limit;
+
+	// Infer caller argument types first in the caller's lexical scope.
+	TexExprType[32] arg_types;
+	bool[32] arg_set;
+	sz pos_idx = 0;
+	if (has_piped && params.len > 0 && pos_idx < 32)
+	{
+		arg_types[0] = piped_ty;
+		arg_set[0] = true;
+		pos_idx = 1;
+	}
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos_idx < params.len && pos_idx < 32)
+			{
+				arg_types[pos_idx] = self.infer_expr_type(arg.value);
+				arg_set[pos_idx] = true;
+			}
+			pos_idx++;
+		}
+		else
+		{
+			foreach (pi, p : params)
+			{
+				if (p.name == arg.name && pi < 32)
+				{
+					arg_types[pi] = self.infer_expr_type(arg.value);
+					arg_set[pi] = true;
+					break;
+				}
+			}
+		}
+	}
+
+	sz new_floor = self.syms.len();
+	self.ast = m.ast;
+	self.sym_floor = new_floor;
+	self.sym_limit = new_floor;
+	defer
+	{
+		while (self.syms.len() > saved_syms_len) (void)self.syms.pop();
+		self.ast = prev_ast;
+		self.sym_floor = prev_floor;
+		self.sym_limit = prev_limit;
+	}
+
+	foreach (pi, p : params)
+	{
+		TexExprType pt = TY_SCALAR;
+		if (pi < 32 && arg_set[pi])
+		{
+			pt = arg_types[pi];
+		}
+		else if (p.default_value != lang::NO_EXPR)
+		{
+			pt = self.infer_expr_type(p.default_value);
+		}
+		self.syms.push({ .name = p.name, .kind = expr_type_to_sym_kind(pt) });
+		self.sym_limit = self.syms.len();
+	}
+
+	return self.infer_expr_type(m.body);
+}
+
+fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
+{
+	if (self.infer_depth >= MAX_TEX_INFER_DEPTH) return TY_SCALAR;
+	lang::Expr* e = self.ast.expr(id);
+
+	switch (e.kind)
+	{
+		case NUMBER:
+		case BOOL:
+		case UNARY:
+		case BINARY:
+		case FIELD:
+			return TY_SCALAR;
+
+		case STRING:
+			if (@ok(kmath::parse_hex_color(e.text))) return TY_COLOR;
+			return TY_STRING;
+
+		case TUPLE:
+			return (e.elems.elem_count == 3 || e.elems.elem_count == 4) ? TY_COLOR : TY_OTHER;
+
+		case LIST:
+		case LIST_COMP:
+		case INDEX:
+			return TY_OTHER;
+
+		case TERNARY:
+			self.infer_depth++;
+			TexExprType t = self.infer_expr_type(e.ternary.then_expr);
+			self.infer_depth--;
+			return t == TY_COLOR ? TY_COLOR : TY_SCALAR;
+
+		case IDENT:
+			if (try sym = self.find_sym(e.name))
+			{
+				switch (sym.kind)
+				{
+					case SYM_SCALAR:   return TY_SCALAR;
+					case SYM_COLOR:    return TY_COLOR;
+					case SYM_PATTERN:  return TY_PATTERN;
+					case SYM_MATERIAL: return TY_MATERIAL;
+					case SYM_STRING:   return TY_STRING;
+					case SYM_AST_REF:
+						lang::Program* prev_ast = self.ast;
+						sz prev_floor = self.sym_floor;
+						sz prev_limit = self.sym_limit;
+						self.infer_depth++;
+						self.ast = sym.def_ast;
+						self.sym_floor = sym.def_sym_floor;
+						self.sym_limit = sym.def_sym_limit;
+						TexExprType t = self.infer_expr_type(sym.def_expr);
+						self.ast = prev_ast;
+						self.sym_floor = prev_floor;
+						self.sym_limit = prev_limit;
+						self.infer_depth--;
+						return t;
+				}
+			}
+			if (is_shader_builtin_scalar_ident(e.name)) return TY_SCALAR;
+			if (@ok(self.find_material(e.name))) return TY_MATERIAL;
+			if (try b = self.find_binding(e.name)) return b.is_color ? TY_COLOR : TY_SCALAR;
+			return TY_SCALAR;
+
+		case CALL:
+			String callee = e.call.callee;
+			if (is_pattern_callee(callee)) return TY_PATTERN;
+			switch (callee)
+			{
+				case "pbr":
+				case "preset":
+				case "material":
+				case "mat_blend":
+					return TY_MATERIAL;
+				case "rgb":
+				case "rgba":
+				case "gradient":
+				case "hsl":
+				case "tint":
+				case "image_color":
+					return TY_COLOR;
+				case "blend":
+				case "warp":
+				case "dir_warp":
+				case "slope_blur":
+				case "lerp":
+				case "mix":
+					lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
+					if (args.len > 0)
+					{
+						self.infer_depth++;
+						TexExprType t = self.infer_expr_type(args[0].value);
+						self.infer_depth--;
+						return t == TY_COLOR ? TY_COLOR : TY_SCALAR;
+					}
+					return TY_SCALAR;
+				default:
+					if (try m = self.find_macro(callee))
+					{
+						lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
+						return self.infer_macro_call_type(m, args, false, TY_SCALAR);
+					}
+					return TY_SCALAR;
+			}
+
+		case PIPE:
+			self.infer_depth++;
+			TexExprType lhs_ty = self.infer_expr_type(e.pipe.left);
+			self.infer_depth--;
+			lang::Expr* rhs = self.ast.expr(e.pipe.right);
+			if (rhs.kind != CALL) return lhs_ty;
+			String callee = rhs.call.callee;
+			if (is_material_stage_callee(callee)) return TY_MATERIAL;
+			switch (callee)
+			{
+				case "gradient":
+				case "hsl":
+				case "tint":
+					return TY_COLOR;
+				case "invert":
+				case "levels":
+				case "hist_scan":
+				case "hist_range":
+				case "curve":
+				case "blur":
+				case "sharpen":
+				case "height_curv":
+				case "height_ao":
+				case "bevel_map":
+					return TY_SCALAR;
+				case "blend":
+				case "warp":
+				case "dir_warp":
+				case "slope_blur":
+					return lhs_ty == TY_COLOR ? TY_COLOR : TY_SCALAR;
+				default:
+					if (try m = self.find_macro(callee))
+					{
+						lang::CallArg[] args = self.ast.call_arg_slice(rhs.call.arg_start, rhs.call.arg_count);
+						return self.infer_macro_call_type(m, args, true, lhs_ty);
+					}
+					return lhs_ty;
+			}
+
+		case BLOCK:
+			self.infer_depth++;
+			sz saved_syms = self.syms.len();
+			sz saved_limit = self.sym_limit;
+			defer
+			{
+				while (self.syms.len() > saved_syms) (void)self.syms.pop();
+				self.sym_limit = saved_limit;
+				self.infer_depth--;
+			}
+			lang::StmtId[] stmts = self.ast.block_stmt_slice(e.block.stmt_start, e.block.stmt_count);
+			foreach (sid : stmts)
+			{
+				lang::Stmt st = *self.ast.stmt(sid);
+				if (st.kind == ASSIGN)
+				{
+					TexExprType at = self.infer_expr_type(st.assign.value);
+					self.syms.push({ .name = st.assign.name, .kind = expr_type_to_sym_kind(at) });
+					self.sym_limit = self.syms.len();
+				}
+			}
+			return self.infer_expr_type(e.block.result);
+	}
+}
+
+// --- Image path resolution & loading (sandbox-enforced) ---
+
+fn bool tex_has_parent_segment(String raw) @local
+{
+	sz seg_start = 0;
+	for (sz i = 0; i <= raw.len; i++)
+	{
+		if (i < raw.len && raw[i] != '/' && raw[i] != '\\') continue;
+		if (i - seg_start == 2 && raw[seg_start] == '.' && raw[seg_start + 1] == '.')
+		{
+			return true;
+		}
+		seg_start = i + 1;
+	}
+	return false;
+}
+
+fn bool tex_path_is_within(String target, String root) @local
+{
+	String r = root;
+	while (r.len > 1 && (r[^1] == '/' || r[^1] == '\\')) r = r[:r.len - 1];
+	if (r.len == 1 && (r[0] == '/' || r[0] == '\\'))
+	{
+		return target.len > 1 && (target[0] == '/' || target[0] == '\\');
+	}
+	if (target.len <= r.len || !target.starts_with(r)) return false;
+	char sep = target[r.len];
+	return sep == '/' || sep == '\\';
+}
+
+fn void? TexCompiler.resolve_image_path(&self, lang::Expr* e, String raw_path, DString* out)
+{
+	if (raw_path.len == 0)
+	{
+		self.fail(e, "image() path cannot be empty");
+		return TEX_COMPILE_ERROR~;
+	}
+	foreach (ch : raw_path)
+	{
+		if (ch == '\0')
+		{
+			self.fail(e, "image() path cannot contain NUL bytes");
+			return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	if (self.sandbox_root.len > 0)
+	{
+		if (tex_has_parent_segment(raw_path))
+		{
+			self.fail_fmt(e, "Cannot load image '%s': '..' segments are not allowed under sandbox root", raw_path);
+			return TEX_COMPILE_ERROR~;
+		}
+		if (raw_path[0] == '/' || raw_path[0] == '\\')
+		{
+			self.fail_fmt(e, "Cannot load image '%s': absolute paths are not allowed under sandbox root", raw_path);
+			return TEX_COMPILE_ERROR~;
+		}
+		@pool()
+		{
+			Path? root_abs = self.sandbox_root.to_absolute_path(tmem);
+			if (catch root_abs)
+			{
+				self.fail_fmt(e, "Invalid sandbox root '%s'", self.sandbox_root);
+				return TEX_COMPILE_ERROR~;
+			}
+			Path? raw_norm = path::tnew(raw_path);
+			if (catch raw_norm)
+			{
+				self.fail_fmt(e, "Invalid image path '%s'", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+			if (raw_norm.is_absolute() ?? false)
+			{
+				self.fail_fmt(e, "Cannot load image '%s': absolute paths are not allowed under sandbox root", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+
+			Path base_p = root_abs;
+			if (self.base_dir.len > 0)
+			{
+				if (try b_abs = self.base_dir.to_absolute_path(tmem))
+				{
+					if ((String)b_abs == (String)root_abs || tex_path_is_within((String)b_abs, (String)root_abs))
+					{
+						base_p = b_abs;
+					}
+				}
+			}
+
+			Path? joined = base_p.tappend((String)raw_norm);
+			if (catch joined)
+			{
+				self.fail_fmt(e, "Invalid image path '%s'", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+			String target_str = (String)joined;
+			if (!tex_path_is_within(target_str, (String)root_abs))
+			{
+				self.fail_fmt(e, "Cannot load image '%s': path escapes sandbox root", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+			if (!file::exists(target_str))
+			{
+				self.fail_fmt(e, "Cannot load image '%s': file not found", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+			out.clear();
+			out.append_string(target_str);
+		};
+		return;
+	}
+
+	bool found = false;
+	@pool()
+	{
+		Path? raw_norm = path::tnew(raw_path);
+		bool is_abs = @ok(raw_norm) ? (raw_norm.is_absolute() ?? false) : false;
+		if (!is_abs && self.base_dir.len > 0)
+		{
+			if (try bp = path::tnew(self.base_dir))
+			{
+				if (try full = bp.tappend(raw_path))
+				{
+					if (file::exists((String)full))
+					{
+						out.clear();
+						out.append_string((String)full);
+						found = true;
+					}
+				}
+			}
+		}
+		if (!found && file::exists(raw_path))
+		{
+			out.clear();
+			out.append_string(raw_path);
+			found = true;
+		}
+	};
+	if (!found)
+	{
+		self.fail_fmt(e, "Cannot load image '%s': file not found", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn char[]? image_to_rgba8(image::Image* img, Allocator allocator) @local
+{
+	if (img.bit_depth == 8) return img.to_rgba(allocator);
+	if (img.bit_depth != 16) return TEX_COMPILE_ERROR~;
+
+	sz pixel_count = (sz)img.width * (sz)img.height;
+	char[] out = alloc::new_array(allocator, char, pixel_count * 4);
+	switch (img.format)
+	{
+		case RGBA:
+			for (sz p = 0; p < pixel_count; p++)
+			{
+				out[p * 4 + 0] = img.pixels[p * 8 + 0];
+				out[p * 4 + 1] = img.pixels[p * 8 + 2];
+				out[p * 4 + 2] = img.pixels[p * 8 + 4];
+				out[p * 4 + 3] = img.pixels[p * 8 + 6];
+			}
+		case RGB:
+			for (sz p = 0; p < pixel_count; p++)
+			{
+				out[p * 4 + 0] = img.pixels[p * 6 + 0];
+				out[p * 4 + 1] = img.pixels[p * 6 + 2];
+				out[p * 4 + 2] = img.pixels[p * 6 + 4];
+				out[p * 4 + 3] = 0xff;
+			}
+		case GRAYSCALE:
+			for (sz p = 0; p < pixel_count; p++)
+			{
+				char g = img.pixels[p * 2];
+				out[p * 4 : 3] = g;
+				out[p * 4 + 3] = 0xff;
+			}
+		case GRAYSCALE_ALPHA:
+			for (sz p = 0; p < pixel_count; p++)
+			{
+				out[p * 4 : 3] = img.pixels[p * 4];
+				out[p * 4 + 3] = img.pixels[p * 4 + 2];
+			}
+	}
+	return out;
+}
+
+fn TexImage? TexCompiler.load_tex_image(&self, lang::Expr* e, String raw_path)
+{
+	DString resolved;
+	resolved.init(self.prog.allocator, 128);
+	defer resolved.free();
+	self.resolve_image_path(e, raw_path, &resolved)!;
+
+	char[]? raw_bytes = file::load(self.prog.allocator, resolved.str_view());
+	if (catch raw_bytes)
+	{
+		self.fail_fmt(e, "Cannot read image '%s'", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+	defer alloc::free(self.prog.allocator, raw_bytes);
+
+	image::Image? decoded;
+	if (raw_bytes.len >= 8
+		&& raw_bytes[0] == 0x89 && raw_bytes[1] == 'P' && raw_bytes[2] == 'N' && raw_bytes[3] == 'G')
+	{
+		decoded = image::png::load_bytes(raw_bytes, self.prog.allocator);
+	}
+	else if (raw_bytes.len >= 2 && raw_bytes[0] == 0xFF && raw_bytes[1] == 0xD8)
+	{
+		decoded = image::jpeg::load_bytes(raw_bytes, self.prog.allocator);
+	}
+	else
+	{
+		self.fail_fmt(e, "Unsupported image format for '%s' (expected PNG or JPEG)", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+
+	if (catch decoded)
+	{
+		self.fail_fmt(e, "Failed to decode image '%s'", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+	defer decoded.free();
+
+	if (decoded.width == 0 || decoded.height == 0)
+	{
+		self.fail_fmt(e, "Image '%s' has empty dimensions", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+
+	char[]? rgba = image_to_rgba8(&decoded, self.prog.allocator);
+	if (catch rgba)
+	{
+		self.fail_fmt(e, "Unsupported bit depth in image '%s'", raw_path);
+		return TEX_COMPILE_ERROR~;
+	}
+
+	return {
+		.allocator = self.prog.allocator,
+		.width = decoded.width,
+		.height = decoded.height,
+		.rgba = rgba,
+	};
+}
+
+// --- Code slice relocation & commit ---
+
+fn TexExprRef TexCompiler.commit_code_slice(&self, List {TexExprOp}* local_ops)
+{
+	sz base = self.prog.code.len();
+	TexExprOp[] view = local_ops.array_view();
+	foreach (op : view)
+	{
+		TexExprOp reloc = op;
+		if (reloc.op == JUMP || reloc.op == JUMP_IF_FALSE || reloc.op == JUMP_IF_TRUE)
+		{
+			reloc.target += (int)base;
+		}
+		self.prog.code.push(reloc);
+	}
+	return {
+		.valid = true,
+		.is_const = false,
+		.start = (uint)base,
+		.len = (uint)view.len,
+	};
+}
+
+fn TexExprRef? TexCompiler.compile_scalar(&self, lang::ExprId id)
+{
+	List {TexExprOp} local_ops;
+	local_ops.init(self.prog.allocator);
+	defer local_ops.free();
+
+	List {TexExprOp}* prev_buf = self.cur_buf;
+	bool prev_uses_ctx = self.uses_ctx;
+	sz prev_sstack = self.cur_sstack;
+	sz prev_cstack = self.cur_cstack;
+
+	self.cur_buf = &local_ops;
+	self.uses_ctx = false;
+	self.cur_sstack = 0;
+	self.cur_cstack = 0;
+	defer
+	{
+		self.cur_buf = prev_buf;
+		self.uses_ctx = prev_uses_ctx;
+		self.cur_sstack = prev_sstack;
+		self.cur_cstack = prev_cstack;
+	}
+
+	self.emit_scalar_node(id)!;
+
+	if (!self.uses_ctx)
+	{
+		float val = eval_const_scalar_ops(self.prog, local_ops.array_view());
+		return {
+			.valid = true,
+			.is_const = true,
+			.const_val = val,
+		};
+	}
+
+	self.prog.is_procedural = true;
+	return self.commit_code_slice(&local_ops);
+}
+
+fn TexColorVal? TexCompiler.compile_color(&self, lang::ExprId id)
+{
+	List {TexExprOp} local_ops;
+	local_ops.init(self.prog.allocator);
+	defer local_ops.free();
+
+	List {TexExprOp}* prev_buf = self.cur_buf;
+	bool prev_uses_ctx = self.uses_ctx;
+	bool prev_has_alpha = self.cur_color_has_alpha;
+	sz prev_sstack = self.cur_sstack;
+	sz prev_cstack = self.cur_cstack;
+
+	self.cur_buf = &local_ops;
+	self.uses_ctx = false;
+	self.cur_color_has_alpha = false;
+	self.cur_sstack = 0;
+	self.cur_cstack = 0;
+	defer
+	{
+		self.cur_buf = prev_buf;
+		self.uses_ctx = prev_uses_ctx;
+		self.cur_color_has_alpha = prev_has_alpha;
+		self.cur_sstack = prev_sstack;
+		self.cur_cstack = prev_cstack;
+	}
+
+	sz saved_colors = self.prog.const_colors.len();
+	sz saved_grads = self.prog.gradients.len();
+	sz saved_setups = self.prog.setup_ops.len();
+
+	self.emit_color_node(id)!;
+	bool has_alpha = self.cur_color_has_alpha;
+
+	if (!self.uses_ctx)
+	{
+		Vec4f col = eval_const_color_ops(self.prog, local_ops.array_view());
+		if (self.prog.setup_ops.len() == saved_setups)
+		{
+			while (self.prog.const_colors.len() > saved_colors) (void)self.prog.const_colors.pop();
+			while (self.prog.gradients.len() > saved_grads) (void)self.prog.gradients.pop();
+		}
+		return {
+			.valid = true,
+			.has_alpha = has_alpha,
+			.is_dynamic = false,
+			.const_color = col,
+		};
+	}
+
+	self.prog.is_procedural = true;
+	TexExprRef ref = self.commit_code_slice(&local_ops);
+	return {
+		.valid = true,
+		.has_alpha = has_alpha,
+		.is_dynamic = true,
+		.expr = ref,
+	};
+}
+
+// --- Pattern emission ---
+
+fn void? TexCompiler.emit_pattern_call(&self, lang::Expr* e, int pat_slot, int field_idx)
+{
+	lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
+	String callee = e.call.callee;
+	self.uses_ctx = true;
+
+	switch (callee)
+	{
+		case "tile_grid":
+			lang::ExprId[7] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[7] defs = { 4.0f, 2.0f, 0.5f, 0.05f, 0.08f, 0.25f, 0.0f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 7) { self.fail(e, "Too many arguments to 'tile_grid'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "scale":   idx = 0;
+						case "ratio":   idx = 1;
+						case "stagger": idx = 2;
+						case "gap":     idx = 3;
+						case "bevel":   idx = 4;
+						case "vary":    idx = 5;
+						case "seed":    idx = 6;
+						default:
+							self.fail_fmt(e, "Unknown tile_grid() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 7; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= (pat_slot >= 0 ? 7 : 6);
+			self.emit({ .op = EVAL_TILE_GRID, .target = pat_slot, .aux = field_idx });
+
+		case "voronoi":
+			lang::ExprId[5] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[5] defs = { 4.0f, 0.9f, 0.06f, 0.10f, 0.0f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 5) { self.fail(e, "Too many arguments to 'voronoi'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "scale":  idx = 0;
+						case "jitter": idx = 1;
+						case "gap":    idx = 2;
+						case "bevel":  idx = 3;
+						case "seed":   idx = 4;
+						default:
+							self.fail_fmt(e, "Unknown voronoi() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 5; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= (pat_slot >= 0 ? 5 : 4);
+			self.emit({ .op = EVAL_VORONOI, .target = pat_slot, .aux = field_idx });
+
+		case "planks":
+			lang::ExprId[8] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[8] defs = { 3.0f, 5.0f, 0.35f, 0.03f, 0.06f, 0.30f, 1.0f, 0.0f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 8) { self.fail(e, "Too many arguments to 'planks'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "scale":   idx = 0;
+						case "ratio":   idx = 1;
+						case "stagger": idx = 2;
+						case "gap":     idx = 3;
+						case "bevel":   idx = 4;
+						case "vary":    idx = 5;
+						case "grain":   idx = 6;
+						case "seed":    idx = 7;
+						default:
+							self.fail_fmt(e, "Unknown planks() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 8; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= (pat_slot >= 0 ? 8 : 7);
+			self.emit({ .op = EVAL_PLANKS, .target = pat_slot, .aux = field_idx });
+
+		case "cracks":
+			lang::ExprId[6] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[6] defs = { 3.0f, 0.04f, 0.80f, 0.45f, 3.0f, 0.0f };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 6) { self.fail(e, "Too many arguments to 'cracks'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "scale":    idx = 0;
+						case "width":    idx = 1;
+						case "depth":    idx = 2;
+						case "warp":
+						case "warp_amt": idx = 3;
+						case "oct":
+						case "octaves":  idx = 4;
+						case "seed":     idx = 5;
+						default:
+							self.fail_fmt(e, "Unknown cracks() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			for (sz i = 0; i < 6; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= (pat_slot >= 0 ? 6 : 5);
+			self.emit({ .op = EVAL_CRACKS, .target = pat_slot, .aux = field_idx });
+
+		default:
+			self.fail_fmt(e, "Expected pattern generator, got '%s'", callee);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn void? TexCompiler.emit_pattern_expr(&self, lang::ExprId id, int pat_slot, int field_idx)
+{
+	lang::Expr* e = self.ast.expr(id);
+	if (e.kind == CALL && is_pattern_callee(e.call.callee))
+	{
+		self.emit_pattern_call(e, pat_slot, field_idx)!;
+		return;
+	}
+	if (e.kind == CALL)
+	{
+		if (try m = self.find_macro(e.call.callee))
+		{
+			lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
+			self.expand_macro_as_pattern(e, m, args, pat_slot, field_idx)!;
+			return;
+		}
+	}
+	if (e.kind == IDENT)
+	{
+		if (try sym = self.find_sym(e.name))
+		{
+			if (sym.kind == SYM_PATTERN && pat_slot < 0 && self.warp_depth == 0)
+			{
+				self.uses_ctx = true;
+				self.push_sstack(e, 1)!;
+				self.emit({ .op = LOAD_PAT_FIELD, .target = (int)sym.reg, .aux = field_idx });
+				return;
+			}
+			if ((sym.kind == SYM_PATTERN || sym.kind == SYM_AST_REF) && sym.def_ast != null && sym.def_expr != lang::NO_EXPR)
+			{
+				if (self.reemit_depth >= MAX_TEX_REEMIT_DEPTH)
+				{
+					self.fail(e, "Maximum expression re-emission depth exceeded");
+					return TEX_COMPILE_ERROR~;
+				}
+				lang::Program* prev_ast = self.ast;
+				sz prev_floor = self.sym_floor;
+				sz prev_limit = self.sym_limit;
+				self.reemit_depth++;
+				self.ast = sym.def_ast;
+				self.sym_floor = sym.def_sym_floor;
+				self.sym_limit = sym.def_sym_limit;
+				defer
+				{
+					self.ast = prev_ast;
+					self.sym_floor = prev_floor;
+					self.sym_limit = prev_limit;
+					self.reemit_depth--;
+				}
+				self.emit_pattern_expr(sym.def_expr, pat_slot, field_idx)!;
+				return;
+			}
+		}
+	}
+	if (e.kind == BLOCK)
+	{
+		sz saved_syms = self.syms.len();
+		sz saved_limit = self.sym_limit;
+		defer
+		{
+			while (self.syms.len() > saved_syms) (void)self.syms.pop();
+			self.sym_limit = saved_limit;
+		}
+		self.compile_block_stmts(e)!;
+		self.emit_pattern_expr(e.block.result, pat_slot, field_idx)!;
+		return;
+	}
+	self.fail(e, "Expected a pattern node (tile_grid, voronoi, planks, or cracks)");
+	return TEX_COMPILE_ERROR~;
+}
+
+// --- Gradient & Curve stop table compilation ---
+
+fn lang::Expr*? TexCompiler.resolve_list_expr(&self, lang::ExprId id, lang::Program** out_ast, sz* out_floor, sz* out_limit)
+{
+	lang::Expr* e = self.ast.expr(id);
+	if (e.kind == LIST)
+	{
+		*out_ast = self.ast;
+		*out_floor = self.sym_floor;
+		*out_limit = self.sym_limit;
+		return e;
+	}
+	if (e.kind == IDENT)
+	{
+		if (try sym = self.find_sym(e.name))
+		{
+			if (sym.kind == SYM_AST_REF && self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
+			{
+				lang::Program* prev_ast = self.ast;
+				sz prev_floor = self.sym_floor;
+				sz prev_limit = self.sym_limit;
+				self.reemit_depth++;
+				self.ast = sym.def_ast;
+				self.sym_floor = sym.def_sym_floor;
+				self.sym_limit = sym.def_sym_limit;
+				defer
+				{
+					self.ast = prev_ast;
+					self.sym_floor = prev_floor;
+					self.sym_limit = prev_limit;
+					self.reemit_depth--;
+				}
+				return self.resolve_list_expr(sym.def_expr, out_ast, out_floor, out_limit);
+			}
+		}
+	}
+	self.fail(e, "Expected a list of (pos, value) stop tuples");
+	return TEX_COMPILE_ERROR~;
+}
+
+fn void? TexCompiler.compile_curve_stops(&self, lang::ExprId stops_id, int* out_start, int* out_len)
+{
+	lang::Program* list_ast;
+	sz list_floor;
+	sz list_limit;
+	lang::Expr* le = self.resolve_list_expr(stops_id, &list_ast, &list_floor, &list_limit)!;
+
+	lang::Program* prev_ast = self.ast;
+	sz prev_floor = self.sym_floor;
+	sz prev_limit = self.sym_limit;
+	self.ast = list_ast;
+	self.sym_floor = list_floor;
+	self.sym_limit = list_limit;
+	defer
+	{
+		self.ast = prev_ast;
+		self.sym_floor = prev_floor;
+		self.sym_limit = prev_limit;
+	}
+
+	lang::ExprId[] items = self.ast.expr_arg_slice(le.elems.elem_start, le.elems.elem_count);
+	if (items.len == 0)
+	{
+		self.fail(le, "curve() requires at least 1 (x, y) control point");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	List {CurvePoint} pts;
+	pts.init(self.prog.allocator, items.len);
+	defer pts.free();
+
+	foreach (item_id : items)
+	{
+		lang::Expr* te = self.ast.expr(item_id);
+		if (te.kind != TUPLE || te.elems.elem_count != 2)
+		{
+			self.fail(te, "curve() stops must be (x, y) 2-tuples");
+			return TEX_COMPILE_ERROR~;
+		}
+		lang::ExprId[] pair = self.ast.expr_arg_slice(te.elems.elem_start, 2);
+		TexExprRef px = self.compile_scalar(pair[0])!;
+		TexExprRef py = self.compile_scalar(pair[1])!;
+		if (!px.is_const || !py.is_const)
+		{
+			self.fail(te, "curve() control points must be constant numbers");
+			return TEX_COMPILE_ERROR~;
+		}
+		pts.push({ .x = px.const_val, .y = py.const_val });
+	}
+
+	// Insertion sort ascending by `x` so `curve_remap_f` can scan monotonically.
+	for (sz i = 1; i < pts.len(); i++)
+	{
+		CurvePoint key = pts[i];
+		sz j = i;
+		while (j > 0 && pts[j - 1].x > key.x)
+		{
+			pts[j] = pts[j - 1];
+			j--;
+		}
+		pts[j] = key;
+	}
+
+	*out_start = (int)self.prog.curves.len();
+	*out_len = (int)pts.len();
+	self.prog.curves.push_all(pts.array_view());
+}
+
+fn void? TexCompiler.compile_gradient_stops(&self, lang::ExprId stops_id, int* out_start, int* out_len, bool* out_has_alpha)
+{
+	lang::Program* list_ast;
+	sz list_floor;
+	sz list_limit;
+	lang::Expr* le = self.resolve_list_expr(stops_id, &list_ast, &list_floor, &list_limit)!;
+
+	lang::Program* prev_ast = self.ast;
+	sz prev_floor = self.sym_floor;
+	sz prev_limit = self.sym_limit;
+	self.ast = list_ast;
+	self.sym_floor = list_floor;
+	self.sym_limit = list_limit;
+	defer
+	{
+		self.ast = prev_ast;
+		self.sym_floor = prev_floor;
+		self.sym_limit = prev_limit;
+	}
+
+	lang::ExprId[] items = self.ast.expr_arg_slice(le.elems.elem_start, le.elems.elem_count);
+	if (items.len == 0)
+	{
+		self.fail(le, "gradient() requires at least 1 (pos, color) stop");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	List {GradientStop} stops;
+	stops.init(self.prog.allocator, items.len);
+	defer stops.free();
+
+	bool any_alpha = false;
+	foreach (item_id : items)
+	{
+		lang::Expr* te = self.ast.expr(item_id);
+		if (te.kind != TUPLE || te.elems.elem_count != 2)
+		{
+			self.fail(te, "gradient() stops must be (pos, color) 2-tuples");
+			return TEX_COMPILE_ERROR~;
+		}
+		lang::ExprId[] pair = self.ast.expr_arg_slice(te.elems.elem_start, 2);
+		TexExprRef pos_r = self.compile_scalar(pair[0])!;
+		if (!pos_r.is_const)
+		{
+			self.fail(te, "gradient() stop positions must be constant numbers");
+			return TEX_COMPILE_ERROR~;
+		}
+		TexColorVal col_r = self.compile_color(pair[1])!;
+		if (col_r.is_dynamic)
+		{
+			self.fail(te, "gradient() stop colors must be constant colors");
+			return TEX_COMPILE_ERROR~;
+		}
+		if (col_r.has_alpha) any_alpha = true;
+		stops.push({ .pos = pos_r.const_val, .color = col_r.const_color });
+	}
+
+	for (sz i = 1; i < stops.len(); i++)
+	{
+		GradientStop key = stops[i];
+		sz j = i;
+		while (j > 0 && stops[j - 1].pos > key.pos)
+		{
+			stops[j] = stops[j - 1];
+			j--;
+		}
+		stops[j] = key;
+	}
+
+	*out_start = (int)self.prog.gradients.len();
+	*out_len = (int)stops.len();
+	*out_has_alpha = any_alpha;
+	self.prog.gradients.push_all(stops.array_view());
+}
+
+// --- 3D Warp & 2D Spatial Pass emission ---
+
+fn void? TexCompiler.emit_warp_call(
+	&self,
+	lang::Expr* e,
+	lang::CallArg[] args,
+	bool has_piped,
+	lang::ExprId piped_expr,
+	bool is_color)
+{
+	String callee = e.call.callee;
+	self.uses_ctx = true;
+
+	lang::ExprId target_id = has_piped ? piped_expr : lang::NO_EXPR;
+	lang::ExprId field_a_id = lang::NO_EXPR;
+	lang::ExprId field_b_id = lang::NO_EXPR;
+	lang::ExprId field_c_id = lang::NO_EXPR;
+	lang::ExprId intensity_id = lang::NO_EXPR;
+	lang::ExprId dir_id = lang::NO_EXPR;
+	lang::ExprId samples_id = lang::NO_EXPR;
+	lang::ExprId mode_id = lang::NO_EXPR;
+
+	if (callee == "warp")
+	{
+		// Distinguish 2-arg scalar warp `warp(target, field, intensity=0.05)`
+		// from 4-arg vec3 warp `warp(target, dx, dy, dz, intensity=0.05)`.
+		lang::ExprId[5] pos_args;
+		sz npos = 0;
+		bool has_vec_kw = false;
+		foreach (arg : args)
+		{
+			if (arg.name.len == 0)
+			{
+				if (npos >= 5) { self.fail(e, "Too many arguments to 'warp'"); return TEX_COMPILE_ERROR~; }
+				pos_args[npos++] = arg.value;
+			}
+			else
+			{
+				switch (arg.name)
+				{
+					case "target":    target_id = arg.value;
+					case "field":     field_a_id = arg.value;
+					case "dx":        field_a_id = arg.value; has_vec_kw = true;
+					case "dy":        field_b_id = arg.value; has_vec_kw = true;
+					case "dz":        field_c_id = arg.value; has_vec_kw = true;
+					case "intensity":
+					case "strength":
+					case "amount":    intensity_id = arg.value;
+					default:
+						self.fail_fmt(e, "Unknown warp() argument '%s'", arg.name);
+						return TEX_COMPILE_ERROR~;
+				}
+			}
+		}
+
+		sz p = 0;
+		if (target_id == lang::NO_EXPR && p < npos) target_id = pos_args[p++];
+		sz rem = npos - p;
+		bool is_vec3 = has_vec_kw || rem >= 3;
+		if (is_vec3)
+		{
+			if (field_a_id == lang::NO_EXPR && p < npos) field_a_id = pos_args[p++];
+			if (field_b_id == lang::NO_EXPR && p < npos) field_b_id = pos_args[p++];
+			if (field_c_id == lang::NO_EXPR && p < npos) field_c_id = pos_args[p++];
+			if (intensity_id == lang::NO_EXPR && p < npos) intensity_id = pos_args[p++];
+		}
+		else
+		{
+			if (field_a_id == lang::NO_EXPR && p < npos) field_a_id = pos_args[p++];
+			if (intensity_id == lang::NO_EXPR && p < npos) intensity_id = pos_args[p++];
+		}
+		if (p < npos) { self.fail(e, "Too many positional arguments to 'warp'"); return TEX_COMPILE_ERROR~; }
+		if (target_id == lang::NO_EXPR || field_a_id == lang::NO_EXPR)
+		{
+			self.fail(e, "warp() requires target and warp field arguments");
+			return TEX_COMPILE_ERROR~;
+		}
+		if (is_vec3 && (field_b_id == lang::NO_EXPR || field_c_id == lang::NO_EXPR))
+		{
+			self.fail(e, "3D vector warp() requires dx, dy, and dz field arguments");
+			return TEX_COMPILE_ERROR~;
+		}
+
+		TexWarpDesc desc;
+		desc.intensity = intensity_id != lang::NO_EXPR
+			? self.compile_scalar(intensity_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 0.05f };
+
+		// Re-emit local bindings inside target so warped pos_stack takes effect.
+		self.warp_depth++;
+		if (is_color)
+		{
+			TexColorVal tc = self.compile_color(target_id)!;
+			if (!tc.is_dynamic)
+			{
+				// Constant color target is unaffected by warp; materialize on cstack via PUSH_COLOR.
+				int cidx = (int)self.prog.const_colors.len();
+				self.prog.const_colors.push(tc.const_color);
+				sz start = self.prog.code.len();
+				self.prog.code.push({ .op = PUSH_COLOR, .target = cidx });
+				desc.target = { .valid = true, .is_const = false, .start = (uint)start, .len = 1 };
+			}
+			else
+			{
+				desc.target = tc.expr;
+			}
+			if (tc.has_alpha) self.cur_color_has_alpha = true;
+		}
+		else
+		{
+			desc.target = self.compile_scalar(target_id)!;
+		}
+		if (!is_vec3)
+		{
+			// Scalar gradient warp differentiates field_a across 4 tetrahedral pos_stack taps.
+			desc.field_a = self.compile_scalar(field_a_id)!;
+			desc.kind = is_color ? WARP_COLOR_SCALAR : WARP_SCALAR_FIELD;
+		}
+		self.warp_depth--;
+
+		if (is_vec3)
+		{
+			desc.field_a = self.compile_scalar(field_a_id)!;
+			desc.field_b = self.compile_scalar(field_b_id)!;
+			desc.field_c = self.compile_scalar(field_c_id)!;
+			desc.kind = is_color ? WARP_COLOR_VEC3 : WARP_VEC3_FIELD;
+		}
+
+		int widx = (int)self.prog.warps.len();
+		self.prog.warps.push(desc);
+		if (is_color) { self.push_cstack(e, 1)!; } else { self.push_sstack(e, 1)!; }
+		self.emit({ .op = EVAL_WARP, .target = widx });
+		return;
+	}
+
+	if (callee == "dir_warp")
+	{
+		sz pos = 0;
+		foreach (arg : args)
+		{
+			if (arg.name.len == 0)
+			{
+				if (target_id == lang::NO_EXPR && pos == 0) { target_id = arg.value; pos++; }
+				else if (field_a_id == lang::NO_EXPR) { field_a_id = arg.value; pos++; }
+				else if (dir_id == lang::NO_EXPR) { dir_id = arg.value; pos++; }
+				else if (intensity_id == lang::NO_EXPR) { intensity_id = arg.value; pos++; }
+				else { self.fail(e, "Too many positional arguments to 'dir_warp'"); return TEX_COMPILE_ERROR~; }
+			}
+			else
+			{
+				switch (arg.name)
+				{
+					case "target":        target_id = arg.value;
+					case "field":
+					case "intensity_map": field_a_id = arg.value;
+					case "dir":           dir_id = arg.value;
+					case "intensity":
+					case "strength":
+					case "amount":        intensity_id = arg.value;
+					default:
+						self.fail_fmt(e, "Unknown dir_warp() argument '%s'", arg.name);
+						return TEX_COMPILE_ERROR~;
+				}
+			}
+		}
+		if (target_id == lang::NO_EXPR || field_a_id == lang::NO_EXPR)
+		{
+			self.fail(e, "dir_warp() requires target and field arguments");
+			return TEX_COMPILE_ERROR~;
+		}
+
+		TexWarpDesc desc = {
+			.kind = is_color ? DIR_WARP_COLOR : DIR_WARP_SCALAR,
+			.dir = dir_id != lang::NO_EXPR ? self.compile_dir_arg(dir_id)! : (Vec3f){ 0.0f, -1.0f, 0.0f },
+			.field_a = self.compile_scalar(field_a_id)!,
+			.intensity = intensity_id != lang::NO_EXPR
+				? self.compile_scalar(intensity_id)!
+				: (TexExprRef){ .valid = true, .is_const = true, .const_val = 0.08f },
+		};
+
+		self.warp_depth++;
+		if (is_color)
+		{
+			TexColorVal tc = self.compile_color(target_id)!;
+			if (!tc.is_dynamic)
+			{
+				int cidx = (int)self.prog.const_colors.len();
+				self.prog.const_colors.push(tc.const_color);
+				sz start = self.prog.code.len();
+				self.prog.code.push({ .op = PUSH_COLOR, .target = cidx });
+				desc.target = { .valid = true, .is_const = false, .start = (uint)start, .len = 1 };
+			}
+			else
+			{
+				desc.target = tc.expr;
+			}
+			if (tc.has_alpha) self.cur_color_has_alpha = true;
+		}
+		else
+		{
+			desc.target = self.compile_scalar(target_id)!;
+		}
+		self.warp_depth--;
+
+		int widx = (int)self.prog.warps.len();
+		self.prog.warps.push(desc);
+		if (is_color) { self.push_cstack(e, 1)!; } else { self.push_sstack(e, 1)!; }
+		self.emit({ .op = EVAL_WARP, .target = widx });
+		return;
+	}
+
+	// slope_blur(target, slope, intensity=0.05, samples=4, mode="min")
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (target_id == lang::NO_EXPR && pos == 0) { target_id = arg.value; pos++; }
+			else if (field_a_id == lang::NO_EXPR) { field_a_id = arg.value; pos++; }
+			else if (intensity_id == lang::NO_EXPR) { intensity_id = arg.value; pos++; }
+			else if (samples_id == lang::NO_EXPR) { samples_id = arg.value; pos++; }
+			else if (mode_id == lang::NO_EXPR) { mode_id = arg.value; pos++; }
+			else { self.fail(e, "Too many positional arguments to 'slope_blur'"); return TEX_COMPILE_ERROR~; }
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "target":    target_id = arg.value;
+				case "slope":
+				case "field":     field_a_id = arg.value;
+				case "intensity":
+				case "strength":  intensity_id = arg.value;
+				case "samples":   samples_id = arg.value;
+				case "mode":      mode_id = arg.value;
+				default:
+					self.fail_fmt(e, "Unknown slope_blur() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+			}
+		}
+	}
+	if (target_id == lang::NO_EXPR || field_a_id == lang::NO_EXPR)
+	{
+		self.fail(e, "slope_blur() requires target and slope field arguments");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	int samples = 4;
+	if (samples_id != lang::NO_EXPR)
+	{
+		TexExprRef sr = self.compile_scalar(samples_id)!;
+		if (!sr.is_const)
+		{
+			self.fail(e, "slope_blur(samples=...) must be a constant number");
+			return TEX_COMPILE_ERROR~;
+		}
+		samples = math::clamp((int)math::round(sr.const_val), 1, 8);
+	}
+	TexSlopeBlurMode smode = MIN;
+	if (mode_id != lang::NO_EXPR)
+	{
+		String mstr = self.resolve_string_arg(mode_id, "slope_blur mode")!;
+		smode = self.parse_slope_blur_mode(self.ast.expr(mode_id), mstr)!;
+	}
+
+	TexWarpDesc desc = {
+		.kind = is_color ? SLOPE_BLUR_COLOR : SLOPE_BLUR_SCALAR,
+		.intensity = intensity_id != lang::NO_EXPR
+			? self.compile_scalar(intensity_id)!
+			: (TexExprRef){ .valid = true, .is_const = true, .const_val = 0.05f },
+		.samples = samples,
+		.mode = smode,
+	};
+
+	// Both target and slope field must re-evaluate at shifted pos_stack coordinates.
+	self.warp_depth++;
+	if (is_color)
+	{
+		TexColorVal tc = self.compile_color(target_id)!;
+		if (!tc.is_dynamic)
+		{
+			int cidx = (int)self.prog.const_colors.len();
+			self.prog.const_colors.push(tc.const_color);
+			sz start = self.prog.code.len();
+			self.prog.code.push({ .op = PUSH_COLOR, .target = cidx });
+			desc.target = { .valid = true, .is_const = false, .start = (uint)start, .len = 1 };
+		}
+		else
+		{
+			desc.target = tc.expr;
+		}
+		if (tc.has_alpha) self.cur_color_has_alpha = true;
+	}
+	else
+	{
+		desc.target = self.compile_scalar(target_id)!;
+	}
+	desc.field_a = self.compile_scalar(field_a_id)!;
+	self.warp_depth--;
+
+	int widx = (int)self.prog.warps.len();
+	self.prog.warps.push(desc);
+	if (is_color) { self.push_cstack(e, 1)!; } else { self.push_sstack(e, 1)!; }
+	self.emit({ .op = EVAL_WARP, .target = widx });
+}
+
+fn void? TexCompiler.emit_spatial_call(
+	&self,
+	lang::Expr* e,
+	lang::CallArg[] args,
+	bool has_piped,
+	lang::ExprId piped_expr)
+{
+	String callee = e.call.callee;
+	SpatialOpKind op;
+	float def_radius = 2.0f;
+	switch (callee)
+	{
+		case "blur":        op = BLUR; def_radius = 2.0f;
+		case "sharpen":     op = SHARPEN; def_radius = 2.0f;
+		case "height_curv": op = HEIGHT_CURV; def_radius = 3.0f;
+		case "height_ao":   op = HEIGHT_AO; def_radius = 4.0f;
+		case "bevel_map":   op = BEVEL_MAP; def_radius = 3.0f;
+		default: unreachable();
+	}
+
+	lang::ExprId input_id = has_piped ? piped_expr : lang::NO_EXPR;
+	lang::ExprId radius_id = lang::NO_EXPR;
+	lang::ExprId strength_id = lang::NO_EXPR;
+
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (input_id == lang::NO_EXPR && pos == 0) { input_id = arg.value; pos++; }
+			else if (radius_id == lang::NO_EXPR) { radius_id = arg.value; pos++; }
+			else if (strength_id == lang::NO_EXPR && (op == SHARPEN || op == HEIGHT_CURV || op == HEIGHT_AO))
+			{
+				strength_id = arg.value;
+				pos++;
+			}
+			else
+			{
+				self.fail_fmt(e, "Too many positional arguments to '%s'", callee);
+				return TEX_COMPILE_ERROR~;
+			}
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "input":
+				case "h":
+				case "mask":
+				case "x":
+					input_id = arg.value;
+				case "radius":
+					radius_id = arg.value;
+				case "strength":
+				case "amount":
+					if (op == BLUR || op == BEVEL_MAP)
+					{
+						self.fail_fmt(e, "Unknown spatial filter argument '%s'", arg.name);
+						return TEX_COMPILE_ERROR~;
+					}
+					strength_id = arg.value;
+				default:
+					self.fail_fmt(e, "Unknown spatial filter argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+			}
+		}
+	}
+
+	if (input_id == lang::NO_EXPR)
+	{
+		self.fail_fmt(e, "'%s' requires an input scalar expression", callee);
+		return TEX_COMPILE_ERROR~;
+	}
+
+	float radius = def_radius;
+	if (radius_id != lang::NO_EXPR)
+	{
+		TexExprRef rr = self.compile_scalar(radius_id)!;
+		if (!rr.is_const)
+		{
+			self.fail_fmt(e, "%s(radius=...) must be a constant number", callee);
+			return TEX_COMPILE_ERROR~;
+		}
+		radius = math::clamp(rr.const_val, 1.0f, 32.0f);
+	}
+
+	float strength = 1.0f;
+	if (strength_id != lang::NO_EXPR)
+	{
+		TexExprRef sr = self.compile_scalar(strength_id)!;
+		if (!sr.is_const)
+		{
+			self.fail_fmt(e, "%s(strength=...) must be a constant number", callee);
+			return TEX_COMPILE_ERROR~;
+		}
+		strength = math::max(0.0f, sr.const_val);
+	}
+
+	// Inside a 3D warp or fallback re-emission, evaluate the scalar input directly instead of
+	// allocating a duplicate 2D UV spatial pass.
+	if (self.warp_depth > 0)
+	{
+		self.emit_scalar_node(input_id)!;
+		return;
+	}
+
+	TexExprRef input_ref = self.compile_scalar(input_id)!;
+	TexExprRef fallback_ref;
+	if (op == HEIGHT_CURV || op == HEIGHT_AO)
+	{
+		self.warp_depth++;
+		fallback_ref = self.compile_scalar(input_id)!;
+		self.warp_depth--;
+	}
+
+	uint pass_idx = (uint)self.prog.spatial_passes.len();
+	self.prog.spatial_passes.push({
+		.op = op,
+		.input_expr = input_ref,
+		.fallback_expr = fallback_ref,
+		.setup_count = (uint)self.prog.setup_ops.len(),
+		.radius = radius,
+		.strength = strength,
+		.out_slot = pass_idx,
+	});
+
+	self.uses_ctx = true;
+	self.prog.is_procedural = true;
+	self.push_sstack(e, 1)!;
+	self.emit({ .op = READ_BUF, .target = (int)pass_idx });
+}
+
+// --- Scalar expression compiler ---
+
+fn void? TexCompiler.require_pos_args(&self, lang::Expr* e, lang::CallArg[] args, sz min_n, sz max_n)
+{
+	if (args.len < min_n || args.len > max_n)
+	{
+		self.fail_fmt(e, "Wrong number of arguments to '%s'", e.call.callee);
+		return TEX_COMPILE_ERROR~;
+	}
+	foreach (a : args)
+	{
+		if (a.name.len > 0)
+		{
+			self.fail_fmt(e, "Scalar function '%s' expects positional arguments", e.call.callee);
+			return TEX_COMPILE_ERROR~;
+		}
+	}
+}
+
+fn void? TexCompiler.emit_noise_call(&self, lang::Expr* e, lang::CallArg[] args)
+{
+	String fn_name = e.call.callee;
+	self.uses_ctx = true;
+
+	switch (fn_name)
+	{
+		case "perlin":
+		case "worley":
+		case "worley_edge":
+		case "scratches":
+			lang::ExprId sc_id = lang::NO_EXPR;
+			lang::ExprId seed_id = lang::NO_EXPR;
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { sc_id = arg.value; }
+					else if (pos == 1) { seed_id = arg.value; }
+					else { self.fail_fmt(e, "Too many arguments to '%s'", fn_name); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else if (arg.name == "scale") { sc_id = arg.value; }
+				else if (arg.name == "seed")  { seed_id = arg.value; }
+				else
+				{
+					self.fail_fmt(e, "Unknown noise argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (sc_id == lang::NO_EXPR) { self.fail_fmt(e, "'%s' requires a scale argument", fn_name); return TEX_COMPILE_ERROR~; }
+			self.emit_scalar_node(sc_id)!;
+			if (seed_id != lang::NO_EXPR) { self.emit_scalar_node(seed_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+			self.cur_sstack--;
+			TexOpKind op = fn_name == "perlin" ? NOISE_PERLIN
+				: (fn_name == "worley" ? NOISE_WORLEY
+				: (fn_name == "worley_edge" ? NOISE_WORLEY_EDGE : NOISE_SCRATCHES));
+			self.emit({ .op = op });
+
+		case "fbm":
+		case "ridged":
+			lang::ExprId sc_id = lang::NO_EXPR;
+			lang::ExprId oct_id = lang::NO_EXPR;
+			lang::ExprId seed_id = lang::NO_EXPR;
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { sc_id = arg.value; }
+					else if (pos == 1) { oct_id = arg.value; }
+					else if (pos == 2) { seed_id = arg.value; }
+					else { self.fail_fmt(e, "Too many arguments to '%s'", fn_name); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else if (arg.name == "scale") { sc_id = arg.value; }
+				else if (arg.name == "octaves" || arg.name == "oct") { oct_id = arg.value; }
+				else if (arg.name == "seed") { seed_id = arg.value; }
+				else
+				{
+					self.fail_fmt(e, "Unknown noise argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (sc_id == lang::NO_EXPR) { self.fail_fmt(e, "'%s' requires a scale argument", fn_name); return TEX_COMPILE_ERROR~; }
+			self.emit_scalar_node(sc_id)!;
+			if (oct_id != lang::NO_EXPR) { self.emit_scalar_node(oct_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 4.0f }); }
+			if (seed_id != lang::NO_EXPR) { self.emit_scalar_node(seed_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+			self.cur_sstack -= 2;
+			self.emit({ .op = fn_name == "fbm" ? NOISE_FBM : NOISE_RIDGED });
+
+		case "warped":
+			lang::ExprId sc_id = lang::NO_EXPR;
+			lang::ExprId str_id = lang::NO_EXPR;
+			lang::ExprId seed_id = lang::NO_EXPR;
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { sc_id = arg.value; }
+					else if (pos == 1) { str_id = arg.value; }
+					else if (pos == 2) { seed_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'warped'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else if (arg.name == "scale") { sc_id = arg.value; }
+				else if (arg.name == "strength" || arg.name == "warp") { str_id = arg.value; }
+				else if (arg.name == "seed") { seed_id = arg.value; }
+				else
+				{
+					self.fail_fmt(e, "Unknown warped() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (sc_id == lang::NO_EXPR) { self.fail(e, "'warped' requires a scale argument"); return TEX_COMPILE_ERROR~; }
+			self.emit_scalar_node(sc_id)!;
+			if (str_id != lang::NO_EXPR) { self.emit_scalar_node(str_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.65f }); }
+			if (seed_id != lang::NO_EXPR) { self.emit_scalar_node(seed_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+			self.cur_sstack -= 2;
+			self.emit({ .op = NOISE_WARPED });
+
+		case "brushed":
+			lang::ExprId[3] s_id = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			lang::ExprId seed_id = lang::NO_EXPR;
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos < 3) { s_id[pos] = arg.value; }
+					else if (pos == 3) { seed_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'brushed'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else if (arg.name == "seed") { seed_id = arg.value; }
+				else
+				{
+					self.fail_fmt(e, "Unknown brushed() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (s_id[0] == lang::NO_EXPR || s_id[1] == lang::NO_EXPR || s_id[2] == lang::NO_EXPR)
+			{
+				self.fail(e, "'brushed' requires 3 axis scale arguments (sx, sy, sz)");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(s_id[0])!;
+			self.emit_scalar_node(s_id[1])!;
+			self.emit_scalar_node(s_id[2])!;
+			if (seed_id != lang::NO_EXPR) { self.emit_scalar_node(seed_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+			self.cur_sstack -= 3;
+			self.emit({ .op = NOISE_BRUSHED });
+
+		case "drips":
+			lang::ExprId sc_id = lang::NO_EXPR;
+			lang::ExprId stretch_id = lang::NO_EXPR;
+			lang::ExprId seed_id = lang::NO_EXPR;
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { sc_id = arg.value; }
+					else if (pos == 1) { stretch_id = arg.value; }
+					else if (pos == 2) { seed_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'drips'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else if (arg.name == "scale") { sc_id = arg.value; }
+				else if (arg.name == "stretch") { stretch_id = arg.value; }
+				else if (arg.name == "seed") { seed_id = arg.value; }
+				else
+				{
+					self.fail_fmt(e, "Unknown drips() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (sc_id != lang::NO_EXPR) { self.emit_scalar_node(sc_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 4.0f }); }
+			if (stretch_id != lang::NO_EXPR) { self.emit_scalar_node(stretch_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 1.0f }); }
+			if (seed_id != lang::NO_EXPR) { self.emit_scalar_node(seed_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+			self.cur_sstack -= 2;
+			self.emit({ .op = NOISE_DRIPS });
+
+		case "cell_id":
+			lang::ExprId sc_id = lang::NO_EXPR;
+			lang::ExprId seed_id = lang::NO_EXPR;
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { sc_id = arg.value; }
+					else if (pos == 1) { seed_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'cell_id'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else if (arg.name == "scale") { sc_id = arg.value; }
+				else if (arg.name == "seed") { seed_id = arg.value; }
+				else
+				{
+					self.fail_fmt(e, "Unknown cell_id() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (sc_id != lang::NO_EXPR) { self.emit_scalar_node(sc_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 4.0f }); }
+			if (seed_id != lang::NO_EXPR) { self.emit_scalar_node(seed_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+			self.cur_sstack--;
+			self.emit({ .op = NOISE_CELL_ID });
+
+		default:
+			unreachable();
+	}
+}
+
+fn void? TexCompiler.emit_scalar_call_or_pipe(
+	&self,
+	lang::Expr* e,
+	bool has_piped,
+	lang::ExprId piped_expr)
+{
+	lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
+	String fn_name = e.call.callee;
+
+	// Scalar value filters supporting both direct and piped invocation.
+	switch (fn_name)
+	{
+		case "invert":
+			lang::ExprId x_id = has_piped ? piped_expr : lang::NO_EXPR;
+			if (!has_piped)
+			{
+				if (args.len != 1 || args[0].name.len > 0)
+				{
+					self.fail(e, "invert() expects 1 scalar argument (or piped value)");
+					return TEX_COMPILE_ERROR~;
+				}
+				x_id = args[0].value;
+			}
+			else if (args.len != 0)
+			{
+				self.fail(e, "invert() takes no extra arguments when piped");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(x_id)!;
+			self.emit({ .op = FN_INVERT });
+			return;
+
+		case "levels":
+			lang::ExprId[6] slots = { has_piped ? piped_expr : lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[6] defs = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 6) { self.fail(e, "Too many arguments to 'levels'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "x":
+						case "v":        idx = 0;
+						case "in_low":   idx = 1;
+						case "in_high":  idx = 2;
+						case "gamma":    idx = 3;
+						case "out_low":  idx = 4;
+						case "out_high": idx = 5;
+						default:
+							self.fail_fmt(e, "Unknown levels() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			if (slots[0] == lang::NO_EXPR) { self.fail(e, "levels() requires an input value"); return TEX_COMPILE_ERROR~; }
+			for (sz i = 0; i < 6; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= 5;
+			self.emit({ .op = FN_LEVELS });
+			return;
+
+		case "hist_scan":
+			lang::ExprId[3] slots = { has_piped ? piped_expr : lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[3] defs = { 0.0f, 0.5f, 0.5f };
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 3) { self.fail(e, "Too many arguments to 'hist_scan'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "x":
+						case "v":        idx = 0;
+						case "pos":
+						case "position": idx = 1;
+						case "contrast": idx = 2;
+						default:
+							self.fail_fmt(e, "Unknown hist_scan() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			if (slots[0] == lang::NO_EXPR) { self.fail(e, "hist_scan() requires an input value"); return TEX_COMPILE_ERROR~; }
+			for (sz i = 0; i < 3; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= 2;
+			self.emit({ .op = FN_HIST_SCAN });
+			return;
+
+		case "hist_range":
+			lang::ExprId[3] slots = { has_piped ? piped_expr : lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			float[3] defs = { 0.0f, 0.5f, 0.5f };
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					if (pos >= 3) { self.fail(e, "Too many arguments to 'hist_range'"); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "x":
+						case "v":        idx = 0;
+						case "pos":
+						case "position": idx = 1;
+						case "range":    idx = 2;
+						default:
+							self.fail_fmt(e, "Unknown hist_range() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			if (slots[0] == lang::NO_EXPR) { self.fail(e, "hist_range() requires an input value"); return TEX_COMPILE_ERROR~; }
+			for (sz i = 0; i < 3; i++)
+			{
+				if (slots[i] != lang::NO_EXPR) { self.emit_scalar_node(slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = defs[i] }); }
+			}
+			self.cur_sstack -= 2;
+			self.emit({ .op = FN_HIST_RANGE });
+			return;
+
+		case "curve":
+			lang::ExprId x_id = has_piped ? piped_expr : lang::NO_EXPR;
+			lang::ExprId stops_id = lang::NO_EXPR;
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { x_id = arg.value; }
+					else if (pos == 1) { stops_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'curve'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else if (arg.name == "x" || arg.name == "v") { x_id = arg.value; }
+				else if (arg.name == "stops" || arg.name == "points") { stops_id = arg.value; }
+				else
+				{
+					self.fail_fmt(e, "Unknown curve() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (x_id == lang::NO_EXPR || stops_id == lang::NO_EXPR)
+			{
+				self.fail(e, "curve() requires input value and stops list");
+				return TEX_COMPILE_ERROR~;
+			}
+			int c_start;
+			int c_len;
+			self.compile_curve_stops(stops_id, &c_start, &c_len)!;
+			self.emit_scalar_node(x_id)!;
+			self.emit({ .op = FN_CURVE, .target = c_start, .aux = c_len });
+			return;
+
+		case "blend":
+			lang::ExprId a_id = has_piped ? piped_expr : lang::NO_EXPR;
+			lang::ExprId mode_id = lang::NO_EXPR;
+			lang::ExprId b_id = lang::NO_EXPR;
+			lang::ExprId op_id = lang::NO_EXPR;
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { a_id = arg.value; }
+					else if (pos == 1) { mode_id = arg.value; }
+					else if (pos == 2) { b_id = arg.value; }
+					else if (pos == 3) { op_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'blend'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "a":
+						case "base":    a_id = arg.value;
+						case "mode":    mode_id = arg.value;
+						case "b":
+						case "other":
+						case "top":     b_id = arg.value;
+						case "opacity": op_id = arg.value;
+						default:
+							self.fail_fmt(e, "Unknown blend() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+			}
+			if (a_id == lang::NO_EXPR || mode_id == lang::NO_EXPR || b_id == lang::NO_EXPR)
+			{
+				self.fail(e, "blend() requires base, mode, and top arguments");
+				return TEX_COMPILE_ERROR~;
+			}
+			String mstr = self.resolve_string_arg(mode_id, "blend mode")!;
+			TexBlendMode mode = self.parse_blend_mode(self.ast.expr(mode_id), mstr)!;
+			self.emit_scalar_node(a_id)!;
+			self.emit_scalar_node(b_id)!;
+			if (op_id != lang::NO_EXPR) { self.emit_scalar_node(op_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 1.0f }); }
+			self.cur_sstack -= 2;
+			self.emit({ .op = FN_BLEND_SCALAR, .target = (int)mode.ordinal });
+			return;
+
+		case "warp":
+		case "dir_warp":
+		case "slope_blur":
+			self.emit_warp_call(e, args, has_piped, piped_expr, is_color: false)!;
+			return;
+
+		case "blur":
+		case "sharpen":
+		case "height_curv":
+		case "height_ao":
+		case "bevel_map":
+			self.emit_spatial_call(e, args, has_piped, piped_expr)!;
+			return;
+
+		case "image_gray":
+			if (has_piped)
+			{
+				self.fail(e, "image_gray() cannot receive a piped input");
+				return TEX_COMPILE_ERROR~;
+			}
+			lang::ExprId path_id = lang::NO_EXPR;
+			lang::ExprId scale_id = lang::NO_EXPR;
+			lang::ExprId chan_id = lang::NO_EXPR;
+			lang::ExprId mode_id = lang::NO_EXPR;
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { path_id = arg.value; }
+					else if (pos == 1) { scale_id = arg.value; }
+					else if (pos == 2) { chan_id = arg.value; }
+					else if (pos == 3) { mode_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'image_gray'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "path":    path_id = arg.value;
+						case "scale":   scale_id = arg.value;
+						case "channel": chan_id = arg.value;
+						case "mode":    mode_id = arg.value;
+						default:
+							self.fail_fmt(e, "Unknown image_gray() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+			}
+			if (path_id == lang::NO_EXPR)
+			{
+				self.fail(e, "image_gray() requires a texture path argument");
+				return TEX_COMPILE_ERROR~;
+			}
+			String raw_path = self.resolve_string_arg(path_id, "image_gray path")!;
+			int chan = 0;
+			if (chan_id != lang::NO_EXPR)
+			{
+				String cstr = self.resolve_string_arg(chan_id, "image_gray channel")!;
+				chan = self.parse_image_channel(self.ast.expr(chan_id), cstr)!;
+			}
+			int imode = 0;
+			if (mode_id != lang::NO_EXPR)
+			{
+				String mstr = self.resolve_string_arg(mode_id, "image_gray mode")!;
+				imode = self.parse_image_mode(self.ast.expr(mode_id), mstr)!;
+			}
+			TexImage img = self.load_tex_image(self.ast.expr(path_id), raw_path)!;
+			int img_idx = (int)self.prog.images.len();
+			self.prog.images.push(img);
+			self.uses_ctx = true;
+			if (scale_id != lang::NO_EXPR) { self.emit_scalar_node(scale_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 1.0f }); }
+			self.emit({ .op = SAMPLE_IMAGE_GRAY, .target = img_idx, .aux = (imode << 3) | chan });
+			return;
+	}
+
+	// User `def` macro call (both direct and piped).
+	if (try m = self.find_macro(fn_name))
+	{
+		self.expand_macro_as_scalar(e, m, args, has_piped, piped_expr)!;
+		return;
+	}
+
+	if (has_piped)
+	{
+		self.fail_fmt(e, "Unknown scalar pipe stage '%s'", fn_name);
+		return TEX_COMPILE_ERROR~;
+	}
+
+	// Math & 3D noise builtins.
+	switch (fn_name)
+	{
+		case "sin":
+			self.require_pos_args(e, args, 1, 1)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit({ .op = FN_SIN });
+		case "cos":
+			self.require_pos_args(e, args, 1, 1)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit({ .op = FN_COS });
+		case "abs":
+			self.require_pos_args(e, args, 1, 1)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit({ .op = FN_ABS });
+		case "sqrt":
+			self.require_pos_args(e, args, 1, 1)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit({ .op = FN_SQRT });
+		case "floor":
+			self.require_pos_args(e, args, 1, 1)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit({ .op = FN_FLOOR });
+		case "ceil":
+			self.require_pos_args(e, args, 1, 1)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit({ .op = FN_CEIL });
+		case "fract":
+			self.require_pos_args(e, args, 1, 1)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit({ .op = FN_FRACT });
+		case "pow":
+			self.require_pos_args(e, args, 2, 2)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit_scalar_node(args[1].value)!;
+			self.cur_sstack--;
+			self.emit({ .op = FN_POW });
+		case "min":
+			self.require_pos_args(e, args, 2, 2)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit_scalar_node(args[1].value)!;
+			self.cur_sstack--;
+			self.emit({ .op = FN_MIN });
+		case "max":
+			self.require_pos_args(e, args, 2, 2)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit_scalar_node(args[1].value)!;
+			self.cur_sstack--;
+			self.emit({ .op = FN_MAX });
+		case "step":
+			self.require_pos_args(e, args, 2, 2)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit_scalar_node(args[1].value)!;
+			self.cur_sstack--;
+			self.emit({ .op = FN_STEP });
+		case "clamp":
+			self.require_pos_args(e, args, 3, 3)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit_scalar_node(args[1].value)!;
+			self.emit_scalar_node(args[2].value)!;
+			self.cur_sstack -= 2;
+			self.emit({ .op = FN_CLAMP });
+		case "lerp":
+		case "mix":
+			self.require_pos_args(e, args, 3, 3)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit_scalar_node(args[1].value)!;
+			self.emit_scalar_node(args[2].value)!;
+			self.cur_sstack -= 2;
+			self.emit({ .op = FN_LERP });
+		case "smoothstep":
+			self.require_pos_args(e, args, 3, 3)!;
+			self.emit_scalar_node(args[0].value)!;
+			self.emit_scalar_node(args[1].value)!;
+			self.emit_scalar_node(args[2].value)!;
+			self.cur_sstack -= 2;
+			self.emit({ .op = FN_SMOOTHSTEP });
+		case "perlin":
+		case "fbm":
+		case "ridged":
+		case "warped":
+		case "worley":
+		case "worley_edge":
+		case "brushed":
+		case "scratches":
+		case "drips":
+		case "cell_id":
+			self.emit_noise_call(e, args)!;
+		default:
+			self.fail_fmt(e, "Unknown texture scalar function '%s'", fn_name);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
+{
+	lang::Expr* e = self.ast.expr(id);
+	switch (e.kind)
+	{
+		case NUMBER:
+			self.push_sstack(e, 1)!;
+			self.emit({ .op = PUSH_CONST, .imm = (float)e.num });
+
+		case BOOL:
+			self.push_sstack(e, 1)!;
+			self.emit({ .op = PUSH_CONST, .imm = e.flag ? 1.0f : 0.0f });
+
+		case IDENT:
+			if (try sym = self.find_sym(e.name))
+			{
+				switch (sym.kind)
+				{
+					case SYM_SCALAR:
+						if (sym.is_const)
+						{
+							self.push_sstack(e, 1)!;
+							self.emit({ .op = PUSH_CONST, .imm = sym.const_scalar });
+							return;
+						}
+						if (self.warp_depth > 0 && sym.def_ast != null && sym.def_expr != lang::NO_EXPR)
+						{
+							if (self.reemit_depth >= MAX_TEX_REEMIT_DEPTH)
+							{
+								self.fail(e, "Maximum expression re-emission depth exceeded");
+								return TEX_COMPILE_ERROR~;
+							}
+							lang::Program* prev_ast = self.ast;
+							sz prev_floor = self.sym_floor;
+							sz prev_limit = self.sym_limit;
+							self.reemit_depth++;
+							self.ast = sym.def_ast;
+							self.sym_floor = sym.def_sym_floor;
+							self.sym_limit = sym.def_sym_limit;
+							defer
+							{
+								self.ast = prev_ast;
+								self.sym_floor = prev_floor;
+								self.sym_limit = prev_limit;
+								self.reemit_depth--;
+							}
+							self.emit_scalar_node(sym.def_expr)!;
+							return;
+						}
+						self.uses_ctx = true;
+						self.push_sstack(e, 1)!;
+						self.emit({ .op = LOAD_SREG, .target = (int)sym.reg });
+						return;
+
+					case SYM_AST_REF:
+						if (self.reemit_depth >= MAX_TEX_REEMIT_DEPTH)
+						{
+							self.fail(e, "Maximum expression re-emission depth exceeded");
+							return TEX_COMPILE_ERROR~;
+						}
+						lang::Program* prev_ast = self.ast;
+						sz prev_floor = self.sym_floor;
+						sz prev_limit = self.sym_limit;
+						self.reemit_depth++;
+						self.ast = sym.def_ast;
+						self.sym_floor = sym.def_sym_floor;
+						self.sym_limit = sym.def_sym_limit;
+						defer
+						{
+							self.ast = prev_ast;
+							self.sym_floor = prev_floor;
+							self.sym_limit = prev_limit;
+							self.reemit_depth--;
+						}
+						self.emit_scalar_node(sym.def_expr)!;
+						return;
+
+					case SYM_COLOR:
+						self.fail_fmt(e, "Color variable '%s' cannot be used in a scalar expression", e.name);
+						return TEX_COMPILE_ERROR~;
+					case SYM_PATTERN:
+						self.fail_fmt(e, "Pattern variable '%s' requires a field (.height, .mask, .cell_id, .edge_dist, or .tilt)", e.name);
+						return TEX_COMPILE_ERROR~;
+					case SYM_MATERIAL:
+						self.fail_fmt(e, "Material variable '%s' cannot be used in a scalar expression", e.name);
+						return TEX_COMPILE_ERROR~;
+					case SYM_STRING:
+						self.fail_fmt(e, "String variable '%s' cannot be used in a scalar expression", e.name);
+						return TEX_COMPILE_ERROR~;
+				}
+			}
+
+			switch (e.name)
+			{
+				case "x":        self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_X });
+				case "y":        self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_Y });
+				case "z":        self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_Z });
+				case "bx":       self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_BX });
+				case "by":       self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_BY });
+				case "bz":       self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_BZ });
+				case "nx":       self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_NX });
+				case "ny":       self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_NY });
+				case "nz":       self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_NZ });
+				case "bent_nx":  self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_BENT_NX });
+				case "bent_ny":  self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_BENT_NY });
+				case "bent_nz":  self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_BENT_NZ });
+				case "ao":       self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_AO });
+				case "thickness":
+					self.uses_ctx = true;
+					self.prog.uses_thickness = true;
+					self.push_sstack(e, 1)!;
+					self.emit({ .op = LOAD_THICKNESS });
+				case "edge_wear":
+				case "wear":     self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_EDGE_WEAR });
+				case "cavity":   self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_CAVITY });
+				case "curvature":
+				case "curv":     self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_CURVATURE });
+				case "u":        self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_U });
+				case "v":        self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_V });
+				default:
+					if (try b = self.find_binding(e.name))
+					{
+						if (b.is_color)
+						{
+							self.fail_fmt(e, "Color variable '%s' cannot be used in a scalar expression", e.name);
+							return TEX_COMPILE_ERROR~;
+						}
+						self.push_sstack(e, 1)!;
+						self.emit({ .op = PUSH_CONST, .imm = b.scalar });
+						return;
+					}
+					if (e.name == "pi" || e.name == "PI")
+					{
+						self.push_sstack(e, 1)!;
+						self.emit({ .op = PUSH_CONST, .imm = (float)math::PI });
+						return;
+					}
+					self.fail_fmt(e, "Unknown texture variable '%s'", e.name);
+					return TEX_COMPILE_ERROR~;
+			}
+
+		case FIELD:
+			switch (e.field_op.field)
+			{
+				case "height":    self.emit_pattern_expr(e.field_op.target, -1, 0)!;
+				case "mask":      self.emit_pattern_expr(e.field_op.target, -1, 1)!;
+				case "cell_id":   self.emit_pattern_expr(e.field_op.target, -1, 2)!;
+				case "edge_dist": self.emit_pattern_expr(e.field_op.target, -1, 3)!;
+				case "tilt":      self.emit_pattern_expr(e.field_op.target, -1, 4)!;
+				case "r":
+				case "g":
+				case "b":
+				case "a":
+				case "luma":
+					int comp = e.field_op.field == "r" ? 0
+						: (e.field_op.field == "g" ? 1
+						: (e.field_op.field == "b" ? 2
+						: (e.field_op.field == "a" ? 3 : 4)));
+					self.emit_color_node(e.field_op.target)!;
+					self.cur_cstack--;
+					self.push_sstack(e, 1)!;
+					self.emit({ .op = UNPACK_COLOR_COMP, .aux = comp });
+				default:
+					self.fail_fmt(e, "Unknown texture field '.%s'", e.field_op.field);
+					return TEX_COMPILE_ERROR~;
+			}
+
+		case UNARY:
+			self.emit_scalar_node(e.unary.operand)!;
+			switch (e.unary.op)
+			{
+				case NEG: self.emit({ .op = NEG });
+				case NOT: self.emit({ .op = NOT });
+			}
+
+		case BINARY:
+			if (e.binary.op == AND)
+			{
+				self.emit_scalar_node(e.binary.left)!;
+				self.cur_sstack--;
+				sz j_false = self.emit({ .op = JUMP_IF_FALSE });
+				sz saved = self.cur_sstack;
+				self.emit_scalar_node(e.binary.right)!;
+				self.emit({ .op = BOOLIFY });
+				sz j_end = self.emit({ .op = JUMP });
+				(*self.cur_buf)[j_false].target = (int)self.cur_buf.len();
+				self.cur_sstack = saved;
+				self.push_sstack(e, 1)!;
+				self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+				(*self.cur_buf)[j_end].target = (int)self.cur_buf.len();
+				return;
+			}
+			if (e.binary.op == OR)
+			{
+				self.emit_scalar_node(e.binary.left)!;
+				self.cur_sstack--;
+				sz j_true = self.emit({ .op = JUMP_IF_TRUE });
+				sz saved = self.cur_sstack;
+				self.emit_scalar_node(e.binary.right)!;
+				self.emit({ .op = BOOLIFY });
+				sz j_end = self.emit({ .op = JUMP });
+				(*self.cur_buf)[j_true].target = (int)self.cur_buf.len();
+				self.cur_sstack = saved;
+				self.push_sstack(e, 1)!;
+				self.emit({ .op = PUSH_CONST, .imm = 1.0f });
+				(*self.cur_buf)[j_end].target = (int)self.cur_buf.len();
+				return;
+			}
+			self.emit_scalar_node(e.binary.left)!;
+			self.emit_scalar_node(e.binary.right)!;
+			self.cur_sstack--;
+			switch (e.binary.op)
+			{
+				case ADD: self.emit({ .op = ADD });
+				case SUB: self.emit({ .op = SUB });
+				case MUL: self.emit({ .op = MUL });
+				case DIV: self.emit({ .op = DIV });
+				case MOD: self.emit({ .op = MOD });
+				case EQ:  self.emit({ .op = EQ });
+				case NE:  self.emit({ .op = NE });
+				case LT:  self.emit({ .op = LT });
+				case LE:  self.emit({ .op = LE });
+				case GT:  self.emit({ .op = GT });
+				case GE:  self.emit({ .op = GE });
+				case AND:
+				case OR:
+					unreachable();
+			}
+
+		case TERNARY:
+			self.emit_scalar_node(e.ternary.cond)!;
+			self.cur_sstack--;
+			sz j_else = self.emit({ .op = JUMP_IF_FALSE });
+			sz saved = self.cur_sstack;
+			self.emit_scalar_node(e.ternary.then_expr)!;
+			sz j_end = self.emit({ .op = JUMP });
+			(*self.cur_buf)[j_else].target = (int)self.cur_buf.len();
+			self.cur_sstack = saved;
+			self.emit_scalar_node(e.ternary.else_expr)!;
+			(*self.cur_buf)[j_end].target = (int)self.cur_buf.len();
+
+		case CALL:
+			self.emit_scalar_call_or_pipe(e, false, lang::NO_EXPR)!;
+
+		case PIPE:
+			lang::Expr* rhs = self.ast.expr(e.pipe.right);
+			if (rhs.kind != CALL)
+			{
+				self.fail(rhs, "Pipe stage must be a function call");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_call_or_pipe(rhs, true, e.pipe.left)!;
+
+		case BLOCK:
+			sz saved_syms = self.syms.len();
+			sz saved_limit = self.sym_limit;
+			defer
+			{
+				while (self.syms.len() > saved_syms) (void)self.syms.pop();
+				self.sym_limit = saved_limit;
+			}
+			self.compile_block_stmts(e)!;
+			self.emit_scalar_node(e.block.result)!;
+
+		default:
+			self.fail(e, "Unsupported expression inside scalar texture argument");
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+// --- Color expression compiler ---
+
+fn void? TexCompiler.emit_color_call_or_pipe(
+	&self,
+	lang::Expr* e,
+	bool has_piped,
+	lang::ExprId piped_expr)
+{
+	lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
+	String fn_name = e.call.callee;
+
+	switch (fn_name)
+	{
+		case "rgb":
+		case "rgba":
+			if (has_piped) { self.fail_fmt(e, "'%s' cannot receive a piped input", fn_name); return TEX_COMPILE_ERROR~; }
+			bool is_rgba = fn_name == "rgba";
+			lang::ExprId[4] slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				sz idx;
+				if (arg.name.len == 0)
+				{
+					sz max_n = is_rgba ? 4 : 3;
+					if (pos >= max_n) { self.fail_fmt(e, "Too many arguments to '%s'", fn_name); return TEX_COMPILE_ERROR~; }
+					idx = pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "r": idx = 0;
+						case "g": idx = 1;
+						case "b": idx = 2;
+						case "a":
+							if (!is_rgba) { self.fail(e, "Unknown rgb() argument 'a' (use rgba)"); return TEX_COMPILE_ERROR~; }
+							idx = 3;
+						default:
+							self.fail_fmt(e, "Unknown color constructor argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+				slots[idx] = arg.value;
+			}
+			if (slots[0] == lang::NO_EXPR || slots[1] == lang::NO_EXPR || slots[2] == lang::NO_EXPR)
+			{
+				self.fail_fmt(e, "'%s' requires r, g, b components", fn_name);
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(slots[0])!;
+			self.emit_scalar_node(slots[1])!;
+			self.emit_scalar_node(slots[2])!;
+			if (is_rgba)
+			{
+				if (slots[3] != lang::NO_EXPR) { self.emit_scalar_node(slots[3])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 1.0f }); }
+				self.cur_sstack -= 4;
+				self.push_cstack(e, 1)!;
+				self.cur_color_has_alpha = true;
+				self.emit({ .op = PACK_RGBA });
+			}
+			else
+			{
+				self.cur_sstack -= 3;
+				self.push_cstack(e, 1)!;
+				self.emit({ .op = PACK_RGB });
+			}
+			return;
+
+		case "gradient":
+			lang::ExprId t_id = has_piped ? piped_expr : lang::NO_EXPR;
+			lang::ExprId stops_id = lang::NO_EXPR;
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { t_id = arg.value; }
+					else if (pos == 1) { stops_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'gradient'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else if (arg.name == "t" || arg.name == "x" || arg.name == "input") { t_id = arg.value; }
+				else if (arg.name == "stops") { stops_id = arg.value; }
+				else
+				{
+					self.fail_fmt(e, "Unknown gradient() argument '%s'", arg.name);
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (t_id == lang::NO_EXPR || stops_id == lang::NO_EXPR)
+			{
+				self.fail(e, "gradient() requires an input scalar and stops list");
+				return TEX_COMPILE_ERROR~;
+			}
+			int g_start;
+			int g_len;
+			bool g_alpha;
+			self.compile_gradient_stops(stops_id, &g_start, &g_len, &g_alpha)!;
+			self.emit_scalar_node(t_id)!;
+			self.cur_sstack--;
+			self.push_cstack(e, 1)!;
+			if (g_alpha) self.cur_color_has_alpha = true;
+			self.emit({ .op = GRADIENT_MAP, .target = g_start, .aux = g_len });
+			return;
+
+		case "hsl":
+			lang::ExprId col_id = has_piped ? piped_expr : lang::NO_EXPR;
+			lang::ExprId[3] h_slots = { lang::NO_EXPR, lang::NO_EXPR, lang::NO_EXPR };
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { col_id = arg.value; }
+					else if (pos <= 3) { h_slots[pos - 1] = arg.value; }
+					else { self.fail(e, "Too many arguments to 'hsl'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "color":
+						case "col":        col_id = arg.value;
+						case "hue":
+						case "h":          h_slots[0] = arg.value;
+						case "sat":
+						case "saturation":
+						case "s":          h_slots[1] = arg.value;
+						case "light":
+						case "lightness":
+						case "l":          h_slots[2] = arg.value;
+						default:
+							self.fail_fmt(e, "Unknown hsl() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+			}
+			if (col_id == lang::NO_EXPR) { self.fail(e, "hsl() requires an input color"); return TEX_COMPILE_ERROR~; }
+			self.emit_color_node(col_id)!;
+			for (sz i = 0; i < 3; i++)
+			{
+				if (h_slots[i] != lang::NO_EXPR) { self.emit_scalar_node(h_slots[i])!; }
+				else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+			}
+			self.cur_sstack -= 3;
+			self.emit({ .op = APPLY_HSL });
+			return;
+
+		case "tint":
+			lang::ExprId base_id = has_piped ? piped_expr : lang::NO_EXPR;
+			lang::ExprId col_id = lang::NO_EXPR;
+			lang::ExprId amt_id = lang::NO_EXPR;
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { base_id = arg.value; }
+					else if (pos == 1) { col_id = arg.value; }
+					else if (pos == 2) { amt_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'tint'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "base":    base_id = arg.value;
+						case "color":
+						case "col":     col_id = arg.value;
+						case "amount":
+						case "opacity":
+						case "t":       amt_id = arg.value;
+						default:
+							self.fail_fmt(e, "Unknown tint() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+			}
+			if (base_id == lang::NO_EXPR || col_id == lang::NO_EXPR)
+			{
+				self.fail(e, "tint() requires base color and tint color arguments");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_color_node(base_id)!;
+			self.emit_color_node(col_id)!;
+			if (amt_id != lang::NO_EXPR) { self.emit_scalar_node(amt_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.5f }); }
+			self.cur_sstack--;
+			self.cur_cstack--;
+			self.emit({ .op = LERP_COLOR });
+			return;
+
+		case "blend":
+			lang::ExprId a_id = has_piped ? piped_expr : lang::NO_EXPR;
+			lang::ExprId mode_id = lang::NO_EXPR;
+			lang::ExprId b_id = lang::NO_EXPR;
+			lang::ExprId op_id = lang::NO_EXPR;
+			sz pos = has_piped ? 1 : 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { a_id = arg.value; }
+					else if (pos == 1) { mode_id = arg.value; }
+					else if (pos == 2) { b_id = arg.value; }
+					else if (pos == 3) { op_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'blend'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "a":
+						case "base":    a_id = arg.value;
+						case "mode":    mode_id = arg.value;
+						case "b":
+						case "other":
+						case "top":     b_id = arg.value;
+						case "opacity": op_id = arg.value;
+						default:
+							self.fail_fmt(e, "Unknown blend() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+			}
+			if (a_id == lang::NO_EXPR || mode_id == lang::NO_EXPR || b_id == lang::NO_EXPR)
+			{
+				self.fail(e, "blend() requires base, mode, and top color arguments");
+				return TEX_COMPILE_ERROR~;
+			}
+			String mstr = self.resolve_string_arg(mode_id, "blend mode")!;
+			TexBlendMode mode = self.parse_blend_mode(self.ast.expr(mode_id), mstr)!;
+			self.emit_color_node(a_id)!;
+			self.emit_color_node(b_id)!;
+			if (op_id != lang::NO_EXPR) { self.emit_scalar_node(op_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 1.0f }); }
+			self.cur_sstack--;
+			self.cur_cstack--;
+			self.emit({ .op = BLEND_COLOR, .target = (int)mode.ordinal });
+			return;
+
+		case "lerp":
+		case "mix":
+			if (has_piped) { self.fail_fmt(e, "'%s' cannot receive a piped input", fn_name); return TEX_COMPILE_ERROR~; }
+			self.require_pos_args(e, args, 3, 3)!;
+			self.emit_color_node(args[0].value)!;
+			self.emit_color_node(args[1].value)!;
+			self.emit_scalar_node(args[2].value)!;
+			self.cur_sstack--;
+			self.cur_cstack--;
+			self.emit({ .op = LERP_COLOR });
+			return;
+
+		case "warp":
+		case "dir_warp":
+		case "slope_blur":
+			self.emit_warp_call(e, args, has_piped, piped_expr, is_color: true)!;
+			return;
+
+		case "image_color":
+			if (has_piped)
+			{
+				self.fail(e, "image_color() cannot receive a piped input");
+				return TEX_COMPILE_ERROR~;
+			}
+			lang::ExprId path_id = lang::NO_EXPR;
+			lang::ExprId scale_id = lang::NO_EXPR;
+			lang::ExprId mode_id = lang::NO_EXPR;
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				if (arg.name.len == 0)
+				{
+					if (pos == 0) { path_id = arg.value; }
+					else if (pos == 1) { scale_id = arg.value; }
+					else if (pos == 2) { mode_id = arg.value; }
+					else { self.fail(e, "Too many arguments to 'image_color'"); return TEX_COMPILE_ERROR~; }
+					pos++;
+				}
+				else
+				{
+					switch (arg.name)
+					{
+						case "path":  path_id = arg.value;
+						case "scale": scale_id = arg.value;
+						case "mode":  mode_id = arg.value;
+						default:
+							self.fail_fmt(e, "Unknown image_color() argument '%s'", arg.name);
+							return TEX_COMPILE_ERROR~;
+					}
+				}
+			}
+			if (path_id == lang::NO_EXPR)
+			{
+				self.fail(e, "image_color() requires a texture path argument");
+				return TEX_COMPILE_ERROR~;
+			}
+			String raw_path = self.resolve_string_arg(path_id, "image_color path")!;
+			int imode = 0;
+			if (mode_id != lang::NO_EXPR)
+			{
+				String mstr = self.resolve_string_arg(mode_id, "image_color mode")!;
+				imode = self.parse_image_mode(self.ast.expr(mode_id), mstr)!;
+			}
+			TexImage img = self.load_tex_image(self.ast.expr(path_id), raw_path)!;
+			int img_idx = (int)self.prog.images.len();
+			self.prog.images.push(img);
+			self.uses_ctx = true;
+			self.cur_color_has_alpha = true;
+			if (scale_id != lang::NO_EXPR) { self.emit_scalar_node(scale_id)!; }
+			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 1.0f }); }
+			self.cur_sstack--;
+			self.push_cstack(e, 1)!;
+			self.emit({ .op = SAMPLE_IMAGE_COLOR, .target = img_idx, .aux = imode });
+			return;
+	}
+
+	if (try m = self.find_macro(fn_name))
+	{
+		self.expand_macro_as_color(e, m, args, has_piped, piped_expr)!;
+		return;
+	}
+
+	self.fail_fmt(e, "Unknown texture color function '%s'", fn_name);
+	return TEX_COMPILE_ERROR~;
+}
+
+fn void? TexCompiler.emit_color_node(&self, lang::ExprId id)
+{
+	lang::Expr* e = self.ast.expr(id);
+	switch (e.kind)
+	{
+		case STRING:
+			Vec4f? parsed = kmath::parse_hex_color(e.text);
+			if (catch parsed)
+			{
+				self.fail_fmt(e, "Invalid hex color '%s'", e.text);
+				return TEX_COMPILE_ERROR~;
+			}
+			int cidx = (int)self.prog.const_colors.len();
+			self.prog.const_colors.push(parsed);
+			if (e.text.len == 9) self.cur_color_has_alpha = true;
+			self.push_cstack(e, 1)!;
+			self.emit({ .op = PUSH_COLOR, .target = cidx });
+
+		case TUPLE:
+			lang::ExprId[] elems = self.ast.expr_arg_slice(e.elems.elem_start, e.elems.elem_count);
+			if (elems.len != 3 && elems.len != 4)
+			{
+				self.fail(e, "Color tuple must have 3 (r, g, b) or 4 (r, g, b, a) components");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(elems[0])!;
+			self.emit_scalar_node(elems[1])!;
+			self.emit_scalar_node(elems[2])!;
+			if (elems.len == 4)
+			{
+				self.emit_scalar_node(elems[3])!;
+				self.cur_sstack -= 4;
+				self.push_cstack(e, 1)!;
+				self.cur_color_has_alpha = true;
+				self.emit({ .op = PACK_RGBA });
+			}
+			else
+			{
+				self.cur_sstack -= 3;
+				self.push_cstack(e, 1)!;
+				self.emit({ .op = PACK_RGB });
+			}
+
+		case IDENT:
+			if (try sym = self.find_sym(e.name))
+			{
+				switch (sym.kind)
+				{
+					case SYM_COLOR:
+						if (sym.has_alpha) self.cur_color_has_alpha = true;
+						if (sym.is_const)
+						{
+							int cidx = (int)self.prog.const_colors.len();
+							self.prog.const_colors.push(sym.const_color);
+							self.push_cstack(e, 1)!;
+							self.emit({ .op = PUSH_COLOR, .target = cidx });
+							return;
+						}
+						if (self.warp_depth > 0 && sym.def_ast != null && sym.def_expr != lang::NO_EXPR)
+						{
+							if (self.reemit_depth >= MAX_TEX_REEMIT_DEPTH)
+							{
+								self.fail(e, "Maximum expression re-emission depth exceeded");
+								return TEX_COMPILE_ERROR~;
+							}
+							lang::Program* prev_ast = self.ast;
+							sz prev_floor = self.sym_floor;
+							sz prev_limit = self.sym_limit;
+							self.reemit_depth++;
+							self.ast = sym.def_ast;
+							self.sym_floor = sym.def_sym_floor;
+							self.sym_limit = sym.def_sym_limit;
+							defer
+							{
+								self.ast = prev_ast;
+								self.sym_floor = prev_floor;
+								self.sym_limit = prev_limit;
+								self.reemit_depth--;
+							}
+							self.emit_color_node(sym.def_expr)!;
+							return;
+						}
+						self.uses_ctx = true;
+						self.push_cstack(e, 1)!;
+						self.emit({ .op = LOAD_CREG, .target = (int)sym.reg });
+						return;
+
+					case SYM_STRING:
+						Vec4f? parsed = kmath::parse_hex_color(sym.str_val);
+						if (catch parsed)
+						{
+							self.fail_fmt(e, "Invalid hex color '%s'", sym.str_val);
+							return TEX_COMPILE_ERROR~;
+						}
+						int cidx = (int)self.prog.const_colors.len();
+						self.prog.const_colors.push(parsed);
+						if (sym.str_val.len == 9) self.cur_color_has_alpha = true;
+						self.push_cstack(e, 1)!;
+						self.emit({ .op = PUSH_COLOR, .target = cidx });
+						return;
+
+					case SYM_AST_REF:
+						if (self.reemit_depth >= MAX_TEX_REEMIT_DEPTH)
+						{
+							self.fail(e, "Maximum expression re-emission depth exceeded");
+							return TEX_COMPILE_ERROR~;
+						}
+						lang::Program* prev_ast = self.ast;
+						sz prev_floor = self.sym_floor;
+						sz prev_limit = self.sym_limit;
+						self.reemit_depth++;
+						self.ast = sym.def_ast;
+						self.sym_floor = sym.def_sym_floor;
+						self.sym_limit = sym.def_sym_limit;
+						defer
+						{
+							self.ast = prev_ast;
+							self.sym_floor = prev_floor;
+							self.sym_limit = prev_limit;
+							self.reemit_depth--;
+						}
+						self.emit_color_node(sym.def_expr)!;
+						return;
+
+					case SYM_SCALAR:
+						self.fail_fmt(e, "Scalar variable '%s' cannot be used as a color", e.name);
+						return TEX_COMPILE_ERROR~;
+					case SYM_PATTERN:
+						self.fail_fmt(e, "Pattern variable '%s' cannot be used as a color", e.name);
+						return TEX_COMPILE_ERROR~;
+					case SYM_MATERIAL:
+						self.fail_fmt(e, "Material variable '%s' cannot be used as a color", e.name);
+						return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (try b = self.find_binding(e.name))
+			{
+				if (!b.is_color)
+				{
+					self.fail_fmt(e, "Scalar variable '%s' cannot be used as a color", e.name);
+					return TEX_COMPILE_ERROR~;
+				}
+				int cidx = (int)self.prog.const_colors.len();
+				self.prog.const_colors.push(b.color);
+				if (b.color.w < 0.9999f) self.cur_color_has_alpha = true;
+				self.push_cstack(e, 1)!;
+				self.emit({ .op = PUSH_COLOR, .target = cidx });
+				return;
+			}
+			self.fail_fmt(e, "Unknown color variable '%s'", e.name);
+			return TEX_COMPILE_ERROR~;
+
+		case TERNARY:
+			self.emit_scalar_node(e.ternary.cond)!;
+			self.cur_sstack--;
+			sz j_else = self.emit({ .op = JUMP_IF_FALSE });
+			sz saved_c = self.cur_cstack;
+			self.emit_color_node(e.ternary.then_expr)!;
+			sz j_end = self.emit({ .op = JUMP });
+			(*self.cur_buf)[j_else].target = (int)self.cur_buf.len();
+			self.cur_cstack = saved_c;
+			self.emit_color_node(e.ternary.else_expr)!;
+			(*self.cur_buf)[j_end].target = (int)self.cur_buf.len();
+
+		case CALL:
+			self.emit_color_call_or_pipe(e, false, lang::NO_EXPR)!;
+
+		case PIPE:
+			lang::Expr* rhs = self.ast.expr(e.pipe.right);
+			if (rhs.kind != CALL)
+			{
+				self.fail(rhs, "Pipe stage must be a function call");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_color_call_or_pipe(rhs, true, e.pipe.left)!;
+
+		case BLOCK:
+			sz saved_syms = self.syms.len();
+			sz saved_limit = self.sym_limit;
+			defer
+			{
+				while (self.syms.len() > saved_syms) (void)self.syms.pop();
+				self.sym_limit = saved_limit;
+			}
+			self.compile_block_stmts(e)!;
+			self.emit_color_node(e.block.result)!;
+
+		default:
+			self.fail(e, "Expected hex string, (r, g, b[, a]) tuple, gradient, color filter, or bound color variable");
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+// --- Local assignment & block statement compilation ---
+
+fn void? TexCompiler.bind_local_assign(&self, String name, lang::ExprId val_id)
+{
+	lang::Expr* ve = self.ast.expr(val_id);
+	sz def_floor = self.sym_floor;
+	sz def_limit = self.sym_limit;
+
+	// Inside a 3D warp/slope-blur re-emission, bind locals lazily so we never mutate shared registers.
+	if (self.warp_depth > 0)
+	{
+		self.syms.push({
+			.name = name,
+			.kind = SYM_AST_REF,
+			.def_ast = self.ast,
+			.def_expr = val_id,
+			.def_sym_floor = def_floor,
+			.def_sym_limit = def_limit,
+		});
+		self.sym_limit = self.syms.len();
+		return;
+	}
+
+	TexExprType ty = self.infer_expr_type(val_id);
+	switch (ty)
+	{
+		case TY_STRING:
+			String s = self.resolve_string_arg(val_id, name)!;
+			self.syms.push({
+				.name = name,
+				.kind = SYM_STRING,
+				.str_val = s,
+				.def_ast = self.ast,
+				.def_expr = val_id,
+				.def_sym_floor = def_floor,
+				.def_sym_limit = def_limit,
+			});
+
+		case TY_OTHER:
+			self.syms.push({
+				.name = name,
+				.kind = SYM_AST_REF,
+				.def_ast = self.ast,
+				.def_expr = val_id,
+				.def_sym_floor = def_floor,
+				.def_sym_limit = def_limit,
+			});
+
+		case TY_PATTERN:
+			uint reg = self.alloc_preg(ve)!;
+			List {TexExprOp} local_ops;
+			local_ops.init(self.prog.allocator);
+			defer local_ops.free();
+
+			List {TexExprOp}* prev_buf = self.cur_buf;
+			bool prev_ctx = self.uses_ctx;
+			sz prev_ss = self.cur_sstack;
+			sz prev_cs = self.cur_cstack;
+			self.cur_buf = &local_ops;
+			self.uses_ctx = false;
+			self.cur_sstack = 0;
+			self.cur_cstack = 0;
+			defer
+			{
+				self.cur_buf = prev_buf;
+				self.uses_ctx = prev_ctx;
+				self.cur_sstack = prev_ss;
+				self.cur_cstack = prev_cs;
+			}
+			self.emit_pattern_expr(val_id, (int)reg, 0)!;
+			TexExprRef ref = self.commit_code_slice(&local_ops);
+			self.prog.setup_ops.push(ref);
+			self.prog.is_procedural = true;
+
+			self.syms.push({
+				.name = name,
+				.kind = SYM_PATTERN,
+				.reg = reg,
+				.def_ast = self.ast,
+				.def_expr = val_id,
+				.def_sym_floor = def_floor,
+				.def_sym_limit = def_limit,
+			});
+
+		case TY_MATERIAL:
+			uint mreg = self.alloc_mreg(ve)!;
+			self.compile_material_into(val_id, mreg)!;
+			self.syms.push({
+				.name = name,
+				.kind = SYM_MATERIAL,
+				.reg = mreg,
+				.owns_mreg = true,
+				.def_ast = self.ast,
+				.def_expr = val_id,
+				.def_sym_floor = def_floor,
+				.def_sym_limit = def_limit,
+			});
+
+		case TY_COLOR:
+			TexColorVal cv = self.compile_color(val_id)!;
+			if (!cv.is_dynamic)
+			{
+				self.syms.push({
+					.name = name,
+					.kind = SYM_COLOR,
+					.is_const = true,
+					.has_alpha = cv.has_alpha,
+					.const_color = cv.const_color,
+					.def_ast = self.ast,
+					.def_expr = val_id,
+					.def_sym_floor = def_floor,
+					.def_sym_limit = def_limit,
+				});
+			}
+			else
+			{
+				uint reg = self.alloc_creg(ve)!;
+				// Append STORE_CREG to the committed color slice as a setup op.
+				sz start = (sz)cv.expr.start;
+				self.prog.code.push({ .op = STORE_CREG, .target = (int)reg });
+				self.prog.setup_ops.push({
+					.valid = true,
+					.is_const = false,
+					.start = (uint)start,
+					.len = cv.expr.len + 1,
+				});
+				self.syms.push({
+					.name = name,
+					.kind = SYM_COLOR,
+					.reg = reg,
+					.has_alpha = cv.has_alpha,
+					.def_ast = self.ast,
+					.def_expr = val_id,
+					.def_sym_floor = def_floor,
+					.def_sym_limit = def_limit,
+				});
+			}
+
+		case TY_SCALAR:
+			TexExprRef sr = self.compile_scalar(val_id)!;
+			if (sr.is_const)
+			{
+				self.syms.push({
+					.name = name,
+					.kind = SYM_SCALAR,
+					.is_const = true,
+					.const_scalar = sr.const_val,
+					.def_ast = self.ast,
+					.def_expr = val_id,
+					.def_sym_floor = def_floor,
+					.def_sym_limit = def_limit,
+				});
+			}
+			else
+			{
+				uint reg = self.alloc_sreg(ve)!;
+				sz start = (sz)sr.start;
+				self.prog.code.push({ .op = STORE_SREG, .target = (int)reg });
+				self.prog.setup_ops.push({
+					.valid = true,
+					.is_const = false,
+					.start = (uint)start,
+					.len = sr.len + 1,
+				});
+				self.syms.push({
+					.name = name,
+					.kind = SYM_SCALAR,
+					.reg = reg,
+					.def_ast = self.ast,
+					.def_expr = val_id,
+					.def_sym_floor = def_floor,
+					.def_sym_limit = def_limit,
+				});
+			}
+	}
+	self.sym_limit = self.syms.len();
+}
+
+fn void? TexCompiler.compile_block_stmts(&self, lang::Expr* block_expr)
+{
+	lang::StmtId[] stmts = self.ast.block_stmt_slice(block_expr.block.stmt_start, block_expr.block.stmt_count);
+	foreach (sid : stmts)
+	{
+		lang::Stmt st = *self.ast.stmt(sid);
+		if (st.kind != ASSIGN)
+		{
+			self.fail_at(st.line, st.col, "Statements before the final result in a material block must be assignments");
+			return TEX_COMPILE_ERROR~;
+		}
+		self.bind_local_assign(st.assign.name, st.assign.value)!;
+	}
+}
+
+fn void TexCompiler.pop_block_syms(&self, sz saved_syms_len, sz saved_limit)
+{
+	while (self.syms.len() > saved_syms_len)
+	{
+		TexSym popped = self.syms.pop()!!;
+		if (popped.kind == SYM_MATERIAL && popped.owns_mreg)
+		{
+			self.free_mreg(popped.reg);
+		}
+	}
+	self.sym_limit = saved_limit;
+}
+
+// --- User `def` macro expansion ---
+
+struct MacroFrame @local
+{
+	lang::Program* prev_ast;
+	sz prev_floor;
+	sz prev_limit;
+	sz prev_syms_len;
+	List {uint} temp_mregs;
+}
+
+fn void TexCompiler.leave_macro_frame(&self, MacroFrame* frame)
+{
+	self.pop_block_syms(frame.prev_syms_len, frame.prev_limit);
+	foreach (mr : frame.temp_mregs) self.free_mreg(mr);
+	frame.temp_mregs.free();
+	self.ast = frame.prev_ast;
+	self.sym_floor = frame.prev_floor;
+	self.sym_limit = frame.prev_limit;
+	self.macro_depth--;
+}
+
+fn MacroFrame? TexCompiler.enter_macro_frame(
+	&self,
+	lang::Expr* call_expr,
+	TexMacroBinding* m,
+	lang::CallArg[] args,
+	bool has_piped_expr,
+	lang::ExprId piped_expr,
+	bool has_piped_mreg,
+	uint piped_mreg)
+{
+	if (self.macro_depth >= MAX_TEX_MACRO_DEPTH)
+	{
+		self.fail(call_expr, "Maximum macro expansion depth (16) exceeded (possible recursion)");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	lang::ParamDef[] params = m.ast.param_slice(m.param_start, m.param_count);
+
+	List {lang::ExprId} bound_exprs;
+	bound_exprs.init(self.prog.allocator, params.len);
+	defer bound_exprs.free();
+	List {bool} bound_set;
+	bound_set.init(self.prog.allocator, params.len);
+	defer bound_set.free();
+	for (sz i = 0; i < params.len; i++)
+	{
+		bound_exprs.push(lang::NO_EXPR);
+		bound_set.push(false);
+	}
+
+	sz pos_idx = 0;
+	if (has_piped_expr || has_piped_mreg)
+	{
+		if (params.len == 0)
+		{
+			self.fail_fmt(call_expr, "Macro '%s' takes no parameters and cannot receive a piped value", m.name);
+			return TEX_COMPILE_ERROR~;
+		}
+		if (has_piped_expr) bound_exprs[0] = piped_expr;
+		bound_set[0] = true;
+		pos_idx = 1;
+	}
+
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos_idx >= params.len)
+			{
+				self.fail_fmt(call_expr, "Too many positional arguments to macro '%s'", m.name);
+				return TEX_COMPILE_ERROR~;
+			}
+			bound_exprs[pos_idx] = arg.value;
+			bound_set[pos_idx] = true;
+			pos_idx++;
+		}
+		else
+		{
+			bool found = false;
+			foreach (pi, p : params)
+			{
+				if (p.name == arg.name)
+				{
+					if (bound_set[pi])
+					{
+						self.fail_fmt(call_expr, "Duplicate argument '%s' in macro call", arg.name);
+						return TEX_COMPILE_ERROR~;
+					}
+					bound_exprs[pi] = arg.value;
+					bound_set[pi] = true;
+					found = true;
+					break;
+				}
+			}
+			if (!found)
+			{
+				self.fail_fmt(call_expr, "Unknown keyword argument '%s' in macro call", arg.name);
+				return TEX_COMPILE_ERROR~;
+			}
+		}
+	}
+
+	// Evaluate caller-supplied argument bindings in the caller's lexical scope first.
+	List {TexSym} param_syms;
+	param_syms.init(self.prog.allocator, params.len);
+	defer param_syms.free();
+
+	MacroFrame frame = {
+		.prev_ast = self.ast,
+		.prev_floor = self.sym_floor,
+		.prev_limit = self.sym_limit,
+		.prev_syms_len = self.syms.len(),
+	};
+	frame.temp_mregs.init(self.prog.allocator);
+	defer catch
+	{
+		foreach (mr : frame.temp_mregs) self.free_mreg(mr);
+		frame.temp_mregs.free();
+	}
+
+	for (sz pi = 0; pi < params.len; pi++)
+	{
+		lang::ParamDef p = params[pi];
+		if (!bound_set[pi])
+		{
+			if (p.default_value == lang::NO_EXPR)
+			{
+				self.fail_fmt(call_expr, "Missing required parameter '%s' in macro call", p.name);
+				return TEX_COMPILE_ERROR~;
+			}
+			// Mark as unresolved default (filled once switched into macro.ast).
+			param_syms.push({ .name = p.name, .kind = SYM_AST_REF, .def_expr = lang::NO_EXPR });
+			continue;
+		}
+
+		if (pi == 0 && has_piped_mreg)
+		{
+			// Do not register piped_mreg in temp_mregs; caller owns it.
+			param_syms.push({
+				.name = p.name,
+				.kind = SYM_MATERIAL,
+				.reg = piped_mreg,
+			});
+			continue;
+		}
+
+		lang::ExprId arg_id = bound_exprs[pi];
+		if (self.warp_depth > 0)
+		{
+			param_syms.push({
+				.name = p.name,
+				.kind = SYM_AST_REF,
+				.def_ast = self.ast,
+				.def_expr = arg_id,
+				.def_sym_floor = self.sym_floor,
+				.def_sym_limit = self.sym_limit,
+			});
+			continue;
+		}
+
+		// Reuse existing local register directly when the argument is already a local symbol.
+		lang::Expr* ae = self.ast.expr(arg_id);
+		if (ae.kind == IDENT)
+		{
+			if (try existing = self.find_sym(ae.name))
+			{
+				TexSym alias_sym = *existing;
+				alias_sym.name = p.name;
+				alias_sym.owns_mreg = false;
+				param_syms.push(alias_sym);
+				continue;
+			}
+		}
+
+		TexExprType aty = self.infer_expr_type(arg_id);
+		if (aty == TY_MATERIAL)
+		{
+			uint mr = self.alloc_mreg(call_expr)!;
+			frame.temp_mregs.push(mr);
+			self.compile_material_into(arg_id, mr)!;
+			param_syms.push({
+				.name = p.name,
+				.kind = SYM_MATERIAL,
+				.reg = mr,
+				.def_ast = self.ast,
+				.def_expr = arg_id,
+				.def_sym_floor = self.sym_floor,
+				.def_sym_limit = self.sym_limit,
+			});
+		}
+		else if (aty == TY_SCALAR || aty == TY_COLOR || aty == TY_PATTERN)
+		{
+			// Eagerly compile into a register (or constant) so multi-use parameters evaluate once per texel,
+			// while retaining caller AST metadata for `warp_depth > 0` re-emission.
+			sz before = self.syms.len();
+			self.bind_local_assign(p.name, arg_id)!;
+			TexSym bound = self.syms.pop()!!;
+			self.sym_limit = frame.prev_limit;
+			while (self.syms.len() > before) (void)self.syms.pop();
+			param_syms.push(bound);
+		}
+		else
+		{
+			// Strings, stop lists, and direction tuples stay as caller AST references.
+			param_syms.push({
+				.name = p.name,
+				.kind = SYM_AST_REF,
+				.def_ast = self.ast,
+				.def_expr = arg_id,
+				.def_sym_floor = self.sym_floor,
+				.def_sym_limit = self.sym_limit,
+			});
+		}
+	}
+
+	self.macro_depth++;
+	sz new_floor = self.syms.len();
+	self.ast = m.ast;
+	self.sym_floor = new_floor;
+	self.sym_limit = new_floor;
+
+	defer catch self.leave_macro_frame(&frame);
+
+	// Push resolved caller args and compile any omitted defaults inside macro's own lexical scope.
+	for (sz pi = 0; pi < params.len; pi++)
+	{
+		if (bound_set[pi])
+		{
+			self.syms.push(param_syms[pi]);
+			self.sym_limit = self.syms.len();
+		}
+		else
+		{
+			self.bind_local_assign(params[pi].name, params[pi].default_value)!;
+		}
+	}
+	return frame;
+}
+
+fn void? TexCompiler.expand_macro_as_scalar(
+	&self,
+	lang::Expr* call_expr,
+	TexMacroBinding* m,
+	lang::CallArg[] args,
+	bool has_piped,
+	lang::ExprId piped_expr)
+{
+	MacroFrame frame = self.enter_macro_frame(call_expr, m, args, has_piped, piped_expr, false, 0)!;
+	defer self.leave_macro_frame(&frame);
+	self.emit_scalar_node(m.body)!;
+}
+
+fn void? TexCompiler.expand_macro_as_color(
+	&self,
+	lang::Expr* call_expr,
+	TexMacroBinding* m,
+	lang::CallArg[] args,
+	bool has_piped,
+	lang::ExprId piped_expr)
+{
+	MacroFrame frame = self.enter_macro_frame(call_expr, m, args, has_piped, piped_expr, false, 0)!;
+	defer self.leave_macro_frame(&frame);
+	self.emit_color_node(m.body)!;
+}
+
+fn void? TexCompiler.expand_macro_as_pattern(
+	&self,
+	lang::Expr* call_expr,
+	TexMacroBinding* m,
+	lang::CallArg[] args,
+	int pat_slot,
+	int field_idx)
+{
+	MacroFrame frame = self.enter_macro_frame(call_expr, m, args, false, lang::NO_EXPR, false, 0)!;
+	defer self.leave_macro_frame(&frame);
+	self.emit_pattern_expr(m.body, pat_slot, field_idx)!;
+}
+
+fn void? TexCompiler.expand_macro_as_material(
+	&self,
+	lang::Expr* call_expr,
+	TexMacroBinding* m,
+	lang::CallArg[] args,
+	bool has_piped_mreg,
+	uint piped_mreg,
+	uint dst_mreg)
+{
+	MacroFrame frame = self.enter_macro_frame(call_expr, m, args, false, lang::NO_EXPR, has_piped_mreg, piped_mreg)!;
+	defer self.leave_macro_frame(&frame);
+	self.compile_material_into(m.body, dst_mreg)!;
+}
+
+// --- External `TexProgram` merging / inlining ---
+
+fn void relocate_expr_ref(TexExprRef* ref, uint code_base) @local @inline
+{
+	if (ref.valid && !ref.is_const)
+	{
+		ref.start += code_base;
+	}
+}
+
+fn void relocate_color_val(TexColorVal* cv, uint code_base) @local @inline
+{
+	if (cv.valid && cv.is_dynamic)
+	{
+		relocate_expr_ref(&cv.expr, code_base);
+	}
+}
+
+fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* ext, uint dst_mreg)
+{
+	// Discover register usage of `ext`.
+	uint max_sreg_plus1 = 0;
+	uint max_creg_plus1 = 0;
+	uint max_preg_plus1 = 0;
+	foreach (op : ext.code)
+	{
+		switch (op.op)
+		{
+			case LOAD_SREG:
+			case STORE_SREG:
+				if (op.target >= 0 && (uint)op.target + 1 > max_sreg_plus1) max_sreg_plus1 = (uint)op.target + 1;
+			case LOAD_CREG:
+			case STORE_CREG:
+				if (op.target >= 0 && (uint)op.target + 1 > max_creg_plus1) max_creg_plus1 = (uint)op.target + 1;
+			case EVAL_TILE_GRID:
+			case EVAL_VORONOI:
+			case EVAL_PLANKS:
+			case EVAL_CRACKS:
+			case LOAD_PAT_FIELD:
+				if (op.target >= 0 && (uint)op.target + 1 > max_preg_plus1) max_preg_plus1 = (uint)op.target + 1;
+			default:
+				break;
+		}
+	}
+
+	if (self.next_sreg + max_sreg_plus1 > (uint)TEX_VM_SREG_CAP)
+	{
+		self.fail(e, "Merging material exceeds scalar register limit (64)");
+		return TEX_COMPILE_ERROR~;
+	}
+	if (self.next_creg + max_creg_plus1 > (uint)TEX_VM_CREG_CAP)
+	{
+		self.fail(e, "Merging material exceeds color register limit (16)");
+		return TEX_COMPILE_ERROR~;
+	}
+	if (self.next_preg + max_preg_plus1 > (uint)TEX_VM_PREG_CAP)
+	{
+		self.fail(e, "Merging material exceeds pattern register limit (16)");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	ushort ext_mreg_mask = (ushort)(1u << (ext.output_mat_reg < (uint)TEX_VM_MREG_CAP ? ext.output_mat_reg : 0u));
+	foreach (&l : ext.layers)
+	{
+		if (l.dst_mat_reg < (uint)TEX_VM_MREG_CAP) ext_mreg_mask |= (ushort)(1u << l.dst_mat_reg);
+		if (l.kind == MAT_COPY || l.kind == MAT_BLEND)
+		{
+			if (l.src_mat_reg < (uint)TEX_VM_MREG_CAP) ext_mreg_mask |= (ushort)(1u << l.src_mat_reg);
+		}
+	}
+
+	uint[TEX_VM_MREG_CAP] mreg_map;
+	uint[TEX_VM_MREG_CAP] temp_mregs;
+	sz temp_mreg_count = 0;
+	defer
+	{
+		for (sz i = 0; i < temp_mreg_count; i++) self.free_mreg(temp_mregs[i]);
+	}
+
+	uint ext_out = ext.output_mat_reg < (uint)TEX_VM_MREG_CAP ? ext.output_mat_reg : 0u;
+	mreg_map[ext_out] = dst_mreg;
+	for (uint r = 0; r < (uint)TEX_VM_MREG_CAP; r++)
+	{
+		if (r == ext_out) continue;
+		if ((ext_mreg_mask & (ushort)(1u << r)) != 0)
+		{
+			uint mapped = self.alloc_mreg(e)!;
+			mreg_map[r] = mapped;
+			temp_mregs[temp_mreg_count++] = mapped;
+		}
+	}
+
+	uint sreg_base = self.next_sreg;
+	uint creg_base = self.next_creg;
+	uint preg_base = self.next_preg;
+	self.next_sreg += max_sreg_plus1;
+	self.next_creg += max_creg_plus1;
+	self.next_preg += max_preg_plus1;
+
+	uint code_base = (uint)self.prog.code.len();
+	int color_base = (int)self.prog.const_colors.len();
+	int grad_base = (int)self.prog.gradients.len();
+	int curve_base = (int)self.prog.curves.len();
+	int img_base = (int)self.prog.images.len();
+	int warp_base = (int)self.prog.warps.len();
+	int pass_base = (int)self.prog.spatial_passes.len();
+	uint setup_base = (uint)self.prog.setup_ops.len();
+	int seed_bias = (int)(ext.seed - self.prog.seed);
+
+	if (ext.const_colors.len() > 0) self.prog.const_colors.push_all(ext.const_colors.array_view());
+	if (ext.gradients.len() > 0) self.prog.gradients.push_all(ext.gradients.array_view());
+	if (ext.curves.len() > 0) self.prog.curves.push_all(ext.curves.array_view());
+	foreach (&img : ext.images) self.prog.images.push(img.clone(self.prog.allocator));
+
+	foreach (raw_op : ext.code)
+	{
+		TexExprOp op = raw_op;
+		switch (op.op)
+		{
+			case JUMP:
+			case JUMP_IF_FALSE:
+			case JUMP_IF_TRUE:
+				op.target += (int)code_base;
+			case LOAD_SREG:
+			case STORE_SREG:
+				op.target += (int)sreg_base;
+			case LOAD_CREG:
+			case STORE_CREG:
+				op.target += (int)creg_base;
+			case EVAL_TILE_GRID:
+			case EVAL_VORONOI:
+			case EVAL_PLANKS:
+			case EVAL_CRACKS:
+				if (op.target >= 0) op.target += (int)preg_base;
+				int old_bias = op.aux >> 3;
+				op.aux = ((old_bias + seed_bias) << 3) | (op.aux & 7);
+			case LOAD_PAT_FIELD:
+				op.target += (int)preg_base;
+			case NOISE_PERLIN:
+			case NOISE_FBM:
+			case NOISE_RIDGED:
+			case NOISE_WARPED:
+			case NOISE_WORLEY:
+			case NOISE_WORLEY_EDGE:
+			case NOISE_BRUSHED:
+			case NOISE_SCRATCHES:
+			case NOISE_DRIPS:
+			case NOISE_CELL_ID:
+				op.aux += seed_bias;
+			case PUSH_COLOR:
+				op.target += color_base;
+			case GRADIENT_MAP:
+				op.target += grad_base;
+			case FN_CURVE:
+				op.target += curve_base;
+			case SAMPLE_IMAGE_COLOR:
+			case SAMPLE_IMAGE_GRAY:
+				op.target += img_base;
+			case EVAL_WARP:
+				op.target += warp_base;
+			case READ_BUF:
+				op.target += pass_base;
+			default:
+				break;
+		}
+		self.prog.code.push(op);
+	}
+
+	foreach (raw_w : ext.warps)
+	{
+		TexWarpDesc w = raw_w;
+		relocate_expr_ref(&w.target, code_base);
+		relocate_expr_ref(&w.field_a, code_base);
+		relocate_expr_ref(&w.field_b, code_base);
+		relocate_expr_ref(&w.field_c, code_base);
+		relocate_expr_ref(&w.intensity, code_base);
+		self.prog.warps.push(w);
+	}
+
+	foreach (raw_p : ext.spatial_passes)
+	{
+		TexSpatialPass sp = raw_p;
+		relocate_expr_ref(&sp.input_expr, code_base);
+		relocate_expr_ref(&sp.fallback_expr, code_base);
+		sp.setup_count += setup_base;
+		sp.out_slot += (uint)pass_base;
+		self.prog.spatial_passes.push(sp);
+	}
+
+	foreach (raw_sr : ext.setup_ops)
+	{
+		TexExprRef sr = raw_sr;
+		relocate_expr_ref(&sr, code_base);
+		self.prog.setup_ops.push(sr);
+	}
+
+	foreach (raw_l : ext.layers)
+	{
+		TexLayer l = raw_l;
+		l.dst_mat_reg = mreg_map[l.dst_mat_reg < (uint)TEX_VM_MREG_CAP ? l.dst_mat_reg : 0u];
+		if (l.kind == MAT_COPY || l.kind == MAT_BLEND)
+		{
+			l.src_mat_reg = mreg_map[l.src_mat_reg < (uint)TEX_VM_MREG_CAP ? l.src_mat_reg : 0u];
+		}
+		if (l.kind == IMAGE) l.image_idx += (sz)img_base;
+		relocate_color_val(&l.color_a, code_base);
+		relocate_color_val(&l.color_b, code_base);
+		relocate_expr_ref(&l.mask, code_base);
+		relocate_expr_ref(&l.opacity, code_base);
+		relocate_expr_ref(&l.height_contrast, code_base);
+		relocate_expr_ref(&l.height_offset, code_base);
+		relocate_expr_ref(&l.rough_a, code_base);
+		relocate_expr_ref(&l.rough_b, code_base);
+		relocate_expr_ref(&l.metal, code_base);
+		relocate_expr_ref(&l.height, code_base);
+		relocate_expr_ref(&l.bump, code_base);
+		relocate_expr_ref(&l.alpha, code_base);
+		relocate_expr_ref(&l.ao, code_base);
+		relocate_expr_ref(&l.emissive_strength, code_base);
+		relocate_expr_ref(&l.scale, code_base);
+		relocate_expr_ref(&l.param_a, code_base);
+		relocate_expr_ref(&l.param_b, code_base);
+		relocate_expr_ref(&l.param_c, code_base);
+		relocate_expr_ref(&l.param_d, code_base);
+		relocate_expr_ref(&l.param_e, code_base);
+		relocate_expr_ref(&l.vary, code_base);
+		relocate_expr_ref(&l.strength, code_base);
+		self.prog.layers.push(l);
+	}
+
+	if (ext.is_procedural) self.prog.is_procedural = true;
+	if (ext.uses_thickness) self.prog.uses_thickness = true;
+}
+
+fn void TexCompiler.emit_flat_material_into(&self, mesh::MaterialDef mat, uint dst_mreg)
+{
+	bool has_emit = (mat.emissive.x > 1e-6f || mat.emissive.y > 1e-6f || mat.emissive.z > 1e-6f)
+		&& mat.emissive_strength > 1e-6f;
+	TexLayer layer = {
+		.kind = BASE_PBR,
+		.dst_mat_reg = dst_mreg,
+		.color_a = {
+			.valid = true,
+			.has_alpha = true,
+			.const_color = mat.base_color,
+		},
+		.rough_a = { .valid = true, .is_const = true, .const_val = mat.roughness },
+		.metal = { .valid = true, .is_const = true, .const_val = mat.metallic },
+		.alpha = { .valid = true, .is_const = true, .const_val = mat.base_color.w },
+	};
+	if (has_emit)
+	{
+		layer.color_b = {
+			.valid = true,
+			.const_color = { mat.emissive.x, mat.emissive.y, mat.emissive.z, 1.0f },
+		};
+		layer.emissive_strength = { .valid = true, .is_const = true, .const_val = mat.emissive_strength };
+	}
+	self.prog.layers.push(layer);
+}
+
+// --- Material stage compilation ---
+
+fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = BASE_PBR, .dst_mat_reg = dst_mreg };
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		String k = arg.name;
+		if (k.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: layer.color_a = self.compile_color(arg.value)!;
+				case 1: layer.rough_a = self.compile_scalar(arg.value)!;
+				case 2: layer.metal = self.compile_scalar(arg.value)!;
+				default:
+					self.fail(e, "pbr() accepts at most 3 positional arguments (color, rough, metal)");
+					return TEX_COMPILE_ERROR~;
+			}
+			pos++;
+			continue;
+		}
+		switch (k)
+		{
+			case "color":
+			case "base_color":
+				layer.color_a = self.compile_color(arg.value)!;
+			case "rough":
+			case "roughness":
+				layer.rough_a = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":
+				layer.metal = self.compile_scalar(arg.value)!;
+			case "height":
+				layer.height = self.compile_scalar(arg.value)!;
+			case "bump":
+				layer.bump = self.compile_scalar(arg.value)!;
+			case "alpha":
+				layer.alpha = self.compile_scalar(arg.value)!;
+			case "ao":
+				layer.ao = self.compile_scalar(arg.value)!;
+			case "emissive":
+				layer.color_b = self.compile_color(arg.value)!;
+			case "emissive_strength":
+				layer.emissive_strength = self.compile_scalar(arg.value)!;
+			case "seed":
+				TexExprRef sref = self.compile_scalar(arg.value)!;
+				if (!sref.is_const)
+				{
+					self.fail(e, "pbr(seed=...) must be a constant number");
+					return TEX_COMPILE_ERROR~;
+				}
+				self.prog.seed = (uint)math::max(0.0f, sref.const_val);
+			default:
+				self.fail_fmt(e, "Unknown pbr() argument '%s'", k);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_preset_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	String preset_name = "";
+	bool has_name = false;
+
+	foreach (i, arg : args)
+	{
+		if ((arg.name.len == 0 && i == 0) || arg.name == "name")
+		{
+			preset_name = self.resolve_string_arg(arg.value, "preset() name", allow_ident: true)!;
+			has_name = true;
+		}
+	}
+
+	if (!has_name)
+	{
+		self.fail(e, "preset() requires a preset name argument");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	PresetKind? kind = parse_preset(preset_name);
+	if (catch kind)
+	{
+		self.fail_fmt(e, "Unknown smart material preset '%s'", preset_name);
+		return TEX_COMPILE_ERROR~;
+	}
+
+	TexLayer layer = {
+		.kind = BASE_PRESET,
+		.dst_mat_reg = dst_mreg,
+		.preset = default_preset_params(kind),
+	};
+	self.prog.is_procedural = true;
+
+	foreach (i, arg : args)
+	{
+		String k = arg.name;
+		if ((k.len == 0 && i == 0) || k == "name") continue;
+		if (k.len == 0)
+		{
+			self.fail(e, "preset() takes keyword arguments after the preset name");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (k)
+		{
+			case "color":
+				layer.color_a = self.compile_color(arg.value)!;
+				if (!layer.color_a.is_dynamic)
+				{
+					layer.preset.has_color = true;
+					layer.preset.color = {
+						layer.color_a.const_color.x,
+						layer.color_a.const_color.y,
+						layer.color_a.const_color.z,
+					};
+				}
+			case "rust":
+				layer.param_b = self.compile_scalar(arg.value)!;
+				if (layer.param_b.is_const) layer.preset.rust = layer.param_b.const_val;
+			case "wear":
+				layer.param_c = self.compile_scalar(arg.value)!;
+				if (layer.param_c.is_const) layer.preset.wear = layer.param_c.const_val;
+			case "grime":
+				layer.param_d = self.compile_scalar(arg.value)!;
+				if (layer.param_d.is_const) layer.preset.grime = layer.param_d.const_val;
+			case "scratches":
+				layer.param_e = self.compile_scalar(arg.value)!;
+				if (layer.param_e.is_const) layer.preset.scratches = layer.param_e.const_val;
+			case "scale":
+				layer.scale = self.compile_scalar(arg.value)!;
+				if (layer.scale.is_const) layer.preset.scale = layer.scale.const_val;
+			case "seed":
+				TexExprRef sref = self.compile_scalar(arg.value)!;
+				if (!sref.is_const)
+				{
+					self.fail(e, "preset(seed=...) must be a constant number");
+					return TEX_COMPILE_ERROR~;
+				}
+				uint s_val = (uint)math::max(0.0f, sref.const_val);
+				layer.preset.seed = s_val;
+				self.prog.seed = s_val;
+			default:
+				self.fail_fmt(e, "Unknown preset() argument '%s'", k);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_layer_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = LAYER, .dst_mat_reg = dst_mreg };
+	self.prog.is_procedural = true;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			self.fail(e, "layer()/coat() expects keyword arguments");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "color":
+				layer.color_a = self.compile_color(arg.value)!;
+			case "rough":
+			case "roughness":
+				layer.rough_a = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":
+				layer.metal = self.compile_scalar(arg.value)!;
+			case "height":
+				layer.height = self.compile_scalar(arg.value)!;
+			case "bump":
+				layer.bump = self.compile_scalar(arg.value)!;
+			case "emissive":
+				layer.color_b = self.compile_color(arg.value)!;
+			case "emissive_strength":
+				layer.emissive_strength = self.compile_scalar(arg.value)!;
+			case "alpha":
+				layer.alpha = self.compile_scalar(arg.value)!;
+			case "ao":
+				layer.ao = self.compile_scalar(arg.value)!;
+			case "mask":
+				layer.mask = self.compile_scalar(arg.value)!;
+			case "opacity":
+				layer.opacity = self.compile_scalar(arg.value)!;
+			case "blend":
+				String bstr = self.resolve_string_arg(arg.value, "layer blend")!;
+				if (bstr == "height") { layer.use_height_blend = true; }
+				else if (bstr == "normal") { layer.use_height_blend = false; }
+				else
+				{
+					self.fail_fmt(self.ast.expr(arg.value), "Unknown layer(blend=...) mode '%s' (expected normal or height)", bstr);
+					return TEX_COMPILE_ERROR~;
+				}
+			case "height_contrast":
+				layer.height_contrast = self.compile_scalar(arg.value)!;
+			case "height_offset":
+				layer.height_offset = self.compile_scalar(arg.value)!;
+			case "color_blend":
+				String cb = self.resolve_string_arg(arg.value, "layer color_blend")!;
+				layer.color_blend = self.parse_blend_mode(self.ast.expr(arg.value), cb)!;
+			case "rough_blend":
+				String rb = self.resolve_string_arg(arg.value, "layer rough_blend")!;
+				layer.rough_blend = self.parse_blend_mode(self.ast.expr(arg.value), rb)!;
+			case "height_blend":
+				String hb = self.resolve_string_arg(arg.value, "layer height_blend")!;
+				layer.height_blend = self.parse_height_blend_mode(self.ast.expr(arg.value), hb)!;
+			default:
+				self.fail_fmt(e, "Unknown layer() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_mat_blend_stage(
+	&self,
+	lang::Expr* e,
+	lang::CallArg[] args,
+	bool is_piped,
+	uint dst_mreg)
+{
+	lang::ExprId base_id = lang::NO_EXPR;
+	lang::ExprId other_id = lang::NO_EXPR;
+	TexLayer layer = { .kind = MAT_BLEND, .dst_mat_reg = dst_mreg };
+	self.prog.is_procedural = true;
+
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (!is_piped && pos == 0) { base_id = arg.value; pos++; continue; }
+			if ((is_piped && pos == 0) || (!is_piped && pos == 1))
+			{
+				other_id = arg.value;
+				pos++;
+				continue;
+			}
+			self.fail(e, "Too many positional arguments to 'mat_blend'");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "base":
+				if (is_piped) { self.fail(e, "mat_blend() already received base material from pipe"); return TEX_COMPILE_ERROR~; }
+				base_id = arg.value;
+			case "other":
+			case "top":
+				other_id = arg.value;
+			case "mask":
+				layer.mask = self.compile_scalar(arg.value)!;
+			case "opacity":
+				layer.opacity = self.compile_scalar(arg.value)!;
+			case "blend":
+				String bstr = self.resolve_string_arg(arg.value, "mat_blend blend")!;
+				if (bstr == "height") { layer.use_height_blend = true; }
+				else if (bstr == "normal") { layer.use_height_blend = false; }
+				else
+				{
+					self.fail_fmt(self.ast.expr(arg.value), "Unknown mat_blend(blend=...) mode '%s' (expected normal or height)", bstr);
+					return TEX_COMPILE_ERROR~;
+				}
+			case "height_contrast":
+				layer.height_contrast = self.compile_scalar(arg.value)!;
+			case "height_offset":
+				layer.height_offset = self.compile_scalar(arg.value)!;
+			case "color_blend":
+				String cb = self.resolve_string_arg(arg.value, "mat_blend color_blend")!;
+				layer.color_blend = self.parse_blend_mode(self.ast.expr(arg.value), cb)!;
+			case "rough_blend":
+				String rb = self.resolve_string_arg(arg.value, "mat_blend rough_blend")!;
+				layer.rough_blend = self.parse_blend_mode(self.ast.expr(arg.value), rb)!;
+			case "height_blend":
+				String hb = self.resolve_string_arg(arg.value, "mat_blend height_blend")!;
+				layer.height_blend = self.parse_height_blend_mode(self.ast.expr(arg.value), hb)!;
+			default:
+				self.fail_fmt(e, "Unknown mat_blend() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	if (!is_piped)
+	{
+		if (base_id == lang::NO_EXPR)
+		{
+			self.fail(e, "mat_blend() requires a base material");
+			return TEX_COMPILE_ERROR~;
+		}
+		self.compile_material_into(base_id, dst_mreg)!;
+	}
+	if (other_id == lang::NO_EXPR)
+	{
+		self.fail(e, "mat_blend() requires an overlay material argument");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	// Reuse existing register directly when `other` is a local material symbol; otherwise compile into a temp register.
+	uint src_mreg = 0;
+	bool owns_src = false;
+	lang::Expr* oe = self.ast.expr(other_id);
+	if (oe.kind == IDENT)
+	{
+		if (try sym = self.find_sym(oe.name))
+		{
+			if (sym.kind == SYM_MATERIAL)
+			{
+				src_mreg = sym.reg;
+			}
+			else
+			{
+				owns_src = true;
+			}
+		}
+		else
+		{
+			owns_src = true;
+		}
+	}
+	else
+	{
+		owns_src = true;
+	}
+
+	if (owns_src)
+	{
+		src_mreg = self.alloc_mreg(oe)!;
+		defer self.free_mreg(src_mreg);
+		self.compile_material_into(other_id, src_mreg)!;
+		layer.src_mat_reg = src_mreg;
+		self.prog.layers.push(layer);
+		return;
+	}
+
+	layer.src_mat_reg = src_mreg;
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_bump_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = BUMP, .dst_mat_reg = dst_mreg };
+	self.prog.is_procedural = true;
+	foreach (i, arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (i == 0)
+			{
+				layer.bump = self.compile_scalar(arg.value)!;
+				continue;
+			}
+			self.fail(e, "bump() accepts at most one positional argument (amount)");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "amount":
+			case "depth":
+			case "strength":
+				layer.bump = self.compile_scalar(arg.value)!;
+			case "mask":
+				layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown bump() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_stripe_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = {
+		.kind = STRIPE,
+		.dst_mat_reg = dst_mreg,
+		.stripe_axis = BBOX_Y,
+	};
+	self.prog.is_procedural = true;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			self.fail(e, "stripe() expects keyword arguments");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "axis":              layer.stripe_axis = self.compile_stripe_axis(arg.value)!;
+			case "pos":               layer.param_a = self.compile_scalar(arg.value)!;
+			case "width":             layer.param_b = self.compile_scalar(arg.value)!;
+			case "soft":              layer.param_c = self.compile_scalar(arg.value)!;
+			case "color":             layer.color_a = self.compile_color(arg.value)!;
+			case "rough":
+			case "roughness":         layer.rough_a = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":          layer.metal = self.compile_scalar(arg.value)!;
+			case "bump":              layer.bump = self.compile_scalar(arg.value)!;
+			case "emissive":          layer.color_b = self.compile_color(arg.value)!;
+			case "emissive_strength": layer.emissive_strength = self.compile_scalar(arg.value)!;
+			case "alpha":             layer.alpha = self.compile_scalar(arg.value)!;
+			case "mask":              layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown stripe() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_weave_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = WEAVE, .dst_mat_reg = dst_mreg };
+	self.prog.is_procedural = true;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			self.fail(e, "weave() expects keyword arguments");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "scale":     layer.scale = self.compile_scalar(arg.value)!;
+			case "color_a":   layer.color_a = self.compile_color(arg.value)!;
+			case "color_b":   layer.color_b = self.compile_color(arg.value)!;
+			case "rough_a":   layer.rough_a = self.compile_scalar(arg.value)!;
+			case "rough_b":   layer.rough_b = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":  layer.metal = self.compile_scalar(arg.value)!;
+			case "bump":      layer.bump = self.compile_scalar(arg.value)!;
+			case "mask":      layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown weave() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_checker_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = CHECKER, .dst_mat_reg = dst_mreg };
+	self.prog.is_procedural = true;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			self.fail(e, "checker() expects keyword arguments");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "scale":     layer.scale = self.compile_scalar(arg.value)!;
+			case "color_a":   layer.color_a = self.compile_color(arg.value)!;
+			case "color_b":   layer.color_b = self.compile_color(arg.value)!;
+			case "rough":
+			case "roughness":
+			case "rough_a":   layer.rough_a = self.compile_scalar(arg.value)!;
+			case "rough_b":   layer.rough_b = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":  layer.metal = self.compile_scalar(arg.value)!;
+			case "bump":      layer.bump = self.compile_scalar(arg.value)!;
+			case "mask":      layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown checker() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_bricks_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = BRICKS, .dst_mat_reg = dst_mreg };
+	self.prog.is_procedural = true;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			self.fail(e, "bricks() expects keyword arguments");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "scale":        layer.scale = self.compile_scalar(arg.value)!;
+			case "mortar":       layer.param_a = self.compile_scalar(arg.value)!;
+			case "color":        layer.color_a = self.compile_color(arg.value)!;
+			case "mortar_color": layer.color_b = self.compile_color(arg.value)!;
+			case "rough":
+			case "roughness":    layer.rough_a = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":     layer.metal = self.compile_scalar(arg.value)!;
+			case "bump":         layer.bump = self.compile_scalar(arg.value)!;
+			case "vary":         layer.vary = self.compile_scalar(arg.value)!;
+			case "mask":         layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown bricks() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_hex_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = HEX, .dst_mat_reg = dst_mreg };
+	self.prog.is_procedural = true;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			self.fail(e, "hex() expects keyword arguments");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "scale":     layer.scale = self.compile_scalar(arg.value)!;
+			case "gap":       layer.param_a = self.compile_scalar(arg.value)!;
+			case "color":     layer.color_a = self.compile_color(arg.value)!;
+			case "gap_color": layer.color_b = self.compile_color(arg.value)!;
+			case "rough":
+			case "roughness": layer.rough_a = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":  layer.metal = self.compile_scalar(arg.value)!;
+			case "bump":      layer.bump = self.compile_scalar(arg.value)!;
+			case "mask":      layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown hex() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_panel_lines_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = PANEL_LINES, .dst_mat_reg = dst_mreg };
+	self.prog.is_procedural = true;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			self.fail(e, "panel_lines() expects keyword arguments");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "scale":     layer.scale = self.compile_scalar(arg.value)!;
+			case "width":     layer.param_a = self.compile_scalar(arg.value)!;
+			case "depth":
+			case "bump":      layer.bump = self.compile_scalar(arg.value)!;
+			case "color":     layer.color_a = self.compile_color(arg.value)!;
+			case "rough":
+			case "roughness": layer.rough_a = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":  layer.metal = self.compile_scalar(arg.value)!;
+			case "vary":      layer.vary = self.compile_scalar(arg.value)!;
+			case "mask":      layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown panel_lines() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_emissive_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = EMISSIVE, .dst_mat_reg = dst_mreg };
+	self.prog.is_procedural = true;
+	foreach (i, arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (i == 0)
+			{
+				layer.color_a = self.compile_color(arg.value)!;
+				continue;
+			}
+			self.fail(e, "emissive() accepts at most one positional argument (color)");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "color":             layer.color_a = self.compile_color(arg.value)!;
+			case "strength":
+			case "emissive_strength": layer.emissive_strength = self.compile_scalar(arg.value)!;
+			case "mask":              layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown emissive() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_alpha_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = ALPHA, .dst_mat_reg = dst_mreg };
+	self.prog.is_procedural = true;
+	foreach (i, arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (i == 0)
+			{
+				layer.alpha = self.compile_scalar(arg.value)!;
+				continue;
+			}
+			self.fail(e, "alpha() accepts at most one positional argument (value)");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "value": layer.alpha = self.compile_scalar(arg.value)!;
+			case "mask":  layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown alpha() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_image_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = IMAGE, .dst_mat_reg = dst_mreg };
+	String img_path = "";
+	bool has_path = false;
+	lang::Expr* path_expr = e;
+
+	foreach (i, arg : args)
+	{
+		String k = arg.name;
+		if ((k.len == 0 && i == 0) || k == "path")
+		{
+			if (has_path)
+			{
+				self.fail(e, "image() received duplicate path argument");
+				return TEX_COMPILE_ERROR~;
+			}
+			img_path = self.resolve_string_arg(arg.value, "image() path")!;
+			path_expr = self.ast.expr(arg.value);
+			has_path = true;
+			continue;
+		}
+		if (k.len == 0)
+		{
+			self.fail(e, "image() takes keyword arguments after the texture path");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (k)
+		{
+			case "scale":     layer.scale = self.compile_scalar(arg.value)!;
+			case "strength":  layer.strength = self.compile_scalar(arg.value)!;
+			case "rough":
+			case "roughness": layer.rough_a = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":  layer.metal = self.compile_scalar(arg.value)!;
+			case "bump":      layer.bump = self.compile_scalar(arg.value)!;
+			case "mask":      layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown image() argument '%s'", k);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	if (!has_path)
+	{
+		self.fail(e, "image() requires a texture path argument");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	TexImage img = self.load_tex_image(path_expr, img_path)!;
+	layer.image_idx = self.prog.images.len();
+	self.prog.images.push(img);
+	self.prog.is_procedural = true;
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, uint dst_mreg)
+{
+	lang::Expr* e = self.ast.expr(stage_id);
+	if (e.kind != CALL)
+	{
+		self.fail(e, "Each stage in a Tex-Pipe material must be a function call");
+		return TEX_COMPILE_ERROR~;
+	}
+	lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
+	String callee = e.call.callee;
+
+	switch (callee)
+	{
+		case "layer":
+		case "coat":
+			self.compile_layer_stage(e, args, dst_mreg)!;
+		case "mat_blend":
+			self.compile_mat_blend_stage(e, args, is_piped: true, dst_mreg: dst_mreg)!;
+		case "bump":
+			self.compile_bump_stage(e, args, dst_mreg)!;
+		case "stripe":
+			self.compile_stripe_stage(e, args, dst_mreg)!;
+		case "weave":
+			self.compile_weave_stage(e, args, dst_mreg)!;
+		case "checker":
+			self.compile_checker_stage(e, args, dst_mreg)!;
+		case "bricks":
+			self.compile_bricks_stage(e, args, dst_mreg)!;
+		case "hex":
+			self.compile_hex_stage(e, args, dst_mreg)!;
+		case "panel_lines":
+			self.compile_panel_lines_stage(e, args, dst_mreg)!;
+		case "emissive":
+			self.compile_emissive_stage(e, args, dst_mreg)!;
+		case "alpha":
+			self.compile_alpha_stage(e, args, dst_mreg)!;
+		case "image":
+		case "tex":
+			self.compile_image_stage(e, args, dst_mreg)!;
+		default:
+			if (try m = self.find_macro(callee))
+			{
+				// Copy current `dst_mreg` into an isolated temp register so the macro can read its
+				// piped input multiple times without aliasing `dst_mreg`.
+				uint in_mreg = self.alloc_mreg(e)!;
+				defer self.free_mreg(in_mreg);
+				self.prog.layers.push({
+					.kind = MAT_COPY,
+					.dst_mat_reg = in_mreg,
+					.src_mat_reg = dst_mreg,
+				});
+				self.expand_macro_as_material(e, m, args, has_piped_mreg: true, piped_mreg: in_mreg, dst_mreg: dst_mreg)!;
+				return;
+			}
+			self.fail_fmt(e, "Unknown Tex-Pipe stage '%s'", callee);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn void collect_pipe_stages(lang::Program* ast, lang::ExprId id, List {lang::ExprId}* out) @local
+{
+	lang::Expr* e = ast.expr(id);
+	if (e.kind == PIPE)
+	{
+		collect_pipe_stages(ast, e.pipe.left, out);
+		collect_pipe_stages(ast, e.pipe.right, out);
+		return;
+	}
+	out.push(id);
+}
+
+fn void? TexCompiler.compile_material_into(&self, lang::ExprId id, uint dst_mreg)
+{
+	lang::Expr* e = self.ast.expr(id);
+	switch (e.kind)
+	{
+		case BLOCK:
+			sz saved_syms = self.syms.len();
+			sz saved_limit = self.sym_limit;
+			defer self.pop_block_syms(saved_syms, saved_limit);
+			self.compile_block_stmts(e)!;
+			self.compile_material_into(e.block.result, dst_mreg)!;
+
+		case PIPE:
+			List {lang::ExprId} stages;
+			stages.init(self.prog.allocator);
+			defer stages.free();
+			collect_pipe_stages(self.ast, id, &stages);
+			self.compile_material_into(stages[0], dst_mreg)!;
+			for (sz i = 1; i < stages.len(); i++)
+			{
+				self.compile_piped_material_stage(stages[i], dst_mreg)!;
+			}
+
+		case IDENT:
+			if (try sym = self.find_sym(e.name))
+			{
+				if (sym.kind == SYM_MATERIAL)
+				{
+					if (sym.reg != dst_mreg)
+					{
+						self.prog.layers.push({
+							.kind = MAT_COPY,
+							.dst_mat_reg = dst_mreg,
+							.src_mat_reg = sym.reg,
+						});
+					}
+					return;
+				}
+				if (sym.kind == SYM_AST_REF && self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
+				{
+					lang::Program* prev_ast = self.ast;
+					sz prev_floor = self.sym_floor;
+					sz prev_limit = self.sym_limit;
+					self.reemit_depth++;
+					self.ast = sym.def_ast;
+					self.sym_floor = sym.def_sym_floor;
+					self.sym_limit = sym.def_sym_limit;
+					defer
+					{
+						self.ast = prev_ast;
+						self.sym_floor = prev_floor;
+						self.sym_limit = prev_limit;
+						self.reemit_depth--;
+					}
+					self.compile_material_into(sym.def_expr, dst_mreg)!;
+					return;
+				}
+				self.fail_fmt(e, "Variable '%s' is not a material", e.name);
+				return TEX_COMPILE_ERROR~;
+			}
+			if (try ext = self.find_material(e.name))
+			{
+				if (ext.prog != null)
+				{
+					self.inline_external_program(e, ext.prog, dst_mreg)!;
+				}
+				else
+				{
+					self.emit_flat_material_into(ext.flat, dst_mreg);
+				}
+				return;
+			}
+			self.fail_fmt(e, "Unknown material '%s'", e.name);
+			return TEX_COMPILE_ERROR~;
+
+		case CALL:
+			lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
+			switch (e.call.callee)
+			{
+				case "pbr":
+				case "material":
+					self.compile_pbr_stage(e, args, dst_mreg)!;
+				case "preset":
+					self.compile_preset_stage(e, args, dst_mreg)!;
+				case "mat_blend":
+					self.compile_mat_blend_stage(e, args, is_piped: false, dst_mreg: dst_mreg)!;
+				default:
+					if (try m = self.find_macro(e.call.callee))
+					{
+						self.expand_macro_as_material(e, m, args, has_piped_mreg: false, piped_mreg: 0, dst_mreg: dst_mreg)!;
+						return;
+					}
+					self.fail_fmt(e, "Tex-Pipe material must start with pbr(), preset(), mat_blend(), or a material, got '%s'", e.call.callee);
+					return TEX_COMPILE_ERROR~;
+			}
+
+		default:
+			self.fail(e, "Material expression must evaluate to a material (pbr, preset, block, or material reference)");
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+<*
+ Compile a `.kiln` Tex-Pipe or material node graph AST expression into a zero-allocation `TexProgram`.
+
+ @param [&in] ast : "Parsed `.kiln` program owning `root`"
+ @param root : "Root expression id (typically from a `MATERIAL` statement)"
+ @param [in] bindings : "Optional scalar and color variables visible from enclosing script scope"
+ @param [&inout] allocator : "Owner allocator for the compiled `TexProgram`"
+ @param [inout] err_out : "Optional buffer receiving `line:col: message` on failure"
+ @param [in] base_dir : "Optional script directory used to resolve relative image paths"
+ @param [in] sandbox_root : "Optional sandbox directory restricting image file access"
+ @param [in] macros : "Optional user or imported `def` macros expandable inside the material graph"
+ @param [in] materials : "Optional existing scene materials reusable or blendable inside the graph"
+ @require root >= 0 && (sz)root < ast.exprs.len() : "Root ExprId out of range"
+
+ @return "Compiled `TexProgram`. Caller frees with `TexProgram.free()`"
+ @return? TEX_COMPILE_ERROR
+*>
+fn TexProgram? compile_tex_program(
+	lang::Program* ast,
+	lang::ExprId root,
+	TexBinding[] bindings = {},
+	Allocator allocator = mem,
+	DString* err_out = null,
+	String base_dir = "",
+	String sandbox_root = "",
+	TexMacroBinding[] macros = {},
+	TexMaterialBinding[] materials = {})
+{
+	if (err_out != null) err_out.clear();
+
+	TexProgram prog;
+	prog.init(allocator);
+	defer catch prog.free();
+
+	TexCompiler compiler = {
+		.ast = ast,
+		.prog = &prog,
+		.bindings = bindings,
+		.macros = macros,
+		.materials = materials,
+		.err_out = err_out,
+		.base_dir = base_dir,
+		.sandbox_root = sandbox_root,
+		.mreg_used = 1u, // reserve register 0 for final output
+	};
+	compiler.syms.init(allocator);
+	defer compiler.syms.free();
+
+	compiler.compile_material_into(root, 0u)!;
+	return prog;
+}

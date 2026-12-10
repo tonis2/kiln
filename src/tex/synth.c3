@@ -1,11 +1,13 @@
 <*
  Multi-threaded CPU PBR texture synthesizer and PNG map writer.
 
- Evaluates a compiled `TexProgram` across baked 3D geometry maps in two deterministic
- multi-threaded passes: Pass 1 evaluates surface channels and captures scalar micro-height;
- Pass 2 synthesizes texel-sharp OpenGL tangent-space normal maps via 2x2 UV-Jacobian
- Scharr differentiation on continuous interiors with centered 3D finite differences at
- UV island boundaries and seams, then packs ORM/emissive and dilates across UV gutters.
+ Evaluates a compiled `TexProgram` across baked 3D geometry maps: optional 2D spatial filter
+ passes (`blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`) run first in topological
+ order, followed by two deterministic multi-threaded passes: Pass 1 evaluates surface channels
+ and captures scalar micro-height; Pass 2 synthesizes texel-sharp OpenGL tangent-space normal
+ maps via 2x2 UV-Jacobian Scharr differentiation on continuous interiors with centered 3D
+ finite differences at UV island boundaries and seams, then packs ORM/emissive and dilates
+ across UV gutters.
 *>
 module kiln::tex;
 
@@ -51,6 +53,7 @@ struct SynthWorkerJob @private
 {
 	BakedMaps* maps;
 	TexProgram* prog;
+	float[][] spatial_bufs;
 	char[] albedo_rgba;
 	char[] orm_rgb;
 	char[] normal_rgb;
@@ -68,19 +71,33 @@ struct SynthWorkerJob @private
 	float peak_emissive;
 }
 
-fn EvalCtx build_eval_ctx(BakedMaps* maps, sz idx, sz count, float u, float v, Vec3f n) @private @inline
+fn EvalCtx build_eval_ctx(
+	BakedMaps* maps,
+	sz idx,
+	sz count,
+	float u,
+	float v,
+	Vec3f n,
+	float[][] spatial_bufs = {}) @private @inline
 {
 	float curv = maps.curvature.len >= count ? math::clamp(maps.curvature[idx], -1.0f, 1.0f) : 0.0f;
+	Vec3f bn = maps.bent_normal.len >= count ? kmath::vec3f_safe_norm(maps.bent_normal[idx]) : n;
+	if (bn.dot(bn) < 0.5f) bn = n;
+	float thick = maps.thickness.len >= count ? math::clamp(maps.thickness[idx], 0.0f, 1.0f) : 1.0f;
 	return {
 		.pos = maps.position[idx],
 		.bbox = maps.bbox_norm[idx],
 		.normal = n,
+		.bent_normal = bn,
 		.ao = math::clamp(maps.ao[idx], 0.0f, 1.0f),
 		.edge_wear = math::clamp(maps.edge_wear[idx], 0.0f, 1.0f),
 		.cavity = math::clamp(maps.cavity[idx], 0.0f, 1.0f),
 		.curvature = curv,
+		.thickness = thick,
 		.u = u,
 		.v = v,
+		.spatial_bufs = spatial_bufs,
+		.texel_idx = idx,
 	};
 }
 
@@ -155,7 +172,7 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 			Vec3f n = kmath::vec3f_safe_norm(maps.normal[idx]);
 			if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
 
-			EvalCtx ctx = build_eval_ctx(maps, idx, count, ((float)x + 0.5f) * inv_w, v, n);
+			EvalCtx ctx = build_eval_ctx(maps, idx, count, ((float)x + 0.5f) * inv_w, v, n, job.spatial_bufs);
 			PbrSample center = prog.eval(&ctx);
 
 			char alpha_u8 = float_to_u8(center.alpha);
@@ -289,6 +306,7 @@ fn Vec3f synth_texel_normal(
 	}
 
 	// Exact boundary / UV-seam fallback: centered 3D finite differences along (T, B).
+	// Leave `spatial_bufs` empty so shifted 3D probes use `READ_BUF` pointwise fallback instead of the unshifted center texel.
 	TexProgram* prog = job.prog;
 	EvalCtx ctx_base = build_eval_ctx(maps, idx, count, u, v, n);
 
@@ -632,6 +650,13 @@ fn BakedPbrTextures synthesize_pbr(
 	}
 	defer if (height_buf.len > 0) alloc::free(allocator, height_buf);
 
+	SpatialBuffers sbufs;
+	if (prog.spatial_passes.len() > 0)
+	{
+		sbufs = eval_spatial_passes(maps, prog, num_workers, texel_m, allocator);
+	}
+	defer sbufs.free();
+
 	SynthWorkerJob[] jobs = alloc::new_array(allocator, SynthWorkerJob, (sz)num_workers);
 	defer alloc::free(allocator, jobs);
 
@@ -640,6 +665,7 @@ fn BakedPbrTextures synthesize_pbr(
 		jobs[i] = {
 			.maps = maps,
 			.prog = prog,
+			.spatial_bufs = sbufs.buffers,
 			.albedo_rgba = out.albedo_rgba,
 			.orm_rgb = out.orm_rgb,
 			.normal_rgb = out.normal_rgb,

@@ -134,6 +134,9 @@ fn void test_missing_uvs_and_invalid_args()
 	test::@error(
 		tex::bake_geometry_maps(&uv_box, &uv_tri, null, { .res = 32, .ao_radius = float::nan }),
 		tex::BAKE_INVALID_ARGS);
+	test::@error(
+		tex::bake_geometry_maps(&uv_box, &uv_tri, null, { .res = 32, .thickness_radius = float::nan }),
+		tex::BAKE_INVALID_ARGS);
 }
 
 fn void test_cube_on_ground_plane_contact_ao_bbox_and_edge_wear()
@@ -335,6 +338,10 @@ fn void test_multithreaded_determinism_bit_identical()
 	{
 		test::eq(single.valid[i], multi.valid[i]);
 		test::eq(bitcast(single.ao[i], uint), bitcast(multi.ao[i], uint));
+		test::eq(bitcast(single.bent_normal[i].x, uint), bitcast(multi.bent_normal[i].x, uint));
+		test::eq(bitcast(single.bent_normal[i].y, uint), bitcast(multi.bent_normal[i].y, uint));
+		test::eq(bitcast(single.bent_normal[i].z, uint), bitcast(multi.bent_normal[i].z, uint));
+		test::eq(bitcast(single.thickness[i], uint), bitcast(multi.thickness[i], uint));
 		test::eq(bitcast(single.edge_wear[i], uint), bitcast(multi.edge_wear[i], uint));
 		test::eq(bitcast(single.cavity[i], uint), bitcast(multi.cavity[i], uint));
 		test::eq(bitcast(single.curvature[i], uint), bitcast(multi.curvature[i], uint));
@@ -426,10 +433,18 @@ fn void test_compute_mesh_bake_hash_sensitivity()
 	ulong h_ao = tex::compute_mesh_bake_hash(&box, { .res = 128, .ao_samples = 64 });
 	ulong h_sharp = tex::compute_mesh_bake_hash(&box, { .res = 128, .ao_samples = 32, .sharp_angle_deg = 20.0f });
 	ulong h_gutter = tex::compute_mesh_bake_hash(&box, { .res = 128, .ao_samples = 32, .gutter_px = 4 });
+	ulong h_thick = tex::compute_mesh_bake_hash(&box, { .res = 128, .ao_samples = 32, .bake_thickness = true });
+	ulong h_thick_neg = tex::compute_mesh_bake_hash(
+		&box, { .res = 128, .ao_samples = 32, .bake_thickness = true, .thickness_radius = -1.0f });
+	ulong h_thick_rad = tex::compute_mesh_bake_hash(
+		&box, { .res = 128, .ao_samples = 32, .bake_thickness = true, .thickness_radius = 0.5f });
 	test::ne(h0, h_res);
 	test::ne(h0, h_ao);
 	test::ne(h0, h_sharp);
 	test::ne(h0, h_gutter);
+	test::ne(h0, h_thick);
+	test::eq(h_thick, h_thick_neg);
+	test::ne(h_thick, h_thick_rad);
 
 	// Mutating UVs, pivot, or vertex positions changes the hash.
 	box.uvs[0].x += 0.01f;
@@ -925,4 +940,216 @@ fn void test_synth_uv_jacobian_normals_rotated_and_mirrored()
 		test::lt(math::abs(bg - 128), 2);
 		test::lt(math::abs(bb - 249), 2);
 	}
+}
+
+fn void test_bent_normal_tilts_away_from_wall_and_dilates()
+{
+	// 2x2 horizontal floor (`x, z in [-1, +1]`) mapped to `[0.25, 0.75]^2` in UV space
+	// so `+U` maps to `+X` and gutters exist outside the chart.
+	PolyMesh floor = mesh::prim_plane(2.0, 2.0, 1, 1)!!;
+	defer floor.free();
+	floor.uvs.push({ 0.25f, 0.25f }); // (-1, 0, -1)
+	floor.uvs.push({ 0.25f, 0.75f }); // (-1, 0, +1)
+	floor.uvs.push({ 0.75f, 0.75f }); // (+1, 0, +1)
+	floor.uvs.push({ 0.75f, 0.25f }); // (+1, 0, -1)
+
+	TriMesh ftri = floor.triangulate(mem);
+	defer ftri.free();
+
+	// 1. Open unoccluded plane keeps bent_normal aligned with +Y.
+	BakedMaps open = tex::bake_geometry_maps(
+		&floor, &ftri, null, { .res = 64, .ao_samples = 32, .no_dilation = true, .threads = 2 })!!;
+	defer open.free();
+
+	sz center = uv_to_texel(&open, { 0.5f, 0.5f });
+	test::eq(open.valid[center], true);
+	test::eq_approx(open.bent_normal[center].length(), 1.0, delta: 1e-4);
+	test::gt(open.bent_normal[center].y, 0.95f);
+	test::lt(math::abs(open.bent_normal[center].x), 0.08f);
+
+	// 2. Disabled AO stores smooth normal in bent_normal.
+	BakedMaps no_ao = tex::bake_geometry_maps(
+		&floor, &ftri, null, { .res = 64, .disable_ao = true, .no_dilation = true })!!;
+	defer no_ao.free();
+	test::eq_approx(no_ao.bent_normal[center].x, 0.0, delta: 1e-6);
+	test::eq_approx(no_ao.bent_normal[center].y, 1.0, delta: 1e-6);
+	test::eq_approx(no_ao.bent_normal[center].z, 0.0, delta: 1e-6);
+
+	// 3. Place an occluding wall just outside the +X edge (`x in [1.05, 1.25], y in [0, 1.5]`):
+	//    floor texels near the wall must tilt bent_normal toward -X (away from the wall).
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+	scene.set_part("floor", floor.clone(mem));
+	PolyMesh wall = mesh::prim_box(0.2, 1.5, 2.5)!!;
+	wall.transform(kmath::mat4d_translate({ 1.15, 0.75, 0.0 }));
+	scene.set_part("wall", wall);
+
+	BakedMaps walled = tex::bake_geometry_maps(
+		&floor,
+		&ftri,
+		&scene,
+		{ .res = 64, .ao_samples = 32, .ao_radius = 1.0f, .gutter_px = 4, .threads = 2 })!!;
+	defer walled.free();
+
+	// `x = +0.75` (`0.30m` left of wall) maps to `u = 0.25 + 0.5 * (1.75 / 2.0) = 0.6875`.
+	sz near_wall = uv_to_texel(&walled, { 0.6875f, 0.5f });
+	// `x = -0.75` (`1.80m` left of wall, beyond ao_radius) maps to `u = 0.3125`.
+	sz far_wall = uv_to_texel(&walled, { 0.3125f, 0.5f });
+	// 2px right of the [16..47] UV chart is inside the 4px gutter next to the wall.
+	sz right_gutter = (sz)32 * 64 + 49;
+
+	test::eq(walled.valid[near_wall], true);
+	test::eq(walled.valid[far_wall], true);
+	test::eq(walled.valid[right_gutter], true);
+
+	test::lt(walled.bent_normal[near_wall].x, -0.05f);
+	test::eq_approx(walled.bent_normal[near_wall].length(), 1.0, delta: 1e-4);
+	test::gt(walled.bent_normal[far_wall].y, 0.95f);
+	test::gt(walled.bent_normal[far_wall].x, walled.bent_normal[near_wall].x + 0.05f);
+
+	// Gutter dilation preserves unit-length bent_normal tilting away from the +X wall.
+	test::lt(walled.bent_normal[right_gutter].x, -0.05f);
+	test::eq_approx(walled.bent_normal[right_gutter].length(), 1.0, delta: 1e-4);
+}
+
+fn void test_thickness_lazy_default_slab_vs_cube_and_zero_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		PolyMesh slab = make_uv_box(1.0, 0.06, 1.0, &tracker);
+		defer slab.free();
+		TriMesh slab_tri = slab.triangulate(&tracker);
+		defer slab_tri.free();
+
+		PolyMesh cube = make_uv_box(1.0, 1.0, 1.0, &tracker);
+		defer cube.free();
+		TriMesh cube_tri = cube.triangulate(&tracker);
+		defer cube_tri.free();
+
+		// 1. Default options skip thickness (`has_thickness == false`, all 1.0).
+		BakedMaps skipped = tex::bake_geometry_maps(
+			&slab, &slab_tri, null, { .res = 64, .ao_samples = 16, .threads = 2 }, &tracker)!!;
+		defer skipped.free();
+
+		test::eq(skipped.has_thickness, false);
+		foreach (t : skipped.thickness) test::eq_approx(t, 1.0, delta: 1e-6);
+
+		// 2. With bake_thickness = true, thin slab bakes much lower average thickness than thick cube.
+		BakedMaps slab_maps = tex::bake_geometry_maps(
+			&slab,
+			&slab_tri,
+			null,
+			{ .res = 64, .ao_samples = 24, .bake_thickness = true, .no_dilation = true, .threads = 4 },
+			&tracker)!!;
+		defer slab_maps.free();
+
+		BakedMaps cube_maps = tex::bake_geometry_maps(
+			&cube,
+			&cube_tri,
+			null,
+			{ .res = 64, .ao_samples = 24, .bake_thickness = true, .no_dilation = true, .threads = 4 },
+			&tracker)!!;
+		defer cube_maps.free();
+
+		test::eq(slab_maps.has_thickness, true);
+		test::eq(cube_maps.has_thickness, true);
+
+		double slab_sum = 0.0;
+		sz slab_n = 0;
+		foreach (i, t : slab_maps.thickness)
+		{
+			assert(math::is_finite(t) && t >= 0.0f && t <= 1.0f, "Slab thickness must stay finite in [0, 1]");
+			if (slab_maps.valid[i])
+			{
+				slab_sum += (double)t;
+				slab_n++;
+			}
+		}
+
+		double cube_sum = 0.0;
+		sz cube_n = 0;
+		foreach (i, t : cube_maps.thickness)
+		{
+			assert(math::is_finite(t) && t >= 0.0f && t <= 1.0f, "Cube thickness must stay finite in [0, 1]");
+			if (cube_maps.valid[i])
+			{
+				cube_sum += (double)t;
+				cube_n++;
+			}
+		}
+
+		test::gt(slab_n, (sz)100);
+		test::gt(cube_n, (sz)100);
+		double slab_avg = slab_sum / (double)slab_n;
+		double cube_avg = cube_sum / (double)cube_n;
+		test::lt(slab_avg, 0.45);
+		test::gt(cube_avg, 0.70);
+		test::gt(cube_avg - slab_avg, 0.30);
+
+		// 3. Thickness still bakes with 16 fallback samples even when disable_ao = true.
+		BakedMaps slab_no_ao = tex::bake_geometry_maps(
+			&slab,
+			&slab_tri,
+			null,
+			{ .res = 64, .disable_ao = true, .bake_thickness = true, .no_dilation = true, .threads = 2 },
+			&tracker)!!;
+		defer slab_no_ao.free();
+
+		test::eq(slab_no_ao.has_thickness, true);
+		double no_ao_sum = 0.0;
+		sz no_ao_n = 0;
+		foreach (i, t : slab_no_ao.thickness)
+		{
+			if (!slab_no_ao.valid[i]) continue;
+			test::eq_approx(slab_no_ao.ao[i], 1.0, delta: 1e-6);
+			Vec3f bn = slab_no_ao.bent_normal[i];
+			Vec3f nn = slab_no_ao.normal[i];
+			test::eq_approx(bn.x, nn.x, delta: 1e-6);
+			test::eq_approx(bn.y, nn.y, delta: 1e-6);
+			test::eq_approx(bn.z, nn.z, delta: 1e-6);
+			no_ao_sum += (double)t;
+			no_ao_n++;
+		}
+		test::lt(no_ao_sum / (double)no_ao_n, 0.45);
+
+		// 4. Multithreaded determinism (threads=1 vs threads=4) and UV gutter dilation for thickness.
+		BakedMaps slab_t1 = tex::bake_geometry_maps(
+			&slab,
+			&slab_tri,
+			null,
+			{ .res = 64, .ao_samples = 24, .bake_thickness = true, .gutter_px = 4, .threads = 1 },
+			&tracker)!!;
+		defer slab_t1.free();
+
+		BakedMaps slab_t4 = tex::bake_geometry_maps(
+			&slab,
+			&slab_tri,
+			null,
+			{ .res = 64, .ao_samples = 24, .bake_thickness = true, .gutter_px = 4, .threads = 4 },
+			&tracker)!!;
+		defer slab_t4.free();
+
+		sz dilated_checked = 0;
+		sz count = (sz)slab_t1.width * (sz)slab_t1.height;
+		for (sz i = 0; i < count; i++)
+		{
+			test::eq(bitcast(slab_t1.thickness[i], uint), bitcast(slab_t4.thickness[i], uint));
+			test::eq(bitcast(slab_t1.bent_normal[i].x, uint), bitcast(slab_t4.bent_normal[i].x, uint));
+			test::eq(bitcast(slab_t1.bent_normal[i].y, uint), bitcast(slab_t4.bent_normal[i].y, uint));
+			test::eq(bitcast(slab_t1.bent_normal[i].z, uint), bitcast(slab_t4.bent_normal[i].z, uint));
+			if (!slab_maps.valid[i] && slab_t1.valid[i])
+			{
+				test::lt(slab_t1.thickness[i], 0.65f);
+				dilated_checked++;
+			}
+		}
+		test::gt(dilated_checked, (sz)50);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
 }

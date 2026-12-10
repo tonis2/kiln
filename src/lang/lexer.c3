@@ -37,6 +37,8 @@ enum TokenKind : int (String label)
 	RPAREN      { "')'" },
 	LBRACKET    { "'['" },
 	RBRACKET    { "']'" },
+	LBRACE      { "'{'" },
+	RBRACE      { "'}'" },
 	COMMA       { "','" },
 	COLON       { "':'" },
 	SEMICOLON   { "';'" },
@@ -372,6 +374,8 @@ fn Token? Lexer.next(&self, DString* err_out = null)
 		case ')': kind = RPAREN;
 		case '[': kind = LBRACKET;
 		case ']': kind = RBRACKET;
+		case '{': kind = LBRACE;
+		case '}': kind = RBRACE;
 		case ',': kind = COMMA;
 		case ':': kind = COLON;
 		case ';': kind = SEMICOLON;

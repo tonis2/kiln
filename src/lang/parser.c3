@@ -3,7 +3,8 @@
 
  Parses tokenized source directly into an arena-indexed `Program`. Supports
  multi-line pipe chains, newline-insensitive `(...)` / `[...]` groups,
- keyword arguments, tuples, and list comprehensions with optional `if` filters.
+ block-scoped `{ ... }` expressions, keyword arguments, tuples, and list
+ comprehensions with optional `if` filters.
 *>
 module kiln::lang;
 
@@ -198,9 +199,17 @@ fn StmtId? Parser.parse_material_stmt(&self)
 {
 	Token kw = self.advance();
 	Token name = self.expect(IDENT, "Expected material name after 'material'")!;
-	self.expect(EQ, "Expected '=' after material name")!;
-	self.skip_newlines();
-	ExprId val = self.parse_expr()!;
+	ExprId val;
+	if (self.current().kind == LBRACE)
+	{
+		val = self.parse_block_expr()!;
+	}
+	else
+	{
+		self.expect(EQ, "Expected '=' or '{' after material name")!;
+		self.skip_newlines();
+		val = self.parse_expr()!;
+	}
 	return self.prog.add_stmt({
 		.kind = MATERIAL,
 		.line = kw.line,
@@ -258,9 +267,17 @@ fn StmtId? Parser.parse_def_stmt(&self)
 	}
 
 	self.leave_group(RPAREN, "after parameter list")!;
-	self.expect(EQ, "Expected '=' after parameter list")!;
-	self.skip_newlines();
-	ExprId body = self.parse_expr()!;
+	ExprId body;
+	if (self.current().kind == LBRACE)
+	{
+		body = self.parse_block_expr()!;
+	}
+	else
+	{
+		self.expect(EQ, "Expected '=' or '{' after parameter list")!;
+		self.skip_newlines();
+		body = self.parse_expr()!;
+	}
 
 	sz param_start = self.prog.params.len();
 	self.prog.params.push_all(tmp_params.array_view());
@@ -702,6 +719,154 @@ fn ExprId? Parser.parse_list_or_comp(&self)
 	});
 }
 
+fn StmtId? Parser.parse_block_stmt(&self)
+{
+	Token tok = self.current();
+
+	if (tok.kind == KW_DEF)
+	{
+		self.fail_at(tok, "Nested 'def' statements are not allowed inside a block");
+		return PARSE_ERROR~;
+	}
+	if (tok.kind == KW_IMPORT)
+	{
+		self.fail_at(tok, "Nested 'import' statements are not allowed inside a block");
+		return PARSE_ERROR~;
+	}
+	if (tok.kind == KW_MATERIAL && self.peek_at(1).kind != LPAREN)
+	{
+		self.fail_at(tok, "Nested 'material' statements are not allowed inside a block");
+		return PARSE_ERROR~;
+	}
+
+	if (tok.kind == IDENT && self.peek_at(1).kind == EQ)
+	{
+		self.advance(); // ident
+		self.advance(); // '='
+		self.skip_newlines();
+		ExprId val = self.parse_expr()!;
+		return self.prog.add_stmt({
+			.kind = ASSIGN,
+			.line = tok.line,
+			.col = tok.col,
+			.assign = { .name = tok.lexeme, .value = val },
+		});
+	}
+
+	ExprId val = self.parse_expr()!;
+	return self.prog.add_stmt({
+		.kind = EXPR,
+		.line = tok.line,
+		.col = tok.col,
+		.expr = { .value = val },
+	});
+}
+
+fn ExprId? Parser.parse_block_expr(&self)
+{
+	Token open = self.current();
+	if (open.kind != LBRACE)
+	{
+		self.expect(LBRACE, "Expected '{' to start block")!;
+	}
+
+	// Reset nesting depth so newlines separate statements even inside `mat({ ... })`.
+	int saved_nest = self.nest_depth;
+	self.nest_depth = 0;
+	defer self.nest_depth = saved_nest;
+
+	self.advance(); // consumes '{'
+
+	// Buffer statements locally so nested blocks do not interleave into `prog.block_stmts`.
+	List {StmtId} tmp_stmts;
+	tmp_stmts.init(self.prog.allocator);
+	defer tmp_stmts.free();
+
+	while (true)
+	{
+		while (self.current().kind == NEWLINE || self.current().kind == SEMICOLON)
+		{
+			self.advance();
+		}
+		if (self.current().kind == RBRACE) break;
+		if (self.current().kind == EOF)
+		{
+			self.fail_at(open, "Unclosed '{' block");
+			return PARSE_ERROR~;
+		}
+
+		StmtId stmt_id = self.parse_block_stmt()!;
+		tmp_stmts.push(stmt_id);
+
+		TokenKind next = self.current().kind;
+		if (next == NEWLINE || next == SEMICOLON)
+		{
+			self.advance();
+		}
+		else if (next == EOF)
+		{
+			self.fail_at(open, "Unclosed '{' block");
+			return PARSE_ERROR~;
+		}
+		else if (next != RBRACE)
+		{
+			Token got = self.current();
+			if (self.err_out != null)
+			{
+				self.err_out.clear();
+				self.err_out.appendf("%d:%d: Expected newline, ';', or '}' after statement, got %s", got.line, got.col, got.kind.label);
+			}
+			return PARSE_ERROR~;
+		}
+	}
+
+	// Restore outer nesting depth before advancing past '}' so `mat({ ... }\n)` skips trailing newlines.
+	self.nest_depth = saved_nest;
+	self.advance(); // consumes '}'
+
+	if (tmp_stmts.len() == 0)
+	{
+		self.fail_at(open, "Block cannot be empty");
+		return PARSE_ERROR~;
+	}
+
+	StmtId last_id = tmp_stmts[tmp_stmts.len() - 1];
+	Stmt* last_stmt = self.prog.stmt(last_id);
+	ExprId result_expr;
+	if (last_stmt.kind == EXPR)
+	{
+		result_expr = last_stmt.expr.value;
+	}
+	else if (last_stmt.kind == ASSIGN && last_stmt.assign.name == "out")
+	{
+		result_expr = last_stmt.assign.value;
+	}
+	else
+	{
+		self.fail_at({ .line = last_stmt.line, .col = last_stmt.col },
+			"Block must end with a result expression (or 'out = ...')");
+		return PARSE_ERROR~;
+	}
+
+	sz stmt_start = self.prog.block_stmts.len();
+	sz stmt_count = tmp_stmts.len() - 1;
+	if (stmt_count > 0)
+	{
+		self.prog.block_stmts.push_all(tmp_stmts.array_view()[0 : stmt_count]);
+	}
+
+	return self.prog.add_expr({
+		.kind = BLOCK,
+		.line = open.line,
+		.col = open.col,
+		.block = {
+			.stmt_start = stmt_start,
+			.stmt_count = stmt_count,
+			.result = result_expr,
+		},
+	});
+}
+
 fn ExprId? Parser.parse_primary(&self)
 {
 	Token tok = self.current();
@@ -763,6 +928,8 @@ fn ExprId? Parser.parse_primary(&self)
 			return self.parse_paren_or_tuple();
 		case LBRACKET:
 			return self.parse_list_or_comp();
+		case LBRACE:
+			return self.parse_block_expr();
 		default:
 			if (self.err_out != null)
 			{

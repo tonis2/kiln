@@ -1,0 +1,1019 @@
+<*
+ Pure zero-allocation 3D multi-output pattern generators, atomic value/color filters,
+ and Substance-style physical blending math for kiln's material node graph.
+
+ Every function in this file is deterministic, thread-safe, and performs zero heap
+ allocations so scanline texture synthesizers can call them freely from worker threads.
+*>
+module kiln::tex;
+
+import std::math;
+import std::math::vector;
+import kiln::kmath;
+
+// ---------------------------------------------------------------------------
+// Shared types & enums
+// ---------------------------------------------------------------------------
+
+<* Multi-output evaluation result from a 3D procedural pattern generator. *>
+struct PatternSample
+{
+	<* Beveled/shaped surface elevation in `[0, 1]`. *>
+	float height;
+	<* Interior mask in `[0, 1]` (`1` on tile/cell or inside crack, `0` in gap or outside crack). *>
+	float mask;
+	<* Deterministic per-cell hash in `[0, 1]`. *>
+	float cell_id;
+	<* Normalized distance from the nearest cell or crack border in `[0, 1]` (`0` at gap/crack, `1` at center). *>
+	float edge_dist;
+	<* Deterministic per-cell planar slope variation across the cell in `[-1, 1]`. *>
+	float tilt;
+}
+
+<* Compositing modes for scalar and RGB material blending. *>
+enum TexBlendMode : char
+{
+	NORMAL,
+	MULTIPLY,
+	SCREEN,
+	OVERLAY,
+	SOFT_LIGHT,
+	ADD,
+	SUBTRACT,
+	MIN,
+	MAX,
+}
+
+<* Height-channel combination modes paired with physical height-blend weights. *>
+enum TexHeightBlendMode : char
+{
+	REPLACE,
+	ADD,
+	MAX,
+	MIN,
+}
+
+<* Neighborhood aggregation modes for slope-blur filters. *>
+enum TexSlopeBlurMode : char
+{
+	MIN,
+	MAX,
+	AVG,
+}
+
+<* Control point in an RGBA color gradient ramp, sorted ascending by `pos`. *>
+struct GradientStop
+{
+	<* Ramp coordinate, typically in `[0, 1]`. *>
+	float pos;
+	<* RGBA color at `pos`, channels typically in `[0, 1]`. *>
+	Vec4f color;
+}
+
+<* Control point in a 1D scalar remap curve, sorted ascending by `x`. *>
+struct CurvePoint
+{
+	<* Input coordinate, typically in `[0, 1]`. *>
+	float x;
+	<* Output coordinate, typically in `[0, 1]`. *>
+	float y;
+}
+
+// ---------------------------------------------------------------------------
+// File-local deterministic hashes & geometry helpers
+// ---------------------------------------------------------------------------
+
+<* Mix three integer coordinates and a seed into a 32-bit hash. *>
+fn uint pat_hash3_u32(int x, int y, int z, uint seed) @local @inline
+{
+	uint h = (uint)x * 374_761_393u
+		+ (uint)y * 668_265_263u
+		+ (uint)z * 2_147_483_647u
+		+ seed * 1_597_334_677u;
+	h = (h ^ (h >> 13)) * 1_274_126_177u;
+	return h ^ (h >> 16);
+}
+
+<* Map a 3D integer hash uniformly into `[0, 1)`. *>
+fn float pat_hash3_f32(int x, int y, int z, uint seed) @local @inline
+{
+	return (float)(pat_hash3_u32(x, y, z, seed) & 0x00FF_FFFFu) * (1.0f / 16_777_216.0f);
+}
+
+<* Map a 2D cell and triplanar plane index into `[0, 1)`. *>
+fn float pat_hash2_f32(int x, int y, int plane_id, uint seed) @local @inline
+{
+	return pat_hash3_f32(x, y, plane_id, seed);
+}
+
+<* Compute sharpened `pow(abs(n), 4)` triplanar blend weights summing to 1. *>
+fn Vec3f pat_triplanar_weights(Vec3f normal) @local @inline
+{
+	Vec3f an = { math::abs(normal.x), math::abs(normal.y), math::abs(normal.z) };
+	float len_sq = an.dot(an);
+	if (len_sq <= 1e-12f) return { 0.0f, 1.0f, 0.0f };
+	an = an / math::sqrt(len_sq);
+	Vec3f w = an * an;
+	w = w * w;
+	float sum = w.x + w.y + w.z;
+	return sum > 1e-12f ? (w / sum) : (Vec3f){ 0.0f, 1.0f, 0.0f };
+}
+
+<* Nearest-two 3D jittered Voronoi query result. *>
+struct PatVoronoiHit @local
+{
+	float d1;
+	float d2;
+	int cell_x;
+	int cell_y;
+	int cell_z;
+	Vec3f offset;
+}
+
+<* Evaluate a 3x3x3 neighborhood 3D jittered Voronoi query at `p`. *>
+fn PatVoronoiHit pat_voronoi_query(Vec3f p, float jitter, uint seed) @local
+{
+	int ix = (int)math::floor(p.x);
+	int iy = (int)math::floor(p.y);
+	int iz = (int)math::floor(p.z);
+	float f1_sq = 1e9f;
+	float f2_sq = 1e9f;
+	int best_x = ix;
+	int best_y = iy;
+	int best_z = iz;
+	Vec3f best_off = { 0.0f, 0.0f, 0.0f };
+
+	for (int dz = -1; dz <= 1; dz++)
+	{
+		for (int dy = -1; dy <= 1; dy++)
+		{
+			for (int dx = -1; dx <= 1; dx++)
+			{
+				int cx = ix + dx;
+				int cy = iy + dy;
+				int cz = iz + dz;
+				Vec3f pt = {
+					(float)cx + 0.5f + (pat_hash3_f32(cx, cy, cz, seed + 11u) - 0.5f) * jitter,
+					(float)cy + 0.5f + (pat_hash3_f32(cx, cy, cz, seed + 37u) - 0.5f) * jitter,
+					(float)cz + 0.5f + (pat_hash3_f32(cx, cy, cz, seed + 73u) - 0.5f) * jitter,
+				};
+				Vec3f off = p - pt;
+				float d2 = off.dot(off);
+				if (d2 < f1_sq)
+				{
+					f2_sq = f1_sq;
+					f1_sq = d2;
+					best_x = cx;
+					best_y = cy;
+					best_z = cz;
+					best_off = off;
+				}
+				else if (d2 < f2_sq)
+				{
+					f2_sq = d2;
+				}
+			}
+		}
+	}
+
+	return {
+		.d1 = math::sqrt(f1_sq),
+		.d2 = math::sqrt(f2_sq),
+		.cell_x = best_x,
+		.cell_y = best_y,
+		.cell_z = best_z,
+		.offset = best_off,
+	};
+}
+
+<* Compute a deterministic per-cell planar slope in `[-1, 1]` from a 3D cell offset. *>
+fn float pat_cell_slope(int cx, int cy, int cz, Vec3f offset, uint seed) @local @inline
+{
+	Vec3f dir = kmath::vec3f_safe_norm({
+		pat_hash3_f32(cx, cy, cz, seed + 311u) * 2.0f - 1.0f,
+		pat_hash3_f32(cx, cy, cz, seed + 359u) * 2.0f - 1.0f,
+		pat_hash3_f32(cx, cy, cz, seed + 409u) * 2.0f - 1.0f,
+	});
+	return math::clamp(offset.dot(dir) * 1.4f, -1.0f, 1.0f);
+}
+
+<* Evaluate one 2D triplanar tile slice with isotropic seam width and mitered bevels. *>
+fn PatternSample pat_tile_2d(
+	float u,
+	float v,
+	int plane_id,
+	float ratio,
+	float stagger,
+	float gap,
+	float bevel,
+	float vary,
+	uint seed) @local
+{
+	int row = (int)math::floor(v);
+	float fv = v - (float)row;
+	float shift = kmath::fract_f((float)row * stagger);
+	float col_coord = u / ratio + shift;
+	int col = (int)math::floor(col_coord);
+	float fu = col_coord - (float)col;
+
+	// Measure horizontal border distance in row-height units so seams have uniform physical width.
+	float du_phys = math::min(fu, 1.0f - fu) * ratio;
+	float dv = math::min(fv, 1.0f - fv);
+	float d = math::min(du_phys, dv);
+	float d_max = math::min(0.5f, 0.5f * ratio);
+
+	float half_gap = math::min(gap * 0.5f, d_max * 0.9f);
+	float bevel_w = math::min(bevel, math::max(d_max - half_gap, 0.0f));
+
+	float mask = 1.0f;
+	if (half_gap > 1e-5f)
+	{
+		float aa = math::min(half_gap * 0.2f, 0.004f);
+		mask = kmath::smoothstep_f(half_gap - aa, half_gap + aa, d);
+	}
+	float profile = bevel_w > 1e-5f ? kmath::smoothstep_f(half_gap, half_gap + bevel_w, d) : mask;
+	float edge_dist = math::clamp((d - half_gap) / math::max(d_max - half_gap, 1e-5f), 0.0f, 1.0f);
+
+	float cell_id = pat_hash2_f32(col, row, plane_id, seed + 17u);
+	float h_rand = pat_hash2_f32(col, row, plane_id, seed + 53u);
+	float tx_rand = pat_hash2_f32(col, row, plane_id, seed + 97u) * 2.0f - 1.0f;
+	float ty_rand = pat_hash2_f32(col, row, plane_id, seed + 149u) * 2.0f - 1.0f;
+
+	float lu = fu * 2.0f - 1.0f;
+	float lv = fv * 2.0f - 1.0f;
+	float raw_tilt = (lu * tx_rand + lv * ty_rand) * 0.5f;
+	float tilt = math::clamp(raw_tilt * vary, -1.0f, 1.0f) * mask;
+
+	float base_elev = 1.0f - vary * 0.35f * (1.0f - h_rand);
+	float tile_h = math::clamp(base_elev + raw_tilt * vary * 0.12f, 0.1f, 1.0f);
+	float height = math::clamp(profile * tile_h, 0.0f, 1.0f);
+
+	return {
+		.height = height,
+		.mask = math::clamp(mask, 0.0f, 1.0f),
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.edge_dist = edge_dist,
+		.tilt = math::clamp(tilt, -1.0f, 1.0f),
+	};
+}
+
+<* Evaluate one 2D triplanar wood-plank slice with per-plank offset 3D wood grain. *>
+fn PatternSample pat_plank_2d(
+	float u,
+	float v,
+	float w_axis,
+	int plane_id,
+	float ratio,
+	float stagger,
+	float gap,
+	float bevel,
+	float vary,
+	float grain,
+	uint seed) @local
+{
+	int row = (int)math::floor(v);
+	float fv = v - (float)row;
+	float shift = kmath::fract_f((float)row * stagger);
+	float col_coord = u / ratio + shift;
+	int col = (int)math::floor(col_coord);
+	float fu = col_coord - (float)col;
+
+	float du_phys = math::min(fu, 1.0f - fu) * ratio;
+	float dv = math::min(fv, 1.0f - fv);
+	float d = math::min(du_phys, dv);
+	float d_max = math::min(0.5f, 0.5f * ratio);
+
+	float half_gap = math::min(gap * 0.5f, d_max * 0.9f);
+	float bevel_w = math::min(bevel, math::max(d_max - half_gap, 0.0f));
+
+	float mask = 1.0f;
+	if (half_gap > 1e-5f)
+	{
+		float aa = math::min(half_gap * 0.2f, 0.004f);
+		mask = kmath::smoothstep_f(half_gap - aa, half_gap + aa, d);
+	}
+	float profile = bevel_w > 1e-5f ? kmath::smoothstep_f(half_gap, half_gap + bevel_w, d) : mask;
+	float edge_dist = math::clamp((d - half_gap) / math::max(d_max - half_gap, 1e-5f), 0.0f, 1.0f);
+
+	float cell_id = pat_hash2_f32(col, row, plane_id, seed + 23u);
+	float h_rand = pat_hash2_f32(col, row, plane_id, seed + 61u);
+	float tx_rand = pat_hash2_f32(col, row, plane_id, seed + 103u) * 2.0f - 1.0f;
+	float ty_rand = pat_hash2_f32(col, row, plane_id, seed + 157u) * 2.0f - 1.0f;
+
+	float lu = fu * 2.0f - 1.0f;
+	float lv = fv * 2.0f - 1.0f;
+	// Planks cup and warp slightly more across their width than along their length.
+	float raw_tilt = lu * tx_rand * 0.35f + lv * ty_rand * 0.65f;
+	float tilt = math::clamp(raw_tilt * vary, -1.0f, 1.0f) * mask;
+
+	float grain_delta = 0.0f;
+	if (grain > 1e-5f)
+	{
+		// Independent 3D offset per board breaks grain continuity across butt joints and seams.
+		Vec3f grain_off = {
+			pat_hash2_f32(col, row, plane_id, seed + 211u) * 37.0f,
+			pat_hash2_f32(col, row, plane_id, seed + 263u) * 37.0f,
+			pat_hash2_f32(col, row, plane_id, seed + 317u) * 37.0f,
+		};
+		Vec3f gp = (Vec3f){ u * 0.8f, v * 11.0f, w_axis * 4.0f } + grain_off;
+		float ring_warp = kmath::fbm3(gp * (Vec3f){ 0.5f, 0.45f, 0.5f }, 3, seed + 401u);
+		float rings = 0.5f + 0.5f * math::sin((v * 8.0f + ring_warp * 5.0f) * (float)math::TAU);
+		float fibers = kmath::perlin3_01((Vec3f){ u * 2.5f, v * 28.0f, w_axis * 6.0f } + grain_off, seed + 503u);
+		float grain_signed = (rings * 0.55f + fibers * 0.45f) * 2.0f - 1.0f;
+		grain_delta = grain_signed * grain * 0.14f;
+	}
+
+	float base_elev = 1.0f - vary * 0.25f * (1.0f - h_rand);
+	float plank_h = math::clamp(base_elev + raw_tilt * vary * 0.08f + grain_delta, 0.1f, 1.0f);
+	float height = math::clamp(profile * plank_h, 0.0f, 1.0f);
+
+	return {
+		.height = height,
+		.mask = math::clamp(mask, 0.0f, 1.0f),
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.edge_dist = edge_dist,
+		.tilt = math::clamp(tilt, -1.0f, 1.0f),
+	};
+}
+
+<* Blend active triplanar samples while keeping `cell_id` on the dominant axis. *>
+fn PatternSample pat_combine_triplanar(
+	Vec3f w,
+	bool has_x,
+	PatternSample sx,
+	bool has_y,
+	PatternSample sy,
+	bool has_z,
+	PatternSample sz_sample) @local @inline
+{
+	float w_sum = 0.0f;
+	float height = 0.0f;
+	float mask = 0.0f;
+	float edge_dist = 0.0f;
+	float tilt = 0.0f;
+	float cell_id = 0.0f;
+	float best_w = -1.0f;
+
+	if (has_x)
+	{
+		w_sum += w.x;
+		height += sx.height * w.x;
+		mask += sx.mask * w.x;
+		edge_dist += sx.edge_dist * w.x;
+		tilt += sx.tilt * w.x;
+		if (w.x > best_w)
+		{
+			best_w = w.x;
+			cell_id = sx.cell_id;
+		}
+	}
+	if (has_y)
+	{
+		w_sum += w.y;
+		height += sy.height * w.y;
+		mask += sy.mask * w.y;
+		edge_dist += sy.edge_dist * w.y;
+		tilt += sy.tilt * w.y;
+		if (w.y > best_w)
+		{
+			best_w = w.y;
+			cell_id = sy.cell_id;
+		}
+	}
+	if (has_z)
+	{
+		w_sum += w.z;
+		height += sz_sample.height * w.z;
+		mask += sz_sample.mask * w.z;
+		edge_dist += sz_sample.edge_dist * w.z;
+		tilt += sz_sample.tilt * w.z;
+		if (w.z > best_w)
+		{
+			cell_id = sz_sample.cell_id;
+		}
+	}
+
+	float inv_w = w_sum > 1e-12f ? (1.0f / w_sum) : 1.0f;
+	return {
+		.height = math::clamp(height * inv_w, 0.0f, 1.0f),
+		.mask = math::clamp(mask * inv_w, 0.0f, 1.0f),
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.edge_dist = math::clamp(edge_dist * inv_w, 0.0f, 1.0f),
+		.tilt = math::clamp(tilt * inv_w, -1.0f, 1.0f),
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Multi-output 3D seamless patterns
+// ---------------------------------------------------------------------------
+
+<*
+ Evaluate a triplanar staggered tile/brick/panel grid in 3D Y-up space.
+
+ @param pos : "3D sample position"
+ @param normal : "Surface normal controlling triplanar projection"
+ @param scale : "Pattern frequency (rows per unit; values `<= 0` fall back to `1e-4`)"
+ @param ratio : "Horizontal-to-vertical tile aspect ratio (e.g. `2.0` bricks, `1.0` squares)"
+ @param stagger : "Per-row horizontal offset fraction (`0.0` grid, `0.5` running bond)"
+ @param gap : "Recessed mortar/seam width clamped to `[0, 0.45]`"
+ @param bevel : "Chamfer transition width from gap edge to tile face clamped to `[0, 0.45]`"
+ @param vary : "Per-tile height proudness and planar tilt strength clamped to `[0, 1]`"
+ @param seed : "Deterministic hash seed"
+
+ @return "Multi-output pattern sample with all fields clamped to their documented ranges"
+*>
+fn PatternSample tile_grid3(
+	Vec3f pos,
+	Vec3f normal,
+	float scale,
+	float ratio,
+	float stagger,
+	float gap,
+	float bevel,
+	float vary,
+	uint seed = 0)
+{
+	float sc = math::max(scale, 1e-4f);
+	float r = math::max(ratio, 0.05f);
+	float g = math::clamp(gap, 0.0f, 0.45f);
+	float b = math::clamp(bevel, 0.0f, 0.45f);
+	float v_amt = math::clamp(vary, 0.0f, 1.0f);
+
+	Vec3f p = pos * sc;
+	Vec3f w = pat_triplanar_weights(normal);
+
+	// Y-up: side walls (±X, ±Z) both stack rows along Y so mortar courses align around corners.
+	bool has_x = w.x > 1e-5f;
+	bool has_y = w.y > 1e-5f;
+	bool has_z = w.z > 1e-5f;
+
+	PatternSample sx;
+	PatternSample sy;
+	PatternSample sz_sample;
+	if (has_x) sx = pat_tile_2d(p.z, p.y, 0, r, stagger, g, b, v_amt, seed);
+	if (has_y) sy = pat_tile_2d(p.x, p.z, 1, r, stagger, g, b, v_amt, seed);
+	if (has_z) sz_sample = pat_tile_2d(p.x, p.y, 2, r, stagger, g, b, v_amt, seed);
+
+	return pat_combine_triplanar(w, has_x, sx, has_y, sy, has_z, sz_sample);
+}
+
+<*
+ Evaluate a seamless 3D isotropic jittered Voronoi cellular pattern.
+
+ @param pos : "3D sample position"
+ @param scale : "Cell frequency (cells per unit; values `<= 0` fall back to `1e-4`)"
+ @param jitter : "Cell center randomization in `[0, 1]` (`0` cubic lattice, `1` full Voronoi)"
+ @param gap : "Inter-cell seam width clamped to `[0, 0.45]`"
+ @param bevel : "Cell edge bevel transition width clamped to `[0, 0.45]`"
+ @param seed : "Deterministic hash seed"
+
+ @return "Multi-output pattern sample with isotropic border distance, mask, height, ID, and tilt"
+*>
+fn PatternSample voronoi3(
+	Vec3f pos,
+	float scale,
+	float jitter,
+	float gap,
+	float bevel,
+	uint seed = 0)
+{
+	float sc = math::max(scale, 1e-4f);
+	float jit = math::clamp(jitter, 0.0f, 1.0f);
+	float g = math::clamp(gap, 0.0f, 0.45f);
+	float b = math::clamp(bevel, 0.0f, 0.45f);
+
+	PatVoronoiHit hit = pat_voronoi_query(pos * sc, jit, seed);
+	float border = math::max(hit.d2 - hit.d1, 0.0f);
+
+	float mask = g > 1e-5f ? kmath::smoothstep_f(g * 0.5f, g, border) : 1.0f;
+	float edge_dist = math::clamp((border - g) / math::max(1.0f - g, 1e-4f), 0.0f, 1.0f);
+	float bevel_profile = b > 1e-5f ? kmath::smoothstep_f(g, g + b, border) : mask;
+
+	float cell_id = pat_hash3_f32(hit.cell_x, hit.cell_y, hit.cell_z, seed + 199u);
+	float h_var = pat_hash3_f32(hit.cell_x, hit.cell_y, hit.cell_z, seed + 257u);
+	float raw_tilt = pat_cell_slope(hit.cell_x, hit.cell_y, hit.cell_z, hit.offset, seed);
+	float tilt = math::clamp(raw_tilt * mask, -1.0f, 1.0f);
+
+	float dome = 0.90f + 0.10f * edge_dist;
+	float cell_h = math::clamp((0.76f + 0.20f * h_var) * dome + raw_tilt * 0.08f, 0.15f, 1.0f);
+	float height = math::clamp(bevel_profile * cell_h, 0.0f, 1.0f);
+
+	return {
+		.height = height,
+		.mask = math::clamp(mask, 0.0f, 1.0f),
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.edge_dist = edge_dist,
+		.tilt = tilt,
+	};
+}
+
+<*
+ Evaluate triplanar staggered wood planks with per-plank offset 3D wood grain.
+
+ @param pos : "3D sample position"
+ @param normal : "Surface normal controlling triplanar projection"
+ @param scale : "Plank-width frequency (planks per unit; values `<= 0` fall back to `1e-4`)"
+ @param ratio : "Plank length-to-width ratio (`<= 0` defaults to `5.0`)"
+ @param stagger : "Per-row butt-joint stagger fraction"
+ @param gap : "Seam gap width clamped to `[0, 0.45]`"
+ @param bevel : "Plank edge chamfer width clamped to `[0, 0.45]`"
+ @param vary : "Per-plank elevation and planar warp strength clamped to `[0, 1]`"
+ @param grain : "Fibrous 3D wood grain micro-relief strength clamped to `[0, 1]`"
+ @param seed : "Deterministic hash seed"
+
+ @return "Multi-output pattern sample with plank seams, grain height, board ID, and tilt"
+*>
+fn PatternSample planks3(
+	Vec3f pos,
+	Vec3f normal,
+	float scale,
+	float ratio,
+	float stagger,
+	float gap,
+	float bevel,
+	float vary,
+	float grain,
+	uint seed = 0)
+{
+	float sc = math::max(scale, 1e-4f);
+	float r = ratio > 1e-4f ? math::max(ratio, 0.2f) : 5.0f;
+	float g = math::clamp(gap, 0.0f, 0.45f);
+	float b = math::clamp(bevel, 0.0f, 0.45f);
+	float v_amt = math::clamp(vary, 0.0f, 1.0f);
+	float gr_amt = math::clamp(grain, 0.0f, 1.0f);
+
+	Vec3f p = pos * sc;
+	Vec3f w = pat_triplanar_weights(normal);
+
+	bool has_x = w.x > 1e-5f;
+	bool has_y = w.y > 1e-5f;
+	bool has_z = w.z > 1e-5f;
+
+	PatternSample sx;
+	PatternSample sy;
+	PatternSample sz_sample;
+	if (has_x) sx = pat_plank_2d(p.z, p.y, p.x, 0, r, stagger, g, b, v_amt, gr_amt, seed);
+	if (has_y) sy = pat_plank_2d(p.x, p.z, p.y, 1, r, stagger, g, b, v_amt, gr_amt, seed);
+	if (has_z) sz_sample = pat_plank_2d(p.x, p.y, p.z, 2, r, stagger, g, b, v_amt, gr_amt, seed);
+
+	return pat_combine_triplanar(w, has_x, sx, has_y, sy, has_z, sz_sample);
+}
+
+<*
+ Evaluate a domain-warped 3D Voronoi fracture crack network.
+
+ @param pos : "3D sample position"
+ @param scale : "Fracture cell frequency (`<= 0` falls back to `1e-4`)"
+ @param width : "Crack half-falloff width clamped to `[1e-4, 0.5]`"
+ @param depth : "Recessed crack depth multiplier clamped to `[0, 1]`"
+ @param warp_amt : "FBM domain warp amplitude (`>= 0`)"
+ @param octaves : "FBM warp octave count (clamped to `1..8`)"
+ @param seed : "Deterministic hash seed"
+
+ @return "Pattern sample where `mask` is `1` inside cracks and `height` recesses by `depth * mask`"
+*>
+fn PatternSample cracks3(
+	Vec3f pos,
+	float scale,
+	float width,
+	float depth,
+	float warp_amt,
+	int octaves,
+	uint seed = 0)
+{
+	float sc = math::max(scale, 1e-4f);
+	float w = math::clamp(width, 1e-4f, 0.5f);
+	float d = math::clamp(depth, 0.0f, 1.0f);
+	float warp = math::max(warp_amt, 0.0f);
+	int oct = math::clamp(octaves, 1, 8);
+
+	Vec3f p = pos * sc;
+	if (warp > 1e-5f)
+	{
+		Vec3f q = {
+			kmath::fbm3(p + (Vec3f){ 1.7f, 9.2f, 3.1f }, oct, seed + 17u) - 0.5f,
+			kmath::fbm3(p + (Vec3f){ 8.3f, 2.8f, 5.4f }, oct, seed + 53u) - 0.5f,
+			kmath::fbm3(p + (Vec3f){ 4.1f, 6.7f, 9.5f }, oct, seed + 97u) - 0.5f,
+		};
+		p = p + q * (warp * 2.0f);
+	}
+
+	PatVoronoiHit hit = pat_voronoi_query(p, 1.0f, seed);
+	float border = math::max(hit.d2 - hit.d1, 0.0f);
+
+	float mask = 1.0f - kmath::smoothstep_f(0.0f, w, border);
+	float edge_dist = math::clamp(border, 0.0f, 1.0f);
+
+	// Subtle micro-roughness concentrated on the chipped rims bordering each crack.
+	float lip = kmath::smoothstep_f(0.0f, w * 0.5f, border)
+		* (1.0f - kmath::smoothstep_f(w * 0.5f, w * 2.5f, border));
+	float lip_rough = lip > 1e-5f
+		? (lip * (kmath::perlin3_01(p * 6.0f, seed + 613u) - 0.5f) * d * 0.12f)
+		: 0.0f;
+	float height = math::clamp(1.0f - d * mask + lip_rough, 0.0f, 1.0f);
+
+	float cell_id = pat_hash3_f32(hit.cell_x, hit.cell_y, hit.cell_z, seed + 199u);
+	float raw_tilt = pat_cell_slope(hit.cell_x, hit.cell_y, hit.cell_z, hit.offset, seed);
+	float tilt = math::clamp(raw_tilt * (1.0f - mask), -1.0f, 1.0f);
+
+	return {
+		.height = height,
+		.mask = math::clamp(mask, 0.0f, 1.0f),
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.edge_dist = edge_dist,
+		.tilt = tilt,
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Atomic value & color filters
+// ---------------------------------------------------------------------------
+
+<*
+ Remap a scalar through input black/white points, midtone gamma (`pow(t, 1 / gamma)`),
+ and output levels.
+
+ @param v : "Input scalar value"
+ @param in_low : "Input black point"
+ @param in_high : "Input white point (thresholds safely when `<= in_low`)"
+ @param gamma : "Midtone gamma clamped `>= 0.01` (`> 1` lifts midtones, `< 1` darkens)"
+ @param out_low : "Output value mapped from input black"
+ @param out_high : "Output value mapped from input white"
+
+ @return "Remapped scalar clamped to `[0, 1]`"
+*>
+fn float levels_f(float v, float in_low, float in_high, float gamma, float out_low, float out_high)
+{
+	float span = in_high - in_low;
+	float t;
+	if (span <= 1e-6f)
+	{
+		t = v >= in_low ? 1.0f : 0.0f;
+	}
+	else
+	{
+		t = math::clamp((v - in_low) / span, 0.0f, 1.0f);
+	}
+
+	float g = math::max(gamma, 0.01f);
+	float shaped = t;
+	if (t > 0.0f && t < 1.0f && math::abs(g - 1.0f) > 1e-6f)
+	{
+		shaped = math::pow(t, 1.0f / g);
+	}
+	return math::clamp(kmath::lerp_f(out_low, out_high, shaped), 0.0f, 1.0f);
+}
+
+<*
+ Substance-style Histogram Scan that grows a mask smoothly from black (`pos=0`) to
+ white (`pos=1`) with adjustable edge hardness (`contrast`).
+
+ @param v : "Input grayscale value"
+ @param pos : "Coverage position in `[0, 1]` (`0` all black, `1` all white)"
+ @param contrast : "Transition sharpness in `[0, 1]` (`0` full-range linear, `1` binary threshold)"
+
+ @return "Scanned mask value in `[0, 1]`"
+*>
+fn float hist_scan_f(float v, float pos, float contrast)
+{
+	float p = math::clamp(pos, 0.0f, 1.0f);
+	if (p <= 1e-6f) return 0.0f;
+	if (p >= 1.0f - 1e-6f) return 1.0f;
+
+	float c = math::clamp(contrast, 0.0f, 1.0f);
+	float r = 1.0f - c;
+	float lo = (1.0f - p) * (1.0f + r) - r;
+	if (r < 1e-5f) return kmath::step_f(lo, v);
+	return math::clamp((v - lo) / r, 0.0f, 1.0f);
+}
+
+<*
+ Substance-style Histogram Range that compresses a `[0, 1]` input around `pos` with width `range`.
+
+ @param v : "Input grayscale value"
+ @param pos : "Target center value"
+ @param range : "Output dynamic range width clamped to `[0, 1]`"
+
+ @return "Compressed value clamped to `[0, 1]`"
+*>
+fn float hist_range_f(float v, float pos, float range) @inline
+{
+	return math::clamp(pos + (math::clamp(v, 0.0f, 1.0f) - 0.5f) * math::clamp(range, 0.0f, 1.0f), 0.0f, 1.0f);
+}
+
+<* Compute Fritsch-Carlson monotonic cubic tangent at knot `k`. *>
+fn float pat_pchip_slope(CurvePoint[] stops, sz k) @local
+{
+	sz n = stops.len;
+	if (k == 0)
+	{
+		float h_next = stops[1].x - stops[0].x;
+		return h_next > 1e-6f ? (stops[1].y - stops[0].y) / h_next : 0.0f;
+	}
+	if (k == n - 1)
+	{
+		float h_prev = stops[k].x - stops[k - 1].x;
+		return h_prev > 1e-6f ? (stops[k].y - stops[k - 1].y) / h_prev : 0.0f;
+	}
+
+	float h_prev = stops[k].x - stops[k - 1].x;
+	float h_next = stops[k + 1].x - stops[k].x;
+	if (h_prev <= 1e-6f || h_next <= 1e-6f) return 0.0f;
+
+	float d_prev = (stops[k].y - stops[k - 1].y) / h_prev;
+	float d_next = (stops[k + 1].y - stops[k].y) / h_next;
+	if (d_prev * d_next <= 0.0f) return 0.0f;
+
+	float w1 = 2.0f * h_next + h_prev;
+	float w2 = h_next + 2.0f * h_prev;
+	return (w1 + w2) / (w1 / d_prev + w2 / d_next);
+}
+
+<*
+ Remap a scalar through sorted curve control points using overshoot-free monotonic
+ cubic Hermite interpolation (reduces to exact linear for 2 or collinear points).
+
+ @param v : "Input scalar value"
+ @param [in] stops : "Control points sorted ascending by `x` (0 returns clamped `v`, 1 returns constant)"
+
+ @return "Remapped value clamped to `[0, 1]`"
+*>
+fn float curve_remap_f(float v, CurvePoint[] stops)
+{
+	sz n = stops.len;
+	if (n == 0) return math::clamp(v, 0.0f, 1.0f);
+	if (n == 1) return math::clamp(stops[0].y, 0.0f, 1.0f);
+	if (v <= stops[0].x) return math::clamp(stops[0].y, 0.0f, 1.0f);
+	if (v >= stops[n - 1].x) return math::clamp(stops[n - 1].y, 0.0f, 1.0f);
+
+	sz seg = n - 2;
+	for (sz i = 0; i < n - 1; i++)
+	{
+		if (v <= stops[i + 1].x)
+		{
+			seg = i;
+			break;
+		}
+	}
+
+	CurvePoint a = stops[seg];
+	CurvePoint b = stops[seg + 1];
+	float h = b.x - a.x;
+	if (h <= 1e-6f) return math::clamp(b.y, 0.0f, 1.0f);
+
+	float d = (b.y - a.y) / h;
+	if (math::abs(d) <= 1e-8f) return math::clamp(a.y, 0.0f, 1.0f);
+
+	float m0 = pat_pchip_slope(stops, seg);
+	float m1 = pat_pchip_slope(stops, seg + 1);
+
+	// Fritsch-Carlson radius bound prevents cubic overshoot on strongly uneven knot spacing.
+	float alpha = m0 / d;
+	float beta = m1 / d;
+	float r2 = alpha * alpha + beta * beta;
+	if (r2 > 9.0f)
+	{
+		float tau = 3.0f / math::sqrt(r2);
+		m0 = tau * alpha * d;
+		m1 = tau * beta * d;
+	}
+
+	float t = math::clamp((v - a.x) / h, 0.0f, 1.0f);
+	float t2 = t * t;
+	float t3 = t2 * t;
+	float val = (2.0f * t3 - 3.0f * t2 + 1.0f) * a.y
+		+ (t3 - 2.0f * t2 + t) * h * m0
+		+ (-2.0f * t3 + 3.0f * t2) * b.y
+		+ (t3 - t2) * h * m1;
+	return math::clamp(val, 0.0f, 1.0f);
+}
+
+<*
+ Sample a multi-stop RGBA color gradient with linear interpolation and clamped endpoints.
+
+ @param t : "Lookup coordinate along the ramp"
+ @param [in] stops : "Color stops sorted ascending by `pos` (empty returns opaque black)"
+
+ @return "Interpolated RGBA color"
+*>
+fn Vec4f eval_gradient(float t, GradientStop[] stops)
+{
+	sz n = stops.len;
+	if (n == 0) return { 0.0f, 0.0f, 0.0f, 1.0f };
+	if (n == 1) return stops[0].color;
+	if (t <= stops[0].pos) return stops[0].color;
+	if (t >= stops[n - 1].pos) return stops[n - 1].color;
+
+	for (sz i = 0; i < n - 1; i++)
+	{
+		if (t <= stops[i + 1].pos)
+		{
+			float span = stops[i + 1].pos - stops[i].pos;
+			if (span <= 1e-6f) return stops[i + 1].color;
+			float u = math::clamp((t - stops[i].pos) / span, 0.0f, 1.0f);
+			return stops[i].color + (stops[i + 1].color - stops[i].color) * u;
+		}
+	}
+	return stops[n - 1].color;
+}
+
+<* Convert a single HSL hue sector offset into an RGB channel. *>
+fn float pat_hue_to_rgb(float p, float q, float t) @local @inline
+{
+	float tt = kmath::fract_f(t);
+	if (tt < 1.0f / 6.0f) return p + (q - p) * 6.0f * tt;
+	if (tt < 0.5f) return q;
+	if (tt < 2.0f / 3.0f) return p + (q - p) * (2.0f / 3.0f - tt) * 6.0f;
+	return p;
+}
+
+<*
+ Convert RGB color in `[0, 1]` to normalized HSL `(hue, saturation, lightness)` in `[0, 1]`.
+
+ @param rgb : "Input RGB color"
+
+ @return "Normalized HSL triple in `[0, 1]`"
+*>
+fn Vec3f rgb_to_hsl(Vec3f rgb)
+{
+	float r = math::clamp(rgb.x, 0.0f, 1.0f);
+	float g = math::clamp(rgb.y, 0.0f, 1.0f);
+	float b = math::clamp(rgb.z, 0.0f, 1.0f);
+
+	float cmax = math::max(r, math::max(g, b));
+	float cmin = math::min(r, math::min(g, b));
+	float delta = cmax - cmin;
+	float l = 0.5f * (cmax + cmin);
+
+	if (delta <= 1e-6f) return { 0.0f, 0.0f, l };
+
+	float denom = 1.0f - math::abs(2.0f * l - 1.0f);
+	float s = denom > 1e-6f ? math::clamp(delta / denom, 0.0f, 1.0f) : 0.0f;
+	float h;
+	if (cmax == r)
+	{
+		h = (g - b) / delta + (g < b ? 6.0f : 0.0f);
+	}
+	else if (cmax == g)
+	{
+		h = (b - r) / delta + 2.0f;
+	}
+	else
+	{
+		h = (r - g) / delta + 4.0f;
+	}
+	return { kmath::fract_f(h / 6.0f), s, l };
+}
+
+<*
+ Convert normalized HSL `(hue, saturation, lightness)` in `[0, 1]` to RGB in `[0, 1]`.
+
+ @param hsl : "Input HSL triple (`x` hue wraps modulo 1, `y` saturation, `z` lightness)"
+
+ @return "RGB color clamped to `[0, 1]`"
+*>
+fn Vec3f hsl_to_rgb(Vec3f hsl)
+{
+	float h = kmath::fract_f(hsl.x);
+	float s = math::clamp(hsl.y, 0.0f, 1.0f);
+	float l = math::clamp(hsl.z, 0.0f, 1.0f);
+	if (s <= 1e-6f) return { l, l, l };
+
+	float q = l < 0.5f ? l * (1.0f + s) : (l + s - l * s);
+	float p = 2.0f * l - q;
+	return {
+		math::clamp(pat_hue_to_rgb(p, q, h + 1.0f / 3.0f), 0.0f, 1.0f),
+		math::clamp(pat_hue_to_rgb(p, q, h), 0.0f, 1.0f),
+		math::clamp(pat_hue_to_rgb(p, q, h - 1.0f / 3.0f), 0.0f, 1.0f),
+	};
+}
+
+<*
+ Apply additive hue (wrapping), saturation, and lightness shifts to an RGB color.
+
+ @param rgb : "Input RGB color in `[0, 1]`"
+ @param hue_shift : "Hue offset in turns (`1.0` = 360 degrees, wraps modulo 1)"
+ @param sat_shift : "Additive saturation offset clamped to `[0, 1]`"
+ @param light_shift : "Additive lightness offset clamped to `[0, 1]`"
+
+ @return "Adjusted RGB color in `[0, 1]`"
+*>
+fn Vec3f apply_hsl(Vec3f rgb, float hue_shift, float sat_shift, float light_shift)
+{
+	Vec3f hsl = rgb_to_hsl(rgb);
+	hsl.x = kmath::fract_f(hsl.x + hue_shift);
+	hsl.y = math::clamp(hsl.y + sat_shift, 0.0f, 1.0f);
+	hsl.z = math::clamp(hsl.z + light_shift, 0.0f, 1.0f);
+	return hsl_to_rgb(hsl);
+}
+
+// ---------------------------------------------------------------------------
+// Blending & physical height blending
+// ---------------------------------------------------------------------------
+
+<*
+ Blend two normalized `[0, 1]` scalars using `mode`.
+
+ @param mode : "Compositing operator"
+ @param base : "Underlying scalar in `[0, 1]`"
+ @param top : "Foreground scalar in `[0, 1]`"
+
+ @return "Composited scalar in `[0, 1]`"
+*>
+fn float blend_scalar(TexBlendMode mode, float base, float top) @inline
+{
+	float a = math::clamp(base, 0.0f, 1.0f);
+	float b = math::clamp(top, 0.0f, 1.0f);
+	switch (mode)
+	{
+		case NORMAL:
+			return b;
+		case MULTIPLY:
+			return a * b;
+		case SCREEN:
+			return 1.0f - (1.0f - a) * (1.0f - b);
+		case OVERLAY:
+			return a < 0.5f ? (2.0f * a * b) : (1.0f - 2.0f * (1.0f - a) * (1.0f - b));
+		case SOFT_LIGHT:
+			// Pegtop smooth soft-light keeps b=0.5 exact identity and stays C-infinity in [0, 1].
+			return math::clamp((1.0f - 2.0f * b) * a * a + 2.0f * b * a, 0.0f, 1.0f);
+		case ADD:
+			return math::clamp(a + b, 0.0f, 1.0f);
+		case SUBTRACT:
+			return math::clamp(a - b, 0.0f, 1.0f);
+		case MIN:
+			return math::min(a, b);
+		case MAX:
+			return math::max(a, b);
+	}
+}
+
+<*
+ Blend two RGB colors channel-wise using `mode`.
+
+ @param mode : "Compositing operator"
+ @param base : "Underlying RGB color in `[0, 1]`"
+ @param top : "Foreground RGB color in `[0, 1]`"
+
+ @return "Composited RGB color in `[0, 1]`"
+*>
+fn Vec3f blend_rgb(TexBlendMode mode, Vec3f base, Vec3f top) @inline
+{
+	return {
+		blend_scalar(mode, base.x, top.x),
+		blend_scalar(mode, base.y, top.y),
+		blend_scalar(mode, base.z, top.z),
+	};
+}
+
+<*
+ Compute a physically grounded height-blend mask weight so overlaid layers settle into
+ lower crevices before covering raised ridges.
+
+ @param h_base : "Underlying surface height in `[0, 1]`"
+ @param h_top : "Overlay surface height in `[0, 1]`"
+ @param mask : "Coverage mask in `[0, 1]` (`0` forces 0, `1` forces 1)"
+ @param contrast : "Height boundary sharpness in `[0, 1]` (`1` crispest)"
+ @param offset : "Optional height bias added to `h_top` before comparison"
+
+ @return "Height-modulated blend weight in `[0, 1]`"
+*>
+fn float height_blend_weight(float h_base, float h_top, float mask, float contrast, float offset = 0.0f)
+{
+	float m = math::clamp(mask, 0.0f, 1.0f);
+	if (m <= 1e-6f) return 0.0f;
+	if (m >= 1.0f - 1e-6f) return 1.0f;
+
+	float k = math::clamp(1.0f - contrast, 0.01f, 1.0f);
+	float ha = math::clamp(h_base, 0.0f, 1.0f);
+	float hb = math::clamp(h_top + offset, 0.0f, 1.0f);
+	float a = ha + (1.0f - m) * (1.0f + k);
+	float b = hb + m * (1.0f + k);
+	return kmath::smoothstep_f(-k, k, b - a);
+}
+
+<*
+ Combine underlying and overlay heights using `mode` and a blend weight `w` in `[0, 1]`.
+
+ @param mode : "Height combination operator"
+ @param h_base : "Underlying scalar height"
+ @param h_top : "Overlay scalar height"
+ @param w : "Blend weight clamped to `[0, 1]` (`0` always preserves `h_base`)"
+
+ @return "Combined scalar height"
+*>
+fn float apply_height_blend(TexHeightBlendMode mode, float h_base, float h_top, float w) @inline
+{
+	float t = math::clamp(w, 0.0f, 1.0f);
+	switch (mode)
+	{
+		case REPLACE:
+			return kmath::lerp_f(h_base, h_top, t);
+		case ADD:
+			return h_base + h_top * t;
+		case MAX:
+			return kmath::lerp_f(h_base, math::max(h_base, h_top), t);
+		case MIN:
+			return kmath::lerp_f(h_base, math::min(h_base, h_top), t);
+	}
+}

@@ -63,6 +63,7 @@ enum ExprKind : char
 	LIST_COMP,
 	INDEX,
 	FIELD,
+	BLOCK,
 }
 
 <* Discriminant for `Stmt` AST nodes. *>
@@ -179,6 +180,13 @@ struct Expr
 			ExprId target;
 			String field;
 		}
+		<* Payload when `kind == BLOCK`. *>
+		struct block
+		{
+			sz stmt_start;
+			sz stmt_count;
+			ExprId result;
+		}
 	}
 }
 
@@ -247,6 +255,8 @@ struct Program
 	List {ParamDef} params;
 	<* Ordered top-level statements in the program. *>
 	List {StmtId} top_stmts;
+	<* Flat backing store for `BLOCK` statement slices. *>
+	List {StmtId} block_stmts;
 	<* Unescaped string literals owned and freed by `Program.free()`. *>
 	List {String} owned_strings;
 }
@@ -269,6 +279,7 @@ fn void Program.init(&self, Allocator allocator, String source)
 	self.call_args.init(allocator);
 	self.params.init(allocator);
 	self.top_stmts.init(allocator);
+	self.block_stmts.init(allocator);
 	self.owned_strings.init(allocator);
 }
 
@@ -282,6 +293,7 @@ fn void Program.free(&self)
 	self.source.free(self.allocator);
 	foreach (&s : self.owned_strings) s.free(self.allocator);
 	self.owned_strings.free();
+	self.block_stmts.free();
 	self.top_stmts.free();
 	self.params.free();
 	self.call_args.free();
@@ -402,4 +414,20 @@ fn ParamDef[] Program.param_slice(&self, sz start, sz count)
 {
 	if (count == 0) return {};
 	return self.params.array_view()[start : count];
+}
+
+<*
+ Borrow a slice of `StmtId` entries from `self.block_stmts`.
+
+ @param [&inout] self : "Program arena"
+ @param start : "Starting offset in `block_stmts`"
+ @param count : "Number of statements"
+ @require start >= 0 && count >= 0 && start + count <= self.block_stmts.len() : "Block stmt slice out of range"
+
+ @return "Borrowed slice invalid after arena growth"
+*>
+fn StmtId[] Program.block_stmt_slice(&self, sz start, sz count)
+{
+	if (count == 0) return {};
+	return self.block_stmts.array_view()[start : count];
 }

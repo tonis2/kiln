@@ -2,65 +2,197 @@
 # Native Y-up, meters. Built with analytic SDFs + bilateral mirror + QEM decimation + multi-layer PBR.
 
 import "std/organic.kiln"
+import "std/masks.kiln"
+import "std/materials.kiln"
 
-# --- Multi-layer Procedural PBR Materials ---
+# --- Substance-Style Procedural PBR Materials (Tex-Graph) ---
 
-material mossy_stone = preset("concrete", color="#767a73", grime=0.52, wear=0.58, scale=1.3, seed=4)
-  | bump(0.042 * ridged(8, 3) + 0.020 * fbm(18, 3))
-  | layer(
-      color="#adb2a8",
-      rough=0.64,
-      metal=0.0,
-      bump=-0.025,
-      mask=smoothstep(0.30, 0.68, edge_wear * (0.65 + 0.45 * fbm(12, 3)))
-    )
-  | layer(
-      color="#3c5f2b",
-      rough=0.90,
-      metal=0.0,
-      bump=0.04 * fbm(22, 3),
-      mask=smoothstep(0.32, 0.78, ny) * smoothstep(0.30, 0.74, fbm(5.0, 3)) * (0.45 + 0.55 * ao)
-    )
-  | layer(
-      color="#1f2b18",
-      rough=0.94,
-      metal=0.0,
-      bump=0.05 * fbm(18, 2),
-      mask=clamp(cavity * 0.78 + smoothstep(0.18, 0.0, by) * 0.42, 0, 0.88)
-    )
+material mossy_stone {
+  fractures = cracks(scale=2.2, width=0.024, depth=0.66, warp=0.48, oct=3, seed=4)
+  erosion_n = fbm(5.0, 3, seed=7)
+  rock_macro = fbm(7.0, 4, seed=11)
+  rock_detail = fbm(16.0, 4, seed=17)
+  vein_ridge = ridged(9.0, 3, seed=19)
+  eroded_cracks = fractures.height | slope_blur(erosion_n, intensity=0.024, samples=4, mode="min")
+  micro_ao = height_ao(eroded_cracks, radius=3, strength=0.82)
+  micro_curv = height_curv(eroded_cracks, radius=2, strength=0.90)
+  h = clamp(0.24 + eroded_cracks * 0.42 + rock_macro * 0.16 + rock_detail * 0.10 + vein_ridge * 0.08, 0, 1)
+  stone_col = clamp(rock_macro * 0.36 + rock_detail * 0.28 + eroded_cracks * 0.20 + vein_ridge * 0.16, 0, 1)
+    | gradient([
+        (0.00, "#2d3330"),
+        (0.32, "#48504c"),
+        (0.66, "#616862"),
+        (1.00, "#7c837b")
+      ])
+    | hsl(
+        hue=(fractures.cell_id - 0.5) * 0.020,
+        sat=(fractures.cell_id - 0.5) * 0.05,
+        light=(fractures.cell_id - 0.5) * 0.08
+      )
+    | blend("multiply", rgb(micro_ao, micro_ao, micro_ao), opacity=0.22)
+  # Restrained pale mineral highlight restricted strictly to sharp high-curvature ridges & crack lips.
+  sharp_ridge = clamp(
+    smoothstep(0.44, 0.86, curvature) * 0.60 + smoothstep(0.32, 0.78, micro_curv) * 0.48,
+    0, 1
+  ) * smoothstep(0.40, 0.86, vein_ridge)
+  # Crevice moss bias so forest-olive moss roots naturally inside shadowed fractures without over-blanketing boulders.
+  crack_moss_m = clamp(
+    (1.0 - fractures.mask) * smoothstep(0.05, 0.65, bent_ny) * (0.40 + 0.60 * rock_detail),
+    0, 0.72
+  )
+  damp_m = clamp(
+    max(
+      mask_ground(height=by, grunge=fbm(6.5, 3, seed=29), reach=0.22, contrast=0.64) * 0.72,
+      clamp(cavity * 0.44 + (1.0 - micro_ao) * 0.26, 0, 0.62)
+    ),
+    0, 0.74
+  )
+  pbr(
+    color=stone_col,
+    rough=clamp(0.64 + (1.0 - vein_ridge) * 0.20 + (1.0 - rock_detail) * 0.10, 0.58, 0.96),
+    metal=0.0,
+    ao=micro_ao,
+    height=h
+  )
+    | layer(color="#a2a89d", rough=0.64, metal=0.0, mask=sharp_ridge, opacity=0.24, color_blend="screen")
+    | layer(
+        color=clamp(rock_detail * 0.65 + vein_ridge * 0.35, 0, 1)
+          | gradient([(0.00, "#1d2b13"), (0.55, "#364f20"), (1.00, "#5c752b")]),
+        rough=0.90,
+        metal=0.0,
+        height=clamp(0.44 + rock_detail * 0.16, 0, 1),
+        mask=crack_moss_m,
+        blend="height",
+        height_contrast=0.76,
+        height_blend="max"
+      )
+    | smart_moss(amount=0.43, scale=7.2, contrast=0.78, seed=11)
+    | layer(color="#1b2317", rough=0.86, metal=0.0, mask=damp_m, opacity=0.62, color_blend="multiply")
+}
 
-material plinth_stone = preset("stone_brick", color="#68655e", grime=0.60, wear=0.55, scale=1.6, seed=9)
-  | layer(
-      color="#375627",
-      rough=0.92,
-      metal=0.0,
-      bump=0.06 * fbm(22, 3),
-      mask=smoothstep(0.45, 0.82, ny) * smoothstep(0.36, 0.74, fbm(6, 3))
-    )
-  | layer(
-      color="#1f241b",
-      rough=0.94,
-      metal=0.0,
-      mask=clamp(cavity * 0.70, 0, 0.80)
-    )
+material plinth_stone {
+  blocks = tile_grid(scale=3.2, ratio=1.85, stagger=0.5, gap=0.042, bevel=0.068, vary=0.24, seed=9)
+  erosion_n = fbm(5.2, 3, seed=15)
+  stone_grain = fbm(14.0, 4, seed=21)
+  vein = ridged(12.0, 3, seed=23)
+  eroded_blocks = blocks.height | slope_blur(erosion_n, intensity=0.025, samples=4, mode="min")
+  micro_curv = height_curv(eroded_blocks, radius=2, strength=1.00)
+  micro_ao = height_ao(eroded_blocks, radius=3, strength=0.95)
+  h = clamp(eroded_blocks * 0.80 + stone_grain * 0.12 + vein * 0.04 + blocks.tilt * 0.04, 0, 1)
+  stone_col = clamp(eroded_blocks * 0.38 + stone_grain * 0.44 + vein * 0.18, 0, 1)
+    | gradient([
+        (0.00, "#37342c"),
+        (0.34, "#585347"),
+        (0.68, "#756f5f"),
+        (1.00, "#908976")
+      ])
+    | hsl(
+        hue=(blocks.cell_id - 0.5) * 0.020,
+        sat=(blocks.cell_id - 0.5) * 0.06,
+        light=(blocks.cell_id - 0.5) * 0.11
+      )
+  mortar_m = blocks.mask | invert() | hist_scan(pos=0.56, contrast=0.86)
+  edge_m = mask_edge_wear(curv=clamp(curvature + micro_curv * 0.90, 0, 1), wear=edge_wear, grunge=vein, level=0.38, contrast=0.78, grunge_amount=0.54)
+  ground_m = mask_ground(height=by, grunge=erosion_n, reach=0.22, contrast=0.64) * 0.54
+  pbr(
+    color=stone_col,
+    rough=h | invert() | hist_range(pos=0.82, range=0.18),
+    metal=0.0,
+    ao=micro_ao,
+    height=h
+  )
+    | layer(
+        color="#27251f",
+        rough=0.95,
+        metal=0.0,
+        height=clamp(0.10 + stone_grain * 0.08, 0, 1),
+        mask=mortar_m,
+        blend="height",
+        height_contrast=0.86
+      )
+    | layer(color="#b8af9a", rough=0.68, metal=0.0, mask=edge_m, opacity=0.22, color_blend="screen")
+    | smart_moss(amount=0.45, scale=8.5, contrast=0.78, seed=31)
+    | layer(color="#1d2219", rough=0.90, metal=0.0, mask=clamp(max(ground_m, cavity * 0.50), 0, 0.72), opacity=0.58, color_blend="multiply")
+}
 
-material ancient_bronze = preset("weathered_copper", color="#6e4b28", rust=0.14, wear=0.72, scale=1.5, seed=17)
-  | layer(
-      color="#6b4a26",
-      rough=0.38,
-      metal=0.88,
-      mask=smoothstep(0.55, 0.90, ny) * (1.0 - cavity * 0.8)
-    )
-  | layer(
-      color="#dfb974",
-      rough=0.22,
-      metal=0.95,
-      bump=-0.03,
-      mask=smoothstep(0.28, 0.62, edge_wear * (0.65 + 0.50 * ridged(16, 3)))
-    )
+material ancient_bronze {
+  brush = brushed(18.0, 4.0, 18.0, seed=17)
+  mottle = fbm(7.5, 4, seed=19)
+  fine_pit = ridged(15.0, 3, seed=23)
+  pat_noise = warped(7.5, 0.72, seed=37)
+  # Subtle inlaid ritual rings etched into horizontal bronze dais faces.
+  rad_r = sqrt(x * x + z * z)
+  inlay_groove = smoothstep(0.84, 0.96, cos(rad_r * 26.0)) * smoothstep(0.85, 0.98, ny) * smoothstep(0.14, 0.22, rad_r)
+  bronze_h = clamp(0.56 + mottle * 0.10 + brush * 0.06 + fine_pit * 0.04 - inlay_groove * 0.28, 0, 1)
+  micro_ao = height_ao(bronze_h, radius=2, strength=0.85)
+  crev = clamp(max(max(cavity, 1.0 - ao), inlay_groove * 0.85), 0, 1)
+  bronze_col = clamp(mottle * 0.50 + brush * 0.34 + fine_pit * 0.16, 0, 1)
+    | gradient([
+        (0.00, "#462f16"),
+        (0.34, "#7a5628"),
+        (0.70, "#ae813f"),
+        (1.00, "#dbb062")
+      ])
+  pat_col = clamp(pat_noise * 0.65 + mottle * 0.35, 0, 1)
+    | gradient([
+        (0.00, "#15342e"),
+        (0.38, "#23544a"),
+        (0.74, "#387566"),
+        (1.00, "#559482")
+      ])
+  pat_m = clamp(
+    crev * 0.46 + pat_noise * (0.24 + 0.56 * crev),
+    0, 1
+  ) | hist_scan(pos=0.40, contrast=0.66)
+  rim_m = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(15.0, 3, seed=71), level=0.44, contrast=0.76, grunge_amount=0.46)
+  pbr(
+    color=bronze_col,
+    rough=clamp(0.18 + (1.0 - brush) * 0.12 + mottle * 0.12, 0.14, 0.42),
+    metal=0.95,
+    ao=micro_ao,
+    height=bronze_h
+  )
+    | layer(
+        color=pat_col,
+        rough=clamp(0.80 + (1.0 - pat_noise) * 0.15, 0.74, 0.96),
+        metal=0.05,
+        height=clamp(0.40 + pat_noise * 0.18, 0, 1),
+        bump=(pat_noise - 0.5) * 0.03,
+        mask=pat_m,
+        blend="height",
+        height_contrast=0.64
+      )
+    | layer(
+        color=clamp(brush * 0.60 + mottle * 0.40, 0, 1)
+          | gradient([
+              (0.00, "#c89a4d"),
+              (0.55, "#e6c170"),
+              (1.00, "#fae098")
+            ]),
+        rough=clamp(0.12 + (1.0 - brush) * 0.08, 0.09, 0.24),
+        metal=0.98,
+        bump=0.02,
+        mask=rim_m
+      )
+}
 
-material rune_glow = pbr(color="#0b3a48", rough=0.14, metal=0.15)
-  | emissive(color="#2af2ff", strength=4.2)
+material rune_glow {
+  veins = ridged(10.0, 3, seed=5)
+  pulse = fbm(5.5, 3, seed=9)
+  energy = clamp(0.14 + smoothstep(0.40, 0.88, veins) * 0.76 + smoothstep(0.15, 0.70, curvature) * 0.35 + pulse * 0.12, 0.14, 1.0)
+  pbr(
+    color=clamp(veins * 0.68 + pulse * 0.32, 0, 1)
+      | gradient([
+          (0.00, "#06222c"),
+          (0.55, "#093240"),
+          (1.00, "#155e72")
+        ]),
+    rough=clamp(0.10 + (1.0 - veins) * 0.10, 0.08, 0.24),
+    metal=0.14,
+    height=clamp(0.45 + veins * 0.20, 0, 1)
+  )
+    | emissive(color="#30f5ff", strength=4.6, mask=energy)
+}
 
 # --- Stepped Octagonal Ancient Stone Pedestal with Inlaid Bronze Dais Ring ---
 

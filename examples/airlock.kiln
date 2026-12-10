@@ -1,6 +1,8 @@
 # Sci-Fi Heavy Airlock / Modular Corridor Bay — Parametric Hard-Surface Showcase (native Y-up, meters)
 
 import "std/hardware.kiln"
+import "std/masks.kiln"
+import "std/materials.kiln"
 
 # ── Tunable Architectural Dimensions ──────────────────────────────────────────
 BAY_W     = 4.00; BAY_D     = 2.40; DECK_H    = 0.18    # Corridor floor bay (X, Z, thickness Y)
@@ -10,43 +12,219 @@ PORTAL_W  = 2.12; PORTAL_H  = 2.26; PORTAL_CH = 0.42    # Octagonal blast-door o
 SILL_H    = 0.08; SILL_Y    = DECK_H + SILL_H           # 0.26 m armored door sill elevation
 LINTEL_Y  = SILL_Y + PORTAL_H;      DOOR_D    = 0.22    # 2.52 m lintel elevation & door thickness
 
-# ── Procedural 3D PBR Materials (Tex-Pipe) ────────────────────────────────────
-material hull_armor = pbr(color="#4b5f73", rough=0.40 + 0.12 * fbm(16, 3), metal=0.24, seed=11)
-  | panel_lines(scale=1.45, width=0.015, depth=0.20, color="#19232d", rough=0.72)
-  | layer(color="#9eb0c2", rough=0.26, metal=0.92, bump=-0.04, mask=smoothstep(0.46, 0.78, edge_wear * (0.48 + 0.52 * ridged(16, 3))) * 0.62)
-  | layer(color="#7a8c9e", rough=0.30, metal=0.75, bump=-0.02, mask=scratches(14) * 0.16)
-  | coat(color="#141a20", rough=0.86, metal=0.04, mask=clamp(cavity * 0.52 + smoothstep(0.14, 0.0, by) * 0.34, 0, 0.74))
+# ── Procedural 3D PBR Materials (Substance-Style Tex-Graph) ───────────────────
 
-material frame_dark = pbr(color="#252f3a", rough=0.38 + 0.11 * fbm(18, 3), metal=0.38, seed=23)
-  | panel_lines(scale=1.9, width=0.014, depth=0.16, color="#10151b", rough=0.74)
-  | layer(color="#8c9cab", rough=0.26, metal=0.92, bump=-0.03, mask=smoothstep(0.50, 0.82, edge_wear * (0.48 + 0.52 * ridged(18, 3))) * 0.58)
-  | layer(color="#687684", rough=0.30, metal=0.80, bump=-0.02, mask=scratches(16) * 0.14)
-  | coat(color="#0d1116", rough=0.88, mask=cavity * 0.54)
+# Shared directional brushed titanium-steel substrate reused via mat_blend under chipped paint.
+material bare_steel {
+  brush = brushed(22.0, 5.0, 22.0, seed=53)
+  fine_scratches = scratches(16.0, seed=59)
+  mottle = fbm(9.0, 3, seed=61)
+  crev = clamp(max(cavity, 1.0 - ao), 0, 1)
+  steel_col = clamp(brush * 0.58 + mottle * 0.24 + fine_scratches * 0.28, 0, 1)
+    | gradient([
+        (0.00, "#74818e"),
+        (0.52, "#adb9c5"),
+        (1.00, "#dce5ee")
+      ])
+  pbr(
+    color=steel_col,
+    rough=clamp(0.17 + (1.0 - brush) * 0.14 + mottle * 0.08 - fine_scratches * 0.05, 0.12, 0.44),
+    metal=0.96,
+    height=clamp(0.36 + brush * 0.08 - fine_scratches * 0.12, 0, 1)
+  )
+    | layer(
+        color="#181f26",
+        rough=clamp(0.38 + mottle * 0.22, 0.30, 0.65),
+        metal=0.35,
+        ao=clamp(1.0 - crev * 0.42, 0.45, 1.0),
+        mask=clamp(crev * 0.65, 0, 0.72)
+      )
+}
 
-material door_armor = pbr(color="#323d44", rough=0.42 + 0.12 * fbm(18, 3), metal=0.26, seed=37)
-  | panel_lines(scale=2.0, width=0.016, depth=0.22, color="#13191d", rough=0.76)
-  | stripe(axis=by, pos=0.76, width=0.058, color="#d89618", rough=0.34, mask=step(0.55, abs(nz)))
-  | layer(color="#a6b2be", rough=0.24, metal=0.94, bump=-0.05, mask=smoothstep(0.44, 0.76, edge_wear * (0.48 + 0.56 * ridged(16, 3))) * 0.68)
-  | layer(color="#7e8c96", rough=0.30, metal=0.80, bump=-0.02, mask=scratches(14) * 0.18)
-  | coat(color="#111518", rough=0.86, mask=cavity * 0.58)
+material hull_armor {
+  panels = tile_grid(scale=1.35, ratio=1.6, stagger=0.0, gap=0.024, bevel=0.045, vary=0.14, seed=11)
+  paint_tex = fbm(16.0, 3, seed=13)
+  wear_grunge = ridged(15.0, 3, seed=17)
+  h = clamp(panels.height * 0.82 + paint_tex * 0.06, 0, 1)
+  micro_curv = height_curv(h, radius=3, strength=1.05)
+  micro_ao = height_ao(h, radius=3, strength=1.05)
+  plate_col = clamp(paint_tex * 0.56 + panels.height * 0.44, 0, 1)
+    | gradient([
+        (0.00, "#3b4e62"),
+        (0.52, "#4f647a"),
+        (1.00, "#647d94")
+      ])
+    | hsl(
+        hue=(panels.cell_id - 0.5) * 0.022,
+        sat=(panels.cell_id - 0.5) * 0.08,
+        light=(panels.cell_id - 0.5) * 0.11
+      )
+  seam_m = panels.mask | invert() | hist_scan(pos=0.52, contrast=0.90)
+  geo_wear = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=wear_grunge, level=0.40, contrast=0.84, grunge_amount=0.58) * 0.74
+  seam_lip = smoothstep(0.18, 0.72, micro_curv) * smoothstep(0.34, 0.84, wear_grunge) * 0.56
+  chip_m = clamp(max(geo_wear, max(seam_lip, scratches(14.0, seed=19) * 0.20)), 0, 0.86)
+  wall_only = 1.0 - smoothstep(0.55, 0.85, abs(ny))
+  oil_drips = mask_drips(scale=6.5, length=1.60, cav=cavity, ao_in=ao, level=0.38, contrast=0.82, seed=21) * wall_only * 0.58
+  deck_grime = clamp(
+    max(
+      mask_ground(height=by, grunge=paint_tex, reach=0.16, contrast=0.70) * wall_only * 0.62,
+      clamp((1.0 - micro_ao) * 0.40 + cavity * 0.52, 0, 0.70)
+    ),
+    0, 0.74
+  )
+  pbr(
+    color=plate_col,
+    rough=clamp(0.38 + paint_tex * 0.12 + (panels.cell_id - 0.5) * 0.14, 0.28, 0.58),
+    metal=0.24,
+    ao=micro_ao,
+    height=h
+  )
+    | layer(color="#151d26", rough=0.78, metal=0.18, height=0.08, mask=seam_m)
+    | mat_blend(bare_steel, mask=chip_m)
+    | layer(color="#10151b", rough=0.34, metal=0.08, mask=oil_drips, opacity=0.62, color_blend="multiply")
+    | layer(color="#181c20", rough=0.88, metal=0.02, mask=deck_grime, opacity=0.70, color_blend="multiply")
+}
 
-material hazard_trim = pbr(color="#e4a016", rough=0.38 + 0.10 * fbm(18, 3), metal=0.14, seed=29)
-  | layer(color="#1a1e22", rough=0.58, metal=0.16, bump=-0.02, mask=smoothstep(-0.14, 0.14, sin((abs(x) + y - z) * 22.0)))
-  | layer(color="#9aa4ae", rough=0.28, metal=0.90, bump=-0.03, mask=smoothstep(0.50, 0.82, edge_wear * (0.48 + 0.52 * ridged(18, 3))) * 0.52)
-  | coat(color="#141310", rough=0.86, mask=cavity * 0.50)
+material frame_dark {
+  panels = tile_grid(scale=1.9, ratio=1.8, stagger=0.5, gap=0.018, bevel=0.032, vary=0.10, seed=23)
+  grain = fbm(18.0, 3, seed=25)
+  wear_g = ridged(18.0, 3, seed=27)
+  h = clamp(panels.height * 0.80 + grain * 0.05, 0, 1)
+  micro_curv = height_curv(h, radius=2, strength=0.95)
+  micro_ao = height_ao(h, radius=3, strength=1.00)
+  gunmetal_col = clamp(grain * 0.55 + panels.height * 0.45, 0, 1)
+    | gradient([
+        (0.00, "#1b232c"),
+        (0.55, "#26313d"),
+        (1.00, "#344250")
+      ])
+    | hsl(sat=(panels.cell_id - 0.5) * 0.05, light=(panels.cell_id - 0.5) * 0.07)
+  seam_m = panels.mask | invert() | hist_scan(pos=0.50, contrast=0.90)
+  geo_wear = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=wear_g, level=0.34, contrast=0.88, grunge_amount=0.58) * 0.62
+  seam_lip = smoothstep(0.24, 0.78, micro_curv) * smoothstep(0.42, 0.88, wear_g) * 0.36
+  chip_m = clamp(max(geo_wear, max(seam_lip, scratches(16.0, seed=28) * 0.14)), 0, 0.78)
+  oil_cav = clamp(max(cavity * 0.62, (1.0 - micro_ao) * 0.44), 0, 0.74)
+  pbr(
+    color=gunmetal_col,
+    rough=clamp(0.35 + grain * 0.12 + (panels.cell_id - 0.5) * 0.09, 0.26, 0.54),
+    metal=0.42,
+    ao=micro_ao,
+    height=h
+  )
+    | layer(color="#0c1015", rough=0.80, metal=0.20, height=0.08, mask=seam_m)
+    | mat_blend(bare_steel, mask=chip_m)
+    | layer(color="#0d1217", rough=0.42 + grain * 0.24, metal=0.08, mask=oil_cav, opacity=0.76, color_blend="multiply")
+}
 
-material deck_grate = preset("cast_iron", color="#20252b", wear=0.28, grime=0.32, rust=0.08, seed=41)
-  | hex(scale=10.5, gap=0.15, color="#3f4954", gap_color="#0a0d10", rough=0.38, metal=0.84, bump=0.28)
-  | layer(color="#8e9aa6", rough=0.28, metal=0.90, mask=smoothstep(0.56, 0.86, edge_wear) * 0.52)
-  | coat(color="#0d0f12", rough=0.90, mask=cavity * 0.62)
+material door_armor {
+  panels = tile_grid(scale=1.9, ratio=1.5, stagger=0.0, gap=0.022, bevel=0.042, vary=0.14, seed=37)
+  paint_tex = fbm(18.0, 3, seed=39)
+  wear_g = ridged(16.0, 3, seed=41)
+  h = clamp(panels.height * 0.82 + paint_tex * 0.06, 0, 1)
+  micro_curv = height_curv(h, radius=3, strength=1.10)
+  micro_ao = height_ao(h, radius=3, strength=1.10)
+  door_col = clamp(paint_tex * 0.56 + panels.height * 0.44, 0, 1)
+    | gradient([
+        (0.00, "#27312d"),
+        (0.55, "#35423c"),
+        (1.00, "#46554e")
+      ])
+    | hsl(
+        hue=(panels.cell_id - 0.5) * 0.02,
+        sat=(panels.cell_id - 0.5) * 0.06,
+        light=(panels.cell_id - 0.5) * 0.10
+      )
+  seam_m = panels.mask | invert() | hist_scan(pos=0.52, contrast=0.90)
+  geo_wear = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=wear_g, level=0.42, contrast=0.84, grunge_amount=0.56) * 0.76
+  seam_lip = smoothstep(0.18, 0.74, micro_curv) * smoothstep(0.32, 0.82, wear_g) * 0.58
+  chip_m = clamp(max(geo_wear, max(seam_lip, scratches(14.0, seed=43) * 0.22)), 0, 0.86)
+  oil_m = clamp(
+    max(
+      cavity * 0.60,
+      mask_drips(scale=6.5, length=1.45, cav=cavity, ao_in=ao, level=0.44, contrast=0.78, seed=45) * 0.58
+    ),
+    0, 0.76
+  )
+  pbr(
+    color=door_col,
+    rough=clamp(0.40 + paint_tex * 0.13 + (panels.cell_id - 0.5) * 0.12, 0.30, 0.60),
+    metal=0.26,
+    ao=micro_ao,
+    height=h
+  )
+    | layer(color="#111614", rough=0.80, metal=0.18, height=0.08, mask=seam_m)
+    | stripe(
+        axis=by, pos=0.76, width=0.058, soft=0.006,
+        color="#d99718", rough=0.38, metal=0.12,
+        mask=step(0.55, abs(nz)) * panels.mask * smoothstep(0.10, 0.42, paint_tex + 0.16)
+      )
+    | mat_blend(bare_steel, mask=chip_m)
+    | layer(color="#101413", rough=0.52 + paint_tex * 0.26, metal=0.04, mask=oil_m, opacity=0.76, color_blend="multiply")
+}
 
-material bare_steel = preset("brushed_steel", color="#c0cad4", wear=0.38, scratches=0.40, seed=53)
-  | coat(color="#1a1f24", rough=0.80, mask=cavity * 0.44)
+material hazard_trim {
+  paint_n = fbm(16.0, 3, seed=29)
+  wear_g = ridged(18.0, 3, seed=31)
+  chevron_m = smoothstep(-0.12, 0.12, sin((abs(x) + y - z) * 22.0))
+  yellow_col = clamp(paint_n * 0.72 + (1.0 - cavity) * 0.28, 0, 1)
+    | gradient([
+        (0.00, "#c48110"),
+        (0.52, "#e8a618"),
+        (1.00, "#f7c136")
+      ])
+  black_col = clamp(paint_n * 0.75 + 0.15, 0, 1)
+    | gradient([
+        (0.00, "#12161a"),
+        (1.00, "#242a30")
+      ])
+  chip_m = clamp(
+    max(
+      mask_edge_wear(curv=curvature, wear=edge_wear, grunge=wear_g, level=0.38, contrast=0.86, grunge_amount=0.58) * 0.68,
+      scratches(15.0, seed=33) * 0.20
+    ),
+    0, 0.80
+  )
+  grime_m = clamp(max(cavity * 0.56, mask_dirt(ao_in=ao, cav=cavity, up=ny, grunge=paint_n, level=0.34, contrast=0.72) * 0.52), 0, 0.72)
+  pbr(
+    color=yellow_col,
+    rough=clamp(0.36 + paint_n * 0.14, 0.28, 0.54),
+    metal=0.12,
+    height=clamp(0.68 + paint_n * 0.06, 0, 1)
+  )
+    | layer(color=black_col, rough=clamp(0.50 + paint_n * 0.14, 0.40, 0.68), metal=0.14, height=0.64, mask=chevron_m)
+    | mat_blend(bare_steel, mask=chip_m)
+    | layer(color="#151410", rough=0.88, metal=0.02, mask=grime_m, opacity=0.68, color_blend="multiply")
+}
 
-material cyan_holo = pbr(color="#062630", rough=0.12, metal=0.05)
-  | emissive(color="#1ae0ff", strength=3.8, mask=0.70 + 0.30 * smoothstep(-0.2, 0.2, sin(y * 135.0)))
+material deck_grate {
+  grit = fbm(16.0, 3, seed=47)
+  scuff_m = clamp(
+    max(
+      mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(18.0, 3, seed=49), level=0.44, contrast=0.82, grunge_amount=0.52) * 0.60,
+      smoothstep(0.65, 0.92, ny) * smoothstep(0.48, 0.84, grit) * 0.34
+    ),
+    0, 0.72
+  )
+  oil_recess = clamp(max(cavity * 0.72, (1.0 - ao) * 0.52), 0, 0.84)
+  preset("cast_iron", color="#20252b", wear=0.28, grime=0.32, rust=0.06, seed=41)
+    | hex(scale=10.5, gap=0.15, color="#525f6c", gap_color="#070a0d", rough=0.32, metal=0.90, bump=0.28)
+    | mat_blend(bare_steel, mask=scuff_m)
+    | layer(color="#0b0e12", rough=0.44 + grit * 0.34, metal=0.08, mask=oil_recess, opacity=0.80, color_blend="multiply")
+}
 
-material amber_beacon = pbr(color="#301404", rough=0.14, metal=0.05) | emissive(color="#ff7410", strength=3.4)
+material cyan_holo {
+  scan = 0.70 + 0.30 * smoothstep(-0.18, 0.18, sin(y * 140.0))
+  grid = 0.86 + 0.14 * smoothstep(-0.25, 0.25, sin(x * 90.0))
+  pbr(color="#05222c", rough=0.10, metal=0.06)
+    | emissive(color="#1ce4ff", strength=3.8, mask=clamp(scan * grid, 0.45, 1.0))
+}
+
+material amber_beacon {
+  louver = 0.76 + 0.24 * smoothstep(-0.20, 0.20, sin(y * 125.0))
+  rib = 0.88 + 0.12 * smoothstep(-0.25, 0.25, sin(x * 72.0))
+  pbr(color="#2e1204", rough=0.12, metal=0.06)
+    | emissive(color="#ff7812", strength=3.5, mask=clamp(louver * rib, 0.55, 1.0))
+}
 
 # ── Reusable Geometry Helpers ─────────────────────────────────────────────────
 def hazard_curb(x0, z0, z1) =

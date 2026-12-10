@@ -17,13 +17,16 @@ struct BakedMaps
 	uint height;            // texture height in texels
 	Vec3f[] position;       // 3D object/world position per texel
 	Vec3f[] normal;         // interpolated smooth unit normal per texel
+	Vec3f[] bent_normal;    // average unoccluded world-space hemisphere direction per texel (defaults to `normal`)
 	Vec4f[] tangent;        // MikkTSpace tangent `(tx, ty, tz, sign)` per texel
 	Vec3f[] bbox_norm;      // normalized `[0, 1]` bbox coordinates (`by` is Y-up height)
 	float[] ao;             // hemisphere-raytraced ambient occlusion in `[0, 1]` (1 = lit)
+	float[] thickness;      // inverted-normal raytraced thickness in `[0, 1]` (0 = thin, 1 = deep solid)
 	float[] edge_wear;      // convex edge wear + positive curvature mask in `[0, 1]`
 	float[] cavity;         // concave crease + negative curvature + tight crevice mask in `[0, 1]`
 	float[] curvature;      // signed multi-scale geometric mean curvature in `[-1, 1]` (+ convex, - concave)
 	bool[] valid;           // true where at least one UV triangle covered the texel
+	bool has_thickness;     // true when `thickness` was raytraced during bake
 	Vec3f bbox_size;        // world AABB extent (used to calibrate fallback bump step)
 	float texel_world_size; // average world-space meters per valid texel (`> 0` when baked)
 	ulong mesh_hash;        // topology + UV hash for cache reuse across shader tweaks
@@ -35,12 +38,16 @@ struct EvalCtx
 	Vec3f pos;              // 3D position `(x, y, z)`
 	Vec3f bbox;             // normalized bbox `(bx, by, bz)` where `by` is Y-up height
 	Vec3f normal;           // unit surface normal `(nx, ny, nz)`
+	Vec3f bent_normal;      // average unoccluded world-space normal (defaults to `normal`)
 	float ao;               // baked ambient occlusion `[0, 1]`
+	float thickness;        // baked thickness `[0, 1]` (`1.0` when not baked)
 	float edge_wear;        // baked convex edge wear `[0, 1]`
 	float cavity;           // baked crevice/cavity mask `[0, 1]`
 	float curvature;        // baked signed geometric mean curvature `[-1, 1]`
 	float u;                // UV U coordinate `[0, 1]`
 	float v;                // UV V coordinate `[0, 1]`
+	float[][] spatial_bufs; // borrowed multi-pass spatial buffers during synthesis (empty standalone)
+	sz texel_idx;           // current flat texel index for `spatial_bufs` lookup
 }
 
 <* Owned 8-bit sRGB RGBA image stored inside a `TexProgram` for triplanar texture sampling. *>
@@ -97,9 +104,11 @@ fn void BakedMaps.init(&self, uint width, uint height, Allocator allocator)
 	sz count = (sz)width * (sz)height;
 	self.position = alloc::new_array(allocator, Vec3f, count);
 	self.normal = alloc::new_array(allocator, Vec3f, count);
+	self.bent_normal = alloc::new_array(allocator, Vec3f, count);
 	self.tangent = alloc::new_array(allocator, Vec4f, count);
 	self.bbox_norm = alloc::new_array(allocator, Vec3f, count);
 	self.ao = alloc::new_array(allocator, float, count);
+	self.thickness = alloc::new_array(allocator, float, count);
 	self.edge_wear = alloc::new_array(allocator, float, count);
 	self.cavity = alloc::new_array(allocator, float, count);
 	self.curvature = alloc::new_array(allocator, float, count);
@@ -107,8 +116,10 @@ fn void BakedMaps.init(&self, uint width, uint height, Allocator allocator)
 	for (sz i = 0; i < count; i++)
 	{
 		self.normal[i] = { 0, 1, 0 };
+		self.bent_normal[i] = { 0, 1, 0 };
 		self.tangent[i] = { 1, 0, 0, 1 };
 		self.ao[i] = 1.0f;
+		self.thickness[i] = 1.0f;
 	}
 }
 
@@ -121,9 +132,11 @@ fn void BakedMaps.free(&self)
 	if (self.allocator == null) return;
 	if (self.position.len > 0) alloc::free(self.allocator, self.position);
 	if (self.normal.len > 0) alloc::free(self.allocator, self.normal);
+	if (self.bent_normal.len > 0) alloc::free(self.allocator, self.bent_normal);
 	if (self.tangent.len > 0) alloc::free(self.allocator, self.tangent);
 	if (self.bbox_norm.len > 0) alloc::free(self.allocator, self.bbox_norm);
 	if (self.ao.len > 0) alloc::free(self.allocator, self.ao);
+	if (self.thickness.len > 0) alloc::free(self.allocator, self.thickness);
 	if (self.edge_wear.len > 0) alloc::free(self.allocator, self.edge_wear);
 	if (self.cavity.len > 0) alloc::free(self.allocator, self.cavity);
 	if (self.curvature.len > 0) alloc::free(self.allocator, self.curvature);

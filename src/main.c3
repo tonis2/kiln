@@ -35,7 +35,7 @@ Usage:
             [--channel CH] [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
-  kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|presets|uv|expressions|mcp]
+  kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|expressions|mcp]
 
 Views:
   quad (default), iso, front, back, right, left, top
@@ -639,6 +639,10 @@ fn bool is_known_spec_topic(String topic) @private
 		case "curves":
 		case "deform":
 		case "materials":
+		case "tex_nodes":
+		case "nodes":
+		case "tex_graph":
+		case "graph":
 		case "presets":
 		case "uv":
 		case "expressions":
