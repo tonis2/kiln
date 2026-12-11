@@ -1093,3 +1093,573 @@ fn List {CdtTri}? triangulate_constrained_tri(
 
 	return out;
 }
+
+// --- General polygon face triangulation (ear-clipping + constrained Delaunay edge flips) ---
+
+struct PolyWorkTri @local
+{
+	int[3] v;    // CCW local corner indices in [0, n)
+	int[3] adj;  // neighbor triangle across edge (v[e] -> v[(e+1)%3]), or -1 on polygon boundary
+}
+
+fn Vec3d poly_loop_newell_normal(Vec3d[] verts, uint[] loop) @local
+{
+	Vec3d n = { 0, 0, 0 };
+	sz count = loop.len;
+	for (sz i = 0; i < count; i++)
+	{
+		Vec3d a = verts[loop[i]];
+		Vec3d b = verts[loop[(i + 1) % count]];
+		n.x += (a.y - b.y) * (a.z + b.z);
+		n.y += (a.z - b.z) * (a.x + b.x);
+		n.z += (a.x - b.x) * (a.y + b.y);
+	}
+	return kmath::vec3d_safe_norm(n);
+}
+
+fn bool poly_project_loop_2d(Vec3d[] verts, uint[] loop, Vec3d normal, Vec2d[] out_pts) @local
+{
+	Vec3d ref = math::abs(normal.y) < 0.9 ? (Vec3d){ 0.0, 1.0, 0.0 } : (Vec3d){ 1.0, 0.0, 0.0 };
+	Vec3d u = kmath::vec3d_safe_norm(ref.cross(normal));
+	Vec3d v = kmath::vec3d_safe_norm(normal.cross(u));
+	if (u.dot(u) <= 0.5 || v.dot(v) <= 0.5) return false;
+
+	Vec3d origin = verts[loop[0]];
+	if (!kmath::is_finite_vec3d(origin)) return false;
+	for (sz i = 0; i < loop.len; i++)
+	{
+		Vec3d p = verts[loop[i]];
+		if (!kmath::is_finite_vec3d(p)) return false;
+		Vec3d d = p - origin;
+		out_pts[i] = { d.dot(u), d.dot(v) };
+	}
+	return true;
+}
+
+fn double poly_signed_area2(Vec2d[] pts) @local
+{
+	double area2 = 0.0;
+	sz n = pts.len;
+	for (sz i = 0; i < n; i++)
+	{
+		Vec2d a = pts[i];
+		Vec2d b = pts[(i + 1) % n];
+		area2 += a.x * b.y - a.y * b.x;
+	}
+	return area2;
+}
+
+// Compute sin^2(min_angle) of a CCW triangle without sqrt/trig.
+// The minimum angle is always <= 60 deg (opposite the shortest edge), where sin^2 is strictly monotone.
+fn double poly_tri_min_sin2(Vec2d a, Vec2d b, Vec2d c, double area2) @local @inline
+{
+	if (area2 <= 0.0) return 0.0;
+	double d0 = cdt_dist_sq(a, b);
+	double d1 = cdt_dist_sq(b, c);
+	double d2 = cdt_dist_sq(c, a);
+	double denom;
+	if (d0 <= d1 && d0 <= d2)
+	{
+		denom = d1 * d2;
+	}
+	else if (d1 <= d0 && d1 <= d2)
+	{
+		denom = d0 * d2;
+	}
+	else
+	{
+		denom = d0 * d1;
+	}
+	if (denom <= 0.0) return 0.0;
+	return (area2 * area2) / denom;
+}
+
+<*
+ @param count : "Polygon vertex count"
+ @param [out] out_tris : "Output triangle buffer"
+*>
+fn void poly_emit_fan(sz count, sz[3][] out_tris) @local
+{
+	for (sz k = 1; k + 1 < count; k++)
+	{
+		out_tris[k - 1] = { 0, k, k + 1 };
+	}
+}
+
+<*
+ @param pts : "CCW 2D quad corners"
+ @param [out] out_tris : "Output triangle buffer (len >= 2)"
+*>
+fn void poly_triangulate_quad_2d(Vec2d[4] pts, sz[3][] out_tris) @local
+{
+	double[4] turn;
+	for (sz i = 0; i < 4; i++)
+	{
+		turn[i] = kmath::orient2d(pts[(i + 3) % 4], pts[i], pts[(i + 1) % 4]);
+	}
+
+	bool valid_02 = turn[1] > 0.0 && turn[3] > 0.0;
+	bool valid_13 = turn[2] > 0.0 && turn[0] > 0.0;
+
+	// Concave or 3-collinear quad: split from the reflex/flat vertex across its opposite diagonal.
+	if (valid_02 && !valid_13)
+	{
+		sz r = turn[0] <= 0.0 ? 0 : 2;
+		out_tris[0] = { r, (r + 1) % 4, (r + 2) % 4 };
+		out_tris[1] = { r, (r + 2) % 4, (r + 3) % 4 };
+		return;
+	}
+	if (valid_13 && !valid_02)
+	{
+		sz r = turn[1] <= 0.0 ? 1 : 3;
+		out_tris[0] = { r, (r + 1) % 4, (r + 2) % 4 };
+		out_tris[1] = { r, (r + 2) % 4, (r + 3) % 4 };
+		return;
+	}
+
+	// Convex quad: flip to (1, 3) only if strictly Delaunay with larger min angle;
+	// cocircular ties (squares, rectangles, isosceles trapezoids) stay on (0, 2).
+	if (valid_02 && valid_13 && kmath::incircle2d(pts[0], pts[1], pts[2], pts[3]) > 0.0)
+	{
+		double min_02 = math::min(
+			poly_tri_min_sin2(pts[0], pts[1], pts[2], turn[1]),
+			poly_tri_min_sin2(pts[0], pts[2], pts[3], turn[3]));
+		double min_13 = math::min(
+			poly_tri_min_sin2(pts[1], pts[2], pts[3], turn[2]),
+			poly_tri_min_sin2(pts[1], pts[3], pts[0], turn[0]));
+		if (min_13 > min_02 * (1.0 + 1e-9))
+		{
+			out_tris[0] = { 1, 2, 3 };
+			out_tris[1] = { 1, 3, 0 };
+			return;
+		}
+	}
+
+	out_tris[0] = { 0, 1, 2 };
+	out_tris[1] = { 0, 2, 3 };
+}
+
+fn bool poly_ear_blocked_closed(Vec2d[] pts, int[] rem, int prev, int curr, int next) @local
+{
+	Vec2d p_prev = pts[prev];
+	Vec2d p_curr = pts[curr];
+	Vec2d p_next = pts[next];
+	foreach (z : rem)
+	{
+		if (z == prev || z == curr || z == next) continue;
+		Vec2d pz = pts[z];
+		if (kmath::orient2d(p_prev, p_curr, pz) >= 0.0
+			&& kmath::orient2d(p_curr, p_next, pz) >= 0.0
+			&& kmath::orient2d(p_next, p_prev, pz) >= 0.0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+fn bool poly_ear_blocked_interior(Vec2d[] pts, int[] rem, int prev, int curr, int next) @local
+{
+	Vec2d p_prev = pts[prev];
+	Vec2d p_curr = pts[curr];
+	Vec2d p_next = pts[next];
+	foreach (z : rem)
+	{
+		if (z == prev || z == curr || z == next) continue;
+		Vec2d pz = pts[z];
+		if (kmath::orient2d(p_prev, p_curr, pz) > 0.0
+			&& kmath::orient2d(p_curr, p_next, pz) > 0.0
+			&& kmath::orient2d(p_next, p_prev, pz) >= 0.0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+fn sz poly_ear_interior_count(Vec2d[] pts, int[] rem, int prev, int curr, int next) @local
+{
+	Vec2d p_prev = pts[prev];
+	Vec2d p_curr = pts[curr];
+	Vec2d p_next = pts[next];
+	sz count = 0;
+	foreach (z : rem)
+	{
+		if (z == prev || z == curr || z == next) continue;
+		Vec2d pz = pts[z];
+		if (kmath::orient2d(p_prev, p_curr, pz) > 0.0
+			&& kmath::orient2d(p_curr, p_next, pz) > 0.0
+			&& kmath::orient2d(p_next, p_prev, pz) > 0.0)
+		{
+			count++;
+		}
+	}
+	return count;
+}
+
+fn sz poly_pick_ear(Vec2d[] pts, int[] rem, double area_eps) @local
+{
+	sz n = rem.len;
+	sz best_idx = -1;
+	double best_score = -1.0;
+
+	// Pass 1: strict ear with area above collinear noise and no other vertex in closed triangle.
+	for (sz i = 0; i < n; i++)
+	{
+		int prev = rem[(i + n - 1) % n];
+		int curr = rem[i];
+		int next = rem[(i + 1) % n];
+		double area2 = kmath::orient2d(pts[prev], pts[curr], pts[next]);
+		if (area2 <= area_eps) continue;
+		if (poly_ear_blocked_closed(pts, rem, prev, curr, next)) continue;
+
+		double score = poly_tri_min_sin2(pts[prev], pts[curr], pts[next], area2);
+		if (best_idx < 0 || score > best_score * (1.0 + 1e-9))
+		{
+			best_score = score;
+			best_idx = i;
+			if (n > 128 && score >= 0.06) return best_idx;
+		}
+	}
+	if (best_idx >= 0) return best_idx;
+
+	// Pass 2: accept any strictly positive ear allowing boundary-touching (pinched/duplicate) vertices.
+	for (sz i = 0; i < n; i++)
+	{
+		int prev = rem[(i + n - 1) % n];
+		int curr = rem[i];
+		int next = rem[(i + 1) % n];
+		double area2 = kmath::orient2d(pts[prev], pts[curr], pts[next]);
+		if (area2 <= 0.0) continue;
+		if (poly_ear_blocked_interior(pts, rem, prev, curr, next)) continue;
+
+		double score = poly_tri_min_sin2(pts[prev], pts[curr], pts[next], area2);
+		if (best_idx < 0 || score > best_score * (1.0 + 1e-9))
+		{
+			best_score = score;
+			best_idx = i;
+		}
+	}
+	if (best_idx >= 0) return best_idx;
+
+	// Pass 3: degenerate/collinear fallback — fewest strictly interior vertices, then largest area >= 0.
+	sz best_inside = sz::max;
+	double best_area = -1.0;
+	for (sz i = 0; i < n; i++)
+	{
+		int prev = rem[(i + n - 1) % n];
+		int curr = rem[i];
+		int next = rem[(i + 1) % n];
+		double area2 = kmath::orient2d(pts[prev], pts[curr], pts[next]);
+		if (area2 < 0.0) continue;
+		sz inside = poly_ear_interior_count(pts, rem, prev, curr, next);
+		if (best_idx < 0 || inside < best_inside
+			|| (inside == best_inside && area2 > best_area * (1.0 + 1e-9)))
+		{
+			best_inside = inside;
+			best_area = area2;
+			best_idx = i;
+		}
+	}
+	return best_idx;
+}
+
+fn bool poly_ear_clip_2d(Vec2d[] pts, double total_area2, int[3][] raw_tris) @local
+{
+	sz n_orig = pts.len;
+	List {int} rem;
+	rem.tinit(n_orig);
+	for (sz i = 0; i < n_orig; i++) rem.push((int)i);
+
+	double area_eps = total_area2 * 1e-13;
+	sz out_count = 0;
+
+	while (rem.len() > 3)
+	{
+		sz n = rem.len();
+		sz pick = poly_pick_ear(pts, rem.array_view(), area_eps);
+		if (pick < 0) return false;
+
+		int prev = rem[(pick + n - 1) % n];
+		int curr = rem[pick];
+		int next = rem[(pick + 1) % n];
+		raw_tris[out_count++] = { prev, curr, next };
+		rem.remove_at(pick);
+	}
+
+	if (kmath::orient2d(pts[rem[0]], pts[rem[1]], pts[rem[2]]) < 0.0) return false;
+	raw_tris[out_count++] = { rem[0], rem[1], rem[2] };
+	return out_count == n_orig - 2;
+}
+
+fn int poly_find_edge(PolyWorkTri* t, int a, int b) @local @inline
+{
+	for (int e = 0; e < 3; e++)
+	{
+		if (t.v[e] == a && t.v[(e + 1) % 3] == b) return e;
+	}
+	return -1;
+}
+
+fn void poly_patch_neighbor(PolyWorkTri[] wtris, int nbr, int a, int b, int new_tri) @local
+{
+	if (nbr < 0) return;
+	int ne = poly_find_edge(&wtris[nbr], a, b);
+	if (ne >= 0) wtris[nbr].adj[ne] = new_tri;
+}
+
+// Maximize minimum angles across all internal diagonals without ever flipping polygon boundary edges.
+fn void poly_lawson_flip_2d(Vec2d[] pts, PolyWorkTri[] wtris, sz poly_len) @local
+{
+	sz m = wtris.len;
+	if (m < 2) return;
+
+	List {CdtFlipItem} stack;
+	stack.tinit(m * 3);
+	for (sz ti = 0; ti < m; ti++)
+	{
+		for (int e = 0; e < 3; e++)
+		{
+			if (wtris[ti].adj[e] > (int)ti) stack.push({ (int)ti, e });
+		}
+	}
+
+	int n_int = (int)poly_len;
+	sz max_flips = 4 * poly_len * poly_len;
+	if (max_flips > CDT_MAX_CAVITY_FLIPS) max_flips = CDT_MAX_CAVITY_FLIPS;
+
+	sz flips = 0;
+	while (stack.len() > 0 && flips < max_flips)
+	{
+		CdtFlipItem item = stack.pop()!!;
+		int t = item.tri;
+		int e = item.edge;
+		int nbr = wtris[t].adj[e];
+		if (nbr < 0) continue;
+
+		int a = wtris[t].v[e];
+		int b = wtris[t].v[(e + 1) % 3];
+		int c = wtris[t].v[(e + 2) % 3];
+		// Never flip a polygon boundary edge.
+		if ((a + 1) % n_int == b || (b + 1) % n_int == a) continue;
+
+		int ne = poly_find_edge(&wtris[nbr], b, a);
+		if (ne < 0) continue;
+		int d = wtris[nbr].v[(ne + 2) % 3];
+		if (c == d) continue;
+
+		// Both flipped triangles must stay strictly CCW (strict quad convexity).
+		double o_cad = kmath::orient2d(pts[c], pts[a], pts[d]);
+		double o_dbc = kmath::orient2d(pts[d], pts[b], pts[c]);
+		if (o_cad <= 0.0 || o_dbc <= 0.0) continue;
+
+		double o_abc = kmath::orient2d(pts[a], pts[b], pts[c]);
+		double o_bad = kmath::orient2d(pts[b], pts[a], pts[d]);
+		bool should_flip = o_abc <= 0.0 || o_bad <= 0.0;
+		if (!should_flip && kmath::incircle2d(pts[a], pts[b], pts[c], pts[d]) > 0.0)
+		{
+			double min_cur = math::min(
+				poly_tri_min_sin2(pts[a], pts[b], pts[c], o_abc),
+				poly_tri_min_sin2(pts[b], pts[a], pts[d], o_bad));
+			double min_new = math::min(
+				poly_tri_min_sin2(pts[c], pts[a], pts[d], o_cad),
+				poly_tri_min_sin2(pts[d], pts[b], pts[c], o_dbc));
+			should_flip = min_new > min_cur * (1.0 + 1e-9);
+		}
+		if (!should_flip) continue;
+
+		int adj_bc = wtris[t].adj[(e + 1) % 3];
+		int adj_ca = wtris[t].adj[(e + 2) % 3];
+		int adj_ad = wtris[nbr].adj[(ne + 1) % 3];
+		int adj_db = wtris[nbr].adj[(ne + 2) % 3];
+
+		wtris[t] = { .v = { c, a, d }, .adj = { adj_ca, adj_ad, nbr } };
+		wtris[nbr] = { .v = { d, b, c }, .adj = { adj_db, adj_bc, t } };
+
+		poly_patch_neighbor(wtris, adj_ad, d, a, t);
+		poly_patch_neighbor(wtris, adj_bc, c, b, nbr);
+
+		if (adj_ca >= 0) stack.push({ t, 0 });
+		if (adj_ad >= 0) stack.push({ t, 1 });
+		if (adj_db >= 0) stack.push({ nbr, 0 });
+		if (adj_bc >= 0) stack.push({ nbr, 1 });
+		flips++;
+	}
+}
+
+<*
+ @param [in] pts : "CCW 2D polygon vertices (len > 4)"
+ @param total_area2 : "Twice the positive signed 2D area of `pts`"
+ @param [out] out_tris : "Output triangle buffer (len >= pts.len - 2)"
+*>
+fn bool poly_triangulate_ngon_2d(Vec2d[] pts, double total_area2, sz[3][] out_tris) @local
+{
+	sz n = pts.len;
+	sz m = n - 2;
+	int[3][] raw_tris = alloc::new_array(tmem, int[3], m);
+	if (!poly_ear_clip_2d(pts, total_area2, raw_tris)) return false;
+
+	PolyWorkTri[] wtris = alloc::new_array(tmem, PolyWorkTri, m);
+	HashMap {ulong, CdtEdgeSlot} edge_map;
+	edge_map.tinit(m * 4 + 8);
+
+	for (sz ti = 0; ti < m; ti++)
+	{
+		int[3] v = raw_tris[ti];
+		wtris[ti] = { .v = v, .adj = { -1, -1, -1 } };
+		for (int e = 0; e < 3; e++)
+		{
+			int ea = v[e];
+			int eb = v[(e + 1) % 3];
+			if (try twin = edge_map.get(cdt_dir_edge_key(eb, ea)))
+			{
+				wtris[ti].adj[e] = twin.tri;
+				wtris[twin.tri].adj[twin.edge] = (int)ti;
+			}
+			edge_map.set(cdt_dir_edge_key(ea, eb), { (int)ti, e });
+		}
+	}
+
+	poly_lawson_flip_2d(pts, wtris, n);
+
+	// Verify every output triangle is valid, CCW (non-inverted), and preserves total polygon area.
+	double sum_area2 = 0.0;
+	for (sz ti = 0; ti < m; ti++)
+	{
+		int v0 = wtris[ti].v[0];
+		int v1 = wtris[ti].v[1];
+		int v2 = wtris[ti].v[2];
+		if (v0 < 0 || v1 < 0 || v2 < 0 || (sz)v0 >= n || (sz)v1 >= n || (sz)v2 >= n) return false;
+		if (v0 == v1 || v1 == v2 || v2 == v0) return false;
+		double o = kmath::orient2d(pts[v0], pts[v1], pts[v2]);
+		if (o < 0.0 || !math::is_finite(o)) return false;
+		sum_area2 += o;
+	}
+	if (sum_area2 <= 0.0 || math::abs(sum_area2 - total_area2) > total_area2 * 1e-5) return false;
+
+	for (sz ti = 0; ti < m; ti++)
+	{
+		out_tris[ti] = { (sz)wtris[ti].v[0], (sz)wtris[ti].v[1], (sz)wtris[ti].v[2] };
+	}
+	return true;
+}
+
+<*
+ Triangulate a single polygon face into counter-clockwise local corner-index triples in `[0, loop.len)`.
+
+ Projects the loop onto an orthonormal 2D plane along `face_normal` (falling back to the loop's
+ Newell normal), splits concave quads across the reflex diagonal and convex quads across the
+ Delaunay max-min-angle diagonal (breaking cocircular ties in favor of `(0, 2)`), and runs
+ ear-clipping plus bounded Lawson constrained Delaunay edge flips over internal diagonals for
+ `loop.len > 4`. Falls back to a vertex-0 fan only when the projected polygon is degenerate.
+
+ @param [in] verts : "Mesh vertex positions"
+ @param [in] loop : "Face vertex index loop"
+ @param face_normal : "Preferred face normal (zero vector falls back to Newell normal)"
+ @param [out] out_tris : "Output buffer for local corner-index triples (`len >= loop.len - 2` when `loop.len >= 3`)"
+ @require loop.len < 3 || out_tris.len >= loop.len - 2 : "Output buffer too small"
+
+ @return "Number of triangles written (`0` when `loop.len < 3`, else `loop.len - 2`)"
+*>
+fn sz triangulate_face_corners(
+	Vec3d[] verts,
+	uint[] loop,
+	Vec3d face_normal,
+	sz[3][] out_tris)
+{
+	sz n = loop.len;
+	if (n < 3) return 0;
+	if (n == 3)
+	{
+		out_tris[0] = { 0, 1, 2 };
+		return 1;
+	}
+
+	Vec3d normal;
+	bool used_caller_normal = false;
+	if (kmath::is_finite_vec3d(face_normal))
+	{
+		double n_len_sq = face_normal.dot(face_normal);
+		if (math::abs(n_len_sq - 1.0) <= 1e-12)
+		{
+			normal = face_normal;
+			used_caller_normal = true;
+		}
+		else if (n_len_sq > 1e-24)
+		{
+			normal = kmath::vec3d_safe_norm(face_normal);
+			used_caller_normal = true;
+		}
+	}
+	if (!used_caller_normal)
+	{
+		normal = poly_loop_newell_normal(verts, loop);
+	}
+	if (normal.dot(normal) <= 0.5)
+	{
+		poly_emit_fan(n, out_tris);
+		return n - 2;
+	}
+
+	// Stack-only zero-allocation path for quads.
+	if (n == 4)
+	{
+		Vec2d[4] qpts;
+		if (!poly_project_loop_2d(verts, loop, normal, qpts[..]))
+		{
+			poly_emit_fan(4, out_tris);
+			return 2;
+		}
+		double area2 = poly_signed_area2(qpts[..]);
+		if (area2 == 0.0 && used_caller_normal)
+		{
+			Vec3d newell = poly_loop_newell_normal(verts, loop);
+			if (newell.dot(newell) > 0.5 && poly_project_loop_2d(verts, loop, newell, qpts[..]))
+			{
+				area2 = poly_signed_area2(qpts[..]);
+			}
+		}
+		if (area2 < 0.0)
+		{
+			foreach (&p : qpts) p.y = -p.y;
+			area2 = -area2;
+		}
+		if (area2 <= 0.0 || !math::is_finite(area2))
+		{
+			poly_emit_fan(4, out_tris);
+			return 2;
+		}
+		poly_triangulate_quad_2d(qpts, out_tris);
+		return 2;
+	}
+
+	// General n-gon (`n > 4`): ear-clipping + constrained Delaunay Lawson edge flips in scratch memory.
+	@pool()
+	{
+		Vec2d[] pts = alloc::new_array(tmem, Vec2d, n);
+		if (!poly_project_loop_2d(verts, loop, normal, pts))
+		{
+			poly_emit_fan(n, out_tris);
+			return n - 2;
+		}
+		double area2 = poly_signed_area2(pts);
+		if (area2 == 0.0 && used_caller_normal)
+		{
+			Vec3d newell = poly_loop_newell_normal(verts, loop);
+			if (newell.dot(newell) > 0.5 && poly_project_loop_2d(verts, loop, newell, pts))
+			{
+				area2 = poly_signed_area2(pts);
+			}
+		}
+		if (area2 < 0.0)
+		{
+			foreach (&p : pts) p.y = -p.y;
+			area2 = -area2;
+		}
+		if (area2 <= 0.0 || !math::is_finite(area2) || !poly_triangulate_ngon_2d(pts, area2, out_tris))
+		{
+			poly_emit_fan(n, out_tris);
+		}
+	};
+	return n - 2;
+}

@@ -2238,6 +2238,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "simplify_coplanar":
 		case "merge_coplanar":
 		case "decimate":
+		case "cull_contacts":
 			return self.eval_mesh_op_builtin(prog, e, args, piped);
 
 		default:
@@ -5285,6 +5286,9 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "decimate":
 			return self.eval_op_decimate(prog, e, &target, rest);
+
+		case "cull_contacts":
+			return self.eval_op_cull_contacts(prog, e, &target, rest);
 
 		default:
 			return EVAL_ERROR~;
@@ -9566,6 +9570,151 @@ fn Value? EvalCtx.eval_op_decimate(&self, Program* prog, Expr e, Value* target, 
 		return EVAL_ERROR~;
 	}
 	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn void? EvalCtx.collect_cull_occluders(
+	&self,
+	Value* val,
+	sz line,
+	sz col,
+	List {PolyMesh*}* out)
+{
+	switch (val.kind)
+	{
+		case MESH:
+			out.push(&val.mesh);
+		case STRING:
+			ScenePart*? part = self.ev.scene.find_part(val.str);
+			if (catch part)
+			{
+				self.set_errorf(line, col, "cull_contacts(): part '%s' not found in scene", val.str);
+				return EVAL_ERROR~;
+			}
+			out.push(&part.mesh);
+		case LIST:
+			if (val.elems == null) return;
+			foreach (&item : *val.elems)
+			{
+				if (item.kind == MESH)
+				{
+					out.push(&item.mesh);
+				}
+				else if (item.kind == STRING)
+				{
+					ScenePart*? part = self.ev.scene.find_part(item.str);
+					if (catch part)
+					{
+						self.set_errorf(line, col, "cull_contacts(): part '%s' not found in scene", item.str);
+						return EVAL_ERROR~;
+					}
+					out.push(&part.mesh);
+				}
+				else
+				{
+					self.set_error(line, col, "cull_contacts() occluder list elements must be meshes or part name strings");
+					return EVAL_ERROR~;
+				}
+			}
+		default:
+			self.set_error(line, col, "cull_contacts() occluder must be a mesh, part name string, or list of meshes/names");
+			return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_op_cull_contacts(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Value other_val;
+	defer other_val.free();
+	bool has_other = false;
+	sz other_line = e.line;
+	sz other_col = e.col;
+	double eps = mesh::DEFAULT_CONTACT_EPS;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+
+		if (arg.name.len == 0)
+		{
+			if (pos == 0)
+			{
+				if (has_other)
+				{
+					self.set_error(arg.line, arg.col, "cull_contacts() received duplicate occluder argument");
+					return EVAL_ERROR~;
+				}
+				other_val = v;
+				v = {};
+				has_other = true;
+				other_line = arg.line;
+				other_col = arg.col;
+			}
+			else if (pos == 1)
+			{
+				eps = self.expect_num(&v, arg.line, arg.col, "cull_contacts eps")!;
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "cull_contacts() accepts at most 2 positional arguments ([other], [eps=0.002])");
+				return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "other":
+				case "occluder":
+					if (has_other)
+					{
+						self.set_error(arg.line, arg.col, "cull_contacts() received duplicate occluder argument");
+						return EVAL_ERROR~;
+					}
+					other_val = v;
+					v = {};
+					has_other = true;
+					other_line = arg.line;
+					other_col = arg.col;
+				case "eps":
+				case "tol":
+					eps = self.expect_num(&v, arg.line, arg.col, "cull_contacts eps")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'cull_contacts'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!math::is_finite(eps) || eps <= 0.0)
+	{
+		self.set_error(e.line, e.col, "cull_contacts() eps must be a positive finite number");
+		return EVAL_ERROR~;
+	}
+
+	@pool()
+	{
+		List {PolyMesh*} extras;
+		extras.tinit(4);
+		if (has_other)
+		{
+			self.collect_cull_occluders(&other_val, other_line, other_col, &extras)!;
+		}
+		bool[] mat_opaque = mesh::scene_material_opaque_mask(&self.ev.scene, tmem);
+		(void)mesh::cull_contact_faces(
+			&target.mesh,
+			extra_occluders: extras.array_view(),
+			contact_eps: eps,
+			cull_internal_shells: true,
+			mat_opaque: mat_opaque
+		);
+	};
+
+	Value out = *target;
+	*target = {};
+	return out;
 }
 
 // --- SDF Primitives, Combinators, Modifiers, and Mesh Extraction ---

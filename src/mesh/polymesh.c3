@@ -304,7 +304,7 @@ fn Aabb3d PolyMesh.aabb(&self)
 }
 
 <*
- Count triangles produced by fan-triangulating every polygon face.
+ Count triangles produced by triangulating every polygon face.
  @param [&in] self : "Mesh to inspect"
  @return "Total triangle count"
 *>
@@ -620,6 +620,14 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 	out_mat.tinit(self.face_verts.len());
 	uint[] corner_out = alloc::new_array(tmem, uint, self.face_verts.len());
 
+	sz max_face_tris = 0;
+	foreach (f : self.faces)
+	{
+		if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
+	}
+	sz[3][] face_tris = max_face_tris > 0 ? alloc::new_array(tmem, sz[3], max_face_tris) : {};
+	Vec3d[] vert_slice = self.verts.array_view();
+
 	for (sz fi = 0; fi < face_count; fi++)
 	{
 		Face f = self.faces[fi];
@@ -673,13 +681,14 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 			corner_out[slot] = found;
 		}
 
-		// Fan-triangulate convex / star-shaped n-gon faces.
-		uint base_out = corner_out[f.start];
-		for (sz k = 1; k + 1 < f.count; k++)
+		// Triangulate polygon face using the shared 2D ear-clip + constrained Delaunay helper.
+		sz n_tris = triangulate_face_corners(vert_slice, self.face_indices(fi), fn_d, face_tris);
+		for (sz ti = 0; ti < n_tris; ti++)
 		{
-			out.indices.push(base_out);
-			out.indices.push(corner_out[f.start + k]);
-			out.indices.push(corner_out[f.start + k + 1]);
+			sz[3] t = face_tris[ti];
+			out.indices.push(corner_out[f.start + t[0]]);
+			out.indices.push(corner_out[f.start + t[1]]);
+			out.indices.push(corner_out[f.start + t[2]]);
 			out.tri_materials.push(f.material);
 		}
 	}

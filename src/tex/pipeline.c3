@@ -59,6 +59,7 @@ struct BakedScene
 	List {BakedPart} parts;              // insertion-ordered baked parts
 	HashMap {String, sz} part_map;       // part name -> index in `parts`
 	bool merged;                         // true when all visible parts were merged into one baked mesh
+	bool culled;                         // true when hidden contact faces were culled before baking
 }
 
 <* Configuration for `bake_scene`. *>
@@ -72,6 +73,7 @@ struct SceneBakeOptions
 	bool merge_all;                      // when true and `part_name` empty, merge visible parts into `"merged"`
 	bool skip_flat_materials;            // when true, skip synthesizing maps for materials absent from `shaders`
 	TexProgram* override_shader;         // optional global shader overriding per-material lookup
+	bool cull_hidden;                    // when true, cull 100%-covered contact faces before UV unwrap and bake
 }
 
 <*
@@ -425,14 +427,42 @@ fn TexProgram* resolve_material_program(
 	return null;
 }
 
+fn bool[] build_bake_opaque_mask(
+	mesh::Scene* scene,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	Allocator allocator) @local
+{
+	bool[] mask = mesh::scene_material_opaque_mask(scene, allocator);
+	if (opts.override_shader != null && opts.override_shader.uses_transmission)
+	{
+		foreach (&b : mask) *b = false;
+		return mask;
+	}
+	if (shaders != null)
+	{
+		for (sz i = 0; i < mask.len; i++)
+		{
+			if (!mask[i]) continue;
+			if (try sh = shaders.get_ref((mesh::MatId)i))
+			{
+				if (sh.uses_transmission) mask[i] = false;
+			}
+		}
+	}
+	return mask;
+}
+
 fn BakedPart? bake_one_mesh(
 	mesh::Scene* scene,
+	sz target_part_idx,
 	String part_name,
 	mesh::PolyMesh* src_mesh,
 	SharedOccluder* occluder,
 	bool has_occluder_hash,
 	ulong occluder_hash,
 	HashMap {mesh::MatId, TexProgram}* shaders,
+	bool[] mat_opaque,
 	SceneBakeOptions opts,
 	double unwrap_angle,
 	double unwrap_margin,
@@ -445,13 +475,31 @@ fn BakedPart? bake_one_mesh(
 
 	bool per_material_atlas = false;
 	mesh::PolyMesh* work_mesh = src_mesh;
-	if (!mesh_has_valid_uvs(src_mesh))
+
+	if (opts.cull_hidden)
 	{
 		work_copy = src_mesh.clone(allocator);
 		cloned = true;
+		(void)mesh::cull_scene_part_contacts(
+			scene,
+			target_part_idx,
+			&work_copy,
+			mat_opaque_override: mat_opaque
+		);
+		if (work_copy.faces.len() == 0 || work_copy.verts.len() == 0) return BAKE_EMPTY_SCENE~;
+		work_mesh = &work_copy;
+	}
+
+	if (!mesh_has_valid_uvs(work_mesh))
+	{
+		if (!cloned)
+		{
+			work_copy = src_mesh.clone(allocator);
+			cloned = true;
+		}
 		sz n_tileable;
 		sz n_non_tileable;
-		count_mesh_material_modes(scene, src_mesh, shaders, opts, &n_tileable, &n_non_tileable);
+		count_mesh_material_modes(scene, &work_copy, shaders, opts, &n_tileable, &n_non_tileable);
 		if (n_non_tileable > 0)
 		{
 			if (n_tileable + n_non_tileable > 1)
@@ -661,7 +709,11 @@ fn BakedScene? bake_scene(
 
 	BakedScene baked;
 	baked.init(allocator);
+	baked.culled = opts.cull_hidden;
 	defer (catch err) baked.free();
+
+	bool[] mat_opaque = opts.cull_hidden ? build_bake_opaque_mask(scene, shaders, opts, allocator) : {};
+	defer if (mat_opaque.len > 0) alloc::free(allocator, mat_opaque);
 
 	sz visible_non_empty = 0;
 	foreach (&part : scene.parts)
@@ -682,7 +734,7 @@ fn BakedScene? bake_scene(
 		};
 	}
 
-	bool has_occluder_hash = visible_non_empty > 1 && (!opts.bake.disable_ao || any_uses_thickness);
+	bool has_occluder_hash = (visible_non_empty > 1 || opts.cull_hidden) && (!opts.bake.disable_ao || any_uses_thickness);
 	ulong occluder_hash = has_occluder_hash ? compute_occluder_scene_hash(scene) : 0;
 
 	if (opts.part_name.len > 0)
@@ -700,12 +752,14 @@ fn BakedScene? bake_scene(
 
 		BakedPart bp = bake_one_mesh(
 			scene,
+			idx,
 			part.name,
 			&part.mesh,
 			&occ,
 			has_occluder_hash,
 			occluder_hash,
 			shaders,
+			mat_opaque,
 			opts,
 			unwrap_angle,
 			unwrap_margin,
@@ -735,22 +789,25 @@ fn BakedScene? bake_scene(
 		}
 		if (merged_count == 0 || merged.faces.len() == 0) return BAKE_EMPTY_SCENE~;
 
-		// Merged geometry already includes every visible occluder, so one BVH over `merged` serves all materials.
+		// Keep the original unculled scene as AO/thickness occluder when `cull_hidden` removes contact faces.
 		SharedOccluder occ = {
-			.scene = null,
+			.scene = opts.cull_hidden ? scene : null,
 			.ao_enabled = !opts.bake.disable_ao,
 			.allocator = allocator,
 		};
 		defer occ.free();
 
+		bool merge_occ_hash = opts.cull_hidden && (!opts.bake.disable_ao || any_uses_thickness);
 		BakedPart bp = bake_one_mesh(
 			scene,
+			-1,
 			"merged",
 			&merged,
 			&occ,
-			false,
-			0,
+			merge_occ_hash,
+			merge_occ_hash ? occluder_hash : 0,
 			shaders,
+			mat_opaque,
 			opts,
 			unwrap_angle,
 			unwrap_margin,
@@ -769,24 +826,31 @@ fn BakedScene? bake_scene(
 	};
 	defer occ.free();
 
-	foreach (&part : scene.parts)
+	foreach (part_idx, &part : scene.parts)
 	{
 		if (part.hidden) continue;
 		if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
 
-		BakedPart bp = bake_one_mesh(
+		BakedPart? bp = bake_one_mesh(
 			scene,
+			part_idx,
 			part.name,
 			&part.mesh,
 			&occ,
 			has_occluder_hash,
 			occluder_hash,
 			shaders,
+			mat_opaque,
 			opts,
 			unwrap_angle,
 			unwrap_margin,
 			cache,
-			allocator)!;
+			allocator);
+		if (catch err = bp)
+		{
+			if (err == BAKE_EMPTY_SCENE && opts.cull_hidden) continue;
+			return err~;
+		}
 		sz slot = baked.parts.len();
 		baked.part_map[bp.part_name] = slot;
 		baked.parts.push(bp);

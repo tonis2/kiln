@@ -40,38 +40,39 @@ const String SPEC_MODELING =
 All geometry runs in double precision and preserves watertight outward CCW winding.
 
 ## Primitives & Import
-  box(s) / box(w, h, d)                       # centered cube or box (X, Y, Z)
-  cyl(r, h, segs=24, axis=y)                  # cylinder along axis
+  box(s) / box(w, h, d)              # centered cube or box (X, Y, Z)
+  cyl(r, h, segs=24, axis=y)         # cylinder along axis
   cone(r, h) / cone(r_bot, r_top, h, segs=24, axis=y)
-  sphere(r, segs=24, rings=16)                # UV sphere
-  icosphere(r, subdiv=2)                      # geodesic sphere
+  sphere(r, segs=24, rings=16)       # UV sphere
+  icosphere(r, subdiv=2)             # geodesic sphere
   torus(major, minor, major_segs=32, minor_segs=16, axis=y)
-  capsule(r, h, segs=24, rings=8, axis=y)     # cylinder with hemisphere caps
-  plane(w, d, segs_x=1, segs_z=1)             # open quad grid in XZ plane
-  load(path, weld=true, node="")              # import .glb/.gltf mesh + PBR materials
+  capsule(r, h, segs=24, rings=8, axis=y) # cylinder with hemisphere caps
+  plane(w, d, segs_x=1, segs_z=1)    # open quad grid in XZ plane
+  load(path, weld=true, node="")     # import .glb/.gltf mesh + PBR materials
 
 ## Transforms & Assembly (pipeable or direct)
-  move(x, y, z) / rot(rx, ry, rz)             # translate (m) / intrinsic XYZ Euler (deg)
-  scale(s) / scale(sx, sy, sz)                # uniform or per-axis scale (mirrors keep CCW)
-  align(axis, min|center|max, val=0)          # snap AABB bound along x/y/z
-  on(base, gap=0)                             # stack min.y onto base.max.y + gap
+  move(x, y, z) / rot(rx, ry, rz)    # translate (m) / intrinsic XYZ Euler (deg)
+  scale(s) / scale(sx, sy, sz)       # uniform or per-axis scale (mirrors keep CCW)
+  align(axis, min|center|max, val=0) # snap AABB bound along x/y/z
+  on(base, gap=0)                    # stack min.y onto base.max.y + gap
   ground(y=0) / center(x=true, y=false, z=true) / pivot(origin|center|base|(x,y,z))
-  mirror(axis=x, keep=true, weld=true)        # mirror across axis plane
+  mirror(axis=x, keep=true, weld=true) # mirror across axis plane
   array(n, dx, dy, dz) / radial(n, r=0, axis=y)
-  merge(a, b, ...)                            # combine meshes or lists of meshes
+  merge(a, b, ...)                   # combine meshes or lists of meshes
 
 ## Topology & Surface Modifiers (pipeable or direct)
-  extrude(faces, dist)                        # extrude selected faces along normals (d= alias)
-  inset(faces, amount, depth=0.0)             # inset selected faces (amt= alias; depth<0 recesses)
-  bevel(edges, width, segs=1)                 # chamfer (segs=1) or fillet (segs>=2; w= alias)
-  shell(thickness, open=top, open_top=true)   # hollow solid; open=face_sel or open_top=false
-  solidify(thickness)                         # thicken open surface without removing faces
-  bisect(normal=(0,1,0), offset=0, clear_inner=false, cap=true)  # planar cut + cap
-  subsurf(levels=1, crease=false, angle=45)   # Catmull-Clark subdivision
-  subdivide(levels=1)                         # linear quad subdivision
-  decimate(ratio=0.5, target_tris=0, ...)     # Garland-Heckbert QEM edge-collapse (see "sculpt")
-  smooth(angle=35) / flat()                   # crease-angle smooth or flat shading
-  mat(name, faces=...) / color(hex, faces=...)# whole-mesh or per-face material assignment
+  extrude(faces, dist)               # extrude selected faces along normals (d= alias)
+  inset(faces, amount, depth=0.0)    # inset selected faces (amt= alias; depth<0 recesses)
+  bevel(edges, width, segs=1)        # chamfer (segs=1) or fillet (segs>=2; w= alias)
+  shell(thickness, open=top, open_top=true) # hollow solid; open=face_sel or open_top=false
+  solidify(thickness)                # thicken open surface without removing faces
+  bisect(normal=(0,1,0), offset=0, clear_inner=false, cap=true) # planar cut + cap
+  subsurf(levels=1, crease=false, angle=45) # Catmull-Clark subdivision
+  subdivide(levels=1)                # linear quad subdivision
+  decimate(ratio=0.5, target_tris=0, ...) # QEM edge-collapse (see "sculpt")
+  cull_contacts([other], eps=0.002)  # drop 100%-covered flush contact faces
+  smooth(angle=35) / flat()          # crease-angle smooth or flat shading
+  mat(name, faces=...) / color(hex, faces=...) # whole-mesh or per-face material assignment
   collider("none|box|sphere|capsule|convex|quickhull|mesh") # per-part .glb physics collider
 
 ## Booleans (CSG; see topic "booleans")
@@ -354,7 +355,8 @@ Parts are automatically unwrapped when baked if they lack UVs; use UV ops for ex
   maps_dir    Optional directory to write albedo.png, orm.png (R=AO G=Rough B=Metal), normal.png, emissive.png
   preset      Optional global smart preset override applied to every baked material
   textures    GLB textures: png (default), ktx2 (ETC1S color+emissive, UASTC normal+ORM), uastc, etc1s
-  ktx_quality KTX2 quality (1..100, default 90)`;
+  ktx_quality KTX2 quality (1..100, default 90)
+  cull_hidden Drop 100%-covered flush contact faces before unwrap/export (CLI --cull-hidden)`;
 
 const String SPEC_EXPRESSIONS =
 `# .kiln Expressions & Grammar
@@ -394,7 +396,7 @@ const String SPEC_MCP =
    bake_res (e.g. 256..1024), ao_samples, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv),
    and optional maps_dir to bake and inspect procedural PBR textures.
 5. Checkpoint & export: snapshot before risky edits and export final assets to .glb with
-   bake_res, textures (png|ktx2|uastc|etc1s), optional maps_dir, and collider override (none|box|sphere|capsule|convex|quickhull|mesh);
+   bake_res, cull_hidden, textures (png|ktx2|uastc|etc1s), optional maps_dir, and collider override (none|box|sphere|capsule|convex|quickhull|mesh);
    per-part collider(...) shapes emit automatically as KHR_physics_rigid_bodies / KHR_implicit_shapes.`;
 
 const String SPEC_UNKNOWN =

@@ -62,6 +62,7 @@ Curve evaluators return lists of 3-tuples `(x, y, z)` directly consumable by `sw
 | `bisect(normal=(0, 1, 0), offset=0, clear_inner=false, cap=true)` | Planar slice with optional watertight cap |
 | `subsurf(levels=1, crease=false, angle=45.0)` | Catmull-Clark subdivision (`crease=true` keeps edges `>= angle` sharp) |
 | `subdivide(levels=1)` | Linear midpoint/centroid quad subdivision (`0..4` levels) |
+| `cull_contacts([other], [eps=0.002])` | Drop faces 100% covered by flush opposite-facing opaque faces of `other` (mesh, part name, or list) or disconnected internal shells |
 | `smooth(angle=35)` / `flat()` | Set crease-angle smooth shading or flat shading |
 | `mat(name, faces=...)` / `color(hex, faces=...)` | Whole-mesh or per-face material assignment |
 

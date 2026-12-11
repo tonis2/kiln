@@ -738,6 +738,15 @@ fn PairResult classify_pair(
 	return {};
 }
 
+fn bool lint_loop_in_bounds(uint[] loop, sz vcount) @local @inline
+{
+	foreach (vi : loop)
+	{
+		if ((sz)vi >= vcount) return false;
+	}
+	return true;
+}
+
 // Build a world-space `collision::Mesh` directly from `PolyMesh` vertices (which are already in world space).
 fn collision::Mesh build_world_collision_mesh(PolyMesh* mesh, Allocator allocator) @private
 {
@@ -747,38 +756,78 @@ fn collision::Mesh build_world_collision_mesh(PolyMesh* mesh, Allocator allocato
 	foreach (v : mesh.verts) col.vertices.push(kmath::vec3d_to_f(v));
 
 	sz vcount = mesh.verts.len();
-	foreach (f : mesh.faces)
+	@pool()
 	{
-		if (f.count < 3) continue;
-		uint v0 = mesh.face_verts[f.start];
-		if ((sz)v0 >= vcount) continue;
-		for (sz k = 1; k + 1 < f.count; k++)
+		sz max_face_tris = 0;
+		foreach (f : mesh.faces)
 		{
-			uint v1 = mesh.face_verts[f.start + k];
-			uint v2 = mesh.face_verts[f.start + k + 1];
-			if ((sz)v1 >= vcount || (sz)v2 >= vcount) continue;
-			if (v0 == v1 || v1 == v2 || v2 == v0) continue;
-			col.triangles.push({ v0, v1, v2 });
+			if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
 		}
-	}
+		sz[3][] face_tris = max_face_tris > 0 ? alloc::new_array(tmem, sz[3], max_face_tris) : {};
+		Vec3d[] vert_slice = mesh.verts.array_view();
+
+		for (sz fi = 0; fi < mesh.faces.len(); fi++)
+		{
+			Face f = mesh.faces[fi];
+			if (f.count < 3) continue;
+			uint[] loop = mesh.face_indices(fi);
+			if (!lint_loop_in_bounds(loop, vcount))
+			{
+				uint v0 = loop[0];
+				if ((sz)v0 >= vcount) continue;
+				for (sz k = 1; k + 1 < f.count; k++)
+				{
+					uint v1 = loop[k];
+					uint v2 = loop[k + 1];
+					if ((sz)v1 >= vcount || (sz)v2 >= vcount) continue;
+					if (v0 == v1 || v1 == v2 || v2 == v0) continue;
+					col.triangles.push({ v0, v1, v2 });
+				}
+				continue;
+			}
+			sz n_tris = triangulate_face_corners(vert_slice, loop, { 0, 0, 0 }, face_tris);
+			for (sz ti = 0; ti < n_tris; ti++)
+			{
+				uint v0 = loop[face_tris[ti][0]];
+				uint v1 = loop[face_tris[ti][1]];
+				uint v2 = loop[face_tris[ti][2]];
+				if (v0 == v1 || v1 == v2 || v2 == v0) continue;
+				col.triangles.push({ v0, v1, v2 });
+			}
+		}
+	};
 
 	if (col.vertices.len() > 0) col.aabb = col.get_aabb();
 	if (col.triangles.len() > 0) col.build_bvh();
 	return col;
 }
 
-fn double compute_uv_coverage(PolyMesh* mesh) @private
+fn double compute_uv_coverage(PolyMesh* mesh) @private => @pool()
 {
 	if (mesh.uvs.len() == 0 || mesh.uvs.len() != mesh.face_verts.len()) return 0.0;
-	double total = 0.0;
+	sz max_face_tris = 0;
 	foreach (f : mesh.faces)
 	{
+		if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
+	}
+	sz[3][] face_tris = max_face_tris > 0 ? alloc::new_array(tmem, sz[3], max_face_tris) : {};
+	Vec3d[] vert_slice = mesh.verts.array_view();
+	sz vcount = vert_slice.len;
+	double total = 0.0;
+
+	for (sz fi = 0; fi < mesh.faces.len(); fi++)
+	{
+		Face f = mesh.faces[fi];
 		if (f.count < 3) continue;
-		Vec2f u0 = mesh.uvs[f.start];
-		for (sz k = 1; k + 1 < f.count; k++)
+		uint[] loop = mesh.face_indices(fi);
+		if (!lint_loop_in_bounds(loop, vcount)) continue;
+		sz n_tris = triangulate_face_corners(vert_slice, loop, { 0, 0, 0 }, face_tris);
+		for (sz ti = 0; ti < n_tris; ti++)
 		{
-			Vec2f u1 = mesh.uvs[f.start + k];
-			Vec2f u2 = mesh.uvs[f.start + k + 1];
+			sz[3] t = face_tris[ti];
+			Vec2f u0 = mesh.uvs[f.start + t[0]];
+			Vec2f u1 = mesh.uvs[f.start + t[1]];
+			Vec2f u2 = mesh.uvs[f.start + t[2]];
 			double e1x = (double)(u1.x - u0.x);
 			double e1y = (double)(u1.y - u0.y);
 			double e2x = (double)(u2.x - u0.x);

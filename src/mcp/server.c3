@@ -69,6 +69,7 @@ const String SCHEMA_EVAL @private =
 	`"export_path":{"type":"string","description":"Optional .glb path to export immediately when eval succeeds."},`
 	`"merge":{"type":"boolean","description":"Merge all visible parts into one glTF mesh/node when exporting (default false)."},`
 	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
+	`"cull_hidden":{"type":"boolean","description":"Cull faces 100% covered by flush opposite-facing opaque solids before baking/export (default false)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 disables baking, default 0)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
@@ -92,6 +93,7 @@ const String SCHEMA_EXPORT @private =
 	`"part":{"type":"string","description":"Optional part name to export; omit for all visible parts."},`
 	`"merge":{"type":"boolean","description":"Merge visible parts into one glTF mesh/node (default false)."},`
 	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
+	`"cull_hidden":{"type":"boolean","description":"Cull faces 100% covered by flush opposite-facing opaque solids before baking/export (default false)."},`
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
 	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 exports flat materials, default 0)."},`
@@ -783,6 +785,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	String export_path_raw = opt_string(args, "export_path", "", detail)!;
 	bool merge = opt_bool(args, "merge", false, detail)!;
 	String collider_str = opt_string(args, "collider", "none", detail)!;
+	bool cull_hidden = opt_bool(args, "cull_hidden", false, detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
 	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
 	double ao_in_albedo = opt_float(args, "ao_in_albedo", 0.30, detail)!;
@@ -898,6 +901,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 			},
 			.merge_all = (resolved_export_path.len > 0 && merge),
 			.override_shader = has_override ? &override_prog : null,
+			.cull_hidden = cull_hidden,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(
 			&host.evaluator.scene,
@@ -928,6 +932,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 				.collider_mode = parsed_collider,
 				.texture_format = parsed_textures,
 				.ktx_quality = ktx_quality,
+				.cull_hidden = cull_hidden,
 			}
 		);
 		if (catch err = stats)
@@ -1028,8 +1033,25 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	String b64_png = "";
 	if (want_preview && scene_has_visible_geometry(&host.evaluator.scene))
 	{
+		mesh::Scene preview_culled;
+		mesh::Scene* preview_scene = &host.evaluator.scene;
+		bool has_preview_culled = false;
+		defer if (has_preview_culled) preview_culled.free();
+
+		if (cull_hidden && !has_baked)
+		{
+			preview_culled = host.evaluator.scene.clone(mem);
+			has_preview_culled = true;
+			foreach (i, &p : preview_culled.parts)
+			{
+				if (p.hidden || p.mesh.faces.len() == 0) continue;
+				(void)mesh::cull_scene_part_contacts(&host.evaluator.scene, i, &p.mesh);
+			}
+			preview_scene = &preview_culled;
+		}
+
 		char[]? png_bytes = preview::render_scene_png(
-			&host.evaluator.scene,
+			preview_scene,
 			{
 				.view = parsed_view,
 				.width = (uint)width,
@@ -1112,6 +1134,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	String part_name = opt_string(args, "part", "", detail)!;
 	bool merge = opt_bool(args, "merge", false, detail)!;
 	String collider_str = opt_string(args, "collider", "none", detail)!;
+	bool cull_hidden = opt_bool(args, "cull_hidden", false, detail)!;
 	String preview_path_raw = opt_string(args, "preview_path", "", detail)!;
 	String view_str = opt_string(args, "view", "quad", detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
@@ -1220,6 +1243,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 			.part_name = part_name,
 			.merge_all = merge,
 			.override_shader = has_override ? &override_prog : null,
+			.cull_hidden = cull_hidden,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(
 			&host.evaluator.scene,
@@ -1247,6 +1271,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 			.collider_mode = parsed_collider,
 			.texture_format = parsed_textures,
 			.ktx_quality = ktx_quality,
+			.cull_hidden = cull_hidden,
 		}
 	);
 	if (catch err = stats)
@@ -1257,8 +1282,25 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 
 	if (resolved_preview.len > 0)
 	{
+		mesh::Scene preview_culled;
+		mesh::Scene* preview_scene = &host.evaluator.scene;
+		bool has_preview_culled = false;
+		defer if (has_preview_culled) preview_culled.free();
+
+		if (cull_hidden && !has_baked)
+		{
+			preview_culled = host.evaluator.scene.clone(mem);
+			has_preview_culled = true;
+			foreach (i, &p : preview_culled.parts)
+			{
+				if (p.hidden || p.mesh.faces.len() == 0) continue;
+				(void)mesh::cull_scene_part_contacts(&host.evaluator.scene, i, &p.mesh);
+			}
+			preview_scene = &preview_culled;
+		}
+
 		if (catch err = preview::render_scene_to_file(
-			&host.evaluator.scene,
+			preview_scene,
 			resolved_preview,
 			{
 				.view = parsed_view,

@@ -1126,27 +1126,47 @@ fn void collect_occluder_mesh(
 {
 	if (occluder_scene != null)
 	{
-		foreach (&part : occluder_scene.parts)
+		@pool()
 		{
-			if (part.hidden) continue;
-			mesh::PolyMesh* pm = &part.mesh;
-			if (pm.verts.len() == 0 || pm.faces.len() == 0) continue;
-
-			uint base_v = (uint)verts.len();
-			foreach (v : pm.verts) verts.push(kmath::vec3d_to_f(v));
-
-			foreach (f : pm.faces)
+			sz max_face_tris = 0;
+			foreach (&part : occluder_scene.parts)
 			{
-				if (f.count < 3) continue;
-				uint v0 = base_v + pm.face_verts[f.start];
-				for (sz k = 1; k + 1 < f.count; k++)
+				if (part.hidden) continue;
+				foreach (f : part.mesh.faces)
 				{
-					uint v1 = base_v + pm.face_verts[f.start + k];
-					uint v2 = base_v + pm.face_verts[f.start + k + 1];
-					tris.push({ v0, v1, v2 });
+					if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
 				}
 			}
-		}
+			sz[3][] face_tris = max_face_tris > 0 ? alloc::new_array(tmem, sz[3], max_face_tris) : {};
+
+			foreach (&part : occluder_scene.parts)
+			{
+				if (part.hidden) continue;
+				mesh::PolyMesh* pm = &part.mesh;
+				if (pm.verts.len() == 0 || pm.faces.len() == 0) continue;
+
+				uint base_v = (uint)verts.len();
+				foreach (v : pm.verts) verts.push(kmath::vec3d_to_f(v));
+
+				Vec3d[] vert_slice = pm.verts.array_view();
+				for (sz fi = 0; fi < pm.faces.len(); fi++)
+				{
+					mesh::Face f = pm.faces[fi];
+					if (f.count < 3) continue;
+					uint[] loop = pm.face_indices(fi);
+					sz n_tris = mesh::triangulate_face_corners(vert_slice, loop, { 0, 0, 0 }, face_tris);
+					for (sz ti = 0; ti < n_tris; ti++)
+					{
+						sz[3] t = face_tris[ti];
+						tris.push({
+							base_v + loop[t[0]],
+							base_v + loop[t[1]],
+							base_v + loop[t[2]],
+						});
+					}
+				}
+			}
+		};
 		return;
 	}
 

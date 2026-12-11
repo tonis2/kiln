@@ -36,6 +36,7 @@ Execute a `.kiln` script or incremental statements transactionally against the p
 | `export_path` | `string` | `""` | Optional `.glb` destination to export immediately on success |
 | `merge` | `boolean` | `false` | Merge visible parts into one glTF mesh/node on export |
 | `collider` | `string` | `"none"` | Optional export override: `none`, `box`, `sphere`, `capsule`, `convex` (`quickhull`), `mesh` (defaults to per-part `.kiln` `collider(...)`) |
+| `cull_hidden` | `boolean` | `false` | Cull faces 100% covered by flush opposite-facing opaque solids before UV unwrap, baking, and `.glb` export (colliders and AO stay watertight; CLI `--cull-hidden`) |
 | `bake_res` | `integer` | `0` | PBR bake resolution (`32..4096`; `0` = fast unbaked flat preview) |
 | `ao_samples` | `integer` | `32` | Hemisphere contact AO rays per texel (`0` disables AO) |
 | `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`; `0` disables) |
@@ -65,6 +66,7 @@ Export all visible parts (or a single named `part`) to a binary `.glb` file, opt
 | `part` | `string` | `""` | Optional single part name |
 | `merge` | `boolean` | `false` | Merge visible parts into one glTF mesh/node |
 | `collider` | `string` | `"none"` | Optional export override: `none`, `box`, `sphere`, `capsule`, `convex` (`quickhull`), `mesh` (defaults to per-part `.kiln` `collider(...)`) |
+| `cull_hidden` | `boolean` | `false` | Cull faces 100% covered by flush opposite-facing opaque solids before UV unwrap, baking, and `.glb` export (colliders and AO stay watertight; CLI `--cull-hidden`) |
 | `preview_path` | `string` | `""` | Optional studio preview `.png` path |
 | `view` | `string` | `"quad"` | Preview camera preset |
 | `bake_res` | `integer` | `0` | Bake resolution (`32..4096`; `0` exports flat materials) |

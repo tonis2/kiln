@@ -1167,31 +1167,42 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 			ctx.vert_tri_head[i] = -1;
 		}
 
-		// Fan-triangulate input polygon faces into working triangles.
-		sz tri_len = 0;
+		// Triangulate input polygon faces identically to `PolyMesh.triangulate`.
+		sz max_face_tris = 0;
 		foreach (f : mesh.faces)
 		{
+			if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
+		}
+		sz[3][] face_tris = max_face_tris > 0 ? alloc::new_array(tmem, sz[3], max_face_tris) : {};
+		Vec3d[] vert_slice = mesh.verts.array_view();
+
+		sz tri_len = 0;
+		for (sz fi = 0; fi < mesh.faces.len(); fi++)
+		{
+			Face f = mesh.faces[fi];
 			if (f.count < 3) continue;
-			uint v0 = mesh.face_verts[f.start];
-			Vec2f uv0 = has_uvs ? mesh.uvs[f.start] : (Vec2f){ 0, 0 };
-			for (sz k = 1; k + 1 < f.count; k++)
+			uint[] loop = mesh.face_indices(fi);
+			sz n_tris = triangulate_face_corners(vert_slice, loop, { 0, 0, 0 }, face_tris);
+			for (sz ti = 0; ti < n_tris; ti++)
 			{
-				uint v1 = mesh.face_verts[f.start + k];
-				uint v2 = mesh.face_verts[f.start + k + 1];
+				sz[3] t = face_tris[ti];
+				uint v0 = loop[t[0]];
+				uint v1 = loop[t[1]];
+				uint v2 = loop[t[2]];
 				if (v0 == v1 || v1 == v2 || v2 == v0) continue;
 
 				WorkTri wt = {
 					.v = { v0, v1, v2 },
 					.uv = {
-						uv0,
-						has_uvs ? mesh.uvs[f.start + k] : (Vec2f){ 0, 0 },
-						has_uvs ? mesh.uvs[f.start + k + 1] : (Vec2f){ 0, 0 },
+						has_uvs ? mesh.uvs[f.start + t[0]] : (Vec2f){ 0, 0 },
+						has_uvs ? mesh.uvs[f.start + t[1]] : (Vec2f){ 0, 0 },
+						has_uvs ? mesh.uvs[f.start + t[2]] : (Vec2f){ 0, 0 },
 					},
 					.mat = f.material,
 					.alive = true,
 				};
-				sz ti = tri_len++;
-				ctx.tris[ti] = wt;
+				sz idx = tri_len++;
+				ctx.tris[idx] = wt;
 				if (opts.preserve_materials)
 				{
 					uint mat = (uint)f.material;

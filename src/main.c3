@@ -24,18 +24,19 @@ Usage:
   kiln --mcp-http <port> [--root DIR]
   kiln eval <file.kiln> [--out out.glb] [--preview out.png] [--view VIEW]
             [--width N] [--height N] [--wireframe] [--merge] [--part NAME]
-            [--collider MODE] [--bake RES] [--ao-samples N] [--ao-in-albedo N]
-            [--channel CH] [--maps-dir DIR] [--preset NAME]
+            [--collider MODE] [--cull-hidden] [--bake RES] [--ao-samples N]
+            [--ao-in-albedo N] [--channel CH] [--maps-dir DIR] [--preset NAME]
             [--textures FMT] [--ktx-quality N]
   kiln build <file.kiln> [same options as eval]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
-              [--preview out.png] [--view VIEW] [--width N] [--height N] [--wireframe]
-              [--bake RES] [--ao-samples N] [--ao-in-albedo N] [--channel CH]
-              [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
+              [--cull-hidden] [--preview out.png] [--view VIEW] [--width N] [--height N]
+              [--wireframe] [--bake RES] [--ao-samples N] [--ao-in-albedo N]
+              [--channel CH] [--maps-dir DIR] [--preset NAME] [--textures FMT]
+              [--ktx-quality N]
   kiln bake <file.kiln> [--out out.glb] [--res 512] [--ao-samples 32] [--ao-in-albedo 0.30]
-            [--collider MODE] [--preview out.png] [--view VIEW] [--width N] [--height N]
-            [--wireframe] [--channel CH] [--maps-dir DIR] [--merge] [--part NAME]
-            [--preset NAME] [--textures FMT] [--ktx-quality N]
+            [--collider MODE] [--cull-hidden] [--preview out.png] [--view VIEW]
+            [--width N] [--height N] [--wireframe] [--channel CH] [--maps-dir DIR]
+            [--merge] [--part NAME] [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|expressions|mcp]
@@ -265,6 +266,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	int ktx_quality = 90;
 	bool wireframe = false;
 	bool merge = false;
+	bool cull_hidden = false;
 
 	for (sz i = 0; i < sub_args.len; i++)
 	{
@@ -315,6 +317,10 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		else if (arg == "--merge")
 		{
 			merge = true;
+		}
+		else if (arg == "--cull-hidden")
+		{
+			cull_hidden = true;
 		}
 		else if (arg == "--part")
 		{
@@ -504,6 +510,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			.part_name = part_name,
 			.merge_all = merge,
 			.override_shader = has_override ? &override_prog : null,
+			.cull_hidden = cull_hidden,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, &ev.bake_cache, mem);
 		if (catch err = b_res)
@@ -527,6 +534,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 				.collider_mode = collider_mode,
 				.texture_format = tex_format,
 				.ktx_quality = ktx_quality,
+				.cull_hidden = cull_hidden,
 			}
 		);
 		if (catch err = stats)
@@ -571,8 +579,25 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 
 	if (preview_path.len > 0)
 	{
+		mesh::Scene preview_culled;
+		mesh::Scene* preview_scene = &ev.scene;
+		bool has_preview_culled = false;
+		defer if (has_preview_culled) preview_culled.free();
+
+		if (cull_hidden && !has_baked)
+		{
+			preview_culled = ev.scene.clone(mem);
+			has_preview_culled = true;
+			foreach (i, &p : preview_culled.parts)
+			{
+				if (p.hidden || p.mesh.faces.len() == 0) continue;
+				(void)mesh::cull_scene_part_contacts(&ev.scene, i, &p.mesh);
+			}
+			preview_scene = &preview_culled;
+		}
+
 		if (catch err = preview::render_scene_to_file(
-			&ev.scene,
+			preview_scene,
 			preview_path,
 			{
 				.view = view,

@@ -888,6 +888,7 @@ fn void flatten_and_emit_chart(
 	MatId chart_mat = m.faces[chart_faces[0]].material;
 	sz total_corners = 0;
 	sz total_tris = 0;
+	sz max_face_tris = 0;
 	Vec3d avg_sum = { 0.0, 0.0, 0.0 };
 	double total_area_3d = 0.0;
 
@@ -896,7 +897,9 @@ fn void flatten_and_emit_chart(
 		Face f = m.faces[fi];
 		if (f.count < 3) continue;
 		total_corners += f.count;
-		total_tris += f.count - 2;
+		sz ftris = f.count - 2;
+		total_tris += ftris;
+		if (ftris > max_face_tris) max_face_tris = ftris;
 		double a = fareas[fi];
 		total_area_3d += a;
 		avg_sum += fnormals[fi] * math::max(a, 1e-12);
@@ -1045,21 +1048,32 @@ fn void flatten_and_emit_chart(
 		}
 	}
 
-	// Fan-triangulate each face identically to `PolyMesh.triangulate`.
+	// Triangulate each face identically to `PolyMesh.triangulate`.
 	List {LocalTri} tris;
 	tris.tinit(total_tris);
+	List {sz[3]} chart_tri_corners;
+	chart_tri_corners.tinit(total_tris);
+	sz[3][] face_tris = alloc::new_array(tmem, sz[3], max_face_tris);
 	Vec3d[] pos_slice = local_pos.array_view();
+	Vec3d[] mesh_verts = m.verts.array_view();
 
 	for (sz cf = 0; cf < nf; cf++)
 	{
-		Face f = m.faces[chart_faces[cf]];
+		sz fi = chart_faces[cf];
+		Face f = m.faces[fi];
 		if (f.count < 3) continue;
 		sz base = face_corner_off[cf];
-		uint i0 = corner_lv[base];
-		for (sz k = 1; k + 1 < f.count; k++)
+		sz n_tris = triangulate_face_corners(mesh_verts, m.face_indices(fi), fnormals[fi], face_tris);
+		for (sz ti = 0; ti < n_tris; ti++)
 		{
-			uint i1 = corner_lv[base + k];
-			uint i2 = corner_lv[base + k + 1];
+			sz lc0 = base + face_tris[ti][0];
+			sz lc1 = base + face_tris[ti][1];
+			sz lc2 = base + face_tris[ti][2];
+			chart_tri_corners.push({ lc0, lc1, lc2 });
+
+			uint i0 = corner_lv[lc0];
+			uint i1 = corner_lv[lc1];
+			uint i2 = corner_lv[lc2];
 			Vec3d e1 = pos_slice[i1] - pos_slice[i0];
 			Vec3d e2 = pos_slice[i2] - pos_slice[i0];
 			Vec3d cr = e1.cross(e2);
@@ -1140,19 +1154,13 @@ fn void flatten_and_emit_chart(
 
 	sz tri_start = all_tris.len();
 	double chart_area = 0.0;
-	for (sz cf = 0; cf < nf; cf++)
+	foreach (tc : chart_tri_corners)
 	{
-		Face f = m.faces[chart_faces[cf]];
-		if (f.count < 3) continue;
-		sz base = corner_start + face_corner_off[cf];
-		for (sz k = 1; k + 1 < f.count; k++)
-		{
-			sz c0 = base;
-			sz c1 = base + k;
-			sz c2 = base + k + 1;
-			all_tris.push({ .c0 = c0, .c1 = c1, .c2 = c2 });
-			chart_area += math::abs(uv_tri_signed_area((*all_uvs)[c0], (*all_uvs)[c1], (*all_uvs)[c2]));
-		}
+		sz c0 = corner_start + tc[0];
+		sz c1 = corner_start + tc[1];
+		sz c2 = corner_start + tc[2];
+		all_tris.push({ .c0 = c0, .c1 = c1, .c2 = c2 });
+		chart_area += math::abs(uv_tri_signed_area((*all_uvs)[c0], (*all_uvs)[c1], (*all_uvs)[c2]));
 	}
 
 	charts.push({
