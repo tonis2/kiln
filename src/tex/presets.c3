@@ -772,6 +772,13 @@ fn PbrSample eval_brushed_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rus
 	rough = kmath::lerp_f(rough, 0.88f, tarnish * 0.88f);
 	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.15f, 0.45f, tarnish));
 
+	// Directional tangent-aligned metallic anisotropy, stripped where grime/crevices or rust cover the steel.
+	float aniso = math::clamp(
+		(0.68f + (brush_s - 0.5f) * 0.12f)
+			* (1.0f - kmath::smoothstep_f(0.14f, 0.48f, crevice))
+			* (1.0f - kmath::smoothstep_f(0.14f, 0.46f, tarnish)),
+		0.0f, 1.0f);
+
 	return {
 		.albedo = clamp_rgb(col),
 		.alpha = 1.0f,
@@ -781,6 +788,8 @@ fn PbrSample eval_brushed_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rus
 		.height = h,
 		.detail_bump = detail_b,
 		.normal_strength = 1.0f,
+		.anisotropy = aniso,
+		.anisotropy_rotation = 0.0f,
 	};
 }
 

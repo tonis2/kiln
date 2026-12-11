@@ -72,7 +72,7 @@ const String SCHEMA_EVAL @private =
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 disables baking, default 0)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
-	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv"],"description":"Preview output channel (default shaded; non-shaded channels auto-bake)."},`
+	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness"],"description":"Preview output channel (default shaded; non-shaded channels auto-bake)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps (albedo, orm, normal, emissive)."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
 	`"textures":{"type":"string","enum":["png","ktx2","uastc","etc1s"],"description":"Embedded glTF texture format when baking (default png; ktx2 uses ETC1S for color/emissive and UASTC for normal/ORM)."},`
@@ -97,7 +97,7 @@ const String SCHEMA_EXPORT @private =
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 exports flat materials, default 0)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
-	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv"],"description":"Preview channel for preview_path (default shaded)."},`
+	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness"],"description":"Preview channel for preview_path (default shaded)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps alongside the .glb."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
 	`"textures":{"type":"string","enum":["png","ktx2","uastc","etc1s"],"description":"Embedded glTF texture format when baking (default png; ktx2 uses ETC1S for color/emissive and UASTC for normal/ORM)."},`

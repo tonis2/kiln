@@ -140,6 +140,7 @@ import gltf;
 import ktx::basis;
 import mcp;
 import kiln::glb;
+import kiln::kmath;
 import kiln::lang;
 import kiln::mesh;
 import kiln::server;
@@ -475,7 +476,10 @@ fn void test_mcp_export_and_eval_ktx2()
 	GltfStream stream = gltf::open(ktx_path)!!;
 	defer stream.close();
 	stream.load_all_images()!!;
-	test::eq(stream.gltf.images.len(), (sz)3);
+	// brushed_steel emits base_color, ORM, normal, and anisotropy (4 KTX2 images).
+	test::eq(stream.gltf.images.len(), (sz)4);
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_ANISOTROPY_EXTENSION),
+		"brushed_steel MCP export must emit KHR_materials_anisotropy");
 	foreach (&img : stream.gltf.images)
 	{
 		test::eq(img.mimeType, gltf::ImageType.IMAGE_KTX2);
@@ -513,7 +517,7 @@ fn void test_mcp_export_and_eval_ktx2()
 	GltfStream ustream = gltf::open(eval_uastc_path)!!;
 	defer ustream.close();
 	ustream.load_all_images()!!;
-	test::eq(ustream.gltf.images.len(), (sz)3);
+	test::eq(ustream.gltf.images.len(), (sz)4);
 	for (uint i = 0; i < (uint)ustream.gltf.images.len(); i++)
 	{
 		test::eq(ustream.gltf.images[i].mimeType, gltf::ImageType.IMAGE_KTX2);
@@ -756,4 +760,150 @@ p_lacquer = box(0.6) | move( 0.6, 0.3, 0) | mat(lacquer_ktx)
 	kiln_ktx_test_helpers::check_ktx2_blob(cc_blob, 64, 64, expect_uastc: true, expect_srgb: false, expect_alpha: false);
 	kiln_ktx_test_helpers::check_ktx2_blob(ccn_blob, 64, 64, expect_uastc: true, expect_srgb: false, expect_alpha: false);
 	kiln_ktx_test_helpers::check_normal_mips_unit_length(ccn_blob, 2, per_texel_delta: 0.10, mean_delta: 0.02);
+}
+
+fn void test_ktx2_anisotropy_specular_transmission_volume()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	EvalResult r = ev.eval(
+`material aniso_ktx = pbr(color="#c0c4cc", rough=0.25, metal=0.9)
+  | anisotropy(strength=smoothstep(0.1, 0.9, u), rot=mix(0, 90, v))
+  | tile(scale=(2, 2))
+
+material spec_ktx = pbr(color="#2a3548", rough=0.3)
+  | specular(factor=mix(0.2, 0.9, u), color=mix("#ff6644", "#44aaff", v))
+  | tile(scale=(2, 2))
+
+material glass_ktx = pbr(color="#f0f8ff", rough=0.08)
+  | transmission(factor=smoothstep(0.1, 0.9, u), ior=1.48)
+  | volume(thickness=mix(0.02, 0.16, smoothstep(0.1, 0.9, v)), attenuation_color="#a0e8c0", attenuation_dist=0.5, dispersion=0.35)
+  | tile(scale=(2, 2))
+
+p_aniso = box(0.6) | move(-1.2, 0.3, 0) | mat(aniso_ktx)
+p_spec  = box(0.6) | move( 0.0, 0.3, 0) | mat(spec_ktx)
+p_glass = box(0.6) | move( 1.2, 0.3, 0) | mat(glass_ktx)
+`);
+	defer r.free();
+	assert(r.ok, "Scene eval failed: %s", r.error);
+
+	tex::BakedScene baked = tex::bake_scene(&ev.scene, &ev.tex_programs, {
+		.bake = { .res = 64, .disable_ao = true },
+		.merge_all = true,
+	}, null, mem)!!;
+	defer baked.free();
+
+	String ktx_path = "/tmp/kiln_ktx2_phase2_ext_test.glb";
+	defer (void)file::delete(ktx_path);
+
+	GlbExportStats stats = glb::export_glb(&ev.scene, ktx_path, {
+		.baked = &baked,
+		.merge_all = true,
+		.texture_format = KTX2,
+		.ktx_quality = 85,
+	})!!;
+	test::eq(stats.materials, (sz)3);
+	test::gt(stats.bytes, (sz)0);
+
+	Object* doc_json = kiln_ktx_test_helpers::parse_glb_json(ktx_path, mem);
+	defer doc_json.free();
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::TEXTURE_BASISU_EXTENSION),
+		"extensionsUsed must include KHR_texture_basisu");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsRequired", gltf::TEXTURE_BASISU_EXTENSION),
+		"extensionsRequired must include KHR_texture_basisu");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::TEXTURE_TRANSFORM_EXTENSION),
+		"extensionsUsed must include KHR_texture_transform");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_ANISOTROPY_EXTENSION),
+		"extensionsUsed must include KHR_materials_anisotropy");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_SPECULAR_EXTENSION),
+		"extensionsUsed must include KHR_materials_specular");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_TRANSMISSION_EXTENSION),
+		"extensionsUsed must include KHR_materials_transmission");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_VOLUME_EXTENSION),
+		"extensionsUsed must include KHR_materials_volume");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_DISPERSION_EXTENSION),
+		"extensionsUsed must include KHR_materials_dispersion");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_IOR_EXTENSION),
+		"extensionsUsed must include KHR_materials_ior");
+
+	// Every emitted texture (4 aniso + 4 spec + 4 glass = 12) must use KHR_texture_basisu.
+	Object* json_textures = doc_json.get("textures")!!;
+	test::eq(json_textures.get_len(), (sz)12);
+	for (sz i = 0; i < json_textures.get_len(); i++)
+	{
+		Object* tex_obj = json_textures.get_at(i);
+		test::eq(tex_obj.has_key("source"), false);
+		Object* ext = tex_obj.get("extensions")!!.get(gltf::TEXTURE_BASISU_EXTENSION)!!;
+		test::ge(ext.get_int("source")!!, 0);
+	}
+
+	GltfStream stream = gltf::open(ktx_path)!!;
+	defer stream.close();
+	stream.load_all_buffers()!!;
+	stream.load_all_images()!!;
+
+	test::eq(stream.gltf.images.len(), (sz)12);
+	foreach (&img : stream.gltf.images)
+	{
+		test::eq(img.mimeType, gltf::ImageType.IMAGE_KTX2);
+	}
+
+	// 1. Anisotropy: ETC1S sRGB albedo, UASTC linear ORM/normal/anisotropy.
+	gltf::Material* m_aniso = kiln_ktx_test_helpers::find_gltf_material(&stream.gltf, "aniso_ktx");
+	assert(m_aniso != null, "Missing aniso_ktx");
+	test::eq(m_aniso.anisotropy.present, true);
+	test::ge(m_aniso.anisotropy.texture.source, 0);
+	test::eq_approx(m_aniso.anisotropy.texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_aniso.anisotropy.texture.scale.y, 2.0f, delta: 1e-5);
+
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_aniso.baseColorTexture.source)!!, 64, 64,
+		expect_uastc: false, expect_srgb: true, expect_alpha: false);
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_aniso.anisotropy.texture.source)!!, 64, 64,
+		expect_uastc: true, expect_srgb: false, expect_alpha: false);
+
+	// 2. Specular: shared RGBA map encoded as UASTC sRGB+alpha.
+	gltf::Material* m_spec = kiln_ktx_test_helpers::find_gltf_material(&stream.gltf, "spec_ktx");
+	assert(m_spec != null, "Missing spec_ktx");
+	test::eq(m_spec.specular.present, true);
+	test::ge(m_spec.specular.texture.source, 0);
+	test::eq(m_spec.specular.color_texture.source, m_spec.specular.texture.source);
+	test::eq_approx(m_spec.specular.texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_spec.specular.color_texture.scale.x, 2.0f, delta: 1e-5);
+
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_spec.baseColorTexture.source)!!, 64, 64,
+		expect_uastc: false, expect_srgb: true, expect_alpha: false);
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_spec.specular.texture.source)!!, 64, 64,
+		expect_uastc: true, expect_srgb: true, expect_alpha: true);
+
+	// 3. Transmission + volume: ONE shared UASTC linear image between transmission and thickness + dispersion.
+	gltf::Material* m_glass = kiln_ktx_test_helpers::find_gltf_material(&stream.gltf, "glass_ktx");
+	assert(m_glass != null, "Missing glass_ktx");
+	test::eq(m_glass.has_ior, true);
+	test::eq_approx(m_glass.ior, 1.48f, delta: 1e-5);
+	test::eq(m_glass.has_dispersion, true);
+	test::eq_approx(m_glass.dispersion, 0.35f, delta: 1e-5);
+	test::eq(m_glass.transmission.present, true);
+	test::eq(m_glass.volume.present, true);
+	test::ge(m_glass.transmission.texture.source, 0);
+	test::eq(m_glass.volume.thickness_texture.source, m_glass.transmission.texture.source);
+	test::eq_approx(m_glass.transmission.texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_glass.volume.thickness_texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_glass.volume.thickness_factor, 0.16f, delta: 1e-4);
+	test::eq_approx(m_glass.volume.attenuation_distance, 0.5f, delta: 1e-4);
+	test::eq_approx(m_glass.volume.attenuation_color.x, kmath::srgb_to_linear(160.0f / 255.0f), delta: 1e-4);
+	test::eq_approx(m_glass.volume.attenuation_color.y, kmath::srgb_to_linear(232.0f / 255.0f), delta: 1e-4);
+	test::eq_approx(m_glass.volume.attenuation_color.z, kmath::srgb_to_linear(192.0f / 255.0f), delta: 1e-4);
+
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_glass.baseColorTexture.source)!!, 64, 64,
+		expect_uastc: false, expect_srgb: true, expect_alpha: false);
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_glass.transmission.texture.source)!!, 64, 64,
+		expect_uastc: true, expect_srgb: false, expect_alpha: false);
 }

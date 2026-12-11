@@ -45,9 +45,9 @@ material old_gold {
     | coat(color="#3a2a10", rough=0.85, metal=0.0, mask=clamp(cavity * 0.8 + (1 - ao) * 0.4, 0, 0.8))
 }
 
-# Keep emission dim and blue-free: bright HDR red tonemaps toward pink
-material ruby = pbr(color="#8c0010", rough=0.05, metal=0.0)
-  | emissive(color="#b00008", strength=0.8, mask=smoothstep(0.3, 0.9, fbm(40, 2)))
+# Refractive dispersive corundum gemstone (IOR 1.77) with Beer-Lambert crimson depth absorption
+material ruby = pbr(color="#f0b8c0", rough=0.04, metal=0.0)
+  | transmission(factor=0.88, ior=1.77, thickness=clamp(thickness, 0.2, 1.0) * 0.04, attenuation_color="#b50820", attenuation_dist=0.025, dispersion=0.28)
 
 # ---------------------------------------------------------------- body & lid
 

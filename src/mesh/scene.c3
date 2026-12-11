@@ -32,6 +32,17 @@ struct MaterialDef
 	float ior;                  // dielectric index of refraction when `has_ior` (>= 1.0, default 1.5)
 	bool has_ior;               // true when an explicit IOR was set
 	bool unlit;                 // `KHR_materials_unlit` flag
+	float anisotropy;           // [0, 1]; 0 disables anisotropy
+	float anisotropy_rotation;  // radians CCW from tangent
+	float specular;             // [0, 1] dielectric specular factor (valid when `has_specular`, else 1.0)
+	Vec3f specular_color;       // display sRGB [0, 1] dielectric F0 tint (valid when `has_specular`, else {1, 1, 1})
+	bool has_specular;          // true when specular was explicitly configured
+	float transmission;         // [0, 1]; 0 disables transmission
+	float thickness;            // >= 0 meters (`KHR_materials_volume.thicknessFactor`)
+	float attenuation_distance; // > 0 meters; <= 0 means +infinity
+	Vec3f attenuation_color;    // display sRGB [0, 1] (valid when `has_volume`, else {1, 1, 1})
+	bool has_volume;            // true when volume thickness or attenuation was configured
+	float dispersion;           // >= 0 (`KHR_materials_dispersion.dispersion`; 0 disables)
 }
 
 <*
@@ -42,6 +53,33 @@ struct MaterialDef
  @return "Index of refraction (>= 1.0)"
 *>
 fn float MaterialDef.effective_ior(self) => self.has_ior ? self.ior : 1.5f;
+
+<*
+ Return the effective dielectric specular factor (`1.0` when unset).
+
+ @param self : "Material definition to query"
+
+ @return "Specular factor in `[0, 1]`"
+*>
+fn float MaterialDef.effective_specular(self) => self.has_specular ? self.specular : 1.0f;
+
+<*
+ Return the effective display sRGB dielectric specular color (`{1, 1, 1}` when unset).
+
+ @param self : "Material definition to query"
+
+ @return "Display sRGB specular color in `[0, 1]`"
+*>
+fn Vec3f MaterialDef.effective_specular_color(self) => self.has_specular ? self.specular_color : (Vec3f){ 1.0f, 1.0f, 1.0f };
+
+<*
+ Return the effective display sRGB volume attenuation color (`{1, 1, 1}` when unset).
+
+ @param self : "Material definition to query"
+
+ @return "Display sRGB attenuation color in `[0, 1]`"
+*>
+fn Vec3f MaterialDef.effective_attenuation_color(self) => self.has_volume ? self.attenuation_color : (Vec3f){ 1.0f, 1.0f, 1.0f };
 
 <* One named part inside a `Scene`. *>
 struct ScenePart
@@ -86,6 +124,17 @@ fn MaterialDef default_material()
 		.ior = 1.5f,
 		.has_ior = false,
 		.unlit = false,
+		.anisotropy = 0.0f,
+		.anisotropy_rotation = 0.0f,
+		.specular = 1.0f,
+		.specular_color = { 1.0f, 1.0f, 1.0f },
+		.has_specular = false,
+		.transmission = 0.0f,
+		.thickness = 0.0f,
+		.attenuation_distance = 0.0f,
+		.attenuation_color = { 1.0f, 1.0f, 1.0f },
+		.has_volume = false,
+		.dispersion = 0.0f,
 	};
 }
 

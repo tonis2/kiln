@@ -158,10 +158,11 @@ material brass_plaque {
         color=col,
         rough=clamp(0.15 + stain * 0.16 + (1.0 - brush) * 0.08 + plaque_sc * 0.045, 0.13, 0.42),
         metal=1.0,
+        anisotropy=0.55,
         detail=brush * 0.006 - plaque_sc * 0.007,
         normal_strength=0.85,
     )
-      | layer(color="#2a2110", rough=0.84, metal=0.0, mask=tarnish_m * 0.65)
+      | layer(color="#2a2110", rough=0.84, metal=0.0, anisotropy=0.0, mask=tarnish_m * 0.65)
 }
 
 material weathered_oak {
@@ -227,25 +228,35 @@ material weathered_oak {
 }
 
 material ocean_glass {
-    # Deep glossy tinted submarine viewport glass with subtle antique wave refraction & bezel shadow
-    depth_v = clamp(0.42 + 0.36 * ny + 0.22 * fbm(12, 3, seed=61), 0.0, 1.0)
+    # Physical refractive volumetric submarine viewport glass with antique wave relief & bezel grime
+    tint_v = clamp(0.42 + 0.36 * ny + 0.22 * fbm(12, 3, seed=61), 0.0, 1.0)
     sc = scratches(scale=32.0, layers=3, length=0.42, width=0.030, waviness=0.14, angle=0.0, jitter=1.0, seed=64)
-    col = depth_v
+    col = tint_v
       | gradient([
-          (0.00, "#031218"),
-          (0.45, "#082934"),
-          (0.82, "#104352"),
-          (1.00, "#1d5d6e"),
+          (0.00, "#9ed8e2"),
+          (0.55, "#b4e4ec"),
+          (1.00, "#c8eef4"),
         ])
     pbr(
         color=col,
-        rough=clamp(0.05 + 0.06 * grunge(scale=12.0, seed=62) + sc * 0.04, 0.04, 0.22),
-        metal=0.14,
+        rough=clamp(0.04 + 0.07 * grunge(scale=12.0, seed=62) + sc * 0.05, 0.04, 0.16),
+        metal=0.0,
         height=0.006 * fbm(9, 2, seed=63),
         detail=sc * 0.005,
     )
-      | layer(color="#02090c", rough=0.22,
-              mask=clamp((1.0 - contact_ao) * 0.80 + cavity * 0.55, 0.0, 0.85))
+      | transmission(
+          factor=0.88,
+          ior=1.52,
+          thickness=clamp(thickness, 0.15, 1.0) * 0.08,
+          attenuation_color="#0b5566",
+          attenuation_dist=0.14,
+        )
+      | layer(
+          color="#1c2a2e",
+          rough=0.48,
+          transmission=0.18,
+          mask=clamp((1.0 - contact_ao) * 0.80 + cavity * 0.55, 0.0, 0.85),
+        )
 }
 
 # ── Reusable Geometry Helpers ─────────────────────────────────────────────────

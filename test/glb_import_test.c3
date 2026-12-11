@@ -763,3 +763,146 @@ fn void test_roundtrip_pbr_extensions()
 	test::eq_approx(m_plain.sheen_color.x, 0.0f, delta: 1e-5);
 	test::eq_approx(m_plain.clearcoat, 0.0f, delta: 1e-5);
 }
+
+fn void test_roundtrip_phase2_pbr_extensions()
+{
+	String path = "/tmp/kiln_import_phase2_pbr_ext.glb";
+	defer (void)file::delete(path);
+
+	mesh::Scene src;
+	src.init(mem);
+	defer src.free();
+
+	MatId brushed = src.upsert_material({
+		.name = "brushed",
+		.base_color = { 0.78f, 0.80f, 0.84f, 1.0f },
+		.metallic = 0.90f,
+		.roughness = 0.28f,
+		.anisotropy = 0.72f,
+		.anisotropy_rotation = 0.65f,
+	});
+	MatId gem_spec = src.upsert_material({
+		.name = "gem_spec",
+		.base_color = { 0.18f, 0.24f, 0.36f, 1.0f },
+		.roughness = 0.22f,
+		.has_specular = true,
+		.specular = 0.38f,
+		.specular_color = { 0.88f, 0.62f, 0.94f },
+	});
+	MatId crystal = src.upsert_material({
+		.name = "crystal",
+		.base_color = { 0.96f, 0.98f, 0.99f, 1.0f },
+		.roughness = 0.04f,
+		.has_ior = true,
+		.ior = 1.54f,
+		.transmission = 0.94f,
+		.has_volume = true,
+		.thickness = 0.08f,
+		.attenuation_distance = 0.75f,
+		.attenuation_color = { 0.72f, 0.94f, 0.80f },
+		.dispersion = 0.42f,
+	});
+	MatId unlit_p2 = src.upsert_material({
+		.name = "unlit_p2",
+		.base_color = { 0.92f, 0.84f, 0.30f, 1.0f },
+		.roughness = 0.50f,
+		.anisotropy = 0.80f,
+		.anisotropy_rotation = 0.50f,
+		.has_specular = true,
+		.specular = 0.35f,
+		.specular_color = { 0.50f, 0.70f, 0.90f },
+		.transmission = 0.85f,
+		.has_volume = true,
+		.thickness = 0.15f,
+		.attenuation_distance = 0.50f,
+		.attenuation_color = { 0.60f, 0.85f, 0.70f },
+		.dispersion = 0.35f,
+		.unlit = true,
+	});
+	MatId plain = src.upsert_material({
+		.name = "plain",
+		.base_color = { 0.50f, 0.52f, 0.54f, 1.0f },
+		.roughness = 0.60f,
+	});
+
+	src.set_part("p_brushed", make_uv_box(0.6, 0.6, 0.6, { -2.0, 0.3, 0.0 }, brushed, brushed));
+	src.set_part("p_spec", make_uv_box(0.6, 0.6, 0.6, { -1.0, 0.3, 0.0 }, gem_spec, gem_spec));
+	src.set_part("p_crystal", make_uv_box(0.6, 0.6, 0.6, { 0.0, 0.3, 0.0 }, crystal, crystal));
+	src.set_part("p_unlit", make_uv_box(0.6, 0.6, 0.6, { 1.0, 0.3, 0.0 }, unlit_p2, unlit_p2));
+	src.set_part("p_plain", make_uv_box(0.6, 0.6, 0.6, { 2.0, 0.3, 0.0 }, plain, plain));
+
+	(void)glb::export_glb(&src, path)!!;
+
+	mesh::Scene dst;
+	dst.init(mem);
+	defer dst.free();
+
+	PolyMesh imported = glb::import_glb(path, &dst)!!;
+	defer imported.free();
+
+	MaterialDef m_brushed = dst.material_of(dst.find_material("brushed")!!);
+	test::eq_approx(m_brushed.anisotropy, 0.72f, delta: 1e-4);
+	test::eq_approx(m_brushed.anisotropy_rotation, 0.65f, delta: 1e-4);
+	test::eq(m_brushed.has_specular, false);
+	test::eq_approx(m_brushed.specular, 1.0f, delta: 1e-5);
+	test::eq(m_brushed.has_volume, false);
+	test::eq_approx(m_brushed.transmission, 0.0f, delta: 1e-5);
+	test::eq_approx(m_brushed.dispersion, 0.0f, delta: 1e-5);
+
+	MaterialDef m_spec = dst.material_of(dst.find_material("gem_spec")!!);
+	test::eq(m_spec.has_specular, true);
+	test::eq_approx(m_spec.specular, 0.38f, delta: 1e-4);
+	test::eq_approx(m_spec.specular_color.x, 0.88f, delta: 1e-4);
+	test::eq_approx(m_spec.specular_color.y, 0.62f, delta: 1e-4);
+	test::eq_approx(m_spec.specular_color.z, 0.94f, delta: 1e-4);
+	test::eq_approx(m_spec.anisotropy, 0.0f, delta: 1e-5);
+	test::eq(m_spec.has_volume, false);
+
+	MaterialDef m_crystal = dst.material_of(dst.find_material("crystal")!!);
+	test::eq(m_crystal.has_ior, true);
+	test::eq_approx(m_crystal.ior, 1.54f, delta: 1e-4);
+	test::eq_approx(m_crystal.transmission, 0.94f, delta: 1e-4);
+	test::eq(m_crystal.has_volume, true);
+	test::eq_approx(m_crystal.thickness, 0.08f, delta: 1e-4);
+	test::eq_approx(m_crystal.attenuation_distance, 0.75f, delta: 1e-4);
+	test::eq_approx(m_crystal.attenuation_color.x, 0.72f, delta: 1e-4);
+	test::eq_approx(m_crystal.attenuation_color.y, 0.94f, delta: 1e-4);
+	test::eq_approx(m_crystal.attenuation_color.z, 0.80f, delta: 1e-4);
+	test::eq_approx(m_crystal.dispersion, 0.42f, delta: 1e-4);
+
+	MaterialDef m_unlit = dst.material_of(dst.find_material("unlit_p2")!!);
+	test::eq(m_unlit.unlit, true);
+	test::eq_approx(m_unlit.anisotropy, 0.0f, delta: 1e-5);
+	test::eq_approx(m_unlit.anisotropy_rotation, 0.0f, delta: 1e-5);
+	test::eq(m_unlit.has_specular, false);
+	test::eq_approx(m_unlit.specular, 1.0f, delta: 1e-5);
+	test::eq_approx(m_unlit.specular_color.x, 1.0f, delta: 1e-5);
+	test::eq_approx(m_unlit.specular_color.y, 1.0f, delta: 1e-5);
+	test::eq_approx(m_unlit.specular_color.z, 1.0f, delta: 1e-5);
+	test::eq_approx(m_unlit.transmission, 0.0f, delta: 1e-5);
+	test::eq(m_unlit.has_volume, false);
+	test::eq_approx(m_unlit.thickness, 0.0f, delta: 1e-5);
+	test::eq_approx(m_unlit.attenuation_distance, 0.0f, delta: 1e-5);
+	test::eq_approx(m_unlit.attenuation_color.x, 1.0f, delta: 1e-5);
+	test::eq_approx(m_unlit.attenuation_color.y, 1.0f, delta: 1e-5);
+	test::eq_approx(m_unlit.attenuation_color.z, 1.0f, delta: 1e-5);
+	test::eq_approx(m_unlit.dispersion, 0.0f, delta: 1e-5);
+
+	MaterialDef m_plain = dst.material_of(dst.find_material("plain")!!);
+	test::eq(m_plain.unlit, false);
+	test::eq_approx(m_plain.anisotropy, 0.0f, delta: 1e-5);
+	test::eq_approx(m_plain.anisotropy_rotation, 0.0f, delta: 1e-5);
+	test::eq(m_plain.has_specular, false);
+	test::eq_approx(m_plain.specular, 1.0f, delta: 1e-5);
+	test::eq_approx(m_plain.specular_color.x, 1.0f, delta: 1e-5);
+	test::eq_approx(m_plain.specular_color.y, 1.0f, delta: 1e-5);
+	test::eq_approx(m_plain.specular_color.z, 1.0f, delta: 1e-5);
+	test::eq_approx(m_plain.transmission, 0.0f, delta: 1e-5);
+	test::eq(m_plain.has_volume, false);
+	test::eq_approx(m_plain.thickness, 0.0f, delta: 1e-5);
+	test::eq_approx(m_plain.attenuation_distance, 0.0f, delta: 1e-5);
+	test::eq_approx(m_plain.attenuation_color.x, 1.0f, delta: 1e-5);
+	test::eq_approx(m_plain.attenuation_color.y, 1.0f, delta: 1e-5);
+	test::eq_approx(m_plain.attenuation_color.z, 1.0f, delta: 1e-5);
+	test::eq_approx(m_plain.dispersion, 0.0f, delta: 1e-5);
+}

@@ -25,6 +25,14 @@ fn bool pbr_in_range(PbrSample s)
 	if (!math::is_finite(s.clearcoat) || s.clearcoat < 0.0f || s.clearcoat > 1.0f) return false;
 	if (!math::is_finite(s.clearcoat_roughness) || s.clearcoat_roughness < 0.0f || s.clearcoat_roughness > 1.0f) return false;
 	if (!math::is_finite(s.clearcoat_bump)) return false;
+	if (!math::is_finite(s.anisotropy) || s.anisotropy < 0.0f || s.anisotropy > 1.0f) return false;
+	if (!math::is_finite(s.anisotropy_rotation)) return false;
+	if (!math::is_finite(s.specular) || s.specular < 0.0f || s.specular > 1.0f) return false;
+	if (!math::is_finite(s.specular_color.x) || s.specular_color.x < 0.0f || s.specular_color.x > 1.0f) return false;
+	if (!math::is_finite(s.specular_color.y) || s.specular_color.y < 0.0f || s.specular_color.y > 1.0f) return false;
+	if (!math::is_finite(s.specular_color.z) || s.specular_color.z < 0.0f || s.specular_color.z > 1.0f) return false;
+	if (!math::is_finite(s.transmission) || s.transmission < 0.0f || s.transmission > 1.0f) return false;
+	if (!math::is_finite(s.thickness) || s.thickness < 0.0f) return false;
 	return true;
 }
 
@@ -944,15 +952,34 @@ fn void test_diving_helmet_materials_compile_and_tileable_oak_seamless()
 	test::gt(br_crev.roughness, 0.68f);
 
 	TexProgram* p_pl = ev.tex_programs.get_ref(ev.scene.mat_map["brass_plaque"]!!)!!;
+	test::eq(p_pl.uses_anisotropy, true);
 	PbrSample pl_open = p_pl.eval(&c_open);
+	PbrSample pl_crev = p_pl.eval(&c_crev);
 	test::ge(pl_open.albedo.x, 0.80f);
 	test::ge(pl_open.metallic, 0.95f);
 	test::le(pl_open.roughness, 0.45f);
+	test::eq_approx((double)pl_open.anisotropy, 0.55, delta: 0.02);
+	test::lt(pl_crev.anisotropy, 0.30f);
 
 	TexProgram* p_gl = ev.tex_programs.get_ref(ev.scene.mat_map["ocean_glass"]!!)!!;
-	PbrSample gl_open = p_gl.eval(&c_open);
+	test::eq(p_gl.uses_transmission, true);
+	test::eq(p_gl.uses_volume, true);
+	test::eq(p_gl.uses_thickness, true);
+	test::eq(p_gl.has_ior, true);
+	test::eq_approx((double)p_gl.ior, 1.52, delta: 1e-4);
+	test::eq(p_gl.has_attenuation, true);
+	test::eq_approx((double)p_gl.attenuation_distance, 0.14, delta: 1e-4);
+	EvalCtx c_gl_open = c_open;
+	c_gl_open.thickness = 0.75f;
+	PbrSample gl_open = p_gl.eval(&c_gl_open);
+	PbrSample gl_crev = p_gl.eval(&c_crev);
 	test::gt(gl_open.albedo.z, gl_open.albedo.x);
+	test::eq_approx((double)gl_open.metallic, 0.0, delta: 1e-5);
 	test::le(gl_open.roughness, 0.25f);
+	test::eq_approx((double)gl_open.transmission, 0.88, delta: 0.02);
+	test::eq_approx((double)gl_open.thickness, 0.06, delta: 1e-4);
+	test::lt(gl_crev.transmission, 0.40f);
+	test::gt(gl_crev.roughness, 0.35f);
 
 	// Verify weathered_oak multi-board plinth uses cell_uv + horizon height_ao and tiles seamlessly.
 	TexProgram* p_oak = ev.tex_programs.get_ref(ev.scene.mat_map["weathered_oak"]!!)!!;
@@ -1205,4 +1232,231 @@ fn void test_builtin_presets_sheen_and_clearcoat_synthesis()
 
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_brushed_steel_preset_anisotropy_and_crevice_strip()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		BakedMaps maps = kiln_std_materials_test_helpers::make_baked_cube_maps(64, &tracker);
+		defer maps.free();
+
+		// 1. Direct preset eval: clean steel has strong directional anisotropy (~0.68), stripped in grime/rust crevices.
+		PresetParams bs = tex::default_preset_params(BRUSHED_STEEL);
+		bs.grime = 0.85f;
+		EvalCtx c_clean = { .pos = { 0.31f, 0.47f, 0.23f }, .bbox = { 0.5f, 0.5f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .edge_wear = 0.0f, .cavity = 0.0f };
+		EvalCtx c_crev = { .pos = { 0.31f, 0.47f, 0.23f }, .bbox = { 0.5f, 0.1f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 0.10f, .edge_wear = 0.0f, .cavity = 0.95f, .curvature = -0.6f };
+		PbrSample s_clean = tex::eval_preset(&c_clean, &bs);
+		PbrSample s_crev = tex::eval_preset(&c_crev, &bs);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(s_clean), "brushed_steel clean invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(s_crev), "brushed_steel crevice invalid");
+		test::ge(s_clean.anisotropy, 0.58f);
+		test::le(s_clean.anisotropy, 0.78f);
+		test::eq_approx((double)s_clean.anisotropy_rotation, 0.0, delta: 1e-5);
+		test::lt(s_crev.anisotropy, 0.05f);
+
+		// Heavy rust in crevices also strips metallic anisotropy even when grime == 0.
+		PresetParams bs_rust = tex::default_preset_params(BRUSHED_STEEL);
+		bs_rust.grime = 0.0f;
+		bs_rust.rust = 0.90f;
+		bool saw_rust_strip = false;
+		for (int i = 0; i < 8; i++)
+		{
+			EvalCtx c_r = c_crev;
+			c_r.pos = { 0.15f + (float)i * 0.11f, 0.23f + (float)i * 0.07f, 0.31f };
+			PbrSample sr = tex::eval_preset(&c_r, &bs_rust);
+			assert(kiln_std_materials_test_helpers::pbr_in_range(sr), "brushed_steel rust invalid");
+			if (sr.anisotropy < 0.05f) saw_rust_strip = true;
+		}
+		test::eq(saw_rust_strip, true);
+
+		// 2. DSL `preset("brushed_steel")` synthesizes spatially varying tangent-aligned `anisotropy_rgb`.
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+		lang::EvalResult res = ev.eval("material steel = preset(\"brushed_steel\")\n");
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		TexProgram* prog = ev.tex_programs.get_ref(ev.scene.mat_map["steel"]!!)!!;
+		BakedPbrTextures texs = tex::synthesize_pbr(&maps, prog, { .bump_strength = 2.0f, .threads = 2 }, &tracker);
+		defer texs.free();
+
+		test::eq(texs.has_anisotropy, true);
+		test::eq(texs.has_anisotropy_texture, true);
+		test::eq(texs.anisotropy_rgb.len, (sz)(64 * 64 * 3));
+
+		int b_min = 255;
+		int b_max = 0;
+		sz count = (sz)maps.width * (sz)maps.height;
+		for (sz i = 0; i < count; i++)
+		{
+			if (!maps.valid[i]) continue;
+			test::eq(texs.anisotropy_rgb[i * 3 + 0], (char)255);
+			test::eq(texs.anisotropy_rgb[i * 3 + 1], (char)128);
+			int b_val = (int)texs.anisotropy_rgb[i * 3 + 2];
+			if (b_val < b_min) b_min = b_val;
+			if (b_val > b_max) b_max = b_val;
+		}
+		test::ge(b_max, 165);
+		test::le(b_min, 25);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_std_materials_phase2_anisotropy_specular_and_showcase_ruby()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		BakedMaps maps = kiln_std_materials_test_helpers::make_baked_cube_maps(64, &tracker);
+		defer maps.free();
+
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"import \"std/materials.kiln\"\n"
+			"material bronze = smart_aged_bronze(patina=0.52, wear=0.50, seed=9)\n"
+			"material bronze_dry = smart_aged_bronze(patina=0.0, wear=0.50, seed=9)\n"
+			"material stone = smart_stone_wall(scale=4.0, ratio=2.0, moss=0.0, seed=7)\n"
+			"material aniso_rust = pbr(color=metal_f0(\"steel\"), rough=0.24, metal=1.0, anisotropy=0.70, height=0.45)\n"
+			"  | smart_rust(amount=0.55, drips_amt=0.45, scale=10.0, contrast=0.78, seed=4)\n"
+			"material aniso_grime = pbr(color=metal_f0(\"steel\"), rough=0.24, metal=1.0, anisotropy=0.70, height=0.50)\n"
+			"  | smart_grime(amount=0.55, reach=0.24, color=\"#1a1712\", seed=8)\n"
+			"material aniso_moss = pbr(color=metal_f0(\"steel\"), rough=0.24, metal=1.0, anisotropy=0.70, height=bx)\n"
+			"  | smart_moss(amount=0.55, scale=11.0, contrast=0.80, seed=2)\n";
+
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		// 1. smart_aged_bronze synthesizes brushed anisotropy stripped by crevice tarnish and verdigris patina.
+		TexProgram* p_br = ev.tex_programs.get_ref(ev.scene.mat_map["bronze"]!!)!!;
+		TexProgram* p_br_dry = ev.tex_programs.get_ref(ev.scene.mat_map["bronze_dry"]!!)!!;
+		test::eq(p_br.uses_anisotropy, true);
+
+		EvalCtx c_br_open = { .pos = { 0.31f, 0.42f, 0.17f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0, 1 }, .ao = 1.0f, .contact_ao = 1.0f, .cavity = 0.0f, .curvature = 0.0f, .edge_wear = 0.0f };
+		EvalCtx c_br_crev = { .pos = { 0.31f, 0.42f, 0.17f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.5f, 0.86f }, .ao = 0.12f, .contact_ao = 0.12f, .cavity = 0.90f, .curvature = -0.3f, .edge_wear = 0.0f };
+		PbrSample s_bo = p_br.eval(&c_br_open);
+		PbrSample s_bc = p_br.eval(&c_br_crev);
+		PbrSample s_bd = p_br_dry.eval(&c_br_crev);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(s_bo), "bronze open invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(s_bc), "bronze patina crevice invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(s_bd), "bronze tarnish crevice invalid");
+		test::ge(s_bo.anisotropy, 0.33f);
+		test::lt(s_bc.anisotropy, 0.15f);
+		test::lt(s_bd.anisotropy, 0.10f);
+
+		BakedPbrTextures b_br = tex::synthesize_pbr(&maps, p_br, { .bump_strength = 2.0f, .threads = 2 }, &tracker);
+		defer b_br.free();
+		test::eq(b_br.has_anisotropy, true);
+		test::eq(b_br.has_anisotropy_texture, true);
+		test::eq(b_br.anisotropy_rgb.len, (sz)(64 * 64 * 3));
+		int br_min = 255;
+		int br_max = 0;
+		sz count = (sz)maps.width * (sz)maps.height;
+		for (sz i = 0; i < count; i++)
+		{
+			if (!maps.valid[i]) continue;
+			int b_val = (int)b_br.anisotropy_rgb[i * 3 + 2];
+			if (b_val < br_min) br_min = b_val;
+			if (b_val > br_max) br_max = b_val;
+		}
+		test::ge(br_max, 88);
+		test::le(br_min, 30);
+
+		// 2. smart_stone_wall synthesizes spatially varying dielectric cavity specular occlusion (`has_specular == true`).
+		TexProgram* p_st = ev.tex_programs.get_ref(ev.scene.mat_map["stone"]!!)!!;
+		test::eq(p_st.uses_specular, true);
+		BakedPbrTextures b_st = tex::synthesize_pbr(&maps, p_st, { .bump_strength = 2.0f, .threads = 2 }, &tracker);
+		defer b_st.free();
+		test::eq(b_st.has_specular, true);
+		test::eq(b_st.has_specular_texture, true);
+		test::eq(b_st.specular_rgba.len, (sz)(64 * 64 * 4));
+		int sp_min = 255;
+		int sp_max = 0;
+		for (sz i = 0; i < count; i++)
+		{
+			if (!maps.valid[i]) continue;
+			test::eq(b_st.specular_rgba[i * 4 + 0], (char)255);
+			test::eq(b_st.specular_rgba[i * 4 + 1], (char)255);
+			test::eq(b_st.specular_rgba[i * 4 + 2], (char)255);
+			int a_val = (int)b_st.specular_rgba[i * 4 + 3];
+			if (a_val < sp_min) sp_min = a_val;
+			if (a_val > sp_max) sp_max = a_val;
+		}
+		test::le(sp_min, 135);
+		test::ge(sp_max, 230);
+
+		// 3. smart_rust, smart_grime, and smart_moss strip anisotropy naturally on a brushed metal base.
+		TexProgram* p_rust = ev.tex_programs.get_ref(ev.scene.mat_map["aniso_rust"]!!)!!;
+		EvalCtx c_rust_flat = { .pos = { 0.28f, 0.37f, 0.19f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .cavity = 0.0f };
+		EvalCtx c_rust_crev = { .pos = { 0.28f, 0.37f, 0.19f }, .normal = { 0, 0, 1 }, .ao = 0.15f, .cavity = 0.85f };
+		PbrSample sr_flat = p_rust.eval(&c_rust_flat);
+		PbrSample sr_crev = p_rust.eval(&c_rust_crev);
+		test::gt(sr_flat.anisotropy, sr_crev.anisotropy + 0.40f);
+		test::lt(sr_crev.anisotropy, 0.12f);
+
+		TexProgram* p_grime = ev.tex_programs.get_ref(ev.scene.mat_map["aniso_grime"]!!)!!;
+		EvalCtx c_gr_clean = { .pos = { 0.22f, 0.77f, 0.41f }, .bbox = { 0.5f, 0.85f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .cavity = 0.0f };
+		EvalCtx c_gr_gnd   = { .pos = { 0.22f, 0.03f, 0.41f }, .bbox = { 0.5f, 0.02f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .cavity = 0.0f };
+		EvalCtx c_gr_crev  = { .pos = { 0.22f, 0.77f, 0.41f }, .bbox = { 0.5f, 0.85f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 0.15f, .cavity = 0.85f };
+		PbrSample sg_clean = p_grime.eval(&c_gr_clean);
+		PbrSample sg_gnd = p_grime.eval(&c_gr_gnd);
+		PbrSample sg_crev = p_grime.eval(&c_gr_crev);
+		test::ge(sg_clean.anisotropy, 0.65f);
+		test::lt(sg_gnd.anisotropy, sg_clean.anisotropy - 0.25f);
+		test::lt(sg_crev.anisotropy, sg_clean.anisotropy - 0.25f);
+
+		TexProgram* p_moss = ev.tex_programs.get_ref(ev.scene.mat_map["aniso_moss"]!!)!!;
+		EvalCtx c_moss_low = { .pos = { 0.33f, 0.44f, 0.22f }, .bbox = { 0.05f, 0.5f, 0.5f }, .normal = { 0, 1, 0 }, .bent_normal = { 0, 1, 0 }, .ao = 0.55f, .cavity = 0.45f };
+		EvalCtx c_moss_hi  = { .pos = { 0.33f, 0.44f, 0.22f }, .bbox = { 0.95f, 0.5f, 0.5f }, .normal = { 0, 1, 0 }, .bent_normal = { 0, 1, 0 }, .ao = 1.00f, .cavity = 0.00f };
+		PbrSample sm_low = p_moss.eval(&c_moss_low);
+		PbrSample sm_hi = p_moss.eval(&c_moss_hi);
+		test::lt(sm_low.anisotropy, 0.20f);
+		test::gt(sm_hi.anisotropy, sm_low.anisotropy + 0.25f);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+
+	// 4. Showcase `examples/treasure_chest.kiln` ruby compiles as refractive dispersive corundum with lazy thickness.
+	char[] chest_raw = file::load(mem, "examples/treasure_chest.kiln")!!;
+	defer alloc::free(mem, chest_raw);
+	lang::Evaluator chest_ev;
+	chest_ev.init(mem);
+	defer chest_ev.free();
+	chest_ev.set_base_dir("examples");
+	lang::EvalResult chest_res = chest_ev.eval((String)chest_raw);
+	defer chest_res.free();
+	assert(chest_res.ok, "%s", chest_res.error);
+
+	TexProgram* p_ruby = chest_ev.tex_programs.get_ref(chest_ev.scene.mat_map["ruby"]!!)!!;
+	test::eq(p_ruby.uses_transmission, true);
+	test::eq(p_ruby.uses_volume, true);
+	test::eq(p_ruby.uses_thickness, true);
+	test::eq(p_ruby.has_ior, true);
+	test::eq_approx((double)p_ruby.ior, 1.77, delta: 1e-4);
+	test::eq(p_ruby.has_attenuation, true);
+	test::eq_approx((double)p_ruby.attenuation_distance, 0.025, delta: 1e-4);
+	test::eq_approx((double)p_ruby.dispersion, 0.28, delta: 1e-4);
+	EvalCtx c_ruby_thin = { .normal = { 0, 0, 1 }, .ao = 1.0f, .thickness = 0.1f };
+	EvalCtx c_ruby_thick = { .normal = { 0, 0, 1 }, .ao = 1.0f, .thickness = 1.0f };
+	PbrSample sr_thin = p_ruby.eval(&c_ruby_thin);
+	PbrSample sr_thick = p_ruby.eval(&c_ruby_thick);
+	assert(kiln_std_materials_test_helpers::pbr_in_range(sr_thin), "ruby thin invalid");
+	assert(kiln_std_materials_test_helpers::pbr_in_range(sr_thick), "ruby thick invalid");
+	test::eq_approx((double)sr_thick.transmission, 0.88, delta: 1e-4);
+	test::eq_approx((double)sr_thick.metallic, 0.0, delta: 1e-5);
+	test::eq_approx((double)sr_thin.thickness, 0.008, delta: 1e-4);
+	test::eq_approx((double)sr_thick.thickness, 0.04, delta: 1e-4);
 }

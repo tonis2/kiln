@@ -3,10 +3,10 @@
 
  Renders single orthographic/perspective views or a 2x2 quad sheet (`ISO`, `FRONT`,
  `RIGHT`, `TOP`) with Cook-Torrance GGX PBR shading (plus Khronos sheen, clearcoat,
- dielectric IOR, and unlit extensions), bilinear texture sampling, MikkTSpace
- tangent-space normal mapping, PBR debug channels, studio 3-point + hemisphere
- softbox lighting, ACES filmic tonemapping, depth-discontinuity silhouette
- darkening, and optional wireframe overlay.
+ dielectric IOR, unlit, anisotropy, specular, transmission, volume, and dispersion
+ extensions), bilinear texture sampling, MikkTSpace tangent-space normal mapping,
+ PBR debug channels, studio 3-point + hemisphere softbox lighting, ACES filmic
+ tonemapping, depth-discontinuity silhouette darkening, and optional wireframe overlay.
 *>
 module kiln::preview;
 
@@ -69,6 +69,10 @@ enum PreviewChannel : char
 	UV,
 	SHEEN,
 	CLEARCOAT,
+	ANISOTROPY,
+	SPECULAR,
+	TRANSMISSION,
+	THICKNESS,
 }
 
 <* Configuration for software studio preview rendering. *>
@@ -124,6 +128,16 @@ struct LinearMaterial @private
 	float clearcoat;
 	float clearcoat_roughness;
 	float ior;
+	float specular_factor;      // [0, 1], default 1.0
+	Vec3f specular_color;       // linear RGB, default { 1, 1, 1 }
+	float f90_dielectric;       // specular_factor (default 1.0)
+	float anisotropy;           // [0, 1], default 0.0
+	Vec2f aniso_dir;            // unit 2D tangent-plane direction (cos, sin), default { 1, 0 }
+	float transmission;         // [0, 1], default 0.0
+	float thickness;            // >= 0 meters, default 0.0
+	float attenuation_distance; // > 0 meters; <= 0 = infinite
+	Vec3f attenuation_color;    // linear RGB, default { 1, 1, 1 }
+	float dispersion;           // >= 0, default 0.0
 	float metallic;
 	float roughness;
 	float raw_roughness;
@@ -221,7 +235,8 @@ fn PreviewView? parse_view(String name) => @pool()
 
 <*
  Parse a preview channel name (`"shaded"`, `"albedo"`, `"normal"`, `"roughness"`,
- `"metallic"`, `"ao"`, `"uv"`, `"sheen"`, `"clearcoat"`), matching ASCII case-insensitively.
+ `"metallic"`, `"ao"`, `"uv"`, `"sheen"`, `"clearcoat"`, `"anisotropy"`, `"specular"`,
+ `"transmission"`, `"thickness"`), matching ASCII case-insensitively.
 
  @param name : "Preview channel name"
 
@@ -261,6 +276,17 @@ fn PreviewChannel? parse_channel(String name) => @pool()
 		case "clearcoat":
 		case "coat":
 			return CLEARCOAT;
+		case "anisotropy":
+		case "aniso":
+			return ANISOTROPY;
+		case "specular":
+		case "spec":
+			return SPECULAR;
+		case "transmission":
+		case "trans":
+			return TRANSMISSION;
+		case "thickness":
+			return THICKNESS;
 		default:
 			return RENDER_INVALID_CHANNEL~;
 	}
@@ -308,7 +334,24 @@ fn LinearMaterial make_linear_material(MaterialDef mat) @private
 	float ior = mat.effective_ior();
 	if (!math::is_finite(ior) || ior < 1.0f) ior = 1.5f;
 	float f0_d = ior_to_f0(ior);
-	Vec3f f0 = (Vec3f){ f0_d, f0_d, f0_d } * (1.0f - metallic) + albedo * metallic;
+
+	float spec_factor = 1.0f;
+	Vec3f spec_color = { 1.0f, 1.0f, 1.0f };
+	if (mat.has_specular)
+	{
+		spec_factor = math::is_finite(mat.specular) ? math::clamp(mat.specular, 0.0f, 1.0f) : 1.0f;
+		spec_color = {
+			kmath::srgb_to_linear(mat.specular_color.x),
+			kmath::srgb_to_linear(mat.specular_color.y),
+			kmath::srgb_to_linear(mat.specular_color.z),
+		};
+	}
+	Vec3f dielectric_f0 = {
+		math::min(f0_d * spec_color.x, 1.0f) * spec_factor,
+		math::min(f0_d * spec_color.y, 1.0f) * spec_factor,
+		math::min(f0_d * spec_color.z, 1.0f) * spec_factor,
+	};
+	Vec3f f0 = dielectric_f0 * (1.0f - metallic) + albedo * metallic;
 
 	Vec3f emissive = { 0, 0, 0 };
 	if (mat.emissive_strength > 0.0f)
@@ -326,6 +369,27 @@ fn LinearMaterial make_linear_material(MaterialDef mat) @private
 		kmath::srgb_to_linear(mat.sheen_color.z),
 	};
 
+	float aniso = math::is_finite(mat.anisotropy) ? math::clamp(mat.anisotropy, 0.0f, 1.0f) : 0.0f;
+	float aniso_rot = math::is_finite(mat.anisotropy_rotation) ? mat.anisotropy_rotation : 0.0f;
+	Vec2f aniso_dir = aniso_rot != 0.0f
+		? (Vec2f){ math::cos(aniso_rot), math::sin(aniso_rot) }
+		: (Vec2f){ 1.0f, 0.0f };
+
+	float transmission = math::is_finite(mat.transmission) ? math::clamp(mat.transmission, 0.0f, 1.0f) : 0.0f;
+	float thickness = (math::is_finite(mat.thickness) && mat.thickness > 0.0f) ? mat.thickness : 0.0f;
+	float atten_dist = (math::is_finite(mat.attenuation_distance) && mat.attenuation_distance > 0.0f)
+		? mat.attenuation_distance : 0.0f;
+	Vec3f atten_color = { 1.0f, 1.0f, 1.0f };
+	if (mat.has_volume)
+	{
+		atten_color = {
+			kmath::srgb_to_linear(mat.attenuation_color.x),
+			kmath::srgb_to_linear(mat.attenuation_color.y),
+			kmath::srgb_to_linear(mat.attenuation_color.z),
+		};
+	}
+	float dispersion = (math::is_finite(mat.dispersion) && mat.dispersion > 0.0f) ? mat.dispersion : 0.0f;
+
 	return {
 		.albedo = albedo,
 		.albedo_srgb = albedo_srgb,
@@ -337,6 +401,16 @@ fn LinearMaterial make_linear_material(MaterialDef mat) @private
 		.clearcoat = math::clamp(mat.clearcoat, 0.0f, 1.0f),
 		.clearcoat_roughness = math::clamp(mat.clearcoat_roughness, 0.0f, 1.0f),
 		.ior = ior,
+		.specular_factor = spec_factor,
+		.specular_color = spec_color,
+		.f90_dielectric = spec_factor,
+		.anisotropy = aniso,
+		.aniso_dir = aniso_dir,
+		.transmission = transmission,
+		.thickness = thickness,
+		.attenuation_distance = atten_dist,
+		.attenuation_color = atten_color,
+		.dispersion = dispersion,
 		.metallic = metallic,
 		.roughness = roughness,
 		.raw_roughness = raw_roughness,
@@ -735,6 +809,33 @@ fn Vec4f sample_rgba_bilinear(char[] buf, uint w, uint h, Vec2f uv, bool wrap = 
 	};
 }
 
+fn void build_tangent_frame(
+	Vec3f n,
+	Vec3f tan_xyz,
+	float tan_w,
+	bool flipped,
+	Vec3f* out_t,
+	Vec3f* out_b) @private @inline
+{
+	Vec3f t_ortho = kmath::vec3f_safe_norm(tan_xyz - n * n.dot(tan_xyz));
+	if (t_ortho.dot(t_ortho) < 0.5f)
+	{
+		Vec4f fb = fallback_tangent_for_normal(n);
+		t_ortho = { fb.x, fb.y, fb.z };
+	}
+	float sign = tan_w < 0.0f ? -1.0f : 1.0f;
+	if (flipped) sign = -sign;
+	Vec3f bitan = kmath::vec3f_safe_norm(n.cross(t_ortho) * sign);
+	if (bitan.dot(bitan) < 0.5f)
+	{
+		Vec4f fb = fallback_tangent_for_normal(n);
+		t_ortho = { fb.x, fb.y, fb.z };
+		bitan = kmath::vec3f_safe_norm(n.cross(t_ortho) * sign);
+	}
+	*out_t = t_ortho;
+	*out_b = bitan;
+}
+
 fn Vec3f sample_world_normal_from(
 	char[] norm_buf,
 	uint w,
@@ -755,15 +856,9 @@ fn Vec3f sample_world_normal_from(
 	});
 	if (tn.dot(tn) < 0.5f) return normal;
 
-	Vec3f t_ortho = kmath::vec3f_safe_norm(tan_xyz - normal * normal.dot(tan_xyz));
-	if (t_ortho.dot(t_ortho) < 0.5f)
-	{
-		Vec4f fb = fallback_tangent_for_normal(normal);
-		t_ortho = { fb.x, fb.y, fb.z };
-	}
-	float sign = tan_w < 0.0f ? -1.0f : 1.0f;
-	if (flipped) sign = -sign;
-	Vec3f bitan = kmath::vec3f_safe_norm(normal.cross(t_ortho) * sign);
+	Vec3f t_ortho;
+	Vec3f bitan;
+	build_tangent_frame(normal, tan_xyz, tan_w, flipped, &t_ortho, &bitan);
 	Vec3f world_n = kmath::vec3f_safe_norm(t_ortho * tn.x + bitan * tn.y + normal * tn.z);
 	if (world_n.dot(world_n) < 0.5f) return normal;
 	return world_n;
@@ -818,12 +913,24 @@ fn Vec3f sample_studio_env(Vec3f refl, float roughness) @private @inline
 	return env;
 }
 
+fn Vec3f refract_dir(Vec3f i_vec, Vec3f n_vec, float eta) @private @inline
+{
+	float cos_i = math::clamp(n_vec.dot(i_vec), -1.0f, 1.0f);
+	float k = 1.0f - eta * eta * (1.0f - cos_i * cos_i);
+	if (k < 0.0f) return i_vec;
+	Vec3f r = i_vec * eta - n_vec * (eta * cos_i + math::sqrt(k));
+	Vec3f rn = kmath::vec3f_safe_norm(r);
+	return rn.dot(rn) > 0.5f ? rn : i_vec;
+}
+
 fn Vec3f shade_pbr(
 	Camera* cam,
 	LinearMaterial* mat,
 	Vec3f world_pos,
 	Vec3f n,
 	Vec3f coat_n,
+	Vec3f t_ortho,
+	Vec3f bitan,
 	float ao = 1.0f) @private @inline
 {
 	if (mat.unlit) return mat.albedo_srgb;
@@ -832,6 +939,37 @@ fn Vec3f shade_pbr(
 	float n_dot_v = math::clamp(n.dot(v), 1e-4f, 1.0f);
 	float k = mat.k_direct;
 	float g_v = n_dot_v / (n_dot_v * (1.0f - k) + k);
+
+	float f90_s = mat.f90_dielectric < 1.0f
+		? (mat.metallic + mat.f90_dielectric * (1.0f - mat.metallic))
+		: 1.0f;
+	Vec3f f90 = { f90_s, f90_s, f90_s };
+
+	bool has_aniso = mat.anisotropy > 1e-5f;
+	Vec3f t_a = t_ortho;
+	Vec3f b_a = bitan;
+	float alpha_t = 0.0f;
+	float alpha_b = 0.0f;
+	float alpha_t2 = 0.0f;
+	float alpha_b2 = 0.0f;
+	float tv = 0.0f;
+	float bv = 0.0f;
+	if (has_aniso)
+	{
+		t_a = kmath::vec3f_safe_norm(t_ortho * mat.aniso_dir.x + bitan * mat.aniso_dir.y);
+		if (t_a.dot(t_a) < 0.5f) t_a = t_ortho;
+		b_a = kmath::vec3f_safe_norm(n.cross(t_a));
+		if (b_a.dot(b_a) < 0.5f) b_a = bitan;
+		alpha_b = math::max(mat.roughness * mat.roughness, 0.002f);
+		alpha_t = math::max(kmath::lerp_f(alpha_b, 1.0f, mat.anisotropy), 0.002f);
+		alpha_t2 = alpha_t * alpha_t;
+		alpha_b2 = alpha_b * alpha_b;
+		tv = t_a.dot(v);
+		bv = b_a.dot(v);
+	}
+
+	float trans_w = (mat.metallic < 0.999f) ? math::clamp(mat.transmission, 0.0f, 1.0f) : 0.0f;
+	bool has_trans = trans_w > 1e-5f;
 
 	float max_sheen = math::clamp(
 		math::max(mat.sheen_color.x, math::max(mat.sheen_color.y, mat.sheen_color.z)),
@@ -883,17 +1021,35 @@ fn Vec3f shade_pbr(
 		if (n_dot_l > 0.0f)
 		{
 			float n_dot_h = math::clamp(n.dot(h), 0.0f, 1.0f);
+			Vec3f fresnel = mat.f0 + (f90 - mat.f0) * f5;
 
-			float denom = n_dot_h * n_dot_h * (mat.alpha2 - 1.0f) + 1.0f;
-			float d = mat.alpha2 / ((float)math::PI * denom * denom + 1e-7f);
-			float g_l = n_dot_l / (n_dot_l * (1.0f - k) + k);
-			float g = g_v * g_l;
+			Vec3f spec;
+			if (has_aniso)
+			{
+				float th = t_a.dot(h);
+				float bh = b_a.dot(h);
+				float d_term = (th * th) / alpha_t2 + (bh * bh) / alpha_b2 + n_dot_h * n_dot_h;
+				float d = 1.0f / ((float)math::PI * alpha_t * alpha_b * d_term * d_term + 1e-7f);
 
-			Vec3f fresnel = mat.f0 + ((Vec3f){ 1.0f, 1.0f, 1.0f } - mat.f0) * f5;
+				float tl = t_a.dot(light.dir);
+				float bl = b_a.dot(light.dir);
+				float lambda_v = n_dot_l * math::sqrt(alpha_t2 * tv * tv + alpha_b2 * bv * bv + n_dot_v * n_dot_v);
+				float lambda_l = n_dot_v * math::sqrt(alpha_t2 * tl * tl + alpha_b2 * bl * bl + n_dot_l * n_dot_l);
+				float vis = 0.5f / math::max(lambda_v + lambda_l, 1e-5f);
+				spec = fresnel * (d * vis);
+			}
+			else
+			{
+				float denom = n_dot_h * n_dot_h * (mat.alpha2 - 1.0f) + 1.0f;
+				float d = mat.alpha2 / ((float)math::PI * denom * denom + 1e-7f);
+				float g_l = n_dot_l / (n_dot_l * (1.0f - k) + k);
+				float g = g_v * g_l;
+				spec = fresnel * (d * g / (4.0f * n_dot_v * n_dot_l + 1e-5f));
+			}
 
-			Vec3f spec = fresnel * (d * g / (4.0f * n_dot_v * n_dot_l + 1e-5f));
 			Vec3f k_d = ((Vec3f){ 1.0f, 1.0f, 1.0f } - fresnel) * (1.0f - mat.metallic);
 			Vec3f diff = k_d * mat.albedo * (1.0f / (float)math::PI);
+			if (has_trans) diff = diff * (1.0f - trans_w);
 
 			Vec3f base_brdf = diff + spec;
 			if (has_sheen)
@@ -932,6 +1088,7 @@ fn Vec3f shade_pbr(
 	// Studio hemisphere softbox diffuse + analytic specular reflection so metals catch highlights.
 	float hemi = math::clamp(n.y * 0.5f + 0.5f, 0.0f, 1.0f);
 	Vec3f amb_diff = (ENV_GND_COL + (ENV_SKY_COL - ENV_GND_COL) * hemi) * mat.diffuse_color;
+	if (has_trans) amb_diff = amb_diff * (1.0f - trans_w);
 
 	Vec3f refl = n * (2.0f * n.dot(v)) - v;
 	Vec3f env = sample_studio_env(refl, mat.roughness);
@@ -939,7 +1096,7 @@ fn Vec3f shade_pbr(
 	float nv_om = 1.0f - n_dot_v;
 	float nv2 = nv_om * nv_om;
 	float nv5 = nv2 * nv2 * nv_om;
-	float max_r = 1.0f - mat.roughness;
+	float max_r = (1.0f - mat.roughness) * f90_s;
 	Vec3f max_f = {
 		math::max(max_r, mat.f0.x),
 		math::max(max_r, mat.f0.y),
@@ -950,6 +1107,48 @@ fn Vec3f shade_pbr(
 
 	float ao_clamped = math::clamp(ao, 0.0f, 1.0f);
 	Vec3f amb_total = (amb_diff + amb_spec) * ao_clamped;
+
+	if (has_trans)
+	{
+		Vec3f vol_atten = { 1.0f, 1.0f, 1.0f };
+		if (mat.thickness > 1e-5f && mat.attenuation_distance > 1e-5f)
+		{
+			float ratio = math::min(mat.thickness / mat.attenuation_distance, 32.0f);
+			vol_atten = {
+				math::pow(math::clamp(mat.attenuation_color.x, 1e-4f, 1.0f), ratio),
+				math::pow(math::clamp(mat.attenuation_color.y, 1e-4f, 1.0f), ratio),
+				math::pow(math::clamp(mat.attenuation_color.z, 1e-4f, 1.0f), ratio),
+			};
+		}
+
+		Vec3f i_vec = -v;
+		float ior_base = math::max(mat.ior, 1.0f);
+		const Vec3f TRANS_BACKDROP = { 0.16f, 0.18f, 0.22f };
+		Vec3f trans_env;
+		if (mat.dispersion > 1e-5f)
+		{
+			float delta = math::min(mat.dispersion * (ior_base - 1.0f) * 0.08f, 0.25f);
+			float ior_r = math::max(1.01f, ior_base - delta);
+			float ior_g = ior_base;
+			float ior_b = ior_base + delta;
+			Vec3f rr = refract_dir(i_vec, n, 1.0f / ior_r);
+			Vec3f rg = refract_dir(i_vec, n, 1.0f / ior_g);
+			Vec3f rb = refract_dir(i_vec, n, 1.0f / ior_b);
+			Vec3f er = sample_studio_env(rr, mat.roughness) + TRANS_BACKDROP;
+			Vec3f eg = sample_studio_env(rg, mat.roughness) + TRANS_BACKDROP;
+			Vec3f eb = sample_studio_env(rb, mat.roughness) + TRANS_BACKDROP;
+			trans_env = { er.x, eg.y, eb.z };
+		}
+		else
+		{
+			Vec3f refr = refract_dir(i_vec, n, 1.0f / ior_base);
+			trans_env = sample_studio_env(refr, mat.roughness) + TRANS_BACKDROP;
+		}
+
+		Vec3f trans_col = trans_env * mat.albedo * vol_atten * ((Vec3f){ 1.0f, 1.0f, 1.0f } - amb_fresnel)
+			* (1.0f - mat.metallic) * trans_w;
+		amb_total += trans_col;
+	}
 
 	if (has_sheen)
 	{
@@ -997,7 +1196,13 @@ fn Vec3f shade_fragment(
 	switch (channel)
 	{
 		case SHADED:
-			if (btex == null) return shade_pbr(cam, mat, world_pos, normal, normal, 1.0f);
+			if (btex == null)
+			{
+				Vec3f t_ortho;
+				Vec3f bitan;
+				build_tangent_frame(normal, tan_xyz, tan_w, flipped, &t_ortho, &bitan);
+				return shade_pbr(cam, mat, world_pos, normal, normal, t_ortho, bitan, 1.0f);
+			}
 
 			Vec4f alb_srgb = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, tuv, wrap);
 			Vec3f orm = sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, tuv, wrap);
@@ -1061,9 +1266,97 @@ fn Vec3f shade_fragment(
 				clearcoat_rough = math::clamp(btex.clearcoat_roughness_factor, 0.0f, 1.0f);
 			}
 
+			float aniso = 0.0f;
+			Vec2f aniso_dir = { 1.0f, 0.0f };
+			if (btex.has_anisotropy_texture && btex.anisotropy_rgb.len >= (sz)btex.width * (sz)btex.height * 3)
+			{
+				Vec3f a_tex = sample_rgb_bilinear(btex.anisotropy_rgb, btex.width, btex.height, tuv, wrap);
+				float dx = a_tex.x * 2.0f - 1.0f;
+				float dy = a_tex.y * 2.0f - 1.0f;
+				float len_sq = dx * dx + dy * dy;
+				if (len_sq > 1e-6f)
+				{
+					float inv_len = 1.0f / math::sqrt(len_sq);
+					aniso_dir = { dx * inv_len, dy * inv_len };
+				}
+				aniso = math::clamp(a_tex.z, 0.0f, 1.0f);
+			}
+			else if (btex.has_anisotropy)
+			{
+				aniso = math::is_finite(btex.anisotropy_strength) ? math::clamp(btex.anisotropy_strength, 0.0f, 1.0f) : 0.0f;
+				float rot = math::is_finite(btex.anisotropy_rotation) ? btex.anisotropy_rotation : 0.0f;
+				if (rot != 0.0f) aniso_dir = { math::cos(rot), math::sin(rot) };
+			}
+
+			float spec_factor = 1.0f;
+			Vec3f spec_color = { 1.0f, 1.0f, 1.0f };
+			if (btex.has_specular_texture && btex.specular_rgba.len >= (sz)btex.width * (sz)btex.height * 4)
+			{
+				Vec4f sp_tex = sample_rgba_bilinear(btex.specular_rgba, btex.width, btex.height, tuv, wrap);
+				spec_color = {
+					kmath::srgb_to_linear(sp_tex.x),
+					kmath::srgb_to_linear(sp_tex.y),
+					kmath::srgb_to_linear(sp_tex.z),
+				};
+				spec_factor = math::clamp(sp_tex.w, 0.0f, 1.0f);
+			}
+			else if (btex.has_specular)
+			{
+				spec_factor = math::is_finite(btex.specular_factor) ? math::clamp(btex.specular_factor, 0.0f, 1.0f) : 1.0f;
+				spec_color = {
+					kmath::srgb_to_linear(btex.specular_color_factor.x),
+					kmath::srgb_to_linear(btex.specular_color_factor.y),
+					kmath::srgb_to_linear(btex.specular_color_factor.z),
+				};
+			}
+
+			float transmission = 0.0f;
+			float thickness = 0.0f;
+			bool has_tv_buf = btex.transmission_volume_rgb.len >= (sz)btex.width * (sz)btex.height * 3;
+			Vec3f tv_tex = { 0.0f, 0.0f, 0.0f };
+			if (has_tv_buf && (btex.has_transmission_texture || btex.has_thickness_texture))
+			{
+				tv_tex = sample_rgb_bilinear(btex.transmission_volume_rgb, btex.width, btex.height, tuv, wrap);
+			}
+			if (btex.has_transmission_texture && has_tv_buf)
+			{
+				transmission = math::clamp(tv_tex.x, 0.0f, 1.0f);
+			}
+			else if (btex.has_transmission)
+			{
+				transmission = math::is_finite(btex.transmission_factor) ? math::clamp(btex.transmission_factor, 0.0f, 1.0f) : 0.0f;
+			}
+			if (btex.has_thickness_texture && has_tv_buf)
+			{
+				float tf = (math::is_finite(btex.thickness_factor) && btex.thickness_factor > 0.0f) ? btex.thickness_factor : 0.0f;
+				thickness = math::clamp(tv_tex.y, 0.0f, 1.0f) * tf;
+			}
+			else if (btex.has_volume)
+			{
+				thickness = (math::is_finite(btex.thickness_factor) && btex.thickness_factor > 0.0f) ? btex.thickness_factor : 0.0f;
+			}
+
+			float atten_dist = (btex.has_volume && math::is_finite(btex.attenuation_distance) && btex.attenuation_distance > 0.0f)
+				? btex.attenuation_distance : 0.0f;
+			Vec3f atten_color = { 1.0f, 1.0f, 1.0f };
+			if (btex.has_volume)
+			{
+				atten_color = {
+					kmath::srgb_to_linear(btex.attenuation_color.x),
+					kmath::srgb_to_linear(btex.attenuation_color.y),
+					kmath::srgb_to_linear(btex.attenuation_color.z),
+				};
+			}
+			float dispersion = (math::is_finite(btex.dispersion) && btex.dispersion > 0.0f) ? btex.dispersion : 0.0f;
+
 			float ior = btex.has_ior ? btex.ior : 1.5f;
 			if (!math::is_finite(ior) || ior < 1.0f) ior = 1.5f;
 			float f0_d = ior_to_f0(ior);
+			Vec3f dielectric_f0 = {
+				math::min(f0_d * spec_color.x, 1.0f) * spec_factor,
+				math::min(f0_d * spec_color.y, 1.0f) * spec_factor,
+				math::min(f0_d * spec_color.z, 1.0f) * spec_factor,
+			};
 
 			// Per KHR_materials_clearcoat, unmapped clearcoat uses the smooth geometric normal, not base bump.
 			Vec3f coat_n = (btex.has_clearcoat_normal && btex.clearcoat_normal_rgb.len >= (sz)btex.width * (sz)btex.height * 3)
@@ -1073,7 +1366,7 @@ fn Vec3f shade_fragment(
 			LinearMaterial px_mat = {
 				.albedo = lin_albedo,
 				.albedo_srgb = { alb_srgb.x, alb_srgb.y, alb_srgb.z },
-				.f0 = (Vec3f){ f0_d, f0_d, f0_d } * (1.0f - metal) + lin_albedo * metal,
+				.f0 = dielectric_f0 * (1.0f - metal) + lin_albedo * metal,
 				.diffuse_color = lin_albedo * (1.0f - metal),
 				.emissive = emissive,
 				.sheen_color = sheen_col,
@@ -1081,6 +1374,16 @@ fn Vec3f shade_fragment(
 				.clearcoat = clearcoat,
 				.clearcoat_roughness = clearcoat_rough,
 				.ior = ior,
+				.specular_factor = spec_factor,
+				.specular_color = spec_color,
+				.f90_dielectric = spec_factor,
+				.anisotropy = aniso,
+				.aniso_dir = aniso_dir,
+				.transmission = transmission,
+				.thickness = thickness,
+				.attenuation_distance = atten_dist,
+				.attenuation_color = atten_color,
+				.dispersion = dispersion,
 				.metallic = metal,
 				.roughness = rough,
 				.raw_roughness = orm.y,
@@ -1089,7 +1392,10 @@ fn Vec3f shade_fragment(
 				.double_sided = mat.double_sided,
 				.unlit = btex.unlit,
 			};
-			return shade_pbr(cam, &px_mat, world_pos, world_n, coat_n, orm.x);
+			Vec3f t_ortho;
+			Vec3f bitan;
+			build_tangent_frame(world_n, tan_xyz, tan_w, flipped, &t_ortho, &bitan);
+			return shade_pbr(cam, &px_mat, world_pos, world_n, coat_n, t_ortho, bitan, orm.x);
 
 		case ALBEDO:
 			if (btex != null)
@@ -1177,6 +1483,92 @@ fn Vec3f shade_fragment(
 				cc = mat.clearcoat;
 			}
 			return { cc, cc, cc };
+
+		case ANISOTROPY:
+			if (btex != null)
+			{
+				if (btex.has_anisotropy_texture && btex.anisotropy_rgb.len >= (sz)btex.width * (sz)btex.height * 3)
+				{
+					return sample_rgb_bilinear(btex.anisotropy_rgb, btex.width, btex.height, tuv, wrap);
+				}
+				if (btex.has_anisotropy)
+				{
+					float rot = math::is_finite(btex.anisotropy_rotation) ? btex.anisotropy_rotation : 0.0f;
+					float dx = rot != 0.0f ? math::cos(rot) : 1.0f;
+					float dy = rot != 0.0f ? math::sin(rot) : 0.0f;
+					float s = math::is_finite(btex.anisotropy_strength) ? math::clamp(btex.anisotropy_strength, 0.0f, 1.0f) : 0.0f;
+					return { dx * 0.5f + 0.5f, dy * 0.5f + 0.5f, s };
+				}
+				return { 1.0f, 0.5f, 0.0f };
+			}
+			return {
+				math::clamp(mat.aniso_dir.x * 0.5f + 0.5f, 0.0f, 1.0f),
+				math::clamp(mat.aniso_dir.y * 0.5f + 0.5f, 0.0f, 1.0f),
+				math::clamp(mat.anisotropy, 0.0f, 1.0f),
+			};
+
+		case SPECULAR:
+			if (btex != null)
+			{
+				if (btex.has_specular_texture && btex.specular_rgba.len >= (sz)btex.width * (sz)btex.height * 4)
+				{
+					Vec4f sp = sample_rgba_bilinear(btex.specular_rgba, btex.width, btex.height, tuv, wrap);
+					return (Vec3f){ sp.x, sp.y, sp.z } * sp.w;
+				}
+				if (btex.has_specular)
+				{
+					float sf = math::is_finite(btex.specular_factor) ? math::clamp(btex.specular_factor, 0.0f, 1.0f) : 1.0f;
+					return (Vec3f){
+						math::clamp(btex.specular_color_factor.x, 0.0f, 1.0f),
+						math::clamp(btex.specular_color_factor.y, 0.0f, 1.0f),
+						math::clamp(btex.specular_color_factor.z, 0.0f, 1.0f),
+					} * sf;
+				}
+				return { 1.0f, 1.0f, 1.0f };
+			}
+			return (Vec3f){
+				kmath::linear_to_srgb(mat.specular_color.x),
+				kmath::linear_to_srgb(mat.specular_color.y),
+				kmath::linear_to_srgb(mat.specular_color.z),
+			} * mat.specular_factor;
+
+		case TRANSMISSION:
+			float tr = 0.0f;
+			if (btex != null)
+			{
+				if (btex.has_transmission_texture && btex.transmission_volume_rgb.len >= (sz)btex.width * (sz)btex.height * 3)
+				{
+					tr = sample_rgb_bilinear(btex.transmission_volume_rgb, btex.width, btex.height, tuv, wrap).x;
+				}
+				else if (btex.has_transmission)
+				{
+					tr = math::is_finite(btex.transmission_factor) ? math::clamp(btex.transmission_factor, 0.0f, 1.0f) : 0.0f;
+				}
+			}
+			else
+			{
+				tr = mat.transmission;
+			}
+			return { tr, tr, tr };
+
+		case THICKNESS:
+			float th = 0.0f;
+			if (btex != null)
+			{
+				if (btex.has_thickness_texture && btex.transmission_volume_rgb.len >= (sz)btex.width * (sz)btex.height * 3)
+				{
+					th = sample_rgb_bilinear(btex.transmission_volume_rgb, btex.width, btex.height, tuv, wrap).y;
+				}
+				else if (btex.has_volume)
+				{
+					th = math::is_finite(btex.thickness_factor) ? math::clamp(btex.thickness_factor, 0.0f, 1.0f) : 0.0f;
+				}
+			}
+			else
+			{
+				th = math::clamp(mat.thickness, 0.0f, 1.0f);
+			}
+			return { th, th, th };
 	}
 }
 
@@ -1255,7 +1647,7 @@ fn void rasterize_triangle(
 	Vec3f n2 = flipped ? -v2.normal : v2.normal;
 
 	float inv_area = 1.0f / area;
-	bool need_uv_tan = btex != null || channel == UV;
+	bool need_uv_tan = btex != null || channel == UV || (channel == SHADED && mat.anisotropy > 1e-5f);
 
 	// Precompute perspective-weighted attributes once per triangle.
 	Vec3f n0_w = n0 * v0.inv_z;

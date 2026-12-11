@@ -367,6 +367,10 @@ enum TexLayerKind : char
 	ALPHA,
 	SHEEN,
 	CLEARCOAT,
+	ANISOTROPY,
+	SPECULAR,
+	TRANSMISSION,
+	VOLUME,
 	IMAGE,
 	MAT_COPY,
 	MAT_BLEND,
@@ -435,6 +439,18 @@ struct TexLayer
 	TexExprRef clearcoat_rough;
 	<* Clearcoat micro-height feeding optional clearcoat normal map (`clearcoat_bump` / `bump`). *>
 	TexExprRef clearcoat_bump;
+	<* Anisotropy strength (`anisotropy` / `strength`). *>
+	TexExprRef anisotropy;
+	<* Anisotropy rotation in degrees (`anisotropy_rot` / `rot`; VM converts to radians). *>
+	TexExprRef anisotropy_rot;
+	<* Dielectric specular factor (`specular` / `factor`). *>
+	TexExprRef specular;
+	<* Display sRGB dielectric specular color (`specular_color` / `color`). *>
+	TexColorVal specular_color;
+	<* Optical transmission factor (`transmission` / `factor`). *>
+	TexExprRef transmission;
+	<* Volume thickness in meters (`thickness`). *>
+	TexExprRef thickness;
 	<* Pattern frequency or preset scale (`scale`). *>
 	TexExprRef scale;
 	<* Secondary pattern parameter (`pos` for stripe, `mortar` for bricks, `gap` for hex, `width` for panel_lines). *>
@@ -498,6 +514,22 @@ struct TexProgram
 	bool uses_clearcoat;
 	<* True when any stage assigns clearcoat micro-height, enabling clearcoat normal synthesis. *>
 	bool uses_clearcoat_bump;
+	<* True when any stage assigns anisotropy properties, enabling anisotropy evaluation/packing. *>
+	bool uses_anisotropy;
+	<* True when any stage assigns specular properties, enabling specular evaluation/packing. *>
+	bool uses_specular;
+	<* True when any stage assigns transmission properties, enabling transmission evaluation/packing. *>
+	bool uses_transmission;
+	<* True when any stage assigns volume thickness or attenuation properties. *>
+	bool uses_volume;
+	<* True when `attenuation_color` or `attenuation_distance` was explicitly configured. *>
+	bool has_attenuation;
+	<* Volume attenuation distance in meters (`> 0`; `<= 0` means infinite). *>
+	float attenuation_distance;
+	<* Display sRGB volume attenuation color in `[0, 1]` (default `{1, 1, 1}`). *>
+	Vec3f attenuation_color;
+	<* Chromatic dispersion factor (`>= 0`, default `0.0`). *>
+	float dispersion;
 	<* True when an explicit dielectric IOR was specified on the material. *>
 	bool has_ior;
 	<* Dielectric index of refraction (`>= 1.0`, default `1.5`). *>
@@ -527,6 +559,7 @@ fn void TexProgram.init(&self, Allocator allocator)
 	*self = {};
 	self.allocator = allocator;
 	self.ior = 1.5f;
+	self.attenuation_color = { 1.0f, 1.0f, 1.0f };
 	self.uv_scale = { 1.0f, 1.0f };
 	self.code.init(allocator);
 	self.layers.init(allocator);
@@ -594,6 +627,14 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.uses_sheen = self.uses_sheen;
 	copy.uses_clearcoat = self.uses_clearcoat;
 	copy.uses_clearcoat_bump = self.uses_clearcoat_bump;
+	copy.uses_anisotropy = self.uses_anisotropy;
+	copy.uses_specular = self.uses_specular;
+	copy.uses_transmission = self.uses_transmission;
+	copy.uses_volume = self.uses_volume;
+	copy.has_attenuation = self.has_attenuation;
+	copy.attenuation_distance = self.attenuation_distance;
+	copy.attenuation_color = self.has_attenuation ? self.attenuation_color : (Vec3f){ 1.0f, 1.0f, 1.0f };
+	copy.dispersion = self.dispersion;
 	copy.has_ior = self.has_ior;
 	copy.ior = self.has_ior ? self.ior : (self.ior > 0.0f ? self.ior : 1.5f);
 	copy.unlit = self.unlit;
@@ -701,6 +742,63 @@ fn TexProgram tex_program_from_flat(mesh::MaterialDef mat, Allocator allocator =
 		prog.ior = mat.ior;
 	}
 	prog.unlit = mat.unlit;
+	bool has_aniso = mat.anisotropy > 1e-6f;
+	if (has_aniso || math::abs(mat.anisotropy_rotation) > 1e-6f)
+	{
+		if (has_aniso)
+		{
+			layer.anisotropy = { .valid = true, .is_const = true, .const_val = mat.anisotropy };
+		}
+		if (math::abs(mat.anisotropy_rotation) > 1e-6f)
+		{
+			layer.anisotropy_rot = {
+				.valid = true,
+				.is_const = true,
+				.const_val = (float)kmath::rad_to_deg((double)mat.anisotropy_rotation),
+			};
+		}
+		prog.uses_anisotropy = true;
+	}
+	if (mat.has_specular)
+	{
+		layer.specular = { .valid = true, .is_const = true, .const_val = mat.specular };
+		layer.specular_color = {
+			.valid = true,
+			.const_color = { mat.specular_color.x, mat.specular_color.y, mat.specular_color.z, 1.0f },
+		};
+		prog.uses_specular = true;
+	}
+	if (mat.transmission > 1e-6f)
+	{
+		layer.transmission = { .valid = true, .is_const = true, .const_val = mat.transmission };
+		prog.uses_transmission = true;
+	}
+	if (mat.thickness > 1e-6f)
+	{
+		layer.thickness = { .valid = true, .is_const = true, .const_val = mat.thickness };
+		prog.uses_volume = true;
+	}
+	bool has_att_dist = mat.attenuation_distance > 1e-6f;
+	Vec3f eff_att = mat.effective_attenuation_color();
+	bool has_att_col = mat.has_volume
+		&& (math::abs(eff_att.x - 1.0f) > 1e-5f
+			|| math::abs(eff_att.y - 1.0f) > 1e-5f
+			|| math::abs(eff_att.z - 1.0f) > 1e-5f);
+	if (has_att_dist || has_att_col)
+	{
+		prog.has_attenuation = true;
+		prog.uses_volume = true;
+		prog.attenuation_distance = has_att_dist ? mat.attenuation_distance : 0.0f;
+		prog.attenuation_color = eff_att;
+	}
+	else if (mat.has_volume)
+	{
+		prog.uses_volume = true;
+	}
+	if (mat.dispersion > 1e-6f)
+	{
+		prog.dispersion = mat.dispersion;
+	}
 	prog.layers.push(layer);
 	return prog;
 }
@@ -2510,6 +2608,40 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				{
 					s.clearcoat_bump = eval_scalar_ref(self, layer.clearcoat_bump, ctx, &vm, 0.0f);
 				}
+				if (layer.anisotropy.valid)
+				{
+					s.anisotropy = math::clamp(eval_scalar_ref(self, layer.anisotropy, ctx, &vm, 0.0f), 0.0f, 1.0f);
+				}
+				if (layer.anisotropy_rot.valid)
+				{
+					float deg = eval_scalar_ref(self, layer.anisotropy_rot, ctx, &vm, 0.0f);
+					s.anisotropy_rotation = math::is_finite(deg) ? (float)kmath::deg_to_rad((double)deg) : 0.0f;
+				}
+				if (layer.specular.valid || layer.specular_color.valid)
+				{
+					s.has_specular = true;
+					s.specular = layer.specular.valid
+						? math::clamp(eval_scalar_ref(self, layer.specular, ctx, &vm, 1.0f), 0.0f, 1.0f)
+						: 1.0f;
+					if (layer.specular_color.valid)
+					{
+						Vec4f spc = eval_color_val(self, &layer.specular_color, ctx, &vm, { 1.0f, 1.0f, 1.0f, 1.0f });
+						s.specular_color = clamp_rgb({ spc.x, spc.y, spc.z });
+					}
+					else
+					{
+						s.specular_color = { 1.0f, 1.0f, 1.0f };
+					}
+				}
+				if (layer.transmission.valid)
+				{
+					s.transmission = math::clamp(eval_scalar_ref(self, layer.transmission, ctx, &vm, 0.0f), 0.0f, 1.0f);
+				}
+				if (layer.thickness.valid)
+				{
+					float th = eval_scalar_ref(self, layer.thickness, ctx, &vm, 0.0f);
+					s.thickness = math::is_finite(th) ? math::max(0.0f, th) : 0.0f;
+				}
 
 			case BASE_PRESET:
 				PresetParams pp = layer.preset;
@@ -2563,6 +2695,20 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				s.clearcoat = math::clamp(kmath::lerp_f(s.clearcoat, src.clearcoat, w), 0.0f, 1.0f);
 				s.clearcoat_roughness = math::clamp(kmath::lerp_f(s.clearcoat_roughness, src.clearcoat_roughness, w), 0.0f, 1.0f);
 				s.clearcoat_bump = kmath::lerp_f(s.clearcoat_bump, src.clearcoat_bump, w);
+				s.anisotropy = math::clamp(kmath::lerp_f(s.anisotropy, src.anisotropy, w), 0.0f, 1.0f);
+				s.anisotropy_rotation = kmath::lerp_f(s.anisotropy_rotation, src.anisotropy_rotation, w);
+				if (s.has_specular || src.has_specular)
+				{
+					float sf_a = s.has_specular ? s.specular : 1.0f;
+					float sf_b = src.has_specular ? src.specular : 1.0f;
+					Vec3f sc_a = s.has_specular ? s.specular_color : (Vec3f){ 1.0f, 1.0f, 1.0f };
+					Vec3f sc_b = src.has_specular ? src.specular_color : (Vec3f){ 1.0f, 1.0f, 1.0f };
+					s.specular = math::clamp(kmath::lerp_f(sf_a, sf_b, w), 0.0f, 1.0f);
+					s.specular_color = sc_a.lerp(clamp_rgb(sc_b), w);
+					s.has_specular = true;
+				}
+				s.transmission = math::clamp(kmath::lerp_f(s.transmission, src.transmission, w), 0.0f, 1.0f);
+				s.thickness = math::max(0.0f, kmath::lerp_f(s.thickness, src.thickness, w));
 
 			case LAYER:
 				float raw_m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f)
@@ -2662,6 +2808,47 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				if (layer.clearcoat_bump.valid)
 				{
 					s.clearcoat_bump += eval_scalar_ref(self, layer.clearcoat_bump, ctx, &vm, 0.0f) * w;
+				}
+				if (layer.anisotropy.valid)
+				{
+					float an = math::clamp(eval_scalar_ref(self, layer.anisotropy, ctx, &vm, s.anisotropy), 0.0f, 1.0f);
+					s.anisotropy = kmath::lerp_f(s.anisotropy, an, w);
+				}
+				if (layer.anisotropy_rot.valid)
+				{
+					float deg = eval_scalar_ref(self, layer.anisotropy_rot, ctx, &vm, 0.0f);
+					float rad = math::is_finite(deg) ? (float)kmath::deg_to_rad((double)deg) : s.anisotropy_rotation;
+					s.anisotropy_rotation = kmath::lerp_f(s.anisotropy_rotation, rad, w);
+				}
+				if (layer.specular.valid || layer.specular_color.valid)
+				{
+					if (!s.has_specular)
+					{
+						s.specular = 1.0f;
+						s.specular_color = { 1.0f, 1.0f, 1.0f };
+						s.has_specular = true;
+					}
+					if (layer.specular.valid)
+					{
+						float sf = math::clamp(eval_scalar_ref(self, layer.specular, ctx, &vm, s.specular), 0.0f, 1.0f);
+						s.specular = kmath::lerp_f(s.specular, sf, w);
+					}
+					if (layer.specular_color.valid)
+					{
+						Vec4f spc = eval_color_val(self, &layer.specular_color, ctx, &vm, { s.specular_color.x, s.specular_color.y, s.specular_color.z, 1.0f });
+						s.specular_color = s.specular_color.lerp(clamp_rgb({ spc.x, spc.y, spc.z }), w);
+					}
+				}
+				if (layer.transmission.valid)
+				{
+					float tr = math::clamp(eval_scalar_ref(self, layer.transmission, ctx, &vm, s.transmission), 0.0f, 1.0f);
+					s.transmission = kmath::lerp_f(s.transmission, tr, w);
+				}
+				if (layer.thickness.valid)
+				{
+					float th = eval_scalar_ref(self, layer.thickness, ctx, &vm, s.thickness);
+					float th_clamped = math::is_finite(th) ? math::max(0.0f, th) : s.thickness;
+					s.thickness = kmath::lerp_f(s.thickness, th_clamped, w);
 				}
 
 			case BUMP:
@@ -2946,6 +3133,57 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 					s.clearcoat_bump += eval_scalar_ref(self, layer.clearcoat_bump, ctx, &vm, 0.0f) * m;
 				}
 
+			case ANISOTROPY:
+				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
+				if (m <= 1e-6f) break;
+				float an = math::clamp(eval_scalar_ref(self, layer.anisotropy, ctx, &vm, 0.6f), 0.0f, 1.0f);
+				s.anisotropy = kmath::lerp_f(s.anisotropy, an, m);
+				if (layer.anisotropy_rot.valid)
+				{
+					float deg = eval_scalar_ref(self, layer.anisotropy_rot, ctx, &vm, 0.0f);
+					float rad = math::is_finite(deg) ? (float)kmath::deg_to_rad((double)deg) : s.anisotropy_rotation;
+					s.anisotropy_rotation = kmath::lerp_f(s.anisotropy_rotation, rad, m);
+				}
+
+			case SPECULAR:
+				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
+				if (m <= 1e-6f) break;
+				if (!s.has_specular)
+				{
+					s.specular = 1.0f;
+					s.specular_color = { 1.0f, 1.0f, 1.0f };
+					s.has_specular = true;
+				}
+				if (layer.specular.valid)
+				{
+					float sf = math::clamp(eval_scalar_ref(self, layer.specular, ctx, &vm, 1.0f), 0.0f, 1.0f);
+					s.specular = kmath::lerp_f(s.specular, sf, m);
+				}
+				if (layer.specular_color.valid)
+				{
+					Vec4f spc = eval_color_val(self, &layer.specular_color, ctx, &vm, { 1.0f, 1.0f, 1.0f, 1.0f });
+					s.specular_color = s.specular_color.lerp(clamp_rgb({ spc.x, spc.y, spc.z }), m);
+				}
+
+			case TRANSMISSION:
+				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
+				if (m <= 1e-6f) break;
+				float tr = math::clamp(eval_scalar_ref(self, layer.transmission, ctx, &vm, 1.0f), 0.0f, 1.0f);
+				s.transmission = kmath::lerp_f(s.transmission, tr, m);
+				if (layer.thickness.valid)
+				{
+					float th = eval_scalar_ref(self, layer.thickness, ctx, &vm, s.thickness);
+					float th_clamped = math::is_finite(th) ? math::max(0.0f, th) : s.thickness;
+					s.thickness = kmath::lerp_f(s.thickness, th_clamped, m);
+				}
+
+			case VOLUME:
+				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
+				if (m <= 1e-6f) break;
+				float th = eval_scalar_ref(self, layer.thickness, ctx, &vm, 0.1f);
+				float th_clamped = math::is_finite(th) ? math::max(0.0f, th) : 0.1f;
+				s.thickness = kmath::lerp_f(s.thickness, th_clamped, m);
+
 			case IMAGE:
 				float base_m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
 				if (base_m <= 1e-6f) break;
@@ -2993,5 +3231,19 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 	out.clearcoat = math::is_finite(out.clearcoat) ? math::clamp(out.clearcoat, 0.0f, 1.0f) : 0.0f;
 	out.clearcoat_roughness = math::is_finite(out.clearcoat_roughness) ? math::clamp(out.clearcoat_roughness, 0.0f, 1.0f) : 0.0f;
 	if (!math::is_finite(out.clearcoat_bump)) out.clearcoat_bump = 0.0f;
+	out.anisotropy = math::is_finite(out.anisotropy) ? math::clamp(out.anisotropy, 0.0f, 1.0f) : 0.0f;
+	if (!math::is_finite(out.anisotropy_rotation)) out.anisotropy_rotation = 0.0f;
+	if (!out.has_specular)
+	{
+		out.specular = 1.0f;
+		out.specular_color = { 1.0f, 1.0f, 1.0f };
+	}
+	else
+	{
+		out.specular = math::is_finite(out.specular) ? math::clamp(out.specular, 0.0f, 1.0f) : 1.0f;
+		out.specular_color = clamp_rgb(out.specular_color);
+	}
+	out.transmission = math::is_finite(out.transmission) ? math::clamp(out.transmission, 0.0f, 1.0f) : 0.0f;
+	out.thickness = math::is_finite(out.thickness) ? math::max(0.0f, out.thickness) : 0.0f;
 	return out;
 }

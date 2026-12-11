@@ -83,6 +83,13 @@ struct PbrSample
 	float clearcoat;            // clearcoat intensity in `[0, 1]` (`0` disables clearcoat)
 	float clearcoat_roughness;  // clearcoat roughness in `[0, 1]`
 	float clearcoat_bump;       // scalar micro-height feeding optional clearcoat normal map
+	float anisotropy;           // anisotropy strength in `[0, 1]` (`0` disables anisotropy)
+	float anisotropy_rotation;  // anisotropy rotation in radians CCW from tangent
+	float specular;             // dielectric specular factor in `[0, 1]` (valid when `has_specular`, else `1.0`)
+	Vec3f specular_color;       // display sRGB dielectric specular tint in `[0, 1]` (valid when `has_specular`, else `{1, 1, 1}`)
+	bool has_specular;          // false by default so zero-init presets stay at glTF default specular
+	float transmission;         // diffuse/glass transmission factor in `[0, 1]`
+	float thickness;            // volume thickness in meters (`>= 0`)
 }
 
 <* Optional per-material KTX2 compression preference applied when exporting with `--textures ktx2`. *>
@@ -126,6 +133,26 @@ struct BakedPbrTextures
 	bool has_ior;               // true when explicit non-default IOR was authored
 	float ior;                  // dielectric index of refraction (default `1.5`)
 	bool unlit;                 // `KHR_materials_unlit` shadeless flag
+	bool has_anisotropy;        // true when anisotropy is active (constant factors or `anisotropy_rgb`)
+	bool has_anisotropy_texture;// true when `anisotropy_rgb` carries spatially varying anisotropy
+	float anisotropy_strength;  // `[0, 1]` when constant; `1.0` when textured
+	float anisotropy_rotation;  // radians when constant; `0.0` when textured (baked into RG)
+	char[] anisotropy_rgb;      // optional linear RGB8 (`R=cos(rot)*0.5+0.5`, `G=sin(rot)*0.5+0.5`, `B=strength`)
+	bool has_specular;          // true when non-default specular is active (constant factors or `specular_rgba`)
+	bool has_specular_texture;  // true when `specular_rgba` carries spatially varying specular
+	float specular_factor;      // `[0, 1]` when constant; `1.0` when textured
+	Vec3f specular_color_factor;// display sRGB `[0, 1]` when constant; `{1, 1, 1}` when textured
+	char[] specular_rgba;       // optional shared RGBA8 (`RGB`=sRGB specular color, `A`=linear specular factor)
+	bool has_transmission;      // true when transmission is active (constant factor or `transmission_volume_rgb.R`)
+	bool has_transmission_texture;// true when `transmission_volume_rgb.R` carries spatially varying transmission
+	float transmission_factor;  // `[0, 1]` when constant; `1.0` when `has_transmission_texture`
+	bool has_volume;            // true when volume thickness or attenuation is active
+	bool has_thickness_texture; // true when `transmission_volume_rgb.G` carries normalized thickness
+	float thickness_factor;     // `>= 0` meters (peak thickness when textured, or constant thickness)
+	float attenuation_distance; // `> 0` meters; `<= 0` means infinite
+	Vec3f attenuation_color;    // display sRGB `[0, 1]`, default `{1, 1, 1}`
+	char[] transmission_volume_rgb; // optional shared linear RGB8 (`R`=transmission, `G`=normalized thickness, `B=0`)
+	float dispersion;           // `>= 0` (`> 1e-5` emits `KHR_materials_dispersion`)
 }
 
 <*
@@ -273,6 +300,9 @@ fn void BakedPbrTextures.free(&self)
 	if (self.sheen_rgba.len > 0) alloc::free(self.allocator, self.sheen_rgba);
 	if (self.clearcoat_rgb.len > 0) alloc::free(self.allocator, self.clearcoat_rgb);
 	if (self.clearcoat_normal_rgb.len > 0) alloc::free(self.allocator, self.clearcoat_normal_rgb);
+	if (self.anisotropy_rgb.len > 0) alloc::free(self.allocator, self.anisotropy_rgb);
+	if (self.specular_rgba.len > 0) alloc::free(self.allocator, self.specular_rgba);
+	if (self.transmission_volume_rgb.len > 0) alloc::free(self.allocator, self.transmission_volume_rgb);
 	*self = {};
 }
 
@@ -293,5 +323,12 @@ fn PbrSample default_pbr_sample() @inline
 		.normal_strength = 1.0f,
 		.emissive = { 0, 0, 0 },
 		.emissive_strength = 0.0f,
+		.anisotropy = 0.0f,
+		.anisotropy_rotation = 0.0f,
+		.specular = 1.0f,
+		.specular_color = { 1.0f, 1.0f, 1.0f },
+		.has_specular = false,
+		.transmission = 0.0f,
+		.thickness = 0.0f,
 	};
 }

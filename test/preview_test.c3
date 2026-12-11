@@ -111,6 +111,38 @@ macro void @disk_luma_stats(Image* img, int r_min, int r_max, long* out_sum, int
 	*out_count = count;
 }
 
+macro void @disk_rgb_stats(Image* img, int r_min, int r_max, long* out_r, long* out_g, long* out_b, sz* out_count)
+{
+	long sr = 0;
+	long sg = 0;
+	long sb = 0;
+	sz count = 0;
+	sz bpp = img.bytes_per_pixel();
+	int cx = (int)(img.width / 2);
+	int cy = (int)(img.height / 2);
+	int r_min2 = r_min * r_min;
+	int r_max2 = r_max * r_max;
+	for (uint y = 0; y < img.height; y++)
+	{
+		int dy = (int)y - cy;
+		for (uint x = 0; x < img.width; x++)
+		{
+			int dx = (int)x - cx;
+			int d2 = dx * dx + dy * dy;
+			if (d2 < r_min2 || d2 > r_max2) continue;
+			sz off = ((sz)y * (sz)img.width + (sz)x) * bpp;
+			sr += (long)img.pixels[off + 0];
+			sg += (long)img.pixels[off + 1];
+			sb += (long)img.pixels[off + 2];
+			count++;
+		}
+	}
+	*out_r = sr;
+	*out_g = sg;
+	*out_b = sb;
+	*out_count = count;
+}
+
 macro sz @count_diff_pixels(Image* a, Image* b, int threshold)
 {
 	sz bpp = a.bytes_per_pixel();
@@ -895,4 +927,662 @@ fn void test_parse_and_render_sheen_clearcoat_channels()
 	test::eq(baked_coat_tex.pixels[ctr + 0], (char)180);
 	test::eq(baked_coat_tex.pixels[ctr + 1], (char)180);
 	test::eq(baked_coat_tex.pixels[ctr + 2], (char)180);
+}
+
+fn void test_specular_factor_and_color()
+{
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	MatId mat = scene.upsert_material({
+		.name = "dielectric",
+		.base_color = { 0.08f, 0.08f, 0.08f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.25f,
+	});
+	PolyMesh sphere = mesh::prim_sphere(0.8, 32, 20, mem)!!;
+	sphere.smooth_shading = true;
+	sphere.set_material(mat);
+	scene.set_part("sphere", sphere);
+
+	Image img_def = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_def.free();
+
+	// Explicit default specular matches unset specular bit-for-bit.
+	(void)scene.upsert_material({
+		.name = "dielectric",
+		.base_color = { 0.08f, 0.08f, 0.08f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.25f,
+		.specular = 1.0f,
+		.specular_color = { 1.0f, 1.0f, 1.0f },
+		.has_specular = true,
+	});
+	Image img_one = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_one.free();
+	test::eq(@count_diff_pixels(&img_def, &img_one, 1), (sz)0);
+
+	// `specular = 0` suppresses dielectric specular highlights.
+	(void)scene.upsert_material({
+		.name = "dielectric",
+		.base_color = { 0.08f, 0.08f, 0.08f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.25f,
+		.specular = 0.0f,
+		.specular_color = { 1.0f, 1.0f, 1.0f },
+		.has_specular = true,
+	});
+	Image img_zero = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_zero.free();
+
+	long def_sum;
+	int def_max;
+	sz cnt;
+	long zero_sum;
+	int zero_max;
+	sz cnt2;
+	@disk_luma_stats(&img_def, 0, 45, &def_sum, &def_max, &cnt);
+	@disk_luma_stats(&img_zero, 0, 45, &zero_sum, &zero_max, &cnt2);
+	test::gt(cnt, (sz)5000);
+	test::lt(zero_sum, def_sum);
+	test::gt(def_max, zero_max + 4000);
+
+	// `specular_color` tints dielectric highlights on a neutral dark sphere.
+	(void)scene.upsert_material({
+		.name = "dielectric",
+		.base_color = { 0.08f, 0.08f, 0.08f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.25f,
+		.ior = 2.0f,
+		.has_ior = true,
+		.specular = 1.0f,
+		.specular_color = { 1.0f, 0.05f, 0.05f },
+		.has_specular = true,
+	});
+	Image img_red = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_red.free();
+
+	(void)scene.upsert_material({
+		.name = "dielectric",
+		.base_color = { 0.08f, 0.08f, 0.08f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.25f,
+		.ior = 2.0f,
+		.has_ior = true,
+		.specular = 1.0f,
+		.specular_color = { 0.05f, 0.05f, 1.0f },
+		.has_specular = true,
+	});
+	Image img_blue = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_blue.free();
+
+	long rr;
+	long rg;
+	long rb;
+	sz rcnt;
+	long br;
+	long bg;
+	long bb;
+	sz bcnt;
+	@disk_rgb_stats(&img_red, 0, 32, &rr, &rg, &rb, &rcnt);
+	@disk_rgb_stats(&img_blue, 0, 32, &br, &bg, &bb, &bcnt);
+	test::gt(rcnt, (sz)2500);
+	test::gt(rr, rb + 15000);
+	test::gt(bb, br + 15000);
+	test::gt(rr, br + 15000);
+	test::gt(bb, rb + 15000);
+
+	// Baked `specular_rgba` with alpha=0 also suppresses dielectric specular reflection.
+	PolyMesh sphere_src = mesh::prim_sphere(0.8, 32, 20, mem)!!;
+	defer sphere_src.free();
+	sphere_src.smooth_shading = true;
+	tex::BakedScene baked = @make_baked_scene_for_mesh(&sphere_src, "sphere", mat, 8);
+	defer baked.free();
+	tex::BakedPbrTextures* btex = baked.parts.get_ref(0).textures.get_ref(0);
+	@fill_solid_rgba(btex.albedo_rgba, 20, 20, 20, 255);
+	@fill_solid_rgb(btex.orm_rgb, 255, 64, 0);
+
+	Image baked_def = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_def.free();
+
+	btex.has_specular = true;
+	btex.has_specular_texture = true;
+	btex.specular_rgba = alloc::new_array(mem, char, 8 * 8 * 4);
+	@fill_solid_rgba(btex.specular_rgba, 255, 255, 255, 0);
+	Image baked_zero = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_zero.free();
+
+	long bdef_sum;
+	int bdef_max;
+	long bzero_sum;
+	int bzero_max;
+	@disk_luma_stats(&baked_def, 0, 45, &bdef_sum, &bdef_max, &cnt);
+	@disk_luma_stats(&baked_zero, 0, 45, &bzero_sum, &bzero_max, &cnt2);
+	test::lt(bzero_sum, bdef_sum);
+	test::gt(bdef_max, bzero_max + 4000);
+}
+
+fn void test_anisotropy_unbaked_and_baked()
+{
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	MatId mat = scene.upsert_material({
+		.name = "brushed_metal",
+		.base_color = { 0.85f, 0.85f, 0.88f, 1.0f },
+		.metallic = 0.9f,
+		.roughness = 0.25f,
+	});
+	PolyMesh sphere = mesh::prim_sphere(0.8, 32, 20, mem)!!;
+	sphere.smooth_shading = true;
+	sphere.set_material(mat);
+	scene.set_part("sphere", sphere);
+
+	Image img_iso = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_iso.free();
+
+	(void)scene.upsert_material({
+		.name = "brushed_metal",
+		.base_color = { 0.85f, 0.85f, 0.88f, 1.0f },
+		.metallic = 0.9f,
+		.roughness = 0.25f,
+		.anisotropy = 0.85f,
+		.anisotropy_rotation = 0.0f,
+	});
+	Image img_aniso_0 = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_aniso_0.free();
+
+	(void)scene.upsert_material({
+		.name = "brushed_metal",
+		.base_color = { 0.85f, 0.85f, 0.88f, 1.0f },
+		.metallic = 0.9f,
+		.roughness = 0.25f,
+		.anisotropy = 0.85f,
+		.anisotropy_rotation = (float)math::HALF_PI,
+	});
+	Image img_aniso_90 = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_aniso_90.free();
+
+	test::gt(@count_diff_pixels(&img_iso, &img_aniso_0, 12), (sz)500);
+	test::gt(@count_diff_pixels(&img_aniso_0, &img_aniso_90, 12), (sz)500);
+
+	// Baked `anisotropy_rgb` alters specular lobe and respects tangent-plane direction.
+	PolyMesh sphere_src = mesh::prim_sphere(0.8, 32, 20, mem)!!;
+	defer sphere_src.free();
+	sphere_src.smooth_shading = true;
+	tex::BakedScene baked = @make_baked_scene_for_mesh(&sphere_src, "sphere", mat, 8);
+	defer baked.free();
+	tex::BakedPbrTextures* btex = baked.parts.get_ref(0).textures.get_ref(0);
+	@fill_solid_rgba(btex.albedo_rgba, 217, 217, 224, 255);
+	@fill_solid_rgb(btex.orm_rgb, 255, 64, 230);
+
+	Image baked_iso = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_iso.free();
+
+	btex.has_anisotropy = true;
+	btex.has_anisotropy_texture = true;
+	btex.anisotropy_rgb = alloc::new_array(mem, char, 8 * 8 * 3);
+	@fill_solid_rgb(btex.anisotropy_rgb, 255, 128, 220);
+	Image baked_aniso_0 = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_aniso_0.free();
+
+	@fill_solid_rgb(btex.anisotropy_rgb, 128, 255, 220);
+	Image baked_aniso_90 = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_aniso_90.free();
+
+	test::gt(@count_diff_pixels(&baked_iso, &baked_aniso_0, 12), (sz)500);
+	test::gt(@count_diff_pixels(&baked_aniso_0, &baked_aniso_90, 12), (sz)500);
+}
+
+fn void test_transmission_volume_and_dispersion()
+{
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	MatId mat = scene.upsert_material({
+		.name = "glass",
+		.base_color = { 0.98f, 0.98f, 0.98f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.08f,
+		.ior = 1.5f,
+		.has_ior = true,
+		.transmission = 1.0f,
+		.thickness = 0.02f,
+		.attenuation_distance = 0.5f,
+		.attenuation_color = { 0.15f, 0.92f, 0.25f },
+		.has_volume = true,
+	});
+	PolyMesh sphere = mesh::prim_sphere(0.8, 32, 20, mem)!!;
+	sphere.smooth_shading = true;
+	sphere.set_material(mat);
+	scene.set_part("sphere", sphere);
+
+	Image img_thin = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_thin.free();
+
+	(void)scene.upsert_material({
+		.name = "glass",
+		.base_color = { 0.98f, 0.98f, 0.98f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.08f,
+		.ior = 1.5f,
+		.has_ior = true,
+		.transmission = 1.0f,
+		.thickness = 1.0f,
+		.attenuation_distance = 0.5f,
+		.attenuation_color = { 0.15f, 0.92f, 0.25f },
+		.has_volume = true,
+	});
+	Image img_thick = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_thick.free();
+
+	long thin_sum;
+	int thin_max;
+	sz cnt;
+	long thick_sum;
+	int thick_max;
+	sz cnt2;
+	@disk_luma_stats(&img_thin, 0, 42, &thin_sum, &thin_max, &cnt);
+	@disk_luma_stats(&img_thick, 0, 42, &thick_sum, &thick_max, &cnt2);
+	test::gt(cnt, (sz)4500);
+	test::gt(thin_sum, thick_sum);
+
+	long thin_r;
+	long thin_g;
+	long thin_b;
+	long thick_r;
+	long thick_g;
+	long thick_b;
+	@disk_rgb_stats(&img_thin, 0, 42, &thin_r, &thin_g, &thin_b, &cnt);
+	@disk_rgb_stats(&img_thick, 0, 42, &thick_r, &thick_g, &thick_b, &cnt2);
+	test::gt(thick_g, thick_r + 50000);
+	test::gt(thick_g, thick_b + 50000);
+	test::gt(thin_r, thick_r + 50000);
+
+	// Dispersion shifts RGB refracted rays on high-IOR transmissive gems.
+	(void)scene.upsert_material({
+		.name = "glass",
+		.base_color = { 0.98f, 0.98f, 0.98f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.06f,
+		.ior = 2.4f,
+		.has_ior = true,
+		.transmission = 1.0f,
+		.dispersion = 0.0f,
+	});
+	Image img_nodisp = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_nodisp.free();
+
+	(void)scene.upsert_material({
+		.name = "glass",
+		.base_color = { 0.98f, 0.98f, 0.98f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.06f,
+		.ior = 2.4f,
+		.has_ior = true,
+		.transmission = 1.0f,
+		.dispersion = 3.0f,
+	});
+	Image img_disp = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_disp.free();
+	test::gt(@count_diff_pixels(&img_nodisp, &img_disp, 3), (sz)50);
+
+	// Extreme volume absorption + dispersion stays clean with no NaN corruption.
+	(void)scene.upsert_material({
+		.name = "glass",
+		.base_color = { 0.98f, 0.98f, 0.98f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.06f,
+		.ior = 2.4f,
+		.has_ior = true,
+		.transmission = 1.0f,
+		.thickness = 100.0f,
+		.attenuation_distance = 0.001f,
+		.attenuation_color = { 0.0f, 0.0f, 0.0f },
+		.has_volume = true,
+		.dispersion = 10.0f,
+	});
+	Image img_extreme = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_extreme.free();
+	test::eq(@is_studio_bg(&img_extreme, 2, 2), true);
+	long ext_sum;
+	int ext_max;
+	@disk_luma_stats(&img_extreme, 0, 42, &ext_sum, &ext_max, &cnt);
+	test::gt(ext_max, 15000);
+	test::lt(ext_sum, thick_sum);
+
+	// Baked `transmission_volume_rgb` applies volume absorption tinting.
+	PolyMesh sphere_src = mesh::prim_sphere(0.8, 32, 20, mem)!!;
+	defer sphere_src.free();
+	sphere_src.smooth_shading = true;
+	tex::BakedScene baked = @make_baked_scene_for_mesh(&sphere_src, "sphere", mat, 8);
+	defer baked.free();
+	tex::BakedPbrTextures* btex = baked.parts.get_ref(0).textures.get_ref(0);
+	@fill_solid_rgba(btex.albedo_rgba, 250, 250, 250, 255);
+	@fill_solid_rgb(btex.orm_rgb, 255, 20, 0);
+	btex.has_ior = true;
+	btex.ior = 1.5f;
+	btex.has_transmission = true;
+	btex.has_transmission_texture = true;
+	btex.has_volume = true;
+	btex.has_thickness_texture = true;
+	btex.thickness_factor = 1.0f;
+	btex.attenuation_distance = 0.5f;
+	btex.attenuation_color = { 0.15f, 0.92f, 0.25f };
+	btex.dispersion = 1.5f;
+	btex.transmission_volume_rgb = alloc::new_array(mem, char, 8 * 8 * 3);
+	@fill_solid_rgb(btex.transmission_volume_rgb, 255, 255, 0);
+
+	Image baked_glass = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_glass.free();
+
+	long btr;
+	long btg;
+	long btb;
+	@disk_rgb_stats(&baked_glass, 0, 42, &btr, &btg, &btb, &cnt);
+	test::gt(btg, btr + 50000);
+	test::gt(btg, btb + 50000);
+}
+
+fn void test_parse_and_render_phase2_channels()
+{
+	test::eq(preview::parse_channel("anisotropy")!!, PreviewChannel.ANISOTROPY);
+	test::eq(preview::parse_channel("ANISOTROPY")!!, PreviewChannel.ANISOTROPY);
+	test::eq(preview::parse_channel("aniso")!!, PreviewChannel.ANISOTROPY);
+	test::eq(preview::parse_channel("Aniso")!!, PreviewChannel.ANISOTROPY);
+	test::eq(preview::parse_channel("specular")!!, PreviewChannel.SPECULAR);
+	test::eq(preview::parse_channel("SPECULAR")!!, PreviewChannel.SPECULAR);
+	test::eq(preview::parse_channel("spec")!!, PreviewChannel.SPECULAR);
+	test::eq(preview::parse_channel("Spec")!!, PreviewChannel.SPECULAR);
+	test::eq(preview::parse_channel("transmission")!!, PreviewChannel.TRANSMISSION);
+	test::eq(preview::parse_channel("TRANSMISSION")!!, PreviewChannel.TRANSMISSION);
+	test::eq(preview::parse_channel("trans")!!, PreviewChannel.TRANSMISSION);
+	test::eq(preview::parse_channel("Trans")!!, PreviewChannel.TRANSMISSION);
+	test::eq(preview::parse_channel("thickness")!!, PreviewChannel.THICKNESS);
+	test::eq(preview::parse_channel("THICKNESS")!!, PreviewChannel.THICKNESS);
+
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	MatId mat = scene.upsert_material({
+		.name = "phase2_mat",
+		.base_color = { 0.8f, 0.8f, 0.8f, 1.0f },
+		.roughness = 0.3f,
+		.anisotropy = 0.8f,
+		.anisotropy_rotation = (float)math::HALF_PI,
+		.specular = 0.5f,
+		.specular_color = { 0.8f, 0.4f, 0.2f },
+		.has_specular = true,
+		.transmission = 0.6f,
+		.thickness = 0.4f,
+		.has_volume = true,
+	});
+	scene.set_part("cube", @make_cube({ 0, 0, 0 }, { 0.5, 0.5, 0.5 }, mat));
+
+	Image aniso_img = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.channel = ANISOTROPY,
+	}, mem)!!;
+	defer aniso_img.free();
+	sz bpp = aniso_img.bytes_per_pixel();
+	sz ctr = ((sz)64 * (sz)aniso_img.width + (sz)64) * bpp;
+	test::eq(@is_studio_bg(&aniso_img, 2, 2), true);
+	test::le(math::abs((int)aniso_img.pixels[ctr + 0] - 128), 2);
+	test::le(math::abs((int)aniso_img.pixels[ctr + 1] - 255), 2);
+	test::le(math::abs((int)aniso_img.pixels[ctr + 2] - 204), 2);
+
+	Image spec_img = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.channel = SPECULAR,
+	}, mem)!!;
+	defer spec_img.free();
+	test::eq(@is_studio_bg(&spec_img, 2, 2), true);
+	test::le(math::abs((int)spec_img.pixels[ctr + 0] - 102), 2);
+	test::le(math::abs((int)spec_img.pixels[ctr + 1] - 51), 2);
+	test::le(math::abs((int)spec_img.pixels[ctr + 2] - 26), 2);
+
+	Image trans_img = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.channel = TRANSMISSION,
+	}, mem)!!;
+	defer trans_img.free();
+	test::eq(@is_studio_bg(&trans_img, 2, 2), true);
+	test::eq(trans_img.pixels[ctr + 0], trans_img.pixels[ctr + 1]);
+	test::eq(trans_img.pixels[ctr + 1], trans_img.pixels[ctr + 2]);
+	test::le(math::abs((int)trans_img.pixels[ctr + 0] - 153), 2);
+
+	Image thick_img = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.channel = THICKNESS,
+	}, mem)!!;
+	defer thick_img.free();
+	test::eq(@is_studio_bg(&thick_img, 2, 2), true);
+	test::eq(thick_img.pixels[ctr + 0], thick_img.pixels[ctr + 1]);
+	test::eq(thick_img.pixels[ctr + 1], thick_img.pixels[ctr + 2]);
+	test::le(math::abs((int)thick_img.pixels[ctr + 0] - 102), 2);
+
+	// Baked debug channel sampling (defaults, scalar factors, and texture maps).
+	PolyMesh cube_src = @make_cube({ 0, 0, 0 }, { 0.5, 0.5, 0.5 }, mat);
+	defer cube_src.free();
+	tex::BakedScene baked = @make_baked_scene_for_mesh(&cube_src, "cube", mat, 4);
+	defer baked.free();
+	tex::BakedPbrTextures* btex = baked.parts.get_ref(0).textures.get_ref(0);
+
+	Image baked_spec_def = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = SPECULAR,
+	}, mem)!!;
+	defer baked_spec_def.free();
+	test::eq(baked_spec_def.pixels[ctr + 0], (char)255);
+	test::eq(baked_spec_def.pixels[ctr + 1], (char)255);
+	test::eq(baked_spec_def.pixels[ctr + 2], (char)255);
+
+	btex.has_anisotropy = true;
+	btex.anisotropy_strength = 0.5f;
+	btex.anisotropy_rotation = 0.0f;
+	Image baked_aniso_scalar = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = ANISOTROPY,
+	}, mem)!!;
+	defer baked_aniso_scalar.free();
+	test::eq(baked_aniso_scalar.pixels[ctr + 0], (char)255);
+	test::le(math::abs((int)baked_aniso_scalar.pixels[ctr + 1] - 128), 2);
+	test::le(math::abs((int)baked_aniso_scalar.pixels[ctr + 2] - 128), 2);
+
+	btex.has_anisotropy_texture = true;
+	btex.anisotropy_rgb = alloc::new_array(mem, char, 4 * 4 * 3);
+	@fill_solid_rgb(btex.anisotropy_rgb, 64, 192, 180);
+	Image baked_aniso_tex = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = ANISOTROPY,
+	}, mem)!!;
+	defer baked_aniso_tex.free();
+	test::eq(baked_aniso_tex.pixels[ctr + 0], (char)64);
+	test::eq(baked_aniso_tex.pixels[ctr + 1], (char)192);
+	test::eq(baked_aniso_tex.pixels[ctr + 2], (char)180);
+
+	btex.has_specular = true;
+	btex.specular_factor = 0.5f;
+	btex.specular_color_factor = { 1.0f, 0.5f, 0.0f };
+	Image baked_spec_scalar = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = SPECULAR,
+	}, mem)!!;
+	defer baked_spec_scalar.free();
+	test::le(math::abs((int)baked_spec_scalar.pixels[ctr + 0] - 128), 2);
+	test::le(math::abs((int)baked_spec_scalar.pixels[ctr + 1] - 64), 2);
+	test::eq(baked_spec_scalar.pixels[ctr + 2], (char)0);
+
+	btex.has_specular_texture = true;
+	btex.specular_rgba = alloc::new_array(mem, char, 4 * 4 * 4);
+	@fill_solid_rgba(btex.specular_rgba, 200, 100, 50, 128);
+	Image baked_spec_tex = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = SPECULAR,
+	}, mem)!!;
+	defer baked_spec_tex.free();
+	test::le(math::abs((int)baked_spec_tex.pixels[ctr + 0] - 100), 2);
+	test::le(math::abs((int)baked_spec_tex.pixels[ctr + 1] - 50), 2);
+	test::le(math::abs((int)baked_spec_tex.pixels[ctr + 2] - 25), 2);
+
+	btex.has_transmission = true;
+	btex.transmission_factor = 0.75f;
+	btex.has_volume = true;
+	btex.thickness_factor = 0.3f;
+	Image baked_trans_scalar = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = TRANSMISSION,
+	}, mem)!!;
+	defer baked_trans_scalar.free();
+	test::le(math::abs((int)baked_trans_scalar.pixels[ctr + 0] - 191), 2);
+
+	Image baked_thick_scalar = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = THICKNESS,
+	}, mem)!!;
+	defer baked_thick_scalar.free();
+	test::le(math::abs((int)baked_thick_scalar.pixels[ctr + 0] - 77), 2);
+
+	btex.has_transmission_texture = true;
+	btex.has_thickness_texture = true;
+	btex.transmission_volume_rgb = alloc::new_array(mem, char, 4 * 4 * 3);
+	@fill_solid_rgb(btex.transmission_volume_rgb, 210, 90, 0);
+	Image baked_trans_tex = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = TRANSMISSION,
+	}, mem)!!;
+	defer baked_trans_tex.free();
+	test::eq(baked_trans_tex.pixels[ctr + 0], (char)210);
+	test::eq(baked_trans_tex.pixels[ctr + 1], (char)210);
+	test::eq(baked_trans_tex.pixels[ctr + 2], (char)210);
+
+	Image baked_thick_tex = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = THICKNESS,
+	}, mem)!!;
+	defer baked_thick_tex.free();
+	test::eq(baked_thick_tex.pixels[ctr + 0], (char)90);
+	test::eq(baked_thick_tex.pixels[ctr + 1], (char)90);
+	test::eq(baked_thick_tex.pixels[ctr + 2], (char)90);
 }

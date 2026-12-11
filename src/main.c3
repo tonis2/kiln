@@ -44,7 +44,8 @@ Views:
   quad (default), iso, front, back, right, left, top
 
 Channels:
-  shaded (default), albedo, normal, roughness, metallic, ao, uv
+  shaded (default), albedo, normal, roughness, metallic, ao, uv,
+  sheen, clearcoat, anisotropy, specular, transmission, thickness
 
 Colliders:
   none (default), box, sphere, capsule, convex (quickhull), mesh

@@ -123,6 +123,8 @@ struct TexCompiler @local
 	bool has_ktx_hint_set;
 	bool has_ior_set;
 	bool has_unlit_set;
+	bool has_attenuation_set;
+	bool has_dispersion_set;
 }
 
 // --- Error & stack helpers ---
@@ -652,6 +654,11 @@ fn bool is_material_stage_callee(String name) @local
 		case "clearcoat":
 		case "ior":
 		case "unlit":
+		case "anisotropy":
+		case "specular":
+		case "transmission":
+		case "volume":
+		case "dispersion":
 		case "image":
 		case "tex":
 		case "mat_blend":
@@ -5915,6 +5922,12 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 		relocate_expr_ref(&l.clearcoat, code_base);
 		relocate_expr_ref(&l.clearcoat_rough, code_base);
 		relocate_expr_ref(&l.clearcoat_bump, code_base);
+		relocate_expr_ref(&l.anisotropy, code_base);
+		relocate_expr_ref(&l.anisotropy_rot, code_base);
+		relocate_expr_ref(&l.specular, code_base);
+		relocate_color_val(&l.specular_color, code_base);
+		relocate_expr_ref(&l.transmission, code_base);
+		relocate_expr_ref(&l.thickness, code_base);
 		relocate_expr_ref(&l.scale, code_base);
 		relocate_expr_ref(&l.param_a, code_base);
 		relocate_expr_ref(&l.param_b, code_base);
@@ -5933,6 +5946,22 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 	if (ext.uses_sheen) self.prog.uses_sheen = true;
 	if (ext.uses_clearcoat) self.prog.uses_clearcoat = true;
 	if (ext.uses_clearcoat_bump) self.prog.uses_clearcoat_bump = true;
+	if (ext.uses_anisotropy) self.prog.uses_anisotropy = true;
+	if (ext.uses_specular) self.prog.uses_specular = true;
+	if (ext.uses_transmission) self.prog.uses_transmission = true;
+	if (ext.uses_volume) self.prog.uses_volume = true;
+	if (!self.has_attenuation_set && ext.has_attenuation)
+	{
+		self.prog.has_attenuation = true;
+		self.prog.attenuation_distance = ext.attenuation_distance;
+		self.prog.attenuation_color = ext.attenuation_color;
+		if (dst_mreg == 0u) self.has_attenuation_set = true;
+	}
+	if (!self.has_dispersion_set && ext.dispersion > 1e-6f)
+	{
+		self.prog.dispersion = ext.dispersion;
+		if (dst_mreg == 0u) self.has_dispersion_set = true;
+	}
 	if (!self.has_ior_set && ext.has_ior)
 	{
 		self.prog.has_ior = true;
@@ -6030,6 +6059,68 @@ fn void TexCompiler.emit_flat_material_into(&self, mesh::MaterialDef mat, uint d
 	{
 		self.prog.unlit = true;
 		if (dst_mreg == 0u) self.has_unlit_set = true;
+	}
+	bool has_aniso = mat.anisotropy > 1e-6f;
+	if (has_aniso || math::abs(mat.anisotropy_rotation) > 1e-6f)
+	{
+		if (has_aniso)
+		{
+			layer.anisotropy = { .valid = true, .is_const = true, .const_val = mat.anisotropy };
+		}
+		if (math::abs(mat.anisotropy_rotation) > 1e-6f)
+		{
+			layer.anisotropy_rot = {
+				.valid = true,
+				.is_const = true,
+				.const_val = (float)kmath::rad_to_deg((double)mat.anisotropy_rotation),
+			};
+		}
+		self.prog.uses_anisotropy = true;
+	}
+	if (mat.has_specular)
+	{
+		layer.specular = { .valid = true, .is_const = true, .const_val = mat.specular };
+		layer.specular_color = {
+			.valid = true,
+			.const_color = { mat.specular_color.x, mat.specular_color.y, mat.specular_color.z, 1.0f },
+		};
+		self.prog.uses_specular = true;
+	}
+	if (mat.transmission > 1e-6f)
+	{
+		layer.transmission = { .valid = true, .is_const = true, .const_val = mat.transmission };
+		self.prog.uses_transmission = true;
+	}
+	if (mat.thickness > 1e-6f)
+	{
+		layer.thickness = { .valid = true, .is_const = true, .const_val = mat.thickness };
+		self.prog.uses_volume = true;
+	}
+	bool has_att_dist = mat.attenuation_distance > 1e-6f;
+	Vec3f eff_att = mat.effective_attenuation_color();
+	bool has_att_col = mat.has_volume
+		&& (math::abs(eff_att.x - 1.0f) > 1e-5f
+			|| math::abs(eff_att.y - 1.0f) > 1e-5f
+			|| math::abs(eff_att.z - 1.0f) > 1e-5f);
+	if (has_att_dist || has_att_col)
+	{
+		self.prog.uses_volume = true;
+		if (!self.has_attenuation_set)
+		{
+			self.prog.has_attenuation = true;
+			self.prog.attenuation_distance = has_att_dist ? mat.attenuation_distance : 0.0f;
+			self.prog.attenuation_color = eff_att;
+			if (dst_mreg == 0u) self.has_attenuation_set = true;
+		}
+	}
+	else if (mat.has_volume)
+	{
+		self.prog.uses_volume = true;
+	}
+	if (!self.has_dispersion_set && mat.dispersion > 1e-6f)
+	{
+		self.prog.dispersion = mat.dispersion;
+		if (dst_mreg == 0u) self.has_dispersion_set = true;
 	}
 	self.prog.layers.push(layer);
 }
@@ -6144,6 +6235,39 @@ fn float? TexCompiler.compile_const_ior_arg(&self, lang::ExprId id, String what)
 	return r.const_val;
 }
 
+fn float? TexCompiler.compile_const_pos_float_arg(&self, lang::ExprId id, String what)
+{
+	TexExprRef r = self.compile_scalar(id)!;
+	if (!r.is_const || !math::is_finite(r.const_val) || r.const_val <= 0.0f)
+	{
+		self.fail_fmt(self.ast.expr(id), "%s must be a constant finite number > 0", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	return r.const_val;
+}
+
+fn float? TexCompiler.compile_const_nonneg_float_arg(&self, lang::ExprId id, String what)
+{
+	TexExprRef r = self.compile_scalar(id)!;
+	if (!r.is_const || !math::is_finite(r.const_val) || r.const_val < 0.0f)
+	{
+		self.fail_fmt(self.ast.expr(id), "%s must be a constant finite number >= 0", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	return r.const_val;
+}
+
+fn Vec3f? TexCompiler.compile_const_color_arg(&self, lang::ExprId id, String what)
+{
+	TexColorVal cv = self.compile_color(id)!;
+	if (cv.is_dynamic)
+	{
+		self.fail_fmt(self.ast.expr(id), "%s must be a constant color", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	return clamp_rgb({ cv.const_color.x, cv.const_color.y, cv.const_color.z });
+}
+
 fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
 {
 	TexLayer layer = { .kind = BASE_PBR, .dst_mat_reg = dst_mreg };
@@ -6223,6 +6347,40 @@ fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] arg
 			case "unlit":
 				self.prog.unlit = self.compile_const_bool_arg(arg.value, "pbr(unlit=...)")!;
 				self.has_unlit_set = true;
+			case "anisotropy":
+				layer.anisotropy = self.compile_scalar(arg.value)!;
+				self.prog.uses_anisotropy = true;
+			case "anisotropy_rot":
+			case "anisotropy_rotation":
+				layer.anisotropy_rot = self.compile_scalar(arg.value)!;
+				self.prog.uses_anisotropy = true;
+			case "specular":
+			case "specular_factor":
+				layer.specular = self.compile_scalar(arg.value)!;
+				self.prog.uses_specular = true;
+			case "specular_color":
+				layer.specular_color = self.compile_color(arg.value)!;
+				self.prog.uses_specular = true;
+			case "transmission":
+				layer.transmission = self.compile_scalar(arg.value)!;
+				self.prog.uses_transmission = true;
+			case "thickness":
+				layer.thickness = self.compile_scalar(arg.value)!;
+				self.prog.uses_volume = true;
+			case "attenuation_color":
+				self.prog.attenuation_color = self.compile_const_color_arg(arg.value, "pbr(attenuation_color=...)")!;
+				self.prog.uses_volume = true;
+				self.prog.has_attenuation = true;
+				self.has_attenuation_set = true;
+			case "attenuation_dist":
+			case "attenuation_distance":
+				self.prog.attenuation_distance = self.compile_const_pos_float_arg(arg.value, "pbr(attenuation_distance=...)")!;
+				self.prog.uses_volume = true;
+				self.prog.has_attenuation = true;
+				self.has_attenuation_set = true;
+			case "dispersion":
+				self.prog.dispersion = self.compile_const_nonneg_float_arg(arg.value, "pbr(dispersion=...)")!;
+				self.has_dispersion_set = true;
 			case "seed":
 				TexExprRef sref = self.compile_scalar(arg.value)!;
 				if (!sref.is_const)
@@ -6419,6 +6577,26 @@ fn void? TexCompiler.compile_layer_stage(&self, lang::Expr* e, lang::CallArg[] a
 				layer.clearcoat_bump = self.compile_scalar(arg.value)!;
 				self.prog.uses_clearcoat = true;
 				self.prog.uses_clearcoat_bump = true;
+			case "anisotropy":
+				layer.anisotropy = self.compile_scalar(arg.value)!;
+				self.prog.uses_anisotropy = true;
+			case "anisotropy_rot":
+			case "anisotropy_rotation":
+				layer.anisotropy_rot = self.compile_scalar(arg.value)!;
+				self.prog.uses_anisotropy = true;
+			case "specular":
+			case "specular_factor":
+				layer.specular = self.compile_scalar(arg.value)!;
+				self.prog.uses_specular = true;
+			case "specular_color":
+				layer.specular_color = self.compile_color(arg.value)!;
+				self.prog.uses_specular = true;
+			case "transmission":
+				layer.transmission = self.compile_scalar(arg.value)!;
+				self.prog.uses_transmission = true;
+			case "thickness":
+				layer.thickness = self.compile_scalar(arg.value)!;
+				self.prog.uses_volume = true;
 			case "mask":
 				layer.mask = self.compile_scalar(arg.value)!;
 			case "opacity":
@@ -7049,6 +7227,261 @@ fn void? TexCompiler.compile_unlit_stage(&self, lang::Expr* e, lang::CallArg[] a
 	self.has_unlit_set = true;
 }
 
+fn void? TexCompiler.compile_anisotropy_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = ANISOTROPY, .dst_mat_reg = dst_mreg };
+	self.prog.uses_anisotropy = true;
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: layer.anisotropy = self.compile_scalar(arg.value)!;
+				case 1: layer.anisotropy_rot = self.compile_scalar(arg.value)!;
+				default:
+					self.fail(e, "anisotropy() accepts at most 2 positional arguments (strength, rot)");
+					return TEX_COMPILE_ERROR~;
+			}
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "strength":
+			case "anisotropy":
+				layer.anisotropy = self.compile_scalar(arg.value)!;
+			case "rot":
+			case "rotation":
+			case "anisotropy_rot":
+			case "anisotropy_rotation":
+				layer.anisotropy_rot = self.compile_scalar(arg.value)!;
+			case "mask":
+				layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown anisotropy() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	if ((layer.anisotropy.valid && !layer.anisotropy.is_const)
+		|| (layer.anisotropy_rot.valid && !layer.anisotropy_rot.is_const)
+		|| (layer.mask.valid && !layer.mask.is_const))
+	{
+		self.prog.is_procedural = true;
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_specular_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = SPECULAR, .dst_mat_reg = dst_mreg };
+	bool has_ior = false;
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: layer.specular = self.compile_scalar(arg.value)!;
+				case 1: layer.specular_color = self.compile_color(arg.value)!;
+				default:
+					self.fail(e, "specular() accepts at most 2 positional arguments (factor, color)");
+					return TEX_COMPILE_ERROR~;
+			}
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "factor":
+			case "specular":
+			case "specular_factor":
+				layer.specular = self.compile_scalar(arg.value)!;
+			case "color":
+			case "specular_color":
+				layer.specular_color = self.compile_color(arg.value)!;
+			case "ior":
+				self.prog.ior = self.compile_const_ior_arg(arg.value, "specular(ior=...)")!;
+				self.prog.has_ior = true;
+				self.has_ior_set = true;
+				has_ior = true;
+			case "mask":
+				layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown specular() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	if ((layer.specular.valid && !layer.specular.is_const)
+		|| layer.specular_color.is_dynamic
+		|| (layer.mask.valid && !layer.mask.is_const))
+	{
+		self.prog.is_procedural = true;
+	}
+	if (layer.specular.valid || layer.specular_color.valid || !has_ior)
+	{
+		self.prog.uses_specular = true;
+		self.prog.layers.push(layer);
+	}
+}
+
+fn void? TexCompiler.compile_transmission_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = TRANSMISSION, .dst_mat_reg = dst_mreg };
+	self.prog.uses_transmission = true;
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos > 0)
+			{
+				self.fail(e, "transmission() accepts at most 1 positional argument (factor)");
+				return TEX_COMPILE_ERROR~;
+			}
+			layer.transmission = self.compile_scalar(arg.value)!;
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "factor":
+			case "transmission":
+				layer.transmission = self.compile_scalar(arg.value)!;
+			case "ior":
+				self.prog.ior = self.compile_const_ior_arg(arg.value, "transmission(ior=...)")!;
+				self.prog.has_ior = true;
+				self.has_ior_set = true;
+			case "thickness":
+				layer.thickness = self.compile_scalar(arg.value)!;
+				self.prog.uses_volume = true;
+			case "attenuation_color":
+				self.prog.attenuation_color = self.compile_const_color_arg(arg.value, "transmission(attenuation_color=...)")!;
+				self.prog.uses_volume = true;
+				self.prog.has_attenuation = true;
+				self.has_attenuation_set = true;
+			case "attenuation_dist":
+			case "attenuation_distance":
+				self.prog.attenuation_distance = self.compile_const_pos_float_arg(arg.value, "transmission(attenuation_distance=...)")!;
+				self.prog.uses_volume = true;
+				self.prog.has_attenuation = true;
+				self.has_attenuation_set = true;
+			case "dispersion":
+				self.prog.dispersion = self.compile_const_nonneg_float_arg(arg.value, "transmission(dispersion=...)")!;
+				self.has_dispersion_set = true;
+			case "mask":
+				layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown transmission() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	if ((layer.transmission.valid && !layer.transmission.is_const)
+		|| (layer.thickness.valid && !layer.thickness.is_const)
+		|| (layer.mask.valid && !layer.mask.is_const))
+	{
+		self.prog.is_procedural = true;
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_volume_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = VOLUME, .dst_mat_reg = dst_mreg };
+	self.prog.uses_volume = true;
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos > 0)
+			{
+				self.fail(e, "volume() accepts at most 1 positional argument (thickness)");
+				return TEX_COMPILE_ERROR~;
+			}
+			layer.thickness = self.compile_scalar(arg.value)!;
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "thickness":
+				layer.thickness = self.compile_scalar(arg.value)!;
+			case "attenuation_color":
+			case "color":
+				self.prog.attenuation_color = self.compile_const_color_arg(arg.value, "volume(attenuation_color=...)")!;
+				self.prog.has_attenuation = true;
+				self.has_attenuation_set = true;
+			case "attenuation_dist":
+			case "attenuation_distance":
+			case "distance":
+				self.prog.attenuation_distance = self.compile_const_pos_float_arg(arg.value, "volume(attenuation_distance=...)")!;
+				self.prog.has_attenuation = true;
+				self.has_attenuation_set = true;
+			case "dispersion":
+				self.prog.dispersion = self.compile_const_nonneg_float_arg(arg.value, "volume(dispersion=...)")!;
+				self.has_dispersion_set = true;
+			case "mask":
+				layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown volume() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	if ((layer.thickness.valid && !layer.thickness.is_const)
+		|| (layer.mask.valid && !layer.mask.is_const))
+	{
+		self.prog.is_procedural = true;
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_dispersion_stage(&self, lang::Expr* e, lang::CallArg[] args)
+{
+	bool has_val = false;
+	float val = 0.0f;
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos > 0 || has_val)
+			{
+				self.fail(e, "dispersion() accepts 1 argument (value)");
+				return TEX_COMPILE_ERROR~;
+			}
+			val = self.compile_const_nonneg_float_arg(arg.value, "dispersion()")!;
+			has_val = true;
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "value":
+			case "dispersion":
+				if (has_val)
+				{
+					self.fail(e, "dispersion() received duplicate value argument");
+					return TEX_COMPILE_ERROR~;
+				}
+				val = self.compile_const_nonneg_float_arg(arg.value, "dispersion()")!;
+				has_val = true;
+			default:
+				self.fail_fmt(e, "Unknown dispersion() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	if (!has_val)
+	{
+		self.fail(e, "dispersion() requires a value >= 0");
+		return TEX_COMPILE_ERROR~;
+	}
+	self.prog.dispersion = val;
+	self.has_dispersion_set = true;
+}
+
 fn void? TexCompiler.compile_image_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
 {
 	TexLayer layer = { .kind = IMAGE, .dst_mat_reg = dst_mreg };
@@ -7200,6 +7633,16 @@ fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, 
 			self.compile_ior_stage(e, args)!;
 		case "unlit":
 			self.compile_unlit_stage(e, args)!;
+		case "anisotropy":
+			self.compile_anisotropy_stage(e, args, dst_mreg)!;
+		case "specular":
+			self.compile_specular_stage(e, args, dst_mreg)!;
+		case "transmission":
+			self.compile_transmission_stage(e, args, dst_mreg)!;
+		case "volume":
+			self.compile_volume_stage(e, args, dst_mreg)!;
+		case "dispersion":
+			self.compile_dispersion_stage(e, args)!;
 		case "image":
 		case "tex":
 			self.compile_image_stage(e, args, dst_mreg)!;

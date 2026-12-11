@@ -5,10 +5,13 @@
  Unbaked materials are converted from display sRGB to linear light and emitted only when
  referenced by exported primitives, including Khronos PBR extensions
  (`KHR_materials_emissive_strength`, `KHR_materials_sheen`, `KHR_materials_clearcoat`,
- `KHR_materials_ior`, and `KHR_materials_unlit`). When a `BakedScene` is attached, per-part
- PBR maps (albedo, shared ORM, OpenGL tangent-space normal, and optional emissive, sheen,
- clearcoat, and clearcoat-normal maps) plus `TEXCOORD_0` and MikkTSpace `TANGENT` attributes
- are embedded as core glTF PNG or `KHR_texture_basisu` KTX2 textures.
+ `KHR_materials_ior`, `KHR_materials_unlit`, `KHR_materials_anisotropy`,
+ `KHR_materials_specular`, `KHR_materials_transmission`, `KHR_materials_volume`, and
+ `KHR_materials_dispersion`). When a `BakedScene` is attached, per-part PBR maps (albedo,
+ shared ORM, OpenGL tangent-space normal, and optional emissive, sheen, clearcoat,
+ clearcoat-normal, anisotropy, specular, and shared transmission/thickness maps) plus
+ `TEXCOORD_0` and MikkTSpace `TANGENT` attributes are embedded as core glTF PNG or
+ `KHR_texture_basisu` KTX2 textures.
 *>
 module kiln::glb;
 
@@ -36,7 +39,7 @@ excuse INVALID_TEXTURE_FORMAT;
 enum TextureFormat : char
 {
 	PNG,        // Lossless adaptive-filtered PNG (core glTF 2.0, default)
-	KTX2,       // Smart KHR_texture_basisu hybrid: ETC1S for albedo/emissive, UASTC+Zstd for normal/ORM/sheen/clearcoat (respects material ktx= hint)
+	KTX2,       // Smart KHR_texture_basisu hybrid: ETC1S for albedo/emissive, UASTC+Zstd for linear & extension maps (respects material ktx= hint)
 	KTX2_UASTC, // UASTC 4x4 + Zstd for every map (highest fidelity, fast encode)
 	KTX2_ETC1S, // ETC1S + BasisLZ for every map (smallest download size)
 }
@@ -225,6 +228,65 @@ fn uint resolve_material(
 			roughness_factor: math::clamp(def.clearcoat_roughness, 0.0f, 1.0f)
 		);
 	}
+	if (def.anisotropy > 1e-5f)
+	{
+		float rot = math::is_finite(def.anisotropy_rotation) ? def.anisotropy_rotation : 0.0f;
+		builder.set_material_anisotropy(
+			gltf_mat,
+			strength: math::clamp(def.anisotropy, 0.0f, 1.0f),
+			rotation: rot
+		);
+	}
+	if (def.has_specular)
+	{
+		Vec3 lin_sc = {
+			kmath::srgb_to_linear(def.specular_color.x),
+			kmath::srgb_to_linear(def.specular_color.y),
+			kmath::srgb_to_linear(def.specular_color.z),
+		};
+		float spec_f = math::clamp(def.specular, 0.0f, 1.0f);
+		if (math::abs(spec_f - 1.0f) > 1e-5f
+			|| math::abs(lin_sc.x - 1.0f) > 1e-5f
+			|| math::abs(lin_sc.y - 1.0f) > 1e-5f
+			|| math::abs(lin_sc.z - 1.0f) > 1e-5f)
+		{
+			builder.set_material_specular(gltf_mat, factor: spec_f, color_factor: lin_sc);
+		}
+	}
+	if (def.transmission > 1e-5f)
+	{
+		builder.set_material_transmission(gltf_mat, factor: math::clamp(def.transmission, 0.0f, 1.0f));
+	}
+	if (def.has_volume || def.thickness > 1e-5f || def.attenuation_distance > 1e-5f)
+	{
+		Vec3f att_srgb = def.effective_attenuation_color();
+		Vec3 lin_ac = {
+			kmath::srgb_to_linear(att_srgb.x),
+			kmath::srgb_to_linear(att_srgb.y),
+			kmath::srgb_to_linear(att_srgb.z),
+		};
+		float thick = math::is_finite(def.thickness) ? math::max(def.thickness, 0.0f) : 0.0f;
+		float att_dist = (math::is_finite(def.attenuation_distance) && def.attenuation_distance > 1e-5f)
+			? def.attenuation_distance
+			: 0.0f;
+		if (thick > 1e-5f
+			|| att_dist > 1e-5f
+			|| math::abs(lin_ac.x - 1.0f) > 1e-5f
+			|| math::abs(lin_ac.y - 1.0f) > 1e-5f
+			|| math::abs(lin_ac.z - 1.0f) > 1e-5f)
+		{
+			builder.set_material_volume(
+				gltf_mat,
+				thickness_factor: thick,
+				attenuation_distance: att_dist,
+				attenuation_color: lin_ac
+			);
+		}
+	}
+	if (math::is_finite(def.dispersion) && def.dispersion > 1e-5f)
+	{
+		builder.set_material_dispersion(gltf_mat, def.dispersion);
+	}
 
 	return gltf_mat;
 }
@@ -238,6 +300,9 @@ enum MapRole : char @private
 	SHEEN,
 	CLEARCOAT,
 	CLEARCOAT_NORMAL,
+	ANISOTROPY,
+	SPECULAR,
+	TRANSMISSION_VOLUME,
 }
 
 struct TexEncodeOpts @private
@@ -266,6 +331,9 @@ fn uint resolve_ktx_codec(TextureFormat fmt, tex::KtxHint hint, MapRole role) @p
 						case SHEEN:
 						case CLEARCOAT:
 						case CLEARCOAT_NORMAL:
+						case ANISOTROPY:
+						case SPECULAR:
+						case TRANSMISSION_VOLUME:
 							return basis::UASTC_4X4;
 						case ALBEDO:
 						case EMISSIVE:
@@ -347,7 +415,7 @@ fn uint? add_encoded_texture(
 		}
 	}
 
-	bool is_srgb = (role == ALBEDO || role == EMISSIVE || role == SHEEN);
+	bool is_srgb = (role == ALBEDO || role == EMISSIVE || role == SHEEN || role == SPECULAR);
 	bool is_normal = (role == NORMAL || role == CLEARCOAT_NORMAL);
 	mipgen::Options[1] mips = { { .srgb = is_srgb, .renormalize = is_normal } };
 	uint basis_fmt = resolve_ktx_codec(enc.format, hint, role);
@@ -687,6 +755,155 @@ fn uint? emit_baked_material(
 			normal_texture: cc_norm_ref,
 			normal_scale: 1.0f
 		);
+	}
+
+	if (btex.has_anisotropy)
+	{
+		if (btex.has_anisotropy_texture && btex.anisotropy_rgb.len >= pixel_count * 3)
+		{
+			image::Image aniso_img = {
+				.width = btex.width,
+				.height = btex.height,
+				.bit_depth = 8,
+				.format = RGB,
+				.pixels = btex.anisotropy_rgb,
+			};
+			uint aniso_tex = add_encoded_texture(
+				builder,
+				string::tformat("%s_anisotropy", mat_label),
+				&aniso_img,
+				btex.ktx_hint,
+				ANISOTROPY,
+				samp,
+				enc)!;
+			builder.set_material_anisotropy(
+				gltf_mat,
+				strength: 1.0f,
+				rotation: 0.0f,
+				texture: texture_ref_transformed(aniso_tex, btex)
+			);
+		}
+		else
+		{
+			float rot = math::is_finite(btex.anisotropy_rotation) ? btex.anisotropy_rotation : 0.0f;
+			builder.set_material_anisotropy(
+				gltf_mat,
+				strength: math::clamp(btex.anisotropy_strength, 0.0f, 1.0f),
+				rotation: rot
+			);
+		}
+	}
+
+	if (btex.has_specular)
+	{
+		if (btex.has_specular_texture && btex.specular_rgba.len >= pixel_count * 4)
+		{
+			image::Image spec_img = {
+				.width = btex.width,
+				.height = btex.height,
+				.bit_depth = 8,
+				.format = RGBA,
+				.pixels = btex.specular_rgba,
+			};
+			// Preserve alpha (linear specularFactor) alongside sRGB RGB specularColor.
+			uint spec_tex = add_encoded_texture(
+				builder,
+				string::tformat("%s_specular", mat_label),
+				&spec_img,
+				btex.ktx_hint,
+				SPECULAR,
+				samp,
+				enc,
+				force_opaque: false)!;
+			WriteTextureRef spec_ref = texture_ref_transformed(spec_tex, btex);
+			builder.set_material_specular(
+				gltf_mat,
+				factor: 1.0f,
+				texture: spec_ref,
+				color_factor: { 1.0f, 1.0f, 1.0f },
+				color_texture: spec_ref
+			);
+		}
+		else
+		{
+			Vec3 lin_sc = {
+				kmath::srgb_to_linear(btex.specular_color_factor.x),
+				kmath::srgb_to_linear(btex.specular_color_factor.y),
+				kmath::srgb_to_linear(btex.specular_color_factor.z),
+			};
+			builder.set_material_specular(
+				gltf_mat,
+				factor: math::clamp(btex.specular_factor, 0.0f, 1.0f),
+				color_factor: lin_sc
+			);
+		}
+	}
+
+	WriteTextureRef tv_ref = gltf::NO_TEXTURE_REF;
+	if (((btex.has_transmission && btex.has_transmission_texture)
+		|| (btex.has_volume && btex.has_thickness_texture))
+		&& btex.transmission_volume_rgb.len >= pixel_count * 3)
+	{
+		image::Image tv_img = {
+			.width = btex.width,
+			.height = btex.height,
+			.bit_depth = 8,
+			.format = RGB,
+			.pixels = btex.transmission_volume_rgb,
+		};
+		// R carries transmissionFactor and G carries normalized thicknessFactor in one shared map.
+		uint tv_tex = add_encoded_texture(
+			builder,
+			string::tformat("%s_transmission_volume", mat_label),
+			&tv_img,
+			btex.ktx_hint,
+			TRANSMISSION_VOLUME,
+			samp,
+			enc)!;
+		tv_ref = texture_ref_transformed(tv_tex, btex);
+	}
+
+	if (btex.has_transmission)
+	{
+		if (btex.has_transmission_texture && tv_ref.texture >= 0)
+		{
+			builder.set_material_transmission(gltf_mat, factor: 1.0f, texture: tv_ref);
+		}
+		else
+		{
+			builder.set_material_transmission(
+				gltf_mat,
+				factor: math::clamp(btex.transmission_factor, 0.0f, 1.0f)
+			);
+		}
+	}
+
+	if (btex.has_volume)
+	{
+		Vec3 lin_ac = {
+			kmath::srgb_to_linear(btex.attenuation_color.x),
+			kmath::srgb_to_linear(btex.attenuation_color.y),
+			kmath::srgb_to_linear(btex.attenuation_color.z),
+		};
+		float thick = math::is_finite(btex.thickness_factor) ? math::max(btex.thickness_factor, 0.0f) : 0.0f;
+		float att_dist = (math::is_finite(btex.attenuation_distance) && btex.attenuation_distance > 1e-5f)
+			? btex.attenuation_distance
+			: 0.0f;
+		WriteTextureRef thick_ref = (btex.has_thickness_texture && tv_ref.texture >= 0)
+			? tv_ref
+			: gltf::NO_TEXTURE_REF;
+		builder.set_material_volume(
+			gltf_mat,
+			thickness_factor: thick,
+			thickness_texture: thick_ref,
+			attenuation_distance: att_dist,
+			attenuation_color: lin_ac
+		);
+	}
+
+	if (math::is_finite(btex.dispersion) && btex.dispersion > 1e-5f)
+	{
+		builder.set_material_dispersion(gltf_mat, btex.dispersion);
 	}
 
 	stats.materials++;
@@ -1212,7 +1429,8 @@ fn void? write_glb_file(String path, char[] data) @private
  When `opts.baked` is non-null, exports baked triangulated meshes with `TEXCOORD_0` and
  MikkTSpace `TANGENT` attributes plus embedded PNG or KTX2 (`KHR_texture_basisu`) PBR textures
  (albedo, packed ORM, OpenGL tangent-space normal, and optional emissive, sheen, clearcoat,
- and clearcoat-normal maps) and Khronos PBR material extensions.
+ clearcoat-normal, anisotropy, specular, and shared transmission/thickness maps) and Khronos
+ PBR material extensions.
 
  @param [&in] scene : "Scene to export"
  @param path : "Destination `.glb` file path"

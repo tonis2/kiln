@@ -233,52 +233,50 @@ Pass subdivs=1..4 to linearly subdivide coarse meshes before deforming smoothly.
   displace(amplitude=0.05, scale=2.0, octaves=3, seed=0, subdivs=0)`;
 
 const String SPEC_MATERIALS =
-`# .kiln Materials & Tex-Pipe Reference
-glTF 2.0 PBR metallic-roughness. Display sRGB colors (linearized on preview/export). Slot 0 is "default" grey.
+`# .kiln Materials & Tex-Pipe
+glTF 2.0 PBR (sRGB display colors; slot 0 is "default").
 
-## Tex-Pipe Syntax (Base + Pipeline Stages)
-  material crate = pbr(color="#434f3a", rough=0.46, metal=0.18, seed=0)
-    | panel_lines(scale=3, width=0.03, depth=0.20, vary=0.05)
-    | stripe(axis=by, pos=0.68, width=0.14, color="#e06020", rough=0.30, bump=0.05)
-    | layer(color="#b8c0c8", rough=0.22, metal=0.95, bump=-0.05, mask=edge_wear)
-    | emissive(color="#00e5ff", strength=2.5, mask=smoothstep(0.84, 0.92, by))
-  material hull = preset("painted_metal", color="#3a4c5e", wear=0.6, grime=0.3)
+## Tex-Pipe Syntax (Base + Stages)
+  material crate = pbr("#434f3a", rough=.46, metal=.18)
+    | panel_lines(scale=3, width=.03, depth=.2, vary=.05)
+    | stripe(axis=by, pos=.68, width=.14, color="#e06020", rough=.3, bump=.05)
+    | layer(color="#b8c0c8", rough=.22, metal=.95, bump=-.05, mask=edge_wear)
+    | emissive("#00e5ff", strength=2.5, mask=smoothstep(.84, .92, by))
+  material hull = preset("painted_metal", color="#3a4c5e", wear=.6, grime=.3)
 
 ## Base Stages
-  pbr(color, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=,
-      sheen=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, ior=1.5, unlit=false, seed=, ktx="auto|uastc|etc1s")
+  pbr(color, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=, sheen=, sheen_rough=,
+      clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=,
+      transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=1.5, unlit=false, seed=, ktx="auto|uastc|etc1s")
   preset(name, color=, rust=, wear=, grime=, scratches=, scale=, seed=, ktx=) # see "presets"
 
 ## Pipeline Stages (all accept optional mask=expr)
-  layer/coat(color=, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=,
-             sheen=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, mask=)
-  bump(amount, mask=) # micro-height into normal map
-  stripe(axis=by, pos=0.5, width=0.1, soft=0.008, color=, rough=, metal=, bump=, emissive=, mask=)
+  layer/coat(color=, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, sheen=, clearcoat=, anisotropy=, specular=, transmission=, thickness=, mask=)
+  bump(amount, mask=) | stripe(axis=by, pos=.5, width=.1, soft=.008, color=, rough=, metal=, bump=, emissive=, mask=)
   weave(scale=24, color_a=, color_b=, rough_a=, rough_b=, metal=, bump=, mask=)
   checker(scale=8, color_a=, color_b=, rough=, rough_b=, metal=, bump=, mask=)
-  bricks(scale=6, mortar=0.08, vary=0.08, color=, mortar_color=, rough=, metal=, bump=, mask=)
-  hex(scale=12, gap=0.08, color=, gap_color=, rough=, metal=, bump=, mask=)
-  panel_lines(scale=3, width=0.02, depth=0.18, vary=0.05, color=, rough=, metal=, mask=)
+  bricks(scale=6, mortar=.08, vary=.08, color=, mortar_color=, rough=, metal=, bump=, mask=)
+  hex(scale=12, gap=.08, color=, gap_color=, rough=, metal=, bump=, mask=)
+  panel_lines(scale=3, width=.02, depth=.18, vary=.05, color=, rough=, metal=, mask=)
   image/tex(path, scale=1, strength=1, rough=, metal=, bump=0, mask=1) # triplanar PNG/JPEG
-  emissive(color, strength=1.0, mask=) # HDR glow (>1)
-  alpha(value, mask=) # opacity [0,1]
-  sheen(color, rough=0.5, mask=) # KHR_materials_sheen (cloth/velvet)
-  clearcoat(factor=1.0, rough=0.08, bump=0, mask=) # KHR_materials_clearcoat (lacquer/paint)
-  ior(value) # KHR_materials_ior (>=1.0, default 1.5)
-  unlit(flag=true) # KHR_materials_unlit (shadeless)
+  emissive(color, strength=1, mask=) | alpha(value, mask=) # HDR glow (>1) / opacity [0,1]
+  sheen(color, rough=.5, mask=) | clearcoat(factor=1, rough=.08, bump=0, mask=)
+  anisotropy(strength=.6, rot=0, mask=) | specular(factor=1, color="#fff", ior=, mask=) # rot in deg
+  transmission(factor=1, ior=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, mask=)
+  volume(thickness=.1, attenuation_color=, attenuation_dist=, dispersion=, mask=)
+  ior(value) | dispersion(value) | unlit(flag=true) # ior>=1, dispersion>=0, shadeless
 
-## Context Variables & 3D Noises
-  Vars: x, y, z, bx, by, bz (0..1 bbox, by=Y), nx, ny, nz, bent_nx/ny/nz, ao, thickness, edge_wear (wear), cavity, curvature (curv), u, v
-  Math: sin, cos, abs, sqrt, floor, ceil, fract, pow, min, max, step, clamp, lerp/mix, smoothstep
-  Noises: perlin(s), fbm(s, oct=4), ridged(s, oct=4), warped(s, warp=0.65), worley(s), worley_edge(s),
-          cell_id(s=4, seed=0), drips(s=4, length=1, seed=0), brushed(sx, sy, sz), scratches(s, ...), fibers(s, ...)
+## Context & 3D Noises
+  Vars: x,y,z, bx,by,bz (0..1, by=Y), nx/ny/nz, bent_nx/ny/nz, ao, thickness, edge_wear (wear), cavity, curvature (curv), u,v
+  Math: sin,cos,abs,sqrt,floor,ceil,fract,pow,min,max,step,clamp,lerp/mix,smoothstep
+  Noises: perlin(s), fbm(s,oct=4), ridged(s,oct=4), warped(s,warp=.65), worley(s), worley_edge(s),
+          cell_id(s=4), drips(s=4,length=1), brushed(sx,sy,sz), scratches(s,...), fibers(s,...)
 
 ## Flat Modifiers & Assignment
-  color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | sheen(c, r) | clearcoat(f, r) | ior(n) | unlit(b) | double_sided(true)
+  color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | sheen(c,r) | clearcoat(f,r) | anisotropy(s,rot)
+    | specular(f,c) | transmission(t) | volume(th) | dispersion(d) | ior(n) | unlit(b) | double_sided(true)
   mesh | mat(crate) | mat(preset("weathered_copper") | hex(scale=12)) | color("#cc3322", faces=top)
-
-## Node Graphs (see "tex_nodes")
-  material name { ... } / def fn(...) { ... } # patterns, filters, warps, 2D passes, height blend, mat_blend`;
+  Node graphs ("tex_nodes"): material name { ... } / def fn(...) { ... }`;
 
 const String SPEC_TEX_NODES =
 `# .kiln Tex-Graph Nodes

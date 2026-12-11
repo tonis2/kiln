@@ -384,6 +384,11 @@ fn MatId resolve_import_material(
 		.ior = 1.5f,
 		.has_ior = false,
 		.unlit = m.unlit,
+		.specular = 1.0f,
+		.specular_color = { 1.0f, 1.0f, 1.0f },
+		.has_specular = false,
+		.attenuation_color = { 1.0f, 1.0f, 1.0f },
+		.has_volume = false,
 	};
 
 	if (!m.unlit)
@@ -406,6 +411,45 @@ fn MatId resolve_import_material(
 		{
 			def.clearcoat = math::clamp(m.clearcoat.factor, 0.0f, 1.0f);
 			def.clearcoat_roughness = math::clamp(m.clearcoat.roughness_factor, 0.0f, 1.0f);
+		}
+		if (m.anisotropy.present)
+		{
+			def.anisotropy = math::clamp(m.anisotropy.strength, 0.0f, 1.0f);
+			def.anisotropy_rotation = math::is_finite(m.anisotropy.rotation) ? m.anisotropy.rotation : 0.0f;
+		}
+		if (m.specular.present)
+		{
+			def.has_specular = true;
+			def.specular = math::clamp(m.specular.factor, 0.0f, 1.0f);
+			def.specular_color = {
+				kmath::linear_to_srgb(m.specular.color_factor.x),
+				kmath::linear_to_srgb(m.specular.color_factor.y),
+				kmath::linear_to_srgb(m.specular.color_factor.z),
+			};
+		}
+		if (m.transmission.present)
+		{
+			def.transmission = math::clamp(m.transmission.factor, 0.0f, 1.0f);
+		}
+		if (m.volume.present)
+		{
+			def.has_volume = true;
+			def.thickness = math::is_finite(m.volume.thickness_factor)
+				? math::max(m.volume.thickness_factor, 0.0f)
+				: 0.0f;
+			def.attenuation_distance = (math::is_finite(m.volume.attenuation_distance)
+				&& m.volume.attenuation_distance > 0.0f)
+				? m.volume.attenuation_distance
+				: 0.0f;
+			def.attenuation_color = {
+				kmath::linear_to_srgb(m.volume.attenuation_color.x),
+				kmath::linear_to_srgb(m.volume.attenuation_color.y),
+				kmath::linear_to_srgb(m.volume.attenuation_color.z),
+			};
+		}
+		if (m.has_dispersion && math::is_finite(m.dispersion) && m.dispersion >= 0.0f)
+		{
+			def.dispersion = m.dispersion;
 		}
 	}
 

@@ -498,7 +498,16 @@ fn bool material_props_equal(MaterialDef a, MaterialDef b) @local
 		&& a.clearcoat == b.clearcoat
 		&& a.clearcoat_roughness == b.clearcoat_roughness
 		&& a.effective_ior() == b.effective_ior()
-		&& a.unlit == b.unlit;
+		&& a.unlit == b.unlit
+		&& a.anisotropy == b.anisotropy
+		&& a.anisotropy_rotation == b.anisotropy_rotation
+		&& a.effective_specular() == b.effective_specular()
+		&& a.effective_specular_color() == b.effective_specular_color()
+		&& a.transmission == b.transmission
+		&& a.thickness == b.thickness
+		&& a.attenuation_distance == b.attenuation_distance
+		&& a.effective_attenuation_color() == b.effective_attenuation_color()
+		&& a.dispersion == b.dispersion;
 }
 
 fn bool value_equals(Value* a, Value* b) @local
@@ -1690,6 +1699,19 @@ fn Value? EvalCtx.eval_field(&self, Program* prog, Expr e)
 			case "clearcoat_roughness": return val_num((double)target.mat.clearcoat_roughness);
 			case "ior":                 return val_num((double)target.mat.effective_ior());
 			case "unlit":               return val_bool(target.mat.unlit);
+			case "anisotropy":          return val_num((double)target.mat.anisotropy);
+			case "anisotropy_rotation": return val_num(kmath::rad_to_deg((double)target.mat.anisotropy_rotation));
+			case "specular":            return val_num((double)target.mat.effective_specular());
+			case "specular_color":
+				Vec3f spc = target.mat.effective_specular_color();
+				return val_vec3_tuple({ (double)spc.x, (double)spc.y, (double)spc.z }, self.ev.allocator);
+			case "transmission":        return val_num((double)target.mat.transmission);
+			case "thickness":           return val_num((double)target.mat.thickness);
+			case "attenuation_distance": return val_num((double)target.mat.attenuation_distance);
+			case "attenuation_color":
+				Vec3f ac = target.mat.effective_attenuation_color();
+				return val_vec3_tuple({ (double)ac.x, (double)ac.y, (double)ac.z }, self.ev.allocator);
+			case "dispersion":          return val_num((double)target.mat.dispersion);
 			default:
 				self.set_errorf(e.line, e.col, "Unknown material property '.%s'", field);
 				return EVAL_ERROR~;
@@ -2110,6 +2132,11 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "clearcoat":
 		case "ior":
 		case "unlit":
+		case "anisotropy":
+		case "specular":
+		case "transmission":
+		case "volume":
+		case "dispersion":
 			return self.eval_material_builtin(prog, e, args, piped);
 
 		case "color":
@@ -2763,6 +2790,69 @@ fn void? EvalCtx.apply_material_kwarg(&self, MaterialDef* mat, String kw, Value*
 			mat.has_ior = true;
 		case "unlit":
 			mat.unlit = self.expect_bool(v, line, col, "unlit")!;
+		case "anisotropy":
+			double an = self.expect_num(v, line, col, "anisotropy")!;
+			mat.anisotropy = (float)math::clamp(an, 0.0, 1.0);
+		case "anisotropy_rot":
+		case "anisotropy_rotation":
+			double deg = self.expect_num(v, line, col, kw)!;
+			mat.anisotropy_rotation = (float)kmath::deg_to_rad(deg);
+		case "specular":
+		case "specular_factor":
+			double sf = self.expect_num(v, line, col, kw)!;
+			if (!mat.has_specular)
+			{
+				mat.specular = 1.0f;
+				mat.specular_color = { 1.0f, 1.0f, 1.0f };
+				mat.has_specular = true;
+			}
+			mat.specular = (float)math::clamp(sf, 0.0, 1.0);
+		case "specular_color":
+			Vec4f spc = self.expect_color(v, line, col, "specular_color")!;
+			if (!mat.has_specular)
+			{
+				mat.specular = 1.0f;
+				mat.specular_color = { 1.0f, 1.0f, 1.0f };
+				mat.has_specular = true;
+			}
+			mat.specular_color = { spc.x, spc.y, spc.z };
+		case "transmission":
+			double tr = self.expect_num(v, line, col, "transmission")!;
+			mat.transmission = (float)math::clamp(tr, 0.0, 1.0);
+		case "thickness":
+			double th = self.expect_num(v, line, col, "thickness")!;
+			if (!mat.has_volume)
+			{
+				mat.attenuation_color = { 1.0f, 1.0f, 1.0f };
+				mat.has_volume = true;
+			}
+			mat.thickness = (float)math::max(0.0, th);
+		case "attenuation_dist":
+		case "attenuation_distance":
+			double ad = self.expect_num(v, line, col, kw)!;
+			if (ad <= 0.0)
+			{
+				self.set_error(line, col, "attenuation_distance must be > 0");
+				return EVAL_ERROR~;
+			}
+			if (!mat.has_volume)
+			{
+				mat.attenuation_color = { 1.0f, 1.0f, 1.0f };
+				mat.has_volume = true;
+			}
+			mat.attenuation_distance = (float)ad;
+		case "attenuation_color":
+			Vec4f ac = self.expect_color(v, line, col, "attenuation_color")!;
+			mat.attenuation_color = { ac.x, ac.y, ac.z };
+			mat.has_volume = true;
+		case "dispersion":
+			double disp = self.expect_num(v, line, col, "dispersion")!;
+			if (disp < 0.0)
+			{
+				self.set_error(line, col, "dispersion must be >= 0");
+				return EVAL_ERROR~;
+			}
+			mat.dispersion = (float)disp;
 		default:
 			self.set_errorf(line, col, "Unknown keyword argument '%s' for '%s'", kw, callee);
 			return EVAL_ERROR~;
@@ -2784,6 +2874,9 @@ fn MaterialDef? find_legacy_preset_def(String name) @local
 				.emissive_strength = 1.0f,
 				.double_sided = false,
 				.ior = 1.5f,
+				.specular = 1.0f,
+				.specular_color = { 1.0f, 1.0f, 1.0f },
+				.attenuation_color = { 1.0f, 1.0f, 1.0f },
 			};
 		}
 	}
@@ -2823,6 +2916,17 @@ fn MaterialDef? find_preset_def(String name) @local
 			.clearcoat = s.clearcoat,
 			.clearcoat_roughness = s.clearcoat_roughness,
 			.ior = 1.5f,
+			.anisotropy = s.anisotropy,
+			.anisotropy_rotation = s.anisotropy_rotation,
+			.specular = s.has_specular ? s.specular : 1.0f,
+			.specular_color = s.has_specular ? s.specular_color : (Vec3f){ 1.0f, 1.0f, 1.0f },
+			.has_specular = s.has_specular,
+			.transmission = s.transmission,
+			.thickness = s.thickness,
+			.attenuation_distance = 0.0f,
+			.attenuation_color = { 1.0f, 1.0f, 1.0f },
+			.has_volume = s.thickness > 1e-6f,
+			.dispersion = 0.0f,
 		};
 	}
 
@@ -3063,6 +3167,10 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 				case "emissive":
 				case "alpha":
 				case "sheen":
+				case "anisotropy":
+				case "specular":
+				case "transmission":
+				case "volume":
 					CallArg[] rargs = prog.call_arg_slice(rhs.call.arg_start, rhs.call.arg_count);
 					foreach (a : rargs)
 					{
@@ -3150,6 +3258,7 @@ fn MaterialDef material_def_from_tex_program(String name, tex::TexProgram* prog)
 		.v = 0.5f,
 	};
 	tex::PbrSample s = prog.eval(&neutral);
+	bool has_vol = s.thickness > 1e-6f || prog.has_attenuation;
 	MaterialDef def = {
 		.name = name,
 		.base_color = { s.albedo.x, s.albedo.y, s.albedo.z, s.alpha },
@@ -3165,6 +3274,17 @@ fn MaterialDef material_def_from_tex_program(String name, tex::TexProgram* prog)
 		.ior = prog.has_ior ? prog.ior : 1.5f,
 		.has_ior = prog.has_ior,
 		.unlit = prog.unlit,
+		.anisotropy = s.anisotropy,
+		.anisotropy_rotation = s.anisotropy_rotation,
+		.specular = s.has_specular ? s.specular : 1.0f,
+		.specular_color = s.has_specular ? s.specular_color : (Vec3f){ 1.0f, 1.0f, 1.0f },
+		.has_specular = s.has_specular,
+		.transmission = s.transmission,
+		.thickness = s.thickness,
+		.attenuation_distance = prog.attenuation_distance,
+		.attenuation_color = prog.has_attenuation ? prog.attenuation_color : (Vec3f){ 1.0f, 1.0f, 1.0f },
+		.has_volume = has_vol,
+		.dispersion = math::is_finite(prog.dispersion) ? math::max(0.0f, prog.dispersion) : 0.0f,
 	};
 
 	// Keep unbaked display factors identical to Phase 1 flat presets for untuned single-layer `preset(...)`.
@@ -3311,6 +3431,9 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 			.emissive_strength = 1.0f,
 			.double_sided = false,
 			.ior = 1.5f,
+			.specular = 1.0f,
+			.specular_color = { 1.0f, 1.0f, 1.0f },
+			.attenuation_color = { 1.0f, 1.0f, 1.0f },
 		};
 		bool has_alpha_kw = false;
 		float alpha_override = 1.0f;
@@ -3795,6 +3918,417 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 			}
 		}
 		mat.unlit = flag;
+		return val_mat(mat, self.ev.allocator);
+	}
+
+	if (name == "anisotropy")
+	{
+		bool has_strength = false;
+		sz pos = 0;
+		foreach (i, arg : rest)
+		{
+			Value tmp;
+			defer tmp.free();
+			Value* vp;
+			if (i == 0 && have_first_val)
+			{
+				vp = &first_val;
+			}
+			else
+			{
+				tmp = self.eval_expr(prog, arg.value)!;
+				vp = &tmp;
+			}
+
+			if (arg.name.len == 0)
+			{
+				switch (pos)
+				{
+					case 0:
+						double an = self.expect_num(vp, arg.line, arg.col, "anisotropy")!;
+						mat.anisotropy = (float)math::clamp(an, 0.0, 1.0);
+						has_strength = true;
+					case 1:
+						double deg = self.expect_num(vp, arg.line, arg.col, "anisotropy rotation")!;
+						mat.anisotropy_rotation = (float)kmath::deg_to_rad(deg);
+					default:
+						self.set_error(arg.line, arg.col, "Too many positional arguments for anisotropy()");
+						return EVAL_ERROR~;
+				}
+				pos++;
+			}
+			else if (arg.name == "strength" || arg.name == "anisotropy")
+			{
+				double an = self.expect_num(vp, arg.line, arg.col, "anisotropy")!;
+				mat.anisotropy = (float)math::clamp(an, 0.0, 1.0);
+				has_strength = true;
+			}
+			else if (arg.name == "rot" || arg.name == "rotation" || arg.name == "anisotropy_rot" || arg.name == "anisotropy_rotation")
+			{
+				double deg = self.expect_num(vp, arg.line, arg.col, "anisotropy rotation")!;
+				mat.anisotropy_rotation = (float)kmath::deg_to_rad(deg);
+			}
+			else
+			{
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'anisotropy'", arg.name);
+				return EVAL_ERROR~;
+			}
+		}
+		if (!has_strength) mat.anisotropy = 0.6f;
+		return val_mat(mat, self.ev.allocator);
+	}
+
+	if (name == "specular")
+	{
+		bool has_spec = false;
+		bool has_ior = false;
+		sz pos = 0;
+		foreach (i, arg : rest)
+		{
+			Value tmp;
+			defer tmp.free();
+			Value* vp;
+			if (i == 0 && have_first_val)
+			{
+				vp = &first_val;
+			}
+			else
+			{
+				tmp = self.eval_expr(prog, arg.value)!;
+				vp = &tmp;
+			}
+
+			if (arg.name.len == 0)
+			{
+				switch (pos)
+				{
+					case 0:
+						double sf = self.expect_num(vp, arg.line, arg.col, "specular")!;
+						if (!mat.has_specular)
+						{
+							mat.specular = 1.0f;
+							mat.specular_color = { 1.0f, 1.0f, 1.0f };
+							mat.has_specular = true;
+						}
+						mat.specular = (float)math::clamp(sf, 0.0, 1.0);
+						has_spec = true;
+					case 1:
+						Vec4f spc = self.expect_color(vp, arg.line, arg.col, "specular color")!;
+						if (!mat.has_specular)
+						{
+							mat.specular = 1.0f;
+							mat.specular_color = { 1.0f, 1.0f, 1.0f };
+							mat.has_specular = true;
+						}
+						mat.specular_color = { spc.x, spc.y, spc.z };
+						has_spec = true;
+					default:
+						self.set_error(arg.line, arg.col, "Too many positional arguments for specular()");
+						return EVAL_ERROR~;
+				}
+				pos++;
+			}
+			else if (arg.name == "factor" || arg.name == "specular" || arg.name == "specular_factor")
+			{
+				double sf = self.expect_num(vp, arg.line, arg.col, "specular")!;
+				if (!mat.has_specular)
+				{
+					mat.specular = 1.0f;
+					mat.specular_color = { 1.0f, 1.0f, 1.0f };
+					mat.has_specular = true;
+				}
+				mat.specular = (float)math::clamp(sf, 0.0, 1.0);
+				has_spec = true;
+			}
+			else if (arg.name == "color" || arg.name == "specular_color")
+			{
+				Vec4f spc = self.expect_color(vp, arg.line, arg.col, "specular color")!;
+				if (!mat.has_specular)
+				{
+					mat.specular = 1.0f;
+					mat.specular_color = { 1.0f, 1.0f, 1.0f };
+					mat.has_specular = true;
+				}
+				mat.specular_color = { spc.x, spc.y, spc.z };
+				has_spec = true;
+			}
+			else if (arg.name == "ior")
+			{
+				double v = self.expect_num(vp, arg.line, arg.col, "ior")!;
+				if (v < 1.0)
+				{
+					self.set_error(arg.line, arg.col, "ior must be >= 1.0");
+					return EVAL_ERROR~;
+				}
+				mat.ior = (float)v;
+				mat.has_ior = true;
+				has_ior = true;
+			}
+			else
+			{
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'specular'", arg.name);
+				return EVAL_ERROR~;
+			}
+		}
+		if (!has_spec && !has_ior && !mat.has_specular)
+		{
+			mat.specular = 1.0f;
+			mat.specular_color = { 1.0f, 1.0f, 1.0f };
+			mat.has_specular = true;
+		}
+		return val_mat(mat, self.ev.allocator);
+	}
+
+	if (name == "transmission")
+	{
+		bool has_factor = false;
+		sz pos = 0;
+		foreach (i, arg : rest)
+		{
+			Value tmp;
+			defer tmp.free();
+			Value* vp;
+			if (i == 0 && have_first_val)
+			{
+				vp = &first_val;
+			}
+			else
+			{
+				tmp = self.eval_expr(prog, arg.value)!;
+				vp = &tmp;
+			}
+
+			if (arg.name.len == 0)
+			{
+				if (pos > 0)
+				{
+					self.set_error(arg.line, arg.col, "Too many positional arguments for transmission()");
+					return EVAL_ERROR~;
+				}
+				double tr = self.expect_num(vp, arg.line, arg.col, "transmission")!;
+				mat.transmission = (float)math::clamp(tr, 0.0, 1.0);
+				has_factor = true;
+				pos++;
+			}
+			else if (arg.name == "factor" || arg.name == "transmission")
+			{
+				double tr = self.expect_num(vp, arg.line, arg.col, "transmission")!;
+				mat.transmission = (float)math::clamp(tr, 0.0, 1.0);
+				has_factor = true;
+			}
+			else if (arg.name == "ior")
+			{
+				double v = self.expect_num(vp, arg.line, arg.col, "ior")!;
+				if (v < 1.0)
+				{
+					self.set_error(arg.line, arg.col, "ior must be >= 1.0");
+					return EVAL_ERROR~;
+				}
+				mat.ior = (float)v;
+				mat.has_ior = true;
+			}
+			else if (arg.name == "thickness")
+			{
+				double th = self.expect_num(vp, arg.line, arg.col, "thickness")!;
+				if (!mat.has_volume)
+				{
+					mat.attenuation_color = { 1.0f, 1.0f, 1.0f };
+					mat.has_volume = true;
+				}
+				mat.thickness = (float)math::max(0.0, th);
+			}
+			else if (arg.name == "attenuation_color")
+			{
+				Vec4f ac = self.expect_color(vp, arg.line, arg.col, "attenuation_color")!;
+				mat.attenuation_color = { ac.x, ac.y, ac.z };
+				mat.has_volume = true;
+			}
+			else if (arg.name == "attenuation_dist" || arg.name == "attenuation_distance")
+			{
+				double ad = self.expect_num(vp, arg.line, arg.col, arg.name)!;
+				if (ad <= 0.0)
+				{
+					self.set_error(arg.line, arg.col, "attenuation_distance must be > 0");
+					return EVAL_ERROR~;
+				}
+				if (!mat.has_volume)
+				{
+					mat.attenuation_color = { 1.0f, 1.0f, 1.0f };
+					mat.has_volume = true;
+				}
+				mat.attenuation_distance = (float)ad;
+			}
+			else if (arg.name == "dispersion")
+			{
+				double disp = self.expect_num(vp, arg.line, arg.col, "dispersion")!;
+				if (disp < 0.0)
+				{
+					self.set_error(arg.line, arg.col, "dispersion must be >= 0");
+					return EVAL_ERROR~;
+				}
+				mat.dispersion = (float)disp;
+			}
+			else
+			{
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'transmission'", arg.name);
+				return EVAL_ERROR~;
+			}
+		}
+		if (!has_factor) mat.transmission = 1.0f;
+		return val_mat(mat, self.ev.allocator);
+	}
+
+	if (name == "volume")
+	{
+		bool has_thickness = false;
+		sz pos = 0;
+		foreach (i, arg : rest)
+		{
+			Value tmp;
+			defer tmp.free();
+			Value* vp;
+			if (i == 0 && have_first_val)
+			{
+				vp = &first_val;
+			}
+			else
+			{
+				tmp = self.eval_expr(prog, arg.value)!;
+				vp = &tmp;
+			}
+
+			if (arg.name.len == 0)
+			{
+				if (pos > 0)
+				{
+					self.set_error(arg.line, arg.col, "Too many positional arguments for volume()");
+					return EVAL_ERROR~;
+				}
+				double th = self.expect_num(vp, arg.line, arg.col, "thickness")!;
+				if (!mat.has_volume)
+				{
+					mat.attenuation_color = { 1.0f, 1.0f, 1.0f };
+					mat.has_volume = true;
+				}
+				mat.thickness = (float)math::max(0.0, th);
+				has_thickness = true;
+				pos++;
+			}
+			else if (arg.name == "thickness")
+			{
+				double th = self.expect_num(vp, arg.line, arg.col, "thickness")!;
+				if (!mat.has_volume)
+				{
+					mat.attenuation_color = { 1.0f, 1.0f, 1.0f };
+					mat.has_volume = true;
+				}
+				mat.thickness = (float)math::max(0.0, th);
+				has_thickness = true;
+			}
+			else if (arg.name == "attenuation_color" || arg.name == "color")
+			{
+				Vec4f ac = self.expect_color(vp, arg.line, arg.col, "attenuation_color")!;
+				mat.attenuation_color = { ac.x, ac.y, ac.z };
+				mat.has_volume = true;
+			}
+			else if (arg.name == "attenuation_dist" || arg.name == "attenuation_distance" || arg.name == "distance")
+			{
+				double ad = self.expect_num(vp, arg.line, arg.col, arg.name)!;
+				if (ad <= 0.0)
+				{
+					self.set_error(arg.line, arg.col, "attenuation_distance must be > 0");
+					return EVAL_ERROR~;
+				}
+				if (!mat.has_volume)
+				{
+					mat.attenuation_color = { 1.0f, 1.0f, 1.0f };
+					mat.has_volume = true;
+				}
+				mat.attenuation_distance = (float)ad;
+			}
+			else if (arg.name == "dispersion")
+			{
+				double disp = self.expect_num(vp, arg.line, arg.col, "dispersion")!;
+				if (disp < 0.0)
+				{
+					self.set_error(arg.line, arg.col, "dispersion must be >= 0");
+					return EVAL_ERROR~;
+				}
+				mat.dispersion = (float)disp;
+			}
+			else
+			{
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'volume'", arg.name);
+				return EVAL_ERROR~;
+			}
+		}
+		if (!has_thickness)
+		{
+			if (!mat.has_volume)
+			{
+				mat.attenuation_color = { 1.0f, 1.0f, 1.0f };
+				mat.has_volume = true;
+			}
+			mat.thickness = 0.1f;
+		}
+		return val_mat(mat, self.ev.allocator);
+	}
+
+	if (name == "dispersion")
+	{
+		bool has_val = false;
+		sz pos = 0;
+		foreach (i, arg : rest)
+		{
+			Value tmp;
+			defer tmp.free();
+			Value* vp;
+			if (i == 0 && have_first_val)
+			{
+				vp = &first_val;
+			}
+			else
+			{
+				tmp = self.eval_expr(prog, arg.value)!;
+				vp = &tmp;
+			}
+
+			if (arg.name.len == 0)
+			{
+				if (pos > 0 || has_val) return self.arity_err(e, "dispersion", "1");
+				double v = self.expect_num(vp, arg.line, arg.col, "dispersion")!;
+				if (v < 0.0)
+				{
+					self.set_error(arg.line, arg.col, "dispersion must be >= 0");
+					return EVAL_ERROR~;
+				}
+				mat.dispersion = (float)v;
+				has_val = true;
+				pos++;
+			}
+			else if (arg.name == "value" || arg.name == "dispersion")
+			{
+				if (has_val)
+				{
+					self.set_error(arg.line, arg.col, "Duplicate value argument for 'dispersion'");
+					return EVAL_ERROR~;
+				}
+				double v = self.expect_num(vp, arg.line, arg.col, "dispersion")!;
+				if (v < 0.0)
+				{
+					self.set_error(arg.line, arg.col, "dispersion must be >= 0");
+					return EVAL_ERROR~;
+				}
+				mat.dispersion = (float)v;
+				has_val = true;
+			}
+			else
+			{
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'dispersion'", arg.name);
+				return EVAL_ERROR~;
+			}
+		}
+		if (!has_val) return self.arity_err(e, "dispersion", "1");
 		return val_mat(mat, self.ev.allocator);
 	}
 

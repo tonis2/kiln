@@ -798,3 +798,469 @@ p_unlit        = box(0.6) | move( 2.5, 0.3, 0) | mat(unlit_mat)
 	defer ustream.close();
 	test::eq(ustream.gltf.images.len(), (sz)3);
 }
+
+fn void test_export_unbaked_phase2_pbr_extensions()
+{
+	mesh::Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	MatId brushed = scene.upsert_material({
+		.name = "brushed",
+		.base_color = { 0.78f, 0.80f, 0.84f, 1.0f },
+		.metallic = 0.92f,
+		.roughness = 0.28f,
+		.anisotropy = 0.75f,
+		.anisotropy_rotation = 0.785398f,
+	});
+	MatId gem_spec = scene.upsert_material({
+		.name = "gem_spec",
+		.base_color = { 0.16f, 0.22f, 0.34f, 1.0f },
+		.roughness = 0.22f,
+		.has_specular = true,
+		.specular = 0.45f,
+		.specular_color = { 0.85f, 0.65f, 0.95f },
+	});
+	// Specular explicitly marked but at spec defaults (1.0, {1, 1, 1}) must omit the extension.
+	MatId default_spec = scene.upsert_material({
+		.name = "default_spec",
+		.base_color = { 0.5f, 0.5f, 0.5f, 1.0f },
+		.roughness = 0.5f,
+		.has_specular = true,
+		.specular = 1.0f,
+		.specular_color = { 1.0f, 1.0f, 1.0f },
+	});
+	MatId tinted_glass = scene.upsert_material({
+		.name = "tinted_glass",
+		.base_color = { 0.96f, 0.99f, 0.97f, 1.0f },
+		.roughness = 0.05f,
+		.has_ior = true,
+		.ior = 1.52f,
+		.transmission = 0.92f,
+		.has_volume = true,
+		.thickness = 0.04f,
+		.attenuation_distance = 0.8f,
+		.attenuation_color = { 0.75f, 0.95f, 0.82f },
+		.dispersion = 0.35f,
+	});
+	// Volume explicitly marked but at spec defaults (0, 0, {1, 1, 1}) must omit the extension.
+	MatId default_vol = scene.upsert_material({
+		.name = "default_vol",
+		.base_color = { 0.6f, 0.6f, 0.6f, 1.0f },
+		.roughness = 0.4f,
+		.has_volume = true,
+		.thickness = 0.0f,
+		.attenuation_distance = 0.0f,
+		.attenuation_color = { 1.0f, 1.0f, 1.0f },
+	});
+	// Spec exclusivity: unlit must omit all Phase 2 lighting extensions even when authored.
+	MatId unlit_p2 = scene.upsert_material({
+		.name = "unlit_p2",
+		.base_color = { 0.92f, 0.84f, 0.25f, 1.0f },
+		.roughness = 0.5f,
+		.anisotropy = 0.8f,
+		.anisotropy_rotation = 0.5f,
+		.has_specular = true,
+		.specular = 0.3f,
+		.specular_color = { 0.5f, 0.7f, 0.9f },
+		.transmission = 0.9f,
+		.has_volume = true,
+		.thickness = 0.2f,
+		.attenuation_distance = 0.5f,
+		.attenuation_color = { 0.5f, 0.8f, 0.6f },
+		.dispersion = 0.4f,
+		.unlit = true,
+	});
+
+	scene.set_part("p_brushed", make_quad({ -2.5, 0.0, 0.0 }, 0.4, brushed));
+	scene.set_part("p_spec", make_quad({ -1.5, 0.0, 0.0 }, 0.4, gem_spec));
+	scene.set_part("p_def_spec", make_quad({ -0.5, 0.0, 0.0 }, 0.4, default_spec));
+	scene.set_part("p_glass", make_quad({ 0.5, 0.0, 0.0 }, 0.4, tinted_glass));
+	scene.set_part("p_def_vol", make_quad({ 1.5, 0.0, 0.0 }, 0.4, default_vol));
+	scene.set_part("p_unlit_p2", make_quad({ 2.5, 0.0, 0.0 }, 0.4, unlit_p2));
+
+	String out_path = "/tmp/kiln_test_unbaked_phase2_ext.glb";
+	defer (void)file::delete(out_path);
+	GlbExportStats stats = glb::export_glb(&scene, out_path)!!;
+	test::eq(stats.materials, (sz)6);
+
+	Object* doc_json = kiln_glb_test_helpers::parse_glb_json(out_path, mem);
+	defer doc_json.free();
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_ANISOTROPY_EXTENSION),
+		"extensionsUsed must include KHR_materials_anisotropy");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_SPECULAR_EXTENSION),
+		"extensionsUsed must include KHR_materials_specular");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_TRANSMISSION_EXTENSION),
+		"extensionsUsed must include KHR_materials_transmission");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_VOLUME_EXTENSION),
+		"extensionsUsed must include KHR_materials_volume");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_DISPERSION_EXTENSION),
+		"extensionsUsed must include KHR_materials_dispersion");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_UNLIT_EXTENSION),
+		"extensionsUsed must include KHR_materials_unlit");
+
+	GltfStream stream = gltf::open(out_path)!!;
+	defer stream.close();
+
+	gltf::Material* m_brushed = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "brushed");
+	assert(m_brushed != null, "Missing brushed");
+	test::eq(m_brushed.anisotropy.present, true);
+	test::eq_approx(m_brushed.anisotropy.strength, 0.75f, delta: 1e-5);
+	test::eq_approx(m_brushed.anisotropy.rotation, 0.785398f, delta: 1e-5);
+	test::eq(m_brushed.anisotropy.texture.source, -1);
+
+	gltf::Material* m_spec = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "gem_spec");
+	assert(m_spec != null, "Missing gem_spec");
+	test::eq(m_spec.specular.present, true);
+	test::eq_approx(m_spec.specular.factor, 0.45f, delta: 1e-5);
+	test::eq_approx(m_spec.specular.color_factor.x, kmath::srgb_to_linear(0.85f), delta: 1e-5);
+	test::eq_approx(m_spec.specular.color_factor.y, kmath::srgb_to_linear(0.65f), delta: 1e-5);
+	test::eq_approx(m_spec.specular.color_factor.z, kmath::srgb_to_linear(0.95f), delta: 1e-5);
+	test::eq(m_spec.specular.texture.source, -1);
+	test::eq(m_spec.specular.color_texture.source, -1);
+
+	gltf::Material* m_def_spec = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "default_spec");
+	assert(m_def_spec != null, "Missing default_spec");
+	test::eq(m_def_spec.specular.present, false);
+
+	gltf::Material* m_glass = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "tinted_glass");
+	assert(m_glass != null, "Missing tinted_glass");
+	test::eq(m_glass.has_ior, true);
+	test::eq_approx(m_glass.ior, 1.52f, delta: 1e-5);
+	test::eq(m_glass.transmission.present, true);
+	test::eq_approx(m_glass.transmission.factor, 0.92f, delta: 1e-5);
+	test::eq(m_glass.transmission.texture.source, -1);
+	test::eq(m_glass.volume.present, true);
+	test::eq_approx(m_glass.volume.thickness_factor, 0.04f, delta: 1e-5);
+	test::eq_approx(m_glass.volume.attenuation_distance, 0.8f, delta: 1e-5);
+	test::eq_approx(m_glass.volume.attenuation_color.x, kmath::srgb_to_linear(0.75f), delta: 1e-5);
+	test::eq_approx(m_glass.volume.attenuation_color.y, kmath::srgb_to_linear(0.95f), delta: 1e-5);
+	test::eq_approx(m_glass.volume.attenuation_color.z, kmath::srgb_to_linear(0.82f), delta: 1e-5);
+	test::eq(m_glass.volume.thickness_texture.source, -1);
+	test::eq(m_glass.has_dispersion, true);
+	test::eq_approx(m_glass.dispersion, 0.35f, delta: 1e-5);
+
+	gltf::Material* m_def_vol = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "default_vol");
+	assert(m_def_vol != null, "Missing default_vol");
+	test::eq(m_def_vol.volume.present, false);
+
+	gltf::Material* m_unlit = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "unlit_p2");
+	assert(m_unlit != null, "Missing unlit_p2");
+	test::eq(m_unlit.unlit, true);
+	test::eq(m_unlit.anisotropy.present, false);
+	test::eq(m_unlit.specular.present, false);
+	test::eq(m_unlit.transmission.present, false);
+	test::eq(m_unlit.volume.present, false);
+	test::eq(m_unlit.has_dispersion, false);
+
+	// Isolated unlit export must not declare any Phase 2 lighting extension in extensionsUsed.
+	String unlit_path = "/tmp/kiln_test_unbaked_phase2_unlit.glb";
+	defer (void)file::delete(unlit_path);
+	(void)glb::export_glb(&scene, unlit_path, { .part_name = "p_unlit_p2" })!!;
+	Object* unlit_json = kiln_glb_test_helpers::parse_glb_json(unlit_path, mem);
+	defer unlit_json.free();
+	assert(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_UNLIT_EXTENSION),
+		"Unlit-only export must declare KHR_materials_unlit");
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_ANISOTROPY_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_SPECULAR_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_TRANSMISSION_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_VOLUME_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_DISPERSION_EXTENSION), false);
+}
+
+fn void test_export_baked_phase2_pbr_extensions()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	EvalResult r = ev.eval(
+`material aniso_scalar = pbr(color="#c0c4cc", rough=0.25, metal=0.9)
+  | anisotropy(0.75, 45)
+
+material aniso_tex = pbr(color="#c0c4cc", rough=0.25, metal=0.9)
+  | anisotropy(strength=smoothstep(0.1, 0.9, u), rot=mix(0, 90, v))
+  | tile(scale=(2, 3), offset=(0.25, 0.5))
+
+material spec_scalar = pbr(color="#2a3548", rough=0.3)
+  | specular(0.45, "#d8a0f0")
+
+material spec_tex = pbr(color="#2a3548", rough=0.3)
+  | specular(factor=mix(0.2, 0.9, u), color=mix("#ff6644", "#44aaff", v))
+  | tile(scale=(2, 2))
+
+material glass_scalar = pbr(color="#ffffff", rough=0.05)
+  | transmission(factor=0.9, ior=1.52, thickness=0.05, attenuation_color="#80e0a0", attenuation_dist=0.6, dispersion=0.25)
+
+material glass_tex = pbr(color="#f0f8ff", rough=0.08)
+  | transmission(factor=smoothstep(0.1, 0.9, u), ior=1.48)
+  | volume(thickness=mix(0.02, 0.16, smoothstep(0.1, 0.9, v)), attenuation_color="#a0e8c0", attenuation_dist=0.5, dispersion=0.4)
+  | tile(scale=(3, 2))
+
+material unlit_p2 = pbr(color="#f0d040", rough=0.4, unlit=true)
+  | anisotropy(strength=smoothstep(0.1, 0.9, u), rot=mix(0, 90, v))
+  | specular(factor=mix(0.2, 0.8, u), color=mix("#ff6644", "#44aaff", v))
+  | transmission(factor=smoothstep(0.1, 0.9, u), ior=1.6, dispersion=0.35)
+  | volume(thickness=mix(0.02, 0.12, v), attenuation_color="#80c0a0", attenuation_dist=0.5)
+
+p_aniso_scalar = box(0.6) | move(-3.0, 0.3, 0) | mat(aniso_scalar)
+p_aniso_tex    = box(0.6) | move(-2.0, 0.3, 0) | mat(aniso_tex)
+p_spec_scalar  = box(0.6) | move(-1.0, 0.3, 0) | mat(spec_scalar)
+p_spec_tex     = box(0.6) | move( 0.0, 0.3, 0) | mat(spec_tex)
+p_glass_scalar = box(0.6) | move( 1.0, 0.3, 0) | mat(glass_scalar)
+p_glass_tex    = box(0.6) | move( 2.0, 0.3, 0) | mat(glass_tex)
+p_unlit_p2     = box(0.6) | move( 3.0, 0.3, 0) | mat(unlit_p2)
+`);
+	defer r.free();
+	assert(r.ok, "Scene eval failed: %s", r.error);
+
+	tex::BakedScene baked = tex::bake_scene(&ev.scene, &ev.tex_programs, {
+		.bake = { .res = 32, .disable_ao = true },
+		.merge_all = true,
+	}, null, mem)!!;
+	defer baked.free();
+
+	String out_path = "/tmp/kiln_test_baked_phase2_ext.glb";
+	defer (void)file::delete(out_path);
+	GlbExportStats stats = glb::export_glb(&ev.scene, out_path, {
+		.baked = &baked,
+		.merge_all = true,
+	})!!;
+	test::eq(stats.materials, (sz)7);
+
+	Object* doc_json = kiln_glb_test_helpers::parse_glb_json(out_path, mem);
+	defer doc_json.free();
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_ANISOTROPY_EXTENSION),
+		"extensionsUsed must include KHR_materials_anisotropy");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_SPECULAR_EXTENSION),
+		"extensionsUsed must include KHR_materials_specular");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_TRANSMISSION_EXTENSION),
+		"extensionsUsed must include KHR_materials_transmission");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_VOLUME_EXTENSION),
+		"extensionsUsed must include KHR_materials_volume");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_DISPERSION_EXTENSION),
+		"extensionsUsed must include KHR_materials_dispersion");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_IOR_EXTENSION),
+		"extensionsUsed must include KHR_materials_ior");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_UNLIT_EXTENSION),
+		"extensionsUsed must include KHR_materials_unlit");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::TEXTURE_TRANSFORM_EXTENSION),
+		"extensionsUsed must include KHR_texture_transform");
+
+	GltfStream stream = gltf::open(out_path)!!;
+	defer stream.close();
+	stream.load_all_buffers()!!;
+	stream.load_all_images()!!;
+
+	// 3 (aniso_scalar) + 4 (aniso_tex) + 3 (spec_scalar) + 4 (spec_tex) + 3 (glass_scalar) + 4 (glass_tex) + 3 (unlit_p2) = 24 images.
+	test::eq(stream.gltf.images.len(), (sz)24);
+	test::eq(stream.gltf.textures.len(), (sz)24);
+
+	// 1. Baked anisotropy scalar zero-texture fast path.
+	gltf::Material* m_aniso_s = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "aniso_scalar");
+	assert(m_aniso_s != null, "Missing aniso_scalar");
+	test::eq(m_aniso_s.anisotropy.present, true);
+	test::eq(m_aniso_s.anisotropy.texture.source, -1);
+	test::eq_approx(m_aniso_s.anisotropy.strength, 0.75f, delta: 1e-4);
+	test::eq_approx(m_aniso_s.anisotropy.rotation, kmath::deg_to_rad(45.0), delta: 1e-4);
+
+	// 2. Baked spatially varying anisotropy: RG unit direction + B strength + KHR_texture_transform.
+	gltf::Material* m_aniso_t = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "aniso_tex");
+	assert(m_aniso_t != null, "Missing aniso_tex");
+	test::eq(m_aniso_t.anisotropy.present, true);
+	test::eq_approx(m_aniso_t.anisotropy.strength, 1.0f, delta: 1e-5);
+	test::eq_approx(m_aniso_t.anisotropy.rotation, 0.0f, delta: 1e-5);
+	test::ge(m_aniso_t.anisotropy.texture.source, 0);
+	test::eq_approx(m_aniso_t.anisotropy.texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_aniso_t.anisotropy.texture.scale.y, 3.0f, delta: 1e-5);
+	test::eq_approx(m_aniso_t.anisotropy.texture.offset.x, 0.25f, delta: 1e-5);
+	test::eq_approx(m_aniso_t.anisotropy.texture.offset.y, 0.5f, delta: 1e-5);
+
+	image::Image aniso_png = image::png::load_bytes(
+		stream.get_image_data((uint)m_aniso_t.anisotropy.texture.source)!!, mem)!!;
+	defer aniso_png.free();
+	test::eq(aniso_png.width, 32u);
+	test::eq(aniso_png.height, 32u);
+	test::eq(aniso_png.format, PixelFormat.RGB);
+	uint an_min_r = 255;
+	uint an_max_r = 0;
+	uint an_min_g = 255;
+	uint an_max_g = 0;
+	uint an_min_b = 255;
+	uint an_max_b = 0;
+	for (sz i = 0; i < aniso_png.pixels.len; i += 3)
+	{
+		uint cr = (uint)aniso_png.pixels[i + 0];
+		uint cg = (uint)aniso_png.pixels[i + 1];
+		uint cb = (uint)aniso_png.pixels[i + 2];
+		if (cr < an_min_r) an_min_r = cr;
+		if (cr > an_max_r) an_max_r = cr;
+		if (cg < an_min_g) an_min_g = cg;
+		if (cg > an_max_g) an_max_g = cg;
+		if (cb < an_min_b) an_min_b = cb;
+		if (cb > an_max_b) an_max_b = cb;
+		float dx = (float)cr * (2.0f / 255.0f) - 1.0f;
+		float dy = (float)cg * (2.0f / 255.0f) - 1.0f;
+		double dir_len = (double)math::sqrt(dx * dx + dy * dy);
+		test::eq_approx(dir_len, 1.0, delta: 0.03);
+	}
+	test::lt(an_min_r, 145u);
+	test::gt(an_max_r, 240u);
+	test::lt(an_min_g, 145u);
+	test::gt(an_max_g, 240u);
+	test::lt(an_min_b, 15u);
+	test::gt(an_max_b, 240u);
+
+	// 3. Baked specular scalar zero-texture fast path.
+	gltf::Material* m_spec_s = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "spec_scalar");
+	assert(m_spec_s != null, "Missing spec_scalar");
+	test::eq(m_spec_s.specular.present, true);
+	test::eq(m_spec_s.specular.texture.source, -1);
+	test::eq(m_spec_s.specular.color_texture.source, -1);
+	test::eq_approx(m_spec_s.specular.factor, 0.45f, delta: 1e-4);
+	test::eq_approx(m_spec_s.specular.color_factor.x, kmath::srgb_to_linear(216.0f / 255.0f), delta: 1e-4);
+	test::eq_approx(m_spec_s.specular.color_factor.y, kmath::srgb_to_linear(160.0f / 255.0f), delta: 1e-4);
+	test::eq_approx(m_spec_s.specular.color_factor.z, kmath::srgb_to_linear(240.0f / 255.0f), delta: 1e-4);
+
+	// 4. Baked spatially varying specular: single shared RGBA PNG + KHR_texture_transform.
+	gltf::Material* m_spec_t = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "spec_tex");
+	assert(m_spec_t != null, "Missing spec_tex");
+	test::eq(m_spec_t.specular.present, true);
+	test::ge(m_spec_t.specular.texture.source, 0);
+	test::eq(m_spec_t.specular.color_texture.source, m_spec_t.specular.texture.source);
+	test::eq_approx(m_spec_t.specular.factor, 1.0f, delta: 1e-5);
+	test::eq_approx(m_spec_t.specular.color_factor.x, 1.0f, delta: 1e-5);
+	test::eq_approx(m_spec_t.specular.color_factor.y, 1.0f, delta: 1e-5);
+	test::eq_approx(m_spec_t.specular.color_factor.z, 1.0f, delta: 1e-5);
+	test::eq_approx(m_spec_t.specular.texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_spec_t.specular.texture.scale.y, 2.0f, delta: 1e-5);
+	test::eq_approx(m_spec_t.specular.color_texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_spec_t.specular.color_texture.scale.y, 2.0f, delta: 1e-5);
+
+	image::Image spec_png = image::png::load_bytes(
+		stream.get_image_data((uint)m_spec_t.specular.texture.source)!!, mem)!!;
+	defer spec_png.free();
+	test::eq(spec_png.width, 32u);
+	test::eq(spec_png.height, 32u);
+	test::eq(spec_png.format, PixelFormat.RGBA);
+	uint sp_min_r = 255;
+	uint sp_max_r = 0;
+	uint sp_min_a = 255;
+	uint sp_max_a = 0;
+	for (sz i = 0; i < spec_png.pixels.len; i += 4)
+	{
+		uint cr = (uint)spec_png.pixels[i + 0];
+		uint ca = (uint)spec_png.pixels[i + 3];
+		if (cr < sp_min_r) sp_min_r = cr;
+		if (cr > sp_max_r) sp_max_r = cr;
+		if (ca < sp_min_a) sp_min_a = ca;
+		if (ca > sp_max_a) sp_max_a = ca;
+	}
+	test::lt(sp_min_r, 85u);
+	test::gt(sp_max_r, 240u);
+	test::lt(sp_min_a, 70u);
+	test::gt(sp_max_a, 215u);
+
+	// 5. Baked transmission + volume + dispersion scalar zero-texture fast path.
+	gltf::Material* m_glass_s = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "glass_scalar");
+	assert(m_glass_s != null, "Missing glass_scalar");
+	test::eq(m_glass_s.has_ior, true);
+	test::eq_approx(m_glass_s.ior, 1.52f, delta: 1e-5);
+	test::eq(m_glass_s.transmission.present, true);
+	test::eq(m_glass_s.transmission.texture.source, -1);
+	test::eq_approx(m_glass_s.transmission.factor, 0.9f, delta: 1e-4);
+	test::eq(m_glass_s.volume.present, true);
+	test::eq(m_glass_s.volume.thickness_texture.source, -1);
+	test::eq_approx(m_glass_s.volume.thickness_factor, 0.05f, delta: 1e-4);
+	test::eq_approx(m_glass_s.volume.attenuation_distance, 0.6f, delta: 1e-4);
+	test::eq_approx(m_glass_s.volume.attenuation_color.x, kmath::srgb_to_linear(128.0f / 255.0f), delta: 1e-4);
+	test::eq_approx(m_glass_s.volume.attenuation_color.y, kmath::srgb_to_linear(224.0f / 255.0f), delta: 1e-4);
+	test::eq_approx(m_glass_s.volume.attenuation_color.z, kmath::srgb_to_linear(160.0f / 255.0f), delta: 1e-4);
+	test::eq(m_glass_s.has_dispersion, true);
+	test::eq_approx(m_glass_s.dispersion, 0.25f, delta: 1e-4);
+
+	// 6. Baked spatially varying transmission + thickness sharing ONE RGB PNG + dispersion + transform.
+	gltf::Material* m_glass_t = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "glass_tex");
+	assert(m_glass_t != null, "Missing glass_tex");
+	test::eq(m_glass_t.has_ior, true);
+	test::eq_approx(m_glass_t.ior, 1.48f, delta: 1e-5);
+	test::eq(m_glass_t.transmission.present, true);
+	test::eq_approx(m_glass_t.transmission.factor, 1.0f, delta: 1e-5);
+	test::ge(m_glass_t.transmission.texture.source, 0);
+	test::eq(m_glass_t.volume.present, true);
+	test::eq(m_glass_t.volume.thickness_texture.source, m_glass_t.transmission.texture.source);
+	test::eq_approx(m_glass_t.volume.thickness_factor, 0.16f, delta: 1e-4);
+	test::eq_approx(m_glass_t.volume.attenuation_distance, 0.5f, delta: 1e-4);
+	test::eq_approx(m_glass_t.volume.attenuation_color.x, kmath::srgb_to_linear(160.0f / 255.0f), delta: 1e-4);
+	test::eq_approx(m_glass_t.volume.attenuation_color.y, kmath::srgb_to_linear(232.0f / 255.0f), delta: 1e-4);
+	test::eq_approx(m_glass_t.volume.attenuation_color.z, kmath::srgb_to_linear(192.0f / 255.0f), delta: 1e-4);
+	test::eq(m_glass_t.has_dispersion, true);
+	test::eq_approx(m_glass_t.dispersion, 0.4f, delta: 1e-4);
+	test::eq_approx(m_glass_t.transmission.texture.scale.x, 3.0f, delta: 1e-5);
+	test::eq_approx(m_glass_t.transmission.texture.scale.y, 2.0f, delta: 1e-5);
+	test::eq_approx(m_glass_t.volume.thickness_texture.scale.x, 3.0f, delta: 1e-5);
+	test::eq_approx(m_glass_t.volume.thickness_texture.scale.y, 2.0f, delta: 1e-5);
+
+	image::Image tv_png = image::png::load_bytes(
+		stream.get_image_data((uint)m_glass_t.transmission.texture.source)!!, mem)!!;
+	defer tv_png.free();
+	test::eq(tv_png.width, 32u);
+	test::eq(tv_png.height, 32u);
+	test::eq(tv_png.format, PixelFormat.RGB);
+	uint tv_min_r = 255;
+	uint tv_max_r = 0;
+	uint tv_min_g = 255;
+	uint tv_max_g = 0;
+	uint tv_max_b = 0;
+	for (sz i = 0; i < tv_png.pixels.len; i += 3)
+	{
+		uint cr = (uint)tv_png.pixels[i + 0];
+		uint cg = (uint)tv_png.pixels[i + 1];
+		uint cb = (uint)tv_png.pixels[i + 2];
+		if (cr < tv_min_r) tv_min_r = cr;
+		if (cr > tv_max_r) tv_max_r = cr;
+		if (cg < tv_min_g) tv_min_g = cg;
+		if (cg > tv_max_g) tv_max_g = cg;
+		if (cb > tv_max_b) tv_max_b = cb;
+	}
+	test::lt(tv_min_r, 10u);
+	test::gt(tv_max_r, 245u);
+	test::lt(tv_min_g, 45u);
+	test::gt(tv_max_g, 245u);
+	test::eq(tv_max_b, 0u);
+
+	// 7. Baked unlit exclusivity: skips all Phase 2 extensions and emits zero extra textures.
+	gltf::Material* m_unlit = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "unlit_p2");
+	assert(m_unlit != null, "Missing unlit_p2");
+	test::eq(m_unlit.unlit, true);
+	test::eq(m_unlit.has_ior, false);
+	test::eq(m_unlit.anisotropy.present, false);
+	test::eq(m_unlit.specular.present, false);
+	test::eq(m_unlit.transmission.present, false);
+	test::eq(m_unlit.volume.present, false);
+	test::eq(m_unlit.has_dispersion, false);
+
+	tex::BakedScene unlit_baked = tex::bake_scene(&ev.scene, &ev.tex_programs, {
+		.bake = { .res = 32, .disable_ao = true },
+		.part_name = "p_unlit_p2",
+	}, null, mem)!!;
+	defer unlit_baked.free();
+
+	String unlit_path = "/tmp/kiln_test_baked_phase2_unlit.glb";
+	defer (void)file::delete(unlit_path);
+	(void)glb::export_glb(&ev.scene, unlit_path, { .baked = &unlit_baked })!!;
+	Object* unlit_json = kiln_glb_test_helpers::parse_glb_json(unlit_path, mem);
+	defer unlit_json.free();
+	assert(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_UNLIT_EXTENSION),
+		"Baked unlit-only export must declare KHR_materials_unlit");
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_ANISOTROPY_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_SPECULAR_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_TRANSMISSION_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_VOLUME_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_DISPERSION_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_IOR_EXTENSION), false);
+
+	GltfStream ustream = gltf::open(unlit_path)!!;
+	defer ustream.close();
+	test::eq(ustream.gltf.images.len(), (sz)3);
+}

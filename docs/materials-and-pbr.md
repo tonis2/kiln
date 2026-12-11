@@ -19,7 +19,7 @@ material crate_paint = pbr(color=olive, rough=0.44 + 0.12 * fbm(20, 3), metal=0.
 
 ### Base Stages
 
-- `pbr(color, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=|sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, ior=, unlit=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
+- `pbr(color, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=|sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=, transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=, unlit=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
 - `preset(name, color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
 
 ### Pipeline Stages
@@ -28,7 +28,7 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 
 | Stage | Signature & Purpose |
 |---|---|
-| `layer` / `coat` | `layer(color=, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=/sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, mask=, opacity=, blend=, height_contrast=, height_offset=, color_blend=, rough_blend=, height_blend=)` — blend a material layer using `mask` (supports `blend="height"` physical height blending, additive RNM `detail=` micro-normals, per-texel `normal_strength=`, sheen/clearcoat overrides, and per-channel blend modes) |
+| `layer` / `coat` | `layer(color=, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=/sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=, transmission=, thickness=, mask=, opacity=, blend=, height_contrast=, height_offset=, color_blend=, rough_blend=, height_blend=)` — blend a material layer using `mask` (supports `blend="height"` physical height blending, additive RNM `detail=` micro-normals, per-texel `normal_strength=`, sheen/clearcoat/anisotropy/specular/transmission/thickness overrides, and per-channel blend modes) |
 | `mat_blend` | `mat_blend(other, mask=1, opacity=1, blend="normal\|height", height_contrast=0.75, height_offset=0, color_blend=, rough_blend=, height_blend=)` — compose two full PBR materials (pipeable `base \| mat_blend(other, ...)` or direct `mat_blend(base, other, ...)`) |
 | `bump` | `bump(amount, mask=)` — add micro-height detail folded into the tangent-space normal map |
 | `stripe` | `stripe(axis=by, pos=0.5, width=0.1, soft=0.008, color=, rough=, metal=, bump=, emissive=, mask=)` — band along `x`/`y`/`z`/`bx`/`by`/`bz` |
@@ -42,6 +42,11 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 | `alpha` | `alpha(value, mask=)` — opacity in `[0, 1]` |
 | `sheen` | `sheen(color, rough=0.5, mask=)` (keywords `color=`/`sheen_color=`, `rough=`/`sheen_rough=`, `mask=`) — grazing micro-fiber sheen (`KHR_materials_sheen`) |
 | `clearcoat` | `clearcoat(factor=1.0, rough=0.08, bump=, mask=)` (keywords `factor=`/`clearcoat=`, `rough=`/`clearcoat_rough=`, `bump=`/`clearcoat_bump=`, `mask=`) — secondary glossy clearcoat varnish/lacquer with optional dedicated clearcoat micro-height normal (`KHR_materials_clearcoat`) |
+| `anisotropy` | `anisotropy(strength=0.6, rot=0, mask=)` (keywords `strength=`/`anisotropy=`, `rot=`/`rotation=`/`anisotropy_rot=`/`anisotropy_rotation=` in degrees, `mask=`) — directional brushed/machined GGX specular anisotropy (`KHR_materials_anisotropy`) |
+| `specular` | `specular(factor=1.0, color="#ffffff", ior=, mask=)` (keywords `factor=`/`specular=`/`specular_factor=`, `color=`/`specular_color=`, optional constant `ior=`, `mask=`) — dielectric specular reflectance scaling and tint (`KHR_materials_specular`) |
+| `transmission` | `transmission(factor=1.0, ior=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, mask=)` (keywords `factor=`/`transmission=`, constant `ior=`, `thickness=` in meters, constant `attenuation_color=`, constant `attenuation_dist=`/`attenuation_distance=` `> 0` meters, constant `dispersion=` `>= 0`, `mask=`) — optical glass/gemstone transmission with optional IOR, volume absorption, and dispersion (`KHR_materials_transmission`) |
+| `volume` | `volume(thickness=0.1, attenuation_color=, attenuation_dist=, dispersion=, mask=)` (keywords `thickness=` in meters, constant `attenuation_color=`/`color=`, constant `attenuation_dist=`/`attenuation_distance=`/`distance=` `> 0` meters, constant `dispersion=` `>= 0`, `mask=`) — transmissive volume thickness and Beer-Lambert absorption (`KHR_materials_volume`) |
+| `dispersion` | `dispersion(value)` (constant finite number `>= 0`, default `0`) — Abbe chromatic refraction dispersion for glass and gemstones (`KHR_materials_dispersion`) |
 | `ior` | `ior(value)` (constant finite number `>= 1.0`, default `1.5`) — dielectric index of refraction (`KHR_materials_ior`) |
 | `unlit` | `unlit(value=true)` (constant boolean) — shadeless unlit shading (`KHR_materials_unlit`) |
 | `tile` | `tile(scale=, offset=, rot=, seamless=true)` — mark a material for seamless 2D repeating tile baking (`seamless=true` by default) and configure glTF `KHR_texture_transform` UV scale, offset, and rotation (degrees) |
@@ -49,7 +54,7 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 
 ### Legacy Flat Modifiers & Assignment
 
-Flat glTF material chains remain supported: `color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | emissive(col, strength=) | sheen(col, rough=) | clearcoat(factor, rough=) | ior(n) | unlit(true) | double_sided(true)`. Inline `mat(...)` overrides also accept `sheen=`/`sheen_color=`, `sheen_rough=`, `clearcoat=`, `clearcoat_rough=`, `ior=`, and `unlit=`.
+Flat glTF material chains remain supported: `color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | emissive(col, strength=) | sheen(col, rough=) | clearcoat(factor, rough=) | anisotropy(strength, rot=) | specular(factor, color=) | transmission(factor, ...) | volume(thickness, ...) | dispersion(value) | ior(n) | unlit(true) | double_sided(true)`. Inline `mat(...)` overrides also accept `sheen=`/`sheen_color=`, `sheen_rough=`, `clearcoat=`, `clearcoat_rough=`, `anisotropy=`, `anisotropy_rot=`, `specular=`, `specular_color=`, `transmission=`, `thickness=`, `attenuation_color=`, `attenuation_dist=`, `dispersion=`, `ior=`, and `unlit=`.
 
 Assign materials to whole parts or selected faces, either by name or inline:
 
@@ -257,18 +262,24 @@ material hammered_brass {
 
 ## Khronos glTF 2.0 PBR Material Extensions
 
-`kiln` exports and previews five Khronos PBR extensions alongside core metallic-roughness PBR, emitting each extension only when actively used by a material:
+`kiln` exports and previews ten ratified Khronos PBR extensions alongside core metallic-roughness PBR, emitting each extension only when actively used by a material:
 
 | glTF 2.0 Extension | Authored Via | Packing & Export Behavior |
 |---|---|---|
 | `KHR_materials_emissive_strength` | `pbr(emissive=, emissive_strength=)` or `\| emissive(color, strength=)` | Emitted when `emissive_strength > 1.0`; `emissive.png` is normalized to `[0, 1]` and scaled by the peak HDR `emissiveStrength` factor |
 | `KHR_materials_sheen` | `pbr(sheen=/sheen_color=, sheen_rough=)`, `layer(...)`, `\| sheen(...)` | **Zero-texture scalar fast path** (`sheenColorFactor` + `sheenRoughnessFactor`) when uniform within `1/255`; otherwise packs one shared RGBA8 `sheen.png` (`RGB` = sRGB sheen color, `A` = linear sheen roughness) referenced by both sheen texture slots |
 | `KHR_materials_clearcoat` | `pbr(clearcoat=, clearcoat_rough=, clearcoat_bump=)`, `layer(...)`, `\| clearcoat(...)` | **Zero-texture scalar fast path** (`clearcoatFactor` + `clearcoatRoughnessFactor`) when uniform within `1/255`; otherwise packs one shared linear RG `clearcoat.png` (`R` = factor, `G` = roughness, `B` = 0) referenced by both clearcoat texture slots, plus optional OpenGL tangent-space `clearcoat_normal.png` (`clearcoatNormalTexture`) when `clearcoat_bump` produces non-flat slopes |
-| `KHR_materials_ior` | `pbr(ior=)` or `\| ior(value)` (`>= 1.0`, constant) | Emitted whenever explicit `ior` differs from the glTF default `1.5` |
+| `KHR_materials_ior` | `pbr(ior=)`, `\| ior(value)`, `\| specular(ior=)`, or `\| transmission(ior=)` (`>= 1.0`, constant) | Emitted whenever explicit `ior` differs from the glTF default `1.5` |
 | `KHR_materials_unlit` | `pbr(unlit=true)` or `\| unlit(true)` (constant) | Emits shadeless glTF material and bypasses lighting in the software previewer |
+| `KHR_materials_anisotropy` | `pbr(anisotropy=, anisotropy_rot=)`, `layer(...)`, `\| anisotropy(...)` | **Zero-texture scalar fast path** (`anisotropyStrength` + `anisotropyRotation` in radians) when uniform within `1/255`; otherwise packs linear RGB `anisotropy.png` (`R` = `cos(rot) * 0.5 + 0.5`, `G` = `sin(rot) * 0.5 + 0.5` unit tangent-space direction, `B` = strength, with `anisotropyStrength = 1.0`, `anisotropyRotation = 0.0`) |
+| `KHR_materials_specular` | `pbr(specular=, specular_color=)`, `layer(...)`, `\| specular(...)` | Omitted automatically when at glTF default (`specular = 1.0`, `specular_color = "#ffffff"`); **zero-texture scalar fast path** (`specularFactor` + linear `specularColorFactor`) when uniform within `1/255`; otherwise packs one shared RGBA8 `specular.png` (`RGB` = sRGB specular color, `A` = linear specular factor) referenced by both `specularTexture` and `specularColorTexture` |
+| `KHR_materials_transmission` | `pbr(transmission=)`, `layer(...)`, `\| transmission(...)` | **Zero-texture scalar fast path** (`transmissionFactor`) when uniform within `1/255`; otherwise packs into the **`R` channel** of shared linear RGB `transmission_volume.png` (`transmissionFactor = 1.0`) |
+| `KHR_materials_volume` | `pbr(thickness=, attenuation_color=, attenuation_dist=)`, `layer(thickness=)`, `\| transmission(...)`, `\| volume(...)` | **Zero-texture scalar fast path** (`thicknessFactor` in meters, plus optional `attenuationColor` and positive `attenuationDistance`) when thickness is uniform; when thickness varies spatially, sets `thicknessFactor` to the peak thickness in meters and packs peak-normalized `thickness / thicknessFactor` into the **`G` channel** of shared linear RGB `transmission_volume.png` (`B = 0`) |
+| `KHR_materials_dispersion` | `pbr(dispersion=)`, `\| transmission(dispersion=)`, `\| volume(dispersion=)`, `\| dispersion(value)` (`>= 0`, constant) | Emitted when `dispersion > 0` for refractive chromatic dispersion in glass and gemstones |
 
-- **Zero-texture scalar fast path**: Uniform `sheen` or `clearcoat` values emit scalar glTF factors only and allocate zero extra PNG/KTX2 textures. Weathering layers (including `smart_rust`, `smart_edge_chip`, `smart_grime`, and `smart_moss`) pass `clearcoat=0.0` so chipping, rust, moss, and grime strip clearcoat naturally and switch automatically to the packed `clearcoat.png` map when layered over a clearcoated base.
-- **KTX2 UASTC encoding**: Under hybrid `--textures ktx2`, extension textures (`sheen`, `clearcoat`, `clearcoat_normal`) encode as **UASTC 4×4 + Zstd** (with full mip chains and normal renormalization on `clearcoat_normal`) so uncorrelated RGBA/RG channels and clearcoat normals never suffer ETC1S cross-channel bleed.
+- **Zero-texture scalar fast path**: Uniform `sheen`, `clearcoat`, `anisotropy`, `specular`, `transmission`, or `thickness` values emit scalar glTF factors only and allocate zero extra PNG/KTX2 textures. Weathering layers (`smart_rust`, `smart_edge_chip`, `smart_grime`, and `smart_moss`) pass `clearcoat=0.0` — and `smart_rust`, `smart_grime`, and `smart_moss` also pass `anisotropy=0.0` — so corrosion, moss, and grime strip clearcoat and directional metallic brushing naturally and switch automatically to packed maps when layered over a clearcoated or brushed base.
+- **Shared `transmission_volume.png` & lazy raytraced `thickness`**: Because `KHR_materials_transmission` reads `R` and `KHR_materials_volume` reads `G`, spatially varying transmission and thickness share a single linear RGB texture (`transmission_volume.png`, `B = 0`) with `thicknessFactor` set to the peak thickness in meters. Referencing the built-in `thickness` context input (e.g. `transmission(factor=0.88, ior=1.52, thickness=clamp(thickness, 0.15, 1.0) * 0.08, attenuation_color="#0b5566", attenuation_dist=0.14)`) automatically triggers inverted-normal raytraced thickness baking only for shaders that read it.
+- **KTX2 UASTC encoding**: Under hybrid `--textures ktx2`, all extension maps (`sheen`, `clearcoat`, `clearcoat_normal`, `anisotropy`, `specular`, `transmission_volume`) encode as **UASTC 4×4 + Zstd** (with full mip chains and normal renormalization on `clearcoat_normal`) so uncorrelated RGBA/RG channels, tangent-space anisotropy directions, and clearcoat normals never suffer ETC1S cross-channel bleed.
 
 ## Smart Material Presets (13 Built-ins)
 
@@ -278,7 +289,7 @@ All 13 presets evaluate seamlessly in 3D Y-up object space (no UV seam discontin
 |---|---|
 | `rusted_steel` | Brushed steel with cavity-driven pitted iron-oxide rust blooms |
 | `painted_metal` | Satin industrial paint with chipped edges revealing scratched steel |
-| `brushed_steel` | Anisotropic directional brushed steel with micro-scratches and oiled crevices |
+| `brushed_steel` | Anisotropic directional brushed steel with `KHR_materials_anisotropy`, micro-scratches, and oiled crevices that strip anisotropy |
 | `weathered_copper` | Warm metallic copper with matte teal verdigris patina in cavities and streaks |
 | `anodized_aluminum` | Bead-blasted anodized aluminum with bright raw metallic edge scuffs |
 | `rally_paint` | Automotive paint with glossy `KHR_materials_clearcoat` + orange-peel clearcoat normal, stripped over chipped edges and lower-Y road grime |
@@ -337,7 +348,7 @@ The baking pipeline runs across up to 8 worker threads (`res` in `32..4096`, def
 1. **UV-space geometry rasterization**: World position, smooth normal, MikkTSpace tangent, `[0, 1]` bbox coordinates, and multi-scale signed geometric curvature in glTF UV space (filtered per material when per-material full-atlas mode is active).
 2. **Shared `TriBVH` contact baking**: Builds a single scene `TriBVH` occluder shared across all parts and materials to raytrace hemisphere ambient occlusion + tight `contact_ao` + `bent_normal` (`--ao-samples`, default `32`; `0` disables AO), lazy inverted-normal `thickness` (when referenced by a shader), sharp convex `edge_wear` (`35°` default crease), concave `cavity`, and signed `curvature`, cached across edits via geometry + material-filter + occluder hashing.
 3. **Tex-Graph / Tex-Pipe synthesis, RNM normals & TPDF dithering**: Evaluates any 2D UV-continuity-guarded (or toroidal in tileable mode) spatial anchor passes (`blur`, `dir_blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`, `edge_detect`, `dilate`, `erode`, `buffer`) in topological order, then evaluates compiled material programs per texel—optionally grounding crevices into linear-space dielectric albedo weighted by `1 - metallic` so pure metallic `F0` reflectance is never darkened (`--ao-in-albedo` / MCP `ao_in_albedo`, range `0..1`, default `0.30`; `0` disables)—and records macro `height`, optional RNM `detail_bump`, and per-texel `normal_strength`. Converts height fields into OpenGL green-up tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (wrapped toroidally in tileable mode; falling back to centered 3D finite differences at UV island boundaries and seams), layers micro-detail via RNM, quantizes albedo/ORM/normals with deterministic TPDF dithering (preserving exact `(128, 128, 255)` on flat surfaces), and runs 8-pass bias-free UV gutter dilation (skipped in tileable mode) to prevent mipmap bleeding.
-4. **Packed glTF maps**: Embeds lossless PNG textures (default) or GPU-ready KTX2 (`KHR_texture_basisu`) textures directly in `.glb` (and optionally writes `albedo.png`, `orm.png` with `R=AO, G=Roughness, B=Metallic`, `normal.png`, `emissive.png`, `sheen.png`, `clearcoat.png`, and `clearcoat_normal.png` to `--maps-dir` when present).
+4. **Packed glTF maps**: Embeds lossless PNG textures (default) or GPU-ready KTX2 (`KHR_texture_basisu`) textures directly in `.glb` (and optionally writes `albedo.png`, `orm.png` with `R=AO, G=Roughness, B=Metallic`, `normal.png`, `emissive.png`, `sheen.png`, `clearcoat.png`, `clearcoat_normal.png`, `anisotropy.png`, `specular.png`, and `transmission_volume.png` to `--maps-dir` when present).
 
 ## KTX2 Export & Smart Per-Channel Compression (`KHR_texture_basisu`)
 
@@ -347,7 +358,7 @@ Export baked `.glb` assets with GPU-transcodable KTX2 textures (full mip chains 
 kiln bake crate.kiln --out crate.glb --res 512 --textures ktx2 --ktx-quality 90
 ```
 
-| Mode (`--textures` / MCP `textures`) | Albedo & Emissive (sRGB) | Normal, ORM & Extension Maps (Sheen, Clearcoat, Clearcoat Normal) | Best For |
+| Mode (`--textures` / MCP `textures`) | Albedo & Emissive (sRGB) | Normal, ORM & Extension Maps (Sheen, Clearcoat, Anisotropy, Specular, Transmission/Volume) | Best For |
 |---|---|---|---|
 | `png` *(default)* | Lossless PNG | Lossless PNG | Core glTF 2.0 universal compatibility |
 | `ktx2` *(smart hybrid)* | **ETC1S + BasisLZ** (5×–10× smaller) | **UASTC 4×4 + Zstd** (artifact-free) | Default game/web delivery — sharp normals and independent ORM channels with compact color maps |
@@ -380,6 +391,10 @@ The pure-CPU Cook-Torrance GGX studio previewer renders without any GPU:
   - `ao`: Baked hemisphere ambient occlusion grayscale
   - `sheen`: Sheen color and grazing velvet sheen map visualization
   - `clearcoat`: Clearcoat factor and roughness visualization
+  - `anisotropy`: Anisotropy strength and tangent-space direction visualization
+  - `specular`: Dielectric specular factor and specular color visualization
+  - `transmission`: Optical transmission factor grayscale
+  - `thickness`: Normalized volume thickness grayscale
   - `uv`: Checker/coordinate UV layout inspection
 
 Non-`shaded` debug channels trigger baking automatically if `bake_res` was omitted.

@@ -394,7 +394,11 @@ fn void test_preview_shaded_and_all_debug_channels()
 	test::eq(preview::parse_channel("METALLIC")!!, PreviewChannel.METALLIC);
 	test::eq(preview::parse_channel("ao")!!, PreviewChannel.AO);
 	test::eq(preview::parse_channel("UV")!!, PreviewChannel.UV);
-	test::@error(preview::parse_channel("specular"), preview::RENDER_INVALID_CHANNEL);
+	test::eq(preview::parse_channel("anisotropy")!!, PreviewChannel.ANISOTROPY);
+	test::eq(preview::parse_channel("specular")!!, PreviewChannel.SPECULAR);
+	test::eq(preview::parse_channel("transmission")!!, PreviewChannel.TRANSMISSION);
+	test::eq(preview::parse_channel("thickness")!!, PreviewChannel.THICKNESS);
+	test::@error(preview::parse_channel("bogus"), preview::RENDER_INVALID_CHANNEL);
 	test::@error(preview::parse_channel(""), preview::RENDER_INVALID_CHANNEL);
 
 	TestSceneSetup setup = kiln_pbr_pipeline_test_helpers::build_crate_and_floor(mem);

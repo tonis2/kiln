@@ -36,6 +36,14 @@ fn bool pbr_in_range(PbrSample s)
 	if (!math::is_finite(s.clearcoat) || s.clearcoat < 0.0f || s.clearcoat > 1.0f) return false;
 	if (!math::is_finite(s.clearcoat_roughness) || s.clearcoat_roughness < 0.0f || s.clearcoat_roughness > 1.0f) return false;
 	if (!math::is_finite(s.clearcoat_bump)) return false;
+	if (!math::is_finite(s.anisotropy) || s.anisotropy < 0.0f || s.anisotropy > 1.0f) return false;
+	if (!math::is_finite(s.anisotropy_rotation)) return false;
+	if (!math::is_finite(s.specular) || s.specular < 0.0f || s.specular > 1.0f) return false;
+	if (!math::is_finite(s.specular_color.x) || s.specular_color.x < 0.0f || s.specular_color.x > 1.0f) return false;
+	if (!math::is_finite(s.specular_color.y) || s.specular_color.y < 0.0f || s.specular_color.y > 1.0f) return false;
+	if (!math::is_finite(s.specular_color.z) || s.specular_color.z < 0.0f || s.specular_color.z > 1.0f) return false;
+	if (!math::is_finite(s.transmission) || s.transmission < 0.0f || s.transmission > 1.0f) return false;
+	if (!math::is_finite(s.thickness) || s.thickness < 0.0f) return false;
 	return true;
 }
 
@@ -2821,6 +2829,344 @@ fn void test_ior_and_unlit_propagation_and_validation_errors()
 		test::eq(flat_bad.ok, false);
 		assert(flat_bad.error.contains("1.0"), "Expected flat ior >= 1.0 diagnostic (got: %s)", flat_bad.error);
 		flat_bad.free();
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_anisotropy_specular_transmission_volume_dispersion_fast_path_vs_textured()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		BakedMaps maps = kiln_tex_graph_test_helpers::make_front_quad_maps(32, false, &tracker);
+		defer maps.free();
+
+		// Populate a smooth vertical thickness ramp across valid texels for peak-normalized volume tests.
+		float peak_thick_in = 0.0f;
+		for (uint y = 0; y < 32; y++)
+		{
+			float tv = 0.2f + 0.8f * ((float)y / 31.0f);
+			for (uint x = 0; x < 32; x++)
+			{
+				sz idx = (sz)y * 32 + (sz)x;
+				maps.thickness[idx] = tv;
+				if (maps.valid[idx] && tv > peak_thick_in) peak_thick_in = tv;
+			}
+		}
+
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"material aniso_const = pbr(color=metal_f0(\"steel\"), rough=0.22, metal=1.0) | anisotropy(strength=0.72, rot=45.0)\n"
+			"material aniso_var = pbr(color=metal_f0(\"steel\"), rough=0.22, metal=1.0)\n"
+			"  | anisotropy(strength=smoothstep(0.1, 0.9, bx), rot=by * 90.0)\n"
+			"material spec_default = pbr(color=\"#556677\", rough=0.40) | specular(factor=1.0, color=\"#ffffff\")\n"
+			"material spec_const = pbr(color=\"#556677\", rough=0.40) | specular(factor=0.55, color=\"#cc8866\", ior=1.6)\n"
+			"material spec_var = pbr(color=\"#556677\", rough=0.40)\n"
+			"  | specular(factor=smoothstep(0.1, 0.9, bx), color=rgb(0.4 + by * 0.6, 0.5, 0.8))\n"
+			"material glass_const = pbr(color=\"#eef8ff\", rough=0.04, metal=0.0)\n"
+			"  | transmission(factor=0.90, ior=1.52)\n"
+			"  | volume(thickness=0.05, attenuation_color=\"#2080a0\", attenuation_dist=0.25)\n"
+			"  | dispersion(0.18)\n"
+			"material gem_var = pbr(color=\"#f0c0c8\", rough=0.04, metal=0.0)\n"
+			"  | transmission(factor=smoothstep(0.1, 0.9, bx), ior=1.77, thickness=thickness * 0.40, attenuation_color=\"#b50820\", attenuation_dist=0.03, dispersion=0.28)\n";
+
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		// 1. Constant anisotropy takes the zero-texture scalar fast path with degrees -> radians conversion.
+		TexProgram* p_ac = ev.tex_programs.get_ref(ev.scene.mat_map["aniso_const"]!!)!!;
+		test::eq(p_ac.uses_anisotropy, true);
+		BakedPbrTextures b_ac = tex::synthesize_pbr(&maps, p_ac, { .threads = 2 }, &tracker);
+		defer b_ac.free();
+		test::eq(b_ac.has_anisotropy, true);
+		test::eq(b_ac.has_anisotropy_texture, false);
+		test::eq(b_ac.anisotropy_rgb.len, (sz)0);
+		test::eq_approx((double)b_ac.anisotropy_strength, 0.72, delta: 2e-3);
+		test::eq_approx((double)b_ac.anisotropy_rotation, kmath::deg_to_rad(45.0), delta: 2e-3);
+
+		// 2. Spatially varying anisotropy packs unit-length RG tangent direction + B strength.
+		TexProgram* p_av = ev.tex_programs.get_ref(ev.scene.mat_map["aniso_var"]!!)!!;
+		test::eq(p_av.uses_anisotropy, true);
+		BakedPbrTextures b_av = tex::synthesize_pbr(&maps, p_av, { .threads = 2 }, &tracker);
+		defer b_av.free();
+		test::eq(b_av.has_anisotropy, true);
+		test::eq(b_av.has_anisotropy_texture, true);
+		test::eq_approx((double)b_av.anisotropy_strength, 1.0, delta: 1e-5);
+		test::eq_approx((double)b_av.anisotropy_rotation, 0.0, delta: 1e-5);
+		test::eq(b_av.anisotropy_rgb.len, (sz)(32 * 32 * 3));
+		for (sz i = 0; i < (sz)(32 * 32); i++)
+		{
+			if (!maps.valid[i]) continue;
+			float dx = (float)b_av.anisotropy_rgb[i * 3 + 0] / 255.0f * 2.0f - 1.0f;
+			float dy = (float)b_av.anisotropy_rgb[i * 3 + 1] / 255.0f * 2.0f - 1.0f;
+			float len = math::sqrt(dx * dx + dy * dy);
+			test::eq_approx((double)len, 1.0, delta: 0.03);
+		}
+		sz left_o3 = ((sz)16 * 32 + 2) * 3;
+		sz right_o3 = ((sz)16 * 32 + 29) * 3;
+		sz top_o3 = ((sz)2 * 32 + 16) * 3;
+		sz bot_o3 = ((sz)29 * 32 + 16) * 3;
+		test::lt((int)b_av.anisotropy_rgb[left_o3 + 2], 20);
+		test::gt((int)b_av.anisotropy_rgb[right_o3 + 2], 220);
+		test::gt((int)b_av.anisotropy_rgb[bot_o3 + 0], 235);
+		test::gt((int)b_av.anisotropy_rgb[top_o3 + 1], 235);
+
+		// 3. Default specular (1.0, #ffffff) omits KHR_materials_specular cleanly.
+		TexProgram* p_sd = ev.tex_programs.get_ref(ev.scene.mat_map["spec_default"]!!)!!;
+		BakedPbrTextures b_sd = tex::synthesize_pbr(&maps, p_sd, { .threads = 2 }, &tracker);
+		defer b_sd.free();
+		test::eq(b_sd.has_specular, false);
+		test::eq(b_sd.has_specular_texture, false);
+		test::eq(b_sd.specular_rgba.len, (sz)0);
+
+		// 4. Constant specular takes the zero-texture scalar fast path + optional ior.
+		TexProgram* p_sc = ev.tex_programs.get_ref(ev.scene.mat_map["spec_const"]!!)!!;
+		test::eq(p_sc.uses_specular, true);
+		BakedPbrTextures b_sc = tex::synthesize_pbr(&maps, p_sc, { .threads = 2 }, &tracker);
+		defer b_sc.free();
+		test::eq(b_sc.has_specular, true);
+		test::eq(b_sc.has_specular_texture, false);
+		test::eq(b_sc.specular_rgba.len, (sz)0);
+		test::eq_approx((double)b_sc.specular_factor, 0.55, delta: 2e-3);
+		test::eq_approx((double)b_sc.specular_color_factor.x, 204.0 / 255.0, delta: 2e-3);
+		test::eq_approx((double)b_sc.specular_color_factor.y, 136.0 / 255.0, delta: 2e-3);
+		test::eq_approx((double)b_sc.specular_color_factor.z, 102.0 / 255.0, delta: 2e-3);
+		test::eq(b_sc.has_ior, true);
+		test::eq_approx((double)b_sc.ior, 1.6, delta: 1e-4);
+
+		// 5. Spatially varying specular packs shared RGBA (`RGB`=specular color, `A`=specular factor).
+		TexProgram* p_sv = ev.tex_programs.get_ref(ev.scene.mat_map["spec_var"]!!)!!;
+		BakedPbrTextures b_sv = tex::synthesize_pbr(&maps, p_sv, { .threads = 2 }, &tracker);
+		defer b_sv.free();
+		test::eq(b_sv.has_specular, true);
+		test::eq(b_sv.has_specular_texture, true);
+		test::eq_approx((double)b_sv.specular_factor, 1.0, delta: 1e-5);
+		test::eq_approx((double)b_sv.specular_color_factor.x, 1.0, delta: 1e-5);
+		test::eq_approx((double)b_sv.specular_color_factor.y, 1.0, delta: 1e-5);
+		test::eq_approx((double)b_sv.specular_color_factor.z, 1.0, delta: 1e-5);
+		test::eq(b_sv.specular_rgba.len, (sz)(32 * 32 * 4));
+		sz left_o4 = ((sz)16 * 32 + 2) * 4;
+		sz right_o4 = ((sz)16 * 32 + 29) * 4;
+		sz top_o4 = ((sz)2 * 32 + 16) * 4;
+		sz bot_o4 = ((sz)29 * 32 + 16) * 4;
+		test::lt((int)b_sv.specular_rgba[left_o4 + 3], 20);
+		test::gt((int)b_sv.specular_rgba[right_o4 + 3], 220);
+		test::gt((int)b_sv.specular_rgba[top_o4 + 0], 220);
+		test::lt((int)b_sv.specular_rgba[bot_o4 + 0], 130);
+
+		// 6. Constant transmission + volume + dispersion takes the zero-texture fast path without triggering thickness baking.
+		TexProgram* p_gc = ev.tex_programs.get_ref(ev.scene.mat_map["glass_const"]!!)!!;
+		test::eq(p_gc.uses_transmission, true);
+		test::eq(p_gc.uses_volume, true);
+		test::eq(p_gc.uses_thickness, false);
+		BakedPbrTextures b_gc = tex::synthesize_pbr(&maps, p_gc, { .threads = 2 }, &tracker);
+		defer b_gc.free();
+		test::eq(b_gc.has_transmission, true);
+		test::eq(b_gc.has_transmission_texture, false);
+		test::eq_approx((double)b_gc.transmission_factor, 0.90, delta: 2e-3);
+		test::eq(b_gc.has_volume, true);
+		test::eq(b_gc.has_thickness_texture, false);
+		test::eq_approx((double)b_gc.thickness_factor, 0.05, delta: 1e-4);
+		test::eq_approx((double)b_gc.attenuation_distance, 0.25, delta: 1e-4);
+		test::eq_approx((double)b_gc.attenuation_color.x, 32.0 / 255.0, delta: 2e-3);
+		test::eq_approx((double)b_gc.attenuation_color.y, 128.0 / 255.0, delta: 2e-3);
+		test::eq_approx((double)b_gc.attenuation_color.z, 160.0 / 255.0, delta: 2e-3);
+		test::eq_approx((double)b_gc.dispersion, 0.18, delta: 1e-4);
+		test::eq(b_gc.transmission_volume_rgb.len, (sz)0);
+
+		// 7. Spatially varying transmission + raytraced `thickness` packs shared `transmission_volume_rgb` and peak-normalizes `thickness_factor`.
+		TexProgram* p_gv = ev.tex_programs.get_ref(ev.scene.mat_map["gem_var"]!!)!!;
+		test::eq(p_gv.uses_transmission, true);
+		test::eq(p_gv.uses_volume, true);
+		test::eq(p_gv.uses_thickness, true);
+		BakedPbrTextures b_gv = tex::synthesize_pbr(&maps, p_gv, { .threads = 2 }, &tracker);
+		defer b_gv.free();
+		test::eq(b_gv.has_transmission, true);
+		test::eq(b_gv.has_transmission_texture, true);
+		test::eq_approx((double)b_gv.transmission_factor, 1.0, delta: 1e-5);
+		test::eq(b_gv.has_volume, true);
+		test::eq(b_gv.has_thickness_texture, true);
+		test::eq_approx((double)b_gv.thickness_factor, (double)(peak_thick_in * 0.40f), delta: 2e-3);
+		test::eq(b_gv.has_ior, true);
+		test::eq_approx((double)b_gv.ior, 1.77, delta: 1e-4);
+		test::eq_approx((double)b_gv.attenuation_distance, 0.03, delta: 1e-4);
+		test::eq_approx((double)b_gv.dispersion, 0.28, delta: 1e-4);
+		test::eq(b_gv.transmission_volume_rgb.len, (sz)(32 * 32 * 3));
+		test::lt((int)b_gv.transmission_volume_rgb[left_o3 + 0], 20);
+		test::gt((int)b_gv.transmission_volume_rgb[right_o3 + 0], 220);
+		test::lt((int)b_gv.transmission_volume_rgb[top_o3 + 1], 90);
+		test::gt((int)b_gv.transmission_volume_rgb[bot_o3 + 1], 220);
+		test::eq((int)b_gv.transmission_volume_rgb[bot_o3 + 2], 0);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_phase2_mat_blend_propagation_and_validation_errors()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"material proc_metal = pbr(color=metal_f0(\"steel\"), rough=0.20, metal=1.0)\n"
+			"  | anisotropy(strength=0.80, rot=60.0)\n"
+			"  | specular(factor=0.50, color=\"#aaccff\")\n"
+			"material proc_gem = pbr(color=\"#f0b8c0\", rough=0.04, metal=0.0)\n"
+			"  | transmission(factor=0.80, ior=1.77, thickness=0.06, attenuation_color=\"#b50820\", attenuation_dist=0.04, dispersion=0.25)\n"
+			"material flat_gem = color(\"#cceeff\") | roughness(0.05) | transmission(0.85)\n"
+			"  | volume(thickness=0.08, attenuation_color=\"#105070\", attenuation_dist=0.12)\n"
+			"  | dispersion(0.22) | anisotropy(0.40, 30.0) | specular(0.60, \"#ddeeff\")\n"
+			"material blend_proc {\n"
+			"    proc_metal | mat_blend(proc_gem, mask=0.5)\n"
+			"}\n"
+			"material blend_flat {\n"
+			"    flat_gem | mat_blend(pbr(color=\"#333333\", rough=0.5), mask=0.5)\n"
+			"}\n";
+
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		EvalCtx ctx = { .pos = { 0.25f, 0.50f, 0.25f }, .normal = { 0, 1, 0 }, .ao = 1.0f };
+
+		// 1. Procedural mat_blend propagates Phase 2 flags, constants, per-texel blends, and survives clone().
+		TexProgram* p_bp = ev.tex_programs.get_ref(ev.scene.mat_map["blend_proc"]!!)!!;
+		test::eq(p_bp.uses_anisotropy, true);
+		test::eq(p_bp.uses_specular, true);
+		test::eq(p_bp.uses_transmission, true);
+		test::eq(p_bp.uses_volume, true);
+		test::eq(p_bp.has_attenuation, true);
+		test::eq_approx((double)p_bp.attenuation_distance, 0.04, delta: 1e-4);
+		test::eq_approx((double)p_bp.dispersion, 0.25, delta: 1e-4);
+		test::eq(p_bp.has_ior, true);
+		test::eq_approx((double)p_bp.ior, 1.77, delta: 1e-4);
+
+		TexProgram bp_clone = p_bp.clone(&tracker);
+		defer bp_clone.free();
+		test::eq(bp_clone.uses_anisotropy, true);
+		test::eq(bp_clone.uses_specular, true);
+		test::eq(bp_clone.uses_transmission, true);
+		test::eq(bp_clone.uses_volume, true);
+		test::eq(bp_clone.has_attenuation, true);
+		test::eq_approx((double)bp_clone.attenuation_distance, 0.04, delta: 1e-4);
+		test::eq_approx((double)bp_clone.dispersion, 0.25, delta: 1e-4);
+
+		PbrSample s_bp = bp_clone.eval(&ctx);
+		assert(kiln_tex_graph_test_helpers::pbr_in_range(s_bp), "blend_proc sample invalid");
+		test::eq_approx((double)s_bp.anisotropy, 0.40, delta: 1e-4);
+		test::eq_approx((double)s_bp.anisotropy_rotation, kmath::deg_to_rad(30.0), delta: 1e-4);
+		test::eq(s_bp.has_specular, true);
+		test::eq_approx((double)s_bp.specular, 0.75, delta: 1e-4);
+		test::eq_approx((double)s_bp.transmission, 0.40, delta: 1e-4);
+		test::eq_approx((double)s_bp.thickness, 0.03, delta: 1e-4);
+
+		// 2. Flat Phase 2 material propagates through mat_blend and tex_program_from_flat.
+		TexProgram* p_bf = ev.tex_programs.get_ref(ev.scene.mat_map["blend_flat"]!!)!!;
+		test::eq(p_bf.uses_anisotropy, true);
+		test::eq(p_bf.uses_specular, true);
+		test::eq(p_bf.uses_transmission, true);
+		test::eq(p_bf.uses_volume, true);
+		test::eq(p_bf.has_attenuation, true);
+		test::eq_approx((double)p_bf.attenuation_distance, 0.12, delta: 1e-4);
+		test::eq_approx((double)p_bf.dispersion, 0.22, delta: 1e-4);
+
+		PbrSample s_bf = p_bf.eval(&ctx);
+		assert(kiln_tex_graph_test_helpers::pbr_in_range(s_bf), "blend_flat sample invalid");
+		test::eq_approx((double)s_bf.anisotropy, 0.20, delta: 1e-4);
+		test::eq_approx((double)s_bf.anisotropy_rotation, kmath::deg_to_rad(15.0), delta: 1e-4);
+		test::eq(s_bf.has_specular, true);
+		test::eq_approx((double)s_bf.specular, 0.80, delta: 1e-4);
+		test::eq_approx((double)s_bf.transmission, 0.425, delta: 1e-4);
+		test::eq_approx((double)s_bf.thickness, 0.04, delta: 1e-4);
+
+		mesh::MaterialDef m_flat = ev.scene.material_of(ev.scene.mat_map["flat_gem"]!!);
+		TexProgram p_from_flat = tex::tex_program_from_flat(m_flat, &tracker);
+		defer p_from_flat.free();
+		test::eq(p_from_flat.uses_anisotropy, true);
+		test::eq(p_from_flat.uses_specular, true);
+		test::eq(p_from_flat.uses_transmission, true);
+		test::eq(p_from_flat.uses_volume, true);
+		test::eq(p_from_flat.has_attenuation, true);
+		test::eq_approx((double)p_from_flat.attenuation_distance, 0.12, delta: 1e-4);
+		test::eq_approx((double)p_from_flat.dispersion, 0.22, delta: 1e-4);
+
+		// 3. Validation errors: non-positive attenuation_dist, negative dispersion, and non-constant volume/dispersion args.
+		DString err;
+		err.init(&tracker);
+		defer err.free();
+
+		String[7] bad_tex_cases = {
+			"material e1 = pbr(color=\"#fff\", attenuation_dist=0.0)\n",
+			"material e2 = pbr(color=\"#fff\") | volume(thickness=0.1, attenuation_dist=-0.2)\n",
+			"material e3 = pbr(color=\"#fff\", dispersion=-0.1)\n",
+			"material e4 = pbr(color=\"#fff\") | dispersion(-0.05)\n",
+			"material e5 = pbr(color=\"#fff\") | volume(thickness=0.1, attenuation_color=rgb(bx, 0.5, 0.5))\n",
+			"material e6 = pbr(color=\"#fff\") | transmission(factor=0.9, attenuation_dist=0.1 + bx)\n",
+			"material e7 = pbr(color=\"#fff\") | dispersion(0.1 + bx)\n",
+		};
+		foreach (i, src : bad_tex_cases)
+		{
+			err.clear();
+			lang::Program ast = lang::parse_program(src, &tracker, &err)!!;
+			defer ast.free();
+			TexProgram? bad_p = tex::compile_tex_program(
+				&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, &tracker, &err);
+			test::eq(@ok(bad_p), false);
+			String msg = err.str_view();
+			if (i <= 1)
+			{
+				assert(msg.contains("> 0"), "Expected > 0 diagnostic for: %s (got: %s)", src, msg);
+			}
+			else if (i <= 3)
+			{
+				assert(msg.contains(">= 0"), "Expected >= 0 diagnostic for: %s (got: %s)", src, msg);
+			}
+			else
+			{
+				assert(msg.contains("constant"), "Expected constant diagnostic for: %s (got: %s)", src, msg);
+			}
+
+			lang::EvalResult ev_bad = ev.eval(src);
+			test::eq(ev_bad.ok, false);
+			test::gt(ev_bad.error.len, (sz)0);
+			ev_bad.free();
+		}
+
+		// Flat modifiers also reject non-positive attenuation_dist and negative dispersion.
+		String[3] bad_flat_cases = {
+			"material f1 = color(\"#fff\") | volume(0.1, attenuation_dist=0.0)\n",
+			"material f2 = color(\"#fff\") | transmission(0.9, attenuation_dist=-0.2)\n",
+			"material f3 = color(\"#fff\") | dispersion(-0.1)\n",
+		};
+		foreach (i, src : bad_flat_cases)
+		{
+			lang::EvalResult flat_bad = ev.eval(src);
+			test::eq(flat_bad.ok, false);
+			if (i < 2)
+			{
+				assert(flat_bad.error.contains("> 0"), "Expected flat > 0 diagnostic for: %s (got: %s)", src, flat_bad.error);
+			}
+			else
+			{
+				assert(flat_bad.error.contains(">= 0"), "Expected flat >= 0 diagnostic for: %s (got: %s)", src, flat_bad.error);
+			}
+			flat_bad.free();
+		}
 	}
 
 	test::eq(tracker.has_leaks(), false);
