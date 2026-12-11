@@ -542,6 +542,7 @@ fn uint? emit_baked_material(
 	mesh::Scene* scene,
 	String part_name,
 	bool multi_part,
+	bool is_atlas,
 	MatId mat_id,
 	tex::BakedPbrTextures* btex,
 	int* sampler_idx,
@@ -556,7 +557,15 @@ fn uint? emit_baked_material(
 	int samp = *sampler_idx;
 
 	MaterialDef mat_def = scene.material_of(mat_id);
-	String mat_label = multi_part ? string::tformat("%s_%s", part_name, mat_def.name) : mat_def.name;
+	String mat_label;
+	if (is_atlas)
+	{
+		mat_label = part_name.len > 0 ? string::tformat("%s_atlas", part_name) : "atlas";
+	}
+	else
+	{
+		mat_label = multi_part ? string::tformat("%s_%s", part_name, mat_def.name) : mat_def.name;
+	}
 	sz pixel_count = (sz)btex.width * (sz)btex.height;
 
 	uint albedo_tex = add_albedo_texture(
@@ -629,7 +638,7 @@ fn uint? emit_baked_material(
 		metallic: 1.0f,
 		roughness: 1.0f,
 		base_color_texture: texture_ref_transformed(albedo_tex, btex),
-		double_sided: mat_def.double_sided,
+		double_sided: mat_def.double_sided || btex.double_sided,
 		alpha_mode: alpha_mode
 	);
 
@@ -1224,7 +1233,8 @@ fn sz? emit_tri_primitives(
 	TexEncodeOpts enc,
 	QuantizeTransform qt,
 	GlbExportStats* stats,
-	int[] baked_mat_remap = {}
+	int[] baked_mat_remap = {},
+	int shared_mat_override = -1
 ) @private => @pool()
 {
 	sz vert_count = tri.positions.len();
@@ -1283,35 +1293,43 @@ fn sz? emit_tri_primitives(
 	{
 		MatId mid = prim_mats[b];
 		uint gltf_mat;
-		tex::BakedPbrTextures* btex = baked_part != null ? (baked_part.find_texture(mid) ?? null) : null;
-		if (btex != null)
+		if (shared_mat_override >= 0)
 		{
-			sz mkey = (sz)mid;
-			if (mkey < baked_mat_remap.len && baked_mat_remap[mkey] >= 0)
-			{
-				gltf_mat = (uint)baked_mat_remap[mkey];
-			}
-			else
-			{
-				gltf_mat = emit_baked_material(
-					builder,
-					scene,
-					baked_part.part_name,
-					multi_part,
-					mid,
-					btex,
-					sampler_idx,
-					enc,
-					stats)!;
-				if (mkey < baked_mat_remap.len)
-				{
-					baked_mat_remap[mkey] = (int)gltf_mat;
-				}
-			}
+			gltf_mat = (uint)shared_mat_override;
 		}
 		else
 		{
-			gltf_mat = resolve_material(builder, scene, mat_remap, mid, stats);
+			tex::BakedPbrTextures* btex = baked_part != null ? (baked_part.find_texture(mid) ?? null) : null;
+			if (btex != null)
+			{
+				sz mkey = (sz)mid;
+				if (mkey < baked_mat_remap.len && baked_mat_remap[mkey] >= 0)
+				{
+					gltf_mat = (uint)baked_mat_remap[mkey];
+				}
+				else
+				{
+					gltf_mat = emit_baked_material(
+						builder,
+						scene,
+						baked_part.part_name,
+						multi_part,
+						baked_part.single_atlas,
+						mid,
+						btex,
+						sampler_idx,
+						enc,
+						stats)!;
+					if (mkey < baked_mat_remap.len)
+					{
+						baked_mat_remap[mkey] = (int)gltf_mat;
+					}
+				}
+			}
+			else
+			{
+				gltf_mat = resolve_material(builder, scene, mat_remap, mid, stats);
+			}
 		}
 
 		sz[] bucket_tris = ordered_tris[offsets[b]:mat_counts[b]];
@@ -1425,7 +1443,8 @@ fn bool? emit_tri_mesh(
 	TriMesh* collider_tri = null,
 	bool quantize = false,
 	bool has_external_colliders = false,
-	int[] baked_mat_remap = {}
+	int[] baked_mat_remap = {},
+	int shared_mat_override = -1
 ) @private
 {
 	sz vert_count = tri.positions.len();
@@ -1448,7 +1467,8 @@ fn bool? emit_tri_mesh(
 		enc,
 		qt,
 		stats,
-		baked_mat_remap: baked_mat_remap)!;
+		baked_mat_remap: baked_mat_remap,
+		shared_mat_override: shared_mat_override)!;
 	if (emitted == 0) return false;
 
 	uint node;
@@ -1629,7 +1649,8 @@ fn bool? emit_baked_part_lods(
 	bool has_external_colliders,
 	uint requested_lods,
 	GlbExportStats* stats,
-	uint* out_lod0_node = null
+	uint* out_lod0_node = null,
+	int shared_mat_override = -1
 ) @private => @pool()
 {
 	Vec3 pivot = kmath::vec3d_to_f(part.pivot);
@@ -1660,7 +1681,8 @@ fn bool? emit_baked_part_lods(
 		collider_tri: collider_tri,
 		quantize: quantize,
 		has_external_colliders: has_external_colliders,
-		baked_mat_remap: baked_mat_remap
+		baked_mat_remap: baked_mat_remap,
+		shared_mat_override: shared_mat_override
 	)!;
 	if (!ok) return false;
 
@@ -1681,7 +1703,8 @@ fn bool? emit_baked_part_lods(
 			stats,
 			enc: enc,
 			quantize: quantize,
-			baked_mat_remap: baked_mat_remap
+			baked_mat_remap: baked_mat_remap,
+			shared_mat_override: shared_mat_override
 		)!;
 	}
 	return true;
@@ -1971,7 +1994,8 @@ fn bool? emit_baked_merged_level(
 	TexEncodeOpts enc,
 	sz level,
 	bool has_lods,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	int shared_mat_override = -1
 ) @private => @pool()
 {
 	String level_name = has_lods ? string::tformat("merged_LOD%d", level) : "merged";
@@ -2008,7 +2032,8 @@ fn bool? emit_baked_merged_level(
 			enc,
 			qt,
 			stats,
-			baked_mat_remap: part_remap)!;
+			baked_mat_remap: part_remap,
+			shared_mat_override: shared_mat_override)!;
 	}
 	if (stats.primitives == prims_before) return false;
 
@@ -2101,6 +2126,23 @@ fn void? emit_baked_scene(
 	bool use_scene_colliders = opts.cull_hidden || baked.culled;
 	TexEncodeOpts enc = { .format = opts.texture_format, .ktx_quality = opts.ktx_quality };
 
+	int shared_mat_override = -1;
+	if (baked.has_shared_atlas)
+	{
+		uint shared_mat = emit_baked_material(
+			builder,
+			scene,
+			"",
+			false,
+			true,
+			baked.shared_atlas_mat,
+			&baked.shared_atlas,
+			&sampler_idx,
+			enc,
+			stats)!;
+		shared_mat_override = (int)shared_mat;
+	}
+
 	if (opts.part_name.len > 0)
 	{
 		sz idx = baked.part_map[opts.part_name] ?? EXPORT_PART_NOT_FOUND~!;
@@ -2130,7 +2172,8 @@ fn void? emit_baked_scene(
 			opts.quantize,
 			false,
 			opts.lods,
-			stats
+			stats,
+			shared_mat_override: shared_mat_override
 		)!)
 		{
 			return EXPORT_EMPTY_SCENE~;
@@ -2168,7 +2211,8 @@ fn void? emit_baked_scene(
 				enc,
 				level,
 				max_extra > 0,
-				stats
+				stats,
+				shared_mat_override: shared_mat_override
 			)!;
 			if (level == 0 && !ok) return EXPORT_EMPTY_SCENE~;
 		}
@@ -2204,7 +2248,8 @@ fn void? emit_baked_scene(
 				has_authored_colliders,
 				opts.lods,
 				stats,
-				&merged_node
+				&merged_node,
+				shared_mat_override: shared_mat_override
 			)!;
 			if (emitted && opts.collider_mode == NONE)
 			{
@@ -2246,7 +2291,8 @@ fn void? emit_baked_scene(
 			opts.quantize,
 			false,
 			opts.lods,
-			stats
+			stats,
+			shared_mat_override: shared_mat_override
 		)!;
 	}
 	if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;

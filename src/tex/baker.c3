@@ -217,7 +217,7 @@ fn ulong compute_mesh_bake_hash(mesh::PolyMesh* m, BakeOptions opts = {})
 	{
 		hash_u64(&h, (ulong)f.start);
 		hash_u64(&h, (ulong)f.count);
-		if (opts.filter_material) hash_u64(&h, (ulong)f.material);
+		hash_u64(&h, (ulong)f.material);
 	}
 
 	hash_u64(&h, (ulong)m.face_verts.len());
@@ -634,6 +634,7 @@ fn void write_raster_texel(
 	Vec3f n,
 	Vec4f tan,
 	float curv,
+	uint mat_id,
 	Vec3f bbox_min,
 	Vec3f bbox_size) @local @inline
 {
@@ -643,6 +644,7 @@ fn void write_raster_texel(
 	maps.tangent[idx] = tan;
 	maps.curvature[idx] = curv;
 	maps.bbox_norm[idx] = compute_bbox_norm(wp, bbox_min, bbox_size);
+	maps.mat_id[idx] = mat_id;
 	maps.valid[idx] = true;
 }
 
@@ -706,11 +708,8 @@ fn double rasterize_uv_attributes(
 
 	for (sz ti = 0; ti < tri_count; ti++)
 	{
-		if (filter_material)
-		{
-			mesh::MatId tri_mat = has_tri_mats ? target_tri.tri_materials[ti] : (mesh::MatId)0;
-			if (tri_mat != material_filter) continue;
-		}
+		mesh::MatId tri_mat = has_tri_mats ? target_tri.tri_materials[ti] : (mesh::MatId)0;
+		if (filter_material && tri_mat != material_filter) continue;
 
 		uint i0 = target_tri.indices[ti * 3 + 0];
 		uint i1 = target_tri.indices[ti * 3 + 1];
@@ -812,7 +811,7 @@ fn double rasterize_uv_attributes(
 				Vec4f tan = compute_texel_tangent(
 					n, has_tangents, t0, t1, t2, w0, w1, w2, has_tri_uv_tb, tri_t, tri_b);
 				float curv = math::clamp(cv0 * w0 + cv1 * w1 + cv2 * w2, -1.0f, 1.0f);
-				write_raster_texel(maps, row_off + (sz)x, wp, n, tan, curv, bbox_min, bbox_size);
+				write_raster_texel(maps, row_off + (sz)x, wp, n, tan, curv, (uint)tri_mat, bbox_min, bbox_size);
 				any_hit = true;
 			}
 		}
@@ -834,7 +833,7 @@ fn double rasterize_uv_attributes(
 					Vec4f tan = compute_texel_tangent(
 						n, has_tangents, t0, t1, t2, w, w, w, has_tri_uv_tb, tri_t, tri_b);
 					float curv = math::clamp((cv0 + cv1 + cv2) * w, -1.0f, 1.0f);
-					write_raster_texel(maps, c_idx, wp, n, tan, curv, bbox_min, bbox_size);
+					write_raster_texel(maps, c_idx, wp, n, tan, curv, (uint)tri_mat, bbox_min, bbox_size);
 				}
 			}
 		}
@@ -1579,6 +1578,8 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 				float curv_sum = 0.0f;
 				Vec3f fallback_n = { 0, 1, 0 };
 				Vec3f fallback_bent = { 0, 1, 0 };
+				uint fallback_mat = 0;
+				bool has_ortho_mat = false;
 				int n_count = 0;
 
 				for (int ny = y0; ny <= y1; ny++)
@@ -1588,10 +1589,18 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 					{
 						sz n_idx = nrow + (sz)nx;
 						if (!cur_valid[n_idx]) continue;
+						bool is_ortho = (nx == (int)x || ny == (int)y);
 						if (n_count == 0)
 						{
 							fallback_n = maps.normal[n_idx];
 							fallback_bent = maps.bent_normal[n_idx];
+							fallback_mat = maps.mat_id[n_idx];
+							has_ortho_mat = is_ortho;
+						}
+						else if (is_ortho && !has_ortho_mat)
+						{
+							fallback_mat = maps.mat_id[n_idx];
+							has_ortho_mat = true;
 						}
 
 						pos_sum += maps.position[n_idx];
@@ -1641,6 +1650,7 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 				maps.edge_wear[idx] = wear_sum * inv;
 				maps.cavity[idx] = cav_sum * inv;
 				maps.curvature[idx] = curv_sum * inv;
+				maps.mat_id[idx] = fallback_mat;
 				maps.valid[idx] = true;
 				any_filled = true;
 			}

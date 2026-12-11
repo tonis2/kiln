@@ -562,3 +562,40 @@ fn void test_decimate_extreme_shell_minimum_and_multishell() @test
 	defer one_out.free();
 	test::eq(one_out.tri_count(), 1);
 }
+
+fn void test_decimate_bounds_never_overshoot_curved_lathe() @test
+{
+	// Stepped curved lathe ring grounded at y = 0 must never spike below floor or outside AABB on coarse LODs.
+	Vec2d[9] prof = {
+		{ 0.0, 0.004 },
+		{ 0.078, 0.004 },
+		{ 0.081, 0.000 },
+		{ 0.092, 0.000 },
+		{ 0.096, 0.004 },
+		{ 0.096, 0.014 },
+		{ 0.091, 0.020 },
+		{ 0.086, 0.022 },
+		{ 0.0, 0.022 },
+	};
+	PolyMesh ring = mesh::build_lathe(prof[..], segs: 36, allocator: mem)!!;
+	defer ring.free();
+
+	Aabb3d in_box = ring.aabb();
+	DecimateOptions opts = mesh::default_decimate_options();
+	opts.ratio = 0.25;
+	PolyMesh coarse = mesh::op_decimate(&ring, opts, mem)!!;
+	defer coarse.free();
+
+	MeshInvariants inv = mesh::check_invariants(&coarse);
+	test::eq(inv.ok, true);
+	test::eq(inv.watertight, true);
+	test::lt(inv.tris, ring.tri_count() / 2);
+
+	Aabb3d out_box = coarse.aabb();
+	test::ge(out_box.min.x, in_box.min.x - 1e-6);
+	test::ge(out_box.min.y, in_box.min.y - 1e-6);
+	test::ge(out_box.min.z, in_box.min.z - 1e-6);
+	test::le(out_box.max.x, in_box.max.x + 1e-6);
+	test::le(out_box.max.y, in_box.max.y + 1e-6);
+	test::le(out_box.max.z, in_box.max.z + 1e-6);
+}

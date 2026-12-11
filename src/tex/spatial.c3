@@ -76,6 +76,8 @@ struct SpatialWorkerJob @local
 	float max_step_sq;
 	uint y_start;
 	uint y_end;
+	bool filter_mat;
+	uint mat_id;
 }
 
 struct SpatialDispatch @local
@@ -114,13 +116,22 @@ const BevelDir[16] BEVEL_DIRS @local = {
 	{  1.0f,           -BEVEL_TAN_22_5 },
 };
 
+fn bool spatial_texel_active(SpatialWorkerJob* job, sz idx) @local @inline
+{
+	BakedMaps* maps = job.maps;
+	if (!maps.valid[idx]) return false;
+	if (job.filter_mat && idx < maps.mat_id.len && maps.mat_id[idx] != job.mat_id) return false;
+	return true;
+}
+
 fn bool spatial_step_continuous(
-	BakedMaps* maps,
+	SpatialWorkerJob* job,
 	sz prev_idx,
 	sz curr_idx,
 	float max_step_sq) @local @inline
 {
-	if (!maps.valid[curr_idx]) return false;
+	if (!spatial_texel_active(job, curr_idx)) return false;
+	BakedMaps* maps = job.maps;
 	Vec3f dp = maps.position[curr_idx] - maps.position[prev_idx];
 	if (dp.dot(dp) > max_step_sq) return false;
 	Vec3f n_prev = kmath::vec3f_safe_norm(maps.normal[prev_idx]);
@@ -146,7 +157,7 @@ fn void eval_spatial_input_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!maps.valid[idx])
+			if (!spatial_texel_active(job, idx))
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -179,7 +190,7 @@ fn void gauss_h_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!tile_mode && !maps.valid[idx])
+			if (!tile_mode && !spatial_texel_active(job, idx))
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -207,7 +218,7 @@ fn void gauss_h_range(SpatialWorkerJob* job) @local
 					int nx = (int)x - step;
 					if (nx < 0) break;
 					sz curr = row + (sz)nx;
-					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					if (!spatial_step_continuous(job, prev, curr, max_step_sq)) break;
 					float wt = weights[step];
 					sum += src[curr] * wt;
 					wsum += wt;
@@ -220,7 +231,7 @@ fn void gauss_h_range(SpatialWorkerJob* job) @local
 					int nx = (int)x + step;
 					if (nx >= (int)w) break;
 					sz curr = row + (sz)nx;
-					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					if (!spatial_step_continuous(job, prev, curr, max_step_sq)) break;
 					float wt = weights[step];
 					sum += src[curr] * wt;
 					wsum += wt;
@@ -251,7 +262,7 @@ fn void gauss_v_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!tile_mode && !maps.valid[idx])
+			if (!tile_mode && !spatial_texel_active(job, idx))
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -279,7 +290,7 @@ fn void gauss_v_range(SpatialWorkerJob* job) @local
 					int ny = (int)y - step;
 					if (ny < 0) break;
 					sz curr = (sz)ny * (sz)w + (sz)x;
-					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					if (!spatial_step_continuous(job, prev, curr, max_step_sq)) break;
 					float wt = weights[step];
 					sum += src[curr] * wt;
 					wsum += wt;
@@ -292,7 +303,7 @@ fn void gauss_v_range(SpatialWorkerJob* job) @local
 					int ny = (int)y + step;
 					if (ny >= (int)h) break;
 					sz curr = (sz)ny * (sz)w + (sz)x;
-					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					if (!spatial_step_continuous(job, prev, curr, max_step_sq)) break;
 					float wt = weights[step];
 					sum += src[curr] * wt;
 					wsum += wt;
@@ -320,7 +331,7 @@ fn void combine_sharpen_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!maps.valid[idx])
+			if (!spatial_texel_active(job, idx))
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -346,7 +357,7 @@ fn void combine_curv_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!maps.valid[idx])
+			if (!spatial_texel_active(job, idx))
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -377,7 +388,7 @@ fn void hbao_march_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!tile_mode && !maps.valid[idx])
+			if (!tile_mode && !spatial_texel_active(job, idx))
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -409,7 +420,7 @@ fn void hbao_march_range(SpatialWorkerJob* job) @local
 					{
 						if (nx < 0 || nx >= (int)w || ny < 0 || ny >= (int)h) break;
 						curr_idx = (sz)ny * (sz)w + (sz)nx;
-						if (!spatial_step_continuous(maps, prev_idx, curr_idx, max_step_sq)) break;
+						if (!spatial_step_continuous(job, prev_idx, curr_idx, max_step_sq)) break;
 					}
 					prev_idx = curr_idx;
 
@@ -456,7 +467,7 @@ fn void bevel_march_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!tile_mode && !maps.valid[idx])
+			if (!tile_mode && !spatial_texel_active(job, idx))
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -493,7 +504,7 @@ fn void bevel_march_range(SpatialWorkerJob* job) @local
 					{
 						if (nx < 0 || nx >= (int)w || ny < 0 || ny >= (int)h) break;
 						curr_idx = (sz)ny * (sz)w + (sz)nx;
-						if (!spatial_step_continuous(maps, prev_idx, curr_idx, max_step_sq)) break;
+						if (!spatial_step_continuous(job, prev_idx, curr_idx, max_step_sq)) break;
 					}
 
 					float curr_d = math::sqrt((float)(dx * dx + dy * dy));
@@ -606,7 +617,7 @@ fn void dir_blur_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!tile_mode && !maps.valid[idx])
+			if (!tile_mode && !spatial_texel_active(job, idx))
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -635,7 +646,7 @@ fn void dir_blur_range(SpatialWorkerJob* job) @local
 					int ny = (int)y + dy_uv[step];
 					if (nx < 0 || nx >= (int)w || ny < 0 || ny >= (int)h) break;
 					sz curr = (sz)ny * (sz)w + (sz)nx;
-					if (curr != prev && !spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					if (curr != prev && !spatial_step_continuous(job, prev, curr, max_step_sq)) break;
 					float wt = weights[step];
 					sum += src[curr] * wt;
 					wsum += wt;
@@ -649,7 +660,7 @@ fn void dir_blur_range(SpatialWorkerJob* job) @local
 					int ny = (int)y - dy_uv[step];
 					if (nx < 0 || nx >= (int)w || ny < 0 || ny >= (int)h) break;
 					sz curr = (sz)ny * (sz)w + (sz)nx;
-					if (curr != prev && !spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					if (curr != prev && !spatial_step_continuous(job, prev, curr, max_step_sq)) break;
 					float wt = weights[step];
 					sum += src[curr] * wt;
 					wsum += wt;
@@ -663,7 +674,7 @@ fn void dir_blur_range(SpatialWorkerJob* job) @local
 }
 
 fn float sample_edge_neighbor(
-	BakedMaps* maps,
+	SpatialWorkerJob* job,
 	float[] src,
 	uint x,
 	uint y,
@@ -673,6 +684,7 @@ fn float sample_edge_neighbor(
 	float h0,
 	float max_step_sq) @local @inline
 {
+	BakedMaps* maps = job.maps;
 	uint w = maps.width;
 	uint h = maps.height;
 	sz prev = (sz)y * (sz)w + (sz)x;
@@ -682,7 +694,7 @@ fn float sample_edge_neighbor(
 		int ny = (int)y + sy * s;
 		if (nx < 0 || nx >= (int)w || ny < 0 || ny >= (int)h) return h0;
 		sz curr = (sz)ny * (sz)w + (sz)nx;
-		if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) return h0;
+		if (!spatial_step_continuous(job, prev, curr, max_step_sq)) return h0;
 		prev = curr;
 	}
 	return src[prev];
@@ -708,7 +720,7 @@ fn void edge_detect_range(SpatialWorkerJob* job) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!tile_mode && !maps.valid[idx])
+			if (!tile_mode && !spatial_texel_active(job, idx))
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -744,14 +756,14 @@ fn void edge_detect_range(SpatialWorkerJob* job) @local
 			else
 			{
 				float h0 = src[idx];
-				tl = sample_edge_neighbor(maps, src, x, y, -1, -1, stride, h0, max_step_sq);
-				t  = sample_edge_neighbor(maps, src, x, y,  0, -1, stride, h0, max_step_sq);
-				tr = sample_edge_neighbor(maps, src, x, y,  1, -1, stride, h0, max_step_sq);
-				l  = sample_edge_neighbor(maps, src, x, y, -1,  0, stride, h0, max_step_sq);
-				r  = sample_edge_neighbor(maps, src, x, y,  1,  0, stride, h0, max_step_sq);
-				bl = sample_edge_neighbor(maps, src, x, y, -1,  1, stride, h0, max_step_sq);
-				b  = sample_edge_neighbor(maps, src, x, y,  0,  1, stride, h0, max_step_sq);
-				br = sample_edge_neighbor(maps, src, x, y,  1,  1, stride, h0, max_step_sq);
+				tl = sample_edge_neighbor(job, src, x, y, -1, -1, stride, h0, max_step_sq);
+				t  = sample_edge_neighbor(job, src, x, y,  0, -1, stride, h0, max_step_sq);
+				tr = sample_edge_neighbor(job, src, x, y,  1, -1, stride, h0, max_step_sq);
+				l  = sample_edge_neighbor(job, src, x, y, -1,  0, stride, h0, max_step_sq);
+				r  = sample_edge_neighbor(job, src, x, y,  1,  0, stride, h0, max_step_sq);
+				bl = sample_edge_neighbor(job, src, x, y, -1,  1, stride, h0, max_step_sq);
+				b  = sample_edge_neighbor(job, src, x, y,  0,  1, stride, h0, max_step_sq);
+				br = sample_edge_neighbor(job, src, x, y,  1,  1, stride, h0, max_step_sq);
 			}
 
 			float gx = (3.0f * (tr + br) + 10.0f * r - 3.0f * (tl + bl) - 10.0f * l) * (1.0f / 32.0f);
@@ -778,7 +790,7 @@ fn void morph_h_range(SpatialWorkerJob* job, bool is_erode) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!tile_mode && !maps.valid[idx])
+			if (!tile_mode && !spatial_texel_active(job, idx))
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -811,7 +823,7 @@ fn void morph_h_range(SpatialWorkerJob* job, bool is_erode) @local
 					int nx = (int)x - step;
 					if (nx < 0) break;
 					sz curr = row + (sz)nx;
-					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					if (!spatial_step_continuous(job, prev, curr, max_step_sq)) break;
 					float v = src[curr];
 					acc = is_erode ? math::min(acc, v) : math::max(acc, v);
 					prev = curr;
@@ -823,7 +835,7 @@ fn void morph_h_range(SpatialWorkerJob* job, bool is_erode) @local
 					int nx = (int)x + step;
 					if (nx >= (int)w) break;
 					sz curr = row + (sz)nx;
-					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					if (!spatial_step_continuous(job, prev, curr, max_step_sq)) break;
 					float v = src[curr];
 					acc = is_erode ? math::min(acc, v) : math::max(acc, v);
 					prev = curr;
@@ -852,7 +864,7 @@ fn void morph_v_range(SpatialWorkerJob* job, bool is_erode) @local
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row + (sz)x;
-			if (!tile_mode && !maps.valid[idx])
+			if (!tile_mode && !spatial_texel_active(job, idx))
 			{
 				dst[idx] = 0.0f;
 				continue;
@@ -885,7 +897,7 @@ fn void morph_v_range(SpatialWorkerJob* job, bool is_erode) @local
 					int ny = (int)y - step;
 					if (ny < 0) break;
 					sz curr = (sz)ny * (sz)w + (sz)x;
-					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					if (!spatial_step_continuous(job, prev, curr, max_step_sq)) break;
 					float v = src[curr];
 					acc = is_erode ? math::min(acc, v) : math::max(acc, v);
 					prev = curr;
@@ -897,7 +909,7 @@ fn void morph_v_range(SpatialWorkerJob* job, bool is_erode) @local
 					int ny = (int)y + step;
 					if (ny >= (int)h) break;
 					sz curr = (sz)ny * (sz)w + (sz)x;
-					if (!spatial_step_continuous(maps, prev, curr, max_step_sq)) break;
+					if (!spatial_step_continuous(job, prev, curr, max_step_sq)) break;
 					float v = src[curr];
 					acc = is_erode ? math::min(acc, v) : math::max(acc, v);
 					prev = curr;
@@ -1025,6 +1037,8 @@ fn void run_gaussian_blur(
  @param num_workers : "Worker thread count (`<= 1` runs inline on the calling thread)"
  @param texel_m : "Approximate world-space meters per texel (`> 0`)"
  @param [&inout] allocator : "Owner allocator for returned buffers and scratch storage"
+ @param filter_mat : "When true, restrict evaluation and continuity to texels matching `mat_id`"
+ @param mat_id : "Material slot filter when `filter_mat` is true"
  @require maps.width > 0 && maps.height > 0 : "Baked maps must have positive dimensions"
  @require maps.valid.len >= (sz)maps.width * (sz)maps.height : "Baked maps valid buffer incomplete"
  @require maps.position.len >= (sz)maps.width * (sz)maps.height : "Baked maps position buffer incomplete"
@@ -1038,7 +1052,9 @@ fn SpatialBuffers eval_spatial_passes(
 	TexProgram* prog,
 	uint num_workers,
 	float texel_m,
-	Allocator allocator = mem)
+	Allocator allocator = mem,
+	bool filter_mat = false,
+	uint mat_id = 0)
 {
 	sz pass_count = prog.spatial_passes.len();
 	if (pass_count == 0) return {};
@@ -1109,6 +1125,8 @@ fn SpatialBuffers eval_spatial_passes(
 			.prog = prog,
 			.y_start = (h * i) / workers,
 			.y_end = (h * (i + 1)) / workers,
+			.filter_mat = filter_mat,
+			.mat_id = mat_id,
 		};
 	}
 

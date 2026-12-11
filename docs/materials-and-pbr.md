@@ -373,9 +373,11 @@ kiln bake crate.kiln --out crate.glb --res 512 --textures ktx2 --ktx-quality 90
 - **Global overrides**: `--textures uastc` and `--textures etc1s` override per-material `ktx=` hints across the entire export. `--ktx-quality <1..100>` (default `90`) tunes ETC1S codebook quality.
 - **Mipmaps & alpha**: Every embedded KTX2 carries a full mip chain (`srgb=true` for albedo/emissive, `srgb=false, renormalize=true` for tangent normals). Opaque materials omit the alpha channel/slice automatically; `KHR_texture_transform` works seamlessly alongside `KHR_texture_basisu`.
 
-### Performance Tip: Use `--merge` for Multi-Part Props
+### Performance Tip: Use `--atlas` and `--merge` for Compact Assets
 
-Without `--merge`, baking synthesizes a separate texture set per part and per material. Passing `--merge` combines all visible parts into one glTF node with one full `[0, 1]^2` UV atlas per distinct material (sharing a single `TriBVH` occluder), cutting both bake time and runtime draw calls while preserving full texture resolution for every material.
+- **Default (per-material full-atlas)**: Each distinct material fills 100% of its own `[0, 1]^2` UV texture set (best when hero materials each need full resolution).
+- **`--atlas` (MCP `atlas: true`)**: Packs all distinct materials — and across multi-part scenes, all visible parts via `op_atlas_pack` — into **one shared `[0, 1]^2` UV atlas and one glTF material** (`<part>_atlas` or `atlas`), preserving per-part nodes/pivots/LODs while cutting texture count, VRAM, and bake time dramatically. Material boundaries stay chart-split with UV gutters and continuity guards so normals and spatial passes never bleed across materials.
+- **`--merge` + `--atlas`**: Combines all visible parts into one single mesh, one primitive, and one material (1 draw call total), ideal for static game props.
 
 ## Studio Software Preview & Debug Channels
 

@@ -426,7 +426,8 @@ fn void append_trimesh_geometry(
 	TriMesh* tri,
 	Vec3d pivot,
 	int part_id,
-	tex::BakedPart* baked_part) @private
+	tex::BakedPart* baked_part,
+	tex::BakedPbrTextures* shared_atlas = null) @private
 {
 	if (tri.indices.len() < 3 || tri.positions.len() == 0) return;
 
@@ -459,7 +460,9 @@ fn void append_trimesh_geometry(
 		geom.indices.push(tri.indices[t * 3 + 2] + base_vert);
 		geom.tri_materials.push(mid);
 		geom.tri_part_ids.push(part_id);
-		tex::BakedPbrTextures* btex = baked_part != null ? (baked_part.find_texture(mid) ?? null) : null;
+		tex::BakedPbrTextures* btex = shared_atlas != null
+			? shared_atlas
+			: (baked_part != null ? (baked_part.find_texture(mid) ?? null) : null);
 		geom.tri_textures.push(btex);
 	}
 }
@@ -485,11 +488,12 @@ fn RenderGeometry? build_render_geometry(
 
 	if (baked != null)
 	{
+		tex::BakedPbrTextures* shared_atlas = baked.has_shared_atlas ? &baked.shared_atlas : null;
 		for (sz i = 0; i < baked.parts.len(); i++)
 		{
 			tex::BakedPart* bpart = baked.parts.get_ref(i);
 			if (part_name.len > 0 && bpart.part_name != part_name) continue;
-			append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)i, bpart);
+			append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)i, bpart, shared_atlas);
 		}
 	}
 	else
@@ -1389,7 +1393,7 @@ fn Vec3f shade_fragment(
 				.raw_roughness = orm.y,
 				.alpha2 = alpha * alpha,
 				.k_direct = (r1 * r1) * 0.125f,
-				.double_sided = mat.double_sided,
+				.double_sided = mat.double_sided || btex.double_sided,
 				.unlit = btex.unlit,
 			};
 			Vec3f t_ortho;
@@ -1610,7 +1614,8 @@ fn void rasterize_triangle(
 	bool flipped = false;
 	if (area < 0.0f)
 	{
-		if (!mat.double_sided) return;
+		bool dbl = mat.double_sided || (btex != null && btex.double_sided);
+		if (!dbl) return;
 		ProjectedVert tmp = v1;
 		v1 = v2;
 		v2 = tmp;

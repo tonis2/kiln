@@ -73,6 +73,7 @@ const String SCHEMA_EVAL @private =
 	`"quantize":{"type":"boolean","description":"Quantize vertex attributes using KHR_mesh_quantization when exporting .glb (default false)."},`
 	`"lods":{"type":"integer","description":"Number of LOD levels to export (0 or 1 = LOD0 only; 2..8 emits <name>_LOD0.._LOD{N-1} sharing LOD0 textures, default 0)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 disables baking, default 0)."},`
+	`"atlas":{"type":"boolean","description":"Pack all materials (and visible parts) into one shared UV atlas and single glTF material (default false)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
 	`"edge_width":{"type":"number","description":"Sharp edge_wear/cavity falloff width in meters (0 = auto 3.5% bbox diag capped per feature, > 0 = explicit width)."},`
@@ -102,6 +103,7 @@ const String SCHEMA_EXPORT @private =
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
 	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 exports flat materials, default 0)."},`
+	`"atlas":{"type":"boolean","description":"Pack all materials (and visible parts) into one shared UV atlas and single glTF material (default false)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
 	`"edge_width":{"type":"number","description":"Sharp edge_wear/cavity falloff width in meters (0 = auto 3.5% bbox diag capped per feature, > 0 = explicit width)."},`
@@ -795,6 +797,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	bool quantize = opt_bool(args, "quantize", false, detail)!;
 	int lods = opt_int(args, "lods", 0, detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
+	bool single_atlas = opt_bool(args, "atlas", false, detail)!;
 	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
 	double ao_in_albedo = opt_float(args, "ao_in_albedo", 0.30, detail)!;
 	double edge_width = opt_float(args, "edge_width", 0.0, detail)!;
@@ -904,10 +907,10 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	bool has_baked = false;
 	defer if (has_baked) baked.free();
 
-	bool need_bake = (bake_res > 0) || (parsed_channel != SHADED) || (resolved_maps_dir.len > 0) || has_override;
+	bool need_bake = (bake_res > 0) || single_atlas || (parsed_channel != SHADED) || (resolved_maps_dir.len > 0) || has_override;
 	if (need_bake && scene_has_visible_geometry(&host.evaluator.scene) && (res.ok || want_preview))
 	{
-		uint eff_res = bake_res > 0 ? (uint)bake_res : 256;
+		uint eff_res = bake_res > 0 ? (uint)bake_res : (single_atlas ? tex::DEFAULT_BAKE_RES : 256);
 		actual_baked_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
 		tex::SceneBakeOptions bake_opts = {
 			.bake = {
@@ -922,6 +925,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 			.merge_all = (resolved_export_path.len > 0 && merge),
 			.override_shader = has_override ? &override_prog : null,
 			.cull_hidden = cull_hidden,
+			.single_atlas = single_atlas,
 			.lods = (uint)lods,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(
@@ -1163,6 +1167,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	String preview_path_raw = opt_string(args, "preview_path", "", detail)!;
 	String view_str = opt_string(args, "view", "quad", detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
+	bool single_atlas = opt_bool(args, "atlas", false, detail)!;
 	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
 	double ao_in_albedo = opt_float(args, "ao_in_albedo", 0.30, detail)!;
 	double edge_width = opt_float(args, "edge_width", 0.0, detail)!;
@@ -1260,12 +1265,13 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	defer if (has_baked) baked.free();
 
 	bool need_bake = (bake_res > 0)
+		|| single_atlas
 		|| (resolved_maps_dir.len > 0)
 		|| has_override
 		|| (resolved_preview.len > 0 && parsed_channel != SHADED);
 	if (need_bake)
 	{
-		uint eff_res = bake_res > 0 ? (uint)bake_res : 256;
+		uint eff_res = bake_res > 0 ? (uint)bake_res : (single_atlas ? tex::DEFAULT_BAKE_RES : 256);
 		actual_baked_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
 		tex::SceneBakeOptions bake_opts = {
 			.bake = {
@@ -1281,6 +1287,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 			.merge_all = merge,
 			.override_shader = has_override ? &override_prog : null,
 			.cull_hidden = cull_hidden,
+			.single_atlas = single_atlas,
 			.lods = (uint)lods,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(

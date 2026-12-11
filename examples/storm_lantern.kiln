@@ -1,0 +1,792 @@
+# Vintage Expedition Brass & Enamel Storm Lantern
+# Hero 3D game asset showcasing 2K procedural PBR baking, glTF 2.0 material extensions
+# (clearcoat, anisotropy, sheen, transmission, volume, IOR, dispersion, emissive_strength),
+# CDT n-gon triangulation, nested list comprehensions, contact culling, quantization, and LODs.
+# Native Y-up, meters, grounded at y = 0, front facing +Z.
+
+import "std/masks.kiln"
+import "std/materials.kiln"
+import "std/hardware.kiln"
+
+# ── Procedural PBR Materials (2K Substance-Style Tex-Graph) ───────────────────
+
+material enamel_body {
+    # Heritage deep expedition forest-teal baked porcelain enamel with orange-peel clearcoat,
+    # crisp rim-only steel chips, upper chimney heat-soot, and recessed crevice grime.
+    mottle = fbm(9.0, 4, seed=101)
+    g_stain = grunge(scale=7.5, seed=102)
+    spin = fbm_aniso(72.0, 18.0, 72.0, oct=3, seed=103)
+    peel = fbm(110.0, 3, seed=104)
+    sc = scratches(scale=36.0, layers=3, length=0.32, width=0.018, waviness=0.14, angle=0.0, jitter=1.0, seed=105)
+
+    tone = clamp(mottle * 0.52 + (1.0 - g_stain) * 0.30 + spin * 0.18, 0.0, 1.0)
+    enamel_col = tone
+      | gradient([
+          (0.00, "#0c241d"),
+          (0.35, "#143b30"),
+          (0.72, "#1d5243"),
+          (1.00, "#296957"),
+        ])
+
+    enamel_rough = clamp(
+        0.16 + g_stain * 0.14 + (1.0 - mottle) * 0.05 + sc * 0.14,
+        0.14, 0.38
+      )
+
+    # Subtle micro-flecked enamel edge wear strictly on the sharpest mechanical rims
+    chip_n = ridged(54.0, 3, seed=108) * 0.65 + fbm(88.0, 3, seed=110) * 0.35
+    chip_drive = clamp(edge_wear * 0.96 + clamp(curvature - 0.72, 0.0, 1.0) * 0.18, 0.0, 1.0)
+    chip_m = clamp(chip_drive * (0.25 + 0.90 * chip_n), 0.0, 1.0)
+      | hist_scan(pos=0.10, contrast=0.78)
+
+    # Subtle heat-darkened chimney soot around upper exhaust hood & rain cap
+    soot_m = clamp(
+        smoothstep(0.72, 0.96, by) * (0.45 + 0.55 * fbm(16.0, 4, seed=106))
+        + clamp((1.0 - contact_ao) * 0.60, 0.0, 0.60) * smoothstep(0.58, 0.86, by),
+        0.0, 0.85
+      )
+      | hist_scan(pos=0.44, contrast=0.72)
+
+    # Recessed seam dust & oil grime
+    crevice = clamp((1.0 - contact_ao) * 1.15 + cavity * 0.80 + (1.0 - ao) * 0.28, 0.0, 1.0)
+    grime_m = crevice
+      | blend("multiply", 0.50 + 0.50 * grunge(scale=12.0, seed=107))
+      | hist_scan(pos=0.44, contrast=0.78)
+
+    pbr(
+        color=enamel_col,
+        rough=enamel_rough,
+        metal=0.0,
+        height=(spin - 0.5) * 0.004 + (mottle - 0.5) * 0.003,
+        detail=(peel - 0.5) * 0.0035 - sc * 0.0028,
+        normal_strength=0.45,
+    )
+      | clearcoat(
+          factor=clamp(0.94 - g_stain * 0.14 - sc * 0.28, 0.56, 0.96),
+          rough=clamp(0.05 + g_stain * 0.07 + sc * 0.18, 0.045, 0.26),
+          bump=(peel - 0.5) * 0.0035 - sc * 0.0022,
+        )
+      | layer(
+          color="#5c6266",
+          rough=0.68,
+          metal=0.0,
+          clearcoat=0.0,
+          bump=-0.003,
+          mask=smoothstep(0.18, 0.45, chip_m) * (1.0 - smoothstep(0.48, 0.76, chip_m)) * 0.35,
+        )
+      | layer(
+          color=metal_f0("steel") | tint("#c8d0d8", amount=0.08),
+          rough=clamp(0.26 + (1.0 - chip_n) * 0.12, 0.22, 0.42),
+          metal=1.0,
+          clearcoat=0.0,
+          bump=-0.008,
+          mask=smoothstep(0.46, 0.74, chip_m),
+        )
+      | layer(
+          color="#14110e",
+          rough=0.90,
+          metal=0.0,
+          clearcoat=0.0,
+          detail=fbm(44.0, 3, seed=109) * 0.015,
+          mask=soot_m * 0.74,
+        )
+      | layer(
+          color="#1b1812",
+          rough=0.88,
+          metal=0.0,
+          clearcoat=0.0,
+          mask=grime_m * 0.66,
+        )
+}
+
+material aged_brass {
+    # Turned & brushed maritime expedition brass with measured F0, directional lathe anisotropy,
+    # oil-darkened contact seams, subtle verdigris specks, and burnished highlights.
+    br_f0 = metal_f0("brass")
+    au_f0 = metal_f0("gold")
+    lathe_grain = fbm_aniso(84.0, 56.0, 84.0, oct=4, seed=201)
+    stain = grunge(scale=9.5, seed=202)
+    sc = scratches(scale=38.0, layers=3, length=0.34, width=0.020, waviness=0.14, angle=0.0, jitter=1.0, seed=203)
+    polish = scratches(scale=52.0, layers=2, length=0.42, width=0.018, waviness=0.08, angle=12.0, jitter=0.12, seed=204)
+
+    micro = clamp(lathe_grain * 0.44 + (1.0 - stain) * 0.38 + fbm(22.0, 3, seed=205) * 0.18, 0.0, 1.0)
+    brass_col = micro
+      | gradient([
+          (0.00, "#b89a5c"),
+          (0.42, br_f0),
+          (0.80, "#edd89e"),
+          (1.00, au_f0),
+        ])
+
+    brass_rough = clamp(
+        ((0.14 + stain * 0.28 + (1.0 - lathe_grain) * 0.11)
+          | levels(in_low=0.14, in_high=0.90, out_low=0.14, out_high=0.46))
+        - sc * 0.06 + polish * 0.035,
+        0.12, 0.48
+      )
+
+    crevice = clamp((1.0 - contact_ao) * 1.15 + cavity * 0.85 + (1.0 - ao) * 0.28, 0.0, 1.0)
+    tarnish_m = crevice
+      | blend("multiply", 0.55 + 0.45 * fbm(18.0, 3, seed=206))
+      | hist_scan(pos=0.44, contrast=0.80)
+
+    patina_m = clamp((1.0 - contact_ao) * 0.95 + cavity * 0.70, 0.0, 1.0)
+      | blend("multiply", 0.35 + 0.65 * warped(14.0, 0.60, seed=207))
+      | hist_scan(pos=0.22, contrast=0.86)
+
+    edge_m = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(20.0, 3, seed=208), level=0.36, contrast=0.78)
+
+    pbr(
+        color=brass_col,
+        rough=brass_rough,
+        metal=1.0,
+        height=(lathe_grain - 0.5) * 0.008,
+        detail=(lathe_grain - 0.5) * 0.006 - sc * 0.0032,
+        normal_strength=0.45,
+    )
+      | anisotropy(
+          strength=clamp(0.46 - stain * 0.18, 0.22, 0.52),
+          rot=0.0,
+        )
+      | layer(
+          color="#241a0d",
+          rough=0.86,
+          metal=0.0,
+          anisotropy=0.0,
+          mask=tarnish_m * 0.78,
+        )
+      | layer(
+          color=fbm(24.0, 3, seed=209) | gradient([(0.0, "#2b5c50"), (1.0, "#5c9987")]),
+          rough=0.90,
+          metal=0.0,
+          anisotropy=0.0,
+          detail=fbm(72.0, 3, seed=210) * 0.024,
+          mask=patina_m * 0.62,
+        )
+      | layer(
+          color="#fff1c4",
+          rough=0.12,
+          metal=1.0,
+          anisotropy=0.55,
+          mask=edge_m * 0.56,
+        )
+}
+
+material forged_iron {
+    # Hand-forged blackened wrought iron wire cage & brackets: dark dielectric forge scale
+    # with subtle hammered micro-relief, rubbed metallic edges, and light joint rust dust.
+    dimp = hammered(scale=34.0, depth=0.75, seed=301)
+    pits = micro_pitting(scale=75.0, density=0.38, seed=302)
+    g_stain = grunge(scale=12.0, seed=303)
+    sc = scratches(scale=32.0, layers=3, length=0.42, width=0.032, waviness=0.15, angle=0.0, jitter=1.0, seed=304)
+
+    scale_col = clamp(dimp * 0.45 + (1.0 - g_stain) * 0.35 + fbm(24.0, 3, seed=305) * 0.20, 0.0, 1.0)
+      | gradient([
+          (0.00, "#1c1f24"),
+          (0.50, "#2a2e34"),
+          (1.00, "#3b4048"),
+        ])
+
+    rub_m = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=ridged(22.0, 3, seed=306), level=0.40, contrast=0.76)
+
+    pbr(
+        color=scale_col,
+        rough=clamp(0.64 + g_stain * 0.16 + pits * 0.12 - dimp * 0.08, 0.54, 0.88),
+        metal=0.0,
+        height=dimp * 0.036 - pits * 0.020,
+        detail=(dimp - 0.5) * 0.014 - pits * 0.016 - sc * 0.010,
+        normal_strength=0.92,
+    )
+      | layer(
+          color=metal_f0("iron") | tint("#d4dce4", amount=0.22),
+          rough=clamp(0.24 + (1.0 - dimp) * 0.12, 0.18, 0.40),
+          metal=1.0,
+          anisotropy=0.36,
+          mask=clamp(rub_m * 0.82 + sc * 0.26, 0.0, 1.0),
+        )
+      | smart_rust(amount=0.24, drips_amt=0.16, scale=14.0, contrast=0.80, seed=307)
+}
+
+material stitched_leather {
+    # Hand-wrapped oiled saddle-brown leather bail handle grip with fine pebble grain,
+    # crisp spiral wrap seams, palm-rubbed highlights, and warm grazing micro-fiber sheen.
+    pebble = voronoi(scale=120.0, jitter=0.88, gap=0.09, bevel=0.24, seed=401)
+    grain_n = fbm(32.0, 4, seed=402)
+    wrap_seam = smoothstep(0.89, 0.99, abs(sin(x * 230.0 + z * 55.0)))
+    sc = scratches(scale=36.0, layers=3, length=0.34, width=0.032, waviness=0.26, angle=0.0, jitter=1.0, seed=403)
+
+    tone = clamp(pebble.height * 0.42 + grain_n * 0.40 + (1.0 - wrap_seam) * 0.18, 0.0, 1.0)
+    leather_col = tone
+      | gradient([
+          (0.00, "#2c170c"),
+          (0.38, "#4c2916"),
+          (0.75, "#6b3c21"),
+          (1.00, "#875232"),
+        ])
+
+    wear_m = mask_edge_wear(curv=curvature, wear=edge_wear, grunge=fbm(18.0, 3, seed=404), level=0.38, contrast=0.72)
+    crev_m = clamp((1.0 - contact_ao) * 0.85 + cavity * 0.60 + wrap_seam * 0.78, 0.0, 1.0)
+
+    pbr(
+        color=leather_col,
+        rough=clamp(0.46 + (1.0 - pebble.mask) * 0.24 + (1.0 - grain_n) * 0.10 - wear_m * 0.12 + sc * 0.14, 0.34, 0.84),
+        metal=0.0,
+        height=pebble.height * 0.024 - wrap_seam * 0.026,
+        detail=(pebble.height - 0.5) * 0.016 - sc * 0.010,
+        normal_strength=0.92,
+    )
+      | layer(
+          color="#9e6a45",
+          rough=0.36,
+          metal=0.0,
+          mask=wear_m * 0.46,
+        )
+      | layer(
+          color="#1e0f07",
+          rough=0.88,
+          metal=0.0,
+          mask=crev_m * 0.65,
+        )
+      | sheen(
+          color="#966c4e",
+          rough=clamp(0.56 + (1.0 - pebble.mask) * 0.18, 0.48, 0.82),
+          mask=clamp(0.72 - crev_m * 0.42 + wear_m * 0.22, 0.20, 0.95),
+        )
+}
+
+material lantern_glass {
+    # Thick hand-blown warm amber-tinted borosilicate hurricane glass globe with physical
+    # transmission, raytraced volume thickness, chromatic dispersion, internal candlelight scatter,
+    # and heat-smoked chimney soot near the upper rim.
+    wave = fbm(11.0, 3, seed=501)
+    g_film = grunge(scale=10.0, seed=502)
+    sc = scratches(scale=36.0, layers=3, length=0.40, width=0.026, waviness=0.14, angle=0.0, jitter=1.0, seed=503)
+
+    # Normalized height inside globe (y in 0.107..0.249)
+    globe_h = clamp((y - 0.107) / 0.142, 0.0, 1.0)
+    neck_soot = clamp(smoothstep(0.68, 0.98, globe_h) * (0.45 + 0.55 * fbm(18.0, 3, seed=504)), 0.0, 0.82)
+    seat_grime = clamp((1.0 - contact_ao) * 0.82 + cavity * 0.55, 0.0, 0.78)
+
+    # Warm honey-amber glass tint with subtle blown wave modulation
+    glass_col = clamp(0.35 + 0.40 * wave + 0.25 * (1.0 - neck_soot), 0.0, 1.0)
+      | gradient([
+          (0.00, "#754b20"),
+          (0.45, "#b87a36"),
+          (0.85, "#e0aa5c"),
+          (1.00, "#f5cc84"),
+        ])
+
+    # Soft internal incandescent light scatter concentrated around the mantle height (globe_h ~ 0.42)
+    core_band = clamp(1.0 - abs(globe_h - 0.40) * 2.05, 0.0, 1.0)
+    core_glow = pow(core_band, 1.6) * (0.82 + 0.18 * wave) * (1.0 - neck_soot * 0.72) * (1.0 - seat_grime * 0.55)
+    glow_col = core_glow
+      | gradient([
+          (0.00, "#70300a"),
+          (0.40, "#cc6e1c"),
+          (0.78, "#f5b04a"),
+          (1.00, "#ffe4a8"),
+        ])
+
+    pbr(
+        color=glass_col,
+        rough=clamp(0.04 + g_film * 0.06 + sc * 0.04 + neck_soot * 0.30, 0.04, 0.38),
+        metal=0.0,
+        height=(wave - 0.5) * 0.007,
+        detail=sc * 0.004,
+        normal_strength=0.45,
+    )
+      | transmission(
+          factor=clamp(0.88 - neck_soot * 0.48 - g_film * 0.06, 0.32, 0.90),
+          ior=1.52,
+          thickness=clamp(thickness, 0.20, 1.0) * 0.036,
+          attenuation_color="#a85012",
+          attenuation_dist=0.055,
+          dispersion=0.035,
+        )
+      | emissive(
+          color=glow_col,
+          strength=1.15,
+          mask=clamp(core_glow * 0.92, 0.0, 0.92),
+        )
+      | layer(
+          color="#261a10",
+          rough=0.62,
+          transmission=0.18,
+          mask=clamp(neck_soot * 0.52 + seat_grime * 0.55, 0.0, 0.80),
+        )
+}
+
+material mantle_glow {
+    # Incandescent woven silk mantle radiating warm golden-white kerosene lantern light
+    # (visible through raytraced/screen-space transmission in Blender, Three.js, and game engines).
+    mesh_pat = weave_grid(scale=46.0, width=0.80, stitch=1, bevel=0.30, vary=0.14, seed=601)
+    core_grad = clamp(1.0 - abs(by - 0.52) * 1.45, 0.0, 1.0)
+    glow_col = clamp(core_grad * 0.75 + mesh_pat.height * 0.25, 0.0, 1.0)
+      | gradient([
+          (0.00, "#e8b468"),
+          (0.45, "#f7d598"),
+          (0.85, "#fff0cc"),
+          (1.00, "#fffaf0"),
+        ])
+
+    pbr(
+        color="#fff2d6",
+        rough=0.85,
+        metal=0.0,
+        height=mesh_pat.height * 0.025,
+        normal_strength=0.65,
+    )
+      | emissive(
+          color=glow_col,
+          strength=2.2,
+          mask=clamp(0.55 + core_grad * 0.45 * (0.75 + 0.25 * mesh_pat.mask), 0.35, 1.0),
+        )
+}
+
+# ── Reusable Geometry Helpers ─────────────────────────────────────────────────
+
+def circle_2d(r, n=12) = [
+    (cos(rad(i * 360.0 / n)) * r, sin(rad(i * 360.0 / n)) * r)
+    for i in range(n)
+]
+
+def oval_2d(rx, ry, n=12) = [
+    (cos(rad(i * 360.0 / n)) * rx, sin(rad(i * 360.0 / n)) * ry)
+    for i in range(n)
+]
+
+def bez1(a, b, c, d, t) = (
+    pow(1.0 - t, 3.0) * a
+    + 3.0 * pow(1.0 - t, 2.0) * t * b
+    + 3.0 * (1.0 - t) * t * t * c
+    + t * t * t * d
+)
+
+# ── 1. Turned Brass Foot Ring & Enamel Fuel Reservoir ─────────────────────────
+
+_base_ring = lathe([
+    (0.0, 0.004),
+    (0.078, 0.004),
+    (0.081, 0.000),
+    (0.092, 0.000),
+    (0.096, 0.004),
+    (0.096, 0.014),
+    (0.091, 0.020),
+    (0.086, 0.022),
+    (0.0, 0.022),
+], segs=36)
+  | smooth(42)
+  | mat(aged_brass)
+
+_fuel_tank = lathe([
+    (0.0, 0.018),
+    (0.088, 0.018),
+    (0.092, 0.026),
+    (0.093, 0.032),
+    (0.0965, 0.036),
+    (0.0965, 0.041),
+    (0.092, 0.045),
+    (0.089, 0.056),
+    (0.081, 0.068),
+    (0.068, 0.077),
+    (0.056, 0.080),
+    (0.0, 0.080),
+], segs=36)
+  | smooth(42)
+  | mat(enamel_body)
+
+# Curved brass expedition nameplate riveted to the front (+Z) shoulder of the fuel tank
+_badge_plate = lathe([
+    (0.0885, 0.047),
+    (0.0938, 0.048),
+    (0.0912, 0.062),
+    (0.0862, 0.064),
+    (0.0835, 0.063),
+    (0.0875, 0.047),
+    (0.0885, 0.047),
+], segs=10, angle=34)
+  | rot(0, -107, 0)
+
+_badge_rivets = merge([
+    rivet(r=0.0028, h=0.0022, segs=10, rings=2)
+      | rot(74, sx * 12, 0)
+      | move(sx * 0.020, 0.0555, 0.0895)
+    for sx in [-1, 1]
+])
+
+_front_badge = merge(_badge_plate, _badge_rivets)
+  | smooth(38)
+  | mat(aged_brass)
+
+# ── 2. Stepped Brass Burner Gallery, Filler Cap & Wick Thumbwheel ─────────────
+
+_burner_body = lathe([
+    (0.0, 0.078),
+    (0.058, 0.078),
+    (0.060, 0.084),
+    (0.056, 0.092),
+    (0.058, 0.098),
+    (0.065, 0.104),
+    (0.065, 0.114),
+    (0.060, 0.119),
+    (0.053, 0.119),
+    (0.050, 0.108),
+    (0.032, 0.108),
+    (0.030, 0.116),
+    (0.022, 0.125),
+    (0.015, 0.136),
+    (0.011, 0.138),
+    (0.0, 0.138),
+], segs=36)
+
+# Embossed gallery breather ribs + 4 curved brass globe-retainer spring clips
+_gallery_ribs = box(0.0045, 0.011, 0.0055)
+  | move(0.064, 0.109, 0.0)
+  | radial(12)
+
+_retainer_clip = sweep(
+    oval_2d(0.0036, 0.0018, 6),
+    bezier([
+        (0.058, 0.116, 0.0),
+        (0.064, 0.124, 0.0),
+        (0.063, 0.134, 0.0),
+        (0.057, 0.138, 0.0),
+    ], segs=8)
+) | rot(0, 45, 0) | radial(4)
+
+_burner_gallery = merge(_burner_body, _gallery_ribs, _retainer_clip)
+  | smooth(40)
+  | mat(aged_brass)
+
+# Brass fuel filler cap on front-left shoulder
+_cap_core = lathe([
+    (0.0, 0.000),
+    (0.0125, 0.000),
+    (0.0125, 0.010),
+    (0.0150, 0.012),
+    (0.0150, 0.019),
+    (0.0132, 0.021),
+    (0.0060, 0.0225),
+    (0.0, 0.0230),
+], segs=18)
+
+_cap_knurls = box(0.0022, 0.0065, 0.0026)
+  | move(0.0148, 0.0155, 0.0)
+  | radial(10)
+
+_filler_cap = merge(_cap_core, _cap_knurls)
+  | rot(24, 0, 18)
+  | move(-0.044, 0.064, 0.054)
+  | smooth(35)
+  | mat(aged_brass)
+
+# Wick adjuster shaft & knurled brass thumbwheel pointing front-right
+_wick_boss = cyl(0.0085, 0.014, segs=14, axis=x)
+  | bevel(sharp, 0.0015, segs=1)
+  | move(0.057, 0.087, 0.0)
+
+_wick_stem = cyl(0.0038, 0.046, segs=10, axis=x)
+  | move(0.075, 0.087, 0.0)
+
+_wick_wheel = lathe([
+    (0.0, -0.0030),
+    (0.0125, -0.0030),
+    (0.0152, -0.0018),
+    (0.0152, 0.0018),
+    (0.0125, 0.0030),
+    (0.0050, 0.0045),
+    (0.0, 0.0048),
+], segs=18, axis=x)
+  | move(0.096, 0.087, 0.0)
+
+_wick_teeth = box(0.0040, 0.0024, 0.0028)
+  | move(0.0, 0.0148, 0.0)
+  | radial(12, axis=x)
+  | move(0.096, 0.087, 0.0)
+
+_wick_adjuster = merge(_wick_boss, _wick_stem, _wick_wheel, _wick_teeth)
+  | rot(0, -34, 0)
+  | smooth(35)
+  | mat(aged_brass)
+
+# ── 3. Incandescent Silk Mantle & Inner Burner Harp ───────────────────────────
+
+_lantern_mantle = lathe([
+    (0.0, 0.135),
+    (0.011, 0.135),
+    (0.017, 0.146),
+    (0.021, 0.160),
+    (0.020, 0.174),
+    (0.015, 0.186),
+    (0.009, 0.193),
+    (0.0, 0.195),
+], segs=20)
+  | smooth(55)
+  | mat(mantle_glow)
+
+_harp_wire = sweep(
+    circle_2d(0.0016, 6),
+    bezier([
+        (0.018, 0.118, 0.0),
+        (0.028, 0.145, 0.0),
+        (0.026, 0.194, 0.0),
+        (0.009, 0.200, 0.0),
+    ], segs=10)
+) | mirror(x)
+
+_harp_collar = torus(0.009, 0.0018, major_segs=14, minor_segs=6)
+  | move(0.0, 0.196, 0.0)
+
+_mantle_harp = merge(_harp_wire, _harp_collar)
+  | smooth(45)
+  | mat(aged_brass)
+
+# ── 4. Thick Double-Walled Blown Borosilicate Glass Globe ─────────────────────
+
+_glass_globe = lathe([
+    (0.0510, 0.107),
+    (0.0565, 0.118),
+    (0.0715, 0.144),
+    (0.0775, 0.168),
+    (0.0735, 0.196),
+    (0.0600, 0.224),
+    (0.0495, 0.240),
+    (0.0515, 0.249),
+    (0.0478, 0.249),
+    (0.0458, 0.240),
+    (0.0562, 0.224),
+    (0.0698, 0.196),
+    (0.0738, 0.168),
+    (0.0678, 0.144),
+    (0.0528, 0.118),
+    (0.0472, 0.107),
+    (0.0510, 0.107),
+], segs=36)
+  | smooth(60)
+  | mat(lantern_glass)
+
+# ── 5. Upper Brass Reflector Baffle & Enamel Chimney Hood ─────────────────────
+
+_brass_reflector = lathe([
+    (0.0, 0.244),
+    (0.047, 0.244),
+    (0.053, 0.247),
+    (0.068, 0.252),
+    (0.082, 0.250),
+    (0.085, 0.253),
+    (0.082, 0.258),
+    (0.060, 0.260),
+    (0.055, 0.262),
+    (0.0, 0.262),
+], segs=36)
+  | smooth(42)
+  | mat(aged_brass)
+
+_chimney_drum = lathe([
+    (0.0, 0.259),
+    (0.057, 0.259),
+    (0.058, 0.270),
+    (0.055, 0.286),
+    (0.050, 0.304),
+    (0.052, 0.309),
+    (0.047, 0.312),
+    (0.0, 0.312),
+], segs=36)
+
+_chimney_cap = lathe([
+    (0.0, 0.326),
+    (0.044, 0.326),
+    (0.064, 0.324),
+    (0.066, 0.328),
+    (0.060, 0.336),
+    (0.046, 0.346),
+    (0.028, 0.354),
+    (0.016, 0.357),
+    (0.0, 0.357),
+], segs=36)
+
+_chimney_hood = merge(_chimney_drum, _chimney_cap)
+  | smooth(42)
+  | mat(enamel_body)
+
+# Perforated brass exhaust vent gallery + turned brass crown finial + suspension loop
+_vent_core = cyl(0.036, 0.020, segs=24) | move(0.0, 0.319, 0.0)
+_vent_pillars = box(0.0055, 0.019, 0.0075)
+  | bevel(all, 0.0012, segs=1)
+  | move(0.043, 0.319, 0.0)
+  | radial(8)
+
+_crown_finial = lathe([
+    (0.0, 0.355),
+    (0.018, 0.355),
+    (0.020, 0.360),
+    (0.013, 0.366),
+    (0.015, 0.371),
+    (0.010, 0.377),
+    (0.0, 0.379),
+], segs=22)
+
+_top_ring = torus(0.0155, 0.0030, major_segs=22, minor_segs=10, axis=z)
+  | move(0.0, 0.388, 0.0)
+
+_chimney_crown = merge(_vent_core, _vent_pillars, _crown_finial, _top_ring)
+  | smooth(42)
+  | mat(aged_brass)
+
+# ── 6. Sweeping Cold-Blast Side Air-Draft Tubes & Brass Joint Collars ─────────
+
+# Smooth cold-blast air tubes leaving fuel tank shoulder and entering chimney drum horizontally
+_air_tube_path = bezier([
+    (0.072, 0.064, 0.0),
+    (0.118, 0.090, 0.0),
+    (0.120, 0.280, 0.0),
+    (0.048, 0.283, 0.0),
+], segs=24)
+
+_air_tubes = sweep(oval_2d(0.0092, 0.0120, 16), _air_tube_path)
+  | mirror(x)
+  | smooth(48)
+  | mat(enamel_body)
+
+# Flush-seated brass solder collars where the side tubes meet tank shoulder & chimney drum
+_lower_tube_collar = cyl(0.0140, 0.010, segs=16)
+  | bevel(sharp, 0.0018, segs=1)
+  | rot(0, 0, -56)
+  | move(0.080, 0.070, 0.0)
+  | mirror(x)
+
+_upper_tube_collar = cyl(0.0132, 0.010, segs=16, axis=x)
+  | bevel(sharp, 0.0018, segs=1)
+  | rot(0, 0, -5)
+  | move(0.058, 0.282, 0.0)
+  | mirror(x)
+
+_tube_collars = merge(_lower_tube_collar, _upper_tube_collar)
+  | smooth(38)
+  | mat(aged_brass)
+
+# ── 7. Forged Iron Protective Wire Cage & Clamps ──────────────────────────────
+
+_cage_ring_lo = torus(0.084, 0.0036, major_segs=30, minor_segs=8) | move(0.0, 0.146, 0.0)
+_cage_ring_hi = torus(0.082, 0.0036, major_segs=30, minor_segs=8) | move(0.0, 0.204, 0.0)
+
+# 4 sweeping vertical forged wire guards at 45/135/225/315 deg framing the glass cleanly
+_cage_strut = sweep(
+    circle_2d(0.0034, 8),
+    bezier([
+        (0.062, 0.106, 0.0),
+        (0.089, 0.138, 0.0),
+        (0.088, 0.214, 0.0),
+        (0.074, 0.252, 0.0),
+    ], segs=12)
+) | rot(0, 45, 0) | radial(4)
+
+# Forged clamp bands pinning cage rings to the side air-draft tubes (nested comprehension)
+_cage_clamps = merge([
+    box(0.025, 0.011, 0.022)
+      | bevel(all, 0.0020, segs=1)
+      | move(sx * 0.095, cy, 0.0)
+    for sx in [-1, 1]
+    for cy in [0.146, 0.204]
+])
+
+# Forged hinge ears riveted to the outer elbows of the side air tubes for the bail handle
+_hinge_ears = merge([
+    box(0.016, 0.022, 0.014)
+      | bevel(all, 0.0024, segs=1)
+      | move(sx * 0.106, 0.242, 0.0)
+    for sx in [-1, 1]
+])
+
+_wire_cage = merge(_cage_ring_lo, _cage_ring_hi, _cage_strut, _cage_clamps, _hinge_ears)
+  | smooth(42)
+  | mat(forged_iron)
+
+# Brass pivot pins & clamp rivets across both sides and both ring heights (nested comprehension)
+_cage_rivets = merge([
+    rivet(r=0.0032, h=0.0028, segs=10, rings=2)
+      | rot(sz * 90, 0, 0)
+      | move(sx * 0.095, cy, sz * 0.0108)
+    for sx in [-1, 1]
+    for cy in [0.146, 0.204]
+    for sz in [-1, 1]
+])
+
+_bail_pins = merge([
+    cyl(0.0046, 0.020, segs=12, axis=z)
+      | bevel(sharp, 0.0012, segs=1)
+      | move(sx * 0.110, 0.244, 0.0)
+    for sx in [-1, 1]
+])
+
+_hardware_pins = merge(_cage_rivets, _bail_pins)
+  | smooth(38)
+  | mat(aged_brass)
+
+# ── 8. Arched Forged Bail Handle & Stitched Saddle-Leather Grip ───────────────
+
+# Tall graceful bail arch clearing the top brass ring by ~3.8cm, canted slightly back (-Z)
+_bx0 = -0.110
+_bx1 = -0.132
+_bx2 =  0.132
+_bx3 =  0.110
+_by0 =  0.244
+_by1 =  0.520
+_by2 =  0.520
+_by3 =  0.244
+_bz0 =  0.000
+_bz1 = -0.026
+_bz2 = -0.026
+_bz3 =  0.000
+
+_bail_path = bezier([
+    (_bx0, _by0, _bz0),
+    (_bx1, _by1, _bz1),
+    (_bx2, _by2, _bz2),
+    (_bx3, _by3, _bz3),
+], segs=28)
+
+_bail_handle = sweep(circle_2d(0.0040, 10), _bail_path)
+  | smooth(45)
+  | mat(forged_iron)
+
+# Leather grip evaluated along exact cubic Bezier t in [0.32, 0.68] so it hugs the bail wire cleanly
+_grip_path = [
+    (
+        bez1(_bx0, _bx1, _bx2, _bx3, 0.32 + 0.36 * i / 12.0),
+        bez1(_by0, _by1, _by2, _by3, 0.32 + 0.36 * i / 12.0),
+        bez1(_bz0, _bz1, _bz2, _bz3, 0.32 + 0.36 * i / 12.0),
+    )
+    for i in range(13)
+]
+
+_leather_grip = sweep(oval_2d(0.0102, 0.0115, 14), _grip_path)
+  | smooth(50)
+  | mat(stitched_leather)
+
+# Brass retaining ferrules aligned at the exact grip endpoints (t = 0.32 and 0.68)
+_grip_endcaps = merge([
+    cyl(0.0114, 0.0075, segs=16, axis=x)
+      | bevel(sharp, 0.0016, segs=1)
+      | rot(0, 0, -sx * 28)
+      | move(
+          bez1(_bx0, _bx1, _bx2, _bx3, 0.50 + sx * 0.18),
+          bez1(_by0, _by1, _by2, _by3, 0.50 + sx * 0.18),
+          bez1(_bz0, _bz1, _bz2, _bz3, 0.50 + sx * 0.18),
+        )
+    for sx in [-1, 1]
+])
+  | smooth(38)
+  | mat(aged_brass)
+
+# ── Complete Hero Game Asset ──────────────────────────────────────────────────
+
+storm_lantern = merge([
+    _base_ring, _fuel_tank, _front_badge,
+    _burner_gallery, _filler_cap, _wick_adjuster,
+    _lantern_mantle, _mantle_harp, _glass_globe,
+    _brass_reflector, _chimney_hood, _chimney_crown,
+    _air_tubes, _tube_collars,
+    _wire_cage, _hardware_pins,
+    _bail_handle, _leather_grip, _grip_endcaps,
+])

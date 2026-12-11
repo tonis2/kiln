@@ -348,8 +348,9 @@ Parts are automatically unwrapped when baked if they lack UVs; use UV ops for ex
   atlas(parts=[], angle=45.0, margin=0.01)        # pack listed parts (or all visible) into shared [0,1]^2 atlas
 
 ## Baking & Debug Channels (MCP eval/export & CLI bake/eval/export)
-  bake_res    Texture resolution in texels (32..4096; 0 = fast unbaked flat preview; CLI bake default 512)
-  ao_samples  Hemisphere raytraced contact AO samples per texel (default 32; 0 disables AO)
+  bake_res    Texture res (32..4096; 0=flat preview; CLI bake default 512)
+  atlas       Pack all materials & parts into 1 shared UV atlas & 1 material (CLI --atlas)
+  ao_samples  Hemisphere contact AO samples/texel (default 32; 0 disables)
   ao_in_albedo Dielectric-only (1-metal) crevice AO in albedo (0..1; default 0.30; 0 disables)
   channel     Preview channel: shaded (default), albedo, normal, roughness, metallic, ao, uv
   maps_dir    Optional directory to write albedo.png, orm.png (R=AO G=Rough B=Metal), normal.png, emissive.png
@@ -396,7 +397,7 @@ const String SPEC_MCP =
    bake_res (e.g. 256..1024), ao_samples, edge_width, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv),
    and optional maps_dir to bake and inspect procedural PBR textures.
 5. Checkpoint & export: snapshot before risky edits and export final assets to .glb with
-   bake_res, lods (2..8), cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, and collider (none|box|sphere|capsule|convex|quickhull|mesh);
+   bake_res, atlas, lods (2..8), cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, collider (none|box|sphere|capsule|convex|quickhull|mesh);
    per-part collider(...) shapes emit automatically as KHR_physics_rigid_bodies / KHR_implicit_shapes.`;
 
 const String SPEC_UNKNOWN =

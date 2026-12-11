@@ -25,19 +25,20 @@ Usage:
   kiln eval <file.kiln> [--out out.glb] [--preview out.png] [--view VIEW]
             [--width N] [--height N] [--wireframe] [--merge] [--part NAME]
             [--collider MODE] [--cull-hidden] [--quantize] [--lods N] [--bake RES]
-            [--ao-samples N] [--ao-in-albedo N] [--edge-width M] [--channel CH]
-            [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
+            [--atlas] [--ao-samples N] [--ao-in-albedo N] [--edge-width M]
+            [--channel CH] [--maps-dir DIR] [--preset NAME] [--textures FMT]
+            [--ktx-quality N]
   kiln build <file.kiln> [same options as eval]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--cull-hidden] [--quantize] [--lods N] [--preview out.png] [--view VIEW]
-              [--width N] [--height N] [--wireframe] [--bake RES] [--ao-samples N]
-              [--ao-in-albedo N] [--edge-width M] [--channel CH] [--maps-dir DIR]
-              [--preset NAME] [--textures FMT] [--ktx-quality N]
-  kiln bake <file.kiln> [--out out.glb] [--res 512] [--ao-samples 32] [--ao-in-albedo 0.30]
-            [--edge-width M] [--collider MODE] [--cull-hidden] [--quantize] [--lods N]
-            [--preview out.png] [--view VIEW] [--width N] [--height N] [--wireframe]
-            [--channel CH] [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME]
-            [--textures FMT] [--ktx-quality N]
+              [--width N] [--height N] [--wireframe] [--bake RES] [--atlas]
+              [--ao-samples N] [--ao-in-albedo N] [--edge-width M] [--channel CH]
+              [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
+  kiln bake <file.kiln> [--out out.glb] [--res 512] [--atlas] [--ao-samples 32]
+            [--ao-in-albedo 0.30] [--edge-width M] [--collider MODE] [--cull-hidden]
+            [--quantize] [--lods N] [--preview out.png] [--view VIEW] [--width N]
+            [--height N] [--wireframe] [--channel CH] [--maps-dir DIR] [--merge]
+            [--part NAME] [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|expressions|mcp]
@@ -287,6 +288,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	bool merge = false;
 	bool cull_hidden = false;
 	bool quantize = false;
+	bool single_atlas = false;
 
 	for (sz i = 0; i < sub_args.len; i++)
 	{
@@ -345,6 +347,10 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		else if (arg == "--quantize")
 		{
 			quantize = true;
+		}
+		else if (arg == "--atlas")
+		{
+			single_atlas = true;
 		}
 		else if (arg == "--lods")
 		{
@@ -536,12 +542,13 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 
 	bool need_bake = (mode == BAKE)
 		|| (bake_res > 0)
+		|| single_atlas
 		|| (maps_dir.len > 0)
 		|| has_override
 		|| (preview_path.len > 0 && channel != SHADED);
 	if (need_bake)
 	{
-		uint eff_res = bake_res > 0 ? bake_res : (mode == BAKE ? tex::DEFAULT_BAKE_RES : 256);
+		uint eff_res = bake_res > 0 ? bake_res : ((mode == BAKE || single_atlas) ? tex::DEFAULT_BAKE_RES : 256);
 		uint actual_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
 		tex::SceneBakeOptions bake_opts = {
 			.bake = {
@@ -557,6 +564,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			.merge_all = merge,
 			.override_shader = has_override ? &override_prog : null,
 			.cull_hidden = cull_hidden,
+			.single_atlas = single_atlas,
 			.lods = lods,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, &ev.bake_cache, mem);

@@ -72,7 +72,14 @@ fn Vec3f combine_normals_rnm(Vec3f base, Vec3f detail) @private @inline
 	Vec3f u = { -detail.x, -detail.y, detail.z };
 	Vec3f r = t * t.dot(u) - u * t.z;
 	Vec3f rn = kmath::vec3f_safe_norm(r);
-	return rn.dot(rn) < 0.5f ? base : rn;
+	if (rn.dot(rn) < 0.5f) return base;
+	// Steep macro + detail tilts can rotate past the tangent horizon; keep normals outward-facing.
+	if (rn.z < 0.05f)
+	{
+		rn = kmath::vec3f_safe_norm({ rn.x, rn.y, 0.05f });
+		if (rn.dot(rn) < 0.5f) return base;
+	}
+	return rn;
 }
 
 fn Vec3f build_fallback_tangent(Vec3f n) @private @inline
@@ -91,7 +98,9 @@ struct SynthWorkerJob @private
 {
 	BakedMaps* maps;
 	TexProgram* prog;
+	TexProgram*[] atlas_progs;
 	float[][] spatial_bufs;
+	float[][][] atlas_spatial;
 	char[] albedo_rgba;
 	char[] orm_rgb;
 	char[] normal_rgb;
@@ -148,6 +157,26 @@ struct SynthWorkerJob @private
 	float trans_max;
 	float thick_min;
 	float thick_max;
+}
+
+fn TexProgram* SynthWorkerJob.prog_for(&self, sz idx) @inline
+{
+	if (self.atlas_progs.len > 0 && idx < self.maps.mat_id.len)
+	{
+		uint mid = self.maps.mat_id[idx];
+		if ((sz)mid < self.atlas_progs.len && self.atlas_progs[mid] != null) return self.atlas_progs[mid];
+	}
+	return self.prog;
+}
+
+fn float[][] SynthWorkerJob.spatial_for(&self, sz idx) @inline
+{
+	if (self.atlas_spatial.len > 0 && idx < self.maps.mat_id.len)
+	{
+		uint mid = self.maps.mat_id[idx];
+		if ((sz)mid < self.atlas_spatial.len) return self.atlas_spatial[mid];
+	}
+	return self.spatial_bufs;
 }
 
 fn EvalCtx build_eval_ctx(
@@ -210,16 +239,29 @@ fn bool texel_continuous(
 	return nb_n.dot(n_c) > 0.75f;
 }
 
+fn bool texel_continuous_mat(
+	BakedMaps* maps,
+	sz nb_idx,
+	Vec3f pos_c,
+	Vec3f n_c,
+	float min_dist_sq,
+	float max_dist_sq,
+	bool check_mat,
+	uint center_mat) @private @inline
+{
+	if (check_mat && nb_idx < maps.mat_id.len && maps.mat_id[nb_idx] != center_mat) return false;
+	return texel_continuous(maps, nb_idx, pos_c, n_c, min_dist_sq, max_dist_sq);
+}
+
 fn void synth_surface_range(SynthWorkerJob* job) @private
 {
 	BakedMaps* maps = job.maps;
-	TexProgram* prog = job.prog;
 	uint w = maps.width;
 	uint h = maps.height;
 	sz count = (sz)w * (sz)h;
 	float inv_w = 1.0f / (float)w;
 	float inv_h = 1.0f / (float)h;
-	bool is_proc = prog.is_procedural;
+	bool is_proc = job.height_buf.len > 0;
 
 	bool local_alpha = false;
 	bool local_emissive = false;
@@ -316,7 +358,8 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 			Vec3f n = kmath::vec3f_safe_norm(maps.normal[idx]);
 			if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
 
-			EvalCtx ctx = build_eval_ctx(maps, idx, count, ((float)x + 0.5f) * inv_w, v, n, job.spatial_bufs);
+			TexProgram* prog = job.prog_for(idx);
+			EvalCtx ctx = build_eval_ctx(maps, idx, count, ((float)x + 0.5f) * inv_w, v, n, job.spatial_for(idx));
 			PbrSample center = prog.eval(&ctx);
 
 			char alpha_u8 = float_to_u8(center.alpha);
@@ -733,6 +776,12 @@ fn void synth_texel_normals(
 	float sign = t4.w < 0.0f ? -1.0f : 1.0f;
 	Vec3f b = kmath::vec3f_safe_norm(n.cross(t) * sign);
 
+	bool atlas_mode = job.atlas_progs.len > 0 && idx < maps.mat_id.len;
+	uint center_mat = atlas_mode ? maps.mat_id[idx] : 0;
+	TexProgram* texel_prog = job.prog_for(idx);
+	if (atlas_mode && !texel_prog.is_procedural) do_base = false;
+	if (!do_base && !do_cc) return;
+
 	// Fast interior path: invert the local 2x2 UV->(T,B) Jacobian from continuous neighbors.
 	if (x > 0 && x + 1 < w && y > 0 && y + 1 < h)
 	{
@@ -741,10 +790,10 @@ fn void synth_texel_normals(
 		sz i_u = idx - (sz)w;
 		sz i_d = idx + (sz)w;
 
-		if (texel_continuous(maps, i_l, pos_c, n, min_dist_sq, max_dist_sq)
-			&& texel_continuous(maps, i_r, pos_c, n, min_dist_sq, max_dist_sq)
-			&& texel_continuous(maps, i_u, pos_c, n, min_dist_sq, max_dist_sq)
-			&& texel_continuous(maps, i_d, pos_c, n, min_dist_sq, max_dist_sq))
+		if (texel_continuous_mat(maps, i_l, pos_c, n, min_dist_sq, max_dist_sq, atlas_mode, center_mat)
+			&& texel_continuous_mat(maps, i_r, pos_c, n, min_dist_sq, max_dist_sq, atlas_mode, center_mat)
+			&& texel_continuous_mat(maps, i_u, pos_c, n, min_dist_sq, max_dist_sq, atlas_mode, center_mat)
+			&& texel_continuous_mat(maps, i_d, pos_c, n, min_dist_sq, max_dist_sq, atlas_mode, center_mat))
 		{
 			Vec3f dp_u = (maps.position[i_r] - maps.position[i_l]) * 0.5f;
 			Vec3f dp_v = (maps.position[i_d] - maps.position[i_u]) * 0.5f;
@@ -761,10 +810,10 @@ fn void synth_texel_normals(
 				sz i_dl = i_d - 1;
 				sz i_dr = i_d + 1;
 
-				bool use_scharr = texel_continuous(maps, i_ul, pos_c, n, min_dist_sq, max_diag_sq)
-					&& texel_continuous(maps, i_ur, pos_c, n, min_dist_sq, max_diag_sq)
-					&& texel_continuous(maps, i_dl, pos_c, n, min_dist_sq, max_diag_sq)
-					&& texel_continuous(maps, i_dr, pos_c, n, min_dist_sq, max_diag_sq);
+				bool use_scharr = texel_continuous_mat(maps, i_ul, pos_c, n, min_dist_sq, max_diag_sq, atlas_mode, center_mat)
+					&& texel_continuous_mat(maps, i_ur, pos_c, n, min_dist_sq, max_diag_sq, atlas_mode, center_mat)
+					&& texel_continuous_mat(maps, i_dl, pos_c, n, min_dist_sq, max_diag_sq, atlas_mode, center_mat)
+					&& texel_continuous_mat(maps, i_dr, pos_c, n, min_dist_sq, max_diag_sq, atlas_mode, center_mat);
 
 				float inv_det = 1.0f / det;
 				if (do_base)
@@ -797,7 +846,7 @@ fn void synth_texel_normals(
 
 	// Exact boundary / UV-seam fallback: centered 3D finite differences along (T, B).
 	// Leave `spatial_bufs` empty so shifted 3D probes use `READ_BUF` pointwise fallback instead of the unshifted center texel.
-	TexProgram* prog = job.prog;
+	TexProgram* prog = texel_prog;
 	EvalCtx ctx_base = build_eval_ctx(maps, idx, count, u, v, n);
 
 	Vec3f dt = t * job.eps_3d;
@@ -1270,29 +1319,26 @@ fn void dilate_pbr_gutters(BakedPbrTextures* tex, bool[] initial_valid, uint pas
 	}
 }
 
-<*
- Synthesize 8-bit PBR texture buffers from baked 3D geometry maps and a compiled `TexProgram`.
+fn bool tex_program_has_preset(TexProgram* prog) @private @inline
+{
+	foreach (&l : prog.layers)
+	{
+		if (l.kind == BASE_PRESET) return true;
+	}
+	return false;
+}
 
- Output is bit-identical across any worker thread count.
-
- @param [&in] maps : "Baked 3D geometry maps"
- @param [&in] prog : "Compiled procedural PBR program"
- @param opts : "Bump strength, gutter dilation passes, and worker thread count"
- @param [&inout] allocator : "Owner allocator for returned pixel buffers"
- @require maps.width > 0 && maps.height > 0 : "Baked maps must have positive dimensions"
- @require maps.valid.len >= (sz)maps.width * (sz)maps.height : "Baked maps buffers incomplete"
-
- @return "Synthesized texture set. Caller releases with `BakedPbrTextures.free()`"
-*>
-fn BakedPbrTextures synthesize_pbr(
+fn BakedPbrTextures synthesize_pbr_impl(
 	BakedMaps* maps,
 	TexProgram* prog,
-	SynthOptions opts = {},
-	Allocator allocator = mem)
+	TexProgram*[] progs_by_mat,
+	SynthOptions opts,
+	Allocator allocator) @private
 {
 	uint w = maps.width;
 	uint h = maps.height;
 	sz count = (sz)w * (sz)h;
+	bool is_atlas = progs_by_mat.len > 0;
 
 	float bump_strength = opts.bump_strength > 0.0f ? opts.bump_strength : 1.0f;
 	uint gutter_px = opts.gutter_px > 0 ? opts.gutter_px : 8;
@@ -1321,6 +1367,71 @@ fn BakedPbrTextures synthesize_pbr(
 		bs.z > 1e-6f ? 1.0f / bs.z : 0.0f,
 	};
 
+	// Aggregate static material flags across either the single shader or all active atlas shaders.
+	bool any_proc = false;
+	bool any_detail = false;
+	bool any_norm_str = false;
+	bool may_sheen = false;
+	bool may_clearcoat = false;
+	bool may_cc_bump = false;
+	bool may_aniso = false;
+	bool may_spec = false;
+	bool may_trans = false;
+	bool may_vol = false;
+	bool any_attenuation = false;
+	float atten_dist = 0.0f;
+	Vec3f atten_col = { 1.0f, 1.0f, 1.0f };
+	bool has_ior = false;
+	float eff_ior = 1.5f;
+	float eff_dispersion = 0.0f;
+	bool all_unlit = true;
+	bool saw_any_prog = false;
+	KtxHint eff_ktx_hint = AUTO;
+
+	sz scan_count = is_atlas ? progs_by_mat.len : 1;
+	for (sz pi = 0; pi < scan_count; pi++)
+	{
+		TexProgram* p = is_atlas ? progs_by_mat[pi] : prog;
+		if (p == null) continue;
+		saw_any_prog = true;
+		bool hp = tex_program_has_preset(p);
+		if (p.is_procedural) any_proc = true;
+		if (p.uses_detail_bump) any_detail = true;
+		if (p.uses_normal_strength) any_norm_str = true;
+		if (p.uses_sheen || hp) may_sheen = true;
+		if (p.uses_clearcoat || hp) may_clearcoat = true;
+		if (p.uses_clearcoat_bump || hp) may_cc_bump = true;
+		if (p.uses_anisotropy || hp) may_aniso = true;
+		if (p.uses_specular || hp) may_spec = true;
+		if (p.uses_transmission || hp) may_trans = true;
+		if (p.uses_volume || p.has_attenuation || hp) may_vol = true;
+		if (p.has_attenuation && !any_attenuation)
+		{
+			any_attenuation = true;
+			atten_dist = p.attenuation_distance;
+			atten_col = p.attenuation_color;
+		}
+		if (p.has_ior && !has_ior && math::abs(p.ior - 1.5f) > 1e-5f)
+		{
+			has_ior = true;
+			eff_ior = p.ior;
+		}
+		if (math::is_finite(p.dispersion) && p.dispersion > eff_dispersion)
+		{
+			eff_dispersion = p.dispersion;
+		}
+		if (!p.unlit) all_unlit = false;
+		if (!is_atlas)
+		{
+			eff_ktx_hint = p.ktx_hint;
+		}
+		else if (p.ktx_hint == UASTC)
+		{
+			eff_ktx_hint = UASTC;
+		}
+	}
+	if (!saw_any_prog) all_unlit = false;
+
 	BakedPbrTextures out = {
 		.allocator = allocator,
 		.width = w,
@@ -1328,36 +1439,21 @@ fn BakedPbrTextures synthesize_pbr(
 		.albedo_rgba = alloc::new_array(allocator, char, count * 4),
 		.orm_rgb = alloc::new_array(allocator, char, count * 3),
 		.normal_rgb = alloc::new_array(allocator, char, count * 3),
-		.tileable = prog.tileable || maps.tile_mode,
-		.uv_scale = (prog.uv_scale.x != 0.0f || prog.uv_scale.y != 0.0f) ? prog.uv_scale : (Vec2f){ 1.0f, 1.0f },
-		.uv_offset = prog.uv_offset,
-		.uv_rot = prog.uv_rot,
-		.ktx_hint = prog.ktx_hint,
-		.has_ior = prog.has_ior && math::abs(prog.ior - 1.5f) > 1e-5f,
-		.ior = prog.has_ior ? prog.ior : 1.5f,
-		.unlit = prog.unlit,
+		.tileable = !is_atlas && (prog.tileable || maps.tile_mode),
+		.uv_scale = (!is_atlas && (prog.uv_scale.x != 0.0f || prog.uv_scale.y != 0.0f))
+			? prog.uv_scale
+			: (Vec2f){ 1.0f, 1.0f },
+		.uv_offset = is_atlas ? (Vec2f){ 0.0f, 0.0f } : prog.uv_offset,
+		.uv_rot = is_atlas ? 0.0f : prog.uv_rot,
+		.ktx_hint = eff_ktx_hint,
+		.has_ior = has_ior,
+		.ior = eff_ior,
+		.unlit = all_unlit,
 		.specular_factor = 1.0f,
 		.specular_color_factor = { 1.0f, 1.0f, 1.0f },
 		.attenuation_color = { 1.0f, 1.0f, 1.0f },
-		.dispersion = math::is_finite(prog.dispersion) ? math::max(0.0f, prog.dispersion) : 0.0f,
+		.dispersion = eff_dispersion,
 	};
-
-	bool prog_has_preset = false;
-	foreach (&l : prog.layers)
-	{
-		if (l.kind == BASE_PRESET)
-		{
-			prog_has_preset = true;
-			break;
-		}
-	}
-	bool may_sheen = prog.uses_sheen || prog_has_preset;
-	bool may_clearcoat = prog.uses_clearcoat || prog_has_preset;
-	bool may_cc_bump = prog.uses_clearcoat_bump || prog_has_preset;
-	bool may_aniso = prog.uses_anisotropy || prog_has_preset;
-	bool may_spec = prog.uses_specular || prog_has_preset;
-	bool may_trans = prog.uses_transmission || prog_has_preset;
-	bool may_vol = prog.uses_volume || prog.has_attenuation || prog_has_preset;
 
 	Vec3f[] hdr_emissive = alloc::new_array(allocator, Vec3f, count);
 	defer alloc::free(allocator, hdr_emissive);
@@ -1377,11 +1473,11 @@ fn BakedPbrTextures synthesize_pbr(
 	float[] cc_bump_buf;
 	float[] trans_buf;
 	float[] thick_buf;
-	if (prog.is_procedural)
+	if (any_proc)
 	{
 		height_buf = alloc::new_array(allocator, float, count);
-		if (prog.uses_detail_bump) detail_buf = alloc::new_array(allocator, float, count);
-		if (prog.uses_normal_strength) norm_str_buf = alloc::new_array(allocator, float, count);
+		if (any_detail) detail_buf = alloc::new_array(allocator, float, count);
+		if (any_norm_str) norm_str_buf = alloc::new_array(allocator, float, count);
 	}
 	if (may_cc_bump) cc_bump_buf = alloc::new_array(allocator, float, count);
 	if (may_trans) trans_buf = alloc::new_array(allocator, float, count);
@@ -1394,11 +1490,37 @@ fn BakedPbrTextures synthesize_pbr(
 	defer if (thick_buf.len > 0) alloc::free(allocator, thick_buf);
 
 	SpatialBuffers sbufs;
-	if (prog.spatial_passes.len() > 0)
+	SpatialBuffers[] atlas_sbufs;
+	float[][][] atlas_spatial;
+	if (!is_atlas)
 	{
-		sbufs = eval_spatial_passes(maps, prog, num_workers, texel_m, allocator);
+		if (prog.spatial_passes.len() > 0)
+		{
+			sbufs = eval_spatial_passes(maps, prog, num_workers, texel_m, allocator);
+		}
+	}
+	else
+	{
+		atlas_sbufs = alloc::new_array(allocator, SpatialBuffers, progs_by_mat.len);
+		atlas_spatial = alloc::new_array(allocator, float[][], progs_by_mat.len);
+		for (sz mi = 0; mi < progs_by_mat.len; mi++)
+		{
+			TexProgram* mp = progs_by_mat[mi];
+			if (mp != null && mp.spatial_passes.len() > 0)
+			{
+				atlas_sbufs[mi] = eval_spatial_passes(
+					maps, mp, num_workers, texel_m, allocator, filter_mat: true, mat_id: (uint)mi);
+				atlas_spatial[mi] = atlas_sbufs[mi].buffers;
+			}
+		}
 	}
 	defer sbufs.free();
+	defer if (atlas_sbufs.len > 0)
+	{
+		foreach (&sb : atlas_sbufs) sb.free();
+		alloc::free(allocator, atlas_sbufs);
+	}
+	defer if (atlas_spatial.len > 0) alloc::free(allocator, atlas_spatial);
 
 	SynthWorkerJob[] jobs = alloc::new_array(allocator, SynthWorkerJob, (sz)num_workers);
 	defer alloc::free(allocator, jobs);
@@ -1408,7 +1530,9 @@ fn BakedPbrTextures synthesize_pbr(
 		jobs[i] = {
 			.maps = maps,
 			.prog = prog,
+			.atlas_progs = progs_by_mat,
 			.spatial_bufs = sbufs.buffers,
+			.atlas_spatial = atlas_spatial,
 			.albedo_rgba = out.albedo_rgba,
 			.orm_rgb = out.orm_rgb,
 			.normal_rgb = out.normal_rgb,
@@ -1688,7 +1812,7 @@ fn BakedPbrTextures synthesize_pbr(
 	}
 
 	bool has_vol_thickness = may_vol && any_valid && thick_max > 1e-5f;
-	out.has_volume = has_vol_thickness || prog.has_attenuation;
+	out.has_volume = has_vol_thickness || any_attenuation;
 	if (has_vol_thickness)
 	{
 		float thick_tol = math::max(1e-4f, thick_max * CONST_TOL);
@@ -1703,8 +1827,8 @@ fn BakedPbrTextures synthesize_pbr(
 			out.thickness_factor = thick_max;
 		}
 	}
-	out.attenuation_distance = prog.attenuation_distance;
-	out.attenuation_color = prog.has_attenuation ? prog.attenuation_color : (Vec3f){ 1.0f, 1.0f, 1.0f };
+	out.attenuation_distance = atten_dist;
+	out.attenuation_color = any_attenuation ? atten_col : (Vec3f){ 1.0f, 1.0f, 1.0f };
 
 	if (out.has_transmission_texture || out.has_thickness_texture)
 	{
@@ -1753,7 +1877,7 @@ fn BakedPbrTextures synthesize_pbr(
 	}
 
 	// Pass 2: synthesize tangent-space normal maps from height/clearcoat_bump buffers + seam fallback.
-	if (prog.is_procedural || need_cc_normals)
+	if (any_proc || need_cc_normals)
 	{
 		dispatch_synth_jobs(jobs, NORMALS, allocator);
 	}
@@ -1798,6 +1922,59 @@ fn BakedPbrTextures synthesize_pbr(
 		dilate_pbr_gutters(&out, maps.valid, gutter_px, allocator);
 	}
 	return out;
+}
+
+<*
+ Synthesize 8-bit PBR texture buffers from baked 3D geometry maps and a compiled `TexProgram`.
+
+ Output is bit-identical across any worker thread count.
+
+ @param [&in] maps : "Baked 3D geometry maps"
+ @param [&in] prog : "Compiled procedural PBR program"
+ @param opts : "Bump strength, gutter dilation passes, and worker thread count"
+ @param [&inout] allocator : "Owner allocator for returned pixel buffers"
+ @require maps.width > 0 && maps.height > 0 : "Baked maps must have positive dimensions"
+ @require maps.valid.len >= (sz)maps.width * (sz)maps.height : "Baked maps buffers incomplete"
+
+ @return "Synthesized texture set. Caller releases with `BakedPbrTextures.free()`"
+*>
+fn BakedPbrTextures synthesize_pbr(
+	BakedMaps* maps,
+	TexProgram* prog,
+	SynthOptions opts = {},
+	Allocator allocator = mem)
+{
+	return synthesize_pbr_impl(maps, prog, {}, opts, allocator);
+}
+
+<*
+ Synthesize one unified PBR texture atlas by dispatching each texel to the compiled program
+ matching `maps.mat_id[idx]`.
+
+ Evaluates per-material 2D spatial anchor passes independently, prevents finite-difference normal
+ bleeding across material boundaries, and merges all PBR channels and extensions into one compact
+ texture set.
+
+ @param [&in] maps : "UV-space baked geometry maps carrying per-texel `mat_id`"
+ @param [in] progs_by_mat : "Program table indexed by `maps.mat_id[idx]` (null entries use `fallback_prog`)"
+ @param [&in] fallback_prog : "Fallback shader used when a texel's material slot has no entry"
+ @param opts : "Bump strength, gutter dilation, thread count, and dielectric AO options"
+ @param [&inout] allocator : "Owner allocator for returned pixel buffers"
+ @require maps.width > 0 && maps.height > 0 : "Baked maps must have positive dimensions"
+ @require maps.valid.len >= (sz)maps.width * (sz)maps.height : "Baked maps buffers incomplete"
+ @require maps.mat_id.len >= (sz)maps.width * (sz)maps.height : "Baked maps missing mat_id buffer"
+ @require progs_by_mat.len > 0 : "Atlas shader table cannot be empty"
+
+ @return "Synthesized single-atlas texture set. Caller releases with `BakedPbrTextures.free()`"
+*>
+fn BakedPbrTextures synthesize_pbr_atlas(
+	BakedMaps* maps,
+	TexProgram*[] progs_by_mat,
+	TexProgram* fallback_prog,
+	SynthOptions opts = {},
+	Allocator allocator = mem)
+{
+	return synthesize_pbr_impl(maps, fallback_prog, progs_by_mat, opts, allocator);
 }
 
 <*

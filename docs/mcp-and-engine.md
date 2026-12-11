@@ -40,6 +40,7 @@ Execute a `.kiln` script or incremental statements transactionally against the p
 | `quantize` | `boolean` | `false` | Quantize vertex attributes using `KHR_mesh_quantization` (`SHORT` positions + node transform, `BYTE` normals/tangents, `USHORT` `[0,1]` UVs; CLI `--quantize`) |
 | `lods` | `integer` | `0` | Number of LOD levels to export (`0` or `1` = LOD0 only; `2..8` emits `<name>_LOD0.._LOD{N-1}` sharing LOD0 textures; CLI `--lods`) |
 | `bake_res` | `integer` | `0` | PBR bake resolution (`32..4096`; `0` = fast unbaked flat preview) |
+| `atlas` | `boolean` | `false` | Pack all materials (and visible parts) into one shared UV atlas and single glTF material (CLI `--atlas`) |
 | `ao_samples` | `integer` | `32` | Hemisphere contact AO rays per texel (`0` disables AO) |
 | `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`; `0` disables) |
 | `edge_width` | `number` | `0` | Sharp `edge_wear`/`cavity` falloff in meters (`0` = auto `3.5%` bbox diag capped per feature; CLI `--edge-width`) |
@@ -75,6 +76,7 @@ Export all visible parts (or a single named `part`) to a binary `.glb` file, opt
 | `preview_path` | `string` | `""` | Optional studio preview `.png` path |
 | `view` | `string` | `"quad"` | Preview camera preset |
 | `bake_res` | `integer` | `0` | Bake resolution (`32..4096`; `0` exports flat materials) |
+| `atlas` | `boolean` | `false` | Pack all materials (and visible parts) into one shared UV atlas and single glTF material (CLI `--atlas`) |
 | `ao_samples` | `integer` | `32` | AO ray samples per texel (`0` disables AO) |
 | `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`) |
 | `edge_width` | `number` | `0` | Sharp `edge_wear`/`cavity` falloff in meters (`0` = auto capped per feature; CLI `--edge-width`) |

@@ -121,7 +121,8 @@ fn bool SymMat4.solve_optimal(self, Vec3d* out_p)
 	double det = m0 * c00 + m1 * c01 + m2 * c02;
 	double trace = m0 + m4 + m7;
 	double scale = trace * trace * trace;
-	if (math::abs(det) <= 1e-12 * scale || math::abs(det) <= 1e-30) return false;
+	// Reject near-singular grazing-plane quadrics that overshoot along shallow ridges.
+	if (math::abs(det) <= 1e-6 * scale || math::abs(det) <= 1e-30) return false;
 
 	double inv_det = -1.0 / det;
 	Vec3d p = {
@@ -776,12 +777,42 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 		if (q.solve_optimal(&p_opt))
 		{
 			Vec3d off = p_opt - mid;
-			if (off.dot(off) <= 2.25 * edge_len_sq + 1e-18)
+			if (off.dot(off) <= 0.5625 * edge_len_sq + 1e-18)
 			{
-				double t_opt = edge_len_sq > 1e-24
-					? math::clamp((p_opt - pu).dot(edge_vec) / edge_len_sq, 0.0, 1.0)
-					: 0.5;
-				cands[cand_count++] = { .pos = p_opt, .cost = q.eval(p_opt), .seg_t = t_opt };
+				// Keep the optimal point within the 1-ring AABB so curved surfaces never spike outward.
+				Vec3d ring_min = { math::min(pu.x, pv.x), math::min(pu.y, pv.y), math::min(pu.z, pv.z) };
+				Vec3d ring_max = { math::max(pu.x, pv.x), math::max(pu.y, pv.y), math::max(pu.z, pv.z) };
+				foreach (ti : ctx.tris_u)
+				{
+					WorkTri* tri = &ctx.tris[ti];
+					for (sz k = 0; k < 3; k++)
+					{
+						Vec3d wp = ctx.pos[tri.v[k]];
+						ring_min = { math::min(ring_min.x, wp.x), math::min(ring_min.y, wp.y), math::min(ring_min.z, wp.z) };
+						ring_max = { math::max(ring_max.x, wp.x), math::max(ring_max.y, wp.y), math::max(ring_max.z, wp.z) };
+					}
+				}
+				foreach (ti : ctx.tris_v)
+				{
+					WorkTri* tri = &ctx.tris[ti];
+					for (sz k = 0; k < 3; k++)
+					{
+						Vec3d wp = ctx.pos[tri.v[k]];
+						ring_min = { math::min(ring_min.x, wp.x), math::min(ring_min.y, wp.y), math::min(ring_min.z, wp.z) };
+						ring_max = { math::max(ring_max.x, wp.x), math::max(ring_max.y, wp.y), math::max(ring_max.z, wp.z) };
+					}
+				}
+				const double RING_EPS = 1e-9;
+				bool in_ring = p_opt.x >= ring_min.x - RING_EPS && p_opt.x <= ring_max.x + RING_EPS
+					&& p_opt.y >= ring_min.y - RING_EPS && p_opt.y <= ring_max.y + RING_EPS
+					&& p_opt.z >= ring_min.z - RING_EPS && p_opt.z <= ring_max.z + RING_EPS;
+				if (in_ring)
+				{
+					double t_opt = edge_len_sq > 1e-24
+						? math::clamp((p_opt - pu).dot(edge_vec) / edge_len_sq, 0.0, 1.0)
+						: 0.5;
+					cands[cand_count++] = { .pos = p_opt, .cost = q.eval(p_opt), .seg_t = t_opt };
+				}
 			}
 		}
 

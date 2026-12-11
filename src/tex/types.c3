@@ -26,6 +26,7 @@ struct BakedMaps
 	float[] edge_wear;      // convex edge wear + positive curvature mask in `[0, 1]`
 	float[] cavity;         // concave crease + negative curvature + tight crevice mask in `[0, 1]`
 	float[] curvature;      // signed multi-scale geometric mean curvature in `[-1, 1]` (+ convex, - concave)
+	uint[] mat_id;          // source material slot index per texel (used by single-atlas baking)
 	bool[] valid;           // true where at least one UV triangle covered the texel
 	bool has_thickness;     // true when `thickness` was raytraced during bake
 	Vec3f bbox_size;        // world AABB extent (used to calibrate fallback bump step)
@@ -153,6 +154,7 @@ struct BakedPbrTextures
 	Vec3f attenuation_color;    // display sRGB `[0, 1]`, default `{1, 1, 1}`
 	char[] transmission_volume_rgb; // optional shared linear RGB8 (`R`=transmission, `G`=normalized thickness, `B=0`)
 	float dispersion;           // `>= 0` (`> 1e-5` emits `KHR_materials_dispersion`)
+	bool double_sided;          // true if any baked source material requested double-sided rendering
 }
 
 <*
@@ -181,6 +183,7 @@ fn void BakedMaps.init(&self, uint width, uint height, Allocator allocator)
 	self.edge_wear = alloc::new_array(allocator, float, count);
 	self.cavity = alloc::new_array(allocator, float, count);
 	self.curvature = alloc::new_array(allocator, float, count);
+	self.mat_id = alloc::new_array(allocator, uint, count);
 	self.valid = alloc::new_array(allocator, bool, count);
 	for (sz i = 0; i < count; i++)
 	{
@@ -211,6 +214,7 @@ fn void BakedMaps.free(&self)
 	if (self.edge_wear.len > 0) alloc::free(self.allocator, self.edge_wear);
 	if (self.cavity.len > 0) alloc::free(self.allocator, self.cavity);
 	if (self.curvature.len > 0) alloc::free(self.allocator, self.curvature);
+	if (self.mat_id.len > 0) alloc::free(self.allocator, self.mat_id);
 	if (self.valid.len > 0) alloc::free(self.allocator, self.valid);
 	*self = {};
 }

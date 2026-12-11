@@ -1024,3 +1024,45 @@ fn void test_triplanar_image_stage_sandbox_and_leaks()
 		test::eq(tracker.allocated(), (sz)0);
 	}
 }
+
+fn void test_rnm_steep_normals_stay_outward() @test
+{
+	// Steep macro step + steep aligned detail slope must stay in the outward +Z hemisphere.
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	String src =
+		"material steep = pbr(\n"
+		"  color=\"#406050\",\n"
+		"  rough=0.3,\n"
+		"  metal=0.0,\n"
+		"  height=smoothstep(-0.02, 0.02, x) * 1.5,\n"
+		"  detail=smoothstep(-0.02, 0.02, x) * 1.5,\n"
+		"  normal_strength=4.0\n"
+		")\n";
+	lang::Program ast = lang::parse_program(src, mem, &err)!!;
+	defer ast.free();
+
+	TexProgram prog = tex::compile_tex_program(
+		&ast, kiln_tex_synth_test_helpers::parse_single_material_expr(&ast), {}, mem, &err)!!;
+	defer prog.free();
+
+	BakedMaps maps = kiln_tex_synth_test_helpers::make_synthetic_maps(32, 32, mem);
+	defer maps.free();
+	BakedPbrTextures out = tex::synthesize_pbr(&maps, &prog, { .threads = 2 }, mem);
+	defer out.free();
+
+	bool saw_steep_tilt = false;
+	for (sz i = 0; i < 32 * 32; i++)
+	{
+		if (!maps.valid[i]) continue;
+		uint nr = (uint)out.normal_rgb[i * 3 + 0];
+		uint ng = (uint)out.normal_rgb[i * 3 + 1];
+		uint nb = (uint)out.normal_rgb[i * 3 + 2];
+		// Outward tangent hemisphere requires nz > 0 (encoded > 128).
+		test::gt(nb, 128u);
+		if (nr < 40u || nr > 215u || ng < 40u || ng > 215u) saw_steep_tilt = true;
+	}
+	assert(saw_steep_tilt, "Expected steep macro + detail normal slope near step edge");
+}
