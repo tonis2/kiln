@@ -11,7 +11,9 @@
  shared ORM, OpenGL tangent-space normal, and optional emissive, sheen, clearcoat,
  clearcoat-normal, anisotropy, specular, and shared transmission/thickness maps) plus
  `TEXCOORD_0` and MikkTSpace `TANGENT` attributes are embedded as core glTF PNG or
- `KHR_texture_basisu` KTX2 textures.
+ `KHR_texture_basisu` KTX2 textures. When `opts.quantize` is enabled, visual vertex attributes
+ are encoded using `KHR_mesh_quantization` (`SHORT` positions with node TRS dequantization,
+ `BYTE` normals/tangents, and `USHORT` `[0,1]` UVs).
 *>
 module kiln::glb;
 
@@ -30,7 +32,7 @@ import kiln::mesh;
 import kiln::tex;
 
 <* Export failure excuses. *>
-excuse EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_WRITE_FAILED;
+excuse EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_WRITE_FAILED, EXPORT_INVALID_ARGS;
 
 <* Returned by `parse_texture_format` for an unrecognized format name. *>
 excuse INVALID_TEXTURE_FORMAT;
@@ -102,7 +104,10 @@ fn String TextureFormat.label(self)
 	}
 }
 
-<* Options controlling which parts are exported, whether they are merged, optional baked PBR maps, texture encoding, and colliders. *>
+<* glTF 2.0 vertex quantization extension name. *>
+const String MESH_QUANTIZATION_EXTENSION @private = "KHR_mesh_quantization";
+
+<* Options controlling which parts are exported, whether they are merged, optional baked PBR maps, texture encoding, quantization, and colliders. *>
 struct GlbExportOptions
 {
 	String part_name;             // empty = export all visible parts; non-empty = export that part only
@@ -112,6 +117,9 @@ struct GlbExportOptions
 	TextureFormat texture_format; // embedded glTF texture format (PNG default, or KTX2 / KTX2_UASTC / KTX2_ETC1S)
 	int ktx_quality;              // KTX2 encoding quality (0 = default 90; clamped 1..100 when > 0)
 	bool cull_hidden;             // when true, cull 100%-covered contact faces while keeping watertight colliders
+	bool quantize;                // when true, quantize vertex attributes with KHR_mesh_quantization
+	uint lods;                    // 0 or 1 = LOD0 only; 2..8 = emit `<name>_LOD0.._LOD{N-1}`
+	double lod_ratio;             // per-step triangle retention ratio in `[0.05, 0.95]` (`<= 0` -> `0.5`)
 }
 
 <* Summary counts of geometry, colliders, and bytes written to a `.glb` file. *>
@@ -911,6 +919,206 @@ fn uint? emit_baked_material(
 	return gltf_mat;
 }
 
+// Per-mesh dequantization box mapping signed normalized int16 positions back to local meters.
+struct QuantizeTransform @private
+{
+	bool enabled;
+	Vec3 center;
+	Vec3 scale;
+	bool[3] flat; // true on degenerate axes (half-extent < 1e-7) so node scale stays strictly positive
+}
+
+fn short quantize_snorm16(float x) @private @inline
+{
+	if (!math::is_finite(x)) return 0;
+	int q = (int)math::round(math::clamp(x, -1.0f, 1.0f) * 32767.0f);
+	return (short)math::clamp(q, -32767, 32767);
+}
+
+fn ichar quantize_snorm8(float x) @private @inline
+{
+	if (!math::is_finite(x)) return 0;
+	int q = (int)math::round(math::clamp(x, -1.0f, 1.0f) * 127.0f);
+	return (ichar)math::clamp(q, -127, 127);
+}
+
+fn ushort quantize_unorm16(float x) @private @inline
+{
+	if (!math::is_finite(x)) return 0;
+	int q = (int)math::round(math::clamp(x, 0.0f, 1.0f) * 65535.0f);
+	return (ushort)math::clamp(q, 0, 65535);
+}
+
+fn QuantizeTransform quantize_transform_from_bounds(Vec3 pmin, Vec3 pmax) @private
+{
+	Vec3 center = (pmin + pmax) * 0.5f;
+	Vec3 half_ext = (pmax - pmin) * 0.5f;
+	QuantizeTransform qt = {
+		.enabled = true,
+		.center = center,
+		.scale = { 1.0f, 1.0f, 1.0f },
+	};
+	for (sz k = 0; k < 3; k++)
+	{
+		if (!math::is_finite(qt.center[k])) qt.center[k] = 0.0f;
+		if (!math::is_finite(half_ext[k]) || half_ext[k] < 1e-7f)
+		{
+			qt.scale[k] = 1.0f;
+			qt.flat[k] = true;
+		}
+		else
+		{
+			qt.scale[k] = half_ext[k];
+			qt.flat[k] = false;
+		}
+	}
+	return qt;
+}
+
+fn void extend_tri_bounds(
+	TriMesh* tri,
+	Vec3 pos_offset,
+	bool* has_bounds,
+	Vec3* pmin,
+	Vec3* pmax
+) @private
+{
+	sz vert_count = tri.positions.len();
+	sz tri_count = math::min(tri.tri_materials.len(), tri.indices.len() / 3);
+	if (vert_count == 0 || tri_count == 0) return;
+	for (sz i = 0; i < tri_count * 3; i++)
+	{
+		Vec3 p = tri.positions[tri.indices[i]] + pos_offset;
+		if (!*has_bounds)
+		{
+			*pmin = p;
+			*pmax = p;
+			*has_bounds = true;
+		}
+		else
+		{
+			*pmin = math::min(*pmin, p);
+			*pmax = math::max(*pmax, p);
+		}
+	}
+}
+
+fn QuantizeTransform compute_tri_quantize_transform(TriMesh* tri, Vec3 pos_offset) @private
+{
+	bool has_bounds = false;
+	Vec3 pmin = { 0.0f, 0.0f, 0.0f };
+	Vec3 pmax = { 0.0f, 0.0f, 0.0f };
+	extend_tri_bounds(tri, pos_offset, &has_bounds, &pmin, &pmax);
+	return quantize_transform_from_bounds(pmin, pmax);
+}
+
+fn bool uvs_fit_unorm16(Vec2[] data) @private
+{
+	const float EPS = 1e-5f;
+	foreach (uv : data)
+	{
+		if (!math::is_finite(uv.x) || !math::is_finite(uv.y)) return false;
+		if (uv.x < -EPS || uv.x > 1.0f + EPS || uv.y < -EPS || uv.y > 1.0f + EPS) return false;
+	}
+	return true;
+}
+
+fn uint add_quantized_positions(GltfBuilder* builder, Vec3[] data, QuantizeTransform qt) @private
+{
+	sz offset = builder.begin_view();
+	short[3] qmin = { 32767, 32767, 32767 };
+	short[3] qmax = { -32767, -32767, -32767 };
+	foreach (p : data)
+	{
+		short qx = qt.flat[0] ? 0 : quantize_snorm16((p.x - qt.center.x) / qt.scale.x);
+		short qy = qt.flat[1] ? 0 : quantize_snorm16((p.y - qt.center.y) / qt.scale.y);
+		short qz = qt.flat[2] ? 0 : quantize_snorm16((p.z - qt.center.z) / qt.scale.z);
+		if (qx < qmin[0]) qmin[0] = qx;
+		if (qy < qmin[1]) qmin[1] = qy;
+		if (qz < qmin[2]) qmin[2] = qz;
+		if (qx > qmax[0]) qmax[0] = qx;
+		if (qy > qmax[1]) qmax[1] = qy;
+		if (qz > qmax[2]) qmax[2] = qz;
+		builder.append_u16((ushort)qx);
+		builder.append_u16((ushort)qy);
+		builder.append_u16((ushort)qz);
+		// 2-byte pad keeps every VEC3 SHORT element 4-byte aligned (byteStride = 8).
+		builder.append_u16(0);
+	}
+	uint view = builder.end_view(offset, gltf::ARRAY_BUFFER_TARGET, stride: 8);
+	uint acc_idx = builder.add_accessor(view, DataType.SHORT, AccessorType.VEC3, (uint)data.len, normalized: true);
+	WriteAccessor* acc = builder.accessors.get_ref(acc_idx);
+	acc.has_bounds = true;
+	if (data.len > 0)
+	{
+		// Per KHR_mesh_quantization, accessor min/max store the raw encoded integer bounds.
+		acc.min[0] = (float)qmin[0];
+		acc.min[1] = (float)qmin[1];
+		acc.min[2] = (float)qmin[2];
+		acc.max[0] = (float)qmax[0];
+		acc.max[1] = (float)qmax[1];
+		acc.max[2] = (float)qmax[2];
+	}
+	return acc_idx;
+}
+
+fn uint add_quantized_normals(GltfBuilder* builder, Vec3[] data) @private
+{
+	sz offset = builder.begin_view();
+	foreach (n : data)
+	{
+		Vec3 u = kmath::vec3f_safe_norm(n);
+		if (u.dot(u) < 0.5f) u = { 0.0f, 1.0f, 0.0f };
+		// 1-byte pad keeps every VEC3 BYTE element 4-byte aligned (byteStride = 4).
+		char[4] bytes = {
+			(char)quantize_snorm8(u.x),
+			(char)quantize_snorm8(u.y),
+			(char)quantize_snorm8(u.z),
+			0,
+		};
+		builder.bin.append_bytes(bytes[..]);
+	}
+	uint view = builder.end_view(offset, gltf::ARRAY_BUFFER_TARGET, stride: 4);
+	return builder.add_accessor(view, DataType.ICHAR, AccessorType.VEC3, (uint)data.len, normalized: true);
+}
+
+fn uint add_quantized_tangents(GltfBuilder* builder, Vec4[] data) @private
+{
+	sz offset = builder.begin_view();
+	foreach (t : data)
+	{
+		Vec3 u = kmath::vec3f_safe_norm({ t.x, t.y, t.z });
+		if (u.dot(u) < 0.5f) u = { 1.0f, 0.0f, 0.0f };
+		ichar w = t.w < 0.0f ? (ichar)-127 : (ichar)127;
+		char[4] bytes = {
+			(char)quantize_snorm8(u.x),
+			(char)quantize_snorm8(u.y),
+			(char)quantize_snorm8(u.z),
+			(char)w,
+		};
+		builder.bin.append_bytes(bytes[..]);
+	}
+	uint view = builder.end_view(offset, gltf::ARRAY_BUFFER_TARGET);
+	return builder.add_accessor(view, DataType.ICHAR, AccessorType.VEC4, (uint)data.len, normalized: true);
+}
+
+fn uint add_quantized_uvs(GltfBuilder* builder, Vec2[] data) @private
+{
+	if (!uvs_fit_unorm16(data))
+	{
+		// Preserve tiled or negative UVs outside [0, 1] without clamping.
+		return builder.add_vec2(data);
+	}
+	sz offset = builder.begin_view();
+	foreach (uv : data)
+	{
+		builder.append_u16(quantize_unorm16(uv.x));
+		builder.append_u16(quantize_unorm16(uv.y));
+	}
+	uint view = builder.end_view(offset, gltf::ARRAY_BUFFER_TARGET);
+	return builder.add_accessor(view, DataType.USHORT, AccessorType.VEC2, (uint)data.len, normalized: true);
+}
+
 fn void emit_primitive_bucket(
 	GltfBuilder* builder,
 	uint gltf_mesh,
@@ -923,6 +1131,7 @@ fn void emit_primitive_bucket(
 	uint[] remap,
 	uint[] seen,
 	uint tag,
+	QuantizeTransform qt,
 	GlbExportStats* stats
 ) @private => @pool()
 {
@@ -966,15 +1175,32 @@ fn void emit_primitive_bucket(
 
 	WriteAttribute[4] attrs;
 	sz attr_count = 0;
-	attrs[attr_count++] = { .name = "POSITION", .accessor = builder.add_positions(prim_pos.array_view()) };
-	attrs[attr_count++] = { .name = "NORMAL", .accessor = builder.add_vec3(prim_norm.array_view()) };
-	if (has_uvs)
+	if (qt.enabled)
 	{
-		attrs[attr_count++] = { .name = "TEXCOORD_0", .accessor = builder.add_vec2(prim_uv.array_view()) };
+		builder.require_extension(MESH_QUANTIZATION_EXTENSION);
+		attrs[attr_count++] = { .name = "POSITION", .accessor = add_quantized_positions(builder, prim_pos.array_view(), qt) };
+		attrs[attr_count++] = { .name = "NORMAL", .accessor = add_quantized_normals(builder, prim_norm.array_view()) };
+		if (has_uvs)
+		{
+			attrs[attr_count++] = { .name = "TEXCOORD_0", .accessor = add_quantized_uvs(builder, prim_uv.array_view()) };
+		}
+		if (has_tangents)
+		{
+			attrs[attr_count++] = { .name = "TANGENT", .accessor = add_quantized_tangents(builder, prim_tan.array_view()) };
+		}
 	}
-	if (has_tangents)
+	else
 	{
-		attrs[attr_count++] = { .name = "TANGENT", .accessor = builder.add_vec4(prim_tan.array_view()) };
+		attrs[attr_count++] = { .name = "POSITION", .accessor = builder.add_positions(prim_pos.array_view()) };
+		attrs[attr_count++] = { .name = "NORMAL", .accessor = builder.add_vec3(prim_norm.array_view()) };
+		if (has_uvs)
+		{
+			attrs[attr_count++] = { .name = "TEXCOORD_0", .accessor = builder.add_vec2(prim_uv.array_view()) };
+		}
+		if (has_tangents)
+		{
+			attrs[attr_count++] = { .name = "TANGENT", .accessor = builder.add_vec4(prim_tan.array_view()) };
+		}
 	}
 
 	uint idx_acc = builder.add_indices(prim_idx.array_view());
@@ -996,7 +1222,9 @@ fn sz? emit_tri_primitives(
 	bool multi_part,
 	int* sampler_idx,
 	TexEncodeOpts enc,
-	GlbExportStats* stats
+	QuantizeTransform qt,
+	GlbExportStats* stats,
+	int[] baked_mat_remap = {}
 ) @private => @pool()
 {
 	sz vert_count = tri.positions.len();
@@ -1058,16 +1286,28 @@ fn sz? emit_tri_primitives(
 		tex::BakedPbrTextures* btex = baked_part != null ? (baked_part.find_texture(mid) ?? null) : null;
 		if (btex != null)
 		{
-			gltf_mat = emit_baked_material(
-				builder,
-				scene,
-				baked_part.part_name,
-				multi_part,
-				mid,
-				btex,
-				sampler_idx,
-				enc,
-				stats)!;
+			sz mkey = (sz)mid;
+			if (mkey < baked_mat_remap.len && baked_mat_remap[mkey] >= 0)
+			{
+				gltf_mat = (uint)baked_mat_remap[mkey];
+			}
+			else
+			{
+				gltf_mat = emit_baked_material(
+					builder,
+					scene,
+					baked_part.part_name,
+					multi_part,
+					mid,
+					btex,
+					sampler_idx,
+					enc,
+					stats)!;
+				if (mkey < baked_mat_remap.len)
+				{
+					baked_mat_remap[mkey] = (int)gltf_mat;
+				}
+			}
 		}
 		else
 		{
@@ -1087,6 +1327,7 @@ fn sz? emit_tri_primitives(
 			remap,
 			seen,
 			(uint)(b + 1),
+			qt,
 			stats
 		);
 	}
@@ -1102,21 +1343,48 @@ fn void emit_watertight_node_collider(
 	TriMesh* visual_tri,
 	TriMesh* collider_tri,
 	ColliderMode mode,
+	bool quantized,
 	GlbExportStats* stats
 ) @private => @pool()
 {
 	if (mode == NONE) return;
 	TriMesh* src = collider_tri != null ? collider_tri : visual_tri;
 	if (src == null || src.positions.len() == 0) return;
-	// If visual triangles were culled, emit a collision-only watertight trimesh instead of reusing the open visual mesh.
-	if (mode == MESH && collider_tri != null && collider_tri != visual_tri
-		&& (visual_tri == null || collider_tri.indices.len() != visual_tri.indices.len()))
+	// Emit a collision-only watertight unquantized trimesh when visual triangles were culled
+	// or live in quantized [-1, 1] space instead of local meters.
+	bool culled_visual = collider_tri != null && collider_tri != visual_tri
+		&& (visual_tri == null || collider_tri.indices.len() != visual_tri.indices.len());
+	if (mode == MESH && (quantized || culled_visual))
 	{
-		int col_mesh = emit_collision_trimesh(builder, string::tformat("%s.collider", name), collider_tri, stats);
+		int col_mesh = emit_collision_trimesh(builder, string::tformat("%s.collider", name), src, stats);
 		attach_mesh_collider(builder, node_idx, name, col_mesh, false, DIRECT, stats);
 		return;
 	}
-	emit_node_collider(builder, node_idx, visual_mesh_idx, name, src, mode, stats);
+	emit_node_collider(builder, node_idx, quantized ? -1 : visual_mesh_idx, name, src, mode, stats);
+}
+
+fn bool scene_has_authored_colliders(mesh::Scene* scene) @private
+{
+	foreach (&part : scene.parts)
+	{
+		if (!part.hidden && part.mesh.collider != NONE && part.mesh.verts.len() > 0 && part.mesh.faces.len() > 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+fn bool baked_has_authored_colliders(tex::BakedScene* baked) @private
+{
+	foreach (&part : baked.parts)
+	{
+		if (part.collider != NONE && part.tri.positions.len() > 0 && part.tri.indices.len() >= 3)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 fn TriMesh build_scene_combined_tri(mesh::Scene* scene, Allocator allocator) @private => @pool()
@@ -1154,12 +1422,17 @@ fn bool? emit_tri_mesh(
 	GlbExportStats* stats,
 	uint* out_node = null,
 	TexEncodeOpts enc = {},
-	TriMesh* collider_tri = null
+	TriMesh* collider_tri = null,
+	bool quantize = false,
+	bool has_external_colliders = false,
+	int[] baked_mat_remap = {}
 ) @private
 {
 	sz vert_count = tri.positions.len();
 	sz tri_count = math::min(tri.tri_materials.len(), tri.indices.len() / 3);
 	if (vert_count == 0 || tri_count == 0) return false;
+
+	QuantizeTransform qt = quantize ? compute_tri_quantize_transform(tri, { 0, 0, 0 }) : (QuantizeTransform){};
 
 	uint gltf_mesh = builder.add_mesh(name);
 	sz emitted = emit_tri_primitives(
@@ -1173,17 +1446,49 @@ fn bool? emit_tri_mesh(
 		multi_part,
 		sampler_idx,
 		enc,
-		stats)!;
+		qt,
+		stats,
+		baked_mat_remap: baked_mat_remap)!;
 	if (emitted == 0) return false;
 
-	uint node = builder.add_node(name, mesh: (int)gltf_mesh, translation: translation);
+	uint node;
+	if (qt.enabled && (collider_mode != NONE || has_external_colliders))
+	{
+		// Keep the root node unscaled/unshifted so attached and child colliders stay in meters.
+		node = builder.add_node(name, mesh: -1, translation: translation);
+		uint mesh_node;
+		@pool()
+		{
+			mesh_node = builder.add_node(
+				string::tformat("%s.mesh", name),
+				mesh: (int)gltf_mesh,
+				translation: qt.center,
+				scale: qt.scale
+			);
+		};
+		builder.add_child(node, mesh_node);
+	}
+	else if (qt.enabled)
+	{
+		node = builder.add_node(
+			name,
+			mesh: (int)gltf_mesh,
+			translation: translation + qt.center,
+			scale: qt.scale
+		);
+	}
+	else
+	{
+		node = builder.add_node(name, mesh: (int)gltf_mesh, translation: translation);
+	}
+
 	builder.add_root(node);
 	if (out_node != null) *out_node = node;
 	stats.meshes++;
 	stats.nodes++;
 	if (collider_mode != NONE)
 	{
-		emit_watertight_node_collider(builder, node, (int)gltf_mesh, name, tri, collider_tri, collider_mode, stats);
+		emit_watertight_node_collider(builder, node, (int)gltf_mesh, name, tri, collider_tri, collider_mode, qt.enabled, stats);
 	}
 	return true;
 }
@@ -1228,6 +1533,160 @@ fn void emit_baked_part_world_collider(
 	emit_child_collider(builder, parent_node, part.part_name, &world_tri, part.collider, stats);
 }
 
+fn sz resolve_baked_extra_lods(tex::BakedPart* part, uint requested_lods) @private @inline
+{
+	if (part.lods.len() == 0 || requested_lods == 1) return 0;
+	if (requested_lods > 1) return math::min(part.lods.len(), (sz)(requested_lods - 1));
+	return part.lods.len();
+}
+
+fn TriMesh* baked_part_lod_tri(tex::BakedPart* part, sz level) @private @inline
+{
+	if (level == 0 || part.lods.len() == 0) return &part.tri;
+	sz idx = level - 1 < part.lods.len() ? level - 1 : part.lods.len() - 1;
+	return part.lods.get_ref(idx);
+}
+
+fn void emit_unbaked_lods(
+	GltfBuilder* builder,
+	mesh::Scene* scene,
+	int[] mat_remap,
+	String base_name,
+	PolyMesh* work_mesh,
+	Vec3 translation,
+	uint lods,
+	double lod_ratio,
+	bool quantize,
+	GlbExportStats* stats
+) @private
+{
+	if (lods <= 1) return;
+
+	PolyMesh cur_poly = work_mesh.clone(mem);
+	defer cur_poly.free();
+
+	double step_ratio = lod_ratio > 0.0 ? lod_ratio : tex::DEFAULT_LOD_RATIO;
+	mesh::DecimateOptions dec_opts = {
+		.ratio = step_ratio,
+		.preserve_boundary = true,
+		.preserve_uv = true,
+		.preserve_materials = true,
+		.sharp_angle_deg = 35.0,
+	};
+
+	int unused_sampler = -1;
+	for (uint level = 1; level < lods; level++)
+	{
+		if (try dec = mesh::op_decimate(&cur_poly, dec_opts, mem))
+		{
+			if (dec.faces.len() > 0 && dec.verts.len() > 0)
+			{
+				cur_poly.free();
+				cur_poly = dec;
+			}
+			else
+			{
+				dec.free();
+			}
+		}
+
+		@pool()
+		{
+			TriMesh lod_tri = cur_poly.triangulate(tmem);
+			if (lod_tri.tri_materials.len() > 0)
+			{
+				String lod_name = string::tformat("%s_LOD%d", base_name, level);
+				(void)emit_tri_mesh(
+					builder,
+					scene,
+					mat_remap,
+					lod_name,
+					&lod_tri,
+					translation,
+					null,
+					false,
+					&unused_sampler,
+					NONE,
+					stats,
+					quantize: quantize
+				);
+			}
+		};
+	}
+}
+
+fn bool? emit_baked_part_lods(
+	GltfBuilder* builder,
+	mesh::Scene* scene,
+	int[] mat_remap,
+	tex::BakedPart* part,
+	bool multi_part,
+	int* sampler_idx,
+	ColliderMode collider_mode,
+	TexEncodeOpts enc,
+	TriMesh* collider_tri,
+	bool quantize,
+	bool has_external_colliders,
+	uint requested_lods,
+	GlbExportStats* stats,
+	uint* out_lod0_node = null
+) @private => @pool()
+{
+	Vec3 pivot = kmath::vec3d_to_f(part.pivot);
+	sz extra_lods = resolve_baked_extra_lods(part, requested_lods);
+
+	// Cache baked material indices per BakedPart so LOD1..LOD{N-1} share LOD0's textures.
+	int[] baked_mat_remap = alloc::new_array(tmem, int, scene.materials.len());
+	foreach (&slot : baked_mat_remap) *slot = -1;
+
+	String lod0_name = extra_lods > 0
+		? string::tformat("%s_LOD0", part.part_name)
+		: part.part_name;
+
+	bool ok = emit_tri_mesh(
+		builder,
+		scene,
+		mat_remap,
+		lod0_name,
+		&part.tri,
+		pivot,
+		part,
+		multi_part,
+		sampler_idx,
+		collider_mode,
+		stats,
+		out_lod0_node,
+		enc: enc,
+		collider_tri: collider_tri,
+		quantize: quantize,
+		has_external_colliders: has_external_colliders,
+		baked_mat_remap: baked_mat_remap
+	)!;
+	if (!ok) return false;
+
+	for (sz li = 0; li < extra_lods; li++)
+	{
+		String lod_name = string::tformat("%s_LOD%d", part.part_name, li + 1);
+		(void)emit_tri_mesh(
+			builder,
+			scene,
+			mat_remap,
+			lod_name,
+			part.lods.get_ref(li),
+			pivot,
+			part,
+			multi_part,
+			sampler_idx,
+			NONE,
+			stats,
+			enc: enc,
+			quantize: quantize,
+			baked_mat_remap: baked_mat_remap
+		)!;
+	}
+	return true;
+}
+
 fn bool emit_scene_part(
 	GltfBuilder* builder,
 	mesh::Scene* scene,
@@ -1236,40 +1695,65 @@ fn bool emit_scene_part(
 	ScenePart* part,
 	ColliderMode override_mode,
 	bool cull_hidden,
+	bool quantize,
+	uint lods,
+	double lod_ratio,
 	GlbExportStats* stats
 ) @private => @pool()
 {
 	ColliderMode eff = resolve_collider_mode(override_mode, part.mesh.collider);
 	Vec3 pivot = kmath::vec3d_to_f(part.mesh.pivot);
 	int unused_sampler = -1;
+	String lod0_name = lods > 1 ? string::tformat("%s_LOD0", part.name) : part.name;
+
+	PolyMesh work_copy;
+	bool cloned = false;
+	defer if (cloned) work_copy.free();
+	PolyMesh* work_ptr = &part.mesh;
+
+	TriMesh orig_tri;
+	TriMesh* collider_tri = null;
 
 	if (cull_hidden)
 	{
-		PolyMesh work = part.mesh.clone(mem);
-		defer work.free();
-		(void)mesh::cull_scene_part_contacts(scene, part_idx, &work);
-		if (work.faces.len() == 0) return false;
+		work_copy = part.mesh.clone(mem);
+		cloned = true;
+		(void)mesh::cull_scene_part_contacts(scene, part_idx, &work_copy);
+		if (work_copy.faces.len() == 0) return false;
+		work_ptr = &work_copy;
 
-		TriMesh tri = work.triangulate(tmem);
-		if (tri.tri_materials.len() == 0) return false;
-
-		TriMesh orig_tri;
-		TriMesh* collider_tri = null;
 		if (eff != NONE)
 		{
 			orig_tri = part.mesh.triangulate(tmem);
 			collider_tri = &orig_tri;
 		}
-		return emit_tri_mesh(
-			builder, scene, mat_remap, part.name, &tri, pivot, null, false, &unused_sampler, eff, stats, collider_tri: collider_tri
-		) ?? false;
 	}
 
-	TriMesh tri = part.mesh.triangulate(tmem);
+	TriMesh tri = work_ptr.triangulate(tmem);
 	if (tri.tri_materials.len() == 0) return false;
-	return emit_tri_mesh(
-		builder, scene, mat_remap, part.name, &tri, pivot, null, false, &unused_sampler, eff, stats
+
+	bool ok = emit_tri_mesh(
+		builder,
+		scene,
+		mat_remap,
+		lod0_name,
+		&tri,
+		pivot,
+		null,
+		false,
+		&unused_sampler,
+		eff,
+		stats,
+		collider_tri: collider_tri,
+		quantize: quantize
 	) ?? false;
+	if (!ok) return false;
+
+	if (lods > 1)
+	{
+		emit_unbaked_lods(builder, scene, mat_remap, part.name, work_ptr, pivot, lods, lod_ratio, quantize, stats);
+	}
+	return true;
 }
 
 fn void append_mesh_to_merged(
@@ -1322,9 +1806,88 @@ fn bool emit_merged_scene(
 	int[] mat_remap,
 	ColliderMode collider_mode,
 	bool cull_hidden,
+	bool quantize,
+	uint lods,
+	double lod_ratio,
 	GlbExportStats* stats
 ) @private
 {
+	if (lods > 1)
+	{
+		PolyMesh merged_poly;
+		merged_poly.init(mem);
+		defer merged_poly.free();
+		merged_poly.smooth_shading = scene.default_smooth;
+		merged_poly.smooth_angle_deg = scene.default_smooth_angle;
+		merged_poly.pivot = { 0, 0, 0 };
+
+		foreach (part_idx, &part : scene.parts)
+		{
+			if (part.hidden || part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
+			if (cull_hidden)
+			{
+				PolyMesh work = part.mesh.clone(mem);
+				defer work.free();
+				(void)mesh::cull_scene_part_contacts(scene, part_idx, &work);
+				if (work.faces.len() == 0) continue;
+				merged_poly.append(&work);
+			}
+			else
+			{
+				merged_poly.append(&part.mesh);
+			}
+		}
+		if (merged_poly.faces.len() == 0) return false;
+
+		TriMesh lod0_tri = merged_poly.triangulate(mem);
+		defer lod0_tri.free();
+		if (lod0_tri.tri_materials.len() == 0) return false;
+
+		TriMesh orig_combined;
+		bool has_orig_combined = false;
+		defer if (has_orig_combined) orig_combined.free();
+		if (cull_hidden && collider_mode != NONE)
+		{
+			orig_combined = build_scene_combined_tri(scene, mem);
+			has_orig_combined = true;
+		}
+
+		bool has_authored_colliders = (collider_mode == NONE) && scene_has_authored_colliders(scene);
+
+		int unused_sampler = -1;
+		uint merged_node = 0;
+		bool ok = emit_tri_mesh(
+			builder,
+			scene,
+			mat_remap,
+			"scene_LOD0",
+			&lod0_tri,
+			{ 0, 0, 0 },
+			null,
+			false,
+			&unused_sampler,
+			collider_mode,
+			stats,
+			&merged_node,
+			collider_tri: has_orig_combined ? &orig_combined : null,
+			quantize: quantize,
+			has_external_colliders: has_authored_colliders
+		) ?? false;
+		if (!ok) return false;
+
+		if (collider_mode == NONE)
+		{
+			foreach (&part : scene.parts)
+			{
+				if (part.hidden) continue;
+				emit_scene_part_world_collider(builder, merged_node, part, stats);
+			}
+		}
+
+		emit_unbaked_lods(builder, scene, mat_remap, "scene", &merged_poly, { 0, 0, 0 }, lods, lod_ratio, quantize, stats);
+		return true;
+	}
+
 	TriMesh merged;
 	merged.init(mem);
 	defer merged.free();
@@ -1360,6 +1923,8 @@ fn bool emit_merged_scene(
 		has_orig_combined = true;
 	}
 
+	bool has_authored_colliders = (collider_mode == NONE) && scene_has_authored_colliders(scene);
+
 	int unused_sampler = -1;
 	uint merged_node = 0;
 	bool ok = emit_tri_mesh(
@@ -1375,7 +1940,9 @@ fn bool emit_merged_scene(
 		collider_mode,
 		stats,
 		&merged_node,
-		collider_tri: has_orig_combined ? &orig_combined : null
+		collider_tri: has_orig_combined ? &orig_combined : null,
+		quantize: quantize,
+		has_external_colliders: has_authored_colliders
 	) ?? false;
 	if (!ok) return false;
 
@@ -1385,6 +1952,136 @@ fn bool emit_merged_scene(
 		{
 			if (part.hidden) continue;
 			emit_scene_part_world_collider(builder, merged_node, part, stats);
+		}
+	}
+	return true;
+}
+
+fn bool? emit_baked_merged_level(
+	GltfBuilder* builder,
+	mesh::Scene* scene,
+	tex::BakedScene* baked,
+	GlbExportOptions opts,
+	int[] mat_remap,
+	int[] all_baked_remaps,
+	sz mat_count,
+	bool multi_part,
+	bool use_scene_colliders,
+	int* sampler_idx,
+	TexEncodeOpts enc,
+	sz level,
+	bool has_lods,
+	GlbExportStats* stats
+) @private => @pool()
+{
+	String level_name = has_lods ? string::tformat("merged_LOD%d", level) : "merged";
+	bool has_bounds = false;
+	Vec3 pmin = { 0.0f, 0.0f, 0.0f };
+	Vec3 pmax = { 0.0f, 0.0f, 0.0f };
+	foreach (&part : baked.parts)
+	{
+		Vec3 offset = kmath::vec3d_to_f(part.pivot);
+		extend_tri_bounds(baked_part_lod_tri(part, level), offset, &has_bounds, &pmin, &pmax);
+	}
+	if (!has_bounds) return false;
+
+	QuantizeTransform qt = opts.quantize
+		? quantize_transform_from_bounds(pmin, pmax)
+		: (QuantizeTransform){};
+
+	uint gltf_mesh = builder.add_mesh(level_name);
+	sz prims_before = stats.primitives;
+	foreach (pi, &part : baked.parts)
+	{
+		Vec3 offset = kmath::vec3d_to_f(part.pivot);
+		int[] part_remap = all_baked_remaps[pi * mat_count : mat_count];
+		(void)emit_tri_primitives(
+			builder,
+			scene,
+			mat_remap,
+			gltf_mesh,
+			baked_part_lod_tri(part, level),
+			offset,
+			part,
+			multi_part,
+			sampler_idx,
+			enc,
+			qt,
+			stats,
+			baked_mat_remap: part_remap)!;
+	}
+	if (stats.primitives == prims_before) return false;
+
+	bool has_ext_colliders = (level == 0) && (opts.collider_mode == NONE)
+		&& (use_scene_colliders ? scene_has_authored_colliders(scene) : baked_has_authored_colliders(baked));
+
+	uint node;
+	if (level == 0 && qt.enabled && (opts.collider_mode != NONE || has_ext_colliders))
+	{
+		node = builder.add_node(level_name, mesh: -1, translation: { 0, 0, 0 });
+		uint mesh_node = builder.add_node(
+			string::tformat("%s.mesh", level_name),
+			mesh: (int)gltf_mesh,
+			translation: qt.center,
+			scale: qt.scale
+		);
+		builder.add_child(node, mesh_node);
+	}
+	else if (qt.enabled)
+	{
+		node = builder.add_node(level_name, mesh: (int)gltf_mesh, translation: qt.center, scale: qt.scale);
+	}
+	else
+	{
+		node = builder.add_node(level_name, mesh: (int)gltf_mesh, translation: { 0, 0, 0 });
+	}
+	builder.add_root(node);
+	stats.meshes++;
+	stats.nodes++;
+
+	if (level != 0) return true;
+
+	if (opts.collider_mode != NONE)
+	{
+		if (use_scene_colliders)
+		{
+			TriMesh combined = build_scene_combined_tri(scene, mem);
+			defer combined.free();
+			emit_watertight_node_collider(
+				builder, node, (int)gltf_mesh, level_name, null, &combined, opts.collider_mode, qt.enabled, stats
+			);
+		}
+		else
+		{
+			TriMesh combined;
+			combined.init(mem);
+			defer combined.free();
+			foreach (&part : baked.parts)
+			{
+				if (part.tri.positions.len() == 0 || part.tri.indices.len() < 3) continue;
+				uint base_vert = (uint)combined.positions.len();
+				Vec3 offset = kmath::vec3d_to_f(part.pivot);
+				foreach (pos : part.tri.positions) combined.positions.push(pos + offset);
+				foreach (idx : part.tri.indices) combined.indices.push(idx + base_vert);
+			}
+			emit_watertight_node_collider(
+				builder, node, (int)gltf_mesh, level_name, &combined, null, opts.collider_mode, qt.enabled, stats
+			);
+		}
+	}
+	else if (use_scene_colliders)
+	{
+		foreach (&sp : scene.parts)
+		{
+			if (sp.hidden) continue;
+			emit_scene_part_world_collider(builder, node, sp, stats);
+		}
+	}
+	else
+	{
+		foreach (&part : baked.parts)
+		{
+			emit_baked_part_world_collider(builder, node, part, stats);
 		}
 	}
 	return true;
@@ -1408,7 +2105,6 @@ fn void? emit_baked_scene(
 	{
 		sz idx = baked.part_map[opts.part_name] ?? EXPORT_PART_NOT_FOUND~!;
 		tex::BakedPart* part = baked.parts.get_ref(idx);
-		Vec3 pivot = kmath::vec3d_to_f(part.pivot);
 		ColliderMode eff = resolve_collider_mode(opts.collider_mode, part.collider);
 		TriMesh orig_tri;
 		bool has_orig = false;
@@ -1421,20 +2117,20 @@ fn void? emit_baked_scene(
 				has_orig = true;
 			}
 		}
-		if (!emit_tri_mesh(
+		if (!emit_baked_part_lods(
 			builder,
 			scene,
 			mat_remap,
-			part.part_name,
-			&part.tri,
-			pivot,
 			part,
 			false,
 			&sampler_idx,
 			eff,
-			stats,
-			enc: enc,
-			collider_tri: has_orig ? &orig_tri : null
+			enc,
+			has_orig ? &orig_tri : null,
+			opts.quantize,
+			false,
+			opts.lods,
+			stats
 		)!)
 		{
 			return EXPORT_EMPTY_SCENE~;
@@ -1444,78 +2140,37 @@ fn void? emit_baked_scene(
 
 	if (opts.merge_all && !baked.merged)
 	{
-		bool any_tris = false;
+		sz max_extra = 0;
 		foreach (&part : baked.parts)
 		{
-			if (part.tri.positions.len() > 0 && part.tri.tri_materials.len() > 0 && part.tri.indices.len() >= 3)
-			{
-				any_tris = true;
-				break;
-			}
+			sz pe = resolve_baked_extra_lods(part, opts.lods);
+			if (pe > max_extra) max_extra = pe;
 		}
-		if (!any_tris) return EXPORT_EMPTY_SCENE~;
 
-		uint gltf_mesh = builder.add_mesh("merged");
-		foreach (&part : baked.parts)
+		sz mat_count = scene.materials.len();
+		int[] all_baked_remaps = alloc::new_array(mem, int, baked.parts.len() * mat_count);
+		defer alloc::free(mem, all_baked_remaps);
+		foreach (&slot : all_baked_remaps) *slot = -1;
+
+		for (sz level = 0; level <= max_extra; level++)
 		{
-			Vec3 offset = kmath::vec3d_to_f(part.pivot);
-			(void)emit_tri_primitives(
+			bool ok = emit_baked_merged_level(
 				builder,
 				scene,
+				baked,
+				opts,
 				mat_remap,
-				gltf_mesh,
-				&part.tri,
-				offset,
-				part,
+				all_baked_remaps,
+				mat_count,
 				multi_part,
+				use_scene_colliders,
 				&sampler_idx,
 				enc,
-				stats)!;
-		}
-		if (stats.primitives == 0) return EXPORT_EMPTY_SCENE~;
-
-		uint node = builder.add_node("merged", mesh: (int)gltf_mesh, translation: { 0, 0, 0 });
-		builder.add_root(node);
-		stats.meshes++;
-		stats.nodes++;
-		if (opts.collider_mode != NONE)
-		{
-			if (use_scene_colliders)
-			{
-				TriMesh combined = build_scene_combined_tri(scene, mem);
-				defer combined.free();
-				emit_watertight_node_collider(builder, node, (int)gltf_mesh, "merged", null, &combined, opts.collider_mode, stats);
-			}
-			else
-			{
-				TriMesh combined;
-				combined.init(mem);
-				defer combined.free();
-				foreach (&part : baked.parts)
-				{
-					if (part.tri.positions.len() == 0 || part.tri.indices.len() < 3) continue;
-					uint base_vert = (uint)combined.positions.len();
-					Vec3 offset = kmath::vec3d_to_f(part.pivot);
-					foreach (pos : part.tri.positions) combined.positions.push(pos + offset);
-					foreach (idx : part.tri.indices) combined.indices.push(idx + base_vert);
-				}
-				emit_node_collider(builder, node, (int)gltf_mesh, "merged", &combined, opts.collider_mode, stats);
-			}
-		}
-		else if (use_scene_colliders)
-		{
-			foreach (&sp : scene.parts)
-			{
-				if (sp.hidden) continue;
-				emit_scene_part_world_collider(builder, node, sp, stats);
-			}
-		}
-		else
-		{
-			foreach (&part : baked.parts)
-			{
-				emit_baked_part_world_collider(builder, node, part, stats);
-			}
+				level,
+				max_extra > 0,
+				stats
+			)!;
+			if (level == 0 && !ok) return EXPORT_EMPTY_SCENE~;
 		}
 		return;
 	}
@@ -1530,26 +2185,26 @@ fn void? emit_baked_scene(
 			orig_combined = build_scene_combined_tri(scene, mem);
 			has_orig_combined = true;
 		}
+		bool has_authored_colliders = (opts.collider_mode == NONE) && scene_has_authored_colliders(scene);
 
 		foreach (&part : baked.parts)
 		{
-			Vec3 pivot = kmath::vec3d_to_f(part.pivot);
 			uint merged_node = 0;
-			bool emitted = emit_tri_mesh(
+			bool emitted = emit_baked_part_lods(
 				builder,
 				scene,
 				mat_remap,
-				part.part_name,
-				&part.tri,
-				pivot,
 				part,
 				false,
 				&sampler_idx,
 				opts.collider_mode,
-				stats,
-				&merged_node,
 				enc,
-				collider_tri: has_orig_combined ? &orig_combined : null
+				has_orig_combined ? &orig_combined : null,
+				opts.quantize,
+				has_authored_colliders,
+				opts.lods,
+				stats,
+				&merged_node
 			)!;
 			if (emitted && opts.collider_mode == NONE)
 			{
@@ -1566,7 +2221,6 @@ fn void? emit_baked_scene(
 
 	foreach (&part : baked.parts)
 	{
-		Vec3 pivot = kmath::vec3d_to_f(part.pivot);
 		ColliderMode eff = resolve_collider_mode(opts.collider_mode, part.collider);
 		TriMesh orig_tri;
 		bool has_orig = false;
@@ -1579,20 +2233,20 @@ fn void? emit_baked_scene(
 				has_orig = true;
 			}
 		}
-		(void)emit_tri_mesh(
+		(void)emit_baked_part_lods(
 			builder,
 			scene,
 			mat_remap,
-			part.part_name,
-			&part.tri,
-			pivot,
 			part,
 			multi_part,
 			&sampler_idx,
 			eff,
-			stats,
-			enc: enc,
-			collider_tri: has_orig ? &orig_tri : null
+			enc,
+			has_orig ? &orig_tri : null,
+			opts.quantize,
+			false,
+			opts.lods,
+			stats
 		)!;
 	}
 	if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
@@ -1628,10 +2282,17 @@ fn void? write_glb_file(String path, char[] data) @private
  @require scene.materials.len() > 0 : "Scene must be initialized"
 
  @return "Exported node, mesh, primitive, material, vertex, triangle, collider, and byte counts"
- @return? EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_WRITE_FAILED
+ @return? EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_WRITE_FAILED, EXPORT_INVALID_ARGS
 *>
 fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions opts = {})
 {
+	if (opts.lods > tex::MAX_LOD_LEVELS) return EXPORT_INVALID_ARGS~;
+	if (!math::is_finite(opts.lod_ratio)
+		|| (opts.lod_ratio > 0.0 && (opts.lod_ratio < tex::MIN_LOD_RATIO || opts.lod_ratio > tex::MAX_LOD_RATIO)))
+	{
+		return EXPORT_INVALID_ARGS~;
+	}
+
 	GltfBuilder builder = gltf::builder(mem);
 	defer builder.free();
 	builder.generator = "kiln";
@@ -1649,14 +2310,36 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 	else if (opts.part_name.len > 0)
 	{
 		sz idx = scene.part_map[opts.part_name] ?? EXPORT_PART_NOT_FOUND~!;
-		if (!emit_scene_part(&builder, scene, mat_remap, idx, scene.parts.get_ref(idx), opts.collider_mode, opts.cull_hidden, &stats))
+		if (!emit_scene_part(
+			&builder,
+			scene,
+			mat_remap,
+			idx,
+			scene.parts.get_ref(idx),
+			opts.collider_mode,
+			opts.cull_hidden,
+			opts.quantize,
+			opts.lods,
+			opts.lod_ratio,
+			&stats
+		))
 		{
 			return EXPORT_EMPTY_SCENE~;
 		}
 	}
 	else if (opts.merge_all)
 	{
-		if (!emit_merged_scene(&builder, scene, mat_remap, opts.collider_mode, opts.cull_hidden, &stats))
+		if (!emit_merged_scene(
+			&builder,
+			scene,
+			mat_remap,
+			opts.collider_mode,
+			opts.cull_hidden,
+			opts.quantize,
+			opts.lods,
+			opts.lod_ratio,
+			&stats
+		))
 		{
 			return EXPORT_EMPTY_SCENE~;
 		}
@@ -1666,7 +2349,19 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 		foreach (part_idx, &part : scene.parts)
 		{
 			if (part.hidden) continue;
-			emit_scene_part(&builder, scene, mat_remap, part_idx, part, opts.collider_mode, opts.cull_hidden, &stats);
+			emit_scene_part(
+				&builder,
+				scene,
+				mat_remap,
+				part_idx,
+				part,
+				opts.collider_mode,
+				opts.cull_hidden,
+				opts.quantize,
+				opts.lods,
+				opts.lod_ratio,
+				&stats
+			);
 		}
 		if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
 	}

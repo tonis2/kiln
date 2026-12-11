@@ -50,16 +50,56 @@ struct PackedVec3 @local
 	float z;
 }
 
+struct PackedI8Vec3 @local
+{
+	ichar x;
+	ichar y;
+	ichar z;
+}
+
+struct PackedU8Vec3 @local
+{
+	char x;
+	char y;
+	char z;
+}
+
+struct PackedI16Vec3 @local
+{
+	short x;
+	short y;
+	short z;
+}
+
+struct PackedU16Vec3 @local
+{
+	ushort x;
+	ushort y;
+	ushort z;
+}
+
 struct PackedVec2 @local
 {
 	float u;
 	float v;
 }
 
+struct PackedI8Vec2 @local
+{
+	ichar u;
+	ichar v;
+}
+
 struct PackedU8Vec2 @local
 {
 	char u;
 	char v;
+}
+
+struct PackedI16Vec2 @local
+{
+	short u;
+	short v;
 }
 
 struct PackedU16Vec2 @local
@@ -94,10 +134,22 @@ struct PrimEntry @local
 
 fn bool is_helper_node_name(String name) @local @inline
 {
-	return name.starts_with("UCX_")
-		|| name.ends_with("_LOD1")
-		|| name.ends_with("_LOD2")
-		|| name.ends_with("_LOD3");
+	if (name.starts_with("UCX_")) return true;
+	if (name.len >= 5 && name[^5:4] == "_LOD" && name[^1] >= '1' && name[^1] <= '9') return true;
+	return false;
+}
+
+fn bool has_named_ancestor(gltf::Node* node, String target_name) @local
+{
+	gltf::Node* cur = node;
+	sz depth = 0;
+	while (cur != null && depth < IMPORT_MAX_NODES)
+	{
+		if (cur.name == target_name) return true;
+		cur = cur.parent;
+		depth++;
+	}
+	return false;
 }
 
 fn bool has_helper_or_hidden_ancestor(gltf::Node* node) @local
@@ -134,18 +186,52 @@ fn sz? index_elem_bytes(gltf::DataType dt) @local
 	}
 }
 
+fn sz? pos_elem_bytes(gltf::DataType dt) @local
+{
+	switch (dt)
+	{
+		case FLOAT:  return PackedVec3::size;
+		case ICHAR:  return PackedI8Vec3::size;
+		case CHAR:   return PackedU8Vec3::size;
+		case SHORT:  return PackedI16Vec3::size;
+		case USHORT: return PackedU16Vec3::size;
+		case UINT:
+			return IMPORT_OPEN_FAILED~;
+	}
+}
+
 fn sz? uv_elem_bytes(gltf::DataType dt) @local
 {
 	switch (dt)
 	{
 		case FLOAT:  return PackedVec2::size;
+		case ICHAR:  return PackedI8Vec2::size;
 		case CHAR:   return PackedU8Vec2::size;
+		case SHORT:  return PackedI16Vec2::size;
 		case USHORT: return PackedU16Vec2::size;
-		case ICHAR:
-		case SHORT:
 		case UINT:
 			return IMPORT_OPEN_FAILED~;
 	}
+}
+
+fn float decode_snorm8(ichar v, bool normalized) @local @inline
+{
+	return normalized ? math::max((float)v / 127.0f, -1.0f) : (float)v;
+}
+
+fn float decode_unorm8(char v, bool normalized) @local @inline
+{
+	return normalized ? (float)v / 255.0f : (float)v;
+}
+
+fn float decode_snorm16(short v, bool normalized) @local @inline
+{
+	return normalized ? math::max((float)v / 32767.0f, -1.0f) : (float)v;
+}
+
+fn float decode_unorm16(ushort v, bool normalized) @local @inline
+{
+	return normalized ? (float)v / 65535.0f : (float)v;
 }
 
 fn gltf::Accessor? validated_accessor(GltfStream* stream, sz acc_idx, sz elem_bytes) @local
@@ -191,6 +277,46 @@ fn uint? read_index(GltfStream* stream, gltf::Accessor acc, sz i) @local
 	}
 }
 
+fn Vec3d? read_position(GltfStream* stream, gltf::Accessor acc, sz i) @local
+{
+	switch (acc.data_type)
+	{
+		case FLOAT:
+			PackedVec3 p = stream.@cast_buffer(acc, i, PackedVec3);
+			return { (double)p.x, (double)p.y, (double)p.z };
+		case SHORT:
+			PackedI16Vec3 p = stream.@cast_buffer(acc, i, PackedI16Vec3);
+			return {
+				(double)decode_snorm16(p.x, acc.normalize),
+				(double)decode_snorm16(p.y, acc.normalize),
+				(double)decode_snorm16(p.z, acc.normalize),
+			};
+		case USHORT:
+			PackedU16Vec3 p = stream.@cast_buffer(acc, i, PackedU16Vec3);
+			return {
+				(double)decode_unorm16(p.x, acc.normalize),
+				(double)decode_unorm16(p.y, acc.normalize),
+				(double)decode_unorm16(p.z, acc.normalize),
+			};
+		case ICHAR:
+			PackedI8Vec3 p = stream.@cast_buffer(acc, i, PackedI8Vec3);
+			return {
+				(double)decode_snorm8(p.x, acc.normalize),
+				(double)decode_snorm8(p.y, acc.normalize),
+				(double)decode_snorm8(p.z, acc.normalize),
+			};
+		case CHAR:
+			PackedU8Vec3 p = stream.@cast_buffer(acc, i, PackedU8Vec3);
+			return {
+				(double)decode_unorm8(p.x, acc.normalize),
+				(double)decode_unorm8(p.y, acc.normalize),
+				(double)decode_unorm8(p.z, acc.normalize),
+			};
+		case UINT:
+			return IMPORT_OPEN_FAILED~;
+	}
+}
+
 fn Vec2f? read_uv(GltfStream* stream, gltf::Accessor acc, sz i) @local
 {
 	switch (acc.data_type)
@@ -198,14 +324,18 @@ fn Vec2f? read_uv(GltfStream* stream, gltf::Accessor acc, sz i) @local
 		case FLOAT:
 			PackedVec2 uv = stream.@cast_buffer(acc, i, PackedVec2);
 			return { uv.u, uv.v };
+		case ICHAR:
+			PackedI8Vec2 uv = stream.@cast_buffer(acc, i, PackedI8Vec2);
+			return { decode_snorm8(uv.u, acc.normalize), decode_snorm8(uv.v, acc.normalize) };
 		case CHAR:
 			PackedU8Vec2 uv = stream.@cast_buffer(acc, i, PackedU8Vec2);
-			return { (float)uv.u / 255.0f, (float)uv.v / 255.0f };
+			return { decode_unorm8(uv.u, acc.normalize), decode_unorm8(uv.v, acc.normalize) };
+		case SHORT:
+			PackedI16Vec2 uv = stream.@cast_buffer(acc, i, PackedI16Vec2);
+			return { decode_snorm16(uv.u, acc.normalize), decode_snorm16(uv.v, acc.normalize) };
 		case USHORT:
 			PackedU16Vec2 uv = stream.@cast_buffer(acc, i, PackedU16Vec2);
-			return { (float)uv.u / 65535.0f, (float)uv.v / 65535.0f };
-		case ICHAR:
-		case SHORT:
+			return { decode_unorm16(uv.u, acc.normalize), decode_unorm16(uv.v, acc.normalize) };
 		case UINT:
 			return IMPORT_OPEN_FAILED~;
 	}
@@ -228,12 +358,12 @@ fn PrimSpec? inspect_primitive(GltfStream* stream, gltf::Primitive* prim) @local
 
 	sz? maybe_pos = prim.attributes["POSITION"];
 	if (catch maybe_pos) return spec;
+	if (maybe_pos < 0 || maybe_pos >= stream.gltf.accessors.len()) return IMPORT_OPEN_FAILED~;
 
-	gltf::Accessor pos_acc = validated_accessor(stream, maybe_pos, PackedVec3::size)!;
-	if (pos_acc.type != gltf::AccessorType.VEC3 || pos_acc.data_type != gltf::DataType.FLOAT)
-	{
-		return IMPORT_OPEN_FAILED~;
-	}
+	gltf::Accessor pos_probe = stream.gltf.accessors[maybe_pos];
+	if (pos_probe.type != gltf::AccessorType.VEC3) return IMPORT_OPEN_FAILED~;
+	sz pos_elem_sz = pos_elem_bytes(pos_probe.data_type)!;
+	gltf::Accessor pos_acc = validated_accessor(stream, maybe_pos, pos_elem_sz)!;
 	if (pos_acc.count == 0) return spec;
 	spec.pos_acc = pos_acc;
 
@@ -303,16 +433,20 @@ fn void? collect_target_nodes(
 		gltf::Scene* def_scene = stream.gltf.scenes.get_ref(0);
 		List {uint} stack;
 		stack.tinit(node_count);
+		List {bool} stack_matched;
+		stack_matched.tinit(node_count);
 		bool[] visited = alloc::new_array(tmem, bool, node_count);
 
 		for (sz i = def_scene.nodes.len(); i > 0; i--)
 		{
 			stack.push(def_scene.nodes[i - 1]);
+			stack_matched.push(false);
 		}
 
 		while (stack.len() > 0)
 		{
 			uint node_idx = stack.pop()!!;
+			bool in_match = stack_matched.pop()!!;
 			if ((sz)node_idx >= node_count || visited[node_idx]) continue;
 			visited[node_idx] = true;
 
@@ -322,9 +456,10 @@ fn void? collect_target_nodes(
 			gltf::Node* node = stream.gltf.nodes.get_ref(node_idx);
 			if (!filter_name && (!node.visible || is_helper_node_name(node.name))) continue;
 
+			bool matched = in_match || (filter_name && node.name == opts.node_name);
 			if (node.mesh >= 0 && (sz)node.mesh < mesh_count)
 			{
-				if (!filter_name || node.name == opts.node_name)
+				if (!filter_name || matched)
 				{
 					targets.push({ .node_index = node_idx, .mesh_index = (uint)node.mesh });
 				}
@@ -333,6 +468,7 @@ fn void? collect_target_nodes(
 			for (sz i = node.children.len(); i > 0; i--)
 			{
 				stack.push(node.children[i - 1]);
+				stack_matched.push(matched);
 			}
 		}
 		return;
@@ -346,7 +482,7 @@ fn void? collect_target_nodes(
 		gltf::Node* node = stream.gltf.nodes.get_ref(node_idx);
 		if (node.mesh < 0 || (sz)node.mesh >= mesh_count) continue;
 		if (!filter_name && has_helper_or_hidden_ancestor(node)) continue;
-		if (filter_name && node.name != opts.node_name) continue;
+		if (filter_name && !has_named_ancestor(node, opts.node_name)) continue;
 
 		targets.push({ .node_index = node_idx, .mesh_index = (uint)node.mesh });
 	}
@@ -510,8 +646,8 @@ fn uint? map_prim_vert(
 		return existing;
 	}
 
-	PackedVec3 raw = stream.@cast_buffer(pos_acc, (sz)raw_idx, PackedVec3);
-	Vec3d world_pos = xform.mul_point({ (double)raw.x, (double)raw.y, (double)raw.z });
+	Vec3d raw = read_position(stream, pos_acc, (sz)raw_idx)!;
+	Vec3d world_pos = xform.mul_point(raw);
 	if (!kmath::is_finite_vec3d(world_pos)) return IMPORT_OPEN_FAILED~;
 	uint dst_idx = dst.add_vert(world_pos);
 

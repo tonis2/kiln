@@ -25,7 +25,20 @@ excuse BAKE_EMPTY_SCENE, BAKE_PART_NOT_FOUND, BAKE_TEXTURE_NOT_FOUND;
 *>
 fn uint mesh::MatId.hash(self) @inline => ((uint)self).hash();
 
+<* Maximum number of LOD levels supported per part (`LOD0..LOD7`). *>
+const uint MAX_LOD_LEVELS = 8;
+
+<* Default per-step triangle retention ratio between consecutive LOD levels. *>
+const double DEFAULT_LOD_RATIO = 0.5;
+
+<* Minimum valid per-step LOD triangle retention ratio. *>
+const double MIN_LOD_RATIO = 0.05;
+
+<* Maximum valid per-step LOD triangle retention ratio. *>
+const double MAX_LOD_RATIO = 0.95;
+
 const double DEFAULT_UNWRAP_ANGLE_DEG @local = 45.0;
+const double LOD_SHARP_ANGLE_DEG @local = 35.0;
 // Auto gutter targets ~4 texels (one 4x4 KTX2 block) so seams stay bleed-free without
 // starving small charts or wasting atlas area at 1024-4096px.
 const double AUTO_GUTTER_TEXELS @local = 4.0;
@@ -47,7 +60,8 @@ struct BakedPart
 	String part_name;                    // owned by `BakedScene.allocator`
 	Vec3d pivot;                         // world export origin matching `part.mesh.pivot` (or `{0,0,0}` if merged)
 	mesh::ColliderMode collider;         // authored physics collider copied from `part.mesh.collider`
-	mesh::TriMesh tri;                   // triangulated local-space mesh with `uvs` and MikkTSpace `tangents`
+	mesh::TriMesh tri;                   // triangulated local-space LOD0 mesh with `uvs` and MikkTSpace `tangents`
+	List {mesh::TriMesh} lods;           // decimated LOD1..LOD{N-1} meshes sharing `mat_ids`/`textures` (empty when `lods <= 1`)
 	List {mesh::MatId} mat_ids;          // distinct material IDs synthesized for this part (1:1 with `textures`)
 	List {BakedPbrTextures} textures;    // synthesized PBR texture sets matching `mat_ids`
 }
@@ -74,6 +88,8 @@ struct SceneBakeOptions
 	bool skip_flat_materials;            // when true, skip synthesizing maps for materials absent from `shaders`
 	TexProgram* override_shader;         // optional global shader overriding per-material lookup
 	bool cull_hidden;                    // when true, cull 100%-covered contact faces before UV unwrap and bake
+	uint lods;                           // 0 or 1 = LOD0 only; 2..8 = LOD0 plus `lods - 1` decimated LOD levels
+	double lod_ratio;                    // per-step triangle retention ratio in `[0.05, 0.95]` (`<= 0` -> `0.5`)
 }
 
 <*
@@ -144,6 +160,8 @@ fn void free_baked_part(BakedPart* self, Allocator allocator) @local
 {
 	if (self.part_name.len > 0) alloc::free(allocator, self.part_name);
 	self.tri.free();
+	foreach (&lod : self.lods) lod.free();
+	self.lods.free();
 	self.mat_ids.free();
 	foreach (&tex : self.textures) tex.free();
 	self.textures.free();
@@ -532,6 +550,7 @@ fn BakedPart? bake_one_mesh(
 		.collider = work_mesh.collider,
 		.tri = work_mesh.triangulate(allocator),
 	};
+	out.lods.init(allocator);
 	out.mat_ids.init(allocator);
 	out.textures.init(allocator);
 	defer (catch err) free_baked_part(&out, allocator);
@@ -540,6 +559,41 @@ fn BakedPart? bake_one_mesh(
 
 	// Compute MikkTSpace tangents before baking so normal-map synthesis and export share one TBN basis.
 	mesh::compute_tangents(&out.tri);
+
+	if (opts.lods > 1)
+	{
+		double step_ratio = opts.lod_ratio > 0.0 ? opts.lod_ratio : DEFAULT_LOD_RATIO;
+		mesh::PolyMesh cur_poly = work_mesh.clone(allocator);
+		defer cur_poly.free();
+
+		mesh::DecimateOptions dec_opts = {
+			.ratio = step_ratio,
+			.preserve_boundary = true,
+			.preserve_uv = true,
+			.preserve_materials = true,
+			.sharp_angle_deg = LOD_SHARP_ANGLE_DEG,
+		};
+
+		out.lods.reserve((sz)(opts.lods - 1));
+		for (uint level = 1; level < opts.lods; level++)
+		{
+			if (try dec = mesh::op_decimate(&cur_poly, dec_opts, allocator))
+			{
+				if (dec.faces.len() > 0 && dec.verts.len() > 0)
+				{
+					cur_poly.free();
+					cur_poly = dec;
+				}
+				else
+				{
+					dec.free();
+				}
+			}
+			mesh::TriMesh lod_tri = cur_poly.triangulate(allocator);
+			mesh::compute_tangents(&lod_tri);
+			out.lods.push(lod_tri);
+		}
+	}
 
 	// Collect distinct materials in deterministic first-seen triangle order.
 	List {mesh::MatId} distinct;
@@ -698,6 +752,12 @@ fn BakedScene? bake_scene(
 {
 	if (cache != null && cache.allocator == null) return BAKE_INVALID_ARGS~;
 	if (!math::is_finite(opts.unwrap_angle_deg) || !math::is_finite(opts.unwrap_margin))
+	{
+		return BAKE_INVALID_ARGS~;
+	}
+	if (opts.lods > MAX_LOD_LEVELS) return BAKE_INVALID_ARGS~;
+	if (!math::is_finite(opts.lod_ratio)
+		|| (opts.lod_ratio > 0.0 && (opts.lod_ratio < MIN_LOD_RATIO || opts.lod_ratio > MAX_LOD_RATIO)))
 	{
 		return BAKE_INVALID_ARGS~;
 	}

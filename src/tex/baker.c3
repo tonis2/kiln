@@ -50,6 +50,11 @@ const float EDGE_FACING_MIN @local = 0.05f;
 const float EDGE_FACING_FULL @local = 0.35f;
 const float EDGE_LATERAL_MIN @local = 0.5f;
 const float EDGE_LATERAL_MAX @local = 0.8f;
+// Auto edge_width caps per-side falloff to a fraction of each face's extent away from the edge so
+// narrow straps/trim keep unworn centers under `--merge`, while thin bevel strips stay highlighted.
+const float EDGE_FACE_EXTENT_CAP @local = 0.28f;
+const float EDGE_BEVEL_WIDTH_RATIO @local = 0.5f;
+const float EDGE_BEVEL_PEER_RATIO @local = 0.25f;
 
 <* Configuration options for UV-space geometry map baking. *>
 struct BakeOptions
@@ -61,7 +66,7 @@ struct BakeOptions
 	bool bake_thickness;         // true raytraces inverted-normal hemisphere thickness
 	float thickness_radius;      // <= 0 -> auto 0.35 * bbox_diag
 	float sharp_angle_deg;       // <= 0 -> 35.0 degrees
-	float edge_width;            // <= 0 -> auto 0.035 * bbox_diag
+	float edge_width;            // <= 0 -> auto 0.035 * bbox_diag capped per feature; > 0 -> explicit meters
 	uint gutter_px;              // 0 -> 8 passes (set `no_dilation = true` to disable)
 	bool no_dilation;            // true skips multi-pass UV gutter dilation
 	uint threads;                // 0 -> auto (up to 8 workers, 1 for tiny <= 64 res)
@@ -88,6 +93,8 @@ struct EdgeSegment @local
 	float strength;
 	Vec3f n0; // unit normals of the two faces sharing the edge
 	Vec3f n1;
+	float w0; // falloff distance in meters on face_a (n0) side
+	float w1; // falloff distance in meters on face_b (n1) side
 }
 
 struct EdgeAccel @local
@@ -123,7 +130,6 @@ struct BakeWorkerCtx @local
 	uint ao_samples;
 	float ao_radius;
 	float ao_bias;
-	float edge_width;
 	bool bake_thickness;
 	float thickness_radius;
 }
@@ -971,7 +977,33 @@ fn void EdgeAccel.init_from_list(&self, List {EdgeSegment}* src, float edge_widt
 	self.has_grid = true;
 }
 
-fn float eval_edge_segment(EdgeSegment seg, Vec3f p, Vec3f n, float edge_width, float edge_width_sq) @local @inline
+fn float baker_face_perp_extent(mesh::PolyMesh* m, sz face_idx, Vec3f a, Vec3f ab, float inv_ab_sq) @local
+{
+	uint[] loop = m.face_indices(face_idx);
+	float max_d2 = 0.0f;
+	foreach (vi : loop)
+	{
+		Vec3f p = kmath::vec3d_to_f(m.verts[vi]);
+		Vec3f ap = p - a;
+		Vec3f perp = ap - ab * (ap.dot(ab) * inv_ab_sq);
+		float d2 = perp.dot(perp);
+		if (d2 > max_d2) max_d2 = d2;
+	}
+	return math::sqrt(max_d2);
+}
+
+fn float baker_auto_side_edge_width(float global_w, float face_ext, float peer_ext) @local @inline
+{
+	if (face_ext <= 1e-6f) return global_w;
+	// Narrow bevel/chamfer strips flanking a much wider face stay highlighted across their width.
+	if (face_ext <= EDGE_BEVEL_WIDTH_RATIO * global_w && face_ext < EDGE_BEVEL_PEER_RATIO * peer_ext)
+	{
+		return math::min(global_w, math::max(face_ext, 1e-4f));
+	}
+	return math::min(global_w, math::max(EDGE_FACE_EXTENT_CAP * face_ext, 1e-4f));
+}
+
+fn float eval_edge_segment(EdgeSegment seg, Vec3f p, Vec3f n) @local @inline
 {
 	if (p.x < seg.bb_min.x || p.x > seg.bb_max.x
 		|| p.y < seg.bb_min.y || p.y > seg.bb_max.y
@@ -979,20 +1011,23 @@ fn float eval_edge_segment(EdgeSegment seg, Vec3f p, Vec3f n, float edge_width, 
 	{
 		return 0.0f;
 	}
-	float facing = math::max(n.dot(seg.n0), n.dot(seg.n1));
+	float d0 = n.dot(seg.n0);
+	float d1 = n.dot(seg.n1);
+	float facing = d0 >= d1 ? d0 : d1;
 	if (facing <= EDGE_FACING_MIN) return 0.0f;
+	float side_w = d0 >= d1 ? seg.w0 : seg.w1;
 	Vec3f ap = p - seg.a;
 	float t = math::clamp(ap.dot(seg.ab) * seg.inv_ab_sq, 0.0f, 1.0f);
 	Vec3f diff = ap - seg.ab * t;
 	float d2 = diff.dot(diff);
-	if (d2 >= edge_width_sq) return 0.0f;
+	if (d2 >= side_w * side_w) return 0.0f;
 	float d = math::sqrt(d2);
 	float lateral = 1.0f;
 	if (d > 1e-6f)
 	{
 		lateral = 1.0f - kmath::smoothstep_f(EDGE_LATERAL_MIN, EDGE_LATERAL_MAX, math::abs(diff.dot(n)) / d);
 	}
-	return (1.0f - kmath::smoothstep_f(0.0f, edge_width, d))
+	return (1.0f - kmath::smoothstep_f(0.0f, side_w, d))
 		* seg.strength
 		* kmath::smoothstep_f(EDGE_FACING_MIN, EDGE_FACING_FULL, facing)
 		* lateral;
@@ -1003,12 +1038,10 @@ fn float eval_edge_segment(EdgeSegment seg, Vec3f p, Vec3f n, float edge_width, 
 
  @param p : "World-space texel position"
  @param n : "Unit shading normal at p"
- @param edge_width : "Falloff distance in meters"
- @require edge_width > 0.0f : "Edge width must be positive"
 
- @return "0 when no edge is within edge_width on the texel's side of the surface"
+ @return "0 when no edge is within its falloff width on the texel's side of the surface"
 *>
-fn float EdgeAccel.eval_proximity(&self, Vec3f p, Vec3f n, float edge_width)
+fn float EdgeAccel.eval_proximity(&self, Vec3f p, Vec3f n)
 {
 	if (self.segs.len == 0) return 0.0f;
 	if (p.x < self.grid_min.x || p.x > self.grid_max.x
@@ -1018,14 +1051,13 @@ fn float EdgeAccel.eval_proximity(&self, Vec3f p, Vec3f n, float edge_width)
 		return 0.0f;
 	}
 
-	float edge_width_sq = edge_width * edge_width;
 	float best = 0.0f;
 
 	if (!self.has_grid)
 	{
 		foreach (seg : self.segs)
 		{
-			float w = eval_edge_segment(seg, p, n, edge_width, edge_width_sq);
+			float w = eval_edge_segment(seg, p, n);
 			if (w > best) best = w;
 		}
 		return best;
@@ -1040,7 +1072,7 @@ fn float EdgeAccel.eval_proximity(&self, Vec3f p, Vec3f n, float edge_width)
 
 	for (uint k = start; k < end; k++)
 	{
-		float w = eval_edge_segment(self.segs[self.cell_indices[k]], p, n, edge_width, edge_width_sq);
+		float w = eval_edge_segment(self.segs[self.cell_indices[k]], p, n);
 		if (w > best) best = w;
 	}
 	return best;
@@ -1050,6 +1082,7 @@ fn void extract_sharp_edge_accels(
 	mesh::PolyMesh* m,
 	float sharp_deg,
 	float edge_width,
+	bool cap_by_feature,
 	EdgeAccel* convex_out,
 	EdgeAccel* concave_out,
 	Allocator allocator) @local
@@ -1071,7 +1104,6 @@ fn void extract_sharp_edge_accels(
 		List {EdgeSegment} concave;
 		concave.tinit(32);
 
-		Vec3f pad = { edge_width, edge_width, edge_width };
 		double thresh_d = (double)sharp_deg;
 
 		foreach (e : edges)
@@ -1085,21 +1117,36 @@ fn void extract_sharp_edge_accels(
 			float ab_sq = ab.dot(ab);
 			if (ab_sq <= 1e-12f) continue;
 
+			float inv_ab_sq = 1.0f / ab_sq;
 			float strength = 1.0f;
 			if (sharp_deg < 89.0f)
 			{
 				strength = math::clamp(((float)e.dihedral_deg - sharp_deg) / (90.0f - sharp_deg), 0.25f, 1.0f);
 			}
 
+			float w0 = edge_width;
+			float w1 = edge_width;
+			if (cap_by_feature)
+			{
+				float ext0 = baker_face_perp_extent(m, e.face_a, a, ab, inv_ab_sq);
+				float ext1 = baker_face_perp_extent(m, e.face_b, a, ab, inv_ab_sq);
+				w0 = baker_auto_side_edge_width(edge_width, ext0, ext1);
+				w1 = baker_auto_side_edge_width(edge_width, ext1, ext0);
+			}
+
+			float seg_pad = math::max(w0, w1);
+			Vec3f pad = { seg_pad, seg_pad, seg_pad };
 			EdgeSegment seg = {
 				.a = a,
 				.ab = ab,
-				.inv_ab_sq = 1.0f / ab_sq,
+				.inv_ab_sq = inv_ab_sq,
 				.bb_min = math::min(a, b) - pad,
 				.bb_max = math::max(a, b) + pad,
 				.strength = strength,
 				.n0 = kmath::vec3f_safe_norm(kmath::vec3d_to_f(fnormals[e.face_a])),
 				.n1 = kmath::vec3f_safe_norm(kmath::vec3d_to_f(fnormals[e.face_b])),
+				.w0 = w0,
+				.w1 = w1,
 			};
 
 			if (baker_is_convex_edge(m, e, fnormals[e.face_a], fnormals[e.face_b]))
@@ -1457,8 +1504,8 @@ fn void bake_scanline_band(BakeWorkerCtx* ctx) @local
 					ctx.bvh, pos, n, x, y, thick_samples, ctx.thickness_radius, ctx.ao_bias);
 			}
 
-			float sharp_convex = ctx.convex_edges.eval_proximity(pos, n, ctx.edge_width);
-			float concave = ctx.concave_edges.eval_proximity(pos, n, ctx.edge_width);
+			float sharp_convex = ctx.convex_edges.eval_proximity(pos, n);
+			float concave = ctx.concave_edges.eval_proximity(pos, n);
 			float curv_smooth = maps.curvature[idx];
 			float sharp_mag = math::max(sharp_convex, concave);
 			float curv = math::clamp(
@@ -1670,6 +1717,7 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 	float ao_bias = math::max(1e-4f, 0.0015f * bbox_diag);
 	float sharp_deg = resolve_sharp_deg(opts.sharp_angle_deg);
 	float edge_width = opts.edge_width > 0.0f ? opts.edge_width : math::max(0.035f * bbox_diag, 1e-4f);
+	bool cap_edge_by_feature = opts.edge_width <= 0.0f;
 	uint gutter_px = resolve_gutter(opts);
 	uint num_threads = resolve_threads(opts.threads, res);
 
@@ -1707,7 +1755,7 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 
 	EdgeAccel convex_edges;
 	EdgeAccel concave_edges;
-	extract_sharp_edge_accels(target_mesh, sharp_deg, edge_width, &convex_edges, &concave_edges, allocator);
+	extract_sharp_edge_accels(target_mesh, sharp_deg, edge_width, cap_edge_by_feature, &convex_edges, &concave_edges, allocator);
 	defer convex_edges.free();
 	defer concave_edges.free();
 
@@ -1728,7 +1776,6 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 			.ao_samples = ao_samples,
 			.ao_radius = ao_radius,
 			.ao_bias = ao_bias,
-			.edge_width = edge_width,
 			.bake_thickness = do_thickness,
 			.thickness_radius = thickness_radius,
 		};
@@ -1757,7 +1804,6 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 					.ao_samples = ao_samples,
 					.ao_radius = ao_radius,
 					.ao_bias = ao_bias,
-					.edge_width = edge_width,
 					.bake_thickness = do_thickness,
 					.thickness_radius = thickness_radius,
 				};

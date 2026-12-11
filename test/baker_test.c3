@@ -1366,3 +1366,163 @@ fn void test_contact_ao_tight_crevice_vs_open_face_and_zero_leaks()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), 0);
 }
+
+fn void test_narrow_strap_per_feature_edge_width_cap_and_override()
+{
+	// 1. Merged scene with a 1m cube (bbox_diag ~ 1.73m -> auto global edge_width ~ 60.6mm)
+	//    and a narrow 60mm wide iron strap beside it.
+	PolyMesh big = mesh::prim_box(1.0, 1.0, 1.0)!!;
+	defer big.free();
+	PolyMesh strap = mesh::prim_box(0.06, 0.50, 0.012)!!;
+	defer strap.free();
+	foreach (&v : strap.verts) v.x += 0.80;
+	big.append(&strap);
+	mesh::op_uv_unwrap(&big)!!;
+
+	TriMesh tri = big.triangulate(mem);
+	defer tri.free();
+
+	BakedMaps auto_maps = tex::bake_geometry_maps(
+		&big,
+		&tri,
+		null,
+		{ .res = 512, .disable_ao = true, .no_dilation = true, .threads = 4 })!!;
+	defer auto_maps.free();
+
+	// Collect edge_wear on the strap's +Z face: center band (|x-0.80| < 0.008) vs edge band (|x-0.80| > 0.020),
+	// plus the large box's +Z face near its right edge (0.47 < x < 0.49).
+	double strap_center_sum = 0.0;
+	sz strap_center_n = 0;
+	double strap_edge_sum = 0.0;
+	sz strap_edge_n = 0;
+	double big_edge_sum = 0.0;
+	sz big_edge_n = 0;
+
+	sz count = (sz)auto_maps.width * (sz)auto_maps.height;
+	for (sz i = 0; i < count; i++)
+	{
+		if (!auto_maps.valid[i]) continue;
+		Vec3f p = auto_maps.position[i];
+		Vec3f n = auto_maps.normal[i];
+		if (n.z < 0.9f) continue;
+
+		if (p.x > 0.70f && math::abs(p.y) < 0.15f)
+		{
+			float dx = math::abs(p.x - 0.80f);
+			if (dx < 0.008f)
+			{
+				strap_center_sum += (double)auto_maps.edge_wear[i];
+				strap_center_n++;
+			}
+			else if (dx > 0.020f)
+			{
+				strap_edge_sum += (double)auto_maps.edge_wear[i];
+				strap_edge_n++;
+			}
+		}
+		else if (p.x > 0.47f && p.x < 0.49f && math::abs(p.y) < 0.25f)
+		{
+			big_edge_sum += (double)auto_maps.edge_wear[i];
+			big_edge_n++;
+		}
+	}
+	test::gt(strap_center_n, (sz)10);
+	test::gt(strap_edge_n, (sz)10);
+	test::gt(big_edge_n, (sz)10);
+
+	// Auto per-feature cap keeps the narrow strap center clean while edges and large box keep crisp wear.
+	test::lt(strap_center_sum / (double)strap_center_n, 0.05);
+	test::gt(strap_edge_sum / (double)strap_edge_n, 0.45);
+	test::gt(big_edge_sum / (double)big_edge_n, 0.45);
+
+	// 2. Explicit edge_width = 0.06m overrides the per-feature cap (wear reaches the 30mm strap center).
+	BakedMaps wide_maps = tex::bake_geometry_maps(
+		&big,
+		&tri,
+		null,
+		{ .res = 512, .disable_ao = true, .edge_width = 0.06f, .threads = 4 })!!;
+	defer wide_maps.free();
+
+	double wide_center_sum = 0.0;
+	sz wide_center_n = 0;
+	for (sz i = 0; i < count; i++)
+	{
+		if (!wide_maps.valid[i]) continue;
+		Vec3f p = wide_maps.position[i];
+		Vec3f n = wide_maps.normal[i];
+		if (n.z > 0.9f && p.x > 0.70f && math::abs(p.y) < 0.15f && math::abs(p.x - 0.80f) < 0.008f)
+		{
+			wide_center_sum += (double)wide_maps.edge_wear[i];
+			wide_center_n++;
+		}
+	}
+	test::gt(wide_center_n, (sz)10);
+	test::gt(wide_center_sum / (double)wide_center_n, 0.40);
+
+	// 3. Explicit small edge_width = 0.005m tightens wear even on the large box.
+	BakedMaps tight_maps = tex::bake_geometry_maps(
+		&big,
+		&tri,
+		null,
+		{ .res = 512, .disable_ao = true, .edge_width = 0.005f, .threads = 4 })!!;
+	defer tight_maps.free();
+
+	double tight_big_sum = 0.0;
+	sz tight_big_n = 0;
+	for (sz i = 0; i < count; i++)
+	{
+		if (!tight_maps.valid[i]) continue;
+		Vec3f p = tight_maps.position[i];
+		Vec3f n = tight_maps.normal[i];
+		if (n.z > 0.9f && p.x > 0.47f && p.x < 0.49f && math::abs(p.y) < 0.25f)
+		{
+			tight_big_sum += (double)tight_maps.edge_wear[i];
+			tight_big_n++;
+		}
+	}
+	test::gt(tight_big_n, (sz)10);
+	test::lt(tight_big_sum / (double)tight_big_n, 0.05);
+
+	// 4. 1-segment chamfered box preserves intended wear across its narrow bevel strips.
+	PolyMesh raw = mesh::prim_box(1.0, 1.0, 1.0)!!;
+	defer raw.free();
+	PolyMesh chamf = mesh::op_bevel_edges(&raw, { .kind = ALL }, 0.015, segs: 1)!!;
+	defer chamf.free();
+	mesh::op_uv_unwrap(&chamf)!!;
+	TriMesh ctri = chamf.triangulate(mem);
+	defer ctri.free();
+
+	BakedMaps cmaps = tex::bake_geometry_maps(
+		&chamf,
+		&ctri,
+		null,
+		{ .res = 256, .disable_ao = true, .no_dilation = true, .threads = 4 })!!;
+	defer cmaps.free();
+
+	double bevel_wear_sum = 0.0;
+	sz bevel_n = 0;
+	double flat_wear_sum = 0.0;
+	sz flat_n = 0;
+	sz ccount = (sz)cmaps.width * (sz)cmaps.height;
+	for (sz i = 0; i < ccount; i++)
+	{
+		if (!cmaps.valid[i]) continue;
+		Vec3f n = cmaps.normal[i];
+		Vec3f p = cmaps.position[i];
+		if (n.y > 0.95f && math::abs(p.x) < 0.20f && math::abs(p.z) < 0.20f)
+		{
+			flat_wear_sum += (double)cmaps.edge_wear[i];
+			flat_n++;
+		}
+		else if (n.y > 0.60f && n.y < 0.80f && math::abs(n.x) > 0.60f && math::abs(p.z) < 0.20f)
+		{
+			bevel_wear_sum += (double)cmaps.edge_wear[i];
+			bevel_n++;
+		}
+	}
+	test::gt(bevel_n, (sz)10);
+	test::gt(flat_n, (sz)20);
+	// A 45-degree chamfer edge has strength = 0.25; bevel strip must retain >70% of that strength across its width.
+	test::gt(bevel_wear_sum / (double)bevel_n, 0.18);
+	test::lt(flat_wear_sum / (double)flat_n, 0.05);
+}

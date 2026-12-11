@@ -70,9 +70,12 @@ const String SCHEMA_EVAL @private =
 	`"merge":{"type":"boolean","description":"Merge all visible parts into one glTF mesh/node when exporting (default false)."},`
 	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
 	`"cull_hidden":{"type":"boolean","description":"Cull faces 100% covered by flush opposite-facing opaque solids before baking/export (default false)."},`
+	`"quantize":{"type":"boolean","description":"Quantize vertex attributes using KHR_mesh_quantization when exporting .glb (default false)."},`
+	`"lods":{"type":"integer","description":"Number of LOD levels to export (0 or 1 = LOD0 only; 2..8 emits <name>_LOD0.._LOD{N-1} sharing LOD0 textures, default 0)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 disables baking, default 0)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
+	`"edge_width":{"type":"number","description":"Sharp edge_wear/cavity falloff width in meters (0 = auto 3.5% bbox diag capped per feature, > 0 = explicit width)."},`
 	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness"],"description":"Preview output channel (default shaded; non-shaded channels auto-bake)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps (albedo, orm, normal, emissive)."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
@@ -94,11 +97,14 @@ const String SCHEMA_EXPORT @private =
 	`"merge":{"type":"boolean","description":"Merge visible parts into one glTF mesh/node (default false)."},`
 	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
 	`"cull_hidden":{"type":"boolean","description":"Cull faces 100% covered by flush opposite-facing opaque solids before baking/export (default false)."},`
+	`"quantize":{"type":"boolean","description":"Quantize vertex attributes using KHR_mesh_quantization (default false)."},`
+	`"lods":{"type":"integer","description":"Number of LOD levels to export (0 or 1 = LOD0 only; 2..8 emits <name>_LOD0.._LOD{N-1} sharing LOD0 textures, default 0)."},`
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
 	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 exports flat materials, default 0)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
+	`"edge_width":{"type":"number","description":"Sharp edge_wear/cavity falloff width in meters (0 = auto 3.5% bbox diag capped per feature, > 0 = explicit width)."},`
 	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness"],"description":"Preview channel for preview_path (default shaded)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps alongside the .glb."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
@@ -786,9 +792,12 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	bool merge = opt_bool(args, "merge", false, detail)!;
 	String collider_str = opt_string(args, "collider", "none", detail)!;
 	bool cull_hidden = opt_bool(args, "cull_hidden", false, detail)!;
+	bool quantize = opt_bool(args, "quantize", false, detail)!;
+	int lods = opt_int(args, "lods", 0, detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
 	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
 	double ao_in_albedo = opt_float(args, "ao_in_albedo", 0.30, detail)!;
+	double edge_width = opt_float(args, "edge_width", 0.0, detail)!;
 	String channel_str = opt_string(args, "channel", "shaded", detail)!;
 	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
 	String preset_str = opt_string(args, "preset", "", detail)!;
@@ -834,6 +843,11 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		detail.append_string("`bake_res` must be a non-negative integer");
 		return TOOL_BAD_ARGS~;
 	}
+	if (lods < 0 || lods > (int)tex::MAX_LOD_LEVELS)
+	{
+		detail.appendf("`lods` must be an integer in 0..%d", tex::MAX_LOD_LEVELS);
+		return TOOL_BAD_ARGS~;
+	}
 	if (ao_samples < 0)
 	{
 		detail.append_string("`ao_samples` must be a non-negative integer");
@@ -842,6 +856,11 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	if (!math::is_finite(ao_in_albedo) || ao_in_albedo < 0.0 || ao_in_albedo > 1.0)
 	{
 		detail.append_string("`ao_in_albedo` must be a number in 0..1");
+		return TOOL_BAD_ARGS~;
+	}
+	if (!math::is_finite(edge_width) || edge_width < 0.0)
+	{
+		detail.append_string("`edge_width` must be a non-negative number");
 		return TOOL_BAD_ARGS~;
 	}
 
@@ -895,6 +914,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 				.res = actual_baked_res,
 				.ao_samples = ao_samples > 0 ? (uint)ao_samples : 0,
 				.disable_ao = (ao_samples == 0),
+				.edge_width = (float)edge_width,
 			},
 			.synth = {
 				.ao_in_albedo = (float)ao_in_albedo,
@@ -902,6 +922,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 			.merge_all = (resolved_export_path.len > 0 && merge),
 			.override_shader = has_override ? &override_prog : null,
 			.cull_hidden = cull_hidden,
+			.lods = (uint)lods,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(
 			&host.evaluator.scene,
@@ -933,6 +954,8 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 				.texture_format = parsed_textures,
 				.ktx_quality = ktx_quality,
 				.cull_hidden = cull_hidden,
+				.quantize = quantize,
+				.lods = (uint)lods,
 			}
 		);
 		if (catch err = stats)
@@ -1135,11 +1158,14 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	bool merge = opt_bool(args, "merge", false, detail)!;
 	String collider_str = opt_string(args, "collider", "none", detail)!;
 	bool cull_hidden = opt_bool(args, "cull_hidden", false, detail)!;
+	bool quantize = opt_bool(args, "quantize", false, detail)!;
+	int lods = opt_int(args, "lods", 0, detail)!;
 	String preview_path_raw = opt_string(args, "preview_path", "", detail)!;
 	String view_str = opt_string(args, "view", "quad", detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
 	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
 	double ao_in_albedo = opt_float(args, "ao_in_albedo", 0.30, detail)!;
+	double edge_width = opt_float(args, "edge_width", 0.0, detail)!;
 	String channel_str = opt_string(args, "channel", "shaded", detail)!;
 	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
 	String preset_str = opt_string(args, "preset", "", detail)!;
@@ -1180,6 +1206,11 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 		detail.append_string("`bake_res` must be a non-negative integer");
 		return TOOL_BAD_ARGS~;
 	}
+	if (lods < 0 || lods > (int)tex::MAX_LOD_LEVELS)
+	{
+		detail.appendf("`lods` must be an integer in 0..%d", tex::MAX_LOD_LEVELS);
+		return TOOL_BAD_ARGS~;
+	}
 	if (ao_samples < 0)
 	{
 		detail.append_string("`ao_samples` must be a non-negative integer");
@@ -1188,6 +1219,11 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	if (!math::is_finite(ao_in_albedo) || ao_in_albedo < 0.0 || ao_in_albedo > 1.0)
 	{
 		detail.append_string("`ao_in_albedo` must be a number in 0..1");
+		return TOOL_BAD_ARGS~;
+	}
+	if (!math::is_finite(edge_width) || edge_width < 0.0)
+	{
+		detail.append_string("`edge_width` must be a non-negative number");
 		return TOOL_BAD_ARGS~;
 	}
 
@@ -1236,6 +1272,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 				.res = actual_baked_res,
 				.ao_samples = ao_samples > 0 ? (uint)ao_samples : 0,
 				.disable_ao = (ao_samples == 0),
+				.edge_width = (float)edge_width,
 			},
 			.synth = {
 				.ao_in_albedo = (float)ao_in_albedo,
@@ -1244,6 +1281,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 			.merge_all = merge,
 			.override_shader = has_override ? &override_prog : null,
 			.cull_hidden = cull_hidden,
+			.lods = (uint)lods,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(
 			&host.evaluator.scene,
@@ -1272,6 +1310,8 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 			.texture_format = parsed_textures,
 			.ktx_quality = ktx_quality,
 			.cull_hidden = cull_hidden,
+			.quantize = quantize,
+			.lods = (uint)lods,
 		}
 	);
 	if (catch err = stats)

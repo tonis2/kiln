@@ -393,10 +393,10 @@ const String SPEC_MCP =
    grounded/supported flags, render_verts/acmr GPU cost, and a budget summary (parts, tris, verts, render_verts, draw_calls, materials).
    Pass lint=true for triangle-level contacts (contact|intersecting|near_gap) and structured lint issues.
 4. Visually check & bake: render fast unbaked previews while blocking out, then pass
-   bake_res (e.g. 256..1024), ao_samples, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv),
+   bake_res (e.g. 256..1024), ao_samples, edge_width, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv),
    and optional maps_dir to bake and inspect procedural PBR textures.
 5. Checkpoint & export: snapshot before risky edits and export final assets to .glb with
-   bake_res, cull_hidden, textures (png|ktx2|uastc|etc1s), optional maps_dir, and collider override (none|box|sphere|capsule|convex|quickhull|mesh);
+   bake_res, lods (2..8), cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, and collider (none|box|sphere|capsule|convex|quickhull|mesh);
    per-part collider(...) shapes emit automatically as KHR_physics_rigid_bodies / KHR_implicit_shapes.`;
 
 const String SPEC_UNKNOWN =

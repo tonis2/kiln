@@ -37,9 +37,12 @@ Execute a `.kiln` script or incremental statements transactionally against the p
 | `merge` | `boolean` | `false` | Merge visible parts into one glTF mesh/node on export |
 | `collider` | `string` | `"none"` | Optional export override: `none`, `box`, `sphere`, `capsule`, `convex` (`quickhull`), `mesh` (defaults to per-part `.kiln` `collider(...)`) |
 | `cull_hidden` | `boolean` | `false` | Cull faces 100% covered by flush opposite-facing opaque solids before UV unwrap, baking, and `.glb` export (colliders and AO stay watertight; CLI `--cull-hidden`) |
+| `quantize` | `boolean` | `false` | Quantize vertex attributes using `KHR_mesh_quantization` (`SHORT` positions + node transform, `BYTE` normals/tangents, `USHORT` `[0,1]` UVs; CLI `--quantize`) |
+| `lods` | `integer` | `0` | Number of LOD levels to export (`0` or `1` = LOD0 only; `2..8` emits `<name>_LOD0.._LOD{N-1}` sharing LOD0 textures; CLI `--lods`) |
 | `bake_res` | `integer` | `0` | PBR bake resolution (`32..4096`; `0` = fast unbaked flat preview) |
 | `ao_samples` | `integer` | `32` | Hemisphere contact AO rays per texel (`0` disables AO) |
 | `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`; `0` disables) |
+| `edge_width` | `number` | `0` | Sharp `edge_wear`/`cavity` falloff in meters (`0` = auto `3.5%` bbox diag capped per feature; CLI `--edge-width`) |
 | `textures` | `string` | `"png"` | Embedded `.glb` texture format: `png`, `ktx2` (ETC1S color + UASTC normal/ORM), `uastc`, `etc1s` |
 | `ktx_quality` | `integer` | `90` | KTX2 ETC1S quality (`1..100`) when `textures` is `ktx2` or `etc1s` |
 | `channel` | `string` | `"shaded"` | `shaded`, `albedo`, `normal`, `roughness`, `metallic`, `ao`, `uv` |
@@ -67,11 +70,14 @@ Export all visible parts (or a single named `part`) to a binary `.glb` file, opt
 | `merge` | `boolean` | `false` | Merge visible parts into one glTF mesh/node |
 | `collider` | `string` | `"none"` | Optional export override: `none`, `box`, `sphere`, `capsule`, `convex` (`quickhull`), `mesh` (defaults to per-part `.kiln` `collider(...)`) |
 | `cull_hidden` | `boolean` | `false` | Cull faces 100% covered by flush opposite-facing opaque solids before UV unwrap, baking, and `.glb` export (colliders and AO stay watertight; CLI `--cull-hidden`) |
+| `quantize` | `boolean` | `false` | Quantize vertex attributes using `KHR_mesh_quantization` (`SHORT` positions + node transform, `BYTE` normals/tangents, `USHORT` `[0,1]` UVs; CLI `--quantize`) |
+| `lods` | `integer` | `0` | Number of LOD levels to export (`0` or `1` = LOD0 only; `2..8` emits `<name>_LOD0.._LOD{N-1}` sharing LOD0 textures; CLI `--lods`) |
 | `preview_path` | `string` | `""` | Optional studio preview `.png` path |
 | `view` | `string` | `"quad"` | Preview camera preset |
 | `bake_res` | `integer` | `0` | Bake resolution (`32..4096`; `0` exports flat materials) |
 | `ao_samples` | `integer` | `32` | AO ray samples per texel (`0` disables AO) |
 | `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`) |
+| `edge_width` | `number` | `0` | Sharp `edge_wear`/`cavity` falloff in meters (`0` = auto capped per feature; CLI `--edge-width`) |
 | `textures` | `string` | `"png"` | Embedded `.glb` texture format: `png`, `ktx2`, `uastc`, `etc1s` |
 | `ktx_quality` | `integer` | `90` | KTX2 ETC1S quality (`1..100`) |
 | `channel` | `string` | `"shaded"` | Preview debug channel |
@@ -106,7 +112,7 @@ Running `kiln inspect <file.kiln> --lint` or MCP `inspect(lint=true)` builds a w
 - **Diagnostic `lint` codes**:
   - Errors: `non_watertight`, `nan_verts`, `degenerate_faces`, `zero_volume`
   - Warnings: `floating` (above ground with no support path to a grounded part), `disjoint` (disconnected below ground), `uv_overlap`, `intersecting`, `near_gap`
-  - Info (budget hints): `dense_detail` (small connected pieces with >= 48 tris at >= 40x the scene's triangle density)
+  - Info (advisory hints): `dense_detail` (small connected pieces with >= 48 tris at >= 40x the scene's triangle density), `emissive_saturation` (HDR emissive colors whose dominant channel clips under ACES tonemapping and shifts hue or washes out)
 
 ## Physics Colliders & `three.c3` Integration
 

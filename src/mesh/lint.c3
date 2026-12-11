@@ -163,7 +163,7 @@ struct LintIssue
 	String part;        // subject part name, owned by `SceneLintReport.allocator`
 	String other_part;  // peer part name for pairwise issues, or empty (owned when non-empty)
 	String code;        // machine-readable diagnostic code, owned by `SceneLintReport.allocator`
-	String severity;    // `"error"`, `"warning"`, or `"info"` (budget hints), owned by `SceneLintReport.allocator`
+	String severity;    // `"error"`, `"warning"`, or `"info"` (advisory hints), owned by `SceneLintReport.allocator`
 	String message;     // human-readable explanation, owned by `SceneLintReport.allocator`
 }
 
@@ -857,6 +857,98 @@ fn void push_issue(
 	});
 }
 
+// HDR emissive saturation thresholds: catches colors whose primary channel clips under ACES
+// while secondary channels lift enough to visibly shift hue or wash out toward pastel/white.
+const float EMISSIVE_HDR_MIN_LINEAR @local = 1.5f;
+const double EMISSIVE_HUE_MIN_SAT @local = 0.35;
+const double EMISSIVE_HUE_SHIFT_DEG @local = 8.0;
+const double EMISSIVE_WASHOUT_MIN_SAT @local = 0.50;
+const double EMISSIVE_WASHOUT_DROP @local = 0.25;
+
+struct HueSat @local
+{
+	double hue; // degrees in [0, 360)
+	double sat; // HSV saturation in [0, 1]
+}
+
+// Same Narkowicz ACES filmic curve used by `src/preview/render.c3`.
+fn float aces_channel(float x) @local @inline
+{
+	if (x <= 0.0f) return 0.0f;
+	if (x >= 1e6f) return 1.0f;
+	float num = x * (2.51f * x + 0.03f);
+	float den = x * (2.43f * x + 0.59f) + 0.14f;
+	return math::clamp(num / den, 0.0f, 1.0f);
+}
+
+fn HueSat rgb_to_hue_sat(Vec3f rgb) @local
+{
+	double r = (double)math::clamp(rgb.x, 0.0f, 1.0f);
+	double g = (double)math::clamp(rgb.y, 0.0f, 1.0f);
+	double b = (double)math::clamp(rgb.z, 0.0f, 1.0f);
+	double hi = math::max(r, math::max(g, b));
+	double lo = math::min(r, math::min(g, b));
+	double delta = hi - lo;
+	if (hi <= 1e-9 || delta <= 1e-9) return { .hue = 0.0, .sat = 0.0 };
+
+	double h;
+	if (hi == r)
+	{
+		h = 60.0 * ((g - b) / delta);
+	}
+	else if (hi == g)
+	{
+		h = 60.0 * ((b - r) / delta + 2.0);
+	}
+	else
+	{
+		h = 60.0 * ((r - g) / delta + 4.0);
+	}
+	if (h < 0.0) h += 360.0;
+	if (h >= 360.0) h -= 360.0;
+	return { .hue = h, .sat = delta / hi };
+}
+
+fn void check_emissive_saturation(SceneLintReport* report, String part_name, MaterialDef mat) @local
+{
+	if (!math::is_finite(mat.emissive_strength) || mat.emissive_strength <= 0.0f) return;
+	if (!math::is_finite(mat.emissive.x) || !math::is_finite(mat.emissive.y) || !math::is_finite(mat.emissive.z)) return;
+
+	Vec3f lin = (Vec3f){
+		kmath::srgb_to_linear(mat.emissive.x),
+		kmath::srgb_to_linear(mat.emissive.y),
+		kmath::srgb_to_linear(mat.emissive.z),
+	} * mat.emissive_strength;
+	float max_lin = math::max(lin.x, math::max(lin.y, lin.z));
+	if (!math::is_finite(max_lin) || max_lin <= EMISSIVE_HDR_MIN_LINEAR) return;
+
+	Vec3f out_srgb = {
+		kmath::linear_to_srgb(aces_channel(lin.x)),
+		kmath::linear_to_srgb(aces_channel(lin.y)),
+		kmath::linear_to_srgb(aces_channel(lin.z)),
+	};
+
+	HueSat hs_in = rgb_to_hue_sat(mat.emissive);
+	HueSat hs_out = rgb_to_hue_sat(out_srgb);
+	double raw_dh = math::abs(hs_out.hue - hs_in.hue);
+	double dh = hs_out.sat > 1e-6 ? math::min(raw_dh, 360.0 - raw_dh) : 0.0;
+	double ds = hs_in.sat - hs_out.sat;
+
+	bool hue_shift = hs_in.sat >= EMISSIVE_HUE_MIN_SAT && dh >= EMISSIVE_HUE_SHIFT_DEG;
+	bool washout = hs_in.sat >= EMISSIVE_WASHOUT_MIN_SAT && ds >= EMISSIVE_WASHOUT_DROP;
+	if (!hue_shift && !washout) return;
+
+	double desat_pct = math::max(0.0, ds) * 100.0;
+	String msg = string::tformat(
+		"Material '%s' HDR emissive (peak linear %.2f) shifts hue by %.0f deg / desaturates %.0f%% under ACES tonemapping; lower emissive_strength or zero secondary channels to preserve color",
+		mat.name,
+		(double)max_lin,
+		dh,
+		desat_pct
+	);
+	push_issue(report, part_name, "", "emissive_saturation", "info", msg);
+}
+
 <*
  Inspect all visible parts of `scene` for topology invariants, UV budget, pairwise
  triangle-level contact/intersection/near-gap relations, and ground support.
@@ -1023,6 +1115,7 @@ fn SceneLintReport lint_scene(
 		}
 
 		// 4. Emit per-part issues (filtered by `opts.part_name` when non-empty).
+		bool[] emissive_checked = alloc::new_array(tmem, bool, mat_slots);
 		foreach (&info : report.parts)
 		{
 			if (opts.part_name.len > 0 && info.name != opts.part_name) continue;
@@ -1079,9 +1172,10 @@ fn SceneLintReport lint_scene(
 				);
 				push_issue(&report, info.name, "", "uv_overlap", "warning", msg);
 			}
+			ScenePart* sp = scene.parts.get_ref(info.scene_index);
 			if (total_area > 0.0)
 			{
-				DenseDetail dense = find_dense_detail(&scene.parts.get_ref(info.scene_index).mesh, (double)report.total_tris / total_area);
+				DenseDetail dense = find_dense_detail(&sp.mesh, (double)report.total_tris / total_area);
 				if (dense.pieces > 0 && dense.tris * 5 >= inv.tris)
 				{
 					String msg = string::tformat(
@@ -1093,6 +1187,17 @@ fn SceneLintReport lint_scene(
 						dense.factor
 					);
 					push_issue(&report, info.name, "", "dense_detail", "info", msg);
+				}
+			}
+			foreach (f : sp.mesh.faces)
+			{
+				if (f.count < 3) continue;
+				sz mid = (sz)f.material < scene.materials.len() ? (sz)f.material : 0;
+				if (emissive_checked[mid]) continue;
+				emissive_checked[mid] = true;
+				if (mid < scene.materials.len())
+				{
+					check_emissive_saturation(&report, info.name, scene.materials[mid]);
 				}
 			}
 		}

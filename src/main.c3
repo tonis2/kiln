@@ -24,19 +24,20 @@ Usage:
   kiln --mcp-http <port> [--root DIR]
   kiln eval <file.kiln> [--out out.glb] [--preview out.png] [--view VIEW]
             [--width N] [--height N] [--wireframe] [--merge] [--part NAME]
-            [--collider MODE] [--cull-hidden] [--bake RES] [--ao-samples N]
-            [--ao-in-albedo N] [--channel CH] [--maps-dir DIR] [--preset NAME]
-            [--textures FMT] [--ktx-quality N]
+            [--collider MODE] [--cull-hidden] [--quantize] [--lods N] [--bake RES]
+            [--ao-samples N] [--ao-in-albedo N] [--edge-width M] [--channel CH]
+            [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln build <file.kiln> [same options as eval]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
-              [--cull-hidden] [--preview out.png] [--view VIEW] [--width N] [--height N]
-              [--wireframe] [--bake RES] [--ao-samples N] [--ao-in-albedo N]
-              [--channel CH] [--maps-dir DIR] [--preset NAME] [--textures FMT]
-              [--ktx-quality N]
+              [--cull-hidden] [--quantize] [--lods N] [--preview out.png] [--view VIEW]
+              [--width N] [--height N] [--wireframe] [--bake RES] [--ao-samples N]
+              [--ao-in-albedo N] [--edge-width M] [--channel CH] [--maps-dir DIR]
+              [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln bake <file.kiln> [--out out.glb] [--res 512] [--ao-samples 32] [--ao-in-albedo 0.30]
-            [--collider MODE] [--cull-hidden] [--preview out.png] [--view VIEW]
-            [--width N] [--height N] [--wireframe] [--channel CH] [--maps-dir DIR]
-            [--merge] [--part NAME] [--preset NAME] [--textures FMT] [--ktx-quality N]
+            [--edge-width M] [--collider MODE] [--cull-hidden] [--quantize] [--lods N]
+            [--preview out.png] [--view VIEW] [--width N] [--height N] [--wireframe]
+            [--channel CH] [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME]
+            [--textures FMT] [--ktx-quality N]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|expressions|mcp]
@@ -113,6 +114,22 @@ fn float? parse_unit_float(String raw, String label) @private
 	if (!math::is_finite(parsed) || parsed < 0.0 || parsed > 1.0)
 	{
 		io::eprintfn("error: invalid %s '%s' (expected a number in 0..1)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	return (float)parsed;
+}
+
+fn float? parse_nonneg_float(String raw, String label) @private
+{
+	double? parsed = raw.to_double();
+	if (catch parsed)
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a non-negative number)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	if (!math::is_finite(parsed) || parsed < 0.0)
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a non-negative number)", label, raw);
 		return server::TOOL_BAD_ARGS~;
 	}
 	return (float)parsed;
@@ -261,12 +278,15 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	uint width = 0;
 	uint height = 0;
 	uint bake_res = mode == BAKE ? tex::DEFAULT_BAKE_RES : 0;
+	uint lods = 0;
 	int ao_samples = 32;
 	float ao_in_albedo = 0.30f;
+	float edge_width = 0.0f;
 	int ktx_quality = 90;
 	bool wireframe = false;
 	bool merge = false;
 	bool cull_hidden = false;
+	bool quantize = false;
 
 	for (sz i = 0; i < sub_args.len; i++)
 	{
@@ -322,6 +342,23 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		{
 			cull_hidden = true;
 		}
+		else if (arg == "--quantize")
+		{
+			quantize = true;
+		}
+		else if (arg == "--lods")
+		{
+			String? val = take_flag_value(sub_args, &i, "--lods");
+			if (catch val) return 1;
+			int? n = parse_positive_int(val, "lods");
+			if (catch n) return 1;
+			if (n > (int)tex::MAX_LOD_LEVELS)
+			{
+				io::eprintfn("error: invalid lods '%s' (expected an integer in 1..%d)", val, tex::MAX_LOD_LEVELS);
+				return 1;
+			}
+			lods = (uint)n;
+		}
 		else if (arg == "--part")
 		{
 			String? val = take_flag_value(sub_args, &i, "--part");
@@ -351,6 +388,14 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			float? f = parse_unit_float(val, "ao-in-albedo");
 			if (catch f) return 1;
 			ao_in_albedo = f;
+		}
+		else if (arg == "--edge-width")
+		{
+			String? val = take_flag_value(sub_args, &i, "--edge-width");
+			if (catch val) return 1;
+			float? f = parse_nonneg_float(val, "edge-width");
+			if (catch f) return 1;
+			edge_width = f;
 		}
 		else if (arg == "--channel")
 		{
@@ -503,6 +548,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 				.res = actual_res,
 				.ao_samples = ao_samples > 0 ? (uint)ao_samples : 0,
 				.disable_ao = (ao_samples == 0),
+				.edge_width = edge_width,
 			},
 			.synth = {
 				.ao_in_albedo = ao_in_albedo,
@@ -511,6 +557,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			.merge_all = merge,
 			.override_shader = has_override ? &override_prog : null,
 			.cull_hidden = cull_hidden,
+			.lods = lods,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, &ev.bake_cache, mem);
 		if (catch err = b_res)
@@ -535,6 +582,8 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 				.texture_format = tex_format,
 				.ktx_quality = ktx_quality,
 				.cull_hidden = cull_hidden,
+				.quantize = quantize,
+				.lods = lods,
 			}
 		);
 		if (catch err = stats)

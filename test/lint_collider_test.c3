@@ -1075,3 +1075,191 @@ fn void test_lint_dense_detail_flags_tiny_high_poly_pieces()
 	defer rep2.free();
 	foreach (iss : rep2.issues) test::ne(iss.code, "dense_detail");
 }
+
+macro Vec3f hex_srgb(String hex)
+{
+	Vec4f rgba = kmath::parse_hex_color(hex)!!;
+	return { rgba.x, rgba.y, rgba.z };
+}
+
+fn void test_lint_emissive_saturation_hint()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	mem::@scoped(&tracker)
+	{
+		// 1. Impure bright HDR red (#ff2238 x 2.6): triggers info hint once per material,
+		//    attached to the first matching visible part, and obeys `opts.part_name`.
+		{
+			mesh::Scene scene;
+			scene.init(&tracker);
+			defer scene.free();
+
+			MatId ruby = scene.upsert_material({
+				.name = "chest_ruby",
+				.base_color = { 0.4f, 0.05f, 0.08f, 1.0f },
+				.roughness = 0.2f,
+				.emissive = hex_srgb("#ff2238"),
+				.emissive_strength = 2.6f,
+			});
+
+			PolyMesh gem_a = make_grounded_box(0.5, 0.5, 0.5, dx: 0.0);
+			gem_a.set_material(ruby);
+			PolyMesh gem_b = make_grounded_box(0.5, 0.5, 0.5, dx: 1.5);
+			gem_b.set_material(ruby);
+			PolyMesh plain = make_grounded_box(0.5, 0.5, 0.5, dx: 3.0);
+
+			scene.set_part("gem_a", gem_a);
+			scene.set_part("gem_b", gem_b);
+			scene.set_part("plain", plain);
+
+			SceneLintReport rep = mesh::lint_scene(&scene, mesh::default_lint_options(), &tracker);
+			defer rep.free();
+			test::eq(rep.issues.len(), (sz)1);
+			test::eq(rep.issues[0].code, "emissive_saturation");
+			test::eq(rep.issues[0].severity, "info");
+			test::eq(rep.issues[0].part, "gem_a");
+			test::eq(rep.issues[0].message.contains("chest_ruby"), true);
+
+			// Filtering to `gem_b` attaches the single hint to `gem_b`.
+			LintOptions only_b = mesh::default_lint_options();
+			only_b.part_name = "gem_b";
+			SceneLintReport rep_b = mesh::lint_scene(&scene, only_b, &tracker);
+			defer rep_b.free();
+			test::eq(rep_b.issues.len(), (sz)1);
+			test::eq(rep_b.issues[0].code, "emissive_saturation");
+			test::eq(rep_b.issues[0].severity, "info");
+			test::eq(rep_b.issues[0].part, "gem_b");
+
+			// Filtering to `plain` (default material) emits zero emissive hints.
+			LintOptions only_plain = mesh::default_lint_options();
+			only_plain.part_name = "plain";
+			SceneLintReport rep_plain = mesh::lint_scene(&scene, only_plain, &tracker);
+			defer rep_plain.free();
+			test::eq(rep_plain.issues.len(), (sz)0);
+		}
+
+		// 2. Strong saturation washout (#ff4466 x 4.0 and zero-hue-shift #ff6666 x 6.0).
+		{
+			mesh::Scene scene;
+			scene.init(&tracker);
+			defer scene.free();
+
+			MatId wash_a = scene.upsert_material({
+				.name = "neon_rose",
+				.base_color = { 0.8f, 0.2f, 0.3f, 1.0f },
+				.roughness = 0.3f,
+				.emissive = hex_srgb("#ff4466"),
+				.emissive_strength = 4.0f,
+			});
+			MatId wash_b = scene.upsert_material({
+				.name = "coral_wash",
+				.base_color = { 0.8f, 0.3f, 0.3f, 1.0f },
+				.roughness = 0.3f,
+				.emissive = hex_srgb("#ff6666"),
+				.emissive_strength = 6.0f,
+			});
+
+			PolyMesh pa = make_grounded_box(0.5, 0.5, 0.5, dx: 0.0);
+			pa.set_material(wash_a);
+			PolyMesh pb = make_grounded_box(0.5, 0.5, 0.5, dx: 1.5);
+			pb.set_material(wash_b);
+			scene.set_part("pa", pa);
+			scene.set_part("pb", pb);
+
+			SceneLintReport rep = mesh::lint_scene(&scene, mesh::default_lint_options(), &tracker);
+			defer rep.free();
+			test::eq(rep.issues.len(), (sz)2);
+			test::eq(has_issue(&rep, "pa", "emissive_saturation"), true);
+			test::eq(has_issue(&rep, "pb", "emissive_saturation"), true);
+			foreach (&iss : rep.issues) test::eq(iss.severity, "info");
+		}
+
+		// 3. Zero false positives: pure primary HDR red, SDR emissive, warm white HDR lamp,
+		//    hidden part, unused material, and non-finite/zero strength.
+		{
+			mesh::Scene scene;
+			scene.init(&tracker);
+			defer scene.free();
+
+			MatId pure_red = scene.upsert_material({
+				.name = "pure_red",
+				.base_color = { 0.5f, 0.0f, 0.0f, 1.0f },
+				.roughness = 0.3f,
+				.emissive = hex_srgb("#ff0000"),
+				.emissive_strength = 5.0f,
+			});
+			MatId sdr_red = scene.upsert_material({
+				.name = "sdr_red",
+				.base_color = { 0.5f, 0.0f, 0.05f, 1.0f },
+				.roughness = 0.3f,
+				.emissive = hex_srgb("#8c0010"),
+				.emissive_strength = 1.0f,
+			});
+			MatId warm_lamp = scene.upsert_material({
+				.name = "warm_lamp",
+				.base_color = { 0.9f, 0.8f, 0.7f, 1.0f },
+				.roughness = 0.3f,
+				.emissive = hex_srgb("#ffe0b0"),
+				.emissive_strength = 5.0f,
+			});
+			MatId hidden_mat = scene.upsert_material({
+				.name = "hidden_ruby",
+				.base_color = { 0.5f, 0.1f, 0.1f, 1.0f },
+				.roughness = 0.3f,
+				.emissive = hex_srgb("#ff2238"),
+				.emissive_strength = 2.6f,
+			});
+			(void)scene.upsert_material({
+				.name = "unused_ruby",
+				.base_color = { 0.5f, 0.1f, 0.1f, 1.0f },
+				.roughness = 0.3f,
+				.emissive = hex_srgb("#ff2238"),
+				.emissive_strength = 3.5f,
+			});
+			MatId zero_str = scene.upsert_material({
+				.name = "disabled_glow",
+				.base_color = { 0.5f, 0.1f, 0.1f, 1.0f },
+				.roughness = 0.3f,
+				.emissive = hex_srgb("#ff2238"),
+				.emissive_strength = 0.0f,
+			});
+			MatId nan_str = scene.upsert_material({
+				.name = "nan_glow",
+				.base_color = { 0.5f, 0.1f, 0.1f, 1.0f },
+				.roughness = 0.3f,
+				.emissive = hex_srgb("#ff2238"),
+				.emissive_strength = float::nan,
+			});
+
+			PolyMesh p_pure = make_grounded_box(0.5, 0.5, 0.5, dx: 0.0);
+			p_pure.set_material(pure_red);
+			PolyMesh p_sdr = make_grounded_box(0.5, 0.5, 0.5, dx: 1.5);
+			p_sdr.set_material(sdr_red);
+			PolyMesh p_lamp = make_grounded_box(0.5, 0.5, 0.5, dx: 3.0);
+			p_lamp.set_material(warm_lamp);
+			PolyMesh p_hidden = make_grounded_box(0.5, 0.5, 0.5, dx: 4.5);
+			p_hidden.set_material(hidden_mat);
+			PolyMesh p_zero = make_grounded_box(0.5, 0.5, 0.5, dx: 6.0);
+			p_zero.set_material(zero_str);
+			PolyMesh p_nan = make_grounded_box(0.5, 0.5, 0.5, dx: 7.5);
+			p_nan.set_material(nan_str);
+
+			scene.set_part("p_pure", p_pure);
+			scene.set_part("p_sdr", p_sdr);
+			scene.set_part("p_lamp", p_lamp);
+			scene.set_part("p_hidden", p_hidden, hidden: true);
+			scene.set_part("p_zero", p_zero);
+			scene.set_part("p_nan", p_nan);
+
+			SceneLintReport rep = mesh::lint_scene(&scene, mesh::default_lint_options(), &tracker);
+			defer rep.free();
+			test::eq(rep.issues.len(), (sz)0);
+		}
+	};
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
