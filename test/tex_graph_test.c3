@@ -29,6 +29,13 @@ fn bool pbr_in_range(PbrSample s)
 	if (s.emissive.y < 0.0f || s.emissive.y > 1.0f) return false;
 	if (s.emissive.z < 0.0f || s.emissive.z > 1.0f) return false;
 	if (s.emissive_strength < 0.0f) return false;
+	if (!math::is_finite(s.sheen_color.x) || s.sheen_color.x < 0.0f || s.sheen_color.x > 1.0f) return false;
+	if (!math::is_finite(s.sheen_color.y) || s.sheen_color.y < 0.0f || s.sheen_color.y > 1.0f) return false;
+	if (!math::is_finite(s.sheen_color.z) || s.sheen_color.z < 0.0f || s.sheen_color.z > 1.0f) return false;
+	if (!math::is_finite(s.sheen_roughness) || s.sheen_roughness < 0.0f || s.sheen_roughness > 1.0f) return false;
+	if (!math::is_finite(s.clearcoat) || s.clearcoat < 0.0f || s.clearcoat > 1.0f) return false;
+	if (!math::is_finite(s.clearcoat_roughness) || s.clearcoat_roughness < 0.0f || s.clearcoat_roughness > 1.0f) return false;
+	if (!math::is_finite(s.clearcoat_bump)) return false;
 	return true;
 }
 
@@ -2547,6 +2554,273 @@ fn void test_mat_blend_clone_and_relocation_cell_uv_and_custom_scatter_zero_leak
 		test::le(da, 2);
 		test::le(do_v, 2);
 		test::le(dn, 2);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_sheen_and_clearcoat_fast_path_vs_textured_and_clearcoat_normal()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		BakedMaps maps = kiln_tex_graph_test_helpers::make_front_quad_maps(32, false, &tracker);
+		defer maps.free();
+
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"material sheen_const = pbr(color=\"#445566\", rough=0.85) | sheen(color=\"#d8ccb8\", rough=0.62)\n"
+			"material sheen_var = pbr(color=\"#445566\", rough=0.85)\n"
+			"  | sheen(color=\"#d8ccb8\", rough=clamp(0.45 + bx * 0.40, 0.2, 0.95), mask=smoothstep(0.1, 0.9, by))\n"
+			"material cc_const = pbr(color=\"#881111\", rough=0.35, metal=0.1) | clearcoat(factor=0.85, rough=0.12)\n"
+			"material cc_var = pbr(color=\"#881111\", rough=0.35, metal=0.1)\n"
+			"  | clearcoat(factor=smoothstep(0.1, 0.9, bx), rough=0.06 + by * 0.30, bump=sin(x * 18.0) * 0.08)\n";
+
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		// 1. Constant sheen takes the zero-texture scalar fast path.
+		TexProgram* p_sc = ev.tex_programs.get_ref(ev.scene.mat_map["sheen_const"]!!)!!;
+		test::eq(p_sc.uses_sheen, true);
+		BakedPbrTextures b_sc = tex::synthesize_pbr(&maps, p_sc, { .threads = 2 }, &tracker);
+		defer b_sc.free();
+		test::eq(b_sc.has_sheen, true);
+		test::eq(b_sc.has_sheen_texture, false);
+		test::eq(b_sc.sheen_rgba.len, (sz)0);
+		test::eq_approx(b_sc.sheen_color_factor.x, 216.0 / 255.0, delta: 2e-3);
+		test::eq_approx(b_sc.sheen_color_factor.y, 204.0 / 255.0, delta: 2e-3);
+		test::eq_approx(b_sc.sheen_color_factor.z, 184.0 / 255.0, delta: 2e-3);
+		test::eq_approx(b_sc.sheen_roughness_factor, 0.62, delta: 2e-3);
+
+		// 2. Spatially varying sheen packs a shared RGBA sheen texture (`RGB`=color, `A`=roughness).
+		TexProgram* p_sv = ev.tex_programs.get_ref(ev.scene.mat_map["sheen_var"]!!)!!;
+		test::eq(p_sv.uses_sheen, true);
+		BakedPbrTextures b_sv = tex::synthesize_pbr(&maps, p_sv, { .threads = 2 }, &tracker);
+		defer b_sv.free();
+		test::eq(b_sv.has_sheen, true);
+		test::eq(b_sv.has_sheen_texture, true);
+		test::eq_approx(b_sv.sheen_color_factor.x, 1.0, delta: 1e-5);
+		test::eq_approx(b_sv.sheen_color_factor.y, 1.0, delta: 1e-5);
+		test::eq_approx(b_sv.sheen_color_factor.z, 1.0, delta: 1e-5);
+		test::eq_approx(b_sv.sheen_roughness_factor, 1.0, delta: 1e-5);
+		test::eq(b_sv.sheen_rgba.len, (sz)(32 * 32 * 4));
+		// On make_front_quad_maps, y=2 sits near by~0.92 (mask~1) and y=29 sits near by~0.08 (mask~0).
+		sz top_o4 = ((sz)2 * 32 + 16) * 4;
+		sz bot_o4 = ((sz)29 * 32 + 16) * 4;
+		test::gt((int)b_sv.sheen_rgba[top_o4 + 0], 180);
+		test::gt((int)b_sv.sheen_rgba[top_o4 + 3], 120);
+		test::lt((int)b_sv.sheen_rgba[bot_o4 + 0], 20);
+		test::lt((int)b_sv.sheen_rgba[bot_o4 + 3], 20);
+
+		// 3. Constant clearcoat takes the zero-texture scalar fast path with no clearcoat normal map.
+		TexProgram* p_cc = ev.tex_programs.get_ref(ev.scene.mat_map["cc_const"]!!)!!;
+		test::eq(p_cc.uses_clearcoat, true);
+		test::eq(p_cc.uses_clearcoat_bump, false);
+		BakedPbrTextures b_cc = tex::synthesize_pbr(&maps, p_cc, { .threads = 2 }, &tracker);
+		defer b_cc.free();
+		test::eq(b_cc.has_clearcoat, true);
+		test::eq(b_cc.has_clearcoat_texture, false);
+		test::eq(b_cc.clearcoat_rgb.len, (sz)0);
+		test::eq(b_cc.has_clearcoat_normal, false);
+		test::eq(b_cc.clearcoat_normal_rgb.len, (sz)0);
+		test::eq_approx(b_cc.clearcoat_factor, 0.85, delta: 2e-3);
+		test::eq_approx(b_cc.clearcoat_roughness_factor, 0.12, delta: 2e-3);
+
+		// 4. Spatially varying clearcoat + clearcoat_bump packs RG clearcoat map + tangent clearcoat normal.
+		TexProgram* p_cv = ev.tex_programs.get_ref(ev.scene.mat_map["cc_var"]!!)!!;
+		test::eq(p_cv.uses_clearcoat, true);
+		test::eq(p_cv.uses_clearcoat_bump, true);
+		BakedPbrTextures b_cv = tex::synthesize_pbr(&maps, p_cv, { .bump_strength = 2.0f, .threads = 2 }, &tracker);
+		defer b_cv.free();
+		test::eq(b_cv.has_clearcoat, true);
+		test::eq(b_cv.has_clearcoat_texture, true);
+		test::eq_approx(b_cv.clearcoat_factor, 1.0, delta: 1e-5);
+		test::eq_approx(b_cv.clearcoat_roughness_factor, 1.0, delta: 1e-5);
+		test::eq(b_cv.clearcoat_rgb.len, (sz)(32 * 32 * 3));
+		test::eq(b_cv.has_clearcoat_normal, true);
+		test::eq(b_cv.clearcoat_normal_rgb.len, (sz)(32 * 32 * 3));
+
+		sz left_o3 = ((sz)16 * 32 + 2) * 3;
+		sz right_o3 = ((sz)16 * 32 + 29) * 3;
+		sz top_o3 = ((sz)2 * 32 + 16) * 3;
+		sz bot_o3 = ((sz)29 * 32 + 16) * 3;
+		test::lt((int)b_cv.clearcoat_rgb[left_o3 + 0], 20);
+		test::gt((int)b_cv.clearcoat_rgb[right_o3 + 0], 220);
+		test::gt((int)b_cv.clearcoat_rgb[top_o3 + 1], (int)b_cv.clearcoat_rgb[bot_o3 + 1] + 40);
+		test::eq((int)b_cv.clearcoat_rgb[right_o3 + 2], 0);
+
+		sz non_flat_cc = 0;
+		for (sz i = 0; i < (sz)(32 * 32); i++)
+		{
+			int nx = (int)b_cv.clearcoat_normal_rgb[i * 3 + 0];
+			int ny = (int)b_cv.clearcoat_normal_rgb[i * 3 + 1];
+			if (math::abs(nx - 128) > 2 || math::abs(ny - 128) > 2) non_flat_cc++;
+		}
+		test::gt(non_flat_cc, (sz)100);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_ior_and_unlit_propagation_and_validation_errors()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		BakedMaps maps = kiln_tex_graph_test_helpers::make_front_quad_maps(16, false, &tracker);
+		defer maps.free();
+
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"material sapphire = pbr(color=\"#2244aa\", rough=0.05) | ior(1.77)\n"
+			"material neon_card = pbr(color=\"#ff5500\", rough=0.80) | unlit(true)\n"
+			"material default_ior = pbr(color=\"#888888\", rough=0.50) | ior(1.5)\n"
+			"material flat_glass = color(\"#aaddff\") | roughness(0.05) | ior(1.77) | unlit(true)\n"
+			"material blended_proc {\n"
+			"    sapphire | mat_blend(neon_card, mask=0.5)\n"
+			"}\n"
+			"material blended_flat {\n"
+			"    flat_glass | mat_blend(pbr(color=\"#333333\", rough=0.5), mask=0.5)\n"
+			"}\n";
+
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		// 1. `ior(1.77)` propagates through TexProgram, MaterialDef, and BakedPbrTextures.
+		mesh::MatId id_sap = ev.scene.mat_map["sapphire"]!!;
+		TexProgram* p_sap = ev.tex_programs.get_ref(id_sap)!!;
+		mesh::MaterialDef m_sap = ev.scene.material_of(id_sap);
+		test::eq(p_sap.has_ior, true);
+		test::eq_approx(p_sap.ior, 1.77, delta: 1e-4);
+		test::eq(p_sap.unlit, false);
+		test::eq(m_sap.has_ior, true);
+		test::eq_approx(m_sap.ior, 1.77, delta: 1e-4);
+		test::eq_approx(m_sap.effective_ior(), 1.77, delta: 1e-4);
+		test::eq(m_sap.unlit, false);
+
+		BakedPbrTextures b_sap = tex::synthesize_pbr(&maps, p_sap, { .threads = 1 }, &tracker);
+		defer b_sap.free();
+		test::eq(b_sap.has_ior, true);
+		test::eq_approx(b_sap.ior, 1.77, delta: 1e-4);
+		test::eq(b_sap.unlit, false);
+
+		// Default IOR 1.5 suppresses `has_ior` in BakedPbrTextures to omit redundant glTF extensions.
+		TexProgram* p_def_ior = ev.tex_programs.get_ref(ev.scene.mat_map["default_ior"]!!)!!;
+		BakedPbrTextures b_def_ior = tex::synthesize_pbr(&maps, p_def_ior, { .threads = 1 }, &tracker);
+		defer b_def_ior.free();
+		test::eq(b_def_ior.has_ior, false);
+		test::eq_approx(b_def_ior.ior, 1.5, delta: 1e-4);
+
+		// 2. `unlit(true)` propagates through TexProgram, MaterialDef, and BakedPbrTextures.
+		mesh::MatId id_neon = ev.scene.mat_map["neon_card"]!!;
+		TexProgram* p_neon = ev.tex_programs.get_ref(id_neon)!!;
+		mesh::MaterialDef m_neon = ev.scene.material_of(id_neon);
+		test::eq(p_neon.unlit, true);
+		test::eq(p_neon.has_ior, false);
+		test::eq(m_neon.unlit, true);
+		test::eq(m_neon.has_ior, false);
+		test::eq_approx(m_neon.effective_ior(), 1.5, delta: 1e-4);
+
+		BakedPbrTextures b_neon = tex::synthesize_pbr(&maps, p_neon, { .threads = 1 }, &tracker);
+		defer b_neon.free();
+		test::eq(b_neon.unlit, true);
+		test::eq(b_neon.has_ior, false);
+
+		// 3. Flat material modifiers populate MaterialDef and survive tex_program_from_flat.
+		mesh::MatId id_flat = ev.scene.mat_map["flat_glass"]!!;
+		mesh::MaterialDef m_flat = ev.scene.material_of(id_flat);
+		test::eq(m_flat.has_ior, true);
+		test::eq_approx(m_flat.ior, 1.77, delta: 1e-4);
+		test::eq(m_flat.unlit, true);
+		TexProgram p_from_flat = tex::tex_program_from_flat(m_flat, &tracker);
+		defer p_from_flat.free();
+		test::eq(p_from_flat.has_ior, true);
+		test::eq_approx(p_from_flat.ior, 1.77, delta: 1e-4);
+		test::eq(p_from_flat.unlit, true);
+
+		// 4. `mat_blend` propagates `ior` and `unlit` from both procedural and flat inputs + clone.
+		mesh::MatId id_bp = ev.scene.mat_map["blended_proc"]!!;
+		TexProgram* p_bp = ev.tex_programs.get_ref(id_bp)!!;
+		mesh::MaterialDef m_bp = ev.scene.material_of(id_bp);
+		test::eq(p_bp.has_ior, true);
+		test::eq_approx(p_bp.ior, 1.77, delta: 1e-4);
+		test::eq(p_bp.unlit, true);
+		test::eq(m_bp.has_ior, true);
+		test::eq_approx(m_bp.ior, 1.77, delta: 1e-4);
+		test::eq(m_bp.unlit, true);
+
+		TexProgram bp_clone = p_bp.clone(&tracker);
+		defer bp_clone.free();
+		test::eq(bp_clone.has_ior, true);
+		test::eq_approx(bp_clone.ior, 1.77, delta: 1e-4);
+		test::eq(bp_clone.unlit, true);
+
+		BakedPbrTextures b_bp = tex::synthesize_pbr(&maps, &bp_clone, { .threads = 1 }, &tracker);
+		defer b_bp.free();
+		test::eq(b_bp.has_ior, true);
+		test::eq_approx(b_bp.ior, 1.77, delta: 1e-4);
+		test::eq(b_bp.unlit, true);
+
+		mesh::MatId id_bf = ev.scene.mat_map["blended_flat"]!!;
+		TexProgram* p_bf = ev.tex_programs.get_ref(id_bf)!!;
+		mesh::MaterialDef m_bf = ev.scene.material_of(id_bf);
+		test::eq(p_bf.has_ior, true);
+		test::eq_approx(p_bf.ior, 1.77, delta: 1e-4);
+		test::eq(p_bf.unlit, true);
+		test::eq(m_bf.has_ior, true);
+		test::eq_approx(m_bf.ior, 1.77, delta: 1e-4);
+		test::eq(m_bf.unlit, true);
+
+		// 5. Validation errors for invalid `ior` (< 1.0 or non-constant) in both Tex-Compiler and evaluator.
+		DString err;
+		err.init(&tracker);
+		defer err.free();
+
+		String[4] bad_tex_ior = {
+			"material b1 = pbr(color=\"#888\", ior=0.5)\n",
+			"material b2 = pbr(color=\"#888\") | ior(0.95)\n",
+			"material b3 = pbr(color=\"#888\", ior=1.0 + bx)\n",
+			"material b4 = pbr(color=\"#888\") | ior(1.2 + fbm(4))\n",
+		};
+		foreach (i, src : bad_tex_ior)
+		{
+			err.clear();
+			lang::Program ast = lang::parse_program(src, &tracker, &err)!!;
+			defer ast.free();
+			TexProgram? bad_p = tex::compile_tex_program(
+				&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, &tracker, &err);
+			test::eq(@ok(bad_p), false);
+			assert(err.str_view().contains("1.0"), "Expected >= 1.0 diagnostic for: %s (got: %s)", src, err.str_view());
+			if (i >= 2)
+			{
+				assert(err.str_view().contains("constant"), "Expected constant ior diagnostic for: %s (got: %s)", src, err.str_view());
+			}
+
+			lang::EvalResult ev_bad = ev.eval(src);
+			test::eq(ev_bad.ok, false);
+			assert(ev_bad.error.contains("1.0"), "Expected evaluator ior diagnostic for: %s (got: %s)", src, ev_bad.error);
+			ev_bad.free();
+		}
+
+		// Flat modifier path also rejects ior < 1.0.
+		lang::EvalResult flat_bad = ev.eval("material b_flat = color(\"#888\") | ior(0.5)\n");
+		test::eq(flat_bad.ok, false);
+		assert(flat_bad.error.contains("1.0"), "Expected flat ior >= 1.0 diagnostic (got: %s)", flat_bad.error);
+		flat_bad.free();
 	}
 
 	test::eq(tracker.has_leaks(), false);

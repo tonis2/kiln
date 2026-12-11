@@ -492,7 +492,13 @@ fn bool material_props_equal(MaterialDef a, MaterialDef b) @local
 		&& a.roughness == b.roughness
 		&& a.emissive == b.emissive
 		&& a.emissive_strength == b.emissive_strength
-		&& a.double_sided == b.double_sided;
+		&& a.double_sided == b.double_sided
+		&& a.sheen_color == b.sheen_color
+		&& a.sheen_roughness == b.sheen_roughness
+		&& a.clearcoat == b.clearcoat
+		&& a.clearcoat_roughness == b.clearcoat_roughness
+		&& a.effective_ior() == b.effective_ior()
+		&& a.unlit == b.unlit;
 }
 
 fn bool value_equals(Value* a, Value* b) @local
@@ -1673,11 +1679,17 @@ fn Value? EvalCtx.eval_field(&self, Program* prog, Expr e)
 	{
 		switch (field)
 		{
-			case "metallic":          return val_num((double)target.mat.metallic);
-			case "roughness":         return val_num((double)target.mat.roughness);
-			case "alpha":             return val_num((double)target.mat.base_color.w);
-			case "emissive_strength": return val_num((double)target.mat.emissive_strength);
-			case "double_sided":      return val_bool(target.mat.double_sided);
+			case "metallic":            return val_num((double)target.mat.metallic);
+			case "roughness":           return val_num((double)target.mat.roughness);
+			case "alpha":               return val_num((double)target.mat.base_color.w);
+			case "emissive_strength":   return val_num((double)target.mat.emissive_strength);
+			case "double_sided":        return val_bool(target.mat.double_sided);
+			case "sheen_color":         return val_vec3_tuple({ (double)target.mat.sheen_color.x, (double)target.mat.sheen_color.y, (double)target.mat.sheen_color.z }, self.ev.allocator);
+			case "sheen_roughness":     return val_num((double)target.mat.sheen_roughness);
+			case "clearcoat":           return val_num((double)target.mat.clearcoat);
+			case "clearcoat_roughness": return val_num((double)target.mat.clearcoat_roughness);
+			case "ior":                 return val_num((double)target.mat.effective_ior());
+			case "unlit":               return val_bool(target.mat.unlit);
 			default:
 				self.set_errorf(e.line, e.col, "Unknown material property '.%s'", field);
 				return EVAL_ERROR~;
@@ -2094,6 +2106,10 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "metal":
 		case "alpha":
 		case "double_sided":
+		case "sheen":
+		case "clearcoat":
+		case "ior":
+		case "unlit":
 			return self.eval_material_builtin(prog, e, args, piped);
 
 		case "color":
@@ -2721,6 +2737,32 @@ fn void? EvalCtx.apply_material_kwarg(&self, MaterialDef* mat, String kw, Value*
 			mat.emissive_strength = (float)s;
 		case "double_sided":
 			mat.double_sided = self.expect_bool(v, line, col, "double_sided")!;
+		case "sheen":
+		case "sheen_color":
+			Vec4f sc = self.expect_color(v, line, col, kw)!;
+			mat.sheen_color = { sc.x, sc.y, sc.z };
+		case "sheen_rough":
+		case "sheen_roughness":
+			double sr = self.expect_num(v, line, col, kw)!;
+			mat.sheen_roughness = (float)math::clamp(sr, 0.0, 1.0);
+		case "clearcoat":
+			double cc = self.expect_num(v, line, col, "clearcoat")!;
+			mat.clearcoat = (float)math::clamp(cc, 0.0, 1.0);
+		case "clearcoat_rough":
+		case "clearcoat_roughness":
+			double ccr = self.expect_num(v, line, col, kw)!;
+			mat.clearcoat_roughness = (float)math::clamp(ccr, 0.0, 1.0);
+		case "ior":
+			double ior_v = self.expect_num(v, line, col, "ior")!;
+			if (ior_v < 1.0)
+			{
+				self.set_error(line, col, "ior must be >= 1.0");
+				return EVAL_ERROR~;
+			}
+			mat.ior = (float)ior_v;
+			mat.has_ior = true;
+		case "unlit":
+			mat.unlit = self.expect_bool(v, line, col, "unlit")!;
 		default:
 			self.set_errorf(line, col, "Unknown keyword argument '%s' for '%s'", kw, callee);
 			return EVAL_ERROR~;
@@ -2741,6 +2783,7 @@ fn MaterialDef? find_legacy_preset_def(String name) @local
 				.emissive = { 0, 0, 0 },
 				.emissive_strength = 1.0f,
 				.double_sided = false,
+				.ior = 1.5f,
 			};
 		}
 	}
@@ -2775,6 +2818,11 @@ fn MaterialDef? find_preset_def(String name) @local
 			.emissive = s.emissive,
 			.emissive_strength = s.emissive_strength,
 			.double_sided = false,
+			.sheen_color = s.sheen_color,
+			.sheen_roughness = s.sheen_roughness,
+			.clearcoat = s.clearcoat,
+			.clearcoat_roughness = s.clearcoat_roughness,
+			.ior = 1.5f,
 		};
 	}
 
@@ -3014,10 +3062,17 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 					return true;
 				case "emissive":
 				case "alpha":
+				case "sheen":
 					CallArg[] rargs = prog.call_arg_slice(rhs.call.arg_start, rhs.call.arg_count);
 					foreach (a : rargs)
 					{
 						if (a.name == "mask") return true;
+					}
+				case "clearcoat":
+					CallArg[] rargs = prog.call_arg_slice(rhs.call.arg_start, rhs.call.arg_count);
+					foreach (a : rargs)
+					{
+						if (a.name == "mask" || a.name == "bump" || a.name == "clearcoat_bump") return true;
 					}
 				default:
 					break;
@@ -3064,6 +3119,7 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 					case "seed":
 					case "detail":
 					case "detail_bump":
+					case "clearcoat_bump":
 					case "normal_strength":
 					case "tileable":
 					case "uv_scale":
@@ -3102,6 +3158,13 @@ fn MaterialDef material_def_from_tex_program(String name, tex::TexProgram* prog)
 		.emissive = s.emissive,
 		.emissive_strength = s.emissive_strength,
 		.double_sided = false,
+		.sheen_color = s.sheen_color,
+		.sheen_roughness = s.sheen_roughness,
+		.clearcoat = s.clearcoat,
+		.clearcoat_roughness = s.clearcoat_roughness,
+		.ior = prog.has_ior ? prog.ior : 1.5f,
+		.has_ior = prog.has_ior,
+		.unlit = prog.unlit,
 	};
 
 	// Keep unbaked display factors identical to Phase 1 flat presets for untuned single-layer `preset(...)`.
@@ -3151,14 +3214,14 @@ fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 	DString tex_err;
 	tex_err.tinit();
 
-	// Preserve `double_sided` when aliasing a flat material directly (`material b = a`).
+	// Preserve all flat material fields (including `double_sided`) when aliasing a flat material variable directly (`material b = a`).
 	bool preserve_flat_alias = false;
 	Expr* root_e = prog.expr(stmt.material.value);
-	if (root_e.kind == IDENT)
+	if (root_e.kind == IDENT && self.has_bound_ident(root_e.name))
 	{
 		foreach (&mat : materials)
 		{
-			if (mat.name == root_e.name && mat.prog == null && mat.flat.double_sided)
+			if (mat.name == root_e.name && mat.prog == null)
 			{
 				preserve_flat_alias = true;
 				break;
@@ -3247,9 +3310,14 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 			.emissive = { 0, 0, 0 },
 			.emissive_strength = 1.0f,
 			.double_sided = false,
+			.ior = 1.5f,
 		};
 		bool has_alpha_kw = false;
 		float alpha_override = 1.0f;
+		bool has_sheen_color_kw = false;
+		bool has_sheen_rough_kw = false;
+		bool has_cc_kw = false;
+		bool has_cc_rough_kw = false;
 		sz pos = 0;
 
 		foreach (arg : args)
@@ -3277,9 +3345,15 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 			else
 			{
 				self.apply_material_kwarg(&mat, arg.name, &v, arg.line, arg.col, name)!;
+				if (arg.name == "sheen" || arg.name == "sheen_color") has_sheen_color_kw = true;
+				if (arg.name == "sheen_rough" || arg.name == "sheen_roughness") has_sheen_rough_kw = true;
+				if (arg.name == "clearcoat") has_cc_kw = true;
+				if (arg.name == "clearcoat_rough" || arg.name == "clearcoat_roughness") has_cc_rough_kw = true;
 			}
 		}
 		if (has_alpha_kw) mat.base_color.w = alpha_override;
+		if (has_sheen_color_kw && !has_sheen_rough_kw) mat.sheen_roughness = 0.5f;
+		if (has_cc_kw && !has_cc_rough_kw) mat.clearcoat_roughness = 0.08f;
 		return val_mat(mat, self.ev.allocator);
 	}
 
@@ -3343,6 +3417,12 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 		bool modified = false;
 		bool has_alpha_kw = false;
 		float alpha_override = 1.0f;
+		bool had_sheen_before = mat.sheen_color.x > 1e-4f || mat.sheen_color.y > 1e-4f || mat.sheen_color.z > 1e-4f;
+		bool had_cc_before = mat.clearcoat > 1e-4f;
+		bool has_sheen_color_kw = false;
+		bool has_sheen_rough_kw = false;
+		bool has_cc_kw = false;
+		bool has_cc_rough_kw = false;
 
 		foreach (i, arg : args)
 		{
@@ -3357,11 +3437,17 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 			else
 			{
 				self.apply_material_kwarg(&mat, arg.name, &v, arg.line, arg.col, "preset")!;
+				if (arg.name == "sheen" || arg.name == "sheen_color") has_sheen_color_kw = true;
+				if (arg.name == "sheen_rough" || arg.name == "sheen_roughness") has_sheen_rough_kw = true;
+				if (arg.name == "clearcoat") has_cc_kw = true;
+				if (arg.name == "clearcoat_rough" || arg.name == "clearcoat_roughness") has_cc_rough_kw = true;
 			}
 			modified = true;
 		}
 
 		if (has_alpha_kw) mat.base_color.w = alpha_override;
+		if (has_sheen_color_kw && !has_sheen_rough_kw && !had_sheen_before && mat.sheen_roughness <= 1e-4f) mat.sheen_roughness = 0.5f;
+		if (has_cc_kw && !has_cc_rough_kw && !had_cc_before) mat.clearcoat_roughness = 0.08f;
 		if (modified) mat.name = {};
 		return val_mat(mat, self.ev.allocator);
 	}
@@ -3471,6 +3557,244 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 			self.set_error(e.line, e.col, "emissive() requires at least a color or strength");
 			return EVAL_ERROR~;
 		}
+		return val_mat(mat, self.ev.allocator);
+	}
+
+	if (name == "sheen")
+	{
+		bool had_sheen = mat.sheen_color.x > 1e-4f || mat.sheen_color.y > 1e-4f || mat.sheen_color.z > 1e-4f;
+		bool has_color = false;
+		bool has_rough = false;
+		sz pos = 0;
+		foreach (i, arg : rest)
+		{
+			Value tmp;
+			defer tmp.free();
+			Value* vp;
+			if (i == 0 && have_first_val)
+			{
+				vp = &first_val;
+			}
+			else
+			{
+				tmp = self.eval_expr(prog, arg.value)!;
+				vp = &tmp;
+			}
+
+			if (arg.name.len == 0)
+			{
+				switch (pos)
+				{
+					case 0:
+						Vec4f c = self.expect_color(vp, arg.line, arg.col, "sheen color")!;
+						mat.sheen_color = { c.x, c.y, c.z };
+						has_color = true;
+					case 1:
+						double r = self.expect_num(vp, arg.line, arg.col, "sheen roughness")!;
+						mat.sheen_roughness = (float)math::clamp(r, 0.0, 1.0);
+						has_rough = true;
+					default:
+						self.set_error(arg.line, arg.col, "Too many positional arguments for sheen()");
+						return EVAL_ERROR~;
+				}
+				pos++;
+			}
+			else if (arg.name == "color" || arg.name == "sheen_color")
+			{
+				Vec4f c = self.expect_color(vp, arg.line, arg.col, "sheen color")!;
+				mat.sheen_color = { c.x, c.y, c.z };
+				has_color = true;
+			}
+			else if (arg.name == "rough" || arg.name == "roughness" || arg.name == "sheen_rough" || arg.name == "sheen_roughness")
+			{
+				double r = self.expect_num(vp, arg.line, arg.col, "sheen roughness")!;
+				mat.sheen_roughness = (float)math::clamp(r, 0.0, 1.0);
+				has_rough = true;
+			}
+			else
+			{
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sheen'", arg.name);
+				return EVAL_ERROR~;
+			}
+		}
+		if (!has_color && !has_rough)
+		{
+			self.set_error(e.line, e.col, "sheen() requires at least a color or roughness");
+			return EVAL_ERROR~;
+		}
+		if (has_color && !has_rough && !had_sheen && mat.sheen_roughness <= 1e-4f)
+		{
+			mat.sheen_roughness = 0.5f;
+		}
+		return val_mat(mat, self.ev.allocator);
+	}
+
+	if (name == "clearcoat")
+	{
+		bool had_cc = mat.clearcoat > 1e-4f;
+		bool has_factor = false;
+		bool has_rough = false;
+		sz pos = 0;
+		foreach (i, arg : rest)
+		{
+			Value tmp;
+			defer tmp.free();
+			Value* vp;
+			if (i == 0 && have_first_val)
+			{
+				vp = &first_val;
+			}
+			else
+			{
+				tmp = self.eval_expr(prog, arg.value)!;
+				vp = &tmp;
+			}
+
+			if (arg.name.len == 0)
+			{
+				switch (pos)
+				{
+					case 0:
+						double f = self.expect_num(vp, arg.line, arg.col, "clearcoat")!;
+						mat.clearcoat = (float)math::clamp(f, 0.0, 1.0);
+						has_factor = true;
+					case 1:
+						double r = self.expect_num(vp, arg.line, arg.col, "clearcoat roughness")!;
+						mat.clearcoat_roughness = (float)math::clamp(r, 0.0, 1.0);
+						has_rough = true;
+					default:
+						self.set_error(arg.line, arg.col, "Too many positional arguments for clearcoat()");
+						return EVAL_ERROR~;
+				}
+				pos++;
+			}
+			else if (arg.name == "factor" || arg.name == "clearcoat")
+			{
+				double f = self.expect_num(vp, arg.line, arg.col, "clearcoat")!;
+				mat.clearcoat = (float)math::clamp(f, 0.0, 1.0);
+				has_factor = true;
+			}
+			else if (arg.name == "rough" || arg.name == "roughness" || arg.name == "clearcoat_rough" || arg.name == "clearcoat_roughness")
+			{
+				double r = self.expect_num(vp, arg.line, arg.col, "clearcoat roughness")!;
+				mat.clearcoat_roughness = (float)math::clamp(r, 0.0, 1.0);
+				has_rough = true;
+			}
+			else
+			{
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'clearcoat'", arg.name);
+				return EVAL_ERROR~;
+			}
+		}
+		if (!has_factor) mat.clearcoat = 1.0f;
+		if (!has_rough && !had_cc) mat.clearcoat_roughness = 0.08f;
+		return val_mat(mat, self.ev.allocator);
+	}
+
+	if (name == "ior")
+	{
+		bool has_val = false;
+		sz pos = 0;
+		foreach (i, arg : rest)
+		{
+			Value tmp;
+			defer tmp.free();
+			Value* vp;
+			if (i == 0 && have_first_val)
+			{
+				vp = &first_val;
+			}
+			else
+			{
+				tmp = self.eval_expr(prog, arg.value)!;
+				vp = &tmp;
+			}
+
+			if (arg.name.len == 0)
+			{
+				if (pos > 0 || has_val) return self.arity_err(e, "ior", "1");
+				double v = self.expect_num(vp, arg.line, arg.col, "ior")!;
+				if (v < 1.0)
+				{
+					self.set_error(arg.line, arg.col, "ior must be >= 1.0");
+					return EVAL_ERROR~;
+				}
+				mat.ior = (float)v;
+				mat.has_ior = true;
+				has_val = true;
+				pos++;
+			}
+			else if (arg.name == "value" || arg.name == "ior")
+			{
+				if (has_val)
+				{
+					self.set_error(arg.line, arg.col, "Duplicate value argument for 'ior'");
+					return EVAL_ERROR~;
+				}
+				double v = self.expect_num(vp, arg.line, arg.col, "ior")!;
+				if (v < 1.0)
+				{
+					self.set_error(arg.line, arg.col, "ior must be >= 1.0");
+					return EVAL_ERROR~;
+				}
+				mat.ior = (float)v;
+				mat.has_ior = true;
+				has_val = true;
+			}
+			else
+			{
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'ior'", arg.name);
+				return EVAL_ERROR~;
+			}
+		}
+		if (!has_val) return self.arity_err(e, "ior", "1");
+		return val_mat(mat, self.ev.allocator);
+	}
+
+	if (name == "unlit")
+	{
+		bool has_val = false;
+		bool flag = true;
+		sz pos = 0;
+		foreach (i, arg : rest)
+		{
+			Value tmp;
+			defer tmp.free();
+			Value* vp;
+			if (i == 0 && have_first_val)
+			{
+				vp = &first_val;
+			}
+			else
+			{
+				tmp = self.eval_expr(prog, arg.value)!;
+				vp = &tmp;
+			}
+
+			if (arg.name.len == 0)
+			{
+				if (pos > 0 || has_val) return self.arity_err(e, "unlit", "0 or 1");
+				flag = self.expect_bool(vp, arg.line, arg.col, "unlit")!;
+				has_val = true;
+				pos++;
+			}
+			else if (arg.name == "value" || arg.name == "unlit")
+			{
+				if (has_val)
+				{
+					self.set_error(arg.line, arg.col, "Duplicate value argument for 'unlit'");
+					return EVAL_ERROR~;
+				}
+				flag = self.expect_bool(vp, arg.line, arg.col, "unlit")!;
+				has_val = true;
+			}
+			else
+			{
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'unlit'", arg.name);
+				return EVAL_ERROR~;
+			}
+		}
+		mat.unlit = flag;
 		return val_mat(mat, self.ev.allocator);
 	}
 
@@ -5433,6 +5757,13 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 		}
 	}
 
+	bool had_sheen_before = mat.sheen_color.x > 1e-4f || mat.sheen_color.y > 1e-4f || mat.sheen_color.z > 1e-4f;
+	bool had_cc_before = mat.clearcoat > 1e-4f;
+	bool has_sheen_color_kw = false;
+	bool has_sheen_rough_kw = false;
+	bool has_cc_kw = false;
+	bool has_cc_rough_kw = false;
+
 	foreach (arg : args)
 	{
 		if (arg.name.len == 0 || arg.name == "faces") continue;
@@ -5446,9 +5777,15 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 		else
 		{
 			self.apply_material_kwarg(&mat, arg.name, &v, arg.line, arg.col, "mat")!;
+			if (arg.name == "sheen" || arg.name == "sheen_color") has_sheen_color_kw = true;
+			if (arg.name == "sheen_rough" || arg.name == "sheen_roughness") has_sheen_rough_kw = true;
+			if (arg.name == "clearcoat") has_cc_kw = true;
+			if (arg.name == "clearcoat_rough" || arg.name == "clearcoat_roughness") has_cc_rough_kw = true;
 		}
 	}
 	if (has_alpha_kw) mat.base_color.w = alpha_override;
+	if (has_sheen_color_kw && !has_sheen_rough_kw && !had_sheen_before && mat.sheen_roughness <= 1e-4f) mat.sheen_roughness = 0.5f;
+	if (has_cc_kw && !has_cc_rough_kw && !had_cc_before) mat.clearcoat_roughness = 0.08f;
 
 	MatId mat_id;
 	if (reuse_existing)

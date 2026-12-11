@@ -44,8 +44,9 @@ material vermilion_lacquer {
     height=h,
     seed=3
   )
-    | layer(color="#8f4625", rough=0.56, metal=0.0, bump=-0.015, mask=edge_m, opacity=0.66)
-    | layer(color="#2c0704", rough=0.74, metal=0.0, mask=drip_m, opacity=0.54, color_blend="multiply")
+    | clearcoat(factor=0.88, rough=0.08 + mottle * 0.06)
+    | layer(color="#8f4625", rough=0.56, metal=0.0, clearcoat=0.0, bump=-0.015, mask=edge_m, opacity=0.66)
+    | layer(color="#2c0704", rough=0.74, metal=0.0, clearcoat=0.0, mask=drip_m, opacity=0.54, color_blend="multiply")
 }
 
 material dark_lacquer {
@@ -71,8 +72,9 @@ material dark_lacquer {
     height=h,
     seed=7
   )
-    | layer(color="#556070", rough=0.22, metal=0.72, bump=-0.010, mask=edge_m, opacity=0.72)
-    | layer(color="#090b0f", rough=0.84, metal=0.06, mask=crev_m, opacity=0.80, color_blend="multiply")
+    | clearcoat(factor=0.78, rough=0.10 + mottle * 0.08)
+    | layer(color="#556070", rough=0.22, metal=0.72, clearcoat=0.0, bump=-0.010, mask=edge_m, opacity=0.72)
+    | layer(color="#090b0f", rough=0.84, metal=0.06, clearcoat=0.0, mask=crev_m, opacity=0.80, color_blend="multiply")
 }
 
 material gilded_bronze {

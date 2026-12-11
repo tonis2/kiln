@@ -68,16 +68,21 @@ struct TexImage
 <* Single-sample procedural PBR surface output before PNG packing. *>
 struct PbrSample
 {
-	Vec3f albedo;           // display sRGB color in `[0, 1]`
-	float alpha;            // opacity in `[0, 1]`
-	float roughness;        // PBR roughness in `[0.02, 1.0]`
-	float metallic;         // PBR metalness in `[0, 1]`
-	float ao;               // final AO in `[0, 1]`
-	float height;           // scalar micro-height feeding finite-difference tangent normal map
-	float detail_bump;      // high-frequency micro-detail bump combined over macro `height` normal via RNM
-	float normal_strength;  // per-texel normal map strength multiplier (`<= 0` or default `1.0`)
-	Vec3f emissive;         // display sRGB emissive color in `[0, 1]`
-	float emissive_strength;// emissive multiplier (`0` when unlit)
+	Vec3f albedo;               // display sRGB color in `[0, 1]`
+	float alpha;                // opacity in `[0, 1]`
+	float roughness;            // PBR roughness in `[0.02, 1.0]`
+	float metallic;             // PBR metalness in `[0, 1]`
+	float ao;                   // final AO in `[0, 1]`
+	float height;               // scalar micro-height feeding finite-difference tangent normal map
+	float detail_bump;          // high-frequency micro-detail bump combined over macro `height` normal via RNM
+	float normal_strength;      // per-texel normal map strength multiplier (`<= 0` or default `1.0`)
+	Vec3f emissive;             // display sRGB emissive color in `[0, 1]`
+	float emissive_strength;    // emissive multiplier (`0` when unlit)
+	Vec3f sheen_color;          // display sRGB sheen color in `[0, 1]` (`{0, 0, 0}` disables sheen)
+	float sheen_roughness;      // sheen roughness in `[0, 1]`
+	float clearcoat;            // clearcoat intensity in `[0, 1]` (`0` disables clearcoat)
+	float clearcoat_roughness;  // clearcoat roughness in `[0, 1]`
+	float clearcoat_bump;       // scalar micro-height feeding optional clearcoat normal map
 }
 
 <* Optional per-material KTX2 compression preference applied when exporting with `--textures ktx2`. *>
@@ -105,7 +110,22 @@ struct BakedPbrTextures
 	Vec2f uv_scale;         // glTF `KHR_texture_transform` scale (`{ 1, 1 }` = identity)
 	Vec2f uv_offset;        // glTF `KHR_texture_transform` offset (`{ 0, 0 }` = identity)
 	float uv_rot;           // glTF `KHR_texture_transform` rotation in radians (`0` = identity)
-	KtxHint ktx_hint;       // optional per-material KTX2 codec hint (`AUTO`, `UASTC`, or `ETC1S`)
+	KtxHint ktx_hint;           // optional per-material KTX2 codec hint (`AUTO`, `UASTC`, or `ETC1S`)
+	bool has_sheen;             // true when sheen is active (constant factors or `sheen_rgba`)
+	bool has_sheen_texture;     // true when `sheen_rgba` carries spatially varying sheen
+	Vec3f sheen_color_factor;   // display sRGB `[0, 1]` when constant; `{1, 1, 1}` when textured
+	float sheen_roughness_factor; // `[0, 1]` when constant; `1.0` when textured
+	char[] sheen_rgba;          // optional shared RGBA8 (`RGB`=sRGB sheen color, `A`=linear sheen roughness)
+	bool has_clearcoat;         // true when clearcoat is active (constant factors or `clearcoat_rgb`)
+	bool has_clearcoat_texture; // true when `clearcoat_rgb` carries spatially varying clearcoat
+	float clearcoat_factor;     // `[0, 1]` when constant; `1.0` when textured
+	float clearcoat_roughness_factor; // `[0, 1]` when constant; `1.0` when textured
+	char[] clearcoat_rgb;       // optional shared linear RGB8 (`R`=factor, `G`=roughness, `B`=0)
+	bool has_clearcoat_normal;  // true when `clearcoat_normal_rgb` carries non-flat clearcoat normals
+	char[] clearcoat_normal_rgb;// optional OpenGL tangent-space clearcoat normal RGB8
+	bool has_ior;               // true when explicit non-default IOR was authored
+	float ior;                  // dielectric index of refraction (default `1.5`)
+	bool unlit;                 // `KHR_materials_unlit` shadeless flag
 }
 
 <*
@@ -250,6 +270,9 @@ fn void BakedPbrTextures.free(&self)
 	if (self.orm_rgb.len > 0) alloc::free(self.allocator, self.orm_rgb);
 	if (self.normal_rgb.len > 0) alloc::free(self.allocator, self.normal_rgb);
 	if (self.emissive_rgb.len > 0) alloc::free(self.allocator, self.emissive_rgb);
+	if (self.sheen_rgba.len > 0) alloc::free(self.allocator, self.sheen_rgba);
+	if (self.clearcoat_rgb.len > 0) alloc::free(self.allocator, self.clearcoat_rgb);
+	if (self.clearcoat_normal_rgb.len > 0) alloc::free(self.allocator, self.clearcoat_normal_rgb);
 	*self = {};
 }
 

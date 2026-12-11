@@ -365,6 +365,8 @@ enum TexLayerKind : char
 	PANEL_LINES,
 	EMISSIVE,
 	ALPHA,
+	SHEEN,
+	CLEARCOAT,
 	IMAGE,
 	MAT_COPY,
 	MAT_BLEND,
@@ -423,6 +425,16 @@ struct TexLayer
 	TexExprRef ao;
 	<* Emissive intensity (`strength` / `emissive_strength`). *>
 	TexExprRef emissive_strength;
+	<* Display sRGB sheen color (`sheen` / `sheen_color`). *>
+	TexColorVal sheen_color;
+	<* Sheen roughness (`sheen_rough` / `sheen_roughness`). *>
+	TexExprRef sheen_rough;
+	<* Clearcoat intensity (`clearcoat` / `factor`). *>
+	TexExprRef clearcoat;
+	<* Clearcoat roughness (`clearcoat_rough` / `clearcoat_roughness`). *>
+	TexExprRef clearcoat_rough;
+	<* Clearcoat micro-height feeding optional clearcoat normal map (`clearcoat_bump` / `bump`). *>
+	TexExprRef clearcoat_bump;
 	<* Pattern frequency or preset scale (`scale`). *>
 	TexExprRef scale;
 	<* Secondary pattern parameter (`pos` for stripe, `mortar` for bricks, `gap` for hex, `width` for panel_lines). *>
@@ -480,6 +492,18 @@ struct TexProgram
 	bool uses_detail_bump;
 	<* True when any stage assigns `normal_strength`, enabling per-texel normal scaling. *>
 	bool uses_normal_strength;
+	<* True when any stage assigns sheen properties, enabling sheen evaluation/packing. *>
+	bool uses_sheen;
+	<* True when any stage assigns clearcoat properties, enabling clearcoat evaluation/packing. *>
+	bool uses_clearcoat;
+	<* True when any stage assigns clearcoat micro-height, enabling clearcoat normal synthesis. *>
+	bool uses_clearcoat_bump;
+	<* True when an explicit dielectric IOR was specified on the material. *>
+	bool has_ior;
+	<* Dielectric index of refraction (`>= 1.0`, default `1.5`). *>
+	float ior;
+	<* True for `KHR_materials_unlit` shadeless output. *>
+	bool unlit;
 	<* True when baked as a seamless repeating 2D tile instead of UV-space geometry maps. *>
 	bool tileable;
 	<* glTF `KHR_texture_transform` UV scale (`{ 1, 1 }` = identity). *>
@@ -502,6 +526,7 @@ fn void TexProgram.init(&self, Allocator allocator)
 {
 	*self = {};
 	self.allocator = allocator;
+	self.ior = 1.5f;
 	self.uv_scale = { 1.0f, 1.0f };
 	self.code.init(allocator);
 	self.layers.init(allocator);
@@ -566,6 +591,12 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.uses_thickness = self.uses_thickness;
 	copy.uses_detail_bump = self.uses_detail_bump;
 	copy.uses_normal_strength = self.uses_normal_strength;
+	copy.uses_sheen = self.uses_sheen;
+	copy.uses_clearcoat = self.uses_clearcoat;
+	copy.uses_clearcoat_bump = self.uses_clearcoat_bump;
+	copy.has_ior = self.has_ior;
+	copy.ior = self.has_ior ? self.ior : (self.ior > 0.0f ? self.ior : 1.5f);
+	copy.unlit = self.unlit;
 	copy.tileable = self.tileable;
 	copy.uv_scale = (self.uv_scale.x != 0.0f || self.uv_scale.y != 0.0f) ? self.uv_scale : (Vec2f){ 1.0f, 1.0f };
 	copy.uv_offset = self.uv_offset;
@@ -641,6 +672,35 @@ fn TexProgram tex_program_from_flat(mesh::MaterialDef mat, Allocator allocator =
 		};
 		layer.emissive_strength = { .valid = true, .is_const = true, .const_val = mat.emissive_strength };
 	}
+	bool has_sheen = mat.sheen_color.x > 1e-6f || mat.sheen_color.y > 1e-6f || mat.sheen_color.z > 1e-6f;
+	if (has_sheen || mat.sheen_roughness > 1e-6f)
+	{
+		if (has_sheen)
+		{
+			layer.sheen_color = {
+				.valid = true,
+				.const_color = { mat.sheen_color.x, mat.sheen_color.y, mat.sheen_color.z, 1.0f },
+			};
+		}
+		layer.sheen_rough = { .valid = true, .is_const = true, .const_val = mat.sheen_roughness };
+		prog.uses_sheen = true;
+	}
+	bool has_cc = mat.clearcoat > 1e-6f;
+	if (has_cc || mat.clearcoat_roughness > 1e-6f)
+	{
+		if (has_cc)
+		{
+			layer.clearcoat = { .valid = true, .is_const = true, .const_val = mat.clearcoat };
+		}
+		layer.clearcoat_rough = { .valid = true, .is_const = true, .const_val = mat.clearcoat_roughness };
+		prog.uses_clearcoat = true;
+	}
+	if (mat.has_ior)
+	{
+		prog.has_ior = true;
+		prog.ior = mat.ior;
+	}
+	prog.unlit = mat.unlit;
 	prog.layers.push(layer);
 	return prog;
 }
@@ -2427,6 +2487,29 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 					float es = eval_scalar_ref(self, layer.emissive_strength, ctx, &vm, 1.0f);
 					blend_emissive_hdr(s, { ec.x, ec.y, ec.z }, es, 1.0f);
 				}
+				if (layer.sheen_color.valid)
+				{
+					Vec4f sc = eval_color_val(self, &layer.sheen_color, ctx, &vm, { 0, 0, 0, 1 });
+					s.sheen_color = clamp_rgb({ sc.x, sc.y, sc.z });
+					s.sheen_roughness = math::clamp(eval_scalar_ref(self, layer.sheen_rough, ctx, &vm, 0.5f), 0.0f, 1.0f);
+				}
+				else if (layer.sheen_rough.valid)
+				{
+					s.sheen_roughness = math::clamp(eval_scalar_ref(self, layer.sheen_rough, ctx, &vm, 0.0f), 0.0f, 1.0f);
+				}
+				if (layer.clearcoat.valid)
+				{
+					s.clearcoat = math::clamp(eval_scalar_ref(self, layer.clearcoat, ctx, &vm, 0.0f), 0.0f, 1.0f);
+					s.clearcoat_roughness = math::clamp(eval_scalar_ref(self, layer.clearcoat_rough, ctx, &vm, 0.08f), 0.0f, 1.0f);
+				}
+				else if (layer.clearcoat_rough.valid)
+				{
+					s.clearcoat_roughness = math::clamp(eval_scalar_ref(self, layer.clearcoat_rough, ctx, &vm, 0.0f), 0.0f, 1.0f);
+				}
+				if (layer.clearcoat_bump.valid)
+				{
+					s.clearcoat_bump = eval_scalar_ref(self, layer.clearcoat_bump, ctx, &vm, 0.0f);
+				}
 
 			case BASE_PRESET:
 				PresetParams pp = layer.preset;
@@ -2475,6 +2558,11 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				s.detail_bump = kmath::lerp_f(s.detail_bump, src.detail_bump, w);
 				s.normal_strength = math::clamp(kmath::lerp_f(s.normal_strength, src.normal_strength, w), 0.0f, 8.0f);
 				blend_emissive_hdr(s, src.emissive, src.emissive_strength, w);
+				s.sheen_color = s.sheen_color.lerp(clamp_rgb(src.sheen_color), w);
+				s.sheen_roughness = math::clamp(kmath::lerp_f(s.sheen_roughness, src.sheen_roughness, w), 0.0f, 1.0f);
+				s.clearcoat = math::clamp(kmath::lerp_f(s.clearcoat, src.clearcoat, w), 0.0f, 1.0f);
+				s.clearcoat_roughness = math::clamp(kmath::lerp_f(s.clearcoat_roughness, src.clearcoat_roughness, w), 0.0f, 1.0f);
+				s.clearcoat_bump = kmath::lerp_f(s.clearcoat_bump, src.clearcoat_bump, w);
 
 			case LAYER:
 				float raw_m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f)
@@ -2550,6 +2638,30 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 					Vec4f ec = eval_color_val(self, &layer.color_b, ctx, &vm, { 0, 0, 0, 1 });
 					float es = eval_scalar_ref(self, layer.emissive_strength, ctx, &vm, 1.0f);
 					blend_emissive_hdr(s, { ec.x, ec.y, ec.z }, es, w);
+				}
+				if (layer.sheen_color.valid)
+				{
+					Vec4f sc = eval_color_val(self, &layer.sheen_color, ctx, &vm, { s.sheen_color.x, s.sheen_color.y, s.sheen_color.z, 1.0f });
+					s.sheen_color = s.sheen_color.lerp(clamp_rgb({ sc.x, sc.y, sc.z }), w);
+				}
+				if (layer.sheen_rough.valid)
+				{
+					float sr = math::clamp(eval_scalar_ref(self, layer.sheen_rough, ctx, &vm, s.sheen_roughness), 0.0f, 1.0f);
+					s.sheen_roughness = kmath::lerp_f(s.sheen_roughness, sr, w);
+				}
+				if (layer.clearcoat.valid)
+				{
+					float cc = math::clamp(eval_scalar_ref(self, layer.clearcoat, ctx, &vm, s.clearcoat), 0.0f, 1.0f);
+					s.clearcoat = kmath::lerp_f(s.clearcoat, cc, w);
+				}
+				if (layer.clearcoat_rough.valid)
+				{
+					float ccr = math::clamp(eval_scalar_ref(self, layer.clearcoat_rough, ctx, &vm, s.clearcoat_roughness), 0.0f, 1.0f);
+					s.clearcoat_roughness = kmath::lerp_f(s.clearcoat_roughness, ccr, w);
+				}
+				if (layer.clearcoat_bump.valid)
+				{
+					s.clearcoat_bump += eval_scalar_ref(self, layer.clearcoat_bump, ctx, &vm, 0.0f) * w;
 				}
 
 			case BUMP:
@@ -2794,6 +2906,46 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				float a = math::clamp(eval_scalar_ref(self, layer.alpha, ctx, &vm, 1.0f), 0.0f, 1.0f);
 				s.alpha = kmath::lerp_f(s.alpha, a, m);
 
+			case SHEEN:
+				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
+				if (m <= 1e-6f) break;
+				TexColorVal* sc_ref = layer.sheen_color.valid ? &layer.sheen_color : &layer.color_a;
+				bool had_sheen = s.sheen_color.x > 1e-4f || s.sheen_color.y > 1e-4f || s.sheen_color.z > 1e-4f;
+				if (sc_ref.valid)
+				{
+					Vec4f sc = eval_color_val(self, sc_ref, ctx, &vm, { 1, 1, 1, 1 });
+					s.sheen_color = s.sheen_color.lerp(clamp_rgb({ sc.x, sc.y, sc.z }), m);
+				}
+				if (layer.sheen_rough.valid)
+				{
+					float sr = math::clamp(eval_scalar_ref(self, layer.sheen_rough, ctx, &vm, 0.5f), 0.0f, 1.0f);
+					s.sheen_roughness = kmath::lerp_f(s.sheen_roughness, sr, m);
+				}
+				else if (sc_ref.valid && !had_sheen && s.sheen_roughness <= 1e-4f)
+				{
+					s.sheen_roughness = kmath::lerp_f(s.sheen_roughness, 0.5f, m);
+				}
+
+			case CLEARCOAT:
+				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
+				if (m <= 1e-6f) break;
+				bool had_cc = s.clearcoat > 1e-4f;
+				float cc = math::clamp(eval_scalar_ref(self, layer.clearcoat, ctx, &vm, 1.0f), 0.0f, 1.0f);
+				s.clearcoat = kmath::lerp_f(s.clearcoat, cc, m);
+				if (layer.clearcoat_rough.valid)
+				{
+					float ccr = math::clamp(eval_scalar_ref(self, layer.clearcoat_rough, ctx, &vm, 0.08f), 0.0f, 1.0f);
+					s.clearcoat_roughness = kmath::lerp_f(s.clearcoat_roughness, ccr, m);
+				}
+				else if (!had_cc)
+				{
+					s.clearcoat_roughness = kmath::lerp_f(s.clearcoat_roughness, 0.08f, m);
+				}
+				if (layer.clearcoat_bump.valid)
+				{
+					s.clearcoat_bump += eval_scalar_ref(self, layer.clearcoat_bump, ctx, &vm, 0.0f) * m;
+				}
+
 			case IMAGE:
 				float base_m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
 				if (base_m <= 1e-6f) break;
@@ -2836,5 +2988,10 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 	if (!math::is_finite(out.height)) out.height = 0.0f;
 	if (!math::is_finite(out.detail_bump)) out.detail_bump = 0.0f;
 	out.normal_strength = math::is_finite(out.normal_strength) ? math::clamp(out.normal_strength, 0.0f, 8.0f) : 1.0f;
+	out.sheen_color = clamp_rgb(out.sheen_color);
+	out.sheen_roughness = math::is_finite(out.sheen_roughness) ? math::clamp(out.sheen_roughness, 0.0f, 1.0f) : 0.0f;
+	out.clearcoat = math::is_finite(out.clearcoat) ? math::clamp(out.clearcoat, 0.0f, 1.0f) : 0.0f;
+	out.clearcoat_roughness = math::is_finite(out.clearcoat_roughness) ? math::clamp(out.clearcoat_roughness, 0.0f, 1.0f) : 0.0f;
+	if (!math::is_finite(out.clearcoat_bump)) out.clearcoat_bump = 0.0f;
 	return out;
 }

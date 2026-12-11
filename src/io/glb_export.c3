@@ -3,10 +3,12 @@
 
  `kiln` uses native right-handed Y-up coordinates in meters, matching glTF 2.0 directly.
  Unbaked materials are converted from display sRGB to linear light and emitted only when
- referenced by exported primitives. When a `BakedScene` is attached, per-part PBR maps
- (albedo, shared ORM occlusion/metallic-roughness, OpenGL tangent-space normal, and optional
- emissive) plus `TEXCOORD_0` and MikkTSpace `TANGENT` attributes are embedded as core glTF PNG
- or `KHR_texture_basisu` KTX2 textures.
+ referenced by exported primitives, including Khronos PBR extensions
+ (`KHR_materials_emissive_strength`, `KHR_materials_sheen`, `KHR_materials_clearcoat`,
+ `KHR_materials_ior`, and `KHR_materials_unlit`). When a `BakedScene` is attached, per-part
+ PBR maps (albedo, shared ORM, OpenGL tangent-space normal, and optional emissive, sheen,
+ clearcoat, and clearcoat-normal maps) plus `TEXCOORD_0` and MikkTSpace `TANGENT` attributes
+ are embedded as core glTF PNG or `KHR_texture_basisu` KTX2 textures.
 *>
 module kiln::glb;
 
@@ -34,7 +36,7 @@ excuse INVALID_TEXTURE_FORMAT;
 enum TextureFormat : char
 {
 	PNG,        // Lossless adaptive-filtered PNG (core glTF 2.0, default)
-	KTX2,       // Smart KHR_texture_basisu hybrid: ETC1S for albedo/emissive, UASTC+Zstd for normal/ORM (respects material ktx= hint)
+	KTX2,       // Smart KHR_texture_basisu hybrid: ETC1S for albedo/emissive, UASTC+Zstd for normal/ORM/sheen/clearcoat (respects material ktx= hint)
 	KTX2_UASTC, // UASTC 4x4 + Zstd for every map (highest fidelity, fast encode)
 	KTX2_ETC1S, // ETC1S + BasisLZ for every map (smallest download size)
 }
@@ -165,21 +167,65 @@ fn uint resolve_material(
 	};
 	if (em.x > 0.0f || em.y > 0.0f || em.z > 0.0f)
 	{
-		// Core glTF emissiveFactor is bounded to [0, 1]; scale down by peak to keep hue for HDR values.
 		float strength = def.emissive_strength > 0.0f ? def.emissive_strength : 1.0f;
-		em = em * strength;
-		float peak = math::max(em.x, math::max(em.y, em.z));
-		if (peak > 1.0f) em = em / peak;
-		em = {
-			math::clamp(em.x, 0.0f, 1.0f),
-			math::clamp(em.y, 0.0f, 1.0f),
-			math::clamp(em.z, 0.0f, 1.0f),
-		};
-		builder.set_material_maps(gltf_mat, emissive_factor: em);
+		if (strength > 1.0f)
+		{
+			em = {
+				math::clamp(em.x, 0.0f, 1.0f),
+				math::clamp(em.y, 0.0f, 1.0f),
+				math::clamp(em.z, 0.0f, 1.0f),
+			};
+			builder.set_material_maps(gltf_mat, emissive_factor: em);
+			builder.set_material_emissive_strength(gltf_mat, strength);
+		}
+		else
+		{
+			em = em * strength;
+			em = {
+				math::clamp(em.x, 0.0f, 1.0f),
+				math::clamp(em.y, 0.0f, 1.0f),
+				math::clamp(em.z, 0.0f, 1.0f),
+			};
+			builder.set_material_maps(gltf_mat, emissive_factor: em);
+		}
 	}
 
 	mat_remap[key] = (int)gltf_mat;
 	stats.materials++;
+
+	if (def.unlit)
+	{
+		// Per KHR_materials_unlit, unlit materials omit lighting extensions.
+		builder.set_material_unlit(gltf_mat, true);
+		return gltf_mat;
+	}
+
+	if (def.has_ior && def.ior >= 0.0f && math::abs(def.ior - 1.5f) > 1e-5f)
+	{
+		builder.set_material_ior(gltf_mat, def.ior);
+	}
+	if (def.sheen_color.x > 1e-5f || def.sheen_color.y > 1e-5f || def.sheen_color.z > 1e-5f)
+	{
+		Vec3 lin_sheen = {
+			kmath::srgb_to_linear(def.sheen_color.x),
+			kmath::srgb_to_linear(def.sheen_color.y),
+			kmath::srgb_to_linear(def.sheen_color.z),
+		};
+		builder.set_material_sheen(
+			gltf_mat,
+			color_factor: lin_sheen,
+			roughness_factor: math::clamp(def.sheen_roughness, 0.0f, 1.0f)
+		);
+	}
+	if (def.clearcoat > 1e-5f)
+	{
+		builder.set_material_clearcoat(
+			gltf_mat,
+			factor: math::clamp(def.clearcoat, 0.0f, 1.0f),
+			roughness_factor: math::clamp(def.clearcoat_roughness, 0.0f, 1.0f)
+		);
+	}
+
 	return gltf_mat;
 }
 
@@ -189,6 +235,9 @@ enum MapRole : char @private
 	ORM,
 	NORMAL,
 	EMISSIVE,
+	SHEEN,
+	CLEARCOAT,
+	CLEARCOAT_NORMAL,
 }
 
 struct TexEncodeOpts @private
@@ -214,6 +263,9 @@ fn uint resolve_ktx_codec(TextureFormat fmt, tex::KtxHint hint, MapRole role) @p
 					{
 						case NORMAL:
 						case ORM:
+						case SHEEN:
+						case CLEARCOAT:
+						case CLEARCOAT_NORMAL:
 							return basis::UASTC_4X4;
 						case ALBEDO:
 						case EMISSIVE:
@@ -295,8 +347,8 @@ fn uint? add_encoded_texture(
 		}
 	}
 
-	bool is_srgb = (role == ALBEDO || role == EMISSIVE);
-	bool is_normal = (role == NORMAL);
+	bool is_srgb = (role == ALBEDO || role == EMISSIVE || role == SHEEN);
+	bool is_normal = (role == NORMAL || role == CLEARCOAT_NORMAL);
 	mipgen::Options[1] mips = { { .srgb = is_srgb, .renormalize = is_normal } };
 	uint basis_fmt = resolve_ktx_codec(enc.format, hint, role);
 	CInt quality = (CInt)(enc.ktx_quality > 0 ? math::clamp(enc.ktx_quality, 1, 100) : 90);
@@ -514,6 +566,128 @@ fn uint? emit_baked_material(
 		emissive_factor: emissive_factor,
 		metallic_roughness: orm_ref
 	);
+
+	if (has_emissive && btex.emissive_strength > 1.0f + 1e-4f)
+	{
+		builder.set_material_emissive_strength(gltf_mat, btex.emissive_strength);
+	}
+
+	if (btex.unlit)
+	{
+		// Per KHR_materials_unlit, unlit materials omit lighting extensions and their maps.
+		builder.set_material_unlit(gltf_mat, true);
+		stats.materials++;
+		return gltf_mat;
+	}
+
+	if (btex.has_ior && btex.ior >= 0.0f && math::abs(btex.ior - 1.5f) > 1e-5f)
+	{
+		builder.set_material_ior(gltf_mat, btex.ior);
+	}
+
+	if (btex.has_sheen)
+	{
+		if (btex.has_sheen_texture && btex.sheen_rgba.len >= pixel_count * 4)
+		{
+			image::Image sheen_img = {
+				.width = btex.width,
+				.height = btex.height,
+				.bit_depth = 8,
+				.format = RGBA,
+				.pixels = btex.sheen_rgba,
+			};
+			// Preserve alpha (linear sheen roughness) alongside sRGB RGB sheen color.
+			uint sheen_tex = add_encoded_texture(
+				builder,
+				string::tformat("%s_sheen", mat_label),
+				&sheen_img,
+				btex.ktx_hint,
+				SHEEN,
+				samp,
+				enc,
+				force_opaque: false)!;
+			WriteTextureRef sheen_ref = texture_ref_transformed(sheen_tex, btex);
+			builder.set_material_sheen(
+				gltf_mat,
+				color_factor: { 1.0f, 1.0f, 1.0f },
+				color_texture: sheen_ref,
+				roughness_factor: 1.0f,
+				roughness_texture: sheen_ref
+			);
+		}
+		else
+		{
+			Vec3 lin_sheen = {
+				kmath::srgb_to_linear(btex.sheen_color_factor.x),
+				kmath::srgb_to_linear(btex.sheen_color_factor.y),
+				kmath::srgb_to_linear(btex.sheen_color_factor.z),
+			};
+			builder.set_material_sheen(
+				gltf_mat,
+				color_factor: lin_sheen,
+				roughness_factor: math::clamp(btex.sheen_roughness_factor, 0.0f, 1.0f)
+			);
+		}
+	}
+
+	if (btex.has_clearcoat)
+	{
+		WriteTextureRef cc_ref = gltf::NO_TEXTURE_REF;
+		float cc_factor = math::clamp(btex.clearcoat_factor, 0.0f, 1.0f);
+		float cc_rough = math::clamp(btex.clearcoat_roughness_factor, 0.0f, 1.0f);
+		if (btex.has_clearcoat_texture && btex.clearcoat_rgb.len >= pixel_count * 3)
+		{
+			image::Image cc_img = {
+				.width = btex.width,
+				.height = btex.height,
+				.bit_depth = 8,
+				.format = RGB,
+				.pixels = btex.clearcoat_rgb,
+			};
+			uint cc_tex = add_encoded_texture(
+				builder,
+				string::tformat("%s_clearcoat", mat_label),
+				&cc_img,
+				btex.ktx_hint,
+				CLEARCOAT,
+				samp,
+				enc)!;
+			cc_ref = texture_ref_transformed(cc_tex, btex);
+			cc_factor = 1.0f;
+			cc_rough = 1.0f;
+		}
+
+		WriteTextureRef cc_norm_ref = gltf::NO_TEXTURE_REF;
+		if (btex.has_clearcoat_normal && btex.clearcoat_normal_rgb.len >= pixel_count * 3)
+		{
+			image::Image cc_norm_img = {
+				.width = btex.width,
+				.height = btex.height,
+				.bit_depth = 8,
+				.format = RGB,
+				.pixels = btex.clearcoat_normal_rgb,
+			};
+			uint cc_norm_tex = add_encoded_texture(
+				builder,
+				string::tformat("%s_clearcoat_normal", mat_label),
+				&cc_norm_img,
+				btex.ktx_hint,
+				CLEARCOAT_NORMAL,
+				samp,
+				enc)!;
+			cc_norm_ref = texture_ref_transformed(cc_norm_tex, btex);
+		}
+
+		builder.set_material_clearcoat(
+			gltf_mat,
+			factor: cc_factor,
+			texture: cc_ref,
+			roughness_factor: cc_rough,
+			roughness_texture: cc_ref,
+			normal_texture: cc_norm_ref,
+			normal_scale: 1.0f
+		);
+	}
 
 	stats.materials++;
 	return gltf_mat;
@@ -1037,7 +1211,8 @@ fn void? write_glb_file(String path, char[] data) @private
 
  When `opts.baked` is non-null, exports baked triangulated meshes with `TEXCOORD_0` and
  MikkTSpace `TANGENT` attributes plus embedded PNG or KTX2 (`KHR_texture_basisu`) PBR textures
- (albedo, packed ORM, OpenGL tangent-space normal, and optional emissive).
+ (albedo, packed ORM, OpenGL tangent-space normal, and optional emissive, sheen, clearcoat,
+ and clearcoat-normal maps) and Khronos PBR material extensions.
 
  @param [&in] scene : "Scene to export"
  @param path : "Destination `.glb` file path"

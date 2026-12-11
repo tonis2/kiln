@@ -18,6 +18,13 @@ fn bool pbr_in_range(PbrSample s)
 	if (!math::is_finite(s.roughness) || s.roughness < 0.02f || s.roughness > 1.0f) return false;
 	if (!math::is_finite(s.metallic) || s.metallic < 0.0f || s.metallic > 1.0f) return false;
 	if (!math::is_finite(s.ao) || s.ao < 0.0f || s.ao > 1.0f) return false;
+	if (!math::is_finite(s.sheen_color.x) || s.sheen_color.x < 0.0f || s.sheen_color.x > 1.0f) return false;
+	if (!math::is_finite(s.sheen_color.y) || s.sheen_color.y < 0.0f || s.sheen_color.y > 1.0f) return false;
+	if (!math::is_finite(s.sheen_color.z) || s.sheen_color.z < 0.0f || s.sheen_color.z > 1.0f) return false;
+	if (!math::is_finite(s.sheen_roughness) || s.sheen_roughness < 0.0f || s.sheen_roughness > 1.0f) return false;
+	if (!math::is_finite(s.clearcoat) || s.clearcoat < 0.0f || s.clearcoat > 1.0f) return false;
+	if (!math::is_finite(s.clearcoat_roughness) || s.clearcoat_roughness < 0.0f || s.clearcoat_roughness > 1.0f) return false;
+	if (!math::is_finite(s.clearcoat_bump)) return false;
 	return true;
 }
 
@@ -969,4 +976,233 @@ fn void test_diving_helmet_materials_compile_and_tileable_oak_seamless()
 	test::le(da, 2);
 	test::le(do_v, 2);
 	test::le(dn, 2);
+}
+
+fn void test_std_materials_woven_cloth_sheen_and_weathering_clearcoat_strip()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"import \"std/materials.kiln\"\n"
+			"material cloth = smart_woven_cloth(base_color=\"#4b5a68\", scale=18.0, stitch=1, wear=0.25, seed=3)\n"
+			"material cc_chip = pbr(color=\"#224477\", rough=0.30, metal=0.0, clearcoat=0.90, clearcoat_rough=0.06, height=0.50)\n"
+			"  | smart_edge_chip(level=0.50, contrast=0.74, seed=6)\n"
+			"material cc_grime = pbr(color=\"#c8c4bc\", rough=0.30, metal=0.0, clearcoat=0.90, clearcoat_rough=0.06, height=0.50)\n"
+			"  | smart_grime(amount=0.55, reach=0.24, color=\"#1a1712\", seed=8)\n"
+			"material cc_rust = pbr(color=\"#8a929a\", rough=0.25, metal=0.95, clearcoat=0.90, clearcoat_rough=0.06, height=0.45)\n"
+			"  | smart_rust(amount=0.55, drips_amt=0.45, scale=10.0, contrast=0.78, seed=4)\n"
+			"material cc_moss = pbr(color=\"#88847c\", rough=0.40, metal=0.0, clearcoat=0.90, clearcoat_rough=0.06, height=bx)\n"
+			"  | smart_moss(amount=0.55, scale=11.0, contrast=0.80, seed=2)\n";
+
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "%s", res.error);
+		res.free();
+
+		// 1. smart_woven_cloth synthesizes spatially varying KHR_materials_sheen with finite channels.
+		TexProgram* p_cloth = ev.tex_programs.get_ref(ev.scene.mat_map["cloth"]!!)!!;
+		test::eq(p_cloth.uses_sheen, true);
+
+		bool saw_cloth_sheen = false;
+		for (int iy = 0; iy < 6; iy++)
+		{
+			for (int ix = 0; ix < 6; ix++)
+			{
+				EvalCtx ctx = {
+					.pos = { ((float)ix + 0.35f) / 6.0f, 0.0f, ((float)iy + 0.42f) / 6.0f },
+					.bbox = { 0.5f, 0.5f, 0.5f },
+					.normal = { 0, 1, 0 },
+					.bent_normal = { 0, 1, 0 },
+					.ao = 1.0f,
+					.tile_mode = true,
+				};
+				PbrSample s = p_cloth.eval(&ctx);
+				assert(kiln_std_materials_test_helpers::pbr_in_range(s), "smart_woven_cloth sample invalid");
+				if (s.sheen_color.x > 0.15f && s.sheen_roughness > 0.20f) saw_cloth_sheen = true;
+			}
+		}
+		test::eq(saw_cloth_sheen, true);
+
+		BakedPbrTextures cloth_tex = tex::synthesize_tileable_pbr(p_cloth, 64, { .bump_strength = 2.0f, .threads = 2 }, &tracker);
+		defer cloth_tex.free();
+		test::eq(cloth_tex.has_sheen, true);
+		test::eq(cloth_tex.has_sheen_texture, true);
+		test::eq(cloth_tex.has_clearcoat, false);
+		test::eq(cloth_tex.sheen_rgba.len, (sz)(64 * 64 * 4));
+
+		int sr_min = 255;
+		int sr_max = 0;
+		int sa_min = 255;
+		int sa_max = 0;
+		sz px_count = (sz)cloth_tex.width * (sz)cloth_tex.height;
+		for (sz i = 0; i < px_count; i++)
+		{
+			int r = (int)cloth_tex.sheen_rgba[i * 4 + 0];
+			int a = (int)cloth_tex.sheen_rgba[i * 4 + 3];
+			if (r < sr_min) sr_min = r;
+			if (r > sr_max) sr_max = r;
+			if (a < sa_min) sa_min = a;
+			if (a > sa_max) sa_max = a;
+		}
+		test::ge(sr_max - sr_min, 40);
+		test::ge(sa_max - sa_min, 40);
+
+		// 2. smart_edge_chip strips clearcoat on chipped convex edges while leaving flat faces glossy.
+		TexProgram* p_chip = ev.tex_programs.get_ref(ev.scene.mat_map["cc_chip"]!!)!!;
+		EvalCtx c_chip_flat = { .pos = { 0.41f, 0.29f, 0.33f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .curvature = 0.0f, .edge_wear = 0.0f };
+		EvalCtx c_chip_edge = { .pos = { 0.41f, 0.29f, 0.33f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .curvature = 0.95f, .edge_wear = 0.95f };
+		PbrSample sc_flat = p_chip.eval(&c_chip_flat);
+		PbrSample sc_edge = p_chip.eval(&c_chip_edge);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(sc_flat), "cc_chip flat invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(sc_edge), "cc_chip edge invalid");
+		test::ge(sc_flat.clearcoat, 0.85f);
+		test::lt(sc_edge.clearcoat, 0.15f);
+
+		// 3. smart_grime strips clearcoat on lower-Y splash and occluded crevices.
+		TexProgram* p_grime = ev.tex_programs.get_ref(ev.scene.mat_map["cc_grime"]!!)!!;
+		EvalCtx c_gr_clean = { .pos = { 0.22f, 0.77f, 0.41f }, .bbox = { 0.5f, 0.85f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .cavity = 0.0f };
+		EvalCtx c_gr_gnd   = { .pos = { 0.22f, 0.03f, 0.41f }, .bbox = { 0.5f, 0.02f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .cavity = 0.0f };
+		EvalCtx c_gr_crev  = { .pos = { 0.22f, 0.77f, 0.41f }, .bbox = { 0.5f, 0.85f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 0.15f, .cavity = 0.85f };
+		PbrSample sg_clean = p_grime.eval(&c_gr_clean);
+		PbrSample sg_gnd = p_grime.eval(&c_gr_gnd);
+		PbrSample sg_crev = p_grime.eval(&c_gr_crev);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(sg_clean), "cc_grime clean invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(sg_gnd), "cc_grime ground invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(sg_crev), "cc_grime crevice invalid");
+		test::ge(sg_clean.clearcoat, 0.85f);
+		test::lt(sg_gnd.clearcoat, sg_clean.clearcoat - 0.35f);
+		test::lt(sg_crev.clearcoat, sg_clean.clearcoat - 0.35f);
+
+		// 4. smart_rust strips clearcoat in corroded crevices.
+		TexProgram* p_rust = ev.tex_programs.get_ref(ev.scene.mat_map["cc_rust"]!!)!!;
+		EvalCtx c_rust_flat = { .pos = { 0.28f, 0.37f, 0.19f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .cavity = 0.0f };
+		EvalCtx c_rust_crev = { .pos = { 0.28f, 0.37f, 0.19f }, .normal = { 0, 0, 1 }, .ao = 0.15f, .cavity = 0.85f };
+		PbrSample sr_flat = p_rust.eval(&c_rust_flat);
+		PbrSample sr_crev = p_rust.eval(&c_rust_crev);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(sr_flat), "cc_rust flat invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(sr_crev), "cc_rust crevice invalid");
+		test::gt(sr_flat.clearcoat, sr_crev.clearcoat + 0.50f);
+		test::lt(sr_crev.clearcoat, 0.15f);
+
+		// 5. smart_moss adds velvet sheen and strips clearcoat where moss covers the surface.
+		TexProgram* p_moss = ev.tex_programs.get_ref(ev.scene.mat_map["cc_moss"]!!)!!;
+		EvalCtx c_moss_low = { .pos = { 0.33f, 0.44f, 0.22f }, .bbox = { 0.05f, 0.5f, 0.5f }, .normal = { 0, 1, 0 }, .bent_normal = { 0, 1, 0 }, .ao = 0.55f, .cavity = 0.45f };
+		EvalCtx c_moss_hi  = { .pos = { 0.33f, 0.44f, 0.22f }, .bbox = { 0.95f, 0.5f, 0.5f }, .normal = { 0, 1, 0 }, .bent_normal = { 0, 1, 0 }, .ao = 1.00f, .cavity = 0.00f };
+		PbrSample sm_low = p_moss.eval(&c_moss_low);
+		PbrSample sm_hi = p_moss.eval(&c_moss_hi);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(sm_low), "cc_moss low invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(sm_hi), "cc_moss hi invalid");
+		test::lt(sm_low.clearcoat, 0.25f);
+		test::gt(sm_hi.clearcoat, sm_low.clearcoat + 0.35f);
+		test::gt(sm_low.sheen_color.y, 0.25f);
+		test::gt(sm_low.sheen_roughness, 0.40f);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_builtin_presets_sheen_and_clearcoat_synthesis()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		BakedMaps maps = kiln_std_materials_test_helpers::make_baked_cube_maps(64, &tracker);
+		defer maps.free();
+
+		// 1. FABRIC preset: non-zero warm yarn sheen attenuated in grimy crevices + textured sheen map.
+		PresetParams fab = tex::default_preset_params(FABRIC);
+		fab.grime = 0.85f;
+		EvalCtx c_fab_clean = { .pos = { 0.31f, 0.47f, 0.23f }, .bbox = { 0.5f, 0.5f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .edge_wear = 0.0f, .cavity = 0.0f };
+		EvalCtx c_fab_grimy = { .pos = { 0.31f, 0.47f, 0.23f }, .bbox = { 0.5f, 0.5f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 0.10f, .edge_wear = 0.0f, .cavity = 0.95f, .curvature = -0.6f };
+		PbrSample sf_clean = tex::eval_preset(&c_fab_clean, &fab);
+		PbrSample sf_grimy = tex::eval_preset(&c_fab_grimy, &fab);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(sf_clean), "fabric clean invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(sf_grimy), "fabric grimy invalid");
+		test::gt(sf_clean.sheen_color.x, 0.20f);
+		test::gt(sf_clean.sheen_color.y, 0.20f);
+		test::gt(sf_clean.sheen_color.z, 0.20f);
+		test::ge(sf_clean.sheen_roughness, 0.42f);
+		test::le(sf_clean.sheen_roughness, 0.92f);
+		test::lt(sf_grimy.sheen_color.x, sf_clean.sheen_color.x - 0.05f);
+
+		TexProgram fab_prog = tex::tex_program_from_preset(tex::default_preset_params(FABRIC), &tracker);
+		defer fab_prog.free();
+		BakedPbrTextures fab_tex = tex::synthesize_pbr(&maps, &fab_prog, { .bump_strength = 2.0f, .threads = 2 }, &tracker);
+		defer fab_tex.free();
+		test::eq(fab_tex.has_sheen, true);
+		test::eq(fab_tex.has_sheen_texture, true);
+		test::eq(fab_tex.has_clearcoat, false);
+		test::eq(fab_tex.sheen_rgba.len, (sz)(64 * 64 * 4));
+
+		// 2. RALLY_PAINT preset: glossy automotive clearcoat + orange-peel normal stripped by chips and mud.
+		PresetParams rp = tex::default_preset_params(RALLY_PAINT);
+		rp.wear = 0.85f;
+		rp.grime = 0.85f;
+		EvalCtx c_rp_clean = { .pos = { 0.31f, 0.72f, 0.23f }, .bbox = { 0.5f, 0.85f, 0.5f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .edge_wear = 0.0f, .cavity = 0.0f, .curvature = 0.0f };
+		EvalCtx c_rp_chip  = { .pos = { 0.31f, 0.72f, 0.23f }, .bbox = { 0.5f, 0.85f, 0.5f }, .normal = { 0, 1, 0 }, .ao = 1.0f, .edge_wear = 1.0f, .cavity = 0.0f, .curvature = 0.95f };
+		EvalCtx c_rp_mud   = { .pos = { 0.31f, 0.04f, 0.23f }, .bbox = { 0.5f, 0.02f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 0.40f, .edge_wear = 0.0f, .cavity = 0.85f, .curvature = -0.3f };
+		PbrSample srp_clean = tex::eval_preset(&c_rp_clean, &rp);
+		PbrSample srp_chip = tex::eval_preset(&c_rp_chip, &rp);
+		PbrSample srp_mud = tex::eval_preset(&c_rp_mud, &rp);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(srp_clean), "rally clean invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(srp_chip), "rally chip invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(srp_mud), "rally mud invalid");
+		test::eq_approx(srp_clean.clearcoat, 0.92, delta: 1e-4);
+		test::ge(srp_clean.clearcoat_roughness, 0.04f);
+		test::le(srp_clean.clearcoat_roughness, 0.45f);
+		test::lt(srp_chip.clearcoat, 0.05f);
+		test::eq_approx(srp_chip.clearcoat_bump, 0.0, delta: 1e-4);
+		test::lt(srp_mud.clearcoat, 0.15f);
+
+		TexProgram rp_prog = tex::tex_program_from_preset(tex::default_preset_params(RALLY_PAINT), &tracker);
+		defer rp_prog.free();
+		BakedPbrTextures rp_tex = tex::synthesize_pbr(&maps, &rp_prog, { .bump_strength = 2.0f, .threads = 2 }, &tracker);
+		defer rp_tex.free();
+		test::eq(rp_tex.has_clearcoat, true);
+		test::eq(rp_tex.has_clearcoat_texture, true);
+		test::eq(rp_tex.has_clearcoat_normal, true);
+		test::eq(rp_tex.clearcoat_rgb.len, (sz)(64 * 64 * 3));
+		test::eq(rp_tex.clearcoat_normal_rgb.len, (sz)(64 * 64 * 3));
+
+		// 3. OAK_WOOD preset: satin varnish clearcoat stripped on worn edges and dirty crevices.
+		PresetParams oak = tex::default_preset_params(OAK_WOOD);
+		oak.wear = 0.85f;
+		oak.grime = 0.85f;
+		EvalCtx c_oak_clean = { .pos = { 0.18f, 0.50f, 0.22f }, .bbox = { 0.5f, 0.5f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .edge_wear = 0.0f, .cavity = 0.0f, .curvature = 0.0f };
+		EvalCtx c_oak_worn  = { .pos = { 0.18f, 0.50f, 0.22f }, .bbox = { 0.5f, 0.5f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 1.0f, .edge_wear = 1.0f, .cavity = 0.0f, .curvature = 0.95f };
+		EvalCtx c_oak_dirty = { .pos = { 0.18f, 0.50f, 0.22f }, .bbox = { 0.5f, 0.5f, 0.5f }, .normal = { 0, 0, 1 }, .ao = 0.10f, .edge_wear = 0.0f, .cavity = 0.95f, .curvature = -0.6f };
+		PbrSample soak_clean = tex::eval_preset(&c_oak_clean, &oak);
+		PbrSample soak_worn = tex::eval_preset(&c_oak_worn, &oak);
+		PbrSample soak_dirty = tex::eval_preset(&c_oak_dirty, &oak);
+		assert(kiln_std_materials_test_helpers::pbr_in_range(soak_clean), "oak clean invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(soak_worn), "oak worn invalid");
+		assert(kiln_std_materials_test_helpers::pbr_in_range(soak_dirty), "oak dirty invalid");
+		test::ge(soak_clean.clearcoat, 0.12f);
+		test::le(soak_clean.clearcoat, 0.37f);
+		test::ge(soak_clean.clearcoat_roughness, 0.18f);
+		test::le(soak_clean.clearcoat_roughness, 0.55f);
+		test::lt(soak_worn.clearcoat, soak_clean.clearcoat * 0.20f);
+		test::lt(soak_dirty.clearcoat, soak_clean.clearcoat * 0.65f);
+
+		TexProgram oak_prog = tex::tex_program_from_preset(tex::default_preset_params(OAK_WOOD), &tracker);
+		defer oak_prog.free();
+		BakedPbrTextures oak_tex = tex::synthesize_pbr(&maps, &oak_prog, { .bump_strength = 2.0f, .threads = 2 }, &tracker);
+		defer oak_tex.free();
+		test::eq(oak_tex.has_clearcoat, true);
+		test::eq(oak_tex.has_clearcoat_texture, true);
+		test::eq(oak_tex.has_clearcoat_normal, false);
+		test::eq(oak_tex.has_sheen, false);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
 }

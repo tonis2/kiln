@@ -1,14 +1,62 @@
+module kiln_glb_test_helpers;
+
+import std::collections::object;
+import std::encoding::json;
+import std::io::file;
+import gltf;
+
+fn Object* parse_glb_json(String path, Allocator allocator)
+{
+	char[] raw = file::load(allocator, path)!!;
+	defer alloc::free(allocator, raw);
+	assert(raw.len >= 28, "GLB file too short");
+	assert(raw[:4] == "glTF", "Bad GLB magic");
+	uint json_len = (uint)raw[12] | ((uint)raw[13] << 8) | ((uint)raw[14] << 16) | ((uint)raw[15] << 24);
+	assert(raw[16:4] == "JSON", "Expected JSON chunk");
+	assert((sz)20 + (sz)json_len <= raw.len, "Truncated GLB JSON chunk");
+	return json::parse(allocator, (String)raw[20:(sz)json_len])!!;
+}
+
+fn bool json_array_has_string(Object* root, String key, String want)
+{
+	Object*? arr = root.get(key);
+	if (catch arr) return false;
+	for (sz i = 0; i < arr.get_len(); i++)
+	{
+		if (try s = arr.get_string_at(i))
+		{
+			if (s == want) return true;
+		}
+	}
+	return false;
+}
+
+fn gltf::Material* find_gltf_material(gltf::Gltf* doc, String name)
+{
+	foreach (&m : doc.materials)
+	{
+		if (m.name == name) return m;
+	}
+	return null;
+}
+
 module kiln_glb_test @test;
 
 import std::core::test;
 import std::io::file;
 import std::collections::list;
+import std::collections::object;
 import std::math;
 import std::math::vector;
 import gltf;
+import image;
+import image::png;
 import kiln::glb;
 import kiln::kmath;
+import kiln::lang;
 import kiln::mesh;
+import kiln::tex;
+import kiln_glb_test_helpers;
 
 macro PolyMesh make_box(Vec3d center, double half, MatId mat_a, MatId mat_b, bool add_uvs)
 {
@@ -232,6 +280,7 @@ fn void test_export_multi_part_multi_material()
 	test::eq_approx(mat_brick.baseColorFactor.w, 1.0f, delta: 1e-5);
 	test::eq_approx(mat_brick.metallicFactor, 0.05f, delta: 1e-5);
 	test::eq_approx(mat_brick.roughnessFactor, 0.85f, delta: 1e-5);
+	test::eq_approx(mat_brick.emissiveStrength, 1.0f, delta: 1e-5);
 
 	gltf::Material mat_glass = stream.gltf.materials[prim_a1.attributes["material"]!!];
 	test::eq(mat_glass.name, "glass");
@@ -248,6 +297,7 @@ fn void test_export_multi_part_multi_material()
 	test::eq_approx(mat_lamp.emissiveFactor.x, 1.0f, delta: 1e-5);
 	test::eq_approx(mat_lamp.emissiveFactor.y, kmath::srgb_to_linear(0.5f), delta: 1e-5);
 	test::eq_approx(mat_lamp.emissiveFactor.z, kmath::srgb_to_linear(0.25f), delta: 1e-5);
+	test::eq_approx(mat_lamp.emissiveStrength, 2.0f, delta: 1e-5);
 }
 
 fn void test_export_smooth_part_shares_vertices_in_cache_order()
@@ -398,4 +448,353 @@ fn void test_export_empty_and_write_errors()
 	// Unwritable directory returns EXPORT_WRITE_FAILED.
 	empty.set_part("solid", make_quad({ 0.0, 0.0, 0.0 }, 0.5, 0));
 	test::@error(glb::export_glb(&empty, "/tmp/kiln_nonexistent_dir_xyz/out.glb"), glb::EXPORT_WRITE_FAILED);
+}
+
+fn void test_export_unbaked_pbr_extensions()
+{
+	mesh::Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	MatId hdr_lamp = scene.upsert_material({
+		.name = "hdr_lamp",
+		.base_color = { 0.9f, 0.9f, 0.9f, 1.0f },
+		.roughness = 0.4f,
+		.emissive = { 0.8f, 0.4f, 0.2f },
+		.emissive_strength = 3.5f,
+	});
+	MatId dim_lamp = scene.upsert_material({
+		.name = "dim_lamp",
+		.base_color = { 0.9f, 0.9f, 0.9f, 1.0f },
+		.roughness = 0.4f,
+		.emissive = { 0.8f, 0.4f, 0.2f },
+		.emissive_strength = 0.5f,
+	});
+	MatId velvet = scene.upsert_material({
+		.name = "velvet",
+		.base_color = { 0.25f, 0.08f, 0.12f, 1.0f },
+		.roughness = 0.85f,
+		.sheen_color = { 0.9f, 0.7f, 0.8f },
+		.sheen_roughness = 0.45f,
+	});
+	MatId lacquer = scene.upsert_material({
+		.name = "lacquer",
+		.base_color = { 0.1f, 0.15f, 0.25f, 1.0f },
+		.roughness = 0.35f,
+		.clearcoat = 0.85f,
+		.clearcoat_roughness = 0.12f,
+	});
+	MatId water = scene.upsert_material({
+		.name = "water",
+		.base_color = { 0.6f, 0.8f, 0.9f, 0.4f },
+		.roughness = 0.05f,
+		.has_ior = true,
+		.ior = 1.33f,
+	});
+	MatId default_ior = scene.upsert_material({
+		.name = "default_ior",
+		.base_color = { 0.5f, 0.5f, 0.5f, 1.0f },
+		.roughness = 0.5f,
+		.has_ior = true,
+		.ior = 1.5f,
+	});
+	// Spec exclusivity: unlit must omit ior, sheen, and clearcoat even when authored.
+	MatId shadeless = scene.upsert_material({
+		.name = "shadeless",
+		.base_color = { 0.9f, 0.8f, 0.2f, 1.0f },
+		.roughness = 0.5f,
+		.sheen_color = { 0.8f, 0.8f, 0.8f },
+		.sheen_roughness = 0.4f,
+		.clearcoat = 0.9f,
+		.clearcoat_roughness = 0.1f,
+		.has_ior = true,
+		.ior = 1.8f,
+		.unlit = true,
+	});
+
+	scene.set_part("p_hdr", make_quad({ -3.0, 0.0, 0.0 }, 0.4, hdr_lamp));
+	scene.set_part("p_dim", make_quad({ -2.0, 0.0, 0.0 }, 0.4, dim_lamp));
+	scene.set_part("p_velvet", make_quad({ -1.0, 0.0, 0.0 }, 0.4, velvet));
+	scene.set_part("p_lacquer", make_quad({ 0.0, 0.0, 0.0 }, 0.4, lacquer));
+	scene.set_part("p_water", make_quad({ 1.0, 0.0, 0.0 }, 0.4, water));
+	scene.set_part("p_def_ior", make_quad({ 2.0, 0.0, 0.0 }, 0.4, default_ior));
+	scene.set_part("p_unlit", make_quad({ 3.0, 0.0, 0.0 }, 0.4, shadeless));
+
+	String out_path = "/tmp/kiln_test_unbaked_pbr_ext.glb";
+	defer (void)file::delete(out_path);
+	GlbExportStats stats = glb::export_glb(&scene, out_path)!!;
+	test::eq(stats.materials, (sz)7);
+
+	Object* doc_json = kiln_glb_test_helpers::parse_glb_json(out_path, mem);
+	defer doc_json.free();
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::EMISSIVE_STRENGTH_EXTENSION),
+		"extensionsUsed must include KHR_materials_emissive_strength");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_SHEEN_EXTENSION),
+		"extensionsUsed must include KHR_materials_sheen");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_CLEARCOAT_EXTENSION),
+		"extensionsUsed must include KHR_materials_clearcoat");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_IOR_EXTENSION),
+		"extensionsUsed must include KHR_materials_ior");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_UNLIT_EXTENSION),
+		"extensionsUsed must include KHR_materials_unlit");
+
+	GltfStream stream = gltf::open(out_path)!!;
+	defer stream.close();
+
+	gltf::Material* m_hdr = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "hdr_lamp");
+	assert(m_hdr != null, "Missing hdr_lamp");
+	test::eq_approx(m_hdr.emissiveFactor.x, kmath::srgb_to_linear(0.8f), delta: 1e-5);
+	test::eq_approx(m_hdr.emissiveFactor.y, kmath::srgb_to_linear(0.4f), delta: 1e-5);
+	test::eq_approx(m_hdr.emissiveFactor.z, kmath::srgb_to_linear(0.2f), delta: 1e-5);
+	test::eq_approx(m_hdr.emissiveStrength, 3.5f, delta: 1e-5);
+
+	gltf::Material* m_dim = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "dim_lamp");
+	assert(m_dim != null, "Missing dim_lamp");
+	test::eq_approx(m_dim.emissiveFactor.x, (double)(kmath::srgb_to_linear(0.8f) * 0.5f), delta: 1e-5);
+	test::eq_approx(m_dim.emissiveFactor.y, (double)(kmath::srgb_to_linear(0.4f) * 0.5f), delta: 1e-5);
+	test::eq_approx(m_dim.emissiveFactor.z, (double)(kmath::srgb_to_linear(0.2f) * 0.5f), delta: 1e-5);
+	test::eq_approx(m_dim.emissiveStrength, 1.0f, delta: 1e-5);
+
+	gltf::Material* m_velvet = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "velvet");
+	assert(m_velvet != null, "Missing velvet");
+	test::eq(m_velvet.sheen.present, true);
+	test::eq_approx(m_velvet.sheen.color_factor.x, kmath::srgb_to_linear(0.9f), delta: 1e-5);
+	test::eq_approx(m_velvet.sheen.color_factor.y, kmath::srgb_to_linear(0.7f), delta: 1e-5);
+	test::eq_approx(m_velvet.sheen.color_factor.z, kmath::srgb_to_linear(0.8f), delta: 1e-5);
+	test::eq_approx(m_velvet.sheen.roughness_factor, 0.45f, delta: 1e-5);
+	test::eq(m_velvet.sheen.color_texture.source, -1);
+	test::eq(m_velvet.sheen.roughness_texture.source, -1);
+
+	gltf::Material* m_lacq = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "lacquer");
+	assert(m_lacq != null, "Missing lacquer");
+	test::eq(m_lacq.clearcoat.present, true);
+	test::eq_approx(m_lacq.clearcoat.factor, 0.85f, delta: 1e-5);
+	test::eq_approx(m_lacq.clearcoat.roughness_factor, 0.12f, delta: 1e-5);
+	test::eq(m_lacq.clearcoat.texture.source, -1);
+	test::eq(m_lacq.clearcoat.roughness_texture.source, -1);
+	test::eq(m_lacq.clearcoat.normal_texture.source, -1);
+
+	gltf::Material* m_water = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "water");
+	assert(m_water != null, "Missing water");
+	test::eq(m_water.has_ior, true);
+	test::eq_approx(m_water.ior, 1.33f, delta: 1e-5);
+
+	gltf::Material* m_def_ior = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "default_ior");
+	assert(m_def_ior != null, "Missing default_ior");
+	test::eq(m_def_ior.has_ior, false);
+	test::eq_approx(m_def_ior.ior, 1.5f, delta: 1e-5);
+
+	gltf::Material* m_unlit = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "shadeless");
+	assert(m_unlit != null, "Missing shadeless");
+	test::eq(m_unlit.unlit, true);
+	test::eq(m_unlit.has_ior, false);
+	test::eq(m_unlit.sheen.present, false);
+	test::eq(m_unlit.clearcoat.present, false);
+
+	// Isolated unlit export must not declare lighting extensions in extensionsUsed.
+	String unlit_path = "/tmp/kiln_test_unbaked_unlit_only.glb";
+	defer (void)file::delete(unlit_path);
+	(void)glb::export_glb(&scene, unlit_path, { .part_name = "p_unlit" })!!;
+	Object* unlit_json = kiln_glb_test_helpers::parse_glb_json(unlit_path, mem);
+	defer unlit_json.free();
+	assert(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_UNLIT_EXTENSION),
+		"Unlit-only export must declare KHR_materials_unlit");
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_IOR_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_SHEEN_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_CLEARCOAT_EXTENSION), false);
+}
+
+fn void test_export_baked_pbr_extensions()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	EvalResult r = ev.eval(
+`material hdr_mat = pbr(color="#202020", rough=0.5)
+  | emissive(color="#00e5ff", strength=2.6, mask=step(0.5, by))
+
+material sheen_scalar = pbr(color="#3a1220", rough=0.8)
+  | sheen(color="#d88aa0", rough=0.45)
+
+material sheen_tex = pbr(color="#3a1220", rough=0.8)
+  | sheen(color="#e6b0c0", rough=mix(0.25, 0.75, u), mask=smoothstep(0.15, 0.85, v))
+  | tile(scale=(2, 3), offset=(0.25, 0.5))
+
+material cc_scalar = pbr(color="#1a2433", rough=0.35)
+  | clearcoat(0.85, 0.12)
+  | ior(1.33)
+
+material cc_tex = pbr(color="#1a2433", rough=0.35)
+  | clearcoat(factor=smoothstep(0.15, 0.85, u), rough=mix(0.05, 0.35, v), bump=0.3 * fbm(6, 3))
+  | tile(scale=(2, 2))
+
+material unlit_mat = pbr(color="#f0c030", rough=0.5, ior=1.75, unlit=true)
+  | sheen(color="#ffffff", rough=mix(0.2, 0.8, u))
+  | clearcoat(factor=smoothstep(0.1, 0.9, v), rough=0.1, bump=0.25 * fbm(6, 3))
+
+p_hdr          = box(0.6) | move(-2.5, 0.3, 0) | mat(hdr_mat)
+p_sheen_scalar = box(0.6) | move(-1.5, 0.3, 0) | mat(sheen_scalar)
+p_sheen_tex    = box(0.6) | move(-0.5, 0.3, 0) | mat(sheen_tex)
+p_cc_scalar    = box(0.6) | move( 0.5, 0.3, 0) | mat(cc_scalar)
+p_cc_tex       = box(0.6) | move( 1.5, 0.3, 0) | mat(cc_tex)
+p_unlit        = box(0.6) | move( 2.5, 0.3, 0) | mat(unlit_mat)
+`);
+	defer r.free();
+	assert(r.ok, "Scene eval failed: %s", r.error);
+
+	tex::BakedScene baked = tex::bake_scene(&ev.scene, &ev.tex_programs, {
+		.bake = { .res = 32, .disable_ao = true },
+		.merge_all = true,
+	}, null, mem)!!;
+	defer baked.free();
+
+	String out_path = "/tmp/kiln_test_baked_pbr_ext.glb";
+	defer (void)file::delete(out_path);
+	GlbExportStats stats = glb::export_glb(&ev.scene, out_path, {
+		.baked = &baked,
+		.merge_all = true,
+	})!!;
+	test::eq(stats.materials, (sz)6);
+
+	Object* doc_json = kiln_glb_test_helpers::parse_glb_json(out_path, mem);
+	defer doc_json.free();
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::EMISSIVE_STRENGTH_EXTENSION),
+		"extensionsUsed must include KHR_materials_emissive_strength");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_SHEEN_EXTENSION),
+		"extensionsUsed must include KHR_materials_sheen");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_CLEARCOAT_EXTENSION),
+		"extensionsUsed must include KHR_materials_clearcoat");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_IOR_EXTENSION),
+		"extensionsUsed must include KHR_materials_ior");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_UNLIT_EXTENSION),
+		"extensionsUsed must include KHR_materials_unlit");
+	assert(kiln_glb_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::TEXTURE_TRANSFORM_EXTENSION),
+		"extensionsUsed must include KHR_texture_transform");
+
+	GltfStream stream = gltf::open(out_path)!!;
+	defer stream.close();
+	stream.load_all_buffers()!!;
+	stream.load_all_images()!!;
+
+	// 4 (hdr) + 3 (sheen_scalar) + 4 (sheen_tex) + 3 (cc_scalar) + 5 (cc_tex) + 3 (unlit) = 22 images.
+	test::eq(stream.gltf.images.len(), (sz)22);
+	test::eq(stream.gltf.textures.len(), (sz)22);
+
+	// 1. Baked HDR emissive strength.
+	gltf::Material* m_hdr = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "hdr_mat");
+	assert(m_hdr != null, "Missing hdr_mat");
+	test::ge(m_hdr.emissiveTexture.source, 0);
+	test::eq_approx(m_hdr.emissiveStrength, 2.6f, delta: 1e-4);
+
+	// 2. Baked sheen scalar zero-texture fast path.
+	gltf::Material* m_sheen_scalar = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "sheen_scalar");
+	assert(m_sheen_scalar != null, "Missing sheen_scalar");
+	test::eq(m_sheen_scalar.sheen.present, true);
+	test::eq(m_sheen_scalar.sheen.color_texture.source, -1);
+	test::eq(m_sheen_scalar.sheen.roughness_texture.source, -1);
+	test::eq_approx(m_sheen_scalar.sheen.color_factor.x, kmath::srgb_to_linear(216.0f / 255.0f), delta: 1e-4);
+	test::eq_approx(m_sheen_scalar.sheen.color_factor.y, kmath::srgb_to_linear(138.0f / 255.0f), delta: 1e-4);
+	test::eq_approx(m_sheen_scalar.sheen.color_factor.z, kmath::srgb_to_linear(160.0f / 255.0f), delta: 1e-4);
+	test::eq_approx(m_sheen_scalar.sheen.roughness_factor, 0.45f, delta: 1e-4);
+
+	// 3. Baked spatially varying sheen: single shared RGBA PNG + KHR_texture_transform.
+	gltf::Material* m_sheen_tex = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "sheen_tex");
+	assert(m_sheen_tex != null, "Missing sheen_tex");
+	test::eq(m_sheen_tex.sheen.present, true);
+	test::ge(m_sheen_tex.sheen.color_texture.source, 0);
+	test::eq(m_sheen_tex.sheen.roughness_texture.source, m_sheen_tex.sheen.color_texture.source);
+	test::eq_approx(m_sheen_tex.sheen.color_factor.x, 1.0f, delta: 1e-5);
+	test::eq_approx(m_sheen_tex.sheen.color_factor.y, 1.0f, delta: 1e-5);
+	test::eq_approx(m_sheen_tex.sheen.color_factor.z, 1.0f, delta: 1e-5);
+	test::eq_approx(m_sheen_tex.sheen.roughness_factor, 1.0f, delta: 1e-5);
+	test::eq_approx(m_sheen_tex.sheen.color_texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_sheen_tex.sheen.color_texture.scale.y, 3.0f, delta: 1e-5);
+	test::eq_approx(m_sheen_tex.sheen.color_texture.offset.x, 0.25f, delta: 1e-5);
+	test::eq_approx(m_sheen_tex.sheen.color_texture.offset.y, 0.5f, delta: 1e-5);
+	test::eq_approx(m_sheen_tex.sheen.roughness_texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_sheen_tex.sheen.roughness_texture.scale.y, 3.0f, delta: 1e-5);
+
+	image::Image sheen_png = image::png::load_bytes(
+		stream.get_image_data((uint)m_sheen_tex.sheen.color_texture.source)!!, mem)!!;
+	defer sheen_png.free();
+	test::eq(sheen_png.width, 32u);
+	test::eq(sheen_png.height, 32u);
+	test::eq(sheen_png.format, PixelFormat.RGBA);
+	uint min_alpha = 255;
+	uint max_alpha = 0;
+	for (sz i = 3; i < sheen_png.pixels.len; i += 4)
+	{
+		uint a = (uint)sheen_png.pixels[i];
+		if (a < min_alpha) min_alpha = a;
+		if (a > max_alpha) max_alpha = a;
+	}
+	test::lt(min_alpha, 60u);
+	test::gt(max_alpha, 150u);
+
+	// 4. Baked clearcoat scalar fast path + KHR_materials_ior.
+	gltf::Material* m_cc_scalar = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "cc_scalar");
+	assert(m_cc_scalar != null, "Missing cc_scalar");
+	test::eq(m_cc_scalar.clearcoat.present, true);
+	test::eq_approx(m_cc_scalar.clearcoat.factor, 0.85f, delta: 1e-4);
+	test::eq_approx(m_cc_scalar.clearcoat.roughness_factor, 0.12f, delta: 1e-4);
+	test::eq(m_cc_scalar.clearcoat.texture.source, -1);
+	test::eq(m_cc_scalar.clearcoat.roughness_texture.source, -1);
+	test::eq(m_cc_scalar.clearcoat.normal_texture.source, -1);
+	test::eq(m_cc_scalar.has_ior, true);
+	test::eq_approx(m_cc_scalar.ior, 1.33f, delta: 1e-5);
+
+	// 5. Baked spatially varying clearcoat: single shared RGB PNG + separate clearcoat normal PNG.
+	gltf::Material* m_cc_tex = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "cc_tex");
+	assert(m_cc_tex != null, "Missing cc_tex");
+	test::eq(m_cc_tex.clearcoat.present, true);
+	test::eq_approx(m_cc_tex.clearcoat.factor, 1.0f, delta: 1e-5);
+	test::eq_approx(m_cc_tex.clearcoat.roughness_factor, 1.0f, delta: 1e-5);
+	test::ge(m_cc_tex.clearcoat.texture.source, 0);
+	test::eq(m_cc_tex.clearcoat.roughness_texture.source, m_cc_tex.clearcoat.texture.source);
+	test::ge(m_cc_tex.clearcoat.normal_texture.source, 0);
+	test::ne(m_cc_tex.clearcoat.normal_texture.source, m_cc_tex.clearcoat.texture.source);
+	test::eq_approx(m_cc_tex.clearcoat.normal_scale, 1.0f, delta: 1e-5);
+	test::eq_approx(m_cc_tex.clearcoat.texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_cc_tex.clearcoat.texture.scale.y, 2.0f, delta: 1e-5);
+	test::eq_approx(m_cc_tex.clearcoat.normal_texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_cc_tex.clearcoat.normal_texture.scale.y, 2.0f, delta: 1e-5);
+
+	image::Image cc_png = image::png::load_bytes(
+		stream.get_image_data((uint)m_cc_tex.clearcoat.texture.source)!!, mem)!!;
+	defer cc_png.free();
+	test::eq(cc_png.format, PixelFormat.RGB);
+	image::Image ccn_png = image::png::load_bytes(
+		stream.get_image_data((uint)m_cc_tex.clearcoat.normal_texture.source)!!, mem)!!;
+	defer ccn_png.free();
+	test::eq(ccn_png.format, PixelFormat.RGB);
+
+	// 6. Baked unlit exclusivity: skips ior, sheen, clearcoat, and their textures.
+	gltf::Material* m_unlit = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "unlit_mat");
+	assert(m_unlit != null, "Missing unlit_mat");
+	test::eq(m_unlit.unlit, true);
+	test::eq(m_unlit.has_ior, false);
+	test::eq(m_unlit.sheen.present, false);
+	test::eq(m_unlit.clearcoat.present, false);
+
+	tex::BakedScene unlit_baked = tex::bake_scene(&ev.scene, &ev.tex_programs, {
+		.bake = { .res = 32, .disable_ao = true },
+		.part_name = "p_unlit",
+	}, null, mem)!!;
+	defer unlit_baked.free();
+
+	String unlit_path = "/tmp/kiln_test_baked_unlit_only.glb";
+	defer (void)file::delete(unlit_path);
+	(void)glb::export_glb(&ev.scene, unlit_path, { .baked = &unlit_baked })!!;
+	Object* unlit_json = kiln_glb_test_helpers::parse_glb_json(unlit_path, mem);
+	defer unlit_json.free();
+	assert(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_UNLIT_EXTENSION),
+		"Baked unlit-only export must declare KHR_materials_unlit");
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_IOR_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_SHEEN_EXTENSION), false);
+	test::eq(kiln_glb_test_helpers::json_array_has_string(unlit_json, "extensionsUsed", gltf::MATERIALS_CLEARCOAT_EXTENSION), false);
+
+	GltfStream ustream = gltf::open(unlit_path)!!;
+	defer ustream.close();
+	test::eq(ustream.gltf.images.len(), (sz)3);
 }

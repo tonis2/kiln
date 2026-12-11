@@ -637,3 +637,129 @@ fn void test_hierarchy_no_scenes_and_strip_with_lines()
 	test::eq_approx(sm.uvs[1].x, 0.9f, delta: 1e-5);
 	test::eq_approx(sm.uvs[2].y, 0.8f, delta: 1e-5);
 }
+
+fn void test_roundtrip_pbr_extensions()
+{
+	String path = "/tmp/kiln_import_pbr_ext.glb";
+	defer (void)file::delete(path);
+
+	mesh::Scene src;
+	src.init(mem);
+	defer src.free();
+
+	MatId velvet = src.upsert_material({
+		.name = "velvet",
+		.base_color = { 0.30f, 0.10f, 0.16f, 1.0f },
+		.roughness = 0.85f,
+		.sheen_color = { 0.85f, 0.45f, 0.65f },
+		.sheen_roughness = 0.42f,
+	});
+	MatId lacquer = src.upsert_material({
+		.name = "lacquer",
+		.base_color = { 0.12f, 0.18f, 0.28f, 1.0f },
+		.roughness = 0.30f,
+		.clearcoat = 0.90f,
+		.clearcoat_roughness = 0.15f,
+		.has_ior = true,
+		.ior = 1.62f,
+	});
+	MatId water = src.upsert_material({
+		.name = "water",
+		.base_color = { 0.50f, 0.75f, 0.90f, 0.45f },
+		.roughness = 0.05f,
+		.has_ior = true,
+		.ior = 1.33f,
+	});
+	MatId neon = src.upsert_material({
+		.name = "neon",
+		.base_color = { 0.20f, 0.20f, 0.20f, 1.0f },
+		.roughness = 0.40f,
+		.emissive = { 0.95f, 0.40f, 0.20f },
+		.emissive_strength = 4.25f,
+	});
+	MatId billboard = src.upsert_material({
+		.name = "billboard",
+		.base_color = { 0.92f, 0.84f, 0.30f, 1.0f },
+		.roughness = 0.50f,
+		.sheen_color = { 0.70f, 0.70f, 0.70f },
+		.sheen_roughness = 0.50f,
+		.clearcoat = 0.80f,
+		.clearcoat_roughness = 0.10f,
+		.has_ior = true,
+		.ior = 1.80f,
+		.unlit = true,
+	});
+	MatId plain = src.upsert_material({
+		.name = "plain",
+		.base_color = { 0.50f, 0.52f, 0.54f, 1.0f },
+		.roughness = 0.60f,
+	});
+
+	src.set_part("p_velvet", make_uv_box(0.6, 0.6, 0.6, { -2.5, 0.3, 0.0 }, velvet, velvet));
+	src.set_part("p_lacquer", make_uv_box(0.6, 0.6, 0.6, { -1.5, 0.3, 0.0 }, lacquer, lacquer));
+	src.set_part("p_water", make_uv_box(0.6, 0.6, 0.6, { -0.5, 0.3, 0.0 }, water, water));
+	src.set_part("p_neon", make_uv_box(0.6, 0.6, 0.6, { 0.5, 0.3, 0.0 }, neon, neon));
+	src.set_part("p_billboard", make_uv_box(0.6, 0.6, 0.6, { 1.5, 0.3, 0.0 }, billboard, billboard));
+	src.set_part("p_plain", make_uv_box(0.6, 0.6, 0.6, { 2.5, 0.3, 0.0 }, plain, plain));
+
+	(void)glb::export_glb(&src, path)!!;
+
+	mesh::Scene dst;
+	dst.init(mem);
+	defer dst.free();
+
+	PolyMesh imported = glb::import_glb(path, &dst)!!;
+	defer imported.free();
+
+	MaterialDef m_velvet = dst.material_of(dst.find_material("velvet")!!);
+	test::eq_approx(m_velvet.sheen_color.x, 0.85f, delta: 1e-4);
+	test::eq_approx(m_velvet.sheen_color.y, 0.45f, delta: 1e-4);
+	test::eq_approx(m_velvet.sheen_color.z, 0.65f, delta: 1e-4);
+	test::eq_approx(m_velvet.sheen_roughness, 0.42f, delta: 1e-4);
+	test::eq_approx(m_velvet.clearcoat, 0.0f, delta: 1e-5);
+	test::eq(m_velvet.has_ior, false);
+	test::eq(m_velvet.unlit, false);
+
+	MaterialDef m_lacquer = dst.material_of(dst.find_material("lacquer")!!);
+	test::eq_approx(m_lacquer.clearcoat, 0.90f, delta: 1e-4);
+	test::eq_approx(m_lacquer.clearcoat_roughness, 0.15f, delta: 1e-4);
+	test::eq(m_lacquer.has_ior, true);
+	test::eq_approx(m_lacquer.ior, 1.62f, delta: 1e-4);
+	test::eq(m_lacquer.unlit, false);
+
+	MaterialDef m_water = dst.material_of(dst.find_material("water")!!);
+	test::eq(m_water.has_ior, true);
+	test::eq_approx(m_water.ior, 1.33f, delta: 1e-4);
+	test::eq_approx(m_water.base_color.w, 0.45f, delta: 1e-4);
+	test::eq(m_water.unlit, false);
+
+	MaterialDef m_neon = dst.material_of(dst.find_material("neon")!!);
+	test::eq_approx(m_neon.emissive.x, 0.95f, delta: 1e-4);
+	test::eq_approx(m_neon.emissive.y, 0.40f, delta: 1e-4);
+	test::eq_approx(m_neon.emissive.z, 0.20f, delta: 1e-4);
+	test::eq_approx(m_neon.emissive_strength, 4.25f, delta: 1e-4);
+	test::eq(m_neon.unlit, false);
+
+	// Unlit material drops lighting extensions on export and stays clean on import.
+	MaterialDef m_billboard = dst.material_of(dst.find_material("billboard")!!);
+	test::eq(m_billboard.unlit, true);
+	test::eq(m_billboard.has_ior, false);
+	test::eq_approx(m_billboard.ior, 1.5f, delta: 1e-5);
+	test::eq_approx(m_billboard.sheen_color.x, 0.0f, delta: 1e-5);
+	test::eq_approx(m_billboard.sheen_color.y, 0.0f, delta: 1e-5);
+	test::eq_approx(m_billboard.sheen_color.z, 0.0f, delta: 1e-5);
+	test::eq_approx(m_billboard.sheen_roughness, 0.0f, delta: 1e-5);
+	test::eq_approx(m_billboard.clearcoat, 0.0f, delta: 1e-5);
+	test::eq_approx(m_billboard.clearcoat_roughness, 0.0f, delta: 1e-5);
+	test::eq_approx(m_billboard.base_color.x, 0.92f, delta: 1e-4);
+	test::eq_approx(m_billboard.base_color.y, 0.84f, delta: 1e-4);
+	test::eq_approx(m_billboard.base_color.z, 0.30f, delta: 1e-4);
+
+	MaterialDef m_plain = dst.material_of(dst.find_material("plain")!!);
+	test::eq(m_plain.unlit, false);
+	test::eq(m_plain.has_ior, false);
+	test::eq_approx(m_plain.ior, 1.5f, delta: 1e-5);
+	test::eq_approx(m_plain.emissive_strength, 1.0f, delta: 1e-5);
+	test::eq_approx(m_plain.sheen_color.x, 0.0f, delta: 1e-5);
+	test::eq_approx(m_plain.clearcoat, 0.0f, delta: 1e-5);
+}

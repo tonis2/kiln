@@ -2,9 +2,10 @@
  Pure-CPU studio software preview renderer for `Scene` and `BakedScene`.
 
  Renders single orthographic/perspective views or a 2x2 quad sheet (`ISO`, `FRONT`,
- `RIGHT`, `TOP`) with Cook-Torrance GGX PBR shading, bilinear normal/ORM/albedo/emissive
- sampling, MikkTSpace tangent-space normal mapping, PBR debug channels, studio 3-point +
- hemisphere softbox lighting, ACES filmic tonemapping, depth-discontinuity silhouette
+ `RIGHT`, `TOP`) with Cook-Torrance GGX PBR shading (plus Khronos sheen, clearcoat,
+ dielectric IOR, and unlit extensions), bilinear texture sampling, MikkTSpace
+ tangent-space normal mapping, PBR debug channels, studio 3-point + hemisphere
+ softbox lighting, ACES filmic tonemapping, depth-discontinuity silhouette
  darkening, and optional wireframe overlay.
 *>
 module kiln::preview;
@@ -41,6 +42,8 @@ const float DEPTH_BG @private = 1e30f;
 const Vec3f BG_TOP_SRGB @private = { 58.0f / 255.0f, 65.0f / 255.0f, 78.0f / 255.0f };
 const Vec3f BG_BOT_SRGB @private = { 36.0f / 255.0f, 40.0f / 255.0f, 48.0f / 255.0f };
 const Vec3f DIVIDER_SRGB @private = { 104.0f / 255.0f, 112.0f / 255.0f, 126.0f / 255.0f };
+const Vec3f ENV_SKY_COL @private = { 0.34f, 0.38f, 0.44f };
+const Vec3f ENV_GND_COL @private = { 0.08f, 0.085f, 0.10f };
 
 <* Studio camera preset or 2x2 quad layout. *>
 enum PreviewView : char
@@ -64,6 +67,8 @@ enum PreviewChannel : char
 	METALLIC,
 	AO,
 	UV,
+	SHEEN,
+	CLEARCOAT,
 }
 
 <* Configuration for software studio preview rendering. *>
@@ -114,12 +119,18 @@ struct LinearMaterial @private
 	Vec3f f0;
 	Vec3f diffuse_color;
 	Vec3f emissive;
+	Vec3f sheen_color;
+	float sheen_roughness;
+	float clearcoat;
+	float clearcoat_roughness;
+	float ior;
 	float metallic;
 	float roughness;
 	float raw_roughness;
 	float alpha2;
 	float k_direct;
 	bool double_sided;
+	bool unlit;
 }
 
 struct RenderGeometry @private
@@ -210,7 +221,7 @@ fn PreviewView? parse_view(String name) => @pool()
 
 <*
  Parse a preview channel name (`"shaded"`, `"albedo"`, `"normal"`, `"roughness"`,
- `"metallic"`, `"ao"`, `"uv"`), matching ASCII case-insensitively.
+ `"metallic"`, `"ao"`, `"uv"`, `"sheen"`, `"clearcoat"`), matching ASCII case-insensitively.
 
  @param name : "Preview channel name"
 
@@ -245,6 +256,11 @@ fn PreviewChannel? parse_channel(String name) => @pool()
 		case "uv":
 		case "uvs":
 			return UV;
+		case "sheen":
+			return SHEEN;
+		case "clearcoat":
+		case "coat":
+			return CLEARCOAT;
 		default:
 			return RENDER_INVALID_CHANNEL~;
 	}
@@ -262,6 +278,13 @@ fn Vec4f fallback_tangent_for_normal(Vec3f n) @private @inline
 	Vec3f t = kmath::vec3f_safe_norm(ref_ax.cross(n));
 	if (t.dot(t) < 0.5f) t = { 1.0f, 0.0f, 0.0f };
 	return { t.x, t.y, t.z, 1.0f };
+}
+
+fn float ior_to_f0(float ior) @private @inline
+{
+	if (!math::is_finite(ior) || ior <= 1.0f) return 0.0f;
+	float r = (ior - 1.0f) / (ior + 1.0f);
+	return math::clamp(r * r, 0.0f, 1.0f);
 }
 
 fn LinearMaterial make_linear_material(MaterialDef mat) @private
@@ -282,7 +305,11 @@ fn LinearMaterial make_linear_material(MaterialDef mat) @private
 	float alpha = roughness * roughness;
 	float r1 = roughness + 1.0f;
 
-	Vec3f f0 = (Vec3f){ 0.04f, 0.04f, 0.04f } * (1.0f - metallic) + albedo * metallic;
+	float ior = mat.effective_ior();
+	if (!math::is_finite(ior) || ior < 1.0f) ior = 1.5f;
+	float f0_d = ior_to_f0(ior);
+	Vec3f f0 = (Vec3f){ f0_d, f0_d, f0_d } * (1.0f - metallic) + albedo * metallic;
+
 	Vec3f emissive = { 0, 0, 0 };
 	if (mat.emissive_strength > 0.0f)
 	{
@@ -293,18 +320,30 @@ fn LinearMaterial make_linear_material(MaterialDef mat) @private
 		} * mat.emissive_strength;
 	}
 
+	Vec3f sheen_color = {
+		kmath::srgb_to_linear(mat.sheen_color.x),
+		kmath::srgb_to_linear(mat.sheen_color.y),
+		kmath::srgb_to_linear(mat.sheen_color.z),
+	};
+
 	return {
 		.albedo = albedo,
 		.albedo_srgb = albedo_srgb,
 		.f0 = f0,
 		.diffuse_color = albedo * (1.0f - metallic),
 		.emissive = emissive,
+		.sheen_color = sheen_color,
+		.sheen_roughness = math::clamp(mat.sheen_roughness, 0.0f, 1.0f),
+		.clearcoat = math::clamp(mat.clearcoat, 0.0f, 1.0f),
+		.clearcoat_roughness = math::clamp(mat.clearcoat_roughness, 0.0f, 1.0f),
+		.ior = ior,
 		.metallic = metallic,
 		.roughness = roughness,
 		.raw_roughness = raw_roughness,
 		.alpha2 = alpha * alpha,
 		.k_direct = (r1 * r1) * 0.125f,
 		.double_sided = mat.double_sided,
+		.unlit = mat.unlit,
 	};
 }
 
@@ -696,8 +735,10 @@ fn Vec4f sample_rgba_bilinear(char[] buf, uint w, uint h, Vec2f uv, bool wrap = 
 	};
 }
 
-fn Vec3f sample_world_normal(
-	tex::BakedPbrTextures* btex,
+fn Vec3f sample_world_normal_from(
+	char[] norm_buf,
+	uint w,
+	uint h,
 	Vec2f uv,
 	bool wrap,
 	Vec3f normal,
@@ -705,7 +746,8 @@ fn Vec3f sample_world_normal(
 	float tan_w,
 	bool flipped) @private @inline
 {
-	Vec3f n_raw = sample_rgb_bilinear(btex.normal_rgb, btex.width, btex.height, uv, wrap);
+	if (w == 0 || h == 0 || norm_buf.len < (sz)w * (sz)h * 3) return normal;
+	Vec3f n_raw = sample_rgb_bilinear(norm_buf, w, h, uv, wrap);
 	Vec3f tn = kmath::vec3f_safe_norm({
 		n_raw.x * 2.0f - 1.0f,
 		n_raw.y * 2.0f - 1.0f,
@@ -727,6 +769,19 @@ fn Vec3f sample_world_normal(
 	return world_n;
 }
 
+fn Vec3f sample_world_normal(
+	tex::BakedPbrTextures* btex,
+	Vec2f uv,
+	bool wrap,
+	Vec3f normal,
+	Vec3f tan_xyz,
+	float tan_w,
+	bool flipped) @private @inline
+{
+	return sample_world_normal_from(
+		btex.normal_rgb, btex.width, btex.height, uv, wrap, normal, tan_xyz, tan_w, flipped);
+}
+
 fn Vec3f aces_tonemap(Vec3f x) @private @inline
 {
 	const float A = 2.51f;
@@ -744,56 +799,142 @@ fn Vec3f aces_tonemap(Vec3f x) @private @inline
 	};
 }
 
-fn Vec3f shade_pbr(Camera* cam, LinearMaterial* mat, Vec3f world_pos, Vec3f n, float ao = 1.0f) @private @inline
+fn float sheen_directional_albedo(float cos_theta, float sr) @private @inline
 {
+	float om = math::clamp(1.0f - cos_theta, 0.0f, 1.0f);
+	return math::clamp(0.15f + 0.55f * math::pow(om, 2.0f + sr), 0.0f, 1.0f);
+}
+
+fn Vec3f sample_studio_env(Vec3f refl, float roughness) @private @inline
+{
+	float r_hemi = math::clamp(refl.y * 0.5f + 0.5f, 0.0f, 1.0f);
+	Vec3f env = ENV_GND_COL + (ENV_SKY_COL - ENV_GND_COL) * r_hemi;
+	// Studio softbox overhead + gentle horizon cyclorama wrap so flat metals and coats read clearly.
+	float softbox = math::clamp((refl.y - 0.30f) * 2.5f, 0.0f, 1.0f);
+	float horizon = 1.0f - math::min(math::abs(refl.y) * 2.2f, 1.0f);
+	float env_sharp = 1.0f - roughness * 0.65f;
+	env += (Vec3f){ 0.55f, 0.58f, 0.62f } * (softbox * env_sharp);
+	env += (Vec3f){ 0.24f, 0.26f, 0.30f } * (horizon * horizon * env_sharp);
+	return env;
+}
+
+fn Vec3f shade_pbr(
+	Camera* cam,
+	LinearMaterial* mat,
+	Vec3f world_pos,
+	Vec3f n,
+	Vec3f coat_n,
+	float ao = 1.0f) @private @inline
+{
+	if (mat.unlit) return mat.albedo_srgb;
+
 	Vec3f v = cam.perspective ? kmath::vec3f_safe_norm(cam.eye - world_pos) : cam.back;
-	float n_dot_v = math::max(n.dot(v), 1e-4f);
+	float n_dot_v = math::clamp(n.dot(v), 1e-4f, 1.0f);
 	float k = mat.k_direct;
 	float g_v = n_dot_v / (n_dot_v * (1.0f - k) + k);
+
+	float max_sheen = math::clamp(
+		math::max(mat.sheen_color.x, math::max(mat.sheen_color.y, mat.sheen_color.z)),
+		0.0f, 1.0f);
+	bool has_sheen = max_sheen > 1e-5f;
+	float sr = 1.0f;
+	float inv_sr = 1.0f;
+	float e_v = 0.0f;
+	if (has_sheen)
+	{
+		sr = math::clamp(mat.sheen_roughness, 0.07f, 1.0f);
+		inv_sr = 1.0f / sr;
+		e_v = sheen_directional_albedo(n_dot_v, sr);
+	}
+
+	float coat_w = math::clamp(mat.clearcoat, 0.0f, 1.0f);
+	bool has_coat = coat_w > 1e-5f;
+	float c_rough = 0.045f;
+	float c_alpha2 = 0.0f;
+	float c_k = 0.0f;
+	float cn_dot_v = 1e-4f;
+	float cg_v = 0.0f;
+	if (has_coat)
+	{
+		c_rough = math::clamp(mat.clearcoat_roughness, 0.045f, 1.0f);
+		float c_alpha = c_rough * c_rough;
+		c_alpha2 = c_alpha * c_alpha;
+		float c_r1 = c_rough + 1.0f;
+		c_k = (c_r1 * c_r1) * 0.125f;
+		cn_dot_v = math::clamp(coat_n.dot(v), 1e-4f, 1.0f);
+		cg_v = cn_dot_v / (cn_dot_v * (1.0f - c_k) + c_k);
+	}
 
 	Vec3f radiance = mat.emissive;
 
 	foreach (light : cam.lights)
 	{
-		float n_dot_l = n.dot(light.dir);
-		if (n_dot_l <= 0.0f) continue;
+		float n_dot_l = math::min(n.dot(light.dir), 1.0f);
+		float cn_dot_l = has_coat ? math::min(coat_n.dot(light.dir), 1.0f) : 0.0f;
+		if (n_dot_l <= 0.0f && cn_dot_l <= 0.0f) continue;
 
 		Vec3f h = kmath::vec3f_safe_norm(v + light.dir);
-		float n_dot_h = math::max(n.dot(h), 0.0f);
-		float v_dot_h = math::max(v.dot(h), 0.0f);
-
-		float denom = n_dot_h * n_dot_h * (mat.alpha2 - 1.0f) + 1.0f;
-		float d = mat.alpha2 / ((float)math::PI * denom * denom + 1e-7f);
-		float g_l = n_dot_l / (n_dot_l * (1.0f - k) + k);
-		float g = g_v * g_l;
-
+		float v_dot_h = math::clamp(v.dot(h), 0.0f, 1.0f);
 		float om = 1.0f - v_dot_h;
 		float om2 = om * om;
 		float f5 = om2 * om2 * om;
-		Vec3f fresnel = mat.f0 + ((Vec3f){ 1.0f, 1.0f, 1.0f } - mat.f0) * f5;
 
-		Vec3f spec = fresnel * (d * g / (4.0f * n_dot_v * n_dot_l + 1e-5f));
-		Vec3f k_d = ((Vec3f){ 1.0f, 1.0f, 1.0f } - fresnel) * (1.0f - mat.metallic);
-		Vec3f diff = k_d * mat.albedo * (1.0f / (float)math::PI);
+		Vec3f light_contrib = { 0.0f, 0.0f, 0.0f };
+		if (n_dot_l > 0.0f)
+		{
+			float n_dot_h = math::clamp(n.dot(h), 0.0f, 1.0f);
 
-		radiance += (diff + spec) * light.radiance * n_dot_l;
+			float denom = n_dot_h * n_dot_h * (mat.alpha2 - 1.0f) + 1.0f;
+			float d = mat.alpha2 / ((float)math::PI * denom * denom + 1e-7f);
+			float g_l = n_dot_l / (n_dot_l * (1.0f - k) + k);
+			float g = g_v * g_l;
+
+			Vec3f fresnel = mat.f0 + ((Vec3f){ 1.0f, 1.0f, 1.0f } - mat.f0) * f5;
+
+			Vec3f spec = fresnel * (d * g / (4.0f * n_dot_v * n_dot_l + 1e-5f));
+			Vec3f k_d = ((Vec3f){ 1.0f, 1.0f, 1.0f } - fresnel) * (1.0f - mat.metallic);
+			Vec3f diff = k_d * mat.albedo * (1.0f / (float)math::PI);
+
+			Vec3f base_brdf = diff + spec;
+			if (has_sheen)
+			{
+				float sin2h = math::max(1.0f - n_dot_h * n_dot_h, 1e-5f);
+				float d_sheen = (2.0f + inv_sr) * math::pow(sin2h, inv_sr * 0.5f) / (2.0f * (float)math::PI);
+				float v_sheen = 1.0f / (4.0f * (n_dot_l + n_dot_v - n_dot_l * n_dot_v) + 1e-5f);
+				Vec3f sheen_brdf = mat.sheen_color * (d_sheen * v_sheen);
+				float e_l = sheen_directional_albedo(n_dot_l, sr);
+				float sheen_scale = math::clamp(1.0f - max_sheen * math::max(e_v, e_l), 0.0f, 1.0f);
+				base_brdf = base_brdf * sheen_scale + sheen_brdf;
+			}
+
+			light_contrib = base_brdf * light.radiance * n_dot_l;
+		}
+
+		if (has_coat)
+		{
+			float fc = 0.04f + 0.96f * f5;
+			light_contrib = light_contrib * (1.0f - coat_w * fc);
+			if (cn_dot_l > 0.0f)
+			{
+				float cn_dot_h = math::clamp(coat_n.dot(h), 0.0f, 1.0f);
+				float c_denom = cn_dot_h * cn_dot_h * (c_alpha2 - 1.0f) + 1.0f;
+				float d_c = c_alpha2 / ((float)math::PI * c_denom * c_denom + 1e-7f);
+				float cg_l = cn_dot_l / (cn_dot_l * (1.0f - c_k) + c_k);
+				float g_c = cg_v * cg_l;
+				float coat_spec = fc * d_c * g_c / (4.0f * cn_dot_v * cn_dot_l + 1e-5f);
+				light_contrib += light.radiance * (coat_w * coat_spec * cn_dot_l);
+			}
+		}
+
+		radiance += light_contrib;
 	}
 
 	// Studio hemisphere softbox diffuse + analytic specular reflection so metals catch highlights.
-	const Vec3f SKY_COL = { 0.34f, 0.38f, 0.44f };
-	const Vec3f GND_COL = { 0.08f, 0.085f, 0.10f };
 	float hemi = math::clamp(n.y * 0.5f + 0.5f, 0.0f, 1.0f);
-	Vec3f amb_diff = (GND_COL + (SKY_COL - GND_COL) * hemi) * mat.diffuse_color;
+	Vec3f amb_diff = (ENV_GND_COL + (ENV_SKY_COL - ENV_GND_COL) * hemi) * mat.diffuse_color;
 
 	Vec3f refl = n * (2.0f * n.dot(v)) - v;
-	float r_hemi = math::clamp(refl.y * 0.5f + 0.5f, 0.0f, 1.0f);
-	Vec3f env = GND_COL + (SKY_COL - GND_COL) * r_hemi;
-	// Studio softbox overhead + gentle horizon cyclorama wrap so flat metals read clearly.
-	float softbox = math::clamp((refl.y - 0.30f) * 2.5f, 0.0f, 1.0f);
-	float horizon = 1.0f - math::min(math::abs(refl.y) * 2.2f, 1.0f);
-	float env_sharp = 1.0f - mat.roughness * 0.65f;
-	env += (Vec3f){ 0.55f, 0.58f, 0.62f } * (softbox * env_sharp);
-	env += (Vec3f){ 0.24f, 0.26f, 0.30f } * (horizon * horizon * env_sharp);
+	Vec3f env = sample_studio_env(refl, mat.roughness);
 
 	float nv_om = 1.0f - n_dot_v;
 	float nv2 = nv_om * nv_om;
@@ -807,7 +948,28 @@ fn Vec3f shade_pbr(Camera* cam, LinearMaterial* mat, Vec3f world_pos, Vec3f n, f
 	Vec3f amb_fresnel = mat.f0 + (max_f - mat.f0) * nv5;
 	Vec3f amb_spec = env * amb_fresnel * (1.0f - mat.roughness * 0.45f);
 
-	radiance += (amb_diff + amb_spec) * math::clamp(ao, 0.0f, 1.0f);
+	float ao_clamped = math::clamp(ao, 0.0f, 1.0f);
+	Vec3f amb_total = (amb_diff + amb_spec) * ao_clamped;
+
+	if (has_sheen)
+	{
+		float amb_sheen_scale = math::clamp(1.0f - max_sheen * e_v, 0.0f, 1.0f);
+		Vec3f amb_sheen = mat.sheen_color * (math::pow(nv_om, 2.2f + sr) * (0.35f + 0.45f * hemi) * ao_clamped);
+		amb_total = amb_total * amb_sheen_scale + amb_sheen;
+	}
+
+	if (has_coat)
+	{
+		Vec3f c_refl = coat_n * (2.0f * coat_n.dot(v)) - v;
+		Vec3f c_env = sample_studio_env(c_refl, c_rough);
+		float cnv_om = 1.0f - cn_dot_v;
+		float cnv2 = cnv_om * cnv_om;
+		float cnv5 = cnv2 * cnv2 * cnv_om;
+		float fc_amb = 0.04f + (math::max(1.0f - c_rough, 0.04f) - 0.04f) * cnv5;
+		amb_total = amb_total * (1.0f - coat_w * fc_amb) + c_env * (coat_w * fc_amb * ao_clamped);
+	}
+
+	radiance += amb_total;
 
 	Vec3f mapped = aces_tonemap(radiance);
 	return {
@@ -835,7 +997,7 @@ fn Vec3f shade_fragment(
 	switch (channel)
 	{
 		case SHADED:
-			if (btex == null) return shade_pbr(cam, mat, world_pos, normal, 1.0f);
+			if (btex == null) return shade_pbr(cam, mat, world_pos, normal, normal, 1.0f);
 
 			Vec4f alb_srgb = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, tuv, wrap);
 			Vec3f orm = sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, tuv, wrap);
@@ -863,20 +1025,71 @@ fn Vec3f shade_fragment(
 				} * e_str;
 			}
 
+			Vec3f sheen_col = { 0.0f, 0.0f, 0.0f };
+			float sheen_rough = 0.0f;
+			if (btex.has_sheen_texture && btex.sheen_rgba.len >= (sz)btex.width * (sz)btex.height * 4)
+			{
+				Vec4f sh_tex = sample_rgba_bilinear(btex.sheen_rgba, btex.width, btex.height, tuv, wrap);
+				sheen_col = {
+					kmath::srgb_to_linear(sh_tex.x),
+					kmath::srgb_to_linear(sh_tex.y),
+					kmath::srgb_to_linear(sh_tex.z),
+				};
+				sheen_rough = math::clamp(sh_tex.w, 0.0f, 1.0f);
+			}
+			else if (btex.has_sheen)
+			{
+				sheen_col = {
+					kmath::srgb_to_linear(btex.sheen_color_factor.x),
+					kmath::srgb_to_linear(btex.sheen_color_factor.y),
+					kmath::srgb_to_linear(btex.sheen_color_factor.z),
+				};
+				sheen_rough = math::clamp(btex.sheen_roughness_factor, 0.0f, 1.0f);
+			}
+
+			float clearcoat = 0.0f;
+			float clearcoat_rough = 0.0f;
+			if (btex.has_clearcoat_texture && btex.clearcoat_rgb.len >= (sz)btex.width * (sz)btex.height * 3)
+			{
+				Vec3f cc_tex = sample_rgb_bilinear(btex.clearcoat_rgb, btex.width, btex.height, tuv, wrap);
+				clearcoat = math::clamp(cc_tex.x, 0.0f, 1.0f);
+				clearcoat_rough = math::clamp(cc_tex.y, 0.0f, 1.0f);
+			}
+			else if (btex.has_clearcoat)
+			{
+				clearcoat = math::clamp(btex.clearcoat_factor, 0.0f, 1.0f);
+				clearcoat_rough = math::clamp(btex.clearcoat_roughness_factor, 0.0f, 1.0f);
+			}
+
+			float ior = btex.has_ior ? btex.ior : 1.5f;
+			if (!math::is_finite(ior) || ior < 1.0f) ior = 1.5f;
+			float f0_d = ior_to_f0(ior);
+
+			// Per KHR_materials_clearcoat, unmapped clearcoat uses the smooth geometric normal, not base bump.
+			Vec3f coat_n = (btex.has_clearcoat_normal && btex.clearcoat_normal_rgb.len >= (sz)btex.width * (sz)btex.height * 3)
+				? sample_world_normal_from(btex.clearcoat_normal_rgb, btex.width, btex.height, tuv, wrap, normal, tan_xyz, tan_w, flipped)
+				: normal;
+
 			LinearMaterial px_mat = {
 				.albedo = lin_albedo,
 				.albedo_srgb = { alb_srgb.x, alb_srgb.y, alb_srgb.z },
-				.f0 = (Vec3f){ 0.04f, 0.04f, 0.04f } * (1.0f - metal) + lin_albedo * metal,
+				.f0 = (Vec3f){ f0_d, f0_d, f0_d } * (1.0f - metal) + lin_albedo * metal,
 				.diffuse_color = lin_albedo * (1.0f - metal),
 				.emissive = emissive,
+				.sheen_color = sheen_col,
+				.sheen_roughness = sheen_rough,
+				.clearcoat = clearcoat,
+				.clearcoat_roughness = clearcoat_rough,
+				.ior = ior,
 				.metallic = metal,
 				.roughness = rough,
 				.raw_roughness = orm.y,
 				.alpha2 = alpha * alpha,
 				.k_direct = (r1 * r1) * 0.125f,
 				.double_sided = mat.double_sided,
+				.unlit = btex.unlit,
 			};
-			return shade_pbr(cam, &px_mat, world_pos, world_n, orm.x);
+			return shade_pbr(cam, &px_mat, world_pos, world_n, coat_n, orm.x);
 
 		case ALBEDO:
 			if (btex != null)
@@ -921,6 +1134,49 @@ fn Vec3f shade_fragment(
 			int cy = (int)math::floor(tuv.y * 16.0f);
 			float checker = ((cx + cy) & 1) != 0 ? 0.35f : 1.0f;
 			return { su * checker, sv * checker, 0.25f * checker };
+
+		case SHEEN:
+			if (btex != null)
+			{
+				if (btex.has_sheen_texture && btex.sheen_rgba.len >= (sz)btex.width * (sz)btex.height * 4)
+				{
+					Vec4f sh = sample_rgba_bilinear(btex.sheen_rgba, btex.width, btex.height, tuv, wrap);
+					return { sh.x, sh.y, sh.z };
+				}
+				if (btex.has_sheen)
+				{
+					return {
+						math::clamp(btex.sheen_color_factor.x, 0.0f, 1.0f),
+						math::clamp(btex.sheen_color_factor.y, 0.0f, 1.0f),
+						math::clamp(btex.sheen_color_factor.z, 0.0f, 1.0f),
+					};
+				}
+				return { 0.0f, 0.0f, 0.0f };
+			}
+			return {
+				kmath::linear_to_srgb(mat.sheen_color.x),
+				kmath::linear_to_srgb(mat.sheen_color.y),
+				kmath::linear_to_srgb(mat.sheen_color.z),
+			};
+
+		case CLEARCOAT:
+			float cc = 0.0f;
+			if (btex != null)
+			{
+				if (btex.has_clearcoat_texture && btex.clearcoat_rgb.len >= (sz)btex.width * (sz)btex.height * 3)
+				{
+					cc = sample_rgb_bilinear(btex.clearcoat_rgb, btex.width, btex.height, tuv, wrap).x;
+				}
+				else if (btex.has_clearcoat)
+				{
+					cc = math::clamp(btex.clearcoat_factor, 0.0f, 1.0f);
+				}
+			}
+			else
+			{
+				cc = mat.clearcoat;
+			}
+			return { cc, cc, cc };
 	}
 }
 

@@ -20,6 +20,9 @@ def smart_moss(base, amount=0.48, scale=11.0, contrast=0.75, seed=0) {
             ]),
         rough=clamp(0.84 + (1.0 - detail) * 0.12, 0.78, 0.98),
         metal=0.0,
+        sheen_color="#6c7d42",
+        sheen_rough=0.72,
+        clearcoat=0.0,
         height=clamp(0.36 + n * 0.14 + detail * 0.08, 0, 1),
         bump=detail * 0.06,
         mask=clamp((up_sky * 0.62 + crev * 0.42 + up_sky * crev * 0.25) * (0.45 + 0.70 * n), 0, 1)
@@ -46,6 +49,7 @@ def smart_rust(base, amount=0.48, drips_amt=0.45, scale=10.0, contrast=0.78, see
             ]),
         rough=clamp(0.80 + (1.0 - crust) * 0.14 + pits * 0.06, 0.78, 0.98),
         metal=0.0,
+        clearcoat=0.0,
         height=clamp(0.38 + pit * 0.14 + crust * 0.12 - pits * 0.18, 0, 1),
         bump=(crust - 0.5) * 0.07 - pits * 0.055,
         detail=(crust - 0.5) * 0.025 - pits * 0.038,
@@ -64,6 +68,7 @@ def smart_edge_chip(base, under_color="#CFD4D9", under_rough=0.18, under_metal=1
         color="#9a9892",
         rough=0.78,
         metal=0.0,
+        clearcoat=0.0,
         bump=0.015,
         mask=smoothstep(0.06, 0.40, chip_m) * (1.0 - smoothstep(0.42, 0.76, chip_m)),
         opacity=0.45,
@@ -73,6 +78,7 @@ def smart_edge_chip(base, under_color="#CFD4D9", under_rough=0.18, under_metal=1
         color=under_color | tint("#ffffff", amount=chip_noise * 0.05),
         rough=clamp(under_rough + (1.0 - chip_noise) * 0.08, 0.04, 0.98),
         metal=clamp(under_metal, 0, 1),
+        clearcoat=0.0,
         bump=-0.055,
         mask=smoothstep(0.38, 0.66, chip_m)
       )
@@ -98,6 +104,7 @@ def smart_grime(base, amount=0.46, reach=0.22, color="#1a1712", seed=0) {
         color=color,
         rough=clamp(0.82 + g_noise * 0.14, 0.72, 0.98),
         metal=0.0,
+        clearcoat=0.0,
         ao=clamp(1.0 - grime_m * 0.35, 0.45, 1.0),
         bump=-0.015 * g_noise,
         mask=grime_m,
@@ -266,7 +273,7 @@ def smart_oak_planks(base_color="#8a623c", scale=4.0, ratio=4.0, gap=0.024, wear
       )
 }
 
-# Seamless tileable woven fabric with arched warp/weft yarns, strand-aligned spun fibers, surface fuzz, and horizon height AO.
+# Seamless tileable woven fabric with arched warp/weft yarns, strand-aligned spun fibers, surface fuzz, grazing micro-fiber sheen, and horizon height AO.
 def smart_woven_cloth(base_color="#4b5a68", scale=18.0, stitch=1, wear=0.25, seed=0) {
   w_amt = clamp(wear, 0.0, 1.0)
   w = weave_grid(scale=scale, width=0.88, stitch=stitch, bevel=0.34, vary=0.18, seed=seed)
@@ -303,5 +310,10 @@ def smart_woven_cloth(base_color="#4b5a68", scale=18.0, stitch=1, wear=0.25, see
         rough=0.97,
         metal=0.0,
         mask=clamp((1.0 - w.mask) * 0.78 + clamp(0.84 - weave_ao, 0.0, 1.0) * 0.50, 0.0, 1.0)
+      )
+    | sheen(
+        color=base_color | hsl(sat=-0.18, light=0.22),
+        rough=clamp(0.54 + fuzz * 0.20 + w_amt * 0.12, 0.42, 0.90),
+        mask=clamp(w.mask * (0.55 + 0.35 * yarn_fib + 0.10 * fuzz) * (0.45 + 0.55 * weave_ao), 0.0, 1.0)
       )
 }

@@ -8,6 +8,7 @@ import image::png;
 import kiln::kmath;
 import kiln::mesh;
 import kiln::preview;
+import kiln::tex;
 
 macro PolyMesh @make_cube(Vec3d center, Vec3d half_size, MatId mat = 0, Vec3d pivot = { 0, 0, 0 })
 {
@@ -59,6 +60,113 @@ macro bool @is_studio_bg(Image* img, uint x, uint y)
 	int b = (int)img.pixels[off + 2];
 	// Background gradient stays within #242830 (36,40,48) .. #3a414e (58,65,78).
 	return r >= 34 && r <= 60 && g >= 38 && g <= 67 && b >= 46 && b <= 80 && (b > r);
+}
+
+macro void @fill_solid_rgba(char[] buf, char r, char g, char b, char a)
+{
+	for (sz i = 0; i + 3 < buf.len; i += 4)
+	{
+		buf[i + 0] = r;
+		buf[i + 1] = g;
+		buf[i + 2] = b;
+		buf[i + 3] = a;
+	}
+}
+
+macro void @fill_solid_rgb(char[] buf, char r, char g, char b)
+{
+	for (sz i = 0; i + 2 < buf.len; i += 3)
+	{
+		buf[i + 0] = r;
+		buf[i + 1] = g;
+		buf[i + 2] = b;
+	}
+}
+
+macro void @disk_luma_stats(Image* img, int r_min, int r_max, long* out_sum, int* out_max, sz* out_count)
+{
+	long sum = 0;
+	int peak = -1;
+	sz count = 0;
+	int cx = (int)(img.width / 2);
+	int cy = (int)(img.height / 2);
+	int r_min2 = r_min * r_min;
+	int r_max2 = r_max * r_max;
+	for (uint y = 0; y < img.height; y++)
+	{
+		int dy = (int)y - cy;
+		for (uint x = 0; x < img.width; x++)
+		{
+			int dx = (int)x - cx;
+			int d2 = dx * dx + dy * dy;
+			if (d2 < r_min2 || d2 > r_max2) continue;
+			int lum = @pixel_luma(img, x, y);
+			sum += (long)lum;
+			if (lum > peak) peak = lum;
+			count++;
+		}
+	}
+	*out_sum = sum;
+	*out_max = peak;
+	*out_count = count;
+}
+
+macro sz @count_diff_pixels(Image* a, Image* b, int threshold)
+{
+	sz bpp = a.bytes_per_pixel();
+	sz total = (sz)a.width * (sz)a.height;
+	sz diff = 0;
+	for (sz i = 0; i < total; i++)
+	{
+		sz o = i * bpp;
+		int dr = math::abs((int)a.pixels[o + 0] - (int)b.pixels[o + 0]);
+		int dg = math::abs((int)a.pixels[o + 1] - (int)b.pixels[o + 1]);
+		int db = math::abs((int)a.pixels[o + 2] - (int)b.pixels[o + 2]);
+		if (dr + dg + db >= threshold) diff++;
+	}
+	return diff;
+}
+
+macro tex::BakedScene @make_baked_scene_for_mesh(PolyMesh* src, String part_name, MatId mat_id, uint tex_res)
+{
+	PolyMesh work = src.clone(mem);
+	work.set_material(mat_id);
+	mesh::op_uv_unwrap(&work, 45.0, 0.01)!!;
+	Vec3d pivot = work.pivot;
+	TriMesh tri = work.triangulate(mem);
+	work.free();
+	mesh::compute_tangents(&tri);
+
+	sz count = (sz)tex_res * (sz)tex_res;
+	tex::BakedPbrTextures btex = {
+		.allocator = mem,
+		.width = tex_res,
+		.height = tex_res,
+		.albedo_rgba = alloc::new_array(mem, char, count * 4),
+		.orm_rgb = alloc::new_array(mem, char, count * 3),
+		.normal_rgb = alloc::new_array(mem, char, count * 3),
+		.uv_scale = { 1.0f, 1.0f },
+		.ior = 1.5f,
+	};
+	@fill_solid_rgba(btex.albedo_rgba, 200, 200, 200, 255);
+	@fill_solid_rgb(btex.orm_rgb, 255, 140, 0);
+	@fill_solid_rgb(btex.normal_rgb, 128, 128, 255);
+
+	tex::BakedPart bpart = {
+		.part_name = part_name.copy(mem),
+		.pivot = pivot,
+		.tri = tri,
+	};
+	bpart.mat_ids.init(mem);
+	bpart.textures.init(mem);
+	bpart.mat_ids.push(mat_id);
+	bpart.textures.push(btex);
+
+	tex::BakedScene bs;
+	bs.init(mem);
+	bs.parts.push(bpart);
+	bs.part_map[bpart.part_name] = 0;
+	return bs;
 }
 
 fn void test_parse_view()
@@ -283,4 +391,508 @@ fn void test_wireframe_pivot_materials_and_file()
 	defer loaded.free();
 	test::eq(loaded.width, (uint)256);
 	test::eq(loaded.height, (uint)256);
+}
+
+fn void test_unlit_exact_srgb()
+{
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	MatId mat = scene.upsert_material({
+		.name = "unlit_coral",
+		.base_color = { 204.0f / 255.0f, 76.0f / 255.0f, 51.0f / 255.0f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.9f,
+		.unlit = true,
+	});
+	scene.set_part("cube", @make_cube({ 0, 0, 0 }, { 0.5, 0.5, 0.5 }, mat));
+
+	Image unlit_img = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer unlit_img.free();
+
+	sz bpp = unlit_img.bytes_per_pixel();
+	uint[3] sample_xy = { 48, 64, 80 };
+	foreach (xy : sample_xy)
+	{
+		sz off = ((sz)xy * (sz)unlit_img.width + (sz)xy) * bpp;
+		test::eq(unlit_img.pixels[off + 0], (char)204);
+		test::eq(unlit_img.pixels[off + 1], (char)76);
+		test::eq(unlit_img.pixels[off + 2], (char)51);
+	}
+
+	// Switching `unlit` off applies studio lighting + ACES tonemapping, creating shading variation across faces.
+	(void)scene.upsert_material({
+		.name = "unlit_coral",
+		.base_color = { 204.0f / 255.0f, 76.0f / 255.0f, 51.0f / 255.0f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.9f,
+		.unlit = false,
+	});
+	Image lit_iso = preview::render_scene_image(&scene, {
+		.view = ISO,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer lit_iso.free();
+	// Re-enable unlit on ISO (all 3 visible faces share exact sRGB color vs lit shading spread).
+	(void)scene.upsert_material({
+		.name = "unlit_coral",
+		.base_color = { 204.0f / 255.0f, 76.0f / 255.0f, 51.0f / 255.0f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.9f,
+		.unlit = true,
+	});
+	Image unlit_iso = preview::render_scene_image(&scene, {
+		.view = ISO,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer unlit_iso.free();
+	sz ctr = ((sz)64 * (sz)lit_iso.width + (sz)64) * bpp;
+	int lit_min_r = 255;
+	int lit_max_r = 0;
+	for (uint y = 36; y < 92; y++)
+	{
+		for (uint x = 36; x < 92; x++)
+		{
+			sz o = ((sz)y * (sz)lit_iso.width + (sz)x) * bpp;
+			// Only inspect pixels where the unlit cube rendered the exact coral face color.
+			if (unlit_iso.pixels[o + 0] == (char)204
+				&& unlit_iso.pixels[o + 1] == (char)76
+				&& unlit_iso.pixels[o + 2] == (char)51)
+			{
+				int r = (int)lit_iso.pixels[o + 0];
+				if (r < lit_min_r) lit_min_r = r;
+				if (r > lit_max_r) lit_max_r = r;
+			}
+		}
+	}
+	test::gt(lit_max_r - lit_min_r, 20);
+
+	// Baked `unlit = true` also bypasses lighting and ACES.
+	PolyMesh cube_src = @make_cube({ 0, 0, 0 }, { 0.5, 0.5, 0.5 }, mat);
+	defer cube_src.free();
+	tex::BakedScene baked = @make_baked_scene_for_mesh(&cube_src, "cube", mat, 4);
+	defer baked.free();
+	tex::BakedPbrTextures* btex = baked.parts.get_ref(0).textures.get_ref(0);
+	@fill_solid_rgba(btex.albedo_rgba, 204, 76, 51, 255);
+	btex.unlit = true;
+
+	Image baked_unlit = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_unlit.free();
+	test::eq(baked_unlit.pixels[ctr + 0], (char)204);
+	test::eq(baked_unlit.pixels[ctr + 1], (char)76);
+	test::eq(baked_unlit.pixels[ctr + 2], (char)51);
+}
+
+fn void test_ior_specular_response()
+{
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	MatId mat = scene.upsert_material({
+		.name = "dielectric",
+		.base_color = { 0.08f, 0.06f, 0.05f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.35f,
+	});
+	PolyMesh sphere = mesh::prim_sphere(0.8, 32, 20, mem)!!;
+	sphere.smooth_shading = true;
+	sphere.set_material(mat);
+	scene.set_part("sphere", sphere);
+
+	Image img_default = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_default.free();
+
+	(void)scene.upsert_material({
+		.name = "dielectric",
+		.base_color = { 0.08f, 0.06f, 0.05f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.35f,
+		.ior = 1.5f,
+		.has_ior = true,
+	});
+	Image img_15 = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_15.free();
+	test::eq(@count_diff_pixels(&img_default, &img_15, 1), (sz)0);
+
+	(void)scene.upsert_material({
+		.name = "dielectric",
+		.base_color = { 0.08f, 0.06f, 0.05f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.35f,
+		.ior = 2.4f,
+		.has_ior = true,
+	});
+	Image img_24 = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_24.free();
+
+	long sum_15;
+	int max_15;
+	sz cnt_15;
+	long sum_24;
+	int max_24;
+	sz cnt_24;
+	@disk_luma_stats(&img_default, 0, 45, &sum_15, &max_15, &cnt_15);
+	@disk_luma_stats(&img_24, 0, 45, &sum_24, &max_24, &cnt_24);
+
+	test::gt(cnt_15, (sz)5000);
+	test::gt(sum_24, sum_15);
+	test::gt(max_24, max_15 + 2000);
+
+	// Baked IOR path produces the same brighter dielectric response at IOR 2.4.
+	PolyMesh sphere_src = mesh::prim_sphere(0.8, 32, 20, mem)!!;
+	defer sphere_src.free();
+	sphere_src.smooth_shading = true;
+	tex::BakedScene baked = @make_baked_scene_for_mesh(&sphere_src, "sphere", mat, 8);
+	defer baked.free();
+	tex::BakedPbrTextures* btex = baked.parts.get_ref(0).textures.get_ref(0);
+	@fill_solid_rgba(btex.albedo_rgba, 20, 15, 13, 255);
+	@fill_solid_rgb(btex.orm_rgb, 255, 89, 0);
+
+	Image baked_15 = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_15.free();
+
+	btex.has_ior = true;
+	btex.ior = 2.4f;
+	Image baked_24 = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_24.free();
+
+	long bsum_15;
+	int bmax_15;
+	sz bcnt_15;
+	long bsum_24;
+	int bmax_24;
+	sz bcnt_24;
+	@disk_luma_stats(&baked_15, 0, 45, &bsum_15, &bmax_15, &bcnt_15);
+	@disk_luma_stats(&baked_24, 0, 45, &bsum_24, &bmax_24, &bcnt_24);
+	test::gt(bsum_24, bsum_15);
+	test::gt(bmax_24, bmax_15 + 2000);
+}
+
+fn void test_sheen_grazing_brightness()
+{
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	MatId mat = scene.upsert_material({
+		.name = "velvet",
+		.base_color = { 0.15f, 0.10f, 0.16f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.90f,
+	});
+	PolyMesh sphere = mesh::prim_sphere(0.8, 32, 20, mem)!!;
+	sphere.smooth_shading = true;
+	sphere.set_material(mat);
+	scene.set_part("sphere", sphere);
+
+	Image img_base = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_base.free();
+
+	(void)scene.upsert_material({
+		.name = "velvet",
+		.base_color = { 0.15f, 0.10f, 0.16f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.90f,
+		.sheen_color = { 0.95f, 0.85f, 1.0f },
+		.sheen_roughness = 0.35f,
+	});
+	Image img_sheen = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer img_sheen.free();
+
+	long base_graze_sum;
+	int base_graze_max;
+	sz graze_cnt;
+	long sheen_graze_sum;
+	int sheen_graze_max;
+	sz graze_cnt2;
+	long base_ctr_sum;
+	int base_ctr_max;
+	sz ctr_cnt;
+	long sheen_ctr_sum;
+	int sheen_ctr_max;
+	sz ctr_cnt2;
+
+	@disk_luma_stats(&img_base, 39, 45, &base_graze_sum, &base_graze_max, &graze_cnt);
+	@disk_luma_stats(&img_sheen, 39, 45, &sheen_graze_sum, &sheen_graze_max, &graze_cnt2);
+	@disk_luma_stats(&img_base, 0, 12, &base_ctr_sum, &base_ctr_max, &ctr_cnt);
+	@disk_luma_stats(&img_sheen, 0, 12, &sheen_ctr_sum, &sheen_ctr_max, &ctr_cnt2);
+
+	test::gt(graze_cnt, (sz)1000);
+	test::gt(ctr_cnt, (sz)300);
+
+	long base_graze_avg = base_graze_sum / (long)graze_cnt;
+	long sheen_graze_avg = sheen_graze_sum / (long)graze_cnt2;
+	long base_ctr_avg = base_ctr_sum / (long)ctr_cnt;
+	long sheen_ctr_avg = sheen_ctr_sum / (long)ctr_cnt2;
+
+	test::gt(sheen_graze_avg, base_graze_avg + 2000);
+	test::gt(sheen_graze_avg - base_graze_avg, sheen_ctr_avg - base_ctr_avg);
+}
+
+fn void test_clearcoat_unbaked_and_baked()
+{
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	MatId mat = scene.upsert_material({
+		.name = "lacquer",
+		.base_color = { 0.12f, 0.08f, 0.08f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.92f,
+	});
+	PolyMesh sphere = mesh::prim_sphere(0.8, 32, 20, mem)!!;
+	sphere.smooth_shading = true;
+	sphere.set_material(mat);
+	scene.set_part("sphere", sphere);
+
+	Image base_img = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer base_img.free();
+
+	(void)scene.upsert_material({
+		.name = "lacquer",
+		.base_color = { 0.12f, 0.08f, 0.08f, 1.0f },
+		.metallic = 0.0f,
+		.roughness = 0.92f,
+		.clearcoat = 1.0f,
+		.clearcoat_roughness = 0.12f,
+	});
+	Image cc_img = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+	}, mem)!!;
+	defer cc_img.free();
+
+	long base_sum;
+	int base_max;
+	sz cnt;
+	long cc_sum;
+	int cc_max;
+	sz cnt2;
+	@disk_luma_stats(&base_img, 0, 45, &base_sum, &base_max, &cnt);
+	@disk_luma_stats(&cc_img, 0, 45, &cc_sum, &cc_max, &cnt2);
+	test::gt(cc_sum, base_sum);
+	test::gt(cc_max, base_max + 5000);
+
+	// Baked clearcoat: scalar factor, textured map, and independent clearcoat normal map.
+	PolyMesh sphere_src = mesh::prim_sphere(0.8, 32, 20, mem)!!;
+	defer sphere_src.free();
+	sphere_src.smooth_shading = true;
+	tex::BakedScene baked = @make_baked_scene_for_mesh(&sphere_src, "sphere", mat, 8);
+	defer baked.free();
+	tex::BakedPbrTextures* btex = baked.parts.get_ref(0).textures.get_ref(0);
+	@fill_solid_rgba(btex.albedo_rgba, 31, 20, 20, 255);
+	@fill_solid_rgb(btex.orm_rgb, 255, 235, 0);
+
+	Image baked_base = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_base.free();
+
+	btex.has_clearcoat = true;
+	btex.clearcoat_factor = 1.0f;
+	btex.clearcoat_roughness_factor = 0.12f;
+	Image baked_scalar = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_scalar.free();
+
+	long bbase_sum;
+	int bbase_max;
+	long bscalar_sum;
+	int bscalar_max;
+	@disk_luma_stats(&baked_base, 0, 45, &bbase_sum, &bbase_max, &cnt);
+	@disk_luma_stats(&baked_scalar, 0, 45, &bscalar_sum, &bscalar_max, &cnt2);
+	test::gt(bscalar_sum, bbase_sum);
+	test::gt(bscalar_max, bbase_max + 5000);
+
+	btex.has_clearcoat_texture = true;
+	btex.clearcoat_rgb = alloc::new_array(mem, char, 8 * 8 * 3);
+	@fill_solid_rgb(btex.clearcoat_rgb, 255, 31, 0);
+	Image baked_tex = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_tex.free();
+
+	long btex_sum;
+	int btex_max;
+	@disk_luma_stats(&baked_tex, 0, 45, &btex_sum, &btex_max, &cnt);
+	test::gt(btex_sum, bbase_sum);
+	test::gt(btex_max, bbase_max + 5000);
+
+	btex.has_clearcoat_normal = true;
+	btex.clearcoat_normal_rgb = alloc::new_array(mem, char, 8 * 8 * 3);
+	@fill_solid_rgb(btex.clearcoat_normal_rgb, 210, 128, 215);
+	Image baked_cc_norm = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+	}, mem)!!;
+	defer baked_cc_norm.free();
+	test::gt(@count_diff_pixels(&baked_tex, &baked_cc_norm, 12), (sz)400);
+}
+
+fn void test_parse_and_render_sheen_clearcoat_channels()
+{
+	test::eq(preview::parse_channel("sheen")!!, PreviewChannel.SHEEN);
+	test::eq(preview::parse_channel("SHEEN")!!, PreviewChannel.SHEEN);
+	test::eq(preview::parse_channel("clearcoat")!!, PreviewChannel.CLEARCOAT);
+	test::eq(preview::parse_channel("CLEARCOAT")!!, PreviewChannel.CLEARCOAT);
+	test::eq(preview::parse_channel("coat")!!, PreviewChannel.CLEARCOAT);
+	test::eq(preview::parse_channel("Coat")!!, PreviewChannel.CLEARCOAT);
+	test::@error(preview::parse_channel("unknown_chan"), preview::RENDER_INVALID_CHANNEL);
+
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	MatId mat = scene.upsert_material({
+		.name = "coated_fabric",
+		.base_color = { 0.3f, 0.3f, 0.35f, 1.0f },
+		.roughness = 0.7f,
+		.sheen_color = { 0.8f, 0.4f, 0.9f },
+		.sheen_roughness = 0.4f,
+		.clearcoat = 0.75f,
+		.clearcoat_roughness = 0.15f,
+	});
+	scene.set_part("cube", @make_cube({ 0, 0, 0 }, { 0.5, 0.5, 0.5 }, mat));
+
+	Image sheen_img = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.channel = SHEEN,
+	}, mem)!!;
+	defer sheen_img.free();
+	test::eq(@is_studio_bg(&sheen_img, 2, 2), true);
+	test::eq(@is_studio_bg(&sheen_img, 64, 64), false);
+	sz bpp = sheen_img.bytes_per_pixel();
+	sz ctr = ((sz)64 * (sz)sheen_img.width + (sz)64) * bpp;
+	test::le(math::abs((int)sheen_img.pixels[ctr + 0] - 204), 2);
+	test::le(math::abs((int)sheen_img.pixels[ctr + 1] - 102), 2);
+	test::le(math::abs((int)sheen_img.pixels[ctr + 2] - 230), 2);
+
+	Image coat_img = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.channel = CLEARCOAT,
+	}, mem)!!;
+	defer coat_img.free();
+	test::eq(@is_studio_bg(&coat_img, 2, 2), true);
+	test::eq(@is_studio_bg(&coat_img, 64, 64), false);
+	test::eq(coat_img.pixels[ctr + 0], coat_img.pixels[ctr + 1]);
+	test::eq(coat_img.pixels[ctr + 1], coat_img.pixels[ctr + 2]);
+	test::le(math::abs((int)coat_img.pixels[ctr + 0] - 191), 2);
+
+	// Baked debug channel sampling for scalar sheen, textured sheen, and textured clearcoat.
+	PolyMesh cube_src = @make_cube({ 0, 0, 0 }, { 0.5, 0.5, 0.5 }, mat);
+	defer cube_src.free();
+	tex::BakedScene baked = @make_baked_scene_for_mesh(&cube_src, "cube", mat, 4);
+	defer baked.free();
+	tex::BakedPbrTextures* btex = baked.parts.get_ref(0).textures.get_ref(0);
+
+	btex.has_sheen = true;
+	btex.sheen_color_factor = { 0.2f, 0.8f, 0.6f };
+	btex.sheen_roughness_factor = 0.5f;
+	Image baked_sheen_scalar = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = SHEEN,
+	}, mem)!!;
+	defer baked_sheen_scalar.free();
+	test::le(math::abs((int)baked_sheen_scalar.pixels[ctr + 0] - 51), 2);
+	test::le(math::abs((int)baked_sheen_scalar.pixels[ctr + 1] - 204), 2);
+	test::le(math::abs((int)baked_sheen_scalar.pixels[ctr + 2] - 153), 2);
+
+	btex.has_sheen_texture = true;
+	btex.sheen_rgba = alloc::new_array(mem, char, 4 * 4 * 4);
+	@fill_solid_rgba(btex.sheen_rgba, 220, 120, 40, 100);
+	Image baked_sheen_tex = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = SHEEN,
+	}, mem)!!;
+	defer baked_sheen_tex.free();
+	test::eq(baked_sheen_tex.pixels[ctr + 0], (char)220);
+	test::eq(baked_sheen_tex.pixels[ctr + 1], (char)120);
+	test::eq(baked_sheen_tex.pixels[ctr + 2], (char)40);
+
+	btex.has_clearcoat = true;
+	btex.has_clearcoat_texture = true;
+	btex.clearcoat_rgb = alloc::new_array(mem, char, 4 * 4 * 3);
+	@fill_solid_rgb(btex.clearcoat_rgb, 180, 40, 0);
+	Image baked_coat_tex = preview::render_scene_image(&scene, {
+		.view = FRONT,
+		.width = 128,
+		.height = 128,
+		.baked = &baked,
+		.channel = CLEARCOAT,
+	}, mem)!!;
+	defer baked_coat_tex.free();
+	test::eq(baked_coat_tex.pixels[ctr + 0], (char)180);
+	test::eq(baked_coat_tex.pixels[ctr + 1], (char)180);
+	test::eq(baked_coat_tex.pixels[ctr + 2], (char)180);
 }

@@ -627,3 +627,133 @@ fn void test_ktx2_normal_mip_renormalization()
 		}
 	}
 }
+
+fn void test_ktx2_sheen_clearcoat_and_clearcoat_normal()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	EvalResult r = ev.eval(
+`material velvet_ktx = pbr(color="#3a1220", rough=0.8)
+  | sheen(color="#e6b0c0", rough=mix(0.25, 0.75, u), mask=smoothstep(0.15, 0.85, v))
+  | tile(scale=(2, 2))
+
+material lacquer_ktx = pbr(color="#1a2433", rough=0.35)
+  | clearcoat(factor=smoothstep(0.15, 0.85, u), rough=mix(0.05, 0.35, v), bump=0.3 * fbm(6, 3))
+  | ior(1.42)
+  | tile(scale=(2, 2))
+
+p_velvet  = box(0.6) | move(-0.6, 0.3, 0) | mat(velvet_ktx)
+p_lacquer = box(0.6) | move( 0.6, 0.3, 0) | mat(lacquer_ktx)
+`);
+	defer r.free();
+	assert(r.ok, "Scene eval failed: %s", r.error);
+
+	tex::BakedScene baked = tex::bake_scene(&ev.scene, &ev.tex_programs, {
+		.bake = { .res = 64, .disable_ao = true },
+		.merge_all = true,
+	}, null, mem)!!;
+	defer baked.free();
+
+	String ktx_path = "/tmp/kiln_ktx2_pbr_ext_test.glb";
+	defer (void)file::delete(ktx_path);
+
+	GlbExportStats stats = glb::export_glb(&ev.scene, ktx_path, {
+		.baked = &baked,
+		.merge_all = true,
+		.texture_format = KTX2,
+		.ktx_quality = 85,
+	})!!;
+	test::eq(stats.materials, (sz)2);
+	test::gt(stats.bytes, (sz)0);
+
+	Object* doc_json = kiln_ktx_test_helpers::parse_glb_json(ktx_path, mem);
+	defer doc_json.free();
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::TEXTURE_BASISU_EXTENSION),
+		"extensionsUsed must include KHR_texture_basisu");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsRequired", gltf::TEXTURE_BASISU_EXTENSION),
+		"extensionsRequired must include KHR_texture_basisu");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::TEXTURE_TRANSFORM_EXTENSION),
+		"extensionsUsed must include KHR_texture_transform");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_SHEEN_EXTENSION),
+		"extensionsUsed must include KHR_materials_sheen");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_CLEARCOAT_EXTENSION),
+		"extensionsUsed must include KHR_materials_clearcoat");
+	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_IOR_EXTENSION),
+		"extensionsUsed must include KHR_materials_ior");
+
+	// Every emitted texture (core + sheen + clearcoat + clearcoat_normal) must use KHR_texture_basisu.
+	Object* json_textures = doc_json.get("textures")!!;
+	test::eq(json_textures.get_len(), (sz)9);
+	for (sz i = 0; i < json_textures.get_len(); i++)
+	{
+		Object* tex_obj = json_textures.get_at(i);
+		test::eq(tex_obj.has_key("source"), false);
+		Object* ext = tex_obj.get("extensions")!!.get(gltf::TEXTURE_BASISU_EXTENSION)!!;
+		test::ge(ext.get_int("source")!!, 0);
+	}
+
+	GltfStream stream = gltf::open(ktx_path)!!;
+	defer stream.close();
+	stream.load_all_buffers()!!;
+	stream.load_all_images()!!;
+
+	// 4 (velvet: albedo, orm, normal, sheen) + 5 (lacquer: albedo, orm, normal, clearcoat, clearcoat_normal).
+	test::eq(stream.gltf.images.len(), (sz)9);
+	foreach (&img : stream.gltf.images)
+	{
+		test::eq(img.mimeType, gltf::ImageType.IMAGE_KTX2);
+	}
+
+	// 1. Velvet: ETC1S sRGB albedo, UASTC linear ORM/normal, UASTC sRGB+alpha shared sheen map.
+	gltf::Material* m_velvet = kiln_ktx_test_helpers::find_gltf_material(&stream.gltf, "velvet_ktx");
+	assert(m_velvet != null, "Missing velvet_ktx");
+	test::eq(m_velvet.sheen.present, true);
+	test::ge(m_velvet.sheen.color_texture.source, 0);
+	test::eq(m_velvet.sheen.roughness_texture.source, m_velvet.sheen.color_texture.source);
+	test::eq_approx(m_velvet.sheen.color_texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_velvet.sheen.color_texture.scale.y, 2.0f, delta: 1e-5);
+
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_velvet.baseColorTexture.source)!!, 64, 64,
+		expect_uastc: false, expect_srgb: true, expect_alpha: false);
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_velvet.metallicRoughnessTexture.source)!!, 64, 64,
+		expect_uastc: true, expect_srgb: false, expect_alpha: false);
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_velvet.normalTexture.source)!!, 64, 64,
+		expect_uastc: true, expect_srgb: false, expect_alpha: false);
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_velvet.sheen.color_texture.source)!!, 64, 64,
+		expect_uastc: true, expect_srgb: true, expect_alpha: true);
+
+	// 2. Lacquer: UASTC linear shared clearcoat + UASTC linear renormalized clearcoat normal + IOR.
+	gltf::Material* m_lacquer = kiln_ktx_test_helpers::find_gltf_material(&stream.gltf, "lacquer_ktx");
+	assert(m_lacquer != null, "Missing lacquer_ktx");
+	test::eq(m_lacquer.has_ior, true);
+	test::eq_approx(m_lacquer.ior, 1.42f, delta: 1e-5);
+	test::eq(m_lacquer.clearcoat.present, true);
+	test::ge(m_lacquer.clearcoat.texture.source, 0);
+	test::eq(m_lacquer.clearcoat.roughness_texture.source, m_lacquer.clearcoat.texture.source);
+	test::ge(m_lacquer.clearcoat.normal_texture.source, 0);
+	test::ne(m_lacquer.clearcoat.normal_texture.source, m_lacquer.clearcoat.texture.source);
+	test::eq_approx(m_lacquer.clearcoat.texture.scale.x, 2.0f, delta: 1e-5);
+	test::eq_approx(m_lacquer.clearcoat.normal_texture.scale.x, 2.0f, delta: 1e-5);
+
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_lacquer.baseColorTexture.source)!!, 64, 64,
+		expect_uastc: false, expect_srgb: true, expect_alpha: false);
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_lacquer.metallicRoughnessTexture.source)!!, 64, 64,
+		expect_uastc: true, expect_srgb: false, expect_alpha: false);
+	kiln_ktx_test_helpers::check_ktx2_blob(
+		stream.get_image_data((uint)m_lacquer.normalTexture.source)!!, 64, 64,
+		expect_uastc: true, expect_srgb: false, expect_alpha: false);
+
+	char[] cc_blob = stream.get_image_data((uint)m_lacquer.clearcoat.texture.source)!!;
+	char[] ccn_blob = stream.get_image_data((uint)m_lacquer.clearcoat.normal_texture.source)!!;
+	kiln_ktx_test_helpers::check_ktx2_blob(cc_blob, 64, 64, expect_uastc: true, expect_srgb: false, expect_alpha: false);
+	kiln_ktx_test_helpers::check_ktx2_blob(ccn_blob, 64, 64, expect_uastc: true, expect_srgb: false, expect_alpha: false);
+	kiln_ktx_test_helpers::check_normal_mips_unit_length(ccn_blob, 2, per_texel_delta: 0.10, mean_delta: 0.02);
+}

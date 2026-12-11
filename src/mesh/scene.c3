@@ -18,14 +18,30 @@ const Vec4f DEFAULT_BASE_COLOR = { 0.78f, 0.78f, 0.80f, 1.0f };
 <* PBR material factors stored in display sRGB (converted to linear on export/render). *>
 struct MaterialDef
 {
-	String name;              // owned by `Scene.allocator`
-	Vec4f base_color;         // display sRGB RGB + opacity alpha in [0, 1]
-	float metallic;           // [0, 1]
-	float roughness;          // [0, 1]
-	Vec3f emissive;           // display sRGB emissive RGB in [0, 1]
-	float emissive_strength;  // >= 0; values > 1 represent HDR glow
-	bool double_sided;        // disable backface culling in glTF
+	String name;                // owned by `Scene.allocator`
+	Vec4f base_color;           // display sRGB RGB + opacity alpha in [0, 1]
+	float metallic;             // [0, 1]
+	float roughness;            // [0, 1]
+	Vec3f emissive;             // display sRGB emissive RGB in [0, 1]
+	float emissive_strength;    // >= 0; values > 1 represent HDR glow
+	bool double_sided;          // disable backface culling in glTF
+	Vec3f sheen_color;          // display sRGB [0, 1]; {0, 0, 0} disables sheen
+	float sheen_roughness;      // [0, 1]
+	float clearcoat;            // [0, 1]; 0 disables clearcoat
+	float clearcoat_roughness;  // [0, 1]
+	float ior;                  // dielectric index of refraction when `has_ior` (>= 1.0, default 1.5)
+	bool has_ior;               // true when an explicit IOR was set
+	bool unlit;                 // `KHR_materials_unlit` flag
 }
+
+<*
+ Return the effective dielectric index of refraction (`1.5` when unset).
+
+ @param self : "Material definition to query"
+
+ @return "Index of refraction (>= 1.0)"
+*>
+fn float MaterialDef.effective_ior(self) => self.has_ior ? self.ior : 1.5f;
 
 <* One named part inside a `Scene`. *>
 struct ScenePart
@@ -63,6 +79,13 @@ fn MaterialDef default_material()
 		.emissive = { 0, 0, 0 },
 		.emissive_strength = 1.0f,
 		.double_sided = false,
+		.sheen_color = { 0, 0, 0 },
+		.sheen_roughness = 0.0f,
+		.clearcoat = 0.0f,
+		.clearcoat_roughness = 0.0f,
+		.ior = 1.5f,
+		.has_ior = false,
+		.unlit = false,
 	};
 }
 

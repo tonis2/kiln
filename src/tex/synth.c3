@@ -95,10 +95,14 @@ struct SynthWorkerJob @private
 	char[] albedo_rgba;
 	char[] orm_rgb;
 	char[] normal_rgb;
+	char[] sheen_rgba;
+	char[] clearcoat_rgb;
+	char[] clearcoat_normal_rgb;
 	Vec3f[] hdr_emissive;
 	float[] height_buf;
 	float[] detail_buf;
 	float[] norm_str_buf;
+	float[] cc_bump_buf;
 	SynthPass pass;
 	uint y_start;
 	uint y_end;
@@ -110,6 +114,20 @@ struct SynthWorkerJob @private
 	bool has_alpha;
 	bool has_emissive;
 	float peak_emissive;
+	bool has_valid;
+	bool has_sheen;
+	Vec3f sheen_col_min;
+	Vec3f sheen_col_max;
+	float sheen_rough_min;
+	float sheen_rough_max;
+	bool has_clearcoat;
+	float cc_min;
+	float cc_max;
+	float cc_rough_min;
+	float cc_rough_max;
+	float cc_bump_min;
+	float cc_bump_max;
+	bool has_cc_normal_detail;
 }
 
 fn EvalCtx build_eval_ctx(
@@ -186,6 +204,19 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 	bool local_alpha = false;
 	bool local_emissive = false;
 	float local_peak = 0.0f;
+	bool local_has_valid = false;
+	bool local_has_sheen = false;
+	Vec3f local_sc_min = { 0, 0, 0 };
+	Vec3f local_sc_max = { 0, 0, 0 };
+	float local_sr_min = 0.0f;
+	float local_sr_max = 0.0f;
+	bool local_has_cc = false;
+	float local_cc_min = 0.0f;
+	float local_cc_max = 0.0f;
+	float local_ccr_min = 0.0f;
+	float local_ccr_max = 0.0f;
+	float local_ccb_min = 0.0f;
+	float local_ccb_max = 0.0f;
 
 	for (uint y = job.y_start; y < job.y_end; y++)
 	{
@@ -214,6 +245,20 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 				if (is_proc) job.height_buf[idx] = 0.0f;
 				if (job.detail_buf.len > 0) job.detail_buf[idx] = 0.0f;
 				if (job.norm_str_buf.len > 0) job.norm_str_buf[idx] = 1.0f;
+				if (job.sheen_rgba.len > 0)
+				{
+					job.sheen_rgba[o4 + 0] = 0;
+					job.sheen_rgba[o4 + 1] = 0;
+					job.sheen_rgba[o4 + 2] = 0;
+					job.sheen_rgba[o4 + 3] = 0;
+				}
+				if (job.clearcoat_rgb.len > 0)
+				{
+					job.clearcoat_rgb[o3 + 0] = 0;
+					job.clearcoat_rgb[o3 + 1] = 0;
+					job.clearcoat_rgb[o3 + 2] = 0;
+				}
+				if (job.cc_bump_buf.len > 0) job.cc_bump_buf[idx] = 0.0f;
 				continue;
 			}
 
@@ -276,12 +321,100 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 				if (c_max > local_peak) local_peak = c_max;
 				if (center.emissive_strength > local_peak) local_peak = center.emissive_strength;
 			}
+
+			if (job.sheen_rgba.len > 0)
+			{
+				Vec3f sc = clamp_rgb(center.sheen_color);
+				float sr = math::clamp(center.sheen_roughness, 0.0f, 1.0f);
+				job.sheen_rgba[o4 + 0] = float_to_u8_dither(sc.x, x, y, 10u);
+				job.sheen_rgba[o4 + 1] = float_to_u8_dither(sc.y, x, y, 11u);
+				job.sheen_rgba[o4 + 2] = float_to_u8_dither(sc.z, x, y, 12u);
+				job.sheen_rgba[o4 + 3] = float_to_u8_dither(sr, x, y, 13u);
+				if (math::max(sc.x, math::max(sc.y, sc.z)) > 1e-4f) local_has_sheen = true;
+				if (!local_has_valid)
+				{
+					local_sc_min = sc;
+					local_sc_max = sc;
+					local_sr_min = sr;
+					local_sr_max = sr;
+				}
+				else
+				{
+					local_sc_min = {
+						math::min(local_sc_min.x, sc.x),
+						math::min(local_sc_min.y, sc.y),
+						math::min(local_sc_min.z, sc.z),
+					};
+					local_sc_max = {
+						math::max(local_sc_max.x, sc.x),
+						math::max(local_sc_max.y, sc.y),
+						math::max(local_sc_max.z, sc.z),
+					};
+					local_sr_min = math::min(local_sr_min, sr);
+					local_sr_max = math::max(local_sr_max, sr);
+				}
+			}
+
+			if (job.clearcoat_rgb.len > 0)
+			{
+				float cc = math::clamp(center.clearcoat, 0.0f, 1.0f);
+				float ccr = math::clamp(center.clearcoat_roughness, 0.0f, 1.0f);
+				job.clearcoat_rgb[o3 + 0] = float_to_u8_dither(cc, x, y, 14u);
+				job.clearcoat_rgb[o3 + 1] = float_to_u8_dither(ccr, x, y, 15u);
+				job.clearcoat_rgb[o3 + 2] = 0;
+				if (cc > 1e-4f) local_has_cc = true;
+				if (!local_has_valid)
+				{
+					local_cc_min = cc;
+					local_cc_max = cc;
+					local_ccr_min = ccr;
+					local_ccr_max = ccr;
+				}
+				else
+				{
+					local_cc_min = math::min(local_cc_min, cc);
+					local_cc_max = math::max(local_cc_max, cc);
+					local_ccr_min = math::min(local_ccr_min, ccr);
+					local_ccr_max = math::max(local_ccr_max, ccr);
+				}
+			}
+
+			if (job.cc_bump_buf.len > 0)
+			{
+				float ccb = math::is_finite(center.clearcoat_bump) ? center.clearcoat_bump : 0.0f;
+				job.cc_bump_buf[idx] = ccb;
+				if (!local_has_valid)
+				{
+					local_ccb_min = ccb;
+					local_ccb_max = ccb;
+				}
+				else
+				{
+					local_ccb_min = math::min(local_ccb_min, ccb);
+					local_ccb_max = math::max(local_ccb_max, ccb);
+				}
+			}
+
+			local_has_valid = true;
 		}
 	}
 
 	job.has_alpha = local_alpha;
 	job.has_emissive = local_emissive;
 	job.peak_emissive = local_peak;
+	job.has_valid = local_has_valid;
+	job.has_sheen = local_has_sheen;
+	job.sheen_col_min = local_sc_min;
+	job.sheen_col_max = local_sc_max;
+	job.sheen_rough_min = local_sr_min;
+	job.sheen_rough_max = local_sr_max;
+	job.has_clearcoat = local_has_cc;
+	job.cc_min = local_cc_min;
+	job.cc_max = local_cc_max;
+	job.cc_rough_min = local_ccr_min;
+	job.cc_rough_max = local_ccr_max;
+	job.cc_bump_min = local_ccb_min;
+	job.cc_bump_max = local_ccb_max;
 }
 
 fn Vec3f sample_buf_normal_interior(
@@ -365,7 +498,7 @@ fn Vec3f sample_buf_normal_tile_scharr(
 	return gradient_to_tangent_normal(dh_dt, dh_db, scale);
 }
 
-fn Vec3f synth_texel_normal(
+fn void synth_texel_normals(
 	SynthWorkerJob* job,
 	uint x,
 	uint y,
@@ -377,10 +510,17 @@ fn Vec3f synth_texel_normal(
 	float max_dist_sq,
 	float max_diag_sq,
 	float min_det,
-	float inv_2eps) @private
+	float inv_2eps,
+	Vec3f* out_base,
+	Vec3f* out_cc) @private
 {
+	*out_base = { 0.0f, 0.0f, 1.0f };
+	*out_cc = { 0.0f, 0.0f, 1.0f };
+
 	float local_scale = job.normal_scale * (job.norm_str_buf.len > 0 ? job.norm_str_buf[idx] : 1.0f);
-	if (local_scale <= 1e-6f) return { 0.0f, 0.0f, 1.0f };
+	bool do_base = job.height_buf.len > 0 && local_scale > 1e-6f;
+	bool do_cc = job.clearcoat_normal_rgb.len > 0 && job.normal_scale > 1e-6f;
+	if (!do_base && !do_cc) return;
 
 	BakedMaps* maps = job.maps;
 	uint w = maps.width;
@@ -390,10 +530,24 @@ fn Vec3f synth_texel_normal(
 	if (maps.tile_mode)
 	{
 		float inv_texel_m = 1.0f / job.texel_m;
-		Vec3f n_macro = sample_buf_normal_tile_scharr(job.height_buf, x, y, w, h, inv_texel_m, local_scale);
-		if (!has_detail) return n_macro;
-		Vec3f n_detail = sample_buf_normal_tile_scharr(job.detail_buf, x, y, w, h, inv_texel_m, local_scale * 1.15f);
-		return combine_normals_rnm(n_macro, n_detail);
+		if (do_base)
+		{
+			Vec3f n_macro = sample_buf_normal_tile_scharr(job.height_buf, x, y, w, h, inv_texel_m, local_scale);
+			if (has_detail)
+			{
+				Vec3f n_detail = sample_buf_normal_tile_scharr(job.detail_buf, x, y, w, h, inv_texel_m, local_scale * 1.15f);
+				*out_base = combine_normals_rnm(n_macro, n_detail);
+			}
+			else
+			{
+				*out_base = n_macro;
+			}
+		}
+		if (do_cc)
+		{
+			*out_cc = sample_buf_normal_tile_scharr(job.cc_bump_buf, x, y, w, h, inv_texel_m, job.normal_scale);
+		}
+		return;
 	}
 
 	Vec3f pos_c = maps.position[idx];
@@ -441,15 +595,30 @@ fn Vec3f synth_texel_normal(
 					&& texel_continuous(maps, i_dr, pos_c, n, min_dist_sq, max_diag_sq);
 
 				float inv_det = 1.0f / det;
-				Vec3f n_macro = sample_buf_normal_interior(
-					job.height_buf, i_l, i_r, i_u, i_d, use_scharr, i_ul, i_ur, i_dl, i_dr,
-					a, bv, c, d, inv_det, local_scale);
-				if (!has_detail) return n_macro;
-
-				Vec3f n_detail = sample_buf_normal_interior(
-					job.detail_buf, i_l, i_r, i_u, i_d, use_scharr, i_ul, i_ur, i_dl, i_dr,
-					a, bv, c, d, inv_det, local_scale * 1.15f);
-				return combine_normals_rnm(n_macro, n_detail);
+				if (do_base)
+				{
+					Vec3f n_macro = sample_buf_normal_interior(
+						job.height_buf, i_l, i_r, i_u, i_d, use_scharr, i_ul, i_ur, i_dl, i_dr,
+						a, bv, c, d, inv_det, local_scale);
+					if (has_detail)
+					{
+						Vec3f n_detail = sample_buf_normal_interior(
+							job.detail_buf, i_l, i_r, i_u, i_d, use_scharr, i_ul, i_ur, i_dl, i_dr,
+							a, bv, c, d, inv_det, local_scale * 1.15f);
+						*out_base = combine_normals_rnm(n_macro, n_detail);
+					}
+					else
+					{
+						*out_base = n_macro;
+					}
+				}
+				if (do_cc)
+				{
+					*out_cc = sample_buf_normal_interior(
+						job.cc_bump_buf, i_l, i_r, i_u, i_d, use_scharr, i_ul, i_ur, i_dl, i_dr,
+						a, bv, c, d, inv_det, job.normal_scale);
+				}
+				return;
 			}
 		}
 	}
@@ -481,15 +650,30 @@ fn Vec3f synth_texel_normal(
 	ctx_bm.bbox = ctx_base.bbox - db * job.inv_bbox;
 	PbrSample s_bm = prog.eval(&ctx_bm);
 
-	float dh_dt = (s_tp.height - s_tm.height) * inv_2eps;
-	float dh_db = (s_bp.height - s_bm.height) * inv_2eps;
-	Vec3f n_macro = gradient_to_tangent_normal(dh_dt, dh_db, local_scale);
-	if (!has_detail) return n_macro;
+	if (do_base)
+	{
+		float dh_dt = (s_tp.height - s_tm.height) * inv_2eps;
+		float dh_db = (s_bp.height - s_bm.height) * inv_2eps;
+		Vec3f n_macro = gradient_to_tangent_normal(dh_dt, dh_db, local_scale);
+		if (has_detail)
+		{
+			float dd_dt = (s_tp.detail_bump - s_tm.detail_bump) * inv_2eps;
+			float dd_db = (s_bp.detail_bump - s_bm.detail_bump) * inv_2eps;
+			Vec3f n_detail = gradient_to_tangent_normal(dd_dt, dd_db, local_scale * 1.15f);
+			*out_base = combine_normals_rnm(n_macro, n_detail);
+		}
+		else
+		{
+			*out_base = n_macro;
+		}
+	}
 
-	float dd_dt = (s_tp.detail_bump - s_tm.detail_bump) * inv_2eps;
-	float dd_db = (s_bp.detail_bump - s_bm.detail_bump) * inv_2eps;
-	Vec3f n_detail = gradient_to_tangent_normal(dd_dt, dd_db, local_scale * 1.15f);
-	return combine_normals_rnm(n_macro, n_detail);
+	if (do_cc)
+	{
+		float dcc_dt = (s_tp.clearcoat_bump - s_tm.clearcoat_bump) * inv_2eps;
+		float dcc_db = (s_bp.clearcoat_bump - s_bm.clearcoat_bump) * inv_2eps;
+		*out_cc = gradient_to_tangent_normal(dcc_dt, dcc_db, job.normal_scale);
+	}
 }
 
 fn void synth_normals_range(SynthWorkerJob* job) @private
@@ -500,6 +684,9 @@ fn void synth_normals_range(SynthWorkerJob* job) @private
 	sz count = (sz)w * (sz)h;
 	float inv_w = 1.0f / (float)w;
 	float inv_h = 1.0f / (float)h;
+	bool write_base = job.height_buf.len > 0;
+	bool write_cc = job.clearcoat_normal_rgb.len > 0;
+	bool local_has_cc_norm = false;
 
 	float min_dist = job.texel_m * 0.01f;
 	float min_dist_sq = min_dist * min_dist;
@@ -519,25 +706,50 @@ fn void synth_normals_range(SynthWorkerJob* job) @private
 			sz idx = row_off + (sz)x;
 			if (!maps.valid[idx]) continue;
 
-			Vec3f tn = synth_texel_normal(
+			Vec3f tn;
+			Vec3f cc_tn;
+			synth_texel_normals(
 				job, x, y, idx, count, ((float)x + 0.5f) * inv_w, v,
-				min_dist_sq, max_dist_sq, max_diag_sq, min_det, inv_2eps);
+				min_dist_sq, max_dist_sq, max_diag_sq, min_det, inv_2eps,
+				&tn, &cc_tn);
 
 			sz o3 = idx * 3;
-			if (math::abs(tn.x) < 1e-5f && math::abs(tn.y) < 1e-5f && tn.z > 0.99999f)
+			if (write_base)
 			{
-				job.normal_rgb[o3 + 0] = 128;
-				job.normal_rgb[o3 + 1] = 128;
-				job.normal_rgb[o3 + 2] = 255;
+				if (math::abs(tn.x) < 1e-5f && math::abs(tn.y) < 1e-5f && tn.z > 0.99999f)
+				{
+					job.normal_rgb[o3 + 0] = 128;
+					job.normal_rgb[o3 + 1] = 128;
+					job.normal_rgb[o3 + 2] = 255;
+				}
+				else
+				{
+					job.normal_rgb[o3 + 0] = float_to_u8_dither(tn.x * 0.5f + 0.5f, x, y, 7u);
+					job.normal_rgb[o3 + 1] = float_to_u8_dither(tn.y * 0.5f + 0.5f, x, y, 8u);
+					job.normal_rgb[o3 + 2] = float_to_u8_dither(tn.z * 0.5f + 0.5f, x, y, 9u);
+				}
 			}
-			else
+
+			if (write_cc)
 			{
-				job.normal_rgb[o3 + 0] = float_to_u8_dither(tn.x * 0.5f + 0.5f, x, y, 7u);
-				job.normal_rgb[o3 + 1] = float_to_u8_dither(tn.y * 0.5f + 0.5f, x, y, 8u);
-				job.normal_rgb[o3 + 2] = float_to_u8_dither(tn.z * 0.5f + 0.5f, x, y, 9u);
+				char r = 128;
+				char g = 128;
+				char b = 255;
+				if (!(math::abs(cc_tn.x) < 1e-5f && math::abs(cc_tn.y) < 1e-5f && cc_tn.z > 0.99999f))
+				{
+					r = float_to_u8_dither(cc_tn.x * 0.5f + 0.5f, x, y, 16u);
+					g = float_to_u8_dither(cc_tn.y * 0.5f + 0.5f, x, y, 17u);
+					b = float_to_u8_dither(cc_tn.z * 0.5f + 0.5f, x, y, 18u);
+				}
+				job.clearcoat_normal_rgb[o3 + 0] = r;
+				job.clearcoat_normal_rgb[o3 + 1] = g;
+				job.clearcoat_normal_rgb[o3 + 2] = b;
+				if (r != 128 || g != 128 || b != 255) local_has_cc_norm = true;
 			}
 		}
 	}
+
+	job.has_cc_normal_detail = local_has_cc_norm;
 }
 
 fn void run_synth_job(SynthWorkerJob* job) @private
@@ -629,6 +841,21 @@ fn void dilate_pbr_gutters(BakedPbrTextures* tex, bool[] initial_valid, uint pas
 	}
 	defer if (tmp_emissive.len > 0) alloc::free(allocator, tmp_emissive);
 
+	bool dilate_sheen = tex.has_sheen_texture && tex.sheen_rgba.len >= count * 4;
+	char[] tmp_sheen;
+	if (dilate_sheen) tmp_sheen = alloc::new_array(allocator, char, count * 4);
+	defer if (tmp_sheen.len > 0) alloc::free(allocator, tmp_sheen);
+
+	bool dilate_cc = tex.has_clearcoat_texture && tex.clearcoat_rgb.len >= count * 3;
+	char[] tmp_cc;
+	if (dilate_cc) tmp_cc = alloc::new_array(allocator, char, count * 3);
+	defer if (tmp_cc.len > 0) alloc::free(allocator, tmp_cc);
+
+	bool dilate_cc_norm = tex.has_clearcoat_normal && tex.clearcoat_normal_rgb.len >= count * 3;
+	char[] tmp_cc_norm;
+	if (dilate_cc_norm) tmp_cc_norm = alloc::new_array(allocator, char, count * 3);
+	defer if (tmp_cc_norm.len > 0) alloc::free(allocator, tmp_cc_norm);
+
 	for (uint pass = 0; pass < passes; pass++)
 	{
 		bool any_filled = false;
@@ -651,7 +878,14 @@ fn void dilate_pbr_gutters(BakedPbrTextures* tex, bool[] initial_valid, uint pas
 				uint sum_er = 0;
 				uint sum_eg = 0;
 				uint sum_eb = 0;
+				uint sum_sr = 0;
+				uint sum_sg = 0;
+				uint sum_sb = 0;
+				uint sum_sa = 0;
+				uint sum_cc = 0;
+				uint sum_ccr = 0;
 				Vec3f sum_n = { 0, 0, 0 };
+				Vec3f sum_ccn = { 0, 0, 0 };
 				uint weight = 0;
 
 				for (int dy = -1; dy <= 1; dy++)
@@ -693,6 +927,27 @@ fn void dilate_pbr_gutters(BakedPbrTextures* tex, bool[] initial_valid, uint pas
 							sum_eg += (uint)tex.emissive_rgb[n3 + 1] * cw;
 							sum_eb += (uint)tex.emissive_rgb[n3 + 2] * cw;
 						}
+						if (dilate_sheen)
+						{
+							sum_sr += (uint)tex.sheen_rgba[n4 + 0] * cw;
+							sum_sg += (uint)tex.sheen_rgba[n4 + 1] * cw;
+							sum_sb += (uint)tex.sheen_rgba[n4 + 2] * cw;
+							sum_sa += (uint)tex.sheen_rgba[n4 + 3] * cw;
+						}
+						if (dilate_cc)
+						{
+							sum_cc += (uint)tex.clearcoat_rgb[n3 + 0] * cw;
+							sum_ccr += (uint)tex.clearcoat_rgb[n3 + 1] * cw;
+						}
+						if (dilate_cc_norm)
+						{
+							Vec3f cnn = {
+								(float)tex.clearcoat_normal_rgb[n3 + 0] / 255.0f * 2.0f - 1.0f,
+								(float)tex.clearcoat_normal_rgb[n3 + 1] / 255.0f * 2.0f - 1.0f,
+								(float)tex.clearcoat_normal_rgb[n3 + 2] / 255.0f * 2.0f - 1.0f,
+							};
+							sum_ccn += cnn * (float)cw;
+						}
 						weight += cw;
 					}
 				}
@@ -723,6 +978,27 @@ fn void dilate_pbr_gutters(BakedPbrTextures* tex, bool[] initial_valid, uint pas
 					tmp_emissive[o3 + 1] = (char)((sum_eg + half_w) / weight);
 					tmp_emissive[o3 + 2] = (char)((sum_eb + half_w) / weight);
 				}
+				if (dilate_sheen)
+				{
+					tmp_sheen[o4 + 0] = (char)((sum_sr + half_w) / weight);
+					tmp_sheen[o4 + 1] = (char)((sum_sg + half_w) / weight);
+					tmp_sheen[o4 + 2] = (char)((sum_sb + half_w) / weight);
+					tmp_sheen[o4 + 3] = (char)((sum_sa + half_w) / weight);
+				}
+				if (dilate_cc)
+				{
+					tmp_cc[o3 + 0] = (char)((sum_cc + half_w) / weight);
+					tmp_cc[o3 + 1] = (char)((sum_ccr + half_w) / weight);
+					tmp_cc[o3 + 2] = 0;
+				}
+				if (dilate_cc_norm)
+				{
+					Vec3f avg_ccn = kmath::vec3f_safe_norm(sum_ccn);
+					if (avg_ccn.dot(avg_ccn) < 0.5f) avg_ccn = { 0.0f, 0.0f, 1.0f };
+					tmp_cc_norm[o3 + 0] = float_to_u8(avg_ccn.x * 0.5f + 0.5f);
+					tmp_cc_norm[o3 + 1] = float_to_u8(avg_ccn.y * 0.5f + 0.5f);
+					tmp_cc_norm[o3 + 2] = float_to_u8(avg_ccn.z * 0.5f + 0.5f);
+				}
 
 				newly[idx] = true;
 				any_filled = true;
@@ -740,6 +1016,9 @@ fn void dilate_pbr_gutters(BakedPbrTextures* tex, bool[] initial_valid, uint pas
 			tex.orm_rgb[o3 : 3] = tmp_orm[o3 : 3];
 			tex.normal_rgb[o3 : 3] = tmp_normal[o3 : 3];
 			if (tex.has_emissive) tex.emissive_rgb[o3 : 3] = tmp_emissive[o3 : 3];
+			if (dilate_sheen) tex.sheen_rgba[o4 : 4] = tmp_sheen[o4 : 4];
+			if (dilate_cc) tex.clearcoat_rgb[o3 : 3] = tmp_cc[o3 : 3];
+			if (dilate_cc_norm) tex.clearcoat_normal_rgb[o3 : 3] = tmp_cc_norm[o3 : 3];
 			filled[idx] = true;
 		}
 	}
@@ -808,23 +1087,47 @@ fn BakedPbrTextures synthesize_pbr(
 		.uv_offset = prog.uv_offset,
 		.uv_rot = prog.uv_rot,
 		.ktx_hint = prog.ktx_hint,
+		.has_ior = prog.has_ior && math::abs(prog.ior - 1.5f) > 1e-5f,
+		.ior = prog.has_ior ? prog.ior : 1.5f,
+		.unlit = prog.unlit,
 	};
+
+	bool prog_has_preset = false;
+	foreach (&l : prog.layers)
+	{
+		if (l.kind == BASE_PRESET)
+		{
+			prog_has_preset = true;
+			break;
+		}
+	}
+	bool may_sheen = prog.uses_sheen || prog_has_preset;
+	bool may_clearcoat = prog.uses_clearcoat || prog_has_preset;
+	bool may_cc_bump = prog.uses_clearcoat_bump || prog_has_preset;
 
 	Vec3f[] hdr_emissive = alloc::new_array(allocator, Vec3f, count);
 	defer alloc::free(allocator, hdr_emissive);
 
+	char[] sheen_rgba;
+	if (may_sheen) sheen_rgba = alloc::new_array(allocator, char, count * 4);
+	char[] clearcoat_rgb;
+	if (may_clearcoat) clearcoat_rgb = alloc::new_array(allocator, char, count * 3);
+
 	float[] height_buf;
 	float[] detail_buf;
 	float[] norm_str_buf;
+	float[] cc_bump_buf;
 	if (prog.is_procedural)
 	{
 		height_buf = alloc::new_array(allocator, float, count);
 		if (prog.uses_detail_bump) detail_buf = alloc::new_array(allocator, float, count);
 		if (prog.uses_normal_strength) norm_str_buf = alloc::new_array(allocator, float, count);
 	}
+	if (may_cc_bump) cc_bump_buf = alloc::new_array(allocator, float, count);
 	defer if (height_buf.len > 0) alloc::free(allocator, height_buf);
 	defer if (detail_buf.len > 0) alloc::free(allocator, detail_buf);
 	defer if (norm_str_buf.len > 0) alloc::free(allocator, norm_str_buf);
+	defer if (cc_bump_buf.len > 0) alloc::free(allocator, cc_bump_buf);
 
 	SpatialBuffers sbufs;
 	if (prog.spatial_passes.len() > 0)
@@ -845,10 +1148,13 @@ fn BakedPbrTextures synthesize_pbr(
 			.albedo_rgba = out.albedo_rgba,
 			.orm_rgb = out.orm_rgb,
 			.normal_rgb = out.normal_rgb,
+			.sheen_rgba = sheen_rgba,
+			.clearcoat_rgb = clearcoat_rgb,
 			.hdr_emissive = hdr_emissive,
 			.height_buf = height_buf,
 			.detail_buf = detail_buf,
 			.norm_str_buf = norm_str_buf,
+			.cc_bump_buf = cc_bump_buf,
 			.pass = SURFACE,
 			.y_start = (h * i) / num_workers,
 			.y_end = (h * (i + 1)) / num_workers,
@@ -860,24 +1166,168 @@ fn BakedPbrTextures synthesize_pbr(
 		};
 	}
 
-	// Pass 1: evaluate surface PBR channels and populate scalar height buffer.
+	// Pass 1: evaluate surface PBR channels and populate scalar height/extension buffers.
 	dispatch_synth_jobs(jobs, SURFACE, allocator);
-
-	// Pass 2: synthesize tangent-space normal map from height buffer + seam fallback.
-	if (prog.is_procedural)
-	{
-		dispatch_synth_jobs(jobs, NORMALS, allocator);
-	}
 
 	// Deterministic reduction over worker slices in fixed order.
 	bool has_alpha = false;
 	bool has_emissive = false;
 	float peak_emissive = 0.0f;
+	bool any_valid = false;
+	bool has_sheen = false;
+	Vec3f sc_min = { 0, 0, 0 };
+	Vec3f sc_max = { 0, 0, 0 };
+	float sr_min = 0.0f;
+	float sr_max = 0.0f;
+	bool has_clearcoat = false;
+	float cc_min = 0.0f;
+	float cc_max = 0.0f;
+	float ccr_min = 0.0f;
+	float ccr_max = 0.0f;
+	float ccb_min = 0.0f;
+	float ccb_max = 0.0f;
+
 	for (uint i = 0; i < num_workers; i++)
 	{
-		if (jobs[i].has_alpha) has_alpha = true;
-		if (jobs[i].has_emissive) has_emissive = true;
-		if (jobs[i].peak_emissive > peak_emissive) peak_emissive = jobs[i].peak_emissive;
+		SynthWorkerJob* j = &jobs[i];
+		if (j.has_alpha) has_alpha = true;
+		if (j.has_emissive) has_emissive = true;
+		if (j.peak_emissive > peak_emissive) peak_emissive = j.peak_emissive;
+		if (!j.has_valid) continue;
+
+		if (j.has_sheen) has_sheen = true;
+		if (j.has_clearcoat) has_clearcoat = true;
+		if (!any_valid)
+		{
+			sc_min = j.sheen_col_min;
+			sc_max = j.sheen_col_max;
+			sr_min = j.sheen_rough_min;
+			sr_max = j.sheen_rough_max;
+			cc_min = j.cc_min;
+			cc_max = j.cc_max;
+			ccr_min = j.cc_rough_min;
+			ccr_max = j.cc_rough_max;
+			ccb_min = j.cc_bump_min;
+			ccb_max = j.cc_bump_max;
+			any_valid = true;
+		}
+		else
+		{
+			sc_min = {
+				math::min(sc_min.x, j.sheen_col_min.x),
+				math::min(sc_min.y, j.sheen_col_min.y),
+				math::min(sc_min.z, j.sheen_col_min.z),
+			};
+			sc_max = {
+				math::max(sc_max.x, j.sheen_col_max.x),
+				math::max(sc_max.y, j.sheen_col_max.y),
+				math::max(sc_max.z, j.sheen_col_max.z),
+			};
+			sr_min = math::min(sr_min, j.sheen_rough_min);
+			sr_max = math::max(sr_max, j.sheen_rough_max);
+			cc_min = math::min(cc_min, j.cc_min);
+			cc_max = math::max(cc_max, j.cc_max);
+			ccr_min = math::min(ccr_min, j.cc_rough_min);
+			ccr_max = math::max(ccr_max, j.cc_rough_max);
+			ccb_min = math::min(ccb_min, j.cc_bump_min);
+			ccb_max = math::max(ccb_max, j.cc_bump_max);
+		}
+	}
+
+	const float CONST_TOL = 1.0f / 255.0f;
+
+	if (may_sheen)
+	{
+		if (!has_sheen || !any_valid)
+		{
+			alloc::free(allocator, sheen_rgba);
+		}
+		else if ((sc_max.x - sc_min.x) <= CONST_TOL
+			&& (sc_max.y - sc_min.y) <= CONST_TOL
+			&& (sc_max.z - sc_min.z) <= CONST_TOL
+			&& (sr_max - sr_min) <= CONST_TOL)
+		{
+			alloc::free(allocator, sheen_rgba);
+			out.has_sheen = true;
+			out.has_sheen_texture = false;
+			out.sheen_color_factor = {
+				(sc_min.x + sc_max.x) * 0.5f,
+				(sc_min.y + sc_max.y) * 0.5f,
+				(sc_min.z + sc_max.z) * 0.5f,
+			};
+			out.sheen_roughness_factor = (sr_min + sr_max) * 0.5f;
+		}
+		else
+		{
+			out.has_sheen = true;
+			out.has_sheen_texture = true;
+			out.sheen_color_factor = { 1.0f, 1.0f, 1.0f };
+			out.sheen_roughness_factor = 1.0f;
+			out.sheen_rgba = sheen_rgba;
+		}
+	}
+
+	if (may_clearcoat)
+	{
+		if (!has_clearcoat || !any_valid)
+		{
+			alloc::free(allocator, clearcoat_rgb);
+		}
+		else if ((cc_max - cc_min) <= CONST_TOL && (ccr_max - ccr_min) <= CONST_TOL)
+		{
+			alloc::free(allocator, clearcoat_rgb);
+			out.has_clearcoat = true;
+			out.has_clearcoat_texture = false;
+			out.clearcoat_factor = (cc_min + cc_max) * 0.5f;
+			out.clearcoat_roughness_factor = (ccr_min + ccr_max) * 0.5f;
+		}
+		else
+		{
+			out.has_clearcoat = true;
+			out.has_clearcoat_texture = true;
+			out.clearcoat_factor = 1.0f;
+			out.clearcoat_roughness_factor = 1.0f;
+			out.clearcoat_rgb = clearcoat_rgb;
+		}
+	}
+
+	bool need_cc_normals = out.has_clearcoat && may_cc_bump && any_valid && (ccb_max - ccb_min) > 1e-6f;
+	char[] cc_normal_rgb;
+	if (need_cc_normals)
+	{
+		cc_normal_rgb = alloc::new_array(allocator, char, count * 3);
+		for (sz idx = 0; idx < count; idx++)
+		{
+			sz o3 = idx * 3;
+			cc_normal_rgb[o3 + 0] = 128;
+			cc_normal_rgb[o3 + 1] = 128;
+			cc_normal_rgb[o3 + 2] = 255;
+		}
+		foreach (&j : jobs) j.clearcoat_normal_rgb = cc_normal_rgb;
+	}
+
+	// Pass 2: synthesize tangent-space normal maps from height/clearcoat_bump buffers + seam fallback.
+	if (prog.is_procedural || need_cc_normals)
+	{
+		dispatch_synth_jobs(jobs, NORMALS, allocator);
+	}
+
+	if (need_cc_normals)
+	{
+		bool has_cc_norm_detail = false;
+		for (uint i = 0; i < num_workers; i++)
+		{
+			if (jobs[i].has_cc_normal_detail) has_cc_norm_detail = true;
+		}
+		if (has_cc_norm_detail)
+		{
+			out.has_clearcoat_normal = true;
+			out.clearcoat_normal_rgb = cc_normal_rgb;
+		}
+		else
+		{
+			alloc::free(allocator, cc_normal_rgb);
+		}
 	}
 
 	out.has_alpha = has_alpha;
@@ -960,8 +1410,9 @@ fn BakedPbrTextures synthesize_tileable_pbr(
 <*
  Write synthesized PBR texture buffers as PNG files into `dir`.
 
- Writes `<dir>/<prefix>albedo.png`, `orm.png`, `normal.png`, and `emissive.png` (only when
- `tex.has_emissive` is true). Creates `dir` recursively if it does not yet exist.
+ Writes `<dir>/<prefix>albedo.png`, `orm.png`, `normal.png`, and optional `emissive.png`,
+ `sheen.png`, `clearcoat.png`, and `clearcoat_normal.png` when present. Creates `dir` recursively
+ if it does not yet exist.
 
  @param [&in] tex : "Synthesized texture buffers"
  @param [in] dir : "Output directory path"
@@ -1020,6 +1471,42 @@ fn void? write_pbr_maps_dir(BakedPbrTextures* tex, String dir, String prefix = "
 				.pixels = tex.emissive_rgb,
 			};
 			image::png::save_file(&emissive_img, string::tformat("%s/%s%s", clean_dir, prefix, "emissive.png"))!;
+		}
+
+		if (tex.has_sheen_texture && tex.sheen_rgba.len >= (sz)tex.width * (sz)tex.height * 4)
+		{
+			Image sheen_img = {
+				.width = tex.width,
+				.height = tex.height,
+				.bit_depth = 8,
+				.format = RGBA,
+				.pixels = tex.sheen_rgba,
+			};
+			image::png::save_file(&sheen_img, string::tformat("%s/%s%s", clean_dir, prefix, "sheen.png"))!;
+		}
+
+		if (tex.has_clearcoat_texture && tex.clearcoat_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
+		{
+			Image cc_img = {
+				.width = tex.width,
+				.height = tex.height,
+				.bit_depth = 8,
+				.format = RGB,
+				.pixels = tex.clearcoat_rgb,
+			};
+			image::png::save_file(&cc_img, string::tformat("%s/%s%s", clean_dir, prefix, "clearcoat.png"))!;
+		}
+
+		if (tex.has_clearcoat_normal && tex.clearcoat_normal_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
+		{
+			Image ccn_img = {
+				.width = tex.width,
+				.height = tex.height,
+				.bit_depth = 8,
+				.format = RGB,
+				.pixels = tex.clearcoat_normal_rgb,
+			};
+			image::png::save_file(&ccn_img, string::tformat("%s/%s%s", clean_dir, prefix, "clearcoat_normal.png"))!;
 		}
 	};
 }

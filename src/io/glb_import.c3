@@ -361,7 +361,7 @@ fn MatId resolve_import_material(
 {
 	if (mat_remap[gltf_mat_idx] >= 0) return (MatId)mat_remap[gltf_mat_idx];
 
-	gltf::Material m = stream.gltf.materials[gltf_mat_idx];
+	gltf::Material* m = stream.gltf.materials.get_ref(gltf_mat_idx);
 	String name = m.name.len > 0 ? m.name : string::tformat("glb_mat_%d", gltf_mat_idx);
 
 	MaterialDef def = {
@@ -381,7 +381,33 @@ fn MatId resolve_import_material(
 		},
 		.emissive_strength = m.emissiveStrength > 0.0f ? m.emissiveStrength : 1.0f,
 		.double_sided = m.doubleSided,
+		.ior = 1.5f,
+		.has_ior = false,
+		.unlit = m.unlit,
 	};
+
+	if (!m.unlit)
+	{
+		if (m.has_ior && math::is_finite(m.ior) && m.ior >= 0.0f)
+		{
+			def.has_ior = true;
+			def.ior = m.ior;
+		}
+		if (m.sheen.present)
+		{
+			def.sheen_color = {
+				kmath::linear_to_srgb(m.sheen.color_factor.x),
+				kmath::linear_to_srgb(m.sheen.color_factor.y),
+				kmath::linear_to_srgb(m.sheen.color_factor.z),
+			};
+			def.sheen_roughness = math::clamp(m.sheen.roughness_factor, 0.0f, 1.0f);
+		}
+		if (m.clearcoat.present)
+		{
+			def.clearcoat = math::clamp(m.clearcoat.factor, 0.0f, 1.0f);
+			def.clearcoat_roughness = math::clamp(m.clearcoat.roughness_factor, 0.0f, 1.0f);
+		}
+	}
 
 	MatId id = scene.upsert_material(def);
 	mat_remap[gltf_mat_idx] = (int)id;

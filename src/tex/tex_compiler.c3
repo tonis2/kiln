@@ -121,6 +121,8 @@ struct TexCompiler @local
 	bool has_uv_offset_set;
 	bool has_uv_rot_set;
 	bool has_ktx_hint_set;
+	bool has_ior_set;
+	bool has_unlit_set;
 }
 
 // --- Error & stack helpers ---
@@ -646,6 +648,10 @@ fn bool is_material_stage_callee(String name) @local
 		case "panel_lines":
 		case "emissive":
 		case "alpha":
+		case "sheen":
+		case "clearcoat":
+		case "ior":
+		case "unlit":
 		case "image":
 		case "tex":
 		case "mat_blend":
@@ -5904,6 +5910,11 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 		relocate_expr_ref(&l.alpha, code_base);
 		relocate_expr_ref(&l.ao, code_base);
 		relocate_expr_ref(&l.emissive_strength, code_base);
+		relocate_color_val(&l.sheen_color, code_base);
+		relocate_expr_ref(&l.sheen_rough, code_base);
+		relocate_expr_ref(&l.clearcoat, code_base);
+		relocate_expr_ref(&l.clearcoat_rough, code_base);
+		relocate_expr_ref(&l.clearcoat_bump, code_base);
 		relocate_expr_ref(&l.scale, code_base);
 		relocate_expr_ref(&l.param_a, code_base);
 		relocate_expr_ref(&l.param_b, code_base);
@@ -5919,6 +5930,20 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 	if (ext.uses_thickness) self.prog.uses_thickness = true;
 	if (ext.uses_detail_bump) self.prog.uses_detail_bump = true;
 	if (ext.uses_normal_strength) self.prog.uses_normal_strength = true;
+	if (ext.uses_sheen) self.prog.uses_sheen = true;
+	if (ext.uses_clearcoat) self.prog.uses_clearcoat = true;
+	if (ext.uses_clearcoat_bump) self.prog.uses_clearcoat_bump = true;
+	if (!self.has_ior_set && ext.has_ior)
+	{
+		self.prog.has_ior = true;
+		self.prog.ior = ext.ior;
+		if (dst_mreg == 0u) self.has_ior_set = true;
+	}
+	if (!self.has_unlit_set && ext.unlit)
+	{
+		self.prog.unlit = true;
+		if (dst_mreg == 0u) self.has_unlit_set = true;
+	}
 	if (!self.has_tileable_set && ext.tileable)
 	{
 		self.prog.tileable = true;
@@ -5971,6 +5996,40 @@ fn void TexCompiler.emit_flat_material_into(&self, mesh::MaterialDef mat, uint d
 			.const_color = { mat.emissive.x, mat.emissive.y, mat.emissive.z, 1.0f },
 		};
 		layer.emissive_strength = { .valid = true, .is_const = true, .const_val = mat.emissive_strength };
+	}
+	bool has_sheen = mat.sheen_color.x > 1e-6f || mat.sheen_color.y > 1e-6f || mat.sheen_color.z > 1e-6f;
+	if (has_sheen || mat.sheen_roughness > 1e-6f)
+	{
+		if (has_sheen)
+		{
+			layer.sheen_color = {
+				.valid = true,
+				.const_color = { mat.sheen_color.x, mat.sheen_color.y, mat.sheen_color.z, 1.0f },
+			};
+		}
+		layer.sheen_rough = { .valid = true, .is_const = true, .const_val = mat.sheen_roughness };
+		self.prog.uses_sheen = true;
+	}
+	bool has_cc = mat.clearcoat > 1e-6f;
+	if (has_cc || mat.clearcoat_roughness > 1e-6f)
+	{
+		if (has_cc)
+		{
+			layer.clearcoat = { .valid = true, .is_const = true, .const_val = mat.clearcoat };
+		}
+		layer.clearcoat_rough = { .valid = true, .is_const = true, .const_val = mat.clearcoat_roughness };
+		self.prog.uses_clearcoat = true;
+	}
+	if (!self.has_ior_set && mat.has_ior)
+	{
+		self.prog.has_ior = true;
+		self.prog.ior = mat.ior;
+		if (dst_mreg == 0u) self.has_ior_set = true;
+	}
+	if (!self.has_unlit_set && mat.unlit)
+	{
+		self.prog.unlit = true;
+		if (dst_mreg == 0u) self.has_unlit_set = true;
 	}
 	self.prog.layers.push(layer);
 }
@@ -6074,6 +6133,17 @@ fn float? TexCompiler.compile_const_deg_arg(&self, lang::ExprId id, String what)
 	return (float)kmath::deg_to_rad((double)r.const_val);
 }
 
+fn float? TexCompiler.compile_const_ior_arg(&self, lang::ExprId id, String what)
+{
+	TexExprRef r = self.compile_scalar(id)!;
+	if (!r.is_const || !math::is_finite(r.const_val) || r.const_val < 1.0f)
+	{
+		self.fail_fmt(self.ast.expr(id), "%s must be a constant finite number >= 1.0", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	return r.const_val;
+}
+
 fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
 {
 	TexLayer layer = { .kind = BASE_PBR, .dst_mat_reg = dst_mreg };
@@ -6126,6 +6196,33 @@ fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] arg
 				layer.color_b = self.compile_color(arg.value)!;
 			case "emissive_strength":
 				layer.emissive_strength = self.compile_scalar(arg.value)!;
+			case "sheen":
+			case "sheen_color":
+				layer.sheen_color = self.compile_color(arg.value)!;
+				self.prog.uses_sheen = true;
+			case "sheen_rough":
+			case "sheen_roughness":
+				layer.sheen_rough = self.compile_scalar(arg.value)!;
+				self.prog.uses_sheen = true;
+			case "clearcoat":
+				layer.clearcoat = self.compile_scalar(arg.value)!;
+				self.prog.uses_clearcoat = true;
+			case "clearcoat_rough":
+			case "clearcoat_roughness":
+				layer.clearcoat_rough = self.compile_scalar(arg.value)!;
+				self.prog.uses_clearcoat = true;
+			case "clearcoat_bump":
+				layer.clearcoat_bump = self.compile_scalar(arg.value)!;
+				self.prog.uses_clearcoat = true;
+				self.prog.uses_clearcoat_bump = true;
+				self.prog.is_procedural = true;
+			case "ior":
+				self.prog.ior = self.compile_const_ior_arg(arg.value, "pbr(ior=...)")!;
+				self.prog.has_ior = true;
+				self.has_ior_set = true;
+			case "unlit":
+				self.prog.unlit = self.compile_const_bool_arg(arg.value, "pbr(unlit=...)")!;
+				self.has_unlit_set = true;
 			case "seed":
 				TexExprRef sref = self.compile_scalar(arg.value)!;
 				if (!sref.is_const)
@@ -6303,6 +6400,25 @@ fn void? TexCompiler.compile_layer_stage(&self, lang::Expr* e, lang::CallArg[] a
 				layer.alpha = self.compile_scalar(arg.value)!;
 			case "ao":
 				layer.ao = self.compile_scalar(arg.value)!;
+			case "sheen":
+			case "sheen_color":
+				layer.sheen_color = self.compile_color(arg.value)!;
+				self.prog.uses_sheen = true;
+			case "sheen_rough":
+			case "sheen_roughness":
+				layer.sheen_rough = self.compile_scalar(arg.value)!;
+				self.prog.uses_sheen = true;
+			case "clearcoat":
+				layer.clearcoat = self.compile_scalar(arg.value)!;
+				self.prog.uses_clearcoat = true;
+			case "clearcoat_rough":
+			case "clearcoat_roughness":
+				layer.clearcoat_rough = self.compile_scalar(arg.value)!;
+				self.prog.uses_clearcoat = true;
+			case "clearcoat_bump":
+				layer.clearcoat_bump = self.compile_scalar(arg.value)!;
+				self.prog.uses_clearcoat = true;
+				self.prog.uses_clearcoat_bump = true;
 			case "mask":
 				layer.mask = self.compile_scalar(arg.value)!;
 			case "opacity":
@@ -6746,6 +6862,193 @@ fn void? TexCompiler.compile_alpha_stage(&self, lang::Expr* e, lang::CallArg[] a
 	self.prog.layers.push(layer);
 }
 
+fn void? TexCompiler.compile_sheen_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = SHEEN, .dst_mat_reg = dst_mreg };
+	self.prog.uses_sheen = true;
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: layer.sheen_color = self.compile_color(arg.value)!;
+				case 1: layer.sheen_rough = self.compile_scalar(arg.value)!;
+				default:
+					self.fail(e, "sheen() accepts at most 2 positional arguments (color, rough)");
+					return TEX_COMPILE_ERROR~;
+			}
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "color":
+			case "sheen_color":
+				layer.sheen_color = self.compile_color(arg.value)!;
+			case "rough":
+			case "roughness":
+			case "sheen_rough":
+			case "sheen_roughness":
+				layer.sheen_rough = self.compile_scalar(arg.value)!;
+			case "mask":
+				layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown sheen() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	if (!layer.sheen_color.valid && !layer.sheen_rough.valid)
+	{
+		self.fail(e, "sheen() requires at least a color or roughness");
+		return TEX_COMPILE_ERROR~;
+	}
+	if (layer.sheen_color.is_dynamic
+		|| (layer.sheen_rough.valid && !layer.sheen_rough.is_const)
+		|| (layer.mask.valid && !layer.mask.is_const))
+	{
+		self.prog.is_procedural = true;
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_clearcoat_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = CLEARCOAT, .dst_mat_reg = dst_mreg };
+	self.prog.uses_clearcoat = true;
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: layer.clearcoat = self.compile_scalar(arg.value)!;
+				case 1: layer.clearcoat_rough = self.compile_scalar(arg.value)!;
+				default:
+					self.fail(e, "clearcoat() accepts at most 2 positional arguments (factor, rough)");
+					return TEX_COMPILE_ERROR~;
+			}
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "factor":
+			case "clearcoat":
+				layer.clearcoat = self.compile_scalar(arg.value)!;
+			case "rough":
+			case "roughness":
+			case "clearcoat_rough":
+			case "clearcoat_roughness":
+				layer.clearcoat_rough = self.compile_scalar(arg.value)!;
+			case "bump":
+			case "clearcoat_bump":
+				layer.clearcoat_bump = self.compile_scalar(arg.value)!;
+				self.prog.uses_clearcoat_bump = true;
+				self.prog.is_procedural = true;
+			case "mask":
+				layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown clearcoat() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	if ((layer.clearcoat.valid && !layer.clearcoat.is_const)
+		|| (layer.clearcoat_rough.valid && !layer.clearcoat_rough.is_const)
+		|| (layer.clearcoat_bump.valid && !layer.clearcoat_bump.is_const)
+		|| (layer.mask.valid && !layer.mask.is_const))
+	{
+		self.prog.is_procedural = true;
+	}
+	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_ior_stage(&self, lang::Expr* e, lang::CallArg[] args)
+{
+	bool has_val = false;
+	float val = 1.5f;
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos > 0 || has_val)
+			{
+				self.fail(e, "ior() accepts 1 argument (value)");
+				return TEX_COMPILE_ERROR~;
+			}
+			val = self.compile_const_ior_arg(arg.value, "ior()")!;
+			has_val = true;
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "value":
+			case "ior":
+				if (has_val)
+				{
+					self.fail(e, "ior() received duplicate value argument");
+					return TEX_COMPILE_ERROR~;
+				}
+				val = self.compile_const_ior_arg(arg.value, "ior()")!;
+				has_val = true;
+			default:
+				self.fail_fmt(e, "Unknown ior() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	if (!has_val)
+	{
+		self.fail(e, "ior() requires a value >= 1.0");
+		return TEX_COMPILE_ERROR~;
+	}
+	self.prog.has_ior = true;
+	self.prog.ior = val;
+	self.has_ior_set = true;
+}
+
+fn void? TexCompiler.compile_unlit_stage(&self, lang::Expr* e, lang::CallArg[] args)
+{
+	bool has_val = false;
+	bool val = true;
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos > 0 || has_val)
+			{
+				self.fail(e, "unlit() accepts at most 1 argument (boolean)");
+				return TEX_COMPILE_ERROR~;
+			}
+			val = self.compile_const_bool_arg(arg.value, "unlit()")!;
+			has_val = true;
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "value":
+			case "unlit":
+				if (has_val)
+				{
+					self.fail(e, "unlit() received duplicate value argument");
+					return TEX_COMPILE_ERROR~;
+				}
+				val = self.compile_const_bool_arg(arg.value, "unlit()")!;
+				has_val = true;
+			default:
+				self.fail_fmt(e, "Unknown unlit() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.unlit = val;
+	self.has_unlit_set = true;
+}
+
 fn void? TexCompiler.compile_image_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
 {
 	TexLayer layer = { .kind = IMAGE, .dst_mat_reg = dst_mreg };
@@ -6889,6 +7192,14 @@ fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, 
 			self.compile_emissive_stage(e, args, dst_mreg)!;
 		case "alpha":
 			self.compile_alpha_stage(e, args, dst_mreg)!;
+		case "sheen":
+			self.compile_sheen_stage(e, args, dst_mreg)!;
+		case "clearcoat":
+			self.compile_clearcoat_stage(e, args, dst_mreg)!;
+		case "ior":
+			self.compile_ior_stage(e, args)!;
+		case "unlit":
+			self.compile_unlit_stage(e, args)!;
 		case "image":
 		case "tex":
 			self.compile_image_stage(e, args, dst_mreg)!;

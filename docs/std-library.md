@@ -141,14 +141,14 @@ Composable Substance / Material Maker–style smart material layers (pipeable on
 
 | Macro & Signature | Material Behavior |
 |---|---|
-| `smart_moss(base, amount=0.48, scale=11.0, contrast=0.75, seed=0)` | Pipeable sky-facing moss coat height-blended onto `base` using `bent_ny`, AO, and multi-tone foliage color |
-| `smart_rust(base, amount=0.48, drips_amt=0.45, scale=10.0, contrast=0.78, seed=0)` | Pipeable pitted iron-oxide rust layer (`metal=0.0`) with downward drips height-blended over `base` |
-| `smart_edge_chip(base, under_color=metal_f0("steel"), under_rough=0.22, under_metal=1.0, curv=curvature, level=0.46, contrast=0.74, seed=0)` | Pipeable chipped-paint edge wear exposing an underlying physical metallic surface along convex edges |
-| `smart_grime(base, amount=0.46, reach=0.22, color="#1a1712", seed=0)` | Pipeable crevice dirt and lower-`by` ground grime weathering pass over `base` |
+| `smart_moss(base, amount=0.48, scale=11.0, contrast=0.75, seed=0)` | Pipeable sky-facing moss coat height-blended onto `base` using `bent_ny`, AO, multi-tone foliage color, subtle organic velvet sheen (`KHR_materials_sheen`), and `clearcoat=0.0` to break glossy coats underneath |
+| `smart_rust(base, amount=0.48, drips_amt=0.45, scale=10.0, contrast=0.78, seed=0)` | Pipeable pitted iron-oxide rust layer (`metal=0.0`, `clearcoat=0.0`) with downward drips height-blended over `base`, stripping any underlying clearcoat |
+| `smart_edge_chip(base, under_color="#CFD4D9", under_rough=0.18, under_metal=1.0, curv=curvature, level=0.46, contrast=0.74, seed=0)` | Pipeable chipped-paint edge wear exposing a matte primer rim and underlying physical metallic surface along convex edges while stripping clearcoat (`clearcoat=0.0`) |
+| `smart_grime(base, amount=0.46, reach=0.22, color="#1a1712", seed=0)` | Pipeable crevice dirt and lower-`by` ground grime weathering pass over `base` that also strips clearcoat (`clearcoat=0.0`) |
 | `smart_stone_wall(scale=4.0, ratio=2.0, moss=0.35, seed=0)` | Standalone variable-length dressed stone wall built with `uneven_bricks`, per-stone `cell_uv` grain, `slope_blur`, height curvature/HBAO, and optional moss |
 | `smart_aged_bronze(patina=0.52, wear=0.50, seed=0)` | Standalone cast bronze (`metal_f0("bronze")`) with strictly dielectric matte teal verdigris patina in crevices and burnished metallic highlights on raised edges |
 | `smart_oak_planks(base_color="#8a623c", scale=4.0, ratio=4.0, gap=0.024, wear=0.35, seed=0)` | Standalone seamless `tileable=true` oak floorboards with independent per-plank `cell_uv(wood_grain)` + `cell_uv(fibers)`, horizon `height_ao`, and fine `scratches` |
-| `smart_woven_cloth(base_color="#4b5a68", scale=18.0, stitch=1, wear=0.25, seed=0)` | Standalone seamless `tileable=true` interlaced fabric using `weave_grid`, aligned yarn `cell_uv(fibers)`, surface fuzz, and horizon `height_ao` |
+| `smart_woven_cloth(base_color="#4b5a68", scale=18.0, stitch=1, wear=0.25, seed=0)` | Standalone seamless `tileable=true` interlaced fabric using `weave_grid`, aligned yarn `cell_uv(fibers)`, surface fuzz, horizon `height_ao`, and yarn-masked grazing micro-fiber `sheen(...)` (`KHR_materials_sheen`) |
 
 ### Example
 

@@ -27,7 +27,7 @@ enum PresetKind : char (String id_name, String desc)
 	OAK_WOOD          { "oak_wood",          "3D cylindrical oak growth rings with anisotropic wood fiber grain and satin varnish" },
 	RUBBER_TIRE       { "rubber_tire",       "Matte dark vulcanized rubber with micro-pebble grain and lower-Y road dust" },
 	STONE_BRICK       { "stone_brick",       "3D triplanar running-bond dressed stone blocks with recessed mortar and moss" },
-	FABRIC            { "fabric",            "3D woven cloth cross-hatch fibers with soft roughness and fold variation" },
+	FABRIC            { "fabric",            "3D woven cloth cross-hatch fibers with soft grazing sheen and fold variation" },
 	STYLIZED_PAINT    { "stylized_paint",    "Painterly hand-brushed color modulation with crisp edge rim highlights and cavity shading" },
 }
 
@@ -920,6 +920,9 @@ fn PbrSample eval_rally_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear,
 	float metal = 0.22f;
 	float h = 0.10f + (orange_peel - 0.5f) * 0.024f - sc * 0.045f;
 	float detail_b = (orange_peel - 0.5f) * 0.020f - sc * 0.024f;
+	float cc = 0.92f;
+	float cc_r = math::clamp(0.05f + 0.06f * dust_film + 0.16f * sc, 0.04f, 0.45f);
+	float cc_bump = (orange_peel - 0.5f) * 0.012f;
 
 	// Two-stage stone chips: pale matte dielectric primer ring around shiny raw steel core.
 	float chip_drive = eff_wear * (0.35f + 0.90f * wear) * (0.48f + 0.82f * ridge) + sc * 0.35f * wear;
@@ -934,12 +937,15 @@ fn PbrSample eval_rally_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear,
 	metal = kmath::lerp_f(metal, 1.0f, kmath::smoothstep_f(0.18f, 0.48f, bare_mask));
 	h = kmath::lerp_f(h, 0.04f, primer_mask);
 	h = kmath::lerp_f(h, -0.05f - sc * 0.03f, bare_mask);
+	cc = kmath::lerp_f(cc, 0.0f, primer_mask);
+	cc = kmath::lerp_f(cc, 0.0f, bare_mask);
 
 	// Vertical -Y oil and grime streaks leaking below trim crevices
 	float oil_streak = drip * vert * grime * math::clamp(eff_cav * 0.95f + (1.0f - ctx.ao) * 0.70f, 0.0f, 1.0f);
 	col = col.lerp({ 0.14f, 0.12f, 0.10f }, oil_streak * 0.65f);
 	rough = kmath::lerp_f(rough, 0.56f, oil_streak * 0.55f);
 	metal = kmath::lerp_f(metal, 0.0f, oil_streak * 0.75f);
+	cc = kmath::lerp_f(cc, 0.0f, oil_streak);
 
 	// Lower-Y road grime and mud splatter (Y-up: `ctx.bbox.y` near 0 is wheel/ground level).
 	float low_y = kmath::smoothstep_f(0.30f, 0.0f, ctx.bbox.y);
@@ -953,6 +959,8 @@ fn PbrSample eval_rally_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear,
 	rough = kmath::lerp_f(rough, 0.91f, mud);
 	metal = kmath::lerp_f(metal, 0.0f, mud);
 	h += mud * (0.055f + 0.045f * splatter);
+	cc = math::clamp(kmath::lerp_f(cc, 0.0f, mud), 0.0f, 1.0f);
+	cc_bump *= cc;
 
 	return {
 		.albedo = clamp_rgb(col),
@@ -963,6 +971,9 @@ fn PbrSample eval_rally_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear,
 		.height = h,
 		.detail_bump = detail_b,
 		.normal_strength = 1.0f,
+		.clearcoat = cc,
+		.clearcoat_roughness = cc_r,
+		.clearcoat_bump = cc_bump,
 	};
 }
 
@@ -1153,6 +1164,12 @@ fn PbrSample eval_oak_wood(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, fl
 	col = col.lerp({ 0.07f, 0.05f, 0.03f }, dirt * 0.62f);
 	rough = kmath::lerp_f(rough, 0.88f, dirt * 0.55f);
 
+	// Satin wood varnish sits on intact plank faces, damped in pores and stripped by wear and grime.
+	float cc = math::clamp(
+		0.36f * plank_mask * (1.0f - pore_groove * 0.65f) * (1.0f - worn * 0.90f) * (1.0f - dirt * 0.85f),
+		0.0f, 1.0f);
+	float cc_r = math::clamp(0.24f + 0.12f * (1.0f - latewood) + 0.14f * sc, 0.18f, 0.55f);
+
 	return {
 		.albedo = clamp_rgb(col),
 		.alpha = 1.0f,
@@ -1162,6 +1179,8 @@ fn PbrSample eval_oak_wood(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, fl
 		.height = h,
 		.detail_bump = (fiber - 0.5f) * 0.020f - pore_groove * 0.028f,
 		.normal_strength = 1.0f,
+		.clearcoat = cc,
+		.clearcoat_roughness = cc_r,
 	};
 }
 
@@ -1330,6 +1349,12 @@ fn PbrSample eval_fabric(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, floa
 	col = col.lerp(base_col * 0.30f, shade * 0.68f);
 	rough = kmath::lerp_f(rough, 0.96f, shade * 0.40f);
 
+	// Grazing micro-fiber sheen: warm-lifted on yarn crowns and frayed edges, damped by crevice grime.
+	Vec3f sheen_tint = clamp_rgb(base_col * 0.72f + (Vec3f){ 0.24f, 0.23f, 0.22f });
+	float sheen_scale = (0.65f + 0.35f * cw.height + fray * 0.22f) * (1.0f - shade * 0.75f);
+	Vec3f sheen_col = clamp_rgb(sheen_tint * sheen_scale);
+	float sheen_r = math::clamp(0.56f + (1.0f - cw.height) * 0.18f + fray * 0.14f + shade * 0.12f, 0.42f, 0.92f);
+
 	return {
 		.albedo = clamp_rgb(col),
 		.alpha = 1.0f,
@@ -1339,6 +1364,8 @@ fn PbrSample eval_fabric(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, floa
 		.height = h,
 		.detail_bump = (slub - 0.5f) * 0.020f,
 		.normal_strength = 1.0f,
+		.sheen_color = sheen_col,
+		.sheen_roughness = sheen_r,
 	};
 }
 

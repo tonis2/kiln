@@ -19,7 +19,7 @@ material crate_paint = pbr(color=olive, rough=0.44 + 0.12 * fbm(20, 3), metal=0.
 
 ### Base Stages
 
-- `pbr(color, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
+- `pbr(color, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=|sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, ior=, unlit=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
 - `preset(name, color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
 
 ### Pipeline Stages
@@ -28,7 +28,7 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 
 | Stage | Signature & Purpose |
 |---|---|
-| `layer` / `coat` | `layer(color=, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, mask=, opacity=, blend=, height_contrast=, height_offset=, color_blend=, rough_blend=, height_blend=)` — blend a material layer using `mask` (supports `blend="height"` physical height blending, additive RNM `detail=` micro-normals, per-texel `normal_strength=`, and per-channel blend modes) |
+| `layer` / `coat` | `layer(color=, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=/sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, mask=, opacity=, blend=, height_contrast=, height_offset=, color_blend=, rough_blend=, height_blend=)` — blend a material layer using `mask` (supports `blend="height"` physical height blending, additive RNM `detail=` micro-normals, per-texel `normal_strength=`, sheen/clearcoat overrides, and per-channel blend modes) |
 | `mat_blend` | `mat_blend(other, mask=1, opacity=1, blend="normal\|height", height_contrast=0.75, height_offset=0, color_blend=, rough_blend=, height_blend=)` — compose two full PBR materials (pipeable `base \| mat_blend(other, ...)` or direct `mat_blend(base, other, ...)`) |
 | `bump` | `bump(amount, mask=)` — add micro-height detail folded into the tangent-space normal map |
 | `stripe` | `stripe(axis=by, pos=0.5, width=0.1, soft=0.008, color=, rough=, metal=, bump=, emissive=, mask=)` — band along `x`/`y`/`z`/`bx`/`by`/`bz` |
@@ -38,14 +38,18 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 | `hex` | `hex(scale=12, gap=0.08, color=, gap_color=, rough=, metal=, bump=, mask=)` — hexagonal tile/grip micro-pattern |
 | `panel_lines` | `panel_lines(scale=3, width=0.02, depth=0.18, vary=0.05, color=, rough=, metal=, mask=)` — recessed mechanical panel seams with deterministic per-panel albedo and roughness modulation |
 | `image` / `tex` | `image(path, scale=1.0, strength=1.0, rough=, metal=, bump=0.0, mask=1.0)` — triplanar-projected PNG or JPEG texture blending albedo (modulated by image alpha × `strength` × `mask`), optional roughness/metallic, and luminance height bump |
-| `emissive` | `emissive(color, strength=1.0, mask=)` — self-illuminated emission (`strength > 1` scales HDR preview glow) |
+| `emissive` | `emissive(color, strength=1.0, mask=)` — self-illuminated emission (`strength > 1` exports `KHR_materials_emissive_strength` and scales HDR preview glow) |
 | `alpha` | `alpha(value, mask=)` — opacity in `[0, 1]` |
+| `sheen` | `sheen(color, rough=0.5, mask=)` (keywords `color=`/`sheen_color=`, `rough=`/`sheen_rough=`, `mask=`) — grazing micro-fiber sheen (`KHR_materials_sheen`) |
+| `clearcoat` | `clearcoat(factor=1.0, rough=0.08, bump=, mask=)` (keywords `factor=`/`clearcoat=`, `rough=`/`clearcoat_rough=`, `bump=`/`clearcoat_bump=`, `mask=`) — secondary glossy clearcoat varnish/lacquer with optional dedicated clearcoat micro-height normal (`KHR_materials_clearcoat`) |
+| `ior` | `ior(value)` (constant finite number `>= 1.0`, default `1.5`) — dielectric index of refraction (`KHR_materials_ior`) |
+| `unlit` | `unlit(value=true)` (constant boolean) — shadeless unlit shading (`KHR_materials_unlit`) |
 | `tile` | `tile(scale=, offset=, rot=, seamless=true)` — mark a material for seamless 2D repeating tile baking (`seamless=true` by default) and configure glTF `KHR_texture_transform` UV scale, offset, and rotation (degrees) |
 | `uv_transform` | `uv_transform(scale=, offset=, rot=, tileable=)` — configure glTF `KHR_texture_transform` UV scale (`s` or `(sx, sy)`), offset `(ox, oy)`, and rotation (degrees) without changing `tileable` unless passed explicitly |
 
 ### Legacy Flat Modifiers & Assignment
 
-Flat glTF material chains remain supported: `color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | double_sided(true)`.
+Flat glTF material chains remain supported: `color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | emissive(col, strength=) | sheen(col, rough=) | clearcoat(factor, rough=) | ior(n) | unlit(true) | double_sided(true)`. Inline `mat(...)` overrides also accept `sheen=`/`sheen_color=`, `sheen_rough=`, `clearcoat=`, `clearcoat_rough=`, `ior=`, and `unlit=`.
 
 Assign materials to whole parts or selected faces, either by name or inline:
 
@@ -251,6 +255,21 @@ material hammered_brass {
 - **Fast baking & world-scale box UVs**: Tileable materials skip mesh geometry rasterization and BVH raytracing completely. Parts without explicit UVs receive distortion-free world-scale (`1.0` UV = `1.0 m`) box projection on tileable faces (with slight Y-bias so 45° chamfer bevels share continuous top-down grain), while explicit `uv_project()`/`unwrap()` UVs are preserved untouched.
 - **glTF & preview transforms**: Non-identity `uv_scale`, `uv_offset`, and `uv_rot` (authored in degrees, stored in radians) are emitted via glTF 2.0 `KHR_texture_transform` on all active texture slots and applied with wrapped bilinear sampling in the software previewer. Identity transforms omit `KHR_texture_transform` from the `.glb`.
 
+## Khronos glTF 2.0 PBR Material Extensions
+
+`kiln` exports and previews five Khronos PBR extensions alongside core metallic-roughness PBR, emitting each extension only when actively used by a material:
+
+| glTF 2.0 Extension | Authored Via | Packing & Export Behavior |
+|---|---|---|
+| `KHR_materials_emissive_strength` | `pbr(emissive=, emissive_strength=)` or `\| emissive(color, strength=)` | Emitted when `emissive_strength > 1.0`; `emissive.png` is normalized to `[0, 1]` and scaled by the peak HDR `emissiveStrength` factor |
+| `KHR_materials_sheen` | `pbr(sheen=/sheen_color=, sheen_rough=)`, `layer(...)`, `\| sheen(...)` | **Zero-texture scalar fast path** (`sheenColorFactor` + `sheenRoughnessFactor`) when uniform within `1/255`; otherwise packs one shared RGBA8 `sheen.png` (`RGB` = sRGB sheen color, `A` = linear sheen roughness) referenced by both sheen texture slots |
+| `KHR_materials_clearcoat` | `pbr(clearcoat=, clearcoat_rough=, clearcoat_bump=)`, `layer(...)`, `\| clearcoat(...)` | **Zero-texture scalar fast path** (`clearcoatFactor` + `clearcoatRoughnessFactor`) when uniform within `1/255`; otherwise packs one shared linear RG `clearcoat.png` (`R` = factor, `G` = roughness, `B` = 0) referenced by both clearcoat texture slots, plus optional OpenGL tangent-space `clearcoat_normal.png` (`clearcoatNormalTexture`) when `clearcoat_bump` produces non-flat slopes |
+| `KHR_materials_ior` | `pbr(ior=)` or `\| ior(value)` (`>= 1.0`, constant) | Emitted whenever explicit `ior` differs from the glTF default `1.5` |
+| `KHR_materials_unlit` | `pbr(unlit=true)` or `\| unlit(true)` (constant) | Emits shadeless glTF material and bypasses lighting in the software previewer |
+
+- **Zero-texture scalar fast path**: Uniform `sheen` or `clearcoat` values emit scalar glTF factors only and allocate zero extra PNG/KTX2 textures. Weathering layers (including `smart_rust`, `smart_edge_chip`, `smart_grime`, and `smart_moss`) pass `clearcoat=0.0` so chipping, rust, moss, and grime strip clearcoat naturally and switch automatically to the packed `clearcoat.png` map when layered over a clearcoated base.
+- **KTX2 UASTC encoding**: Under hybrid `--textures ktx2`, extension textures (`sheen`, `clearcoat`, `clearcoat_normal`) encode as **UASTC 4×4 + Zstd** (with full mip chains and normal renormalization on `clearcoat_normal`) so uncorrelated RGBA/RG channels and clearcoat normals never suffer ETC1S cross-channel bleed.
+
 ## Smart Material Presets (13 Built-ins)
 
 All 13 presets evaluate seamlessly in 3D Y-up object space (no UV seam discontinuities) and react automatically to baked AO, convex `edge_wear`, concave `cavity`, and signed `curvature`. List them anytime with `kiln presets`.
@@ -262,13 +281,13 @@ All 13 presets evaluate seamlessly in 3D Y-up object space (no UV seam discontin
 | `brushed_steel` | Anisotropic directional brushed steel with micro-scratches and oiled crevices |
 | `weathered_copper` | Warm metallic copper with matte teal verdigris patina in cavities and streaks |
 | `anodized_aluminum` | Bead-blasted anodized aluminum with bright raw metallic edge scuffs |
-| `rally_paint` | Automotive paint with orange-peel clearcoat, chipped edges, and lower-Y road grime |
+| `rally_paint` | Automotive paint with glossy `KHR_materials_clearcoat` + orange-peel clearcoat normal, stripped over chipped edges and lower-Y road grime |
 | `cast_iron` | Rough dark sand-cast pitted iron with burnished metallic edges |
 | `concrete` | Poured architectural concrete with aggregate pores, mottling, and damp moss |
-| `oak_wood` | 3D cylindrical oak growth rings with anisotropic wood fiber grain and satin varnish |
+| `oak_wood` | 3D cylindrical oak growth rings with anisotropic wood fiber grain and satin varnish `KHR_materials_clearcoat` (stripped by wear and grime) |
 | `rubber_tire` | Matte dark vulcanized rubber with micro-pebble grain and lower-Y road dust |
 | `stone_brick` | 3D triplanar running-bond dressed stone blocks with recessed mortar and moss |
-| `fabric` | 3D woven cloth cross-hatch fibers with soft roughness and fold variation |
+| `fabric` | 3D woven cloth cross-hatch fibers with grazing micro-fiber `KHR_materials_sheen`, soft roughness, and fold variation |
 | `stylized_paint` | Painterly hand-brushed color modulation with crisp edge rim highlights and cavity shading |
 
 ## Tex-Pipe Context Variables, Math & 3D Noises
@@ -318,7 +337,7 @@ The baking pipeline runs across up to 8 worker threads (`res` in `32..4096`, def
 1. **UV-space geometry rasterization**: World position, smooth normal, MikkTSpace tangent, `[0, 1]` bbox coordinates, and multi-scale signed geometric curvature in glTF UV space (filtered per material when per-material full-atlas mode is active).
 2. **Shared `TriBVH` contact baking**: Builds a single scene `TriBVH` occluder shared across all parts and materials to raytrace hemisphere ambient occlusion + tight `contact_ao` + `bent_normal` (`--ao-samples`, default `32`; `0` disables AO), lazy inverted-normal `thickness` (when referenced by a shader), sharp convex `edge_wear` (`35°` default crease), concave `cavity`, and signed `curvature`, cached across edits via geometry + material-filter + occluder hashing.
 3. **Tex-Graph / Tex-Pipe synthesis, RNM normals & TPDF dithering**: Evaluates any 2D UV-continuity-guarded (or toroidal in tileable mode) spatial anchor passes (`blur`, `dir_blur`, `sharpen`, `height_curv`, `height_ao`, `bevel_map`, `edge_detect`, `dilate`, `erode`, `buffer`) in topological order, then evaluates compiled material programs per texel—optionally grounding crevices into linear-space dielectric albedo weighted by `1 - metallic` so pure metallic `F0` reflectance is never darkened (`--ao-in-albedo` / MCP `ao_in_albedo`, range `0..1`, default `0.30`; `0` disables)—and records macro `height`, optional RNM `detail_bump`, and per-texel `normal_strength`. Converts height fields into OpenGL green-up tangent-space normal maps via 2×2 UV→(T,B) Jacobian inversion with a 3×3 Scharr kernel on continuous interiors (wrapped toroidally in tileable mode; falling back to centered 3D finite differences at UV island boundaries and seams), layers micro-detail via RNM, quantizes albedo/ORM/normals with deterministic TPDF dithering (preserving exact `(128, 128, 255)` on flat surfaces), and runs 8-pass bias-free UV gutter dilation (skipped in tileable mode) to prevent mipmap bleeding.
-4. **Packed glTF maps**: Embeds lossless PNG textures (default) or GPU-ready KTX2 (`KHR_texture_basisu`) textures directly in `.glb` (and optionally writes `albedo.png`, `orm.png` with `R=AO, G=Roughness, B=Metallic`, `normal.png`, and `emissive.png` to `--maps-dir`).
+4. **Packed glTF maps**: Embeds lossless PNG textures (default) or GPU-ready KTX2 (`KHR_texture_basisu`) textures directly in `.glb` (and optionally writes `albedo.png`, `orm.png` with `R=AO, G=Roughness, B=Metallic`, `normal.png`, `emissive.png`, `sheen.png`, `clearcoat.png`, and `clearcoat_normal.png` to `--maps-dir` when present).
 
 ## KTX2 Export & Smart Per-Channel Compression (`KHR_texture_basisu`)
 
@@ -328,7 +347,7 @@ Export baked `.glb` assets with GPU-transcodable KTX2 textures (full mip chains 
 kiln bake crate.kiln --out crate.glb --res 512 --textures ktx2 --ktx-quality 90
 ```
 
-| Mode (`--textures` / MCP `textures`) | Albedo & Emissive (sRGB) | Normal & ORM (Linear) | Best For |
+| Mode (`--textures` / MCP `textures`) | Albedo & Emissive (sRGB) | Normal, ORM & Extension Maps (Sheen, Clearcoat, Clearcoat Normal) | Best For |
 |---|---|---|---|
 | `png` *(default)* | Lossless PNG | Lossless PNG | Core glTF 2.0 universal compatibility |
 | `ktx2` *(smart hybrid)* | **ETC1S + BasisLZ** (5×–10× smaller) | **UASTC 4×4 + Zstd** (artifact-free) | Default game/web delivery — sharp normals and independent ORM channels with compact color maps |
@@ -359,6 +378,8 @@ The pure-CPU Cook-Torrance GGX studio previewer renders without any GPU:
   - `roughness`: Roughness channel grayscale
   - `metallic`: Metallic channel grayscale
   - `ao`: Baked hemisphere ambient occlusion grayscale
+  - `sheen`: Sheen color and grazing velvet sheen map visualization
+  - `clearcoat`: Clearcoat factor and roughness visualization
   - `uv`: Checker/coordinate UV layout inspection
 
 Non-`shaded` debug channels trigger baking automatically if `bake_res` was omitted.
