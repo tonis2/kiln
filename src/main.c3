@@ -531,9 +531,9 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 
 	if (part_name.len > 0)
 	{
-		if (catch ev.scene.find_part(part_name))
+		if (!ev.scene.has_item(part_name))
 		{
-			io::eprintfn("error: part '%s' not found in scene", part_name);
+			io::eprintfn("error: part or group '%s' not found in scene", part_name);
 			return 1;
 		}
 	}
@@ -700,7 +700,19 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		{
 			if (!p.hidden) visible++;
 		}
-		io::printfn("ok: %s (%d visible parts, %d materials)", input_path, visible, ev.scene.materials.len());
+		sz visible_groups = 0;
+		foreach (&g : ev.scene.groups)
+		{
+			if (!g.hidden) visible_groups++;
+		}
+		if (visible_groups > 0)
+		{
+			io::printfn("ok: %s (%d visible parts, %d visible groups, %d materials)", input_path, visible, visible_groups, ev.scene.materials.len());
+		}
+		else
+		{
+			io::printfn("ok: %s (%d visible parts, %d materials)", input_path, visible, ev.scene.materials.len());
+		}
 	}
 
 	return 0;
@@ -782,9 +794,9 @@ fn int run_inspect_cmd(String[] sub_args) @private
 
 	if (part_name.len > 0)
 	{
-		if (catch ev.scene.find_part(part_name))
+		if (!ev.scene.has_item(part_name))
 		{
-			io::eprintfn("error: part '%s' not found in scene", part_name);
+			io::eprintfn("error: part or group '%s' not found in scene", part_name);
 			return 1;
 		}
 	}

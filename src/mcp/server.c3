@@ -478,11 +478,7 @@ fn String? resolve_write_path(ServerHost* host, String raw_path, Allocator alloc
 
 fn bool scene_has_visible_geometry(mesh::Scene* scene) @private
 {
-	foreach (&part : scene.parts)
-	{
-		if (!part.hidden && part.mesh.faces.len() > 0 && part.mesh.verts.len() > 0) return true;
-	}
-	return false;
+	return scene.has_visible_geometry();
 }
 
 // ============================================================================
@@ -538,9 +534,69 @@ fn RenderStats render_stats(mesh::PolyMesh* m) @private => @pool()
 	return stats;
 }
 
+fn bool inspect_name_matches(String name, String filter) @private @inline
+{
+	if (filter.len == 0) return true;
+	if (name == filter) return true;
+	return name.len > filter.len && name.starts_with(filter) && name[filter.len] == '/';
+}
+
+fn PolyMesh* find_group_leaf_mesh_rec(mesh::SceneGroup* grp, String rel_path) @private
+{
+	sz slash = -1;
+	for (sz i = 0; i < rel_path.len; i++)
+	{
+		if (rel_path[i] == '/')
+		{
+			slash = i;
+			break;
+		}
+	}
+	String head = slash >= 0 ? rel_path[:slash] : rel_path;
+	String tail = slash >= 0 ? rel_path[slash + 1..] : "";
+	foreach (&c : grp.children)
+	{
+		if (c.name != head) continue;
+		if (slash < 0 && c.kind == MESH) return &c.mesh;
+		if (slash >= 0 && c.kind == GROUP && c.group != null)
+		{
+			return find_group_leaf_mesh_rec(c.group, tail);
+		}
+	}
+	return null;
+}
+
+fn PolyMesh* find_scene_leaf_mesh(mesh::Scene* scene, String path) @private
+{
+	sz slash = -1;
+	for (sz i = 0; i < path.len; i++)
+	{
+		if (path[i] == '/')
+		{
+			slash = i;
+			break;
+		}
+	}
+	if (slash < 0)
+	{
+		if (try p = scene.find_part(path)) return &p.mesh;
+		return null;
+	}
+	String gname = path[:slash];
+	String rest = path[slash + 1..];
+	if (try g = scene.find_group(gname))
+	{
+		return find_group_leaf_mesh_rec(&g.group, rest);
+	}
+	return null;
+}
+
 fn void append_part_inspect_json(
 	DString* out,
-	ScenePart* part,
+	String name,
+	PolyMesh* mesh_ptr,
+	Vec3d pivot,
+	mesh::ColliderMode collider,
 	MeshInvariants inv,
 	bool has_uvs,
 	double uv_coverage,
@@ -553,11 +609,11 @@ fn void append_part_inspect_json(
 {
 	Vec3d bmin = inv.bounds.valid ? inv.bounds.min : (Vec3d){ 0, 0, 0 };
 	Vec3d bmax = inv.bounds.valid ? inv.bounds.max : (Vec3d){ 0, 0, 0 };
-	RenderStats rs = render_stats(&part.mesh);
+	RenderStats rs = mesh_ptr != null ? render_stats(mesh_ptr) : (RenderStats){};
 	*render_total += rs.verts;
 
 	out.append_string(`{"name":`);
-	append_json_string(out, part.name);
+	append_json_string(out, name);
 	out.appendf(
 		`,"verts":%d,"faces":%d,"tris":%d,"edges":%d,"watertight":%s,"consistent_winding":%s,"ok":%s,`
 		`"boundary_edges":%d,"non_manifold_edges":%d,"genus":%d,"volume":`,
@@ -584,7 +640,7 @@ fn void append_part_inspect_json(
 	out.append_string(`,"center":`);
 	append_json_vec3(out, inv.bounds.center());
 	out.append_string(`,"pivot":`);
-	append_json_vec3(out, part.mesh.pivot);
+	append_json_vec3(out, pivot);
 	out.append_string(`,"has_uvs":`);
 	out.append_string(has_uvs ? "true" : "false");
 	out.append_string(`,"uv_coverage":`);
@@ -592,7 +648,7 @@ fn void append_part_inspect_json(
 	out.append_string(`,"texel_density":`);
 	append_json_num(out, texel_density);
 	out.append_string(`,"collider":`);
-	append_json_string(out, part.mesh.collider.label());
+	append_json_string(out, collider.label());
 	out.appendf(
 		`,"material_count":%d,"grounded":%s,"supported":%s,"render_verts":%d,"acmr":`,
 		material_count,
@@ -601,6 +657,38 @@ fn void append_part_inspect_json(
 		rs.verts
 	);
 	append_json_num(out, (double)rs.acmr);
+	out.append_char('}');
+}
+
+fn void append_group_inspect_json(DString* out, String name, mesh::SceneGroup* grp, Mat4d parent_xform) @private => @pool()
+{
+	Aabb3d box = grp.aabb(parent_xform);
+	Vec3d bmin = box.valid ? box.min : (Vec3d){ 0, 0, 0 };
+	Vec3d bmax = box.valid ? box.max : (Vec3d){ 0, 0, 0 };
+	out.append_string(`{"name":`);
+	append_json_string(out, name);
+	out.append_string(`,"translation":`);
+	append_json_vec3(out, grp.translation);
+	out.append_string(`,"scale":`);
+	append_json_vec3(out, grp.scale);
+	out.append_string(`,"min":`);
+	append_json_vec3(out, bmin);
+	out.append_string(`,"max":`);
+	append_json_vec3(out, bmax);
+	out.append_string(`,"size":`);
+	append_json_vec3(out, box.size());
+	out.append_string(`,"children":[`);
+	foreach (i, &c : grp.children)
+	{
+		if (i > 0) out.append_char(',');
+		append_json_string(out, c.name);
+	}
+	out.append_char(']');
+	if (!grp.extras.is_empty())
+	{
+		out.append_string(`,"extras":`);
+		out.append_string(grp.extras.to_json(tmem));
+	}
 	out.append_char('}');
 }
 
@@ -644,12 +732,17 @@ fn String format_inspect_json(
 		sz render_verts = 0;
 		foreach (&info : report.parts)
 		{
-			if (part_name.len > 0 && info.name != part_name) continue;
+			if (!inspect_name_matches(info.name, part_name)) continue;
 			if (written_parts++ > 0) out.append_char(',');
-			ScenePart* part = scene.parts.get_ref(info.scene_index);
+			PolyMesh* mesh_ptr = info.scene_index >= 0
+				? &scene.parts.get_ref(info.scene_index).mesh
+				: find_scene_leaf_mesh(scene, info.name);
 			append_part_inspect_json(
 				&out,
-				part,
+				info.name,
+				mesh_ptr,
+				info.pivot,
+				info.collider,
 				info.inv,
 				info.has_uvs,
 				info.uv_coverage,
@@ -668,8 +761,30 @@ fn String format_inspect_json(
 				if (part.name != part_name) continue;
 				MeshInvariants inv = mesh::check_invariants(&part.mesh);
 				bool has_uvs = part.mesh.uvs.len() > 0 && part.mesh.uvs.len() == part.mesh.face_verts.len();
-				append_part_inspect_json(&out, part, inv, has_uvs, 0.0, 0.0, 0, false, false, &render_verts);
+				append_part_inspect_json(
+					&out, part.name, &part.mesh, part.mesh.pivot, part.mesh.collider, inv, has_uvs, 0.0, 0.0, 0, false, false, &render_verts
+				);
 				break;
+			}
+		}
+
+		if (scene.groups.len() > 0)
+		{
+			out.append_string(`],"groups":[`);
+			sz written_groups = 0;
+			Mat4d ident = kmath::mat4d_identity();
+			foreach (&grp : scene.groups)
+			{
+				if (part_name.len > 0)
+				{
+					if (grp.name != part_name) continue;
+				}
+				else if (grp.hidden)
+				{
+					continue;
+				}
+				if (written_groups++ > 0) out.append_char(',');
+				append_group_inspect_json(&out, grp.name, &grp.group, ident);
 			}
 		}
 
@@ -1050,6 +1165,20 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	}
 	report.append_char(']');
 
+	if (host.evaluator.scene.groups.len() > 0)
+	{
+		report.append_string(`,"groups":[`);
+		sz grp_written = 0;
+		Mat4d ident = kmath::mat4d_identity();
+		foreach (&grp : host.evaluator.scene.groups)
+		{
+			if (grp.hidden) continue;
+			if (grp_written++ > 0) report.append_char(',');
+			append_group_inspect_json(&report, grp.name, &grp.group, ident);
+		}
+		report.append_char(']');
+	}
+
 	if (res.warnings.len() > 0)
 	{
 		report.append_string(`,"warnings":[`);
@@ -1151,9 +1280,9 @@ fn String? tool_inspect(Object* args, void* user_data, DString* detail) @private
 
 	if (part_name.len > 0)
 	{
-		if (catch host.evaluator.scene.find_part(part_name))
+		if (!host.evaluator.scene.has_item(part_name))
 		{
-			detail.appendf("part `%s` not found in scene", part_name);
+			detail.appendf("part or group `%s` not found in scene", part_name);
 			return TOOL_FAILED~;
 		}
 	}

@@ -113,6 +113,179 @@ struct Face
 	MatId material;  // material slot for this face
 }
 
+<* Single key-value entry stored inside `NodeExtras`. *>
+struct ExtraEntry
+{
+	String key;       // owned by `NodeExtras.allocator`
+	String json_val;  // compact valid JSON value literal owned by `NodeExtras.allocator`
+}
+
+<* Insertion-ordered glTF node `extras` key-value map. *>
+struct NodeExtras
+{
+	Allocator allocator;       // owner of `entries` and all stored strings
+	List {ExtraEntry} entries; // unique keys in insertion order
+}
+
+<*
+ Append `s` as a double-quoted JSON string literal with standard escapes into `out`.
+
+ @param [&inout] out : "Destination dynamic string"
+ @param s : "Raw UTF-8 text to quote and escape"
+*>
+fn void append_json_escaped_string(DString* out, String s)
+{
+	out.append_char('"');
+	foreach (ch : s)
+	{
+		switch (ch)
+		{
+			case '"':  out.append_string(`\"`);
+			case '\\': out.append_string(`\\`);
+			case '\b': out.append_string(`\b`);
+			case '\f': out.append_string(`\f`);
+			case '\n': out.append_string(`\n`);
+			case '\r': out.append_string(`\r`);
+			case '\t': out.append_string(`\t`);
+			default:
+				if ((uint)ch < 0x20u)
+				{
+					out.appendf(`\u%04x`, (uint)ch);
+				}
+				else
+				{
+					out.append_char(ch);
+				}
+		}
+	}
+	out.append_char('"');
+}
+
+<*
+ Initialize an empty `NodeExtras` map backed by `allocator`.
+
+ @param [&out] self : "Extras map to initialize"
+ @param [&inout] allocator : "Owner allocator for keys and JSON values"
+*>
+fn void NodeExtras.init(&self, Allocator allocator)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.entries.init(allocator);
+}
+
+<*
+ Release every owned key, value, and list buffer in `self`.
+
+ @param [&inout] self : "Extras map to free"
+*>
+fn void NodeExtras.free(&self)
+{
+	if (self.allocator != null)
+	{
+		foreach (&e : self.entries)
+		{
+			if (e.key.len > 0) alloc::free(self.allocator, e.key);
+			if (e.json_val.len > 0) alloc::free(self.allocator, e.json_val);
+		}
+		self.entries.free();
+	}
+	*self = {};
+}
+
+<*
+ Return true when `self` holds no key-value entries.
+
+ @param [&in] self : "Extras map to inspect"
+
+ @return "True if empty"
+*>
+fn bool NodeExtras.is_empty(&self) @inline => self.entries.len() == 0;
+
+<*
+ Insert or update `key` with a pre-validated compact JSON literal `json_val`.
+
+ @param [&inout] self : "Target extras map"
+ @param key : "Non-empty property key (copied)"
+ @param json_val : "Compact valid JSON literal (copied)"
+ @require self.allocator != null : "NodeExtras not initialized"
+ @require key.len > 0 : "Extras key cannot be empty"
+ @require json_val.len > 0 : "Extras JSON value cannot be empty"
+*>
+fn void NodeExtras.set(&self, String key, String json_val)
+{
+	foreach (&e : self.entries)
+	{
+		if (e.key == key)
+		{
+			if (e.json_val.len > 0) alloc::free(self.allocator, e.json_val);
+			e.json_val = json_val.copy(self.allocator);
+			return;
+		}
+	}
+	self.entries.push({
+		.key = key.copy(self.allocator),
+		.json_val = json_val.copy(self.allocator),
+	});
+}
+
+<*
+ Merge every entry from `other` into `self`, overwriting matching keys in place.
+
+ @param [&inout] self : "Destination extras map"
+ @param [&in] other : "Source extras map"
+ @require self.allocator != null : "NodeExtras not initialized"
+*>
+fn void NodeExtras.merge_from(&self, NodeExtras* other)
+{
+	foreach (&e : other.entries)
+	{
+		self.set(e.key, e.json_val);
+	}
+}
+
+<*
+ Deep-copy `self` onto `allocator`.
+
+ @param [&in] self : "Source extras map"
+ @param [&inout] allocator : "Owner allocator for the copy"
+
+ @return "Independent copy of `self`"
+*>
+fn NodeExtras NodeExtras.clone(&self, Allocator allocator)
+{
+	NodeExtras copy;
+	copy.init(allocator);
+	copy.merge_from(self);
+	return copy;
+}
+
+<*
+ Serialize `self` into a compact JSON object string (or `""` when empty).
+
+ @param [&in] self : "Extras map to serialize"
+ @param [&inout] allocator : "Owner allocator for the returned string"
+
+ @return "Owned JSON object string (`""` when empty)"
+*>
+fn String NodeExtras.to_json(&self, Allocator allocator)
+{
+	if (self.entries.len() == 0) return "";
+	DString out;
+	out.init(allocator, 64);
+	defer out.free();
+	out.append_char('{');
+	foreach (i, &e : self.entries)
+	{
+		if (i > 0) out.append_char(',');
+		append_json_escaped_string(&out, e.key);
+		out.append_char(':');
+		out.append_string(e.json_val);
+	}
+	out.append_char('}');
+	return out.copy_str(allocator);
+}
+
 <*
  Double-precision n-gon mesh. Owns its lists through `allocator`.
 *>
@@ -128,6 +301,8 @@ struct PolyMesh
 	Vec3d pivot;                 // local export origin in mesh space
 	<* Authored physics collider shape emitted during `.glb` export (`NONE` = omit). *>
 	ColliderMode collider;
+	<* Optional glTF node `extras` metadata serialized on export. *>
+	NodeExtras extras;
 }
 
 <*
@@ -158,6 +333,7 @@ fn void PolyMesh.init(&self, Allocator allocator)
 	self.face_verts.init(allocator);
 	self.faces.init(allocator);
 	self.uvs.init(allocator);
+	self.extras.init(allocator);
 	self.smooth_shading = true;
 	self.smooth_angle_deg = 35.0f;
 }
@@ -172,6 +348,7 @@ fn void PolyMesh.free(&self)
 	self.face_verts.free();
 	self.faces.free();
 	self.uvs.free();
+	self.extras.free();
 }
 
 <*
@@ -204,6 +381,7 @@ fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
 	copy.smooth_angle_deg = self.smooth_angle_deg;
 	copy.pivot = self.pivot;
 	copy.collider = self.collider;
+	copy.extras.merge_from(&self.extras);
 	return copy;
 }
 

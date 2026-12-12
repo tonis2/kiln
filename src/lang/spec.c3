@@ -16,7 +16,7 @@ Conventions: right-handed Y-up (+Y up, +Z forward, +X right), 1.0 = 1 meter, ang
   material name = expr        # define PBR material (or material name { ... } node graph)
   def fn_name(a, b=1.0) = expr # reusable parametric/shader macro (or { ... } block)
   import "std/hardware.kiln"  # load shared macros/materials from std/ or relative path
-  expr                        # standalone call or command (del, checkpoint, rollback, undo)
+  expr                        # standalone call or command (del, hide, show, checkpoint, rollback, undo)
 Statements end at newline or ';'. Comments start with '#'.
 
 ## Pipe Chains
@@ -59,6 +59,8 @@ All geometry runs in double precision and preserves watertight outward CCW windi
   mirror(axis=x, keep=true, weld=true) # mirror across axis plane
   array(n, dx, dy, dz) / radial(n, r=0, axis=y)
   merge(a, b, ...)                   # combine meshes or lists of meshes
+  group(k=mesh|grp, ...)             # glTF node hierarchy (move/rot/scale/ground/extras)
+  extras(k=v, ...)                   # glTF node extras (str, bool, num, list) on mesh/group
 
 ## Topology & Surface Modifiers (pipeable or direct)
   extrude(faces, dist)               # extrude selected faces along normals (d= alias)
@@ -247,8 +249,8 @@ glTF 2.0 PBR (sRGB display colors; slot 0 is "default").
       clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=,
       transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=1.5, unlit=false, double_sided=, seed=, ktx="auto|uastc|etc1s")
   preset(name, color=, rust=, wear=, grime=, scratches=, scale=, seed=, ktx=) # see "presets"
-  load_mat(path, albedo=, normal=, orm=, rough=, metal=, ao=, height=, emissive=, layer=0, mode="uv|triplanar",
-      uv_scale=, uv_offset=, uv_rot=, normal_flip_y=, normal_strength=1, double_sided=, tileable=true, ktx=) # file/dir/three.layers KTX2
+  load_mat(path, albedo=, normal=, orm=, rough=, metal=, ao=, height=, emissive=, tint=, layer=0, mode="uv|triplanar",
+      uv_scale=, uv_offset=, uv_rot=, normal_flip_y=, normal_strength=1, bump_distance=0, bump_strength=1, double_sided=, tileable=true, ktx=) # KTX2/dir
 
 ## Pipeline Stages (optional mask=expr)
   layer/coat(color=, rough=, metal=, height=, bump=, normal=, normal_flip_y=, alpha=, ao=, emissive=, sheen=, clearcoat=, anisotropy=, specular=, transmission=, thickness=, mask=)
@@ -258,8 +260,8 @@ glTF 2.0 PBR (sRGB display colors; slot 0 is "default").
   bricks(scale=6, mortar=.08, vary=.08, color=, mortar_color=, rough=, metal=, bump=, mask=)
   hex(scale=12, gap=.08, color=, gap_color=, rough=, metal=, bump=, mask=)
   panel_lines(scale=3, width=.02, depth=.18, vary=.05, color=, rough=, metal=, mask=)
-  image/tex(path, scale=1, strength=1, rough=, metal=, bump=0, mode="triplanar|uv", layer=0, mask=1) # PNG/JPG/KTX2
-  emissive(color, strength=1, mask=) | alpha(value, mask=) # HDR glow (>1) / opacity
+  image/tex(path, scale=1, strength=1, rough=, metal=, bump=0, mode="triplanar|uv", layer=0, mask=1)
+  emissive(color, strength=1, mask=) | alpha(value, mask=)
   sheen(color, rough=.5, mask=) | clearcoat(factor=1, rough=.08, bump=0, mask=)
   anisotropy(strength=.6, rot=0, mask=) | specular(factor=1, color="#fff", ior=, mask=)
   transmission(factor=1, ior=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, mask=)
@@ -384,19 +386,15 @@ const String SPEC_EXPRESSIONS =
 
 const String SPEC_MCP =
 `# .kiln MCP Agent Workflow
-1. Discover progressively: call inspect(topic="core"), then load "modeling", "booleans",
-   "sculpt", "selectors", "curves", "deform", "materials", "tex_nodes", "presets", "uv", or "expressions" as needed.
-2. Build iteratively: evaluate .kiln scripts or incremental statements (with import "std/..."),
-   knowing failed runs roll back scene, variables, macros, and Tex-Pipe shaders atomically.
-3. Verify geometry: inspect returns per-part bounds, UV coverage, texel density, material count,
-   grounded/supported flags, render_verts/acmr GPU cost, and a budget summary (parts, tris, verts, render_verts, draw_calls, materials).
-   Pass lint=true for triangle-level contacts (contact|intersecting|near_gap) and structured lint issues.
-4. Visually check & bake: render fast unbaked previews while blocking out, then pass
-   bake_res (e.g. 256..1024), ao_samples, edge_width, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv),
-   and optional maps_dir to bake and inspect procedural PBR textures.
-5. Checkpoint & export: snapshot before risky edits and export final assets to .glb with
-   bake_res, atlas, lods (2..8), cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, collider (none|box|sphere|capsule|convex|quickhull|mesh);
-   per-part collider(...) shapes emit automatically as KHR_physics_rigid_bodies / KHR_implicit_shapes.`;
+1. Discover: inspect(topic="core"), then "modeling", "booleans", "sculpt", "selectors",
+   "curves", "deform", "materials", "tex_nodes", "presets", "uv", or "expressions".
+2. Build: eval .kiln scripts/statements (with import "std/..."); failed runs roll back atomically.
+3. Verify: inspect returns bounds, UV/texel metrics, grounded/supported, render_verts/acmr,
+   and budget summary; pass lint=true for contacts (contact|intersecting|near_gap) and issues.
+4. Preview & bake: fast unbaked previews first, then bake_res (256..1024), ao_samples,
+   edge_width, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv), maps_dir.
+5. Checkpoint & export: snapshot before edits; export .glb with bake_res, atlas, lods (2..8),
+   cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, collider (none|box|sphere|capsule|convex|quickhull|mesh).`;
 
 const String SPEC_UNKNOWN =
 `Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, expressions, mcp.`;

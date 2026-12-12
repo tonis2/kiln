@@ -50,6 +50,7 @@ enum ValueKind : char
 	TUPLE,
 	LIST,
 	MESH,
+	GROUP,
 	SDF,
 	MATERIAL,
 	FACE_SELECTOR,
@@ -87,6 +88,8 @@ struct Value
 		ValueList* elems;
 		<* Owned geometry when `kind == MESH`. *>
 		PolyMesh mesh;
+		<* Owned hierarchical node group when `kind == GROUP`. *>
+		SceneGroup* group;
 		<* Owned SDF graph and root handle when `kind == SDF`. *>
 		SdfValue* sdf;
 		<* Material factors when `kind == MATERIAL` (`mat.name` owned when non-null). *>
@@ -269,7 +272,22 @@ fn Value val_mesh(PolyMesh m, Allocator allocator, bool smooth_set = false, bool
 fn Value val_mesh_from(PolyMesh m, Value* src, Allocator allocator) @local
 {
 	m.collider = src.mesh.collider;
+	if (m.extras.is_empty() && !src.mesh.extras.is_empty())
+	{
+		m.extras.merge_from(&src.mesh.extras);
+	}
 	return val_mesh(m, allocator, src.smooth_set, src.pivot_set);
+}
+
+fn Value val_group(SceneGroup g, Allocator allocator) @local
+{
+	SceneGroup* gp = alloc::new(allocator, SceneGroup);
+	*gp = g;
+	return {
+		.kind = GROUP,
+		.allocator = allocator,
+		.group = gp,
+	};
 }
 
 fn Value val_sdf_new(Allocator allocator) @local
@@ -372,6 +390,12 @@ fn void Value.free(&self)
 			}
 		case MESH:
 			self.mesh.free();
+		case GROUP:
+			if (self.group != null)
+			{
+				self.group.free();
+				alloc::free(self.allocator, self.group);
+			}
 		case SDF:
 			if (self.sdf != null)
 			{
@@ -411,6 +435,8 @@ fn Value Value.clone(&self, Allocator allocator)
 			return out;
 		case MESH:
 			return val_mesh(self.mesh.clone(allocator), allocator, self.smooth_set, self.pivot_set);
+		case GROUP:
+			return val_group(self.group.clone(allocator), allocator);
 		case SDF:
 			SdfValue* copy = alloc::new(allocator, SdfValue);
 			copy.graph = self.sdf.graph.clone(allocator);
@@ -440,6 +466,7 @@ fn bool value_is_truthy(Value* v) @local
 		case TUPLE:
 		case LIST:          return v.elems != null && v.elems.len() > 0;
 		case MESH:          return true;
+		case GROUP:         return true;
 		case SDF:           return true;
 		case MATERIAL:      return true;
 		case FACE_SELECTOR: return true;
@@ -543,6 +570,27 @@ fn bool value_equals(Value* a, Value* b) @local
 			foreach (i, fi : a.mesh.face_verts)
 			{
 				if (fi != b.mesh.face_verts[i]) return false;
+			}
+			return true;
+		case GROUP:
+			if (a.group == null || b.group == null) return a.group == b.group;
+			if (a.group.translation != b.group.translation
+				|| a.group.rotation != b.group.rotation
+				|| a.group.scale != b.group.scale
+				|| a.group.children.len() != b.group.children.len()
+				|| a.group.extras.entries.len() != b.group.extras.entries.len())
+			{
+				return false;
+			}
+			foreach (i, &ea : a.group.extras.entries)
+			{
+				mesh::ExtraEntry eb = b.group.extras.entries[i];
+				if (ea.key != eb.key || ea.json_val != eb.json_val) return false;
+			}
+			foreach (i, &ca : a.group.children)
+			{
+				mesh::GroupChild* cb = b.group.children.get_ref(i);
+				if (ca.name != cb.name || ca.kind != cb.kind) return false;
 			}
 			return true;
 		case SDF:
@@ -1160,6 +1208,11 @@ fn Value? EvalCtx.lookup_ident(&self, String name, sz line, sz col)
 		return val_mesh(part.mesh.clone(self.ev.allocator), self.ev.allocator, true, true);
 	}
 
+	if (try grp = self.ev.scene.find_group(name))
+	{
+		return val_group(grp.group.clone(self.ev.allocator), self.ev.allocator);
+	}
+
 	if (try mat_id = self.ev.scene.find_material(name))
 	{
 		return val_mat(self.ev.scene.material_of(mat_id), self.ev.allocator);
@@ -1236,6 +1289,26 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 				self.check_part_warnings(name, &mesh);
 				var_map_remove(&self.ev.vars, name);
 				self.ev.scene.set_part(name, mesh);
+				result_add_modified_part(self.res, name);
+				return;
+			}
+
+			if (val.kind == GROUP)
+			{
+				String name = stmt.assign.name;
+				if (name.len > 0 && name[0] == '_')
+				{
+					Value moved = val;
+					val = {};
+					var_map_set(&self.ev.vars, name, moved);
+					return;
+				}
+
+				SceneGroup grp = *val.group;
+				alloc::free(val.allocator, val.group);
+				val = {};
+				var_map_remove(&self.ev.vars, name);
+				self.ev.scene.set_group(name, grp);
 				result_add_modified_part(self.res, name);
 				return;
 			}
@@ -1684,6 +1757,21 @@ fn Value? EvalCtx.eval_field(&self, Program* prog, Expr e)
 		}
 	}
 
+	if (target.kind == GROUP)
+	{
+		Aabb3d box = target.group.aabb();
+		switch (field)
+		{
+			case "min":    return val_vec3_tuple(box.valid ? box.min : (Vec3d){ 0, 0, 0 }, self.ev.allocator);
+			case "max":    return val_vec3_tuple(box.valid ? box.max : (Vec3d){ 0, 0, 0 }, self.ev.allocator);
+			case "size":   return val_vec3_tuple(box.size(), self.ev.allocator);
+			case "center": return val_vec3_tuple(box.center(), self.ev.allocator);
+			default:
+				self.set_errorf(e.line, e.col, "Unknown group property '.%s' (expected min, max, size, or center)", field);
+				return EVAL_ERROR~;
+		}
+	}
+
 	if (target.kind == MATERIAL)
 	{
 		switch (field)
@@ -2083,10 +2171,18 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 	switch (callee)
 	{
 		case "del":
+		case "hide":
+		case "show":
 		case "checkpoint":
 		case "rollback":
 		case "undo":
 			return self.eval_scene_cmd(prog, e, args, piped);
+
+		case "group":
+			return self.eval_op_group(prog, e, args, piped);
+
+		case "extras":
+			return self.eval_op_extras(prog, e, args, piped);
 
 		case "atlas":
 			return self.eval_op_atlas(prog, e, args, piped);
@@ -2366,20 +2462,39 @@ fn Value? EvalCtx.eval_scene_cmd(&self, Program* prog, Expr e, CallArg[] args, V
 			defer v.free();
 			if (v.kind != STRING || v.str.len == 0)
 			{
-				self.set_error(e.line, e.col, "del() expects a non-empty part name string");
+				self.set_error(e.line, e.col, "del() expects a non-empty part or group name string");
 				return EVAL_ERROR~;
 			}
 			bool removed_part = self.ev.scene.remove_part(v.str);
+			bool removed_group = self.ev.scene.remove_group(v.str);
 			bool removed_var = false;
 			if (self.ev.vars.has_key(v.str))
 			{
 				var_map_remove(&self.ev.vars, v.str);
 				removed_var = true;
 			}
-			if (removed_part) result_remove_modified_part(self.res, v.str);
-			if (!removed_part && !removed_var)
+			if (removed_part || removed_group) result_remove_modified_part(self.res, v.str);
+			if (!removed_part && !removed_group && !removed_var)
 			{
-				self.set_errorf(e.line, e.col, "del(): part or variable '%s' not found", v.str);
+				self.set_errorf(e.line, e.col, "del(): part, group, or variable '%s' not found", v.str);
+				return EVAL_ERROR~;
+			}
+			return val_none();
+
+		case "hide":
+		case "show":
+			bool do_hide = e.call.callee == "hide";
+			if (args.len != 1) return self.arity_err(e, e.call.callee, "1");
+			Value v = self.eval_expr(prog, args[0].value)!;
+			defer v.free();
+			if (v.kind != STRING || v.str.len == 0)
+			{
+				self.set_errorf(e.line, e.col, "%s() expects a non-empty part or group name string", e.call.callee);
+				return EVAL_ERROR~;
+			}
+			if (!self.ev.scene.set_hidden(v.str, do_hide))
+			{
+				self.set_errorf(e.line, e.col, "%s(): part or group '%s' not found", e.call.callee, v.str);
 				return EVAL_ERROR~;
 			}
 			return val_none();
@@ -5100,13 +5215,39 @@ fn bool is_sdf_overloaded_op(String name) @local
 	}
 }
 
-fn Value? EvalCtx.extract_mesh_or_sdf_target(&self, Program* prog, Expr e, CallArg[] args, Value* piped, CallArg[]* rest_out)
+fn bool is_group_overloaded_op(String name) @local
+{
+	switch (name)
+	{
+		case "move":
+		case "rot":
+		case "scale":
+		case "ground":
+			return true;
+		default:
+			return false;
+	}
+}
+
+fn Value? EvalCtx.extract_mesh_sdf_or_group_target(
+	&self,
+	Program* prog,
+	Expr e,
+	CallArg[] args,
+	Value* piped,
+	bool allow_sdf,
+	bool allow_group,
+	CallArg[]* rest_out
+)
 {
 	if (piped != null)
 	{
-		if (piped.kind != MESH && piped.kind != SDF)
+		bool ok = piped.kind == MESH
+			|| (allow_sdf && piped.kind == SDF)
+			|| (allow_group && piped.kind == GROUP);
+		if (!ok)
 		{
-			self.set_errorf(e.line, e.col, "'%s' requires a mesh or SDF target", e.call.callee);
+			self.set_errorf(e.line, e.col, "'%s' cannot be applied to this target type", e.call.callee);
 			return EVAL_ERROR~;
 		}
 		*rest_out = args;
@@ -5116,18 +5257,80 @@ fn Value? EvalCtx.extract_mesh_or_sdf_target(&self, Program* prog, Expr e, CallA
 	}
 	if (args.len == 0 || args[0].name.len > 0)
 	{
-		self.set_errorf(e.line, e.col, "'%s' requires a mesh or SDF as piped input or first argument", e.call.callee);
+		self.set_errorf(e.line, e.col, "'%s' requires a target as piped input or first argument", e.call.callee);
 		return EVAL_ERROR~;
 	}
 	Value target = self.eval_expr(prog, args[0].value)!;
-	if (target.kind != MESH && target.kind != SDF)
+	bool ok = target.kind == MESH
+		|| (allow_sdf && target.kind == SDF)
+		|| (allow_group && target.kind == GROUP);
+	if (!ok)
 	{
 		target.free();
-		self.set_errorf(args[0].line, args[0].col, "'%s' first argument must be a mesh or SDF", e.call.callee);
+		self.set_errorf(args[0].line, args[0].col, "'%s' first argument has unsupported target type", e.call.callee);
 		return EVAL_ERROR~;
 	}
 	*rest_out = args[1..];
 	return target;
+}
+
+fn Value? EvalCtx.eval_group_overloaded_op(&self, Program* prog, Expr e, Value* target, CallArg[] rest)
+{
+	switch (e.call.callee)
+	{
+		case "move":
+			Vec3d d = self.parse_vec3_args(prog, rest, e.line, e.col, "move", 0.0)!;
+			target.group.move(d.x, d.y, d.z);
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "rot":
+			Vec3d r = self.parse_vec3_args(prog, rest, e.line, e.col, "rot", 0.0)!;
+			target.group.rot(r.x, r.y, r.z);
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "scale":
+			Vec3d s = self.parse_scale_args(prog, rest, e.line, e.col)!;
+			if (catch target.group.apply_scale(s.x, s.y, s.z))
+			{
+				self.set_error(e.line, e.col, "scale() factors must be finite and non-zero");
+				return EVAL_ERROR~;
+			}
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "ground":
+			double y = 0.0;
+			if (rest.len > 1)
+			{
+				self.set_error(e.line, e.col, "ground() accepts at most 1 argument (y=0)");
+				return EVAL_ERROR~;
+			}
+			if (rest.len == 1)
+			{
+				if (rest[0].name.len > 0 && rest[0].name != "y")
+				{
+					self.set_errorf(rest[0].line, rest[0].col, "Unknown keyword argument '%s' for 'ground'", rest[0].name);
+					return EVAL_ERROR~;
+				}
+				Value v = self.eval_expr(prog, rest[0].value)!;
+				defer v.free();
+				y = self.expect_num(&v, rest[0].line, rest[0].col, "ground y")!;
+			}
+			Aabb3d box = target.group.aabb();
+			if (box.valid) target.group.move(0.0, y - box.min.y, 0.0);
+			Value out = *target;
+			*target = {};
+			return out;
+
+		default:
+			self.set_errorf(e.line, e.col, "'%s' does not support groups", e.call.callee);
+			return EVAL_ERROR~;
+	}
 }
 
 fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
@@ -5140,14 +5343,26 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 	if (name == "flat") return self.eval_op_flat(prog, e, args, piped);
 
 	CallArg[] rest;
-	Value target = is_sdf_overloaded_op(name)
-		? self.extract_mesh_or_sdf_target(prog, e, args, piped, &rest)!
-		: self.extract_mesh_target(prog, e, args, piped, &rest)!;
+	bool allow_sdf = is_sdf_overloaded_op(name);
+	bool allow_group = is_group_overloaded_op(name);
+	Value target;
+	if (allow_sdf || allow_group)
+	{
+		target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, allow_sdf, allow_group, &rest)!;
+	}
+	else
+	{
+		target = self.extract_mesh_target(prog, e, args, piped, &rest)!;
+	}
 	defer target.free();
 
 	if (target.kind == SDF)
 	{
 		return self.eval_sdf_overloaded_op(prog, e, &target, rest);
+	}
+	if (target.kind == GROUP)
+	{
+		return self.eval_group_overloaded_op(prog, e, &target, rest);
 	}
 
 	switch (name)
@@ -5896,8 +6111,216 @@ fn Value? EvalCtx.eval_op_merge(&self, Program* prog, Expr e, CallArg[] args, Va
 	}
 
 	PolyMesh merged = mesh::op_merge(collected.array_view(), self.ev.allocator);
-	if (collected.len() > 0) merged.collider = collected[0].collider;
+	if (collected.len() > 0)
+	{
+		merged.collider = collected[0].collider;
+		if (!collected[0].extras.is_empty()) merged.extras.merge_from(&collected[0].extras);
+	}
 	return val_mesh(merged, self.ev.allocator, first_smooth, first_pivot);
+}
+
+fn String make_unique_group_child_name(SceneGroup* grp, String hint, sz* auto_idx) @local
+{
+	if (hint.len > 0 && !grp.has_child(hint)) return hint;
+	if (hint.len > 0)
+	{
+		for (sz k = 0; ; k++)
+		{
+			String cand = string::tformat("%s_%d", hint, k);
+			if (!grp.has_child(cand)) return cand;
+		}
+	}
+	for (;;)
+	{
+		String cand = string::tformat("child_%d", (*auto_idx)++);
+		if (!grp.has_child(cand)) return cand;
+	}
+}
+
+fn void? EvalCtx.add_group_child_value(
+	&self,
+	SceneGroup* grp,
+	String hint,
+	bool explicit_name,
+	Value* val,
+	sz* auto_idx,
+	sz line,
+	sz col
+) => @pool()
+{
+	switch (val.kind)
+	{
+		case MESH:
+			if (explicit_name && grp.has_child(hint))
+			{
+				self.set_errorf(line, col, "group(): duplicate child name '%s'", hint);
+				return EVAL_ERROR~;
+			}
+			String cname = explicit_name ? hint : make_unique_group_child_name(grp, hint, auto_idx);
+			PolyMesh m = val.mesh;
+			bool smooth_set = val.smooth_set;
+			bool pivot_set = val.pivot_set;
+			*val = {};
+			if (!smooth_set)
+			{
+				m.smooth_shading = self.ev.scene.default_smooth;
+				m.smooth_angle_deg = self.ev.scene.default_smooth_angle;
+			}
+			if (!pivot_set)
+			{
+				mesh::op_set_pivot(&m, self.ev.scene.default_pivot, self.ev.default_pivot_custom);
+			}
+			grp.add_mesh(cname, m);
+			return;
+
+		case GROUP:
+			if (explicit_name && grp.has_child(hint))
+			{
+				self.set_errorf(line, col, "group(): duplicate child name '%s'", hint);
+				return EVAL_ERROR~;
+			}
+			String cname = explicit_name ? hint : make_unique_group_child_name(grp, hint, auto_idx);
+			SceneGroup sub = *val.group;
+			alloc::free(val.allocator, val.group);
+			*val = {};
+			grp.add_group(cname, sub);
+			return;
+
+		case LIST:
+			if (val.elems == null) return;
+			foreach (i, &el : *val.elems)
+			{
+				String el_hint = explicit_name ? string::tformat("%s_%d", hint, i) : "";
+				self.add_group_child_value(grp, el_hint, false, el, auto_idx, line, col)!;
+			}
+			return;
+
+		default:
+			self.set_error(line, col, "group() children must be meshes, groups, or lists of meshes/groups");
+			return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_op_group(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	SceneGroup grp;
+	grp.init(self.ev.allocator);
+	defer catch grp.free();
+
+	sz auto_idx = 0;
+	if (piped != null)
+	{
+		self.add_group_child_value(&grp, "", false, piped, &auto_idx, e.line, e.col)!;
+	}
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len > 0)
+		{
+			self.add_group_child_value(&grp, arg.name, true, &v, &auto_idx, arg.line, arg.col)!;
+		}
+		else
+		{
+			// Derive a clean default node name from an identifier expression (stripping leading `_`).
+			String hint = "";
+			Expr ae = *prog.expr(arg.value);
+			if (ae.kind == IDENT && ae.name.len > 0)
+			{
+				hint = ae.name[0] == '_' ? (ae.name.len > 1 ? ae.name[1..] : "") : ae.name;
+			}
+			self.add_group_child_value(&grp, hint, false, &v, &auto_idx, arg.line, arg.col)!;
+		}
+	}
+
+	return val_group(grp, self.ev.allocator);
+}
+
+fn void? EvalCtx.append_extra_value_json(&self, Value* v, DString* out, sz line, sz col, int depth = 0)
+{
+	if (depth > 16)
+	{
+		self.set_error(line, col, "extras() nested list/tuple exceeds maximum depth (16)");
+		return EVAL_ERROR~;
+	}
+	switch (v.kind)
+	{
+		case STRING:
+			mesh::append_json_escaped_string(out, v.str);
+			return;
+		case BOOL:
+			out.append_string(v.flag ? "true" : "false");
+			return;
+		case NUMBER:
+			if (!math::is_finite(v.num))
+			{
+				self.set_error(line, col, "extras() numeric value must be finite");
+				return EVAL_ERROR~;
+			}
+			double n = v.num == 0.0 ? 0.0 : v.num;
+			if (math::floor(n) == n && math::abs(n) < 9007199254740992.0)
+			{
+				out.appendf("%d", (long)n);
+			}
+			else
+			{
+				out.appendf("%.9g", n);
+			}
+			return;
+		case LIST:
+		case TUPLE:
+			out.append_char('[');
+			if (v.elems != null)
+			{
+				foreach (i, &el : *v.elems)
+				{
+					if (i > 0) out.append_char(',');
+					self.append_extra_value_json(el, out, line, col, depth + 1)!;
+				}
+			}
+			out.append_char(']');
+			return;
+		default:
+			self.set_error(line, col, "extras() values must be strings, booleans, finite numbers, or lists/tuples");
+			return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_op_extras(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	CallArg[] rest;
+	Value target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, false, true, &rest)!;
+	defer target.free();
+
+	if (rest.len == 0)
+	{
+		self.set_error(e.line, e.col, "extras() requires at least one keyword argument (e.g. extras(walk=true))");
+		return EVAL_ERROR~;
+	}
+
+	mesh::NodeExtras* dst = target.kind == MESH ? &target.mesh.extras : &target.group.extras;
+	foreach (arg : rest)
+	{
+		if (arg.name.len == 0)
+		{
+			self.set_error(arg.line, arg.col, "extras() only accepts keyword arguments (key=value)");
+			return EVAL_ERROR~;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		@pool()
+		{
+			DString jbuf;
+			jbuf.tinit(32);
+			self.append_extra_value_json(&v, &jbuf, arg.line, arg.col)!;
+			dst.set(arg.name, jbuf.str_view());
+		};
+	}
+
+	Value out = target;
+	target = {};
+	return out;
 }
 
 fn mesh::ColliderMode? EvalCtx.parse_collider_arg(&self, Program* prog, ExprId eid, sz line, sz col)

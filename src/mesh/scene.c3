@@ -8,9 +8,10 @@ module kiln::mesh;
 
 import std::collections::list;
 import std::collections::map;
+import std::math;
 import kiln::kmath;
 
-excuse PART_NOT_FOUND, MATERIAL_NOT_FOUND;
+excuse PART_NOT_FOUND, GROUP_NOT_FOUND, MATERIAL_NOT_FOUND;
 
 <* Default neutral light-grey sRGB base color for untextured geometry. *>
 const Vec4f DEFAULT_BASE_COLOR = { 0.78f, 0.78f, 0.80f, 1.0f };
@@ -89,18 +90,315 @@ struct ScenePart
 	bool hidden;              // skipped during scene export/render when true
 }
 
-<* Mutable modeling scene holding insertion-ordered parts and materials. *>
+<* Discriminant for a child node inside a `SceneGroup`. *>
+enum GroupChildKind : char
+{
+	MESH,
+	GROUP,
+}
+
+<* One named child entry inside a `SceneGroup` (either a leaf mesh or a nested sub-group). *>
+struct GroupChild
+{
+	String name;           // owned by parent `SceneGroup.allocator`
+	GroupChildKind kind;   // MESH or GROUP
+	PolyMesh mesh;         // owned geometry when `kind == MESH`
+	SceneGroup* group;     // owned sub-group when `kind == GROUP`
+}
+
+<*
+ Hierarchical glTF node group holding local TRS, optional `extras`, and named child meshes/groups.
+*>
+struct SceneGroup
+{
+	Allocator allocator;        // owner of `children`, child names, `extras`, and sub-groups
+	Vec3d translation;          // local glTF translation in meters
+	Vec4d rotation;             // local glTF unit quaternion `{ x, y, z, w }`
+	Vec3d scale;                // local glTF scale factors
+	NodeExtras extras;          // optional glTF node `extras` metadata
+	List {GroupChild} children; // insertion-ordered child meshes and nested groups
+}
+
+<* One named top-level group inside a `Scene`. *>
+struct SceneNamedGroup
+{
+	String name;      // owned by `Scene.allocator`
+	SceneGroup group; // owned node hierarchy
+	bool hidden;      // skipped during scene export/render/lint when true
+}
+
+<*
+ Initialize an empty `SceneGroup` with identity TRS backed by `allocator`.
+
+ @param [&out] self : "Group to initialize"
+ @param [&inout] allocator : "Owner allocator for children, names, and extras"
+*>
+fn void SceneGroup.init(&self, Allocator allocator)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.rotation = kmath::quat_identity();
+	self.scale = { 1.0, 1.0, 1.0 };
+	self.extras.init(allocator);
+	self.children.init(allocator);
+}
+
+<*
+ Recursively release all child meshes, nested sub-groups, names, and extras owned by `self`.
+
+ @param [&inout] self : "Group to free"
+*>
+fn void SceneGroup.free(&self)
+{
+	if (self.allocator != null)
+	{
+		foreach (&c : self.children)
+		{
+			if (c.name.len > 0) alloc::free(self.allocator, c.name);
+			switch (c.kind)
+			{
+				case MESH:
+					c.mesh.free();
+				case GROUP:
+					if (c.group != null)
+					{
+						c.group.free();
+						alloc::free(self.allocator, c.group);
+					}
+			}
+		}
+		self.children.free();
+		self.extras.free();
+	}
+	*self = {};
+}
+
+<*
+ Deep-copy `self` and every descendant mesh/sub-group onto `allocator`.
+
+ @param [&in] self : "Source group"
+ @param [&inout] allocator : "Owner allocator for the copy"
+
+ @return "Independent deep copy"
+*>
+fn SceneGroup SceneGroup.clone(&self, Allocator allocator)
+{
+	SceneGroup copy;
+	copy.init(allocator);
+	copy.translation = self.translation;
+	copy.rotation = self.rotation;
+	copy.scale = self.scale;
+	copy.extras.merge_from(&self.extras);
+	copy.children.reserve(self.children.len());
+	foreach (&c : self.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				copy.children.push({
+					.name = c.name.copy(allocator),
+					.kind = MESH,
+					.mesh = c.mesh.clone(allocator),
+				});
+			case GROUP:
+				SceneGroup* sub_copy = alloc::new(allocator, SceneGroup);
+				*sub_copy = c.group.clone(allocator);
+				copy.children.push({
+					.name = c.name.copy(allocator),
+					.kind = GROUP,
+					.group = sub_copy,
+				});
+		}
+	}
+	return copy;
+}
+
+<*
+ Return true if a direct child with `name` already exists in `self`.
+
+ @param [&in] self : "Group to search"
+ @param name : "Child name"
+
+ @return "True if found"
+*>
+fn bool SceneGroup.has_child(&self, String name)
+{
+	foreach (&c : self.children)
+	{
+		if (c.name == name) return true;
+	}
+	return false;
+}
+
+<*
+ Append a named child mesh to `self`, taking ownership of `mesh`.
+
+ @param [&inout] self : "Target group"
+ @param name : "Child node name (copied)"
+ @param mesh : "Owned mesh moved into the group"
+ @require self.allocator != null : "Group not initialized"
+ @require name.len > 0 : "Child name cannot be empty"
+*>
+fn void SceneGroup.add_mesh(&self, String name, PolyMesh mesh)
+{
+	self.children.push({
+		.name = name.copy(self.allocator),
+		.kind = MESH,
+		.mesh = mesh,
+	});
+}
+
+<*
+ Append a named nested sub-group to `self`, taking ownership of `sub`.
+
+ @param [&inout] self : "Target group"
+ @param name : "Child node name (copied)"
+ @param sub : "Owned sub-group moved into the group"
+ @require self.allocator != null : "Group not initialized"
+ @require name.len > 0 : "Child name cannot be empty"
+*>
+fn void SceneGroup.add_group(&self, String name, SceneGroup sub)
+{
+	SceneGroup* heap_sub = alloc::new(self.allocator, SceneGroup);
+	*heap_sub = sub;
+	self.children.push({
+		.name = name.copy(self.allocator),
+		.kind = GROUP,
+		.group = heap_sub,
+	});
+}
+
+<*
+ Compose `self`'s local glTF TRS into a double-precision 4x4 transform matrix (`T * R * S`).
+
+ @param [&in] self : "Group to query"
+
+ @return "Local 4x4 transform matrix"
+*>
+fn Mat4d SceneGroup.local_matrix(&self)
+{
+	return kmath::mat4d_from_trs(self.translation, self.rotation, self.scale);
+}
+
+<*
+ Translate `self` in place by `(dx, dy, dz)` meters.
+
+ @param [&inout] self : "Group to translate"
+ @param dx : "Delta X in meters"
+ @param dy : "Delta Y in meters"
+ @param dz : "Delta Z in meters"
+ @require math::is_finite(dx) && math::is_finite(dy) && math::is_finite(dz) : "Translation must be finite"
+*>
+fn void SceneGroup.move(&self, double dx, double dy, double dz)
+{
+	self.translation += { dx, dy, dz };
+}
+
+<*
+ Rotate `self` around the parent origin by intrinsic XYZ Euler degrees (`Rz * Ry * Rx`),
+ updating both local translation and quaternion rotation.
+
+ @param [&inout] self : "Group to rotate"
+ @param rx_deg : "Rotation around X in degrees"
+ @param ry_deg : "Rotation around Y in degrees"
+ @param rz_deg : "Rotation around Z in degrees"
+ @require math::is_finite(rx_deg) && math::is_finite(ry_deg) && math::is_finite(rz_deg) : "Rotation must be finite"
+*>
+fn void SceneGroup.rot(&self, double rx_deg, double ry_deg, double rz_deg)
+{
+	Vec4d q = kmath::quat_from_euler_deg({ rx_deg, ry_deg, rz_deg });
+	self.translation = kmath::quat_rotate_vec3d(q, self.translation);
+	self.rotation = kmath::quat_norm(kmath::quat_mul(q, self.rotation));
+}
+
+<*
+ Scale `self` around the parent origin by `(scale_x, scale_y, scale_z)`, rejecting zero or non-finite factors.
+
+ @param [&inout] self : "Group to scale"
+ @param scale_x : "Scale factor along X"
+ @param scale_y : "Scale factor along Y"
+ @param scale_z : "Scale factor along Z"
+
+ @return? INVALID_OP_ARGS
+*>
+fn void? SceneGroup.apply_scale(&self, double scale_x, double scale_y, double scale_z)
+{
+	if (!math::is_finite(scale_x) || !math::is_finite(scale_y) || !math::is_finite(scale_z)
+		|| scale_x == 0.0 || scale_y == 0.0 || scale_z == 0.0)
+	{
+		return INVALID_OP_ARGS~;
+	}
+	self.translation = { self.translation.x * scale_x, self.translation.y * scale_y, self.translation.z * scale_z };
+	self.scale = { self.scale.x * scale_x, self.scale.y * scale_y, self.scale.z * scale_z };
+}
+
+<*
+ Compute the world-space AABB of all descendant mesh vertices under `parent_xform * self.local_matrix()`.
+
+ @param [&in] self : "Group to bound"
+ @param parent_xform : "Accumulated ancestor transform matrix"
+
+ @return "World-space bounding box (invalid when no descendant vertices exist)"
+*>
+fn Aabb3d SceneGroup.aabb(&self, Mat4d parent_xform = kmath::mat4d_identity())
+{
+	Mat4d cur = parent_xform.mul(self.local_matrix());
+	Aabb3d box;
+	foreach (&c : self.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				foreach (v : c.mesh.verts)
+				{
+					box.expand(cur.mul_point(v));
+				}
+			case GROUP:
+				if (c.group != null)
+				{
+					box.merge(c.group.aabb(cur));
+				}
+		}
+	}
+	return box;
+}
+
+<*
+ Return true if `self` or any nested sub-group contains at least one non-empty mesh.
+
+ @param [&in] self : "Group to inspect"
+
+ @return "True when descendant geometry exists"
+*>
+fn bool SceneGroup.has_geometry(&self)
+{
+	foreach (&c : self.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.verts.len() > 0 && c.mesh.faces.len() > 0) return true;
+			case GROUP:
+				if (c.group != null && c.group.has_geometry()) return true;
+		}
+	}
+	return false;
+}
+
+<* Mutable modeling scene holding insertion-ordered parts, hierarchical groups, and materials. *>
 struct Scene
 {
-	Allocator allocator;              // owner of all strings, maps, and parts
-	List {MaterialDef} materials;     // slot 0 is always `"default"`
-	HashMap {String, MatId} mat_map;  // material name -> slot id
-	List {ScenePart} parts;           // insertion-ordered scene parts
-	HashMap {String, sz} part_map;    // part name -> index in `parts`
-	String last_part;                 // most recently created/modified part name (owned)
-	bool default_smooth;              // scene-wide default shading
-	float default_smooth_angle;       // scene-wide default crease angle in degrees
-	PivotMode default_pivot;          // scene-wide default export pivot mode
+	Allocator allocator;                // owner of all strings, maps, parts, and groups
+	List {MaterialDef} materials;       // slot 0 is always `"default"`
+	HashMap {String, MatId} mat_map;    // material name -> slot id
+	List {ScenePart} parts;             // insertion-ordered root mesh parts
+	HashMap {String, sz} part_map;      // part name -> index in `parts`
+	List {SceneNamedGroup} groups;      // insertion-ordered root hierarchical groups
+	HashMap {String, sz} group_map;     // group name -> index in `groups`
+	String last_part;                   // most recently created/modified part or group name (owned)
+	bool default_smooth;                // scene-wide default shading
+	float default_smooth_angle;         // scene-wide default crease angle in degrees
+	PivotMode default_pivot;            // scene-wide default export pivot mode
 }
 
 <*
@@ -151,6 +449,8 @@ fn void Scene.init(&self, Allocator allocator)
 	self.mat_map.init(allocator);
 	self.parts.init(allocator);
 	self.part_map.init(allocator);
+	self.groups.init(allocator);
+	self.group_map.init(allocator);
 	self.default_smooth = true;
 	self.default_smooth_angle = 35.0f;
 	self.default_pivot = ORIGIN;
@@ -175,6 +475,14 @@ fn void Scene.free(&self)
 	self.parts.free();
 	self.part_map.free();
 
+	foreach (&g : self.groups)
+	{
+		alloc::free(self.allocator, g.name);
+		g.group.free();
+	}
+	self.groups.free();
+	self.group_map.free();
+
 	if (self.last_part.len > 0) alloc::free(self.allocator, self.last_part);
 	self.last_part = "";
 }
@@ -193,6 +501,8 @@ fn Scene Scene.clone(&self, Allocator allocator)
 	copy.mat_map.init(allocator);
 	copy.parts.init(allocator, self.parts.len());
 	copy.part_map.init(allocator);
+	copy.groups.init(allocator, self.groups.len());
+	copy.group_map.init(allocator);
 	copy.default_smooth = self.default_smooth;
 	copy.default_smooth_angle = self.default_smooth_angle;
 	copy.default_pivot = self.default_pivot;
@@ -215,6 +525,17 @@ fn Scene Scene.clone(&self, Allocator allocator)
 		};
 		copy.parts.push(dp);
 		copy.part_map[dp.name] = i;
+	}
+
+	foreach (i, &g : self.groups)
+	{
+		SceneNamedGroup dg = {
+			.name = g.name.copy(allocator),
+			.group = g.group.clone(allocator),
+			.hidden = g.hidden,
+		};
+		copy.groups.push(dg);
+		copy.group_map[dg.name] = i;
 	}
 
 	return copy;
@@ -280,6 +601,7 @@ fn MaterialDef Scene.material_of(&self, MatId id)
 *>
 fn void Scene.set_part(&self, String name, PolyMesh mesh, bool hidden = false)
 {
+	(void)self.remove_group(name);
 	if (try idx = self.part_map[name])
 	{
 		self.parts[idx].mesh.free();
@@ -340,22 +662,174 @@ fn bool Scene.remove_part(&self, String name)
 
 	if (was_last)
 	{
-		if (self.last_part.len > 0) alloc::free(self.allocator, self.last_part);
-		self.last_part = "";
-		for (sz i = self.parts.len() - 1; i >= 0; i--)
+		scene_refresh_last_part(self);
+	}
+	return true;
+}
+
+fn void scene_refresh_last_part(Scene* self) @local
+{
+	if (self.last_part.len > 0) alloc::free(self.allocator, self.last_part);
+	self.last_part = "";
+	for (sz i = self.groups.len() - 1; i >= 0; i--)
+	{
+		if (!self.groups[i].hidden)
 		{
-			if (!self.parts[i].hidden)
-			{
-				self.last_part = self.parts[i].name.copy(self.allocator);
-				break;
-			}
+			self.last_part = self.groups[i].name.copy(self.allocator);
+			return;
 		}
+	}
+	for (sz i = self.parts.len() - 1; i >= 0; i--)
+	{
+		if (!self.parts[i].hidden)
+		{
+			self.last_part = self.parts[i].name.copy(self.allocator);
+			return;
+		}
+	}
+}
+
+<*
+ Insert or replace a named hierarchical group in `self`, taking ownership of `group`.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Group name (copied)"
+ @param group : "Owned group moved into the scene"
+ @param hidden : "Mark group hidden from export/render/lint"
+ @require name.len > 0 : "Group name cannot be empty"
+*>
+fn void Scene.set_group(&self, String name, SceneGroup group, bool hidden = false)
+{
+	(void)self.remove_part(name);
+	if (try idx = self.group_map[name])
+	{
+		self.groups[idx].group.free();
+		self.groups[idx].group = group;
+		self.groups[idx].hidden = hidden;
+	}
+	else
+	{
+		sz idx = self.groups.len();
+		String owned = name.copy(self.allocator);
+		self.groups.push({ .name = owned, .group = group, .hidden = hidden });
+		self.group_map[owned] = idx;
+	}
+
+	if (!hidden)
+	{
+		if (self.last_part.len > 0) alloc::free(self.allocator, self.last_part);
+		self.last_part = name.copy(self.allocator);
+	}
+}
+
+<*
+ Look up a named group, returning a borrowed pointer invalid after scene mutations.
+
+ @param [&inout] self : "Scene to search"
+ @param name : "Group name"
+
+ @return "Borrowed pointer to the named group"
+ @return? GROUP_NOT_FOUND
+*>
+fn SceneNamedGroup*? Scene.find_group(&self, String name)
+{
+	sz idx = self.group_map[name] ?? GROUP_NOT_FOUND~!;
+	return self.groups.get_ref(idx);
+}
+
+<*
+ Remove and free a named group, preserving order of remaining groups.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Group name to delete"
+
+ @return "True if the group existed and was removed"
+*>
+fn bool Scene.remove_group(&self, String name)
+{
+	sz? maybe_idx = self.group_map[name];
+	if (catch maybe_idx) return false;
+	sz idx = maybe_idx;
+
+	bool was_last = self.last_part == name;
+	(void)self.group_map.remove(name);
+	alloc::free(self.allocator, self.groups[idx].name);
+	self.groups[idx].group.free();
+	self.groups.remove_at(idx);
+
+	for (sz i = idx; i < self.groups.len(); i++)
+	{
+		self.group_map[self.groups[i].name] = i;
+	}
+
+	if (was_last)
+	{
+		scene_refresh_last_part(self);
 	}
 	return true;
 }
 
 <*
- Compute the combined bounding box across all visible parts in `self`.
+ Return true if a root part or root group with `name` exists in `self`.
+
+ @param [&in] self : "Scene to query"
+ @param name : "Part or group name"
+
+ @return "True when found"
+*>
+fn bool Scene.has_item(&self, String name)
+{
+	return self.part_map.has_key(name) || self.group_map.has_key(name);
+}
+
+<*
+ Set the visibility flag on a named part or group.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Part or group name"
+ @param hidden : "True to hide, false to show"
+
+ @return "True if the named part or group existed"
+*>
+fn bool Scene.set_hidden(&self, String name, bool hidden)
+{
+	if (try idx = self.part_map[name])
+	{
+		self.parts[idx].hidden = hidden;
+		if (hidden && self.last_part == name) scene_refresh_last_part(self);
+		return true;
+	}
+	if (try idx = self.group_map[name])
+	{
+		self.groups[idx].hidden = hidden;
+		if (hidden && self.last_part == name) scene_refresh_last_part(self);
+		return true;
+	}
+	return false;
+}
+
+<*
+ Return true if at least one visible root part or visible group contains non-empty geometry.
+
+ @param [&in] self : "Scene to inspect"
+
+ @return "True when visible geometry exists"
+*>
+fn bool Scene.has_visible_geometry(&self)
+{
+	foreach (&p : self.parts)
+	{
+		if (!p.hidden && p.mesh.verts.len() > 0 && p.mesh.faces.len() > 0) return true;
+	}
+	foreach (&g : self.groups)
+	{
+		if (!g.hidden && g.group.has_geometry()) return true;
+	}
+	return false;
+}
+
+<*
+ Compute the combined bounding box across all visible parts and groups in `self`.
  @param [&in] self : "Scene to bound"
  @return "Combined world AABB"
 *>
@@ -366,6 +840,11 @@ fn Aabb3d Scene.aabb(&self)
 	{
 		if (p.hidden) continue;
 		box.merge(p.mesh.aabb());
+	}
+	foreach (&g : self.groups)
+	{
+		if (g.hidden) continue;
+		box.merge(g.group.aabb());
 	}
 	return box;
 }

@@ -166,10 +166,17 @@ struct BakedPbrTextures
 	float direct_roughness;     // glTF `roughnessFactor` when `omit_orm` is true
 	float direct_metallic;      // glTF `metallicFactor` when `omit_orm` is true
 	float direct_normal_scale;  // glTF `normalTexture.scale` (`<= 0` -> `1.0`)
+	bool has_base_color_tint;   // true when `base_color_tint` multiplies glTF `baseColorFactor`
+	Vec3f base_color_tint;      // display sRGB `[0, 1]` tint (default `{ 1, 1, 1 }`)
+	bool has_height;            // true when height relief emits `CUSTOM_materials_layers`
+	float bump_distance;        // parallax/relief depth in meters (`> 0` when `has_height`)
+	float bump_strength;        // parallax/relief strength multiplier (default `1.0`)
+	char[] height_gray;         // optional linear 8-bit grayscale height (`width * height` bytes)
 	char[] raw_albedo_ktx2;     // optional verbatim single-layer KTX2 albedo blob for zero-recompression export
 	char[] raw_orm_ktx2;        // optional verbatim single-layer KTX2 ORM blob
 	char[] raw_normal_ktx2;     // optional verbatim single-layer KTX2 normal blob
 	char[] raw_emissive_ktx2;   // optional verbatim single-layer KTX2 emissive blob
+	char[] raw_height_ktx2;     // optional verbatim single-layer KTX2 height blob
 }
 
 <*
@@ -335,10 +342,12 @@ fn void BakedPbrTextures.free(&self)
 	if (self.anisotropy_rgb.len > 0) alloc::free(self.allocator, self.anisotropy_rgb);
 	if (self.specular_rgba.len > 0) alloc::free(self.allocator, self.specular_rgba);
 	if (self.transmission_volume_rgb.len > 0) alloc::free(self.allocator, self.transmission_volume_rgb);
+	if (self.height_gray.len > 0) alloc::free(self.allocator, self.height_gray);
 	if (self.raw_albedo_ktx2.len > 0) alloc::free(self.allocator, self.raw_albedo_ktx2);
 	if (self.raw_orm_ktx2.len > 0) alloc::free(self.allocator, self.raw_orm_ktx2);
 	if (self.raw_normal_ktx2.len > 0) alloc::free(self.allocator, self.raw_normal_ktx2);
 	if (self.raw_emissive_ktx2.len > 0) alloc::free(self.allocator, self.raw_emissive_ktx2);
+	if (self.raw_height_ktx2.len > 0) alloc::free(self.allocator, self.raw_height_ktx2);
 	*self = {};
 }
 

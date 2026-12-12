@@ -427,12 +427,15 @@ fn void append_trimesh_geometry(
 	Vec3d pivot,
 	int part_id,
 	tex::BakedPart* baked_part,
-	tex::BakedScene* baked_scene = null) @private
+	tex::BakedScene* baked_scene = null,
+	Mat4d world_xform = kmath::mat4d_identity()) @private
 {
 	if (tri.indices.len() < 3 || tri.positions.len() == 0) return;
 
 	// `PolyMesh.triangulate` shifts vertices by `-pivot` for glTF local space; restore world coordinates.
 	Vec3f pivot_f = kmath::vec3d_to_f(pivot);
+	bool has_xform = !world_xform.is_identity();
+	bool flip = has_xform && world_xform.det3() < 0.0;
 	uint base_vert = (uint)geom.positions.len();
 	bool has_uvs = tri.uvs.len() == tri.positions.len();
 	bool has_tans = tri.tangents.len() == tri.positions.len();
@@ -441,10 +444,32 @@ fn void append_trimesh_geometry(
 	{
 		Vec3f p = tri.positions[i] + pivot_f;
 		Vec3f n = tri.normals[i];
+		Vec4f tan = has_tans ? tri.tangents[i] : fallback_tangent_for_normal(n);
+		if (has_xform)
+		{
+			p = kmath::vec3d_to_f(world_xform.mul_point(kmath::vec3f_to_d(p)));
+			n = kmath::vec3d_to_f(world_xform.mul_normal(kmath::vec3f_to_d(n)));
+			if (has_tans)
+			{
+				Vec3f txyz = kmath::vec3d_to_f(kmath::vec3d_safe_norm(world_xform.mul_dir(kmath::vec3f_to_d({ tan.x, tan.y, tan.z }))));
+				if (txyz.dot(txyz) < 0.5f)
+				{
+					tan = fallback_tangent_for_normal(n);
+				}
+				else
+				{
+					tan = { txyz.x, txyz.y, txyz.z, flip ? -tan.w : tan.w };
+				}
+			}
+			else
+			{
+				tan = fallback_tangent_for_normal(n);
+			}
+		}
 		geom.positions.push(p);
 		geom.normals.push(n);
 		geom.uvs.push(has_uvs ? tri.uvs[i] : (Vec2f){ 0.0f, 0.0f });
-		geom.tangents.push(has_tans ? tri.tangents[i] : fallback_tangent_for_normal(n));
+		geom.tangents.push(tan);
 		if (math::is_finite(p.x) && math::is_finite(p.y) && math::is_finite(p.z))
 		{
 			geom.bounds.expand(kmath::vec3f_to_d(p));
@@ -455,9 +480,18 @@ fn void append_trimesh_geometry(
 	for (sz t = 0; t < tri_count; t++)
 	{
 		MatId mid = tri.tri_materials[t];
-		geom.indices.push(tri.indices[t * 3 + 0] + base_vert);
-		geom.indices.push(tri.indices[t * 3 + 1] + base_vert);
-		geom.indices.push(tri.indices[t * 3 + 2] + base_vert);
+		if (flip)
+		{
+			geom.indices.push(tri.indices[t * 3 + 0] + base_vert);
+			geom.indices.push(tri.indices[t * 3 + 2] + base_vert);
+			geom.indices.push(tri.indices[t * 3 + 1] + base_vert);
+		}
+		else
+		{
+			geom.indices.push(tri.indices[t * 3 + 0] + base_vert);
+			geom.indices.push(tri.indices[t * 3 + 1] + base_vert);
+			geom.indices.push(tri.indices[t * 3 + 2] + base_vert);
+		}
 		geom.tri_materials.push(mid);
 		geom.tri_part_ids.push(part_id);
 		tex::BakedPbrTextures* btex = baked_scene != null
@@ -467,13 +501,62 @@ fn void append_trimesh_geometry(
 	}
 }
 
-fn void append_part_geometry(RenderGeometry* geom, ScenePart* part, int part_id) @private
+fn void append_polymesh_geometry(
+	RenderGeometry* geom,
+	PolyMesh* mesh_ptr,
+	int part_id,
+	Mat4d world_xform = kmath::mat4d_identity()) @private
 {
-	if (part.mesh.faces.len() == 0 || part.mesh.verts.len() == 0) return;
+	if (mesh_ptr.faces.len() == 0 || mesh_ptr.verts.len() == 0) return;
 
-	TriMesh tri = part.mesh.triangulate(geom.allocator);
+	TriMesh tri = mesh_ptr.triangulate(geom.allocator);
 	defer tri.free();
-	append_trimesh_geometry(geom, &tri, part.mesh.pivot, part_id, null);
+	append_trimesh_geometry(geom, &tri, mesh_ptr.pivot, part_id, null, null, world_xform);
+}
+
+fn void append_scene_group_geometry(
+	RenderGeometry* geom,
+	SceneGroup* grp,
+	Mat4d parent_xform,
+	int* next_part_id) @private
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				append_polymesh_geometry(geom, &c.mesh, (*next_part_id)++, cur);
+			case GROUP:
+				if (c.group != null)
+				{
+					append_scene_group_geometry(geom, c.group, cur, next_part_id);
+				}
+		}
+	}
+}
+
+fn void append_baked_group_geometry(
+	RenderGeometry* geom,
+	tex::BakedScene* baked,
+	tex::BakedGroup* grp) @private
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.part_idx < 0 || c.part_idx >= baked.parts.len()) continue;
+				tex::BakedPart* bpart = baked.parts.get_ref(c.part_idx);
+				Mat4d xform = bpart.has_world_xform ? bpart.world_xform : kmath::mat4d_identity();
+				append_trimesh_geometry(geom, &bpart.tri, bpart.pivot, (int)c.part_idx, bpart, baked, xform);
+			case GROUP:
+				if (c.group != null)
+				{
+					append_baked_group_geometry(geom, baked, c.group);
+				}
+		}
+	}
 }
 
 fn RenderGeometry? build_render_geometry(
@@ -488,27 +571,57 @@ fn RenderGeometry? build_render_geometry(
 
 	if (baked != null)
 	{
-		for (sz i = 0; i < baked.parts.len(); i++)
+		if (part_name.len > 0)
 		{
-			tex::BakedPart* bpart = baked.parts.get_ref(i);
-			if (part_name.len > 0 && bpart.part_name != part_name) continue;
-			append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)i, bpart, baked);
+			if (try idx = baked.part_map[part_name])
+			{
+				tex::BakedPart* bpart = baked.parts.get_ref(idx);
+				Mat4d xform = bpart.has_world_xform ? bpart.world_xform : kmath::mat4d_identity();
+				append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)idx, bpart, baked, xform);
+			}
+			else if (try gidx = baked.group_map[part_name])
+			{
+				append_baked_group_geometry(&geom, baked, baked.groups.get_ref(gidx));
+			}
+		}
+		else
+		{
+			for (sz i = 0; i < baked.parts.len(); i++)
+			{
+				tex::BakedPart* bpart = baked.parts.get_ref(i);
+				Mat4d xform = bpart.has_world_xform ? bpart.world_xform : kmath::mat4d_identity();
+				append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)i, bpart, baked, xform);
+			}
 		}
 	}
 	else
 	{
-		for (sz i = 0; i < scene.parts.len(); i++)
+		int next_part_id = (int)scene.parts.len();
+		Mat4d ident = kmath::mat4d_identity();
+		if (part_name.len > 0)
 		{
-			ScenePart* part = scene.parts.get_ref(i);
-			if (part_name.len > 0)
+			if (try idx = scene.part_map[part_name])
 			{
-				if (part.name != part_name) continue;
+				append_polymesh_geometry(&geom, &scene.parts.get_ref(idx).mesh, (int)idx);
 			}
-			else if (part.hidden)
+			else if (try gidx = scene.group_map[part_name])
 			{
-				continue;
+				append_scene_group_geometry(&geom, &scene.groups.get_ref(gidx).group, ident, &next_part_id);
 			}
-			append_part_geometry(&geom, part, (int)i);
+		}
+		else
+		{
+			for (sz i = 0; i < scene.parts.len(); i++)
+			{
+				ScenePart* part = scene.parts.get_ref(i);
+				if (part.hidden) continue;
+				append_polymesh_geometry(&geom, &part.mesh, (int)i);
+			}
+			foreach (&grp : scene.groups)
+			{
+				if (grp.hidden) continue;
+				append_scene_group_geometry(&geom, &grp.group, ident, &next_part_id);
+			}
 		}
 	}
 
@@ -1233,6 +1346,12 @@ fn Vec3f shade_fragment(
 				kmath::srgb_to_linear(alb_srgb.y),
 				kmath::srgb_to_linear(alb_srgb.z),
 			};
+			if (btex.has_base_color_tint)
+			{
+				lin_albedo.x *= kmath::srgb_to_linear(btex.base_color_tint.x);
+				lin_albedo.y *= kmath::srgb_to_linear(btex.base_color_tint.y);
+				lin_albedo.z *= kmath::srgb_to_linear(btex.base_color_tint.z);
+			}
 			float rough = math::clamp(orm.y, 0.045f, 1.0f);
 			float metal = math::clamp(orm.z, 0.0f, 1.0f);
 			float alpha = rough * rough;
@@ -1421,6 +1540,13 @@ fn Vec3f shade_fragment(
 			if (btex != null)
 			{
 				Vec4f a = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, tuv, wrap);
+				if (btex.has_base_color_tint)
+				{
+					float lr = kmath::srgb_to_linear(a.x) * kmath::srgb_to_linear(btex.base_color_tint.x);
+					float lg = kmath::srgb_to_linear(a.y) * kmath::srgb_to_linear(btex.base_color_tint.y);
+					float lb = kmath::srgb_to_linear(a.z) * kmath::srgb_to_linear(btex.base_color_tint.z);
+					return { kmath::linear_to_srgb(lr), kmath::linear_to_srgb(lg), kmath::linear_to_srgb(lb) };
+				}
 				return { a.x, a.y, a.z };
 			}
 			return mat.albedo_srgb;

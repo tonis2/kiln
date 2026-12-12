@@ -1228,6 +1228,84 @@ fn void extract_sharp_edge_accels(
 	};
 }
 
+fn void collect_occluder_polymesh(
+	mesh::PolyMesh* pm,
+	Mat4d xform,
+	bool has_xform,
+	List {Vec3f}* verts,
+	List {collision::Triangle}* tris) @local => @pool()
+{
+	if (pm.verts.len() == 0 || pm.faces.len() == 0) return;
+
+	sz max_face_tris = 0;
+	foreach (f : pm.faces)
+	{
+		if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
+	}
+	if (max_face_tris == 0) return;
+	sz[3][] face_tris = alloc::new_array(tmem, sz[3], max_face_tris);
+
+	Vec3d[] xverts = pm.verts.array_view();
+	bool flip = false;
+	if (has_xform)
+	{
+		xverts = alloc::new_array(tmem, Vec3d, pm.verts.len());
+		foreach (i, v : pm.verts) xverts[i] = xform.mul_point(v);
+		flip = xform.det3() < 0.0;
+	}
+
+	uint base_v = (uint)verts.len();
+	foreach (v : xverts) verts.push(kmath::vec3d_to_f(v));
+
+	for (sz fi = 0; fi < pm.faces.len(); fi++)
+	{
+		mesh::Face f = pm.faces[fi];
+		if (f.count < 3) continue;
+		uint[] loop = pm.face_indices(fi);
+		sz n_tris = mesh::triangulate_face_corners(xverts, loop, { 0, 0, 0 }, face_tris);
+		for (sz ti = 0; ti < n_tris; ti++)
+		{
+			sz[3] t = face_tris[ti];
+			if (flip)
+			{
+				tris.push({
+					base_v + loop[t[0]],
+					base_v + loop[t[2]],
+					base_v + loop[t[1]],
+				});
+			}
+			else
+			{
+				tris.push({
+					base_v + loop[t[0]],
+					base_v + loop[t[1]],
+					base_v + loop[t[2]],
+				});
+			}
+		}
+	}
+}
+
+fn void collect_occluder_group(
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform,
+	List {Vec3f}* verts,
+	List {collision::Triangle}* tris) @local
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	bool has_xform = !cur.is_identity();
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				collect_occluder_polymesh(&c.mesh, cur, has_xform, verts, tris);
+			case GROUP:
+				if (c.group != null) collect_occluder_group(c.group, cur, verts, tris);
+		}
+	}
+}
+
 fn void collect_occluder_mesh(
 	mesh::TriMesh* target_tri,
 	Vec3f pivot_f,
@@ -1237,47 +1315,17 @@ fn void collect_occluder_mesh(
 {
 	if (occluder_scene != null)
 	{
-		@pool()
+		Mat4d ident = kmath::mat4d_identity();
+		foreach (&part : occluder_scene.parts)
 		{
-			sz max_face_tris = 0;
-			foreach (&part : occluder_scene.parts)
-			{
-				if (part.hidden) continue;
-				foreach (f : part.mesh.faces)
-				{
-					if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
-				}
-			}
-			sz[3][] face_tris = max_face_tris > 0 ? alloc::new_array(tmem, sz[3], max_face_tris) : {};
-
-			foreach (&part : occluder_scene.parts)
-			{
-				if (part.hidden) continue;
-				mesh::PolyMesh* pm = &part.mesh;
-				if (pm.verts.len() == 0 || pm.faces.len() == 0) continue;
-
-				uint base_v = (uint)verts.len();
-				foreach (v : pm.verts) verts.push(kmath::vec3d_to_f(v));
-
-				Vec3d[] vert_slice = pm.verts.array_view();
-				for (sz fi = 0; fi < pm.faces.len(); fi++)
-				{
-					mesh::Face f = pm.faces[fi];
-					if (f.count < 3) continue;
-					uint[] loop = pm.face_indices(fi);
-					sz n_tris = mesh::triangulate_face_corners(vert_slice, loop, { 0, 0, 0 }, face_tris);
-					for (sz ti = 0; ti < n_tris; ti++)
-					{
-						sz[3] t = face_tris[ti];
-						tris.push({
-							base_v + loop[t[0]],
-							base_v + loop[t[1]],
-							base_v + loop[t[2]],
-						});
-					}
-				}
-			}
-		};
+			if (part.hidden) continue;
+			collect_occluder_polymesh(&part.mesh, ident, false, verts, tris);
+		}
+		foreach (&grp : occluder_scene.groups)
+		{
+			if (grp.hidden) continue;
+			collect_occluder_group(&grp.group, ident, verts, tris);
+		}
 		return;
 	}
 

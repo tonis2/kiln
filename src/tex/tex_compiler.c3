@@ -6025,6 +6025,7 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 		if (d.ao_img >= 0) d.ao_img += base_off;
 		if (d.rough_img >= 0) d.rough_img += base_off;
 		if (d.metal_img >= 0) d.metal_img += base_off;
+		if (d.height_img >= 0) d.height_img += base_off;
 		if (d.emissive_img >= 0) d.emissive_img += base_off;
 		self.prog.direct = d;
 		if (ext.tileable && !self.has_tileable_set) self.load_mat_implicit_tileable = true;
@@ -7733,6 +7734,10 @@ fn void? TexCompiler.compile_load_mat_stage(&self, lang::Expr* e, lang::CallArg[
 	bool tileable_val = true;
 	bool has_scale_kw = false;
 	Vec2f scale_kw = { 1.0f, 1.0f };
+	bool has_tint = false;
+	Vec3f tint_srgb = { 1.0f, 1.0f, 1.0f };
+	float bump_distance = 0.0f;
+	float bump_strength = 1.0f;
 
 	foreach (i, arg : args)
 	{
@@ -7751,8 +7756,22 @@ fn void? TexCompiler.compile_load_mat_stage(&self, lang::Expr* e, lang::CallArg[
 		{
 			case "path":      path_id = arg.value;
 			case "albedo":
-			case "basecolor":
-			case "color":     albedo_id = arg.value;
+			case "basecolor": albedo_id = arg.value;
+			case "tint":
+				tint_srgb = self.compile_const_color_arg(arg.value, "load_mat(tint=...)")!;
+				has_tint = true;
+			case "color":
+				String maybe_path;
+				if (self.try_resolve_string_arg(arg.value, &maybe_path)
+					&& !(maybe_path.len > 0 && maybe_path[0] == '#'))
+				{
+					albedo_id = arg.value;
+				}
+				else
+				{
+					tint_srgb = self.compile_const_color_arg(arg.value, "load_mat(color=...)")!;
+					has_tint = true;
+				}
 			case "normal":
 			case "normal_map": normal_id = arg.value;
 			case "orm":       orm_id = arg.value;
@@ -7763,6 +7782,11 @@ fn void? TexCompiler.compile_load_mat_stage(&self, lang::Expr* e, lang::CallArg[
 			case "ao":
 			case "occlusion": ao_id = arg.value;
 			case "height":    height_id = arg.value;
+			case "bump_distance":
+			case "height_scale":
+				bump_distance = self.compile_const_nonneg_float_arg(arg.value, "load_mat(bump_distance=...)")!;
+			case "bump_strength":
+				bump_strength = self.compile_const_nonneg_float_arg(arg.value, "load_mat(bump_strength=...)")!;
 			case "emissive":  emissive_id = arg.value;
 			case "layer":
 				default_layer = self.compile_const_layer_arg(arg.value, "load_mat()")!;
@@ -8059,11 +8083,41 @@ fn void? TexCompiler.compile_load_mat_stage(&self, lang::Expr* e, lang::CallArg[
 	TexLayer layer = { .kind = BASE_PBR, .dst_mat_reg = dst_mreg };
 	if (albedo_img >= 0)
 	{
-		layer.color_a = self.emit_img_color_val(albedo_img, sample_mode, vm_scale, false, albedo_has_alpha && !has_alpha_override);
+		if (has_tint)
+		{
+			sz base = self.prog.code.len();
+			self.prog.code.push({ .op = PUSH_CONST, .imm = vm_scale });
+			self.prog.code.push({ .op = SAMPLE_IMAGE_COLOR, .target = albedo_img, .aux = (sample_mode & 1) });
+			int cidx = (int)self.prog.const_colors.len();
+			self.prog.const_colors.push({ tint_srgb.x, tint_srgb.y, tint_srgb.z, 1.0f });
+			self.prog.code.push({ .op = PUSH_COLOR, .target = cidx });
+			self.prog.code.push({ .op = PUSH_CONST, .imm = 1.0f });
+			self.prog.code.push({ .op = BLEND_COLOR, .target = (int)TexBlendMode.MULTIPLY.ordinal });
+			layer.color_a = {
+				.valid = true,
+				.is_dynamic = true,
+				.has_alpha = albedo_has_alpha && !has_alpha_override,
+				.expr = {
+					.valid = true,
+					.is_const = false,
+					.start = (uint)base,
+					.len = 5,
+				},
+			};
+		}
+		else
+		{
+			layer.color_a = self.emit_img_color_val(albedo_img, sample_mode, vm_scale, false, albedo_has_alpha && !has_alpha_override);
+		}
 	}
 	else
 	{
-		layer.color_a = { .valid = true, .const_color = { 1.0f, 1.0f, 1.0f, 1.0f } };
+		layer.color_a = {
+			.valid = true,
+			.const_color = has_tint
+				? (Vec4f){ tint_srgb.x, tint_srgb.y, tint_srgb.z, 1.0f }
+				: (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f },
+		};
 	}
 
 	if (has_alpha_override)
@@ -8168,6 +8222,10 @@ fn void? TexCompiler.compile_load_mat_stage(&self, lang::Expr* e, lang::CallArg[
 		d.rough_chan = rough_chan;
 		d.metal_img = metal_img;
 		d.metal_chan = metal_chan;
+		d.height_img = height_img;
+		d.height_chan = height_chan;
+		d.bump_distance = bump_distance;
+		d.bump_strength = bump_strength;
 		d.emissive_img = emissive_img;
 		d.emissive_strength = emissive_strength;
 		d.rough_factor = rough_factor;
@@ -8175,6 +8233,8 @@ fn void? TexCompiler.compile_load_mat_stage(&self, lang::Expr* e, lang::CallArg[
 		d.ao_factor = ao_factor;
 		d.alpha_override = alpha_override;
 		d.has_alpha_override = has_alpha_override;
+		d.has_tint = has_tint;
+		d.tint_srgb = tint_srgb;
 
 		if (albedo_img >= 0 && !from_packed_layers && !has_alpha_override)
 		{
@@ -8191,6 +8251,10 @@ fn void? TexCompiler.compile_load_mat_stage(&self, lang::Expr* e, lang::CallArg[
 		if (emissive_img >= 0 && !from_packed_layers)
 		{
 			d.emissive_passthrough = self.prog.images[(sz)emissive_img].raw_ktx2.len > 0;
+		}
+		if (height_img >= 0 && !from_packed_layers && height_chan == 0)
+		{
+			d.height_passthrough = self.prog.images[(sz)height_img].raw_ktx2.len > 0;
 		}
 
 		self.prog.direct = d;

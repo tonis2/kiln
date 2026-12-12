@@ -316,6 +316,150 @@ fn Vec3d Mat4d.mul_dir(self, Vec3d d) @inline
 }
 
 <*
+ Transform a surface normal by the inverse-transpose of the upper 3x3 of `self` and renormalize.
+ Handles non-uniform scale and orientation-reversing reflections cleanly.
+ @param self : "Transform matrix"
+ @param n : "Input surface normal"
+ @return "Transformed unit normal (or zero vector if degenerate)"
+*>
+fn Vec3d Mat4d.mul_normal(self, Vec3d n) @inline
+{
+	Vec3d c0 = { self.m[0], self.m[1], self.m[2] };
+	Vec3d c1 = { self.m[4], self.m[5], self.m[6] };
+	Vec3d c2 = { self.m[8], self.m[9], self.m[10] };
+	Vec3d k0 = c1.cross(c2);
+	Vec3d k1 = c2.cross(c0);
+	Vec3d k2 = c0.cross(c1);
+	Vec3d out = k0 * n.x + k1 * n.y + k2 * n.z;
+	if (c0.dot(k0) < 0.0) out = -out;
+	return vec3d_safe_norm(out);
+}
+
+<*
+ Check whether `self` is exact identity (zero translation, identity linear 3x3).
+ @param self : "Transform matrix"
+ @return "True when `self` equals the 4x4 identity matrix"
+*>
+fn bool Mat4d.is_identity(self) @inline
+{
+	return self.m[0] == 1.0 && self.m[1] == 0.0 && self.m[2] == 0.0 && self.m[3] == 0.0
+		&& self.m[4] == 0.0 && self.m[5] == 1.0 && self.m[6] == 0.0 && self.m[7] == 0.0
+		&& self.m[8] == 0.0 && self.m[9] == 0.0 && self.m[10] == 1.0 && self.m[11] == 0.0
+		&& self.m[12] == 0.0 && self.m[13] == 0.0 && self.m[14] == 0.0 && self.m[15] == 1.0;
+}
+
+<*
+ Return the unit identity quaternion `{ x, y, z, w } = { 0, 0, 0, 1 }`.
+ @return "Identity quaternion"
+*>
+fn Vec4d quat_identity() @inline => { 0.0, 0.0, 0.0, 1.0 };
+
+<*
+ Normalize a quaternion `{ x, y, z, w }`, returning identity if near-zero.
+ @param q : "Input quaternion"
+ @return "Unit quaternion"
+*>
+fn Vec4d quat_norm(Vec4d q) @inline
+{
+	double len_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+	if (len_sq <= 1e-30) return quat_identity();
+	double inv = 1.0 / math::sqrt(len_sq);
+	return { q.x * inv, q.y * inv, q.z * inv, q.w * inv };
+}
+
+<*
+ Multiply two quaternions (`a * b`) using `{ x, y, z, w }` component order.
+ @param a : "Left quaternion"
+ @param b : "Right quaternion"
+ @return "Hamilton product `a * b`"
+*>
+fn Vec4d quat_mul(Vec4d a, Vec4d b) @inline
+{
+	return {
+		a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+		a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+		a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+		a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+	};
+}
+
+<*
+ Build a unit quaternion `{ x, y, z, w }` from intrinsic XYZ Euler angles in degrees (`Rz * Ry * Rx`),
+ matching `mat4d_rotate_euler_deg`.
+ @param deg : "Euler angles `(rx, ry, rz)` in degrees"
+ @return "Unit rotation quaternion"
+*>
+fn Vec4d quat_from_euler_deg(Vec3d deg)
+{
+	double hx = deg_to_rad(deg.x) * 0.5;
+	double hy = deg_to_rad(deg.y) * 0.5;
+	double hz = deg_to_rad(deg.z) * 0.5;
+	Vec4d qx = { math::sin(hx), 0.0, 0.0, math::cos(hx) };
+	Vec4d qy = { 0.0, math::sin(hy), 0.0, math::cos(hy) };
+	Vec4d qz = { 0.0, 0.0, math::sin(hz), math::cos(hz) };
+	return quat_norm(quat_mul(quat_mul(qz, qy), qx));
+}
+
+<*
+ Rotate a 3D vector by unit quaternion `q = { x, y, z, w }`.
+ @param q : "Unit rotation quaternion"
+ @param v : "Input 3D vector"
+ @return "Rotated 3D vector"
+*>
+fn Vec3d quat_rotate_vec3d(Vec4d q, Vec3d v) @inline
+{
+	Vec3d u = { q.x, q.y, q.z };
+	Vec3d t = u.cross(v) * 2.0;
+	return v + t * q.w + u.cross(t);
+}
+
+<*
+ Compose a column-major 4x4 transform matrix `T * R * S` from glTF TRS components.
+ @param t : "Translation in meters"
+ @param q : "Unit rotation quaternion `{ x, y, z, w }`"
+ @param s : "Non-uniform scale factors"
+ @return "Combined 4x4 transform matrix"
+*>
+fn Mat4d mat4d_from_trs(Vec3d t, Vec4d q, Vec3d s)
+{
+	Vec4d nq = quat_norm(q);
+	double x = nq.x;
+	double y = nq.y;
+	double z = nq.z;
+	double w = nq.w;
+	double xx = x * x;
+	double yy = y * y;
+	double zz = z * z;
+	double xy = x * y;
+	double xz = x * z;
+	double yz = y * z;
+	double wx = w * x;
+	double wy = w * y;
+	double wz = w * z;
+
+	return (Mat4d){
+		.m = {
+			(1.0 - 2.0 * (yy + zz)) * s.x,
+			(2.0 * (xy + wz)) * s.x,
+			(2.0 * (xz - wy)) * s.x,
+			0.0,
+			(2.0 * (xy - wz)) * s.y,
+			(1.0 - 2.0 * (xx + zz)) * s.y,
+			(2.0 * (yz + wx)) * s.y,
+			0.0,
+			(2.0 * (xz + wy)) * s.z,
+			(2.0 * (yz - wx)) * s.z,
+			(1.0 - 2.0 * (xx + yy)) * s.z,
+			0.0,
+			t.x,
+			t.y,
+			t.z,
+			1.0,
+		}
+	};
+}
+
+<*
  Determinant of the upper 3x3 linear part of `self`. Negative means orientation-reversing mirror.
  @param self : "Transform matrix"
  @return "3x3 determinant"

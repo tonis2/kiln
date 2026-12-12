@@ -58,8 +58,12 @@ struct BakeCache
 struct BakedPart
 {
 	String part_name;                    // owned by `BakedScene.allocator`
-	Vec3d pivot;                         // world export origin matching `part.mesh.pivot` (or `{0,0,0}` if merged)
+	Vec3d pivot;                         // local export origin matching `part.mesh.pivot` (or `{0,0,0}` if merged)
 	mesh::ColliderMode collider;         // authored physics collider copied from `part.mesh.collider`
+	mesh::NodeExtras extras;             // optional glTF node `extras` copied from `part.mesh.extras`
+	bool has_world_xform;                // true when `world_xform` carries a non-identity ancestor group transform
+	Mat4d world_xform;                   // accumulated ancestor group transform when `has_world_xform` is true
+	bool is_group_child;                 // true when referenced by a `BakedGroup` rather than emitted as a root node
 	mesh::TriMesh tri;                   // triangulated local-space LOD0 mesh with `uvs` and MikkTSpace `tangents`
 	List {mesh::TriMesh} lods;           // decimated LOD1..LOD{N-1} meshes sharing `mat_ids`/`textures` (empty when `lods <= 1`)
 	List {mesh::MatId} mat_ids;          // distinct material IDs synthesized for this part (1:1 with `textures`)
@@ -67,12 +71,34 @@ struct BakedPart
 	bool single_atlas;                   // true when multiple source materials were merged into one atlas
 }
 
-<* Collection of baked parts and PBR texture sets ready for `.glb` export and GGX software preview. *>
+<* One named child entry inside a `BakedGroup`. *>
+struct BakedGroupChild
+{
+	String name;                // owned by `BakedScene.allocator`
+	mesh::GroupChildKind kind;  // MESH or GROUP
+	sz part_idx;                // index into `BakedScene.parts` when `kind == MESH` (`-1` if empty/culled)
+	BakedGroup* group;          // owned nested sub-group when `kind == GROUP`
+}
+
+<* Hierarchical glTF group node preserved through baking and direct-material assembly. *>
+struct BakedGroup
+{
+	String name;                     // owned by `BakedScene.allocator`
+	Vec3d translation;               // local glTF translation in meters
+	Vec4d rotation;                  // local glTF unit quaternion `{ x, y, z, w }`
+	Vec3d scale;                     // local glTF scale
+	mesh::NodeExtras extras;         // optional glTF node `extras` metadata
+	List {BakedGroupChild} children; // ordered children
+}
+
+<* Collection of baked parts, hierarchical groups, and PBR texture sets ready for `.glb` export and GGX preview. *>
 struct BakedScene
 {
-	Allocator allocator;                 // owner of all part names, meshes, textures, and maps
-	List {BakedPart} parts;              // insertion-ordered baked parts
-	HashMap {String, sz} part_map;       // part name -> index in `parts`
+	Allocator allocator;                 // owner of all part names, meshes, groups, textures, and maps
+	List {BakedPart} parts;              // insertion-ordered baked parts (root parts + group leaf meshes)
+	HashMap {String, sz} part_map;       // root part name -> index in `parts`
+	List {BakedGroup} groups;            // insertion-ordered top-level baked groups
+	HashMap {String, sz} group_map;      // top-level group name -> index in `groups`
 	bool merged;                         // true when all visible parts were merged into one baked mesh
 	bool culled;                         // true when hidden contact faces were culled before baking
 	bool single_atlas;                   // true when `--atlas` compacted multi-material parts into one material
@@ -166,6 +192,7 @@ fn BakedPbrTextures*? BakedPart.find_texture(&self, mesh::MatId mat_id)
 fn void free_baked_part(BakedPart* self, Allocator allocator) @local
 {
 	if (self.part_name.len > 0) alloc::free(allocator, self.part_name);
+	self.extras.free();
 	self.tri.free();
 	foreach (&lod : self.lods) lod.free();
 	self.lods.free();
@@ -175,11 +202,28 @@ fn void free_baked_part(BakedPart* self, Allocator allocator) @local
 	*self = {};
 }
 
+fn void free_baked_group(BakedGroup* self, Allocator allocator) @local
+{
+	if (self.name.len > 0) alloc::free(allocator, self.name);
+	self.extras.free();
+	foreach (&c : self.children)
+	{
+		if (c.name.len > 0) alloc::free(allocator, c.name);
+		if (c.kind == GROUP && c.group != null)
+		{
+			free_baked_group(c.group, allocator);
+			alloc::free(allocator, c.group);
+		}
+	}
+	self.children.free();
+	*self = {};
+}
+
 <*
  Initialize an empty `BakedScene` owned by `allocator`.
 
  @param [&out] self : "Baked scene to initialize"
- @param [&inout] allocator : "Owner allocator for parts, meshes, and textures"
+ @param [&inout] allocator : "Owner allocator for parts, groups, meshes, and textures"
 *>
 fn void BakedScene.init(&self, Allocator allocator)
 {
@@ -187,11 +231,13 @@ fn void BakedScene.init(&self, Allocator allocator)
 	self.allocator = allocator;
 	self.parts.init(allocator);
 	self.part_map.init(allocator);
+	self.groups.init(allocator);
+	self.group_map.init(allocator);
 	self.shared_materials.init(allocator);
 }
 
 <*
- Release every baked part, mesh, texture set, and lookup map owned by `self`.
+ Release every baked part, group, mesh, texture set, and lookup map owned by `self`.
 
  @param [&inout] self : "Baked scene to free"
 *>
@@ -201,6 +247,9 @@ fn void BakedScene.free(&self)
 	foreach (&part : self.parts) free_baked_part(part, self.allocator);
 	self.parts.free();
 	self.part_map.free();
+	foreach (&grp : self.groups) free_baked_group(grp, self.allocator);
+	self.groups.free();
+	self.group_map.free();
 	if (self.has_shared_atlas) self.shared_atlas.free();
 	self.shared_materials.@each_entry(; entry)
 	{
@@ -261,6 +310,21 @@ fn BakedPart*? BakedScene.find_part(&self, String name)
 	return self.parts.get_ref(idx);
 }
 
+<*
+ Look up a baked top-level group by name.
+
+ @param [&inout] self : "Baked scene to search"
+ @param name : "Group name"
+
+ @return "Borrowed pointer to the baked group; invalid after `BakedScene.free()`"
+ @return? BAKE_PART_NOT_FOUND
+*>
+fn BakedGroup*? BakedScene.find_group(&self, String name)
+{
+	sz idx = self.group_map[name] ?? BAKE_PART_NOT_FOUND~!;
+	return self.groups.get_ref(idx);
+}
+
 fn ulong pipe_mix_u64(ulong h, ulong v) @local @inline
 {
 	h ^= v;
@@ -273,31 +337,57 @@ fn ulong pipe_mix_f64(ulong h, double v) @local @inline
 	return pipe_mix_u64(h, bitcast(norm, ulong));
 }
 
-// Hash all visible scene occluders so moving a neighboring part invalidates cross-part AO cache entries.
+fn void hash_occluder_mesh(mesh::PolyMesh* m, Mat4d xform, bool has_xform, ulong* h) @local
+{
+	if (m.verts.len() == 0 || m.faces.len() == 0) return;
+	*h = pipe_mix_u64(*h, (ulong)m.verts.len());
+	foreach (v : m.verts)
+	{
+		Vec3d p = has_xform ? xform.mul_point(v) : v;
+		*h = pipe_mix_f64(*h, p.x);
+		*h = pipe_mix_f64(*h, p.y);
+		*h = pipe_mix_f64(*h, p.z);
+	}
+	*h = pipe_mix_u64(*h, (ulong)m.faces.len());
+	foreach (f : m.faces)
+	{
+		*h = pipe_mix_u64(*h, (ulong)f.start);
+		*h = pipe_mix_u64(*h, (ulong)f.count);
+	}
+	*h = pipe_mix_u64(*h, (ulong)m.face_verts.len());
+	foreach (vi : m.face_verts) *h = pipe_mix_u64(*h, (ulong)vi);
+}
+
+fn void hash_occluder_group(mesh::SceneGroup* grp, Mat4d parent_xform, ulong* h) @local
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	bool has_xform = !cur.is_identity();
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				hash_occluder_mesh(&c.mesh, cur, has_xform, h);
+			case GROUP:
+				if (c.group != null) hash_occluder_group(c.group, cur, h);
+		}
+	}
+}
+
+// Hash all visible scene occluders so moving a neighboring part or group invalidates cross-part AO cache entries.
 fn ulong compute_occluder_scene_hash(mesh::Scene* scene) @local
 {
 	ulong h = 0xcbf29ce484222325;
+	Mat4d ident = kmath::mat4d_identity();
 	foreach (&part : scene.parts)
 	{
 		if (part.hidden) continue;
-		mesh::PolyMesh* m = &part.mesh;
-		if (m.verts.len() == 0 || m.faces.len() == 0) continue;
-
-		h = pipe_mix_u64(h, (ulong)m.verts.len());
-		foreach (v : m.verts)
-		{
-			h = pipe_mix_f64(h, v.x);
-			h = pipe_mix_f64(h, v.y);
-			h = pipe_mix_f64(h, v.z);
-		}
-		h = pipe_mix_u64(h, (ulong)m.faces.len());
-		foreach (f : m.faces)
-		{
-			h = pipe_mix_u64(h, (ulong)f.start);
-			h = pipe_mix_u64(h, (ulong)f.count);
-		}
-		h = pipe_mix_u64(h, (ulong)m.face_verts.len());
-		foreach (vi : m.face_verts) h = pipe_mix_u64(h, (ulong)vi);
+		hash_occluder_mesh(&part.mesh, ident, false, &h);
+	}
+	foreach (&grp : scene.groups)
+	{
+		if (grp.hidden) continue;
+		hash_occluder_group(&grp.group, ident, &h);
 	}
 	return kmath::splitmix64(h);
 }
@@ -683,7 +773,9 @@ fn BakedPart? bake_one_mesh(
 	double unwrap_angle,
 	double unwrap_margin,
 	BakeCache* cache,
-	Allocator allocator) @local
+	Allocator allocator,
+	Mat4d world_xform = kmath::mat4d_identity(),
+	bool is_group_child = false) @local
 {
 	mesh::PolyMesh work_copy;
 	bool cloned = false;
@@ -692,7 +784,7 @@ fn BakedPart? bake_one_mesh(
 	bool per_material_atlas = false;
 	mesh::PolyMesh* work_mesh = src_mesh;
 
-	if (opts.cull_hidden)
+	if (opts.cull_hidden && !is_group_child)
 	{
 		work_copy = src_mesh.clone(allocator);
 		cloned = true;
@@ -765,6 +857,10 @@ fn BakedPart? bake_one_mesh(
 		.part_name = part_name.copy(allocator),
 		.pivot = work_mesh.pivot,
 		.collider = work_mesh.collider,
+		.extras = work_mesh.extras.clone(allocator),
+		.has_world_xform = !world_xform.is_identity(),
+		.world_xform = world_xform,
+		.is_group_child = is_group_child,
 		.tri = work_mesh.triangulate(allocator),
 	};
 	out.lods.init(allocator);
@@ -1117,6 +1213,8 @@ fn bool? bake_shared_scene_atlas(
 			.part_name = src_part.name.copy(allocator),
 			.pivot = wm.pivot,
 			.collider = wm.collider,
+			.extras = wm.extras.clone(allocator),
+			.world_xform = kmath::mat4d_identity(),
 			.tri = wm.triangulate(allocator),
 			.single_atlas = true,
 		};
@@ -1243,9 +1341,157 @@ fn bool? bake_shared_scene_atlas(
 	return true;
 }
 
+fn sz count_group_visible_meshes(mesh::SceneGroup* grp) @local
+{
+	sz n = 0;
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.verts.len() > 0 && c.mesh.faces.len() > 0) n++;
+			case GROUP:
+				if (c.group != null) n += count_group_visible_meshes(c.group);
+		}
+	}
+	return n;
+}
+
+fn void append_group_meshes_world(
+	mesh::PolyMesh* merged,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform,
+	sz* merged_count,
+	Allocator allocator) @local
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	bool has_xform = !cur.is_identity();
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				if (has_xform)
+				{
+					mesh::PolyMesh tmp = c.mesh.clone(allocator);
+					defer tmp.free();
+					tmp.transform(cur);
+					merged.append(&tmp);
+				}
+				else
+				{
+					merged.append(&c.mesh);
+				}
+				(*merged_count)++;
+			case GROUP:
+				if (c.group != null)
+				{
+					append_group_meshes_world(merged, c.group, cur, merged_count, allocator);
+				}
+		}
+	}
+}
+
+fn BakedGroup? bake_group_rec(
+	mesh::Scene* scene,
+	BakedScene* baked,
+	String group_name,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform,
+	SharedOccluder* occ,
+	bool has_occluder_hash,
+	ulong occluder_hash,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	bool[] mat_opaque,
+	SceneBakeOptions opts,
+	double unwrap_angle,
+	double unwrap_margin,
+	BakeCache* cache,
+	Allocator allocator) @local
+{
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
+	BakedGroup out = {
+		.name = group_name.copy(allocator),
+		.translation = grp.translation,
+		.rotation = grp.rotation,
+		.scale = grp.scale,
+		.extras = grp.extras.clone(allocator),
+	};
+	out.children.init(allocator, grp.children.len());
+	defer (catch err) free_baked_group(&out, allocator);
+
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				BakedPart? bp = bake_one_mesh(
+					scene,
+					baked,
+					-1,
+					c.name,
+					&c.mesh,
+					occ,
+					has_occluder_hash,
+					occluder_hash,
+					shaders,
+					mat_opaque,
+					opts,
+					unwrap_angle,
+					unwrap_margin,
+					cache,
+					allocator,
+					world_xform: cur_xform,
+					is_group_child: true
+				);
+				if (catch err = bp)
+				{
+					if (err == BAKE_EMPTY_SCENE && opts.cull_hidden) continue;
+					return err~;
+				}
+				sz slot = baked.parts.len();
+				baked.parts.push(bp);
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = MESH,
+					.part_idx = slot,
+				});
+			case GROUP:
+				if (c.group == null) continue;
+				BakedGroup sub = bake_group_rec(
+					scene,
+					baked,
+					c.name,
+					c.group,
+					cur_xform,
+					occ,
+					has_occluder_hash,
+					occluder_hash,
+					shaders,
+					mat_opaque,
+					opts,
+					unwrap_angle,
+					unwrap_margin,
+					cache,
+					allocator)!;
+				BakedGroup* heap_sub = alloc::new(allocator, BakedGroup);
+				*heap_sub = sub;
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = GROUP,
+					.part_idx = -1,
+					.group = heap_sub,
+				});
+		}
+	}
+	return out;
+}
+
 <*
  Unwrap (when needed), bake 3D geometry maps (with optional cache reuse), and synthesize
- per-material PBR textures for visible parts of `scene`.
+ per-material PBR textures for visible parts and hierarchical groups of `scene`.
 
  @param [&in] scene : "Source scene containing geometry and materials"
  @param [in] shaders : "Optional map from `MatId` to compiled procedural `TexProgram`"
@@ -1298,6 +1544,10 @@ fn BakedScene? bake_scene(
 			visible_non_empty++;
 		}
 	}
+	foreach (&grp : scene.groups)
+	{
+		if (!grp.hidden) visible_non_empty += count_group_visible_meshes(&grp.group);
+	}
 
 	bool any_uses_thickness = opts.bake.bake_thickness
 		|| (opts.override_shader != null && opts.override_shader.uses_thickness);
@@ -1314,10 +1564,6 @@ fn BakedScene? bake_scene(
 
 	if (opts.part_name.len > 0)
 	{
-		sz idx = scene.part_map[opts.part_name] ?? BAKE_PART_NOT_FOUND~!;
-		mesh::ScenePart* part = scene.parts.get_ref(idx);
-		if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) return BAKE_EMPTY_SCENE~;
-
 		SharedOccluder occ = {
 			.scene = scene,
 			.ao_enabled = !opts.bake.disable_ao,
@@ -1325,25 +1571,55 @@ fn BakedScene? bake_scene(
 		};
 		defer occ.free();
 
-		BakedPart bp = bake_one_mesh(
-			scene,
-			&baked,
-			idx,
-			part.name,
-			&part.mesh,
-			&occ,
-			has_occluder_hash,
-			occluder_hash,
-			shaders,
-			mat_opaque,
-			opts,
-			unwrap_angle,
-			unwrap_margin,
-			cache,
-			allocator)!;
-		baked.part_map[bp.part_name] = 0;
-		baked.parts.push(bp);
-		return baked;
+		if (try idx = scene.part_map[opts.part_name])
+		{
+			mesh::ScenePart* part = scene.parts.get_ref(idx);
+			if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) return BAKE_EMPTY_SCENE~;
+
+			BakedPart bp = bake_one_mesh(
+				scene,
+				&baked,
+				idx,
+				part.name,
+				&part.mesh,
+				&occ,
+				has_occluder_hash,
+				occluder_hash,
+				shaders,
+				mat_opaque,
+				opts,
+				unwrap_angle,
+				unwrap_margin,
+				cache,
+				allocator)!;
+			baked.part_map[bp.part_name] = 0;
+			baked.parts.push(bp);
+			return baked;
+		}
+		if (try gidx = scene.group_map[opts.part_name])
+		{
+			mesh::SceneNamedGroup* grp = scene.groups.get_ref(gidx);
+			BakedGroup bg = bake_group_rec(
+				scene,
+				&baked,
+				grp.name,
+				&grp.group,
+				kmath::mat4d_identity(),
+				&occ,
+				has_occluder_hash,
+				occluder_hash,
+				shaders,
+				mat_opaque,
+				opts,
+				unwrap_angle,
+				unwrap_margin,
+				cache,
+				allocator)!;
+			baked.group_map[bg.name] = 0;
+			baked.groups.push(bg);
+			return baked;
+		}
+		return BAKE_PART_NOT_FOUND~;
 	}
 
 	if (opts.merge_all)
@@ -1362,6 +1638,12 @@ fn BakedScene? bake_scene(
 			if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
 			merged.append(&part.mesh);
 			merged_count++;
+		}
+		Mat4d ident = kmath::mat4d_identity();
+		foreach (&grp : scene.groups)
+		{
+			if (grp.hidden) continue;
+			append_group_meshes_world(&merged, &grp.group, ident, &merged_count, allocator);
 		}
 		if (merged_count == 0 || merged.faces.len() == 0) return BAKE_EMPTY_SCENE~;
 
@@ -1403,7 +1685,7 @@ fn BakedScene? bake_scene(
 	};
 	defer occ.free();
 
-	if (opts.single_atlas && visible_non_empty > 1)
+	if (opts.single_atlas && visible_non_empty > 1 && scene.groups.len() == 0)
 	{
 		if (bake_shared_scene_atlas(
 			scene,
@@ -1454,16 +1736,76 @@ fn BakedScene? bake_scene(
 		baked.parts.push(bp);
 	}
 
-	if (baked.parts.len() == 0) return BAKE_EMPTY_SCENE~;
+	Mat4d ident = kmath::mat4d_identity();
+	foreach (&grp : scene.groups)
+	{
+		if (grp.hidden) continue;
+		BakedGroup bg = bake_group_rec(
+			scene,
+			&baked,
+			grp.name,
+			&grp.group,
+			ident,
+			&occ,
+			has_occluder_hash,
+			occluder_hash,
+			shaders,
+			mat_opaque,
+			opts,
+			unwrap_angle,
+			unwrap_margin,
+			cache,
+			allocator)!;
+		sz gslot = baked.groups.len();
+		baked.group_map[bg.name] = gslot;
+		baked.groups.push(bg);
+	}
+
+	if (baked.parts.len() == 0 && baked.groups.len() == 0) return BAKE_EMPTY_SCENE~;
 	return baked;
 }
 
+fn bool mesh_has_direct_textures(
+	mesh::Scene* scene,
+	mesh::PolyMesh* m,
+	HashMap {mesh::MatId, TexProgram}* shaders) @local
+{
+	foreach (f : m.faces)
+	{
+		if (f.count < 3) continue;
+		mesh::MatId mid = normalize_scene_mat(scene, f.material);
+		if (try sh = shaders.get_ref(mid))
+		{
+			if (sh.direct.enabled) return true;
+		}
+	}
+	return false;
+}
+
+fn bool group_has_direct_textures(
+	mesh::Scene* scene,
+	mesh::SceneGroup* grp,
+	HashMap {mesh::MatId, TexProgram}* shaders) @local
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (mesh_has_direct_textures(scene, &c.mesh, shaders)) return true;
+			case GROUP:
+				if (c.group != null && group_has_direct_textures(scene, c.group, shaders)) return true;
+		}
+	}
+	return false;
+}
+
 <*
- Return true if any visible part (or named `part_name`) references an unmodified direct `load_mat(...)` material.
+ Return true if any visible part or group (or named `part_name`) references an unmodified direct `load_mat(...)` material.
 
  @param [&in] scene : "Scene to inspect"
  @param [in] shaders : "Compiled material shader map"
- @param part_name : "Optional single part filter (empty checks all visible parts)"
+ @param part_name : "Optional single part or group filter (empty checks all visible items)"
 
  @return "True when at least one face uses a direct texture material"
 *>
@@ -1483,15 +1825,19 @@ fn bool scene_has_direct_textures(
 		{
 			continue;
 		}
-		foreach (f : part.mesh.faces)
+		if (mesh_has_direct_textures(scene, &part.mesh, shaders)) return true;
+	}
+	foreach (&grp : scene.groups)
+	{
+		if (part_name.len > 0)
 		{
-			if (f.count < 3) continue;
-			mesh::MatId mid = normalize_scene_mat(scene, f.material);
-			if (try sh = shaders.get_ref(mid))
-			{
-				if (sh.direct.enabled) return true;
-			}
+			if (grp.name != part_name) continue;
 		}
+		else if (grp.hidden)
+		{
+			continue;
+		}
+		if (group_has_direct_textures(scene, &grp.group, shaders)) return true;
 	}
 	return false;
 }
@@ -1505,14 +1851,16 @@ fn BakedPart? build_direct_part(
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	bool[] mat_opaque,
 	SceneBakeOptions opts,
-	Allocator allocator) @local
+	Allocator allocator,
+	Mat4d world_xform = kmath::mat4d_identity(),
+	bool is_group_child = false) @local
 {
 	mesh::PolyMesh work_copy;
 	bool cloned = false;
 	defer if (cloned) work_copy.free();
 	mesh::PolyMesh* work_mesh = src_mesh;
 
-	if (opts.cull_hidden)
+	if (opts.cull_hidden && !is_group_child)
 	{
 		work_copy = src_mesh.clone(allocator);
 		cloned = true;
@@ -1554,6 +1902,10 @@ fn BakedPart? build_direct_part(
 		.part_name = part_name.copy(allocator),
 		.pivot = work_mesh.pivot,
 		.collider = work_mesh.collider,
+		.extras = work_mesh.extras.clone(allocator),
+		.has_world_xform = !world_xform.is_identity(),
+		.world_xform = world_xform,
+		.is_group_child = is_group_child,
 		.tri = work_mesh.triangulate(allocator),
 	};
 	out.lods.init(allocator);
@@ -1565,6 +1917,84 @@ fn BakedPart? build_direct_part(
 	foreach (&tm : out.tri.tri_materials) *tm = normalize_scene_mat(scene, *tm);
 	if (has_direct_face) mesh::compute_tangents(&out.tri);
 	build_part_lods(work_mesh, opts, &out.lods, allocator);
+	return out;
+}
+
+fn BakedGroup? build_direct_group_rec(
+	mesh::Scene* scene,
+	BakedScene* baked,
+	String group_name,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	bool[] mat_opaque,
+	SceneBakeOptions opts,
+	Allocator allocator) @local
+{
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
+	BakedGroup out = {
+		.name = group_name.copy(allocator),
+		.translation = grp.translation,
+		.rotation = grp.rotation,
+		.scale = grp.scale,
+		.extras = grp.extras.clone(allocator),
+	};
+	out.children.init(allocator, grp.children.len());
+	defer (catch err) free_baked_group(&out, allocator);
+
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				BakedPart? bp = build_direct_part(
+					scene,
+					baked,
+					-1,
+					c.name,
+					&c.mesh,
+					shaders,
+					mat_opaque,
+					opts,
+					allocator,
+					world_xform: cur_xform,
+					is_group_child: true
+				);
+				if (catch err = bp)
+				{
+					if (err == BAKE_EMPTY_SCENE && opts.cull_hidden) continue;
+					return err~;
+				}
+				sz slot = baked.parts.len();
+				baked.parts.push(bp);
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = MESH,
+					.part_idx = slot,
+				});
+			case GROUP:
+				if (c.group == null) continue;
+				BakedGroup sub = build_direct_group_rec(
+					scene,
+					baked,
+					c.name,
+					c.group,
+					cur_xform,
+					shaders,
+					mat_opaque,
+					opts,
+					allocator)!;
+				BakedGroup* heap_sub = alloc::new(allocator, BakedGroup);
+				*heap_sub = sub;
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = GROUP,
+					.part_idx = -1,
+					.group = heap_sub,
+				});
+		}
+	}
 	return out;
 }
 
@@ -1607,13 +2037,33 @@ fn BakedScene? build_direct_scene(
 
 	if (opts.part_name.len > 0)
 	{
-		sz idx = scene.part_map[opts.part_name] ?? BAKE_PART_NOT_FOUND~!;
-		mesh::ScenePart* part = scene.parts.get_ref(idx);
-		if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) return BAKE_EMPTY_SCENE~;
-		BakedPart bp = build_direct_part(scene, &baked, idx, part.name, &part.mesh, shaders, mat_opaque, opts, allocator)!;
-		baked.part_map[bp.part_name] = 0;
-		baked.parts.push(bp);
-		return baked;
+		if (try idx = scene.part_map[opts.part_name])
+		{
+			mesh::ScenePart* part = scene.parts.get_ref(idx);
+			if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) return BAKE_EMPTY_SCENE~;
+			BakedPart bp = build_direct_part(scene, &baked, idx, part.name, &part.mesh, shaders, mat_opaque, opts, allocator)!;
+			baked.part_map[bp.part_name] = 0;
+			baked.parts.push(bp);
+			return baked;
+		}
+		if (try gidx = scene.group_map[opts.part_name])
+		{
+			mesh::SceneNamedGroup* grp = scene.groups.get_ref(gidx);
+			BakedGroup bg = build_direct_group_rec(
+				scene,
+				&baked,
+				grp.name,
+				&grp.group,
+				kmath::mat4d_identity(),
+				shaders,
+				mat_opaque,
+				opts,
+				allocator)!;
+			baked.group_map[bg.name] = 0;
+			baked.groups.push(bg);
+			return baked;
+		}
+		return BAKE_PART_NOT_FOUND~;
 	}
 
 	if (opts.merge_all)
@@ -1631,6 +2081,12 @@ fn BakedScene? build_direct_scene(
 			if (part.hidden || part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
 			merged.append(&part.mesh);
 			merged_count++;
+		}
+		Mat4d ident = kmath::mat4d_identity();
+		foreach (&grp : scene.groups)
+		{
+			if (grp.hidden) continue;
+			append_group_meshes_world(&merged, &grp.group, ident, &merged_count, allocator);
 		}
 		if (merged_count == 0 || merged.faces.len() == 0) return BAKE_EMPTY_SCENE~;
 
@@ -1655,7 +2111,26 @@ fn BakedScene? build_direct_scene(
 		baked.parts.push(bp);
 	}
 
-	if (baked.parts.len() == 0) return BAKE_EMPTY_SCENE~;
+	Mat4d ident = kmath::mat4d_identity();
+	foreach (&grp : scene.groups)
+	{
+		if (grp.hidden) continue;
+		BakedGroup bg = build_direct_group_rec(
+			scene,
+			&baked,
+			grp.name,
+			&grp.group,
+			ident,
+			shaders,
+			mat_opaque,
+			opts,
+			allocator)!;
+		sz gslot = baked.groups.len();
+		baked.group_map[bg.name] = gslot;
+		baked.groups.push(bg);
+	}
+
+	if (baked.parts.len() == 0 && baked.groups.len() == 0) return BAKE_EMPTY_SCENE~;
 	return baked;
 }
 

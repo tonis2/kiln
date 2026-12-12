@@ -135,9 +135,10 @@ fn LintOptions default_lint_options()
 <* Per-part geometry invariants, UV coverage, and support state. *>
 struct PartLintInfo
 {
-	sz scene_index;             // index into `Scene.parts`
-	String name;                // part name, owned by `SceneLintReport.allocator`
+	sz scene_index;             // index into `Scene.parts`, or `-1` for a group child
+	String name;                // part name (or `group/child` path), owned by `SceneLintReport.allocator`
 	MeshInvariants inv;         // topology, volume, area, and world AABB
+	Vec3d pivot;                // world-space pivot position
 	sz material_count;          // distinct materials used by faces of this part
 	bool has_uvs;               // true when per-corner UVs match `face_verts`
 	double uv_coverage;         // sum of UV triangle areas in [0, 1]^2 when `has_uvs`
@@ -949,15 +950,167 @@ fn void check_emissive_saturation(SceneLintReport* report, String part_name, Mat
 	push_issue(report, part_name, "", "emissive_saturation", "info", msg);
 }
 
-<*
- Inspect all visible parts of `scene` for topology invariants, UV budget, pairwise
- triangle-level contact/intersection/near-gap relations, and ground support.
+fn bool lint_name_matches_filter(String name, String filter) @local @inline
+{
+	if (filter.len == 0) return true;
+	if (name == filter) return true;
+	return name.len > filter.len && name.starts_with(filter) && name[filter.len] == '/';
+}
 
- The contact and support graph always runs over every visible part in `scene` so
- single-part filtering (`opts.part_name`) still reflects neighbors accurately.
+fn void lint_collect_mesh(
+	Scene* scene,
+	SceneLintReport* report,
+	sz scene_index,
+	String display_name,
+	PolyMesh* mesh_ptr,
+	double contact_eps,
+	bool[] scene_mat_used,
+	bool[] part_mat_used,
+	double* total_area,
+	List {collision::Mesh}* col_meshes,
+	List {PolyMesh*}* part_meshes,
+	Allocator allocator
+) @local
+{
+	MeshInvariants inv = check_invariants(mesh_ptr);
+	foreach (&slot : part_mat_used) *slot = false;
+	sz mat_count = 0;
+	foreach (f : mesh_ptr.faces)
+	{
+		if (f.count < 3) continue;
+		sz mid = (sz)f.material < scene.materials.len() ? (sz)f.material : 0;
+		if (!part_mat_used[mid])
+		{
+			part_mat_used[mid] = true;
+			mat_count++;
+		}
+		if (!scene_mat_used[mid])
+		{
+			scene_mat_used[mid] = true;
+			report.unique_materials++;
+		}
+	}
+
+	bool has_uvs = mesh_ptr.uvs.len() > 0 && mesh_ptr.uvs.len() == mesh_ptr.face_verts.len();
+	double uv_cov = has_uvs ? compute_uv_coverage(mesh_ptr) : 0.0;
+	double texel_hint = (has_uvs && inv.surface_area > 0.0) ? math::sqrt(uv_cov / inv.surface_area) : 0.0;
+	bool grounded = inv.bounds.valid && inv.bounds.min.y <= contact_eps && inv.bounds.max.y >= -contact_eps;
+
+	report.parts.push({
+		.scene_index = scene_index,
+		.name = display_name.copy(allocator),
+		.inv = inv,
+		.pivot = mesh_ptr.pivot,
+		.material_count = mat_count,
+		.has_uvs = has_uvs,
+		.uv_coverage = uv_cov,
+		.texel_density_hint = texel_hint,
+		.grounded = grounded,
+		.supported = grounded,
+		.collider = mesh_ptr.collider,
+	});
+	part_meshes.push(mesh_ptr);
+
+	report.total_parts++;
+	report.total_tris += inv.tris;
+	*total_area += inv.surface_area;
+	report.total_verts += inv.verts;
+	report.draw_calls += mat_count;
+
+	// Never build a BVH over non-finite coordinates.
+	if (inv.nan_verts == 0 && mesh_ptr.verts.len() > 0 && mesh_ptr.faces.len() > 0)
+	{
+		col_meshes.push(build_world_collision_mesh(mesh_ptr, mem));
+	}
+	else
+	{
+		collision::Mesh empty_col;
+		col_meshes.push(empty_col);
+	}
+}
+
+fn void lint_collect_group(
+	Scene* scene,
+	SceneLintReport* report,
+	String prefix,
+	SceneGroup* grp,
+	Mat4d parent_xform,
+	double contact_eps,
+	bool[] scene_mat_used,
+	bool[] part_mat_used,
+	double* total_area,
+	List {collision::Mesh}* col_meshes,
+	List {PolyMesh*}* part_meshes,
+	List {PolyMesh*}* owned_world_meshes,
+	Allocator allocator
+) @local
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	bool has_xform = !cur.is_identity();
+	foreach (&c : grp.children)
+	{
+		@pool()
+		{
+			String child_path = string::tformat("%s/%s", prefix, c.name);
+			switch (c.kind)
+			{
+				case MESH:
+					PolyMesh* mptr = &c.mesh;
+					if (has_xform)
+					{
+						PolyMesh* world_m = alloc::new(mem, PolyMesh);
+						*world_m = c.mesh.clone(mem);
+						world_m.transform(cur);
+						owned_world_meshes.push(world_m);
+						mptr = world_m;
+					}
+					lint_collect_mesh(
+						scene,
+						report,
+						-1,
+						child_path,
+						mptr,
+						contact_eps,
+						scene_mat_used,
+						part_mat_used,
+						total_area,
+						col_meshes,
+						part_meshes,
+						allocator
+					);
+				case GROUP:
+					if (c.group != null)
+					{
+						lint_collect_group(
+							scene,
+							report,
+							child_path,
+							c.group,
+							cur,
+							contact_eps,
+							scene_mat_used,
+							part_mat_used,
+							total_area,
+							col_meshes,
+							part_meshes,
+							owned_world_meshes,
+							allocator
+						);
+					}
+			}
+		};
+	}
+}
+
+<*
+ Inspect all visible parts and hierarchical groups of `scene` for topology invariants, UV budget,
+ pairwise triangle-level contact/intersection/near-gap relations, and ground support.
+
+ The contact and support graph always runs over every visible part and group child in `scene` so
+ single-part or single-group filtering (`opts.part_name`) still reflects neighbors accurately.
 
  @param [&in] scene : "Scene to audit"
- @param opts : "Tolerances and optional part filter"
+ @param opts : "Tolerances and optional part/group filter"
  @param [&inout] allocator : "Owner allocator for the returned report"
 
  @return "Owned lint report; release with `SceneLintReport.free`"
@@ -984,71 +1137,65 @@ fn SceneLintReport lint_scene(
 		col_meshes.free();
 	}
 
+	List {PolyMesh*} owned_world_meshes;
+	owned_world_meshes.init(mem);
+	defer
+	{
+		foreach (wm : owned_world_meshes)
+		{
+			wm.free();
+			alloc::free(mem, wm);
+		}
+		owned_world_meshes.free();
+	}
+
 	@pool()
 	{
 		sz mat_slots = math::max(scene.materials.len(), (sz)1);
 		bool[] scene_mat_used = alloc::new_array(tmem, bool, mat_slots);
 		bool[] part_mat_used = alloc::new_array(tmem, bool, mat_slots);
 		double total_area = 0.0;
+		List {PolyMesh*} part_meshes;
+		part_meshes.tinit(scene.parts.len());
 
-		// 1. Collect visible parts, compute invariants, UV coverage, material budgets, and BVHs.
+		// 1. Collect visible root parts and world-transformed group leaf meshes.
 		foreach (scene_idx, &part : scene.parts)
 		{
 			if (part.hidden) continue;
-
-			MeshInvariants inv = check_invariants(&part.mesh);
-			foreach (&slot : part_mat_used) *slot = false;
-			sz mat_count = 0;
-			foreach (f : part.mesh.faces)
-			{
-				if (f.count < 3) continue;
-				sz mid = (sz)f.material < scene.materials.len() ? (sz)f.material : 0;
-				if (!part_mat_used[mid])
-				{
-					part_mat_used[mid] = true;
-					mat_count++;
-				}
-				if (!scene_mat_used[mid])
-				{
-					scene_mat_used[mid] = true;
-					report.unique_materials++;
-				}
-			}
-
-			bool has_uvs = part.mesh.uvs.len() > 0 && part.mesh.uvs.len() == part.mesh.face_verts.len();
-			double uv_cov = has_uvs ? compute_uv_coverage(&part.mesh) : 0.0;
-			double texel_hint = (has_uvs && inv.surface_area > 0.0) ? math::sqrt(uv_cov / inv.surface_area) : 0.0;
-			bool grounded = inv.bounds.valid && inv.bounds.min.y <= contact_eps && inv.bounds.max.y >= -contact_eps;
-
-			report.parts.push({
-				.scene_index = scene_idx,
-				.name = part.name.copy(allocator),
-				.inv = inv,
-				.material_count = mat_count,
-				.has_uvs = has_uvs,
-				.uv_coverage = uv_cov,
-				.texel_density_hint = texel_hint,
-				.grounded = grounded,
-				.supported = grounded,
-				.collider = part.mesh.collider,
-			});
-
-			report.total_parts++;
-			report.total_tris += inv.tris;
-			total_area += inv.surface_area;
-			report.total_verts += inv.verts;
-			report.draw_calls += mat_count;
-
-			// Never build a BVH over non-finite coordinates.
-			if (inv.nan_verts == 0 && part.mesh.verts.len() > 0 && part.mesh.faces.len() > 0)
-			{
-				col_meshes.push(build_world_collision_mesh(&part.mesh, mem));
-			}
-			else
-			{
-				collision::Mesh empty_col;
-				col_meshes.push(empty_col);
-			}
+			lint_collect_mesh(
+				scene,
+				&report,
+				scene_idx,
+				part.name,
+				&part.mesh,
+				contact_eps,
+				scene_mat_used,
+				part_mat_used,
+				&total_area,
+				&col_meshes,
+				&part_meshes,
+				allocator
+			);
+		}
+		Mat4d ident = kmath::mat4d_identity();
+		foreach (&grp : scene.groups)
+		{
+			if (grp.hidden) continue;
+			lint_collect_group(
+				scene,
+				&report,
+				grp.name,
+				&grp.group,
+				ident,
+				contact_eps,
+				scene_mat_used,
+				part_mat_used,
+				&total_area,
+				&col_meshes,
+				&part_meshes,
+				&owned_world_meshes,
+				allocator
+			);
 		}
 
 		sz vis_count = report.parts.len();
@@ -1116,9 +1263,9 @@ fn SceneLintReport lint_scene(
 
 		// 4. Emit per-part issues (filtered by `opts.part_name` when non-empty).
 		bool[] emissive_checked = alloc::new_array(tmem, bool, mat_slots);
-		foreach (&info : report.parts)
+		foreach (pidx, &info : report.parts)
 		{
-			if (opts.part_name.len > 0 && info.name != opts.part_name) continue;
+			if (!lint_name_matches_filter(info.name, opts.part_name)) continue;
 
 			MeshInvariants inv = info.inv;
 			if (!inv.watertight)
@@ -1172,10 +1319,10 @@ fn SceneLintReport lint_scene(
 				);
 				push_issue(&report, info.name, "", "uv_overlap", "warning", msg);
 			}
-			ScenePart* sp = scene.parts.get_ref(info.scene_index);
+			PolyMesh* sp_mesh = part_meshes[pidx];
 			if (total_area > 0.0)
 			{
-				DenseDetail dense = find_dense_detail(&sp.mesh, (double)report.total_tris / total_area);
+				DenseDetail dense = find_dense_detail(sp_mesh, (double)report.total_tris / total_area);
 				if (dense.pieces > 0 && dense.tris * 5 >= inv.tris)
 				{
 					String msg = string::tformat(
@@ -1189,7 +1336,7 @@ fn SceneLintReport lint_scene(
 					push_issue(&report, info.name, "", "dense_detail", "info", msg);
 				}
 			}
-			foreach (f : sp.mesh.faces)
+			foreach (f : sp_mesh.faces)
 			{
 				if (f.count < 3) continue;
 				sz mid = (sz)f.material < scene.materials.len() ? (sz)f.material : 0;
@@ -1205,7 +1352,11 @@ fn SceneLintReport lint_scene(
 		// 5. Emit pairwise assembly issues once per pair touching the active filter.
 		foreach (&rel : report.relations)
 		{
-			if (opts.part_name.len > 0 && rel.part_a != opts.part_name && rel.part_b != opts.part_name) continue;
+			if (!lint_name_matches_filter(rel.part_a, opts.part_name)
+				&& !lint_name_matches_filter(rel.part_b, opts.part_name))
+			{
+				continue;
+			}
 			switch (rel.kind)
 			{
 				case CONTACT:

@@ -502,6 +502,10 @@ struct DirectTexDesc
 	int rough_chan;            // scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a)
 	int metal_img;             // separate metallic image index (`< 0` = none)
 	int metal_chan;            // scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a)
+	int height_img;            // height map image index (`< 0` = none)
+	int height_chan;           // scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a)
+	float bump_distance;       // parallax/relief depth in meters (`> 0` emits `CUSTOM_materials_layers`)
+	float bump_strength;       // parallax/relief strength multiplier (default `1.0`)
 	int emissive_img;          // emissive RGB image index (`< 0` = none)
 	float emissive_strength;   // constant emissive strength multiplier (`>= 0`)
 	float rough_factor;        // scalar roughness fallback when no ORM/rough map
@@ -509,10 +513,13 @@ struct DirectTexDesc
 	float ao_factor;           // scalar AO fallback when no ORM/AO map
 	float alpha_override;      // explicit opacity override in `[0, 1]` when `has_alpha_override`
 	bool has_alpha_override;   // true when `load_mat(alpha=...)` overrides albedo alpha
+	bool has_tint;             // true when `load_mat(tint=...)` / `color=` multiplies `baseColorFactor`
+	Vec3f tint_srgb;           // display sRGB tint in `[0, 1]` (default `{ 1, 1, 1 }`)
 	bool albedo_passthrough;   // true when `images[albedo_img].raw_ktx2` can pass through verbatim
 	bool normal_passthrough;   // true when `images[normal_img].raw_ktx2` can pass through verbatim
 	bool orm_passthrough;      // true when `images[orm_img].raw_ktx2` can pass through verbatim
 	bool emissive_passthrough; // true when `images[emissive_img].raw_ktx2` can pass through verbatim
+	bool height_passthrough;   // true when `images[height_img].raw_ktx2` can pass through verbatim
 }
 
 <*
@@ -532,12 +539,16 @@ fn DirectTexDesc default_direct_tex_desc() @inline
 		.ao_img = -1,
 		.rough_img = -1,
 		.metal_img = -1,
+		.height_img = -1,
+		.bump_distance = 0.0f,
+		.bump_strength = 1.0f,
 		.emissive_img = -1,
 		.emissive_strength = 1.0f,
 		.rough_factor = 0.55f,
 		.metal_factor = 0.0f,
 		.ao_factor = 1.0f,
 		.alpha_override = 1.0f,
+		.tint_srgb = { 1.0f, 1.0f, 1.0f },
 	};
 }
 

@@ -2185,7 +2185,7 @@ fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator 
 
 	uint w = 0;
 	uint h = 0;
-	int[7] cand = { d.albedo_img, d.normal_img, d.orm_img, d.rough_img, d.metal_img, d.ao_img, d.emissive_img };
+	int[8] cand = { d.albedo_img, d.normal_img, d.orm_img, d.rough_img, d.metal_img, d.ao_img, d.emissive_img, d.height_img };
 	foreach (ci : cand)
 	{
 		if (ci >= 0 && (sz)ci < imgs.len && imgs[(sz)ci].width > 0 && imgs[(sz)ci].height > 0)
@@ -2223,6 +2223,9 @@ fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator 
 		.direct_roughness = math::clamp(d.rough_factor, 0.02f, 1.0f),
 		.direct_metallic = math::clamp(d.metal_factor, 0.0f, 1.0f),
 		.direct_normal_scale = d.normal_strength > 0.0f ? d.normal_strength : 1.0f,
+		.has_base_color_tint = d.has_tint,
+		.base_color_tint = d.has_tint ? d.tint_srgb : (Vec3f){ 1.0f, 1.0f, 1.0f },
+		.bump_strength = 1.0f,
 	};
 
 	if (d.albedo_img >= 0 && (sz)d.albedo_img < imgs.len)
@@ -2355,6 +2358,26 @@ fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator 
 		if (d.emissive_passthrough)
 		{
 			out.raw_emissive_ktx2 = copy_ktx_passthrough(imgs[(sz)d.emissive_img].raw_ktx2, allocator);
+		}
+	}
+
+	if (d.height_img >= 0 && (sz)d.height_img < imgs.len && d.bump_distance > 0.0f)
+	{
+		out.height_gray = alloc::new_array(allocator, char, count);
+		@pool()
+		{
+			char[] h_px = resample_tex_rgba(&imgs[(sz)d.height_img], w, h, tmem);
+			for (sz i = 0; i < count; i++)
+			{
+				out.height_gray[i] = extract_u8_channel(h_px, i * 4, d.height_chan);
+			}
+		};
+		out.has_height = true;
+		out.bump_distance = d.bump_distance;
+		out.bump_strength = d.bump_strength;
+		if (d.height_passthrough)
+		{
+			out.raw_height_ktx2 = copy_ktx_passthrough(imgs[(sz)d.height_img].raw_ktx2, allocator);
 		}
 	}
 
@@ -2504,6 +2527,18 @@ fn void? write_pbr_maps_dir(BakedPbrTextures* tex, String dir, String prefix = "
 				.pixels = tex.transmission_volume_rgb,
 			};
 			image::png::save_file(&tv_img, string::tformat("%s/%s%s", clean_dir, prefix, "transmission_volume.png"))!;
+		}
+
+		if (tex.has_height && tex.height_gray.len >= (sz)tex.width * (sz)tex.height)
+		{
+			Image h_img = {
+				.width = tex.width,
+				.height = tex.height,
+				.bit_depth = 8,
+				.format = GRAYSCALE,
+				.pixels = tex.height_gray,
+			};
+			image::png::save_file(&h_img, string::tformat("%s/%s%s", clean_dir, prefix, "height.png"))!;
 		}
 	};
 }
