@@ -12,6 +12,7 @@ import std::collections::list;
 import std::collections::map;
 import std::math;
 import std::math::vector;
+import std::sort;
 import kiln::kmath;
 
 <* Errors returned by SDF isosurface extraction. *>
@@ -27,16 +28,19 @@ const SdfNodeId NO_SDF_NODE = -1;
 const int MIN_SDF_RESOLUTION = 8;
 
 <* Maximum supported grid resolution along the longest bounding axis. *>
-const int MAX_SDF_RESOLUTION = 160;
+const int MAX_SDF_RESOLUTION = 384;
 
-<* Maximum total grid cells permitted during extraction (`160^3`). *>
-const sz MAX_SDF_VOXELS = 160 * 160 * 160;
+<* Maximum active narrow-band cells permitted during block-sparse extraction. *>
+const sz MAX_SDF_ACTIVE_VOXELS = 6_000_000;
+
+<* Maximum bounding-grid cells permitted when clamping tiny explicit `voxel_size` (`256^3`). *>
+const sz MAX_SDF_VOXELS = 256 * 256 * 256;
 
 <* Maximum expression tree nesting depth permitted during extraction. *>
 const int MAX_SDF_DEPTH = 128;
 
 <* Safety cap on emitted triangles during extraction. *>
-const sz MAX_SDF_TRIS = 4_000_000;
+const sz MAX_SDF_TRIS = 6_000_000;
 
 <* Node operation or primitive kind in an `SdfGraph`. *>
 enum SdfNodeKind : char
@@ -45,6 +49,7 @@ enum SdfNodeKind : char
 	BOX,
 	ROUND_BOX,
 	CAPSULE,
+	TAPER_CAPSULE,
 	TORUS,
 	ELLIPSOID,
 	CONE,
@@ -58,6 +63,7 @@ enum SdfNodeKind : char
 	SHELL,
 	ROUND,
 	MIRROR,
+	GARMENT,
 }
 
 <* One immutable node inside an `SdfGraph`. *>
@@ -65,12 +71,12 @@ struct SdfNode
 {
 	SdfNodeKind kind;   // primitive, CSG combinator, or modifier kind
 	SdfNodeId a;        // first child node (or `NO_SDF_NODE` for primitives)
-	SdfNodeId b;        // second child node for binary CSG (or `NO_SDF_NODE`)
-	Vec3d v0;           // half_extents / radii / capsule `a` / unit plane normal
-	Vec3d v1;           // capsule `b`
-	double p0;          // radius / major_r / radius_bottom / offset / blend `k` / amp / thickness
-	double p1;          // minor_r / radius_top / height (CYL) / freq / min_scale
-	double p2;          // height (CONE) / max_scale (TRANSFORM)
+	SdfNodeId b;        // second child node for binary CSG / optional GARMENT mask (or `NO_SDF_NODE`)
+	Vec3d v0;           // half_extents / radii / capsule `a` / unit plane normal / GARMENT `(k, y_ref, 0)`
+	Vec3d v1;           // capsule / taper_capsule `b`
+	double p0;          // radius / r0 / major_r / radius_bottom / offset / blend `k` / amp / thickness
+	double p1;          // r1 / minor_r / radius_top / height (CYL) / freq / min_scale / GARMENT thickness
+	double p2;          // height (CONE) / max_scale (TRANSFORM) / GARMENT flare
 	int octaves;        // FBM/ridged octave count for DISPLACE (1..8)
 	uint seed;          // deterministic noise seed for DISPLACE
 	bool ridged;        // true to use ridged3 instead of fbm3 in DISPLACE
@@ -89,8 +95,8 @@ struct SdfGraph
 <* Controls grid resolution, domain bounds, smoothing, and material for `sdf_extract_mesh`. *>
 struct SdfExtractOptions
 {
-	int resolution;         // grid cells along longest axis (`8..160`; ignored when `voxel_size > 0`)
-	double voxel_size;      // optional cell size in meters (> 0 overrides `resolution`, clamped to <= 160^3 cells)
+	int resolution;         // grid cells along longest axis (`8..384`; ignored when `voxel_size > 0`)
+	double voxel_size;      // optional cell size in meters (> 0 overrides `resolution`, clamped to `MAX_SDF_RESOLUTION`)
 	bool use_custom_bounds; // when true, extract within `custom_bounds` instead of graph auto-bounds
 	Aabb3d custom_bounds;   // extraction domain when `use_custom_bounds` is true
 	double iso_level;       // target signed-distance level set (default `0.0`)
@@ -196,6 +202,23 @@ fn SdfBounds bounds_pad(SdfBounds b, double pad) @local @inline
 	if (b.empty || pad <= 0.0) return b;
 	Vec3d p = { pad, pad, pad };
 	return { .min = b.min - p, .max = b.max + p, .empty = false };
+}
+
+fn SdfBounds bounds_intersect(SdfBounds ba, SdfBounds bb) @local @inline
+{
+	if (ba.empty || bb.empty) return empty_bounds();
+	Vec3d lo = {
+		math::max(ba.min.x, bb.min.x),
+		math::max(ba.min.y, bb.min.y),
+		math::max(ba.min.z, bb.min.z),
+	};
+	Vec3d hi = {
+		math::min(ba.max.x, bb.max.x),
+		math::min(ba.max.y, bb.max.y),
+		math::min(ba.max.z, bb.max.z),
+	};
+	if (lo.x > hi.x || lo.y > hi.y || lo.z > hi.z) return empty_bounds();
+	return { .min = lo, .max = hi, .empty = false };
 }
 
 // Polynomial smooth minimum (`k <= 0` reduces to exact `min`).
@@ -473,6 +496,105 @@ fn SdfNodeId SdfGraph.add_capsule_y(&self, double radius, double height)
 {
 	double hh = height * 0.5;
 	return self.add_capsule({ 0.0, -hh, 0.0 }, { 0.0, hh, 0.0 }, radius);
+}
+
+<*
+ Add an exact tapered round-cone capsule connecting sphere `(a, r0)` and sphere `(b, r1)`.
+
+ Produces smooth tangent-continuous spherical endcaps with linear radius taper and handles
+ degenerate zero-length or sphere-enclosing cases without NaNs.
+
+ @param [&inout] self : "Target graph"
+ @param a : "First sphere center in meters"
+ @param b : "Second sphere center in meters"
+ @param r0 : "Radius at `a` in meters (>= 0)"
+ @param r1 : "Radius at `b` in meters (>= 0)"
+ @require kmath::is_finite_vec3d(a) && kmath::is_finite_vec3d(b) : "Taper capsule endpoints must be finite"
+ @require math::is_finite(r0) && r0 >= 0.0 : "Taper capsule r0 must be non-negative"
+ @require math::is_finite(r1) && r1 >= 0.0 : "Taper capsule r1 must be non-negative"
+ @require r0 > 0.0 || r1 > 0.0 : "Taper capsule requires at least one positive radius"
+
+ @return "Handle to the new taper-capsule node"
+*>
+fn SdfNodeId SdfGraph.add_taper_capsule(&self, Vec3d a, Vec3d b, double r0, double r1)
+{
+	return push_node(self, {
+		.kind = TAPER_CAPSULE,
+		.a = NO_SDF_NODE,
+		.b = NO_SDF_NODE,
+		.v0 = a,
+		.v1 = b,
+		.p0 = r0,
+		.p1 = r1,
+	});
+}
+
+<*
+ Add a vertical Y-up tapered capsule centered at the origin from `-height/2` (`r0`) to `+height/2` (`r1`).
+
+ @param [&inout] self : "Target graph"
+ @param r0 : "Bottom sphere radius at `-height/2` in meters (>= 0)"
+ @param r1 : "Top sphere radius at `+height/2` in meters (>= 0)"
+ @param height : "Center-to-center segment length along Y in meters (>= 0)"
+ @require math::is_finite(r0) && r0 >= 0.0 : "Taper capsule r0 must be non-negative"
+ @require math::is_finite(r1) && r1 >= 0.0 : "Taper capsule r1 must be non-negative"
+ @require r0 > 0.0 || r1 > 0.0 : "Taper capsule requires at least one positive radius"
+ @require math::is_finite(height) && height >= 0.0 : "Taper capsule height must be non-negative"
+
+ @return "Handle to the new taper-capsule node"
+*>
+fn SdfNodeId SdfGraph.add_taper_capsule_y(&self, double r0, double r1, double height)
+{
+	double hh = height * 0.5;
+	return self.add_taper_capsule({ 0.0, -hh, 0.0 }, { 0.0, hh, 0.0 }, r0, r1);
+}
+
+fn SdfNodeId reduce_chain_balanced(SdfGraph* g, SdfNodeId[] segs, double k) @local
+{
+	if (segs.len == 1) return segs[0];
+	sz mid = segs.len / 2;
+	SdfNodeId left = reduce_chain_balanced(g, segs[0:mid], k);
+	SdfNodeId right = reduce_chain_balanced(g, segs[mid : segs.len - mid], k);
+	return g.add_union(left, right, k);
+}
+
+<*
+ Add a multi-joint tapered chain built from consecutive `TAPER_CAPSULE` segments.
+
+ Uses a balanced union tree so long spline chains stay well within `MAX_SDF_DEPTH`.
+ A single node emits a sphere at `points[0]` with radius `radii[0]`.
+
+ @param [&inout] self : "Target graph"
+ @param [in] points : "Joint positions in meters (len >= 1)"
+ @param [in] radii : "Per-joint radii in meters (same len as `points`)"
+ @param k : "Smooth union blend radius (`<= 0` for sharp union)"
+ @require points.len > 0 : "Chain requires at least one node"
+ @require points.len == radii.len : "Chain points and radii lengths must match"
+ @require math::is_finite(k) && k >= 0.0 : "Chain blend radius must be finite and non-negative"
+ @require points.len > 1 || (math::is_finite(radii[0]) && radii[0] > 0.0) : "Single-node chain requires positive radius"
+
+ @return "Handle to the combined chain root node"
+*>
+fn SdfNodeId SdfGraph.add_chain(&self, Vec3d[] points, double[] radii, double k = 0.0) => @pool()
+{
+	if (points.len == 1)
+	{
+		SdfNodeId sp = self.add_sphere(radii[0]);
+		Vec3d p0 = points[0];
+		if (p0.x != 0.0 || p0.y != 0.0 || p0.z != 0.0)
+		{
+			return self.add_transform(sp, kmath::mat4d_translate(p0));
+		}
+		return sp;
+	}
+
+	sz seg_count = points.len - 1;
+	SdfNodeId[] segs = alloc::new_array(tmem, SdfNodeId, seg_count);
+	for (sz i = 0; i < seg_count; i++)
+	{
+		segs[i] = self.add_taper_capsule(points[i], points[i + 1], radii[i], radii[i + 1]);
+	}
+	return reduce_chain_balanced(self, segs, k);
 }
 
 <*
@@ -786,6 +908,59 @@ fn SdfNodeId SdfGraph.add_mirror(&self, SdfNodeId child, Axis axis)
 }
 
 <*
+ Wrap `body` in an outward clothing/armor shell with optional skirt flare and clipping mask.
+
+ Outer surface lies at `d_body = offset + thickness + flare_delta` and inner surface at
+ `d_body = offset + flare_delta`, where `flare_delta = flare * max(0, y_ref - p.y)` below
+ the top `y_ref` of the garment region. Guarantees `d_body >= offset` everywhere inside
+ the shell (zero skin poke-through).
+
+ @param [&inout] self : "Target graph"
+ @param body : "Body SDF node to wrap"
+ @param offset : "Minimum outward clearance from `body` in meters (>= 0)"
+ @param thickness : "Outward wall thickness in meters (> 0)"
+ @param mask : "Optional clipping SDF node (or `NO_SDF_NODE` for full wrap)"
+ @param flare : "Downward `-Y` hem flare slope (>= 0, dimensionless)"
+ @param k : "Smooth intersection blend radius against `mask` (`<= 0` for sharp clip)"
+ @require self.valid_node(body) : "Invalid garment body node"
+ @require mask == NO_SDF_NODE || self.valid_node(mask) : "Invalid garment mask node"
+ @require math::is_finite(offset) && offset >= 0.0 : "Garment offset must be finite and non-negative"
+ @require math::is_finite(thickness) && thickness > 0.0 : "Garment thickness must be positive"
+ @require math::is_finite(flare) && flare >= 0.0 : "Garment flare must be finite and non-negative"
+ @require math::is_finite(k) && k >= 0.0 : "Garment mask blend radius must be finite and non-negative"
+
+ @return "Handle to the new garment node"
+*>
+fn SdfNodeId SdfGraph.add_garment(
+	&self,
+	SdfNodeId body,
+	double offset = 0.015,
+	double thickness = 0.015,
+	SdfNodeId mask = NO_SDF_NODE,
+	double flare = 0.0,
+	double k = 0.008)
+{
+	SdfBounds body_b = sdf_node_bounds(self, body);
+	double y_top = body_b.empty ? double::inf : body_b.max.y;
+	if (mask != NO_SDF_NODE)
+	{
+		SdfBounds mask_b = sdf_node_bounds(self, mask);
+		if (!mask_b.empty && mask_b.max.y < y_top) y_top = mask_b.max.y;
+	}
+	double y_ref = math::is_finite(y_top) ? y_top : 0.0;
+
+	return push_node(self, {
+		.kind = GARMENT,
+		.a = body,
+		.b = mask,
+		.v0 = { k, y_ref, 0.0 },
+		.p0 = offset,
+		.p1 = thickness,
+		.p2 = flare,
+	});
+}
+
+<*
  Evaluate the signed distance of subgraph `root` at world-space point `p`.
 
  Negative values are inside the solid, zero is on the surface, and positive values are outside.
@@ -831,6 +1006,44 @@ fn double SdfGraph.eval(&self, SdfNodeId root, Vec3d p)
 			double h = ba_dot > 1e-30 ? math::clamp(pa.dot(ba) / ba_dot, 0.0, 1.0) : 0.0;
 			Vec3d diff = pa - ba * h;
 			return math::sqrt(diff.dot(diff)) - n.p0;
+
+		case TAPER_CAPSULE:
+			Vec3d pa = p - n.v0;
+			Vec3d ba = n.v1 - n.v0;
+			double l2 = ba.dot(ba);
+			double r0 = n.p0;
+			double r1 = n.p1;
+			if (l2 <= 1e-24)
+			{
+				return math::sqrt(pa.dot(pa)) - math::max(r0, r1);
+			}
+			double l = math::sqrt(l2);
+			double rr = r0 - r1;
+			double a2 = l2 - rr * rr;
+			// When |r0 - r1| >= |b - a|, the larger sphere completely encloses the smaller one.
+			if (a2 <= 1e-18 * l2)
+			{
+				if (r0 >= r1) return math::sqrt(pa.dot(pa)) - r0;
+				Vec3d pb = p - n.v1;
+				return math::sqrt(pb.dot(pb)) - r1;
+			}
+			double inv_l = 1.0 / l;
+			double sin_a = rr * inv_l;
+			double cos_a = math::sqrt(a2) * inv_l;
+			double u = pa.dot(ba) * inv_l;
+			Vec3d perp = pa - ba * (u * inv_l);
+			double rho = math::sqrt(math::max(perp.dot(perp), 0.0));
+			double s = u * cos_a - rho * sin_a;
+			if (s <= 0.0)
+			{
+				return math::sqrt(pa.dot(pa)) - r0;
+			}
+			if (s >= l * cos_a)
+			{
+				Vec3d pb = p - n.v1;
+				return math::sqrt(pb.dot(pb)) - r1;
+			}
+			return rho * cos_a + u * sin_a - r0;
 
 		case TORUS:
 			double qx = math::sqrt(p.x * p.x + p.z * p.z) - n.p0;
@@ -911,6 +1124,18 @@ fn double SdfGraph.eval(&self, SdfNodeId root, Vec3d p)
 				case Z: mp.z = math::abs(mp.z);
 			}
 			return self.eval(n.a, mp);
+
+		case GARMENT:
+			double d_body = self.eval(n.a, p);
+			double flare_delta = n.p2 > 0.0 ? n.p2 * math::max(0.0, n.v0.y - p.y) : 0.0;
+			double outer = d_body - (n.p0 + n.p1 + flare_delta);
+			double inner = d_body - (n.p0 + flare_delta);
+			double shell = math::max(outer, -inner);
+			if (n.b != NO_SDF_NODE)
+			{
+				return sdf_smax(shell, self.eval(n.b, p), n.v0.x);
+			}
+			return shell;
 	}
 }
 
@@ -973,6 +1198,23 @@ fn SdfBounds sdf_node_bounds(SdfGraph* graph, SdfNodeId id) @local
 			};
 			return { .min = lo - r, .max = hi + r, .empty = false };
 
+		case TAPER_CAPSULE:
+			double r0 = n.p0;
+			double r1 = n.p1;
+			return {
+				.min = {
+					math::min(n.v0.x - r0, n.v1.x - r1),
+					math::min(n.v0.y - r0, n.v1.y - r1),
+					math::min(n.v0.z - r0, n.v1.z - r1),
+				},
+				.max = {
+					math::max(n.v0.x + r0, n.v1.x + r1),
+					math::max(n.v0.y + r0, n.v1.y + r1),
+					math::max(n.v0.z + r0, n.v1.z + r1),
+				},
+				.empty = false,
+			};
+
 		case TORUS:
 			double xz = n.p0 + n.p1;
 			double y = n.p1;
@@ -1034,21 +1276,7 @@ fn SdfBounds sdf_node_bounds(SdfGraph* graph, SdfNodeId id) @local
 			return bounds_pad(ba, math::max(n.p0, 0.0));
 
 		case INTERSECT:
-			SdfBounds ba = sdf_node_bounds(graph, n.a);
-			SdfBounds bb = sdf_node_bounds(graph, n.b);
-			if (ba.empty || bb.empty) return empty_bounds();
-			Vec3d lo = {
-				math::max(ba.min.x, bb.min.x),
-				math::max(ba.min.y, bb.min.y),
-				math::max(ba.min.z, bb.min.z),
-			};
-			Vec3d hi = {
-				math::min(ba.max.x, bb.max.x),
-				math::min(ba.max.y, bb.max.y),
-				math::min(ba.max.z, bb.max.z),
-			};
-			if (lo.x > hi.x || lo.y > hi.y || lo.z > hi.z) return empty_bounds();
-			return { .min = lo, .max = hi, .empty = false };
+			return bounds_intersect(sdf_node_bounds(graph, n.a), sdf_node_bounds(graph, n.b));
 
 		case TRANSFORM:
 			SdfBounds bc = sdf_node_bounds(graph, n.a);
@@ -1094,6 +1322,50 @@ fn SdfBounds sdf_node_bounds(SdfGraph* graph, SdfNodeId id) @local
 					bc.max.z = ext;
 			}
 			return bc;
+
+		case GARMENT:
+			SdfBounds ba = sdf_node_bounds(graph, n.a);
+			if (ba.empty) return empty_bounds();
+			SdfLipBound body_lip = sdf_node_lip(graph, n.a);
+			double base_pad = n.p0 + n.p1;
+			double flare = n.p2;
+			double y_ref = n.v0.y;
+			bool has_mask = n.b != NO_SDF_NODE;
+			SdfBounds bm = has_mask ? sdf_node_bounds(graph, n.b) : unbounded_bounds();
+			if (has_mask && bm.empty) return empty_bounds();
+
+			SdfBounds inflated;
+			if (flare <= 0.0)
+			{
+				inflated = bounds_pad(ba, base_pad * body_lip.iso_stretch);
+			}
+			else if (has_mask && math::is_finite(bm.min.y))
+			{
+				double max_flare = flare * math::max(0.0, y_ref - bm.min.y);
+				inflated = bounds_pad(ba, (base_pad + max_flare) * body_lip.iso_stretch);
+			}
+			else
+			{
+				double eff_flare = flare * body_lip.iso_stretch;
+				if (eff_flare >= 0.99 || !bounds_is_finite(ba))
+				{
+					inflated = unbounded_bounds();
+				}
+				else
+				{
+					double extra_down = (base_pad + flare * math::max(0.0, y_ref - ba.min.y))
+						* body_lip.iso_stretch / (1.0 - eff_flare);
+					double y_low = ba.min.y - extra_down;
+					double xz_pad = (base_pad + flare * math::max(0.0, y_ref - y_low)) * body_lip.iso_stretch;
+					double top_pad = base_pad * body_lip.iso_stretch;
+					inflated = {
+						.min = { ba.min.x - xz_pad, y_low, ba.min.z - xz_pad },
+						.max = { ba.max.x + xz_pad, ba.max.y + top_pad, ba.max.z + xz_pad },
+						.empty = false,
+					};
+				}
+			}
+			return has_mask ? bounds_intersect(inflated, bm) : inflated;
 	}
 }
 
@@ -1128,6 +1400,7 @@ fn int? sdf_validate_depth(SdfGraph* graph, SdfNodeId id, int depth) @local
 		case BOX:
 		case ROUND_BOX:
 		case CAPSULE:
+		case TAPER_CAPSULE:
 		case TORUS:
 		case ELLIPSOID:
 		case CONE:
@@ -1146,6 +1419,14 @@ fn int? sdf_validate_depth(SdfGraph* graph, SdfNodeId id, int depth) @local
 		case ROUND:
 		case MIRROR:
 			return sdf_validate_depth(graph, n.a, depth + 1)!;
+		case GARMENT:
+			int da = sdf_validate_depth(graph, n.a, depth + 1)!;
+			if (n.b != NO_SDF_NODE)
+			{
+				int db = sdf_validate_depth(graph, n.b, depth + 1)!;
+				return math::max(da, db);
+			}
+			return da;
 	}
 }
 
@@ -1159,6 +1440,7 @@ fn SdfLipBound sdf_node_lip(SdfGraph* graph, SdfNodeId id) @local
 		case BOX:
 		case ROUND_BOX:
 		case CAPSULE:
+		case TAPER_CAPSULE:
 		case TORUS:
 		case CONE:
 		case CYL:
@@ -1204,6 +1486,27 @@ fn SdfLipBound sdf_node_lip(SdfGraph* graph, SdfNodeId id) @local
 		case ROUND:
 		case MIRROR:
 			return sdf_node_lip(graph, n.a);
+
+		case GARMENT:
+			SdfLipBound lb = sdf_node_lip(graph, n.a);
+			double flare = n.p2;
+			double eff_flare = flare * lb.iso_stretch;
+			double shell_iso = eff_flare < 0.9
+				? (lb.iso_stretch / (1.0 - eff_flare))
+				: (lb.iso_stretch * 10.0);
+			SdfLipBound res = {
+				.lip = lb.lip + flare,
+				.slack = lb.slack,
+				.iso_stretch = shell_iso,
+			};
+			if (n.b != NO_SDF_NODE)
+			{
+				SdfLipBound lm = sdf_node_lip(graph, n.b);
+				res.lip = math::max(res.lip, lm.lip);
+				res.slack = math::max(res.slack, lm.slack);
+				res.iso_stretch = math::max(res.iso_stretch, lm.iso_stretch);
+			}
+			return res;
 	}
 }
 
@@ -1429,97 +1732,112 @@ struct GridContext @local
 {
 	SdfGraph* graph;
 	SdfNodeId root;
+	SdfLipBound lip;
 	Vec3d origin;
 	double h;
 	double iso;
 	double t_min;
 	int stride_y;
 	int stride_z;
+	bool sub_cull_2x2;
 	MatId material;
 }
 
-// March one active `4x4x4` block of cells using Kuhn 6-tetrahedra Marching Tetrahedra.
-fn void? march_active_block(
-	GridContext* ctx,
-	PolyMesh* out,
-	HashMap {ulong, uint}* edge_verts,
-	int bx, int by, int bz,
-	int sx_c, int sy_c, int sz_c) @local
+const int MACRO_BLOCK_SIZE @local = 16;
+const int CORNER_CACHE_X_MASK @local = 31;
+const int CORNER_CACHE_Y_MASK @local = 31;
+const int CORNER_CACHE_Z_MASK @local = 15;
+const sz CORNER_CACHE_SIZE @local = 32 * 32 * 16;
+
+// Fixed-size 3D-tiled direct-mapped corner cache (`256 KB` in tmem) shared across adjacent
+// active blocks along X, Y, and Z without allocating a dense `nx * ny * nz` grid.
+// Stores `cid + 1` so zero-initialized slots never collide with corner `0`.
+struct CornerCacheSlot @local
 {
-	int cx_n = sx_c + 1;
-	int cy_n = sy_c + 1;
-	int cz_n = sz_c + 1;
-	int b_sy = cx_n;
-	int b_sz = cx_n * cy_n;
+	uint cid_plus_one;
+	double d;
+}
 
-	double[125] block_d;
-	Vec3d[125] block_p;
-	bool any_in = false;
-	bool any_out = false;
+fn double corner_cache_eval(
+	GridContext* ctx,
+	CornerCacheSlot[] cache,
+	int gx, int gy, int gz,
+	uint cid) @local @inline
+{
+	int slot = (gx & CORNER_CACHE_X_MASK)
+		| ((gy & CORNER_CACHE_Y_MASK) << 5)
+		| ((gz & CORNER_CACHE_Z_MASK) << 10);
+	CornerCacheSlot* entry = &cache[slot];
+	uint tag = cid + 1;
+	if (entry.cid_plus_one == tag) return entry.d;
+	Vec3d pt = {
+		ctx.origin.x + (double)gx * ctx.h,
+		ctx.origin.y + (double)gy * ctx.h,
+		ctx.origin.z + (double)gz * ctx.h,
+	};
+	double dv = ctx.graph.eval(ctx.root, pt);
+	entry.cid_plus_one = tag;
+	entry.d = dv;
+	return dv;
+}
 
-	for (int lz = 0; lz < cz_n; lz++)
+fn bool block_can_cull(GridContext* ctx, int x0, int y0, int z0, int x1, int y1, int z1) @local @inline
+{
+	Vec3d blk_center = {
+		ctx.origin.x + (double)(x0 + x1) * 0.5 * ctx.h,
+		ctx.origin.y + (double)(y0 + y1) * 0.5 * ctx.h,
+		ctx.origin.z + (double)(z0 + z1) * 0.5 * ctx.h,
+	};
+	double bdx = (double)(x1 - x0) * ctx.h;
+	double bdy = (double)(y1 - y0) * ctx.h;
+	double bdz = (double)(z1 - z0) * ctx.h;
+	double half_diag = 0.5 * math::sqrt(bdx * bdx + bdy * bdy + bdz * bdz);
+	double cull_r = half_diag * ctx.lip.lip * 1.05 + ctx.lip.slack + 1e-6;
+	return math::abs(ctx.graph.eval(ctx.root, blk_center) - ctx.iso) > cull_r;
+}
+
+fn ulong pack_block_key(int bx, int by, int bz) @local @inline
+{
+	return ((ulong)(uint)bz << 32) | ((ulong)(uint)by << 16) | (ulong)(uint)bx;
+}
+
+// Hierarchically cull coarse blocks (`16 -> 8 -> 4`) and collect surviving `4x4x4` block keys.
+fn void collect_active_blocks(
+	GridContext* ctx,
+	List {ulong}* out_blocks,
+	int x0, int y0, int z0,
+	int x1, int y1, int z1,
+	int block_size) @local
+{
+	if (block_can_cull(ctx, x0, y0, z0, x1, y1, z1)) return;
+
+	int sx = x1 - x0;
+	int sy = y1 - y0;
+	int sz_c = z1 - z0;
+	while (block_size > 4)
 	{
-		double pz = ctx.origin.z + (double)(bz + lz) * ctx.h;
-		for (int ly = 0; ly < cy_n; ly++)
-		{
-			double py = ctx.origin.y + (double)(by + ly) * ctx.h;
-			for (int lx = 0; lx < cx_n; lx++)
-			{
-				int bi = lx + ly * b_sy + lz * b_sz;
-				Vec3d pt = { ctx.origin.x + (double)(bx + lx) * ctx.h, py, pz };
-				double dv = ctx.graph.eval(ctx.root, pt);
-				block_p[bi] = pt;
-				block_d[bi] = dv;
-				if (dv <= ctx.iso) { any_in = true; } else { any_out = true; }
-			}
-		}
+		int half = block_size / 2;
+		if (sx > half || sy > half || sz_c > half) break;
+		block_size = half;
 	}
 
-	if (!any_in || !any_out) return;
-
-	for (int lz = 0; lz < sz_c; lz++)
+	if (block_size <= 4)
 	{
-		int gz = bz + lz;
-		for (int ly = 0; ly < sy_c; ly++)
+		out_blocks.push(pack_block_key(x0, y0, z0));
+		return;
+	}
+
+	int sub = block_size / 2;
+	for (int bz = z0; bz < z1; bz += sub)
+	{
+		int bz1 = math::min(bz + sub, z1);
+		for (int by = y0; by < y1; by += sub)
 		{
-			int gy = by + ly;
-			for (int lx = 0; lx < sx_c; lx++)
+			int by1 = math::min(by + sub, y1);
+			for (int bx = x0; bx < x1; bx += sub)
 			{
-				int gx = bx + lx;
-				int base_b = lx + ly * b_sy + lz * b_sz;
-				int[8] bi_c = {
-					base_b,
-					base_b + 1,
-					base_b + b_sy,
-					base_b + 1 + b_sy,
-					base_b + b_sz,
-					base_b + 1 + b_sz,
-					base_b + b_sy + b_sz,
-					base_b + 1 + b_sy + b_sz,
-				};
-
-				uint cell_mask = 0;
-				double[8] cd;
-				for (int c = 0; c < 8; c++)
-				{
-					cd[c] = block_d[bi_c[c]];
-					if (cd[c] <= ctx.iso) cell_mask |= (1u << c);
-				}
-				if (cell_mask == 0 || cell_mask == 255) continue;
-
-				uint base_g = (uint)(gx + gy * ctx.stride_y + gz * ctx.stride_z);
-				uint[8] cid = {
-					base_g,
-					base_g + 1,
-					base_g + (uint)ctx.stride_y,
-					base_g + 1 + (uint)ctx.stride_y,
-					base_g + (uint)ctx.stride_z,
-					base_g + 1 + (uint)ctx.stride_z,
-					base_g + (uint)ctx.stride_y + (uint)ctx.stride_z,
-					base_g + 1 + (uint)ctx.stride_y + (uint)ctx.stride_z,
-				};
-
-				march_cell_tets(ctx, out, edge_verts, &block_p, &bi_c, &cd, &cid)!;
+				int bx1 = math::min(bx + sub, x1);
+				collect_active_blocks(ctx, out_blocks, bx, by, bz, bx1, by1, bz1, sub);
 			}
 		}
 	}
@@ -1529,8 +1847,7 @@ fn void? march_cell_tets(
 	GridContext* ctx,
 	PolyMesh* out,
 	HashMap {ulong, uint}* edge_verts,
-	Vec3d[125]* block_p,
-	int[8]* bi_c,
+	Vec3d[8]* cp,
 	double[8]* cd,
 	uint[8]* cid) @local
 {
@@ -1558,8 +1875,8 @@ fn void? march_cell_tets(
 				int c1 = tc[TET_EDGE_CORNERS[e][1]];
 				tri_v[m] = get_or_add_edge_vert(
 					out, edge_verts,
-					(*cid)[c0], (*block_p)[(*bi_c)[c0]], (*cd)[c0],
-					(*cid)[c1], (*block_p)[(*bi_c)[c1]], (*cd)[c1],
+					(*cid)[c0], (*cp)[c0], (*cd)[c0],
+					(*cid)[c1], (*cp)[c1], (*cd)[c1],
 					ctx.iso, ctx.t_min);
 			}
 			out.add_face(tri_v[..], ctx.material);
@@ -1567,11 +1884,209 @@ fn void? march_cell_tets(
 	}
 }
 
+fn void eval_octant_corners(
+	GridContext* ctx,
+	CornerCacheSlot[] cache,
+	double[125]* block_d,
+	char[125]* block_has,
+	int bx, int by, int bz,
+	int lx0, int lx1,
+	int ly0, int ly1,
+	int lz0, int lz1,
+	int b_sy, int b_sz,
+	bool* any_in,
+	bool* any_out) @local
+{
+	for (int lz = lz0; lz <= lz1; lz++)
+	{
+		int gz = bz + lz;
+		int gz_off = gz * ctx.stride_z;
+		int bz_off = lz * b_sz;
+		for (int ly = ly0; ly <= ly1; ly++)
+		{
+			int gy = by + ly;
+			int gyz_off = gy * ctx.stride_y + gz_off;
+			int byz_off = ly * b_sy + bz_off;
+			for (int lx = lx0; lx <= lx1; lx++)
+			{
+				int bi = lx + byz_off;
+				if ((*block_has)[bi] != 0) continue;
+				int gx = bx + lx;
+				uint cid = (uint)(gx + gyz_off);
+				double dv = corner_cache_eval(ctx, cache, gx, gy, gz, cid);
+				(*block_d)[bi] = dv;
+				(*block_has)[bi] = 1;
+				if (dv <= ctx.iso) { *any_in = true; } else { *any_out = true; }
+			}
+		}
+	}
+}
+
+// March one active `4x4x4` block in exact local `(lz, ly, lx)` raster order.
+// Sub-culls empty `2x2x2` octants when slack is small while keeping identical raster cell order.
+fn void? march_block_4x4x4(
+	GridContext* ctx,
+	CornerCacheSlot[] cache,
+	PolyMesh* out,
+	HashMap {ulong, uint}* edge_verts,
+	sz* active_voxels,
+	int bx, int by, int bz,
+	int sx_c, int sy_c, int sz_c) @local
+{
+	uint oct_mask = 0xFF;
+	if (ctx.sub_cull_2x2 && (sx_c > 2 || sy_c > 2 || sz_c > 2))
+	{
+		oct_mask = 0;
+		for (int oz = 0; oz < 2; oz++)
+		{
+			int z0 = bz + oz * 2;
+			if (z0 >= bz + sz_c) continue;
+			int z1 = math::min(z0 + 2, bz + sz_c);
+			for (int oy = 0; oy < 2; oy++)
+			{
+				int y0 = by + oy * 2;
+				if (y0 >= by + sy_c) continue;
+				int y1 = math::min(y0 + 2, by + sy_c);
+				for (int ox = 0; ox < 2; ox++)
+				{
+					int x0 = bx + ox * 2;
+					if (x0 >= bx + sx_c) continue;
+					int x1 = math::min(x0 + 2, bx + sx_c);
+					if (!block_can_cull(ctx, x0, y0, z0, x1, y1, z1))
+					{
+						oct_mask |= (1u << (ox | (oy << 1) | (oz << 2)));
+						*active_voxels += (sz)(x1 - x0) * (sz)(y1 - y0) * (sz)(z1 - z0);
+					}
+				}
+			}
+		}
+		if (oct_mask == 0) return;
+	}
+	else
+	{
+		*active_voxels += (sz)sx_c * (sz)sy_c * (sz)sz_c;
+	}
+	if (*active_voxels > MAX_SDF_ACTIVE_VOXELS) return SDF_LIMIT_EXCEEDED~;
+
+	int cx_n = sx_c + 1;
+	int cy_n = sy_c + 1;
+	int b_sy = cx_n;
+	int b_sz = cx_n * cy_n;
+
+	double[125] block_d @noinit;
+	char[125] block_has;
+	bool any_in = false;
+	bool any_out = false;
+
+	if (oct_mask == 0xFF)
+	{
+		eval_octant_corners(
+			ctx, cache, &block_d, &block_has,
+			bx, by, bz, 0, sx_c, 0, sy_c, 0, sz_c, b_sy, b_sz, &any_in, &any_out);
+	}
+	else
+	{
+		for (int oz = 0; oz < 2; oz++)
+		{
+			int lz0 = oz * 2;
+			if (lz0 >= sz_c) continue;
+			int lz1 = math::min(lz0 + 2, sz_c);
+			for (int oy = 0; oy < 2; oy++)
+			{
+				int ly0 = oy * 2;
+				if (ly0 >= sy_c) continue;
+				int ly1 = math::min(ly0 + 2, sy_c);
+				for (int ox = 0; ox < 2; ox++)
+				{
+					int lx0 = ox * 2;
+					if (lx0 >= sx_c) continue;
+					if ((oct_mask & (1u << (ox | (oy << 1) | (oz << 2)))) == 0) continue;
+					int lx1 = math::min(lx0 + 2, sx_c);
+					eval_octant_corners(
+						ctx, cache, &block_d, &block_has,
+						bx, by, bz, lx0, lx1, ly0, ly1, lz0, lz1, b_sy, b_sz, &any_in, &any_out);
+				}
+			}
+		}
+	}
+
+	if (!any_in || !any_out) return;
+
+	for (int lz = 0; lz < sz_c; lz++)
+	{
+		int gz = bz + lz;
+		double z0 = ctx.origin.z + (double)gz * ctx.h;
+		double z1 = ctx.origin.z + (double)(gz + 1) * ctx.h;
+		int oz_bit = lz >= 2 ? 4 : 0;
+		for (int ly = 0; ly < sy_c; ly++)
+		{
+			int gy = by + ly;
+			double y0 = ctx.origin.y + (double)gy * ctx.h;
+			double y1 = ctx.origin.y + (double)(gy + 1) * ctx.h;
+			int oyz_bit = oz_bit | (ly >= 2 ? 2 : 0);
+			for (int lx = 0; lx < sx_c; lx++)
+			{
+				int oct_bit = oyz_bit | (lx >= 2 ? 1 : 0);
+				if ((oct_mask & (1u << oct_bit)) == 0) continue;
+
+				int base_b = lx + ly * b_sy + lz * b_sz;
+				double[8] cd = {
+					block_d[base_b],
+					block_d[base_b + 1],
+					block_d[base_b + b_sy],
+					block_d[base_b + 1 + b_sy],
+					block_d[base_b + b_sz],
+					block_d[base_b + 1 + b_sz],
+					block_d[base_b + b_sy + b_sz],
+					block_d[base_b + 1 + b_sy + b_sz],
+				};
+
+				uint cell_mask = 0;
+				for (int c = 0; c < 8; c++)
+				{
+					if (cd[c] <= ctx.iso) cell_mask |= (1u << c);
+				}
+				if (cell_mask == 0 || cell_mask == 255) continue;
+
+				int gx = bx + lx;
+				double x0 = ctx.origin.x + (double)gx * ctx.h;
+				double x1 = ctx.origin.x + (double)(gx + 1) * ctx.h;
+				Vec3d[8] cp = {
+					{ x0, y0, z0 },
+					{ x1, y0, z0 },
+					{ x0, y1, z0 },
+					{ x1, y1, z0 },
+					{ x0, y0, z1 },
+					{ x1, y0, z1 },
+					{ x0, y1, z1 },
+					{ x1, y1, z1 },
+				};
+
+				uint base_g = (uint)(gx + gy * ctx.stride_y + gz * ctx.stride_z);
+				uint[8] cid = {
+					base_g,
+					base_g + 1,
+					base_g + (uint)ctx.stride_y,
+					base_g + 1 + (uint)ctx.stride_y,
+					base_g + (uint)ctx.stride_z,
+					base_g + 1 + (uint)ctx.stride_z,
+					base_g + (uint)ctx.stride_y + (uint)ctx.stride_z,
+					base_g + 1 + (uint)ctx.stride_y + (uint)ctx.stride_z,
+				};
+
+				march_cell_tets(ctx, out, edge_verts, &cp, &cd, &cid)!;
+			}
+		}
+	}
+}
+
 <*
  Extract a closed watertight `PolyMesh` isosurface from `graph` at node `root`.
 
- Uses coarse `4x4x4` block culling and Kuhn 6-tetrahedra Marching Tetrahedra with canonical
- edge vertex welding, followed by optional guarded tangent relaxation and Newton projection.
+ Uses hierarchical narrow-band block-sparse culling (`16 -> 8 -> 4 -> 2`) with a fixed-size
+ 3D-tiled corner cache, raster-ordered `4x4x4` block traversal, and Kuhn 6-tetrahedra Marching
+ Tetrahedra with canonical global edge vertex welding, followed by optional guarded tangent
+ relaxation and Newton projection.
 
  @param [&in] graph : "SDF graph containing `root`"
  @param root : "Root node handle to polygonize"
@@ -1636,6 +2151,13 @@ fn PolyMesh? sdf_extract_mesh(
 	double h = opts.voxel_size > 0.0 ? opts.voxel_size : (max_ext / (double)opts.resolution);
 	if (!math::is_finite(h) || h <= 0.0) return INVALID_SDF_ARGS~;
 
+	// Clamp tiny voxel_size to MAX_SDF_RESOLUTION along the longest axis and MAX_SDF_VOXELS total cells.
+	if (opts.voxel_size > 0.0 && max_ext > 1e-12)
+	{
+		double min_h = max_ext / (double)MAX_SDF_RESOLUTION;
+		if (h < min_h) h = min_h;
+	}
+
 	// Pad by at least 2 full voxels on every side so boundary corners stay strictly outside.
 	double cx = math::max(1.0, math::ceil(extent.x / h)) + 4.0;
 	double cy = math::max(1.0, math::ceil(extent.y / h)) + 4.0;
@@ -1668,6 +2190,7 @@ fn PolyMesh? sdf_extract_mesh(
 	GridContext ctx = {
 		.graph = graph,
 		.root = root,
+		.lip = lip,
 		.origin = origin,
 		.h = h,
 		.iso = opts.iso_level,
@@ -1675,40 +2198,46 @@ fn PolyMesh? sdf_extract_mesh(
 		.t_min = math::clamp(math::max(1e-3, 1e-5 / h), 1e-3, 0.15),
 		.stride_y = nx + 1,
 		.stride_z = (nx + 1) * (ny + 1),
+		.sub_cull_2x2 = lip.slack <= 2.0 * h,
 		.material = opts.material,
 	};
+
+	CornerCacheSlot[] corner_cache = alloc::new_array(tmem, CornerCacheSlot, CORNER_CACHE_SIZE);
 
 	HashMap {ulong, uint} edge_verts;
 	edge_verts.tinit((sz)(nx + ny + nz) * 64 + 256);
 
-	const int BLOCK = 4;
-	for (int bz = 0; bz < nz; bz += BLOCK)
+	List {ulong} slab_blocks;
+	slab_blocks.tinit(256);
+
+	sz active_voxels = 0;
+	for (int mz = 0; mz < nz; mz += MACRO_BLOCK_SIZE)
 	{
-		int z1 = math::min(bz + BLOCK, nz);
-		int sz_c = z1 - bz;
-		for (int by = 0; by < ny; by += BLOCK)
+		int mz1 = math::min(mz + MACRO_BLOCK_SIZE, nz);
+		slab_blocks.clear();
+		for (int my = 0; my < ny; my += MACRO_BLOCK_SIZE)
 		{
-			int y1 = math::min(by + BLOCK, ny);
-			int sy_c = y1 - by;
-			for (int bx = 0; bx < nx; bx += BLOCK)
+			int my1 = math::min(my + MACRO_BLOCK_SIZE, ny);
+			for (int mx = 0; mx < nx; mx += MACRO_BLOCK_SIZE)
 			{
-				int x1 = math::min(bx + BLOCK, nx);
-				int sx_c = x1 - bx;
-
-				Vec3d blk_center = {
-					origin.x + (double)(bx + x1) * 0.5 * h,
-					origin.y + (double)(by + y1) * 0.5 * h,
-					origin.z + (double)(bz + z1) * 0.5 * h,
-				};
-				double bdx = (double)sx_c * h;
-				double bdy = (double)sy_c * h;
-				double bdz = (double)sz_c * h;
-				double half_diag = 0.5 * math::sqrt(bdx * bdx + bdy * bdy + bdz * bdz);
-				double cull_r = half_diag * lip.lip * 1.05 + lip.slack + 1e-6;
-
-				if (math::abs(graph.eval(root, blk_center) - ctx.iso) > cull_r) continue;
-				march_active_block(&ctx, &out, &edge_verts, bx, by, bz, sx_c, sy_c, sz_c)!;
+				int mx1 = math::min(mx + MACRO_BLOCK_SIZE, nx);
+				collect_active_blocks(&ctx, &slab_blocks, mx, my, mz, mx1, my1, mz1, MACRO_BLOCK_SIZE);
 			}
+		}
+		if (slab_blocks.len() == 0) continue;
+		// Sort each slab's active blocks into canonical `(bz, by, bx)` raster order for deterministic mesh output.
+		sort::quicksort(slab_blocks.array_view());
+		foreach (key : slab_blocks)
+		{
+			int bx = (int)(key & 0xFFFF);
+			int by = (int)((key >> 16) & 0xFFFF);
+			int bz = (int)((key >> 32) & 0xFFFF);
+			int sx_c = math::min(4, nx - bx);
+			int sy_c = math::min(4, ny - by);
+			int sz_c = math::min(4, nz - bz);
+			march_block_4x4x4(
+				&ctx, corner_cache, &out, &edge_verts, &active_voxels,
+				bx, by, bz, sx_c, sy_c, sz_c)!;
 		}
 	}
 

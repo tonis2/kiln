@@ -128,6 +128,8 @@ via Marching Tetrahedra, then simplify to exact game-asset budgets with QEM deci
   sdf_round_box(s, r=0.05) / sdf_round_box(w, h, d, r=0.05)
   sdf_capsule(r=0.25, h=1.0)                  # vertical Y-up capsule
   sdf_capsule(a, b, r=0.25)                   # 3D segment capsule from a=(x,y,z) to b=(x,y,z)
+  sdf_taper_capsule(a, b, r0, r1)             # exact round-cone capsule (or vertical (r0, r1, h))
+  sdf_chain([(pt, r), ...], k=0.0)            # multi-joint tapered limb/tail chain (or (x,y,z,r))
   sdf_torus(major=0.5, minor=0.15)            # ring in XZ plane
   sdf_ellipsoid(rx, ry, rz)                   # semi-axis radii (or 3-tuple)
   sdf_cone(r, h) / sdf_cone(r_bot, r_top, h)
@@ -147,9 +149,10 @@ via Marching Tetrahedra, then simplify to exact game-asset budgets with QEM deci
   shell(thickness) / sdf_shell(thickness)     # hollow wall of given thickness
   sdf_round(radius)                           # smooth outward inflation by radius
   sdf_displace(amp=0.05, freq=3.0, octaves=3, seed=0, ridged=false)  # or displace(...)
+  sdf_garment(offset=0.015, thickness=0.015, mask=..., flare=0.0, k=0.008) # clothing/armor shell
 
 ## Extraction & QEM Decimation
-  sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60)  # aliases: to_mesh, sculpt
+  sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60)  # res 8..384; aliases: to_mesh, sculpt
   decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true,
            preserve_uv=true, preserve_materials=true, angle=35)
     # Positional shorthand: decimate(0.3) sets ratio; decimate(1200) sets target_tris.

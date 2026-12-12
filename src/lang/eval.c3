@@ -2280,6 +2280,8 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "sdf_box":
 		case "sdf_round_box":
 		case "sdf_capsule":
+		case "sdf_taper_capsule":
+		case "sdf_chain":
 		case "sdf_torus":
 		case "sdf_ellipsoid":
 		case "sdf_cone":
@@ -2296,6 +2298,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "sdf_shell":
 		case "sdf_round":
 		case "sdf_displace":
+		case "sdf_garment":
 		case "sdf_mesh":
 		case "to_mesh":
 		case "sculpt":
@@ -10195,16 +10198,18 @@ fn Value? EvalCtx.eval_sdf_prim_builtin(&self, Program* prog, Expr e, CallArg[] 
 
 	switch (name)
 	{
-		case "sdf_sphere":    return self.eval_sdf_sphere(prog, e, args);
-		case "sdf_box":       return self.eval_sdf_box(prog, e, args);
-		case "sdf_round_box": return self.eval_sdf_round_box(prog, e, args);
-		case "sdf_capsule":   return self.eval_sdf_capsule(prog, e, args);
-		case "sdf_torus":     return self.eval_sdf_torus(prog, e, args);
-		case "sdf_ellipsoid": return self.eval_sdf_ellipsoid(prog, e, args);
-		case "sdf_cone":      return self.eval_sdf_cone(prog, e, args);
-		case "sdf_cyl":       return self.eval_sdf_cyl(prog, e, args);
-		case "sdf_plane":     return self.eval_sdf_plane(prog, e, args);
-		default:              return EVAL_ERROR~;
+		case "sdf_sphere":        return self.eval_sdf_sphere(prog, e, args);
+		case "sdf_box":           return self.eval_sdf_box(prog, e, args);
+		case "sdf_round_box":     return self.eval_sdf_round_box(prog, e, args);
+		case "sdf_capsule":       return self.eval_sdf_capsule(prog, e, args);
+		case "sdf_taper_capsule": return self.eval_sdf_taper_capsule(prog, e, args);
+		case "sdf_chain":         return self.eval_sdf_chain(prog, e, args);
+		case "sdf_torus":         return self.eval_sdf_torus(prog, e, args);
+		case "sdf_ellipsoid":     return self.eval_sdf_ellipsoid(prog, e, args);
+		case "sdf_cone":          return self.eval_sdf_cone(prog, e, args);
+		case "sdf_cyl":           return self.eval_sdf_cyl(prog, e, args);
+		case "sdf_plane":         return self.eval_sdf_plane(prog, e, args);
+		default:                  return EVAL_ERROR~;
 	}
 }
 
@@ -10650,6 +10655,314 @@ fn Value? EvalCtx.eval_sdf_capsule(&self, Program* prog, Expr e, CallArg[] args)
 	return out;
 }
 
+fn Value? EvalCtx.eval_sdf_taper_capsule(&self, Program* prog, Expr e, CallArg[] args)
+{
+	bool is_segment = false;
+	foreach (a : args)
+	{
+		switch (a.name)
+		{
+			case "a": case "b": case "p0": case "p1": case "start": case "end":
+				is_segment = true;
+			default:
+				break;
+		}
+	}
+
+	Value first_val;
+	defer first_val.free();
+	bool have_first = false;
+	if (!is_segment && args.len > 0 && args[0].name.len == 0)
+	{
+		first_val = self.eval_expr(prog, args[0].value)!;
+		have_first = true;
+		if (first_val.kind == TUPLE || first_val.kind == LIST)
+		{
+			is_segment = true;
+		}
+	}
+
+	if (is_segment)
+	{
+		Vec3d pt_a = { 0, 0, 0 };
+		Vec3d pt_b = { 0, 0, 0 };
+		double r0 = 0.0;
+		double r1 = 0.0;
+		bool has_a = false;
+		bool has_b = false;
+		bool has_r0 = false;
+		bool has_r1 = false;
+		sz pos = 0;
+
+		foreach (i, arg : args)
+		{
+			Value tmp;
+			defer tmp.free();
+			Value* vp;
+			if (i == 0 && have_first)
+			{
+				vp = &first_val;
+			}
+			else
+			{
+				tmp = self.eval_expr(prog, arg.value)!;
+				vp = &tmp;
+			}
+
+			if (arg.name.len == 0)
+			{
+				switch (pos)
+				{
+					case 0: pt_a = self.expect_vec3(vp, arg.line, arg.col, "sdf_taper_capsule a")!; has_a = true;
+					case 1: pt_b = self.expect_vec3(vp, arg.line, arg.col, "sdf_taper_capsule b")!; has_b = true;
+					case 2: r0 = self.expect_num(vp, arg.line, arg.col, "sdf_taper_capsule r0")!; has_r0 = true;
+					case 3: r1 = self.expect_num(vp, arg.line, arg.col, "sdf_taper_capsule r1")!; has_r1 = true;
+					default:
+						self.set_error(arg.line, arg.col, "sdf_taper_capsule(a, b, r0, r1) accepts at most 4 positional arguments");
+						return EVAL_ERROR~;
+				}
+				pos++;
+			}
+			else
+			{
+				switch (arg.name)
+				{
+					case "a": case "p0": case "start":
+						pt_a = self.expect_vec3(vp, arg.line, arg.col, "sdf_taper_capsule a")!;
+						has_a = true;
+					case "b": case "p1": case "end":
+						pt_b = self.expect_vec3(vp, arg.line, arg.col, "sdf_taper_capsule b")!;
+						has_b = true;
+					case "r0": case "r_bot": case "r_bottom": case "r_start":
+						r0 = self.expect_num(vp, arg.line, arg.col, "sdf_taper_capsule r0")!;
+						has_r0 = true;
+					case "r1": case "r_top": case "r_end":
+						r1 = self.expect_num(vp, arg.line, arg.col, "sdf_taper_capsule r1")!;
+						has_r1 = true;
+					default:
+						self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_taper_capsule'", arg.name);
+						return EVAL_ERROR~;
+				}
+			}
+		}
+
+		if (!has_a || !has_b || !has_r0 || !has_r1)
+		{
+			self.set_error(e.line, e.col, "sdf_taper_capsule(a, b, r0, r1) requires endpoints 'a', 'b' and radii 'r0', 'r1'");
+			return EVAL_ERROR~;
+		}
+		if (r0 < 0.0 || r1 < 0.0 || (r0 <= 0.0 && r1 <= 0.0))
+		{
+			self.set_error(e.line, e.col, "sdf_taper_capsule() requires non-negative radii with at least one > 0");
+			return EVAL_ERROR~;
+		}
+
+		Value out = val_sdf_new(self.ev.allocator);
+		out.sdf.root = out.sdf.graph.add_taper_capsule(pt_a, pt_b, r0, r1);
+		return out;
+	}
+
+	double r0 = 0.0;
+	double r1 = 0.0;
+	double h = 0.0;
+	bool has_r0 = false;
+	bool has_r1 = false;
+	bool has_h = false;
+	sz pos = 0;
+
+	foreach (i, arg : args)
+	{
+		Value tmp;
+		defer tmp.free();
+		Value* vp;
+		if (i == 0 && have_first)
+		{
+			vp = &first_val;
+		}
+		else
+		{
+			tmp = self.eval_expr(prog, arg.value)!;
+			vp = &tmp;
+		}
+
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: r0 = self.expect_num(vp, arg.line, arg.col, "sdf_taper_capsule r0")!; has_r0 = true;
+				case 1: r1 = self.expect_num(vp, arg.line, arg.col, "sdf_taper_capsule r1")!; has_r1 = true;
+				case 2: h = self.expect_num(vp, arg.line, arg.col, "sdf_taper_capsule h")!; has_h = true;
+				default:
+					self.set_error(arg.line, arg.col, "sdf_taper_capsule(r0, r1, h) accepts at most 3 positional arguments");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "r0": case "r_bot": case "r_bottom": case "r_start":
+					r0 = self.expect_num(vp, arg.line, arg.col, "sdf_taper_capsule r0")!;
+					has_r0 = true;
+				case "r1": case "r_top": case "r_end":
+					r1 = self.expect_num(vp, arg.line, arg.col, "sdf_taper_capsule r1")!;
+					has_r1 = true;
+				case "h": case "height":
+					h = self.expect_num(vp, arg.line, arg.col, "sdf_taper_capsule h")!;
+					has_h = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_taper_capsule'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_r0 || !has_r1 || !has_h)
+	{
+		self.set_error(e.line, e.col, "sdf_taper_capsule() requires (a, b, r0, r1) or (r0, r1, h)");
+		return EVAL_ERROR~;
+	}
+	if (r0 < 0.0 || r1 < 0.0 || (r0 <= 0.0 && r1 <= 0.0) || h < 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_taper_capsule() requires non-negative radii (at least one > 0) and height >= 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_sdf_new(self.ev.allocator);
+	out.sdf.root = out.sdf.graph.add_taper_capsule_y(r0, r1, h);
+	return out;
+}
+
+fn Value? EvalCtx.eval_sdf_chain(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	Value nodes_val;
+	defer nodes_val.free();
+	bool has_nodes = false;
+	double k = 0.0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					if (has_nodes)
+					{
+						self.set_error(arg.line, arg.col, "Multiple values for sdf_chain() 'nodes'");
+						return EVAL_ERROR~;
+					}
+					nodes_val = v;
+					v = {};
+					has_nodes = true;
+				case 1:
+					k = self.expect_num(&v, arg.line, arg.col, "sdf_chain blend k")!;
+				default:
+					self.set_error(arg.line, arg.col, "sdf_chain() accepts at most 2 positional arguments (nodes, k=0.0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "nodes": case "points": case "pts": case "joints":
+					if (has_nodes)
+					{
+						self.set_error(arg.line, arg.col, "Multiple values for sdf_chain() 'nodes'");
+						return EVAL_ERROR~;
+					}
+					nodes_val = v;
+					v = {};
+					has_nodes = true;
+				case "k": case "smooth": case "blend":
+					k = self.expect_num(&v, arg.line, arg.col, "sdf_chain blend k")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_chain'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_nodes || (nodes_val.kind != LIST && nodes_val.kind != TUPLE))
+	{
+		self.set_error(e.line, e.col, "sdf_chain() requires a list of ((x, y, z), r) or (x, y, z, r) nodes");
+		return EVAL_ERROR~;
+	}
+	if (k < 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_chain() blend radius 'k' must be >= 0");
+		return EVAL_ERROR~;
+	}
+
+	sz n = nodes_val.elems.len();
+	if (n == 0)
+	{
+		self.set_error(e.line, e.col, "sdf_chain() requires at least 1 node");
+		return EVAL_ERROR~;
+	}
+
+	Vec3d[] pts = alloc::new_array(tmem, Vec3d, n);
+	double[] rads = alloc::new_array(tmem, double, n);
+
+	for (sz i = 0; i < n; i++)
+	{
+		Value* item = nodes_val.elems.get_ref(i);
+		if (item.kind != TUPLE && item.kind != LIST)
+		{
+			self.set_error(e.line, e.col, "sdf_chain() nodes must be ((x, y, z), r) or (x, y, z, r)");
+			return EVAL_ERROR~;
+		}
+		sz ilen = item.elems.len();
+		if (ilen == 2)
+		{
+			pts[i] = self.expect_vec3(item.elems.get_ref(0), e.line, e.col, "sdf_chain point")!;
+			rads[i] = self.expect_num(item.elems.get_ref(1), e.line, e.col, "sdf_chain radius")!;
+		}
+		else if (ilen == 4)
+		{
+			double x = self.expect_num(item.elems.get_ref(0), e.line, e.col, "sdf_chain x")!;
+			double y = self.expect_num(item.elems.get_ref(1), e.line, e.col, "sdf_chain y")!;
+			double z = self.expect_num(item.elems.get_ref(2), e.line, e.col, "sdf_chain z")!;
+			rads[i] = self.expect_num(item.elems.get_ref(3), e.line, e.col, "sdf_chain radius")!;
+			pts[i] = { x, y, z };
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "sdf_chain() nodes must be ((x, y, z), r) or (x, y, z, r)");
+			return EVAL_ERROR~;
+		}
+		if (rads[i] < 0.0)
+		{
+			self.set_error(e.line, e.col, "sdf_chain() node radii must be >= 0");
+			return EVAL_ERROR~;
+		}
+	}
+
+	if (n == 1 && rads[0] <= 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_chain() single node requires radius > 0");
+		return EVAL_ERROR~;
+	}
+	for (sz i = 0; i + 1 < n; i++)
+	{
+		if (rads[i] <= 0.0 && rads[i + 1] <= 0.0)
+		{
+			self.set_error(e.line, e.col, "sdf_chain() consecutive nodes cannot both have radius 0");
+			return EVAL_ERROR~;
+		}
+	}
+
+	Value out = val_sdf_new(self.ev.allocator);
+	out.sdf.root = out.sdf.graph.add_chain(pts, rads, k);
+	return out;
+}
+
 fn Value? EvalCtx.eval_sdf_torus(&self, Program* prog, Expr e, CallArg[] args)
 {
 	double major_r = 0.5;
@@ -11006,6 +11319,8 @@ fn Value? EvalCtx.eval_sdf_op_builtin(&self, Program* prog, Expr e, CallArg[] ar
 			return self.eval_sdf_round(prog, e, &target, rest);
 		case "sdf_displace":
 			return self.eval_sdf_displace(prog, e, &target, rest);
+		case "sdf_garment":
+			return self.eval_sdf_garment(prog, e, &target, rest);
 		case "sdf_mesh":
 		case "to_mesh":
 		case "sculpt":
@@ -11367,6 +11682,107 @@ fn Value? EvalCtx.eval_sdf_displace(&self, Program* prog, Expr e, Value* target,
 	return out;
 }
 
+fn Value? EvalCtx.eval_sdf_garment(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	double offset = 0.015;
+	double thickness = 0.015;
+	double flare = 0.0;
+	double k = 0.008;
+	Value mask_val;
+	defer mask_val.free();
+	bool has_mask = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 0 && v.kind == SDF && !has_mask)
+			{
+				mask_val = v;
+				v = {};
+				has_mask = true;
+				continue;
+			}
+			switch (pos)
+			{
+				case 0: offset = self.expect_num(&v, arg.line, arg.col, "sdf_garment offset")!;
+				case 1: thickness = self.expect_num(&v, arg.line, arg.col, "sdf_garment thickness")!;
+				case 2:
+					if (has_mask)
+					{
+						self.set_error(arg.line, arg.col, "Multiple values for sdf_garment() 'mask'");
+						return EVAL_ERROR~;
+					}
+					if (v.kind != SDF)
+					{
+						self.set_error(arg.line, arg.col, "sdf_garment() 'mask' must be an SDF");
+						return EVAL_ERROR~;
+					}
+					mask_val = v;
+					v = {};
+					has_mask = true;
+				case 3: flare = self.expect_num(&v, arg.line, arg.col, "sdf_garment flare")!;
+				case 4: k = self.expect_num(&v, arg.line, arg.col, "sdf_garment k")!;
+				default:
+					self.set_error(arg.line, arg.col, "sdf_garment() accepts at most 5 arguments (offset=0.015, thickness=0.015, mask=..., flare=0.0, k=0.008)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "offset": case "clearance": case "gap":
+					offset = self.expect_num(&v, arg.line, arg.col, "sdf_garment offset")!;
+				case "thickness": case "thick": case "t":
+					thickness = self.expect_num(&v, arg.line, arg.col, "sdf_garment thickness")!;
+				case "mask": case "clip":
+					if (has_mask)
+					{
+						self.set_error(arg.line, arg.col, "Multiple values for sdf_garment() 'mask'");
+						return EVAL_ERROR~;
+					}
+					if (v.kind != SDF)
+					{
+						self.set_error(arg.line, arg.col, "sdf_garment() 'mask' must be an SDF");
+						return EVAL_ERROR~;
+					}
+					mask_val = v;
+					v = {};
+					has_mask = true;
+				case "flare":
+					flare = self.expect_num(&v, arg.line, arg.col, "sdf_garment flare")!;
+				case "k": case "smooth": case "blend":
+					k = self.expect_num(&v, arg.line, arg.col, "sdf_garment k")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sdf_garment'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (offset < 0.0 || thickness <= 0.0 || flare < 0.0 || k < 0.0)
+	{
+		self.set_error(e.line, e.col, "sdf_garment() requires offset >= 0, thickness > 0, flare >= 0, and k >= 0");
+		return EVAL_ERROR~;
+	}
+
+	mesh::SdfGraph* g = &target.sdf.graph;
+	mesh::SdfNodeId mask_id = mesh::NO_SDF_NODE;
+	if (has_mask)
+	{
+		mask_id = merge_sdf_into(g, &mask_val.sdf.graph, mask_val.sdf.root);
+	}
+	target.sdf.root = g.add_garment(target.sdf.root, offset, thickness, mask_id, flare, k);
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
 fn Value? EvalCtx.eval_sdf_mesh(&self, Program* prog, Expr e, Value* target, CallArg[] args)
 {
 	String op_name = e.call.callee;
@@ -11427,7 +11843,7 @@ fn Value? EvalCtx.eval_sdf_mesh(&self, Program* prog, Expr e, Value* target, Cal
 		switch (err)
 		{
 			case mesh::INVALID_SDF_ARGS:
-				self.set_errorf(e.line, e.col, "%s() received invalid arguments (res in 8..160, project in 0..32, angle in 0..180)", op_name);
+				self.set_errorf(e.line, e.col, "%s() received invalid arguments (res in 8..%d, project in 0..32, angle in 0..180)", op_name, mesh::MAX_SDF_RESOLUTION);
 			case mesh::SDF_EMPTY_SURFACE:
 				self.set_errorf(e.line, e.col, "%s() produced an empty surface", op_name);
 			case mesh::SDF_LIMIT_EXCEEDED:
