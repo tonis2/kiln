@@ -237,87 +237,87 @@ const String SPEC_MATERIALS =
 glTF 2.0 PBR (sRGB display colors; slot 0 is "default").
 
 ## Tex-Pipe Syntax (Base + Stages)
-  material crate = pbr("#434f3a", rough=.46, metal=.18)
-    | panel_lines(scale=3, width=.03, depth=.2, vary=.05)
-    | stripe(axis=by, pos=.68, width=.14, color="#e06020", rough=.3, bump=.05)
-    | layer(color="#b8c0c8", rough=.22, metal=.95, bump=-.05, mask=edge_wear)
-    | emissive("#00e5ff", strength=2.5, mask=smoothstep(.84, .92, by))
-  material hull = preset("painted_metal", color="#3a4c5e", wear=.6, grime=.3)
+material crate = pbr("#434f3a", rough=.46, metal=.18)
+  | panel_lines(scale=3, width=.03, depth=.2, vary=.05)
+  | layer(color="#b8c0c8", rough=.22, metal=.95, bump=-.05, mask=edge_wear)
+  | emissive("#00e5ff", strength=2.5, mask=smoothstep(.84, .92, by))
+material hull = preset("painted_metal", color="#3a4c5e", wear=.6, grime=.3)
 
 ## Base Stages
-  pbr(color, rough=, metal=, height=, bump=, normal=, normal_flip_y=, alpha=, ao=, emissive=, emissive_strength=, sheen=, sheen_rough=,
-      clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=,
-      transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=1.5, unlit=false, double_sided=, seed=, ktx="auto|uastc|etc1s")
-  preset(name, color=, rust=, wear=, grime=, scratches=, scale=, seed=, ktx=) # see "presets"
-  load_mat(path, albedo=, normal=, orm=, rough=, metal=, ao=, height=, emissive=, tint=, layer=0, mode="uv|triplanar",
-      uv_scale=, uv_offset=, uv_rot=, normal_flip_y=, normal_strength=1, bump_distance=0, bump_strength=1, double_sided=, tileable=true, ktx=) # KTX2/dir
+pbr(color,rough=,metal=,height=,bump=,normal=,normal_flip_y=,alpha=,ao=,emissive=,emissive_strength=,sheen=,sheen_rough=,
+  clearcoat=,clearcoat_rough=,clearcoat_bump=,anisotropy=,anisotropy_rot=,specular=,specular_color=,
+  transmission=,thickness=,attenuation_color=,attenuation_dist=,dispersion=,ior=1.5,unlit=false,double_sided=,seed=,ktx="auto|uastc|etc1s")
+preset(name,color=,rust=,wear=,grime=,scratches=,scale=,seed=,ktx=) # see "presets"
+load_mat(path,albedo=,normal=,orm=,rough=,metal=,ao=,height=,emissive=,tint=,layer=0,mode="uv|triplanar",
+  uv_scale=,uv_offset=,uv_rot=,normal_flip_y=,normal_strength=1,bump_distance=0,bump_strength=1,double_sided=,tileable=true,ktx=)
 
 ## Pipeline Stages (optional mask=expr)
-  layer/coat(color=, rough=, metal=, height=, bump=, normal=, normal_flip_y=, alpha=, ao=, emissive=, sheen=, clearcoat=, anisotropy=, specular=, transmission=, thickness=, mask=)
-  bump(amount, mask=) | stripe(axis=by, pos=.5, width=.1, soft=.008, color=, rough=, metal=, bump=, emissive=, mask=)
-  weave(scale=24, color_a=, color_b=, rough_a=, rough_b=, metal=, bump=, mask=)
-  checker(scale=8, color_a=, color_b=, rough=, rough_b=, metal=, bump=, mask=)
-  bricks(scale=6, mortar=.08, vary=.08, color=, mortar_color=, rough=, metal=, bump=, mask=)
-  hex(scale=12, gap=.08, color=, gap_color=, rough=, metal=, bump=, mask=)
-  panel_lines(scale=3, width=.02, depth=.18, vary=.05, color=, rough=, metal=, mask=)
-  image/tex(path, scale=1, strength=1, rough=, metal=, bump=0, mode="triplanar|uv", layer=0, mask=1)
-  emissive(color, strength=1, mask=) | alpha(value, mask=)
-  sheen(color, rough=.5, mask=) | clearcoat(factor=1, rough=.08, bump=0, mask=)
-  anisotropy(strength=.6, rot=0, mask=) | specular(factor=1, color="#fff", ior=, mask=)
-  transmission(factor=1, ior=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, mask=)
-  volume(thickness=.1, attenuation_color=, attenuation_dist=, dispersion=, mask=)
-  ior(val) | dispersion(val) | unlit(b=true) | double_sided(b=true)
+layer/coat(color=,rough=,metal=,height=,bump=,normal=,normal_flip_y=,alpha=,ao=,emissive=,sheen=,clearcoat=,anisotropy=,specular=,transmission=,thickness=,mask=)
+bump(amount,mask=) | stripe(axis=by,pos=.5,width=.1,soft=.008,color=,rough=,metal=,bump=,emissive=,mask=)
+weave(scale=24,color_a=,color_b=,rough_a=,rough_b=,metal=,bump=,mask=)
+checker(scale=8,color_a=,color_b=,rough=,rough_b=,metal=,bump=,mask=)
+bricks(scale=6,mortar=.08,vary=.08,color=,mortar_color=,rough=,metal=,bump=,mask=)
+hex(scale=12,gap=.08,color=,gap_color=,rough=,metal=,bump=,mask=)
+panel_lines(scale=3,width=.02,depth=.18,vary=.05,color=,rough=,metal=,mask=)
+image/tex(path,scale=1,strength=1,rough=,metal=,bump=0,mode="triplanar|uv",layer=0,mask=1)
+decal_proj(source,pos=,dir=,up=,size=,depth=.15,mirror_x=0,color=,rough=,metal=,bump=,opacity=1,mask=1)
+emissive(color,strength=1,mask=) | alpha(value,mask=)
+sheen(color,rough=.5,mask=) | clearcoat(factor=1,rough=.08,bump=0,mask=)
+anisotropy(strength=.6,rot=0,mask=) | specular(factor=1,color="#fff",ior=,mask=)
+transmission(factor=1,ior=,thickness=,attenuation_color=,attenuation_dist=,dispersion=,mask=)
+volume(thickness=.1,attenuation_color=,attenuation_dist=,dispersion=,mask=)
+ior(val) | dispersion(val) | unlit(b=true) | double_sided(b=true)
 
-## Context & 3D Noises
-  Vars: x,y,z, bx,by,bz (0..1, by=Y), nx/ny/nz, bent_nx/ny/nz, ao, thickness, edge_wear (wear), cavity, curvature (curv), u,v
-  Math: sin,cos,abs,sqrt,floor,ceil,fract,pow,min,max,step,clamp,lerp/mix,smoothstep
-  Noises: perlin(s), fbm(s,oct=4), ridged(s,oct=4), warped(s,warp=.65), worley(s), worley_edge(s),
-          cell_id(s=4), drips(s=4,length=1), brushed(sx,sy,sz), scratches(s,...), fibers(s,...)
+## Context, Noises & 3D Masks
+Vars: x,y,z, bx,by,bz (0..1,by=Y), nx/ny/nz, bent_nx/ny/nz, ao, thickness, edge_wear (wear), cavity, curvature (curv), u,v
+Math: sin,cos,abs,sqrt,floor,ceil,fract,pow,min,max,step,clamp,lerp/mix,smoothstep
+Noises: perlin(s), fbm(s,oct=4), ridged(s,oct=4), warped(s,warp=.65), worley(s), worley_edge(s), cell_id(s=4), drips(s=4,length=1), brushed(sx,sy,sz), scratches(s,..), fibers(s,..)
+Masks: mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0), mask_capsule(a=,b=,r=.1,soft=.35,mirror_x=0)
 
 ## Flat Modifiers & Assignment
-  color("#rrggbb")|metallic(m)|roughness(r)|alpha(a)|sheen(c,r)|clearcoat(f,r)|anisotropy(s,rot)|specular(f,c)|transmission(t)|volume(th)|dispersion(d)|ior(n)|unlit(b)|double_sided(b)
-  mesh | mat(crate) | mat(preset("weathered_copper") | hex(scale=12)) | color("#cc3322", faces=top)
-  Node graphs ("tex_nodes"): material name { ... } / def fn(...) { ... }`;
+color("#rrggbb")|metallic(m)|roughness(r)|alpha(a)|sheen(c,r)|clearcoat(f,r)|anisotropy(s,rot)|specular(f,c)|transmission(t)|volume(th)|dispersion(d)|ior(n)|unlit(b)|double_sided(b)
+mesh | mat(crate) | mat(preset("weathered_copper") | hex(scale=12)) | color("#cc3322", faces=top)
+Node graphs ("tex_nodes"): material name { ... } / def fn(...) { ... }`;
 
 const String SPEC_TEX_NODES =
 `# .kiln Tex-Graph Nodes
-## Blocks
-material m{...} def f(a,b=1){...} # local vars; out=
-std/masks.kiln: mask_{edge_wear,dirt,dust,rust,ground,light,drips}
-std/materials.kiln: smart_{moss,rust,edge_chip,grime,stone_wall,aged_bronze,oak_planks,woven_cloth}
-## Patterns (.height/.mask/.cell_id/.edge_dist/.tilt/.local_u/.local_v; seed=0)
+## Blocks & Stdlib
+material m{...} def f(a,b=1){...} # locals; out=
+std/{masks,materials,characters}.kiln: mask_{edge_wear,dirt,dust,rust,ground,light,drips}; smart_{moss,rust,edge_chip,grime,stone_wall,aged_bronze,oak_planks,woven_cloth,skin,fur,cloth}; paint_eye
+## Patterns (.height/.mask/.cell_id/.edge_dist/.tilt/.local_u/.local_v;seed=0)
 tile_grid(scale=4,ratio=2,stagger=.5,gap=.05,bevel=.08,vary=.25)
 uneven_bricks(scale=4,ratio=2,min_len=.45,max_len=1.55,gap=.05,bevel=.08,vary=.25)
 voronoi(scale=4,jitter=.9,gap=.06,bevel=.1) cracks(scale=3,width=.04,depth=.8,warp=.45,oct=3)
 planks(scale=3,ratio=5,stagger=.35,gap=.03,bevel=.06,vary=.3,grain=1)
 weave_grid(scale=12,width=.72,stitch=1,bevel=.25,vary=.15)
-wood_grain(ring_scale=18,pore_scale=140,warp=.45,splits=.25) # .tone/.height/.pores/.splits
+wood_grain(ring_scale=18,pore_scale=140,warp=.45,splits=.25)#.tone/.height/.pores/.splits
 tiler(s,cols=4,rows=4,scale=.7,jitter=.15,rot=0,rot_jitter=0,scale_jitter=.15,vary=.25,bevel=.12)
-splatter(s,count=6,layers=3,density=.65,scale=.65,rot=0,rot_jitter=180,scale_jitter=.35,vary=.35,bevel=.15)
-# s="circle|box|hex|ring|capsule|cross|dome"|scalar stamp (piped)
-## 2D SDFs (neg inside; cx=.5,cy=.5; ops piped)
-sd_circle(r=.35) sd_box(w=.5,h=.5,r=0) sd_ring(r=.35,width=.08)
+splatter(s,count=6,layers=3,density=.65,scale=.65,rot=0,rot_jitter=180,scale_jitter=.35,vary=.35,bevel=.15)#s=circle|box|hex|ring|capsule|cross|dome|scalar
+## 2D SDFs, 3D Masks & Decals
+sd_circle(r=.35) sd_box(w=.5,h=.5,r=0) sd_ring(r=.35,width=.08)#cx=.5,cy=.5
 sd_polygon(sides=6,r=.35,round=0,rot=0) sd_capsule(len=.4,r=.12,rot=0) sd_cross(size=.4,arm=.12,round=0)
 sd_{union,sub,intersect}(a,b) sd_{smin,smax}(a,b,k=.05) sd_annular(d,r=.05) sd_show(d,bevel=.05)
+mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0) mask_capsule(a=,b=,r=.1,soft=.35,mirror_x=0)
+decal_proj(source,pos=,dir=,up=,size=,depth=.15,mirror_x=0)#expr|PNG->s|RGBA|stage
 ## Noises & F0 (seed=0)
 fbm_aniso(sx,sy,sz,oct=5) hammered(scale=24,depth=1) micro_pitting(scale=65,density=.45) grunge(scale=8)
 scratches(scale=12,layers=4,length=.55,width=.055,waviness=.18,angle=0,jitter=1)
 fibers(scale=28,length=.65,width=.08,waviness=.25,angle=0,jitter=.35)
-metal_f0("gold|copper|brass|bronze|silver|aluminum|chrome|steel|iron|titanium") RNM:detail=,normal_strength=1
+metal_f0(gold|copper|brass|bronze|silver|aluminum|chrome|steel|iron|titanium) detail=,normal_strength=1
 ## Filters (piped)
-levels(in_low=0,in_high=1,gamma=1,out_low=0,out_high=1) invert() hist_scan(pos=.5,contrast=.5) hist_range(pos=.5,range=.5) curve([(x,y),...])
-gradient([(pos,col),...]) hsl(hue=0,sat=0,light=0) tint(col,amount=.5) rgb/rgba(r,g,b,a=1) .r/.g/.b/.a/.luma
-blend(mode,other,opacity=1) # normal|multiply|screen|overlay|soft_light|add|sub|min|max
-## Scope, Warps & Passes (1..32px; toroidal tileable)
-cell_uv(target,pat,rot=0,jitter_rot=0,jitter_offset=1,jitter_scale=0,scale=1) # piped; scalar/color/pat; seamless
-warp(field|dx,dy,dz,intensity=.05) dir_warp(field,dir=(0,-1,0),intensity=.08) slope_blur(slope,intensity=.05,samples=4,mode="min|max|avg")
-blur(radius=2) sharpen(radius=2,amount=1) bevel_map(mask,radius=3) height_curv(h,radius=3,strength=1) height_ao(h,radius=4,strength=1)#HBAO
-dir_blur(x,angle=0,radius=6) edge_detect(x,width=2,threshold=.15,strength=1) dilate/erode(x,radius=3) buffer(x)#tile-warp cache
+levels(in_low=,in_high=,gamma=,out_low=,out_high=) invert() hist_scan(pos=,contrast=) hist_range(pos=,range=) curve([(x,y),..])
+gradient([(p,c),..]) hsl(hue=,sat=,light=) tint(col,amount=.5) rgb/rgba(r,g,b,a=1) .r/.g/.b/.a/.luma
+blend(mode,other,opacity=1)#normal|multiply|screen|overlay|soft_light|add|sub|min|max
+## Scope, Warps & Passes (1..32px)
+cell_uv(target,pat,rot=,jitter_rot=,jitter_offset=1,jitter_scale=,scale=1)#piped
+warp(f|dx,dy,dz,intensity=.05) dir_warp(f,dir=,intensity=.08) slope_blur(s,intensity=.05,samples=4,mode="min|max|avg")
+blur(radius=2) sharpen(radius=2,amount=1) bevel_map(m,radius=3) height_curv(h,radius=3,strength=1) height_ao(h,radius=4,strength=1)
+dir_blur(x,angle=0,radius=6) edge_detect(x,width=2,threshold=.15,strength=1) dilate/erode(x,radius=3) buffer(x)
 ## Tile & Blend
-pbr/preset/load_mat(...,tileable=,uv_scale=,uv_offset=,uv_rot=,ktx=)|tile(scale=,offset=,rot=,seamless=)|uv_transform(...)
-image_{gray(p,s=1,channel=),color(p,s=1),normal(p,s=1,flip_y=0)}(...,mode="triplanar|uv",layer=0)#PNG/JPG/KTX2
-Vars: contact_ao,bent_nx/ny/nz,thickness; ao_in_albedo(1-metal); normal=,normal_flip_y=
-layer/mat_blend(...,blend="normal|height",height_contrast=.75,height_offset=0,opacity=1,color_blend=,rough_blend=,height_blend="replace|add|max|min")`;
+pbr/preset/load_mat(..,tileable=,uv_scale=,uv_offset=,uv_rot=,ktx=)|tile(scale=,offset=,rot=,seamless=)|uv_transform(..)
+image_{gray(p,s=1,channel=),color(p,s=1),normal(p,s=1,flip_y=0)}(..,mode="triplanar|uv",layer=0)
+Vars: contact_ao,bent_nx/ny/nz,thickness; normal=,normal_flip_y=
+layer/mat_blend(..,blend="normal|height",height_contrast=,height_offset=,opacity=1,color_blend=,rough_blend=,height_blend=)`;
 
 const String SPEC_PRESETS =
 `# .kiln Smart Material Presets (13 Built-ins)

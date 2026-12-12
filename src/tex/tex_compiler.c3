@@ -868,7 +868,7 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 			if (try b = self.find_binding(e.name))
 			{
 				if (b.is_color) return TY_COLOR;
-				if (b.is_string) return TY_OTHER;
+				if (b.is_string || b.tuple_len > 0) return TY_OTHER;
 				return TY_SCALAR;
 			}
 			return TY_SCALAR;
@@ -893,6 +893,32 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 				case "image_normal":
 				case "metal_f0":
 					return TY_COLOR;
+				case "mask_ellipsoid":
+				case "mask_capsule":
+					return TY_SCALAR;
+				case "decal_proj":
+					lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
+					lang::ExprId src_id = lang::NO_EXPR;
+					foreach (arg : args)
+					{
+						if (arg.name == "source" || arg.name == "src" || arg.name == "path")
+						{
+							src_id = arg.value;
+							break;
+						}
+						if (arg.name.len == 0 && src_id == lang::NO_EXPR)
+						{
+							src_id = arg.value;
+						}
+					}
+					if (src_id != lang::NO_EXPR)
+					{
+						self.infer_depth++;
+						TexExprType st = self.infer_expr_type(src_id);
+						self.infer_depth--;
+						if (st == TY_COLOR || st == TY_STRING) return TY_COLOR;
+					}
+					return TY_SCALAR;
 				case "blend":
 				case "warp":
 				case "dir_warp":
@@ -989,6 +1015,10 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 				case "cell_uv":
 					if (lhs_ty == TY_COLOR) return TY_COLOR;
 					if (lhs_ty == TY_PATTERN) return TY_PATTERN;
+					return TY_SCALAR;
+				case "decal_proj":
+					if (lhs_ty == TY_MATERIAL) return TY_MATERIAL;
+					if (lhs_ty == TY_COLOR || lhs_ty == TY_STRING) return TY_COLOR;
 					return TY_SCALAR;
 				default:
 					if (try m = self.find_macro(callee))
@@ -2689,6 +2719,721 @@ fn void? TexCompiler.emit_cell_uv_pattern(
 	self.emit({ .op = EVAL_WARP, .target = widx });
 }
 
+// --- 3D spatial mask & projected 2D decal helpers ---
+
+fn TexExprRef const_scalar_ref(float v) @local @inline
+{
+	return { .valid = true, .is_const = true, .const_val = v };
+}
+
+fn TexExprRef? TexCompiler.compile_scalar_signed(&self, lang::ExprId id, bool negate)
+{
+	if (!negate) return self.compile_scalar(id);
+
+	List {TexExprOp} local_ops;
+	local_ops.init(self.prog.allocator);
+	defer local_ops.free();
+
+	List {TexExprOp}* prev_buf = self.cur_buf;
+	bool prev_uses_ctx = self.uses_ctx;
+	sz prev_sstack = self.cur_sstack;
+	sz prev_cstack = self.cur_cstack;
+
+	self.cur_buf = &local_ops;
+	self.uses_ctx = false;
+	self.cur_sstack = 0;
+	self.cur_cstack = 0;
+	defer
+	{
+		self.cur_buf = prev_buf;
+		self.uses_ctx = prev_uses_ctx;
+		self.cur_sstack = prev_sstack;
+		self.cur_cstack = prev_cstack;
+	}
+
+	self.emit_scalar_node(id)!;
+	self.emit({ .op = NEG });
+
+	if (!self.uses_ctx)
+	{
+		float val = eval_const_scalar_ops(self.prog, local_ops.array_view());
+		return const_scalar_ref(val);
+	}
+
+	self.prog.is_procedural = true;
+	return self.commit_code_slice(&local_ops);
+}
+
+fn void? TexCompiler.emit_vec3_to_sstack(
+	&self,
+	lang::ExprId id,
+	String what,
+	bool allow_scalar,
+	bool negate = false)
+{
+	lang::Expr* e = self.ast.expr(id);
+	if (e.kind == IDENT)
+	{
+		if (try sym = self.find_sym(e.name))
+		{
+			// Follow AST metadata on tuples even when `bind_local_assign` typed a 3-tuple as `SYM_COLOR`,
+			// preserving raw unclamped 3D coordinates outside `[0, 1]`.
+			if ((sym.kind == SYM_AST_REF || sym.kind == SYM_COLOR)
+				&& sym.def_ast != null
+				&& sym.def_expr != lang::NO_EXPR
+				&& self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
+			{
+				lang::Program* prev_ast = self.ast;
+				sz prev_floor = self.sym_floor;
+				sz prev_limit = self.sym_limit;
+				self.reemit_depth++;
+				self.ast = sym.def_ast;
+				self.sym_floor = sym.def_sym_floor;
+				self.sym_limit = sym.def_sym_limit;
+				defer
+				{
+					self.ast = prev_ast;
+					self.sym_floor = prev_floor;
+					self.sym_limit = prev_limit;
+					self.reemit_depth--;
+				}
+				self.emit_vec3_to_sstack(sym.def_expr, what, allow_scalar, negate)!;
+				return;
+			}
+			if (sym.kind == SYM_SCALAR && allow_scalar)
+			{
+				for (sz i = 0; i < 3; i++)
+				{
+					self.emit_scalar_node(id)!;
+					if (negate) self.emit({ .op = NEG });
+				}
+				return;
+			}
+		}
+		if (try b = self.find_binding(e.name))
+		{
+			if (b.tuple_len == 3)
+			{
+				float sign = negate ? -1.0f : 1.0f;
+				self.push_sstack(e, 3)!;
+				self.emit({ .op = PUSH_CONST, .imm = b.raw_tuple.x * sign });
+				self.emit({ .op = PUSH_CONST, .imm = b.raw_tuple.y * sign });
+				self.emit({ .op = PUSH_CONST, .imm = b.raw_tuple.z * sign });
+				return;
+			}
+			if (!b.is_color && !b.is_string && b.tuple_len == 0 && allow_scalar)
+			{
+				float v = negate ? -b.scalar : b.scalar;
+				self.push_sstack(e, 3)!;
+				self.emit({ .op = PUSH_CONST, .imm = v });
+				self.emit({ .op = PUSH_CONST, .imm = v });
+				self.emit({ .op = PUSH_CONST, .imm = v });
+				return;
+			}
+		}
+	}
+	if (e.kind == UNARY && e.unary.op == NEG)
+	{
+		lang::Expr* inner = self.ast.expr(e.unary.operand);
+		if (!allow_scalar || inner.kind == TUPLE)
+		{
+			self.emit_vec3_to_sstack(e.unary.operand, what, allow_scalar, !negate)!;
+			return;
+		}
+	}
+	if (e.kind == TUPLE)
+	{
+		lang::ExprId[] elems = self.ast.expr_arg_slice(e.elems.elem_start, e.elems.elem_count);
+		if (elems.len != 3)
+		{
+			self.fail_fmt(e, "%s tuple must have 3 components (x, y, z)", what);
+			return TEX_COMPILE_ERROR~;
+		}
+		for (sz i = 0; i < 3; i++)
+		{
+			self.emit_scalar_node(elems[i])!;
+			if (negate) self.emit({ .op = NEG });
+		}
+		return;
+	}
+	if (allow_scalar)
+	{
+		for (sz i = 0; i < 3; i++)
+		{
+			self.emit_scalar_node(id)!;
+			if (negate) self.emit({ .op = NEG });
+		}
+		return;
+	}
+	self.fail_fmt(e, "%s expects a 3-tuple (x, y, z)", what);
+	return TEX_COMPILE_ERROR~;
+}
+
+fn TexExprRef[3]? TexCompiler.compile_vec3_exprs(
+	&self,
+	lang::ExprId id,
+	String what,
+	bool allow_scalar,
+	bool allow_axis,
+	bool negate = false)
+{
+	lang::Expr* e = self.ast.expr(id);
+	if (e.kind == IDENT)
+	{
+		if (try sym = self.find_sym(e.name))
+		{
+			if (sym.kind == SYM_STRING && allow_axis)
+			{
+				Vec3f d = self.parse_dir_string(e, sym.str_val)!;
+				float sign = negate ? -1.0f : 1.0f;
+				return { const_scalar_ref(d.x * sign), const_scalar_ref(d.y * sign), const_scalar_ref(d.z * sign) };
+			}
+			if ((sym.kind == SYM_AST_REF || sym.kind == SYM_COLOR)
+				&& sym.def_ast != null
+				&& sym.def_expr != lang::NO_EXPR
+				&& self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
+			{
+				lang::Program* prev_ast = self.ast;
+				sz prev_floor = self.sym_floor;
+				sz prev_limit = self.sym_limit;
+				self.reemit_depth++;
+				self.ast = sym.def_ast;
+				self.sym_floor = sym.def_sym_floor;
+				self.sym_limit = sym.def_sym_limit;
+				defer
+				{
+					self.ast = prev_ast;
+					self.sym_floor = prev_floor;
+					self.sym_limit = prev_limit;
+					self.reemit_depth--;
+				}
+				return self.compile_vec3_exprs(sym.def_expr, what, allow_scalar, allow_axis, negate);
+			}
+			if (sym.kind == SYM_SCALAR && allow_scalar)
+			{
+				TexExprRef r = self.compile_scalar_signed(id, negate)!;
+				return { r, r, r };
+			}
+		}
+		if (try b = self.find_binding(e.name))
+		{
+			if (b.tuple_len == 3)
+			{
+				float sign = negate ? -1.0f : 1.0f;
+				return {
+					const_scalar_ref(b.raw_tuple.x * sign),
+					const_scalar_ref(b.raw_tuple.y * sign),
+					const_scalar_ref(b.raw_tuple.z * sign),
+				};
+			}
+			if (b.is_string && allow_axis)
+			{
+				Vec3f d = self.parse_dir_string(e, b.str_val)!;
+				float sign = negate ? -1.0f : 1.0f;
+				return { const_scalar_ref(d.x * sign), const_scalar_ref(d.y * sign), const_scalar_ref(d.z * sign) };
+			}
+			if (!b.is_color && !b.is_string && b.tuple_len == 0 && allow_scalar)
+			{
+				float v = negate ? -b.scalar : b.scalar;
+				return { const_scalar_ref(v), const_scalar_ref(v), const_scalar_ref(v) };
+			}
+		}
+		if (allow_axis)
+		{
+			Vec3f d = self.parse_dir_string(e, e.name)!;
+			float sign = negate ? -1.0f : 1.0f;
+			return { const_scalar_ref(d.x * sign), const_scalar_ref(d.y * sign), const_scalar_ref(d.z * sign) };
+		}
+	}
+	if (e.kind == STRING && allow_axis)
+	{
+		Vec3f d = self.parse_dir_string(e, e.text)!;
+		float sign = negate ? -1.0f : 1.0f;
+		return { const_scalar_ref(d.x * sign), const_scalar_ref(d.y * sign), const_scalar_ref(d.z * sign) };
+	}
+	if (e.kind == UNARY && e.unary.op == NEG)
+	{
+		lang::Expr* inner = self.ast.expr(e.unary.operand);
+		if (!allow_scalar || inner.kind == TUPLE || (allow_axis && (inner.kind == IDENT || inner.kind == STRING)))
+		{
+			return self.compile_vec3_exprs(e.unary.operand, what, allow_scalar, allow_axis, !negate);
+		}
+	}
+	if (e.kind == TUPLE)
+	{
+		lang::ExprId[] elems = self.ast.expr_arg_slice(e.elems.elem_start, e.elems.elem_count);
+		if (elems.len != 3)
+		{
+			self.fail_fmt(e, "%s tuple must have 3 components (x, y, z)", what);
+			return TEX_COMPILE_ERROR~;
+		}
+		return {
+			self.compile_scalar_signed(elems[0], negate)!,
+			self.compile_scalar_signed(elems[1], negate)!,
+			self.compile_scalar_signed(elems[2], negate)!,
+		};
+	}
+	if (allow_scalar)
+	{
+		TexExprRef r = self.compile_scalar_signed(id, negate)!;
+		return { r, r, r };
+	}
+	self.fail_fmt(e, allow_axis ? "%s expects a 3-tuple (x, y, z) or axis (x, y, z)" : "%s expects a 3-tuple (x, y, z)", what);
+	return TEX_COMPILE_ERROR~;
+}
+
+fn TexExprRef[2]? TexCompiler.compile_vec2_exprs(
+	&self,
+	lang::ExprId id,
+	String what,
+	bool allow_scalar)
+{
+	lang::Expr* e = self.ast.expr(id);
+	if (e.kind == IDENT)
+	{
+		if (try sym = self.find_sym(e.name))
+		{
+			if (sym.kind == SYM_AST_REF
+				&& sym.def_ast != null
+				&& sym.def_expr != lang::NO_EXPR
+				&& self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
+			{
+				lang::Program* prev_ast = self.ast;
+				sz prev_floor = self.sym_floor;
+				sz prev_limit = self.sym_limit;
+				self.reemit_depth++;
+				self.ast = sym.def_ast;
+				self.sym_floor = sym.def_sym_floor;
+				self.sym_limit = sym.def_sym_limit;
+				defer
+				{
+					self.ast = prev_ast;
+					self.sym_floor = prev_floor;
+					self.sym_limit = prev_limit;
+					self.reemit_depth--;
+				}
+				return self.compile_vec2_exprs(sym.def_expr, what, allow_scalar);
+			}
+			if (sym.kind == SYM_SCALAR && allow_scalar)
+			{
+				TexExprRef r = self.compile_scalar(id)!;
+				return { r, r };
+			}
+		}
+		if (try b = self.find_binding(e.name))
+		{
+			if (b.tuple_len == 2)
+			{
+				return { const_scalar_ref(b.raw_tuple.x), const_scalar_ref(b.raw_tuple.y) };
+			}
+			if (!b.is_color && !b.is_string && b.tuple_len == 0 && allow_scalar)
+			{
+				return { const_scalar_ref(b.scalar), const_scalar_ref(b.scalar) };
+			}
+		}
+	}
+	if (e.kind == TUPLE)
+	{
+		lang::ExprId[] elems = self.ast.expr_arg_slice(e.elems.elem_start, e.elems.elem_count);
+		if (elems.len != 2)
+		{
+			self.fail_fmt(e, "%s tuple must have 2 components (w, h)", what);
+			return TEX_COMPILE_ERROR~;
+		}
+		return {
+			self.compile_scalar(elems[0])!,
+			self.compile_scalar(elems[1])!,
+		};
+	}
+	if (allow_scalar)
+	{
+		TexExprRef r = self.compile_scalar(id)!;
+		return { r, r };
+	}
+	self.fail_fmt(e, "%s expects a 2-tuple (w, h)", what);
+	return TEX_COMPILE_ERROR~;
+}
+
+fn void? TexCompiler.emit_mask_ellipsoid_call(
+	&self,
+	lang::Expr* e,
+	lang::CallArg[] args,
+	bool has_piped)
+{
+	if (has_piped)
+	{
+		self.fail(e, "mask_ellipsoid() cannot receive a piped input");
+		return TEX_COMPILE_ERROR~;
+	}
+	lang::ExprId center_id = lang::NO_EXPR;
+	lang::ExprId radii_id = lang::NO_EXPR;
+	lang::ExprId rot_id = lang::NO_EXPR;
+	lang::ExprId soft_id = lang::NO_EXPR;
+	lang::ExprId mirror_id = lang::NO_EXPR;
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: center_id = arg.value;
+				case 1: radii_id = arg.value;
+				case 2: rot_id = arg.value;
+				case 3: soft_id = arg.value;
+				case 4: mirror_id = arg.value;
+				default:
+					self.fail(e, "Too many positional arguments to 'mask_ellipsoid'");
+					return TEX_COMPILE_ERROR~;
+			}
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "center":
+			case "pos":      center_id = arg.value;
+			case "radii":
+			case "radius":
+			case "r":        radii_id = arg.value;
+			case "rot":
+			case "rot_deg":  rot_id = arg.value;
+			case "soft":
+			case "softness": soft_id = arg.value;
+			case "mirror_x":
+			case "mirror":   mirror_id = arg.value;
+			default:
+				self.fail_fmt(e, "Unknown mask_ellipsoid() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	if (center_id != lang::NO_EXPR) { self.emit_vec3_to_sstack(center_id, "mask_ellipsoid(center=...)", false)!; }
+	else
+	{
+		self.push_sstack(e, 3)!;
+		self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+		self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+		self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+	}
+	if (radii_id != lang::NO_EXPR) { self.emit_vec3_to_sstack(radii_id, "mask_ellipsoid(radii=...)", true)!; }
+	else
+	{
+		self.push_sstack(e, 3)!;
+		self.emit({ .op = PUSH_CONST, .imm = 0.1f });
+		self.emit({ .op = PUSH_CONST, .imm = 0.1f });
+		self.emit({ .op = PUSH_CONST, .imm = 0.1f });
+	}
+	if (rot_id != lang::NO_EXPR) { self.emit_vec3_to_sstack(rot_id, "mask_ellipsoid(rot=...)", false)!; }
+	else
+	{
+		self.push_sstack(e, 3)!;
+		self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+		self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+		self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+	}
+	if (soft_id != lang::NO_EXPR) { self.emit_scalar_node(soft_id)!; }
+	else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.35f }); }
+	if (mirror_id != lang::NO_EXPR) { self.emit_scalar_node(mirror_id)!; }
+	else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+
+	self.uses_ctx = true;
+	self.prog.is_procedural = true;
+	self.cur_sstack -= 10;
+	self.emit({ .op = MASK_ELLIPSOID });
+}
+
+fn void? TexCompiler.emit_mask_capsule_call(
+	&self,
+	lang::Expr* e,
+	lang::CallArg[] args,
+	bool has_piped)
+{
+	if (has_piped)
+	{
+		self.fail(e, "mask_capsule() cannot receive a piped input");
+		return TEX_COMPILE_ERROR~;
+	}
+	lang::ExprId a_id = lang::NO_EXPR;
+	lang::ExprId b_id = lang::NO_EXPR;
+	lang::ExprId r_id = lang::NO_EXPR;
+	lang::ExprId soft_id = lang::NO_EXPR;
+	lang::ExprId mirror_id = lang::NO_EXPR;
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: a_id = arg.value;
+				case 1: b_id = arg.value;
+				case 2: r_id = arg.value;
+				case 3: soft_id = arg.value;
+				case 4: mirror_id = arg.value;
+				default:
+					self.fail(e, "Too many positional arguments to 'mask_capsule'");
+					return TEX_COMPILE_ERROR~;
+			}
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "a":
+			case "start":
+			case "p0":       a_id = arg.value;
+			case "b":
+			case "end":
+			case "p1":       b_id = arg.value;
+			case "r":
+			case "radius":   r_id = arg.value;
+			case "soft":
+			case "softness": soft_id = arg.value;
+			case "mirror_x":
+			case "mirror":   mirror_id = arg.value;
+			default:
+				self.fail_fmt(e, "Unknown mask_capsule() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	if (a_id != lang::NO_EXPR) { self.emit_vec3_to_sstack(a_id, "mask_capsule(a=...)", false)!; }
+	else
+	{
+		self.push_sstack(e, 3)!;
+		self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+		self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+		self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+	}
+	if (b_id != lang::NO_EXPR) { self.emit_vec3_to_sstack(b_id, "mask_capsule(b=...)", false)!; }
+	else
+	{
+		self.push_sstack(e, 3)!;
+		self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+		self.emit({ .op = PUSH_CONST, .imm = 1.0f });
+		self.emit({ .op = PUSH_CONST, .imm = 0.0f });
+	}
+	if (r_id != lang::NO_EXPR) { self.emit_scalar_node(r_id)!; }
+	else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.1f }); }
+	if (soft_id != lang::NO_EXPR) { self.emit_scalar_node(soft_id)!; }
+	else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.35f }); }
+	if (mirror_id != lang::NO_EXPR) { self.emit_scalar_node(mirror_id)!; }
+	else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 0.0f }); }
+
+	self.uses_ctx = true;
+	self.prog.is_procedural = true;
+	self.cur_sstack -= 8;
+	self.emit({ .op = MASK_CAPSULE });
+}
+
+struct DecalProjArgs @local
+{
+	lang::ExprId source_id;
+	lang::ExprId pos_id;
+	lang::ExprId dir_id;
+	lang::ExprId up_id;
+	lang::ExprId size_id;
+	lang::ExprId depth_id;
+	lang::ExprId mirror_id;
+	lang::ExprId layer_id;
+}
+
+fn int? TexCompiler.compile_decal_desc(&self, lang::Expr* e, DecalProjArgs* da, int mode_expect)
+{
+	if (da.source_id == lang::NO_EXPR)
+	{
+		self.fail(e, "decal_proj() requires a source expression or image path");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	TexExprRef[3] pos_r = da.pos_id != lang::NO_EXPR
+		? self.compile_vec3_exprs(da.pos_id, "decal_proj(pos=...)", false, false)!
+		: (TexExprRef[3]){ const_scalar_ref(0.0f), const_scalar_ref(0.0f), const_scalar_ref(0.0f) };
+	TexExprRef[3] dir_r = da.dir_id != lang::NO_EXPR
+		? self.compile_vec3_exprs(da.dir_id, "decal_proj(dir=...)", false, true)!
+		: (TexExprRef[3]){ const_scalar_ref(0.0f), const_scalar_ref(0.0f), const_scalar_ref(1.0f) };
+	TexExprRef[3] up_r = da.up_id != lang::NO_EXPR
+		? self.compile_vec3_exprs(da.up_id, "decal_proj(up=...)", false, true)!
+		: (TexExprRef[3]){ const_scalar_ref(0.0f), const_scalar_ref(1.0f), const_scalar_ref(0.0f) };
+	TexExprRef[2] size_r = da.size_id != lang::NO_EXPR
+		? self.compile_vec2_exprs(da.size_id, "decal_proj(size=...)", true)!
+		: (TexExprRef[2]){ const_scalar_ref(0.1f), const_scalar_ref(0.1f) };
+	TexExprRef depth_r = da.depth_id != lang::NO_EXPR
+		? self.compile_scalar(da.depth_id)!
+		: const_scalar_ref(0.15f);
+	TexExprRef mirror_r = da.mirror_id != lang::NO_EXPR
+		? self.compile_scalar(da.mirror_id)!
+		: const_scalar_ref(0.0f);
+
+	TexDecalDesc desc = {
+		.image_idx = -1,
+		.pos_x = pos_r[0],
+		.pos_y = pos_r[1],
+		.pos_z = pos_r[2],
+		.dir_x = dir_r[0],
+		.dir_y = dir_r[1],
+		.dir_z = dir_r[2],
+		.up_x = up_r[0],
+		.up_y = up_r[1],
+		.up_z = up_r[2],
+		.size_x = size_r[0],
+		.size_y = size_r[1],
+		.depth = depth_r,
+		.mirror_x = mirror_r,
+	};
+
+	String raw_path;
+	bool is_image_path = self.try_resolve_string_arg(da.source_id, &raw_path)
+		&& !@ok(kmath::parse_hex_color(raw_path));
+
+	if (is_image_path)
+	{
+		if (mode_expect == 0)
+		{
+			self.fail(e, "decal_proj() with an image path returns RGBA color; use .a or .luma for a scalar mask");
+			return TEX_COMPILE_ERROR~;
+		}
+		uint layer_idx = da.layer_id != lang::NO_EXPR
+			? self.compile_const_layer_arg(da.layer_id, "decal_proj()")!
+			: 0u;
+		int img_idx = self.load_tex_image_cached(self.ast.expr(da.source_id), raw_path, layer_idx)!;
+		desc.kind = DECAL_IMAGE;
+		desc.image_idx = img_idx;
+		desc.target_has_alpha = true;
+	}
+	else
+	{
+		if (da.layer_id != lang::NO_EXPR)
+		{
+			self.fail(e, "decal_proj(layer=...) is only valid when source is an image path");
+			return TEX_COMPILE_ERROR~;
+		}
+		TexExprType src_ty = self.infer_expr_type(da.source_id);
+		bool src_is_color = (src_ty == TY_COLOR);
+		if (mode_expect == 0 && src_is_color)
+		{
+			self.fail(e, "decal_proj() with a color source returns RGBA color; use .a or .luma for a scalar mask");
+			return TEX_COMPILE_ERROR~;
+		}
+		if (mode_expect == 1 && !src_is_color)
+		{
+			self.fail(e, "decal_proj() with a scalar source returns a scalar mask; pass a color/RGBA expression or image path for color output");
+			return TEX_COMPILE_ERROR~;
+		}
+
+		self.warp_depth++;
+		defer self.warp_depth--;
+		if (src_is_color)
+		{
+			TexColorVal tc = self.compile_color(da.source_id)!;
+			if (!tc.is_dynamic)
+			{
+				int cidx = (int)self.prog.const_colors.len();
+				self.prog.const_colors.push(tc.const_color);
+				sz start = self.prog.code.len();
+				self.prog.code.push({ .op = PUSH_COLOR, .target = cidx });
+				desc.target = { .valid = true, .is_const = false, .start = (uint)start, .len = 1 };
+			}
+			else
+			{
+				desc.target = tc.expr;
+			}
+			desc.kind = DECAL_COLOR;
+			desc.target_has_alpha = tc.has_alpha;
+		}
+		else
+		{
+			desc.target = self.compile_scalar(da.source_id)!;
+			desc.kind = DECAL_SCALAR;
+		}
+	}
+
+	int didx = (int)self.prog.decals.len();
+	self.prog.decals.push(desc);
+	self.uses_ctx = true;
+	self.prog.is_procedural = true;
+	return didx;
+}
+
+fn void? TexCompiler.emit_decal_proj_call(
+	&self,
+	lang::Expr* e,
+	lang::CallArg[] args,
+	bool has_piped,
+	lang::ExprId piped_expr,
+	bool is_color)
+{
+	DecalProjArgs da = {
+		.source_id = has_piped ? piped_expr : lang::NO_EXPR,
+		.pos_id = lang::NO_EXPR,
+		.dir_id = lang::NO_EXPR,
+		.up_id = lang::NO_EXPR,
+		.size_id = lang::NO_EXPR,
+		.depth_id = lang::NO_EXPR,
+		.mirror_id = lang::NO_EXPR,
+		.layer_id = lang::NO_EXPR,
+	};
+	sz pos = has_piped ? 1 : 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: da.source_id = arg.value;
+				case 1: da.pos_id = arg.value;
+				case 2: da.dir_id = arg.value;
+				case 3: da.up_id = arg.value;
+				case 4: da.size_id = arg.value;
+				case 5: da.depth_id = arg.value;
+				case 6: da.mirror_id = arg.value;
+				default:
+					self.fail(e, "Too many positional arguments to 'decal_proj'");
+					return TEX_COMPILE_ERROR~;
+			}
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "source":
+			case "src":
+			case "path":
+				if (has_piped)
+				{
+					self.fail(e, "decal_proj() already received a piped source input");
+					return TEX_COMPILE_ERROR~;
+				}
+				da.source_id = arg.value;
+			case "pos":
+			case "center":   da.pos_id = arg.value;
+			case "dir":      da.dir_id = arg.value;
+			case "up":       da.up_id = arg.value;
+			case "size":     da.size_id = arg.value;
+			case "depth":    da.depth_id = arg.value;
+			case "mirror_x":
+			case "mirror":   da.mirror_id = arg.value;
+			case "layer":    da.layer_id = arg.value;
+			default:
+				self.fail_fmt(e, "Unknown decal_proj() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	int didx = self.compile_decal_desc(e, &da, is_color ? 1 : 0)!;
+	if (is_color)
+	{
+		self.cur_color_has_alpha = true;
+		self.push_cstack(e, 1)!;
+	}
+	else
+	{
+		self.push_sstack(e, 1)!;
+	}
+	self.emit({ .op = EVAL_DECAL, .target = didx });
+}
+
 fn void? TexCompiler.emit_spatial_call(
 	&self,
 	lang::Expr* e,
@@ -4016,6 +4761,18 @@ fn void? TexCompiler.emit_scalar_call_or_pipe(
 			self.emit_cell_uv_call(e, args, has_piped, piped_expr, is_color: false)!;
 			return;
 
+		case "mask_ellipsoid":
+			self.emit_mask_ellipsoid_call(e, args, has_piped)!;
+			return;
+
+		case "mask_capsule":
+			self.emit_mask_capsule_call(e, args, has_piped)!;
+			return;
+
+		case "decal_proj":
+			self.emit_decal_proj_call(e, args, has_piped, piped_expr, is_color: false)!;
+			return;
+
 		case "sd_circle":
 		case "sd_box":
 		case "sd_polygon":
@@ -4393,6 +5150,11 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 						if (b.is_string)
 						{
 							self.fail_fmt(e, "String variable '%s' cannot be used in a scalar expression", e.name);
+							return TEX_COMPILE_ERROR~;
+						}
+						if (b.tuple_len > 0)
+						{
+							self.fail_fmt(e, "Tuple variable '%s' cannot be used in a scalar expression", e.name);
 							return TEX_COMPILE_ERROR~;
 						}
 						self.push_sstack(e, 1)!;
@@ -4809,6 +5571,10 @@ fn void? TexCompiler.emit_color_call_or_pipe(
 
 		case "cell_uv":
 			self.emit_cell_uv_call(e, args, has_piped, piped_expr, is_color: true)!;
+			return;
+
+		case "decal_proj":
+			self.emit_decal_proj_call(e, args, has_piped, piped_expr, is_color: true)!;
 			return;
 
 		case "metal_f0":
@@ -5816,6 +6582,7 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 	int img_base = (int)self.prog.images.len();
 	int warp_base = (int)self.prog.warps.len();
 	int scatter_base = (int)self.prog.scatters.len();
+	int decal_base = (int)self.prog.decals.len();
 	int pass_base = (int)self.prog.spatial_passes.len();
 	uint setup_base = (uint)self.prog.setup_ops.len();
 	int seed_bias = (int)(ext.seed - self.prog.seed);
@@ -5887,6 +6654,8 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 				op.target += img_base;
 			case EVAL_WARP:
 				op.target += warp_base;
+			case EVAL_DECAL:
+				op.target += decal_base;
 			case READ_BUF:
 				op.target += pass_base;
 			default:
@@ -5939,6 +6708,27 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 		self.prog.scatters.push(sc);
 	}
 
+	foreach (raw_d : ext.decals)
+	{
+		TexDecalDesc d = raw_d;
+		relocate_expr_ref(&d.target, code_base);
+		relocate_expr_ref(&d.pos_x, code_base);
+		relocate_expr_ref(&d.pos_y, code_base);
+		relocate_expr_ref(&d.pos_z, code_base);
+		relocate_expr_ref(&d.dir_x, code_base);
+		relocate_expr_ref(&d.dir_y, code_base);
+		relocate_expr_ref(&d.dir_z, code_base);
+		relocate_expr_ref(&d.up_x, code_base);
+		relocate_expr_ref(&d.up_y, code_base);
+		relocate_expr_ref(&d.up_z, code_base);
+		relocate_expr_ref(&d.size_x, code_base);
+		relocate_expr_ref(&d.size_y, code_base);
+		relocate_expr_ref(&d.depth, code_base);
+		relocate_expr_ref(&d.mirror_x, code_base);
+		if (d.kind == DECAL_IMAGE && d.image_idx >= 0) d.image_idx += img_base;
+		self.prog.decals.push(d);
+	}
+
 	foreach (raw_p : ext.spatial_passes)
 	{
 		TexSpatialPass sp = raw_p;
@@ -5965,6 +6755,7 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 			l.src_mat_reg = mreg_map[l.src_mat_reg < (uint)TEX_VM_MREG_CAP ? l.src_mat_reg : 0u];
 		}
 		if (l.kind == IMAGE) l.image_idx += (sz)img_base;
+		if (l.kind == DECAL_PROJ) l.decal_idx += decal_base;
 		relocate_color_val(&l.color_a, code_base);
 		relocate_color_val(&l.color_b, code_base);
 		relocate_expr_ref(&l.mask, code_base);
@@ -7647,6 +8438,89 @@ fn void? TexCompiler.compile_image_stage(&self, lang::Expr* e, lang::CallArg[] a
 	self.prog.layers.push(layer);
 }
 
+fn void? TexCompiler.compile_decal_proj_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	TexLayer layer = { .kind = DECAL_PROJ, .dst_mat_reg = dst_mreg };
+	DecalProjArgs da = {
+		.source_id = lang::NO_EXPR,
+		.pos_id = lang::NO_EXPR,
+		.dir_id = lang::NO_EXPR,
+		.up_id = lang::NO_EXPR,
+		.size_id = lang::NO_EXPR,
+		.depth_id = lang::NO_EXPR,
+		.mirror_id = lang::NO_EXPR,
+		.layer_id = lang::NO_EXPR,
+	};
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: da.source_id = arg.value;
+				case 1: da.pos_id = arg.value;
+				case 2: da.dir_id = arg.value;
+				case 3: da.up_id = arg.value;
+				case 4: da.size_id = arg.value;
+				case 5: da.depth_id = arg.value;
+				case 6: da.mirror_id = arg.value;
+				default:
+					self.fail(e, "Too many positional arguments to 'decal_proj'");
+					return TEX_COMPILE_ERROR~;
+			}
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "source":
+			case "src":
+			case "path":      da.source_id = arg.value;
+			case "pos":
+			case "center":    da.pos_id = arg.value;
+			case "dir":       da.dir_id = arg.value;
+			case "up":        da.up_id = arg.value;
+			case "size":      da.size_id = arg.value;
+			case "depth":     da.depth_id = arg.value;
+			case "mirror_x":
+			case "mirror":    da.mirror_id = arg.value;
+			case "layer":     da.layer_id = arg.value;
+			case "color":     layer.color_a = self.compile_color(arg.value)!;
+			case "rough":
+			case "roughness": layer.rough_a = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":  layer.metal = self.compile_scalar(arg.value)!;
+			case "bump":      layer.bump = self.compile_scalar(arg.value)!;
+			case "detail":
+			case "detail_bump":
+				layer.detail_bump = self.compile_scalar(arg.value)!;
+				self.prog.uses_detail_bump = true;
+			case "ao":        layer.ao = self.compile_scalar(arg.value)!;
+			case "clearcoat":
+				layer.clearcoat = self.compile_scalar(arg.value)!;
+				self.prog.uses_clearcoat = true;
+			case "clearcoat_rough":
+			case "clearcoat_roughness":
+				layer.clearcoat_rough = self.compile_scalar(arg.value)!;
+				self.prog.uses_clearcoat = true;
+			case "emissive":  layer.color_b = self.compile_color(arg.value)!;
+			case "emissive_strength":
+				layer.emissive_strength = self.compile_scalar(arg.value)!;
+			case "opacity":   layer.opacity = self.compile_scalar(arg.value)!;
+			case "mask":      layer.mask = self.compile_scalar(arg.value)!;
+			default:
+				self.fail_fmt(e, "Unknown decal_proj() stage argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	int didx = self.compile_decal_desc(e, &da, 2)!;
+	layer.decal_idx = didx;
+	self.prog.is_procedural = true;
+	self.prog.layers.push(layer);
+}
+
 fn void? TexCompiler.compile_double_sided_stage(&self, lang::Expr* e, lang::CallArg[] args)
 {
 	bool val = true;
@@ -8400,6 +9274,8 @@ fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, 
 		case "image":
 		case "tex":
 			self.compile_image_stage(e, args, dst_mreg)!;
+		case "decal_proj":
+			self.compile_decal_proj_stage(e, args, dst_mreg)!;
 		default:
 			if (try m = self.find_macro(callee))
 			{
