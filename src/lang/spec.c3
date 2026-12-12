@@ -12,11 +12,11 @@ const String SPEC_CORE =
 Conventions: right-handed Y-up (+Y up, +Z forward, +X right), 1.0 = 1 meter, angles in degrees.
 
 ## Statements
-  name = expr                       # bind variable or named scene part (_name stays temporary)
-  material name = expr              # define PBR material (or material name { ... } node graph)
-  def fn_name(a, b=1.0) = expr      # reusable parametric/shader macro (or { ... } block)
-  import "std/hardware.kiln"        # load shared macros/materials from std/ or relative path
-  expr                              # standalone call or command (del, checkpoint, rollback, undo)
+  name = expr                 # bind variable or named scene part (_name stays temporary)
+  material name = expr        # define PBR material (or material name { ... } node graph)
+  def fn_name(a, b=1.0) = expr # reusable parametric/shader macro (or { ... } block)
+  import "std/hardware.kiln"  # load shared macros/materials from std/ or relative path
+  expr                        # standalone call or command (del, checkpoint, rollback, undo)
 Statements end at newline or ';'. Comments start with '#'.
 
 ## Pipe Chains
@@ -165,22 +165,20 @@ const String SPEC_SELECTORS =
 Selectors work as bare identifiers, strings, or constructor calls in native Y-up coordinates.
 
 ## Face Selectors (extrude, inset, shell open=, mat/color faces=)
-  all                                         # every face
-  top / bottom                                # +Y / -Y facing (dot > 0.7)
-  front / back                                # +Z / -Z facing
-  right / left                                # +X / -X facing
-  sides                                       # non-top, non-bottom faces (|n.y| <= 0.7)
-  by_normal((nx, ny, nz), angle=30)           # faces within angle deg of normal (or nx, ny, nz)
+  all                                # every face
+  top / bottom / front / back / right / left # +/-Y, +/-Z, +/-X facing (dot > 0.7)
+  sides                              # non-top, non-bottom faces (|n.y| <= 0.7)
+  by_normal((nx, ny, nz), angle=30)  # faces within angle deg of normal (or nx, ny, nz)
   by_box((minx, miny, minz), (maxx, maxy, maxz)) # faces whose centroid lies inside AABB
-  by_mat(mat_or_name)                         # faces currently assigned a material or name
+  by_mat(mat_or_name)                # faces currently assigned a material or name
 
 ## Edge Selectors (bevel)
-  all                                         # every manifold edge
-  vertical / horizontal                       # |dy|/len > 0.7 or < 0.3
-  top_rim / bottom_rim                        # edges bordering top or bottom faces
-  outer_rim                                   # boundary + convex sharp edges (>= 30 deg)
-  sharp / "sharp:45" / sharp(deg=30)          # interior edges with dihedral >= deg
-  boundary                                    # open boundary edges (1 incident face)
+  all                                # every manifold edge
+  vertical / horizontal              # |dy|/len > 0.7 or < 0.3
+  top_rim / bottom_rim               # edges bordering top or bottom faces
+  outer_rim                          # boundary + convex sharp edges (>= 30 deg)
+  sharp / "sharp:45" / sharp(deg=30) # interior edges with dihedral >= deg
+  boundary                           # open boundary edges (1 incident face)
 
 ## Per-Face Material Assignment
   chassis | mat(glass, faces=front) | mat(trim, faces=by_box((-1,0,-1), (1,0.2,1)))
@@ -191,21 +189,20 @@ const String SPEC_CURVES =
 Curve evaluators return a list of 3-tuples (x, y, z) usable directly in sweep() or deform("curve").
 
 ## Curve Sampling
-  bezier(pts, segs=24)                        # arbitrary-degree De Casteljau Bezier (segs+1 pts)
-  spline(pts, segs=24, closed=false)          # centripetal Catmull-Rom spline (segs pts if closed)
+  bezier(pts, segs=24)               # arbitrary-degree De Casteljau Bezier (segs+1 pts)
+  spline(pts, segs=24, closed=false) # centripetal Catmull-Rom spline (segs pts if closed)
 
 ## Solid Builders (all watertight with automatic outward CCW winding)
-  extrude2d(outer, h0, h1, holes=[], axis=y)  # extrude 2D polygon + holes from h0 to h1
-  extrude2d(outer, height, holes=[], axis=y)  # 2-arg height shorthand (h0=0, h1=height)
-  lathe(profile, segs=32, angle=360, axis=y)  # revolve 2D (radius, height) list around axis
+  extrude2d(outer, h0, h1, holes=[], axis=y) # extrude 2D polygon + holes from h0 to h1
+  extrude2d(outer, height, holes=[], axis=y) # 2-arg height shorthand (h0=0, h1=height)
+  lathe(profile, segs=32, angle=360, axis=y) # revolve 2D (radius, height) list around axis
   loft(sections, closed_caps=true, closed_loop=false, axis=y)
-    # 2D form: sections = [(h0, pts2d_0), (h1, pts2d_1), ...] lifted along axis
-    # 3D form: sections = [pts3d_ring_0, pts3d_ring_1, ...] (auto-resampled & twist-aligned)
+    # 2D: [(h0, pts2d_0), ...] along axis; 3D: [pts3d_ring_0, ...] (auto-resampled & twist-aligned)
   sweep(profile, path, scale_end=1.0, twist=0.0, closed=false)
     # sweep 2D profile along 3D path using twist-free Bishop frames
 
 ## External Asset Import
-  load(path, weld=true, node="")              # load .glb/.gltf into PolyMesh; pipe into any op
+  load(path, weld=true, node="")     # load .glb/.gltf into PolyMesh; pipe into any op
   prop = load("base.glb") | scale(1.2) | bevel(sharp, 0.01)`;
 
 const String SPEC_DEFORM =
@@ -246,26 +243,28 @@ glTF 2.0 PBR (sRGB display colors; slot 0 is "default").
   material hull = preset("painted_metal", color="#3a4c5e", wear=.6, grime=.3)
 
 ## Base Stages
-  pbr(color, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, emissive_strength=, sheen=, sheen_rough=,
+  pbr(color, rough=, metal=, height=, bump=, normal=, normal_flip_y=, alpha=, ao=, emissive=, emissive_strength=, sheen=, sheen_rough=,
       clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=,
-      transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=1.5, unlit=false, seed=, ktx="auto|uastc|etc1s")
+      transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=1.5, unlit=false, double_sided=, seed=, ktx="auto|uastc|etc1s")
   preset(name, color=, rust=, wear=, grime=, scratches=, scale=, seed=, ktx=) # see "presets"
+  load_mat(path, albedo=, normal=, orm=, rough=, metal=, ao=, height=, emissive=, layer=0, mode="uv|triplanar",
+      uv_scale=, uv_offset=, uv_rot=, normal_flip_y=, normal_strength=1, double_sided=, tileable=true, ktx=) # file/dir/three.layers KTX2
 
-## Pipeline Stages (all accept optional mask=expr)
-  layer/coat(color=, rough=, metal=, height=, bump=, alpha=, ao=, emissive=, sheen=, clearcoat=, anisotropy=, specular=, transmission=, thickness=, mask=)
+## Pipeline Stages (optional mask=expr)
+  layer/coat(color=, rough=, metal=, height=, bump=, normal=, normal_flip_y=, alpha=, ao=, emissive=, sheen=, clearcoat=, anisotropy=, specular=, transmission=, thickness=, mask=)
   bump(amount, mask=) | stripe(axis=by, pos=.5, width=.1, soft=.008, color=, rough=, metal=, bump=, emissive=, mask=)
   weave(scale=24, color_a=, color_b=, rough_a=, rough_b=, metal=, bump=, mask=)
   checker(scale=8, color_a=, color_b=, rough=, rough_b=, metal=, bump=, mask=)
   bricks(scale=6, mortar=.08, vary=.08, color=, mortar_color=, rough=, metal=, bump=, mask=)
   hex(scale=12, gap=.08, color=, gap_color=, rough=, metal=, bump=, mask=)
   panel_lines(scale=3, width=.02, depth=.18, vary=.05, color=, rough=, metal=, mask=)
-  image/tex(path, scale=1, strength=1, rough=, metal=, bump=0, mask=1) # triplanar PNG/JPEG
-  emissive(color, strength=1, mask=) | alpha(value, mask=) # HDR glow (>1) / opacity [0,1]
+  image/tex(path, scale=1, strength=1, rough=, metal=, bump=0, mode="triplanar|uv", layer=0, mask=1) # PNG/JPG/KTX2
+  emissive(color, strength=1, mask=) | alpha(value, mask=) # HDR glow (>1) / opacity
   sheen(color, rough=.5, mask=) | clearcoat(factor=1, rough=.08, bump=0, mask=)
-  anisotropy(strength=.6, rot=0, mask=) | specular(factor=1, color="#fff", ior=, mask=) # rot in deg
+  anisotropy(strength=.6, rot=0, mask=) | specular(factor=1, color="#fff", ior=, mask=)
   transmission(factor=1, ior=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, mask=)
   volume(thickness=.1, attenuation_color=, attenuation_dist=, dispersion=, mask=)
-  ior(value) | dispersion(value) | unlit(flag=true) # ior>=1, dispersion>=0, shadeless
+  ior(val) | dispersion(val) | unlit(b=true) | double_sided(b=true)
 
 ## Context & 3D Noises
   Vars: x,y,z, bx,by,bz (0..1, by=Y), nx/ny/nz, bent_nx/ny/nz, ao, thickness, edge_wear (wear), cavity, curvature (curv), u,v
@@ -274,8 +273,7 @@ glTF 2.0 PBR (sRGB display colors; slot 0 is "default").
           cell_id(s=4), drips(s=4,length=1), brushed(sx,sy,sz), scratches(s,...), fibers(s,...)
 
 ## Flat Modifiers & Assignment
-  color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | sheen(c,r) | clearcoat(f,r) | anisotropy(s,rot)
-    | specular(f,c) | transmission(t) | volume(th) | dispersion(d) | ior(n) | unlit(b) | double_sided(true)
+  color("#rrggbb")|metallic(m)|roughness(r)|alpha(a)|sheen(c,r)|clearcoat(f,r)|anisotropy(s,rot)|specular(f,c)|transmission(t)|volume(th)|dispersion(d)|ior(n)|unlit(b)|double_sided(b)
   mesh | mat(crate) | mat(preset("weathered_copper") | hex(scale=12)) | color("#cc3322", faces=top)
   Node graphs ("tex_nodes"): material name { ... } / def fn(...) { ... }`;
 
@@ -314,9 +312,9 @@ warp(field|dx,dy,dz,intensity=.05) dir_warp(field,dir=(0,-1,0),intensity=.08) sl
 blur(radius=2) sharpen(radius=2,amount=1) bevel_map(mask,radius=3) height_curv(h,radius=3,strength=1) height_ao(h,radius=4,strength=1)#HBAO
 dir_blur(x,angle=0,radius=6) edge_detect(x,width=2,threshold=.15,strength=1) dilate/erode(x,radius=3) buffer(x)#tile-warp cache
 ## Tile & Blend
-pbr/preset(...,tileable=true,uv_scale=,uv_offset=,uv_rot=,ktx=)|tile(scale=,offset=,rot=,seamless=true)|uv_transform(...)
-image_gray(path,scale=1,channel="luma|r|g|b|a",mode="triplanar|uv") image_color(path,scale=1,mode=)
-Vars: contact_ao,bent_nx/ny/nz,thickness; ao_in_albedo(1-metal)
+pbr/preset/load_mat(...,tileable=,uv_scale=,uv_offset=,uv_rot=,ktx=)|tile(scale=,offset=,rot=,seamless=)|uv_transform(...)
+image_{gray(p,s=1,channel=),color(p,s=1),normal(p,s=1,flip_y=0)}(...,mode="triplanar|uv",layer=0)#PNG/JPG/KTX2
+Vars: contact_ao,bent_nx/ny/nz,thickness; ao_in_albedo(1-metal); normal=,normal_flip_y=
 layer/mat_blend(...,blend="normal|height",height_contrast=.75,height_offset=0,opacity=1,color_blend=,rough_blend=,height_blend="replace|add|max|min")`;
 
 const String SPEC_PRESETS =

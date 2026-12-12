@@ -2959,7 +2959,12 @@ fn bool try_value_to_tex_binding(String name, Value* v, tex::TexBinding* out) @l
 				};
 				return true;
 			}
-			return false;
+			*out = {
+				.name = name,
+				.is_string = true,
+				.str_val = v.str,
+			};
+			return true;
 
 		case TUPLE:
 			if (v.elems == null) return false;
@@ -3120,7 +3125,7 @@ fn bool expr_starts_with_tex_base(
 	if (cur.kind == BLOCK) return true;
 	if (cur.kind == CALL)
 	{
-		if (cur.call.callee == "pbr" || cur.call.callee == "preset" || cur.call.callee == "mat_blend")
+		if (cur.call.callee == "pbr" || cur.call.callee == "preset" || cur.call.callee == "mat_blend" || cur.call.callee == "load_mat")
 		{
 			return true;
 		}
@@ -3192,7 +3197,7 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 
 	if (cur.kind == CALL)
 	{
-		if (cur.call.callee == "mat_blend") return true;
+		if (cur.call.callee == "mat_blend" || cur.call.callee == "load_mat") return true;
 		CallArg[] base_args = prog.call_arg_slice(cur.call.arg_start, cur.call.arg_count);
 		if (cur.call.callee == "preset")
 		{
@@ -3229,6 +3234,9 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 					case "detail":
 					case "detail_bump":
 					case "clearcoat_bump":
+					case "normal":
+					case "normal_map":
+					case "normal_flip_y":
 					case "normal_strength":
 					case "tileable":
 					case "uv_scale":
@@ -3267,7 +3275,7 @@ fn MaterialDef material_def_from_tex_program(String name, tex::TexProgram* prog)
 		.roughness = s.roughness,
 		.emissive = s.emissive,
 		.emissive_strength = s.emissive_strength,
-		.double_sided = false,
+		.double_sided = prog.double_sided,
 		.sheen_color = s.sheen_color,
 		.sheen_roughness = s.sheen_roughness,
 		.clearcoat = s.clearcoat,

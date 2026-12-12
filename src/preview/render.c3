@@ -427,7 +427,7 @@ fn void append_trimesh_geometry(
 	Vec3d pivot,
 	int part_id,
 	tex::BakedPart* baked_part,
-	tex::BakedPbrTextures* shared_atlas = null) @private
+	tex::BakedScene* baked_scene = null) @private
 {
 	if (tri.indices.len() < 3 || tri.positions.len() == 0) return;
 
@@ -460,8 +460,8 @@ fn void append_trimesh_geometry(
 		geom.indices.push(tri.indices[t * 3 + 2] + base_vert);
 		geom.tri_materials.push(mid);
 		geom.tri_part_ids.push(part_id);
-		tex::BakedPbrTextures* btex = shared_atlas != null
-			? shared_atlas
+		tex::BakedPbrTextures* btex = baked_scene != null
+			? baked_scene.find_texture_for(baked_part, mid)
 			: (baked_part != null ? (baked_part.find_texture(mid) ?? null) : null);
 		geom.tri_textures.push(btex);
 	}
@@ -488,12 +488,11 @@ fn RenderGeometry? build_render_geometry(
 
 	if (baked != null)
 	{
-		tex::BakedPbrTextures* shared_atlas = baked.has_shared_atlas ? &baked.shared_atlas : null;
 		for (sz i = 0; i < baked.parts.len(); i++)
 		{
 			tex::BakedPart* bpart = baked.parts.get_ref(i);
 			if (part_name.len > 0 && bpart.part_name != part_name) continue;
-			append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)i, bpart, shared_atlas);
+			append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)i, bpart, baked);
 		}
 	}
 	else
@@ -849,14 +848,16 @@ fn Vec3f sample_world_normal_from(
 	Vec3f normal,
 	Vec3f tan_xyz,
 	float tan_w,
-	bool flipped) @private @inline
+	bool flipped,
+	float normal_scale = 1.0f) @private @inline
 {
 	if (w == 0 || h == 0 || norm_buf.len < (sz)w * (sz)h * 3) return normal;
 	Vec3f n_raw = sample_rgb_bilinear(norm_buf, w, h, uv, wrap);
+	float sc = normal_scale > 0.0f ? normal_scale : 1.0f;
 	Vec3f tn = kmath::vec3f_safe_norm({
-		n_raw.x * 2.0f - 1.0f,
-		n_raw.y * 2.0f - 1.0f,
-		n_raw.z * 2.0f - 1.0f,
+		(n_raw.x * 2.0f - 1.0f) * sc,
+		(n_raw.y * 2.0f - 1.0f) * sc,
+		math::max(0.05f, n_raw.z * 2.0f - 1.0f),
 	});
 	if (tn.dot(tn) < 0.5f) return normal;
 
@@ -877,8 +878,23 @@ fn Vec3f sample_world_normal(
 	float tan_w,
 	bool flipped) @private @inline
 {
+	if (btex.omit_normal || btex.normal_rgb.len < (sz)btex.width * (sz)btex.height * 3) return normal;
+	float sc = btex.direct_normal_scale > 0.0f ? btex.direct_normal_scale : 1.0f;
 	return sample_world_normal_from(
-		btex.normal_rgb, btex.width, btex.height, uv, wrap, normal, tan_xyz, tan_w, flipped);
+		btex.normal_rgb, btex.width, btex.height, uv, wrap, normal, tan_xyz, tan_w, flipped, sc);
+}
+
+fn Vec3f sample_btex_orm(tex::BakedPbrTextures* btex, Vec2f uv, bool wrap) @private @inline
+{
+	if (btex.omit_orm || btex.orm_rgb.len < (sz)btex.width * (sz)btex.height * 3)
+	{
+		return {
+			1.0f,
+			math::clamp(btex.direct_roughness, 0.02f, 1.0f),
+			math::clamp(btex.direct_metallic, 0.0f, 1.0f),
+		};
+	}
+	return sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, uv, wrap);
 }
 
 fn Vec3f aces_tonemap(Vec3f x) @private @inline
@@ -1209,7 +1225,7 @@ fn Vec3f shade_fragment(
 			}
 
 			Vec4f alb_srgb = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, tuv, wrap);
-			Vec3f orm = sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, tuv, wrap);
+			Vec3f orm = sample_btex_orm(btex, tuv, wrap);
 			Vec3f world_n = sample_world_normal(btex, tuv, wrap, normal, tan_xyz, tan_w, flipped);
 
 			Vec3f lin_albedo = {
@@ -1421,19 +1437,19 @@ fn Vec3f shade_fragment(
 
 		case ROUGHNESS:
 			float r = btex != null
-				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, tuv, wrap).y
+				? sample_btex_orm(btex, tuv, wrap).y
 				: mat.raw_roughness;
 			return { r, r, r };
 
 		case METALLIC:
 			float m = btex != null
-				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, tuv, wrap).z
+				? sample_btex_orm(btex, tuv, wrap).z
 				: mat.metallic;
 			return { m, m, m };
 
 		case AO:
 			float ao = btex != null
-				? sample_rgb_bilinear(btex.orm_rgb, btex.width, btex.height, tuv, wrap).x
+				? sample_btex_orm(btex, tuv, wrap).x
 				: 1.0f;
 			return { ao, ao, ao };
 

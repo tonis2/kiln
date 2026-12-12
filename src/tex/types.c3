@@ -27,6 +27,8 @@ struct BakedMaps
 	float[] cavity;         // concave crease + negative curvature + tight crevice mask in `[0, 1]`
 	float[] curvature;      // signed multi-scale geometric mean curvature in `[-1, 1]` (+ convex, - concave)
 	uint[] mat_id;          // source material slot index per texel (used by single-atlas baking)
+	Vec2f[] src_uv;         // optional pre-atlas source UV coordinates for resampling UV-mapped textures
+	Vec4f[] src_tangent;    // optional pre-atlas source tangent basis for normal-map reprojection
 	bool[] valid;           // true where at least one UV triangle covered the texel
 	bool has_thickness;     // true when `thickness` was raytraced during bake
 	Vec3f bbox_size;        // world AABB extent (used to calibrate fallback bump step)
@@ -57,13 +59,14 @@ struct EvalCtx
 	bool tile_mode;         // true during tileable synthesis so VM calls periodic `*_tile` noises & patterns
 }
 
-<* Owned 8-bit sRGB RGBA image stored inside a `TexProgram` for triplanar texture sampling. *>
+<* Owned 8-bit RGBA image stored inside a `TexProgram` for triplanar/UV sampling and direct passthrough. *>
 struct TexImage
 {
-	Allocator allocator;    // owner of `rgba`
+	Allocator allocator;    // owner of `rgba` and optional `raw_ktx2`
 	uint width;             // image width in pixels
 	uint height;            // image height in pixels
-	char[] rgba;            // display sRGB RGBA8 (`width * height * 4`)
+	char[] rgba;            // 8-bit RGBA8 pixels (`width * height * 4`)
+	char[] raw_ktx2;        // optional single-layer 2D KTX2 bytes for lossless glTF passthrough
 }
 
 <* Single-sample procedural PBR surface output before PNG packing. *>
@@ -77,6 +80,8 @@ struct PbrSample
 	float height;               // scalar micro-height feeding finite-difference tangent normal map
 	float detail_bump;          // high-frequency micro-detail bump combined over macro `height` normal via RNM
 	float normal_strength;      // per-texel normal map strength multiplier (`<= 0` or default `1.0`)
+	Vec3f tangent_normal;       // explicit OpenGL tangent-space unit normal from `normal=` map
+	bool has_tangent_normal;    // true when a stage supplied an explicit tangent-space normal map
 	Vec3f emissive;             // display sRGB emissive color in `[0, 1]`
 	float emissive_strength;    // emissive multiplier (`0` when unlit)
 	Vec3f sheen_color;          // display sRGB sheen color in `[0, 1]` (`{0, 0, 0}` disables sheen)
@@ -155,6 +160,16 @@ struct BakedPbrTextures
 	char[] transmission_volume_rgb; // optional shared linear RGB8 (`R`=transmission, `G`=normalized thickness, `B=0`)
 	float dispersion;           // `>= 0` (`> 1e-5` emits `KHR_materials_dispersion`)
 	bool double_sided;          // true if any baked source material requested double-sided rendering
+	bool is_direct;             // true when sourced directly from unmodified pre-made textures (`load_mat`)
+	bool omit_normal;           // true when a direct material has no normal map (skip emitting flat purple map)
+	bool omit_orm;              // true when a direct material has no ORM/rough/metal/AO map (use scalar factors)
+	float direct_roughness;     // glTF `roughnessFactor` when `omit_orm` is true
+	float direct_metallic;      // glTF `metallicFactor` when `omit_orm` is true
+	float direct_normal_scale;  // glTF `normalTexture.scale` (`<= 0` -> `1.0`)
+	char[] raw_albedo_ktx2;     // optional verbatim single-layer KTX2 albedo blob for zero-recompression export
+	char[] raw_orm_ktx2;        // optional verbatim single-layer KTX2 ORM blob
+	char[] raw_normal_ktx2;     // optional verbatim single-layer KTX2 normal blob
+	char[] raw_emissive_ktx2;   // optional verbatim single-layer KTX2 emissive blob
 }
 
 <*
@@ -215,6 +230,8 @@ fn void BakedMaps.free(&self)
 	if (self.cavity.len > 0) alloc::free(self.allocator, self.cavity);
 	if (self.curvature.len > 0) alloc::free(self.allocator, self.curvature);
 	if (self.mat_id.len > 0) alloc::free(self.allocator, self.mat_id);
+	if (self.src_uv.len > 0) alloc::free(self.allocator, self.src_uv);
+	if (self.src_tangent.len > 0) alloc::free(self.allocator, self.src_tangent);
 	if (self.valid.len > 0) alloc::free(self.allocator, self.valid);
 	*self = {};
 }
@@ -230,11 +247,18 @@ fn TexImage TexImage.clone(&self, Allocator allocator)
 	if (self.width == 0 || self.height == 0 || self.rgba.len == 0) return {};
 	char[] copy = alloc::new_array(allocator, char, self.rgba.len);
 	copy[..] = self.rgba[..];
+	char[] ktx_copy;
+	if (self.raw_ktx2.len > 0)
+	{
+		ktx_copy = alloc::new_array(allocator, char, self.raw_ktx2.len);
+		ktx_copy[..] = self.raw_ktx2[..];
+	}
 	return {
 		.allocator = allocator,
 		.width = self.width,
 		.height = self.height,
 		.rgba = copy,
+		.raw_ktx2 = ktx_copy,
 	};
 }
 
@@ -244,7 +268,11 @@ fn TexImage TexImage.clone(&self, Allocator allocator)
 *>
 fn void TexImage.free(&self)
 {
-	if (self.allocator != null && self.rgba.len > 0) alloc::free(self.allocator, self.rgba);
+	if (self.allocator != null)
+	{
+		if (self.rgba.len > 0) alloc::free(self.allocator, self.rgba);
+		if (self.raw_ktx2.len > 0) alloc::free(self.allocator, self.raw_ktx2);
+	}
 	*self = {};
 }
 
@@ -307,6 +335,10 @@ fn void BakedPbrTextures.free(&self)
 	if (self.anisotropy_rgb.len > 0) alloc::free(self.allocator, self.anisotropy_rgb);
 	if (self.specular_rgba.len > 0) alloc::free(self.allocator, self.specular_rgba);
 	if (self.transmission_volume_rgb.len > 0) alloc::free(self.allocator, self.transmission_volume_rgb);
+	if (self.raw_albedo_ktx2.len > 0) alloc::free(self.allocator, self.raw_albedo_ktx2);
+	if (self.raw_orm_ktx2.len > 0) alloc::free(self.allocator, self.raw_orm_ktx2);
+	if (self.raw_normal_ktx2.len > 0) alloc::free(self.allocator, self.raw_normal_ktx2);
+	if (self.raw_emissive_ktx2.len > 0) alloc::free(self.allocator, self.raw_emissive_ktx2);
 	*self = {};
 }
 
@@ -325,6 +357,8 @@ fn PbrSample default_pbr_sample() @inline
 		.height = 0.0f,
 		.detail_bump = 0.0f,
 		.normal_strength = 1.0f,
+		.tangent_normal = { 0.0f, 0.0f, 1.0f },
+		.has_tangent_normal = false,
 		.emissive = { 0, 0, 0 },
 		.emissive_strength = 0.0f,
 		.anisotropy = 0.0f,

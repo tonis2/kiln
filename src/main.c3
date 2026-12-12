@@ -289,6 +289,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	bool cull_hidden = false;
 	bool quantize = false;
 	bool single_atlas = false;
+	bool textures_explicit = false;
 
 	for (sz i = 0; i < sub_args.len; i++)
 	{
@@ -432,6 +433,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			String? val = take_flag_value(sub_args, &i, "--textures");
 			if (catch val) return 1;
 			textures_str = val;
+			textures_explicit = true;
 		}
 		else if (arg == "--ktx-quality")
 		{
@@ -576,6 +578,23 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		baked = b_res;
 		has_baked = true;
 	}
+	else if (tex::scene_has_direct_textures(&ev.scene, &ev.tex_programs, part_name))
+	{
+		tex::SceneBakeOptions direct_opts = {
+			.part_name = part_name,
+			.merge_all = merge,
+			.cull_hidden = cull_hidden,
+			.lods = lods,
+		};
+		tex::BakedScene? d_res = tex::build_direct_scene(&ev.scene, &ev.tex_programs, direct_opts, mem);
+		if (catch err = d_res)
+		{
+			io::eprintfn("error: failed to prepare direct textures for '%s': %s", input_path, err);
+			return 1;
+		}
+		baked = d_res;
+		has_baked = true;
+	}
 
 	if (out_path.len > 0)
 	{
@@ -592,6 +611,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 				.cull_hidden = cull_hidden,
 				.quantize = quantize,
 				.lods = lods,
+				.disable_ktx_passthrough = (textures_explicit && tex_format == PNG),
 			}
 		);
 		if (catch err = stats)

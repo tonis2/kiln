@@ -113,6 +113,7 @@ struct SynthWorkerJob @private
 	float[] height_buf;
 	float[] detail_buf;
 	float[] norm_str_buf;
+	Vec3f[] map_normal_buf;
 	float[] cc_bump_buf;
 	float[] trans_buf;
 	float[] thick_buf;
@@ -253,6 +254,57 @@ fn bool texel_continuous_mat(
 	return texel_continuous(maps, nb_idx, pos_c, n_c, min_dist_sq, max_dist_sq);
 }
 
+fn Vec2f apply_prog_uv_transform(Vec2f uv, TexProgram* prog) @private @inline
+{
+	Vec2f sc = (prog.uv_scale.x != 0.0f || prog.uv_scale.y != 0.0f) ? prog.uv_scale : (Vec2f){ 1.0f, 1.0f };
+	float su = uv.x * sc.x;
+	float sv = uv.y * sc.y;
+	if (prog.uv_rot != 0.0f)
+	{
+		float c = math::cos(prog.uv_rot);
+		float s = math::sin(prog.uv_rot);
+		return { su * c + sv * s + prog.uv_offset.x, -su * s + sv * c + prog.uv_offset.y };
+	}
+	return { su + prog.uv_offset.x, sv + prog.uv_offset.y };
+}
+
+fn Vec3f reproject_tangent_normal(
+	Vec3f n_src,
+	Vec3f surf_n,
+	Vec4f src_t4,
+	Vec4f dst_t4,
+	float uv_rot) @private @inline
+{
+	Vec3f rn = n_src;
+	if (uv_rot != 0.0f)
+	{
+		float c = math::cos(uv_rot);
+		float s = math::sin(uv_rot);
+		// Inverse-rotate the sampled tangent XY to align back with unrotated source UV axes.
+		rn = { n_src.x * c - n_src.y * s, n_src.x * s + n_src.y * c, n_src.z };
+	}
+
+	Vec3f st_raw = { src_t4.x, src_t4.y, src_t4.z };
+	Vec3f st = kmath::vec3f_safe_norm(st_raw - surf_n * surf_n.dot(st_raw));
+	if (st.dot(st) < 0.5f) st = build_fallback_tangent(surf_n);
+	float s_sign = src_t4.w < 0.0f ? -1.0f : 1.0f;
+	Vec3f sb = kmath::vec3f_safe_norm(surf_n.cross(st) * s_sign);
+
+	Vec3f dt_raw = { dst_t4.x, dst_t4.y, dst_t4.z };
+	Vec3f dt = kmath::vec3f_safe_norm(dt_raw - surf_n * surf_n.dot(dt_raw));
+	if (dt.dot(dt) < 0.5f) dt = build_fallback_tangent(surf_n);
+	float d_sign = dst_t4.w < 0.0f ? -1.0f : 1.0f;
+	Vec3f db = kmath::vec3f_safe_norm(surf_n.cross(dt) * d_sign);
+
+	Vec3f n_world = kmath::vec3f_safe_norm(st * rn.x + sb * rn.y + surf_n * rn.z);
+	if (n_world.dot(n_world) < 0.5f) return { 0.0f, 0.0f, 1.0f };
+
+	Vec3f out = { n_world.dot(dt), n_world.dot(db), math::max(0.05f, n_world.dot(surf_n)) };
+	out = kmath::vec3f_safe_norm(out);
+	if (out.dot(out) < 0.5f) return { 0.0f, 0.0f, 1.0f };
+	return out;
+}
+
 fn void synth_surface_range(SynthWorkerJob* job) @private
 {
 	BakedMaps* maps = job.maps;
@@ -323,6 +375,7 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 				if (is_proc) job.height_buf[idx] = 0.0f;
 				if (job.detail_buf.len > 0) job.detail_buf[idx] = 0.0f;
 				if (job.norm_str_buf.len > 0) job.norm_str_buf[idx] = 1.0f;
+				if (job.map_normal_buf.len > 0) job.map_normal_buf[idx] = { 0.0f, 0.0f, 1.0f };
 				if (job.sheen_rgba.len > 0)
 				{
 					job.sheen_rgba[o4 + 0] = 0;
@@ -359,7 +412,15 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 			if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
 
 			TexProgram* prog = job.prog_for(idx);
-			EvalCtx ctx = build_eval_ctx(maps, idx, count, ((float)x + 0.5f) * inv_w, v, n, job.spatial_for(idx));
+			float sample_u = ((float)x + 0.5f) * inv_w;
+			float sample_v = v;
+			if (maps.src_uv.len >= count && prog.uses_uv_images)
+			{
+				Vec2f tuv = apply_prog_uv_transform(maps.src_uv[idx], prog);
+				sample_u = tuv.x;
+				sample_v = tuv.y;
+			}
+			EvalCtx ctx = build_eval_ctx(maps, idx, count, sample_u, sample_v, n, job.spatial_for(idx));
 			PbrSample center = prog.eval(&ctx);
 
 			char alpha_u8 = float_to_u8(center.alpha);
@@ -399,11 +460,33 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 				if (job.detail_buf.len > 0) job.detail_buf[idx] = center.detail_bump;
 				if (job.norm_str_buf.len > 0) job.norm_str_buf[idx] = math::clamp(center.normal_strength, 0.0f, 8.0f);
 			}
-			else
+			else if (job.map_normal_buf.len == 0)
 			{
 				job.normal_rgb[o3 + 0] = 128;
 				job.normal_rgb[o3 + 1] = 128;
 				job.normal_rgb[o3 + 2] = 255;
+			}
+			if (job.map_normal_buf.len > 0)
+			{
+				if (center.has_tangent_normal)
+				{
+					float ns = math::clamp(center.normal_strength, 0.0f, 8.0f);
+					Vec3f mn = kmath::vec3f_safe_norm({
+						center.tangent_normal.x * ns,
+						center.tangent_normal.y * ns,
+						math::max(0.05f, center.tangent_normal.z),
+					});
+					if (mn.dot(mn) < 0.5f) mn = { 0.0f, 0.0f, 1.0f };
+					if (maps.src_tangent.len >= count && prog.uses_uv_images)
+					{
+						mn = reproject_tangent_normal(mn, n, maps.src_tangent[idx], maps.tangent[idx], prog.uv_rot);
+					}
+					job.map_normal_buf[idx] = mn;
+				}
+				else
+				{
+					job.map_normal_buf[idx] = { 0.0f, 0.0f, 1.0f };
+				}
 			}
 
 			Vec3f hdr = center.emissive * math::max(0.0f, center.emissive_strength);
@@ -729,13 +812,17 @@ fn void synth_texel_normals(
 	Vec3f* out_base,
 	Vec3f* out_cc) @private
 {
-	*out_base = { 0.0f, 0.0f, 1.0f };
+	*out_base = job.map_normal_buf.len > 0 ? job.map_normal_buf[idx] : (Vec3f){ 0.0f, 0.0f, 1.0f };
 	*out_cc = { 0.0f, 0.0f, 1.0f };
 
 	float local_scale = job.normal_scale * (job.norm_str_buf.len > 0 ? job.norm_str_buf[idx] : 1.0f);
 	bool do_base = job.height_buf.len > 0 && local_scale > 1e-6f;
 	bool do_cc = job.clearcoat_normal_rgb.len > 0 && job.normal_scale > 1e-6f;
 	if (!do_base && !do_cc) return;
+
+	Vec3f base_map_n = *out_base;
+	bool has_map_n = job.map_normal_buf.len > 0
+		&& (math::abs(base_map_n.x) > 1e-5f || math::abs(base_map_n.y) > 1e-5f || base_map_n.z < 0.99999f);
 
 	BakedMaps* maps = job.maps;
 	uint w = maps.width;
@@ -748,15 +835,13 @@ fn void synth_texel_normals(
 		if (do_base)
 		{
 			Vec3f n_macro = sample_buf_normal_tile_scharr(job.height_buf, x, y, w, h, inv_texel_m, local_scale);
+			Vec3f n_proc = n_macro;
 			if (has_detail)
 			{
 				Vec3f n_detail = sample_buf_normal_tile_scharr(job.detail_buf, x, y, w, h, inv_texel_m, local_scale * 1.15f);
-				*out_base = combine_normals_rnm(n_macro, n_detail);
+				n_proc = combine_normals_rnm(n_macro, n_detail);
 			}
-			else
-			{
-				*out_base = n_macro;
-			}
+			*out_base = has_map_n ? combine_normals_rnm(base_map_n, n_proc) : n_proc;
 		}
 		if (do_cc)
 		{
@@ -821,17 +906,15 @@ fn void synth_texel_normals(
 					Vec3f n_macro = sample_buf_normal_interior(
 						job.height_buf, i_l, i_r, i_u, i_d, use_scharr, i_ul, i_ur, i_dl, i_dr,
 						a, bv, c, d, inv_det, local_scale);
+					Vec3f n_proc = n_macro;
 					if (has_detail)
 					{
 						Vec3f n_detail = sample_buf_normal_interior(
 							job.detail_buf, i_l, i_r, i_u, i_d, use_scharr, i_ul, i_ur, i_dl, i_dr,
 							a, bv, c, d, inv_det, local_scale * 1.15f);
-						*out_base = combine_normals_rnm(n_macro, n_detail);
+						n_proc = combine_normals_rnm(n_macro, n_detail);
 					}
-					else
-					{
-						*out_base = n_macro;
-					}
+					*out_base = has_map_n ? combine_normals_rnm(base_map_n, n_proc) : n_proc;
 				}
 				if (do_cc)
 				{
@@ -876,17 +959,15 @@ fn void synth_texel_normals(
 		float dh_dt = (s_tp.height - s_tm.height) * inv_2eps;
 		float dh_db = (s_bp.height - s_bm.height) * inv_2eps;
 		Vec3f n_macro = gradient_to_tangent_normal(dh_dt, dh_db, local_scale);
+		Vec3f n_proc = n_macro;
 		if (has_detail)
 		{
 			float dd_dt = (s_tp.detail_bump - s_tm.detail_bump) * inv_2eps;
 			float dd_db = (s_bp.detail_bump - s_bm.detail_bump) * inv_2eps;
 			Vec3f n_detail = gradient_to_tangent_normal(dd_dt, dd_db, local_scale * 1.15f);
-			*out_base = combine_normals_rnm(n_macro, n_detail);
+			n_proc = combine_normals_rnm(n_macro, n_detail);
 		}
-		else
-		{
-			*out_base = n_macro;
-		}
+		*out_base = has_map_n ? combine_normals_rnm(base_map_n, n_proc) : n_proc;
 	}
 
 	if (do_cc)
@@ -905,7 +986,7 @@ fn void synth_normals_range(SynthWorkerJob* job) @private
 	sz count = (sz)w * (sz)h;
 	float inv_w = 1.0f / (float)w;
 	float inv_h = 1.0f / (float)h;
-	bool write_base = job.height_buf.len > 0;
+	bool write_base = job.height_buf.len > 0 || job.map_normal_buf.len > 0;
 	bool write_cc = job.clearcoat_normal_rgb.len > 0;
 	bool local_has_cc_norm = false;
 
@@ -1388,6 +1469,8 @@ fn BakedPbrTextures synthesize_pbr_impl(
 	bool saw_any_prog = false;
 	KtxHint eff_ktx_hint = AUTO;
 
+	bool any_normal_map = false;
+	bool any_double_sided = false;
 	sz scan_count = is_atlas ? progs_by_mat.len : 1;
 	for (sz pi = 0; pi < scan_count; pi++)
 	{
@@ -1398,6 +1481,8 @@ fn BakedPbrTextures synthesize_pbr_impl(
 		if (p.is_procedural) any_proc = true;
 		if (p.uses_detail_bump) any_detail = true;
 		if (p.uses_normal_strength) any_norm_str = true;
+		if (p.uses_normal_map) any_normal_map = true;
+		if (p.double_sided) any_double_sided = true;
 		if (p.uses_sheen || hp) may_sheen = true;
 		if (p.uses_clearcoat || hp) may_clearcoat = true;
 		if (p.uses_clearcoat_bump || hp) may_cc_bump = true;
@@ -1432,6 +1517,8 @@ fn BakedPbrTextures synthesize_pbr_impl(
 	}
 	if (!saw_any_prog) all_unlit = false;
 
+	bool baked_src_uv = !is_atlas && !maps.tile_mode && maps.src_uv.len >= count && prog.uses_uv_images;
+	bool emit_uv_xform = !is_atlas && !baked_src_uv;
 	BakedPbrTextures out = {
 		.allocator = allocator,
 		.width = w,
@@ -1440,11 +1527,11 @@ fn BakedPbrTextures synthesize_pbr_impl(
 		.orm_rgb = alloc::new_array(allocator, char, count * 3),
 		.normal_rgb = alloc::new_array(allocator, char, count * 3),
 		.tileable = !is_atlas && (prog.tileable || maps.tile_mode),
-		.uv_scale = (!is_atlas && (prog.uv_scale.x != 0.0f || prog.uv_scale.y != 0.0f))
+		.uv_scale = (emit_uv_xform && (prog.uv_scale.x != 0.0f || prog.uv_scale.y != 0.0f))
 			? prog.uv_scale
 			: (Vec2f){ 1.0f, 1.0f },
-		.uv_offset = is_atlas ? (Vec2f){ 0.0f, 0.0f } : prog.uv_offset,
-		.uv_rot = is_atlas ? 0.0f : prog.uv_rot,
+		.uv_offset = emit_uv_xform ? prog.uv_offset : (Vec2f){ 0.0f, 0.0f },
+		.uv_rot = emit_uv_xform ? prog.uv_rot : 0.0f,
 		.ktx_hint = eff_ktx_hint,
 		.has_ior = has_ior,
 		.ior = eff_ior,
@@ -1453,6 +1540,7 @@ fn BakedPbrTextures synthesize_pbr_impl(
 		.specular_color_factor = { 1.0f, 1.0f, 1.0f },
 		.attenuation_color = { 1.0f, 1.0f, 1.0f },
 		.dispersion = eff_dispersion,
+		.double_sided = any_double_sided,
 	};
 
 	Vec3f[] hdr_emissive = alloc::new_array(allocator, Vec3f, count);
@@ -1470,6 +1558,7 @@ fn BakedPbrTextures synthesize_pbr_impl(
 	float[] height_buf;
 	float[] detail_buf;
 	float[] norm_str_buf;
+	Vec3f[] map_normal_buf;
 	float[] cc_bump_buf;
 	float[] trans_buf;
 	float[] thick_buf;
@@ -1479,12 +1568,14 @@ fn BakedPbrTextures synthesize_pbr_impl(
 		if (any_detail) detail_buf = alloc::new_array(allocator, float, count);
 		if (any_norm_str) norm_str_buf = alloc::new_array(allocator, float, count);
 	}
+	if (any_normal_map) map_normal_buf = alloc::new_array(allocator, Vec3f, count);
 	if (may_cc_bump) cc_bump_buf = alloc::new_array(allocator, float, count);
 	if (may_trans) trans_buf = alloc::new_array(allocator, float, count);
 	if (may_vol) thick_buf = alloc::new_array(allocator, float, count);
 	defer if (height_buf.len > 0) alloc::free(allocator, height_buf);
 	defer if (detail_buf.len > 0) alloc::free(allocator, detail_buf);
 	defer if (norm_str_buf.len > 0) alloc::free(allocator, norm_str_buf);
+	defer if (map_normal_buf.len > 0) alloc::free(allocator, map_normal_buf);
 	defer if (cc_bump_buf.len > 0) alloc::free(allocator, cc_bump_buf);
 	defer if (trans_buf.len > 0) alloc::free(allocator, trans_buf);
 	defer if (thick_buf.len > 0) alloc::free(allocator, thick_buf);
@@ -1544,6 +1635,7 @@ fn BakedPbrTextures synthesize_pbr_impl(
 			.height_buf = height_buf,
 			.detail_buf = detail_buf,
 			.norm_str_buf = norm_str_buf,
+			.map_normal_buf = map_normal_buf,
 			.cc_bump_buf = cc_bump_buf,
 			.trans_buf = trans_buf,
 			.thick_buf = thick_buf,
@@ -1876,8 +1968,8 @@ fn BakedPbrTextures synthesize_pbr_impl(
 		foreach (&j : jobs) j.clearcoat_normal_rgb = cc_normal_rgb;
 	}
 
-	// Pass 2: synthesize tangent-space normal maps from height/clearcoat_bump buffers + seam fallback.
-	if (any_proc || need_cc_normals)
+	// Pass 2: synthesize tangent-space normal maps from height/normal_map/clearcoat_bump buffers + seam fallback.
+	if (any_proc || any_normal_map || need_cc_normals)
 	{
 		dispatch_synth_jobs(jobs, NORMALS, allocator);
 	}
@@ -2030,6 +2122,245 @@ fn BakedPbrTextures synthesize_tileable_pbr(
 	return synthesize_pbr(&maps, prog, opts, allocator);
 }
 
+fn char[] copy_ktx_passthrough(char[] raw, Allocator allocator) @private
+{
+	if (raw.len == 0) return {};
+	char[] out = alloc::new_array(allocator, char, raw.len);
+	out[..] = raw[..];
+	return out;
+}
+
+fn char[] resample_tex_rgba(TexImage* src, uint dst_w, uint dst_h, Allocator allocator) @private
+{
+	if (src.width == dst_w && src.height == dst_h)
+	{
+		char[] out = alloc::new_array(allocator, char, src.rgba.len);
+		out[..] = src.rgba[..];
+		return out;
+	}
+	Image tmp = {
+		.width = src.width,
+		.height = src.height,
+		.bit_depth = 8,
+		.format = RGBA,
+		.pixels = src.rgba,
+	};
+	Image resized = tmp.resize(dst_w, dst_h, allocator);
+	return resized.pixels;
+}
+
+fn char extract_u8_channel(char[] rgba, sz px_off, int chan) @private @inline
+{
+	switch (chan)
+	{
+		case 1: return rgba[px_off + 0];
+		case 2: return rgba[px_off + 1];
+		case 3: return rgba[px_off + 2];
+		case 4: return rgba[px_off + 3];
+		default:
+			float r = (float)rgba[px_off + 0];
+			float g = (float)rgba[px_off + 1];
+			float b = (float)rgba[px_off + 2];
+			return (char)math::clamp(math::floor(r * 0.2126f + g * 0.7152f + b * 0.0722f + 0.5f), 0.0f, 255.0f);
+	}
+}
+
+<*
+ Assemble a native-resolution `BakedPbrTextures` directly from an unmodified `load_mat(...)` program.
+
+ Preserves single-layer 2D KTX2 passthrough blobs verbatim so `.glb` export avoids lossy
+ recompression, unpacks multi-layer KTX2 (`three.layers`) and separate PBR maps into standard
+ glTF albedo/ORM/normal/emissive buffers, and omits dummy ORM or normal maps when absent.
+
+ @param [&in] prog : "Compiled `load_mat(...)` texture program with `prog.direct.enabled == true`"
+ @param [&inout] allocator : "Owner allocator for the returned texture buffers"
+ @require prog.direct.enabled : "Program must have direct texture bindings enabled"
+
+ @return "Direct native-resolution `BakedPbrTextures`. Caller releases with `BakedPbrTextures.free()`"
+*>
+fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator = mem)
+{
+	DirectTexDesc d = prog.direct;
+	TexImage[] imgs = prog.images.array_view();
+
+	uint w = 0;
+	uint h = 0;
+	int[7] cand = { d.albedo_img, d.normal_img, d.orm_img, d.rough_img, d.metal_img, d.ao_img, d.emissive_img };
+	foreach (ci : cand)
+	{
+		if (ci >= 0 && (sz)ci < imgs.len && imgs[(sz)ci].width > 0 && imgs[(sz)ci].height > 0)
+		{
+			w = imgs[(sz)ci].width;
+			h = imgs[(sz)ci].height;
+			break;
+		}
+	}
+	if (w == 0 || h == 0)
+	{
+		w = 4;
+		h = 4;
+	}
+
+	sz count = (sz)w * (sz)h;
+	BakedPbrTextures out = {
+		.allocator = allocator,
+		.width = w,
+		.height = h,
+		.tileable = prog.tileable,
+		.uv_scale = (prog.uv_scale.x != 0.0f || prog.uv_scale.y != 0.0f) ? prog.uv_scale : (Vec2f){ 1.0f, 1.0f },
+		.uv_offset = prog.uv_offset,
+		.uv_rot = prog.uv_rot,
+		.ktx_hint = prog.ktx_hint,
+		.has_ior = prog.has_ior,
+		.ior = prog.has_ior ? prog.ior : 1.5f,
+		.unlit = prog.unlit,
+		.specular_factor = 1.0f,
+		.specular_color_factor = { 1.0f, 1.0f, 1.0f },
+		.attenuation_color = { 1.0f, 1.0f, 1.0f },
+		.dispersion = prog.dispersion,
+		.double_sided = prog.double_sided,
+		.is_direct = true,
+		.direct_roughness = math::clamp(d.rough_factor, 0.02f, 1.0f),
+		.direct_metallic = math::clamp(d.metal_factor, 0.0f, 1.0f),
+		.direct_normal_scale = d.normal_strength > 0.0f ? d.normal_strength : 1.0f,
+	};
+
+	if (d.albedo_img >= 0 && (sz)d.albedo_img < imgs.len)
+	{
+		out.albedo_rgba = resample_tex_rgba(&imgs[(sz)d.albedo_img], w, h, allocator);
+		if (d.has_alpha_override)
+		{
+			char a8 = float_to_u8(d.alpha_override);
+			for (sz i = 0; i < count; i++) out.albedo_rgba[i * 4 + 3] = a8;
+			out.has_alpha = a8 < 255;
+		}
+		else if (!d.albedo_has_alpha)
+		{
+			for (sz i = 0; i < count; i++) out.albedo_rgba[i * 4 + 3] = 255;
+			out.has_alpha = false;
+		}
+		else
+		{
+			for (sz i = 0; i < count; i++)
+			{
+				if (out.albedo_rgba[i * 4 + 3] < 255)
+				{
+					out.has_alpha = true;
+					break;
+				}
+			}
+		}
+		if (d.albedo_passthrough)
+		{
+			out.raw_albedo_ktx2 = copy_ktx_passthrough(imgs[(sz)d.albedo_img].raw_ktx2, allocator);
+		}
+	}
+	else
+	{
+		out.albedo_rgba = alloc::new_array(allocator, char, count * 4);
+		char a8 = d.has_alpha_override ? float_to_u8(d.alpha_override) : 255;
+		out.has_alpha = a8 < 255;
+		for (sz i = 0; i < count; i++)
+		{
+			out.albedo_rgba[i * 4 + 0] = 255;
+			out.albedo_rgba[i * 4 + 1] = 255;
+			out.albedo_rgba[i * 4 + 2] = 255;
+			out.albedo_rgba[i * 4 + 3] = a8;
+		}
+	}
+
+	bool has_orm_src = d.orm_img >= 0 || d.ao_img >= 0 || d.rough_img >= 0 || d.metal_img >= 0;
+	if (!has_orm_src)
+	{
+		out.omit_orm = true;
+	}
+	else
+	{
+		out.orm_rgb = alloc::new_array(allocator, char, count * 3);
+		char def_ao = float_to_u8(d.ao_factor);
+		char def_r = float_to_u8(math::clamp(d.rough_factor, 0.02f, 1.0f));
+		char def_m = float_to_u8(d.metal_factor);
+
+		@pool()
+		{
+			char[] orm_px = (d.orm_img >= 0 && (sz)d.orm_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.orm_img], w, h, tmem) : {};
+			char[] ao_px = (d.ao_img >= 0 && (sz)d.ao_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.ao_img], w, h, tmem) : {};
+			char[] r_px = (d.rough_img >= 0 && (sz)d.rough_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.rough_img], w, h, tmem) : {};
+			char[] m_px = (d.metal_img >= 0 && (sz)d.metal_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.metal_img], w, h, tmem) : {};
+
+			for (sz i = 0; i < count; i++)
+			{
+				sz o4 = i * 4;
+				sz o3 = i * 3;
+				char ao_v = orm_px.len > 0 ? orm_px[o4 + 0] : def_ao;
+				char r_v  = orm_px.len > 0 ? orm_px[o4 + 1] : def_r;
+				char m_v  = orm_px.len > 0 ? orm_px[o4 + 2] : def_m;
+				if (ao_px.len > 0) ao_v = extract_u8_channel(ao_px, o4, d.ao_chan);
+				if (r_px.len > 0)  r_v  = extract_u8_channel(r_px, o4, d.rough_chan);
+				if (m_px.len > 0)  m_v  = extract_u8_channel(m_px, o4, d.metal_chan);
+				out.orm_rgb[o3 + 0] = ao_v;
+				out.orm_rgb[o3 + 1] = r_v;
+				out.orm_rgb[o3 + 2] = m_v;
+			}
+		};
+
+		if (d.orm_passthrough && d.orm_img >= 0 && (sz)d.orm_img < imgs.len)
+		{
+			out.raw_orm_ktx2 = copy_ktx_passthrough(imgs[(sz)d.orm_img].raw_ktx2, allocator);
+		}
+	}
+
+	if (d.normal_img >= 0 && (sz)d.normal_img < imgs.len)
+	{
+		out.normal_rgb = alloc::new_array(allocator, char, count * 3);
+		@pool()
+		{
+			char[] n_px = resample_tex_rgba(&imgs[(sz)d.normal_img], w, h, tmem);
+			for (sz i = 0; i < count; i++)
+			{
+				sz o4 = i * 4;
+				sz o3 = i * 3;
+				out.normal_rgb[o3 + 0] = n_px[o4 + 0];
+				out.normal_rgb[o3 + 1] = d.normal_flip_y ? (char)(255 - (uint)n_px[o4 + 1]) : n_px[o4 + 1];
+				out.normal_rgb[o3 + 2] = n_px[o4 + 2];
+			}
+		};
+		if (d.normal_passthrough)
+		{
+			out.raw_normal_ktx2 = copy_ktx_passthrough(imgs[(sz)d.normal_img].raw_ktx2, allocator);
+		}
+	}
+	else
+	{
+		out.omit_normal = true;
+	}
+
+	if (d.emissive_img >= 0 && (sz)d.emissive_img < imgs.len)
+	{
+		out.emissive_rgb = alloc::new_array(allocator, char, count * 3);
+		@pool()
+		{
+			char[] e_px = resample_tex_rgba(&imgs[(sz)d.emissive_img], w, h, tmem);
+			for (sz i = 0; i < count; i++)
+			{
+				sz o4 = i * 4;
+				sz o3 = i * 3;
+				out.emissive_rgb[o3 + 0] = e_px[o4 + 0];
+				out.emissive_rgb[o3 + 1] = e_px[o4 + 1];
+				out.emissive_rgb[o3 + 2] = e_px[o4 + 2];
+			}
+		};
+		out.has_emissive = true;
+		out.emissive_strength = d.emissive_strength > 0.0f ? d.emissive_strength : 1.0f;
+		if (d.emissive_passthrough)
+		{
+			out.raw_emissive_ktx2 = copy_ktx_passthrough(imgs[(sz)d.emissive_img].raw_ktx2, allocator);
+		}
+	}
+
+	return out;
+}
+
 <*
  Write synthesized PBR texture buffers as PNG files into `dir`.
 
@@ -2066,23 +2397,29 @@ fn void? write_pbr_maps_dir(BakedPbrTextures* tex, String dir, String prefix = "
 		};
 		image::png::save_file(&albedo_img, string::tformat("%s/%s%s", clean_dir, prefix, "albedo.png"))!;
 
-		Image orm_img = {
-			.width = tex.width,
-			.height = tex.height,
-			.bit_depth = 8,
-			.format = RGB,
-			.pixels = tex.orm_rgb,
-		};
-		image::png::save_file(&orm_img, string::tformat("%s/%s%s", clean_dir, prefix, "orm.png"))!;
+		if (tex.orm_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
+		{
+			Image orm_img = {
+				.width = tex.width,
+				.height = tex.height,
+				.bit_depth = 8,
+				.format = RGB,
+				.pixels = tex.orm_rgb,
+			};
+			image::png::save_file(&orm_img, string::tformat("%s/%s%s", clean_dir, prefix, "orm.png"))!;
+		}
 
-		Image normal_img = {
-			.width = tex.width,
-			.height = tex.height,
-			.bit_depth = 8,
-			.format = RGB,
-			.pixels = tex.normal_rgb,
-		};
-		image::png::save_file(&normal_img, string::tformat("%s/%s%s", clean_dir, prefix, "normal.png"))!;
+		if (tex.normal_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
+		{
+			Image normal_img = {
+				.width = tex.width,
+				.height = tex.height,
+				.bit_depth = 8,
+				.format = RGB,
+				.pixels = tex.normal_rgb,
+			};
+			image::png::save_file(&normal_img, string::tformat("%s/%s%s", clean_dir, prefix, "normal.png"))!;
+		}
 
 		if (tex.has_emissive && tex.emissive_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
 		{

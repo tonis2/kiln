@@ -4,7 +4,7 @@
 
 ## Unified PBR Materials & Tex-Pipe VM
 
-Procedural materials are written as a base stage (`pbr(...)` or `preset(...)`) followed by optional pipeline stages. Every Tex-Pipe shader compiles to a zero-allocation 3D object-space bytecode program evaluated in parallel across UV texels.
+Procedural materials are written as a base stage (`pbr(...)`, `preset(...)`, or `load_mat(...)`) followed by optional pipeline stages. Every Tex-Pipe shader compiles to a zero-allocation 3D object-space bytecode program evaluated in parallel across UV texels, while unmodified `load_mat(...)` materials also support a zero-bake direct passthrough path.
 
 ```python
 olive = "#434f3a"
@@ -19,8 +19,9 @@ material crate_paint = pbr(color=olive, rough=0.44 + 0.12 * fbm(20, 3), metal=0.
 
 ### Base Stages
 
-- `pbr(color, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=|sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=, transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=, unlit=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
+- `pbr(color, rough=, metal=, height=, bump=, detail=, normal=, normal_flip_y=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=|sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=, transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=, unlit=, double_sided=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
 - `preset(name, color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
+- `load_mat(path, albedo=, normal=, orm=, rough=, metal=, ao=, height=, emissive=, layer=0, mode="uv|triplanar", uv_scale=, uv_offset=, uv_rot=, normal_flip_y=false, normal_strength=1.0, emissive_strength=1.0, alpha=, double_sided=false, ior=, unlit=false, tileable=true, ktx=)` — load a pre-made PNG/JPEG/KTX2 PBR material (single texture, explicit map paths, folder auto-discovery, or multi-layer `three.layers` KTX2 pack)
 
 ### Pipeline Stages
 
@@ -28,7 +29,7 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 
 | Stage | Signature & Purpose |
 |---|---|
-| `layer` / `coat` | `layer(color=, rough=, metal=, height=, bump=, detail=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=/sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=, transmission=, thickness=, mask=, opacity=, blend=, height_contrast=, height_offset=, color_blend=, rough_blend=, height_blend=)` — blend a material layer using `mask` (supports `blend="height"` physical height blending, additive RNM `detail=` micro-normals, per-texel `normal_strength=`, sheen/clearcoat/anisotropy/specular/transmission/thickness overrides, and per-channel blend modes) |
+| `layer` / `coat` | `layer(color=, rough=, metal=, height=, bump=, detail=, normal=, normal_flip_y=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=/sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=, transmission=, thickness=, mask=, opacity=, blend=, height_contrast=, height_offset=, color_blend=, rough_blend=, height_blend=)` — blend a material layer using `mask` (supports `blend="height"` physical height blending, tangent-space `normal=` maps, additive RNM `detail=` micro-normals, per-texel `normal_strength=`, sheen/clearcoat/anisotropy/specular/transmission/thickness overrides, and per-channel blend modes) |
 | `mat_blend` | `mat_blend(other, mask=1, opacity=1, blend="normal\|height", height_contrast=0.75, height_offset=0, color_blend=, rough_blend=, height_blend=)` — compose two full PBR materials (pipeable `base \| mat_blend(other, ...)` or direct `mat_blend(base, other, ...)`) |
 | `bump` | `bump(amount, mask=)` — add micro-height detail folded into the tangent-space normal map |
 | `stripe` | `stripe(axis=by, pos=0.5, width=0.1, soft=0.008, color=, rough=, metal=, bump=, emissive=, mask=)` — band along `x`/`y`/`z`/`bx`/`by`/`bz` |
@@ -37,7 +38,7 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 | `bricks` | `bricks(scale=6, mortar=0.08, vary=0.08, color=, mortar_color=, rough=, metal=, bump=, mask=)` — running-bond brick wall with recessed mortar and per-block tint, roughness, proudness, and tilt variation (`vary=0` for uniform bricks) |
 | `hex` | `hex(scale=12, gap=0.08, color=, gap_color=, rough=, metal=, bump=, mask=)` — hexagonal tile/grip micro-pattern |
 | `panel_lines` | `panel_lines(scale=3, width=0.02, depth=0.18, vary=0.05, color=, rough=, metal=, mask=)` — recessed mechanical panel seams with deterministic per-panel albedo and roughness modulation |
-| `image` / `tex` | `image(path, scale=1.0, strength=1.0, rough=, metal=, bump=0.0, mask=1.0)` — triplanar-projected PNG or JPEG texture blending albedo (modulated by image alpha × `strength` × `mask`), optional roughness/metallic, and luminance height bump |
+| `image` / `tex` | `image(path, scale=1.0, strength=1.0, rough=, metal=, bump=0.0, mode="triplanar\|uv", layer=0, mask=1.0)` — PNG, JPEG, or KTX2 texture blending albedo (modulated by image alpha × `strength` × `mask`), optional roughness/metallic, and luminance height bump in triplanar or mesh UV space |
 | `emissive` | `emissive(color, strength=1.0, mask=)` — self-illuminated emission (`strength > 1` exports `KHR_materials_emissive_strength` and scales HDR preview glow) |
 | `alpha` | `alpha(value, mask=)` — opacity in `[0, 1]` |
 | `sheen` | `sheen(color, rough=0.5, mask=)` (keywords `color=`/`sheen_color=`, `rough=`/`sheen_rough=`, `mask=`) — grazing micro-fiber sheen (`KHR_materials_sheen`) |
@@ -49,6 +50,7 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 | `dispersion` | `dispersion(value)` (constant finite number `>= 0`, default `0`) — Abbe chromatic refraction dispersion for glass and gemstones (`KHR_materials_dispersion`) |
 | `ior` | `ior(value)` (constant finite number `>= 1.0`, default `1.5`) — dielectric index of refraction (`KHR_materials_ior`) |
 | `unlit` | `unlit(value=true)` (constant boolean) — shadeless unlit shading (`KHR_materials_unlit`) |
+| `double_sided` | `double_sided(value=true)` (constant boolean) — render both front and back faces (`doubleSided: true` in glTF) |
 | `tile` | `tile(scale=, offset=, rot=, seamless=true)` — mark a material for seamless 2D repeating tile baking (`seamless=true` by default) and configure glTF `KHR_texture_transform` UV scale, offset, and rotation (degrees) |
 | `uv_transform` | `uv_transform(scale=, offset=, rot=, tileable=)` — configure glTF `KHR_texture_transform` UV scale (`s` or `(sx, sy)`), offset `(ox, oy)`, and rotation (degrees) without changing `tileable` unless passed explicitly |
 
@@ -221,12 +223,38 @@ Warp nodes distort 3D evaluation coordinates seamlessly across UV seams (accepti
 - `dilate(x, radius=3)` / `erode(x, radius=3)` — separable morphological max / min filters for expanding or shrinking masks and profiles.
 - `buffer(x)` — explicit intermediate 2D pass cache; pre-evaluates an expensive scalar expression once per texel, and inside `warp`/`dir_warp`/`slope_blur`/`cell_uv` in `tileable` mode reads the cached buffer via wrapped bilinear interpolation instead of re-evaluating the subgraph.
 
-### Images as Signals
+### Images as Signals (PNG, JPEG & KTX2)
 
-In addition to the `image(...)` material stage, PNG/JPEG textures can feed any scalar mask, height, or color node directly (sandbox-enforced under MCP):
+In addition to `image(...)` and `load_mat(...)`, PNG, JPEG, and KTX2 textures (BasisLZ/ETC1S, UASTC+Zstd, and VkFormat RGBA/BCn/ASTC containers, including multi-layer KTX2 via `layer=`) can feed any scalar mask, height, color, or tangent-space normal input directly (sandbox-enforced under MCP). Script-scope string variables (e.g. `tex = "textures/roof.ktx2"`) can also be passed as path arguments:
 
-- `image_gray(path, scale=1, channel="luma", mode="triplanar")` — `channel` in `luma|r|g|b|a`; `mode` in `triplanar|uv`.
-- `image_color(path, scale=1, mode="triplanar")` — returns an RGBA color value (`triplanar|uv`).
+- `image_gray(path, scale=1, channel="luma", mode="triplanar", layer=0)` — `channel` in `luma|r|g|b|a`; `mode` in `triplanar|uv`.
+- `image_color(path, scale=1, mode="triplanar", layer=0)` — returns an RGBA color value (`triplanar|uv`).
+- `image_normal(path, scale=1, mode="uv", layer=0, flip_y=false)` — loads an RGB tangent-space normal map (`flip_y=true` converts DirectX green-down normals to OpenGL green-up) for `pbr(normal=...)` or `layer(normal=...)`.
+
+### Pre-Made PBR Materials (`load_mat`)
+
+`load_mat(...)` applies external PNG, JPEG, or KTX2 PBR textures directly to `kiln` geometry and composes cleanly with procedural Tex-Pipe stages and `--atlas` baking:
+
+```python
+tex_root = "references/materials"
+
+# 1. Multi-layer KTX2 pack with `three.layers` metadata (auto-unpacks basecolor, normal, roughness/ORM):
+material roof  = load_mat("references/materials/antigravity/roof_tile.ktx2", uv_scale=0.5)
+
+# 2. Folder auto-discovery (prefers .ktx2 > .png > .jpg for basecolor/albedo, normal, orm, rough, metal, ao, height, emissive):
+material trim  = load_mat("references/materials/trim/trim_wood_metal")
+
+# 3. Explicit map paths or single image with scalar fallbacks:
+material wall  = load_mat(albedo="wall_albedo.png", normal="wall_nrm.png", rough=0.75, normal_flip_y=true)
+
+# 4. Layer procedural weathering onto a pre-made texture (automatically switches to mesh-space bake):
+material mossy_roof = load_mat("references/materials/antigravity/roof_tile.ktx2", uv_scale=0.5)
+  | layer(color="#3d5628", rough=0.90, metal=0.0, mask=clamp((ny - 0.35) * fbm(8, 3), 0, 0.85))
+```
+
+- **Fast direct passthrough (default)**: Unmodified UV-mode `load_mat(...)` materials work immediately in `kiln build`, `kiln export`, `kiln eval --preview`, and MCP `eval`/`export` even with `bake_res=0`. Single-layer 2D `.ktx2` files embed their compressed bytes **verbatim** via `KHR_texture_basisu` with zero lossy recompression (pass `--textures png` to force PNG re-encoding). Unused ORM or normal maps are omitted cleanly, and materials shared across multiple parts are deduplicated to a single glTF material and texture set. Parts without explicit UVs receive world-scale box projection automatically; explicit `uv_project()` or `unwrap()` UVs are preserved untouched.
+- **Multi-layer `three.layers` KTX2 unpacking**: Two-layer KTX2 packs carrying `three.layers` KVD metadata (e.g. `srgb rgb=basecolor a=height; linear rgb=normal a=roughness`) automatically unpack into standard glTF 2.0 `baseColor` + `normal` + `ORM` maps (keeping `baseColor` opaque when layer 0 alpha stores height) for universal compatibility with `three.c3`, Blender, and `--atlas`.
+- **Procedural compositing & `--atlas` baking**: Piping any surface stage (`layer`, `coat`, `emissive`, `bump`, etc.) onto `load_mat(...)`, setting `tileable=false`, or baking with `--atlas` automatically evaluates the full shader on the mesh—reprojecting authored tangent-space normals cleanly from source UVs into the packed atlas and combining them with procedural `height`/`detail` bumps via RNM.
 
 ### Physical Height Blending & Material Composition
 
@@ -327,7 +355,7 @@ Any scalar parameter inside a Tex-Pipe stage (such as `rough=`, `bump=`, or `mas
   - `micro_pitting(scale=65.0, density=0.45, seed=0)` — clustered corrosion pits and cast-metal pinholes
   - `grunge(scale=8.0, seed=0)` (alias `grunge_stains`) — multi-frequency oxidation, tide-ring, and dusty-bloom grunge
 
-> **Image Path Sandbox**: Relative `image(...)` paths resolve against the executing `.kiln` script directory (`base_dir`). When running under an MCP `sandbox_root`, absolute paths and `..` traversal segments are rejected cleanly at compile time.
+> **Image Path Sandbox**: Relative `image(...)`, `image_color(...)`, `image_gray(...)`, `image_normal(...)`, and `load_mat(...)` paths (files and folders) resolve against the executing `.kiln` script directory (`base_dir`). When running under an MCP `sandbox_root`, absolute paths and `..` traversal segments are rejected cleanly at compile time.
 
 ## UV Mapping & MikkTSpace Tangents
 

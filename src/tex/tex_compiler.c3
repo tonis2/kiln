@@ -89,6 +89,13 @@ struct TexSym @local
 	sz def_sym_limit;
 }
 
+struct LoadedImageKey @local
+{
+	String resolved_path; // owned by `prog.allocator`
+	uint layer;
+	int img_idx;
+}
+
 struct TexCompiler @local
 {
 	lang::Program* ast;
@@ -105,6 +112,7 @@ struct TexCompiler @local
 	sz cur_sstack;
 	sz cur_cstack;
 	List {TexSym} syms;
+	List {LoadedImageKey} loaded_images;
 	sz sym_floor;
 	sz sym_limit;
 	uint next_sreg;
@@ -125,6 +133,17 @@ struct TexCompiler @local
 	bool has_unlit_set;
 	bool has_attenuation_set;
 	bool has_dispersion_set;
+	bool has_double_sided_set;
+	bool load_mat_implicit_tileable;
+}
+
+fn void TexCompiler.free_loaded_images(&self)
+{
+	foreach (&k : self.loaded_images)
+	{
+		if (k.resolved_path.len > 0) alloc::free(self.prog.allocator, k.resolved_path);
+	}
+	self.loaded_images.free();
 }
 
 // --- Error & stack helpers ---
@@ -272,15 +291,23 @@ fn TexMaterialBinding*? TexCompiler.find_material(&self, String name)
 
 // --- Enum / string parsers ---
 
-fn String? TexCompiler.resolve_string_arg(&self, lang::ExprId id, String what, bool allow_ident = false)
+fn bool TexCompiler.try_resolve_string_arg(&self, lang::ExprId id, String* out)
 {
 	lang::Expr* e = self.ast.expr(id);
-	if (e.kind == STRING) return e.text;
+	if (e.kind == STRING)
+	{
+		*out = e.text;
+		return true;
+	}
 	if (e.kind == IDENT)
 	{
 		if (try sym = self.find_sym(e.name))
 		{
-			if (sym.kind == SYM_STRING) return sym.str_val;
+			if (sym.kind == SYM_STRING)
+			{
+				*out = sym.str_val;
+				return true;
+			}
 			if (sym.kind == SYM_AST_REF && self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
 			{
 				lang::Program* prev_ast = self.ast;
@@ -297,11 +324,27 @@ fn String? TexCompiler.resolve_string_arg(&self, lang::ExprId id, String what, b
 					self.sym_limit = prev_limit;
 					self.reemit_depth--;
 				}
-				return self.resolve_string_arg(sym.def_expr, what, allow_ident);
+				return self.try_resolve_string_arg(sym.def_expr, out);
 			}
 		}
-		if (allow_ident) return e.name;
+		if (try b = self.find_binding(e.name))
+		{
+			if (b.is_string)
+			{
+				*out = b.str_val;
+				return true;
+			}
+		}
 	}
+	return false;
+}
+
+fn String? TexCompiler.resolve_string_arg(&self, lang::ExprId id, String what, bool allow_ident = false)
+{
+	String s;
+	if (self.try_resolve_string_arg(id, &s)) return s;
+	lang::Expr* e = self.ast.expr(id);
+	if (allow_ident && e.kind == IDENT) return e.name;
 	self.fail_fmt(e, "Expected string for %s", what);
 	return TEX_COMPILE_ERROR~;
 }
@@ -822,7 +865,12 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 			}
 			if (is_shader_builtin_scalar_ident(e.name)) return TY_SCALAR;
 			if (@ok(self.find_material(e.name))) return TY_MATERIAL;
-			if (try b = self.find_binding(e.name)) return b.is_color ? TY_COLOR : TY_SCALAR;
+			if (try b = self.find_binding(e.name))
+			{
+				if (b.is_color) return TY_COLOR;
+				if (b.is_string) return TY_OTHER;
+				return TY_SCALAR;
+			}
 			return TY_SCALAR;
 
 		case CALL:
@@ -834,6 +882,7 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 				case "preset":
 				case "material":
 				case "mat_blend":
+				case "load_mat":
 					return TY_MATERIAL;
 				case "rgb":
 				case "rgba":
@@ -841,6 +890,7 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 				case "hsl":
 				case "tint":
 				case "image_color":
+				case "image_normal":
 				case "metal_f0":
 					return TY_COLOR;
 				case "blend":
@@ -1004,7 +1054,7 @@ fn bool tex_path_is_within(String target, String root) @local
 	return sep == '/' || sep == '\\';
 }
 
-fn void? TexCompiler.resolve_image_path(&self, lang::Expr* e, String raw_path, DString* out)
+fn void? TexCompiler.resolve_image_path(&self, lang::Expr* e, String raw_path, DString* out, bool allow_dir = false)
 {
 	if (raw_path.len == 0)
 	{
@@ -1076,7 +1126,8 @@ fn void? TexCompiler.resolve_image_path(&self, lang::Expr* e, String raw_path, D
 				self.fail_fmt(e, "Cannot load image '%s': path escapes sandbox root", raw_path);
 				return TEX_COMPILE_ERROR~;
 			}
-			if (!file::exists(target_str))
+			bool ok_exists = allow_dir ? (file::is_file(target_str) || file::is_dir(target_str)) : file::exists(target_str);
+			if (!ok_exists)
 			{
 				self.fail_fmt(e, "Cannot load image '%s': file not found", raw_path);
 				return TEX_COMPILE_ERROR~;
@@ -1098,20 +1149,26 @@ fn void? TexCompiler.resolve_image_path(&self, lang::Expr* e, String raw_path, D
 			{
 				if (try full = bp.tappend(raw_path))
 				{
-					if (file::exists((String)full))
+					String fs = (String)full;
+					bool ok_exists = allow_dir ? (file::is_file(fs) || file::is_dir(fs)) : file::exists(fs);
+					if (ok_exists)
 					{
 						out.clear();
-						out.append_string((String)full);
+						out.append_string(fs);
 						found = true;
 					}
 				}
 			}
 		}
-		if (!found && file::exists(raw_path))
+		if (!found)
 		{
-			out.clear();
-			out.append_string(raw_path);
-			found = true;
+			bool ok_exists = allow_dir ? (file::is_file(raw_path) || file::is_dir(raw_path)) : file::exists(raw_path);
+			if (ok_exists)
+			{
+				out.clear();
+				out.append_string(raw_path);
+				found = true;
+			}
 		}
 	};
 	if (!found)
@@ -1121,105 +1178,83 @@ fn void? TexCompiler.resolve_image_path(&self, lang::Expr* e, String raw_path, D
 	}
 }
 
-fn char[]? image_to_rgba8(image::Image* img, Allocator allocator) @local
+fn uint? TexCompiler.compile_const_layer_arg(&self, lang::ExprId id, String what)
 {
-	if (img.bit_depth == 8) return img.to_rgba(allocator);
-	if (img.bit_depth != 16) return TEX_COMPILE_ERROR~;
-
-	sz pixel_count = (sz)img.width * (sz)img.height;
-	char[] out = alloc::new_array(allocator, char, pixel_count * 4);
-	switch (img.format)
+	TexExprRef r = self.compile_scalar(id)!;
+	if (!r.is_const || !math::is_finite(r.const_val) || r.const_val < 0.0f)
 	{
-		case RGBA:
-			for (sz p = 0; p < pixel_count; p++)
-			{
-				out[p * 4 + 0] = img.pixels[p * 8 + 0];
-				out[p * 4 + 1] = img.pixels[p * 8 + 2];
-				out[p * 4 + 2] = img.pixels[p * 8 + 4];
-				out[p * 4 + 3] = img.pixels[p * 8 + 6];
-			}
-		case RGB:
-			for (sz p = 0; p < pixel_count; p++)
-			{
-				out[p * 4 + 0] = img.pixels[p * 6 + 0];
-				out[p * 4 + 1] = img.pixels[p * 6 + 2];
-				out[p * 4 + 2] = img.pixels[p * 6 + 4];
-				out[p * 4 + 3] = 0xff;
-			}
-		case GRAYSCALE:
-			for (sz p = 0; p < pixel_count; p++)
-			{
-				char g = img.pixels[p * 2];
-				out[p * 4 : 3] = g;
-				out[p * 4 + 3] = 0xff;
-			}
-		case GRAYSCALE_ALPHA:
-			for (sz p = 0; p < pixel_count; p++)
-			{
-				out[p * 4 : 3] = img.pixels[p * 4];
-				out[p * 4 + 3] = img.pixels[p * 4 + 2];
-			}
+		self.fail_fmt(self.ast.expr(id), "%s layer must be a non-negative constant integer", what);
+		return TEX_COMPILE_ERROR~;
 	}
-	return out;
+	float rounded = math::floor(r.const_val + 0.5f);
+	if (math::abs(r.const_val - rounded) > 1e-4f || rounded > 4096.0f)
+	{
+		self.fail_fmt(self.ast.expr(id), "%s layer must be a non-negative constant integer", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	return (uint)rounded;
 }
 
-fn TexImage? TexCompiler.load_tex_image(&self, lang::Expr* e, String raw_path)
+fn int? TexCompiler.load_tex_image_from_resolved(&self, lang::Expr* e, String label, String resolved_path, uint layer = 0, char[] preloaded_bytes = {})
+{
+	foreach (&k : self.loaded_images)
+	{
+		if (k.layer == layer && k.resolved_path == resolved_path) return k.img_idx;
+	}
+
+	char[] raw_bytes = preloaded_bytes;
+	bool owns_raw = false;
+	if (raw_bytes.len == 0)
+	{
+		char[]? loaded = file::load(self.prog.allocator, resolved_path);
+		if (catch loaded)
+		{
+			self.fail_fmt(e, "Cannot read image '%s'", label);
+			return TEX_COMPILE_ERROR~;
+		}
+		raw_bytes = loaded;
+		owns_raw = true;
+	}
+	defer if (owns_raw) alloc::free(self.prog.allocator, raw_bytes);
+
+	TexImage? decoded = decode_tex_image_bytes(raw_bytes, layer, self.prog.allocator);
+	if (catch err = decoded)
+	{
+		switch (err)
+		{
+			case IMG_UNSUPPORTED_FORMAT:
+				self.fail_fmt(e, "Unsupported image format for '%s' (expected PNG, JPEG, or KTX2)", label);
+			case IMG_LAYER_OUT_OF_RANGE:
+				if (self.err_out != null)
+				{
+					self.err_out.clear();
+					self.err_out.appendf("%d:%d: Image '%s' has no layer %d", e.line, e.col, label, layer);
+				}
+			case IMG_EMPTY:
+				self.fail_fmt(e, "Image '%s' has empty dimensions", label);
+			default:
+				self.fail_fmt(e, "Failed to decode image '%s'", label);
+		}
+		return TEX_COMPILE_ERROR~;
+	}
+
+	int img_idx = (int)self.prog.images.len();
+	self.prog.images.push(decoded);
+	self.loaded_images.push({
+		.resolved_path = resolved_path.copy(self.prog.allocator),
+		.layer = layer,
+		.img_idx = img_idx,
+	});
+	return img_idx;
+}
+
+fn int? TexCompiler.load_tex_image_cached(&self, lang::Expr* e, String raw_path, uint layer = 0)
 {
 	DString resolved;
 	resolved.init(self.prog.allocator, 128);
 	defer resolved.free();
-	self.resolve_image_path(e, raw_path, &resolved)!;
-
-	char[]? raw_bytes = file::load(self.prog.allocator, resolved.str_view());
-	if (catch raw_bytes)
-	{
-		self.fail_fmt(e, "Cannot read image '%s'", raw_path);
-		return TEX_COMPILE_ERROR~;
-	}
-	defer alloc::free(self.prog.allocator, raw_bytes);
-
-	image::Image? decoded;
-	if (raw_bytes.len >= 8
-		&& raw_bytes[0] == 0x89 && raw_bytes[1] == 'P' && raw_bytes[2] == 'N' && raw_bytes[3] == 'G')
-	{
-		decoded = image::png::load_bytes(raw_bytes, self.prog.allocator);
-	}
-	else if (raw_bytes.len >= 2 && raw_bytes[0] == 0xFF && raw_bytes[1] == 0xD8)
-	{
-		decoded = image::jpeg::load_bytes(raw_bytes, self.prog.allocator);
-	}
-	else
-	{
-		self.fail_fmt(e, "Unsupported image format for '%s' (expected PNG or JPEG)", raw_path);
-		return TEX_COMPILE_ERROR~;
-	}
-
-	if (catch decoded)
-	{
-		self.fail_fmt(e, "Failed to decode image '%s'", raw_path);
-		return TEX_COMPILE_ERROR~;
-	}
-	defer decoded.free();
-
-	if (decoded.width == 0 || decoded.height == 0)
-	{
-		self.fail_fmt(e, "Image '%s' has empty dimensions", raw_path);
-		return TEX_COMPILE_ERROR~;
-	}
-
-	char[]? rgba = image_to_rgba8(&decoded, self.prog.allocator);
-	if (catch rgba)
-	{
-		self.fail_fmt(e, "Unsupported bit depth in image '%s'", raw_path);
-		return TEX_COMPILE_ERROR~;
-	}
-
-	return {
-		.allocator = self.prog.allocator,
-		.width = decoded.width,
-		.height = decoded.height,
-		.rgba = rgba,
-	};
+	self.resolve_image_path(e, raw_path, &resolved, allow_dir: false)!;
+	return self.load_tex_image_from_resolved(e, raw_path, resolved.str_view(), layer);
 }
 
 // --- Code slice relocation & commit ---
@@ -4020,6 +4055,7 @@ fn void? TexCompiler.emit_scalar_call_or_pipe(
 			lang::ExprId scale_id = lang::NO_EXPR;
 			lang::ExprId chan_id = lang::NO_EXPR;
 			lang::ExprId mode_id = lang::NO_EXPR;
+			lang::ExprId layer_id = lang::NO_EXPR;
 			sz pos = 0;
 			foreach (arg : args)
 			{
@@ -4029,6 +4065,7 @@ fn void? TexCompiler.emit_scalar_call_or_pipe(
 					else if (pos == 1) { scale_id = arg.value; }
 					else if (pos == 2) { chan_id = arg.value; }
 					else if (pos == 3) { mode_id = arg.value; }
+					else if (pos == 4) { layer_id = arg.value; }
 					else { self.fail(e, "Too many arguments to 'image_gray'"); return TEX_COMPILE_ERROR~; }
 					pos++;
 				}
@@ -4040,6 +4077,7 @@ fn void? TexCompiler.emit_scalar_call_or_pipe(
 						case "scale":   scale_id = arg.value;
 						case "channel": chan_id = arg.value;
 						case "mode":    mode_id = arg.value;
+						case "layer":   layer_id = arg.value;
 						default:
 							self.fail_fmt(e, "Unknown image_gray() argument '%s'", arg.name);
 							return TEX_COMPILE_ERROR~;
@@ -4064,9 +4102,13 @@ fn void? TexCompiler.emit_scalar_call_or_pipe(
 				String mstr = self.resolve_string_arg(mode_id, "image_gray mode")!;
 				imode = self.parse_image_mode(self.ast.expr(mode_id), mstr)!;
 			}
-			TexImage img = self.load_tex_image(self.ast.expr(path_id), raw_path)!;
-			int img_idx = (int)self.prog.images.len();
-			self.prog.images.push(img);
+			uint layer_idx = 0;
+			if (layer_id != lang::NO_EXPR)
+			{
+				layer_idx = self.compile_const_layer_arg(layer_id, "image_gray()")!;
+			}
+			int img_idx = self.load_tex_image_cached(self.ast.expr(path_id), raw_path, layer_idx)!;
+			if (imode == 1) self.prog.uses_uv_images = true;
 			self.uses_ctx = true;
 			if (scale_id != lang::NO_EXPR) { self.emit_scalar_node(scale_id)!; }
 			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 1.0f }); }
@@ -4346,6 +4388,11 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 						if (b.is_color)
 						{
 							self.fail_fmt(e, "Color variable '%s' cannot be used in a scalar expression", e.name);
+							return TEX_COMPILE_ERROR~;
+						}
+						if (b.is_string)
+						{
+							self.fail_fmt(e, "String variable '%s' cannot be used in a scalar expression", e.name);
 							return TEX_COMPILE_ERROR~;
 						}
 						self.push_sstack(e, 1)!;
@@ -4813,14 +4860,18 @@ fn void? TexCompiler.emit_color_call_or_pipe(
 			return;
 
 		case "image_color":
+		case "image_normal":
+			bool is_norm_fn = (fn_name == "image_normal");
 			if (has_piped)
 			{
-				self.fail(e, "image_color() cannot receive a piped input");
+				self.fail_fmt(e, "%s() cannot receive a piped input", fn_name);
 				return TEX_COMPILE_ERROR~;
 			}
 			lang::ExprId path_id = lang::NO_EXPR;
 			lang::ExprId scale_id = lang::NO_EXPR;
 			lang::ExprId mode_id = lang::NO_EXPR;
+			lang::ExprId layer_id = lang::NO_EXPR;
+			bool flip_y = false;
 			sz pos = 0;
 			foreach (arg : args)
 			{
@@ -4829,44 +4880,57 @@ fn void? TexCompiler.emit_color_call_or_pipe(
 					if (pos == 0) { path_id = arg.value; }
 					else if (pos == 1) { scale_id = arg.value; }
 					else if (pos == 2) { mode_id = arg.value; }
-					else { self.fail(e, "Too many arguments to 'image_color'"); return TEX_COMPILE_ERROR~; }
+					else if (pos == 3) { layer_id = arg.value; }
+					else { self.fail_fmt(e, "Too many arguments to '%s'", fn_name); return TEX_COMPILE_ERROR~; }
 					pos++;
 				}
 				else
 				{
 					switch (arg.name)
 					{
-						case "path":  path_id = arg.value;
-						case "scale": scale_id = arg.value;
-						case "mode":  mode_id = arg.value;
+						case "path":   path_id = arg.value;
+						case "scale":  scale_id = arg.value;
+						case "mode":   mode_id = arg.value;
+						case "layer":  layer_id = arg.value;
+						case "flip_y":
+							if (!is_norm_fn)
+							{
+								self.fail(e, "Unknown image_color() argument 'flip_y'");
+								return TEX_COMPILE_ERROR~;
+							}
+							flip_y = self.compile_const_bool_arg(arg.value, "image_normal(flip_y=...)")!;
 						default:
-							self.fail_fmt(e, "Unknown image_color() argument '%s'", arg.name);
+							self.fail_fmt(e, "Unknown image argument '%s'", arg.name);
 							return TEX_COMPILE_ERROR~;
 					}
 				}
 			}
 			if (path_id == lang::NO_EXPR)
 			{
-				self.fail(e, "image_color() requires a texture path argument");
+				self.fail_fmt(e, "%s() requires a texture path argument", fn_name);
 				return TEX_COMPILE_ERROR~;
 			}
-			String raw_path = self.resolve_string_arg(path_id, "image_color path")!;
-			int imode = 0;
+			String raw_path = self.resolve_string_arg(path_id, is_norm_fn ? "image_normal path" : "image_color path")!;
+			int imode = is_norm_fn ? 1 : 0;
 			if (mode_id != lang::NO_EXPR)
 			{
-				String mstr = self.resolve_string_arg(mode_id, "image_color mode")!;
+				String mstr = self.resolve_string_arg(mode_id, is_norm_fn ? "image_normal mode" : "image_color mode")!;
 				imode = self.parse_image_mode(self.ast.expr(mode_id), mstr)!;
 			}
-			TexImage img = self.load_tex_image(self.ast.expr(path_id), raw_path)!;
-			int img_idx = (int)self.prog.images.len();
-			self.prog.images.push(img);
+			uint layer_idx = 0;
+			if (layer_id != lang::NO_EXPR)
+			{
+				layer_idx = self.compile_const_layer_arg(layer_id, is_norm_fn ? "image_normal()" : "image_color()")!;
+			}
+			int img_idx = self.load_tex_image_cached(self.ast.expr(path_id), raw_path, layer_idx)!;
+			if (imode == 1) self.prog.uses_uv_images = true;
 			self.uses_ctx = true;
-			self.cur_color_has_alpha = true;
+			if (!is_norm_fn) self.cur_color_has_alpha = true;
 			if (scale_id != lang::NO_EXPR) { self.emit_scalar_node(scale_id)!; }
 			else { self.push_sstack(e, 1)!; self.emit({ .op = PUSH_CONST, .imm = 1.0f }); }
 			self.cur_sstack--;
 			self.push_cstack(e, 1)!;
-			self.emit({ .op = SAMPLE_IMAGE_COLOR, .target = img_idx, .aux = imode });
+			self.emit({ .op = SAMPLE_IMAGE_COLOR, .target = img_idx, .aux = imode | (flip_y ? 2 : 0) });
 			return;
 	}
 
@@ -5052,7 +5116,7 @@ fn void? TexCompiler.emit_color_node(&self, lang::ExprId id)
 			{
 				if (!b.is_color)
 				{
-					self.fail_fmt(e, "Scalar variable '%s' cannot be used as a color", e.name);
+					self.fail_fmt(e, b.is_string ? "String variable '%s' cannot be used as a color" : "Scalar variable '%s' cannot be used as a color", e.name);
 					return TEX_COMPILE_ERROR~;
 				}
 				int cidx = (int)self.prog.const_colors.len();
@@ -5914,6 +5978,7 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 		relocate_expr_ref(&l.bump, code_base);
 		relocate_expr_ref(&l.detail_bump, code_base);
 		relocate_expr_ref(&l.normal_strength, code_base);
+		relocate_color_val(&l.normal_map, code_base);
 		relocate_expr_ref(&l.alpha, code_base);
 		relocate_expr_ref(&l.ao, code_base);
 		relocate_expr_ref(&l.emissive_strength, code_base);
@@ -5943,6 +6008,27 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 	if (ext.uses_thickness) self.prog.uses_thickness = true;
 	if (ext.uses_detail_bump) self.prog.uses_detail_bump = true;
 	if (ext.uses_normal_strength) self.prog.uses_normal_strength = true;
+	if (ext.uses_normal_map) self.prog.uses_normal_map = true;
+	if (ext.uses_uv_images) self.prog.uses_uv_images = true;
+	if (!self.has_double_sided_set && ext.double_sided)
+	{
+		self.prog.double_sided = true;
+		if (dst_mreg == 0u) self.has_double_sided_set = true;
+	}
+	if (dst_mreg == 0u && self.prog.layers.len() == ext.layers.len() && ext.direct.enabled)
+	{
+		DirectTexDesc d = ext.direct;
+		int base_off = (int)img_base;
+		if (d.albedo_img >= 0) d.albedo_img += base_off;
+		if (d.normal_img >= 0) d.normal_img += base_off;
+		if (d.orm_img >= 0) d.orm_img += base_off;
+		if (d.ao_img >= 0) d.ao_img += base_off;
+		if (d.rough_img >= 0) d.rough_img += base_off;
+		if (d.metal_img >= 0) d.metal_img += base_off;
+		if (d.emissive_img >= 0) d.emissive_img += base_off;
+		self.prog.direct = d;
+		if (ext.tileable && !self.has_tileable_set) self.load_mat_implicit_tileable = true;
+	}
 	if (ext.uses_sheen) self.prog.uses_sheen = true;
 	if (ext.uses_clearcoat) self.prog.uses_clearcoat = true;
 	if (ext.uses_clearcoat_bump) self.prog.uses_clearcoat_bump = true;
@@ -6312,6 +6398,16 @@ fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] arg
 			case "normal_strength":
 				layer.normal_strength = self.compile_scalar(arg.value)!;
 				self.prog.uses_normal_strength = true;
+			case "normal":
+			case "normal_map":
+				layer.normal_map = self.compile_color(arg.value)!;
+				self.prog.uses_normal_map = true;
+				self.prog.is_procedural = true;
+			case "normal_flip_y":
+				layer.normal_flip_y = self.compile_const_bool_arg(arg.value, "pbr(normal_flip_y=...)")!;
+			case "double_sided":
+				self.prog.double_sided = self.compile_const_bool_arg(arg.value, "pbr(double_sided=...)")!;
+				self.has_double_sided_set = true;
 			case "alpha":
 				layer.alpha = self.compile_scalar(arg.value)!;
 			case "ao":
@@ -6550,6 +6646,12 @@ fn void? TexCompiler.compile_layer_stage(&self, lang::Expr* e, lang::CallArg[] a
 			case "normal_strength":
 				layer.normal_strength = self.compile_scalar(arg.value)!;
 				self.prog.uses_normal_strength = true;
+			case "normal":
+			case "normal_map":
+				layer.normal_map = self.compile_color(arg.value)!;
+				self.prog.uses_normal_map = true;
+			case "normal_flip_y":
+				layer.normal_flip_y = self.compile_const_bool_arg(arg.value, "layer(normal_flip_y=...)")!;
 			case "emissive":
 				layer.color_b = self.compile_color(arg.value)!;
 			case "emissive_strength":
@@ -7488,6 +7590,7 @@ fn void? TexCompiler.compile_image_stage(&self, lang::Expr* e, lang::CallArg[] a
 	String img_path = "";
 	bool has_path = false;
 	lang::Expr* path_expr = e;
+	uint layer_idx = 0;
 
 	foreach (i, arg : args)
 	{
@@ -7519,6 +7622,11 @@ fn void? TexCompiler.compile_image_stage(&self, lang::Expr* e, lang::CallArg[] a
 			case "metallic":  layer.metal = self.compile_scalar(arg.value)!;
 			case "bump":      layer.bump = self.compile_scalar(arg.value)!;
 			case "mask":      layer.mask = self.compile_scalar(arg.value)!;
+			case "mode":
+				String mstr = self.resolve_string_arg(arg.value, "image() mode")!;
+				layer.image_mode = self.parse_image_mode(self.ast.expr(arg.value), mstr)!;
+			case "layer":
+				layer_idx = self.compile_const_layer_arg(arg.value, "image()")!;
 			default:
 				self.fail_fmt(e, "Unknown image() argument '%s'", k);
 				return TEX_COMPILE_ERROR~;
@@ -7531,11 +7639,562 @@ fn void? TexCompiler.compile_image_stage(&self, lang::Expr* e, lang::CallArg[] a
 		return TEX_COMPILE_ERROR~;
 	}
 
-	TexImage img = self.load_tex_image(path_expr, img_path)!;
-	layer.image_idx = self.prog.images.len();
-	self.prog.images.push(img);
+	int img_idx = self.load_tex_image_cached(path_expr, img_path, layer_idx)!;
+	layer.image_idx = (sz)img_idx;
+	if (layer.image_mode == 1) self.prog.uses_uv_images = true;
 	self.prog.is_procedural = true;
 	self.prog.layers.push(layer);
+}
+
+fn void? TexCompiler.compile_double_sided_stage(&self, lang::Expr* e, lang::CallArg[] args)
+{
+	bool val = true;
+	bool has_val = false;
+	foreach (i, arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (i > 0 || has_val)
+			{
+				self.fail(e, "double_sided() accepts at most 1 argument (value)");
+				return TEX_COMPILE_ERROR~;
+			}
+			val = self.compile_const_bool_arg(arg.value, "double_sided()")!;
+			has_val = true;
+			continue;
+		}
+		if (arg.name == "value" || arg.name == "double_sided")
+		{
+			val = self.compile_const_bool_arg(arg.value, "double_sided()")!;
+			has_val = true;
+		}
+		else
+		{
+			self.fail_fmt(e, "Unknown double_sided() argument '%s'", arg.name);
+			return TEX_COMPILE_ERROR~;
+		}
+	}
+	self.prog.double_sided = val;
+	self.has_double_sided_set = true;
+}
+
+fn TexColorVal TexCompiler.emit_img_color_val(&self, int img_idx, int mode, float scale, bool flip_y, bool has_alpha)
+{
+	sz base = self.prog.code.len();
+	self.prog.code.push({ .op = PUSH_CONST, .imm = scale });
+	self.prog.code.push({ .op = SAMPLE_IMAGE_COLOR, .target = img_idx, .aux = (mode & 1) | (flip_y ? 2 : 0) });
+	return {
+		.valid = true,
+		.is_dynamic = true,
+		.has_alpha = has_alpha,
+		.expr = {
+			.valid = true,
+			.is_const = false,
+			.start = (uint)base,
+			.len = 2,
+		},
+	};
+}
+
+fn TexExprRef TexCompiler.emit_img_scalar_ref(&self, int img_idx, int mode, float scale, int chan)
+{
+	sz base = self.prog.code.len();
+	self.prog.code.push({ .op = PUSH_CONST, .imm = scale });
+	self.prog.code.push({ .op = SAMPLE_IMAGE_GRAY, .target = img_idx, .aux = ((mode & 1) << 3) | (chan & 7) });
+	return {
+		.valid = true,
+		.is_const = false,
+		.start = (uint)base,
+		.len = 2,
+	};
+}
+
+fn void? TexCompiler.compile_load_mat_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	lang::ExprId path_id = lang::NO_EXPR;
+	lang::ExprId albedo_id = lang::NO_EXPR;
+	lang::ExprId normal_id = lang::NO_EXPR;
+	lang::ExprId orm_id = lang::NO_EXPR;
+	lang::ExprId rough_id = lang::NO_EXPR;
+	lang::ExprId metal_id = lang::NO_EXPR;
+	lang::ExprId ao_id = lang::NO_EXPR;
+	lang::ExprId height_id = lang::NO_EXPR;
+	lang::ExprId emissive_id = lang::NO_EXPR;
+
+	int sample_mode = 1; // UV mode by default for pre-made materials
+	uint default_layer = 0;
+	bool normal_flip_y = false;
+	float normal_strength = 1.0f;
+	bool has_normal_strength = false;
+	float emissive_strength = 1.0f;
+	float alpha_override = 1.0f;
+	bool has_alpha_override = false;
+	bool explicit_tileable = false;
+	bool tileable_val = true;
+	bool has_scale_kw = false;
+	Vec2f scale_kw = { 1.0f, 1.0f };
+
+	foreach (i, arg : args)
+	{
+		String k = arg.name;
+		if (k.len == 0)
+		{
+			if (i == 0 && path_id == lang::NO_EXPR)
+			{
+				path_id = arg.value;
+				continue;
+			}
+			self.fail(e, "load_mat() accepts at most one positional argument (path)");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (k)
+		{
+			case "path":      path_id = arg.value;
+			case "albedo":
+			case "basecolor":
+			case "color":     albedo_id = arg.value;
+			case "normal":
+			case "normal_map": normal_id = arg.value;
+			case "orm":       orm_id = arg.value;
+			case "rough":
+			case "roughness": rough_id = arg.value;
+			case "metal":
+			case "metallic":  metal_id = arg.value;
+			case "ao":
+			case "occlusion": ao_id = arg.value;
+			case "height":    height_id = arg.value;
+			case "emissive":  emissive_id = arg.value;
+			case "layer":
+				default_layer = self.compile_const_layer_arg(arg.value, "load_mat()")!;
+			case "mode":
+				String mstr = self.resolve_string_arg(arg.value, "load_mat() mode")!;
+				sample_mode = self.parse_image_mode(self.ast.expr(arg.value), mstr)!;
+			case "scale":
+			case "uv_scale":
+				scale_kw = self.compile_const_vec2_arg(arg.value, "load_mat(uv_scale=...)", allow_scalar: true, reject_zero: true)!;
+				has_scale_kw = true;
+				self.prog.uv_scale = scale_kw;
+				self.has_uv_scale_set = true;
+			case "uv_offset":
+				self.prog.uv_offset = self.compile_const_vec2_arg(arg.value, "load_mat(uv_offset=...)", allow_scalar: false, reject_zero: false)!;
+				self.has_uv_offset_set = true;
+			case "uv_rot":
+				self.prog.uv_rot = self.compile_const_deg_arg(arg.value, "load_mat(uv_rot=...)")!;
+				self.has_uv_rot_set = true;
+			case "tileable":
+				tileable_val = self.compile_const_bool_arg(arg.value, "load_mat(tileable=...)")!;
+				explicit_tileable = true;
+			case "normal_flip_y":
+				normal_flip_y = self.compile_const_bool_arg(arg.value, "load_mat(normal_flip_y=...)")!;
+			case "normal_strength":
+				TexExprRef nsr = self.compile_scalar(arg.value)!;
+				if (!nsr.is_const || !math::is_finite(nsr.const_val) || nsr.const_val < 0.0f)
+				{
+					self.fail(self.ast.expr(arg.value), "load_mat(normal_strength=...) must be a constant number >= 0");
+					return TEX_COMPILE_ERROR~;
+				}
+				normal_strength = math::clamp(nsr.const_val, 0.0f, 8.0f);
+				has_normal_strength = true;
+			case "emissive_strength":
+				emissive_strength = self.compile_const_nonneg_float_arg(arg.value, "load_mat(emissive_strength=...)")!;
+			case "alpha":
+				TexExprRef ar = self.compile_scalar(arg.value)!;
+				if (!ar.is_const || !math::is_finite(ar.const_val))
+				{
+					self.fail(self.ast.expr(arg.value), "load_mat(alpha=...) must be a constant number in 0..1");
+					return TEX_COMPILE_ERROR~;
+				}
+				alpha_override = math::clamp(ar.const_val, 0.0f, 1.0f);
+				has_alpha_override = true;
+			case "double_sided":
+				self.prog.double_sided = self.compile_const_bool_arg(arg.value, "load_mat(double_sided=...)")!;
+				self.has_double_sided_set = true;
+			case "ior":
+				self.prog.ior = self.compile_const_ior_arg(arg.value, "load_mat(ior=...)")!;
+				self.prog.has_ior = true;
+				self.has_ior_set = true;
+			case "unlit":
+				self.prog.unlit = self.compile_const_bool_arg(arg.value, "load_mat(unlit=...)")!;
+				self.has_unlit_set = true;
+			case "ktx":
+				String ktx_str = self.resolve_string_arg(arg.value, "load_mat(ktx=...)")!;
+				self.prog.ktx_hint = self.parse_ktx_hint(self.ast.expr(arg.value), ktx_str)!;
+				self.has_ktx_hint_set = true;
+			default:
+				self.fail_fmt(e, "Unknown load_mat() argument '%s'", k);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	int albedo_img = -1;
+	bool albedo_has_alpha = true;
+	int normal_img = -1;
+	int orm_img = -1;
+	int ao_img = -1;
+	int ao_chan = 0;
+	int rough_img = -1;
+	int rough_chan = 0;
+	int metal_img = -1;
+	int metal_chan = 0;
+	int height_img = -1;
+	int height_chan = 0;
+	int emissive_img = -1;
+	float rough_factor = 0.55f;
+	float metal_factor = 0.0f;
+	float ao_factor = 1.0f;
+	bool rough_scalar_override = false;
+	bool metal_scalar_override = false;
+	bool ao_scalar_override = false;
+	bool from_packed_layers = false;
+
+	if (path_id != lang::NO_EXPR)
+	{
+		String raw_path = self.resolve_string_arg(path_id, "load_mat path")!;
+		lang::Expr* pe = self.ast.expr(path_id);
+		DString resolved;
+		resolved.init(self.prog.allocator, 128);
+		defer resolved.free();
+		self.resolve_image_path(pe, raw_path, &resolved, allow_dir: true)!;
+		String res_s = resolved.str_view();
+
+		if (file::is_dir(res_s))
+		{
+			FolderPbrMaps fmaps = discover_folder_pbr_maps(res_s, self.prog.allocator);
+			defer fmaps.free();
+			if (fmaps.albedo.len == 0 && fmaps.normal.len == 0 && fmaps.orm.len == 0
+				&& fmaps.rough.len == 0 && fmaps.metal.len == 0 && fmaps.ao.len == 0
+				&& fmaps.height.len == 0 && fmaps.emissive.len == 0)
+			{
+				self.fail_fmt(pe, "No PBR texture maps found in directory '%s'", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+			if (fmaps.albedo.len > 0) albedo_img = self.load_tex_image_from_resolved(pe, fmaps.albedo, fmaps.albedo, 0)!;
+			if (fmaps.normal.len > 0) normal_img = self.load_tex_image_from_resolved(pe, fmaps.normal, fmaps.normal, 0)!;
+			if (fmaps.orm.len > 0) orm_img = self.load_tex_image_from_resolved(pe, fmaps.orm, fmaps.orm, 0)!;
+			if (fmaps.rough.len > 0) rough_img = self.load_tex_image_from_resolved(pe, fmaps.rough, fmaps.rough, 0)!;
+			if (fmaps.metal.len > 0) metal_img = self.load_tex_image_from_resolved(pe, fmaps.metal, fmaps.metal, 0)!;
+			if (fmaps.ao.len > 0) ao_img = self.load_tex_image_from_resolved(pe, fmaps.ao, fmaps.ao, 0)!;
+			if (fmaps.height.len > 0) height_img = self.load_tex_image_from_resolved(pe, fmaps.height, fmaps.height, 0)!;
+			if (fmaps.emissive.len > 0) emissive_img = self.load_tex_image_from_resolved(pe, fmaps.emissive, fmaps.emissive, 0)!;
+		}
+		else
+		{
+			char[]? raw_bytes = file::load(self.prog.allocator, res_s);
+			if (catch raw_bytes)
+			{
+				self.fail_fmt(pe, "Cannot read image '%s'", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+			defer alloc::free(self.prog.allocator, raw_bytes);
+
+			KtxLayerLayout klayout;
+			if (is_ktx2_bytes(raw_bytes))
+			{
+				@pool()
+				{
+					if (try kv = read_ktx2_kv_string(raw_bytes, "three.layers", tmem))
+					{
+						klayout = parse_three_layers_layout(kv);
+					}
+				};
+			}
+
+			if (klayout.valid)
+			{
+				from_packed_layers = true;
+				albedo_has_alpha = klayout.albedo_has_alpha;
+				if (klayout.albedo.valid)
+				{
+					albedo_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.albedo.layer, raw_bytes)!;
+				}
+				if (klayout.normal.valid)
+				{
+					normal_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.normal.layer, raw_bytes)!;
+				}
+				if (klayout.orm.valid)
+				{
+					orm_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.orm.layer, raw_bytes)!;
+				}
+				if (klayout.ao.valid)
+				{
+					ao_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.ao.layer, raw_bytes)!;
+					ao_chan = klayout.ao.chan;
+				}
+				if (klayout.rough.valid)
+				{
+					rough_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.rough.layer, raw_bytes)!;
+					rough_chan = klayout.rough.chan;
+				}
+				if (klayout.metal.valid)
+				{
+					metal_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.metal.layer, raw_bytes)!;
+					metal_chan = klayout.metal.chan;
+				}
+				if (klayout.height.valid)
+				{
+					height_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.height.layer, raw_bytes)!;
+					height_chan = klayout.height.chan;
+				}
+				if (klayout.emissive.valid)
+				{
+					emissive_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.emissive.layer, raw_bytes)!;
+				}
+			}
+			else
+			{
+				albedo_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, default_layer, raw_bytes)!;
+			}
+		}
+	}
+
+	if (albedo_id != lang::NO_EXPR)
+	{
+		String p = self.resolve_string_arg(albedo_id, "load_mat albedo")!;
+		albedo_img = self.load_tex_image_cached(self.ast.expr(albedo_id), p, 0)!;
+		albedo_has_alpha = true;
+	}
+	if (normal_id != lang::NO_EXPR)
+	{
+		String p = self.resolve_string_arg(normal_id, "load_mat normal")!;
+		normal_img = self.load_tex_image_cached(self.ast.expr(normal_id), p, 0)!;
+	}
+	if (orm_id != lang::NO_EXPR)
+	{
+		String p = self.resolve_string_arg(orm_id, "load_mat orm")!;
+		orm_img = self.load_tex_image_cached(self.ast.expr(orm_id), p, 0)!;
+	}
+	if (rough_id != lang::NO_EXPR)
+	{
+		String p;
+		if (self.try_resolve_string_arg(rough_id, &p))
+		{
+			rough_img = self.load_tex_image_cached(self.ast.expr(rough_id), p, 0)!;
+			rough_chan = 0;
+		}
+		else
+		{
+			TexExprRef r = self.compile_scalar(rough_id)!;
+			if (!r.is_const || !math::is_finite(r.const_val))
+			{
+				self.fail(self.ast.expr(rough_id), "load_mat(rough=...) must be a texture path or constant number");
+				return TEX_COMPILE_ERROR~;
+			}
+			rough_factor = math::clamp(r.const_val, 0.02f, 1.0f);
+			rough_img = -1;
+			rough_scalar_override = true;
+		}
+	}
+	if (metal_id != lang::NO_EXPR)
+	{
+		String p;
+		if (self.try_resolve_string_arg(metal_id, &p))
+		{
+			metal_img = self.load_tex_image_cached(self.ast.expr(metal_id), p, 0)!;
+			metal_chan = 0;
+		}
+		else
+		{
+			TexExprRef r = self.compile_scalar(metal_id)!;
+			if (!r.is_const || !math::is_finite(r.const_val))
+			{
+				self.fail(self.ast.expr(metal_id), "load_mat(metal=...) must be a texture path or constant number");
+				return TEX_COMPILE_ERROR~;
+			}
+			metal_factor = math::clamp(r.const_val, 0.0f, 1.0f);
+			metal_img = -1;
+			metal_scalar_override = true;
+		}
+	}
+	if (ao_id != lang::NO_EXPR)
+	{
+		String p;
+		if (self.try_resolve_string_arg(ao_id, &p))
+		{
+			ao_img = self.load_tex_image_cached(self.ast.expr(ao_id), p, 0)!;
+			ao_chan = 0;
+		}
+		else
+		{
+			TexExprRef r = self.compile_scalar(ao_id)!;
+			if (!r.is_const || !math::is_finite(r.const_val))
+			{
+				self.fail(self.ast.expr(ao_id), "load_mat(ao=...) must be a texture path or constant number");
+				return TEX_COMPILE_ERROR~;
+			}
+			ao_factor = math::clamp(r.const_val, 0.0f, 1.0f);
+			ao_img = -1;
+			ao_scalar_override = true;
+		}
+	}
+	if (orm_img >= 0 && (rough_scalar_override || metal_scalar_override || ao_scalar_override))
+	{
+		// Split non-overridden channels out of the packed ORM map so scalar overrides take effect.
+		if (ao_img < 0 && !ao_scalar_override) { ao_img = orm_img; ao_chan = 1; }
+		if (rough_img < 0 && !rough_scalar_override) { rough_img = orm_img; rough_chan = 2; }
+		if (metal_img < 0 && !metal_scalar_override) { metal_img = orm_img; metal_chan = 3; }
+		orm_img = -1;
+	}
+	if (height_id != lang::NO_EXPR)
+	{
+		String p = self.resolve_string_arg(height_id, "load_mat height")!;
+		height_img = self.load_tex_image_cached(self.ast.expr(height_id), p, 0)!;
+		height_chan = 0;
+	}
+	if (emissive_id != lang::NO_EXPR)
+	{
+		String p = self.resolve_string_arg(emissive_id, "load_mat emissive")!;
+		emissive_img = self.load_tex_image_cached(self.ast.expr(emissive_id), p, 0)!;
+	}
+
+	if (albedo_img < 0 && normal_img < 0 && orm_img < 0 && rough_img < 0
+		&& metal_img < 0 && ao_img < 0 && height_img < 0 && emissive_img < 0)
+	{
+		self.fail(e, "load_mat() requires a path, directory, or at least one texture map (albedo, normal, orm, rough, metal, ao, height, emissive)");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	// Triplanar mode samples directly with `scale_kw.x`; UV mode applies `uv_scale` via KHR_texture_transform / src_uv.
+	float vm_scale = (sample_mode == 0 && has_scale_kw) ? scale_kw.x : 1.0f;
+
+	TexLayer layer = { .kind = BASE_PBR, .dst_mat_reg = dst_mreg };
+	if (albedo_img >= 0)
+	{
+		layer.color_a = self.emit_img_color_val(albedo_img, sample_mode, vm_scale, false, albedo_has_alpha && !has_alpha_override);
+	}
+	else
+	{
+		layer.color_a = { .valid = true, .const_color = { 1.0f, 1.0f, 1.0f, 1.0f } };
+	}
+
+	if (has_alpha_override)
+	{
+		layer.alpha = { .valid = true, .is_const = true, .const_val = alpha_override };
+	}
+	else if (!albedo_has_alpha)
+	{
+		layer.alpha = { .valid = true, .is_const = true, .const_val = 1.0f };
+	}
+
+	if (rough_img >= 0)
+	{
+		layer.rough_a = self.emit_img_scalar_ref(rough_img, sample_mode, vm_scale, rough_chan);
+	}
+	else if (orm_img >= 0)
+	{
+		layer.rough_a = self.emit_img_scalar_ref(orm_img, sample_mode, vm_scale, 2); // G = roughness
+	}
+	else
+	{
+		layer.rough_a = { .valid = true, .is_const = true, .const_val = rough_factor };
+	}
+
+	if (metal_img >= 0)
+	{
+		layer.metal = self.emit_img_scalar_ref(metal_img, sample_mode, vm_scale, metal_chan);
+	}
+	else if (orm_img >= 0)
+	{
+		layer.metal = self.emit_img_scalar_ref(orm_img, sample_mode, vm_scale, 3); // B = metallic
+	}
+	else
+	{
+		layer.metal = { .valid = true, .is_const = true, .const_val = metal_factor };
+	}
+
+	if (ao_img >= 0)
+	{
+		layer.ao = self.emit_img_scalar_ref(ao_img, sample_mode, vm_scale, ao_chan);
+	}
+	else if (orm_img >= 0)
+	{
+		layer.ao = self.emit_img_scalar_ref(orm_img, sample_mode, vm_scale, 1); // R = AO
+	}
+	else
+	{
+		layer.ao = { .valid = true, .is_const = true, .const_val = ao_factor };
+	}
+
+	if (normal_img >= 0)
+	{
+		layer.normal_map = self.emit_img_color_val(normal_img, sample_mode, vm_scale, false, false);
+		layer.normal_flip_y = normal_flip_y;
+		self.prog.uses_normal_map = true;
+	}
+	if (has_normal_strength)
+	{
+		layer.normal_strength = { .valid = true, .is_const = true, .const_val = normal_strength };
+		self.prog.uses_normal_strength = true;
+	}
+	if (height_img >= 0 && normal_img < 0)
+	{
+		// Only differentiate height into normals when no authored normal map is supplied.
+		layer.height = self.emit_img_scalar_ref(height_img, sample_mode, vm_scale, height_chan);
+	}
+	if (emissive_img >= 0)
+	{
+		layer.color_b = self.emit_img_color_val(emissive_img, sample_mode, vm_scale, false, false);
+		layer.emissive_strength = { .valid = true, .is_const = true, .const_val = emissive_strength };
+	}
+
+	self.prog.is_procedural = true;
+	if (sample_mode == 1) self.prog.uses_uv_images = true;
+	self.prog.layers.push(layer);
+
+	if (explicit_tileable)
+	{
+		self.prog.tileable = tileable_val;
+		self.has_tileable_set = true;
+		self.load_mat_implicit_tileable = false;
+	}
+	else if (sample_mode == 1 && !self.has_tileable_set)
+	{
+		self.prog.tileable = true;
+		self.load_mat_implicit_tileable = true;
+	}
+
+	if (sample_mode == 1 && dst_mreg == 0u && self.prog.tileable)
+	{
+		DirectTexDesc d = default_direct_tex_desc();
+		d.enabled = true;
+		d.albedo_img = albedo_img;
+		d.albedo_has_alpha = albedo_has_alpha;
+		d.normal_img = normal_img;
+		d.normal_flip_y = normal_flip_y;
+		d.normal_strength = normal_strength;
+		d.orm_img = orm_img;
+		d.ao_img = ao_img;
+		d.ao_chan = ao_chan;
+		d.rough_img = rough_img;
+		d.rough_chan = rough_chan;
+		d.metal_img = metal_img;
+		d.metal_chan = metal_chan;
+		d.emissive_img = emissive_img;
+		d.emissive_strength = emissive_strength;
+		d.rough_factor = rough_factor;
+		d.metal_factor = metal_factor;
+		d.ao_factor = ao_factor;
+		d.alpha_override = alpha_override;
+		d.has_alpha_override = has_alpha_override;
+
+		if (albedo_img >= 0 && !from_packed_layers && !has_alpha_override)
+		{
+			d.albedo_passthrough = self.prog.images[(sz)albedo_img].raw_ktx2.len > 0;
+		}
+		if (normal_img >= 0 && !from_packed_layers && !normal_flip_y)
+		{
+			d.normal_passthrough = self.prog.images[(sz)normal_img].raw_ktx2.len > 0;
+		}
+		if (orm_img >= 0 && !from_packed_layers && ao_img < 0 && rough_img < 0 && metal_img < 0)
+		{
+			d.orm_passthrough = self.prog.images[(sz)orm_img].raw_ktx2.len > 0;
+		}
+		if (emissive_img >= 0 && !from_packed_layers)
+		{
+			d.emissive_passthrough = self.prog.images[(sz)emissive_img].raw_ktx2.len > 0;
+		}
+
+		self.prog.direct = d;
+	}
 }
 
 fn void? TexCompiler.compile_tile_stage(&self, lang::Expr* e, lang::CallArg[] args, bool is_tile_stage)
@@ -7586,6 +8245,7 @@ fn void? TexCompiler.compile_tile_stage(&self, lang::Expr* e, lang::CallArg[] ar
 	{
 		self.prog.tileable = seamless_val;
 		self.has_tileable_set = true;
+		if (!seamless_val) self.prog.direct.enabled = false;
 	}
 }
 
@@ -7599,6 +8259,42 @@ fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, 
 	}
 	lang::CallArg[] args = self.ast.call_arg_slice(e.call.arg_start, e.call.arg_count);
 	String callee = e.call.callee;
+
+	switch (callee)
+	{
+		case "ior":
+			self.compile_ior_stage(e, args)!;
+			return;
+		case "unlit":
+			self.compile_unlit_stage(e, args)!;
+			return;
+		case "dispersion":
+			self.compile_dispersion_stage(e, args)!;
+			return;
+		case "double_sided":
+			self.compile_double_sided_stage(e, args)!;
+			return;
+		case "tile":
+			self.compile_tile_stage(e, args, is_tile_stage: true)!;
+			self.load_mat_implicit_tileable = false;
+			return;
+		case "uv_transform":
+			self.compile_tile_stage(e, args, is_tile_stage: false)!;
+			return;
+		default:
+			break;
+	}
+
+	// Any surface-modifying stage piped onto `load_mat` switches from direct passthrough to procedural baking.
+	if (self.prog.direct.enabled)
+	{
+		self.prog.direct.enabled = false;
+		if (self.load_mat_implicit_tileable && !self.has_tileable_set)
+		{
+			self.prog.tileable = false;
+			self.load_mat_implicit_tileable = false;
+		}
+	}
 
 	switch (callee)
 	{
@@ -7629,10 +8325,6 @@ fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, 
 			self.compile_sheen_stage(e, args, dst_mreg)!;
 		case "clearcoat":
 			self.compile_clearcoat_stage(e, args, dst_mreg)!;
-		case "ior":
-			self.compile_ior_stage(e, args)!;
-		case "unlit":
-			self.compile_unlit_stage(e, args)!;
 		case "anisotropy":
 			self.compile_anisotropy_stage(e, args, dst_mreg)!;
 		case "specular":
@@ -7641,15 +8333,9 @@ fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, 
 			self.compile_transmission_stage(e, args, dst_mreg)!;
 		case "volume":
 			self.compile_volume_stage(e, args, dst_mreg)!;
-		case "dispersion":
-			self.compile_dispersion_stage(e, args)!;
 		case "image":
 		case "tex":
 			self.compile_image_stage(e, args, dst_mreg)!;
-		case "tile":
-			self.compile_tile_stage(e, args, is_tile_stage: true)!;
-		case "uv_transform":
-			self.compile_tile_stage(e, args, is_tile_stage: false)!;
 		default:
 			if (try m = self.find_macro(callee))
 			{
@@ -7766,6 +8452,8 @@ fn void? TexCompiler.compile_material_into(&self, lang::ExprId id, uint dst_mreg
 					self.compile_pbr_stage(e, args, dst_mreg)!;
 				case "preset":
 					self.compile_preset_stage(e, args, dst_mreg)!;
+				case "load_mat":
+					self.compile_load_mat_stage(e, args, dst_mreg)!;
 				case "mat_blend":
 					self.compile_mat_blend_stage(e, args, is_piped: false, dst_mreg: dst_mreg)!;
 				default:
@@ -7774,7 +8462,7 @@ fn void? TexCompiler.compile_material_into(&self, lang::ExprId id, uint dst_mreg
 						self.expand_macro_as_material(e, m, args, has_piped_mreg: false, piped_mreg: 0, dst_mreg: dst_mreg)!;
 						return;
 					}
-					self.fail_fmt(e, "Tex-Pipe material must start with pbr(), preset(), mat_blend(), or a material, got '%s'", e.call.callee);
+					self.fail_fmt(e, "Tex-Pipe material must start with pbr(), preset(), load_mat(), mat_blend(), or a material, got '%s'", e.call.callee);
 					return TEX_COMPILE_ERROR~;
 			}
 
@@ -7831,6 +8519,8 @@ fn TexProgram? compile_tex_program(
 	};
 	compiler.syms.init(allocator);
 	defer compiler.syms.free();
+	compiler.loaded_images.init(allocator);
+	defer compiler.free_loaded_images();
 
 	compiler.compile_material_into(root, 0u)!;
 	return prog;

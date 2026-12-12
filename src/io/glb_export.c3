@@ -120,6 +120,7 @@ struct GlbExportOptions
 	bool quantize;                // when true, quantize vertex attributes with KHR_mesh_quantization
 	uint lods;                    // 0 or 1 = LOD0 only; 2..8 = emit `<name>_LOD0.._LOD{N-1}`
 	double lod_ratio;             // per-step triangle retention ratio in `[0.05, 0.95]` (`<= 0` -> `0.5`)
+	bool disable_ktx_passthrough; // when true, re-encode direct `.ktx2` maps according to `texture_format` instead of verbatim passthrough
 }
 
 <* Summary counts of geometry, colliders, and bytes written to a `.glb` file. *>
@@ -318,6 +319,7 @@ struct TexEncodeOpts @private
 {
 	TextureFormat format;
 	int ktx_quality;
+	bool preserve_ktx2;
 }
 
 fn uint resolve_ktx_codec(TextureFormat fmt, tex::KtxHint hint, MapRole role) @private
@@ -350,6 +352,18 @@ fn uint resolve_ktx_codec(TextureFormat fmt, tex::KtxHint hint, MapRole role) @p
 					}
 			}
 	}
+}
+
+fn uint add_raw_ktx2_texture(
+	GltfBuilder* builder,
+	String name,
+	char[] raw_ktx2,
+	int sampler_idx
+) @private
+{
+	uint img_idx = builder.add_image(name, raw_ktx2, gltf::ImageType.IMAGE_KTX2);
+	builder.require_extension(gltf::TEXTURE_BASISU_EXTENSION);
+	return builder.add_texture(img_idx, sampler_idx, extension: gltf::TEXTURE_BASISU_EXTENSION);
 }
 
 fn uint? add_png_texture(
@@ -568,85 +582,121 @@ fn uint? emit_baked_material(
 	}
 	sz pixel_count = (sz)btex.width * (sz)btex.height;
 
-	uint albedo_tex = add_albedo_texture(
-		builder,
-		string::tformat("%s_albedo", mat_label),
-		btex,
-		samp,
-		enc)!;
+	uint albedo_tex = (enc.preserve_ktx2 && btex.raw_albedo_ktx2.len > 0)
+		? add_raw_ktx2_texture(builder, string::tformat("%s_albedo", mat_label), btex.raw_albedo_ktx2, samp)
+		: add_albedo_texture(builder, string::tformat("%s_albedo", mat_label), btex, samp, enc)!;
 
-	image::Image orm_img = {
-		.width = btex.width,
-		.height = btex.height,
-		.bit_depth = 8,
-		.format = RGB,
-		.pixels = btex.orm_rgb,
-	};
-	uint orm_tex = add_encoded_texture(
-		builder,
-		string::tformat("%s_orm", mat_label),
-		&orm_img,
-		btex.ktx_hint,
-		ORM,
-		samp,
-		enc)!;
+	bool has_orm = !btex.omit_orm && (btex.orm_rgb.len >= pixel_count * 3 || (enc.preserve_ktx2 && btex.raw_orm_ktx2.len > 0));
+	WriteTextureRef orm_ref = gltf::NO_TEXTURE_REF;
+	if (has_orm)
+	{
+		uint orm_tex;
+		if (enc.preserve_ktx2 && btex.raw_orm_ktx2.len > 0)
+		{
+			orm_tex = add_raw_ktx2_texture(builder, string::tformat("%s_orm", mat_label), btex.raw_orm_ktx2, samp);
+		}
+		else
+		{
+			image::Image orm_img = {
+				.width = btex.width,
+				.height = btex.height,
+				.bit_depth = 8,
+				.format = RGB,
+				.pixels = btex.orm_rgb,
+			};
+			orm_tex = add_encoded_texture(
+				builder,
+				string::tformat("%s_orm", mat_label),
+				&orm_img,
+				btex.ktx_hint,
+				ORM,
+				samp,
+				enc)!;
+		}
+		orm_ref = texture_ref_transformed(orm_tex, btex);
+	}
 
-	image::Image normal_img = {
-		.width = btex.width,
-		.height = btex.height,
-		.bit_depth = 8,
-		.format = RGB,
-		.pixels = btex.normal_rgb,
-	};
-	uint normal_tex = add_encoded_texture(
-		builder,
-		string::tformat("%s_normal", mat_label),
-		&normal_img,
-		btex.ktx_hint,
-		NORMAL,
-		samp,
-		enc)!;
+	bool has_normal = !btex.omit_normal && (btex.normal_rgb.len >= pixel_count * 3 || (enc.preserve_ktx2 && btex.raw_normal_ktx2.len > 0));
+	WriteTextureRef normal_ref = gltf::NO_TEXTURE_REF;
+	float normal_scale = (btex.direct_normal_scale > 0.0f) ? btex.direct_normal_scale : 1.0f;
+	if (has_normal)
+	{
+		uint normal_tex;
+		if (enc.preserve_ktx2 && btex.raw_normal_ktx2.len > 0)
+		{
+			normal_tex = add_raw_ktx2_texture(builder, string::tformat("%s_normal", mat_label), btex.raw_normal_ktx2, samp);
+		}
+		else
+		{
+			image::Image normal_img = {
+				.width = btex.width,
+				.height = btex.height,
+				.bit_depth = 8,
+				.format = RGB,
+				.pixels = btex.normal_rgb,
+			};
+			normal_tex = add_encoded_texture(
+				builder,
+				string::tformat("%s_normal", mat_label),
+				&normal_img,
+				btex.ktx_hint,
+				NORMAL,
+				samp,
+				enc)!;
+		}
+		normal_ref = texture_ref_transformed(normal_tex, btex);
+	}
 
-	bool has_emissive = btex.has_emissive && btex.emissive_rgb.len >= pixel_count * 3;
+	bool has_emissive = btex.has_emissive && (btex.emissive_rgb.len >= pixel_count * 3 || (enc.preserve_ktx2 && btex.raw_emissive_ktx2.len > 0));
 	WriteTextureRef emissive_ref = gltf::NO_TEXTURE_REF;
 	Vec3 emissive_factor = { 0.0f, 0.0f, 0.0f };
 	if (has_emissive)
 	{
-		image::Image emissive_img = {
-			.width = btex.width,
-			.height = btex.height,
-			.bit_depth = 8,
-			.format = RGB,
-			.pixels = btex.emissive_rgb,
-		};
-		uint emissive_tex = add_encoded_texture(
-			builder,
-			string::tformat("%s_emissive", mat_label),
-			&emissive_img,
-			btex.ktx_hint,
-			EMISSIVE,
-			samp,
-			enc)!;
+		uint emissive_tex;
+		if (enc.preserve_ktx2 && btex.raw_emissive_ktx2.len > 0)
+		{
+			emissive_tex = add_raw_ktx2_texture(builder, string::tformat("%s_emissive", mat_label), btex.raw_emissive_ktx2, samp);
+		}
+		else
+		{
+			image::Image emissive_img = {
+				.width = btex.width,
+				.height = btex.height,
+				.bit_depth = 8,
+				.format = RGB,
+				.pixels = btex.emissive_rgb,
+			};
+			emissive_tex = add_encoded_texture(
+				builder,
+				string::tformat("%s_emissive", mat_label),
+				&emissive_img,
+				btex.ktx_hint,
+				EMISSIVE,
+				samp,
+				enc)!;
+		}
 		emissive_ref = texture_ref_transformed(emissive_tex, btex);
 		emissive_factor = { 1.0f, 1.0f, 1.0f };
 	}
 
 	AlphaMode alpha_mode = btex.has_alpha ? AlphaMode.BLEND : AlphaMode.OPAQUE;
+	float metallic_factor = has_orm ? 1.0f : math::clamp(btex.direct_metallic, 0.0f, 1.0f);
+	float roughness_factor = has_orm ? 1.0f : math::clamp(btex.direct_roughness, 0.02f, 1.0f);
 	uint gltf_mat = builder.add_material(
 		mat_label,
 		base_color: { 1.0f, 1.0f, 1.0f, 1.0f },
-		metallic: 1.0f,
-		roughness: 1.0f,
+		metallic: metallic_factor,
+		roughness: roughness_factor,
 		base_color_texture: texture_ref_transformed(albedo_tex, btex),
 		double_sided: mat_def.double_sided || btex.double_sided,
 		alpha_mode: alpha_mode
 	);
 
-	// Occlusion (R) and metallic-roughness (G/B) share the single packed ORM texture.
-	WriteTextureRef orm_ref = texture_ref_transformed(orm_tex, btex);
+	// Occlusion (R) and metallic-roughness (G/B) share the single packed ORM texture when present.
 	builder.set_material_maps(
 		gltf_mat,
-		normal: texture_ref_transformed(normal_tex, btex),
+		normal: normal_ref,
+		normal_scale: normal_scale,
 		occlusion: orm_ref,
 		emissive: emissive_ref,
 		emissive_factor: emissive_factor,
@@ -1234,7 +1284,9 @@ fn sz? emit_tri_primitives(
 	QuantizeTransform qt,
 	GlbExportStats* stats,
 	int[] baked_mat_remap = {},
-	int shared_mat_override = -1
+	int shared_mat_override = -1,
+	tex::BakedScene* baked_scene = null,
+	int[] shared_mat_remap = {}
 ) @private => @pool()
 {
 	sz vert_count = tri.positions.len();
@@ -1323,6 +1375,33 @@ fn sz? emit_tri_primitives(
 					if (mkey < baked_mat_remap.len)
 					{
 						baked_mat_remap[mkey] = (int)gltf_mat;
+					}
+				}
+			}
+			else if (baked_scene != null && @ok(baked_scene.find_shared_texture(mid)))
+			{
+				sz mkey = (sz)mid;
+				if (mkey < shared_mat_remap.len && shared_mat_remap[mkey] >= 0)
+				{
+					gltf_mat = (uint)shared_mat_remap[mkey];
+				}
+				else
+				{
+					tex::BakedPbrTextures* sbtex = baked_scene.find_shared_texture(mid)!!;
+					gltf_mat = emit_baked_material(
+						builder,
+						scene,
+						"",
+						false,
+						false,
+						mid,
+						sbtex,
+						sampler_idx,
+						enc,
+						stats)!;
+					if (mkey < shared_mat_remap.len)
+					{
+						shared_mat_remap[mkey] = (int)gltf_mat;
 					}
 				}
 			}
@@ -1444,7 +1523,9 @@ fn bool? emit_tri_mesh(
 	bool quantize = false,
 	bool has_external_colliders = false,
 	int[] baked_mat_remap = {},
-	int shared_mat_override = -1
+	int shared_mat_override = -1,
+	tex::BakedScene* baked_scene = null,
+	int[] shared_mat_remap = {}
 ) @private
 {
 	sz vert_count = tri.positions.len();
@@ -1468,7 +1549,9 @@ fn bool? emit_tri_mesh(
 		qt,
 		stats,
 		baked_mat_remap: baked_mat_remap,
-		shared_mat_override: shared_mat_override)!;
+		shared_mat_override: shared_mat_override,
+		baked_scene: baked_scene,
+		shared_mat_remap: shared_mat_remap)!;
 	if (emitted == 0) return false;
 
 	uint node;
@@ -1650,7 +1733,9 @@ fn bool? emit_baked_part_lods(
 	uint requested_lods,
 	GlbExportStats* stats,
 	uint* out_lod0_node = null,
-	int shared_mat_override = -1
+	int shared_mat_override = -1,
+	tex::BakedScene* baked_scene = null,
+	int[] shared_mat_remap = {}
 ) @private => @pool()
 {
 	Vec3 pivot = kmath::vec3d_to_f(part.pivot);
@@ -1682,7 +1767,9 @@ fn bool? emit_baked_part_lods(
 		quantize: quantize,
 		has_external_colliders: has_external_colliders,
 		baked_mat_remap: baked_mat_remap,
-		shared_mat_override: shared_mat_override
+		shared_mat_override: shared_mat_override,
+		baked_scene: baked_scene,
+		shared_mat_remap: shared_mat_remap
 	)!;
 	if (!ok) return false;
 
@@ -1704,7 +1791,9 @@ fn bool? emit_baked_part_lods(
 			enc: enc,
 			quantize: quantize,
 			baked_mat_remap: baked_mat_remap,
-			shared_mat_override: shared_mat_override
+			shared_mat_override: shared_mat_override,
+			baked_scene: baked_scene,
+			shared_mat_remap: shared_mat_remap
 		)!;
 	}
 	return true;
@@ -1995,7 +2084,8 @@ fn bool? emit_baked_merged_level(
 	sz level,
 	bool has_lods,
 	GlbExportStats* stats,
-	int shared_mat_override = -1
+	int shared_mat_override = -1,
+	int[] shared_mat_remap = {}
 ) @private => @pool()
 {
 	String level_name = has_lods ? string::tformat("merged_LOD%d", level) : "merged";
@@ -2033,7 +2123,9 @@ fn bool? emit_baked_merged_level(
 			qt,
 			stats,
 			baked_mat_remap: part_remap,
-			shared_mat_override: shared_mat_override)!;
+			shared_mat_override: shared_mat_override,
+			baked_scene: baked,
+			shared_mat_remap: shared_mat_remap)!;
 	}
 	if (stats.primitives == prims_before) return false;
 
@@ -2124,7 +2216,15 @@ fn void? emit_baked_scene(
 	int sampler_idx = -1;
 	bool multi_part = baked.parts.len() > 1;
 	bool use_scene_colliders = opts.cull_hidden || baked.culled;
-	TexEncodeOpts enc = { .format = opts.texture_format, .ktx_quality = opts.ktx_quality };
+	TexEncodeOpts enc = {
+		.format = opts.texture_format,
+		.ktx_quality = opts.ktx_quality,
+		.preserve_ktx2 = !opts.disable_ktx_passthrough,
+	};
+
+	int[] shared_mat_remap = alloc::new_array(mem, int, scene.materials.len());
+	defer alloc::free(mem, shared_mat_remap);
+	foreach (&slot : shared_mat_remap) *slot = -1;
 
 	int shared_mat_override = -1;
 	if (baked.has_shared_atlas)
@@ -2173,7 +2273,9 @@ fn void? emit_baked_scene(
 			false,
 			opts.lods,
 			stats,
-			shared_mat_override: shared_mat_override
+			shared_mat_override: shared_mat_override,
+			baked_scene: baked,
+			shared_mat_remap: shared_mat_remap
 		)!)
 		{
 			return EXPORT_EMPTY_SCENE~;
@@ -2212,7 +2314,8 @@ fn void? emit_baked_scene(
 				level,
 				max_extra > 0,
 				stats,
-				shared_mat_override: shared_mat_override
+				shared_mat_override: shared_mat_override,
+				shared_mat_remap: shared_mat_remap
 			)!;
 			if (level == 0 && !ok) return EXPORT_EMPTY_SCENE~;
 		}
@@ -2249,7 +2352,9 @@ fn void? emit_baked_scene(
 				opts.lods,
 				stats,
 				&merged_node,
-				shared_mat_override: shared_mat_override
+				shared_mat_override: shared_mat_override,
+				baked_scene: baked,
+				shared_mat_remap: shared_mat_remap
 			)!;
 			if (emitted && opts.collider_mode == NONE)
 			{
@@ -2292,7 +2397,9 @@ fn void? emit_baked_scene(
 			false,
 			opts.lods,
 			stats,
-			shared_mat_override: shared_mat_override
+			shared_mat_override: shared_mat_override,
+			baked_scene: baked,
+			shared_mat_remap: shared_mat_remap
 		)!;
 	}
 	if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;

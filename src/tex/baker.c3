@@ -691,6 +691,7 @@ fn Vec4f compute_texel_tangent(
 
 fn double rasterize_uv_attributes(
 	mesh::TriMesh* target_tri,
+	mesh::TriMesh* src_uv_tri,
 	float[] corner_curv,
 	Vec3f pivot_f,
 	Vec3f bbox_min,
@@ -704,6 +705,17 @@ fn double rasterize_uv_attributes(
 	bool has_tangents = target_tri.tangents.len() == target_tri.positions.len();
 	sz tri_count = target_tri.indices.len() / 3;
 	bool has_tri_mats = target_tri.tri_materials.len() == tri_count;
+	bool has_src = src_uv_tri != null
+		&& src_uv_tri.indices.len() == target_tri.indices.len()
+		&& src_uv_tri.uvs.len() == src_uv_tri.positions.len();
+	bool has_src_tan = has_src && src_uv_tri.tangents.len() == src_uv_tri.positions.len();
+	if (has_src)
+	{
+		sz count = (sz)maps.width * (sz)maps.height;
+		maps.src_uv = alloc::new_array(maps.allocator, Vec2f, count);
+		maps.src_tangent = alloc::new_array(maps.allocator, Vec4f, count);
+		for (sz i = 0; i < count; i++) maps.src_tangent[i] = { 1, 0, 0, 1 };
+	}
 	double total_area_3d = 0.0;
 
 	for (sz ti = 0; ti < tri_count; ti++)
@@ -781,6 +793,46 @@ fn double rasterize_uv_attributes(
 			}
 		}
 
+		Vec2f suv0 = {};
+		Vec2f suv1 = {};
+		Vec2f suv2 = {};
+		Vec4f st0 = {};
+		Vec4f st1 = {};
+		Vec4f st2 = {};
+		Vec3f src_tri_t = { 0, 0, 0 };
+		Vec3f src_tri_b = { 0, 0, 0 };
+		bool has_src_tri_tb = false;
+		if (has_src)
+		{
+			uint si0 = src_uv_tri.indices[ti * 3 + 0];
+			uint si1 = src_uv_tri.indices[ti * 3 + 1];
+			uint si2 = src_uv_tri.indices[ti * 3 + 2];
+			suv0 = src_uv_tri.uvs[si0];
+			suv1 = src_uv_tri.uvs[si1];
+			suv2 = src_uv_tri.uvs[si2];
+			if (has_src_tan)
+			{
+				st0 = src_uv_tri.tangents[si0];
+				st1 = src_uv_tri.tangents[si1];
+				st2 = src_uv_tri.tangents[si2];
+			}
+			else
+			{
+				Vec3f dp1 = v1 - v0;
+				Vec3f dp2 = v2 - v0;
+				Vec2f duv1 = suv1 - suv0;
+				Vec2f duv2 = suv2 - suv0;
+				float sdet = duv1.x * duv2.y - duv2.x * duv1.y;
+				if (math::abs(sdet) > 1e-10f)
+				{
+					float inv_sdet = 1.0f / sdet;
+					src_tri_t = (dp1 * duv2.y - dp2 * duv1.y) * inv_sdet;
+					src_tri_b = (dp1 * duv2.x - dp2 * duv1.x) * inv_sdet;
+					has_src_tri_tb = true;
+				}
+			}
+		}
+
 		bool any_hit = false;
 		for (int y = min_y; y <= max_y; y++)
 		{
@@ -811,7 +863,14 @@ fn double rasterize_uv_attributes(
 				Vec4f tan = compute_texel_tangent(
 					n, has_tangents, t0, t1, t2, w0, w1, w2, has_tri_uv_tb, tri_t, tri_b);
 				float curv = math::clamp(cv0 * w0 + cv1 * w1 + cv2 * w2, -1.0f, 1.0f);
-				write_raster_texel(maps, row_off + (sz)x, wp, n, tan, curv, (uint)tri_mat, bbox_min, bbox_size);
+				sz dst_idx = row_off + (sz)x;
+				write_raster_texel(maps, dst_idx, wp, n, tan, curv, (uint)tri_mat, bbox_min, bbox_size);
+				if (has_src)
+				{
+					maps.src_uv[dst_idx] = suv0 * w0 + suv1 * w1 + suv2 * w2;
+					maps.src_tangent[dst_idx] = compute_texel_tangent(
+						n, has_src_tan, st0, st1, st2, w0, w1, w2, has_src_tri_tb, src_tri_t, src_tri_b);
+				}
 				any_hit = true;
 			}
 		}
@@ -834,6 +893,12 @@ fn double rasterize_uv_attributes(
 						n, has_tangents, t0, t1, t2, w, w, w, has_tri_uv_tb, tri_t, tri_b);
 					float curv = math::clamp((cv0 + cv1 + cv2) * w, -1.0f, 1.0f);
 					write_raster_texel(maps, c_idx, wp, n, tan, curv, (uint)tri_mat, bbox_min, bbox_size);
+					if (has_src)
+					{
+						maps.src_uv[c_idx] = (suv0 + suv1 + suv2) * w;
+						maps.src_tangent[c_idx] = compute_texel_tangent(
+							n, has_src_tan, st0, st1, st2, w, w, w, has_src_tri_tb, src_tri_t, src_tri_b);
+					}
 				}
 			}
 		}
@@ -1569,6 +1634,11 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 				Vec3f bent_sum = { 0, 0, 0 };
 				Vec3f tan_sum = { 0, 0, 0 };
 				float tan_w_sum = 0.0f;
+				Vec2f src_uv_sum = { 0, 0 };
+				Vec3f src_tan_sum = { 0, 0, 0 };
+				float src_tan_w_sum = 0.0f;
+				bool has_src_uv = maps.src_uv.len >= count;
+				bool has_src_tan = maps.src_tangent.len >= count;
 				Vec3f bbox_sum = { 0, 0, 0 };
 				float ao_sum = 0.0f;
 				float contact_ao_sum = 0.0f;
@@ -1609,6 +1679,13 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 						Vec4f nt = maps.tangent[n_idx];
 						tan_sum += (Vec3f){ nt.x, nt.y, nt.z };
 						tan_w_sum += nt.w;
+						if (has_src_uv) src_uv_sum += maps.src_uv[n_idx];
+						if (has_src_tan)
+						{
+							Vec4f st = maps.src_tangent[n_idx];
+							src_tan_sum += (Vec3f){ st.x, st.y, st.z };
+							src_tan_w_sum += st.w;
+						}
 						bbox_sum += maps.bbox_norm[n_idx];
 						ao_sum += maps.ao[n_idx];
 						contact_ao_sum += maps.contact_ao[n_idx];
@@ -1650,6 +1727,14 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 				maps.edge_wear[idx] = wear_sum * inv;
 				maps.cavity[idx] = cav_sum * inv;
 				maps.curvature[idx] = curv_sum * inv;
+				if (has_src_uv) maps.src_uv[idx] = src_uv_sum * inv;
+				if (has_src_tan)
+				{
+					Vec3f st_ortho = kmath::vec3f_safe_norm(src_tan_sum - n * n.dot(src_tan_sum));
+					maps.src_tangent[idx] = st_ortho.dot(st_ortho) > 0.5f
+						? (Vec4f){ st_ortho.x, st_ortho.y, st_ortho.z, src_tan_w_sum < 0.0f ? -1.0f : 1.0f }
+						: orthonormal_tangent(n);
+				}
 				maps.mat_id[idx] = fallback_mat;
 				maps.valid[idx] = true;
 				any_filled = true;
@@ -1702,7 +1787,8 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 	mesh::TriMesh* target_tri,
 	BakeOccluder* occluder,
 	BakeOptions opts = {},
-	Allocator allocator = mem)
+	Allocator allocator = mem,
+	mesh::TriMesh* src_uv_tri = null)
 {
 	validate_bake_inputs(target_tri, opts)!;
 
@@ -1747,6 +1833,7 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 		compute_corner_curvatures(target_tri, avg_bbox, curv_sharp_deg, corner_curv);
 		total_area_3d = rasterize_uv_attributes(
 			target_tri,
+			src_uv_tri,
 			corner_curv,
 			pivot_f,
 			bbox_min,

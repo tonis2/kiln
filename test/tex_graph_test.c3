@@ -784,7 +784,8 @@ fn void test_image_gray_image_color_and_sandbox_rejection()
 	defer ast.free();
 	TexProgram prog = tex::compile_tex_program(&ast, kiln_tex_graph_test_helpers::first_material_expr(&ast), {}, mem, &err)!!;
 	defer prog.free();
-	test::eq(prog.images.len(), (sz)3);
+	// Identical `(path, layer)` loads are deduplicated across nodes in the same material program.
+	test::eq(prog.images.len(), (sz)1);
 
 	EvalCtx left_c = { .pos = { 0.25f, 0.0f, 0.25f }, .normal = { 0, 1, 0 }, .u = 0.25f, .v = 0.25f };
 	EvalCtx right_c = { .pos = { 0.75f, 0.0f, 0.25f }, .normal = { 0, 1, 0 }, .u = 0.75f, .v = 0.25f };

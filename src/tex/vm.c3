@@ -39,17 +39,21 @@ const sz TEX_VM_MREG_CAP = 16;
 <* Maximum 3D domain-warping `pos_stack` nesting depth. *>
 const sz TEX_VM_POS_CAP = 8;
 
-<* Scalar or sRGB color variable passed from `.kiln` script scope into material compilation. *>
+<* Scalar, sRGB color, or string variable passed from `.kiln` script scope into material compilation. *>
 struct TexBinding
 {
 	<* Variable identifier name (borrowed during compilation). *>
 	String name;
-	<* True when `color` holds an sRGB RGBA value; false when `scalar` holds a number. *>
+	<* True when `color` holds an sRGB RGBA value. *>
 	bool is_color;
-	<* Numeric value when `!is_color`. *>
+	<* True when `str_val` holds a non-hex string value (e.g. a texture path). *>
+	bool is_string;
+	<* Numeric value when `!is_color && !is_string`. *>
 	float scalar;
 	<* Display sRGB RGBA color in `[0, 1]` when `is_color`. *>
 	Vec4f color;
+	<* Borrowed string payload when `is_string`. *>
+	String str_val;
 }
 
 <* Bytecode opcodes for scalar, color, pattern, warp, and spatial-buffer Tex-Graph expressions. *>
@@ -423,6 +427,10 @@ struct TexLayer
 	TexExprRef detail_bump;
 	<* Per-texel normal map strength multiplier (`normal_strength`). *>
 	TexExprRef normal_strength;
+	<* Explicit tangent-space RGB normal map expression (`normal` / `normal_map`). *>
+	TexColorVal normal_map;
+	<* Invert normal map Y channel (DirectX green-down -> OpenGL green-up) when true. *>
+	bool normal_flip_y;
 	<* Opacity factor (`alpha` / `value`). *>
 	TexExprRef alpha;
 	<* Ambient occlusion multiplier (`ao`). *>
@@ -469,6 +477,68 @@ struct TexLayer
 	TexExprRef strength;
 	<* Index into `TexProgram.images` when `kind == IMAGE`. *>
 	sz image_idx;
+	<* Sampling mode for `IMAGE` stage (`0` = triplanar, `1` = uv). *>
+	int image_mode;
+}
+
+<*
+ Channel bindings for unmodified pre-made texture materials (`load_mat(..., mode="uv")`).
+
+ All indices point into `TexProgram.images` (`< 0` means unset), so cloning and freeing
+ require no extra allocations.
+*>
+struct DirectTexDesc
+{
+	bool enabled;              // true when direct native-resolution passthrough is active
+	int albedo_img;            // basecolor/albedo image index (`< 0` = constant neutral)
+	bool albedo_has_alpha;     // true when albedo alpha channel represents opacity
+	int normal_img;            // tangent-space normal image index (`< 0` = none)
+	bool normal_flip_y;        // true to invert Y (DirectX -> OpenGL)
+	float normal_strength;     // constant normal scale (`<= 0` -> `1.0`)
+	int orm_img;               // packed ORM image index (`R=AO, G=Rough, B=Metal`, `< 0` = none)
+	int ao_img;                // separate AO image index (`< 0` = none)
+	int ao_chan;               // scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a)
+	int rough_img;             // separate roughness image index (`< 0` = none)
+	int rough_chan;            // scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a)
+	int metal_img;             // separate metallic image index (`< 0` = none)
+	int metal_chan;            // scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a)
+	int emissive_img;          // emissive RGB image index (`< 0` = none)
+	float emissive_strength;   // constant emissive strength multiplier (`>= 0`)
+	float rough_factor;        // scalar roughness fallback when no ORM/rough map
+	float metal_factor;        // scalar metallic fallback when no ORM/metal map
+	float ao_factor;           // scalar AO fallback when no ORM/AO map
+	float alpha_override;      // explicit opacity override in `[0, 1]` when `has_alpha_override`
+	bool has_alpha_override;   // true when `load_mat(alpha=...)` overrides albedo alpha
+	bool albedo_passthrough;   // true when `images[albedo_img].raw_ktx2` can pass through verbatim
+	bool normal_passthrough;   // true when `images[normal_img].raw_ktx2` can pass through verbatim
+	bool orm_passthrough;      // true when `images[orm_img].raw_ktx2` can pass through verbatim
+	bool emissive_passthrough; // true when `images[emissive_img].raw_ktx2` can pass through verbatim
+}
+
+<*
+ Construct a default unset `DirectTexDesc` with all image slots cleared to `-1`.
+
+ @return "Disabled `DirectTexDesc` with default PBR scalar fallbacks"
+*>
+fn DirectTexDesc default_direct_tex_desc() @inline
+{
+	return {
+		.enabled = false,
+		.albedo_img = -1,
+		.albedo_has_alpha = true,
+		.normal_img = -1,
+		.normal_strength = 1.0f,
+		.orm_img = -1,
+		.ao_img = -1,
+		.rough_img = -1,
+		.metal_img = -1,
+		.emissive_img = -1,
+		.emissive_strength = 1.0f,
+		.rough_factor = 0.55f,
+		.metal_factor = 0.0f,
+		.ao_factor = 1.0f,
+		.alpha_override = 1.0f,
+	};
 }
 
 <* Compiled zero-allocation procedural PBR material graph program. *>
@@ -508,6 +578,14 @@ struct TexProgram
 	bool uses_detail_bump;
 	<* True when any stage assigns `normal_strength`, enabling per-texel normal scaling. *>
 	bool uses_normal_strength;
+	<* True when any stage supplies an explicit tangent-space `normal=` map. *>
+	bool uses_normal_map;
+	<* True when any image node samples in UV mode (signals atlas bake to preserve source UVs). *>
+	bool uses_uv_images;
+	<* True when double-sided rendering was requested on the material. *>
+	bool double_sided;
+	<* Direct native-resolution texture descriptor for unmodified `load_mat(...)` materials. *>
+	DirectTexDesc direct;
 	<* True when any stage assigns sheen properties, enabling sheen evaluation/packing. *>
 	bool uses_sheen;
 	<* True when any stage assigns clearcoat properties, enabling clearcoat evaluation/packing. *>
@@ -561,6 +639,7 @@ fn void TexProgram.init(&self, Allocator allocator)
 	self.ior = 1.5f;
 	self.attenuation_color = { 1.0f, 1.0f, 1.0f };
 	self.uv_scale = { 1.0f, 1.0f };
+	self.direct = default_direct_tex_desc();
 	self.code.init(allocator);
 	self.layers.init(allocator);
 	self.images.init(allocator);
@@ -624,6 +703,10 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.uses_thickness = self.uses_thickness;
 	copy.uses_detail_bump = self.uses_detail_bump;
 	copy.uses_normal_strength = self.uses_normal_strength;
+	copy.uses_normal_map = self.uses_normal_map;
+	copy.uses_uv_images = self.uses_uv_images;
+	copy.double_sided = self.double_sided;
+	copy.direct = self.direct;
 	copy.uses_sheen = self.uses_sheen;
 	copy.uses_clearcoat = self.uses_clearcoat;
 	copy.uses_clearcoat_bump = self.uses_clearcoat_bump;
@@ -833,6 +916,26 @@ fn float pattern_field_value(PatternSample* p, int field_idx) @local @inline
 		case 6: return p.local_v;
 		default: return p.height;
 	}
+}
+
+fn Vec3f decode_tangent_normal(Vec4f c, bool flip_y) @local @inline
+{
+	float nx = c.x * 2.0f - 1.0f;
+	float ny = c.y * 2.0f - 1.0f;
+	if (flip_y) ny = -ny;
+	float nz = math::max(0.05f, c.z * 2.0f - 1.0f);
+	Vec3f n = kmath::vec3f_safe_norm({ nx, ny, nz });
+	if (n.dot(n) < 0.5f) return { 0.0f, 0.0f, 1.0f };
+	return n;
+}
+
+fn Vec3f blend_tangent_normals(Vec3f base, Vec3f top, float w) @local @inline
+{
+	Vec3f m = base.lerp(top, w);
+	if (m.z < 0.05f) m.z = 0.05f;
+	Vec3f n = kmath::vec3f_safe_norm(m);
+	if (n.dot(n) < 0.5f) return { 0.0f, 0.0f, 1.0f };
+	return n;
 }
 
 fn Vec4f sample_tex_image(TexImage* img, Vec3f pos, Vec3f normal, float u, float v, float scale, int mode) @local @inline
@@ -2342,7 +2445,10 @@ fn void exec_code_slice(
 					float sc = vm.sstack[--vm.sp];
 					if (ins.target >= 0 && (sz)ins.target < images.len)
 					{
-						vm.cstack[vm.csp++] = sample_tex_image(&images[ins.target], cur_pos, ctx.normal, ctx.u, ctx.v, sc, ins.aux);
+						int mode = ins.aux & 1;
+						Vec4f c = sample_tex_image(&images[ins.target], cur_pos, ctx.normal, ctx.u, ctx.v, sc, mode);
+						if ((ins.aux & 2) != 0) c.y = 1.0f - c.y;
+						vm.cstack[vm.csp++] = c;
 					}
 					else
 					{
@@ -2577,6 +2683,12 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				s.height = eval_scalar_ref(self, layer.height, ctx, &vm, 0.0f) + eval_scalar_ref(self, layer.bump, ctx, &vm, 0.0f);
 				s.detail_bump = eval_scalar_ref(self, layer.detail_bump, ctx, &vm, 0.0f);
 				s.normal_strength = math::clamp(eval_scalar_ref(self, layer.normal_strength, ctx, &vm, 1.0f), 0.0f, 8.0f);
+				if (layer.normal_map.valid)
+				{
+					Vec4f nc = eval_color_val(self, &layer.normal_map, ctx, &vm, { 0.5f, 0.5f, 1.0f, 1.0f });
+					s.tangent_normal = decode_tangent_normal(nc, layer.normal_flip_y);
+					s.has_tangent_normal = true;
+				}
 				s.emissive = { 0, 0, 0 };
 				s.emissive_strength = 0.0f;
 				if (layer.color_b.valid)
@@ -2689,6 +2801,13 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				s.height = apply_height_blend(layer.height_blend, s.height, src.height, w);
 				s.detail_bump = kmath::lerp_f(s.detail_bump, src.detail_bump, w);
 				s.normal_strength = math::clamp(kmath::lerp_f(s.normal_strength, src.normal_strength, w), 0.0f, 8.0f);
+				if (s.has_tangent_normal || src.has_tangent_normal)
+				{
+					Vec3f bn = s.has_tangent_normal ? s.tangent_normal : (Vec3f){ 0.0f, 0.0f, 1.0f };
+					Vec3f tn = src.has_tangent_normal ? src.tangent_normal : (Vec3f){ 0.0f, 0.0f, 1.0f };
+					s.tangent_normal = blend_tangent_normals(bn, tn, w);
+					s.has_tangent_normal = true;
+				}
 				blend_emissive_hdr(s, src.emissive, src.emissive_strength, w);
 				s.sheen_color = s.sheen_color.lerp(clamp_rgb(src.sheen_color), w);
 				s.sheen_roughness = math::clamp(kmath::lerp_f(s.sheen_roughness, src.sheen_roughness, w), 0.0f, 1.0f);
@@ -2768,6 +2887,18 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				{
 					float ns = math::clamp(eval_scalar_ref(self, layer.normal_strength, ctx, &vm, s.normal_strength), 0.0f, 8.0f);
 					s.normal_strength = kmath::lerp_f(s.normal_strength, ns, w);
+				}
+				if (layer.normal_map.valid)
+				{
+					Vec4f nc = eval_color_val(self, &layer.normal_map, ctx, &vm, { 0.5f, 0.5f, 1.0f, 1.0f });
+					Vec3f tn = decode_tangent_normal(nc, layer.normal_flip_y);
+					Vec3f bn = s.has_tangent_normal ? s.tangent_normal : (Vec3f){ 0.0f, 0.0f, 1.0f };
+					s.tangent_normal = blend_tangent_normals(bn, tn, w);
+					s.has_tangent_normal = true;
+				}
+				else if (s.has_tangent_normal && (layer.color_a.valid || has_h))
+				{
+					s.tangent_normal = blend_tangent_normals(s.tangent_normal, { 0.0f, 0.0f, 1.0f }, w);
 				}
 				if (layer.alpha.valid)
 				{
@@ -3191,7 +3322,7 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				float sc = math::max(1e-4f, eval_scalar_ref(self, layer.scale, ctx, &vm, 1.0f));
 				float str = math::clamp(eval_scalar_ref(self, layer.strength, ctx, &vm, 1.0f), 0.0f, 1.0f);
 
-				Vec4f sampled = sample_tex_image(&images[layer.image_idx], ctx.pos, ctx.normal, ctx.u, ctx.v, sc, 0);
+				Vec4f sampled = sample_tex_image(&images[layer.image_idx], ctx.pos, ctx.normal, ctx.u, ctx.v, sc, layer.image_mode);
 				float m = math::clamp(base_m * str * sampled.w, 0.0f, 1.0f);
 				if (m <= 1e-6f) break;
 
@@ -3226,6 +3357,17 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 	if (!math::is_finite(out.height)) out.height = 0.0f;
 	if (!math::is_finite(out.detail_bump)) out.detail_bump = 0.0f;
 	out.normal_strength = math::is_finite(out.normal_strength) ? math::clamp(out.normal_strength, 0.0f, 8.0f) : 1.0f;
+	if (!out.has_tangent_normal)
+	{
+		out.tangent_normal = { 0.0f, 0.0f, 1.0f };
+	}
+	else if (!math::is_finite(out.tangent_normal.x)
+		|| !math::is_finite(out.tangent_normal.y)
+		|| !math::is_finite(out.tangent_normal.z)
+		|| out.tangent_normal.dot(out.tangent_normal) < 0.25f)
+	{
+		out.tangent_normal = { 0.0f, 0.0f, 1.0f };
+	}
 	out.sheen_color = clamp_rgb(out.sheen_color);
 	out.sheen_roughness = math::is_finite(out.sheen_roughness) ? math::clamp(out.sheen_roughness, 0.0f, 1.0f) : 0.0f;
 	out.clearcoat = math::is_finite(out.clearcoat) ? math::clamp(out.clearcoat, 0.0f, 1.0f) : 0.0f;

@@ -814,6 +814,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		return TOOL_BAD_ARGS~;
 	}
 	glb::TextureFormat? parsed_textures = glb::parse_texture_format(textures_str);
+	bool textures_explicit = args != null && args.has_key("textures");
 	if (catch parsed_textures)
 	{
 		detail.appendf("invalid textures format `%s`: expected png, ktx2, uastc, or etc1s", textures_str);
@@ -943,6 +944,28 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		baked = b_res;
 		has_baked = true;
 	}
+	else if (scene_has_visible_geometry(&host.evaluator.scene)
+		&& (res.ok || want_preview)
+		&& tex::scene_has_direct_textures(&host.evaluator.scene, &host.evaluator.tex_programs))
+	{
+		tex::BakedScene? d_res = tex::build_direct_scene(
+			&host.evaluator.scene,
+			&host.evaluator.tex_programs,
+			{
+				.merge_all = (resolved_export_path.len > 0 && merge),
+				.cull_hidden = cull_hidden,
+				.lods = (uint)lods,
+			},
+			mem
+		);
+		if (catch err = d_res)
+		{
+			detail.appendf("direct texture setup failed: %s", err);
+			return TOOL_FAILED~;
+		}
+		baked = d_res;
+		has_baked = true;
+	}
 
 	bool did_export = false;
 	GlbExportStats export_stats;
@@ -960,6 +983,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 				.cull_hidden = cull_hidden,
 				.quantize = quantize,
 				.lods = (uint)lods,
+				.disable_ktx_passthrough = (textures_explicit && parsed_textures == PNG),
 			}
 		);
 		if (catch err = stats)
@@ -1184,6 +1208,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 		return TOOL_BAD_ARGS~;
 	}
 	glb::TextureFormat? parsed_textures = glb::parse_texture_format(textures_str);
+	bool textures_explicit = args != null && args.has_key("textures");
 	if (catch parsed_textures)
 	{
 		detail.appendf("invalid textures format `%s`: expected png, ktx2, uastc, or etc1s", textures_str);
@@ -1305,6 +1330,27 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 		baked = b_res;
 		has_baked = true;
 	}
+	else if (tex::scene_has_direct_textures(&host.evaluator.scene, &host.evaluator.tex_programs, part_name))
+	{
+		tex::BakedScene? d_res = tex::build_direct_scene(
+			&host.evaluator.scene,
+			&host.evaluator.tex_programs,
+			{
+				.part_name = part_name,
+				.merge_all = merge,
+				.cull_hidden = cull_hidden,
+				.lods = (uint)lods,
+			},
+			mem
+		);
+		if (catch err = d_res)
+		{
+			detail.appendf("direct texture setup failed: %s", err);
+			return TOOL_FAILED~;
+		}
+		baked = d_res;
+		has_baked = true;
+	}
 
 	GlbExportStats? stats = glb::export_glb(
 		&host.evaluator.scene,
@@ -1319,6 +1365,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 			.cull_hidden = cull_hidden,
 			.quantize = quantize,
 			.lods = (uint)lods,
+			.disable_ktx_passthrough = (textures_explicit && parsed_textures == PNG),
 		}
 	);
 	if (catch err = stats)
