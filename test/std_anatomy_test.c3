@@ -1,4 +1,4 @@
-<* Helpers for `std/anatomy.kiln` and character/creature showcase verification tests. *>
+<* Helpers for `std/anatomy.kiln` and low-poly character/creature showcase verification tests. *>
 module kiln_std_anatomy_test_helpers;
 
 import std::core::test;
@@ -22,8 +22,8 @@ struct AnatomyUv2
 struct AtlasTextureMetrics
 {
 	int albedo_range;    // max - min luma across all texels (0..255)
+	int ao_range;        // max - min ambient occlusion across all texels (0..255)
 	int rough_range;     // max - min roughness across all texels (0..255)
-	sz non_flat_normals; // count of texels whose XY normal deviates from neutral 128
 	sz inverted_normals; // count of texels with normal Z < 128
 }
 
@@ -48,6 +48,88 @@ fn MeshInvariants assert_watertight_manifold(PolyMesh* m, String label)
 	test::gt(inv.volume, 0.0);
 	test::gt(inv.tris, (sz)0);
 	return inv;
+}
+
+<*
+ Assert vertex-for-vertex bilateral X-symmetry across `X = 0` within `tol` meters.
+
+ @param [&in] m : "Mesh to verify"
+ @param [in] label : "Diagnostic label for failure messages"
+ @param tol : "Maximum allowed Euclidean mismatch between a vertex and its X-mirrored partner"
+*>
+fn void assert_x_symmetric(PolyMesh* m, String label, double tol = 1e-5)
+{
+	double tol_sq = tol * tol;
+	sz n = m.verts.len();
+	for (sz i = 0; i < n; i++)
+	{
+		Vec3d v = m.verts[i];
+		Vec3d target = { -v.x, v.y, v.z };
+		bool matched = false;
+		for (sz j = 0; j < n; j++)
+		{
+			if ((m.verts[j] - target).length_sq() <= tol_sq)
+			{
+				matched = true;
+				break;
+			}
+		}
+		assert(matched, "%s vertex %d (%.5f, %.5f, %.5f) has no X-mirrored partner", label, i, v.x, v.y, v.z);
+	}
+}
+
+<*
+ Measure the ratio of area-weighted linear UV texel density on high-priority faces
+ (`uv_weight >= min_head_weight`) versus standard-weight body faces (`uv_weight <= 1.05`).
+
+ @param [&in] m : "Unwrapped mesh with per-corner UVs and per-face `uv_weight`"
+ @param min_head_weight : "Minimum `uv_weight` classifying head/face priority polygons"
+
+ @return "Linear UV density ratio (`sqrt(head_uv/head_3d) / sqrt(body_uv/body_3d)`)"
+*>
+fn double measure_head_vs_body_uv_density_ratio(PolyMesh* m, float min_head_weight = 2.0f)
+{
+	double head_uv = 0.0;
+	double head_3d = 0.0;
+	double body_uv = 0.0;
+	double body_3d = 0.0;
+
+	for (sz fi = 0; fi < m.faces.len(); fi++)
+	{
+		Face f = m.faces[fi];
+		if (f.count < 3) continue;
+		float w = m.face_uv_weight(fi);
+		double a3 = 0.0;
+		double au = 0.0;
+		uint i0 = m.face_verts[f.start];
+		Vec3d p0 = m.verts[i0];
+		Vec2f u0 = m.uvs[f.start];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			Vec3d p1 = m.verts[m.face_verts[f.start + k]];
+			Vec3d p2 = m.verts[m.face_verts[f.start + k + 1]];
+			a3 += 0.5 * (p1 - p0).cross(p2 - p0).length();
+
+			Vec2f u1 = m.uvs[f.start + k];
+			Vec2f u2 = m.uvs[f.start + k + 1];
+			double cross_uv = (double)(u1.x - u0.x) * (double)(u2.y - u0.y)
+				- (double)(u2.x - u0.x) * (double)(u1.y - u0.y);
+			au += 0.5 * math::abs(cross_uv);
+		}
+		if (w >= min_head_weight)
+		{
+			head_3d += a3;
+			head_uv += au;
+		}
+		else if (w <= 1.05f)
+		{
+			body_3d += a3;
+			body_uv += au;
+		}
+	}
+
+	if (head_3d <= 1e-12 || body_3d <= 1e-12 || body_uv <= 1e-12) return 0.0;
+	return math::sqrt(head_uv / head_3d) / math::sqrt(body_uv / body_3d);
 }
 
 <*
@@ -123,6 +205,8 @@ fn AtlasTextureMetrics measure_atlas_textures(BakedPbrTextures* btex)
 	AtlasTextureMetrics out;
 	int a_min = 255;
 	int a_max = 0;
+	int ao_min = 255;
+	int ao_max = 0;
 	int r_min = 255;
 	int r_max = 0;
 	sz count = (sz)btex.width * (sz)btex.height;
@@ -134,33 +218,43 @@ fn AtlasTextureMetrics measure_atlas_textures(BakedPbrTextures* btex)
 		if (luma < a_min) a_min = luma;
 		if (luma > a_max) a_max = luma;
 
+		int ao_v = (int)btex.orm_rgb[i * 3 + 0];
+		if (ao_v < ao_min) ao_min = ao_v;
+		if (ao_v > ao_max) ao_max = ao_v;
+
 		int rough = (int)btex.orm_rgb[i * 3 + 1];
 		if (rough < r_min) r_min = rough;
 		if (rough > r_max) r_max = rough;
 
-		int nx = (int)btex.normal_rgb[i * 3 + 0];
-		int ny = (int)btex.normal_rgb[i * 3 + 1];
 		int nz = (int)btex.normal_rgb[i * 3 + 2];
-		if (math::abs(nx - 128) > 2 || math::abs(ny - 128) > 2) out.non_flat_normals++;
 		if (nz < 128) out.inverted_normals++;
 	}
 	if (count > 0)
 	{
 		out.albedo_range = a_max - a_min;
+		out.ao_range = ao_max - ao_min;
 		out.rough_range = r_max - r_min;
 	}
 	return out;
 }
 
 <*
- Evaluate an example `.kiln` script, check topology/lint invariants, bake a single PBR atlas
- with 3 LODs (`lod_ratio = 0.40`), export `.glb`, and verify the glTF round-trip.
+ Evaluate a showcase character/creature `.kiln` script, verify topology, per-part shading,
+ head UV texel boost, assembly lint, single-atlas PBR bake with 3 LODs (`lod_ratio = 0.45`),
+ and `.glb` round-trip via `gltf::open`.
 
  @param [in] script_path : "Path to the `.kiln` example relative to repo root"
  @param [in] part_name : "Expected single grounded part name in the example"
  @param [in] tmp_glb : "Temporary `.glb` export path (deleted before return)"
+ @param min_lod0_tris : "Minimum expected LOD0 triangle count"
+ @param max_lod0_tris : "Maximum expected LOD0 triangle count"
 *>
-fn void verify_character_example_pipeline(String script_path, String part_name, String tmp_glb)
+fn void verify_character_example_pipeline(
+	String script_path,
+	String part_name,
+	String tmp_glb,
+	sz min_lod0_tris,
+	sz max_lod0_tris)
 {
 	defer (void)file::delete(tmp_glb);
 
@@ -177,17 +271,29 @@ fn void verify_character_example_pipeline(String script_path, String part_name, 
 	assert(res.ok, "%s eval failed: %s", script_path, res.error);
 	test::eq(res.warnings.len(), (sz)0);
 
-	// 1. Watertight 2-manifold invariants and grounded bounds on every visible part.
+	// 1. Watertight 2-manifold invariants, grounded bounds, and mixed flat+smooth shading.
 	sz visible_parts = 0;
 	foreach (&part : ev.scene.parts)
 	{
 		if (part.hidden) continue;
 		visible_parts++;
 		MeshInvariants inv = assert_watertight_manifold(&part.mesh, part.name);
-		test::le(math::abs(inv.bounds.min.y), 0.005);
+		test::le(math::abs(inv.bounds.min.y), 0.002);
+		test::ge(inv.tris, min_lod0_tris);
+		test::le(inv.tris, max_lod0_tris);
 	}
 	test::eq(visible_parts, (sz)1);
-	(void)require_part(&ev.scene, part_name);
+	ScenePart* main_part = require_part(&ev.scene, part_name);
+
+	sz flat_faces = 0;
+	sz smooth_faces = 0;
+	foreach (f : main_part.mesh.faces)
+	{
+		if (f.smooth_mode == FLAT) flat_faces++;
+		if (f.smooth_mode == SMOOTH) smooth_faces++;
+	}
+	test::gt(flat_faces, (sz)0);
+	test::gt(smooth_faces, (sz)0);
 
 	// 2. Assembly lint must emit zero errors and zero floating parts.
 	SceneLintReport rep = mesh::lint_scene(&ev.scene);
@@ -199,7 +305,7 @@ fn void verify_character_example_pipeline(String script_path, String part_name, 
 		assert(iss.code != "floating", "%s floating part '%s': %s", script_path, iss.part, iss.message);
 	}
 
-	// 3. Single-atlas PBR bake + 3 LODs with `lod_ratio = 0.40`.
+	// 3. Single-atlas PBR bake + 3 LODs with `lod_ratio = 0.45`.
 	tex::BakedScene baked = tex::bake_scene(
 		&ev.scene,
 		&ev.tex_programs,
@@ -207,7 +313,7 @@ fn void verify_character_example_pipeline(String script_path, String part_name, 
 			.bake = { .res = 128, .ao_samples = 8 },
 			.single_atlas = true,
 			.lods = 3,
-			.lod_ratio = 0.40,
+			.lod_ratio = 0.45,
 		},
 		null,
 		mem
@@ -221,17 +327,24 @@ fn void verify_character_example_pipeline(String script_path, String part_name, 
 	test::eq(bp.textures.len(), (sz)1);
 	test::eq(bp.lods.len(), (sz)2);
 
+	// Head UV texel boost must remain >= 2.2x relative linear density versus standard body faces.
+	PolyMesh unwrapped = main_part.mesh.clone(mem);
+	defer unwrapped.free();
+	mesh::op_uv_unwrap(&unwrapped)!!;
+	double uv_boost = measure_head_vs_body_uv_density_ratio(&unwrapped, 2.0f);
+	test::ge(uv_boost, 2.2);
+
 	AtlasTextureMetrics metrics = measure_atlas_textures(bp.textures.get_ref(0));
 	test::gt(metrics.albedo_range, 30);
+	test::gt(metrics.ao_range, 10);
 	test::gt(metrics.rough_range, 10);
-	test::gt(metrics.non_flat_normals, (sz)200);
 	test::eq(metrics.inverted_normals, (sz)0);
 
 	// 4. Export `.glb` and validate full glTF round-trip, LOD budgets, UVs, and tangents.
 	GlbExportStats st = glb::export_glb(
 		&ev.scene,
 		tmp_glb,
-		{ .baked = &baked, .lods = 3, .lod_ratio = 0.40 }
+		{ .baked = &baked, .lods = 3, .lod_ratio = 0.45 }
 	)!!;
 	test::eq(st.nodes, (sz)3);
 	test::eq(st.meshes, (sz)3);
@@ -259,9 +372,10 @@ fn void verify_character_example_pipeline(String script_path, String part_name, 
 		sz t0 = gltf_mesh_tris(&gs.gltf, n0.mesh);
 		sz t1 = gltf_mesh_tris(&gs.gltf, n1.mesh);
 		sz t2 = gltf_mesh_tris(&gs.gltf, n2.mesh);
-		test::ge(t0, (sz)2000);
-		test::le(t1, (sz)(t0 * 45 / 100));
-		test::le(t2, (sz)(t0 * 25 / 100));
+		test::ge(t0, min_lod0_tris);
+		test::le(t0, max_lod0_tris);
+		test::le(t1, (sz)(t0 * 50 / 100));
+		test::le(t2, (sz)(t0 * 28 / 100));
 		test::gt(t2, (sz)0);
 	};
 
@@ -288,7 +402,7 @@ fn void verify_character_example_pipeline(String script_path, String part_name, 
 	}
 }
 
-<* Verification test suite for `std/anatomy.kiln` and the villager & wolf showcase examples. *>
+<* Verification test suite for unified polygonal `std/anatomy.kiln` and character showcase assets. *>
 module kiln::std_anatomy_test @test;
 
 import std::core::mem::allocators;
@@ -300,7 +414,7 @@ import kiln::mesh;
 import kiln::tex;
 import kiln_std_anatomy_test_helpers;
 
-fn void test_humanoid_body_poses_and_scaling()
+fn void test_stylized_head_and_headgear_symmetry_and_invariants()
 {
 	Evaluator ev;
 	ev.init(mem);
@@ -308,41 +422,103 @@ fn void test_humanoid_body_poses_and_scaling()
 
 	String script =
 		"import \"std/anatomy.kiln\"\n"
-		"man_t  = humanoid_body(height=1.80, pose=\"tpose\") | sdf_mesh(res=42)\n"
-		"man_a  = humanoid_body(height=1.80, pose=\"apose\") | sdf_mesh(res=42)\n"
-		"goblin = humanoid_body(height=1.05, head_scale=1.35, shoulder_w=0.52, waist_w=0.38, pose=\"tpose\", ear_style=\"goblin\") | sdf_mesh(res=42)\n";
+		"h_human   = stylized_head(scale=1.0, jaw_w=1.0, brow=0.4, nose_len=1.0, ear_style=\"human\")\n"
+		"h_pointed = stylized_head(scale=1.0, jaw_w=0.9, brow=0.3, nose_len=1.0, ear_style=\"pointed\")\n"
+		"h_goblin  = stylized_head(scale=1.0, jaw_w=1.1, brow=1.2, nose_len=1.45, ear_style=\"goblin\")\n"
+		"m_short   = hair_short(scale=1.0)\n"
+		"m_bob     = hair_bob(scale=1.0)\n"
+		"m_hood    = hair_hood(scale=1.0)\n"
+		"m_helm    = iron_helmet(scale=1.0, nasal=true)\n"
+		"m_helm_nn = iron_helmet(scale=1.0, nasal=false)\n";
+
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "head & headgear eval failed: %s", res.error);
+	test::eq(res.warnings.len(), (sz)0);
+
+	String[8] names = {
+		"h_human", "h_pointed", "h_goblin",
+		"m_short", "m_bob", "m_hood", "m_helm", "m_helm_nn",
+	};
+	foreach (name : names)
+	{
+		PolyMesh* m = &kiln_std_anatomy_test_helpers::require_part(&ev.scene, name).mesh;
+		(void)kiln_std_anatomy_test_helpers::assert_watertight_manifold(m, name);
+		kiln_std_anatomy_test_helpers::assert_x_symmetric(m, name);
+	}
+
+	PolyMesh* ph = &kiln_std_anatomy_test_helpers::require_part(&ev.scene, "h_human").mesh;
+	foreach (i, f : ph.faces)
+	{
+		test::le(math::abs(ph.face_uv_weight(i) - 3.5f), 1e-4f);
+		test::eq(f.smooth_mode, FaceSmoothMode.SMOOTH);
+	}
+	PolyMesh* pshort = &kiln_std_anatomy_test_helpers::require_part(&ev.scene, "m_short").mesh;
+	foreach (f : pshort.faces)
+	{
+		test::eq(f.smooth_mode, FaceSmoothMode.FLAT);
+	}
+
+	MeshInvariants ih = mesh::check_invariants(ph);
+	MeshInvariants ip = mesh::check_invariants(&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "h_pointed").mesh);
+	MeshInvariants ig = mesh::check_invariants(&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "h_goblin").mesh);
+	test::gt((ip.bounds.max.x - ip.bounds.min.x), (ih.bounds.max.x - ih.bounds.min.x) + 0.08);
+	test::gt((ig.bounds.max.x - ig.bounds.min.x), (ip.bounds.max.x - ip.bounds.min.x) + 0.12);
+	test::gt(ig.bounds.max.z, ih.bounds.max.z);
+}
+
+fn void test_humanoid_body_poses_modular_parts_and_symmetry()
+{
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+		"import \"std/anatomy.kiln\"\n"
+		"man_t     = humanoid_body(height=1.80, pose=\"tpose\")\n"
+		"man_a     = humanoid_body(height=1.80, pose=\"apose\")\n"
+		"goblin    = humanoid_body(height=1.10, head_scale=1.28, shoulder_w=0.40, waist_w=0.26, pose=\"apose\", ear_style=\"goblin\", bare_feet=true)\n"
+		"torso     = humanoid_torso(height=1.80)\n"
+		"arms      = humanoid_arms(height=1.80, pose=\"apose\")\n"
+		"legs      = humanoid_legs(height=1.80)\n"
+		"boot      = lp_boot(h=0.36, foot_len=0.25, cuff=true)\n"
+		"belt_sym  = lp_belt(buckle=true, pouch=false)\n"
+		"belt_p    = lp_belt(buckle=true, pouch=true)\n";
 
 	EvalResult res = ev.eval(script);
 	defer res.free();
 	assert(res.ok, "humanoid_body eval failed: %s", res.error);
 	test::eq(res.warnings.len(), (sz)0);
 
-	MeshInvariants inv_t = kiln_std_anatomy_test_helpers::assert_watertight_manifold(
-		&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "man_t").mesh, "man_t");
-	MeshInvariants inv_a = kiln_std_anatomy_test_helpers::assert_watertight_manifold(
-		&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "man_a").mesh, "man_a");
-	MeshInvariants inv_g = kiln_std_anatomy_test_helpers::assert_watertight_manifold(
-		&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "goblin").mesh, "goblin");
+	String[8] sym_names = { "man_t", "man_a", "goblin", "torso", "arms", "legs", "boot", "belt_sym" };
+	foreach (name : sym_names)
+	{
+		PolyMesh* m = &kiln_std_anatomy_test_helpers::require_part(&ev.scene, name).mesh;
+		(void)kiln_std_anatomy_test_helpers::assert_watertight_manifold(m, name);
+		kiln_std_anatomy_test_helpers::assert_x_symmetric(m, name);
+	}
+	(void)kiln_std_anatomy_test_helpers::assert_watertight_manifold(
+		&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "belt_p").mesh, "belt_p");
 
-	// All full bodies rest grounded on y = 0 and stay bilaterally symmetric across X = 0.
-	test::le(math::abs(inv_t.bounds.min.y), 0.012);
-	test::le(math::abs(inv_a.bounds.min.y), 0.012);
-	test::le(math::abs(inv_g.bounds.min.y), 0.012);
-	test::le(math::abs(inv_t.bounds.min.x + inv_t.bounds.max.x), 0.025);
-	test::le(math::abs(inv_a.bounds.min.x + inv_a.bounds.max.x), 0.025);
-	test::le(math::abs(inv_g.bounds.min.x + inv_g.bounds.max.x), 0.025);
+	// Grounded full bodies and boots sit strictly at y = 0.
+	String[5] grounded_names = { "man_t", "man_a", "goblin", "legs", "boot" };
+	foreach (name : grounded_names)
+	{
+		MeshInvariants inv = mesh::check_invariants(&kiln_std_anatomy_test_helpers::require_part(&ev.scene, name).mesh);
+		test::le(math::abs(inv.bounds.min.y), 1e-4);
+	}
 
-	// Proportions: ~1.80 m human, shorter ~1.05..1.16 m stout goblin, and wider T-pose wingspan than A-pose.
+	MeshInvariants inv_t = mesh::check_invariants(&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "man_t").mesh);
+	MeshInvariants inv_a = mesh::check_invariants(&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "man_a").mesh);
+	MeshInvariants inv_g = mesh::check_invariants(&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "goblin").mesh);
 	test::gt(inv_t.bounds.max.y, 1.72);
-	test::lt(inv_t.bounds.max.y, 1.86);
-	test::gt(inv_g.bounds.max.y, 0.98);
-	test::lt(inv_g.bounds.max.y, 1.20);
-	double span_t = inv_t.bounds.max.x - inv_t.bounds.min.x;
-	double span_a = inv_a.bounds.max.x - inv_a.bounds.min.x;
-	test::gt(span_t, span_a + 0.15);
+	test::lt(inv_t.bounds.max.y, 1.84);
+	test::gt(inv_g.bounds.max.y, 1.05);
+	test::lt(inv_g.bounds.max.y, 1.18);
+	test::gt((inv_t.bounds.max.x - inv_t.bounds.min.x), (inv_a.bounds.max.x - inv_a.bounds.min.x) + 0.15);
 }
 
-fn void test_stylized_head_ear_styles()
+fn void test_quadruped_body_variants_and_symmetry()
 {
 	Evaluator ev;
 	ev.init(mem);
@@ -350,64 +526,28 @@ fn void test_stylized_head_ear_styles()
 
 	String script =
 		"import \"std/anatomy.kiln\"\n"
-		"h_human   = stylized_head(scale=1.0, jaw_w=1.0, brow=0.4, nose_len=1.0, ear_style=\"human\") | sdf_mesh(res=34)\n"
-		"h_pointed = stylized_head(scale=1.0, jaw_w=0.9, brow=0.3, nose_len=1.0, ear_style=\"pointed\") | sdf_mesh(res=34)\n"
-		"h_goblin  = stylized_head(scale=1.0, jaw_w=1.1, brow=1.1, nose_len=1.4, ear_style=\"goblin\") | sdf_mesh(res=34)\n";
-
-	EvalResult res = ev.eval(script);
-	defer res.free();
-	assert(res.ok, "stylized_head eval failed: %s", res.error);
-	test::eq(res.warnings.len(), (sz)0);
-
-	MeshInvariants ih = kiln_std_anatomy_test_helpers::assert_watertight_manifold(
-		&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "h_human").mesh, "h_human");
-	MeshInvariants ip = kiln_std_anatomy_test_helpers::assert_watertight_manifold(
-		&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "h_pointed").mesh, "h_pointed");
-	MeshInvariants ig = kiln_std_anatomy_test_helpers::assert_watertight_manifold(
-		&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "h_goblin").mesh, "h_goblin");
-
-	double wx_human = ih.bounds.max.x - ih.bounds.min.x;
-	double wx_pointed = ip.bounds.max.x - ip.bounds.min.x;
-	double wx_goblin = ig.bounds.max.x - ig.bounds.min.x;
-	test::gt(wx_pointed, wx_human + 0.05);
-	test::gt(wx_goblin, wx_pointed + 0.10);
-	test::gt(ig.bounds.max.z, ih.bounds.max.z);
-}
-
-fn void test_quadruped_body_variants()
-{
-	Evaluator ev;
-	ev.init(mem);
-	defer ev.free();
-
-	String script =
-		"import \"std/anatomy.kiln\"\n"
-		"wolf = quadruped_body(shoulder_h=0.80, length=1.30, chest_d=1.0, muzzle_len=1.0, ear_h=0.18, tail_len=0.50) | sdf_mesh(res=42)\n"
-		"boar = quadruped_body(shoulder_h=0.68, length=1.15, chest_d=1.35, muzzle_len=0.75, ear_h=0.10, tail_len=0.12) | sdf_mesh(res=40)\n";
+		"wolf = quadruped_body(shoulder_h=0.80, length=1.30, chest_d=1.08, muzzle_len=1.04, ear_h=0.145, tail_len=0.52)\n"
+		"boar = quadruped_body(shoulder_h=0.68, length=1.15, chest_d=1.35, muzzle_len=0.75, ear_h=0.10, tail_len=0.14)\n";
 
 	EvalResult res = ev.eval(script);
 	defer res.free();
 	assert(res.ok, "quadruped_body eval failed: %s", res.error);
 	test::eq(res.warnings.len(), (sz)0);
 
-	MeshInvariants iw = kiln_std_anatomy_test_helpers::assert_watertight_manifold(
-		&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "wolf").mesh, "wolf");
-	MeshInvariants ib = kiln_std_anatomy_test_helpers::assert_watertight_manifold(
-		&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "boar").mesh, "boar");
+	PolyMesh* mw = &kiln_std_anatomy_test_helpers::require_part(&ev.scene, "wolf").mesh;
+	PolyMesh* mb = &kiln_std_anatomy_test_helpers::require_part(&ev.scene, "boar").mesh;
+	MeshInvariants iw = kiln_std_anatomy_test_helpers::assert_watertight_manifold(mw, "wolf");
+	MeshInvariants ib = kiln_std_anatomy_test_helpers::assert_watertight_manifold(mb, "boar");
+	kiln_std_anatomy_test_helpers::assert_x_symmetric(mw, "wolf");
+	kiln_std_anatomy_test_helpers::assert_x_symmetric(mb, "boar");
 
-	// Grounded paws at y = 0, bilateral symmetry, and elongated snout-to-tail Z extent.
-	test::le(math::abs(iw.bounds.min.y), 0.012);
-	test::le(math::abs(ib.bounds.min.y), 0.012);
-	test::le(math::abs(iw.bounds.min.x + iw.bounds.max.x), 0.025);
-	test::le(math::abs(ib.bounds.min.x + ib.bounds.max.x), 0.025);
-
-	double w_len_z = iw.bounds.max.z - iw.bounds.min.z;
-	double w_wid_x = iw.bounds.max.x - iw.bounds.min.x;
-	test::gt(w_len_z, w_wid_x * 3.0);
-	test::gt(iw.bounds.max.z - iw.bounds.min.z, ib.bounds.max.z - ib.bounds.min.z);
+	test::le(math::abs(iw.bounds.min.y), 1e-4);
+	test::le(math::abs(ib.bounds.min.y), 1e-4);
+	test::gt((iw.bounds.max.z - iw.bounds.min.z), (iw.bounds.max.x - iw.bounds.min.x) * 3.5);
+	test::gt((iw.bounds.max.z - iw.bounds.min.z), (ib.bounds.max.z - ib.bounds.min.z));
 }
 
-fn void test_wardrobe_helpers_watertight_and_zero_poke_through()
+fn void test_decimate_symmetric_on_character_meshes()
 {
 	Evaluator ev;
 	ev.init(mem);
@@ -415,63 +555,22 @@ fn void test_wardrobe_helpers_watertight_and_zero_poke_through()
 
 	String script =
 		"import \"std/anatomy.kiln\"\n"
-		"_b = humanoid_body(height=1.80, pose=\"tpose\")\n"
-		"body       = _b | sdf_mesh(voxel_size=0.012)\n"
-		"tunic      = _b | garment_tunic() | sdf_mesh(voxel_size=0.0085)\n"
-		"boots      = _b | garment_boots() | sdf_mesh(voxel_size=0.0085)\n"
-		"pauldron_r = _b | garment_pauldron(side=1) | sdf_mesh(voxel_size=0.0085)\n"
-		"pauldron_l = _b | garment_pauldron(side=-1) | sdf_mesh(voxel_size=0.0085)\n"
-		"pauldrons  = garment_pauldron(_b, side=0) | sdf_mesh(voxel_size=0.0085)\n"
-		"hood       = _b | garment_hood() | sdf_mesh(voxel_size=0.0085)\n"
-		"belt_b     = rope_belt(buckle=true) | sdf_mesh(voxel_size=0.008)\n"
-		"belt_plain = rope_belt(buckle=false) | sdf_mesh(voxel_size=0.008)\n";
+		"hero_lod = humanoid_body(height=1.80, pose=\"apose\") | decimate(target_tris=900, symmetric=true)\n"
+		"wolf_lod = quadruped_body(shoulder_h=0.80, length=1.30) | decimate(target_tris=600, symmetric=true)\n";
 
 	EvalResult res = ev.eval(script);
 	defer res.free();
-	assert(res.ok, "wardrobe helpers eval failed: %s", res.error);
+	assert(res.ok, "symmetric decimate eval failed: %s", res.error);
 	test::eq(res.warnings.len(), (sz)0);
 
-	String[9] names = {
-		"body", "tunic", "boots",
-		"pauldron_r", "pauldron_l", "pauldrons",
-		"hood", "belt_b", "belt_plain",
-	};
-	foreach (name : names)
-	{
-		(void)kiln_std_anatomy_test_helpers::assert_watertight_manifold(
-			&kiln_std_anatomy_test_helpers::require_part(&ev.scene, name).mesh,
-			name
-		);
-	}
-
-	// Verify side=1 stays strictly on +X, side=-1 on -X, and side=0 mirrors across X = 0.
-	MeshInvariants inv_pr = mesh::check_invariants(&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "pauldron_r").mesh);
-	MeshInvariants inv_pl = mesh::check_invariants(&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "pauldron_l").mesh);
-	MeshInvariants inv_p0 = mesh::check_invariants(&kiln_std_anatomy_test_helpers::require_part(&ev.scene, "pauldrons").mesh);
-	test::gt(inv_pr.bounds.min.x, 0.0);
-	test::lt(inv_pl.bounds.max.x, 0.0);
-	test::lt(inv_p0.bounds.min.x, -0.15);
-	test::gt(inv_p0.bounds.max.x, 0.15);
-
-	// Exact triangle-level BVH check: zero skin poke-through (no INTERSECTING pair between body and any garment).
-	SceneLintReport rep = mesh::lint_scene(&ev.scene);
-	defer rep.free();
-	foreach (&rel : rep.relations)
-	{
-		bool involves_body = rel.part_a == "body" || rel.part_b == "body";
-		if (!involves_body) continue;
-		String other = rel.part_a == "body" ? rel.part_b : rel.part_a;
-		if (other == "tunic" || other == "boots" || other == "pauldron_r"
-			|| other == "pauldron_l" || other == "pauldrons" || other == "hood")
-		{
-			assert(
-				rel.kind != INTERSECTING,
-				"Garment '%s' poked through 'body' (penetration=%.5f)",
-				other,
-				rel.penetration
-			);
-		}
-	}
+	PolyMesh* mh = &kiln_std_anatomy_test_helpers::require_part(&ev.scene, "hero_lod").mesh;
+	PolyMesh* mw = &kiln_std_anatomy_test_helpers::require_part(&ev.scene, "wolf_lod").mesh;
+	MeshInvariants ih = kiln_std_anatomy_test_helpers::assert_watertight_manifold(mh, "hero_lod");
+	MeshInvariants iw = kiln_std_anatomy_test_helpers::assert_watertight_manifold(mw, "wolf_lod");
+	kiln_std_anatomy_test_helpers::assert_x_symmetric(mh, "hero_lod");
+	kiln_std_anatomy_test_helpers::assert_x_symmetric(mw, "wolf_lod");
+	test::le(ih.tris, (sz)960);
+	test::le(iw.tris, (sz)660);
 }
 
 fn void test_example_villager_pipeline_atlas_and_lods()
@@ -479,7 +578,20 @@ fn void test_example_villager_pipeline_atlas_and_lods()
 	kiln_std_anatomy_test_helpers::verify_character_example_pipeline(
 		"examples/villager.kiln",
 		"villager",
-		"/tmp/kiln_anatomy_villager_lods.glb"
+		"/tmp/kiln_anatomy_villager_lods.glb",
+		1400,
+		2050
+	);
+}
+
+fn void test_example_goblin_pipeline_atlas_and_lods()
+{
+	kiln_std_anatomy_test_helpers::verify_character_example_pipeline(
+		"examples/goblin.kiln",
+		"goblin",
+		"/tmp/kiln_anatomy_goblin_lods.glb",
+		1300,
+		1900
 	);
 }
 
@@ -488,7 +600,9 @@ fn void test_example_wolf_pipeline_atlas_and_lods()
 	kiln_std_anatomy_test_helpers::verify_character_example_pipeline(
 		"examples/wolf.kiln",
 		"wolf",
-		"/tmp/kiln_anatomy_wolf_lods.glb"
+		"/tmp/kiln_anatomy_wolf_lods.glb",
+		1000,
+		1600
 	);
 }
 
@@ -506,13 +620,16 @@ fn void test_anatomy_eval_and_single_atlas_bake_zero_leaks()
 		String script =
 			"import \"std/anatomy.kiln\"\n"
 			"import \"std/characters.kiln\"\n"
-			"material skin = smart_skin() | paint_eye(pos=(0.04, 1.64, 0.095), radius=0.02)\n"
-			"material cloth = smart_cloth(color=\"#435c47\", weave_scale=40)\n"
-			"_b = humanoid_body(height=1.78, pose=\"apose\")\n"
-			"_m_body = _b | sdf_mesh(res=28) | decimate(target_tris=420, focus=[((0, 1.64, 0), 0.22, 4.0)]) | mat(skin)\n"
-			"_m_tunic = _b | garment_tunic() | sdf_mesh(voxel_size=0.011) | decimate(target_tris=240) | mat(cloth)\n"
-			"_m_belt = rope_belt() | sdf_mesh(res=24) | decimate(target_tris=120) | mat(cloth)\n"
-			"hero = merge([_m_body, _m_tunic, _m_belt]) | ground()\n";
+			"_hs = humanoid_head_scale(height=1.80)\n"
+			"_hy = humanoid_head_y(height=1.80)\n"
+			"material skin = painted_skin() | paint_face(eye_pos=(0.038 * _hs, _hy + 0.008 * _hs, 0.008 + 0.098 * _hs), eye_radius=0.019 * _hs)\n"
+			"material cloth = painted_cloth(color=\"#455f44\", trim_y=0.742, trim_h=0.032)\n"
+			"material hair = painted_hair()\n"
+			"material leather = painted_leather()\n"
+			"_body = humanoid_body(height=1.80, pose=\"apose\", skin_mat=skin, cloth_mat=cloth, trouser_mat=cloth, boot_mat=leather)\n"
+			"_hair = hair_short(scale=_hs) | move(0, _hy, 0.008) | mat(hair)\n"
+			"_belt = lp_belt(y=1.00, rx=0.145, rz=0.112, buckle=true, pouch=true, strap_mat=leather, buckle_mat=leather)\n"
+			"hero = merge([_body, _hair, _belt]) | ground()\n";
 
 		EvalResult res = ev.eval(script);
 		defer res.free();
@@ -526,7 +643,7 @@ fn void test_anatomy_eval_and_single_atlas_bake_zero_leaks()
 				.bake = { .res = 64, .ao_samples = 4 },
 				.single_atlas = true,
 				.lods = 3,
-				.lod_ratio = 0.40,
+				.lod_ratio = 0.45,
 			},
 			null,
 			&tracker

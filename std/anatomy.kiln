@@ -1,494 +1,966 @@
-# kiln Standard Library — Stylized Character & Creature Anatomy Base Kit
-# Native Y-up (+Y up, +Z forward, +X right), meters, symmetric across X = 0.
-# Every builder returns a watertight analytic SDF graph ready for sdf_garment(),
-# sdf_mesh(), and focus-weighted decimate(focus=...).
+# kiln Standard Library — Unified Low-Poly Stylized Character & Creature Kit
+# Native Y-up (+Y up, +Z forward, +X right), meters, 100% polygonal, watertight 2-manifold,
+# X-symmetric across X = 0, grounded at y = 0, zero voxel SDFs, zero hidden inner double-walls.
 
-# Sculpted stylized head centered at the origin (eyes near y = 0.004 * scale, facing +Z).
-# Supports ear_style = "human" | "pointed" | "goblin".
+# --- Internal Symmetric Ring Helpers (preserve exact X-mirror vertex pairing under align=false) ---
+
+def _ring12(y0, z0, p1, p2, p3, p4, p5, y6, z6) = [
+  (0.0,   y0,   z0),
+  ( p1.x, p1.y, p1.z),
+  ( p2.x, p2.y, p2.z),
+  ( p3.x, p3.y, p3.z),
+  ( p4.x, p4.y, p4.z),
+  ( p5.x, p5.y, p5.z),
+  (0.0,   y6,   z6),
+  (-p5.x, p5.y, p5.z),
+  (-p4.x, p4.y, p4.z),
+  (-p3.x, p3.y, p3.z),
+  (-p2.x, p2.y, p2.z),
+  (-p1.x, p1.y, p1.z)
+]
+
+def _ring10(y0, z0, p1, p2, p3, p4, y5, z5) = [
+  (0.0,   y0,   z0),
+  ( p1.x, p1.y, p1.z),
+  ( p2.x, p2.y, p2.z),
+  ( p3.x, p3.y, p3.z),
+  ( p4.x, p4.y, p4.z),
+  (0.0,   y5,   z5),
+  (-p4.x, p4.y, p4.z),
+  (-p3.x, p3.y, p3.z),
+  (-p2.x, p2.y, p2.z),
+  (-p1.x, p1.y, p1.z)
+]
+
+def _ring8(y0, z0, p1, p2, p3, y4, z4) = [
+  (0.0,   y0,   z0),
+  ( p1.x, p1.y, p1.z),
+  ( p2.x, p2.y, p2.z),
+  ( p3.x, p3.y, p3.z),
+  (0.0,   y4,   z4),
+  (-p3.x, p3.y, p3.z),
+  (-p2.x, p2.y, p2.z),
+  (-p1.x, p1.y, p1.z)
+]
+
+# 10-vertex X-symmetric vertical cross-section along Z (top crest, 4 +X side pts, bottom keel, mirrored -X).
+def _zring10(z, y_top, x1, y1, x2, y2, x3, y3, x4, y4, y_bot) = [
+  (0.0, y_top, z),
+  ( x1, y1,    z),
+  ( x2, y2,    z),
+  ( x3, y3,    z),
+  ( x4, y4,    z),
+  (0.0, y_bot, z),
+  (-x4, y4,    z),
+  (-x3, y3,    z),
+  (-x2, y2,    z),
+  (-x1, y1,    z)
+]
+
+# 8-vertex X-symmetric vertical cross-section along Z (top crest, 3 +X side pts, bottom keel, mirrored -X).
+def _zring8(z, y_top, x1, y1, x2, y2, x3, y3, y_bot) = [
+  (0.0, y_top, z),
+  ( x1, y1,    z),
+  ( x2, y2,    z),
+  ( x3, y3,    z),
+  (0.0, y_bot, z),
+  (-x3, y3,    z),
+  (-x2, y2,    z),
+  (-x1, y1,    z)
+]
+
+# 6-vertex strictly-convex X-symmetric flat-bottom section along Z (for boots, paws, noses).
+def _zflat6(z, xt, yt, xm, ym, xb, yb) = [
+  ( xt, yt, z),
+  ( xm, ym, z),
+  ( xb, yb, z),
+  (-xb, yb, z),
+  (-xm, ym, z),
+  (-xt, yt, z)
+]
+
+# 6-vertex strictly-convex beveled rectangular section along X (for sculpted hands).
+def _xflat6(x, yt, zt, ym, zm, yb, zb) = [
+  (x, yt,  zt),
+  (x, ym,  zm),
+  (x, yb,  zb),
+  (x, yb, -zb),
+  (x, ym, -zm),
+  (x, yt, -zt)
+]
+
+# Regular 10-sided oval horizontal ring centered at (0, y, cz).
+def _oval10(y, cz, rx, rzf, rzb) = _ring10(
+  y, cz + rzf,
+  (rx * 0.588, y, cz + rzf * 0.809),
+  (rx * 0.951, y, cz + rzf * 0.309),
+  (rx * 0.951, y, cz - rzb * 0.309),
+  (rx * 0.588, y, cz - rzb * 0.809),
+  y, cz - rzb
+)
+
+# Regular 8-sided oval horizontal ring centered at (0, y, cz).
+def _oval8(y, cz, rx, rzf, rzb) = _ring8(
+  y, cz + rzf,
+  (rx * 0.707, y, cz + rzf * 0.707),
+  (rx,         y, cz),
+  (rx * 0.707, y, cz - rzb * 0.707),
+  y, cz - rzb
+)
+
+# --- Head & Facial Anchor Helpers ---
+
+# Exact world-space scale & Y position of stylized_head inside humanoid_body(height, head_scale).
+def humanoid_head_scale(height=1.80, head_scale=1.0) = (max(height, 0.30) / 1.80) * clamp(head_scale, 0.55, 2.0) * 1.03
+
+def humanoid_head_y(height=1.80, head_scale=1.0) {
+  s = max(height, 0.30) / 1.80
+  hs = s * clamp(head_scale, 0.55, 2.0) * 1.03
+  1.534 * s + 0.106 * hs
+}
+
+# Sculpted stylized low-poly head centered at origin (eyes near y = 0.008 * scale, facing +Z).
+# Includes sculpted nose prism, faceted ear wedges ("human"|"pointed"|"goblin"), sturdy neck base
+# plugging solidly into the torso collar, smooth(46) facial shading, and uv_weight(3.5).
 def stylized_head(scale=1.0, jaw_w=1.0, brow=0.5, nose_len=1.0, ear_style="human") {
   s = max(scale, 0.05)
-  jw = clamp(jaw_w, 0.55, 1.65)
+  jw = clamp(jaw_w, 0.60, 1.55)
   br = clamp(brow, 0.0, 1.5)
-  nl = clamp(nose_len, 0.25, 2.0)
+  nl = clamp(nose_len, 0.35, 1.90)
+  bf = 0.008 * br
 
-  # Cranium dome + sculpted upper face & cheeks
-  cranium = sdf_ellipsoid(0.096 * s, 0.110 * s, 0.110 * s) | move(0, 0.032 * s, -0.010 * s)
-  cheeks = sdf_ellipsoid(0.042 * s, 0.036 * s, 0.044 * s)
-    | move(0.048 * s, -0.022 * s, 0.048 * s)
-    | mirror(x)
-
-  # Full stylized jaw/mandible, mouth barrel, and rounded chin
-  jaw_arc = sdf_chain([
-      ((0.058 * jw * s, -0.044 * s, 0.008 * s), 0.036 * s),
-      ((0.034 * jw * s, -0.080 * s, 0.048 * s), 0.030 * s),
-      ((0.0,            -0.092 * s, 0.066 * s), 0.027 * s)
-    ], k=0.016 * s)
-    | mirror(x)
-  muzzle = sdf_ellipsoid(0.052 * jw * s, 0.050 * s, 0.052 * s) | move(0, -0.050 * s, 0.042 * s)
-
-  # Brow ridge (scales cleanly from soft villager brow to heavy orc/goblin brow)
-  brow_bar = sdf_taper_capsule(
-      (0.0, 0.028 * s, (0.086 + 0.009 * br) * s),
-      (0.058 * s, 0.024 * s, (0.070 + 0.005 * br) * s),
-      (0.014 + 0.005 * br) * s,
-      (0.012 + 0.004 * br) * s
+  # 12-sided sculpted head cage: chin -> jawline -> mouth -> cheek -> eye recess -> brow -> forehead -> crown.
+  cranium = loft([
+    # 0: compact sculpted chin base pad
+    _ring12(
+      -0.102 * s,  0.070 * s,
+      (0.020 * jw * s, -0.102 * s,  0.064 * s),
+      (0.036 * jw * s, -0.102 * s,  0.042 * s),
+      (0.040 * jw * s, -0.102 * s,  0.014 * s),
+      (0.032 * jw * s, -0.102 * s, -0.010 * s),
+      (0.016 * jw * s, -0.102 * s, -0.022 * s),
+      -0.102 * s, -0.026 * s
+    ),
+    # 1: chin tip & defined mandible border rising toward jaw angle & nape
+    _ring12(
+      -0.090 * s,  0.090 * s,
+      (0.032 * jw * s, -0.086 * s,  0.083 * s),
+      (0.060 * jw * s, -0.076 * s,  0.050 * s),
+      (0.072 * jw * s, -0.062 * s, -0.002 * s),
+      (0.054 * s,      -0.060 * s, -0.046 * s),
+      (0.028 * s,      -0.060 * s, -0.068 * s),
+      -0.060 * s, -0.076 * s
+    ),
+    # 2: mouth barrel & lower cheek plane (smooth front without vertical crease)
+    _ring12(
+      -0.052 * s,  0.100 * s,
+      (0.038 * jw * s, -0.050 * s,  0.091 * s),
+      (0.070 * jw * s, -0.044 * s,  0.056 * s),
+      (0.082 * jw * s, -0.036 * s,  0.002 * s),
+      (0.070 * s,      -0.034 * s, -0.054 * s),
+      (0.038 * s,      -0.034 * s, -0.084 * s),
+      -0.034 * s, -0.094 * s
+    ),
+    # 3: cheekbone / under-eye / nose base
+    _ring12(
+      -0.018 * s,  0.102 * s,
+      (0.038 * s, -0.018 * s,  0.094 * s),
+      (0.076 * s, -0.016 * s,  0.060 * s),
+      (0.088 * s, -0.012 * s,  0.002 * s),
+      (0.078 * s, -0.012 * s, -0.060 * s),
+      (0.046 * s, -0.012 * s, -0.094 * s),
+      -0.012 * s, -0.106 * s
+    ),
+    # 4: eye line (broad front-facing orbital plane with subtle recess under brow)
+    _ring12(
+      0.008 * s,  0.101 * s,
+      (0.038 * s,  0.008 * s,  0.094 * s),
+      (0.074 * s,  0.008 * s,  0.064 * s),
+      (0.090 * s,  0.010 * s,  0.002 * s),
+      (0.080 * s,  0.012 * s, -0.062 * s),
+      (0.048 * s,  0.012 * s, -0.098 * s),
+      0.012 * s, -0.110 * s
+    ),
+    # 5: sculpted brow ridge
+    _ring12(
+      0.034 * s, (0.103 + bf) * s,
+      (0.038 * s,  0.036 * s, (0.100 + bf * 0.85) * s),
+      (0.074 * s,  0.032 * s, (0.070 + bf * 0.40) * s),
+      (0.091 * s,  0.036 * s,  0.002 * s),
+      (0.082 * s,  0.038 * s, -0.062 * s),
+      (0.048 * s,  0.038 * s, -0.098 * s),
+      0.038 * s, -0.110 * s
+    ),
+    # 6: forehead / hairline
+    _ring12(
+      0.074 * s,  0.094 * s,
+      (0.038 * s,  0.074 * s,  0.088 * s),
+      (0.070 * s,  0.074 * s,  0.058 * s),
+      (0.087 * s,  0.076 * s, -0.002 * s),
+      (0.076 * s,  0.076 * s, -0.060 * s),
+      (0.044 * s,  0.076 * s, -0.092 * s),
+      0.076 * s, -0.102 * s
+    ),
+    # 7: upper cranium dome
+    _ring12(
+      0.108 * s,  0.068 * s,
+      (0.030 * s,  0.108 * s,  0.062 * s),
+      (0.054 * s,  0.108 * s,  0.038 * s),
+      (0.068 * s,  0.108 * s, -0.006 * s),
+      (0.058 * s,  0.108 * s, -0.050 * s),
+      (0.034 * s,  0.108 * s, -0.074 * s),
+      0.108 * s, -0.082 * s
+    ),
+    # 8: crown cap ring
+    _ring12(
+      0.128 * s,  0.028 * s,
+      (0.015 * s,  0.128 * s,  0.024 * s),
+      (0.026 * s,  0.128 * s,  0.010 * s),
+      (0.032 * s,  0.128 * s, -0.008 * s),
+      (0.028 * s,  0.128 * s, -0.028 * s),
+      (0.016 * s,  0.128 * s, -0.040 * s),
+      0.128 * s, -0.044 * s
     )
-    | mirror(x)
+  ], align=false, cap_start="flat", cap_end="flat") | smooth(46)
 
-  # Subtle genus-0 recessed eye sockets framing painted eyes
-  eye_sockets = sdf_ellipsoid(0.024 * s, 0.017 * s, 0.014 * s)
-    | move(0.038 * s, 0.004 * s, 0.096 * s)
-    | mirror(x)
+  # Sculpted faceted nose prism seated solidly inside the face bridge with clean tucked underside.
+  nose = loft([
+    [(0.006 * s,  0.022 * s,  0.101 * s), (0.013 * s,  0.022 * s,  0.080 * s),
+     (-0.013 * s, 0.022 * s,  0.080 * s), (-0.006 * s, 0.022 * s,  0.101 * s)],
+    [(0.008 * s,  0.002 * s, (0.102 + 0.011 * nl) * s), (0.015 * s,  0.002 * s,  0.080 * s),
+     (-0.015 * s, 0.002 * s,  0.080 * s), (-0.008 * s, 0.002 * s, (0.102 + 0.011 * nl) * s)],
+    [(0.009 * s, -0.016 * s, (0.103 + 0.018 * nl) * s), (0.017 * s, -0.017 * s,  0.084 * s),
+     (-0.017 * s, -0.017 * s,  0.084 * s), (-0.009 * s, -0.016 * s, (0.103 + 0.018 * nl) * s)],
+    [(0.006 * s, -0.024 * s,  0.090 * s), (0.012 * s, -0.024 * s,  0.080 * s),
+     (-0.012 * s, -0.024 * s,  0.080 * s), (-0.006 * s, -0.024 * s,  0.090 * s)]
+  ], align=false, cap_start="flat", cap_end="flat") | smooth(52)
 
-  # Sculpted stylized nose bridge, rounded tip, and subtle nostril wings
-  nose_bridge = sdf_taper_capsule(
-    (0.0, 0.014 * s, 0.086 * s),
-    (0.0, -0.020 * s, (0.096 + 0.017 * nl) * s),
-    0.011 * s,
-    0.013 * s
-  )
-  nose_wings = sdf_sphere(0.010 * s)
-    | move(0.012 * s, -0.023 * s, (0.090 + 0.008 * nl) * s)
-    | mirror(x)
-
-  # Ears ("human" rounded, "pointed" swept elf/ranger, "goblin" wide tapered blades)
+  # Mirrored faceted ear wedges ("human" chamfered prism, "pointed" swept elf, "goblin" long blades).
   ears = ear_style == "goblin" ? (
-    sdf_chain([
-      ((0.084 * s, -0.006 * s, -0.006 * s), 0.030 * s),
-      ((0.172 * s,  0.016 * s, -0.034 * s), 0.019 * s),
-      ((0.255 * s,  0.048 * s, -0.070 * s), 0.007 * s)
-    ], k=0.010 * s)
-      | mirror(x)
+    tube([
+      ((0.072 * s, -0.002 * s, -0.002 * s), (0.014 * s, 0.032 * s)),
+      ((0.148 * s,  0.016 * s, -0.028 * s), (0.010 * s, 0.024 * s)),
+      ((0.236 * s,  0.044 * s, -0.064 * s), (0.005 * s, 0.011 * s))
+    ], segs=5, cap_start="flat", cap_end="point")
+      | mirror(x, weld=true)
+      | smooth(28)
   ) : (ear_style == "pointed" ? (
-    sdf_taper_capsule(
-      (0.088 * s, -0.008 * s, -0.008 * s),
-      (0.156 * s,  0.028 * s, -0.056 * s),
-      0.023 * s,
-      0.007 * s
-    )
-      | mirror(x)
+    tube([
+      ((0.074 * s, -0.004 * s, -0.004 * s), (0.012 * s, 0.026 * s)),
+      ((0.122 * s,  0.012 * s, -0.028 * s), (0.009 * s, 0.018 * s)),
+      ((0.156 * s,  0.030 * s, -0.052 * s), (0.005 * s, 0.009 * s))
+    ], segs=5, cap_start="flat", cap_end="point")
+      | mirror(x, weld=true)
+      | smooth(28)
   ) : (
-    sdf_ellipsoid(0.014 * s, 0.030 * s, 0.019 * s)
-      | rot(0, -16, -6)
-      | move(0.093 * s, -0.004 * s, -0.008 * s)
-      | mirror(x)
+    loft([
+      [(0.075 * s, -0.024 * s,  0.004 * s), (0.075 * s,  0.018 * s,  0.012 * s),
+       (0.075 * s,  0.020 * s, -0.016 * s), (0.075 * s, -0.020 * s, -0.014 * s)],
+      [(0.097 * s, -0.024 * s,  0.001 * s), (0.100 * s,  0.019 * s,  0.006 * s),
+       (0.102 * s,  0.021 * s, -0.020 * s), (0.098 * s, -0.020 * s, -0.016 * s)],
+      [(0.104 * s, -0.016 * s, -0.003 * s), (0.107 * s,  0.014 * s, -0.001 * s),
+       (0.107 * s,  0.014 * s, -0.018 * s), (0.104 * s, -0.014 * s, -0.014 * s)]
+    ], align=false, cap_start="flat", cap_end="flat")
+      | mirror(x, weld=true)
+      | smooth(28)
   ))
 
-  cranium
-    | smin(cheeks, k=0.026 * s)
-    | smin(muzzle, k=0.028 * s)
-    | smin(jaw_arc, k=0.024 * s)
-    | smin(brow_bar, k=0.016 * s)
-    | ssub(eye_sockets, k=0.012 * s)
-    | smin(nose_bridge, k=0.011 * s)
-    | smin(nose_wings, k=0.008 * s)
-    | smin(ears, k=0.012 * s)
+  # Sturdy neck plugging deep into the torso collar base (-0.235 * s -> -0.045 * s, zero gap at any head_scale).
+  neck = loft([
+    _oval10(-0.235 * s, -0.008 * s, 0.064 * s, 0.062 * s, 0.066 * s),
+    _oval10(-0.150 * s, -0.012 * s, 0.052 * s, 0.050 * s, 0.054 * s),
+    _oval10(-0.095 * s, -0.014 * s, 0.050 * s, 0.048 * s, 0.052 * s),
+    _oval10(-0.044 * s, -0.014 * s, 0.054 * s, 0.054 * s, 0.058 * s)
+  ], align=false, cap_start="flat", cap_end="flat") | smooth(46)
+
+  merge([cranium, nose, ears, neck]) | uv_weight(3.5)
 }
 
-# Stylized humanoid base SDF grounded at y = 0, facing +Z, symmetric across X = 0.
-# shoulder_w and waist_w are reference widths at 1.80 m and scale proportionally with height.
-# Supports pose = "tpose" | "apose" and ear_style = "human" | "pointed" | "goblin".
-def humanoid_body(height=1.80, head_scale=1.0, shoulder_w=0.42, waist_w=0.28, limb_thick=1.0, pose="tpose", ear_style="human") {
-  h = max(height, 0.30)
-  s = h / 1.80
-  lt = clamp(limb_thick, 0.55, 1.85)
-  hs = s * clamp(head_scale, 0.55, 2.0) * 1.06
+# --- Faceted Hair & Headgear Helpers (head-local space, centered on stylized_head) ---
+
+# Clean sculpted low-poly short medieval haircut: cohesive faceted crown shell + flush layered fringe + sideburns + nape locks.
+def hair_short(scale=1.0) {
+  s = max(scale, 0.05)
+
+  # Cohesive 10-sided sculpted faceted hair shell with natural dome volume and clean stepped hairline.
+  crown = loft([
+    # 0: sculpted hairline rim (cleanly above brows, framing temples & sweeping down to nape)
+    _ring10(
+      0.056 * s,  0.103 * s,
+      (0.054 * s,  0.054 * s,  0.091 * s),
+      (0.095 * s,  0.036 * s,  0.014 * s),
+      (0.094 * s, -0.022 * s, -0.064 * s),
+      (0.058 * s, -0.056 * s, -0.102 * s),
+      -0.062 * s, -0.114 * s
+    ),
+    # 1: full forehead / parietal volume
+    _ring10(
+      0.086 * s,  0.107 * s,
+      (0.062 * s,  0.086 * s,  0.088 * s),
+      (0.103 * s,  0.070 * s,  0.006 * s),
+      (0.097 * s,  0.026 * s, -0.074 * s),
+      (0.060 * s,  0.014 * s, -0.114 * s),
+      0.012 * s, -0.124 * s
+    ),
+    # 2: rounded upper hair crown
+    _ring10(
+      0.122 * s,  0.080 * s,
+      (0.052 * s,  0.122 * s,  0.060 * s),
+      (0.082 * s,  0.120 * s, -0.004 * s),
+      (0.074 * s,  0.110 * s, -0.070 * s),
+      (0.044 * s,  0.104 * s, -0.100 * s),
+      0.102 * s, -0.108 * s
+    ),
+    # 3: rounded crown peak (gentle dome, no flat buzz-cut plateau)
+    _ring10(
+      0.145 * s,  0.030 * s,
+      (0.022 * s,  0.145 * s,  0.020 * s),
+      (0.036 * s,  0.145 * s, -0.006 * s),
+      (0.032 * s,  0.143 * s, -0.036 * s),
+      (0.018 * s,  0.141 * s, -0.050 * s),
+      0.141 * s, -0.054 * s
+    )
+  ], align=false, cap_start="flat", cap_end="flat")
+
+  # Subtle flush paired brow-fringe locks hugging the hairline cleanly above the brows.
+  fringe_pair = loft([
+    [(0.010 * s, 0.084 * s, 0.105 * s), (0.054 * s, 0.080 * s, 0.092 * s),
+     (0.050 * s, 0.080 * s, 0.076 * s), (0.008 * s, 0.084 * s, 0.088 * s)],
+    [(0.008 * s, 0.062 * s, 0.107 * s), (0.048 * s, 0.058 * s, 0.095 * s),
+     (0.044 * s, 0.058 * s, 0.082 * s), (0.006 * s, 0.062 * s, 0.094 * s)],
+    [(0.012 * s, 0.049 * s, 0.102 * s), (0.036 * s, 0.049 * s, 0.096 * s),
+     (0.034 * s, 0.049 * s, 0.088 * s), (0.012 * s, 0.049 * s, 0.094 * s)]
+  ], align=false, cap_start="flat", cap_end="flat") | mirror(x, weld=true)
+
+  # Flush tapered sideburns framing temples ahead of ears.
+  sideburns = tube([
+    ((0.086 * s,  0.056 * s,  0.030 * s), (0.014 * s, 0.013 * s)),
+    ((0.092 * s,  0.018 * s,  0.022 * s), (0.012 * s, 0.011 * s)),
+    ((0.086 * s, -0.018 * s,  0.014 * s), (0.007 * s, 0.007 * s))
+  ], segs=4, cap_start="flat", cap_end="point") | mirror(x, weld=true)
+
+  # Clean hugging nape locks fanning down the back of the head.
+  nape_mid = tube([
+    ((0.0,  0.004 * s, -0.104 * s), (0.038 * s, 0.018 * s)),
+    ((0.0, -0.074 * s, -0.096 * s), (0.018 * s, 0.010 * s))
+  ], segs=4, cap_start="flat", cap_end="point")
+
+  nape_side = tube([
+    ((0.050 * s,  0.006 * s, -0.088 * s), (0.028 * s, 0.016 * s)),
+    ((0.054 * s, -0.068 * s, -0.074 * s), (0.014 * s, 0.010 * s))
+  ], segs=4, cap_start="flat", cap_end="point") | mirror(x, weld=true)
+
+  merge([crown, fringe_pair, sideburns, nape_mid, nape_side]) | flat()
+}
+
+# Shoulder/jaw-skimming medieval bob / pageboy cut in crisp faceted locks.
+def hair_bob(scale=1.0) {
+  s = max(scale, 0.05)
+
+  crown = loft([
+    _ring10(
+      0.056 * s,  0.104 * s,
+      (0.062 * s,  0.058 * s,  0.088 * s),
+      (0.104 * s,  0.030 * s,  0.018 * s),
+      (0.106 * s, -0.036 * s, -0.062 * s),
+      (0.068 * s, -0.072 * s, -0.106 * s),
+      -0.076 * s, -0.118 * s
+    ),
+    _ring10(
+      0.088 * s,  0.106 * s,
+      (0.066 * s,  0.088 * s,  0.084 * s),
+      (0.104 * s,  0.076 * s,  0.008 * s),
+      (0.100 * s,  0.032 * s, -0.076 * s),
+      (0.064 * s,  0.020 * s, -0.116 * s),
+      0.018 * s, -0.126 * s
+    ),
+    _ring10(
+      0.122 * s,  0.080 * s,
+      (0.054 * s,  0.122 * s,  0.058 * s),
+      (0.084 * s,  0.120 * s, -0.004 * s),
+      (0.076 * s,  0.108 * s, -0.074 * s),
+      (0.048 * s,  0.102 * s, -0.102 * s),
+      0.100 * s, -0.110 * s
+    ),
+    _ring10(
+      0.142 * s,  0.034 * s,
+      (0.024 * s,  0.142 * s,  0.022 * s),
+      (0.042 * s,  0.142 * s, -0.008 * s),
+      (0.036 * s,  0.140 * s, -0.042 * s),
+      (0.022 * s,  0.138 * s, -0.058 * s),
+      0.138 * s, -0.064 * s
+    )
+  ], align=false, cap_start="flat", cap_end="flat")
+
+  side_front = tube([
+    ((0.094 * s,  0.048 * s,  0.036 * s), (0.024 * s, 0.022 * s)),
+    ((0.102 * s, -0.022 * s,  0.026 * s), (0.026 * s, 0.024 * s)),
+    ((0.092 * s, -0.094 * s,  0.020 * s), (0.018 * s, 0.016 * s))
+  ], segs=5, cap_start="flat", cap_end="point") | mirror(x, weld=true)
+
+  side_back = tube([
+    ((0.092 * s,  0.022 * s, -0.036 * s), (0.030 * s, 0.026 * s)),
+    ((0.098 * s, -0.052 * s, -0.044 * s), (0.030 * s, 0.024 * s)),
+    ((0.084 * s, -0.118 * s, -0.036 * s), (0.018 * s, 0.015 * s))
+  ], segs=5, cap_start="flat", cap_end="point") | mirror(x, weld=true)
+
+  back_curtain = tube([
+    ((0.0,  0.008 * s, -0.108 * s), (0.062 * s, 0.026 * s)),
+    ((0.0, -0.064 * s, -0.114 * s), (0.066 * s, 0.026 * s)),
+    ((0.0, -0.124 * s, -0.098 * s), (0.042 * s, 0.016 * s))
+  ], segs=5, cap_start="flat", cap_end="point")
+
+  merge([crown, side_front, side_back, back_curtain]) | flat()
+}
+
+# Draped faceted medieval cloth cowl/hood framing the face with folded brim and pointed tail.
+def hair_hood(scale=1.0) {
+  s = max(scale, 0.05)
+
+  shell = loft([
+    _zring8( 0.086 * s,  0.146 * s,  0.074 * s,  0.126 * s,  0.116 * s,  0.018 * s,  0.086 * s, -0.104 * s, -0.142 * s),
+    _zring8( 0.014 * s,  0.156 * s,  0.086 * s,  0.132 * s,  0.124 * s,  0.016 * s,  0.092 * s, -0.098 * s, -0.136 * s),
+    _zring8(-0.086 * s,  0.146 * s,  0.078 * s,  0.118 * s,  0.116 * s,  0.012 * s,  0.084 * s, -0.086 * s, -0.120 * s),
+    _zring8(-0.156 * s,  0.108 * s,  0.046 * s,  0.084 * s,  0.066 * s,  0.012 * s,  0.044 * s, -0.048 * s, -0.064 * s),
+    _zring8(-0.228 * s,  0.046 * s,  0.018 * s,  0.036 * s,  0.024 * s,  0.014 * s,  0.016 * s, -0.008 * s, -0.014 * s)
+  ], align=false, cap_start="flat", cap_end="point")
+
+  cowl = loft([
+    _oval10(-0.172 * s, -0.012 * s, 0.134 * s, 0.104 * s, 0.118 * s),
+    _oval10(-0.128 * s, -0.014 * s, 0.098 * s, 0.084 * s, 0.094 * s),
+    _oval10(-0.094 * s, -0.016 * s, 0.080 * s, 0.072 * s, 0.082 * s)
+  ], align=false, cap_start="flat", cap_end="flat")
+
+  merge([shell, cowl]) | smooth(24)
+}
+
+# Crisp faceted medieval spangenhelm / kettle iron helmet with brow band, central crest, and optional nasal guard.
+def iron_helmet(scale=1.0, nasal=true) {
+  s = max(scale, 0.05)
+
+  dome = loft([
+    _ring10(
+      0.046 * s,  0.114 * s,
+      (0.066 * s,  0.046 * s,  0.094 * s),
+      (0.108 * s,  0.042 * s,  0.014 * s),
+      (0.108 * s,  0.008 * s, -0.068 * s),
+      (0.072 * s, -0.018 * s, -0.114 * s),
+      -0.022 * s, -0.128 * s
+    ),
+    _ring10(
+      0.076 * s,  0.112 * s,
+      (0.064 * s,  0.076 * s,  0.092 * s),
+      (0.104 * s,  0.074 * s,  0.010 * s),
+      (0.100 * s,  0.064 * s, -0.070 * s),
+      (0.064 * s,  0.058 * s, -0.112 * s),
+      0.056 * s, -0.124 * s
+    ),
+    _ring10(
+      0.116 * s,  0.082 * s,
+      (0.048 * s,  0.116 * s,  0.064 * s),
+      (0.078 * s,  0.116 * s,  0.002 * s),
+      (0.074 * s,  0.112 * s, -0.060 * s),
+      (0.046 * s,  0.110 * s, -0.090 * s),
+      0.110 * s, -0.098 * s
+    ),
+    _ring10(
+      0.146 * s,  0.034 * s,
+      (0.020 * s,  0.146 * s,  0.026 * s),
+      (0.034 * s,  0.146 * s, -0.002 * s),
+      (0.032 * s,  0.146 * s, -0.030 * s),
+      (0.020 * s,  0.146 * s, -0.044 * s),
+      0.146 * s, -0.048 * s
+    )
+  ], align=false, cap_start="flat", cap_end="point")
+
+  brow_band = loft([
+    _oval10(0.042 * s, -0.005 * s, 0.114 * s, 0.122 * s, 0.124 * s),
+    _oval10(0.066 * s, -0.005 * s, 0.113 * s, 0.121 * s, 0.123 * s)
+  ], align=false, cap_start="flat", cap_end="flat")
+
+  crest = tube([
+    ((0.0, 0.062 * s,  0.118 * s), (0.011 * s, 0.010 * s)),
+    ((0.0, 0.122 * s,  0.084 * s), (0.012 * s, 0.012 * s)),
+    ((0.0, 0.158 * s,  0.000 * s), (0.013 * s, 0.014 * s)),
+    ((0.0, 0.124 * s, -0.090 * s), (0.012 * s, 0.012 * s)),
+    ((0.0, 0.046 * s, -0.124 * s), (0.010 * s, 0.010 * s))
+  ], segs=4, cap_start="flat", cap_end="flat")
+
+  nasal_bar = loft([
+    [(0.011 * s,  0.056 * s, 0.126 * s), (0.011 * s,  0.056 * s, 0.114 * s),
+     (-0.011 * s, 0.056 * s, 0.114 * s), (-0.011 * s, 0.056 * s, 0.126 * s)],
+    [(0.013 * s,  0.008 * s, 0.132 * s), (0.013 * s,  0.008 * s, 0.120 * s),
+     (-0.013 * s, 0.008 * s, 0.120 * s), (-0.013 * s, 0.008 * s, 0.132 * s)],
+    [(0.009 * s, -0.026 * s, 0.130 * s), (0.009 * s, -0.026 * s, 0.120 * s),
+     (-0.009 * s, -0.026 * s, 0.120 * s), (-0.009 * s, -0.026 * s, 0.130 * s)]
+  ], align=false, cap_start="flat", cap_end="flat")
+
+  (nasal ? merge([dome, brow_band, crest, nasal_bar]) : merge([dome, brow_band, crest])) | flat()
+}
+
+# --- Modular Low-Poly Humanoid Parts ---
+
+# Sculpted stylized low-poly hand (beveled palm prism + 2-segment finger mitten + angled tapered thumb).
+# Local wrist at (0, 0, 0), extending along +X (side=1) or -X (side=-1), thumb toward +Z.
+def lp_hand(scale=1.0, side=1) {
+  s = max(scale, 0.05)
+
+  palm = loft([
+    _xflat6(-0.024 * s,  0.022 * s, 0.020 * s,  0.001 * s, 0.032 * s, -0.020 * s, 0.020 * s),
+    _xflat6( 0.028 * s,  0.018 * s, 0.026 * s,  0.002 * s, 0.038 * s, -0.016 * s, 0.027 * s),
+    _xflat6( 0.076 * s,  0.015 * s, 0.030 * s,  0.000 * s, 0.042 * s, -0.014 * s, 0.031 * s)
+  ], align=false, cap_start="flat", cap_end="flat")
+
+  fingers = loft([
+    _xflat6(0.068 * s,  0.014 * s, 0.030 * s,  0.000 * s, 0.041 * s, -0.013 * s, 0.030 * s),
+    _xflat6(0.116 * s,  0.007 * s, 0.026 * s, -0.005 * s, 0.036 * s, -0.016 * s, 0.026 * s),
+    _xflat6(0.156 * s, -0.003 * s, 0.018 * s, -0.011 * s, 0.024 * s, -0.019 * s, 0.017 * s)
+  ], align=false, cap_start="flat", cap_end="flat")
+
+  thumb = tube([
+    ((0.016 * s, -0.004 * s, 0.026 * s), (0.017 * s, 0.015 * s)),
+    ((0.052 * s, -0.012 * s, 0.054 * s), (0.014 * s, 0.012 * s)),
+    ((0.086 * s, -0.018 * s, 0.066 * s), (0.010 * s, 0.009 * s))
+  ], segs=6, cap_start="flat", cap_end="dome")
+
+  hand = merge([palm, fingers, thumb]) | smooth(36)
+  side < 0 ? (hand | mirror(x, keep=false)) : hand
+}
+
+# Sculpted faceted medieval leather boot centered at X = 0, flat sole grounded strictly at y = 0.
+def lp_boot(h=0.36, foot_len=0.25, scale=1.0, cuff=true) {
+  s = max(scale, 0.05)
+  bh = max(h, 0.14) * s
+  fl = max(foot_len, 0.12) * s / 0.25
+
+  shaft = loft([
+    _oval8(0.065 * s,  -0.006 * fl, 0.046 * s, 0.054 * fl, 0.054 * fl),
+    _oval8(bh * 0.56,  -0.012 * fl, 0.055 * s, 0.058 * fl, 0.062 * fl),
+    _oval8(bh * 0.96,  -0.014 * fl, 0.060 * s, 0.062 * fl, 0.064 * fl)
+  ], align=false, cap_start="flat", cap_end="flat") | smooth(22)
+
+  vamp = loft([
+    _zflat6(-0.070 * fl, 0.032 * s, 0.068 * s, 0.048 * s, 0.032 * s, 0.044 * s, 0.0),
+    _zflat6( 0.004 * fl, 0.038 * s, 0.098 * s, 0.052 * s, 0.042 * s, 0.048 * s, 0.0),
+    _zflat6( 0.086 * fl, 0.040 * s, 0.072 * s, 0.055 * s, 0.036 * s, 0.051 * s, 0.0),
+    _zflat6( 0.156 * fl, 0.032 * s, 0.050 * s, 0.046 * s, 0.028 * s, 0.043 * s, 0.0),
+    _zflat6( 0.180 * fl, 0.018 * s, 0.034 * s, 0.028 * s, 0.018 * s, 0.026 * s, 0.0)
+  ], align=false, cap_start="flat", cap_end="flat") | smooth(22)
+
+  cuff_h = min(0.072 * s, bh * 0.28)
+  cuff_mesh = loft([
+    _oval8(bh - cuff_h,          -0.014 * fl, 0.064 * s, 0.066 * fl, 0.068 * fl),
+    _oval8(bh - cuff_h * 0.42,   -0.014 * fl, 0.071 * s, 0.073 * fl, 0.075 * fl),
+    _oval8(bh,                   -0.014 * fl, 0.069 * s, 0.071 * fl, 0.073 * fl)
+  ], align=false, cap_start="flat", cap_end="flat") | flat()
+
+  cuff ? merge([shaft, vamp, cuff_mesh]) : merge([shaft, vamp])
+}
+
+# Fitted beveled leather waist belt with 3D open-frame metallic buckle and optional angled hip pouch.
+# 100% X-symmetric when pouch=false; hugs waist ellipse (rx, rz) cleanly with zero floating gap.
+def lp_belt(y=1.00, rx=0.148, rz=0.112, h=0.056, thick=0.018, buckle=true, pouch=false, strap_mat="default", buckle_mat="default") {
+  bh = max(h, 0.012)
+  bt = max(thick, 0.004)
+  erx = max(rx, 0.04)
+  erz = max(rz, 0.04)
+
+  # 4-point clean rectangular leather belt strap profile (crisp low-poly facets).
+  strap_prof = [(-0.50, -0.50), (0.50, -0.50), (0.50, 0.50), (-0.50, 0.50)]
+  # 8 X-symmetric stations anchored at +Z front (theta = 90 deg).
+  strap = tube(
+    [((erx * cos(rad(90.0 - i * 45.0)), y, erz * sin(rad(90.0 - i * 45.0))), (bt, bh)) for i in range(8)],
+    profile=strap_prof,
+    closed_loop=true
+  ) | smooth(24) | mat(strap_mat)
+
+  # Real 3D open-frame metallic buckle (4 crisp frame bars + central tongue pin) seated on +Z front.
+  bw = bh * 1.18
+  bbh = bh * 1.30
+  bar = max(bh * 0.19, 0.008)
+  bz = erz + bt * 0.52
+  bd = max(bt * 0.62, 0.008)
+
+  b_top = box(bw, bar, bd) | move(0, y + (bbh - bar) * 0.5, bz)
+  b_bot = box(bw, bar, bd) | move(0, y - (bbh - bar) * 0.5, bz)
+  b_side = box(bar, bbh - bar * 1.2, bd) | move((bw - bar) * 0.5, y, bz) | mirror(x, weld=true)
+  b_pin = box(bar * 0.52, bbh - bar * 1.2, bd * 0.90) | move(0, y, bz + bd * 0.10)
+  buckle_mesh = merge([b_top, b_bot, b_side, b_pin]) | flat() | mat(buckle_mat)
+
+  # Optional angled medieval leather pouch hung snugly on the right (+X) hip.
+  pw = bh * 1.85
+  ph = bh * 2.15
+  pd = bh * 0.95
+  p_body = loft([
+    _zflat6(-pd * 0.50, pw * 0.38,  ph * 0.45, pw * 0.46,  0.0, pw * 0.44, -ph * 0.50),
+    _zflat6( 0.0,       pw * 0.42,  ph * 0.48, pw * 0.52,  0.0, pw * 0.48, -ph * 0.50),
+    _zflat6( pd * 0.50, pw * 0.36,  ph * 0.42, pw * 0.46,  0.0, pw * 0.42, -ph * 0.48)
+  ], align=false, cap_start="flat", cap_end="flat")
+  p_flap = loft([
+    _zflat6(-pd * 0.48, pw * 0.42,  ph * 0.52, pw * 0.48,  ph * 0.34, pw * 0.44, ph * 0.24),
+    _zflat6( pd * 0.58, pw * 0.40,  ph * 0.48, pw * 0.46,  ph * 0.20, pw * 0.20, ph * 0.02)
+  ], align=false, cap_start="flat", cap_end="flat")
+  p_loop = box(pw * 0.36, bh * 1.12, pd * 0.44) | move(0, ph * 0.52, -pd * 0.26)
+  pouch_mesh = merge([p_body, p_flap, p_loop])
+    | rot(0, 74, -8)
+    | move(erx + bt * 0.36 + pd * 0.34, y - ph * 0.56, erz * 0.26)
+    | smooth(22)
+    | mat(strap_mat)
+
+  parts = buckle ? (pouch ? [strap, buckle_mesh, pouch_mesh] : [strap, buckle_mesh]) : (pouch ? [strap, pouch_mesh] : [strap])
+  merge(parts)
+}
+
+# Clean single-wall clothed medieval tunic torso (flared hem -> belt cinch -> chest -> sloped shoulders -> collar).
+# Zero hidden inner body; neck plugs solidly deep into the collar top, skirt flares cleanly over hips.
+def humanoid_torso(height=1.80, shoulder_w=0.42, waist_w=0.28, tunic_len=0.28, collar="vneck") {
+  s = max(height, 0.30) / 1.80
   sw = max(shoulder_w, 0.22) * s
   ww = max(waist_w, 0.16) * s
+  y_hem = clamp(1.00 - tunic_len, 0.52, 0.92) * s
+  y_hip = y_hem + (0.96 * s - y_hem) * 0.52
+  dip = collar == "vneck" ? 0.030 * s : 0.012 * s
+  skirt_hem_rx = max(ww * 0.78, 0.214 * s)
+  skirt_hip_rx = max(ww * 0.68, 0.192 * s)
 
-  # Torso: pelvis, glutes, waist, ribcage, pectorals, trapezius, deltoids, sturdy neck
-  pelvis = sdf_ellipsoid(ww * 0.56, 0.118 * s, 0.104 * s) | move(0, 0.875 * s, -0.008 * s)
-  glutes = sdf_ellipsoid(ww * 0.29, 0.090 * s, 0.080 * s)
-    | move(ww * 0.22, 0.845 * s, -0.052 * s)
-    | mirror(x)
-  waist = sdf_taper_capsule(
-    (0.0, 0.890 * s, -0.006 * s),
-    (0.0, 1.135 * s,  0.006 * s),
-    ww * 0.46,
-    ww * 0.44
-  )
-  ribcage = sdf_ellipsoid(sw * 0.39, 0.180 * s, 0.118 * s) | move(0, 1.245 * s, 0.008 * s)
-  pecs = sdf_ellipsoid(sw * 0.22, 0.088 * s, 0.084 * s)
-    | move(sw * 0.16, 1.288 * s, 0.044 * s)
-    | mirror(x)
-  traps = sdf_taper_capsule(
-      (sw * 0.40, 1.385 * s, -0.014 * s),
-      (0.044 * s, 1.462 * s, -0.018 * s),
-      0.052 * s * lt,
-      0.042 * s * lt
+  tunic = loft([
+    # 0: flared medieval tunic hem (clears thighs completely with zero poke-through)
+    _oval10(y_hem,     -0.004 * s, skirt_hem_rx, 0.146 * s, 0.150 * s),
+    # 1: hip drape
+    _oval10(y_hip,     -0.004 * s, skirt_hip_rx, 0.132 * s, 0.136 * s),
+    # 2: lower waist gather
+    _oval10(0.960 * s, -0.002 * s, ww * 0.520,   0.114 * s, 0.114 * s),
+    # 3: cinched belt waist
+    _oval10(1.000 * s,  0.000 * s, ww * 0.495,   0.106 * s, 0.106 * s),
+    # 4: bloused upper waist above belt
+    _oval10(1.055 * s,  0.002 * s, ww * 0.545,   0.118 * s, 0.116 * s),
+    # 5: lower ribcage
+    _oval10(1.190 * s,  0.004 * s, sw * 0.435,   0.130 * s, 0.120 * s),
+    # 6: chest / armpit breadth
+    _oval10(1.330 * s,  0.004 * s, sw * 0.485,   0.134 * s, 0.122 * s),
+    # 7: sloped shoulders & clavicle plane
+    _ring10(
+      1.426 * s,  0.094 * s,
+      (sw * 0.26, 1.428 * s,  0.080 * s),
+      (sw * 0.46, 1.404 * s,  0.028 * s),
+      (sw * 0.46, 1.404 * s, -0.044 * s),
+      (sw * 0.26, 1.430 * s, -0.092 * s),
+      1.434 * s, -0.100 * s
+    ),
+    # 8: neckline & collar top
+    _ring10(
+      1.472 * s - dip,  0.074 * s,
+      (0.048 * s, 1.472 * s - dip * 0.45,  0.058 * s),
+      (0.074 * s, 1.472 * s,               0.016 * s),
+      (0.074 * s, 1.474 * s,              -0.032 * s),
+      (0.048 * s, 1.476 * s,              -0.068 * s),
+      1.478 * s, -0.078 * s
     )
-    | mirror(x)
-  deltoids = sdf_ellipsoid(0.068 * s * lt, 0.064 * s * lt, 0.064 * s * lt)
-    | move(sw * 0.47, 1.388 * s, -0.006 * s)
-    | mirror(x)
-  neck = sdf_taper_capsule(
-    (0.0, 1.405 * s, -0.008 * s),
-    (0.0, 1.548 * s,  0.006 * s),
-    0.058 * s * lt,
-    0.052 * s * lt
-  )
+  ], align=false, cap_start="flat", cap_end="flat") | smooth(24)
 
-  # Head seated solidly onto the neck so crown hits ~height when head_scale = 1.0
-  head_y = 1.530 * s + 0.112 * hs
-  head = stylized_head(scale=hs, ear_style=ear_style) | move(0, head_y, 0.010 * s)
+  # Crisp raised medieval collar rim framing the neck base.
+  collar_rim = loft([
+    _ring10(
+      1.460 * s - dip,  0.084 * s,
+      (0.056 * s, 1.462 * s - dip * 0.45,  0.066 * s),
+      (0.084 * s, 1.462 * s,               0.018 * s),
+      (0.084 * s, 1.464 * s,              -0.036 * s),
+      (0.056 * s, 1.466 * s,              -0.076 * s),
+      1.468 * s, -0.086 * s
+    ),
+    _ring10(
+      1.482 * s - dip,  0.076 * s,
+      (0.050 * s, 1.484 * s - dip * 0.45,  0.058 * s),
+      (0.076 * s, 1.484 * s,               0.016 * s),
+      (0.076 * s, 1.486 * s,              -0.032 * s),
+      (0.050 * s, 1.488 * s,              -0.068 * s),
+      1.490 * s, -0.078 * s
+    )
+  ], align=false, cap_start="flat", cap_end="flat") | flat()
 
-  # Bilateral arms + chunky stylized mitten hands with thumbs ("tpose" horizontal or "apose" ~44 deg down)
-  sh_x = sw * 0.48
-  sh_y = 1.388 * s
-  sh_z = -0.006 * s
-  ca = cos(rad(44.0))
-  sa = sin(rad(44.0))
-
-  arms = pose == "apose" ? (
-    sdf_chain([
-      ((sh_x, sh_y, sh_z), 0.058 * s * lt),
-      ((sh_x + 0.280 * ca * s, sh_y - 0.280 * sa * s, -0.022 * s), 0.046 * s * lt),
-      ((sh_x + 0.515 * ca * s, sh_y - 0.525 * sa * s,  0.010 * s), 0.036 * s * lt)
-    ], k=0.018 * s)
-      | smin(
-          sdf_taper_capsule(
-            (sh_x + 0.525 * ca * s, sh_y - 0.535 * sa * s,  0.022 * s),
-            (sh_x + 0.640 * ca * s, sh_y - 0.655 * sa * s,  0.030 * s),
-            0.028 * s * lt,
-            0.020 * s * lt
-          ),
-          k=0.014 * s
-        )
-      | smin(
-          sdf_taper_capsule(
-            (sh_x + 0.525 * ca * s, sh_y - 0.535 * sa * s, -0.008 * s),
-            (sh_x + 0.635 * ca * s, sh_y - 0.650 * sa * s, -0.002 * s),
-            0.027 * s * lt,
-            0.019 * s * lt
-          ),
-          k=0.014 * s
-        )
-      | smin(
-          sdf_taper_capsule(
-            (sh_x + 0.538 * ca * s, sh_y - 0.548 * sa * s,  0.026 * s),
-            (sh_x + 0.585 * ca * s, sh_y - 0.600 * sa * s,  0.074 * s),
-            0.018 * s * lt,
-            0.013 * s * lt
-          ),
-          k=0.011 * s
-        )
-      | mirror(x)
-  ) : (
-    sdf_chain([
-      ((sh_x, sh_y, sh_z), 0.058 * s * lt),
-      ((sh_x + 0.280 * s, sh_y - 0.004 * s, -0.020 * s), 0.046 * s * lt),
-      ((sh_x + 0.530 * s, sh_y - 0.004 * s, -0.004 * s), 0.036 * s * lt)
-    ], k=0.018 * s)
-      | smin(
-          sdf_taper_capsule(
-            (sh_x + 0.540 * s, sh_y - 0.004 * s,  0.016 * s),
-            (sh_x + 0.678 * s, sh_y - 0.006 * s,  0.016 * s),
-            0.028 * s * lt,
-            0.020 * s * lt
-          ),
-          k=0.014 * s
-        )
-      | smin(
-          sdf_taper_capsule(
-            (sh_x + 0.540 * s, sh_y - 0.004 * s, -0.016 * s),
-            (sh_x + 0.674 * s, sh_y - 0.006 * s, -0.014 * s),
-            0.027 * s * lt,
-            0.019 * s * lt
-          ),
-          k=0.014 * s
-        )
-      | smin(
-          sdf_taper_capsule(
-            (sh_x + 0.556 * s, sh_y - 0.008 * s,  0.024 * s),
-            (sh_x + 0.618 * s, sh_y - 0.012 * s,  0.070 * s),
-            0.018 * s * lt,
-            0.013 * s * lt
-          ),
-          k=0.011 * s
-        )
-      | mirror(x)
-  )
-
-  # Bilateral legs + feet resting flat at y = 0
-  hip_x = max(ww * 0.38, 0.106 * s)
-  heel_r = 0.045 * s * lt
-  toe_r = 0.038 * s * lt
-  legs = sdf_chain([
-      ((hip_x,             0.870 * s, -0.005 * s), 0.086 * s * lt),
-      ((hip_x + 0.008 * s, 0.660 * s,  0.008 * s), 0.072 * s * lt),
-      ((hip_x + 0.010 * s, 0.490 * s,  0.012 * s), 0.056 * s * lt),
-      ((hip_x + 0.012 * s, 0.345 * s, -0.012 * s), 0.058 * s * lt),
-      ((hip_x + 0.014 * s, 0.095 * s, -0.006 * s), 0.040 * s * lt)
-    ], k=0.018 * s)
-    | smin(
-        sdf_taper_capsule(
-          (hip_x + 0.014 * s, heel_r - 0.008 * s, -0.022 * s),
-          (hip_x + 0.020 * s, toe_r  - 0.006 * s,  0.128 * s),
-          heel_r,
-          toe_r
-        ),
-        k=0.016 * s
-      )
-    | mirror(x)
-
-  # Combine full anatomy and plane-flatten soles cleanly onto y = 0
-  pelvis
-    | smin(glutes, k=0.036 * s)
-    | smin(waist, k=0.042 * s)
-    | smin(ribcage, k=0.048 * s)
-    | smin(pecs, k=0.034 * s)
-    | smin(traps, k=0.034 * s)
-    | smin(deltoids, k=0.030 * s)
-    | smin(neck, k=0.030 * s)
-    | smin(head, k=0.022 * s)
-    | smin(arms, k=0.028 * s)
-    | smin(legs, k=0.032 * s)
-    | ssub(sdf_plane((0, 1, 0), 0.0), k=0.004 * s)
+  merge([tunic, collar_rim])
 }
 
-# Athletic quadruped base SDF (wolf, hound, boar, bear, mount) grounded at y = 0, facing +Z.
-def quadruped_body(shoulder_h=0.80, length=1.30, chest_d=1.0, muzzle_len=1.0, ear_h=0.18, tail_len=0.50) {
+# Mirrored arm-aligned sleeves, bare forearms with elbow/wrist loops, and sculpted hands.
+def humanoid_arms(height=1.80, shoulder_w=0.42, limb_thick=1.0, pose="tpose", sleeve_len=0.45, skin_mat="default", cloth_mat="default") {
+  s = max(height, 0.30) / 1.80
+  sw = max(shoulder_w, 0.22) * s
+  lt = clamp(limb_thick, 0.55, 1.80)
+  sl = clamp(sleeve_len, 0.16, 0.94)
+
+  sh_x = sw * 0.405
+  sh_y = 1.384 * s
+  sh_z = -0.008 * s
+  ang = pose == "apose" ? 38.0 : 2.0
+  ca = cos(rad(ang))
+  sa = sin(rad(ang))
+
+  arm_len = 0.545 * s
+  sl_reach = arm_len * sl
+  r_sh = 0.072 * s * lt
+  r_sl_mid = 0.060 * s * lt
+  r_sl_cuff = 0.064 * s * lt
+
+  # Tailored arm-aligned tube sleeve seamlessly seated into the shoulder contour with folded cuff lip.
+  sleeve_r = tube([
+    ((sh_x - 0.036 * ca * s,              sh_y + 0.036 * sa * s,              sh_z), (r_sh * 0.92, r_sh * 0.96)),
+    ((sh_x + 0.044 * ca * s,              sh_y - 0.044 * sa * s,              sh_z), (r_sh * 1.02, r_sh * 1.04)),
+    ((sh_x + sl_reach * 0.65 * ca,        sh_y - sl_reach * 0.65 * sa,        sh_z - 0.006 * s), (r_sl_mid, r_sl_mid)),
+    ((sh_x + (sl_reach - 0.022 * s) * ca, sh_y - (sl_reach - 0.022 * s) * sa, sh_z - 0.008 * s), (r_sl_cuff, r_sl_cuff)),
+    ((sh_x + sl_reach * ca,               sh_y - sl_reach * sa,               sh_z - 0.008 * s), (r_sl_cuff * 0.90, r_sl_cuff * 0.90))
+  ], segs=8, cap_start="dome", cap_end="flat") | smooth(24) | mat(cloth_mat)
+
+  # Bare forearm tube overlapping cleanly inside the sleeve and seamlessly meeting the wrist/palm.
+  fa_start = max(0.05 * s, sl_reach - 0.065 * s)
+  elbow_t = max(fa_start + 0.035 * s, min(arm_len * 0.52, arm_len - 0.14 * s))
+  mid_t = (elbow_t + arm_len) * 0.52
+  fa_r = tube([
+    ((sh_x + fa_start * ca, sh_y - fa_start * sa, sh_z - 0.008 * s), (0.047 * s * lt, 0.046 * s * lt)),
+    ((sh_x + elbow_t * ca,  sh_y - elbow_t * sa,  sh_z - 0.011 * s), (0.046 * s * lt, 0.044 * s * lt)),
+    ((sh_x + mid_t * ca,    sh_y - mid_t * sa,    sh_z - 0.004 * s), (0.042 * s * lt, 0.038 * s * lt)),
+    ((sh_x + arm_len * ca,  sh_y - arm_len * sa,  sh_z + 0.004 * s), (0.032 * s * lt, 0.024 * s * lt))
+  ], segs=8, cap_start="flat", cap_end="flat") | smooth(42) | mat(skin_mat)
+
+  # Sculpted stylized hand overlapping the wrist cleanly (zero wrist notch).
+  hand_r = lp_hand(scale=s * (0.85 + 0.15 * lt), side=1)
+    | rot(0, 0, -ang)
+    | move(sh_x + arm_len * ca, sh_y - arm_len * sa, sh_z + 0.004 * s)
+    | mat(skin_mat)
+
+  merge([sleeve_r, fa_r, hand_r]) | mirror(x, weld=true)
+}
+
+# Pelvis bridge, tapered joint-looped trousers, and cuffed leather boots (or sculpted bare feet) at y = 0.
+def humanoid_legs(height=1.80, waist_w=0.28, limb_thick=1.0, bare_feet=false, skin_mat="default", trouser_mat="default", boot_mat="default") {
+  s = max(height, 0.30) / 1.80
+  ww = max(waist_w, 0.16) * s
+  lt = clamp(limb_thick, 0.55, 1.80)
+  hip_x = max(ww * 0.34, 0.092 * s)
+
+  # Solid pelvis/crotch bridge tucked cleanly under the tunic skirt so no gap ever shows from below.
+  pelvis = loft([
+    _oval8(0.740 * s, -0.006 * s, hip_x * 1.10, 0.078 * s * lt, 0.084 * s * lt),
+    _oval8(0.865 * s, -0.006 * s, ww * 0.48,    0.092 * s,      0.098 * s)
+  ], align=false, cap_start="flat", cap_end="flat") | smooth(26) | mat(trouser_mat)
+
+  # Tapered trouser thigh -> knee -> calf entering the boot cuff (or shin when bare_feet=true).
+  leg_end_y = bare_feet ? 0.310 * s : 0.285 * s
+  trouser_r = tube([
+    ((hip_x,             0.855 * s, -0.005 * s), (0.070 * s * lt, 0.076 * s * lt)),
+    ((hip_x + 0.004 * s, 0.675 * s,  0.004 * s), (0.064 * s * lt, 0.068 * s * lt)),
+    ((hip_x + 0.006 * s, 0.495 * s,  0.008 * s), (0.054 * s * lt, 0.056 * s * lt)),
+    ((hip_x + 0.008 * s, leg_end_y, -0.006 * s), (0.047 * s * lt, 0.049 * s * lt))
+  ], segs=8, cap_start="flat", cap_end="flat") | smooth(26) | mat(trouser_mat)
+
+  # Sculpted bare lower shins + anatomical faceted bare feet grounded strictly at y = 0.
+  bare_shin_r = tube([
+    ((hip_x + 0.008 * s, 0.345 * s, -0.006 * s), (0.045 * s * lt, 0.047 * s * lt)),
+    ((hip_x + 0.010 * s, 0.205 * s, -0.008 * s), (0.039 * s * lt, 0.041 * s * lt)),
+    ((hip_x + 0.010 * s, 0.078 * s, -0.006 * s), (0.033 * s * lt, 0.035 * s * lt))
+  ], segs=8, cap_start="flat", cap_end="flat") | smooth(38) | mat(skin_mat)
+
+  bare_foot_r = loft([
+    _zflat6(-0.062 * s, 0.026 * s * lt, 0.066 * s, 0.038 * s * lt, 0.030 * s, 0.034 * s * lt, 0.0),
+    _zflat6( 0.008 * s, 0.030 * s * lt, 0.088 * s, 0.042 * s * lt, 0.036 * s, 0.038 * s * lt, 0.0),
+    _zflat6( 0.088 * s, 0.036 * s * lt, 0.052 * s, 0.048 * s * lt, 0.028 * s, 0.046 * s * lt, 0.0),
+    _zflat6( 0.148 * s, 0.038 * s * lt, 0.036 * s, 0.052 * s * lt, 0.020 * s, 0.050 * s * lt, 0.0),
+    _zflat6( 0.172 * s, 0.026 * s * lt, 0.022 * s, 0.038 * s * lt, 0.012 * s, 0.036 * s * lt, 0.0)
+  ], align=false, cap_start="flat", cap_end="flat")
+    | move(hip_x + 0.010 * s, 0.0, 0.0)
+    | smooth(34)
+    | mat(skin_mat)
+
+  boot_r = lp_boot(h=0.36, foot_len=0.25, scale=s * (0.88 + 0.12 * lt), cuff=true)
+    | move(hip_x + 0.008 * s, 0.0, 0.0)
+    | mat(boot_mat)
+
+  lower_r = bare_feet ? merge([trouser_r, bare_shin_r, bare_foot_r]) : merge([trouser_r, boot_r])
+  merge([pelvis, lower_r | mirror(x, weld=true)])
+}
+
+# Unified clothed low-poly humanoid builder (~7 heads adult proportions, grounded at y = 0, X-symmetric).
+# Accepts optional material values or material names for skin, tunic cloth, trousers, and boots.
+def humanoid_body(
+  height=1.80,
+  head_scale=1.0,
+  shoulder_w=0.42,
+  waist_w=0.28,
+  limb_thick=1.0,
+  pose="tpose",
+  ear_style="human",
+  jaw_w=1.0,
+  brow=0.5,
+  nose_len=1.0,
+  tunic_len=0.28,
+  sleeve_len=0.45,
+  collar="vneck",
+  bare_feet=false,
+  skin_mat="default",
+  cloth_mat="default",
+  trouser_mat="default",
+  boot_mat="default"
+) {
+  s = max(height, 0.30) / 1.80
+  hs = humanoid_head_scale(height=height, head_scale=head_scale)
+  head_y = humanoid_head_y(height=height, head_scale=head_scale)
+
+  head = stylized_head(scale=hs, jaw_w=jaw_w, brow=brow, nose_len=nose_len, ear_style=ear_style)
+    | move(0, head_y, 0.008 * s)
+    | mat(skin_mat)
+
+  torso = humanoid_torso(
+    height=height, shoulder_w=shoulder_w, waist_w=waist_w, tunic_len=tunic_len, collar=collar
+  ) | mat(cloth_mat)
+
+  arms = humanoid_arms(
+    height=height, shoulder_w=shoulder_w, limb_thick=limb_thick, pose=pose, sleeve_len=sleeve_len,
+    skin_mat=skin_mat, cloth_mat=cloth_mat
+  )
+
+  legs = humanoid_legs(
+    height=height, waist_w=waist_w, limb_thick=limb_thick, bare_feet=bare_feet,
+    skin_mat=skin_mat, trouser_mat=trouser_mat, boot_mat=boot_mat
+  )
+
+  merge([head, torso, arms, legs])
+}
+
+# --- Clean Faceted Low-Poly Quadruped Builder (Wolf, Hound, Boar, Mount) ---
+
+# Big faceted-plane low-poly quadruped grounded strictly at y = 0, facing +Z, 100% X-symmetric.
+# Head gets uv_weight(2.5) for crisp painted amber eyes; torso/mane/limbs use bold planar facets.
+def quadruped_body(shoulder_h=0.80, length=1.30, chest_d=1.0, muzzle_len=1.0, ear_h=0.15, tail_len=0.52, body_mat="default", nose_mat="default") {
   sh = max(shoulder_h, 0.25)
   L = max(length, 0.45)
   s = sh / 0.80
-  cd = clamp(chest_d, 0.55, 1.80)
-  ml = clamp(muzzle_len, 0.30, 1.80)
+  cd = clamp(chest_d, 0.60, 1.75)
+  ml = clamp(muzzle_len, 0.35, 1.75)
   eh = max(ear_h, 0.03)
-  tl = max(tail_len, 0.05)
+  tl = max(tail_len, 0.06)
 
-  # Deep chest keel + athletic tucked spine/flank + muscular shoulders & haunches
-  chest_keel = sdf_ellipsoid(
-      0.156 * s * (0.85 + 0.15 * cd),
-      0.168 * s * cd,
-      L * 0.195
-    )
-    | move(0, sh * 0.72 - 0.032 * s * (cd - 1.0), L * 0.17)
+  cd_drop = 0.055 * s * (cd - 1.0)
+  cw = 0.88 + 0.12 * cd
 
-  spine = sdf_chain([
-    ((0.0, sh * 0.89,  L * 0.22), 0.138 * s),
-    ((0.0, sh * 0.82, -L * 0.01), 0.118 * s),
-    ((0.0, sh * 0.80, -L * 0.17), 0.106 * s),
-    ((0.0, sh * 0.78, -L * 0.31), 0.122 * s)
-  ], k=0.045 * s)
+  # 1. Sculpted 10-sided angular faceted torso: rump -> croup -> athletic tucked waist -> ribcage -> deep chest keel -> brisket.
+  torso = loft([
+    # 0: rear rump cap
+    _zring10(-L * 0.41, sh * 0.76, 0.044 * s, sh * 0.74, 0.070 * s, sh * 0.69, 0.064 * s, sh * 0.62, 0.036 * s, sh * 0.58, sh * 0.56),
+    # 1: croup / pelvis
+    _zring10(-L * 0.30, sh * 0.88, 0.076 * s, sh * 0.85, 0.128 * s, sh * 0.76, 0.118 * s, sh * 0.64, 0.074 * s, sh * 0.57, sh * 0.55),
+    # 2: tucked athletic loin / waist
+    _zring10(-L * 0.12, sh * 0.89, 0.068 * s, sh * 0.86, 0.106 * s, sh * 0.77, 0.096 * s, sh * 0.66, 0.060 * s, sh * 0.59, sh * 0.57),
+    # 3: mid-ribcage transition
+    _zring10( L * 0.06, sh * 0.94, 0.088 * s * cw, sh * 0.90, 0.144 * s * cw, sh * 0.78, 0.132 * s * cw, sh * 0.62 - cd_drop * 0.5, 0.082 * s * cw, sh * 0.52 - cd_drop * 0.6, sh * 0.48 - cd_drop * 0.7),
+    # 4: deep chest keel & high withers
+    _zring10( L * 0.22, sh * 1.00, 0.104 * s * cw, sh * 0.94, 0.164 * s * cw, sh * 0.78, 0.146 * s * cw, sh * 0.60 - cd_drop * 0.8, 0.092 * s * cw, sh * 0.49 - cd_drop, sh * 0.45 - cd_drop),
+    # 5: chest front tapering smoothly toward throat
+    _zring10( L * 0.34, sh * 0.93, 0.080 * s * cw, sh * 0.88, 0.128 * s * cw, sh * 0.76, 0.114 * s * cw, sh * 0.62 - cd_drop * 0.5, 0.070 * s * cw, sh * 0.54 - cd_drop * 0.5, sh * 0.50 - cd_drop * 0.5)
+  ], align=false, cap_start="flat", cap_end="flat") | smooth(26) | mat(body_mat)
 
-  shoulders = sdf_taper_capsule(
-      (0.108 * s, sh * 0.87, L * 0.20),
-      (0.126 * s, sh * 0.59, L * 0.25),
-      0.078 * s,
-      0.066 * s
-    )
-    | mirror(x)
+  # 2. Swept faceted wolf mane/shoulder ruff tapering cleanly into ribcage & neck throat (zero boxy ledges).
+  mane = loft([
+    # rear sweep smoothly merging inside mid-ribcage
+    _zring10(L * 0.04, sh * 0.94, 0.082 * s * cw, sh * 0.90, 0.138 * s * cw, sh * 0.78, 0.124 * s * cw, sh * 0.62 - cd_drop * 0.5, 0.076 * s * cw, sh * 0.52 - cd_drop * 0.6, sh * 0.49 - cd_drop * 0.6),
+    # bold flared shoulder ruff peak
+    _zring10(L * 0.21, sh * 1.04, 0.118 * s * cw, sh * 0.97, 0.184 * s * cw, sh * 0.80, 0.162 * s * cw, sh * 0.62 - cd_drop * 0.6, 0.102 * s * cw, sh * 0.52 - cd_drop * 0.7, sh * 0.47 - cd_drop * 0.7),
+    # forward collar ruff
+    _zring10(L * 0.33, sh * 1.04, 0.104 * s * cw, sh * 0.98, 0.160 * s * cw, sh * 0.84, 0.142 * s * cw, sh * 0.69 - cd_drop * 0.3, 0.090 * s * cw, sh * 0.61 - cd_drop * 0.3, sh * 0.57 - cd_drop * 0.3),
+    # smooth taper tucked inside arched neck base (zero vertical front step)
+    _zring10(L * 0.42, sh * 1.01, 0.064 * s, sh * 0.97, 0.098 * s, sh * 0.89, 0.088 * s, sh * 0.80, 0.056 * s, sh * 0.75, sh * 0.73)
+  ], align=false, cap_start="flat", cap_end="flat") | smooth(26) | mat(body_mat)
 
-  haunches = sdf_ellipsoid(0.088 * s, 0.145 * s, 0.135 * s)
-    | rot(18, 0, 0)
-    | move(0.104 * s, sh * 0.67, -L * 0.28)
-    | mirror(x)
+  # 3. Thick muscular arched neck bridging chest mane into head & cheek ruffs.
+  neck = tube([
+    ((0.0, sh * 0.78, L * 0.24), (0.126 * s, 0.138 * s)),
+    ((0.0, sh * 0.89, L * 0.35), (0.110 * s, 0.120 * s)),
+    ((0.0, sh * 0.98, L * 0.44), (0.096 * s, 0.102 * s)),
+    ((0.0, sh * 1.03, L * 0.49), (0.082 * s, 0.088 * s))
+  ], segs=8, cap_start="flat", cap_end="flat") | smooth(30) | mat(body_mat)
 
-  # Muscular arched neck + sculpted canine/beast head, ruff, brow, sockets, sturdy muzzle, and ears
-  neck = sdf_chain([
-    ((0.0, sh * 0.80, L * 0.24), 0.142 * s),
-    ((0.0, sh * 0.94, L * 0.35), 0.116 * s),
-    ((0.0, sh * 1.04, L * 0.43), 0.094 * s)
-  ], k=0.038 * s)
+  # 4. Single continuous 10-sided angular faceted wolf head + cheek ruffs + muzzle (zero muzzle seam!) + nose + ears.
+  hy = sh * 1.04
+  hz = L * 0.47
+  snout_z = hz + (0.095 + 0.135 * ml) * s
+  muzz_span = snout_z - (hz + 0.094 * s)
 
-  head_y = sh * 1.07
-  head_z = L * 0.46
-  cranium = sdf_ellipsoid(0.098 * s, 0.092 * s, 0.114 * s) | move(0, head_y, head_z)
-  cheek_ruff = sdf_taper_capsule(
-      (0.064 * s, head_y - 0.020 * s, head_z + 0.010 * s),
-      (0.112 * s, head_y - 0.070 * s, head_z - 0.048 * s),
-      0.046 * s,
-      0.025 * s
-    )
-    | mirror(x)
-  brow_ridge = sdf_taper_capsule(
-      (0.016 * s, head_y + 0.044 * s, head_z + 0.068 * s),
-      (0.058 * s, head_y + 0.034 * s, head_z + 0.054 * s),
-      0.021 * s,
-      0.018 * s
-    )
-    | mirror(x)
-  eye_sockets = sdf_ellipsoid(0.022 * s, 0.017 * s, 0.018 * s)
-    | move(0.055 * s, head_y + 0.014 * s, head_z + 0.084 * s)
-    | mirror(x)
+  skull = loft([
+    # 0: occiput
+    _zring10(hz - 0.108 * s, hy + 0.066 * s, 0.048 * s, hy + 0.056 * s, 0.086 * s, hy + 0.008 * s, 0.080 * s, hy - 0.044 * s, 0.048 * s, hy - 0.072 * s, hy - 0.080 * s),
+    # 1: wide faceted cheek ruffs
+    _zring10(hz - 0.014 * s, hy + 0.086 * s, 0.066 * s, hy + 0.072 * s, 0.122 * s, hy + 0.006 * s, 0.112 * s, hy - 0.048 * s, 0.068 * s, hy - 0.078 * s, hy - 0.086 * s),
+    # 2: sculpted brow ridge & broad angled eye planes
+    _zring10(hz + 0.054 * s, hy + 0.078 * s, 0.054 * s, hy + 0.064 * s, 0.096 * s, hy + 0.008 * s, 0.084 * s, hy - 0.040 * s, 0.054 * s, hy - 0.066 * s, hy - 0.074 * s),
+    # 3: forehead stop smoothly transitioning into muzzle bridge
+    _zring10(hz + 0.094 * s, hy + 0.036 * s, 0.038 * s, hy + 0.028 * s, 0.063 * s, hy - 0.007 * s, 0.055 * s, hy - 0.040 * s, 0.037 * s, hy - 0.059 * s, hy - 0.065 * s),
+    # 4: mid-muzzle
+    _zring10(hz + 0.094 * s + muzz_span * 0.42, hy + 0.021 * s, 0.032 * s, hy + 0.014 * s, 0.050 * s, hy - 0.014 * s, 0.044 * s, hy - 0.040 * s, 0.030 * s, hy - 0.054 * s, hy - 0.060 * s),
+    # 5: front muzzle taper
+    _zring10(hz + 0.094 * s + muzz_span * 0.78, hy + 0.011 * s, 0.026 * s, hy + 0.005 * s, 0.039 * s, hy - 0.019 * s, 0.034 * s, hy - 0.039 * s, 0.024 * s, hy - 0.050 * s, hy - 0.054 * s),
+    # 6: snout tip
+    _zring10(snout_z, hy + 0.005 * s, 0.021 * s, hy - 0.001 * s, 0.032 * s, hy - 0.022 * s, 0.027 * s, hy - 0.038 * s, 0.019 * s, hy - 0.046 * s, hy - 0.050 * s)
+  ], align=false, cap_start="flat", cap_end="flat") | smooth(28) | mat(body_mat)
 
-  snout_z = head_z + (0.088 + 0.122 * ml) * s
-  muzzle_top = sdf_taper_capsule(
-    (0.0, head_y - 0.010 * s, head_z + 0.062 * s),
-    (0.0, head_y - 0.026 * s, snout_z),
-    0.058 * s,
-    0.033 * s
-  )
-  muzzle_jaw = sdf_taper_capsule(
-    (0.0, head_y - 0.048 * s, head_z + 0.048 * s),
-    (0.0, head_y - 0.048 * s, snout_z - 0.016 * s),
-    0.044 * s,
-    0.025 * s
-  )
-  nose_pad = sdf_ellipsoid(0.028 * s, 0.022 * s, 0.020 * s)
-    | move(0, head_y - 0.020 * s, snout_z + 0.014 * s)
+  nose = loft([
+    _zflat6(snout_z - 0.012 * s, 0.022 * s, hy + 0.010 * s, 0.028 * s, hy - 0.006 * s, 0.016 * s, hy - 0.024 * s),
+    _zflat6(snout_z + 0.018 * s, 0.018 * s, hy + 0.006 * s, 0.024 * s, hy - 0.008 * s, 0.012 * s, hy - 0.022 * s),
+    _zflat6(snout_z + 0.028 * s, 0.011 * s, hy + 0.001 * s, 0.015 * s, hy - 0.009 * s, 0.007 * s, hy - 0.018 * s)
+  ], align=false, cap_start="flat", cap_end="flat") | flat() | mat(nose_mat)
 
-  ears = sdf_taper_capsule(
-      (0.060 * s, head_y + 0.056 * s, head_z - 0.022 * s),
-      (0.090 * s + eh * 0.15, head_y + 0.056 * s + eh, head_z - 0.008 * s),
-      0.042 * s,
-      0.010 * s
-    )
-    | mirror(x)
+  # Classic broad-based triangular-prism wolf ears canted slightly outward.
+  ears = tube([
+    ((0.056 * s, hy + 0.050 * s, hz - 0.028 * s), (0.035 * s, 0.044 * s)),
+    ((0.080 * s, hy + 0.050 * s + eh * 0.54, hz - 0.016 * s), (0.024 * s, 0.030 * s)),
+    ((0.096 * s, hy + 0.050 * s + eh * 0.90, hz - 0.006 * s), (0.010 * s, 0.013 * s))
+  ], segs=4, cap_start="flat", cap_end="point") | mirror(x, weld=true) | flat() | mat(body_mat)
 
-  head = cranium
-    | smin(cheek_ruff, k=0.028 * s)
-    | smin(brow_ridge, k=0.016 * s)
-    | ssub(eye_sockets, k=0.012 * s)
-    | smin(muzzle_top, k=0.022 * s)
-    | smin(muzzle_jaw, k=0.018 * s)
-    | smin(nose_pad, k=0.008 * s)
-    | smin(ears, k=0.015 * s)
+  head = merge([skull, nose, ears]) | uv_weight(2.8)
 
-  # Straight athletic forelegs with grounded paws
-  forelegs = sdf_chain([
-      ((0.122 * s, sh * 0.62, L * 0.25), 0.058 * s),
-      ((0.118 * s, sh * 0.47, L * 0.21), 0.047 * s),
-      ((0.112 * s, sh * 0.14, L * 0.24), 0.031 * s),
-      ((0.112 * s, 0.034 * s, L * 0.275), 0.040 * s),
-      ((0.112 * s, 0.028 * s, L * 0.308), 0.036 * s)
-    ], k=0.016 * s)
-    | mirror(x)
+  # 5. Athletic 8-sided forelegs tucked cleanly into shoulders + grounded sculpted paws at y = 0.
+  fx = 0.106 * s * (0.90 + 0.10 * cd)
+  fore_leg_r = tube([
+    ((fx * 0.78, sh * 0.80, L * 0.22), (0.062 * s, 0.084 * s)),
+    ((fx * 0.98, sh * 0.64, L * 0.20), (0.056 * s, 0.072 * s)),
+    ((fx * 1.02, sh * 0.48, L * 0.19), (0.048 * s, 0.055 * s)),
+    ((fx * 0.99, sh * 0.26, L * 0.21), (0.037 * s, 0.041 * s)),
+    ((fx * 0.96, 0.055 * s, L * 0.23), (0.031 * s, 0.034 * s))
+  ], segs=8, cap_start="dome", cap_end="flat") | smooth(26)
 
-  # Angulated hind legs (thigh -> stifle -> rear hock -> pastern -> paw)
-  hindlegs = sdf_chain([
-      ((0.114 * s, sh * 0.72, -L * 0.27), 0.076 * s),
-      ((0.118 * s, sh * 0.50, -L * 0.20), 0.055 * s),
-      ((0.114 * s, sh * 0.27, -L * 0.35), 0.037 * s),
-      ((0.112 * s, sh * 0.08, -L * 0.31), 0.029 * s),
-      ((0.112 * s, 0.032 * s, -L * 0.270), 0.039 * s),
-      ((0.112 * s, 0.026 * s, -L * 0.238), 0.035 * s)
-    ], k=0.016 * s)
-    | mirror(x)
+  fore_paw_r = loft([
+    _zflat6(L * 0.23 - 0.034 * s, 0.024 * s, 0.062 * s, 0.036 * s, 0.030 * s, 0.034 * s, 0.0),
+    _zflat6(L * 0.23 + 0.024 * s, 0.028 * s, 0.054 * s, 0.042 * s, 0.028 * s, 0.040 * s, 0.0),
+    _zflat6(L * 0.23 + 0.068 * s, 0.026 * s, 0.038 * s, 0.038 * s, 0.022 * s, 0.036 * s, 0.0),
+    _zflat6(L * 0.23 + 0.086 * s, 0.018 * s, 0.024 * s, 0.026 * s, 0.014 * s, 0.024 * s, 0.0)
+  ], align=false, cap_start="flat", cap_end="flat") | move(fx * 0.96, 0.0, 0.0) | smooth(24)
 
-  # Curved tapered bushy tail
-  tail = sdf_chain([
-    ((0.0, sh * 0.77, -L * 0.33), 0.050 * s),
-    ((0.0, sh * 0.64, -L * 0.33 - tl * 0.35), 0.058 * s),
-    ((0.0, sh * 0.44, -L * 0.33 - tl * 0.72), 0.048 * s),
-    ((0.0, sh * 0.36, -L * 0.33 - tl * 1.00), 0.020 * s)
-  ], k=0.026 * s)
+  forelegs = merge([fore_leg_r, fore_paw_r]) | mirror(x, weld=true) | mat(body_mat)
 
-  chest_keel
-    | smin(spine, k=0.048 * s)
-    | smin(shoulders, k=0.038 * s)
-    | smin(haunches, k=0.040 * s)
-    | smin(neck, k=0.042 * s)
-    | smin(head, k=0.024 * s)
-    | smin(forelegs, k=0.028 * s)
-    | smin(hindlegs, k=0.030 * s)
-    | smin(tail, k=0.026 * s)
-    | ssub(sdf_plane((0, 1, 0), 0.0), k=0.004 * s)
-}
+  # 6. Muscular angulated 8-sided hind legs (dome hip insertion -> thigh -> stifle -> hock -> pastern -> paw at y = 0).
+  hx = 0.104 * s
+  hind_leg_r = tube([
+    ((hx * 0.72, sh * 0.76, -L * 0.29), (0.066 * s, 0.102 * s)),
+    ((hx * 1.00, sh * 0.64, -L * 0.25), (0.064 * s, 0.088 * s)),
+    ((hx * 1.04, sh * 0.49, -L * 0.20), (0.052 * s, 0.064 * s)),
+    ((hx * 0.98, sh * 0.27, -L * 0.36), (0.037 * s, 0.043 * s)),
+    ((hx * 0.96, 0.055 * s, -L * 0.30), (0.030 * s, 0.033 * s))
+  ], segs=8, cap_start="dome", cap_end="flat") | smooth(26)
 
-# --- Starter Wardrobe & Gear Helpers (all pipeable onto a body SDF or direct-callable) ---
+  hind_paw_r = loft([
+    _zflat6(-L * 0.30 - 0.032 * s, 0.022 * s, 0.060 * s, 0.034 * s, 0.028 * s, 0.032 * s, 0.0),
+    _zflat6(-L * 0.30 + 0.024 * s, 0.026 * s, 0.052 * s, 0.040 * s, 0.026 * s, 0.038 * s, 0.0),
+    _zflat6(-L * 0.30 + 0.064 * s, 0.024 * s, 0.036 * s, 0.036 * s, 0.020 * s, 0.034 * s, 0.0),
+    _zflat6(-L * 0.30 + 0.082 * s, 0.016 * s, 0.022 * s, 0.024 * s, 0.012 * s, 0.022 * s, 0.0)
+  ], align=false, cap_start="flat", cap_end="flat") | move(hx * 0.96, 0.0, 0.0) | smooth(24)
 
-# Form-fitting tunic/jerkin shell with sleeves, scooped neckline cutout, and flared hem.
-# Usage: _tunic_sdf = _body | garment_tunic(y_bot=0.68, y_top=1.42, sleeve_reach=0.38)
-def garment_tunic(body, y_bot=0.68, y_top=1.42, sleeve_reach=0.38, offset=0.016, thickness=0.016, flare=0.08, k=0.008) {
-  span = max(y_top - y_bot, 0.20)
-  y_hi = y_top + span * 0.10
-  skirt_half_w = max(0.36, sleeve_reach * 0.62)
-  sleeve_y_lo = max(y_bot, y_top - span * 0.52)
+  hindlegs = merge([hind_leg_r, hind_paw_r]) | mirror(x, weld=true) | mat(body_mat)
 
-  torso_box = sdf_box(skirt_half_w * 2.0, y_hi - y_bot, 0.90)
-    | move(0, (y_bot + y_hi) * 0.5, 0)
-  sleeve_box = sdf_box(max(sleeve_reach, 0.20) * 2.0, y_hi - sleeve_y_lo, 0.90)
-    | move(0, (sleeve_y_lo + y_hi) * 0.5, 0)
-  neck_cut = sdf_cyl(span * 0.130, span * 0.80)
-    | move(0, y_top + span * 0.36, span * 0.022)
+  # 7. Swept faceted bushy 8-sided tail plume tapering cleanly to a point.
+  tail = tube([
+    ((0.0, sh * 0.77, -L * 0.36),               (0.042 * s, 0.046 * s)),
+    ((0.0, sh * 0.67, -L * 0.36 - tl * 0.28),   (0.062 * s, 0.070 * s)),
+    ((0.0, sh * 0.54, -L * 0.36 - tl * 0.56),   (0.060 * s, 0.068 * s)),
+    ((0.0, sh * 0.43, -L * 0.36 - tl * 0.80),   (0.046 * s, 0.052 * s)),
+    ((0.0, sh * 0.38, -L * 0.36 - tl * 1.00),   (0.020 * s, 0.022 * s))
+  ], segs=8, cap_start="flat", cap_end="point") | smooth(24) | mat(body_mat)
 
-  tunic_mask = torso_box
-    | add(sleeve_box)
-    | ssub(neck_cut, k=k * 1.5)
-
-  body | sdf_garment(offset=offset, thickness=thickness, mask=tunic_mask, flare=flare, k=k)
-}
-
-# Form-fitting lower-leg boots wrapping feet & shins up to y_top with optional folded top cuff.
-# Usage: _boots_sdf = _body | garment_boots(y_top=0.40, cuff=0.025)
-def garment_boots(body, y_top=0.40, offset=0.014, thickness=0.016, cuff=0.025, k=0.006) {
-  y_lo = -0.35
-  boot_mask = sdf_box(1.60, y_top - y_lo, 1.60) | move(0, (y_lo + y_top) * 0.5, 0)
-  base_boot = body | sdf_garment(offset=offset, thickness=thickness, mask=boot_mask, flare=0.0, k=k)
-
-  cuff > 0.002 ? (
-    base_boot
-      | smin(
-          body | sdf_garment(
-            offset=offset + thickness * 0.55,
-            thickness=thickness * 0.95,
-            mask=sdf_box(1.60, cuff, 1.60) | move(0, y_top - cuff * 0.5, 0),
-            flare=0.0,
-            k=k
-          ),
-          k=k
-        )
-  ) : base_boot
-}
-
-# Armored shoulder guard wrapping the deltoid/upper arm.
-# side = 1 (+X right), -1 (-X left), or 0 (mirrored both shoulders).
-# Usage: _pauldron_sdf = _body | garment_pauldron(side=0)
-def garment_pauldron(body, side=1, center_y=1.40, shoulder_x=0.22, radius=0.14, offset=0.018, thickness=0.018, k=0.008) {
-  r = max(radius, 0.04)
-  m_pos = sdf_ellipsoid(r * 1.18, r * 1.05, r * 1.12)
-    | move(shoulder_x, center_y, -0.006)
-    | ssub(sdf_plane((0, 1, 0), center_y - r * 0.56), k=k)
-  m_neg = sdf_ellipsoid(r * 1.18, r * 1.05, r * 1.12)
-    | move(-shoulder_x, center_y, -0.006)
-    | ssub(sdf_plane((0, 1, 0), center_y - r * 0.56), k=k)
-
-  p_mask = side == 0 ? (m_pos | mirror(x)) : (side < 0 ? m_neg : m_pos)
-  body | sdf_garment(offset=offset, thickness=thickness, mask=p_mask, flare=0.0, k=k)
-}
-
-# Draped hood/cowl wrapping head & upper shoulders with an open front face aperture.
-# Usage: _hood_sdf = _body | garment_hood(head_y=1.60, radius=0.17, face_open=0.09)
-def garment_hood(body, head_y=1.60, radius=0.17, offset=0.018, thickness=0.016, face_open=0.09, k=0.008) {
-  r = max(radius, 0.06)
-  fo = max(face_open, 0.02)
-
-  dome = sdf_ellipsoid(r * 1.25, r * 1.38, r * 1.25) | move(0, head_y + r * 0.14, -r * 0.06)
-  cowl = sdf_ellipsoid(r * 1.80, r * 0.85, r * 1.32) | move(0, head_y - r * 1.05, -0.010)
-  face_cut = sdf_capsule(
-    (0.0, head_y + r * 0.28, 0.045 + fo * 0.72),
-    (0.0, head_y + r * 0.28, 0.50),
-    fo
-  )
-
-  hood_mask = dome
-    | smin(cowl, k=r * 0.24)
-    | ssub(sdf_plane((0, 1, 0), head_y - r * 1.42), k=k)
-    | ssub(face_cut, k=k * 1.5)
-
-  body | sdf_garment(offset=offset, thickness=thickness, mask=hood_mask, flare=0.0, k=k)
-}
-
-# Standalone elliptical waist rope/leather belt SDF with optional front buckle/knot.
-# Usage: _belt = rope_belt(y=0.98, rx=0.16, rz=0.12, r=0.022, buckle=true) | sdf_mesh(res=36)
-def rope_belt(y=0.98, rx=0.16, rz=0.12, r=0.022, buckle=true) {
-  rad_r = max(r, 0.004)
-  ring = sdf_chain(
-    [((rx * cos(rad(i * 22.5)), y, rz * sin(rad(i * 22.5))), rad_r) for i in range(17)],
-    k=rad_r * 0.22
-  )
-  buckle ? (
-    ring
-      | smin(
-          sdf_round_box(rad_r * 2.4, rad_r * 2.1, rad_r * 1.3, r=rad_r * 0.42)
-            | move(0, y, rz + rad_r * 0.35),
-          k=rad_r * 0.28
-        )
-      | ssub(
-          sdf_round_box(rad_r * 1.15, rad_r * 0.95, rad_r * 1.6, r=rad_r * 0.22)
-            | move(0, y, rz + rad_r * 0.95),
-          k=rad_r * 0.14
-        )
-  ) : ring
+  merge([torso, mane, neck, head, forelegs, hindlegs, tail])
 }

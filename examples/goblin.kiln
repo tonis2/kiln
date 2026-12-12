@@ -1,0 +1,76 @@
+# Stylized Medieval Goblin — Unified Low-Poly Character Kit Showcase
+# Native Y-up, meters. Wiry 1.10 m goblin, olive-green skin, big pointed ears, tusks, ragged tunic, rope belt.
+
+import "std/anatomy.kiln"
+import "std/characters.kiln"
+
+# --- Wiry Goblin Proportions & Head Anchor ---
+_h = 1.10
+_s = _h / 1.80
+_hs = humanoid_head_scale(height=_h, head_scale=1.28)
+_head_y = humanoid_head_y(height=_h, head_scale=1.28)
+_head_z = 0.008 * _s
+_eye_y = _head_y + 0.008 * _hs
+
+# --- Soft Painterly Goblin Materials ---
+material goblin_skin = painted_skin(base="#6f8042", blush="#5d6a34", shadow="#39441f", rough=0.84, seed=17)
+  | paint_face(
+      eye_pos=(0.039 * _hs, _eye_y, _head_z + 0.098 * _hs),
+      eye_radius=0.022 * _hs,
+      iris_color="#d98e1e",
+      brow_color="#232912",
+      cheek_color="#596630",
+      lip_color="#404a22"
+    )
+
+material rag_tunic = painted_cloth(color="#5c4532", shadow="#35261b", rough=0.92, wear=0.36, seed=19)
+material rag_wrap = painted_cloth(color="#44382d", shadow="#261f18", rough=0.92, wear=0.30, seed=23)
+material rope_mat = painted_leather(color="#8d744d", edge="#b09468", shadow="#524129", rough=0.90, seed=29)
+material tusk_ivory = pbr(color="#e4dcc4", rough=0.46, metal=0.0)
+
+# --- Clean Polygonal Goblin Assembly ---
+_body = humanoid_body(
+  height=_h,
+  head_scale=1.28,
+  shoulder_w=0.40,
+  waist_w=0.26,
+  limb_thick=0.92,
+  pose="apose",
+  ear_style="goblin",
+  jaw_w=1.08,
+  brow=1.30,
+  nose_len=1.45,
+  tunic_len=0.25,
+  sleeve_len=0.32,
+  collar="vneck",
+  bare_feet=true,
+  skin_mat=goblin_skin,
+  cloth_mat=rag_tunic,
+  trouser_mat=rag_wrap,
+  boot_mat=goblin_skin
+)
+
+# Two small upward-curving sculpted ivory tusks rising cleanly out of the lower jaw corners.
+_tusks = tube([
+  ((0.022 * _hs, _head_y - 0.062 * _hs, _head_z + 0.084 * _hs), (0.0085 * _hs, 0.0075 * _hs)),
+  ((0.025 * _hs, _head_y - 0.050 * _hs, _head_z + 0.102 * _hs), (0.0065 * _hs, 0.0060 * _hs)),
+  ((0.026 * _hs, _head_y - 0.036 * _hs, _head_z + 0.108 * _hs), (0.0030 * _hs, 0.0030 * _hs))
+], segs=5, cap_start="flat", cap_end="point")
+  | mirror(x, weld=true)
+  | flat()
+  | uv_weight(2.0)
+  | mat(tusk_ivory)
+
+# Thick knotted rope belt with hip pouch.
+_belt = lp_belt(
+  y=1.00 * _s,
+  rx=0.26 * _s * 0.53,
+  rz=0.114 * _s,
+  h=0.048 * _s,
+  thick=0.022 * _s,
+  buckle=false,
+  pouch=true,
+  strap_mat=rope_mat
+)
+
+goblin = merge([_body, _tusks, _belt]) | ground()

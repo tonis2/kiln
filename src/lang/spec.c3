@@ -155,8 +155,8 @@ then simplify to exact game-asset budgets with QEM decimation.
     # focus=[((x,y,z), radius, weight), ...] boosts QEM error inside spheres (e.g. head).
 
 ## Stdlib (std/anatomy.kiln)
-  humanoid_body(height,head_scale,shoulder_w,waist_w,limb_thick,pose="tpose|apose") | stylized_head(ear_style="human|pointed|goblin")
-  quadruped_body(shoulder_h,length,chest_d,muzzle_len,ear_h,tail_len) | garment_{tunic,boots,pauldron,hood} | rope_belt
+  stylized_head(ear_style="human|pointed|goblin") | hair_{short,bob,hood} | iron_helmet(nasal=true)
+  humanoid_{body,torso,arms,legs,head_scale,head_y} | lp_{hand,boot,belt} | quadruped_body(shoulder_h,length)
 
 ## Example
   rock = sdf_ellipsoid(0.6, 0.45, 0.5)
