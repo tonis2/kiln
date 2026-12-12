@@ -121,6 +121,7 @@ struct GlbExportOptions
 	uint lods;                    // 0 or 1 = LOD0 only; 2..8 = emit `<name>_LOD0.._LOD{N-1}`
 	double lod_ratio;             // per-step triangle retention ratio in `[0.05, 0.95]` (`<= 0` -> `0.5`)
 	bool disable_ktx_passthrough; // when true, re-encode direct `.ktx2` maps according to `texture_format` instead of verbatim passthrough
+	bool batch_flat;              // when true, merge >= 2 matte opaque dielectric flat primitives per mesh via `COLOR_0`
 }
 
 <* Summary counts of geometry, colliders, and bytes written to a `.glb` file. *>
@@ -1414,6 +1415,265 @@ fn uint add_quantized_uvs(GltfBuilder* builder, Vec2[] data) @private
 	return builder.add_accessor(view, DataType.USHORT, AccessorType.VEC2, (uint)data.len, normalized: true);
 }
 
+// Shared white matte dielectric glTF materials keyed by quantized roughness bucket (0.05 steps).
+struct FlatBatchCache @private
+{
+	int[21] mat_by_bucket;
+}
+
+fn void FlatBatchCache.init(&self)
+{
+	foreach (&slot : self.mat_by_bucket) *slot = -1;
+}
+
+fn uint FlatBatchCache.resolve(
+	&self,
+	GltfBuilder* builder,
+	float roughness,
+	GlbExportStats* stats
+) => @pool()
+{
+	int bucket = math::clamp((int)math::round(math::clamp(roughness, 0.0f, 1.0f) * 20.0f), 0, 20);
+	if (self.mat_by_bucket[bucket] >= 0) return (uint)self.mat_by_bucket[bucket];
+
+	float q_rough = (float)bucket * 0.05f;
+	String name = string::tformat("flat_batch_r%02d", bucket * 5);
+	uint gltf_mat = builder.add_material(
+		name,
+		base_color: { 1.0f, 1.0f, 1.0f, 1.0f },
+		metallic: 0.0f,
+		roughness: q_rough,
+		double_sided: false,
+		alpha_mode: AlphaMode.OPAQUE
+	);
+	self.mat_by_bucket[bucket] = (int)gltf_mat;
+	stats.materials++;
+	return gltf_mat;
+}
+
+fn bool is_batchable_flat_material(MaterialDef def) @private
+{
+	if (def.double_sided || def.unlit) return false;
+	if (math::clamp(def.base_color.w, 0.0f, 1.0f) < 0.999f) return false;
+	if (math::clamp(def.metallic, 0.0f, 1.0f) >= 0.05f) return false;
+	if (math::clamp(def.roughness, 0.0f, 1.0f) < 0.45f) return false;
+	if (def.emissive.x > 0.0f || def.emissive.y > 0.0f || def.emissive.z > 0.0f) return false;
+	if (def.has_ior && def.ior >= 0.0f && math::abs(def.ior - 1.5f) > 1e-5f) return false;
+	if (def.sheen_color.x > 1e-5f || def.sheen_color.y > 1e-5f || def.sheen_color.z > 1e-5f) return false;
+	if (def.clearcoat > 1e-5f) return false;
+	if (def.anisotropy > 1e-5f) return false;
+	if (def.has_specular)
+	{
+		float spec_f = math::clamp(def.specular, 0.0f, 1.0f);
+		if (math::abs(spec_f - 1.0f) > 1e-5f
+			|| math::abs(def.specular_color.x - 1.0f) > 1e-5f
+			|| math::abs(def.specular_color.y - 1.0f) > 1e-5f
+			|| math::abs(def.specular_color.z - 1.0f) > 1e-5f)
+		{
+			return false;
+		}
+	}
+	if (def.transmission > 1e-5f) return false;
+	if (def.has_volume || def.thickness > 1e-5f || def.attenuation_distance > 1e-5f) return false;
+	if (math::is_finite(def.dispersion) && def.dispersion > 1e-5f) return false;
+	return true;
+}
+
+fn bool bucket_has_textures(
+	MatId mid,
+	tex::BakedPart* baked_part,
+	int shared_mat_override,
+	tex::BakedScene* baked_scene
+) @private
+{
+	if (shared_mat_override >= 0) return true;
+	if (baked_part != null && @ok(baked_part.find_texture(mid))) return true;
+	if (baked_scene != null && @ok(baked_scene.find_shared_texture(mid))) return true;
+	return false;
+}
+
+// Core glTF 2.0 linear RGBA vertex colors encoded as normalized UNSIGNED_SHORT VEC4 (16-bit precision for dark linear values).
+fn uint add_vertex_colors(GltfBuilder* builder, Vec4[] data) @private
+{
+	sz offset = builder.begin_view();
+	foreach (c : data)
+	{
+		builder.append_u16(quantize_unorm16(c.x));
+		builder.append_u16(quantize_unorm16(c.y));
+		builder.append_u16(quantize_unorm16(c.z));
+		builder.append_u16(quantize_unorm16(c.w));
+	}
+	uint view = builder.end_view(offset, gltf::ARRAY_BUFFER_TARGET);
+	return builder.add_accessor(view, DataType.USHORT, AccessorType.VEC4, (uint)data.len, normalized: true);
+}
+
+fn void emit_batched_flat_primitive(
+	GltfBuilder* builder,
+	mesh::Scene* scene,
+	uint gltf_mesh,
+	TriMesh* tri,
+	Vec3 pos_offset,
+	MatId[] prim_mats,
+	sz[] offsets,
+	sz[] mat_counts,
+	sz[] ordered_tris,
+	bool[] is_batchable,
+	bool has_uvs,
+	uint[] remap,
+	uint[] seen,
+	QuantizeTransform qt,
+	FlatBatchCache* flat_batch,
+	GlbExportStats* stats
+) @private => @pool()
+{
+	sz total_tris = 0;
+	for (sz b = 0; b < prim_mats.len; b++)
+	{
+		if (is_batchable[b]) total_tris += mat_counts[b];
+	}
+	if (total_tris == 0) return;
+
+	List {Vec3} raw_pos;
+	raw_pos.tinit();
+	List {Vec3} raw_norm;
+	raw_norm.tinit();
+	List {Vec2} raw_uv;
+	if (has_uvs) raw_uv.tinit();
+	List {Vec4} raw_col;
+	raw_col.tinit();
+	List {uint} raw_idx;
+	raw_idx.tinit(total_tris * 3);
+
+	double weighted_rgh = 0.0;
+	double total_area = 0.0;
+	double tri_rgh_sum = 0.0;
+
+	// Compact per material bucket first so vertices shared across a material seam split cleanly with zero color bleed.
+	for (sz b = 0; b < prim_mats.len; b++)
+	{
+		if (!is_batchable[b]) continue;
+		MaterialDef def = scene.material_of(prim_mats[b]);
+		Vec4 lin_color = {
+			kmath::srgb_to_linear(def.base_color.x),
+			kmath::srgb_to_linear(def.base_color.y),
+			kmath::srgb_to_linear(def.base_color.z),
+			1.0f,
+		};
+		float rgh = math::clamp(def.roughness, 0.0f, 1.0f);
+		uint tag = (uint)(b + 1);
+		sz[] bucket_tris = ordered_tris[offsets[b]:mat_counts[b]];
+
+		double bucket_area = 0.0;
+		foreach (ti : bucket_tris)
+		{
+			uint i0 = tri.indices[ti * 3 + 0];
+			uint i1 = tri.indices[ti * 3 + 1];
+			uint i2 = tri.indices[ti * 3 + 2];
+			Vec3 e1 = tri.positions[i1] - tri.positions[i0];
+			Vec3 e2 = tri.positions[i2] - tri.positions[i0];
+			Vec3 cr = e1.cross(e2);
+			double area = 0.5 * math::sqrt((double)cr.dot(cr));
+			if (math::is_finite(area) && area > 0.0) bucket_area += area;
+
+			uint[3] tri_v = { i0, i1, i2 };
+			foreach (src : tri_v)
+			{
+				uint dst;
+				if (seen[src] == tag)
+				{
+					dst = remap[src];
+				}
+				else
+				{
+					dst = (uint)raw_pos.len();
+					seen[src] = tag;
+					remap[src] = dst;
+					raw_pos.push(tri.positions[src] + pos_offset);
+					raw_norm.push(tri.normals[src]);
+					if (has_uvs) raw_uv.push(tri.uvs[src]);
+					raw_col.push(lin_color);
+				}
+				raw_idx.push(dst);
+			}
+		}
+
+		weighted_rgh += bucket_area * (double)rgh;
+		total_area += bucket_area;
+		tri_rgh_sum += (double)bucket_tris.len * (double)rgh;
+	}
+
+	sz raw_vert_count = raw_pos.len();
+	mesh::optimize_vertex_cache(raw_idx.array_view(), raw_vert_count);
+
+	List {Vec3} prim_pos;
+	prim_pos.tinit(raw_vert_count);
+	List {Vec3} prim_norm;
+	prim_norm.tinit(raw_vert_count);
+	List {Vec2} prim_uv;
+	if (has_uvs) prim_uv.tinit(raw_vert_count);
+	List {Vec4} prim_col;
+	prim_col.tinit(raw_vert_count);
+	List {uint} prim_idx;
+	prim_idx.tinit(raw_idx.len());
+
+	uint[] compact_remap = alloc::new_array(tmem, uint, raw_vert_count);
+	bool[] compact_seen = alloc::new_array(tmem, bool, raw_vert_count);
+	foreach (v : raw_idx)
+	{
+		uint dst;
+		if (compact_seen[v])
+		{
+			dst = compact_remap[v];
+		}
+		else
+		{
+			dst = (uint)prim_pos.len();
+			compact_seen[v] = true;
+			compact_remap[v] = dst;
+			prim_pos.push(raw_pos[v]);
+			prim_norm.push(raw_norm[v]);
+			if (has_uvs) prim_uv.push(raw_uv[v]);
+			prim_col.push(raw_col[v]);
+		}
+		prim_idx.push(dst);
+	}
+
+	float avg_roughness = total_area > 1e-12
+		? (float)(weighted_rgh / total_area)
+		: (float)(tri_rgh_sum / (double)total_tris);
+	uint gltf_mat = flat_batch.resolve(builder, avg_roughness, stats);
+
+	WriteAttribute[4] attrs;
+	sz attr_count = 0;
+	if (qt.enabled)
+	{
+		builder.require_extension(MESH_QUANTIZATION_EXTENSION);
+		attrs[attr_count++] = { .name = "POSITION", .accessor = add_quantized_positions(builder, prim_pos.array_view(), qt) };
+		attrs[attr_count++] = { .name = "NORMAL", .accessor = add_quantized_normals(builder, prim_norm.array_view()) };
+		if (has_uvs)
+		{
+			attrs[attr_count++] = { .name = "TEXCOORD_0", .accessor = add_quantized_uvs(builder, prim_uv.array_view()) };
+		}
+	}
+	else
+	{
+		attrs[attr_count++] = { .name = "POSITION", .accessor = builder.add_positions(prim_pos.array_view()) };
+		attrs[attr_count++] = { .name = "NORMAL", .accessor = builder.add_vec3(prim_norm.array_view()) };
+		if (has_uvs)
+		{
+			attrs[attr_count++] = { .name = "TEXCOORD_0", .accessor = builder.add_vec2(prim_uv.array_view()) };
+		}
+	}
+	attrs[attr_count++] = { .name = "COLOR_0", .accessor = add_vertex_colors(builder, prim_col.array_view()) };
+
+	uint idx_acc = builder.add_indices(prim_idx.array_view());
+	builder.add_primitive(gltf_mesh, attrs[0:attr_count], indices: (int)idx_acc, material: (int)gltf_mat);
+
+	stats.primitives++;
+	stats.vertices += prim_pos.len();
+	stats.triangles += total_tris;
+}
+
 fn void emit_primitive_bucket(
 	GltfBuilder* builder,
 	uint gltf_mesh,
@@ -1523,7 +1783,8 @@ fn sz? emit_tri_primitives(
 	int shared_mat_override = -1,
 	tex::BakedScene* baked_scene = null,
 	int[] shared_mat_remap = {},
-	TextureDedupCache* dedup = null
+	TextureDedupCache* dedup = null,
+	FlatBatchCache* flat_batch = null
 ) @private => @pool()
 {
 	sz vert_count = tri.positions.len();
@@ -1578,8 +1839,55 @@ fn sz? emit_tri_primitives(
 	uint[] remap = alloc::new_array(tmem, uint, vert_count);
 	uint[] seen = alloc::new_array(tmem, uint, vert_count);
 
+	bool[] is_batchable = {};
+	sz batchable_count = 0;
+	sz first_batchable = -1;
+	if (flat_batch != null && bucket_count >= 2)
+	{
+		is_batchable = alloc::new_array(tmem, bool, bucket_count);
+		for (sz b = 0; b < bucket_count; b++)
+		{
+			MatId mid = prim_mats[b];
+			if (!bucket_has_textures(mid, baked_part, shared_mat_override, baked_scene)
+				&& is_batchable_flat_material(scene.material_of(mid)))
+			{
+				is_batchable[b] = true;
+				if (first_batchable < 0) first_batchable = b;
+				batchable_count++;
+			}
+		}
+	}
+
+	sz emitted_prims = 0;
 	for (sz b = 0; b < bucket_count; b++)
 	{
+		if (batchable_count >= 2 && is_batchable[b])
+		{
+			if (b == first_batchable)
+			{
+				emit_batched_flat_primitive(
+					builder,
+					scene,
+					gltf_mesh,
+					tri,
+					pos_offset,
+					prim_mats.array_view(),
+					offsets,
+					mat_counts.array_view(),
+					ordered_tris,
+					is_batchable,
+					has_uvs,
+					remap,
+					seen,
+					qt,
+					flat_batch,
+					stats
+				);
+				emitted_prims++;
+			}
+			continue;
+		}
+
 		MatId mid = prim_mats[b];
 		uint gltf_mat;
 		if (shared_mat_override >= 0)
@@ -1666,9 +1974,10 @@ fn sz? emit_tri_primitives(
 			qt,
 			stats
 		);
+		emitted_prims++;
 	}
 
-	return bucket_count;
+	return emitted_prims;
 }
 
 fn void emit_watertight_node_collider(
@@ -1829,7 +2138,8 @@ fn bool? emit_tri_mesh(
 	int[] shared_mat_remap = {},
 	int parent_node = -1,
 	mesh::NodeExtras* extras = null,
-	TextureDedupCache* dedup = null
+	TextureDedupCache* dedup = null,
+	FlatBatchCache* flat_batch = null
 ) @private
 {
 	sz vert_count = tri.positions.len();
@@ -1856,7 +2166,8 @@ fn bool? emit_tri_mesh(
 		shared_mat_override: shared_mat_override,
 		baked_scene: baked_scene,
 		shared_mat_remap: shared_mat_remap,
-		dedup: dedup)!;
+		dedup: dedup,
+		flat_batch: flat_batch)!;
 	if (emitted == 0) return false;
 
 	uint node;
@@ -2012,7 +2323,8 @@ fn void emit_unbaked_lods(
 	double lod_ratio,
 	bool quantize,
 	GlbExportStats* stats,
-	int parent_node = -1
+	int parent_node = -1,
+	FlatBatchCache* flat_batch = null
 ) @private
 {
 	if (lods <= 1) return;
@@ -2064,7 +2376,8 @@ fn void emit_unbaked_lods(
 					NONE,
 					stats,
 					quantize: quantize,
-					parent_node: parent_node
+					parent_node: parent_node,
+					flat_batch: flat_batch
 				);
 			}
 		};
@@ -2090,7 +2403,8 @@ fn bool? emit_baked_part_lods(
 	tex::BakedScene* baked_scene = null,
 	int[] shared_mat_remap = {},
 	int parent_node = -1,
-	TextureDedupCache* dedup = null
+	TextureDedupCache* dedup = null,
+	FlatBatchCache* flat_batch = null
 ) @private => @pool()
 {
 	Vec3 pivot = kmath::vec3d_to_f(part.pivot);
@@ -2127,7 +2441,8 @@ fn bool? emit_baked_part_lods(
 		shared_mat_remap: shared_mat_remap,
 		parent_node: parent_node,
 		extras: &part.extras,
-		dedup: dedup
+		dedup: dedup,
+		flat_batch: flat_batch
 	)!;
 	if (!ok) return false;
 
@@ -2153,7 +2468,8 @@ fn bool? emit_baked_part_lods(
 			baked_scene: baked_scene,
 			shared_mat_remap: shared_mat_remap,
 			parent_node: parent_node,
-			dedup: dedup
+			dedup: dedup,
+			flat_batch: flat_batch
 		)!;
 	}
 	return true;
@@ -2172,7 +2488,8 @@ fn bool emit_unbaked_mesh_node(
 	uint lods,
 	double lod_ratio,
 	GlbExportStats* stats,
-	int parent_node = -1
+	int parent_node = -1,
+	FlatBatchCache* flat_batch = null
 ) @private => @pool()
 {
 	ColliderMode eff = resolve_collider_mode(override_mode, mesh_ptr.collider);
@@ -2221,13 +2538,16 @@ fn bool emit_unbaked_mesh_node(
 		collider_tri: collider_tri,
 		quantize: quantize,
 		parent_node: parent_node,
-		extras: &mesh_ptr.extras
+		extras: &mesh_ptr.extras,
+		flat_batch: flat_batch
 	) ?? false;
 	if (!ok) return false;
 
 	if (lods > 1)
 	{
-		emit_unbaked_lods(builder, scene, mat_remap, name, work_ptr, pivot, lods, lod_ratio, quantize, stats, parent_node);
+		emit_unbaked_lods(
+			builder, scene, mat_remap, name, work_ptr, pivot, lods, lod_ratio, quantize, stats, parent_node, flat_batch
+		);
 	}
 	return true;
 }
@@ -2243,7 +2563,8 @@ fn bool emit_scene_part(
 	bool quantize,
 	uint lods,
 	double lod_ratio,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	FlatBatchCache* flat_batch = null
 ) @private
 {
 	return emit_unbaked_mesh_node(
@@ -2258,7 +2579,8 @@ fn bool emit_scene_part(
 		quantize,
 		lods,
 		lod_ratio,
-		stats
+		stats,
+		flat_batch: flat_batch
 	);
 }
 
@@ -2274,7 +2596,8 @@ fn void emit_unbaked_group(
 	bool quantize,
 	uint lods,
 	double lod_ratio,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	FlatBatchCache* flat_batch = null
 ) @private
 {
 	uint gnode = builder.add_node(
@@ -2313,7 +2636,8 @@ fn void emit_unbaked_group(
 					lods,
 					lod_ratio,
 					stats,
-					parent_node: (int)gnode
+					parent_node: (int)gnode,
+					flat_batch: flat_batch
 				);
 			case GROUP:
 				if (c.group != null)
@@ -2330,7 +2654,8 @@ fn void emit_unbaked_group(
 						quantize,
 						lods,
 						lod_ratio,
-						stats
+						stats,
+						flat_batch: flat_batch
 					);
 				}
 		}
@@ -2471,7 +2796,8 @@ fn bool emit_merged_scene(
 	bool quantize,
 	uint lods,
 	double lod_ratio,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	FlatBatchCache* flat_batch = null
 ) @private
 {
 	Mat4d ident = kmath::mat4d_identity();
@@ -2539,7 +2865,8 @@ fn bool emit_merged_scene(
 			&merged_node,
 			collider_tri: has_orig_combined ? &orig_combined : null,
 			quantize: quantize,
-			has_external_colliders: has_authored_colliders
+			has_external_colliders: has_authored_colliders,
+			flat_batch: flat_batch
 		) ?? false;
 		if (!ok) return false;
 
@@ -2557,7 +2884,9 @@ fn bool emit_merged_scene(
 			}
 		}
 
-		emit_unbaked_lods(builder, scene, mat_remap, "scene", &merged_poly, { 0, 0, 0 }, lods, lod_ratio, quantize, stats);
+		emit_unbaked_lods(
+			builder, scene, mat_remap, "scene", &merged_poly, { 0, 0, 0 }, lods, lod_ratio, quantize, stats, flat_batch: flat_batch
+		);
 		return true;
 	}
 
@@ -2620,7 +2949,8 @@ fn bool emit_merged_scene(
 		&merged_node,
 		collider_tri: has_orig_combined ? &orig_combined : null,
 		quantize: quantize,
-		has_external_colliders: has_authored_colliders
+		has_external_colliders: has_authored_colliders,
+		flat_batch: flat_batch
 	) ?? false;
 	if (!ok) return false;
 
@@ -2657,7 +2987,8 @@ fn bool? emit_baked_merged_level(
 	GlbExportStats* stats,
 	int shared_mat_override = -1,
 	int[] shared_mat_remap = {},
-	TextureDedupCache* dedup = null
+	TextureDedupCache* dedup = null,
+	FlatBatchCache* flat_batch = null
 ) @private => @pool()
 {
 	String level_name = has_lods ? string::tformat("merged_LOD%d", level) : "merged";
@@ -2698,7 +3029,8 @@ fn bool? emit_baked_merged_level(
 			shared_mat_override: shared_mat_override,
 			baked_scene: baked,
 			shared_mat_remap: shared_mat_remap,
-			dedup: dedup)!;
+			dedup: dedup,
+			flat_batch: flat_batch)!;
 	}
 	if (stats.primitives == prims_before) return false;
 
@@ -2797,7 +3129,8 @@ fn void? emit_baked_group(
 	int shared_mat_override,
 	int[] shared_mat_remap,
 	TextureDedupCache* dedup,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	FlatBatchCache* flat_batch = null
 ) @private
 {
 	uint gnode = builder.add_node(
@@ -2844,7 +3177,8 @@ fn void? emit_baked_group(
 					baked_scene: baked,
 					shared_mat_remap: shared_mat_remap,
 					parent_node: (int)gnode,
-					dedup: dedup
+					dedup: dedup,
+					flat_batch: flat_batch
 				)!;
 			case GROUP:
 				if (c.group != null)
@@ -2863,7 +3197,8 @@ fn void? emit_baked_group(
 						shared_mat_override,
 						shared_mat_remap,
 						dedup,
-						stats
+						stats,
+						flat_batch: flat_batch
 					)!;
 				}
 		}
@@ -2876,7 +3211,8 @@ fn void? emit_baked_scene(
 	tex::BakedScene* baked,
 	GlbExportOptions opts,
 	int[] mat_remap,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	FlatBatchCache* flat_batch = null
 ) @private
 {
 	int sampler_idx = -1;
@@ -2948,7 +3284,8 @@ fn void? emit_baked_scene(
 				shared_mat_override: shared_mat_override,
 				baked_scene: baked,
 				shared_mat_remap: shared_mat_remap,
-				dedup: &dedup
+				dedup: &dedup,
+				flat_batch: flat_batch
 			)!)
 			{
 				return EXPORT_EMPTY_SCENE~;
@@ -2971,7 +3308,8 @@ fn void? emit_baked_scene(
 				shared_mat_override,
 				shared_mat_remap,
 				&dedup,
-				stats
+				stats,
+				flat_batch: flat_batch
 			)!;
 			return;
 		}
@@ -3011,7 +3349,8 @@ fn void? emit_baked_scene(
 				stats,
 				shared_mat_override: shared_mat_override,
 				shared_mat_remap: shared_mat_remap,
-				dedup: &dedup
+				dedup: &dedup,
+				flat_batch: flat_batch
 			)!;
 			if (level == 0 && !ok) return EXPORT_EMPTY_SCENE~;
 		}
@@ -3051,7 +3390,8 @@ fn void? emit_baked_scene(
 				shared_mat_override: shared_mat_override,
 				baked_scene: baked,
 				shared_mat_remap: shared_mat_remap,
-				dedup: &dedup
+				dedup: &dedup,
+				flat_batch: flat_batch
 			)!;
 			if (emitted && opts.collider_mode == NONE)
 			{
@@ -3104,7 +3444,8 @@ fn void? emit_baked_scene(
 			shared_mat_override: shared_mat_override,
 			baked_scene: baked,
 			shared_mat_remap: shared_mat_remap,
-			dedup: &dedup
+			dedup: &dedup,
+			flat_batch: flat_batch
 		)!;
 	}
 	foreach (&grp : baked.groups)
@@ -3123,7 +3464,8 @@ fn void? emit_baked_scene(
 			shared_mat_override,
 			shared_mat_remap,
 			&dedup,
-			stats
+			stats,
+			flat_batch: flat_batch
 		)!;
 	}
 	if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
@@ -3179,10 +3521,13 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 	foreach (&slot : mat_remap) *slot = -1;
 
 	GlbExportStats stats;
+	FlatBatchCache flat_batch_cache;
+	flat_batch_cache.init();
+	FlatBatchCache* flat_batch = opts.batch_flat ? &flat_batch_cache : null;
 
 	if (opts.baked != null)
 	{
-		emit_baked_scene(&builder, scene, opts.baked, opts, mat_remap, &stats)!;
+		emit_baked_scene(&builder, scene, opts.baked, opts, mat_remap, &stats, flat_batch: flat_batch)!;
 	}
 	else if (opts.part_name.len > 0)
 	{
@@ -3199,7 +3544,8 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 				opts.quantize,
 				opts.lods,
 				opts.lod_ratio,
-				&stats
+				&stats,
+				flat_batch: flat_batch
 			))
 			{
 				return EXPORT_EMPTY_SCENE~;
@@ -3220,7 +3566,8 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 				opts.quantize,
 				opts.lods,
 				opts.lod_ratio,
-				&stats
+				&stats,
+				flat_batch: flat_batch
 			);
 		}
 		else
@@ -3239,7 +3586,8 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 			opts.quantize,
 			opts.lods,
 			opts.lod_ratio,
-			&stats
+			&stats,
+			flat_batch: flat_batch
 		))
 		{
 			return EXPORT_EMPTY_SCENE~;
@@ -3261,7 +3609,8 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 				opts.quantize,
 				opts.lods,
 				opts.lod_ratio,
-				&stats
+				&stats,
+				flat_batch: flat_batch
 			);
 		}
 		foreach (&grp : scene.groups)
@@ -3279,7 +3628,8 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 				opts.quantize,
 				opts.lods,
 				opts.lod_ratio,
-				&stats
+				&stats,
+				flat_batch: flat_batch
 			);
 		}
 		if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;

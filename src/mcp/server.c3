@@ -71,6 +71,7 @@ const String SCHEMA_EVAL @private =
 	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
 	`"cull_hidden":{"type":"boolean","description":"Cull faces 100% covered by flush opposite-facing opaque solids before baking/export (default false)."},`
 	`"quantize":{"type":"boolean","description":"Quantize vertex attributes using KHR_mesh_quantization when exporting .glb (default false)."},`
+	`"batch_flat":{"type":"boolean","description":"Merge >= 2 opaque matte dielectric flat primitives per mesh into one primitive using COLOR_0 (default false)."},`
 	`"lods":{"type":"integer","description":"Number of LOD levels to export (0 or 1 = LOD0 only; 2..8 emits <name>_LOD0.._LOD{N-1} sharing LOD0 textures, default 0)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 disables baking, default 0)."},`
 	`"atlas":{"type":"boolean","description":"Pack all materials (and visible parts) into one shared UV atlas and single glTF material (default false)."},`
@@ -99,6 +100,7 @@ const String SCHEMA_EXPORT @private =
 	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
 	`"cull_hidden":{"type":"boolean","description":"Cull faces 100% covered by flush opposite-facing opaque solids before baking/export (default false)."},`
 	`"quantize":{"type":"boolean","description":"Quantize vertex attributes using KHR_mesh_quantization (default false)."},`
+	`"batch_flat":{"type":"boolean","description":"Merge >= 2 opaque matte dielectric flat primitives per mesh into one primitive using COLOR_0 (default false)."},`
 	`"lods":{"type":"integer","description":"Number of LOD levels to export (0 or 1 = LOD0 only; 2..8 emits <name>_LOD0.._LOD{N-1} sharing LOD0 textures, default 0)."},`
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
 	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."},`
@@ -910,6 +912,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	String collider_str = opt_string(args, "collider", "none", detail)!;
 	bool cull_hidden = opt_bool(args, "cull_hidden", false, detail)!;
 	bool quantize = opt_bool(args, "quantize", false, detail)!;
+	bool batch_flat = opt_bool(args, "batch_flat", false, detail)!;
 	int lods = opt_int(args, "lods", 0, detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
 	bool single_atlas = opt_bool(args, "atlas", false, detail)!;
@@ -1099,6 +1102,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 				.quantize = quantize,
 				.lods = (uint)lods,
 				.disable_ktx_passthrough = (textures_explicit && parsed_textures == PNG),
+				.batch_flat = batch_flat,
 			}
 		);
 		if (catch err = stats)
@@ -1316,6 +1320,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	String collider_str = opt_string(args, "collider", "none", detail)!;
 	bool cull_hidden = opt_bool(args, "cull_hidden", false, detail)!;
 	bool quantize = opt_bool(args, "quantize", false, detail)!;
+	bool batch_flat = opt_bool(args, "batch_flat", false, detail)!;
 	int lods = opt_int(args, "lods", 0, detail)!;
 	String preview_path_raw = opt_string(args, "preview_path", "", detail)!;
 	String view_str = opt_string(args, "view", "quad", detail)!;
@@ -1495,6 +1500,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 			.quantize = quantize,
 			.lods = (uint)lods,
 			.disable_ktx_passthrough = (textures_explicit && parsed_textures == PNG),
+			.batch_flat = batch_flat,
 		}
 	);
 	if (catch err = stats)

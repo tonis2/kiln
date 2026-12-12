@@ -40,6 +40,15 @@ fn gltf::Material* find_gltf_material(gltf::Gltf* doc, String name)
 	return null;
 }
 
+fn gltf::Mesh* find_gltf_mesh(gltf::Gltf* doc, String name)
+{
+	foreach (&m : doc.meshes)
+	{
+		if (m.name == name) return m;
+	}
+	return null;
+}
+
 module kiln_glb_test @test;
 
 import std::core::test;
@@ -1263,4 +1272,291 @@ p_unlit_p2     = box(0.6) | move( 3.0, 0.3, 0) | mat(unlit_p2)
 	GltfStream ustream = gltf::open(unlit_path)!!;
 	defer ustream.close();
 	test::eq(ustream.gltf.images.len(), (sz)3);
+}
+
+fn void test_batch_flat_merges_matte_dielectrics_and_preserves_pbr()
+{
+	String src = `
+material wood    = pbr("#5a3e26", rough=0.90, metal=0.0)
+material stone   = pbr("#b3a994", rough=0.88, metal=0.0)
+material dark    = pbr("#202226", rough=0.92, metal=0.0)
+material iron    = pbr("#3c3e42", rough=0.48, metal=0.80)
+material glass   = pbr("#88c0e0", rough=0.15, metal=0.0)
+material ember   = pbr("#ff8822", rough=0.70, metal=0.0, emissive="#ff6600", emissive_strength=2.0)
+material leaf    = pbr("#4c5d24", rough=0.90, metal=0.0, double_sided=true)
+material tint    = pbr("#336699", rough=0.80, metal=0.0, alpha=0.5)
+
+mixed = merge(
+	box(2, 2, 2) | move(0, 0, 0) | mat(wood),
+	box(2, 2, 2) | move(3, 0, 0) | mat(stone),
+	box(1, 1, 1) | move(6, 0, 0) | mat(dark),
+	box(1, 1, 1) | move(9, 0, 0) | mat(iron),
+	box(1, 1, 1) | move(12, 0, 0) | mat(glass),
+	box(1, 1, 1) | move(15, 0, 0) | mat(ember),
+	box(1, 1, 1) | move(18, 0, 0) | mat(leaf),
+	box(1, 1, 1) | move(21, 0, 0) | mat(tint)
+)
+
+second = merge(
+	box(1, 1, 1) | move(0, 4, 0) | mat(wood),
+	box(1, 1, 1) | move(2, 4, 0) | mat(stone)
+)
+
+single_flat = box(1, 1, 1) | move(0, 8, 0) | mat(wood)
+`;
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+	EvalResult res = ev.eval(src);
+	defer res.free();
+	assert(res.ok, "Flat-batch test script must evaluate cleanly");
+
+	// Also add a smooth-shaded mesh with adjacent faces sharing vertices across two matte materials.
+	{
+		PolyMesh seam;
+		seam.init(mem);
+		seam.smooth_shading = true;
+		seam.smooth_angle_deg = 180.0;
+		seam.add_vert({ 0.0, 0.0, 0.0 });
+		seam.add_vert({ 1.0, 0.0, 0.0 });
+		seam.add_vert({ 2.0, 0.0, 0.0 });
+		seam.add_vert({ 0.0, 1.0, 0.0 });
+		seam.add_vert({ 1.0, 1.0, 0.0 });
+		seam.add_vert({ 2.0, 1.0, 0.0 });
+		MatId wood_id = ev.scene.find_material("wood")!!;
+		MatId stone_id = ev.scene.find_material("stone")!!;
+		seam.add_face({ 0, 1, 4, 3 }, wood_id);
+		seam.add_face({ 1, 2, 5, 4 }, stone_id);
+		ev.scene.set_part("seam", seam);
+	}
+
+	// Default export (batch_flat = false): untouched, no COLOR_0 anywhere.
+	String plain_path = "/tmp/kiln_test_batch_flat_off.glb";
+	defer (void)file::delete(plain_path);
+	GlbExportStats plain_stats = glb::export_glb(&ev.scene, plain_path)!!;
+	test::eq(plain_stats.primitives, (sz)(8 + 2 + 1 + 2));
+
+	GltfStream pstream = gltf::open(plain_path)!!;
+	defer pstream.close();
+	foreach (&gm : pstream.gltf.meshes)
+	{
+		foreach (&pr : gm.primitives)
+		{
+			test::eq(@ok(pr.attributes.get("COLOR_0")), false);
+		}
+	}
+
+	// Batched export (batch_flat = true):
+	// mixed: 3 batchable -> 1 + 5 non-batchable = 6 prims
+	// second: 2 batchable -> 1 prim (reuses the SAME shared flat_batch material)
+	// single_flat: 1 batchable -> stays 1 prim with original `wood` material, no COLOR_0
+	// seam: 2 batchable -> 1 prim with split seam vertices and zero color bleed
+	String batch_path = "/tmp/kiln_test_batch_flat_on.glb";
+	defer (void)file::delete(batch_path);
+	GlbExportStats batch_stats = glb::export_glb(&ev.scene, batch_path, { .batch_flat = true })!!;
+	test::eq(batch_stats.primitives, (sz)(6 + 1 + 1 + 1));
+	test::eq(batch_stats.triangles, plain_stats.triangles);
+
+	GltfStream bstream = gltf::open(batch_path)!!;
+	defer bstream.close();
+	bstream.load_all_buffers()!!;
+
+	gltf::Mesh* gm_mixed = kiln_glb_test_helpers::find_gltf_mesh(&bstream.gltf, "mixed");
+	assert(gm_mixed != null, "Missing mixed mesh");
+	test::eq(gm_mixed.primitives.len(), (sz)6);
+
+	int batched_mat_idx = -1;
+	bool saw_iron = false;
+	bool saw_glass = false;
+	bool saw_ember = false;
+	bool saw_leaf = false;
+	bool saw_tint = false;
+	foreach (&pr : gm_mixed.primitives)
+	{
+		sz mat_idx = pr.attributes["material"]!!;
+		gltf::Material mat = bstream.gltf.materials[mat_idx];
+		if (@ok(pr.attributes.get("COLOR_0")))
+		{
+			batched_mat_idx = (int)mat_idx;
+			test::eq_approx(mat.baseColorFactor[0], 1.0f, delta: 1e-5);
+			test::eq_approx(mat.baseColorFactor[1], 1.0f, delta: 1e-5);
+			test::eq_approx(mat.baseColorFactor[2], 1.0f, delta: 1e-5);
+			test::eq_approx(mat.baseColorFactor[3], 1.0f, delta: 1e-5);
+			test::eq_approx(mat.metallicFactor, 0.0f, delta: 1e-5);
+			test::eq_approx(mat.roughnessFactor, 0.90f, delta: 1e-4);
+			test::eq(mat.doubleSided, false);
+			test::eq(mat.alphaMode, AlphaMode.OPAQUE);
+
+			sz col_acc_idx = pr.attributes.get("COLOR_0")!!;
+			gltf::Accessor col_acc = bstream.gltf.accessors[col_acc_idx];
+			test::eq(col_acc.data_type, DataType.USHORT);
+			test::eq(col_acc.type, AccessorType.VEC4);
+			Object* bjson = kiln_glb_test_helpers::parse_glb_json(batch_path, mem);
+			defer bjson.free();
+			Object* json_acc = bjson.get("accessors")!!.get_at(col_acc_idx);
+			test::eq(json_acc.get_bool("normalized")!!, true);
+
+			// Verify every vertex matches one of the 3 linear source colors within 16-bit precision.
+			Vec3 lin_wood = {
+				kmath::srgb_to_linear(0x5a / 255.0f),
+				kmath::srgb_to_linear(0x3e / 255.0f),
+				kmath::srgb_to_linear(0x26 / 255.0f),
+			};
+			Vec3 lin_stone = {
+				kmath::srgb_to_linear(0xb3 / 255.0f),
+				kmath::srgb_to_linear(0xa9 / 255.0f),
+				kmath::srgb_to_linear(0x94 / 255.0f),
+			};
+			Vec3 lin_dark = {
+				kmath::srgb_to_linear(0x20 / 255.0f),
+				kmath::srgb_to_linear(0x22 / 255.0f),
+				kmath::srgb_to_linear(0x26 / 255.0f),
+			};
+			sz n_wood = 0;
+			sz n_stone = 0;
+			sz n_dark = 0;
+			for (sz vi = 0; vi < col_acc.count; vi++)
+			{
+				ushort[<4>] raw = bstream.@cast_buffer(col_acc, vi, ushort[<4>]);
+				float r = raw[0] / 65535.0f;
+				float g = raw[1] / 65535.0f;
+				float b = raw[2] / 65535.0f;
+				float a = raw[3] / 65535.0f;
+				test::eq_approx(a, 1.0f, delta: 1e-5);
+				bool is_w = math::abs(r - lin_wood.x) < 1e-4f && math::abs(g - lin_wood.y) < 1e-4f && math::abs(b - lin_wood.z) < 1e-4f;
+				bool is_s = math::abs(r - lin_stone.x) < 1e-4f && math::abs(g - lin_stone.y) < 1e-4f && math::abs(b - lin_stone.z) < 1e-4f;
+				bool is_d = math::abs(r - lin_dark.x) < 1e-4f && math::abs(g - lin_dark.y) < 1e-4f && math::abs(b - lin_dark.z) < 1e-4f;
+				assert(is_w || is_s || is_d, "Unexpected COLOR_0 vertex value");
+				if (is_w) n_wood++;
+				if (is_s) n_stone++;
+				if (is_d) n_dark++;
+			}
+			test::gt(n_wood, (sz)0);
+			test::gt(n_stone, (sz)0);
+			test::gt(n_dark, (sz)0);
+		}
+		else if (mat.name == "iron") { saw_iron = true; test::eq_approx(mat.metallicFactor, 0.80f, delta: 1e-4); }
+		else if (mat.name == "glass") { saw_glass = true; test::eq_approx(mat.roughnessFactor, 0.15f, delta: 1e-4); }
+		else if (mat.name == "ember") { saw_ember = true; test::gt(mat.emissiveFactor[0], 0.5f); }
+		else if (mat.name == "leaf") { saw_leaf = true; test::eq(mat.doubleSided, true); }
+		else if (mat.name == "tint") { saw_tint = true; test::eq(mat.alphaMode, AlphaMode.BLEND); }
+	}
+	test::ge(batched_mat_idx, 0);
+	test::eq(saw_iron, true);
+	test::eq(saw_glass, true);
+	test::eq(saw_ember, true);
+	test::eq(saw_leaf, true);
+	test::eq(saw_tint, true);
+
+	// Shared white matte material is deduplicated across meshes.
+	gltf::Mesh* gm_second = kiln_glb_test_helpers::find_gltf_mesh(&bstream.gltf, "second");
+	assert(gm_second != null, "Missing second mesh");
+	test::eq(gm_second.primitives.len(), (sz)1);
+	test::eq((int)gm_second.primitives[0].attributes["material"]!!, batched_mat_idx);
+	test::eq(@ok(gm_second.primitives[0].attributes.get("COLOR_0")), true);
+
+	// Single batchable flat material stays unbatched with original material name and no COLOR_0.
+	gltf::Mesh* gm_single = kiln_glb_test_helpers::find_gltf_mesh(&bstream.gltf, "single_flat");
+	assert(gm_single != null, "Missing single_flat mesh");
+	test::eq(gm_single.primitives.len(), (sz)1);
+	test::eq(@ok(gm_single.primitives[0].attributes.get("COLOR_0")), false);
+	test::eq(bstream.gltf.materials[gm_single.primitives[0].attributes["material"]!!].name, "wood");
+
+	// Smooth seam mesh: 2 quads = 4 triangles, shared seam vertices must split so every triangle is uniform in COLOR_0.
+	gltf::Mesh* gm_seam = kiln_glb_test_helpers::find_gltf_mesh(&bstream.gltf, "seam");
+	assert(gm_seam != null, "Missing seam mesh");
+	test::eq(gm_seam.primitives.len(), (sz)1);
+	gltf::Primitive seam_prim = gm_seam.primitives[0];
+	sz seam_col_idx = seam_prim.attributes.get("COLOR_0")!!;
+	gltf::Accessor seam_col_acc = bstream.gltf.accessors[seam_col_idx];
+	// 2 quads sharing 2 seam verts -> 4 + 4 = 8 unique vertices after material-seam split (not 6).
+	test::eq(seam_col_acc.count, (sz)8);
+	gltf::Accessor seam_idx_acc = bstream.gltf.accessors[seam_prim.attributes["indices"]!!];
+	test::eq(seam_idx_acc.count, (sz)12);
+	for (sz ti = 0; ti < 4; ti++)
+	{
+		uint[3] idx;
+		for (sz k = 0; k < 3; k++)
+		{
+			switch (seam_idx_acc.data_type)
+			{
+				case CHAR:   idx[k] = (uint)bstream.@cast_buffer(seam_idx_acc, ti * 3 + k, char);
+				case USHORT: idx[k] = (uint)bstream.@cast_buffer(seam_idx_acc, ti * 3 + k, ushort);
+				default:     idx[k] = bstream.@cast_buffer(seam_idx_acc, ti * 3 + k, uint);
+			}
+		}
+		ushort[<4>] c0 = bstream.@cast_buffer(seam_col_acc, (sz)idx[0], ushort[<4>]);
+		ushort[<4>] c1 = bstream.@cast_buffer(seam_col_acc, (sz)idx[1], ushort[<4>]);
+		ushort[<4>] c2 = bstream.@cast_buffer(seam_col_acc, (sz)idx[2], ushort[<4>]);
+		test::eq(c0, c1);
+		test::eq(c0, c2);
+	}
+}
+
+fn void test_batch_flat_preserves_baked_textured_primitives()
+{
+	String tex_path = "/tmp/kiln_test_batch_flat_albedo.png";
+	defer (void)file::delete(tex_path);
+	{
+		char[4 * 4 * 3] px;
+		foreach (i, &b : px) *b = (char)(80 + (i % 120));
+		image::Image img = { .width = 4, .height = 4, .bit_depth = 8, .format = RGB, .pixels = px[..] };
+		char[] png_bytes = image::png::save_bytes(&img, mem)!!;
+		defer alloc::free(mem, png_bytes);
+		file::save(tex_path, png_bytes)!!;
+	}
+
+	String src = `
+material mat_a = pbr("#976b31", rough=0.90, metal=0.0)
+material mat_b = pbr("#d9cdb4", rough=0.88, metal=0.0)
+material mat_tex = load_mat("/tmp/kiln_test_batch_flat_albedo.png", mode="uv", tileable=true)
+
+house = merge(
+	box(2, 2, 2) | move(0, 0, 0) | mat(mat_tex),
+	box(1, 1, 1) | move(3, 0, 0) | mat(mat_a),
+	box(1, 1, 1) | move(5, 0, 0) | mat(mat_b)
+)
+`;
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+	EvalResult res = ev.eval(src);
+	defer res.free();
+	assert(res.ok, "Direct-texture flat-batch test script failed: %s", res.error);
+
+	tex::BakedScene direct = tex::build_direct_scene(&ev.scene, &ev.tex_programs, {}, mem)!!;
+	defer direct.free();
+
+	String path = "/tmp/kiln_test_batch_flat_baked.glb";
+	defer (void)file::delete(path);
+	GlbExportStats stats = glb::export_glb(&ev.scene, path, { .baked = &direct, .batch_flat = true })!!;
+	// 1 textured primitive + 1 batched flat primitive (merging mat_a and mat_b).
+	test::eq(stats.primitives, (sz)2);
+
+	GltfStream stream = gltf::open(path)!!;
+	defer stream.close();
+	stream.load_all_buffers()!!;
+	gltf::Mesh* gm = kiln_glb_test_helpers::find_gltf_mesh(&stream.gltf, "house");
+	assert(gm != null, "Missing house mesh");
+	test::eq(gm.primitives.len(), (sz)2);
+
+	sz textured_prims = 0;
+	sz batched_prims = 0;
+	foreach (&pr : gm.primitives)
+	{
+		gltf::Material mat = stream.gltf.materials[pr.attributes["material"]!!];
+		if (@ok(pr.attributes.get("COLOR_0")))
+		{
+			batched_prims++;
+			test::eq(mat.baseColorTexture.source, -1);
+			test::eq(@ok(pr.attributes.get("TEXCOORD_0")), true);
+		}
+		else
+		{
+			textured_prims++;
+			test::ge(mat.baseColorTexture.source, 0);
+		}
+	}
+	test::eq(textured_prims, (sz)1);
+	test::eq(batched_prims, (sz)1);
 }

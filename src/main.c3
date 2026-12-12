@@ -24,21 +24,23 @@ Usage:
   kiln --mcp-http <port> [--root DIR]
   kiln eval <file.kiln> [--out out.glb] [--preview out.png] [--view VIEW]
             [--width N] [--height N] [--wireframe] [--merge] [--part NAME]
-            [--collider MODE] [--cull-hidden] [--quantize] [--lods N] [--bake RES]
-            [--atlas] [--ao-samples N] [--ao-in-albedo N] [--edge-width M]
-            [--channel CH] [--maps-dir DIR] [--preset NAME] [--textures FMT]
-            [--ktx-quality N]
+            [--collider MODE] [--cull-hidden] [--quantize] [--batch-flat] [--lods N]
+            [--bake RES] [--atlas] [--ao-samples N] [--ao-in-albedo N]
+            [--edge-width M] [--channel CH] [--maps-dir DIR] [--preset NAME]
+            [--textures FMT] [--ktx-quality N]
   kiln build <file.kiln> [same options as eval]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
-              [--cull-hidden] [--quantize] [--lods N] [--preview out.png] [--view VIEW]
-              [--width N] [--height N] [--wireframe] [--bake RES] [--atlas]
-              [--ao-samples N] [--ao-in-albedo N] [--edge-width M] [--channel CH]
-              [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
+              [--cull-hidden] [--quantize] [--batch-flat] [--lods N]
+              [--preview out.png] [--view VIEW] [--width N] [--height N]
+              [--wireframe] [--bake RES] [--atlas] [--ao-samples N]
+              [--ao-in-albedo N] [--edge-width M] [--channel CH] [--maps-dir DIR]
+              [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln bake <file.kiln> [--out out.glb] [--res 512] [--atlas] [--ao-samples 32]
             [--ao-in-albedo 0.30] [--edge-width M] [--collider MODE] [--cull-hidden]
-            [--quantize] [--lods N] [--preview out.png] [--view VIEW] [--width N]
-            [--height N] [--wireframe] [--channel CH] [--maps-dir DIR] [--merge]
-            [--part NAME] [--preset NAME] [--textures FMT] [--ktx-quality N]
+            [--quantize] [--batch-flat] [--lods N] [--preview out.png] [--view VIEW]
+            [--width N] [--height N] [--wireframe] [--channel CH] [--maps-dir DIR]
+            [--merge] [--part NAME] [--preset NAME] [--textures FMT]
+            [--ktx-quality N]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|expressions|mcp]
@@ -288,6 +290,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	bool merge = false;
 	bool cull_hidden = false;
 	bool quantize = false;
+	bool batch_flat = false;
 	bool single_atlas = false;
 	bool textures_explicit = false;
 
@@ -348,6 +351,10 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		else if (arg == "--quantize")
 		{
 			quantize = true;
+		}
+		else if (arg == "--batch-flat")
+		{
+			batch_flat = true;
 		}
 		else if (arg == "--atlas")
 		{
@@ -612,6 +619,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 				.quantize = quantize,
 				.lods = lods,
 				.disable_ktx_passthrough = (textures_explicit && tex_format == PNG),
+				.batch_flat = batch_flat,
 			}
 		);
 		if (catch err = stats)
