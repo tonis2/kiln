@@ -326,6 +326,52 @@ fn Vec4f TexImage.sample_bilinear(&self, float u, float v)
 }
 
 <*
+ Sample `self` with clamped UV coordinates in `[0, 1]^2` and bilinear filtering in `[0, 1]` RGBA.
+
+ Prevents opposite-edge wrap bleed when projecting finite decals.
+
+ @param [&in] self : "Image to sample"
+ @param u : "Horizontal UV coordinate clamped to `[0, 1]`"
+ @param v : "Vertical UV coordinate clamped to `[0, 1]` (`0` = top row, `1` = bottom row)"
+
+ @return "Filtered display sRGB RGBA color in `[0, 1]`"
+*>
+fn Vec4f TexImage.sample_bilinear_clamped(&self, float u, float v)
+{
+	if (self.width == 0 || self.height == 0 || self.rgba.len < (sz)self.width * (sz)self.height * 4)
+	{
+		return { 1.0f, 1.0f, 1.0f, 1.0f };
+	}
+	float fu = math::clamp(u, 0.0f, 1.0f) * (float)self.width - 0.5f;
+	float fv = math::clamp(v, 0.0f, 1.0f) * (float)self.height - 0.5f;
+	int w = (int)self.width;
+	int h = (int)self.height;
+	int x0 = (int)std::math::floor(fu);
+	int y0 = (int)std::math::floor(fv);
+	float tx = fu - (float)x0;
+	float ty = fv - (float)y0;
+	int ix0 = math::clamp(x0, 0, w - 1);
+	int iy0 = math::clamp(y0, 0, h - 1);
+	int ix1 = math::clamp(x0 + 1, 0, w - 1);
+	int iy1 = math::clamp(y0 + 1, 0, h - 1);
+
+	sz o00 = ((sz)iy0 * (sz)w + (sz)ix0) * 4;
+	sz o10 = ((sz)iy0 * (sz)w + (sz)ix1) * 4;
+	sz o01 = ((sz)iy1 * (sz)w + (sz)ix0) * 4;
+	sz o11 = ((sz)iy1 * (sz)w + (sz)ix1) * 4;
+
+	const float INV255 = 1.0f / 255.0f;
+	Vec4f c00 = { (float)self.rgba[o00] * INV255, (float)self.rgba[o00 + 1] * INV255, (float)self.rgba[o00 + 2] * INV255, (float)self.rgba[o00 + 3] * INV255 };
+	Vec4f c10 = { (float)self.rgba[o10] * INV255, (float)self.rgba[o10 + 1] * INV255, (float)self.rgba[o10 + 2] * INV255, (float)self.rgba[o10 + 3] * INV255 };
+	Vec4f c01 = { (float)self.rgba[o01] * INV255, (float)self.rgba[o01 + 1] * INV255, (float)self.rgba[o01 + 2] * INV255, (float)self.rgba[o01 + 3] * INV255 };
+	Vec4f c11 = { (float)self.rgba[o11] * INV255, (float)self.rgba[o11 + 1] * INV255, (float)self.rgba[o11 + 2] * INV255, (float)self.rgba[o11 + 3] * INV255 };
+
+	Vec4f top = c00 + (c10 - c00) * tx;
+	Vec4f bot = c01 + (c11 - c01) * tx;
+	return top + (bot - top) * ty;
+}
+
+<*
  Release all pixel buffers owned by `self`.
  @param [&inout] self : "Texture set to free"
 *>

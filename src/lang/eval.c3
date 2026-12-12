@@ -3115,18 +3115,22 @@ fn bool try_value_to_tex_binding(String name, Value* v, tex::TexBinding* out) @l
 		case TUPLE:
 			if (v.elems == null) return false;
 			sz n = v.elems.len();
-			if (n != 3 && n != 4) return false;
+			if (n < 2 || n > 4) return false;
+			double[4] raw = { 0.0, 0.0, 0.0, 1.0 };
 			double[4] ch = { 0.0, 0.0, 0.0, 1.0 };
 			for (sz i = 0; i < n; i++)
 			{
 				Value* el = v.elems.get_ref(i);
 				if (el.kind != NUMBER || !math::is_finite(el.num)) return false;
+				raw[i] = el.num;
 				ch[i] = math::clamp(el.num, 0.0, 1.0);
 			}
 			*out = {
 				.name = name,
-				.is_color = true,
+				.is_color = (n == 3 || n == 4),
 				.color = { (float)ch[0], (float)ch[1], (float)ch[2], (float)ch[3] },
+				.tuple_len = (uint)n,
+				.raw_tuple = { (float)raw[0], (float)raw[1], (float)raw[2], (float)raw[3] },
 			};
 			return true;
 

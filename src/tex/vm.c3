@@ -52,6 +52,10 @@ struct TexBinding
 	float scalar;
 	<* Display sRGB RGBA color in `[0, 1]` when `is_color`. *>
 	Vec4f color;
+	<* Unclamped numeric tuple length (`2`, `3`, or `4`; `0` if not a numeric tuple). *>
+	uint tuple_len;
+	<* Raw unclamped tuple components when `tuple_len > 0`. *>
+	Vec4f raw_tuple;
 	<* Borrowed string payload when `is_string`. *>
 	String str_val;
 }
@@ -160,6 +164,8 @@ enum TexOpKind : char
 	SD_SMAX,
 	SD_ANNULAR,
 	SD_SHOW,
+	MASK_ELLIPSOID,
+	MASK_CAPSULE,
 	PUSH_COLOR,
 	PACK_RGB,
 	PACK_RGBA,
@@ -171,6 +177,7 @@ enum TexOpKind : char
 	SAMPLE_IMAGE_COLOR,
 	SAMPLE_IMAGE_GRAY,
 	EVAL_WARP,
+	EVAL_DECAL,
 	READ_BUF,
 }
 
@@ -316,6 +323,46 @@ struct TexScatterDesc
 	int seed_bias;
 }
 
+<* Source kind for a projected 2D decal (`decal_proj`). *>
+enum TexDecalKind : char
+{
+	DECAL_SCALAR,
+	DECAL_COLOR,
+	DECAL_IMAGE,
+}
+
+<* Descriptor for a compiled 3D-to-2D projected decal (`decal_proj`). *>
+struct TexDecalDesc
+{
+	<* Decal source kind (scalar expression, color/RGBA expression, or image). *>
+	TexDecalKind kind;
+	<* True when a `DECAL_COLOR` target carries an explicit alpha channel. *>
+	bool target_has_alpha;
+	<* Compiled 2D source bytecode when `kind != DECAL_IMAGE`. *>
+	TexExprRef target;
+	<* Index into `TexProgram.images` when `kind == DECAL_IMAGE` (`-1` otherwise). *>
+	int image_idx;
+	<* 3D projection anchor position `(pos_x, pos_y, pos_z)`. *>
+	TexExprRef pos_x;
+	TexExprRef pos_y;
+	TexExprRef pos_z;
+	<* Outward projection normal direction `(dir_x, dir_y, dir_z)`. *>
+	TexExprRef dir_x;
+	TexExprRef dir_y;
+	TexExprRef dir_z;
+	<* Reference up axis `(up_x, up_y, up_z)`. *>
+	TexExprRef up_x;
+	TexExprRef up_y;
+	TexExprRef up_z;
+	<* Projected decal width and height `(size_x, size_y)` in meters. *>
+	TexExprRef size_x;
+	TexExprRef size_y;
+	<* Maximum projection half-depth along `dir` in meters. *>
+	TexExprRef depth;
+	<* Non-zero to mirror across `X = 0` (`p.x = abs(p.x)` and flip `n.x` for `x < 0`). *>
+	TexExprRef mirror_x;
+}
+
 <* 2D UV-space spatial filter pass kind executed ahead of surface synthesis in Phase C. *>
 enum SpatialOpKind : char
 {
@@ -376,6 +423,7 @@ enum TexLayerKind : char
 	TRANSMISSION,
 	VOLUME,
 	IMAGE,
+	DECAL_PROJ,
 	MAT_COPY,
 	MAT_BLEND,
 }
@@ -479,6 +527,8 @@ struct TexLayer
 	sz image_idx;
 	<* Sampling mode for `IMAGE` stage (`0` = triplanar, `1` = uv). *>
 	int image_mode;
+	<* Index into `TexProgram.decals` when `kind == DECAL_PROJ`. *>
+	int decal_idx;
 }
 
 <*
@@ -573,6 +623,8 @@ struct TexProgram
 	List {TexWarpDesc} warps;
 	<* Compiled custom-stamp scatter descriptors referenced by `EVAL_SCATTER`. *>
 	List {TexScatterDesc} scatters;
+	<* Compiled 3D-to-2D projected decal descriptors referenced by `EVAL_DECAL` and `DECAL_PROJ` stages. *>
+	List {TexDecalDesc} decals;
 	<* Ordered 2D spatial filter passes evaluated before surface synthesis (empty if none). *>
 	List {TexSpatialPass} spatial_passes;
 	<* Register-populating bytecode slices evaluated once per texel before `layers`. *>
@@ -659,6 +711,7 @@ fn void TexProgram.init(&self, Allocator allocator)
 	self.curves.init(allocator);
 	self.warps.init(allocator);
 	self.scatters.init(allocator);
+	self.decals.init(allocator);
 	self.spatial_passes.init(allocator);
 	self.setup_ops.init(allocator);
 }
@@ -680,6 +733,7 @@ fn void TexProgram.free(&self)
 	self.curves.free();
 	self.warps.free();
 	self.scatters.free();
+	self.decals.free();
 	self.spatial_passes.free();
 	self.setup_ops.free();
 	*self = {};
@@ -705,6 +759,7 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.curves.init(allocator, self.curves.len());
 	copy.warps.init(allocator, self.warps.len());
 	copy.scatters.init(allocator, self.scatters.len());
+	copy.decals.init(allocator, self.decals.len());
 	copy.spatial_passes.init(allocator, self.spatial_passes.len());
 	copy.setup_ops.init(allocator, self.setup_ops.len());
 
@@ -746,6 +801,7 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	if (self.curves.len() > 0) copy.curves.push_all(self.curves.array_view());
 	if (self.warps.len() > 0) copy.warps.push_all(self.warps.array_view());
 	if (self.scatters.len() > 0) copy.scatters.push_all(self.scatters.array_view());
+	if (self.decals.len() > 0) copy.decals.push_all(self.decals.array_view());
 	if (self.spatial_passes.len() > 0) copy.spatial_passes.push_all(self.spatial_passes.array_view());
 	if (self.setup_ops.len() > 0) copy.setup_ops.push_all(self.setup_ops.array_view());
 	return copy;
@@ -1471,6 +1527,226 @@ fn PatternSample exec_scatter_desc(
 	return pat_combine_triplanar(w, has_x, sx, has_y, sy, has_z, sz_sample);
 }
 
+fn float spatial_mask_falloff(float d, float soft) @local @inline
+{
+	if (!math::is_finite(d)) return 0.0f;
+	float s = math::clamp(soft, 0.0f, 1.0f);
+	if (s <= 1e-6f) return d <= 1.0f ? 1.0f : 0.0f;
+	if (d >= 1.0f) return 0.0f;
+	float inner = 1.0f - s;
+	if (d <= inner) return 1.0f;
+	return 1.0f - kmath::smoothstep_f(inner, 1.0f, d);
+}
+
+fn float eval_mask_ellipsoid(
+	Vec3f cur_pos,
+	Vec3f center,
+	Vec3f radii,
+	Vec3f rot_deg,
+	float soft,
+	bool mirror_x) @local
+{
+	Vec3f p = cur_pos;
+	if (mirror_x) p.x = math::abs(p.x);
+	Vec3f local = p - center;
+
+	// Inverse of Kiln's intrinsic XYZ / extrinsic ZYX Euler matrix (`Rz * Ry * Rx`).
+	if (math::abs(rot_deg.z) > 1e-6f)
+	{
+		float a = (float)kmath::deg_to_rad((double)rot_deg.z);
+		float c = math::cos(a);
+		float s = math::sin(a);
+		local = { local.x * c + local.y * s, -local.x * s + local.y * c, local.z };
+	}
+	if (math::abs(rot_deg.y) > 1e-6f)
+	{
+		float a = (float)kmath::deg_to_rad((double)rot_deg.y);
+		float c = math::cos(a);
+		float s = math::sin(a);
+		local = { local.x * c - local.z * s, local.y, local.x * s + local.z * c };
+	}
+	if (math::abs(rot_deg.x) > 1e-6f)
+	{
+		float a = (float)kmath::deg_to_rad((double)rot_deg.x);
+		float c = math::cos(a);
+		float s = math::sin(a);
+		local = { local.x, local.y * c + local.z * s, -local.y * s + local.z * c };
+	}
+
+	Vec3f q = {
+		local.x / math::max(math::abs(radii.x), 1e-6f),
+		local.y / math::max(math::abs(radii.y), 1e-6f),
+		local.z / math::max(math::abs(radii.z), 1e-6f),
+	};
+	return spatial_mask_falloff(math::sqrt(q.dot(q)), soft);
+}
+
+fn float eval_mask_capsule(
+	Vec3f cur_pos,
+	Vec3f a,
+	Vec3f b,
+	float r,
+	float soft,
+	bool mirror_x) @local
+{
+	Vec3f p = cur_pos;
+	if (mirror_x) p.x = math::abs(p.x);
+	Vec3f pa = p - a;
+	Vec3f ba = b - a;
+	float ba_len_sq = ba.dot(ba);
+	float h = ba_len_sq > 1e-12f ? math::clamp(pa.dot(ba) / ba_len_sq, 0.0f, 1.0f) : 0.0f;
+	Vec3f diff = pa - ba * h;
+	float d = math::sqrt(diff.dot(diff)) / math::max(math::abs(r), 1e-6f);
+	return spatial_mask_falloff(d, soft);
+}
+
+struct DecalProjHit @local
+{
+	bool active;
+	float u;
+	float v;
+	float weight;
+}
+
+fn DecalProjHit eval_decal_projection(
+	TexProgram* prog,
+	TexDecalDesc* d,
+	EvalCtx* ctx,
+	TexVmState* vm) @local
+{
+	float depth = eval_scalar_ref(prog, d.depth, ctx, vm, 0.15f);
+	if (!math::is_finite(depth) || depth <= 1e-6f) return { .active = false };
+
+	bool mirror_x = eval_scalar_ref(prog, d.mirror_x, ctx, vm, 0.0f) != 0.0f;
+	Vec3f p = vm.pos_stack[vm.pos_sp];
+	Vec3f n = kmath::vec3f_safe_norm(ctx.normal);
+	if (mirror_x)
+	{
+		if (p.x < 0.0f) n.x = -n.x;
+		p.x = math::abs(p.x);
+	}
+
+	Vec3f dir_raw = {
+		eval_scalar_ref(prog, d.dir_x, ctx, vm, 0.0f),
+		eval_scalar_ref(prog, d.dir_y, ctx, vm, 0.0f),
+		eval_scalar_ref(prog, d.dir_z, ctx, vm, 1.0f),
+	};
+	Vec3f n_dir = kmath::vec3f_safe_norm(dir_raw);
+	if (n_dir.dot(n_dir) < 0.5f) n_dir = { 0.0f, 0.0f, 1.0f };
+
+	// Strictly reject back-facing surfaces (`dot(N, dir) <= 0`) so decals never bleed through.
+	float nd = n.dot(n_dir);
+	if (nd <= 0.0f) return { .active = false };
+	float facing = kmath::smoothstep_f(0.0f, 0.25f, nd);
+	if (facing <= 1e-6f) return { .active = false };
+
+	Vec3f pos = {
+		eval_scalar_ref(prog, d.pos_x, ctx, vm, 0.0f),
+		eval_scalar_ref(prog, d.pos_y, ctx, vm, 0.0f),
+		eval_scalar_ref(prog, d.pos_z, ctx, vm, 0.0f),
+	};
+	Vec3f rel = p - pos;
+	float proj_z = math::abs(rel.dot(n_dir));
+	if (proj_z >= depth) return { .active = false };
+
+	Vec3f up_raw = {
+		eval_scalar_ref(prog, d.up_x, ctx, vm, 0.0f),
+		eval_scalar_ref(prog, d.up_y, ctx, vm, 1.0f),
+		eval_scalar_ref(prog, d.up_z, ctx, vm, 0.0f),
+	};
+	Vec3f n_up = kmath::vec3f_safe_norm(up_raw);
+	if (n_up.dot(n_up) < 0.5f || math::abs(n_dir.dot(n_up)) > 0.999f)
+	{
+		n_up = math::abs(n_dir.y) < 0.99f ? (Vec3f){ 0.0f, 1.0f, 0.0f } : (Vec3f){ 0.0f, 0.0f, -1.0f };
+	}
+	// Right-handed face basis: looking at the face along `-n_dir` with `ortho_up` up has `+right` to viewer right.
+	Vec3f right = kmath::vec3f_safe_norm(n_up.cross(n_dir));
+	Vec3f ortho_up = kmath::vec3f_safe_norm(n_dir.cross(right));
+
+	float sx = math::max(math::abs(eval_scalar_ref(prog, d.size_x, ctx, vm, 0.1f)), 1e-6f);
+	float sy = math::max(math::abs(eval_scalar_ref(prog, d.size_y, ctx, vm, 0.1f)), 1e-6f);
+	float u = rel.dot(right) / sx + 0.5f;
+	float v = rel.dot(ortho_up) / sy + 0.5f;
+	if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return { .active = false };
+
+	float depth_fade = 1.0f - kmath::smoothstep_f(depth * 0.75f, depth, proj_z);
+	float w = facing * depth_fade;
+	if (w <= 1e-6f) return { .active = false };
+
+	return { .active = true, .u = u, .v = v, .weight = w };
+}
+
+fn float eval_decal_scalar(
+	TexProgram* prog,
+	TexDecalDesc* d,
+	EvalCtx* ctx,
+	TexVmState* vm) @local
+{
+	DecalProjHit hit = eval_decal_projection(prog, d, ctx, vm);
+	if (!hit.active) return 0.0f;
+
+	float val = 0.0f;
+	if (d.kind == DECAL_SCALAR)
+	{
+		EvalCtx local_ctx = *ctx;
+		local_ctx.u = hit.u;
+		local_ctx.v = hit.v;
+		if (vm.pos_sp < (int)TEX_VM_POS_CAP - 1)
+		{
+			bool prev_local = vm.local_coords;
+			vm.local_coords = true;
+			vm.pos_stack[++vm.pos_sp] = { hit.u, 0.0f, hit.v };
+			val = eval_scalar_ref(prog, d.target, &local_ctx, vm, 0.0f);
+			vm.pos_sp--;
+			vm.local_coords = prev_local;
+		}
+		else
+		{
+			val = eval_scalar_ref(prog, d.target, &local_ctx, vm, 0.0f);
+		}
+	}
+	return val * hit.weight;
+}
+
+fn Vec4f eval_decal_color(
+	TexProgram* prog,
+	TexDecalDesc* d,
+	EvalCtx* ctx,
+	TexVmState* vm) @local
+{
+	DecalProjHit hit = eval_decal_projection(prog, d, ctx, vm);
+	if (!hit.active) return { 0.0f, 0.0f, 0.0f, 0.0f };
+
+	if (d.kind == DECAL_IMAGE)
+	{
+		TexImage[] images = prog.images.array_view();
+		if (d.image_idx < 0 || (sz)d.image_idx >= images.len) return { 0.0f, 0.0f, 0.0f, 0.0f };
+		// Flip V when sampling top-down PNG/JPG/KTX2 rows so `v = 1` (+ortho_up) maps to row 0 (top of image).
+		Vec4f c = images[d.image_idx].sample_bilinear_clamped(hit.u, 1.0f - hit.v);
+		return { c.x, c.y, c.z, math::clamp(c.w * hit.weight, 0.0f, 1.0f) };
+	}
+
+	Vec4f c = { 0.0f, 0.0f, 0.0f, 1.0f };
+	EvalCtx local_ctx = *ctx;
+	local_ctx.u = hit.u;
+	local_ctx.v = hit.v;
+	if (vm.pos_sp < (int)TEX_VM_POS_CAP - 1)
+	{
+		bool prev_local = vm.local_coords;
+		vm.local_coords = true;
+		vm.pos_stack[++vm.pos_sp] = { hit.u, 0.0f, hit.v };
+		c = eval_color_ref(prog, d.target, &local_ctx, vm, { 0.0f, 0.0f, 0.0f, 1.0f });
+		vm.pos_sp--;
+		vm.local_coords = prev_local;
+	}
+	else
+	{
+		c = eval_color_ref(prog, d.target, &local_ctx, vm, { 0.0f, 0.0f, 0.0f, 1.0f });
+	}
+	float src_a = d.target_has_alpha ? c.w : 1.0f;
+	return { c.x, c.y, c.z, math::clamp(src_a * hit.weight, 0.0f, 1.0f) };
+}
+
 fn float sample_spatial_buf_bilinear(float[] buf, uint w, uint h, float u, float v) @local @inline
 {
 	float fx = kmath::fract_f(u) * (float)w - 0.5f;
@@ -1574,6 +1850,7 @@ fn void exec_code_slice(
 	TexImage[] images = prog.images.array_view();
 	TexWarpDesc[] warps = prog.warps.array_view();
 	TexScatterDesc[] scatters = prog.scatters.array_view();
+	TexDecalDesc[] decals = prog.decals.array_view();
 	TexSpatialPass[] passes = prog.spatial_passes.array_view();
 	uint seed = prog.seed;
 	bool tile_mode = ctx.tile_mode;
@@ -2364,6 +2641,30 @@ fn void exec_code_slice(
 				if (vm.sp >= 2) { vm.sp--; vm.sstack[vm.sp - 1] = sd2d_annular(vm.sstack[vm.sp - 1], vm.sstack[vm.sp]); }
 			case SD_SHOW:
 				if (vm.sp >= 2) { vm.sp--; vm.sstack[vm.sp - 1] = sd2d_show(vm.sstack[vm.sp - 1], vm.sstack[vm.sp]); }
+			case MASK_ELLIPSOID:
+				if (vm.sp >= 11)
+				{
+					vm.sp -= 10;
+					int b = vm.sp - 1;
+					Vec3f center = { vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] };
+					Vec3f radii = { vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5] };
+					Vec3f rot_deg = { vm.sstack[b + 6], vm.sstack[b + 7], vm.sstack[b + 8] };
+					float soft = vm.sstack[b + 9];
+					bool mirror_x = vm.sstack[b + 10] != 0.0f;
+					vm.sstack[b] = eval_mask_ellipsoid(cur_pos, center, radii, rot_deg, soft, mirror_x);
+				}
+			case MASK_CAPSULE:
+				if (vm.sp >= 9)
+				{
+					vm.sp -= 8;
+					int b = vm.sp - 1;
+					Vec3f a = { vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] };
+					Vec3f b_pt = { vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5] };
+					float r = vm.sstack[b + 6];
+					float soft = vm.sstack[b + 7];
+					bool mirror_x = vm.sstack[b + 8] != 0.0f;
+					vm.sstack[b] = eval_mask_capsule(cur_pos, a, b_pt, r, soft, mirror_x);
+				}
 
 			case PUSH_COLOR:
 				if (vm.csp < (int)TEX_VM_CSTACK_CAP && ins.target >= 0 && (sz)ins.target < const_colors.len)
@@ -2487,6 +2788,26 @@ fn void exec_code_slice(
 				if (ins.target >= 0 && (sz)ins.target < warps.len)
 				{
 					exec_warp_desc(prog, &warps[ins.target], ctx, vm);
+				}
+
+			case EVAL_DECAL:
+				if (ins.target >= 0 && (sz)ins.target < decals.len)
+				{
+					TexDecalDesc* dd = &decals[ins.target];
+					if (dd.kind == DECAL_SCALAR)
+					{
+						if (vm.sp < (int)TEX_VM_STACK_CAP)
+						{
+							vm.sstack[vm.sp++] = eval_decal_scalar(prog, dd, ctx, vm);
+						}
+					}
+					else
+					{
+						if (vm.csp < (int)TEX_VM_CSTACK_CAP)
+						{
+							vm.cstack[vm.csp++] = eval_decal_color(prog, dd, ctx, vm);
+						}
+					}
 				}
 
 			case READ_BUF:
@@ -2672,6 +2993,7 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 
 	TexLayer[] layers = self.layers.array_view();
 	TexImage[] images = self.images.array_view();
+	TexDecalDesc[] decals = self.decals.array_view();
 	uint seed = self.seed;
 
 	foreach (&layer : layers)
@@ -3353,6 +3675,90 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				{
 					float luma = sampled.x * 0.2126f + sampled.y * 0.7152f + sampled.z * 0.0722f;
 					s.height += (luma - 0.5f) * b_amt * m;
+				}
+
+			case DECAL_PROJ:
+				float base_m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f)
+					* math::clamp(eval_scalar_ref(self, layer.opacity, ctx, &vm, 1.0f), 0.0f, 1.0f);
+				if (base_m <= 1e-6f) break;
+				if (layer.decal_idx < 0 || (sz)layer.decal_idx >= decals.len) break;
+				TexDecalDesc* dd = &decals[layer.decal_idx];
+
+				float w = 0.0f;
+				bool apply_color = false;
+				Vec3f decal_rgb = s.albedo;
+				if (dd.kind == DECAL_SCALAR)
+				{
+					float dm = math::clamp(eval_decal_scalar(self, dd, ctx, &vm), 0.0f, 1.0f);
+					w = math::clamp(dm * base_m, 0.0f, 1.0f);
+					if (w <= 1e-6f) break;
+					if (layer.color_a.valid)
+					{
+						Vec4f c = eval_color_val(self, &layer.color_a, ctx, &vm, { s.albedo.x, s.albedo.y, s.albedo.z, 1.0f });
+						decal_rgb = clamp_rgb({ c.x, c.y, c.z });
+						apply_color = true;
+					}
+				}
+				else
+				{
+					Vec4f dc = eval_decal_color(self, dd, ctx, &vm);
+					w = math::clamp(dc.w * base_m, 0.0f, 1.0f);
+					if (w <= 1e-6f) break;
+					decal_rgb = clamp_rgb({ dc.x, dc.y, dc.z });
+					if (layer.color_a.valid)
+					{
+						Vec4f tint_c = eval_color_val(self, &layer.color_a, ctx, &vm, { 1.0f, 1.0f, 1.0f, 1.0f });
+						decal_rgb = clamp_rgb({
+							decal_rgb.x * tint_c.x,
+							decal_rgb.y * tint_c.y,
+							decal_rgb.z * tint_c.z,
+						});
+					}
+					apply_color = true;
+				}
+
+				if (apply_color)
+				{
+					s.albedo = s.albedo.lerp(decal_rgb, w);
+				}
+				if (layer.rough_a.valid)
+				{
+					float r = math::clamp(eval_scalar_ref(self, layer.rough_a, ctx, &vm, s.roughness), 0.02f, 1.0f);
+					s.roughness = kmath::lerp_f(s.roughness, r, w);
+				}
+				if (layer.metal.valid)
+				{
+					float met = math::clamp(eval_scalar_ref(self, layer.metal, ctx, &vm, s.metallic), 0.0f, 1.0f);
+					s.metallic = kmath::lerp_f(s.metallic, met, w);
+				}
+				if (layer.bump.valid)
+				{
+					s.height += eval_scalar_ref(self, layer.bump, ctx, &vm, 0.0f) * w;
+				}
+				if (layer.detail_bump.valid)
+				{
+					s.detail_bump += eval_scalar_ref(self, layer.detail_bump, ctx, &vm, 0.0f) * w;
+				}
+				if (layer.ao.valid)
+				{
+					float ao_v = math::clamp(eval_scalar_ref(self, layer.ao, ctx, &vm, s.ao), 0.0f, 1.0f);
+					s.ao = kmath::lerp_f(s.ao, ao_v, w);
+				}
+				if (layer.clearcoat.valid)
+				{
+					float cc = math::clamp(eval_scalar_ref(self, layer.clearcoat, ctx, &vm, s.clearcoat), 0.0f, 1.0f);
+					s.clearcoat = kmath::lerp_f(s.clearcoat, cc, w);
+				}
+				if (layer.clearcoat_rough.valid)
+				{
+					float ccr = math::clamp(eval_scalar_ref(self, layer.clearcoat_rough, ctx, &vm, s.clearcoat_roughness), 0.0f, 1.0f);
+					s.clearcoat_roughness = kmath::lerp_f(s.clearcoat_roughness, ccr, w);
+				}
+				if (layer.color_b.valid)
+				{
+					Vec4f ec = eval_color_val(self, &layer.color_b, ctx, &vm, { 0, 0, 0, 1 });
+					float es = eval_scalar_ref(self, layer.emissive_strength, ctx, &vm, 1.0f);
+					blend_emissive_hdr(s, { ec.x, ec.y, ec.z }, es, w);
 				}
 		}
 	}
