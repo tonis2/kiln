@@ -91,7 +91,13 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 			out.face_verts.push((uint)mapped);
 			if (has_uv) out.uvs.push(m.uvs[f.start + i]);
 		}
-		out.faces.push({ .start = start, .count = f.count, .material = f.material });
+		out.faces.push({
+			.start = start,
+			.count = f.count,
+			.material = f.material,
+			.smooth_mode = f.smooth_mode,
+			.smooth_angle_deg = f.smooth_angle_deg,
+		});
 	}
 
 	return out;
@@ -138,7 +144,16 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
 				if (keep_uv) dst.uvs.push(src.uvs[f.start + i]);
 			}
 		}
-		dst.faces.push({ .start = start, .count = f.count, .material = f.material });
+		FaceSmoothMode sm;
+		float sa;
+		src.resolve_face_shading(f, dst.smooth_shading, dst.smooth_angle_deg, &sm, &sa);
+		dst.faces.push({
+			.start = start,
+			.count = f.count,
+			.material = f.material,
+			.smooth_mode = sm,
+			.smooth_angle_deg = sa,
+		});
 	}
 }
 

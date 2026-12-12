@@ -1691,6 +1691,10 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 	reg_spans.tinit(nf);
 	List {MatId} reg_mats;
 	reg_mats.tinit(nf);
+	List {FaceSmoothMode} reg_smooth_modes;
+	reg_smooth_modes.tinit(nf);
+	List {float} reg_smooth_angles;
+	reg_smooth_angles.tinit(nf);
 	List {bool} reg_force_keep;
 	reg_force_keep.tinit(nf);
 
@@ -1704,12 +1708,17 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 		sz rstart = reg_faces_buf.len();
 		face_region[seed] = rid;
 		reg_faces_buf.push(seed);
-		MatId mat = m.faces[seed].material;
+		Face seed_f = m.faces[seed];
+		MatId mat = seed_f.material;
+		FaceSmoothMode sm = seed_f.smooth_mode;
+		float sa = seed_f.smooth_angle_deg;
 
 		if (!fvalid[seed])
 		{
 			reg_spans.push({ .start = rstart, .count = 1 });
 			reg_mats.push(mat);
+			reg_smooth_modes.push(sm);
+			reg_smooth_angles.push(sa);
 			reg_force_keep.push(true);
 			continue;
 		}
@@ -1735,7 +1744,8 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 			{
 				sz fb = he_twin_face[face_a.start + k];
 				if (fb < 0 || face_region[fb] >= 0 || !fvalid[fb]) continue;
-				if (m.faces[fb].material != mat) continue;
+				Face face_b = m.faces[fb];
+				if (face_b.material != mat || face_b.smooth_mode != sm || face_b.smooth_angle_deg != sa) continue;
 
 				Vec3d nb = fnormals[fb];
 				if (fnormals[fa].dot(nb) < cos_tol) continue;
@@ -1758,6 +1768,8 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 
 		reg_spans.push({ .start = rstart, .count = reg_faces_buf.len() - rstart });
 		reg_mats.push(mat);
+		reg_smooth_modes.push(sm);
+		reg_smooth_angles.push(sa);
 		reg_force_keep.push(false);
 	}
 
@@ -1955,12 +1967,15 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 					}
 					scratch_loop.push(vert_remap[old_v]);
 				}
-				out.add_face(scratch_loop.array_view(), m.faces[fi].material);
+				Face sf = m.faces[fi];
+				out.add_face(scratch_loop.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg);
 			}
 		}
 		else
 		{
 			MatId mat = reg_mats[rid];
+			FaceSmoothMode sm = reg_smooth_modes[rid];
+			float sa = reg_smooth_angles[rid];
 			CoplSpan ospan = reg_out[rid];
 			CoplSpan[] ofaces = cand_faces.array_view()[ospan.start:ospan.count];
 			foreach (cf : ofaces)
@@ -1975,7 +1990,7 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 					}
 					scratch_loop.push(vert_remap[old_v]);
 				}
-				out.add_face(scratch_loop.array_view(), mat);
+				out.add_face(scratch_loop.array_view(), mat, sm, sa);
 			}
 		}
 	}

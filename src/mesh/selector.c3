@@ -484,3 +484,29 @@ fn void op_set_faces_material(PolyMesh* m, FaceSelector sel, MatId mat) => @pool
 		m.faces[fi].material = mat;
 	}
 }
+
+<*
+ Mark all faces in `m` matched by `sel` as flat-shaded.
+
+ @param [&inout] m : "Mesh to update in place"
+ @param sel : "Face selector criteria"
+*>
+fn void op_set_faces_flat(PolyMesh* m, FaceSelector sel) => @pool()
+{
+	List {sz} matched = select_faces(m, sel, tmem);
+	m.set_flat_faces(matched.array_view());
+}
+
+<*
+ Mark all faces in `m` matched by `sel` as smooth-shaded with crease threshold `angle_deg`.
+
+ @param [&inout] m : "Mesh to update in place"
+ @param sel : "Face selector criteria"
+ @param angle_deg : "Crease threshold angle in degrees (`0..180`)"
+ @require math::is_finite(angle_deg) && angle_deg >= 0.0f && angle_deg <= 180.0f : "Smooth angle out of range"
+*>
+fn void op_set_faces_smooth(PolyMesh* m, FaceSelector sel, float angle_deg = 35.0f) => @pool()
+{
+	List {sz} matched = select_faces(m, sel, tmem);
+	m.set_smooth_faces(matched.array_view(), angle_deg);
+}

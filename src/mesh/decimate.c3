@@ -176,6 +176,8 @@ struct WorkTri @local
 	uint[3] v;
 	Vec2f[3] uv;
 	MatId mat;
+	FaceSmoothMode smooth_mode;
+	float smooth_angle_deg;
 	bool alive;
 }
 
@@ -1426,6 +1428,8 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 						has_uvs ? mesh.uvs[f.start + t[2]] : (Vec2f){ 0, 0 },
 					},
 					.mat = f.material,
+					.smooth_mode = f.smooth_mode,
+					.smooth_angle_deg = f.smooth_angle_deg,
 					.alive = true,
 				};
 				sz idx = tri_len++;
@@ -1573,7 +1577,7 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 				}
 				fv[k] = nv;
 			}
-			out.add_face(fv[..], tri.mat);
+			out.add_face(fv[..], tri.mat, tri.smooth_mode, tri.smooth_angle_deg);
 			if (has_uvs)
 			{
 				out.uvs.push(tri.uv[0]);

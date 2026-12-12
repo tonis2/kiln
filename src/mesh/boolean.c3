@@ -58,6 +58,8 @@ struct CsgTri @local
 {
 	uint[3] v;
 	MatId mat;
+	FaceSmoothMode smooth_mode;
+	float smooth_angle_deg;
 	Vec3d normal;
 	double d;
 	double area2;
@@ -124,6 +126,8 @@ struct CsgSubTri @local
 {
 	uint[3] v;
 	MatId mat;
+	FaceSmoothMode smooth_mode;
+	float smooth_angle_deg;
 	Vec3d normal;
 }
 
@@ -275,7 +279,15 @@ fn double csg_min_input_edge(PolyMesh* m) @local
 	return best;
 }
 
-fn void csg_push_tri(CsgVertPool* pool, List {CsgTri}* out, uint v0, uint v1, uint v2, MatId mat) @local
+fn void csg_push_tri(
+	CsgVertPool* pool,
+	List {CsgTri}* out,
+	uint v0,
+	uint v1,
+	uint v2,
+	MatId mat,
+	FaceSmoothMode smooth_mode,
+	float smooth_angle_deg) @local
 {
 	if (v0 == v1 || v1 == v2 || v2 == v0) return;
 	Vec3d p0 = pool.verts[v0];
@@ -294,6 +306,8 @@ fn void csg_push_tri(CsgVertPool* pool, List {CsgTri}* out, uint v0, uint v1, ui
 	out.push({
 		.v = { v0, v1, v2 },
 		.mat = mat,
+		.smooth_mode = smooth_mode,
+		.smooth_angle_deg = smooth_angle_deg,
 		.normal = n,
 		.d = n.dot(p0),
 		.area2 = area2,
@@ -306,12 +320,14 @@ fn void csg_triangulate_face(
 	CsgVertPool* pool,
 	uint[] vids,
 	MatId mat,
+	FaceSmoothMode smooth_mode,
+	float smooth_angle_deg,
 	List {CsgTri}* out) @local
 {
 	if (vids.len < 3) return;
 	if (vids.len == 3)
 	{
-		csg_push_tri(pool, out, vids[0], vids[1], vids[2], mat);
+		csg_push_tri(pool, out, vids[0], vids[1], vids[2], mat, smooth_mode, smooth_angle_deg);
 		return;
 	}
 
@@ -354,7 +370,7 @@ fn void csg_triangulate_face(
 	{
 		for (sz k = 1; k + 1 < ring.len(); k++)
 		{
-			csg_push_tri(pool, out, ring[0].id, ring[k].id, ring[k + 1].id, mat);
+			csg_push_tri(pool, out, ring[0].id, ring[k].id, ring[k + 1].id, mat, smooth_mode, smooth_angle_deg);
 		}
 		return;
 	}
@@ -423,19 +439,21 @@ fn void csg_triangulate_face(
 		uint a = ring[(best + n - 1) % n].id;
 		uint b = ring[best].id;
 		uint c = ring[(best + 1) % n].id;
-		csg_push_tri(pool, out, a, b, c, mat);
+		csg_push_tri(pool, out, a, b, c, mat, smooth_mode, smooth_angle_deg);
 		ring.remove_at(best);
 	}
 
 	if (ring.len() == 3)
 	{
-		csg_push_tri(pool, out, ring[0].id, ring[1].id, ring[2].id, mat);
+		csg_push_tri(pool, out, ring[0].id, ring[1].id, ring[2].id, mat, smooth_mode, smooth_angle_deg);
 	}
 }
 
 fn List {CsgTri} csg_triangulate_mesh(
 	PolyMesh* m,
 	Vec3d offset,
+	bool dst_smooth,
+	float dst_angle,
 	CsgVertPool* pool) @local
 {
 	uint[] vmap = alloc::new_array(tmem, uint, m.verts.len());
@@ -463,7 +481,11 @@ fn List {CsgTri} csg_triangulate_mesh(
 		}
 		while (clean.len() > 1 && clean[^1] == clean[0]) (void)clean.pop();
 		if (clean.len() < 3) continue;
-		csg_triangulate_face(pool, clean.array_view(), m.faces[fi].material, &tris);
+		Face sf = m.faces[fi];
+		FaceSmoothMode sm;
+		float sa;
+		m.resolve_face_shading(sf, dst_smooth, dst_angle, &sm, &sa);
+		csg_triangulate_face(pool, clean.array_view(), sf.material, sm, sa, &tris);
 	}
 
 	return tris;
@@ -1332,7 +1354,13 @@ fn void? csg_retriangulate_mesh(
 		CsgTri t = tris[ti];
 		if (!acc.touched[ti])
 		{
-			out.push({ .v = t.v, .mat = t.mat, .normal = t.normal });
+			out.push({
+				.v = t.v,
+				.mat = t.mat,
+				.smooth_mode = t.smooth_mode,
+				.smooth_angle_deg = t.smooth_angle_deg,
+				.normal = t.normal,
+			});
 			continue;
 		}
 
@@ -1469,7 +1497,13 @@ fn void? csg_retriangulate_mesh(
 		foreach (ct : cdt_res)
 		{
 			if (ct.v0 == ct.v1 || ct.v1 == ct.v2 || ct.v2 == ct.v0) continue;
-			out.push({ .v = { ct.v0, ct.v1, ct.v2 }, .mat = t.mat, .normal = t.normal });
+			out.push({
+				.v = { ct.v0, ct.v1, ct.v2 },
+				.mat = t.mat,
+				.smooth_mode = t.smooth_mode,
+				.smooth_angle_deg = t.smooth_angle_deg,
+				.normal = t.normal,
+			});
 		}
 	}
 }
@@ -1725,8 +1759,8 @@ fn PolyMesh? csg_boolean_attempt(
 	CsgVertPool pool;
 	pool.tinit(a.verts.len() + b.verts.len() + 64, pool_eps);
 
-	List {CsgTri} tris_a = csg_triangulate_mesh(a, { 0, 0, 0 }, &pool);
-	List {CsgTri} tris_b = csg_triangulate_mesh(b, b_offset, &pool);
+	List {CsgTri} tris_a = csg_triangulate_mesh(a, { 0, 0, 0 }, a.smooth_shading, a.smooth_angle_deg, &pool);
+	List {CsgTri} tris_b = csg_triangulate_mesh(b, b_offset, a.smooth_shading, a.smooth_angle_deg, &pool);
 	if (tris_a.len() == 0 || tris_b.len() == 0) return CSG_INVALID_INPUT~;
 
 	CsgBvh bvh_a = csg_bvh_build(&pool, tris_a.array_view());
@@ -1820,7 +1854,7 @@ fn PolyMesh? csg_boolean_attempt(
 			if (remap[gid] == uint::max) remap[gid] = out.add_vert(pool.verts[gid]);
 			tri[k] = remap[gid];
 		}
-		out.add_face(tri[..], st.mat);
+		out.add_face(tri[..], st.mat, st.smooth_mode, st.smooth_angle_deg);
 	}
 
 	foreach (st : sub_b)
@@ -1837,11 +1871,11 @@ fn PolyMesh? csg_boolean_attempt(
 		}
 		if (flip)
 		{
-			out.add_face({ tri[0], tri[2], tri[1] }, st.mat);
+			out.add_face({ tri[0], tri[2], tri[1] }, st.mat, st.smooth_mode, st.smooth_angle_deg);
 		}
 		else
 		{
-			out.add_face(tri[..], st.mat);
+			out.add_face(tri[..], st.mat, st.smooth_mode, st.smooth_angle_deg);
 		}
 	}
 

@@ -227,7 +227,13 @@ fn PolyMesh subdivide_linear_once(PolyMesh* src, Allocator allocator) @local => 
 				out.uvs.push(uv_mids[prev]);
 			}
 
-			out.faces.push({ .start = start, .count = 4, .material = f.material });
+			out.faces.push({
+				.start = start,
+				.count = 4,
+				.material = f.material,
+				.smooth_mode = f.smooth_mode,
+				.smooth_angle_deg = f.smooth_angle_deg,
+			});
 		}
 	}
 

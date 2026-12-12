@@ -998,7 +998,13 @@ fn CullStats cull_contact_faces(
 			new_fverts.push((uint)mapped);
 			if (has_uvs) new_uvs.push(target.uvs[slot]);
 		}
-		new_faces.push({ .start = start, .count = f.count, .material = f.material });
+		new_faces.push({
+			.start = start,
+			.count = f.count,
+			.material = f.material,
+			.smooth_mode = f.smooth_mode,
+			.smooth_angle_deg = f.smooth_angle_deg,
+		});
 	}
 
 	target.verts.clear();

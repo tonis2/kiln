@@ -218,6 +218,8 @@ fn ulong compute_mesh_bake_hash(mesh::PolyMesh* m, BakeOptions opts = {})
 		hash_u64(&h, (ulong)f.start);
 		hash_u64(&h, (ulong)f.count);
 		hash_u64(&h, (ulong)f.material);
+		hash_u64(&h, (ulong)f.smooth_mode.ordinal);
+		hash_f32(&h, f.smooth_angle_deg);
 	}
 
 	hash_u64(&h, (ulong)m.face_verts.len());

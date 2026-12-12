@@ -18,6 +18,50 @@ excuse INVALID_BUILDER_ARGS;
 <* Upper safety cap on curve, radial, and resampled loft segment counts. *>
 const int MAX_BUILDER_SEGS = 256;
 
+<* Upper safety cap on default regular-polygon segments in `build_tube`. *>
+const int MAX_TUBE_SEGS = 64;
+
+<* Endcap style for lofted and tubular solids. *>
+enum LoftCapMode : char
+{
+	FLAT,  // planar n-gon endcap
+	DOME,  // 2-ring smooth rounded dome cap
+	POINT, // tapered apex tip (e.g. hair locks, ears, horns, tails)
+}
+
+<* One cross-section station along a 3D `build_tube` path. *>
+struct TubeStation
+{
+	Vec3d pos;       // station center in world meters
+	double rx;       // local-right half-width (> 0)
+	double rz;       // local-up/forward half-depth (> 0)
+	double roll_deg; // optional roll around path tangent in degrees
+}
+
+<*
+ Parse an endcap mode name (ASCII case-insensitive): `flat`, `dome`, or `point`.
+
+ @param [in] name : "Cap mode name"
+
+ @return "Parsed `LoftCapMode`"
+ @return? INVALID_BUILDER_ARGS
+*>
+fn LoftCapMode? parse_loft_cap_mode(String name) => @pool()
+{
+	char[] lower = alloc::new_array(tmem, char, name.len);
+	foreach (i, ch : name)
+	{
+		lower[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
+	}
+	switch ((String)lower)
+	{
+		case "flat":  return FLAT;
+		case "dome":  return DOME;
+		case "point": return POINT;
+		default:      return INVALID_BUILDER_ARGS~;
+	}
+}
+
 <* Upper safety cap on total 2D polygon vertices before O(n^2) ear clipping. *>
 const sz MAX_POLYGON_POINTS = 4096;
 
@@ -1378,12 +1422,137 @@ fn void? emit_ring_cap(PolyMesh* out, Vec3d[] ring, uint base, bool forward) @lo
 	}
 }
 
-// Core loft builder shared by `build_loft` (auto-aligning) and `build_sweep` (preserving explicit twist).
+// Outward cap direction for an end ring `ring` pointing away from its adjacent `neighbor` ring.
+fn Vec3d compute_ring_cap_dir(Vec3d[] ring, Vec3d[] neighbor) @local
+{
+	Vec3d away = kmath::vec3d_safe_norm(ring_centroid(ring) - ring_centroid(neighbor));
+	Vec3d n = ring_newell_normal(ring);
+	if (n.length_sq() > 0.5)
+	{
+		double d = n.dot(away);
+		if (d > 1e-9) return n;
+		if (d < -1e-9) return -n;
+	}
+	return away;
+}
+
+// Cap a 3D ring using `mode` (`FLAT`, 2-ring `DOME`, or tapered `POINT`) along unit `out_dir`.
+fn void? emit_ring_cap_mode(
+	PolyMesh* out,
+	Vec3d[] ring,
+	uint base,
+	bool forward,
+	LoftCapMode mode,
+	Vec3d out_dir) @local
+{
+	if (mode == FLAT)
+	{
+		emit_ring_cap(out, ring, base, forward)!;
+		return;
+	}
+
+	if (out_dir.length_sq() < 0.5) return INVALID_BUILDER_ARGS~;
+	sz m = ring.len;
+	Vec3d c = ring_centroid(ring);
+
+	double sum_r = 0.0;
+	double max_out = 0.0;
+	foreach (p : ring)
+	{
+		Vec3d d = p - c;
+		double proj = d.dot(out_dir);
+		if (proj > max_out) max_out = proj;
+		Vec3d perp = d - out_dir * proj;
+		sum_r += perp.length();
+	}
+	double mean_r = sum_r / (double)m;
+	if (mean_r <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
+
+	if (mode == POINT)
+	{
+		double tip_h = math::max(mean_r * 0.8, max_out + mean_r * 0.5);
+		uint apex = out.add_vert(c + out_dir * tip_h);
+		for (sz j = 0; j < m; j++)
+		{
+			uint j0 = base + (uint)j;
+			uint j1 = base + (uint)((j + 1) % m);
+			if (forward)
+			{
+				out.add_face({ j0, j1, apex });
+			}
+			else
+			{
+				out.add_face({ j1, j0, apex });
+			}
+		}
+		return;
+	}
+
+	// DOME: two smoothly tapered rings at latitudes 30 and 60 degrees, closed at a single apex pole.
+	const double COS30 = 0.86602540378443864676;
+	const double SIN30 = 0.5;
+	const double COS60 = 0.5;
+	const double SIN60 = 0.86602540378443864676;
+	double dome_h = math::max(mean_r, max_out + mean_r * 0.5);
+
+	uint base1 = (uint)out.verts.len();
+	foreach (p : ring)
+	{
+		out.add_vert(c + (p - c) * COS30 + out_dir * (dome_h * SIN30));
+	}
+	uint base2 = (uint)out.verts.len();
+	foreach (p : ring)
+	{
+		out.add_vert(c + (p - c) * COS60 + out_dir * (dome_h * SIN60));
+	}
+	uint apex = out.add_vert(c + out_dir * dome_h);
+
+	uint[2] r_bases = { base1, base2 };
+	uint prev_base = base;
+	foreach (next_base : r_bases)
+	{
+		for (sz j = 0; j < m; j++)
+		{
+			uint j0 = (uint)j;
+			uint j1 = (uint)((j + 1) % m);
+			if (forward)
+			{
+				out.add_face({ prev_base + j0, prev_base + j1, next_base + j1, next_base + j0 });
+			}
+			else
+			{
+				out.add_face({ prev_base + j1, prev_base + j0, next_base + j0, next_base + j1 });
+			}
+		}
+		prev_base = next_base;
+	}
+
+	for (sz j = 0; j < m; j++)
+	{
+		uint j0 = prev_base + (uint)j;
+		uint j1 = prev_base + (uint)((j + 1) % m);
+		if (forward)
+		{
+			out.add_face({ j0, j1, apex });
+		}
+		else
+		{
+			out.add_face({ j1, j0, apex });
+		}
+	}
+}
+
+// Core loft builder shared by `build_loft`, `build_sweep`, and `build_tube`.
 fn PolyMesh? build_loft_core(
 	Vec3d[][] rings,
 	bool closed_caps,
 	bool closed_loop,
 	bool align_consecutive,
+	bool align_seam,
+	LoftCapMode cap_start,
+	LoftCapMode cap_end,
+	Vec3d explicit_start_dir,
+	Vec3d explicit_end_dir,
 	Allocator allocator) @local
 {
 	sz s_count = rings.len;
@@ -1402,9 +1571,24 @@ fn PolyMesh? build_loft_core(
 	defer (catch err) out.free();
 
 	sz band_count = closed_loop ? s_count : (s_count - 1);
-	out.verts.reserve(s_count * m);
-	out.faces.reserve(band_count * m + (closed_caps && !closed_loop ? 2 * m : 0));
-	out.face_verts.reserve(band_count * m * 4 + (closed_caps && !closed_loop ? 6 * m : 0));
+	sz extra_verts = 0;
+	sz extra_faces = 0;
+	if (closed_caps && !closed_loop)
+	{
+		LoftCapMode[2] caps = { cap_start, cap_end };
+		foreach (cm : caps)
+		{
+			switch (cm)
+			{
+				case FLAT:  extra_faces += m;
+				case POINT: extra_verts += 1; extra_faces += m;
+				case DOME:  extra_verts += 2 * m + 1; extra_faces += 3 * m;
+			}
+		}
+	}
+	out.verts.reserve(s_count * m + extra_verts);
+	out.faces.reserve(band_count * m + extra_faces);
+	out.face_verts.reserve(band_count * m * 4 + extra_faces * 4);
 
 	for (sz r = 0; r < s_count; r++)
 	{
@@ -1426,7 +1610,7 @@ fn PolyMesh? build_loft_core(
 
 	if (closed_loop)
 	{
-		sz seam_shift = best_seam_shift(rings[s_count - 1], rings[0]);
+		sz seam_shift = align_seam ? best_seam_shift(rings[s_count - 1], rings[0]) : 0;
 		uint base_last = (uint)((s_count - 1) * m);
 		for (sz j = 0; j < m; j++)
 		{
@@ -1439,8 +1623,14 @@ fn PolyMesh? build_loft_core(
 	}
 	else if (closed_caps)
 	{
-		emit_ring_cap(&out, rings[0], 0, false)!;
-		emit_ring_cap(&out, rings[s_count - 1], (uint)((s_count - 1) * m), true)!;
+		Vec3d start_dir = explicit_start_dir.length_sq() > 0.5
+			? explicit_start_dir
+			: compute_ring_cap_dir(rings[0], rings[1]);
+		Vec3d end_dir = explicit_end_dir.length_sq() > 0.5
+			? explicit_end_dir
+			: compute_ring_cap_dir(rings[s_count - 1], rings[s_count - 2]);
+		emit_ring_cap_mode(&out, rings[0], 0, false, cap_start, start_dir)!;
+		emit_ring_cap_mode(&out, rings[s_count - 1], (uint)((s_count - 1) * m), true, cap_end, end_dir)!;
 	}
 
 	if (closed_caps || closed_loop)
@@ -1478,13 +1668,17 @@ fn PolyMesh? build_loft_core(
  Loft a solid through two or more ordered 3D closed cross-section rings.
 
  Rings with different point counts are resampled uniformly by arc length to the maximum ring size
- (`<= 256`). Consecutive rings are aligned by cyclic shift to minimize twist, and outward CCW
- winding is oriented automatically.
+ (`<= 256`). When `align` is true (default), consecutive rings are cyclic-shifted to minimize
+ twist; setting `align = false` with equal-count rings preserves exact index-to-index quad
+ correspondence for sculpted symmetric cages.
 
  @param [in] sections : "Ordered 3D cross-section rings (`sections.len >= 2`, or `>= 3` when `closed_loop`)"
  @param closed_caps : "Cap the first and last rings when `closed_loop` is false"
  @param closed_loop : "Stitch the last ring back to the first to form a genus-1 loop"
  @param [&inout] allocator : "Allocator for the returned mesh"
+ @param align : "True to auto-align consecutive ring orientation/cyclic shift; false keeps exact index correspondence when ring sizes match"
+ @param cap_start : "Endcap style for the first ring when `closed_caps && !closed_loop`"
+ @param cap_end : "Endcap style for the last ring when `closed_caps && !closed_loop`"
 
  @return "Owned lofted mesh (watertight when `closed_caps || closed_loop`)"
  @return? INVALID_BUILDER_ARGS
@@ -1493,7 +1687,10 @@ fn PolyMesh? build_loft(
 	Vec3d[][] sections,
 	bool closed_caps = true,
 	bool closed_loop = false,
-	Allocator allocator = mem) => @pool()
+	Allocator allocator = mem,
+	bool align = true,
+	LoftCapMode cap_start = FLAT,
+	LoftCapMode cap_end = FLAT) => @pool()
 {
 	if (sections.len < 2 || (closed_loop && sections.len < 3))
 	{
@@ -1502,10 +1699,12 @@ fn PolyMesh? build_loft(
 
 	Vec3d[][] cleaned = alloc::new_array(tmem, Vec3d[], sections.len);
 	sz target_m = 0;
+	bool all_equal = true;
 	foreach (i, sec : sections)
 	{
 		Vec3d[] ring = clean_closed_ring_3d(sec)!;
 		if (ring.len > (sz)MAX_BUILDER_SEGS) return INVALID_BUILDER_ARGS~;
+		if (i > 0 && ring.len != cleaned[0].len) all_equal = false;
 		if (ring.len > target_m) target_m = ring.len;
 		cleaned[i] = ring;
 	}
@@ -1516,7 +1715,18 @@ fn PolyMesh? build_loft(
 		resampled[i] = resample_ring_3d(ring, target_m)!;
 	}
 
-	return build_loft_core(resampled, closed_caps, closed_loop, true, allocator);
+	bool do_align = align || !all_equal;
+	return build_loft_core(
+		resampled,
+		closed_caps,
+		closed_loop,
+		do_align,
+		do_align,
+		cap_start,
+		cap_end,
+		{ 0, 0, 0 },
+		{ 0, 0, 0 },
+		allocator);
 }
 
 <*
@@ -1527,6 +1737,9 @@ fn PolyMesh? build_loft(
  @param axis : "Lofting axis (`Y`: XZ plane, `Z`: XY plane, `X`: ZY plane)"
  @param closed_caps : "Cap the first and last profiles"
  @param [&inout] allocator : "Allocator for the returned mesh"
+ @param align : "True to auto-align consecutive ring orientation/cyclic shift; false keeps exact index correspondence when ring sizes match"
+ @param cap_start : "Endcap style for the first profile when `closed_caps` is true"
+ @param cap_end : "Endcap style for the last profile when `closed_caps` is true"
 
  @return "Owned lofted mesh"
  @return? INVALID_BUILDER_ARGS
@@ -1536,7 +1749,10 @@ fn PolyMesh? build_loft_2d(
 	Vec2d[][] profiles,
 	Axis axis = Y,
 	bool closed_caps = true,
-	Allocator allocator = mem) => @pool()
+	Allocator allocator = mem,
+	bool align = true,
+	LoftCapMode cap_start = FLAT,
+	LoftCapMode cap_end = FLAT) => @pool()
 {
 	if (heights.len < 2 || heights.len != profiles.len)
 	{
@@ -1558,7 +1774,7 @@ fn PolyMesh? build_loft_2d(
 		sections[i] = ring;
 	}
 
-	return build_loft(sections, closed_caps, false, allocator);
+	return build_loft(sections, closed_caps, false, allocator, align, cap_start, cap_end);
 }
 
 // Parallel-transport unit normal `n_prev` from unit tangent `t_prev` onto `t_cur` via Rodrigues rotation.
@@ -1580,7 +1796,8 @@ fn Vec3d transport_normal(Vec3d n_prev, Vec3d t_prev, Vec3d t_cur) @local
 	Vec3d ortho = kmath::vec3d_safe_norm(n_rot - t_cur * t_cur.dot(n_rot));
 	if (ortho.length_sq() > 0.5) return ortho;
 
-	Vec3d ref = math::abs(t_cur.y) < 0.9 ? (Vec3d){ 0, 1, 0 } : (Vec3d){ 1, 0, 0 };
+	// Fallback uses +Y (or +Z when near vertical) so parallel transport stays X-mirror symmetric.
+	Vec3d ref = math::abs(t_cur.y) < 0.9 ? (Vec3d){ 0, 1, 0 } : (Vec3d){ 0, 0, 1 };
 	return kmath::vec3d_safe_norm(ref - t_cur * t_cur.dot(ref));
 }
 
@@ -1721,5 +1938,185 @@ fn PolyMesh? build_sweep(
 		rings[i] = ring;
 	}
 
-	return build_loft_core(rings, !closed, closed, false, allocator);
+	return build_loft_core(rings, !closed, closed, false, true, FLAT, FLAT, { 0, 0, 0 }, { 0, 0, 0 }, allocator);
+}
+
+<*
+ Build a variable-section 3D tubular solid along ordered `stations` with twist-free
+ parallel-transport frames seeded from world `+Y` (falling back to `+Z` when near vertical)
+ so left/right limbs and curved appendages stay mirror-symmetric across `X = 0`.
+
+ When `profile` is empty, generates a regular `segs`-sided ring (`3..64`) aligned with the
+ local frame axes (`segs = 4/6/8` get clean axis-aligned flat planes and X-mirror symmetry).
+ Otherwise scales `profile` by `(rx, rz)` at each station.
+
+ @param [in] stations : "Ordered 3D cross-section stations (`stations.len >= 2`, or `>= 3` when `closed_loop`)"
+ @param segs : "Regular cross-section segment count (`3..64`) used when `profile` is empty"
+ @param [in] profile : "Optional custom closed 2D cross-section polygon `[(px, pz), ...]`"
+ @param closed_caps : "Cap the start and end rings when `closed_loop` is false"
+ @param closed_loop : "Stitch the last station smoothly back to the first (`genus == 1`)"
+ @param cap_start : "Start endcap style (`FLAT`, `DOME`, or `POINT`)"
+ @param cap_end : "End endcap style (`FLAT`, `DOME`, or `POINT`)"
+ @param twist_deg : "Cumulative roll rotation in degrees applied smoothly along path arc length"
+ @param [&inout] allocator : "Allocator for the returned mesh"
+
+ @return "Owned tubular solid with outward CCW winding (watertight when `closed_caps || closed_loop`)"
+ @return? INVALID_BUILDER_ARGS
+*>
+fn PolyMesh? build_tube(
+	TubeStation[] stations,
+	int segs = 8,
+	Vec2d[] profile = {},
+	bool closed_caps = true,
+	bool closed_loop = false,
+	LoftCapMode cap_start = FLAT,
+	LoftCapMode cap_end = FLAT,
+	double twist_deg = 0.0,
+	Allocator allocator = mem) => @pool()
+{
+	if (!math::is_finite(twist_deg) || stations.len < 2)
+	{
+		return INVALID_BUILDER_ARGS~;
+	}
+
+	foreach (st : stations)
+	{
+		if (!kmath::is_finite_vec3d(st.pos)
+			|| !math::is_finite(st.rx) || st.rx <= BUILDER_EPS
+			|| !math::is_finite(st.rz) || st.rz <= BUILDER_EPS
+			|| !math::is_finite(st.roll_deg))
+		{
+			return INVALID_BUILDER_ARGS~;
+		}
+	}
+
+	Vec2d[] clean_prof;
+	if (profile.len > 0)
+	{
+		clean_prof = clean_closed_ring_2d(profile, false)!;
+		double area2 = ring_signed_area_2d(clean_prof);
+		if (math::abs(area2) <= EAR_MIN_AREA2 || clean_prof.len > (sz)MAX_BUILDER_SEGS)
+		{
+			return INVALID_BUILDER_ARGS~;
+		}
+		if (area2 < 0.0) reverse_vec2d(clean_prof);
+	}
+	else
+	{
+		if (segs < 3 || segs > MAX_TUBE_SEGS) return INVALID_BUILDER_ARGS~;
+		clean_prof = alloc::new_array(tmem, Vec2d, (sz)segs);
+		// Even segs shift by pi/segs for axis-aligned flats (4=box, 6=hex, 8=oct); odd segs start at +pi/2 for X-symmetry.
+		double theta0 = (segs % 2 == 0) ? (math::PI / (double)segs) : math::HALF_PI;
+		double step = (2.0 * math::PI) / (double)segs;
+		for (int k = 0; k < segs; k++)
+		{
+			double theta = theta0 + step * (double)k;
+			clean_prof[k] = { math::cos(theta), math::sin(theta) };
+		}
+	}
+
+	// Collapse consecutive coincident station positions (and closing duplicate for closed loops).
+	TubeStation[] sts = alloc::new_array(tmem, TubeStation, stations.len);
+	sz s_count = 0;
+	foreach (st : stations)
+	{
+		if (s_count > 0 && (st.pos - sts[s_count - 1].pos).length_sq() <= 1e-24) continue;
+		sts[s_count++] = st;
+	}
+	if (closed_loop && s_count > 2 && (sts[s_count - 1].pos - sts[0].pos).length_sq() <= 1e-20)
+	{
+		s_count--;
+	}
+	if (s_count < 2 || (closed_loop && s_count < 3)) return INVALID_BUILDER_ARGS~;
+	sts = sts[:s_count];
+
+	double[] arc_s = alloc::new_array(tmem, double, s_count);
+	arc_s[0] = 0.0;
+	for (sz i = 1; i < s_count; i++)
+	{
+		arc_s[i] = arc_s[i - 1] + (sts[i].pos - sts[i - 1].pos).length();
+	}
+	double total_len = closed_loop
+		? (arc_s[s_count - 1] + (sts[0].pos - sts[s_count - 1].pos).length())
+		: arc_s[s_count - 1];
+	if (total_len <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
+
+	Vec3d[] tangents = alloc::new_array(tmem, Vec3d, s_count);
+	for (sz i = 0; i < s_count; i++)
+	{
+		if (!closed_loop && i == 0)
+		{
+			tangents[i] = kmath::vec3d_safe_norm(sts[1].pos - sts[0].pos);
+		}
+		else if (!closed_loop && i == s_count - 1)
+		{
+			tangents[i] = kmath::vec3d_safe_norm(sts[s_count - 1].pos - sts[s_count - 2].pos);
+		}
+		else
+		{
+			Vec3d d0 = kmath::vec3d_safe_norm(sts[i].pos - sts[(i + s_count - 1) % s_count].pos);
+			Vec3d d1 = kmath::vec3d_safe_norm(sts[(i + 1) % s_count].pos - sts[i].pos);
+			Vec3d avg = kmath::vec3d_safe_norm(d0 + d1);
+			tangents[i] = avg.length_sq() > 0.5 ? avg : d1;
+		}
+		if (tangents[i].length_sq() < 0.5) return INVALID_BUILDER_ARGS~;
+	}
+
+	// Build X-mirror-symmetric right-handed frame `(u_dir, v_dir, tangent)` seeded from +Y (or +Z when vertical).
+	Vec3d[] u_dirs = alloc::new_array(tmem, Vec3d, s_count);
+	Vec3d[] v_dirs = alloc::new_array(tmem, Vec3d, s_count);
+
+	Vec3d ref = math::abs(tangents[0].y) < 0.9 ? (Vec3d){ 0, 1, 0 } : (Vec3d){ 0, 0, 1 };
+	v_dirs[0] = kmath::vec3d_safe_norm(ref - tangents[0] * tangents[0].dot(ref));
+	u_dirs[0] = v_dirs[0].cross(tangents[0]);
+
+	for (sz i = 1; i < s_count; i++)
+	{
+		v_dirs[i] = transport_normal(v_dirs[i - 1], tangents[i - 1], tangents[i]);
+		u_dirs[i] = v_dirs[i].cross(tangents[i]);
+	}
+
+	double holonomy = 0.0;
+	if (closed_loop)
+	{
+		Vec3d v_back = transport_normal(v_dirs[s_count - 1], tangents[s_count - 1], tangents[0]);
+		double cos_d = math::clamp(v_back.dot(v_dirs[0]), -1.0, 1.0);
+		double sin_d = (v_back.cross(v_dirs[0])).dot(tangents[0]);
+		holonomy = math::atan2(sin_d, cos_d);
+	}
+
+	double twist_rad = kmath::deg_to_rad(twist_deg);
+	sz m = clean_prof.len;
+	Vec3d[][] rings = alloc::new_array(tmem, Vec3d[], s_count);
+
+	for (sz i = 0; i < s_count; i++)
+	{
+		TubeStation st = sts[i];
+		double t = arc_s[i] / total_len;
+		double rot = twist_rad * t + holonomy * t + kmath::deg_to_rad(st.roll_deg);
+		double cr = math::cos(rot);
+		double sr = math::sin(rot);
+
+		Vec3d u = u_dirs[i] * cr + v_dirs[i] * sr;
+		Vec3d v = v_dirs[i] * cr - u_dirs[i] * sr;
+
+		Vec3d[] ring = alloc::new_array(tmem, Vec3d, m);
+		for (sz k = 0; k < m; k++)
+		{
+			ring[k] = st.pos + u * (clean_prof[k].x * st.rx) + v * (clean_prof[k].y * st.rz);
+		}
+		rings[i] = ring;
+	}
+
+	return build_loft_core(
+		rings,
+		closed_caps,
+		closed_loop,
+		false,
+		true,
+		cap_start,
+		cap_end,
+		-tangents[0],
+		tangents[s_count - 1],
+		allocator);
 }

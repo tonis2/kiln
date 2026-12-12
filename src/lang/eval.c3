@@ -2316,6 +2316,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "lathe":
 		case "loft":
 		case "sweep":
+		case "tube":
 		case "load":
 			return self.eval_builder_builtin(prog, e, args, piped);
 
@@ -6098,7 +6099,13 @@ fn void? EvalCtx.collect_merge_meshes(&self, Value* v, List {PolyMesh}* out_mesh
 			*first_pivot = v.pivot_set;
 			*have_first = true;
 		}
-		out_meshes.push(v.mesh.clone(self.ev.allocator));
+		PolyMesh cloned = v.mesh.clone(self.ev.allocator);
+		if (!v.smooth_set)
+		{
+			cloned.smooth_shading = self.ev.scene.default_smooth;
+			cloned.smooth_angle_deg = self.ev.scene.default_smooth_angle;
+		}
+		out_meshes.push(cloned);
 		return;
 	}
 	if (v.kind == LIST || v.kind == TUPLE)
@@ -6403,9 +6410,72 @@ fn Value? EvalCtx.eval_op_collider(&self, Program* prog, Expr e, Value* target, 
 	return out;
 }
 
+fn void? EvalCtx.parse_smooth_mesh_args(
+	&self,
+	Program* prog,
+	CallArg[] args,
+	sz line,
+	sz col,
+	double* angle_out,
+	bool* has_faces_out,
+	FaceSelector* faces_out)
+{
+	double angle = 35.0;
+	bool has_faces = false;
+	FaceSelector faces_sel;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "faces" || (arg.name.len == 0 && pos == 1))
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			has_faces = true;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 0)
+			{
+				angle = self.expect_num(&v, arg.line, arg.col, "smooth angle")!;
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "smooth() accepts at most 2 arguments (angle=35, faces=...)");
+				return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else if (arg.name == "angle")
+		{
+			angle = self.expect_num(&v, arg.line, arg.col, "smooth angle")!;
+		}
+		else
+		{
+			self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'smooth'", arg.name);
+			return EVAL_ERROR~;
+		}
+	}
+
+	if (angle < 0.0 || angle > 180.0)
+	{
+		self.set_error(line, col, "smooth() angle must be in [0, 180] degrees");
+		return EVAL_ERROR~;
+	}
+
+	*angle_out = angle;
+	*has_faces_out = has_faces;
+	*faces_out = faces_sel;
+}
+
 fn Value? EvalCtx.eval_op_smooth(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
 {
 	double angle = 35.0;
+	bool has_faces = false;
+	FaceSelector faces_sel;
 
 	if (piped != null)
 	{
@@ -6414,32 +6484,18 @@ fn Value? EvalCtx.eval_op_smooth(&self, Program* prog, Expr e, CallArg[] args, V
 			self.set_error(e.line, e.col, "smooth() pipe target must be a mesh");
 			return EVAL_ERROR~;
 		}
-		if (args.len > 1)
-		{
-			self.set_error(e.line, e.col, "smooth() accepts at most 1 argument (angle=35)");
-			return EVAL_ERROR~;
-		}
-		if (args.len == 1)
-		{
-			if (args[0].name.len > 0 && args[0].name != "angle")
-			{
-				self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'smooth'", args[0].name);
-				return EVAL_ERROR~;
-			}
-			Value v = self.eval_expr(prog, args[0].value)!;
-			defer v.free();
-			angle = self.expect_num(&v, args[0].line, args[0].col, "smooth angle")!;
-		}
-		if (angle < 0.0 || angle > 180.0)
-		{
-			self.set_error(e.line, e.col, "smooth() angle must be in [0, 180] degrees");
-			return EVAL_ERROR~;
-		}
+		self.parse_smooth_mesh_args(prog, args, e.line, e.col, &angle, &has_faces, &faces_sel)!;
 		Value out = *piped;
 		*piped = {};
-		out.mesh.smooth_shading = true;
-		out.mesh.smooth_angle_deg = (float)angle;
-		out.smooth_set = true;
+		if (has_faces)
+		{
+			mesh::op_set_faces_smooth(out.mesh, faces_sel, (float)angle);
+		}
+		else
+		{
+			out.mesh.set_smooth((float)angle);
+			out.smooth_set = true;
+		}
 		return out;
 	}
 
@@ -6449,30 +6505,16 @@ fn Value? EvalCtx.eval_op_smooth(&self, Program* prog, Expr e, CallArg[] args, V
 		defer first.free();
 		if (first.kind == MESH)
 		{
-			if (args.len > 2)
+			self.parse_smooth_mesh_args(prog, args[1..], e.line, e.col, &angle, &has_faces, &faces_sel)!;
+			if (has_faces)
 			{
-				self.set_error(e.line, e.col, "smooth(mesh, angle=35) accepts at most 2 arguments");
-				return EVAL_ERROR~;
+				mesh::op_set_faces_smooth(first.mesh, faces_sel, (float)angle);
 			}
-			if (args.len == 2)
+			else
 			{
-				if (args[1].name.len > 0 && args[1].name != "angle")
-				{
-					self.set_errorf(args[1].line, args[1].col, "Unknown keyword argument '%s' for 'smooth'", args[1].name);
-					return EVAL_ERROR~;
-				}
-				Value av = self.eval_expr(prog, args[1].value)!;
-				defer av.free();
-				angle = self.expect_num(&av, args[1].line, args[1].col, "smooth angle")!;
+				first.mesh.set_smooth((float)angle);
+				first.smooth_set = true;
 			}
-			if (angle < 0.0 || angle > 180.0)
-			{
-				self.set_error(e.line, e.col, "smooth() angle must be in [0, 180] degrees");
-				return EVAL_ERROR~;
-			}
-			first.mesh.smooth_shading = true;
-			first.mesh.smooth_angle_deg = (float)angle;
-			first.smooth_set = true;
 			Value out = first;
 			first = {};
 			return out;
@@ -6480,13 +6522,18 @@ fn Value? EvalCtx.eval_op_smooth(&self, Program* prog, Expr e, CallArg[] args, V
 
 		if (args.len > 1)
 		{
-			self.set_error(e.line, e.col, "smooth() accepts at most 1 argument (angle=35)");
+			self.set_error(e.line, e.col, "smooth() accepts at most 1 argument (angle=35) without a mesh");
 			return EVAL_ERROR~;
 		}
 		angle = self.expect_num(&first, args[0].line, args[0].col, "smooth angle")!;
 	}
 	else if (args.len == 1)
 	{
+		if (args[0].name == "faces")
+		{
+			self.set_error(args[0].line, args[0].col, "smooth(faces=...) requires a mesh target");
+			return EVAL_ERROR~;
+		}
 		if (args[0].name != "angle")
 		{
 			self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'smooth'", args[0].name);
@@ -6498,7 +6545,7 @@ fn Value? EvalCtx.eval_op_smooth(&self, Program* prog, Expr e, CallArg[] args, V
 	}
 	else if (args.len > 1)
 	{
-		self.set_error(e.line, e.col, "smooth() accepts at most 1 argument (angle=35)");
+		self.set_error(e.line, e.col, "smooth() accepts at most 1 argument (angle=35) without a mesh");
 		return EVAL_ERROR~;
 	}
 
@@ -6514,7 +6561,6 @@ fn Value? EvalCtx.eval_op_smooth(&self, Program* prog, Expr e, CallArg[] args, V
 
 fn Value? EvalCtx.eval_op_flat(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
 {
-	self.reject_kwargs(args, "flat")!;
 	if (piped != null)
 	{
 		if (piped.kind != MESH)
@@ -6522,41 +6568,93 @@ fn Value? EvalCtx.eval_op_flat(&self, Program* prog, Expr e, CallArg[] args, Val
 			self.set_error(e.line, e.col, "flat() pipe target must be a mesh");
 			return EVAL_ERROR~;
 		}
-		if (args.len != 0)
+		if (args.len > 1)
 		{
-			self.set_error(e.line, e.col, "flat() takes no extra arguments when piped");
+			self.set_error(e.line, e.col, "flat() accepts at most 1 argument (faces=...) when piped");
 			return EVAL_ERROR~;
+		}
+		bool has_faces = false;
+		FaceSelector faces_sel;
+		if (args.len == 1)
+		{
+			if (args[0].name.len > 0 && args[0].name != "faces")
+			{
+				self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'flat'", args[0].name);
+				return EVAL_ERROR~;
+			}
+			faces_sel = self.parse_face_selector_arg(prog, args[0].value, args[0].line, args[0].col)!;
+			has_faces = true;
 		}
 		Value out = *piped;
 		*piped = {};
-		out.mesh.smooth_shading = false;
-		out.smooth_set = true;
+		if (has_faces)
+		{
+			mesh::op_set_faces_flat(out.mesh, faces_sel);
+		}
+		else
+		{
+			out.mesh.set_flat();
+			out.smooth_set = true;
+		}
 		return out;
 	}
 
-	if (args.len == 1)
+	if (args.len == 0)
 	{
-		Value target = self.eval_expr(prog, args[0].value)!;
-		defer target.free();
-		if (target.kind != MESH)
+		self.ev.scene.default_smooth = false;
+		return val_none();
+	}
+
+	if (args[0].name.len > 0)
+	{
+		if (args[0].name == "faces")
 		{
-			self.set_error(args[0].line, args[0].col, "flat() argument must be a mesh");
+			self.set_error(args[0].line, args[0].col, "flat(faces=...) requires a mesh target");
 			return EVAL_ERROR~;
 		}
-		target.mesh.smooth_shading = false;
-		target.smooth_set = true;
-		Value out = target;
-		target = {};
-		return out;
-	}
-	if (args.len > 1)
-	{
-		self.set_error(e.line, e.col, "flat() takes 0 arguments (or 1 mesh)");
+		self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'flat'", args[0].name);
 		return EVAL_ERROR~;
 	}
 
-	self.ev.scene.default_smooth = false;
-	return val_none();
+	if (args.len > 2)
+	{
+		self.set_error(e.line, e.col, "flat() accepts at most 2 arguments (mesh, faces=...)");
+		return EVAL_ERROR~;
+	}
+
+	Value target = self.eval_expr(prog, args[0].value)!;
+	defer target.free();
+	if (target.kind != MESH)
+	{
+		self.set_error(args[0].line, args[0].col, "flat() first argument must be a mesh");
+		return EVAL_ERROR~;
+	}
+
+	bool has_faces = false;
+	FaceSelector faces_sel;
+	if (args.len == 2)
+	{
+		if (args[1].name.len > 0 && args[1].name != "faces")
+		{
+			self.set_errorf(args[1].line, args[1].col, "Unknown keyword argument '%s' for 'flat'", args[1].name);
+			return EVAL_ERROR~;
+		}
+		faces_sel = self.parse_face_selector_arg(prog, args[1].value, args[1].line, args[1].col)!;
+		has_faces = true;
+	}
+
+	if (has_faces)
+	{
+		mesh::op_set_faces_flat(target.mesh, faces_sel);
+	}
+	else
+	{
+		target.mesh.set_flat();
+		target.smooth_set = true;
+	}
+	Value out = target;
+	target = {};
+	return out;
 }
 
 fn bool? EvalCtx.try_compile_inline_tex_mat(
@@ -7126,6 +7224,7 @@ fn Value? EvalCtx.eval_builder_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "lathe":     return self.eval_builder_lathe(prog, e, args);
 		case "loft":      return self.eval_builder_loft(prog, e, args);
 		case "sweep":     return self.eval_builder_sweep(prog, e, args);
+		case "tube":      return self.eval_builder_tube(prog, e, args);
 		case "load":      return self.eval_builder_load(prog, e, args);
 		default:          return EVAL_ERROR~;
 	}
@@ -7468,6 +7567,25 @@ fn Value? EvalCtx.eval_builder_lathe(&self, Program* prog, Expr e, CallArg[] arg
 	return val_mesh(m, self.ev.allocator);
 }
 
+fn mesh::LoftCapMode? EvalCtx.parse_loft_cap_arg(&self, Program* prog, ExprId eid, sz line, sz col, String fn_name)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try mode = mesh::parse_loft_cap_mode(arg.name)) return mode;
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (try mode = mesh::parse_loft_cap_mode(v.str)) return mode;
+		self.set_errorf(line, col, "Unknown %s cap mode '%s' (expected 'flat', 'dome', or 'point')", fn_name, v.str);
+		return EVAL_ERROR~;
+	}
+	self.set_errorf(line, col, "%s() cap mode must be 'flat', 'dome', or 'point'", fn_name);
+	return EVAL_ERROR~;
+}
+
 fn Value? EvalCtx.eval_builder_loft(&self, Program* prog, Expr e, CallArg[] args) => @pool()
 {
 	Value sections_val;
@@ -7475,6 +7593,12 @@ fn Value? EvalCtx.eval_builder_loft(&self, Program* prog, Expr e, CallArg[] args
 	bool has_sections = false;
 	bool closed_caps = true;
 	bool closed_loop = false;
+	bool align = true;
+	mesh::LoftCapMode cap_both = FLAT;
+	bool has_cap_start = false;
+	mesh::LoftCapMode cap_start_override = FLAT;
+	bool has_cap_end = false;
+	mesh::LoftCapMode cap_end_override = FLAT;
 	Axis axis = Y;
 	sz pos = 0;
 
@@ -7484,6 +7608,23 @@ fn Value? EvalCtx.eval_builder_loft(&self, Program* prog, Expr e, CallArg[] args
 		{
 			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
 			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if (arg.name == "cap")
+		{
+			cap_both = self.parse_loft_cap_arg(prog, arg.value, arg.line, arg.col, "loft")!;
+			continue;
+		}
+		if (arg.name == "cap_start")
+		{
+			cap_start_override = self.parse_loft_cap_arg(prog, arg.value, arg.line, arg.col, "loft")!;
+			has_cap_start = true;
+			continue;
+		}
+		if (arg.name == "cap_end")
+		{
+			cap_end_override = self.parse_loft_cap_arg(prog, arg.value, arg.line, arg.col, "loft")!;
+			has_cap_end = true;
 			continue;
 		}
 		if ((arg.name.len == 0 && pos == 0) || arg.name == "sections")
@@ -7504,7 +7645,7 @@ fn Value? EvalCtx.eval_builder_loft(&self, Program* prog, Expr e, CallArg[] args
 				case 1: closed_caps = self.expect_bool(&v, arg.line, arg.col, "loft closed_caps")!;
 				case 2: closed_loop = self.expect_bool(&v, arg.line, arg.col, "loft closed_loop")!;
 				default:
-					self.set_error(arg.line, arg.col, "loft() accepts at most 4 arguments (sections, closed_caps=true, closed_loop=false, axis=y)");
+					self.set_error(arg.line, arg.col, "loft() accepts at most 4 positional arguments (sections, closed_caps=true, closed_loop=false, axis=y)");
 					return EVAL_ERROR~;
 			}
 			pos++;
@@ -7517,6 +7658,8 @@ fn Value? EvalCtx.eval_builder_loft(&self, Program* prog, Expr e, CallArg[] args
 					closed_caps = self.expect_bool(&v, arg.line, arg.col, "loft closed_caps")!;
 				case "closed_loop": case "loop": case "closed":
 					closed_loop = self.expect_bool(&v, arg.line, arg.col, "loft closed_loop")!;
+				case "align":
+					align = self.expect_bool(&v, arg.line, arg.col, "loft align")!;
 				default:
 					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'loft'", arg.name);
 					return EVAL_ERROR~;
@@ -7529,6 +7672,9 @@ fn Value? EvalCtx.eval_builder_loft(&self, Program* prog, Expr e, CallArg[] args
 		self.set_error(e.line, e.col, "loft() requires a list of at least 2 cross-sections");
 		return EVAL_ERROR~;
 	}
+
+	mesh::LoftCapMode cap_start = has_cap_start ? cap_start_override : cap_both;
+	mesh::LoftCapMode cap_end = has_cap_end ? cap_end_override : cap_both;
 
 	sz count = sections_val.elems.len();
 	Value* first = sections_val.elems.get_ref(0);
@@ -7556,7 +7702,9 @@ fn Value? EvalCtx.eval_builder_loft(&self, Program* prog, Expr e, CallArg[] args
 			profiles[i] = ring.array_view();
 		}
 
-		PolyMesh? m = mesh::build_loft_2d(heights, profiles, axis, closed_caps, self.ev.allocator);
+		PolyMesh? m = mesh::build_loft_2d(
+			heights, profiles, axis, closed_caps, self.ev.allocator,
+			align: align, cap_start: cap_start, cap_end: cap_end);
 		if (catch m)
 		{
 			self.set_error(e.line, e.col, "loft() received invalid or degenerate 2D cross-sections");
@@ -7574,7 +7722,9 @@ fn Value? EvalCtx.eval_builder_loft(&self, Program* prog, Expr e, CallArg[] args
 		rings[i] = ring.array_view();
 	}
 
-	PolyMesh? m = mesh::build_loft(rings, closed_caps, closed_loop, self.ev.allocator);
+	PolyMesh? m = mesh::build_loft(
+		rings, closed_caps, closed_loop, self.ev.allocator,
+		align: align, cap_start: cap_start, cap_end: cap_end);
 	if (catch m)
 	{
 		self.set_error(e.line, e.col, "loft() received invalid or degenerate 3D cross-sections");
@@ -7655,6 +7805,174 @@ fn Value? EvalCtx.eval_builder_sweep(&self, Program* prog, Expr e, CallArg[] arg
 	if (catch m)
 	{
 		self.set_error(e.line, e.col, "sweep() received invalid profile, path, scale_end, or twist");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn void? EvalCtx.parse_tube_radii(&self, Value* r_val, sz line, sz col, double* rx_out, double* rz_out)
+{
+	if (r_val.kind == NUMBER)
+	{
+		double r = self.expect_num(r_val, line, col, "tube radius")!;
+		*rx_out = r;
+		*rz_out = r;
+		return;
+	}
+	if ((r_val.kind == TUPLE || r_val.kind == LIST) && r_val.elems.len() == 2)
+	{
+		*rx_out = self.expect_num(r_val.elems.get_ref(0), line, col, "tube rx")!;
+		*rz_out = self.expect_num(r_val.elems.get_ref(1), line, col, "tube rz")!;
+		return;
+	}
+	self.set_error(line, col, "tube() station radius must be a positive number r or 2-tuple (rx, rz)");
+	return EVAL_ERROR~;
+}
+
+fn Value? EvalCtx.eval_builder_tube(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	Value sections_val;
+	defer sections_val.free();
+	bool has_sections = false;
+	int segs = 8;
+	List {Vec2d} profile;
+	profile.tinit();
+	bool closed_caps = true;
+	bool closed_loop = false;
+	mesh::LoftCapMode cap_both = FLAT;
+	bool has_cap_start = false;
+	mesh::LoftCapMode cap_start_override = FLAT;
+	bool has_cap_end = false;
+	mesh::LoftCapMode cap_end_override = FLAT;
+	double twist = 0.0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 5) || arg.name == "cap")
+		{
+			cap_both = self.parse_loft_cap_arg(prog, arg.value, arg.line, arg.col, "tube")!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if (arg.name == "cap_start")
+		{
+			cap_start_override = self.parse_loft_cap_arg(prog, arg.value, arg.line, arg.col, "tube")!;
+			has_cap_start = true;
+			continue;
+		}
+		if (arg.name == "cap_end")
+		{
+			cap_end_override = self.parse_loft_cap_arg(prog, arg.value, arg.line, arg.col, "tube")!;
+			has_cap_end = true;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "sections" || arg.name == "stations" || arg.name == "path")
+		{
+			sections_val.free();
+			sections_val = self.eval_expr(prog, arg.value)!;
+			has_sections = true;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 1: segs = self.expect_int(&v, arg.line, arg.col, "tube segs")!;
+				case 2: self.expect_vec2_list(&v, arg.line, arg.col, "tube profile", &profile)!;
+				case 3: closed_caps = self.expect_bool(&v, arg.line, arg.col, "tube closed_caps")!;
+				case 4: closed_loop = self.expect_bool(&v, arg.line, arg.col, "tube closed_loop")!;
+				case 6: twist = self.expect_num(&v, arg.line, arg.col, "tube twist")!;
+				default:
+					self.set_error(arg.line, arg.col, "tube() accepts at most 7 positional arguments (sections, segs=8, profile=[], closed_caps=true, closed_loop=false, cap='flat', twist=0.0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "segs": case "segments":
+					segs = self.expect_int(&v, arg.line, arg.col, "tube segs")!;
+				case "profile":
+					self.expect_vec2_list(&v, arg.line, arg.col, "tube profile", &profile)!;
+				case "closed_caps": case "caps":
+					closed_caps = self.expect_bool(&v, arg.line, arg.col, "tube closed_caps")!;
+				case "closed_loop": case "loop": case "closed":
+					closed_loop = self.expect_bool(&v, arg.line, arg.col, "tube closed_loop")!;
+				case "twist": case "twist_deg":
+					twist = self.expect_num(&v, arg.line, arg.col, "tube twist")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'tube'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_sections || (sections_val.kind != LIST && sections_val.kind != TUPLE) || sections_val.elems.len() < 2)
+	{
+		self.set_error(e.line, e.col, "tube() requires a list of at least 2 stations");
+		return EVAL_ERROR~;
+	}
+
+	sz n = sections_val.elems.len();
+	mesh::TubeStation[] stations = alloc::new_array(tmem, mesh::TubeStation, n);
+	for (sz i = 0; i < n; i++)
+	{
+		Value* item = sections_val.elems.get_ref(i);
+		if (item.kind != TUPLE && item.kind != LIST)
+		{
+			self.set_error(e.line, e.col, "tube() stations must be (pos, r), (pos, (rx, rz)), (pos, r|(rx, rz), roll_deg), or (x, y, z, r)");
+			return EVAL_ERROR~;
+		}
+		sz ilen = item.elems.len();
+		Vec3d st_pos;
+		double rx;
+		double rz;
+		double roll_deg = 0.0;
+
+		if (ilen == 2)
+		{
+			st_pos = self.expect_vec3(item.elems.get_ref(0), e.line, e.col, "tube station pos")!;
+			self.parse_tube_radii(item.elems.get_ref(1), e.line, e.col, &rx, &rz)!;
+		}
+		else if (ilen == 3)
+		{
+			st_pos = self.expect_vec3(item.elems.get_ref(0), e.line, e.col, "tube station pos")!;
+			self.parse_tube_radii(item.elems.get_ref(1), e.line, e.col, &rx, &rz)!;
+			roll_deg = self.expect_num(item.elems.get_ref(2), e.line, e.col, "tube station roll")!;
+		}
+		else if (ilen == 4)
+		{
+			double x = self.expect_num(item.elems.get_ref(0), e.line, e.col, "tube station x")!;
+			double y = self.expect_num(item.elems.get_ref(1), e.line, e.col, "tube station y")!;
+			double z = self.expect_num(item.elems.get_ref(2), e.line, e.col, "tube station z")!;
+			st_pos = { x, y, z };
+			self.parse_tube_radii(item.elems.get_ref(3), e.line, e.col, &rx, &rz)!;
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "tube() stations must be (pos, r), (pos, (rx, rz)), (pos, r|(rx, rz), roll_deg), or (x, y, z, r)");
+			return EVAL_ERROR~;
+		}
+
+		stations[i] = { .pos = st_pos, .rx = rx, .rz = rz, .roll_deg = roll_deg };
+	}
+
+	mesh::LoftCapMode cap_start = has_cap_start ? cap_start_override : cap_both;
+	mesh::LoftCapMode cap_end = has_cap_end ? cap_end_override : cap_both;
+
+	PolyMesh? m = mesh::build_tube(
+		stations, segs, profile.array_view(), closed_caps, closed_loop,
+		cap_start, cap_end, twist, self.ev.allocator);
+	if (catch m)
+	{
+		self.set_error(e.line, e.col, "tube() received invalid stations, radii, segs (3..64), profile, or twist");
 		return EVAL_ERROR~;
 	}
 	return val_mesh(m, self.ev.allocator);

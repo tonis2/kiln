@@ -105,12 +105,22 @@ fn String ColliderMode.label(self)
 	}
 }
 
+<* Per-face normal shading override (`INHERIT` uses `PolyMesh.smooth_shading` / `smooth_angle_deg`). *>
+enum FaceSmoothMode : char
+{
+	INHERIT,
+	FLAT,
+	SMOOTH,
+}
+
 <* One polygon face slicing `PolyMesh.face_verts[start:count]`. *>
 struct Face
 {
-	sz start;        // first index in `PolyMesh.face_verts`
-	sz count;        // vertex count (>= 3)
-	MatId material;  // material slot for this face
+	sz start;                   // first index in `PolyMesh.face_verts`
+	sz count;                   // vertex count (>= 3)
+	MatId material;             // material slot for this face
+	FaceSmoothMode smooth_mode; // per-face shading override (`INHERIT` falls back to mesh settings)
+	float smooth_angle_deg;     // crease angle in degrees when `smooth_mode == SMOOTH`
 }
 
 <* Single key-value entry stored inside `NodeExtras`. *>
@@ -402,13 +412,26 @@ fn uint PolyMesh.add_vert(&self, Vec3d p)
  @param [&inout] self : "Target mesh"
  @param [in] indices : "CCW vertex indices (`indices.len >= 3`)"
  @param mat : "Material slot id"
+ @param smooth_mode : "Optional per-face shading override (`INHERIT` uses mesh settings)"
+ @param smooth_angle_deg : "Per-face crease angle in degrees when `smooth_mode == SMOOTH`"
  @require indices.len >= 3 : "Face needs at least three vertices"
 *>
-fn void PolyMesh.add_face(&self, uint[] indices, MatId mat = 0)
+fn void PolyMesh.add_face(
+	&self,
+	uint[] indices,
+	MatId mat = 0,
+	FaceSmoothMode smooth_mode = INHERIT,
+	float smooth_angle_deg = 0.0f)
 {
 	sz start = self.face_verts.len();
 	self.face_verts.push_all(indices);
-	self.faces.push({ .start = start, .count = indices.len, .material = mat });
+	self.faces.push({
+		.start = start,
+		.count = indices.len,
+		.material = mat,
+		.smooth_mode = smooth_mode,
+		.smooth_angle_deg = smooth_angle_deg,
+	});
 }
 
 <*
@@ -507,6 +530,142 @@ fn void PolyMesh.set_material(&self, MatId mat)
 }
 
 <*
+ Return true when `face_idx` uses smooth shading, honoring per-face overrides.
+ @param [&in] self : "Mesh to query"
+ @param face_idx : "Face index"
+ @require face_idx >= 0 && face_idx < self.faces.len() : "Face index out of range"
+ @return "True when smooth-shaded"
+*>
+fn bool PolyMesh.face_is_smooth(&self, sz face_idx) @inline
+{
+	switch (self.faces[face_idx].smooth_mode)
+	{
+		case INHERIT: return self.smooth_shading;
+		case FLAT:    return false;
+		case SMOOTH:  return true;
+	}
+}
+
+<*
+ Return the effective crease threshold angle in degrees for `face_idx` (`0` when flat).
+ @param [&in] self : "Mesh to query"
+ @param face_idx : "Face index"
+ @require face_idx >= 0 && face_idx < self.faces.len() : "Face index out of range"
+ @return "Effective crease angle in degrees"
+*>
+fn float PolyMesh.face_smooth_angle(&self, sz face_idx) @inline
+{
+	Face f = self.faces[face_idx];
+	switch (f.smooth_mode)
+	{
+		case INHERIT: return self.smooth_shading ? self.smooth_angle_deg : 0.0f;
+		case FLAT:    return 0.0f;
+		case SMOOTH:  return f.smooth_angle_deg;
+	}
+}
+
+<*
+ Resolve `f`'s effective shading override when copying from `self` into a destination mesh
+ with mesh-level defaults `(dst_smooth, dst_angle)`.
+ @param [&in] self : "Source mesh owning `f`"
+ @param f : "Source face"
+ @param dst_smooth : "Destination mesh `smooth_shading`"
+ @param dst_angle : "Destination mesh `smooth_angle_deg`"
+ @param [&out] out_mode : "Resolved `FaceSmoothMode`"
+ @param [&out] out_angle : "Resolved smooth angle in degrees"
+*>
+fn void PolyMesh.resolve_face_shading(
+	&self,
+	Face f,
+	bool dst_smooth,
+	float dst_angle,
+	FaceSmoothMode* out_mode,
+	float* out_angle) @inline
+{
+	if (f.smooth_mode != INHERIT)
+	{
+		*out_mode = f.smooth_mode;
+		*out_angle = f.smooth_angle_deg;
+		return;
+	}
+	if (self.smooth_shading == dst_smooth && (!self.smooth_shading || self.smooth_angle_deg == dst_angle))
+	{
+		*out_mode = INHERIT;
+		*out_angle = 0.0f;
+		return;
+	}
+	*out_mode = self.smooth_shading ? SMOOTH : FLAT;
+	*out_angle = self.smooth_shading ? self.smooth_angle_deg : 0.0f;
+}
+
+<*
+ Set whole-mesh shading to flat and stamp every face as `FLAT` so shading survives merges.
+ @param [&inout] self : "Target mesh"
+*>
+fn void PolyMesh.set_flat(&self)
+{
+	self.smooth_shading = false;
+	foreach (&f : self.faces)
+	{
+		f.smooth_mode = FLAT;
+		f.smooth_angle_deg = 0.0f;
+	}
+}
+
+<*
+ Set whole-mesh shading to smooth at `angle_deg` and stamp every face as `SMOOTH` so shading survives merges.
+ @param [&inout] self : "Target mesh"
+ @param angle_deg : "Crease threshold angle in degrees (`0..180`)"
+ @require math::is_finite(angle_deg) && angle_deg >= 0.0f && angle_deg <= 180.0f : "Smooth angle out of range"
+*>
+fn void PolyMesh.set_smooth(&self, float angle_deg = 35.0f)
+{
+	self.smooth_shading = true;
+	self.smooth_angle_deg = angle_deg;
+	foreach (&f : self.faces)
+	{
+		f.smooth_mode = SMOOTH;
+		f.smooth_angle_deg = angle_deg;
+	}
+}
+
+<*
+ Stamp the indexed faces as flat-shaded without altering unselected faces or mesh defaults.
+ @param [&inout] self : "Target mesh"
+ @param [in] faces : "Face indices to mark flat"
+*>
+fn void PolyMesh.set_flat_faces(&self, sz[] faces)
+{
+	foreach (fi : faces)
+	{
+		if (fi >= 0 && fi < self.faces.len())
+		{
+			self.faces[fi].smooth_mode = FLAT;
+			self.faces[fi].smooth_angle_deg = 0.0f;
+		}
+	}
+}
+
+<*
+ Stamp the indexed faces as smooth-shaded at `angle_deg` without altering unselected faces or mesh defaults.
+ @param [&inout] self : "Target mesh"
+ @param [in] faces : "Face indices to mark smooth"
+ @param angle_deg : "Crease threshold angle in degrees (`0..180`)"
+ @require math::is_finite(angle_deg) && angle_deg >= 0.0f && angle_deg <= 180.0f : "Smooth angle out of range"
+*>
+fn void PolyMesh.set_smooth_faces(&self, sz[] faces, float angle_deg = 35.0f)
+{
+	foreach (fi : faces)
+	{
+		if (fi >= 0 && fi < self.faces.len())
+		{
+			self.faces[fi].smooth_mode = SMOOTH;
+			self.faces[fi].smooth_angle_deg = angle_deg;
+		}
+	}
+}
+
+<*
  Reverse every face's vertex loop (flips inward/outward winding).
  @param [&inout] self : "Target mesh"
 *>
@@ -575,7 +734,16 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 				self.uvs.push(other.uvs[f.start + i]);
 			}
 		}
-		self.faces.push({ .start = start, .count = f.count, .material = f.material });
+		FaceSmoothMode sm;
+		float sa;
+		other.resolve_face_shading(f, self.smooth_shading, self.smooth_angle_deg, &sm, &sa);
+		self.faces.push({
+			.start = start,
+			.count = f.count,
+			.material = f.material,
+			.smooth_mode = sm,
+			.smooth_angle_deg = sa,
+		});
 	}
 }
 
@@ -693,7 +861,13 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 		sz start = new_fverts.len();
 		new_fverts.push_all(scratch.array_view());
 		if (has_uvs) new_uvs.push_all(scratch_uv.array_view());
-		new_faces.push({ .start = start, .count = scratch.len(), .material = f.material });
+		new_faces.push({
+			.start = start,
+			.count = scratch.len(),
+			.material = f.material,
+			.smooth_mode = f.smooth_mode,
+			.smooth_angle_deg = f.smooth_angle_deg,
+		});
 	}
 
 	self.verts.clear();
@@ -755,19 +929,32 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 	bool has_uvs = self.uvs.len() == self.face_verts.len() && self.uvs.len() > 0;
 	sz face_count = self.faces.len();
 
-	// Precompute face normals once in scratch memory.
+	// Precompute face normals and effective per-face shading once in scratch memory.
 	Vec3d[] fnormals = alloc::new_array(tmem, Vec3d, face_count);
-	for (sz fi = 0; fi < face_count; fi++) fnormals[fi] = self.face_normal(fi);
+	bool[] face_smooth = alloc::new_array(tmem, bool, face_count);
+	double[] face_cos = alloc::new_array(tmem, double, face_count);
+	bool any_smooth = false;
+	for (sz fi = 0; fi < face_count; fi++)
+	{
+		fnormals[fi] = self.face_normal(fi);
+		bool sm = self.face_is_smooth(fi);
+		face_smooth[fi] = sm;
+		if (sm)
+		{
+			any_smooth = true;
+			double ang = math::clamp((double)self.face_smooth_angle(fi), 0.0, 180.0);
+			face_cos[fi] = math::cos(kmath::deg_to_rad(ang));
+		}
+	}
 
-	// For smooth shading, build vertex -> incident face adjacency list.
+	// For smooth faces, build vertex -> incident smooth-face adjacency list.
+	// Flat faces are omitted so they never average with or bleed into smooth neighbors.
 	sz[] vert_face_head = {};
 	sz[] face_corner_next = {};
 	sz[] face_corner_face = {};
-	double cos_thresh = 1.0;
 
-	if (self.smooth_shading)
+	if (any_smooth)
 	{
-		cos_thresh = math::cos(kmath::deg_to_rad((double)self.smooth_angle_deg));
 		vert_face_head = alloc::new_array(tmem, sz, self.verts.len());
 		foreach (&h : vert_face_head) *h = -1;
 		face_corner_next = alloc::new_array(tmem, sz, self.face_verts.len());
@@ -775,6 +962,7 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 
 		for (sz fi = 0; fi < face_count; fi++)
 		{
+			if (!face_smooth[fi]) continue;
 			Face f = self.faces[fi];
 			for (sz k = 0; k < f.count; k++)
 			{
@@ -818,15 +1006,17 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 			uint vi = self.face_verts[slot];
 			Vec3d n = fn_d;
 
-			if (self.smooth_shading)
+			if (face_smooth[fi])
 			{
+				double fi_cos = face_cos[fi];
 				Vec3d acc = { 0, 0, 0 };
 				sz cur = vert_face_head[vi];
 				while (cur >= 0)
 				{
 					sz adj_fi = face_corner_face[cur];
 					Vec3d adj_n = fnormals[adj_fi];
-					if (fn_d.dot(adj_n) >= cos_thresh)
+					double cos_thresh = math::max(fi_cos, face_cos[adj_fi]);
+					if (adj_fi == fi || fn_d.dot(adj_n) >= cos_thresh)
 					{
 						acc += adj_n;
 					}

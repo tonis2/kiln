@@ -73,7 +73,7 @@ All geometry runs in double precision and preserves watertight outward CCW windi
   subdivide(levels=1)                # linear quad subdivision
   decimate(ratio=0.5, target_tris=0, ...) # QEM edge-collapse (see "sculpt")
   cull_contacts([other], eps=0.002)  # drop 100%-covered flush contact faces
-  smooth(angle=35) / flat()          # crease-angle smooth or flat shading
+  smooth(angle=35, faces=) / flat(faces=) # per-part/face shading (survives merge)
   mat(name, faces=...) / color(hex, faces=...) # whole-mesh or per-face material assignment
   collider("none|box|sphere|capsule|convex|quickhull|mesh") # per-part .glb physics collider
 
@@ -196,14 +196,14 @@ Curve evaluators return a list of 3-tuples (x, y, z) usable directly in sweep() 
   bezier(pts, segs=24)               # arbitrary-degree De Casteljau Bezier (segs+1 pts)
   spline(pts, segs=24, closed=false) # centripetal Catmull-Rom spline (segs pts if closed)
 
-## Solid Builders (all watertight with automatic outward CCW winding)
-  extrude2d(outer, h0, h1, holes=[], axis=y) # extrude 2D polygon + holes from h0 to h1
-  extrude2d(outer, height, holes=[], axis=y) # 2-arg height shorthand (h0=0, h1=height)
-  lathe(profile, segs=32, angle=360, axis=y) # revolve 2D (radius, height) list around axis
-  loft(sections, closed_caps=true, closed_loop=false, axis=y)
-    # 2D: [(h0, pts2d_0), ...] along axis; 3D: [pts3d_ring_0, ...] (auto-resampled & twist-aligned)
-  sweep(profile, path, scale_end=1.0, twist=0.0, closed=false)
-    # sweep 2D profile along 3D path using twist-free Bishop frames
+## Solid Builders (watertight outward CCW)
+  extrude2d(outer, h0, h1, holes=[], axis=y) # or (outer, height, holes=[], axis=y)
+  lathe(profile, segs=32, angle=360, axis=y) # revolve 2D (r, h) profile around axis
+  loft(sections, closed_caps=true, closed_loop=false, axis=y, align=true, cap="flat|dome|point", cap_start=, cap_end=)
+    # 2D [(h,pts2d),...] or 3D [pts3d,...]; align=false keeps exact ring vertex order
+  sweep(profile, path, scale_end=1.0, twist=0.0, closed=false) # Bishop frame sweep
+  tube(sections, segs=8, profile=[], closed_caps=true, closed_loop=false, cap="flat|dome|point", cap_start=, cap_end=, twist=0)
+    # stations: (pos,r), (pos,(rx,rz)[,roll]), (x,y,z,r); X-symmetric transport frames
 
 ## External Asset Import
   load(path, weld=true, node="")     # load .glb/.gltf into PolyMesh; pipe into any op
