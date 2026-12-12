@@ -16,6 +16,14 @@ import kiln::kmath;
 <* Returned when decimation receives invalid target counts, ratio, error limit, or sharp angle. *>
 excuse INVALID_DECIMATE_ARGS;
 
+<* Spatial importance sphere scaling QEM error weights inside its radius. *>
+struct DecimateFocus
+{
+	Vec3d center;  // world/object-space sphere center in meters
+	double radius; // sphere radius in meters (> 0)
+	double weight; // quadric error multiplier inside sphere (> 0, e.g. 4.0)
+}
+
 <* Configuration for Garland-Heckbert QEM mesh decimation. *>
 struct DecimateOptions
 {
@@ -26,12 +34,20 @@ struct DecimateOptions
 	bool preserve_uv;        // penalize UV seam drift and interpolate UVs independently per seam side
 	bool preserve_materials; // penalize material boundary drift and prevent deleting any material
 	double sharp_angle_deg;  // dihedral angle threshold in `[0, 180]` degrees (`0` or `180` disables crease locking)
+	DecimateFocus[] focus;   // optional spatial importance spheres scaling QEM error weights
+	bool relax_uv_seams;     // allow interior same-material UV seam vertices to collapse with penalty instead of hard-locking
 }
 
 const double DEC_BOUNDARY_WEIGHT @local = 100.0;
 const double DEC_MATERIAL_WEIGHT @local = 50.0;
 const double DEC_UV_SEAM_WEIGHT @local = 25.0;
+const double DEC_UV_SEAM_RELAXED_WEIGHT @local = 4.0;
 const double DEC_SHARP_WEIGHT @local = 10.0;
+const double DEC_CURV_AREA_REG @local = 0.02;
+const double DEC_RELAXED_SEAM_EDGE_PENALTY @local = 0.002;
+const double DEC_SHARP_BREAK_EDGE_PENALTY @local = 0.004;
+const double DEC_PLANAR_CORNER_DOT @local = 0.995; // ~5.7 deg: separates flat hard-surface corners from curved rims
+const double DEC_STRUCTURAL_EDGE_FRAC @local = 0.15;
 const double DEC_MIN_TRI_AREA @local = 1e-11;
 const double DEC_MIN_NORMAL_DOT @local = 0.2;
 const float DEC_UV_SEAM_EPS @local = 1e-5f;
@@ -298,11 +314,14 @@ enum SharpKind : char @local
 	NONE,
 	CREASE,
 	CORNER,
+	STRUCTURAL_CORNER,
 }
 
 struct DecimateCtx @local
 {
 	DecimateOptions opts;
+	DecimateFocus[] focus_local; // focus spheres shifted into working coordinates (`center - origin`)
+	double min_extent;           // smallest positive AABB axis extent (meters), for structural corner gating
 	bool has_uvs;
 	bool detect_sharp;
 	Vec3d origin;
@@ -325,6 +344,28 @@ struct DecimateCtx @local
 	List {VertEdgeInfo} edges_v;
 	List {uint} ring_verts;
 	List {ulong} link_edges;
+}
+
+// Evaluate combined smoothstep focus weight multiplier at `local_p` (`world_p - origin`).
+fn double eval_focus_weight(DecimateFocus[] focus_local, Vec3d local_p) @local
+{
+	if (focus_local.len == 0) return 1.0;
+	double max_boost = 1.0;
+	double min_drop = 1.0;
+	foreach (f : focus_local)
+	{
+		Vec3d d = local_p - f.center;
+		double dist_sq = d.dot(d);
+		double r_sq = f.radius * f.radius;
+		if (dist_sq >= r_sq) continue;
+		double dist = math::sqrt(dist_sq);
+		double t = math::clamp((dist / f.radius - 0.75) / 0.25, 0.0, 1.0);
+		double s = t * t * (3.0 - 2.0 * t);
+		double w = f.weight + (1.0 - f.weight) * s;
+		if (w > max_boost) max_boost = w;
+		if (w < min_drop) min_drop = w;
+	}
+	return max_boost * min_drop;
 }
 
 fn void push_unique(List {Type}* list, Type val) <Type> @local
@@ -496,11 +537,19 @@ fn VertStarInfo collect_vert_star(DecimateCtx* ctx, uint v, List {sz}* out_tris,
 	return info;
 }
 
-fn bool check_tri_list_flip(DecimateCtx* ctx, List {sz}* tri_list, uint moving_v, Vec3d cand, sz skip0, sz skip1) @local
+fn bool check_tri_list_flip(
+	DecimateCtx* ctx,
+	List {sz}* tri_list,
+	uint moving_v,
+	Vec3d cand,
+	sz skip0,
+	sz skip1,
+	double* out_curv_reg) @local
 {
 	const double MIN_CROSS_SQ = 4.0 * DEC_MIN_TRI_AREA * DEC_MIN_TRI_AREA;
 	const double MIN_DOT_SQ = DEC_MIN_NORMAL_DOT * DEC_MIN_NORMAL_DOT;
 
+	double reg = 0.0;
 	foreach (ti : *tri_list)
 	{
 		if (ti == skip0 || ti == skip1) continue;
@@ -523,14 +572,22 @@ fn bool check_tri_list_flip(DecimateCtx* ctx, List {sz}* tri_list, uint moving_v
 		{
 			double d = old_cross.dot(new_cross);
 			if (d <= 0.0 || d * d < MIN_DOT_SQ * old_sq * new_sq) return false;
+			double cos_sq = (d * d) / (old_sq * new_sq);
+			double sin_sq = 1.0 - cos_sq;
+			if (sin_sq > 1e-12)
+			{
+				// Area^2 * sin^2(normal tilt) has m^4 units like area-weighted QEM and vanishes on flat faces.
+				reg += (0.25 * new_sq) * sin_sq;
+			}
 		}
 	}
+	*out_curv_reg = reg;
 	return true;
 }
 
 fn bool check_uv_seam_compat(DecimateCtx* ctx, uint u, uint v, CollapseEval* ev, double seg_t) @local
 {
-	if (!ctx.opts.preserve_uv || !ctx.has_uvs || !ev.edge_is_uv_seam) return true;
+	if (!ctx.opts.preserve_uv || ctx.opts.relax_uv_seams || !ctx.has_uvs || !ev.edge_is_uv_seam) return true;
 
 	sz skip0 = ev.shared_tris[0];
 	sz skip1 = ev.shared_count > 1 ? ev.shared_tris[1] : -1;
@@ -676,6 +733,8 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 
 	// UV seam inspection and protection.
 	bool edge_is_uv_seam = false;
+	bool edge_is_uv_dart = false;
+	bool dart_u_welded = false;
 	Vec2f uv_u0 = { 0, 0 };
 	Vec2f uv_v0 = { 0, 0 };
 	Vec2f uv_u1 = { 0, 0 };
@@ -693,29 +752,54 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 			uv_u1 = t1.uv[tri_find_corner(t1, u)];
 			uv_v1 = t1.uv[tri_find_corner(t1, v)];
 			edge_is_uv_seam = !dec_uv_equal(uv_u0, uv_u1) || !dec_uv_equal(uv_v0, uv_v1);
+			if (edge_is_uv_seam)
+			{
+				bool u_eq = dec_uv_equal(uv_u0, uv_u1);
+				bool v_eq = dec_uv_equal(uv_v0, uv_v1);
+				if (u_eq != v_eq)
+				{
+					edge_is_uv_dart = true;
+					dart_u_welded = u_eq;
+				}
+			}
 		}
 
-		if (ctx.opts.preserve_uv)
+		if (ctx.opts.preserve_uv && !ctx.opts.relax_uv_seams)
 		{
 			if (star_u.uv_seams > 0 && star_v.uv_seams > 0 && !edge_is_uv_seam) return res;
 			if (edge_is_uv_seam)
 			{
 				if (star_u.uv_seams != 2 && star_v.uv_seams != 2) return res;
 				// Reject dart tips where one endpoint is UV-split and the other is welded.
-				if (dec_uv_equal(uv_u0, uv_u1) != dec_uv_equal(uv_v0, uv_v1)) return res;
+				if (edge_is_uv_dart) return res;
 			}
 		}
 	}
 
-	// Sharp crease protection.
+	Vec3d pu = ctx.pos[u];
+	Vec3d pv = ctx.pos[v];
+	Vec3d edge_vec = pv - pu;
+	double edge_len_sq = edge_vec.dot(edge_vec);
+
+	// Sharp crease protection: hard-lock only macroscopic planar corners outside relaxed LOD mode;
+	// penalize curved/micro sharp collapses smoothly so noisy cavities never crush smooth domes.
 	bool edge_is_sharp = ctx.detect_sharp && ctx.sharp_edges.has_key(dec_edge_key(u, v));
+	bool sharp_break = false;
 	if (ctx.detect_sharp)
 	{
-		if (ctx.vert_sharp[u] != NONE && ctx.vert_sharp[v] != NONE && !edge_is_sharp) return res;
-		if (ctx.vert_sharp[u] == CORNER && ctx.vert_sharp[v] == CORNER) return res;
+		bool both_structural = ctx.vert_sharp[u] == STRUCTURAL_CORNER && ctx.vert_sharp[v] == STRUCTURAL_CORNER;
+		if (!ctx.opts.relax_uv_seams && both_structural)
+		{
+			double min_struct = DEC_STRUCTURAL_EDGE_FRAC * ctx.min_extent;
+			if (edge_len_sq >= min_struct * min_struct) return res;
+		}
+		bool cross_crease = ctx.vert_sharp[u] != NONE && ctx.vert_sharp[v] != NONE && !edge_is_sharp;
+		bool two_corners = (ctx.vert_sharp[u] == CORNER || ctx.vert_sharp[u] == STRUCTURAL_CORNER)
+			&& (ctx.vert_sharp[v] == CORNER || ctx.vert_sharp[v] == STRUCTURAL_CORNER);
+		sharp_break = cross_crease || two_corners;
 	}
 
-	// Determine endpoint pinning constraints so seams and junctions never drift.
+	// Determine endpoint pinning constraints so boundaries and material seams never drift.
 	bool pin_u = false;
 	bool pin_v = false;
 	if (ctx.opts.preserve_boundary)
@@ -733,32 +817,80 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 			if (star_v.mat_seams != 2) pin_v = true;
 		}
 	}
+	if (pin_u && pin_v) return res;
+
+	bool both_on_relaxed_uv_seam = false;
 	if (ctx.opts.preserve_uv && ctx.has_uvs)
 	{
-		if (star_u.uv_seams > 0 && star_v.uv_seams == 0) pin_u = true;
-		if (star_v.uv_seams > 0 && star_u.uv_seams == 0) pin_v = true;
-		if (edge_is_uv_seam)
+		if (!ctx.opts.relax_uv_seams)
 		{
-			if (star_u.uv_seams != 2) pin_u = true;
-			if (star_v.uv_seams != 2) pin_v = true;
+			if (star_u.uv_seams > 0 && star_v.uv_seams == 0) pin_u = true;
+			if (star_v.uv_seams > 0 && star_u.uv_seams == 0) pin_v = true;
+			if (edge_is_uv_seam)
+			{
+				if (star_u.uv_seams != 2) pin_u = true;
+				if (star_v.uv_seams != 2) pin_v = true;
+			}
+		}
+		else
+		{
+			// On a dart tip, collapsing onto the welded endpoint avoids ambiguous multi-side UV updates.
+			if (edge_is_uv_dart)
+			{
+				if (dart_u_welded)
+				{
+					pin_u = true;
+				}
+				else
+				{
+					pin_v = true;
+				}
+			}
+			else if (!pin_u && !pin_v)
+			{
+				if (star_u.uv_seams > 0 && star_v.uv_seams == 0)
+				{
+					pin_u = true;
+				}
+				else if (star_v.uv_seams > 0 && star_u.uv_seams == 0)
+				{
+					pin_v = true;
+				}
+				else if (edge_is_uv_seam && star_u.uv_seams != 2 && star_v.uv_seams == 2)
+				{
+					pin_u = true;
+				}
+				else if (edge_is_uv_seam && star_v.uv_seams != 2 && star_u.uv_seams == 2)
+				{
+					pin_v = true;
+				}
+			}
+			both_on_relaxed_uv_seam = star_u.uv_seams > 0 && star_v.uv_seams > 0;
 		}
 	}
-	if (ctx.detect_sharp)
+	if (pin_u && pin_v) return res;
+
+	if (ctx.detect_sharp && !pin_u && !pin_v)
 	{
-		if (ctx.vert_sharp[u] != NONE && ctx.vert_sharp[v] == NONE) pin_u = true;
-		if (ctx.vert_sharp[v] != NONE && ctx.vert_sharp[u] == NONE) pin_v = true;
-		if (ctx.vert_sharp[u] == CORNER) pin_u = true;
-		if (ctx.vert_sharp[v] == CORNER) pin_v = true;
+		if (ctx.vert_sharp[u] != NONE && ctx.vert_sharp[v] == NONE)
+		{
+			pin_u = true;
+		}
+		else if (ctx.vert_sharp[v] != NONE && ctx.vert_sharp[u] == NONE)
+		{
+			pin_v = true;
+		}
+		else if (!ctx.opts.relax_uv_seams)
+		{
+			if (ctx.vert_sharp[u] == STRUCTURAL_CORNER && ctx.vert_sharp[v] != STRUCTURAL_CORNER) pin_u = true;
+			if (ctx.vert_sharp[v] == STRUCTURAL_CORNER && ctx.vert_sharp[u] != STRUCTURAL_CORNER) pin_v = true;
+		}
 	}
 	if (pin_u && pin_v) return res;
 
 	// Build candidate target positions ordered by quadric error.
 	SymMat4 q = ctx.quadrics[u].add(ctx.quadrics[v]);
-	Vec3d pu = ctx.pos[u];
-	Vec3d pv = ctx.pos[v];
 	Vec3d mid = (pu + pv) * 0.5;
-	Vec3d edge_vec = pv - pu;
-	double edge_len_sq = edge_vec.dot(edge_vec);
 
 	CandidatePos[5] cands;
 	sz cand_count = 0;
@@ -773,8 +905,9 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 	}
 	else
 	{
+		// When both endpoints lie on relaxed UV seams, prefer staying on the edge segment/endpoints.
 		Vec3d p_opt;
-		if (q.solve_optimal(&p_opt))
+		if (!both_on_relaxed_uv_seam && q.solve_optimal(&p_opt))
 		{
 			Vec3d off = p_opt - mid;
 			if (off.dot(off) <= 0.5625 * edge_len_sq + 1e-18)
@@ -848,16 +981,44 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 	sz skip0 = shared_tris[0];
 	sz skip1 = shared_count > 1 ? shared_tris[1] : -1;
 
+	double cost_mult = 1.0;
+	double extra_edge_bias = 0.0;
+	if (sharp_break)
+	{
+		cost_mult *= 4.0;
+		extra_edge_bias += DEC_SHARP_BREAK_EDGE_PENALTY * edge_len_sq * edge_len_sq;
+	}
+	if (both_on_relaxed_uv_seam)
+	{
+		bool straight_seam = edge_is_uv_seam && star_u.uv_seams == 2 && star_v.uv_seams == 2 && !edge_is_uv_dart;
+		if (straight_seam)
+		{
+			cost_mult *= 1.5;
+			extra_edge_bias += 0.25 * DEC_RELAXED_SEAM_EDGE_PENALTY * edge_len_sq * edge_len_sq;
+		}
+		else
+		{
+			cost_mult *= 3.0;
+			extra_edge_bias += DEC_RELAXED_SEAM_EDGE_PENALTY * edge_len_sq * edge_len_sq;
+		}
+	}
+
 	for (sz i = 0; i < cand_count; i++)
 	{
 		CandidatePos c = cands[i];
 		if (!kmath::is_finite_vec3d(c.pos) || !math::is_finite(c.cost)) continue;
 		if (!check_uv_seam_compat(ctx, u, v, &res, c.seg_t)) continue;
-		if (!check_tri_list_flip(ctx, &ctx.tris_u, u, c.pos, skip0, skip1)) continue;
-		if (!check_tri_list_flip(ctx, &ctx.tris_v, v, c.pos, skip0, skip1)) continue;
+		double reg_u = 0.0;
+		double reg_v = 0.0;
+		if (!check_tri_list_flip(ctx, &ctx.tris_u, u, c.pos, skip0, skip1, &reg_u)) continue;
+		if (!check_tri_list_flip(ctx, &ctx.tris_v, v, c.pos, skip0, skip1, &reg_v)) continue;
+
+		double fw = eval_focus_weight(ctx.focus_local, c.pos);
+		double curv_pen = DEC_CURV_AREA_REG * (reg_u + reg_v) * fw;
+		double total_cost = c.cost * cost_mult + curv_pen + extra_edge_bias * fw;
 
 		res.valid = true;
-		res.cost = c.cost;
+		res.cost = total_cost;
 		res.pos = c.pos;
 		res.seg_t = c.seg_t;
 		return res;
@@ -988,14 +1149,7 @@ fn void execute_collapse(DecimateCtx* ctx, uint u, uint v, CollapseEval* ev) @lo
 			sz k = tri_find_corner(&ctx.tris[ti], u);
 			if (k >= 0)
 			{
-				if (ev.edge_is_uv_seam)
-				{
-					update_corner_uv_seam(ctx, &ctx.tris[ti], k, ev.uv_u0, ev.uv_u1, uv_new0, uv_new1);
-				}
-				else
-				{
-					ctx.tris[ti].uv[k] = uv_new0;
-				}
+				update_corner_uv_seam(ctx, &ctx.tris[ti], k, ev.uv_u0, ev.uv_u1, uv_new0, uv_new1);
 			}
 		}
 
@@ -1017,14 +1171,7 @@ fn void execute_collapse(DecimateCtx* ctx, uint u, uint v, CollapseEval* ev) @lo
 				ctx.tris[ti].v[k] = u;
 				if (ctx.has_uvs && ev.seg_t < 1.0)
 				{
-					if (ev.edge_is_uv_seam)
-					{
-						update_corner_uv_seam(ctx, &ctx.tris[ti], k, ev.uv_v0, ev.uv_v1, uv_new0, uv_new1);
-					}
-					else
-					{
-						ctx.tris[ti].uv[k] = uv_new0;
-					}
+					update_corner_uv_seam(ctx, &ctx.tris[ti], k, ev.uv_v0, ev.uv_v1, uv_new0, uv_new1);
 				}
 			}
 			ctx.adj_nodes[cur].next = ctx.vert_tri_head[u];
@@ -1065,18 +1212,25 @@ fn void execute_collapse(DecimateCtx* ctx, uint u, uint v, CollapseEval* ev) @lo
 	}
 }
 
-fn void classify_initial_edge(DecimateCtx* ctx, InitEdge ie, Vec3d[] tri_normals, double cos_sharp, uint[] sharp_deg) @local
+fn void classify_initial_edge(
+	DecimateCtx* ctx,
+	InitEdge ie,
+	Vec3d[] tri_normals,
+	double cos_sharp,
+	uint[] sharp_deg,
+	bool[] nonsharp_curved) @local
 {
 	Vec3d ev = ctx.pos[ie.b] - ctx.pos[ie.a];
 	double len_sq = ev.dot(ev);
 	if (len_sq <= 1e-24) return;
+	double fw = eval_focus_weight(ctx.focus_local, (ctx.pos[ie.a] + ctx.pos[ie.b]) * 0.5);
 
 	if (ie.count == 1)
 	{
 		if (!ctx.opts.preserve_boundary) return;
 		Vec3d n_perp = kmath::vec3d_safe_norm(ev.cross(tri_normals[ie.t0]));
 		if (n_perp.dot(n_perp) <= 0.5) return;
-		SymMat4 kp = sym_mat4_plane(n_perp, -n_perp.dot(ctx.pos[ie.a]), DEC_BOUNDARY_WEIGHT * len_sq);
+		SymMat4 kp = sym_mat4_plane(n_perp, -n_perp.dot(ctx.pos[ie.a]), DEC_BOUNDARY_WEIGHT * len_sq * fw);
 		ctx.quadrics[ie.a] = ctx.quadrics[ie.a].add(kp);
 		ctx.quadrics[ie.b] = ctx.quadrics[ie.b].add(kp);
 		return;
@@ -1089,20 +1243,30 @@ fn void classify_initial_edge(DecimateCtx* ctx, InitEdge ie, Vec3d[] tri_normals
 
 	if (ctx.opts.preserve_materials && ctx.tris[ie.t0].mat != ctx.tris[ie.t1].mat)
 	{
-		add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_MATERIAL_WEIGHT * len_sq);
+		add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_MATERIAL_WEIGHT * len_sq * fw);
 	}
 
 	if (ctx.opts.preserve_uv && ctx.has_uvs && is_tri_edge_uv_seam(&ctx.tris[ie.t0], &ctx.tris[ie.t1], ie.a, ie.b))
 	{
-		add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_UV_SEAM_WEIGHT * len_sq);
+		double uv_w = ctx.opts.relax_uv_seams ? DEC_UV_SEAM_RELAXED_WEIGHT : DEC_UV_SEAM_WEIGHT;
+		add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, uv_w * len_sq * fw);
 	}
 
-	if (ctx.detect_sharp && n0.dot(n0) > 0.5 && n1.dot(n1) > 0.5 && n0.dot(n1) < cos_sharp - 1e-6)
+	if (ctx.detect_sharp && n0.dot(n0) > 0.5 && n1.dot(n1) > 0.5)
 	{
-		add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_SHARP_WEIGHT * len_sq);
-		ctx.sharp_edges[dec_edge_key(ie.a, ie.b)] = true;
-		sharp_deg[ie.a]++;
-		sharp_deg[ie.b]++;
+		double ndot = n0.dot(n1);
+		if (ndot < cos_sharp - 1e-6)
+		{
+			add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_SHARP_WEIGHT * len_sq * fw);
+			ctx.sharp_edges[dec_edge_key(ie.a, ie.b)] = true;
+			sharp_deg[ie.a]++;
+			sharp_deg[ie.b]++;
+		}
+		else if (ndot < DEC_PLANAR_CORNER_DOT)
+		{
+			nonsharp_curved[ie.a] = true;
+			nonsharp_curved[ie.b] = true;
+		}
 	}
 }
 
@@ -1135,6 +1299,15 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 	{
 		return INVALID_DECIMATE_ARGS~;
 	}
+	foreach (f : opts.focus)
+	{
+		if (!kmath::is_finite_vec3d(f.center)
+			|| !math::is_finite(f.radius) || f.radius <= 0.0
+			|| !math::is_finite(f.weight) || f.weight <= 0.0)
+		{
+			return INVALID_DECIMATE_ARGS~;
+		}
+	}
 
 	sz input_tris = mesh.tri_count();
 	if (mesh.faces.len() == 0 || mesh.verts.len() == 0 || input_tris == 0)
@@ -1166,10 +1339,33 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 		double cos_sharp = detect_sharp ? math::cos(kmath::deg_to_rad(opts.sharp_angle_deg)) : -2.0;
 
 		// Shift working coordinates to the AABB center to preserve floating-point conditioning.
-		Vec3d origin = mesh.aabb().center();
+		Aabb3d box = mesh.aabb();
+		Vec3d origin = box.center();
+		Vec3d box_sz = box.size();
+		double diag = math::sqrt(box_sz.dot(box_sz));
+		double min_ext = diag;
+		if (box_sz.x > 1e-9 && box_sz.x < min_ext) min_ext = box_sz.x;
+		if (box_sz.y > 1e-9 && box_sz.y < min_ext) min_ext = box_sz.y;
+		if (box_sz.z > 1e-9 && box_sz.z < min_ext) min_ext = box_sz.z;
+
+		DecimateFocus[] focus_local = {};
+		if (opts.focus.len > 0)
+		{
+			focus_local = alloc::new_array(tmem, DecimateFocus, opts.focus.len);
+			foreach (i, f : opts.focus)
+			{
+				focus_local[i] = {
+					.center = f.center - origin,
+					.radius = f.radius,
+					.weight = f.weight,
+				};
+			}
+		}
 
 		DecimateCtx ctx;
 		ctx.opts = opts;
+		ctx.focus_local = focus_local;
+		ctx.min_extent = min_ext;
 		ctx.has_uvs = has_uvs;
 		ctx.detect_sharp = detect_sharp;
 		ctx.origin = origin;
@@ -1286,7 +1482,8 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 				Vec3d n = cross / cross_len;
 				tri_normals[ti] = n;
 				double area = 0.5 * cross_len;
-				double weight = area > 1e-12 ? area : 1e-12;
+				double fw = eval_focus_weight(ctx.focus_local, (p0 + p1 + p2) * (1.0 / 3.0));
+				double weight = (area > 1e-12 ? area : 1e-12) * fw;
 				SymMat4 kp = sym_mat4_plane(n, -n.dot(p0), weight);
 				ctx.quadrics[tri.v[0]] = ctx.quadrics[tri.v[0]].add(kp);
 				ctx.quadrics[tri.v[1]] = ctx.quadrics[tri.v[1]].add(kp);
@@ -1296,22 +1493,23 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 
 		// Classify boundary, material, UV-seam, and sharp crease edges and add penalty planes.
 		uint[] sharp_deg = alloc::new_array(tmem, uint, vert_count);
+		bool[] nonsharp_curved = alloc::new_array(tmem, bool, vert_count);
 		init_edges.@each(; ulong _k, InitEdge ie)
 		{
-			classify_initial_edge(&ctx, ie, tri_normals, cos_sharp, sharp_deg);
+			classify_initial_edge(&ctx, ie, tri_normals, cos_sharp, sharp_deg, nonsharp_curved);
 		};
 
 		if (detect_sharp)
 		{
 			for (sz i = 0; i < vert_count; i++)
 			{
-				if (sharp_deg[i] == 2)
+				if (sharp_deg[i] >= 3)
+				{
+					ctx.vert_sharp[i] = nonsharp_curved[i] ? CORNER : STRUCTURAL_CORNER;
+				}
+				else if (sharp_deg[i] >= 1)
 				{
 					ctx.vert_sharp[i] = CREASE;
-				}
-				else if (sharp_deg[i] == 1 || sharp_deg[i] >= 3)
-				{
-					ctx.vert_sharp[i] = CORNER;
 				}
 			}
 		}

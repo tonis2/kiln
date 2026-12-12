@@ -154,8 +154,9 @@ via Marching Tetrahedra, then simplify to exact game-asset budgets with QEM deci
 ## Extraction & QEM Decimation
   sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60)  # res 8..384; aliases: to_mesh, sculpt
   decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true,
-           preserve_uv=true, preserve_materials=true, angle=35)
+           preserve_uv=true, preserve_materials=true, angle=35, focus=[])
     # Positional shorthand: decimate(0.3) sets ratio; decimate(1200) sets target_tris.
+    # focus=[((x,y,z), radius, weight), ...] boosts QEM error inside spheres (e.g. head/face).
 
 ## Example
   rock = sdf_ellipsoid(0.6, 0.45, 0.5)
@@ -360,7 +361,8 @@ Parts are automatically unwrapped when baked if they lack UVs; use UV ops for ex
   preset      Optional global smart preset override applied to every baked material
   textures    GLB textures: png (default), ktx2 (ETC1S color+emissive, UASTC normal+ORM), uastc, etc1s
   ktx_quality KTX2 quality (1..100, default 90)
-  cull_hidden Drop 100%-covered flush contact faces before unwrap/export (CLI --cull-hidden)`;
+  cull_hidden Drop 100%-covered flush contact faces before unwrap/export (CLI --cull-hidden)
+  lods / lod_ratio Export 2..8 LOD levels with per-step triangle ratio 0.05..0.95 (default 0.5; CLI --lods, --lod-ratio)`;
 
 const String SPEC_EXPRESSIONS =
 `# .kiln Expressions & Grammar
@@ -397,7 +399,7 @@ const String SPEC_MCP =
 4. Preview & bake: fast unbaked previews first, then bake_res (256..1024), ao_samples,
    edge_width, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv), maps_dir.
 5. Checkpoint & export: snapshot before edits; export .glb with bake_res, atlas, lods (2..8),
-   cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, collider (none|box|sphere|capsule|convex|quickhull|mesh).`;
+   lod_ratio (0.05..0.95), cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, collider (none|box|sphere|capsule|convex|quickhull|mesh).`;
 
 const String SPEC_UNKNOWN =
 `Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, expressions, mcp.`;

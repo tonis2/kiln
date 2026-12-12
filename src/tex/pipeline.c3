@@ -735,6 +735,7 @@ fn void build_part_lods(
 		.preserve_uv = true,
 		.preserve_materials = true,
 		.sharp_angle_deg = LOD_SHARP_ANGLE_DEG,
+		.relax_uv_seams = true,
 	};
 
 	out_lods.reserve((sz)(opts.lods - 1));
@@ -1517,6 +1518,7 @@ fn BakedScene? bake_scene(
 	}
 	if (opts.lods > MAX_LOD_LEVELS) return BAKE_INVALID_ARGS~;
 	if (!math::is_finite(opts.lod_ratio)
+		|| opts.lod_ratio < 0.0
 		|| (opts.lod_ratio > 0.0 && (opts.lod_ratio < MIN_LOD_RATIO || opts.lod_ratio > MAX_LOD_RATIO)))
 	{
 		return BAKE_INVALID_ARGS~;
@@ -2022,6 +2024,7 @@ fn BakedScene? build_direct_scene(
 {
 	if (opts.lods > MAX_LOD_LEVELS) return BAKE_INVALID_ARGS~;
 	if (!math::is_finite(opts.lod_ratio)
+		|| opts.lod_ratio < 0.0
 		|| (opts.lod_ratio > 0.0 && (opts.lod_ratio < MIN_LOD_RATIO || opts.lod_ratio > MAX_LOD_RATIO)))
 	{
 		return BAKE_INVALID_ARGS~;

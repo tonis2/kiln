@@ -788,3 +788,185 @@ ped = cyl(0.45, 0.3, segs=20) | move(1.5, 0.15, 0) | mat(m) | collider("box")
 	test::gt(imp_l4.faces.len(), (sz)0);
 }
 
+// 6. Multi-chart organic character with `lods: 3, lod_ratio: 0.40` reaches aggressive budget + MCP `lod_ratio`.
+fn void test_lods_relaxed_uv_seams_aggressive_budget_and_mcp_lod_ratio()
+{
+	String p_baked = "/tmp/kiln_lod_multichart_baked_r40.glb";
+	String p_unbaked = "/tmp/kiln_lod_multichart_unbaked_r40.glb";
+	String p_mcp_exp = "/tmp/kiln_lod_mcp_ratio40_export.glb";
+	String p_mcp_eval = "/tmp/kiln_lod_mcp_ratio40_eval.glb";
+	defer (void)file::delete(p_baked);
+	defer (void)file::delete(p_unbaked);
+	defer (void)file::delete(p_mcp_exp);
+	defer (void)file::delete(p_mcp_eval);
+
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	// Multi-chart organic flat-shaded character (~2400 tris) that previously stalled at ~55-60% on LOD2.
+	EvalResult r = ev.eval(
+`material bone = pbr("#d8ccb4", rough=0.72)
+_ribs = [sdf_torus(0.14, 0.018) | move(0, 1.05 + i * 0.06, 0) for i in range(3)]
+skeleton = sdf_capsule((0, 0.85, -0.05), (0, 1.42, -0.04), 0.032)
+  | smin(sdf_sphere(0.12) | move(0, 1.56, 0.01), k=0.02)
+  | smin(sdf_box(0.24, 0.10, 0.14) | move(0, 0.82, 0), k=0.03)
+  | smin(sdf_capsule((0.18, 1.32, 0), (0.44, 0.95, 0.05), 0.025) | mirror(x), k=0.02)
+  | smin(sdf_capsule((0.10, 0.78, 0), (0.12, 0.05, 0), 0.030) | mirror(x), k=0.02)
+  | smin(_ribs[0], k=0.015) | smin(_ribs[1], k=0.015) | smin(_ribs[2], k=0.015)
+  | sdf_mesh(res=46)
+  | decimate(target_tris=2400)
+  | flat()
+  | mat(bone)
+`);
+	assert(r.ok, "Skeleton eval failed: %s", r.error);
+	r.free();
+
+	// 6a. Baked LODs with `lod_ratio: 0.40` -> LOD2 <= 25% of LOD0 (0.40^2 = 16%) with valid UVs & shared textures.
+	tex::BakedScene baked = tex::bake_scene(&ev.scene, &ev.tex_programs, {
+		.bake = { .res = 32, .disable_ao = true },
+		.lods = 3,
+		.lod_ratio = 0.40,
+	}, null, mem)!!;
+	defer baked.free();
+
+	GlbExportStats st_b = glb::export_glb(&ev.scene, p_baked, {
+		.baked = &baked,
+		.lods = 3,
+		.lod_ratio = 0.40,
+	})!!;
+	test::eq(st_b.nodes, (sz)3);
+	test::eq(st_b.meshes, (sz)3);
+	test::eq(st_b.materials, (sz)1);
+
+	GltfStream sb = gltf::open(p_baked)!!;
+	defer sb.close();
+	sb.load_all_buffers()!!;
+
+	gltf::Node* bn0 = kiln_lod_test_helpers::find_node(&sb.gltf, "skeleton_LOD0");
+	gltf::Node* bn1 = kiln_lod_test_helpers::find_node(&sb.gltf, "skeleton_LOD1");
+	gltf::Node* bn2 = kiln_lod_test_helpers::find_node(&sb.gltf, "skeleton_LOD2");
+	assert(bn0 != null && bn1 != null && bn2 != null, "Expected skeleton_LOD0..2");
+
+	sz bt0 = kiln_lod_test_helpers::mesh_tri_count(&sb.gltf, bn0.mesh);
+	sz bt1 = kiln_lod_test_helpers::mesh_tri_count(&sb.gltf, bn1.mesh);
+	sz bt2 = kiln_lod_test_helpers::mesh_tri_count(&sb.gltf, bn2.mesh);
+	test::ge(bt0, (sz)2200);
+	test::le(bt1, (sz)(bt0 * 45 / 100));
+	test::le(bt2, (sz)(bt0 * 25 / 100));
+	test::gt(bt2, (sz)0);
+
+	// Verify all baked LOD UVs stay finite and inside [0, 1]^2 with valid TANGENT attributes.
+	foreach (&m : sb.gltf.meshes)
+	{
+		foreach (&prim : m.primitives)
+		{
+			gltf::Accessor uv_acc = sb.gltf.accessors[prim.attributes["TEXCOORD_0"]!!];
+			gltf::Accessor tan_acc = sb.gltf.accessors[prim.attributes["TANGENT"]!!];
+			test::eq(tan_acc.count, uv_acc.count);
+			for (sz vi = 0; vi < (sz)uv_acc.count; vi++)
+			{
+				LodPackedVec2 uv = sb.@cast_buffer(uv_acc, vi, LodPackedVec2);
+				test::eq(math::is_finite(uv.u), true);
+				test::eq(math::is_finite(uv.v), true);
+				test::ge(uv.u, -1e-4f);
+				test::le(uv.u, 1.0001f);
+				test::ge(uv.v, -1e-4f);
+				test::le(uv.v, 1.0001f);
+			}
+		}
+	}
+
+	// 6b. Unbaked LODs with `lod_ratio: 0.40` also hit aggressive reduction budget cleanly.
+	(void)glb::export_glb(&ev.scene, p_unbaked, { .lods = 3, .lod_ratio = 0.40 })!!;
+	GltfStream su = gltf::open(p_unbaked)!!;
+	defer su.close();
+	sz ut0 = kiln_lod_test_helpers::mesh_tri_count(&su.gltf, kiln_lod_test_helpers::find_node(&su.gltf, "skeleton_LOD0").mesh);
+	sz ut1 = kiln_lod_test_helpers::mesh_tri_count(&su.gltf, kiln_lod_test_helpers::find_node(&su.gltf, "skeleton_LOD1").mesh);
+	sz ut2 = kiln_lod_test_helpers::mesh_tri_count(&su.gltf, kiln_lod_test_helpers::find_node(&su.gltf, "skeleton_LOD2").mesh);
+	test::eq(ut0, bt0);
+	test::le(ut1, (sz)(ut0 * 45 / 100));
+	test::le(ut2, (sz)(ut0 * 25 / 100));
+
+	// 6c. Negative `lod_ratio` rejected cleanly in both `bake_scene` and `export_glb`.
+	test::@error(
+		tex::bake_scene(&ev.scene, &ev.tex_programs, { .bake = { .res = 32, .disable_ao = true }, .lods = 3, .lod_ratio = -0.5 }, null, mem),
+		tex::BAKE_INVALID_ARGS
+	);
+	test::@error(
+		glb::export_glb(&ev.scene, p_unbaked, { .lods = 3, .lod_ratio = -0.5 }),
+		glb::EXPORT_INVALID_ARGS
+	);
+
+	// 6d. MCP `eval` and `export` with `lod_ratio: 0.40` + invalid `lod_ratio` validation.
+	server::ServerHost host = { .evaluator = &ev };
+	mcp::Server srv = server::new_mcp_server(&host);
+
+	Object* exp_ok = kiln_lod_test_helpers::rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"export","arguments":{`
+		`"path":"/tmp/kiln_lod_mcp_ratio40_export.glb","bake_res":32,"ao_samples":0,"lods":3,"lod_ratio":0.40}}}`
+	);
+	defer exp_ok.free();
+	Object* exp_data = json::parse(mem, kiln_lod_test_helpers::get_rpc_text(exp_ok))!!;
+	defer exp_data.free();
+	test::eq(exp_data.get_bool("ok")!!, true);
+	test::eq(exp_data.get_int("nodes")!!, 3);
+
+	GltfStream sm_exp = gltf::open(p_mcp_exp)!!;
+	defer sm_exp.close();
+	sz mt0 = kiln_lod_test_helpers::mesh_tri_count(&sm_exp.gltf, kiln_lod_test_helpers::find_node(&sm_exp.gltf, "skeleton_LOD0").mesh);
+	sz mt2 = kiln_lod_test_helpers::mesh_tri_count(&sm_exp.gltf, kiln_lod_test_helpers::find_node(&sm_exp.gltf, "skeleton_LOD2").mesh);
+	test::le(mt2, (sz)(mt0 * 25 / 100));
+
+	Object* eval_ok = kiln_lod_test_helpers::rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"eval","arguments":{`
+		`"code":"orb = sphere(0.5, segs=24, rings=16) | ground()",`
+		`"preview":false,"export_path":"/tmp/kiln_lod_mcp_ratio40_eval.glb","lods":3,"lod_ratio":0.40}}}`
+	);
+	defer eval_ok.free();
+	Object* eval_data = json::parse(mem, kiln_lod_test_helpers::get_rpc_text(eval_ok))!!;
+	defer eval_data.free();
+	test::eq(eval_data.get_bool("ok")!!, true);
+
+	GltfStream sm_eval = gltf::open(p_mcp_eval)!!;
+	defer sm_eval.close();
+	sz et0 = kiln_lod_test_helpers::mesh_tri_count(&sm_eval.gltf, kiln_lod_test_helpers::find_node(&sm_eval.gltf, "orb_LOD0").mesh);
+	sz et2 = kiln_lod_test_helpers::mesh_tri_count(&sm_eval.gltf, kiln_lod_test_helpers::find_node(&sm_eval.gltf, "orb_LOD2").mesh);
+	test::le(et2, (sz)(et0 * 25 / 100));
+
+	// Invalid MCP `lod_ratio` (< 0.05 or > 0.95) rejected on both `export` and `eval`.
+	Object* bad_lo = kiln_lod_test_helpers::rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"export","arguments":{`
+		`"path":"/tmp/kiln_lod_mcp_ratio40_export.glb","lods":3,"lod_ratio":0.01}}}`
+	);
+	defer bad_lo.free();
+	test::eq(bad_lo.has_key("error"), true);
+
+	Object* bad_hi = kiln_lod_test_helpers::rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"export","arguments":{`
+		`"path":"/tmp/kiln_lod_mcp_ratio40_export.glb","lods":3,"lod_ratio":0.99}}}`
+	);
+	defer bad_hi.free();
+	test::eq(bad_hi.has_key("error"), true);
+
+	Object* bad_eval_lo = kiln_lod_test_helpers::rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"eval","arguments":{`
+		`"code":"b = box(1)","preview":false,"lods":3,"lod_ratio":0.02}}}`
+	);
+	defer bad_eval_lo.free();
+	test::eq(bad_eval_lo.has_key("error"), true);
+
+	Object* bad_eval_hi = kiln_lod_test_helpers::rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"eval","arguments":{`
+		`"code":"b = box(1)","preview":false,"lods":3,"lod_ratio":0.98}}}`
+	);
+	defer bad_eval_hi.free();
+	test::eq(bad_eval_hi.has_key("error"), true);
+}
+

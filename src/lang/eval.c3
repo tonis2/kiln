@@ -9967,9 +9967,64 @@ fn void? EvalCtx.eval_import_stmt(&self, Stmt stmt)
 
 // --- QEM Mesh Decimation ---
 
+fn bool is_single_focus_tuple(Value* v) @local
+{
+	if ((v.kind != TUPLE && v.kind != LIST) || v.elems == null || v.elems.len() != 3) return false;
+	Value* e0 = v.elems.get_ref(0);
+	Value* e1 = v.elems.get_ref(1);
+	Value* e2 = v.elems.get_ref(2);
+	return (e0.kind == TUPLE || e0.kind == LIST) && e1.kind == NUMBER && e2.kind == NUMBER;
+}
+
+fn mesh::DecimateFocus? EvalCtx.parse_decimate_focus_entry(&self, Value* v, sz line, sz col)
+{
+	if ((v.kind != TUPLE && v.kind != LIST) || v.elems == null || v.elems.len() != 3)
+	{
+		self.set_error(line, col, "decimate() focus entries must be 3-tuples ((x, y, z), radius, weight)");
+		return EVAL_ERROR~;
+	}
+	Vec3d center = self.expect_vec3(v.elems.get_ref(0), line, col, "decimate focus center")!;
+	double radius = self.expect_num(v.elems.get_ref(1), line, col, "decimate focus radius")!;
+	double weight = self.expect_num(v.elems.get_ref(2), line, col, "decimate focus weight")!;
+	if (!math::is_finite(radius) || radius <= 0.0)
+	{
+		self.set_error(line, col, "decimate() focus radius must be > 0");
+		return EVAL_ERROR~;
+	}
+	if (!math::is_finite(weight) || weight <= 0.0)
+	{
+		self.set_error(line, col, "decimate() focus weight must be > 0");
+		return EVAL_ERROR~;
+	}
+	return { .center = center, .radius = radius, .weight = weight };
+}
+
+fn void? EvalCtx.parse_decimate_focus(&self, Value* v, sz line, sz col, List {mesh::DecimateFocus}* out)
+{
+	out.clear();
+	if (is_single_focus_tuple(v))
+	{
+		out.push(self.parse_decimate_focus_entry(v, line, col)!);
+		return;
+	}
+	if ((v.kind != LIST && v.kind != TUPLE) || v.elems == null)
+	{
+		self.set_error(line, col, "decimate() focus must be a list of ((x, y, z), radius, weight) tuples");
+		return EVAL_ERROR~;
+	}
+	out.reserve(v.elems.len());
+	foreach (&el : *v.elems)
+	{
+		out.push(self.parse_decimate_focus_entry(el, line, col)!);
+	}
+}
+
 fn Value? EvalCtx.eval_op_decimate(&self, Program* prog, Expr e, Value* target, CallArg[] args)
 {
 	mesh::DecimateOptions opts = mesh::default_decimate_options();
+	List {mesh::DecimateFocus} focus_list;
+	focus_list.init(self.ev.allocator);
+	defer focus_list.free();
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -10024,10 +10079,14 @@ fn Value? EvalCtx.eval_op_decimate(&self, Program* prog, Expr e, Value* target, 
 					opts.preserve_boundary = self.expect_bool(&v, arg.line, arg.col, "decimate preserve_boundary")!;
 				case "preserve_uv": case "uv":
 					opts.preserve_uv = self.expect_bool(&v, arg.line, arg.col, "decimate preserve_uv")!;
+				case "relax_uv_seams":
+					opts.relax_uv_seams = self.expect_bool(&v, arg.line, arg.col, "decimate relax_uv_seams")!;
 				case "preserve_materials": case "materials":
 					opts.preserve_materials = self.expect_bool(&v, arg.line, arg.col, "decimate preserve_materials")!;
 				case "angle": case "sharp_angle": case "sharp_angle_deg":
 					opts.sharp_angle_deg = self.expect_num(&v, arg.line, arg.col, "decimate angle")!;
+				case "focus":
+					self.parse_decimate_focus(&v, arg.line, arg.col, &focus_list)!;
 				default:
 					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'decimate'", arg.name);
 					return EVAL_ERROR~;
@@ -10035,10 +10094,11 @@ fn Value? EvalCtx.eval_op_decimate(&self, Program* prog, Expr e, Value* target, 
 		}
 	}
 
+	opts.focus = focus_list.array_view();
 	PolyMesh? out = mesh::op_decimate(target.mesh, opts, self.ev.allocator);
 	if (catch out)
 	{
-		self.set_error(e.line, e.col, "decimate() requires ratio in (0, 1] or target_tris > 0, max_error >= 0, and angle in [0, 180]");
+		self.set_error(e.line, e.col, "decimate() requires ratio in (0, 1] or target_tris > 0, max_error >= 0, angle in [0, 180], and focus radius/weight > 0");
 		return EVAL_ERROR~;
 	}
 	return val_mesh_from(out, target, self.ev.allocator);
