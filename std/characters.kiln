@@ -135,65 +135,374 @@ def smart_cloth(color="#4a5d48", weave_scale=20, wear=0.35, rough=0.86, seed=0) 
       )
 }
 
-# Pipeable stylized projected eye overlay (almond sclera, dark limbal ring, colored iris, pupil, catchlight speck, upper lash line, and arched brow).
-def paint_eye(base, pos=(0.04, 1.56, 0.09), radius=0.022, iris_color="#3a6b48", brow_color="#2a1d15", sclera_color="#ece7dc", pupil_ratio=0.45, mirror_x=true, dir=(0, 0, 1), up=(0, 1, 0)) {
+# Refined pipeable stylized projected eye overlay (crisp bright sclera, dark limbal ring,
+# colored iris, pupil, catchlight speck, strong upper lash line, and arched brow).
+def paint_eye(base, pos=(0.04, 1.56, 0.09), radius=0.022, iris_color="#3a6b48", brow_color="#2a1d15", sclera_color="#f4f0e6", pupil_ratio=0.45, mirror_x=true, dir=(0, 0, 1), up=(0, 1, 0)) {
   eff_r = max(radius, 0.002)
   box_sz = eff_r * 2.8
   proj_depth = eff_r * 3.5
-  pr = 0.155 * clamp(pupil_ratio, 0.15, 0.85)
+  pr = 0.162 * clamp(pupil_ratio, 0.15, 0.85)
   base
     | decal_proj(
-        sd_capsule(len=0.44, r=0.045, rot=4.0, cx=0.50, cy=0.69) | sd_show(bevel=0.055),
+        sd_capsule(len=0.46, r=0.046, rot=4.0, cx=0.50, cy=0.71) | sd_show(bevel=0.055),
         pos=pos, dir=dir, up=up, size=(box_sz, box_sz), depth=proj_depth, mirror_x=mirror_x,
-        color=brow_color, rough=0.78, bump=-0.012, opacity=0.26
+        color=brow_color, rough=0.80, bump=-0.012, opacity=0.28
       )
     | decal_proj(
-        (sd_circle(r=0.45, cx=0.50, cy=0.23) | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.032),
+        (sd_circle(r=0.45, cx=0.50, cy=0.23) | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.028),
         pos=pos, dir=dir, up=up, size=(box_sz, box_sz), depth=proj_depth, mirror_x=mirror_x,
         color=sclera_color, rough=0.20, clearcoat=0.65, clearcoat_rough=0.06, bump=0.008
       )
     | decal_proj(
-        (sd_box(w=0.78, h=0.22, cx=0.50, cy=0.66)
+        (sd_box(w=0.78, h=0.20, cx=0.50, cy=0.67)
           | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.23))
-          | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.065),
+          | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.060),
         pos=pos, dir=dir, up=up, size=(box_sz, box_sz), depth=proj_depth, mirror_x=mirror_x,
-        color=sclera_color | hsl(light=-0.18), opacity=0.50
+        color=sclera_color | hsl(light=-0.14), opacity=0.36
       )
     | decal_proj(
-        (sd_circle(r=0.185, cx=0.50, cy=0.50)
+        (sd_circle(r=0.194, cx=0.50, cy=0.50)
           | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.23))
-          | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.022),
+          | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.018),
         pos=pos, dir=dir, up=up, size=(box_sz, box_sz), depth=proj_depth, mirror_x=mirror_x,
-        color=iris_color | hsl(sat=0.05, light=-0.24), rough=0.10, clearcoat=0.85, clearcoat_rough=0.04
+        color=iris_color | hsl(sat=0.06, light=-0.26), rough=0.10, clearcoat=0.85, clearcoat_rough=0.04
       )
     | decal_proj(
-        (sd_circle(r=0.155, cx=0.50, cy=0.50)
+        (sd_circle(r=0.162, cx=0.50, cy=0.50)
           | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.23))
-          | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.024),
+          | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.018),
         pos=pos, dir=dir, up=up, size=(box_sz, box_sz), depth=proj_depth, mirror_x=mirror_x,
         color=iris_color, rough=0.08, clearcoat=0.90, clearcoat_rough=0.04
       )
     | decal_proj(
         (sd_circle(r=pr, cx=0.50, cy=0.50)
           | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.23))
-          | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.018),
+          | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.015),
         pos=pos, dir=dir, up=up, size=(box_sz, box_sz), depth=proj_depth, mirror_x=mirror_x,
-        color="#121016", rough=0.06, clearcoat=0.95, clearcoat_rough=0.03
+        color="#100e14", rough=0.06, clearcoat=0.95, clearcoat_rough=0.03
       )
     | decal_proj(
-        (sd_circle(r=0.040, cx=0.56, cy=0.56)
+        (sd_circle(r=0.044, cx=0.56, cy=0.56)
           | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.23))
-          | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.015),
+          | sd_intersect(sd_circle(r=0.45, cx=0.50, cy=0.77))) | sd_show(bevel=0.014),
         pos=pos, dir=dir, up=up, size=(box_sz, box_sz), depth=proj_depth, mirror_x=mirror_x,
         color="#ffffff", rough=0.05
       )
     | decal_proj(
-        ((sd_ring(r=0.455, width=0.048, cx=0.50, cy=0.23) | sd_intersect(sd_box(w=0.76, h=0.26, cx=0.50, cy=0.63)))
-          | sd_union(
-              sd_capsule(len=0.28, r=0.034, rot=7.0, cx=0.38, cy=0.80)
-                | sd_smin(sd_capsule(len=0.24, r=0.026, rot=-11.0, cx=0.63, cy=0.80), k=0.035)
-            )) | sd_show(bevel=0.016),
+        (sd_ring(r=0.455, width=0.062, cx=0.50, cy=0.23) | sd_intersect(sd_box(w=0.78, h=0.28, cx=0.50, cy=0.63))) | sd_show(bevel=0.014),
         pos=pos, dir=dir, up=up, size=(box_sz, box_sz), depth=proj_depth, mirror_x=mirror_x,
-        color=brow_color, rough=0.76, clearcoat=0.0, bump=0.012
+        color=brow_color | hsl(light=-0.08), rough=0.78, clearcoat=0.0, bump=0.010
+      )
+    | decal_proj(
+        (sd_capsule(len=0.28, r=0.040, rot=7.0, cx=0.38, cy=0.80)
+          | sd_smin(sd_capsule(len=0.24, r=0.032, rot=-11.0, cx=0.63, cy=0.80), k=0.035)) | sd_show(bevel=0.016),
+        pos=pos, dir=dir, up=up, size=(box_sz, box_sz), depth=proj_depth, mirror_x=mirror_x,
+        color=brow_color, rough=0.80, clearcoat=0.0, bump=0.012
+      )
+}
+
+# --- Soft Painterly Stylized RPG Character Material Family ---
+
+# Soft matte hand-painted skin with broad painterly mottling, warm sky-lit bent-normal lift,
+# warm subsurface-tinted crevice shadow, subtle convex blush, and clean low-amplitude relief.
+def painted_skin(base="#dda985", blush="#c86b5e", shadow="#8a5646", rough=0.82, blush_strength=0.22, cavity_strength=0.38, seed=0) {
+  mottle = fbm(5.0, 3, seed=seed)
+  soft_brush = fbm(12.0, 2, seed=seed + 19)
+  a_in = clamp(ao, 0, 1)
+  c_in = clamp(cavity, 0, 1)
+  curv_pos = clamp(curvature, 0, 1)
+  sky = smoothstep(-0.25, 0.85, bent_ny)
+  crev_m = clamp(max(c_in, (1.0 - a_in) * 0.88) * (0.80 + 0.35 * mottle), 0, 1) * clamp(cavity_strength, 0, 1)
+  blush_m = clamp((curv_pos * 0.65 + clamp(edge_wear, 0, 1) * 0.35) * (0.68 + 0.55 * mottle), 0, 1) * clamp(blush_strength, 0, 1)
+  skin_col = base
+    | hsl(
+        hue=(mottle - 0.5) * 0.014,
+        sat=(mottle - 0.5) * 0.03 + sky * 0.015,
+        light=(mottle - 0.5) * 0.055 + (soft_brush - 0.5) * 0.02 + (sky - 0.40) * 0.075
+      )
+  pbr(
+    color=skin_col,
+    rough=clamp(rough + (mottle - 0.5) * 0.06 + (soft_brush - 0.5) * 0.03 - curv_pos * 0.03, 0.62, 0.96),
+    metal=0.0,
+    specular=0.32,
+    height=clamp(0.50 + (mottle - 0.5) * 0.014 + (soft_brush - 0.5) * 0.008, 0, 1),
+    normal_strength=0.12
+  )
+    | layer(
+        color=blush,
+        rough=clamp(rough - 0.02, 0.60, 0.96),
+        mask=blush_m
+      )
+    | layer(
+        color=shadow,
+        rough=clamp(rough + 0.06, 0.66, 0.98),
+        ao=clamp(1.0 - crev_m * 0.28, 0.60, 1.0),
+        mask=crev_m
+      )
+}
+
+# Soft matte hand-painted medieval linen/wool with vertical tonal shading, broad brush mottling
+# (no checkerboard weave grid), soft fold lift, warm crevice shadows, and optional hem/collar trim band.
+# Set `trim_h > 0` to paint a crisp matte band centered at world height `y = trim_y`.
+def painted_cloth(color="#4a634c", shadow="#2d3e30", trim_color="#c6a96b", trim_y=0.0, trim_h=0.0, rough=0.88, wear=0.22, seed=0) {
+  w_amt = clamp(wear, 0, 1)
+  mottle = fbm(4.5, 3, seed=seed)
+  grain = fbm(16.0, 2, seed=seed + 23)
+  crev = clamp(max(clamp(cavity, 0, 1), (1.0 - clamp(ao, 0, 1)) * 0.85), 0, 1)
+  edge_raw = clamp(max(clamp(edge_wear, 0, 1), clamp(curvature, 0, 1)) * (0.68 + 0.52 * mottle), 0, 1)
+  edge_m = smoothstep(0.10, 0.75, edge_raw) * w_amt
+  sky = smoothstep(-0.15, 0.85, bent_ny)
+  vert = clamp(by, 0, 1)
+  th = max(trim_h, 0.0)
+  half_h = th * 0.5
+  trim_soft = max(min(half_h * 0.25, 0.004), 1e-4)
+  trim_m = (th > 1e-5
+    ? clamp(1.0 - smoothstep(max(half_h - trim_soft, 0.0), half_h + trim_soft, abs(y - trim_y)), 0, 1)
+    : 0.0)
+  cloth_col = color
+    | hsl(
+        hue=(mottle - 0.5) * 0.016,
+        sat=(mottle - 0.5) * 0.04 - edge_m * 0.06 + (0.5 - vert) * 0.03,
+        light=(mottle - 0.5) * 0.06 + (grain - 0.5) * 0.025 + (vert - 0.45) * 0.075 + (sky - 0.40) * 0.045
+      )
+  trim_col = trim_color
+    | hsl(light=(mottle - 0.5) * 0.04 + (grain - 0.5) * 0.02)
+  pbr(
+    color=cloth_col,
+    rough=clamp(rough + (mottle - 0.5) * 0.06 + (grain - 0.5) * 0.04 - edge_m * 0.03, 0.72, 0.98),
+    metal=0.0,
+    specular=0.25,
+    height=clamp(0.50 + (mottle - 0.5) * 0.018 + (grain - 0.5) * 0.012, 0, 1),
+    normal_strength=0.14
+  )
+    | layer(
+        color=color | hsl(sat=-0.08, light=0.16),
+        rough=clamp(rough - 0.03, 0.70, 0.96),
+        mask=edge_m,
+        opacity=0.90
+      )
+    | layer(
+        color=trim_col,
+        rough=clamp(rough - 0.04, 0.68, 0.96),
+        bump=0.004,
+        mask=trim_m
+      )
+    | layer(
+        color=shadow,
+        rough=clamp(rough + 0.06, 0.78, 0.98),
+        ao=clamp(1.0 - crev * 0.30, 0.58, 1.0),
+        mask=clamp(crev * (0.58 + 0.35 * mottle), 0, 0.80)
+      )
+}
+
+# Warm matte-satin hand-painted medieval leather for boots, belts, vests, straps, and pouches:
+# soft broad mottling, burnished convex edge-wear lift, deep warm crevices, and supple low-relief grain.
+def painted_leather(color="#684327", edge="#8a5e3b", shadow="#382213", rough=0.72, wear=0.32, seed=0) {
+  w_amt = clamp(wear, 0, 1)
+  mottle = fbm(5.5, 3, seed=seed)
+  grain = fbm(20.0, 2, seed=seed + 29)
+  crev = clamp(max(clamp(cavity, 0, 1), (1.0 - clamp(ao, 0, 1)) * 0.88), 0, 1)
+  edge_raw = clamp(max(clamp(edge_wear, 0, 1), clamp(curvature, 0, 1)) * (0.68 + 0.52 * mottle), 0, 1)
+  edge_m = smoothstep(0.08, 0.72, edge_raw) * w_amt
+  sky = smoothstep(-0.15, 0.85, bent_ny)
+  base_col = color
+    | hsl(
+        hue=(mottle - 0.5) * 0.018,
+        sat=(mottle - 0.5) * 0.05,
+        light=(mottle - 0.5) * 0.065 + (grain - 0.5) * 0.025 + (sky - 0.40) * 0.05
+      )
+  pbr(
+    color=base_col,
+    rough=clamp(rough + (mottle - 0.5) * 0.07 + (grain - 0.5) * 0.04 - edge_m * 0.08, 0.52, 0.94),
+    metal=0.0,
+    specular=0.40,
+    height=clamp(0.50 + (mottle - 0.5) * 0.020 + (grain - 0.5) * 0.015, 0, 1),
+    normal_strength=0.18
+  )
+    | layer(
+        color=edge,
+        rough=clamp(rough - 0.08, 0.48, 0.90),
+        mask=edge_m,
+        opacity=0.92
+      )
+    | layer(
+        color=shadow,
+        rough=clamp(rough + 0.12, 0.65, 0.96),
+        ao=clamp(1.0 - crev * 0.34, 0.52, 1.0),
+        mask=clamp(crev * (0.62 + 0.35 * mottle), 0, 0.85)
+      )
+}
+
+# Clean hand-painted stylized hair for faceted hair locks and wedges: dark root shading in crevices,
+# warm upward sky-lit sheen, and broad soft directional strand tonal streaks (no harsh fuzzy noise).
+def painted_hair(base="#5a3a24", root="#362113", tip="#7a5236", rough=0.82, seed=0) {
+  strands = fbm_aniso(14.0, 3.5, 14.0, 3, seed=seed)
+  broad = fbm(5.0, 2, seed=seed + 17)
+  crev = clamp(max(clamp(cavity, 0, 1), (1.0 - clamp(ao, 0, 1)) * 0.88), 0, 1)
+  sky = smoothstep(-0.15, 0.85, bent_ny)
+  tip_m = clamp((sky * 0.58 + clamp(curvature, 0, 1) * 0.30 + clamp(by, 0, 1) * 0.20) * (0.68 + 0.55 * strands), 0, 1)
+  root_m = clamp(crev * (0.72 + 0.35 * (1.0 - strands)) + (1.0 - sky) * 0.18, 0, 0.88)
+  hair_col = lerp(base, tip, smoothstep(0.28, 0.85, tip_m) * 0.65)
+    | hsl(
+        hue=(broad - 0.5) * 0.018,
+        sat=(strands - 0.5) * 0.04,
+        light=(strands - 0.5) * 0.085 + (broad - 0.5) * 0.04
+      )
+  pbr(
+    color=hair_col,
+    rough=clamp(rough + (1.0 - strands) * 0.06 + crev * 0.06 - sky * 0.04, 0.62, 0.96),
+    metal=0.0,
+    specular=0.35,
+    height=clamp(0.50 + (strands - 0.5) * 0.032 + (broad - 0.5) * 0.012, 0, 1),
+    normal_strength=0.20
+  )
+    | layer(
+        color=root,
+        rough=clamp(rough + 0.08, 0.72, 0.98),
+        ao=clamp(1.0 - crev * 0.34, 0.54, 1.0),
+        mask=root_m
+      )
+    | sheen(
+        color=tip | hsl(sat=-0.10, light=0.14),
+        rough=0.68,
+        mask=clamp(sky * 0.35 + strands * 0.15, 0, 0.48)
+      )
+}
+
+# Soft painterly coat shading for big faceted wolf and beast planes: clean dorsal-to-belly
+# gradient with broad brushstroke breakup, crevice darkening, subtle rim sheen, and low clean relief.
+def painted_fur(dorsal="#5d5852", belly="#cfc4b2", transition=0.48, rough=0.86, seed=0) {
+  stroke = fbm_aniso(9.0, 3.8, 9.0, 3, seed=seed)
+  broad = fbm(4.5, 3, seed=seed + 23)
+  tr = clamp(transition, 0.05, 0.95)
+  dorsal_field = clamp(by * 0.56 + (ny * 0.5 + 0.5) * 0.44 + (broad - 0.5) * 0.14 + (stroke - 0.5) * 0.08, 0, 1)
+  dorsal_m = smoothstep(max(tr - 0.18, 0.0), min(tr + 0.18, 1.0), dorsal_field)
+  fur_base = lerp(belly, dorsal, dorsal_m)
+  crev = clamp(max(clamp(cavity, 0, 1), (1.0 - clamp(ao, 0, 1)) * 0.85), 0, 1)
+  sky = smoothstep(-0.15, 0.85, bent_ny)
+  fur_col = fur_base
+    | hsl(
+        hue=(broad - 0.5) * 0.016,
+        sat=(stroke - 0.5) * 0.035,
+        light=(stroke - 0.5) * 0.08 + (broad - 0.5) * 0.05 + (sky - 0.40) * 0.05
+      )
+  pbr(
+    color=fur_col,
+    rough=clamp(rough + (1.0 - stroke) * 0.06 + crev * 0.06, 0.68, 0.98),
+    metal=0.0,
+    specular=0.28,
+    height=clamp(0.50 + (stroke - 0.5) * 0.036 + (broad - 0.5) * 0.018, 0, 1),
+    normal_strength=0.22
+  )
+    | layer(
+        color=dorsal | hsl(sat=-0.05, light=-0.22),
+        rough=clamp(rough + 0.08, 0.78, 0.98),
+        ao=clamp(1.0 - crev * 0.30, 0.56, 1.0),
+        mask=clamp(crev * (0.58 + 0.32 * (1.0 - stroke)), 0, 0.82),
+        color_blend="multiply",
+        opacity=0.62
+      )
+    | sheen(
+        color=fur_base | hsl(sat=-0.10, light=0.16),
+        rough=0.72,
+        mask=clamp(0.24 + stroke * 0.22 + sky * 0.14, 0, 0.58)
+      )
+}
+
+# Pipeable stylized facial painting overlay: subtle eye-socket warmth, rosy cheeks and nose bridge,
+# optional lower-jaw beard/stubble, crisp stylized mouth line, and mirrored eyes + brows.
+# All feature offsets scale proportionally from `eye_radius` relative to `eye_pos`.
+def paint_face(base, eye_pos=(0.036, 1.635, 0.098), eye_radius=0.019, iris_color="#3b6b4c", brow_color="#3a2417", cheek_color="#cb6d5e", lip_color="#a35b52", beard_color="#4a311f", beard_amount=0.0, mirror_x=true, dir=(0, 0, 1)) {
+  r = max(eye_radius, 0.002)
+  ex = eye_pos.x
+  ey = eye_pos.y
+  ez = eye_pos.z
+  dx = dir.x
+  dy = dir.y
+  dz = dir.z
+  d_inv = 1.0 / max(sqrt(dx * dx + dy * dy + dz * dz), 1e-6)
+  ndx = dx * d_inv
+  ndy = dy * d_inv
+  ndz = dz * d_inv
+  cx = mirror_x ? 0.0 : ex
+  eff_nx = mirror_x ? (x < 0.0 ? -nx : nx) : nx
+  front_m = smoothstep(0.0, 0.25, eff_nx * ndx + ny * ndy + nz * ndz)
+  socket_m = clamp(
+    mask_ellipsoid(
+      center=(ex, ey + 0.15 * r, ez - 0.10 * r * ndz),
+      radii=(1.55 * r, 1.15 * r, 1.80 * r),
+      soft=0.72,
+      mirror_x=mirror_x
+    ) * front_m,
+    0, 1
+  )
+  cheek_m = clamp(
+    max(
+      mask_ellipsoid(
+        center=(ex + 0.55 * r, ey - 1.35 * r, ez - 0.35 * r * ndz),
+        radii=(1.45 * r, 0.95 * r, 1.55 * r),
+        soft=0.68,
+        mirror_x=mirror_x
+      ),
+      mask_ellipsoid(
+        center=(cx, ey - 0.95 * r, ez + 0.35 * r * ndz),
+        radii=(0.75 * r, 1.05 * r, 1.50 * r),
+        soft=0.72
+      ) * 0.65
+    ) * front_m,
+    0, 1
+  )
+  b_amt = clamp(beard_amount, 0, 1) * step(1e-5, beard_amount)
+  beard_m = (b_amt > 0.0
+    ? clamp(
+        mask_ellipsoid(
+          center=(cx, ey - 3.65 * r, ez - 0.95 * r * ndz),
+          radii=(3.85 * r, 2.35 * r, 3.60 * r),
+          soft=0.45
+        ) * (0.76 + 0.36 * fbm(24.0, 3, seed=41)) * b_amt * front_m,
+        0, 1
+      )
+    : 0.0)
+  mouth_pos = (cx, ey - 2.65 * r, ez)
+  mouth_dir = (mirror_x ? 0.0 : dx, dy, dz)
+  mouth_w = r * 3.4
+  mouth_h = r * 1.8
+  mouth_depth = r * 3.8
+  base
+    | layer(
+        color=brow_color | hsl(sat=-0.06, light=0.16),
+        rough=0.84,
+        mask=socket_m,
+        opacity=0.18
+      )
+    | layer(
+        color=cheek_color,
+        rough=0.80,
+        mask=cheek_m,
+        opacity=0.28
+      )
+    | layer(
+        color=beard_color,
+        rough=0.88,
+        bump=0.004,
+        mask=beard_m
+      )
+    | decal_proj(
+        sd_capsule(len=0.38, r=0.095, rot=0.0, cx=0.50, cy=0.44) | sd_show(bevel=0.06),
+        pos=mouth_pos, dir=mouth_dir, size=(mouth_w, mouth_h), depth=mouth_depth, mirror_x=false,
+        color=lip_color, rough=0.78, opacity=0.42
+      )
+    | decal_proj(
+        sd_capsule(len=0.52, r=0.052, rot=0.0, cx=0.50, cy=0.50) | sd_show(bevel=0.022),
+        pos=mouth_pos, dir=mouth_dir, size=(mouth_w, mouth_h), depth=mouth_depth, mirror_x=false,
+        color=lip_color | hsl(light=-0.16), rough=0.74, bump=-0.006, opacity=0.90
+      )
+    | paint_eye(
+        pos=eye_pos,
+        radius=r,
+        iris_color=iris_color,
+        brow_color=brow_color,
+        mirror_x=mirror_x,
+        dir=dir
       )
 }

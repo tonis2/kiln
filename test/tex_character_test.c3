@@ -833,3 +833,431 @@ fn void test_character_masks_decals_and_stdlib_zero_leaks()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_tuple_component_access_unclamped_and_errors()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+		"top_pos = (0.036, 1.635, -0.098)\n"
+		"def probe_tuple(p, d=(0, 0, 1)) {\n"
+		"    # Encode unclamped coordinates into [0, 1] channels without clamping intermediate tuple values.\n"
+		"    pbr(\n"
+		"        color=rgb(p.x * 10.0, p.y * 0.5, -p.z * 5.0),\n"
+		"        rough=clamp(p[1] * 0.5, 0.05, 0.95),\n"
+		"        height=clamp((d.z + 1.0) * 0.5, 0.0, 1.0)\n"
+		"    )\n"
+		"}\n"
+		"material m_inline = probe_tuple((0.036, 1.635, -0.098))\n"
+		"material m_top = probe_tuple(top_pos, d=\"+z\")\n"
+		"material m_neg {\n"
+		"    v = -(0.02, -1.40, 0.08)\n"
+		"    pbr(color=rgb(v.y * 0.5, -v.x * 10.0, -v[2] * 5.0), rough=0.8)\n"
+		"}\n";
+
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	EvalCtx ctx = { .pos = { 0, 0, 0 }, .normal = { 0, 0, 1 } };
+	TexProgram* p_in = ev.tex_programs.get_ref(ev.scene.mat_map["m_inline"]!!)!!;
+	TexProgram* p_top = ev.tex_programs.get_ref(ev.scene.mat_map["m_top"]!!)!!;
+	TexProgram* p_neg = ev.tex_programs.get_ref(ev.scene.mat_map["m_neg"]!!)!!;
+
+	PbrSample s_in = p_in.eval(&ctx);
+	PbrSample s_top = p_top.eval(&ctx);
+	PbrSample s_neg = p_neg.eval(&ctx);
+
+	test::eq_approx(s_in.albedo.x, 0.36, delta: 1e-4);
+	test::eq_approx(s_in.albedo.y, 0.8175, delta: 1e-4);
+	test::eq_approx(s_in.albedo.z, 0.49, delta: 1e-4);
+	test::eq_approx(s_in.roughness, 0.8175, delta: 1e-4);
+	test::eq_approx(s_in.height, 1.0, delta: 1e-4);
+
+	test::eq_approx(s_top.albedo.x, 0.36, delta: 1e-4);
+	test::eq_approx(s_top.albedo.y, 0.8175, delta: 1e-4);
+	test::eq_approx(s_top.albedo.z, 0.49, delta: 1e-4);
+	test::eq_approx(s_top.height, 1.0, delta: 1e-4);
+
+	test::eq_approx(s_neg.albedo.x, 0.70, delta: 1e-4);
+	test::eq_approx(s_neg.albedo.y, 0.20, delta: 1e-4);
+	test::eq_approx(s_neg.albedo.z, 0.40, delta: 1e-4);
+
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	String[4] bad_cases = {
+		"material e1 { t = (1, 2); pbr(\"#888\", height=t.z) }",
+		"material e2 { t = (1, 2, 3); pbr(\"#888\", height=t[3]) }",
+		"material e3 { t = (1, 2, 3); pbr(\"#888\", height=t[x]) }",
+		"material e4 { c = \"#ff8844\"; pbr(\"#888\", height=c.x) }",
+	};
+	foreach (bsrc : bad_cases)
+	{
+		lang::Program bast = lang::parse_program(bsrc, mem, &err)!!;
+		defer bast.free();
+		TexProgram? bres = tex::compile_tex_program(&bast, kiln_tex_character_test_helpers::first_material_expr(&bast), {}, mem, &err);
+		test::@error(bres, tex::TEX_COMPILE_ERROR);
+		test::gt(err.len(), (sz)0);
+	}
+}
+
+fn void test_painted_character_materials_matte_and_trim()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+		"import \"std/characters.kiln\"\n"
+		"material p_skin = painted_skin(seed=2)\n"
+		"material p_cloth = painted_cloth(color=\"#4a634c\", shadow=\"#2d3e30\", seed=4)\n"
+		"material p_cloth_trim = painted_cloth(color=\"#4a634c\", shadow=\"#2d3e30\", trim_color=\"#d8b566\", trim_y=0.72, trim_h=0.04, seed=4)\n"
+		"material p_leather = painted_leather(seed=6)\n"
+		"material p_hair = painted_hair(seed=8)\n"
+		"material p_fur = painted_fur(seed=10)\n";
+
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	TexProgram* prog_skin = ev.tex_programs.get_ref(ev.scene.mat_map["p_skin"]!!)!!;
+	TexProgram* prog_cloth = ev.tex_programs.get_ref(ev.scene.mat_map["p_cloth"]!!)!!;
+	TexProgram* prog_trim = ev.tex_programs.get_ref(ev.scene.mat_map["p_cloth_trim"]!!)!!;
+	TexProgram* prog_leather = ev.tex_programs.get_ref(ev.scene.mat_map["p_leather"]!!)!!;
+	TexProgram* prog_hair = ev.tex_programs.get_ref(ev.scene.mat_map["p_hair"]!!)!!;
+	TexProgram* prog_fur = ev.tex_programs.get_ref(ev.scene.mat_map["p_fur"]!!)!!;
+
+	// 1. painted_skin: matte roughness, warm bent_ny sky lift, warm crevice shadow, convex blush.
+	EvalCtx skin_sky = { .pos = { 0.05f, 1.55f, 0.09f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.85f, 0.52f }, .ao = 1.0f };
+	EvalCtx skin_down = { .pos = { 0.05f, 1.55f, 0.09f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, -0.40f, 0.91f }, .ao = 1.0f };
+	EvalCtx skin_crev = { .pos = { 0.05f, 1.55f, 0.09f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.2f, 0.98f }, .ao = 0.15f, .cavity = 0.90f };
+	EvalCtx skin_conv = { .pos = { 0.05f, 1.55f, 0.09f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.85f, 0.52f }, .ao = 1.0f, .curvature = 0.95f, .edge_wear = 0.90f };
+
+	PbrSample s_sky = prog_skin.eval(&skin_sky);
+	PbrSample s_down = prog_skin.eval(&skin_down);
+	PbrSample s_crev = prog_skin.eval(&skin_crev);
+	PbrSample s_conv = prog_skin.eval(&skin_conv);
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_sky));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_down));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_crev));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_conv));
+	test::eq_approx(s_sky.metallic, 0.0, delta: 1e-5);
+	test::ge(s_sky.roughness, 0.62f);
+	test::le(s_sky.roughness, 0.96f);
+	float luma_sky = s_sky.albedo.x * 0.2126f + s_sky.albedo.y * 0.7152f + s_sky.albedo.z * 0.0722f;
+	float luma_down = s_down.albedo.x * 0.2126f + s_down.albedo.y * 0.7152f + s_down.albedo.z * 0.0722f;
+	float luma_crev = s_crev.albedo.x * 0.2126f + s_crev.albedo.y * 0.7152f + s_crev.albedo.z * 0.0722f;
+	test::gt(luma_sky, luma_down + 0.02f);
+	test::lt(luma_crev, luma_sky - 0.06f);
+	test::gt(s_conv.albedo.x - s_conv.albedo.y, s_sky.albedo.x - s_sky.albedo.y + 0.008f);
+
+	// 2. painted_cloth: matte roughness, vertical gradient, fold wear, crevice shadow, and optional trim band.
+	EvalCtx cl_top = { .pos = { 0.15f, 1.20f, 0.12f }, .bbox = { 0.5f, 0.90f, 0.5f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.5f, 0.86f }, .ao = 1.0f };
+	EvalCtx cl_bot = { .pos = { 0.15f, 1.20f, 0.12f }, .bbox = { 0.5f, 0.10f, 0.5f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.5f, 0.86f }, .ao = 1.0f };
+	EvalCtx cl_edge = { .pos = { 0.15f, 1.20f, 0.12f }, .bbox = { 0.5f, 0.50f, 0.5f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.5f, 0.86f }, .ao = 1.0f, .curvature = 0.95f, .edge_wear = 0.95f };
+	EvalCtx cl_flat = { .pos = { 0.15f, 1.20f, 0.12f }, .bbox = { 0.5f, 0.50f, 0.5f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.5f, 0.86f }, .ao = 1.0f };
+	EvalCtx cl_crev = { .pos = { 0.15f, 1.20f, 0.12f }, .bbox = { 0.5f, 0.50f, 0.5f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.5f, 0.86f }, .ao = 0.15f, .cavity = 0.90f };
+	EvalCtx cl_on_trim = { .pos = { 0.15f, 0.72f, 0.12f }, .bbox = { 0.5f, 0.15f, 0.5f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.4f, 0.9f }, .ao = 1.0f };
+	EvalCtx cl_off_trim = { .pos = { 0.15f, 0.92f, 0.12f }, .bbox = { 0.5f, 0.50f, 0.5f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.4f, 0.9f }, .ao = 1.0f };
+
+	PbrSample s_ct = prog_cloth.eval(&cl_top);
+	PbrSample s_cb = prog_cloth.eval(&cl_bot);
+	PbrSample s_ce = prog_cloth.eval(&cl_edge);
+	PbrSample s_cf = prog_cloth.eval(&cl_flat);
+	PbrSample s_cc = prog_cloth.eval(&cl_crev);
+	PbrSample s_no_trim = prog_cloth.eval(&cl_on_trim);
+	PbrSample s_trim_hit = prog_trim.eval(&cl_on_trim);
+	PbrSample s_trim_miss = prog_trim.eval(&cl_off_trim);
+	PbrSample s_plain_miss = prog_cloth.eval(&cl_off_trim);
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_ct));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_trim_hit));
+	test::eq_approx(s_cf.metallic, 0.0, delta: 1e-5);
+	test::ge(s_cf.roughness, 0.72f);
+	test::le(s_cf.roughness, 0.98f);
+	test::ge(s_trim_hit.roughness, 0.68f);
+	float ct_luma = s_ct.albedo.x * 0.2126f + s_ct.albedo.y * 0.7152f + s_ct.albedo.z * 0.0722f;
+	float cb_luma = s_cb.albedo.x * 0.2126f + s_cb.albedo.y * 0.7152f + s_cb.albedo.z * 0.0722f;
+	float ce_luma = s_ce.albedo.x * 0.2126f + s_ce.albedo.y * 0.7152f + s_ce.albedo.z * 0.0722f;
+	float cf_luma = s_cf.albedo.x * 0.2126f + s_cf.albedo.y * 0.7152f + s_cf.albedo.z * 0.0722f;
+	float cc_luma = s_cc.albedo.x * 0.2126f + s_cc.albedo.y * 0.7152f + s_cc.albedo.z * 0.0722f;
+	test::gt(ct_luma, cb_luma + 0.02f);
+	test::gt(ce_luma, cf_luma + 0.015f);
+	test::lt(cc_luma, cf_luma - 0.04f);
+
+	// Crisp gold trim stripe at y == 0.72 when trim_h > 0, absent when trim_h == 0 or away from y == 0.72.
+	test::gt(s_trim_hit.albedo.x, 0.70f);
+	test::gt(s_trim_hit.albedo.y, 0.55f);
+	test::gt(s_trim_hit.albedo.x, s_trim_hit.albedo.z + 0.25f);
+	test::gt(s_no_trim.albedo.y, s_no_trim.albedo.x + 0.04f);
+	test::eq_approx(s_trim_miss.albedo.x, s_plain_miss.albedo.x, delta: 1e-5);
+	test::eq_approx(s_trim_miss.albedo.y, s_plain_miss.albedo.y, delta: 1e-5);
+	test::eq_approx(s_trim_miss.albedo.z, s_plain_miss.albedo.z, delta: 1e-5);
+
+	// 3. painted_leather: matte-satin roughness, burnished convex edges, deep warm crevices.
+	PbrSample s_lf = prog_leather.eval(&cl_flat);
+	PbrSample s_le = prog_leather.eval(&cl_edge);
+	PbrSample s_lc = prog_leather.eval(&cl_crev);
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_lf));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_le));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_lc));
+	test::eq_approx(s_lf.metallic, 0.0, delta: 1e-5);
+	test::ge(s_lf.roughness, 0.55f);
+	test::le(s_lf.roughness, 0.90f);
+	test::lt(s_lf.roughness, s_cf.roughness);
+	float lf_luma = s_lf.albedo.x * 0.2126f + s_lf.albedo.y * 0.7152f + s_lf.albedo.z * 0.0722f;
+	float le_luma = s_le.albedo.x * 0.2126f + s_le.albedo.y * 0.7152f + s_le.albedo.z * 0.0722f;
+	float lc_luma = s_lc.albedo.x * 0.2126f + s_lc.albedo.y * 0.7152f + s_lc.albedo.z * 0.0722f;
+	test::gt(le_luma, lf_luma + 0.02f);
+	test::lt(lc_luma, lf_luma - 0.05f);
+	test::lt(s_le.roughness, s_lf.roughness);
+	test::gt(s_lc.roughness, s_lf.roughness);
+
+	// 4. painted_hair: matte roughness, dark root crevice shading vs warm sky-lit tips.
+	EvalCtx hair_tip = { .pos = { 0.04f, 1.72f, 0.04f }, .bbox = { 0.5f, 0.90f, 0.5f }, .normal = { 0, 1, 0 }, .bent_normal = { 0, 0.95f, 0.3f }, .ao = 1.0f, .curvature = 0.65f };
+	EvalCtx hair_root = { .pos = { 0.04f, 1.62f, 0.04f }, .bbox = { 0.5f, 0.15f, 0.5f }, .normal = { 0, -0.5f, 0.86f }, .bent_normal = { 0, -0.5f, 0.86f }, .ao = 0.15f, .cavity = 0.90f };
+	PbrSample s_ht = prog_hair.eval(&hair_tip);
+	PbrSample s_hr = prog_hair.eval(&hair_root);
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_ht));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_hr));
+	test::eq_approx(s_ht.metallic, 0.0, delta: 1e-5);
+	test::ge(s_ht.roughness, 0.62f);
+	test::le(s_ht.roughness, 0.96f);
+	float ht_luma = s_ht.albedo.x * 0.2126f + s_ht.albedo.y * 0.7152f + s_ht.albedo.z * 0.0722f;
+	float hr_luma = s_hr.albedo.x * 0.2126f + s_hr.albedo.y * 0.7152f + s_hr.albedo.z * 0.0722f;
+	test::gt(ht_luma, hr_luma + 0.10f);
+
+	// 5. painted_fur: matte roughness, clean grey dorsal-to-cream belly gradient, crevice shading.
+	EvalCtx fur_dorsal = { .pos = { 0.08f, 0.82f, 0.15f }, .bbox = { 0.5f, 0.92f, 0.5f }, .normal = { 0, 1, 0 }, .bent_normal = { 0, 1, 0 }, .ao = 1.0f };
+	EvalCtx fur_belly = { .pos = { 0.08f, 0.42f, 0.15f }, .bbox = { 0.5f, 0.08f, 0.5f }, .normal = { 0, -1, 0 }, .bent_normal = { 0, -1, 0 }, .ao = 1.0f };
+	EvalCtx fur_crev = { .pos = { 0.08f, 0.82f, 0.15f }, .bbox = { 0.5f, 0.92f, 0.5f }, .normal = { 0, 1, 0 }, .bent_normal = { 0, 1, 0 }, .ao = 0.15f, .cavity = 0.90f };
+	PbrSample s_fd = prog_fur.eval(&fur_dorsal);
+	PbrSample s_fb = prog_fur.eval(&fur_belly);
+	PbrSample s_fc = prog_fur.eval(&fur_crev);
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_fd));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_fb));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_fc));
+	test::eq_approx(s_fd.metallic, 0.0, delta: 1e-5);
+	test::ge(s_fd.roughness, 0.68f);
+	test::le(s_fd.roughness, 0.98f);
+	float fd_luma = s_fd.albedo.x * 0.2126f + s_fd.albedo.y * 0.7152f + s_fd.albedo.z * 0.0722f;
+	float fb_luma = s_fb.albedo.x * 0.2126f + s_fb.albedo.y * 0.7152f + s_fb.albedo.z * 0.0722f;
+	float fc_luma = s_fc.albedo.x * 0.2126f + s_fc.albedo.y * 0.7152f + s_fc.albedo.z * 0.0722f;
+	test::gt(fb_luma, fd_luma + 0.20f);
+	test::lt(fc_luma, fd_luma - 0.04f);
+}
+
+fn void test_paint_face_features_beard_scaling_and_baked_head()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+		"import \"std/characters.kiln\"\n"
+		"material base_skin = painted_skin(base=\"#dda985\", blush=\"#c86b5e\", shadow=\"#8a5646\", rough=0.82, seed=3)\n"
+		"material face_clean {\n"
+		"    painted_skin(base=\"#dda985\", blush=\"#c86b5e\", shadow=\"#8a5646\", rough=0.82, seed=3)\n"
+		"      | paint_face(eye_pos=(0.036, 1.635, 0.098), eye_radius=0.019, iris_color=\"#2e8b48\", brow_color=\"#3a2417\", cheek_color=\"#cb6d5e\", lip_color=\"#a35b52\")\n"
+		"}\n"
+		"material face_beard {\n"
+		"    painted_skin(base=\"#dda985\", blush=\"#c86b5e\", shadow=\"#8a5646\", rough=0.82, seed=3)\n"
+		"      | paint_face(eye_pos=(0.036, 1.635, 0.098), eye_radius=0.019, iris_color=\"#2e8b48\", brow_color=\"#3a2417\", cheek_color=\"#cb6d5e\", lip_color=\"#a35b52\", beard_color=\"#4a311f\", beard_amount=0.80)\n"
+		"}\n"
+		"material goblin_face {\n"
+		"    painted_skin(base=\"#6f8748\", blush=\"#7d7a42\", shadow=\"#3d4f28\", rough=0.84, seed=5)\n"
+		"      | paint_face(eye_pos=(0.024, 0.995, 0.062), eye_radius=0.013, iris_color=\"#d4a220\", brow_color=\"#253017\", cheek_color=\"#7c6c38\", lip_color=\"#4a582e\")\n"
+		"}\n";
+
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	TexProgram* p_skin = ev.tex_programs.get_ref(ev.scene.mat_map["base_skin"]!!)!!;
+	TexProgram* p_clean = ev.tex_programs.get_ref(ev.scene.mat_map["face_clean"]!!)!!;
+	TexProgram* p_beard = ev.tex_programs.get_ref(ev.scene.mat_map["face_beard"]!!)!!;
+	TexProgram* p_goblin = ev.tex_programs.get_ref(ev.scene.mat_map["goblin_face"]!!)!!;
+
+	float r = 0.019f;
+	float box_sz = r * 2.8f;
+
+	// Front-facing adult face probes: eyes (mirrored), iris, bright sclera, upper lash, brow, cheek, mouth, chin.
+	EvalCtx eye_r = { .pos = { 0.036f, 1.635f, 0.098f }, .normal = { 0.30f, 0.0f, 0.95f }, .ao = 1.0f };
+	EvalCtx eye_l = { .pos = { -0.036f, 1.635f, 0.098f }, .normal = { -0.30f, 0.0f, 0.95f }, .ao = 1.0f };
+	EvalCtx iris_r = { .pos = { 0.036f - 0.11f * box_sz, 1.635f, 0.098f }, .normal = { 0.25f, 0.0f, 0.97f }, .ao = 1.0f };
+	EvalCtx sclera_r = { .pos = { 0.036f - 0.25f * box_sz, 1.635f, 0.098f }, .normal = { 0.20f, 0.0f, 0.98f }, .ao = 1.0f };
+	EvalCtx lash_r = { .pos = { 0.036f, 1.635f + 0.185f * box_sz, 0.098f }, .normal = { 0.30f, 0.05f, 0.95f }, .ao = 1.0f };
+	EvalCtx brow_r = { .pos = { 0.036f, 1.635f + 0.31f * box_sz, 0.098f }, .normal = { 0.30f, 0.10f, 0.95f }, .ao = 1.0f };
+	EvalCtx cheek_r = { .pos = { 0.036f + 0.55f * r, 1.635f - 1.35f * r, 0.098f - 0.35f * r }, .normal = { 0.40f, 0.0f, 0.91f }, .ao = 1.0f };
+	EvalCtx mouth_c = { .pos = { 0.0f, 1.635f - 2.65f * r, 0.098f }, .normal = { 0.0f, 0.0f, 1.0f }, .ao = 1.0f };
+	EvalCtx chin_c = { .pos = { 0.0f, 1.635f - 3.65f * r, 0.098f - 0.95f * r }, .normal = { 0.0f, -0.20f, 0.98f }, .ao = 1.0f };
+
+	PbrSample s_er = p_clean.eval(&eye_r);
+	PbrSample s_el = p_clean.eval(&eye_l);
+	PbrSample s_ir = p_clean.eval(&iris_r);
+	PbrSample s_sc = p_clean.eval(&sclera_r);
+	PbrSample s_la = p_clean.eval(&lash_r);
+	PbrSample s_br = p_clean.eval(&brow_r);
+	PbrSample s_ch = p_clean.eval(&cheek_r);
+	PbrSample s_ch_base = p_skin.eval(&cheek_r);
+	PbrSample s_mo = p_clean.eval(&mouth_c);
+	PbrSample s_mo_base = p_skin.eval(&mouth_c);
+	PbrSample s_chin_clean = p_clean.eval(&chin_c);
+	PbrSample s_chin_base = p_skin.eval(&chin_c);
+	PbrSample s_chin_beard = p_beard.eval(&chin_c);
+
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_er));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_mo));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_chin_beard));
+
+	// Symmetric dark pupils, green iris, crisp bright sclera, dark upper lash, dark matte brow.
+	test::lt(s_er.albedo.x, 0.12f);
+	test::lt(s_el.albedo.x, 0.12f);
+	test::gt(s_ir.albedo.y, s_ir.albedo.x + 0.18f);
+	test::gt(s_sc.albedo.x, 0.84f);
+	test::gt(s_sc.albedo.y, 0.82f);
+	test::gt(s_sc.albedo.z, 0.78f);
+	test::lt(s_la.albedo.x, 0.28f);
+	test::lt(s_br.albedo.x, 0.30f);
+	test::gt(s_br.roughness, 0.68f);
+
+	// Cheek warmth increases redness ratio relative to unpainted base skin at the same point.
+	test::gt(s_ch.albedo.x - s_ch.albedo.y, s_ch_base.albedo.x - s_ch_base.albedo.y + 0.015f);
+
+	// Crisp mouth line is distinctly darker and rosier than base skin.
+	float mo_luma = s_mo.albedo.x * 0.2126f + s_mo.albedo.y * 0.7152f + s_mo.albedo.z * 0.0722f;
+	float mo_base_luma = s_mo_base.albedo.x * 0.2126f + s_mo_base.albedo.y * 0.7152f + s_mo_base.albedo.z * 0.0722f;
+	test::lt(mo_luma, mo_base_luma - 0.15f);
+	test::gt(s_mo.albedo.x, s_mo.albedo.y + 0.10f);
+
+	// Chin matches unpainted skin when beard_amount == 0, and darkens to matte beard when beard_amount > 0.
+	test::eq_approx(s_chin_clean.albedo.x, s_chin_base.albedo.x, delta: 1e-4);
+	test::eq_approx(s_chin_clean.albedo.y, s_chin_base.albedo.y, delta: 1e-4);
+	float chin_clean_luma = s_chin_clean.albedo.x * 0.2126f + s_chin_clean.albedo.y * 0.7152f + s_chin_clean.albedo.z * 0.0722f;
+	float chin_beard_luma = s_chin_beard.albedo.x * 0.2126f + s_chin_beard.albedo.y * 0.7152f + s_chin_beard.albedo.z * 0.0722f;
+	test::lt(chin_beard_luma, chin_clean_luma - 0.15f);
+	test::gt(s_chin_beard.roughness, 0.78f);
+
+	// Strictly ZERO bleed on back-facing texels (even at front coordinates with reversed normal!).
+	EvalCtx[4] back_probes = {
+		{ .pos = { 0.036f, 1.635f, -0.098f }, .normal = { 0.30f, 0.0f, -0.95f }, .ao = 1.0f },
+		{ .pos = { 0.036f, 1.635f, 0.098f }, .normal = { 0.0f, 0.0f, -1.0f }, .ao = 1.0f },
+		{ .pos = { 0.0f, 1.635f - 2.65f * r, 0.098f }, .normal = { 0.0f, 0.0f, -1.0f }, .ao = 1.0f },
+		{ .pos = { 0.0f, 1.635f - 3.65f * r, 0.098f - 0.95f * r }, .normal = { 0.0f, 0.0f, -1.0f }, .ao = 1.0f },
+	};
+	foreach (&bp : back_probes)
+	{
+		PbrSample s_b = p_beard.eval(bp);
+		PbrSample s_ref = p_skin.eval(bp);
+		test::eq_approx(s_b.albedo.x, s_ref.albedo.x, delta: 1e-4);
+		test::eq_approx(s_b.albedo.y, s_ref.albedo.y, delta: 1e-4);
+		test::eq_approx(s_b.albedo.z, s_ref.albedo.z, delta: 1e-4);
+	}
+
+	// Proportional scaling for 1.1 m goblin face (eye_radius = 0.013).
+	float gr = 0.013f;
+	EvalCtx gob_eye = { .pos = { 0.024f, 0.995f, 0.062f }, .normal = { 0.30f, 0.0f, 0.95f }, .ao = 1.0f };
+	EvalCtx gob_mouth = { .pos = { 0.0f, 0.995f - 2.65f * gr, 0.062f }, .normal = { 0.0f, 0.0f, 1.0f }, .ao = 1.0f };
+	EvalCtx gob_back = { .pos = { 0.024f, 0.995f, -0.062f }, .normal = { 0.0f, 0.0f, -1.0f }, .ao = 1.0f };
+	PbrSample s_ge = p_goblin.eval(&gob_eye);
+	PbrSample s_gm = p_goblin.eval(&gob_mouth);
+	PbrSample s_gb = p_goblin.eval(&gob_back);
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_ge));
+	assert(kiln_tex_character_test_helpers::pbr_valid(s_gm));
+	test::lt(s_ge.albedo.x, 0.12f);
+	float gm_luma = s_gm.albedo.x * 0.2126f + s_gm.albedo.y * 0.7152f + s_gm.albedo.z * 0.0722f;
+	float gb_luma = s_gb.albedo.x * 0.2126f + s_gb.albedo.y * 0.7152f + s_gb.albedo.z * 0.0722f;
+	test::lt(gm_luma, gb_luma - 0.08f);
+
+	// Full 128x128 baked sphere head with bearded paint_face: crisp front eye/brow/mouth/beard, clean back.
+	BakedMaps head_maps = kiln_tex_character_test_helpers::make_baked_head_maps({ 0.0, 1.635, 0.0 }, 0.105, 128, mem);
+	defer head_maps.free();
+
+	BakedPbrTextures head_tex = tex::synthesize_pbr(&head_maps, p_beard, { .bump_strength = 2.0f, .threads = 2 }, mem);
+	defer head_tex.free();
+
+	sz front_eye_dark = 0;
+	sz front_sclera_bright = 0;
+	sz front_mouth_px = 0;
+	sz front_beard_px = 0;
+	sz back_checked = 0;
+	sz back_dark = 0;
+	sz count = (sz)head_maps.width * (sz)head_maps.height;
+	for (sz i = 0; i < count; i++)
+	{
+		if (!head_maps.valid[i]) continue;
+		Vec3f p = head_maps.position[i];
+		Vec3f n = head_maps.normal[i];
+		int pr = (int)head_tex.albedo_rgba[i * 4 + 0];
+		int pg = (int)head_tex.albedo_rgba[i * 4 + 1];
+		int pb = (int)head_tex.albedo_rgba[i * 4 + 2];
+
+		if (n.z > 0.30f && p.z > 0.0f)
+		{
+			float dr = math::sqrt((p.x - 0.036f) * (p.x - 0.036f) + (p.y - 1.635f) * (p.y - 1.635f));
+			float dl = math::sqrt((p.x + 0.036f) * (p.x + 0.036f) + (p.y - 1.635f) * (p.y - 1.635f));
+			if ((dr < 0.022f || dl < 0.022f) && pr < 45 && pg < 45 && pb < 50) front_eye_dark++;
+			if ((dr < 0.022f || dl < 0.022f) && pr > 210 && pg > 205 && pb > 195) front_sclera_bright++;
+			if (math::abs(p.x) < 0.024f && math::abs(p.y - (1.635f - 2.65f * r)) < 0.008f && pr > pg + 25 && pg < 110) front_mouth_px++;
+			if (math::abs(p.x) < 0.045f && p.y < 1.635f - 3.1f * r && pr < 140 && pg < 105) front_beard_px++;
+		}
+		else if (n.z < -0.30f && p.z < 0.0f)
+		{
+			back_checked++;
+			if (pr < 70 && pg < 70 && pb < 70) back_dark++;
+		}
+	}
+
+	test::gt(front_eye_dark, (sz)0);
+	test::gt(front_sclera_bright, (sz)0);
+	test::gt(front_mouth_px, (sz)0);
+	test::gt(front_beard_px, (sz)0);
+	test::gt(back_checked, (sz)0);
+	test::eq(back_dark, (sz)0);
+}
+
+fn void test_painted_materials_and_paint_face_zero_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"import \"std/characters.kiln\"\n"
+			"eye_c = (0.036, 1.635, 0.098)\n"
+			"material head_clean = painted_skin() | paint_face(eye_pos=eye_c)\n"
+			"material head_beard = painted_skin() | paint_face(eye_pos=eye_c, beard_amount=0.75)\n"
+			"material tunic = painted_cloth(trim_color=\"#d8b566\", trim_y=0.72, trim_h=0.04)\n"
+			"material boots = painted_leather()\n"
+			"material hair = painted_hair()\n"
+			"material wolf = painted_fur()\n"
+			"material combo { mat_blend(head_beard, mat_blend(tunic, mat_blend(boots, mat_blend(hair, wolf, mask=0.5), mask=0.5), mask=0.5), mask=0.5) }\n";
+
+		lang::EvalResult res = ev.eval(script);
+		defer res.free();
+		assert(res.ok, "%s", res.error);
+
+		TexProgram* p = ev.tex_programs.get_ref(ev.scene.mat_map["combo"]!!)!!;
+		TexProgram copy = p.clone(&tracker);
+		defer copy.free();
+
+		EvalCtx probe = { .pos = { 0.036f, 1.635f, 0.098f }, .bbox = { 0.5f, 0.5f, 0.5f }, .normal = { 0, 0, 1 }, .bent_normal = { 0, 0.6f, 0.8f }, .ao = 0.9f };
+		PbrSample s0 = p.eval(&probe);
+		PbrSample s1 = copy.eval(&probe);
+		assert(kiln_tex_character_test_helpers::pbr_valid(s0));
+		test::eq_approx(s0.albedo.x, s1.albedo.x, delta: 1e-6);
+		test::eq_approx(s0.albedo.y, s1.albedo.y, delta: 1e-6);
+		test::eq_approx(s0.albedo.z, s1.albedo.z, delta: 1e-6);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}

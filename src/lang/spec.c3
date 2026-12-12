@@ -284,42 +284,42 @@ Node graphs ("tex_nodes"): material name { ... } / def fn(...) { ... }`;
 const String SPEC_TEX_NODES =
 `# .kiln Tex-Graph Nodes
 ## Blocks & Stdlib
-material m{...} def f(a,b=1){...} # locals; out=
-std/{masks,materials,characters}.kiln: mask_{edge_wear,dirt,dust,rust,ground,light,drips}; smart_{moss,rust,edge_chip,grime,stone_wall,aged_bronze,oak_planks,woven_cloth,skin,fur,cloth}; paint_eye
-## Patterns (.height/.mask/.cell_id/.edge_dist/.tilt/.local_u/.local_v;seed=0)
+material m{..} def f(a,b=1){..}#locals;out=
+std/{masks,materials,characters}.kiln: mask_{edge_wear,dirt,dust,rust,ground,light,drips}; smart_{moss,rust,edge_chip,grime,stone_wall,aged_bronze,oak_planks,woven_cloth,skin,fur,cloth}; painted_{skin,cloth,leather,hair,fur}; paint_{eye,face}
+## Patterns (.{height,mask,cell_id,edge_dist,tilt,local_u,local_v};seed=0)
 tile_grid(scale=4,ratio=2,stagger=.5,gap=.05,bevel=.08,vary=.25)
 uneven_bricks(scale=4,ratio=2,min_len=.45,max_len=1.55,gap=.05,bevel=.08,vary=.25)
 voronoi(scale=4,jitter=.9,gap=.06,bevel=.1) cracks(scale=3,width=.04,depth=.8,warp=.45,oct=3)
 planks(scale=3,ratio=5,stagger=.35,gap=.03,bevel=.06,vary=.3,grain=1)
 weave_grid(scale=12,width=.72,stitch=1,bevel=.25,vary=.15)
-wood_grain(ring_scale=18,pore_scale=140,warp=.45,splits=.25)#.tone/.height/.pores/.splits
+wood_grain(ring_scale=18,pore_scale=140,warp=.45,splits=.25)#.{tone,height,pores,splits}
 tiler(s,cols=4,rows=4,scale=.7,jitter=.15,rot=0,rot_jitter=0,scale_jitter=.15,vary=.25,bevel=.12)
 splatter(s,count=6,layers=3,density=.65,scale=.65,rot=0,rot_jitter=180,scale_jitter=.35,vary=.35,bevel=.15)#s=circle|box|hex|ring|capsule|cross|dome|scalar
-## 2D SDFs, 3D Masks & Decals
+## 2D SDFs, Masks & Decals
 sd_circle(r=.35) sd_box(w=.5,h=.5,r=0) sd_ring(r=.35,width=.08)#cx=.5,cy=.5
 sd_polygon(sides=6,r=.35,round=0,rot=0) sd_capsule(len=.4,r=.12,rot=0) sd_cross(size=.4,arm=.12,round=0)
 sd_{union,sub,intersect}(a,b) sd_{smin,smax}(a,b,k=.05) sd_annular(d,r=.05) sd_show(d,bevel=.05)
 mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0) mask_capsule(a=,b=,r=.1,soft=.35,mirror_x=0)
 decal_proj(source,pos=,dir=,up=,size=,depth=.15,mirror_x=0)#expr|PNG->s|RGBA|stage
-## Noises & F0 (seed=0)
+## Noises & F0
 fbm_aniso(sx,sy,sz,oct=5) hammered(scale=24,depth=1) micro_pitting(scale=65,density=.45) grunge(scale=8)
 scratches(scale=12,layers=4,length=.55,width=.055,waviness=.18,angle=0,jitter=1)
 fibers(scale=28,length=.65,width=.08,waviness=.25,angle=0,jitter=.35)
 metal_f0(gold|copper|brass|bronze|silver|aluminum|chrome|steel|iron|titanium) detail=,normal_strength=1
-## Filters (piped)
-levels(in_low=,in_high=,gamma=,out_low=,out_high=) invert() hist_scan(pos=,contrast=) hist_range(pos=,range=) curve([(x,y),..])
-gradient([(p,c),..]) hsl(hue=,sat=,light=) tint(col,amount=.5) rgb/rgba(r,g,b,a=1) .r/.g/.b/.a/.luma
+## Filters
+levels(in_{low,high}=,gamma=,out_{low,high}=) invert() hist_{scan(pos=,contrast=),range(pos=,range=)} curve([(x,y),..])
+gradient([(p,c),..]) hsl(hue=,sat=,light=) tint(col,amount=.5) rgb/rgba(r,g,b,a=1) .{r,g,b,a,luma,x,y,z}
 blend(mode,other,opacity=1)#normal|multiply|screen|overlay|soft_light|add|sub|min|max
-## Scope, Warps & Passes (1..32px)
-cell_uv(target,pat,rot=,jitter_rot=,jitter_offset=1,jitter_scale=,scale=1)#piped
+## Warps & Passes (1..32px)
+cell_uv(target,pat,rot=,jitter_{rot,offset,scale}=,scale=1)#piped
 warp(f|dx,dy,dz,intensity=.05) dir_warp(f,dir=,intensity=.08) slope_blur(s,intensity=.05,samples=4,mode="min|max|avg")
-blur(radius=2) sharpen(radius=2,amount=1) bevel_map(m,radius=3) height_curv(h,radius=3,strength=1) height_ao(h,radius=4,strength=1)
+blur(radius=2) sharpen(radius=2,amount=1) bevel_map(m,radius=3) height_{curv,ao}(h,radius=,strength=1)
 dir_blur(x,angle=0,radius=6) edge_detect(x,width=2,threshold=.15,strength=1) dilate/erode(x,radius=3) buffer(x)
-## Tile & Blend
+## Tile/Blend
 pbr/preset/load_mat(..,tileable=,uv_scale=,uv_offset=,uv_rot=,ktx=)|tile(scale=,offset=,rot=,seamless=)|uv_transform(..)
 image_{gray(p,s=1,channel=),color(p,s=1),normal(p,s=1,flip_y=0)}(..,mode="triplanar|uv",layer=0)
 Vars: contact_ao,bent_nx/ny/nz,thickness; normal=,normal_flip_y=
-layer/mat_blend(..,blend="normal|height",height_contrast=,height_offset=,opacity=1,color_blend=,rough_blend=,height_blend=)`;
+layer/mat_blend(..,blend="normal|height",height_contrast=,height_offset=,opacity=1,{color,rough,height}_blend=)`;
 
 const String SPEC_PRESETS =
 `# .kiln Smart Material Presets (13 Built-ins)
