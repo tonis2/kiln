@@ -9095,6 +9095,7 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 	UvProjection proj = BOX;
 	double scale = 1.0;
 	Axis axis = Y;
+	bool flip_v = false;
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -9121,7 +9122,7 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 			}
 			else
 			{
-				self.set_error(arg.line, arg.col, "uv_project() accepts at most 3 arguments (mode='box', scale=1.0, axis=y)");
+				self.set_error(arg.line, arg.col, "uv_project() accepts at most 3 positional arguments (mode='box', scale=1.0, axis=y)");
 				return EVAL_ERROR~;
 			}
 			pos++;
@@ -9130,6 +9131,10 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 		{
 			scale = self.expect_num(&v, arg.line, arg.col, "uv_project scale")!;
 		}
+		else if (arg.name == "flip_v")
+		{
+			flip_v = self.expect_bool(&v, arg.line, arg.col, "uv_project flip_v")!;
+		}
 		else
 		{
 			self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'uv_project'", arg.name);
@@ -9137,7 +9142,7 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 		}
 	}
 
-	if (catch mesh::op_uv_project(target.mesh, proj, scale, axis))
+	if (catch mesh::op_uv_project(target.mesh, proj, scale, axis, flip_v))
 	{
 		self.set_error(e.line, e.col, "uv_project() requires finite scale > 0");
 		return EVAL_ERROR~;

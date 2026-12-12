@@ -918,6 +918,21 @@ fn void test_compute_tangents_unwrapped_and_fallback()
 	defer tri_empty.free();
 	mesh::compute_tangents(&tri_empty);
 	test::eq(tri_empty.tangents.len(), 0);
+
+	// 6. flip_v=true maps glTF top-down V (+Z on +Y faces, -Y on walls) with w = +1.0f.
+	PolyMesh quad_gltf = mesh::prim_plane(1.0, 1.0)!!;
+	defer quad_gltf.free();
+	mesh::op_uv_project(&quad_gltf, PLANAR, scale: 1.0, axis: Y, flip_v: true)!!;
+	TriMesh tri_gltf = quad_gltf.triangulate(mem);
+	defer tri_gltf.free();
+	mesh::compute_tangents(&tri_gltf);
+	@assert_valid_tangents(&tri_gltf);
+	for (sz i = 0; i < tri_gltf.tangents.len(); i++)
+	{
+		Vec4f t4 = tri_gltf.tangents[i];
+		test::eq_approx(t4.x, 1.0f, delta: 1e-4f);
+		test::eq_approx(t4.w, 1.0f, delta: 1e-6f);
+	}
 }
 
 fn void test_uv_empty_invalid_args_and_no_leaks()

@@ -2137,10 +2137,11 @@ fn UvProjection? parse_uv_projection(String name) => @pool()
  @param proj : "Projection mode"
  @param scale : "Uniform UV coordinate multiplier (> 0, finite)"
  @param axis : "Principal axis for `PLANAR` and `CYLINDRICAL` projections"
+ @param flip_v : "Negate V for glTF top-down texture coordinates"
 
  @return? INVALID_UV_ARGS
 *>
-fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis axis = Y) => @pool()
+fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis axis = Y, bool flip_v = false) => @pool()
 {
 	if (!math::is_finite(scale) || scale <= 0.0) return INVALID_UV_ARGS~;
 
@@ -2346,6 +2347,11 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 					m.uvs[f.start + ci] = { (float)(u * scale), (float)(face_h[ci] * scale) };
 				}
 			}
+	}
+
+	if (flip_v)
+	{
+		foreach (&uv : m.uvs) uv.y = -uv.y;
 	}
 }
 

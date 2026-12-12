@@ -1456,6 +1456,7 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 	List {uint[3]} cap_tris;
 	cap_tris.tinit(cap_edges.len() * 2 + 16);
 
+	bool write_uv = out.uvs.len() == out.face_verts.len() && out.uvs.len() > 0;
 	for (sz oi = 0; oi < outers.len(); oi++)
 	{
 		TopoCapLoop outer = loops[outers[oi]];
@@ -1473,6 +1474,14 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 		foreach (tri : cap_tris)
 		{
 			out.add_face(tri[..], outer.material);
+			if (write_uv)
+			{
+				for (sz k = 0; k < 3; k++)
+				{
+					Vec2d pt = pts_2d[tri[k]];
+					out.uvs.push({ (float)pt.x, (float)pt.y });
+				}
+			}
 		}
 	}
 }
@@ -1559,17 +1568,22 @@ fn PolyMesh? op_bisect(
 	HashMap {ulong, uint} cut_cache;
 	cut_cache.tinit(m.face_verts.len() + 16);
 
+	bool has_uv = m.uvs.len() == m.face_verts.len() && m.uvs.len() > 0;
 	out.verts.reserve(vert_count);
 	out.faces.reserve(face_count);
 	out.face_verts.reserve(m.face_verts.len());
+	if (has_uv) out.uvs.reserve(m.uvs.len());
 
 	List {uint} clipped;
 	clipped.tinit(32);
+	List {Vec2f} clipped_uv;
+	clipped_uv.tinit(32);
 
 	for (sz fi = 0; fi < face_count; fi++)
 	{
 		uint[] loop = m.face_indices(fi);
 		if (loop.len < 3) continue;
+		sz f_start = m.faces[fi].start;
 
 		bool f_in = false;
 		bool f_out = false;
@@ -1590,11 +1604,13 @@ fn PolyMesh? op_bisect(
 		}
 
 		clipped.clear();
+		clipped_uv.clear();
 		sz k = loop.len;
 		for (sz i = 0; i < k; i++)
 		{
+			sz next_i = (i + 1) % k;
 			uint cur = loop[i];
-			uint nxt = loop[(i + 1) % k];
+			uint nxt = loop[next_i];
 			ichar s_cur = side[cur];
 			ichar s_nxt = side[nxt];
 
@@ -1609,23 +1625,43 @@ fn PolyMesh? op_bisect(
 					orig_map[cur] = mapped;
 				}
 				uint vid = (uint)mapped;
-				if (clipped.len() == 0 || clipped[^1] != vid) clipped.push(vid);
+				if (clipped.len() == 0 || clipped[^1] != vid)
+				{
+					clipped.push(vid);
+					if (has_uv) clipped_uv.push(m.uvs[f_start + i]);
+				}
 			}
 
 			if ((s_cur < 0 && s_nxt > 0) || (s_cur > 0 && s_nxt < 0))
 			{
 				uint cid = topo_get_cut_vert(m, &out, sd, &cut_cache, cur, nxt, cut_n, cut_d);
-				if (clipped.len() == 0 || clipped[^1] != cid) clipped.push(cid);
+				if (clipped.len() == 0 || clipped[^1] != cid)
+				{
+					clipped.push(cid);
+					if (has_uv)
+					{
+						uint lo = cur < nxt ? cur : nxt;
+						uint hi = cur < nxt ? nxt : cur;
+						double denom = sd[lo] - sd[hi];
+						double t_lo = math::abs(denom) > 1e-24 ? math::clamp(sd[lo] / denom, 0.0, 1.0) : 0.5;
+						float t = (float)(cur == lo ? t_lo : 1.0 - t_lo);
+						Vec2f uv0 = m.uvs[f_start + i];
+						Vec2f uv1 = m.uvs[f_start + next_i];
+						clipped_uv.push(uv0 + (uv1 - uv0) * t);
+					}
+				}
 			}
 		}
 
 		while (clipped.len() > 1 && clipped[^1] == clipped[0])
 		{
 			(void)clipped.pop();
+			if (has_uv) (void)clipped_uv.pop();
 		}
 		if (clipped.len() >= 3)
 		{
 			out.add_face(clipped.array_view(), m.faces[fi].material);
+			if (has_uv) out.uvs.push_all(clipped_uv.array_view());
 		}
 	}
 

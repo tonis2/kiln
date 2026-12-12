@@ -643,3 +643,50 @@ fn void test_topo_tracking_allocator_zero_leaks()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), 0);
 }
+
+fn void test_bisect_preserves_and_interpolates_uvs()
+{
+	// Project glTF top-down box UVs onto a slab, then slice twice diagonally (hip roof pattern).
+	PolyMesh slab = mesh::prim_box(4.0, 0.2, 2.0)!!;
+	defer slab.free();
+	mesh::op_move(&slab, 0.0, 0.1, 1.0);
+	mesh::op_uv_project(&slab, BOX, scale: 0.5, flip_v: true)!!;
+	test::eq(slab.uvs.len(), slab.face_verts.len());
+
+	PolyMesh cut1 = mesh::op_bisect(&slab, { 1.0, 0.0, -1.0 }, 0.0, clear_inner: false, cap: true)!!;
+	defer cut1.free();
+	test::eq(cut1.uvs.len(), cut1.face_verts.len());
+	test::gt(cut1.uvs.len(), (sz)0);
+	test::eq(mesh::check_invariants(&cut1).watertight, true);
+
+	// Second diagonal bisect must preserve UVs through consecutive cuts as well.
+	PolyMesh cut2 = mesh::op_bisect(&cut1, { -1.0, 0.0, -1.0 }, 0.0, clear_inner: false, cap: true)!!;
+	defer cut2.free();
+	test::eq(cut2.uvs.len(), cut2.face_verts.len());
+	test::gt(cut2.uvs.len(), (sz)0);
+	test::eq(mesh::check_invariants(&cut2).watertight, true);
+
+	// Verify top face (+Y) kept exact interpolated UVs: u = 0.5 * x, v = +0.5 * z.
+	bool saw_top = false;
+	for (sz fi = 0; fi < cut2.faces.len(); fi++)
+	{
+		Vec3d n = cut2.face_normal(fi);
+		if (n.y < 0.99) continue;
+		saw_top = true;
+		Face f = cut2.faces[fi];
+		for (sz ci = 0; ci < f.count; ci++)
+		{
+			Vec3d p = cut2.verts[cut2.face_verts[f.start + ci]];
+			Vec2f uv = cut2.uvs[f.start + ci];
+			test::eq_approx((double)uv.x, p.x * 0.5, delta: 1e-5);
+			test::eq_approx((double)uv.y, p.z * 0.5, delta: 1e-5);
+		}
+	}
+	test::eq(saw_top, true);
+
+	// Uncapped bisect also preserves exact per-corner UV count.
+	PolyMesh open_cut = mesh::op_bisect(&slab, { 1.0, 0.0, 0.0 }, 0.25, clear_inner: true, cap: false)!!;
+	defer open_cut.free();
+	test::eq(open_cut.uvs.len(), open_cut.face_verts.len());
+	test::gt(open_cut.uvs.len(), (sz)0);
+}

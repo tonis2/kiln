@@ -344,7 +344,7 @@ Parts are automatically unwrapped when baked if they lack UVs; use UV ops for ex
 
 ## UV Operators
   mesh | unwrap(angle=45.0, margin=0.01)          # conformal LSCM unwrap + skyline packing into [0,1]^2
-  mesh | uv_project(mode="box", scale=1.0, axis=y)# parametric projection: box, planar, cylindrical
+  mesh | uv_project(mode="box", scale=1.0, axis=y, flip_v=false) # parametric projection: box, planar, cylindrical
   atlas(parts=[], angle=45.0, margin=0.01)        # pack listed parts (or all visible) into shared [0,1]^2 atlas
 
 ## Baking & Debug Channels (MCP eval/export & CLI bake/eval/export)
