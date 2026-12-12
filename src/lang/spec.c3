@@ -119,52 +119,46 @@ and watertight 2-manifold topology. All boolean ops are pipeable (a | op(b)) or 
 
 const String SPEC_SCULPT =
 `# .kiln SDF Sculpting & QEM Decimation Reference
-Build organic blended solids as analytic SDF graphs, extract watertight 2-manifold meshes
-via Marching Tetrahedra, then simplify to exact game-asset budgets with QEM decimation.
+Build organic solids as analytic SDF graphs, extract watertight 2-manifold meshes,
+then simplify to exact game-asset budgets with QEM decimation.
 
-## SDF Primitives (all centered at origin in Y-up meters)
+## SDF Primitives (centered at origin, Y-up meters)
   sdf_sphere(r=0.5)
-  sdf_box(s) / sdf_box(w, h, d)               # full dimensions matching box()
+  sdf_box(s) / sdf_box(w, h, d)
   sdf_round_box(s, r=0.05) / sdf_round_box(w, h, d, r=0.05)
-  sdf_capsule(r=0.25, h=1.0)                  # vertical Y-up capsule
-  sdf_capsule(a, b, r=0.25)                   # 3D segment capsule from a=(x,y,z) to b=(x,y,z)
-  sdf_taper_capsule(a, b, r0, r1)             # exact round-cone capsule (or vertical (r0, r1, h))
-  sdf_chain([(pt, r), ...], k=0.0)            # multi-joint tapered limb/tail chain (or (x,y,z,r))
+  sdf_capsule(r=0.25, h=1.0) / sdf_capsule(a, b, r=0.25)
+  sdf_taper_capsule(a, b, r0, r1)             # round-cone capsule (or (r0, r1, h))
+  sdf_chain([(pt, r), ...], k=0.0)            # tapered limb/tail chain (or (x,y,z,r))
   sdf_torus(major=0.5, minor=0.15)            # ring in XZ plane
   sdf_ellipsoid(rx, ry, rz)                   # semi-axis radii (or 3-tuple)
   sdf_cone(r, h) / sdf_cone(r_bot, r_top, h)
   sdf_cyl(r=0.5, h=1.0)
-  sdf_plane(normal=(0,1,0), offset=0)         # half-space (combine via intersect/ssub)
+  sdf_plane(normal=(0,1,0), offset=0)         # half-space (intersect/ssub)
 
 ## SDF Combinators (pipeable a | op(b, ...) or direct op(a, b, ...))
   smin(other, k=0.1, at=...)                  # smooth union (alias: sdf_union)
   ssub(other, k=0.1, at=...)                  # smooth subtract (alias: sdf_sub)
   smax(other, k=0.1, at=...)                  # smooth intersect (alias: sdf_intersect)
-  add/union, cut/subtract/diff, intersect/common  # overloaded on SDF with default k=0.0
-  # at=(x,y,z) or at=[(x,y,z), ...] offsets 'other' before combining.
+  add/union, cut/subtract/diff, intersect/common # SDF default k=0.0; at=(x,y,z)|[...]
 
 ## SDF Modifiers (pipeable or direct)
   move(x, y, z) / rot(rx, ry, rz) / scale(s | sx, sy, sz)
-  mirror(axis=x)                              # symmetric reflection across axis plane
-  shell(thickness) / sdf_shell(thickness)     # hollow wall of given thickness
-  sdf_round(radius)                           # smooth outward inflation by radius
-  sdf_displace(amp=0.05, freq=3.0, octaves=3, seed=0, ridged=false)  # or displace(...)
-  sdf_garment(offset=0.015, thickness=0.015, mask=..., flare=0.0, k=0.008) # clothing/armor shell
+  mirror(axis=x) / shell(t) / sdf_shell(t) / sdf_round(r)
+  sdf_displace(amp=0.05, freq=3.0, octaves=3, seed=0, ridged=false) # or displace(...)
+  sdf_garment(offset=0.015, thickness=0.015, mask=..., flare=0.0, k=0.008)
 
 ## Extraction & QEM Decimation
-  sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60)  # res 8..384; aliases: to_mesh, sculpt
+  sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60) # res 8..384; to_mesh/sculpt
   decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true,
            preserve_uv=true, preserve_materials=true, angle=35, focus=[])
-    # Positional shorthand: decimate(0.3) sets ratio; decimate(1200) sets target_tris.
-    # focus=[((x,y,z), radius, weight), ...] boosts QEM error inside spheres (e.g. head/face).
+    # Shorthand: decimate(0.3)->ratio; decimate(1200)->target_tris.
+    # focus=[((x,y,z), radius, weight), ...] boosts QEM error inside spheres (e.g. head).
 
 ## Example
   rock = sdf_ellipsoid(0.6, 0.45, 0.5)
     | smin(sdf_sphere(0.35), k=0.14, at=(0.35, 0.15, 0.1))
     | sdf_displace(amp=0.06, freq=3.5, octaves=4, seed=7, ridged=true)
-    | sdf_mesh(res=56)
-    | decimate(target_tris=1200)
-    | ground()`;
+    | sdf_mesh(res=56) | decimate(target_tris=1200) | ground()`;
 
 const String SPEC_SELECTORS =
 `# .kiln Selectors Reference
