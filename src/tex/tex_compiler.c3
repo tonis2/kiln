@@ -814,9 +814,12 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 	{
 		case NUMBER:
 		case BOOL:
-		case UNARY:
 		case BINARY:
 		case FIELD:
+			return TY_SCALAR;
+
+		case UNARY:
+			if (e.unary.op == NEG && self.ast.expr(e.unary.operand).kind == TUPLE) return TY_OTHER;
 			return TY_SCALAR;
 
 		case STRING:
@@ -828,8 +831,10 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 
 		case LIST:
 		case LIST_COMP:
-		case INDEX:
 			return TY_OTHER;
+
+		case INDEX:
+			return TY_SCALAR;
 
 		case TERNARY:
 			self.infer_depth++;
@@ -2762,6 +2767,105 @@ fn TexExprRef? TexCompiler.compile_scalar_signed(&self, lang::ExprId id, bool ne
 
 	self.prog.is_procedural = true;
 	return self.commit_code_slice(&local_ops);
+}
+
+fn void? TexCompiler.emit_tuple_comp_scalar(
+	&self,
+	lang::ExprId id,
+	sz comp,
+	lang::Expr* site,
+	bool negate = false)
+{
+	lang::Expr* e = self.ast.expr(id);
+	if (e.kind == IDENT)
+	{
+		if (try sym = self.find_sym(e.name))
+		{
+			if (sym.kind == SYM_STRING && comp < 3)
+			{
+				Vec3f d = self.parse_dir_string(e, sym.str_val)!;
+				float v = comp == 0 ? d.x : (comp == 1 ? d.y : d.z);
+				self.push_sstack(site, 1)!;
+				self.emit({ .op = PUSH_CONST, .imm = negate ? -v : v });
+				return;
+			}
+			if ((sym.kind == SYM_AST_REF || sym.kind == SYM_COLOR)
+				&& sym.def_ast != null
+				&& sym.def_expr != lang::NO_EXPR)
+			{
+				if (self.reemit_depth >= MAX_TEX_REEMIT_DEPTH)
+				{
+					self.fail(site, "Maximum expression re-emission depth exceeded");
+					return TEX_COMPILE_ERROR~;
+				}
+				lang::Program* prev_ast = self.ast;
+				sz prev_floor = self.sym_floor;
+				sz prev_limit = self.sym_limit;
+				self.reemit_depth++;
+				self.ast = sym.def_ast;
+				self.sym_floor = sym.def_sym_floor;
+				self.sym_limit = sym.def_sym_limit;
+				defer
+				{
+					self.ast = prev_ast;
+					self.sym_floor = prev_floor;
+					self.sym_limit = prev_limit;
+					self.reemit_depth--;
+				}
+				self.emit_tuple_comp_scalar(sym.def_expr, comp, site, negate)!;
+				return;
+			}
+			self.fail_fmt(site, "Variable '%s' is not a tuple", e.name);
+			return TEX_COMPILE_ERROR~;
+		}
+		if (try b = self.find_binding(e.name))
+		{
+			if ((sz)b.tuple_len > comp)
+			{
+				float v = comp == 0 ? b.raw_tuple.x
+					: (comp == 1 ? b.raw_tuple.y
+					: (comp == 2 ? b.raw_tuple.z : b.raw_tuple.w));
+				self.push_sstack(site, 1)!;
+				self.emit({ .op = PUSH_CONST, .imm = negate ? -v : v });
+				return;
+			}
+			if (b.is_string && comp < 3)
+			{
+				Vec3f d = self.parse_dir_string(e, b.str_val)!;
+				float v = comp == 0 ? d.x : (comp == 1 ? d.y : d.z);
+				self.push_sstack(site, 1)!;
+				self.emit({ .op = PUSH_CONST, .imm = negate ? -v : v });
+				return;
+			}
+		}
+	}
+	if (e.kind == STRING && comp < 3)
+	{
+		Vec3f d = self.parse_dir_string(e, e.text)!;
+		float v = comp == 0 ? d.x : (comp == 1 ? d.y : d.z);
+		self.push_sstack(site, 1)!;
+		self.emit({ .op = PUSH_CONST, .imm = negate ? -v : v });
+		return;
+	}
+	if (e.kind == UNARY && e.unary.op == NEG)
+	{
+		self.emit_tuple_comp_scalar(e.unary.operand, comp, site, !negate)!;
+		return;
+	}
+	if (e.kind == TUPLE)
+	{
+		lang::ExprId[] elems = self.ast.expr_arg_slice(e.elems.elem_start, e.elems.elem_count);
+		if (comp >= elems.len)
+		{
+			self.fail(site, "Tuple index out of bounds");
+			return TEX_COMPILE_ERROR~;
+		}
+		self.emit_scalar_node(elems[comp])!;
+		if (negate) self.emit({ .op = NEG });
+		return;
+	}
+	self.fail(site, "Expected a tuple for component access");
+	return TEX_COMPILE_ERROR~;
 }
 
 fn void? TexCompiler.emit_vec3_to_sstack(
@@ -5197,10 +5301,33 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 					self.cur_cstack--;
 					self.push_sstack(e, 1)!;
 					self.emit({ .op = UNPACK_COLOR_COMP, .aux = comp });
+				case "x":
+				case "y":
+				case "z":
+				case "w":
+					sz comp = e.field_op.field == "x" ? 0
+						: (e.field_op.field == "y" ? 1
+						: (e.field_op.field == "z" ? 2 : 3));
+					self.emit_tuple_comp_scalar(e.field_op.target, comp, e)!;
 				default:
 					self.fail_fmt(e, "Unknown texture field '.%s'", e.field_op.field);
 					return TEX_COMPILE_ERROR~;
 			}
+
+		case INDEX:
+			TexExprRef ir = self.compile_scalar(e.index_op.index)!;
+			if (!ir.is_const || !math::is_finite(ir.const_val) || ir.const_val < 0.0f)
+			{
+				self.fail(e, "Tuple index must be a non-negative constant integer");
+				return TEX_COMPILE_ERROR~;
+			}
+			float rounded = math::floor(ir.const_val + 0.5f);
+			if (math::abs(ir.const_val - rounded) > 1e-4f || rounded > 3.0f)
+			{
+				self.fail(e, "Tuple index must be a constant integer in 0..3");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_tuple_comp_scalar(e.index_op.target, (sz)rounded, e)!;
 
 		case UNARY:
 			self.emit_scalar_node(e.unary.operand)!;
