@@ -150,7 +150,7 @@ then simplify to exact game-asset budgets with QEM decimation.
 ## Extraction & QEM Decimation
   sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60) # res 8..384; to_mesh/sculpt
   decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true,
-           preserve_uv=true, preserve_materials=true, angle=35, focus=[])
+           preserve_uv=true, preserve_materials=true, angle=35, focus=[], symmetric=false)
     # Shorthand: decimate(0.3)->ratio; decimate(1200)->target_tris.
     # focus=[((x,y,z), radius, weight), ...] boosts QEM error inside spheres (e.g. head).
 
@@ -347,6 +347,7 @@ Parts are automatically unwrapped when baked if they lack UVs; use UV ops for ex
 ## UV Operators
   mesh | unwrap(angle=45.0, margin=0.01)          # conformal LSCM unwrap + skyline packing into [0,1]^2
   mesh | uv_project(mode="box", scale=1.0, axis=y, flip_v=false) # parametric projection: box, planar, cylindrical
+  mesh | uv_weight(weight, faces=all)             # per-face UV texel priority [0.1..8.0] (1.0 default)
   atlas(parts=[], angle=45.0, margin=0.01)        # pack listed parts (or all visible) into shared [0,1]^2 atlas
 
 ## Baking & Debug Channels (MCP eval/export & CLI bake/eval/export)

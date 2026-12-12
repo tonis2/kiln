@@ -2356,6 +2356,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "displace":
 		case "unwrap":
 		case "uv_project":
+		case "uv_weight":
 		case "add":
 		case "union":
 		case "cut":
@@ -5525,6 +5526,9 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "uv_project":
 			return self.eval_op_uv_project(prog, e, &target, rest);
+
+		case "uv_weight":
+			return self.eval_op_uv_weight(prog, e, &target, rest);
 
 		case "add":
 		case "union":
@@ -9478,6 +9482,84 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 	return out;
 }
 
+fn Value? EvalCtx.eval_op_uv_weight(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	if (args.len == 0)
+	{
+		self.set_error(e.line, e.col, "uv_weight() requires a weight in [0.1, 8.0] (optional faces=all)");
+		return EVAL_ERROR~;
+	}
+
+	bool has_weight = false;
+	double weight = 1.0;
+	bool has_faces = false;
+	FaceSelector faces_sel;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					Value v = self.eval_expr(prog, arg.value)!;
+					defer v.free();
+					weight = self.expect_num(&v, arg.line, arg.col, "uv_weight weight")!;
+					has_weight = true;
+				case 1:
+					faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+					has_faces = true;
+				default:
+					self.set_error(arg.line, arg.col, "uv_weight() accepts at most 2 arguments (weight, faces=all)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "weight": case "w":
+					Value v = self.eval_expr(prog, arg.value)!;
+					defer v.free();
+					weight = self.expect_num(&v, arg.line, arg.col, "uv_weight weight")!;
+					has_weight = true;
+				case "faces":
+					faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+					has_faces = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'uv_weight'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_weight)
+	{
+		self.set_error(e.line, e.col, "uv_weight() requires a weight in [0.1, 8.0]");
+		return EVAL_ERROR~;
+	}
+	if (!math::is_finite(weight) || weight < (double)mesh::MIN_UV_WEIGHT || weight > (double)mesh::MAX_UV_WEIGHT)
+	{
+		self.set_error(e.line, e.col, "uv_weight() requires finite weight in [0.1, 8.0]");
+		return EVAL_ERROR~;
+	}
+
+	if (has_faces)
+	{
+		mesh::op_set_faces_uv_weight(target.mesh, faces_sel, (float)weight);
+	}
+	else
+	{
+		target.mesh.set_uv_weight((float)weight);
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
 fn void? EvalCtx.collect_atlas_part_names(&self, Program* prog, ExprId eid, sz line, sz col, List {String}* out_names)
 {
 	Expr pe = *prog.expr(eid);
@@ -10405,6 +10487,8 @@ fn Value? EvalCtx.eval_op_decimate(&self, Program* prog, Expr e, Value* target, 
 					opts.sharp_angle_deg = self.expect_num(&v, arg.line, arg.col, "decimate angle")!;
 				case "focus":
 					self.parse_decimate_focus(&v, arg.line, arg.col, &focus_list)!;
+				case "symmetric": case "sym":
+					opts.symmetric = self.expect_bool(&v, arg.line, arg.col, "decimate symmetric")!;
 				default:
 					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'decimate'", arg.name);
 					return EVAL_ERROR~;

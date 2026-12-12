@@ -41,6 +41,7 @@ struct TopoCapEdge @local
 	MatId material;
 	FaceSmoothMode smooth_mode;
 	float smooth_angle_deg;
+	float uv_weight;
 	bool used;
 }
 
@@ -51,6 +52,7 @@ struct TopoCapLoop @local
 	MatId material;
 	FaceSmoothMode smooth_mode;
 	float smooth_angle_deg;
+	float uv_weight;
 }
 
 struct TopoBoundaryHalfEdge @local
@@ -60,6 +62,7 @@ struct TopoBoundaryHalfEdge @local
 	MatId material;
 	FaceSmoothMode smooth_mode;
 	float smooth_angle_deg;
+	float uv_weight;
 }
 
 fn PolyMesh topo_init_mesh(PolyMesh* src, Allocator allocator) @local
@@ -348,6 +351,7 @@ fn PolyMesh? op_extrude_faces(PolyMesh* m, FaceSelector sel, double dist, Alloca
 					.material = sf.material,
 					.smooth_mode = sf.smooth_mode,
 					.smooth_angle_deg = sf.smooth_angle_deg,
+					.uv_weight = sf.uv_weight,
 				});
 				on_sel_boundary[a] = true;
 				on_sel_boundary[b] = true;
@@ -398,7 +402,7 @@ fn PolyMesh? op_extrude_faces(PolyMesh* m, FaceSelector sel, double dist, Alloca
 			foreach (vi : loop) scratch.push((uint)orig_map[vi]);
 		}
 		Face f = m.faces[fi];
-		out.add_face(scratch.array_view(), f.material, f.smooth_mode, f.smooth_angle_deg);
+		out.add_face(scratch.array_view(), f.material, f.smooth_mode, f.smooth_angle_deg, f.uv_weight);
 	}
 
 	// Stitch each selected-region boundary half-edge `(a -> b)` with `(a, b, b', a')`:
@@ -409,7 +413,7 @@ fn PolyMesh? op_extrude_faces(PolyMesh* m, FaceSelector sel, double dist, Alloca
 		uint b = (uint)orig_map[be.to];
 		uint bp = (uint)extr_map[be.to];
 		uint ap = (uint)extr_map[be.from];
-		out.add_face({ a, b, bp, ap }, be.material, be.smooth_mode, be.smooth_angle_deg);
+		out.add_face({ a, b, bp, ap }, be.material, be.smooth_mode, be.smooth_angle_deg, be.uv_weight);
 	}
 
 	return out;
@@ -627,14 +631,14 @@ fn PolyMesh? op_inset_faces(PolyMesh* m, FaceSelector sel, double amount, double
 		Face sf = m.faces[fi];
 		if (!is_sel[fi] || loop.len < 3)
 		{
-			if (loop.len >= 3) out.add_face(loop, sf.material, sf.smooth_mode, sf.smooth_angle_deg);
+			if (loop.len >= 3) out.add_face(loop, sf.material, sf.smooth_mode, sf.smooth_angle_deg, sf.uv_weight);
 			continue;
 		}
 
 		Vec3d fn_unit = m.face_normal(fi);
 		if (fn_unit.dot(fn_unit) <= 0.5)
 		{
-			out.add_face(loop, sf.material, sf.smooth_mode, sf.smooth_angle_deg);
+			out.add_face(loop, sf.material, sf.smooth_mode, sf.smooth_angle_deg, sf.uv_weight);
 			continue;
 		}
 
@@ -645,13 +649,13 @@ fn PolyMesh? op_inset_faces(PolyMesh* m, FaceSelector sel, double amount, double
 			inner_ids.push(out.add_vert(p));
 		}
 
-		out.add_face(inner_ids.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg);
+		out.add_face(inner_ids.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg, sf.uv_weight);
 
 		sz k = loop.len;
 		for (sz i = 0; i < k; i++)
 		{
 			sz next = (i + 1) % k;
-			out.add_face({ loop[i], loop[next], inner_ids[next], inner_ids[i] }, sf.material, sf.smooth_mode, sf.smooth_angle_deg);
+			out.add_face({ loop[i], loop[next], inner_ids[next], inner_ids[i] }, sf.material, sf.smooth_mode, sf.smooth_angle_deg, sf.uv_weight);
 		}
 	}
 
@@ -754,6 +758,7 @@ fn PolyMesh? op_shell(
 					.material = sf.material,
 					.smooth_mode = sf.smooth_mode,
 					.smooth_angle_deg = sf.smooth_angle_deg,
+					.uv_weight = sf.uv_weight,
 				});
 			}
 		}
@@ -792,11 +797,11 @@ fn PolyMesh? op_shell(
 
 		scratch.clear();
 		foreach (vi : loop) scratch.push((uint)outer_map[vi]);
-		out.add_face(scratch.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg);
+		out.add_face(scratch.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg, sf.uv_weight);
 
 		scratch.clear();
 		for (sz k = loop.len; k > 0; k--) scratch.push((uint)inner_map[loop[k - 1]]);
-		out.add_face(scratch.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg);
+		out.add_face(scratch.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg, sf.uv_weight);
 	}
 
 	// Each kept-shell boundary half-edge `(u -> v)` is stitched with `(v, u, u_in, v_in)` so
@@ -807,7 +812,7 @@ fn PolyMesh? op_shell(
 		uint v_out = (uint)outer_map[re.to];
 		uint u_in = (uint)inner_map[re.from];
 		uint v_in = (uint)inner_map[re.to];
-		out.add_face({ v_out, u_out, u_in, v_in }, re.material, re.smooth_mode, re.smooth_angle_deg);
+		out.add_face({ v_out, u_out, u_in, v_in }, re.material, re.smooth_mode, re.smooth_angle_deg, re.uv_weight);
 	}
 
 	return out;
@@ -1283,7 +1288,8 @@ fn void topo_record_cap_loop(
 	Vec2d[] pts_2d,
 	MatId mat,
 	FaceSmoothMode smooth_mode,
-	float smooth_angle_deg) @local
+	float smooth_angle_deg,
+	float uv_weight) @local
 {
 	if (verts.len < 3) return;
 	TopoIndexedPt2[] ring = alloc::new_array(tmem, TopoIndexedPt2, verts.len);
@@ -1299,6 +1305,7 @@ fn void topo_record_cap_loop(
 		.material = mat,
 		.smooth_mode = smooth_mode,
 		.smooth_angle_deg = smooth_angle_deg,
+		.uv_weight = uv_weight,
 	});
 }
 
@@ -1352,6 +1359,7 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 					.material = sf.material,
 					.smooth_mode = sf.smooth_mode,
 					.smooth_angle_deg = sf.smooth_angle_deg,
+					.uv_weight = sf.uv_weight,
 					.used = false,
 				});
 			}
@@ -1406,6 +1414,7 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 		MatId loop_mat = edge_slice[start_e].material;
 		FaceSmoothMode loop_sm = edge_slice[start_e].smooth_mode;
 		float loop_sa = edge_slice[start_e].smooth_angle_deg;
+		float loop_uv_w = edge_slice[start_e].uv_weight;
 		uint v0 = edge_slice[start_e].from;
 		uint cur = edge_slice[start_e].to;
 		walk.push(v0);
@@ -1418,7 +1427,7 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 			{
 				// Extract the closed sub-loop from `hit_idx` to the end of `walk`.
 				uint[] sub = walk.array_view()[hit_idx..];
-				topo_record_cap_loop(&loops, sub, pts_2d, loop_mat, loop_sm, loop_sa);
+				topo_record_cap_loop(&loops, sub, pts_2d, loop_mat, loop_sm, loop_sa, loop_uv_w);
 
 				// Trim extracted vertices from `walk` and continue if open tail remains.
 				while (walk.len() > hit_idx + 1)
@@ -1513,7 +1522,7 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 		topo_triangulate_region(&cap_tris, outer.pts, region_holes.array_view());
 		foreach (tri : cap_tris)
 		{
-			out.add_face(tri[..], outer.material, outer.smooth_mode, outer.smooth_angle_deg);
+			out.add_face(tri[..], outer.material, outer.smooth_mode, outer.smooth_angle_deg, outer.uv_weight);
 			if (write_uv)
 			{
 				for (sz k = 0; k < 3; k++)
@@ -1701,7 +1710,7 @@ fn PolyMesh? op_bisect(
 		if (clipped.len() >= 3)
 		{
 			Face sf = m.faces[fi];
-			out.add_face(clipped.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg);
+			out.add_face(clipped.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg, sf.uv_weight);
 			if (has_uv) out.uvs.push_all(clipped_uv.array_view());
 		}
 	}

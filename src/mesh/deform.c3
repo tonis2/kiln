@@ -233,6 +233,7 @@ fn PolyMesh subdivide_linear_once(PolyMesh* src, Allocator allocator) @local => 
 				.material = f.material,
 				.smooth_mode = f.smooth_mode,
 				.smooth_angle_deg = f.smooth_angle_deg,
+				.uv_weight = f.uv_weight,
 			});
 		}
 	}

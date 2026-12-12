@@ -6,7 +6,9 @@ import std::core::test;
 import std::math;
 import std::math::vector;
 import kiln::kmath;
+import kiln::lang;
 import kiln::mesh;
+import kiln::tex;
 
 struct UvIslandBox
 {
@@ -1575,4 +1577,486 @@ fn void test_uv_exact_shape_interlocks_l_brackets()
 	}
 	mesh::op_uv_unwrap(&tmesh, angle_deg: 45.0, margin: 0.01)!!;
 	@assert_valid_unwrap(&tmesh, 0.75);
+}
+
+macro double @tri_uv_density_ratio_by_y(TriMesh* tri, float split_y)
+{
+	double hi_uv = 0.0;
+	double hi_3d = 0.0;
+	double lo_uv = 0.0;
+	double lo_3d = 0.0;
+	for (sz ti = 0; ti + 2 < tri.indices.len(); ti += 3)
+	{
+		uint i0 = tri.indices[ti];
+		uint i1 = tri.indices[ti + 1];
+		uint i2 = tri.indices[ti + 2];
+		Vec3f p0 = tri.positions[i0];
+		Vec3f p1 = tri.positions[i1];
+		Vec3f p2 = tri.positions[i2];
+		float cy = (p0.y + p1.y + p2.y) / 3.0f;
+
+		Vec3d e1 = kmath::vec3f_to_d(p1 - p0);
+		Vec3d e2 = kmath::vec3f_to_d(p2 - p0);
+		Vec3d cr = e1.cross(e2);
+		double a3 = 0.5 * math::sqrt(cr.dot(cr));
+
+		Vec2f u0 = tri.uvs[i0];
+		Vec2f u1 = tri.uvs[i1];
+		Vec2f u2 = tri.uvs[i2];
+		double au = math::abs(0.5 * (((double)u1.x - (double)u0.x) * ((double)u2.y - (double)u0.y)
+			- ((double)u1.y - (double)u0.y) * ((double)u2.x - (double)u0.x)));
+
+		if (cy > split_y)
+		{
+			hi_uv += au;
+			hi_3d += a3;
+		}
+		else
+		{
+			lo_uv += au;
+			lo_3d += a3;
+		}
+	}
+	return math::sqrt((hi_uv / hi_3d) / (lo_uv / lo_3d));
+}
+
+macro double @poly_uv_density_ratio_by_mat(PolyMesh* m, MatId hi_mat, MatId lo_mat)
+{
+	double hi_uv = 0.0;
+	double hi_3d = 0.0;
+	double lo_uv = 0.0;
+	double lo_3d = 0.0;
+	for (sz fi = 0; fi < m.faces.len(); fi++)
+	{
+		Face f = m.faces[fi];
+		double a3 = m.face_area(fi);
+		double au = 0.0;
+		Vec2f u0 = m.uvs[f.start];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			Vec2f u1 = m.uvs[f.start + k];
+			Vec2f u2 = m.uvs[f.start + k + 1];
+			au += math::abs(0.5 * (((double)u1.x - (double)u0.x) * ((double)u2.y - (double)u0.y)
+				- ((double)u1.y - (double)u0.y) * ((double)u2.x - (double)u0.x)));
+		}
+		if (f.material == hi_mat)
+		{
+			hi_uv += au;
+			hi_3d += a3;
+		}
+		else if (f.material == lo_mat)
+		{
+			lo_uv += au;
+			lo_3d += a3;
+		}
+	}
+	return math::sqrt((hi_uv / hi_3d) / (lo_uv / lo_3d));
+}
+
+fn void test_uv_weight_density_boost_unwrap_and_single_atlas()
+{
+	// 1. Direct C3 API: small head box (`uv_weight = 3.5`) merged with large body box (`uv_weight = 1.0`).
+	PolyMesh head = mesh::prim_box(0.22, 0.24, 0.22)!!;
+	defer head.free();
+	mesh::op_move(&head, 0.0, 1.15, 0.0);
+	head.set_material(1);
+	head.set_uv_weight(3.5f);
+
+	PolyMesh body = mesh::prim_box(0.48, 0.90, 0.28)!!;
+	defer body.free();
+	mesh::op_move(&body, 0.0, 0.45, 0.0);
+	body.set_material(2);
+
+	PolyMesh[2] parts = { head, body };
+	PolyMesh merged = mesh::op_merge(parts[..]);
+	defer merged.free();
+
+	mesh::op_uv_unwrap(&merged, angle_deg: 45.0, margin: 0.01)!!;
+	@assert_valid_unwrap(&merged, 0.20);
+
+	double unwrap_linear_ratio = @poly_uv_density_ratio_by_mat(&merged, 1, 2);
+	test::ge(unwrap_linear_ratio, 2.8);
+	test::eq_approx(unwrap_linear_ratio, 3.5, delta: 0.15);
+
+	// 2. Single-atlas baking on a merged multi-material `.kiln` character.
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	EvalResult r = ev.eval(
+`material skin = pbr("#dda985", rough=0.82)
+material cloth = pbr("#4a634c", rough=0.88)
+_head = box(0.22, 0.24, 0.22) | move(0, 1.15, 0) | mat(skin) | uv_weight(3.5)
+_body = box(0.48, 0.90, 0.28) | move(0, 0.45, 0) | mat(cloth)
+hero = merge(_head, _body)
+`);
+	assert(r.ok, "uv_weight character eval failed: %s", r.error);
+	r.free();
+
+	BakedScene baked = tex::bake_scene(
+		&ev.scene,
+		&ev.tex_programs,
+		{
+			.bake = { .res = 128, .ao_samples = 0 },
+			.single_atlas = true,
+		},
+		null,
+		mem
+	)!!;
+	defer baked.free();
+
+	test::eq(baked.single_atlas, true);
+	test::eq(baked.parts.len(), (sz)1);
+	double atlas_linear_ratio = @tri_uv_density_ratio_by_y(&baked.parts[0].tri, 0.98f);
+	test::ge(atlas_linear_ratio, 2.8);
+	test::eq_approx(atlas_linear_ratio, 3.5, delta: 0.15);
+
+	// 3. Shared multi-part single-atlas bake (`op_atlas_pack` across separate parts).
+	lang::Evaluator ev_multi;
+	ev_multi.init(mem);
+	defer ev_multi.free();
+
+	EvalResult rm = ev_multi.eval(
+`material skin = pbr("#dda985", rough=0.82)
+material cloth = pbr("#4a634c", rough=0.88)
+head = box(0.22, 0.24, 0.22) | move(0, 1.15, 0) | mat(skin) | uv_weight(3.5)
+body = box(0.48, 0.90, 0.28) | move(0, 0.45, 0) | mat(cloth)
+`);
+	assert(rm.ok, "uv_weight multi-part eval failed: %s", rm.error);
+	rm.free();
+
+	BakedScene baked_multi = tex::bake_scene(
+		&ev_multi.scene,
+		&ev_multi.tex_programs,
+		{
+			.bake = { .res = 128, .ao_samples = 0 },
+			.single_atlas = true,
+		},
+		null,
+		mem
+	)!!;
+	defer baked_multi.free();
+
+	test::eq(baked_multi.has_shared_atlas, true);
+	BakedPart* b_head = baked_multi.find_part("head")!!;
+	BakedPart* b_body = baked_multi.find_part("body")!!;
+
+	double head_uv = 0.0;
+	double head_3d = 0.0;
+	for (sz ti = 0; ti + 2 < b_head.tri.indices.len(); ti += 3)
+	{
+		uint i0 = b_head.tri.indices[ti];
+		uint i1 = b_head.tri.indices[ti + 1];
+		uint i2 = b_head.tri.indices[ti + 2];
+		Vec3d cr = kmath::vec3f_to_d(b_head.tri.positions[i1] - b_head.tri.positions[i0])
+			.cross(kmath::vec3f_to_d(b_head.tri.positions[i2] - b_head.tri.positions[i0]));
+		head_3d += 0.5 * math::sqrt(cr.dot(cr));
+		Vec2f u0 = b_head.tri.uvs[i0];
+		Vec2f u1 = b_head.tri.uvs[i1];
+		Vec2f u2 = b_head.tri.uvs[i2];
+		head_uv += math::abs(0.5 * (((double)u1.x - (double)u0.x) * ((double)u2.y - (double)u0.y)
+			- ((double)u1.y - (double)u0.y) * ((double)u2.x - (double)u0.x)));
+	}
+	double body_uv = 0.0;
+	double body_3d = 0.0;
+	for (sz ti = 0; ti + 2 < b_body.tri.indices.len(); ti += 3)
+	{
+		uint i0 = b_body.tri.indices[ti];
+		uint i1 = b_body.tri.indices[ti + 1];
+		uint i2 = b_body.tri.indices[ti + 2];
+		Vec3d cr = kmath::vec3f_to_d(b_body.tri.positions[i1] - b_body.tri.positions[i0])
+			.cross(kmath::vec3f_to_d(b_body.tri.positions[i2] - b_body.tri.positions[i0]));
+		body_3d += 0.5 * math::sqrt(cr.dot(cr));
+		Vec2f u0 = b_body.tri.uvs[i0];
+		Vec2f u1 = b_body.tri.uvs[i1];
+		Vec2f u2 = b_body.tri.uvs[i2];
+		body_uv += math::abs(0.5 * (((double)u1.x - (double)u0.x) * ((double)u2.y - (double)u0.y)
+			- ((double)u1.y - (double)u0.y) * ((double)u2.x - (double)u0.x)));
+	}
+	double multi_linear_ratio = math::sqrt((head_uv / head_3d) / (body_uv / body_3d));
+	test::ge(multi_linear_ratio, 2.8);
+	test::eq_approx(multi_linear_ratio, 3.5, delta: 0.15);
+}
+
+fn void test_uv_weight_splits_single_welded_mesh_chart()
+{
+	// 1. Single flat welded plane (all normals +Y -> normally 1 single UV chart).
+	// Boosting the left half to uv_weight=3.0 must split it cleanly into 2 charts with ~3x linear density.
+	PolyMesh plane = mesh::prim_plane(2.0, 2.0, segs_x: 4, segs_z: 4)!!;
+	defer plane.free();
+
+	FaceSelector left_half = {
+		.kind = BY_BOX,
+		.box = { .min = { -1.1, -0.5, -1.1 }, .max = { 0.0, 0.5, 1.1 }, .valid = true },
+	};
+	mesh::op_set_faces_uv_weight(&plane, left_half, 3.0f);
+	mesh::op_uv_unwrap(&plane, angle_deg: 45.0, margin: 0.01)!!;
+	@assert_valid_unwrap(&plane, 0.25);
+
+	List {UvIslandBox} islands;
+	islands.init(mem);
+	defer islands.free();
+	@extract_uv_islands(&plane, &islands);
+	test::eq(islands.len(), (sz)2);
+
+	double hi_uv = 0.0;
+	double hi_3d = 0.0;
+	double lo_uv = 0.0;
+	double lo_3d = 0.0;
+	for (sz fi = 0; fi < plane.faces.len(); fi++)
+	{
+		Face f = plane.faces[fi];
+		double a3 = plane.face_area(fi);
+		double au = 0.0;
+		Vec2f u0 = plane.uvs[f.start];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			Vec2f u1 = plane.uvs[f.start + k];
+			Vec2f u2 = plane.uvs[f.start + k + 1];
+			au += math::abs(0.5 * (((double)u1.x - (double)u0.x) * ((double)u2.y - (double)u0.y)
+				- ((double)u1.y - (double)u0.y) * ((double)u2.x - (double)u0.x)));
+		}
+		if (plane.face_uv_weight(fi) > 2.0f)
+		{
+			hi_uv += au;
+			hi_3d += a3;
+		}
+		else
+		{
+			lo_uv += au;
+			lo_3d += a3;
+		}
+	}
+	double plane_ratio = math::sqrt((hi_uv / hi_3d) / (lo_uv / lo_3d));
+	test::eq_approx(plane_ratio, 3.0, delta: 0.10);
+
+	// 2. `.kiln` DSL `uv_weight(3.0, faces=top)` on a single welded box (even at high unwrap angle=120).
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	EvalResult r = ev.eval(`b = box(1, 1, 1) | uv_weight(3.0, faces=top) | unwrap(angle=120, margin=0.01)`);
+	assert(r.ok, "uv_weight(faces=top) eval failed: %s", r.error);
+	r.free();
+
+	PolyMesh* b = &ev.scene.find_part("b")!!.mesh;
+	@assert_valid_unwrap(b, 0.25);
+
+	double top_uv = 0.0;
+	double top_3d = 0.0;
+	double rest_uv = 0.0;
+	double rest_3d = 0.0;
+	sz top_weighted = 0;
+	for (sz fi = 0; fi < b.faces.len(); fi++)
+	{
+		Face f = b.faces[fi];
+		double a3 = b.face_area(fi);
+		double au = 0.0;
+		Vec2f u0 = b.uvs[f.start];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			Vec2f u1 = b.uvs[f.start + k];
+			Vec2f u2 = b.uvs[f.start + k + 1];
+			au += math::abs(0.5 * (((double)u1.x - (double)u0.x) * ((double)u2.y - (double)u0.y)
+				- ((double)u1.y - (double)u0.y) * ((double)u2.x - (double)u0.x)));
+		}
+		if (b.face_normal(fi).y > 0.7)
+		{
+			test::eq_approx(b.face_uv_weight(fi), 3.0f, delta: 1e-5f);
+			top_weighted++;
+			top_uv += au;
+			top_3d += a3;
+		}
+		else
+		{
+			test::eq_approx(b.face_uv_weight(fi), 1.0f, delta: 1e-5f);
+			rest_uv += au;
+			rest_3d += a3;
+		}
+	}
+	test::eq(top_weighted, (sz)1);
+	test::eq_approx(math::sqrt((top_uv / top_3d) / (rest_uv / rest_3d)), 3.0, delta: 0.10);
+}
+
+fn void test_uv_weight_propagates_across_mesh_ops()
+{
+	PolyMesh box = mesh::prim_box(0.6, 0.6, 0.6)!!;
+	defer box.free();
+	box.set_uv_weight(3.5f);
+
+	// 1. clone & merge
+	PolyMesh other = mesh::prim_box(0.6, 0.6, 0.6)!!;
+	defer other.free();
+	mesh::op_move(&other, 1.0, 0.0, 0.0);
+	PolyMesh[2] pair = { box, other };
+	PolyMesh merged = mesh::op_merge(pair[..]);
+	defer merged.free();
+	sz w_hi = 0;
+	sz w_def = 0;
+	for (sz fi = 0; fi < merged.faces.len(); fi++)
+	{
+		if (merged.face_uv_weight(fi) > 3.0f) { w_hi++; } else { w_def++; }
+	}
+	test::eq(w_hi, (sz)6);
+	test::eq(w_def, (sz)6);
+
+	// 2. mirror, array, radial
+	PolyMesh half_box = mesh::prim_box(0.4, 0.4, 0.4)!!;
+	defer half_box.free();
+	mesh::op_move(&half_box, 0.2, 0.0, 0.0);
+	half_box.set_uv_weight(2.75f);
+	PolyMesh mir_w = mesh::op_mirror(&half_box, X, keep_original: true, weld: true);
+	defer mir_w.free();
+	test::gt(mir_w.faces.len(), (sz)0);
+	for (sz fi = 0; fi < mir_w.faces.len(); fi++) test::eq_approx(mir_w.face_uv_weight(fi), 2.75f, delta: 1e-5f);
+
+	PolyMesh arr = mesh::op_array(&box, 3, { 1.0, 0.0, 0.0 })!!;
+	defer arr.free();
+	test::eq(arr.faces.len(), (sz)18);
+	for (sz fi = 0; fi < arr.faces.len(); fi++) test::eq_approx(arr.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+	PolyMesh rad = mesh::op_radial(&box, 3, 1.0, Y)!!;
+	defer rad.free();
+	test::eq(rad.faces.len(), (sz)18);
+	for (sz fi = 0; fi < rad.faces.len(); fi++) test::eq_approx(rad.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+	// 2b. cull_contacts preserves `uv_weight` on surviving faces.
+	Scene cull_scene;
+	cull_scene.init(mem);
+	defer cull_scene.free();
+	PolyMesh top_b = mesh::prim_box(0.4, 0.4, 0.4)!!;
+	mesh::op_move(&top_b, 0.0, 0.5, 0.0);
+	top_b.set_uv_weight(3.5f);
+	cull_scene.set_part("base", box.clone(mem));
+	cull_scene.set_part("top_b", top_b);
+	PolyMesh top_work = cull_scene.find_part("top_b")!!.mesh.clone(mem);
+	defer top_work.free();
+	CullStats cstats = mesh::cull_scene_part_contacts(&cull_scene, 1, &top_work);
+	test::eq(cstats.faces_culled, (sz)1);
+	test::eq(top_work.faces.len(), (sz)5);
+	for (sz fi = 0; fi < top_work.faces.len(); fi++) test::eq_approx(top_work.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+	// 3. subsurf & subdivide
+	PolyMesh sub = mesh::op_subsurf(&box, levels: 2)!!;
+	defer sub.free();
+	test::gt(sub.faces.len(), (sz)6);
+	for (sz fi = 0; fi < sub.faces.len(); fi++) test::eq_approx(sub.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+	PolyMesh lin = mesh::op_subdivide_linear(&box, subdivs: 1)!!;
+	defer lin.free();
+	for (sz fi = 0; fi < lin.faces.len(); fi++) test::eq_approx(lin.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+	// 4. bevel (segs=1 and segs=2)
+	PolyMesh bev = mesh::op_bevel_edges(&box, { .kind = ALL }, 0.05, segs: 2)!!;
+	defer bev.free();
+	test::gt(bev.faces.len(), (sz)6);
+	for (sz fi = 0; fi < bev.faces.len(); fi++) test::eq_approx(bev.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+	// 5. extrude, inset, shell, bisect
+	PolyMesh ext = mesh::op_extrude_faces(&box, { .kind = TOP }, 0.2)!!;
+	defer ext.free();
+	for (sz fi = 0; fi < ext.faces.len(); fi++) test::eq_approx(ext.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+	PolyMesh ins = mesh::op_inset_faces(&box, { .kind = TOP }, 0.08, depth: -0.04)!!;
+	defer ins.free();
+	for (sz fi = 0; fi < ins.faces.len(); fi++) test::eq_approx(ins.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+	PolyMesh sh = mesh::op_shell(&box, 0.05, { .kind = TOP }, has_open_faces: true)!!;
+	defer sh.free();
+	for (sz fi = 0; fi < sh.faces.len(); fi++) test::eq_approx(sh.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+	PolyMesh bis = mesh::op_bisect(&box, { 0, 1, 0 }, 0.0, clear_inner: false, cap: true)!!;
+	defer bis.free();
+	for (sz fi = 0; fi < bis.faces.len(); fi++) test::eq_approx(bis.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+	// 6. boolean union (preserving mixed weights across operands)
+	PolyMesh b_other = mesh::prim_box(0.4, 0.4, 0.4)!!;
+	defer b_other.free();
+	mesh::op_move(&b_other, 0.35, 0.0, 0.0);
+	PolyMesh u = mesh::op_bool_union(&box, &b_other)!!;
+	defer u.free();
+	sz u_hi = 0;
+	sz u_lo = 0;
+	for (sz fi = 0; fi < u.faces.len(); fi++)
+	{
+		if (u.face_uv_weight(fi) > 3.0f) { u_hi++; } else { u_lo++; }
+	}
+	test::gt(u_hi, (sz)0);
+	test::gt(u_lo, (sz)0);
+
+	// 7. decimate (both standard and symmetric)
+	DecimateOptions dec_opts = mesh::default_decimate_options();
+	dec_opts.ratio = 0.5;
+	PolyMesh dec = mesh::op_decimate(&sub, dec_opts)!!;
+	defer dec.free();
+	test::gt(dec.faces.len(), (sz)0);
+	for (sz fi = 0; fi < dec.faces.len(); fi++) test::eq_approx(dec.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+	dec_opts.symmetric = true;
+	PolyMesh dec_sym = mesh::op_decimate(&sub, dec_opts)!!;
+	defer dec_sym.free();
+	test::gt(dec_sym.faces.len(), (sz)0);
+	for (sz fi = 0; fi < dec_sym.faces.len(); fi++) test::eq_approx(dec_sym.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+}
+
+fn void test_uv_weight_dsl_validation_and_no_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		EvalResult ok_res = ev.eval(
+`a = box(1) | uv_weight(3.5)
+b = uv_weight(box(1), 2.5, faces=front)
+c = box(1) | uv_weight(4.0, faces=by_box((10, 10, 10), (11, 11, 11)))
+`);
+		assert(ok_res.ok, "uv_weight valid eval failed: %s", ok_res.error);
+		ok_res.free();
+
+		PolyMesh* pa = &ev.scene.find_part("a")!!.mesh;
+		for (sz fi = 0; fi < pa.faces.len(); fi++) test::eq_approx(pa.face_uv_weight(fi), 3.5f, delta: 1e-5f);
+
+		PolyMesh* pb = &ev.scene.find_part("b")!!.mesh;
+		sz front_cnt = 0;
+		for (sz fi = 0; fi < pb.faces.len(); fi++)
+		{
+			if (pb.face_normal(fi).z > 0.7)
+			{
+				test::eq_approx(pb.face_uv_weight(fi), 2.5f, delta: 1e-5f);
+				front_cnt++;
+			}
+			else
+			{
+				test::eq_approx(pb.face_uv_weight(fi), 1.0f, delta: 1e-5f);
+			}
+		}
+		test::eq(front_cnt, (sz)1);
+
+		// Empty-match selector must NOT stamp the whole mesh.
+		PolyMesh* pc = &ev.scene.find_part("c")!!.mesh;
+		for (sz fi = 0; fi < pc.faces.len(); fi++) test::eq_approx(pc.face_uv_weight(fi), 1.0f, delta: 1e-5f);
+
+		String[6] bad_scripts = {
+			`bad1 = box(1) | uv_weight(0.0)`,
+			`bad2 = box(1) | uv_weight(-1.5)`,
+			`bad3 = box(1) | uv_weight(0.05)`,
+			`bad4 = box(1) | uv_weight(8.5)`,
+			`bad5 = box(1) | uv_weight(0.0 / 0.0)`,
+			`bad6 = box(1) | uv_weight()`,
+		};
+		foreach (script : bad_scripts)
+		{
+			EvalResult bad = ev.eval(script);
+			test::eq(bad.ok, false);
+			bad.free();
+		}
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
 }

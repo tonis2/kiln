@@ -113,6 +113,12 @@ enum FaceSmoothMode : char
 	SMOOTH,
 }
 
+<* Minimum valid per-face UV texel density weight multiplier. *>
+const float MIN_UV_WEIGHT = 0.1f;
+
+<* Maximum valid per-face UV texel density weight multiplier. *>
+const float MAX_UV_WEIGHT = 8.0f;
+
 <* One polygon face slicing `PolyMesh.face_verts[start:count]`. *>
 struct Face
 {
@@ -121,6 +127,7 @@ struct Face
 	MatId material;             // material slot for this face
 	FaceSmoothMode smooth_mode; // per-face shading override (`INHERIT` falls back to mesh settings)
 	float smooth_angle_deg;     // crease angle in degrees when `smooth_mode == SMOOTH`
+	float uv_weight;            // UV texel density multiplier (`<= 0` defaults to `1.0`)
 }
 
 <* Single key-value entry stored inside `NodeExtras`. *>
@@ -414,6 +421,7 @@ fn uint PolyMesh.add_vert(&self, Vec3d p)
  @param mat : "Material slot id"
  @param smooth_mode : "Optional per-face shading override (`INHERIT` uses mesh settings)"
  @param smooth_angle_deg : "Per-face crease angle in degrees when `smooth_mode == SMOOTH`"
+ @param uv_weight : "Optional UV texel priority weight (`<= 0` defaults to `1.0`)"
  @require indices.len >= 3 : "Face needs at least three vertices"
 *>
 fn void PolyMesh.add_face(
@@ -421,7 +429,8 @@ fn void PolyMesh.add_face(
 	uint[] indices,
 	MatId mat = 0,
 	FaceSmoothMode smooth_mode = INHERIT,
-	float smooth_angle_deg = 0.0f)
+	float smooth_angle_deg = 0.0f,
+	float uv_weight = 0.0f)
 {
 	sz start = self.face_verts.len();
 	self.face_verts.push_all(indices);
@@ -431,6 +440,7 @@ fn void PolyMesh.add_face(
 		.material = mat,
 		.smooth_mode = smooth_mode,
 		.smooth_angle_deg = smooth_angle_deg,
+		.uv_weight = uv_weight,
 	});
 }
 
@@ -666,6 +676,40 @@ fn void PolyMesh.set_smooth_faces(&self, sz[] faces, float angle_deg = 35.0f)
 }
 
 <*
+ Return the effective UV texel priority weight of `face_idx` (`1.0` when unset or `<= 0`).
+ @param [&in] self : "Mesh to query"
+ @param face_idx : "Face index"
+ @require face_idx >= 0 && face_idx < self.faces.len() : "Face index out of range"
+ @return "Positive UV texel density weight"
+*>
+fn float PolyMesh.face_uv_weight(&self, sz face_idx) @inline
+{
+	float w = self.faces[face_idx].uv_weight;
+	return w > 0.0f ? w : 1.0f;
+}
+
+<*
+ Assign UV texel priority `weight` to the listed `faces`, or to every face when `faces` is empty.
+ @param [&inout] self : "Target mesh"
+ @param weight : "Finite UV texel priority multiplier in `[MIN_UV_WEIGHT, MAX_UV_WEIGHT]`"
+ @param [in] faces : "Optional face indices to update; empty updates every face"
+ @require math::is_finite(weight) && weight >= MIN_UV_WEIGHT && weight <= MAX_UV_WEIGHT : "UV weight out of range"
+*>
+fn void PolyMesh.set_uv_weight(&self, float weight, sz[] faces = {})
+{
+	if (faces.len == 0)
+	{
+		foreach (&f : self.faces) f.uv_weight = weight;
+		return;
+	}
+	sz n = self.faces.len();
+	foreach (fi : faces)
+	{
+		if (fi >= 0 && fi < n) self.faces[fi].uv_weight = weight;
+	}
+}
+
+<*
  Reverse every face's vertex loop (flips inward/outward winding).
  @param [&inout] self : "Target mesh"
 *>
@@ -743,6 +787,7 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 			.material = f.material,
 			.smooth_mode = sm,
 			.smooth_angle_deg = sa,
+			.uv_weight = f.uv_weight,
 		});
 	}
 }
@@ -867,6 +912,7 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 			.material = f.material,
 			.smooth_mode = f.smooth_mode,
 			.smooth_angle_deg = f.smooth_angle_deg,
+			.uv_weight = f.uv_weight,
 		});
 	}
 

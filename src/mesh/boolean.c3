@@ -60,6 +60,7 @@ struct CsgTri @local
 	MatId mat;
 	FaceSmoothMode smooth_mode;
 	float smooth_angle_deg;
+	float uv_weight;
 	Vec3d normal;
 	double d;
 	double area2;
@@ -128,6 +129,7 @@ struct CsgSubTri @local
 	MatId mat;
 	FaceSmoothMode smooth_mode;
 	float smooth_angle_deg;
+	float uv_weight;
 	Vec3d normal;
 }
 
@@ -287,7 +289,8 @@ fn void csg_push_tri(
 	uint v2,
 	MatId mat,
 	FaceSmoothMode smooth_mode,
-	float smooth_angle_deg) @local
+	float smooth_angle_deg,
+	float uv_weight) @local
 {
 	if (v0 == v1 || v1 == v2 || v2 == v0) return;
 	Vec3d p0 = pool.verts[v0];
@@ -308,6 +311,7 @@ fn void csg_push_tri(
 		.mat = mat,
 		.smooth_mode = smooth_mode,
 		.smooth_angle_deg = smooth_angle_deg,
+		.uv_weight = uv_weight,
 		.normal = n,
 		.d = n.dot(p0),
 		.area2 = area2,
@@ -322,12 +326,13 @@ fn void csg_triangulate_face(
 	MatId mat,
 	FaceSmoothMode smooth_mode,
 	float smooth_angle_deg,
+	float uv_weight,
 	List {CsgTri}* out) @local
 {
 	if (vids.len < 3) return;
 	if (vids.len == 3)
 	{
-		csg_push_tri(pool, out, vids[0], vids[1], vids[2], mat, smooth_mode, smooth_angle_deg);
+		csg_push_tri(pool, out, vids[0], vids[1], vids[2], mat, smooth_mode, smooth_angle_deg, uv_weight);
 		return;
 	}
 
@@ -370,7 +375,7 @@ fn void csg_triangulate_face(
 	{
 		for (sz k = 1; k + 1 < ring.len(); k++)
 		{
-			csg_push_tri(pool, out, ring[0].id, ring[k].id, ring[k + 1].id, mat, smooth_mode, smooth_angle_deg);
+			csg_push_tri(pool, out, ring[0].id, ring[k].id, ring[k + 1].id, mat, smooth_mode, smooth_angle_deg, uv_weight);
 		}
 		return;
 	}
@@ -439,13 +444,13 @@ fn void csg_triangulate_face(
 		uint a = ring[(best + n - 1) % n].id;
 		uint b = ring[best].id;
 		uint c = ring[(best + 1) % n].id;
-		csg_push_tri(pool, out, a, b, c, mat, smooth_mode, smooth_angle_deg);
+		csg_push_tri(pool, out, a, b, c, mat, smooth_mode, smooth_angle_deg, uv_weight);
 		ring.remove_at(best);
 	}
 
 	if (ring.len() == 3)
 	{
-		csg_push_tri(pool, out, ring[0].id, ring[1].id, ring[2].id, mat, smooth_mode, smooth_angle_deg);
+		csg_push_tri(pool, out, ring[0].id, ring[1].id, ring[2].id, mat, smooth_mode, smooth_angle_deg, uv_weight);
 	}
 }
 
@@ -485,7 +490,7 @@ fn List {CsgTri} csg_triangulate_mesh(
 		FaceSmoothMode sm;
 		float sa;
 		m.resolve_face_shading(sf, dst_smooth, dst_angle, &sm, &sa);
-		csg_triangulate_face(pool, clean.array_view(), sf.material, sm, sa, &tris);
+		csg_triangulate_face(pool, clean.array_view(), sf.material, sm, sa, sf.uv_weight, &tris);
 	}
 
 	return tris;
@@ -1359,6 +1364,7 @@ fn void? csg_retriangulate_mesh(
 				.mat = t.mat,
 				.smooth_mode = t.smooth_mode,
 				.smooth_angle_deg = t.smooth_angle_deg,
+				.uv_weight = t.uv_weight,
 				.normal = t.normal,
 			});
 			continue;
@@ -1502,6 +1508,7 @@ fn void? csg_retriangulate_mesh(
 				.mat = t.mat,
 				.smooth_mode = t.smooth_mode,
 				.smooth_angle_deg = t.smooth_angle_deg,
+				.uv_weight = t.uv_weight,
 				.normal = t.normal,
 			});
 		}
@@ -1854,7 +1861,7 @@ fn PolyMesh? csg_boolean_attempt(
 			if (remap[gid] == uint::max) remap[gid] = out.add_vert(pool.verts[gid]);
 			tri[k] = remap[gid];
 		}
-		out.add_face(tri[..], st.mat, st.smooth_mode, st.smooth_angle_deg);
+		out.add_face(tri[..], st.mat, st.smooth_mode, st.smooth_angle_deg, st.uv_weight);
 	}
 
 	foreach (st : sub_b)
@@ -1871,11 +1878,11 @@ fn PolyMesh? csg_boolean_attempt(
 		}
 		if (flip)
 		{
-			out.add_face({ tri[0], tri[2], tri[1] }, st.mat, st.smooth_mode, st.smooth_angle_deg);
+			out.add_face({ tri[0], tri[2], tri[1] }, st.mat, st.smooth_mode, st.smooth_angle_deg, st.uv_weight);
 		}
 		else
 		{
-			out.add_face(tri[..], st.mat, st.smooth_mode, st.smooth_angle_deg);
+			out.add_face(tri[..], st.mat, st.smooth_mode, st.smooth_angle_deg, st.uv_weight);
 		}
 	}
 

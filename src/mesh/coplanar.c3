@@ -1695,6 +1695,8 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 	reg_smooth_modes.tinit(nf);
 	List {float} reg_smooth_angles;
 	reg_smooth_angles.tinit(nf);
+	List {float} reg_uv_weights;
+	reg_uv_weights.tinit(nf);
 	List {bool} reg_force_keep;
 	reg_force_keep.tinit(nf);
 
@@ -1712,6 +1714,8 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 		MatId mat = seed_f.material;
 		FaceSmoothMode sm = seed_f.smooth_mode;
 		float sa = seed_f.smooth_angle_deg;
+		float raw_uv_w = seed_f.uv_weight;
+		float eff_uv_w = m.face_uv_weight(seed);
 
 		if (!fvalid[seed])
 		{
@@ -1719,6 +1723,7 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 			reg_mats.push(mat);
 			reg_smooth_modes.push(sm);
 			reg_smooth_angles.push(sa);
+			reg_uv_weights.push(raw_uv_w);
 			reg_force_keep.push(true);
 			continue;
 		}
@@ -1746,6 +1751,7 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 				if (fb < 0 || face_region[fb] >= 0 || !fvalid[fb]) continue;
 				Face face_b = m.faces[fb];
 				if (face_b.material != mat || face_b.smooth_mode != sm || face_b.smooth_angle_deg != sa) continue;
+				if (math::abs(m.face_uv_weight(fb) - eff_uv_w) > 1e-4f) continue;
 
 				Vec3d nb = fnormals[fb];
 				if (fnormals[fa].dot(nb) < cos_tol) continue;
@@ -1770,6 +1776,7 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 		reg_mats.push(mat);
 		reg_smooth_modes.push(sm);
 		reg_smooth_angles.push(sa);
+		reg_uv_weights.push(raw_uv_w);
 		reg_force_keep.push(false);
 	}
 
@@ -1968,7 +1975,7 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 					scratch_loop.push(vert_remap[old_v]);
 				}
 				Face sf = m.faces[fi];
-				out.add_face(scratch_loop.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg);
+				out.add_face(scratch_loop.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg, sf.uv_weight);
 			}
 		}
 		else
@@ -1976,6 +1983,7 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 			MatId mat = reg_mats[rid];
 			FaceSmoothMode sm = reg_smooth_modes[rid];
 			float sa = reg_smooth_angles[rid];
+			float uv_w = reg_uv_weights[rid];
 			CoplSpan ospan = reg_out[rid];
 			CoplSpan[] ofaces = cand_faces.array_view()[ospan.start:ospan.count];
 			foreach (cf : ofaces)
@@ -1990,7 +1998,7 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 					}
 					scratch_loop.push(vert_remap[old_v]);
 				}
-				out.add_face(scratch_loop.array_view(), mat, sm, sa);
+				out.add_face(scratch_loop.array_view(), mat, sm, sa, uv_w);
 			}
 		}
 	}

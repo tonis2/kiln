@@ -1014,3 +1014,259 @@ focused_empty  = _pair | decimate(target_tris=320, focus=[])
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void assert_exact_x_symmetry(PolyMesh* m, double eps = 1e-5) @local
+{
+	test::gt(m.verts.len(), (sz)0);
+	test::gt(m.faces.len(), (sz)0);
+
+	foreach (p : m.verts)
+	{
+		if (math::abs(p.x) <= eps) continue;
+		Vec3d target = { -p.x, p.y, p.z };
+		bool matched = false;
+		foreach (q : m.verts)
+		{
+			Vec3d d = q - target;
+			if (math::abs(d.x) <= eps && math::abs(d.y) <= eps && math::abs(d.z) <= eps)
+			{
+				matched = true;
+				break;
+			}
+		}
+		assert(matched, "Vertex (%f, %f, %f) has no X-mirror partner within %g", p.x, p.y, p.z, eps);
+	}
+
+	sz left_tris = 0;
+	sz right_tris = 0;
+	count_left_right_tris(m, &left_tris, &right_tris);
+	test::eq(left_tris, right_tris);
+}
+
+fn void test_decimate_symmetric_connected_and_multicomponent() @test
+{
+	// 1. Connected symmetric sculpted head (sphere + protruding nose + hair cap material + UVs + uv_weight).
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	EvalResult r = ev.eval(
+`material skin = color("#dda985")
+material hair = color("#4a3222")
+head = sdf_ellipsoid(0.11, 0.14, 0.12)
+  | smin(sdf_box(0.032, 0.055, 0.045) | move(0, -0.005, 0.125), k=0.014)
+  | smin(sdf_ellipsoid(0.055, 0.025, 0.04) | move(0, 0.05, 0.095), k=0.012)
+  | sdf_mesh(res=36)
+  | mat(skin)
+  | mat(hair, faces=by_box((-1, 0.05, -1), (1, 1, 1)))
+  | uv_weight(3.5, faces=front)
+  | unwrap(angle=45, margin=0.01)
+`);
+	assert(r.ok, "Symmetric head eval failed: %s", r.error);
+	r.free();
+
+	PolyMesh* raw_head = &ev.scene.find_part("head")!!.mesh;
+	MeshInvariants inv_in = mesh::check_invariants(raw_head);
+	test::eq(inv_in.ok, true);
+	test::gt(inv_in.tris, (sz)1500);
+
+	DecimateFocus[1] nose_focus = { { .center = { 0.0, 0.0, 0.12 }, .radius = 0.06, .weight = 6.0 } };
+	DecimateOptions opts = mesh::default_decimate_options();
+	opts.target_tris = 400;
+	opts.symmetric = true;
+	opts.relax_uv_seams = true;
+	opts.focus = nose_focus[..];
+
+	PolyMesh sym_head = mesh::op_decimate(raw_head, opts, mem)!!;
+	defer sym_head.free();
+
+	MeshInvariants inv_head = mesh::check_invariants(&sym_head);
+	test::eq(inv_head.ok, true);
+	test::eq(inv_head.watertight, true);
+	test::eq(inv_head.consistent_winding, true);
+	test::eq(inv_head.boundary_edges, (sz)0);
+	test::eq(inv_head.non_manifold_edges, (sz)0);
+	test::eq(inv_head.degenerate_faces, (sz)0);
+	test::eq(inv_head.genus, (sz)0);
+	test::le(inv_head.tris, (sz)420);
+	test::ge(inv_head.tris, (sz)320);
+	test::eq_approx(inv_head.volume, inv_in.volume, delta: inv_in.volume * 0.06);
+	assert_exact_x_symmetry(&sym_head, 1e-5);
+	assert_uvs_valid(&sym_head);
+
+	// Both materials and elevated face `uv_weight` must survive symmetric decimation.
+	sz mat_skin = 0;
+	sz mat_hair = 0;
+	sz high_w = 0;
+	for (sz fi = 0; fi < sym_head.faces.len(); fi++)
+	{
+		if ((uint)sym_head.faces[fi].material == 1) mat_skin++;
+		if ((uint)sym_head.faces[fi].material == 2) mat_hair++;
+		if (sym_head.face_uv_weight(fi) > 3.0f) high_w++;
+	}
+	test::gt(mat_skin, (sz)0);
+	test::gt(mat_hair, (sz)0);
+	test::gt(high_w, (sz)0);
+
+	// 2. Multi-component symmetric character: connected torso + head crossing X=0 PLUS disjoint L/R arms & boots.
+	PolyMesh torso = mesh::prim_capsule(0.22, 0.55, segs: 20, rings: 8, allocator: mem)!!;
+	defer torso.free();
+	mesh::op_move(&torso, 0.0, 0.85, 0.0);
+
+	PolyMesh head_ball = mesh::prim_sphere(0.14, segs: 24, rings: 16, allocator: mem)!!;
+	defer head_ball.free();
+	mesh::op_move(&head_ball, 0.0, 1.48, 0.0);
+
+	PolyMesh arm_r = mesh::prim_capsule(0.06, 0.42, segs: 16, rings: 6, allocator: mem)!!;
+	defer arm_r.free();
+	mesh::op_move(&arm_r, 0.36, 0.95, 0.0);
+	PolyMesh arms = mesh::op_mirror(&arm_r, X, keep_original: true, weld: false, allocator: mem);
+	defer arms.free();
+
+	PolyMesh boot_r = mesh::prim_sphere(0.10, segs: 16, rings: 12, allocator: mem)!!;
+	defer boot_r.free();
+	mesh::op_move(&boot_r, 0.14, 0.10, 0.02);
+	PolyMesh boots = mesh::op_mirror(&boot_r, X, keep_original: true, weld: false, allocator: mem);
+	defer boots.free();
+
+	PolyMesh[4] parts = { torso, head_ball, arms, boots };
+	PolyMesh character = mesh::op_merge(parts[..], mem);
+	defer character.free();
+
+	DecimateFocus[1] head_focus = { { .center = { 0.0, 1.48, 0.0 }, .radius = 0.20, .weight = 8.0 } };
+	DecimateOptions char_opts = mesh::default_decimate_options();
+	char_opts.target_tris = 600;
+	char_opts.symmetric = true;
+	char_opts.focus = head_focus[..];
+
+	PolyMesh sym_char = mesh::op_decimate(&character, char_opts, mem)!!;
+	defer sym_char.free();
+
+	MeshInvariants inv_char = mesh::check_invariants(&sym_char);
+	test::eq(inv_char.ok, true);
+	test::eq(inv_char.watertight, true);
+	test::eq(inv_char.consistent_winding, true);
+	test::eq(inv_char.boundary_edges, (sz)0);
+	test::eq(inv_char.non_manifold_edges, (sz)0);
+	test::eq(inv_char.degenerate_faces, (sz)0);
+	test::le(inv_char.tris, (sz)620);
+	test::ge(inv_char.tris, (sz)500);
+	assert_exact_x_symmetry(&sym_char, 1e-5);
+
+	// 3. Edge case: mesh lying strictly on x < 0 falls back cleanly without crashing.
+	PolyMesh neg_sphere = mesh::prim_sphere(0.3, segs: 20, rings: 12, allocator: mem)!!;
+	defer neg_sphere.free();
+	mesh::op_move(&neg_sphere, -1.5, 0.0, 0.0);
+
+	DecimateOptions fallback_opts = mesh::default_decimate_options();
+	fallback_opts.ratio = 0.5;
+	fallback_opts.symmetric = true;
+	PolyMesh neg_out = mesh::op_decimate(&neg_sphere, fallback_opts, mem)!!;
+	defer neg_out.free();
+
+	MeshInvariants inv_neg = mesh::check_invariants(&neg_out);
+	test::eq(inv_neg.ok, true);
+	test::eq(inv_neg.watertight, true);
+	test::lt(inv_neg.tris, neg_sphere.tri_count());
+
+	// 4. Open symmetric surface crossing X = 0 preserves symmetry, bounds, and area.
+	PolyMesh plane = mesh::prim_plane(2.0, 2.0, segs_x: 8, segs_z: 8, allocator: mem)!!;
+	defer plane.free();
+	DecimateOptions open_opts = mesh::default_decimate_options();
+	open_opts.target_tris = 24;
+	open_opts.symmetric = true;
+	PolyMesh sym_plane = mesh::op_decimate(&plane, open_opts, mem)!!;
+	defer sym_plane.free();
+
+	MeshInvariants inv_p = mesh::check_invariants(&sym_plane);
+	test::eq(inv_p.non_manifold_edges, (sz)0);
+	test::eq(inv_p.consistent_winding, true);
+	test::eq(inv_p.degenerate_faces, (sz)0);
+	test::eq_approx(inv_p.surface_area, 4.0, delta: 1e-6);
+	assert_exact_x_symmetry(&sym_plane, 1e-5);
+
+	// 5. Genus-1 torus crossing X = 0 preserves genus == 1 and exact X-symmetry.
+	PolyMesh torus = mesh::prim_torus(1.0, 0.35, major_segs: 32, minor_segs: 16, allocator: mem)!!;
+	defer torus.free();
+	DecimateOptions torus_opts = mesh::default_decimate_options();
+	torus_opts.target_tris = 240;
+	torus_opts.symmetric = true;
+	PolyMesh sym_torus = mesh::op_decimate(&torus, torus_opts, mem)!!;
+	defer sym_torus.free();
+	MeshInvariants inv_t = mesh::check_invariants(&sym_torus);
+	test::eq(inv_t.ok, true);
+	test::eq(inv_t.watertight, true);
+	test::eq(inv_t.genus, (sz)1);
+	test::le(inv_t.tris, (sz)260);
+	assert_exact_x_symmetry(&sym_torus, 1e-5);
+
+	// 6. Sharp subdivided box crossing X = 0 preserves exact volume, bounds, and X-symmetry.
+	PolyMesh sbox = make_subdivided_box(2.0, 1.0, 1.0, 4, false, mem);
+	defer sbox.free();
+	DecimateOptions box_opts = mesh::default_decimate_options();
+	box_opts.target_tris = 20;
+	box_opts.symmetric = true;
+	PolyMesh sym_box = mesh::op_decimate(&sbox, box_opts, mem)!!;
+	defer sym_box.free();
+	MeshInvariants inv_b = mesh::check_invariants(&sym_box);
+	test::eq(inv_b.ok, true);
+	test::eq(inv_b.watertight, true);
+	test::eq(inv_b.genus, (sz)0);
+	test::eq_approx(inv_b.volume, 2.0, delta: 1e-6);
+	assert_exact_x_symmetry(&sym_box, 1e-5);
+
+	// 7. Extreme target_tris = 4 on icosphere stops safely at a watertight symmetric solid.
+	PolyMesh ico = mesh::prim_icosphere(1.0, subdiv: 2, allocator: mem)!!;
+	defer ico.free();
+	DecimateOptions extreme_sym = { .target_tris = 4, .symmetric = true };
+	PolyMesh sym_tiny = mesh::op_decimate(&ico, extreme_sym, mem)!!;
+	defer sym_tiny.free();
+	MeshInvariants inv_tiny = mesh::check_invariants(&sym_tiny);
+	test::eq(inv_tiny.ok, true);
+	test::eq(inv_tiny.watertight, true);
+	test::eq(inv_tiny.consistent_winding, true);
+	test::eq(inv_tiny.genus, (sz)0);
+	test::ge(inv_tiny.tris, (sz)6);
+	assert_exact_x_symmetry(&sym_tiny, 1e-5);
+}
+
+fn void test_decimate_dsl_symmetric_and_no_leaks() @test
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		EvalResult r = ev.eval(
+`_torso = capsule(0.20, 0.50, segs=20, rings=8) | move(0, 0.75, 0)
+_head = sphere(0.14, segs=24, rings=16) | move(0, 1.35, 0) | uv_weight(3.5)
+_boots = sphere(0.09, segs=16, rings=10) | move(0.15, 0.09, 0) | mirror(x, weld=false)
+hero_lod = merge(_torso, _head, _boots)
+  | decimate(target_tris=420, symmetric=true, focus=[((0, 1.35, 0), 0.20, 6.0)])
+`);
+		assert(r.ok, "decimate(symmetric=true) eval failed: %s", r.error);
+		r.free();
+
+		PolyMesh* lod = &ev.scene.find_part("hero_lod")!!.mesh;
+		MeshInvariants inv = mesh::check_invariants(lod);
+		test::eq(inv.ok, true);
+		test::eq(inv.watertight, true);
+		test::eq(inv.consistent_winding, true);
+		test::eq(inv.boundary_edges, (sz)0);
+		test::eq(inv.non_manifold_edges, (sz)0);
+		test::le(inv.tris, (sz)440);
+		assert_exact_x_symmetry(lod, 1e-5);
+
+		// Invalid `symmetric` type fails cleanly.
+		EvalResult bad = ev.eval(`bad_sym = sphere(0.5) | decimate(target_tris=100, symmetric="yes")`);
+		test::eq(bad.ok, false);
+		bad.free();
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}

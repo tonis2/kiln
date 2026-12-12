@@ -510,3 +510,22 @@ fn void op_set_faces_smooth(PolyMesh* m, FaceSelector sel, float angle_deg = 35.
 	List {sz} matched = select_faces(m, sel, tmem);
 	m.set_smooth_faces(matched.array_view(), angle_deg);
 }
+
+<*
+ Assign UV texel priority `weight` to all faces in `m` matched by `sel`.
+
+ @param [&inout] m : "Mesh to update in place"
+ @param sel : "Face selector criteria"
+ @param weight : "Finite UV texel priority multiplier in `[MIN_UV_WEIGHT, MAX_UV_WEIGHT]`"
+ @require math::is_finite(weight) && weight >= MIN_UV_WEIGHT && weight <= MAX_UV_WEIGHT : "UV weight out of range"
+*>
+fn void op_set_faces_uv_weight(PolyMesh* m, FaceSelector sel, float weight) => @pool()
+{
+	if (sel.kind == ALL)
+	{
+		m.set_uv_weight(weight);
+		return;
+	}
+	List {sz} matched = select_faces(m, sel, tmem);
+	if (matched.len() > 0) m.set_uv_weight(weight, matched.array_view());
+}

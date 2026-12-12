@@ -1004,6 +1004,7 @@ fn CullStats cull_contact_faces(
 			.material = f.material,
 			.smooth_mode = f.smooth_mode,
 			.smooth_angle_deg = f.smooth_angle_deg,
+			.uv_weight = f.uv_weight,
 		});
 	}
 
