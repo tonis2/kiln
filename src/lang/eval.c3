@@ -87,15 +87,15 @@ struct Value
 		<* Owned element list when `kind == TUPLE` or `kind == LIST`. *>
 		ValueList* elems;
 		<* Owned geometry when `kind == MESH`. *>
-		PolyMesh mesh;
+		PolyMesh* mesh;
 		<* Owned hierarchical node group when `kind == GROUP`. *>
 		SceneGroup* group;
 		<* Owned SDF graph and root handle when `kind == SDF`. *>
 		SdfValue* sdf;
-		<* Material factors when `kind == MATERIAL` (`mat.name` owned when non-null). *>
-		MaterialDef mat;
-		<* Face selector when `kind == FACE_SELECTOR`. *>
-		FaceSelector face_sel;
+		<* Owned material factors when `kind == MATERIAL` (`mat.name` owned when non-null). *>
+		MaterialDef* mat;
+		<* Owned face selector when `kind == FACE_SELECTOR`. *>
+		FaceSelector* face_sel;
 		<* Edge selector when `kind == EDGE_SELECTOR`. *>
 		EdgeSelector edge_sel;
 	}
@@ -260,12 +260,14 @@ fn Value val_seq(ValueKind kind, Allocator allocator, sz cap = 0) @local
 
 fn Value val_mesh(PolyMesh m, Allocator allocator, bool smooth_set = false, bool pivot_set = false) @local
 {
+	PolyMesh* mp = alloc::new(allocator, PolyMesh);
+	*mp = m;
 	return {
 		.kind = MESH,
 		.allocator = allocator,
 		.smooth_set = smooth_set,
 		.pivot_set = pivot_set,
-		.mesh = m,
+		.mesh = mp,
 	};
 }
 
@@ -341,16 +343,26 @@ fn mesh::SdfNodeId merge_sdf_into(
 
 fn Value val_mat(MaterialDef def, Allocator allocator) @local
 {
-	MaterialDef copy = def;
-	copy.name = dup_owned_str(def.name, allocator);
+	MaterialDef* mp = alloc::new(allocator, MaterialDef);
+	*mp = def;
+	mp.name = dup_owned_str(def.name, allocator);
 	return {
 		.kind = MATERIAL,
 		.allocator = allocator,
-		.mat = copy,
+		.mat = mp,
 	};
 }
 
-fn Value val_face_sel(FaceSelector sel) @local => { .kind = FACE_SELECTOR, .face_sel = sel };
+fn Value val_face_sel(FaceSelector sel, Allocator allocator) @local
+{
+	FaceSelector* fp = alloc::new(allocator, FaceSelector);
+	*fp = sel;
+	return {
+		.kind = FACE_SELECTOR,
+		.allocator = allocator,
+		.face_sel = fp,
+	};
+}
 
 fn Value val_edge_sel(EdgeSelector sel) @local => { .kind = EDGE_SELECTOR, .edge_sel = sel };
 
@@ -375,9 +387,13 @@ fn void Value.free(&self)
 		case NONE:
 		case NUMBER:
 		case BOOL:
-		case FACE_SELECTOR:
 		case EDGE_SELECTOR:
 			break;
+		case FACE_SELECTOR:
+			if (self.face_sel != null)
+			{
+				alloc::free(self.allocator, self.face_sel);
+			}
 		case STRING:
 			free_owned_str(&self.str, self.allocator);
 		case TUPLE:
@@ -389,7 +405,11 @@ fn void Value.free(&self)
 				alloc::free(self.allocator, self.elems);
 			}
 		case MESH:
-			self.mesh.free();
+			if (self.mesh != null)
+			{
+				self.mesh.free();
+				alloc::free(self.allocator, self.mesh);
+			}
 		case GROUP:
 			if (self.group != null)
 			{
@@ -403,7 +423,11 @@ fn void Value.free(&self)
 				alloc::free(self.allocator, self.sdf);
 			}
 		case MATERIAL:
-			free_owned_str(&self.mat.name, self.allocator);
+			if (self.mat != null)
+			{
+				free_owned_str(&self.mat.name, self.allocator);
+				alloc::free(self.allocator, self.mat);
+			}
 	}
 	*self = {};
 }
@@ -447,9 +471,9 @@ fn Value Value.clone(&self, Allocator allocator)
 				.sdf = copy,
 			};
 		case MATERIAL:
-			return val_mat(self.mat, allocator);
+			return val_mat(*self.mat, allocator);
 		case FACE_SELECTOR:
-			return val_face_sel(self.face_sel);
+			return val_face_sel(*self.face_sel, allocator);
 		case EDGE_SELECTOR:
 			return val_edge_sel(self.edge_sel);
 	}
@@ -557,6 +581,7 @@ fn bool value_equals(Value* a, Value* b) @local
 			}
 			return true;
 		case MESH:
+			if (a.mesh == null || b.mesh == null) return a.mesh == b.mesh;
 			if (a.mesh.verts.len() != b.mesh.verts.len()
 				|| a.mesh.faces.len() != b.mesh.faces.len()
 				|| a.mesh.face_verts.len() != b.mesh.face_verts.len())
@@ -617,9 +642,11 @@ fn bool value_equals(Value* a, Value* b) @local
 			}
 			return true;
 		case MATERIAL:
-			return a.mat.name == b.mat.name && material_props_equal(a.mat, b.mat);
+			if (a.mat == null || b.mat == null) return a.mat == b.mat;
+			return a.mat.name == b.mat.name && material_props_equal(*a.mat, *b.mat);
 		case FACE_SELECTOR:
-			return face_selector_equals(a.face_sel, b.face_sel);
+			if (a.face_sel == null || b.face_sel == null) return a.face_sel == b.face_sel;
+			return face_selector_equals(*a.face_sel, *b.face_sel);
 		case EDGE_SELECTOR:
 			return edge_selector_equals(a.edge_sel, b.edge_sel);
 	}
@@ -1221,7 +1248,7 @@ fn Value? EvalCtx.lookup_ident(&self, String name, sz line, sz col)
 	if (name == "pi") return val_num(math::PI);
 	if (name == "tau") return val_num(math::TAU);
 
-	if (try fs = mesh::parse_face_selector(name)) return val_face_sel(fs);
+	if (try fs = mesh::parse_face_selector(name)) return val_face_sel(fs, self.ev.allocator);
 	if (try es = mesh::parse_edge_selector(name)) return val_edge_sel(es);
 
 	self.set_errorf(line, col, "Undefined identifier '%s'", name);
@@ -1270,7 +1297,8 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 					return;
 				}
 
-				PolyMesh mesh = val.mesh;
+				PolyMesh mesh = *val.mesh;
+				alloc::free(val.allocator, val.mesh);
 				bool smooth_set = val.smooth_set;
 				bool pivot_set = val.pivot_set;
 				val = {};
@@ -1911,7 +1939,7 @@ fn void? EvalCtx.expect_vec3_list(&self, Value* v, sz line, sz col, String what,
 
 fn FaceSelector? EvalCtx.resolve_face_selector_value(&self, Value* v, sz line, sz col)
 {
-	if (v.kind == FACE_SELECTOR) return v.face_sel;
+	if (v.kind == FACE_SELECTOR) return *v.face_sel;
 	if (v.kind == STRING)
 	{
 		if (try fs = mesh::parse_face_selector(v.str)) return fs;
@@ -1933,7 +1961,7 @@ fn FaceSelector? EvalCtx.parse_face_selector_arg(&self, Program* prog, ExprId ei
 			{
 				Value v = self.eval_expr(prog, eid)!;
 				defer v.free();
-				if (v.kind == FACE_SELECTOR) return v.face_sel;
+				if (v.kind == FACE_SELECTOR) return *v.face_sel;
 				if (v.kind == STRING) return self.resolve_face_selector_value(&v, line, col);
 			}
 			return fs;
@@ -3204,7 +3232,7 @@ fn tex::TexMaterialBinding[] EvalCtx.collect_tex_materials(&self, Allocator allo
 				out.push({
 					.name = entry.key,
 					.prog = null,
-					.flat = entry.value.mat,
+					.flat = *entry.value.mat,
 				});
 			}
 		};
@@ -3218,7 +3246,7 @@ fn tex::TexMaterialBinding[] EvalCtx.collect_tex_materials(&self, Allocator allo
 			out.push({
 				.name = entry.key,
 				.prog = null,
-				.flat = entry.value.mat,
+				.flat = *entry.value.mat,
 			});
 		}
 	};
@@ -3528,7 +3556,7 @@ fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 		return EVAL_ERROR~;
 	}
 
-	MaterialDef def = val.mat;
+	MaterialDef def = *val.mat;
 	def.name = stmt.material.name;
 	MatId id = self.ev.scene.upsert_material(def);
 	tex_map_remove(&self.ev.tex_programs, id);
@@ -3714,7 +3742,7 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 			self.set_errorf(e.line, e.col, "'%s' modifier requires a material target", name);
 			return EVAL_ERROR~;
 		}
-		mat = piped.mat;
+		mat = *piped.mat;
 		mat.name = {};
 	}
 	else if (args.len > 0 && args[0].name.len == 0)
@@ -3722,7 +3750,7 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 		first_val = self.eval_expr(prog, args[0].value)!;
 		if (first_val.kind == MATERIAL)
 		{
-			mat = first_val.mat;
+			mat = *first_val.mat;
 			mat.name = {};
 			first_val.free();
 			rest = args[1..];
@@ -4604,7 +4632,7 @@ fn Value? EvalCtx.eval_color_builtin(&self, Program* prog, Expr e, CallArg[] arg
 			*piped = {};
 			if (has_faces)
 			{
-				mesh::op_set_faces_material(&out.mesh, faces_sel, id);
+				mesh::op_set_faces_material(out.mesh, faces_sel, id);
 			}
 			else
 			{
@@ -4615,7 +4643,7 @@ fn Value? EvalCtx.eval_color_builtin(&self, Program* prog, Expr e, CallArg[] arg
 		if (piped.kind == MATERIAL)
 		{
 			Vec4f rgba = self.parse_color_args(prog, args, null, e.line, e.col)!;
-			MaterialDef mat = piped.mat;
+			MaterialDef mat = *piped.mat;
 			mat.name = {};
 			mat.base_color = rgba;
 			return val_mat(mat, self.ev.allocator);
@@ -4647,7 +4675,7 @@ fn Value? EvalCtx.eval_color_builtin(&self, Program* prog, Expr e, CallArg[] arg
 		first = {};
 		if (has_faces)
 		{
-			mesh::op_set_faces_material(&out.mesh, faces_sel, id);
+			mesh::op_set_faces_material(out.mesh, faces_sel, id);
 		}
 		else
 		{
@@ -4658,7 +4686,7 @@ fn Value? EvalCtx.eval_color_builtin(&self, Program* prog, Expr e, CallArg[] arg
 	if (eval_first && first.kind == MATERIAL)
 	{
 		Vec4f rgba = self.parse_color_args(prog, args[1..], null, e.line, e.col)!;
-		MaterialDef mat = first.mat;
+		MaterialDef mat = *first.mat;
 		mat.name = {};
 		mat.base_color = rgba;
 		return val_mat(mat, self.ev.allocator);
@@ -5369,21 +5397,21 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 	{
 		case "move":
 			Vec3d d = self.parse_vec3_args(prog, rest, e.line, e.col, "move", 0.0)!;
-			mesh::op_move(&target.mesh, d.x, d.y, d.z);
+			mesh::op_move(target.mesh, d.x, d.y, d.z);
 			Value out = target;
 			target = {};
 			return out;
 
 		case "rot":
 			Vec3d r = self.parse_vec3_args(prog, rest, e.line, e.col, "rot", 0.0)!;
-			mesh::op_rot(&target.mesh, r.x, r.y, r.z);
+			mesh::op_rot(target.mesh, r.x, r.y, r.z);
 			Value out = target;
 			target = {};
 			return out;
 
 		case "scale":
 			Vec3d s = self.parse_scale_args(prog, rest, e.line, e.col)!;
-			if (catch mesh::op_scale(&target.mesh, s.x, s.y, s.z))
+			if (catch mesh::op_scale(target.mesh, s.x, s.y, s.z))
 			{
 				self.set_error(e.line, e.col, "scale() factors must be finite and non-zero");
 				return EVAL_ERROR~;
@@ -5416,7 +5444,7 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 				defer v.free();
 				y = self.expect_num(&v, rest[0].line, rest[0].col, "ground y")!;
 			}
-			mesh::op_ground(&target.mesh, y);
+			mesh::op_ground(target.mesh, y);
 			Value out = target;
 			target = {};
 			return out;
@@ -5683,7 +5711,7 @@ fn Value? EvalCtx.eval_op_align(&self, Program* prog, Expr e, Value* target, Cal
 		return EVAL_ERROR~;
 	}
 
-	mesh::op_align(&target.mesh, axis, mode, val);
+	mesh::op_align(target.mesh, axis, mode, val);
 	Value out = *target;
 	*target = {};
 	return out;
@@ -5733,7 +5761,7 @@ fn Value? EvalCtx.eval_op_on(&self, Program* prog, Expr e, Value* target, CallAr
 
 	if (base_val.kind == MESH)
 	{
-		mesh::op_on(&target.mesh, &base_val.mesh, gap);
+		mesh::op_on(target.mesh, base_val.mesh, gap);
 	}
 	else if (base_val.kind == STRING)
 	{
@@ -5743,7 +5771,7 @@ fn Value? EvalCtx.eval_op_on(&self, Program* prog, Expr e, Value* target, CallAr
 			self.set_errorf(e.line, e.col, "on(): part '%s' not found in scene", base_val.str);
 			return EVAL_ERROR~;
 		}
-		mesh::op_on(&target.mesh, &part.mesh, gap);
+		mesh::op_on(target.mesh, &part.mesh, gap);
 	}
 	else
 	{
@@ -5795,7 +5823,7 @@ fn Value? EvalCtx.eval_op_center(&self, Program* prog, Expr e, Value* target, Ca
 		}
 	}
 
-	mesh::op_center(&target.mesh, cx, cy, cz);
+	mesh::op_center(target.mesh, cx, cy, cz);
 	Value out = *target;
 	*target = {};
 	return out;
@@ -5820,7 +5848,7 @@ fn Value? EvalCtx.eval_op_pivot(&self, Program* prog, Expr e, CallArg[] args, Va
 		self.parse_pivot_arg(prog, args[0].value, args[0].line, args[0].col, &mode, &custom)!;
 		Value out = *piped;
 		*piped = {};
-		mesh::op_set_pivot(&out.mesh, mode, custom);
+		mesh::op_set_pivot(out.mesh, mode, custom);
 		out.pivot_set = true;
 		return out;
 	}
@@ -5842,7 +5870,7 @@ fn Value? EvalCtx.eval_op_pivot(&self, Program* prog, Expr e, CallArg[] args, Va
 		PivotMode mode;
 		Vec3d custom;
 		self.parse_pivot_arg(prog, args[1].value, args[1].line, args[1].col, &mode, &custom)!;
-		mesh::op_set_pivot(&target.mesh, mode, custom);
+		mesh::op_set_pivot(target.mesh, mode, custom);
 		target.pivot_set = true;
 		Value out = target;
 		target = {};
@@ -5904,7 +5932,7 @@ fn Value? EvalCtx.eval_op_mirror(&self, Program* prog, Expr e, Value* target, Ca
 		}
 	}
 
-	PolyMesh mirrored = mesh::op_mirror(&target.mesh, axis, keep, weld, self.ev.allocator);
+	PolyMesh mirrored = mesh::op_mirror(target.mesh, axis, keep, weld, self.ev.allocator);
 	return val_mesh_from(mirrored, target, self.ev.allocator);
 }
 
@@ -5986,7 +6014,7 @@ fn Value? EvalCtx.eval_op_array(&self, Program* prog, Expr e, Value* target, Cal
 		return EVAL_ERROR~;
 	}
 
-	PolyMesh? arrayed = mesh::op_array(&target.mesh, count, step, self.ev.allocator);
+	PolyMesh? arrayed = mesh::op_array(target.mesh, count, step, self.ev.allocator);
 	if (catch arrayed)
 	{
 		self.set_errorf(e.line, e.col, "%s() count must be in 1..%d with finite step", e.call.callee, mesh::MAX_ARRAY_COUNT);
@@ -6044,7 +6072,7 @@ fn Value? EvalCtx.eval_op_radial(&self, Program* prog, Expr e, Value* target, Ca
 		return EVAL_ERROR~;
 	}
 
-	PolyMesh? out = mesh::op_radial(&target.mesh, count, radius, axis, self.ev.allocator);
+	PolyMesh? out = mesh::op_radial(target.mesh, count, radius, axis, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_errorf(e.line, e.col, "%s() count must be in 1..%d with finite radius", e.call.callee, mesh::MAX_ARRAY_COUNT);
@@ -6157,7 +6185,8 @@ fn void? EvalCtx.add_group_child_value(
 				return EVAL_ERROR~;
 			}
 			String cname = explicit_name ? hint : make_unique_group_child_name(grp, hint, auto_idx);
-			PolyMesh m = val.mesh;
+			PolyMesh m = *val.mesh;
+			alloc::free(val.allocator, val.mesh);
 			bool smooth_set = val.smooth_set;
 			bool pivot_set = val.pivot_set;
 			*val = {};
@@ -6643,7 +6672,7 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 		{
 			if (has_faces)
 			{
-				mesh::op_set_faces_material(&target.mesh, faces_sel, tex_mat_id);
+				mesh::op_set_faces_material(target.mesh, faces_sel, tex_mat_id);
 			}
 			else
 			{
@@ -6682,7 +6711,7 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 	{
 		if (first_pos.kind == MATERIAL)
 		{
-			mat = first_pos.mat;
+			mat = *first_pos.mat;
 			requested_name = first_pos.mat.name;
 			if (!has_overrides && requested_name.len > 0)
 			{
@@ -6774,7 +6803,7 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 
 	if (has_faces)
 	{
-		mesh::op_set_faces_material(&target.mesh, faces_sel, mat_id);
+		mesh::op_set_faces_material(target.mesh, faces_sel, mat_id);
 	}
 	else
 	{
@@ -6897,7 +6926,7 @@ fn Value? EvalCtx.eval_sel_by_normal(&self, Program* prog, Expr e, CallArg[] arg
 		return EVAL_ERROR~;
 	}
 
-	return val_face_sel({ .kind = BY_NORMAL, .normal = normal, .angle_deg = angle });
+	return val_face_sel({ .kind = BY_NORMAL, .normal = normal, .angle_deg = angle }, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_sel_by_box(&self, Program* prog, Expr e, CallArg[] args)
@@ -6987,7 +7016,7 @@ fn Value? EvalCtx.eval_sel_by_box(&self, Program* prog, Expr e, CallArg[] args)
 	return val_face_sel({
 		.kind = BY_BOX,
 		.box = { .min = lo, .max = hi, .valid = true },
-	});
+	}, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_sel_by_mat(&self, Program* prog, Expr e, CallArg[] args)
@@ -7010,14 +7039,14 @@ fn Value? EvalCtx.eval_sel_by_mat(&self, Program* prog, Expr e, CallArg[] args)
 			if (try found = self.ev.scene.find_material(v.mat.name))
 			{
 				mat_id = found;
-				return val_face_sel({ .kind = BY_MAT, .material = mat_id });
+				return val_face_sel({ .kind = BY_MAT, .material = mat_id }, self.ev.allocator);
 			}
 		}
 		foreach (i, &existing : self.ev.scene.materials)
 		{
-			if (material_props_equal(*existing, v.mat))
+			if (material_props_equal(*existing, *v.mat))
 			{
-				return val_face_sel({ .kind = BY_MAT, .material = (MatId)i });
+				return val_face_sel({ .kind = BY_MAT, .material = (MatId)i }, self.ev.allocator);
 			}
 		}
 		self.set_error(args[0].line, args[0].col, "by_mat(): material is not registered in the scene");
@@ -7031,7 +7060,7 @@ fn Value? EvalCtx.eval_sel_by_mat(&self, Program* prog, Expr e, CallArg[] args)
 			self.set_errorf(args[0].line, args[0].col, "by_mat(): unknown material '%s'", v.str);
 			return EVAL_ERROR~;
 		}
-		return val_face_sel({ .kind = BY_MAT, .material = found });
+		return val_face_sel({ .kind = BY_MAT, .material = found }, self.ev.allocator);
 	}
 	if (v.kind == NUMBER)
 	{
@@ -7041,7 +7070,7 @@ fn Value? EvalCtx.eval_sel_by_mat(&self, Program* prog, Expr e, CallArg[] args)
 			self.set_errorf(args[0].line, args[0].col, "by_mat(): material slot %d out of range", idx);
 			return EVAL_ERROR~;
 		}
-		return val_face_sel({ .kind = BY_MAT, .material = (MatId)idx });
+		return val_face_sel({ .kind = BY_MAT, .material = (MatId)idx }, self.ev.allocator);
 	}
 
 	self.set_error(args[0].line, args[0].col, "by_mat() expects a material, material name string, or material slot index");
@@ -7791,7 +7820,7 @@ fn Value? EvalCtx.eval_op_extrude(&self, Program* prog, Expr e, Value* target, C
 		return EVAL_ERROR~;
 	}
 
-	PolyMesh? out = mesh::op_extrude_faces(&target.mesh, sel, dist, self.ev.allocator);
+	PolyMesh? out = mesh::op_extrude_faces(target.mesh, sel, dist, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_errorf(e.line, e.col, "%s() failed: invalid distance", e.call.callee);
@@ -7854,7 +7883,7 @@ fn Value? EvalCtx.eval_op_inset(&self, Program* prog, Expr e, Value* target, Cal
 		return EVAL_ERROR~;
 	}
 
-	PolyMesh? out = mesh::op_inset_faces(&target.mesh, sel, amount, depth, self.ev.allocator);
+	PolyMesh? out = mesh::op_inset_faces(target.mesh, sel, amount, depth, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "inset() amount must be finite and > 0");
@@ -7964,7 +7993,7 @@ fn Value? EvalCtx.eval_op_bevel(&self, Program* prog, Expr e, Value* target, Cal
 		sel = { .kind = SHARP, .sharp_deg = mesh::DEFAULT_SHARP_DEG };
 	}
 
-	PolyMesh? out = mesh::op_bevel_edges(&target.mesh, sel, width, segs, self.ev.allocator);
+	PolyMesh? out = mesh::op_bevel_edges(target.mesh, sel, width, segs, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_errorf(e.line, e.col, "bevel() requires width > 0 and segs in 1..%d", mesh::MAX_BEVEL_SEGS);
@@ -8004,7 +8033,7 @@ fn void? EvalCtx.parse_shell_open_arg(
 				defer v.free();
 				if (v.kind == FACE_SELECTOR)
 				{
-					*sel_out = v.face_sel;
+					*sel_out = *v.face_sel;
 					*has_open_out = true;
 					return;
 				}
@@ -8125,7 +8154,7 @@ fn Value? EvalCtx.eval_op_shell(&self, Program* prog, Expr e, Value* target, Cal
 		final_sel = { .kind = TOP };
 	}
 
-	PolyMesh? out = mesh::op_shell(&target.mesh, thickness, final_sel, final_has_open, self.ev.allocator);
+	PolyMesh? out = mesh::op_shell(target.mesh, thickness, final_sel, final_has_open, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "shell() failed: thickness must be > 0 and mesh must retain at least one face");
@@ -8146,7 +8175,7 @@ fn Value? EvalCtx.eval_op_solidify(&self, Program* prog, Expr e, Value* target, 
 	defer v.free();
 	double thickness = self.expect_num(&v, args[0].line, args[0].col, "solidify thickness")!;
 
-	PolyMesh? out = mesh::op_shell(&target.mesh, thickness, {}, false, self.ev.allocator);
+	PolyMesh? out = mesh::op_shell(target.mesh, thickness, {}, false, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "solidify() requires positive thickness on a non-empty mesh");
@@ -8223,7 +8252,7 @@ fn Value? EvalCtx.eval_op_bisect(&self, Program* prog, Expr e, Value* target, Ca
 		}
 	}
 
-	PolyMesh? out = mesh::op_bisect(&target.mesh, normal, offset, clear_inner, cap, self.ev.allocator);
+	PolyMesh? out = mesh::op_bisect(target.mesh, normal, offset, clear_inner, cap, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "bisect() requires a non-zero finite normal and finite offset");
@@ -8275,7 +8304,7 @@ fn Value? EvalCtx.eval_op_subsurf(&self, Program* prog, Expr e, Value* target, C
 		}
 	}
 
-	PolyMesh? out = mesh::op_subsurf(&target.mesh, levels, crease, angle, self.ev.allocator);
+	PolyMesh? out = mesh::op_subsurf(target.mesh, levels, crease, angle, self.ev.allocator);
 	if (catch err = out)
 	{
 		if (err == mesh::SUBSURF_LIMIT_EXCEEDED)
@@ -8307,7 +8336,7 @@ fn Value? EvalCtx.eval_op_subdivide(&self, Program* prog, Expr e, Value* target,
 		levels = self.expect_int(&v, args[0].line, args[0].col, "subdivide levels")!;
 	}
 
-	PolyMesh? out = mesh::op_subdivide_linear(&target.mesh, levels, self.ev.allocator);
+	PolyMesh? out = mesh::op_subdivide_linear(target.mesh, levels, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_errorf(e.line, e.col, "subdivide() requires levels in 0..%d within face limit", mesh::MAX_DEFORM_SUBDIVS);
@@ -8489,7 +8518,7 @@ fn Value? EvalCtx.eval_deform_bend(&self, Program* prog, Expr e, Value* target, 
 
 	if (!has_dir && axis == X) dir = Y;
 
-	PolyMesh? out = mesh::op_deform_bend(&target.mesh, axis, dir, angle, subdivs, self.ev.allocator);
+	PolyMesh? out = mesh::op_deform_bend(target.mesh, axis, dir, angle, subdivs, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "bend() requires axis != dir, finite angle, and subdivs in 0..4");
@@ -8586,7 +8615,7 @@ fn Value? EvalCtx.eval_deform_twist(&self, Program* prog, Expr e, Value* target,
 		}
 	}
 
-	PolyMesh? out = mesh::op_deform_twist(&target.mesh, axis, angle, subdivs, self.ev.allocator);
+	PolyMesh? out = mesh::op_deform_twist(target.mesh, axis, angle, subdivs, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "twist() requires finite angle and subdivs in 0..4");
@@ -8683,7 +8712,7 @@ fn Value? EvalCtx.eval_deform_taper(&self, Program* prog, Expr e, Value* target,
 		}
 	}
 
-	PolyMesh? out = mesh::op_deform_taper(&target.mesh, axis, factor, subdivs, self.ev.allocator);
+	PolyMesh? out = mesh::op_deform_taper(target.mesh, axis, factor, subdivs, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "taper() requires factor > 0 and subdivs in 0..4");
@@ -8780,7 +8809,7 @@ fn Value? EvalCtx.eval_deform_bulge(&self, Program* prog, Expr e, Value* target,
 		}
 	}
 
-	PolyMesh? out = mesh::op_deform_bulge(&target.mesh, axis, amount, subdivs, self.ev.allocator);
+	PolyMesh? out = mesh::op_deform_bulge(target.mesh, axis, amount, subdivs, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "bulge() requires amount > -0.95 and subdivs in 0..4");
@@ -8853,7 +8882,7 @@ fn Value? EvalCtx.eval_deform_lattice(&self, Program* prog, Expr e, Value* targe
 		return EVAL_ERROR~;
 	}
 
-	PolyMesh? out = mesh::op_deform_lattice(&target.mesh, corners, subdivs, self.ev.allocator);
+	PolyMesh? out = mesh::op_deform_lattice(target.mesh, corners, subdivs, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "deform('lattice') received invalid corners or subdivs");
@@ -8918,7 +8947,7 @@ fn Value? EvalCtx.eval_deform_curve(&self, Program* prog, Expr e, Value* target,
 		return EVAL_ERROR~;
 	}
 
-	PolyMesh? out = mesh::op_deform_curve(&target.mesh, path.array_view(), axis, subdivs, self.ev.allocator);
+	PolyMesh? out = mesh::op_deform_curve(target.mesh, path.array_view(), axis, subdivs, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "deform('curve') requires a non-degenerate path (>= 2 points) and subdivs in 0..4");
@@ -8976,7 +9005,7 @@ fn Value? EvalCtx.eval_deform_displace(&self, Program* prog, Expr e, Value* targ
 		}
 	}
 
-	PolyMesh? out = mesh::op_deform_displace(&target.mesh, amplitude, scale, octaves, seed, subdivs, self.ev.allocator);
+	PolyMesh? out = mesh::op_deform_displace(target.mesh, amplitude, scale, octaves, seed, subdivs, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "displace() requires finite amplitude, scale > 0, octaves in 1..16, and subdivs in 0..4");
@@ -9024,7 +9053,7 @@ fn Value? EvalCtx.eval_op_unwrap(&self, Program* prog, Expr e, Value* target, Ca
 		}
 	}
 
-	if (catch err = mesh::op_uv_unwrap(&target.mesh, angle, margin))
+	if (catch err = mesh::op_uv_unwrap(target.mesh, angle, margin))
 	{
 		if (err == mesh::INVALID_UV_ARGS)
 		{
@@ -9108,7 +9137,7 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 		}
 	}
 
-	if (catch mesh::op_uv_project(&target.mesh, proj, scale, axis))
+	if (catch mesh::op_uv_project(target.mesh, proj, scale, axis))
 	{
 		self.set_error(e.line, e.col, "uv_project() requires finite scale > 0");
 		return EVAL_ERROR~;
@@ -9498,7 +9527,7 @@ fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, C
 	PolyMesh* other_mesh = null;
 	if (other_val.kind == MESH)
 	{
-		other_mesh = &other_val.mesh;
+		other_mesh = other_val.mesh;
 	}
 	else if (other_val.kind == STRING)
 	{
@@ -9532,7 +9561,7 @@ fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, C
 		}
 		if (op != INTERSECT && merge_coplanar && !custom_tol)
 		{
-			PolyMesh? out = mesh::op_bool_batch(&target.mesh, other_mesh, offsets.array_view(), op, self.ev.allocator);
+			PolyMesh? out = mesh::op_bool_batch(target.mesh, other_mesh, offsets.array_view(), op, self.ev.allocator);
 			if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
 			return val_mesh_from(out, target, self.ev.allocator);
 		}
@@ -9558,12 +9587,12 @@ fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, C
 		PolyMesh shifted = other_mesh.clone(self.ev.allocator);
 		defer shifted.free();
 		mesh::op_move(&shifted, single_at.x, single_at.y, single_at.z);
-		PolyMesh? out = mesh::op_boolean(&target.mesh, &shifted, op, opts, self.ev.allocator);
+		PolyMesh? out = mesh::op_boolean(target.mesh, &shifted, op, opts, self.ev.allocator);
 		if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
 		return val_mesh_from(out, target, self.ev.allocator);
 	}
 
-	PolyMesh? out = mesh::op_boolean(&target.mesh, other_mesh, op, opts, self.ev.allocator);
+	PolyMesh? out = mesh::op_boolean(target.mesh, other_mesh, op, opts, self.ev.allocator);
 	if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
 	return val_mesh_from(out, target, self.ev.allocator);
 }
@@ -9593,7 +9622,7 @@ fn Value? EvalCtx.eval_op_simplify_coplanar(&self, Program* prog, Expr e, Value*
 		self.set_errorf(e.line, e.col, "%s() tolerance must be in [0, 180] degrees", op_name);
 		return EVAL_ERROR~;
 	}
-	PolyMesh out = mesh::op_merge_coplanar(&target.mesh, tol, self.ev.allocator);
+	PolyMesh out = mesh::op_merge_coplanar(target.mesh, tol, self.ev.allocator);
 	return val_mesh_from(out, target, self.ev.allocator);
 }
 
@@ -9994,7 +10023,7 @@ fn Value? EvalCtx.eval_op_decimate(&self, Program* prog, Expr e, Value* target, 
 		}
 	}
 
-	PolyMesh? out = mesh::op_decimate(&target.mesh, opts, self.ev.allocator);
+	PolyMesh? out = mesh::op_decimate(target.mesh, opts, self.ev.allocator);
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "decimate() requires ratio in (0, 1] or target_tris > 0, max_error >= 0, and angle in [0, 180]");
@@ -10013,7 +10042,7 @@ fn void? EvalCtx.collect_cull_occluders(
 	switch (val.kind)
 	{
 		case MESH:
-			out.push(&val.mesh);
+			out.push(val.mesh);
 		case STRING:
 			ScenePart*? part = self.ev.scene.find_part(val.str);
 			if (catch part)
@@ -10028,7 +10057,7 @@ fn void? EvalCtx.collect_cull_occluders(
 			{
 				if (item.kind == MESH)
 				{
-					out.push(&item.mesh);
+					out.push(item.mesh);
 				}
 				else if (item.kind == STRING)
 				{
@@ -10135,7 +10164,7 @@ fn Value? EvalCtx.eval_op_cull_contacts(&self, Program* prog, Expr e, Value* tar
 		}
 		bool[] mat_opaque = mesh::scene_material_opaque_mask(&self.ev.scene, tmem);
 		(void)mesh::cull_contact_faces(
-			&target.mesh,
+			target.mesh,
 			extra_occluders: extras.array_view(),
 			contact_eps: eps,
 			cull_internal_shells: true,

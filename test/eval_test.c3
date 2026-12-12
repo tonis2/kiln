@@ -595,7 +595,16 @@ ornaments = box(0.04) | radial(4, r=0.2) | on(shade) | array(2, step=(0, 0.05, 0
 
 		ev.reset();
 
-		EvalResult r_after = ev.eval("final_box = box(1) | mirror(x) | mat(color=\"#336699\", metallic=0.5)");
+		EvalResult r_after = ev.eval(
+`material paint = color("#336699") | roughness(0.4)
+sel_n = by_normal((0, 1, 0), 30)
+sel_b = by_box((-1, 0, -1), (1, 1, 1))
+sel_t = top
+final_box = box(1) | mirror(x) | mat(paint) | mat(color="#aa4422", faces=sel_n) | mat(color="#228844", faces=sel_b)
+sel_m = by_mat(paint)
+final_box = final_box | mat(color="#336699", metallic=0.5, faces=sel_m)
+same_sel = sel_n == by_normal((0, 1, 0), 30)
+`);
 		test::eq(r_after.ok, true);
 		r_after.free();
 	}
