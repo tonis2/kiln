@@ -24,22 +24,22 @@ Usage:
   kiln --mcp-http <port> [--root DIR]
   kiln eval <file.kiln> [--out out.glb] [--preview out.png] [--view VIEW]
             [--width N] [--height N] [--wireframe] [--merge] [--part NAME]
-            [--collider MODE] [--cull-hidden] [--quantize] [--batch-flat] [--lods N]
-            [--bake RES] [--atlas] [--ao-samples N] [--ao-in-albedo N]
-            [--edge-width M] [--channel CH] [--maps-dir DIR] [--preset NAME]
-            [--textures FMT] [--ktx-quality N]
+            [--collider MODE] [--cull-hidden] [--quantize] [--batch-flat]
+            [--lods N] [--lod-ratio R] [--bake RES] [--atlas] [--ao-samples N]
+            [--ao-in-albedo N] [--edge-width M] [--channel CH] [--maps-dir DIR]
+            [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln build <file.kiln> [same options as eval]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
-              [--cull-hidden] [--quantize] [--batch-flat] [--lods N]
+              [--cull-hidden] [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
               [--preview out.png] [--view VIEW] [--width N] [--height N]
               [--wireframe] [--bake RES] [--atlas] [--ao-samples N]
               [--ao-in-albedo N] [--edge-width M] [--channel CH] [--maps-dir DIR]
               [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln bake <file.kiln> [--out out.glb] [--res 512] [--atlas] [--ao-samples 32]
             [--ao-in-albedo 0.30] [--edge-width M] [--collider MODE] [--cull-hidden]
-            [--quantize] [--batch-flat] [--lods N] [--preview out.png] [--view VIEW]
-            [--width N] [--height N] [--wireframe] [--channel CH] [--maps-dir DIR]
-            [--merge] [--part NAME] [--preset NAME] [--textures FMT]
+            [--quantize] [--batch-flat] [--lods N] [--lod-ratio R] [--preview out.png]
+            [--view VIEW] [--width N] [--height N] [--wireframe] [--channel CH]
+            [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME] [--textures FMT]
             [--ktx-quality N]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
@@ -282,6 +282,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	uint height = 0;
 	uint bake_res = mode == BAKE ? tex::DEFAULT_BAKE_RES : 0;
 	uint lods = 0;
+	double lod_ratio = 0.0;
 	int ao_samples = 32;
 	float ao_in_albedo = 0.30f;
 	float edge_width = 0.0f;
@@ -372,6 +373,23 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 				return 1;
 			}
 			lods = (uint)n;
+		}
+		else if (arg == "--lod-ratio")
+		{
+			String? val = take_flag_value(sub_args, &i, "--lod-ratio");
+			if (catch val) return 1;
+			double? r = val.to_double();
+			if (catch r)
+			{
+				io::eprintfn("error: invalid lod-ratio '%s' (expected a number in %.2f..%.2f)", val, tex::MIN_LOD_RATIO, tex::MAX_LOD_RATIO);
+				return 1;
+			}
+			if (!math::is_finite(r) || r < tex::MIN_LOD_RATIO || r > tex::MAX_LOD_RATIO)
+			{
+				io::eprintfn("error: invalid lod-ratio '%s' (expected a number in %.2f..%.2f)", val, tex::MIN_LOD_RATIO, tex::MAX_LOD_RATIO);
+				return 1;
+			}
+			lod_ratio = r;
 		}
 		else if (arg == "--part")
 		{
@@ -575,6 +593,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			.cull_hidden = cull_hidden,
 			.single_atlas = single_atlas,
 			.lods = lods,
+			.lod_ratio = lod_ratio,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, &ev.bake_cache, mem);
 		if (catch err = b_res)
@@ -592,6 +611,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			.merge_all = merge,
 			.cull_hidden = cull_hidden,
 			.lods = lods,
+			.lod_ratio = lod_ratio,
 		};
 		tex::BakedScene? d_res = tex::build_direct_scene(&ev.scene, &ev.tex_programs, direct_opts, mem);
 		if (catch err = d_res)
@@ -618,6 +638,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 				.cull_hidden = cull_hidden,
 				.quantize = quantize,
 				.lods = lods,
+				.lod_ratio = lod_ratio,
 				.disable_ktx_passthrough = (textures_explicit && tex_format == PNG),
 				.batch_flat = batch_flat,
 			}

@@ -2339,6 +2339,7 @@ fn void emit_unbaked_lods(
 		.preserve_uv = true,
 		.preserve_materials = true,
 		.sharp_angle_deg = 35.0,
+		.relax_uv_seams = true,
 	};
 
 	int unused_sampler = -1;
@@ -3507,6 +3508,7 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 {
 	if (opts.lods > tex::MAX_LOD_LEVELS) return EXPORT_INVALID_ARGS~;
 	if (!math::is_finite(opts.lod_ratio)
+		|| opts.lod_ratio < 0.0
 		|| (opts.lod_ratio > 0.0 && (opts.lod_ratio < tex::MIN_LOD_RATIO || opts.lod_ratio > tex::MAX_LOD_RATIO)))
 	{
 		return EXPORT_INVALID_ARGS~;

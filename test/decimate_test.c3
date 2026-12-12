@@ -1,9 +1,12 @@
 module kiln::decimate_test;
 
+import std::collections::list;
+import std::collections::map;
 import std::core::test;
 import std::math;
 import std::math::vector;
 import kiln::kmath;
+import kiln::lang;
 import kiln::mesh;
 
 // Build a watertight `w x h x d` box with `n x n` quads per face and optional per-side materials.
@@ -598,4 +601,416 @@ fn void test_decimate_bounds_never_overshoot_curved_lathe() @test
 	test::le(out_box.max.x, in_box.max.x + 1e-6);
 	test::le(out_box.max.y, in_box.max.y + 1e-6);
 	test::le(out_box.max.z, in_box.max.z + 1e-6);
+}
+
+struct UvChartBox @local
+{
+	float min_u;
+	float min_v;
+	float max_u;
+	float max_v;
+}
+
+fn ulong quant_uv_key(Vec2f uv) @local @inline
+{
+	uint qx = (uint)math::clamp(math::round((double)uv.x * 10000.0), 0.0, 100000.0);
+	uint qy = (uint)math::clamp(math::round((double)uv.y * 10000.0), 0.0, 100000.0);
+	return ((ulong)qx << 32) | (ulong)qy;
+}
+
+fn sz uf_find(List {sz}* parent, sz x) @local
+{
+	sz cur = x;
+	while ((*parent)[cur] != cur)
+	{
+		(*parent)[cur] = (*parent)[(*parent)[cur]];
+		cur = (*parent)[cur];
+	}
+	return cur;
+}
+
+// Count faces in `dec` whose corners do not all lie inside any single connected UV chart AABB of `src`.
+fn sz count_cross_chart_faces(PolyMesh* src, PolyMesh* dec, sz* out_src_charts = null) @local => @pool()
+{
+	HashMap {ulong, sz} key_to_id;
+	key_to_id.tinit(src.uvs.len() + 16);
+	List {sz} parent;
+	parent.tinit(src.uvs.len() + 16);
+
+	foreach (f : src.faces)
+	{
+		if (f.count < 3) continue;
+		sz first_id = -1;
+		for (sz k = 0; k < f.count; k++)
+		{
+			ulong key = quant_uv_key(src.uvs[f.start + k]);
+			sz id;
+			if (try existing = key_to_id[key])
+			{
+				id = existing;
+			}
+			else
+			{
+				id = parent.len();
+				parent.push(id);
+				key_to_id[key] = id;
+			}
+			if (first_id < 0)
+			{
+				first_id = id;
+			}
+			else
+			{
+				sz ra = uf_find(&parent, first_id);
+				sz rb = uf_find(&parent, id);
+				if (ra != rb) parent[rb] = ra;
+			}
+		}
+	}
+
+	HashMap {sz, sz} root_to_chart;
+	root_to_chart.tinit(64);
+	List {UvChartBox} charts;
+	charts.tinit(64);
+
+	foreach (f : src.faces)
+	{
+		if (f.count < 3) continue;
+		sz root = uf_find(&parent, key_to_id[quant_uv_key(src.uvs[f.start])]!!);
+		sz ci;
+		if (try existing = root_to_chart[root])
+		{
+			ci = existing;
+		}
+		else
+		{
+			ci = charts.len();
+			root_to_chart[root] = ci;
+			Vec2f u0 = src.uvs[f.start];
+			charts.push({ .min_u = u0.x, .min_v = u0.y, .max_u = u0.x, .max_v = u0.y });
+		}
+		UvChartBox* b = charts.get_ref(ci);
+		for (sz k = 0; k < f.count; k++)
+		{
+			Vec2f uv = src.uvs[f.start + k];
+			if (uv.x < b.min_u) b.min_u = uv.x;
+			if (uv.y < b.min_v) b.min_v = uv.y;
+			if (uv.x > b.max_u) b.max_u = uv.x;
+			if (uv.y > b.max_v) b.max_v = uv.y;
+		}
+	}
+	if (out_src_charts != null) *out_src_charts = charts.len();
+
+	const float EPS = 1e-3f;
+	sz bad = 0;
+	foreach (f : dec.faces)
+	{
+		if (f.count < 3) continue;
+		bool matched = false;
+		foreach (&b : charts)
+		{
+			bool ok = true;
+			for (sz k = 0; k < f.count; k++)
+			{
+				Vec2f uv = dec.uvs[f.start + k];
+				if (uv.x < b.min_u - EPS || uv.x > b.max_u + EPS
+					|| uv.y < b.min_v - EPS || uv.y > b.max_v + EPS)
+				{
+					ok = false;
+					break;
+				}
+			}
+			if (ok)
+			{
+				matched = true;
+				break;
+			}
+		}
+		if (!matched) bad++;
+	}
+	return bad;
+}
+
+fn void count_left_right_tris(PolyMesh* m, sz* out_left, sz* out_right) @local
+{
+	sz left = 0;
+	sz right = 0;
+	foreach (f : m.faces)
+	{
+		if (f.count < 3) continue;
+		double cx = 0.0;
+		for (sz k = 0; k < f.count; k++) cx += m.verts[m.face_verts[f.start + k]].x;
+		cx /= (double)f.count;
+		if (cx < 0.0)
+		{
+			left++;
+		}
+		else
+		{
+			right++;
+		}
+	}
+	*out_left = left;
+	*out_right = right;
+}
+
+fn void test_decimate_focus_weighted_and_invalid_args() @test
+{
+	// Two equal-detail spheres side by side at x = -1.0 and x = +1.0.
+	PolyMesh pair = mesh::prim_sphere(0.5, segs: 28, rings: 20, allocator: mem)!!;
+	defer pair.free();
+	pair.transform(kmath::mat4d_translate({ -1.0, 0.0, 0.0 }));
+
+	PolyMesh right_s = mesh::prim_sphere(0.5, segs: 28, rings: 20, allocator: mem)!!;
+	defer right_s.free();
+	right_s.transform(kmath::mat4d_translate({ 1.0, 0.0, 0.0 }));
+	pair.append(&right_s);
+
+	// Focus sphere on the left sphere (weight = 8.0) -> left retains significantly more triangles.
+	DecimateFocus[1] left_focus = { { .center = { -1.0, 0.0, 0.0 }, .radius = 0.65, .weight = 8.0 } };
+	DecimateOptions opts = mesh::default_decimate_options();
+	opts.target_tris = 400;
+	opts.focus = left_focus[..];
+
+	PolyMesh focused = mesh::op_decimate(&pair, opts, mem)!!;
+	defer focused.free();
+
+	MeshInvariants inv = mesh::check_invariants(&focused);
+	test::eq(inv.ok, true);
+	test::eq(inv.watertight, true);
+	test::eq(inv.genus, 0);
+	test::le(inv.tris, 410);
+
+	sz left_tris = 0;
+	sz right_tris = 0;
+	count_left_right_tris(&focused, &left_tris, &right_tris);
+	test::gt(left_tris, right_tris * 3 / 2);
+
+	// Overlapping focus spheres take the maximum weight (right gets 12.0 > 2.0 on left).
+	DecimateFocus[2] overlap_focus = {
+		{ .center = { -1.0, 0.0, 0.0 }, .radius = 0.65, .weight = 2.0 },
+		{ .center = {  1.0, 0.0, 0.0 }, .radius = 0.65, .weight = 12.0 },
+	};
+	opts.focus = overlap_focus[..];
+	PolyMesh focused_r = mesh::op_decimate(&pair, opts, mem)!!;
+	defer focused_r.free();
+	sz ov_left = 0;
+	sz ov_right = 0;
+	count_left_right_tris(&focused_r, &ov_left, &ov_right);
+	test::gt(ov_right, ov_left * 3 / 2);
+
+	// Invalid focus args return INVALID_DECIMATE_ARGS.
+	DecimateFocus[1] bad_r0 = { { .center = { 0, 0, 0 }, .radius = 0.0, .weight = 4.0 } };
+	opts.focus = bad_r0[..];
+	test::@error(mesh::op_decimate(&pair, opts, mem), mesh::INVALID_DECIMATE_ARGS);
+
+	DecimateFocus[1] bad_rneg = { { .center = { 0, 0, 0 }, .radius = -0.2, .weight = 4.0 } };
+	opts.focus = bad_rneg[..];
+	test::@error(mesh::op_decimate(&pair, opts, mem), mesh::INVALID_DECIMATE_ARGS);
+
+	DecimateFocus[1] bad_w0 = { { .center = { 0, 0, 0 }, .radius = 0.5, .weight = 0.0 } };
+	opts.focus = bad_w0[..];
+	test::@error(mesh::op_decimate(&pair, opts, mem), mesh::INVALID_DECIMATE_ARGS);
+
+	DecimateFocus[1] bad_wneg = { { .center = { 0, 0, 0 }, .radius = 0.5, .weight = -3.0 } };
+	opts.focus = bad_wneg[..];
+	test::@error(mesh::op_decimate(&pair, opts, mem), mesh::INVALID_DECIMATE_ARGS);
+
+	DecimateFocus[1] bad_nan = { { .center = { double::nan, 0, 0 }, .radius = 0.5, .weight = 4.0 } };
+	opts.focus = bad_nan[..];
+	test::@error(mesh::op_decimate(&pair, opts, mem), mesh::INVALID_DECIMATE_ARGS);
+}
+
+fn void test_decimate_high_reduction_dome_with_cavities() @test
+{
+	// High-res skull-like smooth sphere dome with noisy/sharp eye, nose, and mouth cavities.
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	EvalResult r = ev.eval(
+`_cav = sdf_sphere(0.035) | move(0.042, 0.00, 0.095) | mirror(x)
+  | smin(sdf_box(0.022, 0.042, 0.06) | move(0, -0.03, 0.10), k=0.002)
+  | smin(sdf_box(0.09, 0.03, 0.08) | move(0, -0.09, 0.08), k=0.002)
+  | sdf_displace(amp=0.006, freq=26.0, octaves=3, seed=5, ridged=true)
+raw_skull = sdf_sphere(0.12)
+  | ssub(_cav, k=0.002)
+  | sdf_mesh(res=40)
+`);
+	assert(r.ok, "Skull SDF eval failed: %s", r.error);
+	r.free();
+
+	PolyMesh* raw = &ev.scene.find_part("raw_skull")!!.mesh;
+	sz raw_tris = raw.tri_count();
+	test::gt(raw_tris, 15000);
+	Aabb3d raw_box = raw.aabb();
+
+	// Heavy >= 30x reduction with default angle=35 must reach target and preserve top dome height.
+	sz target = raw_tris / 40;
+	if (target < 400) target = 400;
+	DecimateOptions opts = mesh::default_decimate_options();
+	opts.target_tris = target;
+
+	PolyMesh dec = mesh::op_decimate(raw, opts, mem)!!;
+	defer dec.free();
+
+	MeshInvariants inv = mesh::check_invariants(&dec);
+	test::eq(inv.ok, true);
+	test::eq(inv.watertight, true);
+	test::eq(inv.consistent_winding, true);
+	test::eq(inv.degenerate_faces, 0);
+	test::le(inv.tris, target + 10);
+
+	// Top cranium dome must NOT be truncated (preserve >= 94% of dome height above origin).
+	Aabb3d dec_box = dec.aabb();
+	test::ge(dec_box.max.y, raw_box.max.y * 0.94);
+	test::le(dec_box.min.y, raw_box.min.y * 0.90);
+}
+
+fn void test_decimate_relaxed_uv_seams_multi_chart_and_boundaries() @test
+{
+	// Multi-chart organic mesh with both many same-material UV seams AND a material boundary.
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	EvalResult r = ev.eval(
+`material bone = color("#d8ccb4")
+material accent = color("#884433")
+_ribs = [sdf_torus(0.14, 0.018) | move(0, 1.05 + i * 0.06, 0) for i in range(3)]
+hero = sdf_capsule((0, 0.85, -0.05), (0, 1.42, -0.04), 0.032)
+  | smin(sdf_sphere(0.12) | move(0, 1.56, 0.01), k=0.02)
+  | smin(sdf_box(0.24, 0.10, 0.14) | move(0, 0.82, 0), k=0.03)
+  | smin(sdf_capsule((0.18, 1.32, 0), (0.42, 0.95, 0.05), 0.025) | mirror(x), k=0.02)
+  | smin(_ribs[0], k=0.015) | smin(_ribs[1], k=0.015) | smin(_ribs[2], k=0.015)
+  | sdf_mesh(res=44)
+  | decimate(target_tris=2000)
+  | mat(bone)
+  | mat(accent, faces=by_box((-1, 1.44, -1), (1, 2.0, 1)))
+  | unwrap(angle=45, margin=0.008)
+`);
+	assert(r.ok, "Multi-chart hero eval failed: %s", r.error);
+	r.free();
+
+	PolyMesh* hero = &ev.scene.find_part("hero")!!.mesh;
+	sz in_tris = hero.tri_count();
+	test::ge(in_tris, 1800);
+	assert_uvs_valid(hero);
+
+	// Relaxed same-material UV seam mode reaches aggressive 22% target cleanly.
+	DecimateOptions rel_opts = mesh::default_decimate_options();
+	rel_opts.ratio = 0.22;
+	rel_opts.preserve_boundary = true;
+	rel_opts.preserve_uv = true;
+	rel_opts.preserve_materials = true;
+	rel_opts.relax_uv_seams = true;
+
+	PolyMesh dec = mesh::op_decimate(hero, rel_opts, mem)!!;
+	defer dec.free();
+
+	MeshInvariants inv = mesh::check_invariants(&dec);
+	test::eq(inv.ok, true);
+	test::eq(inv.watertight, true);
+	test::eq(inv.consistent_winding, true);
+	test::eq(inv.degenerate_faces, 0);
+	// Must reach far below the old ~55-60% stall (<= 26% of input tris).
+	test::le(inv.tris, (sz)(in_tris * 26 / 100));
+	test::gt(inv.tris, (sz)0);
+	assert_uvs_valid(&dec);
+
+	// Both materials must still be present (material boundary strictly protected).
+	sz mat_bone = 0;
+	sz mat_accent = 0;
+	foreach (f : dec.faces)
+	{
+		if ((uint)f.material == 1) mat_bone++;
+		if ((uint)f.material == 2) mat_accent++;
+	}
+	test::gt(mat_bone, (sz)0);
+	test::gt(mat_accent, (sz)0);
+
+	// ZERO triangles may span across disjoint UV charts!
+	sz src_charts = 0;
+	sz cross_chart = count_cross_chart_faces(hero, &dec, &src_charts);
+	test::gt(src_charts, (sz)10);
+	test::eq(cross_chart, (sz)0);
+
+	// Open-boundary multi-chart mesh preserves exact outer boundary bounds and area under relax_uv_seams.
+	PolyMesh grid = mesh::prim_plane(2.0, 2.0, segs_x: 8, segs_z: 8, allocator: mem)!!;
+	defer grid.free();
+	mesh::op_uv_unwrap(&grid, angle_deg: 45.0, margin: 0.01)!!;
+
+	DecimateOptions open_opts = rel_opts;
+	open_opts.target_tris = 16;
+	PolyMesh dec_grid = mesh::op_decimate(&grid, open_opts, mem)!!;
+	defer dec_grid.free();
+
+	MeshInvariants inv_g = mesh::check_invariants(&dec_grid);
+	test::eq(inv_g.non_manifold_edges, 0);
+	test::eq(inv_g.consistent_winding, true);
+	test::eq(inv_g.degenerate_faces, 0);
+	test::gt(inv_g.boundary_edges, 0);
+	test::le(inv_g.tris, 20);
+	test::eq_approx(inv_g.surface_area, 4.0, delta: 1e-6);
+	test::eq_approx(inv_g.bounds.min.x, -1.0, delta: 1e-6);
+	test::eq_approx(inv_g.bounds.max.x,  1.0, delta: 1e-6);
+	test::eq_approx(inv_g.bounds.min.z, -1.0, delta: 1e-6);
+	test::eq_approx(inv_g.bounds.max.z,  1.0, delta: 1e-6);
+}
+
+fn void test_decimate_dsl_focus_and_validation() @test
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		EvalResult r = ev.eval(
+`_pair = merge(sphere(0.5, segs=24, rings=16) | move(-1.0, 0, 0), sphere(0.5, segs=24, rings=16) | move(1.0, 0, 0))
+focused_list   = _pair | decimate(target_tris=320, focus=[((-1.0, 0, 0), 0.65, 8.0)])
+focused_single = _pair | decimate(target_tris=320, focus=((-1.0, 0, 0), 0.65, 8.0))
+focused_empty  = _pair | decimate(target_tris=320, focus=[])
+`);
+		assert(r.ok, "decimate(focus=...) eval failed: %s", r.error);
+		r.free();
+
+		PolyMesh* fl = &ev.scene.find_part("focused_list")!!.mesh;
+		PolyMesh* fs = &ev.scene.find_part("focused_single")!!.mesh;
+		PolyMesh* fe = &ev.scene.find_part("focused_empty")!!.mesh;
+
+		test::eq(mesh::check_invariants(fl).ok, true);
+		test::eq(mesh::check_invariants(fs).ok, true);
+		test::eq(mesh::check_invariants(fe).ok, true);
+
+		sz ll = 0;
+		sz lr = 0;
+		count_left_right_tris(fl, &ll, &lr);
+		test::gt(ll, lr * 3 / 2);
+
+		sz sl = 0;
+		sz sr = 0;
+		count_left_right_tris(fs, &sl, &sr);
+		test::eq(sl, ll);
+		test::eq(sr, lr);
+
+		// Bad focus arguments fail cleanly with rollback.
+		EvalResult bad_r = ev.eval(`bad1 = sphere(0.5) | decimate(target_tris=100, focus=[((0, 0, 0), 0.0, 4.0)])`);
+		test::eq(bad_r.ok, false);
+		bad_r.free();
+
+		EvalResult bad_w = ev.eval(`bad2 = sphere(0.5) | decimate(target_tris=100, focus=[((0, 0, 0), 0.5, -1.0)])`);
+		test::eq(bad_w.ok, false);
+		bad_w.free();
+
+		EvalResult bad_shape = ev.eval(`bad3 = sphere(0.5) | decimate(target_tris=100, focus=[(0, 0)])`);
+		test::eq(bad_shape.ok, false);
+		bad_shape.free();
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
 }

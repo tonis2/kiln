@@ -73,6 +73,7 @@ const String SCHEMA_EVAL @private =
 	`"quantize":{"type":"boolean","description":"Quantize vertex attributes using KHR_mesh_quantization when exporting .glb (default false)."},`
 	`"batch_flat":{"type":"boolean","description":"Merge >= 2 opaque matte dielectric flat primitives per mesh into one primitive using COLOR_0 (default false)."},`
 	`"lods":{"type":"integer","description":"Number of LOD levels to export (0 or 1 = LOD0 only; 2..8 emits <name>_LOD0.._LOD{N-1} sharing LOD0 textures, default 0)."},`
+	`"lod_ratio":{"type":"number","description":"Per-step triangle retention ratio between consecutive LOD levels in 0.05..0.95 (default 0.5)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 disables baking, default 0)."},`
 	`"atlas":{"type":"boolean","description":"Pack all materials (and visible parts) into one shared UV atlas and single glTF material (default false)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
@@ -102,6 +103,7 @@ const String SCHEMA_EXPORT @private =
 	`"quantize":{"type":"boolean","description":"Quantize vertex attributes using KHR_mesh_quantization (default false)."},`
 	`"batch_flat":{"type":"boolean","description":"Merge >= 2 opaque matte dielectric flat primitives per mesh into one primitive using COLOR_0 (default false)."},`
 	`"lods":{"type":"integer","description":"Number of LOD levels to export (0 or 1 = LOD0 only; 2..8 emits <name>_LOD0.._LOD{N-1} sharing LOD0 textures, default 0)."},`
+	`"lod_ratio":{"type":"number","description":"Per-step triangle retention ratio between consecutive LOD levels in 0.05..0.95 (default 0.5)."},`
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
 	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 exports flat materials, default 0)."},`
@@ -914,6 +916,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	bool quantize = opt_bool(args, "quantize", false, detail)!;
 	bool batch_flat = opt_bool(args, "batch_flat", false, detail)!;
 	int lods = opt_int(args, "lods", 0, detail)!;
+	double lod_ratio = opt_float(args, "lod_ratio", tex::DEFAULT_LOD_RATIO, detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
 	bool single_atlas = opt_bool(args, "atlas", false, detail)!;
 	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
@@ -968,6 +971,11 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	if (lods < 0 || lods > (int)tex::MAX_LOD_LEVELS)
 	{
 		detail.appendf("`lods` must be an integer in 0..%d", tex::MAX_LOD_LEVELS);
+		return TOOL_BAD_ARGS~;
+	}
+	if (!math::is_finite(lod_ratio) || lod_ratio < tex::MIN_LOD_RATIO || lod_ratio > tex::MAX_LOD_RATIO)
+	{
+		detail.appendf("`lod_ratio` must be a number in %.2f..%.2f", tex::MIN_LOD_RATIO, tex::MAX_LOD_RATIO);
 		return TOOL_BAD_ARGS~;
 	}
 	if (ao_samples < 0)
@@ -1046,6 +1054,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 			.cull_hidden = cull_hidden,
 			.single_atlas = single_atlas,
 			.lods = (uint)lods,
+			.lod_ratio = lod_ratio,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(
 			&host.evaluator.scene,
@@ -1073,6 +1082,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 				.merge_all = (resolved_export_path.len > 0 && merge),
 				.cull_hidden = cull_hidden,
 				.lods = (uint)lods,
+				.lod_ratio = lod_ratio,
 			},
 			mem
 		);
@@ -1101,6 +1111,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 				.cull_hidden = cull_hidden,
 				.quantize = quantize,
 				.lods = (uint)lods,
+				.lod_ratio = lod_ratio,
 				.disable_ktx_passthrough = (textures_explicit && parsed_textures == PNG),
 				.batch_flat = batch_flat,
 			}
@@ -1322,6 +1333,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	bool quantize = opt_bool(args, "quantize", false, detail)!;
 	bool batch_flat = opt_bool(args, "batch_flat", false, detail)!;
 	int lods = opt_int(args, "lods", 0, detail)!;
+	double lod_ratio = opt_float(args, "lod_ratio", tex::DEFAULT_LOD_RATIO, detail)!;
 	String preview_path_raw = opt_string(args, "preview_path", "", detail)!;
 	String view_str = opt_string(args, "view", "quad", detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
@@ -1373,6 +1385,11 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	if (lods < 0 || lods > (int)tex::MAX_LOD_LEVELS)
 	{
 		detail.appendf("`lods` must be an integer in 0..%d", tex::MAX_LOD_LEVELS);
+		return TOOL_BAD_ARGS~;
+	}
+	if (!math::is_finite(lod_ratio) || lod_ratio < tex::MIN_LOD_RATIO || lod_ratio > tex::MAX_LOD_RATIO)
+	{
+		detail.appendf("`lod_ratio` must be a number in %.2f..%.2f", tex::MIN_LOD_RATIO, tex::MAX_LOD_RATIO);
 		return TOOL_BAD_ARGS~;
 	}
 	if (ao_samples < 0)
@@ -1448,6 +1465,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 			.cull_hidden = cull_hidden,
 			.single_atlas = single_atlas,
 			.lods = (uint)lods,
+			.lod_ratio = lod_ratio,
 		};
 		tex::BakedScene? b_res = tex::bake_scene(
 			&host.evaluator.scene,
@@ -1474,6 +1492,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 				.merge_all = merge,
 				.cull_hidden = cull_hidden,
 				.lods = (uint)lods,
+				.lod_ratio = lod_ratio,
 			},
 			mem
 		);
@@ -1499,6 +1518,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 			.cull_hidden = cull_hidden,
 			.quantize = quantize,
 			.lods = (uint)lods,
+			.lod_ratio = lod_ratio,
 			.disable_ktx_passthrough = (textures_explicit && parsed_textures == PNG),
 			.batch_flat = batch_flat,
 		}
