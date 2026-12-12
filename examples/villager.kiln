@@ -1,0 +1,53 @@
+# Stylized Medieval Villager — std/anatomy.kiln + std/characters.kiln Showcase
+# Native Y-up, meters. Watertight SDF body, wrapped garments, painted face, focus-weighted QEM.
+
+import "std/anatomy.kiln"
+import "std/characters.kiln"
+
+# --- Anatomy, Wrapped Garments & Sculpted Hair Cap SDFs ---
+_body_sdf = humanoid_body(height=1.78, shoulder_w=0.41, waist_w=0.28, pose="apose")
+_tunic_sdf = _body_sdf | garment_tunic(y_bot=0.68, y_top=1.39, sleeve_reach=0.38, offset=0.015, thickness=0.018, flare=0.05)
+_boots_sdf = _body_sdf | garment_boots(y_top=0.38, offset=0.013, thickness=0.016, cuff=0.024)
+_belt_sdf = rope_belt(y=0.98, rx=0.198, rz=0.165, r=0.023, buckle=true)
+_hair_sdf = (sdf_ellipsoid(0.118, 0.106, 0.128) | move(0.0, 1.692, -0.014))
+  | smin(sdf_ellipsoid(0.092, 0.046, 0.072) | rot(16, 0, 0) | move(0.0, 1.732, 0.062), k=0.024)
+  | ssub(sdf_ellipsoid(0.092, 0.095, 0.100) | move(0.0, 1.610, 0.095), k=0.018)
+
+# --- Narrow-Band Extraction & Head-Focused Decimation ---
+_boots_raw = _boots_sdf | sdf_mesh(voxel_size=0.0075) | decimate(target_tris=540)
+_lift = max(0.0, -_boots_raw.min.y)
+_eye_y = 1.635 + _lift
+
+# --- Painterly PBR Materials (std/characters.kiln + 3D Masks + Projected Eyes) ---
+material villager_skin {
+  cheek_m = mask_ellipsoid(center=(0.046, _eye_y - 0.028, 0.084), radii=(0.026, 0.018, 0.028), soft=0.55, mirror_x=true)
+  mouth_m = mask_capsule(a=(-0.016, _eye_y - 0.056, 0.096), b=(0.016, _eye_y - 0.056, 0.096), r=0.009, soft=0.55)
+  pants_m = mask_ellipsoid(center=(0.0, 0.49 + _lift, 0.0), radii=(0.24, 0.45, 0.22), soft=0.06)
+  smart_skin(base="#dda985", blush="#c8685a", shadow="#7d4a3c", seed=3)
+    | layer(color="#cf6a5d", rough=0.72, mask=cheek_m, opacity=0.30)
+    | layer(color="#9c4f49", rough=0.66, mask=mouth_m, opacity=0.52)
+    | layer(color="#3d352e", rough=0.88, mask=pants_m)
+    | paint_eye(pos=(0.040, _eye_y, 0.096), radius=0.021, iris_color="#386b4a", brow_color="#3b2517", mirror_x=true)
+}
+
+material villager_hair = smart_fur(dorsal="#4c311e", belly="#66432a", transition=0.35, rough=0.84, scale=22, seed=5)
+material tunic_cloth = smart_cloth(color="#435c47", weave_scale=52, wear=0.30, seed=7)
+material leather {
+  grain = fbm(24.0, 3, seed=19)
+  buckle_m = mask_ellipsoid(center=(0.0, 0.98 + _lift, 0.188), radii=(0.036, 0.034, 0.028), soft=0.18)
+  pbr(color="#5b3922" | hsl(light=(grain - 0.5) * 0.08), rough=clamp(0.58 + grain * 0.14, 0.48, 0.78), height=0.5 + grain * 0.08)
+    | layer(color="#7a5132", rough=0.52, mask=clamp(edge_wear * 0.7, 0, 0.6))
+    | layer(color="#362013", rough=0.80, mask=clamp(cavity * 0.75, 0, 0.75))
+    | layer(color="#c79e4a", rough=0.28, metal=0.90, mask=buckle_m)
+}
+
+# --- Assemble Grounded Single-Mesh Character (~3100 tris LOD0) ---
+_body = _body_sdf
+  | sdf_mesh(voxel_size=0.010)
+  | decimate(target_tris=1320, focus=[((0.0, 1.635, 0.01), 0.22, 4.5)])
+  | mat(villager_skin)
+_hair = _hair_sdf | sdf_mesh(voxel_size=0.0085) | decimate(target_tris=240) | mat(villager_hair)
+_tunic = _tunic_sdf | sdf_mesh(voxel_size=0.0075) | decimate(target_tris=780) | mat(tunic_cloth)
+_belt = _belt_sdf | sdf_mesh(voxel_size=0.008) | decimate(target_tris=220) | mat(leather)
+
+villager = merge([_body, _hair, _tunic, _boots_raw | mat(leather), _belt]) | ground()

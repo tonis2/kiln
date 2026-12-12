@@ -1,0 +1,47 @@
+# Stylized Timber Wolf — std/anatomy.kiln + std/characters.kiln Showcase
+# Native Y-up, meters. Athletic quadruped SDF, layered directional fur, painted amber eyes.
+
+import "std/anatomy.kiln"
+import "std/characters.kiln"
+
+# --- Quadruped Base SDF ---
+_wolf_sdf = quadruped_body(
+  shoulder_h=0.80,
+  length=1.30,
+  chest_d=1.08,
+  muzzle_len=1.02,
+  ear_h=0.15,
+  tail_len=0.52
+)
+
+# --- Layered Timber-Wolf Fur + Spatial Markings + Painted Amber Eyes ---
+material wolf_fur {
+  muzzle_m = mask_ellipsoid(center=(0.0, 0.818, 0.720), radii=(0.058, 0.048, 0.115), soft=0.45)
+  chest_m = mask_ellipsoid(center=(0.0, 0.545, 0.310), radii=(0.150, 0.170, 0.220), soft=0.55)
+  nose_m = mask_ellipsoid(center=(0.0, 0.836, 0.828), radii=(0.036, 0.028, 0.034), soft=0.28)
+  ear_in_m = mask_ellipsoid(center=(0.068, 0.945, 0.592), radii=(0.024, 0.068, 0.020), soft=0.45, mirror_x=true)
+  tail_tip_m = mask_ellipsoid(center=(0.0, 0.370, -0.940), radii=(0.060, 0.080, 0.120), soft=0.55)
+
+  smart_fur(dorsal="#554d46", belly="#d6cbb8", transition=0.48, rough=0.85, scale=20, seed=11)
+    | layer(color="#e2d8c7", rough=0.84, mask=clamp(muzzle_m * 0.82 + chest_m * 0.58, 0, 1))
+    | layer(color="#c7a99b", rough=0.88, mask=ear_in_m, opacity=0.42)
+    | layer(color="#282422", rough=0.88, mask=tail_tip_m, opacity=0.76)
+    | layer(color="#151314", rough=0.24, clearcoat=0.55, clearcoat_rough=0.14, mask=nose_m)
+    | paint_eye(
+        pos=(0.054, 0.870, 0.678),
+        radius=0.022,
+        iris_color="#d68b24",
+        brow_color="#2d2622",
+        sclera_color="#e8dec4",
+        pupil_ratio=0.48,
+        mirror_x=true,
+        dir=(0.45, 0.08, 0.89)
+      )
+}
+
+# --- Narrow-Band Extraction & Head-Focused Decimation (~2400 tris LOD0) ---
+wolf = _wolf_sdf
+  | sdf_mesh(voxel_size=0.011)
+  | decimate(target_tris=2400, focus=[((0.0, 0.860, 0.660), 0.26, 4.5)])
+  | ground()
+  | mat(wolf_fur)

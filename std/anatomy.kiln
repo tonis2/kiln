@@ -1,0 +1,494 @@
+# kiln Standard Library — Stylized Character & Creature Anatomy Base Kit
+# Native Y-up (+Y up, +Z forward, +X right), meters, symmetric across X = 0.
+# Every builder returns a watertight analytic SDF graph ready for sdf_garment(),
+# sdf_mesh(), and focus-weighted decimate(focus=...).
+
+# Sculpted stylized head centered at the origin (eyes near y = 0.004 * scale, facing +Z).
+# Supports ear_style = "human" | "pointed" | "goblin".
+def stylized_head(scale=1.0, jaw_w=1.0, brow=0.5, nose_len=1.0, ear_style="human") {
+  s = max(scale, 0.05)
+  jw = clamp(jaw_w, 0.55, 1.65)
+  br = clamp(brow, 0.0, 1.5)
+  nl = clamp(nose_len, 0.25, 2.0)
+
+  # Cranium dome + sculpted upper face & cheeks
+  cranium = sdf_ellipsoid(0.096 * s, 0.110 * s, 0.110 * s) | move(0, 0.032 * s, -0.010 * s)
+  cheeks = sdf_ellipsoid(0.042 * s, 0.036 * s, 0.044 * s)
+    | move(0.048 * s, -0.022 * s, 0.048 * s)
+    | mirror(x)
+
+  # Full stylized jaw/mandible, mouth barrel, and rounded chin
+  jaw_arc = sdf_chain([
+      ((0.058 * jw * s, -0.044 * s, 0.008 * s), 0.036 * s),
+      ((0.034 * jw * s, -0.080 * s, 0.048 * s), 0.030 * s),
+      ((0.0,            -0.092 * s, 0.066 * s), 0.027 * s)
+    ], k=0.016 * s)
+    | mirror(x)
+  muzzle = sdf_ellipsoid(0.052 * jw * s, 0.050 * s, 0.052 * s) | move(0, -0.050 * s, 0.042 * s)
+
+  # Brow ridge (scales cleanly from soft villager brow to heavy orc/goblin brow)
+  brow_bar = sdf_taper_capsule(
+      (0.0, 0.028 * s, (0.086 + 0.009 * br) * s),
+      (0.058 * s, 0.024 * s, (0.070 + 0.005 * br) * s),
+      (0.014 + 0.005 * br) * s,
+      (0.012 + 0.004 * br) * s
+    )
+    | mirror(x)
+
+  # Subtle genus-0 recessed eye sockets framing painted eyes
+  eye_sockets = sdf_ellipsoid(0.024 * s, 0.017 * s, 0.014 * s)
+    | move(0.038 * s, 0.004 * s, 0.096 * s)
+    | mirror(x)
+
+  # Sculpted stylized nose bridge, rounded tip, and subtle nostril wings
+  nose_bridge = sdf_taper_capsule(
+    (0.0, 0.014 * s, 0.086 * s),
+    (0.0, -0.020 * s, (0.096 + 0.017 * nl) * s),
+    0.011 * s,
+    0.013 * s
+  )
+  nose_wings = sdf_sphere(0.010 * s)
+    | move(0.012 * s, -0.023 * s, (0.090 + 0.008 * nl) * s)
+    | mirror(x)
+
+  # Ears ("human" rounded, "pointed" swept elf/ranger, "goblin" wide tapered blades)
+  ears = ear_style == "goblin" ? (
+    sdf_chain([
+      ((0.084 * s, -0.006 * s, -0.006 * s), 0.030 * s),
+      ((0.172 * s,  0.016 * s, -0.034 * s), 0.019 * s),
+      ((0.255 * s,  0.048 * s, -0.070 * s), 0.007 * s)
+    ], k=0.010 * s)
+      | mirror(x)
+  ) : (ear_style == "pointed" ? (
+    sdf_taper_capsule(
+      (0.088 * s, -0.008 * s, -0.008 * s),
+      (0.156 * s,  0.028 * s, -0.056 * s),
+      0.023 * s,
+      0.007 * s
+    )
+      | mirror(x)
+  ) : (
+    sdf_ellipsoid(0.014 * s, 0.030 * s, 0.019 * s)
+      | rot(0, -16, -6)
+      | move(0.093 * s, -0.004 * s, -0.008 * s)
+      | mirror(x)
+  ))
+
+  cranium
+    | smin(cheeks, k=0.026 * s)
+    | smin(muzzle, k=0.028 * s)
+    | smin(jaw_arc, k=0.024 * s)
+    | smin(brow_bar, k=0.016 * s)
+    | ssub(eye_sockets, k=0.012 * s)
+    | smin(nose_bridge, k=0.011 * s)
+    | smin(nose_wings, k=0.008 * s)
+    | smin(ears, k=0.012 * s)
+}
+
+# Stylized humanoid base SDF grounded at y = 0, facing +Z, symmetric across X = 0.
+# shoulder_w and waist_w are reference widths at 1.80 m and scale proportionally with height.
+# Supports pose = "tpose" | "apose" and ear_style = "human" | "pointed" | "goblin".
+def humanoid_body(height=1.80, head_scale=1.0, shoulder_w=0.42, waist_w=0.28, limb_thick=1.0, pose="tpose", ear_style="human") {
+  h = max(height, 0.30)
+  s = h / 1.80
+  lt = clamp(limb_thick, 0.55, 1.85)
+  hs = s * clamp(head_scale, 0.55, 2.0) * 1.06
+  sw = max(shoulder_w, 0.22) * s
+  ww = max(waist_w, 0.16) * s
+
+  # Torso: pelvis, glutes, waist, ribcage, pectorals, trapezius, deltoids, sturdy neck
+  pelvis = sdf_ellipsoid(ww * 0.56, 0.118 * s, 0.104 * s) | move(0, 0.875 * s, -0.008 * s)
+  glutes = sdf_ellipsoid(ww * 0.29, 0.090 * s, 0.080 * s)
+    | move(ww * 0.22, 0.845 * s, -0.052 * s)
+    | mirror(x)
+  waist = sdf_taper_capsule(
+    (0.0, 0.890 * s, -0.006 * s),
+    (0.0, 1.135 * s,  0.006 * s),
+    ww * 0.46,
+    ww * 0.44
+  )
+  ribcage = sdf_ellipsoid(sw * 0.39, 0.180 * s, 0.118 * s) | move(0, 1.245 * s, 0.008 * s)
+  pecs = sdf_ellipsoid(sw * 0.22, 0.088 * s, 0.084 * s)
+    | move(sw * 0.16, 1.288 * s, 0.044 * s)
+    | mirror(x)
+  traps = sdf_taper_capsule(
+      (sw * 0.40, 1.385 * s, -0.014 * s),
+      (0.044 * s, 1.462 * s, -0.018 * s),
+      0.052 * s * lt,
+      0.042 * s * lt
+    )
+    | mirror(x)
+  deltoids = sdf_ellipsoid(0.068 * s * lt, 0.064 * s * lt, 0.064 * s * lt)
+    | move(sw * 0.47, 1.388 * s, -0.006 * s)
+    | mirror(x)
+  neck = sdf_taper_capsule(
+    (0.0, 1.405 * s, -0.008 * s),
+    (0.0, 1.548 * s,  0.006 * s),
+    0.058 * s * lt,
+    0.052 * s * lt
+  )
+
+  # Head seated solidly onto the neck so crown hits ~height when head_scale = 1.0
+  head_y = 1.530 * s + 0.112 * hs
+  head = stylized_head(scale=hs, ear_style=ear_style) | move(0, head_y, 0.010 * s)
+
+  # Bilateral arms + chunky stylized mitten hands with thumbs ("tpose" horizontal or "apose" ~44 deg down)
+  sh_x = sw * 0.48
+  sh_y = 1.388 * s
+  sh_z = -0.006 * s
+  ca = cos(rad(44.0))
+  sa = sin(rad(44.0))
+
+  arms = pose == "apose" ? (
+    sdf_chain([
+      ((sh_x, sh_y, sh_z), 0.058 * s * lt),
+      ((sh_x + 0.280 * ca * s, sh_y - 0.280 * sa * s, -0.022 * s), 0.046 * s * lt),
+      ((sh_x + 0.515 * ca * s, sh_y - 0.525 * sa * s,  0.010 * s), 0.036 * s * lt)
+    ], k=0.018 * s)
+      | smin(
+          sdf_taper_capsule(
+            (sh_x + 0.525 * ca * s, sh_y - 0.535 * sa * s,  0.022 * s),
+            (sh_x + 0.640 * ca * s, sh_y - 0.655 * sa * s,  0.030 * s),
+            0.028 * s * lt,
+            0.020 * s * lt
+          ),
+          k=0.014 * s
+        )
+      | smin(
+          sdf_taper_capsule(
+            (sh_x + 0.525 * ca * s, sh_y - 0.535 * sa * s, -0.008 * s),
+            (sh_x + 0.635 * ca * s, sh_y - 0.650 * sa * s, -0.002 * s),
+            0.027 * s * lt,
+            0.019 * s * lt
+          ),
+          k=0.014 * s
+        )
+      | smin(
+          sdf_taper_capsule(
+            (sh_x + 0.538 * ca * s, sh_y - 0.548 * sa * s,  0.026 * s),
+            (sh_x + 0.585 * ca * s, sh_y - 0.600 * sa * s,  0.074 * s),
+            0.018 * s * lt,
+            0.013 * s * lt
+          ),
+          k=0.011 * s
+        )
+      | mirror(x)
+  ) : (
+    sdf_chain([
+      ((sh_x, sh_y, sh_z), 0.058 * s * lt),
+      ((sh_x + 0.280 * s, sh_y - 0.004 * s, -0.020 * s), 0.046 * s * lt),
+      ((sh_x + 0.530 * s, sh_y - 0.004 * s, -0.004 * s), 0.036 * s * lt)
+    ], k=0.018 * s)
+      | smin(
+          sdf_taper_capsule(
+            (sh_x + 0.540 * s, sh_y - 0.004 * s,  0.016 * s),
+            (sh_x + 0.678 * s, sh_y - 0.006 * s,  0.016 * s),
+            0.028 * s * lt,
+            0.020 * s * lt
+          ),
+          k=0.014 * s
+        )
+      | smin(
+          sdf_taper_capsule(
+            (sh_x + 0.540 * s, sh_y - 0.004 * s, -0.016 * s),
+            (sh_x + 0.674 * s, sh_y - 0.006 * s, -0.014 * s),
+            0.027 * s * lt,
+            0.019 * s * lt
+          ),
+          k=0.014 * s
+        )
+      | smin(
+          sdf_taper_capsule(
+            (sh_x + 0.556 * s, sh_y - 0.008 * s,  0.024 * s),
+            (sh_x + 0.618 * s, sh_y - 0.012 * s,  0.070 * s),
+            0.018 * s * lt,
+            0.013 * s * lt
+          ),
+          k=0.011 * s
+        )
+      | mirror(x)
+  )
+
+  # Bilateral legs + feet resting flat at y = 0
+  hip_x = max(ww * 0.38, 0.106 * s)
+  heel_r = 0.045 * s * lt
+  toe_r = 0.038 * s * lt
+  legs = sdf_chain([
+      ((hip_x,             0.870 * s, -0.005 * s), 0.086 * s * lt),
+      ((hip_x + 0.008 * s, 0.660 * s,  0.008 * s), 0.072 * s * lt),
+      ((hip_x + 0.010 * s, 0.490 * s,  0.012 * s), 0.056 * s * lt),
+      ((hip_x + 0.012 * s, 0.345 * s, -0.012 * s), 0.058 * s * lt),
+      ((hip_x + 0.014 * s, 0.095 * s, -0.006 * s), 0.040 * s * lt)
+    ], k=0.018 * s)
+    | smin(
+        sdf_taper_capsule(
+          (hip_x + 0.014 * s, heel_r - 0.008 * s, -0.022 * s),
+          (hip_x + 0.020 * s, toe_r  - 0.006 * s,  0.128 * s),
+          heel_r,
+          toe_r
+        ),
+        k=0.016 * s
+      )
+    | mirror(x)
+
+  # Combine full anatomy and plane-flatten soles cleanly onto y = 0
+  pelvis
+    | smin(glutes, k=0.036 * s)
+    | smin(waist, k=0.042 * s)
+    | smin(ribcage, k=0.048 * s)
+    | smin(pecs, k=0.034 * s)
+    | smin(traps, k=0.034 * s)
+    | smin(deltoids, k=0.030 * s)
+    | smin(neck, k=0.030 * s)
+    | smin(head, k=0.022 * s)
+    | smin(arms, k=0.028 * s)
+    | smin(legs, k=0.032 * s)
+    | ssub(sdf_plane((0, 1, 0), 0.0), k=0.004 * s)
+}
+
+# Athletic quadruped base SDF (wolf, hound, boar, bear, mount) grounded at y = 0, facing +Z.
+def quadruped_body(shoulder_h=0.80, length=1.30, chest_d=1.0, muzzle_len=1.0, ear_h=0.18, tail_len=0.50) {
+  sh = max(shoulder_h, 0.25)
+  L = max(length, 0.45)
+  s = sh / 0.80
+  cd = clamp(chest_d, 0.55, 1.80)
+  ml = clamp(muzzle_len, 0.30, 1.80)
+  eh = max(ear_h, 0.03)
+  tl = max(tail_len, 0.05)
+
+  # Deep chest keel + athletic tucked spine/flank + muscular shoulders & haunches
+  chest_keel = sdf_ellipsoid(
+      0.156 * s * (0.85 + 0.15 * cd),
+      0.168 * s * cd,
+      L * 0.195
+    )
+    | move(0, sh * 0.72 - 0.032 * s * (cd - 1.0), L * 0.17)
+
+  spine = sdf_chain([
+    ((0.0, sh * 0.89,  L * 0.22), 0.138 * s),
+    ((0.0, sh * 0.82, -L * 0.01), 0.118 * s),
+    ((0.0, sh * 0.80, -L * 0.17), 0.106 * s),
+    ((0.0, sh * 0.78, -L * 0.31), 0.122 * s)
+  ], k=0.045 * s)
+
+  shoulders = sdf_taper_capsule(
+      (0.108 * s, sh * 0.87, L * 0.20),
+      (0.126 * s, sh * 0.59, L * 0.25),
+      0.078 * s,
+      0.066 * s
+    )
+    | mirror(x)
+
+  haunches = sdf_ellipsoid(0.088 * s, 0.145 * s, 0.135 * s)
+    | rot(18, 0, 0)
+    | move(0.104 * s, sh * 0.67, -L * 0.28)
+    | mirror(x)
+
+  # Muscular arched neck + sculpted canine/beast head, ruff, brow, sockets, sturdy muzzle, and ears
+  neck = sdf_chain([
+    ((0.0, sh * 0.80, L * 0.24), 0.142 * s),
+    ((0.0, sh * 0.94, L * 0.35), 0.116 * s),
+    ((0.0, sh * 1.04, L * 0.43), 0.094 * s)
+  ], k=0.038 * s)
+
+  head_y = sh * 1.07
+  head_z = L * 0.46
+  cranium = sdf_ellipsoid(0.098 * s, 0.092 * s, 0.114 * s) | move(0, head_y, head_z)
+  cheek_ruff = sdf_taper_capsule(
+      (0.064 * s, head_y - 0.020 * s, head_z + 0.010 * s),
+      (0.112 * s, head_y - 0.070 * s, head_z - 0.048 * s),
+      0.046 * s,
+      0.025 * s
+    )
+    | mirror(x)
+  brow_ridge = sdf_taper_capsule(
+      (0.016 * s, head_y + 0.044 * s, head_z + 0.068 * s),
+      (0.058 * s, head_y + 0.034 * s, head_z + 0.054 * s),
+      0.021 * s,
+      0.018 * s
+    )
+    | mirror(x)
+  eye_sockets = sdf_ellipsoid(0.022 * s, 0.017 * s, 0.018 * s)
+    | move(0.055 * s, head_y + 0.014 * s, head_z + 0.084 * s)
+    | mirror(x)
+
+  snout_z = head_z + (0.088 + 0.122 * ml) * s
+  muzzle_top = sdf_taper_capsule(
+    (0.0, head_y - 0.010 * s, head_z + 0.062 * s),
+    (0.0, head_y - 0.026 * s, snout_z),
+    0.058 * s,
+    0.033 * s
+  )
+  muzzle_jaw = sdf_taper_capsule(
+    (0.0, head_y - 0.048 * s, head_z + 0.048 * s),
+    (0.0, head_y - 0.048 * s, snout_z - 0.016 * s),
+    0.044 * s,
+    0.025 * s
+  )
+  nose_pad = sdf_ellipsoid(0.028 * s, 0.022 * s, 0.020 * s)
+    | move(0, head_y - 0.020 * s, snout_z + 0.014 * s)
+
+  ears = sdf_taper_capsule(
+      (0.060 * s, head_y + 0.056 * s, head_z - 0.022 * s),
+      (0.090 * s + eh * 0.15, head_y + 0.056 * s + eh, head_z - 0.008 * s),
+      0.042 * s,
+      0.010 * s
+    )
+    | mirror(x)
+
+  head = cranium
+    | smin(cheek_ruff, k=0.028 * s)
+    | smin(brow_ridge, k=0.016 * s)
+    | ssub(eye_sockets, k=0.012 * s)
+    | smin(muzzle_top, k=0.022 * s)
+    | smin(muzzle_jaw, k=0.018 * s)
+    | smin(nose_pad, k=0.008 * s)
+    | smin(ears, k=0.015 * s)
+
+  # Straight athletic forelegs with grounded paws
+  forelegs = sdf_chain([
+      ((0.122 * s, sh * 0.62, L * 0.25), 0.058 * s),
+      ((0.118 * s, sh * 0.47, L * 0.21), 0.047 * s),
+      ((0.112 * s, sh * 0.14, L * 0.24), 0.031 * s),
+      ((0.112 * s, 0.034 * s, L * 0.275), 0.040 * s),
+      ((0.112 * s, 0.028 * s, L * 0.308), 0.036 * s)
+    ], k=0.016 * s)
+    | mirror(x)
+
+  # Angulated hind legs (thigh -> stifle -> rear hock -> pastern -> paw)
+  hindlegs = sdf_chain([
+      ((0.114 * s, sh * 0.72, -L * 0.27), 0.076 * s),
+      ((0.118 * s, sh * 0.50, -L * 0.20), 0.055 * s),
+      ((0.114 * s, sh * 0.27, -L * 0.35), 0.037 * s),
+      ((0.112 * s, sh * 0.08, -L * 0.31), 0.029 * s),
+      ((0.112 * s, 0.032 * s, -L * 0.270), 0.039 * s),
+      ((0.112 * s, 0.026 * s, -L * 0.238), 0.035 * s)
+    ], k=0.016 * s)
+    | mirror(x)
+
+  # Curved tapered bushy tail
+  tail = sdf_chain([
+    ((0.0, sh * 0.77, -L * 0.33), 0.050 * s),
+    ((0.0, sh * 0.64, -L * 0.33 - tl * 0.35), 0.058 * s),
+    ((0.0, sh * 0.44, -L * 0.33 - tl * 0.72), 0.048 * s),
+    ((0.0, sh * 0.36, -L * 0.33 - tl * 1.00), 0.020 * s)
+  ], k=0.026 * s)
+
+  chest_keel
+    | smin(spine, k=0.048 * s)
+    | smin(shoulders, k=0.038 * s)
+    | smin(haunches, k=0.040 * s)
+    | smin(neck, k=0.042 * s)
+    | smin(head, k=0.024 * s)
+    | smin(forelegs, k=0.028 * s)
+    | smin(hindlegs, k=0.030 * s)
+    | smin(tail, k=0.026 * s)
+    | ssub(sdf_plane((0, 1, 0), 0.0), k=0.004 * s)
+}
+
+# --- Starter Wardrobe & Gear Helpers (all pipeable onto a body SDF or direct-callable) ---
+
+# Form-fitting tunic/jerkin shell with sleeves, scooped neckline cutout, and flared hem.
+# Usage: _tunic_sdf = _body | garment_tunic(y_bot=0.68, y_top=1.42, sleeve_reach=0.38)
+def garment_tunic(body, y_bot=0.68, y_top=1.42, sleeve_reach=0.38, offset=0.016, thickness=0.016, flare=0.08, k=0.008) {
+  span = max(y_top - y_bot, 0.20)
+  y_hi = y_top + span * 0.10
+  skirt_half_w = max(0.36, sleeve_reach * 0.62)
+  sleeve_y_lo = max(y_bot, y_top - span * 0.52)
+
+  torso_box = sdf_box(skirt_half_w * 2.0, y_hi - y_bot, 0.90)
+    | move(0, (y_bot + y_hi) * 0.5, 0)
+  sleeve_box = sdf_box(max(sleeve_reach, 0.20) * 2.0, y_hi - sleeve_y_lo, 0.90)
+    | move(0, (sleeve_y_lo + y_hi) * 0.5, 0)
+  neck_cut = sdf_cyl(span * 0.130, span * 0.80)
+    | move(0, y_top + span * 0.36, span * 0.022)
+
+  tunic_mask = torso_box
+    | add(sleeve_box)
+    | ssub(neck_cut, k=k * 1.5)
+
+  body | sdf_garment(offset=offset, thickness=thickness, mask=tunic_mask, flare=flare, k=k)
+}
+
+# Form-fitting lower-leg boots wrapping feet & shins up to y_top with optional folded top cuff.
+# Usage: _boots_sdf = _body | garment_boots(y_top=0.40, cuff=0.025)
+def garment_boots(body, y_top=0.40, offset=0.014, thickness=0.016, cuff=0.025, k=0.006) {
+  y_lo = -0.35
+  boot_mask = sdf_box(1.60, y_top - y_lo, 1.60) | move(0, (y_lo + y_top) * 0.5, 0)
+  base_boot = body | sdf_garment(offset=offset, thickness=thickness, mask=boot_mask, flare=0.0, k=k)
+
+  cuff > 0.002 ? (
+    base_boot
+      | smin(
+          body | sdf_garment(
+            offset=offset + thickness * 0.55,
+            thickness=thickness * 0.95,
+            mask=sdf_box(1.60, cuff, 1.60) | move(0, y_top - cuff * 0.5, 0),
+            flare=0.0,
+            k=k
+          ),
+          k=k
+        )
+  ) : base_boot
+}
+
+# Armored shoulder guard wrapping the deltoid/upper arm.
+# side = 1 (+X right), -1 (-X left), or 0 (mirrored both shoulders).
+# Usage: _pauldron_sdf = _body | garment_pauldron(side=0)
+def garment_pauldron(body, side=1, center_y=1.40, shoulder_x=0.22, radius=0.14, offset=0.018, thickness=0.018, k=0.008) {
+  r = max(radius, 0.04)
+  m_pos = sdf_ellipsoid(r * 1.18, r * 1.05, r * 1.12)
+    | move(shoulder_x, center_y, -0.006)
+    | ssub(sdf_plane((0, 1, 0), center_y - r * 0.56), k=k)
+  m_neg = sdf_ellipsoid(r * 1.18, r * 1.05, r * 1.12)
+    | move(-shoulder_x, center_y, -0.006)
+    | ssub(sdf_plane((0, 1, 0), center_y - r * 0.56), k=k)
+
+  p_mask = side == 0 ? (m_pos | mirror(x)) : (side < 0 ? m_neg : m_pos)
+  body | sdf_garment(offset=offset, thickness=thickness, mask=p_mask, flare=0.0, k=k)
+}
+
+# Draped hood/cowl wrapping head & upper shoulders with an open front face aperture.
+# Usage: _hood_sdf = _body | garment_hood(head_y=1.60, radius=0.17, face_open=0.09)
+def garment_hood(body, head_y=1.60, radius=0.17, offset=0.018, thickness=0.016, face_open=0.09, k=0.008) {
+  r = max(radius, 0.06)
+  fo = max(face_open, 0.02)
+
+  dome = sdf_ellipsoid(r * 1.25, r * 1.38, r * 1.25) | move(0, head_y + r * 0.14, -r * 0.06)
+  cowl = sdf_ellipsoid(r * 1.80, r * 0.85, r * 1.32) | move(0, head_y - r * 1.05, -0.010)
+  face_cut = sdf_capsule(
+    (0.0, head_y + r * 0.28, 0.045 + fo * 0.72),
+    (0.0, head_y + r * 0.28, 0.50),
+    fo
+  )
+
+  hood_mask = dome
+    | smin(cowl, k=r * 0.24)
+    | ssub(sdf_plane((0, 1, 0), head_y - r * 1.42), k=k)
+    | ssub(face_cut, k=k * 1.5)
+
+  body | sdf_garment(offset=offset, thickness=thickness, mask=hood_mask, flare=0.0, k=k)
+}
+
+# Standalone elliptical waist rope/leather belt SDF with optional front buckle/knot.
+# Usage: _belt = rope_belt(y=0.98, rx=0.16, rz=0.12, r=0.022, buckle=true) | sdf_mesh(res=36)
+def rope_belt(y=0.98, rx=0.16, rz=0.12, r=0.022, buckle=true) {
+  rad_r = max(r, 0.004)
+  ring = sdf_chain(
+    [((rx * cos(rad(i * 22.5)), y, rz * sin(rad(i * 22.5))), rad_r) for i in range(17)],
+    k=rad_r * 0.22
+  )
+  buckle ? (
+    ring
+      | smin(
+          sdf_round_box(rad_r * 2.4, rad_r * 2.1, rad_r * 1.3, r=rad_r * 0.42)
+            | move(0, y, rz + rad_r * 0.35),
+          k=rad_r * 0.28
+        )
+      | ssub(
+          sdf_round_box(rad_r * 1.15, rad_r * 0.95, rad_r * 1.6, r=rad_r * 0.22)
+            | move(0, y, rz + rad_r * 0.95),
+          k=rad_r * 0.14
+        )
+  ) : ring
+}
