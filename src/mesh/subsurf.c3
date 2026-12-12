@@ -300,7 +300,7 @@ fn PolyMesh subsurf_step(
 			uint e_next = edges[corner_next_edge[f.start + k]].edge_vert;
 			uint e_prev = edges[corner_next_edge[f.start + prev_k]].edge_vert;
 
-			out.add_face({ v_cur, e_next, f_vert, e_prev }, f.material);
+			out.add_face({ v_cur, e_next, f_vert, e_prev }, f.material, f.uv_weight);
 
 			if (has_uvs)
 			{

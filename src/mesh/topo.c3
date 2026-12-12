@@ -39,6 +39,7 @@ struct TopoCapEdge @local
 	uint from;
 	uint to;
 	MatId material;
+	float uv_weight;
 	bool used;
 }
 
@@ -47,6 +48,7 @@ struct TopoCapLoop @local
 	TopoIndexedPt2[] pts;
 	double area2;
 	MatId material;
+	float uv_weight;
 }
 
 struct TopoBoundaryHalfEdge @local
@@ -54,6 +56,7 @@ struct TopoBoundaryHalfEdge @local
 	uint from;
 	uint to;
 	MatId material;
+	float uv_weight;
 }
 
 fn PolyMesh topo_init_mesh(PolyMesh* src, Allocator allocator) @local
@@ -329,6 +332,7 @@ fn PolyMesh? op_extrude_faces(PolyMesh* m, FaceSelector sel, double dist, Alloca
 		if (!is_sel[fi]) continue;
 		uint[] loop = m.face_indices(fi);
 		MatId mat = m.faces[fi].material;
+		float uv_w = m.faces[fi].uv_weight;
 		for (sz k = 0; k < loop.len; k++)
 		{
 			uint a = loop[k];
@@ -336,7 +340,7 @@ fn PolyMesh? op_extrude_faces(PolyMesh* m, FaceSelector sel, double dist, Alloca
 			if (a == b) continue;
 			if (!sel_half_edges.has_key(topo_dir_edge_key(b, a)))
 			{
-				boundary_edges.push({ .from = a, .to = b, .material = mat });
+				boundary_edges.push({ .from = a, .to = b, .material = mat, .uv_weight = uv_w });
 				on_sel_boundary[a] = true;
 				on_sel_boundary[b] = true;
 			}
@@ -385,7 +389,7 @@ fn PolyMesh? op_extrude_faces(PolyMesh* m, FaceSelector sel, double dist, Alloca
 		{
 			foreach (vi : loop) scratch.push((uint)orig_map[vi]);
 		}
-		out.add_face(scratch.array_view(), m.faces[fi].material);
+		out.add_face(scratch.array_view(), m.faces[fi].material, m.faces[fi].uv_weight);
 	}
 
 	// Stitch each selected-region boundary half-edge `(a -> b)` with `(a, b, b', a')`:
@@ -396,7 +400,7 @@ fn PolyMesh? op_extrude_faces(PolyMesh* m, FaceSelector sel, double dist, Alloca
 		uint b = (uint)orig_map[be.to];
 		uint bp = (uint)extr_map[be.to];
 		uint ap = (uint)extr_map[be.from];
-		out.add_face({ a, b, bp, ap }, be.material);
+		out.add_face({ a, b, bp, ap }, be.material, be.uv_weight);
 	}
 
 	return out;
@@ -612,16 +616,17 @@ fn PolyMesh? op_inset_faces(PolyMesh* m, FaceSelector sel, double amount, double
 	{
 		uint[] loop = m.face_indices(fi);
 		MatId mat = m.faces[fi].material;
+		float uv_w = m.faces[fi].uv_weight;
 		if (!is_sel[fi] || loop.len < 3)
 		{
-			if (loop.len >= 3) out.add_face(loop, mat);
+			if (loop.len >= 3) out.add_face(loop, mat, uv_w);
 			continue;
 		}
 
 		Vec3d fn_unit = m.face_normal(fi);
 		if (fn_unit.dot(fn_unit) <= 0.5)
 		{
-			out.add_face(loop, mat);
+			out.add_face(loop, mat, uv_w);
 			continue;
 		}
 
@@ -632,13 +637,13 @@ fn PolyMesh? op_inset_faces(PolyMesh* m, FaceSelector sel, double amount, double
 			inner_ids.push(out.add_vert(p));
 		}
 
-		out.add_face(inner_ids.array_view(), mat);
+		out.add_face(inner_ids.array_view(), mat, uv_w);
 
 		sz k = loop.len;
 		for (sz i = 0; i < k; i++)
 		{
 			sz next = (i + 1) % k;
-			out.add_face({ loop[i], loop[next], inner_ids[next], inner_ids[i] }, mat);
+			out.add_face({ loop[i], loop[next], inner_ids[next], inner_ids[i] }, mat, uv_w);
 		}
 	}
 
@@ -728,6 +733,7 @@ fn PolyMesh? op_shell(
 		uint[] loop = m.face_indices(fi);
 		if (loop.len < 3) continue;
 		MatId mat = m.faces[fi].material;
+		float uv_w = m.faces[fi].uv_weight;
 		for (sz k = 0; k < loop.len; k++)
 		{
 			uint a = loop[k];
@@ -735,7 +741,7 @@ fn PolyMesh? op_shell(
 			if (a == b) continue;
 			if (!kept_half_edges.has_key(topo_dir_edge_key(b, a)))
 			{
-				rim_edges.push({ .from = a, .to = b, .material = mat });
+				rim_edges.push({ .from = a, .to = b, .material = mat, .uv_weight = uv_w });
 			}
 		}
 	}
@@ -770,14 +776,15 @@ fn PolyMesh? op_shell(
 		uint[] loop = m.face_indices(fi);
 		if (loop.len < 3) continue;
 		MatId mat = m.faces[fi].material;
+		float uv_w = m.faces[fi].uv_weight;
 
 		scratch.clear();
 		foreach (vi : loop) scratch.push((uint)outer_map[vi]);
-		out.add_face(scratch.array_view(), mat);
+		out.add_face(scratch.array_view(), mat, uv_w);
 
 		scratch.clear();
 		for (sz k = loop.len; k > 0; k--) scratch.push((uint)inner_map[loop[k - 1]]);
-		out.add_face(scratch.array_view(), mat);
+		out.add_face(scratch.array_view(), mat, uv_w);
 	}
 
 	// Each kept-shell boundary half-edge `(u -> v)` is stitched with `(v, u, u_in, v_in)` so
@@ -788,7 +795,7 @@ fn PolyMesh? op_shell(
 		uint v_out = (uint)outer_map[re.to];
 		uint u_in = (uint)inner_map[re.from];
 		uint v_in = (uint)inner_map[re.to];
-		out.add_face({ v_out, u_out, u_in, v_in }, re.material);
+		out.add_face({ v_out, u_out, u_in, v_in }, re.material, re.uv_weight);
 	}
 
 	return out;
@@ -1258,7 +1265,7 @@ fn sz topo_pick_next_cap_edge(
 	return best;
 }
 
-fn void topo_record_cap_loop(List {TopoCapLoop}* loops, uint[] verts, Vec2d[] pts_2d, MatId mat) @local
+fn void topo_record_cap_loop(List {TopoCapLoop}* loops, uint[] verts, Vec2d[] pts_2d, MatId mat, float uv_weight) @local
 {
 	if (verts.len < 3) return;
 	TopoIndexedPt2[] ring = alloc::new_array(tmem, TopoIndexedPt2, verts.len);
@@ -1268,7 +1275,7 @@ fn void topo_record_cap_loop(List {TopoCapLoop}* loops, uint[] verts, Vec2d[] pt
 	}
 	double area2 = topo_ring_signed_area_2d(ring);
 	if (math::abs(area2) <= TOPO_EAR_MIN_AREA2) return;
-	loops.push({ .pts = ring, .area2 = area2, .material = mat });
+	loops.push({ .pts = ring, .area2 = area2, .material = mat, .uv_weight = uv_weight });
 }
 
 // Find all cut-plane boundary edges of `out`, chain closed 2D loops, bridge holes, and add cap triangles.
@@ -1307,6 +1314,7 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 	{
 		uint[] loop = out.face_indices(fi);
 		MatId mat = out.faces[fi].material;
+		float uv_w = out.faces[fi].uv_weight;
 		for (sz k = 0; k < loop.len; k++)
 		{
 			uint a = loop[k];
@@ -1315,7 +1323,7 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 			if (!on_plane[a] || !on_plane[b]) continue;
 			if (!half_edges.has_key(topo_dir_edge_key(b, a)))
 			{
-				cap_edges.push({ .from = b, .to = a, .material = mat, .used = false });
+				cap_edges.push({ .from = b, .to = a, .material = mat, .uv_weight = uv_w, .used = false });
 			}
 		}
 	}
@@ -1366,6 +1374,7 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 
 		edge_slice[start_e].used = true;
 		MatId loop_mat = edge_slice[start_e].material;
+		float loop_uv_w = edge_slice[start_e].uv_weight;
 		uint v0 = edge_slice[start_e].from;
 		uint cur = edge_slice[start_e].to;
 		walk.push(v0);
@@ -1378,7 +1387,7 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 			{
 				// Extract the closed sub-loop from `hit_idx` to the end of `walk`.
 				uint[] sub = walk.array_view()[hit_idx..];
-				topo_record_cap_loop(&loops, sub, pts_2d, loop_mat);
+				topo_record_cap_loop(&loops, sub, pts_2d, loop_mat, loop_uv_w);
 
 				// Trim extracted vertices from `walk` and continue if open tail remains.
 				while (walk.len() > hit_idx + 1)
@@ -1473,7 +1482,7 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 		topo_triangulate_region(&cap_tris, outer.pts, region_holes.array_view());
 		foreach (tri : cap_tris)
 		{
-			out.add_face(tri[..], outer.material);
+			out.add_face(tri[..], outer.material, outer.uv_weight);
 			if (write_uv)
 			{
 				for (sz k = 0; k < 3; k++)
@@ -1660,7 +1669,7 @@ fn PolyMesh? op_bisect(
 		}
 		if (clipped.len() >= 3)
 		{
-			out.add_face(clipped.array_view(), m.faces[fi].material);
+			out.add_face(clipped.array_view(), m.faces[fi].material, m.faces[fi].uv_weight);
 			if (has_uv) out.uvs.push_all(clipped_uv.array_view());
 		}
 	}

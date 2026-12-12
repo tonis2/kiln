@@ -260,7 +260,8 @@ fn void bevel_emit_corner_tri_patch(
 	Vec3d v_ctrl1,
 	Vec3d v_ctrl2,
 	int segs,
-	MatId mat) @local
+	MatId mat,
+	float uv_weight) @local
 {
 	// Boundary arcs in CCW order:
 	//   arc1: A -> B (j == 0, i = 0..segs)
@@ -304,10 +305,10 @@ fn void bevel_emit_corner_tri_patch(
 	{
 		for (int i = 0; i + j < segs; i++)
 		{
-			out.add_face({ grid[i][j], grid[i + 1][j], grid[i][j + 1] }, mat);
+			out.add_face({ grid[i][j], grid[i + 1][j], grid[i][j + 1] }, mat, uv_weight);
 			if (i + j + 2 <= segs)
 			{
-				out.add_face({ grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1] }, mat);
+				out.add_face({ grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1] }, mat, uv_weight);
 			}
 		}
 	}
@@ -320,7 +321,8 @@ fn void bevel_emit_corner_ngon_patch(
 	Vec3d[] corner_pts,
 	Vec3d[] edge_ctrls,
 	int segs,
-	MatId mat) @local
+	MatId mat,
+	float uv_weight) @local
 {
 	sz n = ring0.len;
 	sz k = corner_pts.len;
@@ -347,7 +349,7 @@ fn void bevel_emit_corner_ngon_patch(
 		for (sz i = 0; i < n; i++)
 		{
 			sz next = (i + 1) % n;
-			out.add_face({ center_id, ring0[i], ring0[next] }, mat);
+			out.add_face({ center_id, ring0[i], ring0[next] }, mat, uv_weight);
 		}
 		return;
 	}
@@ -369,7 +371,7 @@ fn void bevel_emit_corner_ngon_patch(
 		for (sz i = 0; i < n; i++)
 		{
 			sz next = (i + 1) % n;
-			out.add_face({ prev_ring[i], prev_ring[next], cur_ring[next], cur_ring[i] }, mat);
+			out.add_face({ prev_ring[i], prev_ring[next], cur_ring[next], cur_ring[i] }, mat, uv_weight);
 		}
 		for (sz i = 0; i < n; i++) prev_ring[i] = cur_ring[i];
 	}
@@ -377,7 +379,7 @@ fn void bevel_emit_corner_ngon_patch(
 	for (sz i = 0; i < n; i++)
 	{
 		sz next = (i + 1) % n;
-		out.add_face({ center_id, prev_ring[i], prev_ring[next] }, mat);
+		out.add_face({ center_id, prev_ring[i], prev_ring[next] }, mat, uv_weight);
 	}
 }
 
@@ -901,10 +903,12 @@ fn PolyMesh bevel_edges_impl(
 				corner_arc_offsets.push(arc_off);
 			}
 
-			MatId corner_mat = m.faces[fan[sel_idx[0]].face_ccw].material;
+			Face corner_src = m.faces[fan[sel_idx[0]].face_ccw];
+			MatId corner_mat = corner_src.material;
+			float corner_uv_w = corner_src.uv_weight;
 			if (segs == 1)
 			{
-				out.add_face(corner_wids.array_view(), corner_mat);
+				out.add_face(corner_wids.array_view(), corner_mat, corner_uv_w);
 			}
 			else if (k == 3)
 			{
@@ -914,7 +918,7 @@ fn PolyMesh bevel_edges_impl(
 				bevel_emit_corner_tri_patch(
 					&out, a0, a1, a2,
 					corner_ectrls[0], corner_ectrls[1], corner_ectrls[2],
-					segs, corner_mat);
+					segs, corner_mat, corner_uv_w);
 			}
 			else
 			{
@@ -930,7 +934,8 @@ fn PolyMesh bevel_edges_impl(
 					corner_wpts.array_view(),
 					corner_ectrls.array_view(),
 					segs,
-					corner_mat);
+					corner_mat,
+					corner_uv_w);
 			}
 		}
 	}
@@ -950,7 +955,7 @@ fn PolyMesh bevel_edges_impl(
 		}
 		if (face_buf.len() >= 3)
 		{
-			out.add_face(face_buf.array_view(), f.material);
+			out.add_face(face_buf.array_view(), f.material, f.uv_weight);
 		}
 	}
 
@@ -960,10 +965,10 @@ fn PolyMesh bevel_edges_impl(
 		if (!e.selected) continue;
 		uint[] a = arc_verts.array_view()[e.arc_v0_offset : segs + 1];
 		uint[] b = arc_verts.array_view()[e.arc_v1_offset : segs + 1];
-		MatId mat = m.faces[e.primary_face].material;
+		Face pf = m.faces[e.primary_face];
 		for (int s = 0; s < segs; s++)
 		{
-			out.add_face({ a[s], b[segs - s], b[segs - s - 1], a[s + 1] }, mat);
+			out.add_face({ a[s], b[segs - s], b[segs - s - 1], a[s + 1] }, pf.material, pf.uv_weight);
 		}
 	}
 

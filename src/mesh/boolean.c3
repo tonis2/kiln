@@ -58,6 +58,7 @@ struct CsgTri @local
 {
 	uint[3] v;
 	MatId mat;
+	float uv_weight;
 	Vec3d normal;
 	double d;
 	double area2;
@@ -124,6 +125,7 @@ struct CsgSubTri @local
 {
 	uint[3] v;
 	MatId mat;
+	float uv_weight;
 	Vec3d normal;
 }
 
@@ -275,7 +277,7 @@ fn double csg_min_input_edge(PolyMesh* m) @local
 	return best;
 }
 
-fn void csg_push_tri(CsgVertPool* pool, List {CsgTri}* out, uint v0, uint v1, uint v2, MatId mat) @local
+fn void csg_push_tri(CsgVertPool* pool, List {CsgTri}* out, uint v0, uint v1, uint v2, MatId mat, float uv_weight) @local
 {
 	if (v0 == v1 || v1 == v2 || v2 == v0) return;
 	Vec3d p0 = pool.verts[v0];
@@ -294,6 +296,7 @@ fn void csg_push_tri(CsgVertPool* pool, List {CsgTri}* out, uint v0, uint v1, ui
 	out.push({
 		.v = { v0, v1, v2 },
 		.mat = mat,
+		.uv_weight = uv_weight,
 		.normal = n,
 		.d = n.dot(p0),
 		.area2 = area2,
@@ -306,12 +309,13 @@ fn void csg_triangulate_face(
 	CsgVertPool* pool,
 	uint[] vids,
 	MatId mat,
+	float uv_weight,
 	List {CsgTri}* out) @local
 {
 	if (vids.len < 3) return;
 	if (vids.len == 3)
 	{
-		csg_push_tri(pool, out, vids[0], vids[1], vids[2], mat);
+		csg_push_tri(pool, out, vids[0], vids[1], vids[2], mat, uv_weight);
 		return;
 	}
 
@@ -354,7 +358,7 @@ fn void csg_triangulate_face(
 	{
 		for (sz k = 1; k + 1 < ring.len(); k++)
 		{
-			csg_push_tri(pool, out, ring[0].id, ring[k].id, ring[k + 1].id, mat);
+			csg_push_tri(pool, out, ring[0].id, ring[k].id, ring[k + 1].id, mat, uv_weight);
 		}
 		return;
 	}
@@ -423,13 +427,13 @@ fn void csg_triangulate_face(
 		uint a = ring[(best + n - 1) % n].id;
 		uint b = ring[best].id;
 		uint c = ring[(best + 1) % n].id;
-		csg_push_tri(pool, out, a, b, c, mat);
+		csg_push_tri(pool, out, a, b, c, mat, uv_weight);
 		ring.remove_at(best);
 	}
 
 	if (ring.len() == 3)
 	{
-		csg_push_tri(pool, out, ring[0].id, ring[1].id, ring[2].id, mat);
+		csg_push_tri(pool, out, ring[0].id, ring[1].id, ring[2].id, mat, uv_weight);
 	}
 }
 
@@ -463,7 +467,7 @@ fn List {CsgTri} csg_triangulate_mesh(
 		}
 		while (clean.len() > 1 && clean[^1] == clean[0]) (void)clean.pop();
 		if (clean.len() < 3) continue;
-		csg_triangulate_face(pool, clean.array_view(), m.faces[fi].material, &tris);
+		csg_triangulate_face(pool, clean.array_view(), m.faces[fi].material, m.faces[fi].uv_weight, &tris);
 	}
 
 	return tris;
@@ -1332,7 +1336,7 @@ fn void? csg_retriangulate_mesh(
 		CsgTri t = tris[ti];
 		if (!acc.touched[ti])
 		{
-			out.push({ .v = t.v, .mat = t.mat, .normal = t.normal });
+			out.push({ .v = t.v, .mat = t.mat, .uv_weight = t.uv_weight, .normal = t.normal });
 			continue;
 		}
 
@@ -1469,7 +1473,7 @@ fn void? csg_retriangulate_mesh(
 		foreach (ct : cdt_res)
 		{
 			if (ct.v0 == ct.v1 || ct.v1 == ct.v2 || ct.v2 == ct.v0) continue;
-			out.push({ .v = { ct.v0, ct.v1, ct.v2 }, .mat = t.mat, .normal = t.normal });
+			out.push({ .v = { ct.v0, ct.v1, ct.v2 }, .mat = t.mat, .uv_weight = t.uv_weight, .normal = t.normal });
 		}
 	}
 }
@@ -1820,7 +1824,7 @@ fn PolyMesh? csg_boolean_attempt(
 			if (remap[gid] == uint::max) remap[gid] = out.add_vert(pool.verts[gid]);
 			tri[k] = remap[gid];
 		}
-		out.add_face(tri[..], st.mat);
+		out.add_face(tri[..], st.mat, st.uv_weight);
 	}
 
 	foreach (st : sub_b)
@@ -1837,11 +1841,11 @@ fn PolyMesh? csg_boolean_attempt(
 		}
 		if (flip)
 		{
-			out.add_face({ tri[0], tri[2], tri[1] }, st.mat);
+			out.add_face({ tri[0], tri[2], tri[1] }, st.mat, st.uv_weight);
 		}
 		else
 		{
-			out.add_face(tri[..], st.mat);
+			out.add_face(tri[..], st.mat, st.uv_weight);
 		}
 	}
 

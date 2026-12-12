@@ -30,6 +30,7 @@ enum UvProjection : char
 const double UV_PLANAR_COS_THRESH @local = 0.9993908270190958; // cos(2 deg)
 const double UV_MIN_SPREAD_DEG @local = 80.0;
 const double UV_MAX_SPREAD_DEG @local = 84.0;
+const double UV_WEIGHT_SPLIT_RATIO @local = 1.25;
 const int UV_MAX_SPLIT_DEPTH @local = 4;
 const int UV_PACK_BSEARCH_ITERS @local = 28;
 const int PACK_GRID_WORDS @local = 4;
@@ -560,11 +561,12 @@ fn bool solve_chart_lscm(
 }
 
 // Rotate `uvs` by the exact minimum-area enclosing rectangle (from its 2D convex hull),
-// orient landscape (`width >= height`), scale to exact 3D area, and shift min corner to `(0, 0)`.
+// orient landscape (`width >= height`), scale to `uv_weight`-weighted 3D area, and shift min corner to `(0, 0)`.
 fn void orient_and_scale_chart(
 	Vec2d[] uvs,
 	double area_3d,
 	double area_uv,
+	double uv_weight,
 	double* out_w,
 	double* out_h) @local => @pool()
 {
@@ -656,8 +658,9 @@ fn void orient_and_scale_chart(
 		}
 	}
 
-	// Apply rigid rotation (det = +1), area-normalize, and translate to [0, w] x [0, h].
+	// Apply rigid rotation (det = +1), area-normalize scaled by per-chart `uv_weight`, and translate to [0, w] x [0, h].
 	double density_scale = (area_3d > 1e-16 && area_uv > 1e-16) ? math::sqrt(area_3d / area_uv) : 1.0;
+	density_scale *= uv_weight;
 
 	double min_u = double::max;
 	double max_u = -double::max;
@@ -891,6 +894,8 @@ fn void flatten_and_emit_chart(
 	sz max_face_tris = 0;
 	Vec3d avg_sum = { 0.0, 0.0, 0.0 };
 	double total_area_3d = 0.0;
+	double uv_weight_sum = 0.0;
+	double uv_weight_area = 0.0;
 
 	foreach (fi : chart_faces)
 	{
@@ -902,9 +907,17 @@ fn void flatten_and_emit_chart(
 		if (ftris > max_face_tris) max_face_tris = ftris;
 		double a = fareas[fi];
 		total_area_3d += a;
-		avg_sum += fnormals[fi] * math::max(a, 1e-12);
+		double w_area = math::max(a, 1e-12);
+		avg_sum += fnormals[fi] * w_area;
+		double fw = math::clamp((double)m.face_uv_weight(fi), (double)MIN_UV_WEIGHT, (double)MAX_UV_WEIGHT);
+		uv_weight_sum += fw * w_area;
+		uv_weight_area += w_area;
 	}
 	if (total_corners < 3 || total_tris == 0) return;
+
+	double chart_uv_weight = uv_weight_area > 0.0
+		? math::clamp(uv_weight_sum / uv_weight_area, (double)MIN_UV_WEIGHT, (double)MAX_UV_WEIGHT)
+		: 1.0;
 
 	Vec3d n_avg = kmath::vec3d_safe_norm(avg_sum);
 	if (n_avg.dot(n_avg) <= 0.5) n_avg = seed_normal;
@@ -1143,7 +1156,7 @@ fn void flatten_and_emit_chart(
 
 	double chart_w = 0.0;
 	double chart_h = 0.0;
-	orient_and_scale_chart(chosen_uv, total_area_3d, chosen_uv_area, &chart_w, &chart_h);
+	orient_and_scale_chart(chosen_uv, total_area_3d, chosen_uv_area, chart_uv_weight, &chart_w, &chart_h);
 
 	sz corner_start = all_slots.len();
 	for (sz c = 0; c < total_corners; c++)
@@ -1289,6 +1302,11 @@ fn void segment_and_flatten_mesh(
 		if (e.face_left < 0 || e.face_right < 0 || e.face_left == e.face_right) continue;
 		if (m.faces[e.face_left].material != m.faces[e.face_right].material) continue;
 
+		// Split charts across large `uv_weight` jumps so high-priority faces never dilute into low-weight neighbors.
+		double wa = math::clamp((double)m.face_uv_weight(e.face_left), (double)MIN_UV_WEIGHT, (double)MAX_UV_WEIGHT);
+		double wb = math::clamp((double)m.face_uv_weight(e.face_right), (double)MIN_UV_WEIGHT, (double)MAX_UV_WEIGHT);
+		if (math::max(wa, wb) > math::min(wa, wb) * UV_WEIGHT_SPLIT_RATIO) continue;
+
 		Vec3d na = fnormals[e.face_left];
 		Vec3d nb = fnormals[e.face_right];
 		if (na.dot(na) <= 0.5 || nb.dot(nb) <= 0.5) continue;
@@ -1322,6 +1340,7 @@ fn void segment_and_flatten_mesh(
 		queue.push(seed);
 
 		Vec3d seed_n = fnormals[seed];
+		double seed_w = math::clamp((double)m.face_uv_weight(seed), (double)MIN_UV_WEIGHT, (double)MAX_UV_WEIGHT);
 		Vec3d avg_sum = seed_n * math::max(fareas[seed], 1e-12);
 
 		sz qhead = 0;
@@ -1332,6 +1351,9 @@ fn void segment_and_flatten_mesh(
 			{
 				sz nb = adj_nodes[node].neighbor;
 				if (visited[nb]) continue;
+
+				double nb_w = math::clamp((double)m.face_uv_weight(nb), (double)MIN_UV_WEIGHT, (double)MAX_UV_WEIGHT);
+				if (math::max(seed_w, nb_w) > math::min(seed_w, nb_w) * UV_WEIGHT_SPLIT_RATIO) continue;
 
 				Vec3d nb_n = fnormals[nb];
 				if (seed_n.dot(nb_n) < cos_spread) continue;

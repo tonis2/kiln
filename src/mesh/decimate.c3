@@ -36,6 +36,7 @@ struct DecimateOptions
 	double sharp_angle_deg;  // dihedral angle threshold in `[0, 180]` degrees (`0` or `180` disables crease locking)
 	DecimateFocus[] focus;   // optional spatial importance spheres scaling QEM error weights
 	bool relax_uv_seams;     // allow interior same-material UV seam vertices to collapse with penalty instead of hard-locking
+	bool symmetric;          // decimate `+X` half with X=0 seam pinning and mirror-weld back across X=0
 }
 
 const double DEC_BOUNDARY_WEIGHT @local = 100.0;
@@ -51,6 +52,7 @@ const double DEC_STRUCTURAL_EDGE_FRAC @local = 0.15;
 const double DEC_MIN_TRI_AREA @local = 1e-11;
 const double DEC_MIN_NORMAL_DOT @local = 0.2;
 const float DEC_UV_SEAM_EPS @local = 1e-5f;
+const double DEC_SYM_PLANE_EPS @local = 1e-7; // matches `MIRROR_WELD_EPS`
 
 <*
  Build default QEM decimation options (50% target ratio, boundary/UV/material/35-degree crease preservation).
@@ -151,6 +153,31 @@ fn bool SymMat4.solve_optimal(self, Vec3d* out_p)
 	return true;
 }
 
+// Minimize `Q(0, y, z)` on the `x = 0` symmetry plane via its 2x2 YZ submatrix.
+fn bool SymMat4.solve_optimal_on_x0(self, Vec3d* out_p)
+{
+	double m4 = self.m[4];
+	double m5 = self.m[5];
+	double m6 = self.m[6];
+	double m7 = self.m[7];
+	double m8 = self.m[8];
+
+	double det = m4 * m7 - m5 * m5;
+	double trace = m4 + m7;
+	double scale = trace * trace;
+	if (math::abs(det) <= 1e-6 * scale || math::abs(det) <= 1e-30) return false;
+
+	double inv_det = -1.0 / det;
+	Vec3d p = {
+		0.0,
+		(m7 * m6 - m5 * m8) * inv_det,
+		(m4 * m8 - m5 * m6) * inv_det,
+	};
+	if (!kmath::is_finite_vec3d(p)) return false;
+	*out_p = p;
+	return true;
+}
+
 fn double SymMat4.optimal_segment_t(self, Vec3d pu, Vec3d pv) @inline
 {
 	Vec3d d = pv - pu;
@@ -176,6 +203,7 @@ struct WorkTri @local
 	uint[3] v;
 	Vec2f[3] uv;
 	MatId mat;
+	float uv_weight;
 	bool alive;
 }
 
@@ -209,6 +237,7 @@ struct VertEdgeInfo @local
 struct VertStarInfo @local
 {
 	bool is_boundary;
+	bool is_real_boundary;
 	sz mat_seams;
 	sz uv_seams;
 }
@@ -324,11 +353,13 @@ struct DecimateCtx @local
 	double min_extent;           // smallest positive AABB axis extent (meters), for structural corner gating
 	bool has_uvs;
 	bool detect_sharp;
+	bool sym_x_plane;            // true during `+X` half-mesh decimation for `symmetric=true`
 	Vec3d origin;
 	Vec3d[] pos;
 	SymMat4[] quadrics;
 	uint[] vert_ver;
 	bool[] vert_alive;
+	bool[] vert_on_sym;          // vertex pinned to `x == 0` when `sym_x_plane` is active
 	SharpKind[] vert_sharp;
 	sz[] vert_tri_head;
 	List {AdjNode} adj_nodes;
@@ -523,6 +554,10 @@ fn VertStarInfo collect_vert_star(DecimateCtx* ctx, uint v, List {sz}* out_tris,
 		if (e.count == 1)
 		{
 			info.is_boundary = true;
+			if (!ctx.sym_x_plane || !ctx.vert_on_sym[v] || !ctx.vert_on_sym[e.w])
+			{
+				info.is_real_boundary = true;
+			}
 		}
 		else if (e.count == 2)
 		{
@@ -630,6 +665,61 @@ fn bool tris_have_edge(DecimateCtx* ctx, List {sz}* tri_list, uint w0, uint w1, 
 		}
 	}
 	return false;
+}
+
+// Verify collapsing interior `+X` vertex `int_v` onto `x = 0` symmetry vertex `sym_v` cannot
+// create an in-plane `x = 0` face or an interior `count >= 2` edge on `x = 0` (which mirrors non-manifold).
+fn bool check_interior_to_sym_collapse(
+	DecimateCtx* ctx,
+	uint sym_v,
+	uint int_v,
+	List {VertEdgeInfo}* sym_edges,
+	List {VertEdgeInfo}* int_edges,
+	List {sz}* int_tris,
+	uint[2] opp_verts,
+	sz shared_count,
+	sz skip0,
+	sz skip1) @local
+{
+	foreach (&e : *int_edges)
+	{
+		uint w = e.w;
+		if (w == sym_v || !ctx.vert_on_sym[w]) continue;
+
+		bool is_opp = (shared_count >= 1 && w == opp_verts[0])
+			|| (shared_count >= 2 && w == opp_verts[1]);
+		if (!is_opp) return false;
+
+		// Only safe when `(sym_v, w)` is an existing symmetry seam edge (`count == 1` in `+X`).
+		bool seam_ok = false;
+		foreach (&se : *sym_edges)
+		{
+			if (se.w == w)
+			{
+				seam_ok = (se.count == 1);
+				break;
+			}
+		}
+		if (!seam_ok) return false;
+	}
+
+	foreach (ti : *int_tris)
+	{
+		if (ti == skip0 || ti == skip1) continue;
+		WorkTri* tri = &ctx.tris[ti];
+		bool has_interior_other = false;
+		for (sz k = 0; k < 3; k++)
+		{
+			uint w = tri.v[k];
+			if (w != int_v && !ctx.vert_on_sym[w])
+			{
+				has_interior_other = true;
+				break;
+			}
+		}
+		if (!has_interior_other) return false;
+	}
+	return true;
 }
 
 fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
@@ -799,13 +889,38 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 		sharp_break = cross_crease || two_corners;
 	}
 
-	// Determine endpoint pinning constraints so boundaries and material seams never drift.
+	// Determine endpoint pinning constraints so boundaries, symmetry plane, and material seams never drift.
 	bool pin_u = false;
 	bool pin_v = false;
+	bool u_sym = ctx.sym_x_plane && ctx.vert_on_sym[u];
+	bool v_sym = ctx.sym_x_plane && ctx.vert_on_sym[v];
+
+	if (ctx.sym_x_plane)
+	{
+		sz s0 = shared_tris[0];
+		sz s1 = shared_count > 1 ? shared_tris[1] : -1;
+		if (u_sym && !v_sym)
+		{
+			if (!check_interior_to_sym_collapse(ctx, u, v, &ctx.edges_u, &ctx.edges_v, &ctx.tris_v, opp_verts, shared_count, s0, s1))
+			{
+				return res;
+			}
+			pin_u = true;
+		}
+		else if (v_sym && !u_sym)
+		{
+			if (!check_interior_to_sym_collapse(ctx, v, u, &ctx.edges_v, &ctx.edges_u, &ctx.tris_u, opp_verts, shared_count, s0, s1))
+			{
+				return res;
+			}
+			pin_v = true;
+		}
+	}
+
 	if (ctx.opts.preserve_boundary)
 	{
-		if (star_u.is_boundary && !star_v.is_boundary) pin_u = true;
-		if (star_v.is_boundary && !star_u.is_boundary) pin_v = true;
+		if (star_u.is_real_boundary && !star_v.is_real_boundary) pin_u = true;
+		if (star_v.is_real_boundary && !star_u.is_real_boundary) pin_v = true;
 	}
 	if (ctx.opts.preserve_materials)
 	{
@@ -907,7 +1022,12 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 	{
 		// When both endpoints lie on relaxed UV seams, prefer staying on the edge segment/endpoints.
 		Vec3d p_opt;
-		if (!both_on_relaxed_uv_seam && q.solve_optimal(&p_opt))
+		bool has_opt = false;
+		if (!both_on_relaxed_uv_seam)
+		{
+			has_opt = (u_sym && v_sym) ? q.solve_optimal_on_x0(&p_opt) : q.solve_optimal(&p_opt);
+		}
+		if (has_opt)
 		{
 			Vec3d off = p_opt - mid;
 			if (off.dot(off) <= 0.5625 * edge_len_sq + 1e-18)
@@ -941,6 +1061,7 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 					&& p_opt.z >= ring_min.z - RING_EPS && p_opt.z <= ring_max.z + RING_EPS;
 				if (in_ring)
 				{
+					if (u_sym && v_sym) p_opt.x = 0.0;
 					double t_opt = edge_len_sq > 1e-24
 						? math::clamp((p_opt - pu).dot(edge_vec) / edge_len_sq, 0.0, 1.0)
 						: 0.5;
@@ -951,6 +1072,11 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 
 		double t_seg = q.optimal_segment_t(pu, pv);
 		Vec3d p_seg = pu + edge_vec * t_seg;
+		if (u_sym && v_sym)
+		{
+			p_seg.x = 0.0;
+			mid.x = 0.0;
+		}
 		cands[cand_count++] = { .pos = p_seg, .cost = q.eval(p_seg), .seg_t = t_seg };
 		cands[cand_count++] = { .pos = mid, .cost = q.eval(mid), .seg_t = 0.5 };
 		cands[cand_count++] = { .pos = pu, .cost = q.eval(pu), .seg_t = 0.0 };
@@ -1003,10 +1129,27 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 		}
 	}
 
+	double min_int_x = 0.0;
+	if (ctx.sym_x_plane && !u_sym && !v_sym)
+	{
+		min_int_x = math::min(DEC_SYM_PLANE_EPS * 2.0, math::min(pu.x, pv.x));
+	}
+
 	for (sz i = 0; i < cand_count; i++)
 	{
 		CandidatePos c = cands[i];
 		if (!kmath::is_finite_vec3d(c.pos) || !math::is_finite(c.cost)) continue;
+		if (ctx.sym_x_plane)
+		{
+			if (u_sym || v_sym)
+			{
+				c.pos.x = 0.0;
+			}
+			else if (c.pos.x <= DEC_SYM_PLANE_EPS || c.pos.x < min_int_x - 1e-12)
+			{
+				continue;
+			}
+		}
 		if (!check_uv_seam_compat(ctx, u, v, &res, c.seg_t)) continue;
 		double reg_u = 0.0;
 		double reg_v = 0.0;
@@ -1085,6 +1228,7 @@ fn void execute_collapse(DecimateCtx* ctx, uint u, uint v, CollapseEval* ev) @lo
 	// 2. Merge vertex v into u.
 	ctx.pos[u] = ev.pos;
 	ctx.quadrics[u] = ctx.quadrics[u].add(ctx.quadrics[v]);
+	if (ctx.sym_x_plane && ctx.vert_on_sym[v]) ctx.vert_on_sym[u] = true;
 	ctx.vert_alive[v] = false;
 	ctx.vert_ver[u]++;
 	ctx.vert_ver[v]++;
@@ -1227,6 +1371,29 @@ fn void classify_initial_edge(
 
 	if (ie.count == 1)
 	{
+		if (ctx.sym_x_plane && ctx.vert_on_sym[ie.a] && ctx.vert_on_sym[ie.b])
+		{
+			// Symmetry-plane seam edge: interior in the mirrored full mesh, so classify crease against its `-X` twin.
+			Vec3d n0 = tri_normals[ie.t0];
+			if (ctx.detect_sharp && n0.dot(n0) > 0.5)
+			{
+				Vec3d n1 = { -n0.x, n0.y, n0.z };
+				double ndot = n0.dot(n1);
+				if (ndot < cos_sharp - 1e-6)
+				{
+					add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_SHARP_WEIGHT * len_sq * fw);
+					ctx.sharp_edges[dec_edge_key(ie.a, ie.b)] = true;
+					sharp_deg[ie.a]++;
+					sharp_deg[ie.b]++;
+				}
+				else if (ndot < DEC_PLANAR_CORNER_DOT)
+				{
+					nonsharp_curved[ie.a] = true;
+					nonsharp_curved[ie.b] = true;
+				}
+			}
+			return;
+		}
 		if (!ctx.opts.preserve_boundary) return;
 		Vec3d n_perp = kmath::vec3d_safe_norm(ev.cross(tri_normals[ie.t0]));
 		if (n_perp.dot(n_perp) <= 0.5) return;
@@ -1259,8 +1426,9 @@ fn void classify_initial_edge(
 		{
 			add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_SHARP_WEIGHT * len_sq * fw);
 			ctx.sharp_edges[dec_edge_key(ie.a, ie.b)] = true;
-			sharp_deg[ie.a]++;
-			sharp_deg[ie.b]++;
+			bool sym_cross = ctx.sym_x_plane && (ctx.vert_on_sym[ie.a] != ctx.vert_on_sym[ie.b]);
+			sharp_deg[ie.a] += (sym_cross && ctx.vert_on_sym[ie.a]) ? 2 : 1;
+			sharp_deg[ie.b] += (sym_cross && ctx.vert_on_sym[ie.b]) ? 2 : 1;
 		}
 		else if (ndot < DEC_PLANAR_CORNER_DOT)
 		{
@@ -1270,61 +1438,14 @@ fn void classify_initial_edge(
 	}
 }
 
-<*
- Decimate `mesh` via Garland-Heckbert Quadric Error Metric (QEM) iterative edge collapse.
-
- Preserves 2-manifoldness, Euler genus, consistent winding, and (per `opts`) open
- boundaries, material regions, UV seams, and sharp creases. Returns a lossless clone when
- `mesh` already has `<= target` triangles.
-
- @param [&in] mesh : "Input polygonal mesh"
- @param opts : "Decimation target and preservation options"
- @param [&inout] allocator : "Allocator for the returned decimated mesh"
-
- @return "Owned decimated triangle mesh"
- @return? INVALID_DECIMATE_ARGS
-*>
-fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocator = mem)
+fn PolyMesh op_decimate_core(
+	PolyMesh* mesh,
+	DecimateOptions opts,
+	sz goal_tris,
+	bool sym_x_plane,
+	Allocator allocator) @local
 {
-	if (opts.target_tris < 0) return INVALID_DECIMATE_ARGS~;
-	if (opts.target_tris == 0)
-	{
-		if (!math::is_finite(opts.ratio) || opts.ratio <= 0.0 || opts.ratio > 1.0)
-		{
-			return INVALID_DECIMATE_ARGS~;
-		}
-	}
-	if (!math::is_finite(opts.max_error) || opts.max_error < 0.0) return INVALID_DECIMATE_ARGS~;
-	if (!math::is_finite(opts.sharp_angle_deg) || opts.sharp_angle_deg < 0.0 || opts.sharp_angle_deg > 180.0)
-	{
-		return INVALID_DECIMATE_ARGS~;
-	}
-	foreach (f : opts.focus)
-	{
-		if (!kmath::is_finite_vec3d(f.center)
-			|| !math::is_finite(f.radius) || f.radius <= 0.0
-			|| !math::is_finite(f.weight) || f.weight <= 0.0)
-		{
-			return INVALID_DECIMATE_ARGS~;
-		}
-	}
-
 	sz input_tris = mesh.tri_count();
-	if (mesh.faces.len() == 0 || mesh.verts.len() == 0 || input_tris == 0)
-	{
-		return mesh.clone(allocator);
-	}
-
-	sz goal_tris = opts.target_tris > 0
-		? opts.target_tris
-		: (sz)math::round((double)input_tris * opts.ratio);
-	if (goal_tris < 1) goal_tris = 1;
-
-	if (input_tris <= goal_tris)
-	{
-		return mesh.clone(allocator);
-	}
-
 	PolyMesh out;
 	out.init(allocator);
 	out.smooth_shading = mesh.smooth_shading;
@@ -1339,8 +1460,10 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 		double cos_sharp = detect_sharp ? math::cos(kmath::deg_to_rad(opts.sharp_angle_deg)) : -2.0;
 
 		// Shift working coordinates to the AABB center to preserve floating-point conditioning.
+		// Keep `origin.x == 0` in symmetric mode so `ctx.pos[i].x == 0.0` is exact on the mirror plane.
 		Aabb3d box = mesh.aabb();
 		Vec3d origin = box.center();
+		if (sym_x_plane) origin.x = 0.0;
 		Vec3d box_sz = box.size();
 		double diag = math::sqrt(box_sz.dot(box_sz));
 		double min_ext = diag;
@@ -1368,11 +1491,13 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 		ctx.min_extent = min_ext;
 		ctx.has_uvs = has_uvs;
 		ctx.detect_sharp = detect_sharp;
+		ctx.sym_x_plane = sym_x_plane;
 		ctx.origin = origin;
 		ctx.pos = alloc::new_array(tmem, Vec3d, vert_count);
 		ctx.quadrics = alloc::new_array(tmem, SymMat4, vert_count);
 		ctx.vert_ver = alloc::new_array(tmem, uint, vert_count);
 		ctx.vert_alive = alloc::new_array(tmem, bool, vert_count);
+		ctx.vert_on_sym = sym_x_plane ? alloc::new_array(tmem, bool, vert_count) : {};
 		ctx.vert_sharp = alloc::new_array(tmem, SharpKind, vert_count);
 		ctx.vert_tri_head = alloc::new_array(tmem, sz, vert_count);
 		ctx.adj_nodes.tinit(input_tris * 3 + 16);
@@ -1389,7 +1514,13 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 
 		for (sz i = 0; i < vert_count; i++)
 		{
-			ctx.pos[i] = mesh.verts[i] - origin;
+			Vec3d p = mesh.verts[i] - origin;
+			if (sym_x_plane && math::abs(p.x) <= DEC_SYM_PLANE_EPS)
+			{
+				p.x = 0.0;
+				ctx.vert_on_sym[i] = true;
+			}
+			ctx.pos[i] = p;
 			ctx.vert_alive[i] = true;
 			ctx.vert_tri_head[i] = -1;
 		}
@@ -1426,6 +1557,7 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 						has_uvs ? mesh.uvs[f.start + t[2]] : (Vec2f){ 0, 0 },
 					},
 					.mat = f.material,
+					.uv_weight = f.uv_weight,
 					.alive = true,
 				};
 				sz idx = tri_len++;
@@ -1484,10 +1616,24 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 				double area = 0.5 * cross_len;
 				double fw = eval_focus_weight(ctx.focus_local, (p0 + p1 + p2) * (1.0 / 3.0));
 				double weight = (area > 1e-12 ? area : 1e-12) * fw;
-				SymMat4 kp = sym_mat4_plane(n, -n.dot(p0), weight);
+				double d_plane = -n.dot(p0);
+				SymMat4 kp = sym_mat4_plane(n, d_plane, weight);
 				ctx.quadrics[tri.v[0]] = ctx.quadrics[tri.v[0]].add(kp);
 				ctx.quadrics[tri.v[1]] = ctx.quadrics[tri.v[1]].add(kp);
 				ctx.quadrics[tri.v[2]] = ctx.quadrics[tri.v[2]].add(kp);
+
+				// Give `x = 0` vertices the exact mirrored `-X` twin plane so their quadrics match the full mesh.
+				if (sym_x_plane)
+				{
+					SymMat4 kp_mir = sym_mat4_plane({ -n.x, n.y, n.z }, d_plane, weight);
+					for (sz k = 0; k < 3; k++)
+					{
+						if (ctx.vert_on_sym[tri.v[k]])
+						{
+							ctx.quadrics[tri.v[k]] = ctx.quadrics[tri.v[k]].add(kp_mir);
+						}
+					}
+				}
 			}
 		}
 
@@ -1568,12 +1714,14 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 				uint nv = vert_remap[old_v];
 				if (nv == uint::max)
 				{
-					nv = out.add_vert(ctx.pos[old_v] + origin);
+					Vec3d wp = ctx.pos[old_v] + origin;
+					if (sym_x_plane && ctx.vert_on_sym[old_v]) wp.x = 0.0;
+					nv = out.add_vert(wp);
 					vert_remap[old_v] = nv;
 				}
 				fv[k] = nv;
 			}
-			out.add_face(fv[..], tri.mat);
+			out.add_face(fv[..], tri.mat, tri.uv_weight);
 			if (has_uvs)
 			{
 				out.uvs.push(tri.uv[0]);
@@ -1584,4 +1732,131 @@ fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocat
 	};
 
 	return out;
+}
+
+fn PolyMesh? op_decimate_symmetric(
+	PolyMesh* mesh,
+	DecimateOptions opts,
+	sz goal_tris,
+	Allocator allocator) @local
+{
+	PolyMesh bisected = op_bisect(mesh, { 1.0, 0.0, 0.0 }, 0.0, clear_inner: true, cap: false, allocator: allocator)!;
+	defer bisected.free();
+
+	PolyMesh half = clone_without_plane_faces(&bisected, X, DEC_SYM_PLANE_EPS, allocator);
+	defer half.free();
+	half.weld_vertices(DEC_SYM_PLANE_EPS);
+
+	sz half_in_tris = half.tri_count();
+	if (half.faces.len() == 0 || half.verts.len() == 0 || half_in_tris == 0)
+	{
+		return op_decimate_core(mesh, opts, goal_tris, false, allocator);
+	}
+
+	sz half_goal = goal_tris / 2;
+	if (half_goal < 2) half_goal = 2;
+
+	DecimateOptions half_opts = opts;
+	half_opts.symmetric = false;
+	half_opts.target_tris = half_goal;
+
+	PolyMesh half_dec;
+	@pool()
+	{
+		if (opts.focus.len > 0)
+		{
+			DecimateFocus[] sym_focus = alloc::new_array(tmem, DecimateFocus, opts.focus.len);
+			foreach (i, f : opts.focus)
+			{
+				sym_focus[i] = {
+					.center = { math::abs(f.center.x), f.center.y, f.center.z },
+					.radius = f.radius,
+					.weight = f.weight,
+				};
+			}
+			half_opts.focus = sym_focus;
+		}
+
+		if (half_in_tris <= half_goal)
+		{
+			half_dec = half.clone(allocator);
+		}
+		else
+		{
+			half_dec = op_decimate_core(&half, half_opts, half_goal, true, allocator);
+		}
+	};
+	defer half_dec.free();
+
+	PolyMesh mirrored = op_mirror(&half_dec, X, keep_original: true, weld: true, allocator: allocator);
+	mirrored.smooth_shading = mesh.smooth_shading;
+	mirrored.smooth_angle_deg = mesh.smooth_angle_deg;
+	mirrored.pivot = mesh.pivot;
+	return mirrored;
+}
+
+<*
+ Decimate `mesh` via Garland-Heckbert Quadric Error Metric (QEM) iterative edge collapse.
+
+ Preserves 2-manifoldness, Euler genus, consistent winding, and (per `opts`) open
+ boundaries, material regions, UV seams, sharp creases, and exact X-mirror symmetry when
+ `opts.symmetric` is true. Returns a lossless clone when `mesh` already has `<= target` triangles.
+
+ @param [&in] mesh : "Input polygonal mesh"
+ @param opts : "Decimation target and preservation options"
+ @param [&inout] allocator : "Allocator for the returned decimated mesh"
+
+ @return "Owned decimated triangle mesh"
+ @return? INVALID_DECIMATE_ARGS
+*>
+fn PolyMesh? op_decimate(PolyMesh* mesh, DecimateOptions opts, Allocator allocator = mem)
+{
+	if (opts.target_tris < 0) return INVALID_DECIMATE_ARGS~;
+	if (opts.target_tris == 0)
+	{
+		if (!math::is_finite(opts.ratio) || opts.ratio <= 0.0 || opts.ratio > 1.0)
+		{
+			return INVALID_DECIMATE_ARGS~;
+		}
+	}
+	if (!math::is_finite(opts.max_error) || opts.max_error < 0.0) return INVALID_DECIMATE_ARGS~;
+	if (!math::is_finite(opts.sharp_angle_deg) || opts.sharp_angle_deg < 0.0 || opts.sharp_angle_deg > 180.0)
+	{
+		return INVALID_DECIMATE_ARGS~;
+	}
+	foreach (f : opts.focus)
+	{
+		if (!kmath::is_finite_vec3d(f.center)
+			|| !math::is_finite(f.radius) || f.radius <= 0.0
+			|| !math::is_finite(f.weight) || f.weight <= 0.0)
+		{
+			return INVALID_DECIMATE_ARGS~;
+		}
+	}
+
+	sz input_tris = mesh.tri_count();
+	if (mesh.faces.len() == 0 || mesh.verts.len() == 0 || input_tris == 0)
+	{
+		return mesh.clone(allocator);
+	}
+
+	sz goal_tris = opts.target_tris > 0
+		? opts.target_tris
+		: (sz)math::round((double)input_tris * opts.ratio);
+	if (goal_tris < 1) goal_tris = 1;
+
+	if (input_tris <= goal_tris)
+	{
+		return mesh.clone(allocator);
+	}
+
+	if (opts.symmetric)
+	{
+		if (try sym_out = op_decimate_symmetric(mesh, opts, goal_tris, allocator))
+		{
+			return sym_out;
+		}
+	}
+
+	return op_decimate_core(mesh, opts, goal_tris, false, allocator);
 }

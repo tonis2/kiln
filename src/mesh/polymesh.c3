@@ -105,12 +105,19 @@ fn String ColliderMode.label(self)
 	}
 }
 
+<* Minimum valid per-face UV texel density weight multiplier. *>
+const float MIN_UV_WEIGHT = 0.1f;
+
+<* Maximum valid per-face UV texel density weight multiplier. *>
+const float MAX_UV_WEIGHT = 8.0f;
+
 <* One polygon face slicing `PolyMesh.face_verts[start:count]`. *>
 struct Face
 {
 	sz start;        // first index in `PolyMesh.face_verts`
 	sz count;        // vertex count (>= 3)
 	MatId material;  // material slot for this face
+	float uv_weight; // UV texel density multiplier (`<= 0` defaults to `1.0`)
 }
 
 <* Single key-value entry stored inside `NodeExtras`. *>
@@ -402,13 +409,14 @@ fn uint PolyMesh.add_vert(&self, Vec3d p)
  @param [&inout] self : "Target mesh"
  @param [in] indices : "CCW vertex indices (`indices.len >= 3`)"
  @param mat : "Material slot id"
+ @param uv_weight : "Optional UV texel priority weight (`<= 0` defaults to `1.0`)"
  @require indices.len >= 3 : "Face needs at least three vertices"
 *>
-fn void PolyMesh.add_face(&self, uint[] indices, MatId mat = 0)
+fn void PolyMesh.add_face(&self, uint[] indices, MatId mat = 0, float uv_weight = 0.0f)
 {
 	sz start = self.face_verts.len();
 	self.face_verts.push_all(indices);
-	self.faces.push({ .start = start, .count = indices.len, .material = mat });
+	self.faces.push({ .start = start, .count = indices.len, .material = mat, .uv_weight = uv_weight });
 }
 
 <*
@@ -507,6 +515,40 @@ fn void PolyMesh.set_material(&self, MatId mat)
 }
 
 <*
+ Return the effective UV texel priority weight of `face_idx` (`1.0` when unset or `<= 0`).
+ @param [&in] self : "Mesh to query"
+ @param face_idx : "Face index"
+ @require face_idx >= 0 && face_idx < self.faces.len() : "Face index out of range"
+ @return "Positive UV texel density weight"
+*>
+fn float PolyMesh.face_uv_weight(&self, sz face_idx) @inline
+{
+	float w = self.faces[face_idx].uv_weight;
+	return w > 0.0f ? w : 1.0f;
+}
+
+<*
+ Assign UV texel priority `weight` to the listed `faces`, or to every face when `faces` is empty.
+ @param [&inout] self : "Target mesh"
+ @param weight : "Finite UV texel priority multiplier in `[MIN_UV_WEIGHT, MAX_UV_WEIGHT]`"
+ @param [in] faces : "Optional face indices to update; empty updates every face"
+ @require math::is_finite(weight) && weight >= MIN_UV_WEIGHT && weight <= MAX_UV_WEIGHT : "UV weight out of range"
+*>
+fn void PolyMesh.set_uv_weight(&self, float weight, sz[] faces = {})
+{
+	if (faces.len == 0)
+	{
+		foreach (&f : self.faces) f.uv_weight = weight;
+		return;
+	}
+	sz n = self.faces.len();
+	foreach (fi : faces)
+	{
+		if (fi >= 0 && fi < n) self.faces[fi].uv_weight = weight;
+	}
+}
+
+<*
  Reverse every face's vertex loop (flips inward/outward winding).
  @param [&inout] self : "Target mesh"
 *>
@@ -575,7 +617,7 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 				self.uvs.push(other.uvs[f.start + i]);
 			}
 		}
-		self.faces.push({ .start = start, .count = f.count, .material = f.material });
+		self.faces.push({ .start = start, .count = f.count, .material = f.material, .uv_weight = f.uv_weight });
 	}
 }
 
@@ -693,7 +735,7 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 		sz start = new_fverts.len();
 		new_fverts.push_all(scratch.array_view());
 		if (has_uvs) new_uvs.push_all(scratch_uv.array_view());
-		new_faces.push({ .start = start, .count = scratch.len(), .material = f.material });
+		new_faces.push({ .start = start, .count = scratch.len(), .material = f.material, .uv_weight = f.uv_weight });
 	}
 
 	self.verts.clear();

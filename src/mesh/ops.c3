@@ -59,7 +59,7 @@ fn bool face_lies_on_mirror_plane(PolyMesh* m, Face f, Axis axis, double eps) @l
 
 // Copy `m` without faces lying strictly on `axis == 0`, pruning orphaned vertices
 // and snapping near-plane vertices to exact `0` so subsequent welding never misses.
-fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Allocator allocator) @local
+fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Allocator allocator) @private
 {
 	PolyMesh out;
 	out.init(allocator);
@@ -91,7 +91,7 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 			out.face_verts.push((uint)mapped);
 			if (has_uv) out.uvs.push(m.uvs[f.start + i]);
 		}
-		out.faces.push({ .start = start, .count = f.count, .material = f.material });
+		out.faces.push({ .start = start, .count = f.count, .material = f.material, .uv_weight = f.uv_weight });
 	}
 
 	return out;
@@ -138,7 +138,7 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
 				if (keep_uv) dst.uvs.push(src.uvs[f.start + i]);
 			}
 		}
-		dst.faces.push({ .start = start, .count = f.count, .material = f.material });
+		dst.faces.push({ .start = start, .count = f.count, .material = f.material, .uv_weight = f.uv_weight });
 	}
 }
 
