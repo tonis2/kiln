@@ -631,3 +631,97 @@ fn void op_set_faces_tag(PolyMesh* m, FaceSelector sel, String tag_name) => @poo
 	List {sz} matched = select_faces(m, sel, tmem);
 	if (matched.len() > 0) m.set_region_tag(tag_name, matched.array_view());
 }
+
+<*
+ Compute the axis-aligned bounding box covering all vertices of faces in `m` matched by `sel`.
+
+ @param [&in] m : "Mesh to query"
+ @param sel : "Face selector criteria"
+
+ @return "Bounding box of matched faces (invalid when zero faces match)"
+*>
+fn Aabb3d region_aabb(PolyMesh* m, FaceSelector sel) => @pool()
+{
+	Aabb3d box;
+	List {sz} matched = select_faces(m, sel, tmem);
+	foreach (fi : matched)
+	{
+		uint[] loop = m.face_indices(fi);
+		foreach (vi : loop) box.expand(m.verts[vi]);
+	}
+	return box;
+}
+
+<*
+ Compute the area-weighted surface centroid across all faces in `m` matched by `sel`.
+
+ Falls back to the arithmetic mean of matched face centroids when total area is `<= 1e-15`.
+
+ @param [&in] m : "Mesh to query"
+ @param sel : "Face selector criteria"
+
+ @return "Area-weighted surface centroid in Y-up meters"
+ @return? INVALID_SELECTOR
+*>
+fn Vec3d? region_surface_centroid(PolyMesh* m, FaceSelector sel) => @pool()
+{
+	List {sz} matched = select_faces(m, sel, tmem);
+	if (matched.len() == 0) return INVALID_SELECTOR~;
+
+	Vec3d weighted_sum = { 0, 0, 0 };
+	Vec3d mean_sum = { 0, 0, 0 };
+	double total_area = 0.0;
+
+	foreach (fi : matched)
+	{
+		uint[] loop = m.face_indices(fi);
+		Vec3d fc = face_centroid(m, fi);
+		mean_sum += fc;
+		if (loop.len < 3) continue;
+
+		Vec3d fn_d = m.face_normal(fi);
+		if (fn_d.dot(fn_d) <= 0.5) continue;
+
+		Vec3d origin = m.verts[loop[0]];
+		for (sz k = 1; k + 1 < loop.len; k++)
+		{
+			Vec3d p1 = m.verts[loop[k]];
+			Vec3d p2 = m.verts[loop[k + 1]];
+			Vec3d cross_v = (p1 - origin).cross(p2 - origin);
+			double tri_area = 0.5 * cross_v.dot(fn_d);
+			Vec3d tri_c = (origin + p1 + p2) * (1.0 / 3.0);
+			weighted_sum += tri_c * tri_area;
+			total_area += tri_area;
+		}
+	}
+
+	if (total_area > 1e-15) return weighted_sum / total_area;
+	return mean_sum / (double)matched.len();
+}
+
+<*
+ Compute the normalized area-weighted outward surface normal across all faces in `m` matched by `sel`.
+
+ @param [&in] m : "Mesh to query"
+ @param sel : "Face selector criteria"
+
+ @return "Unit area-weighted normal vector"
+ @return? INVALID_SELECTOR
+*>
+fn Vec3d? region_surface_normal(PolyMesh* m, FaceSelector sel) => @pool()
+{
+	List {sz} matched = select_faces(m, sel, tmem);
+	if (matched.len() == 0) return INVALID_SELECTOR~;
+
+	Vec3d sum = { 0, 0, 0 };
+	foreach (fi : matched)
+	{
+		Vec3d n = m.face_normal(fi);
+		double area = m.face_area(fi);
+		sum += n * area;
+	}
+
+	Vec3d unit = kmath::vec3d_safe_norm(sum);
+	if (unit.dot(unit) <= 0.5) return INVALID_SELECTOR~;
+	return unit;
+}

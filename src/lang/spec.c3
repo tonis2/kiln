@@ -138,9 +138,9 @@ Build organic solids via SDF graphs or parametric all-quad anatomical bases, the
   sdf_garment(offset=0.015, thickness=0.015, mask=..., flare=0.0, k=0.008)
 
 ## Anatomical Base Meshes (all-quad, tagged regions, watertight)
-  head_base(scale=1, jaw_w=1, chin=0, cheekbones=0, brow=.35, eye_size=1, eye_spacing=1, eye_tilt=2, eye_depth=0, nose_len=1, nose_w=1, nose_bridge=0, lip_fullness=1, mouth_w=1, ear_style="human|pointed|goblin", ear_scale=1, cranium=1, neck_thick=1, include_eyes=true, subdivs=1)
+  head_base(scale=1, style="realistic|stylized|anime", head_{w,h,d}=1, anime=0, jaw_w=1, chin=0, chin_taper=0, cheekbones=0, brow=.35, eye_size=1, eye_height=1, iris_size=1, eye_spacing=1, eye_tilt=2, eye_depth=0, nose_len=1, nose_w=1, nose_bridge=0, lip_fullness=1, mouth_w=1, ear_style="human|pointed|goblin", ear_scale=1, cranium=1, neck_thick=1, include_eyes=true, subdivs=1)
   hand_base(scale=1, side="right|left"|1|-1, curl=.22, spread=.15, thumb_curl=.18, finger_len=1, thick=1, subdivs=1)
-  humanoid_base(height=1.8, build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=.42, waist_w=.28, hip_w=.32, limb_thick=1, pose="apose|tpose|relaxed", hand_curl=.22, hand_spread=.15, thumb_curl=.18, subdivs=1, ...head kwargs)
+  humanoid_base(height=1.8, build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=.42, waist_w=.28, hip_w=.32, limb_thick=1, {torso,leg,arm,neck}_len=1, spine_arch=.35, pose="apose|tpose|relaxed", hand_curl=.22, hand_spread=.15, thumb_curl=.18, subdivs=1, ...head kwargs)
 
 ## Extraction, Decimation & Stdlib (std/anatomy.kiln)
   sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60) # to_mesh/sculpt
@@ -168,9 +168,10 @@ Selectors work as bare identifiers, strings, or constructor calls in native Y-up
   sharp / "sharp:45" / sharp(deg=30) # interior edges with dihedral >= deg
   boundary                           # open boundary edges (1 incident face)
 
-## Per-Face Material & Region Assignment
+## Per-Face Material, Tag & Region Queries
   chassis | mat(glass, faces=front) | tag("torso", faces=by_box((-1,0,-1), (1,1,1)))
-  body | color("#ff4422", faces=by_tag(["chest", "abdomen"]))`;
+  body | color("#ff4422", faces=by_tag(["chest", "abdomen"]))
+  region_{min,max,size,center,normal}(sel) # pipe/direct; sel=FaceSelector|tag|list -> 3-tuple`;
 
 const String SPEC_CURVES =
 `# .kiln Curves & 2D/3D Builders Reference
@@ -195,7 +196,7 @@ Curve evaluators return a list of 3-tuples (x, y, z) usable in sweep(), sculpt_c
 
 const String SPEC_DEFORM =
 `# .kiln Subdivision, Deformers & Sculpt Brushes
-All ops are pipeable (mesh | op(...)) or direct (op(mesh, ...)) and preserve topology.
+Pipeable (mesh | op(...)) or direct (op(mesh, ...)); preserves topology.
 
 ## Subdivision
   subsurf(levels=1, crease=false, angle=45.0) # Catmull-Clark
@@ -210,7 +211,12 @@ All ops are pipeable (mesh | op(...)) or direct (op(mesh, ...)) and preserve top
   deform("curve", path=[3-tuples], axis=y, subdivs=0)
   deform("displace", amplitude=.05, scale=2, octaves=3, seed=0, subdivs=0) / displace(...)
 
-## 2D Depth Relief & Localized Sculpt Brushes
+## Silhouette, Limbs & FFD
+  silhouette([faces], curve, axis=y, mode="scale|target", faces=all, feather=.04, subdivs=0) # [(t,w|(w1,w2[,s2])|w1,w2[,s1],s2)]
+  limb_profile([faces], curve, faces=all, mirror_x=true, feather=.04, subdivs=0) # [(t,r|(ru,rf)|ru,rf[,bu],bf)]
+  ffd(grid=(3,3,3), edits=[], faces=all, mirror_x=false, feather=.05, subdivs=0) # [((ix,iy,iz),(dx,dy,dz))|(ix,iy,iz,dx,dy,dz)]
+
+## Depth Relief & Sculpt Brushes
   displace_proj(path, pos=(0,0,0), dir=(0,0,1), up=(0,1,0), size=(.2,.2), depth=.02, reach=.2, mid=.5, blur=1, normal_falloff=.3, border_fade=.12, mode="dir|normal", mirror_x=false, layer=0, subdivs=0, faces=all)
   sculpt_grab(at, delta, radius=.08, mirror_x=false, subdivs=0, faces=all)
   sculpt_inflate(at, amount=.01, radius=.06, mirror_x=false, subdivs=0, faces=all)

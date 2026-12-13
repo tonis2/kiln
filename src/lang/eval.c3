@@ -2478,7 +2478,17 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "sculpt_inflate":
 		case "sculpt_crease":
 		case "sculpt_smooth":
+		case "silhouette":
+		case "limb_profile":
+		case "ffd":
 			return self.eval_mesh_op_builtin(prog, e, args, piped);
+
+		case "region_min":
+		case "region_max":
+		case "region_size":
+		case "region_center":
+		case "region_normal":
+			return self.eval_region_query_builtin(prog, e, args, piped);
 
 		default:
 			self.set_errorf(e.line, e.col, "Unknown function '%s'", callee);
@@ -5329,6 +5339,23 @@ fn bool? EvalCtx.try_bind_head_base_kwarg(&self, Program* prog, CallArg arg, mes
 		};
 		return true;
 	}
+	if (arg.name == "style")
+	{
+		@pool()
+		{
+			DString word;
+			word.tinit(32);
+			self.parse_enum_word_arg(prog, arg.value, arg.line, arg.col, "style", &word)!;
+			mesh::HeadStyle? hs = mesh::parse_head_style(word.str_view());
+			if (catch hs)
+			{
+				self.set_errorf(arg.line, arg.col, "%s() style must be 'realistic', 'stylized', or 'anime' ('jrpg', 'chibi')", fn_name);
+				return EVAL_ERROR~;
+			}
+			hp.style = hs;
+		};
+		return true;
+	}
 
 	switch (arg.name)
 	{
@@ -5348,6 +5375,14 @@ fn bool? EvalCtx.try_bind_head_base_kwarg(&self, Program* prog, CallArg arg, mes
 		case "ear_scale":
 		case "cranium":
 		case "neck_thick":
+		case "head_w":
+		case "head_h":
+		case "head_d":
+		case "anime":
+		case "eye_height":
+		case "eye_h":
+		case "iris_size":
+		case "chin_taper":
 			Value v = self.eval_expr(prog, arg.value)!;
 			defer v.free();
 			double val = self.expect_num(&v, arg.line, arg.col, arg.name)!;
@@ -5369,6 +5404,14 @@ fn bool? EvalCtx.try_bind_head_base_kwarg(&self, Program* prog, CallArg arg, mes
 				case "ear_scale":    hp.ear_scale = val;
 				case "cranium":      hp.cranium = val;
 				case "neck_thick":   hp.neck_thick = val;
+				case "head_w":       hp.head_w = val;
+				case "head_h":       hp.head_h = val;
+				case "head_d":       hp.head_d = val;
+				case "anime":        hp.anime = val;
+				case "eye_height":
+				case "eye_h":        hp.eye_height = val;
+				case "iris_size":    hp.iris_size = val;
+				case "chin_taper":   hp.chin_taper = val;
 			}
 			return true;
 
@@ -5601,6 +5644,16 @@ fn Value? EvalCtx.eval_prim_humanoid_base(&self, Program* prog, Expr e, CallArg[
 				params.hand_spread = self.expect_num(&v, arg.line, arg.col, "humanoid_base hand_spread")!;
 			case "thumb_curl":
 				params.thumb_curl = self.expect_num(&v, arg.line, arg.col, "humanoid_base thumb_curl")!;
+			case "torso_len":
+				params.torso_len = self.expect_num(&v, arg.line, arg.col, "humanoid_base torso_len")!;
+			case "leg_len":
+				params.leg_len = self.expect_num(&v, arg.line, arg.col, "humanoid_base leg_len")!;
+			case "arm_len":
+				params.arm_len = self.expect_num(&v, arg.line, arg.col, "humanoid_base arm_len")!;
+			case "neck_len":
+				params.neck_len = self.expect_num(&v, arg.line, arg.col, "humanoid_base neck_len")!;
+			case "spine_arch":
+				params.spine_arch = self.expect_num(&v, arg.line, arg.col, "humanoid_base spine_arch")!;
 			case "subdivs": case "subdivisions":
 				params.subdivs = self.expect_int(&v, arg.line, arg.col, "humanoid_base subdivs")!;
 			default:
@@ -5998,6 +6051,15 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "sculpt_smooth":
 			return self.eval_op_sculpt_smooth(prog, e, &target, rest);
+
+		case "silhouette":
+			return self.eval_op_silhouette(prog, e, &target, rest);
+
+		case "limb_profile":
+			return self.eval_op_limb_profile(prog, e, &target, rest);
+
+		case "ffd":
+			return self.eval_op_ffd(prog, e, &target, rest);
 
 		default:
 			return EVAL_ERROR~;
@@ -12282,6 +12344,727 @@ fn Value? EvalCtx.eval_op_sculpt_smooth(&self, Program* prog, Expr e, Value* tar
 		return EVAL_ERROR~;
 	}
 	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn FaceSelector? EvalCtx.resolve_flex_face_selector_value(
+	&self,
+	Value* v,
+	sz line,
+	sz col,
+	PolyMesh* mesh_ctx,
+	String ctx_name)
+{
+	if (v.kind == FACE_SELECTOR) return *v.face_sel;
+	if (v.kind == STRING)
+	{
+		if (mesh_ctx != null && v.str.len > 0 && mesh_ctx.find_region(v.str) != 0)
+		{
+			if (try fs = mesh::make_tag_selector(v.str)) return fs;
+		}
+		if (try fs = mesh::parse_face_selector(v.str)) return fs;
+		if (try fs = mesh::make_tag_selector(v.str)) return fs;
+		self.set_errorf(line, col, "%s() selector/tag pattern must be a non-empty string (max %d bytes)", ctx_name, mesh::MAX_TAG_PATTERN_LEN);
+		return EVAL_ERROR~;
+	}
+	if (v.kind == LIST || v.kind == TUPLE)
+	{
+		return self.build_tag_selector_from_val(v, line, col, ctx_name);
+	}
+	self.set_errorf(line, col, "%s() expects a face selector, tag string, or list of tag strings", ctx_name);
+	return EVAL_ERROR~;
+}
+
+fn FaceSelector? EvalCtx.parse_flex_face_selector_arg(
+	&self,
+	Program* prog,
+	ExprId eid,
+	sz line,
+	sz col,
+	PolyMesh* mesh_ctx,
+	String ctx_name)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try fs = mesh::parse_face_selector(arg.name)) return fs;
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	return self.resolve_flex_face_selector_value(&v, line, col, mesh_ctx, ctx_name);
+}
+
+fn double[5]? EvalCtx.parse_profile_knot(&self, Value* el, sz line, sz col, String fn_name)
+{
+	if ((el.kind != TUPLE && el.kind != LIST) || el.elems == null)
+	{
+		self.set_errorf(line, col, "%s() curve knots must be tuples of 2 to 5 numbers", fn_name);
+		return EVAL_ERROR~;
+	}
+	sz n = el.elems.len();
+	if (n < 2 || n > 5)
+	{
+		self.set_errorf(line, col, "%s() curve knot must have 2 to 5 elements", fn_name);
+		return EVAL_ERROR~;
+	}
+
+	double t = self.expect_num(el.elems.get_ref(0), line, col, fn_name)!;
+	double a1 = 1.0;
+	double a2 = 1.0;
+	double b1 = 0.0;
+	double b2 = 0.0;
+
+	if (n == 2)
+	{
+		Value* second = el.elems.get_ref(1);
+		if (second.kind == NUMBER)
+		{
+			double s = self.expect_num(second, line, col, fn_name)!;
+			a1 = s;
+			a2 = s;
+		}
+		else if ((second.kind == TUPLE || second.kind == LIST) && second.elems != null && (second.elems.len() == 2 || second.elems.len() == 3))
+		{
+			a1 = self.expect_num(second.elems.get_ref(0), line, col, fn_name)!;
+			a2 = self.expect_num(second.elems.get_ref(1), line, col, fn_name)!;
+			if (second.elems.len() == 3)
+			{
+				b2 = self.expect_num(second.elems.get_ref(2), line, col, fn_name)!;
+			}
+		}
+		else
+		{
+			self.set_errorf(line, col, "%s() 2-element knot must be (t, w) or (t, (w1, w2[, shift2]))", fn_name);
+			return EVAL_ERROR~;
+		}
+	}
+	else
+	{
+		a1 = self.expect_num(el.elems.get_ref(1), line, col, fn_name)!;
+		a2 = self.expect_num(el.elems.get_ref(2), line, col, fn_name)!;
+		if (n == 4)
+		{
+			b2 = self.expect_num(el.elems.get_ref(3), line, col, fn_name)!;
+		}
+		else if (n == 5)
+		{
+			b1 = self.expect_num(el.elems.get_ref(3), line, col, fn_name)!;
+			b2 = self.expect_num(el.elems.get_ref(4), line, col, fn_name)!;
+		}
+	}
+
+	return { t, a1, a2, b1, b2 };
+}
+
+fn bool? EvalCtx.try_eval_leading_selector(
+	&self,
+	Program* prog,
+	CallArg arg,
+	PolyMesh* mesh_ctx,
+	String fn_name,
+	FaceSelector* sel_out,
+	Value* val_out)
+{
+	Expr ae = *prog.expr(arg.value);
+	if (ae.kind == IDENT && !self.has_bound_ident(ae.name))
+	{
+		if (try fs = mesh::parse_face_selector(ae.name))
+		{
+			*sel_out = fs;
+			return true;
+		}
+	}
+	Value v = self.eval_expr(prog, arg.value)!;
+	bool is_tag_list = (v.kind == LIST || v.kind == TUPLE)
+		&& v.elems != null && v.elems.len() > 0 && v.elems.get_ref(0).kind == STRING;
+	if (v.kind == FACE_SELECTOR || v.kind == STRING || is_tag_list)
+	{
+		defer v.free();
+		*sel_out = self.resolve_flex_face_selector_value(&v, arg.line, arg.col, mesh_ctx, fn_name)!;
+		return true;
+	}
+	*val_out = v;
+	return false;
+}
+
+fn void? EvalCtx.parse_profile_knots(&self, Value* v, sz line, sz col, String fn_name, List {double[5]}* out)
+{
+	if (v.kind != LIST && v.kind != TUPLE)
+	{
+		self.set_errorf(line, col, "%s() curve must be a list of knots", fn_name);
+		return EVAL_ERROR~;
+	}
+	out.clear();
+	out.reserve(v.elems.len());
+	foreach (&el : *v.elems)
+	{
+		out.push(self.parse_profile_knot(el, line, col, fn_name)!);
+	}
+}
+
+fn mesh::SilhouetteMode? EvalCtx.parse_silhouette_mode_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	mesh::SilhouetteMode mode = SCALE;
+	@pool()
+	{
+		DString word;
+		word.tinit(32);
+		self.parse_enum_word_arg(prog, eid, line, col, "silhouette mode", &word)!;
+		switch (word.str_view().to_lower_tcopy())
+		{
+			case "scale":
+				mode = SCALE;
+			case "target":
+			case "meters":
+			case "width":
+				mode = TARGET;
+			default:
+				self.set_error(line, col, "silhouette() mode must be 'scale' or 'target' ('meters'/'width')");
+				return EVAL_ERROR~;
+		}
+	};
+	return mode;
+}
+
+fn Value? EvalCtx.eval_op_silhouette(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	List {double[5]} knots;
+	knots.tinit();
+	bool has_curve = false;
+	bool has_faces = false;
+	bool saw_faces_first = false;
+	Axis axis = Y;
+	mesh::SilhouetteMode mode = SCALE;
+	FaceSelector faces = { .kind = ALL };
+	double feather = 0.04;
+	int subdivs = 0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "faces" || arg.name == "sel" || arg.name == "region" || arg.name == "tag")
+		{
+			if (has_faces)
+			{
+				self.set_error(arg.line, arg.col, "Duplicate 'faces' argument for 'silhouette'");
+				return EVAL_ERROR~;
+			}
+			faces = (arg.name == "region" || arg.name == "tag")
+				? self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "silhouette")!
+				: self.parse_flex_face_selector_arg(prog, arg.value, arg.line, arg.col, target.mesh, "silhouette")!;
+			has_faces = true;
+			continue;
+		}
+		if (arg.name == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		if (arg.name == "mode")
+		{
+			mode = self.parse_silhouette_mode_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Value v;
+			defer v.free();
+			if (self.try_eval_leading_selector(prog, arg, target.mesh, "silhouette", &faces, &v)!)
+			{
+				has_faces = true;
+				saw_faces_first = true;
+			}
+			else
+			{
+				self.parse_profile_knots(&v, arg.line, arg.col, "silhouette", &knots)!;
+				has_curve = true;
+			}
+			pos = 1;
+			continue;
+		}
+
+		sz slot = saw_faces_first ? pos : pos + 1;
+		if (arg.name.len == 0 && slot == 2)
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			pos++;
+			continue;
+		}
+		if (arg.name.len == 0 && slot == 3)
+		{
+			mode = self.parse_silhouette_mode_arg(prog, arg.value, arg.line, arg.col)!;
+			pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (slot)
+			{
+				case 1:
+					if (has_curve)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'curve' argument for 'silhouette'");
+						return EVAL_ERROR~;
+					}
+					self.parse_profile_knots(&v, arg.line, arg.col, "silhouette", &knots)!;
+					has_curve = true;
+				case 4:
+					feather = self.expect_num(&v, arg.line, arg.col, "silhouette feather")!;
+				case 5:
+					subdivs = self.expect_int(&v, arg.line, arg.col, "silhouette subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "silhouette() accepts ([faces], curve, axis=y, mode=\"scale\", feather=0.04, subdivs=0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "curve":
+					if (has_curve)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'curve' argument for 'silhouette'");
+						return EVAL_ERROR~;
+					}
+					self.parse_profile_knots(&v, arg.line, arg.col, "silhouette", &knots)!;
+					has_curve = true;
+				case "feather":
+					feather = self.expect_num(&v, arg.line, arg.col, "silhouette feather")!;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "silhouette subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'silhouette'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_curve)
+	{
+		self.set_error(e.line, e.col, "silhouette() requires a 'curve' list of >= 2 knots");
+		return EVAL_ERROR~;
+	}
+
+	mesh::SilhouettePoint[] curve = alloc::new_array(tmem, mesh::SilhouettePoint, knots.len());
+	foreach (i, k : knots)
+	{
+		curve[i] = { .t = k[0], .w1 = k[1], .w2 = k[2], .shift1 = k[3], .shift2 = k[4] };
+	}
+
+	PolyMesh? out = mesh::op_silhouette(target.mesh, curve, axis, mode, faces, feather, subdivs, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "silhouette() requires curve.len >= 2 with distinct t in [0, 1], valid positive widths, non-empty face selection, feather in [0, 0.5], and subdivs in 0..3");
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_limb_profile(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	List {double[5]} knots;
+	knots.tinit();
+	bool has_curve = false;
+	bool has_faces = false;
+	bool saw_faces_first = false;
+	FaceSelector faces = { .kind = ALL };
+	bool mirror_x = true;
+	double feather = 0.04;
+	int subdivs = 0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "faces" || arg.name == "sel" || arg.name == "region" || arg.name == "tag")
+		{
+			if (has_faces)
+			{
+				self.set_error(arg.line, arg.col, "Duplicate 'faces' argument for 'limb_profile'");
+				return EVAL_ERROR~;
+			}
+			faces = (arg.name == "region" || arg.name == "tag")
+				? self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "limb_profile")!
+				: self.parse_flex_face_selector_arg(prog, arg.value, arg.line, arg.col, target.mesh, "limb_profile")!;
+			has_faces = true;
+			continue;
+		}
+
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Value v;
+			defer v.free();
+			if (self.try_eval_leading_selector(prog, arg, target.mesh, "limb_profile", &faces, &v)!)
+			{
+				has_faces = true;
+				saw_faces_first = true;
+			}
+			else
+			{
+				self.parse_profile_knots(&v, arg.line, arg.col, "limb_profile", &knots)!;
+				has_curve = true;
+			}
+			pos = 1;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			sz slot = saw_faces_first ? pos : pos + 1;
+			switch (slot)
+			{
+				case 1:
+					if (has_curve)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'curve' argument for 'limb_profile'");
+						return EVAL_ERROR~;
+					}
+					self.parse_profile_knots(&v, arg.line, arg.col, "limb_profile", &knots)!;
+					has_curve = true;
+				case 2:
+					mirror_x = self.expect_bool(&v, arg.line, arg.col, "limb_profile mirror_x")!;
+				case 3:
+					feather = self.expect_num(&v, arg.line, arg.col, "limb_profile feather")!;
+				case 4:
+					subdivs = self.expect_int(&v, arg.line, arg.col, "limb_profile subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "limb_profile() accepts ([faces], curve, mirror_x=true, feather=0.04, subdivs=0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "curve": case "profile":
+					if (has_curve)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'curve' argument for 'limb_profile'");
+						return EVAL_ERROR~;
+					}
+					self.parse_profile_knots(&v, arg.line, arg.col, "limb_profile", &knots)!;
+					has_curve = true;
+				case "mirror_x": case "mirror":
+					mirror_x = self.expect_bool(&v, arg.line, arg.col, "limb_profile mirror_x")!;
+				case "feather":
+					feather = self.expect_num(&v, arg.line, arg.col, "limb_profile feather")!;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "limb_profile subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'limb_profile'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_curve)
+	{
+		self.set_error(e.line, e.col, "limb_profile() requires a 'curve' list of >= 2 knots");
+		return EVAL_ERROR~;
+	}
+
+	mesh::LimbProfilePoint[] curve = alloc::new_array(tmem, mesh::LimbProfilePoint, knots.len());
+	foreach (i, k : knots)
+	{
+		curve[i] = { .t = k[0], .r_up = k[1], .r_fwd = k[2], .bow_up = k[3], .bow_fwd = k[4] };
+	}
+
+	PolyMesh? out = mesh::op_limb_profile(target.mesh, curve, faces, mirror_x, feather, subdivs, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "limb_profile() requires curve.len >= 2 with distinct t in [0, 1], r_up/r_fwd > 0.02, non-empty face selection, feather in [0, 0.5], and subdivs in 0..3");
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn int[3]? EvalCtx.parse_ffd_grid(&self, Value* v, sz line, sz col)
+{
+	if (v.kind == NUMBER)
+	{
+		int n = self.expect_int(v, line, col, "ffd grid")!;
+		return { n, n, n };
+	}
+	if ((v.kind == TUPLE || v.kind == LIST) && v.elems != null && v.elems.len() == 3)
+	{
+		int nx = self.expect_int(v.elems.get_ref(0), line, col, "ffd grid nx")!;
+		int ny = self.expect_int(v.elems.get_ref(1), line, col, "ffd grid ny")!;
+		int nz = self.expect_int(v.elems.get_ref(2), line, col, "ffd grid nz")!;
+		return { nx, ny, nz };
+	}
+	self.set_error(line, col, "ffd() grid must be an integer n or 3-tuple (nx, ny, nz)");
+	return EVAL_ERROR~;
+}
+
+fn void? EvalCtx.parse_ffd_edits(&self, Value* v, sz line, sz col, List {mesh::FfdEdit}* out)
+{
+	if (v.kind != LIST && v.kind != TUPLE)
+	{
+		self.set_error(line, col, "ffd() edits must be a list of ((ix, iy, iz), (dx, dy, dz)) or (ix, iy, iz, dx, dy, dz) tuples");
+		return EVAL_ERROR~;
+	}
+	out.clear();
+	out.reserve(v.elems.len());
+	foreach (&el : *v.elems)
+	{
+		if ((el.kind != TUPLE && el.kind != LIST) || el.elems == null)
+		{
+			self.set_error(line, col, "ffd() edit must be ((ix, iy, iz), (dx, dy, dz)) or (ix, iy, iz, dx, dy, dz)");
+			return EVAL_ERROR~;
+		}
+		sz n = el.elems.len();
+		if (n == 2)
+		{
+			Value* idx_v = el.elems.get_ref(0);
+			if ((idx_v.kind != TUPLE && idx_v.kind != LIST) || idx_v.elems == null || idx_v.elems.len() != 3)
+			{
+				self.set_error(line, col, "ffd() edit index must be a 3-tuple (ix, iy, iz)");
+				return EVAL_ERROR~;
+			}
+			int ix = self.expect_int(idx_v.elems.get_ref(0), line, col, "ffd edit ix")!;
+			int iy = self.expect_int(idx_v.elems.get_ref(1), line, col, "ffd edit iy")!;
+			int iz = self.expect_int(idx_v.elems.get_ref(2), line, col, "ffd edit iz")!;
+			Vec3d delta = self.expect_vec3(el.elems.get_ref(1), line, col, "ffd edit delta")!;
+			out.push({ .ix = ix, .iy = iy, .iz = iz, .delta = delta });
+		}
+		else if (n == 6)
+		{
+			int ix = self.expect_int(el.elems.get_ref(0), line, col, "ffd edit ix")!;
+			int iy = self.expect_int(el.elems.get_ref(1), line, col, "ffd edit iy")!;
+			int iz = self.expect_int(el.elems.get_ref(2), line, col, "ffd edit iz")!;
+			double dx = self.expect_num(el.elems.get_ref(3), line, col, "ffd edit dx")!;
+			double dy = self.expect_num(el.elems.get_ref(4), line, col, "ffd edit dy")!;
+			double dz = self.expect_num(el.elems.get_ref(5), line, col, "ffd edit dz")!;
+			out.push({ .ix = ix, .iy = iy, .iz = iz, .delta = { dx, dy, dz } });
+		}
+		else
+		{
+			self.set_error(line, col, "ffd() edit must be ((ix, iy, iz), (dx, dy, dz)) or (ix, iy, iz, dx, dy, dz)");
+			return EVAL_ERROR~;
+		}
+	}
+}
+
+fn Value? EvalCtx.eval_op_ffd(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	int[3] grid = { 3, 3, 3 };
+	List {mesh::FfdEdit} edits;
+	edits.tinit();
+	bool has_grid = false;
+	bool has_edits = false;
+	bool saw_grid_first = false;
+	FaceSelector faces = { .kind = ALL };
+	bool has_faces = false;
+	bool mirror_x = false;
+	double feather = 0.05;
+	int subdivs = 0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "faces" || arg.name == "sel")
+		{
+			if (has_faces)
+			{
+				self.set_error(arg.line, arg.col, "Duplicate 'faces' argument for 'ffd'");
+				return EVAL_ERROR~;
+			}
+			faces = self.parse_flex_face_selector_arg(prog, arg.value, arg.line, arg.col, target.mesh, "ffd")!;
+			has_faces = true;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			if (has_faces)
+			{
+				self.set_error(arg.line, arg.col, "Duplicate 'faces' argument for 'ffd'");
+				return EVAL_ERROR~;
+			}
+			faces = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "ffd")!;
+			has_faces = true;
+			continue;
+		}
+
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			bool looks_like_grid = v.kind == NUMBER
+				|| (v.kind == TUPLE && v.elems != null && v.elems.len() == 3
+					&& v.elems.get_ref(0).kind != TUPLE && v.elems.get_ref(0).kind != LIST)
+				|| (v.kind == LIST && v.elems != null && v.elems.len() == 3
+					&& v.elems.get_ref(0).kind == NUMBER);
+			if (looks_like_grid)
+			{
+				grid = self.parse_ffd_grid(&v, arg.line, arg.col)!;
+				has_grid = true;
+				saw_grid_first = true;
+			}
+			else
+			{
+				self.parse_ffd_edits(&v, arg.line, arg.col, &edits)!;
+				has_edits = true;
+			}
+			pos = 1;
+			continue;
+		}
+
+		sz slot = saw_grid_first ? pos : pos + 1;
+		if (arg.name.len == 0 && slot == 2)
+		{
+			if (has_faces)
+			{
+				self.set_error(arg.line, arg.col, "Duplicate 'faces' argument for 'ffd'");
+				return EVAL_ERROR~;
+			}
+			faces = self.parse_flex_face_selector_arg(prog, arg.value, arg.line, arg.col, target.mesh, "ffd")!;
+			has_faces = true;
+			pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (slot)
+			{
+				case 1:
+					if (has_edits)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'edits' argument for 'ffd'");
+						return EVAL_ERROR~;
+					}
+					self.parse_ffd_edits(&v, arg.line, arg.col, &edits)!;
+					has_edits = true;
+				case 3:
+					mirror_x = self.expect_bool(&v, arg.line, arg.col, "ffd mirror_x")!;
+				case 4:
+					feather = self.expect_num(&v, arg.line, arg.col, "ffd feather")!;
+				case 5:
+					subdivs = self.expect_int(&v, arg.line, arg.col, "ffd subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "ffd() accepts (grid=(3,3,3), edits=[], faces=all, mirror_x=false, feather=0.05, subdivs=0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "grid":
+					if (has_grid)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'grid' argument for 'ffd'");
+						return EVAL_ERROR~;
+					}
+					grid = self.parse_ffd_grid(&v, arg.line, arg.col)!;
+					has_grid = true;
+				case "edits":
+					if (has_edits)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'edits' argument for 'ffd'");
+						return EVAL_ERROR~;
+					}
+					self.parse_ffd_edits(&v, arg.line, arg.col, &edits)!;
+					has_edits = true;
+				case "mirror_x": case "mirror":
+					mirror_x = self.expect_bool(&v, arg.line, arg.col, "ffd mirror_x")!;
+				case "feather":
+					feather = self.expect_num(&v, arg.line, arg.col, "ffd feather")!;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "ffd subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'ffd'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? out = mesh::op_ffd(
+		target.mesh, grid[0], grid[1], grid[2], edits.array_view(),
+		faces, mirror_x, feather, subdivs, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "ffd() requires grid dimensions in 2..7, valid lattice edit indices, non-empty face selection, feather in [0, 0.5], and subdivs in 0..3");
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_region_query_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	String name = e.call.callee;
+	CallArg[] rest;
+	Value target = self.extract_mesh_target(prog, e, args, piped, &rest)!;
+	defer target.free();
+
+	if (rest.len != 1)
+	{
+		self.set_errorf(e.line, e.col, "%s() expects 1 selector argument (sel)", name);
+		return EVAL_ERROR~;
+	}
+
+	CallArg sel_arg = rest[0];
+	FaceSelector sel;
+	if (sel_arg.name == "region" || sel_arg.name == "tag")
+	{
+		sel = self.parse_region_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col, name)!;
+	}
+	else if (sel_arg.name.len == 0 || sel_arg.name == "sel" || sel_arg.name == "faces")
+	{
+		sel = self.parse_flex_face_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col, target.mesh, name)!;
+	}
+	else
+	{
+		self.set_errorf(sel_arg.line, sel_arg.col, "Unknown keyword argument '%s' for '%s'", sel_arg.name, name);
+		return EVAL_ERROR~;
+	}
+
+	switch (name)
+	{
+		case "region_min":
+		case "region_max":
+		case "region_size":
+			Aabb3d box = mesh::region_aabb(target.mesh, sel);
+			if (!box.valid)
+			{
+				self.set_errorf(e.line, e.col, "%s() matched zero faces", name);
+				return EVAL_ERROR~;
+			}
+			if (name == "region_min") return val_vec3_tuple(box.min, self.ev.allocator);
+			if (name == "region_max") return val_vec3_tuple(box.max, self.ev.allocator);
+			return val_vec3_tuple(box.size(), self.ev.allocator);
+
+		case "region_center":
+			Vec3d? c = mesh::region_surface_centroid(target.mesh, sel);
+			if (catch c)
+			{
+				self.set_error(e.line, e.col, "region_center() matched zero faces");
+				return EVAL_ERROR~;
+			}
+			return val_vec3_tuple(c, self.ev.allocator);
+
+		case "region_normal":
+			Vec3d? n = mesh::region_surface_normal(target.mesh, sel);
+			if (catch n)
+			{
+				self.set_error(e.line, e.col, "region_normal() requires a non-empty face selection with non-cancelling surface normals");
+				return EVAL_ERROR~;
+			}
+			return val_vec3_tuple(n, self.ev.allocator);
+
+		default:
+			return EVAL_ERROR~;
+	}
 }
 
 // --- SDF Primitives, Combinators, Modifiers, and Mesh Extraction ---

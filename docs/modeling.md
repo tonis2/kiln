@@ -82,7 +82,7 @@ branch = skin_tree([
 
 ### Named Face Regions & Fitted Garments
 
-Use `tag()` and `by_tag()` (accepting exact names, `"a|b*"` wildcards, or lists `["chest", "abdomen"]`) to target materials, subdivision weights, or `extract()` garment shells cleanly onto any character or prop surface:
+Use `tag()` and `by_tag()` (accepting exact names, `"a|b*"` wildcards, or lists `["chest", "abdomen"]`) to target materials, subdivision weights, or `extract()` garment shells cleanly onto any character or prop surface. Query tagged or directional region bounds and landmarks via `region_min(mesh, sel)`, `region_max(mesh, sel)`, `region_size(mesh, sel)`, `region_center(mesh, sel)`, and `region_normal(mesh, sel)` (pipeable or direct; returning `(x, y, z)` tuples):
 
 ```python
 cuirass = body
@@ -185,16 +185,19 @@ boulder = sdf_ellipsoid(0.6, 0.45, 0.5)
 
 | Constructor | Tagged Regions & Key Sliders |
 |---|---|
-| `head_base(scale=1, jaw_w=1, chin=0, cheekbones=0, brow=0.35, eye_size=1, eye_spacing=1, eye_tilt=2, eye_depth=0, nose_len=1, nose_w=1, nose_bridge=0, lip_fullness=1, mouth_w=1, ear_style="human\|pointed\|goblin", ear_scale=1, cranium=1, neck_thick=1, include_eyes=true, subdivs=1)` | Tags: `"face"`, `"brows"`, `"nose"`, `"lips"`, `"eyelids"`, `"ears"`, `"scalp"`, `"neck"`, plus optional 3D eyeball shells `"eye_sclera"`, `"eye_iris"`, `"eye_pupil"` |
+| `head_base(scale=1, style="realistic\|stylized\|anime", head_w=1, head_h=1, head_d=1, anime=0, jaw_w=1, chin=0, chin_taper=0, cheekbones=0, brow=0.35, eye_size=1, eye_height=1, iris_size=1, eye_spacing=1, eye_tilt=2, eye_depth=0, nose_len=1, nose_w=1, nose_bridge=0, lip_fullness=1, mouth_w=1, ear_style="human\|pointed\|goblin", ear_scale=1, cranium=1, neck_thick=1, include_eyes=true, subdivs=1)` | Tags: `"face"`, `"brows"`, `"nose"`, `"lips"`, `"eyelids"`, `"ears"`, `"scalp"`, `"neck"`, plus optional 3D eyeball shells `"eye_sclera"`, `"eye_iris"`, `"eye_pupil"` |
 | `hand_base(scale=1, side="right\|left"\|1\|-1, curl=0.22, spread=0.15, thumb_curl=0.18, finger_len=1, thick=1, subdivs=1)` | Tags: `"wrist"`, `"palm"`, `"thumb"`, `"index"`, `"middle"`, `"ring"`, `"pinky"` |
-| `humanoid_base(height=1.80, build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=0.42, waist_w=0.28, hip_w=0.32, limb_thick=1, pose="apose\|tpose\|relaxed", hand_curl=0.22, hand_spread=0.15, thumb_curl=0.18, subdivs=1, ...head kwargs)` | Single seamless body welded to head and 5-finger hands, grounded at `y = 0`; body tags `"chest"`, `"abdomen"`, `"pelvis"`, `"upper_arm"`, `"forearm"`, `"thigh"`, `"shin"`, `"foot"` plus all head & hand tags |
+| `humanoid_base(height=1.80, build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=0.42, waist_w=0.28, hip_w=0.32, limb_thick=1, torso_len=1, leg_len=1, arm_len=1, neck_len=1, spine_arch=0.35, pose="apose\|tpose\|relaxed", hand_curl=0.22, hand_spread=0.15, thumb_curl=0.18, subdivs=1, ...head kwargs)` | Single seamless body welded to head and 5-finger hands, grounded at `y = 0`; body tags `"chest"`, `"abdomen"`, `"pelvis"`, `"upper_arm"`, `"forearm"`, `"thigh"`, `"shin"`, `"foot"` plus all head & hand tags |
 
-## 2D Depth Relief & Localized Sculpt Brushes
+## Organic Silhouette, Limb Profiling, FFD & Sculpt Brushes
 
-Refine organic meshes or emboss 2D height maps directly into mesh vertices while preserving watertight topology and region tags:
+Refine organic meshes, anatomical proportions, or 2D height maps directly in mesh vertices while preserving watertight 2-manifold topology and region tags:
 
 | Operator | Description |
 |---|---|
+| `silhouette([faces], curve, axis=y, mode="scale\|target", faces=all, feather=0.04, subdivs=0)` | Overshoot-free monotonic Hermite silhouette shaping along `axis` with knots `(t, w)`, `(t, (w1, w2[, shift2]))`, or `(t, w1, w2[, shift1], shift2)` (`mode="target"` sets exact meter spans) |
+| `limb_profile([faces], curve, faces=all, mirror_x=true, feather=0.04, subdivs=0)` | Pose-invariant limb cross-section & bow shaping along local proximal-to-distal centerlines with knots `(t, r)`, `(t, (r_up, r_fwd))`, or `(t, r_up, r_fwd[, bow_up], bow_fwd)` |
+| `ffd(grid=(3, 3, 3), edits=[], faces=all, mirror_x=false, feather=0.05, subdivs=0)` | Bernstein Bezier free-form deformation cage over `faces` (`edits` as `[((ix, iy, iz), (dx, dy, dz)), ...]` or `[(ix, iy, iz, dx, dy, dz), ...]`) |
 | `displace_proj(path, pos=(0,0,0), dir=(0,0,1), up=(0,1,0), size=(0.2,0.2), depth=0.02, reach=0.2, mid=0.5, blur=1, normal_falloff=0.30, border_fade=0.12, mode="dir\|normal", mirror_x=false, layer=0, subdivs=0, faces=all)` | Orthographically project a 2D grayscale/alpha PNG/JPEG/KTX2 height map onto mesh vertices (`mid` = neutral height, `normal_falloff` prevents side-cliff stretching, `border_fade` feathers edges); shares exact projection coordinates with `decal_proj` |
 | `sculpt_grab(at, delta, radius=0.08, mirror_x=false, subdivs=0, faces=all)` | Smooth falloff pull/push brush centered at `at` shifted by `delta` |
 | `sculpt_inflate(at, amount=0.01, radius=0.06, mirror_x=false, subdivs=0, faces=all)` | Push or pinch vertices locally along area-weighted surface normals |

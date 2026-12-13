@@ -96,6 +96,262 @@ fn void assert_x_symmetric(PolyMesh* m, String label, double tol = 1e-8)
 	}
 }
 
+fn double torso_width_in_y_band(PolyMesh* m, String region_pattern, double y_lo, double y_hi) => @pool()
+{
+	FaceSelector sel = mesh::make_tag_selector(region_pattern)!!;
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	double min_x = 1e9;
+	double max_x = -1e9;
+	sz hits = 0;
+	foreach (fi : faces)
+	{
+		uint[] loop = m.face_indices(fi);
+		foreach (vi : loop)
+		{
+			Vec3d v = m.verts[vi];
+			if (v.y >= y_lo && v.y <= y_hi)
+			{
+				if (v.x < min_x) min_x = v.x;
+				if (v.x > max_x) max_x = v.x;
+				hits++;
+			}
+		}
+	}
+	assert(hits > 0, "No vertices in region '%s' for Y band [%.3f, %.3f]", region_pattern, y_lo, y_hi);
+	return max_x - min_x;
+}
+
+fn double torso_mid_z_in_y_band(PolyMesh* m, String region_pattern, double y_lo, double y_hi) => @pool()
+{
+	FaceSelector sel = mesh::make_tag_selector(region_pattern)!!;
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	double min_z = 1e9;
+	double max_z = -1e9;
+	sz hits = 0;
+	foreach (fi : faces)
+	{
+		uint[] loop = m.face_indices(fi);
+		foreach (vi : loop)
+		{
+			Vec3d v = m.verts[vi];
+			if (v.y >= y_lo && v.y <= y_hi)
+			{
+				if (v.z < min_z) min_z = v.z;
+				if (v.z > max_z) max_z = v.z;
+				hits++;
+			}
+		}
+	}
+	assert(hits > 0, "No vertices in region '%s' for Z midpoint in Y band [%.3f, %.3f]", region_pattern, y_lo, y_hi);
+	return 0.5 * (min_z + max_z);
+}
+
+fn double limb_radius_in_band(PolyMesh* m, String region_pattern, bool along_x, double lo, double hi) => @pool()
+{
+	FaceSelector sel = mesh::make_tag_selector(region_pattern)!!;
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	bool[] seen = alloc::new_array(tmem, bool, m.verts.len());
+	List {Vec3d} pts;
+	pts.tinit(64);
+	foreach (fi : faces)
+	{
+		uint[] loop = m.face_indices(fi);
+		foreach (vi : loop)
+		{
+			if (seen[vi]) continue;
+			seen[vi] = true;
+			Vec3d v = m.verts[vi];
+			if (!along_x && v.x <= 0.0) continue;
+			double coord = along_x ? v.x : v.y;
+			if (coord >= lo && coord <= hi) pts.push(v);
+		}
+	}
+	assert(pts.len() >= 4, "Too few limb vertices (%d) in '%s' band [%.3f, %.3f]", pts.len(), region_pattern, lo, hi);
+
+	double c1 = 0.0;
+	double c2 = 0.0;
+	foreach (v : pts)
+	{
+		c1 += along_x ? v.y : v.x;
+		c2 += v.z;
+	}
+	c1 /= (double)pts.len();
+	c2 /= (double)pts.len();
+
+	double r_sum = 0.0;
+	foreach (v : pts)
+	{
+		double d1 = (along_x ? v.y : v.x) - c1;
+		double d2 = v.z - c2;
+		r_sum += math::sqrt(d1 * d1 + d2 * d2);
+	}
+	return r_sum / (double)pts.len();
+}
+
+fn double point_triangle_dist_sq(Vec3d p, Vec3d a, Vec3d b, Vec3d c) @local
+{
+	Vec3d ab = b - a;
+	Vec3d ac = c - a;
+	Vec3d ap = p - a;
+	double d1 = ab.dot(ap);
+	double d2 = ac.dot(ap);
+	if (d1 <= 0.0 && d2 <= 0.0) return (p - a).length_sq();
+
+	Vec3d bp = p - b;
+	double d3 = ab.dot(bp);
+	double d4 = ac.dot(bp);
+	if (d3 >= 0.0 && d4 <= d3) return (p - b).length_sq();
+
+	double vc = d1 * d4 - d3 * d2;
+	if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+	{
+		double v = d1 / (d1 - d3);
+		return (p - (a + ab * v)).length_sq();
+	}
+
+	Vec3d cp = p - c;
+	double d5 = ab.dot(cp);
+	double d6 = ac.dot(cp);
+	if (d6 >= 0.0 && d5 <= d6) return (p - c).length_sq();
+
+	double vb = d5 * d2 - d1 * d6;
+	if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+	{
+		double w = d2 / (d2 - d6);
+		return (p - (a + ac * w)).length_sq();
+	}
+
+	double va = d3 * d6 - d5 * d4;
+	if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0)
+	{
+		double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+		return (p - (b + (c - b) * w)).length_sq();
+	}
+
+	double denom = 1.0 / (va + vb + vc);
+	double v = vb * denom;
+	double w = vc * denom;
+	return (p - (a + ab * v + ac * w)).length_sq();
+}
+
+fn double measure_iris_angular_deg(PolyMesh* m) => @pool()
+{
+	FaceSelector eye_sel = mesh::make_tag_selector("eye_sclera|eye_iris|eye_pupil")!!;
+	List {sz} eye_faces = mesh::select_faces(m, eye_sel, tmem);
+	Vec3d bmin = { 1e9, 1e9, 1e9 };
+	Vec3d bmax = { -1e9, -1e9, -1e9 };
+	foreach (fi : eye_faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			Vec3d v = m.verts[vi];
+			if (v.x <= 0.0) continue;
+			if (v.x < bmin.x) bmin.x = v.x;
+			if (v.y < bmin.y) bmin.y = v.y;
+			if (v.z < bmin.z) bmin.z = v.z;
+			if (v.x > bmax.x) bmax.x = v.x;
+			if (v.y > bmax.y) bmax.y = v.y;
+			if (v.z > bmax.z) bmax.z = v.z;
+		}
+	}
+	Vec3d center = (bmin + bmax) * 0.5;
+
+	FaceSelector iris_sel = mesh::make_tag_selector("eye_iris")!!;
+	List {sz} iris_faces = mesh::select_faces(m, iris_sel, tmem);
+	double max_ang = 0.0;
+	foreach (fi : iris_faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			Vec3d v = m.verts[vi];
+			if (v.x <= 0.0) continue;
+			Vec3d d = (v - center).normalize();
+			double ang = kmath::rad_to_deg(math::acos(math::clamp(d.z, -1.0, 1.0)));
+			if (ang > max_ang) max_ang = ang;
+		}
+	}
+	return max_ang;
+}
+
+fn void assert_zero_eyeball_poke_through(PolyMesh* m, String label) => @pool()
+{
+	FaceSelector eye_sel = mesh::make_tag_selector("eye_sclera|eye_iris|eye_pupil")!!;
+	List {sz} eye_faces = mesh::select_faces(m, eye_sel, tmem);
+	assert(eye_faces.len() > 0, "%s missing eyeball faces", label);
+
+	Vec3d bmin = { 1e9, 1e9, 1e9 };
+	Vec3d bmax = { -1e9, -1e9, -1e9 };
+	foreach (fi : eye_faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			Vec3d v = m.verts[vi];
+			if (v.x <= 0.0) continue;
+			if (v.x < bmin.x) bmin.x = v.x;
+			if (v.y < bmin.y) bmin.y = v.y;
+			if (v.z < bmin.z) bmin.z = v.z;
+			if (v.x > bmax.x) bmax.x = v.x;
+			if (v.y > bmax.y) bmax.y = v.y;
+			if (v.z > bmax.z) bmax.z = v.z;
+		}
+	}
+	Vec3d eye_c = (bmin + bmax) * 0.5;
+	double r_ball = 0.0;
+	double r_min = 1e9;
+	foreach (fi : eye_faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			Vec3d v = m.verts[vi];
+			if (v.x <= 0.0) continue;
+			double d = (v - eye_c).length();
+			if (d > r_ball) r_ball = d;
+			if (d < r_min) r_min = d;
+		}
+	}
+	assert(r_ball > 0.001 && r_min >= r_ball * 0.94, "%s right eyeball is not spherical (r_min=%.5f, r_max=%.5f)", label, r_min, r_ball);
+
+	FaceSelector skin_sel = mesh::make_tag_selector("face|brows|nose|lips|scalp|ears|neck")!!;
+	List {sz} skin_faces = mesh::select_faces(m, skin_sel, tmem);
+	double min_skin_dist = 1e9;
+	foreach (fi : skin_faces)
+	{
+		uint[] loop = m.face_indices(fi);
+		Vec3d v0 = m.verts[loop[0]];
+		Vec3d v1 = m.verts[loop[1]];
+		Vec3d v2 = m.verts[loop[2]];
+		Vec3d v3 = m.verts[loop[3]];
+		if (v0.x < 0.0 && v1.x < 0.0 && v2.x < 0.0 && v3.x < 0.0) continue;
+		double d0 = math::sqrt(point_triangle_dist_sq(eye_c, v0, v1, v2));
+		double d1 = math::sqrt(point_triangle_dist_sq(eye_c, v0, v2, v3));
+		if (d0 < min_skin_dist) min_skin_dist = d0;
+		if (d1 < min_skin_dist) min_skin_dist = d1;
+	}
+	assert(min_skin_dist > r_ball,
+		"%s eyeball pokes through outer skin (min_skin_dist=%.6f <= r_ball=%.6f)",
+		label, min_skin_dist, r_ball);
+
+	FaceSelector lid_sel = mesh::make_tag_selector("eyelids")!!;
+	List {sz} lid_faces = mesh::select_faces(m, lid_sel, tmem);
+	double min_lid_dist = 1e9;
+	foreach (fi : lid_faces)
+	{
+		uint[] loop = m.face_indices(fi);
+		Vec3d v0 = m.verts[loop[0]];
+		Vec3d v1 = m.verts[loop[1]];
+		Vec3d v2 = m.verts[loop[2]];
+		Vec3d v3 = m.verts[loop[3]];
+		if (v0.x < 0.0 && v1.x < 0.0 && v2.x < 0.0 && v3.x < 0.0) continue;
+		double d0 = math::sqrt(point_triangle_dist_sq(eye_c, v0, v1, v2));
+		double d1 = math::sqrt(point_triangle_dist_sq(eye_c, v0, v2, v3));
+		if (d0 < min_lid_dist) min_lid_dist = d0;
+		if (d1 < min_lid_dist) min_lid_dist = d1;
+	}
+	assert(min_lid_dist > r_ball,
+		"%s eyeball clips eyelid pocket (min_lid_dist=%.6f <= r_ball=%.6f)",
+		label, min_lid_dist, r_ball);
+}
+
 module kiln_anatomy_base_test @test;
 
 import std::collections::list;
@@ -395,6 +651,171 @@ fn void test_humanoid_base_poses_morphs_and_garment_extraction()
 	test::eq(kiln_anatomy_base_test_helpers::count_connected_shells(&gloves), (sz)2);
 }
 
+fn void test_humanoid_no_pipe_arms_and_waist_curvature()
+{
+	HumanoidBaseParams p = mesh::default_humanoid_base_params();
+	p.pose = TPOSE;
+	p.waist_w = 0.22;
+	p.hip_w = 0.34;
+	p.shoulder_w = 0.40;
+	p.subdivs = 1;
+
+	PolyMesh m = mesh::build_humanoid_base(p)!!;
+	defer m.free();
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&m, 3, "tpose_curvature");
+	kiln_anatomy_base_test_helpers::assert_x_symmetric(&m, "tpose_curvature");
+
+	double hip_actual = kiln_anatomy_base_test_helpers::torso_width_in_y_band(&m, "pelvis", 0.89, 0.96);
+	double waist_actual = kiln_anatomy_base_test_helpers::torso_width_in_y_band(&m, "abdomen", 1.07, 1.13);
+	double shoulder_actual = kiln_anatomy_base_test_helpers::torso_width_in_y_band(&m, "chest", 1.33, 1.42);
+	test::lt(waist_actual, hip_actual * 0.78);
+	test::lt(waist_actual, shoulder_actual * 0.72);
+
+	// Verify 12-ring arm has genuine non-monotonic muscle silhouette (deltoid > elbow, forearm belly > elbow, forearm belly > wrist).
+	double deltoid_r = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m, "upper_arm", true, 0.21, 0.27);
+	double elbow_r = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m, "upper_arm|forearm", true, 0.43, 0.48);
+	double forearm_belly_r = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m, "forearm", true, 0.50, 0.56);
+	double wrist_r = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m, "forearm|wrist", true, 0.66, 0.72);
+	test::gt(deltoid_r, elbow_r * 1.25);
+	test::gt(forearm_belly_r, elbow_r * 1.06);
+	test::gt(forearm_belly_r, wrist_r * 1.30);
+
+	// Verify 11-ring leg has genuine thigh -> knee -> gastrocnemius calf -> Achilles ankle curvature.
+	double thigh_r = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m, "thigh", false, 0.63, 0.71);
+	double knee_r = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m, "thigh|shin", false, 0.44, 0.49);
+	double calf_r = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m, "shin", false, 0.31, 0.37);
+	double ankle_r = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m, "shin", false, 0.08, 0.11);
+	test::gt(thigh_r, knee_r * 1.20);
+	test::gt(calf_r, knee_r * 1.05);
+	test::gt(calf_r, ankle_r * 1.35);
+
+	// Verify spine_arch produces a real lumbar S-curve shift along +Z.
+	HumanoidBaseParams p_flat = mesh::default_humanoid_base_params();
+	p_flat.spine_arch = -0.35;
+	PolyMesh m_flat = mesh::build_humanoid_base(p_flat)!!;
+	defer m_flat.free();
+
+	HumanoidBaseParams p_arch = mesh::default_humanoid_base_params();
+	p_arch.spine_arch = 1.1;
+	PolyMesh m_arch = mesh::build_humanoid_base(p_arch)!!;
+	defer m_arch.free();
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&m_arch, 3, "humanoid_spine_arch");
+
+	double z_lumbar_flat = kiln_anatomy_base_test_helpers::torso_mid_z_in_y_band(&m_flat, "abdomen", 1.07, 1.13);
+	double z_lumbar_arch = kiln_anatomy_base_test_helpers::torso_mid_z_in_y_band(&m_arch, "abdomen", 1.07, 1.13);
+	test::gt(z_lumbar_arch, z_lumbar_flat + 0.025);
+}
+
+fn void test_humanoid_unlocked_proportions_and_exact_height()
+{
+	HumanoidBaseParams p = mesh::default_humanoid_base_params();
+	p.height = 1.54;
+	p.head_scale = 1.45;
+	p.torso_len = 0.85;
+	p.leg_len = 0.88;
+	p.arm_len = 0.86;
+	p.neck_len = 0.95;
+	p.pose = TPOSE;
+	p.head.style = ANIME;
+	p.head.head_h = 0.84;
+	p.head.head_w = 1.10;
+	p.head.eye_size = 1.45;
+	p.head.eye_height = 1.35;
+	p.head.iris_size = 1.35;
+	p.head.chin_taper = 0.7;
+
+	for (int sub = 0; sub <= 1; sub++)
+	{
+		p.subdivs = sub;
+		PolyMesh m = mesh::build_humanoid_base(p)!!;
+		defer m.free();
+
+		kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&m, 3, "jrpg_hero");
+		kiln_anatomy_base_test_helpers::assert_x_symmetric(&m, "jrpg_hero");
+
+		Aabb3d box = m.aabb();
+		test::lt(math::abs(box.min.y), 1e-5);
+		test::lt(math::abs(box.max.y - 1.54), 0.025);
+		if (sub == 1)
+		{
+			kiln_anatomy_base_test_helpers::assert_zero_eyeball_poke_through(&m, "jrpg_hero_head");
+		}
+	}
+
+	// Verify arm_len genuinely scales T-pose arm reach independently of height.
+	HumanoidBaseParams p_short_arm = mesh::default_humanoid_base_params();
+	p_short_arm.pose = TPOSE;
+	p_short_arm.arm_len = 0.70;
+	PolyMesh m_short = mesh::build_humanoid_base(p_short_arm)!!;
+	defer m_short.free();
+
+	HumanoidBaseParams p_long_arm = mesh::default_humanoid_base_params();
+	p_long_arm.pose = TPOSE;
+	p_long_arm.arm_len = 1.30;
+	PolyMesh m_long = mesh::build_humanoid_base(p_long_arm)!!;
+	defer m_long.free();
+
+	test::gt(m_long.aabb().size().x, m_short.aabb().size().x + 0.45);
+}
+
+fn void test_anime_head_large_eye_zero_poke_through()
+{
+	HeadBaseParams p_real = mesh::default_head_base_params();
+
+	HeadBaseParams p_anime = mesh::default_head_base_params();
+	p_anime.style = ANIME;
+	p_anime.eye_size = 1.55;
+	p_anime.eye_height = 1.45;
+	p_anime.iris_size = 1.40;
+	p_anime.chin_taper = 0.75;
+	p_anime.head_w = 1.08;
+	p_anime.head_h = 0.86;
+	p_anime.subdivs = 1;
+
+	PolyMesh hr = mesh::build_head_base(p_real)!!;
+	defer hr.free();
+	PolyMesh ha = mesh::build_head_base(p_anime)!!;
+	defer ha.free();
+
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&ha, 3, "anime_head");
+	kiln_anatomy_base_test_helpers::assert_x_symmetric(&ha, "anime_head");
+	kiln_anatomy_base_test_helpers::assert_zero_eyeball_poke_through(&ha, "anime_head");
+
+	// Verify 3D iris scales up cleanly and head aspect changes W/H ratio.
+	double iris_real = kiln_anatomy_base_test_helpers::measure_iris_angular_deg(&hr);
+	double iris_anime = kiln_anatomy_base_test_helpers::measure_iris_angular_deg(&ha);
+	test::gt(iris_anime, iris_real * 1.45);
+	test::lt(iris_anime, 47.9);
+
+	Aabb3d br = hr.aabb();
+	Aabb3d ba = ha.aabb();
+	test::gt(ba.size().x / ba.size().y, (br.size().x / br.size().y) * 1.15);
+
+	// Realistic head also has zero eyeball poke-through, and chin_taper narrows the mandible.
+	kiln_anatomy_base_test_helpers::assert_zero_eyeball_poke_through(&hr, "realistic_head");
+	HeadBaseParams p_broad = p_anime;
+	p_broad.chin_taper = -0.8;
+	PolyMesh hb = mesh::build_head_base(p_broad)!!;
+	defer hb.free();
+	double jaw_v = kiln_anatomy_base_test_helpers::torso_width_in_y_band(&ha, "face", -0.085, -0.062);
+	double jaw_sq = kiln_anatomy_base_test_helpers::torso_width_in_y_band(&hb, "face", -0.085, -0.062);
+	test::lt(jaw_v, jaw_sq * 0.85);
+
+	// Extreme eye_size + eye_height + chin_taper remains zero-poke-through at subdivs 0, 1, and 2.
+	HeadBaseParams p_ext_anime = p_anime;
+	p_ext_anime.eye_size = 1.65;
+	p_ext_anime.eye_height = 1.50;
+	for (int sub = 0; sub <= 2; sub++)
+	{
+		p_ext_anime.subdivs = sub;
+		PolyMesh hext = mesh::build_head_base(p_ext_anime)!!;
+		defer hext.free();
+		kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&hext, 3, "extreme_anime_head");
+		kiln_anatomy_base_test_helpers::assert_x_symmetric(&hext, "extreme_anime_head");
+		kiln_anatomy_base_test_helpers::assert_zero_eyeball_poke_through(&hext, "extreme_anime_head");
+	}
+}
+
 fn void test_anatomy_base_errors_and_zero_leaks()
 {
 	TrackingAllocator tracker;
@@ -435,6 +856,26 @@ fn void test_anatomy_base_errors_and_zero_leaks()
 	bad_head.subdivs = 4;
 	test::@error(mesh::build_head_base(bad_head, &tracker), mesh::INVALID_ANATOMY_ARGS);
 
+	bad_head = mesh::default_head_base_params();
+	bad_head.head_w = 0.0;
+	test::@error(mesh::build_head_base(bad_head, &tracker), mesh::INVALID_ANATOMY_ARGS);
+
+	bad_head = mesh::default_head_base_params();
+	bad_head.anime = 1.5;
+	test::@error(mesh::build_head_base(bad_head, &tracker), mesh::INVALID_ANATOMY_ARGS);
+
+	bad_head = mesh::default_head_base_params();
+	bad_head.eye_height = 0.0;
+	test::@error(mesh::build_head_base(bad_head, &tracker), mesh::INVALID_ANATOMY_ARGS);
+
+	bad_head = mesh::default_head_base_params();
+	bad_head.iris_size = 5.0;
+	test::@error(mesh::build_head_base(bad_head, &tracker), mesh::INVALID_ANATOMY_ARGS);
+
+	bad_head = mesh::default_head_base_params();
+	bad_head.chin_taper = -2.0;
+	test::@error(mesh::build_head_base(bad_head, &tracker), mesh::INVALID_ANATOMY_ARGS);
+
 	// Humanoid validation errors.
 	HumanoidBaseParams bad_hum = mesh::default_humanoid_base_params();
 	bad_hum.height = 0.1;
@@ -448,6 +889,26 @@ fn void test_anatomy_base_errors_and_zero_leaks()
 	bad_hum.subdivs = -1;
 	test::@error(mesh::build_humanoid_base(bad_hum, &tracker), mesh::INVALID_ANATOMY_ARGS);
 
+	bad_hum = mesh::default_humanoid_base_params();
+	bad_hum.torso_len = 0.0;
+	test::@error(mesh::build_humanoid_base(bad_hum, &tracker), mesh::INVALID_ANATOMY_ARGS);
+
+	bad_hum = mesh::default_humanoid_base_params();
+	bad_hum.leg_len = 3.0;
+	test::@error(mesh::build_humanoid_base(bad_hum, &tracker), mesh::INVALID_ANATOMY_ARGS);
+
+	bad_hum = mesh::default_humanoid_base_params();
+	bad_hum.arm_len = -0.5;
+	test::@error(mesh::build_humanoid_base(bad_hum, &tracker), mesh::INVALID_ANATOMY_ARGS);
+
+	bad_hum = mesh::default_humanoid_base_params();
+	bad_hum.neck_len = 0.05;
+	test::@error(mesh::build_humanoid_base(bad_hum, &tracker), mesh::INVALID_ANATOMY_ARGS);
+
+	bad_hum = mesh::default_humanoid_base_params();
+	bad_hum.spine_arch = 3.0;
+	test::@error(mesh::build_humanoid_base(bad_hum, &tracker), mesh::INVALID_ANATOMY_ARGS);
+
 	// Parsers.
 	test::eq(mesh::parse_ear_style("POINTED")!!, EarStyle.POINTED);
 	test::eq(mesh::parse_ear_style("elf")!!, EarStyle.POINTED);
@@ -457,6 +918,11 @@ fn void test_anatomy_base_errors_and_zero_leaks()
 	test::eq(mesh::parse_humanoid_pose("TPOSE")!!, HumanoidPose.TPOSE);
 	test::eq(mesh::parse_humanoid_pose("natural")!!, HumanoidPose.RELAXED);
 	test::@error(mesh::parse_humanoid_pose("sitting"), mesh::INVALID_ANATOMY_ARGS);
+	test::eq(mesh::parse_head_style("western")!!, HeadStyle.REALISTIC);
+	test::eq(mesh::parse_head_style("RPG")!!, HeadStyle.STYLIZED);
+	test::eq(mesh::parse_head_style("JRPG")!!, HeadStyle.ANIME);
+	test::eq(mesh::parse_head_style("chibi")!!, HeadStyle.ANIME);
+	test::@error(mesh::parse_head_style("voxel"), mesh::INVALID_ANATOMY_ARGS);
 
 	// Happy paths leak zero bytes.
 	{
@@ -464,8 +930,23 @@ fn void test_anatomy_base_errors_and_zero_leaks()
 		defer h.free();
 		PolyMesh hd = mesh::build_head_base(allocator: &tracker)!!;
 		defer hd.free();
+		HeadBaseParams anime_hp = mesh::default_head_base_params();
+		anime_hp.style = ANIME;
+		anime_hp.eye_size = 1.55;
+		anime_hp.eye_height = 1.45;
+		anime_hp.iris_size = 1.40;
+		PolyMesh hda = mesh::build_head_base(anime_hp, allocator: &tracker)!!;
+		defer hda.free();
 		PolyMesh hm = mesh::build_humanoid_base(allocator: &tracker)!!;
 		defer hm.free();
+		HumanoidBaseParams jrpg = mesh::default_humanoid_base_params();
+		jrpg.height = 1.54;
+		jrpg.head_scale = 1.45;
+		jrpg.head.style = ANIME;
+		jrpg.head.head_h = 0.84;
+		jrpg.head.head_w = 1.08;
+		PolyMesh hmj = mesh::build_humanoid_base(jrpg, allocator: &tracker)!!;
+		defer hmj.free();
 	}
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);

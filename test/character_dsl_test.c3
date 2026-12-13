@@ -546,3 +546,217 @@ disp = box(0.8) | displace_proj("/tmp/kiln_char_dsl_leak_bump.png", pos=(0,0,0.4
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_character_dsl_anime_proportions_silhouette_limb_ffd_and_region_queries()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+`import "std/anatomy.kiln"
+
+material skin = color("#f0c6b0") | roughness(0.5)
+
+base = humanoid_base(
+  height=1.54,
+  head_scale=1.42,
+  style="anime",
+  head_w=1.08,
+  head_h=0.84,
+  torso_len=0.85,
+  leg_len=0.88,
+  arm_len=0.86,
+  eye_size=1.45,
+  eye_height=1.35,
+  iris_size=1.35,
+  chin_taper=0.7,
+  pose="tpose"
+)
+
+# Verify remaining new head_base/humanoid_base/character_humanoid kwargs too
+stylized_head_test = head_base(
+  style="stylized", head_w=1.05, head_h=0.92, head_d=0.95,
+  anime=0.55, eye_h=1.25, iris_size=1.20, chin_taper=0.4
+)
+arched_body = humanoid_base(neck_len=1.15, spine_arch=0.65, pose="apose")
+chibi_char = character_humanoid(
+  height=1.40, style="anime", head_scale=1.45,
+  head_w=1.10, head_h=0.86, head_d=0.96,
+  torso_len=0.85, leg_len=0.85, arm_len=0.85, neck_len=0.90, spine_arch=0.30,
+  eye_size=1.45, eye_height=1.35, iris_size=1.35, chin_taper=0.65
+)
+
+# Pipe humanoid_base into silhouette (target mode), limb_profile, and mirrored FFD on "face"
+body = base
+  | silhouette(
+      by_tag("pelvis|abdomen|chest"),
+      [
+        (0.00, 0.24, 0.18),
+        (0.42, (0.15, 0.12, -0.015)),
+        (0.78, 0.26, 0.19, 0.012),
+        (1.00, 0.18, 0.14, 0.0, 0.0)
+      ],
+      mode="target"
+    )
+  | limb_profile(
+      "upper_arm|forearm",
+      [
+        (0.00, 1.0),
+        (0.20, (1.26, 1.20)),
+        (0.50, 0.78, 0.80),
+        (0.76, 1.18, 1.14, -0.006),
+        (1.00, 0.86, 0.88, 0.0, 0.0)
+      ]
+    )
+  | ffd(
+      (3, 4, 3),
+      [
+        ((2, 1, 1), (0.038, 0.0, 0.018)),
+        ((2, 2, 1), (0.038, 0.0, 0.018)),
+        ((2, 2, 2), (0.032, 0.0, 0.020)),
+        (1, 0, 2, 0.030, -0.022, 0.014)
+      ],
+      faces="face",
+      mirror_x=true
+    )
+  | mat(skin)
+
+# Also exercise direct calls, 1-arg curve silhouette, 1-arg edits FFD, scalar grid FFD, and piped/direct region_* queries
+cyl_shaped = silhouette(cyl(0.2, 1.0, segs=16), [(0.0, 1.2), (0.5, (0.7, 0.8)), (1.0, 1.1, 1.1)], axis=y, mode="scale")
+limb_kw = base | limb_profile([(0.0, 1.0), (0.5, (0.85, 0.90)), (1.0, 1.05, 1.05, 0.0, 0.0)], faces="thigh|shin")
+box_ffd = box(0.4) | subdivide(2) | ffd([((2, 2, 2), (0.04, 0.02, 0.03))], mirror=true)
+box_ffd_n = ffd(box(0.4) | subdivide(2), 3, [((1, 2, 1), (0.0, 0.05, 0.0))])
+
+ab_size = region_size(body, "abdomen")
+ab_size_piped = body | region_size("abdomen")
+torso_list_size = region_size(body, ["chest", "abdomen"])
+ab_min = region_min(body, by_tag("abdomen"))
+ab_max = body | region_max(["abdomen"])
+wrist_center = region_center(body, "wrist")
+wrist_center_piped = body | region_center(by_tag("wrist"))
+chest_normal = region_normal(body, "chest")
+chest_normal_piped = body | region_normal("chest")
+top_normal = box(1.0) | region_normal(top)
+base_face_min = region_min(base, "face")
+body_face_min = region_min(body, "face")
+base_face_max = region_max(base, "face")
+body_face_max = region_max(body, "face")
+`;
+		EvalResult res = ev.eval(script);
+		defer res.free();
+		assert(res.ok, "anime/silhouette/limb_profile/ffd/region script failed: %s", res.error);
+		test::eq(res.warnings.len(), (sz)0);
+
+		String[9] part_names = {
+			"base", "stylized_head_test", "arched_body", "chibi_char", "body",
+			"cyl_shaped", "limb_kw", "box_ffd", "box_ffd_n",
+		};
+		foreach (pname : part_names)
+		{
+			ScenePart* sp = ev.scene.find_part(pname)!!;
+			MeshInvariants inv = mesh::check_invariants(&sp.mesh);
+			test::eq(inv.ok, true);
+			test::eq(inv.watertight, true);
+			test::eq(inv.consistent_winding, true);
+			test::eq(inv.non_manifold_edges, (sz)0);
+		}
+
+		// Verify region_size / region_min / region_max on body abdomen reflect silhouette(mode="target").
+		Value* ab_size = ev.vars.get_ref("ab_size")!!;
+		Value* ab_size_p = ev.vars.get_ref("ab_size_piped")!!;
+		Value* torso_ls = ev.vars.get_ref("torso_list_size")!!;
+		Value* ab_min = ev.vars.get_ref("ab_min")!!;
+		Value* ab_max = ev.vars.get_ref("ab_max")!!;
+		double sx = ab_size.elems.get_ref(0).num;
+		double sy = ab_size.elems.get_ref(1).num;
+		double sz_val = ab_size.elems.get_ref(2).num;
+		test::gt(sx, 0.14);
+		test::lt(sx, 0.27);
+		test::gt(sy, 0.10);
+		test::lt(sy, 0.35);
+		test::gt(sz_val, 0.10);
+		test::lt(sz_val, 0.22);
+		test::gt(torso_ls.elems.get_ref(1).num, sy);
+		for (sz k = 0; k < 3; k++)
+		{
+			test::eq_approx(ab_size_p.elems.get_ref(k).num, ab_size.elems.get_ref(k).num, delta: 1e-12);
+			test::eq_approx(
+				ab_max.elems.get_ref(k).num - ab_min.elems.get_ref(k).num,
+				ab_size.elems.get_ref(k).num,
+				delta: 1e-9
+			);
+		}
+
+		// Verify region_center(body, "wrist"): X-symmetric (~0) and elevated near shoulder level for 1.54m T-pose.
+		Value* wc = ev.vars.get_ref("wrist_center")!!;
+		Value* wc_p = ev.vars.get_ref("wrist_center_piped")!!;
+		test::eq_approx(wc.elems.get_ref(0).num, 0.0, delta: 1e-6);
+		test::gt(wc.elems.get_ref(1).num, 0.90);
+		test::lt(wc.elems.get_ref(1).num, 1.35);
+		test::lt(math::abs(wc.elems.get_ref(2).num), 0.12);
+		for (sz k = 0; k < 3; k++)
+		{
+			test::eq_approx(wc_p.elems.get_ref(k).num, wc.elems.get_ref(k).num, delta: 1e-12);
+		}
+
+		// Verify region_normal(body, "chest") is a finite X-symmetric unit vector, and box top normal is (0, 1, 0).
+		Value* cn = ev.vars.get_ref("chest_normal")!!;
+		Value* cn_p = ev.vars.get_ref("chest_normal_piped")!!;
+		double cnx = cn.elems.get_ref(0).num;
+		double cny = cn.elems.get_ref(1).num;
+		double cnz = cn.elems.get_ref(2).num;
+		test::eq_approx(cnx, 0.0, delta: 1e-6);
+		test::eq_approx(math::sqrt(cnx * cnx + cny * cny + cnz * cnz), 1.0, delta: 1e-9);
+		for (sz k = 0; k < 3; k++)
+		{
+			test::eq_approx(cn_p.elems.get_ref(k).num, cn.elems.get_ref(k).num, delta: 1e-12);
+		}
+
+		Value* tn = ev.vars.get_ref("top_normal")!!;
+		test::eq_approx(tn.elems.get_ref(0).num, 0.0, delta: 1e-9);
+		test::eq_approx(tn.elems.get_ref(1).num, 1.0, delta: 1e-9);
+		test::eq_approx(tn.elems.get_ref(2).num, 0.0, delta: 1e-9);
+
+		// Verify FFD on "face" with mirror_x=true puffed cheeks outward & dropped chin symmetrically.
+		Value* bf_min = ev.vars.get_ref("base_face_min")!!;
+		Value* af_min = ev.vars.get_ref("body_face_min")!!;
+		Value* bf_max = ev.vars.get_ref("base_face_max")!!;
+		Value* af_max = ev.vars.get_ref("body_face_max")!!;
+		test::lt(af_min.elems.get_ref(0).num, bf_min.elems.get_ref(0).num - 0.002);
+		test::gt(af_max.elems.get_ref(0).num, bf_max.elems.get_ref(0).num + 0.002);
+		test::lt(af_min.elems.get_ref(1).num, bf_min.elems.get_ref(1).num - 0.002);
+
+		// Verify invalid parameters and empty selections roll back cleanly with zero leaks.
+		String[*] bad_cases = {
+			`bad = head_base(style="manga")`,
+			`bad = humanoid_base(torso_len=0.05)`,
+			`bad = box(1) | silhouette([(0.0, 1.0)])`,
+			`bad = box(1) | silhouette([(0.0, 1.0), (1.0, 1.2)], mode="stretch")`,
+			`bad = box(1) | silhouette("missing_tag", [(0.0, 1.0), (1.0, 1.2)])`,
+			`bad = box(1) | limb_profile([(0.0, 0.01), (1.0, 1.0)])`,
+			`bad = box(1) | limb_profile("missing_tag", [(0.0, 1.0), (1.0, 1.2)])`,
+			`bad = box(1) | ffd((1, 3, 3), [((0, 0, 0), (0.01, 0, 0))])`,
+			`bad = box(1) | ffd((3, 3, 3), [((3, 0, 0), (0.01, 0, 0))])`,
+			`bad = box(1) | ffd([((0, 0, 0), (0.01, 0, 0))], faces="missing_tag")`,
+			`bad = region_size(body, "no_such_region")`,
+			`bad = body | region_center("")`,
+			`bad = box(1) | region_normal(all)`,
+		};
+		foreach (bad : bad_cases)
+		{
+			EvalResult br = ev.eval(bad);
+			test::eq(br.ok, false);
+			test::gt(br.error.len, (sz)0);
+			br.free();
+		}
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}

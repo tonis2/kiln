@@ -743,9 +743,7 @@ fn PolyMesh? op_sculpt_grab(
 	double[] face_w = alloc::new_array(tmem, double, out.verts.len());
 	if (!compute_face_vert_weights(&out, faces, face_w)) return out;
 
-	bool has_mirror = mirror_x && math::abs(at.x) > 1e-6;
 	Vec3d at_l = { -at.x, at.y, at.z };
-	Vec3d delta_l = { -delta.x, delta.y, delta.z };
 
 	for (sz vi = 0; vi < out.verts.len(); vi++)
 	{
@@ -756,14 +754,17 @@ fn PolyMesh? op_sculpt_grab(
 		Vec3d dr = orig - at;
 		double wr = brush_falloff(math::sqrt(dr.dot(dr)), radius);
 
-		if (has_mirror)
+		if (mirror_x)
 		{
 			Vec3d dl = orig - at_l;
 			double wl = brush_falloff(math::sqrt(dl.dot(dl)), radius);
-			double sum_w = wr + wl;
-			if (sum_w <= 0.0) continue;
-			double w_union = combine_mirror_weights(wr, wl);
-			Vec3d shift = (delta * wr + delta_l * wl) * ((w_union / sum_w) * fw);
+			double wyz = combine_mirror_weights(wr, wl);
+			if (wyz <= 0.0) continue;
+			Vec3d shift = {
+				(wr - wl) * delta.x * fw,
+				wyz * delta.y * fw,
+				wyz * delta.z * fw,
+			};
 			out.verts[vi] = orig + shift;
 			if (math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
 		}
@@ -771,7 +772,6 @@ fn PolyMesh? op_sculpt_grab(
 		{
 			if (wr <= 0.0) continue;
 			out.verts[vi] = orig + delta * (wr * fw);
-			if (mirror_x && math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
 		}
 	}
 
