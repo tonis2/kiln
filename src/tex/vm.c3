@@ -361,6 +361,14 @@ struct TexDecalDesc
 	TexExprRef depth;
 	<* Non-zero to mirror across `X = 0` (`p.x = abs(p.x)` and flip `n.x` for `x < 0`). *>
 	TexExprRef mirror_x;
+	<* Smooth UV border feather width in `[0, 0.5]` (`0.0` disables border feathering). *>
+	TexExprRef border_fade;
+	<* Grazing-angle cosine threshold (`>= 0` enables smooth falloff; `< 0` uses default `[0, 0.25]`). *>
+	TexExprRef normal_falloff;
+	<* Optional companion grayscale height/depth image index into `TexProgram.images` (`-1` when unset). *>
+	int height_img;
+	<* Optional companion tangent-space normal image index into `TexProgram.images` (`-1` when unset). *>
+	int normal_img;
 }
 
 <* 2D UV-space spatial filter pass kind executed ahead of surface synthesis in Phase C. *>
@@ -529,6 +537,12 @@ struct TexLayer
 	int image_mode;
 	<* Index into `TexProgram.decals` when `kind == DECAL_PROJ`. *>
 	int decal_idx;
+	<* Grayscale neutral midpoint for `DECAL_PROJ` companion `height_map` (defaults to `0.5`). *>
+	TexExprRef height_mid;
+	<* Height/relief amplitude multiplier for `DECAL_PROJ` companion `height_map` (defaults to `0.08`). *>
+	TexExprRef height_strength;
+	<* Recessed-valley AO darkening strength for `DECAL_PROJ` companion `height_map` (defaults to `0.0`). *>
+	TexExprRef cavity_strength;
 }
 
 <*
@@ -1606,6 +1620,10 @@ struct DecalProjHit @local
 	float u;
 	float v;
 	float weight;
+	Vec3f right;
+	Vec3f up;
+	Vec3f front;
+	bool flipped_x;
 }
 
 fn DecalProjHit eval_decal_projection(
@@ -1620,9 +1638,14 @@ fn DecalProjHit eval_decal_projection(
 	bool mirror_x = eval_scalar_ref(prog, d.mirror_x, ctx, vm, 0.0f) != 0.0f;
 	Vec3f p = vm.pos_stack[vm.pos_sp];
 	Vec3f n = kmath::vec3f_safe_norm(ctx.normal);
+	bool flipped_x = false;
 	if (mirror_x)
 	{
-		if (p.x < 0.0f) n.x = -n.x;
+		if (p.x < 0.0f)
+		{
+			n.x = -n.x;
+			flipped_x = true;
+		}
 		p.x = math::abs(p.x);
 	}
 
@@ -1637,7 +1660,20 @@ fn DecalProjHit eval_decal_projection(
 	// Strictly reject back-facing surfaces (`dot(N, dir) <= 0`) so decals never bleed through.
 	float nd = n.dot(n_dir);
 	if (nd <= 0.0f) return { .active = false };
-	float facing = kmath::smoothstep_f(0.0f, 0.25f, nd);
+
+	float nf = eval_scalar_ref(prog, d.normal_falloff, ctx, vm, -1.0f);
+	float facing;
+	if (math::is_finite(nf) && nf >= 0.0f)
+	{
+		float lo = math::clamp(nf, 0.0f, 0.97f);
+		float hi = math::min(lo + 0.45f, 0.98f);
+		if (nd <= lo) return { .active = false };
+		facing = kmath::smoothstep_f(lo, hi, nd);
+	}
+	else
+	{
+		facing = kmath::smoothstep_f(0.0f, 0.25f, nd);
+	}
 	if (facing <= 1e-6f) return { .active = false };
 
 	Vec3f pos = {
@@ -1669,22 +1705,39 @@ fn DecalProjHit eval_decal_projection(
 	float v = rel.dot(ortho_up) / sy + 0.5f;
 	if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return { .active = false };
 
+	float edge_w = 1.0f;
+	float bf = eval_scalar_ref(prog, d.border_fade, ctx, vm, 0.0f);
+	if (math::is_finite(bf) && bf > 1e-6f)
+	{
+		float bf_clamped = math::clamp(bf, 0.0f, 0.5f);
+		float edge_d = math::min(math::min(u, 1.0f - u), math::min(v, 1.0f - v));
+		edge_w = kmath::smoothstep_f(0.0f, bf_clamped, edge_d);
+		if (edge_w <= 1e-6f) return { .active = false };
+	}
+
 	float depth_fade = 1.0f - kmath::smoothstep_f(depth * 0.75f, depth, proj_z);
-	float w = facing * depth_fade;
+	float w = facing * depth_fade * edge_w;
 	if (w <= 1e-6f) return { .active = false };
 
-	return { .active = true, .u = u, .v = v, .weight = w };
+	return {
+		.active = true,
+		.u = u,
+		.v = v,
+		.weight = w,
+		.right = right,
+		.up = ortho_up,
+		.front = n_dir,
+		.flipped_x = flipped_x,
+	};
 }
 
-fn float eval_decal_scalar(
+fn float eval_decal_hit_scalar(
 	TexProgram* prog,
 	TexDecalDesc* d,
+	DecalProjHit* hit,
 	EvalCtx* ctx,
 	TexVmState* vm) @local
 {
-	DecalProjHit hit = eval_decal_projection(prog, d, ctx, vm);
-	if (!hit.active) return 0.0f;
-
 	float val = 0.0f;
 	if (d.kind == DECAL_SCALAR)
 	{
@@ -1708,15 +1761,13 @@ fn float eval_decal_scalar(
 	return val * hit.weight;
 }
 
-fn Vec4f eval_decal_color(
+fn Vec4f eval_decal_hit_color(
 	TexProgram* prog,
 	TexDecalDesc* d,
+	DecalProjHit* hit,
 	EvalCtx* ctx,
 	TexVmState* vm) @local
 {
-	DecalProjHit hit = eval_decal_projection(prog, d, ctx, vm);
-	if (!hit.active) return { 0.0f, 0.0f, 0.0f, 0.0f };
-
 	if (d.kind == DECAL_IMAGE)
 	{
 		TexImage[] images = prog.images.array_view();
@@ -1745,6 +1796,60 @@ fn Vec4f eval_decal_color(
 	}
 	float src_a = d.target_has_alpha ? c.w : 1.0f;
 	return { c.x, c.y, c.z, math::clamp(src_a * hit.weight, 0.0f, 1.0f) };
+}
+
+fn float eval_decal_scalar(
+	TexProgram* prog,
+	TexDecalDesc* d,
+	EvalCtx* ctx,
+	TexVmState* vm) @local
+{
+	DecalProjHit hit = eval_decal_projection(prog, d, ctx, vm);
+	if (!hit.active) return 0.0f;
+	return eval_decal_hit_scalar(prog, d, &hit, ctx, vm);
+}
+
+fn Vec4f eval_decal_color(
+	TexProgram* prog,
+	TexDecalDesc* d,
+	EvalCtx* ctx,
+	TexVmState* vm) @local
+{
+	DecalProjHit hit = eval_decal_projection(prog, d, ctx, vm);
+	if (!hit.active) return { 0.0f, 0.0f, 0.0f, 0.0f };
+	return eval_decal_hit_color(prog, d, &hit, ctx, vm);
+}
+
+fn Vec3f decal_normal_to_tangent_space(Vec3f dn, Vec3f surf_n_raw, DecalProjHit* hit) @local @inline
+{
+	Vec3f orig_n = kmath::vec3f_safe_norm(surf_n_raw);
+	if (orig_n.dot(orig_n) < 0.5f) orig_n = hit.front;
+
+	Vec3f n_mir = orig_n;
+	if (hit.flipped_x) n_mir.x = -n_mir.x;
+
+	// Parallel-transport the decal basis onto `n_mir` so flat normal maps preserve curved geometry.
+	float c = math::clamp(hit.front.dot(n_mir), -0.999f, 1.0f);
+	Vec3f v = hit.front.cross(n_mir);
+	float k = 1.0f / (1.0f + c);
+	Vec3f t_surf = kmath::vec3f_safe_norm(hit.right + v.cross(hit.right) + v.cross(v.cross(hit.right)) * k);
+	if (t_surf.dot(t_surf) < 0.5f) t_surf = hit.right;
+	Vec3f b_surf = kmath::vec3f_safe_norm(n_mir.cross(t_surf));
+	if (b_surf.dot(b_surf) < 0.5f) b_surf = hit.up;
+
+	Vec3f n_world = kmath::vec3f_safe_norm(t_surf * dn.x + b_surf * dn.y + n_mir * dn.z);
+	if (n_world.dot(n_world) < 0.5f) n_world = n_mir;
+	if (hit.flipped_x) n_world.x = -n_world.x;
+
+	Vec3f ref_up = math::abs(orig_n.y) < 0.99f ? (Vec3f){ 0.0f, 1.0f, 0.0f } : (Vec3f){ 1.0f, 0.0f, 0.0f };
+	Vec3f t_ref = kmath::vec3f_safe_norm(ref_up.cross(orig_n));
+	if (t_ref.dot(t_ref) < 0.5f) t_ref = { 1.0f, 0.0f, 0.0f };
+	Vec3f b_ref = kmath::vec3f_safe_norm(orig_n.cross(t_ref));
+
+	Vec3f tn = { n_world.dot(t_ref), n_world.dot(b_ref), math::max(0.05f, n_world.dot(orig_n)) };
+	tn = kmath::vec3f_safe_norm(tn);
+	if (tn.dot(tn) < 0.5f) return { 0.0f, 0.0f, 1.0f };
+	return tn;
 }
 
 fn float sample_spatial_buf_bilinear(float[] buf, uint w, uint h, float u, float v) @local @inline
@@ -3683,13 +3788,15 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				if (base_m <= 1e-6f) break;
 				if (layer.decal_idx < 0 || (sz)layer.decal_idx >= decals.len) break;
 				TexDecalDesc* dd = &decals[layer.decal_idx];
+				DecalProjHit hit = eval_decal_projection(self, dd, ctx, &vm);
+				if (!hit.active) break;
 
 				float w = 0.0f;
 				bool apply_color = false;
 				Vec3f decal_rgb = s.albedo;
 				if (dd.kind == DECAL_SCALAR)
 				{
-					float dm = math::clamp(eval_decal_scalar(self, dd, ctx, &vm), 0.0f, 1.0f);
+					float dm = math::clamp(eval_decal_hit_scalar(self, dd, &hit, ctx, &vm), 0.0f, 1.0f);
 					w = math::clamp(dm * base_m, 0.0f, 1.0f);
 					if (w <= 1e-6f) break;
 					if (layer.color_a.valid)
@@ -3701,7 +3808,7 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				}
 				else
 				{
-					Vec4f dc = eval_decal_color(self, dd, ctx, &vm);
+					Vec4f dc = eval_decal_hit_color(self, dd, &hit, ctx, &vm);
 					w = math::clamp(dc.w * base_m, 0.0f, 1.0f);
 					if (w <= 1e-6f) break;
 					decal_rgb = clamp_rgb({ dc.x, dc.y, dc.z });
@@ -3735,6 +3842,21 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				{
 					s.height += eval_scalar_ref(self, layer.bump, ctx, &vm, 0.0f) * w;
 				}
+				bool has_hmap = dd.height_img >= 0 && (sz)dd.height_img < images.len;
+				float h_luma = 0.5f;
+				float h_mid = 0.5f;
+				if (has_hmap)
+				{
+					Vec4f hc = images[dd.height_img].sample_bilinear_clamped(hit.u, 1.0f - hit.v);
+					h_luma = extract_color_channel(hc, 0);
+					float mid_v = eval_scalar_ref(self, layer.height_mid, ctx, &vm, 0.5f);
+					h_mid = math::is_finite(mid_v) ? mid_v : 0.5f;
+					float h_str = eval_scalar_ref(self, layer.height_strength, ctx, &vm, 0.08f);
+					if (math::is_finite(h_str))
+					{
+						s.height += (h_luma - h_mid) * h_str * w;
+					}
+				}
 				if (layer.detail_bump.valid)
 				{
 					s.detail_bump += eval_scalar_ref(self, layer.detail_bump, ctx, &vm, 0.0f) * w;
@@ -3743,6 +3865,37 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				{
 					float ao_v = math::clamp(eval_scalar_ref(self, layer.ao, ctx, &vm, s.ao), 0.0f, 1.0f);
 					s.ao = kmath::lerp_f(s.ao, ao_v, w);
+				}
+				if (has_hmap && layer.cavity_strength.valid)
+				{
+					float cav_str = eval_scalar_ref(self, layer.cavity_strength, ctx, &vm, 0.0f);
+					if (math::is_finite(cav_str) && cav_str > 0.0f)
+					{
+						float drop = math::max(0.0f, h_mid - h_luma) * cav_str * w;
+						if (drop > 0.0f)
+						{
+							s.ao = math::clamp(s.ao * math::clamp(1.0f - drop, 0.0f, 1.0f), 0.0f, 1.0f);
+						}
+					}
+				}
+				bool has_nmap = dd.normal_img >= 0 && (sz)dd.normal_img < images.len;
+				if (has_nmap || layer.normal_strength.valid)
+				{
+					float d_ns = math::clamp(eval_scalar_ref(self, layer.normal_strength, ctx, &vm, 1.0f), 0.0f, 8.0f);
+					s.normal_strength = kmath::lerp_f(s.normal_strength, d_ns, w);
+				}
+				if (has_nmap)
+				{
+					Vec4f nc = images[dd.normal_img].sample_bilinear_clamped(hit.u, 1.0f - hit.v);
+					Vec3f dn = decode_tangent_normal(nc, layer.normal_flip_y);
+					Vec3f tn = decal_normal_to_tangent_space(dn, ctx.normal, &hit);
+					Vec3f bn = s.has_tangent_normal ? s.tangent_normal : (Vec3f){ 0.0f, 0.0f, 1.0f };
+					s.tangent_normal = blend_tangent_normals(bn, tn, w);
+					s.has_tangent_normal = true;
+				}
+				else if (s.has_tangent_normal && (apply_color || has_hmap))
+				{
+					s.tangent_normal = blend_tangent_normals(s.tangent_normal, { 0.0f, 0.0f, 1.0f }, w);
 				}
 				if (layer.clearcoat.valid)
 				{

@@ -61,6 +61,7 @@ struct CsgTri @local
 	FaceSmoothMode smooth_mode;
 	float smooth_angle_deg;
 	float uv_weight;
+	RegionId region_id;
 	Vec3d normal;
 	double d;
 	double area2;
@@ -130,6 +131,7 @@ struct CsgSubTri @local
 	FaceSmoothMode smooth_mode;
 	float smooth_angle_deg;
 	float uv_weight;
+	RegionId region_id;
 	Vec3d normal;
 }
 
@@ -290,7 +292,8 @@ fn void csg_push_tri(
 	MatId mat,
 	FaceSmoothMode smooth_mode,
 	float smooth_angle_deg,
-	float uv_weight) @local
+	float uv_weight,
+	RegionId region_id) @local
 {
 	if (v0 == v1 || v1 == v2 || v2 == v0) return;
 	Vec3d p0 = pool.verts[v0];
@@ -312,6 +315,7 @@ fn void csg_push_tri(
 		.smooth_mode = smooth_mode,
 		.smooth_angle_deg = smooth_angle_deg,
 		.uv_weight = uv_weight,
+		.region_id = region_id,
 		.normal = n,
 		.d = n.dot(p0),
 		.area2 = area2,
@@ -327,12 +331,13 @@ fn void csg_triangulate_face(
 	FaceSmoothMode smooth_mode,
 	float smooth_angle_deg,
 	float uv_weight,
+	RegionId region_id,
 	List {CsgTri}* out) @local
 {
 	if (vids.len < 3) return;
 	if (vids.len == 3)
 	{
-		csg_push_tri(pool, out, vids[0], vids[1], vids[2], mat, smooth_mode, smooth_angle_deg, uv_weight);
+		csg_push_tri(pool, out, vids[0], vids[1], vids[2], mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
 		return;
 	}
 
@@ -375,7 +380,7 @@ fn void csg_triangulate_face(
 	{
 		for (sz k = 1; k + 1 < ring.len(); k++)
 		{
-			csg_push_tri(pool, out, ring[0].id, ring[k].id, ring[k + 1].id, mat, smooth_mode, smooth_angle_deg, uv_weight);
+			csg_push_tri(pool, out, ring[0].id, ring[k].id, ring[k + 1].id, mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
 		}
 		return;
 	}
@@ -444,13 +449,13 @@ fn void csg_triangulate_face(
 		uint a = ring[(best + n - 1) % n].id;
 		uint b = ring[best].id;
 		uint c = ring[(best + 1) % n].id;
-		csg_push_tri(pool, out, a, b, c, mat, smooth_mode, smooth_angle_deg, uv_weight);
+		csg_push_tri(pool, out, a, b, c, mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
 		ring.remove_at(best);
 	}
 
 	if (ring.len() == 3)
 	{
-		csg_push_tri(pool, out, ring[0].id, ring[1].id, ring[2].id, mat, smooth_mode, smooth_angle_deg, uv_weight);
+		csg_push_tri(pool, out, ring[0].id, ring[1].id, ring[2].id, mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
 	}
 }
 
@@ -490,7 +495,7 @@ fn List {CsgTri} csg_triangulate_mesh(
 		FaceSmoothMode sm;
 		float sa;
 		m.resolve_face_shading(sf, dst_smooth, dst_angle, &sm, &sa);
-		csg_triangulate_face(pool, clean.array_view(), sf.material, sm, sa, sf.uv_weight, &tris);
+		csg_triangulate_face(pool, clean.array_view(), sf.material, sm, sa, sf.uv_weight, sf.region_id, &tris);
 	}
 
 	return tris;
@@ -1365,6 +1370,7 @@ fn void? csg_retriangulate_mesh(
 				.smooth_mode = t.smooth_mode,
 				.smooth_angle_deg = t.smooth_angle_deg,
 				.uv_weight = t.uv_weight,
+				.region_id = t.region_id,
 				.normal = t.normal,
 			});
 			continue;
@@ -1509,6 +1515,7 @@ fn void? csg_retriangulate_mesh(
 				.smooth_mode = t.smooth_mode,
 				.smooth_angle_deg = t.smooth_angle_deg,
 				.uv_weight = t.uv_weight,
+				.region_id = t.region_id,
 				.normal = t.normal,
 			});
 		}
@@ -1846,6 +1853,7 @@ fn PolyMesh? csg_boolean_attempt(
 	out.smooth_shading = a.smooth_shading;
 	out.smooth_angle_deg = a.smooth_angle_deg;
 	out.pivot = a.pivot;
+	out.copy_regions_from(a);
 
 	uint[] remap = alloc::new_array(tmem, uint, pool.verts.len());
 	foreach (&r : remap) *r = uint::max;
@@ -1861,7 +1869,7 @@ fn PolyMesh? csg_boolean_attempt(
 			if (remap[gid] == uint::max) remap[gid] = out.add_vert(pool.verts[gid]);
 			tri[k] = remap[gid];
 		}
-		out.add_face(tri[..], st.mat, st.smooth_mode, st.smooth_angle_deg, st.uv_weight);
+		out.add_face(tri[..], st.mat, st.smooth_mode, st.smooth_angle_deg, st.uv_weight, st.region_id);
 	}
 
 	foreach (st : sub_b)
@@ -1876,13 +1884,14 @@ fn PolyMesh? csg_boolean_attempt(
 			if (remap[gid] == uint::max) remap[gid] = out.add_vert(pool.verts[gid]);
 			tri[k] = remap[gid];
 		}
+		RegionId mapped_rid = out.remap_region_from(b, st.region_id);
 		if (flip)
 		{
-			out.add_face({ tri[0], tri[2], tri[1] }, st.mat, st.smooth_mode, st.smooth_angle_deg, st.uv_weight);
+			out.add_face({ tri[0], tri[2], tri[1] }, st.mat, st.smooth_mode, st.smooth_angle_deg, st.uv_weight, mapped_rid);
 		}
 		else
 		{
-			out.add_face(tri[..], st.mat, st.smooth_mode, st.smooth_angle_deg, st.uv_weight);
+			out.add_face(tri[..], st.mat, st.smooth_mode, st.smooth_angle_deg, st.uv_weight, mapped_rid);
 		}
 	}
 

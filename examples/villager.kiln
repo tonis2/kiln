@@ -1,35 +1,28 @@
-# Stylized Medieval Villager — Unified Low-Poly Character Kit Showcase
-# Native Y-up, meters. 100% polygonal, ~1.80 m tall (~7.2 heads), soft painterly materials.
+# Stylized Medieval Villager — Next-Gen 3D Character Kit Showcase
+# Native Y-up, meters. Watertight all-quad anatomical base with 3D orbital eyes & lips,
+# articulated 5-finger hands, surface-extracted garments with sculpted cloth folds, and fitted hair.
 
 import "std/anatomy.kiln"
 import "std/characters.kiln"
 
-# --- Proportions & Head Anchor ---
+# --- Proportions & Facial Coordinates ---
 _h = 1.80
-_hs = humanoid_head_scale(height=_h, head_scale=1.0)
-_head_y = humanoid_head_y(height=_h, head_scale=1.0)
-_head_z = 0.008
-_eye_y = _head_y + 0.008 * _hs
 
-# --- Soft Painterly Stylized RPG Materials ---
+# --- Soft Painterly & Wet 3D Anatomical Materials ---
 material villager_skin = painted_skin(base="#dda985", blush="#c86b5e", shadow="#8a5646", seed=3)
-  | paint_face(
-      eye_pos=(0.038 * _hs, _eye_y, _head_z + 0.098 * _hs),
-      eye_radius=0.019 * _hs,
-      iris_color="#3b6b4c",
-      brow_color="#3b2517",
-      cheek_color="#cb6d5e",
-      lip_color="#a35b52"
-    )
-
+material villager_brows = painted_hair(base="#4f3320", root="#321e11", tip="#6e4b32", seed=5)
+material villager_lips = lip_mat(color="#ad625a", rough=0.58)
+material villager_sclera = eye_sclera_mat()
+material villager_iris = eye_iris_mat(color="#3b6b4c", limbal="#1c2e22")
+material villager_pupil = eye_pupil_mat()
 material villager_hair = painted_hair(base="#603e26", root="#3b2415", tip="#845a3c", seed=5)
 
 material tunic_cloth = painted_cloth(
   color="#455f44",
   shadow="#293a2a",
   trim_color="#c6a562",
-  trim_y=0.742,
-  trim_h=0.032,
+  trim_y=0.985,
+  trim_h=0.022,
   seed=7
 )
 
@@ -37,26 +30,57 @@ material trouser_cloth = painted_cloth(color="#4a3e34", shadow="#2c241e", rough=
 material leather = painted_leather(color="#684327", edge="#8d613e", shadow="#382213", seed=13)
 material brass = pbr(color="#c49a45", rough=0.34, metal=0.88)
 
-# --- Clean Polygonal Character Assembly (Zero Hidden Inner Walls) ---
-_body = humanoid_body(
+# --- Seamless 3D Anatomical Character Base (3D Eyes, Lips, 5-Finger Hands) ---
+_body_raw = humanoid_base(
   height=_h,
-  shoulder_w=0.42,
-  waist_w=0.28,
+  build=0.12,
   pose="apose",
-  tunic_len=0.28,
-  sleeve_len=0.44,
-  collar="vneck",
-  skin_mat=villager_skin,
-  cloth_mat=tunic_cloth,
-  trouser_mat=trouser_cloth,
-  boot_mat=leather
+  hand_curl=0.24,
+  hand_spread=0.14,
+  thumb_curl=0.18,
+  brow=0.42,
+  eye_tilt=2.0,
+  nose_len=1.0,
+  lip_fullness=1.05,
+  ear_style="human",
+  include_eyes=true,
+  subdivs=1
 )
 
-_hair = hair_short(scale=_hs) | move(0, _head_y, _head_z) | mat(villager_hair)
+_body = _body_raw
+  | mat(villager_skin)
+  | mat(villager_brows, faces=by_tag("brows"))
+  | mat(villager_lips, faces=by_tag("lips"))
+  | mat(villager_sclera, faces=by_tag("eye_sclera"))
+  | mat(villager_iris, faces=by_tag("eye_iris"))
+  | mat(villager_pupil, faces=by_tag("eye_pupil"))
+
+# --- Surface-Extracted Fitted Garments & Sculpted Cloth Folds ---
+_tunic = fitted_garment(_body_raw, region="chest|abdomen|upper_arm", offset=0.0055, thickness=0.0050, border_smooth=2, flare=0.003)
+  | sculpt_crease(
+      spline([(0.055, 1.005, 0.108), (0.048, 1.055, 0.114), (0.036, 1.115, 0.118)], segs=8),
+      depth=0.0035, radius=0.022, pinch=0.35, mirror_x=true
+    )
+  | sculpt_crease(
+      spline([(0.105, 1.010, 0.088), (0.110, 1.065, 0.086), (0.100, 1.135, 0.090)], segs=8),
+      depth=0.0030, radius=0.020, pinch=0.30, mirror_x=true
+    )
+  | smooth(48)
+  | mat(tunic_cloth)
+
+_trousers = fitted_garment(_body_raw, region="pelvis|thigh", offset=0.0045, thickness=0.0045, border_smooth=3, flare=0.002)
+  | mat(trouser_cloth)
+
+_boots = fitted_garment(_body_raw, region="shin|foot", offset=0.0070, thickness=0.0060, border_smooth=3, flare=0.006)
+  | mat(leather)
+
+_hair = fitted_hair_short(_body_raw)
+  | mat(villager_hair)
+
 _belt = lp_belt(
-  y=1.00, rx=0.145, rz=0.112, h=0.054, thick=0.018,
+  y=1.00, rx=0.160, rz=0.128, h=0.054, thick=0.020,
   buckle=true, pouch=true,
   strap_mat=leather, buckle_mat=brass
 )
 
-villager = merge([_body, _hair, _belt]) | ground()
+villager = merge([_body, _trousers, _tunic, _boots, _hair, _belt]) | ground()

@@ -49,6 +49,17 @@ Curve evaluators return lists of 3-tuples `(x, y, z)` directly consumable by `sw
 | `lathe(profile, segs=32, angle=360, axis=y)` | Revolve 2D `(radius, height)` profile list around `axis` |
 | `loft(sections, closed_caps=true, closed_loop=false, axis=y)` | Loft 2D sections `[(h0, pts2d_0), ...]` along `axis`, or 3D rings `[pts3d_0, ...]` (auto-resampled and twist-aligned) |
 | `sweep(profile, path, scale_end=1.0, twist=0.0, closed=false)` | Sweep a 2D closed profile along a 3D path using twist-free Bishop frames |
+| `tube(sections, segs=8, ...)` | Sweep variable-radius 3D spine stations `[((x,y,z), r_or_rxry), ...]` with `cap="flat\|dome\|point"` |
+| `skin_tree(nodes, subdivs=0, limb_segments=1, uv_weight=0.0)` | Build a watertight all-quad branching B-Mesh from skeleton nodes `(pos, r)`, `(name, pos, r)`, or `(name, pos, r, parent[, tag[, roll_deg]])` (`segs=` alias) |
+
+```python
+branch = skin_tree([
+  ("root", (0.0, 0.0, 0.0), (0.05, 0.04, 0.05)),
+  ("mid",  (0.0, 0.25, 0.0), 0.035, "root"),
+  ("fork_a", (0.12, 0.45, 0.0), 0.022, "mid", "twig"),
+  ("fork_b", (-0.10, 0.42, 0.04), 0.020, "mid", "twig")
+], subdivs=1, limb_segments=2)
+```
 
 ## Topology & Surface Modifiers
 
@@ -63,8 +74,23 @@ Curve evaluators return lists of 3-tuples `(x, y, z)` directly consumable by `sw
 | `subsurf(levels=1, crease=false, angle=45.0)` | Catmull-Clark subdivision (`crease=true` keeps edges `>= angle` sharp) |
 | `subdivide(levels=1)` | Linear midpoint/centroid quad subdivision (`0..4` levels) |
 | `cull_contacts([other], [eps=0.002])` | Drop faces 100% covered by flush opposite-facing opaque faces of `other` (mesh, part name, or list) or disconnected internal shells |
+| `tag(name, faces=all)` | Assign a semantic face region tag (`region()` alias; clear with `""`) selectable via `by_tag(pattern_or_list)` (`by_region()` alias) |
+| `extract(faces=all, offset=0.006, thickness=0.004, border_smooth=2, flare=0.0, solid=true)` | Extract and solidify a surface-conforming garment/armor shell from selected faces (`region=`/`tag=` shorthand supported) |
+| `shrinkwrap(target, offset=0.004, mode="nearest\|normal", faces=all, blend=1.0)` | Conform vertices onto a target mesh or scene part name with smooth `blend` and surface `offset` |
 | `smooth(angle=35)` / `flat()` | Set crease-angle smooth shading or flat shading |
 | `mat(name, faces=...)` / `color(hex, faces=...)` | Whole-mesh or per-face material assignment |
+
+### Named Face Regions & Fitted Garments
+
+Use `tag()` and `by_tag()` (accepting exact names, `"a|b*"` wildcards, or lists `["chest", "abdomen"]`) to target materials, subdivision weights, or `extract()` garment shells cleanly onto any character or prop surface:
+
+```python
+cuirass = body
+  | extract(by_tag(["chest", "abdomen"]), offset=0.006, thickness=0.005, border_smooth=3, flare=0.006)
+  | mat(steel)
+
+hood = sphere(0.22) | shrinkwrap(head, offset=0.004, mode="nearest", blend=0.9)
+```
 
 ## Deformers
 
@@ -151,4 +177,33 @@ boulder = sdf_ellipsoid(0.6, 0.45, 0.5)
   | sdf_mesh(res=56)
   | decimate(target_tris=900)
   | ground()
+```
+
+## Parametric 3D Anatomical Bases
+
+`kiln` provides built-in all-quad, watertight 2-manifold anatomical bases with concentric facial edge loops, integrated 3D eyeballs, articulated 5-finger hands, UV priority weights (`3.5` on faces), and tagged regions ready for per-tag shaders and `extract()` garments:
+
+| Constructor | Tagged Regions & Key Sliders |
+|---|---|
+| `head_base(scale=1, jaw_w=1, chin=0, cheekbones=0, brow=0.35, eye_size=1, eye_spacing=1, eye_tilt=2, eye_depth=0, nose_len=1, nose_w=1, nose_bridge=0, lip_fullness=1, mouth_w=1, ear_style="human\|pointed\|goblin", ear_scale=1, cranium=1, neck_thick=1, include_eyes=true, subdivs=1)` | Tags: `"face"`, `"brows"`, `"nose"`, `"lips"`, `"eyelids"`, `"ears"`, `"scalp"`, `"neck"`, plus optional 3D eyeball shells `"eye_sclera"`, `"eye_iris"`, `"eye_pupil"` |
+| `hand_base(scale=1, side="right\|left"\|1\|-1, curl=0.22, spread=0.15, thumb_curl=0.18, finger_len=1, thick=1, subdivs=1)` | Tags: `"wrist"`, `"palm"`, `"thumb"`, `"index"`, `"middle"`, `"ring"`, `"pinky"` |
+| `humanoid_base(height=1.80, build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=0.42, waist_w=0.28, hip_w=0.32, limb_thick=1, pose="apose\|tpose\|relaxed", hand_curl=0.22, hand_spread=0.15, thumb_curl=0.18, subdivs=1, ...head kwargs)` | Single seamless body welded to head and 5-finger hands, grounded at `y = 0`; body tags `"chest"`, `"abdomen"`, `"pelvis"`, `"upper_arm"`, `"forearm"`, `"thigh"`, `"shin"`, `"foot"` plus all head & hand tags |
+
+## 2D Depth Relief & Localized Sculpt Brushes
+
+Refine organic meshes or emboss 2D height maps directly into mesh vertices while preserving watertight topology and region tags:
+
+| Operator | Description |
+|---|---|
+| `displace_proj(path, pos=(0,0,0), dir=(0,0,1), up=(0,1,0), size=(0.2,0.2), depth=0.02, reach=0.2, mid=0.5, blur=1, normal_falloff=0.30, border_fade=0.12, mode="dir\|normal", mirror_x=false, layer=0, subdivs=0, faces=all)` | Orthographically project a 2D grayscale/alpha PNG/JPEG/KTX2 height map onto mesh vertices (`mid` = neutral height, `normal_falloff` prevents side-cliff stretching, `border_fade` feathers edges); shares exact projection coordinates with `decal_proj` |
+| `sculpt_grab(at, delta, radius=0.08, mirror_x=false, subdivs=0, faces=all)` | Smooth falloff pull/push brush centered at `at` shifted by `delta` |
+| `sculpt_inflate(at, amount=0.01, radius=0.06, mirror_x=false, subdivs=0, faces=all)` | Push or pinch vertices locally along area-weighted surface normals |
+| `sculpt_crease(path, depth=0.005, radius=0.015, pinch=0.4, mirror_x=false, subdivs=0, faces=all)` | Carve a pinched groove or cloth/hair fold along a 3D `spline(...)` / `bezier(...)` polyline |
+| `sculpt_smooth(at=(0,0,0), radius=0, strength=0.5, iters=3, mirror_x=false, faces=all)` | Volume-preserving Taubin smoothing (`radius <= 0` smooths globally across `faces`) |
+
+```python
+armor = body
+  | extract(by_tag("chest|abdomen"), offset=0.006, thickness=0.005, border_smooth=3)
+  | displace_proj("crest_depth.png", pos=(0, 1.30, 0.14), size=(0.20, 0.20), depth=0.015, mode="normal", subdivs=2)
+  | sculpt_crease(spline([(0.05, 1.02, 0.11), (0.04, 1.12, 0.12)], segs=8), depth=0.003, radius=0.02, mirror_x=true)
 ```

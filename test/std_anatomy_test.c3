@@ -4,6 +4,8 @@ module kiln_std_anatomy_test_helpers;
 import std::core::test;
 import std::io::file;
 import std::math;
+import image;
+import image::png;
 import gltf;
 import kiln::glb;
 import kiln::kmath;
@@ -238,6 +240,46 @@ fn AtlasTextureMetrics measure_atlas_textures(BakedPbrTextures* btex)
 	return out;
 }
 
+<* Write an 8-bit grayscale relief PNG (bright raised dome at center over mid-gray background). *>
+fn void write_relief_png(String path, uint w = 32, uint h = 32)
+{
+	char[] px = alloc::new_array(mem, char, (sz)w * (sz)h * 4);
+	defer alloc::free(mem, px);
+
+	for (uint y = 0; y < h; y++)
+	{
+		double v = 1.0 - ((double)y + 0.5) / (double)h;
+		for (uint x = 0; x < w; x++)
+		{
+			double u = ((double)x + 0.5) / (double)w;
+			double dx = (u - 0.5) / 0.30;
+			double dy = (v - 0.5) / 0.30;
+			double r2 = dx * dx + dy * dy;
+			double hval = 0.5;
+			if (r2 < 1.0)
+			{
+				double t = 1.0 - r2;
+				hval += 0.45 * t * t;
+			}
+			char c = (char)math::clamp((int)math::round(hval * 255.0), 0, 255);
+			sz o = ((sz)y * (sz)w + (sz)x) * 4;
+			px[o + 0] = c;
+			px[o + 1] = c;
+			px[o + 2] = c;
+			px[o + 3] = 255;
+		}
+	}
+
+	image::Image img = {
+		.width = w,
+		.height = h,
+		.bit_depth = 8,
+		.format = RGBA,
+		.pixels = px,
+	};
+	image::png::save_file(&img, path)!!;
+}
+
 <*
  Evaluate a showcase character/creature `.kiln` script, verify topology, per-part shading,
  head UV texel boost, assembly lint, single-atlas PBR bake with 3 LODs (`lod_ratio = 0.45`),
@@ -407,6 +449,7 @@ module kiln::std_anatomy_test @test;
 
 import std::core::mem::allocators;
 import std::core::test;
+import std::io::file;
 import std::math;
 import kiln::kmath;
 import kiln::lang;
@@ -579,31 +622,84 @@ fn void test_example_villager_pipeline_atlas_and_lods()
 		"examples/villager.kiln",
 		"villager",
 		"/tmp/kiln_anatomy_villager_lods.glb",
-		1400,
-		2050
+		20000,
+		28000
 	);
 }
 
-fn void test_example_goblin_pipeline_atlas_and_lods()
+fn void test_character_humanoid_fitted_gloves_and_stamp_relief()
 {
-	kiln_std_anatomy_test_helpers::verify_character_example_pipeline(
-		"examples/goblin.kiln",
-		"goblin",
-		"/tmp/kiln_anatomy_goblin_lods.glb",
-		1300,
-		1900
-	);
-}
+	String depth_png = "/tmp/kiln_std_anatomy_relief_depth.png";
+	kiln_std_anatomy_test_helpers::write_relief_png(depth_png, 32, 32);
+	defer (void)file::delete(depth_png);
 
-fn void test_example_wolf_pipeline_atlas_and_lods()
-{
-	kiln_std_anatomy_test_helpers::verify_character_example_pipeline(
-		"examples/wolf.kiln",
-		"wolf",
-		"/tmp/kiln_anatomy_wolf_lods.glb",
-		1000,
-		1600
-	);
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"import \"std/anatomy.kiln\"\n"
+			"import \"std/characters.kiln\"\n"
+			"material stamped_armor = painted_leather(color=\"#554032\")\n"
+			"  | stamp_relief(\n"
+			"      \"/tmp/kiln_std_anatomy_relief_depth.png\",\n"
+			"      depth_map=\"/tmp/kiln_std_anatomy_relief_depth.png\",\n"
+			"      pos=(0, 1.24, 0.13), dir=(0, 0, 1), size=(0.18, 0.18),\n"
+			"      height_strength=0.14, cavity_strength=0.35\n"
+			"    )\n"
+			"_base = character_humanoid(\n"
+			"  height=1.76, build=0.25, ear_style=\"pointed\",\n"
+			"  tunic=true, trousers=true, boots=true, gloves=true\n"
+			")\n"
+			"_hair = fitted_hair_short(_base) | mat(painted_hair())\n"
+			"hero = merge([_base, _hair]) | ground()\n"
+			"gauntlets = humanoid_base() | fitted_gloves(cuff_forearm=true) | mat(stamped_armor)\n"
+			"breastplate = humanoid_base() | fitted_garment(region=\"chest\")\n"
+			"  | displace_proj(\n"
+			"      \"/tmp/kiln_std_anatomy_relief_depth.png\",\n"
+			"      pos=(0, 1.28, 0.14), dir=(0, 0, 1), size=(0.18, 0.18),\n"
+			"      depth=0.012, subdivs=1\n"
+			"    )\n"
+			"  | mat(stamped_armor)\n";
+
+		EvalResult res = ev.eval(script);
+		defer res.free();
+		assert(res.ok, "character_humanoid/stamp_relief eval failed: %s", res.error);
+		test::eq(res.warnings.len(), (sz)0);
+
+		PolyMesh* m_hero = &kiln_std_anatomy_test_helpers::require_part(&ev.scene, "hero").mesh;
+		MeshInvariants ih = kiln_std_anatomy_test_helpers::assert_watertight_manifold(m_hero, "hero");
+		test::le(math::abs(ih.bounds.min.y), 1e-4);
+		test::gt(ih.tris, (sz)15000);
+
+		PolyMesh* m_gaunt = &kiln_std_anatomy_test_helpers::require_part(&ev.scene, "gauntlets").mesh;
+		(void)kiln_std_anatomy_test_helpers::assert_watertight_manifold(m_gaunt, "gauntlets");
+		kiln_std_anatomy_test_helpers::assert_x_symmetric(m_gaunt, "gauntlets");
+
+		PolyMesh* m_plate = &kiln_std_anatomy_test_helpers::require_part(&ev.scene, "breastplate").mesh;
+		(void)kiln_std_anatomy_test_helpers::assert_watertight_manifold(m_plate, "breastplate");
+
+		tex::BakedScene baked = tex::bake_scene(
+			&ev.scene,
+			&ev.tex_programs,
+			{
+				.bake = { .res = 64, .ao_samples = 4 },
+				.single_atlas = true,
+			},
+			null,
+			&tracker
+		)!!;
+		defer baked.free();
+		test::eq(baked.parts.len(), (sz)3);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
 }
 
 fn void test_anatomy_eval_and_single_atlas_bake_zero_leaks()

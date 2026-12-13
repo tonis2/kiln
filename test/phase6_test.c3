@@ -59,15 +59,17 @@ macro void p6_eval_example(Evaluator* ev, String script_path)
 
 fn void test_all_examples_evaluate_clean_and_manifold()
 {
-	String[8] examples = {
-		"examples/crate.kiln",
-		"examples/sword.kiln",
-		"examples/pillar.kiln",
+	String[10] examples = {
+		"examples/airlock.kiln",
+		"examples/diving_helmet.kiln",
 		"examples/flange.kiln",
 		"examples/golem.kiln",
-		"examples/torii.kiln",
-		"examples/airlock.kiln",
+		"examples/pillar.kiln",
+		"examples/storm_lantern.kiln",
 		"examples/temple.kiln",
+		"examples/torii.kiln",
+		"examples/treasure_chest.kiln",
+		"examples/villager.kiln",
 	};
 
 	foreach (script_path : examples)
@@ -169,14 +171,14 @@ fn void test_spec_topics_progressive_token_budgets()
 
 fn void test_glb_merged_and_collider_export_all_examples()
 {
-	// 1. `examples/crate.kiln`: merged single-mesh export with BOX implicit collider.
+	// 1. `examples/treasure_chest.kiln`: merged single-mesh export with BOX implicit collider.
 	{
 		Evaluator ev;
 		ev.init(mem);
 		defer ev.free();
-		p6_eval_example(&ev, "examples/crate.kiln");
+		p6_eval_example(&ev, "examples/treasure_chest.kiln");
 
-		String path = "/tmp/kiln_p6_crate_merged_box.glb";
+		String path = "/tmp/kiln_p6_chest_merged_box.glb";
 		defer (void)file::delete(path);
 
 		GlbExportStats stats = glb::export_glb(
@@ -241,14 +243,14 @@ fn void test_glb_merged_and_collider_export_all_examples()
 		test::eq(st_mesh.collider_meshes, (sz)0);
 	}
 
-	// 3. `examples/sword.kiln` (merged + CONVEX) and `examples/pillar.kiln` (multi-part + BOX).
+	// 3. `examples/storm_lantern.kiln` (merged + CONVEX) and `examples/pillar.kiln` (multi-part + BOX).
 	{
 		Evaluator ev;
 		ev.init(mem);
 		defer ev.free();
-		p6_eval_example(&ev, "examples/sword.kiln");
+		p6_eval_example(&ev, "examples/storm_lantern.kiln");
 
-		String path = "/tmp/kiln_p6_sword_merged_convex.glb";
+		String path = "/tmp/kiln_p6_lantern_merged_convex.glb";
 		defer (void)file::delete(path);
 
 		GlbExportStats stats = glb::export_glb(

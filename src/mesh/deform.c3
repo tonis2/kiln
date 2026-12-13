@@ -141,6 +141,7 @@ fn PolyMesh subdivide_linear_once(PolyMesh* src, Allocator allocator) @local => 
 	out.smooth_shading = src.smooth_shading;
 	out.smooth_angle_deg = src.smooth_angle_deg;
 	out.pivot = src.pivot;
+	out.copy_regions_from(src);
 
 	if (src.verts.len() == 0 || src.faces.len() == 0) return out;
 
@@ -234,6 +235,7 @@ fn PolyMesh subdivide_linear_once(PolyMesh* src, Allocator allocator) @local => 
 				.smooth_mode = f.smooth_mode,
 				.smooth_angle_deg = f.smooth_angle_deg,
 				.uv_weight = f.uv_weight,
+				.region_id = f.region_id,
 			});
 		}
 	}

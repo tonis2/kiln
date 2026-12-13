@@ -1,13 +1,15 @@
 # Standard Library Catalog (`std/`)
 
-`kiln` ships with 22 parametric, watertight 2-manifold geometry macros (`std/hardware.kiln`, `std/arch.kiln`, `std/organic.kiln`) and 15 procedural mask & smart-material shader macros (`std/masks.kiln`, `std/materials.kiln`) — 37 macros total. All geometry dimensions are in native right-handed **Y-up** meters.
+`kiln` ships with parametric, watertight 2-manifold geometry macros (`std/hardware.kiln`, `std/arch.kiln`, `std/organic.kiln`, `std/anatomy.kiln`) and procedural mask & smart-material shader macros (`std/masks.kiln`, `std/materials.kiln`, `std/characters.kiln`). All geometry dimensions are in native right-handed **Y-up** meters.
 
 ```python
 import "std/hardware.kiln"
 import "std/arch.kiln"
 import "std/organic.kiln"
+import "std/anatomy.kiln"
 import "std/masks.kiln"
 import "std/materials.kiln"
+import "std/characters.kiln"
 ```
 
 ---
@@ -161,4 +163,75 @@ material weathered_hull = pbr(color="#4a5d4e", rough=0.44, metal=0.18)
   | smart_rust(amount=0.42, drips_amt=0.50)
   | smart_grime(amount=0.40, reach=0.25)
 material statue = smart_aged_bronze(patina=0.58, wear=0.55)
+```
+
+---
+
+## `std/anatomy.kiln` (3D Characters, Fitted Garments & Low-Poly Kit)
+
+Surface-conforming garment extractors, fitted hair, and full 3D character builders built over `humanoid_base(...)`, alongside backward-compatible modular low-poly humanoid and quadruped builders.
+
+### Next-Gen 3D Character & Fitted Garment Helpers
+
+| Macro & Signature | Behavior |
+|---|---|
+| `character_humanoid(height=1.80, build=0, heavy=0, feminine=0, pose="apose", ear_style="human", skin_color="#dda985", lip_color="#ad625a", iris_color="#3b6b4c", tunic=false, trousers=false, boots=false, gloves=false, ...)` | Wraps `humanoid_base(...)` with automatic `painted_skin`, `lip_mat` on `by_tag("lips")`, wet clearcoat 3D eyeball shaders (`eye_sclera_mat`, `eye_iris_mat`, `eye_pupil_mat`), and optional surface-extracted tunic, trousers, boots, and 5-finger gloves |
+| `fitted_garment(body, region="chest\|abdomen", offset=0.006, thickness=0.005, border_smooth=3, flare=0.010, solid=true)` | Pipeable wrapper around `extract(by_tag(region), ...)` producing watertight conforming clothing/armor shells |
+| `fitted_gloves(body, offset=0.0025, thickness=0.0025, cuff_forearm=false, border_smooth=2)` | Extracts articulated 5-finger gloves from `"wrist\|palm\|thumb\|index\|middle\|ring\|pinky"` (or including `"forearm"` when `cuff_forearm=true`) |
+| `fitted_hair_short(body, offset=0.0015, thickness=0.0085)` | Extracts a hair shell from `by_tag("scalp")` and sculpts crown volume, fringe, and strand grooves via `sculpt_inflate`/`sculpt_grab`/`sculpt_crease` so hair fits any `head_scale` or `cranium` morph with zero clipping |
+
+### Modular Low-Poly Character & Creature Builders (Legacy Kit)
+
+| Macro & Signature | Geometry & Orientation |
+|---|---|
+| `stylized_head(scale=1.0, jaw_w=1.0, brow=0.5, nose_len=1.0, ear_style="human")` | Sculpted faceted stylized head with `uv_weight(3.5)` and `"human"`, `"pointed"`, or `"goblin"` ears |
+| `humanoid_body(height=1.80, head_scale=1.0, shoulder_w=0.42, waist_w=0.28, limb_thick=1.0, pose="tpose", ...)` | Clothed low-poly humanoid grounded at `y = 0` (`humanoid_torso`, `humanoid_arms`, `humanoid_legs`, `humanoid_head_scale`, `humanoid_head_y` also exported individually) |
+| `lp_hand(scale=1.0, side=1)` / `lp_boot(h=0.36, foot_len=0.25, scale=1.0, cuff=true)` | Stylized low-poly mitten hand and cuffed leather boot grounded at `y = 0` |
+| `lp_belt(y=1.00, rx=0.148, rz=0.112, h=0.056, thick=0.018, buckle=true, pouch=false, ...)` | Fitted leather belt with 3D open-frame metallic buckle and optional angled hip pouch |
+| `hair_short(scale=1.0)` / `hair_bob(scale=1.0)` / `hair_hood(scale=1.0)` / `iron_helmet(scale=1.0, nasal=true)` | Faceted modular hair shells, cloth hood, and spangenhelm centered in `stylized_head` local coordinates |
+| `quadruped_body(shoulder_h=0.80, length=1.30, chest_d=1.0, muzzle_len=1.0, ear_h=0.15, tail_len=0.52, ...)` | Faceted X-symmetric quadruped (wolf, hound, boar, mount) grounded at `y = 0`, facing `+Z` |
+
+---
+
+## `std/characters.kiln` (3D Eyes, Lips, Relief Stamping & Painterly Shaders)
+
+PBR shaders for 3D character bases, 2D relief decal stamping, and stylized hand-painted RPG materials.
+
+### 3D Eye, Lip & Relief Stamping Helpers
+
+| Macro & Signature | Shader Output |
+|---|---|
+| `eye_sclera_mat(color="#f4f0e8", shadow="#c9beb4")` | Warm wet 3D eyeball sclera shader for `by_tag("eye_sclera")` with cavity shadow and `clearcoat(0.75, rough=0.05)` |
+| `eye_iris_mat(color="#3b6b4c", limbal="#1c2e22")` | Wet 3D iris shader for `by_tag("eye_iris")` with procedural fiber/streak depth, limbal ring, `ior(1.40)`, and `clearcoat(0.95, rough=0.03)` |
+| `eye_pupil_mat()` | Deep glossy black pupil shader (`#0c0b10`, `rough=0.05`, `clearcoat(0.98, rough=0.02)`) for `by_tag("eye_pupil")` |
+| `lip_mat(color="#ad625a", rough=0.58)` | Soft-satin vermilion shader with crevice darkening for `by_tag("lips")` |
+| `stamp_relief(base, albedo_map, depth_map="", pos=(0,0,0), dir=(0,0,1), up=(0,1,0), size=(0.20,0.24), height_strength=0.10, cavity_strength=0.35, border_fade=0.15, normal_falloff=0.30, mirror_x=false, depth=0.25)` | Pipeable wrapper around `decal_proj` pairing albedo + `height_map` + `border_fade` + `normal_falloff` with geometry `displace_proj` |
+
+### Painterly & Organic Character Shaders
+
+| Macro & Signature | Shader Output |
+|---|---|
+| `painted_skin(base="#dda985", blush="#c86b5e", shadow="#8a5646", ...)` | Soft matte hand-painted skin with broad mottling, sky-lit bent-normal lift, blush, and crevice warmth |
+| `painted_cloth(color="#4a634c", shadow="#2d3e30", trim_color="#c6a96b", trim_y=0.0, trim_h=0.0, ...)` | Hand-painted linen/wool with vertical tonal shading, fold edge wear, and optional world-Y trim band |
+| `painted_leather(color="#684327", edge="#8a5e3b", shadow="#382213", ...)` | Warm matte-satin leather with burnished edge wear and crevice AO |
+| `painted_hair(base="#5a3a24", root="#362113", tip="#7a5236", ...)` / `painted_fur(...)` | Stylized anisotropic strand hair and dorsal-to-belly painted creature fur |
+| `smart_skin(...)` / `smart_cloth(...)` / `smart_fur(...)` | Higher-frequency micro-detail skin, woven cloth, and fiber-tuft fur shaders |
+| `paint_eye(...)` / `paint_face(...)` | Projected 2D SDF facial & eye overlays for low-poly stylized heads |
+
+### Example
+
+```python
+import "std/anatomy.kiln"
+import "std/characters.kiln"
+
+material stamped_steel = pbr(color="#73808e", rough=0.32, metal=0.84)
+  | stamp_relief("crest_albedo.png", depth_map="crest_depth.png", pos=(0, 1.30, 0.14), size=(0.20, 0.20), height_strength=0.22)
+
+_hero = character_humanoid(height=1.80, tunic=true, trousers=true, boots=true, gloves=true)
+_hair = fitted_hair_short(_hero) | mat(painted_hair())
+_crest_plate = fitted_garment(_hero, region="chest", offset=0.012, thickness=0.005)
+  | displace_proj("crest_depth.png", pos=(0, 1.30, 0.14), size=(0.20, 0.20), depth=0.015, mode="normal", subdivs=2)
+  | mat(stamped_steel)
+
+knight = merge([_hero, _hair, _crest_plate]) | ground()
 ```

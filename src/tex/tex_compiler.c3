@@ -3341,6 +3341,79 @@ struct DecalProjArgs @local
 	lang::ExprId depth_id;
 	lang::ExprId mirror_id;
 	lang::ExprId layer_id;
+	lang::ExprId border_fade_id;
+	lang::ExprId normal_falloff_id;
+	lang::ExprId height_map_id;
+	lang::ExprId normal_map_id;
+}
+
+fn DecalProjArgs default_decal_proj_args(lang::ExprId source_id = lang::NO_EXPR) @local @inline
+{
+	return {
+		.source_id = source_id,
+		.pos_id = lang::NO_EXPR,
+		.dir_id = lang::NO_EXPR,
+		.up_id = lang::NO_EXPR,
+		.size_id = lang::NO_EXPR,
+		.depth_id = lang::NO_EXPR,
+		.mirror_id = lang::NO_EXPR,
+		.layer_id = lang::NO_EXPR,
+		.border_fade_id = lang::NO_EXPR,
+		.normal_falloff_id = lang::NO_EXPR,
+		.height_map_id = lang::NO_EXPR,
+		.normal_map_id = lang::NO_EXPR,
+	};
+}
+
+fn void? TexCompiler.bind_decal_pos_arg(&self, lang::Expr* e, DecalProjArgs* da, sz pos, lang::ExprId val)
+{
+	switch (pos)
+	{
+		case 0: da.source_id = val;
+		case 1: da.pos_id = val;
+		case 2: da.dir_id = val;
+		case 3: da.up_id = val;
+		case 4: da.size_id = val;
+		case 5: da.depth_id = val;
+		case 6: da.mirror_id = val;
+		default:
+			self.fail(e, "Too many positional arguments to 'decal_proj'");
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn bool? TexCompiler.try_bind_decal_common_arg(
+	&self,
+	lang::Expr* e,
+	DecalProjArgs* da,
+	lang::CallArg arg,
+	bool has_piped_source)
+{
+	switch (arg.name)
+	{
+		case "source":
+		case "src":
+		case "path":
+			if (has_piped_source)
+			{
+				self.fail(e, "decal_proj() already received a piped source input");
+				return TEX_COMPILE_ERROR~;
+			}
+			da.source_id = arg.value;
+			return true;
+		case "pos":
+		case "center":         da.pos_id = arg.value; return true;
+		case "dir":            da.dir_id = arg.value; return true;
+		case "up":             da.up_id = arg.value; return true;
+		case "size":           da.size_id = arg.value; return true;
+		case "depth":          da.depth_id = arg.value; return true;
+		case "mirror_x":
+		case "mirror":         da.mirror_id = arg.value; return true;
+		case "layer":          da.layer_id = arg.value; return true;
+		case "border_fade":    da.border_fade_id = arg.value; return true;
+		case "normal_falloff": da.normal_falloff_id = arg.value; return true;
+		default:               return false;
+	}
 }
 
 fn int? TexCompiler.compile_decal_desc(&self, lang::Expr* e, DecalProjArgs* da, int mode_expect)
@@ -3369,9 +3442,17 @@ fn int? TexCompiler.compile_decal_desc(&self, lang::Expr* e, DecalProjArgs* da, 
 	TexExprRef mirror_r = da.mirror_id != lang::NO_EXPR
 		? self.compile_scalar(da.mirror_id)!
 		: const_scalar_ref(0.0f);
+	TexExprRef border_fade_r = da.border_fade_id != lang::NO_EXPR
+		? self.compile_scalar(da.border_fade_id)!
+		: const_scalar_ref(0.0f);
+	TexExprRef normal_falloff_r = da.normal_falloff_id != lang::NO_EXPR
+		? self.compile_scalar(da.normal_falloff_id)!
+		: const_scalar_ref(-1.0f);
 
 	TexDecalDesc desc = {
 		.image_idx = -1,
+		.height_img = -1,
+		.normal_img = -1,
 		.pos_x = pos_r[0],
 		.pos_y = pos_r[1],
 		.pos_z = pos_r[2],
@@ -3385,6 +3466,8 @@ fn int? TexCompiler.compile_decal_desc(&self, lang::Expr* e, DecalProjArgs* da, 
 		.size_y = size_r[1],
 		.depth = depth_r,
 		.mirror_x = mirror_r,
+		.border_fade = border_fade_r,
+		.normal_falloff = normal_falloff_r,
 	};
 
 	String raw_path;
@@ -3453,6 +3536,25 @@ fn int? TexCompiler.compile_decal_desc(&self, lang::Expr* e, DecalProjArgs* da, 
 		}
 	}
 
+	if (da.height_map_id != lang::NO_EXPR)
+	{
+		String hp = self.resolve_string_arg(da.height_map_id, "decal_proj(height_map=...)")!;
+		if (hp.len > 0)
+		{
+			desc.height_img = self.load_tex_image_cached(self.ast.expr(da.height_map_id), hp, 0u)!;
+		}
+	}
+	if (da.normal_map_id != lang::NO_EXPR)
+	{
+		String np = self.resolve_string_arg(da.normal_map_id, "decal_proj(normal_map=...)")!;
+		if (np.len > 0)
+		{
+			desc.normal_img = self.load_tex_image_cached(self.ast.expr(da.normal_map_id), np, 0u)!;
+			self.prog.uses_normal_map = true;
+			self.prog.uses_normal_strength = true;
+		}
+	}
+
 	int didx = (int)self.prog.decals.len();
 	self.prog.decals.push(desc);
 	self.uses_ctx = true;
@@ -3468,60 +3570,20 @@ fn void? TexCompiler.emit_decal_proj_call(
 	lang::ExprId piped_expr,
 	bool is_color)
 {
-	DecalProjArgs da = {
-		.source_id = has_piped ? piped_expr : lang::NO_EXPR,
-		.pos_id = lang::NO_EXPR,
-		.dir_id = lang::NO_EXPR,
-		.up_id = lang::NO_EXPR,
-		.size_id = lang::NO_EXPR,
-		.depth_id = lang::NO_EXPR,
-		.mirror_id = lang::NO_EXPR,
-		.layer_id = lang::NO_EXPR,
-	};
+	DecalProjArgs da = default_decal_proj_args(has_piped ? piped_expr : lang::NO_EXPR);
 	sz pos = has_piped ? 1 : 0;
 	foreach (arg : args)
 	{
 		if (arg.name.len == 0)
 		{
-			switch (pos)
-			{
-				case 0: da.source_id = arg.value;
-				case 1: da.pos_id = arg.value;
-				case 2: da.dir_id = arg.value;
-				case 3: da.up_id = arg.value;
-				case 4: da.size_id = arg.value;
-				case 5: da.depth_id = arg.value;
-				case 6: da.mirror_id = arg.value;
-				default:
-					self.fail(e, "Too many positional arguments to 'decal_proj'");
-					return TEX_COMPILE_ERROR~;
-			}
+			self.bind_decal_pos_arg(e, &da, pos, arg.value)!;
 			pos++;
 			continue;
 		}
-		switch (arg.name)
+		if (!self.try_bind_decal_common_arg(e, &da, arg, has_piped)!)
 		{
-			case "source":
-			case "src":
-			case "path":
-				if (has_piped)
-				{
-					self.fail(e, "decal_proj() already received a piped source input");
-					return TEX_COMPILE_ERROR~;
-				}
-				da.source_id = arg.value;
-			case "pos":
-			case "center":   da.pos_id = arg.value;
-			case "dir":      da.dir_id = arg.value;
-			case "up":       da.up_id = arg.value;
-			case "size":     da.size_id = arg.value;
-			case "depth":    da.depth_id = arg.value;
-			case "mirror_x":
-			case "mirror":   da.mirror_id = arg.value;
-			case "layer":    da.layer_id = arg.value;
-			default:
-				self.fail_fmt(e, "Unknown decal_proj() argument '%s'", arg.name);
-				return TEX_COMPILE_ERROR~;
+			self.fail_fmt(e, "Unknown decal_proj() argument '%s'", arg.name);
+			return TEX_COMPILE_ERROR~;
 		}
 	}
 
@@ -6852,7 +6914,11 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 		relocate_expr_ref(&d.size_y, code_base);
 		relocate_expr_ref(&d.depth, code_base);
 		relocate_expr_ref(&d.mirror_x, code_base);
+		relocate_expr_ref(&d.border_fade, code_base);
+		relocate_expr_ref(&d.normal_falloff, code_base);
 		if (d.kind == DECAL_IMAGE && d.image_idx >= 0) d.image_idx += img_base;
+		if (d.height_img >= 0) d.height_img += img_base;
+		if (d.normal_img >= 0) d.normal_img += img_base;
 		self.prog.decals.push(d);
 	}
 
@@ -6919,6 +6985,9 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 		relocate_expr_ref(&l.param_e, code_base);
 		relocate_expr_ref(&l.vary, code_base);
 		relocate_expr_ref(&l.strength, code_base);
+		relocate_expr_ref(&l.height_mid, code_base);
+		relocate_expr_ref(&l.height_strength, code_base);
+		relocate_expr_ref(&l.cavity_strength, code_base);
 		self.prog.layers.push(l);
 	}
 
@@ -8568,62 +8637,44 @@ fn void? TexCompiler.compile_image_stage(&self, lang::Expr* e, lang::CallArg[] a
 fn void? TexCompiler.compile_decal_proj_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
 {
 	TexLayer layer = { .kind = DECAL_PROJ, .dst_mat_reg = dst_mreg };
-	DecalProjArgs da = {
-		.source_id = lang::NO_EXPR,
-		.pos_id = lang::NO_EXPR,
-		.dir_id = lang::NO_EXPR,
-		.up_id = lang::NO_EXPR,
-		.size_id = lang::NO_EXPR,
-		.depth_id = lang::NO_EXPR,
-		.mirror_id = lang::NO_EXPR,
-		.layer_id = lang::NO_EXPR,
-	};
+	DecalProjArgs da = default_decal_proj_args();
 	sz pos = 0;
 	foreach (arg : args)
 	{
 		if (arg.name.len == 0)
 		{
-			switch (pos)
-			{
-				case 0: da.source_id = arg.value;
-				case 1: da.pos_id = arg.value;
-				case 2: da.dir_id = arg.value;
-				case 3: da.up_id = arg.value;
-				case 4: da.size_id = arg.value;
-				case 5: da.depth_id = arg.value;
-				case 6: da.mirror_id = arg.value;
-				default:
-					self.fail(e, "Too many positional arguments to 'decal_proj'");
-					return TEX_COMPILE_ERROR~;
-			}
+			self.bind_decal_pos_arg(e, &da, pos, arg.value)!;
 			pos++;
 			continue;
 		}
+		if (self.try_bind_decal_common_arg(e, &da, arg, false)!) continue;
 		switch (arg.name)
 		{
-			case "source":
-			case "src":
-			case "path":      da.source_id = arg.value;
-			case "pos":
-			case "center":    da.pos_id = arg.value;
-			case "dir":       da.dir_id = arg.value;
-			case "up":        da.up_id = arg.value;
-			case "size":      da.size_id = arg.value;
-			case "depth":     da.depth_id = arg.value;
-			case "mirror_x":
-			case "mirror":    da.mirror_id = arg.value;
-			case "layer":     da.layer_id = arg.value;
-			case "color":     layer.color_a = self.compile_color(arg.value)!;
+			case "color":           layer.color_a = self.compile_color(arg.value)!;
 			case "rough":
-			case "roughness": layer.rough_a = self.compile_scalar(arg.value)!;
+			case "roughness":       layer.rough_a = self.compile_scalar(arg.value)!;
 			case "metal":
-			case "metallic":  layer.metal = self.compile_scalar(arg.value)!;
-			case "bump":      layer.bump = self.compile_scalar(arg.value)!;
+			case "metallic":        layer.metal = self.compile_scalar(arg.value)!;
+			case "bump":            layer.bump = self.compile_scalar(arg.value)!;
+			case "height_map":
+			case "depth_map":
+			case "relief_map":      da.height_map_id = arg.value;
+			case "mid":
+			case "height_mid":      layer.height_mid = self.compile_scalar(arg.value)!;
+			case "height_strength":
+			case "relief":          layer.height_strength = self.compile_scalar(arg.value)!;
+			case "cavity_strength": layer.cavity_strength = self.compile_scalar(arg.value)!;
+			case "normal_map":      da.normal_map_id = arg.value;
+			case "normal_strength":
+				layer.normal_strength = self.compile_scalar(arg.value)!;
+				self.prog.uses_normal_strength = true;
+			case "normal_flip_y":
+				layer.normal_flip_y = self.compile_const_bool_arg(arg.value, "decal_proj(normal_flip_y=...)")!;
 			case "detail":
 			case "detail_bump":
 				layer.detail_bump = self.compile_scalar(arg.value)!;
 				self.prog.uses_detail_bump = true;
-			case "ao":        layer.ao = self.compile_scalar(arg.value)!;
+			case "ao":              layer.ao = self.compile_scalar(arg.value)!;
 			case "clearcoat":
 				layer.clearcoat = self.compile_scalar(arg.value)!;
 				self.prog.uses_clearcoat = true;
@@ -8631,11 +8682,11 @@ fn void? TexCompiler.compile_decal_proj_stage(&self, lang::Expr* e, lang::CallAr
 			case "clearcoat_roughness":
 				layer.clearcoat_rough = self.compile_scalar(arg.value)!;
 				self.prog.uses_clearcoat = true;
-			case "emissive":  layer.color_b = self.compile_color(arg.value)!;
+			case "emissive":        layer.color_b = self.compile_color(arg.value)!;
 			case "emissive_strength":
 				layer.emissive_strength = self.compile_scalar(arg.value)!;
-			case "opacity":   layer.opacity = self.compile_scalar(arg.value)!;
-			case "mask":      layer.mask = self.compile_scalar(arg.value)!;
+			case "opacity":         layer.opacity = self.compile_scalar(arg.value)!;
+			case "mask":            layer.mask = self.compile_scalar(arg.value)!;
 			default:
 				self.fail_fmt(e, "Unknown decal_proj() stage argument '%s'", arg.name);
 				return TEX_COMPILE_ERROR~;

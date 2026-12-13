@@ -66,6 +66,7 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 	out.smooth_shading = m.smooth_shading;
 	out.smooth_angle_deg = m.smooth_angle_deg;
 	out.pivot = m.pivot;
+	out.copy_regions_from(m);
 	if (m.verts.len() == 0 || m.faces.len() == 0) return out;
 
 	bool has_uv = m.uvs.len() == m.face_verts.len() && m.uvs.len() > 0;
@@ -98,6 +99,7 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 			.smooth_mode = f.smooth_mode,
 			.smooth_angle_deg = f.smooth_angle_deg,
 			.uv_weight = f.uv_weight,
+			.region_id = f.region_id,
 		});
 	}
 
@@ -148,6 +150,7 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
 		FaceSmoothMode sm;
 		float sa;
 		src.resolve_face_shading(f, dst.smooth_shading, dst.smooth_angle_deg, &sm, &sa);
+		RegionId mapped_rid = dst.remap_region_from(src, f.region_id);
 		dst.faces.push({
 			.start = start,
 			.count = f.count,
@@ -155,7 +158,101 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
 			.smooth_mode = sm,
 			.smooth_angle_deg = sa,
 			.uv_weight = f.uv_weight,
+			.region_id = mapped_rid,
 		});
+	}
+}
+
+struct SavedWeldFace @local
+{
+	RegionId region_id;
+	MatId material;
+	FaceSmoothMode smooth_mode;
+	float smooth_angle_deg;
+	float uv_weight;
+	sz count;
+	Aabb3d box;
+}
+
+// `PolyMesh.weld_vertices` resets `Face.region_id`; restore region tags onto surviving faces.
+fn void mesh_weld_preserving_regions(PolyMesh* m, double eps) @private => @pool()
+{
+	if (m.region_names.len() == 0 || m.faces.len() == 0)
+	{
+		m.weld_vertices(eps);
+		return;
+	}
+
+	sz old_n = m.faces.len();
+	SavedWeldFace[] saved = alloc::new_array(tmem, SavedWeldFace, old_n);
+	for (sz fi = 0; fi < old_n; fi++)
+	{
+		Face f = m.faces[fi];
+		Aabb3d box;
+		for (sz k = 0; k < f.count; k++)
+		{
+			box.expand(m.verts[m.face_verts[f.start + k]]);
+		}
+		saved[fi] = {
+			.region_id = f.region_id,
+			.material = f.material,
+			.smooth_mode = f.smooth_mode,
+			.smooth_angle_deg = f.smooth_angle_deg,
+			.uv_weight = f.uv_weight,
+			.count = f.count,
+			.box = box,
+		};
+	}
+
+	m.weld_vertices(eps);
+
+	sz new_n = m.faces.len();
+	if (new_n == old_n)
+	{
+		for (sz fi = 0; fi < new_n; fi++)
+		{
+			m.faces[fi].region_id = saved[fi].region_id;
+		}
+		return;
+	}
+
+	double pad = eps * 2.0 + 1e-12;
+	sz old_i = 0;
+	for (sz new_i = 0; new_i < new_n; new_i++)
+	{
+		Face nf = m.faces[new_i];
+		uint[] loop = m.face_indices(new_i);
+		while (old_i < old_n)
+		{
+			SavedWeldFace sf = saved[old_i];
+			bool meta_match = sf.material == nf.material
+				&& sf.smooth_mode == nf.smooth_mode
+				&& sf.smooth_angle_deg == nf.smooth_angle_deg
+				&& sf.uv_weight == nf.uv_weight
+				&& sf.count >= nf.count;
+			if (meta_match && sf.box.valid)
+			{
+				bool verts_inside = true;
+				foreach (vi : loop)
+				{
+					Vec3d p = m.verts[vi];
+					if (p.x < sf.box.min.x - pad || p.x > sf.box.max.x + pad
+						|| p.y < sf.box.min.y - pad || p.y > sf.box.max.y + pad
+						|| p.z < sf.box.min.z - pad || p.z > sf.box.max.z + pad)
+					{
+						verts_inside = false;
+						break;
+					}
+				}
+				if (verts_inside)
+				{
+					m.faces[new_i].region_id = sf.region_id;
+					old_i++;
+					break;
+				}
+			}
+			old_i++;
+		}
 	}
 }
 
@@ -357,7 +454,7 @@ fn PolyMesh op_mirror(PolyMesh* m, Axis axis, bool keep_original = true, bool we
 
 		append_transformed(&out, &cleaned, kmath::mat4d_identity());
 		append_transformed(&out, &cleaned, mir_mat);
-		out.weld_vertices(MIRROR_WELD_EPS);
+		mesh_weld_preserving_regions(&out, MIRROR_WELD_EPS);
 	}
 	else
 	{

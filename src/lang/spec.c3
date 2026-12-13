@@ -37,51 +37,51 @@ Topics: core (default), modeling, booleans, sculpt, selectors, curves, deform, m
 
 const String SPEC_MODELING =
 `# .kiln Modeling Reference
-All geometry runs in double precision and preserves watertight outward CCW winding.
+Double-precision geometry; keeps watertight outward CCW winding.
 
 ## Primitives & Import
-  box(s) / box(w, h, d)              # centered cube or box (X, Y, Z)
-  cyl(r, h, segs=24, axis=y)         # cylinder along axis
+  box(s) / box(w, h, d) # centered cube/box (X,Y,Z)
+  cyl(r, h, segs=24, axis=y)
   cone(r, h) / cone(r_bot, r_top, h, segs=24, axis=y)
-  sphere(r, segs=24, rings=16)       # UV sphere
-  icosphere(r, subdiv=2)             # geodesic sphere
+  sphere(r, segs=24, rings=16) / icosphere(r, subdiv=2)
   torus(major, minor, major_segs=32, minor_segs=16, axis=y)
-  capsule(r, h, segs=24, rings=8, axis=y) # cylinder with hemisphere caps
-  plane(w, d, segs_x=1, segs_z=1)    # open quad grid in XZ plane
-  load(path, weld=true, node="")     # import .glb/.gltf mesh + PBR materials
+  capsule(r, h, segs=24, rings=8, axis=y)
+  plane(w, d, segs_x=1, segs_z=1) # open quad grid in XZ
+  load(path, weld=true, node="") # import .glb/.gltf + PBR materials
 
 ## Transforms & Assembly (pipeable or direct)
-  move(x, y, z) / rot(rx, ry, rz)    # translate (m) / intrinsic XYZ Euler (deg)
-  scale(s) / scale(sx, sy, sz)       # uniform or per-axis scale (mirrors keep CCW)
-  align(axis, min|center|max, val=0) # snap AABB bound along x/y/z
-  on(base, gap=0)                    # stack min.y onto base.max.y + gap
+  move(x, y, z) / rot(rx, ry, rz) # translate (m) / XYZ Euler (deg)
+  scale(s) / scale(sx, sy, sz) # uniform or per-axis (mirrors keep CCW)
+  align(axis, min|center|max, val=0) / on(base, gap=0)
   ground(y=0) / center(x=true, y=false, z=true) / pivot(origin|center|base|(x,y,z))
-  mirror(axis=x, keep=true, weld=true) # mirror across axis plane
+  mirror(axis=x, keep=true, weld=true)
   array(n, dx, dy, dz) / radial(n, r=0, axis=y)
-  merge(a, b, ...)                   # combine meshes or lists of meshes
-  group(k=mesh|grp, ...)             # glTF node hierarchy (move/rot/scale/ground/extras)
-  extras(k=v, ...)                   # glTF node extras (str, bool, num, list) on mesh/group
+  merge(a, b, ...) # combine meshes or lists
+  group(k=mesh|grp, ...) # glTF node hierarchy
+  extras(k=v, ...) # glTF node extras on mesh/group
 
-## Topology & Surface Modifiers (pipeable or direct)
-  extrude(faces, dist)               # extrude selected faces along normals (d= alias)
-  inset(faces, amount, depth=0.0)    # inset selected faces (amt= alias; depth<0 recesses)
-  bevel(edges, width, segs=1)        # chamfer (segs=1) or fillet (segs>=2; w= alias)
-  shell(thickness, open=top, open_top=true) # hollow solid; open=face_sel or open_top=false
-  solidify(thickness)                # thicken open surface without removing faces
-  bisect(normal=(0,1,0), offset=0, clear_inner=false, cap=true) # planar cut + cap
-  subsurf(levels=1, crease=false, angle=45) # Catmull-Clark subdivision
-  subdivide(levels=1)                # linear quad subdivision
-  decimate(ratio=0.5, target_tris=0, ...) # QEM edge-collapse (see "sculpt")
-  cull_contacts([other], eps=0.002)  # drop 100%-covered flush contact faces
-  smooth(angle=35, faces=) / flat(faces=) # per-part/face shading (survives merge)
-  mat(name, faces=...) / color(hex, faces=...) # whole-mesh or per-face material assignment
-  collider("none|box|sphere|capsule|convex|quickhull|mesh") # per-part .glb physics collider
+## Topology, Regions & Garments (pipeable or direct)
+  extrude(faces, dist) # extrude along normals (d= alias)
+  inset(faces, amount, depth=0.0) # amt= alias; depth<0 recesses
+  bevel(edges, width, segs=1) # chamfer (segs=1) or fillet (w= alias)
+  shell(thickness, open=top, open_top=true) # hollow solid
+  solidify(thickness) # thicken open surface
+  bisect(normal=(0,1,0), offset=0, clear_inner=false, cap=true)
+  subsurf(levels=1, crease=false, angle=45) / subdivide(levels=1)
+  decimate(ratio=0.5, target_tris=0, ...) # see "sculpt"
+  cull_contacts([other], eps=0.002) # drop 100%-covered flush faces
+  tag(name, faces=all) # assign face region tag (region= alias)
+  extract([faces=all], offset=.006, thickness=.004, border_smooth=2, flare=0, solid=true) # garment shell
+  shrinkwrap(target, offset=.004, mode="nearest|normal", faces=all, blend=1) # conform to mesh/part
+  smooth(angle=35, faces=) / flat(faces=) # per-part/face shading
+  mat(name, faces=...) / color(hex, faces=...)
+  collider("none|box|sphere|capsule|convex|quickhull|mesh")
 
-## Booleans (CSG; see topic "booleans")
-  add(other, at=..., merge_coplanar=true)       # manifold union (alias: union)
-  cut(other, at=..., merge_coplanar=true)       # manifold subtract (aliases: subtract, diff)
-  intersect(other, at=..., merge_coplanar=true) # manifold intersection (alias: common)
-  simplify_coplanar(tol=0.5)                    # merge coplanar faces (alias: merge_coplanar)
+## Booleans (CSG; see "booleans")
+  add(other, at=..., merge_coplanar=true) # union
+  cut(other, at=..., merge_coplanar=true) # subtract/diff
+  intersect(other, at=..., merge_coplanar=true) # common
+  simplify_coplanar(tol=0.5) # merge_coplanar alias
 
 See also: booleans, sculpt, selectors, curves, deform, materials, presets, uv.`;
 
@@ -118,63 +118,47 @@ and watertight 2-manifold topology. All boolean ops are pipeable (a | op(b)) or 
   with "boolean requires watertight manifold meshes" and roll back the scene transactionally).`;
 
 const String SPEC_SCULPT =
-`# .kiln SDF Sculpting & QEM Decimation Reference
-Build organic solids as analytic SDF graphs, extract watertight 2-manifold meshes,
-then simplify to exact game-asset budgets with QEM decimation.
+`# .kiln SDF Sculpting, Anatomical Bases & QEM Decimation
+Build organic solids via SDF graphs or parametric all-quad anatomical bases, then decimate.
 
 ## SDF Primitives (centered at origin, Y-up meters)
-  sdf_sphere(r=0.5)
-  sdf_box(s) / sdf_box(w, h, d)
-  sdf_round_box(s, r=0.05) / sdf_round_box(w, h, d, r=0.05)
+  sdf_sphere(r=0.5) / sdf_box(s | w,h,d) / sdf_round_box(w,h,d, r=0.05)
   sdf_capsule(r=0.25, h=1.0) / sdf_capsule(a, b, r=0.25)
-  sdf_taper_capsule(a, b, r0, r1)             # round-cone capsule (or (r0, r1, h))
-  sdf_chain([(pt, r), ...], k=0.0)            # tapered limb/tail chain (or (x,y,z,r))
-  sdf_torus(major=0.5, minor=0.15)            # ring in XZ plane
-  sdf_ellipsoid(rx, ry, rz)                   # semi-axis radii (or 3-tuple)
-  sdf_cone(r, h) / sdf_cone(r_bot, r_top, h)
-  sdf_cyl(r=0.5, h=1.0)
-  sdf_plane(normal=(0,1,0), offset=0)         # half-space (intersect/ssub)
+  sdf_taper_capsule(a, b, r0, r1) # round-cone (or r0, r1, h)
+  sdf_chain([(pt, r), ...], k=0.0) # tapered limb/tail chain
+  sdf_torus(major=0.5, minor=0.15) / sdf_ellipsoid(rx, ry, rz)
+  sdf_cone(r, h) / sdf_cone(r_bot, r_top, h) / sdf_cyl(r=0.5, h=1.0)
+  sdf_plane(normal=(0,1,0), offset=0)
 
-## SDF Combinators (pipeable a | op(b, ...) or direct op(a, b, ...))
-  smin(other, k=0.1, at=...)                  # smooth union (alias: sdf_union)
-  ssub(other, k=0.1, at=...)                  # smooth subtract (alias: sdf_sub)
-  smax(other, k=0.1, at=...)                  # smooth intersect (alias: sdf_intersect)
-  add/union, cut/subtract/diff, intersect/common # SDF default k=0.0; at=(x,y,z)|[...]
-
-## SDF Modifiers (pipeable or direct)
-  move(x, y, z) / rot(rx, ry, rz) / scale(s | sx, sy, sz)
-  mirror(axis=x) / shell(t) / sdf_shell(t) / sdf_round(r)
-  sdf_displace(amp=0.05, freq=3.0, octaves=3, seed=0, ridged=false) # or displace(...)
+## SDF Combinators & Modifiers (pipeable or direct)
+  smin(other, k=0.1, at=...) / ssub(...) / smax(...) # smooth union/sub/intersect
+  add/union, cut/subtract/diff, intersect/common # k=0; at=(x,y,z)|[...]
+  move / rot / scale / mirror(axis=x) / shell(t) / sdf_shell(t) / sdf_round(r)
+  sdf_displace(amp=0.05, freq=3.0, octaves=3, seed=0, ridged=false)
   sdf_garment(offset=0.015, thickness=0.015, mask=..., flare=0.0, k=0.008)
 
-## Extraction & QEM Decimation
-  sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60) # res 8..384; to_mesh/sculpt
-  decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true,
-           preserve_uv=true, preserve_materials=true, angle=35, focus=[], symmetric=false)
-    # Shorthand: decimate(0.3)->ratio; decimate(1200)->target_tris.
-    # focus=[((x,y,z), radius, weight), ...] boosts QEM error inside spheres (e.g. head).
+## Anatomical Base Meshes (all-quad, tagged regions, watertight)
+  head_base(scale=1, jaw_w=1, chin=0, cheekbones=0, brow=.35, eye_size=1, eye_spacing=1, eye_tilt=2, eye_depth=0, nose_len=1, nose_w=1, nose_bridge=0, lip_fullness=1, mouth_w=1, ear_style="human|pointed|goblin", ear_scale=1, cranium=1, neck_thick=1, include_eyes=true, subdivs=1)
+  hand_base(scale=1, side="right|left"|1|-1, curl=.22, spread=.15, thumb_curl=.18, finger_len=1, thick=1, subdivs=1)
+  humanoid_base(height=1.8, build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=.42, waist_w=.28, hip_w=.32, limb_thick=1, pose="apose|tpose|relaxed", hand_curl=.22, hand_spread=.15, thumb_curl=.18, subdivs=1, ...head kwargs)
 
-## Stdlib (std/anatomy.kiln)
-  stylized_head(ear_style="human|pointed|goblin") | hair_{short,bob,hood} | iron_helmet(nasal=true)
-  humanoid_{body,torso,arms,legs,head_scale,head_y} | lp_{hand,boot,belt} | quadruped_body(shoulder_h,length)
-
-## Example
-  rock = sdf_ellipsoid(0.6, 0.45, 0.5)
-    | smin(sdf_sphere(0.35), k=0.14, at=(0.35, 0.15, 0.1))
-    | sdf_displace(amp=0.06, freq=3.5, octaves=4, seed=7, ridged=true)
-    | sdf_mesh(res=56) | decimate(target_tris=1200) | ground()`;
+## Extraction, Decimation & Stdlib (std/anatomy.kiln)
+  sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60) # to_mesh/sculpt
+  decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true, preserve_uv=true, preserve_materials=true, angle=35, focus=[], symmetric=false) # focus=[((x,y,z),r,w),...]
+  stylized_head / hair_{short,bob,hood} / iron_helmet / humanoid_{body,torso,arms,legs}`;
 
 const String SPEC_SELECTORS =
 `# .kiln Selectors Reference
 Selectors work as bare identifiers, strings, or constructor calls in native Y-up coordinates.
 
-## Face Selectors (extrude, inset, shell open=, mat/color faces=)
+## Face Selectors (extrude, inset, shell open=, extract, tag, mat/color faces=)
   all                                # every face
   top / bottom / front / back / right / left # +/-Y, +/-Z, +/-X facing (dot > 0.7)
   sides                              # non-top, non-bottom faces (|n.y| <= 0.7)
   by_normal((nx, ny, nz), angle=30)  # faces within angle deg of normal (or nx, ny, nz)
   by_box((minx, miny, minz), (maxx, maxy, maxz)) # faces whose centroid lies inside AABB
   by_mat(mat_or_name)                # faces currently assigned a material or name
+  by_tag(pat_or_list)                # region tags: "chest", "a|b*", ["a","b"], or "tag:name" (by_region alias)
 
 ## Edge Selectors (bevel)
   all                                # every manifold edge
@@ -184,55 +168,54 @@ Selectors work as bare identifiers, strings, or constructor calls in native Y-up
   sharp / "sharp:45" / sharp(deg=30) # interior edges with dihedral >= deg
   boundary                           # open boundary edges (1 incident face)
 
-## Per-Face Material Assignment
-  chassis | mat(glass, faces=front) | mat(trim, faces=by_box((-1,0,-1), (1,0.2,1)))
-  body | color("#ff4422", faces=by_normal((0, 1, 0), angle=20))`;
+## Per-Face Material & Region Assignment
+  chassis | mat(glass, faces=front) | tag("torso", faces=by_box((-1,0,-1), (1,1,1)))
+  body | color("#ff4422", faces=by_tag(["chest", "abdomen"]))`;
 
 const String SPEC_CURVES =
 `# .kiln Curves & 2D/3D Builders Reference
-Curve evaluators return a list of 3-tuples (x, y, z) usable directly in sweep() or deform("curve").
+Curve evaluators return a list of 3-tuples (x, y, z) usable in sweep(), sculpt_crease(), or deform("curve").
 
 ## Curve Sampling
-  bezier(pts, segs=24)               # arbitrary-degree De Casteljau Bezier (segs+1 pts)
-  spline(pts, segs=24, closed=false) # centripetal Catmull-Rom spline (segs pts if closed)
+  bezier(pts, segs=24) # arbitrary-degree De Casteljau Bezier (segs+1 pts)
+  spline(pts, segs=24, closed=false) # centripetal Catmull-Rom spline
 
 ## Solid Builders (watertight outward CCW)
-  extrude2d(outer, h0, h1, holes=[], axis=y) # or (outer, height, holes=[], axis=y)
-  lathe(profile, segs=32, angle=360, axis=y) # revolve 2D (r, h) profile around axis
+  extrude2d(outer, h0, h1, holes=[], axis=y) # or (outer, height, ...)
+  lathe(profile, segs=32, angle=360, axis=y) # revolve 2D (r, h) profile
   loft(sections, closed_caps=true, closed_loop=false, axis=y, align=true, cap="flat|dome|point", cap_start=, cap_end=)
-    # 2D [(h,pts2d),...] or 3D [pts3d,...]; align=false keeps exact ring vertex order
   sweep(profile, path, scale_end=1.0, twist=0.0, closed=false) # Bishop frame sweep
   tube(sections, segs=8, profile=[], closed_caps=true, closed_loop=false, cap="flat|dome|point", cap_start=, cap_end=, twist=0)
-    # stations: (pos,r), (pos,(rx,rz)[,roll]), (x,y,z,r); X-symmetric transport frames
+  skin_tree(nodes, subdivs=0, limb_segments=1, uv_weight=0.0) # B-mesh skeleton tree; segs= alias
+    # nodes: (pos, r), (name, pos, r), (pos, r, parent), (name, pos, r, parent[, tag[, roll_deg]])
+    # r = scalar or (rx,ry,rz); parent = ""/-1, index, or node name
 
 ## External Asset Import
-  load(path, weld=true, node="")     # load .glb/.gltf into PolyMesh; pipe into any op
-  prop = load("base.glb") | scale(1.2) | bevel(sharp, 0.01)`;
+  load(path, weld=true, node="") # load .glb/.gltf into PolyMesh; pipe into any op`;
 
 const String SPEC_DEFORM =
-`# .kiln Subdivision & Deformers Reference
-All deformers are pipeable (mesh | op(...)) or direct (op(mesh, ...)) and preserve topology.
-Pass subdivs=1..4 to linearly subdivide coarse meshes before deforming smoothly.
+`# .kiln Subdivision, Deformers & Sculpt Brushes
+All ops are pipeable (mesh | op(...)) or direct (op(mesh, ...)) and preserve topology.
 
 ## Subdivision
-  subsurf(levels=1, crease=false, angle=45.0) # Catmull-Clark (crease=true preserves >= angle)
-  subdivide(levels=1)                         # linear midpoint/centroid quad subdivision (0..4)
+  subsurf(levels=1, crease=false, angle=45.0) # Catmull-Clark
+  subdivide(levels=1) # linear midpoint/centroid quad subdivision (0..4)
 
-## Generic deform(kind, ...)
-  deform("bend",     axis=y, dir=x, angle=90.0, subdivs=0)
-  deform("twist",    axis=y, angle=90.0, subdivs=0)
-  deform("taper",    axis=y, factor=0.5, subdivs=0)
-  deform("bulge",    axis=y, amount=0.25, subdivs=0)
-  deform("lattice",  corners=[8 3-tuples], subdivs=0) # ix | (iy << 1) | (iz << 2)
-  deform("curve",    path=[3-tuples], axis=y, subdivs=0)
-  deform("displace", amplitude=0.05, scale=2.0, octaves=3, seed=0, subdivs=0) # amp= alias
+## Generic deform(kind, ...) & Pipe Aliases
+  deform("bend", axis=y, dir=x, angle=90, subdivs=0) / bend(...)
+  deform("twist", axis=y, angle=90, subdivs=0) / twist(...)
+  deform("taper", axis=y, factor=.5, subdivs=0) / taper(...)
+  deform("bulge", axis=y, amount=.25, subdivs=0) / bulge(...)
+  deform("lattice", corners=[8 3-tuples], subdivs=0) # ix|(iy<<1)|(iz<<2)
+  deform("curve", path=[3-tuples], axis=y, subdivs=0)
+  deform("displace", amplitude=.05, scale=2, octaves=3, seed=0, subdivs=0) / displace(...)
 
-## Direct Pipe Aliases
-  bend(axis=y, dir=x, angle=90.0, subdivs=0)
-  twist(axis=y, angle=90.0, subdivs=0)
-  taper(axis=y, factor=0.5, subdivs=0)
-  bulge(axis=y, amount=0.25, subdivs=0)
-  displace(amplitude=0.05, scale=2.0, octaves=3, seed=0, subdivs=0)`;
+## 2D Depth Relief & Localized Sculpt Brushes
+  displace_proj(path, pos=(0,0,0), dir=(0,0,1), up=(0,1,0), size=(.2,.2), depth=.02, reach=.2, mid=.5, blur=1, normal_falloff=.3, border_fade=.12, mode="dir|normal", mirror_x=false, layer=0, subdivs=0, faces=all)
+  sculpt_grab(at, delta, radius=.08, mirror_x=false, subdivs=0, faces=all)
+  sculpt_inflate(at, amount=.01, radius=.06, mirror_x=false, subdivs=0, faces=all)
+  sculpt_crease(path, depth=.005, radius=.015, pinch=.4, mirror_x=false, subdivs=0, faces=all)
+  sculpt_smooth(at=(0,0,0), radius=0, strength=.5, iters=3, mirror_x=false, faces=all)`;
 
 const String SPEC_MATERIALS =
 `# .kiln Materials & Tex-Pipe
@@ -262,7 +245,7 @@ bricks(scale=6,mortar=.08,vary=.08,color=,mortar_color=,rough=,metal=,bump=,mask
 hex(scale=12,gap=.08,color=,gap_color=,rough=,metal=,bump=,mask=)
 panel_lines(scale=3,width=.02,depth=.18,vary=.05,color=,rough=,metal=,mask=)
 image/tex(path,scale=1,strength=1,rough=,metal=,bump=0,mode="triplanar|uv",layer=0,mask=1)
-decal_proj(source,pos=,dir=,up=,size=,depth=.15,mirror_x=0,color=,rough=,metal=,bump=,opacity=1,mask=1)
+decal_proj(source,pos=,dir=,up=,size=,depth=.15,mirror_x=0,height_map=,normal_map=,height_strength=,cavity_strength=,border_fade=,normal_falloff=,color=,rough=,metal=,bump=,opacity=1,mask=1)
 emissive(color,strength=1,mask=) | alpha(value,mask=)
 sheen(color,rough=.5,mask=) | clearcoat(factor=1,rough=.08,bump=0,mask=)
 anisotropy(strength=.6,rot=0,mask=) | specular(factor=1,color="#fff",ior=,mask=)
@@ -271,14 +254,14 @@ volume(thickness=.1,attenuation_color=,attenuation_dist=,dispersion=,mask=)
 ior(val) | dispersion(val) | unlit(b=true) | double_sided(b=true)
 
 ## Context, Noises & 3D Masks
-Vars: x,y,z, bx,by,bz (0..1,by=Y), nx/ny/nz, bent_nx/ny/nz, ao, thickness, edge_wear (wear), cavity, curvature (curv), u,v
+Vars: x,y,z,bx,by,bz,nx,ny,nz,bent_nx/ny/nz,ao,thickness,edge_wear(wear),cavity,curvature(curv),u,v
 Math: sin,cos,abs,sqrt,floor,ceil,fract,pow,min,max,step,clamp,lerp/mix,smoothstep
-Noises: perlin(s), fbm(s,oct=4), ridged(s,oct=4), warped(s,warp=.65), worley(s), worley_edge(s), cell_id(s=4), drips(s=4,length=1), brushed(sx,sy,sz), scratches(s,..), fibers(s,..)
-Masks: mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0), mask_capsule(a=,b=,r=.1,soft=.35,mirror_x=0)
+Noises: perlin(s),fbm(s,oct=4),ridged(s,oct=4),warped(s,warp=.65),worley(s),worley_edge(s),cell_id(s=4),drips(s=4,length=1),brushed(sx,sy,sz),scratches(s,..),fibers(s,..)
+Masks: mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0),mask_capsule(a=,b=,r=.1,soft=.35,mirror_x=0)
 
 ## Flat Modifiers & Assignment
 color("#rrggbb")|metallic(m)|roughness(r)|alpha(a)|sheen(c,r)|clearcoat(f,r)|anisotropy(s,rot)|specular(f,c)|transmission(t)|volume(th)|dispersion(d)|ior(n)|unlit(b)|double_sided(b)
-mesh | mat(crate) | mat(preset("weathered_copper") | hex(scale=12)) | color("#cc3322", faces=top)
+mesh | mat(crate) | mat(preset("weathered_copper")|hex(scale=12)) | color("#cc3322",faces=top)
 Node graphs ("tex_nodes"): material name { ... } / def fn(...) { ... }`;
 
 const String SPEC_TEX_NODES =
@@ -287,11 +270,9 @@ const String SPEC_TEX_NODES =
 material m{..} def f(a,b=1){..}#locals;out=
 std/{masks,materials,characters}.kiln: mask_{edge_wear,dirt,dust,rust,ground,light,drips}; smart_{moss,rust,edge_chip,grime,stone_wall,aged_bronze,oak_planks,woven_cloth,skin,fur,cloth}; painted_{skin,cloth,leather,hair,fur}; paint_{eye,face}
 ## Patterns (.{height,mask,cell_id,edge_dist,tilt,local_u,local_v};seed=0)
-tile_grid(scale=4,ratio=2,stagger=.5,gap=.05,bevel=.08,vary=.25)
-uneven_bricks(scale=4,ratio=2,min_len=.45,max_len=1.55,gap=.05,bevel=.08,vary=.25)
+tile_grid/uneven_bricks(scale=4,ratio=2,stagger=.5,min_len=.45,max_len=1.55,gap=.05,bevel=.08,vary=.25)
 voronoi(scale=4,jitter=.9,gap=.06,bevel=.1) cracks(scale=3,width=.04,depth=.8,warp=.45,oct=3)
-planks(scale=3,ratio=5,stagger=.35,gap=.03,bevel=.06,vary=.3,grain=1)
-weave_grid(scale=12,width=.72,stitch=1,bevel=.25,vary=.15)
+planks(scale=3,ratio=5,stagger=.35,gap=.03,bevel=.06,vary=.3,grain=1) weave_grid(scale=12,width=.72,stitch=1,bevel=.25,vary=.15)
 wood_grain(ring_scale=18,pore_scale=140,warp=.45,splits=.25)#.{tone,height,pores,splits}
 tiler(s,cols=4,rows=4,scale=.7,jitter=.15,rot=0,rot_jitter=0,scale_jitter=.15,vary=.25,bevel=.12)
 splatter(s,count=6,layers=3,density=.65,scale=.65,rot=0,rot_jitter=180,scale_jitter=.35,vary=.35,bevel=.15)#s=circle|box|hex|ring|capsule|cross|dome|scalar
@@ -300,11 +281,10 @@ sd_circle(r=.35) sd_box(w=.5,h=.5,r=0) sd_ring(r=.35,width=.08)#cx=.5,cy=.5
 sd_polygon(sides=6,r=.35,round=0,rot=0) sd_capsule(len=.4,r=.12,rot=0) sd_cross(size=.4,arm=.12,round=0)
 sd_{union,sub,intersect}(a,b) sd_{smin,smax}(a,b,k=.05) sd_annular(d,r=.05) sd_show(d,bevel=.05)
 mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0) mask_capsule(a=,b=,r=.1,soft=.35,mirror_x=0)
-decal_proj(source,pos=,dir=,up=,size=,depth=.15,mirror_x=0)#expr|PNG->s|RGBA|stage
+decal_proj(source,pos=,dir=,up=,size=,depth=.15,mirror_x=0,height_map=,normal_map=,height_strength=,cavity_strength=,border_fade=,normal_falloff=)#expr|PNG->s|RGBA|stage
 ## Noises & F0
 fbm_aniso(sx,sy,sz,oct=5) hammered(scale=24,depth=1) micro_pitting(scale=65,density=.45) grunge(scale=8)
-scratches(scale=12,layers=4,length=.55,width=.055,waviness=.18,angle=0,jitter=1)
-fibers(scale=28,length=.65,width=.08,waviness=.25,angle=0,jitter=.35)
+scratches(scale=12,layers=4,length=.55,width=.055,waviness=.18,angle=0,jitter=1) fibers(scale=28,length=.65,width=.08,waviness=.25,angle=0,jitter=.35)
 metal_f0(gold|copper|brass|bronze|silver|aluminum|chrome|steel|iron|titanium) detail=,normal_strength=1
 ## Filters
 levels(in_{low,high}=,gamma=,out_{low,high}=) invert() hist_{scan(pos=,contrast=),range(pos=,range=)} curve([(x,y),..])

@@ -1,6 +1,8 @@
-# kiln Standard Library — Unified Low-Poly Stylized Character & Creature Kit
+# kiln Standard Library — Unified Low-Poly & 3D Stylized Character & Creature Kit
 # Native Y-up (+Y up, +Z forward, +X right), meters, 100% polygonal, watertight 2-manifold,
 # X-symmetric across X = 0, grounded at y = 0, zero voxel SDFs, zero hidden inner double-walls.
+
+import "std/characters.kiln"
 
 # --- Internal Symmetric Ring Helpers (preserve exact X-mirror vertex pairing under align=false) ---
 
@@ -963,4 +965,181 @@ def quadruped_body(shoulder_h=0.80, length=1.30, chest_d=1.0, muzzle_len=1.0, ea
   ], segs=8, cap_start="flat", cap_end="point") | smooth(24) | mat(body_mat)
 
   merge([torso, mane, neck, head, forelegs, hindlegs, tail])
+}
+
+# --- Next-Gen Surface-Conforming Garments, Hair & 3D Character Builders ---
+
+# Extract a watertight surface-conforming garment shell from tagged body regions (`"chest|abdomen"`, etc.).
+def fitted_garment(body, region="chest|abdomen", offset=0.006, thickness=0.005, border_smooth=3, flare=0.010, solid=true) =
+  body | extract(by_tag(region), offset=offset, thickness=thickness, border_smooth=border_smooth, flare=flare, solid=solid)
+
+# Extract real articulated 5-finger fitted gloves from `body` (`humanoid_base` or `hand_base`).
+# Set `cuff_forearm=true` to extend the cuff cleanly up the forearm.
+def fitted_gloves(body, offset=0.0025, thickness=0.0025, cuff_forearm=false, border_smooth=2) {
+  reg = (cuff_forearm
+    ? "forearm|wrist|palm|thumb|index|middle|ring|pinky"
+    : "wrist|palm|thumb|index|middle|ring|pinky")
+  body | extract(by_tag(reg), offset=offset, thickness=thickness, border_smooth=border_smooth, flare=0.001, solid=true)
+}
+
+# Extract a scalp-hugging hair shell directly from `body`'s `"scalp"` faces, sculpt natural front bangs
+# and temple locks with `sculpt_grab`, and carve strand grooves via `sculpt_crease` so hair stays a
+# single seamless shell that fits any `head_scale` or `cranium` morph with zero clipping.
+def fitted_hair_short(body, offset=-0.001, thickness=0.015) {
+  cap_raw = body | extract(by_tag("scalp"), offset=offset, thickness=thickness, border_smooth=4, flare=-0.002, solid=true)
+  s = max(cap_raw.size.x / 0.180, 0.25)
+  top_y = cap_raw.max.y
+  bot_y = cap_raw.min.y
+  mid_y = (top_y + bot_y) * 0.50
+  front_z = cap_raw.max.z
+  back_z = cap_raw.min.z
+  mid_z = cap_raw.center.z
+  hw = cap_raw.size.x * 0.5
+
+  # Sculpt cohesive crown volume, subtle brow fringe, temple sideburns, and back nape locks directly from the scalp shell.
+  cap_raw
+    | sculpt_inflate(at=(0.0, top_y - 0.016 * s, mid_z), amount=0.006 * s, radius=0.088 * s, subdivs=1)
+    | sculpt_grab(
+        at=(0.0, top_y - 0.048 * s, front_z - 0.016 * s),
+        delta=(0.0, -0.012 * s, 0.003 * s),
+        radius=0.056 * s
+      )
+    | sculpt_grab(
+        at=(hw * 0.88, top_y - 0.068 * s, mid_z + 0.022 * s),
+        delta=(0.001 * s, -0.018 * s, 0.006 * s),
+        radius=0.036 * s, mirror_x=true
+      )
+    | sculpt_grab(
+        at=(0.0, bot_y + 0.020 * s, back_z + 0.022 * s),
+        delta=(0.0, -0.010 * s, -0.002 * s),
+        radius=0.065 * s
+      )
+    | sculpt_crease(
+        spline([
+          (0.026 * s, top_y - 0.028 * s, front_z - 0.024 * s),
+          (0.036 * s, top_y - 0.006 * s, mid_z + 0.006 * s),
+          (0.034 * s, top_y - 0.034 * s, back_z + 0.028 * s)
+        ], segs=10),
+        depth=0.0018 * s, radius=0.024 * s, pinch=0.22, mirror_x=true
+      )
+    | sculpt_crease(
+        spline([
+          (0.052 * s, top_y - 0.044 * s, front_z - 0.036 * s),
+          (hw * 0.86, top_y - 0.036 * s, mid_z + 0.002 * s),
+          (hw * 0.72, mid_y + 0.008 * s, back_z + 0.026 * s)
+        ], segs=10),
+        depth=0.0016 * s, radius=0.024 * s, pinch=0.22, mirror_x=true
+      )
+    | sculpt_crease(
+        spline([
+          (0.028 * s, top_y - 0.048 * s, back_z + 0.032 * s),
+          (0.032 * s, mid_y,             back_z + 0.010 * s),
+          (0.024 * s, bot_y + 0.024 * s, back_z + 0.026 * s)
+        ], segs=8),
+        depth=0.0016 * s, radius=0.022 * s, pinch=0.22, mirror_x=true
+      )
+    | sculpt_smooth(at=(0.0, mid_y, mid_z), radius=0.16 * s, strength=0.25, iters=1, mirror_x=true)
+    | smooth(55)
+}
+
+# Next-generation 3D character macro combining `humanoid_base(...)` with automatic per-tag materials
+# (`skin_mat`, `lip_mat` on `by_tag("lips")`, 3D `eye_sclera_mat`/`eye_iris_mat`/`eye_pupil_mat`)
+# and optional surface-extracted tunic, trousers, boots, and 5-finger gloves.
+def character_humanoid(
+  height=1.80,
+  build=0.0,
+  heavy=0.0,
+  feminine=0.0,
+  head_scale=1.0,
+  shoulder_w=0.42,
+  waist_w=0.28,
+  hip_w=0.32,
+  limb_thick=1.0,
+  pose="apose",
+  hand_curl=0.22,
+  hand_spread=0.15,
+  thumb_curl=0.18,
+  jaw_w=1.0,
+  chin=0.0,
+  cheekbones=0.0,
+  brow=0.35,
+  eye_size=1.0,
+  eye_spacing=1.0,
+  eye_tilt=2.0,
+  eye_depth=0.0,
+  nose_len=1.0,
+  nose_w=1.0,
+  nose_bridge=0.0,
+  lip_fullness=1.0,
+  mouth_w=1.0,
+  ear_style="human",
+  ear_scale=1.0,
+  cranium=1.0,
+  neck_thick=1.0,
+  include_eyes=true,
+  subdivs=1,
+  skin_color="#dda985",
+  lip_color="#ad625a",
+  brow_color="#4a301e",
+  iris_color="#3b6b4c",
+  sclera_color="#f4f0e8",
+  tunic_color="#455f44",
+  trouser_color="#4a3e34",
+  boot_color="#5e3c23",
+  glove_color="#684327",
+  skin_mat="auto",
+  cloth_mat="auto",
+  trouser_mat="auto",
+  boot_mat="auto",
+  glove_mat="auto",
+  tunic=false,
+  trousers=false,
+  boots=false,
+  gloves=false
+) {
+  base_body = humanoid_base(
+    height=height, build=build, heavy=heavy, feminine=feminine,
+    head_scale=head_scale, shoulder_w=shoulder_w, waist_w=waist_w, hip_w=hip_w,
+    limb_thick=limb_thick, pose=pose,
+    hand_curl=hand_curl, hand_spread=hand_spread, thumb_curl=thumb_curl,
+    jaw_w=jaw_w, chin=chin, cheekbones=cheekbones, brow=brow,
+    eye_size=eye_size, eye_spacing=eye_spacing, eye_tilt=eye_tilt, eye_depth=eye_depth,
+    nose_len=nose_len, nose_w=nose_w, nose_bridge=nose_bridge,
+    lip_fullness=lip_fullness, mouth_w=mouth_w,
+    ear_style=ear_style, ear_scale=ear_scale, cranium=cranium, neck_thick=neck_thick,
+    include_eyes=include_eyes, subdivs=subdivs
+  )
+
+  skinned = (skin_mat == "auto"
+    ? (base_body | mat(painted_skin(base=skin_color)))
+    : (base_body | mat(skin_mat)))
+
+  shaded_body = (include_eyes ? (
+    skinned
+      | mat(painted_hair(base=brow_color), faces=by_tag("brows"))
+      | mat(lip_mat(color=lip_color), faces=by_tag("lips"))
+      | mat(eye_sclera_mat(color=sclera_color), faces=by_tag("eye_sclera"))
+      | mat(eye_iris_mat(color=iris_color), faces=by_tag("eye_iris"))
+      | mat(eye_pupil_mat(), faces=by_tag("eye_pupil"))
+  ) : (
+    skinned
+      | mat(painted_hair(base=brow_color), faces=by_tag("brows"))
+      | mat(lip_mat(color=lip_color), faces=by_tag("lips"))
+  ))
+
+  tunic_raw = tunic ? [fitted_garment(base_body, region="chest|abdomen|upper_arm", offset=0.006, thickness=0.005, border_smooth=3, flare=0.005)] : []
+  tunic_part = tunic ? (cloth_mat == "auto" ? [tunic_raw[0] | mat(painted_cloth(color=tunic_color))] : [tunic_raw[0] | mat(cloth_mat)]) : []
+
+  trouser_reg = boots ? "pelvis|thigh" : "pelvis|thigh|shin"
+  trouser_raw = trousers ? [fitted_garment(base_body, region=trouser_reg, offset=0.004, thickness=0.004, border_smooth=3, flare=0.002)] : []
+  trouser_part = trousers ? (trouser_mat == "auto" ? [trouser_raw[0] | mat(painted_cloth(color=trouser_color, rough=0.90, seed=11))] : [trouser_raw[0] | mat(trouser_mat)]) : []
+
+  boot_raw = boots ? [fitted_garment(base_body, region="shin|foot", offset=0.0065, thickness=0.0055, border_smooth=3, flare=0.003)] : []
+  boot_part = boots ? (boot_mat == "auto" ? [boot_raw[0] | mat(painted_leather(color=boot_color, seed=13))] : [boot_raw[0] | mat(boot_mat)]) : []
+
+  glove_raw = gloves ? [fitted_gloves(base_body, offset=0.0025, thickness=0.0025)] : []
+  glove_part = gloves ? (glove_mat == "auto" ? [glove_raw[0] | mat(painted_leather(color=glove_color, seed=17))] : [glove_raw[0] | mat(glove_mat)]) : []
+
+  parts = [shaded_body] + trouser_part + tunic_part + boot_part + glove_part
+  merge(parts) | ground()
 }

@@ -506,6 +506,7 @@ fn bool face_selector_equals(FaceSelector a, FaceSelector b) @local
 		case BY_NORMAL: return a.normal == b.normal && a.angle_deg == b.angle_deg;
 		case BY_BOX:    return a.box.valid == b.box.valid && a.box.min == b.box.min && a.box.max == b.box.max;
 		case BY_MAT:    return a.material == b.material;
+		case BY_TAG:    return a.tag_pattern() == b.tag_pattern();
 		case ALL:
 		case TOP:
 		case BOTTOM:
@@ -1937,6 +1938,47 @@ fn void? EvalCtx.expect_vec3_list(&self, Value* v, sz line, sz col, String what,
 	}
 }
 
+fn FaceSelector? EvalCtx.build_tag_selector_from_val(&self, Value* v, sz line, sz col, String ctx_name) => @pool()
+{
+	if (v.kind == STRING)
+	{
+		if (try fs = mesh::make_tag_selector(v.str)) return fs;
+		self.set_errorf(line, col, "%s() tag pattern must be a non-empty string (max %d bytes)", ctx_name, mesh::MAX_TAG_PATTERN_LEN);
+		return EVAL_ERROR~;
+	}
+	if (v.kind == LIST || v.kind == TUPLE)
+	{
+		if (v.elems == null || v.elems.len() == 0)
+		{
+			self.set_errorf(line, col, "%s() tag list cannot be empty", ctx_name);
+			return EVAL_ERROR~;
+		}
+		DString joined;
+		joined.tinit(64);
+		foreach (i, &el : *v.elems)
+		{
+			if (el.kind != STRING)
+			{
+				self.set_errorf(line, col, "%s() tag list elements must be strings", ctx_name);
+				return EVAL_ERROR~;
+			}
+			String trimmed = el.str.trim();
+			if (trimmed.len == 0)
+			{
+				self.set_errorf(line, col, "%s() tag list elements cannot be empty", ctx_name);
+				return EVAL_ERROR~;
+			}
+			if (i > 0) joined.append_char('|');
+			joined.append_string(trimmed);
+		}
+		if (try fs = mesh::make_tag_selector(joined.str_view())) return fs;
+		self.set_errorf(line, col, "%s() tag pattern exceeds maximum length (%d bytes)", ctx_name, mesh::MAX_TAG_PATTERN_LEN);
+		return EVAL_ERROR~;
+	}
+	self.set_errorf(line, col, "%s() expects a non-empty tag string or list of tag strings", ctx_name);
+	return EVAL_ERROR~;
+}
+
 fn FaceSelector? EvalCtx.resolve_face_selector_value(&self, Value* v, sz line, sz col)
 {
 	if (v.kind == FACE_SELECTOR) return *v.face_sel;
@@ -1946,8 +1988,61 @@ fn FaceSelector? EvalCtx.resolve_face_selector_value(&self, Value* v, sz line, s
 		self.set_errorf(line, col, "Unknown face selector '%s'", v.str);
 		return EVAL_ERROR~;
 	}
-	self.set_error(line, col, "Expected a face selector (top, bottom, front, back, left, right, sides, all, by_normal(...), by_box(...), or by_mat(...))");
+	if (v.kind == LIST)
+	{
+		return self.build_tag_selector_from_val(v, line, col, "by_tag");
+	}
+	self.set_error(line, col, "Expected a face selector (top, bottom, front, back, left, right, sides, all, by_normal(...), by_box(...), by_mat(...), or by_tag(...))");
 	return EVAL_ERROR~;
+}
+
+fn FaceSelector? EvalCtx.parse_region_selector_arg(&self, Program* prog, ExprId eid, sz line, sz col, String ctx_name)
+{
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == FACE_SELECTOR) return *v.face_sel;
+	if (v.kind == STRING)
+	{
+		@pool()
+		{
+			String lower = v.str.to_lower_tcopy();
+			if (lower.starts_with("tag:") || lower.starts_with("region:"))
+			{
+				if (try fs = mesh::parse_face_selector(v.str)) return fs;
+			}
+		};
+	}
+	return self.build_tag_selector_from_val(&v, line, col, ctx_name);
+}
+
+fn void? EvalCtx.parse_enum_word_arg(&self, Program* prog, ExprId eid, sz line, sz col, String what, DString* out_word)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		out_word.clear();
+		out_word.append_string(arg.name);
+		return;
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind != STRING)
+	{
+		self.set_errorf(line, col, "%s must be a string or identifier", what);
+		return EVAL_ERROR~;
+	}
+	out_word.clear();
+	out_word.append_string(v.str);
+}
+
+fn Vec2d? EvalCtx.parse_vec2_or_scalar(&self, Value* v, sz line, sz col, String what)
+{
+	if (v.kind == NUMBER)
+	{
+		double s = self.expect_num(v, line, col, what)!;
+		return { s, s };
+	}
+	return self.expect_vec2(v, line, col, what);
 }
 
 fn FaceSelector? EvalCtx.parse_face_selector_arg(&self, Program* prog, ExprId eid, sz line, sz col)
@@ -2274,6 +2369,9 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "torus":
 		case "capsule":
 		case "plane":
+		case "head_base":
+		case "hand_base":
+		case "humanoid_base":
 			return self.eval_prim_builtin(prog, e, args, piped);
 
 		case "sdf_sphere":
@@ -2307,6 +2405,8 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "by_normal":
 		case "by_box":
 		case "by_mat":
+		case "by_tag":
+		case "by_region":
 		case "sharp":
 			return self.eval_selector_builtin(prog, e, args, piped);
 
@@ -2317,6 +2417,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "loft":
 		case "sweep":
 		case "tube":
+		case "skin_tree":
 		case "load":
 			return self.eval_builder_builtin(prog, e, args, piped);
 
@@ -2368,6 +2469,15 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "merge_coplanar":
 		case "decimate":
 		case "cull_contacts":
+		case "tag":
+		case "region":
+		case "extract":
+		case "shrinkwrap":
+		case "displace_proj":
+		case "sculpt_grab":
+		case "sculpt_inflate":
+		case "sculpt_crease":
+		case "sculpt_smooth":
 			return self.eval_mesh_op_builtin(prog, e, args, piped);
 
 		default:
@@ -4721,15 +4831,18 @@ fn Value? EvalCtx.eval_prim_builtin(&self, Program* prog, Expr e, CallArg[] args
 
 	switch (name)
 	{
-		case "box":       return self.eval_prim_box(prog, e, args);
-		case "sphere":    return self.eval_prim_sphere(prog, e, args);
-		case "icosphere": return self.eval_prim_icosphere(prog, e, args);
-		case "cyl":       return self.eval_prim_cyl(prog, e, args);
-		case "cone":      return self.eval_prim_cone(prog, e, args);
-		case "torus":     return self.eval_prim_torus(prog, e, args);
-		case "capsule":   return self.eval_prim_capsule(prog, e, args);
-		case "plane":     return self.eval_prim_plane(prog, e, args);
-		default:          return EVAL_ERROR~;
+		case "box":           return self.eval_prim_box(prog, e, args);
+		case "sphere":        return self.eval_prim_sphere(prog, e, args);
+		case "icosphere":     return self.eval_prim_icosphere(prog, e, args);
+		case "cyl":           return self.eval_prim_cyl(prog, e, args);
+		case "cone":          return self.eval_prim_cone(prog, e, args);
+		case "torus":         return self.eval_prim_torus(prog, e, args);
+		case "capsule":       return self.eval_prim_capsule(prog, e, args);
+		case "plane":         return self.eval_prim_plane(prog, e, args);
+		case "head_base":     return self.eval_prim_head_base(prog, e, args);
+		case "hand_base":     return self.eval_prim_hand_base(prog, e, args);
+		case "humanoid_base": return self.eval_prim_humanoid_base(prog, e, args);
+		default:              return EVAL_ERROR~;
 	}
 }
 
@@ -5197,6 +5310,314 @@ fn Value? EvalCtx.eval_prim_plane(&self, Program* prog, Expr e, CallArg[] args)
 	return val_mesh(m, self.ev.allocator);
 }
 
+fn bool? EvalCtx.try_bind_head_base_kwarg(&self, Program* prog, CallArg arg, mesh::HeadBaseParams* hp, String fn_name)
+{
+	if (arg.name == "ear_style")
+	{
+		@pool()
+		{
+			DString word;
+			word.tinit(32);
+			self.parse_enum_word_arg(prog, arg.value, arg.line, arg.col, "ear_style", &word)!;
+			mesh::EarStyle? es = mesh::parse_ear_style(word.str_view());
+			if (catch es)
+			{
+				self.set_errorf(arg.line, arg.col, "%s() ear_style must be 'human', 'pointed' ('elf'), or 'goblin'", fn_name);
+				return EVAL_ERROR~;
+			}
+			hp.ear_style = es;
+		};
+		return true;
+	}
+
+	switch (arg.name)
+	{
+		case "jaw_w":
+		case "chin":
+		case "cheekbones":
+		case "brow":
+		case "eye_size":
+		case "eye_spacing":
+		case "eye_tilt":
+		case "eye_depth":
+		case "nose_len":
+		case "nose_w":
+		case "nose_bridge":
+		case "lip_fullness":
+		case "mouth_w":
+		case "ear_scale":
+		case "cranium":
+		case "neck_thick":
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			double val = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+			switch (arg.name)
+			{
+				case "jaw_w":        hp.jaw_w = val;
+				case "chin":         hp.chin = val;
+				case "cheekbones":   hp.cheekbones = val;
+				case "brow":         hp.brow = val;
+				case "eye_size":     hp.eye_size = val;
+				case "eye_spacing":  hp.eye_spacing = val;
+				case "eye_tilt":     hp.eye_tilt = val;
+				case "eye_depth":    hp.eye_depth = val;
+				case "nose_len":     hp.nose_len = val;
+				case "nose_w":       hp.nose_w = val;
+				case "nose_bridge":  hp.nose_bridge = val;
+				case "lip_fullness": hp.lip_fullness = val;
+				case "mouth_w":      hp.mouth_w = val;
+				case "ear_scale":    hp.ear_scale = val;
+				case "cranium":      hp.cranium = val;
+				case "neck_thick":   hp.neck_thick = val;
+			}
+			return true;
+
+		case "include_eyes":
+		case "eyes":
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			hp.include_eyes = self.expect_bool(&v, arg.line, arg.col, arg.name)!;
+			return true;
+
+		default:
+			return false;
+	}
+}
+
+fn Value? EvalCtx.eval_prim_head_base(&self, Program* prog, Expr e, CallArg[] args)
+{
+	mesh::HeadBaseParams params = mesh::default_head_base_params();
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos > 0)
+			{
+				self.set_error(arg.line, arg.col, "head_base() accepts at most 1 positional argument (scale=1.0); pass facial parameters as keywords");
+				return EVAL_ERROR~;
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			params.scale = self.expect_num(&v, arg.line, arg.col, "head_base scale")!;
+			pos++;
+			continue;
+		}
+		if (self.try_bind_head_base_kwarg(prog, arg, &params, "head_base")!) continue;
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (arg.name)
+		{
+			case "scale":
+				params.scale = self.expect_num(&v, arg.line, arg.col, "head_base scale")!;
+			case "subdivs": case "subdivisions":
+				params.subdivs = self.expect_int(&v, arg.line, arg.col, "head_base subdivs")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'head_base'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	PolyMesh? m = mesh::build_head_base(params, self.ev.allocator);
+	if (catch m)
+	{
+		self.set_error(e.line, e.col, "head_base() received invalid or out-of-range parameters");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_prim_hand_base(&self, Program* prog, Expr e, CallArg[] args)
+{
+	mesh::HandBaseParams params = mesh::default_hand_base_params();
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos > 0)
+			{
+				self.set_error(arg.line, arg.col, "hand_base() accepts at most 1 positional argument (scale=1.0); pass hand parameters as keywords");
+				return EVAL_ERROR~;
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			params.scale = self.expect_num(&v, arg.line, arg.col, "hand_base scale")!;
+			pos++;
+			continue;
+		}
+		if (arg.name == "side")
+		{
+			Expr se = *prog.expr(arg.value);
+			if (se.kind == IDENT && !self.has_bound_ident(se.name))
+			{
+				@pool()
+				{
+					String lower = se.name.to_lower_tcopy();
+					if (lower == "right" || lower == "r") { params.side = 1; }
+					else if (lower == "left" || lower == "l") { params.side = -1; }
+					else
+					{
+						self.set_error(arg.line, arg.col, "hand_base() side must be 1, -1, 'right', or 'left'");
+						return EVAL_ERROR~;
+					}
+				};
+				continue;
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			if (v.kind == NUMBER)
+			{
+				int s = self.expect_int(&v, arg.line, arg.col, "hand_base side")!;
+				if (s != 1 && s != -1)
+				{
+					self.set_error(arg.line, arg.col, "hand_base() side must be 1, -1, 'right', or 'left'");
+					return EVAL_ERROR~;
+				}
+				params.side = s;
+			}
+			else if (v.kind == STRING)
+			{
+				@pool()
+				{
+					String lower = v.str.to_lower_tcopy();
+					if (lower == "right" || lower == "r") { params.side = 1; }
+					else if (lower == "left" || lower == "l") { params.side = -1; }
+					else
+					{
+						self.set_error(arg.line, arg.col, "hand_base() side must be 1, -1, 'right', or 'left'");
+						return EVAL_ERROR~;
+					}
+				};
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "hand_base() side must be 1, -1, 'right', or 'left'");
+				return EVAL_ERROR~;
+			}
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (arg.name)
+		{
+			case "scale":
+				params.scale = self.expect_num(&v, arg.line, arg.col, "hand_base scale")!;
+			case "curl":
+				params.curl = self.expect_num(&v, arg.line, arg.col, "hand_base curl")!;
+			case "spread":
+				params.spread = self.expect_num(&v, arg.line, arg.col, "hand_base spread")!;
+			case "thumb_curl":
+				params.thumb_curl = self.expect_num(&v, arg.line, arg.col, "hand_base thumb_curl")!;
+			case "finger_len":
+				params.finger_len = self.expect_num(&v, arg.line, arg.col, "hand_base finger_len")!;
+			case "thick": case "thickness":
+				params.thick = self.expect_num(&v, arg.line, arg.col, "hand_base thick")!;
+			case "subdivs": case "subdivisions":
+				params.subdivs = self.expect_int(&v, arg.line, arg.col, "hand_base subdivs")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'hand_base'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	PolyMesh? m = mesh::build_hand_base(params, self.ev.allocator);
+	if (catch m)
+	{
+		self.set_error(e.line, e.col, "hand_base() received invalid or out-of-range parameters");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_prim_humanoid_base(&self, Program* prog, Expr e, CallArg[] args)
+{
+	mesh::HumanoidBaseParams params = mesh::default_humanoid_base_params();
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos > 0)
+			{
+				self.set_error(arg.line, arg.col, "humanoid_base() accepts at most 1 positional argument (height=1.80); pass body and facial parameters as keywords");
+				return EVAL_ERROR~;
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			params.height = self.expect_num(&v, arg.line, arg.col, "humanoid_base height")!;
+			pos++;
+			continue;
+		}
+		if (arg.name == "pose")
+		{
+			@pool()
+			{
+				DString word;
+				word.tinit(32);
+				self.parse_enum_word_arg(prog, arg.value, arg.line, arg.col, "pose", &word)!;
+				mesh::HumanoidPose? hp = mesh::parse_humanoid_pose(word.str_view());
+				if (catch hp)
+				{
+					self.set_error(arg.line, arg.col, "humanoid_base() pose must be 'apose', 'tpose', or 'relaxed'");
+					return EVAL_ERROR~;
+				}
+				params.pose = hp;
+			};
+			continue;
+		}
+		if (self.try_bind_head_base_kwarg(prog, arg, &params.head, "humanoid_base")!) continue;
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (arg.name)
+		{
+			case "height":
+				params.height = self.expect_num(&v, arg.line, arg.col, "humanoid_base height")!;
+			case "build":
+				params.build = self.expect_num(&v, arg.line, arg.col, "humanoid_base build")!;
+			case "heavy":
+				params.heavy = self.expect_num(&v, arg.line, arg.col, "humanoid_base heavy")!;
+			case "feminine":
+				params.feminine = self.expect_num(&v, arg.line, arg.col, "humanoid_base feminine")!;
+			case "head_scale":
+				params.head_scale = self.expect_num(&v, arg.line, arg.col, "humanoid_base head_scale")!;
+			case "shoulder_w":
+				params.shoulder_w = self.expect_num(&v, arg.line, arg.col, "humanoid_base shoulder_w")!;
+			case "waist_w":
+				params.waist_w = self.expect_num(&v, arg.line, arg.col, "humanoid_base waist_w")!;
+			case "hip_w":
+				params.hip_w = self.expect_num(&v, arg.line, arg.col, "humanoid_base hip_w")!;
+			case "limb_thick":
+				params.limb_thick = self.expect_num(&v, arg.line, arg.col, "humanoid_base limb_thick")!;
+			case "hand_curl":
+				params.hand_curl = self.expect_num(&v, arg.line, arg.col, "humanoid_base hand_curl")!;
+			case "hand_spread":
+				params.hand_spread = self.expect_num(&v, arg.line, arg.col, "humanoid_base hand_spread")!;
+			case "thumb_curl":
+				params.thumb_curl = self.expect_num(&v, arg.line, arg.col, "humanoid_base thumb_curl")!;
+			case "subdivs": case "subdivisions":
+				params.subdivs = self.expect_int(&v, arg.line, arg.col, "humanoid_base subdivs")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'humanoid_base'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	PolyMesh? m = mesh::build_humanoid_base(params, self.ev.allocator);
+	if (catch m)
+	{
+		self.set_error(e.line, e.col, "humanoid_base() received invalid or out-of-range parameters");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(m, self.ev.allocator);
+}
+
 // --- Mesh pipe / direct operators ---
 
 fn Value? EvalCtx.extract_mesh_target(&self, Program* prog, Expr e, CallArg[] args, Value* piped, CallArg[]* rest_out)
@@ -5552,6 +5973,31 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "cull_contacts":
 			return self.eval_op_cull_contacts(prog, e, &target, rest);
+
+		case "tag":
+		case "region":
+			return self.eval_op_tag(prog, e, &target, rest);
+
+		case "extract":
+			return self.eval_op_extract(prog, e, &target, rest);
+
+		case "shrinkwrap":
+			return self.eval_op_shrinkwrap(prog, e, &target, rest);
+
+		case "displace_proj":
+			return self.eval_op_displace_proj(prog, e, &target, rest);
+
+		case "sculpt_grab":
+			return self.eval_op_sculpt_grab(prog, e, &target, rest);
+
+		case "sculpt_inflate":
+			return self.eval_op_sculpt_inflate(prog, e, &target, rest);
+
+		case "sculpt_crease":
+			return self.eval_op_sculpt_crease(prog, e, &target, rest);
+
+		case "sculpt_smooth":
+			return self.eval_op_sculpt_smooth(prog, e, &target, rest);
 
 		default:
 			return EVAL_ERROR~;
@@ -6940,9 +7386,34 @@ fn Value? EvalCtx.eval_selector_builtin(&self, Program* prog, Expr e, CallArg[] 
 		case "by_normal": return self.eval_sel_by_normal(prog, e, args);
 		case "by_box":    return self.eval_sel_by_box(prog, e, args);
 		case "by_mat":    return self.eval_sel_by_mat(prog, e, args);
+		case "by_tag":
+		case "by_region": return self.eval_sel_by_tag(prog, e, args);
 		case "sharp":     return self.eval_sel_sharp(prog, e, args);
 		default:          return EVAL_ERROR~;
 	}
+}
+
+fn Value? EvalCtx.eval_sel_by_tag(&self, Program* prog, Expr e, CallArg[] args)
+{
+	String fn_name = e.call.callee;
+	if (args.len != 1) return self.arity_err(e, fn_name, "1");
+	if (args[0].name.len > 0
+		&& args[0].name != "pattern"
+		&& args[0].name != "pat"
+		&& args[0].name != "tag"
+		&& args[0].name != "tags"
+		&& args[0].name != "region"
+		&& args[0].name != "regions"
+		&& args[0].name != "name")
+	{
+		self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for '%s'", args[0].name, fn_name);
+		return EVAL_ERROR~;
+	}
+
+	Value v = self.eval_expr(prog, args[0].value)!;
+	defer v.free();
+	FaceSelector sel = self.build_tag_selector_from_val(&v, args[0].line, args[0].col, fn_name)!;
+	return val_face_sel(sel, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_sel_by_normal(&self, Program* prog, Expr e, CallArg[] args)
@@ -7229,9 +7700,247 @@ fn Value? EvalCtx.eval_builder_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "loft":      return self.eval_builder_loft(prog, e, args);
 		case "sweep":     return self.eval_builder_sweep(prog, e, args);
 		case "tube":      return self.eval_builder_tube(prog, e, args);
+		case "skin_tree": return self.eval_builder_skin_tree(prog, e, args);
 		case "load":      return self.eval_builder_load(prog, e, args);
 		default:          return EVAL_ERROR~;
 	}
+}
+
+fn Vec3d? EvalCtx.parse_skin_radii(&self, Value* v, sz line, sz col)
+{
+	if (v.kind == NUMBER)
+	{
+		double r = self.expect_num(v, line, col, "skin_tree radius")!;
+		return { r, r, r };
+	}
+	if ((v.kind == TUPLE || v.kind == LIST) && v.elems != null && v.elems.len() == 3)
+	{
+		return self.expect_vec3(v, line, col, "skin_tree radii");
+	}
+	self.set_error(line, col, "skin_tree() radii must be a number r or a 3-tuple (rx, ry, rz)");
+	return EVAL_ERROR~;
+}
+
+fn void? EvalCtx.parse_skin_parent(
+	&self,
+	Value* v,
+	sz node_idx,
+	sz node_count,
+	sz line,
+	sz col,
+	int* out_parent,
+	String* out_parent_name,
+	bool* out_has_name)
+{
+	*out_has_name = false;
+	*out_parent_name = "";
+	if (v.kind == NUMBER)
+	{
+		int pidx = self.expect_int(v, line, col, "skin_tree parent")!;
+		if (pidx < -1 || pidx >= (int)node_count || pidx == (int)node_idx)
+		{
+			self.set_errorf(line, col, "skin_tree() node %d parent index %d is out of range or self-referential", node_idx, pidx);
+			return EVAL_ERROR~;
+		}
+		*out_parent = pidx;
+		return;
+	}
+	if (v.kind == STRING)
+	{
+		if (v.str.len == 0)
+		{
+			*out_parent = -1;
+			return;
+		}
+		*out_parent = -1;
+		*out_parent_name = v.str;
+		*out_has_name = true;
+		return;
+	}
+	self.set_errorf(line, col, "skin_tree() node %d parent must be an integer index, a parent name string, or \"\" / -1", node_idx);
+	return EVAL_ERROR~;
+}
+
+fn Value? EvalCtx.eval_builder_skin_tree(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	Value nodes_val;
+	defer nodes_val.free();
+	bool has_nodes = false;
+	mesh::SkinTreeOptions opts = { .subdivs = 0, .limb_segments = 1, .uv_weight = 0.0f };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					nodes_val.free();
+					nodes_val = v;
+					v = {};
+					has_nodes = true;
+				case 1:
+					opts.subdivs = self.expect_int(&v, arg.line, arg.col, "skin_tree subdivs")!;
+				case 2:
+					opts.limb_segments = self.expect_int(&v, arg.line, arg.col, "skin_tree limb_segments")!;
+				case 3:
+					opts.uv_weight = (float)self.expect_num(&v, arg.line, arg.col, "skin_tree uv_weight")!;
+				default:
+					self.set_error(arg.line, arg.col, "skin_tree() accepts at most 4 positional arguments (nodes, subdivs=0, limb_segments=1, uv_weight=0.0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "nodes":
+					nodes_val.free();
+					nodes_val = v;
+					v = {};
+					has_nodes = true;
+				case "subdivs": case "subdivisions": case "levels":
+					opts.subdivs = self.expect_int(&v, arg.line, arg.col, "skin_tree subdivs")!;
+				case "limb_segments": case "segs": case "segments":
+					opts.limb_segments = self.expect_int(&v, arg.line, arg.col, "skin_tree limb_segments")!;
+				case "uv_weight":
+					opts.uv_weight = (float)self.expect_num(&v, arg.line, arg.col, "skin_tree uv_weight")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'skin_tree'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_nodes || (nodes_val.kind != LIST && nodes_val.kind != TUPLE) || nodes_val.elems == null || nodes_val.elems.len() == 0)
+	{
+		self.set_error(e.line, e.col, "skin_tree() requires a non-empty list of joint node tuples");
+		return EVAL_ERROR~;
+	}
+
+	sz n = nodes_val.elems.len();
+	mesh::SkinNode[] skin_nodes = alloc::new_array(tmem, mesh::SkinNode, n);
+	String[] parent_names = alloc::new_array(tmem, String, n);
+	bool[] has_parent_name = alloc::new_array(tmem, bool, n);
+	HashMap {String, int} name_to_idx;
+	name_to_idx.tinit(n * 2 + 8);
+
+	for (sz i = 0; i < n; i++)
+	{
+		Value* item = nodes_val.elems.get_ref(i);
+		if ((item.kind != TUPLE && item.kind != LIST) || item.elems == null)
+		{
+			self.set_errorf(e.line, e.col, "skin_tree() node %d must be a tuple or list", i);
+			return EVAL_ERROR~;
+		}
+		sz ilen = item.elems.len();
+		if (ilen < 2 || ilen > 6)
+		{
+			self.set_errorf(e.line, e.col, "skin_tree() node %d must have 2..6 elements", i);
+			return EVAL_ERROR~;
+		}
+
+		mesh::SkinNode sn = { .parent = -1 };
+		Value* e0 = item.elems.get_ref(0);
+
+		if (ilen == 2)
+		{
+			sn.pos = self.expect_vec3(e0, e.line, e.col, "skin_tree node pos")!;
+			sn.radii = self.parse_skin_radii(item.elems.get_ref(1), e.line, e.col)!;
+			sn.parent = i == 0 ? -1 : (int)(i - 1);
+		}
+		else if (ilen == 3 && (e0.kind == TUPLE || e0.kind == LIST))
+		{
+			sn.pos = self.expect_vec3(e0, e.line, e.col, "skin_tree node pos")!;
+			sn.radii = self.parse_skin_radii(item.elems.get_ref(1), e.line, e.col)!;
+			self.parse_skin_parent(
+				item.elems.get_ref(2), i, n, e.line, e.col,
+				&sn.parent, &parent_names[i], &has_parent_name[i])!;
+		}
+		else
+		{
+			if (e0.kind != STRING)
+			{
+				self.set_errorf(e.line, e.col, "skin_tree() node %d first element must be a node name string (or (x, y, z) pos for 2/3-tuples)", i);
+				return EVAL_ERROR~;
+			}
+			sn.name = e0.str;
+			sn.pos = self.expect_vec3(item.elems.get_ref(1), e.line, e.col, "skin_tree node pos")!;
+			sn.radii = self.parse_skin_radii(item.elems.get_ref(2), e.line, e.col)!;
+
+			if (ilen == 3)
+			{
+				sn.parent = -1;
+				sn.tag = sn.name;
+			}
+			else
+			{
+				self.parse_skin_parent(
+					item.elems.get_ref(3), i, n, e.line, e.col,
+					&sn.parent, &parent_names[i], &has_parent_name[i])!;
+				if (ilen >= 5)
+				{
+					Value* e4 = item.elems.get_ref(4);
+					if (e4.kind != STRING)
+					{
+						self.set_errorf(e.line, e.col, "skin_tree() node %d tag must be a string", i);
+						return EVAL_ERROR~;
+					}
+					sn.tag = e4.str;
+				}
+				else
+				{
+					sn.tag = sn.name;
+				}
+				if (ilen == 6)
+				{
+					sn.roll_deg = self.expect_num(item.elems.get_ref(5), e.line, e.col, "skin_tree node roll_deg")!;
+				}
+			}
+		}
+
+		if (sn.name.len > 0)
+		{
+			if (name_to_idx.has_key(sn.name))
+			{
+				self.set_errorf(e.line, e.col, "skin_tree(): duplicate node name '%s'", sn.name);
+				return EVAL_ERROR~;
+			}
+			name_to_idx[sn.name] = (int)i;
+		}
+		skin_nodes[i] = sn;
+	}
+
+	for (sz i = 0; i < n; i++)
+	{
+		if (!has_parent_name[i]) continue;
+		if (try pidx = name_to_idx[parent_names[i]])
+		{
+			if (pidx == (int)i)
+			{
+				self.set_errorf(e.line, e.col, "skin_tree(): node '%s' cannot be its own parent", parent_names[i]);
+				return EVAL_ERROR~;
+			}
+			skin_nodes[i].parent = pidx;
+		}
+		else
+		{
+			self.set_errorf(e.line, e.col, "skin_tree(): node %d references unknown parent '%s'", i, parent_names[i]);
+			return EVAL_ERROR~;
+		}
+	}
+
+	PolyMesh? built = mesh::build_skin_tree(skin_nodes, opts, self.ev.allocator);
+	if (catch built)
+	{
+		self.set_error(e.line, e.col, "skin_tree() received invalid topology, cycles, zero-length bones, collinear hub branches, or out-of-range options");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(built, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_builder_bezier(&self, Program* prog, Expr e, CallArg[] args) => @pool()
@@ -10649,6 +11358,930 @@ fn Value? EvalCtx.eval_op_cull_contacts(&self, Program* prog, Expr e, Value* tar
 	Value out = *target;
 	*target = {};
 	return out;
+}
+
+fn PolyMesh*? EvalCtx.resolve_mesh_or_part_name(&self, Value* v, sz line, sz col, String op_name)
+{
+	if (v.kind == MESH) return v.mesh;
+	if (v.kind == STRING)
+	{
+		ScenePart*? part = self.ev.scene.find_part(v.str);
+		if (catch part)
+		{
+			self.set_errorf(line, col, "%s(): part '%s' not found in scene", op_name, v.str);
+			return EVAL_ERROR~;
+		}
+		return &part.mesh;
+	}
+	self.set_errorf(line, col, "%s() target must be a mesh or a part name string", op_name);
+	return EVAL_ERROR~;
+}
+
+fn String? EvalCtx.resolve_displace_image_path(&self, String raw_path, sz line, sz col)
+{
+	if (raw_path.len == 0)
+	{
+		self.set_error(line, col, "displace_proj() path cannot be empty");
+		return EVAL_ERROR~;
+	}
+	foreach (ch : raw_path)
+	{
+		if (ch == '\0')
+		{
+			self.set_error(line, col, "displace_proj() path cannot contain NUL bytes");
+			return EVAL_ERROR~;
+		}
+	}
+
+	if (self.ev.sandbox_root.len > 0)
+	{
+		if (eval_has_parent_segment(raw_path))
+		{
+			self.set_errorf(line, col, "Cannot load image '%s': '..' segments are not allowed under sandbox root", raw_path);
+			return EVAL_ERROR~;
+		}
+		if (raw_path[0] == '/' || raw_path[0] == '\\')
+		{
+			self.set_errorf(line, col, "Cannot load image '%s': absolute paths are not allowed under sandbox root", raw_path);
+			return EVAL_ERROR~;
+		}
+		DString out_path;
+		out_path.init(self.ev.allocator, 256);
+		defer out_path.free();
+		@pool()
+		{
+			Path? root_abs = self.ev.sandbox_root.to_absolute_path(tmem);
+			if (catch root_abs)
+			{
+				self.set_errorf(line, col, "Invalid sandbox root '%s'", self.ev.sandbox_root);
+				return EVAL_ERROR~;
+			}
+			Path? raw_norm = path::tnew(raw_path);
+			if (catch raw_norm)
+			{
+				self.set_errorf(line, col, "Invalid image path '%s'", raw_path);
+				return EVAL_ERROR~;
+			}
+			if (raw_norm.is_absolute() ?? false)
+			{
+				self.set_errorf(line, col, "Cannot load image '%s': absolute paths are not allowed under sandbox root", raw_path);
+				return EVAL_ERROR~;
+			}
+			Path base_p = root_abs;
+			if (self.ev.base_dir.len > 0)
+			{
+				if (try b_abs = self.ev.base_dir.to_absolute_path(tmem))
+				{
+					if ((String)b_abs == (String)root_abs || eval_path_is_within((String)b_abs, (String)root_abs))
+					{
+						base_p = b_abs;
+					}
+				}
+			}
+			Path? joined = base_p.tappend((String)raw_norm);
+			if (catch joined)
+			{
+				self.set_errorf(line, col, "Invalid image path '%s'", raw_path);
+				return EVAL_ERROR~;
+			}
+			String target_str = (String)joined;
+			if (!eval_path_is_within(target_str, (String)root_abs))
+			{
+				self.set_errorf(line, col, "Cannot load image '%s': path escapes sandbox root", raw_path);
+				return EVAL_ERROR~;
+			}
+			if (!file::is_file(target_str))
+			{
+				self.set_errorf(line, col, "Cannot load image '%s': file not found", raw_path);
+				return EVAL_ERROR~;
+			}
+			out_path.append_string(target_str);
+		};
+		return out_path.copy_str(self.ev.allocator);
+	}
+
+	DString resolved;
+	resolved.init(self.ev.allocator, 256);
+	defer resolved.free();
+	bool found = false;
+	@pool()
+	{
+		Path? raw_norm = path::tnew(raw_path);
+		bool is_abs = @ok(raw_norm) ? (raw_norm.is_absolute() ?? false) : false;
+		if (!is_abs && self.ev.base_dir.len > 0)
+		{
+			if (try bp = path::tnew(self.ev.base_dir))
+			{
+				if (try full = bp.tappend(raw_path))
+				{
+					String fs = (String)full;
+					if (file::is_file(fs))
+					{
+						resolved.append_string(fs);
+						found = true;
+					}
+				}
+			}
+		}
+		if (!found && file::is_file(raw_path))
+		{
+			resolved.append_string(raw_path);
+			found = true;
+		}
+	};
+	if (!found)
+	{
+		self.set_errorf(line, col, "Cannot load image '%s': file not found", raw_path);
+		return EVAL_ERROR~;
+	}
+	return resolved.copy_str(self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_tag(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	String op_name = e.call.callee;
+	Value name_val;
+	defer name_val.free();
+	bool has_name = false;
+	FaceSelector faces_sel = { .kind = ALL };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 1) || arg.name == "faces" || arg.name == "sel")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 0)
+			{
+				if (v.kind != STRING)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() region tag name must be a string", op_name);
+					return EVAL_ERROR~;
+				}
+				name_val.free();
+				name_val = v;
+				v = {};
+				has_name = true;
+			}
+			else
+			{
+				self.set_errorf(arg.line, arg.col, "%s() accepts at most 2 arguments (name, faces=all)", op_name);
+				return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "name": case "tag": case "region":
+					if (v.kind != STRING)
+					{
+						self.set_errorf(arg.line, arg.col, "%s() region tag name must be a string", op_name);
+						return EVAL_ERROR~;
+					}
+					name_val.free();
+					name_val = v;
+					v = {};
+					has_name = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, op_name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_name)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires a region tag name string", op_name);
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh out = target.mesh.clone(self.ev.allocator);
+	mesh::op_set_faces_tag(&out, faces_sel, name_val.str);
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_extract(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	mesh::ExtractParams params = mesh::default_extract_params();
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "faces" || arg.name == "sel")
+		{
+			params.faces = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			params.faces = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "extract")!;
+			continue;
+		}
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Expr ae = *prog.expr(arg.value);
+			if (ae.kind == IDENT && !self.has_bound_ident(ae.name))
+			{
+				params.faces = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+				pos = 1;
+				continue;
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			if (v.kind == NUMBER)
+			{
+				params.offset = self.expect_num(&v, arg.line, arg.col, "extract offset")!;
+				pos = 2;
+				continue;
+			}
+			params.faces = self.resolve_face_selector_value(&v, arg.line, arg.col)!;
+			pos = 1;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 1: params.offset = self.expect_num(&v, arg.line, arg.col, "extract offset")!;
+				case 2: params.thickness = self.expect_num(&v, arg.line, arg.col, "extract thickness")!;
+				default:
+					self.set_error(arg.line, arg.col, "extract() accepts at most 3 positional arguments (faces=all, offset=0.006, thickness=0.004)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "offset":
+					params.offset = self.expect_num(&v, arg.line, arg.col, "extract offset")!;
+				case "thickness": case "thick":
+					params.thickness = self.expect_num(&v, arg.line, arg.col, "extract thickness")!;
+				case "border_smooth": case "smooth_border":
+					params.border_smooth = self.expect_int(&v, arg.line, arg.col, "extract border_smooth")!;
+				case "flare":
+					params.flare = self.expect_num(&v, arg.line, arg.col, "extract flare")!;
+				case "solid":
+					params.solid = self.expect_bool(&v, arg.line, arg.col, "extract solid")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'extract'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? out = mesh::op_extract(target.mesh, params, self.ev.allocator);
+	if (catch err = out)
+	{
+		if (err == mesh::GARMENT_EMPTY_SELECTION)
+		{
+			self.set_error(e.line, e.col, "extract() matched zero faces on the source mesh");
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "extract() requires offset >= -1.0, thickness >= 1e-5 (when solid), border_smooth in 0..16, and flare >= -1.0");
+		}
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_shrinkwrap(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Value tgt_val;
+	defer tgt_val.free();
+	bool has_tgt = false;
+	sz tgt_line = e.line;
+	sz tgt_col = e.col;
+	double offset = 0.004;
+	mesh::ShrinkwrapMode mode = NEAREST_SURFACE;
+	FaceSelector faces_sel = { .kind = ALL };
+	double blend = 1.0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 2) || arg.name == "mode")
+		{
+			@pool()
+			{
+				DString word;
+				word.tinit(32);
+				self.parse_enum_word_arg(prog, arg.value, arg.line, arg.col, "shrinkwrap mode", &word)!;
+				switch (word.str_view().to_lower_tcopy())
+				{
+					case "nearest":
+					case "nearest_surface":
+					case "closest":
+						mode = NEAREST_SURFACE;
+					case "normal":
+					case "project_normal":
+					case "project":
+						mode = PROJECT_NORMAL;
+					default:
+						self.set_error(arg.line, arg.col, "shrinkwrap() mode must be 'nearest' or 'normal'");
+						return EVAL_ERROR~;
+				}
+			};
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos == 3) || arg.name == "faces" || arg.name == "sel")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "shrinkwrap")!;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					if (has_tgt)
+					{
+						self.set_error(arg.line, arg.col, "shrinkwrap() received duplicate target argument");
+						return EVAL_ERROR~;
+					}
+					tgt_val = v;
+					v = {};
+					has_tgt = true;
+					tgt_line = arg.line;
+					tgt_col = arg.col;
+				case 1: offset = self.expect_num(&v, arg.line, arg.col, "shrinkwrap offset")!;
+				case 4: blend = self.expect_num(&v, arg.line, arg.col, "shrinkwrap blend")!;
+				default:
+					self.set_error(arg.line, arg.col, "shrinkwrap() accepts at most 5 positional arguments (target, offset=0.004, mode=\"nearest\", faces=all, blend=1.0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "target": case "other": case "surface":
+					if (has_tgt)
+					{
+						self.set_error(arg.line, arg.col, "shrinkwrap() received duplicate target argument");
+						return EVAL_ERROR~;
+					}
+					tgt_val = v;
+					v = {};
+					has_tgt = true;
+					tgt_line = arg.line;
+					tgt_col = arg.col;
+				case "offset":
+					offset = self.expect_num(&v, arg.line, arg.col, "shrinkwrap offset")!;
+				case "blend": case "factor":
+					blend = self.expect_num(&v, arg.line, arg.col, "shrinkwrap blend")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'shrinkwrap'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_tgt)
+	{
+		self.set_error(e.line, e.col, "shrinkwrap() requires a target mesh or scene part name");
+		return EVAL_ERROR~;
+	}
+	PolyMesh* tgt_mesh = self.resolve_mesh_or_part_name(&tgt_val, tgt_line, tgt_col, "shrinkwrap")!;
+	PolyMesh? out = mesh::op_shrinkwrap(target.mesh, tgt_mesh, offset, mode, faces_sel, blend, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "shrinkwrap() requires non-empty meshes, finite offset, and blend in [0.0, 1.0]");
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_displace_proj(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Value path_val;
+	defer path_val.free();
+	bool has_path = false;
+	sz path_line = e.line;
+	sz path_col = e.col;
+	mesh::DisplaceProjParams params = mesh::default_displace_proj_params();
+	uint layer = 0;
+	sz pos_idx = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos_idx == 11) || arg.name == "mode")
+		{
+			@pool()
+			{
+				DString word;
+				word.tinit(32);
+				self.parse_enum_word_arg(prog, arg.value, arg.line, arg.col, "displace_proj mode", &word)!;
+				switch (word.str_view().to_lower_tcopy())
+				{
+					case "dir":
+					case "along_dir":
+						params.mode = ALONG_DIR;
+					case "normal":
+					case "along_normal":
+						params.mode = ALONG_NORMAL;
+					default:
+						self.set_error(arg.line, arg.col, "displace_proj() mode must be 'dir' or 'normal'");
+						return EVAL_ERROR~;
+				}
+			};
+			if (arg.name.len == 0) pos_idx++;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos_idx == 15) || arg.name == "faces" || arg.name == "sel")
+		{
+			params.faces = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos_idx++;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			params.faces = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "displace_proj")!;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos_idx)
+			{
+				case 0:
+					if (v.kind != STRING || v.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "displace_proj() path must be a non-empty string");
+						return EVAL_ERROR~;
+					}
+					path_val.free();
+					path_val = v;
+					v = {};
+					has_path = true;
+					path_line = arg.line;
+					path_col = arg.col;
+				case 1:  params.pos = self.expect_vec3(&v, arg.line, arg.col, "displace_proj pos")!;
+				case 2:  params.dir = self.expect_vec3(&v, arg.line, arg.col, "displace_proj dir")!;
+				case 3:  params.up = self.expect_vec3(&v, arg.line, arg.col, "displace_proj up")!;
+				case 4:  params.size = self.parse_vec2_or_scalar(&v, arg.line, arg.col, "displace_proj size")!;
+				case 5:  params.depth = self.expect_num(&v, arg.line, arg.col, "displace_proj depth")!;
+				case 6:
+					params.reach = self.expect_num(&v, arg.line, arg.col, "displace_proj reach")!;
+					if (!math::is_finite(params.reach) || params.reach <= 0.0)
+					{
+						self.set_error(arg.line, arg.col, "displace_proj() reach must be > 0");
+						return EVAL_ERROR~;
+					}
+				case 7:  params.mid = self.expect_num(&v, arg.line, arg.col, "displace_proj mid")!;
+				case 8:  params.blur_radius = self.expect_int(&v, arg.line, arg.col, "displace_proj blur")!;
+				case 9:  params.normal_falloff = self.expect_num(&v, arg.line, arg.col, "displace_proj normal_falloff")!;
+				case 10: params.border_fade = self.expect_num(&v, arg.line, arg.col, "displace_proj border_fade")!;
+				case 12: params.mirror_x = self.expect_bool(&v, arg.line, arg.col, "displace_proj mirror_x")!;
+				case 13:
+					long l = self.expect_long(&v, arg.line, arg.col, "displace_proj layer")!;
+					if (l < 0 || l > (long)uint::max)
+					{
+						self.set_error(arg.line, arg.col, "displace_proj() layer must be >= 0");
+						return EVAL_ERROR~;
+					}
+					layer = (uint)l;
+				case 14: params.subdivs = self.expect_int(&v, arg.line, arg.col, "displace_proj subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "displace_proj() received too many positional arguments");
+					return EVAL_ERROR~;
+			}
+			pos_idx++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "path": case "src": case "source":
+					if (v.kind != STRING || v.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "displace_proj() path must be a non-empty string");
+						return EVAL_ERROR~;
+					}
+					path_val.free();
+					path_val = v;
+					v = {};
+					has_path = true;
+					path_line = arg.line;
+					path_col = arg.col;
+				case "pos": case "center":
+					params.pos = self.expect_vec3(&v, arg.line, arg.col, "displace_proj pos")!;
+				case "dir":
+					params.dir = self.expect_vec3(&v, arg.line, arg.col, "displace_proj dir")!;
+				case "up":
+					params.up = self.expect_vec3(&v, arg.line, arg.col, "displace_proj up")!;
+				case "size":
+					params.size = self.parse_vec2_or_scalar(&v, arg.line, arg.col, "displace_proj size")!;
+				case "depth":
+					params.depth = self.expect_num(&v, arg.line, arg.col, "displace_proj depth")!;
+				case "reach":
+					params.reach = self.expect_num(&v, arg.line, arg.col, "displace_proj reach")!;
+					if (!math::is_finite(params.reach) || params.reach <= 0.0)
+					{
+						self.set_error(arg.line, arg.col, "displace_proj() reach must be > 0");
+						return EVAL_ERROR~;
+					}
+				case "mid":
+					params.mid = self.expect_num(&v, arg.line, arg.col, "displace_proj mid")!;
+				case "blur": case "blur_radius":
+					params.blur_radius = self.expect_int(&v, arg.line, arg.col, "displace_proj blur")!;
+				case "normal_falloff":
+					params.normal_falloff = self.expect_num(&v, arg.line, arg.col, "displace_proj normal_falloff")!;
+				case "border_fade":
+					params.border_fade = self.expect_num(&v, arg.line, arg.col, "displace_proj border_fade")!;
+				case "mirror_x": case "mirror":
+					params.mirror_x = self.expect_bool(&v, arg.line, arg.col, "displace_proj mirror_x")!;
+				case "layer":
+					long l = self.expect_long(&v, arg.line, arg.col, "displace_proj layer")!;
+					if (l < 0 || l > (long)uint::max)
+					{
+						self.set_error(arg.line, arg.col, "displace_proj() layer must be >= 0");
+						return EVAL_ERROR~;
+					}
+					layer = (uint)l;
+				case "subdivs": case "subdivisions":
+					params.subdivs = self.expect_int(&v, arg.line, arg.col, "displace_proj subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'displace_proj'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_path)
+	{
+		self.set_error(e.line, e.col, "displace_proj() requires an image file 'path' string");
+		return EVAL_ERROR~;
+	}
+
+	params.zero_mid = params.mid == 0.0;
+	params.no_blur = params.blur_radius == 0;
+	params.no_normal_falloff = params.normal_falloff == 0.0;
+	params.no_border_fade = params.border_fade == 0.0;
+
+	String resolved = self.resolve_displace_image_path(path_val.str, path_line, path_col)!;
+	defer free_owned_str(&resolved, self.ev.allocator);
+
+	char[]? bytes = file::load(self.ev.allocator, resolved);
+	if (catch bytes)
+	{
+		self.set_errorf(path_line, path_col, "displace_proj(): failed to read '%s'", path_val.str);
+		return EVAL_ERROR~;
+	}
+	defer alloc::free(self.ev.allocator, bytes);
+
+	PolyMesh? out = mesh::op_displace_proj_bytes(target.mesh, bytes, layer, params, self.ev.allocator);
+	if (catch err = out)
+	{
+		if (err == mesh::SCULPT_IMAGE_ERROR)
+		{
+			self.set_errorf(path_line, path_col, "displace_proj(): failed to decode image '%s' (or unsupported layer)", path_val.str);
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "displace_proj() received invalid parameters (size > 0, reach > 0, mid in [0,1], blur in 0..16, normal_falloff in [0,0.95], border_fade in [0,0.5], subdivs in 0..4)");
+		}
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_sculpt_grab(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Vec3d at = { 0, 0, 0 };
+	Vec3d delta = { 0, 0, 0 };
+	bool has_at = false;
+	bool has_delta = false;
+	double radius = 0.08;
+	bool mirror_x = false;
+	int subdivs = 0;
+	FaceSelector faces_sel = { .kind = ALL };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 5) || arg.name == "faces" || arg.name == "sel")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "sculpt_grab")!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: at = self.expect_vec3(&v, arg.line, arg.col, "sculpt_grab at")!; has_at = true;
+				case 1: delta = self.expect_vec3(&v, arg.line, arg.col, "sculpt_grab delta")!; has_delta = true;
+				case 2: radius = self.expect_num(&v, arg.line, arg.col, "sculpt_grab radius")!;
+				case 3: mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_grab mirror_x")!;
+				case 4: subdivs = self.expect_int(&v, arg.line, arg.col, "sculpt_grab subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "sculpt_grab() accepts at most 6 positional arguments (at, delta, radius=0.08, mirror_x=false, subdivs=0, faces=all)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "at": case "pos":
+					at = self.expect_vec3(&v, arg.line, arg.col, "sculpt_grab at")!;
+					has_at = true;
+				case "delta": case "offset": case "move":
+					delta = self.expect_vec3(&v, arg.line, arg.col, "sculpt_grab delta")!;
+					has_delta = true;
+				case "radius": case "r":
+					radius = self.expect_num(&v, arg.line, arg.col, "sculpt_grab radius")!;
+				case "mirror_x": case "mirror":
+					mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_grab mirror_x")!;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "sculpt_grab subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sculpt_grab'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_at || !has_delta)
+	{
+		self.set_error(e.line, e.col, "sculpt_grab() requires 'at' and 'delta' 3-tuples");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? out = mesh::op_sculpt_grab(target.mesh, at, delta, radius, mirror_x, subdivs, faces_sel, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "sculpt_grab() requires finite 'at'/'delta', radius > 0, and subdivs in 0..3");
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_sculpt_inflate(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Vec3d at = { 0, 0, 0 };
+	bool has_at = false;
+	double amount = 0.01;
+	double radius = 0.06;
+	bool mirror_x = false;
+	int subdivs = 0;
+	FaceSelector faces_sel = { .kind = ALL };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 5) || arg.name == "faces" || arg.name == "sel")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "sculpt_inflate")!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: at = self.expect_vec3(&v, arg.line, arg.col, "sculpt_inflate at")!; has_at = true;
+				case 1: amount = self.expect_num(&v, arg.line, arg.col, "sculpt_inflate amount")!;
+				case 2: radius = self.expect_num(&v, arg.line, arg.col, "sculpt_inflate radius")!;
+				case 3: mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_inflate mirror_x")!;
+				case 4: subdivs = self.expect_int(&v, arg.line, arg.col, "sculpt_inflate subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "sculpt_inflate() accepts at most 6 positional arguments (at, amount=0.01, radius=0.06, mirror_x=false, subdivs=0, faces=all)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "at": case "pos":
+					at = self.expect_vec3(&v, arg.line, arg.col, "sculpt_inflate at")!;
+					has_at = true;
+				case "amount": case "amp":
+					amount = self.expect_num(&v, arg.line, arg.col, "sculpt_inflate amount")!;
+				case "radius": case "r":
+					radius = self.expect_num(&v, arg.line, arg.col, "sculpt_inflate radius")!;
+				case "mirror_x": case "mirror":
+					mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_inflate mirror_x")!;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "sculpt_inflate subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sculpt_inflate'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_at)
+	{
+		self.set_error(e.line, e.col, "sculpt_inflate() requires brush center 'at' (x, y, z)");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? out = mesh::op_sculpt_inflate(target.mesh, at, amount, radius, mirror_x, subdivs, faces_sel, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "sculpt_inflate() requires finite 'at'/'amount', radius > 0, and subdivs in 0..3");
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_sculpt_crease(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	List {Vec3d} path;
+	path.tinit();
+	bool has_path = false;
+	double depth = 0.005;
+	double radius = 0.015;
+	double pinch = 0.4;
+	bool mirror_x = false;
+	int subdivs = 0;
+	FaceSelector faces_sel = { .kind = ALL };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 6) || arg.name == "faces" || arg.name == "sel")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "sculpt_crease")!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: self.expect_vec3_list(&v, arg.line, arg.col, "sculpt_crease path", &path)!; has_path = true;
+				case 1: depth = self.expect_num(&v, arg.line, arg.col, "sculpt_crease depth")!;
+				case 2: radius = self.expect_num(&v, arg.line, arg.col, "sculpt_crease radius")!;
+				case 3: pinch = self.expect_num(&v, arg.line, arg.col, "sculpt_crease pinch")!;
+				case 4: mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_crease mirror_x")!;
+				case 5: subdivs = self.expect_int(&v, arg.line, arg.col, "sculpt_crease subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "sculpt_crease() accepts at most 7 positional arguments (path, depth=0.005, radius=0.015, pinch=0.4, mirror_x=false, subdivs=0, faces=all)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "path": case "pts":
+					self.expect_vec3_list(&v, arg.line, arg.col, "sculpt_crease path", &path)!;
+					has_path = true;
+				case "depth":
+					depth = self.expect_num(&v, arg.line, arg.col, "sculpt_crease depth")!;
+				case "radius": case "r":
+					radius = self.expect_num(&v, arg.line, arg.col, "sculpt_crease radius")!;
+				case "pinch":
+					pinch = self.expect_num(&v, arg.line, arg.col, "sculpt_crease pinch")!;
+				case "mirror_x": case "mirror":
+					mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_crease mirror_x")!;
+				case "subdivs": case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "sculpt_crease subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sculpt_crease'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_path)
+	{
+		self.set_error(e.line, e.col, "sculpt_crease() requires a 3D 'path' polyline (>= 2 points)");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? out = mesh::op_sculpt_crease(target.mesh, path.array_view(), depth, radius, pinch, mirror_x, subdivs, faces_sel, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "sculpt_crease() requires path.len >= 2, finite depth/pinch, radius > 0, and subdivs in 0..3");
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_sculpt_smooth(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Vec3d at = { 0, 0, 0 };
+	double radius = 0.0;
+	double strength = 0.5;
+	int iters = 3;
+	bool mirror_x = false;
+	FaceSelector faces_sel = { .kind = ALL };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 5) || arg.name == "faces" || arg.name == "sel")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "sculpt_smooth")!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: at = self.expect_vec3(&v, arg.line, arg.col, "sculpt_smooth at")!;
+				case 1: radius = self.expect_num(&v, arg.line, arg.col, "sculpt_smooth radius")!;
+				case 2: strength = self.expect_num(&v, arg.line, arg.col, "sculpt_smooth strength")!;
+				case 3: iters = self.expect_int(&v, arg.line, arg.col, "sculpt_smooth iters")!;
+				case 4: mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_smooth mirror_x")!;
+				default:
+					self.set_error(arg.line, arg.col, "sculpt_smooth() accepts at most 6 positional arguments (at=(0,0,0), radius=0.0, strength=0.5, iters=3, mirror_x=false, faces=all)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "at": case "pos":
+					at = self.expect_vec3(&v, arg.line, arg.col, "sculpt_smooth at")!;
+				case "radius": case "r":
+					radius = self.expect_num(&v, arg.line, arg.col, "sculpt_smooth radius")!;
+				case "strength":
+					strength = self.expect_num(&v, arg.line, arg.col, "sculpt_smooth strength")!;
+				case "iters": case "iterations":
+					iters = self.expect_int(&v, arg.line, arg.col, "sculpt_smooth iters")!;
+				case "mirror_x": case "mirror":
+					mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_smooth mirror_x")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sculpt_smooth'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? out = mesh::op_sculpt_smooth(target.mesh, at, radius, strength, iters, mirror_x, faces_sel, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "sculpt_smooth() requires finite at/radius, strength in [0, 1], and iters in 0..64");
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
 }
 
 // --- SDF Primitives, Combinators, Modifiers, and Mesh Extraction ---

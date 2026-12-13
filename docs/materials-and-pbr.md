@@ -39,6 +39,7 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 | `hex` | `hex(scale=12, gap=0.08, color=, gap_color=, rough=, metal=, bump=, mask=)` — hexagonal tile/grip micro-pattern |
 | `panel_lines` | `panel_lines(scale=3, width=0.02, depth=0.18, vary=0.05, color=, rough=, metal=, mask=)` — recessed mechanical panel seams with deterministic per-panel albedo and roughness modulation |
 | `image` / `tex` | `image(path, scale=1.0, strength=1.0, rough=, metal=, bump=0.0, mode="triplanar\|uv", layer=0, mask=1.0)` — PNG, JPEG, or KTX2 texture blending albedo (modulated by image alpha × `strength` × `mask`), optional roughness/metallic, and luminance height bump in triplanar or mesh UV space |
+| `decal_proj` | `decal_proj(source, pos=(0,0,0), dir=(0,0,1), up=(0,1,0), size=(0.1,0.1), depth=0.15, mirror_x=false, height_map=, normal_map=, height_strength=0.08, cavity_strength=0, border_fade=0, normal_falloff=, color=, rough=, metal=, bump=, opacity=1, mask=1)` — project a procedural expression, 2D SDF, or PNG/KTX2 texture along `dir` with optional `height_map`/`normal_map`, cavity AO darkening, `border_fade`, and `normal_falloff` |
 | `emissive` | `emissive(color, strength=1.0, mask=)` — self-illuminated emission (`strength > 1` exports `KHR_materials_emissive_strength` and scales HDR preview glow) |
 | `alpha` | `alpha(value, mask=)` — opacity in `[0, 1]` |
 | `sheen` | `sheen(color, rough=0.5, mask=)` (keywords `color=`/`sheen_color=`, `rough=`/`sheen_rough=`, `mask=`) — grazing micro-fiber sheen (`KHR_materials_sheen`) |
@@ -230,6 +231,16 @@ In addition to `image(...)` and `load_mat(...)`, PNG, JPEG, and KTX2 textures (B
 - `image_gray(path, scale=1, channel="luma", mode="triplanar", layer=0)` — `channel` in `luma|r|g|b|a`; `mode` in `triplanar|uv`.
 - `image_color(path, scale=1, mode="triplanar", layer=0)` — returns an RGBA color value (`triplanar|uv`).
 - `image_normal(path, scale=1, mode="uv", layer=0, flip_y=false)` — loads an RGB tangent-space normal map (`flip_y=true` converts DirectX green-down normals to OpenGL green-up) for `pbr(normal=...)` or `layer(normal=...)`.
+
+### 2D Depth-to-Relief Decals (`decal_proj` & `stamp_relief`)
+
+`decal_proj` shares the exact same orthographic projection basis `(pos, dir, up, size, mirror_x)` as geometry `displace_proj` so 2D albedo stamps and 3D depth relief align pixel-for-pixel without UV distortion:
+
+- **`height_map=` / `normal_map=`**: Sample a matching grayscale height PNG (`height_strength` scales height relief around `height_mid=0.5`) or tangent-space normal map (`normal_flip_y=true` for DirectX green-down maps) directly in the decal's projected `(right, ortho_up)` basis.
+- **`cavity_strength=`**: Automatically darkens `ao` inside recessed `height_map < height_mid` grooves.
+- **`border_fade=` & `normal_falloff=`**: Feather decal opacity smoothly inside the UV border (`[0, 0.5]`) and fade out grazing normals (`dot(N, dir) <= normal_falloff`) so decals never stretch down side cliffs.
+
+For a single-call wrapper combining albedo + depth relief, see `stamp_relief(...)` in `std/characters.kiln`.
 
 ### Pre-Made PBR Materials (`load_mat`)
 

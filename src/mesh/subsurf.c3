@@ -213,6 +213,7 @@ fn PolyMesh subsurf_step(
 	out.smooth_shading = src.smooth_shading;
 	out.smooth_angle_deg = src.smooth_angle_deg;
 	out.pivot = src.pivot;
+	out.copy_regions_from(src);
 
 	out.verts.reserve(vert_count + edges.len() + valid_faces);
 	out.faces.reserve(next_faces);
@@ -300,7 +301,7 @@ fn PolyMesh subsurf_step(
 			uint e_next = edges[corner_next_edge[f.start + k]].edge_vert;
 			uint e_prev = edges[corner_next_edge[f.start + prev_k]].edge_vert;
 
-			out.add_face({ v_cur, e_next, f_vert, e_prev }, f.material, f.smooth_mode, f.smooth_angle_deg, f.uv_weight);
+			out.add_face({ v_cur, e_next, f_vert, e_prev }, f.material, f.smooth_mode, f.smooth_angle_deg, f.uv_weight, f.region_id);
 
 			if (has_uvs)
 			{

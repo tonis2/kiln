@@ -1005,6 +1005,7 @@ fn CullStats cull_contact_faces(
 			.smooth_mode = f.smooth_mode,
 			.smooth_angle_deg = f.smooth_angle_deg,
 			.uv_weight = f.uv_weight,
+			.region_id = f.region_id,
 		});
 	}
 

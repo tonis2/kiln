@@ -15,6 +15,12 @@ import kiln::kmath;
 <* Index into `Scene.materials`; `0` is always the default neutral grey material. *>
 typedef MatId @constinit = uint;
 
+<* 1-based index into `PolyMesh.region_names`; `0` denotes an untagged face. *>
+typedef RegionId @constinit = ushort;
+
+<* Maximum distinct region tag names interned per `PolyMesh`. *>
+const sz MAX_REGION_TAGS = 65534;
+
 <* Principal coordinate axis in native Y-up space. *>
 enum Axis : char
 {
@@ -128,6 +134,7 @@ struct Face
 	FaceSmoothMode smooth_mode; // per-face shading override (`INHERIT` falls back to mesh settings)
 	float smooth_angle_deg;     // crease angle in degrees when `smooth_mode == SMOOTH`
 	float uv_weight;            // UV texel density multiplier (`<= 0` defaults to `1.0`)
+	RegionId region_id;         // 1-based anatomical/semantic region tag (`0` = untagged)
 }
 
 <* Single key-value entry stored inside `NodeExtras`. *>
@@ -320,6 +327,8 @@ struct PolyMesh
 	ColliderMode collider;
 	<* Optional glTF node `extras` metadata serialized on export. *>
 	NodeExtras extras;
+	<* Owned unique region tag names indexed by `(sz)Face.region_id - 1`. *>
+	List {String} region_names;
 }
 
 <*
@@ -351,6 +360,7 @@ fn void PolyMesh.init(&self, Allocator allocator)
 	self.faces.init(allocator);
 	self.uvs.init(allocator);
 	self.extras.init(allocator);
+	self.region_names.init(allocator);
 	self.smooth_shading = true;
 	self.smooth_angle_deg = 35.0f;
 }
@@ -361,6 +371,14 @@ fn void PolyMesh.init(&self, Allocator allocator)
 *>
 fn void PolyMesh.free(&self)
 {
+	if (self.allocator != null)
+	{
+		foreach (name : self.region_names)
+		{
+			if (name.len > 0) alloc::free(self.allocator, name);
+		}
+	}
+	self.region_names.free();
 	self.verts.free();
 	self.face_verts.free();
 	self.faces.free();
@@ -374,6 +392,14 @@ fn void PolyMesh.free(&self)
 *>
 fn void PolyMesh.clear(&self)
 {
+	if (self.allocator != null)
+	{
+		foreach (name : self.region_names)
+		{
+			if (name.len > 0) alloc::free(self.allocator, name);
+		}
+	}
+	self.region_names.clear();
 	self.verts.clear();
 	self.face_verts.clear();
 	self.faces.clear();
@@ -399,6 +425,7 @@ fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
 	copy.pivot = self.pivot;
 	copy.collider = self.collider;
 	copy.extras.merge_from(&self.extras);
+	copy.copy_regions_from(self);
 	return copy;
 }
 
@@ -422,6 +449,7 @@ fn uint PolyMesh.add_vert(&self, Vec3d p)
  @param smooth_mode : "Optional per-face shading override (`INHERIT` uses mesh settings)"
  @param smooth_angle_deg : "Per-face crease angle in degrees when `smooth_mode == SMOOTH`"
  @param uv_weight : "Optional UV texel priority weight (`<= 0` defaults to `1.0`)"
+ @param region_id : "Optional 1-based region tag id (`0` = untagged)"
  @require indices.len >= 3 : "Face needs at least three vertices"
 *>
 fn void PolyMesh.add_face(
@@ -430,7 +458,8 @@ fn void PolyMesh.add_face(
 	MatId mat = 0,
 	FaceSmoothMode smooth_mode = INHERIT,
 	float smooth_angle_deg = 0.0f,
-	float uv_weight = 0.0f)
+	float uv_weight = 0.0f,
+	RegionId region_id = 0)
 {
 	sz start = self.face_verts.len();
 	self.face_verts.push_all(indices);
@@ -441,6 +470,7 @@ fn void PolyMesh.add_face(
 		.smooth_mode = smooth_mode,
 		.smooth_angle_deg = smooth_angle_deg,
 		.uv_weight = uv_weight,
+		.region_id = region_id,
 	});
 }
 
@@ -710,6 +740,110 @@ fn void PolyMesh.set_uv_weight(&self, float weight, sz[] faces = {})
 }
 
 <*
+ Intern `name` into `self.region_names` and return its 1-based `RegionId` (`0` when `name` is empty).
+ @param [&inout] self : "Target mesh"
+ @param name : "Region tag name (`""` clears/untags)"
+ @require self.allocator != null : "PolyMesh not initialized"
+ @return "1-based `RegionId`, or `0` when `name` is empty or table is full"
+*>
+fn RegionId PolyMesh.intern_region(&self, String name)
+{
+	if (name.len == 0) return 0;
+	foreach (i, existing : self.region_names)
+	{
+		if (existing == name) return (RegionId)(i + 1);
+	}
+	if (self.region_names.len() >= MAX_REGION_TAGS) return 0;
+	self.region_names.push(name.copy(self.allocator));
+	return (RegionId)self.region_names.len();
+}
+
+<*
+ Look up `name` in `self.region_names` without allocating (`0` when absent).
+ @param [&in] self : "Mesh to query"
+ @param name : "Region tag name"
+ @return "1-based `RegionId`, or `0` if not present"
+*>
+fn RegionId PolyMesh.find_region(&self, String name)
+{
+	if (name.len == 0) return 0;
+	foreach (i, existing : self.region_names)
+	{
+		if (existing == name) return (RegionId)(i + 1);
+	}
+	return 0;
+}
+
+<*
+ Return the borrowed region tag name for `id` (`""` when `id == 0` or out of range).
+ @param [&in] self : "Mesh to query"
+ @param id : "1-based `RegionId`"
+ @return "Borrowed region name string"
+*>
+fn String PolyMesh.region_name(&self, RegionId id) @inline
+{
+	if (id == 0 || (sz)id > self.region_names.len()) return "";
+	return self.region_names[(sz)id - 1];
+}
+
+<*
+ Replace `self.region_names` with a deep copy of `src.region_names` so copied `Face.region_id` values remain identical.
+ @param [&inout] self : "Destination mesh"
+ @param [&in] src : "Source mesh"
+ @require self.allocator != null : "Destination PolyMesh not initialized"
+*>
+fn void PolyMesh.copy_regions_from(&self, PolyMesh* src)
+{
+	if (self == src) return;
+	foreach (name : self.region_names)
+	{
+		if (name.len > 0) alloc::free(self.allocator, name);
+	}
+	self.region_names.clear();
+	if (src.region_names.len() == 0) return;
+	self.region_names.reserve(src.region_names.len());
+	foreach (name : src.region_names)
+	{
+		self.region_names.push(name.copy(self.allocator));
+	}
+}
+
+<*
+ Translate a `RegionId` from `src` into `self`'s region table, interning the name if needed.
+ @param [&inout] self : "Destination mesh"
+ @param [&in] src : "Source mesh owning `src_id`"
+ @param src_id : "Source face `RegionId`"
+ @return "Corresponding `RegionId` in `self` (`0` if untagged)"
+*>
+fn RegionId PolyMesh.remap_region_from(&self, PolyMesh* src, RegionId src_id)
+{
+	if (src_id == 0) return 0;
+	String name = src.region_name(src_id);
+	return self.intern_region(name);
+}
+
+<*
+ Assign region tag `name` (`""` clears tag) to `faces`, or to every face when `faces` is empty.
+ @param [&inout] self : "Target mesh"
+ @param name : "Region tag name (`""` clears tags)"
+ @param [in] faces : "Optional face indices to tag; empty updates every face"
+*>
+fn void PolyMesh.set_region_tag(&self, String name, sz[] faces = {})
+{
+	RegionId rid = self.intern_region(name);
+	if (faces.len == 0)
+	{
+		foreach (&f : self.faces) f.region_id = rid;
+		return;
+	}
+	sz n = self.faces.len();
+	foreach (fi : faces)
+	{
+		if (fi >= 0 && fi < n) self.faces[fi].region_id = rid;
+	}
+}
+
+<*
  Reverse every face's vertex loop (flips inward/outward winding).
  @param [&inout] self : "Target mesh"
 *>
@@ -781,6 +915,7 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 		FaceSmoothMode sm;
 		float sa;
 		other.resolve_face_shading(f, self.smooth_shading, self.smooth_angle_deg, &sm, &sa);
+		RegionId rid = self == other ? f.region_id : self.remap_region_from(other, f.region_id);
 		self.faces.push({
 			.start = start,
 			.count = f.count,
@@ -788,6 +923,7 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 			.smooth_mode = sm,
 			.smooth_angle_deg = sa,
 			.uv_weight = f.uv_weight,
+			.region_id = rid,
 		});
 	}
 }
@@ -913,6 +1049,7 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 			.smooth_mode = f.smooth_mode,
 			.smooth_angle_deg = f.smooth_angle_deg,
 			.uv_weight = f.uv_weight,
+			.region_id = f.region_id,
 		});
 	}
 

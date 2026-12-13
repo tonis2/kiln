@@ -1,0 +1,1145 @@
+<*
+ Localized organic sculpt brushes and orthographic 2D depth-image vertex displacement for `PolyMesh`.
+
+ Projection orientation `(pos, dir, up, size, mirror_x)` matches `kiln::tex`'s `decal_proj`
+ pixel-for-pixel so albedo decals and 3D depth-map displacement align on the mesh surface.
+ All operators preserve watertight 2-manifold topology, materials, shading, UVs, and region tags.
+*>
+module kiln::mesh;
+
+import std::collections::list;
+import std::collections::map;
+import std::math;
+import std::math::vector;
+import kiln::kmath;
+import kiln::tex;
+
+<* Returned when sculpt or projection operators receive invalid arguments or decode failures. *>
+excuse INVALID_SCULPT_ARGS, SCULPT_IMAGE_ERROR;
+
+<* Maximum linear subdivision passes allowed on localized sculpt brushes. *>
+const int MAX_SCULPT_BRUSH_SUBDIVS = 3;
+
+<* Maximum separable Gaussian pre-blur radius in pixels for `DisplaceProjParams.blur_radius`. *>
+const int MAX_SCULPT_BLUR_RADIUS = 16;
+
+<* Maximum Taubin smoothing iterations allowed in one `op_sculpt_smooth` call. *>
+const int MAX_SCULPT_SMOOTH_ITERS = 64;
+
+<* Displacement direction mode for 2D depth-image vertex projection. *>
+enum DisplaceProjMode : char
+{
+	ALONG_DIR,    // displace along `+normalize(dir)` (outward surface facing direction, matching `decal_proj`)
+	ALONG_NORMAL, // displace along smooth area-weighted vertex normal
+}
+
+<* Parameters controlling orthographic 2D height-map projection onto `PolyMesh` vertices. *>
+struct DisplaceProjParams
+{
+	Vec3d pos;                 // projection box center on surface in Y-up meters
+	Vec3d dir;                 // outward surface facing direction (default `{0, 0, 1}`, matching `decal_proj`)
+	Vec3d up;                  // projection up vector (default `{0, 1, 0}`)
+	Vec2d size;                // orthographic width and height `(w, h)` in meters (`> 0`)
+	double depth;              // metric displacement amplitude in meters (`1.0` -> `+(1 - mid)*depth`, `0.0` -> `-mid*depth`)
+	double reach;              // projection slab half-thickness along `dir` in meters (`<= 0` invalid; `0` defaults to `0.20`)
+	double mid;                // neutral zero-displacement height level in `[0, 1]` (`0` defaults to `0.5` unless `zero_mid`)
+	int blur_radius;           // separable Gaussian pre-blur radius in pixels (`0..16`, `0` defaults to `1` unless `no_blur`)
+	double normal_falloff;     // cosine threshold in `[0, 0.95]` (`0` defaults to `0.30` unless `no_normal_falloff`)
+	double border_fade;        // fractional UV edge feather width in `[0, 0.5]` (`0` defaults to `0.12` unless `no_border_fade`)
+	DisplaceProjMode mode;     // `ALONG_DIR` (`+unit_dir`) or `ALONG_NORMAL` (smooth vertex normal)
+	bool mirror_x;             // mirror projection across `X = 0` matching `decal_proj`
+	int subdivs;               // optional linear subdivision passes (`0..4`) applied before displacement
+	FaceSelector faces;        // optional face filter (`ALL` default; non-`ALL` feathers smoothly across boundaries)
+	bool zero_mid;             // set true to use literal `mid = 0.0` instead of default `0.5`
+	bool no_blur;              // set true to disable pre-blur (`blur_radius = 0`) instead of default `1`
+	bool no_normal_falloff;    // set true to use literal `normal_falloff = 0.0` instead of default `0.30`
+	bool no_border_fade;       // set true to disable UV border feathering (`border_fade = 0.0`) instead of default `0.12`
+}
+
+<* Default projection parameters (`dir = +Z`, `up = +Y`, `reach = 0.20`, `mid = 0.5`, `blur_radius = 1`). *>
+const DisplaceProjParams DEFAULT_DISPLACE_PROJ_PARAMS = {
+	.pos = { 0.0, 0.0, 0.0 },
+	.dir = { 0.0, 0.0, 1.0 },
+	.up = { 0.0, 1.0, 0.0 },
+	.size = { 0.2, 0.2 },
+	.depth = 0.02,
+	.reach = 0.20,
+	.mid = 0.5,
+	.blur_radius = 1,
+	.normal_falloff = 0.30,
+	.border_fade = 0.12,
+	.mode = ALONG_DIR,
+	.mirror_x = false,
+	.subdivs = 0,
+	.faces = { .kind = ALL },
+};
+
+<*
+ Return `DisplaceProjParams` pre-populated with default projection settings (`dir = +Z`, `up = +Y`,
+ `reach = 0.20`, `mid = 0.5`, `blur_radius = 1`, `normal_falloff = 0.30`, `border_fade = 0.12`).
+
+ @return "Default projection parameters"
+*>
+fn DisplaceProjParams default_displace_proj_params() => DEFAULT_DISPLACE_PROJ_PARAMS;
+
+struct SculptProjBasis @local
+{
+	Vec3d dir;
+	Vec3d right;
+	Vec3d ortho_up;
+	double reach;
+	double mid;
+	int blur_radius;
+	double normal_falloff;
+	double border_fade;
+}
+
+fn ulong sculpt_edge_key(uint a, uint b) @local @inline
+{
+	uint lo = a < b ? a : b;
+	uint hi = a < b ? b : a;
+	return ((ulong)lo << 32) | (ulong)hi;
+}
+
+fn double smoothstep_d(double edge0, double edge1, double x) @local @inline
+{
+	double denom = edge1 - edge0;
+	if (math::abs(denom) < 1e-12) return x >= edge1 ? 1.0 : 0.0;
+	double t = math::clamp((x - edge0) / denom, 0.0, 1.0);
+	return t * t * (3.0 - 2.0 * t);
+}
+
+fn double brush_falloff(double dist, double radius) @local @inline
+{
+	if (dist >= radius) return 0.0;
+	double t = dist / radius;
+	double u = 1.0 - t * t;
+	return u * u;
+}
+
+// Smooth C^1 union in [0, 1] avoids double-counting overlap ridges along X = 0.
+fn double combine_mirror_weights(double wr, double wl) @local @inline
+{
+	return wr + wl - wr * wl;
+}
+
+// Linear midpoint + face-centroid quad pass preserving materials, shading, UVs, collider, extras, and region tags.
+fn PolyMesh sculpt_subdivide_once(PolyMesh* src, Allocator allocator) @local => @pool()
+{
+	PolyMesh out;
+	out.init(allocator);
+	out.smooth_shading = src.smooth_shading;
+	out.smooth_angle_deg = src.smooth_angle_deg;
+	out.pivot = src.pivot;
+	out.collider = src.collider;
+	out.extras.merge_from(&src.extras);
+	out.copy_regions_from(src);
+
+	if (src.verts.len() == 0 || src.faces.len() == 0) return out;
+
+	bool has_uv = src.uvs.len() == src.face_verts.len() && src.uvs.len() > 0;
+
+	sz next_faces = 0;
+	foreach (f : src.faces)
+	{
+		if (f.count >= 3) next_faces += f.count;
+	}
+
+	out.verts.reserve(src.verts.len() + src.faces.len() + next_faces / 2 + 16);
+	out.faces.reserve(next_faces);
+	out.face_verts.reserve(next_faces * 4);
+	if (has_uv) out.uvs.reserve(next_faces * 4);
+
+	out.verts.push_all(src.verts.array_view());
+
+	HashMap {ulong, uint} edge_mid;
+	edge_mid.tinit(next_faces + 16);
+
+	List {uint} mids;
+	mids.tinit(16);
+	List {Vec2f} uv_mids;
+	uv_mids.tinit(16);
+
+	foreach (f : src.faces)
+	{
+		if (f.count < 3) continue;
+
+		mids.clear();
+		if (has_uv) uv_mids.clear();
+
+		Vec3d centroid = { 0, 0, 0 };
+		Vec2f uv_center = { 0, 0 };
+
+		for (sz i = 0; i < f.count; i++)
+		{
+			uint va = src.face_verts[f.start + i];
+			uint vb = src.face_verts[f.start + (i + 1) % f.count];
+			centroid += src.verts[va];
+
+			ulong key = sculpt_edge_key(va, vb);
+			uint mid_idx;
+			if (try cached = edge_mid[key])
+			{
+				mid_idx = cached;
+			}
+			else
+			{
+				mid_idx = out.add_vert((src.verts[va] + src.verts[vb]) * 0.5);
+				edge_mid[key] = mid_idx;
+			}
+			mids.push(mid_idx);
+
+			if (has_uv)
+			{
+				Vec2f ua = src.uvs[f.start + i];
+				Vec2f ub = src.uvs[f.start + (i + 1) % f.count];
+				uv_center += ua;
+				uv_mids.push((ua + ub) * 0.5f);
+			}
+		}
+
+		uint center_vi = out.add_vert(centroid / (double)f.count);
+		if (has_uv) uv_center /= (float)f.count;
+
+		for (sz i = 0; i < f.count; i++)
+		{
+			sz prev = (i + f.count - 1) % f.count;
+			uint vi = src.face_verts[f.start + i];
+			sz start = out.face_verts.len();
+
+			out.face_verts.push(vi);
+			out.face_verts.push(mids[i]);
+			out.face_verts.push(center_vi);
+			out.face_verts.push(mids[prev]);
+
+			if (has_uv)
+			{
+				out.uvs.push(src.uvs[f.start + i]);
+				out.uvs.push(uv_mids[i]);
+				out.uvs.push(uv_center);
+				out.uvs.push(uv_mids[prev]);
+			}
+
+			out.faces.push({
+				.start = start,
+				.count = 4,
+				.material = f.material,
+				.smooth_mode = f.smooth_mode,
+				.smooth_angle_deg = f.smooth_angle_deg,
+				.uv_weight = f.uv_weight,
+				.region_id = f.region_id,
+			});
+		}
+	}
+
+	return out;
+}
+
+fn PolyMesh? sculpt_prepare_mesh(PolyMesh* src, int subdivs, int max_subdivs, Allocator allocator) @local
+{
+	if (subdivs < 0 || subdivs > max_subdivs) return INVALID_SCULPT_ARGS~;
+	if (subdivs == 0 || src.verts.len() == 0 || src.faces.len() == 0) return src.clone(allocator);
+
+	sz est_faces = 0;
+	foreach (f : src.faces)
+	{
+		if (f.count < 3) continue;
+		if (est_faces > MAX_DEFORM_FACES - f.count) return INVALID_SCULPT_ARGS~;
+		est_faces += f.count;
+	}
+	for (int s = 1; s < subdivs; s++)
+	{
+		if (est_faces > MAX_DEFORM_FACES / 4) return INVALID_SCULPT_ARGS~;
+		est_faces *= 4;
+	}
+
+	PolyMesh cur = sculpt_subdivide_once(src, allocator);
+	for (int s = 1; s < subdivs; s++)
+	{
+		PolyMesh next = sculpt_subdivide_once(&cur, allocator);
+		cur.free();
+		cur = next;
+	}
+	return cur;
+}
+
+// Accumulate Newell polygon area vectors per face to produce area-weighted unit vertex normals.
+fn void compute_smooth_vertex_normals(PolyMesh* m, Vec3d[] out_normals) @local
+{
+	foreach (&n : out_normals) *n = { 0.0, 0.0, 0.0 };
+
+	for (sz fi = 0; fi < m.faces.len(); fi++)
+	{
+		uint[] loop = m.face_indices(fi);
+		if (loop.len < 3) continue;
+
+		Vec3d area_vec = { 0.0, 0.0, 0.0 };
+		for (sz i = 0; i < loop.len; i++)
+		{
+			Vec3d a = m.verts[loop[i]];
+			Vec3d b = m.verts[loop[(i + 1) % loop.len]];
+			area_vec.x += (a.y - b.y) * (a.z + b.z);
+			area_vec.y += (a.z - b.z) * (a.x + b.x);
+			area_vec.z += (a.x - b.x) * (a.y + b.y);
+		}
+		if (area_vec.dot(area_vec) <= 1e-24) continue;
+
+		foreach (vi : loop)
+		{
+			out_normals[vi] += area_vec;
+		}
+	}
+
+	foreach (&n : out_normals)
+	{
+		*n = kmath::vec3d_safe_norm(*n);
+	}
+}
+
+// Compute per-vertex selection fraction in [0, 1] so non-ALL selectors feather smoothly at region borders.
+fn bool compute_face_vert_weights(PolyMesh* m, FaceSelector faces, double[] out_weights) @local => @pool()
+{
+	if (faces.kind == ALL)
+	{
+		foreach (&w : out_weights) *w = 1.0;
+		return true;
+	}
+
+	List {sz} sel = select_faces(m, faces, tmem);
+	if (sel.len() == 0)
+	{
+		foreach (&w : out_weights) *w = 0.0;
+		return false;
+	}
+
+	bool[] face_sel = alloc::new_array(tmem, bool, m.faces.len());
+	foreach (fi : sel)
+	{
+		if (fi >= 0 && fi < m.faces.len()) face_sel[fi] = true;
+	}
+
+	uint[] total_inc = alloc::new_array(tmem, uint, m.verts.len());
+	uint[] sel_inc = alloc::new_array(tmem, uint, m.verts.len());
+	for (sz fi = 0; fi < m.faces.len(); fi++)
+	{
+		uint[] loop = m.face_indices(fi);
+		bool is_sel = face_sel[fi];
+		foreach (vi : loop)
+		{
+			total_inc[vi]++;
+			if (is_sel) sel_inc[vi]++;
+		}
+	}
+
+	for (sz vi = 0; vi < m.verts.len(); vi++)
+	{
+		out_weights[vi] = total_inc[vi] > 0 ? (double)sel_inc[vi] / (double)total_inc[vi] : 0.0;
+	}
+	return true;
+}
+
+fn SculptProjBasis? resolve_proj_basis(DisplaceProjParams* params) @local
+{
+	if (!kmath::is_finite_vec3d(params.pos)
+		|| !kmath::is_finite_vec3d(params.dir)
+		|| !kmath::is_finite_vec3d(params.up)
+		|| !math::is_finite(params.size.x)
+		|| !math::is_finite(params.size.y)
+		|| params.size.x <= 0.0
+		|| params.size.y <= 0.0
+		|| !math::is_finite(params.depth)
+		|| !math::is_finite(params.reach)
+		|| params.reach < 0.0
+		|| !math::is_finite(params.mid)
+		|| params.mid < 0.0
+		|| params.mid > 1.0
+		|| params.blur_radius < 0
+		|| params.blur_radius > MAX_SCULPT_BLUR_RADIUS
+		|| !math::is_finite(params.normal_falloff)
+		|| params.normal_falloff < 0.0
+		|| params.normal_falloff > 0.95
+		|| !math::is_finite(params.border_fade)
+		|| params.border_fade < 0.0
+		|| params.border_fade > 0.5
+		|| params.subdivs < 0
+		|| params.subdivs > MAX_DEFORM_SUBDIVS)
+	{
+		return INVALID_SCULPT_ARGS~;
+	}
+
+	Vec3d n_dir;
+	if (params.dir == (Vec3d){ 0.0, 0.0, 0.0 })
+	{
+		n_dir = { 0.0, 0.0, 1.0 };
+	}
+	else
+	{
+		n_dir = kmath::vec3d_safe_norm(params.dir);
+		if (n_dir.dot(n_dir) < 0.5) return INVALID_SCULPT_ARGS~;
+	}
+
+	Vec3d n_up;
+	if (params.up == (Vec3d){ 0.0, 0.0, 0.0 })
+	{
+		n_up = { 0.0, 1.0, 0.0 };
+	}
+	else
+	{
+		n_up = kmath::vec3d_safe_norm(params.up);
+		if (n_up.dot(n_up) < 0.5) return INVALID_SCULPT_ARGS~;
+	}
+
+	if (math::abs(n_dir.dot(n_up)) > 0.999)
+	{
+		n_up = math::abs(n_dir.y) < 0.99 ? (Vec3d){ 0.0, 1.0, 0.0 } : (Vec3d){ 0.0, 0.0, -1.0 };
+	}
+
+	// Match `decal_proj` right-handed viewer basis (`+right` to viewer right when looking along `-n_dir`).
+	Vec3d right = kmath::vec3d_safe_norm(n_up.cross(n_dir));
+	Vec3d ortho_up = kmath::vec3d_safe_norm(n_dir.cross(right));
+
+	return {
+		.dir = n_dir,
+		.right = right,
+		.ortho_up = ortho_up,
+		.reach = params.reach > 0.0 ? params.reach : 0.20,
+		.mid = (params.mid == 0.0 && !params.zero_mid) ? 0.5 : params.mid,
+		.blur_radius = (params.blur_radius == 0 && !params.no_blur) ? 1 : params.blur_radius,
+		.normal_falloff = (params.normal_falloff == 0.0 && !params.no_normal_falloff) ? 0.30 : params.normal_falloff,
+		.border_fade = (params.border_fade == 0.0 && !params.no_border_fade) ? 0.12 : params.border_fade,
+	};
+}
+
+// Separable clamp-to-edge Gaussian blur in `tmem` to remove 8-bit height staircasing.
+fn void blur_height_grid(float[] buf, int w, int h, int radius) @local => @pool()
+{
+	if (radius <= 0 || (w <= 1 && h <= 1)) return;
+
+	int klen = radius * 2 + 1;
+	double[] kernel = alloc::new_array(tmem, double, klen);
+	double sigma = math::max((double)radius * 0.5, 0.65);
+	double inv_2sig2 = 1.0 / (2.0 * sigma * sigma);
+	double sum = 0.0;
+	for (int i = -radius; i <= radius; i++)
+	{
+		double wval = math::exp(-(double)(i * i) * inv_2sig2);
+		kernel[i + radius] = wval;
+		sum += wval;
+	}
+	double inv_sum = 1.0 / sum;
+	foreach (&kw : kernel) *kw *= inv_sum;
+
+	float[] tmp = alloc::new_array(tmem, float, (sz)w * (sz)h);
+
+	for (int y = 0; y < h; y++)
+	{
+		sz row = (sz)y * (sz)w;
+		for (int x = 0; x < w; x++)
+		{
+			double acc = 0.0;
+			for (int dx = -radius; dx <= radius; dx++)
+			{
+				int sx = math::clamp(x + dx, 0, w - 1);
+				acc += (double)buf[row + (sz)sx] * kernel[dx + radius];
+			}
+			tmp[row + (sz)x] = (float)acc;
+		}
+	}
+
+	for (int y = 0; y < h; y++)
+	{
+		sz dst_row = (sz)y * (sz)w;
+		for (int x = 0; x < w; x++)
+		{
+			double acc = 0.0;
+			for (int dy = -radius; dy <= radius; dy++)
+			{
+				int sy = math::clamp(y + dy, 0, h - 1);
+				acc += (double)tmp[(sz)sy * (sz)w + (sz)x] * kernel[dy + radius];
+			}
+			buf[dst_row + (sz)x] = (float)acc;
+		}
+	}
+}
+
+fn double catmull_rom_1d(double p0, double p1, double p2, double p3, double t) @local @inline
+{
+	double t2 = t * t;
+	double t3 = t2 * t;
+	return 0.5 * (
+		(2.0 * p1)
+		+ (-p0 + p2) * t
+		+ (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+		+ (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+	);
+}
+
+fn double sample_height_bicubic(
+	float[] buf,
+	int w,
+	int h,
+	double u,
+	double v_img,
+	double clamp_lo,
+	double clamp_hi) @local
+{
+	double fx = math::clamp(u, 0.0, 1.0) * (double)w - 0.5;
+	double fy = math::clamp(v_img, 0.0, 1.0) * (double)h - 0.5;
+	int ix = (int)math::floor(fx);
+	int iy = (int)math::floor(fy);
+	double tx = fx - (double)ix;
+	double ty = fy - (double)iy;
+
+	int[4] xs = {
+		math::clamp(ix - 1, 0, w - 1),
+		math::clamp(ix,     0, w - 1),
+		math::clamp(ix + 1, 0, w - 1),
+		math::clamp(ix + 2, 0, w - 1),
+	};
+
+	double[4] rows;
+	for (int r = 0; r < 4; r++)
+	{
+		int sy = math::clamp(iy + r - 1, 0, h - 1);
+		sz off = (sz)sy * (sz)w;
+		rows[r] = catmull_rom_1d(
+			(double)buf[off + (sz)xs[0]],
+			(double)buf[off + (sz)xs[1]],
+			(double)buf[off + (sz)xs[2]],
+			(double)buf[off + (sz)xs[3]],
+			tx);
+	}
+
+	return math::clamp(catmull_rom_1d(rows[0], rows[1], rows[2], rows[3], ty), clamp_lo, clamp_hi);
+}
+
+fn void closest_point_on_polyline(Vec3d p, Vec3d[] path, Vec3d* out_q, double* out_dist) @local
+{
+	double best_d2 = double::max;
+	Vec3d best_q = path[0];
+	for (sz i = 0; i + 1 < path.len; i++)
+	{
+		Vec3d a = path[i];
+		Vec3d b = path[i + 1];
+		Vec3d ab = b - a;
+		double ab2 = ab.dot(ab);
+		double t = ab2 > 1e-24 ? math::clamp((p - a).dot(ab) / ab2, 0.0, 1.0) : 0.0;
+		Vec3d q = a + ab * t;
+		Vec3d diff = p - q;
+		double d2 = diff.dot(diff);
+		if (d2 < best_d2)
+		{
+			best_d2 = d2;
+			best_q = q;
+		}
+	}
+	*out_q = best_q;
+	*out_dist = math::sqrt(best_d2);
+}
+
+<*
+ Orthographically project a `grid_w x grid_h` scalar height buffer onto `src` vertices.
+
+ Projection basis, image orientation (`v = 1` top, `u = 0` left), depth slab fade, and
+ `mirror_x` symmetry match `decal_proj`. Grazing normals below `normal_falloff` and UV
+ borders fade smoothly via Hermite smoothstep to avoid cliff artifacts.
+
+ @param [&in] src : "Source mesh"
+ @param [in] height_grid : "Row-major top-down scalar heights (`grid_w * grid_h` elements)"
+ @param grid_w : "Grid width in texels (> 0)"
+ @param grid_h : "Grid height in texels (> 0)"
+ @param params : "Projection box, depth, falloff, symmetry, and face filter settings"
+ @param [&inout] allocator : "Owner allocator for the returned mesh"
+
+ @return "Owned displaced mesh preserving topology, materials, shading, UVs, and region tags"
+ @return? INVALID_SCULPT_ARGS
+*>
+fn PolyMesh? op_displace_proj_grid(
+	PolyMesh* src,
+	float[] height_grid,
+	int grid_w,
+	int grid_h,
+	DisplaceProjParams params,
+	Allocator allocator = mem) => @pool()
+{
+	if (grid_w <= 0 || grid_h <= 0) return INVALID_SCULPT_ARGS~;
+	if ((long)grid_w * (long)grid_h != (long)height_grid.len) return INVALID_SCULPT_ARGS~;
+
+	SculptProjBasis basis = resolve_proj_basis(&params)!;
+
+	double min_val = 0.0;
+	double max_val = 1.0;
+	foreach (hv : height_grid)
+	{
+		if (!math::is_finite(hv)) return INVALID_SCULPT_ARGS~;
+		if ((double)hv < min_val) min_val = (double)hv;
+		if ((double)hv > max_val) max_val = (double)hv;
+	}
+
+	PolyMesh out = sculpt_prepare_mesh(src, params.subdivs, MAX_DEFORM_SUBDIVS, allocator)!;
+	defer catch out.free();
+
+	if (out.verts.len() == 0 || out.faces.len() == 0 || params.depth == 0.0) return out;
+
+	double[] face_w = alloc::new_array(tmem, double, out.verts.len());
+	if (!compute_face_vert_weights(&out, params.faces, face_w)) return out;
+
+	float[] work_grid = alloc::new_array(tmem, float, height_grid.len);
+	work_grid[..] = height_grid[..];
+	blur_height_grid(work_grid, grid_w, grid_h, basis.blur_radius);
+
+	Vec3d[] vnormals = alloc::new_array(tmem, Vec3d, out.verts.len());
+	compute_smooth_vertex_normals(&out, vnormals);
+
+	double upper_cos = math::min(basis.normal_falloff + 0.45, 0.98);
+	bool fold_pos_side = params.pos.x >= -1e-6;
+
+	for (sz vi = 0; vi < out.verts.len(); vi++)
+	{
+		double fw = face_w[vi];
+		if (fw <= 0.0) continue;
+
+		Vec3d orig = out.verts[vi];
+		Vec3d vn = vnormals[vi];
+		if (vn.dot(vn) <= 1e-24) continue;
+
+		Vec3d p_eval = orig;
+		Vec3d n_eval = vn;
+		bool mirrored_side = false;
+		if (params.mirror_x)
+		{
+			if (fold_pos_side ? (p_eval.x < 0.0) : (p_eval.x > 0.0))
+			{
+				mirrored_side = true;
+				p_eval.x = -p_eval.x;
+				n_eval.x = -n_eval.x;
+			}
+		}
+
+		double nd = n_eval.dot(basis.dir);
+		if (nd <= basis.normal_falloff) continue;
+		double w_norm = smoothstep_d(basis.normal_falloff, upper_cos, nd);
+		if (w_norm <= 1e-9) continue;
+
+		Vec3d rel = p_eval - params.pos;
+		double proj_z = math::abs(rel.dot(basis.dir));
+		if (proj_z >= basis.reach) continue;
+		double w_depth = 1.0 - smoothstep_d(basis.reach * 0.75, basis.reach, proj_z);
+		if (w_depth <= 1e-9) continue;
+
+		double u = rel.dot(basis.right) / params.size.x + 0.5;
+		double v = rel.dot(basis.ortho_up) / params.size.y + 0.5;
+		if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) continue;
+
+		double w_border = 1.0;
+		if (basis.border_fade > 1e-9)
+		{
+			double du = math::min(u, 1.0 - u);
+			double dv = math::min(v, 1.0 - v);
+			w_border = smoothstep_d(0.0, basis.border_fade, du)
+				* smoothstep_d(0.0, basis.border_fade, dv);
+			if (w_border <= 1e-9) continue;
+		}
+
+		double h = sample_height_bicubic(work_grid, grid_w, grid_h, u, 1.0 - v, min_val, max_val);
+		double disp = (h - basis.mid) * params.depth * fw * w_norm * w_depth * w_border;
+		if (math::abs(disp) <= 1e-15) continue;
+
+		Vec3d disp_dir = params.mode == ALONG_NORMAL ? vn : basis.dir;
+		if (params.mode == ALONG_DIR && mirrored_side) disp_dir.x = -disp_dir.x;
+
+		out.verts[vi] = orig + disp_dir * disp;
+		if (params.mirror_x && math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
+	}
+
+	return out;
+}
+
+<*
+ Decode an encoded PNG, JPEG, or KTX2 height image and orthographically displace `src` vertices.
+
+ Luminance is extracted directly from decoded 8-bit values `(0.2126*R + 0.7152*G + 0.0722*B) / 255.0`
+ without sRGB-to-linear gamma distortion so neutral `128/255` stays near `0.5`.
+
+ @param [&in] src : "Source mesh"
+ @param [in] image_bytes : "Encoded PNG, JPEG, or KTX2 file bytes"
+ @param layer : "0-based KTX2 array layer index (must be 0 for PNG/JPEG)"
+ @param params : "Projection box, depth, falloff, symmetry, and face filter settings"
+ @param [&inout] allocator : "Owner allocator for the returned mesh"
+
+ @return "Owned displaced mesh preserving topology, materials, shading, UVs, and region tags"
+ @return? INVALID_SCULPT_ARGS, SCULPT_IMAGE_ERROR
+*>
+fn PolyMesh? op_displace_proj_bytes(
+	PolyMesh* src,
+	char[] image_bytes,
+	uint layer = 0,
+	DisplaceProjParams params = {},
+	Allocator allocator = mem) => @pool()
+{
+	// Decode onto `allocator` rather than `tmem` because `basis::transcode` opens its own `@pool()`.
+	tex::TexImage img = tex::decode_tex_image_bytes(image_bytes, layer, allocator) ?? SCULPT_IMAGE_ERROR~!;
+	defer img.free();
+
+	if (img.width == 0 || img.height == 0 || img.width > (uint)int::max || img.height > (uint)int::max)
+	{
+		return SCULPT_IMAGE_ERROR~;
+	}
+	sz px_count = (sz)img.width * (sz)img.height;
+	if (img.rgba.len < px_count * 4) return SCULPT_IMAGE_ERROR~;
+
+	float[] luma = alloc::new_array(tmem, float, px_count);
+	const double INV255 = 1.0 / 255.0;
+	for (sz i = 0; i < px_count; i++)
+	{
+		sz o = i * 4;
+		double r = (double)img.rgba[o + 0];
+		double g = (double)img.rgba[o + 1];
+		double b = (double)img.rgba[o + 2];
+		luma[i] = (float)((0.2126 * r + 0.7152 * g + 0.0722 * b) * INV255);
+	}
+
+	return op_displace_proj_grid(src, luma, (int)img.width, (int)img.height, params, allocator);
+}
+
+<*
+ Localized organic grab brush pulling vertices around `at` along `delta` with smooth `(1 - t^2)^2` falloff.
+
+ @param [&in] src : "Source mesh"
+ @param at : "Brush center in Y-up meters"
+ @param delta : "Peak displacement vector at `at` in meters"
+ @param radius : "Brush influence radius in meters (> 0)"
+ @param mirror_x : "Mirror brush symmetrically across `X = 0`"
+ @param subdivs : "Optional linear subdivision passes applied before grabbing (`0..3`)"
+ @param faces : "Optional face filter (`ALL` default; non-`ALL` feathers smoothly across boundaries)"
+ @param [&inout] allocator : "Owner allocator for the returned mesh"
+
+ @return "Owned sculpted mesh"
+ @return? INVALID_SCULPT_ARGS
+*>
+fn PolyMesh? op_sculpt_grab(
+	PolyMesh* src,
+	Vec3d at,
+	Vec3d delta,
+	double radius,
+	bool mirror_x = false,
+	int subdivs = 0,
+	FaceSelector faces = { .kind = ALL },
+	Allocator allocator = mem) => @pool()
+{
+	if (!kmath::is_finite_vec3d(at)
+		|| !kmath::is_finite_vec3d(delta)
+		|| !math::is_finite(radius)
+		|| radius <= 0.0)
+	{
+		return INVALID_SCULPT_ARGS~;
+	}
+
+	PolyMesh out = sculpt_prepare_mesh(src, subdivs, MAX_SCULPT_BRUSH_SUBDIVS, allocator)!;
+	defer catch out.free();
+
+	if (out.verts.len() == 0 || out.faces.len() == 0 || delta == (Vec3d){ 0.0, 0.0, 0.0 }) return out;
+
+	double[] face_w = alloc::new_array(tmem, double, out.verts.len());
+	if (!compute_face_vert_weights(&out, faces, face_w)) return out;
+
+	bool has_mirror = mirror_x && math::abs(at.x) > 1e-6;
+	Vec3d at_l = { -at.x, at.y, at.z };
+	Vec3d delta_l = { -delta.x, delta.y, delta.z };
+
+	for (sz vi = 0; vi < out.verts.len(); vi++)
+	{
+		double fw = face_w[vi];
+		if (fw <= 0.0) continue;
+
+		Vec3d orig = out.verts[vi];
+		Vec3d dr = orig - at;
+		double wr = brush_falloff(math::sqrt(dr.dot(dr)), radius);
+
+		if (has_mirror)
+		{
+			Vec3d dl = orig - at_l;
+			double wl = brush_falloff(math::sqrt(dl.dot(dl)), radius);
+			double sum_w = wr + wl;
+			if (sum_w <= 0.0) continue;
+			double w_union = combine_mirror_weights(wr, wl);
+			Vec3d shift = (delta * wr + delta_l * wl) * ((w_union / sum_w) * fw);
+			out.verts[vi] = orig + shift;
+			if (math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
+		}
+		else
+		{
+			if (wr <= 0.0) continue;
+			out.verts[vi] = orig + delta * (wr * fw);
+			if (mirror_x && math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
+		}
+	}
+
+	return out;
+}
+
+<*
+ Localized organic inflate brush pushing vertices around `at` along smooth area-weighted vertex normals.
+
+ @param [&in] src : "Source mesh"
+ @param at : "Brush center in Y-up meters"
+ @param amount : "Signed normal displacement amplitude in meters (positive inflates, negative deflates)"
+ @param radius : "Brush influence radius in meters (> 0)"
+ @param mirror_x : "Mirror brush symmetrically across `X = 0`"
+ @param subdivs : "Optional linear subdivision passes applied before inflating (`0..3`)"
+ @param faces : "Optional face filter (`ALL` default; non-`ALL` feathers smoothly across boundaries)"
+ @param [&inout] allocator : "Owner allocator for the returned mesh"
+
+ @return "Owned sculpted mesh"
+ @return? INVALID_SCULPT_ARGS
+*>
+fn PolyMesh? op_sculpt_inflate(
+	PolyMesh* src,
+	Vec3d at,
+	double amount,
+	double radius,
+	bool mirror_x = false,
+	int subdivs = 0,
+	FaceSelector faces = { .kind = ALL },
+	Allocator allocator = mem) => @pool()
+{
+	if (!kmath::is_finite_vec3d(at)
+		|| !math::is_finite(amount)
+		|| !math::is_finite(radius)
+		|| radius <= 0.0)
+	{
+		return INVALID_SCULPT_ARGS~;
+	}
+
+	PolyMesh out = sculpt_prepare_mesh(src, subdivs, MAX_SCULPT_BRUSH_SUBDIVS, allocator)!;
+	defer catch out.free();
+
+	if (out.verts.len() == 0 || out.faces.len() == 0 || amount == 0.0) return out;
+
+	double[] face_w = alloc::new_array(tmem, double, out.verts.len());
+	if (!compute_face_vert_weights(&out, faces, face_w)) return out;
+
+	Vec3d[] vnormals = alloc::new_array(tmem, Vec3d, out.verts.len());
+	compute_smooth_vertex_normals(&out, vnormals);
+
+	bool has_mirror = mirror_x && math::abs(at.x) > 1e-6;
+	Vec3d at_l = { -at.x, at.y, at.z };
+
+	for (sz vi = 0; vi < out.verts.len(); vi++)
+	{
+		double fw = face_w[vi];
+		if (fw <= 0.0) continue;
+
+		Vec3d vn = vnormals[vi];
+		if (vn.dot(vn) <= 1e-24) continue;
+
+		Vec3d orig = out.verts[vi];
+		Vec3d dr = orig - at;
+		double w = brush_falloff(math::sqrt(dr.dot(dr)), radius);
+		if (has_mirror)
+		{
+			Vec3d dl = orig - at_l;
+			double wl = brush_falloff(math::sqrt(dl.dot(dl)), radius);
+			w = combine_mirror_weights(w, wl);
+		}
+		if (w <= 0.0) continue;
+
+		out.verts[vi] = orig + vn * (amount * w * fw);
+		if (mirror_x && math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
+	}
+
+	return out;
+}
+
+<*
+ Carve an inward groove (`depth > 0`) or raise a sharp ridge (`depth < 0`) along 3D polyline `path`
+ with tangential edge-loop pinching.
+
+ @param [&in] src : "Source mesh"
+ @param [in] path : "3D guide polyline (`path.len >= 2`, all finite points)"
+ @param depth : "Normal carve depth in meters (`> 0` carves inward, `< 0` raises ridge)"
+ @param radius : "Crease half-width in meters (> 0)"
+ @param pinch : "Tangential pull strength toward `path` (clamped to `[0, 0.9]`)"
+ @param mirror_x : "Mirror crease symmetrically across `X = 0`"
+ @param subdivs : "Optional linear subdivision passes applied before creasing (`0..3`)"
+ @param faces : "Optional face filter (`ALL` default; non-`ALL` feathers smoothly across boundaries)"
+ @param [&inout] allocator : "Owner allocator for the returned mesh"
+
+ @return "Owned creased mesh"
+ @return? INVALID_SCULPT_ARGS
+*>
+fn PolyMesh? op_sculpt_crease(
+	PolyMesh* src,
+	Vec3d[] path,
+	double depth = 0.005,
+	double radius = 0.015,
+	double pinch = 0.4,
+	bool mirror_x = false,
+	int subdivs = 0,
+	FaceSelector faces = { .kind = ALL },
+	Allocator allocator = mem) => @pool()
+{
+	if (path.len < 2
+		|| !math::is_finite(depth)
+		|| !math::is_finite(radius)
+		|| radius <= 0.0
+		|| !math::is_finite(pinch))
+	{
+		return INVALID_SCULPT_ARGS~;
+	}
+
+	double max_abs_x = 0.0;
+	foreach (pt : path)
+	{
+		if (!kmath::is_finite_vec3d(pt)) return INVALID_SCULPT_ARGS~;
+		double ax = math::abs(pt.x);
+		if (ax > max_abs_x) max_abs_x = ax;
+	}
+
+	PolyMesh out = sculpt_prepare_mesh(src, subdivs, MAX_SCULPT_BRUSH_SUBDIVS, allocator)!;
+	defer catch out.free();
+
+	double eff_pinch = math::clamp(pinch, 0.0, 0.9);
+	if (out.verts.len() == 0 || out.faces.len() == 0 || (depth == 0.0 && eff_pinch == 0.0)) return out;
+
+	double[] face_w = alloc::new_array(tmem, double, out.verts.len());
+	if (!compute_face_vert_weights(&out, faces, face_w)) return out;
+
+	Vec3d[] vnormals = alloc::new_array(tmem, Vec3d, out.verts.len());
+	compute_smooth_vertex_normals(&out, vnormals);
+
+	bool has_mirror = mirror_x && max_abs_x > 1e-6;
+	Vec3d[] mirror_path = {};
+	if (has_mirror)
+	{
+		mirror_path = alloc::new_array(tmem, Vec3d, path.len);
+		foreach (i, pt : path) mirror_path[i] = { -pt.x, pt.y, pt.z };
+	}
+
+	for (sz vi = 0; vi < out.verts.len(); vi++)
+	{
+		double fw = face_w[vi];
+		if (fw <= 0.0) continue;
+
+		Vec3d vn = vnormals[vi];
+		if (vn.dot(vn) <= 1e-24) continue;
+
+		Vec3d orig = out.verts[vi];
+		Vec3d qr;
+		double dr;
+		closest_point_on_polyline(orig, path, &qr, &dr);
+		double wr = brush_falloff(dr, radius);
+
+		if (has_mirror)
+		{
+			Vec3d ql;
+			double dl;
+			closest_point_on_polyline(orig, mirror_path, &ql, &dl);
+			double wl = brush_falloff(dl, radius);
+			double sum_w = wr + wl;
+			if (sum_w <= 0.0) continue;
+
+			double w_union = combine_mirror_weights(wr, wl);
+			Vec3d pinch_acc = { 0.0, 0.0, 0.0 };
+			if (wr > 0.0)
+			{
+				double ur = dr / radius;
+				Vec3d tr = (qr - orig) - vn * (qr - orig).dot(vn);
+				pinch_acc += tr * (eff_pinch * (1.0 - ur) * (1.0 - ur) * ur * wr);
+			}
+			if (wl > 0.0)
+			{
+				double ul = dl / radius;
+				Vec3d tl = (ql - orig) - vn * (ql - orig).dot(vn);
+				pinch_acc += tl * (eff_pinch * (1.0 - ul) * (1.0 - ul) * ul * wl);
+			}
+
+			Vec3d delta = (-vn * (depth * w_union) + pinch_acc * (w_union / sum_w)) * fw;
+			out.verts[vi] = orig + delta;
+			if (math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
+		}
+		else
+		{
+			if (wr <= 0.0) continue;
+			double u = dr / radius;
+			Vec3d t_diff = (qr - orig) - vn * (qr - orig).dot(vn);
+			Vec3d pinch_delta = t_diff * (eff_pinch * (1.0 - u) * (1.0 - u) * u);
+			out.verts[vi] = orig + (-vn * (depth * wr) + pinch_delta) * fw;
+			if (mirror_x && math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
+		}
+	}
+
+	return out;
+}
+
+<*
+ Volume-preserving Taubin (`lambda / mu`) surface smoothing, either global (`radius <= 0`) or
+ localized within `radius` of `at`.
+
+ @param [&in] src : "Source mesh"
+ @param at : "Brush center in Y-up meters (ignored when `radius <= 0`)"
+ @param radius : "Influence radius in meters (`<= 0` smooths all selected faces globally)"
+ @param strength : "Smoothing step multiplier in `[0, 1]`"
+ @param iterations : "Number of alternating Taubin shrink/expand pairs (`0..64`)"
+ @param mirror_x : "Keep `X = 0` symmetry seam vertices on `x = 0` and mirror `at` when localized"
+ @param faces : "Optional face filter (`ALL` default; non-`ALL` feathers smoothly across boundaries)"
+ @param [&inout] allocator : "Owner allocator for the returned mesh"
+
+ @return "Owned smoothed mesh"
+ @return? INVALID_SCULPT_ARGS
+*>
+fn PolyMesh? op_sculpt_smooth(
+	PolyMesh* src,
+	Vec3d at = { 0, 0, 0 },
+	double radius = 0.0,
+	double strength = 0.5,
+	int iterations = 3,
+	bool mirror_x = false,
+	FaceSelector faces = { .kind = ALL },
+	Allocator allocator = mem) => @pool()
+{
+	if (!kmath::is_finite_vec3d(at)
+		|| !math::is_finite(radius)
+		|| !math::is_finite(strength)
+		|| strength < 0.0
+		|| strength > 1.0
+		|| iterations < 0
+		|| iterations > MAX_SCULPT_SMOOTH_ITERS)
+	{
+		return INVALID_SCULPT_ARGS~;
+	}
+
+	PolyMesh out = src.clone(allocator);
+	defer catch out.free();
+
+	sz vert_count = out.verts.len();
+	if (vert_count == 0 || out.faces.len() == 0 || iterations == 0 || strength == 0.0) return out;
+
+	double[] weights = alloc::new_array(tmem, double, vert_count);
+	if (!compute_face_vert_weights(&out, faces, weights)) return out;
+
+	bool has_mirror = mirror_x && radius > 0.0 && math::abs(at.x) > 1e-6;
+	Vec3d at_l = { -at.x, at.y, at.z };
+	for (sz vi = 0; vi < vert_count; vi++)
+	{
+		if (weights[vi] <= 0.0 || radius <= 0.0) continue;
+		Vec3d orig = out.verts[vi];
+		Vec3d dr = orig - at;
+		double w = brush_falloff(math::sqrt(dr.dot(dr)), radius);
+		if (has_mirror)
+		{
+			Vec3d dl = orig - at_l;
+			w = combine_mirror_weights(w, brush_falloff(math::sqrt(dl.dot(dl)), radius));
+		}
+		weights[vi] *= w;
+	}
+
+	// Extract unique undirected edges to build flat 1-ring CSR adjacency and identify open boundaries.
+	HashMap {ulong, uint} edge_counts;
+	edge_counts.tinit(out.face_verts.len() + 16);
+	List {uint[2]} unique_edges;
+	unique_edges.tinit(out.face_verts.len() / 2 + 16);
+
+	for (sz fi = 0; fi < out.faces.len(); fi++)
+	{
+		uint[] loop = out.face_indices(fi);
+		if (loop.len < 2) continue;
+		for (sz k = 0; k < loop.len; k++)
+		{
+			uint v0 = loop[k];
+			uint v1 = loop[(k + 1) % loop.len];
+			if (v0 == v1) continue;
+			uint lo = v0 < v1 ? v0 : v1;
+			uint hi = v0 < v1 ? v1 : v0;
+			ulong key = sculpt_edge_key(lo, hi);
+			if (try c = edge_counts[key])
+			{
+				edge_counts[key] = c + 1;
+			}
+			else
+			{
+				edge_counts[key] = 1;
+				unique_edges.push({ lo, hi });
+			}
+		}
+	}
+
+	bool[] is_boundary = alloc::new_array(tmem, bool, vert_count);
+	uint[] deg = alloc::new_array(tmem, uint, vert_count);
+	foreach (e : unique_edges)
+	{
+		ulong key = sculpt_edge_key(e[0], e[1]);
+		if ((edge_counts[key] ?? 0) == 1)
+		{
+			is_boundary[e[0]] = true;
+			is_boundary[e[1]] = true;
+		}
+		deg[e[0]]++;
+		deg[e[1]]++;
+	}
+
+	sz[] adj_off = alloc::new_array(tmem, sz, vert_count + 1);
+	sz[] adj_cur = alloc::new_array(tmem, sz, vert_count);
+	for (sz vi = 0; vi < vert_count; vi++)
+	{
+		adj_off[vi + 1] = adj_off[vi] + (sz)deg[vi];
+		adj_cur[vi] = adj_off[vi];
+	}
+
+	uint[] adj = alloc::new_array(tmem, uint, adj_off[vert_count]);
+	foreach (e : unique_edges)
+	{
+		uint a = e[0];
+		uint b = e[1];
+		adj[adj_cur[a]++] = b;
+		adj[adj_cur[b]++] = a;
+	}
+
+	bool[] is_x0 = alloc::new_array(tmem, bool, vert_count);
+	if (mirror_x)
+	{
+		for (sz vi = 0; vi < vert_count; vi++)
+		{
+			if (math::abs(out.verts[vi].x) <= 1e-7) is_x0[vi] = true;
+		}
+	}
+
+	Vec3d[] cur = alloc::new_array(tmem, Vec3d, vert_count);
+	Vec3d[] nxt = alloc::new_array(tmem, Vec3d, vert_count);
+	cur[..] = out.verts.array_view()[..];
+
+	double[2] factors = { 0.5 * strength, -0.53 * strength };
+	for (int it = 0; it < iterations; it++)
+	{
+		foreach (f : factors)
+		{
+			for (sz vi = 0; vi < vert_count; vi++)
+			{
+				double w = weights[vi];
+				uint d = deg[vi];
+				if (w <= 0.0 || is_boundary[vi] || d == 0)
+				{
+					nxt[vi] = cur[vi];
+					continue;
+				}
+				Vec3d nb_sum = { 0.0, 0.0, 0.0 };
+				sz start = adj_off[vi];
+				sz end = adj_off[vi + 1];
+				for (sz j = start; j < end; j++)
+				{
+					nb_sum += cur[adj[j]];
+				}
+				Vec3d lap = nb_sum / (double)d - cur[vi];
+				Vec3d p = cur[vi] + lap * (f * w);
+				if (mirror_x && is_x0[vi]) p.x = 0.0;
+				nxt[vi] = p;
+			}
+			Vec3d[] tmp = cur;
+			cur = nxt;
+			nxt = tmp;
+		}
+	}
+
+	out.verts.array_view()[..] = cur[..];
+	return out;
+}

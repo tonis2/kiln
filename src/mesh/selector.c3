@@ -52,6 +52,9 @@ struct UndirectedEdge
 	bool is_non_manifold; // true when shared by 3+ faces
 }
 
+<* Maximum byte length of an inline `BY_TAG` selector pattern (`"tag"` or `"a|b|c*"`). *>
+const sz MAX_TAG_PATTERN_LEN = 127;
+
 <* Face selection rule in native right-handed Y-up coordinates. *>
 enum FaceSelectorKind : char
 {
@@ -66,16 +69,51 @@ enum FaceSelectorKind : char
 	BY_NORMAL,
 	BY_BOX,
 	BY_MAT,
+	BY_TAG,
 }
 
-<* Parameterized face selector. *>
+<* Parameterized face selector (plain value struct; safe to copy without heap cleanup). *>
 struct FaceSelector
 {
-	FaceSelectorKind kind; // selection rule
-	Vec3d normal;          // target direction for `BY_NORMAL` (normalized internally)
-	double angle_deg;      // max angle tolerance in degrees for `BY_NORMAL` (default `30.0` when `<= 0`)
-	Aabb3d box;            // world AABB for `BY_BOX` (matches face centroids inside box)
-	MatId material;        // target material slot for `BY_MAT`
+	FaceSelectorKind kind;             // selection rule
+	Vec3d normal;                      // target direction for `BY_NORMAL` (normalized internally)
+	double angle_deg;                  // max angle tolerance in degrees for `BY_NORMAL` (default `30.0` when `<= 0`)
+	Aabb3d box;                        // world AABB for `BY_BOX` (matches face centroids inside box)
+	MatId material;                    // target material slot for `BY_MAT`
+	char[MAX_TAG_PATTERN_LEN] tag_buf; // inline UTF-8 tag pattern for `BY_TAG` (`|`-delimited, trailing `*` prefix match)
+	char tag_len;                      // active byte count in `tag_buf`
+}
+
+<*
+ Construct a `BY_TAG` `FaceSelector` from `pattern` (`"torso"`, `"chest|abdomen"`, or `"eye*"`).
+
+ @param pattern : "Region tag name, `|`-separated list, or `*`-suffixed prefix"
+
+ @return "Value-copyable `FaceSelector`"
+ @return? INVALID_SELECTOR
+*>
+fn FaceSelector? make_tag_selector(String pattern)
+{
+	String trimmed = pattern.trim();
+	if (trimmed.len == 0 || trimmed.len > MAX_TAG_PATTERN_LEN) return INVALID_SELECTOR~;
+	FaceSelector sel = { .kind = BY_TAG, .tag_len = (char)trimmed.len };
+	for (sz i = 0; i < trimmed.len; i++) sel.tag_buf[i] = trimmed[i];
+	return sel;
+}
+
+<*
+ Return the borrowed inline tag pattern string stored in `self`.
+
+ @param [&in] self : "Selector to inspect"
+
+ @return "Borrowed pattern slice into `self.tag_buf`"
+*>
+fn String FaceSelector.tag_pattern(&self) @inline
+{
+	sz n = (sz)self.tag_len;
+	if (n <= 0) return "";
+	if (n > MAX_TAG_PATTERN_LEN) n = MAX_TAG_PATTERN_LEN;
+	return (String)self.tag_buf[0:n];
 }
 
 <* Edge selection rule in native right-handed Y-up coordinates. *>
@@ -133,6 +171,7 @@ fn bool face_matches_cardinal(Vec3d n, FaceSelectorKind kind) @local @inline
 		case BY_NORMAL:
 		case BY_BOX:
 		case BY_MAT:
+		case BY_TAG:
 			return false;
 	}
 }
@@ -280,8 +319,45 @@ fn FaceSelector? parse_face_selector(String name) => @pool()
 		case "left":   return { .kind = LEFT };
 		case "right":  return { .kind = RIGHT };
 		case "sides":  return { .kind = SIDES };
-		default:       return INVALID_SELECTOR~;
+		default:
+			if (lower.starts_with("tag:") && name.len > 4)
+			{
+				return make_tag_selector(name[4..])!;
+			}
+			if (lower.starts_with("region:") && name.len > 7)
+			{
+				return make_tag_selector(name[7..])!;
+			}
+			return INVALID_SELECTOR~;
 	}
+}
+
+fn bool region_matches_pattern(String region_name, String pattern) @local
+{
+	if (region_name.len == 0 || pattern.len == 0) return false;
+	sz start = 0;
+	while (start <= pattern.len)
+	{
+		sz end = start;
+		while (end < pattern.len && pattern[end] != '|' && pattern[end] != ',') end++;
+		String tok = pattern[start:end - start].trim();
+		if (tok.len > 0)
+		{
+			if (tok == "*") return true;
+			if (tok[^1] == '*')
+			{
+				String prefix = tok[0:tok.len - 1];
+				if (region_name.starts_with(prefix)) return true;
+			}
+			else if (region_name == tok)
+			{
+				return true;
+			}
+		}
+		if (end >= pattern.len) break;
+		start = end + 1;
+	}
+	return false;
 }
 
 <*
@@ -362,6 +438,14 @@ fn List {sz} select_faces(PolyMesh* m, FaceSelector sel, Allocator allocator = m
 			for (sz fi = 0; fi < face_count; fi++)
 			{
 				if (m.faces[fi].material == sel.material) out.push(fi);
+			}
+		case BY_TAG:
+			String pat = sel.tag_pattern();
+			if (pat.len == 0 || m.region_names.len() == 0) return out;
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				RegionId rid = m.faces[fi].region_id;
+				if (rid != 0 && region_matches_pattern(m.region_name(rid), pat)) out.push(fi);
 			}
 		case BY_BOX:
 			bool has_bounds = sel.box.valid
@@ -528,4 +612,22 @@ fn void op_set_faces_uv_weight(PolyMesh* m, FaceSelector sel, float weight) => @
 	}
 	List {sz} matched = select_faces(m, sel, tmem);
 	if (matched.len() > 0) m.set_uv_weight(weight, matched.array_view());
+}
+
+<*
+ Assign anatomical/semantic region tag `tag_name` (`""` clears tag) to all faces in `m` matched by `sel`.
+
+ @param [&inout] m : "Mesh to update in place"
+ @param sel : "Face selector criteria"
+ @param tag_name : "Region tag name (`""` clears tags)"
+*>
+fn void op_set_faces_tag(PolyMesh* m, FaceSelector sel, String tag_name) => @pool()
+{
+	if (sel.kind == ALL)
+	{
+		m.set_region_tag(tag_name);
+		return;
+	}
+	List {sz} matched = select_faces(m, sel, tmem);
+	if (matched.len() > 0) m.set_region_tag(tag_name, matched.array_view());
 }

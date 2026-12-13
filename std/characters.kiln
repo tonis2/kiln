@@ -506,3 +506,97 @@ def paint_face(base, eye_pos=(0.036, 1.635, 0.098), eye_radius=0.019, iris_color
         dir=dir
       )
 }
+
+# --- 3D Anatomical Eye, Lip & Depth-Relief Helpers ---
+
+# Warm wet 3D eyeball sclera shader for `by_tag("eye_sclera")` with subtle cavity shadow and clearcoat.
+def eye_sclera_mat(color="#f4f0e8", shadow="#c9beb4") {
+  crev = clamp(max(clamp(cavity, 0, 1), (1.0 - clamp(ao, 0, 1)) * 0.85), 0, 1)
+  pbr(color=color, rough=0.14, metal=0.0, specular=0.55, ior=1.38)
+    | layer(
+        color=shadow,
+        rough=0.22,
+        ao=clamp(1.0 - crev * 0.25, 0.65, 1.0),
+        mask=clamp(crev * 0.65, 0, 0.72)
+      )
+    | clearcoat(0.75, rough=0.05)
+}
+
+# Rich wet 3D iris shader for `by_tag("eye_iris")` with subtle radial fiber variation, limbal ring, IOR 1.40, and clearcoat.
+def eye_iris_mat(color="#3b6b4c", limbal="#1c2e22") {
+  fiber = fbm(36.0, 3, seed=11)
+  streak = ridged(48.0, 2, seed=29)
+  crev = clamp(max(clamp(cavity, 0, 1), (1.0 - clamp(ao, 0, 1)) * 0.70), 0, 1)
+  rim = clamp(smoothstep(0.20, 0.78, crev + (1.0 - fiber) * 0.25) * 0.55, 0, 0.80)
+  iris_col = lerp(
+    color | hsl(light=(fiber - 0.5) * 0.14 + (streak - 0.5) * 0.08),
+    limbal,
+    rim
+  )
+  pbr(
+    color=iris_col,
+    rough=clamp(0.10 + (1.0 - fiber) * 0.05, 0.06, 0.24),
+    metal=0.0,
+    specular=0.60,
+    height=clamp(0.50 + (streak - 0.5) * 0.14 + (fiber - 0.5) * 0.08, 0, 1),
+    normal_strength=0.28
+  )
+    | ior(1.40)
+    | clearcoat(0.95, rough=0.03)
+}
+
+# Deep glossy 3D pupil shader for `by_tag("eye_pupil")`.
+def eye_pupil_mat() = pbr(color="#0c0b10", rough=0.05, metal=0.0, specular=0.65, ior=1.40)
+  | clearcoat(0.98, rough=0.02)
+
+# Natural soft-satin 3D lip vermilion shader for `by_tag("lips")`.
+def lip_mat(color="#ad625a", rough=0.58) {
+  grain = fbm(34.0, 3, seed=7)
+  crev = clamp(max(clamp(cavity, 0, 1), (1.0 - clamp(ao, 0, 1)) * 0.85), 0, 1)
+  lip_col = color | hsl(light=(grain - 0.5) * 0.04)
+  pbr(
+    color=lip_col,
+    rough=clamp(rough + (grain - 0.5) * 0.06, 0.35, 0.85),
+    metal=0.0,
+    specular=0.48,
+    height=clamp(0.50 + (grain - 0.5) * 0.02, 0, 1),
+    normal_strength=0.14
+  )
+    | layer(
+        color=color | hsl(sat=0.05, light=-0.18),
+        rough=clamp(rough + 0.08, 0.40, 0.90),
+        mask=clamp(crev * 0.65, 0, 0.78)
+      )
+}
+
+# Ergonomic PBR pipe macro wrapping `decal_proj` with `height_map`, `border_fade`, and `normal_falloff`
+# to pair directly with geometry `displace_proj` depth stamps.
+def stamp_relief(
+  base,
+  albedo_map,
+  depth_map="",
+  pos=(0, 0, 0),
+  dir=(0, 0, 1),
+  up=(0, 1, 0),
+  size=(0.20, 0.24),
+  height_strength=0.10,
+  cavity_strength=0.35,
+  border_fade=0.15,
+  normal_falloff=0.30,
+  mirror_x=false,
+  depth=0.25
+) = base
+  | decal_proj(
+      albedo_map,
+      pos=pos,
+      dir=dir,
+      up=up,
+      size=size,
+      depth=depth,
+      height_map=depth_map,
+      height_strength=height_strength,
+      cavity_strength=cavity_strength,
+      border_fade=border_fade,
+      normal_falloff=normal_falloff,
+      mirror_x=mirror_x
+    )

@@ -206,6 +206,7 @@ struct WorkTri @local
 	FaceSmoothMode smooth_mode;
 	float smooth_angle_deg;
 	float uv_weight;
+	RegionId region_id;
 	bool alive;
 }
 
@@ -1453,6 +1454,7 @@ fn PolyMesh op_decimate_core(
 	out.smooth_shading = mesh.smooth_shading;
 	out.smooth_angle_deg = mesh.smooth_angle_deg;
 	out.pivot = mesh.pivot;
+	out.copy_regions_from(mesh);
 
 	@pool()
 	{
@@ -1562,6 +1564,7 @@ fn PolyMesh op_decimate_core(
 					.smooth_mode = f.smooth_mode,
 					.smooth_angle_deg = f.smooth_angle_deg,
 					.uv_weight = f.uv_weight,
+					.region_id = f.region_id,
 					.alive = true,
 				};
 				sz idx = tri_len++;
@@ -1725,7 +1728,7 @@ fn PolyMesh op_decimate_core(
 				}
 				fv[k] = nv;
 			}
-			out.add_face(fv[..], tri.mat, tri.smooth_mode, tri.smooth_angle_deg, tri.uv_weight);
+			out.add_face(fv[..], tri.mat, tri.smooth_mode, tri.smooth_angle_deg, tri.uv_weight, tri.region_id);
 			if (has_uvs)
 			{
 				out.uvs.push(tri.uv[0]);
@@ -1749,7 +1752,7 @@ fn PolyMesh? op_decimate_symmetric(
 
 	PolyMesh half = clone_without_plane_faces(&bisected, X, DEC_SYM_PLANE_EPS, allocator);
 	defer half.free();
-	half.weld_vertices(DEC_SYM_PLANE_EPS);
+	mesh_weld_preserving_regions(&half, DEC_SYM_PLANE_EPS);
 
 	sz half_in_tris = half.tri_count();
 	if (half.faces.len() == 0 || half.verts.len() == 0 || half_in_tris == 0)
