@@ -258,6 +258,7 @@ Read only the guide you need:
 
 - [`.kiln` Language Reference](docs/language.md) — syntax, Y-up conventions, statements, pipes, comprehensions, expressions, selectors, and checkpoints.
 - [Modeling, Booleans & SDF Sculpting](docs/modeling.md) — primitives, `load()`, transforms, 2D/curve builders, topology ops, deformers, manifold CSG, SDF sculpting, and QEM `decimate`.
+- [Character Modeling Pipeline](docs/character-pipeline.md) — reference turnaround decomposition, `humanoid_base` proportions & curvature deformers (`silhouette`, `limb_profile`, `ffd`), non-clipping `extract()` garments, 2D face depth/albedo projection, `skin_tree`, and lint/KTX2 export.
 - [Materials, Presets & PBR Baking](docs/materials-and-pbr.md) — unified PBR model, all 13 smart presets, Tex-Graph nodes (`cell_uv`, 2D SDFs, `tiler`/`splatter`, spatial filters/HBAO), seamless `tileable` + `KHR_texture_transform`, KTX2 (`KHR_texture_basisu`) compression, and preview channels.
 - [MCP Server, Lint & Engine Integration](docs/mcp-and-engine.md) — 4-tool MCP API, `--root` sandbox, progressive `spec`, `collision.c3l` assembly lint, and per-part `collider(...)` export.
 - [Standard Library Catalog (`std/`)](docs/std-library.md) — full signatures, defaults, and examples for all 37 macros across `hardware`, `arch`, `organic`, `masks`, and `materials`.

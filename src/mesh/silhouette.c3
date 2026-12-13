@@ -26,12 +26,13 @@ const int MAX_FFD_GRID = 7;
 
 const sz SILHOUETTE_SLICE_SAMPLES @local = 129;
 const sz LIMB_SLICE_SAMPLES @local = 17;
+const sz LIMB_SPAN_SAMPLES @local = 65;
 
-<* Cross-section sizing interpretation for `op_silhouette`. *>
+<* Cross-section sizing interpretation for `op_silhouette` and `op_limb_profile`. *>
 enum SilhouetteMode : char
 {
-	SCALE,  // `w1`, `w2` are dimensionless multipliers (`1.0` = unchanged) around slice center
-	TARGET, // `w1`, `w2` are target full spans in meters (`> 0`) along `perp1` and `perp2`
+	SCALE,  // dimensionless multipliers (`1.0` = unchanged) around local centerline/slice center
+	TARGET, // target full cross-section spans/diameters in meters (`> 0`)
 }
 
 <* Control knot along a selected region's longitudinal axis for `op_silhouette`. *>
@@ -48,8 +49,8 @@ struct SilhouettePoint
 struct LimbProfilePoint
 {
 	double t;        // normalized proximal-to-distal position `[0.0, 1.0]` (`0` = root, `1` = tip)
-	double r_up;     // thickness scale along limb's local `up` axis (`> 0.02`, `1.0` = unchanged)
-	double r_fwd;    // thickness scale along limb's local `fwd` (`+Z`-ish) axis (`> 0.02`, `1.0` = unchanged)
+	double r_up;     // thickness scale (`> 0.02`, `SCALE`) or target diameter in meters (`> 0.004`, `TARGET`) along `u_up`
+	double r_fwd;    // thickness scale (`> 0.02`, `SCALE`) or target diameter in meters (`> 0.004`, `TARGET`) along `u_fwd`
 	double bow_up;   // centerline curve offset in meters along limb `up`
 	double bow_fwd;  // centerline curve offset in meters along limb `fwd`
 }
@@ -830,6 +831,222 @@ fn PolyMesh? op_silhouette(
 	return out;
 }
 
+fn Vec3d limb_eval_center(LimbComponent* c, double tv) @local @inline
+{
+	double fidx = math::clamp(tv, 0.0, 1.0) * (double)(LIMB_SLICE_SAMPLES - 1);
+	sz k0 = (sz)math::floor(fidx);
+	if (k0 >= LIMB_SLICE_SAMPLES - 1) k0 = LIMB_SLICE_SAMPLES - 2;
+	double alpha = fidx - (double)k0;
+	return c.centers[k0] + (c.centers[k0 + 1] - c.centers[k0]) * alpha;
+}
+
+fn void measure_limb_target_spans(
+	PolyMesh* m,
+	List {sz} sel_faces,
+	int[] vert_comp,
+	LimbComponent[] comps,
+	double[] out_span_up,
+	double[] out_span_fwd,
+	double[] out_floor_up,
+	double[] out_floor_fwd) @local => @pool()
+{
+	sz n_total = (sz)comps.len * LIMB_SPAN_SAMPLES;
+	double[] min_up = alloc::new_array(tmem, double, n_total);
+	double[] max_up = alloc::new_array(tmem, double, n_total);
+	double[] min_fwd = alloc::new_array(tmem, double, n_total);
+	double[] max_fwd = alloc::new_array(tmem, double, n_total);
+	int[] hit_cnt = alloc::new_array(tmem, int, n_total);
+	bool[] has_hit = alloc::new_array(tmem, bool, n_total);
+
+	for (sz i = 0; i < n_total; i++)
+	{
+		min_up[i] = double::max;
+		max_up[i] = -double::max;
+		min_fwd[i] = double::max;
+		max_fwd[i] = -double::max;
+	}
+
+	// Capture flat end caps and rings coinciding directly with slice planes.
+	for (sz vi = 0; vi < m.verts.len(); vi++)
+	{
+		int cid = vert_comp[vi];
+		if (cid < 0) continue;
+		LimbComponent* c = &comps[cid];
+		Vec3d v = m.verts[vi];
+		double tv = math::clamp((v.dot(c.d_limb) - c.s_min) / c.span, 0.0, 1.0);
+		sz k = (sz)math::round(tv * (double)(LIMB_SPAN_SAMPLES - 1));
+		double sk = (double)k / (double)(LIMB_SPAN_SAMPLES - 1);
+		if (math::abs(tv - sk) <= 1e-5)
+		{
+			Vec3d rel = v - limb_eval_center(c, sk);
+			double pu = rel.dot(c.u_up);
+			double pf = rel.dot(c.u_fwd);
+			sz idx = (sz)cid * LIMB_SPAN_SAMPLES + k;
+			hit_cnt[idx]++;
+			if (pu < min_up[idx]) min_up[idx] = pu;
+			if (pu > max_up[idx]) max_up[idx] = pu;
+			if (pf < min_fwd[idx]) min_fwd[idx] = pf;
+			if (pf > max_fwd[idx]) max_fwd[idx] = pf;
+		}
+	}
+
+	// Intersect selected face edges against cross-section slice planes along each limb axis.
+	foreach (fi : sel_faces)
+	{
+		uint[] loop = m.face_indices(fi);
+		if (loop.len < 2) continue;
+		int cid = vert_comp[loop[0]];
+		if (cid < 0) continue;
+		LimbComponent* c = &comps[cid];
+
+		for (sz i = 0; i < loop.len; i++)
+		{
+			Vec3d va = m.verts[loop[i]];
+			Vec3d vb = m.verts[loop[(i + 1) % loop.len]];
+			double ta = (va.dot(c.d_limb) - c.s_min) / c.span;
+			double tb = (vb.dot(c.d_limb) - c.s_min) / c.span;
+			if (math::abs(tb - ta) <= 1e-9) continue;
+
+			double t_lo = math::min(ta, tb);
+			double t_hi = math::max(ta, tb);
+			sz k0 = (sz)math::max((long)math::ceil((t_lo - 1e-9) * (double)(LIMB_SPAN_SAMPLES - 1)), (long)0);
+			sz k1 = (sz)math::min((long)math::floor((t_hi + 1e-9) * (double)(LIMB_SPAN_SAMPLES - 1)), (long)(LIMB_SPAN_SAMPLES - 1));
+
+			for (sz k = k0; k <= k1; k++)
+			{
+				double sk = (double)k / (double)(LIMB_SPAN_SAMPLES - 1);
+				double alpha = math::clamp((sk - ta) / (tb - ta), 0.0, 1.0);
+				Vec3d v_hit = va + (vb - va) * alpha;
+				Vec3d rel = v_hit - limb_eval_center(c, sk);
+				double pu = rel.dot(c.u_up);
+				double pf = rel.dot(c.u_fwd);
+				sz idx = (sz)cid * LIMB_SPAN_SAMPLES + k;
+				hit_cnt[idx]++;
+				if (pu < min_up[idx]) min_up[idx] = pu;
+				if (pu > max_up[idx]) max_up[idx] = pu;
+				if (pf < min_fwd[idx]) min_fwd[idx] = pf;
+				if (pf > max_fwd[idx]) max_fwd[idx] = pf;
+			}
+		}
+	}
+
+	for (int cid = 0; cid < comps.len; cid++)
+	{
+		sz base = (sz)cid * LIMB_SPAN_SAMPLES;
+		double sum_up = 0.0;
+		double sum_fwd = 0.0;
+		sz valid_n = 0;
+
+		for (sz k = 0; k < LIMB_SPAN_SAMPLES; k++)
+		{
+			sz idx = base + k;
+			if (hit_cnt[idx] >= 4)
+			{
+				double su = max_up[idx] - min_up[idx];
+				double sf = max_fwd[idx] - min_fwd[idx];
+				if (su > 1e-4 && sf > 1e-4)
+				{
+					out_span_up[idx] = su;
+					out_span_fwd[idx] = sf;
+					has_hit[idx] = true;
+					if (k >= 3 && k + 3 < LIMB_SPAN_SAMPLES)
+					{
+						sum_up += su;
+						sum_fwd += sf;
+						valid_n++;
+					}
+				}
+			}
+		}
+
+		if (valid_n == 0)
+		{
+			for (sz k = 0; k < LIMB_SPAN_SAMPLES; k++)
+			{
+				sz idx = base + k;
+				if (hit_cnt[idx] >= 2 && max_up[idx] - min_up[idx] > 1e-4 && max_fwd[idx] - min_fwd[idx] > 1e-4)
+				{
+					out_span_up[idx] = max_up[idx] - min_up[idx];
+					out_span_fwd[idx] = max_fwd[idx] - min_fwd[idx];
+					has_hit[idx] = true;
+					sum_up += out_span_up[idx];
+					sum_fwd += out_span_fwd[idx];
+					valid_n++;
+				}
+			}
+		}
+
+		if (valid_n == 0)
+		{
+			// Fallback to full-component bounds along u_up/u_fwd if no slice captured a ring.
+			double fmin_u = double::max;
+			double fmax_u = -double::max;
+			double fmin_f = double::max;
+			double fmax_f = -double::max;
+			LimbComponent* c = &comps[cid];
+			for (sz vi = 0; vi < m.verts.len(); vi++)
+			{
+				if (vert_comp[vi] != cid) continue;
+				Vec3d v = m.verts[vi];
+				double tv = math::clamp((v.dot(c.d_limb) - c.s_min) / c.span, 0.0, 1.0);
+				Vec3d rel = v - limb_eval_center(c, tv);
+				double pu = rel.dot(c.u_up);
+				double pf = rel.dot(c.u_fwd);
+				if (pu < fmin_u) fmin_u = pu;
+				if (pu > fmax_u) fmax_u = pu;
+				if (pf < fmin_f) fmin_f = pf;
+				if (pf > fmax_f) fmax_f = pf;
+			}
+			double fb_up = math::max(fmax_u - fmin_u, 0.004);
+			double fb_fwd = math::max(fmax_f - fmin_f, 0.004);
+			out_floor_up[cid] = math::max(fb_up * 0.08, 0.004);
+			out_floor_fwd[cid] = math::max(fb_fwd * 0.08, 0.004);
+			for (sz k = 0; k < LIMB_SPAN_SAMPLES; k++)
+			{
+				out_span_up[base + k] = fb_up;
+				out_span_fwd[base + k] = fb_fwd;
+			}
+			continue;
+		}
+
+		double ref_up = sum_up / (double)valid_n;
+		double ref_fwd = sum_fwd / (double)valid_n;
+		out_floor_up[cid] = math::max(ref_up * 0.08, 0.004);
+		out_floor_fwd[cid] = math::max(ref_fwd * 0.08, 0.004);
+
+		// Reject domed-tip or diagonal-socket slivers so boundary slices extrapolate smoothly from full rings.
+		for (sz k = 0; k < LIMB_SPAN_SAMPLES; k++)
+		{
+			sz idx = base + k;
+			if (has_hit[idx] && (out_span_up[idx] < ref_up * 0.16 || out_span_fwd[idx] < ref_fwd * 0.16))
+			{
+				has_hit[idx] = false;
+			}
+		}
+
+		for (sz k = 0; k < LIMB_SPAN_SAMPLES; k++)
+		{
+			if (has_hit[base + k]) continue;
+			sz prev = k;
+			while (prev > 0 && !has_hit[base + prev]) prev--;
+			sz next = k;
+			while (next + 1 < LIMB_SPAN_SAMPLES && !has_hit[base + next]) next++;
+			if (has_hit[base + prev] && has_hit[base + next])
+			{
+				double u = next > prev ? (double)(k - prev) / (double)(next - prev) : 0.0;
+				out_span_up[base + k] = out_span_up[base + prev] + (out_span_up[base + next] - out_span_up[base + prev]) * u;
+				out_span_fwd[base + k] = out_span_fwd[base + prev] + (out_span_fwd[base + next] - out_span_fwd[base + prev]) * u;
+			}
+			else
+			{
+				sz src_k = has_hit[base + prev] ? prev : next;
+				out_span_up[base + k] = has_hit[base + src_k] ? out_span_up[base + src_k] : ref_up;
+				out_span_fwd[base + k] = has_hit[base + src_k] ? out_span_fwd[base + src_k] : ref_fwd;
+			}
+		}
+	}
+}
+
 <*
  Shape anatomical limbs in any pose (T-pose, A-pose, Relaxed, or bent) around their local
  medial centerlines without flattening bends or tearing shoulder/wrist/ankle seams.
@@ -845,6 +1062,7 @@ fn PolyMesh? op_silhouette(
  @param feather : "Boundary feather distance in meters (`[0.0, 0.5]`)"
  @param subdivs : "Linear subdivision passes applied before shaping (`0..3`)"
  @param [&inout] allocator : "Owner allocator for the returned mesh"
+ @param mode : "`SCALE` multiplier or `TARGET` full diameter in meters"
 
  @return "Owned limb-shaped mesh preserving topology, materials, shading, UVs, metadata, and region tags"
  @return? INVALID_SILHOUETTE_ARGS
@@ -856,7 +1074,8 @@ fn PolyMesh? op_limb_profile(
 	bool mirror_x = true,
 	double feather = 0.04,
 	int subdivs = 0,
-	Allocator allocator = mem) => @pool()
+	Allocator allocator = mem,
+	SilhouetteMode mode = SCALE) => @pool()
 {
 	if (curve.len < 2 || !math::is_finite(feather) || feather < 0.0 || feather > 0.5)
 	{
@@ -871,11 +1090,17 @@ fn PolyMesh? op_limb_profile(
 			|| !math::is_finite(pt.bow_up)
 			|| !math::is_finite(pt.bow_fwd)
 			|| pt.t < 0.0
-			|| pt.t > 1.0
-			|| pt.r_up <= 0.02
-			|| pt.r_fwd <= 0.02)
+			|| pt.t > 1.0)
 		{
 			return INVALID_SILHOUETTE_ARGS~;
+		}
+		if (mode == SCALE)
+		{
+			if (pt.r_up <= 0.02 || pt.r_fwd <= 0.02) return INVALID_SILHOUETTE_ARGS~;
+		}
+		else
+		{
+			if (pt.r_up <= 0.004 || pt.r_fwd <= 0.004) return INVALID_SILHOUETTE_ARGS~;
 		}
 	}
 
@@ -1084,6 +1309,19 @@ fn PolyMesh? op_limb_profile(
 	MonotoneSpline sp_bup = build_monotone_spline(ts, bup_s);
 	MonotoneSpline sp_bfwd = build_monotone_spline(ts, bfwd_s);
 
+	double[] span_up;
+	double[] span_fwd;
+	double[] floor_up;
+	double[] floor_fwd;
+	if (mode == TARGET)
+	{
+		span_up = alloc::new_array(tmem, double, (sz)comp_count * LIMB_SPAN_SAMPLES);
+		span_fwd = alloc::new_array(tmem, double, (sz)comp_count * LIMB_SPAN_SAMPLES);
+		floor_up = alloc::new_array(tmem, double, comp_count);
+		floor_fwd = alloc::new_array(tmem, double, comp_count);
+		measure_limb_target_spans(&out, sel_faces, vert_comp, comps, span_up, span_fwd, floor_up, floor_fwd);
+	}
+
 	double[] weights = alloc::new_array(tmem, double, nv);
 	compute_feather_weights(&out, is_sel_vert, feather, weights, vert_comp);
 
@@ -1097,14 +1335,24 @@ fn PolyMesh? op_limb_profile(
 		Vec3d orig = out.verts[vi];
 		double tv = math::clamp((orig.dot(c.d_limb) - c.s_min) / c.span, 0.0, 1.0);
 
-		double fidx = tv * (double)(LIMB_SLICE_SAMPLES - 1);
-		sz k0 = (sz)math::floor(fidx);
-		if (k0 >= LIMB_SLICE_SAMPLES - 1) k0 = LIMB_SLICE_SAMPLES - 2;
-		double alpha = fidx - (double)k0;
-		Vec3d center = c.centers[k0] + (c.centers[k0 + 1] - c.centers[k0]) * alpha;
+		Vec3d center = limb_eval_center(c, tv);
 
-		double r_up = sp_rup.eval(tv);
-		double r_fwd = sp_rfwd.eval(tv);
+		double kw_up = sp_rup.eval(tv);
+		double kw_fwd = sp_rfwd.eval(tv);
+		double r_up = kw_up;
+		double r_fwd = kw_fwd;
+		if (mode == TARGET)
+		{
+			double fidx = tv * (double)(LIMB_SPAN_SAMPLES - 1);
+			sz k0 = (sz)math::floor(fidx);
+			if (k0 >= LIMB_SPAN_SAMPLES - 1) k0 = LIMB_SPAN_SAMPLES - 2;
+			double alpha = fidx - (double)k0;
+			sz base = (sz)cid * LIMB_SPAN_SAMPLES;
+			double cur_up = span_up[base + k0] + (span_up[base + k0 + 1] - span_up[base + k0]) * alpha;
+			double cur_fwd = span_fwd[base + k0] + (span_fwd[base + k0 + 1] - span_fwd[base + k0]) * alpha;
+			r_up = kw_up / math::max(cur_up, floor_up[cid]);
+			r_fwd = kw_fwd / math::max(cur_fwd, floor_fwd[cid]);
+		}
 		double bow_up = sp_bup.eval(tv);
 		double bow_fwd = sp_bfwd.eval(tv);
 

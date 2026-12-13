@@ -429,9 +429,23 @@ fn void test_error_diagnostics_and_no_leaks()
 	test::@error(lang::parse_program("n = 1e+", &tracker, &err), lang::LEX_ERROR);
 	test::eq(err.str_view().starts_with("1:5:"), true);
 
-	// 4. Lexer error: stray '&' at 1:3
-	test::@error(lang::parse_program("a & b", &tracker, &err), lang::LEX_ERROR);
-	test::eq(err.str_view().starts_with("1:3:"), true);
+	// 4. Single '&' is a valid intersection token (non-selector runtime type error tested in eval)
+	{
+		Program amp_prog = lang::parse_program("a & b", &tracker, &err)!!;
+		test::eq(amp_prog.top_stmts.len(), 1);
+		Expr* amp_e = amp_prog.expr(amp_prog.stmt(amp_prog.top_stmts[0]).expr.value);
+		test::eq(amp_e.kind, ExprKind.BINARY);
+		test::eq(amp_e.binary.op, BinaryOp.BIT_AND);
+		amp_prog.free();
+
+		Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+		EvalResult amp_res = ev.eval("1 & 2");
+		defer amp_res.free();
+		test::eq(amp_res.ok, false);
+		test::eq(amp_res.error.contains("'&' requires face selectors"), true);
+	}
 
 	// 5. Lexer error: unexpected character '@' at 2:3
 	test::@error(lang::parse_program("x = 1\n  @bad", &tracker, &err), lang::LEX_ERROR);

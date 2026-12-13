@@ -97,7 +97,7 @@ Manage session transaction history:
 
 ## Progressive `spec` Discovery
 
-Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (or CLI `kiln spec --topic <name>`) on demand. All 13 topics total **23.9 KB** (`121–376` words per topic):
+Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (or CLI `kiln spec --topic <name>`) on demand. All 13 topics total **21.8 KB** (`83–251` words per topic):
 
 `core` (default), `modeling`, `booleans` (alias `csg`), `sculpt` (aliases `sdf`, `decimate`), `selectors`, `curves`, `deform`, `materials`, `tex_nodes` (aliases `nodes`, `tex_graph`, `graph`), `presets`, `uv`, `expressions`, `mcp`.
 

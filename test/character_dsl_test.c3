@@ -10,6 +10,82 @@ import image::png;
 import kiln::kmath;
 import kiln::mesh;
 
+<* Write a synthetic front T-pose turnaround PNG with a slim torso waist and wide arms. *>
+fn void write_slim_turnaround_front_png(String path, uint w = 256, uint h = 256)
+{
+	char[] px = alloc::new_array(mem, char, (sz)w * (sz)h * 4);
+	defer alloc::free(mem, px);
+
+	double height_m = 1.56;
+	double px_per_m = 140.0;
+	double y_bot = 0.5 * (double)h + 0.5 * height_m * px_per_m;
+	double cx = 0.5 * (double)w;
+
+	for (uint y = 0; y < h; y++)
+	{
+		double t = (y_bot - ((double)y + 0.5)) / (height_m * px_per_m);
+		for (uint x = 0; x < w; x++)
+		{
+			double xm = ((double)x + 0.5 - cx) / px_per_m;
+			bool fg = false;
+			if (t >= 0.0 && t <= 1.0)
+			{
+				if (t < 0.44)
+				{
+					// Two separate legs
+					double leg_cx = 0.068;
+					fg = math::abs(math::abs(xm) - leg_cx) <= 0.044;
+				}
+				else if (t < 0.78)
+				{
+					// Torso: hip (0.25m) -> narrow waist at t=0.58 (0.19m) -> chest (0.26m)
+					double half_w;
+					if (t < 0.58)
+					{
+						double u = (t - 0.44) / 0.14;
+						half_w = 0.5 * (0.25 - 0.06 * u);
+					}
+					else
+					{
+						double u = (t - 0.58) / 0.20;
+						half_w = 0.5 * (0.19 + 0.07 * u);
+					}
+					if (math::abs(xm) <= half_w) fg = true;
+					// T-pose arms in upper chest band
+					if (t >= 0.70 && t <= 0.77 && math::abs(xm) <= 0.65) fg = true;
+				}
+				else if (t < 0.82)
+				{
+					fg = math::abs(xm) <= 0.042;
+				}
+				else
+				{
+					double u = (t - 0.82) / 0.18;
+					double r = math::sqrt(math::max(1.0 - (2.0 * u - 1.0) * (2.0 * u - 1.0), 0.0));
+					fg = math::abs(xm) <= 0.11 * r;
+				}
+			}
+			sz o = ((sz)y * (sz)w + (sz)x) * 4;
+			if (fg)
+			{
+				px[o + 0] = 200;
+				px[o + 1] = 200;
+				px[o + 2] = 210;
+				px[o + 3] = 255;
+			}
+		}
+	}
+
+	image::Image img = {
+		.width = w,
+		.height = h,
+		.bit_depth = 8,
+		.format = RGBA,
+		.pixels = px,
+	};
+	image::png::save_file(&img, path)!!;
+}
+
 <* Write an RGBA relief PNG with a bright peak at center and darker background. *>
 fn void write_center_bump_png(String path, uint w = 32, uint h = 32)
 {
@@ -755,6 +831,182 @@ body_face_max = region_max(body, "face")
 			test::gt(br.error.len, (sz)0);
 			br.free();
 		}
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_character_dsl_wave1_archetypes_surface_curves_hair_cull_and_fit()
+{
+	String front_png = "/tmp/kiln_char_dsl_wave1_front.png";
+	kiln_character_dsl_test_helpers::write_slim_turnaround_front_png(front_png);
+	defer (void)file::delete(front_png);
+
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script = string::tformat(
+`import "std/anatomy.kiln"
+
+material hair_mat = color("#3b2820") | roughness(0.6)
+material strap_mat = color("#6a4228") | roughness(0.55)
+material armor_mat = color("#334455") | roughness(0.45)
+
+# 1. Archetypes (adult vs jrpg + explicit overrides) and vertical face sliders
+adult = humanoid_base(archetype="adult")
+jrpg = humanoid_base(archetype="jrpg")
+jrpg_custom = humanoid_base(
+  archetype="jrpg",
+  height=1.50,
+  hand_scale=1.50,
+  foot_scale=1.40,
+  wrist_thick=1.20,
+  ankle_thick=1.18,
+  hip_spacing=0.84,
+  shoulder_slope=0.35,
+  eye_y=0.15,
+  nose_y=-0.10,
+  mouth_y=-0.20
+)
+head_shifted = head_base(eye_y=0.2, nose_y=-0.1, mouth_y=-0.2)
+char_jrpg = character_humanoid(archetype="jrpg")
+char_adult = character_humanoid(archetype="adult")
+
+# 2. limb_profile(..., mode="target") in .kiln
+limb_target = adult
+  | limb_profile(
+      by_tag("upper_arm|forearm"),
+      [(0.0, 0.095, 0.095), (0.5, 0.075, 0.075), (1.0, 0.055, 0.052)],
+      mode="target"
+    )
+
+# 3. project_curve (piped & direct on part name) piped into tube() / sweep()
+strap_pts = jrpg | project_curve([(0.08, 0.92, 0.14), (0.0, 1.08, 0.16), (-0.09, 1.24, -0.10)], offset=0.005)
+strap_tube = tube([(p, (0.010, 0.004)) for p in strap_pts], segs=6) | mat(strap_mat)
+
+belt_pts = project_curve("jrpg", [(0.0, 0.80, 0.16), (0.16, 0.80, 0.0), (0.0, 0.80, -0.16), (-0.16, 0.80, 0.0)], offset=0.005, closed=true)
+belt_sweep = sweep([(-0.004, -0.014), (0.004, -0.014), (0.004, 0.014), (-0.004, 0.014)], belt_pts, closed=true) | mat(strap_mat)
+
+# 4. hair_lock (piped + direct) and hair_anime_bob(body) on JRPG & Chibi
+lock = jrpg | hair_lock(root=(0.045, 1.48, 0.065), tip_dir=(0.05, -1.0, 0.08), len=0.20, mirror_x=true) | mat(hair_mat)
+lock_direct = hair_lock("jrpg", (0.0, 1.50, 0.08), len=0.14, curl=0.25)
+bob = hair_anime_bob(jrpg) | mat(hair_mat)
+bob_parted = hair_anime_bob(humanoid_base(archetype="chibi"), part_x=0.015, len=0.16, volume=1.1)
+
+# 5. cull_under reducing body faces underneath garments while staying watertight 2-manifold
+vest = adult | extract(by_tag("chest|abdomen"), offset=0.006, thickness=0.005, border_smooth=3) | mat(armor_mat)
+trousers = adult | extract(by_tag("pelvis|thigh|shin"), offset=0.005, thickness=0.004, border_smooth=3) | mat(armor_mat)
+culled = adult | cull_under([vest, trousers], max_depth=0.045, keep_rim=1)
+culled_single = cull_under(adult, "vest")
+
+# 6. fit_silhouette reshaping torso cleanly from temporary front PNG
+fitted = adult | fit_silhouette(by_tag("pelvis|abdomen|chest"), "%s")
+fitted_direct = fit_silhouette(adult, "%s", faces="pelvis|abdomen|chest")
+`, front_png, front_png);
+		EvalResult res = ev.eval(script);
+		defer res.free();
+		assert(res.ok, "wave1 character DSL script failed: %s", res.error);
+		test::eq(res.warnings.len(), (sz)0);
+
+		String[*] parts = {
+			"adult", "jrpg", "jrpg_custom", "head_shifted", "char_jrpg", "char_adult",
+			"limb_target", "strap_tube", "belt_sweep",
+			"lock", "lock_direct", "bob", "bob_parted",
+			"culled", "culled_single", "fitted", "fitted_direct"
+		};
+		foreach (pname : parts)
+		{
+			ScenePart* sp = ev.scene.find_part(pname)!!;
+			MeshInvariants inv = mesh::check_invariants(&sp.mesh);
+			test::eq(inv.ok, true);
+			test::eq(inv.watertight, true);
+			test::eq(inv.consistent_winding, true);
+			test::eq(inv.non_manifold_edges, (sz)0);
+		}
+
+		// Verify `jrpg` vs `adult` & `jrpg_custom` overrides.
+		PolyMesh* m_adult = &ev.scene.find_part("adult")!!.mesh;
+		PolyMesh* m_jrpg = &ev.scene.find_part("jrpg")!!.mesh;
+		PolyMesh* m_jcust = &ev.scene.find_part("jrpg_custom")!!.mesh;
+		test::eq_approx(m_adult.aabb().size().y, 1.80, delta: 0.01);
+		test::eq_approx(m_jrpg.aabb().size().y, 1.56, delta: 0.01);
+		test::eq_approx(m_jcust.aabb().size().y, 1.50, delta: 0.01);
+
+		// Hand scale override `1.50` at `height=1.50` gives larger relative hand depth than `jrpg` (`1.38` at `1.56`).
+		double jrpg_palm_z = mesh::region_aabb(m_jrpg, mesh::make_tag_selector("palm|middle")!!).size().z / 1.56;
+		double cust_palm_z = mesh::region_aabb(m_jcust, mesh::make_tag_selector("palm|middle")!!).size().z / 1.50;
+		test::gt(cust_palm_z, jrpg_palm_z * 1.05);
+
+		// `character_humanoid(archetype="jrpg")` must not be clobbered by adult 1.80 height.
+		PolyMesh* m_c_jrpg = &ev.scene.find_part("char_jrpg")!!.mesh;
+		PolyMesh* m_c_adult = &ev.scene.find_part("char_adult")!!.mesh;
+		test::eq_approx(m_c_jrpg.aabb().size().y, 1.56, delta: 0.01);
+		test::eq_approx(m_c_adult.aabb().size().y, 1.80, delta: 0.01);
+
+		// Verify `project_curve` returned a 3-tuple list of >= 16 points.
+		Value* spts = ev.vars.get_ref("strap_pts")!!;
+		test::eq(spts.kind, ValueKind.LIST);
+		test::ge(spts.elems.len(), (sz)16);
+
+		// Verify `hair_anime_bob` tags all faces `"hair"`.
+		PolyMesh* m_bob = &ev.scene.find_part("bob")!!.mesh;
+		test::eq(kiln_character_dsl_test_helpers::count_tagged_faces(m_bob, "hair"), m_bob.faces.len());
+
+		// Verify `cull_under` significantly reduced hidden torso/leg skin faces while preserving watertight topology.
+		PolyMesh* m_culled = &ev.scene.find_part("culled")!!.mesh;
+		test::lt(m_culled.faces.len(), m_adult.faces.len() - 800);
+		test::lt(
+			kiln_character_dsl_test_helpers::count_tagged_faces(m_culled, "abdomen|thigh|shin"),
+			kiln_character_dsl_test_helpers::count_tagged_faces(m_adult, "abdomen|thigh|shin") / 2
+		);
+
+		// Verify `fit_silhouette` slimmed the adult torso waist toward the synthetic 0.19m PNG waist.
+		PolyMesh* m_fitted = &ev.scene.find_part("fitted")!!.mesh;
+		double adult_ab_w = mesh::region_aabb(m_adult, mesh::make_tag_selector("abdomen")!!).size().x;
+		double fitted_ab_w = mesh::region_aabb(m_fitted, mesh::make_tag_selector("abdomen")!!).size().x;
+		test::lt(fitted_ab_w, adult_ab_w - 0.04);
+
+		// Error cases roll back cleanly with zero leaks.
+		@pool()
+		{
+			String bad_tag_fit = string::tformat(`bad = adult | fit_silhouette("missing_tag", "%s")`, front_png);
+			String[*] bad_cases = {
+				`bad = humanoid_base(archetype="centaur")`,
+				`bad = head_base(eye_y=5.0)`,
+				`bad = adult | limb_profile("upper_arm", [(0, 1.0), (1, 1.0)], mode="stretch")`,
+				`bad = adult | limb_profile("upper_arm", [(0, 0.002), (1, 0.05)], mode="target")`,
+				`bad = project_curve("missing_part", [(0,0,0), (0,1,0)])`,
+				`bad = adult | project_curve([(0,0,0)])`,
+				`bad = adult | hair_lock()`,
+				`bad = adult | hair_lock((0,1,0), segs=2)`,
+				`bad = adult | cull_under()`,
+				`bad = adult | cull_under(["missing_part"])`,
+				`bad = adult | cull_under([vest], max_depth=-0.1)`,
+				`bad = adult | fit_silhouette("/tmp/kiln_missing_turnaround_xyz.png")`,
+				bad_tag_fit,
+			};
+			foreach (bad : bad_cases)
+			{
+				EvalResult br = ev.eval(bad);
+				test::eq(br.ok, false);
+				test::gt(br.error.len, (sz)0);
+				br.free();
+			}
+		};
+
+		// Sandbox blocks escaping fit_silhouette paths.
+		ev.set_sandbox_root("/tmp/kiln_fit_sb_unused");
+		EvalResult sb_err = ev.eval(`bad = adult | fit_silhouette("../kiln_char_dsl_wave1_front.png")`);
+		test::eq(sb_err.ok, false);
+		test::gt(sb_err.error.len, (sz)0);
+		sb_err.free();
 	}
 
 	test::eq(tracker.has_leaks(), false);

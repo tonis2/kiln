@@ -15,6 +15,9 @@ import std::math;
 import std::math::vector;
 import kiln::kmath;
 
+<* Returned when `op_cull_under` receives invalid depth, rim-ring count, or non-finite parameters. *>
+excuse INVALID_CULL_UNDER_ARGS;
+
 const double CULL_NORMAL_DOT_MAX @local = -0.999;
 const double CULL_POLY_EPS @local = 1e-12;
 const double CULL_POINT_EQ_EPS_SQ @local = 1e-22;
@@ -1072,4 +1075,780 @@ fn CullStats cull_scene_part_contacts(
 		cull_internal_shells: true,
 		mat_opaque: mat_opaque
 	);
+}
+
+// --- Watertight Under-Garment Body Culling (`op_cull_under`) ---
+
+const sz CULL_UNDER_BVH_LEAF_MAX @local = 4;
+const sz CULL_UNDER_BVH_MAX_DEPTH @local = 64;
+const double CULL_UNDER_MIN_RAY_T @local = -0.004;
+
+struct CullUnderTri @local
+{
+	Vec3d p0;
+	Vec3d p1;
+	Vec3d p2;
+	Vec3d centroid;
+	Aabb3d box;
+}
+
+struct CullUnderBvhNode @local
+{
+	Aabb3d bounds;
+	sz left;
+	sz right;
+	sz start;
+	sz count;
+}
+
+struct CullUnderBoundaryHe @local
+{
+	uint from;
+	uint to;
+	sz src_face;
+}
+
+fn ulong cull_dir_edge_key(uint a, uint b) @local @inline
+{
+	return ((ulong)a << 32) | (ulong)b;
+}
+
+fn bool cull_under_ray_hits_aabb(Vec3d orig, Vec3d dir, Aabb3d box, double t_lo, double t_hi) @local @inline
+{
+	const double PAD = 1e-9;
+	double tmin = t_lo - PAD;
+	double tmax = t_hi + PAD;
+
+	for (int k = 0; k < 3; k++)
+	{
+		double bmin = box.min[k] - PAD;
+		double bmax = box.max[k] + PAD;
+		if (math::abs(dir[k]) <= 1e-15)
+		{
+			if (orig[k] < bmin || orig[k] > bmax) return false;
+			continue;
+		}
+		double inv = 1.0 / dir[k];
+		double t0 = (bmin - orig[k]) * inv;
+		double t1 = (bmax - orig[k]) * inv;
+		if (t0 > t1)
+		{
+			double tmp = t0;
+			t0 = t1;
+			t1 = tmp;
+		}
+		if (t0 > tmin) tmin = t0;
+		if (t1 < tmax) tmax = t1;
+		if (tmin > tmax) return false;
+	}
+	return true;
+}
+
+fn bool cull_under_ray_hits_tri(Vec3d orig, Vec3d dir, CullUnderTri* tri, double t_lo, double t_hi) @local @inline
+{
+	Vec3d e1 = tri.p1 - tri.p0;
+	Vec3d e2 = tri.p2 - tri.p0;
+	Vec3d pvec = dir.cross(e2);
+	double det = e1.dot(pvec);
+	double det_scale = math::sqrt(e1.dot(e1) * e2.dot(e2));
+	if (math::abs(det) <= 1e-12 * det_scale) return false;
+
+	double inv_det = 1.0 / det;
+	Vec3d tvec = orig - tri.p0;
+	double u = tvec.dot(pvec) * inv_det;
+	if (u < -1e-7 || u > 1.0 + 1e-7) return false;
+
+	Vec3d qvec = tvec.cross(e1);
+	double v = dir.dot(qvec) * inv_det;
+	if (v < -1e-7 || (u + v) > 1.0 + 1e-7) return false;
+
+	double t = e2.dot(qvec) * inv_det;
+	return t >= t_lo - 1e-9 && t <= t_hi + 1e-9;
+}
+
+fn sz cull_under_bvh_build(
+	List {CullUnderBvhNode}* nodes,
+	CullUnderTri[] tris,
+	sz[] order,
+	sz start,
+	sz count,
+	sz depth = 0) @local
+{
+	Aabb3d bounds;
+	Aabb3d cbounds;
+	for (sz i = 0; i < count; i++)
+	{
+		CullUnderTri* t = &tris[order[start + i]];
+		bounds.merge(t.box);
+		cbounds.expand(t.centroid);
+	}
+
+	sz idx = nodes.len();
+	nodes.push({
+		.bounds = bounds,
+		.left = -1,
+		.right = -1,
+		.start = start,
+		.count = count,
+	});
+	if (count <= CULL_UNDER_BVH_LEAF_MAX || depth >= CULL_UNDER_BVH_MAX_DEPTH) return idx;
+
+	Vec3d ext = cbounds.size();
+	int axis = 0;
+	if (ext.y > ext.x && ext.y >= ext.z)
+	{
+		axis = 1;
+	}
+	else if (ext.z > ext.x && ext.z > ext.y)
+	{
+		axis = 2;
+	}
+
+	double split = 0.5 * (cbounds.min[axis] + cbounds.max[axis]);
+	sz mid = start;
+	sz end = start + count;
+	for (sz i = start; i < end; i++)
+	{
+		if (tris[order[i]].centroid[axis] < split)
+		{
+			sz tmp = order[mid];
+			order[mid] = order[i];
+			order[i] = tmp;
+			mid++;
+		}
+	}
+
+	sz left_count = mid - start;
+	if (left_count == 0 || left_count == count) left_count = count / 2;
+
+	sz left = cull_under_bvh_build(nodes, tris, order, start, left_count, depth + 1);
+	sz right = cull_under_bvh_build(nodes, tris, order, start + left_count, count - left_count, depth + 1);
+
+	CullUnderBvhNode* node = nodes.get_ref(idx);
+	node.left = left;
+	node.right = right;
+	node.count = 0;
+	return idx;
+}
+
+fn bool cull_under_ray_hits_bvh(
+	Vec3d orig,
+	Vec3d dir,
+	CullUnderTri[] tris,
+	CullUnderBvhNode[] bvh,
+	sz[] order,
+	double t_lo,
+	double t_hi,
+	List {sz}* stack) @local
+{
+	stack.clear();
+	stack.push(0);
+
+	while (stack.len() > 0)
+	{
+		CullUnderBvhNode node = bvh[stack.pop()!!];
+		if (!cull_under_ray_hits_aabb(orig, dir, node.bounds, t_lo, t_hi)) continue;
+
+		if (node.count > 0)
+		{
+			for (sz i = 0; i < node.count; i++)
+			{
+				CullUnderTri* tri = &tris[order[node.start + i]];
+				if (!cull_under_ray_hits_aabb(orig, dir, tri.box, t_lo, t_hi)) continue;
+				if (cull_under_ray_hits_tri(orig, dir, tri, t_lo, t_hi)) return true;
+			}
+		}
+		else
+		{
+			stack.push(node.right);
+			stack.push(node.left);
+		}
+	}
+
+	return false;
+}
+
+fn sz cull_count_kept_edges(
+	PolyMesh* body,
+	sz fi,
+	bool[] kept,
+	HashMap {ulong, sz}* edge_head,
+	sz[] edge_next,
+	sz[] edge_face) @local
+{
+	uint[] loop = body.face_indices(fi);
+	sz kept_edges = 0;
+	for (sz k = 0; k < loop.len; k++)
+	{
+		uint a = loop[k];
+		uint b = loop[(k + 1) % loop.len];
+		if (a == b) continue;
+		if (try head = (*edge_head)[cull_edge_key(a, b)])
+		{
+			for (sz slot = head; slot >= 0; slot = edge_next[slot])
+			{
+				sz nb = edge_face[slot];
+				if (nb != fi && kept[nb])
+				{
+					kept_edges++;
+					break;
+				}
+			}
+		}
+	}
+	return kept_edges;
+}
+
+fn PolyMesh cull_clone_with_zero_stats(PolyMesh* body, CullStats* stats_out, Allocator allocator) @local
+{
+	if (stats_out != null)
+	{
+		sz nf = body.faces.len();
+		*stats_out = {
+			.faces_before = nf,
+			.faces_after = nf,
+			.faces_culled = 0,
+			.tris_culled = 0,
+		};
+	}
+	return body.clone(allocator);
+}
+
+<*
+ Strip unseen skin faces of `body` occluded underneath opaque clothing shells (`garments`),
+ keeping `keep_rim_rings` overlap quad rings tucked inside garment openings and closing every cut
+ boundary loop into a 100% watertight 2-manifold mesh.
+
+ Protects `"eye*"` region faces (`eye_sclera`, `eye_iris`, `eye_pupil`), drops fully occluded
+ disconnected shells only when other visible shells remain, regularizes bowtie/pinch vertices on
+ cut boundaries so boundary loops form simple disjoint cycles, and caps holes with low-weight
+ (`uv_weight = 0.25f`) flat stump caps inheriting adjacent materials.
+
+ @param [&in] body : "Base character/body mesh"
+ @param [in] garments : "Opaque clothing/armor shells occluding `body`"
+ @param max_depth : "Maximum outward normal ray distance in meters (`> 0`, default `0.045`)"
+ @param keep_rim_rings : "Overlap skin rings kept tucked inside garment rims (`0..8`, default `1`)"
+ @param stats_out : "Optional face/triangle culling summary output (may be null)"
+ @param [&inout] allocator : "Owner allocator for the returned culled mesh"
+ @require body != null : "Body mesh must not be null"
+
+ @return "Owned watertight 2-manifold culled body mesh"
+ @return? INVALID_CULL_UNDER_ARGS
+*>
+fn PolyMesh? op_cull_under(
+	PolyMesh* body,
+	PolyMesh*[] garments,
+	double max_depth = 0.045,
+	int keep_rim_rings = 1,
+	CullStats* stats_out = null,
+	Allocator allocator = mem) => @pool()
+{
+	if (!math::is_finite(max_depth) || max_depth <= 0.0) return INVALID_CULL_UNDER_ARGS~;
+	if (keep_rim_rings < 0 || keep_rim_rings > 8) return INVALID_CULL_UNDER_ARGS~;
+
+	sz nf = body.faces.len();
+	sz nv = body.verts.len();
+	if (garments.len == 0 || nf == 0 || nv == 0)
+	{
+		return cull_clone_with_zero_stats(body, stats_out, allocator);
+	}
+
+	// Triangulate all garment shells into a fast triangle AABB-BVH.
+	sz max_face_tris = 0;
+	sz total_garment_tris = 0;
+	foreach (gm : garments)
+	{
+		if (gm == null || gm.verts.len() == 0 || gm.faces.len() == 0) continue;
+		total_garment_tris += gm.tri_count();
+		foreach (f : gm.faces)
+		{
+			if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
+		}
+	}
+	if (total_garment_tris == 0 || max_face_tris == 0)
+	{
+		return cull_clone_with_zero_stats(body, stats_out, allocator);
+	}
+
+	sz[3][] face_tris = alloc::new_array(tmem, sz[3], max_face_tris);
+	List {CullUnderTri} tris;
+	tris.tinit(total_garment_tris + 8);
+
+	foreach (gm : garments)
+	{
+		if (gm == null || gm.verts.len() == 0 || gm.faces.len() == 0) continue;
+		Vec3d[] gverts = gm.verts.array_view();
+		for (sz fi = 0; fi < gm.faces.len(); fi++)
+		{
+			uint[] loop = gm.face_indices(fi);
+			if (loop.len < 3) continue;
+			sz n_tris = triangulate_face_corners(gverts, loop, { 0, 0, 0 }, face_tris);
+			for (sz ti = 0; ti < n_tris; ti++)
+			{
+				sz[3] idx = face_tris[ti];
+				Vec3d p0 = gverts[loop[idx[0]]];
+				Vec3d p1 = gverts[loop[idx[1]]];
+				Vec3d p2 = gverts[loop[idx[2]]];
+				Vec3d cross_e = (p1 - p0).cross(p2 - p0);
+				if (cross_e.dot(cross_e) <= 1e-24) continue;
+
+				Aabb3d box;
+				box.expand(p0);
+				box.expand(p1);
+				box.expand(p2);
+				tris.push({
+					.p0 = p0,
+					.p1 = p1,
+					.p2 = p2,
+					.centroid = (p0 + p1 + p2) * (1.0 / 3.0),
+					.box = box,
+				});
+			}
+		}
+	}
+
+	if (tris.len() == 0)
+	{
+		return cull_clone_with_zero_stats(body, stats_out, allocator);
+	}
+
+	sz[] order = alloc::new_array(tmem, sz, tris.len());
+	for (sz i = 0; i < tris.len(); i++) order[i] = i;
+
+	List {CullUnderBvhNode} bvh;
+	bvh.tinit(tris.len() * 2 + 2);
+	(void)cull_under_bvh_build(&bvh, tris.array_view(), order, 0, tris.len());
+
+	CullUnderTri[] tri_slice = tris.array_view();
+	CullUnderBvhNode[] bvh_slice = bvh.array_view();
+
+	List {sz} bvh_stack;
+	bvh_stack.tinit(64);
+
+	// Occlusion test per body face; never cull `"eye*"` region faces.
+	bool[] is_eye = alloc::new_array(tmem, bool, nf);
+	bool[] occluded = alloc::new_array(tmem, bool, nf);
+	sz visible_count = 0;
+
+	for (sz fi = 0; fi < nf; fi++)
+	{
+		String rname = body.region_name(body.faces[fi].region_id);
+		if (rname.starts_with("eye"))
+		{
+			is_eye[fi] = true;
+			visible_count++;
+			continue;
+		}
+
+		uint[] loop = body.face_indices(fi);
+		if (loop.len < 3)
+		{
+			visible_count++;
+			continue;
+		}
+		Vec3d n = body.face_normal(fi);
+		if (n.dot(n) <= 0.5)
+		{
+			visible_count++;
+			continue;
+		}
+
+		Vec3d sum = { 0.0, 0.0, 0.0 };
+		foreach (vi : loop) sum += body.verts[vi];
+		Vec3d centroid = sum / (double)loop.len;
+
+		if (!cull_under_ray_hits_bvh(centroid, n, tri_slice, bvh_slice, order, CULL_UNDER_MIN_RAY_T, max_depth, &bvh_stack))
+		{
+			visible_count++;
+			continue;
+		}
+
+		sz hits = 0;
+		foreach (vi : loop)
+		{
+			Vec3d pv = body.verts[vi] + (centroid - body.verts[vi]) * 0.05;
+			if (cull_under_ray_hits_bvh(pv, n, tri_slice, bvh_slice, order, CULL_UNDER_MIN_RAY_T, max_depth, &bvh_stack))
+			{
+				hits++;
+			}
+		}
+
+		if (hits * 2 > loop.len)
+		{
+			occluded[fi] = true;
+		}
+		else
+		{
+			visible_count++;
+		}
+	}
+
+	// Keep body valid if zero faces remain visible across all connected shells.
+	if (visible_count == 0 || visible_count == nf)
+	{
+		return cull_clone_with_zero_stats(body, stats_out, allocator);
+	}
+
+	// Build undirected edge-to-face and vertex-to-face adjacency on `body`.
+	sz total_corners = body.face_verts.len();
+	sz[] vert_face_head = alloc::new_array(tmem, sz, nv);
+	foreach (&h : vert_face_head) *h = -1;
+	sz[] corner_next_at_vert = alloc::new_array(tmem, sz, total_corners);
+	sz[] corner_face = alloc::new_array(tmem, sz, total_corners);
+
+	HashMap {ulong, sz} edge_head;
+	edge_head.tinit(total_corners + 16);
+	sz[] edge_next = alloc::new_array(tmem, sz, total_corners);
+	sz[] edge_face = alloc::new_array(tmem, sz, total_corners);
+
+	sz ci = 0;
+	for (sz fi = 0; fi < nf; fi++)
+	{
+		uint[] loop = body.face_indices(fi);
+		for (sz k = 0; k < loop.len; k++)
+		{
+			uint a = loop[k];
+			uint b = loop[(k + 1) % loop.len];
+
+			corner_face[ci] = fi;
+			corner_next_at_vert[ci] = vert_face_head[a];
+			vert_face_head[a] = ci;
+
+			if (a != b)
+			{
+				ulong ekey = cull_edge_key(a, b);
+				edge_face[ci] = fi;
+				edge_next[ci] = edge_head[ekey] ?? -1;
+				edge_head[ekey] = ci;
+			}
+			else
+			{
+				edge_face[ci] = -1;
+				edge_next[ci] = -1;
+			}
+			ci++;
+		}
+	}
+
+	// BFS safety rim dilation from visible faces.
+	bool[] kept = alloc::new_array(tmem, bool, nf);
+	List {sz} frontier;
+	frontier.tinit(nf);
+	List {sz} next_frontier;
+	next_frontier.tinit(nf);
+
+	for (sz fi = 0; fi < nf; fi++)
+	{
+		if (!occluded[fi])
+		{
+			kept[fi] = true;
+			frontier.push(fi);
+		}
+	}
+
+	for (int ring = 0; ring < keep_rim_rings && frontier.len() > 0; ring++)
+	{
+		next_frontier.clear();
+		foreach (fi : frontier)
+		{
+			uint[] loop = body.face_indices(fi);
+			for (sz k = 0; k < loop.len; k++)
+			{
+				uint a = loop[k];
+				uint b = loop[(k + 1) % loop.len];
+				if (a == b) continue;
+				if (try head = edge_head[cull_edge_key(a, b)])
+				{
+					for (sz slot = head; slot >= 0; slot = edge_next[slot])
+					{
+						sz nb = edge_face[slot];
+						if (nb != fi && !kept[nb])
+						{
+							kept[nb] = true;
+							next_frontier.push(nb);
+						}
+					}
+				}
+			}
+		}
+		frontier.clear();
+		frontier.push_all(next_frontier.array_view());
+	}
+
+	// Iteratively regularize cut boundaries until every loop is a disjoint simple closed cycle.
+	HashMap {ulong, bool} kept_he;
+	kept_he.tinit(total_corners + 16);
+	uint[] bnd_in = alloc::new_array(tmem, uint, nv);
+	uint[] bnd_out = alloc::new_array(tmem, uint, nv);
+	List {sz} to_keep;
+	to_keep.tinit(64);
+	List {sz} to_drop;
+	to_drop.tinit(64);
+
+	bool changed = true;
+	sz reg_iters = 0;
+	while (changed && reg_iters < nf + 4)
+	{
+		changed = false;
+		reg_iters++;
+
+		// Fill 1-face holes and narrow 3-neighbor notches simultaneously to preserve symmetry.
+		to_keep.clear();
+		for (sz fi = 0; fi < nf; fi++)
+		{
+			if (!kept[fi] && cull_count_kept_edges(body, fi, kept, &edge_head, edge_next, edge_face) >= 3)
+			{
+				to_keep.push(fi);
+			}
+		}
+		foreach (fi : to_keep)
+		{
+			kept[fi] = true;
+			changed = true;
+		}
+
+		// Drop isolated 1-face non-eye islands simultaneously so they never form 0-volume pancakes.
+		to_drop.clear();
+		for (sz fi = 0; fi < nf; fi++)
+		{
+			if (kept[fi] && !is_eye[fi] && cull_count_kept_edges(body, fi, kept, &edge_head, edge_next, edge_face) == 0)
+			{
+				to_drop.push(fi);
+			}
+		}
+		foreach (fi : to_drop)
+		{
+			kept[fi] = false;
+			changed = true;
+		}
+
+		// Resolve pinch/bowtie boundary vertices (`in_deg > 1` or `out_deg > 1`) by un-culling incident faces.
+		kept_he.clear();
+		for (sz fi = 0; fi < nf; fi++)
+		{
+			if (!kept[fi]) continue;
+			uint[] loop = body.face_indices(fi);
+			for (sz k = 0; k < loop.len; k++)
+			{
+				uint u = loop[k];
+				uint v = loop[(k + 1) % loop.len];
+				if (u != v) kept_he[cull_dir_edge_key(u, v)] = true;
+			}
+		}
+
+		foreach (&d : bnd_in) *d = 0;
+		foreach (&d : bnd_out) *d = 0;
+		for (sz fi = 0; fi < nf; fi++)
+		{
+			if (!kept[fi]) continue;
+			uint[] loop = body.face_indices(fi);
+			for (sz k = 0; k < loop.len; k++)
+			{
+				uint u = loop[k];
+				uint v = loop[(k + 1) % loop.len];
+				if (u == v) continue;
+				if (!kept_he.has_key(cull_dir_edge_key(v, u)))
+				{
+					bnd_out[u]++;
+					bnd_in[v]++;
+				}
+			}
+		}
+
+		to_keep.clear();
+		for (sz vi = 0; vi < nv; vi++)
+		{
+			if (bnd_out[vi] <= 1 && bnd_in[vi] <= 1) continue;
+			for (sz slot = vert_face_head[vi]; slot >= 0; slot = corner_next_at_vert[slot])
+			{
+				sz fi = corner_face[slot];
+				if (!kept[fi]) to_keep.push(fi);
+			}
+		}
+		foreach (fi : to_keep)
+		{
+			if (!kept[fi])
+			{
+				kept[fi] = true;
+				changed = true;
+			}
+		}
+	}
+
+	sz kept_faces = 0;
+	for (sz fi = 0; fi < nf; fi++)
+	{
+		if (kept[fi]) kept_faces++;
+	}
+	if (kept_faces == 0 || kept_faces == nf)
+	{
+		return cull_clone_with_zero_stats(body, stats_out, allocator);
+	}
+
+	PolyMesh out;
+	out.init(allocator);
+	defer (catch err) out.free();
+	out.smooth_shading = body.smooth_shading;
+	out.smooth_angle_deg = body.smooth_angle_deg;
+	out.pivot = body.pivot;
+	out.collider = body.collider;
+	out.extras.merge_from(&body.extras);
+	out.copy_regions_from(body);
+
+	bool has_uvs = body.uvs.len() == body.face_verts.len() && body.uvs.len() > 0;
+	int[] v_remap = alloc::new_array(tmem, int, nv);
+	foreach (&slot : v_remap) *slot = -1;
+
+	out.verts.reserve(nv);
+	out.faces.reserve(kept_faces + 64);
+	out.face_verts.reserve(kept_faces * 4 + 192);
+	if (has_uvs) out.uvs.reserve(kept_faces * 4 + 192);
+
+	List {uint} mapped_loop;
+	mapped_loop.tinit(16);
+	for (sz fi = 0; fi < nf; fi++)
+	{
+		if (!kept[fi]) continue;
+		Face f = body.faces[fi];
+		mapped_loop.clear();
+		for (sz k = 0; k < f.count; k++)
+		{
+			sz slot = f.start + k;
+			uint old_vi = body.face_verts[slot];
+			int mapped = v_remap[old_vi];
+			if (mapped < 0)
+			{
+				mapped = (int)out.add_vert(body.verts[old_vi]);
+				v_remap[old_vi] = mapped;
+			}
+			mapped_loop.push((uint)mapped);
+			if (has_uvs) out.uvs.push(body.uvs[slot]);
+		}
+		out.add_face(mapped_loop.array_view(), f.material, f.smooth_mode, f.smooth_angle_deg, f.uv_weight, f.region_id);
+	}
+
+	// Collect unmatched boundary half-edges on `out` and cap every closed boundary cycle.
+	HashMap {ulong, bool} out_he;
+	out_he.tinit(out.face_verts.len() + 16);
+	for (sz fi = 0; fi < out.faces.len(); fi++)
+	{
+		uint[] loop = out.face_indices(fi);
+		for (sz k = 0; k < loop.len; k++)
+		{
+			uint u = loop[k];
+			uint v = loop[(k + 1) % loop.len];
+			if (u != v) out_he[cull_dir_edge_key(u, v)] = true;
+		}
+	}
+
+	sz out_nv = out.verts.len();
+	sz[] vert_out_he = alloc::new_array(tmem, sz, out_nv);
+	foreach (&slot : vert_out_he) *slot = -1;
+
+	List {CullUnderBoundaryHe} bnd_hes;
+	bnd_hes.tinit(out_nv + 16);
+	for (sz fi = 0; fi < out.faces.len(); fi++)
+	{
+		uint[] loop = out.face_indices(fi);
+		for (sz k = 0; k < loop.len; k++)
+		{
+			uint u = loop[k];
+			uint v = loop[(k + 1) % loop.len];
+			if (u == v) continue;
+			if (!out_he.has_key(cull_dir_edge_key(v, u)))
+			{
+				sz hi = bnd_hes.len();
+				bnd_hes.push({ .from = u, .to = v, .src_face = fi });
+				if (vert_out_he[u] < 0) vert_out_he[u] = hi;
+			}
+		}
+	}
+
+	bool[] he_visited = alloc::new_array(tmem, bool, bnd_hes.len());
+	List {uint} cycle_verts;
+	cycle_verts.tinit(64);
+	List {sz} cycle_faces;
+	cycle_faces.tinit(64);
+
+	for (sz start_he = 0; start_he < bnd_hes.len(); start_he++)
+	{
+		if (he_visited[start_he]) continue;
+		cycle_verts.clear();
+		cycle_faces.clear();
+
+		sz cur_he = start_he;
+		bool closed = false;
+		for (sz step = 0; step < bnd_hes.len(); step++)
+		{
+			if (he_visited[cur_he]) break;
+			he_visited[cur_he] = true;
+			CullUnderBoundaryHe he = bnd_hes[cur_he];
+			cycle_verts.push(he.from);
+			cycle_faces.push(he.src_face);
+
+			if (he.to == bnd_hes[start_he].from)
+			{
+				closed = true;
+				break;
+			}
+			sz nxt = vert_out_he[he.to];
+			if (nxt < 0) break;
+			cur_he = nxt;
+		}
+
+		if (!closed || cycle_verts.len() < 3) continue;
+
+		sz k = cycle_verts.len();
+		MatId mat0 = out.faces[cycle_faces[0]].material;
+		if (k == 3)
+		{
+			out.add_face({ cycle_verts[0], cycle_verts[2], cycle_verts[1] }, mat0, FLAT, 0.0f, 0.25f, 0);
+			if (has_uvs)
+			{
+				for (int u = 0; u < 3; u++) out.uvs.push({ 0.0f, 0.0f });
+			}
+		}
+		else if (k == 4)
+		{
+			out.add_face({ cycle_verts[0], cycle_verts[3], cycle_verts[2], cycle_verts[1] }, mat0, FLAT, 0.0f, 0.25f, 0);
+			if (has_uvs)
+			{
+				for (int u = 0; u < 4; u++) out.uvs.push({ 0.0f, 0.0f });
+			}
+		}
+		else
+		{
+			Vec3d c_sum = { 0.0, 0.0, 0.0 };
+			foreach (vi : cycle_verts) c_sum += out.verts[vi];
+			Vec3d c_loop = c_sum / (double)k;
+			uint apex = out.add_vert(c_loop);
+
+			for (sz i = 0; i < k; i++)
+			{
+				uint vi = cycle_verts[i];
+				uint vn = cycle_verts[(i + 1) % k];
+				MatId adj_mat = out.faces[cycle_faces[i]].material;
+				out.add_face({ apex, vn, vi }, adj_mat, FLAT, 0.0f, 0.25f, 0);
+				if (has_uvs)
+				{
+					for (int u = 0; u < 3; u++) out.uvs.push({ 0.0f, 0.0f });
+				}
+			}
+		}
+	}
+
+	if (stats_out != null)
+	{
+		sz fa = out.faces.len();
+		sz tb = body.tri_count();
+		sz ta = out.tri_count();
+		*stats_out = {
+			.faces_before = nf,
+			.faces_after = fa,
+			.faces_culled = nf > fa ? nf - fa : 0,
+			.tris_culled = tb > ta ? tb - ta : 0,
+		};
+	}
+
+	return out;
 }

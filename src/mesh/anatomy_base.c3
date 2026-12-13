@@ -37,6 +37,17 @@ enum HeadStyle : char
 	ANIME,
 }
 
+<* Whole-body stylized and realistic proportion presets for `HumanoidBaseParams`. *>
+enum HumanoidArchetype : char
+{
+	ADULT,
+	TEEN,
+	JRPG,
+	CHIBI,
+	HEROIC,
+	BRUTE,
+}
+
 <*
  Parse an `EarStyle` name (case-insensitive: `"human"`, `"pointed"` / `"elf"`, `"goblin"`).
 
@@ -105,6 +116,35 @@ fn HeadStyle? parse_head_style(String name) => @pool()
 	}
 }
 
+<*
+ Parse a `HumanoidArchetype` name (case-insensitive: `"adult"` / `"default"` / `"realistic"`,
+ `"teen"` / `"youth"`, `"jrpg"` / `"anime"`, `"chibi"`, `"heroic"`, `"brute"` / `"heavy"`).
+
+ @param name : "Archetype identifier"
+
+ @return "Parsed `HumanoidArchetype`"
+ @return? INVALID_ANATOMY_ARGS
+*>
+fn HumanoidArchetype? parse_humanoid_archetype(String name) => @pool()
+{
+	String lower = name.to_lower_tcopy();
+	switch (lower)
+	{
+		case "adult":
+		case "default":
+		case "realistic": return ADULT;
+		case "teen":
+		case "youth":     return TEEN;
+		case "jrpg":
+		case "anime":     return JRPG;
+		case "chibi":     return CHIBI;
+		case "heroic":    return HEROIC;
+		case "brute":
+		case "heavy":     return BRUTE;
+		default:          return INVALID_ANATOMY_ARGS~;
+	}
+}
+
 <* Semantic morph and subdivision parameters for `build_head_base`. *>
 struct HeadBaseParams
 {
@@ -137,6 +177,9 @@ struct HeadBaseParams
 	double eye_height;   // vertical palpebral aperture multiplier (`0.4 .. 2.4`, default `1.0`)
 	double iris_size;    // 3D eyeball iris & pupil angular radius multiplier (`0.4 .. 2.2`, default `1.0`)
 	double chin_taper;   // mandible/chin V-taper (`-1.0` square/broad .. `+1.0` delicate anime V-chin, default `0.0`)
+	double eye_y;        // vertical orbital & eyeball offset (`-1.0 .. 1.0`, default `0.0`)
+	double nose_y;       // vertical nasal bridge/tip/alar offset (`-1.0 .. 1.0`, default `0.0`)
+	double mouth_y;      // vertical mouth/lip loop offset (`-1.0 .. 1.0`, default `0.0`)
 }
 
 <* Articulation, proportion, and subdivision parameters for `build_hand_base`. *>
@@ -175,6 +218,13 @@ struct HumanoidBaseParams
 	double arm_len;        // arm length multiplier (`0.4 .. 2.0`, default `1.0`)
 	double neck_len;       // neck height multiplier (`0.3 .. 2.0`, default `1.0`)
 	double spine_arch;     // S-curve spinal posture (`-0.5 .. 1.5`, default `0.35`)
+	HumanoidArchetype archetype; // proportion preset tag (`ADULT` default)
+	double hand_scale;     // bilateral 5-finger hand scale (`0.5 .. 2.2`, default `1.0`)
+	double foot_scale;     // bilateral foot length/width/height scale (`0.5 .. 2.2`, default `1.0`)
+	double wrist_thick;    // distal forearm/wrist girth multiplier (`0.5 .. 2.0`, default `1.0`)
+	double ankle_thick;    // distal shin/ankle girth multiplier (`0.5 .. 2.0`, default `1.0`)
+	double hip_spacing;    // bilateral thigh-root socket separation (`0.55 .. 1.45`, default `1.0`)
+	double shoulder_slope; // acromion clavicle drop & deltoid shelf softening (`-0.5 .. 1.0`, default `0.0`)
 }
 
 <*
@@ -214,6 +264,9 @@ fn HeadBaseParams default_head_base_params()
 		.eye_height = 1.0,
 		.iris_size = 1.0,
 		.chin_taper = 0.0,
+		.eye_y = 0.0,
+		.nose_y = 0.0,
+		.mouth_y = 0.0,
 	};
 }
 
@@ -264,7 +317,129 @@ fn HumanoidBaseParams default_humanoid_base_params()
 		.arm_len = 1.0,
 		.neck_len = 1.0,
 		.spine_arch = 0.35,
+		.archetype = ADULT,
+		.hand_scale = 1.0,
+		.foot_scale = 1.0,
+		.wrist_thick = 1.0,
+		.ankle_thick = 1.0,
+		.hip_spacing = 1.0,
+		.shoulder_slope = 0.0,
 	};
+}
+
+<*
+ Return `HumanoidBaseParams` initialized with full-body and facial proportions for `arch`.
+
+ @param arch : "Target proportion archetype"
+
+ @return "Preset `HumanoidBaseParams` for `arch`"
+*>
+fn HumanoidBaseParams humanoid_base_for_archetype(HumanoidArchetype arch)
+{
+	HumanoidBaseParams p = default_humanoid_base_params();
+	p.archetype = arch;
+	switch (arch)
+	{
+		case ADULT:
+			return p;
+		case TEEN:
+			p.height = 1.65;
+			p.head_scale = 1.14;
+			p.head.style = STYLIZED;
+			p.shoulder_w = 0.35;
+			p.shoulder_slope = 0.22;
+			p.waist_w = 0.24;
+			p.hip_w = 0.28;
+			p.hip_spacing = 0.88;
+			p.hand_scale = 1.12;
+			p.foot_scale = 1.10;
+			return p;
+		case JRPG:
+			p.height = 1.56;
+			p.head_scale = 1.36;
+			p.head.style = ANIME;
+			p.head.head_w = 1.04;
+			p.head.head_h = 0.90;
+			p.head.head_d = 0.86;
+			p.head.chin_taper = 0.55;
+			p.head.jaw_w = 0.90;
+			p.head.eye_size = 1.42;
+			p.head.eye_height = 1.35;
+			p.head.iris_size = 1.30;
+			p.head.eye_spacing = 1.10;
+			p.head.mouth_y = -0.25;
+			p.head.nose_y = -0.15;
+			p.head.nose_len = 0.76;
+			p.shoulder_w = 0.31;
+			p.shoulder_slope = 0.38;
+			p.waist_w = 0.225;
+			p.hip_w = 0.255;
+			p.hip_spacing = 0.80;
+			p.torso_len = 0.88;
+			p.leg_len = 0.94;
+			p.arm_len = 0.95;
+			p.hand_scale = 1.38;
+			p.foot_scale = 1.34;
+			p.wrist_thick = 1.24;
+			p.ankle_thick = 1.22;
+			return p;
+		case CHIBI:
+			p.height = 1.15;
+			p.head_scale = 1.75;
+			p.head.style = ANIME;
+			p.head.head_w = 1.10;
+			p.head.head_h = 0.88;
+			p.head.head_d = 0.85;
+			p.head.chin_taper = 0.60;
+			p.head.eye_size = 1.55;
+			p.head.eye_height = 1.45;
+			p.head.iris_size = 1.40;
+			p.shoulder_w = 0.23;
+			p.shoulder_slope = 0.45;
+			p.waist_w = 0.20;
+			p.hip_w = 0.22;
+			p.hip_spacing = 0.78;
+			p.torso_len = 0.78;
+			p.leg_len = 0.76;
+			p.arm_len = 0.82;
+			p.hand_scale = 1.48;
+			p.foot_scale = 1.42;
+			p.wrist_thick = 1.35;
+			p.ankle_thick = 1.35;
+			return p;
+		case HEROIC:
+			p.height = 1.88;
+			p.head_scale = 0.96;
+			p.head.style = STYLIZED;
+			p.build = 0.65;
+			p.shoulder_w = 0.48;
+			p.waist_w = 0.29;
+			p.hip_w = 0.33;
+			p.limb_thick = 1.16;
+			p.hand_scale = 1.18;
+			p.foot_scale = 1.15;
+			p.wrist_thick = 1.15;
+			p.ankle_thick = 1.12;
+			return p;
+		case BRUTE:
+			p.height = 1.95;
+			p.head_scale = 0.88;
+			p.head.style = STYLIZED;
+			p.build = 0.90;
+			p.heavy = 0.45;
+			p.shoulder_w = 0.56;
+			p.waist_w = 0.38;
+			p.hip_w = 0.38;
+			p.torso_len = 1.14;
+			p.leg_len = 0.86;
+			p.arm_len = 1.08;
+			p.limb_thick = 1.35;
+			p.hand_scale = 1.35;
+			p.foot_scale = 1.25;
+			p.wrist_thick = 1.30;
+			p.ankle_thick = 1.25;
+			return p;
+	}
 }
 
 <*
@@ -306,7 +481,10 @@ fn bool? validate_head_params(HeadBaseParams p) @local
 		|| !valid_range(p.anime, 0.0, 1.0)
 		|| !valid_range(p.eye_height, 0.3, 3.0)
 		|| !valid_range(p.iris_size, 0.3, 3.0)
-		|| !valid_range(p.chin_taper, -1.5, 1.5))
+		|| !valid_range(p.chin_taper, -1.5, 1.5)
+		|| !valid_range(p.eye_y, -1.5, 1.5)
+		|| !valid_range(p.nose_y, -1.5, 1.5)
+		|| !valid_range(p.mouth_y, -1.5, 1.5))
 	{
 		return INVALID_ANATOMY_ARGS~;
 	}
@@ -348,6 +526,12 @@ fn bool? validate_humanoid_params(HumanoidBaseParams p) @local
 	if (!valid_range(p.arm_len, 0.3, 2.5)) return INVALID_ANATOMY_ARGS~;
 	if (!valid_range(p.neck_len, 0.2, 2.5)) return INVALID_ANATOMY_ARGS~;
 	if (!valid_range(p.spine_arch, -1.0, 2.0)) return INVALID_ANATOMY_ARGS~;
+	if (!valid_range(p.hand_scale, 0.3, 2.8)) return INVALID_ANATOMY_ARGS~;
+	if (!valid_range(p.foot_scale, 0.3, 2.8)) return INVALID_ANATOMY_ARGS~;
+	if (!valid_range(p.wrist_thick, 0.3, 2.5)) return INVALID_ANATOMY_ARGS~;
+	if (!valid_range(p.ankle_thick, 0.3, 2.5)) return INVALID_ANATOMY_ARGS~;
+	if (!valid_range(p.hip_spacing, 0.4, 1.8)) return INVALID_ANATOMY_ARGS~;
+	if (!valid_range(p.shoulder_slope, -0.8, 1.3)) return INVALID_ANATOMY_ARGS~;
 	if (p.subdivs < 0 || p.subdivs > 2) return INVALID_ANATOMY_ARGS~;
 	validate_head_params(p.head)!;
 	return true;
@@ -470,11 +654,17 @@ fn void emit_right_hand(
 	Mat4d xform,
 	bool close_wrist,
 	float uv_w,
-	uint[8]* out_wrist) @local
+	uint[8]* out_wrist,
+	double wrist_ry_target = -1.0,
+	double wrist_rz_target = -1.0) @local
 {
 	double s = p.scale;
 	double th = p.thick;
 	double fl = p.finger_len;
+	double w0_y_scale = wrist_ry_target > 0.0 ? math::clamp(wrist_ry_target / (0.016 * s * th), 0.45, 2.4) : 1.0;
+	double w0_z_scale = wrist_rz_target > 0.0 ? math::clamp(wrist_rz_target / (0.028 * s * th), 0.45, 2.4) : 1.0;
+	double w1_y_scale = 0.45 * w0_y_scale + 0.55;
+	double w1_z_scale = 0.45 * w0_z_scale + 0.55;
 
 	RegionId r_wrist = b.out.intern_region("wrist");
 	RegionId r_palm = b.out.intern_region("palm");
@@ -487,8 +677,8 @@ fn void emit_right_hand(
 	};
 
 	// Ring W0 (x = 0.000): 8-vertex oval wrist base.
-	double[4] w0_z = { 0.028 * s * th, 0.010 * s * th, -0.010 * s * th, -0.028 * s * th };
-	double[4] w0_y = { 0.009 * s * th, 0.016 * s * th,  0.016 * s * th,  0.009 * s * th };
+	double[4] w0_z = { 0.028 * s * th * w0_z_scale, 0.010 * s * th * w0_z_scale, -0.010 * s * th * w0_z_scale, -0.028 * s * th * w0_z_scale };
+	double[4] w0_y = { 0.009 * s * th * w0_y_scale, 0.016 * s * th * w0_y_scale,  0.016 * s * th * w0_y_scale,  0.009 * s * th * w0_y_scale };
 	uint[4] tw0;
 	uint[4] bw0;
 	for (sz i = 0; i < 4; i++)
@@ -510,9 +700,9 @@ fn void emit_right_hand(
 
 	// Ring W1 (carpal heel / thumb base start): 4 top + 4 bottom.
 	double[4] w1_x = { 0.018 * s, 0.019 * s, 0.019 * s, 0.018 * s };
-	double[4] w1_z = { 0.033 * s * th, 0.011 * s, -0.011 * s, -0.030 * s * th };
-	double[4] w1_yt = { 0.0085 * s * th, 0.0155 * s * th, 0.0150 * s * th, 0.008 * s * th };
-	double[4] w1_yb = { -0.0090 * s * th, -0.0155 * s * th, -0.0150 * s * th, -0.0085 * s * th };
+	double[4] w1_z = { 0.033 * s * th * w1_z_scale, 0.011 * s * w1_z_scale, -0.011 * s * w1_z_scale, -0.030 * s * th * w1_z_scale };
+	double[4] w1_yt = { 0.0085 * s * th * w1_y_scale, 0.0155 * s * th * w1_y_scale, 0.0150 * s * th * w1_y_scale, 0.008 * s * th * w1_y_scale };
+	double[4] w1_yb = { -0.0090 * s * th * w1_y_scale, -0.0155 * s * th * w1_y_scale, -0.0150 * s * th * w1_y_scale, -0.0085 * s * th * w1_y_scale };
 	uint[4] tw1;
 	uint[4] bw1;
 	for (sz i = 0; i < 4; i++)
@@ -949,7 +1139,6 @@ fn HeadEyeSpec compute_head_eye_spec(HeadBaseParams p) @local
 	double r_ball = 0.0152 * es * math::min(fit_w, math::min(fit_h, fit_d));
 
 	double cx = math::max(0.0325 * esp * p.head_w, 0.0135 * p.head_w + r_ball * 1.21);
-	double cy = (0.0050 - 0.0040 * eff_anime) * p.head_h;
 	// Recede large eyeballs slightly deeper into the orbit to prevent lower-cheek or brow clipping.
 	double cz = (0.0725 - 0.0065 * p.eye_depth - 0.0030 * eff_anime) * p.head_d - math::max(0.0, r_ball - 0.0152) * 0.45;
 
@@ -958,6 +1147,17 @@ fn HeadEyeSpec compute_head_eye_spec(HeadBaseParams p) @local
 	double eh_mult = p.eye_height * (1.0 + 0.52 * eff_anime);
 	double ry_up = math::min(r_ball * 0.36 * eh_mult, r_shell * 0.87);
 	double ry_dn = math::min(r_ball * 0.27 * eh_mult, r_shell * 0.81);
+
+	double y_eye_raw = (0.0050 - 0.0040 * eff_anime + 0.0160 * p.eye_y) * p.head_h;
+	double y7_off = math::max(ry_dn * 1.15, r_ball * 0.92) + 0.0050 * p.head_h;
+	double y9_off = math::max(ry_up * 1.14, r_ball * 0.90) + 0.0050 * p.head_h;
+	double brow_h = 0.0090 * (1.0 - 0.52 * eff_anime) * p.head_h;
+	double arch_10 = 0.0022 * eff_anime * p.head_h;
+	double y_eye_max = (0.055 - 0.0105) * p.head_h - y9_off - brow_h - arch_10;
+	double y_eye_min = (-0.028 - 0.0055 * eff_anime) * p.head_h + y7_off;
+	double cy = y_eye_min <= y_eye_max
+		? math::clamp(y_eye_raw, y_eye_min, y_eye_max)
+		: 0.5 * (y_eye_min + y_eye_max);
 
 	return {
 		.center = { cx, cy, cz },
@@ -1003,7 +1203,12 @@ fn Vec3d head_grid_pos(
 
 	double x_eye = eye.center.x;
 	double y_eye = eye.center.y;
+	double y_eye_def = (0.0050 - 0.0040 * eff) * hh;
+	double dy_eye_temple = y_eye - y_eye_def;
 	double r_ball = eye.r_ball;
+	double j_smooth = math::clamp(math::max(0.0, taper) * (1.0 + math::max(0.0, 1.05 - jw) * 1.4), 0.0, 1.2);
+	double dy_nose = 0.0110 * p.nose_y;
+	double dy_mouth = 0.0105 * p.mouth_y;
 
 	double x_ear_f = 0.074 * hw;
 	double x_ear_b = 0.076 * hw;
@@ -1041,20 +1246,20 @@ fn Vec3d head_grid_pos(
 			double t3_3 = math::clamp(1.0 - 0.25 * taper, 0.52, 1.42);
 			double t3_4 = math::clamp(1.0 - 0.18 * taper, 0.62, 1.38);
 			double t3_5 = math::clamp(1.0 - 0.08 * taper, 0.80, 1.15);
-			double[10] xs3 = { 0.0, 0.015 * jw * t3_1, 0.029 * jw * t3_2, 0.042 * jw * t3_3, 0.055 * jw * t3_4, 0.058 * t3_5, 0.054 * cr, 0.046 * cr, 0.026 * cr, 0.0 };
+			double[10] xs3 = { 0.0, 0.015 * jw * t3_1, 0.029 * jw * t3_2, math::max(0.020, 0.042 * jw * t3_3 - 0.0015 * j_smooth), 0.055 * jw * t3_4, 0.058 * t3_5, 0.054 * cr, 0.046 * cr, 0.026 * cr, 0.0 };
 			double[10] ys3 = {
-				-0.100 - 0.005 * ch + 0.011 * eff,
-				-0.099 - 0.005 * ch + 0.011 * eff,
-				-0.095 - 0.004 * ch + 0.011 * eff + 0.003 * taper,
-				-0.089 + 0.010 * eff + 0.007 * taper,
-				-0.078 + 0.008 * eff + 0.008 * taper,
-				-0.069 + 0.005 * eff, -0.064, -0.060, -0.057, -0.056,
+				-0.100 - 0.005 * ch + 0.0075 * eff,
+				-0.099 - 0.005 * ch + 0.0075 * eff,
+				-0.095 - 0.004 * ch + 0.0080 * eff + 0.003 * taper + 0.0012 * j_smooth,
+				-0.089 + 0.0080 * eff + 0.0055 * taper,
+				-0.078 + 0.0070 * eff + 0.0070 * taper,
+				-0.069 + 0.0050 * eff, -0.064, -0.060, -0.057, -0.056,
 			};
 			double[10] zs3 = {
-				0.077 + 0.008 * ch + 0.003 * taper,
-				0.073 + 0.007 * ch,
-				0.065 + 0.005 * ch - 0.004 * taper,
-				0.050 - 0.004 * taper,
+				0.077 + 0.008 * ch + 0.003 * taper - 0.004 * eff,
+				0.073 + 0.007 * ch - 0.003 * eff,
+				0.065 + 0.005 * ch - 0.004 * taper - 0.002 * eff,
+				0.050 - 0.004 * taper - 0.0045 * j_smooth,
 				0.014, -0.018, -0.042, -0.066 * cr, -0.084 * cr, -0.092 * cr,
 			};
 			return { xs3[c] * hw, ys3[c] * hh, zs3[c] * hd };
@@ -1063,20 +1268,20 @@ fn Vec3d head_grid_pos(
 			double t4_2 = math::clamp(1.0 - 0.26 * taper, 0.54, 1.40);
 			double t4_3 = math::clamp(1.0 - 0.21 * taper, 0.58, 1.38);
 			double t4_4 = math::clamp(1.0 - 0.14 * taper, 0.66, 1.34);
-			double[10] xs4 = { 0.0, 0.017 * jw * t4_1, 0.033 * jw * t4_2, 0.047 * jw * t4_3, 0.063 * jw * t4_4, 0.065, 0.062 * cr, 0.054 * cr, 0.030 * cr, 0.0 };
+			double[10] xs4 = { 0.0, 0.017 * jw * t4_1, 0.033 * jw * t4_2, math::max(0.024, 0.047 * jw * t4_3 - 0.0015 * j_smooth), 0.063 * jw * t4_4, 0.065, 0.062 * cr, 0.054 * cr, 0.030 * cr, 0.0 };
 			double[10] ys4 = {
-				-0.088 - 0.005 * ch + 0.009 * eff,
-				-0.086 - 0.005 * ch + 0.009 * eff,
-				-0.082 - 0.003 * ch + 0.009 * eff + 0.002 * taper,
-				-0.076 + 0.008 * eff + 0.005 * taper,
-				-0.064 + 0.006 * eff + 0.005 * taper,
-				-0.054 + 0.004 * eff, -0.046, -0.041, -0.038, -0.036,
+				-0.088 - 0.005 * ch + 0.0050 * eff,
+				-0.086 - 0.005 * ch + 0.0050 * eff,
+				-0.082 - 0.003 * ch + 0.0055 * eff + 0.002 * taper + 0.0010 * j_smooth,
+				-0.076 + 0.0065 * eff + 0.0045 * taper,
+				-0.064 + 0.0055 * eff + 0.0050 * taper,
+				-0.054 + 0.0040 * eff, -0.046, -0.041, -0.038, -0.036,
 			};
 			double[10] zs4 = {
-				0.091 + 0.010 * ch + 0.002 * taper,
-				0.088 + 0.009 * ch,
-				0.078 + 0.006 * ch - 0.004 * taper,
-				0.062 - 0.004 * taper,
+				0.091 + 0.010 * ch + 0.002 * taper - 0.006 * eff,
+				0.088 + 0.009 * ch - 0.005 * eff,
+				0.078 + 0.006 * ch - 0.004 * taper - 0.003 * eff,
+				0.062 - 0.004 * taper - 0.0040 * j_smooth,
 				0.018, -0.016, -0.046, -0.074 * cr, -0.094 * cr, -0.102 * cr,
 			};
 			return { xs4[c] * hw, ys4[c] * hh, zs4[c] * hd };
@@ -1088,8 +1293,8 @@ fn Vec3d head_grid_pos(
 			double x3_5 = math::max(0.044 * jw * t5_3 * hw, xm2 + 0.012 * hw);
 			double[10] xs5 = { 0.0, xm1, xm2, x3_5, 0.066 * jw * t5_4 * hw, 0.072 * hw, 0.071 * cr * hw, 0.062 * cr * hw, 0.034 * cr * hw, 0.0 };
 			double[10] ys5 = {
-				-0.065 + 0.006 * eff, -0.064 + 0.006 * eff, -0.061 + 0.006 * eff,
-				-0.056 + 0.005 * eff, -0.050 + 0.004 * eff, -0.042 + 0.002 * eff,
+				-0.065 - 0.0035 * eff + dy_mouth, -0.064 - 0.0035 * eff + dy_mouth, -0.061 - 0.0030 * eff + dy_mouth * 0.85,
+				-0.056 + 0.0010 * eff + dy_mouth * 0.45, -0.050 + 0.0030 * eff, -0.042 + 0.0020 * eff,
 				-0.035, -0.030, -0.026, -0.024,
 			};
 			double[10] zs5 = {
@@ -1103,8 +1308,11 @@ fn Vec3d head_grid_pos(
 			double xs6_3 = math::max((0.043 + 0.005 * cb) * hw, xs6_2 + 0.012 * hw);
 			double[10] xs6 = { 0.0, xs6_1, xs6_2, xs6_3, (0.066 + 0.009 * cb) * hw, x_ear_f, x_ear_b, 0.068 * cr * hw, 0.038 * cr * hw, 0.0 };
 			double[10] ys6 = {
-				-0.027 + 0.003 * eff, -0.026 + 0.003 * eff, -0.025 + 0.003 * eff,
-				-0.024 + 0.002 * eff, -0.023 + 0.002 * eff, -0.023, -0.023, -0.016, -0.010, -0.007,
+				-0.027 - 0.0055 * eff + 0.50 * dy_mouth + 0.55 * dy_nose,
+				-0.026 - 0.0055 * eff + 0.45 * dy_mouth + 0.55 * dy_nose,
+				-0.025 - 0.0040 * eff + 0.40 * dy_mouth + 0.30 * dy_nose,
+				-0.024 - 0.0015 * eff + 0.25 * dy_eye_temple / hh,
+				-0.023 + 0.25 * dy_eye_temple / hh, -0.023, -0.023, -0.016, -0.010, -0.007,
 			};
 			double[10] zs6 = {
 				0.095 + 0.003 * nl, 0.092, 0.086 + 0.004 * eff, 0.079 + 0.007 * cb + 0.006 * eff,
@@ -1114,12 +1322,12 @@ fn Vec3d head_grid_pos(
 		case 7:
 			double x7_2 = math::max(0.0160 * nw * hw, math::min(0.0170 * esp * hw, x_eye - r_ball * 1.18));
 			double x7_4 = math::max((0.056 * esp + 0.005 * cb) * hw, x_eye + r_ball * 1.24);
-			double y7_eye = math::min(-0.012 * hh, y_eye - math::max(eye.ry_dn * 1.15, r_ball * 0.92) - 0.005 * hh);
+			double y7_eye = y_eye - math::max(eye.ry_dn * 1.15, r_ball * 0.92) - 0.005 * hh;
 			double[10] xs7 = { 0.0, 0.0086 * nw * hw, x7_2, x_eye, x7_4, x_ear_f + 0.001 * hw, x_ear_b + 0.002 * hw, 0.071 * cr * hw, 0.040 * cr * hw, 0.0 };
 			double[10] ys7 = {
-				(-0.016 + 0.002 * eff) * hh, (-0.017 + 0.002 * eff) * hh,
-				math::min(-0.015 * hh, y7_eye + 0.002 * hh), y7_eye, y7_eye + 0.002 * hh,
-				-0.003 * hh, -0.003 * hh, 0.003 * hh, 0.008 * hh, 0.010 * hh,
+				(-0.016 - 0.0035 * eff + dy_nose) * hh, (-0.017 - 0.0035 * eff + dy_nose) * hh,
+				y7_eye + 0.002 * hh, y7_eye, y7_eye + 0.002 * hh,
+				-0.003 * hh + 0.30 * dy_eye_temple, -0.003 * hh, 0.003 * hh, 0.008 * hh, 0.010 * hh,
 			};
 			double[10] zs7 = {
 				(0.102 + 0.014 * nl) * hd, (0.096 + 0.009 * nl) * hd,
@@ -1134,7 +1342,12 @@ fn Vec3d head_grid_pos(
 			double x8_4 = math::max(0.055 * esp * hw, x_eye + r_ball * 1.24);
 			double x8_5 = math::max(x_ear_f + 0.002 * hw, x8_4 + 0.008 * hw);
 			double[10] xs8 = { 0.0, 0.0068 * nw * hw, x8_2, x_eye, x8_4, x8_5, x_ear_b + 0.002 * hw, 0.073 * cr * hw, 0.041 * cr * hw, 0.0 };
-			double[10] ys8 = { 0.0055 * hh, 0.0050 * hh, y_eye, y_eye, y_eye + 0.001 * hh, 0.014 * hh, 0.014 * hh, 0.020 * hh, 0.024 * hh, 0.025 * hh };
+			double[10] ys8 = {
+				(0.0055 - 0.0020 * eff + 0.70 * dy_nose) * hh,
+				(0.0050 - 0.0020 * eff + 0.70 * dy_nose) * hh,
+				y_eye, y_eye, y_eye + 0.001 * hh,
+				0.014 * hh + 0.35 * dy_eye_temple, 0.014 * hh, 0.020 * hh, 0.024 * hh, 0.025 * hh,
+			};
 			double[10] zs8 = {
 				(0.095 + 0.007 * nl + 0.006 * nb) * hd, (0.087 + 0.003 * nl + 0.003 * nb) * hd,
 				(0.083 - 0.004 * ed) * hd, eye.center.z, (0.068 - 0.004 * ed) * hd,
@@ -1144,16 +1357,16 @@ fn Vec3d head_grid_pos(
 		case 9:
 			double x9_2 = math::max(0.013 * hw, math::min(0.0175 * esp * hw, x_eye - r_ball * 1.08));
 			double x9_4 = math::max(0.054 * esp * hw, x_eye + r_ball * 1.22);
-			double y9_eye = math::max(0.0225 * hh, y_eye + math::max(eye.ry_up * 1.14, r_ball * 0.90) + 0.0050 * hh);
+			double y9_eye = y_eye + math::max(eye.ry_up * 1.14, r_ball * 0.90) + 0.0050 * hh;
 			double arch_mid = 0.0022 * eff * hh;
 			double[10] xs9 = { 0.0, 0.0095 * hw, x9_2, x_eye, x9_4, math::max(0.072 * cr * hw, x9_4 + 0.006 * hw), 0.075 * cr * hw, 0.071 * cr * hw, 0.040 * cr * hw, 0.0 };
 			double[10] ys9 = {
-				math::max(0.0215 * hh, y9_eye - 0.002 * hh),
-				math::max(0.0225 * hh, y9_eye - 0.001 * hh),
+				0.5 * ((0.0215 + 0.35 * dy_nose) * hh + 0.55 * dy_eye_temple) + 0.5 * (y9_eye - 0.002 * hh),
+				0.5 * ((0.0225 + 0.35 * dy_nose) * hh + 0.55 * dy_eye_temple) + 0.5 * (y9_eye - 0.001 * hh),
 				y9_eye - 0.0005 * hh,
 				y9_eye + 0.0016 * hh + arch_mid,
 				y9_eye - 0.0010 * hh,
-				0.028 * hh, 0.031 * hh, 0.036 * hh, 0.040 * hh, 0.042 * hh,
+				0.028 * hh + 0.45 * dy_eye_temple, 0.031 * hh, 0.036 * hh, 0.040 * hh, 0.042 * hh,
 			};
 			double[10] zs9 = {
 				(0.096 + 0.008 * br) * hd, (0.095 + 0.008 * br) * hd, (0.093 + 0.008 * br) * hd,
@@ -1165,17 +1378,17 @@ fn Vec3d head_grid_pos(
 			// Narrow arched eyebrow strip in anime mode vs ~9 mm realistic brow strip over c=2..3.
 			double x10_2 = math::max(0.014 * hw, math::min(0.0185 * esp * hw, x_eye - r_ball * 1.02));
 			double x10_4 = math::max(0.054 * esp * hw, x_eye + r_ball * 1.18);
-			double y9_ref = math::max(0.0225 * hh, y_eye + math::max(eye.ry_up * 1.14, r_ball * 0.90) + 0.0050 * hh);
+			double y9_ref = y_eye + math::max(eye.ry_up * 1.14, r_ball * 0.90) + 0.0050 * hh;
 			double brow_h = 0.0090 * (1.0 - 0.52 * eff) * hh;
 			double arch_10 = 0.0022 * eff * hh;
 			double[10] xs10 = { 0.0, 0.011 * hw, x10_2, x_eye, x10_4, math::max(0.070 * cr * hw, x10_4 + 0.005 * hw), 0.073 * cr * hw, 0.068 * cr * hw, 0.039 * cr * hw, 0.0 };
 			double[10] ys10 = {
-				math::max(0.0315 * hh, y9_ref - 0.002 * hh + brow_h),
-				math::max(0.0325 * hh, y9_ref - 0.001 * hh + brow_h),
-				math::max(0.0330 * hh, y9_ref - 0.0005 * hh + brow_h),
-				math::max(0.0340 * hh, y9_ref + 0.0016 * hh + arch_10 + brow_h),
-				math::max(0.0320 * hh, y9_ref - 0.0010 * hh + brow_h),
-				0.037 * hh, 0.040 * hh, 0.044 * hh, 0.048 * hh, 0.049 * hh,
+				0.5 * ((0.0315 + 0.25 * dy_nose) * hh + 0.45 * dy_eye_temple) + 0.5 * (y9_ref - 0.002 * hh + brow_h),
+				0.5 * ((0.0325 + 0.25 * dy_nose) * hh + 0.45 * dy_eye_temple) + 0.5 * (y9_ref - 0.001 * hh + brow_h),
+				y9_ref - 0.0005 * hh + brow_h,
+				y9_ref + 0.0016 * hh + arch_10 + brow_h,
+				y9_ref - 0.0010 * hh + brow_h,
+				0.037 * hh + 0.35 * dy_eye_temple, 0.040 * hh, 0.044 * hh, 0.048 * hh, 0.049 * hh,
 			};
 			double[10] zs10 = {
 				(0.094 + 0.005 * br) * hd, (0.093 + 0.005 * br) * hd, (0.091 + 0.005 * br) * hd,
@@ -1254,7 +1467,8 @@ fn void emit_head_sym(
 	double scale_eff,
 	bool open_neck,
 	uint[10]* existing_neck,
-	double neck_drop_override = -1.0) @local
+	double neck_drop_override = -1.0,
+	double occiput_scale = 1.0) @local
 {
 	double s = scale_eff;
 	RegionId r_neck = b.out.intern_region("neck");
@@ -1275,20 +1489,36 @@ fn void emit_head_sym(
 		: (open_neck ? 0.072 : 0.082) * p.head_h;
 
 	Vec3d[10][14] loc_pos;
+	double z_occ_pivot = -0.016 * p.head_d;
 	for (int r = 0; r < 14; r++)
 	{
+		double damp_w = r <= 1 ? 0.0 : (r == 2 ? 0.60 : 1.0);
+		double row_occ_scale = 1.0 - (1.0 - occiput_scale) * damp_w;
 		for (int c = 0; c < 10; c++)
 		{
-			loc_pos[r][c] = head_grid_pos(p, eye, r, c, neck_drop);
+			Vec3d lp = head_grid_pos(p, eye, r, c, neck_drop);
+			if (row_occ_scale < 1.0 && lp.z < z_occ_pivot)
+			{
+				lp.z = z_occ_pivot + (lp.z - z_occ_pivot) * row_occ_scale;
+			}
+			loc_pos[r][c] = lp;
 		}
 	}
 
-	// Enforce vertical row ordering around enlarged orbital sockets before skin clearance.
+	// Enforce vertical row ordering across face & orbital loops before eyeball clearance.
+	for (int c = 0; c <= 5; c++)
+	{
+		loc_pos[7][c].y = math::min(loc_pos[7][c].y, loc_pos[8][c].y - 0.0070 * p.head_h);
+		loc_pos[7][c].y = math::max(loc_pos[7][c].y, loc_pos[4][c].y + 0.0320 * p.head_h);
+		loc_pos[6][c].y = math::clamp(loc_pos[6][c].y, loc_pos[4][c].y + 0.0195 * p.head_h, loc_pos[7][c].y - 0.0055 * p.head_h);
+		loc_pos[5][c].y = math::clamp(loc_pos[5][c].y, loc_pos[4][c].y + 0.0065 * p.head_h, loc_pos[6][c].y - 0.0125 * p.head_h);
+		loc_pos[9][c].y = math::max(loc_pos[9][c].y, loc_pos[8][c].y + 0.0070 * p.head_h);
+		loc_pos[10][c].y = math::max(loc_pos[10][c].y, loc_pos[9][c].y + 0.0038 * p.head_h);
+		loc_pos[11][c].y = math::max(loc_pos[11][c].y, loc_pos[10][c].y + 0.0085 * p.head_h);
+	}
 	for (int c = 1; c <= 4; c++)
 	{
 		loc_pos[6][c].y = math::min(loc_pos[6][c].y, loc_pos[7][c].y - 0.0075 * p.head_h);
-		loc_pos[10][c].y = math::max(loc_pos[10][c].y, loc_pos[9][c].y + 0.0040 * p.head_h);
-		loc_pos[11][c].y = math::max(loc_pos[11][c].y, loc_pos[10][c].y + 0.0120 * p.head_h);
 	}
 	for (int r = 5; r <= 11; r++)
 	{
@@ -1413,7 +1643,16 @@ fn void emit_head_sym(
 		double lf_delta = (p.lip_fullness - 1.0) * (1.0 - 0.25 * eye.eff_anime);
 		double d_lip = 0.0038 * lf_delta;
 		double d_low = 0.0018 * lf_delta;
-		double y_off = 0.007 * eye.eff_anime;
+		double y_m_bot = math::max(loc_pos[5][0].y, math::max(loc_pos[5][1].y, loc_pos[5][2].y)) / p.head_h;
+		double y_m_top = math::min(loc_pos[6][0].y, math::min(loc_pos[6][1].y, loc_pos[6][2].y)) / p.head_h;
+		double y_off_raw = -0.0065 * eye.eff_anime + 0.0105 * p.mouth_y;
+		double lip_lo_rel = -0.0550 - d_low;
+		double lip_hi_rel = -0.0412;
+		double y_off_min = (y_m_bot + 0.0030) - lip_lo_rel;
+		double y_off_max = (y_m_top - 0.0030) - lip_hi_rel;
+		double y_off = y_off_min <= y_off_max
+			? math::clamp(y_off_raw, y_off_min, y_off_max)
+			: 0.5 * (y_off_min + y_off_max);
 
 		uint[6] m_outer = { grid[5][0], grid[5][1], grid[5][2], grid[6][2], grid[6][1], grid[6][0] };
 
@@ -1649,6 +1888,7 @@ fn void emit_humanoid_leg_sym(
 	double s_leg,
 	double s_w,
 	double hip_x,
+	double thigh_mult,
 	double limb_scale,
 	double fem,
 	double heavy) @local
@@ -1659,37 +1899,32 @@ fn void emit_humanoid_leg_sym(
 
 	double lt = limb_scale;
 	double bld = p.build;
-	double s_foot_y = math::min(s_w * (0.85 + 0.15 * p.leg_len), s_leg * 1.15);
-	double ank_x = hip_x - 0.011 * s_w;
-	double ank_y = math::max(0.082 * s_leg, 0.068 * s_foot_y + 0.014 * s_w);
+	double fs = p.foot_scale;
+	double at = p.ankle_thick;
+	double s_foot_y_raw = math::min(s_w * (0.85 + 0.15 * p.leg_len), s_leg * 1.15);
 	double y_top = 0.782 * s_leg;
+	double s_foot_y = math::min(s_foot_y_raw * fs, y_top * 0.48 / 0.082);
+	double ank_y = math::min(y_top * 0.56, math::max(0.082 * s_leg, 0.068 * s_foot_y + 0.014 * s_w * (0.65 + 0.35 * fs)));
 	double leg_span = math::max(0.05 * s_w, y_top - ank_y);
 
-	double r_th_u = (0.090 + 0.006 * bld + 0.014 * heavy) * s_w * lt;
-	double r_th_m = (0.075 + 0.006 * bld + 0.011 * heavy) * s_w * lt;
-	double r_th_l = (0.058 + 0.004 * bld + 0.007 * heavy) * s_w * lt;
+	double th_m0 = thigh_mult;
+	double th_m1 = 0.25 + 0.75 * thigh_mult;
+	double th_m2 = 0.60 + 0.40 * thigh_mult;
+	double r_th_u = (0.090 + 0.006 * bld + 0.014 * heavy) * s_w * lt * th_m0;
+	double r_th_m = (0.075 + 0.006 * bld + 0.011 * heavy) * s_w * lt * th_m1;
+	double r_th_l = (0.058 + 0.004 * bld + 0.007 * heavy) * s_w * lt * th_m2;
 	double r_knee = (0.049 + 0.003 * bld + 0.006 * heavy) * s_w * lt;
 	double r_cneck = (0.047 + 0.003 * bld + 0.005 * heavy) * s_w * lt;
-	double r_calf = (0.059 + 0.006 * bld + 0.008 * heavy) * s_w * lt;
-	double r_shin_m = (0.046 + 0.004 * bld + 0.006 * heavy) * s_w * lt;
-	double r_ach = (0.036 + 0.002 * bld + 0.004 * heavy) * s_w * lt;
-	double r_ank = (0.033 + 0.002 * bld + 0.004 * heavy) * s_w * lt;
+	double r_calf = (0.059 + 0.006 * bld + 0.008 * heavy) * s_w * lt * (1.0 + (at - 1.0) * 0.12);
+	double r_shin_m = (0.046 + 0.004 * bld + 0.006 * heavy) * s_w * lt * (1.0 + (at - 1.0) * 0.45 + (fs - 1.0) * 0.05);
+	double r_ach = (0.036 + 0.002 * bld + 0.004 * heavy) * s_w * lt * (1.0 + (at - 1.0) * 0.78 + (fs - 1.0) * 0.12);
+	double r_ank = (0.033 + 0.002 * bld + 0.004 * heavy) * s_w * lt * math::clamp(0.80 * at + 0.20 * fs, 0.40, 2.5);
 
-	// 11 longitudinal stations from gluteal fold (0) down to slender Achilles ankle (10).
+	double fw = s_w * (0.94 + 0.06 * lt) * (1.0 - 0.06 * fem) * fs;
+	double ank_x = math::max(hip_x - 0.011 * s_w, math::max(r_ank * 0.94 * 0.7071, 0.040 * fw) + 0.004 * s_w);
+
+	// 11 longitudinal stations from gluteal fold (0) down to Achilles ankle (10).
 	double[11] t_y = { 0.075, 0.170, 0.285, 0.390, 0.445, 0.485, 0.535, 0.635, 0.750, 0.880, 1.000 };
-	double[11] cxs = {
-		hip_x,
-		hip_x - 0.001 * s_w,
-		hip_x - 0.003 * s_w,
-		hip_x - 0.005 * s_w,
-		hip_x - 0.006 * s_w,
-		hip_x - 0.007 * s_w,
-		hip_x - 0.008 * s_w,
-		hip_x - 0.008 * s_w,
-		hip_x - 0.009 * s_w,
-		hip_x - 0.010 * s_w,
-		ank_x,
-	};
 	double[11] czs = {
 		0.002 * s_w,
 		0.006 * s_w,
@@ -1711,6 +1946,13 @@ fn void emit_humanoid_leg_sym(
 		r_th_u * 1.06, r_th_u * 1.02, r_th_m * 1.08, r_th_l * 1.05, r_knee * 1.06, r_knee * 1.02,
 		r_cneck * 1.00, r_calf * 1.08, r_shin_m * 1.05, r_ach * 1.08, r_ank * 1.12,
 	};
+	double[11] cxs;
+	for (sz st = 0; st < 11; st++)
+	{
+		double cx_lerp = hip_x + (ank_x - hip_x) * ((double)st / 10.0);
+		cxs[st] = math::max(cx_lerp, rxs[st] * 0.7071 + 0.004 * s_w);
+	}
+	ank_x = cxs[10];
 	double[11] patella_z = { 0.0, 0.0, 0.002, 0.003, 0.006, 0.004, 0.002, 0.0, 0.0, 0.0, 0.0 };
 	double[11] post_z = { 0.0, 0.0, 0.0, 0.0, 0.002, 0.002, 0.0, -0.011, -0.005, -0.003, -0.003 };
 	RegionId[11] regs = {
@@ -1746,7 +1988,7 @@ fn void emit_humanoid_leg_sym(
 	}
 
 	// Sculpted all-quad foot (6 Z-stations x 4 top + 4 bottom = 8 verts per station).
-	double fw = s_w * (0.94 + 0.06 * lt) * (1.0 - 0.06 * fem);
+	double z_ank = -0.005 * s_w;
 	double[6] fz = { -0.066 * s_w, -0.040 * s_w, 0.026 * s_w, 0.088 * s_w, 0.146 * s_w, 0.184 * s_w };
 	double[4][6] fx = {
 		{ -0.026, -0.009, 0.009, 0.026 },
@@ -1779,8 +2021,9 @@ fn void emit_humanoid_leg_sym(
 	{
 		for (sz col = 0; col < 4; col++)
 		{
-			double px = ank_x + fx[st][col] * fw;
-			double pz = fz[st] + (st == 5 && col <= 1 ? 0.006 * s_w : 0.0);
+			double px = math::max(0.004 * s_w, ank_x + fx[st][col] * fw);
+			double pz_base = fz[st] + (st == 5 && col <= 1 ? 0.006 * s_w : 0.0);
+			double pz = z_ank + (pz_base - z_ank) * fs;
 			ftop[st][col] = b.add_side({ px, fyt[st][col] * s_foot_y, pz });
 			fbot[st][col] = b.add_side({ px, fyb[st][col] * s_foot_y, pz });
 		}
@@ -1863,14 +2106,26 @@ fn void emit_humanoid_arm_sym(
 	double rad_farm = (0.048 + 0.008 * build_v + 0.006 * heavy) * s_w * lt;
 	double rad_wrs = (0.024 + 0.002 * build_v + 0.003 * heavy) * s_w * lt;
 
+	double hs = p.hand_scale;
+	double wt = p.wrist_thick;
+	double w_st9 = math::clamp(1.0 + (wt - 1.0) * 0.30 + (hs - 1.0) * 0.05, 0.45, 2.2);
+	double w_st10 = math::clamp(1.0 + (wt - 1.0) * 0.68 + (hs - 1.0) * 0.16, 0.45, 2.4);
+	double w_st11 = math::clamp(0.75 * wt + 0.25 * hs, 0.40, 2.5);
+	double w_w0 = math::clamp(0.60 * wt + 0.40 * hs, 0.40, 2.5);
+
+	double ss = p.shoulder_slope;
+	double delt_lift = math::clamp(1.0 - 0.85 * ss, 0.15, 1.35);
+	double delt_drop = math::max(0.0, ss) * 0.005 * s_w;
+	double delt_cap = math::clamp(1.0 - 0.12 * math::max(0.0, ss), 0.82, 1.06);
+
 	double[8] l_y = { 0.56, 1.00, 1.00, 0.56, -0.56, -1.00, -1.00, -0.56 };
 	double[8] l_z = { 1.00, 0.35, -0.35, -1.00, -1.00, -0.35, 0.35, 1.00 };
 
 	// 12 longitudinal stations: deltoid cap (0..1), insertion (2), bicep (3..4), humerus (5),
 	// 3-ring elbow (6..8), brachioradialis belly (9), forearm taper (10), oval wrist (11).
 	Vec3d[12] arm_pts = {
-		sh_center + u_dir * (0.026 * s_arm) + u_y * (0.014 * s_w),
-		sh_center + u_dir * (0.064 * s_arm) + u_y * (0.011 * s_w),
+		sh_center + u_dir * (0.026 * s_arm) + u_y * (0.014 * s_w * delt_lift - delt_drop),
+		sh_center + u_dir * (0.064 * s_arm) + u_y * (0.011 * s_w * delt_lift - delt_drop * 0.7),
 		sh_center + u_dir * (0.108 * s_arm) + u_y * (0.004 * s_w),
 		sh_center + u_dir * (0.156 * s_arm) + u_y * (0.003 * s_w),
 		sh_center + u_dir * (0.205 * s_arm) + u_y * (0.002 * s_w),
@@ -1883,12 +2138,12 @@ fn void emit_humanoid_arm_sym(
 		p_elbow + f_dir * (f_len * 0.93),
 	};
 	double[12] arm_ry = {
-		rad_delt * 0.98, rad_delt * 1.04, rad_bic * 0.95, rad_bic * 1.08, rad_bic * 1.02, rad_elb * 1.06,
-		rad_elb * 0.98, rad_elb * 0.92, rad_elb * 1.00, rad_farm * 1.00, rad_farm * 0.72, rad_wrs * 0.78,
+		rad_delt * 0.98 * delt_cap, rad_delt * 1.04 * delt_cap, rad_bic * 0.95, rad_bic * 1.08, rad_bic * 1.02, rad_elb * 1.06,
+		rad_elb * 0.98, rad_elb * 0.92, rad_elb * 1.00, rad_farm * 1.00 * w_st9, rad_farm * 0.72 * w_st10, rad_wrs * 0.78 * w_st11,
 	};
 	double[12] arm_rz = {
 		rad_delt * 0.94, rad_delt * 0.98, rad_bic * 0.88, rad_bic * 0.96, rad_bic * 0.92, rad_elb * 0.98,
-		rad_elb * 1.00, rad_elb * 1.04, rad_elb * 1.02, rad_farm * 1.08, rad_farm * 0.82, rad_wrs * 1.18,
+		rad_elb * 1.00, rad_elb * 1.04, rad_elb * 1.02, rad_farm * 1.08 * w_st9, rad_farm * 0.82 * w_st10, rad_wrs * 1.18 * w_st11,
 	};
 	RegionId[12] arm_regs = {
 		r_uarm, r_uarm, r_uarm, r_uarm, r_uarm, r_uarm, r_uarm,
@@ -1934,19 +2189,22 @@ fn void emit_humanoid_arm_sym(
 	hand_xf.m[13] = p_wrist.y;
 	hand_xf.m[14] = p_wrist.z;
 
-	double hand_s = s_w * (0.96 + 0.04 * lt) * math::clamp(0.75 + 0.25 * p.arm_len, 0.70, 1.30);
+	double hand_s_base = s_w * (0.96 + 0.04 * lt) * math::clamp(0.75 + 0.25 * p.arm_len, 0.70, 1.30);
+	double hand_thick = math::clamp(0.92 + 0.08 * lt, 0.6, 1.7);
 	HandBaseParams hp = {
-		.scale = hand_s,
+		.scale = hand_s_base * hs,
 		.side = 1,
 		.curl = p.hand_curl,
 		.spread = p.hand_spread,
 		.thumb_curl = p.thumb_curl,
 		.finger_len = 1.0,
-		.thick = math::clamp(0.92 + 0.08 * lt, 0.6, 1.7),
+		.thick = hand_thick,
 		.subdivs = 0,
 	};
+	double wrist_ry_t = 0.55 * arm_ry[11] + 0.45 * (0.016 * hand_s_base * hand_thick * w_w0);
+	double wrist_rz_t = 0.55 * arm_rz[11] + 0.45 * (0.028 * hand_s_base * hand_thick * w_w0);
 	uint[8] hand_wrist;
-	emit_right_hand(b, hp, hand_xf, false, 2.0f, &hand_wrist);
+	emit_right_hand(b, hp, hand_xf, false, 2.0f, &hand_wrist, wrist_ry_t, wrist_rz_t);
 
 	for (int k = 0; k < 8; k++)
 	{
@@ -1974,11 +2232,17 @@ fn void emit_humanoid_sym(SymMeshBuilder* b, HumanoidBaseParams p) @local
 	h_eff.chin_taper = math::clamp(h_eff.chin_taper + 0.18 * fem, -1.5, 1.5);
 
 	// Budget vertical height across legs, torso, neck, and head so total standing height equals `p.height`.
+	double hs_excess = math::max(0.0, p.head_scale - 1.15);
+	double occiput_scale = math::clamp(1.0 - 0.42 * hs_excess / (1.0 + 0.45 * hs_excess), 0.70, 1.0);
 	double eff_anime = head_eff_anime(h_eff);
 	double cr_eff = h_eff.cranium * (1.0 + 0.04 * eff_anime);
-	double dome_loc = 0.007 * math::max(0.01, 0.078 * cr_eff * h_eff.head_d) / 0.06;
-	double sub_drop = p.subdivs == 0 ? 0.0 : (p.subdivs == 1 ? 0.0036 : 0.0046);
-	double crown_top_loc = 0.097 * h_eff.head_h + dome_loc * (p.subdivs == 0 ? 1.0 : 0.72) - sub_drop * h_eff.head_h;
+	double z13_f = (0.035 * cr_eff - 0.006) * h_eff.head_d;
+	double z13_b_raw = (-0.043 * cr_eff - 0.006) * h_eff.head_d;
+	double z_occ_piv = -0.016 * h_eff.head_d;
+	double z13_b = z13_b_raw < z_occ_piv ? z_occ_piv + (z13_b_raw - z_occ_piv) * occiput_scale : z13_b_raw;
+	double dome_loc = 0.007 * math::max(0.01, z13_f - z13_b) / 0.06;
+	double sub_drop = p.subdivs == 0 ? 0.0 : (p.subdivs == 1 ? 0.0012 : 0.0018);
+	double crown_top_loc = 0.097 * h_eff.head_h + dome_loc * (p.subdivs == 0 ? 0.951 : 0.94) - sub_drop * h_eff.head_h;
 	double y_r2_c0 = (-0.102 + 0.008 * eff_anime) * h_eff.head_h;
 	double crown_above_r2_loc = math::max(0.08, crown_top_loc - y_r2_c0);
 
@@ -2091,6 +2355,12 @@ fn void emit_humanoid_sym(SymMeshBuilder* b, HumanoidBaseParams p) @local
 		z_neck_c,
 	};
 
+	double hs_hip = p.hip_spacing;
+	double hip_scale = math::clamp(hip_eff / (0.32 * s_w), 0.50, 1.80);
+	double x_med = math::max(0.008 * s_w, 0.022 * s_w * (0.25 + 0.75 * hs_hip) * (0.55 + 0.45 * hip_scale));
+	double x_lat = hip_eff * 0.48;
+	double x_span = math::max(0.02 * s_w, x_lat - x_med);
+
 	uint[10][12] torso;
 	Vec3d[10][12] tpos;
 
@@ -2103,10 +2373,9 @@ fn void emit_humanoid_sym(SymMeshBuilder* b, HumanoidBaseParams p) @local
 			{
 				double z_pub = 0.042 * s_w + 0.015 * hvy * s_w;
 				double z_sac = -0.046 * s_w - 0.014 * hvy * s_w;
-				double x_med = 0.022 * s_w;
 				double[10] x0 = {
-					0.0, x_med, 0.056 * s_w, 0.115 * s_w, hip_eff * 0.48,
-					hip_eff * 0.48, 0.125 * s_w, 0.068 * s_w, x_med, 0.0,
+					0.0, x_med, x_med + 0.258 * x_span, x_med + 0.706 * x_span, x_lat,
+					x_lat, x_med + 0.783 * x_span, x_med + 0.349 * x_span, x_med, 0.0,
 				};
 				double[10] y0 = {
 					h_leg + 0.005 * s_leg, h_leg - 0.015 * s_leg, h_leg - 0.015 * s_leg,
@@ -2136,9 +2405,18 @@ fn void emit_humanoid_sym(SymMeshBuilder* b, HumanoidBaseParams p) @local
 				double rz = ct >= 0.0 ? row_rzf[r] : row_rzb[r];
 				double y_cur = row_y[r];
 
-				if (r == 10 && c >= 3 && c <= 6)
+				double slope_drop = 0.052 * p.shoulder_slope * s_torso;
+				if (r == 10)
 				{
-					y_cur -= 0.008 * s_torso;
+					if (c >= 3 && c <= 6) { y_cur -= 0.008 * s_torso + slope_drop; }
+					else if (c == 2 || c == 7) { y_cur -= 0.45 * slope_drop; }
+					else if (c == 1 || c == 8) { y_cur -= 0.15 * slope_drop; }
+					y_cur = math::min(y_cur, row_y[11] - 0.006 * s_w);
+				}
+				else if (r == 9)
+				{
+					if (c >= 3 && c <= 6) { y_cur -= 0.55 * slope_drop; }
+					else if (c == 2 || c == 7) { y_cur -= 0.22 * slope_drop; }
 				}
 				if (r == 8 && (c == 1 || c == 2))
 				{
@@ -2171,8 +2449,11 @@ fn void emit_humanoid_sym(SymMeshBuilder* b, HumanoidBaseParams p) @local
 		torso[0][1], torso[0][8], torso[0][7], torso[0][6],
 		torso[0][5], torso[0][4], torso[0][3], torso[0][2],
 	};
-	double hip_cx = math::max(0.086 * s_w, (0.022 * s_w + hip_eff * 0.48) * 0.5);
-	emit_humanoid_leg_sym(b, p, thigh_sock, s_leg, s_w, hip_cx, lt, fem, hvy);
+	double thigh_mult = 0.55 + 0.45 * hip_scale;
+	double hip_cx_raw = x_med + ((x_med + x_lat) * 0.5 - x_med) * hs_hip;
+	double r_th0_min = (0.090 + 0.006 * bld + 0.014 * hvy) * s_w * lt * thigh_mult * 0.96 * 0.7071 + 0.004 * s_w;
+	double hip_cx = math::max(hip_cx_raw, r_th0_min);
+	emit_humanoid_leg_sym(b, p, thigh_sock, s_leg, s_w, hip_cx, thigh_mult, lt, fem, hvy);
 
 	uint[8] sh_sock = {
 		torso[10][3], torso[10][4], torso[10][5], torso[10][6],
@@ -2183,7 +2464,7 @@ fn void emit_humanoid_sym(SymMeshBuilder* b, HumanoidBaseParams p) @local
 
 	double neck_drop_loc = h_neck_upper / head_eff;
 	Vec3d head_origin = { 0.0, row_y[11] - (y_r2_c0 - neck_drop_loc) * head_eff, 0.0 };
-	emit_head_sym(b, h_eff, head_origin, head_eff, true, &torso[11], neck_drop_loc);
+	emit_head_sym(b, h_eff, head_origin, head_eff, true, &torso[11], neck_drop_loc, occiput_scale);
 }
 
 <*
@@ -2253,6 +2534,21 @@ fn PolyMesh? build_hand_base(HandBaseParams params = default_hand_base_params(),
 	return mesh;
 }
 
+fn void normalize_humanoid_height(PolyMesh* m, double target_height) @local
+{
+	op_ground(m, 0.0);
+	Aabb3d box = m.aabb();
+	if (!box.valid) return;
+	double cur_h = box.max.y - box.min.y;
+	if (cur_h <= 1e-6) return;
+	double sy = target_height / cur_h;
+	if (math::abs(sy - 1.0) > 1e-6)
+	{
+		m.transform(kmath::mat4d_scale({ 1.0, sy, 1.0 }));
+		op_ground(m, 0.0);
+	}
+}
+
 <*
  Build a seamless watertight 2-manifold full humanoid character mesh grounded at `y = 0` with welded
  3D facial topology, optional 3D eyeballs, articulated 5-finger hands, anatomical feet, UV weights, and region tags.
@@ -2280,10 +2576,10 @@ fn PolyMesh? build_humanoid_base(HumanoidBaseParams params = default_humanoid_ba
 	{
 		PolyMesh sub = op_subsurf(&mesh, levels: params.subdivs, crease: false, allocator: allocator) ?? INVALID_ANATOMY_ARGS~!;
 		mesh.free();
-		op_ground(&sub, 0.0);
+		normalize_humanoid_height(&sub, params.height);
 		return sub;
 	}
 
-	op_ground(&mesh, 0.0);
+	normalize_humanoid_height(&mesh, params.height);
 	return mesh;
 }

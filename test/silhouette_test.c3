@@ -136,6 +136,73 @@ fn double avg_radial_to_point(PolyMesh* m, FaceSelector sel, Vec3d axis_dir, dou
 	return rad_sum / (double)count;
 }
 
+// Measure full cross-section spans along `u_up` and `u_fwd` on positive-X half of `sel` at normalized station `t`.
+fn void measure_limb_spans_at_t(
+	PolyMesh* m,
+	FaceSelector sel,
+	Vec3d d_limb,
+	Vec3d u_up,
+	Vec3d u_fwd,
+	double t,
+	double* out_span_up,
+	double* out_span_fwd) => @pool()
+{
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	List {sz} pos_faces;
+	pos_faces.tinit(faces.len() / 2 + 4);
+	double s_min = double::max;
+	double s_max = -double::max;
+
+	foreach (fi : faces)
+	{
+		if (mesh::face_centroid(m, fi).x <= 0.0) continue;
+		pos_faces.push(fi);
+		foreach (vi : m.face_indices(fi))
+		{
+			double s = m.verts[vi].dot(d_limb);
+			if (s < s_min) s_min = s;
+			if (s > s_max) s_max = s;
+		}
+	}
+	test::gt(pos_faces.len(), (sz)0);
+	double span = s_max - s_min;
+	double s_target = s_min + t * span;
+
+	double min_u = double::max;
+	double max_u = -double::max;
+	double min_f = double::max;
+	double max_f = -double::max;
+	sz hits = 0;
+
+	foreach (fi : pos_faces)
+	{
+		uint[] loop = m.face_indices(fi);
+		for (sz i = 0; i < loop.len; i++)
+		{
+			Vec3d va = m.verts[loop[i]];
+			Vec3d vb = m.verts[loop[(i + 1) % loop.len]];
+			double sa = va.dot(d_limb);
+			double sb = vb.dot(d_limb);
+			if ((sa <= s_target && sb >= s_target) || (sb <= s_target && sa >= s_target))
+			{
+				double denom = sb - sa;
+				double alpha = math::abs(denom) <= 1e-12 ? 0.5 : math::clamp((s_target - sa) / denom, 0.0, 1.0);
+				Vec3d vh = va + (vb - va) * alpha;
+				double pu = vh.dot(u_up);
+				double pf = vh.dot(u_fwd);
+				if (pu < min_u) min_u = pu;
+				if (pu > max_u) max_u = pu;
+				if (pf < min_f) min_f = pf;
+				if (pf > max_f) max_f = pf;
+				hits++;
+			}
+		}
+	}
+	test::gt(hits, (sz)2);
+	*out_span_up = max_u - min_u;
+	*out_span_fwd = max_f - min_f;
+}
+
 module kiln_silhouette_test @test;
 
 import std::collections::list;
@@ -473,6 +540,103 @@ fn void test_op_limb_profile_bilateral_arms_and_legs()
 	test::@error(mesh::op_limb_profile(&cyl, bad_r[:1], { .kind = ALL }), mesh::INVALID_SILHOUETTE_ARGS);
 }
 
+fn void test_op_limb_profile_target_mode()
+{
+	// 1. Horizontal T-pose arms targeted to exact diameters in meters.
+	HumanoidBaseParams hp = mesh::default_humanoid_base_params();
+	hp.pose = TPOSE;
+	hp.subdivs = 1;
+	PolyMesh body = mesh::build_humanoid_base(hp)!!;
+	defer body.free();
+
+	FaceSelector arm_sel = mesh::make_tag_selector("upper_arm|forearm")!!;
+	LimbProfilePoint[4] arm_target = {
+		{ .t = 0.00, .r_up = 0.130, .r_fwd = 0.120 },
+		{ .t = 0.25, .r_up = 0.115, .r_fwd = 0.105 },
+		{ .t = 0.50, .r_up = 0.076, .r_fwd = 0.082 },
+		{ .t = 0.85, .r_up = 0.064, .r_fwd = 0.068 },
+	};
+	PolyMesh arms_t = mesh::op_limb_profile(&body, arm_target[..], arm_sel, mirror_x: true, feather: 0.04, mode: TARGET)!!;
+	defer arms_t.free();
+
+	MeshInvariants inv_a = mesh::check_invariants(&arms_t);
+	test::eq(inv_a.ok, true);
+	test::eq(inv_a.watertight, true);
+	test::eq(inv_a.non_manifold_edges, (sz)0);
+	test::eq(inv_a.consistent_winding, true);
+	kiln_silhouette_helpers::assert_mesh_x_symmetric(&arms_t, "limb_target_arms", 1e-8);
+
+	double ang = kmath::deg_to_rad(2.0);
+	Vec3d arm_d = { math::cos(ang), -math::sin(ang), 0.0 };
+	Vec3d arm_fwd = { 0.0, 0.0, 1.0 };
+	Vec3d arm_up = kmath::vec3d_safe_norm(arm_fwd.cross(arm_d));
+
+	double arm_su;
+	double arm_sf;
+	kiln_silhouette_helpers::measure_limb_spans_at_t(&arms_t, arm_sel, arm_d, arm_up, arm_fwd, 0.25, &arm_su, &arm_sf);
+	test::eq_approx(arm_su, 0.115, delta: 0.004);
+	test::eq_approx(arm_sf, 0.105, delta: 0.004);
+
+	kiln_silhouette_helpers::measure_limb_spans_at_t(&arms_t, arm_sel, arm_d, arm_up, arm_fwd, 0.50, &arm_su, &arm_sf);
+	test::eq_approx(arm_su, 0.076, delta: 0.004);
+	test::eq_approx(arm_sf, 0.082, delta: 0.004);
+
+	// 2. Vertical legs (`thigh|shin`) targeted to exact diameters in meters.
+	FaceSelector leg_sel = mesh::make_tag_selector("thigh|shin")!!;
+	LimbProfilePoint[4] leg_target = {
+		{ .t = 0.00, .r_up = 0.165, .r_fwd = 0.175 },
+		{ .t = 0.25, .r_up = 0.152, .r_fwd = 0.162 },
+		{ .t = 0.52, .r_up = 0.100, .r_fwd = 0.108 },
+		{ .t = 0.78, .r_up = 0.112, .r_fwd = 0.120 },
+	};
+	PolyMesh legs_t = mesh::op_limb_profile(&body, leg_target[..], leg_sel, mirror_x: true, feather: 0.04, mode: TARGET)!!;
+	defer legs_t.free();
+
+	MeshInvariants inv_l = mesh::check_invariants(&legs_t);
+	test::eq(inv_l.ok, true);
+	test::eq(inv_l.watertight, true);
+	test::eq(inv_l.non_manifold_edges, (sz)0);
+	kiln_silhouette_helpers::assert_mesh_x_symmetric(&legs_t, "limb_target_legs", 1e-8);
+
+	Vec3d leg_d = { 0.0, -1.0, 0.0 };
+	Vec3d leg_up = { 1.0, 0.0, 0.0 };
+	Vec3d leg_fwd = { 0.0, 0.0, 1.0 };
+
+	double leg_su;
+	double leg_sf;
+	kiln_silhouette_helpers::measure_limb_spans_at_t(&legs_t, leg_sel, leg_d, leg_up, leg_fwd, 0.25, &leg_su, &leg_sf);
+	test::eq_approx(leg_su, 0.152, delta: 0.004);
+	test::eq_approx(leg_sf, 0.162, delta: 0.004);
+
+	kiln_silhouette_helpers::measure_limb_spans_at_t(&legs_t, leg_sel, leg_d, leg_up, leg_fwd, 0.52, &leg_su, &leg_sf);
+	test::eq_approx(leg_su, 0.100, delta: 0.004);
+	test::eq_approx(leg_sf, 0.108, delta: 0.004);
+
+	// 3. Domed tips (sphere/capsule poles) do not divide by zero in TARGET mode.
+	PolyMesh dome = mesh::prim_sphere(0.12, 24, 16)!!;
+	defer dome.free();
+	LimbProfilePoint[3] dome_target = {
+		{ .t = 0.0, .r_up = 0.16, .r_fwd = 0.16 },
+		{ .t = 0.5, .r_up = 0.18, .r_fwd = 0.14 },
+		{ .t = 1.0, .r_up = 0.12, .r_fwd = 0.12 },
+	};
+	PolyMesh dome_out = mesh::op_limb_profile(&dome, dome_target[..], { .kind = ALL }, mode: TARGET)!!;
+	defer dome_out.free();
+	MeshInvariants inv_d = mesh::check_invariants(&dome_out);
+	test::eq(inv_d.ok, true);
+	test::eq(inv_d.watertight, true);
+	test::eq(inv_d.nan_verts, (sz)0);
+
+	// 4. TARGET validation threshold (> 0.004) vs SCALE (> 0.02).
+	LimbProfilePoint[2] thin_ok = { { .t = 0.0, .r_up = 0.01, .r_fwd = 0.01 }, { .t = 1.0, .r_up = 0.02, .r_fwd = 0.02 } };
+	PolyMesh thin_out = mesh::op_limb_profile(&dome, thin_ok[..], { .kind = ALL }, mode: TARGET)!!;
+	defer thin_out.free();
+	test::eq(mesh::check_invariants(&thin_out).ok, true);
+
+	LimbProfilePoint[2] too_thin = { { .t = 0.0, .r_up = 0.004, .r_fwd = 0.10 }, { .t = 1.0, .r_up = 0.10, .r_fwd = 0.10 } };
+	test::@error(mesh::op_limb_profile(&dome, too_thin[..], { .kind = ALL }, mode: TARGET), mesh::INVALID_SILHOUETTE_ARGS);
+}
+
 fn void test_op_ffd_cheek_puff_chin_taper_and_sculpt_grab_centerline()
 {
 	// 1. 3x5x3 FFD cage with mirror_x = true puffing cheeks (+X/+Z) and tapering chin downward (-Y).
@@ -573,6 +737,12 @@ fn void test_silhouette_tracking_allocator_zero_leaks()
 		};
 		PolyMesh l_out = mesh::op_limb_profile(&cyl, lc[..], mesh::make_tag_selector("body")!!, subdivs: 1, allocator: &tracker)!!;
 		defer l_out.free();
+		LimbProfilePoint[2] ltc = {
+			{ .t = 0.0, .r_up = 0.25, .r_fwd = 0.25 },
+			{ .t = 1.0, .r_up = 0.18, .r_fwd = 0.18 },
+		};
+		PolyMesh lt_out = mesh::op_limb_profile(&cyl, ltc[..], mesh::make_tag_selector("body")!!, subdivs: 1, allocator: &tracker, mode: TARGET)!!;
+		defer lt_out.free();
 
 		FfdEdit[1] fe = { { .ix = 1, .iy = 1, .iz = 1, .delta = { 0.02, 0.01, 0.03 } } };
 		PolyMesh f_out = mesh::op_ffd(&cyl, 3, 3, 3, fe[..], subdivs: 1, allocator: &tracker)!!;

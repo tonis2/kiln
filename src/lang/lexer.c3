@@ -59,6 +59,7 @@ enum TokenKind : int (String label)
 	STAR        { "'*'" },
 	SLASH       { "'/'" },
 	PERCENT     { "'%'" },
+	AMP         { "'&'" },
 	AMP_AMP     { "'&&'" },
 	PIPE_PIPE   { "'||'" },
 	BANG        { "'!'" },
@@ -444,8 +445,7 @@ fn Token? Lexer.next(&self, DString* err_out = null)
 			}
 			else
 			{
-				write_lex_error(err_out, start_line, start_col, "Unexpected '&' (use '&&' for logical AND)");
-				return LEX_ERROR~;
+				kind = AMP;
 			}
 		default:
 			if (err_out != null)

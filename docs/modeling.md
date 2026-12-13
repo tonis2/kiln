@@ -45,6 +45,8 @@ Curve evaluators return lists of 3-tuples `(x, y, z)` directly consumable by `sw
 |---|---|
 | `bezier(pts, segs=24)` | Arbitrary-degree De Casteljau Bezier curve (`segs + 1` points) |
 | `spline(pts, segs=24, closed=false)` | Centripetal Catmull-Rom spline (`segs` points when `closed=true`) |
+| `project_curve(target, pts, offset=0.004, smooth=2, closed=false, segs=0)` | Project and smooth a 3D point polyline onto a target mesh or scene part with guaranteed surface clearance (pipeable or direct) |
+| `hair_lock(target, root, tip_dir=(0,-1,0.15), len=0.22, width=0.045, thick=0.016, curl=0, flare_out=0.02, taper=0.88, clearance=0.004, segs=10, mirror_x=false)` | Build a scalp-rooted, BVH-collision-aware watertight anime hair blade over `target` tagged `"hair"` |
 | `extrude2d(outer, h0, h1, holes=[], axis=y)` | Extrude 2D polygon + optional holes from `h0` to `h1` (2-arg `extrude2d(outer, height)` uses `0..height`) |
 | `lathe(profile, segs=32, angle=360, axis=y)` | Revolve 2D `(radius, height)` profile list around `axis` |
 | `loft(sections, closed_caps=true, closed_loop=false, axis=y)` | Loft 2D sections `[(h0, pts2d_0), ...]` along `axis`, or 3D rings `[pts3d_0, ...]` (auto-resampled and twist-aligned) |
@@ -74,20 +76,29 @@ branch = skin_tree([
 | `subsurf(levels=1, crease=false, angle=45.0)` | Catmull-Clark subdivision (`crease=true` keeps edges `>= angle` sharp) |
 | `subdivide(levels=1)` | Linear midpoint/centroid quad subdivision (`0..4` levels) |
 | `cull_contacts([other], [eps=0.002])` | Drop faces 100% covered by flush opposite-facing opaque faces of `other` (mesh, part name, or list) or disconnected internal shells |
+| `cull_under(garments, max_depth=0.045, keep_rim=1)` | Strip unseen body skin faces occluded underneath opaque `garments` (mesh, part name, or list) while keeping `keep_rim` overlap rings and capping holes watertight |
 | `tag(name, faces=all)` | Assign a semantic face region tag (`region()` alias; clear with `""`) selectable via `by_tag(pattern_or_list)` (`by_region()` alias) |
 | `extract(faces=all, offset=0.006, thickness=0.004, border_smooth=2, flare=0.0, solid=true)` | Extract and solidify a surface-conforming garment/armor shell from selected faces (`region=`/`tag=` shorthand supported) |
 | `shrinkwrap(target, offset=0.004, mode="nearest\|normal", faces=all, blend=1.0)` | Conform vertices onto a target mesh or scene part name with smooth `blend` and surface `offset` |
 | `smooth(angle=35)` / `flat()` | Set crease-angle smooth shading or flat shading |
 | `mat(name, faces=...)` / `color(hex, faces=...)` | Whole-mesh or per-face material assignment |
 
-### Named Face Regions & Fitted Garments
+### Named Face Regions, Compound Selectors & Fitted Garments
 
-Use `tag()` and `by_tag()` (accepting exact names, `"a|b*"` wildcards, or lists `["chest", "abdomen"]`) to target materials, subdivision weights, or `extract()` garment shells cleanly onto any character or prop surface. Query tagged or directional region bounds and landmarks via `region_min(mesh, sel)`, `region_max(mesh, sel)`, `region_size(mesh, sel)`, `region_center(mesh, sel)`, and `region_normal(mesh, sel)` (pipeable or direct; returning `(x, y, z)` tuples):
+Use `tag()` and `by_tag()` (accepting exact names, `"a|b*"` wildcards, or lists `["chest", "abdomen"]`) to target materials, subdivision weights, or `extract()` garment shells cleanly onto any character or prop surface. Combine any face selectors with boolean algebra — intersection (`&`, `sel_and`), union (`+`, `sel_or`), difference (`-`, `sel_sub`), and complement (`!` / `not`, `sel_not`), with precedence `!` > `&` > `+`, `-` — and query bounds or landmarks via `region_min(mesh, sel)`, `region_max(mesh, sel)`, `region_size(mesh, sel)`, `region_center(mesh, sel)`, and `region_normal(mesh, sel)` (pipeable or direct; returning `(x, y, z)` tuples):
 
 ```python
 cuirass = body
   | extract(by_tag(["chest", "abdomen"]), offset=0.006, thickness=0.005, border_smooth=3, flare=0.006)
   | mat(steel)
+
+# Open-front vest by subtracting a center slit box from the chest region
+vest = body
+  | extract(by_tag("chest") - by_box((-0.05, 0.8, 0.0), (0.05, 1.5, 0.4)), offset=0.010, thickness=0.005, border_smooth=3)
+
+# Right iris landmark via spatial half-space intersection, and right chest flank via normal intersection
+right_iris = body | region_center(by_tag("eye_iris") & by_box((0, 0, -1), (1, 3, 1)))
+right_flank = body | region_center(by_tag("chest") & right)
 
 hood = sphere(0.22) | shrinkwrap(head, offset=0.004, mode="nearest", blend=0.9)
 ```
@@ -185,9 +196,9 @@ boulder = sdf_ellipsoid(0.6, 0.45, 0.5)
 
 | Constructor | Tagged Regions & Key Sliders |
 |---|---|
-| `head_base(scale=1, style="realistic\|stylized\|anime", head_w=1, head_h=1, head_d=1, anime=0, jaw_w=1, chin=0, chin_taper=0, cheekbones=0, brow=0.35, eye_size=1, eye_height=1, iris_size=1, eye_spacing=1, eye_tilt=2, eye_depth=0, nose_len=1, nose_w=1, nose_bridge=0, lip_fullness=1, mouth_w=1, ear_style="human\|pointed\|goblin", ear_scale=1, cranium=1, neck_thick=1, include_eyes=true, subdivs=1)` | Tags: `"face"`, `"brows"`, `"nose"`, `"lips"`, `"eyelids"`, `"ears"`, `"scalp"`, `"neck"`, plus optional 3D eyeball shells `"eye_sclera"`, `"eye_iris"`, `"eye_pupil"` |
+| `head_base(scale=1, style="realistic\|stylized\|anime", head_w=1, head_h=1, head_d=1, anime=0, jaw_w=1, chin=0, chin_taper=0, cheekbones=0, brow=0.35, eye_size=1, eye_height=1, iris_size=1, eye_spacing=1, eye_tilt=2, eye_depth=0, eye_y=0, nose_y=0, mouth_y=0, nose_len=1, nose_w=1, nose_bridge=0, lip_fullness=1, mouth_w=1, ear_style="human\|pointed\|goblin", ear_scale=1, cranium=1, neck_thick=1, include_eyes=true, subdivs=1)` | Tags: `"face"`, `"brows"`, `"nose"`, `"lips"`, `"eyelids"`, `"ears"`, `"scalp"`, `"neck"`, plus optional 3D eyeball shells `"eye_sclera"`, `"eye_iris"`, `"eye_pupil"` |
 | `hand_base(scale=1, side="right\|left"\|1\|-1, curl=0.22, spread=0.15, thumb_curl=0.18, finger_len=1, thick=1, subdivs=1)` | Tags: `"wrist"`, `"palm"`, `"thumb"`, `"index"`, `"middle"`, `"ring"`, `"pinky"` |
-| `humanoid_base(height=1.80, build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=0.42, waist_w=0.28, hip_w=0.32, limb_thick=1, torso_len=1, leg_len=1, arm_len=1, neck_len=1, spine_arch=0.35, pose="apose\|tpose\|relaxed", hand_curl=0.22, hand_spread=0.15, thumb_curl=0.18, subdivs=1, ...head kwargs)` | Single seamless body welded to head and 5-finger hands, grounded at `y = 0`; body tags `"chest"`, `"abdomen"`, `"pelvis"`, `"upper_arm"`, `"forearm"`, `"thigh"`, `"shin"`, `"foot"` plus all head & hand tags |
+| `humanoid_base(height=1.80, archetype="adult\|teen\|jrpg\|chibi\|heroic\|brute", build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=0.42, waist_w=0.28, hip_w=0.32, limb_thick=1, torso_len=1, leg_len=1, arm_len=1, neck_len=1, spine_arch=0.35, hand_scale=1, foot_scale=1, wrist_thick=1, ankle_thick=1, hip_spacing=1, shoulder_slope=0, pose="apose\|tpose\|relaxed", hand_curl=0.22, hand_spread=0.15, thumb_curl=0.18, subdivs=1, ...head kwargs)` | Single seamless body welded to head and 5-finger hands, grounded at `y = 0`; body tags `"chest"`, `"abdomen"`, `"pelvis"`, `"upper_arm"`, `"forearm"`, `"thigh"`, `"shin"`, `"foot"` plus all head & hand tags |
 
 ## Organic Silhouette, Limb Profiling, FFD & Sculpt Brushes
 
@@ -196,7 +207,8 @@ Refine organic meshes, anatomical proportions, or 2D height maps directly in mes
 | Operator | Description |
 |---|---|
 | `silhouette([faces], curve, axis=y, mode="scale\|target", faces=all, feather=0.04, subdivs=0)` | Overshoot-free monotonic Hermite silhouette shaping along `axis` with knots `(t, w)`, `(t, (w1, w2[, shift2]))`, or `(t, w1, w2[, shift1], shift2)` (`mode="target"` sets exact meter spans) |
-| `limb_profile([faces], curve, faces=all, mirror_x=true, feather=0.04, subdivs=0)` | Pose-invariant limb cross-section & bow shaping along local proximal-to-distal centerlines with knots `(t, r)`, `(t, (r_up, r_fwd))`, or `(t, r_up, r_fwd[, bow_up], bow_fwd)` |
+| `limb_profile([faces], curve, faces=all, mirror_x=true, feather=0.04, subdivs=0, mode="scale\|target")` | Pose-invariant limb cross-section & bow shaping along local proximal-to-distal centerlines with knots `(t, r)`, `(t, (r_up, r_fwd))`, or `(t, r_up, r_fwd[, bow_up], bow_fwd)` (`mode="target"` sets exact meter diameters) |
+| `fit_silhouette([faces], front, side="", feather=0.04, subdivs=0, faces=all)` | Fit a mesh region's X/Z cross-section silhouette directly to orthographic front (and optional side) turnaround PNG/JPEG/KTX2 images |
 | `ffd(grid=(3, 3, 3), edits=[], faces=all, mirror_x=false, feather=0.05, subdivs=0)` | Bernstein Bezier free-form deformation cage over `faces` (`edits` as `[((ix, iy, iz), (dx, dy, dz)), ...]` or `[(ix, iy, iz, dx, dy, dz), ...]`) |
 | `displace_proj(path, pos=(0,0,0), dir=(0,0,1), up=(0,1,0), size=(0.2,0.2), depth=0.02, reach=0.2, mid=0.5, blur=1, normal_falloff=0.30, border_fade=0.12, mode="dir\|normal", mirror_x=false, layer=0, subdivs=0, faces=all)` | Orthographically project a 2D grayscale/alpha PNG/JPEG/KTX2 height map onto mesh vertices (`mid` = neutral height, `normal_falloff` prevents side-cliff stretching, `border_fade` feathers edges); shares exact projection coordinates with `decal_proj` |
 | `sculpt_grab(at, delta, radius=0.08, mirror_x=false, subdivs=0, faces=all)` | Smooth falloff pull/push brush centered at `at` shifted by `delta` |

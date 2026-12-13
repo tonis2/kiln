@@ -13,8 +13,11 @@ import std::math;
 import std::math::vector;
 import kiln::kmath;
 
-<* Returned when a face or edge selector string cannot be parsed. *>
+<* Returned when a face or edge selector string cannot be parsed or is malformed. *>
 excuse INVALID_SELECTOR;
+
+<* Returned when a compound face selector exceeds inline RPN atom, op, or tag pool capacity. *>
+excuse SELECTOR_TOO_COMPLEX;
 
 <* Minimum dot product with a cardinal axis for directional face selectors (`~45.6` deg). *>
 const double NORMAL_CARDINAL_THRESH = 0.7;
@@ -55,6 +58,15 @@ struct UndirectedEdge
 <* Maximum byte length of an inline `BY_TAG` selector pattern (`"tag"` or `"a|b|c*"`). *>
 const sz MAX_TAG_PATTERN_LEN = 127;
 
+<* Maximum primitive leaf atoms stored inline in a `COMPOUND` `FaceSelector`. *>
+const sz MAX_FACE_SEL_ATOMS = 16;
+
+<* Maximum RPN instructions stored inline in a `COMPOUND` `FaceSelector`. *>
+const sz MAX_FACE_SEL_OPS = 32;
+
+<* Maximum shared UTF-8 tag pool bytes stored inline in a `COMPOUND` `FaceSelector`. *>
+const sz MAX_FACE_SEL_TAG_POOL = 256;
+
 <* Face selection rule in native right-handed Y-up coordinates. *>
 enum FaceSelectorKind : char
 {
@@ -70,18 +82,54 @@ enum FaceSelectorKind : char
 	BY_BOX,
 	BY_MAT,
 	BY_TAG,
+	COMPOUND,
+}
+
+<* RPN boolean opcode inside a `COMPOUND` `FaceSelector`. *>
+enum FaceSelectorOpKind : char
+{
+	PUSH_ATOM,
+	OP_NOT,
+	OP_AND,
+	OP_OR,
+	OP_SUB,
+}
+
+<* One postfix instruction in a `COMPOUND` `FaceSelector` RPN program. *>
+struct FaceSelectorOp
+{
+	FaceSelectorOpKind kind; // instruction kind
+	char atom_idx;           // index into `FaceSelector.atoms` when `kind == PUSH_ATOM`
+}
+
+<* One primitive leaf selector embedded in a `COMPOUND` `FaceSelector`. *>
+struct FaceSelectorAtom
+{
+	FaceSelectorKind kind; // primitive rule in `ALL..BY_TAG`
+	Vec3d normal;          // direction for `BY_NORMAL`
+	double angle_deg;      // angular tolerance in degrees for `BY_NORMAL`
+	Aabb3d box;            // world AABB for `BY_BOX`
+	MatId material;        // target material slot for `BY_MAT`
+	ushort tag_off;        // byte offset into `FaceSelector.tag_pool` for `BY_TAG`
+	char tag_len;          // active byte length in `FaceSelector.tag_pool`
 }
 
 <* Parameterized face selector (plain value struct; safe to copy without heap cleanup). *>
 struct FaceSelector
 {
-	FaceSelectorKind kind;             // selection rule
-	Vec3d normal;                      // target direction for `BY_NORMAL` (normalized internally)
-	double angle_deg;                  // max angle tolerance in degrees for `BY_NORMAL` (default `30.0` when `<= 0`)
-	Aabb3d box;                        // world AABB for `BY_BOX` (matches face centroids inside box)
-	MatId material;                    // target material slot for `BY_MAT`
-	char[MAX_TAG_PATTERN_LEN] tag_buf; // inline UTF-8 tag pattern for `BY_TAG` (`|`-delimited, trailing `*` prefix match)
-	char tag_len;                      // active byte count in `tag_buf`
+	FaceSelectorKind kind;                      // selection rule (`COMPOUND` evaluates inline RPN `ops`)
+	Vec3d normal;                               // target direction for `BY_NORMAL` (normalized internally)
+	double angle_deg;                           // max angle tolerance in degrees for `BY_NORMAL` (default `30.0` when `<= 0`)
+	Aabb3d box;                                 // world AABB for `BY_BOX` (matches face centroids inside box)
+	MatId material;                             // target material slot for `BY_MAT`
+	char[MAX_TAG_PATTERN_LEN] tag_buf;          // inline UTF-8 tag pattern for `BY_TAG` (`|`-delimited, trailing `*` prefix match)
+	char tag_len;                               // active byte count in `tag_buf`
+	FaceSelectorAtom[MAX_FACE_SEL_ATOMS] atoms; // leaf primitive selectors for `COMPOUND`
+	char atom_count;                            // active entries in `atoms`
+	FaceSelectorOp[MAX_FACE_SEL_OPS] ops;       // postfix (RPN) boolean program for `COMPOUND`
+	char op_count;                              // active instructions in `ops`
+	char[MAX_FACE_SEL_TAG_POOL] tag_pool;       // shared UTF-8 tag bytes sliced by `atoms[i]`
+	ushort tag_pool_len;                        // active byte count in `tag_pool`
 }
 
 <*
@@ -114,6 +162,245 @@ fn String FaceSelector.tag_pattern(&self) @inline
 	if (n <= 0) return "";
 	if (n > MAX_TAG_PATTERN_LEN) n = MAX_TAG_PATTERN_LEN;
 	return (String)self.tag_buf[0:n];
+}
+
+fn String atom_tag_pattern(FaceSelector* sel, FaceSelectorAtom atom) @local @inline
+{
+	sz off = (sz)atom.tag_off;
+	sz len = (sz)atom.tag_len;
+	sz pool_len = (sz)sel.tag_pool_len;
+	if (pool_len > MAX_FACE_SEL_TAG_POOL) pool_len = MAX_FACE_SEL_TAG_POOL;
+	if (len == 0 || off + len > pool_len) return "";
+	return (String)sel.tag_pool[off:len];
+}
+
+fn bool compound_is_valid(FaceSelector* sel) @local @inline
+{
+	return sel.kind == COMPOUND
+		&& sel.atom_count > 0
+		&& (sz)sel.atom_count <= MAX_FACE_SEL_ATOMS
+		&& sel.op_count > 0
+		&& (sz)sel.op_count <= MAX_FACE_SEL_OPS
+		&& (sz)sel.tag_pool_len <= MAX_FACE_SEL_TAG_POOL;
+}
+
+fn void? append_selector_into(FaceSelector* dst, FaceSelector src) @local
+{
+	if (src.kind != COMPOUND)
+	{
+		if ((sz)dst.atom_count >= MAX_FACE_SEL_ATOMS || (sz)dst.op_count >= MAX_FACE_SEL_OPS)
+		{
+			return SELECTOR_TOO_COMPLEX~;
+		}
+		FaceSelectorAtom atom = {
+			.kind = src.kind,
+			.normal = src.normal,
+			.angle_deg = src.angle_deg,
+			.box = src.box,
+			.material = src.material,
+		};
+		if (src.kind == BY_TAG)
+		{
+			if ((sz)src.tag_len > MAX_TAG_PATTERN_LEN) return INVALID_SELECTOR~;
+			String pat = src.tag_pattern();
+			if ((sz)dst.tag_pool_len + pat.len > MAX_FACE_SEL_TAG_POOL)
+			{
+				return SELECTOR_TOO_COMPLEX~;
+			}
+			atom.tag_off = dst.tag_pool_len;
+			atom.tag_len = (char)pat.len;
+			for (sz i = 0; i < pat.len; i++)
+			{
+				dst.tag_pool[(sz)dst.tag_pool_len + i] = pat[i];
+			}
+			dst.tag_pool_len += (ushort)pat.len;
+		}
+		char idx = dst.atom_count;
+		dst.atoms[idx] = atom;
+		dst.atom_count++;
+		dst.ops[dst.op_count] = { .kind = PUSH_ATOM, .atom_idx = idx };
+		dst.op_count++;
+		return;
+	}
+
+	if (!compound_is_valid(&src)) return INVALID_SELECTOR~;
+	if ((sz)dst.atom_count + (sz)src.atom_count > MAX_FACE_SEL_ATOMS
+		|| (sz)dst.op_count + (sz)src.op_count > MAX_FACE_SEL_OPS
+		|| (sz)dst.tag_pool_len + (sz)src.tag_pool_len > MAX_FACE_SEL_TAG_POOL)
+	{
+		return SELECTOR_TOO_COMPLEX~;
+	}
+
+	char atom_base = dst.atom_count;
+	ushort pool_base = dst.tag_pool_len;
+	for (sz i = 0; i < (sz)src.tag_pool_len; i++)
+	{
+		dst.tag_pool[(sz)pool_base + i] = src.tag_pool[i];
+	}
+	dst.tag_pool_len += src.tag_pool_len;
+
+	for (sz i = 0; i < (sz)src.atom_count; i++)
+	{
+		FaceSelectorAtom atom = src.atoms[i];
+		if (atom.kind == COMPOUND) return INVALID_SELECTOR~;
+		if (atom.kind == BY_TAG)
+		{
+			if ((sz)atom.tag_off + (sz)atom.tag_len > (sz)src.tag_pool_len) return INVALID_SELECTOR~;
+			atom.tag_off = (ushort)(pool_base + atom.tag_off);
+		}
+		dst.atoms[(sz)atom_base + i] = atom;
+	}
+	dst.atom_count += src.atom_count;
+
+	for (sz i = 0; i < (sz)src.op_count; i++)
+	{
+		FaceSelectorOp op = src.ops[i];
+		if (op.kind == PUSH_ATOM)
+		{
+			if (op.atom_idx >= src.atom_count) return INVALID_SELECTOR~;
+			op.atom_idx = (char)(atom_base + op.atom_idx);
+		}
+		dst.ops[(sz)dst.op_count + i] = op;
+	}
+	dst.op_count += src.op_count;
+}
+
+fn FaceSelector? face_sel_binary(FaceSelector a, FaceSelector b, FaceSelectorOpKind op) @local
+{
+	FaceSelector out = { .kind = COMPOUND };
+	append_selector_into(&out, a)!;
+	append_selector_into(&out, b)!;
+	if ((sz)out.op_count >= MAX_FACE_SEL_OPS) return SELECTOR_TOO_COMPLEX~;
+	out.ops[out.op_count] = { .kind = op };
+	out.op_count++;
+	return out;
+}
+
+<*
+ Construct the complement (`!a`) matching every face in `0 .. face_count - 1` not matched by `a`.
+
+ @param a : "Input face selector"
+
+ @return "Value-copyable `COMPOUND` face selector"
+ @return? INVALID_SELECTOR, SELECTOR_TOO_COMPLEX
+*>
+fn FaceSelector? face_sel_not(FaceSelector a)
+{
+	FaceSelector out = { .kind = COMPOUND };
+	append_selector_into(&out, a)!;
+	if ((sz)out.op_count >= MAX_FACE_SEL_OPS) return SELECTOR_TOO_COMPLEX~;
+	out.ops[out.op_count] = { .kind = OP_NOT };
+	out.op_count++;
+	return out;
+}
+
+<*
+ Construct the set intersection (`a & b`) matching faces selected by both `a` and `b`.
+
+ @param a : "Left face selector"
+ @param b : "Right face selector"
+
+ @return "Value-copyable `COMPOUND` face selector"
+ @return? INVALID_SELECTOR, SELECTOR_TOO_COMPLEX
+*>
+fn FaceSelector? face_sel_and(FaceSelector a, FaceSelector b)
+{
+	return face_sel_binary(a, b, OP_AND);
+}
+
+<*
+ Construct the set union (`a + b`) matching faces selected by either `a` or `b`.
+
+ @param a : "Left face selector"
+ @param b : "Right face selector"
+
+ @return "Value-copyable `COMPOUND` face selector"
+ @return? INVALID_SELECTOR, SELECTOR_TOO_COMPLEX
+*>
+fn FaceSelector? face_sel_or(FaceSelector a, FaceSelector b)
+{
+	return face_sel_binary(a, b, OP_OR);
+}
+
+<*
+ Construct the set difference (`a - b`) matching faces selected by `a` and not by `b`.
+
+ @param a : "Left face selector"
+ @param b : "Subtracted face selector"
+
+ @return "Value-copyable `COMPOUND` face selector"
+ @return? INVALID_SELECTOR, SELECTOR_TOO_COMPLEX
+*>
+fn FaceSelector? face_sel_sub(FaceSelector a, FaceSelector b)
+{
+	return face_sel_binary(a, b, OP_SUB);
+}
+
+fn FaceSelectorAtom selector_as_atom(FaceSelector* sel) @local @inline
+{
+	return {
+		.kind = sel.kind,
+		.normal = sel.normal,
+		.angle_deg = sel.angle_deg,
+		.box = sel.box,
+		.material = sel.material,
+	};
+}
+
+fn bool face_atoms_equal(FaceSelectorAtom a, String tag_a, FaceSelectorAtom b, String tag_b) @local
+{
+	if (a.kind != b.kind) return false;
+	switch (a.kind)
+	{
+		case BY_NORMAL: return a.normal == b.normal && a.angle_deg == b.angle_deg;
+		case BY_BOX:    return a.box.valid == b.box.valid && a.box.min == b.box.min && a.box.max == b.box.max;
+		case BY_MAT:    return a.material == b.material;
+		case BY_TAG:    return tag_a == tag_b;
+		case COMPOUND:  return false;
+		case ALL:
+		case TOP:
+		case BOTTOM:
+		case FRONT:
+		case BACK:
+		case LEFT:
+		case RIGHT:
+		case SIDES:
+			return true;
+	}
+}
+
+<*
+ Check structural equality between two `FaceSelector` values (including `COMPOUND` RPN programs).
+
+ @param a : "First face selector"
+ @param b : "Second face selector"
+
+ @return "True when `a` and `b` represent the same rule or RPN op/atom sequence"
+*>
+fn bool face_selectors_equal(FaceSelector a, FaceSelector b)
+{
+	if (a.kind != b.kind) return false;
+	if (a.kind != COMPOUND)
+	{
+		return face_atoms_equal(selector_as_atom(&a), a.tag_pattern(), selector_as_atom(&b), b.tag_pattern());
+	}
+	if (!compound_is_valid(&a) || !compound_is_valid(&b))
+	{
+		return a.atom_count == b.atom_count && a.op_count == b.op_count && a.tag_pool_len == b.tag_pool_len;
+	}
+	if (a.op_count != b.op_count || a.atom_count != b.atom_count) return false;
+	for (sz i = 0; i < (sz)a.op_count; i++)
+	{
+		if (a.ops[i].kind != b.ops[i].kind) return false;
+		if (a.ops[i].kind == PUSH_ATOM && a.ops[i].atom_idx != b.ops[i].atom_idx) return false;
+	}
+	for (sz i = 0; i < (sz)a.atom_count; i++)
+	{
+		FaceSelectorAtom aa = a.atoms[i];
+		FaceSelectorAtom ba = b.atoms[i];
+		if (!face_atoms_equal(aa, atom_tag_pattern(&a, aa), ba, atom_tag_pattern(&b, ba))) return false;
+	}
+	return true;
 }
 
 <* Edge selection rule in native right-handed Y-up coordinates. *>
@@ -172,6 +459,7 @@ fn bool face_matches_cardinal(Vec3d n, FaceSelectorKind kind) @local @inline
 		case BY_BOX:
 		case BY_MAT:
 		case BY_TAG:
+		case COMPOUND:
 			return false;
 	}
 }
@@ -413,6 +701,134 @@ fn Vec3d face_centroid(PolyMesh* m, sz face_idx)
 	return sum / (double)loop.len;
 }
 
+fn bool is_valid_select_box(Aabb3d box) @local @inline
+{
+	bool has_bounds = box.valid
+		|| box.min != (Vec3d){ 0, 0, 0 }
+		|| box.max != (Vec3d){ 0, 0, 0 };
+	return has_bounds
+		&& kmath::is_finite_vec3d(box.min)
+		&& kmath::is_finite_vec3d(box.max)
+		&& box.min.x <= box.max.x
+		&& box.min.y <= box.max.y
+		&& box.min.z <= box.max.z;
+}
+
+fn bool prepare_normal_query(Vec3d normal, double angle_deg, Vec3d* dir_out, double* cos_out) @local @inline
+{
+	Vec3d dir = kmath::vec3d_safe_norm(normal);
+	if (dir.dot(dir) <= 0.5) return false;
+	double angle = angle_deg > 0.0 ? angle_deg : DEFAULT_NORMAL_ANGLE_DEG;
+	if (!math::is_finite(angle)) return false;
+	*dir_out = dir;
+	*cos_out = math::cos(kmath::deg_to_rad(math::clamp(angle, 0.0, 180.0)));
+	return true;
+}
+
+fn void eval_atom_mask(PolyMesh* m, FaceSelector* sel, FaceSelectorAtom atom, bool[] mask) @local
+{
+	sz face_count = m.faces.len();
+	switch (atom.kind)
+	{
+		case ALL:
+			foreach (&b : mask) *b = true;
+		case BY_MAT:
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				if (m.faces[fi].material == atom.material) mask[fi] = true;
+			}
+		case BY_TAG:
+			String pat = atom_tag_pattern(sel, atom);
+			if (pat.len == 0 || m.region_names.len() == 0) return;
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				RegionId rid = m.faces[fi].region_id;
+				if (rid != 0 && region_matches_pattern(m.region_name(rid), pat)) mask[fi] = true;
+			}
+		case BY_BOX:
+			if (!is_valid_select_box(atom.box)) return;
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				if (box_contains_point(atom.box, face_centroid(m, fi))) mask[fi] = true;
+			}
+		case BY_NORMAL:
+			Vec3d dir;
+			double cos_thresh;
+			if (!prepare_normal_query(atom.normal, atom.angle_deg, &dir, &cos_thresh)) return;
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				Vec3d n = m.face_normal(fi);
+				if (n.dot(n) > 0.5 && n.dot(dir) >= cos_thresh - ANGLE_COS_EPS) mask[fi] = true;
+			}
+		case TOP:
+		case BOTTOM:
+		case FRONT:
+		case BACK:
+		case LEFT:
+		case RIGHT:
+		case SIDES:
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				if (face_matches_cardinal(m.face_normal(fi), atom.kind)) mask[fi] = true;
+			}
+		case COMPOUND:
+			return;
+	}
+}
+
+// Must run inside an active `@pool()`. Caller owns `out_mask` outside this pool when passing `tmem`.
+fn void eval_compound_mask(PolyMesh* m, FaceSelector* sel, bool[] out_mask) @local
+{
+	if (!compound_is_valid(sel)) return;
+	sz face_count = m.faces.len();
+	bool[][MAX_FACE_SEL_OPS] stack;
+	sz sp = 0;
+
+	for (sz i = 0; i < (sz)sel.op_count; i++)
+	{
+		FaceSelectorOp op = sel.ops[i];
+		switch (op.kind)
+		{
+			case PUSH_ATOM:
+				if (sp >= MAX_FACE_SEL_OPS || op.atom_idx >= sel.atom_count) return;
+				bool[] buf = alloc::new_array(tmem, bool, face_count);
+				eval_atom_mask(m, sel, sel.atoms[op.atom_idx], buf);
+				stack[sp++] = buf;
+			case OP_NOT:
+				if (sp < 1) return;
+				bool[] top = stack[sp - 1];
+				for (sz fi = 0; fi < face_count; fi++) top[fi] = !top[fi];
+			case OP_AND:
+				if (sp < 2) return;
+				bool[] lhs = stack[sp - 2];
+				bool[] rhs = stack[sp - 1];
+				for (sz fi = 0; fi < face_count; fi++) lhs[fi] = lhs[fi] && rhs[fi];
+				sp--;
+			case OP_OR:
+				if (sp < 2) return;
+				bool[] lhs = stack[sp - 2];
+				bool[] rhs = stack[sp - 1];
+				for (sz fi = 0; fi < face_count; fi++) lhs[fi] = lhs[fi] || rhs[fi];
+				sp--;
+			case OP_SUB:
+				if (sp < 2) return;
+				bool[] lhs = stack[sp - 2];
+				bool[] rhs = stack[sp - 1];
+				for (sz fi = 0; fi < face_count; fi++) lhs[fi] = lhs[fi] && !rhs[fi];
+				sp--;
+		}
+	}
+
+	if (sp != 1) return;
+	bool[] result = stack[0];
+	for (sz fi = 0; fi < face_count; fi++) out_mask[fi] = result[fi];
+}
+
+fn void eval_compound_mask_pooled(PolyMesh* m, FaceSelector* sel, bool[] out_mask) @local => @pool()
+{
+	eval_compound_mask(m, sel, out_mask);
+}
+
 <*
  Return the indices of all faces in `m` matching `sel`, in ascending face-index order.
 
@@ -448,28 +864,15 @@ fn List {sz} select_faces(PolyMesh* m, FaceSelector sel, Allocator allocator = m
 				if (rid != 0 && region_matches_pattern(m.region_name(rid), pat)) out.push(fi);
 			}
 		case BY_BOX:
-			bool has_bounds = sel.box.valid
-				|| sel.box.min != (Vec3d){ 0, 0, 0 }
-				|| sel.box.max != (Vec3d){ 0, 0, 0 };
-			if (!has_bounds
-				|| !kmath::is_finite_vec3d(sel.box.min)
-				|| !kmath::is_finite_vec3d(sel.box.max)
-				|| sel.box.min.x > sel.box.max.x
-				|| sel.box.min.y > sel.box.max.y
-				|| sel.box.min.z > sel.box.max.z)
-			{
-				return out;
-			}
+			if (!is_valid_select_box(sel.box)) return out;
 			for (sz fi = 0; fi < face_count; fi++)
 			{
 				if (box_contains_point(sel.box, face_centroid(m, fi))) out.push(fi);
 			}
 		case BY_NORMAL:
-			Vec3d dir = kmath::vec3d_safe_norm(sel.normal);
-			if (dir.dot(dir) <= 0.5) return out;
-			double angle = sel.angle_deg > 0.0 ? sel.angle_deg : DEFAULT_NORMAL_ANGLE_DEG;
-			if (!math::is_finite(angle)) return out;
-			double cos_thresh = math::cos(kmath::deg_to_rad(math::clamp(angle, 0.0, 180.0)));
+			Vec3d dir;
+			double cos_thresh;
+			if (!prepare_normal_query(sel.normal, sel.angle_deg, &dir, &cos_thresh)) return out;
 			for (sz fi = 0; fi < face_count; fi++)
 			{
 				Vec3d n = m.face_normal(fi);
@@ -485,6 +888,29 @@ fn List {sz} select_faces(PolyMesh* m, FaceSelector sel, Allocator allocator = m
 			for (sz fi = 0; fi < face_count; fi++)
 			{
 				if (face_matches_cardinal(m.face_normal(fi), sel.kind)) out.push(fi);
+			}
+		case COMPOUND:
+			if (allocator == tmem)
+			{
+				// Keep `out_mask` in the caller's pool so pushing into `out` after the inner pool survives.
+				bool[] mask = alloc::new_array(tmem, bool, face_count);
+				eval_compound_mask_pooled(m, &sel, mask);
+				for (sz fi = 0; fi < face_count; fi++)
+				{
+					if (mask[fi]) out.push(fi);
+				}
+			}
+			else
+			{
+				@pool()
+				{
+					bool[] mask = alloc::new_array(tmem, bool, face_count);
+					eval_compound_mask(m, &sel, mask);
+					for (sz fi = 0; fi < face_count; fi++)
+					{
+						if (mask[fi]) out.push(fi);
+					}
+				};
 			}
 	}
 

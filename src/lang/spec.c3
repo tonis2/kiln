@@ -9,15 +9,15 @@ module kiln::lang;
 
 const String SPEC_CORE =
 `# .kiln Core Reference
-Conventions: right-handed Y-up (+Y up, +Z forward, +X right), 1.0 = 1 meter, angles in degrees.
+Right-handed Y-up (+Y up, +Z forward, +X right), 1.0=1m, angles in deg.
 
 ## Statements
-  name = expr                 # bind variable or named scene part (_name stays temporary)
-  material name = expr        # define PBR material (or material name { ... } node graph)
-  def fn_name(a, b=1.0) = expr # reusable parametric/shader macro (or { ... } block)
-  import "std/hardware.kiln"  # load shared macros/materials from std/ or relative path
-  expr                        # standalone call or command (del, hide, show, checkpoint, rollback, undo)
-Statements end at newline or ';'. Comments start with '#'.
+  name = expr                  # bind var or scene part (_name stays temp)
+  material name = expr         # PBR material (or material name { ... } node graph)
+  def fn_name(a, b=1.0) = expr # parametric/shader macro (or { ... } block)
+  import "std/hardware.kiln"   # load shared macros/materials from std/ or relative path
+  expr                         # call or command (del, hide, show, checkpoint, rollback, undo)
+Statements end at newline/';'. Comments start with '#'.
 
 ## Pipe Chains
   crate = box(1.0, 0.6, 0.8)
@@ -25,8 +25,7 @@ Statements end at newline or ';'. Comments start with '#'.
     | inset(top, 0.06, depth=-0.03)
     | ground()
     | mat(wood)
-Leading '|' on the next line continues a pipe chain (comments/blank lines allowed).
-Newlines are ignored freely inside (...) and [...].
+Leading '|' continues a pipe chain. Newlines ignored inside (...) and [...].
 
 ## Lists & Comprehensions
   latches = [latch() | move(x, 0.58, 0.41) for x in [-0.38, 0.38]] | merge()
@@ -40,95 +39,75 @@ const String SPEC_MODELING =
 Double-precision geometry; keeps watertight outward CCW winding.
 
 ## Primitives & Import
-  box(s) / box(w, h, d) # centered cube/box (X,Y,Z)
-  cyl(r, h, segs=24, axis=y)
+  box(s) / box(w, h, d)
+  cyl(r, h, segs=24, axis=y) / capsule(r, h, segs=24, rings=8, axis=y)
   cone(r, h) / cone(r_bot, r_top, h, segs=24, axis=y)
   sphere(r, segs=24, rings=16) / icosphere(r, subdiv=2)
   torus(major, minor, major_segs=32, minor_segs=16, axis=y)
-  capsule(r, h, segs=24, rings=8, axis=y)
-  plane(w, d, segs_x=1, segs_z=1) # open quad grid in XZ
-  load(path, weld=true, node="") # import .glb/.gltf + PBR materials
+  plane(w, d, segs_x=1, segs_z=1) # open XZ quad grid
+  load(path, weld=true, node="") # import .glb/.gltf + PBR mats
 
 ## Transforms & Assembly (pipeable or direct)
-  move(x, y, z) / rot(rx, ry, rz) # translate (m) / XYZ Euler (deg)
-  scale(s) / scale(sx, sy, sz) # uniform or per-axis (mirrors keep CCW)
+  move(x, y, z) / rot(rx, ry, rz) # m / XYZ Euler deg
+  scale(s) / scale(sx, sy, sz) # mirrors keep CCW
   align(axis, min|center|max, val=0) / on(base, gap=0)
   ground(y=0) / center(x=true, y=false, z=true) / pivot(origin|center|base|(x,y,z))
   mirror(axis=x, keep=true, weld=true)
   array(n, dx, dy, dz) / radial(n, r=0, axis=y)
-  merge(a, b, ...) # combine meshes or lists
-  group(k=mesh|grp, ...) # glTF node hierarchy
-  extras(k=v, ...) # glTF node extras on mesh/group
+  merge(a, b, ...) / group(k=mesh|grp, ...) / extras(k=v, ...)
 
 ## Topology, Regions & Garments (pipeable or direct)
-  extrude(faces, dist) # extrude along normals (d= alias)
-  inset(faces, amount, depth=0.0) # amt= alias; depth<0 recesses
-  bevel(edges, width, segs=1) # chamfer (segs=1) or fillet (w= alias)
-  shell(thickness, open=top, open_top=true) # hollow solid
-  solidify(thickness) # thicken open surface
+  extrude(faces, dist) / inset(faces, amount, depth=0.0) # d=, amt= aliases
+  bevel(edges, width, segs=1) # chamfer or fillet (w= alias)
+  shell(thickness, open=top, open_top=true) / solidify(thickness)
   bisect(normal=(0,1,0), offset=0, clear_inner=false, cap=true)
   subsurf(levels=1, crease=false, angle=45) / subdivide(levels=1)
   decimate(ratio=0.5, target_tris=0, ...) # see "sculpt"
   cull_contacts([other], eps=0.002) # drop 100%-covered flush faces
-  tag(name, faces=all) # assign face region tag (region= alias)
+  cull_under(garments, max_depth=.045, keep_rim=1) # strip occluded body skin under clothes; watertight
+  tag(name, faces=all) # assign region tag (region= alias)
   extract([faces=all], offset=.006, thickness=.004, border_smooth=2, flare=0, solid=true) # garment shell
-  shrinkwrap(target, offset=.004, mode="nearest|normal", faces=all, blend=1) # conform to mesh/part
-  smooth(angle=35, faces=) / flat(faces=) # per-part/face shading
-  mat(name, faces=...) / color(hex, faces=...)
+  shrinkwrap(target, offset=.004, mode="nearest|normal", faces=all, blend=1)
+  smooth(angle=35, faces=) / flat(faces=) / mat(name, faces=) / color(hex, faces=)
   collider("none|box|sphere|capsule|convex|quickhull|mesh")
 
 ## Booleans (CSG; see "booleans")
-  add(other, at=..., merge_coplanar=true) # union
-  cut(other, at=..., merge_coplanar=true) # subtract/diff
-  intersect(other, at=..., merge_coplanar=true) # common
+  add/union, cut/subtract/diff, intersect/common(other, at=..., merge_coplanar=true)
   simplify_coplanar(tol=0.5) # merge_coplanar alias
 
 See also: booleans, sculpt, selectors, curves, deform, materials, presets, uv.`;
 
 const String SPEC_BOOLEANS =
 `# .kiln Booleans (CSG) Reference
-Exact double-precision manifold CSG preserving per-face materials, outward CCW winding,
-and watertight 2-manifold topology. All boolean ops are pipeable (a | op(b)) or direct (op(a, b)).
+Manifold CSG keeping materials, outward CCW, and watertight 2-manifold topology. Pipeable or direct.
 
 ## Operators
-  add(other, at=..., merge_coplanar=true)       # union (a U b); alias: union
-  cut(other, at=..., merge_coplanar=true)       # difference (a \ b); aliases: subtract, diff
-  intersect(other, at=..., merge_coplanar=true) # intersection (a n b); alias: common
-  simplify_coplanar(tol=0.5)                    # merge coplanar faces into clean n-gons; alias: merge_coplanar
+  add(other, at=..., merge_coplanar=true)       # union (alias: union)
+  cut(other, at=..., merge_coplanar=true)       # diff (aliases: subtract, diff)
+  intersect(other, at=..., merge_coplanar=true) # common (alias: common)
+  simplify_coplanar(tol=0.5) # merge coplanar same-mat n-gons (alias: merge_coplanar)
 
-## Operands & Placement (at=)
-  other             Mesh expression or string name of an existing scene part (e.g. cut("bolt"))
-  at=(x, y, z)      Shift a copy of 'other' by (x, y, z) before applying the boolean
-  at=[(x,y,z), ...] Batch multiple instances via list comprehensions:
-                      add/cut group disjoint offsets into fast batched CSG passes;
-                      intersect applies each offset sequentially.
-  merge_coplanar    True (default) simplifies coplanar same-material regions into clean n-gons
-                    so downstream bevel(sharp, ...) works cleanly; false keeps raw triangulation.
+## Operands & Placement
+  other          Mesh expr or scene part name string (e.g. cut("bolt"))
+  at=(x,y,z)     Offset copy of 'other'; at=[...] batches list comps
+  merge_coplanar True (default) merges coplanar same-mat faces so bevel(sharp) works
 
 ## Examples
-  flange = box(1.6, 0.2, 1.6)
-    | bevel(vertical, 0.18, segs=3)
-    | cut(cyl(0.32, 0.6))
+  flange = box(1.6, 0.2, 1.6) | bevel(vertical, 0.18, segs=3) | cut(cyl(0.32, 0.6))
     | cut(cyl(0.08, 0.6), at=[(cos(rad(i * 60)) * 0.56, 0, sin(rad(i * 60)) * 0.56) for i in range(6)])
-  dice    = box(1.0) | intersect(sphere(0.68))
-  bracket = box(1.2, 1.2, 0.4) | cut(box(0.8, 0.8, 0.8), at=(0.3, 0.3, 0)) | bevel(sharp, 0.04, segs=2)
+  dice = box(1.0) | intersect(sphere(0.68))
 
-## Requirements & Rollback
-  Both operands must be watertight 2-manifold solids (open meshes like plane() fail cleanly
-  with "boolean requires watertight manifold meshes" and roll back the scene transactionally).`;
+Both operands must be watertight 2-manifold solids (open meshes roll back).`;
 
 const String SPEC_SCULPT =
 `# .kiln SDF Sculpting, Anatomical Bases & QEM Decimation
-Build organic solids via SDF graphs or parametric all-quad anatomical bases, then decimate.
+Organic solids via SDF graphs or parametric all-quad anatomical bases, then decimate.
 
-## SDF Primitives (centered at origin, Y-up meters)
+## SDF Primitives (origin, Y-up m)
   sdf_sphere(r=0.5) / sdf_box(s | w,h,d) / sdf_round_box(w,h,d, r=0.05)
-  sdf_capsule(r=0.25, h=1.0) / sdf_capsule(a, b, r=0.25)
-  sdf_taper_capsule(a, b, r0, r1) # round-cone (or r0, r1, h)
-  sdf_chain([(pt, r), ...], k=0.0) # tapered limb/tail chain
-  sdf_torus(major=0.5, minor=0.15) / sdf_ellipsoid(rx, ry, rz)
-  sdf_cone(r, h) / sdf_cone(r_bot, r_top, h) / sdf_cyl(r=0.5, h=1.0)
-  sdf_plane(normal=(0,1,0), offset=0)
+  sdf_capsule(r=0.25, h=1.0) / sdf_capsule(a, b, r=0.25) / sdf_taper_capsule(a, b, r0, r1)
+  sdf_chain([(pt, r), ...], k=0.0) / sdf_torus(major=0.5, minor=0.15) / sdf_ellipsoid(rx, ry, rz)
+  sdf_cone(r, h) / sdf_cone(r_bot, r_top, h) / sdf_cyl(r=0.5, h=1.0) / sdf_plane(normal=(0,1,0), offset=0)
 
 ## SDF Combinators & Modifiers (pipeable or direct)
   smin(other, k=0.1, at=...) / ssub(...) / smax(...) # smooth union/sub/intersect
@@ -138,48 +117,52 @@ Build organic solids via SDF graphs or parametric all-quad anatomical bases, the
   sdf_garment(offset=0.015, thickness=0.015, mask=..., flare=0.0, k=0.008)
 
 ## Anatomical Base Meshes (all-quad, tagged regions, watertight)
-  head_base(scale=1, style="realistic|stylized|anime", head_{w,h,d}=1, anime=0, jaw_w=1, chin=0, chin_taper=0, cheekbones=0, brow=.35, eye_size=1, eye_height=1, iris_size=1, eye_spacing=1, eye_tilt=2, eye_depth=0, nose_len=1, nose_w=1, nose_bridge=0, lip_fullness=1, mouth_w=1, ear_style="human|pointed|goblin", ear_scale=1, cranium=1, neck_thick=1, include_eyes=true, subdivs=1)
+  head_base(scale=1, style="realistic|stylized|anime", head_{w,h,d}=1, anime=0, jaw_w=1, chin=0, chin_taper=0, cheekbones=0, brow=.35, eye_size=1, eye_height=1, iris_size=1, eye_spacing=1, eye_tilt=2, eye_depth=0, {eye,nose,mouth}_y=0, nose_len=1, nose_w=1, nose_bridge=0, lip_fullness=1, mouth_w=1, ear_style="human|pointed|goblin", ear_scale=1, cranium=1, neck_thick=1, include_eyes=true, subdivs=1)
   hand_base(scale=1, side="right|left"|1|-1, curl=.22, spread=.15, thumb_curl=.18, finger_len=1, thick=1, subdivs=1)
-  humanoid_base(height=1.8, build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=.42, waist_w=.28, hip_w=.32, limb_thick=1, {torso,leg,arm,neck}_len=1, spine_arch=.35, pose="apose|tpose|relaxed", hand_curl=.22, hand_spread=.15, thumb_curl=.18, subdivs=1, ...head kwargs)
+  humanoid_base(height=1.8, archetype="adult|teen|jrpg|chibi|heroic|brute", build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=.42, waist_w=.28, hip_w=.32, limb_thick=1, {torso,leg,arm,neck}_len=1, spine_arch=.35, hand_scale=1, foot_scale=1, wrist_thick=1, ankle_thick=1, hip_spacing=1, shoulder_slope=0, pose="apose|tpose|relaxed", hand_curl=.22, hand_spread=.15, thumb_curl=.18, subdivs=1, ...head kwargs)
 
 ## Extraction, Decimation & Stdlib (std/anatomy.kiln)
   sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60) # to_mesh/sculpt
-  decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true, preserve_uv=true, preserve_materials=true, angle=35, focus=[], symmetric=false) # focus=[((x,y,z),r,w),...]
-  stylized_head / hair_{short,bob,hood} / iron_helmet / humanoid_{body,torso,arms,legs}`;
+  decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true, preserve_uv=true, preserve_materials=true, angle=35, focus=[], symmetric=false)
+  character_humanoid / hair_anime_bob(body, part_x=0, len=.22, volume=1) / stylized_head / hair_{short,bob,hood} / iron_helmet / humanoid_{body,torso,arms,legs}`;
 
 const String SPEC_SELECTORS =
 `# .kiln Selectors Reference
-Selectors work as bare identifiers, strings, or constructor calls in native Y-up coordinates.
+Selectors work as bare identifiers, strings, or calls in Y-up coordinates.
 
-## Face Selectors (extrude, inset, shell open=, extract, tag, mat/color faces=)
-  all                                # every face
-  top / bottom / front / back / right / left # +/-Y, +/-Z, +/-X facing (dot > 0.7)
-  sides                              # non-top, non-bottom faces (|n.y| <= 0.7)
-  by_normal((nx, ny, nz), angle=30)  # faces within angle deg of normal (or nx, ny, nz)
-  by_box((minx, miny, minz), (maxx, maxy, maxz)) # faces whose centroid lies inside AABB
-  by_mat(mat_or_name)                # faces currently assigned a material or name
-  by_tag(pat_or_list)                # region tags: "chest", "a|b*", ["a","b"], or "tag:name" (by_region alias)
+## Face Selectors
+  all / sides / top / bottom / front / back / right / left
+  by_normal((nx,ny,nz), angle=30)
+  by_box((minx,miny,minz),(maxx,maxy,maxz))
+  by_mat(mat_or_name)
+  by_tag(pat_or_list)                # "chest", "a|b*", ["a","b"], "tag:name" (by_region alias)
+
+## Compound Face Algebra (!, &, +, - ; precedence: ! > & > +,-)
+  a & b / sel_and(a, b, ...)         # intersection
+  a + b / sel_or(a, b, ...)          # union
+  a - b / sel_sub(a, b)              # difference
+  !a / not a / sel_not(a)            # complement
+  vest = body | extract(by_tag("chest") - by_box((-0.05,0.8,0), (0.05,1.5,0.4)), offset=.01, thickness=.005)
+  eye_r = body | region_center(by_tag("eye_iris") & by_box((0,0,-1), (1,3,1)))
 
 ## Edge Selectors (bevel)
-  all                                # every manifold edge
-  vertical / horizontal              # |dy|/len > 0.7 or < 0.3
-  top_rim / bottom_rim               # edges bordering top or bottom faces
-  outer_rim                          # boundary + convex sharp edges (>= 30 deg)
-  sharp / "sharp:45" / sharp(deg=30) # interior edges with dihedral >= deg
-  boundary                           # open boundary edges (1 incident face)
+  all / vertical / horizontal / top_rim / bottom_rim / outer_rim / boundary
+  sharp / "sharp:45" / sharp(deg=30)
 
 ## Per-Face Material, Tag & Region Queries
-  chassis | mat(glass, faces=front) | tag("torso", faces=by_box((-1,0,-1), (1,1,1)))
-  body | color("#ff4422", faces=by_tag(["chest", "abdomen"]))
+  mesh | mat(glass, faces=front) | tag("torso", faces=by_box((-1,0,-1),(1,1,1)))
+  body | color("#ff4422", faces=by_tag(["chest","abdomen"]))
   region_{min,max,size,center,normal}(sel) # pipe/direct; sel=FaceSelector|tag|list -> 3-tuple`;
 
 const String SPEC_CURVES =
 `# .kiln Curves & 2D/3D Builders Reference
 Curve evaluators return a list of 3-tuples (x, y, z) usable in sweep(), sculpt_crease(), or deform("curve").
 
-## Curve Sampling
-  bezier(pts, segs=24) # arbitrary-degree De Casteljau Bezier (segs+1 pts)
+## Curve Sampling & Surface Curves
+  bezier(pts, segs=24) # De Casteljau Bezier (segs+1 pts)
   spline(pts, segs=24, closed=false) # centripetal Catmull-Rom spline
+  project_curve(target, pts, offset=.004, smooth=2, closed=false, segs=0) # pipe/direct over mesh/part -> [(x,y,z),...]
+  hair_lock(target, root, tip_dir=(0,-1,.15), len=.22, width=.045, thick=.016, curl=0, flare_out=.02, taper=.88, clearance=.004, segs=10, mirror_x=false) # scalp-rooted watertight anime hair blade
 
 ## Solid Builders (watertight outward CCW)
   extrude2d(outer, h0, h1, holes=[], axis=y) # or (outer, height, ...)
@@ -187,9 +170,7 @@ Curve evaluators return a list of 3-tuples (x, y, z) usable in sweep(), sculpt_c
   loft(sections, closed_caps=true, closed_loop=false, axis=y, align=true, cap="flat|dome|point", cap_start=, cap_end=)
   sweep(profile, path, scale_end=1.0, twist=0.0, closed=false) # Bishop frame sweep
   tube(sections, segs=8, profile=[], closed_caps=true, closed_loop=false, cap="flat|dome|point", cap_start=, cap_end=, twist=0)
-  skin_tree(nodes, subdivs=0, limb_segments=1, uv_weight=0.0) # B-mesh skeleton tree; segs= alias
-    # nodes: (pos, r), (name, pos, r), (pos, r, parent), (name, pos, r, parent[, tag[, roll_deg]])
-    # r = scalar or (rx,ry,rz); parent = ""/-1, index, or node name
+  skin_tree(nodes, subdivs=0, limb_segments=1, uv_weight=0.0) # segs= alias; nodes=(name,pos,r,parent[,tag[,roll]])
 
 ## External Asset Import
   load(path, weld=true, node="") # load .glb/.gltf into PolyMesh; pipe into any op`;
@@ -199,8 +180,7 @@ const String SPEC_DEFORM =
 Pipeable (mesh | op(...)) or direct (op(mesh, ...)); preserves topology.
 
 ## Subdivision
-  subsurf(levels=1, crease=false, angle=45.0) # Catmull-Clark
-  subdivide(levels=1) # linear midpoint/centroid quad subdivision (0..4)
+  subsurf(levels=1, crease=false, angle=45.0) / subdivide(levels=1)
 
 ## Generic deform(kind, ...) & Pipe Aliases
   deform("bend", axis=y, dir=x, angle=90, subdivs=0) / bend(...)
@@ -213,7 +193,8 @@ Pipeable (mesh | op(...)) or direct (op(mesh, ...)); preserves topology.
 
 ## Silhouette, Limbs & FFD
   silhouette([faces], curve, axis=y, mode="scale|target", faces=all, feather=.04, subdivs=0) # [(t,w|(w1,w2[,s2])|w1,w2[,s1],s2)]
-  limb_profile([faces], curve, faces=all, mirror_x=true, feather=.04, subdivs=0) # [(t,r|(ru,rf)|ru,rf[,bu],bf)]
+  limb_profile([faces], curve, faces=all, mirror_x=true, feather=.04, subdivs=0, mode="scale|target") # [(t,r|(ru,rf)|ru,rf[,bu],bf)]
+  fit_silhouette([faces], front, side="", feather=.04, subdivs=0, faces=all) # fit region to turnaround PNG(s)
   ffd(grid=(3,3,3), edits=[], faces=all, mirror_x=false, feather=.05, subdivs=0) # [((ix,iy,iz),(dx,dy,dz))|(ix,iy,iz,dx,dy,dz)]
 
 ## Depth Relief & Sculpt Brushes
@@ -267,8 +248,7 @@ Masks: mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0),mask_capsule(a=,b
 
 ## Flat Modifiers & Assignment
 color("#rrggbb")|metallic(m)|roughness(r)|alpha(a)|sheen(c,r)|clearcoat(f,r)|anisotropy(s,rot)|specular(f,c)|transmission(t)|volume(th)|dispersion(d)|ior(n)|unlit(b)|double_sided(b)
-mesh | mat(crate) | mat(preset("weathered_copper")|hex(scale=12)) | color("#cc3322",faces=top)
-Node graphs ("tex_nodes"): material name { ... } / def fn(...) { ... }`;
+mesh|mat(crate)|mat(preset("weathered_copper")|hex(scale=12))|color("#c32",faces=top)#see "tex_nodes"`;
 
 const String SPEC_TEX_NODES =
 `# .kiln Tex-Graph Nodes
@@ -310,81 +290,75 @@ layer/mat_blend(..,blend="normal|height",height_contrast=,height_offset=,opacity
 const String SPEC_PRESETS =
 `# .kiln Smart Material Presets (13 Built-ins)
 Usage: preset("name", color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0)
-All presets run in 3D Y-up object space and respond to baked AO, edge_wear, cavity, and curvature.
+3D Y-up object space driven by baked AO, edge_wear, cavity, and curvature.
 
-  rusted_steel       Brushed steel with cavity-driven pitted iron-oxide rust blooms
-  painted_metal      Satin industrial paint with chipped edges revealing scratched steel
-  brushed_steel      Anisotropic directional brushed steel with micro-scratches and oiled crevices
-  weathered_copper   Warm metallic copper with matte teal verdigris patina in cavities and streaks
-  anodized_aluminum  Bead-blasted anodized aluminum with bright raw metallic edge scuffs
-  rally_paint        Automotive paint with orange-peel clearcoat, chipped edges, and lower-Y road grime
-  cast_iron          Rough dark sand-cast pitted iron with burnished metallic edges
-  concrete           Poured architectural concrete with aggregate pores, mottling, and damp moss
-  oak_wood           3D cylindrical oak growth rings with anisotropic wood fiber grain and satin varnish
-  rubber_tire        Matte dark vulcanized rubber with micro-pebble grain and lower-Y road dust
-  stone_brick        3D triplanar running-bond dressed stone blocks with recessed mortar and moss
-  fabric             3D woven cloth cross-hatch fibers with soft roughness and fold variation
-  stylized_paint     Painterly hand-brushed color modulation with crisp edge rim highlights and cavity shading`;
+  rusted_steel       Brushed steel + pitted iron-oxide rust blooms
+  painted_metal      Satin paint + chipped edges over scratched steel
+  brushed_steel      Anisotropic brushed steel + micro-scratches
+  weathered_copper   Copper + matte teal verdigris patina
+  anodized_aluminum  Bead-blasted aluminum + metallic edge scuffs
+  rally_paint        Clearcoat auto paint + chipped edges + lower grime
+  cast_iron          Sand-cast pitted iron + burnished edges
+  concrete           Poured concrete + pores + moss
+  oak_wood           3D oak growth rings + fiber grain + satin varnish
+  rubber_tire        Matte rubber + pebble grain + lower dust
+  stone_brick        Triplanar dressed stone blocks + mortar + moss
+  fabric             Woven cross-hatch fibers + soft fold variation
+  stylized_paint     Painterly brushed color + rim highlights + cavity shading`;
 
 const String SPEC_UV =
-`# .kiln UV Mapping & Procedural PBR Baking Reference
-Parts are automatically unwrapped when baked if they lack UVs; use UV ops for explicit control.
+`# .kiln UV Mapping & Procedural PBR Baking
+Auto-unwrapped on bake if UVs are absent; use UV ops for explicit control.
 
 ## UV Operators
-  mesh | unwrap(angle=45.0, margin=0.01)          # conformal LSCM unwrap + skyline packing into [0,1]^2
-  mesh | uv_project(mode="box", scale=1.0, axis=y, flip_v=false) # parametric projection: box, planar, cylindrical
-  mesh | uv_weight(weight, faces=all)             # per-face UV texel priority [0.1..8.0] (1.0 default)
-  atlas(parts=[], angle=45.0, margin=0.01)        # pack listed parts (or all visible) into shared [0,1]^2 atlas
+  mesh | unwrap(angle=45.0, margin=0.01) # LSCM unwrap + skyline pack
+  mesh | uv_project(mode="box", scale=1.0, axis=y, flip_v=false) # box|planar|cylindrical
+  mesh | uv_weight(weight, faces=all) # per-face texel priority [0.1..8.0]
+  atlas(parts=[], angle=45.0, margin=0.01) # pack parts into shared [0,1]^2 atlas
 
-## Baking & Debug Channels (MCP eval/export & CLI bake/eval/export)
-  bake_res    Texture res (32..4096; 0=flat preview; CLI bake default 512)
-  atlas       Pack all materials & parts into 1 shared UV atlas & 1 material (CLI --atlas)
-  ao_samples  Hemisphere contact AO samples/texel (default 32; 0 disables)
-  ao_in_albedo Dielectric-only (1-metal) crevice AO in albedo (0..1; default 0.30; 0 disables)
-  channel     Preview channel: shaded (default), albedo, normal, roughness, metallic, ao, uv
-  maps_dir    Optional directory to write albedo.png, orm.png (R=AO G=Rough B=Metal), normal.png, emissive.png
-  preset      Optional global smart preset override applied to every baked material
-  textures    GLB textures: png (default), ktx2 (ETC1S color+emissive, UASTC normal+ORM), uastc, etc1s
+## Baking & Debug Channels (MCP & CLI bake/eval/export)
+  bake_res    Res 32..4096 (0=flat; CLI bake default 512)
+  atlas       Pack all materials & parts into 1 atlas/material (--atlas)
+  ao_samples  Contact AO samples/texel (default 32; 0 disables)
+  ao_in_albedo Dielectric crevice AO darkening in albedo (0..1; default .30)
+  channel     shaded|albedo|normal|roughness|metallic|ao|uv
+  maps_dir    Write albedo.png, orm.png, normal.png, emissive.png
+  preset      Global smart material preset override
+  textures    png (default), ktx2 (ETC1S color, UASTC normal/ORM), uastc, etc1s
   ktx_quality KTX2 quality (1..100, default 90)
-  cull_hidden Drop 100%-covered flush contact faces before unwrap/export (CLI --cull-hidden)
-  lods / lod_ratio Export 2..8 LOD levels with per-step triangle ratio 0.05..0.95 (default 0.5; CLI --lods, --lod-ratio)`;
+  cull_hidden Drop 100%-covered flush faces before unwrap/export (--cull-hidden)
+  lods / lod_ratio Emit 2..8 LODs with ratio 0.05..0.95 (--lods, --lod-ratio)`;
 
 const String SPEC_EXPRESSIONS =
 `# .kiln Expressions & Grammar
 ## Literals & Collections
-  Numbers: 42, 0.08, .5, 1e-3, 2.5E+2
-  Bools:   true, false
-  Strings: "text", 'text' (escapes: \", \', \\, \n, \t, \r)
-  Tuples:  (a, b), (a, b, c), (a,) for 1-tuple, () for empty; (a) is grouping
-  Lists:   [a, b, c], []
-  Comps:   [expr for x in a if c1 for y in b if c2] (chain for/if)
+  Numbers: 42, 0.08, .5, 1e-3, 2.5E+2 | Bools: true, false
+  Strings: "text", 'text' (\", \', \\, \n, \t, \r)
+  Tuples:  (a, b), (a, b, c), (a,) 1-tuple, () empty; (a) grouping
+  Lists:   [a, b, c], [] | Comps: [expr for x in a if c1 for y in b if c2]
 
 ## Precedence (lowest to highest)
-  1. Ternary:        cond ? then_expr : else_expr   (right-assoc)
-  2. Pipe:           a | b                          (left-assoc, multi-line '|')
-  3. Logical OR:     ||, or
-  4. Logical AND:    &&, and
-  5. Equality:       ==, !=
-  6. Comparison:     <, <=, >, >=
-  7. Additive:       +, -
-  8. Multiplicative: *, /, %
-  9. Unary:          -, !, not
- 10. Postfix:        f(a, k=v), xs[i], obj.field    (e.g. body.max.y, body.size)
+  1. Ternary:   cond ? a : b (right) | 2. Pipe: a | b (left, multiline '|')
+  3. OR:        ||, or               | 4. AND:  &&, and
+  5. Eq:        ==, !=               | 6. Cmp:  <, <=, >, >=
+  7. Intersect: & (selectors)        | 8. Add:  +, -
+  9. Mul:       *, /, %              | 10. Unary: -, !, not
+ 11. Postfix:   f(a, k=v), xs[i], obj.field (body.max.y, body.size)
 
 ## Keywords (11)
   def, material, import, for, in, if, true, false, and, or, not`;
 
 const String SPEC_MCP =
 `# .kiln MCP Agent Workflow
-1. Discover: inspect(topic="core"), then "modeling", "booleans", "sculpt", "selectors",
-   "curves", "deform", "materials", "tex_nodes", "presets", "uv", or "expressions".
-2. Build: eval .kiln scripts/statements (with import "std/..."); failed runs roll back atomically.
-3. Verify: inspect returns bounds, UV/texel metrics, grounded/supported, render_verts/acmr,
-   and budget summary; pass lint=true for contacts (contact|intersecting|near_gap) and issues.
-4. Preview & bake: fast unbaked previews first, then bake_res (256..1024), ao_samples,
-   edge_width, preset, channel (shaded|albedo|normal|roughness|metallic|ao|uv), maps_dir.
-5. Checkpoint & export: snapshot before edits; export .glb with bake_res, atlas, lods (2..8),
-   lod_ratio (0.05..0.95), cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, collider (none|box|sphere|capsule|convex|quickhull|mesh).`;
+1. Discover: inspect(topic="core"), or "modeling", "booleans", "sculpt", "selectors",
+   "curves", "deform", "materials", "tex_nodes", "presets", "uv", "expressions".
+2. Build: eval .kiln scripts/statements (import "std/..."); errors roll back atomically.
+3. Verify: inspect returns bounds, UV metrics, grounded/supported, render_verts/acmr,
+   budget summary; pass lint=true for contacts (contact|intersecting|near_gap) and issues.
+4. Preview & bake: unbaked previews first, then bake_res, ao_samples, edge_width, preset,
+   channel (shaded|albedo|normal|roughness|metallic|ao|uv), maps_dir.
+5. Export: checkpoint before edits; export .glb with bake_res, atlas, lods (2..8), lod_ratio,
+   cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, collider.`;
 
 const String SPEC_UNKNOWN =
 `Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, expressions, mcp.`;

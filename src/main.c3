@@ -3,6 +3,7 @@
 *>
 module kiln;
 
+import std::collections::list;
 import std::io;
 import std::io::file;
 import std::io::path;
@@ -22,31 +23,32 @@ Usage:
   kiln --version | -V
   kiln --mcp [--root DIR]
   kiln --mcp-http <port> [--root DIR]
-  kiln eval <file.kiln> [--out out.glb] [--preview out.png] [--view VIEW]
-            [--width N] [--height N] [--wireframe] [--merge] [--part NAME]
-            [--collider MODE] [--cull-hidden] [--quantize] [--batch-flat]
-            [--lods N] [--lod-ratio R] [--bake RES] [--atlas] [--ao-samples N]
-            [--ao-in-albedo N] [--edge-width M] [--channel CH] [--maps-dir DIR]
-            [--preset NAME] [--textures FMT] [--ktx-quality N]
+  kiln eval <file.kiln> [--out out.glb] [--preview [view:]out.png]... [--view VIEW]
+            [--ref ref.png] [--width N] [--height N] [--wireframe] [--merge]
+            [--part NAME] [--collider MODE] [--cull-hidden] [--quantize]
+            [--batch-flat] [--lods N] [--lod-ratio R] [--bake RES] [--atlas]
+            [--ao-samples N] [--ao-in-albedo N] [--edge-width M] [--channel CH]
+            [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln build <file.kiln> [same options as eval]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--cull-hidden] [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
-              [--preview out.png] [--view VIEW] [--width N] [--height N]
-              [--wireframe] [--bake RES] [--atlas] [--ao-samples N]
+              [--preview [view:]out.png]... [--view VIEW] [--ref ref.png] [--width N]
+              [--height N] [--wireframe] [--bake RES] [--atlas] [--ao-samples N]
               [--ao-in-albedo N] [--edge-width M] [--channel CH] [--maps-dir DIR]
               [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln bake <file.kiln> [--out out.glb] [--res 512] [--atlas] [--ao-samples 32]
             [--ao-in-albedo 0.30] [--edge-width M] [--collider MODE] [--cull-hidden]
-            [--quantize] [--batch-flat] [--lods N] [--lod-ratio R] [--preview out.png]
-            [--view VIEW] [--width N] [--height N] [--wireframe] [--channel CH]
-            [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME] [--textures FMT]
-            [--ktx-quality N]
+            [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
+            [--preview [view:]out.png]... [--view VIEW] [--ref ref.png] [--width N]
+            [--height N] [--wireframe] [--channel CH] [--maps-dir DIR] [--merge]
+            [--part NAME] [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
+  kiln measure <front.png> [side.png] [--height M]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|expressions|mcp]
 
 Views:
-  quad (default), iso, front, back, right, left, top
+  quad (default), iso, front, back, right, left, top (repeatable --preview [view:]out.png)
 
 Channels:
   shaded (default), albedo, normal, roughness, metallic, ao, uv,
@@ -266,11 +268,76 @@ enum ScriptCmdMode : char @private
 	BAKE,
 }
 
+struct PreviewSpec @private
+{
+	preview::PreviewView view;
+	bool has_explicit_view;
+	String path;
+}
+
+fn PreviewSpec? parse_preview_spec(String raw) @private
+{
+	if (raw.len == 0)
+	{
+		io::eprintfn("error: --preview path cannot be empty");
+		return server::TOOL_BAD_ARGS~;
+	}
+	sz colon = 0;
+	bool has_colon = false;
+	for (sz i = 0; i < raw.len; i++)
+	{
+		if (raw[i] == ':')
+		{
+			colon = i;
+			has_colon = true;
+			break;
+		}
+	}
+	if (has_colon && colon > 0)
+	{
+		String prefix = raw[0..colon - 1];
+		if (try v = preview::parse_view(prefix))
+		{
+			if (colon + 1 >= raw.len)
+			{
+				io::eprintfn("error: missing output path after view prefix in --preview '%s'", raw);
+				return server::TOOL_BAD_ARGS~;
+			}
+			return {
+				.view = v,
+				.has_explicit_view = true,
+				.path = raw[colon + 1..],
+			};
+		}
+	}
+	return {
+		.has_explicit_view = false,
+		.path = raw,
+	};
+}
+
+fn String preview_view_name(preview::PreviewView v) @private
+{
+	switch (v)
+	{
+		case QUAD:  return "quad";
+		case ISO:   return "iso";
+		case FRONT: return "front";
+		case BACK:  return "back";
+		case RIGHT: return "right";
+		case LEFT:  return "left";
+		case TOP:   return "top";
+	}
+}
+
 fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @private
 {
 	String input_path = "";
 	String out_path = "";
-	String preview_path = "";
+	String ref_path = "";
+	List {PreviewSpec} previews;
+	previews.init(mem);
+	defer previews.free();
 	String view_str = "quad";
 	String channel_str = "shaded";
 	String collider_str = "none";
@@ -313,7 +380,15 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		{
 			String? val = take_flag_value(sub_args, &i, "--preview");
 			if (catch val) return 1;
-			preview_path = val;
+			PreviewSpec? spec = parse_preview_spec(val);
+			if (catch spec) return 1;
+			previews.push(spec);
+		}
+		else if (arg == "--ref")
+		{
+			String? val = take_flag_value(sub_args, &i, "--ref");
+			if (catch val) return 1;
+			ref_path = val;
 		}
 		else if (arg == "--view")
 		{
@@ -499,9 +574,9 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		io::eprintfn("error: export requires --out <out.glb>");
 		return 1;
 	}
-	if (mode == BAKE && out_path.len == 0 && preview_path.len == 0 && maps_dir.len == 0)
+	if (mode == BAKE && out_path.len == 0 && previews.len() == 0 && maps_dir.len == 0)
 	{
-		io::eprintfn("error: bake requires at least one of --out <out.glb>, --preview <out.png>, or --maps-dir <dir>");
+		io::eprintfn("error: bake requires at least one of --out <out.glb>, --preview <[view:]out.png>, or --maps-dir <dir>");
 		return 1;
 	}
 
@@ -510,6 +585,10 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	{
 		io::eprintfn("error: invalid view '%s' (expected quad, iso, front, back, right, left, or top)", view_str);
 		return 1;
+	}
+	foreach (&spec : previews)
+	{
+		if (!spec.has_explicit_view) spec.view = view;
 	}
 
 	PreviewChannel? channel = preview::parse_channel(channel_str);
@@ -563,6 +642,29 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		}
 	}
 
+	tex::TexImage ref_img;
+	bool has_ref = false;
+	defer if (has_ref) ref_img.free();
+	if (ref_path.len > 0)
+	{
+		char[]? raw_ref = file::load(mem, ref_path);
+		if (catch err = raw_ref)
+		{
+			io::eprintfn("error: could not read reference image '%s': %s", ref_path, err);
+			return 1;
+		}
+		defer alloc::free(mem, raw_ref);
+
+		tex::TexImage? dec_ref = tex::decode_tex_image_bytes(raw_ref, 0, mem);
+		if (catch err = dec_ref)
+		{
+			io::eprintfn("error: could not decode reference image '%s': %s", ref_path, err);
+			return 1;
+		}
+		ref_img = dec_ref;
+		has_ref = true;
+	}
+
 	tex::BakedScene baked;
 	bool has_baked = false;
 	defer if (has_baked) baked.free();
@@ -572,7 +674,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		|| single_atlas
 		|| (maps_dir.len > 0)
 		|| has_override
-		|| (preview_path.len > 0 && channel != SHADED);
+		|| (previews.len() > 0 && channel != SHADED);
 	if (need_bake)
 	{
 		uint eff_res = bake_res > 0 ? bake_res : ((mode == BAKE || single_atlas) ? tex::DEFAULT_BAKE_RES : 256);
@@ -683,7 +785,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		io::printfn("wrote PBR maps to %s", maps_dir);
 	}
 
-	if (preview_path.len > 0)
+	if (previews.len() > 0)
 	{
 		mesh::Scene preview_culled;
 		mesh::Scene* preview_scene = &ev.scene;
@@ -702,27 +804,41 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			preview_scene = &preview_culled;
 		}
 
-		if (catch err = preview::render_scene_to_file(
-			preview_scene,
-			preview_path,
-			{
-				.view = view,
-				.width = width,
-				.height = height,
-				.part_name = part_name,
-				.wireframe = wireframe,
-				.baked = has_baked ? &baked : null,
-				.channel = channel,
-			}
-		))
+		foreach (spec : previews)
 		{
-			io::eprintfn("error: failed to render preview '%s': %s", preview_path, err);
-			return 1;
+			preview::RefComparisonReport ref_report;
+			if (catch err = preview::render_scene_to_file(
+				preview_scene,
+				spec.path,
+				{
+					.view = spec.view,
+					.width = width,
+					.height = height,
+					.part_name = part_name,
+					.wireframe = wireframe,
+					.baked = has_baked ? &baked : null,
+					.channel = channel,
+					.ref_rgba = has_ref ? ref_img.rgba : {},
+					.ref_width = has_ref ? ref_img.width : 0,
+					.ref_height = has_ref ? ref_img.height : 0,
+					.ref_report_out = has_ref ? &ref_report : null,
+				}
+			))
+			{
+				io::eprintfn("error: failed to render preview '%s': %s", spec.path, err);
+				return 1;
+			}
+			io::printfn("rendered preview %s (%s, %s)", spec.path, preview_view_name(spec.view), channel_str);
+			if (has_ref)
+			{
+				String rep_str = preview::format_ref_report(&ref_report, mem);
+				defer alloc::free(mem, rep_str);
+				io::printn(rep_str);
+			}
 		}
-		io::printfn("rendered preview %s (%s, %s)", preview_path, view_str, channel_str);
 	}
 
-	if (out_path.len == 0 && preview_path.len == 0 && maps_dir.len == 0)
+	if (out_path.len == 0 && previews.len() == 0 && maps_dir.len == 0)
 	{
 		sz visible = 0;
 		foreach (&p : ev.scene.parts)
@@ -833,6 +949,87 @@ fn int run_inspect_cmd(String[] sub_args) @private
 	String report = server::format_inspect_json(&ev.scene, part_name, lint, mem, &ev.tex_programs);
 	defer alloc::free(mem, report);
 	io::printn(report);
+	return 0;
+}
+
+fn int run_measure_cmd(String[] sub_args) @private
+{
+	String front_path = "";
+	String side_path = "";
+	double height_m = 1.60;
+
+	for (sz i = 0; i < sub_args.len; i++)
+	{
+		String arg = sub_args[i];
+		if (arg == "-h" || arg == "--help")
+		{
+			print_usage();
+			return 0;
+		}
+		if (arg == "--height")
+		{
+			String? val = take_flag_value(sub_args, &i, "--height");
+			if (catch val) return 1;
+			double? parsed = val.to_double();
+			if (catch parsed)
+			{
+				io::eprintfn("error: invalid height '%s' (expected meters in (0.1, 20.0])", val);
+				return 1;
+			}
+			if (!math::is_finite(parsed) || parsed <= 0.1 || parsed > 20.0)
+			{
+				io::eprintfn("error: invalid height '%s' (expected meters in (0.1, 20.0])", val);
+				return 1;
+			}
+			height_m = parsed;
+		}
+		else if (arg.starts_with("-"))
+		{
+			io::eprintfn("error: unknown option for measure: '%s'", arg);
+			return 1;
+		}
+		else if (front_path.len == 0)
+		{
+			front_path = arg;
+		}
+		else if (side_path.len == 0)
+		{
+			side_path = arg;
+		}
+		else
+		{
+			io::eprintfn("error: unexpected extra argument '%s'", arg);
+			return 1;
+		}
+	}
+
+	if (front_path.len == 0)
+	{
+		io::eprintfn("error: measure requires <front.png> [side.png] [--height M]");
+		return 1;
+	}
+
+	mesh::TurnaroundAnalysis? analysis = mesh::analyze_turnaround_files(front_path, side_path, height_m);
+	if (catch err = analysis)
+	{
+		if (err == mesh::TURNAROUND_EMPTY_MASK)
+		{
+			io::eprintfn("error: turnaround foreground mask is empty in '%s'", front_path);
+		}
+		else if (side_path.len > 0)
+		{
+			io::eprintfn("error: failed to analyze turnaround images '%s' / '%s': %s", front_path, side_path, err);
+		}
+		else
+		{
+			io::eprintfn("error: failed to analyze turnaround image '%s': %s", front_path, err);
+		}
+		return 1;
+	}
+
+	String report = mesh::format_turnaround_report(&analysis, mem);
+	defer alloc::free(mem, report);
+	io::print(report);
 	return 0;
 }
 
@@ -959,6 +1156,8 @@ fn int main(String[] args)
 			return run_presets_cmd(rest);
 		case "inspect":
 			return run_inspect_cmd(rest);
+		case "measure":
+			return run_measure_cmd(rest);
 		case "spec":
 			return run_spec_cmd(rest);
 		default:

@@ -175,10 +175,11 @@ Surface-conforming garment extractors, fitted hair, and full 3D character builde
 
 | Macro & Signature | Behavior |
 |---|---|
-| `character_humanoid(height=1.80, build=0, heavy=0, feminine=0, pose="apose", ear_style="human", skin_color="#dda985", lip_color="#ad625a", iris_color="#3b6b4c", tunic=false, trousers=false, boots=false, gloves=false, ...)` | Wraps `humanoid_base(...)` with automatic `painted_skin`, `lip_mat` on `by_tag("lips")`, wet clearcoat 3D eyeball shaders (`eye_sclera_mat`, `eye_iris_mat`, `eye_pupil_mat`), and optional surface-extracted tunic, trousers, boots, and 5-finger gloves |
+| `character_humanoid(archetype="adult\|teen\|jrpg\|chibi\|heroic\|brute", height=..., build=..., feminine=..., hand_scale=..., foot_scale=..., wrist_thick=..., ankle_thick=..., hip_spacing=..., shoulder_slope=..., eye_y=..., nose_y=..., mouth_y=..., pose="apose", ear_style="human", skin_color="#dda985", lip_color="#ad625a", iris_color="#3b6b4c", tunic=false, trousers=false, boots=false, gloves=false, ...)` | Wraps `humanoid_base(...)` with archetype presets, automatic `painted_skin`, `lip_mat` on `by_tag("lips")`, wet clearcoat 3D eyeball shaders (`eye_sclera_mat`, `eye_iris_mat`, `eye_pupil_mat`), and optional surface-extracted tunic, trousers, boots, and 5-finger gloves |
 | `fitted_garment(body, region="chest\|abdomen", offset=0.006, thickness=0.005, border_smooth=3, flare=0.010, solid=true)` | Pipeable wrapper around `extract(by_tag(region), ...)` producing watertight conforming clothing/armor shells |
 | `fitted_gloves(body, offset=0.0025, thickness=0.0025, cuff_forearm=false, border_smooth=2)` | Extracts articulated 5-finger gloves from `"wrist\|palm\|thumb\|index\|middle\|ring\|pinky"` (or including `"forearm"` when `cuff_forearm=true`) |
-| `fitted_hair_short(body, offset=0.0015, thickness=0.0085)` | Extracts a hair shell from `by_tag("scalp")` and sculpts crown volume, fringe, and strand grooves via `sculpt_inflate`/`sculpt_grab`/`sculpt_crease` so hair fits any `head_scale` or `cranium` morph with zero clipping |
+| `fitted_hair_short(body, offset=-0.001, thickness=0.015)` | Extracts a hair shell from `by_tag("scalp")` and sculpts crown volume, fringe, and strand grooves via `sculpt_inflate`/`sculpt_grab`/`sculpt_crease` so hair fits any `head_scale` or `cranium` morph with zero clipping |
+| `hair_anime_bob(body, part_x=0.0, len=0.22, volume=1.0)` | Builds a layered JRPG/anime bob from a `"scalp"` base cap plus proportional collision-aware `hair_lock(...)` bangs, side-framing locks, and back/nape blades adapted to any `height`, `head_scale`, or `archetype` |
 
 ### Modular Low-Poly Character & Creature Builders (Legacy Kit)
 

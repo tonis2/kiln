@@ -36,6 +36,7 @@ enum BinaryOp : char
 	MUL,
 	DIV,
 	MOD,
+	BIT_AND,
 	EQ,
 	NE,
 	LT,

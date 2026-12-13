@@ -436,17 +436,34 @@ fn ExprId? Parser.parse_comparison(&self)
 
 fn ExprId? Parser.parse_additive(&self)
 {
-	ExprId left = self.parse_multiplicative()!;
+	ExprId left = self.parse_bit_and()!;
 	while (self.current().kind == PLUS || self.current().kind == MINUS)
 	{
 		Token op = self.advance();
 		BinaryOp bop = op.kind == PLUS ? ADD : SUB;
-		ExprId right = self.parse_multiplicative()!;
+		ExprId right = self.parse_bit_and()!;
 		left = self.prog.add_expr({
 			.kind = BINARY,
 			.line = op.line,
 			.col = op.col,
 			.binary = { .op = bop, .left = left, .right = right },
+		});
+	}
+	return left;
+}
+
+fn ExprId? Parser.parse_bit_and(&self)
+{
+	ExprId left = self.parse_multiplicative()!;
+	while (self.current().kind == AMP)
+	{
+		Token op = self.advance();
+		ExprId right = self.parse_multiplicative()!;
+		left = self.prog.add_expr({
+			.kind = BINARY,
+			.line = op.line,
+			.col = op.col,
+			.binary = { .op = BIT_AND, .left = left, .right = right },
 		});
 	}
 	return left;

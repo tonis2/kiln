@@ -5402,7 +5402,12 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 		case BINARY:
 			if (e.binary.op == AND)
 			{
-				self.emit_scalar_node(e.binary.left)!;
+				if (e.binary.op == BIT_AND)
+			{
+				self.fail(e, "Operator '&' is not supported in material shaders (use '&&' or min/max)");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(e.binary.left)!;
 				self.cur_sstack--;
 				sz j_false = self.emit({ .op = JUMP_IF_FALSE });
 				sz saved = self.cur_sstack;
@@ -5418,7 +5423,12 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 			}
 			if (e.binary.op == OR)
 			{
-				self.emit_scalar_node(e.binary.left)!;
+				if (e.binary.op == BIT_AND)
+			{
+				self.fail(e, "Operator '&' is not supported in material shaders (use '&&' or min/max)");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(e.binary.left)!;
 				self.cur_sstack--;
 				sz j_true = self.emit({ .op = JUMP_IF_TRUE });
 				sz saved = self.cur_sstack;
@@ -5431,6 +5441,11 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 				self.emit({ .op = PUSH_CONST, .imm = 1.0f });
 				(*self.cur_buf)[j_end].target = (int)self.cur_buf.len();
 				return;
+			}
+			if (e.binary.op == BIT_AND)
+			{
+				self.fail(e, "Operator '&' is not supported in material shaders (use '&&' or min/max)");
+				return TEX_COMPILE_ERROR~;
 			}
 			self.emit_scalar_node(e.binary.left)!;
 			self.emit_scalar_node(e.binary.right)!;
@@ -5448,6 +5463,7 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 				case LE:  self.emit({ .op = LE });
 				case GT:  self.emit({ .op = GT });
 				case GE:  self.emit({ .op = GE });
+				case BIT_AND:
 				case AND:
 				case OR:
 					unreachable();

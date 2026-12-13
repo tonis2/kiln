@@ -500,23 +500,7 @@ fn bool value_is_truthy(Value* v) @local
 
 fn bool face_selector_equals(FaceSelector a, FaceSelector b) @local
 {
-	if (a.kind != b.kind) return false;
-	switch (a.kind)
-	{
-		case BY_NORMAL: return a.normal == b.normal && a.angle_deg == b.angle_deg;
-		case BY_BOX:    return a.box.valid == b.box.valid && a.box.min == b.box.min && a.box.max == b.box.max;
-		case BY_MAT:    return a.material == b.material;
-		case BY_TAG:    return a.tag_pattern() == b.tag_pattern();
-		case ALL:
-		case TOP:
-		case BOTTOM:
-		case FRONT:
-		case BACK:
-		case LEFT:
-		case RIGHT:
-		case SIDES:
-			return true;
-	}
+	return mesh::face_selectors_equal(a, b);
 }
 
 fn bool edge_selector_equals(EdgeSelector a, EdgeSelector b) @local
@@ -1499,6 +1483,39 @@ fn Value? EvalCtx.checked_num(&self, double v, sz line, sz col)
 	return val_num(v);
 }
 
+fn Value? EvalCtx.fail_face_sel_excuse(&self, fault err, sz line, sz col)
+{
+	if (err == mesh::SELECTOR_TOO_COMPLEX)
+	{
+		self.set_errorf(
+			line, col,
+			"Face selector exceeds maximum complexity (%d atoms, %d ops, %d tag bytes)",
+			mesh::MAX_FACE_SEL_ATOMS, mesh::MAX_FACE_SEL_OPS, mesh::MAX_FACE_SEL_TAG_POOL
+		);
+	}
+	else
+	{
+		self.set_error(line, col, "Invalid face selector");
+	}
+	return EVAL_ERROR~;
+}
+
+fn Value? EvalCtx.eval_face_sel_binary(&self, Value* lhs, Value* rhs, BinaryOp op, sz line, sz col)
+{
+	FaceSelector a = self.resolve_face_selector_value(lhs, line, col)!;
+	FaceSelector b = self.resolve_face_selector_value(rhs, line, col)!;
+	FaceSelector? res;
+	switch (op)
+	{
+		case BIT_AND: res = mesh::face_sel_and(a, b);
+		case ADD:     res = mesh::face_sel_or(a, b);
+		case SUB:     res = mesh::face_sel_sub(a, b);
+		default:      unreachable();
+	}
+	if (catch err = res) return self.fail_face_sel_excuse(err, line, col);
+	return val_face_sel(res, self.ev.allocator);
+}
+
 fn Value? EvalCtx.eval_unary(&self, Program* prog, Expr e)
 {
 	Value v = self.eval_expr(prog, e.unary.operand)!;
@@ -1514,6 +1531,12 @@ fn Value? EvalCtx.eval_unary(&self, Program* prog, Expr e)
 			}
 			return self.checked_num(-v.num, e.line, e.col);
 		case NOT:
+			if (v.kind == FACE_SELECTOR)
+			{
+				FaceSelector? res = mesh::face_sel_not(*v.face_sel);
+				if (catch err = res) return self.fail_face_sel_excuse(err, e.line, e.col);
+				return val_face_sel(res, self.ev.allocator);
+			}
 			return val_bool(!value_is_truthy(&v));
 	}
 }
@@ -1553,7 +1576,18 @@ fn Value? EvalCtx.eval_binary(&self, Program* prog, Expr e)
 	{
 		case EQ: return val_bool(value_equals(&lhs, &rhs));
 		case NE: return val_bool(!value_equals(&lhs, &rhs));
+		case BIT_AND:
+			if (lhs.kind != FACE_SELECTOR && rhs.kind != FACE_SELECTOR)
+			{
+				self.set_error(e.line, e.col, "'&' requires face selectors (use '&&' or 'and' for boolean logic)");
+				return EVAL_ERROR~;
+			}
+			return self.eval_face_sel_binary(&lhs, &rhs, BIT_AND, e.line, e.col);
 		case ADD:
+			if (lhs.kind == FACE_SELECTOR || rhs.kind == FACE_SELECTOR)
+			{
+				return self.eval_face_sel_binary(&lhs, &rhs, ADD, e.line, e.col);
+			}
 			if (lhs.kind == NUMBER && rhs.kind == NUMBER)
 			{
 				return self.checked_num(lhs.num + rhs.num, e.line, e.col);
@@ -1575,13 +1609,17 @@ fn Value? EvalCtx.eval_binary(&self, Program* prog, Expr e)
 				foreach (&el : *rhs.elems) out.elems.push(el.clone(self.ev.allocator));
 				return out;
 			}
-			self.set_error(e.line, e.col, "'+' requires two numbers, two strings, or two lists");
+			self.set_error(e.line, e.col, "'+' requires two numbers, two strings, two lists, or face selectors");
 			return EVAL_ERROR~;
 
 		case SUB:
+			if (lhs.kind == FACE_SELECTOR || rhs.kind == FACE_SELECTOR)
+			{
+				return self.eval_face_sel_binary(&lhs, &rhs, SUB, e.line, e.col);
+			}
 			if (lhs.kind != NUMBER || rhs.kind != NUMBER)
 			{
-				self.set_error(e.line, e.col, "'-' requires two numbers");
+				self.set_error(e.line, e.col, "'-' requires two numbers or face selectors");
 				return EVAL_ERROR~;
 			}
 			return self.checked_num(lhs.num - rhs.num, e.line, e.col);
@@ -2092,9 +2130,10 @@ fn EdgeSelector? EvalCtx.parse_edge_selector_arg(&self, Program* prog, ExprId ei
 			{
 				Value v = self.eval_expr(prog, eid)!;
 				defer v.free();
-				if (v.kind == EDGE_SELECTOR) return v.edge_sel;
-				if (v.kind == FACE_SELECTOR && v.face_sel.kind == ALL) return { .kind = EdgeSelectorKind.ALL };
-				if (v.kind == STRING) return self.resolve_edge_selector_value(&v, line, col);
+				if (v.kind == EDGE_SELECTOR || v.kind == FACE_SELECTOR || v.kind == STRING)
+				{
+					return self.resolve_edge_selector_value(&v, line, col);
+				}
 			}
 			return es;
 		}
@@ -2408,6 +2447,10 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "by_tag":
 		case "by_region":
 		case "sharp":
+		case "sel_and":
+		case "sel_or":
+		case "sel_sub":
+		case "sel_not":
 			return self.eval_selector_builtin(prog, e, args, piped);
 
 		case "bezier":
@@ -2469,6 +2512,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "merge_coplanar":
 		case "decimate":
 		case "cull_contacts":
+		case "cull_under":
 		case "tag":
 		case "region":
 		case "extract":
@@ -2480,8 +2524,15 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "sculpt_smooth":
 		case "silhouette":
 		case "limb_profile":
+		case "fit_silhouette":
 		case "ffd":
 			return self.eval_mesh_op_builtin(prog, e, args, piped);
+
+		case "project_curve":
+			return self.eval_project_curve(prog, e, args, piped);
+
+		case "hair_lock":
+			return self.eval_hair_lock(prog, e, args, piped);
 
 		case "region_min":
 		case "region_max":
@@ -5320,7 +5371,7 @@ fn Value? EvalCtx.eval_prim_plane(&self, Program* prog, Expr e, CallArg[] args)
 	return val_mesh(m, self.ev.allocator);
 }
 
-fn bool? EvalCtx.try_bind_head_base_kwarg(&self, Program* prog, CallArg arg, mesh::HeadBaseParams* hp, String fn_name)
+fn bool? EvalCtx.try_bind_head_base_kwarg(&self, Program* prog, CallArg arg, mesh::HeadBaseParams* hp, String fn_name, bool allow_auto = false)
 {
 	if (arg.name == "ear_style")
 	{
@@ -5329,6 +5380,7 @@ fn bool? EvalCtx.try_bind_head_base_kwarg(&self, Program* prog, CallArg arg, mes
 			DString word;
 			word.tinit(32);
 			self.parse_enum_word_arg(prog, arg.value, arg.line, arg.col, "ear_style", &word)!;
+			if (allow_auto && word.str_view().to_lower_tcopy() == "auto") return true;
 			mesh::EarStyle? es = mesh::parse_ear_style(word.str_view());
 			if (catch es)
 			{
@@ -5346,6 +5398,7 @@ fn bool? EvalCtx.try_bind_head_base_kwarg(&self, Program* prog, CallArg arg, mes
 			DString word;
 			word.tinit(32);
 			self.parse_enum_word_arg(prog, arg.value, arg.line, arg.col, "style", &word)!;
+			if (allow_auto && word.str_view().to_lower_tcopy() == "auto") return true;
 			mesh::HeadStyle? hs = mesh::parse_head_style(word.str_view());
 			if (catch hs)
 			{
@@ -5383,8 +5436,12 @@ fn bool? EvalCtx.try_bind_head_base_kwarg(&self, Program* prog, CallArg arg, mes
 		case "eye_h":
 		case "iris_size":
 		case "chin_taper":
+		case "eye_y":
+		case "nose_y":
+		case "mouth_y":
 			Value v = self.eval_expr(prog, arg.value)!;
 			defer v.free();
+			if (allow_auto && v.kind == STRING && v.str == "auto") return true;
 			double val = self.expect_num(&v, arg.line, arg.col, arg.name)!;
 			switch (arg.name)
 			{
@@ -5412,6 +5469,9 @@ fn bool? EvalCtx.try_bind_head_base_kwarg(&self, Program* prog, CallArg arg, mes
 				case "eye_h":        hp.eye_height = val;
 				case "iris_size":    hp.iris_size = val;
 				case "chin_taper":   hp.chin_taper = val;
+				case "eye_y":        hp.eye_y = val;
+				case "nose_y":       hp.nose_y = val;
+				case "mouth_y":      hp.mouth_y = val;
 			}
 			return true;
 
@@ -5419,6 +5479,7 @@ fn bool? EvalCtx.try_bind_head_base_kwarg(&self, Program* prog, CallArg arg, mes
 		case "eyes":
 			Value v = self.eval_expr(prog, arg.value)!;
 			defer v.free();
+			if (allow_auto && v.kind == STRING && v.str == "auto") return true;
 			hp.include_eyes = self.expect_bool(&v, arg.line, arg.col, arg.name)!;
 			return true;
 
@@ -5580,6 +5641,27 @@ fn Value? EvalCtx.eval_prim_hand_base(&self, Program* prog, Expr e, CallArg[] ar
 fn Value? EvalCtx.eval_prim_humanoid_base(&self, Program* prog, Expr e, CallArg[] args)
 {
 	mesh::HumanoidBaseParams params = mesh::default_humanoid_base_params();
+	// Pre-scan `archetype` so it initializes the preset before any explicit overrides run.
+	foreach (arg : args)
+	{
+		if (arg.name != "archetype") continue;
+		@pool()
+		{
+			DString word;
+			word.tinit(32);
+			self.parse_enum_word_arg(prog, arg.value, arg.line, arg.col, "archetype", &word)!;
+			if (word.str_view().to_lower_tcopy() == "auto") break;
+			mesh::HumanoidArchetype? arch = mesh::parse_humanoid_archetype(word.str_view());
+			if (catch arch)
+			{
+				self.set_error(arg.line, arg.col, "humanoid_base() archetype must be 'adult', 'teen', 'jrpg', 'chibi', 'heroic', or 'brute'");
+				return EVAL_ERROR~;
+			}
+			params = mesh::humanoid_base_for_archetype(arch);
+		};
+		break;
+	}
+
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -5593,10 +5675,14 @@ fn Value? EvalCtx.eval_prim_humanoid_base(&self, Program* prog, Expr e, CallArg[
 			}
 			Value v = self.eval_expr(prog, arg.value)!;
 			defer v.free();
-			params.height = self.expect_num(&v, arg.line, arg.col, "humanoid_base height")!;
+			if (!(v.kind == STRING && v.str == "auto"))
+			{
+				params.height = self.expect_num(&v, arg.line, arg.col, "humanoid_base height")!;
+			}
 			pos++;
 			continue;
 		}
+		if (arg.name == "archetype") continue;
 		if (arg.name == "pose")
 		{
 			@pool()
@@ -5604,20 +5690,59 @@ fn Value? EvalCtx.eval_prim_humanoid_base(&self, Program* prog, Expr e, CallArg[
 				DString word;
 				word.tinit(32);
 				self.parse_enum_word_arg(prog, arg.value, arg.line, arg.col, "pose", &word)!;
-				mesh::HumanoidPose? hp = mesh::parse_humanoid_pose(word.str_view());
-				if (catch hp)
+				if (word.str_view().to_lower_tcopy() != "auto")
 				{
-					self.set_error(arg.line, arg.col, "humanoid_base() pose must be 'apose', 'tpose', or 'relaxed'");
-					return EVAL_ERROR~;
+					mesh::HumanoidPose? hp = mesh::parse_humanoid_pose(word.str_view());
+					if (catch hp)
+					{
+						self.set_error(arg.line, arg.col, "humanoid_base() pose must be 'apose', 'tpose', or 'relaxed'");
+						return EVAL_ERROR~;
+					}
+					params.pose = hp;
 				}
-				params.pose = hp;
 			};
 			continue;
 		}
-		if (self.try_bind_head_base_kwarg(prog, arg, &params.head, "humanoid_base")!) continue;
+		if (self.try_bind_head_base_kwarg(prog, arg, &params.head, "humanoid_base", allow_auto: true)!) continue;
 
 		Value v = self.eval_expr(prog, arg.value)!;
 		defer v.free();
+		if (v.kind == STRING && v.str == "auto")
+		{
+			// Ensure unknown kwargs still fail even if passed "auto".
+			switch (arg.name)
+			{
+				case "height":
+				case "build":
+				case "heavy":
+				case "feminine":
+				case "head_scale":
+				case "shoulder_w":
+				case "waist_w":
+				case "hip_w":
+				case "limb_thick":
+				case "hand_curl":
+				case "hand_spread":
+				case "thumb_curl":
+				case "torso_len":
+				case "leg_len":
+				case "arm_len":
+				case "neck_len":
+				case "spine_arch":
+				case "hand_scale":
+				case "foot_scale":
+				case "wrist_thick":
+				case "ankle_thick":
+				case "hip_spacing":
+				case "shoulder_slope":
+				case "subdivs":
+				case "subdivisions":
+					continue;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'humanoid_base'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
 		switch (arg.name)
 		{
 			case "height":
@@ -5654,6 +5779,18 @@ fn Value? EvalCtx.eval_prim_humanoid_base(&self, Program* prog, Expr e, CallArg[
 				params.neck_len = self.expect_num(&v, arg.line, arg.col, "humanoid_base neck_len")!;
 			case "spine_arch":
 				params.spine_arch = self.expect_num(&v, arg.line, arg.col, "humanoid_base spine_arch")!;
+			case "hand_scale":
+				params.hand_scale = self.expect_num(&v, arg.line, arg.col, "humanoid_base hand_scale")!;
+			case "foot_scale":
+				params.foot_scale = self.expect_num(&v, arg.line, arg.col, "humanoid_base foot_scale")!;
+			case "wrist_thick":
+				params.wrist_thick = self.expect_num(&v, arg.line, arg.col, "humanoid_base wrist_thick")!;
+			case "ankle_thick":
+				params.ankle_thick = self.expect_num(&v, arg.line, arg.col, "humanoid_base ankle_thick")!;
+			case "hip_spacing":
+				params.hip_spacing = self.expect_num(&v, arg.line, arg.col, "humanoid_base hip_spacing")!;
+			case "shoulder_slope":
+				params.shoulder_slope = self.expect_num(&v, arg.line, arg.col, "humanoid_base shoulder_slope")!;
 			case "subdivs": case "subdivisions":
 				params.subdivs = self.expect_int(&v, arg.line, arg.col, "humanoid_base subdivs")!;
 			default:
@@ -6027,6 +6164,9 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "cull_contacts":
 			return self.eval_op_cull_contacts(prog, e, &target, rest);
 
+		case "cull_under":
+			return self.eval_op_cull_under(prog, e, &target, rest);
+
 		case "tag":
 		case "region":
 			return self.eval_op_tag(prog, e, &target, rest);
@@ -6057,6 +6197,9 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "limb_profile":
 			return self.eval_op_limb_profile(prog, e, &target, rest);
+
+		case "fit_silhouette":
+			return self.eval_op_fit_silhouette(prog, e, &target, rest);
 
 		case "ffd":
 			return self.eval_op_ffd(prog, e, &target, rest);
@@ -7451,8 +7594,60 @@ fn Value? EvalCtx.eval_selector_builtin(&self, Program* prog, Expr e, CallArg[] 
 		case "by_tag":
 		case "by_region": return self.eval_sel_by_tag(prog, e, args);
 		case "sharp":     return self.eval_sel_sharp(prog, e, args);
+		case "sel_and":   return self.eval_sel_fold(prog, e, args, true);
+		case "sel_or":    return self.eval_sel_fold(prog, e, args, false);
+		case "sel_sub":   return self.eval_sel_sub(prog, e, args);
+		case "sel_not":   return self.eval_sel_not(prog, e, args);
 		default:          return EVAL_ERROR~;
 	}
+}
+
+fn FaceSelector? EvalCtx.eval_sel_positional_arg(&self, Program* prog, CallArg arg, String fn_name)
+{
+	if (arg.name.len > 0)
+	{
+		self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, fn_name);
+		return EVAL_ERROR~;
+	}
+	return self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col);
+}
+
+fn Value? EvalCtx.eval_sel_fold(&self, Program* prog, Expr e, CallArg[] args, bool is_and)
+{
+	String fn_name = e.call.callee;
+	if (args.len < 2)
+	{
+		self.set_errorf(e.line, e.col, "'%s' expects at least 2 face selector arguments", fn_name);
+		return EVAL_ERROR~;
+	}
+	FaceSelector acc = self.eval_sel_positional_arg(prog, args[0], fn_name)!;
+	for (sz i = 1; i < args.len; i++)
+	{
+		FaceSelector rhs = self.eval_sel_positional_arg(prog, args[i], fn_name)!;
+		FaceSelector? next = is_and ? mesh::face_sel_and(acc, rhs) : mesh::face_sel_or(acc, rhs);
+		if (catch err = next) return self.fail_face_sel_excuse(err, e.line, e.col);
+		acc = next;
+	}
+	return val_face_sel(acc, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_sel_sub(&self, Program* prog, Expr e, CallArg[] args)
+{
+	if (args.len != 2) return self.arity_err(e, "sel_sub", "2");
+	FaceSelector a = self.eval_sel_positional_arg(prog, args[0], "sel_sub")!;
+	FaceSelector b = self.eval_sel_positional_arg(prog, args[1], "sel_sub")!;
+	FaceSelector? res = mesh::face_sel_sub(a, b);
+	if (catch err = res) return self.fail_face_sel_excuse(err, e.line, e.col);
+	return val_face_sel(res, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_sel_not(&self, Program* prog, Expr e, CallArg[] args)
+{
+	if (args.len != 1) return self.arity_err(e, "sel_not", "1");
+	FaceSelector a = self.eval_sel_positional_arg(prog, args[0], "sel_not")!;
+	FaceSelector? res = mesh::face_sel_not(a);
+	if (catch err = res) return self.fail_face_sel_excuse(err, e.line, e.col);
+	return val_face_sel(res, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_sel_by_tag(&self, Program* prog, Expr e, CallArg[] args)
@@ -11282,7 +11477,8 @@ fn void? EvalCtx.collect_cull_occluders(
 	Value* val,
 	sz line,
 	sz col,
-	List {PolyMesh*}* out)
+	List {PolyMesh*}* out,
+	String op_name = "cull_contacts")
 {
 	switch (val.kind)
 	{
@@ -11292,11 +11488,12 @@ fn void? EvalCtx.collect_cull_occluders(
 			ScenePart*? part = self.ev.scene.find_part(val.str);
 			if (catch part)
 			{
-				self.set_errorf(line, col, "cull_contacts(): part '%s' not found in scene", val.str);
+				self.set_errorf(line, col, "%s(): part '%s' not found in scene", op_name, val.str);
 				return EVAL_ERROR~;
 			}
 			out.push(&part.mesh);
 		case LIST:
+		case TUPLE:
 			if (val.elems == null) return;
 			foreach (&item : *val.elems)
 			{
@@ -11309,19 +11506,19 @@ fn void? EvalCtx.collect_cull_occluders(
 					ScenePart*? part = self.ev.scene.find_part(item.str);
 					if (catch part)
 					{
-						self.set_errorf(line, col, "cull_contacts(): part '%s' not found in scene", item.str);
+						self.set_errorf(line, col, "%s(): part '%s' not found in scene", op_name, item.str);
 						return EVAL_ERROR~;
 					}
 					out.push(&part.mesh);
 				}
 				else
 				{
-					self.set_error(line, col, "cull_contacts() occluder list elements must be meshes or part name strings");
+					self.set_errorf(line, col, "%s() occluder list elements must be meshes or part name strings", op_name);
 					return EVAL_ERROR~;
 				}
 			}
 		default:
-			self.set_error(line, col, "cull_contacts() occluder must be a mesh, part name string, or list of meshes/names");
+			self.set_errorf(line, col, "%s() occluder must be a mesh, part name string, or list of meshes/names", op_name);
 			return EVAL_ERROR~;
 	}
 }
@@ -11422,6 +11619,101 @@ fn Value? EvalCtx.eval_op_cull_contacts(&self, Program* prog, Expr e, Value* tar
 	return out;
 }
 
+fn Value? EvalCtx.eval_op_cull_under(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Value garments_val;
+	defer garments_val.free();
+	bool has_garments = false;
+	sz g_line = e.line;
+	sz g_col = e.col;
+	double max_depth = 0.045;
+	int keep_rim = 1;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					if (has_garments)
+					{
+						self.set_error(arg.line, arg.col, "cull_under() received duplicate garments argument");
+						return EVAL_ERROR~;
+					}
+					garments_val = v;
+					v = {};
+					has_garments = true;
+					g_line = arg.line;
+					g_col = arg.col;
+				case 1:
+					max_depth = self.expect_num(&v, arg.line, arg.col, "cull_under max_depth")!;
+				case 2:
+					keep_rim = self.expect_int(&v, arg.line, arg.col, "cull_under keep_rim")!;
+				default:
+					self.set_error(arg.line, arg.col, "cull_under() accepts at most 3 positional arguments (garments, max_depth=0.045, keep_rim=1)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "garments":
+				case "occluders":
+				case "garment":
+				case "occluder":
+					if (has_garments)
+					{
+						self.set_error(arg.line, arg.col, "cull_under() received duplicate garments argument");
+						return EVAL_ERROR~;
+					}
+					garments_val = v;
+					v = {};
+					has_garments = true;
+					g_line = arg.line;
+					g_col = arg.col;
+				case "max_depth":
+				case "depth":
+					max_depth = self.expect_num(&v, arg.line, arg.col, "cull_under max_depth")!;
+				case "keep_rim":
+				case "keep_rim_rings":
+				case "rings":
+					keep_rim = self.expect_int(&v, arg.line, arg.col, "cull_under keep_rim")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'cull_under'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_garments)
+	{
+		self.set_error(e.line, e.col, "cull_under() requires a 'garments' mesh, part name, or list");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? out;
+	@pool()
+	{
+		List {PolyMesh*} garments;
+		garments.tinit(4);
+		self.collect_cull_occluders(&garments_val, g_line, g_col, &garments, "cull_under")!;
+		out = mesh::op_cull_under(target.mesh, garments.array_view(), max_depth, keep_rim, null, self.ev.allocator);
+	};
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "cull_under() requires max_depth > 0 and keep_rim in 0..8");
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
 fn PolyMesh*? EvalCtx.resolve_mesh_or_part_name(&self, Value* v, sz line, sz col, String op_name)
 {
 	if (v.kind == MESH) return v.mesh;
@@ -11439,18 +11731,18 @@ fn PolyMesh*? EvalCtx.resolve_mesh_or_part_name(&self, Value* v, sz line, sz col
 	return EVAL_ERROR~;
 }
 
-fn String? EvalCtx.resolve_displace_image_path(&self, String raw_path, sz line, sz col)
+fn String? EvalCtx.resolve_displace_image_path(&self, String raw_path, sz line, sz col, String op_name = "displace_proj")
 {
 	if (raw_path.len == 0)
 	{
-		self.set_error(line, col, "displace_proj() path cannot be empty");
+		self.set_errorf(line, col, "%s() path cannot be empty", op_name);
 		return EVAL_ERROR~;
 	}
 	foreach (ch : raw_path)
 	{
 		if (ch == '\0')
 		{
-			self.set_error(line, col, "displace_proj() path cannot contain NUL bytes");
+			self.set_errorf(line, col, "%s() path cannot contain NUL bytes", op_name);
 			return EVAL_ERROR~;
 		}
 	}
@@ -12501,14 +12793,14 @@ fn void? EvalCtx.parse_profile_knots(&self, Value* v, sz line, sz col, String fn
 	}
 }
 
-fn mesh::SilhouetteMode? EvalCtx.parse_silhouette_mode_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+fn mesh::SilhouetteMode? EvalCtx.parse_silhouette_mode_arg(&self, Program* prog, ExprId eid, sz line, sz col, String fn_name = "silhouette")
 {
 	mesh::SilhouetteMode mode = SCALE;
 	@pool()
 	{
 		DString word;
 		word.tinit(32);
-		self.parse_enum_word_arg(prog, eid, line, col, "silhouette mode", &word)!;
+		self.parse_enum_word_arg(prog, eid, line, col, fn_name, &word)!;
 		switch (word.str_view().to_lower_tcopy())
 		{
 			case "scale":
@@ -12518,7 +12810,7 @@ fn mesh::SilhouetteMode? EvalCtx.parse_silhouette_mode_arg(&self, Program* prog,
 			case "width":
 				mode = TARGET;
 			default:
-				self.set_error(line, col, "silhouette() mode must be 'scale' or 'target' ('meters'/'width')");
+				self.set_errorf(line, col, "%s() mode must be 'scale' or 'target' ('meters'/'width')", fn_name);
 				return EVAL_ERROR~;
 		}
 	};
@@ -12673,6 +12965,7 @@ fn Value? EvalCtx.eval_op_limb_profile(&self, Program* prog, Expr e, Value* targ
 	bool has_faces = false;
 	bool saw_faces_first = false;
 	FaceSelector faces = { .kind = ALL };
+	mesh::SilhouetteMode mode = SCALE;
 	bool mirror_x = true;
 	double feather = 0.04;
 	int subdivs = 0;
@@ -12691,6 +12984,11 @@ fn Value? EvalCtx.eval_op_limb_profile(&self, Program* prog, Expr e, Value* targ
 				? self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "limb_profile")!
 				: self.parse_flex_face_selector_arg(prog, arg.value, arg.line, arg.col, target.mesh, "limb_profile")!;
 			has_faces = true;
+			continue;
+		}
+		if (arg.name == "mode")
+		{
+			mode = self.parse_silhouette_mode_arg(prog, arg.value, arg.line, arg.col, "limb_profile")!;
 			continue;
 		}
 
@@ -12734,7 +13032,7 @@ fn Value? EvalCtx.eval_op_limb_profile(&self, Program* prog, Expr e, Value* targ
 				case 4:
 					subdivs = self.expect_int(&v, arg.line, arg.col, "limb_profile subdivs")!;
 				default:
-					self.set_error(arg.line, arg.col, "limb_profile() accepts ([faces], curve, mirror_x=true, feather=0.04, subdivs=0)");
+					self.set_error(arg.line, arg.col, "limb_profile() accepts ([faces], curve, mirror_x=true, feather=0.04, subdivs=0, mode=\"scale\")");
 					return EVAL_ERROR~;
 			}
 			pos++;
@@ -12776,13 +13074,513 @@ fn Value? EvalCtx.eval_op_limb_profile(&self, Program* prog, Expr e, Value* targ
 		curve[i] = { .t = k[0], .r_up = k[1], .r_fwd = k[2], .bow_up = k[3], .bow_fwd = k[4] };
 	}
 
-	PolyMesh? out = mesh::op_limb_profile(target.mesh, curve, faces, mirror_x, feather, subdivs, self.ev.allocator);
+	PolyMesh? out = mesh::op_limb_profile(target.mesh, curve, faces, mirror_x, feather, subdivs, self.ev.allocator, mode);
 	if (catch out)
 	{
-		self.set_error(e.line, e.col, "limb_profile() requires curve.len >= 2 with distinct t in [0, 1], r_up/r_fwd > 0.02, non-empty face selection, feather in [0, 0.5], and subdivs in 0..3");
+		self.set_error(e.line, e.col, "limb_profile() requires curve.len >= 2 with distinct t in [0, 1], r_up/r_fwd > 0.02 (or > 0.004 in target mode), non-empty face selection, feather in [0, 0.5], and subdivs in 0..3");
 		return EVAL_ERROR~;
 	}
 	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_fit_silhouette(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	Value front_val;
+	defer front_val.free();
+	Value side_val;
+	defer side_val.free();
+	bool has_front = false;
+	bool has_side = false;
+	bool has_faces = false;
+	bool saw_faces_first = false;
+	sz front_line = e.line;
+	sz front_col = e.col;
+	sz side_line = e.line;
+	sz side_col = e.col;
+	FaceSelector faces = { .kind = ALL };
+	double feather = 0.04;
+	int subdivs = 0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "faces" || arg.name == "sel" || arg.name == "region" || arg.name == "tag")
+		{
+			if (has_faces)
+			{
+				self.set_error(arg.line, arg.col, "Duplicate 'faces' argument for 'fit_silhouette'");
+				return EVAL_ERROR~;
+			}
+			faces = (arg.name == "region" || arg.name == "tag")
+				? self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "fit_silhouette")!
+				: self.parse_flex_face_selector_arg(prog, arg.value, arg.line, arg.col, target.mesh, "fit_silhouette")!;
+			has_faces = true;
+			continue;
+		}
+
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Expr ae = *prog.expr(arg.value);
+			if (ae.kind == IDENT && !self.has_bound_ident(ae.name))
+			{
+				if (try fs = mesh::parse_face_selector(ae.name))
+				{
+					if (has_faces)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'faces' argument for 'fit_silhouette'");
+						return EVAL_ERROR~;
+					}
+					faces = fs;
+					has_faces = true;
+					saw_faces_first = true;
+					pos = 1;
+					continue;
+				}
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			bool is_tag_list = (v.kind == LIST || v.kind == TUPLE)
+				&& v.elems != null && v.elems.len() > 0 && v.elems.get_ref(0).kind == STRING;
+			if (v.kind == FACE_SELECTOR || is_tag_list)
+			{
+				defer v.free();
+				if (has_faces)
+				{
+					self.set_error(arg.line, arg.col, "Duplicate 'faces' argument for 'fit_silhouette'");
+					return EVAL_ERROR~;
+				}
+				faces = self.resolve_flex_face_selector_value(&v, arg.line, arg.col, target.mesh, "fit_silhouette")!;
+				has_faces = true;
+				saw_faces_first = true;
+				pos = 1;
+				continue;
+			}
+			if (v.kind == STRING)
+			{
+				if (has_front)
+				{
+					v.free();
+					self.set_error(arg.line, arg.col, "Duplicate 'front' argument for 'fit_silhouette'");
+					return EVAL_ERROR~;
+				}
+				if (v.str.len == 0)
+				{
+					v.free();
+					self.set_error(arg.line, arg.col, "fit_silhouette() front image path cannot be empty");
+					return EVAL_ERROR~;
+				}
+				front_val = v;
+				has_front = true;
+				front_line = arg.line;
+				front_col = arg.col;
+				pos = 1;
+				continue;
+			}
+			v.free();
+			self.set_error(arg.line, arg.col, "fit_silhouette() first argument must be a face selector or front image path string");
+			return EVAL_ERROR~;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			sz slot = saw_faces_first ? pos : pos + 1;
+			switch (slot)
+			{
+				case 1:
+					if (has_front)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'front' argument for 'fit_silhouette'");
+						return EVAL_ERROR~;
+					}
+					if (v.kind != STRING || v.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "fit_silhouette() front image path must be a non-empty string");
+						return EVAL_ERROR~;
+					}
+					front_val = v;
+					v = {};
+					has_front = true;
+					front_line = arg.line;
+					front_col = arg.col;
+				case 2:
+					if (has_side)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'side' argument for 'fit_silhouette'");
+						return EVAL_ERROR~;
+					}
+					if (v.kind != STRING)
+					{
+						self.set_error(arg.line, arg.col, "fit_silhouette() side image path must be a string");
+						return EVAL_ERROR~;
+					}
+					side_val = v;
+					v = {};
+					has_side = true;
+					side_line = arg.line;
+					side_col = arg.col;
+				case 3:
+					feather = self.expect_num(&v, arg.line, arg.col, "fit_silhouette feather")!;
+				case 4:
+					subdivs = self.expect_int(&v, arg.line, arg.col, "fit_silhouette subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "fit_silhouette() accepts ([faces], front_path, side=\"\", feather=0.04, subdivs=0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "front":
+				case "front_path":
+					if (has_front)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'front' argument for 'fit_silhouette'");
+						return EVAL_ERROR~;
+					}
+					if (v.kind != STRING || v.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "fit_silhouette() front image path must be a non-empty string");
+						return EVAL_ERROR~;
+					}
+					front_val = v;
+					v = {};
+					has_front = true;
+					front_line = arg.line;
+					front_col = arg.col;
+				case "side":
+				case "side_path":
+					if (has_side)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'side' argument for 'fit_silhouette'");
+						return EVAL_ERROR~;
+					}
+					if (v.kind != STRING)
+					{
+						self.set_error(arg.line, arg.col, "fit_silhouette() side image path must be a string");
+						return EVAL_ERROR~;
+					}
+					side_val = v;
+					v = {};
+					has_side = true;
+					side_line = arg.line;
+					side_col = arg.col;
+				case "feather":
+					feather = self.expect_num(&v, arg.line, arg.col, "fit_silhouette feather")!;
+				case "subdivs":
+				case "subdivisions":
+					subdivs = self.expect_int(&v, arg.line, arg.col, "fit_silhouette subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'fit_silhouette'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_front)
+	{
+		self.set_error(e.line, e.col, "fit_silhouette() requires a 'front' turnaround image path string");
+		return EVAL_ERROR~;
+	}
+
+	String resolved_front = self.resolve_displace_image_path(front_val.str, front_line, front_col, "fit_silhouette")!;
+	defer free_owned_str(&resolved_front, self.ev.allocator);
+
+	String resolved_side;
+	defer free_owned_str(&resolved_side, self.ev.allocator);
+	if (has_side && side_val.str.len > 0)
+	{
+		resolved_side = self.resolve_displace_image_path(side_val.str, side_line, side_col, "fit_silhouette")!;
+	}
+
+	PolyMesh? out = mesh::op_fit_silhouette_files(
+		target.mesh, faces, resolved_front, resolved_side, feather, subdivs, self.ev.allocator);
+	if (catch err = out)
+	{
+		if (err == mesh::INVALID_TURNAROUND_IMAGE)
+		{
+			self.set_errorf(front_line, front_col, "fit_silhouette(): failed to load/decode turnaround image");
+		}
+		else if (err == mesh::TURNAROUND_EMPTY_MASK)
+		{
+			self.set_errorf(front_line, front_col, "fit_silhouette(): turnaround image foreground mask is empty");
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "fit_silhouette() requires non-empty face selection, valid turnaround image(s), feather in [0, 0.5], and subdivs in 0..3");
+		}
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn bool eval_has_target_kwarg(CallArg[] args) @local
+{
+	foreach (arg : args)
+	{
+		if (arg.name == "target" || arg.name == "surface" || arg.name == "mesh") return true;
+	}
+	return false;
+}
+
+fn Value? EvalCtx.eval_project_curve(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
+{
+	Value tgt_val;
+	defer tgt_val.free();
+	bool has_tgt = piped != null;
+	PolyMesh* tgt_mesh = piped != null ? self.resolve_mesh_or_part_name(piped, e.line, e.col, "project_curve")! : null;
+	sz tgt_line = e.line;
+	sz tgt_col = e.col;
+	int pos_shift = (piped != null || eval_has_target_kwarg(args)) ? 0 : -1;
+
+	List {Vec3d} pts;
+	pts.tinit();
+	bool has_pts = false;
+	double offset = 0.004;
+	int smooth_iters = 2;
+	bool closed = false;
+	int segs = 0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos_shift < 0 && pos == 0)
+			{
+				tgt_val = v;
+				v = {};
+				has_tgt = true;
+				tgt_line = arg.line;
+				tgt_col = arg.col;
+			}
+			else
+			{
+				int slot = (int)pos + pos_shift;
+				switch (slot)
+				{
+					case 0:
+						if (has_pts)
+						{
+							self.set_error(arg.line, arg.col, "Duplicate 'pts' argument for 'project_curve'");
+							return EVAL_ERROR~;
+						}
+						self.expect_vec3_list(&v, arg.line, arg.col, "project_curve pts", &pts)!;
+						has_pts = true;
+					case 1:
+						offset = self.expect_num(&v, arg.line, arg.col, "project_curve offset")!;
+					case 2:
+						smooth_iters = self.expect_int(&v, arg.line, arg.col, "project_curve smooth")!;
+					case 3:
+						closed = self.expect_bool(&v, arg.line, arg.col, "project_curve closed")!;
+					case 4:
+						segs = self.expect_int(&v, arg.line, arg.col, "project_curve segs")!;
+					default:
+						self.set_error(arg.line, arg.col, "project_curve() accepts (target, pts, offset=0.004, smooth=2, closed=false, segs=0)");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "target":
+				case "surface":
+				case "mesh":
+					if (has_tgt)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'target' argument for 'project_curve'");
+						return EVAL_ERROR~;
+					}
+					tgt_val = v;
+					v = {};
+					has_tgt = true;
+					tgt_line = arg.line;
+					tgt_col = arg.col;
+				case "pts":
+				case "points":
+					if (has_pts)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'pts' argument for 'project_curve'");
+						return EVAL_ERROR~;
+					}
+					self.expect_vec3_list(&v, arg.line, arg.col, "project_curve pts", &pts)!;
+					has_pts = true;
+				case "offset":
+					offset = self.expect_num(&v, arg.line, arg.col, "project_curve offset")!;
+				case "smooth":
+				case "iters":
+				case "smooth_iters":
+					smooth_iters = self.expect_int(&v, arg.line, arg.col, "project_curve smooth")!;
+				case "closed":
+					closed = self.expect_bool(&v, arg.line, arg.col, "project_curve closed")!;
+				case "segs":
+				case "segments":
+					segs = self.expect_int(&v, arg.line, arg.col, "project_curve segs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'project_curve'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_tgt)
+	{
+		self.set_error(e.line, e.col, "project_curve() requires a target mesh or scene part name");
+		return EVAL_ERROR~;
+	}
+	if (tgt_mesh == null)
+	{
+		tgt_mesh = self.resolve_mesh_or_part_name(&tgt_val, tgt_line, tgt_col, "project_curve")!;
+	}
+	if (!has_pts)
+	{
+		self.set_error(e.line, e.col, "project_curve() requires control points 'pts'");
+		return EVAL_ERROR~;
+	}
+
+	List {Vec3d}? projected = mesh::project_curve(
+		tgt_mesh, pts.array_view(), offset, smooth_iters, closed, segs, self.ev.allocator);
+	if (catch projected)
+	{
+		self.set_error(e.line, e.col, "project_curve() requires non-empty target mesh, >= 2 finite points (>= 3 when closed), smooth in 0..32, and segs in 0..512");
+		return EVAL_ERROR~;
+	}
+	defer projected.free();
+
+	Value out = val_seq(LIST, self.ev.allocator, projected.len());
+	foreach (p : projected) out.elems.push(val_vec3_tuple(p, self.ev.allocator));
+	return out;
+}
+
+fn Value? EvalCtx.eval_hair_lock(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	Value tgt_val;
+	defer tgt_val.free();
+	bool has_tgt = piped != null;
+	PolyMesh* tgt_mesh = piped != null ? self.resolve_mesh_or_part_name(piped, e.line, e.col, "hair_lock")! : null;
+	sz tgt_line = e.line;
+	sz tgt_col = e.col;
+	int pos_shift = (piped != null || eval_has_target_kwarg(args)) ? 0 : -1;
+
+	mesh::HairLockParams params = mesh::hair_lock_defaults();
+	bool has_root = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos_shift < 0 && pos == 0)
+			{
+				tgt_val = v;
+				v = {};
+				has_tgt = true;
+				tgt_line = arg.line;
+				tgt_col = arg.col;
+			}
+			else
+			{
+				int slot = (int)pos + pos_shift;
+				switch (slot)
+				{
+					case 0:
+						params.root = self.expect_vec3(&v, arg.line, arg.col, "hair_lock root")!;
+						has_root = true;
+					case 1:
+						params.tip_dir = self.expect_vec3(&v, arg.line, arg.col, "hair_lock tip_dir")!;
+					default:
+						self.set_error(arg.line, arg.col, "hair_lock() accepts at most 2 positional arguments after target: (root[, tip_dir])");
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "target":
+				case "surface":
+				case "mesh":
+					if (has_tgt)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'target' argument for 'hair_lock'");
+						return EVAL_ERROR~;
+					}
+					tgt_val = v;
+					v = {};
+					has_tgt = true;
+					tgt_line = arg.line;
+					tgt_col = arg.col;
+				case "root":
+					params.root = self.expect_vec3(&v, arg.line, arg.col, "hair_lock root")!;
+					has_root = true;
+				case "tip_dir":
+				case "dir":
+					params.tip_dir = self.expect_vec3(&v, arg.line, arg.col, "hair_lock tip_dir")!;
+				case "len":
+				case "length":
+					params.len = self.expect_num(&v, arg.line, arg.col, "hair_lock len")!;
+				case "width":
+				case "w":
+					params.width = self.expect_num(&v, arg.line, arg.col, "hair_lock width")!;
+				case "thick":
+				case "thickness":
+					params.thick = self.expect_num(&v, arg.line, arg.col, "hair_lock thick")!;
+				case "curl":
+					params.curl = self.expect_num(&v, arg.line, arg.col, "hair_lock curl")!;
+				case "flare_out":
+				case "flare":
+					params.flare_out = self.expect_num(&v, arg.line, arg.col, "hair_lock flare_out")!;
+				case "taper":
+					params.taper = self.expect_num(&v, arg.line, arg.col, "hair_lock taper")!;
+				case "clearance":
+				case "offset":
+					params.clearance = self.expect_num(&v, arg.line, arg.col, "hair_lock clearance")!;
+				case "segs":
+				case "segments":
+					params.segs = self.expect_int(&v, arg.line, arg.col, "hair_lock segs")!;
+				case "mirror_x":
+				case "mirror":
+					params.mirror_x = self.expect_bool(&v, arg.line, arg.col, "hair_lock mirror_x")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'hair_lock'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_tgt)
+	{
+		self.set_error(e.line, e.col, "hair_lock() requires a target mesh or scene part name");
+		return EVAL_ERROR~;
+	}
+	if (tgt_mesh == null)
+	{
+		tgt_mesh = self.resolve_mesh_or_part_name(&tgt_val, tgt_line, tgt_col, "hair_lock")!;
+	}
+	if (!has_root)
+	{
+		self.set_error(e.line, e.col, "hair_lock() requires a 'root' 3-tuple (x, y, z)");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? built = mesh::build_hair_lock(tgt_mesh, params, self.ev.allocator);
+	if (catch built)
+	{
+		self.set_error(e.line, e.col, "hair_lock() received invalid or out-of-range parameters (len > 0.005, width > 0.002, thick > 0.001, curl in [-2, 2], flare_out in [-0.1, 0.3], taper in [0, 1], clearance >= 0, segs in 3..48)");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(built, self.ev.allocator, smooth_set: true);
 }
 
 fn int[3]? EvalCtx.parse_ffd_grid(&self, Value* v, sz line, sz col)

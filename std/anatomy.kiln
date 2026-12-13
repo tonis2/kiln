@@ -1042,40 +1042,177 @@ def fitted_hair_short(body, offset=-0.001, thickness=0.015) {
     | smooth(55)
 }
 
+# Build a layered JRPG/anime bob hairstyle directly over `body`'s `"scalp"` and `"face"` tags,
+# adapting root placement and strand sizing to any `height`, `head_scale`, or `archetype`.
+def hair_anime_bob(body, part_x=0.0, len=0.22, volume=1.0) {
+  vol = clamp(volume, 0.5, 2.0)
+  cap = body
+    | extract(by_tag("scalp"), offset=-0.001, thickness=0.012 * vol, border_smooth=4, flare=-0.001, solid=true)
+    | tag("hair")
+
+  sc_min = body | region_min(by_tag("scalp"))
+  sc_max = body | region_max(by_tag("scalp"))
+  sc_sz = body | region_size(by_tag("scalp"))
+  fc_c = body | region_center(by_tag("face"))
+
+  sw = sc_sz.x * 0.5
+  sh = sc_sz.y
+  sd = sc_sz.z
+  cz = (sc_min.z + sc_max.z) * 0.5
+  top_y = sc_max.y
+  front_z = sc_max.z
+  back_z = sc_min.z
+  brow_y = fc_c.y + (top_y - fc_c.y) * 0.44
+  L = max(len, max(sh * 0.55, 0.06))
+  px = clamp(part_x, -sw * 0.55, sw * 0.55)
+  bang_tip_x = abs(px) < 1e-5 ? 0.0 : (px > 0.0 ? -0.08 : 0.08)
+  flare_s = clamp(sw * 0.16 * vol, 0.005, 0.06)
+
+  bang_c = body | hair_lock(
+    root=(px, brow_y + sh * 0.15, front_z - sd * 0.08),
+    tip_dir=(bang_tip_x, -1.0, 0.16),
+    len=max(L * 0.44, 0.04),
+    width=max(sw * 0.34 * vol, 0.015),
+    thick=max(sw * 0.14 * vol, 0.006),
+    curl=0.18,
+    flare_out=flare_s * 0.75,
+    taper=0.92,
+    segs=8
+  )
+  bang_r = body | hair_lock(
+    root=(min(px + sw * 0.28, sw * 0.72), brow_y + sh * 0.13, front_z - sd * 0.12),
+    tip_dir=(0.18, -1.0, 0.14),
+    len=max(L * 0.54, 0.05),
+    width=max(sw * 0.38 * vol, 0.016),
+    thick=max(sw * 0.15 * vol, 0.007),
+    curl=0.22,
+    flare_out=flare_s * 0.85,
+    taper=0.90,
+    segs=9
+  )
+  bang_l = body | hair_lock(
+    root=(max(px - sw * 0.28, -sw * 0.72), brow_y + sh * 0.13, front_z - sd * 0.12),
+    tip_dir=(-0.18, -1.0, 0.14),
+    len=max(L * 0.54, 0.05),
+    width=max(sw * 0.38 * vol, 0.016),
+    thick=max(sw * 0.15 * vol, 0.007),
+    curl=0.22,
+    flare_out=flare_s * 0.85,
+    taper=0.90,
+    segs=9
+  )
+  bang_outer = body | hair_lock(
+    root=(sw * 0.56, brow_y + sh * 0.08, front_z - sd * 0.22),
+    tip_dir=(0.24, -1.0, 0.12),
+    len=max(L * 0.68, 0.06),
+    width=max(sw * 0.40 * vol, 0.016),
+    thick=max(sw * 0.16 * vol, 0.007),
+    curl=0.28,
+    flare_out=flare_s,
+    taper=0.90,
+    segs=10,
+    mirror_x=true
+  )
+  side_front = body | hair_lock(
+    root=(sw * 0.78, top_y - sh * 0.30, cz + sd * 0.20),
+    tip_dir=(0.12, -1.0, 0.14),
+    len=max(L * 0.94, 0.08),
+    width=max(sw * 0.46 * vol, 0.018),
+    thick=max(sw * 0.17 * vol, 0.008),
+    curl=0.38,
+    flare_out=flare_s * 1.15,
+    taper=0.88,
+    segs=11,
+    mirror_x=true
+  )
+  side_mid = body | hair_lock(
+    root=(sw * 0.90, top_y - sh * 0.36, cz - sd * 0.02),
+    tip_dir=(0.10, -1.0, 0.04),
+    len=max(L, 0.08),
+    width=max(sw * 0.52 * vol, 0.020),
+    thick=max(sw * 0.18 * vol, 0.008),
+    curl=0.45,
+    flare_out=flare_s * 1.20,
+    taper=0.85,
+    segs=12,
+    mirror_x=true
+  )
+  side_back = body | hair_lock(
+    root=(sw * 0.72, top_y - sh * 0.34, cz - sd * 0.28),
+    tip_dir=(0.06, -1.0, -0.06),
+    len=max(L * 0.96, 0.08),
+    width=max(sw * 0.54 * vol, 0.020),
+    thick=max(sw * 0.19 * vol, 0.008),
+    curl=0.50,
+    flare_out=flare_s * 1.10,
+    taper=0.82,
+    segs=12,
+    mirror_x=true
+  )
+  back_side = body | hair_lock(
+    root=(sw * 0.38, top_y - sh * 0.30, back_z + sd * 0.14),
+    tip_dir=(0.02, -1.0, -0.10),
+    len=max(L * 0.92, 0.08),
+    width=max(sw * 0.56 * vol, 0.020),
+    thick=max(sw * 0.19 * vol, 0.008),
+    curl=0.52,
+    flare_out=flare_s,
+    taper=0.80,
+    segs=11,
+    mirror_x=true
+  )
+  back_mid = body | hair_lock(
+    root=(0.0, top_y - sh * 0.28, back_z + sd * 0.10),
+    tip_dir=(0.0, -1.0, -0.12),
+    len=max(L * 0.90, 0.08),
+    width=max(sw * 0.58 * vol, 0.022),
+    thick=max(sw * 0.20 * vol, 0.009),
+    curl=0.52,
+    flare_out=flare_s,
+    taper=0.78,
+    segs=11,
+    mirror_x=false
+  )
+
+  merge([cap, bang_c, bang_r, bang_l, bang_outer, side_front, side_mid, side_back, back_side, back_mid])
+    | smooth(52)
+    | tag("hair")
+}
+
 # Next-generation 3D character macro combining `humanoid_base(...)` with automatic per-tag materials
 # (`skin_mat`, `lip_mat` on `by_tag("lips")`, 3D `eye_sclera_mat`/`eye_iris_mat`/`eye_pupil_mat`)
 # and optional surface-extracted tunic, trousers, boots, and 5-finger gloves.
 def character_humanoid(
-  height=1.80,
-  build=0.0,
-  heavy=0.0,
-  feminine=0.0,
-  head_scale=1.0,
-  shoulder_w=0.42,
-  waist_w=0.28,
-  hip_w=0.32,
-  limb_thick=1.0,
-  pose="apose",
-  hand_curl=0.22,
-  hand_spread=0.15,
-  thumb_curl=0.18,
-  jaw_w=1.0,
-  chin=0.0,
-  cheekbones=0.0,
-  brow=0.35,
-  eye_size=1.0,
-  eye_spacing=1.0,
-  eye_tilt=2.0,
-  eye_depth=0.0,
-  nose_len=1.0,
-  nose_w=1.0,
-  nose_bridge=0.0,
-  lip_fullness=1.0,
-  mouth_w=1.0,
-  ear_style="human",
-  ear_scale=1.0,
-  cranium=1.0,
-  neck_thick=1.0,
+  height="auto",
+  build="auto",
+  heavy="auto",
+  feminine="auto",
+  head_scale="auto",
+  shoulder_w="auto",
+  waist_w="auto",
+  hip_w="auto",
+  limb_thick="auto",
+  pose="auto",
+  hand_curl="auto",
+  hand_spread="auto",
+  thumb_curl="auto",
+  jaw_w="auto",
+  chin="auto",
+  cheekbones="auto",
+  brow="auto",
+  eye_size="auto",
+  eye_spacing="auto",
+  eye_tilt="auto",
+  eye_depth="auto",
+  nose_len="auto",
+  nose_w="auto",
+  nose_bridge="auto",
+  lip_fullness="auto",
+  mouth_w="auto",
+  ear_style="auto",
+  ear_scale="auto",
+  cranium="auto",
+  neck_thick="auto",
   include_eyes=true,
   subdivs=1,
   skin_color="#dda985",
@@ -1096,30 +1233,44 @@ def character_humanoid(
   trousers=false,
   boots=false,
   gloves=false,
-  style="realistic",
-  head_w=1.0,
-  head_h=1.0,
-  head_d=1.0,
-  anime=0.0,
-  eye_height=1.0,
-  iris_size=1.0,
-  chin_taper=0.0,
-  torso_len=1.0,
-  leg_len=1.0,
-  arm_len=1.0,
-  neck_len=1.0,
-  spine_arch=0.35
+  style="auto",
+  head_w="auto",
+  head_h="auto",
+  head_d="auto",
+  anime="auto",
+  eye_height="auto",
+  iris_size="auto",
+  chin_taper="auto",
+  torso_len="auto",
+  leg_len="auto",
+  arm_len="auto",
+  neck_len="auto",
+  spine_arch="auto",
+  hand_scale="auto",
+  foot_scale="auto",
+  wrist_thick="auto",
+  ankle_thick="auto",
+  hip_spacing="auto",
+  shoulder_slope="auto",
+  eye_y="auto",
+  nose_y="auto",
+  mouth_y="auto",
+  archetype="adult"
 ) {
   base_body = humanoid_base(
+    archetype=archetype,
     height=height, build=build, heavy=heavy, feminine=feminine,
     head_scale=head_scale, shoulder_w=shoulder_w, waist_w=waist_w, hip_w=hip_w,
     limb_thick=limb_thick, pose=pose,
     hand_curl=hand_curl, hand_spread=hand_spread, thumb_curl=thumb_curl,
     torso_len=torso_len, leg_len=leg_len, arm_len=arm_len, neck_len=neck_len, spine_arch=spine_arch,
+    hand_scale=hand_scale, foot_scale=foot_scale, wrist_thick=wrist_thick, ankle_thick=ankle_thick,
+    hip_spacing=hip_spacing, shoulder_slope=shoulder_slope,
     style=style, head_w=head_w, head_h=head_h, head_d=head_d, anime=anime,
     jaw_w=jaw_w, chin=chin, chin_taper=chin_taper, cheekbones=cheekbones, brow=brow,
     eye_size=eye_size, eye_height=eye_height, iris_size=iris_size,
     eye_spacing=eye_spacing, eye_tilt=eye_tilt, eye_depth=eye_depth,
+    eye_y=eye_y, nose_y=nose_y, mouth_y=mouth_y,
     nose_len=nose_len, nose_w=nose_w, nose_bridge=nose_bridge,
     lip_fullness=lip_fullness, mouth_w=mouth_w,
     ear_style=ear_style, ear_scale=ear_scale, cranium=cranium, neck_thick=neck_thick,

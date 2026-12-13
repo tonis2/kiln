@@ -75,16 +75,43 @@ enum PreviewChannel : char
 	THICKNESS,
 }
 
+<* Number of anatomical height bands reported by reference silhouette comparison. *>
+const sz REF_BAND_COUNT = 7;
+
+<* Horizontal silhouette width comparison at one anatomical height percentage (`0% = sole`, `100% = crown`). *>
+struct RefBandMetric
+{
+	String label;          // "head", "shoulders", "chest", "waist", "hips", "thighs", "calves"
+	float height_pct;      // 88, 78, 68, 56, 46, 32, 16 (% from sole=0% to crown=100%)
+	float model_span_rel;  // model horizontal width at this band divided by model pixel height
+	float ref_span_rel;    // ref horizontal width at this band divided by ref pixel height
+	float err_pct;         // (model_span_rel - ref_span_rel) / ref_span_rel * 100.0f
+}
+
+<* Numerical silhouette IoU and 7-band proportional diff against an orthographic reference image. *>
+struct RefComparisonReport
+{
+	bool valid;                             // true when both model and reference silhouettes are non-empty (>= 8 px tall)
+	float iou;                              // silhouette intersection-over-union in [0, 1]
+	float precision;                        // matched / model_area
+	float recall;                           // matched / ref_area
+	RefBandMetric[REF_BAND_COUNT] bands;    // 7 anatomical height-band comparisons
+}
+
 <* Configuration for software studio preview rendering. *>
 struct PreviewOptions
 {
-	PreviewView view;        // camera preset; defaults to QUAD
-	uint width;              // output width in pixels; 0 uses 512, otherwise clamped to 64..2048
-	uint height;             // output height in pixels; 0 uses 512, otherwise clamped to 64..2048
-	String part_name;        // empty renders all visible parts; non-empty isolates that part
-	bool wireframe;          // overlay triangle edge lines over shaded geometry
-	tex::BakedScene* baked;  // optional baked PBR geometry + texture maps; null uses flat materials
-	PreviewChannel channel;  // visualization channel; defaults to SHADED
+	PreviewView view;                    // camera preset; defaults to QUAD
+	uint width;                          // output width in pixels; 0 uses 512, otherwise clamped to 64..2048
+	uint height;                         // output height in pixels; 0 uses 512, otherwise clamped to 64..2048
+	String part_name;                    // empty renders all visible parts; non-empty isolates that part
+	bool wireframe;                      // overlay triangle edge lines over shaded geometry
+	tex::BakedScene* baked;              // optional baked PBR geometry + texture maps; null uses flat materials
+	PreviewChannel channel;              // visualization channel; defaults to SHADED
+	char[] ref_rgba;                     // optional reference RGBA8 pixels (`ref_width * ref_height * 4`)
+	uint ref_width;                      // reference image width in pixels
+	uint ref_height;                     // reference image height in pixels
+	RefComparisonReport* ref_report_out; // optional output report for silhouette IoU and band diffs
 }
 
 struct Viewport @private
@@ -2121,6 +2148,351 @@ fn char to_u8(float c) @private @inline
 	return (char)math::clamp(c * 255.0f + 0.5f, 0.0f, 255.0f);
 }
 
+fn int ref_hist_median(uint[256]* hist, sz total) @private @inline
+{
+	sz target = total / 2;
+	sz acc = 0;
+	for (int b = 0; b < 256; b++)
+	{
+		acc += (sz)(*hist)[b];
+		if (acc > target) return b;
+	}
+	return 0;
+}
+
+fn float compute_mask_band_span_rel(
+	bool[] mask,
+	uint w,
+	int x_left,
+	int x_right,
+	int y_top,
+	int y_bot,
+	float height_pct) @private
+{
+	int bbox_h = y_bot - y_top + 1;
+	if (bbox_h <= 0) return 0.0f;
+
+	float frac_from_top = 1.0f - height_pct * 0.01f;
+	int y_lo = math::max(y_top, (int)math::floor((float)y_top + (frac_from_top - 0.015f) * (float)bbox_h));
+	int y_hi = math::min(y_bot, (int)math::ceil((float)y_top + (frac_from_top + 0.015f) * (float)bbox_h));
+
+	float span_sum = 0.0f;
+	sz row_cnt = 0;
+	for (int y = y_lo; y <= y_hi; y++)
+	{
+		sz row_off = (sz)y * (sz)w;
+		int min_x = x_right + 1;
+		int max_x = x_left - 1;
+		for (int x = x_left; x <= x_right; x++)
+		{
+			if (mask[row_off + (sz)x])
+			{
+				if (x < min_x) min_x = x;
+				if (x > max_x) max_x = x;
+			}
+		}
+		if (max_x >= min_x)
+		{
+			span_sum += (float)(max_x - min_x + 1);
+			row_cnt++;
+		}
+	}
+
+	if (row_cnt == 0) return 0.0f;
+	return (span_sum / (float)row_cnt) / (float)bbox_h;
+}
+
+fn float compute_fb_band_span_rel(
+	Framebuffer* fb,
+	Viewport vp,
+	int x_left,
+	int x_right,
+	int y_top,
+	int y_bot,
+	float height_pct,
+	float bg_thresh) @private
+{
+	int bbox_h = y_bot - y_top + 1;
+	if (bbox_h <= 0) return 0.0f;
+
+	float frac_from_top = 1.0f - height_pct * 0.01f;
+	int y_lo = math::max(y_top, (int)math::floor((float)y_top + (frac_from_top - 0.015f) * (float)bbox_h));
+	int y_hi = math::min(y_bot, (int)math::ceil((float)y_top + (frac_from_top + 0.015f) * (float)bbox_h));
+
+	float span_sum = 0.0f;
+	sz row_cnt = 0;
+	for (int dy = y_lo; dy <= y_hi; dy++)
+	{
+		sz row_off = (sz)(vp.y + (uint)dy) * (sz)fb.width + (sz)vp.x;
+		int min_x = x_right + 1;
+		int max_x = x_left - 1;
+		for (int dx = x_left; dx <= x_right; dx++)
+		{
+			if (fb.depths[row_off + (sz)dx] < bg_thresh)
+			{
+				if (dx < min_x) min_x = dx;
+				if (dx > max_x) max_x = dx;
+			}
+		}
+		if (max_x >= min_x)
+		{
+			span_sum += (float)(max_x - min_x + 1);
+			row_cnt++;
+		}
+	}
+
+	if (row_cnt == 0) return 0.0f;
+	return (span_sum / (float)row_cnt) / (float)bbox_h;
+}
+
+fn void apply_ref_overlay_and_report(Framebuffer* fb, Viewport vp, PreviewOptions opts) @private => @pool()
+{
+	if (vp.w == 0 || vp.h == 0) return;
+	uint ref_w = opts.ref_width;
+	uint ref_h = opts.ref_height;
+	if (ref_w == 0 || ref_h == 0 || opts.ref_rgba.len < (sz)ref_w * (sz)ref_h * 4) return;
+
+	// Sample the outer 2px border of `ref_rgba` to auto-detect cutout alpha vs solid background.
+	uint[256] hist_r;
+	uint[256] hist_g;
+	uint[256] hist_b;
+	uint[256] hist_a;
+	sz border_cnt = 0;
+
+	for (uint ry = 0; ry < ref_h; ry++)
+	{
+		bool row_border = ry < 2 || ry + 2 >= ref_h;
+		for (uint rx = 0; rx < ref_w; rx++)
+		{
+			if (!row_border && rx >= 2 && rx + 2 < ref_w) continue;
+			sz roff = ((sz)ry * (sz)ref_w + (sz)rx) * 4;
+			hist_r[(sz)opts.ref_rgba[roff + 0]]++;
+			hist_g[(sz)opts.ref_rgba[roff + 1]]++;
+			hist_b[(sz)opts.ref_rgba[roff + 2]]++;
+			hist_a[(sz)opts.ref_rgba[roff + 3]]++;
+			border_cnt++;
+		}
+	}
+	if (border_cnt == 0) return;
+
+	int med_r = ref_hist_median(&hist_r, border_cnt);
+	int med_g = ref_hist_median(&hist_g, border_cnt);
+	int med_b = ref_hist_median(&hist_b, border_cnt);
+	int med_a = ref_hist_median(&hist_a, border_cnt);
+	bool use_alpha = med_a < 200;
+
+	bool[] ref_mask = alloc::new_array(tmem, bool, (sz)ref_w * (sz)ref_h);
+	int ref_x_left = (int)ref_w;
+	int ref_x_right = -1;
+	int ref_y_top = (int)ref_h;
+	int ref_y_bot = -1;
+
+	for (uint ry = 0; ry < ref_h; ry++)
+	{
+		for (uint rx = 0; rx < ref_w; rx++)
+		{
+			sz rp = (sz)ry * (sz)ref_w + (sz)rx;
+			sz roff = rp * 4;
+			bool fg;
+			if (use_alpha)
+			{
+				fg = (int)opts.ref_rgba[roff + 3] >= 128;
+			}
+			else
+			{
+				int dr = math::abs((int)opts.ref_rgba[roff + 0] - med_r);
+				int dg = math::abs((int)opts.ref_rgba[roff + 1] - med_g);
+				int db = math::abs((int)opts.ref_rgba[roff + 2] - med_b);
+				fg = math::max(dr, math::max(dg, db)) > 24;
+			}
+			ref_mask[rp] = fg;
+			if (fg)
+			{
+				if ((int)rx < ref_x_left) ref_x_left = (int)rx;
+				if ((int)rx > ref_x_right) ref_x_right = (int)rx;
+				if ((int)ry < ref_y_top) ref_y_top = (int)ry;
+				if ((int)ry > ref_y_bot) ref_y_bot = (int)ry;
+			}
+		}
+	}
+
+	if (ref_y_bot < ref_y_top || ref_x_right < ref_x_left) return;
+	int ref_h_px = ref_y_bot - ref_y_top + 1;
+	if (ref_h_px < 8) return;
+
+	float bg_thresh = DEPTH_BG * 0.5f;
+	int model_x_left = (int)vp.w;
+	int model_x_right = -1;
+	int model_y_top = (int)vp.h;
+	int model_y_bot = -1;
+
+	for (uint dy = 0; dy < vp.h; dy++)
+	{
+		sz row_off = (sz)(vp.y + dy) * (sz)fb.width + (sz)vp.x;
+		for (uint dx = 0; dx < vp.w; dx++)
+		{
+			if (fb.depths[row_off + (sz)dx] < bg_thresh)
+			{
+				if ((int)dx < model_x_left) model_x_left = (int)dx;
+				if ((int)dx > model_x_right) model_x_right = (int)dx;
+				if ((int)dy < model_y_top) model_y_top = (int)dy;
+				if ((int)dy > model_y_bot) model_y_bot = (int)dy;
+			}
+		}
+	}
+
+	if (model_y_bot < model_y_top || model_x_right < model_x_left) return;
+	int model_h_px = model_y_bot - model_y_top + 1;
+	if (model_h_px < 8) return;
+
+	// Align vertical model span [model_y_top..model_y_bot] -> [ref_y_top..ref_y_bot] uniformly and center X.
+	float scale = (float)ref_h_px / (float)model_h_px;
+	float model_x_mid = 0.5f * (float)(model_x_left + model_x_right + 1);
+	float ref_x_mid = 0.5f * (float)(ref_x_left + ref_x_right + 1);
+
+	int ref_dx_lo = (int)math::floor(model_x_mid + ((float)ref_x_left - ref_x_mid) / scale) - 1;
+	int ref_dx_hi = (int)math::ceil(model_x_mid + ((float)(ref_x_right + 1) - ref_x_mid) / scale) + 1;
+	int scan_dx0 = math::min(0, ref_dx_lo);
+	int scan_dx1 = math::max((int)vp.w - 1, ref_dx_hi);
+	int scan_dy0 = math::min(0, model_y_top - 1);
+	int scan_dy1 = math::max((int)vp.h - 1, model_y_bot + 1);
+
+	const Vec3f CORAL = { 1.0f, 72.0f / 255.0f, 66.0f / 255.0f };
+	const Vec3f CYAN = { 56.0f / 255.0f, 210.0f / 255.0f, 235.0f / 255.0f };
+	const float INV255 = 1.0f / 255.0f;
+
+	sz inter_cnt = 0;
+	sz union_cnt = 0;
+	sz model_area = 0;
+	sz ref_area = 0;
+
+	for (int dy = scan_dy0; dy <= scan_dy1; dy++)
+	{
+		bool in_vp_y = dy >= 0 && dy < (int)vp.h;
+		float ry_f = (float)ref_y_top + ((float)dy + 0.5f - (float)model_y_top) * scale;
+		int ry = (int)math::floor(ry_f);
+		bool ry_ok = ry >= 0 && ry < (int)ref_h;
+
+		for (int dx = scan_dx0; dx <= scan_dx1; dx++)
+		{
+			bool in_vp = in_vp_y && dx >= 0 && dx < (int)vp.w;
+			sz fb_idx = in_vp ? ((sz)(vp.y + (uint)dy) * (sz)fb.width + (sz)(vp.x + (uint)dx)) : 0;
+			bool mfg = in_vp && fb.depths[fb_idx] < bg_thresh;
+
+			float rx_f = ref_x_mid + ((float)dx + 0.5f - model_x_mid) * scale;
+			int rx = (int)math::floor(rx_f);
+			bool rfg = false;
+			Vec3f ref_rgb = { 0.0f, 0.0f, 0.0f };
+			if (ry_ok && rx >= 0 && rx < (int)ref_w)
+			{
+				sz rp = (sz)ry * (sz)ref_w + (sz)rx;
+				rfg = ref_mask[rp];
+				if (rfg && in_vp)
+				{
+					sz roff = rp * 4;
+					ref_rgb = {
+						(float)opts.ref_rgba[roff + 0] * INV255,
+						(float)opts.ref_rgba[roff + 1] * INV255,
+						(float)opts.ref_rgba[roff + 2] * INV255,
+					};
+				}
+			}
+
+			if (mfg) model_area++;
+			if (rfg) ref_area++;
+			if (mfg && rfg) inter_cnt++;
+			if (mfg || rfg) union_cnt++;
+
+			if (!in_vp) continue;
+			if (mfg && rfg)
+			{
+				fb.colors[fb_idx] = fb.colors[fb_idx] * 0.82f + ref_rgb * 0.18f;
+			}
+			else if (mfg)
+			{
+				fb.colors[fb_idx] = fb.colors[fb_idx] * 0.55f + CORAL * 0.45f;
+			}
+			else if (rfg)
+			{
+				Vec3f cyan_ref = ref_rgb * 0.45f + CYAN * 0.55f;
+				fb.colors[fb_idx] = fb.colors[fb_idx] * 0.45f + cyan_ref * 0.55f;
+			}
+		}
+	}
+
+	// Draw subtle 1px dashed horizontal ruler lines at 0%, 25%, 50%, 75%, 100% of model height.
+	int ruler_x0 = math::max(0, math::min(model_x_left, ref_dx_lo) - 6);
+	int ruler_x1 = math::min((int)vp.w - 1, math::max(model_x_right, ref_dx_hi) + 6);
+	for (int r_i = 0; r_i < 5; r_i++)
+	{
+		float frac = (float)r_i * 0.25f;
+		int dy = math::clamp(model_y_top + (int)math::round(frac * (float)(model_y_bot - model_y_top)), 0, (int)vp.h - 1);
+		sz row_off = (sz)(vp.y + (uint)dy) * (sz)fb.width + (sz)vp.x;
+		for (int dx = ruler_x0; dx <= ruler_x1; dx++)
+		{
+			if (((dx / 4) & 1) == 0)
+			{
+				sz idx = row_off + (sz)dx;
+				fb.colors[idx] = fb.colors[idx] * 0.72f + (Vec3f){ 0.85f, 0.90f, 0.96f } * 0.28f;
+			}
+		}
+	}
+
+	if (opts.ref_report_out != null)
+	{
+		String[REF_BAND_COUNT] labels = { "head", "shoulders", "chest", "waist", "hips", "thighs", "calves" };
+		float[REF_BAND_COUNT] pcts = { 88.0f, 78.0f, 68.0f, 56.0f, 46.0f, 32.0f, 16.0f };
+
+		RefComparisonReport rep = {
+			.valid = true,
+			.iou = union_cnt > 0 ? (float)inter_cnt / (float)union_cnt : 0.0f,
+			.precision = model_area > 0 ? (float)inter_cnt / (float)model_area : 0.0f,
+			.recall = ref_area > 0 ? (float)inter_cnt / (float)ref_area : 0.0f,
+		};
+
+		for (sz bi = 0; bi < REF_BAND_COUNT; bi++)
+		{
+			float m_span = compute_fb_band_span_rel(fb, vp, model_x_left, model_x_right, model_y_top, model_y_bot, pcts[bi], bg_thresh);
+			float r_span = compute_mask_band_span_rel(ref_mask, ref_w, ref_x_left, ref_x_right, ref_y_top, ref_y_bot, pcts[bi]);
+			float err = r_span > 1e-6f ? ((m_span - r_span) / r_span * 100.0f) : 0.0f;
+			rep.bands[bi] = {
+				.label = labels[bi],
+				.height_pct = pcts[bi],
+				.model_span_rel = m_span,
+				.ref_span_rel = r_span,
+				.err_pct = err,
+			};
+		}
+
+		*opts.ref_report_out = rep;
+	}
+}
+
+<*
+ Format a `RefComparisonReport` into a concise multi-line silhouette IoU and 7-band width diff summary.
+
+ @param [&in] r : "Comparison report generated by `render_scene_image`"
+ @param [&inout] allocator : "Owner allocator for the returned string"
+
+ @return "Owned formatted report string"
+*>
+fn String format_ref_report(RefComparisonReport* r, Allocator allocator = mem)
+{
+	if (!r.valid) return "ref diff: unavailable (empty model or reference silhouette)".copy(allocator);
+
+	DString out;
+	out.init(allocator, 256);
+	defer out.free();
+
+	out.appendf("ref diff: IoU=%.3f precision=%.3f recall=%.3f\n  bands:", r.iou, r.precision, r.recall);
+	foreach (b : r.bands)
+	{
+		String sign = b.err_pct >= 0.0f ? "+" : "";
+		out.appendf(" %s=%s%.1f%%", b.label, sign, b.err_pct);
+	}
+	return out.copy_str(allocator);
+}
+
 <*
  Render `scene` into an 8-bit RGB `image::Image` owned by `allocator`.
 
@@ -2133,6 +2505,8 @@ fn char to_u8(float c) @private @inline
 *>
 fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator allocator = mem)
 {
+	if (opts.ref_report_out != null) *opts.ref_report_out = {};
+
 	uint width = clamp_dim(opts.width, DEFAULT_WIDTH);
 	uint height = clamp_dim(opts.height, DEFAULT_HEIGHT);
 
@@ -2166,6 +2540,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 	bool[] wire_drawn = opts.wireframe ? alloc::new_array(allocator, bool, pixel_count) : {};
 	defer if (wire_drawn.len > 0) alloc::free(allocator, wire_drawn);
 
+	Viewport ref_vp = { 0, 0, width, height };
 	if (opts.view == QUAD)
 	{
 		uint mid_x = width / 2;
@@ -2173,15 +2548,22 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 		uint right_w = width - mid_x - 1;
 		uint bot_h = height - mid_y - 1;
 
+		Viewport front_vp = { mid_x + 1, 0, right_w, mid_y };
 		render_viewport(&fb, { 0, 0, mid_x, mid_y }, ISO, opts.channel, &geom, materials, wire_drawn);
-		render_viewport(&fb, { mid_x + 1, 0, right_w, mid_y }, FRONT, opts.channel, &geom, materials, wire_drawn);
+		render_viewport(&fb, front_vp, FRONT, opts.channel, &geom, materials, wire_drawn);
 		render_viewport(&fb, { 0, mid_y + 1, mid_x, bot_h }, RIGHT, opts.channel, &geom, materials, wire_drawn);
 		render_viewport(&fb, { mid_x + 1, mid_y + 1, right_w, bot_h }, TOP, opts.channel, &geom, materials, wire_drawn);
 		draw_quad_dividers(&fb, mid_x, mid_y);
+		ref_vp = front_vp;
 	}
 	else
 	{
-		render_viewport(&fb, { 0, 0, width, height }, opts.view, opts.channel, &geom, materials, wire_drawn);
+		render_viewport(&fb, ref_vp, opts.view, opts.channel, &geom, materials, wire_drawn);
+	}
+
+	if (opts.ref_width > 0 && opts.ref_height > 0 && opts.ref_rgba.len >= (sz)opts.ref_width * (sz)opts.ref_height * 4)
+	{
+		apply_ref_overlay_and_report(&fb, ref_vp, opts);
 	}
 
 	char[] pixels = alloc::new_array(allocator, char, pixel_count * 3);
