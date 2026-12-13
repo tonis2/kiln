@@ -2525,6 +2525,9 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "silhouette":
 		case "limb_profile":
 		case "fit_silhouette":
+		case "trace_turnaround":
+		case "loop_cut":
+		case "shape_ring":
 		case "ffd":
 			return self.eval_mesh_op_builtin(prog, e, args, piped);
 
@@ -5735,6 +5738,7 @@ fn Value? EvalCtx.eval_prim_humanoid_base(&self, Program* prog, Expr e, CallArg[
 				case "ankle_thick":
 				case "hip_spacing":
 				case "shoulder_slope":
+				case "muscle_tone":
 				case "subdivs":
 				case "subdivisions":
 					continue;
@@ -5791,6 +5795,8 @@ fn Value? EvalCtx.eval_prim_humanoid_base(&self, Program* prog, Expr e, CallArg[
 				params.hip_spacing = self.expect_num(&v, arg.line, arg.col, "humanoid_base hip_spacing")!;
 			case "shoulder_slope":
 				params.shoulder_slope = self.expect_num(&v, arg.line, arg.col, "humanoid_base shoulder_slope")!;
+			case "muscle_tone":
+				params.muscle_tone = self.expect_num(&v, arg.line, arg.col, "humanoid_base muscle_tone")!;
 			case "subdivs": case "subdivisions":
 				params.subdivs = self.expect_int(&v, arg.line, arg.col, "humanoid_base subdivs")!;
 			default:
@@ -6200,6 +6206,15 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "fit_silhouette":
 			return self.eval_op_fit_silhouette(prog, e, &target, rest);
+
+		case "trace_turnaround":
+			return self.eval_op_trace_turnaround(prog, e, &target, rest);
+
+		case "loop_cut":
+			return self.eval_op_loop_cut(prog, e, &target, rest);
+
+		case "shape_ring":
+			return self.eval_op_shape_ring(prog, e, &target, rest);
 
 		case "ffd":
 			return self.eval_op_ffd(prog, e, &target, rest);
@@ -9479,24 +9494,44 @@ fn Value? EvalCtx.eval_op_solidify(&self, Program* prog, Expr e, Value* target, 
 	return val_mesh_from(out, target, self.ev.allocator);
 }
 
-fn Vec3d? EvalCtx.parse_normal_or_axis_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+fn Vec3d axis_to_vec3d(Axis ax) @local @inline
+{
+	switch (ax)
+	{
+		case X: return { 1.0, 0.0, 0.0 };
+		case Y: return { 0.0, 1.0, 0.0 };
+		case Z: return { 0.0, 0.0, 1.0 };
+	}
+}
+
+fn Vec3d? EvalCtx.parse_normal_or_axis_arg(
+	&self,
+	Program* prog,
+	ExprId eid,
+	sz line,
+	sz col,
+	String what = "bisect normal",
+	bool allow_auto = false)
 {
 	Expr arg = *prog.expr(eid);
 	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
 	{
-		if (try ax = parse_axis_string(arg.name))
-		{
-			switch (ax)
-			{
-				case X: return { 1.0, 0.0, 0.0 };
-				case Y: return { 0.0, 1.0, 0.0 };
-				case Z: return { 0.0, 0.0, 1.0 };
-			}
-		}
+		if (allow_auto && (arg.name == "auto" || arg.name == "AUTO")) return { 0.0, 0.0, 0.0 };
+		if (try ax = parse_axis_string(arg.name)) return axis_to_vec3d(ax);
 	}
 	Value v = self.eval_expr(prog, eid)!;
 	defer v.free();
-	return self.expect_vec3(&v, line, col, "bisect normal");
+	if (v.kind == STRING)
+	{
+		if (allow_auto && (v.str == "auto" || v.str == "AUTO")) return { 0.0, 0.0, 0.0 };
+		if (try ax = parse_axis_string(v.str)) return axis_to_vec3d(ax);
+		self.set_errorf(
+			line, col,
+			allow_auto ? "%s must be 'auto', x, y, z, or a 3-tuple (x, y, z)" : "%s must be x, y, z, or a 3-tuple (x, y, z)",
+			what);
+		return EVAL_ERROR~;
+	}
+	return self.expect_vec3(&v, line, col, what);
 }
 
 fn Value? EvalCtx.eval_op_bisect(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -13083,6 +13118,31 @@ fn Value? EvalCtx.eval_op_limb_profile(&self, Program* prog, Expr e, Value* targ
 	return val_mesh_from(out, target, self.ev.allocator);
 }
 
+fn Value? EvalCtx.fail_turnaround_op(
+	&self,
+	fault err,
+	sz img_line,
+	sz img_col,
+	sz call_line,
+	sz call_col,
+	String op_name,
+	String invalid_args_msg)
+{
+	if (err == mesh::INVALID_TURNAROUND_IMAGE)
+	{
+		self.set_errorf(img_line, img_col, "%s(): failed to load/decode turnaround image", op_name);
+	}
+	else if (err == mesh::TURNAROUND_EMPTY_MASK)
+	{
+		self.set_errorf(img_line, img_col, "%s(): turnaround image foreground mask is empty", op_name);
+	}
+	else
+	{
+		self.set_error(call_line, call_col, invalid_args_msg);
+	}
+	return EVAL_ERROR~;
+}
+
 fn Value? EvalCtx.eval_op_fit_silhouette(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
 {
 	Value front_val;
@@ -13100,6 +13160,7 @@ fn Value? EvalCtx.eval_op_fit_silhouette(&self, Program* prog, Expr e, Value* ta
 	FaceSelector faces = { .kind = ALL };
 	double feather = 0.04;
 	int subdivs = 0;
+	bool pin_ends = false;
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -13223,8 +13284,10 @@ fn Value? EvalCtx.eval_op_fit_silhouette(&self, Program* prog, Expr e, Value* ta
 					feather = self.expect_num(&v, arg.line, arg.col, "fit_silhouette feather")!;
 				case 4:
 					subdivs = self.expect_int(&v, arg.line, arg.col, "fit_silhouette subdivs")!;
+				case 5:
+					pin_ends = self.expect_bool(&v, arg.line, arg.col, "fit_silhouette pin_ends")!;
 				default:
-					self.set_error(arg.line, arg.col, "fit_silhouette() accepts ([faces], front_path, side=\"\", feather=0.04, subdivs=0)");
+					self.set_error(arg.line, arg.col, "fit_silhouette() accepts ([faces], front_path, side=\"\", feather=0.04, subdivs=0, pin_ends=false)");
 					return EVAL_ERROR~;
 			}
 			pos++;
@@ -13272,6 +13335,8 @@ fn Value? EvalCtx.eval_op_fit_silhouette(&self, Program* prog, Expr e, Value* ta
 				case "subdivs":
 				case "subdivisions":
 					subdivs = self.expect_int(&v, arg.line, arg.col, "fit_silhouette subdivs")!;
+				case "pin_ends":
+					pin_ends = self.expect_bool(&v, arg.line, arg.col, "fit_silhouette pin_ends")!;
 				default:
 					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'fit_silhouette'", arg.name);
 					return EVAL_ERROR~;
@@ -13296,21 +13361,365 @@ fn Value? EvalCtx.eval_op_fit_silhouette(&self, Program* prog, Expr e, Value* ta
 	}
 
 	PolyMesh? out = mesh::op_fit_silhouette_files(
-		target.mesh, faces, resolved_front, resolved_side, feather, subdivs, self.ev.allocator);
+		target.mesh, faces, resolved_front, resolved_side, feather, subdivs, self.ev.allocator, pin_ends);
 	if (catch err = out)
 	{
-		if (err == mesh::INVALID_TURNAROUND_IMAGE)
+		return self.fail_turnaround_op(
+			err, front_line, front_col, e.line, e.col, "fit_silhouette",
+			"fit_silhouette() requires non-empty face selection, valid turnaround image(s), feather in [0, 0.5], and subdivs in 0..3");
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_trace_turnaround(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	Value front_val;
+	defer front_val.free();
+	Value side_val;
+	defer side_val.free();
+	bool has_front = false;
+	bool has_side = false;
+	sz front_line = e.line;
+	sz front_col = e.col;
+	sz side_line = e.line;
+	sz side_col = e.col;
+	double strength = 1.0;
+	int smooth_iters = 2;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
 		{
-			self.set_errorf(front_line, front_col, "fit_silhouette(): failed to load/decode turnaround image");
-		}
-		else if (err == mesh::TURNAROUND_EMPTY_MASK)
-		{
-			self.set_errorf(front_line, front_col, "fit_silhouette(): turnaround image foreground mask is empty");
+			switch (pos)
+			{
+				case 0:
+					if (has_front)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'front' argument for 'trace_turnaround'");
+						return EVAL_ERROR~;
+					}
+					if (v.kind != STRING || v.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "trace_turnaround() front image path must be a non-empty string");
+						return EVAL_ERROR~;
+					}
+					front_val = v;
+					v = {};
+					has_front = true;
+					front_line = arg.line;
+					front_col = arg.col;
+				case 1:
+					if (has_side)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'side' argument for 'trace_turnaround'");
+						return EVAL_ERROR~;
+					}
+					if (v.kind != STRING)
+					{
+						self.set_error(arg.line, arg.col, "trace_turnaround() side image path must be a string");
+						return EVAL_ERROR~;
+					}
+					side_val = v;
+					v = {};
+					has_side = true;
+					side_line = arg.line;
+					side_col = arg.col;
+				case 2:
+					strength = self.expect_num(&v, arg.line, arg.col, "trace_turnaround strength")!;
+				case 3:
+					smooth_iters = self.expect_int(&v, arg.line, arg.col, "trace_turnaround smooth")!;
+				default:
+					self.set_error(arg.line, arg.col, "trace_turnaround() accepts at most 4 positional arguments (front_path, side=\"\", strength=1.0, smooth=2)");
+					return EVAL_ERROR~;
+			}
+			pos++;
 		}
 		else
 		{
-			self.set_error(e.line, e.col, "fit_silhouette() requires non-empty face selection, valid turnaround image(s), feather in [0, 0.5], and subdivs in 0..3");
+			switch (arg.name)
+			{
+				case "front":
+				case "front_path":
+					if (has_front)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'front' argument for 'trace_turnaround'");
+						return EVAL_ERROR~;
+					}
+					if (v.kind != STRING || v.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "trace_turnaround() front image path must be a non-empty string");
+						return EVAL_ERROR~;
+					}
+					front_val = v;
+					v = {};
+					has_front = true;
+					front_line = arg.line;
+					front_col = arg.col;
+				case "side":
+				case "side_path":
+					if (has_side)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'side' argument for 'trace_turnaround'");
+						return EVAL_ERROR~;
+					}
+					if (v.kind != STRING)
+					{
+						self.set_error(arg.line, arg.col, "trace_turnaround() side image path must be a string");
+						return EVAL_ERROR~;
+					}
+					side_val = v;
+					v = {};
+					has_side = true;
+					side_line = arg.line;
+					side_col = arg.col;
+				case "strength":
+					strength = self.expect_num(&v, arg.line, arg.col, "trace_turnaround strength")!;
+				case "smooth":
+				case "iters":
+				case "smooth_iters":
+					smooth_iters = self.expect_int(&v, arg.line, arg.col, "trace_turnaround smooth")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'trace_turnaround'", arg.name);
+					return EVAL_ERROR~;
+			}
 		}
+	}
+
+	if (!has_front)
+	{
+		self.set_error(e.line, e.col, "trace_turnaround() requires a 'front' turnaround image path string");
+		return EVAL_ERROR~;
+	}
+
+	String resolved_front = self.resolve_displace_image_path(front_val.str, front_line, front_col, "trace_turnaround")!;
+	defer free_owned_str(&resolved_front, self.ev.allocator);
+
+	String resolved_side;
+	defer free_owned_str(&resolved_side, self.ev.allocator);
+	if (has_side && side_val.str.len > 0)
+	{
+		resolved_side = self.resolve_displace_image_path(side_val.str, side_line, side_col, "trace_turnaround")!;
+	}
+
+	PolyMesh? out = mesh::op_trace_turnaround_files(
+		target.mesh, resolved_front, resolved_side, strength, smooth_iters, self.ev.allocator);
+	if (catch err = out)
+	{
+		return self.fail_turnaround_op(
+			err, front_line, front_col, e.line, e.col, "trace_turnaround",
+			"trace_turnaround() requires non-empty mesh, valid turnaround image(s), strength in [0.0, 1.5], and smooth in 0..12");
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_loop_cut(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Vec3d at = { 0.0, 0.0, 0.0 };
+	bool has_at = false;
+	Vec3d dir = { 0.0, 1.0, 0.0 };
+	bool has_dir = false;
+	int cuts = 1;
+	double slide = 0.0;
+	bool smooth = true;
+	bool mirror_x = false;
+	FaceSelector faces_sel = { .kind = ALL };
+	bool has_faces = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 6) || arg.name == "faces" || arg.name == "sel" || arg.name == "region" || arg.name == "tag")
+		{
+			if (has_faces)
+			{
+				self.set_error(arg.line, arg.col, "Duplicate 'faces' argument for 'loop_cut'");
+				return EVAL_ERROR~;
+			}
+			faces_sel = (arg.name == "region" || arg.name == "tag")
+				? self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "loop_cut")!
+				: self.parse_flex_face_selector_arg(prog, arg.value, arg.line, arg.col, target.mesh, "loop_cut")!;
+			has_faces = true;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos == 1) || arg.name == "dir" || arg.name == "axis")
+		{
+			if (has_dir)
+			{
+				self.set_error(arg.line, arg.col, "Duplicate 'dir' argument for 'loop_cut'");
+				return EVAL_ERROR~;
+			}
+			dir = self.parse_normal_or_axis_arg(prog, arg.value, arg.line, arg.col, "loop_cut dir")!;
+			has_dir = true;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					if (has_at)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'at' argument for 'loop_cut'");
+						return EVAL_ERROR~;
+					}
+					at = self.expect_vec3(&v, arg.line, arg.col, "loop_cut at")!;
+					has_at = true;
+				case 2: cuts = self.expect_int(&v, arg.line, arg.col, "loop_cut cuts")!;
+				case 3: slide = self.expect_num(&v, arg.line, arg.col, "loop_cut slide")!;
+				case 4: smooth = self.expect_bool(&v, arg.line, arg.col, "loop_cut smooth")!;
+				case 5: mirror_x = self.expect_bool(&v, arg.line, arg.col, "loop_cut mirror_x")!;
+				default:
+					self.set_error(arg.line, arg.col, "loop_cut() accepts at most 7 positional arguments (at, dir=(0,1,0), cuts=1, slide=0.0, smooth=true, mirror_x=false, faces=all)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "at": case "pos":
+					if (has_at)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'at' argument for 'loop_cut'");
+						return EVAL_ERROR~;
+					}
+					at = self.expect_vec3(&v, arg.line, arg.col, "loop_cut at")!;
+					has_at = true;
+				case "cuts": case "n":
+					cuts = self.expect_int(&v, arg.line, arg.col, "loop_cut cuts")!;
+				case "slide":
+					slide = self.expect_num(&v, arg.line, arg.col, "loop_cut slide")!;
+				case "smooth":
+					smooth = self.expect_bool(&v, arg.line, arg.col, "loop_cut smooth")!;
+				case "mirror_x": case "mirror":
+					mirror_x = self.expect_bool(&v, arg.line, arg.col, "loop_cut mirror_x")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'loop_cut'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_at)
+	{
+		self.set_error(e.line, e.col, "loop_cut() requires pick location 'at' (x, y, z)");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? out = mesh::op_loop_cut(target.mesh, at, dir, cuts, slide, smooth, mirror_x, faces_sel, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_errorf(e.line, e.col, "loop_cut() requires quad faces matched by 'faces', non-zero finite 'dir', cuts in 1..%d, and slide in [-0.9, 0.9]", mesh::MAX_LOOP_CUTS);
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_shape_ring(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Vec3d at = { 0.0, 0.0, 0.0 };
+	bool has_at = false;
+	Vec2d scale = { 1.0, 1.0 };
+	Vec3d shift = { 0.0, 0.0, 0.0 };
+	Vec3d axis = { 0.0, 0.0, 0.0 };
+	double radius = 0.10;
+	int smooth_iters = 2;
+	bool mirror_x = false;
+	FaceSelector faces_sel = { .kind = ALL };
+	bool has_faces = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "faces" || arg.name == "sel" || arg.name == "region" || arg.name == "tag")
+		{
+			if (has_faces)
+			{
+				self.set_error(arg.line, arg.col, "Duplicate 'faces' argument for 'shape_ring'");
+				return EVAL_ERROR~;
+			}
+			faces_sel = (arg.name == "region" || arg.name == "tag")
+				? self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "shape_ring")!
+				: self.parse_flex_face_selector_arg(prog, arg.value, arg.line, arg.col, target.mesh, "shape_ring")!;
+			has_faces = true;
+			continue;
+		}
+		if (arg.name == "axis")
+		{
+			axis = self.parse_normal_or_axis_arg(prog, arg.value, arg.line, arg.col, "shape_ring axis", allow_auto: true)!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					if (has_at)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'at' argument for 'shape_ring'");
+						return EVAL_ERROR~;
+					}
+					at = self.expect_vec3(&v, arg.line, arg.col, "shape_ring at")!;
+					has_at = true;
+				case 1:
+					scale = self.parse_vec2_or_scalar(&v, arg.line, arg.col, "shape_ring scale")!;
+				case 2:
+					radius = self.expect_num(&v, arg.line, arg.col, "shape_ring radius")!;
+				default:
+					self.set_error(arg.line, arg.col, "shape_ring() accepts at most 3 positional arguments (at, scale=(1,1), radius=0.10); pass shift, axis, smooth, mirror_x, and faces as keywords");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "at": case "pos":
+					if (has_at)
+					{
+						self.set_error(arg.line, arg.col, "Duplicate 'at' argument for 'shape_ring'");
+						return EVAL_ERROR~;
+					}
+					at = self.expect_vec3(&v, arg.line, arg.col, "shape_ring at")!;
+					has_at = true;
+				case "scale":
+					scale = self.parse_vec2_or_scalar(&v, arg.line, arg.col, "shape_ring scale")!;
+				case "shift": case "delta":
+					shift = self.expect_vec3(&v, arg.line, arg.col, "shape_ring shift")!;
+				case "radius": case "r":
+					radius = self.expect_num(&v, arg.line, arg.col, "shape_ring radius")!;
+				case "smooth": case "iters": case "smooth_iters":
+					smooth_iters = self.expect_int(&v, arg.line, arg.col, "shape_ring smooth")!;
+				case "mirror_x": case "mirror":
+					mirror_x = self.expect_bool(&v, arg.line, arg.col, "shape_ring mirror_x")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'shape_ring'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_at)
+	{
+		self.set_error(e.line, e.col, "shape_ring() requires center 'at' (x, y, z)");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? out = mesh::op_shape_ring(target.mesh, at, scale, shift, axis, radius, smooth_iters, mirror_x, faces_sel, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "shape_ring() requires non-empty face selection, scale in [0.1, 4.0], finite shift/axis, radius in (1e-4, 2.0], and smooth in 0..16");
 		return EVAL_ERROR~;
 	}
 	return val_mesh_from(out, target, self.ev.allocator);

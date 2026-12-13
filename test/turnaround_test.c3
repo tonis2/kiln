@@ -438,8 +438,200 @@ fn void measure_mesh_cross_section_at_y(
 	*out_cz = 0.5 * (min_z + max_z);
 }
 
+fn char[] make_custom_tpose_rgba(
+	SynthMannequinSpec* s,
+	double leg_cx_top,
+	double leg_cx_ank,
+	double leg_scale,
+	double arm_scale,
+	double arm_mid_t,
+	Allocator allocator)
+{
+	char[] buf = alloc::new_array(allocator, char, (sz)s.w * (sz)s.h * 4);
+	fill_bg(buf, s);
+
+	int fg_h = (int)math::round(s.height_m * s.px_per_m);
+	int y_top = ((int)s.h - fg_h) / 2;
+	int y_bot = y_top + fg_h - 1;
+	double x_c = 0.5 * (double)(s.w - 1);
+
+	for (int y = y_top; y <= y_bot; y++)
+	{
+		double t = (double)(y_bot - y) / (double)(y_bot - y_top);
+		for (int x = 0; x < (int)s.w; x++)
+		{
+			double xm = ((double)x - x_c) / s.px_per_m;
+			double ax = math::abs(xm);
+			bool hit = false;
+
+			if (t < s.crotch_t)
+			{
+				if (t <= 0.04)
+				{
+					double foot_hw = 0.032 * math::sqrt(leg_scale);
+					if (math::abs(ax - leg_cx_ank) <= foot_hw) hit = true;
+				}
+				else
+				{
+					double leg_prox = s.crotch_t - 0.012;
+					double ankle_t = 0.06;
+					double u = math::clamp((leg_prox - t) / math::max(leg_prox - ankle_t, 1e-4), 0.0, 1.0);
+					double leg_r = 0.5 * expected_leg_diam(u) * leg_scale;
+					double leg_cx = leg_cx_top + (leg_cx_ank - leg_cx_top) * u;
+					if (math::abs(ax - leg_cx) <= leg_r) hit = true;
+					if (t >= s.crotch_t - 0.004 && ax <= leg_cx) hit = true;
+				}
+			}
+			else if (t <= s.neck_t)
+			{
+				double hw = 0.5 * expected_torso_w(s, t);
+				if (ax <= hw) hit = true;
+
+				if (t >= s.armpit_t && t <= s.shoulder_t)
+				{
+					double sh_half = 0.5 * s.shoulder_w;
+					double tip_half = 0.5 * s.total_span;
+					if (ax >= sh_half && ax <= tip_half)
+					{
+						double u = (ax - sh_half) / math::max(tip_half - sh_half, 1e-4);
+						double arm_r = 0.5 * expected_arm_diam(u) * arm_scale;
+						double dy_m = math::abs(t - arm_mid_t) * s.height_m;
+						if (dy_m <= arm_r) hit = true;
+					}
+				}
+			}
+			else
+			{
+				double u = (t - s.neck_t) / math::max(1.0 - s.neck_t, 1e-4);
+				double yn = u * 2.0 - 1.0;
+				double oval_r = 0.5 * s.head_w * math::sqrt(math::max(0.0, 1.0 - yn * yn));
+				double r_head = u < 0.08 ? math::max(oval_r, 0.5 * s.neck_w) : oval_r;
+				if (ax <= r_head) hit = true;
+			}
+
+			if (hit) put_px(buf, s.w, s.h, x, y, 212, 178, 158, 255);
+		}
+	}
+	return buf;
+}
+
+fn void measure_selector_x_span(PolyMesh* m, FaceSelector sel, bool right_side, double* out_cx, double* out_span_x) => @pool()
+{
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	Aabb3d box;
+	foreach (fi : faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			Vec3d v = m.verts[vi];
+			if (right_side ? v.x > 0.0 : v.x < 0.0) box.expand(v);
+		}
+	}
+	test::eq(box.valid, true);
+	*out_cx = box.center().x;
+	*out_span_x = box.size().x;
+}
+
+fn void measure_limb_y_extent_at_x(PolyMesh* m, FaceSelector sel, double x_min, double x_max, double* out_cy, double* out_dy) => @pool()
+{
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	double min_y = double::max;
+	double max_y = -double::max;
+	sz hits = 0;
+	foreach (fi : faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			Vec3d v = m.verts[vi];
+			if (v.x >= x_min && v.x <= x_max)
+			{
+				if (v.y < min_y) min_y = v.y;
+				if (v.y > max_y) max_y = v.y;
+				hits++;
+			}
+		}
+	}
+	test::gt(hits, (sz)0);
+	*out_cy = 0.5 * (min_y + max_y);
+	*out_dy = max_y - min_y;
+}
+
+fn void assert_right_eyeball_inside_socket(PolyMesh* base, PolyMesh* traced) => @pool()
+{
+	List {sz} eye_faces = mesh::select_faces(traced, mesh::make_tag_selector("eye_*")!!, tmem);
+	List {sz} lid_faces = mesh::select_faces(traced, mesh::make_tag_selector("eyelids")!!, tmem);
+	List {sz} face_faces = mesh::select_faces(traced, mesh::make_tag_selector("face")!!, tmem);
+	test::gt(eye_faces.len(), (sz)0);
+	test::gt(lid_faces.len(), (sz)0);
+
+	Aabb3d base_eye_box;
+	foreach (fi : mesh::select_faces(base, mesh::make_tag_selector("eye_*")!!, tmem))
+	{
+		foreach (vi : base.face_indices(fi))
+		{
+			Vec3d v = base.verts[vi];
+			if (v.x > 0.0) base_eye_box.expand(v);
+		}
+	}
+	Aabb3d eye_box;
+	foreach (fi : eye_faces)
+	{
+		foreach (vi : traced.face_indices(fi))
+		{
+			Vec3d v = traced.verts[vi];
+			if (v.x > 0.0) eye_box.expand(v);
+		}
+	}
+	test::eq(base_eye_box.valid, true);
+	test::eq(eye_box.valid, true);
+	Vec3d eye_c = eye_box.center();
+	Vec3d base_sz = base_eye_box.size();
+	Vec3d eye_sz = eye_box.size();
+	double r_ball = 0.5 * math::max(eye_sz.x, math::max(eye_sz.y, eye_sz.z));
+
+	// Eyeball preserves its exact uniform aspect ratio (never stretched non-uniformly by head X/Z scaling).
+	test::eq_approx(eye_sz.x / eye_sz.y, base_sz.x / base_sz.y, delta: 1e-6);
+	test::eq_approx(eye_sz.z / eye_sz.y, base_sz.z / base_sz.y, delta: 1e-6);
+
+	Aabb3d lid_box;
+	double min_lid_dist = double::max;
+	foreach (fi : lid_faces)
+	{
+		foreach (vi : traced.face_indices(fi))
+		{
+			Vec3d v = traced.verts[vi];
+			if (v.x <= 0.0) continue;
+			lid_box.expand(v);
+			Vec3d d = v - eye_c;
+			double dist = math::sqrt(d.dot(d));
+			if (dist < min_lid_dist) min_lid_dist = dist;
+		}
+	}
+	test::eq(lid_box.valid, true);
+	test::gt(min_lid_dist, r_ball * 1.00);
+
+	Vec3d lid_c = lid_box.center();
+	test::lt(math::abs(eye_c.x - lid_c.x), 0.008);
+	test::lt(math::abs(eye_c.y - lid_c.y), 0.008);
+
+	double min_face_dist = double::max;
+	foreach (fi : face_faces)
+	{
+		foreach (vi : traced.face_indices(fi))
+		{
+			Vec3d v = traced.verts[vi];
+			if (v.x <= 0.0) continue;
+			Vec3d d = v - eye_c;
+			double dist = math::sqrt(d.dot(d));
+			if (dist < min_face_dist) min_face_dist = dist;
+		}
+	}
+	test::gt(min_face_dist, r_ball * 1.02);
+}
+
 module kiln::turnaround_test @test;
 
+import std::collections::list;
 import std::core::mem::allocators;
 import std::core::test;
 import std::io::file;
@@ -495,8 +687,16 @@ fn void test_turnaround_jrpg_tpose_alpha_and_dark_backdrop()
 		// Verify single-leg diameter and single-arm vertical diameter profiles.
 		test::eq_approx(a.leg_diam_m[0], 0.112, delta: 0.012);
 		test::eq_approx(a.leg_diam_m[32], 0.050, delta: 0.010);
+		test::eq_approx(a.leg_cx_m[0], 0.078, delta: 0.008);
+		test::eq_approx(a.leg_cx_m[32], 0.070, delta: 0.008);
+		test::eq_approx(a.leg_depth_m[0], 0.132, delta: 0.012);
+		test::eq_approx(a.leg_depth_m[32], 0.062, delta: 0.010);
 		test::eq_approx(a.arm_diam_m[0], 0.086, delta: 0.015);
 		test::eq_approx(a.arm_diam_m[32], 0.044, delta: 0.010);
+		double expected_arm_y = 0.5 * (spec.armpit_t + spec.shoulder_t) * spec.height_m;
+		test::eq_approx(a.arm_cy_m[0], expected_arm_y, delta: 0.015);
+		test::eq_approx(a.arm_cy_m[16], expected_arm_y, delta: 0.015);
+		test::eq_approx(a.arm_cy_m[32], expected_arm_y, delta: 0.015);
 
 		// Verify side-view waist depth & forward S-curve Z shift.
 		double u_waist = (spec.waist_t - a.crotch_t) / (a.shoulder_t - a.crotch_t);
@@ -721,6 +921,339 @@ fn void test_turnaround_report_dsl_files_and_errors()
 		test::@error(
 			mesh::op_fit_silhouette_rgba(&body.mesh, mesh::make_tag_selector("missing_tag")!!, front, spec.w, spec.h),
 			mesh::INVALID_SILHOUETTE_ARGS);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_turnaround_limb_centerlines_and_pin_ends()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		// Verify A-pose arm Y slope and front-only leg depth fallback + wide-stance leg_cx_m.
+		char[] apose = kiln_turnaround_test_helpers::make_apose_with_hair_rgba(512, 512, &tracker);
+		defer alloc::free(&tracker, apose);
+		TurnaroundAnalysis ap = mesh::analyze_turnaround_rgba(apose, 512, 512, {}, 0, 0, 1.65)!!;
+		test::gt(ap.arm_cy_m[0], ap.arm_cy_m[16]);
+		test::gt(ap.arm_cy_m[16], ap.arm_cy_m[32]);
+		test::gt(ap.arm_cy_m[0] - ap.arm_cy_m[32], 0.14);
+		test::eq_approx(ap.leg_cx_m[16], 0.085, delta: 0.010);
+		test::eq_approx(ap.leg_depth_m[16], ap.leg_diam_m[16] * 1.08, delta: 1e-4);
+
+		// Verify pin_ends=true keeps pelvis bottom and chest top boundary rings smoothly welded with zero step.
+		SynthMannequinSpec spec = kiln_turnaround_test_helpers::default_jrpg_spec();
+		char[] front = kiln_turnaround_test_helpers::make_front_tpose_rgba(&spec, &tracker);
+		defer alloc::free(&tracker, front);
+		char[] side = kiln_turnaround_test_helpers::make_side_profile_rgba(&spec, &tracker);
+		defer alloc::free(&tracker, side);
+
+		HumanoidBaseParams hp = mesh::default_humanoid_base_params();
+		hp.height = spec.height_m;
+		hp.head_scale = 1.50;
+		hp.pose = TPOSE;
+		hp.subdivs = 1;
+		hp.shoulder_w = 0.44;
+		hp.waist_w = 0.30;
+		hp.hip_w = 0.36;
+
+		PolyMesh base = mesh::build_humanoid_base(hp, &tracker)!!;
+		defer base.free();
+
+		FaceSelector sel_torso = mesh::make_tag_selector("pelvis|abdomen|chest")!!;
+		PolyMesh unpinned = mesh::op_fit_silhouette_rgba(
+			&base, sel_torso,
+			front, spec.w, spec.h,
+			side, spec.w, spec.h,
+			feather: 0.04, subdivs: 0, allocator: &tracker, pin_ends: false)!!;
+		defer unpinned.free();
+
+		PolyMesh pinned = mesh::op_fit_silhouette_rgba(
+			&base, sel_torso,
+			front, spec.w, spec.h,
+			side, spec.w, spec.h,
+			feather: 0.04, subdivs: 0, allocator: &tracker, pin_ends: true)!!;
+		defer pinned.free();
+
+		MeshInvariants inv = mesh::check_invariants(&pinned);
+		test::eq(inv.ok, true);
+		test::eq(inv.watertight, true);
+		test::eq(inv.boundary_edges, (sz)0);
+		test::eq(inv.non_manifold_edges, (sz)0);
+		test::eq(inv.consistent_winding, true);
+
+		Aabb3d torso_box = mesh::region_aabb(&base, sel_torso);
+		List {sz} torso_faces = mesh::select_faces(&base, sel_torso, &tracker);
+		defer torso_faces.free();
+		bool[] in_torso = alloc::new_array(&tracker, bool, base.verts.len());
+		defer alloc::free(&tracker, in_torso);
+		foreach (fi : torso_faces)
+		{
+			foreach (vi : base.face_indices(fi)) in_torso[vi] = true;
+		}
+
+		double max_pin_bot_jump = 0.0;
+		double max_pin_top_jump = 0.0;
+		double max_unpin_top_jump = 0.0;
+		for (sz vi = 0; vi < base.verts.len(); vi++)
+		{
+			if (!in_torso[vi]) continue;
+			Vec3d b = base.verts[vi];
+			Vec3d p_disp = pinned.verts[vi] - b;
+			Vec3d u_disp = unpinned.verts[vi] - b;
+			double d_pin = math::sqrt(p_disp.dot(p_disp));
+			double d_unpin = math::sqrt(u_disp.dot(u_disp));
+			if (b.y <= torso_box.min.y + 1e-7 && d_pin > max_pin_bot_jump) max_pin_bot_jump = d_pin;
+			if (b.y >= torso_box.max.y - 1e-7)
+			{
+				if (d_pin > max_pin_top_jump) max_pin_top_jump = d_pin;
+				if (d_unpin > max_unpin_top_jump) max_unpin_top_jump = d_unpin;
+			}
+		}
+		test::lt(max_pin_bot_jump, 1e-7);
+		test::lt(max_pin_top_jump, 1e-7);
+		test::gt(max_unpin_top_jump, 0.01);
+
+		// Interior waist still fits the target accurately when pin_ends=true.
+		double waist_wx;
+		double waist_wz;
+		double waist_cz;
+		kiln_turnaround_test_helpers::measure_mesh_cross_section_at_y(
+			&pinned, sel_torso, spec.waist_t * base.aabb().size().y, &waist_wx, &waist_wz, &waist_cz);
+		test::lt(math::abs(waist_wx - spec.waist_w), 0.008);
+		test::lt(math::abs(waist_wz - spec.side_waist_d), 0.008);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_turnaround_trace_whole_body_and_eyeballs()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		SynthMannequinSpec spec = kiln_turnaround_test_helpers::default_jrpg_spec();
+		spec.height_m = 1.60;
+		spec.waist_w = 0.200;
+		spec.hip_w = 0.295;
+		spec.shoulder_w = 0.340;
+		spec.armpit_t = 0.725;
+		spec.shoulder_t = 0.785;
+		spec.neck_t = 0.815;
+		spec.head_w = 0.210;
+		spec.side_head_d = 0.215;
+
+		double target_leg_cx_top = 0.088;
+		double target_leg_cx_ank = 0.125;
+		double target_leg_scale = 0.85;
+		double target_arm_scale = 0.85;
+		double target_arm_mid_t = 0.755;
+
+		char[] front = kiln_turnaround_test_helpers::make_custom_tpose_rgba(
+			&spec, target_leg_cx_top, target_leg_cx_ank, target_leg_scale, target_arm_scale, target_arm_mid_t, &tracker);
+		defer alloc::free(&tracker, front);
+		char[] side = kiln_turnaround_test_helpers::make_side_profile_rgba(&spec, &tracker);
+		defer alloc::free(&tracker, side);
+
+		TurnaroundAnalysis ref_a = mesh::analyze_turnaround_rgba(
+			front, spec.w, spec.h,
+			side, spec.w, spec.h,
+			spec.height_m)!!;
+		test::eq_approx(ref_a.leg_cx_m[32], target_leg_cx_ank, delta: 0.010);
+
+		HumanoidBaseParams hp = mesh::default_humanoid_base_params();
+		hp.height = spec.height_m;
+		hp.head_scale = 1.40;
+		hp.pose = TPOSE;
+		hp.subdivs = 1;
+		hp.shoulder_w = 0.44;
+		hp.waist_w = 0.31;
+		hp.hip_w = 0.36;
+		hp.limb_thick = 1.25;
+		hp.hip_spacing = 0.82;
+		hp.head.include_eyes = true;
+		hp.head.head_w = 0.88;
+		hp.head.head_d = 0.88;
+
+		PolyMesh base = mesh::build_humanoid_base(hp, &tracker)!!;
+		defer base.free();
+
+		PolyMesh traced = mesh::op_trace_turnaround_rgba(
+			&base, front, spec.w, spec.h,
+			side, spec.w, spec.h,
+			strength: 1.0, smooth_iters: 2, allocator: &tracker)!!;
+		defer traced.free();
+
+		MeshInvariants inv = mesh::check_invariants(&traced);
+		test::eq(inv.ok, true);
+		test::eq(inv.watertight, true);
+		test::eq(inv.boundary_edges, (sz)0);
+		test::eq(inv.non_manifold_edges, (sz)0);
+		test::eq(inv.consistent_winding, true);
+		test::eq(inv.nan_verts, (sz)0);
+		test::eq(inv.degenerate_faces, (sz)0);
+		test::gt(inv.volume, 0.0);
+
+		// Grounding and X=0 symmetry preserved.
+		Aabb3d base_box = base.aabb();
+		Aabb3d traced_box = traced.aabb();
+		test::eq_approx(traced_box.min.y, base_box.min.y, delta: 1e-6);
+		test::eq_approx(traced_box.min.x + traced_box.max.x, 0.0, delta: 1e-5);
+
+		// Eyeballs stay spherical and centered inside orbital sockets with zero cheek/lid poke-through.
+		kiln_turnaround_test_helpers::assert_right_eyeball_inside_socket(&base, &traced);
+
+		// Torso waist moves closer to target width/depth/S-curve shift.
+		FaceSelector sel_torso = mesh::make_tag_selector("pelvis|abdomen|chest")!!;
+		double y_waist = spec.waist_t * spec.height_m;
+		double bw_x;
+		double bw_z;
+		double bw_cz;
+		double tw_x;
+		double tw_z;
+		double tw_cz;
+		kiln_turnaround_test_helpers::measure_mesh_cross_section_at_y(&base, sel_torso, y_waist, &bw_x, &bw_z, &bw_cz);
+		kiln_turnaround_test_helpers::measure_mesh_cross_section_at_y(&traced, sel_torso, y_waist, &tw_x, &tw_z, &tw_cz);
+		test::lt(math::abs(tw_x - spec.waist_w), math::abs(bw_x - spec.waist_w) * 0.35);
+		test::lt(math::abs(tw_z - spec.side_waist_d), 0.014);
+		test::lt(math::abs(tw_cz - spec.side_waist_cz), 0.012);
+
+		// Leg thickness & ankle/foot X stance move closer to target without shearing the foot.
+		FaceSelector sel_shin = mesh::make_tag_selector("shin")!!;
+		FaceSelector sel_foot = mesh::make_tag_selector("foot")!!;
+		double b_calf_wx;
+		double b_calf_wz;
+		double b_calf_cz;
+		double t_calf_wx;
+		double t_calf_wz;
+		double t_calf_cz;
+		// Select right leg only around mid-calf height (`~0.20 * H`).
+		double y_calf = 0.20 * spec.height_m;
+		kiln_turnaround_test_helpers::measure_mesh_cross_section_at_y(&base, sel_shin, y_calf, &b_calf_wx, &b_calf_wz, &b_calf_cz);
+		kiln_turnaround_test_helpers::measure_mesh_cross_section_at_y(&traced, sel_shin, y_calf, &t_calf_wx, &t_calf_wz, &t_calf_cz);
+		double b_foot_cx;
+		double b_foot_sx;
+		double t_foot_cx;
+		double t_foot_sx;
+		kiln_turnaround_test_helpers::measure_selector_x_span(&base, sel_foot, true, &b_foot_cx, &b_foot_sx);
+		kiln_turnaround_test_helpers::measure_selector_x_span(&traced, sel_foot, true, &t_foot_cx, &t_foot_sx);
+		test::lt(math::abs(t_foot_cx - ref_a.leg_cx_m[32]), math::abs(b_foot_cx - ref_a.leg_cx_m[32]) * 0.4);
+		test::lt(t_calf_wz, b_calf_wz);
+		test::lt(math::abs(t_foot_sx - b_foot_sx), 0.010);
+
+		// Arm thickness and Y height move closer to target.
+		FaceSelector sel_arm = mesh::make_tag_selector("upper_arm|forearm")!!;
+		FaceSelector sel_hand = mesh::make_tag_selector("wrist|palm")!!;
+		double b_arm_cy;
+		double b_arm_dy;
+		double t_arm_cy;
+		double t_arm_dy;
+		kiln_turnaround_test_helpers::measure_limb_y_extent_at_x(&base, sel_arm, 0.42, 0.62, &b_arm_cy, &b_arm_dy);
+		kiln_turnaround_test_helpers::measure_limb_y_extent_at_x(&traced, sel_arm, 0.42, 0.62, &t_arm_cy, &t_arm_dy);
+		test::lt(t_arm_dy, b_arm_dy);
+		test::lt(math::abs(t_arm_cy - ref_a.arm_cy_m[24]), math::abs(b_arm_cy - ref_a.arm_cy_m[24]) * 0.45);
+		Aabb3d b_hand_box = mesh::region_aabb(&base, sel_hand);
+		Aabb3d t_hand_box = mesh::region_aabb(&traced, sel_hand);
+		test::lt(math::abs(t_hand_box.center().y - ref_a.arm_cy_m[32]), math::abs(b_hand_box.center().y - ref_a.arm_cy_m[32]) * 0.35);
+
+		// Head width expands gently toward wider reference skull.
+		FaceSelector sel_head = mesh::make_tag_selector("face|scalp")!!;
+		Aabb3d b_hbox = mesh::region_aabb(&base, sel_head);
+		Aabb3d t_hbox = mesh::region_aabb(&traced, sel_head);
+		test::gt(t_hbox.size().x, b_hbox.size().x * 1.05);
+
+		// Front-only trace, strength=0.0 clone, file wrapper, untagged fallback, and error validation.
+		PolyMesh traced_front = mesh::op_trace_turnaround_rgba(
+			&base, front, spec.w, spec.h, {}, 0, 0, strength: 1.0, smooth_iters: 2, allocator: &tracker)!!;
+		defer traced_front.free();
+		test::eq(mesh::check_invariants(&traced_front).ok, true);
+		kiln_turnaround_test_helpers::assert_right_eyeball_inside_socket(&base, &traced_front);
+
+		PolyMesh cloned = mesh::op_trace_turnaround_rgba(
+			&base, front, spec.w, spec.h, side, spec.w, spec.h, strength: 0.0, smooth_iters: 2, allocator: &tracker)!!;
+		defer cloned.free();
+		test::eq(cloned.verts.len(), base.verts.len());
+		test::eq_approx(cloned.verts[0].x, base.verts[0].x, delta: 1e-12);
+		test::eq_approx(cloned.verts[0].y, base.verts[0].y, delta: 1e-12);
+
+		String front_path = "/tmp/kiln_trace_test_front.png";
+		String side_path = "/tmp/kiln_trace_test_side.png";
+		image::Image fimg = { .width = spec.w, .height = spec.h, .bit_depth = 8, .format = RGBA, .pixels = front };
+		image::Image simg = { .width = spec.w, .height = spec.h, .bit_depth = 8, .format = RGBA, .pixels = side };
+		image::png::save_file(&fimg, front_path)!!;
+		image::png::save_file(&simg, side_path)!!;
+		defer (void)file::delete(front_path);
+		defer (void)file::delete(side_path);
+
+		PolyMesh file_traced = mesh::op_trace_turnaround_files(&base, front_path, side_path, 0.85, 2, &tracker)!!;
+		defer file_traced.free();
+		test::eq(mesh::check_invariants(&file_traced).ok, true);
+
+		// Shrinking head width & depth (`scale_x < 1`, `scale_z < 1`) must also keep eyeballs cleanly inside sockets.
+		SynthMannequinSpec narrow_spec = spec;
+		narrow_spec.head_w = 0.145;
+		narrow_spec.side_head_d = 0.145;
+		char[] narrow_front = kiln_turnaround_test_helpers::make_custom_tpose_rgba(
+			&narrow_spec, 0.075, 0.068, 0.78, 0.80, 0.74, &tracker);
+		defer alloc::free(&tracker, narrow_front);
+		char[] narrow_side = kiln_turnaround_test_helpers::make_side_profile_rgba(&narrow_spec, &tracker);
+		defer alloc::free(&tracker, narrow_side);
+
+		HumanoidBaseParams wide_head_hp = hp;
+		wide_head_hp.head.head_w = 1.25;
+		wide_head_hp.head.head_d = 1.25;
+		PolyMesh wide_head_base = mesh::build_humanoid_base(wide_head_hp, &tracker)!!;
+		defer wide_head_base.free();
+		PolyMesh narrow_traced = mesh::op_trace_turnaround_rgba(
+			&wide_head_base, narrow_front, narrow_spec.w, narrow_spec.h,
+			narrow_side, narrow_spec.w, narrow_spec.h,
+			strength: 1.0, smooth_iters: 2, allocator: &tracker)!!;
+		defer narrow_traced.free();
+		test::eq(mesh::check_invariants(&narrow_traced).ok, true);
+		kiln_turnaround_test_helpers::assert_right_eyeball_inside_socket(&wide_head_base, &narrow_traced);
+		test::lt(mesh::region_aabb(&narrow_traced, sel_head).size().x, mesh::region_aabb(&wide_head_base, sel_head).size().x * 0.92);
+
+		// A-pose mesh, subdivs=0, strength=1.35, smooth_iters=4, and include_eyes=false stay watertight 2-manifold.
+		HumanoidBaseParams apose_hp = hp;
+		apose_hp.pose = APOSE;
+		apose_hp.subdivs = 0;
+		apose_hp.head.include_eyes = false;
+		PolyMesh apose_base = mesh::build_humanoid_base(apose_hp, &tracker)!!;
+		defer apose_base.free();
+		char[] apose_front = kiln_turnaround_test_helpers::make_apose_with_hair_rgba(512, 512, &tracker);
+		defer alloc::free(&tracker, apose_front);
+		PolyMesh apose_traced = mesh::op_trace_turnaround_rgba(
+			&apose_base, apose_front, 512, 512, {}, 0, 0,
+			strength: 1.35, smooth_iters: 4, allocator: &tracker)!!;
+		defer apose_traced.free();
+		MeshInvariants ap_inv = mesh::check_invariants(&apose_traced);
+		test::eq(ap_inv.ok, true);
+		test::eq(ap_inv.watertight, true);
+		test::eq(ap_inv.non_manifold_edges, (sz)0);
+		test::eq(ap_inv.consistent_winding, true);
+
+		// Untagged mesh fallback path.
+		PolyMesh box_src = mesh::prim_box(0.4, 1.6, 0.3, &tracker)!!;
+		defer box_src.free();
+		mesh::op_ground(&box_src, 0.0);
+		PolyMesh box_sub = mesh::op_subdivide_linear(&box_src, 2, &tracker)!!;
+		defer box_sub.free();
+		PolyMesh box_traced = mesh::op_trace_turnaround_rgba(
+			&box_sub, front, spec.w, spec.h, {}, 0, 0, strength: 1.0, smooth_iters: 1, allocator: &tracker)!!;
+		defer box_traced.free();
+		test::eq(mesh::check_invariants(&box_traced).ok, true);
+
+		test::@error(mesh::op_trace_turnaround_rgba(&base, front, spec.w, spec.h, {}, 0, 0, -0.1, 2), mesh::INVALID_SILHOUETTE_ARGS);
+		test::@error(mesh::op_trace_turnaround_rgba(&base, front, spec.w, spec.h, {}, 0, 0, 1.6, 2), mesh::INVALID_SILHOUETTE_ARGS);
+		test::@error(mesh::op_trace_turnaround_rgba(&base, front, spec.w, spec.h, {}, 0, 0, 1.0, -1), mesh::INVALID_SILHOUETTE_ARGS);
+		test::@error(mesh::op_trace_turnaround_rgba(&base, front, spec.w, spec.h, {}, 0, 0, 1.0, 13), mesh::INVALID_SILHOUETTE_ARGS);
+		test::@error(mesh::op_trace_turnaround_files(&base, "/tmp/kiln_missing_trace_999.png"), mesh::INVALID_TURNAROUND_IMAGE);
 	}
 
 	test::eq(tracker.has_leaks(), false);

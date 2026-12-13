@@ -86,6 +86,84 @@ fn void write_slim_turnaround_front_png(String path, uint w = 256, uint h = 256)
 	image::png::save_file(&img, path)!!;
 }
 
+<* Write a synthetic side T-pose turnaround PNG matching `write_slim_turnaround_front_png`. *>
+fn void write_slim_turnaround_side_png(String path, uint w = 256, uint h = 256)
+{
+	char[] px = alloc::new_array(mem, char, (sz)w * (sz)h * 4);
+	defer alloc::free(mem, px);
+
+	double height_m = 1.56;
+	double px_per_m = 140.0;
+	double y_bot = 0.5 * (double)h + 0.5 * height_m * px_per_m;
+	double cx = 0.5 * (double)w;
+
+	for (uint y = 0; y < h; y++)
+	{
+		double t = (y_bot - ((double)y + 0.5)) / (height_m * px_per_m);
+		for (uint x = 0; x < w; x++)
+		{
+			double zm = ((double)x + 0.5 - cx) / px_per_m;
+			bool fg = false;
+			if (t >= 0.0 && t <= 1.0)
+			{
+				if (t < 0.04)
+				{
+					fg = zm >= -0.05 && zm <= 0.15;
+				}
+				else if (t < 0.44)
+				{
+					fg = math::abs(zm) <= 0.046;
+				}
+				else if (t < 0.78)
+				{
+					double half_d;
+					double cz = 0.0;
+					if (t < 0.58)
+					{
+						double u = (t - 0.44) / 0.14;
+						half_d = 0.5 * (0.20 - 0.06 * u);
+						cz = 0.015 * u;
+					}
+					else
+					{
+						double u = (t - 0.58) / 0.20;
+						half_d = 0.5 * (0.14 + 0.06 * u);
+						cz = 0.015 * (1.0 - 0.5 * u);
+					}
+					fg = math::abs(zm - cz) <= half_d;
+				}
+				else if (t < 0.82)
+				{
+					fg = math::abs(zm) <= 0.042;
+				}
+				else
+				{
+					double u = (t - 0.82) / 0.18;
+					double r = math::sqrt(math::max(1.0 - (2.0 * u - 1.0) * (2.0 * u - 1.0), 0.0));
+					fg = math::abs(zm - 0.008) <= 0.105 * r;
+				}
+			}
+			sz o = ((sz)y * (sz)w + (sz)x) * 4;
+			if (fg)
+			{
+				px[o + 0] = 200;
+				px[o + 1] = 200;
+				px[o + 2] = 210;
+				px[o + 3] = 255;
+			}
+		}
+	}
+
+	image::Image img = {
+		.width = w,
+		.height = h,
+		.bit_depth = 8,
+		.format = RGBA,
+		.pixels = px,
+	};
+	image::png::save_file(&img, path)!!;
+}
+
 <* Write an RGBA relief PNG with a bright peak at center and darker background. *>
 fn void write_center_bump_png(String path, uint w = 32, uint h = 32)
 {
@@ -160,9 +238,48 @@ fn sz count_tagged_faces(PolyMesh* m, String pattern)
 	};
 }
 
+<* Measure X and Z span of torso vertices in `[y_center - half_h, y_center + half_h]`. *>
+fn void band_xz_span(PolyMesh* m, double y_center, double half_h, double* out_wx, double* out_wz)
+{
+	double min_x = double::max;
+	double max_x = -double::max;
+	double min_z = double::max;
+	double max_z = -double::max;
+	foreach (v : m.verts)
+	{
+		if (math::abs(v.y - y_center) > half_h) continue;
+		if (v.x < min_x) min_x = v.x;
+		if (v.x > max_x) max_x = v.x;
+		if (v.z < min_z) min_z = v.z;
+		if (v.z > max_z) max_z = v.z;
+	}
+	*out_wx = max_x - min_x;
+	*out_wz = max_z - min_z;
+}
+
+<* Measure Y and Z span of arm vertices in `[x_center - half_w, x_center + half_w]` with `y > 1.0`. *>
+fn void band_arm_yz_span(PolyMesh* m, double x_center, double half_w, double* out_wy, double* out_wz)
+{
+	double min_y = double::max;
+	double max_y = -double::max;
+	double min_z = double::max;
+	double max_z = -double::max;
+	foreach (v : m.verts)
+	{
+		if (v.y <= 1.0 || math::abs(v.x - x_center) > half_w) continue;
+		if (v.y < min_y) min_y = v.y;
+		if (v.y > max_y) max_y = v.y;
+		if (v.z < min_z) min_z = v.z;
+		if (v.z > max_z) max_z = v.z;
+	}
+	*out_wy = max_y - min_y;
+	*out_wz = max_z - min_z;
+}
+
 <* End-to-end tests for character/anatomy/sculpt/garment `.kiln` DSL builtins and specs. *>
 module kiln::character_dsl_test @test;
 
+import std::collections::list;
 import std::core::mem::allocators;
 import std::core::test;
 import std::io::file;
@@ -1007,6 +1124,261 @@ fitted_direct = fit_silhouette(adult, "%s", faces="pelvis|abdomen|chest")
 		test::eq(sb_err.ok, false);
 		test::gt(sb_err.error.len, (sz)0);
 		sb_err.free();
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_character_dsl_smooth_base_loop_cut_shape_ring_and_trace_turnaround()
+{
+	String front_png = "/tmp/kiln_char_dsl_wave2_front.png";
+	String side_png = "/tmp/kiln_char_dsl_wave2_side.png";
+	kiln_character_dsl_test_helpers::write_slim_turnaround_front_png(front_png);
+	kiln_character_dsl_test_helpers::write_slim_turnaround_side_png(side_png);
+	defer (void)file::delete(front_png);
+	defer (void)file::delete(side_png);
+
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script = string::tformat(
+`import "std/anatomy.kiln"
+
+# 1. Smooth neutral anatomy (muscle_tone=0.0) and smooth_base helper + character_humanoid forwarding
+neutral = humanoid_base(height=1.80, pose="tpose", muscle_tone=0.0)
+muscular = humanoid_base(height=1.80, pose="tpose", muscle_tone=0.95)
+sb = smooth_base(height=1.50, pose="tpose")
+sb_equiv = humanoid_base(height=1.50, pose="tpose", style="anime", head_scale=1.0, muscle_tone=0.0, subdivs=1)
+char_smooth = character_humanoid(height=1.50, pose="tpose", muscle_tone=0.0)
+auto_tone = humanoid_base(archetype="jrpg", muscle_tone="auto")
+
+# 2. Blender Ctrl+R loop_cut (vertical torso, mirrored X-axis forearms, string dir, direct call, tagged shins)
+waist_cut = neutral | loop_cut(at=(0.0, 0.95, 0.0), dir=y, cuts=3, smooth=true)
+arm_cut = neutral | loop_cut(at=(0.45, 1.38, 0.0), dir=(1, 0, 0), cuts=2, mirror_x=true)
+shin_cut = loop_cut(neutral, (0.11, 0.30, 0.0), "y", 2, slide=0.15, mirror_x=true, faces=by_tag("shin"))
+
+# 3. Proportional ring shaping (shape_ring): slim waist + mirrored forearm & calf shaping
+slim_waist = waist_cut | shape_ring(at=(0.0, 1.05, 0.0), scale=(0.88, 0.90), radius=0.14, smooth=2)
+thick_arms = arm_cut | shape_ring(at=(0.45, 1.38, 0.0), scale=1.15, axis="auto", radius=0.10, smooth=2, mirror_x=true)
+calf_shift = shape_ring(shin_cut, (0.11, 0.30, 0.0), (1.12, 1.14), 0.12, shift=(0.0, 0.0, -0.008), axis=auto, mirror_x=true, faces="shin")
+
+# 4. fit_silhouette(..., pin_ends=true) vs unpinned + whole-body trace_turnaround
+wide_tpose = humanoid_base(height=1.56, pose="tpose", shoulder_w=0.44, waist_w=0.31, hip_w=0.36, limb_thick=1.22, muscle_tone=0.0)
+fit_unpinned = wide_tpose | fit_silhouette(by_tag("pelvis|abdomen|chest"), "%s", side="%s", pin_ends=false)
+fit_pinned = wide_tpose | fit_silhouette(by_tag("pelvis|abdomen|chest"), "%s", side="%s", pin_ends=true)
+traced = wide_tpose | trace_turnaround("%s", side="%s", strength=1.0, smooth=2)
+traced_direct = trace_turnaround(wide_tpose, "%s")
+traced_zero = wide_tpose | trace_turnaround("%s", strength=0.0)
+`, front_png, side_png, front_png, side_png, front_png, side_png, front_png, front_png);
+
+		EvalResult res = ev.eval(script);
+		defer res.free();
+		assert(res.ok, "wave2 character DSL script failed: %s", res.error);
+		test::eq(res.warnings.len(), (sz)0);
+
+		String[*] parts = {
+			"neutral", "muscular", "sb", "sb_equiv", "char_smooth", "auto_tone",
+			"waist_cut", "arm_cut", "shin_cut",
+			"slim_waist", "thick_arms", "calf_shift",
+			"wide_tpose", "fit_unpinned", "fit_pinned",
+			"traced", "traced_direct", "traced_zero"
+		};
+		foreach (pname : parts)
+		{
+			ScenePart* sp = ev.scene.find_part(pname)!!;
+			MeshInvariants inv = mesh::check_invariants(&sp.mesh);
+			test::eq(inv.ok, true);
+			test::eq(inv.watertight, true);
+			test::eq(inv.consistent_winding, true);
+			test::eq(inv.non_manifold_edges, (sz)0);
+			test::eq(inv.nan_verts, (sz)0);
+			test::eq(inv.degenerate_faces, (sz)0);
+			test::gt(inv.volume, 0.0);
+		}
+
+		// Verify smooth_base(height=1.50) matches humanoid_base(muscle_tone=0.0) and character_humanoid(muscle_tone=0.0).
+		PolyMesh* m_sb = &ev.scene.find_part("sb")!!.mesh;
+		PolyMesh* m_sb_eq = &ev.scene.find_part("sb_equiv")!!.mesh;
+		PolyMesh* m_char = &ev.scene.find_part("char_smooth")!!.mesh;
+		test::eq_approx(m_sb.aabb().size().y, 1.50, delta: 0.01);
+		test::eq_approx(m_char.aabb().size().y, 1.50, delta: 0.01);
+		test::eq(m_sb.verts.len(), m_sb_eq.verts.len());
+		test::eq(m_sb.faces.len(), m_sb_eq.faces.len());
+
+		// muscle_tone=0.0 vs muscle_tone=0.95 changes limb/torso musculature noticeably.
+		PolyMesh* m_neutral = &ev.scene.find_part("neutral")!!.mesh;
+		PolyMesh* m_muscular = &ev.scene.find_part("muscular")!!.mesh;
+		double diff_sum = 0.0;
+		for (sz vi = 0; vi < m_neutral.verts.len(); vi++)
+		{
+			Vec3d d = m_muscular.verts[vi] - m_neutral.verts[vi];
+			diff_sum += d.dot(d);
+		}
+		test::gt(diff_sum, 0.005);
+
+		// Verify loop_cut added rings and preserved X symmetry.
+		PolyMesh* m_waist = &ev.scene.find_part("waist_cut")!!.mesh;
+		PolyMesh* m_arm = &ev.scene.find_part("arm_cut")!!.mesh;
+		PolyMesh* m_shin = &ev.scene.find_part("shin_cut")!!.mesh;
+		test::gt(m_waist.faces.len(), m_neutral.faces.len() + 20);
+		test::gt(m_arm.faces.len(), m_neutral.faces.len() + 20);
+		test::gt(m_shin.faces.len(), m_neutral.faces.len() + 10);
+		Aabb3d arm_box = m_arm.aabb();
+		test::eq_approx(arm_box.min.x + arm_box.max.x, 0.0, delta: 1e-6);
+
+		// Verify shape_ring slimmed waist and thickened mirrored arms symmetrically.
+		PolyMesh* m_slim = &ev.scene.find_part("slim_waist")!!.mesh;
+		double wb_x;
+		double wb_z;
+		double wa_x;
+		double wa_z;
+		kiln_character_dsl_test_helpers::band_xz_span(m_waist, 1.05, 0.03, &wb_x, &wb_z);
+		kiln_character_dsl_test_helpers::band_xz_span(m_slim, 1.05, 0.03, &wa_x, &wa_z);
+		test::lt(wa_x, wb_x * 0.92);
+		test::lt(wa_z, wb_z * 0.93);
+
+		PolyMesh* m_tarms = &ev.scene.find_part("thick_arms")!!.mesh;
+		double ab_y;
+		double ab_z;
+		double aa_y;
+		double aa_z;
+		double aa_ly;
+		double aa_lz;
+		kiln_character_dsl_test_helpers::band_arm_yz_span(m_arm, 0.45, 0.03, &ab_y, &ab_z);
+		kiln_character_dsl_test_helpers::band_arm_yz_span(m_tarms, 0.45, 0.03, &aa_y, &aa_z);
+		kiln_character_dsl_test_helpers::band_arm_yz_span(m_tarms, -0.45, 0.03, &aa_ly, &aa_lz);
+		test::gt(aa_y, ab_y * 1.10);
+		test::gt(aa_z, ab_z * 1.10);
+		test::eq_approx(aa_ly, aa_y, delta: 1e-6);
+		test::eq_approx(aa_lz, aa_z, delta: 1e-6);
+		test::eq_approx(m_tarms.aabb().min.x + m_tarms.aabb().max.x, 0.0, delta: 1e-6);
+
+		PolyMesh* m_calf = &ev.scene.find_part("calf_shift")!!.mesh;
+		Aabb3d shin_b0 = mesh::region_aabb(m_shin, mesh::make_tag_selector("shin")!!);
+		Aabb3d shin_b1 = mesh::region_aabb(m_calf, mesh::make_tag_selector("shin")!!);
+		test::lt(shin_b1.min.z, shin_b0.min.z - 0.004);
+		test::eq_approx(m_calf.aabb().min.x + m_calf.aabb().max.x, 0.0, delta: 1e-6);
+
+		// Verify fit_silhouette(pin_ends=true) keeps chest top & pelvis bottom pinned while slimming abdomen.
+		PolyMesh* m_wide = &ev.scene.find_part("wide_tpose")!!.mesh;
+		PolyMesh* m_unpin = &ev.scene.find_part("fit_unpinned")!!.mesh;
+		PolyMesh* m_pin = &ev.scene.find_part("fit_pinned")!!.mesh;
+		FaceSelector torso_sel = mesh::make_tag_selector("pelvis|abdomen|chest")!!;
+		Aabb3d tbox = mesh::region_aabb(m_wide, torso_sel);
+		List {sz} tfaces = mesh::select_faces(m_wide, torso_sel, &tracker);
+		defer tfaces.free();
+		double max_pin_end_jump = 0.0;
+		double max_unpin_end_jump = 0.0;
+		foreach (fi : tfaces)
+		{
+			foreach (vi : m_wide.face_indices(fi))
+			{
+				Vec3d p0 = m_wide.verts[vi];
+				if (p0.y <= tbox.min.y + 1e-7 || p0.y >= tbox.max.y - 1e-7)
+				{
+					Vec3d dp = m_pin.verts[vi] - p0;
+					Vec3d du = m_unpin.verts[vi] - p0;
+					double jp = math::sqrt(dp.dot(dp));
+					double ju = math::sqrt(du.dot(du));
+					if (jp > max_pin_end_jump) max_pin_end_jump = jp;
+					if (ju > max_unpin_end_jump) max_unpin_end_jump = ju;
+				}
+			}
+		}
+		test::lt(max_pin_end_jump, 1e-7);
+		test::gt(max_unpin_end_jump, 0.005);
+		test::lt(
+			mesh::region_aabb(m_pin, mesh::make_tag_selector("abdomen")!!).size().x,
+			mesh::region_aabb(m_wide, mesh::make_tag_selector("abdomen")!!).size().x - 0.04
+		);
+
+		// Verify trace_turnaround slimmed torso/limbs toward PNG, kept eyeballs intact, and strength=0.0 cloned exactly.
+		PolyMesh* m_traced = &ev.scene.find_part("traced")!!.mesh;
+		PolyMesh* m_tzero = &ev.scene.find_part("traced_zero")!!.mesh;
+		test::eq(m_tzero.verts.len(), m_wide.verts.len());
+		test::eq(m_tzero.faces.len(), m_wide.faces.len());
+		test::eq_approx(m_traced.aabb().min.y, m_wide.aabb().min.y, delta: 1e-6);
+		test::eq_approx(m_traced.aabb().min.x + m_traced.aabb().max.x, 0.0, delta: 1e-5);
+		test::lt(
+			mesh::region_aabb(m_traced, mesh::make_tag_selector("abdomen")!!).size().x,
+			mesh::region_aabb(m_wide, mesh::make_tag_selector("abdomen")!!).size().x - 0.04
+		);
+		test::lt(
+			mesh::region_aabb(m_traced, mesh::make_tag_selector("abdomen")!!).size().z,
+			mesh::region_aabb(m_wide, mesh::make_tag_selector("abdomen")!!).size().z - 0.02
+		);
+		test::gt(kiln_character_dsl_test_helpers::count_tagged_faces(m_traced, "eye_iris"), (sz)0);
+
+		// Error rollback cases (invalid bounds, missing args, unknown kwargs, non-quads, bad images).
+		@pool()
+		{
+			String bad_pin = string::tformat(`bad = wide_tpose | fit_silhouette("abdomen", "%s", pin_ends=123)`, front_png);
+			String bad_trace_str = string::tformat(`bad = wide_tpose | trace_turnaround("%s", strength=1.8)`, front_png);
+			String bad_trace_sm = string::tformat(`bad = wide_tpose | trace_turnaround("%s", smooth=13)`, front_png);
+			String bad_trace_kw = string::tformat(`bad = wide_tpose | trace_turnaround("%s", bogus=1)`, front_png);
+			String[*] bad_cases = {
+				`bad = humanoid_base(muscle_tone=-0.1)`,
+				`bad = humanoid_base(muscle_tone=1.2)`,
+				`bad = neutral | loop_cut()`,
+				`bad = neutral | loop_cut(at=(0,0.95,0), dir=(0,0,0))`,
+				`bad = neutral | loop_cut(at=(0,0.95,0), dir="diag")`,
+				`bad = neutral | loop_cut(at=(0,0.95,0), cuts=0)`,
+				`bad = neutral | loop_cut(at=(0,0.95,0), cuts=99)`,
+				`bad = neutral | loop_cut(at=(0,0.95,0), slide=0.95)`,
+				`bad = neutral | loop_cut(at=(0,0.95,0), faces="missing_tag")`,
+				`bad = icosphere(0.5, 1) | loop_cut(at=(0.5,0,0))`,
+				`bad = neutral | loop_cut(at=(0,0.95,0), bogus=1)`,
+				`bad = neutral | shape_ring()`,
+				`bad = neutral | shape_ring(at=(0,1.0,0), scale=0.05)`,
+				`bad = neutral | shape_ring(at=(0,1.0,0), scale=(1.0, 4.5))`,
+				`bad = neutral | shape_ring(at=(0,1.0,0), radius=0.0)`,
+				`bad = neutral | shape_ring(at=(0,1.0,0), radius=2.5)`,
+				`bad = neutral | shape_ring(at=(0,1.0,0), smooth=-1)`,
+				`bad = neutral | shape_ring(at=(0,1.0,0), smooth=17)`,
+				`bad = neutral | shape_ring(at=(0,1.0,0), axis="diag")`,
+				`bad = neutral | shape_ring(at=(0,1.0,0), faces="missing_tag")`,
+				`bad = neutral | shape_ring((0,1,0), 1.0, 0.1, 99)`,
+				`bad = neutral | shape_ring(at=(0,1.0,0), bogus=1)`,
+				bad_pin,
+				`bad = wide_tpose | trace_turnaround()`,
+				`bad = wide_tpose | trace_turnaround("")`,
+				`bad = wide_tpose | trace_turnaround(123)`,
+				`bad = wide_tpose | trace_turnaround("/tmp/kiln_missing_trace_dsl_999.png")`,
+				bad_trace_str,
+				bad_trace_sm,
+				bad_trace_kw,
+			};
+			foreach (bad : bad_cases)
+			{
+				EvalResult br = ev.eval(bad);
+				test::eq(br.ok, false);
+				test::gt(br.error.len, (sz)0);
+				br.free();
+			}
+		};
+
+		// Sandbox blocks escaping trace_turnaround front & side paths.
+		ev.set_sandbox_root("/tmp/kiln_trace_sb_unused");
+		@pool()
+		{
+			String bad_sb_front = `bad = wide_tpose | trace_turnaround("../kiln_char_dsl_wave2_front.png")`;
+			String bad_sb_side = string::tformat(`bad = wide_tpose | trace_turnaround("%s", side="../kiln_char_dsl_wave2_side.png")`, front_png);
+			String[2] sb_cases = { bad_sb_front, bad_sb_side };
+			foreach (bad : sb_cases)
+			{
+				EvalResult sb_err = ev.eval(bad);
+				test::eq(sb_err.ok, false);
+				test::gt(sb_err.error.len, (sz)0);
+				sb_err.free();
+			}
+		};
 	}
 
 	test::eq(tracker.has_leaks(), false);

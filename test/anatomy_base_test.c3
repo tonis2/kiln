@@ -421,6 +421,172 @@ fn void assert_zero_eyeball_poke_through(PolyMesh* m, String label) => @pool()
 		label, min_lid_dist, r_ball);
 }
 
+fn double right_region_max_x_in_y_band(PolyMesh* m, String region_pattern, double y_lo, double y_hi) => @pool()
+{
+	FaceSelector sel = mesh::make_tag_selector(region_pattern)!!;
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	double max_x = -1e9;
+	sz hits = 0;
+	foreach (fi : faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			Vec3d v = m.verts[vi];
+			if (v.x > 0.0 && v.y >= y_lo && v.y <= y_hi)
+			{
+				if (v.x > max_x) max_x = v.x;
+				hits++;
+			}
+		}
+	}
+	assert(hits > 0, "No right-side vertices in '%s' band [%.3f, %.3f]", region_pattern, y_lo, y_hi);
+	return max_x;
+}
+
+fn double region_y_span_near_x(PolyMesh* m, String region_pattern, double x_target, double x_half_w) => @pool()
+{
+	FaceSelector sel = mesh::make_tag_selector(region_pattern)!!;
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	double min_y = 1e9;
+	double max_y = -1e9;
+	sz hits = 0;
+	foreach (fi : faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			Vec3d v = m.verts[vi];
+			if (v.x > 0.0 && math::abs(v.x - x_target) <= x_half_w)
+			{
+				if (v.y < min_y) min_y = v.y;
+				if (v.y > max_y) max_y = v.y;
+				hits++;
+			}
+		}
+	}
+	assert(hits > 0, "No vertices in '%s' near x=%.3f", region_pattern, x_target);
+	return max_y - min_y;
+}
+
+fn void measure_ring_smoothness(
+	PolyMesh* m,
+	String region_pattern,
+	bool along_x,
+	double target_coord,
+	double* out_roundness,
+	double* out_max_gap_deg) => @pool()
+{
+	FaceSelector sel = mesh::make_tag_selector(region_pattern)!!;
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	bool[] seen = alloc::new_array(tmem, bool, m.verts.len());
+	List {Vec3d} all_pts;
+	all_pts.tinit(128);
+	double c_seed = 0.0;
+	double best_d = 1e9;
+	foreach (fi : faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			if (seen[vi]) continue;
+			seen[vi] = true;
+			Vec3d v = m.verts[vi];
+			if (v.x <= 0.0) continue;
+			all_pts.push(v);
+			double coord = along_x ? v.x : v.y;
+			double d = math::abs(coord - target_coord);
+			if (d < best_d)
+			{
+				best_d = d;
+				c_seed = coord;
+			}
+		}
+	}
+	assert(all_pts.len() >= 12, "Too few vertices in '%s'", region_pattern);
+
+	double c_sum = 0.0;
+	sz c_cnt = 0;
+	foreach (v : all_pts)
+	{
+		double coord = along_x ? v.x : v.y;
+		if (math::abs(coord - c_seed) <= 0.008)
+		{
+			c_sum += coord;
+			c_cnt++;
+		}
+	}
+	double c_mid = c_sum / (double)c_cnt;
+
+	List {Vec3d} pts;
+	pts.tinit(64);
+	foreach (v : all_pts)
+	{
+		double coord = along_x ? v.x : v.y;
+		if (math::abs(coord - c_mid) <= 0.0065) pts.push(v);
+	}
+	assert(pts.len() >= 12, "Expected >= 12 ring vertices in '%s' near %.3f (c_mid=%.3f), got %d",
+		region_pattern, target_coord, c_mid, pts.len());
+
+	double c1 = 0.0;
+	double c2 = 0.0;
+	foreach (v : pts)
+	{
+		c1 += along_x ? v.y : v.x;
+		c2 += v.z;
+	}
+	c1 /= (double)pts.len();
+	c2 /= (double)pts.len();
+
+	double s1 = 0.0;
+	double s2 = 0.0;
+	foreach (v : pts)
+	{
+		double d1 = (along_x ? v.y : v.x) - c1;
+		double d2 = v.z - c2;
+		s1 += d1 * d1;
+		s2 += d2 * d2;
+	}
+	double r1 = math::sqrt(2.0 * s1 / (double)pts.len());
+	double r2 = math::sqrt(2.0 * s2 / (double)pts.len());
+	assert(r1 > 1e-4 && r2 > 1e-4, "Degenerate limb ring axes in '%s'", region_pattern);
+
+	double[] angs = alloc::new_array(tmem, double, pts.len());
+	double e_min = 1e9;
+	double e_max = 0.0;
+	foreach (i, v : pts)
+	{
+		double u1 = ((along_x ? v.y : v.x) - c1) / r1;
+		double u2 = (v.z - c2) / r2;
+		double e = math::sqrt(u1 * u1 + u2 * u2);
+		if (e < e_min) e_min = e;
+		if (e > e_max) e_max = e;
+		angs[i] = math::atan2(u2, u1);
+	}
+
+	// Insertion sort small ring angle array (16..32 elements).
+	for (sz i = 1; i < angs.len; i++)
+	{
+		double key = angs[i];
+		sz j = i;
+		while (j > 0 && angs[j - 1] > key)
+		{
+			angs[j] = angs[j - 1];
+			j--;
+		}
+		angs[j] = key;
+	}
+
+	double max_gap = 0.0;
+	for (sz i = 0; i + 1 < angs.len; i++)
+	{
+		double g = angs[i + 1] - angs[i];
+		if (g > max_gap) max_gap = g;
+	}
+	double wrap_gap = (2.0 * math::PI + angs[0]) - angs[angs.len - 1];
+	if (wrap_gap > max_gap) max_gap = wrap_gap;
+
+	*out_roundness = e_min / e_max;
+	*out_max_gap_deg = kmath::rad_to_deg(max_gap);
+}
+
 module kiln_anatomy_base_test @test;
 
 import std::collections::list;
@@ -1030,6 +1196,18 @@ fn void test_anatomy_base_errors_and_zero_leaks()
 	bad_hum = mesh::default_humanoid_base_params();
 	bad_hum.shoulder_slope = 2.0;
 	test::@error(mesh::build_humanoid_base(bad_hum, &tracker), mesh::INVALID_ANATOMY_ARGS);
+	bad_hum = mesh::default_humanoid_base_params();
+	bad_hum.muscle_tone = -0.01;
+	test::@error(mesh::build_humanoid_base(bad_hum, &tracker), mesh::INVALID_ANATOMY_ARGS);
+	bad_hum = mesh::default_humanoid_base_params();
+	bad_hum.muscle_tone = 1.01;
+	test::@error(mesh::build_humanoid_base(bad_hum, &tracker), mesh::INVALID_ANATOMY_ARGS);
+	bad_hum = mesh::default_humanoid_base_params();
+	bad_hum.muscle_tone = double::nan;
+	test::@error(mesh::build_humanoid_base(bad_hum, &tracker), mesh::INVALID_ANATOMY_ARGS);
+	bad_hum = mesh::default_humanoid_base_params();
+	bad_hum.muscle_tone = double::inf;
+	test::@error(mesh::build_humanoid_base(bad_hum, &tracker), mesh::INVALID_ANATOMY_ARGS);
 
 	// Happy paths leak zero bytes.
 	{
@@ -1058,6 +1236,15 @@ fn void test_anatomy_base_errors_and_zero_leaks()
 		defer h_preset.free();
 		PolyMesh h_chibi = mesh::build_humanoid_base(mesh::humanoid_base_for_archetype(CHIBI), allocator: &tracker)!!;
 		defer h_chibi.free();
+		HumanoidBaseParams smooth_zero = mesh::default_humanoid_base_params();
+		smooth_zero.muscle_tone = 0.0;
+		smooth_zero.subdivs = 2;
+		PolyMesh h_zero_sub2 = mesh::build_humanoid_base(smooth_zero, allocator: &tracker)!!;
+		defer h_zero_sub2.free();
+		HeadBaseParams anime_sub2 = anime_hp;
+		anime_sub2.subdivs = 2;
+		PolyMesh hd_sub2 = mesh::build_head_base(anime_sub2, allocator: &tracker)!!;
+		defer hd_sub2.free();
 	}
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
@@ -1240,5 +1427,246 @@ fn void test_stylized_extremities_hips_shoulders_and_face_offsets()
 	Aabb3d hb1 = mesh::region_aabb(&m_hs1, mesh::make_tag_selector("face|scalp")!!);
 	Aabb3d hb15 = mesh::region_aabb(&m_hs15, mesh::make_tag_selector("face|scalp")!!);
 	test::lt((-hb15.min.z) / hb15.size().y, (-hb1.min.z) / hb1.size().y - 0.02);
+}
+
+fn void test_muscle_tone_smoothness_and_circular_limbs()
+{
+	// 1. Default and archetype muscle_tone values match spec.
+	test::eq_approx(mesh::default_humanoid_base_params().muscle_tone, 0.35, delta: 1e-12);
+	test::eq_approx(mesh::humanoid_base_for_archetype(JRPG).muscle_tone, 0.10, delta: 1e-12);
+	test::eq_approx(mesh::humanoid_base_for_archetype(CHIBI).muscle_tone, 0.10, delta: 1e-12);
+	test::eq_approx(mesh::humanoid_base_for_archetype(TEEN).muscle_tone, 0.22, delta: 1e-12);
+	test::eq_approx(mesh::humanoid_base_for_archetype(ADULT).muscle_tone, 0.35, delta: 1e-12);
+	test::eq_approx(mesh::humanoid_base_for_archetype(HEROIC).muscle_tone, 0.75, delta: 1e-12);
+	test::eq_approx(mesh::humanoid_base_for_archetype(BRUTE).muscle_tone, 0.95, delta: 1e-12);
+
+	// 2. Watertight 2-manifold, X-symmetry, and exact height across muscle_tone, poses, and subdivs 0..2.
+	double[3] tones = { 0.0, 0.35, 1.0 };
+	HumanoidPose[3] poses = { APOSE, TPOSE, RELAXED };
+	foreach (tone : tones)
+	{
+		foreach (pose : poses)
+		{
+			for (int sub = 0; sub <= 2; sub++)
+			{
+				HumanoidBaseParams p = mesh::default_humanoid_base_params();
+				p.muscle_tone = tone;
+				p.pose = pose;
+				p.subdivs = sub;
+				PolyMesh m = mesh::build_humanoid_base(p)!!;
+				defer m.free();
+
+				kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&m, 3, "muscle_tone_grid");
+				kiln_anatomy_base_test_helpers::assert_x_symmetric(&m, "muscle_tone_grid");
+
+				Aabb3d box = m.aabb();
+				test::lt(math::abs(box.min.y), 1e-5);
+				test::lt(math::abs(box.size().y - p.height), 0.002);
+			}
+		}
+	}
+
+	// 3. Quantitative limb oscillation & overhang comparison: muscle_tone=0.0 vs 1.0 (TPOSE, subdivs=1).
+	HumanoidBaseParams p0 = mesh::default_humanoid_base_params();
+	p0.pose = TPOSE;
+	p0.muscle_tone = 0.0;
+	p0.subdivs = 1;
+	PolyMesh m0 = mesh::build_humanoid_base(p0)!!;
+	defer m0.free();
+
+	HumanoidBaseParams p1 = p0;
+	p1.muscle_tone = 1.0;
+	PolyMesh m1 = mesh::build_humanoid_base(p1)!!;
+	defer m1.free();
+
+	double delt0 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m0, "upper_arm", true, 0.21, 0.27);
+	double elbow0 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m0, "upper_arm|forearm", true, 0.43, 0.48);
+	double farm0 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m0, "forearm", true, 0.50, 0.56);
+	double delt1 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m1, "upper_arm", true, 0.21, 0.27);
+	double elbow1 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m1, "upper_arm|forearm", true, 0.43, 0.48);
+	double farm1 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m1, "forearm", true, 0.50, 0.56);
+
+	test::lt(farm0 / elbow0, 1.05);
+	test::gt(farm1 / elbow1, farm0 / elbow0 + 0.22);
+	test::gt(delt1 / elbow1, delt0 / elbow0 + 0.28);
+
+	double thigh0 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m0, "thigh", false, 0.63, 0.71);
+	double knee0 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m0, "thigh|shin", false, 0.44, 0.49);
+	double calf0 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m0, "shin", false, 0.31, 0.37);
+	double thigh1 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m1, "thigh", false, 0.63, 0.71);
+	double knee1 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m1, "thigh|shin", false, 0.44, 0.49);
+	double calf1 = kiln_anatomy_base_test_helpers::limb_radius_in_band(&m1, "shin", false, 0.31, 0.37);
+
+	test::lt(calf0 / knee0, 1.06);
+	test::gt(calf1 / knee1, calf0 / knee0 + 0.14);
+	test::gt(thigh1 / knee1, thigh0 / knee0 + 0.12);
+
+	// Zero abrupt upper-thigh drumstick overhang step relative to pelvis hip width at muscle_tone = 0.0.
+	double pelvis_outer_x = kiln_anatomy_base_test_helpers::right_region_max_x_in_y_band(&m0, "pelvis", 0.77, 0.82);
+	double thigh_outer_x = kiln_anatomy_base_test_helpers::right_region_max_x_in_y_band(&m0, "thigh", 0.70, 0.74);
+	test::le(thigh_outer_x, pelvis_outer_x + 0.002);
+
+	// 4. Circular/elliptical harmonic limb rings have zero flat vertical ridges at subdivs=1 and subdivs=2.
+	double[2] check_tones = { 0.0, 0.35 };
+	foreach (tone : check_tones)
+	{
+		for (int sub = 1; sub <= 2; sub++)
+		{
+			HumanoidBaseParams pc = mesh::default_humanoid_base_params();
+			pc.pose = TPOSE;
+			pc.muscle_tone = tone;
+			pc.subdivs = sub;
+			PolyMesh mc = mesh::build_humanoid_base(pc)!!;
+			defer mc.free();
+
+			double max_gap_limit = sub == 1 ? 27.0 : 15.0;
+			double r_uarm;
+			double g_uarm;
+			kiln_anatomy_base_test_helpers::measure_ring_smoothness(&mc, "upper_arm", true, 0.344, &r_uarm, &g_uarm);
+			test::ge(r_uarm, 0.90);
+			test::le(g_uarm, max_gap_limit);
+
+			double r_farm;
+			double g_farm;
+			kiln_anatomy_base_test_helpers::measure_ring_smoothness(&mc, "forearm", true, 0.534, &r_farm, &g_farm);
+			test::ge(r_farm, 0.90);
+			test::le(g_farm, max_gap_limit);
+
+			double r_thigh;
+			double g_thigh;
+			kiln_anatomy_base_test_helpers::measure_ring_smoothness(&mc, "thigh", false, 0.663, &r_thigh, &g_thigh);
+			test::ge(r_thigh, 0.90);
+			test::le(g_thigh, max_gap_limit);
+
+			double r_shin;
+			double g_shin;
+			kiln_anatomy_base_test_helpers::measure_ring_smoothness(&mc, "shin", false, 0.257, &r_shin, &g_shin);
+			test::ge(r_shin, 0.90);
+			test::le(g_shin, max_gap_limit);
+		}
+	}
+}
+
+fn void test_anime_face_smooth_loops_and_brows()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		HeadBaseParams p_real = mesh::default_head_base_params();
+		p_real.subdivs = 1;
+		PolyMesh m_real = mesh::build_head_base(p_real, allocator: &tracker)!!;
+		defer m_real.free();
+
+		// Subdivs 1 and 2 on ANIME head: watertight, zero eyeball poke-through, slimmer brows, preserved tags.
+		for (int sub = 1; sub <= 2; sub++)
+		{
+			HeadBaseParams p_an = mesh::default_head_base_params();
+			p_an.style = ANIME;
+			p_an.eye_size = 1.45;
+			p_an.eye_height = 1.35;
+			p_an.iris_size = 1.30;
+			p_an.chin_taper = 0.60;
+			p_an.subdivs = sub;
+
+			PolyMesh m_an = mesh::build_head_base(p_an, allocator: &tracker)!!;
+			defer m_an.free();
+			kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&m_an, 3, "smooth_anime_head");
+			kiln_anatomy_base_test_helpers::assert_x_symmetric(&m_an, "smooth_anime_head");
+			kiln_anatomy_base_test_helpers::assert_zero_eyeball_poke_through(&m_an, "smooth_anime_head");
+
+			sz expected_brows = sub == 1 ? (sz)16 : (sz)64;
+			test::eq(kiln_anatomy_base_test_helpers::count_tagged_faces(&m_an, "brows"), expected_brows);
+
+			if (sub == 1)
+			{
+				// Compare brow strip slimness at matched eye_size = 1.0 (both cage subdivs=0 and Catmull-Clark subdivs=1).
+				HeadBaseParams p_r0_cmp = mesh::default_head_base_params();
+				p_r0_cmp.subdivs = 0;
+				PolyMesh m_r0_cmp = mesh::build_head_base(p_r0_cmp, allocator: &tracker)!!;
+				defer m_r0_cmp.free();
+
+				HeadBaseParams p_a0_cmp = p_r0_cmp;
+				p_a0_cmp.style = ANIME;
+				PolyMesh m_a0_cmp = mesh::build_head_base(p_a0_cmp, allocator: &tracker)!!;
+				defer m_a0_cmp.free();
+
+				double brow_h_r0 = kiln_anatomy_base_test_helpers::region_y_span_near_x(&m_r0_cmp, "brows", 0.0325, 0.005);
+				double brow_h_a0 = kiln_anatomy_base_test_helpers::region_y_span_near_x(&m_a0_cmp, "brows", 0.0325, 0.005);
+				test::lt(brow_h_a0, brow_h_r0 * 0.58);
+
+				HeadBaseParams p_an_std = mesh::default_head_base_params();
+				p_an_std.style = ANIME;
+				p_an_std.subdivs = 1;
+				PolyMesh m_an_std = mesh::build_head_base(p_an_std, allocator: &tracker)!!;
+				defer m_an_std.free();
+
+				Vec3d eye_c_std = kiln_anatomy_base_test_helpers::region_centroid_half_x(&m_an_std, "eye_iris", true);
+				double brow_h_real = kiln_anatomy_base_test_helpers::region_y_span_near_x(&m_real, "brows", 0.0325, 0.005);
+				double brow_h_an = kiln_anatomy_base_test_helpers::region_y_span_near_x(&m_an_std, "brows", eye_c_std.x, 0.005);
+				test::lt(brow_h_an, brow_h_real * 0.85);
+			}
+		}
+
+		// Verify anime nostril inset lies flush (much less Z pocket depth than realistic mode).
+		HeadBaseParams p_r0 = mesh::default_head_base_params();
+		p_r0.subdivs = 0;
+		PolyMesh m_r0 = mesh::build_head_base(p_r0, allocator: &tracker)!!;
+		defer m_r0.free();
+
+		HeadBaseParams p_a0 = p_r0;
+		p_a0.style = ANIME;
+		PolyMesh m_a0 = mesh::build_head_base(p_a0, allocator: &tracker)!!;
+		defer m_a0.free();
+
+		// In Surgery 1, the inner nostril quad vertices lie strictly inside the nose region with 0.007 < x < 0.017 and -0.029 < y < -0.018.
+		// Measure how much further back (-Z) the inner nostril medial edge sits relative to the outer medial edge in REALISTIC vs ANIME.
+		double real_min_z = 1e9;
+		double anime_min_z = 1e9;
+		@pool()
+		{
+			List {sz} nr = mesh::select_faces(&m_r0, mesh::make_tag_selector("nose")!!, tmem);
+			foreach (fi : nr)
+			{
+				foreach (vi : m_r0.face_indices(fi))
+				{
+					Vec3d v = m_r0.verts[vi];
+					if (v.x > 0.009 && v.x < 0.018 && v.y > -0.027 && v.y < -0.019)
+					{
+						if (v.z < real_min_z) real_min_z = v.z;
+					}
+				}
+			}
+			List {sz} na = mesh::select_faces(&m_a0, mesh::make_tag_selector("nose")!!, tmem);
+			foreach (fi : na)
+			{
+				foreach (vi : m_a0.face_indices(fi))
+				{
+					Vec3d v = m_a0.verts[vi];
+					if (v.x > 0.009 && v.x < 0.018 && v.y > -0.027 && v.y < -0.019)
+					{
+						if (v.z < anime_min_z) anime_min_z = v.z;
+					}
+				}
+			}
+		};
+		test::gt(anime_min_z, real_min_z + 0.0010);
+
+		// JRPG humanoid at subdivs = 1 and 2 passes zero eyeball poke-through & manifold invariants.
+		for (int sub = 1; sub <= 2; sub++)
+		{
+			HumanoidBaseParams p_jrpg = mesh::humanoid_base_for_archetype(JRPG);
+			p_jrpg.subdivs = sub;
+			PolyMesh m_jrpg = mesh::build_humanoid_base(p_jrpg, allocator: &tracker)!!;
+			defer m_jrpg.free();
+			kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&m_jrpg, 3, "jrpg_smooth_sub");
+			kiln_anatomy_base_test_helpers::assert_x_symmetric(&m_jrpg, "jrpg_smooth_sub");
+			kiln_anatomy_base_test_helpers::assert_zero_eyeball_poke_through(&m_jrpg, "jrpg_smooth_sub");
+		}
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
 }
 

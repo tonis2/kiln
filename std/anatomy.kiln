@@ -1179,6 +1179,9 @@ def hair_anime_bob(body, part_x=0.0, len=0.22, volume=1.0) {
     | tag("hair")
 }
 
+# Neutral bump-free stylized mannequin starting point (`muscle_tone=0.0`).
+def smooth_base(height=1.60, pose="tpose", style="anime", head_scale=1.0, subdivs=1) = humanoid_base(height=height, pose=pose, style=style, head_scale=head_scale, muscle_tone=0.0, subdivs=subdivs)
+
 # Next-generation 3D character macro combining `humanoid_base(...)` with automatic per-tag materials
 # (`skin_mat`, `lip_mat` on `by_tag("lips")`, 3D `eye_sclera_mat`/`eye_iris_mat`/`eye_pupil_mat`)
 # and optional surface-extracted tunic, trousers, boots, and 5-finger gloves.
@@ -1255,7 +1258,8 @@ def character_humanoid(
   eye_y="auto",
   nose_y="auto",
   mouth_y="auto",
-  archetype="adult"
+  archetype="adult",
+  muscle_tone="auto"
 ) {
   base_body = humanoid_base(
     archetype=archetype,
@@ -1265,7 +1269,7 @@ def character_humanoid(
     hand_curl=hand_curl, hand_spread=hand_spread, thumb_curl=thumb_curl,
     torso_len=torso_len, leg_len=leg_len, arm_len=arm_len, neck_len=neck_len, spine_arch=spine_arch,
     hand_scale=hand_scale, foot_scale=foot_scale, wrist_thick=wrist_thick, ankle_thick=ankle_thick,
-    hip_spacing=hip_spacing, shoulder_slope=shoulder_slope,
+    hip_spacing=hip_spacing, shoulder_slope=shoulder_slope, muscle_tone=muscle_tone,
     style=style, head_w=head_w, head_h=head_h, head_d=head_d, anime=anime,
     jaw_w=jaw_w, chin=chin, chin_taper=chin_taper, cheekbones=cheekbones, brow=brow,
     eye_size=eye_size, eye_height=eye_height, iris_size=iris_size,

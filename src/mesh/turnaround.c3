@@ -10,6 +10,7 @@
 module kiln::mesh;
 
 import std::collections::list;
+import std::collections::map;
 import std::io::file;
 import std::math;
 import std::math::vector;
@@ -57,7 +58,10 @@ struct TurnaroundAnalysis
 	double[TURNAROUND_PROFILE_SAMPLES] torso_d;          // torso depth in meters from `crotch_t` to `shoulder_t`
 	double[TURNAROUND_PROFILE_SAMPLES] torso_cz;         // side-view centerline Z shift in meters relative to plumb line
 	double[TURNAROUND_LIMB_SAMPLES] leg_diam_m;          // single-leg X width in meters from hip (`0`) to ankle (`1`)
+	double[TURNAROUND_LIMB_SAMPLES] leg_cx_m;            // single-leg horizontal distance from centerline (`>= 0`, m) from crotch (`0`) to ankle (`1`)
+	double[TURNAROUND_LIMB_SAMPLES] leg_depth_m;         // single-leg side-view depth in meters from crotch (`0`) to ankle (`1`)
 	double[TURNAROUND_LIMB_SAMPLES] arm_diam_m;          // single-arm vertical diameter in meters from shoulder (`0`) to wrist (`1`)
+	double[TURNAROUND_LIMB_SAMPLES] arm_cy_m;            // outstretched arm vertical height in meters from sole (`0 .. height_m`), shoulder (`0`) to wrist (`1`)
 }
 
 struct ScanRun @local
@@ -788,8 +792,8 @@ fn bool vertical_run_through_band(
 	return true;
 }
 
-// Measure outstretched arm diameter profile along X from shoulder root to tip, returning reach & wrist info.
-fn void measure_arm_profile(
+// Measure outstretched arm diameter and vertical centerline profiles along X from shoulder root to tip.
+fn bool measure_arm_profile(
 	RowTable* rt,
 	bool[] mask,
 	uint w,
@@ -802,9 +806,12 @@ fn void measure_arm_profile(
 	double px_per_meter,
 	double* out_arm_span_m,
 	double* out_hand_scale_ratio,
-	double[TURNAROUND_LIMB_SAMPLES]* out_arm_diam_m) @local
+	double[TURNAROUND_LIMB_SAMPLES]* out_arm_diam_m,
+	double[TURNAROUND_LIMB_SAMPLES]* out_arm_cy_m) @local
 {
 	double fg_h = (double)(rt.y_bot - rt.y_top + 1);
+	double height_m = fg_h / px_per_meter;
+	double y_span_px = math::max((double)(rt.y_bot - rt.y_top), 1.0);
 	int x_sh_r = (int)math::ceil(x_center + 0.5 * shoulder_w_px);
 	int x_sh_l = (int)math::floor(x_center - 0.5 * shoulder_w_px);
 	x_sh_r = math::clamp(x_sh_r, 0, (int)w - 1);
@@ -829,18 +836,22 @@ fn void measure_arm_profile(
 	if (max_dx < 4.0)
 	{
 		// Arms tucked / missing outstretched silhouette: fall back to clean adult baseline.
-		*out_arm_span_m = 0.38 * fg_h / px_per_meter;
+		*out_arm_span_m = 0.38 * height_m;
 		*out_hand_scale_ratio = 1.0;
+		double sh_cy_m = 0.5 * (row_to_t(rt, shoulder_y) + row_to_t(rt, armpit_y)) * height_m;
 		for (sz k = 0; k < TURNAROUND_LIMB_SAMPLES; k++)
 		{
 			double u = (double)k / (double)(TURNAROUND_LIMB_SAMPLES - 1);
-			(*out_arm_diam_m)[k] = (0.072 - 0.040 * u) * (fg_h / px_per_meter);
+			(*out_arm_diam_m)[k] = (0.072 - 0.040 * u) * height_m;
+			(*out_arm_cy_m)[k] = sh_cy_m;
 		}
-		return;
+		return false;
 	}
 
 	const sz ARM_COLS = 65;
 	double[ARM_COLS] raw_thick;
+	double[ARM_COLS] raw_cy_px;
+	bool[ARM_COLS] has_cy;
 	double[ARM_COLS] y_track_r;
 	double[ARM_COLS] y_track_l;
 	bool[ARM_COLS] has_r;
@@ -922,24 +933,62 @@ fn void measure_arm_profile(
 			}
 		}
 		raw_thick[s] = cnt > 0 ? sum_th / (double)cnt : 0.0;
+		if (has_r[s] && has_l[s])
+		{
+			raw_cy_px[s] = 0.5 * (y_track_r[s] + y_track_l[s]);
+			has_cy[s] = true;
+		}
+		else if (has_r[s])
+		{
+			raw_cy_px[s] = y_track_r[s];
+			has_cy[s] = true;
+		}
+		else if (has_l[s])
+		{
+			raw_cy_px[s] = y_track_l[s];
+			has_cy[s] = true;
+		}
 	}
 
 	// Fill any isolated missing sample via linear neighbor interpolation.
 	for (sz s = 0; s < ARM_COLS; s++)
 	{
-		if (raw_thick[s] > 0.0) continue;
-		sz prev = s;
-		while (prev > 0 && raw_thick[prev] <= 0.0) prev--;
-		sz next = s;
-		while (next + 1 < ARM_COLS && raw_thick[next] <= 0.0) next++;
-		if (raw_thick[prev] > 0.0 && raw_thick[next] > 0.0)
+		if (raw_thick[s] <= 0.0)
 		{
-			double f = next > prev ? (double)(s - prev) / (double)(next - prev) : 0.0;
-			raw_thick[s] = raw_thick[prev] + (raw_thick[next] - raw_thick[prev]) * f;
+			sz prev = s;
+			while (prev > 0 && raw_thick[prev] <= 0.0) prev--;
+			sz next = s;
+			while (next + 1 < ARM_COLS && raw_thick[next] <= 0.0) next++;
+			if (raw_thick[prev] > 0.0 && raw_thick[next] > 0.0)
+			{
+				double f = next > prev ? (double)(s - prev) / (double)(next - prev) : 0.0;
+				raw_thick[s] = raw_thick[prev] + (raw_thick[next] - raw_thick[prev]) * f;
+			}
+			else
+			{
+				raw_thick[s] = raw_thick[prev] > 0.0 ? raw_thick[prev] : raw_thick[next];
+			}
 		}
-		else
+
+		if (!has_cy[s])
 		{
-			raw_thick[s] = raw_thick[prev] > 0.0 ? raw_thick[prev] : raw_thick[next];
+			sz prev = s;
+			while (prev > 0 && !has_cy[prev]) prev--;
+			sz next = s;
+			while (next + 1 < ARM_COLS && !has_cy[next]) next++;
+			if (has_cy[prev] && has_cy[next])
+			{
+				double f = next > prev ? (double)(s - prev) / (double)(next - prev) : 0.0;
+				raw_cy_px[s] = raw_cy_px[prev] + (raw_cy_px[next] - raw_cy_px[prev]) * f;
+			}
+			else if (has_cy[prev] || has_cy[next])
+			{
+				raw_cy_px[s] = has_cy[prev] ? raw_cy_px[prev] : raw_cy_px[next];
+			}
+			else
+			{
+				raw_cy_px[s] = 0.5 * (double)(shoulder_y + armpit_y);
+			}
 		}
 	}
 
@@ -1013,12 +1062,12 @@ fn void measure_arm_profile(
 	if (has_hand_flare)
 	{
 		double hand_len_m = (1.0 - arm_end_u) * reach_m;
-		double std_hand_m = 0.1044 * (fg_h / px_per_meter);
+		double std_hand_m = 0.1044 * height_m;
 		*out_hand_scale_ratio = math::clamp(hand_len_m / math::max(std_hand_m, 1e-4), 0.4, 2.0);
 	}
 	else
 	{
-		*out_hand_scale_ratio = math::clamp(reach_m / math::max(0.38 * (fg_h / px_per_meter), 1e-4), 0.5, 1.8);
+		*out_hand_scale_ratio = math::clamp(reach_m / math::max(0.38 * height_m, 1e-4), 0.5, 1.8);
 	}
 
 	for (sz k = 0; k < TURNAROUND_LIMB_SAMPLES; k++)
@@ -1029,18 +1078,29 @@ fn void measure_arm_profile(
 		if (i0 >= ARM_COLS - 1) i0 = ARM_COLS - 2;
 		double a = fidx - (double)i0;
 		double th_px = perp_thick[i0] + (perp_thick[i0 + 1] - perp_thick[i0]) * a;
+		double cy_px = raw_cy_px[i0] + (raw_cy_px[i0 + 1] - raw_cy_px[i0]) * a;
+		double t_y = math::clamp(((double)rt.y_bot - cy_px) / y_span_px, 0.0, 1.0);
 		(*out_arm_diam_m)[k] = math::max(th_px / px_per_meter, 1e-3);
+		(*out_arm_cy_m)[k] = t_y * height_m;
 	}
+	return true;
+}
+
+fn double sample_profile_slice(double[] prof, double t) @local @inline
+{
+	if (prof.len == 0) return 0.0;
+	if (prof.len == 1) return prof[0];
+	double tc = math::clamp(t, 0.0, 1.0);
+	double fidx = tc * (double)(prof.len - 1);
+	sz k0 = (sz)math::floor(fidx);
+	if (k0 >= prof.len - 1) k0 = prof.len - 2;
+	double a = fidx - (double)k0;
+	return prof[k0] + (prof[k0 + 1] - prof[k0]) * a;
 }
 
 fn double sample_profile_65(double[TURNAROUND_PROFILE_SAMPLES]* prof, double t) @local @inline
 {
-	double tc = math::clamp(t, 0.0, 1.0);
-	double fidx = tc * (double)(TURNAROUND_PROFILE_SAMPLES - 1);
-	sz k0 = (sz)math::floor(fidx);
-	if (k0 >= TURNAROUND_PROFILE_SAMPLES - 1) k0 = TURNAROUND_PROFILE_SAMPLES - 2;
-	double a = fidx - (double)k0;
-	return (*prof)[k0] + ((*prof)[k0 + 1] - (*prof)[k0]) * a;
+	return sample_profile_slice((*prof)[..], t);
 }
 
 fn SideProfileData? analyze_side_image(
@@ -1405,14 +1465,21 @@ fn double measure_leg_diam_profile(
 	double crotch_t,
 	double hip_px,
 	double px_per_meter,
-	double[TURNAROUND_LIMB_SAMPLES]* out_leg_diam_m) @local
+	double* out_leg_prox_t,
+	double* out_ankle_t,
+	double[TURNAROUND_LIMB_SAMPLES]* out_leg_diam_m,
+	double[TURNAROUND_LIMB_SAMPLES]* out_leg_cx_m) @local
 {
 	double fg_h = (double)(rt.y_bot - rt.y_top + 1);
 	double leg_prox_t = math::max(0.08, crotch_t - 0.012);
 	double ankle_t = math::min(0.06, leg_prox_t * 0.4);
+	*out_leg_prox_t = leg_prox_t;
+	*out_ankle_t = ankle_t;
+
 	double max_leg_off = math::max(hip_px * 0.90, 0.20 * fg_h);
 	int min_leg_px = math::max(2, (int)(fg_h / 240.0));
 	double leg_sum_m = 0.0;
+	bool[TURNAROUND_LIMB_SAMPLES] has_cx;
 
 	for (sz k = 0; k < TURNAROUND_LIMB_SAMPLES; k++)
 	{
@@ -1421,9 +1488,14 @@ fn double measure_leg_diam_profile(
 		ScanRun rl;
 		ScanRun rr;
 		double d_m = 0.0;
+		double cx_m = 0.0;
 		if (find_leg_pair(rt, y, x_center, max_leg_off, min_leg_px, &rl, &rr))
 		{
 			d_m = 0.5 * (double)((rl.x1 - rl.x0 + 1) + (rr.x1 - rr.x0 + 1)) / px_per_meter;
+			double mid_l = 0.5 * (double)(rl.x0 + rl.x1);
+			double mid_r = 0.5 * (double)(rr.x0 + rr.x1);
+			cx_m = math::max(0.5 * (mid_r - mid_l) / px_per_meter, 0.0);
+			has_cx[k] = true;
 		}
 		else
 		{
@@ -1431,6 +1503,8 @@ fn double measure_leg_diam_profile(
 			if (find_central_run(rt, y, x_center, &rc))
 			{
 				d_m = 0.5 * (double)(rc.x1 - rc.x0 + 1) / px_per_meter;
+				cx_m = 0.5 * math::max(d_m, 1e-3);
+				has_cx[k] = true;
 			}
 			else if (k > 0)
 			{
@@ -1438,8 +1512,32 @@ fn double measure_leg_diam_profile(
 			}
 		}
 		(*out_leg_diam_m)[k] = math::max(d_m, 1e-3);
+		(*out_leg_cx_m)[k] = cx_m;
 		leg_sum_m += (*out_leg_diam_m)[k];
 	}
+
+	for (sz k = 0; k < TURNAROUND_LIMB_SAMPLES; k++)
+	{
+		if (has_cx[k]) continue;
+		sz prev = k;
+		while (prev > 0 && !has_cx[prev]) prev--;
+		sz next = k;
+		while (next + 1 < TURNAROUND_LIMB_SAMPLES && !has_cx[next]) next++;
+		if (has_cx[prev] && has_cx[next])
+		{
+			double f = next > prev ? (double)(k - prev) / (double)(next - prev) : 0.0;
+			(*out_leg_cx_m)[k] = (*out_leg_cx_m)[prev] + ((*out_leg_cx_m)[next] - (*out_leg_cx_m)[prev]) * f;
+		}
+		else if (has_cx[prev] || has_cx[next])
+		{
+			(*out_leg_cx_m)[k] = has_cx[prev] ? (*out_leg_cx_m)[prev] : (*out_leg_cx_m)[next];
+		}
+		else
+		{
+			(*out_leg_cx_m)[k] = 0.5 * (*out_leg_diam_m)[k];
+		}
+	}
+
 	return leg_sum_m / (double)TURNAROUND_LIMB_SAMPLES;
 }
 
@@ -1508,6 +1606,14 @@ fn tex::TexImage? load_turnaround_image(String path, Allocator allocator) @local
 	return tex::decode_tex_image_bytes(raw, 0, allocator) ?? INVALID_TURNAROUND_IMAGE~!;
 }
 
+struct TurnaroundTraceExtra @local
+{
+	SideProfileData side_data;
+	bool has_arms;
+	double head_w_m;
+	double head_d_m;
+}
+
 fn TurnaroundAnalysis? analyze_turnaround_core(
 	char[] front_rgba,
 	uint front_w,
@@ -1516,7 +1622,7 @@ fn TurnaroundAnalysis? analyze_turnaround_core(
 	uint side_w,
 	uint side_h,
 	double height_m,
-	SideProfileData* out_side_data) @local => @pool()
+	TurnaroundTraceExtra* out_extra) @local => @pool()
 {
 	if (!math::is_finite(height_m) || height_m <= 0.01 || height_m > 100.0)
 	{
@@ -1546,15 +1652,21 @@ fn TurnaroundAnalysis? analyze_turnaround_core(
 	TorsoMetrics tm = analyze_torso_metrics(&rt, front_mask, front_w, front_h, x_center, crotch_t, neck_t, px_per_meter);
 
 	double[TURNAROUND_LIMB_SAMPLES] leg_diam_m;
-	double mean_leg_m = measure_leg_diam_profile(&rt, x_center, crotch_t, tm.hip_px, px_per_meter, &leg_diam_m);
+	double[TURNAROUND_LIMB_SAMPLES] leg_cx_m;
+	double leg_prox_t = 0.42;
+	double ankle_t = 0.06;
+	double mean_leg_m = measure_leg_diam_profile(
+		&rt, x_center, crotch_t, tm.hip_px, px_per_meter,
+		&leg_prox_t, &ankle_t, &leg_diam_m, &leg_cx_m);
 
 	double[TURNAROUND_LIMB_SAMPLES] arm_diam_m;
+	double[TURNAROUND_LIMB_SAMPLES] arm_cy_m;
 	double arm_reach_m = 0.0;
 	double hand_scale_ratio = 1.0;
-	measure_arm_profile(
+	bool has_arms = measure_arm_profile(
 		&rt, front_mask, front_w, front_h, x_center, tm.shoulder_w_px,
 		tm.armpit_y, tm.shoulder_y, t_to_row(&rt, crotch_t), px_per_meter,
-		&arm_reach_m, &hand_scale_ratio, &arm_diam_m);
+		&arm_reach_m, &hand_scale_ratio, &arm_diam_m, &arm_cy_m);
 
 	double arm_sum_m = 0.0;
 	foreach (v : arm_diam_m) arm_sum_m += v;
@@ -1566,6 +1678,16 @@ fn TurnaroundAnalysis? analyze_turnaround_core(
 	if (has_side_arg)
 	{
 		side_data = analyze_side_image(side_rgba, side_w, side_h, height_m, crotch_t, neck_t)!;
+	}
+
+	double[TURNAROUND_LIMB_SAMPLES] leg_depth_m;
+	for (sz k = 0; k < TURNAROUND_LIMB_SAMPLES; k++)
+	{
+		double u = (double)k / (double)(TURNAROUND_LIMB_SAMPLES - 1);
+		double t_leg = leg_prox_t * (1.0 - u) + ankle_t * u;
+		leg_depth_m[k] = has_side_arg
+			? math::max(sample_profile_65(&side_data.body_d, t_leg), 1e-3)
+			: math::max(1.08 * leg_diam_m[k], 1e-3);
 	}
 
 	double[TURNAROUND_PROFILE_SAMPLES] torso_w;
@@ -1607,7 +1729,15 @@ fn TurnaroundAnalysis? analyze_turnaround_core(
 		foot_scale_ratio = math::clamp(0.5 * (front_foot_w / (0.047 * height_m) + limb_thick_ratio), 0.4, 2.0);
 	}
 
-	if (out_side_data != null) *out_side_data = side_data;
+	if (out_extra != null)
+	{
+		*out_extra = {
+			.side_data = side_data,
+			.has_arms = has_arms,
+			.head_w_m = head_w_m,
+			.head_d_m = has_side_arg ? side_data.head_d_m : head_w_m,
+		};
+	}
 
 	return {
 		.height_m = height_m,
@@ -1635,7 +1765,10 @@ fn TurnaroundAnalysis? analyze_turnaround_core(
 		.torso_d = torso_d,
 		.torso_cz = torso_cz,
 		.leg_diam_m = leg_diam_m,
+		.leg_cx_m = leg_cx_m,
+		.leg_depth_m = leg_depth_m,
 		.arm_diam_m = arm_diam_m,
+		.arm_cy_m = arm_cy_m,
 	};
 }
 
@@ -1781,14 +1914,24 @@ fn String format_turnaround_report(TurnaroundAnalysis* a, Allocator allocator = 
 	return out.copy_str(allocator);
 }
 
+fn double turn_smoothstep(double edge0, double edge1, double x) @local @inline
+{
+	double denom = edge1 - edge0;
+	if (math::abs(denom) < 1e-12) return x >= edge1 ? 1.0 : 0.0;
+	double t = math::clamp((x - edge0) / denom, 0.0, 1.0);
+	return t * t * (3.0 - 2.0 * t);
+}
+
+// Measure region Y cross-section spans matching `op_silhouette`'s 129-slice & end-sliver filtering.
 fn void measure_mesh_y_slices(
 	PolyMesh* m,
 	FaceSelector sel,
-	sz samples,
+	sz out_knots,
 	double[] out_span_x,
 	double[] out_span_z,
 	double[] out_cz) @local => @pool()
 {
+	const sz SLICE_N = 129;
 	List {sz} sel_faces = select_faces(m, sel, tmem);
 	Aabb3d reg_box;
 	bool[] is_sel_vert = alloc::new_array(tmem, bool, m.verts.len());
@@ -1804,12 +1947,13 @@ fn void measure_mesh_y_slices(
 	double y_min = reg_box.min.y;
 	double span_y = math::max(reg_box.max.y - y_min, 1e-6);
 
-	double[] min_x = alloc::new_array(tmem, double, samples);
-	double[] max_x = alloc::new_array(tmem, double, samples);
-	double[] min_z = alloc::new_array(tmem, double, samples);
-	double[] max_z = alloc::new_array(tmem, double, samples);
-	bool[] hit = alloc::new_array(tmem, bool, samples);
-	for (sz k = 0; k < samples; k++)
+	double[] min_x = alloc::new_array(tmem, double, SLICE_N);
+	double[] max_x = alloc::new_array(tmem, double, SLICE_N);
+	double[] min_z = alloc::new_array(tmem, double, SLICE_N);
+	double[] max_z = alloc::new_array(tmem, double, SLICE_N);
+	bool[] has_hit = alloc::new_array(tmem, bool, SLICE_N);
+	int[] hit_cnt = alloc::new_array(tmem, int, SLICE_N);
+	for (sz k = 0; k < SLICE_N; k++)
 	{
 		min_x[k] = double::max;
 		max_x[k] = -double::max;
@@ -1822,11 +1966,12 @@ fn void measure_mesh_y_slices(
 		if (!is_sel_vert[vi]) continue;
 		Vec3d v = m.verts[vi];
 		double tv = math::clamp((v.y - y_min) / span_y, 0.0, 1.0);
-		sz k = (sz)math::round(tv * (double)(samples - 1));
-		double sk = (double)k / (double)(samples - 1);
+		sz k = (sz)math::round(tv * (double)(SLICE_N - 1));
+		double sk = (double)k / (double)(SLICE_N - 1);
 		if (math::abs(tv - sk) <= 1e-6)
 		{
-			hit[k] = true;
+			has_hit[k] = true;
+			hit_cnt[k]++;
 			if (v.x < min_x[k]) min_x[k] = v.x;
 			if (v.x > max_x[k]) max_x[k] = v.x;
 			if (v.z < min_z[k]) min_z[k] = v.z;
@@ -1848,16 +1993,17 @@ fn void measure_mesh_y_slices(
 
 			double t_lo = math::min(ta, tb);
 			double t_hi = math::max(ta, tb);
-			sz k0 = (sz)math::max((long)math::ceil((t_lo - 1e-9) * (double)(samples - 1)), (long)0);
-			sz k1 = (sz)math::min((long)math::floor((t_hi + 1e-9) * (double)(samples - 1)), (long)(samples - 1));
+			sz k0 = (sz)math::max((long)math::ceil((t_lo - 1e-9) * (double)(SLICE_N - 1)), (long)0);
+			sz k1 = (sz)math::min((long)math::floor((t_hi + 1e-9) * (double)(SLICE_N - 1)), (long)(SLICE_N - 1));
 
 			for (sz k = k0; k <= k1; k++)
 			{
-				double sk = (double)k / (double)(samples - 1);
+				double sk = (double)k / (double)(SLICE_N - 1);
 				double a = math::clamp((sk - ta) / (tb - ta), 0.0, 1.0);
 				double px = va.x + (vb.x - va.x) * a;
 				double pz = va.z + (vb.z - va.z) * a;
-				hit[k] = true;
+				has_hit[k] = true;
+				hit_cnt[k]++;
 				if (px < min_x[k]) min_x[k] = px;
 				if (px > max_x[k]) max_x[k] = px;
 				if (pz < min_z[k]) min_z[k] = pz;
@@ -1866,37 +2012,121 @@ fn void measure_mesh_y_slices(
 		}
 	}
 
-	for (sz k = 0; k < samples; k++)
+	double floor_sx = math::max(reg_box.size().x * 0.08, 1e-4);
+	double floor_sz = math::max(reg_box.size().z * 0.08, 1e-4);
+	double[] span_x = alloc::new_array(tmem, double, SLICE_N);
+	double[] span_z = alloc::new_array(tmem, double, SLICE_N);
+	double[] cz = alloc::new_array(tmem, double, SLICE_N);
+	bool[] valid_hit = alloc::new_array(tmem, bool, SLICE_N);
+	sz valid_cnt = 0;
+
+	for (sz k = 0; k < SLICE_N; k++)
 	{
-		if (hit[k])
+		if (has_hit[k])
 		{
-			out_span_x[k] = math::max(max_x[k] - min_x[k], 1e-4);
-			out_span_z[k] = math::max(max_z[k] - min_z[k], 1e-4);
-			out_cz[k] = 0.5 * (min_z[k] + max_z[k]);
+			double sx_k = max_x[k] - min_x[k];
+			double sz_k = max_z[k] - min_z[k];
+			span_x[k] = sx_k;
+			span_z[k] = sz_k;
+			cz[k] = 0.5 * (min_z[k] + max_z[k]);
+			if (hit_cnt[k] >= 4 && sx_k >= floor_sx && sz_k >= floor_sz)
+			{
+				valid_hit[k] = true;
+				valid_cnt++;
+			}
 		}
 	}
 
-	for (sz k = 0; k < samples; k++)
+	if (valid_cnt > 0)
 	{
-		if (hit[k]) continue;
+		if (sel.kind != ALL)
+		{
+			double sum_x = 0.0;
+			double sum_z = 0.0;
+			sz mid_n = 0;
+			for (sz k = 16; k + 16 < SLICE_N; k++)
+			{
+				if (valid_hit[k])
+				{
+					sum_x += span_x[k];
+					sum_z += span_z[k];
+					mid_n++;
+				}
+			}
+			if (mid_n > 0)
+			{
+				double ref_x = (sum_x / (double)mid_n) * 0.48;
+				double ref_z = (sum_z / (double)mid_n) * 0.48;
+				sz kept_n = 0;
+				for (sz k = 0; k < SLICE_N; k++)
+				{
+					if (!valid_hit[k]) continue;
+					bool near_end = (k < 18 || k + 18 >= SLICE_N);
+					if (near_end && (span_x[k] < ref_x || span_z[k] < ref_z))
+					{
+						valid_hit[k] = false;
+					}
+					else
+					{
+						kept_n++;
+					}
+				}
+				if (kept_n == 0)
+				{
+					for (sz k = 0; k < SLICE_N; k++)
+					{
+						valid_hit[k] = has_hit[k] && hit_cnt[k] >= 4 && span_x[k] >= floor_sx && span_z[k] >= floor_sz;
+					}
+				}
+			}
+		}
+		has_hit[..] = valid_hit[..];
+	}
+
+	for (sz k = 0; k < SLICE_N; k++)
+	{
+		if (has_hit[k])
+		{
+			span_x[k] = math::max(span_x[k], 1e-4);
+			span_z[k] = math::max(span_z[k], 1e-4);
+		}
+	}
+
+	for (sz k = 0; k < SLICE_N; k++)
+	{
+		if (has_hit[k]) continue;
 		sz prev = k;
-		while (prev > 0 && !hit[prev]) prev--;
+		while (prev > 0 && !has_hit[prev]) prev--;
 		sz next = k;
-		while (next + 1 < samples && !hit[next]) next++;
-		if (hit[prev] && hit[next])
+		while (next + 1 < SLICE_N && !has_hit[next]) next++;
+		if (has_hit[prev] && has_hit[next])
 		{
 			double u = next > prev ? (double)(k - prev) / (double)(next - prev) : 0.0;
-			out_span_x[k] = out_span_x[prev] + (out_span_x[next] - out_span_x[prev]) * u;
-			out_span_z[k] = out_span_z[prev] + (out_span_z[next] - out_span_z[prev]) * u;
-			out_cz[k] = out_cz[prev] + (out_cz[next] - out_cz[prev]) * u;
+			span_x[k] = span_x[prev] + (span_x[next] - span_x[prev]) * u;
+			span_z[k] = span_z[prev] + (span_z[next] - span_z[prev]) * u;
+			cz[k] = cz[prev] + (cz[next] - cz[prev]) * u;
+		}
+		else if (has_hit[prev] || has_hit[next])
+		{
+			sz src_k = has_hit[prev] ? prev : next;
+			span_x[k] = span_x[src_k];
+			span_z[k] = span_z[src_k];
+			cz[k] = cz[src_k];
 		}
 		else
 		{
-			sz src_k = hit[prev] ? prev : next;
-			out_span_x[k] = out_span_x[src_k];
-			out_span_z[k] = out_span_z[src_k];
-			out_cz[k] = out_cz[src_k];
+			span_x[k] = math::max(reg_box.size().x, 1e-4);
+			span_z[k] = math::max(reg_box.size().z, 1e-4);
+			cz[k] = reg_box.center().z;
 		}
+	}
+
+	for (sz k = 0; k < out_knots; k++)
+	{
+		double t = out_knots > 1 ? (double)k / (double)(out_knots - 1) : 0.0;
+		out_span_x[k] = sample_profile_slice(span_x, t);
+		out_span_z[k] = sample_profile_slice(span_z, t);
+		out_cz[k] = sample_profile_slice(cz, t);
 	}
 }
 
@@ -1907,6 +2137,8 @@ fn void measure_mesh_y_slices(
  `[sel_y_min .. sel_y_max]` onto `full_body_w` (with outstretched arms stripped) and side depth/Z
  centerline (or proportional X/Z aspect scaling when `side_rgba` is empty), builds 17 control
  knots, and applies `op_silhouette(..., Axis.Y, SilhouetteMode.TARGET, feather, subdivs)`.
+ When `pin_ends` is true and `sel.kind != ALL`, smoothly rolls off the outer 12% ends toward
+ the mesh's own cross-sections so shoulder/hip/neck socket seams have zero steps.
 
  @param [&in] m : "Source mesh"
  @param sel : "Face selector targeting the region to fit (e.g. `pelvis|abdomen|chest` or `ALL`)"
@@ -1919,6 +2151,7 @@ fn void measure_mesh_y_slices(
  @param feather : "Boundary feather distance in meters (`[0.0, 0.5]`)"
  @param subdivs : "Linear subdivision passes applied before fitting (`0..3`)"
  @param [&inout] allocator : "Owner allocator for the returned mesh"
+ @param pin_ends : "Pin `t = 0` and `t = 1` ends smoothly over 12% of the span when `sel.kind != ALL`"
 
  @return "Owned fitted mesh preserving watertight 2-manifold topology, tags, UVs, and materials"
  @return? INVALID_SILHOUETTE_ARGS, INVALID_TURNAROUND_IMAGE, TURNAROUND_EMPTY_MASK
@@ -1934,7 +2167,8 @@ fn PolyMesh? op_fit_silhouette_rgba(
 	uint side_h = 0,
 	double feather = 0.04,
 	int subdivs = 0,
-	Allocator allocator = mem) => @pool()
+	Allocator allocator = mem,
+	bool pin_ends = false) => @pool()
 {
 	if (m.verts.len() == 0 || m.faces.len() == 0
 		|| !math::is_finite(feather) || feather < 0.0 || feather > 0.5
@@ -1949,11 +2183,11 @@ fn PolyMesh? op_fit_silhouette_rgba(
 	Aabb3d sel_box = region_aabb(m, sel);
 	if (!sel_box.valid || sel_box.size().y <= 1e-6) return INVALID_SILHOUETTE_ARGS~;
 
-	SideProfileData side_data;
+	TurnaroundTraceExtra extra;
 	TurnaroundAnalysis a = analyze_turnaround_core(
 		front_rgba, front_w, front_h,
 		side_rgba, side_w, side_h,
-		full_box.size().y, &side_data)!;
+		full_box.size().y, &extra)!;
 
 	const sz FIT_KNOTS = 17;
 	double[FIT_KNOTS] cur_wx;
@@ -1978,8 +2212,8 @@ fn PolyMesh? op_fit_silhouette_rgba(
 		double shift2;
 		if (a.has_side)
 		{
-			w2 = math::max(sample_profile_65(&side_data.body_d, t_body), 0.004);
-			shift2 = sample_profile_65(&side_data.body_cz, t_body) - cur_cz[k];
+			w2 = math::max(sample_profile_65(&extra.side_data.body_d, t_body), 0.004);
+			shift2 = sample_profile_65(&extra.side_data.body_cz, t_body) - cur_cz[k];
 		}
 		else
 		{
@@ -1987,6 +2221,15 @@ fn PolyMesh? op_fit_silhouette_rgba(
 			double ratio = math::clamp(w1 / math::max(cur_wx[k], 1e-4), 0.35, 2.5);
 			w2 = math::max(cur_wz[k] * ratio, 0.004);
 			shift2 = 0.0;
+		}
+
+		if (pin_ends && sel.kind != ALL)
+		{
+			double dist_end = math::min(t_knot, 1.0 - t_knot);
+			double pin_w = turn_smoothstep(0.0, 0.12, dist_end);
+			w1 = math::max(cur_wx[k] + (w1 - cur_wx[k]) * pin_w, 0.004);
+			w2 = math::max(cur_wz[k] + (w2 - cur_wz[k]) * pin_w, 0.004);
+			shift2 *= pin_w;
 		}
 
 		knots[k] = {
@@ -2011,6 +2254,7 @@ fn PolyMesh? op_fit_silhouette_rgba(
  @param feather : "Boundary feather distance in meters (`[0.0, 0.5]`)"
  @param subdivs : "Linear subdivision passes applied before fitting (`0..3`)"
  @param [&inout] allocator : "Owner allocator for the returned mesh"
+ @param pin_ends : "Pin `t = 0` and `t = 1` ends smoothly over 12% of the span when `sel.kind != ALL`"
 
  @return "Owned fitted mesh preserving watertight 2-manifold topology, tags, UVs, and materials"
  @return? INVALID_SILHOUETTE_ARGS, INVALID_TURNAROUND_IMAGE, TURNAROUND_EMPTY_MASK
@@ -2022,7 +2266,8 @@ fn PolyMesh? op_fit_silhouette_files(
 	String side_path = "",
 	double feather = 0.04,
 	int subdivs = 0,
-	Allocator allocator = mem)
+	Allocator allocator = mem,
+	bool pin_ends = false)
 {
 	if (m.verts.len() == 0 || m.faces.len() == 0) return INVALID_SILHOUETTE_ARGS~;
 	Allocator dec_alloc = allocator == tmem ? mem : allocator;
@@ -2035,7 +2280,7 @@ fn PolyMesh? op_fit_silhouette_files(
 		return op_fit_silhouette_rgba(
 			m, sel,
 			front_img.rgba, front_img.width, front_img.height,
-			{}, 0, 0, feather, subdivs, allocator);
+			{}, 0, 0, feather, subdivs, allocator, pin_ends);
 	}
 
 	tex::TexImage side_img = load_turnaround_image(side_path, dec_alloc)!;
@@ -2045,5 +2290,1340 @@ fn PolyMesh? op_fit_silhouette_files(
 		m, sel,
 		front_img.rgba, front_img.width, front_img.height,
 		side_img.rgba, side_img.width, side_img.height,
-		feather, subdivs, allocator);
+		feather, subdivs, allocator, pin_ends);
+}
+
+struct TurnCsrGraph @local
+{
+	sz[] adj_off;
+	uint[] adj;
+	double[] adj_len;
+	uint[] deg;
+	bool[] is_boundary;
+}
+
+struct TurnHeapNode @local
+{
+	double dist;
+	uint vert;
+}
+
+fn ulong turn_edge_key(uint a, uint b) @local @inline
+{
+	uint lo = a < b ? a : b;
+	uint hi = a < b ? b : a;
+	return ((ulong)lo << 32) | (ulong)hi;
+}
+
+fn void turn_heap_push(List {TurnHeapNode}* heap, TurnHeapNode node) @local
+{
+	sz idx = heap.len();
+	heap.push(node);
+	while (idx > 0)
+	{
+		sz parent = (idx - 1) / 2;
+		if ((*heap)[parent].dist <= (*heap)[idx].dist) break;
+		TurnHeapNode tmp = (*heap)[parent];
+		(*heap)[parent] = (*heap)[idx];
+		(*heap)[idx] = tmp;
+		idx = parent;
+	}
+}
+
+fn TurnHeapNode turn_heap_pop(List {TurnHeapNode}* heap) @local
+{
+	TurnHeapNode top = (*heap)[0];
+	sz last = heap.len() - 1;
+	(*heap)[0] = (*heap)[last];
+	(void)heap.pop();
+	sz idx = 0;
+	while (true)
+	{
+		sz left = idx * 2 + 1;
+		sz right = left + 1;
+		sz smallest = idx;
+		if (left < last && (*heap)[left].dist < (*heap)[smallest].dist) smallest = left;
+		if (right < last && (*heap)[right].dist < (*heap)[smallest].dist) smallest = right;
+		if (smallest == idx) break;
+		TurnHeapNode tmp = (*heap)[idx];
+		(*heap)[idx] = (*heap)[smallest];
+		(*heap)[smallest] = tmp;
+		idx = smallest;
+	}
+	return top;
+}
+
+// Build flat 1-ring CSR adjacency graph and boundary vertex flags in `tmem`.
+fn TurnCsrGraph turn_build_csr_graph(PolyMesh* m) @local
+{
+	sz nv = m.verts.len();
+	HashMap {ulong, uint} edge_counts;
+	edge_counts.tinit(m.face_verts.len() + 16);
+	List {uint[2]} unique_edges;
+	unique_edges.tinit(m.face_verts.len() / 2 + 16);
+
+	for (sz fi = 0; fi < m.faces.len(); fi++)
+	{
+		uint[] loop = m.face_indices(fi);
+		if (loop.len < 2) continue;
+		for (sz k = 0; k < loop.len; k++)
+		{
+			uint v0 = loop[k];
+			uint v1 = loop[(k + 1) % loop.len];
+			if (v0 == v1) continue;
+			uint lo = v0 < v1 ? v0 : v1;
+			uint hi = v0 < v1 ? v1 : v0;
+			ulong key = turn_edge_key(lo, hi);
+			if (try c = edge_counts[key])
+			{
+				edge_counts[key] = c + 1;
+			}
+			else
+			{
+				edge_counts[key] = 1;
+				unique_edges.push({ lo, hi });
+			}
+		}
+	}
+
+	bool[] is_boundary = alloc::new_array(tmem, bool, nv);
+	uint[] deg = alloc::new_array(tmem, uint, nv);
+	foreach (e : unique_edges)
+	{
+		if ((edge_counts[turn_edge_key(e[0], e[1])] ?? 0) == 1)
+		{
+			is_boundary[e[0]] = true;
+			is_boundary[e[1]] = true;
+		}
+		deg[e[0]]++;
+		deg[e[1]]++;
+	}
+
+	sz[] adj_off = alloc::new_array(tmem, sz, nv + 1);
+	sz[] adj_cur = alloc::new_array(tmem, sz, nv);
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		adj_off[vi + 1] = adj_off[vi] + (sz)deg[vi];
+		adj_cur[vi] = adj_off[vi];
+	}
+
+	uint[] adj = alloc::new_array(tmem, uint, adj_off[nv]);
+	double[] adj_len = alloc::new_array(tmem, double, adj_off[nv]);
+	foreach (e : unique_edges)
+	{
+		uint a = e[0];
+		uint b = e[1];
+		Vec3d d = m.verts[b] - m.verts[a];
+		double len = math::sqrt(d.dot(d));
+		sz ia = adj_cur[a]++;
+		sz ib = adj_cur[b]++;
+		adj[ia] = b;
+		adj_len[ia] = len;
+		adj[ib] = a;
+		adj_len[ib] = len;
+	}
+
+	return {
+		.adj_off = adj_off,
+		.adj = adj,
+		.adj_len = adj_len,
+		.deg = deg,
+		.is_boundary = is_boundary,
+	};
+}
+
+fn void turn_compute_feather_weights(
+	PolyMesh* m,
+	bool[] is_sel_vert,
+	double feather,
+	double[] out_weights) @local => @pool()
+{
+	sz nv = m.verts.len();
+	bool any_unsel = false;
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (is_sel_vert[vi])
+		{
+			out_weights[vi] = 1.0;
+		}
+		else
+		{
+			out_weights[vi] = 0.0;
+			any_unsel = true;
+		}
+	}
+	if (!any_unsel || feather <= 1e-9) return;
+
+	TurnCsrGraph g = turn_build_csr_graph(m);
+	double[] dist = alloc::new_array(tmem, double, nv);
+	List {TurnHeapNode} heap;
+	heap.tinit(nv / 4 + 16);
+
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (is_sel_vert[vi])
+		{
+			dist[vi] = 0.0;
+			bool touches_unsel = false;
+			for (sz j = g.adj_off[vi]; j < g.adj_off[vi + 1]; j++)
+			{
+				if (!is_sel_vert[g.adj[j]])
+				{
+					touches_unsel = true;
+					break;
+				}
+			}
+			if (touches_unsel) turn_heap_push(&heap, { .dist = 0.0, .vert = (uint)vi });
+		}
+		else
+		{
+			dist[vi] = double::max;
+		}
+	}
+
+	while (heap.len() > 0)
+	{
+		TurnHeapNode cur = turn_heap_pop(&heap);
+		if (cur.dist > dist[cur.vert]) continue;
+		for (sz j = g.adj_off[cur.vert]; j < g.adj_off[cur.vert + 1]; j++)
+		{
+			uint nb = g.adj[j];
+			if (is_sel_vert[nb]) continue;
+			double nd = cur.dist + g.adj_len[j];
+			if (nd < feather && nd < dist[nb])
+			{
+				dist[nb] = nd;
+				turn_heap_push(&heap, { .dist = nd, .vert = nb });
+			}
+		}
+	}
+
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (!is_sel_vert[vi] && dist[vi] < feather)
+		{
+			out_weights[vi] = 1.0 - turn_smoothstep(0.0, feather, dist[vi]);
+		}
+	}
+}
+
+fn void turn_taubin_smooth_inplace(
+	PolyMesh* m,
+	double[] weights,
+	int iters,
+	double lambda_v,
+	double mu_v,
+	bool mirror_x) @local => @pool()
+{
+	sz nv = m.verts.len();
+	if (nv == 0 || m.faces.len() == 0 || iters <= 0) return;
+
+	TurnCsrGraph g = turn_build_csr_graph(m);
+	bool[] is_x0 = alloc::new_array(tmem, bool, nv);
+	if (mirror_x)
+	{
+		for (sz vi = 0; vi < nv; vi++)
+		{
+			if (math::abs(m.verts[vi].x) <= 1e-7) is_x0[vi] = true;
+		}
+	}
+
+	Vec3d[] cur = alloc::new_array(tmem, Vec3d, nv);
+	Vec3d[] nxt = alloc::new_array(tmem, Vec3d, nv);
+	cur[..] = m.verts.array_view()[..];
+
+	double[2] factors = { lambda_v, mu_v };
+	for (int it = 0; it < iters; it++)
+	{
+		foreach (f : factors)
+		{
+			for (sz vi = 0; vi < nv; vi++)
+			{
+				double w = weights[vi];
+				uint d = g.deg[vi];
+				if (w <= 0.0 || g.is_boundary[vi] || d == 0)
+				{
+					nxt[vi] = cur[vi];
+					continue;
+				}
+				Vec3d nb_sum = { 0.0, 0.0, 0.0 };
+				for (sz j = g.adj_off[vi]; j < g.adj_off[vi + 1]; j++)
+				{
+					nb_sum += cur[g.adj[j]];
+				}
+				Vec3d lap = nb_sum / (double)d - cur[vi];
+				Vec3d p = cur[vi] + lap * (f * w);
+				if (mirror_x && is_x0[vi]) p.x = 0.0;
+				nxt[vi] = p;
+			}
+			Vec3d[] tmp = cur;
+			cur = nxt;
+			nxt = tmp;
+		}
+	}
+
+	m.verts.array_view()[..] = cur[..];
+}
+
+fn uint turn_uf_find(uint[] parent, uint x) @local
+{
+	uint root = x;
+	while (parent[root] != root) root = parent[root];
+	while (parent[x] != root)
+	{
+		uint next = parent[x];
+		parent[x] = root;
+		x = next;
+	}
+	return root;
+}
+
+fn bool turn_jacobi_axis(double[3][3] cov, Vec3d* out_axis) @local
+{
+	double[3][3] a = cov;
+	double[3][3] v = {
+		{ 1.0, 0.0, 0.0 },
+		{ 0.0, 1.0, 0.0 },
+		{ 0.0, 0.0, 1.0 },
+	};
+	const int[3] PAIR_P = { 0, 0, 1 };
+	const int[3] PAIR_Q = { 1, 2, 2 };
+
+	for (int sweep = 0; sweep < 20; sweep++)
+	{
+		for (int pair = 0; pair < 3; pair++)
+		{
+			int p = PAIR_P[pair];
+			int q = PAIR_Q[pair];
+			double g = a[p][q];
+			if (math::abs(g) <= 1e-24) continue;
+			double tau = (a[q][q] - a[p][p]) / (2.0 * g);
+			double t = tau >= 0.0
+				? 1.0 / (tau + math::sqrt(1.0 + tau * tau))
+				: -1.0 / (-tau + math::sqrt(1.0 + tau * tau));
+			double c = 1.0 / math::sqrt(1.0 + t * t);
+			double s = t * c;
+			a[p][p] -= t * g;
+			a[q][q] += t * g;
+			a[p][q] = 0.0;
+			a[q][p] = 0.0;
+			for (int r = 0; r < 3; r++)
+			{
+				if (r == p || r == q) continue;
+				double arp = a[r][p];
+				double arq = a[r][q];
+				a[r][p] = c * arp - s * arq;
+				a[p][r] = a[r][p];
+				a[r][q] = s * arp + c * arq;
+				a[q][r] = a[r][q];
+			}
+			for (int r = 0; r < 3; r++)
+			{
+				double vrp = v[r][p];
+				double vrq = v[r][q];
+				v[r][p] = c * vrp - s * vrq;
+				v[r][q] = s * vrp + c * vrq;
+			}
+		}
+	}
+
+	int best = 0;
+	if (a[1][1] > a[best][best]) best = 1;
+	if (a[2][2] > a[best][best]) best = 2;
+	if (a[best][best] <= 1e-18) return false;
+	Vec3d axis = kmath::vec3d_safe_norm({ v[0][best], v[1][best], v[2][best] });
+	if (axis.dot(axis) <= 0.5) return false;
+	*out_axis = axis;
+	return true;
+}
+
+fn Vec3d turn_eval_limb_center(Vec3d[] centers, int cid, sz center_n, double sk) @local @inline
+{
+	double fidx_c = sk * (double)(center_n - 1);
+	sz kc0 = (sz)math::floor(fidx_c);
+	if (kc0 >= center_n - 1) kc0 = center_n - 2;
+	double ac = fidx_c - (double)kc0;
+	sz base = (sz)cid * center_n;
+	return centers[base + kc0] + (centers[base + kc0 + 1] - centers[base + kc0]) * ac;
+}
+
+// Measure average proximal-to-distal cross-section diameters matching `op_limb_profile(..., mode = TARGET)`.
+fn bool turn_measure_limb_diameters(
+	PolyMesh* m,
+	FaceSelector sel,
+	sz out_knots,
+	double[] out_up,
+	double[] out_fwd) @local => @pool()
+{
+	List {sz} sel_faces = select_faces(m, sel, tmem);
+	if (sel_faces.len() == 0) return false;
+
+	sz nv = m.verts.len();
+	bool[] is_sel_vert = alloc::new_array(tmem, bool, nv);
+	uint[] uf_parent = alloc::new_array(tmem, uint, nv);
+	for (sz vi = 0; vi < nv; vi++) uf_parent[vi] = (uint)vi;
+
+	foreach (fi : sel_faces)
+	{
+		uint[] loop = m.face_indices(fi);
+		if (loop.len == 0) continue;
+		uint r0 = turn_uf_find(uf_parent, loop[0]);
+		is_sel_vert[loop[0]] = true;
+		for (sz k = 1; k < loop.len; k++)
+		{
+			is_sel_vert[loop[k]] = true;
+			uint rk = turn_uf_find(uf_parent, loop[k]);
+			if (rk != r0) uf_parent[rk] = r0;
+		}
+	}
+
+	int[] vert_comp = alloc::new_array(tmem, int, nv);
+	foreach (&vc : vert_comp) *vc = -1;
+	HashMap {uint, int} root_to_comp;
+	root_to_comp.tinit(16);
+	int comp_count = 0;
+
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (!is_sel_vert[vi]) continue;
+		uint root = turn_uf_find(uf_parent, (uint)vi);
+		if (try cid = root_to_comp[root])
+		{
+			vert_comp[vi] = cid;
+		}
+		else
+		{
+			int cid = comp_count++;
+			root_to_comp[root] = cid;
+			vert_comp[vi] = cid;
+		}
+	}
+	if (comp_count == 0) return false;
+
+	Vec3d[] means = alloc::new_array(tmem, Vec3d, comp_count);
+	sz[] vcounts = alloc::new_array(tmem, sz, comp_count);
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		int cid = vert_comp[vi];
+		if (cid < 0) continue;
+		means[cid] += m.verts[vi];
+		vcounts[cid]++;
+	}
+	for (int cid = 0; cid < comp_count; cid++)
+	{
+		if (vcounts[cid] == 0) return false;
+		means[cid] /= (double)vcounts[cid];
+	}
+
+	double[3][3][] covs = alloc::new_array(tmem, double[3][3], comp_count);
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		int cid = vert_comp[vi];
+		if (cid < 0) continue;
+		Vec3d d = m.verts[vi] - means[cid];
+		covs[cid][0][0] += d.x * d.x;
+		covs[cid][0][1] += d.x * d.y;
+		covs[cid][0][2] += d.x * d.z;
+		covs[cid][1][1] += d.y * d.y;
+		covs[cid][1][2] += d.y * d.z;
+		covs[cid][2][2] += d.z * d.z;
+	}
+
+	Vec3d[] d_limb = alloc::new_array(tmem, Vec3d, comp_count);
+	Vec3d[] u_up = alloc::new_array(tmem, Vec3d, comp_count);
+	Vec3d[] u_fwd = alloc::new_array(tmem, Vec3d, comp_count);
+	double[] s_min = alloc::new_array(tmem, double, comp_count);
+	double[] span = alloc::new_array(tmem, double, comp_count);
+
+	for (int cid = 0; cid < comp_count; cid++)
+	{
+		covs[cid][1][0] = covs[cid][0][1];
+		covs[cid][2][0] = covs[cid][0][2];
+		covs[cid][2][1] = covs[cid][1][2];
+
+		Vec3d dl;
+		if (!turn_jacobi_axis(covs[cid], &dl)) return false;
+		Vec3d mu = means[cid];
+		bool is_arm = math::abs(dl.x) > 0.45;
+		if (is_arm)
+		{
+			if (mu.x >= 0.0 ? (dl.x < 0.0) : (dl.x > 0.0)) dl = -dl;
+		}
+		else if (dl.y > 0.0)
+		{
+			dl = -dl;
+		}
+
+		Vec3d uf;
+		Vec3d uu;
+		if (math::abs(dl.z) < 0.9)
+		{
+			uf = kmath::vec3d_safe_norm((Vec3d){ 0.0, 0.0, 1.0 } - dl * dl.z);
+			uu = kmath::vec3d_safe_norm(uf.cross(dl));
+			if (is_arm)
+			{
+				if (uu.y < 0.0) uu = -uu;
+			}
+			else
+			{
+				if (mu.x >= 0.0 ? (uu.x < 0.0) : (uu.x > 0.0)) uu = -uu;
+			}
+		}
+		else
+		{
+			uu = kmath::vec3d_safe_norm((Vec3d){ 0.0, 1.0, 0.0 } - dl * dl.y);
+			uf = kmath::vec3d_safe_norm(dl.cross(uu));
+		}
+
+		d_limb[cid] = dl;
+		u_up[cid] = uu;
+		u_fwd[cid] = uf;
+		s_min[cid] = double::max;
+		span[cid] = -double::max;
+	}
+
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		int cid = vert_comp[vi];
+		if (cid < 0) continue;
+		double s = m.verts[vi].dot(d_limb[cid]);
+		if (s < s_min[cid]) s_min[cid] = s;
+		if (s > span[cid]) span[cid] = s;
+	}
+	for (int cid = 0; cid < comp_count; cid++)
+	{
+		span[cid] -= s_min[cid];
+		if (span[cid] <= 1e-6) return false;
+	}
+
+	const sz CENTER_N = 17;
+	double[] slice_wsum = alloc::new_array(tmem, double, (sz)comp_count * CENTER_N);
+	Vec3d[] slice_psum = alloc::new_array(tmem, Vec3d, (sz)comp_count * CENTER_N);
+	const double INV_2SIG2 = 1.0 / (2.0 * 0.075 * 0.075);
+
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		int cid = vert_comp[vi];
+		if (cid < 0) continue;
+		Vec3d v = m.verts[vi];
+		double tv = (v.dot(d_limb[cid]) - s_min[cid]) / span[cid];
+		sz base = (sz)cid * CENTER_N;
+		for (sz k = 0; k < CENTER_N; k++)
+		{
+			double dt = tv - (double)k / (double)(CENTER_N - 1);
+			double w = math::exp(-(dt * dt) * INV_2SIG2);
+			slice_wsum[base + k] += w;
+			slice_psum[base + k] += v * w;
+		}
+	}
+
+	Vec3d[] centers = alloc::new_array(tmem, Vec3d, (sz)comp_count * CENTER_N);
+	for (int cid = 0; cid < comp_count; cid++)
+	{
+		sz base = (sz)cid * CENTER_N;
+		for (sz k = 0; k < CENTER_N; k++)
+		{
+			double ws = slice_wsum[base + k];
+			centers[base + k] = ws > 1e-30 ? slice_psum[base + k] / ws : means[cid];
+		}
+	}
+
+	const sz SPAN_N = 65;
+	sz n_tot = (sz)comp_count * SPAN_N;
+	double[] min_u = alloc::new_array(tmem, double, n_tot);
+	double[] max_u = alloc::new_array(tmem, double, n_tot);
+	double[] min_f = alloc::new_array(tmem, double, n_tot);
+	double[] max_f = alloc::new_array(tmem, double, n_tot);
+	int[] hit_cnt = alloc::new_array(tmem, int, n_tot);
+	for (sz i = 0; i < n_tot; i++)
+	{
+		min_u[i] = double::max;
+		max_u[i] = -double::max;
+		min_f[i] = double::max;
+		max_f[i] = -double::max;
+	}
+
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		int cid = vert_comp[vi];
+		if (cid < 0) continue;
+		Vec3d v = m.verts[vi];
+		double tv = math::clamp((v.dot(d_limb[cid]) - s_min[cid]) / span[cid], 0.0, 1.0);
+		sz k = (sz)math::round(tv * (double)(SPAN_N - 1));
+		double sk = (double)k / (double)(SPAN_N - 1);
+		if (math::abs(tv - sk) <= 1e-5)
+		{
+			Vec3d cen = turn_eval_limb_center(centers, cid, CENTER_N, sk);
+			Vec3d rel = v - cen;
+			double pu = rel.dot(u_up[cid]);
+			double pf = rel.dot(u_fwd[cid]);
+			sz idx = (sz)cid * SPAN_N + k;
+			hit_cnt[idx]++;
+			if (pu < min_u[idx]) min_u[idx] = pu;
+			if (pu > max_u[idx]) max_u[idx] = pu;
+			if (pf < min_f[idx]) min_f[idx] = pf;
+			if (pf > max_f[idx]) max_f[idx] = pf;
+		}
+	}
+
+	foreach (fi : sel_faces)
+	{
+		uint[] loop = m.face_indices(fi);
+		if (loop.len < 2) continue;
+		int cid = vert_comp[loop[0]];
+		if (cid < 0) continue;
+		for (sz i = 0; i < loop.len; i++)
+		{
+			Vec3d va = m.verts[loop[i]];
+			Vec3d vb = m.verts[loop[(i + 1) % loop.len]];
+			double ta = (va.dot(d_limb[cid]) - s_min[cid]) / span[cid];
+			double tb = (vb.dot(d_limb[cid]) - s_min[cid]) / span[cid];
+			if (math::abs(tb - ta) <= 1e-9) continue;
+
+			double t_lo = math::min(ta, tb);
+			double t_hi = math::max(ta, tb);
+			sz k0 = (sz)math::max((long)math::ceil((t_lo - 1e-9) * (double)(SPAN_N - 1)), (long)0);
+			sz k1 = (sz)math::min((long)math::floor((t_hi + 1e-9) * (double)(SPAN_N - 1)), (long)(SPAN_N - 1));
+
+			for (sz k = k0; k <= k1; k++)
+			{
+				double sk = (double)k / (double)(SPAN_N - 1);
+				double alpha = math::clamp((sk - ta) / (tb - ta), 0.0, 1.0);
+				Vec3d v_hit = va + (vb - va) * alpha;
+				Vec3d cen = turn_eval_limb_center(centers, cid, CENTER_N, sk);
+				Vec3d rel = v_hit - cen;
+				double pu = rel.dot(u_up[cid]);
+				double pf = rel.dot(u_fwd[cid]);
+				sz idx = (sz)cid * SPAN_N + k;
+				hit_cnt[idx]++;
+				if (pu < min_u[idx]) min_u[idx] = pu;
+				if (pu > max_u[idx]) max_u[idx] = pu;
+				if (pf < min_f[idx]) min_f[idx] = pf;
+				if (pf > max_f[idx]) max_f[idx] = pf;
+			}
+		}
+	}
+
+	double[] acc_up = alloc::new_array(tmem, double, out_knots);
+	double[] acc_fwd = alloc::new_array(tmem, double, out_knots);
+	double[] sp_up = alloc::new_array(tmem, double, SPAN_N);
+	double[] sp_fwd = alloc::new_array(tmem, double, SPAN_N);
+	bool[] has_hit = alloc::new_array(tmem, bool, SPAN_N);
+
+	for (int cid = 0; cid < comp_count; cid++)
+	{
+		sz base = (sz)cid * SPAN_N;
+		double sum_u = 0.0;
+		double sum_f = 0.0;
+		sz valid_n = 0;
+		for (sz k = 0; k < SPAN_N; k++)
+		{
+			has_hit[k] = false;
+			sz idx = base + k;
+			if (hit_cnt[idx] >= 4)
+			{
+				double su = max_u[idx] - min_u[idx];
+				double sf = max_f[idx] - min_f[idx];
+				if (su > 1e-4 && sf > 1e-4)
+				{
+					sp_up[k] = su;
+					sp_fwd[k] = sf;
+					has_hit[k] = true;
+					if (k >= 3 && k + 3 < SPAN_N)
+					{
+						sum_u += su;
+						sum_f += sf;
+						valid_n++;
+					}
+				}
+			}
+		}
+		if (valid_n == 0)
+		{
+			for (sz k = 0; k < SPAN_N; k++)
+			{
+				sz idx = base + k;
+				if (hit_cnt[idx] >= 2 && max_u[idx] - min_u[idx] > 1e-4 && max_f[idx] - min_f[idx] > 1e-4)
+				{
+					sp_up[k] = max_u[idx] - min_u[idx];
+					sp_fwd[k] = max_f[idx] - min_f[idx];
+					has_hit[k] = true;
+					sum_u += sp_up[k];
+					sum_f += sp_fwd[k];
+					valid_n++;
+				}
+			}
+		}
+		if (valid_n == 0)
+		{
+			for (sz k = 0; k < out_knots; k++)
+			{
+				acc_up[k] += 0.06;
+				acc_fwd[k] += 0.06;
+			}
+			continue;
+		}
+		double ref_u = sum_u / (double)valid_n;
+		double ref_f = sum_f / (double)valid_n;
+		for (sz k = 0; k < SPAN_N; k++)
+		{
+			if (has_hit[k] && (sp_up[k] < ref_u * 0.16 || sp_fwd[k] < ref_f * 0.16)) has_hit[k] = false;
+		}
+		for (sz k = 0; k < SPAN_N; k++)
+		{
+			if (has_hit[k]) continue;
+			sz prev = k;
+			while (prev > 0 && !has_hit[prev]) prev--;
+			sz next = k;
+			while (next + 1 < SPAN_N && !has_hit[next]) next++;
+			if (has_hit[prev] && has_hit[next])
+			{
+				double u = next > prev ? (double)(k - prev) / (double)(next - prev) : 0.0;
+				sp_up[k] = sp_up[prev] + (sp_up[next] - sp_up[prev]) * u;
+				sp_fwd[k] = sp_fwd[prev] + (sp_fwd[next] - sp_fwd[prev]) * u;
+			}
+			else
+			{
+				sz src_k = has_hit[prev] ? prev : next;
+				sp_up[k] = has_hit[src_k] ? sp_up[src_k] : ref_u;
+				sp_fwd[k] = has_hit[src_k] ? sp_fwd[src_k] : ref_f;
+			}
+		}
+		for (sz k = 0; k < out_knots; k++)
+		{
+			double tk = out_knots > 1 ? (double)k / (double)(out_knots - 1) : 0.0;
+			acc_up[k] += sample_profile_slice(sp_up, tk);
+			acc_fwd[k] += sample_profile_slice(sp_fwd, tk);
+		}
+	}
+
+	for (sz k = 0; k < out_knots; k++)
+	{
+		out_up[k] = acc_up[k] / (double)comp_count;
+		out_fwd[k] = acc_fwd[k] / (double)comp_count;
+	}
+	return true;
+}
+
+fn void mark_selector_verts(PolyMesh* m, FaceSelector sel, bool[] out_mask) @local => @pool()
+{
+	List {sz} faces = select_faces(m, sel, tmem);
+	foreach (fi : faces)
+	{
+		foreach (vi : m.face_indices(fi)) out_mask[vi] = true;
+	}
+}
+
+fn PolyMesh? trace_stage_torso(
+	PolyMesh* cur,
+	TurnaroundAnalysis* a,
+	double strength,
+	Allocator allocator) @local => @pool()
+{
+	FaceSelector? sel_opt = make_tag_selector("pelvis|abdomen|chest");
+	if (catch sel_opt) return cur.clone(allocator);
+	FaceSelector sel_torso = sel_opt;
+
+	Aabb3d full_box = cur.aabb();
+	Aabb3d sel_box = region_aabb(cur, sel_torso);
+	if (!full_box.valid || !sel_box.valid || sel_box.size().y <= 1e-6) return cur.clone(allocator);
+
+	const sz KNOTS = 17;
+	double[KNOTS] cur_wx;
+	double[KNOTS] cur_wz;
+	double[KNOTS] cur_cz;
+	measure_mesh_y_slices(cur, sel_torso, KNOTS, cur_wx[..], cur_wz[..], cur_cz[..]);
+
+	double char_y_min = full_box.min.y;
+	double char_h = math::max(full_box.size().y, 1e-6);
+	double sel_y_min = sel_box.min.y;
+	double sel_h = sel_box.size().y;
+
+	double sel_t_min = (sel_y_min - char_y_min) / char_h;
+	double sel_t_max = (sel_box.max.y - char_y_min) / char_h;
+	double torso_span_t = math::max(a.shoulder_t - a.crotch_t, 0.05);
+	double overlap = math::min(sel_t_max, a.shoulder_t) - math::max(sel_t_min, a.crotch_t);
+	bool use_body_t = overlap > 0.5 * torso_span_t;
+
+	SilhouettePoint[KNOTS] knots;
+	for (sz k = 0; k < KNOTS; k++)
+	{
+		double t_knot = (double)k / (double)(KNOTS - 1);
+		double y_m = sel_y_min + t_knot * sel_h;
+		double t_body = math::clamp((y_m - char_y_min) / char_h, 0.0, 1.0);
+		double u_torso = use_body_t
+			? math::clamp((t_body - a.crotch_t) / torso_span_t, 0.0, 1.0)
+			: math::clamp(t_knot / 0.94, 0.0, 1.0);
+
+		double ref_w = math::max(sample_profile_65(&a.torso_w, u_torso), 0.004);
+		ref_w = math::clamp(ref_w, cur_wx[k] * 0.55, cur_wx[k] * 1.85);
+
+		double ref_d;
+		double ref_shift2;
+		if (a.has_side)
+		{
+			ref_d = math::max(sample_profile_65(&a.torso_d, u_torso), 0.004);
+			ref_d = math::clamp(ref_d, cur_wz[k] * 0.55, cur_wz[k] * 1.85);
+			ref_shift2 = math::clamp(sample_profile_65(&a.torso_cz, u_torso) - cur_cz[k], -0.12 * char_h, 0.12 * char_h);
+		}
+		else
+		{
+			double ratio = math::clamp(ref_w / math::max(cur_wx[k], 1e-4), 0.55, 1.85);
+			ref_d = math::max(cur_wz[k] * ratio, 0.004);
+			ref_shift2 = 0.0;
+		}
+
+		double w1 = math::max(cur_wx[k] + (ref_w - cur_wx[k]) * strength, 0.004);
+		double w2 = math::max(cur_wz[k] + (ref_d - cur_wz[k]) * strength, 0.004);
+		double shift2 = ref_shift2 * strength;
+
+		// Pin outer 12% ends smoothly toward the mesh's own cross-sections to avoid neck/hip steps.
+		double pin_w = turn_smoothstep(0.0, 0.12, math::min(t_knot, 1.0 - t_knot));
+		w1 = math::max(cur_wx[k] + (w1 - cur_wx[k]) * pin_w, 0.004);
+		w2 = math::max(cur_wz[k] + (w2 - cur_wz[k]) * pin_w, 0.004);
+		shift2 *= pin_w;
+
+		knots[k] = {
+			.t = t_knot,
+			.w1 = w1,
+			.w2 = w2,
+			.shift1 = 0.0,
+			.shift2 = shift2,
+		};
+	}
+
+	return op_silhouette(cur, knots[..], Axis.Y, SilhouetteMode.TARGET, sel_torso, feather: 0.075, subdivs: 0, allocator: allocator);
+}
+
+fn PolyMesh? trace_stage_legs(
+	PolyMesh* cur,
+	TurnaroundAnalysis* a,
+	double char_h,
+	double strength,
+	Allocator allocator) @local => @pool()
+{
+	FaceSelector? sel_legs_opt = make_tag_selector("thigh|shin");
+	if (catch sel_legs_opt) return cur.clone(allocator);
+	FaceSelector sel_legs = sel_legs_opt;
+
+	const sz KNOTS = 17;
+	double[KNOTS] cur_up;
+	double[KNOTS] cur_fwd;
+	if (!turn_measure_limb_diameters(cur, sel_legs, KNOTS, cur_up[..], cur_fwd[..]))
+	{
+		return cur.clone(allocator);
+	}
+
+	LimbProfilePoint[KNOTS] lknots;
+	for (sz k = 0; k < KNOTS; k++)
+	{
+		double t_k = (double)k / (double)(KNOTS - 1);
+		double ref_up = sample_profile_slice(a.leg_diam_m[..], t_k);
+		double ref_fwd = sample_profile_slice(a.leg_depth_m[..], t_k);
+		double raw_up = cur_up[k] + (ref_up - cur_up[k]) * strength;
+		double raw_fwd = cur_fwd[k] + (ref_fwd - cur_fwd[k]) * strength;
+		lknots[k] = {
+			.t = t_k,
+			.r_up = math::max(math::clamp(raw_up, cur_up[k] * 0.65, cur_up[k] * 1.65), 0.005),
+			.r_fwd = math::max(math::clamp(raw_fwd, cur_fwd[k] * 0.65, cur_fwd[k] * 1.65), 0.005),
+			.bow_up = 0.0,
+			.bow_fwd = 0.0,
+		};
+	}
+
+	PolyMesh out = op_limb_profile(
+		cur, lknots[..], sel_legs,
+		mirror_x: true, feather: 0.05, subdivs: 0,
+		allocator: allocator, mode: SilhouetteMode.TARGET)!;
+	defer catch out.free();
+
+	sz nv = out.verts.len();
+	bool[] is_leg_vert = alloc::new_array(tmem, bool, nv);
+	bool[] is_foot_vert = alloc::new_array(tmem, bool, nv);
+	mark_selector_verts(&out, sel_legs, is_leg_vert);
+	if (try sel_foot = make_tag_selector("foot"))
+	{
+		mark_selector_verts(&out, sel_foot, is_foot_vert);
+	}
+
+	double y_hip = -double::max;
+	double y_ank = double::max;
+	double min_medial_foot_x = double::max;
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		Vec3d v = out.verts[vi];
+		if (is_leg_vert[vi])
+		{
+			if (v.y > y_hip) y_hip = v.y;
+			if (v.y < y_ank) y_ank = v.y;
+		}
+		if (is_foot_vert[vi] && math::abs(v.x) > 1e-5)
+		{
+			double ax = math::abs(v.x);
+			if (ax < min_medial_foot_x) min_medial_foot_x = ax;
+		}
+	}
+	if (y_hip <= y_ank + 1e-5) return out;
+	double span_y = y_hip - y_ank;
+
+	// Measure current single-leg medial X centerline cleanly across thigh and shin.
+	double[KNOTS] wsum;
+	double[KNOTS] xsum;
+	const double INV_2SIG2 = 1.0 / (2.0 * 0.045 * 0.045);
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (!is_leg_vert[vi]) continue;
+		Vec3d v = out.verts[vi];
+		double tv = math::clamp((y_hip - v.y) / span_y, 0.0, 1.0);
+		double ax = math::abs(v.x);
+		for (sz k = 0; k < KNOTS; k++)
+		{
+			double dt = tv - (double)k / (double)(KNOTS - 1);
+			double w = math::exp(-(dt * dt) * INV_2SIG2);
+			wsum[k] += w;
+			xsum[k] += ax * w;
+		}
+	}
+
+	double[KNOTS] dx_knots;
+	double[KNOTS] min_ax_band;
+	for (sz k = 0; k < KNOTS; k++) min_ax_band[k] = double::max;
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (!is_leg_vert[vi]) continue;
+		Vec3d v = out.verts[vi];
+		double tv = math::clamp((y_hip - v.y) / span_y, 0.0, 1.0);
+		sz k = (sz)math::round(tv * (double)(KNOTS - 1));
+		double ax = math::abs(v.x);
+		if (ax > 1e-5 && ax < min_ax_band[k]) min_ax_band[k] = ax;
+	}
+
+	for (sz k = 0; k < KNOTS; k++)
+	{
+		double t_k = (double)k / (double)(KNOTS - 1);
+		double cur_cx = wsum[k] > 1e-20 ? xsum[k] / wsum[k] : 0.08;
+		double ref_cx = sample_profile_slice(a.leg_cx_m[..], t_k);
+		double raw_dx = math::clamp((ref_cx - cur_cx) * strength, -0.14 * char_h, 0.14 * char_h);
+		double ramp = turn_smoothstep(0.03, 0.55, t_k);
+		double dx = raw_dx * ramp;
+		if (dx < 0.0)
+		{
+			double min_ax = min_ax_band[k] < double::max * 0.5 ? min_ax_band[k] : cur_cx * 0.5;
+			if (k >= KNOTS - 2 && min_medial_foot_x < double::max * 0.5)
+			{
+				min_ax = math::min(min_ax, min_medial_foot_x);
+			}
+			double min_dx = -(math::max(0.0, min_ax - 0.004));
+			if (dx < min_dx) dx = min_dx;
+		}
+		dx_knots[k] = dx;
+	}
+
+	double dx_ankle = dx_knots[KNOTS - 1];
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		Vec3d v = out.verts[vi];
+		if (math::abs(v.x) <= 1e-7) continue;
+		double sign = v.x >= 0.0 ? 1.0 : -1.0;
+		if (is_foot_vert[vi] && !is_leg_vert[vi])
+		{
+			out.verts[vi].x = v.x + sign * dx_ankle;
+		}
+		else if (is_leg_vert[vi])
+		{
+			double tv = math::clamp((y_hip - v.y) / span_y, 0.0, 1.0);
+			double dx = is_foot_vert[vi] ? dx_ankle : sample_profile_slice(dx_knots[..], tv);
+			out.verts[vi].x = v.x + sign * dx;
+		}
+	}
+
+	return out;
+}
+
+fn PolyMesh? trace_stage_arms(
+	PolyMesh* cur,
+	TurnaroundAnalysis* a,
+	double char_h,
+	double strength,
+	Allocator allocator) @local => @pool()
+{
+	FaceSelector? sel_arms_opt = make_tag_selector("upper_arm|forearm");
+	if (catch sel_arms_opt) return cur.clone(allocator);
+	FaceSelector sel_arms = sel_arms_opt;
+
+	const sz KNOTS = 17;
+	double[KNOTS] cur_up;
+	double[KNOTS] cur_fwd;
+	if (!turn_measure_limb_diameters(cur, sel_arms, KNOTS, cur_up[..], cur_fwd[..]))
+	{
+		return cur.clone(allocator);
+	}
+
+	LimbProfilePoint[KNOTS] aknots;
+	for (sz k = 0; k < KNOTS; k++)
+	{
+		double t_k = (double)k / (double)(KNOTS - 1);
+		double ref_up = sample_profile_slice(a.arm_diam_m[..], t_k);
+		double raw_up = cur_up[k] + (ref_up - cur_up[k]) * strength;
+		double r_up = math::max(math::clamp(raw_up, cur_up[k] * 0.70, cur_up[k] * 1.55), 0.005);
+		double scale_u = r_up / math::max(cur_up[k], 1e-4);
+		double r_fwd = math::max(cur_fwd[k] * scale_u, 0.005);
+		aknots[k] = {
+			.t = t_k,
+			.r_up = r_up,
+			.r_fwd = r_fwd,
+			.bow_up = 0.0,
+			.bow_fwd = 0.0,
+		};
+	}
+
+	PolyMesh out = op_limb_profile(
+		cur, aknots[..], sel_arms,
+		mirror_x: true, feather: 0.055, subdivs: 0,
+		allocator: allocator, mode: SilhouetteMode.TARGET)!;
+	defer catch out.free();
+
+	sz nv = out.verts.len();
+	bool[] is_arm_vert = alloc::new_array(tmem, bool, nv);
+	bool[] is_hand_vert = alloc::new_array(tmem, bool, nv);
+	mark_selector_verts(&out, sel_arms, is_arm_vert);
+	if (try sel_hand = make_tag_selector("wrist|palm|thumb|index|middle|ring|pinky"))
+	{
+		mark_selector_verts(&out, sel_hand, is_hand_vert);
+	}
+
+	double x_sh = double::max;
+	double x_wr_max = 0.0;
+	double seam_sum = 0.0;
+	sz seam_cnt = 0;
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (!is_arm_vert[vi]) continue;
+		double ax = math::abs(out.verts[vi].x);
+		if (ax < x_sh) x_sh = ax;
+		if (ax > x_wr_max) x_wr_max = ax;
+		if (is_hand_vert[vi])
+		{
+			seam_sum += ax;
+			seam_cnt++;
+		}
+	}
+	double x_wr = seam_cnt > 0 ? seam_sum / (double)seam_cnt : x_wr_max;
+	if (x_wr <= x_sh + 1e-5) return out;
+	double span_x = x_wr - x_sh;
+
+	double[KNOTS] wsum;
+	double[KNOTS] ysum;
+	const double INV_2SIG2 = 1.0 / (2.0 * 0.05 * 0.05);
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (!is_arm_vert[vi]) continue;
+		Vec3d v = out.verts[vi];
+		double tv = math::clamp((math::abs(v.x) - x_sh) / span_x, 0.0, 1.0);
+		for (sz k = 0; k < KNOTS; k++)
+		{
+			double dt = tv - (double)k / (double)(KNOTS - 1);
+			double w = math::exp(-(dt * dt) * INV_2SIG2);
+			wsum[k] += w;
+			ysum[k] += v.y * w;
+		}
+	}
+
+	double[KNOTS] dy_knots;
+	for (sz k = 0; k < KNOTS; k++)
+	{
+		double t_k = (double)k / (double)(KNOTS - 1);
+		double cur_cy = wsum[k] > 1e-20 ? ysum[k] / wsum[k] : a.arm_cy_m[0];
+		double ref_cy = sample_profile_slice(a.arm_cy_m[..], t_k);
+		double raw_dy = math::clamp((ref_cy - cur_cy) * strength, -0.09 * char_h, 0.09 * char_h);
+		dy_knots[k] = raw_dy * turn_smoothstep(0.05, 0.65, t_k);
+	}
+
+	double dy_wrist = dy_knots[KNOTS - 1];
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (is_hand_vert[vi])
+		{
+			out.verts[vi].y += dy_wrist;
+		}
+		else if (is_arm_vert[vi])
+		{
+			double tv = math::clamp((math::abs(out.verts[vi].x) - x_sh) / span_x, 0.0, 1.0);
+			out.verts[vi].y += sample_profile_slice(dy_knots[..], tv);
+		}
+	}
+
+	return out;
+}
+
+fn void trace_stage_head_inplace(
+	PolyMesh* cur,
+	TurnaroundAnalysis* a,
+	TurnaroundTraceExtra* extra,
+	double strength) @local => @pool()
+{
+	FaceSelector? sel_skin_opt = make_tag_selector("face|scalp|ears|brows|eyelids|nose|lips");
+	FaceSelector? sel_skull_opt = make_tag_selector("face|scalp|brows|eyelids|nose|lips");
+	if (catch sel_skin_opt) return;
+	if (catch sel_skull_opt) return;
+
+	Aabb3d skull_box = region_aabb(cur, sel_skull_opt);
+	if (!skull_box.valid || skull_box.size().x <= 1e-4 || skull_box.size().z <= 1e-4) return;
+
+	double cur_hw = skull_box.size().x;
+	double cur_hd = skull_box.size().z;
+	double ref_hw = extra.head_w_m > 1e-4 ? extra.head_w_m : cur_hw;
+	double raw_sx = math::clamp(ref_hw / cur_hw, 0.82, 1.22);
+	double scale_x = math::clamp(1.0 + (raw_sx - 1.0) * strength, 0.82, 1.22);
+
+	double scale_z = scale_x;
+	if (a.has_side && extra.head_d_m > 1e-4)
+	{
+		double raw_sz = math::clamp(extra.head_d_m / cur_hd, 0.82, 1.22);
+		scale_z = math::clamp(1.0 + (raw_sz - 1.0) * strength, 0.82, 1.22);
+	}
+	if (math::abs(scale_x - 1.0) <= 1e-6 && math::abs(scale_z - 1.0) <= 1e-6) return;
+
+	sz nv = cur.verts.len();
+	bool[] is_skin_vert = alloc::new_array(tmem, bool, nv);
+	mark_selector_verts(cur, sel_skin_opt, is_skin_vert);
+
+	double[] weights = alloc::new_array(tmem, double, nv);
+	turn_compute_feather_weights(cur, is_skin_vert, 0.04, weights);
+
+	double head_cz = skull_box.center().z;
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		double w = weights[vi];
+		if (w <= 0.0) continue;
+		Vec3d orig = cur.verts[vi];
+		Vec3d target = { orig.x * scale_x, orig.y, head_cz + (orig.z - head_cz) * scale_z };
+		cur.verts[vi] = orig + (target - orig) * w;
+		if (math::abs(orig.x) <= 1e-7) cur.verts[vi].x = 0.0;
+	}
+
+	// Transform 3D eyeballs separately around each socket center with uniform sphere scaling
+	// capped at `min(1, scale_x, scale_z)` so eyeballs stay strictly inside eyelid/cheek clearances.
+	if (try sel_eyes = make_tag_selector("eye_*"))
+	{
+		bool[] is_eye_vert = alloc::new_array(tmem, bool, nv);
+		mark_selector_verts(cur, sel_eyes, is_eye_vert);
+		double s_eye = math::min(1.0, math::min(scale_x, scale_z));
+
+		for (int side = 0; side < 2; side++)
+		{
+			Aabb3d ebox;
+			for (sz vi = 0; vi < nv; vi++)
+			{
+				if (!is_eye_vert[vi]) continue;
+				if (side == 0 ? cur.verts[vi].x >= 0.0 : cur.verts[vi].x < 0.0)
+				{
+					ebox.expand(cur.verts[vi]);
+				}
+			}
+			if (!ebox.valid) continue;
+			Vec3d ec = ebox.center();
+			Vec3d ec_new = { ec.x * scale_x, ec.y, head_cz + (ec.z - head_cz) * scale_z };
+			for (sz vi = 0; vi < nv; vi++)
+			{
+				if (!is_eye_vert[vi]) continue;
+				if (side == 0 ? cur.verts[vi].x >= 0.0 : cur.verts[vi].x < 0.0)
+				{
+					cur.verts[vi] = ec_new + (cur.verts[vi] - ec) * s_eye;
+				}
+			}
+		}
+	}
+}
+
+fn void trace_stage_fair_and_ground(
+	PolyMesh* cur,
+	double orig_min_y,
+	int smooth_iters,
+	bool has_anatomy) @local => @pool()
+{
+	if (smooth_iters > 0)
+	{
+		sz nv = cur.verts.len();
+		double[] weights = alloc::new_array(tmem, double, nv);
+		if (has_anatomy)
+		{
+			bool[] is_smooth = alloc::new_array(tmem, bool, nv);
+			bool[] is_frozen = alloc::new_array(tmem, bool, nv);
+			if (try sel_sm = make_tag_selector("pelvis|abdomen|chest|neck|upper_arm|forearm|thigh|shin"))
+			{
+				mark_selector_verts(cur, sel_sm, is_smooth);
+			}
+			if (try sel_fr = make_tag_selector("face|eyelids|lips|brows|nose|ears|eye_*|palm|thumb|index|middle|ring|pinky|foot|scalp|wrist"))
+			{
+				mark_selector_verts(cur, sel_fr, is_frozen);
+			}
+			for (sz vi = 0; vi < nv; vi++)
+			{
+				if (is_smooth[vi] && !is_frozen[vi]) weights[vi] = 1.0;
+			}
+		}
+		else
+		{
+			foreach (&w : weights) *w = 1.0;
+		}
+		turn_taubin_smooth_inplace(cur, weights, smooth_iters, 0.42, -0.44, true);
+	}
+	op_ground(cur, orig_min_y);
+}
+
+<*
+ Whole-body smooth turnaround tracer conforming torso, bilateral legs/feet, bilateral arms/hands,
+ and head aspect ratios of `m` to orthographic front (and optional side) RGBA8 turnaround sheets.
+
+ Uses endpoint-pinned torso fitting, clamped bilateral limb profiling and centerline X/Y alignment,
+ uniform orbital-socket eyeball preservation, and volume-preserving Taubin junction fairing
+ (`lambda = 0.42`, `mu = -0.44`) while freezing delicate facial/hand/foot feature regions.
+ Untagged meshes fall back gracefully to whole-body `op_fit_silhouette_rgba` plus Taubin smoothing.
+
+ @param [&in] m : "Source mesh (e.g. `humanoid_base`)"
+ @param [in] front_rgba : "Front turnaround RGBA8 buffer"
+ @param front_w : "Front image width in pixels"
+ @param front_h : "Front image height in pixels"
+ @param [in] side_rgba : "Optional side turnaround RGBA8 buffer"
+ @param side_w : "Side image width in pixels (`0` when no side image)"
+ @param side_h : "Side image height in pixels (`0` when no side image)"
+ @param strength : "Trace blend strength in `[0.0, 1.5]` (`0.0` returns an exact clone)"
+ @param smooth_iters : "Taubin junction fairing passes in `0..12`"
+ @param [&inout] allocator : "Owner allocator for the returned mesh"
+
+ @return "Owned traced mesh preserving watertight 2-manifold topology, tags, UVs, and materials"
+ @return? INVALID_SILHOUETTE_ARGS, INVALID_TURNAROUND_IMAGE, TURNAROUND_EMPTY_MASK
+*>
+fn PolyMesh? op_trace_turnaround_rgba(
+	PolyMesh* m,
+	char[] front_rgba,
+	uint front_w,
+	uint front_h,
+	char[] side_rgba = {},
+	uint side_w = 0,
+	uint side_h = 0,
+	double strength = 1.0,
+	int smooth_iters = 2,
+	Allocator allocator = mem) => @pool()
+{
+	if (m.verts.len() == 0 || m.faces.len() == 0
+		|| !math::is_finite(strength) || strength < 0.0 || strength > 1.5
+		|| smooth_iters < 0 || smooth_iters > 12)
+	{
+		return INVALID_SILHOUETTE_ARGS~;
+	}
+
+	Aabb3d full_box = m.aabb();
+	if (!full_box.valid || full_box.size().y <= 1e-6) return INVALID_SILHOUETTE_ARGS~;
+
+	if (strength == 0.0) return m.clone(allocator);
+
+	TurnaroundTraceExtra extra;
+	TurnaroundAnalysis a = analyze_turnaround_core(
+		front_rgba, front_w, front_h,
+		side_rgba, side_w, side_h,
+		full_box.size().y, &extra)!;
+
+	bool has_anatomy = (m.find_region("pelvis") != 0 && m.find_region("chest") != 0);
+	if (!has_anatomy)
+	{
+		PolyMesh fitted = op_fit_silhouette_rgba(
+			m, { .kind = ALL },
+			front_rgba, front_w, front_h,
+			side_rgba, side_w, side_h,
+			feather: 0.04, subdivs: 0, allocator: allocator)!;
+		defer catch fitted.free();
+		if (math::abs(strength - 1.0) > 1e-9 && fitted.verts.len() == m.verts.len())
+		{
+			for (sz vi = 0; vi < fitted.verts.len(); vi++)
+			{
+				Vec3d orig = m.verts[vi];
+				fitted.verts[vi] = orig + (fitted.verts[vi] - orig) * strength;
+			}
+		}
+		trace_stage_fair_and_ground(&fitted, full_box.min.y, smooth_iters, false);
+		return fitted;
+	}
+
+	double char_h = full_box.size().y;
+
+	// Stage A: Endpoint-pinned torso silhouette (`pelvis|abdomen|chest`).
+	PolyMesh stage_a = trace_stage_torso(m, &a, strength, allocator)!;
+	defer stage_a.free();
+
+	// Stage B: Bilateral leg girth + centerline X alignment + rigid foot carry.
+	PolyMesh stage_b = trace_stage_legs(&stage_a, &a, char_h, strength, allocator)!;
+	defer stage_b.free();
+
+	// Stage C: Bilateral arm thickness + gentle Y alignment + rigid hand carry.
+	PolyMesh out = extra.has_arms
+		? trace_stage_arms(&stage_b, &a, char_h, strength, allocator)!
+		: stage_b.clone(allocator);
+	defer catch out.free();
+
+	// Stage D: Gentle head aspect X/Z fit with orbital-socket eyeball preservation.
+	trace_stage_head_inplace(&out, &a, &extra, strength);
+
+	// Stage E: Volume-preserving Taubin junction fairing + sole re-grounding.
+	trace_stage_fair_and_ground(&out, full_box.min.y, smooth_iters, true);
+
+	return out;
+}
+
+<*
+ Load PNG/JPEG/KTX2 turnaround image files and smoothly trace a whole body mesh to match.
+
+ @param [&in] m : "Source mesh (e.g. `humanoid_base`)"
+ @param front_path : "Path to front orthographic turnaround image"
+ @param side_path : "Optional path to side orthographic turnaround image (`""` to omit)"
+ @param strength : "Trace blend strength in `[0.0, 1.5]` (`0.0` returns an exact clone)"
+ @param smooth_iters : "Taubin junction fairing passes in `0..12`"
+ @param [&inout] allocator : "Owner allocator for the returned mesh"
+
+ @return "Owned traced mesh preserving watertight 2-manifold topology, tags, UVs, and materials"
+ @return? INVALID_SILHOUETTE_ARGS, INVALID_TURNAROUND_IMAGE, TURNAROUND_EMPTY_MASK
+*>
+fn PolyMesh? op_trace_turnaround_files(
+	PolyMesh* m,
+	String front_path,
+	String side_path = "",
+	double strength = 1.0,
+	int smooth_iters = 2,
+	Allocator allocator = mem)
+{
+	if (m.verts.len() == 0 || m.faces.len() == 0
+		|| !math::is_finite(strength) || strength < 0.0 || strength > 1.5
+		|| smooth_iters < 0 || smooth_iters > 12)
+	{
+		return INVALID_SILHOUETTE_ARGS~;
+	}
+	if (strength == 0.0)
+	{
+		Aabb3d box = m.aabb();
+		if (!box.valid || box.size().y <= 1e-6) return INVALID_SILHOUETTE_ARGS~;
+		return m.clone(allocator);
+	}
+
+	Allocator dec_alloc = allocator == tmem ? mem : allocator;
+
+	tex::TexImage front_img = load_turnaround_image(front_path, dec_alloc)!;
+	defer front_img.free();
+
+	if (side_path.len == 0)
+	{
+		return op_trace_turnaround_rgba(
+			m,
+			front_img.rgba, front_img.width, front_img.height,
+			{}, 0, 0, strength, smooth_iters, allocator);
+	}
+
+	tex::TexImage side_img = load_turnaround_image(side_path, dec_alloc)!;
+	defer side_img.free();
+
+	return op_trace_turnaround_rgba(
+		m,
+		front_img.rgba, front_img.width, front_img.height,
+		side_img.rgba, side_img.width, side_img.height,
+		strength, smooth_iters, allocator);
 }

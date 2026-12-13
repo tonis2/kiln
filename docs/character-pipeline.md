@@ -2,126 +2,122 @@
 
 This guide covers the recommended end-to-end workflow for modeling, sculpting, clothing, texturing, and validating stylized or realistic **3D game characters** in `.kiln` — producing clean watertight 2-manifold meshes, auto-unwrapped UVs, and baked PBR `.glb` assets.
 
-> **Golden Rule — Separate Base Proportions from Clothing**: Never model a full clothed + haired character in a single blind pass from a posed concept image. Posed limbs and baggy garments hide the underlying skeleton and cause severe proportion drift (too-wide adult shoulders, corset waists, tiny extremities, or elongated faces). Always **lock and verify the unclothed T-pose/A-pose base mesh first**, then extract garments and hair directly off that verified body.
+> **Golden Rule — Separate Base Proportions from Clothing & Sculpt from a Neutral Smooth Cage**: Never model a full clothed + haired character in one pass from a posed concept image, and avoid relying on rigid preset archetypes that force pre-baked muscle bumps onto every character. Always start from a **clean, bump-free neutral quad cage** (`muscle_tone=0.0` / `smooth_base`), insert **Blender `Ctrl+R`-style edge loops (`loop_cut`)** where finer silhouette curvature is needed, **trace your front/side turnaround (`trace_turnaround`)**, fine-tune local areas with **proportional slim/fatten rings (`shape_ring`)**, and verify the unclothed base mesh against `--ref` **before** extracting garments and hair.
 
 ---
 
 ## 1. Recommended 6-Stage Workflow (Human + AI Agents)
 
-1. **Stage 1 — Measure Turnarounds & Prep Canonical Ortho Sheets**
-   - When starting from orthographic **front + side T-pose** reference PNGs, run `kiln measure <front.png> [side.png] [--height 1.56]` first to measure landmarks (crotch, waist, armpit, shoulder, neck) and output a calibrated `humanoid_base(...)` + `silhouette(...)` `.kiln` starter.
-   - When starting from a posed, clothed 2D illustration, generate (or sketch) clean orthographic front/side T-pose sheets first (Sheet A: unclothed base mannequin, Sheet B: front face + depth map, Sheet C: outfit & hairstyle breakdown).
-2. **Stage 2 — Establish the Unclothed Base Mesh & Proportions (`humanoid_base`)**
-   - Pick an `archetype` (`"adult"`, `"teen"`, `"jrpg"`, `"chibi"`, `"heroic"`, or `"brute"` — e.g. `humanoid_base(archetype="jrpg", pose="tpose")`) and refine `height`, `head_scale`, segment ratios (`torso_len`, `leg_len`, `arm_len`, `neck_len`), extremity ratios (`hand_scale`, `foot_scale`, `wrist_thick`, `ankle_thick`, `hip_spacing`, `shoulder_slope`), skull aspect (`head_w`, `head_h`, `head_d`), facial feature heights (`eye_y`, `nose_y`, `mouth_y`), and `spine_arch`.
-   - Render `front` and `right` previews (`--preview front:front.png --preview right:right.png`) — optionally diffing against your reference via `--ref front.png` — and verify base proportions before adding clothing.
-3. **Stage 3 — Match Bespoke Silhouette & Curvature (`fit_silhouette`, `silhouette`, `limb_profile`, `ffd`, `sculpt_*`)**
-   - Fit torso/body regions directly to reference sheets with `fit_silhouette(by_tag("pelvis|abdomen|chest"), "front.png", side="side.png")`, refine cross-sections in exact meters using `silhouette(..., mode="target")`, shape limb diameters in `mode="scale"` or `mode="target"` via `limb_profile(...)`, adjust broad appeal using `ffd(...)`, and sculpt local detail with `sculpt_grab` / `sculpt_inflate` / `sculpt_crease` / `sculpt_smooth`.
-   - Check exact world-space dimensions numerically with `region_size(by_tag(...))` and `region_center(by_tag(...))`.
+1. **Stage 1 — Prep Canonical Ortho Sheets & Run `kiln measure`**
+   - When starting from a posed, clothed 2D illustration, first generate (or sketch) clean orthographic **front + side T-pose** unclothed mannequin sheets on a flat solid background (Sheet A: bald unclothed T-pose front & side mannequin, Sheet B: front face close-up + optional depth map, Sheet C: outfit & hairstyle reference).
+   - Run `kiln measure <front.png> [side.png] [--height 1.50]` to measure exact anatomical landmarks (`crotch`, `waist`, `armpit`, `shoulder`, `neck`), `head_scale`, segment length ratios, and torso/limb widths automatically — zero manual pixel-to-meter guessing.
+2. **Stage 2 — Start from a Neutral Bump-Free Smooth Base Cage (`muscle_tone=0.0` / `smooth_base`)**
+   - Build a clean, circular-ring all-quad mannequin using `humanoid_base(..., muscle_tone=0.0, pose="tpose")` (or `smooth_base(...)`) calibrated with the overall `height`, `head_scale`, `torso_len`, `leg_len`, `arm_len`, `neck_len`, `hand_scale`, and `foot_scale` measured in Stage 1.
+   - Keeping `muscle_tone=0.0` (or `0.05..0.20` for soft stylized anatomy, raising toward `1.0` only when you specifically want defined athletic deltoid/bicep/quad/calf ridges) eliminates forced "action-figure" muscle bumps so the silhouette is yours to shape cleanly.
+3. **Stage 3 — Blender `Ctrl+R` Loop Cuts (`loop_cut`), Whole-Body Tracing (`trace_turnaround`) & Proportional Ring Shaping (`shape_ring`)**
+   - **Add loops first (`Ctrl+R`)**: Insert extra quad edge rings *only* where your reference curves sharply (waist/ribs, calves/shins, forearms, cheeks) using `loop_cut(at=..., dir=y, cuts=2, smooth=true, mirror_x=true)` — Catmull-Rom curvature interpolation keeps new cuts silky-smooth and 100% watertight all-quad.
+   - **Trace front + side turnarounds smoothly**: Pipe into `trace_turnaround("front.png", side="side.png", strength=1.0, smooth=3)` to conform torso width/depth/S-curve, bilateral leg thickness & ankle X stance, bilateral arm thickness & Y height, and head aspect simultaneously across Taubin-smoothed shoulder/hip junctions (zero boundary steps).
+   - **Slim / fatten locally (`O`-key proportional editing)**: Refine any region smoothly with `shape_ring(at=..., scale=(sx, sz), shift=..., axis="auto", radius=0.12, smooth=2, mirror_x=true)` — C² Wendland geodesic falloff crosses region boundaries (`pelvis ↔ thigh`, `chest ↔ upper_arm`) seamlessly followed by volume-preserving Taubin smoothing so transitions never crease.
+   - Verify unclothed front & side silhouettes numerically with `--preview front:... --ref front.png` and `--preview left:... --ref side.png` (`left` view faces right `+Z`; `right` view faces left) until front & side `IoU` are clean (`>= 0.80–0.90`).
 4. **Stage 4 — Facial Details (3D Anatomical Tags + Optional 2D Depth/Albedo Projection)**
-   - Either shade the built-in 3D facial topology (`eye_sclera`, `eye_iris`, `eye_pupil`, `eyelids`, `brows`, `lips`) with `std/characters.kiln` materials, **or** project an AI-generated front face depth map + color painting onto `by_tag("face")` via `displace_proj` + `decal_proj`.
+   - Either shade the built-in 3D facial topology (`eye_sclera`, `eye_iris`, `eye_pupil`, `eyelids`, `brows`, `lips`) with `std/characters.kiln` materials, **or** project an AI-generated front face color painting + depth map onto `by_tag("face")` via `displace_proj` + `decal_proj`.
 5. **Stage 5 — Conform Garments, Surface Straps, Hair & Creature Appendages**
-   - Extract non-clipping, watertight double-walled garments directly from the sculpted body using `extract(...)` (combining region tags with selector boolean operators `&`, `+`, `-`, `!` before `border_smooth`), strip occluded unseen skin under clothes cleanly with `cull_under([vest, trousers, ...])`, and project belts/straps cleanly over the surface with `project_curve(...)` piped into `tube(...)` or `sweep(...)`.
+   - Extract non-clipping, watertight double-walled garments directly from the verified body using `extract(...)` (combining region tags with selector boolean operators `&`, `+`, `-`, `!` before `border_smooth`), strip occluded unseen skin beneath opaque clothes with `cull_under([vest, trousers, ...])`, and project belts/straps cleanly over the surface with `project_curve(...)` piped into `tube(...)` or `sweep(...)`.
    - Build collision-aware anime hair blades with `hair_lock(...)` or the layered `hair_anime_bob(body)` macro, and multi-branching tails, horns, or wings with `skin_tree(...)`.
 6. **Stage 6 — Painterly PBR Shading, Assembly Lint & KTX2 `.glb` Bake**
-   - Apply `painted_skin`, `painted_cloth`, `painted_leather`, `painted_hair`, or custom Tex-Graph shaders, boost facial UV texels with `uv_weight(3.5, faces=by_tag("face"))`, run `kiln inspect <file.kiln> --lint`, and bake to `.glb` (`--textures ktx2`).
+   - Apply `painted_skin`, `painted_cloth`, `painted_leather`, `painted_hair`, or custom Tex-Graph shaders, boost facial UV texels with `uv_weight(4.0, faces=by_tag("face|lips|brows|eyelids"))`, run `kiln inspect <file.kiln> --lint`, and bake all views + KTX2 `.glb` in one pass (`--textures ktx2`).
 
 ---
 
-## 2. Anatomical Base Meshes & Built-In Region Tags
+## 2. Neutral Smooth Base Cage & Built-In Region Tags
 
-`humanoid_base`, `head_base`, and `hand_base` generate **100% polygonal, watertight, all-quad** Catmull-Clark cages in native Y-up meters (`+Y` up, `+Z` forward, `+X` right), grounded at `y = 0` and symmetric across `X = 0`.
+`humanoid_base`, `smooth_base`, `head_base`, and `hand_base` generate **100% polygonal, watertight, all-quad** cages in native Y-up meters (`+Y` up, `+Z` forward, `+X` right), grounded at `y = 0` and symmetric across `X = 0`.
 
 ```python
 import "std/anatomy.kiln"
 import "std/characters.kiln"
 
-_body = humanoid_base(
-  archetype="jrpg", height=1.54, pose="tpose",
-  hand_scale=1.38, foot_scale=1.34, wrist_thick=1.24, ankle_thick=1.22,
-  hip_spacing=0.82, shoulder_slope=0.36,
-  eye_y=0.0, nose_y=-0.15, mouth_y=-0.25,
-  hand_curl=0.18, hand_spread=0.12, thumb_curl=0.15,
+# 1. Neutral, bump-free smooth quad base (`muscle_tone=0.0`, circular limb rings)
+_base = humanoid_base(
+  height=1.50, pose="tpose", muscle_tone=0.0,
+  head_scale=1.66, head_w=0.98, head_h=1.02, head_d=0.92,
+  torso_len=0.98, leg_len=0.85, arm_len=0.93, neck_len=0.62,
+  hand_scale=1.34, foot_scale=1.34, wrist_thick=1.22, ankle_thick=1.26,
+  style="anime", anime=0.95, eye_size=1.48, eye_height=1.40, iris_size=1.35,
   include_eyes=true, subdivs=1
 )
+
+# 2. Drop Blender Ctrl+R loop cuts where we want extra silhouette curvature
+_body = _base
+  | loop_cut(at=(0.0, 0.85, 0.0),  dir=y, cuts=2, smooth=true)                # waist/torso loops
+  | loop_cut(at=(0.12, 0.28, 0.0), dir=y, cuts=2, smooth=true, mirror_x=true) # calf/shin loops
+  | loop_cut(at=(0.45, 1.05, 0.0), dir=x, cuts=2, smooth=true, mirror_x=true) # forearm loops
+
+  # 3. Trace front + side turnaround silhouettes smoothly across the whole body
+  | trace_turnaround("ref_front.jpg", side="ref_side.jpg", strength=1.0, smooth=3)
+
+  # 4. Fine-tune local areas with O-key proportional ring slimming/fattening
+  | shape_ring(at=(0.0, 0.85, 0.0),  scale=(0.94, 0.96), radius=0.16, smooth=2)
+  | shape_ring(at=(0.13, 0.26, 0.0), scale=(1.08, 1.04), radius=0.12, smooth=2, mirror_x=true)
+  | smooth(60)
 ```
+
+> **Tip**: `smooth_base(height=1.60, pose="tpose", style="anime", head_scale=1.0, subdivs=1)` is a shorthand for `humanoid_base(..., muscle_tone=0.0)`. Optional `archetype="adult|teen|jrpg|chibi|heroic|brute"` presets also exist for rapid prototyping, but starting from `muscle_tone=0.0` + `loop_cut` + `trace_turnaround` + `shape_ring` gives far better bespoke fidelity to any 2D reference.
 
 ### Region Tags on `humanoid_base` / `head_base` / `hand_base`
 
-Every quad inherits a semantic region tag through `subsurf`, `silhouette`, `ffd`, `sculpt_*`, and `extract`:
+Every quad inherits its semantic region tag through `loop_cut`, `subsurf`, `trace_turnaround`, `shape_ring`, `silhouette`, `ffd`, `sculpt_*`, and `extract`:
 
 | Body Zone | Region Tags (`by_tag("...")`) | Typical Use |
 |---|---|---|
 | **Head & Face** | `scalp`, `face`, `brows`, `eyelids`, `nose`, `lips`, `ears`, `neck` | Hair caps (`scalp`), high-res facial UVs & depth projection (`face`), per-feature materials (`brows`, `lips`), pointed/creature ear tweaks (`ears`) |
 | **3D Eyeballs** | `eye_sclera`, `eye_iris`, `eye_pupil` | Separate watertight eyeball spheres inside orbital sockets; query right/left eye centers via `by_tag("eye_iris") & by_box((0,-10,-10),(10,10,10))` |
-| **Torso** | `chest`, `abdomen`, `pelvis` | Vests, tunics, armor breastplates, belts, trousers, torso `silhouette()` shaping |
-| **Arms** | `upper_arm`, `forearm`, `wrist` | Sleeves, bracers, flared cuffs, `limb_profile()` bicep/forearm sculpting |
+| **Torso** | `chest`, `abdomen`, `pelvis` | Vests, tunics, armor breastplates, belts, trousers, torso `loop_cut`/`silhouette` shaping |
+| **Arms** | `upper_arm`, `forearm`, `wrist` | Sleeves, bracers, flared cuffs, `loop_cut`/`shape_ring`/`limb_profile` shaping |
 | **5-Finger Hands** | `palm`, `thumb`, `index`, `middle`, `ring`, `pinky` | 5-finger `fitted_gloves`, fingerless gloves (`by_tag("wrist|palm")`), rings/claws |
-| **Legs & Feet** | `thigh`, `shin`, `foot` | Trousers, greaves, split-cuff boots, thigh/calf `limb_profile()` sculpting |
+| **Legs & Feet** | `thigh`, `shin`, `foot` | Trousers, greaves, split-cuff boots, thigh/calf `loop_cut`/`shape_ring` shaping |
 
 `by_tag(...)` accepts single tags (`"chest"`), `|`-delimited unions (`"chest|abdomen"`), list literals (`["chest", "abdomen"]`), and `*` prefix wildcards (`"eye*"`).
 
 ---
 
-## 3. Shaping Proportions & Reference Curvature
+## 3. Blender-Style Loop Cuts, Tracing & Curvature Shaping
 
-Do **not** leave `humanoid_base` untouched if your reference character has distinct proportions. Use the three curvature deformers together with region measurement queries:
+### A. Blender `Ctrl+R` Quad Edge-Loop Insertion (`loop_cut`)
 
-### A. Exact Meter Width/Depth Profiles (`silhouette`)
-
-`silhouette` evaluates an overshoot-free monotonic cubic Hermite spline along `axis` (`t = 0.0` min → `t = 1.0` max of the selected faces). With `mode="target"`, tuple values specify **exact cross-section widths (`X`) and depths (`Z`) in meters**, plus optional side-view centerline shifts (`shift_z` for lumbar S-arch / chest lift / glutes):
+`loop_cut(at, dir=(0,1,0), cuts=1, slide=0.0, smooth=true, mirror_x=false, faces=all)` walks opposite edges around an all-quad edge ring perpendicular to `dir`, splits each traversed quad into `cuts + 1` quads with Catmull-Rom curvature smoothing (`smooth=true`), and keeps the mesh 100% watertight with zero T-junctions. Always insert `loop_cut` slices **before** tracing or shaping so curves have local density right where you need it:
 
 ```python
-# Shape torso from pelvis bottom (t=0) to collar top (t=1): (t, width_x_m, depth_z_m, center_z_shift_m)
-_body = _body | silhouette(
-  by_tag("pelvis|abdomen|chest"),
-  [
-    (0.00, 0.25, 0.17, -0.006),  # low hips / glutes
-    (0.38, 0.21, 0.145, 0.008),  # compact boyish waist + subtle lumbar sway
-    (0.76, 0.27, 0.175, 0.010),  # ribcage / chest
-    (1.00, 0.24, 0.14,  0.000)   # sloped upper collar
-  ],
-  axis=y, mode="target", feather=0.04
-)
-```
-
-### B. Pose-Invariant Limb Contours (`limb_profile`)
-
-`limb_profile` automatically splits `+X` and `-X` limbs when `mirror_x=true` and measures `t = 0.0` (proximal shoulder/hip root) to `t = 1.0` (distal wrist/ankle) along each limb's medial axis — working identically in **T-pose**, **A-pose**, or **vertical legs**:
-
-```python
-# Add stylized JRPG forearm swell & sturdy calves: (t, r_up_scale, r_fwd_scale, bow_up_m, bow_fwd_m)
 _body = _body
-  | limb_profile(
-      by_tag("upper_arm|forearm"),
-      [(0.0, 0.95, 0.95), (0.28, 1.08, 1.05), (0.50, 0.92, 0.94), (0.72, 1.18, 1.14), (1.0, 1.05, 1.02)],
-      mirror_x=true, feather=0.035
-    )
-  | limb_profile(
-      by_tag("thigh|shin"),
-      [(0.0, 1.04, 1.05), (0.46, 0.92, 0.94), (0.68, 1.16, 1.18, 0.0, -0.006), (1.0, 1.06, 1.06)],
-      mirror_x=true, feather=0.04
-    )
+  | loop_cut(at=(0.0, 0.86, 0.0),  dir=y, cuts=3, smooth=true)                     # torso/waist
+  | loop_cut(at=(0.12, 0.30, 0.0), dir=y, cuts=2, slide=0.1, mirror_x=true)        # shins/calves
+  | loop_cut(at=(0.45, 1.05, 0.0), dir=(1, 0, 0), cuts=2, mirror_x=true)           # T-pose forearms
 ```
 
-### C. Smooth 3D Cage Sculpting (`ffd`) & Local Brushes (`sculpt_*`)
+### B. Whole-Body Smooth Turnaround Tracing (`trace_turnaround` & `fit_silhouette`)
 
-Use `ffd` (`2..7`×`2..7`×`2..7` Bernstein Bezier lattice localized to `faces`) for broad organic volume edits without lumps, and `sculpt_grab` / `sculpt_inflate` / `sculpt_crease` / `sculpt_smooth` for localized anatomical landmarks:
+- **`trace_turnaround(front_path, side="", strength=1.0, smooth=2)`**: Automatically conforms torso width/depth/S-curve, bilateral leg thickness & ankle X stance, bilateral arm thickness & Y height, and head width/depth simultaneously across Taubin-smoothed shoulder/hip junctions while keeping 3D eyeballs centered in their sockets.
+- **`fit_silhouette([faces], front_path, side="", feather=0.04, subdivs=0, pin_ends=true)`**: Conforms a single selected zone directly to turnaround images; set `pin_ends=true` on open sub-regions (`pelvis|abdomen|chest`) to roll off smoothly into neighboring sockets with zero step.
+
+### C. Blender `O`-Key Proportional Ring Slimming & Fattening (`shape_ring`)
+
+`shape_ring(at, scale=(sx, sz), shift=(dx, dy, dz), axis="auto", radius=0.10, smooth=2, mirror_x=false, faces=all)` scales or shifts cross-sections smoothly around the local curved centerline using C² Wendland geodesic falloff (so editing a forearm never bleeds across air onto the hip, while waist/hip/shoulder edits cross region-tag borders smoothly) followed by `smooth` volume-preserving Taubin transition passes:
 
 ```python
-# Soften lower cheeks & taper chin tip symmetrically on the head
-_body = _body | ffd(
-  grid=(4, 4, 3),
-  faces=by_tag("face|scalp|ears"),
-  mirror_x=true,
-  feather=0.04,
-  edits=[
-    ((3, 1, 2), ( 0.006, -0.004,  0.004)),  # fuller lower anime cheek appeal plane
-    ((3, 3, 1), (-0.005,  0.000,  0.000))   # slimmer upper temple
-  ]
-)
+_body = _body
+  | shape_ring(at=(0.0, 0.84, 0.0),  scale=(0.88, 0.92), radius=0.16, smooth=2)                 # slim waist
+  | shape_ring(at=(0.12, 0.28, 0.0), scale=(1.15, 1.10), radius=0.12, smooth=2, mirror_x=true)  # fatten calves
+  | shape_ring(at=(0.48, 1.05, 0.0), scale=1.12, axis="auto", radius=0.10, smooth=2, mirror_x=true) # thicken forearms
 ```
 
-### D. Numerical Landmark & Proportion Verification (`region_*`)
+### D. Multi-Point Spline Curves (`silhouette`, `limb_profile`) & Cage/Brush Sculpting (`ffd`, `sculpt_*`)
+
+For programmatic multi-point curves without images (or broad facial/cheek appeal):
+- **`silhouette(faces, curve, axis=y, mode="scale|target", feather=0.04)`**: Monotonic Hermite width/depth/centerline spline along `axis`. When shaping an open sub-region in `mode="scale"`, pin `t=0` and `t=1` to `(1.0, 1.0, 0.0, 0.0)` for zero socket seam.
+- **`limb_profile(faces, curve, mirror_x=true, mode="scale|target", feather=0.04)`**: Pose-invariant proximal-to-distal (`t=0..1`) limb thickness & bow curve (works in T-pose, A-pose, or vertical legs).
+- **`ffd(grid=(nx, ny, nz), edits=[...], faces=..., mirror_x=true, feather=0.05)`** & **`sculpt_grab` / `sculpt_inflate` / `sculpt_crease` / `sculpt_smooth`**: Smooth 3D Bezier cage edits and local brushes.
+
+### E. Numerical Landmark & Proportion Verification (`region_*`)
 
 Never hardcode magic world coordinates after morphing `height` or `head_scale`. Query exact region bounds, surface centroids, and outward normals directly:
 
@@ -134,7 +130,7 @@ buckle_n  = _body | region_normal(by_tag("pelvis") & front)
 
 ---
 
-## 4. Tailored Non-Clipping Garments (`extract` & Selector Algebra)
+## 4. Tailored Non-Clipping Garments (`extract`, Selector Algebra, `project_curve`, `cull_under`)
 
 Instead of modeling hollow cylinders around limbs and fighting CSG intersections, `extract()` offsets selected body faces along smooth full-body vertex normals, relaxes boundary jaggedness (`border_smooth`), flares hems (`flare`), and bridges a **100% watertight double-walled garment shell**.
 
@@ -157,9 +153,19 @@ gloves   = fitted_gloves(_body, offset=0.0025, thickness=0.0025)
 boots    = _body | extract(by_tag("shin|foot") & by_box((-0.4, 0.0, -0.4), (0.4, 0.30, 0.4))
                            - by_box((-0.018, 0.22, 0.02), (0.018, 0.32, 0.30)),
                            offset=0.010, thickness=0.006, border_smooth=4, flare=0.008)
+
+# Surface-hugging leather cross-strap via `project_curve`
+strap_pts = _body | project_curve([(-0.10, 1.12, 0.08), (0.02, 0.96, 0.10), (0.12, 0.82, 0.07)], offset=0.014, smooth=3)
+strap     = tube([(p, 0.012) for p in strap_pts], segs=8) | mat(painted_leather(color="#5e3a20"))
+
+# Collision-aware layered anime hair (`hair_anime_bob` / `hair_lock`)
+hair = hair_anime_bob(_body, len=0.22, volume=1.0) | mat(painted_hair(base="#d49b44"))
+
+# Strip hidden skin underneath opaque garments (watertight caps + 3-4x higher face UV texels!)
+body = _body | cull_under([shirt, vest, trousers, gloves, boots], max_depth=0.045, keep_rim=1)
 ```
 
-- **Layering rule**: Increase `offset` monotonically from inner to outer layers (e.g. skin `0.000` → shirt `0.004` → vest `0.009` → belt `0.015`) so outer layers never pierce inner layers.
+- **Layering rule**: Increase `offset` monotonically from inner to outer layers (e.g. skin `0.000` → shirt `0.004` → vest `0.009` → strap `0.014`) so outer layers never pierce inner layers.
 - **Conforming external props**: Pipe modeled armor plates, shoulder pads, or pouches into `shrinkwrap(_body, offset=0.006, mode="nearest")` to mold them onto the body surface.
 
 ---
@@ -171,12 +177,12 @@ Assign `std/characters.kiln` materials directly to the built-in facial tags and 
 
 ```python
 body = _body
-  | uv_weight(3.5, faces=by_tag("face|lips|brows|eyelids"))
-  | mat(painted_skin(base="#eab999", blush="#d97b6c"))
-  | mat(painted_hair(base="#6e4726"), faces=by_tag("brows"))
-  | mat(lip_mat(color="#c47468"), faces=by_tag("lips"))
+  | uv_weight(4.0, faces=by_tag("face|lips|brows|eyelids"))
+  | mat(painted_skin(base="#eab997", blush="#d9806c"))
+  | mat(painted_hair(base="#7a4c28"), faces=by_tag("brows"))
+  | mat(lip_mat(color="#d89a86"), faces=by_tag("lips"))
   | mat(eye_sclera_mat(), faces=by_tag("eye_sclera"))
-  | mat(eye_iris_mat(color="#2a7b88"), faces=by_tag("eye_iris"))
+  | mat(eye_iris_mat(color="#15887c"), faces=by_tag("eye_iris"))
   | mat(eye_pupil_mat(), faces=by_tag("eye_pupil"))
 ```
 
@@ -229,20 +235,23 @@ tail = skin_tree([
 
 ## 7. Validation Checklist, Lint & Export
 
-Always run these two checks before finalizing a character:
+Always verify both geometry integrity and silhouette fidelity:
 
 1. **Topology & Penetration Lint** (`0` non-manifold edges, `100%` watertight parts, check garment-to-body clearances):
    ```bash
    kiln inspect character.kiln --lint
    ```
-2. **Orthographic Front / Side / 4-View Studio Preview, Reference Diff & GPU-Ready KTX2 `.glb` Bake**:
+2. **Turnaround Measurement, Orthographic `--ref` Diff & Single-Bake Multi-View KTX2 `.glb`**:
    ```bash
-   # Measure front/side turnaround PNGs into calibrated proportions
-   kiln measure ref_front.png ref_side.png --height 1.56
+   # Measure front/side turnaround PNGs into calibrated starting ratios
+   kiln measure ref_front.jpg ref_side.jpg --height 1.50
 
-   # Repeatable multi-view preview + silhouette IoU comparison against ref_front.png
-   kiln eval character.kiln --preview front:char_front.png --preview right:char_right.png --preview quad:char_quad.png --ref ref_front.png --width 512 --height 512
+   # Fast silhouette IoU + coral/cyan diff overlay (`left` view faces right +Z; `right` faces left)
+   kiln eval character.kiln --preview front:char_front_diff.png --ref ref_front.jpg --width 768 --height 768
+   kiln eval character.kiln --preview left:char_side_diff.png   --ref ref_side.jpg  --width 768 --height 768
 
-   # Production 1024px KTX2 .glb (ETC1S sRGB albedo + UASTC 4x4 normal/ORM + full mip chains)
-   kiln bake character.kiln --res 1024 --textures ktx2 --out character.glb --preview front:character_front.png
+   # Production 1024px KTX2 .glb + 4 studio previews from a single PBR bake pass
+   kiln bake character.kiln --res 1024 --atlas --textures ktx2 --out character.glb \
+     --preview front:char_front.png --preview left:char_side.png \
+     --preview iso:char_iso.png --preview quad:char_quad.png --width 896 --height 896
    ```

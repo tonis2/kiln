@@ -61,6 +61,7 @@ Double-precision geometry; keeps watertight outward CCW winding.
   bevel(edges, width, segs=1) # chamfer or fillet (w= alias)
   shell(thickness, open=top, open_top=true) / solidify(thickness)
   bisect(normal=(0,1,0), offset=0, clear_inner=false, cap=true)
+  loop_cut(at, dir=(0,1,0), cuts=1, slide=0, smooth=true, mirror_x=false, faces=all) # Ctrl+R quad ring cut
   subsurf(levels=1, crease=false, angle=45) / subdivide(levels=1)
   decimate(ratio=0.5, target_tris=0, ...) # see "sculpt"
   cull_contacts([other], eps=0.002) # drop 100%-covered flush faces
@@ -119,12 +120,12 @@ Organic solids via SDF graphs or parametric all-quad anatomical bases, then deci
 ## Anatomical Base Meshes (all-quad, tagged regions, watertight)
   head_base(scale=1, style="realistic|stylized|anime", head_{w,h,d}=1, anime=0, jaw_w=1, chin=0, chin_taper=0, cheekbones=0, brow=.35, eye_size=1, eye_height=1, iris_size=1, eye_spacing=1, eye_tilt=2, eye_depth=0, {eye,nose,mouth}_y=0, nose_len=1, nose_w=1, nose_bridge=0, lip_fullness=1, mouth_w=1, ear_style="human|pointed|goblin", ear_scale=1, cranium=1, neck_thick=1, include_eyes=true, subdivs=1)
   hand_base(scale=1, side="right|left"|1|-1, curl=.22, spread=.15, thumb_curl=.18, finger_len=1, thick=1, subdivs=1)
-  humanoid_base(height=1.8, archetype="adult|teen|jrpg|chibi|heroic|brute", build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=.42, waist_w=.28, hip_w=.32, limb_thick=1, {torso,leg,arm,neck}_len=1, spine_arch=.35, hand_scale=1, foot_scale=1, wrist_thick=1, ankle_thick=1, hip_spacing=1, shoulder_slope=0, pose="apose|tpose|relaxed", hand_curl=.22, hand_spread=.15, thumb_curl=.18, subdivs=1, ...head kwargs)
+  humanoid_base(height=1.8, archetype="adult|teen|jrpg|chibi|heroic|brute", build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=.42, waist_w=.28, hip_w=.32, limb_thick=1, {torso,leg,arm,neck}_len=1, spine_arch=.35, hand_scale=1, foot_scale=1, wrist_thick=1, ankle_thick=1, hip_spacing=1, shoulder_slope=0, muscle_tone=.35, pose="apose|tpose|relaxed", hand_curl=.22, hand_spread=.15, thumb_curl=.18, subdivs=1, ...head kwargs)
 
 ## Extraction, Decimation & Stdlib (std/anatomy.kiln)
   sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60) # to_mesh/sculpt
   decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true, preserve_uv=true, preserve_materials=true, angle=35, focus=[], symmetric=false)
-  character_humanoid / hair_anime_bob(body, part_x=0, len=.22, volume=1) / stylized_head / hair_{short,bob,hood} / iron_helmet / humanoid_{body,torso,arms,legs}`;
+  character_humanoid / smooth_base / hair_anime_bob(body, part_x=0, len=.22, volume=1) / stylized_head / hair_{short,bob,hood} / iron_helmet / humanoid_{body,torso,arms,legs}`;
 
 const String SPEC_SELECTORS =
 `# .kiln Selectors Reference
@@ -194,7 +195,9 @@ Pipeable (mesh | op(...)) or direct (op(mesh, ...)); preserves topology.
 ## Silhouette, Limbs & FFD
   silhouette([faces], curve, axis=y, mode="scale|target", faces=all, feather=.04, subdivs=0) # [(t,w|(w1,w2[,s2])|w1,w2[,s1],s2)]
   limb_profile([faces], curve, faces=all, mirror_x=true, feather=.04, subdivs=0, mode="scale|target") # [(t,r|(ru,rf)|ru,rf[,bu],bf)]
-  fit_silhouette([faces], front, side="", feather=.04, subdivs=0, faces=all) # fit region to turnaround PNG(s)
+  fit_silhouette([faces], front, side="", feather=.04, subdivs=0, pin_ends=false, faces=all) # fit region to turnaround PNG(s)
+  trace_turnaround(front, side="", strength=1, smooth=2) # whole-body turnaround trace (preserves eyes)
+  shape_ring(at, scale=(1,1), shift=(0,0,0), axis="auto", radius=.1, smooth=2, mirror_x=false, faces=all)
   ffd(grid=(3,3,3), edits=[], faces=all, mirror_x=false, feather=.05, subdivs=0) # [((ix,iy,iz),(dx,dy,dz))|(ix,iy,iz,dx,dy,dz)]
 
 ## Depth Relief & Sculpt Brushes
