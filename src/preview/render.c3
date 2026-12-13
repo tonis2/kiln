@@ -2316,6 +2316,48 @@ fn void apply_ref_overlay_and_report(Framebuffer* fb, Viewport vp, PreviewOption
 		}
 	}
 
+	if (!use_alpha && ref_y_bot >= ref_y_top && ref_x_right >= ref_x_left)
+	{
+		sz px_cnt = (sz)ref_w * (sz)ref_h;
+		bool[] ext_bg = alloc::new_array(mem, bool, px_cnt);
+		defer alloc::free(mem, ext_bg);
+		uint[] q = alloc::new_array(mem, uint, px_cnt);
+		defer alloc::free(mem, q);
+		sz qh = 0;
+		sz qt = 0;
+		for (uint rx = 0; rx < ref_w; rx++)
+		{
+			sz ti = (sz)rx;
+			if (!ref_mask[ti] && !ext_bg[ti]) { ext_bg[ti] = true; q[qt++] = (uint)ti; }
+			if (ref_h > 1)
+			{
+				sz bi = (sz)(ref_h - 1) * (sz)ref_w + (sz)rx;
+				if (!ref_mask[bi] && !ext_bg[bi]) { ext_bg[bi] = true; q[qt++] = (uint)bi; }
+			}
+		}
+		for (uint ry = 1; ry + 1 < ref_h; ry++)
+		{
+			sz li = (sz)ry * (sz)ref_w;
+			if (!ref_mask[li] && !ext_bg[li]) { ext_bg[li] = true; q[qt++] = (uint)li; }
+			if (ref_w > 1)
+			{
+				sz ri = li + (sz)(ref_w - 1);
+				if (!ref_mask[ri] && !ext_bg[ri]) { ext_bg[ri] = true; q[qt++] = (uint)ri; }
+			}
+		}
+		while (qh < qt)
+		{
+			uint idx = q[qh++];
+			uint cx = idx % ref_w;
+			uint cy = idx / ref_w;
+			if (cx > 0) { uint n = idx - 1; if (!ref_mask[n] && !ext_bg[n]) { ext_bg[n] = true; q[qt++] = n; } }
+			if (cx + 1 < ref_w) { uint n = idx + 1; if (!ref_mask[n] && !ext_bg[n]) { ext_bg[n] = true; q[qt++] = n; } }
+			if (cy > 0) { uint n = idx - ref_w; if (!ref_mask[n] && !ext_bg[n]) { ext_bg[n] = true; q[qt++] = n; } }
+			if (cy + 1 < ref_h) { uint n = idx + ref_w; if (!ref_mask[n] && !ext_bg[n]) { ext_bg[n] = true; q[qt++] = n; } }
+		}
+		for (sz i = 0; i < px_cnt; i++) ref_mask[i] = !ext_bg[i];
+	}
+
 	if (ref_y_bot < ref_y_top || ref_x_right < ref_x_left) return;
 	int ref_h_px = ref_y_bot - ref_y_top + 1;
 	if (ref_h_px < 8) return;

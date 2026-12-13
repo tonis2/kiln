@@ -118,6 +118,95 @@ fn char median_from_hist(uint[256]* hist, sz count) @local
 	return 255;
 }
 
+// Fill enclosed interior background holes (e.g. dark pupils/brows/shadows matching a dark backdrop)
+// by flood-filling only background pixels connected to the image perimeter.
+fn sz fill_interior_mask_holes(bool[] mask, uint w, uint h) @local
+{
+	sz px_count = (sz)w * (sz)h;
+	if (px_count == 0) return 0;
+
+	bool[] ext_bg = alloc::new_array(mem, bool, px_count);
+	defer alloc::free(mem, ext_bg);
+	uint[] queue = alloc::new_array(mem, uint, px_count);
+	defer alloc::free(mem, queue);
+
+	sz q_head = 0;
+	sz q_tail = 0;
+
+	for (uint x = 0; x < w; x++)
+	{
+		sz top_idx = (sz)x;
+		if (!mask[top_idx] && !ext_bg[top_idx])
+		{
+			ext_bg[top_idx] = true;
+			queue[q_tail++] = (uint)top_idx;
+		}
+		if (h > 1)
+		{
+			sz bot_idx = (sz)(h - 1) * (sz)w + (sz)x;
+			if (!mask[bot_idx] && !ext_bg[bot_idx])
+			{
+				ext_bg[bot_idx] = true;
+				queue[q_tail++] = (uint)bot_idx;
+			}
+		}
+	}
+	for (uint y = 1; y + 1 < h; y++)
+	{
+		sz l_idx = (sz)y * (sz)w;
+		if (!mask[l_idx] && !ext_bg[l_idx])
+		{
+			ext_bg[l_idx] = true;
+			queue[q_tail++] = (uint)l_idx;
+		}
+		if (w > 1)
+		{
+			sz r_idx = l_idx + (sz)(w - 1);
+			if (!mask[r_idx] && !ext_bg[r_idx])
+			{
+				ext_bg[r_idx] = true;
+				queue[q_tail++] = (uint)r_idx;
+			}
+		}
+	}
+
+	while (q_head < q_tail)
+	{
+		uint idx = queue[q_head++];
+		uint x = idx % w;
+		uint y = idx / w;
+		if (x > 0)
+		{
+			uint n = idx - 1;
+			if (!mask[n] && !ext_bg[n]) { ext_bg[n] = true; queue[q_tail++] = n; }
+		}
+		if (x + 1 < w)
+		{
+			uint n = idx + 1;
+			if (!mask[n] && !ext_bg[n]) { ext_bg[n] = true; queue[q_tail++] = n; }
+		}
+		if (y > 0)
+		{
+			uint n = idx - w;
+			if (!mask[n] && !ext_bg[n]) { ext_bg[n] = true; queue[q_tail++] = n; }
+		}
+		if (y + 1 < h)
+		{
+			uint n = idx + w;
+			if (!mask[n] && !ext_bg[n]) { ext_bg[n] = true; queue[q_tail++] = n; }
+		}
+	}
+
+	sz fg_count = 0;
+	for (sz i = 0; i < px_count; i++)
+	{
+		bool fg = !ext_bg[i];
+		mask[i] = fg;
+		if (fg) fg_count++;
+	}
+	return fg_count;
+}
+
 fn sz extract_foreground_mask_into(
 	char[] rgba,
 	uint w,
@@ -214,6 +303,11 @@ fn sz extract_foreground_mask_into(
 			out_mask[(sz)y * (sz)w + (sz)x] = fg;
 			if (fg) fg_count++;
 		}
+	}
+
+	if (med_a >= 200 && fg_count > 0)
+	{
+		fg_count = fill_interior_mask_holes(out_mask, w, h);
 	}
 
 	return fg_count;

@@ -649,6 +649,7 @@ fn PolyMesh? op_silhouette(
 	double[] min2 = alloc::new_array(tmem, double, SILHOUETTE_SLICE_SAMPLES);
 	double[] max2 = alloc::new_array(tmem, double, SILHOUETTE_SLICE_SAMPLES);
 	bool[] has_hit = alloc::new_array(tmem, bool, SILHOUETTE_SLICE_SAMPLES);
+	int[] hit_cnt = alloc::new_array(tmem, int, SILHOUETTE_SLICE_SAMPLES);
 	for (sz k = 0; k < SILHOUETTE_SLICE_SAMPLES; k++)
 	{
 		min1[k] = double::max;
@@ -674,6 +675,7 @@ fn PolyMesh? op_silhouette(
 		if (math::abs(tv - sk) <= 1e-6)
 		{
 			has_hit[k] = true;
+			hit_cnt[k]++;
 			if (p1 < min1[k]) min1[k] = p1;
 			if (p1 > max1[k]) max1[k] = p1;
 			if (p2 < min2[k]) min2[k] = p2;
@@ -710,6 +712,7 @@ fn PolyMesh? op_silhouette(
 				double p1 = p1a + (p1b - p1a) * alpha;
 				double p2 = p2a + (p2b - p2a) * alpha;
 				has_hit[k] = true;
+				hit_cnt[k]++;
 				if (p1 < min1[k]) min1[k] = p1;
 				if (p1 > max1[k]) max1[k] = p1;
 				if (p2 < min2[k]) min2[k] = p2;
@@ -718,20 +721,83 @@ fn PolyMesh? op_silhouette(
 		}
 	}
 
+	double reg_span1 = sil_axis_get(reg_box.max, perp1) - sil_axis_get(reg_box.min, perp1);
+	double reg_span2 = sil_axis_get(reg_box.max, perp2) - sil_axis_get(reg_box.min, perp2);
+	double floor_s1 = math::max(reg_span1 * 0.08, 1e-4);
+	double floor_s2 = math::max(reg_span2 * 0.08, 1e-4);
+
 	double[] c1 = alloc::new_array(tmem, double, SILHOUETTE_SLICE_SAMPLES);
 	double[] span1 = alloc::new_array(tmem, double, SILHOUETTE_SLICE_SAMPLES);
 	double[] c2 = alloc::new_array(tmem, double, SILHOUETTE_SLICE_SAMPLES);
 	double[] span2 = alloc::new_array(tmem, double, SILHOUETTE_SLICE_SAMPLES);
 
+	bool[] valid_hit = alloc::new_array(tmem, bool, SILHOUETTE_SLICE_SAMPLES);
+	sz valid_cnt = 0;
 	for (sz k = 0; k < SILHOUETTE_SLICE_SAMPLES; k++)
 	{
 		if (has_hit[k])
 		{
+			double s1_k = max1[k] - min1[k];
+			double s2_k = max2[k] - min2[k];
 			c1[k] = 0.5 * (min1[k] + max1[k]);
-			span1[k] = max1[k] - min1[k];
+			span1[k] = s1_k;
 			c2[k] = 0.5 * (min2[k] + max2[k]);
-			span2[k] = max2[k] - min2[k];
+			span2[k] = s2_k;
+			// Reject degenerate 1-vertex tip/crotch/pole slivers so TARGET mode never explodes.
+			if (hit_cnt[k] >= 4 && s1_k >= floor_s1 && s2_k >= floor_s2)
+			{
+				valid_hit[k] = true;
+				valid_cnt++;
+			}
 		}
+	}
+	if (valid_cnt > 0)
+	{
+		if (mode == TARGET && faces.kind != ALL)
+		{
+			// On open sub-regions with limb sockets (e.g. pelvis crotch keel between thigh holes),
+			// end slices can capture only a narrow bridge instead of the full cross-section ring.
+			// Reject end-boundary slices (< 48% of interior median span) so feathered neighbors never spike.
+			double sum_s1 = 0.0;
+			double sum_s2 = 0.0;
+			sz mid_n = 0;
+			for (sz k = 16; k + 16 < SILHOUETTE_SLICE_SAMPLES; k++)
+			{
+				if (valid_hit[k])
+				{
+					sum_s1 += span1[k];
+					sum_s2 += span2[k];
+					mid_n++;
+				}
+			}
+			if (mid_n > 0)
+			{
+				double ref_s1 = (sum_s1 / (double)mid_n) * 0.48;
+				double ref_s2 = (sum_s2 / (double)mid_n) * 0.48;
+				sz kept_n = 0;
+				for (sz k = 0; k < SILHOUETTE_SLICE_SAMPLES; k++)
+				{
+					if (!valid_hit[k]) continue;
+					bool near_end = (k < 18 || k + 18 >= SILHOUETTE_SLICE_SAMPLES);
+					if (near_end && (span1[k] < ref_s1 || span2[k] < ref_s2))
+					{
+						valid_hit[k] = false;
+					}
+					else
+					{
+						kept_n++;
+					}
+				}
+				if (kept_n == 0)
+				{
+					for (sz k = 0; k < SILHOUETTE_SLICE_SAMPLES; k++)
+					{
+						valid_hit[k] = has_hit[k] && hit_cnt[k] >= 4 && span1[k] >= floor_s1 && span2[k] >= floor_s2;
+					}
+				}
+			}
+		}
+		has_hit[..] = valid_hit[..];
 	}
 
 	// Fill any missing slice stations from neighboring populated slices.
@@ -815,8 +881,8 @@ fn PolyMesh? op_silhouette(
 		double sh1 = sp_s1.eval(tv);
 		double sh2 = sp_s2.eval(tv);
 
-		double s1 = mode == SCALE ? kw1 : kw1 / math::max(cur_span1, 1e-4);
-		double s2 = mode == SCALE ? kw2 : kw2 / math::max(cur_span2, 1e-4);
+		double s1 = mode == SCALE ? kw1 : kw1 / math::max(cur_span1, floor_s1);
+		double s2 = mode == SCALE ? kw2 : kw2 / math::max(cur_span2, floor_s2);
 
 		double p1 = sil_axis_get(orig, perp1);
 		double p2 = sil_axis_get(orig, perp2);
