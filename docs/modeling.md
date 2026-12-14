@@ -74,7 +74,8 @@ branch = skin_tree([
 | `solidify(thickness)` | Thicken an open surface (e.g. `plane()`) into a closed solid |
 | `bisect(normal=(0, 1, 0), offset=0, clear_inner=false, cap=true)` | Planar slice with optional watertight cap |
 | `loop_cut(at, dir=(0, 1, 0), cuts=1, slide=0.0, smooth=true, mirror_x=false, faces=all)` | Blender `Ctrl+R` edge-ring loop insertion across quad rings (watertight even across non-quad terminations; `smooth=true` uses Catmull-Rom curvature) |
-| `subsurf(levels=1, crease=false, angle=45.0)` | Catmull-Clark subdivision (`crease=true` keeps edges `>= angle` sharp) |
+| `subsurf(levels=1, crease=false, angle=45.0)` | Catmull-Clark subdivision (`crease=true` keeps edges `>= angle` sharp; explicit weights from `crease()` are always honored) |
+| `crease(edges=all, weight=1.0, faces=all)` | Set explicit Catmull-Clark edge crease weights in `[0, 1]` on edges matching an edge selector, optionally filtered to edges incident to selected faces (`weight=0` clears) |
 | `subdivide(levels=1)` | Linear midpoint/centroid quad subdivision (`0..4` levels) |
 | `cull_contacts([other], [eps=0.002])` | Drop faces 100% covered by flush opposite-facing opaque faces of `other` (mesh, part name, or list) or disconnected internal shells |
 | `cull_under(garments, max_depth=0.045, keep_rim=1)` | Strip unseen body skin faces occluded underneath opaque `garments` (mesh, part name, or list) while keeping `keep_rim` overlap rings and capping holes watertight |
@@ -218,6 +219,7 @@ Refine organic meshes, anatomical proportions, or 2D height maps directly in mes
 | `sculpt_inflate(at, amount=0.01, radius=0.06, mirror_x=false, subdivs=0, faces=all)` | Push or pinch vertices locally along area-weighted surface normals |
 | `sculpt_crease(path, depth=0.005, radius=0.015, pinch=0.4, mirror_x=false, subdivs=0, faces=all)` | Carve a pinched groove or cloth/hair fold along a 3D `spline(...)` / `bezier(...)` polyline |
 | `sculpt_smooth(at=(0,0,0), radius=0, strength=0.5, iters=3, mirror_x=false, faces=all)` | Volume-preserving Taubin smoothing (`radius <= 0` smooths globally across `faces`) |
+| `sculpt_brush(kind="clay\|flatten\|pinch\|draw\|scrape", at, amount=0.01, radius=0.1, dir=(0,0,0), falloff="smooth\|linear\|sharp\|spherical", mirror_x=false, subdivs=0, faces=all)` | Unified sculpt brush: fits a local plane for `clay`/`flatten`/`scrape`, pinches tangentially for `pinch`, and draws along normals for `draw` (reverse `dir` to carve/recess); optional `mirror_x` and face/tag filter |
 
 ```python
 armor = body

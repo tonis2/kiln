@@ -1041,6 +1041,55 @@ fn void op_set_faces_uv_weight(PolyMesh* m, FaceSelector sel, float weight) => @
 }
 
 <*
+ Apply explicit crease weight `weight` to edges of `m` matched by `edge_sel`.
+
+ When `face_sel.kind != ALL`, only edges with at least one incident face matched by
+ `face_sel` are updated. Weight `0` removes crease entries on the matched edges.
+
+ @param [&inout] m : "Mesh to update in place"
+ @param edge_sel : "Edge selector criteria"
+ @param face_sel : "Optional incident-face filter (`ALL` keeps every matched edge)"
+ @param weight : "Crease weight in `[0, 1]` (`0` clears)"
+ @require math::is_finite(weight) && weight >= 0.0 && weight <= 1.0 : "Crease weight out of range"
+
+ @return "Number of edges that had `weight` applied"
+*>
+fn sz op_crease_edges(
+	PolyMesh* m,
+	EdgeSelector edge_sel,
+	FaceSelector face_sel,
+	double weight) => @pool()
+{
+	List {UndirectedEdge} edges = select_edges(m, edge_sel, tmem);
+	if (face_sel.kind == ALL)
+	{
+		foreach (e : edges)
+		{
+			m.set_edge_crease(e.a, e.b, weight);
+		}
+		return edges.len();
+	}
+
+	sz face_count = m.faces.len();
+	List {sz} matched_faces = select_faces(m, face_sel, tmem);
+	if (matched_faces.len() == 0) return 0;
+	if (face_count <= 0) return 0;
+
+	bool[] face_mask = alloc::new_array(tmem, bool, face_count);
+	foreach (fi : matched_faces) face_mask[fi] = true;
+
+	sz applied = 0;
+	foreach (e : edges)
+	{
+		bool hit = face_mask[e.face_a] || (e.face_b >= 0 && face_mask[e.face_b]);
+		if (!hit) continue;
+		m.set_edge_crease(e.a, e.b, weight);
+		applied++;
+	}
+	return applied;
+}
+
+<*
  Assign anatomical/semantic region tag `tag_name` (`""` clears tag) to all faces in `m` matched by `sel`.
 
  @param [&inout] m : "Mesh to update in place"

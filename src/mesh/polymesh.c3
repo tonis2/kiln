@@ -329,6 +329,8 @@ struct PolyMesh
 	NodeExtras extras;
 	<* Owned unique region tag names indexed by `(sz)Face.region_id - 1`. *>
 	List {String} region_names;
+	<* Authored per-edge crease weights in `[0,1]` keyed by sorted vertex pair. *>
+	HashMap {ulong, double} edge_creases;
 }
 
 <*
@@ -361,6 +363,7 @@ fn void PolyMesh.init(&self, Allocator allocator)
 	self.uvs.init(allocator);
 	self.extras.init(allocator);
 	self.region_names.init(allocator);
+	self.edge_creases.init(allocator, 4);
 	self.smooth_shading = true;
 	self.smooth_angle_deg = 35.0f;
 }
@@ -384,6 +387,7 @@ fn void PolyMesh.free(&self)
 	self.faces.free();
 	self.uvs.free();
 	self.extras.free();
+	self.edge_creases.free();
 }
 
 <*
@@ -404,6 +408,7 @@ fn void PolyMesh.clear(&self)
 	self.face_verts.clear();
 	self.faces.clear();
 	self.uvs.clear();
+	self.edge_creases.clear();
 }
 
 <*
@@ -426,8 +431,74 @@ fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
 	copy.collider = self.collider;
 	copy.extras.merge_from(&self.extras);
 	copy.copy_regions_from(self);
+	self.edge_creases.@each_entry(; entry)
+	{
+		copy.edge_creases[entry.key] = entry.value;
+	};
 	return copy;
 }
+
+fn ulong poly_edge_key(uint a, uint b) @local @inline
+{
+	uint lo = a < b ? a : b;
+	uint hi = a < b ? b : a;
+	return ((ulong)lo << 32) | (ulong)hi;
+}
+
+<*
+ Set the undirected edge crease weight between vertices `a` and `b`, clamped to `[0, 1]`.
+ A weight of `0` removes the entry; invalid or degenerate endpoints are ignored.
+
+ @param [&inout] self : "Target mesh"
+ @param a : "First vertex index"
+ @param b : "Second vertex index"
+ @param weight : "Crease weight (`[0, 1]`; out-of-range values clamp, NaN clears)"
+*>
+fn void PolyMesh.set_edge_crease(&self, uint a, uint b, double weight)
+{
+	if (a == b || a >= self.verts.len() || b >= self.verts.len()) return;
+	double w = math::is_nan(weight) ? 0.0 : math::clamp(weight, 0.0, 1.0);
+	ulong key = poly_edge_key(a, b);
+	if (w <= 0.0)
+	{
+		(void)self.edge_creases.remove(key);
+		return;
+	}
+	self.edge_creases[key] = w;
+}
+
+<*
+ Return the crease weight stored on the undirected edge between `a` and `b`.
+
+ @param [&in] self : "Mesh to query"
+ @param a : "First vertex index"
+ @param b : "Second vertex index"
+
+ @return "Crease weight in `[0, 1]` (`0` when unset or endpoints are invalid)"
+*>
+fn double PolyMesh.edge_crease(&self, uint a, uint b)
+{
+	if (a == b || a >= self.verts.len() || b >= self.verts.len()) return 0.0;
+	if (self.edge_creases.len() == 0) return 0.0;
+	if (try found = self.edge_creases.get_ref(poly_edge_key(a, b))) return *found;
+	return 0.0;
+}
+
+<*
+ Remove every stored edge crease weight while keeping allocated capacity.
+
+ @param [&inout] self : "Target mesh"
+*>
+fn void PolyMesh.clear_edge_creases(&self) => self.edge_creases.clear();
+
+<*
+ Return the number of stored edge crease entries.
+
+ @param [&in] self : "Mesh to query"
+
+ @return "Stored edge crease count"
+*>
+fn sz PolyMesh.edge_crease_count(&self) => self.edge_creases.len();
 
 <*
  Append a vertex and return its index.
@@ -926,6 +997,15 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 			.region_id = rid,
 		});
 	}
+	if (self != other)
+	{
+		other.edge_creases.@each_entry(; entry)
+		{
+			uint a = (uint)(entry.key >> 32);
+			uint b = (uint)entry.key;
+			self.set_edge_crease(a + base_vert, b + base_vert, entry.value);
+		};
+	}
 }
 
 fn ulong cell_hash_key(long ix, long iy, long iz) @private @inline
@@ -1008,6 +1088,35 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 		remap[vi] = found_idx;
 	}
 
+	HashMap {ulong, double} remapped_creases;
+	if (self.edge_creases.len() > 0)
+	{
+		remapped_creases.tinit(self.edge_creases.len() * 2 + 4);
+		sz old_vert_count = self.verts.len();
+		self.edge_creases.@each_entry(; entry)
+		{
+			uint old_a = (uint)(entry.key >> 32);
+			uint old_b = (uint)entry.key;
+			if (old_a < old_vert_count && old_b < old_vert_count)
+			{
+				uint a = remap[old_a];
+				uint b = remap[old_b];
+				if (a != b)
+				{
+					ulong key = poly_edge_key(a, b);
+					if (try existing = remapped_creases.get_ref(key))
+					{
+						if (entry.value > *existing) *existing = entry.value;
+					}
+					else
+					{
+						remapped_creases[key] = entry.value;
+					}
+				}
+			}
+		};
+	}
+
 	bool has_uvs = self.uvs.len() == self.face_verts.len() && self.uvs.len() > 0;
 	List {uint} new_fverts;
 	new_fverts.tinit(self.face_verts.len());
@@ -1061,6 +1170,14 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 	self.faces.push_all(new_faces.array_view());
 	self.uvs.clear();
 	if (has_uvs) self.uvs.push_all(new_uvs.array_view());
+	if (remapped_creases.len() > 0 || self.edge_creases.len() > 0)
+	{
+		self.edge_creases.clear();
+		remapped_creases.@each_entry(; entry)
+		{
+			self.edge_creases[entry.key] = entry.value;
+		};
+	}
 }
 
 <*

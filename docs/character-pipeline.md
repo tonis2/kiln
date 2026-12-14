@@ -21,6 +21,7 @@ This guide covers the recommended end-to-end workflow for modeling, sculpting, c
    - Verify unclothed front & side silhouettes numerically with `--preview front:... --ref front.png` and `--preview left:... --ref side.png` (`left` view faces right `+Z`; `right` view faces left) until front & side `IoU` are clean (`>= 0.80–0.90`).
 4. **Stage 4 — Facial Details (3D Anatomical Tags + Optional 2D Depth/Albedo Projection)**
    - Either shade the built-in 3D facial topology (`eye_sclera`, `eye_iris`, `eye_pupil`, `eyelids`, `brows`, `lips`) with `std/characters.kiln` materials, **or** project an AI-generated front face color painting + depth map onto `by_tag("face")` via `displace_proj` + `decal_proj`.
+   - Refine facial/anatomical definition with explicit edge creases (`crease(edges=sharp, weight=0.6, faces=by_tag("face"))` before `subsurf`) and the unified sculpt brushes (`sculpt_brush(kind, at=..., ...)` with `clay|flatten|pinch|draw|scrape`).
 5. **Stage 5 — Conform Garments, Surface Straps, Hair & Creature Appendages**
    - Extract non-clipping, watertight double-walled garments directly from the verified body using `extract(...)` (combining region tags with selector boolean operators `&`, `+`, `-`, `!` before `border_smooth`), strip occluded unseen skin beneath opaque clothes with `cull_under([vest, trousers, ...])`, and project belts/straps cleanly over the surface with `project_curve(...)` piped into `tube(...)` or `sweep(...)`.
    - Build collision-aware anime hair blades with `hair_lock(...)` or the layered `hair_anime_bob(body)` macro, and multi-branching tails, horns, or wings with `skin_tree(...)`.
@@ -115,7 +116,7 @@ _body = _body
 For programmatic multi-point curves without images (or broad facial/cheek appeal):
 - **`silhouette(faces, curve, axis=y, mode="scale|target", feather=0.04)`**: Monotonic Hermite width/depth/centerline spline along `axis`. When shaping an open sub-region in `mode="scale"`, pin `t=0` and `t=1` to `(1.0, 1.0, 0.0, 0.0)` for zero socket seam.
 - **`limb_profile(faces, curve, mirror_x=true, mode="scale|target", feather=0.04)`**: Pose-invariant proximal-to-distal (`t=0..1`) limb thickness & bow curve (works in T-pose, A-pose, or vertical legs).
-- **`ffd(grid=(nx, ny, nz), edits=[...], faces=..., mirror_x=true, feather=0.05)`** & **`sculpt_grab` / `sculpt_inflate` / `sculpt_crease` / `sculpt_smooth`**: Smooth 3D Bezier cage edits and local brushes.
+- **`ffd(grid=(nx, ny, nz), edits=[...], faces=..., mirror_x=true, feather=0.05)`** & **`sculpt_grab` / `sculpt_inflate` / `sculpt_crease` / `sculpt_smooth` / `sculpt_brush`**: Smooth 3D Bezier cage edits and local brushes (`sculpt_brush` unifies `clay`, `flatten`, `pinch`, `draw`, and `scrape` with selectable falloffs).
 
 ### E. Numerical Landmark & Proportion Verification (`region_*`)
 

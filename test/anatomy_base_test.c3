@@ -587,6 +587,116 @@ fn void measure_ring_smoothness(
 	*out_max_gap_deg = kmath::rad_to_deg(max_gap);
 }
 
+
+
+fn sz count_tagged_vertices(PolyMesh* m, String pattern) => @pool()
+{
+	FaceSelector sel = mesh::make_tag_selector(pattern)!!;
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	bool[] seen = alloc::new_array(tmem, bool, m.verts.len());
+	sz count = 0;
+	foreach (fi : faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			if (seen[vi]) continue;
+			seen[vi] = true;
+			count++;
+		}
+	}
+	return count;
+}
+
+fn sz count_forward_components(PolyMesh* m, String pattern, bool right_only, double z_min) => @pool()
+{
+	FaceSelector sel = mesh::make_tag_selector(pattern)!!;
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	uint[] parent = alloc::new_array(tmem, uint, m.verts.len());
+	bool[] used = alloc::new_array(tmem, bool, m.verts.len());
+	for (sz i = 0; i < m.verts.len(); i++) parent[i] = (uint)i;
+
+	foreach (fi : faces)
+	{
+		uint[] loop = m.face_indices(fi);
+		bool keep = true;
+		foreach (vi : loop)
+		{
+			Vec3d v = m.verts[vi];
+			if (v.z <= z_min || (right_only && v.x <= 0.0))
+			{
+				keep = false;
+				break;
+			}
+		}
+		if (!keep) continue;
+		uint r0 = uf_find_vert(parent, loop[0]);
+		used[loop[0]] = true;
+		for (sz k = 1; k < loop.len; k++)
+		{
+			used[loop[k]] = true;
+			uint rk = uf_find_vert(parent, loop[k]);
+			if (rk != r0) parent[rk] = r0;
+		}
+	}
+
+	sz comps = 0;
+	for (sz i = 0; i < m.verts.len(); i++)
+	{
+		if (used[i] && uf_find_vert(parent, (uint)i) == (uint)i) comps++;
+	}
+	return comps;
+}
+
+fn double right_foot_arch_gap(PolyMesh* m) => @pool()
+{
+	FaceSelector sel = mesh::make_tag_selector("foot")!!;
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	double min_x = 1e9;
+	double max_x = -1e9;
+	double min_z = 1e9;
+	double max_z = -1e9;
+	bool[] seen = alloc::new_array(tmem, bool, m.verts.len());
+	foreach (fi : faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			if (seen[vi]) continue;
+			seen[vi] = true;
+			Vec3d v = m.verts[vi];
+			if (v.x <= 0.0) continue;
+			if (v.x < min_x) min_x = v.x;
+			if (v.x > max_x) max_x = v.x;
+			if (v.z < min_z) min_z = v.z;
+			if (v.z > max_z) max_z = v.z;
+		}
+	}
+	double z0 = min_z + 0.30 * (max_z - min_z);
+	double z1 = min_z + 0.55 * (max_z - min_z);
+	double xc = 0.5 * (min_x + max_x);
+	double inner_min = 1e9;
+	double outer_min = 1e9;
+	bool[] seen2 = alloc::new_array(tmem, bool, m.verts.len());
+	foreach (fi : faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			if (seen2[vi]) continue;
+			seen2[vi] = true;
+			Vec3d v = m.verts[vi];
+			if (v.x <= 0.0 || v.z < z0 || v.z > z1) continue;
+			if (v.x < xc)
+			{
+				if (v.y < inner_min) inner_min = v.y;
+			}
+			else
+			{
+				if (v.y < outer_min) outer_min = v.y;
+			}
+		}
+	}
+	return inner_min - outer_min;
+}
+
 module kiln_anatomy_base_test @test;
 
 import std::collections::list;
@@ -1632,7 +1742,7 @@ fn void test_anime_face_smooth_loops_and_brows()
 				foreach (vi : m_r0.face_indices(fi))
 				{
 					Vec3d v = m_r0.verts[vi];
-					if (v.x > 0.009 && v.x < 0.018 && v.y > -0.027 && v.y < -0.019)
+					if (v.x > 0.009 && v.x < 0.018 && v.y > -0.030 && v.y < -0.016)
 					{
 						if (v.z < real_min_z) real_min_z = v.z;
 					}
@@ -1644,7 +1754,7 @@ fn void test_anime_face_smooth_loops_and_brows()
 				foreach (vi : m_a0.face_indices(fi))
 				{
 					Vec3d v = m_a0.verts[vi];
-					if (v.x > 0.009 && v.x < 0.018 && v.y > -0.027 && v.y < -0.019)
+					if (v.x > 0.009 && v.x < 0.018 && v.y > -0.030 && v.y < -0.016)
 					{
 						if (v.z < anime_min_z) anime_min_z = v.z;
 					}
@@ -1670,3 +1780,197 @@ fn void test_anime_face_smooth_loops_and_brows()
 	test::eq(tracker.allocated(), (sz)0);
 }
 
+
+
+
+
+fn void test_head_feature_loop_density_and_topology()
+{
+	HeadBaseParams p = mesh::default_head_base_params();
+	p.subdivs = 0;
+	p.include_eyes = false;
+	PolyMesh h = mesh::build_head_base(p)!!;
+	defer h.free();
+
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&h, 1, "head_feature_density");
+	kiln_anatomy_base_test_helpers::assert_x_symmetric(&h, "head_feature_density");
+	MeshInvariants inv = mesh::check_invariants(&h);
+	test::eq(inv.watertight, true);
+	test::eq(inv.non_manifold_edges, (sz)0);
+	test::eq(inv.degenerate_faces, (sz)0);
+
+	// Expanded face grid with explicit orbital, lip, alar, and pinna feature loops.
+	test::ge(h.faces.len(), (sz)550);
+	test::ge(h.verts.len(), (sz)550);
+	test::ge(kiln_anatomy_base_test_helpers::count_tagged_vertices(&h, "face"), (sz)190);
+	test::eq(kiln_anatomy_base_test_helpers::count_tagged_faces(&h, "brows"), (sz)4);
+	test::ge(kiln_anatomy_base_test_helpers::count_tagged_faces(&h, "nose"), (sz)48);
+	test::ge(kiln_anatomy_base_test_helpers::count_tagged_faces(&h, "lips"), (sz)40);
+	test::ge(kiln_anatomy_base_test_helpers::count_tagged_vertices(&h, "lips"), (sz)48);
+	test::ge(kiln_anatomy_base_test_helpers::count_tagged_faces(&h, "eyelids"), (sz)100);
+	test::ge(kiln_anatomy_base_test_helpers::count_tagged_vertices(&h, "eyelids"), (sz)112);
+	test::ge(kiln_anatomy_base_test_helpers::count_tagged_faces(&h, "ears"), (sz)48);
+	test::ge(kiln_anatomy_base_test_helpers::count_tagged_vertices(&h, "ears"), (sz)60);
+
+	String[8] tags = { "face", "brows", "nose", "lips", "eyelids", "ears", "scalp", "neck" };
+	foreach (tag : tags)
+	{
+		test::gt(kiln_anatomy_base_test_helpers::count_tagged_faces(&h, tag), (sz)0);
+	}
+
+	// The sculpted nose projects past the surrounding facial plane.
+	Aabb3d nose_box = mesh::region_aabb(&h, mesh::make_tag_selector("nose")!!);
+	Aabb3d face_box = mesh::region_aabb(&h, mesh::make_tag_selector("face")!!);
+	test::gt(nose_box.max.z, face_box.max.z + 0.005);
+}
+
+fn void test_foot_five_toes_arch_and_topology()
+{
+	HumanoidBaseParams p = mesh::default_humanoid_base_params();
+	p.subdivs = 0;
+	p.head.include_eyes = false;
+	PolyMesh m = mesh::build_humanoid_base(p)!!;
+	defer m.free();
+
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&m, 1, "foot_five_toes");
+	kiln_anatomy_base_test_helpers::assert_x_symmetric(&m, "foot_five_toes");
+
+	Aabb3d fb = mesh::region_aabb(&m, mesh::make_tag_selector("foot")!!);
+	test::gt(fb.size().z, 0.24);
+	test::gt(fb.size().y, 0.075);
+	test::lt(math::abs(fb.min.y), 1e-5);
+	test::ge(kiln_anatomy_base_test_helpers::count_tagged_faces(&m, "foot"), (sz)140);
+
+	// Ahead of the toe bases the right foot resolves into five separate toe tubes.
+	double toe_cut = fb.max.z - 0.18 * fb.size().z;
+	test::eq(kiln_anatomy_base_test_helpers::count_forward_components(&m, "foot", true, toe_cut), (sz)5);
+	test::gt(kiln_anatomy_base_test_helpers::right_foot_arch_gap(&m), 0.005);
+
+	// Scaled feet keep the same five-toe topology.
+	p.foot_scale = 1.45;
+	PolyMesh ms = mesh::build_humanoid_base(p)!!;
+	defer ms.free();
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&ms, 1, "foot_five_toes_scaled");
+	kiln_anatomy_base_test_helpers::assert_x_symmetric(&ms, "foot_five_toes_scaled");
+	Aabb3d fbs = mesh::region_aabb(&ms, mesh::make_tag_selector("foot")!!);
+	double toe_cut_s = fbs.max.z - 0.18 * fbs.size().z;
+	test::eq(kiln_anatomy_base_test_helpers::count_forward_components(&ms, "foot", true, toe_cut_s), (sz)5);
+}
+
+fn void test_hand_finger_ring_density_and_tip_pads()
+{
+	HandBaseParams p = mesh::default_hand_base_params();
+	p.subdivs = 0;
+	p.curl = 0.0;
+	PolyMesh h = mesh::build_hand_base(p)!!;
+	defer h.free();
+
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&h, 1, "hand_ring_density");
+	Aabb3d box = h.aabb();
+	test::ge(box.max.x, 0.180);
+	test::le(box.max.x, 0.196);
+
+	String[4] fingers = { "index", "middle", "ring", "pinky" };
+	foreach (tag : fingers)
+	{
+		test::ge(kiln_anatomy_base_test_helpers::count_tagged_faces(&h, tag), (sz)24);
+		test::ge(kiln_anatomy_base_test_helpers::count_tagged_vertices(&h, tag), (sz)26);
+	}
+	test::ge(kiln_anatomy_base_test_helpers::count_tagged_vertices(&h, "thumb"), (sz)20);
+}
+
+fn void test_torso_surface_anatomy_hints()
+{
+	HumanoidBaseParams base = mesh::default_humanoid_base_params();
+	base.subdivs = 0;
+	base.head.include_eyes = false;
+	base.build = 0.8;
+	base.heavy = 0.2;
+
+	HumanoidBaseParams smooth = base;
+	smooth.muscle_tone = 0.0;
+	PolyMesh ms = mesh::build_humanoid_base(smooth)!!;
+	defer ms.free();
+	HumanoidBaseParams toned = base;
+	toned.muscle_tone = 1.0;
+	PolyMesh mt = mesh::build_humanoid_base(toned)!!;
+	defer mt.free();
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&ms, 1, "torso_smooth_hints");
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&mt, 1, "torso_toned_hints");
+	kiln_anatomy_base_test_helpers::assert_x_symmetric(&mt, "torso_toned_hints");
+
+	Aabb3d cs = mesh::region_aabb(&ms, mesh::make_tag_selector("chest")!!);
+	Aabb3d ct = mesh::region_aabb(&mt, mesh::make_tag_selector("chest")!!);
+	test::gt(ct.max.z, cs.max.z + 0.002);
+
+	HumanoidBaseParams nf = mesh::default_humanoid_base_params();
+	nf.subdivs = 0;
+	nf.head.include_eyes = false;
+	PolyMesh mnf = mesh::build_humanoid_base(nf)!!;
+	defer mnf.free();
+	HumanoidBaseParams fem = nf;
+	fem.feminine = 0.9;
+	PolyMesh mf = mesh::build_humanoid_base(fem)!!;
+	defer mf.free();
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&mf, 1, "torso_feminine_glutes");
+	kiln_anatomy_base_test_helpers::assert_x_symmetric(&mf, "torso_feminine_glutes");
+	Aabb3d pnf = mesh::region_aabb(&mnf, mesh::make_tag_selector("pelvis")!!);
+	Aabb3d pf = mesh::region_aabb(&mf, mesh::make_tag_selector("pelvis")!!);
+	test::lt(pf.min.z, pnf.min.z - 0.005);
+}
+
+fn void test_anatomy_base_extreme_parameter_bounds()
+{
+	HeadBaseParams hp = mesh::default_head_base_params();
+	hp.subdivs = 0;
+	hp.ear_scale = 2.2;
+	hp.ear_style = GOBLIN;
+	hp.head_w = 0.5;
+	hp.head_h = 1.8;
+	hp.head_d = 0.5;
+	hp.jaw_w = 0.4;
+	hp.brow = -0.5;
+	hp.cheekbones = -1.0;
+	hp.nose_len = 0.4;
+	hp.nose_w = 0.5;
+	hp.lip_fullness = 0.3;
+	hp.mouth_w = 0.5;
+	hp.eye_spacing = 0.7;
+	hp.eye_tilt = -25.0;
+	hp.eye_depth = 1.0;
+	hp.eye_height = 0.4;
+	hp.iris_size = 0.4;
+	hp.chin_taper = -1.0;
+	hp.eye_y = -1.0;
+	hp.nose_y = 1.0;
+	hp.mouth_y = -1.0;
+	PolyMesh h = mesh::build_head_base(hp)!!;
+	defer h.free();
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&h, 3, "head_extreme_bounds");
+	kiln_anatomy_base_test_helpers::assert_x_symmetric(&h, "head_extreme_bounds");
+
+	HandBaseParams hnd = mesh::default_hand_base_params();
+	hnd.subdivs = 0;
+	hnd.curl = 1.2;
+	hnd.spread = 1.2;
+	hnd.finger_len = 2.0;
+	hnd.thick = 2.2;
+	PolyMesh hm = mesh::build_hand_base(hnd)!!;
+	defer hm.free();
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&hm, 1, "hand_extreme_bounds");
+
+	HumanoidBaseParams hp2 = mesh::default_humanoid_base_params();
+	hp2.subdivs = 0;
+	hp2.head.include_eyes = false;
+	hp2.foot_scale = 2.8;
+	hp2.limb_thick = 2.5;
+	hp2.ankle_thick = 2.5;
+	hp2.muscle_tone = 1.0;
+	PolyMesh m = mesh::build_humanoid_base(hp2)!!;
+	defer m.free();
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&m, 1, "body_extreme_bounds");
+	kiln_anatomy_base_test_helpers::assert_x_symmetric(&m, "body_extreme_bounds");
+	Aabb3d fb = mesh::region_aabb(&m, mesh::make_tag_selector("foot")!!);
+	double cut = fb.max.z - 0.18 * fb.size().z;
+	test::eq(kiln_anatomy_base_test_helpers::count_forward_components(&m, "foot", true, cut), (sz)5);
+}

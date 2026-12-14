@@ -82,6 +82,92 @@ const DisplaceProjParams DEFAULT_DISPLACE_PROJ_PARAMS = {
 *>
 fn DisplaceProjParams default_displace_proj_params() => DEFAULT_DISPLACE_PROJ_PARAMS;
 
+<*
+ Radial falloff profile for `op_sculpt_brush`.
+
+ Every profile is `1` at the brush center and reaches `0` at `radius`.
+*>
+enum SculptFalloff : char
+{
+	<* C1 smooth `(1 - t^2)^2` profile matching the existing grab/inflate/crease/smooth brushes. *>
+	SMOOTH,
+	<* Linear `1 - t` cone. *>
+	LINEAR,
+	<* Concentrated `(1 - t)^2` profile for narrower marks. *>
+	SHARP,
+	<* Spherical `sqrt(1 - t^2)` hemisphere profile. *>
+	SPHERICAL,
+}
+
+<*
+ Sculpt brush operation kind for `op_sculpt_brush`.
+*>
+enum SculptBrushKind : char
+{
+	<* Fit the local average plane and move vertices to an outward-offset clay-strip plane (`amount` is the offset in meters). *>
+	CLAY,
+	<* Move vertices toward the local average plane by at most `amount` meters. *>
+	FLATTEN,
+	<* Pull vertices tangentially toward the axis through `at` along the local surface normal (`amount` caps the pull in meters). *>
+	PINCH,
+	<* Displace along area-weighted vertex normals by `amount` meters, oriented by `dir` when given. *>
+	DRAW,
+	<* Move only vertices above the local average plane toward it, by at most `amount` meters. *>
+	SCRAPE,
+}
+
+<*
+ Parameters for `op_sculpt_brush`.
+*>
+struct SculptBrushParams
+{
+	<* Brush operation kind (`CLAY` when zero-initialized). *>
+	SculptBrushKind kind;
+	<* Brush center in Y-up meters. *>
+	Vec3d at;
+	<*
+	 Optional direction reference in Y-up space.
+	 `CLAY`/`FLATTEN`/`SCRAPE` orient the fitted plane normal toward `dir` when non-zero; reversing `dir`
+	 carves `CLAY` inward and scrapes the opposite side for `SCRAPE`. `DRAW` uses `dir` as the outward
+	 normal reference, so a `dir` opposite the fitted local normal reverses displacement into a recess.
+	 `PINCH` uses `dir` as the pinch axis when non-zero. Zero derives orientation from mesh winding and
+	 the local surface normal.
+	*>
+	Vec3d dir;
+	<* Brush influence radius in meters (`> 0`). *>
+	double radius;
+	<* Positive per-stroke amplitude in meters; the per-kind meaning is documented on `SculptBrushKind`. *>
+	double amount;
+	<* Radial falloff profile (`SMOOTH` when zero-initialized). *>
+	SculptFalloff falloff;
+	<* Optional face filter (`ALL` default; non-`ALL` feathers smoothly across boundaries). *>
+	FaceSelector faces;
+	<* Mirror the brush symmetrically across `X = 0`. *>
+	bool mirror_x;
+	<* Optional linear subdivision passes applied before sculpting (`0..3`). *>
+	int subdivs;
+}
+
+<* Default brush parameters (`CLAY` at the origin, `radius = 0.1`, `amount = 0.01`, `SMOOTH` falloff). *>
+const SculptBrushParams DEFAULT_SCULPT_BRUSH_PARAMS = {
+	.kind = CLAY,
+	.at = { 0.0, 0.0, 0.0 },
+	.dir = { 0.0, 0.0, 0.0 },
+	.radius = 0.1,
+	.amount = 0.01,
+	.falloff = SMOOTH,
+	.faces = { .kind = ALL },
+	.mirror_x = false,
+	.subdivs = 0,
+};
+
+<*
+ Return `SculptBrushParams` pre-populated with default brush settings.
+
+ @return "Default brush parameters"
+*>
+fn SculptBrushParams default_sculpt_brush_params() => DEFAULT_SCULPT_BRUSH_PARAMS;
+
 struct SculptProjBasis @local
 {
 	Vec3d dir;
@@ -121,6 +207,131 @@ fn double brush_falloff(double dist, double radius) @local @inline
 fn double combine_mirror_weights(double wr, double wl) @local @inline
 {
 	return wr + wl - wr * wl;
+}
+
+// Normalized radial profile in `[0, 1]`; zero at or beyond `radius`.
+fn double falloff_weight(SculptFalloff falloff, double dist, double radius) @local @inline
+{
+	if (dist <= 0.0) return 1.0;
+	if (dist >= radius) return 0.0;
+	double t = dist / radius;
+	switch (falloff)
+	{
+		case SMOOTH:
+		{
+			double u = 1.0 - t * t;
+			return u * u;
+		}
+		case LINEAR:
+			return 1.0 - t;
+		case SHARP:
+		{
+			double u = 1.0 - t;
+			return u * u;
+		}
+		case SPHERICAL:
+			return math::sqrt(math::max(1.0 - t * t, 0.0));
+	}
+}
+
+fn bool sculpt_falloff_is_valid(SculptFalloff falloff) @local @inline
+{
+	int ord = (int)falloff.ordinal;
+	return ord >= 0 && ord < (int)SculptFalloff::len;
+}
+
+fn bool sculpt_brush_params_valid(SculptBrushParams p) @local @inline
+{
+	int kind_ord = (int)p.kind.ordinal;
+	return kmath::is_finite_vec3d(p.at)
+		&& kmath::is_finite_vec3d(p.dir)
+		&& math::is_finite(p.radius)
+		&& p.radius > 0.0
+		&& math::is_finite(p.amount)
+		&& p.amount > 0.0
+		&& sculpt_falloff_is_valid(p.falloff)
+		&& kind_ord >= 0
+		&& kind_ord < (int)SculptBrushKind::len
+		&& p.subdivs >= 0
+		&& p.subdivs <= MAX_SCULPT_BRUSH_SUBDIVS;
+}
+
+// Weighted local plane fit over vertices strictly inside `radius`; normal may be zero for symmetric closed neighborhoods.
+fn bool sculpt_fit_local_plane(
+	PolyMesh* m,
+	Vec3d at,
+	double radius,
+	SculptFalloff falloff,
+	double[] face_w,
+	Vec3d[] vnormals,
+	Vec3d* out_center,
+	Vec3d* out_normal) @local
+{
+	double sum_w = 0.0;
+	Vec3d center = { 0.0, 0.0, 0.0 };
+	Vec3d normal = { 0.0, 0.0, 0.0 };
+	double radius_sq = radius * radius;
+	foreach (vi, p : m.verts)
+	{
+		double fw = face_w[vi];
+		if (fw <= 0.0) continue;
+		Vec3d rel = p - at;
+		double dist_sq = rel.dot(rel);
+		if (dist_sq >= radius_sq) continue;
+		double w = falloff_weight(falloff, math::sqrt(dist_sq), radius) * fw;
+		if (w <= 0.0) continue;
+		sum_w += w;
+		center += p * w;
+		normal += vnormals[vi] * w;
+	}
+	if (sum_w <= 0.0) return false;
+	*out_center = center / sum_w;
+	*out_normal = kmath::vec3d_safe_norm(normal);
+	return true;
+}
+
+// Full-weight displacement for one brush instance; radial falloff and face weights are applied by the caller.
+fn Vec3d sculpt_brush_vector(
+	SculptBrushKind kind,
+	Vec3d p,
+	Vec3d at,
+	Vec3d plane_center,
+	Vec3d plane_normal,
+	Vec3d vertex_normal,
+	double amount,
+	double draw_sign) @local
+{
+	switch (kind)
+	{
+		case CLAY:
+		{
+			double h = (p - plane_center).dot(plane_normal);
+			return plane_normal * (amount - h);
+		}
+		case FLATTEN:
+		{
+			double h = (p - plane_center).dot(plane_normal);
+			return plane_normal * (-math::clamp(h, -amount, amount));
+		}
+		case PINCH:
+		{
+			Vec3d rel = p - at;
+			Vec3d radial = rel - plane_normal * rel.dot(plane_normal);
+			double dist = math::sqrt(radial.dot(radial));
+			if (dist <= 1e-12) return { 0.0, 0.0, 0.0 };
+			// Cap contraction at 75% so neighboring vertices never collapse onto the axis.
+			double step = math::min(dist * 0.75, amount);
+			return radial * (-(step / dist));
+		}
+		case DRAW:
+			return vertex_normal * (amount * draw_sign);
+		case SCRAPE:
+		{
+			double h = (p - plane_center).dot(plane_normal);
+			if (h <= 0.0) return { 0.0, 0.0, 0.0 };
+			return plane_normal * (-math::min(h, amount));
+		}
+	}
 }
 
 // Linear midpoint + face-centroid quad pass preserving materials, shading, UVs, collider, extras, and region tags.
@@ -1141,5 +1352,144 @@ fn PolyMesh? op_sculpt_smooth(
 	}
 
 	out.verts.array_view()[..] = cur[..];
+	return out;
+}
+
+<*
+ Evaluate a radial falloff profile.
+
+ @param falloff : "Falloff profile"
+ @param dist : "Distance from the brush center in meters"
+ @param radius : "Brush radius in meters (> 0)"
+ @require math::is_finite(dist) : "Distance must be finite"
+ @require math::is_finite(radius) && radius > 0.0 : "Radius must be finite and positive"
+ @require sculpt_falloff_is_valid(falloff) : "Unknown falloff profile"
+ @ensure return >= 0.0 && return <= 1.0
+
+ @return "Weight in `[0, 1]` (`1` at the center, `0` at or beyond `radius`)"
+*>
+fn double sculpt_falloff_value(SculptFalloff falloff, double dist, double radius) @inline
+{
+	return falloff_weight(falloff, dist, radius);
+}
+
+<*
+ Apply a localized sculpt brush to `src`.
+
+ Fits a falloff-weighted local average plane (centroid plus area-weighted normal) inside `radius` for the
+ plane-based kinds. Vertices at or beyond `radius` and vertices outside the selected faces are left bit-exact.
+ With `mirror_x`, the brush is mirrored across `X = 0` using a smooth union weight and vertices on `x = 0`
+ stay pinned to the symmetry plane.
+
+ @param [&in] src : "Source mesh"
+ @param params : "Brush kind, center, amplitude, falloff, symmetry, and face filter settings"
+ @param [&inout] allocator : "Owner allocator for the returned mesh"
+
+ @return "Owned sculpted mesh preserving topology, materials, shading, UVs, extras, and region tags"
+ @return? INVALID_SCULPT_ARGS
+*>
+fn PolyMesh? op_sculpt_brush(
+	PolyMesh* src,
+	SculptBrushParams params,
+	Allocator allocator = mem) => @pool()
+{
+	if (!sculpt_brush_params_valid(params)) return INVALID_SCULPT_ARGS~;
+
+	PolyMesh out = sculpt_prepare_mesh(src, params.subdivs, MAX_SCULPT_BRUSH_SUBDIVS, allocator)!;
+	defer catch out.free();
+
+	if (out.verts.len() == 0 || out.faces.len() == 0) return out;
+
+	double[] face_w = alloc::new_array(tmem, double, out.verts.len());
+	if (!compute_face_vert_weights(&out, params.faces, face_w)) return out;
+
+	Vec3d[] vnormals = alloc::new_array(tmem, Vec3d, out.verts.len());
+	compute_smooth_vertex_normals(&out, vnormals);
+
+	Vec3d c_r = { 0.0, 0.0, 0.0 };
+	Vec3d n_r = { 0.0, 0.0, 0.0 };
+	if (!sculpt_fit_local_plane(&out, params.at, params.radius, params.falloff, face_w, vnormals, &c_r, &n_r))
+	{
+		return out;
+	}
+
+	Vec3d dir_n = kmath::vec3d_safe_norm(params.dir);
+	bool has_dir = dir_n.dot(dir_n) > 0.5;
+	bool normal_ok = n_r.dot(n_r) > 0.5;
+
+	double draw_sign = 1.0;
+	if (params.kind == DRAW)
+	{
+		if (has_dir && normal_ok && n_r.dot(dir_n) < 0.0) draw_sign = -1.0;
+	}
+	else if (params.kind == PINCH)
+	{
+		if (has_dir)
+		{
+			n_r = dir_n;
+			normal_ok = true;
+		}
+	}
+	else if (!normal_ok)
+	{
+		if (!has_dir) return out;
+		n_r = dir_n;
+		normal_ok = true;
+	}
+	else if (has_dir && n_r.dot(dir_n) < 0.0)
+	{
+		n_r = -n_r;
+	}
+
+	bool has_mirror = params.mirror_x && math::abs(params.at.x) > 1e-6;
+
+	// A centerline mirrored brush must keep its fitted plane on the symmetry plane.
+	if (params.mirror_x && !has_mirror)
+	{
+		if (math::abs(c_r.x) <= 1e-9) c_r.x = 0.0;
+		if (normal_ok)
+		{
+			Vec3d n_sym = kmath::vec3d_safe_norm((Vec3d){ 0.0, n_r.y, n_r.z });
+			if (n_sym.dot(n_sym) > 0.5) n_r = n_sym;
+		}
+	}
+
+	Vec3d at_l = { -params.at.x, params.at.y, params.at.z };
+	Vec3d c_l = { -c_r.x, c_r.y, c_r.z };
+	Vec3d n_l = { -n_r.x, n_r.y, n_r.z };
+
+	for (sz vi = 0; vi < out.verts.len(); vi++)
+	{
+		double fw = face_w[vi];
+		if (fw <= 0.0) continue;
+
+		Vec3d orig = out.verts[vi];
+		Vec3d rel_r = orig - params.at;
+		double wr = falloff_weight(params.falloff, math::sqrt(rel_r.dot(rel_r)), params.radius);
+		double wl = 0.0;
+		if (has_mirror)
+		{
+			Vec3d rel_l = orig - at_l;
+			wl = falloff_weight(params.falloff, math::sqrt(rel_l.dot(rel_l)), params.radius);
+		}
+		if (wr <= 0.0 && wl <= 0.0) continue;
+
+		Vec3d vn = vnormals[vi];
+		Vec3d accum = sculpt_brush_vector(
+			params.kind, orig, params.at, c_r, n_r, vn, params.amount, draw_sign) * wr;
+		if (has_mirror)
+		{
+			accum += sculpt_brush_vector(
+				params.kind, orig, at_l, c_l, n_l, vn, params.amount, draw_sign) * wl;
+		}
+
+		double w_sum = wr + wl;
+		double w_union = has_mirror ? combine_mirror_weights(wr, wl) : wr;
+		if (w_sum <= 0.0 || w_union <= 0.0) continue;
+
+		out.verts[vi] = orig + accum * (w_union / w_sum * fw);
+		if (params.mirror_x && math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
+	}
+
 	return out;
 }

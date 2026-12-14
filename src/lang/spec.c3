@@ -63,6 +63,7 @@ Double-precision geometry; keeps watertight outward CCW winding.
   bisect(normal=(0,1,0), offset=0, clear_inner=false, cap=true)
   loop_cut(at, dir=(0,1,0), cuts=1, slide=0, smooth=true, mirror_x=false, faces=all) # Ctrl+R quad ring cut
   subsurf(levels=1, crease=false, angle=45) / subdivide(levels=1)
+  crease(edges=all, weight=1, faces=all) # explicit edge crease weights [0..1] (0 clears)
   decimate(ratio=0.5, target_tris=0, ...) # see "sculpt"
   cull_contacts([other], eps=0.002) # drop 100%-covered flush faces
   cull_under(garments, max_depth=.045, keep_rim=1) # strip occluded body skin under clothes; watertight
@@ -205,7 +206,8 @@ Pipeable (mesh | op(...)) or direct (op(mesh, ...)); preserves topology.
   sculpt_grab(at, delta, radius=.08, mirror_x=false, subdivs=0, faces=all)
   sculpt_inflate(at, amount=.01, radius=.06, mirror_x=false, subdivs=0, faces=all)
   sculpt_crease(path, depth=.005, radius=.015, pinch=.4, mirror_x=false, subdivs=0, faces=all)
-  sculpt_smooth(at=(0,0,0), radius=0, strength=.5, iters=3, mirror_x=false, faces=all)`;
+  sculpt_smooth(at=(0,0,0), radius=0, strength=.5, iters=3, mirror_x=false, faces=all)
+  sculpt_brush(kind="clay|flatten|pinch|draw|scrape", at, amount=.01, radius=.1, dir=(0,0,0), falloff="smooth|linear|sharp|spherical", mirror_x=false, subdivs=0, faces=all)`;
 
 const String SPEC_MATERIALS =
 `# .kiln Materials & Tex-Pipe

@@ -2143,6 +2143,41 @@ fn EdgeSelector? EvalCtx.parse_edge_selector_arg(&self, Program* prog, ExprId ei
 	return self.resolve_edge_selector_value(&v, line, col);
 }
 
+fn mesh::SculptBrushKind? EvalCtx.parse_sculpt_brush_kind_arg(&self, Program* prog, ExprId eid, sz line, sz col) => @pool()
+{
+	DString word;
+	word.tinit(32);
+	self.parse_enum_word_arg(prog, eid, line, col, "sculpt_brush kind", &word)!;
+	switch (word.str_view().to_lower_tcopy())
+	{
+		case "clay":    return mesh::SculptBrushKind.CLAY;
+		case "flatten": return mesh::SculptBrushKind.FLATTEN;
+		case "pinch":   return mesh::SculptBrushKind.PINCH;
+		case "draw":    return mesh::SculptBrushKind.DRAW;
+		case "scrape":  return mesh::SculptBrushKind.SCRAPE;
+		default:
+			self.set_error(line, col, "sculpt_brush() kind must be one of: clay, flatten, pinch, draw, scrape");
+			return EVAL_ERROR~;
+	}
+}
+
+fn mesh::SculptFalloff? EvalCtx.parse_sculpt_falloff_arg(&self, Program* prog, ExprId eid, sz line, sz col) => @pool()
+{
+	DString word;
+	word.tinit(32);
+	self.parse_enum_word_arg(prog, eid, line, col, "sculpt_brush falloff", &word)!;
+	switch (word.str_view().to_lower_tcopy())
+	{
+		case "smooth":    return mesh::SculptFalloff.SMOOTH;
+		case "linear":    return mesh::SculptFalloff.LINEAR;
+		case "sharp":     return mesh::SculptFalloff.SHARP;
+		case "spherical": return mesh::SculptFalloff.SPHERICAL;
+		default:
+			self.set_error(line, col, "sculpt_brush() falloff must be one of: smooth, linear, sharp, spherical");
+			return EVAL_ERROR~;
+	}
+}
+
 fn Vec4f? EvalCtx.expect_color(&self, Value* v, sz line, sz col, String what)
 {
 	if (v.kind == STRING)
@@ -2501,6 +2536,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "unwrap":
 		case "uv_project":
 		case "uv_weight":
+		case "crease":
 		case "add":
 		case "union":
 		case "cut":
@@ -2522,6 +2558,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "sculpt_inflate":
 		case "sculpt_crease":
 		case "sculpt_smooth":
+		case "sculpt_brush":
 		case "silhouette":
 		case "limb_profile":
 		case "fit_silhouette":
@@ -6147,6 +6184,9 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "uv_weight":
 			return self.eval_op_uv_weight(prog, e, &target, rest);
 
+		case "crease":
+			return self.eval_op_crease(prog, e, &target, rest);
+
 		case "add":
 		case "union":
 			return self.eval_op_boolean(prog, e, &target, rest, UNION);
@@ -6197,6 +6237,9 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "sculpt_smooth":
 			return self.eval_op_sculpt_smooth(prog, e, &target, rest);
+
+		case "sculpt_brush":
+			return self.eval_op_sculpt_brush(prog, e, &target, rest);
 
 		case "silhouette":
 			return self.eval_op_silhouette(prog, e, &target, rest);
@@ -10561,6 +10604,71 @@ fn Value? EvalCtx.eval_op_uv_weight(&self, Program* prog, Expr e, Value* target,
 	return out;
 }
 
+fn Value? EvalCtx.eval_op_crease(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	EdgeSelector edge_sel = { .kind = EdgeSelectorKind.ALL };
+	FaceSelector face_sel = { .kind = ALL };
+	double weight = 1.0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "faces" || arg.name == "sel")
+		{
+			face_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			face_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "crease")!;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "edges" || arg.name == "edge")
+		{
+			edge_sel = self.parse_edge_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 1:
+					weight = self.expect_num(&v, arg.line, arg.col, "crease weight")!;
+				default:
+					self.set_error(arg.line, arg.col, "crease() accepts at most 2 positional arguments (edges, weight=1.0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "weight": case "w":
+					weight = self.expect_num(&v, arg.line, arg.col, "crease weight")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'crease'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!math::is_finite(weight) || weight < 0.0 || weight > 1.0)
+	{
+		self.set_error(e.line, e.col, "crease() requires finite weight in [0, 1]");
+		return EVAL_ERROR~;
+	}
+
+	(void)mesh::op_crease_edges(target.mesh, edge_sel, face_sel, weight);
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
 fn void? EvalCtx.collect_atlas_part_names(&self, Program* prog, ExprId eid, sz line, sz col, List {String}* out_names)
 {
 	Expr pe = *prog.expr(eid);
@@ -12668,6 +12776,114 @@ fn Value? EvalCtx.eval_op_sculpt_smooth(&self, Program* prog, Expr e, Value* tar
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "sculpt_smooth() requires finite at/radius, strength in [0, 1], and iters in 0..64");
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_sculpt_brush(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	mesh::SculptBrushParams params = mesh::default_sculpt_brush_params();
+	bool has_kind = false;
+	bool has_at = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0 && pos == 8)
+		{
+			params.faces = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			pos++;
+			continue;
+		}
+		if (arg.name == "faces" || arg.name == "sel")
+		{
+			params.faces = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			params.faces = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "sculpt_brush")!;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "kind" || arg.name == "brush" || arg.name == "mode")
+		{
+			params.kind = self.parse_sculpt_brush_kind_arg(prog, arg.value, arg.line, arg.col)!;
+			has_kind = true;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos == 5) || arg.name == "falloff")
+		{
+			params.falloff = self.parse_sculpt_falloff_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 1:
+					params.at = self.expect_vec3(&v, arg.line, arg.col, "sculpt_brush at")!;
+					has_at = true;
+				case 2:
+					params.amount = self.expect_num(&v, arg.line, arg.col, "sculpt_brush amount")!;
+				case 3:
+					params.radius = self.expect_num(&v, arg.line, arg.col, "sculpt_brush radius")!;
+				case 4:
+					params.dir = self.expect_vec3(&v, arg.line, arg.col, "sculpt_brush dir")!;
+				case 6:
+					params.mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_brush mirror_x")!;
+				case 7:
+					params.subdivs = self.expect_int(&v, arg.line, arg.col, "sculpt_brush subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "sculpt_brush() accepts at most 9 positional arguments (kind, at, amount=0.01, radius=0.1, dir=(0,0,0), falloff=\"smooth\", mirror_x=false, subdivs=0, faces=all)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "at": case "pos":
+					params.at = self.expect_vec3(&v, arg.line, arg.col, "sculpt_brush at")!;
+					has_at = true;
+				case "amount": case "amp": case "strength":
+					params.amount = self.expect_num(&v, arg.line, arg.col, "sculpt_brush amount")!;
+				case "radius": case "r":
+					params.radius = self.expect_num(&v, arg.line, arg.col, "sculpt_brush radius")!;
+				case "dir": case "direction": case "axis":
+					params.dir = self.expect_vec3(&v, arg.line, arg.col, "sculpt_brush dir")!;
+				case "mirror_x": case "mirror":
+					params.mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_brush mirror_x")!;
+				case "subdivs": case "subdivisions":
+					params.subdivs = self.expect_int(&v, arg.line, arg.col, "sculpt_brush subdivs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sculpt_brush'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_kind)
+	{
+		self.set_error(e.line, e.col, "sculpt_brush() requires kind (clay, flatten, pinch, draw, scrape)");
+		return EVAL_ERROR~;
+	}
+	if (!has_at)
+	{
+		self.set_error(e.line, e.col, "sculpt_brush() requires brush center 'at' (x, y, z)");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh? out = mesh::op_sculpt_brush(target.mesh, params, self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "sculpt_brush() requires amount > 0, radius > 0, finite at/dir, and subdivs in 0..3");
 		return EVAL_ERROR~;
 	}
 	return val_mesh_from(out, target, self.ev.allocator);
