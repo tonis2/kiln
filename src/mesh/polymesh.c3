@@ -125,6 +125,9 @@ const float MIN_UV_WEIGHT = 0.1f;
 <* Maximum valid per-face UV texel density weight multiplier. *>
 const float MAX_UV_WEIGHT = 8.0f;
 
+<* Minimum explicit edge crease weight treated as a hard shading seam during triangulation. *>
+const float CREASE_SHARP_NORMAL_THRESHOLD = 0.5f;
+
 <* One polygon face slicing `PolyMesh.face_verts[start:count]`. *>
 struct Face
 {
@@ -1211,6 +1214,108 @@ fn void TriMesh.free(&self)
 	self.tri_materials.free();
 }
 
+struct TriangulateCreaseFan @local
+{
+	List {sz} slots;
+	List {uint} prev;
+	List {uint} next;
+	List {bool} in_comp;
+	List {sz} queue;
+	List {sz} seen_faces;
+}
+
+fn bool fan_corners_share_smooth_edge(
+	PolyMesh* mesh,
+	uint vi,
+	uint[2] edges_a,
+	uint pb,
+	uint nb,
+	double hard_thresh) @local @inline
+{
+	foreach (u : edges_a)
+	{
+		if (u == vi || (u != pb && u != nb)) continue;
+		if (mesh.edge_crease(vi, u) < hard_thresh) return true;
+	}
+	return false;
+}
+
+fn Vec3d triangulate_creased_corner_normal(
+	PolyMesh* mesh,
+	sz slot,
+	uint vi,
+	Vec3d fallback_n,
+	sz[] vert_face_head,
+	sz[] face_corner_next,
+	sz[] face_corner_face,
+	Vec3d[] fnormals,
+	double[] face_cos,
+	TriangulateCreaseFan* fan) @local
+{
+	fan.slots.clear();
+	fan.prev.clear();
+	fan.next.clear();
+	sz start_idx = -1;
+
+	for (sz cur = vert_face_head[vi]; cur >= 0; cur = face_corner_next[cur])
+	{
+		Face af = mesh.faces[face_corner_face[cur]];
+		sz ak = cur - af.start;
+		if (cur == slot) start_idx = fan.slots.len();
+		fan.slots.push(cur);
+		fan.prev.push(mesh.face_verts[af.start + (ak + af.count - 1) % af.count]);
+		fan.next.push(mesh.face_verts[af.start + (ak + 1) % af.count]);
+	}
+	if (start_idx < 0) return fallback_n;
+
+	sz m = fan.slots.len();
+	fan.in_comp.clear();
+	for (sz ci = 0; ci < m; ci++) fan.in_comp.push(false);
+	fan.queue.clear();
+	fan.in_comp[start_idx] = true;
+	fan.queue.push(start_idx);
+
+	double hard_thresh = (double)CREASE_SHARP_NORMAL_THRESHOLD;
+	for (sz qh = 0; qh < fan.queue.len(); qh++)
+	{
+		sz ca = fan.queue[qh];
+		sz fa = face_corner_face[fan.slots[ca]];
+		Vec3d na = fnormals[fa];
+		double cos_a = face_cos[fa];
+		uint[2] edges_a = { fan.prev[ca], fan.next[ca] };
+
+		for (sz cb = 0; cb < m; cb++)
+		{
+			if (fan.in_comp[cb]) continue;
+			sz fb = face_corner_face[fan.slots[cb]];
+			if (fb != fa && na.dot(fnormals[fb]) < math::max(cos_a, face_cos[fb])) continue;
+			if (!fan_corners_share_smooth_edge(mesh, vi, edges_a, fan.prev[cb], fan.next[cb], hard_thresh)) continue;
+			fan.in_comp[cb] = true;
+			fan.queue.push(cb);
+		}
+	}
+
+	Vec3d acc = { 0, 0, 0 };
+	fan.seen_faces.clear();
+	for (sz ci = 0; ci < m; ci++)
+	{
+		if (!fan.in_comp[ci]) continue;
+		sz adj_fi = face_corner_face[fan.slots[ci]];
+		bool seen = false;
+		foreach (sf : fan.seen_faces)
+		{
+			if (sf == adj_fi) { seen = true; break; }
+		}
+		if (!seen)
+		{
+			fan.seen_faces.push(adj_fi);
+			acc += fnormals[adj_fi];
+		}
+	}
+	Vec3d smoothed = kmath::vec3d_safe_norm(acc);
+	return smoothed.dot(smoothed) > 0.5 ? smoothed : fallback_n;
+}
+
 <*
  Triangulate `self` into a render/export-ready `TriMesh` with either flat or
  crease-angle-weighted smooth vertex normals. Corners with identical position, normal, UV,
@@ -1275,6 +1380,40 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 		}
 	}
 
+	bool has_hard_creases = false;
+	bool[] vert_has_hard_crease = {};
+	TriangulateCreaseFan crease_fan;
+
+	if (any_smooth && self.edge_creases.len() > 0)
+	{
+		sz nv = self.verts.len();
+		double hard_thresh = (double)CREASE_SHARP_NORMAL_THRESHOLD;
+		self.edge_creases.@each_entry(; entry)
+		{
+			uint ea = (uint)(entry.key >> 32);
+			uint eb = (uint)entry.key;
+			if (entry.value >= hard_thresh && ea != eb && ea < nv && eb < nv)
+			{
+				if (!has_hard_creases)
+				{
+					vert_has_hard_crease = alloc::new_array(tmem, bool, nv);
+					has_hard_creases = true;
+				}
+				vert_has_hard_crease[ea] = true;
+				vert_has_hard_crease[eb] = true;
+			}
+		};
+		if (has_hard_creases)
+		{
+			crease_fan.slots.tinit(16);
+			crease_fan.prev.tinit(16);
+			crease_fan.next.tinit(16);
+			crease_fan.in_comp.tinit(16);
+			crease_fan.queue.tinit(16);
+			crease_fan.seen_faces.tinit(16);
+		}
+	}
+
 	// Corners share an output vertex when source vertex, normal, UV, and material all match, so
 	// smooth surfaces export one vertex per position while hard edges and UV seams still split.
 	// Each source vertex chains its output vertices; chains stay short (one per seam/crease side).
@@ -1308,22 +1447,31 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 
 			if (face_smooth[fi])
 			{
-				double fi_cos = face_cos[fi];
-				Vec3d acc = { 0, 0, 0 };
-				sz cur = vert_face_head[vi];
-				while (cur >= 0)
+				if (has_hard_creases && vert_has_hard_crease[vi])
 				{
-					sz adj_fi = face_corner_face[cur];
-					Vec3d adj_n = fnormals[adj_fi];
-					double cos_thresh = math::max(fi_cos, face_cos[adj_fi]);
-					if (adj_fi == fi || fn_d.dot(adj_n) >= cos_thresh)
-					{
-						acc += adj_n;
-					}
-					cur = face_corner_next[cur];
+					n = triangulate_creased_corner_normal(
+						self, slot, vi, fn_d, vert_face_head, face_corner_next,
+						face_corner_face, fnormals, face_cos, &crease_fan);
 				}
-				Vec3d smoothed = kmath::vec3d_safe_norm(acc);
-				if (smoothed.dot(smoothed) > 0.5) n = smoothed;
+				else
+				{
+					double fi_cos = face_cos[fi];
+					Vec3d acc = { 0, 0, 0 };
+					sz cur = vert_face_head[vi];
+					while (cur >= 0)
+					{
+						sz adj_fi = face_corner_face[cur];
+						Vec3d adj_n = fnormals[adj_fi];
+						double cos_thresh = math::max(fi_cos, face_cos[adj_fi]);
+						if (adj_fi == fi || fn_d.dot(adj_n) >= cos_thresh)
+						{
+							acc += adj_n;
+						}
+						cur = face_corner_next[cur];
+					}
+					Vec3d smoothed = kmath::vec3d_safe_norm(acc);
+					if (smoothed.dot(smoothed) > 0.5) n = smoothed;
+				}
 			}
 
 			Vec3f nf = kmath::vec3d_to_f(n);

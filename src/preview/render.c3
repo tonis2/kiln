@@ -1,12 +1,13 @@
 <*
  Pure-CPU studio software preview renderer for `Scene` and `BakedScene`.
 
- Renders single orthographic/perspective views or a 2x2 quad sheet (`ISO`, `FRONT`,
- `RIGHT`, `TOP`) with Cook-Torrance GGX PBR shading (plus Khronos sheen, clearcoat,
- dielectric IOR, unlit, anisotropy, specular, transmission, volume, and dispersion
- extensions), bilinear texture sampling, MikkTSpace tangent-space normal mapping,
- PBR debug channels, studio 3-point + hemisphere softbox lighting, ACES filmic
- tonemapping, depth-discontinuity silhouette darkening, and optional wireframe overlay.
+ Renders single orthographic/perspective views, a 2x2 quad sheet (`ISO`, `FRONT`,
+ `RIGHT`, `TOP`), or a 2x4 360-degree `RING` turntable sheet with Cook-Torrance GGX PBR
+ shading (plus Khronos sheen, clearcoat, dielectric IOR, unlit, anisotropy, specular,
+ transmission, volume, and dispersion extensions), sculptor clay inspection shading,
+ bilinear texture sampling, MikkTSpace tangent-space normal mapping, PBR debug channels,
+ studio 3-point + hemisphere softbox lighting, ACES filmic tonemapping, depth-discontinuity
+ silhouette darkening, model-agnostic debug camera/focus framing, and optional wireframe overlay.
 *>
 module kiln::preview;
 
@@ -20,7 +21,7 @@ import kiln::kmath;
 import kiln::mesh;
 import kiln::tex;
 
-excuse RENDER_EMPTY_SCENE, RENDER_INVALID_VIEW, RENDER_INVALID_CHANNEL, RENDER_ENCODE_FAILED;
+excuse RENDER_EMPTY_SCENE, RENDER_INVALID_VIEW, RENDER_INVALID_CHANNEL, RENDER_ENCODE_FAILED, RENDER_INVALID_FOCUS;
 
 <* Default output width in pixels when `PreviewOptions.width` is zero. *>
 const uint DEFAULT_WIDTH = 512;
@@ -45,7 +46,7 @@ const Vec3f DIVIDER_SRGB @private = { 104.0f / 255.0f, 112.0f / 255.0f, 126.0f /
 const Vec3f ENV_SKY_COL @private = { 0.34f, 0.38f, 0.44f };
 const Vec3f ENV_GND_COL @private = { 0.08f, 0.085f, 0.10f };
 
-<* Studio camera preset or 2x2 quad layout. *>
+<* Studio camera preset, 2x2 quad layout, or 2x4 360-degree ring contact sheet. *>
 enum PreviewView : char
 {
 	QUAD,
@@ -55,12 +56,14 @@ enum PreviewView : char
 	RIGHT,
 	LEFT,
 	TOP,
+	RING,
 }
 
 <* Output shading or PBR debug inspection channel. *>
 enum PreviewChannel : char
 {
 	SHADED,
+	CLAY,
 	ALBEDO,
 	NORMAL,
 	ROUGHNESS,
@@ -112,6 +115,20 @@ struct PreviewOptions
 	uint ref_width;                      // reference image width in pixels
 	uint ref_height;                     // reference image height in pixels
 	RefComparisonReport* ref_report_out; // optional output report for silhouette IoU and band diffs
+	bool has_cam_yaw;                    // true applies `cam_yaw_deg` azimuth around +Y
+	float cam_yaw_deg;                   // azimuth in degrees (`0`=+Z front, `+90`=+X right, `180`=-Z back)
+	bool has_cam_pitch;                  // true applies `cam_pitch_deg` elevation
+	float cam_pitch_deg;                 // elevation in degrees (clamped `-85..85`, `+` = looking down from above)
+	float cam_zoom;                      // `> 0` multiplies framing zoom (`<= 0` defaults to `1.0`)
+	float cam_dist;                      // `> 0` sets explicit distance / ortho framing span in meters (`<= 0` = auto-fit)
+	bool has_cam_pos;                    // true uses explicit world camera eye position `cam_pos`
+	Vec3f cam_pos;                       // world camera eye position in meters when `has_cam_pos` is true
+	bool has_cam_target;                 // true overrides look-at center with `cam_target`
+	Vec3f cam_target;                    // world look-at center in meters when `has_cam_target` is true
+	bool has_proj_override;              // true overrides preset projection with `cam_perspective`
+	bool cam_perspective;                // `true` = perspective, `false` = orthographic when `has_proj_override`
+	float cam_fov_deg;                   // `> 0` overrides vertical FOV in degrees when perspective (clamped `10..120`)
+	String focus;                        // auto-framing target: `"x,y,z[:r]"`, scene part name, or region tag expression
 }
 
 struct Viewport @private
@@ -236,8 +253,8 @@ fn void RenderGeometry.free(&self)
 }
 
 <*
- Parse a camera preset name (`"quad"`, `"iso"`, `"front"`, `"back"`, `"right"`, `"left"`, `"top"`),
- matching ASCII case-insensitively.
+ Parse a camera preset name (`"quad"`, `"iso"`, `"front"`, `"back"`, `"right"`, `"left"`, `"top"`,
+ `"ring"` / `"turntable"`), matching ASCII case-insensitively.
 
  @param name : "Camera view name"
 
@@ -256,12 +273,15 @@ fn PreviewView? parse_view(String name) => @pool()
 		case "right": return RIGHT;
 		case "left": return LEFT;
 		case "top": return TOP;
+		case "ring":
+		case "turntable":
+			return RING;
 		default: return RENDER_INVALID_VIEW~;
 	}
 }
 
 <*
- Parse a preview channel name (`"shaded"`, `"albedo"`, `"normal"`, `"roughness"`,
+ Parse a preview channel name (`"shaded"`, `"clay"` / `"matcap"`, `"albedo"`, `"normal"`, `"roughness"`,
  `"metallic"`, `"ao"`, `"uv"`, `"sheen"`, `"clearcoat"`, `"anisotropy"`, `"specular"`,
  `"transmission"`, `"thickness"`), matching ASCII case-insensitively.
 
@@ -279,6 +299,9 @@ fn PreviewChannel? parse_channel(String name) => @pool()
 		case "pbr":
 		case "lit":
 			return SHADED;
+		case "clay":
+		case "matcap":
+			return CLAY;
 		case "albedo":
 		case "color":
 		case "basecolor":
@@ -317,6 +340,77 @@ fn PreviewChannel? parse_channel(String name) => @pool()
 		default:
 			return RENDER_INVALID_CHANNEL~;
 	}
+}
+
+<*
+ Parse a comma-separated 3D vector `"x,y,z"` into `out`.
+
+ @param s : "Comma-separated vector string"
+ @param [&out] out : "Parsed float vector (only written on success)"
+
+ @return "True when three finite components were parsed"
+*>
+fn bool parse_vec3f_csv(String s, Vec3f* out) => @pool()
+{
+	String trimmed = s.trim();
+	if (trimmed.len == 0) return false;
+	String[] parts = trimmed.tsplit(",");
+	if (parts.len != 3) return false;
+
+	float[3] vals;
+	for (sz i = 0; i < 3; i++)
+	{
+		String tok = parts[i].trim();
+		if (tok.len == 0) return false;
+		double? d = tok.to_double();
+		if (catch d) return false;
+		if (!math::is_finite(d)) return false;
+		float f = (float)d;
+		if (!math::is_finite(f)) return false;
+		vals[i] = f;
+	}
+
+	*out = { vals[0], vals[1], vals[2] };
+	return true;
+}
+
+<*
+ Parse a world-space focus point `"x,y,z"` or sphere `"x,y,z:r"`.
+ Sets `*radius_out` to `0.0f` when no explicit `:r` suffix is present.
+
+ @param s : "World coordinate or sphere string"
+ @param [&out] center_out : "Parsed center coordinates"
+ @param [&out] radius_out : "Parsed positive radius, or `0.0f` when omitted"
+
+ @return "True when syntax and numeric values are valid"
+*>
+fn bool parse_focus_sphere(String s, Vec3f* center_out, float* radius_out)
+{
+	String trimmed = s.trim();
+	if (trimmed.len == 0) return false;
+
+	if (try colon = trimmed.index_of_char(':'))
+	{
+		if (colon == 0 || colon + 1 >= trimmed.len) return false;
+		Vec3f c;
+		if (!parse_vec3f_csv(trimmed[:colon], &c)) return false;
+		String rad_str = trimmed[colon + 1..].trim();
+		if (rad_str.len == 0) return false;
+		double? r_d = rad_str.to_double();
+		if (catch r_d) return false;
+		if (!math::is_finite(r_d) || r_d <= 0.0) return false;
+		float r_f = (float)r_d;
+		if (!math::is_finite(r_f) || r_f <= 0.0f) return false;
+		*center_out = c;
+		*radius_out = r_f;
+		return true;
+	}
+
+	Vec3f c;
+	if (!parse_vec3f_csv(trimmed, &c)) return false;
+	*center_out = c;
+	*radius_out = 0.0f;
+	return true;
 }
 
 fn uint clamp_dim(uint requested, uint fallback) @private @inline
@@ -656,41 +750,379 @@ fn RenderGeometry? build_render_geometry(
 	return geom;
 }
 
-fn Camera build_camera(PreviewView view, Viewport vp, RenderGeometry* geom) @private
+struct FocusTarget @private
 {
-	Vec3f dir_to_cam;
+	bool active;
+	Vec3f center;
+	bool has_radius;
+	float radius;
+	bool has_box;
+	Aabb3d box;
+}
+
+fn bool is_finite_vec3f(Vec3f v) @private @inline
+{
+	return math::is_finite(v.x) && math::is_finite(v.y) && math::is_finite(v.z);
+}
+
+fn String strip_tag_prefix(String s) @private => @pool()
+{
+	String lower = s.to_lower_tcopy();
+	if (lower.starts_with("tag:") && s.len > 4) return s[4..];
+	if (lower.starts_with("region:") && s.len > 7) return s[7..];
+	return s;
+}
+
+fn void expand_selector_in_mesh(mesh::PolyMesh* m, mesh::FaceSelector sel, Mat4d world_xform, Aabb3d* box) @private => @pool()
+{
+	if (m.faces.len() == 0 || m.verts.len() == 0) return;
+	bool has_xform = !world_xform.is_identity();
+	List {sz} matched = mesh::select_faces(m, sel, tmem);
+	foreach (fi : matched)
+	{
+		uint[] loop = m.face_indices(fi);
+		foreach (vi : loop)
+		{
+			Vec3d p = m.verts[vi];
+			if (has_xform) p = world_xform.mul_point(p);
+			if (kmath::is_finite_vec3d(p)) box.expand(p);
+		}
+	}
+}
+
+fn void expand_selector_in_group(SceneGroup* grp, mesh::FaceSelector sel, Mat4d parent_xform, Aabb3d* box) @private
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				expand_selector_in_mesh(&c.mesh, sel, cur, box);
+			case GROUP:
+				if (c.group != null) expand_selector_in_group(c.group, sel, cur, box);
+		}
+	}
+}
+
+fn bool find_group_child_aabb(SceneGroup* grp, String target_name, Mat4d parent_xform, Aabb3d* out_box) @private
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		if (c.name == target_name)
+		{
+			switch (c.kind)
+			{
+				case MESH:
+					bool has_xform = !cur.is_identity();
+					foreach (v : c.mesh.verts)
+					{
+						Vec3d p = has_xform ? cur.mul_point(v) : v;
+						if (kmath::is_finite_vec3d(p)) out_box.expand(p);
+					}
+					return out_box.valid;
+				case GROUP:
+					if (c.group != null)
+					{
+						*out_box = c.group.aabb(cur);
+						return out_box.valid;
+					}
+			}
+			return false;
+		}
+		if (c.kind == GROUP && c.group != null)
+		{
+			if (find_group_child_aabb(c.group, target_name, cur, out_box)) return true;
+		}
+	}
+	return false;
+}
+
+fn Aabb3d collect_selector_aabb(Scene* scene, String part_name, mesh::FaceSelector sel) @private
+{
+	Aabb3d box;
+	Mat4d ident = kmath::mat4d_identity();
+	if (part_name.len > 0)
+	{
+		if (try idx = scene.part_map[part_name])
+		{
+			expand_selector_in_mesh(&scene.parts.get_ref(idx).mesh, sel, ident, &box);
+		}
+		else if (try gidx = scene.group_map[part_name])
+		{
+			expand_selector_in_group(&scene.groups.get_ref(gidx).group, sel, ident, &box);
+		}
+		return box;
+	}
+
+	foreach (&part : scene.parts)
+	{
+		if (part.hidden) continue;
+		expand_selector_in_mesh(&part.mesh, sel, ident, &box);
+	}
+	foreach (&grp : scene.groups)
+	{
+		if (grp.hidden) continue;
+		expand_selector_in_group(&grp.group, sel, ident, &box);
+	}
+	return box;
+}
+
+fn FocusTarget? build_focus_target(Scene* scene, PreviewOptions opts) @private => @pool()
+{
+	String f = opts.focus.trim();
+	if (f.len == 0) return { .active = false };
+
+	// 1. World coordinate / sphere: "x,y,z:r" or "x,y,z".
+	Vec3f sp_center;
+	float sp_radius;
+	if (parse_focus_sphere(f, &sp_center, &sp_radius))
+	{
+		return {
+			.active = true,
+			.center = sp_center,
+			.has_radius = sp_radius > 0.0f,
+			.radius = sp_radius,
+		};
+	}
+
+	// 2. Scene part or group name (frame that item while keeping full scene context visible).
+	if (opts.part_name.len == 0 || opts.part_name == f)
+	{
+		if (try idx = scene.part_map[f])
+		{
+			ScenePart* part = scene.parts.get_ref(idx);
+			if (!part.hidden || opts.part_name == f)
+			{
+				Aabb3d box = part.mesh.aabb();
+				if (box.valid)
+				{
+					return {
+						.active = true,
+						.center = kmath::vec3d_to_f(box.center()),
+						.has_box = true,
+						.box = box,
+					};
+				}
+			}
+		}
+		if (try gidx = scene.group_map[f])
+		{
+			SceneNamedGroup* grp = scene.groups.get_ref(gidx);
+			if (!grp.hidden || opts.part_name == f)
+			{
+				Aabb3d box = grp.group.aabb();
+				if (box.valid)
+				{
+					return {
+						.active = true,
+						.center = kmath::vec3d_to_f(box.center()),
+						.has_box = true,
+						.box = box,
+					};
+				}
+			}
+		}
+	}
+
+	Mat4d ident = kmath::mat4d_identity();
+	if (opts.part_name.len > 0)
+	{
+		if (try gidx = scene.group_map[opts.part_name])
+		{
+			Aabb3d child_box;
+			if (find_group_child_aabb(&scene.groups.get_ref(gidx).group, f, ident, &child_box))
+			{
+				return {
+					.active = true,
+					.center = kmath::vec3d_to_f(child_box.center()),
+					.has_box = true,
+					.box = child_box,
+				};
+			}
+		}
+	}
+	else
+	{
+		foreach (&grp : scene.groups)
+		{
+			if (grp.hidden) continue;
+			Aabb3d child_box;
+			if (find_group_child_aabb(&grp.group, f, ident, &child_box))
+			{
+				return {
+					.active = true,
+					.center = kmath::vec3d_to_f(child_box.center()),
+					.has_box = true,
+					.box = child_box,
+				};
+			}
+		}
+	}
+
+	// 3. RegionId tag expression (e.g. "chest|upper_arm", "head") or semantic face selector.
+	String tag_pat = strip_tag_prefix(f);
+	if (try tag_sel = mesh::make_tag_selector(tag_pat))
+	{
+		Aabb3d box = collect_selector_aabb(scene, opts.part_name, tag_sel);
+		if (box.valid)
+		{
+			return {
+				.active = true,
+				.center = kmath::vec3d_to_f(box.center()),
+				.has_box = true,
+				.box = box,
+			};
+		}
+	}
+
+	if (try face_sel = mesh::parse_face_selector(f))
+	{
+		Aabb3d box = collect_selector_aabb(scene, opts.part_name, face_sel);
+		if (box.valid)
+		{
+			return {
+				.active = true,
+				.center = kmath::vec3d_to_f(box.center()),
+				.has_box = true,
+				.box = box,
+			};
+		}
+	}
+
+	return RENDER_INVALID_FOCUS~;
+}
+
+fn Vec3f orbit_dir_from_angles(float yaw_deg, float pitch_deg) @private @inline
+{
+	float yaw = (float)kmath::deg_to_rad((double)yaw_deg);
+	float pitch = (float)kmath::deg_to_rad((double)math::clamp(pitch_deg, -85.0f, 85.0f));
+	float cp = math::cos(pitch);
+	return kmath::vec3f_safe_norm({
+		cp * math::sin(yaw),
+		math::sin(pitch),
+		cp * math::cos(yaw),
+	});
+}
+
+fn Camera build_camera(
+	PreviewView view,
+	Viewport vp,
+	RenderGeometry* geom,
+	PreviewOptions* opts,
+	FocusTarget* focus,
+	int ring_idx,
+	bool allow_orbit,
+	bool allow_cam_pos) @private
+{
+	Vec3f default_dir;
 	Vec3f world_up = { 0.0f, 1.0f, 0.0f };
-	bool use_persp = false;
+	bool default_persp = false;
+	float default_yaw = 0.0f;
+	float default_pitch = 0.0f;
 
 	switch (view)
 	{
 		case QUAD:
 		case ISO:
 			// Slight off-diagonal 3/4 hero angle keeps front, right, and top faces distinct on cubes.
-			dir_to_cam = kmath::vec3f_safe_norm({ 0.85f, 0.62f, 1.0f });
-			use_persp = true;
+			default_dir = kmath::vec3f_safe_norm({ 0.85f, 0.62f, 1.0f });
+			default_persp = true;
+			default_yaw = (float)kmath::rad_to_deg(math::atan2(0.85, 1.0));
+			default_pitch = (float)kmath::rad_to_deg(math::asin((double)default_dir.y));
 		case FRONT:
-			dir_to_cam = { 0.0f, 0.0f, 1.0f };
+			default_dir = { 0.0f, 0.0f, 1.0f };
+			default_yaw = 0.0f;
 		case BACK:
-			dir_to_cam = { 0.0f, 0.0f, -1.0f };
+			default_dir = { 0.0f, 0.0f, -1.0f };
+			default_yaw = 180.0f;
 		case RIGHT:
-			dir_to_cam = { 1.0f, 0.0f, 0.0f };
+			default_dir = { 1.0f, 0.0f, 0.0f };
+			default_yaw = 90.0f;
 		case LEFT:
-			dir_to_cam = { -1.0f, 0.0f, 0.0f };
+			default_dir = { -1.0f, 0.0f, 0.0f };
+			default_yaw = -90.0f;
 		case TOP:
-			dir_to_cam = { 0.0f, 1.0f, 0.0f };
+			default_dir = { 0.0f, 1.0f, 0.0f };
 			world_up = { 0.0f, 0.0f, -1.0f };
+			default_pitch = 85.0f;
+		case RING:
+			default_persp = true;
+			default_yaw = (float)(ring_idx >= 0 ? ring_idx : 0) * 45.0f;
+			default_pitch = 10.0f;
+			default_dir = orbit_dir_from_angles(default_yaw, default_pitch);
+	}
+
+	Vec3f center = kmath::vec3d_to_f(geom.bounds.center());
+	if (focus != null && focus.active) center = focus.center;
+	if (opts.has_cam_target && is_finite_vec3f(opts.cam_target)) center = opts.cam_target;
+
+	bool use_cam_pos = allow_cam_pos && opts.has_cam_pos && is_finite_vec3f(opts.cam_pos);
+	bool use_persp = opts.has_proj_override
+		? opts.cam_perspective
+		: (use_cam_pos ? true : default_persp);
+
+	Vec3f dir_to_cam;
+	float explicit_pos_dist = 0.0f;
+	if (use_cam_pos)
+	{
+		Vec3f diff = opts.cam_pos - center;
+		explicit_pos_dist = math::sqrt(diff.dot(diff));
+		if (explicit_pos_dist > 1e-6f)
+		{
+			dir_to_cam = diff / explicit_pos_dist;
+		}
+		else
+		{
+			dir_to_cam = { 0.0f, 0.0f, 1.0f };
+			explicit_pos_dist = 0.0f;
+		}
+		world_up = math::abs(dir_to_cam.y) > 0.999f
+			? (Vec3f){ 0.0f, 0.0f, dir_to_cam.y > 0.0f ? -1.0f : 1.0f }
+			: (Vec3f){ 0.0f, 1.0f, 0.0f };
+	}
+	else if (view == RING)
+	{
+		float yaw_deg = (opts.has_cam_yaw && math::is_finite(opts.cam_yaw_deg) ? opts.cam_yaw_deg : 0.0f) + default_yaw;
+		float pitch_deg = (opts.has_cam_pitch && math::is_finite(opts.cam_pitch_deg)) ? opts.cam_pitch_deg : default_pitch;
+		dir_to_cam = orbit_dir_from_angles(yaw_deg, pitch_deg);
+	}
+	else if (allow_orbit && (opts.has_cam_yaw || opts.has_cam_pitch))
+	{
+		float yaw_deg = (opts.has_cam_yaw && math::is_finite(opts.cam_yaw_deg)) ? opts.cam_yaw_deg : default_yaw;
+		if (view == TOP && !opts.has_cam_pitch)
+		{
+			dir_to_cam = { 0.0f, 1.0f, 0.0f };
+			float yrad = (float)kmath::deg_to_rad((double)yaw_deg);
+			world_up = kmath::vec3f_safe_norm({ -math::sin(yrad), 0.0f, -math::cos(yrad) });
+		}
+		else
+		{
+			float pitch_deg = (opts.has_cam_pitch && math::is_finite(opts.cam_pitch_deg)) ? opts.cam_pitch_deg : default_pitch;
+			dir_to_cam = orbit_dir_from_angles(yaw_deg, pitch_deg);
+			world_up = { 0.0f, 1.0f, 0.0f };
+		}
+	}
+	else
+	{
+		dir_to_cam = default_dir;
 	}
 
 	Vec3f forward = -dir_to_cam;
 	Vec3f right = kmath::vec3f_safe_norm(forward.cross(world_up));
+	if (right.dot(right) < 0.5f) right = { 1.0f, 0.0f, 0.0f };
 	Vec3f up = kmath::vec3f_safe_norm(right.cross(forward));
-	Vec3f center = kmath::vec3d_to_f(geom.bounds.center());
 	float diag = math::max((float)geom.bounds.diagonal(), 1e-4f);
 
 	float vp_w = (float)vp.w;
 	float vp_h = (float)vp.h;
 	float aspect = vp_w / vp_h;
+	float zoom = (opts.cam_zoom > 0.0f && math::is_finite(opts.cam_zoom)) ? math::max(opts.cam_zoom, 1e-4f) : 1.0f;
+	float fov_deg = (opts.cam_fov_deg > 0.0f && math::is_finite(opts.cam_fov_deg))
+		? math::clamp(opts.cam_fov_deg, 10.0f, 120.0f)
+		: ISO_FOV_Y_DEG;
+	float tan_half_y_base = math::tan((float)kmath::deg_to_rad((double)fov_deg * 0.5));
 
 	Camera cam = {
 		.center = center,
@@ -717,50 +1149,145 @@ fn Camera build_camera(PreviewView view, Viewport vp, RenderGeometry* geom) @pri
 
 	if (use_persp)
 	{
-		float tan_half_y = math::tan((float)kmath::deg_to_rad((double)ISO_FOV_Y_DEG * 0.5));
+		float tan_half_y = use_cam_pos ? (tan_half_y_base / zoom) : tan_half_y_base;
 		float tan_half_x = tan_half_y * aspect;
 		cam.tan_half_y = tan_half_y;
 		cam.tan_half_x = tan_half_x;
 
-		// Solve exact camera distance so every vertex fits inside FILL_RATIO with zero clipping.
-		float min_dist = diag * 0.5f;
-		foreach (p : geom.positions)
+		if (use_cam_pos)
 		{
-			if (!math::is_finite(p.x) || !math::is_finite(p.y) || !math::is_finite(p.z)) continue;
-			Vec3f d = p - center;
-			float u = math::abs(d.dot(right));
-			float v = math::abs(d.dot(up));
-			float z_front = d.dot(dir_to_cam);
-			float req_x = z_front + u / (FILL_RATIO * tan_half_x);
-			float req_y = z_front + v / (FILL_RATIO * tan_half_y);
-			float req_near = z_front + diag * 0.1f;
-			min_dist = math::max(min_dist, math::max(req_near, math::max(req_x, req_y)));
+			cam.eye = opts.cam_pos;
 		}
-		cam.eye = center + dir_to_cam * min_dist;
+		else if (opts.cam_dist > 0.0f && math::is_finite(opts.cam_dist))
+		{
+			cam.eye = center + dir_to_cam * (opts.cam_dist / zoom);
+		}
+		else if (focus != null && focus.active)
+		{
+			float min_dist;
+			if (focus.has_box)
+			{
+				Vec3f bmin = kmath::vec3d_to_f(focus.box.min);
+				Vec3f bmax = kmath::vec3d_to_f(focus.box.max);
+				float bdiag = math::max((float)focus.box.diagonal(), 1e-4f);
+				min_dist = bdiag * 0.5f;
+				for (int ci = 0; ci < 8; ci++)
+				{
+					Vec3f p = {
+						(ci & 1) != 0 ? bmax.x : bmin.x,
+						(ci & 2) != 0 ? bmax.y : bmin.y,
+						(ci & 4) != 0 ? bmax.z : bmin.z,
+					};
+					Vec3f d = p - center;
+					float u = math::abs(d.dot(right));
+					float v = math::abs(d.dot(up));
+					float z_front = d.dot(dir_to_cam);
+					float req_x = z_front + u / (FILL_RATIO * tan_half_x);
+					float req_y = z_front + v / (FILL_RATIO * tan_half_y);
+					float req_near = z_front + bdiag * 0.1f;
+					min_dist = math::max(min_dist, math::max(req_near, math::max(req_x, req_y)));
+				}
+			}
+			else
+			{
+				float r = focus.has_radius ? focus.radius : math::max(diag * 0.2f, 0.25f);
+				float min_tan = math::min(tan_half_x, tan_half_y);
+				min_dist = r + r / (FILL_RATIO * math::max(min_tan, 1e-4f));
+			}
+			cam.eye = center + dir_to_cam * (min_dist / zoom);
+		}
+		else
+		{
+			// Solve exact camera distance so every vertex fits inside FILL_RATIO with zero clipping.
+			float min_dist = diag * 0.5f;
+			foreach (p : geom.positions)
+			{
+				if (!is_finite_vec3f(p)) continue;
+				Vec3f d = p - center;
+				float u = math::abs(d.dot(right));
+				float v = math::abs(d.dot(up));
+				float z_front = d.dot(dir_to_cam);
+				float req_x = z_front + u / (FILL_RATIO * tan_half_x);
+				float req_y = z_front + v / (FILL_RATIO * tan_half_y);
+				float req_near = z_front + diag * 0.1f;
+				min_dist = math::max(min_dist, math::max(req_near, math::max(req_x, req_y)));
+			}
+			cam.eye = center + dir_to_cam * (min_dist / zoom);
+		}
 	}
 	else
 	{
+		// Keep ortho eye strictly in front of ALL geometry in the scene so nothing clips behind eye.
+		float max_z_front = 0.0f;
 		float max_u = 0.0f;
 		float max_v = 0.0f;
-		float max_z_front = 0.0f;
 		foreach (p : geom.positions)
 		{
-			if (!math::is_finite(p.x) || !math::is_finite(p.y) || !math::is_finite(p.z)) continue;
+			if (!is_finite_vec3f(p)) continue;
 			Vec3f d = p - center;
-			max_u = math::max(max_u, math::abs(d.dot(right)));
-			max_v = math::max(max_v, math::abs(d.dot(up)));
 			max_z_front = math::max(max_z_front, d.dot(dir_to_cam));
+			if (focus == null || !focus.active)
+			{
+				max_u = math::max(max_u, math::abs(d.dot(right)));
+				max_v = math::max(max_v, math::abs(d.dot(up)));
+			}
 		}
 
-		float eps = diag * 1e-5f;
-		float scale_x = max_u > eps ? (vp_w * 0.5f * FILL_RATIO) / max_u : float::max;
-		float scale_y = max_v > eps ? (vp_h * 0.5f * FILL_RATIO) / max_v : float::max;
-		float px_per_meter = math::min(scale_x, scale_y);
-		if (px_per_meter >= float::max * 0.5f)
+		float px_per_meter;
+		float explicit_span_dist = (opts.cam_dist > 0.0f && math::is_finite(opts.cam_dist))
+			? opts.cam_dist
+			: (use_cam_pos && explicit_pos_dist > 0.0f ? explicit_pos_dist : 0.0f);
+		if (explicit_span_dist > 0.0f)
 		{
-			px_per_meter = math::min(vp_w, vp_h) * 0.5f * FILL_RATIO / diag;
+			float half_span_y = math::max(explicit_span_dist * tan_half_y_base, 1e-4f);
+			px_per_meter = (vp_h * 0.5f) / half_span_y;
 		}
-		cam.px_per_meter = px_per_meter;
+		else if (focus != null && focus.active)
+		{
+			if (focus.has_box)
+			{
+				Vec3f bmin = kmath::vec3d_to_f(focus.box.min);
+				Vec3f bmax = kmath::vec3d_to_f(focus.box.max);
+				float bdiag = math::max((float)focus.box.diagonal(), 1e-4f);
+				for (int ci = 0; ci < 8; ci++)
+				{
+					Vec3f p = {
+						(ci & 1) != 0 ? bmax.x : bmin.x,
+						(ci & 2) != 0 ? bmax.y : bmin.y,
+						(ci & 4) != 0 ? bmax.z : bmin.z,
+					};
+					Vec3f d = p - center;
+					max_u = math::max(max_u, math::abs(d.dot(right)));
+					max_v = math::max(max_v, math::abs(d.dot(up)));
+				}
+				float eps = bdiag * 1e-5f;
+				float scale_x = max_u > eps ? (vp_w * 0.5f * FILL_RATIO) / max_u : float::max;
+				float scale_y = max_v > eps ? (vp_h * 0.5f * FILL_RATIO) / max_v : float::max;
+				px_per_meter = math::min(scale_x, scale_y);
+				if (px_per_meter >= float::max * 0.5f)
+				{
+					px_per_meter = math::min(vp_w, vp_h) * 0.5f * FILL_RATIO / bdiag;
+				}
+			}
+			else
+			{
+				float r = focus.has_radius ? focus.radius : math::max(diag * 0.2f, 0.25f);
+				px_per_meter = (math::min(vp_w, vp_h) * 0.5f * FILL_RATIO) / math::max(r, 1e-4f);
+			}
+		}
+		else
+		{
+			float eps = diag * 1e-5f;
+			float scale_x = max_u > eps ? (vp_w * 0.5f * FILL_RATIO) / max_u : float::max;
+			float scale_y = max_v > eps ? (vp_h * 0.5f * FILL_RATIO) / max_v : float::max;
+			px_per_meter = math::min(scale_x, scale_y);
+			if (px_per_meter >= float::max * 0.5f)
+			{
+				px_per_meter = math::min(vp_w, vp_h) * 0.5f * FILL_RATIO / diag;
+			}
+		}
+
+		cam.px_per_meter = px_per_meter * zoom;
 		cam.eye = center + dir_to_cam * (max_z_front + diag * 0.5f + 0.1f);
 	}
 
@@ -1338,6 +1865,41 @@ fn Vec3f shade_pbr(
 	};
 }
 
+fn LinearMaterial make_clay_material(bool double_sided) @private @inline
+{
+	// Warm terracotta-grey sculptor's clay in display sRGB, ignoring flat mesh base_color.
+	const Vec3f CLAY_SRGB = { 0.62f, 0.58f, 0.54f };
+	Vec3f albedo = {
+		kmath::srgb_to_linear(CLAY_SRGB.x),
+		kmath::srgb_to_linear(CLAY_SRGB.y),
+		kmath::srgb_to_linear(CLAY_SRGB.z),
+	};
+	const float ROUGH = 0.42f;
+	float alpha = ROUGH * ROUGH;
+	float r1 = ROUGH + 1.0f;
+	const float F0 = 0.04f;
+	return {
+		.albedo = albedo,
+		.albedo_srgb = CLAY_SRGB,
+		.f0 = { F0, F0, F0 },
+		.diffuse_color = albedo,
+		.emissive = { 0.0f, 0.0f, 0.0f },
+		.sheen_color = { 0.20f, 0.19f, 0.17f },
+		.sheen_roughness = 0.48f,
+		.ior = 1.5f,
+		.specular_factor = 1.0f,
+		.specular_color = { 1.0f, 1.0f, 1.0f },
+		.f90_dielectric = 1.0f,
+		.metallic = 0.0f,
+		.roughness = ROUGH,
+		.raw_roughness = ROUGH,
+		.alpha2 = alpha * alpha,
+		.k_direct = (r1 * r1) * 0.125f,
+		.double_sided = double_sided,
+		.unlit = false,
+	};
+}
+
 fn Vec3f shade_fragment(
 	Camera* cam,
 	LinearMaterial* mat,
@@ -1355,6 +1917,17 @@ fn Vec3f shade_fragment(
 
 	switch (channel)
 	{
+		case CLAY:
+			Vec3f clay_n = btex != null
+				? sample_world_normal(btex, tuv, wrap, normal, tan_xyz, tan_w, flipped)
+				: normal;
+			float clay_ao = btex != null ? sample_btex_orm(btex, tuv, wrap).x : 1.0f;
+			LinearMaterial clay_mat = make_clay_material(mat.double_sided || (btex != null && btex.double_sided));
+			Vec3f ct_ortho;
+			Vec3f c_bitan;
+			build_tangent_frame(clay_n, tan_xyz, tan_w, flipped, &ct_ortho, &c_bitan);
+			return shade_pbr(cam, &clay_mat, world_pos, clay_n, clay_n, ct_ortho, c_bitan, clay_ao);
+
 		case SHADED:
 			if (btex == null)
 			{
@@ -2064,20 +2637,133 @@ fn void draw_wire_edge(
 	}
 }
 
+fn void apply_clay_cavity_pass(Framebuffer* fb, Viewport vp, float depth_scale) @private
+{
+	float scale = math::max(depth_scale, 1e-4f);
+	float bg_thresh = DEPTH_BG * 0.5f;
+	float max_step = scale * 0.04f;
+	float norm_den = scale * 0.012f;
+
+	for (uint dy = 1; dy + 1 < vp.h; dy++)
+	{
+		uint y = vp.y + dy;
+		sz row_off = (sz)y * (sz)fb.width;
+
+		for (uint dx = 1; dx + 1 < vp.w; dx++)
+		{
+			uint x = vp.x + dx;
+			sz idx = row_off + (sz)x;
+			float d_c = fb.depths[idx];
+			if (d_c >= bg_thresh) continue;
+
+			float concav = 0.0f;
+			int pairs = 0;
+			sz[4] offs_a = { idx - 1, idx - (sz)fb.width, idx - (sz)fb.width - 1, idx - (sz)fb.width + 1 };
+			sz[4] offs_b = { idx + 1, idx + (sz)fb.width, idx + (sz)fb.width + 1, idx + (sz)fb.width - 1 };
+
+			for (int p = 0; p < 4; p++)
+			{
+				float da = fb.depths[offs_a[p]];
+				float db = fb.depths[offs_b[p]];
+				if (da >= bg_thresh || db >= bg_thresh) continue;
+				if (math::abs(da - d_c) > max_step || math::abs(db - d_c) > max_step) continue;
+				float diff = d_c - 0.5f * (da + db);
+				if (diff > 0.0f) concav += diff;
+				pairs++;
+			}
+
+			if (pairs > 0)
+			{
+				float cav = math::clamp((concav / (float)pairs) / norm_den, 0.0f, 1.0f);
+				float shade = 1.0f - cav * 0.24f;
+				fb.colors[idx] = fb.colors[idx] * shade;
+			}
+		}
+	}
+}
+
+struct ClipVert @private
+{
+	Vec3f pos;
+	Vec3f normal;
+	Vec2f uv;
+	Vec4f tangent;
+	float z;
+}
+
+fn sz clip_tri_near(ClipVert[3] tri, float near_z, ClipVert[4]* out) @private
+{
+	ClipVert[4] poly;
+	sz count = 0;
+	for (sz i = 0; i < 3; i++)
+	{
+		ClipVert a = tri[i];
+		ClipVert b = tri[(i + 1) % 3];
+		bool a_in = a.z >= near_z;
+		bool b_in = b.z >= near_z;
+		if (a_in && b_in)
+		{
+			poly[count++] = b;
+		}
+		else if (a_in && !b_in)
+		{
+			float t = (near_z - a.z) / (b.z - a.z);
+			Vec3f n = kmath::vec3f_safe_norm(a.normal + (b.normal - a.normal) * t);
+			if (n.dot(n) < 0.5f) n = a.normal;
+			poly[count++] = {
+				.pos = a.pos + (b.pos - a.pos) * t,
+				.normal = n,
+				.uv = a.uv + (b.uv - a.uv) * t,
+				.tangent = a.tangent + (b.tangent - a.tangent) * t,
+				.z = near_z,
+			};
+		}
+		else if (!a_in && b_in)
+		{
+			float t = (near_z - a.z) / (b.z - a.z);
+			Vec3f n = kmath::vec3f_safe_norm(a.normal + (b.normal - a.normal) * t);
+			if (n.dot(n) < 0.5f) n = b.normal;
+			poly[count++] = {
+				.pos = a.pos + (b.pos - a.pos) * t,
+				.normal = n,
+				.uv = a.uv + (b.uv - a.uv) * t,
+				.tangent = a.tangent + (b.tangent - a.tangent) * t,
+				.z = near_z,
+			};
+			poly[count++] = b;
+		}
+	}
+	*out = poly;
+	return count;
+}
+
 fn void render_viewport(
 	Framebuffer* fb,
 	Viewport vp,
 	PreviewView view,
-	PreviewChannel channel,
+	PreviewOptions* opts,
+	FocusTarget* focus,
+	int ring_idx,
+	bool allow_orbit,
+	bool allow_cam_pos,
 	RenderGeometry* geom,
 	LinearMaterial[] materials,
 	bool[] wire_drawn) @private
 {
 	fill_viewport_gradient(fb, vp);
 
-	Camera cam = build_camera(view, vp, geom);
+	Camera cam = build_camera(view, vp, geom, opts, focus, ring_idx, allow_orbit, allow_cam_pos);
+	PreviewChannel channel = opts.channel;
 	float depth_scale = math::max((float)geom.bounds.diagonal(), 1e-4f);
+	if (focus != null && focus.active)
+	{
+		float f_diag = focus.has_box
+			? math::max((float)focus.box.diagonal(), 1e-3f)
+			: (focus.has_radius ? math::max(focus.radius * 2.0f, 1e-3f) : depth_scale);
+		depth_scale = math::min(depth_scale, f_diag);
+	}
 	sz tri_count = geom.indices.len() / 3;
+	const float NEAR_CLIP_Z = 1e-4f;
 
 	for (sz t = 0; t < tri_count; t++)
 	{
@@ -2090,16 +2776,51 @@ fn void render_viewport(
 		LinearMaterial* mat = &materials[mat_idx];
 		tex::BakedPbrTextures* btex = geom.tri_textures[t];
 
-		ProjectedVert v0 = project_vertex(&cam, vp, geom.positions[i0], geom.normals[i0], geom.uvs[i0], geom.tangents[i0]);
-		ProjectedVert v1 = project_vertex(&cam, vp, geom.positions[i1], geom.normals[i1], geom.uvs[i1], geom.tangents[i1]);
-		ProjectedVert v2 = project_vertex(&cam, vp, geom.positions[i2], geom.normals[i2], geom.uvs[i2], geom.tangents[i2]);
+		Vec3f p0 = geom.positions[i0];
+		Vec3f p1 = geom.positions[i1];
+		Vec3f p2 = geom.positions[i2];
+		float z0 = (p0 - cam.eye).dot(cam.forward);
+		float z1 = (p1 - cam.eye).dot(cam.forward);
+		float z2 = (p2 - cam.eye).dot(cam.forward);
 
-		rasterize_triangle(fb, vp, &cam, mat, btex, channel, v0, v1, v2, geom.tri_part_ids[t]);
+		if (z0 > NEAR_CLIP_Z && z1 > NEAR_CLIP_Z && z2 > NEAR_CLIP_Z)
+		{
+			ProjectedVert v0 = project_vertex(&cam, vp, p0, geom.normals[i0], geom.uvs[i0], geom.tangents[i0]);
+			ProjectedVert v1 = project_vertex(&cam, vp, p1, geom.normals[i1], geom.uvs[i1], geom.tangents[i1]);
+			ProjectedVert v2 = project_vertex(&cam, vp, p2, geom.normals[i2], geom.uvs[i2], geom.tangents[i2]);
+			rasterize_triangle(fb, vp, &cam, mat, btex, channel, v0, v1, v2, geom.tri_part_ids[t]);
+		}
+		else if (z0 > NEAR_CLIP_Z || z1 > NEAR_CLIP_Z || z2 > NEAR_CLIP_Z)
+		{
+			ClipVert[3] in_tri = {
+				{ .pos = p0, .normal = geom.normals[i0], .uv = geom.uvs[i0], .tangent = geom.tangents[i0], .z = z0 },
+				{ .pos = p1, .normal = geom.normals[i1], .uv = geom.uvs[i1], .tangent = geom.tangents[i1], .z = z1 },
+				{ .pos = p2, .normal = geom.normals[i2], .uv = geom.uvs[i2], .tangent = geom.tangents[i2], .z = z2 },
+			};
+			ClipVert[4] clipped;
+			sz cn = clip_tri_near(in_tri, NEAR_CLIP_Z, &clipped);
+			if (cn >= 3)
+			{
+				ProjectedVert pv0 = project_vertex(&cam, vp, clipped[0].pos, clipped[0].normal, clipped[0].uv, clipped[0].tangent);
+				ProjectedVert pv1 = project_vertex(&cam, vp, clipped[1].pos, clipped[1].normal, clipped[1].uv, clipped[1].tangent);
+				ProjectedVert pv2 = project_vertex(&cam, vp, clipped[2].pos, clipped[2].normal, clipped[2].uv, clipped[2].tangent);
+				rasterize_triangle(fb, vp, &cam, mat, btex, channel, pv0, pv1, pv2, geom.tri_part_ids[t]);
+				if (cn == 4)
+				{
+					ProjectedVert pv3 = project_vertex(&cam, vp, clipped[3].pos, clipped[3].normal, clipped[3].uv, clipped[3].tangent);
+					rasterize_triangle(fb, vp, &cam, mat, btex, channel, pv0, pv2, pv3, geom.tri_part_ids[t]);
+				}
+			}
+		}
 	}
 
-	if (channel == SHADED)
+	if (channel == SHADED || channel == CLAY)
 	{
 		apply_silhouette_pass(fb, vp, depth_scale);
+		if (channel == CLAY)
+		{
+			apply_clay_cavity_pass(fb, vp, depth_scale);
+		}
 	}
 
 	if (wire_drawn.len > 0)
@@ -2140,6 +2861,20 @@ fn void draw_quad_dividers(Framebuffer* fb, uint mid_x, uint mid_y) @private
 	for (uint x = 0; x < fb.width; x++)
 	{
 		fb.colors[row_off + (sz)x] = DIVIDER_SRGB;
+	}
+}
+
+fn void draw_ring_dividers(Framebuffer* fb, uint[3] div_x, uint mid_y) @private
+{
+	for (uint y = 0; y < fb.height; y++)
+	{
+		sz row_off = (sz)y * (sz)fb.width;
+		foreach (dx : div_x) fb.colors[row_off + (sz)dx] = DIVIDER_SRGB;
+	}
+	sz h_off = (sz)mid_y * (sz)fb.width;
+	for (uint x = 0; x < fb.width; x++)
+	{
+		fb.colors[h_off + (sz)x] = DIVIDER_SRGB;
 	}
 }
 
@@ -2539,11 +3274,11 @@ fn String format_ref_report(RefComparisonReport* r, Allocator allocator = mem)
  Render `scene` into an 8-bit RGB `image::Image` owned by `allocator`.
 
  @param [&in] scene : "Scene to render"
- @param opts : "Preview view, resolution, part filter, wireframe, baked PBR scene, and channel"
+ @param opts : "Preview view, resolution, part filter, camera/focus overrides, wireframe, baked PBR scene, and channel"
  @param [&inout] allocator : "Allocator that owns the returned image pixel buffer"
 
  @return "Rendered 8-bit RGB image; free it with `Image.free()`"
- @return? RENDER_EMPTY_SCENE
+ @return? RENDER_EMPTY_SCENE, RENDER_INVALID_FOCUS
 *>
 fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator allocator = mem)
 {
@@ -2554,6 +3289,8 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 
 	RenderGeometry geom = build_render_geometry(scene, opts.baked, opts.part_name, allocator)!;
 	defer geom.free();
+
+	FocusTarget focus = build_focus_target(scene, opts)!;
 
 	sz mat_count = math::max(scene.materials.len(), (sz)1);
 	LinearMaterial[] materials = alloc::new_array(allocator, LinearMaterial, mat_count);
@@ -2591,16 +3328,46 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 		uint bot_h = height - mid_y - 1;
 
 		Viewport front_vp = { mid_x + 1, 0, right_w, mid_y };
-		render_viewport(&fb, { 0, 0, mid_x, mid_y }, ISO, opts.channel, &geom, materials, wire_drawn);
-		render_viewport(&fb, front_vp, FRONT, opts.channel, &geom, materials, wire_drawn);
-		render_viewport(&fb, { 0, mid_y + 1, mid_x, bot_h }, RIGHT, opts.channel, &geom, materials, wire_drawn);
-		render_viewport(&fb, { mid_x + 1, mid_y + 1, right_w, bot_h }, TOP, opts.channel, &geom, materials, wire_drawn);
+		render_viewport(&fb, { 0, 0, mid_x, mid_y }, ISO, &opts, &focus, -1, true, true, &geom, materials, wire_drawn);
+		render_viewport(&fb, front_vp, FRONT, &opts, &focus, -1, false, false, &geom, materials, wire_drawn);
+		render_viewport(&fb, { 0, mid_y + 1, mid_x, bot_h }, RIGHT, &opts, &focus, -1, false, false, &geom, materials, wire_drawn);
+		render_viewport(&fb, { mid_x + 1, mid_y + 1, right_w, bot_h }, TOP, &opts, &focus, -1, false, false, &geom, materials, wire_drawn);
 		draw_quad_dividers(&fb, mid_x, mid_y);
 		ref_vp = front_vp;
 	}
+	else if (opts.view == RING)
+	{
+		uint avail_w = width - 3;
+		uint mid_y = height / 2;
+		uint[4] col_x;
+		uint[4] col_w;
+		uint[3] div_x;
+		for (uint c = 0; c < 4; c++)
+		{
+			uint x0 = (c * avail_w) / 4 + c;
+			uint x1 = ((c + 1) * avail_w) / 4 + c;
+			col_x[c] = x0;
+			col_w[c] = x1 - x0;
+			if (c < 3) div_x[c] = x1;
+		}
+		uint[2] row_y = { 0, mid_y + 1 };
+		uint[2] row_h = { mid_y, height - mid_y - 1 };
+
+		for (uint r = 0; r < 2; r++)
+		{
+			for (uint c = 0; c < 4; c++)
+			{
+				int ring_idx = (int)(r * 4 + c);
+				Viewport vp = { col_x[c], row_y[r], col_w[c], row_h[r] };
+				render_viewport(&fb, vp, RING, &opts, &focus, ring_idx, true, false, &geom, materials, wire_drawn);
+			}
+		}
+		draw_ring_dividers(&fb, div_x, mid_y);
+		ref_vp = { col_x[0], row_y[0], col_w[0], row_h[0] };
+	}
 	else
 	{
-		render_viewport(&fb, ref_vp, opts.view, opts.channel, &geom, materials, wire_drawn);
+		render_viewport(&fb, ref_vp, opts.view, &opts, &focus, -1, true, true, &geom, materials, wire_drawn);
 	}
 
 	if (opts.ref_width > 0 && opts.ref_height > 0 && opts.ref_rgba.len >= (sz)opts.ref_width * (sz)opts.ref_height * 4)
@@ -2635,7 +3402,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
  @param [&inout] allocator : "Allocator that owns the returned PNG byte buffer"
 
  @return "Encoded PNG file bytes; free with `alloc::free(allocator, bytes)`"
- @return? RENDER_EMPTY_SCENE, RENDER_ENCODE_FAILED
+ @return? RENDER_EMPTY_SCENE, RENDER_INVALID_FOCUS, RENDER_ENCODE_FAILED
 *>
 fn char[]? render_scene_png(Scene* scene, PreviewOptions opts = {}, Allocator allocator = mem)
 {
@@ -2652,7 +3419,7 @@ fn char[]? render_scene_png(Scene* scene, PreviewOptions opts = {}, Allocator al
  @param opts : "Preview view, resolution, part filter, wireframe, baked PBR scene, and channel"
  @require path.len > 0 : "Output path cannot be empty"
 
- @return? RENDER_EMPTY_SCENE, RENDER_ENCODE_FAILED, file::save!
+ @return? RENDER_EMPTY_SCENE, RENDER_INVALID_FOCUS, RENDER_ENCODE_FAILED, file::save!
 *>
 fn void? render_scene_to_file(Scene* scene, String path, PreviewOptions opts = {})
 {

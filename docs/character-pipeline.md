@@ -18,21 +18,23 @@ This guide covers the recommended end-to-end workflow for modeling, sculpting, c
    - **Add loops first (`Ctrl+R`)**: Insert extra quad edge rings *only* where your reference curves sharply (waist/ribs, calves/shins, forearms, cheeks) using `loop_cut(at=..., dir=y, cuts=2, smooth=true, mirror_x=true)` — Catmull-Rom curvature interpolation keeps new cuts silky-smooth and 100% watertight all-quad.
    - **Trace front + side turnarounds smoothly**: Pipe into `trace_turnaround("front.png", side="side.png", strength=1.0, smooth=3)` to conform torso width/depth/S-curve, bilateral leg thickness & ankle X stance, bilateral arm thickness & Y height, and head aspect simultaneously across Taubin-smoothed shoulder/hip junctions (zero boundary steps).
    - **Slim / fatten locally (`O`-key proportional editing)**: Refine any region smoothly with `shape_ring(at=..., scale=(sx, sz), shift=..., axis="auto", radius=0.12, smooth=2, mirror_x=true)` — C² Wendland geodesic falloff crosses region boundaries (`pelvis ↔ thigh`, `chest ↔ upper_arm`) seamlessly followed by volume-preserving Taubin smoothing so transitions never crease.
-   - Verify unclothed front & side silhouettes numerically with `--preview front:... --ref front.png` and `--preview left:... --ref side.png` (`left` view faces right `+Z`; `right` view faces left) until front & side `IoU` are clean (`>= 0.80–0.90`).
-4. **Stage 4 — Facial Details (3D Anatomical Tags + Optional 2D Depth/Albedo Projection)**
-   - Either shade the built-in 3D facial topology (`eye_sclera`, `eye_iris`, `eye_pupil`, `eyelids`, `brows`, `lips`) with `std/characters.kiln` materials, **or** project an AI-generated front face color painting + depth map onto `by_tag("face")` via `displace_proj` + `decal_proj`.
-   - Refine facial/anatomical definition with explicit edge creases (`crease(edges=sharp, weight=0.6, faces=by_tag("face"))` before `subsurf`) and the unified sculpt brushes (`sculpt_brush(kind, at=..., ...)` with `clay|flatten|pinch|draw|scrape`).
+   - **Turnaround & landmarks**: When shaping from 2D art, run `kiln measure <front.png> [side.png]` (also reports chest, waist, hip, mid-thigh, knee, calf, ankle, elbow, and wrist proportions), insert `loop_cut` slices where curvature bends, trace with `trace_turnaround` / `shape_ring`, and verify front/side silhouettes against `--ref`.
+   - **Volumetric & curve sculpting**: Build or fuse muscle volumes using `anatomy_muscle_sdf(...)` or `voxel_remesh(...)`, project a clean all-quad `humanoid_base` cage onto high-res geometry with guarded `shrinkwrap(..., max_dist=..., max_angle=..., relax=...)`, carve clean muscles/folds along surface curves via `project_curve` + `sculpt_stroke`, blend boundaries cleanly with masked `mesh_filter`, and transfer crisp normal/AO/curvature maps onto the lightweight low-poly mesh via `bake_from(high)`.
+4. **Stage 4 — Facial & Material Detail, External `.obj`/`.glb` Bases & Targeted Creases**
+   - Shade the built-in 3D facial topology (`eye_sclera`, `eye_iris`, `eye_pupil`, `eyelids`, `brows`, `lips`), project 2D face depth/albedo with `displace_proj` + `decal_proj`, or import an artist-sculpted base mesh with `load("base.obj", center=true, ground=true, groups_as_tags=true) | transfer_tags(humanoid_base())`.
+   - Sharpen garment seams, armor rims, and anatomical creases using `crease(boundary_of=by_tag("chest"), weight=0.9)` or `sculpt_brush("crease", ...)`.
 5. **Stage 5 — Conform Garments, Surface Straps, Hair & Creature Appendages**
    - Extract non-clipping, watertight double-walled garments directly from the verified body using `extract(...)` (combining region tags with selector boolean operators `&`, `+`, `-`, `!` before `border_smooth`), strip occluded unseen skin beneath opaque clothes with `cull_under([vest, trousers, ...])`, and project belts/straps cleanly over the surface with `project_curve(...)` piped into `tube(...)` or `sweep(...)`.
    - Build collision-aware anime hair blades with `hair_lock(...)` or the layered `hair_anime_bob(body)` macro, and multi-branching tails, horns, or wings with `skin_tree(...)`.
-6. **Stage 6 — Painterly PBR Shading, Assembly Lint & KTX2 `.glb` Bake**
-   - Apply `painted_skin`, `painted_cloth`, `painted_leather`, `painted_hair`, or custom Tex-Graph shaders, boost facial UV texels with `uv_weight(4.0, faces=by_tag("face|lips|brows|eyelids"))`, run `kiln inspect <file.kiln> --lint`, and bake all views + KTX2 `.glb` in one pass (`--textures ktx2`).
+6. **Stage 6 — Painterly PBR Shading, Clay Inspection, Debug Camera & KTX2 `.glb` Bake**
+   - Inspect sculpted planes quickly with `--channel clay` and 360° `--view ring` (or `--focus "chest|upper_arm"` + `--cam-yaw`/`--cam-pitch`/`--cam-zoom`) without triggering texture bakes.
+   - Apply `painted_skin`, `painted_cloth`, `painted_leather`, `painted_hair`, or custom Tex-Graph shaders, boost facial UV texels with `uv_weight(4.0, faces=by_tag("face|lips|brows|eyelids"))`, run `kiln inspect <file.kiln> --lint`, and bake all transferred/PBR maps + KTX2 `.glb` (`--textures ktx2`).
 
 ---
 
-## 2. Neutral Smooth Base Cage & Built-In Region Tags
+## 2. Modern Body Topology (v3) & Built-In Region Tags
 
-`humanoid_base`, `smooth_base`, `head_base`, and `hand_base` generate **100% polygonal, watertight, all-quad** cages in native Y-up meters (`+Y` up, `+Z` forward, `+X` right), grounded at `y = 0` and symmetric across `X = 0`.
+`humanoid_base`, `smooth_base`, `head_base`, and `hand_base` generate **100% polygonal, watertight, all-quad** cages in native Y-up meters (`+Y` up, `+Z` forward, `+X` right), grounded at `y = 0` and symmetric across `X = 0`. `humanoid_base` builds a 24-column anatomically contoured torso, 12-sided muscle-profiled limbs, 3-loop elbows/knees, arched palm pads, and 2-segment toes whose anatomical plane definition scales smoothly via `muscle_tone` (`0.0` neutral stylized clay to `1.0` athletic anatomy).
 
 ```python
 import "std/anatomy.kiln"
@@ -111,12 +113,34 @@ _body = _body
   | shape_ring(at=(0.48, 1.05, 0.0), scale=1.12, axis="auto", radius=0.10, smooth=2, mirror_x=true) # thicken forearms
 ```
 
-### D. Multi-Point Spline Curves (`silhouette`, `limb_profile`) & Cage/Brush Sculpting (`ffd`, `sculpt_*`)
+### D. High-to-Low Sculpting: Volumes (`voxel_remesh`), Curve Strokes (`sculpt_stroke`), Filters (`mesh_filter`) & `bake_from`
 
-For programmatic multi-point curves without images (or broad facial/cheek appeal):
-- **`silhouette(faces, curve, axis=y, mode="scale|target", feather=0.04)`**: Monotonic Hermite width/depth/centerline spline along `axis`. When shaping an open sub-region in `mode="scale"`, pin `t=0` and `t=1` to `(1.0, 1.0, 0.0, 0.0)` for zero socket seam.
-- **`limb_profile(faces, curve, mirror_x=true, mode="scale|target", feather=0.04)`**: Pose-invariant proximal-to-distal (`t=0..1`) limb thickness & bow curve (works in T-pose, A-pose, or vertical legs).
-- **`ffd(grid=(nx, ny, nz), edits=[...], faces=..., mirror_x=true, feather=0.05)`** & **`sculpt_grab` / `sculpt_inflate` / `sculpt_crease` / `sculpt_smooth` / `sculpt_brush`**: Smooth 3D Bezier cage edits and local brushes (`sculpt_brush` unifies `clay`, `flatten`, `pinch`, `draw`, and `scrape` with selectable falloffs).
+Beyond turnaround silhouette tracing, you can block out anatomical/creature volumes, carve clean lines along surface curves, blend transitions with feathered masks, and bake sculpted high-res detail onto the clean 20–40k tri game cage:
+
+```python
+import "std/anatomy.kiln"
+import "std/characters.kiln"
+
+# 1. Smooth volumetric muscle blockout + high-res detail pass
+_muscle_vol = anatomy_muscle_sdf(height=1.80, build=0.6) | sdf_mesh(res=64)
+_clav_pts   = _muscle_vol | project_curve([(0.02, 1.43, 0.08), (0.09, 1.44, 0.07), (0.16, 1.42, 0.03)], offset=0.0, smooth=2)
+_high_sculpt = _muscle_vol
+  | sculpt_stroke("crease", _clav_pts, amount=0.008, radius=0.018, taper=0.25, mirror_x=true)
+  | mesh_filter("smooth", strength=0.30, iters=2)
+
+# 2. Wrap clean all-quad tagged cage onto sculpt (guarded against armpit/groin snapping) & transfer high->low maps
+body = humanoid_base(height=1.80, build=0.6, muscle_tone=0.8, subdivs=1)
+  | shrinkwrap(_high_sculpt, offset=0.0, max_dist=0.08, max_angle=70, relax=4)
+  | bake_from(_high_sculpt, distance=0.04, match_tags=true, maps="normal,ao,curvature")
+  | crease(boundary_of=by_tag("chest"), weight=0.6)
+  | mat(painted_skin())
+```
+
+- **`voxel_remesh(voxel_size=0, resolution=48, smooth_iters=2, project_iters=2, mirror_x=false, ...)`**: Fuses overlapping closed primitives or muscle spheres/capsules into a single watertight manifold ready for `sculpt_stroke` and `shrinkwrap`.
+- **`sculpt_stroke(kind, points, amount=0.01, radius=0.05, taper=0.20, ...)`**: Sweeps `clay`, `flatten`, `pinch`, `draw`, `scrape`, or `crease` continuously along a 3D spline / `project_curve(...)` path with endpoint tapering and optional `mirror_x=true`.
+- **`mesh_filter(kind="smooth|relax|inflate|sharpen|flatten", strength=0.35, iters=3, faces=all, feather=0.02, mirror_x=false)`**: Applies regional or full-body Taubin smoothing, tangential relaxation, inflation, sharpening, or planar flattening with smooth distance feathering.
+- **`load("mesh.obj", scale=1.0, center=true, ground=true, groups_as_tags=true) | transfer_tags(humanoid_base())`**: Imports external quad/polygonal `.obj`/`.glb` bases and transfers canonical `humanoid_base` `RegionId` tags automatically.
+- **`ffd(grid=(nx, ny, nz), edits=[...], faces=..., mirror_x=true, feather=0.05)`** & **`sculpt_grab` / `sculpt_inflate` / `sculpt_crease` / `sculpt_smooth` / `sculpt_brush`**: Smooth 3D Bezier cage edits and local brushes (`sculpt_brush` supports `clay`, `flatten`, `pinch`, `draw`, `scrape`, and `crease`).
 
 ### E. Numerical Landmark & Proportion Verification (`region_*`)
 
@@ -251,7 +275,11 @@ Always verify both geometry integrity and silhouette fidelity:
    kiln eval character.kiln --preview front:char_front_diff.png --ref ref_front.jpg --width 768 --height 768
    kiln eval character.kiln --preview left:char_side_diff.png   --ref ref_side.jpg  --width 768 --height 768
 
-   # Production 1024px KTX2 .glb + 4 studio previews from a single PBR bake pass
+   # Inspect form with unbaked clay shading, 360-degree ring sheet, or targeted debug camera
+   kiln eval character.kiln --channel clay --view ring --width 1024 --height 512 --preview char_ring.png
+   kiln eval character.kiln --channel clay --focus "chest|upper_arm" --cam-yaw 32 --cam-pitch 12 --cam-zoom 1.4 --preview bust_clay.png
+
+   # Production 1024px KTX2 .glb + 4 studio previews (auto-bakes any `bake_from` sources)
    kiln bake character.kiln --res 1024 --atlas --textures ktx2 --out character.glb \
      --preview front:char_front.png --preview left:char_side.png \
      --preview iso:char_iso.png --preview quad:char_quad.png --width 896 --height 896

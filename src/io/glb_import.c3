@@ -26,11 +26,15 @@ const sz IMPORT_MAX_FACES = 200_000;
 <* Upper safety limit on scene-graph nodes visited during one import. *>
 const sz IMPORT_MAX_NODES = 4_096;
 
-<* Options controlling vertex welding, material upsert, and node filtering. *>
+<* Options controlling scale, welding, placement, region tags, material upsert, and node filtering. *>
 struct GlbImportOptions
 {
+	double scale;           // uniform import scale (`<= 0` defaults to `1.0`)
 	bool weld;              // default true: weld coincident split vertices for clean downstream ops
 	double weld_eps;        // default 1e-6 (when <= 0, use 1e-6)
+	bool center;            // center XZ bounding box around `X = 0, Z = 0`
+	bool ground;            // shift minimum Y to `0.0`
+	bool groups_as_tags;    // default true: map glTF node (or mesh) names to `RegionId` face tags
 	bool import_materials;  // default true: upsert glTF PBR material factors into `scene`
 	String node_name;       // empty = merge all visual nodes; non-empty = import matching node only
 }
@@ -129,6 +133,7 @@ struct PrimSpec @local
 struct PrimEntry @local
 {
 	uint node_index;
+	uint mesh_index;
 	PrimSpec spec;
 }
 
@@ -669,7 +674,8 @@ fn void? append_primitive(
 	Mat4d xform,
 	bool flip_winding,
 	bool emit_uvs,
-	MatId mat_id
+	MatId mat_id,
+	mesh::RegionId region_id
 ) @local => @pool()
 {
 	uint vert_count = spec.pos_acc.count;
@@ -711,7 +717,7 @@ fn void? append_primitive(
 		uint v1 = map_prim_vert(stream, dst, spec.pos_acc, xform, i1, flat_remap, &sparse_remap)!;
 		uint v2 = map_prim_vert(stream, dst, spec.pos_acc, xform, i2, flat_remap, &sparse_remap)!;
 
-		dst.add_face({ v0, v1, v2 }, mat_id);
+		dst.add_face({ v0, v1, v2 }, mat_id, INHERIT, 0.0f, 0.0f, region_id);
 		if (emit_uvs)
 		{
 			dst.uvs.push(read_uv(stream, spec.uv_acc, (sz)i0)!);
@@ -753,7 +759,7 @@ fn mesh::PolyMesh? import_stream(
 			total_tris += spec.tri_count;
 			total_verts += math::min((sz)spec.pos_acc.count, spec.tri_count * 3);
 			if (!spec.has_uvs) all_have_uvs = false;
-			entries.push({ .node_index = t.node_index, .spec = spec });
+			entries.push({ .node_index = t.node_index, .mesh_index = t.mesh_index, .spec = spec });
 		}
 	}
 
@@ -775,17 +781,28 @@ fn mesh::PolyMesh? import_stream(
 	result.face_verts.reserve(total_tris * 3);
 	if (all_have_uvs) result.uvs.reserve(total_tris * 3);
 
+	double eff_scale = (math::is_finite(opts.scale) && opts.scale > 0.0) ? opts.scale : 1.0;
+	Mat4d scale_mat = kmath::mat4d_scale({ eff_scale, eff_scale, eff_scale });
 	uint cached_node = uint::max;
 	Mat4d cached_xform = kmath::mat4d_identity();
 	bool cached_flip = false;
+	mesh::RegionId cached_rid = 0;
 
 	foreach (&entry : entries)
 	{
 		if (entry.node_index != cached_node)
 		{
 			cached_node = entry.node_index;
-			cached_xform = mat4f_to_d(stream.gltf.nodes[entry.node_index].global_matrix());
+			gltf::Node* node = stream.gltf.nodes.get_ref(entry.node_index);
+			Mat4d node_xform = mat4f_to_d(node.global_matrix());
+			cached_xform = eff_scale != 1.0 ? scale_mat.mul(node_xform) : node_xform;
 			cached_flip = cached_xform.det3() < 0.0;
+			cached_rid = 0;
+			if (opts.groups_as_tags)
+			{
+				String tag_name = node.name.len > 0 ? node.name : stream.gltf.meshes[entry.mesh_index].name;
+				if (tag_name.len > 0) cached_rid = result.intern_region(tag_name);
+			}
 		}
 
 		MatId mat_id = 0;
@@ -794,7 +811,7 @@ fn mesh::PolyMesh? import_stream(
 			mat_id = resolve_import_material(stream, scene, mat_remap, entry.spec.mat_index);
 		}
 
-		append_primitive(stream, &result, &entry.spec, cached_xform, cached_flip, all_have_uvs, mat_id)!;
+		append_primitive(stream, &result, &entry.spec, cached_xform, cached_flip, all_have_uvs, mat_id, cached_rid)!;
 	}
 
 	if (result.faces.len() == 0) return IMPORT_EMPTY_MESH~;
@@ -805,6 +822,8 @@ fn mesh::PolyMesh? import_stream(
 		result.weld_vertices(eps);
 		if (result.faces.len() == 0) return IMPORT_EMPTY_MESH~;
 	}
+
+	finalize_imported_placement(&result, opts.center, opts.ground);
 
 	return result;
 }
@@ -824,7 +843,7 @@ fn mesh::PolyMesh? import_stream(
 fn mesh::PolyMesh? import_glb(
 	String path,
 	mesh::Scene* scene = null,
-	GlbImportOptions opts = { .weld = true, .weld_eps = 1e-6, .import_materials = true },
+	GlbImportOptions opts = { .scale = 1.0, .weld = true, .weld_eps = 1e-6, .groups_as_tags = true, .import_materials = true },
 	Allocator allocator = mem
 )
 {

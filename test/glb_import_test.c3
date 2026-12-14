@@ -1,5 +1,6 @@
 module kiln_glb_import_test @test;
 
+import std::collections::list;
 import std::core::mem::allocators;
 import std::core::test;
 import std::io;
@@ -905,4 +906,68 @@ fn void test_roundtrip_phase2_pbr_extensions()
 	test::eq_approx(m_plain.attenuation_color.y, 1.0f, delta: 1e-5);
 	test::eq_approx(m_plain.attenuation_color.z, 1.0f, delta: 1e-5);
 	test::eq_approx(m_plain.dispersion, 0.0f, delta: 1e-5);
+}
+
+fn void test_glb_import_mesh_groups_as_tags_scale_and_placement()
+{
+	String path = "/tmp/kiln_import_glb_tags.glb";
+	defer (void)file::delete(path);
+
+	mesh::Scene src_scene;
+	src_scene.init(mem);
+	defer src_scene.free();
+
+	MatId mat_a = src_scene.upsert_material({ .name = "mat_a", .base_color = { 0.8f, 0.2f, 0.2f, 1.0f }, .roughness = 0.5f });
+	MatId mat_b = src_scene.upsert_material({ .name = "mat_b", .base_color = { 0.2f, 0.4f, 0.8f, 1.0f }, .roughness = 0.4f });
+
+	// Offset in +X/+Y/+Z so scale + center + ground all produce observable transforms.
+	src_scene.set_part("torso", make_uv_box(2.0, 2.0, 2.0, { 4.0, 3.0, 2.0 }, mat_a, mat_a));
+	src_scene.set_part("head", make_uv_box(1.0, 1.0, 1.0, { 4.0, 5.5, 2.0 }, mat_b, mat_b));
+	glb::export_glb(&src_scene, path)!!;
+
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		mesh::Scene dst_scene;
+		dst_scene.init(&tracker);
+		defer dst_scene.free();
+
+		glb::MeshImportOptions opts = glb::default_mesh_import_options();
+		opts.scale = 0.5;
+		opts.center = true;
+		opts.ground = true;
+		opts.groups_as_tags = true;
+
+		PolyMesh m = glb::import_mesh(path, &dst_scene, opts, &tracker)!!;
+		defer m.free();
+
+		test::eq(m.faces.len(), (sz)24);
+		MeshInvariants inv = mesh::check_invariants(&m);
+		test::eq(inv.ok, true);
+
+		// Scaled 0.5x: torso height 1.0 + gap 0.5 + head height 0.5 -> total height 2.0, centered XZ=0, grounded Y=0.
+		Aabb3d box = m.aabb();
+		test::eq_approx(box.min.y, 0.0, delta: 1e-5);
+		test::eq_approx(box.max.y, 2.0, delta: 1e-5);
+		test::eq_approx(0.5 * (box.min.x + box.max.x), 0.0, delta: 1e-5);
+		test::eq_approx(0.5 * (box.min.z + box.max.z), 0.0, delta: 1e-5);
+
+		// Node names mapped to RegionId tags (`torso` = 12 tris, `head` = 12 tris).
+		List {sz} torso_faces = mesh::select_faces(&m, mesh::make_tag_selector("torso")!!, &tracker);
+		defer torso_faces.free();
+		List {sz} head_faces = mesh::select_faces(&m, mesh::make_tag_selector("head")!!, &tracker);
+		defer head_faces.free();
+		test::eq(torso_faces.len(), (sz)12);
+		test::eq(head_faces.len(), (sz)12);
+
+		// Disabling `groups_as_tags` leaves faces untagged.
+		opts.groups_as_tags = false;
+		PolyMesh untagged = glb::import_mesh(path, &dst_scene, opts, &tracker)!!;
+		defer untagged.free();
+		test::eq(untagged.region_names.len(), (sz)0);
+	}
+
+	test::eq(tracker.allocated(), (sz)0);
 }

@@ -1182,6 +1182,101 @@ def hair_anime_bob(body, part_x=0.0, len=0.22, volume=1.0) {
 # Neutral bump-free stylized mannequin starting point (`muscle_tone=0.0`).
 def smooth_base(height=1.60, pose="tpose", style="anime", head_scale=1.0, subdivs=1) = humanoid_base(height=height, pose=pose, style=style, head_scale=head_scale, muscle_tone=0.0, subdivs=subdivs)
 
+# Smooth-unioned (`sdf_union`) anatomical torso + limb muscle blockout SDF in Y-up meters,
+# aligned to A-pose `humanoid_base(height)` proportions for `sdf_mesh` -> `shrinkwrap` -> `bake_from`.
+def anatomy_muscle_sdf(height=1.80, build=0.0, feminine=0.0, heavy=0.0) {
+  s = max(height, 0.2) / 1.80
+  b = clamp(build, -0.5, 2.0)
+  fem = clamp(feminine, 0.0, 1.0)
+  hvy = max(0.0, heavy)
+
+  pelvis = sdf_ellipsoid(
+    0.155 * (1.0 + 0.08 * fem + 0.14 * hvy),
+    0.105,
+    0.100 * (1.0 + 0.12 * hvy)
+  ) | move(0.0, 0.86, 0.005)
+  waist = sdf_taper_capsule(
+    (0.0, 0.90, 0.008),
+    (0.0, 1.15, 0.014),
+    0.125 * (1.0 - 0.08 * fem + 0.06 * b + 0.18 * hvy),
+    0.135 * (1.0 + 0.06 * b + 0.14 * hvy)
+  )
+  ribcage = sdf_ellipsoid(
+    0.158 * (1.0 - 0.06 * fem + 0.08 * b + 0.08 * hvy),
+    0.165,
+    0.115 * (1.0 + 0.08 * b + 0.10 * hvy)
+  ) | move(0.0, 1.27, 0.008)
+  neck = sdf_capsule((0.0, 1.43, -0.012), (0.0, 1.56, -0.010), 0.056 * (1.0 - 0.08 * fem + 0.10 * b))
+  head = sdf_ellipsoid(0.084, 0.112, 0.098) | move(0.0, 1.688, 0.0)
+  core = pelvis
+    | sdf_union(waist, k=0.045)
+    | sdf_union(ribcage, k=0.045)
+    | sdf_union(neck, k=0.030)
+    | sdf_union(head, k=0.025)
+
+  pec = sdf_ellipsoid(
+    0.082 * (1.0 + 0.10 * b),
+    0.065 * (1.0 + 0.06 * fem),
+    0.055 * (1.0 + 0.14 * b + 0.18 * fem)
+  ) | move(0.078, 1.28, 0.088)
+  lat = sdf_taper_capsule(
+    (0.095, 1.13, -0.055),
+    (0.148, 1.32, -0.032),
+    0.045,
+    0.068 * (1.0 + 0.12 * b)
+  )
+  delt = sdf_ellipsoid(
+    0.062 * (1.0 + 0.15 * b),
+    0.068 * (1.0 + 0.12 * b),
+    0.062 * (1.0 + 0.12 * b)
+  ) | move(0.205, 1.365, 0.0)
+  uarm = sdf_taper_capsule(
+    (0.215, 1.355, 0.0),
+    (0.375, 1.135, 0.010),
+    0.054 * (1.0 - 0.08 * fem + 0.16 * b + 0.12 * hvy),
+    0.044 * (1.0 - 0.06 * fem + 0.12 * b)
+  )
+  farm = sdf_taper_capsule(
+    (0.375, 1.135, 0.010),
+    (0.535, 0.925, 0.030),
+    0.046 * (1.0 - 0.08 * fem + 0.14 * b + 0.08 * hvy),
+    0.030
+  )
+  glute = sdf_ellipsoid(
+    0.082 * (1.0 + 0.08 * fem + 0.12 * hvy),
+    0.082 * (1.0 + 0.06 * fem),
+    0.072 * (1.0 + 0.10 * fem + 0.12 * b)
+  ) | move(0.084, 0.84, -0.072)
+  thigh = sdf_taper_capsule(
+    (0.102, 0.81, 0.008),
+    (0.096, 0.46, 0.012),
+    0.092 * (1.0 + 0.05 * fem + 0.12 * b + 0.14 * hvy),
+    0.060 * (1.0 + 0.08 * b + 0.08 * hvy)
+  )
+  shin = sdf_taper_capsule(
+    (0.096, 0.45, 0.008),
+    (0.095, 0.11, -0.012),
+    0.058 * (1.0 + 0.08 * b + 0.08 * hvy),
+    0.037
+  )
+  calf = sdf_ellipsoid(0.052, 0.095, 0.058 * (1.0 + 0.10 * b)) | move(0.096, 0.34, -0.018)
+  foot = sdf_taper_capsule((0.095, 0.046, -0.025), (0.095, 0.044, 0.115), 0.042, 0.044)
+
+  bilateral = pec
+    | sdf_union(lat, k=0.030)
+    | sdf_union(delt, k=0.030)
+    | sdf_union(uarm, k=0.026)
+    | sdf_union(farm, k=0.022)
+    | sdf_union(glute, k=0.030)
+    | sdf_union(thigh, k=0.028)
+    | sdf_union(shin, k=0.024)
+    | sdf_union(calf, k=0.026)
+    | sdf_union(foot, k=0.018)
+    | mirror(axis=x)
+
+  core | sdf_union(bilateral, k=0.032) | scale(s)
+}
+
 # Next-generation 3D character macro combining `humanoid_base(...)` with automatic per-tag materials
 # (`skin_mat`, `lip_mat` on `by_tag("lips")`, 3D `eye_sclera_mat`/`eye_iris_mat`/`eye_pupil_mat`)
 # and optional surface-extracted tunic, trousers, boots, and 5-finger gloves.

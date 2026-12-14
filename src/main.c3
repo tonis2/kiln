@@ -8,6 +8,7 @@ import std::io;
 import std::io::file;
 import std::io::path;
 import std::math;
+import kiln::kmath;
 import kiln::mesh;
 import kiln::tex;
 import kiln::glb;
@@ -24,6 +25,8 @@ Usage:
   kiln --mcp [--root DIR]
   kiln --mcp-http <port> [--root DIR]
   kiln eval <file.kiln> [--out out.glb] [--preview [view:]out.png]... [--view VIEW]
+            [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
+            [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG] [--focus TARGET]
             [--ref ref.png] [--width N] [--height N] [--wireframe] [--merge]
             [--part NAME] [--collider MODE] [--cull-hidden] [--quantize]
             [--batch-flat] [--lods N] [--lod-ratio R] [--bake RES] [--atlas]
@@ -32,14 +35,18 @@ Usage:
   kiln build <file.kiln> [same options as eval]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--cull-hidden] [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
-              [--preview [view:]out.png]... [--view VIEW] [--ref ref.png] [--width N]
+              [--preview [view:]out.png]... [--view VIEW] [--cam-yaw DEG] [--cam-pitch DEG]
+              [--cam-zoom K] [--cam-dist M] [--cam-pos X,Y,Z] [--cam-target X,Y,Z]
+              [--ortho|--persp] [--fov DEG] [--focus TARGET] [--ref ref.png] [--width N]
               [--height N] [--wireframe] [--bake RES] [--atlas] [--ao-samples N]
               [--ao-in-albedo N] [--edge-width M] [--channel CH] [--maps-dir DIR]
               [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln bake <file.kiln> [--out out.glb] [--res 512] [--atlas] [--ao-samples 32]
             [--ao-in-albedo 0.30] [--edge-width M] [--collider MODE] [--cull-hidden]
             [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
-            [--preview [view:]out.png]... [--view VIEW] [--ref ref.png] [--width N]
+            [--preview [view:]out.png]... [--view VIEW] [--cam-yaw DEG] [--cam-pitch DEG]
+            [--cam-zoom K] [--cam-dist M] [--cam-pos X,Y,Z] [--cam-target X,Y,Z]
+            [--ortho|--persp] [--fov DEG] [--focus TARGET] [--ref ref.png] [--width N]
             [--height N] [--wireframe] [--channel CH] [--maps-dir DIR] [--merge]
             [--part NAME] [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln presets
@@ -48,10 +55,10 @@ Usage:
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|expressions|mcp]
 
 Views:
-  quad (default), iso, front, back, right, left, top (repeatable --preview [view:]out.png)
+  quad (default), iso, front, back, right, left, top, ring (turntable) (repeatable --preview [view:]out.png)
 
 Channels:
-  shaded (default), albedo, normal, roughness, metallic, ao, uv,
+  shaded (default), clay (matcap), albedo, normal, roughness, metallic, ao, uv,
   sheen, clearcoat, anisotropy, specular, transmission, thickness
 
 Colliders:
@@ -135,6 +142,38 @@ fn float? parse_nonneg_float(String raw, String label) @private
 	if (!math::is_finite(parsed) || parsed < 0.0)
 	{
 		io::eprintfn("error: invalid %s '%s' (expected a non-negative number)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	return (float)parsed;
+}
+
+fn float? parse_finite_float(String raw, String label) @private
+{
+	double? parsed = raw.to_double();
+	if (catch parsed)
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a finite number)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	if (!math::is_finite(parsed) || !math::is_finite((float)parsed))
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a finite number)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	return (float)parsed;
+}
+
+fn float? parse_positive_float(String raw, String label) @private
+{
+	double? parsed = raw.to_double();
+	if (catch parsed)
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a positive number)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	if (!math::is_finite(parsed) || parsed <= 0.0 || !math::is_finite((float)parsed))
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a positive number)", label, raw);
 		return server::TOOL_BAD_ARGS~;
 	}
 	return (float)parsed;
@@ -327,6 +366,7 @@ fn String preview_view_name(preview::PreviewView v) @private
 		case RIGHT: return "right";
 		case LEFT:  return "left";
 		case TOP:   return "top";
+		case RING:  return "ring";
 	}
 }
 
@@ -361,6 +401,21 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	bool batch_flat = false;
 	bool single_atlas = false;
 	bool textures_explicit = false;
+	bool has_explicit_view = false;
+	bool has_cam_yaw = false;
+	float cam_yaw_deg = 0.0f;
+	bool has_cam_pitch = false;
+	float cam_pitch_deg = 0.0f;
+	float cam_zoom = 0.0f;
+	float cam_dist = 0.0f;
+	bool has_cam_pos = false;
+	Vec3f cam_pos;
+	bool has_cam_target = false;
+	Vec3f cam_target;
+	bool has_proj_override = false;
+	bool cam_perspective = false;
+	float cam_fov_deg = 0.0f;
+	String focus = "";
 
 	for (sz i = 0; i < sub_args.len; i++)
 	{
@@ -395,6 +450,97 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			String? val = take_flag_value(sub_args, &i, "--view");
 			if (catch val) return 1;
 			view_str = val;
+			has_explicit_view = true;
+		}
+		else if (arg == "--cam-yaw")
+		{
+			String? val = take_flag_value(sub_args, &i, "--cam-yaw");
+			if (catch val) return 1;
+			float? f = parse_finite_float(val, "cam-yaw");
+			if (catch f) return 1;
+			cam_yaw_deg = f;
+			has_cam_yaw = true;
+		}
+		else if (arg == "--cam-pitch")
+		{
+			String? val = take_flag_value(sub_args, &i, "--cam-pitch");
+			if (catch val) return 1;
+			float? f = parse_finite_float(val, "cam-pitch");
+			if (catch f) return 1;
+			cam_pitch_deg = f;
+			has_cam_pitch = true;
+		}
+		else if (arg == "--cam-zoom")
+		{
+			String? val = take_flag_value(sub_args, &i, "--cam-zoom");
+			if (catch val) return 1;
+			float? f = parse_positive_float(val, "cam-zoom");
+			if (catch f) return 1;
+			cam_zoom = f;
+		}
+		else if (arg == "--cam-dist")
+		{
+			String? val = take_flag_value(sub_args, &i, "--cam-dist");
+			if (catch val) return 1;
+			float? f = parse_positive_float(val, "cam-dist");
+			if (catch f) return 1;
+			cam_dist = f;
+		}
+		else if (arg == "--cam-pos")
+		{
+			String? val = take_flag_value(sub_args, &i, "--cam-pos");
+			if (catch val) return 1;
+			if (!preview::parse_vec3f_csv(val, &cam_pos))
+			{
+				io::eprintfn("error: invalid cam-pos '%s' (expected 'x,y,z')", val);
+				return 1;
+			}
+			has_cam_pos = true;
+		}
+		else if (arg == "--cam-target")
+		{
+			String? val = take_flag_value(sub_args, &i, "--cam-target");
+			if (catch val) return 1;
+			if (!preview::parse_vec3f_csv(val, &cam_target))
+			{
+				io::eprintfn("error: invalid cam-target '%s' (expected 'x,y,z')", val);
+				return 1;
+			}
+			has_cam_target = true;
+		}
+		else if (arg == "--ortho")
+		{
+			has_proj_override = true;
+			cam_perspective = false;
+		}
+		else if (arg == "--persp")
+		{
+			has_proj_override = true;
+			cam_perspective = true;
+		}
+		else if (arg == "--fov")
+		{
+			String? val = take_flag_value(sub_args, &i, "--fov");
+			if (catch val) return 1;
+			float? f = parse_positive_float(val, "fov");
+			if (catch f) return 1;
+			if (f >= 180.0f)
+			{
+				io::eprintfn("error: invalid fov '%s' (expected degrees in (0, 180))", val);
+				return 1;
+			}
+			cam_fov_deg = f;
+		}
+		else if (arg == "--focus")
+		{
+			String? val = take_flag_value(sub_args, &i, "--focus");
+			if (catch val) return 1;
+			if (val.len == 0)
+			{
+				io::eprintfn("error: focus target cannot be empty");
+				return 1;
+			}
+			focus = val;
 		}
 		else if (arg == "--width")
 		{
@@ -580,10 +726,15 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		return 1;
 	}
 
+	if (!has_explicit_view && (has_cam_yaw || has_cam_pitch || has_cam_pos))
+	{
+		view_str = "iso";
+	}
+
 	PreviewView? view = preview::parse_view(view_str);
 	if (catch view)
 	{
-		io::eprintfn("error: invalid view '%s' (expected quad, iso, front, back, right, left, or top)", view_str);
+		io::eprintfn("error: invalid view '%s' (expected quad, iso, front, back, right, left, top, or ring)", view_str);
 		return 1;
 	}
 	foreach (&spec : previews)
@@ -594,7 +745,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	PreviewChannel? channel = preview::parse_channel(channel_str);
 	if (catch channel)
 	{
-		io::eprintfn("error: invalid channel '%s' (expected shaded, albedo, normal, roughness, metallic, ao, or uv)", channel_str);
+		io::eprintfn("error: invalid channel '%s' (expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, or thickness)", channel_str);
 		return 1;
 	}
 
@@ -674,10 +825,11 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 		|| single_atlas
 		|| (maps_dir.len > 0)
 		|| has_override
-		|| (previews.len() > 0 && channel != SHADED);
+		|| ev.scene.has_bake_sources()
+		|| (previews.len() > 0 && channel != SHADED && channel != CLAY);
 	if (need_bake)
 	{
-		uint eff_res = bake_res > 0 ? bake_res : ((mode == BAKE || single_atlas) ? tex::DEFAULT_BAKE_RES : 256);
+		uint eff_res = bake_res > 0 ? bake_res : ((mode == BAKE || single_atlas || ev.scene.has_bake_sources()) ? tex::DEFAULT_BAKE_RES : 256);
 		uint actual_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
 		tex::SceneBakeOptions bake_opts = {
 			.bake = {
@@ -822,6 +974,20 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 					.ref_width = has_ref ? ref_img.width : 0,
 					.ref_height = has_ref ? ref_img.height : 0,
 					.ref_report_out = has_ref ? &ref_report : null,
+					.has_cam_yaw = has_cam_yaw,
+					.cam_yaw_deg = cam_yaw_deg,
+					.has_cam_pitch = has_cam_pitch,
+					.cam_pitch_deg = cam_pitch_deg,
+					.cam_zoom = cam_zoom,
+					.cam_dist = cam_dist,
+					.has_cam_pos = has_cam_pos,
+					.cam_pos = cam_pos,
+					.has_cam_target = has_cam_target,
+					.cam_target = cam_target,
+					.has_proj_override = has_proj_override,
+					.cam_perspective = cam_perspective,
+					.cam_fov_deg = cam_fov_deg,
+					.focus = focus,
 				}
 			))
 			{

@@ -114,6 +114,7 @@ struct SynthWorkerJob @private
 	float[] detail_buf;
 	float[] norm_str_buf;
 	Vec3f[] map_normal_buf;
+	Vec3f[] transfer_normals;
 	float[] cc_bump_buf;
 	float[] trans_buf;
 	float[] thick_buf;
@@ -460,7 +461,7 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 				if (job.detail_buf.len > 0) job.detail_buf[idx] = center.detail_bump;
 				if (job.norm_str_buf.len > 0) job.norm_str_buf[idx] = math::clamp(center.normal_strength, 0.0f, 8.0f);
 			}
-			else if (job.map_normal_buf.len == 0)
+			else if (job.map_normal_buf.len == 0 && job.transfer_normals.len == 0)
 			{
 				job.normal_rgb[o3 + 0] = 128;
 				job.normal_rgb[o3 + 1] = 128;
@@ -812,17 +813,23 @@ fn void synth_texel_normals(
 	Vec3f* out_base,
 	Vec3f* out_cc) @private
 {
-	*out_base = job.map_normal_buf.len > 0 ? job.map_normal_buf[idx] : (Vec3f){ 0.0f, 0.0f, 1.0f };
+	Vec3f transfer_n = job.transfer_normals.len > idx ? job.transfer_normals[idx] : (Vec3f){ 0.0f, 0.0f, 1.0f };
+	bool has_tx_n = job.transfer_normals.len > idx
+		&& (math::abs(transfer_n.x) > 1e-5f || math::abs(transfer_n.y) > 1e-5f || transfer_n.z < 0.99999f);
+	Vec3f map_n = job.map_normal_buf.len > idx ? job.map_normal_buf[idx] : (Vec3f){ 0.0f, 0.0f, 1.0f };
+	bool has_map_n = job.map_normal_buf.len > idx
+		&& (math::abs(map_n.x) > 1e-5f || math::abs(map_n.y) > 1e-5f || map_n.z < 0.99999f);
+	Vec3f base_map_n = has_tx_n
+		? (has_map_n ? combine_normals_rnm(transfer_n, map_n) : transfer_n)
+		: map_n;
+	bool has_base_n = has_tx_n || has_map_n;
+	*out_base = base_map_n;
 	*out_cc = { 0.0f, 0.0f, 1.0f };
 
 	float local_scale = job.normal_scale * (job.norm_str_buf.len > 0 ? job.norm_str_buf[idx] : 1.0f);
 	bool do_base = job.height_buf.len > 0 && local_scale > 1e-6f;
 	bool do_cc = job.clearcoat_normal_rgb.len > 0 && job.normal_scale > 1e-6f;
 	if (!do_base && !do_cc) return;
-
-	Vec3f base_map_n = *out_base;
-	bool has_map_n = job.map_normal_buf.len > 0
-		&& (math::abs(base_map_n.x) > 1e-5f || math::abs(base_map_n.y) > 1e-5f || base_map_n.z < 0.99999f);
 
 	BakedMaps* maps = job.maps;
 	uint w = maps.width;
@@ -841,7 +848,7 @@ fn void synth_texel_normals(
 				Vec3f n_detail = sample_buf_normal_tile_scharr(job.detail_buf, x, y, w, h, inv_texel_m, local_scale * 1.15f);
 				n_proc = combine_normals_rnm(n_macro, n_detail);
 			}
-			*out_base = has_map_n ? combine_normals_rnm(base_map_n, n_proc) : n_proc;
+			*out_base = has_base_n ? combine_normals_rnm(base_map_n, n_proc) : n_proc;
 		}
 		if (do_cc)
 		{
@@ -914,7 +921,7 @@ fn void synth_texel_normals(
 							a, bv, c, d, inv_det, local_scale * 1.15f);
 						n_proc = combine_normals_rnm(n_macro, n_detail);
 					}
-					*out_base = has_map_n ? combine_normals_rnm(base_map_n, n_proc) : n_proc;
+					*out_base = has_base_n ? combine_normals_rnm(base_map_n, n_proc) : n_proc;
 				}
 				if (do_cc)
 				{
@@ -967,7 +974,7 @@ fn void synth_texel_normals(
 			Vec3f n_detail = gradient_to_tangent_normal(dd_dt, dd_db, local_scale * 1.15f);
 			n_proc = combine_normals_rnm(n_macro, n_detail);
 		}
-		*out_base = has_map_n ? combine_normals_rnm(base_map_n, n_proc) : n_proc;
+		*out_base = has_base_n ? combine_normals_rnm(base_map_n, n_proc) : n_proc;
 	}
 
 	if (do_cc)
@@ -986,7 +993,7 @@ fn void synth_normals_range(SynthWorkerJob* job) @private
 	sz count = (sz)w * (sz)h;
 	float inv_w = 1.0f / (float)w;
 	float inv_h = 1.0f / (float)h;
-	bool write_base = job.height_buf.len > 0 || job.map_normal_buf.len > 0;
+	bool write_base = job.height_buf.len > 0 || job.map_normal_buf.len > 0 || job.transfer_normals.len > 0;
 	bool write_cc = job.clearcoat_normal_rgb.len > 0;
 	bool local_has_cc_norm = false;
 
@@ -1414,12 +1421,16 @@ fn BakedPbrTextures synthesize_pbr_impl(
 	TexProgram* prog,
 	TexProgram*[] progs_by_mat,
 	SynthOptions opts,
-	Allocator allocator) @private
+	Allocator allocator,
+	TransferredMaps* transfer = null) @private
 {
 	uint w = maps.width;
 	uint h = maps.height;
 	sz count = (sz)w * (sz)h;
 	bool is_atlas = progs_by_mat.len > 0;
+	Vec3f[] transfer_normals = (transfer != null && transfer.has_normal && transfer.tangent_normal.len >= count)
+		? transfer.tangent_normal
+		: {};
 
 	float bump_strength = opts.bump_strength > 0.0f ? opts.bump_strength : 1.0f;
 	uint gutter_px = opts.gutter_px > 0 ? opts.gutter_px : 8;
@@ -1636,6 +1647,7 @@ fn BakedPbrTextures synthesize_pbr_impl(
 			.detail_buf = detail_buf,
 			.norm_str_buf = norm_str_buf,
 			.map_normal_buf = map_normal_buf,
+			.transfer_normals = transfer_normals,
 			.cc_bump_buf = cc_bump_buf,
 			.trans_buf = trans_buf,
 			.thick_buf = thick_buf,
@@ -1968,8 +1980,8 @@ fn BakedPbrTextures synthesize_pbr_impl(
 		foreach (&j : jobs) j.clearcoat_normal_rgb = cc_normal_rgb;
 	}
 
-	// Pass 2: synthesize tangent-space normal maps from height/normal_map/clearcoat_bump buffers + seam fallback.
-	if (any_proc || any_normal_map || need_cc_normals)
+	// Pass 2: synthesize tangent-space normal maps from height/normal_map/transfer/clearcoat_bump buffers + seam fallback.
+	if (any_proc || any_normal_map || need_cc_normals || transfer_normals.len > 0)
 	{
 		dispatch_synth_jobs(jobs, NORMALS, allocator);
 	}
@@ -2025,6 +2037,7 @@ fn BakedPbrTextures synthesize_pbr_impl(
  @param [&in] prog : "Compiled procedural PBR program"
  @param opts : "Bump strength, gutter dilation passes, and worker thread count"
  @param [&inout] allocator : "Owner allocator for returned pixel buffers"
+ @param [in] transfer : "Optional high-to-low transferred normals to compose via RNM"
  @require maps.width > 0 && maps.height > 0 : "Baked maps must have positive dimensions"
  @require maps.valid.len >= (sz)maps.width * (sz)maps.height : "Baked maps buffers incomplete"
 
@@ -2034,9 +2047,10 @@ fn BakedPbrTextures synthesize_pbr(
 	BakedMaps* maps,
 	TexProgram* prog,
 	SynthOptions opts = {},
-	Allocator allocator = mem)
+	Allocator allocator = mem,
+	TransferredMaps* transfer = null)
 {
-	return synthesize_pbr_impl(maps, prog, {}, opts, allocator);
+	return synthesize_pbr_impl(maps, prog, {}, opts, allocator, transfer);
 }
 
 <*
@@ -2052,6 +2066,7 @@ fn BakedPbrTextures synthesize_pbr(
  @param [&in] fallback_prog : "Fallback shader used when a texel's material slot has no entry"
  @param opts : "Bump strength, gutter dilation, thread count, and dielectric AO options"
  @param [&inout] allocator : "Owner allocator for returned pixel buffers"
+ @param [in] transfer : "Optional high-to-low transferred normals to compose via RNM"
  @require maps.width > 0 && maps.height > 0 : "Baked maps must have positive dimensions"
  @require maps.valid.len >= (sz)maps.width * (sz)maps.height : "Baked maps buffers incomplete"
  @require maps.mat_id.len >= (sz)maps.width * (sz)maps.height : "Baked maps missing mat_id buffer"
@@ -2064,9 +2079,10 @@ fn BakedPbrTextures synthesize_pbr_atlas(
 	TexProgram*[] progs_by_mat,
 	TexProgram* fallback_prog,
 	SynthOptions opts = {},
-	Allocator allocator = mem)
+	Allocator allocator = mem,
+	TransferredMaps* transfer = null)
 {
-	return synthesize_pbr_impl(maps, fallback_prog, progs_by_mat, opts, allocator);
+	return synthesize_pbr_impl(maps, fallback_prog, progs_by_mat, opts, allocator, transfer);
 }
 
 <*

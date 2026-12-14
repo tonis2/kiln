@@ -979,6 +979,113 @@ fn List {UndirectedEdge} select_edges(PolyMesh* m, EdgeSelector sel, Allocator a
 	return out;
 }
 
+fn void select_face_boundary_edges_into(
+	PolyMesh* m,
+	FaceSelector faces,
+	List {UndirectedEdge}* out) @local
+{
+	sz face_count = m.faces.len();
+	List {sz} matched_faces = select_faces(m, faces, tmem);
+	if (matched_faces.len() == 0) return;
+
+	bool[] face_mask = alloc::new_array(tmem, bool, face_count);
+	foreach (fi : matched_faces)
+	{
+		if (fi >= 0 && fi < face_count) face_mask[fi] = true;
+	}
+
+	Vec3d[] fnormals = alloc::new_array(tmem, Vec3d, face_count);
+	for (sz fi = 0; fi < face_count; fi++) fnormals[fi] = m.face_normal(fi);
+
+	List {UndirectedEdge} all;
+	all.tinit(m.face_verts.len() / 2 + 8);
+	extract_edges_into(m, fnormals, &all);
+
+	bool has_non_manifold = false;
+	foreach (e : all)
+	{
+		if (e.is_non_manifold)
+		{
+			has_non_manifold = true;
+			break;
+		}
+	}
+
+	HashMap {ulong, char} nm_state;
+	if (has_non_manifold)
+	{
+		nm_state.tinit(m.face_verts.len() + 16);
+		for (sz fi = 0; fi < face_count; fi++)
+		{
+			uint[] loop = m.face_indices(fi);
+			if (loop.len < 2) continue;
+			char bit = face_mask[fi] ? (char)1 : (char)2;
+			for (sz k = 0; k < loop.len; k++)
+			{
+				uint v0 = loop[k];
+				uint v1 = loop[(k + 1) % loop.len];
+				if (v0 == v1) continue;
+				uint a = v0 < v1 ? v0 : v1;
+				uint b = v0 < v1 ? v1 : v0;
+				ulong key = sel_edge_key(a, b);
+				nm_state[key] = (nm_state[key] ?? (char)0) | bit;
+			}
+		}
+	}
+
+	foreach (e : all)
+	{
+		if (e.is_non_manifold)
+		{
+			if ((nm_state[sel_edge_key(e.a, e.b)] ?? (char)0) == (char)3) out.push(e);
+			continue;
+		}
+		bool a_hit = face_mask[e.face_a];
+		if (e.is_boundary)
+		{
+			if (a_hit) out.push(e);
+			continue;
+		}
+		bool b_hit = e.face_b >= 0 && face_mask[e.face_b];
+		if (a_hit != b_hit) out.push(e);
+	}
+}
+
+<*
+ Select every undirected perimeter edge of faces in `m` matching `faces`.
+
+ Includes every edge where at least one incident face matches `faces`, and either the edge
+ is an open mesh boundary (`is_boundary`) or another incident face does not match `faces`.
+
+ @param [&in] m : "Mesh to inspect"
+ @param faces : "Face selector defining the target face island or region"
+ @param [&inout] allocator : "Allocator for the returned edge list"
+
+ @return "Owned list of boundary/perimeter undirected edges; caller frees"
+*>
+fn List {UndirectedEdge} select_face_boundary_edges(
+	PolyMesh* m,
+	FaceSelector faces,
+	Allocator allocator = mem)
+{
+	List {UndirectedEdge} out;
+	out.init(allocator);
+	if (m.faces.len() == 0 || m.verts.len() == 0) return out;
+
+	if (allocator == tmem)
+	{
+		select_face_boundary_edges_into(m, faces, &out);
+	}
+	else
+	{
+		@pool()
+		{
+			select_face_boundary_edges_into(m, faces, &out);
+		};
+	}
+	return out;
+}
+
 <*
  Assign material slot `mat` to all faces in `m` matched by `sel`.
 

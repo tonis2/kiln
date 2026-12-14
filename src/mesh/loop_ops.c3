@@ -851,6 +851,38 @@ fn PolyMesh? loop_cut_single_pass(
 		}
 	}
 
+	if (src.edge_creases.len() > 0)
+	{
+		LoopEdge[] edge_slice = edges.array_view();
+		src.edge_creases.@each_entry(; entry)
+		{
+			uint a = (uint)(entry.key >> 32);
+			uint b = (uint)entry.key;
+			double w = entry.value;
+			if (w > 0.0 && a != b && a < vert_count && b < vert_count)
+			{
+				bool handled_split = false;
+				if (try ei = edge_map[loop_edge_key(a, b)])
+				{
+					LoopEdge* e = &edge_slice[ei];
+					if (e.split)
+					{
+						uint prev = e.split_a;
+						for (int k = 0; k < cuts; k++)
+						{
+							uint mid = sv_slice[e.split_off + k];
+							out.set_edge_crease(prev, mid, w);
+							prev = mid;
+						}
+						out.set_edge_crease(prev, e.split_b, w);
+						handled_split = true;
+					}
+				}
+				if (!handled_split) out.set_edge_crease(a, b, w);
+			}
+		};
+	}
+
 	return out;
 }
 

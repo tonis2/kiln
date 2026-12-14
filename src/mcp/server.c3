@@ -62,10 +62,19 @@ const String SCHEMA_EVAL @private =
 	`"code":{"type":"string","description":"The .kiln script or incremental statements to execute."},`
 	`"source":{"type":"string","description":"Alias of code."},`
 	`"preview":{"type":"boolean","description":"Render and attach a studio preview PNG when visible parts exist (default true)."},`
-	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Preview camera preset (default quad)."},`
+	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top","ring"],"description":"Preview camera preset (default quad; 'ring' renders an 8-angle 360-deg contact sheet)."},`
 	`"width":{"type":"integer","description":"Preview width in pixels, clamped to 64..2048 (default 512)."},`
 	`"height":{"type":"integer","description":"Preview height in pixels, clamped to 64..2048 (default 512)."},`
 	`"wireframe":{"type":"boolean","description":"Overlay triangle wireframe edges on the preview (default false)."},`
+	`"cam_yaw":{"type":"number","description":"Debug camera orbit azimuth in degrees (0=+Z front, 90=+X right). Defaults view to 'iso' when view omitted."},`
+	`"cam_pitch":{"type":"number","description":"Debug camera orbit elevation in degrees (-85..85). Defaults view to 'iso' when view omitted."},`
+	`"cam_zoom":{"type":"number","description":"Framing zoom multiplier (> 0; 2.0 frames 2x tighter)."},`
+	`"cam_dist":{"type":"number","description":"Explicit camera distance / ortho span in meters (> 0)."},`
+	`"cam_pos":{"type":"string","description":"Explicit world camera eye position 'x,y,z' in meters. Defaults view to 'iso' when view omitted."},`
+	`"cam_target":{"type":"string","description":"Explicit world look-at target 'x,y,z' in meters."},`
+	`"cam_perspective":{"type":"boolean","description":"Override camera projection (true=perspective, false=orthographic)."},`
+	`"cam_fov":{"type":"number","description":"Perspective vertical FOV in degrees (10..120)."},`
+	`"focus":{"type":"string","description":"Auto-framing target: scene part name, region tag expression, or 'x,y,z[:r]'."},`
 	`"export_path":{"type":"string","description":"Optional .glb path to export immediately when eval succeeds."},`
 	`"merge":{"type":"boolean","description":"Merge all visible parts into one glTF mesh/node when exporting (default false)."},`
 	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
@@ -79,7 +88,7 @@ const String SCHEMA_EVAL @private =
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
 	`"edge_width":{"type":"number","description":"Sharp edge_wear/cavity falloff width in meters (0 = auto 3.5% bbox diag capped per feature, > 0 = explicit width)."},`
-	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness"],"description":"Preview output channel (default shaded; non-shaded channels auto-bake)."},`
+	`"channel":{"type":"string","enum":["shaded","clay","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness"],"description":"Preview output channel (default shaded; 'clay' renders unbaked matcap; PBR channels auto-bake)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps (albedo, orm, normal, emissive)."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
 	`"textures":{"type":"string","enum":["png","ktx2","uastc","etc1s"],"description":"Embedded glTF texture format when baking (default png; ktx2 uses ETC1S for color/emissive and UASTC for normal/ORM)."},`
@@ -105,13 +114,22 @@ const String SCHEMA_EXPORT @private =
 	`"lods":{"type":"integer","description":"Number of LOD levels to export (0 or 1 = LOD0 only; 2..8 emits <name>_LOD0.._LOD{N-1} sharing LOD0 textures, default 0)."},`
 	`"lod_ratio":{"type":"number","description":"Per-step triangle retention ratio between consecutive LOD levels in 0.05..0.95 (default 0.5)."},`
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
-	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top"],"description":"Camera preset for preview_path (default quad)."},`
+	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top","ring"],"description":"Camera preset for preview_path (default quad; 'ring' renders an 8-angle 360-deg contact sheet)."},`
+	`"cam_yaw":{"type":"number","description":"Debug camera orbit azimuth in degrees (0=+Z front, 90=+X right). Defaults view to 'iso' when view omitted."},`
+	`"cam_pitch":{"type":"number","description":"Debug camera orbit elevation in degrees (-85..85). Defaults view to 'iso' when view omitted."},`
+	`"cam_zoom":{"type":"number","description":"Framing zoom multiplier (> 0; 2.0 frames 2x tighter)."},`
+	`"cam_dist":{"type":"number","description":"Explicit camera distance / ortho span in meters (> 0)."},`
+	`"cam_pos":{"type":"string","description":"Explicit world camera eye position 'x,y,z' in meters. Defaults view to 'iso' when view omitted."},`
+	`"cam_target":{"type":"string","description":"Explicit world look-at target 'x,y,z' in meters."},`
+	`"cam_perspective":{"type":"boolean","description":"Override camera projection (true=perspective, false=orthographic)."},`
+	`"cam_fov":{"type":"number","description":"Perspective vertical FOV in degrees (10..120)."},`
+	`"focus":{"type":"string","description":"Auto-framing target: scene part name, region tag expression, or 'x,y,z[:r]'."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 exports flat materials, default 0)."},`
 	`"atlas":{"type":"boolean","description":"Pack all materials (and visible parts) into one shared UV atlas and single glTF material (default false)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
 	`"edge_width":{"type":"number","description":"Sharp edge_wear/cavity falloff width in meters (0 = auto 3.5% bbox diag capped per feature, > 0 = explicit width)."},`
-	`"channel":{"type":"string","enum":["shaded","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness"],"description":"Preview channel for preview_path (default shaded)."},`
+	`"channel":{"type":"string","enum":["shaded","clay","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness"],"description":"Preview channel for preview_path (default shaded; 'clay' renders unbaked matcap)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps alongside the .glb."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
 	`"textures":{"type":"string","enum":["png","ktx2","uastc","etc1s"],"description":"Embedded glTF texture format when baking (default png; ktx2 uses ETC1S for color/emissive and UASTC for normal/ORM)."},`
@@ -375,6 +393,108 @@ fn String? opt_string(Object* args, String key, String fallback, DString* detail
 		return TOOL_BAD_ARGS~;
 	}
 	return val;
+}
+
+fn bool has_non_null_arg(Object* args, String key) @private
+{
+	if (args == null || !args.has_key(key)) return false;
+	if (try obj = args.get(key))
+	{
+		return !obj.is_null();
+	}
+	return false;
+}
+
+fn void? parse_preview_camera_args(
+	Object* args,
+	preview::PreviewOptions* opts,
+	bool* out_has_explicit_cam,
+	DString* detail) @private
+{
+	*out_has_explicit_cam = false;
+	if (args == null) return;
+
+	if (has_non_null_arg(args, "cam_yaw"))
+	{
+		double v = opt_float(args, "cam_yaw", 0.0, detail)!;
+		if (!math::is_finite(v) || !math::is_finite((float)v))
+		{
+			detail.append_string("`cam_yaw` must be a finite number");
+			return TOOL_BAD_ARGS~;
+		}
+		opts.has_cam_yaw = true;
+		opts.cam_yaw_deg = (float)v;
+		*out_has_explicit_cam = true;
+	}
+	if (has_non_null_arg(args, "cam_pitch"))
+	{
+		double v = opt_float(args, "cam_pitch", 0.0, detail)!;
+		if (!math::is_finite(v) || !math::is_finite((float)v))
+		{
+			detail.append_string("`cam_pitch` must be a finite number");
+			return TOOL_BAD_ARGS~;
+		}
+		opts.has_cam_pitch = true;
+		opts.cam_pitch_deg = (float)v;
+		*out_has_explicit_cam = true;
+	}
+	if (has_non_null_arg(args, "cam_zoom"))
+	{
+		double v = opt_float(args, "cam_zoom", 1.0, detail)!;
+		if (!math::is_finite(v) || v <= 0.0 || !math::is_finite((float)v))
+		{
+			detail.append_string("`cam_zoom` must be a positive number");
+			return TOOL_BAD_ARGS~;
+		}
+		opts.cam_zoom = (float)v;
+	}
+	if (has_non_null_arg(args, "cam_dist"))
+	{
+		double v = opt_float(args, "cam_dist", 0.0, detail)!;
+		if (!math::is_finite(v) || v <= 0.0 || !math::is_finite((float)v))
+		{
+			detail.append_string("`cam_dist` must be a positive number");
+			return TOOL_BAD_ARGS~;
+		}
+		opts.cam_dist = (float)v;
+	}
+	String cam_pos_str = opt_string(args, "cam_pos", "", detail)!;
+	if (cam_pos_str.len > 0)
+	{
+		if (!preview::parse_vec3f_csv(cam_pos_str, &opts.cam_pos))
+		{
+			detail.appendf("invalid `cam_pos` `%s`: expected 'x,y,z'", cam_pos_str);
+			return TOOL_BAD_ARGS~;
+		}
+		opts.has_cam_pos = true;
+		*out_has_explicit_cam = true;
+	}
+	String cam_target_str = opt_string(args, "cam_target", "", detail)!;
+	if (cam_target_str.len > 0)
+	{
+		if (!preview::parse_vec3f_csv(cam_target_str, &opts.cam_target))
+		{
+			detail.appendf("invalid `cam_target` `%s`: expected 'x,y,z'", cam_target_str);
+			return TOOL_BAD_ARGS~;
+		}
+		opts.has_cam_target = true;
+	}
+	if (has_non_null_arg(args, "cam_perspective"))
+	{
+		opts.cam_perspective = opt_bool(args, "cam_perspective", true, detail)!;
+		opts.has_proj_override = true;
+	}
+	if (has_non_null_arg(args, "cam_fov"))
+	{
+		double v = opt_float(args, "cam_fov", 26.0, detail)!;
+		if (!math::is_finite(v) || v <= 0.0 || v >= 180.0 || !math::is_finite((float)v))
+		{
+			detail.append_string("`cam_fov` must be a finite angle in (0, 180)");
+			return TOOL_BAD_ARGS~;
+		}
+		opts.cam_fov_deg = (float)v;
+	}
+	opts.focus = opt_string(args, "focus", "", detail)!;
 }
 
 fn bool has_parent_segment(String raw) @private
@@ -927,6 +1047,13 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	String preset_str = opt_string(args, "preset", "", detail)!;
 	String textures_str = opt_string(args, "textures", "png", detail)!;
 	int ktx_quality = opt_int(args, "ktx_quality", 90, detail)!;
+	preview::PreviewOptions preview_opts = {};
+	bool has_explicit_cam = false;
+	parse_preview_camera_args(args, &preview_opts, &has_explicit_cam, detail)!;
+	if (!has_non_null_arg(args, "view") && has_explicit_cam)
+	{
+		view_str = "iso";
+	}
 
 	glb::ColliderMode? parsed_collider = glb::parse_collider_mode(collider_str);
 	if (catch parsed_collider)
@@ -949,13 +1076,13 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	PreviewView? parsed_view = preview::parse_view(view_str);
 	if (catch parsed_view)
 	{
-		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, or top", view_str);
+		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, top, or ring", view_str);
 		return TOOL_BAD_ARGS~;
 	}
 	PreviewChannel? parsed_channel = preview::parse_channel(channel_str);
 	if (catch parsed_channel)
 	{
-		detail.appendf("invalid channel `%s`: expected shaded, albedo, normal, roughness, metallic, ao, or uv", channel_str);
+		detail.appendf("invalid channel `%s`: expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, or thickness", channel_str);
 		return TOOL_BAD_ARGS~;
 	}
 	if (width <= 0 || height <= 0)
@@ -1034,10 +1161,15 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	bool has_baked = false;
 	defer if (has_baked) baked.free();
 
-	bool need_bake = (bake_res > 0) || single_atlas || (parsed_channel != SHADED) || (resolved_maps_dir.len > 0) || has_override;
+	bool need_bake = (bake_res > 0)
+		|| single_atlas
+		|| (parsed_channel != SHADED && parsed_channel != CLAY)
+		|| (resolved_maps_dir.len > 0)
+		|| has_override
+		|| host.evaluator.scene.has_bake_sources();
 	if (need_bake && scene_has_visible_geometry(&host.evaluator.scene) && (res.ok || want_preview))
 	{
-		uint eff_res = bake_res > 0 ? (uint)bake_res : (single_atlas ? tex::DEFAULT_BAKE_RES : 256);
+		uint eff_res = bake_res > 0 ? (uint)bake_res : ((single_atlas || host.evaluator.scene.has_bake_sources()) ? tex::DEFAULT_BAKE_RES : 256);
 		actual_baked_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
 		tex::SceneBakeOptions bake_opts = {
 			.bake = {
@@ -1245,21 +1377,29 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 			preview_scene = &preview_culled;
 		}
 
+		preview_opts.view = parsed_view;
+		preview_opts.width = (uint)width;
+		preview_opts.height = (uint)height;
+		preview_opts.wireframe = wireframe;
+		preview_opts.baked = has_baked ? &baked : null;
+		preview_opts.channel = parsed_channel;
+
 		char[]? png_bytes = preview::render_scene_png(
 			preview_scene,
-			{
-				.view = parsed_view,
-				.width = (uint)width,
-				.height = (uint)height,
-				.wireframe = wireframe,
-				.baked = has_baked ? &baked : null,
-				.channel = parsed_channel,
-			},
+			preview_opts,
 			tmem
 		);
-		if (try bytes = png_bytes)
+		if (catch err = png_bytes)
 		{
-			b64_png = base64::tencode(bytes);
+			if (res.ok && err == preview::RENDER_INVALID_FOCUS)
+			{
+				detail.appendf("invalid focus `%s`", preview_opts.focus);
+				return TOOL_BAD_ARGS~;
+			}
+		}
+		else
+		{
+			b64_png = base64::tencode(png_bytes);
 		}
 	}
 
@@ -1346,6 +1486,13 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	String preset_str = opt_string(args, "preset", "", detail)!;
 	String textures_str = opt_string(args, "textures", "png", detail)!;
 	int ktx_quality = opt_int(args, "ktx_quality", 90, detail)!;
+	preview::PreviewOptions preview_opts = {};
+	bool has_explicit_cam = false;
+	parse_preview_camera_args(args, &preview_opts, &has_explicit_cam, detail)!;
+	if (!has_non_null_arg(args, "view") && has_explicit_cam)
+	{
+		view_str = "iso";
+	}
 
 	glb::ColliderMode? parsed_collider = glb::parse_collider_mode(collider_str);
 	if (catch parsed_collider)
@@ -1368,13 +1515,13 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	PreviewView? parsed_view = preview::parse_view(view_str);
 	if (catch parsed_view)
 	{
-		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, or top", view_str);
+		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, top, or ring", view_str);
 		return TOOL_BAD_ARGS~;
 	}
 	PreviewChannel? parsed_channel = preview::parse_channel(channel_str);
 	if (catch parsed_channel)
 	{
-		detail.appendf("invalid channel `%s`: expected shaded, albedo, normal, roughness, metallic, ao, or uv", channel_str);
+		detail.appendf("invalid channel `%s`: expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, or thickness", channel_str);
 		return TOOL_BAD_ARGS~;
 	}
 	if (bake_res < 0)
@@ -1444,10 +1591,11 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 		|| single_atlas
 		|| (resolved_maps_dir.len > 0)
 		|| has_override
-		|| (resolved_preview.len > 0 && parsed_channel != SHADED);
+		|| host.evaluator.scene.has_bake_sources()
+		|| (resolved_preview.len > 0 && parsed_channel != SHADED && parsed_channel != CLAY);
 	if (need_bake)
 	{
-		uint eff_res = bake_res > 0 ? (uint)bake_res : (single_atlas ? tex::DEFAULT_BAKE_RES : 256);
+		uint eff_res = bake_res > 0 ? (uint)bake_res : ((single_atlas || host.evaluator.scene.has_bake_sources()) ? tex::DEFAULT_BAKE_RES : 256);
 		actual_baked_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
 		tex::SceneBakeOptions bake_opts = {
 			.bake = {
@@ -1548,15 +1696,15 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 			preview_scene = &preview_culled;
 		}
 
+		preview_opts.view = parsed_view;
+		preview_opts.part_name = part_name;
+		preview_opts.baked = has_baked ? &baked : null;
+		preview_opts.channel = parsed_channel;
+
 		if (catch err = preview::render_scene_to_file(
 			preview_scene,
 			resolved_preview,
-			{
-				.view = parsed_view,
-				.part_name = part_name,
-				.baked = has_baked ? &baked : null,
-				.channel = parsed_channel,
-			}
+			preview_opts
 		))
 		{
 			detail.appendf("preview render to `%s` failed: %s", resolved_preview, err);

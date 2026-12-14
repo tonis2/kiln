@@ -34,12 +34,12 @@ const uint MAX_BAKE_RES = 4096;
 <* Default bake resolution when `BakeOptions.res == 0`. *>
 const uint DEFAULT_BAKE_RES = 512;
 
-const uint DEFAULT_AO_SAMPLES @local = 32;
+const uint DEFAULT_AO_SAMPLES @private = 32;
 const uint DEFAULT_THICKNESS_SAMPLES @local = 16;
 const float DEFAULT_SHARP_ANGLE_DEG @local = 35.0f;
-const uint DEFAULT_GUTTER_PX @local = 8;
+const uint DEFAULT_GUTTER_PX @private = 8;
 const float GOLDEN_ANGLE @local = 2.399963229728653f;
-const float BARY_EPS @local = -1e-5f;
+const float BARY_EPS @private = -1e-5f;
 const sz FLAT_EDGE_LIMIT @local = 16;
 const int MAX_EDGE_GRID_DIM @local = 16;
 const sz MAX_CONTACT_TRIS @local = 16;
@@ -83,7 +83,7 @@ struct BakeOccluder
 	collision::TriBVH* bvh;          // ray-query BVH (null if geometry is empty)
 }
 
-struct EdgeSegment @local
+struct EdgeSegment @private
 {
 	Vec3f a;
 	Vec3f ab;
@@ -97,7 +97,7 @@ struct EdgeSegment @local
 	float w1; // falloff distance in meters on face_b (n1) side
 }
 
-struct EdgeAccel @local
+struct EdgeAccel @private
 {
 	Allocator allocator;
 	EdgeSegment[] segs;
@@ -112,7 +112,7 @@ struct EdgeAccel @local
 	bool has_grid;
 }
 
-struct AoResult @local
+struct AoResult @private
 {
 	float ao;
 	float contact_ao;
@@ -134,7 +134,7 @@ struct BakeWorkerCtx @local
 	float thickness_radius;
 }
 
-fn uint resolve_res(uint res) @local @inline
+fn uint resolve_res(uint res) @private @inline
 {
 	if (res == 0) return DEFAULT_BAKE_RES;
 	return math::clamp(res, MIN_BAKE_RES, MAX_BAKE_RES);
@@ -146,19 +146,19 @@ fn uint resolve_ao_samples(BakeOptions opts) @local @inline
 	return opts.ao_samples == 0 ? DEFAULT_AO_SAMPLES : opts.ao_samples;
 }
 
-fn float resolve_sharp_deg(float deg) @local @inline
+fn float resolve_sharp_deg(float deg) @private @inline
 {
 	if (deg <= 0.0f) return DEFAULT_SHARP_ANGLE_DEG;
 	return math::clamp(deg, 0.01f, 180.0f);
 }
 
-fn uint resolve_gutter(BakeOptions opts) @local @inline
+fn uint resolve_gutter(BakeOptions opts) @private @inline
 {
 	if (opts.no_dilation) return 0;
 	return opts.gutter_px == 0 ? DEFAULT_GUTTER_PX : opts.gutter_px;
 }
 
-fn uint resolve_threads(uint requested, uint res) @local
+fn uint resolve_threads(uint requested, uint res) @private
 {
 	uint count = requested;
 	if (count == 0)
@@ -173,19 +173,19 @@ fn uint resolve_threads(uint requested, uint res) @local
 	return math::clamp(count, 1u, res);
 }
 
-fn void hash_u64(ulong* h, ulong v) @local @inline
+fn void hash_u64(ulong* h, ulong v) @private @inline
 {
 	*h ^= v;
 	*h *= 0x100000001b3;
 }
 
-fn void hash_f32(ulong* h, float v) @local @inline
+fn void hash_f32(ulong* h, float v) @private @inline
 {
 	float norm = v == 0.0f ? 0.0f : v;
 	hash_u64(h, (ulong)bitcast(norm, uint));
 }
 
-fn void hash_f64(ulong* h, double v) @local @inline
+fn void hash_f64(ulong* h, double v) @private @inline
 {
 	double norm = v == 0.0 ? 0.0 : v;
 	hash_u64(h, bitcast(norm, ulong));
@@ -254,7 +254,7 @@ fn ulong compute_mesh_bake_hash(mesh::PolyMesh* m, BakeOptions opts = {})
 	return kmath::splitmix64(h);
 }
 
-fn Vec4f orthonormal_tangent(Vec3f n) @local @inline
+fn Vec4f orthonormal_tangent(Vec3f n) @private @inline
 {
 	Vec3f ref_axis = math::abs(n.y) < 0.99f ? (Vec3f){ 0.0f, 1.0f, 0.0f } : (Vec3f){ 1.0f, 0.0f, 0.0f };
 	Vec3f t = kmath::vec3f_safe_norm(ref_axis.cross(n));
@@ -270,12 +270,12 @@ fn Vec3f compute_bbox_norm(Vec3f wp, Vec3f bbox_min, Vec3f bbox_size) @local @in
 	return { bx, by, bz };
 }
 
-fn float edge_fn_2d(Vec2f a, Vec2f b, Vec2f p) @local @inline
+fn float edge_fn_2d(Vec2f a, Vec2f b, Vec2f p) @private @inline
 {
 	return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
 }
 
-fn ulong weld_cell_key(long ix, long iy, long iz) @local @inline
+fn ulong weld_cell_key(long ix, long iy, long iz) @private @inline
 {
 	ulong hx = (ulong)ix * 73856093;
 	ulong hy = (ulong)iy * 19349663;
@@ -291,7 +291,7 @@ fn sz lookup_welded_vert(
 	float eps_sq,
 	HashMap {ulong, sz}* cell_head,
 	List {Vec3f}* welded_pos,
-	List {sz}* vert_next) @local
+	List {sz}* vert_next) @private
 {
 	for (long dx = -1; dx <= 1; dx++)
 	{
@@ -316,7 +316,7 @@ fn sz lookup_welded_vert(
 	return -1;
 }
 
-fn float corner_angle_rad(Vec3f a, Vec3f b, Vec3f c) @local @inline
+fn float corner_angle_rad(Vec3f a, Vec3f b, Vec3f c) @private @inline
 {
 	Vec3f e1 = kmath::vec3f_safe_norm(b - a);
 	Vec3f e2 = kmath::vec3f_safe_norm(c - a);
@@ -411,7 +411,7 @@ fn void compute_corner_curvatures(
 	mesh::TriMesh* target_tri,
 	float avg_bbox,
 	float sharp_deg,
-	float[] corner_curv) @local => @pool()
+	float[] corner_curv) @private => @pool()
 {
 	sz pos_count = target_tri.positions.len();
 	sz tri_count = target_tri.indices.len() / 3;
@@ -1151,7 +1151,7 @@ fn void extract_sharp_edge_accels(
 	bool cap_by_feature,
 	EdgeAccel* convex_out,
 	EdgeAccel* concave_out,
-	Allocator allocator) @local
+	Allocator allocator) @private
 {
 	*convex_out = {};
 	*concave_out = {};
@@ -1308,6 +1308,25 @@ fn void collect_occluder_group(
 	}
 }
 
+fn void collect_occluder_scene(
+	mesh::Scene* occluder_scene,
+	sz exclude_part_idx,
+	List {Vec3f}* verts,
+	List {collision::Triangle}* tris) @local
+{
+	Mat4d ident = kmath::mat4d_identity();
+	foreach (pi, &part : occluder_scene.parts)
+	{
+		if (part.hidden || pi == exclude_part_idx) continue;
+		collect_occluder_polymesh(&part.mesh, ident, false, verts, tris);
+	}
+	foreach (&grp : occluder_scene.groups)
+	{
+		if (grp.hidden) continue;
+		collect_occluder_group(&grp.group, ident, verts, tris);
+	}
+}
+
 fn void collect_occluder_mesh(
 	mesh::TriMesh* target_tri,
 	Vec3f pivot_f,
@@ -1317,17 +1336,7 @@ fn void collect_occluder_mesh(
 {
 	if (occluder_scene != null)
 	{
-		Mat4d ident = kmath::mat4d_identity();
-		foreach (&part : occluder_scene.parts)
-		{
-			if (part.hidden) continue;
-			collect_occluder_polymesh(&part.mesh, ident, false, verts, tris);
-		}
-		foreach (&grp : occluder_scene.groups)
-		{
-			if (grp.hidden) continue;
-			collect_occluder_group(&grp.group, ident, verts, tris);
-		}
+		collect_occluder_scene(occluder_scene, -1, verts, tris);
 		return;
 	}
 
@@ -1370,6 +1379,35 @@ fn void BakeOccluder.init(
 	self.verts.init(allocator);
 	self.tris.init(allocator);
 	collect_occluder_mesh(fallback_tri, pivot, occluder_scene, &self.verts, &self.tris);
+	if (self.tris.len() > 0)
+	{
+		self.bvh = collision::create_tri_bvh(self.verts.entries, self.tris.entries, self.tris.len(), allocator);
+	}
+}
+
+<*
+ Build a `TriBVH` occluder from all visible parts and groups in `occluder_scene` except
+ `exclude_part_idx` (pass `-1` to include every visible part).
+
+ @param [&inout] self : "Occluder container to initialize"
+ @param [in] occluder_scene : "Optional scene providing cross-part occluder geometry"
+ @param exclude_part_idx : "Part index to exclude so low-poly cages do not self-occlude transfer AO"
+ @param [&inout] allocator : "Owner allocator for BVH buffers"
+*>
+fn void BakeOccluder.init_excluding_part(
+	&self,
+	mesh::Scene* occluder_scene,
+	sz exclude_part_idx,
+	Allocator allocator = mem)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.verts.init(allocator);
+	self.tris.init(allocator);
+	if (occluder_scene != null)
+	{
+		collect_occluder_scene(occluder_scene, exclude_part_idx, &self.verts, &self.tris);
+	}
 	if (self.tris.len() > 0)
 	{
 		self.bvh = collision::create_tri_bvh(self.verts.entries, self.tris.entries, self.tris.len(), allocator);
@@ -1433,7 +1471,8 @@ fn AoResult compute_texel_ao(
 	uint y,
 	uint samples,
 	float ao_radius,
-	float bias) @local
+	float bias,
+	collision::TriBVH* extra_bvh = null) @private
 {
 	Vec3f up = math::abs(n.y) < 0.99f ? (Vec3f){ 0.0f, 1.0f, 0.0f } : (Vec3f){ 1.0f, 0.0f, 0.0f };
 	Vec3f b1 = kmath::vec3f_safe_norm(up.cross(n));
@@ -1456,6 +1495,13 @@ fn AoResult compute_texel_ao(
 	{
 		try_collect_contact_tri(tri, pos, n, contact_rad_sq, back_tol, contact_tris[..], &contact_count);
 	};
+	if (extra_bvh != null)
+	{
+		extra_bvh.@foreach_triangle(probe_box; collision::TriangleVerts tri)
+		{
+			try_collect_contact_tri(tri, pos, n, contact_rad_sq, back_tol, contact_tris[..], &contact_count);
+		};
+	}
 
 	float rot = texel_rot_angle(x, y);
 	Vec3f ray_origin = pos + n * bias;
@@ -1505,6 +1551,15 @@ fn AoResult compute_texel_ao(
 			{
 				best_dist = hit.depth;
 				hit_any = true;
+			}
+			if (extra_bvh != null)
+			{
+				collision::HitInfo e_hit = extra_bvh.ray_intersects(ray);
+				if (e_hit.collided && e_hit.depth > min_hit && e_hit.depth < best_dist)
+				{
+					best_dist = e_hit.depth;
+					hit_any = true;
+				}
 			}
 		}
 
@@ -1649,7 +1704,7 @@ fn int bake_worker_entry(void* arg) @local
 	return 0;
 }
 
-fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @local
+fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @private
 {
 	if (passes == 0) return;
 
@@ -1795,7 +1850,7 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @lo
 	}
 }
 
-fn void? validate_bake_inputs(mesh::TriMesh* target_tri, BakeOptions opts) @local
+fn void? validate_bake_inputs(mesh::TriMesh* target_tri, BakeOptions opts) @private
 {
 	if (!math::is_finite(opts.ao_radius)
 		|| !math::is_finite(opts.thickness_radius)

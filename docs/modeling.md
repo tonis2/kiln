@@ -14,10 +14,11 @@ All polygon modeling in `kiln` runs in double precision (`Vec3d`) and maintains 
 | `torus(major, minor, major_segs=32, minor_segs=16, axis=y)` | Torus ring |
 | `capsule(r, h, segs=24, rings=8, axis=y)` | Cylinder capped with hemispheres |
 | `plane(w, d, segs_x=1, segs_z=1)` | Open quad grid in the XZ plane |
-| `load(path, weld=true, node="")` | Import `.glb`/`.gltf` mesh + PBR materials into a `PolyMesh` |
+| `load(path, scale=1.0, weld=true, weld_eps=1e-6, center=false, ground=false, groups_as_tags=true, import_materials=true, node="")` | Import `.obj`, `.glb`, or `.gltf` into a `PolyMesh` preserving quads/n-gons, UVs, materials, and OBJ `g`/`o` region tags (`import_mesh` alias) |
 
 ```python
 prop = load("base.glb") | scale(1.2) | bevel(sharp, 0.01)
+body = import_mesh("artist_base.obj", scale=1.0, center=true, ground=true) | transfer_tags(humanoid_base())
 ```
 
 ## Transforms & Assembly
@@ -75,13 +76,15 @@ branch = skin_tree([
 | `bisect(normal=(0, 1, 0), offset=0, clear_inner=false, cap=true)` | Planar slice with optional watertight cap |
 | `loop_cut(at, dir=(0, 1, 0), cuts=1, slide=0.0, smooth=true, mirror_x=false, faces=all)` | Blender `Ctrl+R` edge-ring loop insertion across quad rings (watertight even across non-quad terminations; `smooth=true` uses Catmull-Rom curvature) |
 | `subsurf(levels=1, crease=false, angle=45.0)` | Catmull-Clark subdivision (`crease=true` keeps edges `>= angle` sharp; explicit weights from `crease()` are always honored) |
-| `crease(edges=all, weight=1.0, faces=all)` | Set explicit Catmull-Clark edge crease weights in `[0, 1]` on edges matching an edge selector, optionally filtered to edges incident to selected faces (`weight=0` clears) |
+| `crease(edges=all, weight=1.0, faces=all, boundary_of=...)` | Set explicit Catmull-Clark edge crease weights in `[0, 1]` on matching edges or perimeter edges (`boundary_of(faces)` / `boundary_of=sel`; `weight=0` clears); creases `>= 0.5` also split shading normals on bake/export |
 | `subdivide(levels=1)` | Linear midpoint/centroid quad subdivision (`0..4` levels) |
 | `cull_contacts([other], [eps=0.002])` | Drop faces 100% covered by flush opposite-facing opaque faces of `other` (mesh, part name, or list) or disconnected internal shells |
 | `cull_under(garments, max_depth=0.045, keep_rim=1)` | Strip unseen body skin faces occluded underneath opaque `garments` (mesh, part name, or list) while keeping `keep_rim` overlap rings and capping holes watertight |
 | `tag(name, faces=all)` | Assign a semantic face region tag (`region()` alias; clear with `""`) selectable via `by_tag(pattern_or_list)` (`by_region()` alias) |
+| `transfer_tags(source, max_dist=0.0, normalize_bounds=true)` | Spatial nearest-triangle transfer of `RegionId` face tags from `source` mesh or part onto target faces |
 | `extract(faces=all, offset=0.006, thickness=0.004, border_smooth=2, flare=0.0, solid=true)` | Extract and solidify a surface-conforming garment/armor shell from selected faces (`region=`/`tag=` shorthand supported) |
-| `shrinkwrap(target, offset=0.004, mode="nearest\|normal", faces=all, blend=1.0)` | Conform vertices onto a target mesh or scene part name with smooth `blend` and surface `offset` |
+| `shrinkwrap(target, offset=0.004, mode="nearest\|normal", faces=all, blend=1.0, feather=0.0, max_dist=0.0, max_angle=0.0, relax=0)` | Conform vertices onto a target mesh or scene part with optional boundary `feather`, `max_dist`/`max_angle` guards against gap snapping, and tangential `relax` passes (`strength=` alias for `blend`) |
+| `bake_from(high, distance=0.0, cage_offset=0.0, match_tags=true, maps="normal,ao,curvature")` | Attach a high-poly bake source to a low-poly mesh (piped or `bake_from("part", high)`) for tangent-space normal, AO, curvature, and optional `height` map transfer (`bake_transfer` alias) |
 | `smooth(angle=35)` / `flat()` | Set crease-angle smooth shading or flat shading |
 | `mat(name, faces=...)` / `color(hex, faces=...)` | Whole-mesh or per-face material assignment |
 
@@ -164,10 +167,21 @@ Build smooth organic forms as analytic signed-distance graphs, extract watertigh
 - **Smooth combinators**: `smin(other, k=0.1, at=...)` (`sdf_union`), `ssub(other, k=0.1, at=...)` (`sdf_sub`), `smax(other, k=0.1, at=...)` (`sdf_intersect`). Standard `add`/`cut`/`intersect` also work on SDFs with sharp `k=0.0` by default. `at=` accepts `(x, y, z)` or a list of offsets.
 - **Modifiers**: `move(x, y, z)`, `rot(rx, ry, rz)`, `scale(s | sx, sy, sz)`, `mirror(axis=x)`, `shell(thickness)` / `sdf_shell(thickness)`, `sdf_round(radius)`, `sdf_displace(amp=0.05, freq=3.0, octaves=3, seed=0, ridged=false)` (alias `displace`).
 
-### Extraction & QEM Decimation
+### Extraction, Voxel Remeshing & QEM Decimation
 
 ```python
 sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60)   # aliases: to_mesh, sculpt
+
+voxel_remesh(
+  voxel_size=0,
+  resolution=48,
+  smooth_iters=2,
+  project_iters=2,
+  mirror_x=false,
+  iso_offset=0,
+  smooth_angle=60,
+  material=0
+)
 
 decimate(
   ratio=0.5,
@@ -179,6 +193,8 @@ decimate(
   angle=35
 )
 ```
+
+`voxel_remesh` converts any closed or overlapping polygon meshes (for example merged spheres, capsules, or armor components) into a single watertight, uniform-density manifold mesh (`mirror_x=true` enforces X symmetry; aliases `voxel`, `res`, `smooth`, `project`, `mirror`, `iso`, `angle`, `mat`).
 
 Positional shorthand on `decimate`: a value in `(0, 1]` sets `ratio` (e.g. `decimate(0.3)`), while an integer `> 1` sets `target_tris` (e.g. `decimate(1200)`).
 
@@ -219,7 +235,15 @@ Refine organic meshes, anatomical proportions, or 2D height maps directly in mes
 | `sculpt_inflate(at, amount=0.01, radius=0.06, mirror_x=false, subdivs=0, faces=all)` | Push or pinch vertices locally along area-weighted surface normals |
 | `sculpt_crease(path, depth=0.005, radius=0.015, pinch=0.4, mirror_x=false, subdivs=0, faces=all)` | Carve a pinched groove or cloth/hair fold along a 3D `spline(...)` / `bezier(...)` polyline |
 | `sculpt_smooth(at=(0,0,0), radius=0, strength=0.5, iters=3, mirror_x=false, faces=all)` | Volume-preserving Taubin smoothing (`radius <= 0` smooths globally across `faces`) |
-| `sculpt_brush(kind="clay\|flatten\|pinch\|draw\|scrape", at, amount=0.01, radius=0.1, dir=(0,0,0), falloff="smooth\|linear\|sharp\|spherical", mirror_x=false, subdivs=0, faces=all)` | Unified sculpt brush: fits a local plane for `clay`/`flatten`/`scrape`, pinches tangentially for `pinch`, and draws along normals for `draw` (reverse `dir` to carve/recess); optional `mirror_x` and face/tag filter |
+| `sculpt_brush(kind="clay\|flatten\|pinch\|draw\|scrape\|crease", at, amount=0.01, radius=0.1, dir=(0,0,0), falloff="smooth\|linear\|sharp\|spherical", mirror_x=false, subdivs=0, faces=all)` | Unified single-point sculpt brush: fits a local plane for `clay`/`flatten`/`scrape`, pinches for `pinch`, draws along normals for `draw`, or carves/pinches ridges for `crease` |
+| `sculpt_stroke(kind, points, amount=0.01, radius=0.05, taper=0.20, spacing=0, falloff="smooth", mirror_x=false, smooth_curve=true, smooth_post=0, faces=all)` | Continuous brush stroke swept along a 3D `points` polyline or `project_curve(...)` output with endpoint `taper` and Catmull-Rom curve smoothing |
+| `mesh_filter(kind="smooth\|relax\|inflate\|sharpen\|flatten", strength=0.35, iters=3, faces=all, feather=0.02, mirror_x=false)` | Region-masked global/local mesh filter with metric `feather` transition and optional X symmetry |
+
+## Inspection Previews & Debug Camera
+
+- `--channel clay` (or `"matcap"`): neutral sculpted clay shading with geometric cavity and key/rim lighting (skips texture baking unless shaders or `bake_from` require it).
+- `--view ring` (`"turntable"`): 2×4 8-angle 360° turntable sheet (`iso`, `front`, `right`, `back`, `left` presets also work).
+- `--focus <part|tag|x,y,z[:r]>`, `--cam-yaw`, `--cam-pitch`, `--cam-zoom`, `--cam-dist`, `--cam-pos`, `--cam-target`, `--ortho`/`--persp`, `--fov`: model-agnostic camera framing in CLI (`kiln eval/export/bake`) and MCP (`eval`, `export`).
 
 ```python
 armor = body

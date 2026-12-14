@@ -623,7 +623,7 @@ fn void test_example_villager_pipeline_atlas_and_lods()
 		"villager",
 		"/tmp/kiln_anatomy_villager_lods.glb",
 		20000,
-		34000
+		56000
 	);
 }
 

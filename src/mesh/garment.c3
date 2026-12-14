@@ -19,6 +19,9 @@ excuse GARMENT_EMPTY_SELECTION;
 <* Maximum boundary-loop Laplacian relaxation iterations allowed by `op_extract`. *>
 const int MAX_GARMENT_BORDER_SMOOTH = 16;
 
+<* Maximum tangential relaxation passes allowed by `op_shrinkwrap_ex`. *>
+const int MAX_SHRINKWRAP_RELAX_ITERS = 16;
+
 <* Minimum solid shell wall thickness in meters when `ExtractParams.solid` is true. *>
 const double MIN_GARMENT_THICKNESS = 1e-5;
 
@@ -37,12 +40,45 @@ struct ExtractParams
 	bool solid;          // true = watertight 2-manifold closed shell; false = single open surface
 }
 
-<* Surface projection strategy for `op_shrinkwrap`. *>
+<* Surface projection strategy for `op_shrinkwrap` and `op_shrinkwrap_ex`. *>
 enum ShrinkwrapMode : char
 {
 	NEAREST_SURFACE, // closest point on any triangle of `target`, offset along smooth surface normal
 	PROJECT_NORMAL,  // bidirectional ray cast along `src` vertex normal (`+-n`), falling back to `NEAREST_SURFACE`
 }
+
+<* Parameters controlling surface-conforming shrinkwrap projection (`op_shrinkwrap_ex`). *>
+struct ShrinkwrapParams
+{
+	double offset;        // clearance offset along target smooth surface normal in meters (default `0.0`)
+	ShrinkwrapMode mode;  // projection strategy (`NEAREST_SURFACE` or `PROJECT_NORMAL`)
+	double strength;      // interpolation factor in `[0.0, 1.0]` between original and wrapped positions (default `1.0`)
+	FaceSelector faces;   // face selector choosing which vertices of `src` move (default `ALL`)
+	double feather;       // metric boundary feather width in meters across `faces` boundary (`>= 0.0`, default `0.0`)
+	double max_dist;      // maximum target search distance in meters (`<= 0.0` unlimited)
+	double max_angle_deg; // maximum allowed angle between source and target normals in degrees (`<= 0.0` unlimited)
+	int relax_iters;      // tangential relaxation + re-projection passes (`0..16`, default `0`)
+}
+
+<* Default shrinkwrap parameters (`offset = 0.0`, `NEAREST_SURFACE`, `strength = 1.0`, `faces = ALL`). *>
+const ShrinkwrapParams DEFAULT_SHRINKWRAP_PARAMS = {
+	.offset = 0.0,
+	.mode = NEAREST_SURFACE,
+	.strength = 1.0,
+	.faces = { .kind = ALL },
+	.feather = 0.0,
+	.max_dist = 0.0,
+	.max_angle_deg = 0.0,
+	.relax_iters = 0,
+};
+
+<*
+ Return `ShrinkwrapParams` pre-populated with default shrinkwrap settings
+ (`offset = 0.0`, `NEAREST_SURFACE`, `strength = 1.0`, `faces = ALL`).
+
+ @return "Default shrinkwrap parameters"
+*>
+fn ShrinkwrapParams default_shrinkwrap_params() => DEFAULT_SHRINKWRAP_PARAMS;
 
 <*
  Construct `ExtractParams` with standard character-clothing defaults
@@ -98,13 +134,11 @@ fn ulong garment_dir_edge_key(uint a, uint b) @local @inline
 	return ((ulong)a << 32) | (ulong)b;
 }
 
-// Compute smooth area-weighted vertex normals across every face of `m` via Newell's area vector.
-// Must be called inside an active `@pool()`.
-fn Vec3d[] garment_compute_vertex_normals(PolyMesh* m) @local
+fn void shrink_compute_normals_from(PolyMesh* m, Vec3d[] verts, Vec3d[] vnorms) @local
 {
 	sz nv = m.verts.len();
 	sz nf = m.faces.len();
-	Vec3d[] vnorms = alloc::new_array(tmem, Vec3d, nv);
+	foreach (&vn : vnorms) *vn = { 0, 0, 0 };
 
 	for (sz fi = 0; fi < nf; fi++)
 	{
@@ -114,8 +148,8 @@ fn Vec3d[] garment_compute_vertex_normals(PolyMesh* m) @local
 		Vec3d area_vec = { 0, 0, 0 };
 		for (sz i = 0; i < loop.len; i++)
 		{
-			Vec3d a = m.verts[loop[i]];
-			Vec3d b = m.verts[loop[(i + 1) % loop.len]];
+			Vec3d a = verts[loop[i]];
+			Vec3d b = verts[loop[(i + 1) % loop.len]];
 			area_vec.x += (a.y - b.y) * (a.z + b.z);
 			area_vec.y += (a.z - b.z) * (a.x + b.x);
 			area_vec.z += (a.x - b.x) * (a.y + b.y);
@@ -131,7 +165,7 @@ fn Vec3d[] garment_compute_vertex_normals(PolyMesh* m) @local
 		{
 			n = { 0, 1, 0 };
 		}
-		else if (math::abs(m.verts[vi].x) < GARMENT_SYM_EPS && math::abs(n.x) < 1e-12)
+		else if (math::abs(verts[vi].x) < GARMENT_SYM_EPS && math::abs(n.x) < 1e-12)
 		{
 			// Eliminate 1e-16 accumulation noise on true X=0 symmetry seams without disturbing shifted meshes.
 			n.x = 0.0;
@@ -139,7 +173,14 @@ fn Vec3d[] garment_compute_vertex_normals(PolyMesh* m) @local
 		}
 		vnorms[vi] = n;
 	}
+}
 
+// Compute smooth area-weighted vertex normals across every face of `m` via Newell's area vector.
+// Must be called inside an active `@pool()`.
+fn Vec3d[] garment_compute_vertex_normals(PolyMesh* m) @local
+{
+	Vec3d[] vnorms = alloc::new_array(tmem, Vec3d, m.verts.len());
+	shrink_compute_normals_from(m, m.verts.array_view(), vnorms);
 	return vnorms;
 }
 
@@ -295,6 +336,38 @@ fn sz garment_build_patch_topology(
 	}
 
 	return patch_pos.len();
+}
+
+fn void garment_copy_creases(
+	PolyMesh* src,
+	PolyMesh* out,
+	List {uint}* patch_fverts,
+	List {sz}* patch_fstart,
+	List {sz}* patch_fcount,
+	List {sz}* patch_src_face,
+	uint inner_offset) @local
+{
+	if (src.edge_creases.len() == 0) return;
+	sz p_fcount = patch_src_face.len();
+	for (sz pfi = 0; pfi < p_fcount; pfi++)
+	{
+		uint[] p_loop = patch_fverts.array_view()[(*patch_fstart)[pfi]:(*patch_fcount)[pfi]];
+		uint[] s_loop = src.face_indices((*patch_src_face)[pfi]);
+		if (p_loop.len != s_loop.len) continue;
+		for (sz i = 0; i < p_loop.len; i++)
+		{
+			sz next = (i + 1) % p_loop.len;
+			double w = src.edge_crease(s_loop[i], s_loop[next]);
+			if (w <= 0.0) continue;
+			uint pa = p_loop[i];
+			uint pb = p_loop[next];
+			out.set_edge_crease(pa, pb, w);
+			if (inner_offset > 0)
+			{
+				out.set_edge_crease(inner_offset + pa, inner_offset + pb, w);
+			}
+		}
+	}
 }
 
 <*
@@ -482,6 +555,7 @@ fn PolyMesh? op_extract(PolyMesh* src, ExtractParams params, Allocator allocator
 				for (sz i = 0; i < sf.count; i++) out.uvs.push(src.uvs[sf.start + i]);
 			}
 		}
+		garment_copy_creases(src, &out, &patch_fverts, &patch_fstart, &patch_fcount, &patch_src_face, 0);
 		return out;
 	}
 
@@ -532,6 +606,7 @@ fn PolyMesh? op_extract(PolyMesh* src, ExtractParams params, Allocator allocator
 		out.add_face({ b_out, a_out, a_in, b_in }, sf.material, sf.smooth_mode, sf.smooth_angle_deg, sf.uv_weight, sf.region_id);
 	}
 
+	garment_copy_creases(src, &out, &patch_fverts, &patch_fstart, &patch_fcount, &patch_src_face, inner_base);
 	return out;
 }
 
@@ -732,17 +807,21 @@ fn Vec3d shrink_interp_normal(ShrinkTri* tri, double u, double v, double w) @loc
 	return unit.dot(unit) > 0.5 ? unit : tri.face_n;
 }
 
-fn void shrink_nearest_surface(
+fn bool shrink_nearest_surface_guarded(
 	Vec3d p,
+	Vec3d src_norm,
+	double max_dist,
+	double min_cos,
 	ShrinkTri[] tris,
 	ShrinkBvhNode[] bvh,
 	sz[] order,
 	Vec3d* out_pt,
 	Vec3d* out_norm) @local
 {
-	double best_d2 = double::max;
+	double best_d2 = max_dist > 0.0 ? (max_dist * max_dist) : double::max;
 	Vec3d best_pt = p;
 	Vec3d best_norm = { 0, 1, 0 };
+	bool found = false;
 
 	sz[128] stack;
 	sz sp = 0;
@@ -765,11 +844,17 @@ fn void shrink_nearest_surface(
 				double w = 0.0;
 				Vec3d q = shrink_closest_point_tri(p, tri.p0, tri.p1, tri.p2, &u, &v, &w);
 				double d2 = (p - q).dot(p - q);
-				if (d2 < best_d2)
+				if (d2 <= best_d2)
 				{
-					best_d2 = d2;
-					best_pt = q;
-					best_norm = shrink_interp_normal(tri, u, v, w);
+					Vec3d hn = shrink_interp_normal(tri, u, v, w);
+					if (min_cos > -1.5 && hn.dot(src_norm) < min_cos - 1e-9) continue;
+					if (!found || d2 < best_d2)
+					{
+						best_d2 = d2;
+						best_pt = q;
+						best_norm = hn;
+						found = true;
+					}
 				}
 			}
 			continue;
@@ -793,13 +878,20 @@ fn void shrink_nearest_surface(
 		}
 	}
 
-	*out_pt = best_pt;
-	*out_norm = best_norm;
+	if (found)
+	{
+		*out_pt = best_pt;
+		*out_norm = best_norm;
+	}
+	return found;
 }
 
-fn bool shrink_project_ray(
+fn bool shrink_project_ray_guarded(
 	Vec3d orig,
 	Vec3d dir,
+	Vec3d src_norm,
+	double max_dist,
+	double min_cos,
 	ShrinkTri[] tris,
 	ShrinkBvhNode[] bvh,
 	sz[] order,
@@ -808,7 +900,7 @@ fn bool shrink_project_ray(
 {
 	if (dir.dot(dir) <= 0.5) return false;
 
-	double best_abs_t = double::max;
+	double best_abs_t = max_dist > 0.0 ? max_dist : double::max;
 	Vec3d best_pt = orig;
 	Vec3d best_norm = { 0, 1, 0 };
 	bool found = false;
@@ -847,9 +939,8 @@ fn bool shrink_project_ray(
 
 				double t = e2.dot(qvec) * inv_det;
 				double abs_t = math::abs(t);
-				if (abs_t < best_abs_t)
+				if (abs_t <= best_abs_t)
 				{
-					best_abs_t = abs_t;
 					double uc = math::clamp(u, 0.0, 1.0);
 					double vc = math::clamp(v, 0.0, 1.0);
 					if (uc + vc > 1.0)
@@ -859,9 +950,15 @@ fn bool shrink_project_ray(
 						vc *= s;
 					}
 					double wc = 1.0 - uc - vc;
-					best_pt = tri.p0 * wc + tri.p1 * uc + tri.p2 * vc;
-					best_norm = shrink_interp_normal(tri, wc, uc, vc);
-					found = true;
+					Vec3d hn = shrink_interp_normal(tri, wc, uc, vc);
+					if (min_cos > -1.5 && hn.dot(src_norm) < min_cos - 1e-9) continue;
+					if (!found || abs_t < best_abs_t)
+					{
+						best_abs_t = abs_t;
+						best_pt = tri.p0 * wc + tri.p1 * uc + tri.p2 * vc;
+						best_norm = hn;
+						found = true;
+					}
 				}
 			}
 		}
@@ -957,20 +1054,94 @@ fn bool garment_find_x_symmetry_twins(PolyMesh* m, double eps, sz[] out_twin) @l
 	return true;
 }
 
-<*
- Conform `src` (or vertices belonging to `faces`) onto the surface of `target` with clearance `offset`.
+fn bool shrinkwrap_params_valid(ShrinkwrapParams p) @local @inline
+{
+	int mode_ord = (int)p.mode.ordinal;
+	if (mode_ord < 0 || mode_ord >= (int)ShrinkwrapMode::len) return false;
+	if (!math::is_finite(p.offset)) return false;
+	if (!math::is_finite(p.strength) || p.strength < 0.0 || p.strength > 1.0) return false;
+	if (!math::is_finite(p.feather) || p.feather < 0.0) return false;
+	if (!math::is_finite(p.max_dist)) return false;
+	if (!math::is_finite(p.max_angle_deg) || p.max_angle_deg > 180.0) return false;
+	if (p.relax_iters < 0 || p.relax_iters > MAX_SHRINKWRAP_RELAX_ITERS) return false;
+	return true;
+}
 
- Builds an AABB-BVH over triangulated `target` faces with barycentric smooth vertex normals so
- wrapped garments avoid faceted creases. `NEAREST_SURFACE` snaps to the closest point on `target`;
- `PROJECT_NORMAL` casts a bidirectional ray along each `src` vertex normal and falls back to
- `NEAREST_SURFACE` if the ray misses.
+fn Vec3d shrink_project_single_vert(
+	Vec3d p,
+	Vec3d src_norm,
+	ShrinkwrapMode mode,
+	double offset,
+	double max_dist,
+	double min_cos,
+	ShrinkTri[] tris,
+	ShrinkBvhNode[] bvh,
+	sz[] order) @local
+{
+	Vec3d hit_pt = p;
+	Vec3d hit_norm = { 0, 1, 0 };
+	bool hit = false;
+	if (mode == PROJECT_NORMAL)
+	{
+		hit = shrink_project_ray_guarded(
+			p, src_norm, src_norm, max_dist, min_cos, tris, bvh, order, &hit_pt, &hit_norm);
+	}
+	if (!hit)
+	{
+		hit = shrink_nearest_surface_guarded(
+			p, src_norm, max_dist, min_cos, tris, bvh, order, &hit_pt, &hit_norm);
+	}
+	return hit ? (hit_pt + hit_norm * offset) : p;
+}
+
+fn bool garment_target_is_x_symmetric(
+	PolyMesh* target,
+	ShrinkTri[] tris,
+	ShrinkBvhNode[] bvh,
+	sz[] order) @local
+{
+	if (garment_find_x_symmetry_twins(target, GARMENT_SYM_EPS, {})) return true;
+
+	Aabb3d box = target.aabb();
+	if (!box.valid) return false;
+	double diag = box.diagonal();
+	if (diag <= 1e-12) return false;
+	if (math::abs(box.min.x + box.max.x) > math::max(0.005, diag * 0.01)) return false;
+
+	// Check surface-level X symmetry for voxel-remeshed / Marching-Tetrahedra targets
+	// whose cube diagonals differ across X=0 while the underlying surface is symmetric.
+	sz nv = target.verts.len();
+	sz stride = nv > 128 ? nv / 128 : 1;
+	double sym_tol = math::min(0.008, diag * 0.008);
+	for (sz i = 0; i < nv; i += stride)
+	{
+		Vec3d v = target.verts[i];
+		if (math::abs(v.x) <= sym_tol) continue;
+		Vec3d mv = { -v.x, v.y, v.z };
+		Vec3d hit_pt;
+		Vec3d hit_norm;
+		if (!shrink_nearest_surface_guarded(mv, { 0, 1, 0 }, sym_tol, -2.0, tris, bvh, order, &hit_pt, &hit_norm))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+<*
+ Conform `src` (or vertices belonging to `faces`) onto the surface of `target` with
+ boundary feathering, distance/angle guards, and optional tangential relaxation.
+
+ Builds an AABB-BVH over triangulated `target` faces with barycentric smooth vertex normals.
+ When `max_dist > 0` or `max_angle_deg > 0`, candidate hits violating the distance or
+ normal-angle bounds are filtered inside the BVH search so limbs do not snap across narrow
+ anatomical gaps (armpits, groin, fingers). When `relax_iters > 0`, alternates tangential
+ Laplacian relaxation and target re-projection so low-poly quad cages slide smoothly over
+ sculpted muscle volumes without bunching.
 
  @param [&in] src : "Source mesh to shrinkwrap"
  @param [&in] target : "Target surface mesh"
- @param offset : "Clearance offset along target's smooth surface normal in meters"
- @param mode : "Projection mode (`NEAREST_SURFACE` or `PROJECT_NORMAL`)"
- @param faces : "Face selector choosing which vertices of `src` move"
- @param blend : "Interpolation factor in `[0.0, 1.0]` between original and wrapped positions"
+ @param params : "Shrinkwrap mode, offset, strength, face mask, feathering, guards, and relaxation"
  @param [&inout] allocator : "Allocator for the returned mesh"
  @require src != null : "Source mesh must not be null"
  @require target != null : "Target mesh must not be null"
@@ -978,19 +1149,13 @@ fn bool garment_find_x_symmetry_twins(PolyMesh* m, double eps, sz[] out_twin) @l
  @return "Owned shrinkwrapped mesh preserving topology, materials, smoothing, UVs, pivot, and region tags"
  @return? INVALID_GARMENT_ARGS
 *>
-fn PolyMesh? op_shrinkwrap(
+fn PolyMesh? op_shrinkwrap_ex(
 	PolyMesh* src,
 	PolyMesh* target,
-	double offset = 0.004,
-	ShrinkwrapMode mode = NEAREST_SURFACE,
-	FaceSelector faces = { .kind = ALL },
-	double blend = 1.0,
+	ShrinkwrapParams params = DEFAULT_SHRINKWRAP_PARAMS,
 	Allocator allocator = mem) => @pool()
 {
-	if (!math::is_finite(offset) || !math::is_finite(blend) || blend < 0.0 || blend > 1.0)
-	{
-		return INVALID_GARMENT_ARGS~;
-	}
+	if (!shrinkwrap_params_valid(params)) return INVALID_GARMENT_ARGS~;
 	if (src.verts.len() == 0 || src.faces.len() == 0
 		|| target.verts.len() == 0 || target.faces.len() == 0)
 	{
@@ -998,29 +1163,12 @@ fn PolyMesh? op_shrinkwrap(
 	}
 
 	sz src_nv = src.verts.len();
-	bool[] move_vert = alloc::new_array(tmem, bool, src_nv);
-	bool any_move = false;
-
-	if (faces.kind == ALL)
+	double[] vert_w = alloc::new_array(tmem, double, src_nv);
+	if (!sculpt_compute_feathered_weights(src, params.faces, params.feather, false, true, null, vert_w)
+		|| params.strength == 0.0)
 	{
-		foreach (&mv : move_vert) *mv = true;
-		any_move = true;
+		return src.clone(allocator);
 	}
-	else
-	{
-		List {sz} sel = select_faces(src, faces, tmem);
-		foreach (fi : sel)
-		{
-			uint[] loop = src.face_indices(fi);
-			foreach (vi : loop)
-			{
-				move_vert[vi] = true;
-				any_move = true;
-			}
-		}
-	}
-
-	if (!any_move || blend == 0.0) return src.clone(allocator);
 
 	Vec3d[] target_norms = garment_compute_vertex_normals(target);
 
@@ -1084,51 +1232,156 @@ fn PolyMesh? op_shrinkwrap(
 	bvh.tinit(tris.len() * 2 + 2);
 	(void)shrink_bvh_build_node(&bvh, tris.array_view(), order, 0, tris.len());
 
-	Vec3d[] src_norms = mode == PROJECT_NORMAL ? garment_compute_vertex_normals(src) : {};
+	bool need_src_norms = params.mode == PROJECT_NORMAL || params.max_angle_deg > 0.0 || params.relax_iters > 0;
+	Vec3d[] src_norms = need_src_norms ? garment_compute_vertex_normals(src) : {};
+	double min_cos = params.max_angle_deg > 0.0
+		? math::cos(kmath::deg_to_rad(params.max_angle_deg))
+		: -2.0;
 
 	PolyMesh out = src.clone(allocator);
+	defer catch out.free();
 	ShrinkTri[] tri_slice = tris.array_view();
 	ShrinkBvhNode[] bvh_slice = bvh.array_view();
 
 	// When both meshes are X-symmetric, evaluate each `-X` vertex via its canonical `+X` twin
 	// and reflect back so exact geometric ties (e.g., `y == 0` equatorial rims) break identically.
 	sz[] src_twin = alloc::new_array(tmem, sz, src_nv);
-	bool sym_active = garment_find_x_symmetry_twins(target, GARMENT_SYM_EPS, {})
-		&& garment_find_x_symmetry_twins(src, GARMENT_SYM_EPS, src_twin);
+	bool sym_active = garment_find_x_symmetry_twins(src, GARMENT_SYM_EPS, src_twin)
+		&& garment_target_is_x_symmetric(target, tri_slice, bvh_slice, order);
+
+	Vec3d[] cur_pos = alloc::new_array(tmem, Vec3d, src_nv);
+	cur_pos[..] = src.verts.array_view()[..];
 
 	for (sz vi = 0; vi < src_nv; vi++)
 	{
-		if (!move_vert[vi]) continue;
-		Vec3d p = src.verts[vi];
+		if (vert_w[vi] <= 0.0) continue;
 		sz twin = sym_active ? src_twin[vi] : -1;
 		bool mirror_x = twin >= 0;
-		Vec3d q_p = mirror_x ? src.verts[twin] : p;
+		Vec3d q_p = mirror_x ? src.verts[twin] : cur_pos[vi];
+		Vec3d q_n = need_src_norms ? (mirror_x ? src_norms[twin] : src_norms[vi]) : (Vec3d){ 0, 1, 0 };
+		Vec3d target_p = shrink_project_single_vert(
+			q_p, q_n, params.mode, params.offset, params.max_dist, min_cos, tri_slice, bvh_slice, order);
+		if (mirror_x) target_p.x = -target_p.x;
+		if (sym_active && math::abs(src.verts[vi].x) < GARMENT_SYM_EPS) target_p.x = 0.0;
+		cur_pos[vi] = target_p;
+	}
 
-		Vec3d hit_pt = q_p;
-		Vec3d hit_norm = { 0, 1, 0 };
+	if (params.relax_iters > 0)
+	{
+		SculptAdjacency adj_data = sculpt_build_adjacency(src);
+		Vec3d[] cur_norms = alloc::new_array(tmem, Vec3d, src_nv);
+		Vec3d[] relaxed = alloc::new_array(tmem, Vec3d, src_nv);
+		double relax_max_dist = params.max_dist > 0.0
+			? math::max(params.max_dist, math::abs(params.offset) * 1.25 + 1e-4)
+			: 0.0;
 
-		bool hit = false;
-		if (mode == PROJECT_NORMAL)
+		for (int iter = 0; iter < params.relax_iters; iter++)
 		{
-			Vec3d q_dir = mirror_x ? src_norms[twin] : src_norms[vi];
-			hit = shrink_project_ray(q_p, q_dir, tri_slice, bvh_slice, order, &hit_pt, &hit_norm);
-		}
-		if (!hit)
-		{
-			shrink_nearest_surface(q_p, tri_slice, bvh_slice, order, &hit_pt, &hit_norm);
-		}
+			shrink_compute_normals_from(src, cur_pos, cur_norms);
 
-		if (mirror_x)
-		{
-			hit_pt.x = -hit_pt.x;
-			hit_norm.x = -hit_norm.x;
-		}
+			for (sz vi = 0; vi < src_nv; vi++)
+			{
+				double w = vert_w[vi];
+				uint d = adj_data.deg[vi];
+				if (w <= 0.0 || adj_data.is_boundary[vi] || d == 0)
+				{
+					relaxed[vi] = cur_pos[vi];
+					continue;
+				}
+				Vec3d nb_sum = { 0, 0, 0 };
+				sz start = adj_data.adj_off[vi];
+				sz end = adj_data.adj_off[vi + 1];
+				for (sz j = start; j < end; j++) nb_sum += cur_pos[adj_data.adj[j]];
+				Vec3d lap = nb_sum / (double)d - cur_pos[vi];
+				Vec3d n = cur_norms[vi];
+				Vec3d tang = n.dot(n) > 0.5 ? (lap - n * lap.dot(n)) : lap;
+				Vec3d rp = cur_pos[vi] + tang * (0.45 * w);
+				if (sym_active && math::abs(src.verts[vi].x) < GARMENT_SYM_EPS) rp.x = 0.0;
+				relaxed[vi] = rp;
+			}
 
-		Vec3d target_p = hit_pt + hit_norm * offset;
-		Vec3d moved = p + (target_p - p) * blend;
-		if (math::abs(p.x) < GARMENT_SYM_EPS && math::abs(target_p.x) < GARMENT_SYM_EPS) moved.x = 0.0;
+			if (sym_active)
+			{
+				for (sz vi = 0; vi < src_nv; vi++)
+				{
+					sz twin = src_twin[vi];
+					if (twin >= 0)
+					{
+						relaxed[vi] = { -relaxed[twin].x, relaxed[twin].y, relaxed[twin].z };
+					}
+				}
+			}
+
+			shrink_compute_normals_from(src, relaxed, cur_norms);
+
+			for (sz vi = 0; vi < src_nv; vi++)
+			{
+				if (vert_w[vi] <= 0.0) continue;
+				sz twin = sym_active ? src_twin[vi] : -1;
+				bool mirror_x = twin >= 0;
+				Vec3d q_p = mirror_x ? relaxed[twin] : relaxed[vi];
+				Vec3d q_n = mirror_x ? cur_norms[twin] : cur_norms[vi];
+				Vec3d target_p = shrink_project_single_vert(
+					q_p, q_n, NEAREST_SURFACE, params.offset, relax_max_dist, min_cos, tri_slice, bvh_slice, order);
+				if (mirror_x) target_p.x = -target_p.x;
+				if (sym_active && math::abs(src.verts[vi].x) < GARMENT_SYM_EPS) target_p.x = 0.0;
+				cur_pos[vi] = target_p;
+			}
+		}
+	}
+
+	for (sz vi = 0; vi < src_nv; vi++)
+	{
+		double eff_w = params.strength * vert_w[vi];
+		if (eff_w <= 0.0) continue;
+		Vec3d p = src.verts[vi];
+		Vec3d target_p = cur_pos[vi];
+		Vec3d moved = p + (target_p - p) * eff_w;
+		if (sym_active && math::abs(p.x) < GARMENT_SYM_EPS) moved.x = 0.0;
 		out.verts[vi] = moved;
 	}
 
 	return out;
+}
+
+<*
+ Conform `src` (or vertices belonging to `faces`) onto the surface of `target` with clearance `offset`.
+
+ Builds an AABB-BVH over triangulated `target` faces with barycentric smooth vertex normals so
+ wrapped garments avoid faceted creases. `NEAREST_SURFACE` snaps to the closest point on `target`;
+ `PROJECT_NORMAL` casts a bidirectional ray along each `src` vertex normal and falls back to
+ `NEAREST_SURFACE` if the ray misses.
+
+ @param [&in] src : "Source mesh to shrinkwrap"
+ @param [&in] target : "Target surface mesh"
+ @param offset : "Clearance offset along target's smooth surface normal in meters"
+ @param mode : "Projection mode (`NEAREST_SURFACE` or `PROJECT_NORMAL`)"
+ @param faces : "Face selector choosing which vertices of `src` move"
+ @param blend : "Interpolation factor in `[0.0, 1.0]` between original and wrapped positions"
+ @param [&inout] allocator : "Allocator for the returned mesh"
+ @require src != null : "Source mesh must not be null"
+ @require target != null : "Target mesh must not be null"
+
+ @return "Owned shrinkwrapped mesh preserving topology, materials, smoothing, UVs, pivot, and region tags"
+ @return? INVALID_GARMENT_ARGS
+*>
+fn PolyMesh? op_shrinkwrap(
+	PolyMesh* src,
+	PolyMesh* target,
+	double offset = 0.004,
+	ShrinkwrapMode mode = NEAREST_SURFACE,
+	FaceSelector faces = { .kind = ALL },
+	double blend = 1.0,
+	Allocator allocator = mem)
+{
+	return op_shrinkwrap_ex(src, target, {
+		.offset = offset,
+		.mode = mode,
+		.strength = blend,
+		.faces = faces,
+		.feather = 0.0,
+		.max_dist = 0.0,
+		.max_angle_deg = 0.0,
+		.relax_iters = 0,
+	}, allocator);
 }

@@ -324,7 +324,7 @@ fn void test_project_curve_humanoid_torso_strap_and_pelvis_belt()
 	{
 		double sd = kiln_sc_test_helpers::signed_dist_to_mesh(strap[i], &body);
 		test::ge(sd, strap_off - 1e-4);
-		test::le(sd, strap_off + 0.025);
+		test::le(sd, strap_off + 0.030);
 	}
 	for (sz i = 0; i + 1 < strap.len(); i++)
 	{

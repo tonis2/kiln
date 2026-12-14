@@ -629,6 +629,58 @@ fn void assert_right_eyeball_inside_socket(PolyMesh* base, PolyMesh* traced) => 
 	test::gt(min_face_dist, r_ball * 1.02);
 }
 
+fn void assert_joints_monotonic_and_valid(TurnaroundAnalysis* a)
+{
+	String[10] names = {
+		"shoulder", "chest", "waist", "hip", "mid_thigh",
+		"knee", "calf", "ankle", "elbow", "wrist",
+	};
+	foreach (i, name : names)
+	{
+		test::eq(a.joints[i].name, name);
+		JointLandmark j = a.find_joint(name)!!;
+		test::eq(j.name, name);
+		test::gt(j.height_frac, 0.0);
+		test::lt(j.height_frac, 1.0);
+		test::eq_approx(j.height_m, j.height_frac * a.height_m, delta: 1e-9);
+		test::gt(j.width_m, 0.0);
+		if (a.has_side)
+		{
+			test::gt(j.depth_m, 0.0);
+		}
+		else
+		{
+			test::eq_approx(j.depth_m, 0.0, delta: 1e-12);
+		}
+	}
+	test::@error(a.find_joint("nonexistent"), mesh::TURNAROUND_JOINT_NOT_FOUND);
+
+	JointLandmark ankle = a.find_joint("ankle")!!;
+	JointLandmark calf = a.find_joint("calf")!!;
+	JointLandmark knee = a.find_joint("knee")!!;
+	JointLandmark thigh = a.find_joint("mid_thigh")!!;
+	JointLandmark hip = a.find_joint("hip")!!;
+	JointLandmark waist = a.find_joint("waist")!!;
+	JointLandmark chest = a.find_joint("chest")!!;
+	JointLandmark shoulder = a.find_joint("shoulder")!!;
+
+	test::lt(ankle.height_m, calf.height_m);
+	test::lt(calf.height_m, knee.height_m);
+	test::lt(knee.height_m, thigh.height_m);
+	test::lt(thigh.height_m, hip.height_m);
+	test::lt(hip.height_m, waist.height_m);
+	test::lt(waist.height_m, chest.height_m);
+	test::lt(chest.height_m, shoulder.height_m);
+
+	test::lt(ankle.height_frac, calf.height_frac);
+	test::lt(calf.height_frac, knee.height_frac);
+	test::lt(knee.height_frac, thigh.height_frac);
+	test::lt(thigh.height_frac, hip.height_frac);
+	test::lt(hip.height_frac, waist.height_frac);
+	test::lt(waist.height_frac, chest.height_frac);
+	test::lt(chest.height_frac, shoulder.height_frac);
+}
+
 module kiln::turnaround_test @test;
 
 import std::collections::list;
@@ -1254,6 +1306,74 @@ fn void test_turnaround_trace_whole_body_and_eyeballs()
 		test::@error(mesh::op_trace_turnaround_rgba(&base, front, spec.w, spec.h, {}, 0, 0, 1.0, -1), mesh::INVALID_SILHOUETTE_ARGS);
 		test::@error(mesh::op_trace_turnaround_rgba(&base, front, spec.w, spec.h, {}, 0, 0, 1.0, 13), mesh::INVALID_SILHOUETTE_ARGS);
 		test::@error(mesh::op_trace_turnaround_files(&base, "/tmp/kiln_missing_trace_999.png"), mesh::INVALID_TURNAROUND_IMAGE);
+	}
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_turnaround_joint_landmarks_and_report()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		// 1. T-pose front + side turnaround populates ordered joint heights, widths, depths, and report section.
+		SynthMannequinSpec spec = kiln_turnaround_test_helpers::default_jrpg_spec();
+		char[] front = kiln_turnaround_test_helpers::make_front_tpose_rgba(&spec, &tracker);
+		defer alloc::free(&tracker, front);
+		char[] side = kiln_turnaround_test_helpers::make_side_profile_rgba(&spec, &tracker);
+		defer alloc::free(&tracker, side);
+
+		TurnaroundAnalysis a = mesh::analyze_turnaround_rgba(
+			front, spec.w, spec.h, side, spec.w, spec.h, spec.height_m)!!;
+		kiln_turnaround_test_helpers::assert_joints_monotonic_and_valid(&a);
+
+		JointLandmark ankle = a.find_joint("ankle")!!;
+		JointLandmark calf = a.find_joint("calf")!!;
+		JointLandmark knee = a.find_joint("knee")!!;
+		JointLandmark thigh = a.find_joint("mid_thigh")!!;
+		JointLandmark waist = a.find_joint("waist")!!;
+		JointLandmark chest = a.find_joint("chest")!!;
+		JointLandmark shoulder = a.find_joint("shoulder")!!;
+		JointLandmark elbow = a.find_joint("elbow")!!;
+		JointLandmark wrist = a.find_joint("wrist")!!;
+
+		test::gt(calf.width_m, ankle.width_m);
+		test::gt(calf.width_m, knee.width_m);
+		test::gt(thigh.width_m, knee.width_m);
+		test::gt(chest.width_m, waist.width_m);
+		test::lt(shoulder.width_m, elbow.width_m);
+		test::lt(elbow.width_m, wrist.width_m);
+		test::lt(wrist.width_m, spec.total_span);
+
+		double expected_arm_y = 0.5 * (spec.armpit_t + spec.shoulder_t) * spec.height_m;
+		test::eq_approx(elbow.height_m, expected_arm_y, delta: 0.015);
+		test::eq_approx(wrist.height_m, expected_arm_y, delta: 0.015);
+
+		String report = mesh::format_turnaround_report(&a, &tracker);
+		defer alloc::free(&tracker, report);
+		test::eq(report.contains("joints:"), true);
+		foreach (j : a.joints) test::eq(report.contains(j.name), true);
+		sz joints_idx = report.index_of("joints:")!!;
+		sz dsl_idx = report.index_of("body = humanoid_base(")!!;
+		test::lt(joints_idx, dsl_idx);
+
+		// 2. Front-only A-pose turnaround: zero depths, sloped arm heights (elbow > wrist), wider wrist span.
+		char[] apose = kiln_turnaround_test_helpers::make_apose_with_hair_rgba(512, 512, &tracker);
+		defer alloc::free(&tracker, apose);
+		TurnaroundAnalysis ap = mesh::analyze_turnaround_rgba(apose, 512, 512, {}, 0, 0, 1.65)!!;
+		kiln_turnaround_test_helpers::assert_joints_monotonic_and_valid(&ap);
+
+		JointLandmark ap_elbow = ap.find_joint("elbow")!!;
+		JointLandmark ap_wrist = ap.find_joint("wrist")!!;
+		test::gt(ap_elbow.height_m, ap_wrist.height_m);
+		test::lt(ap_elbow.width_m, ap_wrist.width_m);
+
+		String ap_report = mesh::format_turnaround_report(&ap, &tracker);
+		defer alloc::free(&tracker, ap_report);
+		test::eq(ap_report.contains("joints:"), true);
 	}
 
 	test::eq(tracker.has_leaks(), false);

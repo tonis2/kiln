@@ -24,11 +24,27 @@ excuse INVALID_TURNAROUND_IMAGE;
 <* Returned when foreground mask extraction yields zero foreground pixels. *>
 excuse TURNAROUND_EMPTY_MASK;
 
+<* Returned when a named joint landmark is absent from `TurnaroundAnalysis.joints`. *>
+excuse TURNAROUND_JOINT_NOT_FOUND;
+
 <* Number of longitudinal stations sampled along full-body and torso turnaround profiles. *>
 const sz TURNAROUND_PROFILE_SAMPLES = 65;
 
 <* Number of proximal-to-distal stations sampled along single-leg and single-arm diameter profiles. *>
 const sz TURNAROUND_LIMB_SAMPLES = 33;
+
+<* Number of anatomical body joint landmarks populated in `TurnaroundAnalysis.joints`. *>
+const sz JOINT_LANDMARK_COUNT = 10;
+
+<* Measured anatomical joint or cross-section landmark in meters and normalized standing height. *>
+struct JointLandmark
+{
+	String name;        // canonical landmark name (`shoulder`, `chest`, `waist`, `hip`, `mid_thigh`, `knee`, `calf`, `ankle`, `elbow`, `wrist`)
+	double height_frac; // normalized height fraction `[0, 1]` from sole to crown
+	double height_m;    // elevation above sole in meters
+	double width_m;     // front-view width or horizontal span in meters
+	double depth_m;     // side-view depth in meters (`0.0` when `has_side == false`)
+}
 
 <* Value-copyable POD turnaround measurements, landmarks, and calibrated `humanoid_base` suggestions. *>
 struct TurnaroundAnalysis
@@ -62,6 +78,26 @@ struct TurnaroundAnalysis
 	double[TURNAROUND_LIMB_SAMPLES] leg_depth_m;         // single-leg side-view depth in meters from crotch (`0`) to ankle (`1`)
 	double[TURNAROUND_LIMB_SAMPLES] arm_diam_m;          // single-arm vertical diameter in meters from shoulder (`0`) to wrist (`1`)
 	double[TURNAROUND_LIMB_SAMPLES] arm_cy_m;            // outstretched arm vertical height in meters from sole (`0 .. height_m`), shoulder (`0`) to wrist (`1`)
+	JointLandmark[JOINT_LANDMARK_COUNT] joints;          // anatomical joint metrics (`shoulder`, `chest`, `waist`, `hip`, `mid_thigh`, `knee`, `calf`, `ankle`, `elbow`, `wrist`)
+}
+
+<*
+ Look up a measured body joint landmark by canonical name (`"shoulder"`, `"chest"`, `"waist"`,
+ `"hip"`, `"mid_thigh"`, `"knee"`, `"calf"`, `"ankle"`, `"elbow"`, or `"wrist"`).
+
+ @param [&in] self : "Turnaround analysis to query"
+ @param name : "Canonical joint landmark name"
+
+ @return "Matching `JointLandmark`"
+ @return? TURNAROUND_JOINT_NOT_FOUND
+*>
+fn JointLandmark? TurnaroundAnalysis.find_joint(&self, String name)
+{
+	foreach (j : self.joints)
+	{
+		if (j.name == name) return j;
+	}
+	return TURNAROUND_JOINT_NOT_FOUND~;
 }
 
 struct ScanRun @local
@@ -806,6 +842,8 @@ fn bool measure_arm_profile(
 	double px_per_meter,
 	double* out_arm_span_m,
 	double* out_hand_scale_ratio,
+	double* out_horiz_half_m,
+	double* out_arm_end_u,
 	double[TURNAROUND_LIMB_SAMPLES]* out_arm_diam_m,
 	double[TURNAROUND_LIMB_SAMPLES]* out_arm_cy_m) @local
 {
@@ -838,6 +876,8 @@ fn bool measure_arm_profile(
 		// Arms tucked / missing outstretched silhouette: fall back to clean adult baseline.
 		*out_arm_span_m = 0.38 * height_m;
 		*out_hand_scale_ratio = 1.0;
+		*out_horiz_half_m = 0.0;
+		*out_arm_end_u = 0.0;
 		double sh_cy_m = 0.5 * (row_to_t(rt, shoulder_y) + row_to_t(rt, armpit_y)) * height_m;
 		for (sz k = 0; k < TURNAROUND_LIMB_SAMPLES; k++)
 		{
@@ -1059,6 +1099,8 @@ fn bool measure_arm_profile(
 	}
 
 	double arm_end_u = has_hand_flare ? (double)wrist_idx / (double)(ARM_COLS - 1) : 0.96;
+	*out_horiz_half_m = horiz_half / px_per_meter;
+	*out_arm_end_u = arm_end_u;
 	if (has_hand_flare)
 	{
 		double hand_len_m = (1.0 - arm_end_u) * reach_m;
@@ -1254,6 +1296,7 @@ fn SideProfileData? analyze_side_image(
 
 struct TorsoMetrics @local
 {
+	double hip_t;
 	double waist_t;
 	double armpit_t;
 	double shoulder_t;
@@ -1345,16 +1388,23 @@ fn TorsoMetrics analyze_torso_metrics(
 
 	uint y_crotch = t_to_row(rt, crotch_t);
 	double hip_px = 0.0;
-	for (uint y = waist_y; y <= y_crotch; y++)
+	uint hip_y = t_to_row(rt, crotch_t + 0.30 * (waist_t - crotch_t));
+	for (uint y = y_crotch; y >= waist_y; y--)
 	{
 		ScanRun rc;
 		if (find_central_run(rt, y, x_center, &rc))
 		{
 			double rw = (double)(rc.x1 - rc.x0 + 1);
-			if (rw > hip_px) hip_px = rw;
+			if (rw > hip_px + 0.5)
+			{
+				hip_px = rw;
+				hip_y = y;
+			}
 		}
+		if (y == 0) break;
 	}
 	if (hip_px <= 0.0) hip_px = median_lower_px;
+	double hip_t = math::clamp(row_to_t(rt, hip_y), crotch_t + 0.01, waist_t - 0.01);
 
 	double w_below_armpit_px = median_lower_px;
 	List {double} upper_ws;
@@ -1445,6 +1495,7 @@ fn TorsoMetrics analyze_torso_metrics(
 	}
 
 	return {
+		.hip_t = hip_t,
 		.waist_t = waist_t,
 		.armpit_t = armpit_t,
 		.shoulder_t = shoulder_t,
@@ -1606,6 +1657,163 @@ fn tex::TexImage? load_turnaround_image(String path, Allocator allocator) @local
 	return tex::decode_tex_image_bytes(raw, 0, allocator) ?? INVALID_TURNAROUND_IMAGE~!;
 }
 
+fn JointLandmark make_joint_landmark(
+	String name,
+	double frac,
+	double width_m,
+	double height_m,
+	bool has_side,
+	SideProfileData* side_data,
+	double custom_h_m = -1.0) @local @inline
+{
+	double f = math::clamp(frac, 0.0, 1.0);
+	double h = custom_h_m >= 0.0 ? custom_h_m : f * height_m;
+	double d = has_side ? math::max(sample_profile_65(&side_data.body_d, f), 1e-3) : 0.0;
+	return {
+		.name = name,
+		.height_frac = f,
+		.height_m = h,
+		.width_m = math::max(width_m, 1e-3),
+		.depth_m = d,
+	};
+}
+
+fn JointLandmark[JOINT_LANDMARK_COUNT] build_joint_landmarks(
+	double height_m,
+	double crotch_t,
+	TorsoMetrics* tm,
+	double leg_prox_t,
+	double ankle_t,
+	double[TURNAROUND_LIMB_SAMPLES]* leg_diam_m,
+	double[TURNAROUND_PROFILE_SAMPLES]* full_body_w,
+	bool has_arms,
+	double arm_horiz_half_m,
+	double arm_end_u,
+	double[TURNAROUND_LIMB_SAMPLES]* arm_diam_m,
+	double[TURNAROUND_LIMB_SAMPLES]* arm_cy_m,
+	bool has_side,
+	SideProfileData* side_data) @local
+{
+	double leg_span_t = math::max(leg_prox_t - ankle_t, 1e-4);
+
+	sz ankle_k = TURNAROUND_LIMB_SAMPLES - 1;
+	double ankle_w = (*leg_diam_m)[ankle_k];
+	for (sz k = 29; k < TURNAROUND_LIMB_SAMPLES; k++)
+	{
+		if ((*leg_diam_m)[k] < ankle_w - 1e-4)
+		{
+			ankle_w = (*leg_diam_m)[k];
+			ankle_k = k;
+		}
+	}
+	double ankle_u = (double)ankle_k / (double)(TURNAROUND_LIMB_SAMPLES - 1);
+
+	sz calf_k = 22;
+	double calf_min = double::max;
+	double calf_max = -double::max;
+	sz calf_max_k = calf_k;
+	for (sz k = 18; k <= 26; k++)
+	{
+		double w = (*leg_diam_m)[k];
+		if (w < calf_min) calf_min = w;
+		if (w > calf_max)
+		{
+			calf_max = w;
+			calf_max_k = k;
+		}
+	}
+	if (calf_max - calf_min > 1e-4) calf_k = calf_max_k;
+	double calf_u = math::min((double)calf_k / (double)(TURNAROUND_LIMB_SAMPLES - 1), ankle_u - 0.06);
+
+	sz knee_k_lo = 10;
+	sz knee_k_hi = (sz)math::min(17.0, math::floor((calf_u - 0.06) * (double)(TURNAROUND_LIMB_SAMPLES - 1)));
+	if (knee_k_hi < knee_k_lo) knee_k_hi = knee_k_lo;
+	sz knee_k = 14;
+	double knee_min = double::max;
+	double knee_max = -double::max;
+	sz knee_min_k = knee_k;
+	for (sz k = knee_k_lo; k <= knee_k_hi; k++)
+	{
+		double w = (*leg_diam_m)[k];
+		if (w > knee_max) knee_max = w;
+		if (w < knee_min)
+		{
+			knee_min = w;
+			knee_min_k = k;
+		}
+	}
+	double knee_u = (knee_max - knee_min > 1e-4)
+		? (double)knee_min_k / (double)(TURNAROUND_LIMB_SAMPLES - 1)
+		: math::min(0.45, calf_u - 0.06);
+
+	double ankle_j_t = leg_prox_t - ankle_u * leg_span_t;
+	double calf_j_t = leg_prox_t - calf_u * leg_span_t;
+	double knee_j_t = leg_prox_t - knee_u * leg_span_t;
+	double mid_thigh_t = 0.5 * (knee_j_t + crotch_t);
+	double mid_thigh_u = math::clamp((leg_prox_t - mid_thigh_t) / leg_span_t, 0.0, 1.0);
+
+	double chest_t = math::clamp(
+		tm.waist_t + 0.70 * (tm.armpit_t - tm.waist_t),
+		tm.waist_t + 0.01,
+		tm.shoulder_t - 0.01);
+	double chest_w = sample_profile_65(full_body_w, chest_t);
+
+	double elbow_frac;
+	double elbow_h_m;
+	double elbow_w_m;
+	double wrist_frac;
+	double wrist_h_m;
+	double wrist_w_m;
+	if (has_arms)
+	{
+		sz elbow_k = 16;
+		double elbow_min = double::max;
+		double elbow_max = -double::max;
+		sz elbow_min_k = elbow_k;
+		for (sz k = 12; k <= 20; k++)
+		{
+			double d = (*arm_diam_m)[k];
+			if (d > elbow_max) elbow_max = d;
+			if (d < elbow_min)
+			{
+				elbow_min = d;
+				elbow_min_k = k;
+			}
+		}
+		if (elbow_max - elbow_min > 1e-4) elbow_k = elbow_min_k;
+		double elbow_u_limb = (double)elbow_k / (double)(TURNAROUND_LIMB_SAMPLES - 1);
+
+		elbow_h_m = (*arm_cy_m)[elbow_k];
+		elbow_frac = elbow_h_m / height_m;
+		elbow_w_m = tm.shoulder_w_m + 2.0 * (elbow_u_limb * arm_end_u) * arm_horiz_half_m;
+		wrist_h_m = (*arm_cy_m)[TURNAROUND_LIMB_SAMPLES - 1];
+		wrist_frac = wrist_h_m / height_m;
+		wrist_w_m = tm.shoulder_w_m + 2.0 * arm_end_u * arm_horiz_half_m;
+	}
+	else
+	{
+		elbow_frac = math::clamp(tm.waist_t + 0.15 * (tm.armpit_t - tm.waist_t), tm.waist_t, tm.shoulder_t);
+		elbow_h_m = elbow_frac * height_m;
+		elbow_w_m = sample_profile_65(full_body_w, elbow_frac);
+		wrist_frac = math::clamp(crotch_t + 0.15 * (tm.waist_t - crotch_t), crotch_t, tm.waist_t);
+		wrist_h_m = wrist_frac * height_m;
+		wrist_w_m = sample_profile_65(full_body_w, wrist_frac);
+	}
+
+	return {
+		make_joint_landmark("shoulder",  tm.shoulder_t, tm.shoulder_w_m, height_m, has_side, side_data),
+		make_joint_landmark("chest",     chest_t,       chest_w,         height_m, has_side, side_data),
+		make_joint_landmark("waist",     tm.waist_t,    tm.waist_w_m,    height_m, has_side, side_data),
+		make_joint_landmark("hip",       tm.hip_t,      tm.hip_w_m,      height_m, has_side, side_data),
+		make_joint_landmark("mid_thigh", mid_thigh_t,   sample_profile_slice((*leg_diam_m)[..], mid_thigh_u), height_m, has_side, side_data),
+		make_joint_landmark("knee",      knee_j_t,      sample_profile_slice((*leg_diam_m)[..], knee_u),      height_m, has_side, side_data),
+		make_joint_landmark("calf",      calf_j_t,      sample_profile_slice((*leg_diam_m)[..], calf_u),      height_m, has_side, side_data),
+		make_joint_landmark("ankle",     ankle_j_t,     sample_profile_slice((*leg_diam_m)[..], ankle_u),     height_m, has_side, side_data),
+		make_joint_landmark("elbow",     elbow_frac,    elbow_w_m,       height_m, has_side, side_data, elbow_h_m),
+		make_joint_landmark("wrist",     wrist_frac,    wrist_w_m,       height_m, has_side, side_data, wrist_h_m),
+	};
+}
+
 struct TurnaroundTraceExtra @local
 {
 	SideProfileData side_data;
@@ -1663,10 +1871,12 @@ fn TurnaroundAnalysis? analyze_turnaround_core(
 	double[TURNAROUND_LIMB_SAMPLES] arm_cy_m;
 	double arm_reach_m = 0.0;
 	double hand_scale_ratio = 1.0;
+	double arm_horiz_half_m = 0.0;
+	double arm_end_u = 0.0;
 	bool has_arms = measure_arm_profile(
 		&rt, front_mask, front_w, front_h, x_center, tm.shoulder_w_px,
 		tm.armpit_y, tm.shoulder_y, t_to_row(&rt, crotch_t), px_per_meter,
-		&arm_reach_m, &hand_scale_ratio, &arm_diam_m, &arm_cy_m);
+		&arm_reach_m, &hand_scale_ratio, &arm_horiz_half_m, &arm_end_u, &arm_diam_m, &arm_cy_m);
 
 	double arm_sum_m = 0.0;
 	foreach (v : arm_diam_m) arm_sum_m += v;
@@ -1729,6 +1939,11 @@ fn TurnaroundAnalysis? analyze_turnaround_core(
 		foot_scale_ratio = math::clamp(0.5 * (front_foot_w / (0.047 * height_m) + limb_thick_ratio), 0.4, 2.0);
 	}
 
+	JointLandmark[JOINT_LANDMARK_COUNT] joints = build_joint_landmarks(
+		height_m, crotch_t, &tm, leg_prox_t, ankle_t, &leg_diam_m, &full_body_w,
+		has_arms, arm_horiz_half_m, arm_end_u, &arm_diam_m, &arm_cy_m,
+		has_side_arg, &side_data);
+
 	if (out_extra != null)
 	{
 		*out_extra = {
@@ -1769,6 +1984,7 @@ fn TurnaroundAnalysis? analyze_turnaround_core(
 		.leg_depth_m = leg_depth_m,
 		.arm_diam_m = arm_diam_m,
 		.arm_cy_m = arm_cy_m,
+		.joints = joints,
 	};
 }
 
@@ -1874,8 +2090,16 @@ fn String format_turnaround_report(TurnaroundAnalysis* a, Allocator allocator = 
 		a.head_scale, a.head_w_ratio, a.head_d_ratio);
 	out.appendf("  torso_len = %.3f, leg_len = %.3f, arm_len = %.3f, limb_thick = %.3f\n",
 		a.torso_len_ratio, a.leg_len_ratio, a.arm_len_ratio, a.limb_thick_ratio);
-	out.appendf("  hand_scale = %.3f, foot_scale = %.3f\n\n",
+	out.appendf("  hand_scale = %.3f, foot_scale = %.3f\n",
 		a.hand_scale_ratio, a.foot_scale_ratio);
+	out.append_string("joints:\n");
+	foreach (j : a.joints)
+	{
+		if (j.name.len == 0) continue;
+		out.appendf("  %-9s : y=%.3fm (%5.1f%%), w=%.3fm, d=%.3fm\n",
+			j.name, j.height_m, j.height_frac * 100.0, j.width_m, j.depth_m);
+	}
+	out.append_char('\n');
 
 	out.append_string("# Copy-pasteable .kiln starter\n");
 	out.append_string("body = humanoid_base(\n");

@@ -88,6 +88,34 @@ struct ScenePart
 	String name;              // owned by `Scene.allocator`
 	PolyMesh mesh;            // owned geometry
 	bool hidden;              // skipped during scene export/render when true
+	bool has_bake_source;     // true when `bake_source` holds an attached high-poly mesh
+	PolyMesh bake_source;     // optional high-poly source geometry owned by `Scene.allocator`
+	float bake_distance;      // max transfer ray search distance in meters (`<= 0` = auto)
+	float bake_cage_offset;   // outward ray start offset along low smooth normal (`<= 0` = auto)
+	bool bake_match_tags;     // prefer matching `RegionId` tags during transfer
+	bool bake_normal;         // transfer high-poly smooth normal into tangent space
+	bool bake_ao;             // raytrace high-poly hemisphere AO
+	bool bake_curvature;      // transfer high-poly curvature and cavity
+	bool bake_height;         // transfer normalized ray displacement height
+}
+
+<*
+ Release any attached high-poly bake source owned by `self` and reset transfer settings.
+
+ @param [&inout] self : "Scene part to clear"
+*>
+fn void ScenePart.clear_bake_source(&self)
+{
+	if (self.has_bake_source) self.bake_source.free();
+	self.has_bake_source = false;
+	self.bake_source = {};
+	self.bake_distance = 0.0f;
+	self.bake_cage_offset = 0.0f;
+	self.bake_match_tags = true;
+	self.bake_normal = true;
+	self.bake_ao = true;
+	self.bake_curvature = true;
+	self.bake_height = false;
 }
 
 <* Discriminant for a child node inside a `SceneGroup`. *>
@@ -471,6 +499,7 @@ fn void Scene.free(&self)
 	{
 		alloc::free(self.allocator, p.name);
 		p.mesh.free();
+		if (p.has_bake_source) p.bake_source.free();
 	}
 	self.parts.free();
 	self.part_map.free();
@@ -522,7 +551,19 @@ fn Scene Scene.clone(&self, Allocator allocator)
 			.name = p.name.copy(allocator),
 			.mesh = p.mesh.clone(allocator),
 			.hidden = p.hidden,
+			.has_bake_source = p.has_bake_source,
+			.bake_distance = p.bake_distance,
+			.bake_cage_offset = p.bake_cage_offset,
+			.bake_match_tags = p.bake_match_tags,
+			.bake_normal = p.bake_normal,
+			.bake_ao = p.bake_ao,
+			.bake_curvature = p.bake_curvature,
+			.bake_height = p.bake_height,
 		};
+		if (p.has_bake_source)
+		{
+			dp.bake_source = p.bake_source.clone(allocator);
+		}
 		copy.parts.push(dp);
 		copy.part_map[dp.name] = i;
 	}
@@ -605,6 +646,7 @@ fn void Scene.set_part(&self, String name, PolyMesh mesh, bool hidden = false)
 	if (try idx = self.part_map[name])
 	{
 		self.parts[idx].mesh.free();
+		self.parts[idx].clear_bake_source();
 		self.parts[idx].mesh = mesh;
 		self.parts[idx].hidden = hidden;
 	}
@@ -612,7 +654,15 @@ fn void Scene.set_part(&self, String name, PolyMesh mesh, bool hidden = false)
 	{
 		sz idx = self.parts.len();
 		String owned = name.copy(self.allocator);
-		self.parts.push({ .name = owned, .mesh = mesh, .hidden = hidden });
+		self.parts.push({
+			.name = owned,
+			.mesh = mesh,
+			.hidden = hidden,
+			.bake_match_tags = true,
+			.bake_normal = true,
+			.bake_ao = true,
+			.bake_curvature = true,
+		});
 		self.part_map[owned] = idx;
 	}
 
@@ -652,6 +702,7 @@ fn bool Scene.remove_part(&self, String name)
 	(void)self.part_map.remove(name);
 	alloc::free(self.allocator, self.parts[idx].name);
 	self.parts[idx].mesh.free();
+	self.parts[idx].clear_bake_source();
 	self.parts.remove_at(idx);
 
 	// Rebuild shifted indices.
@@ -665,6 +716,86 @@ fn bool Scene.remove_part(&self, String name)
 		scene_refresh_last_part(self);
 	}
 	return true;
+}
+
+<*
+ Attach an owned high-poly bake source mesh `high` to the named part `name`, taking ownership
+ of `high` on success (caller retains ownership if an error is returned).
+
+ @param [&inout] self : "Target scene"
+ @param name : "Existing part name"
+ @param high : "High-poly bake source mesh in matching world coordinates"
+ @param distance : "Max ray search distance in meters (`<= 0` = auto)"
+ @param cage_offset : "Outward cage offset along low smooth normal (`<= 0` = auto)"
+ @param match_tags : "Prefer matching `RegionId` face tags when both meshes carry tags"
+ @param bake_normal : "Transfer high-poly smooth normals into MikkTSpace tangent space"
+ @param bake_ao : "Raytrace hemisphere AO on the high-poly mesh"
+ @param bake_curvature : "Transfer multi-scale curvature and cavity from the high-poly mesh"
+ @param bake_height : "Record normalized signed ray displacement height around `0.5`"
+ @require name.len > 0 : "Part name cannot be empty"
+
+ @return? PART_NOT_FOUND, INVALID_OP_ARGS
+*>
+fn void? Scene.set_part_bake_source(
+	&self,
+	String name,
+	PolyMesh high,
+	float distance = 0.0f,
+	float cage_offset = 0.0f,
+	bool match_tags = true,
+	bool bake_normal = true,
+	bool bake_ao = true,
+	bool bake_curvature = true,
+	bool bake_height = false)
+{
+	if (!math::is_finite(distance) || !math::is_finite(cage_offset))
+	{
+		return INVALID_OP_ARGS~;
+	}
+	sz idx = self.part_map[name] ?? PART_NOT_FOUND~!;
+	ScenePart* part = self.parts.get_ref(idx);
+	part.clear_bake_source();
+	part.has_bake_source = true;
+	part.bake_source = high;
+	part.bake_distance = distance;
+	part.bake_cage_offset = cage_offset;
+	part.bake_match_tags = match_tags;
+	part.bake_normal = bake_normal;
+	part.bake_ao = bake_ao;
+	part.bake_curvature = bake_curvature;
+	part.bake_height = bake_height;
+}
+
+<*
+ Detach and free any high-poly bake source stored on the named part.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Part name"
+
+ @return "True if the named part existed"
+*>
+fn bool Scene.clear_part_bake_source(&self, String name)
+{
+	sz? maybe_idx = self.part_map[name];
+	if (catch maybe_idx) return false;
+	self.parts.get_ref(maybe_idx).clear_bake_source();
+	return true;
+}
+
+<*
+ Return true if any visible part in `self` has an attached high-poly bake source.
+
+ @param [&in] self : "Scene to inspect"
+
+ @return "True when at least one visible part has `has_bake_source`"
+*>
+fn bool Scene.has_bake_sources(&self)
+{
+	foreach (&p : self.parts)
+	{
+		if (!p.hidden && p.has_bake_source) return true;
+	}
+	return false;
 }
 
 fn void scene_refresh_last_part(Scene* self) @local

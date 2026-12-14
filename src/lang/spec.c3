@@ -45,7 +45,8 @@ Double-precision geometry; keeps watertight outward CCW winding.
   sphere(r, segs=24, rings=16) / icosphere(r, subdiv=2)
   torus(major, minor, major_segs=32, minor_segs=16, axis=y)
   plane(w, d, segs_x=1, segs_z=1) # open XZ quad grid
-  load(path, weld=true, node="") # import .glb/.gltf + PBR mats
+  load(path, scale=1, weld=true, center=false, ground=false, groups_as_tags=true, node="") # .obj/.glb/.gltf (import_mesh alias)
+  transfer_tags(source, max_dist=0, normalize_bounds=true) # copy RegionId tags from source mesh/part
 
 ## Transforms & Assembly (pipeable or direct)
   move(x, y, z) / rot(rx, ry, rz) # m / XYZ Euler deg
@@ -63,13 +64,13 @@ Double-precision geometry; keeps watertight outward CCW winding.
   bisect(normal=(0,1,0), offset=0, clear_inner=false, cap=true)
   loop_cut(at, dir=(0,1,0), cuts=1, slide=0, smooth=true, mirror_x=false, faces=all) # Ctrl+R quad ring cut
   subsurf(levels=1, crease=false, angle=45) / subdivide(levels=1)
-  crease(edges=all, weight=1, faces=all) # explicit edge crease weights [0..1] (0 clears)
+  crease(edges=all, weight=1, faces=all, boundary_of=) # edge crease weights [0..1] (0 clears)
   decimate(ratio=0.5, target_tris=0, ...) # see "sculpt"
   cull_contacts([other], eps=0.002) # drop 100%-covered flush faces
   cull_under(garments, max_depth=.045, keep_rim=1) # strip occluded body skin under clothes; watertight
   tag(name, faces=all) # assign region tag (region= alias)
   extract([faces=all], offset=.006, thickness=.004, border_smooth=2, flare=0, solid=true) # garment shell
-  shrinkwrap(target, offset=.004, mode="nearest|normal", faces=all, blend=1)
+  shrinkwrap(target, offset=.004, mode="nearest|normal", faces=all, blend=1, feather=0, max_dist=0, max_angle=0, relax=0)
   smooth(angle=35, faces=) / flat(faces=) / mat(name, faces=) / color(hex, faces=)
   collider("none|box|sphere|capsule|convex|quickhull|mesh")
 
@@ -123,10 +124,11 @@ Organic solids via SDF graphs or parametric all-quad anatomical bases, then deci
   hand_base(scale=1, side="right|left"|1|-1, curl=.22, spread=.15, thumb_curl=.18, finger_len=1, thick=1, subdivs=1)
   humanoid_base(height=1.8, archetype="adult|teen|jrpg|chibi|heroic|brute", build=0, heavy=0, feminine=0, head_scale=1, shoulder_w=.42, waist_w=.28, hip_w=.32, limb_thick=1, {torso,leg,arm,neck}_len=1, spine_arch=.35, hand_scale=1, foot_scale=1, wrist_thick=1, ankle_thick=1, hip_spacing=1, shoulder_slope=0, muscle_tone=.35, pose="apose|tpose|relaxed", hand_curl=.22, hand_spread=.15, thumb_curl=.18, subdivs=1, ...head kwargs)
 
-## Extraction, Decimation & Stdlib (std/anatomy.kiln)
+## Extraction, Remeshing, Decimation & Stdlib (std/anatomy.kiln)
   sdf_mesh(res=48, voxel_size=0, iso=0, project=2, angle=60) # to_mesh/sculpt
+  voxel_remesh(voxel_size=0, resolution=48, smooth_iters=2, project_iters=2, mirror_x=false, iso_offset=0, smooth_angle=60, material=0) # fuse overlapping meshes into watertight manifold
   decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true, preserve_uv=true, preserve_materials=true, angle=35, focus=[], symmetric=false)
-  character_humanoid / smooth_base / hair_anime_bob(body, part_x=0, len=.22, volume=1) / stylized_head / hair_{short,bob,hood} / iron_helmet / humanoid_{body,torso,arms,legs}`;
+  character_humanoid / anatomy_muscle_sdf / smooth_base / hair_anime_bob / stylized_head / hair_{short,bob,hood} / iron_helmet / humanoid_{body,torso,arms,legs}`;
 
 const String SPEC_SELECTORS =
 `# .kiln Selectors Reference
@@ -147,9 +149,9 @@ Selectors work as bare identifiers, strings, or calls in Y-up coordinates.
   vest = body | extract(by_tag("chest") - by_box((-0.05,0.8,0), (0.05,1.5,0.4)), offset=.01, thickness=.005)
   eye_r = body | region_center(by_tag("eye_iris") & by_box((0,0,-1), (1,3,1)))
 
-## Edge Selectors (bevel)
+## Edge Selectors (bevel, crease)
   all / vertical / horizontal / top_rim / bottom_rim / outer_rim / boundary
-  sharp / "sharp:45" / sharp(deg=30)
+  sharp / "sharp:45" / sharp(deg=30) / boundary_of(faces) # crease() perimeter of face sel
 
 ## Per-Face Material, Tag & Region Queries
   mesh | mat(glass, faces=front) | tag("torso", faces=by_box((-1,0,-1),(1,1,1)))
@@ -174,8 +176,9 @@ Curve evaluators return a list of 3-tuples (x, y, z) usable in sweep(), sculpt_c
   tube(sections, segs=8, profile=[], closed_caps=true, closed_loop=false, cap="flat|dome|point", cap_start=, cap_end=, twist=0)
   skin_tree(nodes, subdivs=0, limb_segments=1, uv_weight=0.0) # segs= alias; nodes=(name,pos,r,parent[,tag[,roll]])
 
-## External Asset Import
-  load(path, weld=true, node="") # load .glb/.gltf into PolyMesh; pipe into any op`;
+## External Asset Import & Tag Transfer
+  load(path, scale=1, weld=true, center=false, ground=false, groups_as_tags=true, node="") # import_mesh alias; .obj/.glb/.gltf
+  transfer_tags(source, max_dist=0, normalize_bounds=true) # transfer RegionId tags`;
 
 const String SPEC_DEFORM =
 `# .kiln Subdivision, Deformers & Sculpt Brushes
@@ -207,7 +210,9 @@ Pipeable (mesh | op(...)) or direct (op(mesh, ...)); preserves topology.
   sculpt_inflate(at, amount=.01, radius=.06, mirror_x=false, subdivs=0, faces=all)
   sculpt_crease(path, depth=.005, radius=.015, pinch=.4, mirror_x=false, subdivs=0, faces=all)
   sculpt_smooth(at=(0,0,0), radius=0, strength=.5, iters=3, mirror_x=false, faces=all)
-  sculpt_brush(kind="clay|flatten|pinch|draw|scrape", at, amount=.01, radius=.1, dir=(0,0,0), falloff="smooth|linear|sharp|spherical", mirror_x=false, subdivs=0, faces=all)`;
+  sculpt_brush(kind="clay|flatten|pinch|draw|scrape|crease", at, amount=.01, radius=.1, dir=(0,0,0), falloff="smooth|linear|sharp|spherical", mirror_x=false, subdivs=0, faces=all)
+  sculpt_stroke(kind, points, amount=.01, radius=.05, taper=.2, spacing=0, falloff="smooth", mirror_x=false, smooth_curve=true, smooth_post=0, faces=all)
+  mesh_filter(kind="smooth|relax|inflate|sharpen|flatten", strength=.35, iters=3, faces=all, feather=.02, mirror_x=false)`;
 
 const String SPEC_MATERIALS =
 `# .kiln Materials & Tex-Pipe
@@ -320,13 +325,16 @@ Auto-unwrapped on bake if UVs are absent; use UV ops for explicit control.
   mesh | uv_project(mode="box", scale=1.0, axis=y, flip_v=false) # box|planar|cylindrical
   mesh | uv_weight(weight, faces=all) # per-face texel priority [0.1..8.0]
   atlas(parts=[], angle=45.0, margin=0.01) # pack parts into shared [0,1]^2 atlas
+  bake_from(high, distance=0, cage_offset=0, match_tags=true, maps="normal,ao,curvature") # bake_transfer alias; pipe on low or bake_from("part", high)
 
-## Baking & Debug Channels (MCP & CLI bake/eval/export)
+## Baking, Views & Debug Camera (MCP & CLI bake/eval/export)
   bake_res    Res 32..4096 (0=flat; CLI bake default 512)
   atlas       Pack all materials & parts into 1 atlas/material (--atlas)
   ao_samples  Contact AO samples/texel (default 32; 0 disables)
   ao_in_albedo Dielectric crevice AO darkening in albedo (0..1; default .30)
-  channel     shaded|albedo|normal|roughness|metallic|ao|uv
+  channel     shaded|clay|albedo|normal|roughness|metallic|ao|uv
+  view        quad|iso|front|back|right|left|top|ring (8-angle 360 sheet)
+  camera      cam_{yaw,pitch,zoom,dist,pos,target,perspective,fov}, focus (CLI --cam-* / --focus)
   maps_dir    Write albedo.png, orm.png, normal.png, emissive.png
   preset      Global smart material preset override
   textures    png (default), ktx2 (ETC1S color, UASTC normal/ORM), uastc, etc1s
@@ -360,8 +368,8 @@ const String SPEC_MCP =
 2. Build: eval .kiln scripts/statements (import "std/..."); errors roll back atomically.
 3. Verify: inspect returns bounds, UV metrics, grounded/supported, render_verts/acmr,
    budget summary; pass lint=true for contacts (contact|intersecting|near_gap) and issues.
-4. Preview & bake: unbaked previews first, then bake_res, ao_samples, edge_width, preset,
-   channel (shaded|albedo|normal|roughness|metallic|ao|uv), maps_dir.
+4. Preview & bake: clay (--channel clay) / ring (--view ring) + --cam-{yaw,pitch,zoom,dist,pos,target,fov} + --focus,
+   or PBR bake (bake_res, ao_samples, edge_width, preset, channel, maps_dir).
 5. Export: checkpoint before edits; export .glb with bake_res, atlas, lods (2..8), lod_ratio,
    cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, collider.`;
 

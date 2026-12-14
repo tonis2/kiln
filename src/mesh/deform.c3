@@ -240,6 +240,29 @@ fn PolyMesh subdivide_linear_once(PolyMesh* src, Allocator allocator) @local => 
 		}
 	}
 
+	if (src.edge_creases.len() > 0)
+	{
+		sz src_nv = src.verts.len();
+		src.edge_creases.@each_entry(; entry)
+		{
+			uint a = (uint)(entry.key >> 32);
+			uint b = (uint)entry.key;
+			double w = entry.value;
+			if (w > 0.0 && a != b && a < src_nv && b < src_nv)
+			{
+				if (try mid = edge_mid[deform_edge_key(a, b)])
+				{
+					out.set_edge_crease(a, mid, w);
+					out.set_edge_crease(mid, b, w);
+				}
+				else
+				{
+					out.set_edge_crease(a, b, w);
+				}
+			}
+		};
+	}
+
 	return out;
 }
 

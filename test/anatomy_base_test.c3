@@ -697,6 +697,60 @@ fn double right_foot_arch_gap(PolyMesh* m) => @pool()
 	return inner_min - outer_min;
 }
 
+fn sz count_unique_verts_in_band(
+	PolyMesh* m,
+	String region_pattern,
+	bool right_only,
+	bool along_x,
+	double c_lo,
+	double c_hi) => @pool()
+{
+	FaceSelector sel = mesh::make_tag_selector(region_pattern)!!;
+	List {sz} faces = mesh::select_faces(m, sel, tmem);
+	bool[] seen = alloc::new_array(tmem, bool, m.verts.len());
+	sz count = 0;
+	foreach (fi : faces)
+	{
+		foreach (vi : m.face_indices(fi))
+		{
+			if (seen[vi]) continue;
+			seen[vi] = true;
+			Vec3d v = m.verts[vi];
+			if (right_only && v.x <= 0.0) continue;
+			double coord = along_x ? v.x : v.y;
+			if (coord >= c_lo && coord <= c_hi) count++;
+		}
+	}
+	return count;
+}
+
+fn void assert_zero_body_subtri_folds(PolyMesh* m, String label) => @pool()
+{
+	String[10] body_regs = {
+		"pelvis", "abdomen", "chest", "neck",
+		"upper_arm", "forearm", "thigh", "shin", "foot", "palm"
+	};
+	foreach (rn : body_regs)
+	{
+		FaceSelector sel = mesh::make_tag_selector(rn)!!;
+		List {sz} faces = mesh::select_faces(m, sel, tmem);
+		foreach (fi : faces)
+		{
+			uint[] lp = m.face_indices(fi);
+			assert(lp.len == 4, "%s expected quad in '%s', got %d", label, rn, lp.len);
+			Vec3d p0 = m.verts[lp[0]];
+			Vec3d p1 = m.verts[lp[1]];
+			Vec3d p2 = m.verts[lp[2]];
+			Vec3d p3 = m.verts[lp[3]];
+			Vec3d t0 = (p1 - p0).cross(p2 - p0);
+			Vec3d t1 = (p2 - p0).cross(p3 - p0);
+			assert(t0.dot(t1) >= 0.0,
+				"%s inverted sub-triangle fold in '%s' near (%.3f, %.3f, %.3f)",
+				label, rn, p0.x, p0.y, p0.z);
+		}
+	}
+}
+
 module kiln_anatomy_base_test @test;
 
 import std::collections::list;
@@ -1973,4 +2027,159 @@ fn void test_anatomy_base_extreme_parameter_bounds()
 	Aabb3d fb = mesh::region_aabb(&m, mesh::make_tag_selector("foot")!!);
 	double cut = fb.max.z - 0.18 * fb.size().z;
 	test::eq(kiln_anatomy_base_test_helpers::count_forward_components(&m, "foot", true, cut), (sz)5);
+}
+
+fn void test_v3_modern_quad_budgets_and_topology_density()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	{
+		// Base and subdivs=1 budgets for humanoid_base, hand_base, head_base.
+		HumanoidBaseParams hp0 = mesh::default_humanoid_base_params();
+		hp0.subdivs = 0;
+		PolyMesh b0 = mesh::build_humanoid_base(hp0, allocator: &tracker)!!;
+		defer b0.free();
+
+		HumanoidBaseParams hp1 = hp0;
+		hp1.subdivs = 1;
+		PolyMesh b1 = mesh::build_humanoid_base(hp1, allocator: &tracker)!!;
+		defer b1.free();
+
+		kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&b0, 3, "v3_body_sub0");
+		kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&b1, 3, "v3_body_sub1");
+		kiln_anatomy_base_test_helpers::assert_x_symmetric(&b0, "v3_body_sub0");
+		kiln_anatomy_base_test_helpers::assert_x_symmetric(&b1, "v3_body_sub1");
+
+		test::ge(b0.faces.len(), (sz)2500);
+		test::le(b0.faces.len(), (sz)3200);
+		test::ge(b1.faces.len(), (sz)8000);
+		test::le(b1.faces.len(), (sz)16000);
+		test::eq(b1.faces.len(), b0.faces.len() * (sz)4);
+
+		// 24-column torso circumference on base mesh (`subdivs=0`).
+		HumanoidBaseParams tp = hp0;
+		tp.pose = TPOSE;
+		tp.head.include_eyes = false;
+		PolyMesh bt = mesh::build_humanoid_base(tp, allocator: &tracker)!!;
+		defer bt.free();
+		kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&bt, 1, "v3_tpose_sub0");
+
+		// Single waist ring around `y = 1.11m` has 24 unique torso columns (`[1.105, 1.135]`).
+		test::eq(kiln_anatomy_base_test_helpers::count_unique_verts_in_band(&bt, "abdomen", false, false, 1.105, 1.135), (sz)24);
+		// Single 12-sided limb rings (`upper_arm` st=4, `forearm` st=9, `thigh` st=1, `shin` st=11) at subdivs=0.
+		test::eq(kiln_anatomy_base_test_helpers::count_unique_verts_in_band(&bt, "upper_arm", true, true, 0.336, 0.352), (sz)12);
+		test::eq(kiln_anatomy_base_test_helpers::count_unique_verts_in_band(&bt, "forearm", true, true, 0.526, 0.542), (sz)12);
+		test::eq(kiln_anatomy_base_test_helpers::count_unique_verts_in_band(&bt, "thigh", true, false, 0.656, 0.670), (sz)12);
+		test::eq(kiln_anatomy_base_test_helpers::count_unique_verts_in_band(&bt, "shin", true, false, 0.250, 0.264), (sz)12);
+
+		// Seamless 24->18 neck bridge + 6-col 2-segment toe foot density.
+		test::ge(kiln_anatomy_base_test_helpers::count_tagged_faces(&b0, "neck"), (sz)90);
+		test::ge(kiln_anatomy_base_test_helpers::count_tagged_faces(&b0, "foot"), (sz)220);
+
+		// Refined hand: 12-vert wrist + extra thumb station + palm hollow/pads.
+		HandBaseParams ha0 = mesh::default_hand_base_params();
+		ha0.subdivs = 0;
+		PolyMesh mha0 = mesh::build_hand_base(ha0, allocator: &tracker)!!;
+		defer mha0.free();
+		HandBaseParams ha1 = ha0;
+		ha1.subdivs = 1;
+		PolyMesh mha1 = mesh::build_hand_base(ha1, allocator: &tracker)!!;
+		defer mha1.free();
+
+		kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&mha0, 1, "v3_hand_sub0");
+		kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&mha1, 1, "v3_hand_sub1");
+		test::eq(kiln_anatomy_base_test_helpers::count_unique_verts_in_band(&mha0, "wrist", false, true, -0.004, 0.004), (sz)12);
+		test::ge(kiln_anatomy_base_test_helpers::count_tagged_faces(&mha0, "thumb"), (sz)24);
+		test::ge(kiln_anatomy_base_test_helpers::count_tagged_vertices(&mha0, "thumb"), (sz)26);
+		test::ge(kiln_anatomy_base_test_helpers::count_tagged_faces(&mha0, "palm"), (sz)28);
+		test::eq(mha1.faces.len(), mha0.faces.len() * (sz)4);
+
+		// Unchanged head topology budgets remain exact and clean.
+		HeadBaseParams hd0 = mesh::default_head_base_params();
+		hd0.subdivs = 0;
+		PolyMesh mhd0 = mesh::build_head_base(hd0, allocator: &tracker)!!;
+		defer mhd0.free();
+		HeadBaseParams hd1 = hd0;
+		hd1.subdivs = 1;
+		PolyMesh mhd1 = mesh::build_head_base(hd1, allocator: &tracker)!!;
+		defer mhd1.free();
+		kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&mhd0, 3, "v3_head_sub0");
+		kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&mhd1, 3, "v3_head_sub1");
+		test::eq(mhd1.faces.len(), mhd0.faces.len() * (sz)4);
+	}
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_v3_anatomical_sculpt_reliefs_and_folds()
+{
+	HumanoidBaseParams p = mesh::default_humanoid_base_params();
+	p.muscle_tone = 1.0;
+	p.build = 0.60;
+	p.head.include_eyes = false;
+	p.subdivs = 0;
+	PolyMesh m0 = mesh::build_humanoid_base(p)!!;
+	defer m0.free();
+
+	p.subdivs = 1;
+	PolyMesh m1 = mesh::build_humanoid_base(p)!!;
+	defer m1.free();
+
+	kiln_anatomy_base_test_helpers::assert_zero_body_subtri_folds(&m0, "v3_musc_sub0");
+	kiln_anatomy_base_test_helpers::assert_zero_body_subtri_folds(&m1, "v3_musc_sub1");
+
+	// Verify midline sternal furrow between left/right pectoral columns and spinal furrow between scapulae.
+	double z_sternum = 1e9;
+	double z_pec = -1e9;
+	double z_spine = -1e9;
+	double z_scapula = 1e9;
+	Vec3d v_med = { 1e9, 0.0, 0.0 };
+	Vec3d v_lat = { -1e9, 0.0, 0.0 };
+	@pool()
+	{
+		FaceSelector chest_sel = mesh::make_tag_selector("chest")!!;
+		foreach (fi : mesh::select_faces(&m1, chest_sel, tmem))
+		{
+			foreach (vi : m1.face_indices(fi))
+			{
+				Vec3d v = m1.verts[vi];
+				if (v.y >= 1.24 && v.y <= 1.34)
+				{
+					if (v.z > 0.0 && math::abs(v.x) < 0.008 && v.z < z_sternum) z_sternum = v.z;
+					if (v.z > 0.0 && v.x >= 0.045 && v.x <= 0.095 && v.z > z_pec) z_pec = v.z;
+					if (v.z < 0.0 && math::abs(v.x) < 0.008 && v.z > z_spine) z_spine = v.z;
+					if (v.z < 0.0 && v.x >= 0.050 && v.x <= 0.115 && v.z < z_scapula) z_scapula = v.z;
+				}
+			}
+		}
+
+		// Verify asymmetric ankle malleoli (medial tip higher and more anterior than lateral tip on right ankle).
+		FaceSelector shin_sel = mesh::make_tag_selector("shin")!!;
+		foreach (fi : mesh::select_faces(&m0, shin_sel, tmem))
+		{
+			foreach (vi : m0.face_indices(fi))
+			{
+				Vec3d v = m0.verts[vi];
+				if (v.x > 0.0 && v.y >= 0.075 && v.y <= 0.092)
+				{
+					if (v.x < v_med.x) v_med = v;
+					if (v.x > v_lat.x) v_lat = v;
+				}
+			}
+		}
+	};
+	test::gt(z_pec, z_sternum + 0.006);
+	test::gt(z_spine, z_scapula + 0.006);
+	test::gt(v_med.y, v_lat.y + 0.002);
+	test::gt(v_med.z, v_lat.z + 0.002);
+
+	// Smooth stylized body (`muscle_tone = 0.0`) remains clean, manifold, and fold-free at subdivs=1.
+	HumanoidBaseParams ps = mesh::default_humanoid_base_params();
+	ps.muscle_tone = 0.0;
+	ps.subdivs = 1;
+	PolyMesh ms = mesh::build_humanoid_base(ps)!!;
+	defer ms.free();
+	kiln_anatomy_base_test_helpers::assert_all_quads_and_manifold(&ms, 3, "v3_smooth_sub1");
+	kiln_anatomy_base_test_helpers::assert_zero_body_subtri_folds(&ms, "v3_smooth_sub1");
 }

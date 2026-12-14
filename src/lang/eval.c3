@@ -55,6 +55,19 @@ enum ValueKind : char
 	MATERIAL,
 	FACE_SELECTOR,
 	EDGE_SELECTOR,
+	BOUNDARY_EDGE_SEL,
+}
+
+struct BakeSourceAttachment @local
+{
+	PolyMesh high;
+	float distance;
+	float cage_offset;
+	bool match_tags;
+	bool bake_normal;
+	bool bake_ao;
+	bool bake_curvature;
+	bool bake_height;
 }
 
 struct SdfValue @local
@@ -76,6 +89,8 @@ struct Value
 	bool smooth_set;
 	<* True when `pivot()` was explicitly applied to a `MESH` value. *>
 	bool pivot_set;
+	<* Optional attached high-poly bake source when `kind == MESH` (`null` otherwise). *>
+	BakeSourceAttachment* bake_src;
 	union
 	{
 		<* Numeric value when `kind == NUMBER`. *>
@@ -278,7 +293,15 @@ fn Value val_mesh_from(PolyMesh m, Value* src, Allocator allocator) @local
 	{
 		m.extras.merge_from(&src.mesh.extras);
 	}
-	return val_mesh(m, allocator, src.smooth_set, src.pivot_set);
+	Value out = val_mesh(m, allocator, src.smooth_set, src.pivot_set);
+	if (src.bake_src != null)
+	{
+		BakeSourceAttachment* bs = alloc::new(allocator, BakeSourceAttachment);
+		*bs = *src.bake_src;
+		bs.high = src.bake_src.high.clone(allocator);
+		out.bake_src = bs;
+	}
+	return out;
 }
 
 fn Value val_group(SceneGroup g, Allocator allocator) @local
@@ -364,6 +387,17 @@ fn Value val_face_sel(FaceSelector sel, Allocator allocator) @local
 	};
 }
 
+fn Value val_boundary_edge_sel(FaceSelector sel, Allocator allocator) @local
+{
+	FaceSelector* fp = alloc::new(allocator, FaceSelector);
+	*fp = sel;
+	return {
+		.kind = BOUNDARY_EDGE_SEL,
+		.allocator = allocator,
+		.face_sel = fp,
+	};
+}
+
 fn Value val_edge_sel(EdgeSelector sel) @local => { .kind = EDGE_SELECTOR, .edge_sel = sel };
 
 fn Value val_vec3_tuple(Vec3d v, Allocator allocator) @local
@@ -390,6 +424,7 @@ fn void Value.free(&self)
 		case EDGE_SELECTOR:
 			break;
 		case FACE_SELECTOR:
+		case BOUNDARY_EDGE_SEL:
 			if (self.face_sel != null)
 			{
 				alloc::free(self.allocator, self.face_sel);
@@ -409,6 +444,11 @@ fn void Value.free(&self)
 			{
 				self.mesh.free();
 				alloc::free(self.allocator, self.mesh);
+			}
+			if (self.bake_src != null)
+			{
+				self.bake_src.high.free();
+				alloc::free(self.allocator, self.bake_src);
 			}
 		case GROUP:
 			if (self.group != null)
@@ -458,7 +498,15 @@ fn Value Value.clone(&self, Allocator allocator)
 			}
 			return out;
 		case MESH:
-			return val_mesh(self.mesh.clone(allocator), allocator, self.smooth_set, self.pivot_set);
+			Value out = val_mesh(self.mesh.clone(allocator), allocator, self.smooth_set, self.pivot_set);
+			if (self.bake_src != null)
+			{
+				BakeSourceAttachment* bs = alloc::new(allocator, BakeSourceAttachment);
+				*bs = *self.bake_src;
+				bs.high = self.bake_src.high.clone(allocator);
+				out.bake_src = bs;
+			}
+			return out;
 		case GROUP:
 			return val_group(self.group.clone(allocator), allocator);
 		case SDF:
@@ -474,6 +522,8 @@ fn Value Value.clone(&self, Allocator allocator)
 			return val_mat(*self.mat, allocator);
 		case FACE_SELECTOR:
 			return val_face_sel(*self.face_sel, allocator);
+		case BOUNDARY_EDGE_SEL:
+			return val_boundary_edge_sel(*self.face_sel, allocator);
 		case EDGE_SELECTOR:
 			return val_edge_sel(self.edge_sel);
 	}
@@ -483,18 +533,19 @@ fn bool value_is_truthy(Value* v) @local
 {
 	switch (v.kind)
 	{
-		case NONE:          return false;
-		case NUMBER:        return v.num != 0.0;
-		case BOOL:          return v.flag;
-		case STRING:        return v.str.len > 0;
+		case NONE:              return false;
+		case NUMBER:            return v.num != 0.0;
+		case BOOL:              return v.flag;
+		case STRING:            return v.str.len > 0;
 		case TUPLE:
-		case LIST:          return v.elems != null && v.elems.len() > 0;
-		case MESH:          return true;
-		case GROUP:         return true;
-		case SDF:           return true;
-		case MATERIAL:      return true;
-		case FACE_SELECTOR: return true;
-		case EDGE_SELECTOR: return true;
+		case LIST:              return v.elems != null && v.elems.len() > 0;
+		case MESH:              return true;
+		case GROUP:             return true;
+		case SDF:               return true;
+		case MATERIAL:          return true;
+		case FACE_SELECTOR:     return true;
+		case EDGE_SELECTOR:     return true;
+		case BOUNDARY_EDGE_SEL: return true;
 	}
 }
 
@@ -630,6 +681,7 @@ fn bool value_equals(Value* a, Value* b) @local
 			if (a.mat == null || b.mat == null) return a.mat == b.mat;
 			return a.mat.name == b.mat.name && material_props_equal(*a.mat, *b.mat);
 		case FACE_SELECTOR:
+		case BOUNDARY_EDGE_SEL:
 			if (a.face_sel == null || b.face_sel == null) return a.face_sel == b.face_sel;
 			return face_selector_equals(*a.face_sel, *b.face_sel);
 		case EDGE_SELECTOR:
@@ -1286,6 +1338,8 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 				alloc::free(val.allocator, val.mesh);
 				bool smooth_set = val.smooth_set;
 				bool pivot_set = val.pivot_set;
+				Allocator bs_alloc = val.allocator;
+				BakeSourceAttachment* bake_src = val.bake_src;
 				val = {};
 				defer catch mesh.free();
 
@@ -1302,6 +1356,26 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 				self.check_part_warnings(name, &mesh);
 				var_map_remove(&self.ev.vars, name);
 				self.ev.scene.set_part(name, mesh);
+				if (bake_src != null)
+				{
+					if (catch err = self.ev.scene.set_part_bake_source(
+						name,
+						bake_src.high,
+						bake_src.distance,
+						bake_src.cage_offset,
+						bake_src.match_tags,
+						bake_src.bake_normal,
+						bake_src.bake_ao,
+						bake_src.bake_curvature,
+						bake_src.bake_height))
+					{
+						bake_src.high.free();
+						alloc::free(bs_alloc, bake_src);
+						self.set_error(stmt.line, stmt.col, "bake_from() failed: invalid bake transfer parameters");
+						return EVAL_ERROR~;
+					}
+					alloc::free(bs_alloc, bake_src);
+				}
 				result_add_modified_part(self.res, name);
 				return;
 			}
@@ -2108,6 +2182,11 @@ fn FaceSelector? EvalCtx.parse_face_selector_arg(&self, Program* prog, ExprId ei
 fn EdgeSelector? EvalCtx.resolve_edge_selector_value(&self, Value* v, sz line, sz col)
 {
 	if (v.kind == EDGE_SELECTOR) return v.edge_sel;
+	if (v.kind == BOUNDARY_EDGE_SEL)
+	{
+		self.set_error(line, col, "boundary_of() edge selector is only supported by crease()");
+		return EVAL_ERROR~;
+	}
 	if (v.kind == FACE_SELECTOR && v.face_sel.kind == ALL) return { .kind = EdgeSelectorKind.ALL };
 	if (v.kind == STRING)
 	{
@@ -2143,11 +2222,11 @@ fn EdgeSelector? EvalCtx.parse_edge_selector_arg(&self, Program* prog, ExprId ei
 	return self.resolve_edge_selector_value(&v, line, col);
 }
 
-fn mesh::SculptBrushKind? EvalCtx.parse_sculpt_brush_kind_arg(&self, Program* prog, ExprId eid, sz line, sz col) => @pool()
+fn mesh::SculptBrushKind? EvalCtx.parse_sculpt_brush_kind_arg(&self, Program* prog, ExprId eid, sz line, sz col, String ctx_name = "sculpt_brush") => @pool()
 {
 	DString word;
 	word.tinit(32);
-	self.parse_enum_word_arg(prog, eid, line, col, "sculpt_brush kind", &word)!;
+	self.parse_enum_word_arg(prog, eid, line, col, string::tformat("%s kind", ctx_name), &word)!;
 	switch (word.str_view().to_lower_tcopy())
 	{
 		case "clay":    return mesh::SculptBrushKind.CLAY;
@@ -2155,17 +2234,18 @@ fn mesh::SculptBrushKind? EvalCtx.parse_sculpt_brush_kind_arg(&self, Program* pr
 		case "pinch":   return mesh::SculptBrushKind.PINCH;
 		case "draw":    return mesh::SculptBrushKind.DRAW;
 		case "scrape":  return mesh::SculptBrushKind.SCRAPE;
+		case "crease":  return mesh::SculptBrushKind.CREASE;
 		default:
-			self.set_error(line, col, "sculpt_brush() kind must be one of: clay, flatten, pinch, draw, scrape");
+			self.set_errorf(line, col, "%s() kind must be one of: clay, flatten, pinch, draw, scrape, crease", ctx_name);
 			return EVAL_ERROR~;
 	}
 }
 
-fn mesh::SculptFalloff? EvalCtx.parse_sculpt_falloff_arg(&self, Program* prog, ExprId eid, sz line, sz col) => @pool()
+fn mesh::SculptFalloff? EvalCtx.parse_sculpt_falloff_arg(&self, Program* prog, ExprId eid, sz line, sz col, String ctx_name = "sculpt_brush") => @pool()
 {
 	DString word;
 	word.tinit(32);
-	self.parse_enum_word_arg(prog, eid, line, col, "sculpt_brush falloff", &word)!;
+	self.parse_enum_word_arg(prog, eid, line, col, string::tformat("%s falloff", ctx_name), &word)!;
 	switch (word.str_view().to_lower_tcopy())
 	{
 		case "smooth":    return mesh::SculptFalloff.SMOOTH;
@@ -2173,7 +2253,25 @@ fn mesh::SculptFalloff? EvalCtx.parse_sculpt_falloff_arg(&self, Program* prog, E
 		case "sharp":     return mesh::SculptFalloff.SHARP;
 		case "spherical": return mesh::SculptFalloff.SPHERICAL;
 		default:
-			self.set_error(line, col, "sculpt_brush() falloff must be one of: smooth, linear, sharp, spherical");
+			self.set_errorf(line, col, "%s() falloff must be one of: smooth, linear, sharp, spherical", ctx_name);
+			return EVAL_ERROR~;
+	}
+}
+
+fn mesh::MeshFilterKind? EvalCtx.parse_mesh_filter_kind_arg(&self, Program* prog, ExprId eid, sz line, sz col) => @pool()
+{
+	DString word;
+	word.tinit(32);
+	self.parse_enum_word_arg(prog, eid, line, col, "mesh_filter kind", &word)!;
+	switch (word.str_view().to_lower_tcopy())
+	{
+		case "smooth":  return mesh::MeshFilterKind.SMOOTH;
+		case "relax":   return mesh::MeshFilterKind.RELAX;
+		case "inflate": return mesh::MeshFilterKind.INFLATE;
+		case "sharpen": return mesh::MeshFilterKind.SHARPEN;
+		case "flatten": return mesh::MeshFilterKind.FLATTEN;
+		default:
+			self.set_error(line, col, "mesh_filter() kind must be one of: smooth, relax, inflate, sharpen, flatten");
 			return EVAL_ERROR~;
 	}
 }
@@ -2482,6 +2580,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "by_tag":
 		case "by_region":
 		case "sharp":
+		case "boundary_of":
 		case "sel_and":
 		case "sel_or":
 		case "sel_sub":
@@ -2497,6 +2596,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "tube":
 		case "skin_tree":
 		case "load":
+		case "import_mesh":
 			return self.eval_builder_builtin(prog, e, args, piped);
 
 		case "move":
@@ -2559,6 +2659,10 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "sculpt_crease":
 		case "sculpt_smooth":
 		case "sculpt_brush":
+		case "sculpt_stroke":
+		case "mesh_filter":
+		case "voxel_remesh":
+		case "transfer_tags":
 		case "silhouette":
 		case "limb_profile":
 		case "fit_silhouette":
@@ -2567,6 +2671,10 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "shape_ring":
 		case "ffd":
 			return self.eval_mesh_op_builtin(prog, e, args, piped);
+
+		case "bake_from":
+		case "bake_transfer":
+			return self.eval_bake_from(prog, e, args, piped);
 
 		case "project_curve":
 			return self.eval_project_curve(prog, e, args, piped);
@@ -6241,6 +6349,18 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "sculpt_brush":
 			return self.eval_op_sculpt_brush(prog, e, &target, rest);
 
+		case "sculpt_stroke":
+			return self.eval_op_sculpt_stroke(prog, e, &target, rest);
+
+		case "mesh_filter":
+			return self.eval_op_mesh_filter(prog, e, &target, rest);
+
+		case "voxel_remesh":
+			return self.eval_op_voxel_remesh(prog, e, &target, rest);
+
+		case "transfer_tags":
+			return self.eval_op_transfer_tags(prog, e, &target, rest);
+
 		case "silhouette":
 			return self.eval_op_silhouette(prog, e, &target, rest);
 
@@ -6914,6 +7034,11 @@ fn void? EvalCtx.add_group_child_value(
 			String cname = explicit_name ? hint : make_unique_group_child_name(grp, hint, auto_idx);
 			PolyMesh m = *val.mesh;
 			alloc::free(val.allocator, val.mesh);
+			if (val.bake_src != null)
+			{
+				val.bake_src.high.free();
+				alloc::free(val.allocator, val.bake_src);
+			}
 			bool smooth_set = val.smooth_set;
 			bool pivot_set = val.pivot_set;
 			*val = {};
@@ -7650,9 +7775,10 @@ fn Value? EvalCtx.eval_selector_builtin(&self, Program* prog, Expr e, CallArg[] 
 		case "by_box":    return self.eval_sel_by_box(prog, e, args);
 		case "by_mat":    return self.eval_sel_by_mat(prog, e, args);
 		case "by_tag":
-		case "by_region": return self.eval_sel_by_tag(prog, e, args);
-		case "sharp":     return self.eval_sel_sharp(prog, e, args);
-		case "sel_and":   return self.eval_sel_fold(prog, e, args, true);
+		case "by_region":   return self.eval_sel_by_tag(prog, e, args);
+		case "sharp":       return self.eval_sel_sharp(prog, e, args);
+		case "boundary_of": return self.eval_sel_boundary_of(prog, e, args);
+		case "sel_and":     return self.eval_sel_fold(prog, e, args, true);
 		case "sel_or":    return self.eval_sel_fold(prog, e, args, false);
 		case "sel_sub":   return self.eval_sel_sub(prog, e, args);
 		case "sel_not":   return self.eval_sel_not(prog, e, args);
@@ -7995,6 +8121,28 @@ fn Value? EvalCtx.eval_sel_sharp(&self, Program* prog, Expr e, CallArg[] args)
 	return val_edge_sel({ .kind = SHARP, .sharp_deg = deg });
 }
 
+fn Value? EvalCtx.eval_sel_boundary_of(&self, Program* prog, Expr e, CallArg[] args)
+{
+	if (args.len != 1) return self.arity_err(e, "boundary_of", "1");
+
+	CallArg arg = args[0];
+	FaceSelector sel;
+	if (arg.name == "region" || arg.name == "tag")
+	{
+		sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "boundary_of")!;
+	}
+	else if (arg.name.len == 0 || arg.name == "faces" || arg.name == "sel")
+	{
+		sel = self.parse_flex_face_selector_arg(prog, arg.value, arg.line, arg.col, null, "boundary_of")!;
+	}
+	else
+	{
+		self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'boundary_of'", arg.name);
+		return EVAL_ERROR~;
+	}
+	return val_boundary_edge_sel(sel, self.ev.allocator);
+}
+
 // --- 2D & Curve Solid Builders + GLB Import ---
 
 fn Value? EvalCtx.eval_builder_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
@@ -8015,9 +8163,10 @@ fn Value? EvalCtx.eval_builder_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "loft":      return self.eval_builder_loft(prog, e, args);
 		case "sweep":     return self.eval_builder_sweep(prog, e, args);
 		case "tube":      return self.eval_builder_tube(prog, e, args);
-		case "skin_tree": return self.eval_builder_skin_tree(prog, e, args);
-		case "load":      return self.eval_builder_load(prog, e, args);
-		default:          return EVAL_ERROR~;
+		case "skin_tree":   return self.eval_builder_skin_tree(prog, e, args);
+		case "load":
+		case "import_mesh": return self.eval_builder_load(prog, e, args);
+		default:            return EVAL_ERROR~;
 	}
 }
 
@@ -9008,14 +9157,13 @@ fn Value? EvalCtx.eval_builder_tube(&self, Program* prog, Expr e, CallArg[] args
 
 fn Value? EvalCtx.eval_builder_load(&self, Program* prog, Expr e, CallArg[] args)
 {
+	String fn_name = e.call.callee;
 	Value path_val;
 	defer path_val.free();
 	Value node_val;
 	defer node_val.free();
 	bool has_path = false;
-	bool weld = true;
-	double weld_eps = 1e-6;
-	bool import_materials = true;
+	glb::MeshImportOptions opts = glb::default_mesh_import_options();
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -9029,7 +9177,7 @@ fn Value? EvalCtx.eval_builder_load(&self, Program* prog, Expr e, CallArg[] args
 				case 0:
 					if (v.kind != STRING || v.str.len == 0)
 					{
-						self.set_error(arg.line, arg.col, "load() path must be a non-empty string");
+						self.set_errorf(arg.line, arg.col, "%s() path must be a non-empty string", fn_name);
 						return EVAL_ERROR~;
 					}
 					path_val.free();
@@ -9037,18 +9185,18 @@ fn Value? EvalCtx.eval_builder_load(&self, Program* prog, Expr e, CallArg[] args
 					v = {};
 					has_path = true;
 				case 1:
-					weld = self.expect_bool(&v, arg.line, arg.col, "load weld")!;
+					opts.weld = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s weld", fn_name))!;
 				case 2:
 					if (v.kind != STRING)
 					{
-						self.set_error(arg.line, arg.col, "load() node must be a string");
+						self.set_errorf(arg.line, arg.col, "%s() node must be a string", fn_name);
 						return EVAL_ERROR~;
 					}
 					node_val.free();
 					node_val = v;
 					v = {};
 				default:
-					self.set_error(arg.line, arg.col, "load() accepts at most 3 arguments (path, weld=true, node=\"\")");
+					self.set_errorf(arg.line, arg.col, "%s() accepts at most 3 positional arguments (path, weld=true, node=\"\")", fn_name);
 					return EVAL_ERROR~;
 			}
 			pos++;
@@ -9060,30 +9208,48 @@ fn Value? EvalCtx.eval_builder_load(&self, Program* prog, Expr e, CallArg[] args
 				case "path":
 					if (v.kind != STRING || v.str.len == 0)
 					{
-						self.set_error(arg.line, arg.col, "load() path must be a non-empty string");
+						self.set_errorf(arg.line, arg.col, "%s() path must be a non-empty string", fn_name);
 						return EVAL_ERROR~;
 					}
 					path_val.free();
 					path_val = v;
 					v = {};
 					has_path = true;
+				case "scale":
+					opts.scale = self.expect_num(&v, arg.line, arg.col, string::tformat("%s scale", fn_name))!;
+					if (!math::is_finite(opts.scale) || opts.scale <= 0.0)
+					{
+						self.set_errorf(arg.line, arg.col, "%s() requires finite scale > 0", fn_name);
+						return EVAL_ERROR~;
+					}
 				case "weld":
-					weld = self.expect_bool(&v, arg.line, arg.col, "load weld")!;
+					opts.weld = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s weld", fn_name))!;
 				case "weld_eps":
-					weld_eps = self.expect_num(&v, arg.line, arg.col, "load weld_eps")!;
+					opts.weld_eps = self.expect_num(&v, arg.line, arg.col, string::tformat("%s weld_eps", fn_name))!;
+					if (!math::is_finite(opts.weld_eps) || opts.weld_eps <= 0.0)
+					{
+						self.set_errorf(arg.line, arg.col, "%s() requires finite weld_eps > 0", fn_name);
+						return EVAL_ERROR~;
+					}
+				case "center":
+					opts.center = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s center", fn_name))!;
+				case "ground":
+					opts.ground = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s ground", fn_name))!;
+				case "groups_as_tags":
+					opts.groups_as_tags = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s groups_as_tags", fn_name))!;
 				case "node": case "node_name":
 					if (v.kind != STRING)
 					{
-						self.set_error(arg.line, arg.col, "load() node must be a string");
+						self.set_errorf(arg.line, arg.col, "%s() node must be a string", fn_name);
 						return EVAL_ERROR~;
 					}
 					node_val.free();
 					node_val = v;
 					v = {};
 				case "import_materials":
-					import_materials = self.expect_bool(&v, arg.line, arg.col, "load import_materials")!;
+					opts.import_materials = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s import_materials", fn_name))!;
 				default:
-					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'load'", arg.name);
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, fn_name);
 					return EVAL_ERROR~;
 			}
 		}
@@ -9091,15 +9257,18 @@ fn Value? EvalCtx.eval_builder_load(&self, Program* prog, Expr e, CallArg[] args
 
 	if (!has_path)
 	{
-		self.set_error(e.line, e.col, "load() requires a file path string");
+		self.set_errorf(e.line, e.col, "%s() requires a file path string", fn_name);
 		return EVAL_ERROR~;
 	}
 
-	String node_name = node_val.kind == STRING ? node_val.str : "";
-	PolyMesh? loaded = glb::import_glb(
-		path_val.str,
+	opts.node_name = node_val.kind == STRING ? node_val.str : "";
+	String resolved_path = self.resolve_asset_read_path(path_val.str, e.line, e.col, fn_name, "mesh", false)!;
+	defer free_owned_str(&resolved_path, self.ev.allocator);
+
+	PolyMesh? loaded = glb::import_mesh(
+		resolved_path,
 		&self.ev.scene,
-		{ .weld = weld, .weld_eps = weld_eps, .import_materials = import_materials, .node_name = node_name },
+		opts,
 		self.ev.allocator
 	);
 	if (catch err = loaded)
@@ -9107,13 +9276,13 @@ fn Value? EvalCtx.eval_builder_load(&self, Program* prog, Expr e, CallArg[] args
 		switch (err)
 		{
 			case glb::IMPORT_OPEN_FAILED:
-				self.set_errorf(e.line, e.col, "load(): failed to open or parse '%s'", path_val.str);
+				self.set_errorf(e.line, e.col, "%s(): failed to open or parse '%s'", fn_name, path_val.str);
 			case glb::IMPORT_EMPTY_MESH:
-				self.set_errorf(e.line, e.col, "load(): no mesh geometry found in '%s'", path_val.str);
+				self.set_errorf(e.line, e.col, "%s(): no mesh geometry found in '%s'", fn_name, path_val.str);
 			case glb::IMPORT_BUDGET_EXCEEDED:
-				self.set_errorf(e.line, e.col, "load(): '%s' exceeds maximum face or node budget", path_val.str);
+				self.set_errorf(e.line, e.col, "%s(): '%s' exceeds maximum face or node budget", fn_name, path_val.str);
 			default:
-				self.set_errorf(e.line, e.col, "load(): failed to import '%s'", path_val.str);
+				self.set_errorf(e.line, e.col, "%s(): failed to import '%s'", fn_name, path_val.str);
 		}
 		return EVAL_ERROR~;
 	}
@@ -10604,10 +10773,48 @@ fn Value? EvalCtx.eval_op_uv_weight(&self, Program* prog, Expr e, Value* target,
 	return out;
 }
 
-fn Value? EvalCtx.eval_op_crease(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+fn void? EvalCtx.parse_crease_edges_arg(
+	&self,
+	Program* prog,
+	ExprId eid,
+	sz line,
+	sz col,
+	EdgeSelector* out_edge_sel,
+	FaceSelector* out_boundary_face_sel,
+	bool* out_has_boundary_of)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT)
+	{
+		if (try es = mesh::parse_edge_selector(arg.name))
+		{
+			if (!self.has_bound_ident(arg.name))
+			{
+				*out_edge_sel = es;
+				*out_has_boundary_of = false;
+				return;
+			}
+		}
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == BOUNDARY_EDGE_SEL)
+	{
+		*out_boundary_face_sel = *v.face_sel;
+		*out_has_boundary_of = true;
+		return;
+	}
+	*out_edge_sel = self.resolve_edge_selector_value(&v, line, col)!;
+	*out_has_boundary_of = false;
+}
+
+fn Value? EvalCtx.eval_op_crease(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
 {
 	EdgeSelector edge_sel = { .kind = EdgeSelectorKind.ALL };
 	FaceSelector face_sel = { .kind = ALL };
+	FaceSelector boundary_face_sel = { .kind = ALL };
+	bool has_edges_arg = false;
+	bool has_boundary_of = false;
 	double weight = 1.0;
 	sz pos = 0;
 
@@ -10623,9 +10830,27 @@ fn Value? EvalCtx.eval_op_crease(&self, Program* prog, Expr e, Value* target, Ca
 			face_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "crease")!;
 			continue;
 		}
+		if (arg.name == "boundary_of")
+		{
+			if (has_edges_arg || has_boundary_of)
+			{
+				self.set_error(arg.line, arg.col, "crease() cannot specify both 'edges' and 'boundary_of'");
+				return EVAL_ERROR~;
+			}
+			boundary_face_sel = self.parse_flex_face_selector_arg(prog, arg.value, arg.line, arg.col, target.mesh, "crease")!;
+			has_boundary_of = true;
+			continue;
+		}
 		if ((arg.name.len == 0 && pos == 0) || arg.name == "edges" || arg.name == "edge")
 		{
-			edge_sel = self.parse_edge_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			if (has_edges_arg || has_boundary_of)
+			{
+				self.set_error(arg.line, arg.col, "crease() cannot specify both 'edges' and 'boundary_of'");
+				return EVAL_ERROR~;
+			}
+			bool is_bof = false;
+			self.parse_crease_edges_arg(prog, arg.value, arg.line, arg.col, &edge_sel, &boundary_face_sel, &is_bof)!;
+			if (is_bof) { has_boundary_of = true; } else { has_edges_arg = true; }
 			if (arg.name.len == 0) pos++;
 			continue;
 		}
@@ -10663,7 +10888,43 @@ fn Value? EvalCtx.eval_op_crease(&self, Program* prog, Expr e, Value* target, Ca
 		return EVAL_ERROR~;
 	}
 
-	(void)mesh::op_crease_edges(target.mesh, edge_sel, face_sel, weight);
+	if (has_boundary_of)
+	{
+		sz face_count = target.mesh.faces.len();
+		if (face_count > 0)
+		{
+			bool[] region_mask = alloc::new_array(tmem, bool, face_count);
+			List {sz} reg_faces = mesh::select_faces(target.mesh, boundary_face_sel, tmem);
+			foreach (fi : reg_faces) region_mask[fi] = true;
+
+			bool use_filter = (face_sel.kind != ALL);
+			bool[] filter_mask;
+			if (use_filter)
+			{
+				filter_mask = alloc::new_array(tmem, bool, face_count);
+				List {sz} f_faces = mesh::select_faces(target.mesh, face_sel, tmem);
+				foreach (fi : f_faces) filter_mask[fi] = true;
+			}
+
+			List {mesh::UndirectedEdge} all_edges = mesh::extract_edges(target.mesh, tmem);
+			foreach (edge : all_edges)
+			{
+				bool in_a = region_mask[edge.face_a];
+				bool in_b = (edge.face_b >= 0) && region_mask[edge.face_b];
+				if ((in_a == in_b) && !(in_a && edge.is_boundary)) continue;
+				if (use_filter)
+				{
+					bool hit = filter_mask[edge.face_a] || (edge.face_b >= 0 && filter_mask[edge.face_b]);
+					if (!hit) continue;
+				}
+				target.mesh.set_edge_crease(edge.a, edge.b, weight);
+			}
+		}
+	}
+	else
+	{
+		(void)mesh::op_crease_edges(target.mesh, edge_sel, face_sel, weight);
+	}
 	Value out = *target;
 	*target = {};
 	return out;
@@ -11874,7 +12135,14 @@ fn PolyMesh*? EvalCtx.resolve_mesh_or_part_name(&self, Value* v, sz line, sz col
 	return EVAL_ERROR~;
 }
 
-fn String? EvalCtx.resolve_displace_image_path(&self, String raw_path, sz line, sz col, String op_name = "displace_proj")
+fn String? EvalCtx.resolve_asset_read_path(
+	&self,
+	String raw_path,
+	sz line,
+	sz col,
+	String op_name,
+	String kind_label,
+	bool require_exists)
 {
 	if (raw_path.len == 0)
 	{
@@ -11894,12 +12162,12 @@ fn String? EvalCtx.resolve_displace_image_path(&self, String raw_path, sz line, 
 	{
 		if (eval_has_parent_segment(raw_path))
 		{
-			self.set_errorf(line, col, "Cannot load image '%s': '..' segments are not allowed under sandbox root", raw_path);
+			self.set_errorf(line, col, "Cannot load %s '%s': '..' segments are not allowed under sandbox root", kind_label, raw_path);
 			return EVAL_ERROR~;
 		}
 		if (raw_path[0] == '/' || raw_path[0] == '\\')
 		{
-			self.set_errorf(line, col, "Cannot load image '%s': absolute paths are not allowed under sandbox root", raw_path);
+			self.set_errorf(line, col, "Cannot load %s '%s': absolute paths are not allowed under sandbox root", kind_label, raw_path);
 			return EVAL_ERROR~;
 		}
 		DString out_path;
@@ -11916,12 +12184,12 @@ fn String? EvalCtx.resolve_displace_image_path(&self, String raw_path, sz line, 
 			Path? raw_norm = path::tnew(raw_path);
 			if (catch raw_norm)
 			{
-				self.set_errorf(line, col, "Invalid image path '%s'", raw_path);
+				self.set_errorf(line, col, "Invalid %s path '%s'", kind_label, raw_path);
 				return EVAL_ERROR~;
 			}
 			if (raw_norm.is_absolute() ?? false)
 			{
-				self.set_errorf(line, col, "Cannot load image '%s': absolute paths are not allowed under sandbox root", raw_path);
+				self.set_errorf(line, col, "Cannot load %s '%s': absolute paths are not allowed under sandbox root", kind_label, raw_path);
 				return EVAL_ERROR~;
 			}
 			Path base_p = root_abs;
@@ -11938,18 +12206,18 @@ fn String? EvalCtx.resolve_displace_image_path(&self, String raw_path, sz line, 
 			Path? joined = base_p.tappend((String)raw_norm);
 			if (catch joined)
 			{
-				self.set_errorf(line, col, "Invalid image path '%s'", raw_path);
+				self.set_errorf(line, col, "Invalid %s path '%s'", kind_label, raw_path);
 				return EVAL_ERROR~;
 			}
 			String target_str = (String)joined;
 			if (!eval_path_is_within(target_str, (String)root_abs))
 			{
-				self.set_errorf(line, col, "Cannot load image '%s': path escapes sandbox root", raw_path);
+				self.set_errorf(line, col, "Cannot load %s '%s': path escapes sandbox root", kind_label, raw_path);
 				return EVAL_ERROR~;
 			}
-			if (!file::is_file(target_str))
+			if (require_exists && !file::is_file(target_str))
 			{
-				self.set_errorf(line, col, "Cannot load image '%s': file not found", raw_path);
+				self.set_errorf(line, col, "Cannot load %s '%s': file not found", kind_label, raw_path);
 				return EVAL_ERROR~;
 			}
 			out_path.append_string(target_str);
@@ -11988,10 +12256,19 @@ fn String? EvalCtx.resolve_displace_image_path(&self, String raw_path, sz line, 
 	};
 	if (!found)
 	{
-		self.set_errorf(line, col, "Cannot load image '%s': file not found", raw_path);
-		return EVAL_ERROR~;
+		if (require_exists)
+		{
+			self.set_errorf(line, col, "Cannot load %s '%s': file not found", kind_label, raw_path);
+			return EVAL_ERROR~;
+		}
+		return dup_owned_str(raw_path, self.ev.allocator);
 	}
 	return resolved.copy_str(self.ev.allocator);
+}
+
+fn String? EvalCtx.resolve_displace_image_path(&self, String raw_path, sz line, sz col, String op_name = "displace_proj")
+{
+	return self.resolve_asset_read_path(raw_path, line, col, op_name, "image", true);
 }
 
 fn Value? EvalCtx.eval_op_tag(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -12163,10 +12440,8 @@ fn Value? EvalCtx.eval_op_shrinkwrap(&self, Program* prog, Expr e, Value* target
 	bool has_tgt = false;
 	sz tgt_line = e.line;
 	sz tgt_col = e.col;
-	double offset = 0.004;
-	mesh::ShrinkwrapMode mode = NEAREST_SURFACE;
-	FaceSelector faces_sel = { .kind = ALL };
-	double blend = 1.0;
+	mesh::ShrinkwrapParams params = mesh::default_shrinkwrap_params();
+	params.offset = 0.004;
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -12183,11 +12458,11 @@ fn Value? EvalCtx.eval_op_shrinkwrap(&self, Program* prog, Expr e, Value* target
 					case "nearest":
 					case "nearest_surface":
 					case "closest":
-						mode = NEAREST_SURFACE;
+						params.mode = NEAREST_SURFACE;
 					case "normal":
 					case "project_normal":
 					case "project":
-						mode = PROJECT_NORMAL;
+						params.mode = PROJECT_NORMAL;
 					default:
 						self.set_error(arg.line, arg.col, "shrinkwrap() mode must be 'nearest' or 'normal'");
 						return EVAL_ERROR~;
@@ -12198,13 +12473,13 @@ fn Value? EvalCtx.eval_op_shrinkwrap(&self, Program* prog, Expr e, Value* target
 		}
 		if ((arg.name.len == 0 && pos == 3) || arg.name == "faces" || arg.name == "sel")
 		{
-			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			params.faces = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
 			if (arg.name.len == 0) pos++;
 			continue;
 		}
 		if (arg.name == "region" || arg.name == "tag")
 		{
-			faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "shrinkwrap")!;
+			params.faces = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "shrinkwrap")!;
 			continue;
 		}
 
@@ -12225,8 +12500,8 @@ fn Value? EvalCtx.eval_op_shrinkwrap(&self, Program* prog, Expr e, Value* target
 					has_tgt = true;
 					tgt_line = arg.line;
 					tgt_col = arg.col;
-				case 1: offset = self.expect_num(&v, arg.line, arg.col, "shrinkwrap offset")!;
-				case 4: blend = self.expect_num(&v, arg.line, arg.col, "shrinkwrap blend")!;
+				case 1: params.offset = self.expect_num(&v, arg.line, arg.col, "shrinkwrap offset")!;
+				case 4: params.strength = self.expect_num(&v, arg.line, arg.col, "shrinkwrap strength")!;
 				default:
 					self.set_error(arg.line, arg.col, "shrinkwrap() accepts at most 5 positional arguments (target, offset=0.004, mode=\"nearest\", faces=all, blend=1.0)");
 					return EVAL_ERROR~;
@@ -12249,9 +12524,17 @@ fn Value? EvalCtx.eval_op_shrinkwrap(&self, Program* prog, Expr e, Value* target
 					tgt_line = arg.line;
 					tgt_col = arg.col;
 				case "offset":
-					offset = self.expect_num(&v, arg.line, arg.col, "shrinkwrap offset")!;
-				case "blend": case "factor":
-					blend = self.expect_num(&v, arg.line, arg.col, "shrinkwrap blend")!;
+					params.offset = self.expect_num(&v, arg.line, arg.col, "shrinkwrap offset")!;
+				case "blend": case "factor": case "strength":
+					params.strength = self.expect_num(&v, arg.line, arg.col, "shrinkwrap strength")!;
+				case "feather":
+					params.feather = self.expect_num(&v, arg.line, arg.col, "shrinkwrap feather")!;
+				case "max_dist": case "max_distance":
+					params.max_dist = self.expect_num(&v, arg.line, arg.col, "shrinkwrap max_dist")!;
+				case "max_angle": case "max_angle_deg":
+					params.max_angle_deg = self.expect_num(&v, arg.line, arg.col, "shrinkwrap max_angle")!;
+				case "relax": case "relax_iters":
+					params.relax_iters = self.expect_int(&v, arg.line, arg.col, "shrinkwrap relax")!;
 				default:
 					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'shrinkwrap'", arg.name);
 					return EVAL_ERROR~;
@@ -12265,10 +12548,10 @@ fn Value? EvalCtx.eval_op_shrinkwrap(&self, Program* prog, Expr e, Value* target
 		return EVAL_ERROR~;
 	}
 	PolyMesh* tgt_mesh = self.resolve_mesh_or_part_name(&tgt_val, tgt_line, tgt_col, "shrinkwrap")!;
-	PolyMesh? out = mesh::op_shrinkwrap(target.mesh, tgt_mesh, offset, mode, faces_sel, blend, self.ev.allocator);
+	PolyMesh? out = mesh::op_shrinkwrap_ex(target.mesh, tgt_mesh, params, self.ev.allocator);
 	if (catch out)
 	{
-		self.set_error(e.line, e.col, "shrinkwrap() requires non-empty meshes, finite offset, and blend in [0.0, 1.0]");
+		self.set_error(e.line, e.col, "shrinkwrap() requires non-empty meshes, finite offset, blend/strength in [0.0, 1.0], feather >= 0, max_angle <= 180, and relax in 0..16");
 		return EVAL_ERROR~;
 	}
 	return val_mesh_from(out, target, self.ev.allocator);
@@ -12871,7 +13154,7 @@ fn Value? EvalCtx.eval_op_sculpt_brush(&self, Program* prog, Expr e, Value* targ
 
 	if (!has_kind)
 	{
-		self.set_error(e.line, e.col, "sculpt_brush() requires kind (clay, flatten, pinch, draw, scrape)");
+		self.set_error(e.line, e.col, "sculpt_brush() requires kind (clay, flatten, pinch, draw, scrape, crease)");
 		return EVAL_ERROR~;
 	}
 	if (!has_at)
@@ -12887,6 +13170,726 @@ fn Value? EvalCtx.eval_op_sculpt_brush(&self, Program* prog, Expr e, Value* targ
 		return EVAL_ERROR~;
 	}
 	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn MatId? EvalCtx.resolve_material_slot_arg(&self, Value* v, sz line, sz col, String op_name)
+{
+	if (v.kind == NUMBER)
+	{
+		long idx = self.expect_long(v, line, col, string::tformat("%s material", op_name))!;
+		if (idx < 0 || idx >= (long)self.ev.scene.materials.len())
+		{
+			self.set_errorf(line, col, "%s(): material slot %d out of range", op_name, idx);
+			return EVAL_ERROR~;
+		}
+		return (MatId)idx;
+	}
+	if (v.kind == STRING)
+	{
+		if (v.str.len == 0 || v.str == "inherit") return (MatId)0;
+		MatId? found = self.ev.scene.find_material(v.str);
+		if (catch found)
+		{
+			self.set_errorf(line, col, "%s(): unknown material '%s'", op_name, v.str);
+			return EVAL_ERROR~;
+		}
+		return found;
+	}
+	if (v.kind == MATERIAL)
+	{
+		String name = v.mat.name;
+		if (name.len > 0)
+		{
+			if (try existing_id = self.ev.scene.find_material(name))
+			{
+				if (material_props_equal(self.ev.scene.material_of(existing_id), *v.mat))
+				{
+					return existing_id;
+				}
+			}
+			else
+			{
+				return self.ev.scene.upsert_material(*v.mat);
+			}
+		}
+		return self.upsert_inline_material(*v.mat);
+	}
+	self.set_errorf(line, col, "%s() material must be a material, material name, or slot index", op_name);
+	return EVAL_ERROR~;
+}
+
+fn Value? EvalCtx.eval_op_voxel_remesh(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	mesh::VoxelRemeshOptions opts = mesh::default_voxel_remesh_options();
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: opts.voxel_size = self.expect_num(&v, arg.line, arg.col, "voxel_remesh voxel_size")!;
+				case 1: opts.resolution = self.expect_int(&v, arg.line, arg.col, "voxel_remesh resolution")!;
+				case 2: opts.smooth_iters = self.expect_int(&v, arg.line, arg.col, "voxel_remesh smooth_iters")!;
+				case 3: opts.project_iters = self.expect_int(&v, arg.line, arg.col, "voxel_remesh project_iters")!;
+				case 4: opts.mirror_x = self.expect_bool(&v, arg.line, arg.col, "voxel_remesh mirror_x")!;
+				case 5: opts.iso_offset = self.expect_num(&v, arg.line, arg.col, "voxel_remesh iso_offset")!;
+				case 6: opts.smooth_angle_deg = (float)self.expect_num(&v, arg.line, arg.col, "voxel_remesh smooth_angle")!;
+				case 7: opts.material = self.resolve_material_slot_arg(&v, arg.line, arg.col, "voxel_remesh")!;
+				default:
+					self.set_error(arg.line, arg.col, "voxel_remesh() accepts at most 8 positional arguments (voxel_size=0, resolution=48, smooth_iters=2, project_iters=2, mirror_x=false, iso_offset=0, smooth_angle=60, material=0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "voxel_size": case "voxel":
+					opts.voxel_size = self.expect_num(&v, arg.line, arg.col, "voxel_remesh voxel_size")!;
+				case "resolution": case "res":
+					opts.resolution = self.expect_int(&v, arg.line, arg.col, "voxel_remesh resolution")!;
+				case "smooth_iters": case "smooth":
+					opts.smooth_iters = self.expect_int(&v, arg.line, arg.col, "voxel_remesh smooth_iters")!;
+				case "project_iters": case "project":
+					opts.project_iters = self.expect_int(&v, arg.line, arg.col, "voxel_remesh project_iters")!;
+				case "mirror_x": case "mirror":
+					opts.mirror_x = self.expect_bool(&v, arg.line, arg.col, "voxel_remesh mirror_x")!;
+				case "iso_offset": case "iso":
+					opts.iso_offset = self.expect_num(&v, arg.line, arg.col, "voxel_remesh iso_offset")!;
+				case "smooth_angle": case "smooth_angle_deg": case "angle":
+					opts.smooth_angle_deg = (float)self.expect_num(&v, arg.line, arg.col, "voxel_remesh smooth_angle")!;
+				case "material": case "mat":
+					opts.material = self.resolve_material_slot_arg(&v, arg.line, arg.col, "voxel_remesh")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'voxel_remesh'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? out = mesh::op_voxel_remesh(target.mesh, opts, self.ev.allocator);
+	if (catch err = out)
+	{
+		switch (err)
+		{
+			case mesh::REMESH_EMPTY_SURFACE:
+				self.set_error(e.line, e.col, "voxel_remesh() produced an empty surface (input must enclose non-empty volume)");
+			case mesh::REMESH_LIMIT_EXCEEDED:
+				self.set_error(e.line, e.col, "voxel_remesh() exceeded voxel or triangle safety limits");
+			default:
+				self.set_errorf(
+					e.line, e.col,
+					"voxel_remesh() requires resolution in %d..%d, smooth_iters in 0..%d, project_iters in 0..%d, and smooth_angle in 0..180",
+					mesh::MIN_REMESH_RESOLUTION, mesh::MAX_REMESH_RESOLUTION,
+					mesh::MAX_REMESH_SMOOTH_ITERS, mesh::MAX_REMESH_PROJECT_ITERS);
+		}
+		return EVAL_ERROR~;
+	}
+	Value res = val_mesh_from(out, target, self.ev.allocator);
+	res.smooth_set = true;
+	return res;
+}
+
+fn Value? EvalCtx.eval_op_sculpt_stroke(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	mesh::SculptStrokeParams params = mesh::default_sculpt_stroke_params();
+	bool has_kind = false;
+	bool has_pts = false;
+	List {Vec3d} pts;
+	pts.tinit();
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "kind" || arg.name == "brush" || arg.name == "mode")
+		{
+			params.kind = self.parse_sculpt_brush_kind_arg(prog, arg.value, arg.line, arg.col, "sculpt_stroke")!;
+			has_kind = true;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos == 6) || arg.name == "falloff")
+		{
+			params.falloff = self.parse_sculpt_falloff_arg(prog, arg.value, arg.line, arg.col, "sculpt_stroke")!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos == 10) || arg.name == "faces" || arg.name == "sel")
+		{
+			params.faces = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			params.faces = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "sculpt_stroke")!;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 1:
+					self.expect_vec3_list(&v, arg.line, arg.col, "sculpt_stroke points", &pts)!;
+					has_pts = true;
+				case 2: params.amount = self.expect_num(&v, arg.line, arg.col, "sculpt_stroke amount")!;
+				case 3: params.radius = self.expect_num(&v, arg.line, arg.col, "sculpt_stroke radius")!;
+				case 4: params.taper = self.expect_num(&v, arg.line, arg.col, "sculpt_stroke taper")!;
+				case 5: params.spacing = self.expect_num(&v, arg.line, arg.col, "sculpt_stroke spacing")!;
+				case 7: params.mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_stroke mirror_x")!;
+				case 8: params.smooth_curve = self.expect_bool(&v, arg.line, arg.col, "sculpt_stroke smooth_curve")!;
+				case 9: params.smooth_post = self.expect_int(&v, arg.line, arg.col, "sculpt_stroke smooth_post")!;
+				default:
+					self.set_error(arg.line, arg.col, "sculpt_stroke() accepts at most 11 positional arguments (kind, points, amount=0.01, radius=0.05, taper=0.20, spacing=0, falloff=\"smooth\", mirror_x=false, smooth_curve=true, smooth_post=0, faces=all)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "points": case "pts": case "path": case "curve":
+					self.expect_vec3_list(&v, arg.line, arg.col, "sculpt_stroke points", &pts)!;
+					has_pts = true;
+				case "amount": case "amp": case "strength": case "depth":
+					params.amount = self.expect_num(&v, arg.line, arg.col, "sculpt_stroke amount")!;
+				case "radius": case "r":
+					params.radius = self.expect_num(&v, arg.line, arg.col, "sculpt_stroke radius")!;
+				case "taper":
+					params.taper = self.expect_num(&v, arg.line, arg.col, "sculpt_stroke taper")!;
+				case "spacing":
+					params.spacing = self.expect_num(&v, arg.line, arg.col, "sculpt_stroke spacing")!;
+				case "mirror_x": case "mirror":
+					params.mirror_x = self.expect_bool(&v, arg.line, arg.col, "sculpt_stroke mirror_x")!;
+				case "smooth_curve":
+					params.smooth_curve = self.expect_bool(&v, arg.line, arg.col, "sculpt_stroke smooth_curve")!;
+				case "smooth_post":
+					params.smooth_post = self.expect_int(&v, arg.line, arg.col, "sculpt_stroke smooth_post")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sculpt_stroke'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_kind)
+	{
+		self.set_error(e.line, e.col, "sculpt_stroke() requires kind (clay, flatten, pinch, draw, scrape, crease)");
+		return EVAL_ERROR~;
+	}
+	if (!has_pts)
+	{
+		self.set_error(e.line, e.col, "sculpt_stroke() requires a 'points' list of >= 2 3D points");
+		return EVAL_ERROR~;
+	}
+
+	if (catch mesh::op_sculpt_stroke(target.mesh, pts.array_view(), params))
+	{
+		self.set_errorf(
+			e.line, e.col,
+			"sculpt_stroke() requires >= 2 finite points, radius > 0, taper in [0, 0.5], spacing >= 0, smooth_post in 0..%d, and non-negative amount for flatten/pinch/scrape",
+			mesh::MAX_SCULPT_STROKE_SMOOTH_POST);
+		return EVAL_ERROR~;
+	}
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_op_mesh_filter(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	mesh::MeshFilterParams params = mesh::default_mesh_filter_params();
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "kind" || arg.name == "filter" || arg.name == "mode")
+		{
+			params.kind = self.parse_mesh_filter_kind_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if ((arg.name.len == 0 && pos == 3) || arg.name == "faces" || arg.name == "sel")
+		{
+			params.faces = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if (arg.name == "region" || arg.name == "tag")
+		{
+			params.faces = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "mesh_filter")!;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 1: params.strength = self.expect_num(&v, arg.line, arg.col, "mesh_filter strength")!;
+				case 2: params.iters = self.expect_int(&v, arg.line, arg.col, "mesh_filter iters")!;
+				case 4: params.feather = self.expect_num(&v, arg.line, arg.col, "mesh_filter feather")!;
+				case 5: params.mirror_x = self.expect_bool(&v, arg.line, arg.col, "mesh_filter mirror_x")!;
+				default:
+					self.set_error(arg.line, arg.col, "mesh_filter() accepts at most 6 positional arguments (kind=\"smooth\", strength=0.35, iters=3, faces=all, feather=0.02, mirror_x=false)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "strength": case "amount": case "amp": case "factor":
+					params.strength = self.expect_num(&v, arg.line, arg.col, "mesh_filter strength")!;
+				case "iters": case "iterations":
+					params.iters = self.expect_int(&v, arg.line, arg.col, "mesh_filter iters")!;
+				case "feather":
+					params.feather = self.expect_num(&v, arg.line, arg.col, "mesh_filter feather")!;
+				case "mirror_x": case "mirror":
+					params.mirror_x = self.expect_bool(&v, arg.line, arg.col, "mesh_filter mirror_x")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'mesh_filter'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (catch mesh::op_mesh_filter(target.mesh, params))
+	{
+		self.set_errorf(
+			e.line, e.col,
+			"mesh_filter() requires strength in [0, 1] (or finite meters for inflate), iters in 1..%d, and feather >= 0",
+			mesh::MAX_SCULPT_SMOOTH_ITERS);
+		return EVAL_ERROR~;
+	}
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_op_transfer_tags(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Value src_val;
+	defer src_val.free();
+	bool has_src = false;
+	sz src_line = e.line;
+	sz src_col = e.col;
+	double max_dist = 0.0;
+	bool normalize_bounds = true;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					if (has_src)
+					{
+						self.set_error(arg.line, arg.col, "transfer_tags() received duplicate source argument");
+						return EVAL_ERROR~;
+					}
+					src_val = v;
+					v = {};
+					has_src = true;
+					src_line = arg.line;
+					src_col = arg.col;
+				case 1: max_dist = self.expect_num(&v, arg.line, arg.col, "transfer_tags max_dist")!;
+				case 2: normalize_bounds = self.expect_bool(&v, arg.line, arg.col, "transfer_tags normalize_bounds")!;
+				default:
+					self.set_error(arg.line, arg.col, "transfer_tags() accepts at most 3 positional arguments (source, max_dist=0.0, normalize_bounds=true)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "source": case "src": case "from": case "ref":
+					if (has_src)
+					{
+						self.set_error(arg.line, arg.col, "transfer_tags() received duplicate source argument");
+						return EVAL_ERROR~;
+					}
+					src_val = v;
+					v = {};
+					has_src = true;
+					src_line = arg.line;
+					src_col = arg.col;
+				case "max_dist": case "dist": case "distance":
+					max_dist = self.expect_num(&v, arg.line, arg.col, "transfer_tags max_dist")!;
+				case "normalize_bounds": case "normalize":
+					normalize_bounds = self.expect_bool(&v, arg.line, arg.col, "transfer_tags normalize_bounds")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'transfer_tags'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_src)
+	{
+		self.set_error(e.line, e.col, "transfer_tags() requires a tagged source mesh or scene part name");
+		return EVAL_ERROR~;
+	}
+	PolyMesh* src_mesh = self.resolve_mesh_or_part_name(&src_val, src_line, src_col, "transfer_tags")!;
+	if (catch mesh::op_transfer_tags(target.mesh, src_mesh, max_dist, normalize_bounds))
+	{
+		self.set_error(e.line, e.col, "transfer_tags() requires finite max_dist >= 0");
+		return EVAL_ERROR~;
+	}
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn void? EvalCtx.parse_bake_maps_value(
+	&self,
+	Value* v,
+	sz line,
+	sz col,
+	String op_name,
+	bool* bake_normal,
+	bool* bake_ao,
+	bool* bake_curvature,
+	bool* bake_height) => @pool()
+{
+	*bake_normal = false;
+	*bake_ao = false;
+	*bake_curvature = false;
+	*bake_height = false;
+
+	List {String} tokens;
+	tokens.tinit(4);
+	if (v.kind == STRING)
+	{
+		sz start = 0;
+		for (sz i = 0; i <= v.str.len; i++)
+		{
+			bool sep = (i == v.str.len) || v.str[i] == ',' || v.str[i] == '|' || v.str[i] == ';' || v.str[i] == ' ' || v.str[i] == '\t';
+			if (!sep) continue;
+			if (i > start) tokens.push(v.str[start:i - start]);
+			start = i + 1;
+		}
+	}
+	else if ((v.kind == LIST || v.kind == TUPLE) && v.elems != null)
+	{
+		foreach (&el : *v.elems)
+		{
+			if (el.kind != STRING)
+			{
+				self.set_errorf(line, col, "%s() maps list entries must be strings", op_name);
+				return EVAL_ERROR~;
+			}
+			String t = el.str.trim();
+			if (t.len > 0) tokens.push(t);
+		}
+	}
+	else
+	{
+		self.set_errorf(line, col, "%s() maps must be a comma-separated string or list of map names", op_name);
+		return EVAL_ERROR~;
+	}
+
+	foreach (tok : tokens)
+	{
+		switch (tok.to_lower_tcopy())
+		{
+			case "normal": case "normals":
+				*bake_normal = true;
+			case "ao": case "ambient_occlusion":
+				*bake_ao = true;
+			case "curvature": case "curv": case "cavity":
+				*bake_curvature = true;
+			case "height": case "disp": case "displacement":
+				*bake_height = true;
+			case "all":
+				*bake_normal = true;
+				*bake_ao = true;
+				*bake_curvature = true;
+				*bake_height = true;
+			default:
+				self.set_errorf(line, col, "%s() unknown bake map '%s' (expected normal, ao, curvature, height)", op_name, tok);
+				return EVAL_ERROR~;
+		}
+	}
+	if (!*bake_normal && !*bake_ao && !*bake_curvature && !*bake_height)
+	{
+		self.set_errorf(line, col, "%s() maps must enable at least one map (normal, ao, curvature, height)", op_name);
+		return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_mesh_or_part_arg(&self, Program* prog, ExprId eid)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name) && self.ev.scene.part_map.has_key(arg.name))
+	{
+		return val_str(arg.name, self.ev.allocator);
+	}
+	return self.eval_expr(prog, eid);
+}
+
+fn bool has_bake_target_kwarg(CallArg[] args) @local
+{
+	foreach (arg : args)
+	{
+		if (arg.name == "part" || arg.name == "target" || arg.name == "low") return true;
+	}
+	return false;
+}
+
+fn float? EvalCtx.expect_nonneg_float_arg(&self, Program* prog, CallArg arg, String op_name, String field_name)
+{
+	Value v = self.eval_expr(prog, arg.value)!;
+	defer v.free();
+	double num = self.expect_num(&v, arg.line, arg.col, string::tformat("%s %s", op_name, field_name))!;
+	if (num < 0.0)
+	{
+		self.set_errorf(arg.line, arg.col, "%s() %s must be >= 0", op_name, field_name);
+		return EVAL_ERROR~;
+	}
+	return (float)num;
+}
+
+fn Value? EvalCtx.eval_bake_from(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	String op_name = e.call.callee;
+	Value target_val;
+	defer target_val.free();
+	bool has_target = false;
+	sz tgt_line = e.line;
+	sz tgt_col = e.col;
+
+	if (piped != null)
+	{
+		if (piped.kind != MESH)
+		{
+			self.set_errorf(e.line, e.col, "'%s' piped target must be a mesh", op_name);
+			return EVAL_ERROR~;
+		}
+		target_val = *piped;
+		*piped = {};
+		has_target = true;
+	}
+
+	Value high_val;
+	defer high_val.free();
+	bool has_high = false;
+	sz high_line = e.line;
+	sz high_col = e.col;
+	float distance = 0.0f;
+	float cage_offset = 0.0f;
+	bool match_tags = true;
+	bool bake_normal = true;
+	bool bake_ao = true;
+	bool bake_curvature = true;
+	bool bake_height = false;
+	int pos_shift = (piped != null || has_bake_target_kwarg(args)) ? 0 : -1;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			if (pos_shift < 0 && pos == 0)
+			{
+				target_val = self.eval_mesh_or_part_arg(prog, arg.value)!;
+				has_target = true;
+				tgt_line = arg.line;
+				tgt_col = arg.col;
+			}
+			else
+			{
+				int slot = (int)pos + pos_shift;
+				switch (slot)
+				{
+					case 0:
+						if (has_high)
+						{
+							self.set_errorf(arg.line, arg.col, "%s() received duplicate high-poly source argument", op_name);
+							return EVAL_ERROR~;
+						}
+						high_val = self.eval_mesh_or_part_arg(prog, arg.value)!;
+						has_high = true;
+						high_line = arg.line;
+						high_col = arg.col;
+					case 1:
+						distance = self.expect_nonneg_float_arg(prog, arg, op_name, "distance")!;
+					case 2:
+						cage_offset = self.expect_nonneg_float_arg(prog, arg, op_name, "cage_offset")!;
+					case 3:
+						Value v = self.eval_expr(prog, arg.value)!;
+						defer v.free();
+						match_tags = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s match_tags", op_name))!;
+					case 4:
+						Value v = self.eval_expr(prog, arg.value)!;
+						defer v.free();
+						self.parse_bake_maps_value(&v, arg.line, arg.col, op_name, &bake_normal, &bake_ao, &bake_curvature, &bake_height)!;
+					default:
+						self.set_errorf(arg.line, arg.col, "%s() accepts (high, distance=0, cage_offset=0, match_tags=true, maps=\"normal,ao,curvature\")", op_name);
+						return EVAL_ERROR~;
+				}
+			}
+			pos++;
+			continue;
+		}
+
+		switch (arg.name)
+		{
+			case "part": case "target": case "low":
+				if (has_target)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() received duplicate target argument", op_name);
+					return EVAL_ERROR~;
+				}
+				target_val = self.eval_mesh_or_part_arg(prog, arg.value)!;
+				has_target = true;
+				tgt_line = arg.line;
+				tgt_col = arg.col;
+			case "high": case "source": case "src": case "from":
+				if (has_high)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() received duplicate high-poly source argument", op_name);
+					return EVAL_ERROR~;
+				}
+				high_val = self.eval_mesh_or_part_arg(prog, arg.value)!;
+				has_high = true;
+				high_line = arg.line;
+				high_col = arg.col;
+			case "distance": case "dist":
+				distance = self.expect_nonneg_float_arg(prog, arg, op_name, "distance")!;
+			case "cage_offset": case "cage":
+				cage_offset = self.expect_nonneg_float_arg(prog, arg, op_name, "cage_offset")!;
+			case "match_tags":
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				match_tags = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s match_tags", op_name))!;
+			case "maps":
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				self.parse_bake_maps_value(&v, arg.line, arg.col, op_name, &bake_normal, &bake_ao, &bake_curvature, &bake_height)!;
+			case "normal":
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				bake_normal = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s normal", op_name))!;
+			case "ao":
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				bake_ao = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s ao", op_name))!;
+			case "curvature": case "curv":
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				bake_curvature = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s curvature", op_name))!;
+			case "height":
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				bake_height = self.expect_bool(&v, arg.line, arg.col, string::tformat("%s height", op_name))!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, op_name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_target)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires a target mesh or scene part name", op_name);
+		return EVAL_ERROR~;
+	}
+	if (!has_high)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires a high-poly source mesh or scene part name", op_name);
+		return EVAL_ERROR~;
+	}
+	if (!bake_normal && !bake_ao && !bake_curvature && !bake_height)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires at least one enabled map (normal, ao, curvature, height)", op_name);
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh* high_mesh = self.resolve_mesh_or_part_name(&high_val, high_line, high_col, op_name)!;
+	if (high_mesh.faces.len() == 0 || high_mesh.verts.len() == 0)
+	{
+		self.set_errorf(high_line, high_col, "%s() high-poly source mesh is empty", op_name);
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh high_clone = high_mesh.clone(self.ev.allocator);
+	if (target_val.kind == STRING)
+	{
+		if (target_val.str.len == 0)
+		{
+			high_clone.free();
+			self.set_errorf(tgt_line, tgt_col, "%s() part name cannot be empty", op_name);
+			return EVAL_ERROR~;
+		}
+		if (catch err = self.ev.scene.set_part_bake_source(
+			target_val.str,
+			high_clone,
+			distance,
+			cage_offset,
+			match_tags,
+			bake_normal,
+			bake_ao,
+			bake_curvature,
+			bake_height))
+		{
+			high_clone.free();
+			if (err == mesh::PART_NOT_FOUND)
+			{
+				self.set_errorf(tgt_line, tgt_col, "%s(): part '%s' not found in scene", op_name, target_val.str);
+			}
+			else
+			{
+				self.set_errorf(e.line, e.col, "%s() received invalid bake transfer parameters", op_name);
+			}
+			return EVAL_ERROR~;
+		}
+		return val_none();
+	}
+
+	if (target_val.kind != MESH)
+	{
+		high_clone.free();
+		self.set_errorf(tgt_line, tgt_col, "%s() target must be a mesh or scene part name", op_name);
+		return EVAL_ERROR~;
+	}
+
+	if (target_val.bake_src != null)
+	{
+		target_val.bake_src.high.free();
+		alloc::free(target_val.allocator, target_val.bake_src);
+	}
+	BakeSourceAttachment* bs = alloc::new(self.ev.allocator, BakeSourceAttachment);
+	*bs = {
+		.high = high_clone,
+		.distance = distance,
+		.cage_offset = cage_offset,
+		.match_tags = match_tags,
+		.bake_normal = bake_normal,
+		.bake_ao = bake_ao,
+		.bake_curvature = bake_curvature,
+		.bake_height = bake_height,
+	};
+	target_val.bake_src = bs;
+	Value out = target_val;
+	target_val = {};
+	return out;
 }
 
 fn FaceSelector? EvalCtx.resolve_flex_face_selector_value(
