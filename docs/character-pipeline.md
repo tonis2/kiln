@@ -258,7 +258,81 @@ tail = skin_tree([
 
 ---
 
-## 7. Validation Checklist, Lint & Export
+## 7. Game-Ready ~5K-Triangle Workflow (External `.glb`/`.obj` + High-to-Low `bake_from`)
+
+When dressing an external humanoid base mesh (e.g. a 3–5K-tri Tripo, MakeHuman, or artist-sculpted `.glb`/`.obj`) for real-time games, naive `subsurf(1)` + un-decimated garment extraction easily balloons past 50K tris and 20+ draw calls. The pattern below keeps a fully clothed, **100% watertight** character around **~5,000 triangles and 1 draw call** without losing facial or sculpted garment fidelity:
+
+1. **Keep the un-subsurfed base for visible skin**: Apply `transfer_tags` and gentle proportion edits (`shape_ring`, `mesh_filter`) on `_body_base`, and only call `subsurf(1)` on a separate `_body_hi` copy used for smooth garment extraction and `bake_from()` normal/AO baking. This preserves the artist's original face and 5-finger hand topology instead of subdividing and distorting it back down.
+2. **Cull occluded skin *before* decimating `body`**: Pass watertight `solid=true` high-poly garments into `cull_under(..., max_depth=0.06, keep_rim=1)` so hidden torso, leg, and foot skin is stripped cleanly. *(Tip: if you `ground()` boots, pass the pre-`ground()` boot mesh to `cull_under` so foot soles stay strictly enclosed and get culled completely.)*
+3. **Use `focus`-weighted QEM `decimate()` + `bake_from()`**: Weight the face (`12x`) and hands (`4x`) during `body` decimation so spare triangles collapse on flat limbs/neck rather than eyes or fingers, and attach `bake_from(_part_hi, distance=0.02)` to every decimated garment/hair/body part so smooth subsurf curvature and sculpted creases bake into the normal map.
+4. **Add +2–3 mm garment clearance**: Coarser 400–500-tri garments flatten slightly across curves, so step offsets cleanly (`shirt=0.010`, `trousers=0.013`, `vest=0.018`, `belt=0.024`, `baldric=0.028`) and keep `solid=true` on garments with visible rims so edges never look jagged.
+
+```python
+import "std/anatomy.kiln"
+import "std/characters.kiln"
+
+# 1. Clean un-subsurfed base for visible skin + subsurf(1) high-poly copy for extraction & normal baking
+_ref       = humanoid_base(height=1.78, pose="tpose", subdivs=0)
+_body_base = load("base_character.glb", scale=1.78, center=true, ground=true, groups_as_tags=true)
+  | transfer_tags(_ref, normalize_bounds=true)
+  | shape_ring(at=(0.0, 1.33, 0.0), scale=(1.04, 1.04), radius=0.18, smooth=2)
+  | smooth(60)
+_body_hi   = _body_base | subsurf(1) | smooth(60)
+
+# 2. Extract smooth high-poly garments, QEM-decimate to tight budgets, bake normals from high-poly
+_shirt_hi = _body_hi | extract(by_tag("chest|abdomen|upper_arm"), offset=0.010, thickness=0.004, border_smooth=4, solid=true)
+shirt     = _shirt_hi | decimate(target_tris=420, angle=60) | bake_from(_shirt_hi, distance=0.02) | smooth(55) | mat(mat_linen)
+
+_vest_hi  = _body_hi | extract(by_tag("chest|abdomen") - by_box((-0.048, 0.94, 0.0), (0.048, 1.52, 0.30)), offset=0.018, thickness=0.006, border_smooth=4, solid=true)
+vest      = _vest_hi  | decimate(target_tris=420, angle=55) | bake_from(_vest_hi,  distance=0.02) | smooth(55) | mat(mat_vest)
+
+_boots_raw = _body_hi | extract(by_tag("shin|foot") & by_box((-0.40, 0.0, -0.40), (0.40, 0.39, 0.40)), offset=0.016, thickness=0.008, border_smooth=5, flare=0.012, solid=true)
+_boots_hi  = _boots_raw | ground()
+boots      = _boots_hi | decimate(target_tris=500, angle=55) | bake_from(_boots_hi, distance=0.02) | ground() | smooth(55) | mat(mat_leather)
+
+# 3. Strip hidden skin (use pre-ground _boots_raw), protect face (12x) & hands (4x), bake high-poly skin normals
+body = _body_base
+  | cull_under([_shirt_hi, _vest_hi, _trousers_hi, _boots_raw, _bracers_hi, _belt_hi, _hair_hi], max_depth=0.06, keep_rim=1)
+  | decimate(
+      target_tris=1700, preserve_boundary=true, angle=60,
+      focus=[
+        ((0.0, 1.65, 0.04), 0.14, 12.0),   # face
+        ((0.80, 1.40, 0.0), 0.14,  4.0),   # left hand
+        ((-0.80, 1.40, 0.0), 0.14, 4.0)    # right hand
+      ]
+    )
+  | bake_from(_body_hi, distance=0.025)
+  | uv_weight(4.0, faces=by_tag("face"))
+  | smooth(60)
+  | mat(mat_skin)
+```
+
+### Typical ~5K Triangle Budget Breakdown
+
+| Part Group | Target Tris | Notes |
+|---|---:|---|
+| Visible `body` (head, neck, arms, 5-finger hands) | ~1,700 | Occluded torso/legs/feet removed by `cull_under` |
+| Major garments (`boots`, `trousers`, `shirt`, `vest`) | ~1,800 | ~420–500 tris each, `solid=true` + `bake_from` |
+| Sculpted `hair` | ~360 | Sculpted creases baked onto low-poly cap via `bake_from` |
+| Armor & accessories (`pauldron`, `bracers`, `belt`, `baldric`, `pouch`, `buckle`) | ~1,000 | Lean primitives + normal-baked extracted shells |
+| 3D Eyes (`sclera`, `iris`, `pupil`) | ~180 | `sphere(segs=8, rings=6)` + low-seg iris/pupil discs |
+| **Total** | **~5,000** | **1 mesh / 1 draw call** with `--atlas --merge` |
+
+### Export Flags for Single-Draw-Call Game Assets
+
+```bash
+# Universal viewer-safe single-atlas .glb (1 mesh, 1 material, 1024px PNG, ~4 MB)
+kiln bake character_5k.kiln --out character_5k.glb --atlas --merge --res 1024
+
+# Compact engine build (KTX2 + mesh quantization, ~1–2.5 MB; add --lods 3 for auto LOD chain)
+kiln bake character_5k.kiln --out character_5k_game.glb --atlas --merge --res 1024 --textures ktx2 --quantize
+```
+
+> **Tip**: At 5K tris, mesh geometry is only ~250 KB of the `.glb`; texture resolution and format dominate file size. Use `--res 1024` PNG for maximum viewer compatibility (e.g. Apple Quick Look), or `--textures ktx2 --quantize` (or `--res 512`) for shipping mobile/web builds.
+
+---
+
+## 8. Validation Checklist, Lint & Export
 
 Always verify both geometry integrity and silhouette fidelity:
 
