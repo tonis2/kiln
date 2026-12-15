@@ -84,6 +84,7 @@ enum TexOpKind : char
 	LOAD_CURVATURE,
 	LOAD_U,
 	LOAD_V,
+	LOAD_TIME,
 	LOAD_SREG,
 	STORE_SREG,
 	LOAD_CREG,
@@ -693,6 +694,14 @@ struct TexProgram
 	bool unlit;
 	<* True when baked as a seamless repeating 2D tile instead of UV-space geometry maps. *>
 	bool tileable;
+	<* Sprite-sheet flipbook column count (`0` or `1x1` = disabled). *>
+	uint flipbook_cols;
+	<* Sprite-sheet flipbook row count (`0` or `1x1` = disabled). *>
+	uint flipbook_rows;
+	<* True when flipbook `time` wraps (`k / N`) instead of clamping the last frame to `1.0` (`k / (N - 1)`). *>
+	bool flipbook_loop;
+	<* True when `uv_scale` was explicitly authored rather than auto-derived for a flipbook grid. *>
+	bool has_uv_scale;
 	<* glTF `KHR_texture_transform` UV scale (`{ 1, 1 }` = identity). *>
 	Vec2f uv_scale;
 	<* glTF `KHR_texture_transform` UV offset (`{ 0, 0 }` = identity). *>
@@ -802,6 +811,10 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.ior = self.has_ior ? self.ior : (self.ior > 0.0f ? self.ior : 1.5f);
 	copy.unlit = self.unlit;
 	copy.tileable = self.tileable;
+	copy.flipbook_cols = self.flipbook_cols;
+	copy.flipbook_rows = self.flipbook_rows;
+	copy.flipbook_loop = self.flipbook_loop;
+	copy.has_uv_scale = self.has_uv_scale;
 	copy.uv_scale = (self.uv_scale.x != 0.0f || self.uv_scale.y != 0.0f) ? self.uv_scale : (Vec2f){ 1.0f, 1.0f };
 	copy.uv_offset = self.uv_offset;
 	copy.uv_rot = self.uv_rot;
@@ -2013,6 +2026,8 @@ fn void exec_code_slice(
 				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.u;
 			case LOAD_V:
 				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.v;
+			case LOAD_TIME:
+				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.time;
 
 			case LOAD_SREG:
 				if (vm.sp < (int)TEX_VM_STACK_CAP && ins.target >= 0 && ins.target < (int)TEX_VM_SREG_CAP)

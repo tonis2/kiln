@@ -62,7 +62,9 @@ const String SCHEMA_EVAL @private =
 	`"code":{"type":"string","description":"The .kiln script or incremental statements to execute."},`
 	`"source":{"type":"string","description":"Alias of code."},`
 	`"preview":{"type":"boolean","description":"Render and attach a studio preview PNG when visible parts exist (default true)."},`
-	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top","ring"],"description":"Preview camera preset (default quad; 'ring' renders an 8-angle 360-deg contact sheet)."},`
+	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top","ring","strip"],"description":"Preview camera preset (default quad; 'ring' renders an 8-angle 360-deg contact sheet; 'strip' renders animation frames)."},`
+	`"anim_time":{"type":"number","description":"Animation playback timestamp in seconds for single-frame preview evaluation."},`
+	`"anim_frames":{"type":"integer","description":"Number of animation frames in 2..16 when view='strip' (default 8)."},`
 	`"width":{"type":"integer","description":"Preview width in pixels, clamped to 64..2048 (default 512)."},`
 	`"height":{"type":"integer","description":"Preview height in pixels, clamped to 64..2048 (default 512)."},`
 	`"wireframe":{"type":"boolean","description":"Overlay triangle wireframe edges on the preview (default false)."},`
@@ -114,7 +116,9 @@ const String SCHEMA_EXPORT @private =
 	`"lods":{"type":"integer","description":"Number of LOD levels to export (0 or 1 = LOD0 only; 2..8 emits <name>_LOD0.._LOD{N-1} sharing LOD0 textures, default 0)."},`
 	`"lod_ratio":{"type":"number","description":"Per-step triangle retention ratio between consecutive LOD levels in 0.05..0.95 (default 0.5)."},`
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
-	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top","ring"],"description":"Camera preset for preview_path (default quad; 'ring' renders an 8-angle 360-deg contact sheet)."},`
+	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top","ring","strip"],"description":"Camera preset for preview_path (default quad; 'ring' renders an 8-angle 360-deg contact sheet; 'strip' renders animation frames)."},`
+	`"anim_time":{"type":"number","description":"Animation playback timestamp in seconds for single-frame preview evaluation."},`
+	`"anim_frames":{"type":"integer","description":"Number of animation frames in 2..16 when view='strip' (default 8)."},`
 	`"cam_yaw":{"type":"number","description":"Debug camera orbit azimuth in degrees (0=+Z front, 90=+X right). Defaults view to 'iso' when view omitted."},`
 	`"cam_pitch":{"type":"number","description":"Debug camera orbit elevation in degrees (-85..85). Defaults view to 'iso' when view omitted."},`
 	`"cam_zoom":{"type":"number","description":"Framing zoom multiplier (> 0; 2.0 frames 2x tighter)."},`
@@ -303,7 +307,7 @@ fn void append_export_stats_fields(DString* out, String path_str, GlbExportStats
 	out.append_string(`"path":`);
 	append_json_string(out, path_str);
 	out.appendf(
-		`,"nodes":%d,"meshes":%d,"primitives":%d,"materials":%d,"vertices":%d,"triangles":%d,"colliders":%d,"collider_meshes":%d,"bytes":%d`,
+		`,"nodes":%d,"meshes":%d,"primitives":%d,"materials":%d,"vertices":%d,"triangles":%d,"colliders":%d,"collider_meshes":%d,"animations":%d,"bytes":%d`,
 		stats.nodes,
 		stats.meshes,
 		stats.primitives,
@@ -312,6 +316,7 @@ fn void append_export_stats_fields(DString* out, String path_str, GlbExportStats
 		stats.triangles,
 		stats.colliders,
 		stats.collider_meshes,
+		stats.animations,
 		stats.bytes
 	);
 }
@@ -495,6 +500,27 @@ fn void? parse_preview_camera_args(
 		opts.cam_fov_deg = (float)v;
 	}
 	opts.focus = opt_string(args, "focus", "", detail)!;
+	if (has_non_null_arg(args, "anim_time"))
+	{
+		double v = opt_float(args, "anim_time", 0.0, detail)!;
+		if (!math::is_finite(v))
+		{
+			detail.append_string("`anim_time` must be a finite number");
+			return TOOL_BAD_ARGS~;
+		}
+		opts.anim_time = v;
+		opts.has_anim_time = true;
+	}
+	if (has_non_null_arg(args, "anim_frames"))
+	{
+		int n = opt_int(args, "anim_frames", 8, detail)!;
+		if (n < 2 || n > 16)
+		{
+			detail.append_string("`anim_frames` must be an integer in 2..16");
+			return TOOL_BAD_ARGS~;
+		}
+		opts.anim_frames = (uint)n;
+	}
 }
 
 fn bool has_parent_segment(String raw) @private
@@ -945,13 +971,14 @@ fn String format_inspect_json(
 		}
 
 		out.appendf(
-			`],"summary":{"parts":%d,"tris":%d,"verts":%d,"render_verts":%d,"draw_calls":%d,"materials":%d}`,
+			`],"summary":{"parts":%d,"tris":%d,"verts":%d,"render_verts":%d,"draw_calls":%d,"materials":%d,"animations":%d}`,
 			report.total_parts,
 			report.total_tris,
 			report.total_verts,
 			render_verts,
 			report.draw_calls,
-			report.unique_materials
+			report.unique_materials,
+			scene.animations.len()
 		);
 
 		if (lint)
@@ -1076,7 +1103,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	PreviewView? parsed_view = preview::parse_view(view_str);
 	if (catch parsed_view)
 	{
-		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, top, or ring", view_str);
+		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, top, ring, or strip", view_str);
 		return TOOL_BAD_ARGS~;
 	}
 	PreviewChannel? parsed_channel = preview::parse_channel(channel_str);
@@ -1515,7 +1542,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	PreviewView? parsed_view = preview::parse_view(view_str);
 	if (catch parsed_view)
 	{
-		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, top, or ring", view_str);
+		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, top, ring, or strip", view_str);
 		return TOOL_BAD_ARGS~;
 	}
 	PreviewChannel? parsed_channel = preview::parse_channel(channel_str);

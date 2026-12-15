@@ -1,0 +1,190 @@
+# kiln Standard Library — Procedural VFX Shaders & Composable Spell Geometry
+# Native Y-up, meters. Unlit double-sided alpha-masked shaders & UV-mapped spell meshes.
+
+# Vertical flame streaks with turbulent FBM breakup and smooth top/bottom alpha fade.
+def vfx_fire_mat(core="#fff4c2", mid="#ff6b1a", edge="#991a00", strength=4.5, scale=4.0, seed=1) {
+  sc = max(scale, 1.0)
+  streaks = fbm_aniso(sc * 2.0, 2.0, max(sc * 0.5, 1.0), 4, seed=seed)
+  turb = fbm(sc, 4, seed=seed + 19)
+  wisp = ridged(sc * 1.5, 3, seed=seed + 37)
+  v_fade = smoothstep(0.0, 0.14, v) * (1.0 - smoothstep(0.46, 0.98, v + (turb - 0.5) * 0.28))
+  heat = clamp((streaks * 0.50 + turb * 0.30 + wisp * 0.25) * v_fade * 1.45, 0.0, 1.0)
+  col = lerp(lerp(edge, mid, smoothstep(0.10, 0.55, heat)), core, smoothstep(0.58, 0.92, heat))
+  alpha_m = clamp(smoothstep(0.08, 0.44, heat * 1.15) * v_fade, 0.0, 1.0)
+  pbr(
+    color=col,
+    rough=0.90,
+    metal=0.0,
+    alpha=alpha_m,
+    emissive=col,
+    emissive_strength=max(strength, 0.0) * clamp(0.20 + heat * 1.15, 0.0, 1.4),
+    unlit=true,
+    double_sided=true,
+    tileable=true,
+    seed=seed
+  )
+}
+
+# Swirling Voronoi + warped FBM arcane plasma energy with glowing cell veins.
+def vfx_arcane_mat(core="#e8f6ff", mid="#4dc8ff", edge="#4b22c8", strength=5.0, scale=5.0, seed=2) {
+  sc = max(scale, 1.0)
+  voro = voronoi(scale=sc, jitter=0.9, gap=0.04, bevel=0.14, seed=seed)
+  veins = pow(clamp(1.0 - voro.edge_dist, 0.0, 1.0), 2.0)
+  swirl = warped(sc * 0.9, 0.72, seed=seed + 17)
+  mist = fbm(sc * 1.4, 3, seed=seed + 31)
+  v_env = smoothstep(0.0, 0.14, v) * (1.0 - smoothstep(0.84, 1.0, v))
+  energy = clamp((swirl * 0.45 + veins * 0.62 + mist * 0.22) * (0.45 + 0.55 * v_env), 0.0, 1.0)
+  col = lerp(lerp(edge, mid, smoothstep(0.18, 0.58, energy)), core, smoothstep(0.62, 0.94, energy))
+  alpha_m = clamp(smoothstep(0.14, 0.58, energy) * (0.35 + 0.65 * v_env), 0.0, 1.0)
+  pbr(
+    color=col,
+    rough=0.75,
+    metal=0.0,
+    alpha=alpha_m,
+    emissive=col,
+    emissive_strength=max(strength, 0.0) * clamp(0.25 + energy * 1.05, 0.0, 1.3),
+    unlit=true,
+    double_sided=true,
+    tileable=true,
+    seed=seed
+  )
+}
+
+# Ridged electric arcs with sharp white-hot core and colored plasma halo.
+def vfx_lightning_mat(core="#ffffff", glow="#55c8ff", strength=7.0, scale=6.0, seed=3) {
+  sc = max(scale, 1.0)
+  arc_a = ridged(sc, 4, seed=seed)
+  arc_b = ridged(sc * 1.65, 3, seed=seed + 23)
+  streak = fbm_aniso(max(sc * 0.6, 1.0), 2.0, sc * 2.0, 3, seed=seed + 41)
+  bolt = clamp(max(arc_a, arc_b * 0.88) * (0.62 + 0.55 * streak), 0.0, 1.0)
+  glow_m = smoothstep(0.40, 0.82, bolt)
+  core_m = smoothstep(0.75, 0.94, bolt)
+  col = lerp(glow, core, core_m)
+  alpha_m = clamp(glow_m * 0.86 + core_m * 0.34, 0.0, 1.0)
+  pbr(
+    color=col,
+    rough=0.45,
+    metal=0.0,
+    alpha=alpha_m,
+    emissive=col,
+    emissive_strength=max(strength, 0.0) * clamp(0.30 * glow_m + 0.95 * core_m, 0.0, 1.25),
+    unlit=true,
+    double_sided=true,
+    tileable=true,
+    seed=seed
+  )
+}
+
+# Directional crescent weapon-slash gradient (u: inner->outer leading rim, v: tail->tip sweep).
+def vfx_slash_mat(core="#ffffff", mid="#48e5ff", edge="#1b4fd8", strength=5.5, seed=4) {
+  streak = fbm_aniso(8.0, 2.0, 2.0, 4, seed=seed)
+  turb = fbm(5.0, 3, seed=seed + 13)
+  radial = smoothstep(0.12, 0.84, u) * (1.0 - smoothstep(0.90, 1.0, u))
+  lead_rim = smoothstep(0.68, 0.90, u) * (1.0 - smoothstep(0.92, 1.0, u))
+  sweep_env = smoothstep(0.02, 0.35, v) * (1.0 - smoothstep(0.84, 1.0, v))
+  slash_e = clamp((radial * (0.45 + 0.68 * streak) + lead_rim * 0.42 + (turb - 0.5) * 0.12) * sweep_env, 0.0, 1.0)
+  col = lerp(lerp(edge, mid, smoothstep(0.14, 0.56, slash_e)), core, smoothstep(0.58, 0.90, slash_e))
+  alpha_m = clamp(smoothstep(0.08, 0.44, slash_e), 0.0, 1.0)
+  pbr(
+    color=col,
+    rough=0.40,
+    metal=0.0,
+    alpha=alpha_m,
+    emissive=col,
+    emissive_strength=max(strength, 0.0) * clamp(0.25 + slash_e * 1.10, 0.0, 1.35),
+    unlit=true,
+    double_sided=true,
+    tileable=true,
+    seed=seed
+  )
+}
+
+# Concentric SDF magic rings, inner hex seal, and geometric radial ticks in [0, 1]^2 UV space.
+def vfx_rune_ring_mat(color="#55e8ff", strength=4.5, rings=3, ticks=16, seed=5) {
+  dx = u - 0.5
+  dy = v - 0.5
+  r = sqrt(dx * dx + dy * dy)
+  outer_sdf = sd_ring(r=0.44, width=0.016, cx=0.5, cy=0.5) | sd_show(bevel=0.006)
+  inner_sdf = sd_ring(r=0.20, width=0.014, cx=0.5, cy=0.5) | sd_show(bevel=0.005)
+  hex_sdf = sd_polygon(sides=6, r=0.20, cx=0.5, cy=0.5) | sd_annular(r=0.010) | sd_show(bevel=0.005)
+  n_rings = max(rings, 1.0)
+  r_norm = clamp((r - 0.20) / 0.24, 0.0, 1.0)
+  in_band = smoothstep(0.18, 0.20, r) * (1.0 - smoothstep(0.44, 0.46, r))
+  ring_harm = (rings > 1.5 ? smoothstep(0.84, 0.97, cos(r_norm * max(n_rings - 1.0, 1.0) * 6.2831853)) * in_band : 0.0)
+  ax = abs(dx)
+  ay = abs(dy)
+  t_rat = min(ax, ay) / max(max(ax, ay), 1e-5)
+  a0 = t_rat * (0.78539816 + 0.273 * (1.0 - t_rat))
+  a1 = ay > ax ? (1.57079633 - a0) : a0
+  a2 = dx < 0.0 ? (3.14159265 - a1) : a1
+  ang = dy < 0.0 ? (6.2831853 - a2) : a2
+  u_ang = ang / 6.2831853
+  t_cnt = max(ticks, 1.0)
+  tick_dist = abs(fract(u_ang * t_cnt) - 0.5) * 2.0
+  tick_line = 1.0 - smoothstep(0.08, 0.22, tick_dist)
+  tick_band = smoothstep(0.22, 0.24, r) * (1.0 - smoothstep(0.41, 0.43, r))
+  sector_var = step(0.25, fract(sin(floor(u_ang * t_cnt) * 12.9898 + seed * 7.23) * 43758.5453))
+  tick_m = tick_line * tick_band * (0.45 + 0.55 * sector_var)
+  rune_m = clamp(max(max(outer_sdf, inner_sdf), max(hex_sdf, max(ring_harm, tick_m))), 0.0, 1.0)
+  col = lerp(color, "#ffffff", smoothstep(0.65, 1.0, rune_m) * 0.45)
+  pbr(
+    color=col,
+    rough=0.35,
+    metal=0.0,
+    alpha=rune_m,
+    emissive=col,
+    emissive_strength=max(strength, 0.0) * rune_m,
+    unlit=true,
+    double_sided=true,
+    tileable=true,
+    seed=seed
+  )
+}
+
+# Procedural time-driven flipbook expanding blast: bright ignition -> turbulent fire -> eroding smoke.
+def vfx_explosion_flipbook_mat(core="#fff8cc", mid="#ff6a14", smoke="#2a1e1a", cols=4, rows=4, strength=5.5, seed=6) {
+  t = clamp(time, 0.0, 1.0)
+  dx = u - 0.5
+  dy = v - 0.5
+  r = sqrt(dx * dx + dy * dy)
+  n1 = fbm(5.0, 4, seed=seed)
+  n2 = warped(4.0, 0.65, seed=seed + 17)
+  n3 = ridged(6.0, 3, seed=seed + 31)
+  rad = 0.12 + 0.35 * pow(t, 0.55)
+  jit = (n1 * 0.65 + n2 * 0.35 - 0.5) * (0.08 + 0.14 * t)
+  d = r + jit
+  outer_env = 1.0 - smoothstep(max(rad - 0.08, 0.01), rad + 0.03, d)
+  erode_cut = smoothstep(0.52, 1.0, t) * smoothstep(0.16, 0.72, (1.0 - n2) + (1.0 - n1) * 0.35)
+  alpha_m = clamp(outer_env * (1.0 - erode_cut * 0.92) * (1.0 - smoothstep(0.84, 1.0, t) * 0.85), 0.0, 1.0)
+  cool = smoothstep(0.14, 0.72, t)
+  heat = clamp((1.0 - cool) * (0.55 + 0.45 * outer_env) + n3 * 0.38 * (1.0 - smoothstep(0.55, 0.94, t)) - r * 0.50, 0.0, 1.0)
+  col = lerp(lerp(smoke, mid, smoothstep(0.12, 0.52, heat)), core, smoothstep(0.56, 0.92, heat))
+  glow = clamp(heat * 1.25 * (1.0 - smoothstep(0.58, 0.94, t)) * alpha_m, 0.0, 1.5)
+  pbr(
+    color=col,
+    rough=0.88,
+    metal=0.0,
+    alpha=alpha_m,
+    emissive=col,
+    emissive_strength=max(strength, 0.0) * glow,
+    unlit=true,
+    double_sided=true,
+    tileable=true,
+    flipbook=(cols, rows),
+    seed=seed
+  )
+}
+
+# --- Composable VFX Spell Mesh Helpers ---
+
+# Open twisted vortex cone shell grounded at y = 0 with seamless [0, 1]^2 cylindrical UVs.
+def vfx_spell_vortex(r_bot=0.25, r_top=0.9, h=1.8, twist=180.0) =
+  vfx_cone(r_bot=r_bot, r_top=r_top, h=h, twist=twist)
+
+# Curved crescent weapon-slash arc centered along +Z with radial/sweep [0, 1]^2 UVs.
+def vfx_spell_slash(radius=1.1, arc=160.0, width=0.38) =
+  vfx_slash(radius=radius, arc=arc, width=width)
+
+# Arched ground shockwave ring in the XZ plane with polar [0, 1]^2 UVs.
+def vfx_spell_shockwave(r_inner=0.15, r_outer=1.0, dome_h=0.06) =
+  vfx_ring(r_inner=r_inner, r_outer=r_outer, dome_h=dome_h, radial_rings=4)

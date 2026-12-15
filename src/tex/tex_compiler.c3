@@ -125,6 +125,8 @@ struct TexCompiler @local
 	int reemit_depth;
 	int infer_depth;
 	bool has_tileable_set;
+	bool has_flipbook_set;
+	bool has_flipbook_loop_set;
 	bool has_uv_scale_set;
 	bool has_uv_offset_set;
 	bool has_uv_rot_set;
@@ -652,6 +654,7 @@ fn bool is_shader_builtin_scalar_ident(String name) @local
 		case "edge_wear": case "wear":
 		case "cavity": case "curvature": case "curv":
 		case "u": case "v":
+		case "time":
 		case "pi": case "PI":
 			return true;
 		default:
@@ -5305,6 +5308,7 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 				case "curv":     self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_CURVATURE });
 				case "u":        self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_U });
 				case "v":        self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_V });
+				case "time":     self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_TIME });
 				default:
 					if (try b = self.find_binding(e.name))
 					{
@@ -7068,12 +7072,25 @@ fn void? TexCompiler.inline_external_program(&self, lang::Expr* e, TexProgram* e
 		self.prog.tileable = true;
 		if (dst_mreg == 0u) self.has_tileable_set = true;
 	}
+	if (!self.has_flipbook_set && (ext.flipbook_cols > 1 || ext.flipbook_rows > 1))
+	{
+		self.prog.flipbook_cols = ext.flipbook_cols;
+		self.prog.flipbook_rows = ext.flipbook_rows;
+		if (!self.has_flipbook_loop_set) self.prog.flipbook_loop = ext.flipbook_loop;
+		if (dst_mreg == 0u)
+		{
+			self.has_flipbook_set = true;
+			self.has_flipbook_loop_set = true;
+		}
+	}
 	if (!self.has_uv_scale_set
-		&& (ext.uv_scale.x != 0.0f || ext.uv_scale.y != 0.0f)
-		&& (ext.uv_scale.x != 1.0f || ext.uv_scale.y != 1.0f))
+		&& (ext.has_uv_scale
+			|| ((ext.uv_scale.x != 0.0f || ext.uv_scale.y != 0.0f)
+				&& (ext.uv_scale.x != 1.0f || ext.uv_scale.y != 1.0f))))
 	{
 		self.prog.uv_scale = ext.uv_scale;
-		if (dst_mreg == 0u) self.has_uv_scale_set = true;
+		self.prog.has_uv_scale = ext.has_uv_scale;
+		if (dst_mreg == 0u && ext.has_uv_scale) self.has_uv_scale_set = true;
 	}
 	if (!self.has_uv_offset_set && (ext.uv_offset.x != 0.0f || ext.uv_offset.y != 0.0f))
 	{
@@ -7303,6 +7320,110 @@ fn Vec2f? TexCompiler.compile_const_vec2_arg(&self, lang::ExprId id, String what
 	return out;
 }
 
+fn uint? TexCompiler.validate_flipbook_dim(&self, lang::Expr* e, float val, String what)
+{
+	if (!math::is_finite(val))
+	{
+		self.fail_fmt(e, "%s dimensions must be finite integers in 1..16", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	float rounded = math::floor(val + 0.5f);
+	if (math::abs(val - rounded) > 1e-4f || rounded < 1.0f || rounded > 16.0f)
+	{
+		self.fail_fmt(e, "%s dimensions must be integers in 1..16", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	return (uint)rounded;
+}
+
+fn uint[2]? TexCompiler.compile_const_flipbook_arg(&self, lang::ExprId id, String what)
+{
+	lang::Expr* e = self.ast.expr(id);
+	if (e.kind == IDENT)
+	{
+		if (try sym = self.find_sym(e.name))
+		{
+			if (sym.kind == SYM_AST_REF && self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
+			{
+				lang::Program* prev_ast = self.ast;
+				sz prev_floor = self.sym_floor;
+				sz prev_limit = self.sym_limit;
+				self.reemit_depth++;
+				self.ast = sym.def_ast;
+				self.sym_floor = sym.def_sym_floor;
+				self.sym_limit = sym.def_sym_limit;
+				defer
+				{
+					self.ast = prev_ast;
+					self.sym_floor = prev_floor;
+					self.sym_limit = prev_limit;
+					self.reemit_depth--;
+				}
+				return self.compile_const_flipbook_arg(sym.def_expr, what);
+			}
+		}
+		if (try b = self.find_binding(e.name))
+		{
+			if (b.tuple_len > 0)
+			{
+				if (b.tuple_len != 2)
+				{
+					self.fail_fmt(e, "%s tuple must have 2 components (cols, rows)", what);
+					return TEX_COMPILE_ERROR~;
+				}
+				uint cols = self.validate_flipbook_dim(e, b.raw_tuple.x, what)!;
+				uint rows = self.validate_flipbook_dim(e, b.raw_tuple.y, what)!;
+				if (cols * rows < 2)
+				{
+					self.fail_fmt(e, "%s grid must contain at least 2 frames (cols * rows >= 2)", what);
+					return TEX_COMPILE_ERROR~;
+				}
+				return { cols, rows };
+			}
+		}
+	}
+
+	uint cols;
+	uint rows;
+	if (e.kind == TUPLE)
+	{
+		lang::ExprId[] elems = self.ast.expr_arg_slice(e.elems.elem_start, e.elems.elem_count);
+		if (elems.len != 2)
+		{
+			self.fail_fmt(e, "%s tuple must have 2 components (cols, rows)", what);
+			return TEX_COMPILE_ERROR~;
+		}
+		TexExprRef rc = self.compile_scalar(elems[0])!;
+		TexExprRef rr = self.compile_scalar(elems[1])!;
+		if (!rc.is_const || !rr.is_const)
+		{
+			self.fail_fmt(e, "%s dimensions must be constant integers in 1..16", what);
+			return TEX_COMPILE_ERROR~;
+		}
+		cols = self.validate_flipbook_dim(self.ast.expr(elems[0]), rc.const_val, what)!;
+		rows = self.validate_flipbook_dim(self.ast.expr(elems[1]), rr.const_val, what)!;
+	}
+	else
+	{
+		TexExprRef r = self.compile_scalar(id)!;
+		if (!r.is_const)
+		{
+			self.fail_fmt(e, "%s must be a constant integer or (cols, rows) 2-tuple", what);
+			return TEX_COMPILE_ERROR~;
+		}
+		uint n = self.validate_flipbook_dim(e, r.const_val, what)!;
+		cols = n;
+		rows = n;
+	}
+
+	if (cols * rows < 2)
+	{
+		self.fail_fmt(e, "%s grid must contain at least 2 frames (cols * rows >= 2)", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	return { cols, rows };
+}
+
 fn float? TexCompiler.compile_const_deg_arg(&self, lang::ExprId id, String what)
 {
 	TexExprRef r = self.compile_scalar(id)!;
@@ -7492,8 +7613,17 @@ fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] arg
 			case "tileable":
 				self.prog.tileable = self.compile_const_bool_arg(arg.value, "pbr(tileable=...)")!;
 				self.has_tileable_set = true;
+			case "flipbook":
+				uint[2] fb = self.compile_const_flipbook_arg(arg.value, "pbr(flipbook=...)")!;
+				self.prog.flipbook_cols = fb[0];
+				self.prog.flipbook_rows = fb[1];
+				self.has_flipbook_set = true;
+			case "flipbook_loop":
+				self.prog.flipbook_loop = self.compile_const_bool_arg(arg.value, "pbr(flipbook_loop=...)")!;
+				self.has_flipbook_loop_set = true;
 			case "uv_scale":
 				self.prog.uv_scale = self.compile_const_vec2_arg(arg.value, "pbr(uv_scale=...)", allow_scalar: true, reject_zero: true)!;
+				self.prog.has_uv_scale = true;
 				self.has_uv_scale_set = true;
 			case "uv_offset":
 				self.prog.uv_offset = self.compile_const_vec2_arg(arg.value, "pbr(uv_offset=...)", allow_scalar: false, reject_zero: false)!;
@@ -7508,6 +7638,18 @@ fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] arg
 			default:
 				self.fail_fmt(e, "Unknown pbr() argument '%s'", k);
 				return TEX_COMPILE_ERROR~;
+		}
+	}
+	if (self.prog.flipbook_cols * self.prog.flipbook_rows > 1)
+	{
+		self.prog.tileable = true;
+		self.has_tileable_set = true;
+		if (!self.has_uv_scale_set)
+		{
+			self.prog.uv_scale = {
+				1.0f / (float)self.prog.flipbook_cols,
+				1.0f / (float)self.prog.flipbook_rows,
+			};
 		}
 	}
 	self.prog.layers.push(layer);
@@ -7599,6 +7741,7 @@ fn void? TexCompiler.compile_preset_stage(&self, lang::Expr* e, lang::CallArg[] 
 				self.has_tileable_set = true;
 			case "uv_scale":
 				self.prog.uv_scale = self.compile_const_vec2_arg(arg.value, "preset(uv_scale=...)", allow_scalar: true, reject_zero: true)!;
+				self.prog.has_uv_scale = true;
 				self.has_uv_scale_set = true;
 			case "uv_offset":
 				self.prog.uv_offset = self.compile_const_vec2_arg(arg.value, "preset(uv_offset=...)", allow_scalar: false, reject_zero: false)!;
@@ -8866,6 +9009,7 @@ fn void? TexCompiler.compile_load_mat_stage(&self, lang::Expr* e, lang::CallArg[
 				scale_kw = self.compile_const_vec2_arg(arg.value, "load_mat(uv_scale=...)", allow_scalar: true, reject_zero: true)!;
 				has_scale_kw = true;
 				self.prog.uv_scale = scale_kw;
+				self.prog.has_uv_scale = true;
 				self.has_uv_scale_set = true;
 			case "uv_offset":
 				self.prog.uv_offset = self.compile_const_vec2_arg(arg.value, "load_mat(uv_offset=...)", allow_scalar: false, reject_zero: false)!;
@@ -9342,6 +9486,7 @@ fn void? TexCompiler.compile_tile_stage(&self, lang::Expr* e, lang::CallArg[] ar
 			if (i == 0)
 			{
 				self.prog.uv_scale = self.compile_const_vec2_arg(arg.value, stage_name, allow_scalar: true, reject_zero: true)!;
+				self.prog.has_uv_scale = true;
 				self.has_uv_scale_set = true;
 				continue;
 			}
@@ -9353,6 +9498,7 @@ fn void? TexCompiler.compile_tile_stage(&self, lang::Expr* e, lang::CallArg[] ar
 			case "scale":
 			case "uv_scale":
 				self.prog.uv_scale = self.compile_const_vec2_arg(arg.value, "scale", allow_scalar: true, reject_zero: true)!;
+				self.prog.has_uv_scale = true;
 				self.has_uv_scale_set = true;
 			case "offset":
 			case "uv_offset":

@@ -18,9 +18,11 @@
 module kiln::glb;
 
 import std::collections::list;
+import std::collections::map;
 import std::io;
 import std::io::file;
 import std::math;
+import std::math::quaternion;
 import std::math::vector;
 import gltf;
 import image;
@@ -135,7 +137,153 @@ struct GlbExportStats
 	sz triangles;        // visual triangles emitted across all primitives
 	sz colliders;        // KHR_physics_rigid_bodies colliders emitted
 	sz collider_meshes;  // collision-only glTF hull meshes emitted
+	sz animations;       // glTF animation clips emitted
 	sz bytes;            // `.glb` file size written to disk in bytes
+}
+
+struct MatAnimFlags @private
+{
+	bool anim_uv;
+	bool anim_emissive_strength;
+	bool anim_alpha;
+	bool any_mat_anim;
+}
+
+struct ExportedMatInfo @private
+{
+	String scene_mat_name;
+	String gltf_mat_name;
+	uint gltf_mat_idx;
+	Vec3f linear_base_rgb;
+	bool has_base_tex;
+	bool has_emissive_tex;
+	bool has_normal_tex;
+	bool has_orm_tex;
+	bool has_occ_tex;
+	uint flipbook_cols;
+	uint flipbook_rows;
+	bool flipbook_loop;
+}
+
+struct GlbExportTracker @private
+{
+	Allocator allocator;
+	MatAnimFlags[] mat_flags;
+	HashMap {String, uint} node_map;
+	List {ExportedMatInfo} exported_mats;
+}
+
+fn void GlbExportTracker.init(&self, Allocator allocator, sz mat_count)
+{
+	*self = {};
+	self.allocator = allocator;
+	if (mat_count > 0)
+	{
+		self.mat_flags = alloc::new_array(allocator, MatAnimFlags, mat_count);
+	}
+	self.node_map.init(allocator);
+	self.exported_mats.init(allocator);
+}
+
+fn void GlbExportTracker.free(&self)
+{
+	if (self.allocator != null)
+	{
+		if (self.mat_flags.len > 0) alloc::free(self.allocator, self.mat_flags);
+		self.node_map.free();
+		foreach (&em : self.exported_mats)
+		{
+			if (em.scene_mat_name.len > 0) alloc::free(self.allocator, em.scene_mat_name);
+			if (em.gltf_mat_name.len > 0) alloc::free(self.allocator, em.gltf_mat_name);
+		}
+		self.exported_mats.free();
+	}
+	*self = {};
+}
+
+fn MatAnimFlags GlbExportTracker.flags_for(&self, MatId id) @inline
+{
+	if (self == null || (sz)id >= self.mat_flags.len) return {};
+	return self.mat_flags[(sz)id];
+}
+
+fn void GlbExportTracker.record_node(&self, String name, uint node_idx, bool is_top_level)
+{
+	if (self == null || name.len == 0) return;
+	if (is_top_level || !self.node_map.has_key(name))
+	{
+		self.node_map[name] = node_idx;
+	}
+}
+
+fn void GlbExportTracker.record_material(
+	&self,
+	String scene_mat_name,
+	String gltf_mat_name,
+	uint gltf_mat_idx,
+	Vec3f linear_base_rgb,
+	bool has_base_tex,
+	bool has_emissive_tex,
+	bool has_normal_tex,
+	bool has_orm_tex,
+	bool has_occ_tex,
+	uint flipbook_cols,
+	uint flipbook_rows,
+	bool flipbook_loop
+)
+{
+	if (self == null) return;
+	self.exported_mats.push({
+		.scene_mat_name = scene_mat_name.len > 0 ? scene_mat_name.copy(self.allocator) : "",
+		.gltf_mat_name = gltf_mat_name.len > 0 ? gltf_mat_name.copy(self.allocator) : "",
+		.gltf_mat_idx = gltf_mat_idx,
+		.linear_base_rgb = linear_base_rgb,
+		.has_base_tex = has_base_tex,
+		.has_emissive_tex = has_emissive_tex,
+		.has_normal_tex = has_normal_tex,
+		.has_orm_tex = has_orm_tex,
+		.has_occ_tex = has_occ_tex,
+		.flipbook_cols = flipbook_cols,
+		.flipbook_rows = flipbook_rows,
+		.flipbook_loop = flipbook_loop,
+	});
+}
+
+fn void pre_scan_animations(mesh::Scene* scene, GlbExportTracker* tracker) @private
+{
+	if (tracker == null) return;
+	foreach (&clip : scene.animations)
+	{
+		foreach (&ch : clip.channels)
+		{
+			if (ch.keys.len() == 0) continue;
+			MatId? mid = scene.find_material(ch.target_name);
+			if (catch mid) continue;
+			if ((sz)mid >= tracker.mat_flags.len) continue;
+			MatAnimFlags* f = &tracker.mat_flags[(sz)mid];
+			switch (ch.kind)
+			{
+				case MAT_UV_OFFSET:
+				case MAT_UV_SCALE:
+				case MAT_UV_ROTATION:
+					f.anim_uv = true;
+					f.any_mat_anim = true;
+				case MAT_EMISSIVE_STRENGTH:
+					f.anim_emissive_strength = true;
+					f.any_mat_anim = true;
+				case MAT_ALPHA:
+				case MAT_BASE_COLOR:
+					f.anim_alpha = true;
+					f.any_mat_anim = true;
+				case MAT_EMISSIVE_COLOR:
+					f.any_mat_anim = true;
+				case NODE_TRANSLATION:
+				case NODE_ROTATION:
+				case NODE_SCALE:
+					continue;
+			}
+		}
+	}
 }
 
 fn MatId normalize_mat(mesh::Scene* scene, MatId id) @private @inline
@@ -148,20 +296,22 @@ fn uint resolve_material(
 	mesh::Scene* scene,
 	int[] mat_remap,
 	MatId id,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	GlbExportTracker* tracker = null
 ) @private
 {
 	sz key = (sz)id;
 	if (mat_remap[key] >= 0) return (uint)mat_remap[key];
 
 	MaterialDef def = scene.material_of(id);
+	MatAnimFlags anim_flags = tracker.flags_for(id);
 	Vec4 base_color = {
 		kmath::srgb_to_linear(def.base_color.x),
 		kmath::srgb_to_linear(def.base_color.y),
 		kmath::srgb_to_linear(def.base_color.z),
 		math::clamp(def.base_color.w, 0.0f, 1.0f),
 	};
-	AlphaMode alpha_mode = base_color.w < 0.999f ? AlphaMode.BLEND : AlphaMode.OPAQUE;
+	AlphaMode alpha_mode = (base_color.w < 0.999f || anim_flags.anim_alpha) ? AlphaMode.BLEND : AlphaMode.OPAQUE;
 	float metallic = math::clamp(def.metallic, 0.0f, 1.0f);
 	float roughness = math::clamp(def.roughness, 0.0f, 1.0f);
 
@@ -181,8 +331,10 @@ fn uint resolve_material(
 	};
 	if (em.x > 0.0f || em.y > 0.0f || em.z > 0.0f)
 	{
-		float strength = def.emissive_strength > 0.0f ? def.emissive_strength : 1.0f;
-		if (strength > 1.0f)
+		float strength = anim_flags.anim_emissive_strength
+			? (def.emissive_strength >= 0.0f ? def.emissive_strength : 1.0f)
+			: (def.emissive_strength > 0.0f ? def.emissive_strength : 1.0f);
+		if (anim_flags.anim_emissive_strength || strength > 1.0f)
 		{
 			em = {
 				math::clamp(em.x, 0.0f, 1.0f),
@@ -190,7 +342,7 @@ fn uint resolve_material(
 				math::clamp(em.z, 0.0f, 1.0f),
 			};
 			builder.set_material_maps(gltf_mat, emissive_factor: em);
-			builder.set_material_emissive_strength(gltf_mat, strength);
+			builder.set_material_emissive_strength(gltf_mat, strength, force_emit: anim_flags.anim_emissive_strength);
 		}
 		else
 		{
@@ -203,9 +355,28 @@ fn uint resolve_material(
 			builder.set_material_maps(gltf_mat, emissive_factor: em);
 		}
 	}
+	else if (anim_flags.anim_emissive_strength)
+	{
+		float strength = def.emissive_strength >= 0.0f ? def.emissive_strength : 1.0f;
+		builder.set_material_emissive_strength(gltf_mat, strength, force_emit: true);
+	}
 
 	mat_remap[key] = (int)gltf_mat;
 	stats.materials++;
+	tracker.record_material(
+		def.name,
+		def.name,
+		gltf_mat,
+		{ base_color.x, base_color.y, base_color.z },
+		false,
+		false,
+		false,
+		false,
+		false,
+		0,
+		0,
+		false
+	);
 
 	if (def.unlit)
 	{
@@ -719,7 +890,7 @@ fn uint? add_albedo_texture(
 	);
 }
 
-fn WriteTextureRef texture_ref_transformed(uint tex_idx, tex::BakedPbrTextures* btex) @private @inline
+fn WriteTextureRef texture_ref_transformed(uint tex_idx, tex::BakedPbrTextures* btex, bool emit_transform = false) @private @inline
 {
 	Vec2 scale = (btex.uv_scale.x != 0.0f || btex.uv_scale.y != 0.0f)
 		? (Vec2){ btex.uv_scale.x, btex.uv_scale.y }
@@ -729,6 +900,7 @@ fn WriteTextureRef texture_ref_transformed(uint tex_idx, tex::BakedPbrTextures* 
 		.rotation = btex.uv_rot,
 		.offset = { btex.uv_offset.x, btex.uv_offset.y },
 		.scale = scale,
+		.emit_transform = emit_transform,
 	};
 }
 
@@ -743,7 +915,8 @@ fn uint? emit_baked_material(
 	int* sampler_idx,
 	TexEncodeOpts enc,
 	GlbExportStats* stats,
-	TextureDedupCache* dedup = null
+	TextureDedupCache* dedup = null,
+	GlbExportTracker* tracker = null
 ) @private => @pool()
 {
 	if (*sampler_idx < 0)
@@ -754,6 +927,8 @@ fn uint? emit_baked_material(
 	TextureDedupCache* active_dedup = btex.is_direct ? dedup : null;
 
 	MaterialDef mat_def = scene.material_of(mat_id);
+	MatAnimFlags anim_flags = tracker.flags_for(mat_id);
+	bool emit_xform = anim_flags.anim_uv;
 	String mat_label;
 	if (is_atlas)
 	{
@@ -798,7 +973,7 @@ fn uint? emit_baked_material(
 				dedup: active_dedup,
 				dedup_src: btex.orm_rgb)!;
 		}
-		orm_ref = texture_ref_transformed(orm_tex, btex);
+		orm_ref = texture_ref_transformed(orm_tex, btex, emit_xform);
 	}
 
 	bool has_normal = !btex.omit_normal && (btex.normal_rgb.len >= pixel_count * 3 || (enc.preserve_ktx2 && btex.raw_normal_ktx2.len > 0));
@@ -831,7 +1006,7 @@ fn uint? emit_baked_material(
 				dedup: active_dedup,
 				dedup_src: btex.normal_rgb)!;
 		}
-		normal_ref = texture_ref_transformed(normal_tex, btex);
+		normal_ref = texture_ref_transformed(normal_tex, btex, emit_xform);
 	}
 
 	bool has_emissive = btex.has_emissive && (btex.emissive_rgb.len >= pixel_count * 3 || (enc.preserve_ktx2 && btex.raw_emissive_ktx2.len > 0));
@@ -864,11 +1039,11 @@ fn uint? emit_baked_material(
 				dedup: active_dedup,
 				dedup_src: btex.emissive_rgb)!;
 		}
-		emissive_ref = texture_ref_transformed(emissive_tex, btex);
+		emissive_ref = texture_ref_transformed(emissive_tex, btex, emit_xform);
 		emissive_factor = { 1.0f, 1.0f, 1.0f };
 	}
 
-	AlphaMode alpha_mode = btex.has_alpha ? AlphaMode.BLEND : AlphaMode.OPAQUE;
+	AlphaMode alpha_mode = (btex.has_alpha || anim_flags.anim_alpha) ? AlphaMode.BLEND : AlphaMode.OPAQUE;
 	float metallic_factor = has_orm ? 1.0f : math::clamp(btex.direct_metallic, 0.0f, 1.0f);
 	float roughness_factor = has_orm ? 1.0f : math::clamp(btex.direct_roughness, 0.02f, 1.0f);
 	Vec4 base_color_factor = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -886,7 +1061,7 @@ fn uint? emit_baked_material(
 		base_color: base_color_factor,
 		metallic: metallic_factor,
 		roughness: roughness_factor,
-		base_color_texture: texture_ref_transformed(albedo_tex, btex),
+		base_color_texture: texture_ref_transformed(albedo_tex, btex, emit_xform),
 		double_sided: mat_def.double_sided || btex.double_sided,
 		alpha_mode: alpha_mode
 	);
@@ -902,10 +1077,30 @@ fn uint? emit_baked_material(
 		metallic_roughness: orm_ref
 	);
 
-	if (has_emissive && btex.emissive_strength > 1.0f + 1e-4f)
+	if (anim_flags.anim_emissive_strength)
+	{
+		float est = (has_emissive && btex.emissive_strength >= 0.0f) ? btex.emissive_strength : 1.0f;
+		builder.set_material_emissive_strength(gltf_mat, est, force_emit: true);
+	}
+	else if (has_emissive && btex.emissive_strength > 1.0f + 1e-4f)
 	{
 		builder.set_material_emissive_strength(gltf_mat, btex.emissive_strength);
 	}
+
+	tracker.record_material(
+		mat_def.name,
+		mat_label,
+		gltf_mat,
+		{ base_color_factor.x, base_color_factor.y, base_color_factor.z },
+		true,
+		has_emissive,
+		has_normal,
+		has_orm,
+		has_orm,
+		btex.flipbook_cols,
+		btex.flipbook_rows,
+		btex.flipbook_loop
+	);
 
 	if (btex.unlit)
 	{
@@ -941,7 +1136,7 @@ fn uint? emit_baked_material(
 				samp,
 				enc,
 				force_opaque: false)!;
-			WriteTextureRef sheen_ref = texture_ref_transformed(sheen_tex, btex);
+			WriteTextureRef sheen_ref = texture_ref_transformed(sheen_tex, btex, emit_xform);
 			builder.set_material_sheen(
 				gltf_mat,
 				color_factor: { 1.0f, 1.0f, 1.0f },
@@ -987,7 +1182,7 @@ fn uint? emit_baked_material(
 				CLEARCOAT,
 				samp,
 				enc)!;
-			cc_ref = texture_ref_transformed(cc_tex, btex);
+			cc_ref = texture_ref_transformed(cc_tex, btex, emit_xform);
 			cc_factor = 1.0f;
 			cc_rough = 1.0f;
 		}
@@ -1010,7 +1205,7 @@ fn uint? emit_baked_material(
 				CLEARCOAT_NORMAL,
 				samp,
 				enc)!;
-			cc_norm_ref = texture_ref_transformed(cc_norm_tex, btex);
+			cc_norm_ref = texture_ref_transformed(cc_norm_tex, btex, emit_xform);
 		}
 
 		builder.set_material_clearcoat(
@@ -1047,7 +1242,7 @@ fn uint? emit_baked_material(
 				gltf_mat,
 				strength: 1.0f,
 				rotation: 0.0f,
-				texture: texture_ref_transformed(aniso_tex, btex)
+				texture: texture_ref_transformed(aniso_tex, btex, emit_xform)
 			);
 		}
 		else
@@ -1082,7 +1277,7 @@ fn uint? emit_baked_material(
 				samp,
 				enc,
 				force_opaque: false)!;
-			WriteTextureRef spec_ref = texture_ref_transformed(spec_tex, btex);
+			WriteTextureRef spec_ref = texture_ref_transformed(spec_tex, btex, emit_xform);
 			builder.set_material_specular(
 				gltf_mat,
 				factor: 1.0f,
@@ -1127,7 +1322,7 @@ fn uint? emit_baked_material(
 			TRANSMISSION_VOLUME,
 			samp,
 			enc)!;
-		tv_ref = texture_ref_transformed(tv_tex, btex);
+		tv_ref = texture_ref_transformed(tv_tex, btex, emit_xform);
 	}
 
 	if (btex.has_transmission)
@@ -1202,7 +1397,7 @@ fn uint? emit_baked_material(
 				dedup: active_dedup,
 				dedup_src: btex.height_gray)!;
 		}
-		WriteTextureRef height_ref = texture_ref_transformed(height_tex, btex);
+		WriteTextureRef height_ref = texture_ref_transformed(height_tex, btex, emit_xform);
 		float bump_str = math::is_finite(btex.bump_strength) ? math::max(btex.bump_strength, 0.0f) : 1.0f;
 		(void)builder.add_material_layers(
 			gltf_mat,
@@ -1784,7 +1979,8 @@ fn sz? emit_tri_primitives(
 	tex::BakedScene* baked_scene = null,
 	int[] shared_mat_remap = {},
 	TextureDedupCache* dedup = null,
-	FlatBatchCache* flat_batch = null
+	FlatBatchCache* flat_batch = null,
+	GlbExportTracker* tracker = null
 ) @private => @pool()
 {
 	sz vert_count = tri.positions.len();
@@ -1849,6 +2045,7 @@ fn sz? emit_tri_primitives(
 		{
 			MatId mid = prim_mats[b];
 			if (!bucket_has_textures(mid, baked_part, shared_mat_override, baked_scene)
+				&& !tracker.flags_for(mid).any_mat_anim
 				&& is_batchable_flat_material(scene.material_of(mid)))
 			{
 				is_batchable[b] = true;
@@ -1917,7 +2114,8 @@ fn sz? emit_tri_primitives(
 						sampler_idx,
 						enc,
 						stats,
-						dedup: dedup)!;
+						dedup: dedup,
+						tracker: tracker)!;
 					if (mkey < baked_mat_remap.len)
 					{
 						baked_mat_remap[mkey] = (int)gltf_mat;
@@ -1945,7 +2143,8 @@ fn sz? emit_tri_primitives(
 						sampler_idx,
 						enc,
 						stats,
-						dedup: dedup)!;
+						dedup: dedup,
+						tracker: tracker)!;
 					if (mkey < shared_mat_remap.len)
 					{
 						shared_mat_remap[mkey] = (int)gltf_mat;
@@ -1954,7 +2153,7 @@ fn sz? emit_tri_primitives(
 			}
 			else
 			{
-				gltf_mat = resolve_material(builder, scene, mat_remap, mid, stats);
+				gltf_mat = resolve_material(builder, scene, mat_remap, mid, stats, tracker: tracker);
 			}
 		}
 
@@ -2139,7 +2338,8 @@ fn bool? emit_tri_mesh(
 	int parent_node = -1,
 	mesh::NodeExtras* extras = null,
 	TextureDedupCache* dedup = null,
-	FlatBatchCache* flat_batch = null
+	FlatBatchCache* flat_batch = null,
+	GlbExportTracker* tracker = null
 ) @private
 {
 	sz vert_count = tri.positions.len();
@@ -2167,7 +2367,8 @@ fn bool? emit_tri_mesh(
 		baked_scene: baked_scene,
 		shared_mat_remap: shared_mat_remap,
 		dedup: dedup,
-		flat_batch: flat_batch)!;
+		flat_batch: flat_batch,
+		tracker: tracker)!;
 	if (emitted == 0) return false;
 
 	uint node;
@@ -2324,7 +2525,8 @@ fn void emit_unbaked_lods(
 	bool quantize,
 	GlbExportStats* stats,
 	int parent_node = -1,
-	FlatBatchCache* flat_batch = null
+	FlatBatchCache* flat_batch = null,
+	GlbExportTracker* tracker = null
 ) @private
 {
 	if (lods <= 1) return;
@@ -2378,7 +2580,8 @@ fn void emit_unbaked_lods(
 					stats,
 					quantize: quantize,
 					parent_node: parent_node,
-					flat_batch: flat_batch
+					flat_batch: flat_batch,
+					tracker: tracker
 				);
 			}
 		};
@@ -2405,7 +2608,9 @@ fn bool? emit_baked_part_lods(
 	int[] shared_mat_remap = {},
 	int parent_node = -1,
 	TextureDedupCache* dedup = null,
-	FlatBatchCache* flat_batch = null
+	FlatBatchCache* flat_batch = null,
+	GlbExportTracker* tracker = null,
+	bool record_part_node = true
 ) @private => @pool()
 {
 	Vec3 pivot = kmath::vec3d_to_f(part.pivot);
@@ -2419,6 +2624,7 @@ fn bool? emit_baked_part_lods(
 		? string::tformat("%s_LOD0", part.part_name)
 		: part.part_name;
 
+	uint lod0_node = 0;
 	bool ok = emit_tri_mesh(
 		builder,
 		scene,
@@ -2431,7 +2637,7 @@ fn bool? emit_baked_part_lods(
 		sampler_idx,
 		collider_mode,
 		stats,
-		out_lod0_node,
+		&lod0_node,
 		enc: enc,
 		collider_tri: collider_tri,
 		quantize: quantize,
@@ -2443,9 +2649,15 @@ fn bool? emit_baked_part_lods(
 		parent_node: parent_node,
 		extras: &part.extras,
 		dedup: dedup,
-		flat_batch: flat_batch
+		flat_batch: flat_batch,
+		tracker: tracker
 	)!;
 	if (!ok) return false;
+	if (out_lod0_node != null) *out_lod0_node = lod0_node;
+	if (record_part_node && tracker != null)
+	{
+		tracker.record_node(part.part_name, lod0_node, is_top_level: parent_node < 0);
+	}
 
 	for (sz li = 0; li < extra_lods; li++)
 	{
@@ -2470,7 +2682,8 @@ fn bool? emit_baked_part_lods(
 			shared_mat_remap: shared_mat_remap,
 			parent_node: parent_node,
 			dedup: dedup,
-			flat_batch: flat_batch
+			flat_batch: flat_batch,
+			tracker: tracker
 		)!;
 	}
 	return true;
@@ -2490,7 +2703,8 @@ fn bool emit_unbaked_mesh_node(
 	double lod_ratio,
 	GlbExportStats* stats,
 	int parent_node = -1,
-	FlatBatchCache* flat_batch = null
+	FlatBatchCache* flat_batch = null,
+	GlbExportTracker* tracker = null
 ) @private => @pool()
 {
 	ColliderMode eff = resolve_collider_mode(override_mode, mesh_ptr.collider);
@@ -2524,6 +2738,7 @@ fn bool emit_unbaked_mesh_node(
 	TriMesh tri = work_ptr.triangulate(tmem);
 	if (tri.tri_materials.len() == 0) return false;
 
+	uint lod0_node = 0;
 	bool ok = emit_tri_mesh(
 		builder,
 		scene,
@@ -2536,18 +2751,24 @@ fn bool emit_unbaked_mesh_node(
 		&unused_sampler,
 		eff,
 		stats,
+		&lod0_node,
 		collider_tri: collider_tri,
 		quantize: quantize,
 		parent_node: parent_node,
 		extras: &mesh_ptr.extras,
-		flat_batch: flat_batch
+		flat_batch: flat_batch,
+		tracker: tracker
 	) ?? false;
 	if (!ok) return false;
+	if (tracker != null)
+	{
+		tracker.record_node(name, lod0_node, is_top_level: parent_node < 0);
+	}
 
 	if (lods > 1)
 	{
 		emit_unbaked_lods(
-			builder, scene, mat_remap, name, work_ptr, pivot, lods, lod_ratio, quantize, stats, parent_node, flat_batch
+			builder, scene, mat_remap, name, work_ptr, pivot, lods, lod_ratio, quantize, stats, parent_node, flat_batch, tracker
 		);
 	}
 	return true;
@@ -2565,7 +2786,8 @@ fn bool emit_scene_part(
 	uint lods,
 	double lod_ratio,
 	GlbExportStats* stats,
-	FlatBatchCache* flat_batch = null
+	FlatBatchCache* flat_batch = null,
+	GlbExportTracker* tracker = null
 ) @private
 {
 	return emit_unbaked_mesh_node(
@@ -2581,7 +2803,8 @@ fn bool emit_scene_part(
 		lods,
 		lod_ratio,
 		stats,
-		flat_batch: flat_batch
+		flat_batch: flat_batch,
+		tracker: tracker
 	);
 }
 
@@ -2598,7 +2821,8 @@ fn void emit_unbaked_group(
 	uint lods,
 	double lod_ratio,
 	GlbExportStats* stats,
-	FlatBatchCache* flat_batch = null
+	FlatBatchCache* flat_batch = null,
+	GlbExportTracker* tracker = null
 ) @private
 {
 	uint gnode = builder.add_node(
@@ -2617,6 +2841,10 @@ fn void emit_unbaked_group(
 		builder.add_root(gnode);
 	}
 	apply_node_extras(builder, gnode, &grp.extras);
+	if (tracker != null)
+	{
+		tracker.record_node(name, gnode, is_top_level: parent_node < 0);
+	}
 	stats.nodes++;
 
 	foreach (&c : grp.children)
@@ -2638,7 +2866,8 @@ fn void emit_unbaked_group(
 					lod_ratio,
 					stats,
 					parent_node: (int)gnode,
-					flat_batch: flat_batch
+					flat_batch: flat_batch,
+					tracker: tracker
 				);
 			case GROUP:
 				if (c.group != null)
@@ -2656,7 +2885,8 @@ fn void emit_unbaked_group(
 						lods,
 						lod_ratio,
 						stats,
-						flat_batch: flat_batch
+						flat_batch: flat_batch,
+						tracker: tracker
 					);
 				}
 		}
@@ -2798,7 +3028,8 @@ fn bool emit_merged_scene(
 	uint lods,
 	double lod_ratio,
 	GlbExportStats* stats,
-	FlatBatchCache* flat_batch = null
+	FlatBatchCache* flat_batch = null,
+	GlbExportTracker* tracker = null
 ) @private
 {
 	Mat4d ident = kmath::mat4d_identity();
@@ -2867,7 +3098,8 @@ fn bool emit_merged_scene(
 			collider_tri: has_orig_combined ? &orig_combined : null,
 			quantize: quantize,
 			has_external_colliders: has_authored_colliders,
-			flat_batch: flat_batch
+			flat_batch: flat_batch,
+			tracker: tracker
 		) ?? false;
 		if (!ok) return false;
 
@@ -2886,7 +3118,7 @@ fn bool emit_merged_scene(
 		}
 
 		emit_unbaked_lods(
-			builder, scene, mat_remap, "scene", &merged_poly, { 0, 0, 0 }, lods, lod_ratio, quantize, stats, flat_batch: flat_batch
+			builder, scene, mat_remap, "scene", &merged_poly, { 0, 0, 0 }, lods, lod_ratio, quantize, stats, flat_batch: flat_batch, tracker: tracker
 		);
 		return true;
 	}
@@ -2951,7 +3183,8 @@ fn bool emit_merged_scene(
 		collider_tri: has_orig_combined ? &orig_combined : null,
 		quantize: quantize,
 		has_external_colliders: has_authored_colliders,
-		flat_batch: flat_batch
+		flat_batch: flat_batch,
+		tracker: tracker
 	) ?? false;
 	if (!ok) return false;
 
@@ -2989,7 +3222,8 @@ fn bool? emit_baked_merged_level(
 	int shared_mat_override = -1,
 	int[] shared_mat_remap = {},
 	TextureDedupCache* dedup = null,
-	FlatBatchCache* flat_batch = null
+	FlatBatchCache* flat_batch = null,
+	GlbExportTracker* tracker = null
 ) @private => @pool()
 {
 	String level_name = has_lods ? string::tformat("merged_LOD%d", level) : "merged";
@@ -3031,7 +3265,8 @@ fn bool? emit_baked_merged_level(
 			baked_scene: baked,
 			shared_mat_remap: shared_mat_remap,
 			dedup: dedup,
-			flat_batch: flat_batch)!;
+			flat_batch: flat_batch,
+			tracker: tracker)!;
 	}
 	if (stats.primitives == prims_before) return false;
 
@@ -3131,7 +3366,8 @@ fn void? emit_baked_group(
 	int[] shared_mat_remap,
 	TextureDedupCache* dedup,
 	GlbExportStats* stats,
-	FlatBatchCache* flat_batch = null
+	FlatBatchCache* flat_batch = null,
+	GlbExportTracker* tracker = null
 ) @private
 {
 	uint gnode = builder.add_node(
@@ -3150,6 +3386,10 @@ fn void? emit_baked_group(
 		builder.add_root(gnode);
 	}
 	apply_node_extras(builder, gnode, &grp.extras);
+	if (tracker != null)
+	{
+		tracker.record_node(grp.name, gnode, is_top_level: parent_node < 0);
+	}
 	stats.nodes++;
 
 	foreach (&c : grp.children)
@@ -3179,7 +3419,8 @@ fn void? emit_baked_group(
 					shared_mat_remap: shared_mat_remap,
 					parent_node: (int)gnode,
 					dedup: dedup,
-					flat_batch: flat_batch
+					flat_batch: flat_batch,
+					tracker: tracker
 				)!;
 			case GROUP:
 				if (c.group != null)
@@ -3199,7 +3440,8 @@ fn void? emit_baked_group(
 						shared_mat_remap,
 						dedup,
 						stats,
-						flat_batch: flat_batch
+						flat_batch: flat_batch,
+						tracker: tracker
 					)!;
 				}
 		}
@@ -3213,7 +3455,8 @@ fn void? emit_baked_scene(
 	GlbExportOptions opts,
 	int[] mat_remap,
 	GlbExportStats* stats,
-	FlatBatchCache* flat_batch = null
+	FlatBatchCache* flat_batch = null,
+	GlbExportTracker* tracker = null
 ) @private
 {
 	int sampler_idx = -1;
@@ -3247,7 +3490,8 @@ fn void? emit_baked_scene(
 			&sampler_idx,
 			enc,
 			stats,
-			dedup: &dedup)!;
+			dedup: &dedup,
+			tracker: tracker)!;
 		shared_mat_override = (int)shared_mat;
 	}
 
@@ -3286,7 +3530,8 @@ fn void? emit_baked_scene(
 				baked_scene: baked,
 				shared_mat_remap: shared_mat_remap,
 				dedup: &dedup,
-				flat_batch: flat_batch
+				flat_batch: flat_batch,
+				tracker: tracker
 			)!)
 			{
 				return EXPORT_EMPTY_SCENE~;
@@ -3310,7 +3555,8 @@ fn void? emit_baked_scene(
 				shared_mat_remap,
 				&dedup,
 				stats,
-				flat_batch: flat_batch
+				flat_batch: flat_batch,
+				tracker: tracker
 			)!;
 			return;
 		}
@@ -3351,7 +3597,8 @@ fn void? emit_baked_scene(
 				shared_mat_override: shared_mat_override,
 				shared_mat_remap: shared_mat_remap,
 				dedup: &dedup,
-				flat_batch: flat_batch
+				flat_batch: flat_batch,
+				tracker: tracker
 			)!;
 			if (level == 0 && !ok) return EXPORT_EMPTY_SCENE~;
 		}
@@ -3392,7 +3639,9 @@ fn void? emit_baked_scene(
 				baked_scene: baked,
 				shared_mat_remap: shared_mat_remap,
 				dedup: &dedup,
-				flat_batch: flat_batch
+				flat_batch: flat_batch,
+				tracker: tracker,
+				record_part_node: false
 			)!;
 			if (emitted && opts.collider_mode == NONE)
 			{
@@ -3446,7 +3695,8 @@ fn void? emit_baked_scene(
 			baked_scene: baked,
 			shared_mat_remap: shared_mat_remap,
 			dedup: &dedup,
-			flat_batch: flat_batch
+			flat_batch: flat_batch,
+			tracker: tracker
 		)!;
 	}
 	foreach (&grp : baked.groups)
@@ -3466,10 +3716,437 @@ fn void? emit_baked_scene(
 			shared_mat_remap,
 			&dedup,
 			stats,
-			flat_batch: flat_batch
+			flat_batch: flat_batch,
+			tracker: tracker
 		)!;
 	}
 	if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
+}
+
+fn void append_vfx_json_string(DString* out, String s) @private
+{
+	out.append_char('"');
+	foreach (ch : s)
+	{
+		switch (ch)
+		{
+			case '"':  out.append_string(`\"`);
+			case '\\': out.append_string(`\\`);
+			case '\b': out.append_string(`\b`);
+			case '\f': out.append_string(`\f`);
+			case '\n': out.append_string(`\n`);
+			case '\r': out.append_string(`\r`);
+			case '\t': out.append_string(`\t`);
+			default:
+				if (ch < (char)0x20)
+				{
+					out.appendf(`\u%04x`, (uint)ch)!!;
+				}
+				else
+				{
+					out.append_char(ch);
+				}
+		}
+	}
+	out.append_char('"');
+}
+
+fn void append_vfx_json_float(DString* out, float value) @private
+{
+	if (!math::is_finite(value))
+	{
+		out.append_string("0.0");
+		return;
+	}
+	@pool()
+	{
+		String text = string::tformat("%.9g", value);
+		out.append_string(text);
+		if (!text.contains_char('.') && !text.contains_char('e') && !text.contains_char('E'))
+		{
+			out.append_string(".0");
+		}
+	};
+}
+
+fn AnimKeyframe[] sorted_channel_keys(mesh::AnimChannel* ch) @private
+{
+	sz n = ch.keys.len();
+	AnimKeyframe[] keys = alloc::new_array(tmem, AnimKeyframe, n);
+	foreach (i, k : ch.keys) keys[i] = k;
+	if (n <= 1) return keys;
+
+	bool sorted = true;
+	for (sz i = 1; i < n; i++)
+	{
+		if (keys[i].time < keys[i - 1].time)
+		{
+			sorted = false;
+			break;
+		}
+	}
+	if (sorted) return keys;
+
+	for (sz i = 1; i < n; i++)
+	{
+		AnimKeyframe key = keys[i];
+		sz j = i;
+		while (j > 0 && keys[j - 1].time > key.time)
+		{
+			keys[j] = keys[j - 1];
+			j--;
+		}
+		keys[j] = key;
+	}
+	return keys;
+}
+
+fn Quaternionf normalize_gltf_quat(float[4] q) @private @inline
+{
+	double x = (double)q[0];
+	double y = (double)q[1];
+	double z = (double)q[2];
+	double w = (double)q[3];
+	double len_sq = x * x + y * y + z * z + w * w;
+	Quaternionf out;
+	if (len_sq <= 1e-20)
+	{
+		out.v = { 0.0f, 0.0f, 0.0f, 1.0f };
+		return out;
+	}
+	double inv = 1.0 / math::sqrt(len_sq);
+	out.v = { (float)(x * inv), (float)(y * inv), (float)(z * inv), (float)(w * inv) };
+	return out;
+}
+
+fn void emit_uv_pointer_channels(
+	GltfBuilder* builder,
+	uint anim_idx,
+	uint samp_idx,
+	ExportedMatInfo* em,
+	String prop
+) @private => @pool()
+{
+	if (em.has_base_tex)
+	{
+		builder.add_pointer_channel(
+			anim_idx,
+			samp_idx,
+			string::tformat("/materials/%d/pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/%s", em.gltf_mat_idx, prop)
+		);
+	}
+	if (em.has_emissive_tex)
+	{
+		builder.add_pointer_channel(
+			anim_idx,
+			samp_idx,
+			string::tformat("/materials/%d/emissiveTexture/extensions/KHR_texture_transform/%s", em.gltf_mat_idx, prop)
+		);
+	}
+	if (em.has_normal_tex)
+	{
+		builder.add_pointer_channel(
+			anim_idx,
+			samp_idx,
+			string::tformat("/materials/%d/normalTexture/extensions/KHR_texture_transform/%s", em.gltf_mat_idx, prop)
+		);
+	}
+	if (em.has_orm_tex)
+	{
+		builder.add_pointer_channel(
+			anim_idx,
+			samp_idx,
+			string::tformat("/materials/%d/pbrMetallicRoughness/metallicRoughnessTexture/extensions/KHR_texture_transform/%s", em.gltf_mat_idx, prop)
+		);
+	}
+	if (em.has_occ_tex)
+	{
+		builder.add_pointer_channel(
+			anim_idx,
+			samp_idx,
+			string::tformat("/materials/%d/occlusionTexture/extensions/KHR_texture_transform/%s", em.gltf_mat_idx, prop)
+		);
+	}
+}
+
+fn void emit_animations_and_vfx_extras(
+	GltfBuilder* builder,
+	mesh::Scene* scene,
+	GlbExportTracker* tracker,
+	GlbExportStats* stats
+) @private => @pool()
+{
+	foreach (&clip : scene.animations)
+	{
+		uint anim_idx = builder.add_animation(clip.name);
+		stats.animations++;
+
+		foreach (&ch : clip.channels)
+		{
+			if (ch.keys.len() == 0) continue;
+
+			AnimKeyframe[] keys = sorted_channel_keys(ch);
+			float[] times = alloc::new_array(tmem, float, keys.len);
+			foreach (ki, k : keys) times[ki] = k.time;
+
+			gltf::Interpolation interp = (ch.interp == mesh::AnimInterp.STEP)
+				? gltf::Interpolation.STEP
+				: gltf::Interpolation.LINEAR;
+
+			switch (ch.kind)
+			{
+				case NODE_TRANSLATION:
+				case NODE_SCALE:
+					uint? node_idx = tracker.node_map[ch.target_name];
+					if (catch node_idx) continue;
+					uint in_acc = builder.add_times(times);
+					Vec3[] vecs = alloc::new_array(tmem, Vec3, keys.len);
+					foreach (ki, k : keys) vecs[ki] = { k.value[0], k.value[1], k.value[2] };
+					uint out_acc = builder.add_vectors(vecs);
+					uint samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
+					builder.add_channel(
+						anim_idx,
+						samp,
+						node_idx,
+						ch.kind == NODE_TRANSLATION
+							? gltf::AnimationProperty.TRANSLATION
+							: gltf::AnimationProperty.SCALE
+					);
+
+				case NODE_ROTATION:
+					uint? node_idx = tracker.node_map[ch.target_name];
+					if (catch node_idx) continue;
+					uint in_acc = builder.add_times(times);
+					Quaternionf[] rots = alloc::new_array(tmem, Quaternionf, keys.len);
+					foreach (ki, k : keys) rots[ki] = normalize_gltf_quat(k.value);
+					uint out_acc = builder.add_rotations(rots);
+					uint samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
+					builder.add_channel(anim_idx, samp, node_idx, gltf::AnimationProperty.ROTATION);
+
+				case MAT_UV_OFFSET:
+				case MAT_UV_SCALE:
+				case MAT_UV_ROTATION:
+				case MAT_BASE_COLOR:
+				case MAT_ALPHA:
+				case MAT_EMISSIVE_STRENGTH:
+				case MAT_EMISSIVE_COLOR:
+					List {ExportedMatInfo*} matched;
+					matched.tinit();
+					foreach (&em : tracker.exported_mats)
+					{
+						if (em.scene_mat_name != ch.target_name) continue;
+						bool dup = false;
+						foreach (prev : matched)
+						{
+							if (prev.gltf_mat_idx == em.gltf_mat_idx)
+							{
+								dup = true;
+								break;
+							}
+						}
+						if (!dup) matched.push(em);
+					}
+					if (matched.len() == 0) continue;
+
+					switch (ch.kind)
+					{
+						case MAT_UV_OFFSET:
+						case MAT_UV_SCALE:
+						case MAT_UV_ROTATION:
+							bool any_tex = false;
+							foreach (em : matched)
+							{
+								if (em.has_base_tex || em.has_emissive_tex || em.has_normal_tex
+									|| em.has_orm_tex || em.has_occ_tex)
+								{
+									any_tex = true;
+									break;
+								}
+							}
+							if (!any_tex) continue;
+
+							uint in_acc = builder.add_times(times);
+							uint out_acc;
+							String prop;
+							if (ch.kind == MAT_UV_ROTATION)
+							{
+								float[] rots = alloc::new_array(tmem, float, keys.len);
+								foreach (ki, k : keys) rots[ki] = k.value[0];
+								out_acc = builder.add_scalars(rots);
+								prop = "rotation";
+							}
+							else
+							{
+								Vec2[] vecs = alloc::new_array(tmem, Vec2, keys.len);
+								foreach (ki, k : keys) vecs[ki] = { k.value[0], k.value[1] };
+								out_acc = builder.add_vec2_keys(vecs);
+								prop = ch.kind == MAT_UV_OFFSET ? "offset" : "scale";
+							}
+							uint samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
+							foreach (em : matched)
+							{
+								emit_uv_pointer_channels(builder, anim_idx, samp, em, prop);
+							}
+
+						case MAT_BASE_COLOR:
+							uint in_acc = builder.add_times(times);
+							Vec4[] cols = alloc::new_array(tmem, Vec4, keys.len);
+							foreach (ki, k : keys)
+							{
+								cols[ki] = {
+									kmath::srgb_to_linear(k.value[0]),
+									kmath::srgb_to_linear(k.value[1]),
+									kmath::srgb_to_linear(k.value[2]),
+									math::clamp(k.value[3], 0.0f, 1.0f),
+								};
+							}
+							uint out_acc = builder.add_vec4_keys(cols);
+							uint samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
+							foreach (em : matched)
+							{
+								builder.add_pointer_channel(
+									anim_idx,
+									samp,
+									string::tformat("/materials/%d/pbrMetallicRoughness/baseColorFactor", em.gltf_mat_idx)
+								);
+							}
+
+						case MAT_ALPHA:
+							uint in_acc = builder.add_times(times);
+							List {Vec3f} seen_rgb;
+							seen_rgb.tinit();
+							List {uint} seen_samp;
+							seen_samp.tinit();
+							foreach (em : matched)
+							{
+								int found = -1;
+								foreach (si, rgb : seen_rgb)
+								{
+									if (math::abs(rgb.x - em.linear_base_rgb.x) < 1e-6f
+										&& math::abs(rgb.y - em.linear_base_rgb.y) < 1e-6f
+										&& math::abs(rgb.z - em.linear_base_rgb.z) < 1e-6f)
+									{
+										found = (int)si;
+										break;
+									}
+								}
+								uint samp;
+								if (found >= 0)
+								{
+									samp = seen_samp[found];
+								}
+								else
+								{
+									Vec4[] cols = alloc::new_array(tmem, Vec4, keys.len);
+									foreach (ki, k : keys)
+									{
+										cols[ki] = {
+											em.linear_base_rgb.x,
+											em.linear_base_rgb.y,
+											em.linear_base_rgb.z,
+											math::clamp(k.value[0], 0.0f, 1.0f),
+										};
+									}
+									uint out_acc = builder.add_vec4_keys(cols);
+									samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
+									seen_rgb.push(em.linear_base_rgb);
+									seen_samp.push(samp);
+								}
+								builder.add_pointer_channel(
+									anim_idx,
+									samp,
+									string::tformat("/materials/%d/pbrMetallicRoughness/baseColorFactor", em.gltf_mat_idx)
+								);
+							}
+
+						case MAT_EMISSIVE_STRENGTH:
+							uint in_acc = builder.add_times(times);
+							float[] vals = alloc::new_array(tmem, float, keys.len);
+							foreach (ki, k : keys) vals[ki] = math::max(k.value[0], 0.0f);
+							uint out_acc = builder.add_scalars(vals);
+							uint samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
+							foreach (em : matched)
+							{
+								builder.add_pointer_channel(
+									anim_idx,
+									samp,
+									string::tformat("/materials/%d/extensions/KHR_materials_emissive_strength/emissiveStrength", em.gltf_mat_idx)
+								);
+							}
+
+						case MAT_EMISSIVE_COLOR:
+							uint in_acc = builder.add_times(times);
+							Vec3[] vecs = alloc::new_array(tmem, Vec3, keys.len);
+							foreach (ki, k : keys)
+							{
+								vecs[ki] = {
+									math::max(kmath::srgb_to_linear(k.value[0]), 0.0f),
+									math::max(kmath::srgb_to_linear(k.value[1]), 0.0f),
+									math::max(kmath::srgb_to_linear(k.value[2]), 0.0f),
+								};
+							}
+							uint out_acc = builder.add_vectors(vecs);
+							uint samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
+							foreach (em : matched)
+							{
+								builder.add_pointer_channel(
+									anim_idx,
+									samp,
+									string::tformat("/materials/%d/emissiveFactor", em.gltf_mat_idx)
+								);
+							}
+
+						default:
+							continue;
+					}
+			}
+		}
+	}
+
+	List {ExportedMatInfo*} flipbooks;
+	flipbooks.tinit();
+	foreach (&em : tracker.exported_mats)
+	{
+		if (em.flipbook_cols * em.flipbook_rows <= 1) continue;
+		bool dup = false;
+		foreach (prev : flipbooks)
+		{
+			if (prev.gltf_mat_idx == em.gltf_mat_idx)
+			{
+				dup = true;
+				break;
+			}
+		}
+		if (!dup) flipbooks.push(em);
+	}
+
+	if (scene.animations.len() == 0 && flipbooks.len() == 0) return;
+
+	DString vfx;
+	vfx.tinit();
+	vfx.append_string(`{"clips":[`);
+	foreach (ci, &clip : scene.animations)
+	{
+		if (ci > 0) vfx.append_char(',');
+		vfx.append_string(`{"name":`);
+		append_vfx_json_string(&vfx, clip.name);
+		vfx.append_string(`,"duration":`);
+		append_vfx_json_float(&vfx, clip.effective_duration());
+		vfx.append_string(`,"loop":`);
+		vfx.append_string(clip.loop ? "true" : "false");
+		vfx.appendf(`,"channels":%d}`, clip.channels.len())!!;
+	}
+	vfx.append_string(`],"flipbooks":[`);
+	foreach (fi, fb : flipbooks)
+	{
+		if (fi > 0) vfx.append_char(',');
+		String mat_name = fb.gltf_mat_name.len > 0 ? fb.gltf_mat_name : fb.scene_mat_name;
+		vfx.append_string(`{"material":`);
+		append_vfx_json_string(&vfx, mat_name);
+		vfx.appendf(`,"cols":%d,"rows":%d,"loop":%s}`, fb.flipbook_cols, fb.flipbook_rows, fb.flipbook_loop ? "true" : "false")!!;
+	}
+	vfx.append_string("]}");
+	builder.set_extra_json("kiln_vfx", vfx.str_view());
 }
 
 fn void? write_glb_file(String path, char[] data) @private
@@ -3527,9 +4204,14 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 	flat_batch_cache.init();
 	FlatBatchCache* flat_batch = opts.batch_flat ? &flat_batch_cache : null;
 
+	GlbExportTracker tracker;
+	tracker.init(mem, scene.materials.len());
+	defer tracker.free();
+	pre_scan_animations(scene, &tracker);
+
 	if (opts.baked != null)
 	{
-		emit_baked_scene(&builder, scene, opts.baked, opts, mat_remap, &stats, flat_batch: flat_batch)!;
+		emit_baked_scene(&builder, scene, opts.baked, opts, mat_remap, &stats, flat_batch: flat_batch, tracker: &tracker)!;
 	}
 	else if (opts.part_name.len > 0)
 	{
@@ -3547,7 +4229,8 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 				opts.lods,
 				opts.lod_ratio,
 				&stats,
-				flat_batch: flat_batch
+				flat_batch: flat_batch,
+				tracker: &tracker
 			))
 			{
 				return EXPORT_EMPTY_SCENE~;
@@ -3569,7 +4252,8 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 				opts.lods,
 				opts.lod_ratio,
 				&stats,
-				flat_batch: flat_batch
+				flat_batch: flat_batch,
+				tracker: &tracker
 			);
 		}
 		else
@@ -3589,7 +4273,8 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 			opts.lods,
 			opts.lod_ratio,
 			&stats,
-			flat_batch: flat_batch
+			flat_batch: flat_batch,
+			tracker: &tracker
 		))
 		{
 			return EXPORT_EMPTY_SCENE~;
@@ -3612,7 +4297,8 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 				opts.lods,
 				opts.lod_ratio,
 				&stats,
-				flat_batch: flat_batch
+				flat_batch: flat_batch,
+				tracker: &tracker
 			);
 		}
 		foreach (&grp : scene.groups)
@@ -3631,11 +4317,14 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 				opts.lods,
 				opts.lod_ratio,
 				&stats,
-				flat_batch: flat_batch
+				flat_batch: flat_batch,
+				tracker: &tracker
 			);
 		}
 		if (stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
 	}
+
+	emit_animations_and_vfx_extras(&builder, scene, &tracker, &stats);
 
 	char[]? glb_bytes = builder.to_glb(mem);
 	if (catch glb_bytes) return EXPORT_EMPTY_SCENE~;

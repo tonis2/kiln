@@ -35,6 +35,7 @@ struct BakedMaps
 	float texel_world_size; // average world-space meters per valid texel (`> 0` when baked)
 	ulong mesh_hash;        // topology + UV hash for cache reuse across shader tweaks
 	bool tile_mode;         // true when rasterized as a seamless periodic `[0, 1)^2` tile plane
+	float time;             // normalized animation/flipbook time `[0, 1]` passed into `EvalCtx`
 }
 
 <* Per-texel evaluation context passed into procedural presets and the Tex-Pipe VM. *>
@@ -52,6 +53,7 @@ struct EvalCtx
 	float curvature;        // baked signed geometric mean curvature `[-1, 1]`
 	float u;                // UV U coordinate `[0, 1]`
 	float v;                // UV V coordinate `[0, 1]`
+	float time;             // normalized animation/flipbook progress `[0, 1]` (`0.0` when static)
 	float[][] spatial_bufs; // borrowed multi-pass spatial buffers during synthesis (empty standalone)
 	sz texel_idx;           // current flat texel index for `spatial_bufs` lookup
 	uint buf_width;         // width of `spatial_bufs` textures (0 when standalone)
@@ -120,6 +122,9 @@ struct BakedPbrTextures
 	bool has_alpha;         // true if any texel has opacity < 1.0
 	float emissive_strength;// peak emissive strength factor for glTF material
 	bool tileable;          // true when baked as a seamless repeating 2D tile
+	uint flipbook_cols;     // sprite-sheet horizontal frame count (`0` or `1x1` = disabled)
+	uint flipbook_rows;     // sprite-sheet vertical frame count (`0` or `1x1` = disabled)
+	bool flipbook_loop;     // true when `time` wraps (`k / N`) instead of ending at `1.0` (`k / (N - 1)`)
 	Vec2f uv_scale;         // glTF `KHR_texture_transform` scale (`{ 1, 1 }` = identity)
 	Vec2f uv_offset;        // glTF `KHR_texture_transform` offset (`{ 0, 0 }` = identity)
 	float uv_rot;           // glTF `KHR_texture_transform` rotation in radians (`0` = identity)

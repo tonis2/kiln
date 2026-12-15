@@ -56,6 +56,7 @@ enum ValueKind : char
 	FACE_SELECTOR,
 	EDGE_SELECTOR,
 	BOUNDARY_EDGE_SEL,
+	ANIM_CHANNEL,
 }
 
 struct BakeSourceAttachment @local
@@ -113,6 +114,8 @@ struct Value
 		FaceSelector* face_sel;
 		<* Edge selector when `kind == EDGE_SELECTOR`. *>
 		EdgeSelector edge_sel;
+		<* Owned animation channel when `kind == ANIM_CHANNEL`. *>
+		mesh::AnimChannel* anim_ch;
 	}
 }
 
@@ -400,6 +403,25 @@ fn Value val_boundary_edge_sel(FaceSelector sel, Allocator allocator) @local
 
 fn Value val_edge_sel(EdgeSelector sel) @local => { .kind = EDGE_SELECTOR, .edge_sel = sel };
 
+fn Value val_anim_channel(mesh::AnimChannel ch, Allocator allocator) @local
+{
+	mesh::AnimChannel* cp = alloc::new(allocator, mesh::AnimChannel);
+	if (ch.allocator == allocator)
+	{
+		*cp = ch;
+	}
+	else
+	{
+		*cp = ch.clone(allocator);
+		ch.free();
+	}
+	return {
+		.kind = ANIM_CHANNEL,
+		.allocator = allocator,
+		.anim_ch = cp,
+	};
+}
+
 fn Value val_vec3_tuple(Vec3d v, Allocator allocator) @local
 {
 	Value tup = val_seq(TUPLE, allocator, 3);
@@ -468,6 +490,12 @@ fn void Value.free(&self)
 				free_owned_str(&self.mat.name, self.allocator);
 				alloc::free(self.allocator, self.mat);
 			}
+		case ANIM_CHANNEL:
+			if (self.anim_ch != null)
+			{
+				self.anim_ch.free();
+				alloc::free(self.allocator, self.anim_ch);
+			}
 	}
 	*self = {};
 }
@@ -526,6 +554,8 @@ fn Value Value.clone(&self, Allocator allocator)
 			return val_boundary_edge_sel(*self.face_sel, allocator);
 		case EDGE_SELECTOR:
 			return val_edge_sel(self.edge_sel);
+		case ANIM_CHANNEL:
+			return val_anim_channel(self.anim_ch.clone(allocator), allocator);
 	}
 }
 
@@ -546,6 +576,7 @@ fn bool value_is_truthy(Value* v) @local
 		case FACE_SELECTOR:     return true;
 		case EDGE_SELECTOR:     return true;
 		case BOUNDARY_EDGE_SEL: return true;
+		case ANIM_CHANNEL:      return true;
 	}
 }
 
@@ -686,6 +717,28 @@ fn bool value_equals(Value* a, Value* b) @local
 			return face_selector_equals(*a.face_sel, *b.face_sel);
 		case EDGE_SELECTOR:
 			return edge_selector_equals(a.edge_sel, b.edge_sel);
+		case ANIM_CHANNEL:
+			if (a.anim_ch == null || b.anim_ch == null) return a.anim_ch == b.anim_ch;
+			if (a.anim_ch.kind != b.anim_ch.kind
+				|| a.anim_ch.interp != b.anim_ch.interp
+				|| a.anim_ch.target_name != b.anim_ch.target_name
+				|| a.anim_ch.keys.len() != b.anim_ch.keys.len())
+			{
+				return false;
+			}
+			foreach (i, ka : a.anim_ch.keys)
+			{
+				mesh::AnimKeyframe kb = b.anim_ch.keys[i];
+				if (ka.time != kb.time
+					|| ka.value[0] != kb.value[0]
+					|| ka.value[1] != kb.value[1]
+					|| ka.value[2] != kb.value[2]
+					|| ka.value[3] != kb.value[3])
+				{
+					return false;
+				}
+			}
+			return true;
 	}
 }
 
@@ -2546,6 +2599,28 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "humanoid_base":
 			return self.eval_prim_builtin(prog, e, args, piped);
 
+		case "vfx_ribbon":
+		case "vfx_slash":
+		case "vfx_cone":
+		case "vfx_ring":
+		case "vfx_dome":
+		case "vfx_billboard":
+			return self.eval_vfx_prim_builtin(prog, e, args, piped);
+
+		case "anim":
+		case "anim_flipbook":
+		case "anim_pos":
+		case "anim_rot":
+		case "anim_scale":
+		case "anim_uv_offset":
+		case "anim_uv_scale":
+		case "anim_uv_rot":
+		case "anim_alpha":
+		case "anim_color":
+		case "anim_emissive":
+		case "anim_emissive_color":
+			return self.eval_anim_builtin(prog, e, args, piped);
+
 		case "sdf_sphere":
 		case "sdf_box":
 		case "sdf_round_box":
@@ -3683,6 +3758,8 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 					case "scale":
 					case "seed":
 					case "tileable":
+					case "flipbook":
+					case "flipbook_loop":
 					case "uv_scale":
 					case "uv_offset":
 					case "uv_rot":
@@ -3710,6 +3787,8 @@ fn bool expr_uses_tex_pipe_ops(Program* prog, ExprId id) @local
 					case "normal_flip_y":
 					case "normal_strength":
 					case "tileable":
+					case "flipbook":
+					case "flipbook_loop":
 					case "uv_scale":
 					case "uv_offset":
 					case "uv_rot":
@@ -5957,6 +6036,1051 @@ fn Value? EvalCtx.eval_prim_humanoid_base(&self, Program* prog, Expr e, CallArg[
 		return EVAL_ERROR~;
 	}
 	return val_mesh(m, self.ev.allocator);
+}
+
+// --- VFX UV-mapped mesh generators & animation DSL ---
+
+fn Value? EvalCtx.eval_vfx_prim_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	String name = e.call.callee;
+	if (piped != null)
+	{
+		self.set_errorf(e.line, e.col, "Primitive '%s' cannot receive a piped target", name);
+		return EVAL_ERROR~;
+	}
+
+	switch (name)
+	{
+		case "vfx_ribbon":    return self.eval_vfx_ribbon(prog, e, args);
+		case "vfx_slash":     return self.eval_vfx_slash(prog, e, args);
+		case "vfx_cone":      return self.eval_vfx_cone(prog, e, args);
+		case "vfx_ring":      return self.eval_vfx_ring(prog, e, args);
+		case "vfx_dome":      return self.eval_vfx_dome(prog, e, args);
+		case "vfx_billboard": return self.eval_vfx_billboard(prog, e, args);
+		default:              return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_vfx_ribbon(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	List {Vec3d} pts;
+	pts.tinit();
+	bool has_pts = false;
+	double width = 0.2;
+	double twist_deg = 0.0;
+	double taper = 0.0;
+	int segs = 0;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					self.expect_vec3_list(&v, arg.line, arg.col, "vfx_ribbon points", &pts)!;
+					has_pts = true;
+				case 1: width = self.expect_num(&v, arg.line, arg.col, "vfx_ribbon width")!;
+				case 2: twist_deg = self.expect_num(&v, arg.line, arg.col, "vfx_ribbon twist")!;
+				case 3: taper = self.expect_num(&v, arg.line, arg.col, "vfx_ribbon taper")!;
+				case 4: segs = self.expect_int(&v, arg.line, arg.col, "vfx_ribbon segs")!;
+				default:
+					self.set_error(arg.line, arg.col, "vfx_ribbon() accepts at most 5 arguments (points, width=0.2, twist=0.0, taper=0.0, segs=0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "points": case "pts": case "path":
+					self.expect_vec3_list(&v, arg.line, arg.col, "vfx_ribbon points", &pts)!;
+					has_pts = true;
+				case "width": case "w":
+					width = self.expect_num(&v, arg.line, arg.col, "vfx_ribbon width")!;
+				case "twist": case "twist_deg":
+					twist_deg = self.expect_num(&v, arg.line, arg.col, "vfx_ribbon twist")!;
+				case "taper":
+					taper = self.expect_num(&v, arg.line, arg.col, "vfx_ribbon taper")!;
+				case "segs": case "segments":
+					segs = self.expect_int(&v, arg.line, arg.col, "vfx_ribbon segs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'vfx_ribbon'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_pts)
+	{
+		self.set_error(e.line, e.col, "vfx_ribbon() requires 'points' list of 3-tuples");
+		return EVAL_ERROR~;
+	}
+	PolyMesh? m = mesh::vfx_ribbon(pts.array_view(), width, twist_deg, taper, segs, self.ev.allocator);
+	if (catch m)
+	{
+		self.set_error(e.line, e.col, "vfx_ribbon() requires >= 2 non-coincident points, width > 0, taper in [0, 1], and segs <= 256");
+		return EVAL_ERROR~;
+	}
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_vfx_slash(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double radius = 1.0;
+	double arc_deg = 150.0;
+	double width = 0.35;
+	double tilt_deg = 0.0;
+	double taper = 0.85;
+	int segs = 32;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: radius = self.expect_num(&v, arg.line, arg.col, "vfx_slash radius")!;
+				case 1: arc_deg = self.expect_num(&v, arg.line, arg.col, "vfx_slash arc")!;
+				case 2: width = self.expect_num(&v, arg.line, arg.col, "vfx_slash width")!;
+				case 3: tilt_deg = self.expect_num(&v, arg.line, arg.col, "vfx_slash tilt")!;
+				case 4: taper = self.expect_num(&v, arg.line, arg.col, "vfx_slash taper")!;
+				case 5: segs = self.expect_int(&v, arg.line, arg.col, "vfx_slash segs")!;
+				default:
+					self.set_error(arg.line, arg.col, "vfx_slash() accepts at most 6 arguments (radius=1.0, arc=150.0, width=0.35, tilt=0.0, taper=0.85, segs=32)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "radius": case "r":
+					radius = self.expect_num(&v, arg.line, arg.col, "vfx_slash radius")!;
+				case "arc": case "arc_deg":
+					arc_deg = self.expect_num(&v, arg.line, arg.col, "vfx_slash arc")!;
+				case "width": case "w":
+					width = self.expect_num(&v, arg.line, arg.col, "vfx_slash width")!;
+				case "tilt": case "tilt_deg":
+					tilt_deg = self.expect_num(&v, arg.line, arg.col, "vfx_slash tilt")!;
+				case "taper":
+					taper = self.expect_num(&v, arg.line, arg.col, "vfx_slash taper")!;
+				case "segs": case "segments":
+					segs = self.expect_int(&v, arg.line, arg.col, "vfx_slash segs")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'vfx_slash'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? m = mesh::vfx_slash(radius, arc_deg, width, tilt_deg, taper, segs, self.ev.allocator);
+	if (catch m) return self.prim_err(e.line, e.col, "vfx_slash");
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_vfx_cone(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double r_bot = 0.15;
+	double r_top = 0.8;
+	double height = 1.5;
+	double twist_deg = 0.0;
+	int segs = 24;
+	int rings = 8;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: r_bot = self.expect_num(&v, arg.line, arg.col, "vfx_cone r_bot")!;
+				case 1: r_top = self.expect_num(&v, arg.line, arg.col, "vfx_cone r_top")!;
+				case 2: height = self.expect_num(&v, arg.line, arg.col, "vfx_cone h")!;
+				case 3: twist_deg = self.expect_num(&v, arg.line, arg.col, "vfx_cone twist")!;
+				case 4: segs = self.expect_int(&v, arg.line, arg.col, "vfx_cone segs")!;
+				case 5: rings = self.expect_int(&v, arg.line, arg.col, "vfx_cone rings")!;
+				default:
+					self.set_error(arg.line, arg.col, "vfx_cone() accepts at most 6 arguments (r_bot=0.15, r_top=0.8, h=1.5, twist=0.0, segs=24, rings=8)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "r_bot": case "r_bottom": case "r1":
+					r_bot = self.expect_num(&v, arg.line, arg.col, "vfx_cone r_bot")!;
+				case "r_top": case "r2":
+					r_top = self.expect_num(&v, arg.line, arg.col, "vfx_cone r_top")!;
+				case "h": case "height":
+					height = self.expect_num(&v, arg.line, arg.col, "vfx_cone h")!;
+				case "twist": case "twist_deg":
+					twist_deg = self.expect_num(&v, arg.line, arg.col, "vfx_cone twist")!;
+				case "segs": case "segments":
+					segs = self.expect_int(&v, arg.line, arg.col, "vfx_cone segs")!;
+				case "rings":
+					rings = self.expect_int(&v, arg.line, arg.col, "vfx_cone rings")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'vfx_cone'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? m = mesh::vfx_cone(r_bot, r_top, height, twist_deg, segs, rings, self.ev.allocator);
+	if (catch m) return self.prim_err(e.line, e.col, "vfx_cone");
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_vfx_ring(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double r_inner = 0.4;
+	double r_outer = 1.0;
+	double dome_h = 0.0;
+	int segs = 32;
+	int radial_rings = 1;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: r_inner = self.expect_num(&v, arg.line, arg.col, "vfx_ring r_inner")!;
+				case 1: r_outer = self.expect_num(&v, arg.line, arg.col, "vfx_ring r_outer")!;
+				case 2: dome_h = self.expect_num(&v, arg.line, arg.col, "vfx_ring dome_h")!;
+				case 3: segs = self.expect_int(&v, arg.line, arg.col, "vfx_ring segs")!;
+				case 4: radial_rings = self.expect_int(&v, arg.line, arg.col, "vfx_ring rings")!;
+				default:
+					self.set_error(arg.line, arg.col, "vfx_ring() accepts at most 5 arguments (r_inner=0.4, r_outer=1.0, dome_h=0.0, segs=32, rings=1)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "r_inner": case "r_in": case "inner":
+					r_inner = self.expect_num(&v, arg.line, arg.col, "vfx_ring r_inner")!;
+				case "r_outer": case "r_out": case "outer":
+					r_outer = self.expect_num(&v, arg.line, arg.col, "vfx_ring r_outer")!;
+				case "dome_h": case "h": case "height":
+					dome_h = self.expect_num(&v, arg.line, arg.col, "vfx_ring dome_h")!;
+				case "segs": case "segments":
+					segs = self.expect_int(&v, arg.line, arg.col, "vfx_ring segs")!;
+				case "rings": case "radial_rings":
+					radial_rings = self.expect_int(&v, arg.line, arg.col, "vfx_ring rings")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'vfx_ring'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? m = mesh::vfx_ring(r_inner, r_outer, dome_h, segs, radial_rings, self.ev.allocator);
+	if (catch m) return self.prim_err(e.line, e.col, "vfx_ring");
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_vfx_dome(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double radius = 1.0;
+	double height_frac = 0.5;
+	int segs = 24;
+	int rings = 12;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: radius = self.expect_num(&v, arg.line, arg.col, "vfx_dome r")!;
+				case 1: height_frac = self.expect_num(&v, arg.line, arg.col, "vfx_dome height_frac")!;
+				case 2: segs = self.expect_int(&v, arg.line, arg.col, "vfx_dome segs")!;
+				case 3: rings = self.expect_int(&v, arg.line, arg.col, "vfx_dome rings")!;
+				default:
+					self.set_error(arg.line, arg.col, "vfx_dome() accepts at most 4 arguments (r=1.0, height_frac=0.5, segs=24, rings=12)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "r": case "radius":
+					radius = self.expect_num(&v, arg.line, arg.col, "vfx_dome r")!;
+				case "height_frac":
+					height_frac = self.expect_num(&v, arg.line, arg.col, "vfx_dome height_frac")!;
+				case "segs": case "segments":
+					segs = self.expect_int(&v, arg.line, arg.col, "vfx_dome segs")!;
+				case "rings":
+					rings = self.expect_int(&v, arg.line, arg.col, "vfx_dome rings")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'vfx_dome'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	PolyMesh? m = mesh::vfx_dome(radius, height_frac, segs, rings, self.ev.allocator);
+	if (catch m) return self.prim_err(e.line, e.col, "vfx_dome");
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_vfx_billboard(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double w = 1.0;
+	double h = 1.0;
+	bool has_h = false;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: w = self.expect_num(&v, arg.line, arg.col, "vfx_billboard w")!;
+				case 1: h = self.expect_num(&v, arg.line, arg.col, "vfx_billboard h")!; has_h = true;
+				default:
+					self.set_error(arg.line, arg.col, "vfx_billboard() accepts at most 2 arguments (w=1.0, h=1.0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "w": case "width":
+					w = self.expect_num(&v, arg.line, arg.col, "vfx_billboard w")!;
+				case "h": case "height":
+					h = self.expect_num(&v, arg.line, arg.col, "vfx_billboard h")!;
+					has_h = true;
+				case "s": case "size":
+					double s = self.expect_num(&v, arg.line, arg.col, "vfx_billboard size")!;
+					w = s;
+					h = s;
+					has_h = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'vfx_billboard'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (pos == 1 && !has_h) h = w;
+	PolyMesh? m = mesh::vfx_billboard(w, h, self.ev.allocator);
+	if (catch m) return self.prim_err(e.line, e.col, "vfx_billboard");
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn String? EvalCtx.resolve_anim_node_target(&self, Program* prog, ExprId eid, sz line, sz col, String fn_name, Allocator out_alloc)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try p = self.ev.scene.find_part(arg.name))
+		{
+			if (!p.hidden) return p.name.copy(out_alloc);
+		}
+		if (try g = self.ev.scene.find_group(arg.name))
+		{
+			if (!g.hidden) return g.name.copy(out_alloc);
+		}
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (v.str.len == 0)
+		{
+			self.set_errorf(line, col, "%s() node target name cannot be empty", fn_name);
+			return EVAL_ERROR~;
+		}
+		return v.str.copy(out_alloc);
+	}
+	self.set_errorf(line, col, "%s() node target must be a part/group name string or visible part/group identifier", fn_name);
+	return EVAL_ERROR~;
+}
+
+fn String? EvalCtx.resolve_anim_mat_target(&self, Program* prog, ExprId eid, sz line, sz col, String fn_name, Allocator out_alloc)
+{
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (v.str.len == 0)
+		{
+			self.set_errorf(line, col, "%s() material target name cannot be empty", fn_name);
+			return EVAL_ERROR~;
+		}
+		return v.str.copy(out_alloc);
+	}
+	if (v.kind == MATERIAL)
+	{
+		if (v.mat == null || v.mat.name.len == 0)
+		{
+			self.set_errorf(line, col, "%s() material target must be a named 'material' or material name string", fn_name);
+			return EVAL_ERROR~;
+		}
+		if (try mid = self.ev.scene.find_material(v.mat.name))
+		{
+			return self.ev.scene.material_of(mid).name.copy(out_alloc);
+		}
+		return v.mat.name.copy(out_alloc);
+	}
+	self.set_errorf(line, col, "%s() material target must be a material or material name string", fn_name);
+	return EVAL_ERROR~;
+}
+
+fn mesh::AnimInterp? EvalCtx.parse_anim_interp_arg(&self, Program* prog, ExprId eid, sz line, sz col, String fn_name) => @pool()
+{
+	DString word;
+	word.tinit(16);
+	self.parse_enum_word_arg(prog, eid, line, col, string::tformat("%s interp", fn_name), &word)!;
+	switch (word.str_view().to_lower_tcopy())
+	{
+		case "linear": return mesh::AnimInterp.LINEAR;
+		case "step":   return mesh::AnimInterp.STEP;
+		default:
+			self.set_errorf(line, col, "%s() interp must be 'linear' or 'step'", fn_name);
+			return EVAL_ERROR~;
+	}
+}
+
+struct RawEulerKey @local
+{
+	float time;
+	Vec3d deg;
+}
+
+fn void push_hemisphere_aligned_euler(
+	mesh::AnimChannel* ch,
+	float t,
+	Vec3d deg,
+	Vec4f* prev_q,
+	bool* has_prev) @local
+{
+	Vec4f q = mesh::euler_deg_to_quat({ (float)deg.x, (float)deg.y, (float)deg.z });
+	if (*has_prev)
+	{
+		float dot = prev_q.x * q.x + prev_q.y * q.y + prev_q.z * q.z + prev_q.w * q.w;
+		if (dot < 0.0f) q = -q;
+	}
+	*prev_q = q;
+	*has_prev = true;
+	ch.add_key(t, { q.x, q.y, q.z, q.w });
+}
+
+fn void? EvalCtx.populate_anim_rot_channel(
+	&self,
+	mesh::AnimChannel* ch,
+	Value* keys_val,
+	mesh::AnimInterp interp,
+	sz line,
+	sz col) => @pool()
+{
+	List {RawEulerKey} raw;
+	raw.tinit(keys_val.elems.len());
+	foreach (&item : *keys_val.elems)
+	{
+		if ((item.kind != TUPLE && item.kind != LIST) || item.elems == null || item.elems.len() != 2)
+		{
+			self.set_error(line, col, "anim_rot() keyframes must be (time, (rx, ry, rz)) 2-tuples");
+			return EVAL_ERROR~;
+		}
+		double t = self.expect_num(item.elems.get_ref(0), line, col, "anim_rot key time")!;
+		if (t < 0.0)
+		{
+			self.set_error(line, col, "anim_rot() keyframe time must be >= 0");
+			return EVAL_ERROR~;
+		}
+		Vec3d deg = self.expect_vec3(item.elems.get_ref(1), line, col, "anim_rot Euler degrees")!;
+		raw.push({ .time = (float)t, .deg = deg });
+	}
+
+	// Sort raw Euler keys first so 120-deg subdivision runs across chronological neighbors.
+	for (sz i = 1; i < raw.len(); i++)
+	{
+		RawEulerKey cur = raw[i];
+		sz j = i;
+		while (j > 0 && raw[j - 1].time > cur.time)
+		{
+			raw[j] = raw[j - 1];
+			j--;
+		}
+		raw[j] = cur;
+	}
+
+	Vec4f prev_q = { 0.0f, 0.0f, 0.0f, 1.0f };
+	bool has_prev = false;
+	push_hemisphere_aligned_euler(ch, raw[0].time, raw[0].deg, &prev_q, &has_prev);
+
+	for (sz i = 1; i < raw.len(); i++)
+	{
+		RawEulerKey a = raw[i - 1];
+		RawEulerKey b = raw[i];
+		if (interp == LINEAR && b.time > a.time)
+		{
+			Vec3d de = b.deg - a.deg;
+			double max_d = math::max(math::abs(de.x), math::max(math::abs(de.y), math::abs(de.z)));
+			// Split large Euler steps into <= 120-deg intervals so 360-deg spins slerp cleanly instead of cancelling.
+			if (max_d > 120.0)
+			{
+				sz steps = (sz)math::ceil(max_d / 120.0);
+				if (steps > 4096)
+				{
+					self.set_error(line, col, "anim_rot() rotation delta exceeds maximum subdivision limit");
+					return EVAL_ERROR~;
+				}
+				for (sz k = 1; k < steps; k++)
+				{
+					double u = (double)k / (double)steps;
+					float t_sub = (float)((double)a.time + ((double)b.time - (double)a.time) * u);
+					Vec3d deg_sub = a.deg + de * u;
+					push_hemisphere_aligned_euler(ch, t_sub, deg_sub, &prev_q, &has_prev);
+				}
+			}
+		}
+		push_hemisphere_aligned_euler(ch, b.time, b.deg, &prev_q, &has_prev);
+	}
+}
+
+fn Value? EvalCtx.eval_anim_channel_builtin(
+	&self,
+	Program* prog,
+	Expr e,
+	CallArg[] args,
+	mesh::AnimTargetKind kind,
+	bool is_node) => @pool()
+{
+	String fn_name = e.call.callee;
+	CallArg* target_arg = null;
+	CallArg* keys_arg = null;
+	CallArg* interp_arg = null;
+	sz pos = 0;
+
+	foreach (&arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: target_arg = arg;
+				case 1: keys_arg = arg;
+				case 2: interp_arg = arg;
+				default:
+					self.set_errorf(arg.line, arg.col, "%s() accepts at most 3 arguments (target, keys, interp='linear')", fn_name);
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			bool is_target_kw = arg.name == "target"
+				|| (is_node && (arg.name == "part" || arg.name == "node"))
+				|| (!is_node && (arg.name == "mat" || arg.name == "material"));
+			if (is_target_kw)
+			{
+				if (target_arg != null)
+				{
+					self.set_errorf(arg.line, arg.col, "Multiple target arguments for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				target_arg = arg;
+			}
+			else if (arg.name == "keys" || arg.name == "keyframes")
+			{
+				if (keys_arg != null)
+				{
+					self.set_errorf(arg.line, arg.col, "Multiple 'keys' arguments for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				keys_arg = arg;
+			}
+			else if (arg.name == "interp" || arg.name == "interpolation")
+			{
+				if (interp_arg != null)
+				{
+					self.set_errorf(arg.line, arg.col, "Multiple 'interp' arguments for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				interp_arg = arg;
+			}
+			else
+			{
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, fn_name);
+				return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (target_arg == null || keys_arg == null)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires target and keys arguments", fn_name);
+		return EVAL_ERROR~;
+	}
+
+	String target_name = is_node
+		? self.resolve_anim_node_target(prog, target_arg.value, target_arg.line, target_arg.col, fn_name, tmem)!
+		: self.resolve_anim_mat_target(prog, target_arg.value, target_arg.line, target_arg.col, fn_name, tmem)!;
+
+	mesh::AnimInterp interp = LINEAR;
+	if (interp_arg != null)
+	{
+		interp = self.parse_anim_interp_arg(prog, interp_arg.value, interp_arg.line, interp_arg.col, fn_name)!;
+	}
+
+	Value keys_val = self.eval_expr(prog, keys_arg.value)!;
+	defer keys_val.free();
+	if ((keys_val.kind != LIST && keys_val.kind != TUPLE) || keys_val.elems == null || keys_val.elems.len() == 0)
+	{
+		self.set_errorf(keys_arg.line, keys_arg.col, "%s() requires a non-empty list of (time, value) keyframes", fn_name);
+		return EVAL_ERROR~;
+	}
+
+	mesh::AnimChannel ch;
+	ch.init(self.ev.allocator, kind, target_name, interp);
+	defer catch ch.free();
+
+	if (kind == NODE_ROTATION)
+	{
+		self.populate_anim_rot_channel(&ch, &keys_val, interp, keys_arg.line, keys_arg.col)!;
+		return val_anim_channel(ch, self.ev.allocator);
+	}
+
+	foreach (&item : *keys_val.elems)
+	{
+		if ((item.kind != TUPLE && item.kind != LIST) || item.elems == null || item.elems.len() != 2)
+		{
+			self.set_errorf(keys_arg.line, keys_arg.col, "%s() keyframes must be (time, value) 2-tuples", fn_name);
+			return EVAL_ERROR~;
+		}
+		double t = self.expect_num(item.elems.get_ref(0), keys_arg.line, keys_arg.col, string::tformat("%s key time", fn_name))!;
+		if (t < 0.0)
+		{
+			self.set_errorf(keys_arg.line, keys_arg.col, "%s() keyframe time must be >= 0", fn_name);
+			return EVAL_ERROR~;
+		}
+		Value* kv = item.elems.get_ref(1);
+		float[4] payload = {};
+		switch (kind)
+		{
+			case NODE_TRANSLATION:
+				Vec3d p = self.expect_vec3(kv, keys_arg.line, keys_arg.col, "anim_pos value")!;
+				payload = { (float)p.x, (float)p.y, (float)p.z, 0.0f };
+			case NODE_SCALE:
+				if (kv.kind == NUMBER)
+				{
+					float s = (float)self.expect_num(kv, keys_arg.line, keys_arg.col, "anim_scale value")!;
+					payload = { s, s, s, 0.0f };
+				}
+				else
+				{
+					Vec3d sv = self.expect_vec3(kv, keys_arg.line, keys_arg.col, "anim_scale value")!;
+					payload = { (float)sv.x, (float)sv.y, (float)sv.z, 0.0f };
+				}
+			case MAT_UV_OFFSET:
+				Vec2d uv = self.expect_vec2(kv, keys_arg.line, keys_arg.col, "anim_uv_offset value")!;
+				payload = { (float)uv.x, (float)uv.y, 0.0f, 0.0f };
+			case MAT_UV_SCALE:
+				Vec2d sc = self.parse_vec2_or_scalar(kv, keys_arg.line, keys_arg.col, "anim_uv_scale value")!;
+				payload = { (float)sc.x, (float)sc.y, 0.0f, 0.0f };
+			case MAT_UV_ROTATION:
+				double deg = self.expect_num(kv, keys_arg.line, keys_arg.col, "anim_uv_rot degrees")!;
+				payload = { (float)kmath::deg_to_rad(deg), 0.0f, 0.0f, 0.0f };
+			case MAT_ALPHA:
+				double a = self.expect_num(kv, keys_arg.line, keys_arg.col, "anim_alpha value")!;
+				payload = { (float)math::clamp(a, 0.0, 1.0), 0.0f, 0.0f, 0.0f };
+			case MAT_BASE_COLOR:
+				Vec4f c = self.expect_color(kv, keys_arg.line, keys_arg.col, "anim_color value")!;
+				payload = { c.x, c.y, c.z, c.w };
+			case MAT_EMISSIVE_STRENGTH:
+				double s = self.expect_num(kv, keys_arg.line, keys_arg.col, "anim_emissive strength")!;
+				if (s < 0.0)
+				{
+					self.set_error(keys_arg.line, keys_arg.col, "anim_emissive() strength must be >= 0");
+					return EVAL_ERROR~;
+				}
+				payload = { (float)s, 0.0f, 0.0f, 0.0f };
+			case MAT_EMISSIVE_COLOR:
+				Vec4f ec = self.expect_color(kv, keys_arg.line, keys_arg.col, "anim_emissive_color value")!;
+				payload = { ec.x, ec.y, ec.z, 0.0f };
+			case NODE_ROTATION:
+				unreachable();
+		}
+		ch.add_key((float)t, payload);
+	}
+
+	return val_anim_channel(ch, self.ev.allocator);
+}
+
+fn void? EvalCtx.append_anim_channels_from_val(
+	&self,
+	mesh::AnimClip* clip,
+	Value* v,
+	sz line,
+	sz col,
+	String fn_name)
+{
+	if (v.kind == ANIM_CHANNEL)
+	{
+		clip.add_channel(v.anim_ch.clone(self.ev.allocator));
+		return;
+	}
+	if (v.kind == LIST || v.kind == TUPLE)
+	{
+		if (v.elems == null) return;
+		foreach (&el : *v.elems)
+		{
+			if (el.kind != ANIM_CHANNEL)
+			{
+				self.set_errorf(line, col, "%s() channels list elements must be anim_*() channels", fn_name);
+				return EVAL_ERROR~;
+			}
+			clip.add_channel(el.anim_ch.clone(self.ev.allocator));
+		}
+		return;
+	}
+	self.set_errorf(line, col, "%s() channels must be an anim_*() channel or list of channels", fn_name);
+	return EVAL_ERROR~;
+}
+
+fn Value? EvalCtx.eval_anim_clip(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
+{
+	String name = "";
+	bool has_name = false;
+	Value channels_val;
+	defer channels_val.free();
+	bool has_channels = false;
+	double duration = 0.0;
+	bool loop = true;
+	sz pos = 0;
+
+	if (piped != null)
+	{
+		if (piped.kind != ANIM_CHANNEL && piped.kind != LIST && piped.kind != TUPLE)
+		{
+			self.set_error(e.line, e.col, "anim() piped input must be an anim_*() channel or list of channels");
+			return EVAL_ERROR~;
+		}
+		channels_val = *piped;
+		*piped = {};
+		has_channels = true;
+	}
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					if (v.kind != STRING || v.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "anim() name must be a non-empty string");
+						return EVAL_ERROR~;
+					}
+					name = v.str.copy(tmem);
+					has_name = true;
+				case 1:
+					if (has_channels)
+					{
+						self.set_error(arg.line, arg.col, "Multiple 'channels' arguments for 'anim'");
+						return EVAL_ERROR~;
+					}
+					channels_val = v;
+					v = {};
+					has_channels = true;
+				case 2:
+					duration = self.expect_num(&v, arg.line, arg.col, "anim duration")!;
+				case 3:
+					loop = self.expect_bool(&v, arg.line, arg.col, "anim loop")!;
+				default:
+					self.set_error(arg.line, arg.col, "anim() accepts at most 4 arguments (name, channels, duration=0.0, loop=true)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "name":
+					if (v.kind != STRING || v.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "anim() name must be a non-empty string");
+						return EVAL_ERROR~;
+					}
+					name = v.str.copy(tmem);
+					has_name = true;
+				case "channels":
+					if (has_channels)
+					{
+						self.set_error(arg.line, arg.col, "Multiple 'channels' arguments for 'anim'");
+						return EVAL_ERROR~;
+					}
+					channels_val = v;
+					v = {};
+					has_channels = true;
+				case "duration":
+					duration = self.expect_num(&v, arg.line, arg.col, "anim duration")!;
+				case "loop":
+					loop = self.expect_bool(&v, arg.line, arg.col, "anim loop")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'anim'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_name || !has_channels)
+	{
+		self.set_error(e.line, e.col, "anim() requires clip 'name' and 'channels'");
+		return EVAL_ERROR~;
+	}
+	if (duration < 0.0)
+	{
+		self.set_error(e.line, e.col, "anim() duration must be >= 0");
+		return EVAL_ERROR~;
+	}
+
+	mesh::AnimClip clip;
+	clip.init(self.ev.allocator, name, (float)duration, loop);
+	defer catch clip.free();
+
+	self.append_anim_channels_from_val(&clip, &channels_val, e.line, e.col, "anim")!;
+	self.ev.scene.add_animation(clip);
+	return val_none();
+}
+
+fn Value? EvalCtx.eval_anim_flipbook(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
+{
+	if (piped != null)
+	{
+		self.set_error(e.line, e.col, "'anim_flipbook' cannot receive a piped target");
+		return EVAL_ERROR~;
+	}
+
+	CallArg* name_arg = null;
+	CallArg* mat_arg = null;
+	int cols = 4;
+	int rows = 4;
+	bool has_cols = false;
+	bool has_rows = false;
+	double duration = 1.0;
+	bool loop = true;
+	Value extra_channels;
+	defer extra_channels.free();
+	bool has_extra = false;
+	sz pos = 0;
+
+	foreach (&arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0: name_arg = arg;
+				case 1: mat_arg = arg;
+				case 2:
+					Value v = self.eval_expr(prog, arg.value)!;
+					defer v.free();
+					cols = self.expect_int(&v, arg.line, arg.col, "anim_flipbook cols")!;
+					has_cols = true;
+				case 3:
+					Value v = self.eval_expr(prog, arg.value)!;
+					defer v.free();
+					rows = self.expect_int(&v, arg.line, arg.col, "anim_flipbook rows")!;
+					has_rows = true;
+				case 4:
+					Value v = self.eval_expr(prog, arg.value)!;
+					defer v.free();
+					duration = self.expect_num(&v, arg.line, arg.col, "anim_flipbook duration")!;
+				case 5:
+					Value v = self.eval_expr(prog, arg.value)!;
+					defer v.free();
+					loop = self.expect_bool(&v, arg.line, arg.col, "anim_flipbook loop")!;
+				case 6:
+					if (has_extra)
+					{
+						self.set_error(arg.line, arg.col, "Multiple 'channels' arguments for 'anim_flipbook'");
+						return EVAL_ERROR~;
+					}
+					extra_channels = self.eval_expr(prog, arg.value)!;
+					has_extra = true;
+				default:
+					self.set_error(arg.line, arg.col, "anim_flipbook() accepts at most 7 arguments (name, mat, cols=4, rows=4, duration=1.0, loop=true, channels=[])");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "name":
+					if (name_arg != null) { self.set_error(arg.line, arg.col, "Multiple 'name' arguments for 'anim_flipbook'"); return EVAL_ERROR~; }
+					name_arg = arg;
+				case "mat": case "material": case "target":
+					if (mat_arg != null) { self.set_error(arg.line, arg.col, "Multiple material arguments for 'anim_flipbook'"); return EVAL_ERROR~; }
+					mat_arg = arg;
+				case "cols":
+					Value v = self.eval_expr(prog, arg.value)!;
+					defer v.free();
+					cols = self.expect_int(&v, arg.line, arg.col, "anim_flipbook cols")!;
+					has_cols = true;
+				case "rows":
+					Value v = self.eval_expr(prog, arg.value)!;
+					defer v.free();
+					rows = self.expect_int(&v, arg.line, arg.col, "anim_flipbook rows")!;
+					has_rows = true;
+				case "duration":
+					Value v = self.eval_expr(prog, arg.value)!;
+					defer v.free();
+					duration = self.expect_num(&v, arg.line, arg.col, "anim_flipbook duration")!;
+				case "loop":
+					Value v = self.eval_expr(prog, arg.value)!;
+					defer v.free();
+					loop = self.expect_bool(&v, arg.line, arg.col, "anim_flipbook loop")!;
+				case "channels":
+					if (has_extra) { self.set_error(arg.line, arg.col, "Multiple 'channels' arguments for 'anim_flipbook'"); return EVAL_ERROR~; }
+					extra_channels = self.eval_expr(prog, arg.value)!;
+					has_extra = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'anim_flipbook'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (name_arg == null || mat_arg == null)
+	{
+		self.set_error(e.line, e.col, "anim_flipbook() requires 'name' and 'mat' arguments");
+		return EVAL_ERROR~;
+	}
+
+	Value name_val = self.eval_expr(prog, name_arg.value)!;
+	defer name_val.free();
+	if (name_val.kind != STRING || name_val.str.len == 0)
+	{
+		self.set_error(name_arg.line, name_arg.col, "anim_flipbook() name must be a non-empty string");
+		return EVAL_ERROR~;
+	}
+	String clip_name = name_val.str;
+	String mat_name = self.resolve_anim_mat_target(prog, mat_arg.value, mat_arg.line, mat_arg.col, "anim_flipbook", tmem)!;
+
+	// Infer grid size from compiled flipbook material when caller omitted both `cols` and `rows`.
+	if (!has_cols && !has_rows)
+	{
+		if (try mid = self.ev.scene.find_material(mat_name))
+		{
+			if (try tp = self.ev.tex_programs.get_ref(mid))
+			{
+				if (tp.flipbook_cols >= 1 && tp.flipbook_rows >= 1 && tp.flipbook_cols * tp.flipbook_rows > 1)
+				{
+					cols = (int)tp.flipbook_cols;
+					rows = (int)tp.flipbook_rows;
+				}
+			}
+		}
+	}
+
+	if (cols < 1 || cols > 64 || rows < 1 || rows > 64)
+	{
+		self.set_error(e.line, e.col, "anim_flipbook() cols and rows must be in 1..64");
+		return EVAL_ERROR~;
+	}
+	if (duration <= 0.0)
+	{
+		self.set_error(e.line, e.col, "anim_flipbook() duration must be > 0");
+		return EVAL_ERROR~;
+	}
+
+	mesh::AnimChannel uv_ch;
+	uv_ch.init(self.ev.allocator, MAT_UV_OFFSET, mat_name, STEP);
+	int total = cols * rows;
+	for (int i = 0; i < total; i++)
+	{
+		int c = i % cols;
+		int r = i / cols;
+		float t = (float)((double)i * duration / (double)total);
+		uv_ch.add_key(t, { (float)c / (float)cols, (float)r / (float)rows, 0.0f, 0.0f });
+	}
+	if (!loop)
+	{
+		int lc = (total - 1) % cols;
+		int lr = (total - 1) / cols;
+		uv_ch.add_key((float)duration, { (float)lc / (float)cols, (float)lr / (float)rows, 0.0f, 0.0f });
+	}
+
+	mesh::AnimClip clip;
+	clip.init(self.ev.allocator, clip_name, (float)duration, loop);
+	defer catch clip.free();
+	clip.add_channel(uv_ch);
+
+	if (has_extra)
+	{
+		self.append_anim_channels_from_val(&clip, &extra_channels, e.line, e.col, "anim_flipbook")!;
+	}
+
+	self.ev.scene.add_animation(clip);
+	return val_none();
+}
+
+fn Value? EvalCtx.eval_anim_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	String name = e.call.callee;
+	if (name == "anim") return self.eval_anim_clip(prog, e, args, piped);
+	if (name == "anim_flipbook") return self.eval_anim_flipbook(prog, e, args, piped);
+
+	if (piped != null)
+	{
+		self.set_errorf(e.line, e.col, "'%s' cannot receive a piped target", name);
+		return EVAL_ERROR~;
+	}
+
+	switch (name)
+	{
+		case "anim_pos":            return self.eval_anim_channel_builtin(prog, e, args, NODE_TRANSLATION, true);
+		case "anim_rot":            return self.eval_anim_channel_builtin(prog, e, args, NODE_ROTATION, true);
+		case "anim_scale":          return self.eval_anim_channel_builtin(prog, e, args, NODE_SCALE, true);
+		case "anim_uv_offset":      return self.eval_anim_channel_builtin(prog, e, args, MAT_UV_OFFSET, false);
+		case "anim_uv_scale":       return self.eval_anim_channel_builtin(prog, e, args, MAT_UV_SCALE, false);
+		case "anim_uv_rot":         return self.eval_anim_channel_builtin(prog, e, args, MAT_UV_ROTATION, false);
+		case "anim_alpha":          return self.eval_anim_channel_builtin(prog, e, args, MAT_ALPHA, false);
+		case "anim_color":          return self.eval_anim_channel_builtin(prog, e, args, MAT_BASE_COLOR, false);
+		case "anim_emissive":       return self.eval_anim_channel_builtin(prog, e, args, MAT_EMISSIVE_STRENGTH, false);
+		case "anim_emissive_color": return self.eval_anim_channel_builtin(prog, e, args, MAT_EMISSIVE_COLOR, false);
+		default:                    return EVAL_ERROR~;
+	}
 }
 
 // --- Mesh pipe / direct operators ---

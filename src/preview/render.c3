@@ -2,12 +2,14 @@
  Pure-CPU studio software preview renderer for `Scene` and `BakedScene`.
 
  Renders single orthographic/perspective views, a 2x2 quad sheet (`ISO`, `FRONT`,
- `RIGHT`, `TOP`), or a 2x4 360-degree `RING` turntable sheet with Cook-Torrance GGX PBR
- shading (plus Khronos sheen, clearcoat, dielectric IOR, unlit, anisotropy, specular,
- transmission, volume, and dispersion extensions), sculptor clay inspection shading,
- bilinear texture sampling, MikkTSpace tangent-space normal mapping, PBR debug channels,
- studio 3-point + hemisphere softbox lighting, ACES filmic tonemapping, depth-discontinuity
- silhouette darkening, model-agnostic debug camera/focus framing, and optional wireframe overlay.
+ `RIGHT`, `TOP`), a 2x4 360-degree `RING` turntable sheet, or a 2-row animation `STRIP`
+ contact sheet with Cook-Torrance GGX PBR shading (plus Khronos sheen, clearcoat,
+ dielectric IOR, unlit, anisotropy, specular, transmission, volume, and dispersion
+ extensions), two-pass alpha-blended VFX rendering, keyframe animation evaluation,
+ sculptor clay inspection shading, bilinear texture sampling, MikkTSpace tangent-space
+ normal mapping, PBR debug channels, studio 3-point + hemisphere softbox lighting, ACES
+ filmic tonemapping, depth-discontinuity silhouette darkening, model-agnostic debug
+ camera/focus framing, and optional wireframe overlay.
 *>
 module kiln::preview;
 
@@ -15,6 +17,7 @@ import std::collections::list;
 import std::io::file;
 import std::math;
 import std::math::vector;
+import std::sort;
 import image;
 import image::png;
 import kiln::kmath;
@@ -46,7 +49,7 @@ const Vec3f DIVIDER_SRGB @private = { 104.0f / 255.0f, 112.0f / 255.0f, 126.0f /
 const Vec3f ENV_SKY_COL @private = { 0.34f, 0.38f, 0.44f };
 const Vec3f ENV_GND_COL @private = { 0.08f, 0.085f, 0.10f };
 
-<* Studio camera preset, 2x2 quad layout, or 2x4 360-degree ring contact sheet. *>
+<* Studio camera preset, 2x2 quad layout, 2x4 ring sheet, or animation filmstrip sheet. *>
 enum PreviewView : char
 {
 	QUAD,
@@ -57,6 +60,7 @@ enum PreviewView : char
 	LEFT,
 	TOP,
 	RING,
+	STRIP,
 }
 
 <* Output shading or PBR debug inspection channel. *>
@@ -129,6 +133,10 @@ struct PreviewOptions
 	bool cam_perspective;                // `true` = perspective, `false` = orthographic when `has_proj_override`
 	float cam_fov_deg;                   // `> 0` overrides vertical FOV in degrees when perspective (clamped `10..120`)
 	String focus;                        // auto-framing target: `"x,y,z[:r]"`, scene part name, or region tag expression
+	double anim_time;                    // animation playback timestamp in seconds (when `has_anim_time` is true)
+	bool has_anim_time;                  // true evaluates `anim_clip` / `scene.animations[0]` at `anim_time`
+	String anim_clip;                    // optional clip name; empty selects `scene.animations[0]`
+	uint anim_frames;                    // frame count for `STRIP` view (`0` uses `8`, clamped `2..16`)
 }
 
 struct Viewport @private
@@ -187,6 +195,7 @@ struct LinearMaterial @private
 	float raw_roughness;
 	float alpha2;
 	float k_direct;
+	float alpha;
 	bool double_sided;
 	bool unlit;
 }
@@ -254,7 +263,7 @@ fn void RenderGeometry.free(&self)
 
 <*
  Parse a camera preset name (`"quad"`, `"iso"`, `"front"`, `"back"`, `"right"`, `"left"`, `"top"`,
- `"ring"` / `"turntable"`), matching ASCII case-insensitively.
+ `"ring"` / `"turntable"`, or `"strip"`), matching ASCII case-insensitively.
 
  @param name : "Camera view name"
 
@@ -276,6 +285,8 @@ fn PreviewView? parse_view(String name) => @pool()
 		case "ring":
 		case "turntable":
 			return RING;
+		case "strip":
+			return STRIP;
 		default: return RENDER_INVALID_VIEW~;
 	}
 }
@@ -537,9 +548,40 @@ fn LinearMaterial make_linear_material(MaterialDef mat) @private
 		.raw_roughness = raw_roughness,
 		.alpha2 = alpha * alpha,
 		.k_direct = (r1 * r1) * 0.125f,
+		.alpha = math::clamp(mat.base_color.w, 0.0f, 1.0f),
 		.double_sided = mat.double_sided,
 		.unlit = mat.unlit,
 	};
+}
+
+fn AnimClip* resolve_anim_clip(Scene* scene, PreviewOptions* opts) @private @inline
+{
+	if (scene.animations.len() == 0) return null;
+	if (opts.anim_clip.len > 0)
+	{
+		if (try clip = scene.find_animation(opts.anim_clip)) return clip;
+		return null;
+	}
+	return scene.animations.get_ref(0);
+}
+
+fn bool node_has_trs_anim(SampledNodeTrs trs) @private @inline
+{
+	return trs.has_translation || trs.has_rotation || trs.has_scale;
+}
+
+fn Mat4d compose_animated_node_matrix(
+	Vec3d rest_t,
+	Vec4d rest_r,
+	Vec3d rest_s,
+	SampledNodeTrs trs) @private @inline
+{
+	Vec3d eff_t = trs.has_translation ? kmath::vec3f_to_d(trs.translation) : rest_t;
+	Vec4d eff_r = trs.has_rotation
+		? (Vec4d){ (double)trs.rotation.x, (double)trs.rotation.y, (double)trs.rotation.z, (double)trs.rotation.w }
+		: rest_r;
+	Vec3d eff_s = trs.has_scale ? kmath::vec3f_to_d(trs.scale) : rest_s;
+	return kmath::mat4d_from_trs(eff_t, eff_r, eff_s);
 }
 
 fn void append_trimesh_geometry(
@@ -626,32 +668,57 @@ fn void append_polymesh_geometry(
 	RenderGeometry* geom,
 	PolyMesh* mesh_ptr,
 	int part_id,
-	Mat4d world_xform = kmath::mat4d_identity()) @private
+	Mat4d world_xform = kmath::mat4d_identity(),
+	bool zero_pivot = false) @private
 {
 	if (mesh_ptr.faces.len() == 0 || mesh_ptr.verts.len() == 0) return;
 
 	TriMesh tri = mesh_ptr.triangulate(geom.allocator);
 	defer tri.free();
-	append_trimesh_geometry(geom, &tri, mesh_ptr.pivot, part_id, null, null, world_xform);
+	Vec3d piv = zero_pivot ? (Vec3d){ 0.0, 0.0, 0.0 } : mesh_ptr.pivot;
+	append_trimesh_geometry(geom, &tri, piv, part_id, null, null, world_xform);
 }
 
 fn void append_scene_group_geometry(
 	RenderGeometry* geom,
+	String grp_name,
 	SceneGroup* grp,
 	Mat4d parent_xform,
-	int* next_part_id) @private
+	int* next_part_id,
+	AnimClip* clip = null,
+	float anim_t = 0.0f) @private
 {
-	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	Mat4d local_m;
+	if (clip != null)
+	{
+		SampledNodeTrs g_trs = clip.sample_node(grp_name, anim_t);
+		local_m = compose_animated_node_matrix(grp.translation, grp.rotation, grp.scale, g_trs);
+	}
+	else
+	{
+		local_m = grp.local_matrix();
+	}
+	Mat4d cur = parent_xform.mul(local_m);
 	foreach (&c : grp.children)
 	{
 		switch (c.kind)
 		{
 			case MESH:
+				if (clip != null)
+				{
+					SampledNodeTrs c_trs = clip.sample_node(c.name, anim_t);
+					if (node_has_trs_anim(c_trs))
+					{
+						Mat4d cm = cur.mul(compose_animated_node_matrix(c.mesh.pivot, { 0.0, 0.0, 0.0, 1.0 }, { 1.0, 1.0, 1.0 }, c_trs));
+						append_polymesh_geometry(geom, &c.mesh, (*next_part_id)++, cm, zero_pivot: true);
+						continue;
+					}
+				}
 				append_polymesh_geometry(geom, &c.mesh, (*next_part_id)++, cur);
 			case GROUP:
 				if (c.group != null)
 				{
-					append_scene_group_geometry(geom, c.group, cur, next_part_id);
+					append_scene_group_geometry(geom, c.name, c.group, cur, next_part_id, clip, anim_t);
 				}
 		}
 	}
@@ -660,8 +727,17 @@ fn void append_scene_group_geometry(
 fn void append_baked_group_geometry(
 	RenderGeometry* geom,
 	tex::BakedScene* baked,
-	tex::BakedGroup* grp) @private
+	tex::BakedGroup* grp,
+	Mat4d parent_xform = kmath::mat4d_identity(),
+	AnimClip* clip = null,
+	float anim_t = 0.0f) @private
 {
+	Mat4d cur = parent_xform;
+	if (clip != null)
+	{
+		SampledNodeTrs g_trs = clip.sample_node(grp.name, anim_t);
+		cur = parent_xform.mul(compose_animated_node_matrix(grp.translation, grp.rotation, grp.scale, g_trs));
+	}
 	foreach (&c : grp.children)
 	{
 		switch (c.kind)
@@ -669,12 +745,21 @@ fn void append_baked_group_geometry(
 			case MESH:
 				if (c.part_idx < 0 || c.part_idx >= baked.parts.len()) continue;
 				tex::BakedPart* bpart = baked.parts.get_ref(c.part_idx);
-				Mat4d xform = bpart.has_world_xform ? bpart.world_xform : kmath::mat4d_identity();
-				append_trimesh_geometry(geom, &bpart.tri, bpart.pivot, (int)c.part_idx, bpart, baked, xform);
+				if (clip != null)
+				{
+					SampledNodeTrs c_trs = clip.sample_node(bpart.part_name, anim_t);
+					Mat4d cm = cur.mul(compose_animated_node_matrix(bpart.pivot, { 0.0, 0.0, 0.0, 1.0 }, { 1.0, 1.0, 1.0 }, c_trs));
+					append_trimesh_geometry(geom, &bpart.tri, { 0.0, 0.0, 0.0 }, (int)c.part_idx, bpart, baked, cm);
+				}
+				else
+				{
+					Mat4d xform = bpart.has_world_xform ? bpart.world_xform : kmath::mat4d_identity();
+					append_trimesh_geometry(geom, &bpart.tri, bpart.pivot, (int)c.part_idx, bpart, baked, xform);
+				}
 			case GROUP:
 				if (c.group != null)
 				{
-					append_baked_group_geometry(geom, baked, c.group);
+					append_baked_group_geometry(geom, baked, c.group, cur, clip, anim_t);
 				}
 		}
 	}
@@ -684,7 +769,9 @@ fn RenderGeometry? build_render_geometry(
 	Scene* scene,
 	tex::BakedScene* baked,
 	String part_name,
-	Allocator allocator) @private
+	Allocator allocator,
+	AnimClip* clip = null,
+	float anim_t = 0.0f) @private
 {
 	RenderGeometry geom;
 	geom.init(allocator);
@@ -697,12 +784,50 @@ fn RenderGeometry? build_render_geometry(
 			if (try idx = baked.part_map[part_name])
 			{
 				tex::BakedPart* bpart = baked.parts.get_ref(idx);
-				Mat4d xform = bpart.has_world_xform ? bpart.world_xform : kmath::mat4d_identity();
-				append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)idx, bpart, baked, xform);
+				Mat4d base_xform = bpart.has_world_xform ? bpart.world_xform : kmath::mat4d_identity();
+				if (clip != null)
+				{
+					SampledNodeTrs trs = clip.sample_node(bpart.part_name, anim_t);
+					if (node_has_trs_anim(trs))
+					{
+						Mat4d xform = base_xform.mul(compose_animated_node_matrix(bpart.pivot, { 0.0, 0.0, 0.0, 1.0 }, { 1.0, 1.0, 1.0 }, trs));
+						append_trimesh_geometry(&geom, &bpart.tri, { 0.0, 0.0, 0.0 }, (int)idx, bpart, baked, xform);
+					}
+					else
+					{
+						append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)idx, bpart, baked, base_xform);
+					}
+				}
+				else
+				{
+					append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)idx, bpart, baked, base_xform);
+				}
 			}
 			else if (try gidx = baked.group_map[part_name])
 			{
-				append_baked_group_geometry(&geom, baked, baked.groups.get_ref(gidx));
+				append_baked_group_geometry(&geom, baked, baked.groups.get_ref(gidx), kmath::mat4d_identity(), clip, anim_t);
+			}
+		}
+		else if (clip != null)
+		{
+			for (sz i = 0; i < baked.parts.len(); i++)
+			{
+				tex::BakedPart* bpart = baked.parts.get_ref(i);
+				if (bpart.is_group_child) continue;
+				SampledNodeTrs trs = clip.sample_node(bpart.part_name, anim_t);
+				if (node_has_trs_anim(trs))
+				{
+					Mat4d xform = compose_animated_node_matrix(bpart.pivot, { 0.0, 0.0, 0.0, 1.0 }, { 1.0, 1.0, 1.0 }, trs);
+					append_trimesh_geometry(&geom, &bpart.tri, { 0.0, 0.0, 0.0 }, (int)i, bpart, baked, xform);
+				}
+				else
+				{
+					append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)i, bpart, baked, kmath::mat4d_identity());
+				}
+			}
+			for (sz g = 0; g < baked.groups.len(); g++)
+			{
+				append_baked_group_geometry(&geom, baked, baked.groups.get_ref(g), kmath::mat4d_identity(), clip, anim_t);
 			}
 		}
 		else
@@ -723,11 +848,29 @@ fn RenderGeometry? build_render_geometry(
 		{
 			if (try idx = scene.part_map[part_name])
 			{
-				append_polymesh_geometry(&geom, &scene.parts.get_ref(idx).mesh, (int)idx);
+				ScenePart* part = scene.parts.get_ref(idx);
+				if (clip != null)
+				{
+					SampledNodeTrs trs = clip.sample_node(part.name, anim_t);
+					if (node_has_trs_anim(trs))
+					{
+						Mat4d xform = compose_animated_node_matrix(part.mesh.pivot, { 0.0, 0.0, 0.0, 1.0 }, { 1.0, 1.0, 1.0 }, trs);
+						append_polymesh_geometry(&geom, &part.mesh, (int)idx, xform, zero_pivot: true);
+					}
+					else
+					{
+						append_polymesh_geometry(&geom, &part.mesh, (int)idx);
+					}
+				}
+				else
+				{
+					append_polymesh_geometry(&geom, &part.mesh, (int)idx);
+				}
 			}
 			else if (try gidx = scene.group_map[part_name])
 			{
-				append_scene_group_geometry(&geom, &scene.groups.get_ref(gidx).group, ident, &next_part_id);
+				SceneNamedGroup* sgrp = scene.groups.get_ref(gidx);
+				append_scene_group_geometry(&geom, sgrp.name, &sgrp.group, ident, &next_part_id, clip, anim_t);
 			}
 		}
 		else
@@ -736,12 +879,22 @@ fn RenderGeometry? build_render_geometry(
 			{
 				ScenePart* part = scene.parts.get_ref(i);
 				if (part.hidden) continue;
+				if (clip != null)
+				{
+					SampledNodeTrs trs = clip.sample_node(part.name, anim_t);
+					if (node_has_trs_anim(trs))
+					{
+						Mat4d xform = compose_animated_node_matrix(part.mesh.pivot, { 0.0, 0.0, 0.0, 1.0 }, { 1.0, 1.0, 1.0 }, trs);
+						append_polymesh_geometry(&geom, &part.mesh, (int)i, xform, zero_pivot: true);
+						continue;
+					}
+				}
 				append_polymesh_geometry(&geom, &part.mesh, (int)i);
 			}
 			foreach (&grp : scene.groups)
 			{
 				if (grp.hidden) continue;
-				append_scene_group_geometry(&geom, &grp.group, ident, &next_part_id);
+				append_scene_group_geometry(&geom, grp.name, &grp.group, ident, &next_part_id, clip, anim_t);
 			}
 		}
 	}
@@ -1009,7 +1162,8 @@ fn Vec3f orbit_dir_from_angles(float yaw_deg, float pitch_deg) @private @inline
 fn Camera build_camera(
 	PreviewView view,
 	Viewport vp,
-	RenderGeometry* geom,
+	Aabb3d bounds,
+	RenderGeometry[] cam_geoms,
 	PreviewOptions* opts,
 	FocusTarget* focus,
 	int ring_idx,
@@ -1026,6 +1180,7 @@ fn Camera build_camera(
 	{
 		case QUAD:
 		case ISO:
+		case STRIP:
 			// Slight off-diagonal 3/4 hero angle keeps front, right, and top faces distinct on cubes.
 			default_dir = kmath::vec3f_safe_norm({ 0.85f, 0.62f, 1.0f });
 			default_persp = true;
@@ -1054,7 +1209,7 @@ fn Camera build_camera(
 			default_dir = orbit_dir_from_angles(default_yaw, default_pitch);
 	}
 
-	Vec3f center = kmath::vec3d_to_f(geom.bounds.center());
+	Vec3f center = kmath::vec3d_to_f(bounds.center());
 	if (focus != null && focus.active) center = focus.center;
 	if (opts.has_cam_target && is_finite_vec3f(opts.cam_target)) center = opts.cam_target;
 
@@ -1113,7 +1268,7 @@ fn Camera build_camera(
 	Vec3f right = kmath::vec3f_safe_norm(forward.cross(world_up));
 	if (right.dot(right) < 0.5f) right = { 1.0f, 0.0f, 0.0f };
 	Vec3f up = kmath::vec3f_safe_norm(right.cross(forward));
-	float diag = math::max((float)geom.bounds.diagonal(), 1e-4f);
+	float diag = math::max((float)bounds.diagonal(), 1e-4f);
 
 	float vp_w = (float)vp.w;
 	float vp_h = (float)vp.h;
@@ -1200,17 +1355,20 @@ fn Camera build_camera(
 		{
 			// Solve exact camera distance so every vertex fits inside FILL_RATIO with zero clipping.
 			float min_dist = diag * 0.5f;
-			foreach (p : geom.positions)
+			foreach (&cg : cam_geoms)
 			{
-				if (!is_finite_vec3f(p)) continue;
-				Vec3f d = p - center;
-				float u = math::abs(d.dot(right));
-				float v = math::abs(d.dot(up));
-				float z_front = d.dot(dir_to_cam);
-				float req_x = z_front + u / (FILL_RATIO * tan_half_x);
-				float req_y = z_front + v / (FILL_RATIO * tan_half_y);
-				float req_near = z_front + diag * 0.1f;
-				min_dist = math::max(min_dist, math::max(req_near, math::max(req_x, req_y)));
+				foreach (p : cg.positions)
+				{
+					if (!is_finite_vec3f(p)) continue;
+					Vec3f d = p - center;
+					float u = math::abs(d.dot(right));
+					float v = math::abs(d.dot(up));
+					float z_front = d.dot(dir_to_cam);
+					float req_x = z_front + u / (FILL_RATIO * tan_half_x);
+					float req_y = z_front + v / (FILL_RATIO * tan_half_y);
+					float req_near = z_front + diag * 0.1f;
+					min_dist = math::max(min_dist, math::max(req_near, math::max(req_x, req_y)));
+				}
 			}
 			cam.eye = center + dir_to_cam * (min_dist / zoom);
 		}
@@ -1221,15 +1379,18 @@ fn Camera build_camera(
 		float max_z_front = 0.0f;
 		float max_u = 0.0f;
 		float max_v = 0.0f;
-		foreach (p : geom.positions)
+		foreach (&cg : cam_geoms)
 		{
-			if (!is_finite_vec3f(p)) continue;
-			Vec3f d = p - center;
-			max_z_front = math::max(max_z_front, d.dot(dir_to_cam));
-			if (focus == null || !focus.active)
+			foreach (p : cg.positions)
 			{
-				max_u = math::max(max_u, math::abs(d.dot(right)));
-				max_v = math::max(max_v, math::abs(d.dot(up)));
+				if (!is_finite_vec3f(p)) continue;
+				Vec3f d = p - center;
+				max_z_front = math::max(max_z_front, d.dot(dir_to_cam));
+				if (focus == null || !focus.active)
+				{
+					max_u = math::max(max_u, math::abs(d.dot(right)));
+					max_v = math::max(max_v, math::abs(d.dot(up)));
+				}
 			}
 		}
 
@@ -1351,28 +1512,41 @@ fn float resolve_uv_coord(float c) @private @inline
 	return c - math::floor(c);
 }
 
-fn Vec2f apply_tex_uv_transform(Vec2f uv, tex::BakedPbrTextures* btex) @private @inline
+fn Vec2f effective_tex_uv_scale(tex::BakedPbrTextures* btex, SampledMatAnim* ma) @private @inline
 {
-	Vec2f s = (btex.uv_scale.x != 0.0f || btex.uv_scale.y != 0.0f) ? btex.uv_scale : (Vec2f){ 1.0f, 1.0f };
-	float su = uv.x * s.x;
-	float sv = uv.y * s.y;
-	if (btex.uv_rot == 0.0f)
+	if (ma != null && ma.has_uv_scale)
 	{
-		return { su + btex.uv_offset.x, sv + btex.uv_offset.y };
+		return (ma.uv_scale.x != 0.0f || ma.uv_scale.y != 0.0f) ? ma.uv_scale : (Vec2f){ 1.0f, 1.0f };
 	}
-	float c = math::cos(btex.uv_rot);
-	float sn = math::sin(btex.uv_rot);
-	return { su * c + sv * sn + btex.uv_offset.x, -su * sn + sv * c + btex.uv_offset.y };
+	return (btex.uv_scale.x != 0.0f || btex.uv_scale.y != 0.0f) ? btex.uv_scale : (Vec2f){ 1.0f, 1.0f };
 }
 
-fn bool tex_uses_repeat_wrap(tex::BakedPbrTextures* btex) @private @inline
+fn Vec2f apply_tex_uv_transform(Vec2f uv, tex::BakedPbrTextures* btex, SampledMatAnim* ma = null) @private @inline
+{
+	Vec2f s = effective_tex_uv_scale(btex, ma);
+	Vec2f off = (ma != null && ma.has_uv_offset) ? ma.uv_offset : btex.uv_offset;
+	float rot = (ma != null && ma.has_uv_rot) ? ma.uv_rot : btex.uv_rot;
+	float su = uv.x * s.x;
+	float sv = uv.y * s.y;
+	if (rot == 0.0f)
+	{
+		return { su + off.x, sv + off.y };
+	}
+	float c = math::cos(rot);
+	float sn = math::sin(rot);
+	return { su * c + sv * sn + off.x, -su * sn + sv * c + off.y };
+}
+
+fn bool tex_uses_repeat_wrap(tex::BakedPbrTextures* btex, SampledMatAnim* ma = null) @private @inline
 {
 	if (btex == null) return false;
-	Vec2f s = (btex.uv_scale.x != 0.0f || btex.uv_scale.y != 0.0f) ? btex.uv_scale : (Vec2f){ 1.0f, 1.0f };
+	Vec2f s = effective_tex_uv_scale(btex, ma);
+	Vec2f off = (ma != null && ma.has_uv_offset) ? ma.uv_offset : btex.uv_offset;
+	float rot = (ma != null && ma.has_uv_rot) ? ma.uv_rot : btex.uv_rot;
 	return btex.tileable
 		|| s.x != 1.0f || s.y != 1.0f
-		|| btex.uv_offset.x != 0.0f || btex.uv_offset.y != 0.0f
-		|| btex.uv_rot != 0.0f;
+		|| off.x != 0.0f || off.y != 0.0f
+		|| rot != 0.0f;
 }
 
 fn void calc_bilinear_coords(
@@ -1620,7 +1794,19 @@ fn Vec3f shade_pbr(
 	Vec3f bitan,
 	float ao = 1.0f) @private @inline
 {
-	if (mat.unlit) return mat.albedo_srgb;
+	if (mat.unlit)
+	{
+		if (mat.emissive.x > 0.0f || mat.emissive.y > 0.0f || mat.emissive.z > 0.0f)
+		{
+			Vec3f mapped_unlit = aces_tonemap(mat.albedo + mat.emissive);
+			return {
+				kmath::linear_to_srgb(mapped_unlit.x),
+				kmath::linear_to_srgb(mapped_unlit.y),
+				kmath::linear_to_srgb(mapped_unlit.z),
+			};
+		}
+		return mat.albedo_srgb;
+	}
 
 	Vec3f v = cam.perspective ? kmath::vec3f_safe_norm(cam.eye - world_pos) : cam.back;
 	float n_dot_v = math::clamp(n.dot(v), 1e-4f, 1.0f);
@@ -1895,6 +2081,7 @@ fn LinearMaterial make_clay_material(bool double_sided) @private @inline
 		.raw_roughness = ROUGH,
 		.alpha2 = alpha * alpha,
 		.k_direct = (r1 * r1) * 0.125f,
+		.alpha = 1.0f,
 		.double_sided = double_sided,
 		.unlit = false,
 	};
@@ -1910,10 +2097,39 @@ fn Vec3f shade_fragment(
 	Vec2f uv,
 	Vec3f tan_xyz,
 	float tan_w,
-	bool flipped) @private @inline
+	bool flipped,
+	SampledMatAnim* ma = null,
+	float* out_alpha = null,
+	Vec3f* out_emissive = null) @private @inline
 {
-	Vec2f tuv = btex != null ? apply_tex_uv_transform(uv, btex) : uv;
-	bool wrap = tex_uses_repeat_wrap(btex);
+	Vec2f tuv = btex != null ? apply_tex_uv_transform(uv, btex, ma) : uv;
+	bool wrap = tex_uses_repeat_wrap(btex, ma);
+
+	if (channel != SHADED)
+	{
+		if (out_emissive != null) *out_emissive = { 0.0f, 0.0f, 0.0f };
+		if (out_alpha != null)
+		{
+			if (btex != null)
+			{
+				float tex_a = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, tuv, wrap).w;
+				float factor_a = 1.0f;
+				if (ma != null && ma.has_base_color)
+				{
+					factor_a = math::clamp(ma.base_color.w, 0.0f, 1.0f);
+				}
+				else if (ma != null && ma.has_alpha)
+				{
+					factor_a = math::clamp(ma.alpha, 0.0f, 1.0f);
+				}
+				*out_alpha = math::clamp(tex_a * factor_a, 0.0f, 1.0f);
+			}
+			else
+			{
+				*out_alpha = mat.alpha;
+			}
+		}
+	}
 
 	switch (channel)
 	{
@@ -1931,6 +2147,8 @@ fn Vec3f shade_fragment(
 		case SHADED:
 			if (btex == null)
 			{
+				if (out_alpha != null) *out_alpha = mat.alpha;
+				if (out_emissive != null) *out_emissive = mat.emissive;
 				Vec3f t_ortho;
 				Vec3f bitan;
 				build_tangent_frame(normal, tan_xyz, tan_w, flipped, &t_ortho, &bitan);
@@ -1941,17 +2159,54 @@ fn Vec3f shade_fragment(
 			Vec3f orm = sample_btex_orm(btex, tuv, wrap);
 			Vec3f world_n = sample_world_normal(btex, tuv, wrap, normal, tan_xyz, tan_w, flipped);
 
+			Vec3f base_tint_srgb = { 1.0f, 1.0f, 1.0f };
+			bool has_tint = false;
+			float factor_alpha = 1.0f;
+			if (ma != null && ma.has_base_color)
+			{
+				has_tint = true;
+				base_tint_srgb = {
+					math::clamp(ma.base_color.x, 0.0f, 1.0f),
+					math::clamp(ma.base_color.y, 0.0f, 1.0f),
+					math::clamp(ma.base_color.z, 0.0f, 1.0f),
+				};
+				factor_alpha = math::clamp(ma.base_color.w, 0.0f, 1.0f);
+			}
+			else
+			{
+				if (btex.has_base_color_tint)
+				{
+					has_tint = true;
+					base_tint_srgb = {
+						math::clamp(btex.base_color_tint.x, 0.0f, 1.0f),
+						math::clamp(btex.base_color_tint.y, 0.0f, 1.0f),
+						math::clamp(btex.base_color_tint.z, 0.0f, 1.0f),
+					};
+				}
+				if (ma != null && ma.has_alpha)
+				{
+					factor_alpha = math::clamp(ma.alpha, 0.0f, 1.0f);
+				}
+			}
+
 			Vec3f lin_albedo = {
 				kmath::srgb_to_linear(alb_srgb.x),
 				kmath::srgb_to_linear(alb_srgb.y),
 				kmath::srgb_to_linear(alb_srgb.z),
 			};
-			if (btex.has_base_color_tint)
+			Vec3f px_albedo_srgb = { alb_srgb.x, alb_srgb.y, alb_srgb.z };
+			if (has_tint)
 			{
-				lin_albedo.x *= kmath::srgb_to_linear(btex.base_color_tint.x);
-				lin_albedo.y *= kmath::srgb_to_linear(btex.base_color_tint.y);
-				lin_albedo.z *= kmath::srgb_to_linear(btex.base_color_tint.z);
+				lin_albedo.x *= kmath::srgb_to_linear(base_tint_srgb.x);
+				lin_albedo.y *= kmath::srgb_to_linear(base_tint_srgb.y);
+				lin_albedo.z *= kmath::srgb_to_linear(base_tint_srgb.z);
+				px_albedo_srgb = {
+					kmath::linear_to_srgb(lin_albedo.x),
+					kmath::linear_to_srgb(lin_albedo.y),
+					kmath::linear_to_srgb(lin_albedo.z),
+				};
 			}
+			float px_alpha = math::clamp(alb_srgb.w * factor_alpha, 0.0f, 1.0f);
 			float rough = math::clamp(orm.y, 0.045f, 1.0f);
 			float metal = math::clamp(orm.z, 0.0f, 1.0f);
 			float alpha = rough * rough;
@@ -1961,13 +2216,29 @@ fn Vec3f shade_fragment(
 			if (btex.has_emissive && btex.emissive_rgb.len >= (sz)btex.width * (sz)btex.height * 3)
 			{
 				Vec3f e_srgb = sample_rgb_bilinear(btex.emissive_rgb, btex.width, btex.height, tuv, wrap);
-				float e_str = btex.emissive_strength > 0.0f ? btex.emissive_strength : 1.0f;
-				emissive = (Vec3f){
+				float e_str = (ma != null && ma.has_emissive_strength)
+					? math::max(ma.emissive_strength, 0.0f)
+					: (btex.emissive_strength > 0.0f ? btex.emissive_strength : 1.0f);
+				Vec3f e_lin = {
 					kmath::srgb_to_linear(e_srgb.x),
 					kmath::srgb_to_linear(e_srgb.y),
 					kmath::srgb_to_linear(e_srgb.z),
-				} * e_str;
+				};
+				if (ma != null && ma.has_emissive_color)
+				{
+					e_lin.x *= kmath::srgb_to_linear(ma.emissive_color.x);
+					e_lin.y *= kmath::srgb_to_linear(ma.emissive_color.y);
+					e_lin.z *= kmath::srgb_to_linear(ma.emissive_color.z);
+				}
+				emissive = e_lin * e_str;
 			}
+			else if (ma != null && ma.has_emissive_color)
+			{
+				emissive = mat.emissive;
+			}
+
+			if (out_alpha != null) *out_alpha = px_alpha;
+			if (out_emissive != null) *out_emissive = emissive;
 
 			Vec3f sheen_col = { 0.0f, 0.0f, 0.0f };
 			float sheen_rough = 0.0f;
@@ -2104,7 +2375,7 @@ fn Vec3f shade_fragment(
 
 			LinearMaterial px_mat = {
 				.albedo = lin_albedo,
-				.albedo_srgb = { alb_srgb.x, alb_srgb.y, alb_srgb.z },
+				.albedo_srgb = px_albedo_srgb,
 				.f0 = dielectric_f0 * (1.0f - metal) + lin_albedo * metal,
 				.diffuse_color = lin_albedo * (1.0f - metal),
 				.emissive = emissive,
@@ -2128,6 +2399,7 @@ fn Vec3f shade_fragment(
 				.raw_roughness = orm.y,
 				.alpha2 = alpha * alpha,
 				.k_direct = (r1 * r1) * 0.125f,
+				.alpha = px_alpha,
 				.double_sided = mat.double_sided || btex.double_sided,
 				.unlit = btex.unlit,
 			};
@@ -2140,6 +2412,13 @@ fn Vec3f shade_fragment(
 			if (btex != null)
 			{
 				Vec4f a = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, tuv, wrap);
+				if (ma != null && ma.has_base_color)
+				{
+					float lr = kmath::srgb_to_linear(a.x) * kmath::srgb_to_linear(ma.base_color.x);
+					float lg = kmath::srgb_to_linear(a.y) * kmath::srgb_to_linear(ma.base_color.y);
+					float lb = kmath::srgb_to_linear(a.z) * kmath::srgb_to_linear(ma.base_color.z);
+					return { kmath::linear_to_srgb(lr), kmath::linear_to_srgb(lg), kmath::linear_to_srgb(lb) };
+				}
 				if (btex.has_base_color_tint)
 				{
 					float lr = kmath::srgb_to_linear(a.x) * kmath::srgb_to_linear(btex.base_color_tint.x);
@@ -2342,6 +2621,7 @@ fn void rasterize_triangle(
 	Camera* cam,
 	LinearMaterial* mat,
 	tex::BakedPbrTextures* btex,
+	SampledMatAnim* ma,
 	PreviewChannel channel,
 	ProjectedVert v0,
 	ProjectedVert v1,
@@ -2476,7 +2756,207 @@ fn void rasterize_triangle(
 			if (normal.dot(normal) < 0.5f) normal = tri_geo_n;
 			fb.depths[idx] = depth;
 			fb.part_ids[idx] = part_id;
-			fb.colors[idx] = shade_fragment(cam, mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped);
+			fb.colors[idx] = shade_fragment(cam, mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped, ma);
+		}
+	}
+}
+
+struct TransTri @private
+{
+	ProjectedVert v0;
+	ProjectedVert v1;
+	ProjectedVert v2;
+	LinearMaterial* mat;
+	tex::BakedPbrTextures* btex;
+	SampledMatAnim* ma;
+	float sort_z;
+	sz tri_idx;
+}
+
+fn int cmp_trans_tri_back_to_front(TransTri a, TransTri b) @private
+{
+	if (a.sort_z > b.sort_z) return -1;
+	if (a.sort_z < b.sort_z) return 1;
+	if (a.tri_idx < b.tri_idx) return -1;
+	if (a.tri_idx > b.tri_idx) return 1;
+	return 0;
+}
+
+fn Vec3f blend_transparent_pixel(Vec3f src_rgb, Vec3f dst_rgb, float src_alpha, Vec3f src_emissive) @private @inline
+{
+	Vec3f out_col = src_rgb * src_alpha + dst_rgb * (1.0f - src_alpha);
+	if (src_emissive.x > 0.0f || src_emissive.y > 0.0f || src_emissive.z > 0.0f)
+	{
+		Vec3f em_full_m = aces_tonemap(src_emissive);
+		Vec3f em_part_m = aces_tonemap(src_emissive * src_alpha);
+		Vec3f em_full_srgb = {
+			kmath::linear_to_srgb(em_full_m.x),
+			kmath::linear_to_srgb(em_full_m.y),
+			kmath::linear_to_srgb(em_full_m.z),
+		};
+		Vec3f em_part_srgb = {
+			kmath::linear_to_srgb(em_part_m.x),
+			kmath::linear_to_srgb(em_part_m.y),
+			kmath::linear_to_srgb(em_part_m.z),
+		};
+		Vec3f glow_boost = {
+			math::max(em_part_srgb.x - em_full_srgb.x * src_alpha, 0.0f),
+			math::max(em_part_srgb.y - em_full_srgb.y * src_alpha, 0.0f),
+			math::max(em_part_srgb.z - em_full_srgb.z * src_alpha, 0.0f),
+		};
+		out_col = {
+			math::clamp(out_col.x + glow_boost.x, 0.0f, 1.0f),
+			math::clamp(out_col.y + glow_boost.y, 0.0f, 1.0f),
+			math::clamp(out_col.z + glow_boost.z, 0.0f, 1.0f),
+		};
+	}
+	return out_col;
+}
+
+fn void rasterize_triangle_transparent(
+	Framebuffer* fb,
+	Viewport vp,
+	Camera* cam,
+	LinearMaterial* mat,
+	tex::BakedPbrTextures* btex,
+	SampledMatAnim* ma,
+	PreviewChannel channel,
+	ProjectedVert v0,
+	ProjectedVert v1,
+	ProjectedVert v2) @private
+{
+	if (v0.z <= 1e-5f || v1.z <= 1e-5f || v2.z <= 1e-5f) return;
+
+	float area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
+	if (math::abs(area) < 1e-6f) return;
+
+	bool flipped = false;
+	if (area < 0.0f)
+	{
+		bool dbl = mat.double_sided || (btex != null && btex.double_sided);
+		if (!dbl) return;
+		ProjectedVert tmp = v1;
+		v1 = v2;
+		v2 = tmp;
+		area = -area;
+		flipped = true;
+	}
+
+	float fmin_x = math::min(v0.sx, math::min(v1.sx, v2.sx));
+	float fmax_x = math::max(v0.sx, math::max(v1.sx, v2.sx));
+	float fmin_y = math::min(v0.sy, math::min(v1.sy, v2.sy));
+	float fmax_y = math::max(v0.sy, math::max(v1.sy, v2.sy));
+	if (!math::is_finite(fmin_x) || !math::is_finite(fmax_x) || !math::is_finite(fmin_y) || !math::is_finite(fmax_y))
+	{
+		return;
+	}
+
+	int vp_x0 = (int)vp.x;
+	int vp_y0 = (int)vp.y;
+	int vp_x1 = (int)(vp.x + vp.w) - 1;
+	int vp_y1 = (int)(vp.y + vp.h) - 1;
+
+	int min_x = math::max(vp_x0, (int)math::floor(fmin_x));
+	int max_x = math::min(vp_x1, (int)math::ceil(fmax_x));
+	int min_y = math::max(vp_y0, (int)math::floor(fmin_y));
+	int max_y = math::min(vp_y1, (int)math::ceil(fmax_y));
+	if (min_x > max_x || min_y > max_y) return;
+
+	Vec3f tri_geo_n = kmath::vec3f_safe_norm((v1.world_pos - v0.world_pos).cross(v2.world_pos - v0.world_pos));
+	if (tri_geo_n.dot(tri_geo_n) < 0.5f) tri_geo_n = cam.back;
+
+	Vec3f n0 = flipped ? -v0.normal : v0.normal;
+	Vec3f n1 = flipped ? -v1.normal : v1.normal;
+	Vec3f n2 = flipped ? -v2.normal : v2.normal;
+
+	float inv_area = 1.0f / area;
+	bool need_uv_tan = btex != null || channel == UV || (channel == SHADED && mat.anisotropy > 1e-5f);
+
+	Vec3f n0_w = n0 * v0.inv_z;
+	Vec3f n1_w = n1 * v1.inv_z;
+	Vec3f n2_w = n2 * v2.inv_z;
+	Vec3f p0_w = v0.world_pos * v0.inv_z;
+	Vec3f p1_w = v1.world_pos * v1.inv_z;
+	Vec3f p2_w = v2.world_pos * v2.inv_z;
+
+	Vec2f uv0_w = v0.uv * v0.inv_z;
+	Vec2f uv1_w = v1.uv * v1.inv_z;
+	Vec2f uv2_w = v2.uv * v2.inv_z;
+	Vec3f t0_raw = { v0.tangent.x, v0.tangent.y, v0.tangent.z };
+	Vec3f t1_raw = { v1.tangent.x, v1.tangent.y, v1.tangent.z };
+	Vec3f t2_raw = { v2.tangent.x, v2.tangent.y, v2.tangent.z };
+	Vec3f t0_w = t0_raw * v0.inv_z;
+	Vec3f t1_w = t1_raw * v1.inv_z;
+	Vec3f t2_w = t2_raw * v2.inv_z;
+	float tw0_w = v0.tangent.w * v0.inv_z;
+	float tw1_w = v1.tangent.w * v1.inv_z;
+	float tw2_w = v2.tangent.w * v2.inv_z;
+
+	for (int py = min_y; py <= max_y; py++)
+	{
+		float cy = (float)py + 0.5f;
+		sz row_off = (sz)py * (sz)fb.width;
+
+		for (int px = min_x; px <= max_x; px++)
+		{
+			float cx = (float)px + 0.5f;
+			float e0 = edge_fn(v1.sx, v1.sy, v2.sx, v2.sy, cx, cy);
+			if (e0 < 0.0f) continue;
+			float e1 = edge_fn(v2.sx, v2.sy, v0.sx, v0.sy, cx, cy);
+			if (e1 < 0.0f) continue;
+			float e2 = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, cx, cy);
+			if (e2 < 0.0f) continue;
+
+			float w0 = e0 * inv_area;
+			float w1 = e1 * inv_area;
+			float w2 = e2 * inv_area;
+
+			float depth;
+			Vec3f world_pos;
+			Vec3f normal;
+			Vec2f uv = { 0.0f, 0.0f };
+			Vec3f tan_xyz = { 1.0f, 0.0f, 0.0f };
+			float tan_w = 1.0f;
+
+			if (cam.perspective)
+			{
+				float inv_z = w0 * v0.inv_z + w1 * v1.inv_z + w2 * v2.inv_z;
+				if (inv_z <= 1e-8f) continue;
+				depth = 1.0f / inv_z;
+				world_pos = (p0_w * w0 + p1_w * w1 + p2_w * w2) * depth;
+				normal = kmath::vec3f_safe_norm((n0_w * w0 + n1_w * w1 + n2_w * w2) * depth);
+				if (need_uv_tan)
+				{
+					uv = (uv0_w * w0 + uv1_w * w1 + uv2_w * w2) * depth;
+					tan_xyz = (t0_w * w0 + t1_w * w1 + t2_w * w2) * depth;
+					tan_w = (tw0_w * w0 + tw1_w * w1 + tw2_w * w2) * depth;
+				}
+			}
+			else
+			{
+				depth = w0 * v0.z + w1 * v1.z + w2 * v2.z;
+				world_pos = v0.world_pos * w0 + v1.world_pos * w1 + v2.world_pos * w2;
+				normal = kmath::vec3f_safe_norm(n0 * w0 + n1 * w1 + n2 * w2);
+				if (need_uv_tan)
+				{
+					uv = v0.uv * w0 + v1.uv * w1 + v2.uv * w2;
+					tan_xyz = t0_raw * w0 + t1_raw * w1 + t2_raw * w2;
+					tan_w = v0.tangent.w * w0 + v1.tangent.w * w1 + v2.tangent.w * w2;
+				}
+			}
+
+			sz idx = row_off + (sz)px;
+			if (depth >= fb.depths[idx]) continue;
+
+			if (normal.dot(normal) < 0.5f) normal = tri_geo_n;
+			float src_alpha = 1.0f;
+			Vec3f src_emissive = { 0.0f, 0.0f, 0.0f };
+			Vec3f src_rgb = shade_fragment(
+				cam, mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped,
+				ma, &src_alpha, &src_emissive);
+			if (src_alpha <= 1e-4f) continue;
+
+			fb.colors[idx] = blend_transparent_pixel(src_rgb, fb.colors[idx], src_alpha, src_emissive);
 		}
 	}
 }
@@ -2737,6 +3217,35 @@ fn sz clip_tri_near(ClipVert[3] tri, float near_z, ClipVert[4]* out) @private
 	return count;
 }
 
+fn void emit_trans_tri_if_visible(
+	List {TransTri}* out,
+	ProjectedVert v0,
+	ProjectedVert v1,
+	ProjectedVert v2,
+	LinearMaterial* mat,
+	tex::BakedPbrTextures* btex,
+	SampledMatAnim* ma,
+	sz tri_idx) @private @inline
+{
+	float area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
+	if (math::abs(area) < 1e-6f) return;
+	if (area < 0.0f)
+	{
+		bool dbl = mat.double_sided || (btex != null && btex.double_sided);
+		if (!dbl) return;
+	}
+	out.push({
+		.v0 = v0,
+		.v1 = v1,
+		.v2 = v2,
+		.mat = mat,
+		.btex = btex,
+		.ma = ma,
+		.sort_z = (v0.z + v1.z + v2.z) * (1.0f / 3.0f),
+		.tri_idx = tri_idx,
+	});
+}
+
 fn void render_viewport(
 	Framebuffer* fb,
 	Viewport vp,
@@ -2748,13 +3257,20 @@ fn void render_viewport(
 	bool allow_cam_pos,
 	RenderGeometry* geom,
 	LinearMaterial[] materials,
-	bool[] wire_drawn) @private
+	bool[] wire_drawn,
+	SampledMatAnim[] mat_anims = {},
+	Aabb3d* cam_bounds_override = null,
+	RenderGeometry[] cam_geoms_override = {}) @private => @pool()
 {
 	fill_viewport_gradient(fb, vp);
 
-	Camera cam = build_camera(view, vp, geom, opts, focus, ring_idx, allow_orbit, allow_cam_pos);
+	Aabb3d cam_bounds = cam_bounds_override != null ? *cam_bounds_override : geom.bounds;
+	RenderGeometry[1] single_geom = { *geom };
+	RenderGeometry[] cam_geoms = cam_geoms_override.len > 0 ? cam_geoms_override : single_geom[..];
+
+	Camera cam = build_camera(view, vp, cam_bounds, cam_geoms, opts, focus, ring_idx, allow_orbit, allow_cam_pos);
 	PreviewChannel channel = opts.channel;
-	float depth_scale = math::max((float)geom.bounds.diagonal(), 1e-4f);
+	float depth_scale = math::max((float)cam_bounds.diagonal(), 1e-4f);
 	if (focus != null && focus.active)
 	{
 		float f_diag = focus.has_box
@@ -2764,6 +3280,9 @@ fn void render_viewport(
 	}
 	sz tri_count = geom.indices.len() / 3;
 	const float NEAR_CLIP_Z = 1e-4f;
+
+	List {TransTri} trans_tris;
+	trans_tris.tinit();
 
 	for (sz t = 0; t < tri_count; t++)
 	{
@@ -2775,6 +3294,8 @@ fn void render_viewport(
 		if (mat_idx >= materials.len) mat_idx = 0;
 		LinearMaterial* mat = &materials[mat_idx];
 		tex::BakedPbrTextures* btex = geom.tri_textures[t];
+		SampledMatAnim* ma = mat_idx < mat_anims.len ? &mat_anims[mat_idx] : null;
+		bool is_trans = (btex != null && btex.has_alpha) || mat.alpha < 0.999f;
 
 		Vec3f p0 = geom.positions[i0];
 		Vec3f p1 = geom.positions[i1];
@@ -2788,7 +3309,14 @@ fn void render_viewport(
 			ProjectedVert v0 = project_vertex(&cam, vp, p0, geom.normals[i0], geom.uvs[i0], geom.tangents[i0]);
 			ProjectedVert v1 = project_vertex(&cam, vp, p1, geom.normals[i1], geom.uvs[i1], geom.tangents[i1]);
 			ProjectedVert v2 = project_vertex(&cam, vp, p2, geom.normals[i2], geom.uvs[i2], geom.tangents[i2]);
-			rasterize_triangle(fb, vp, &cam, mat, btex, channel, v0, v1, v2, geom.tri_part_ids[t]);
+			if (is_trans)
+			{
+				emit_trans_tri_if_visible(&trans_tris, v0, v1, v2, mat, btex, ma, t);
+			}
+			else
+			{
+				rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, v0, v1, v2, geom.tri_part_ids[t]);
+			}
 		}
 		else if (z0 > NEAR_CLIP_Z || z1 > NEAR_CLIP_Z || z2 > NEAR_CLIP_Z)
 		{
@@ -2804,11 +3332,23 @@ fn void render_viewport(
 				ProjectedVert pv0 = project_vertex(&cam, vp, clipped[0].pos, clipped[0].normal, clipped[0].uv, clipped[0].tangent);
 				ProjectedVert pv1 = project_vertex(&cam, vp, clipped[1].pos, clipped[1].normal, clipped[1].uv, clipped[1].tangent);
 				ProjectedVert pv2 = project_vertex(&cam, vp, clipped[2].pos, clipped[2].normal, clipped[2].uv, clipped[2].tangent);
-				rasterize_triangle(fb, vp, &cam, mat, btex, channel, pv0, pv1, pv2, geom.tri_part_ids[t]);
-				if (cn == 4)
+				if (is_trans)
 				{
-					ProjectedVert pv3 = project_vertex(&cam, vp, clipped[3].pos, clipped[3].normal, clipped[3].uv, clipped[3].tangent);
-					rasterize_triangle(fb, vp, &cam, mat, btex, channel, pv0, pv2, pv3, geom.tri_part_ids[t]);
+					emit_trans_tri_if_visible(&trans_tris, pv0, pv1, pv2, mat, btex, ma, t);
+					if (cn == 4)
+					{
+						ProjectedVert pv3 = project_vertex(&cam, vp, clipped[3].pos, clipped[3].normal, clipped[3].uv, clipped[3].tangent);
+						emit_trans_tri_if_visible(&trans_tris, pv0, pv2, pv3, mat, btex, ma, t);
+					}
+				}
+				else
+				{
+					rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, pv0, pv1, pv2, geom.tri_part_ids[t]);
+					if (cn == 4)
+					{
+						ProjectedVert pv3 = project_vertex(&cam, vp, clipped[3].pos, clipped[3].normal, clipped[3].uv, clipped[3].tangent);
+						rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, pv0, pv2, pv3, geom.tri_part_ids[t]);
+					}
 				}
 			}
 		}
@@ -2820,6 +3360,15 @@ fn void render_viewport(
 		if (channel == CLAY)
 		{
 			apply_clay_cavity_pass(fb, vp, depth_scale);
+		}
+	}
+
+	if (trans_tris.len() > 0)
+	{
+		sort::quicksort(trans_tris.array_view(), &cmp_trans_tri_back_to_front);
+		foreach (tt : trans_tris)
+		{
+			rasterize_triangle_transparent(fb, vp, &cam, tt.mat, tt.btex, tt.ma, channel, tt.v0, tt.v1, tt.v2);
 		}
 	}
 
@@ -2835,6 +3384,7 @@ fn void render_viewport(
 			sz mat_idx = (sz)geom.tri_materials[t];
 			if (mat_idx >= materials.len) mat_idx = 0;
 			LinearMaterial* mat = &materials[mat_idx];
+			tex::BakedPbrTextures* btex = geom.tri_textures[t];
 
 			ProjectedVert v0 = project_vertex(&cam, vp, geom.positions[i0], geom.normals[i0], geom.uvs[i0], geom.tangents[i0]);
 			ProjectedVert v1 = project_vertex(&cam, vp, geom.positions[i1], geom.normals[i1], geom.uvs[i1], geom.tangents[i1]);
@@ -2842,7 +3392,8 @@ fn void render_viewport(
 
 			if (v0.z <= 1e-5f || v1.z <= 1e-5f || v2.z <= 1e-5f) continue;
 			float area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
-			if (!mat.double_sided && area <= 0.0f) continue;
+			bool dbl = mat.double_sided || (btex != null && btex.double_sided);
+			if (!dbl && area <= 0.0f) continue;
 
 			draw_wire_edge(fb, vp, &cam, v0, v1, z_bias, wire_drawn);
 			draw_wire_edge(fb, vp, &cam, v1, v2, z_bias, wire_drawn);
@@ -2875,6 +3426,85 @@ fn void draw_ring_dividers(Framebuffer* fb, uint[3] div_x, uint mid_y) @private
 	for (uint x = 0; x < fb.width; x++)
 	{
 		fb.colors[h_off + (sz)x] = DIVIDER_SRGB;
+	}
+}
+
+fn void draw_grid_dividers(Framebuffer* fb, uint[] div_x, uint[] div_y) @private
+{
+	foreach (dx : div_x)
+	{
+		for (uint y = 0; y < fb.height; y++)
+		{
+			fb.colors[(sz)y * (sz)fb.width + (sz)dx] = DIVIDER_SRGB;
+		}
+	}
+	foreach (dy : div_y)
+	{
+		sz h_off = (sz)dy * (sz)fb.width;
+		for (uint x = 0; x < fb.width; x++)
+		{
+			fb.colors[h_off + (sz)x] = DIVIDER_SRGB;
+		}
+	}
+}
+
+fn void sample_frame_materials(
+	Scene* scene,
+	LinearMaterial[] base_mats,
+	AnimClip* clip,
+	float t,
+	LinearMaterial[] out_mats,
+	SampledMatAnim[] out_anims) @private
+{
+	for (sz i = 0; i < out_mats.len; i++)
+	{
+		LinearMaterial lm = base_mats[i];
+		SampledMatAnim ma = {};
+		if (clip != null && i < scene.materials.len())
+		{
+			MaterialDef def = scene.material_of((MatId)i);
+			ma = clip.sample_material(def.name, t);
+			if (ma.has_base_color)
+			{
+				Vec3f srgb = {
+					math::clamp(ma.base_color.x, 0.0f, 1.0f),
+					math::clamp(ma.base_color.y, 0.0f, 1.0f),
+					math::clamp(ma.base_color.z, 0.0f, 1.0f),
+				};
+				Vec3f lin = {
+					kmath::srgb_to_linear(srgb.x),
+					kmath::srgb_to_linear(srgb.y),
+					kmath::srgb_to_linear(srgb.z),
+				};
+				float f0_d = ior_to_f0(lm.ior);
+				Vec3f dielectric_f0 = {
+					math::min(f0_d * lm.specular_color.x, 1.0f) * lm.specular_factor,
+					math::min(f0_d * lm.specular_color.y, 1.0f) * lm.specular_factor,
+					math::min(f0_d * lm.specular_color.z, 1.0f) * lm.specular_factor,
+				};
+				lm.albedo_srgb = srgb;
+				lm.albedo = lin;
+				lm.diffuse_color = lin * (1.0f - lm.metallic);
+				lm.f0 = dielectric_f0 * (1.0f - lm.metallic) + lin * lm.metallic;
+				lm.alpha = math::clamp(ma.base_color.w, 0.0f, 1.0f);
+			}
+			else if (ma.has_alpha)
+			{
+				lm.alpha = math::clamp(ma.alpha, 0.0f, 1.0f);
+			}
+			if (ma.has_emissive_color || ma.has_emissive_strength)
+			{
+				Vec3f em_srgb = ma.has_emissive_color ? ma.emissive_color : def.emissive;
+				float em_str = ma.has_emissive_strength ? math::max(ma.emissive_strength, 0.0f) : def.emissive_strength;
+				lm.emissive = (Vec3f){
+					kmath::srgb_to_linear(em_srgb.x),
+					kmath::srgb_to_linear(em_srgb.y),
+					kmath::srgb_to_linear(em_srgb.z),
+				} * em_str;
+			}
+		}
+		out_mats[i] = lm;
+		out_anims[i] = ma;
 	}
 }
 
@@ -3287,18 +3917,21 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 	uint width = clamp_dim(opts.width, DEFAULT_WIDTH);
 	uint height = clamp_dim(opts.height, DEFAULT_HEIGHT);
 
-	RenderGeometry geom = build_render_geometry(scene, opts.baked, opts.part_name, allocator)!;
-	defer geom.free();
-
 	FocusTarget focus = build_focus_target(scene, opts)!;
+	AnimClip* clip = resolve_anim_clip(scene, &opts);
 
 	sz mat_count = math::max(scene.materials.len(), (sz)1);
-	LinearMaterial[] materials = alloc::new_array(allocator, LinearMaterial, mat_count);
-	defer alloc::free(allocator, materials);
+	LinearMaterial[] base_materials = alloc::new_array(allocator, LinearMaterial, mat_count);
+	defer alloc::free(allocator, base_materials);
 	for (sz i = 0; i < mat_count; i++)
 	{
-		materials[i] = make_linear_material(scene.material_of((MatId)i));
+		base_materials[i] = make_linear_material(scene.material_of((MatId)i));
 	}
+
+	LinearMaterial[] frame_materials = alloc::new_array(allocator, LinearMaterial, mat_count);
+	defer alloc::free(allocator, frame_materials);
+	SampledMatAnim[] frame_mat_anims = alloc::new_array(allocator, SampledMatAnim, mat_count);
+	defer alloc::free(allocator, frame_mat_anims);
 
 	sz pixel_count = (sz)width * (sz)height;
 	Vec3f[] colors = alloc::new_array(allocator, Vec3f, pixel_count);
@@ -3320,54 +3953,147 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 	defer if (wire_drawn.len > 0) alloc::free(allocator, wire_drawn);
 
 	Viewport ref_vp = { 0, 0, width, height };
-	if (opts.view == QUAD)
+	if (opts.view == STRIP)
 	{
-		uint mid_x = width / 2;
-		uint mid_y = height / 2;
-		uint right_w = width - mid_x - 1;
-		uint bot_h = height - mid_y - 1;
+		uint frames = opts.anim_frames > 0 ? math::clamp(opts.anim_frames, 2u, 16u) : 8u;
+		uint rows = frames <= 2 ? 1u : 2u;
+		uint cols = rows == 1 ? frames : (frames + 1u) / 2u;
 
-		Viewport front_vp = { mid_x + 1, 0, right_w, mid_y };
-		render_viewport(&fb, { 0, 0, mid_x, mid_y }, ISO, &opts, &focus, -1, true, true, &geom, materials, wire_drawn);
-		render_viewport(&fb, front_vp, FRONT, &opts, &focus, -1, false, false, &geom, materials, wire_drawn);
-		render_viewport(&fb, { 0, mid_y + 1, mid_x, bot_h }, RIGHT, &opts, &focus, -1, false, false, &geom, materials, wire_drawn);
-		render_viewport(&fb, { mid_x + 1, mid_y + 1, right_w, bot_h }, TOP, &opts, &focus, -1, false, false, &geom, materials, wire_drawn);
-		draw_quad_dividers(&fb, mid_x, mid_y);
-		ref_vp = front_vp;
-	}
-	else if (opts.view == RING)
-	{
-		uint avail_w = width - 3;
-		uint mid_y = height / 2;
-		uint[4] col_x;
-		uint[4] col_w;
-		uint[3] div_x;
-		for (uint c = 0; c < 4; c++)
+		float dur = clip != null ? clip.effective_duration() : 0.0f;
+		RenderGeometry[] frame_geoms = alloc::new_array(allocator, RenderGeometry, frames);
+		sz built_frames = 0;
+		defer
 		{
-			uint x0 = (c * avail_w) / 4 + c;
-			uint x1 = ((c + 1) * avail_w) / 4 + c;
+			for (sz fi = 0; fi < built_frames; fi++) frame_geoms[fi].free();
+			alloc::free(allocator, frame_geoms);
+		}
+		float[16] frame_times;
+		Aabb3d union_bounds;
+
+		for (uint fi = 0; fi < frames; fi++)
+		{
+			float t_f = 0.0f;
+			if (clip != null && dur > 0.0f)
+			{
+				t_f = clip.loop
+					? (dur * (float)fi) / (float)frames
+					: (dur * (float)fi) / (float)(frames - 1u);
+			}
+			frame_times[fi] = t_f;
+			frame_geoms[fi] = build_render_geometry(scene, opts.baked, opts.part_name, allocator, clip, t_f)!;
+			built_frames++;
+			union_bounds.merge(frame_geoms[fi].bounds);
+		}
+
+		uint avail_w = width - (cols - 1u);
+		uint avail_h = height - (rows - 1u);
+		uint[8] col_x;
+		uint[8] col_w;
+		uint[7] div_x;
+		for (uint c = 0; c < cols; c++)
+		{
+			uint x0 = (c * avail_w) / cols + c;
+			uint x1 = ((c + 1u) * avail_w) / cols + c;
 			col_x[c] = x0;
 			col_w[c] = x1 - x0;
-			if (c < 3) div_x[c] = x1;
+			if (c + 1u < cols) div_x[c] = x1;
 		}
-		uint[2] row_y = { 0, mid_y + 1 };
-		uint[2] row_h = { mid_y, height - mid_y - 1 };
-
-		for (uint r = 0; r < 2; r++)
+		uint[2] row_y;
+		uint[2] row_h;
+		uint[1] div_y;
+		for (uint r = 0; r < rows; r++)
 		{
-			for (uint c = 0; c < 4; c++)
+			uint y0 = (r * avail_h) / rows + r;
+			uint y1 = ((r + 1u) * avail_h) / rows + r;
+			row_y[r] = y0;
+			row_h[r] = y1 - y0;
+			if (r + 1u < rows) div_y[r] = y1;
+		}
+
+		for (uint r = 0; r < rows; r++)
+		{
+			for (uint c = 0; c < cols; c++)
 			{
-				int ring_idx = (int)(r * 4 + c);
+				uint fi = r * cols + c;
 				Viewport vp = { col_x[c], row_y[r], col_w[c], row_h[r] };
-				render_viewport(&fb, vp, RING, &opts, &focus, ring_idx, true, false, &geom, materials, wire_drawn);
+				if (fi < frames)
+				{
+					sample_frame_materials(scene, base_materials, clip, frame_times[fi], frame_materials, frame_mat_anims);
+					render_viewport(
+						&fb, vp, STRIP, &opts, &focus, -1, true, true,
+						&frame_geoms[fi], frame_materials, wire_drawn, frame_mat_anims,
+						&union_bounds, frame_geoms
+					);
+				}
+				else
+				{
+					fill_viewport_gradient(&fb, vp);
+				}
 			}
 		}
-		draw_ring_dividers(&fb, div_x, mid_y);
+		draw_grid_dividers(&fb, div_x[0:(sz)(cols - 1u)], div_y[0:(sz)(rows - 1u)]);
 		ref_vp = { col_x[0], row_y[0], col_w[0], row_h[0] };
 	}
 	else
 	{
-		render_viewport(&fb, ref_vp, opts.view, &opts, &focus, -1, true, true, &geom, materials, wire_drawn);
+		bool eval_anim = opts.has_anim_time && clip != null;
+		float eval_t = eval_anim ? (float)opts.anim_time : 0.0f;
+		RenderGeometry geom = build_render_geometry(
+			scene, opts.baked, opts.part_name, allocator, eval_anim ? clip : null, eval_t)!;
+		defer geom.free();
+
+		sample_frame_materials(
+			scene, base_materials, eval_anim ? clip : null, eval_t, frame_materials, frame_mat_anims);
+
+		if (opts.view == QUAD)
+		{
+			uint mid_x = width / 2;
+			uint mid_y = height / 2;
+			uint right_w = width - mid_x - 1;
+			uint bot_h = height - mid_y - 1;
+
+			Viewport front_vp = { mid_x + 1, 0, right_w, mid_y };
+			render_viewport(&fb, { 0, 0, mid_x, mid_y }, ISO, &opts, &focus, -1, true, true, &geom, frame_materials, wire_drawn, frame_mat_anims);
+			render_viewport(&fb, front_vp, FRONT, &opts, &focus, -1, false, false, &geom, frame_materials, wire_drawn, frame_mat_anims);
+			render_viewport(&fb, { 0, mid_y + 1, mid_x, bot_h }, RIGHT, &opts, &focus, -1, false, false, &geom, frame_materials, wire_drawn, frame_mat_anims);
+			render_viewport(&fb, { mid_x + 1, mid_y + 1, right_w, bot_h }, TOP, &opts, &focus, -1, false, false, &geom, frame_materials, wire_drawn, frame_mat_anims);
+			draw_quad_dividers(&fb, mid_x, mid_y);
+			ref_vp = front_vp;
+		}
+		else if (opts.view == RING)
+		{
+			uint avail_w = width - 3;
+			uint mid_y = height / 2;
+			uint[4] col_x;
+			uint[4] col_w;
+			uint[3] div_x;
+			for (uint c = 0; c < 4; c++)
+			{
+				uint x0 = (c * avail_w) / 4 + c;
+				uint x1 = ((c + 1) * avail_w) / 4 + c;
+				col_x[c] = x0;
+				col_w[c] = x1 - x0;
+				if (c < 3) div_x[c] = x1;
+			}
+			uint[2] row_y = { 0, mid_y + 1 };
+			uint[2] row_h = { mid_y, height - mid_y - 1 };
+
+			for (uint r = 0; r < 2; r++)
+			{
+				for (uint c = 0; c < 4; c++)
+				{
+					int ring_idx = (int)(r * 4 + c);
+					Viewport vp = { col_x[c], row_y[r], col_w[c], row_h[r] };
+					render_viewport(&fb, vp, RING, &opts, &focus, ring_idx, true, false, &geom, frame_materials, wire_drawn, frame_mat_anims);
+				}
+			}
+			draw_ring_dividers(&fb, div_x, mid_y);
+			ref_vp = { col_x[0], row_y[0], col_w[0], row_h[0] };
+		}
+		else
+		{
+			render_viewport(&fb, ref_vp, opts.view, &opts, &focus, -1, true, true, &geom, frame_materials, wire_drawn, frame_mat_anims);
+		}
 	}
 
 	if (opts.ref_width > 0 && opts.ref_height > 0 && opts.ref_rgba.len >= (sz)opts.ref_width * (sz)opts.ref_height * 4)

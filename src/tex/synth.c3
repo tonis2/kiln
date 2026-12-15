@@ -208,6 +208,7 @@ fn EvalCtx build_eval_ctx(
 		.thickness = thick,
 		.u = u,
 		.v = v,
+		.time = maps.time,
 		.spatial_bufs = spatial_bufs,
 		.texel_idx = idx,
 		.buf_width = spatial_bufs.len > 0 ? maps.width : 0u,
@@ -1422,7 +1423,8 @@ fn BakedPbrTextures synthesize_pbr_impl(
 	TexProgram*[] progs_by_mat,
 	SynthOptions opts,
 	Allocator allocator,
-	TransferredMaps* transfer = null) @private
+	TransferredMaps* transfer = null,
+	Vec3f[] out_hdr_emissive = {}) @private
 {
 	uint w = maps.width;
 	uint h = maps.height;
@@ -1554,8 +1556,9 @@ fn BakedPbrTextures synthesize_pbr_impl(
 		.double_sided = any_double_sided,
 	};
 
-	Vec3f[] hdr_emissive = alloc::new_array(allocator, Vec3f, count);
-	defer alloc::free(allocator, hdr_emissive);
+	bool capture_hdr = out_hdr_emissive.len >= count;
+	Vec3f[] hdr_emissive = capture_hdr ? out_hdr_emissive : alloc::new_array(allocator, Vec3f, count);
+	defer if (!capture_hdr) alloc::free(allocator, hdr_emissive);
 
 	char[] sheen_rgba;
 	if (may_sheen) sheen_rgba = alloc::new_array(allocator, char, count * 4);
@@ -2009,15 +2012,18 @@ fn BakedPbrTextures synthesize_pbr_impl(
 	if (has_emissive)
 	{
 		out.emissive_strength = peak_emissive > 1.0f ? peak_emissive : 1.0f;
-		float inv_peak = peak_emissive > 1.0f ? (1.0f / peak_emissive) : 1.0f;
-		out.emissive_rgb = alloc::new_array(allocator, char, count * 3);
-		for (sz idx = 0; idx < count; idx++)
+		if (!capture_hdr)
 		{
-			Vec3f e = hdr_emissive[idx] * inv_peak;
-			sz o3 = idx * 3;
-			out.emissive_rgb[o3 + 0] = float_to_u8(e.x);
-			out.emissive_rgb[o3 + 1] = float_to_u8(e.y);
-			out.emissive_rgb[o3 + 2] = float_to_u8(e.z);
+			float inv_peak = peak_emissive > 1.0f ? (1.0f / peak_emissive) : 1.0f;
+			out.emissive_rgb = alloc::new_array(allocator, char, count * 3);
+			for (sz idx = 0; idx < count; idx++)
+			{
+				Vec3f e = hdr_emissive[idx] * inv_peak;
+				sz o3 = idx * 3;
+				out.emissive_rgb[o3 + 0] = float_to_u8(e.x);
+				out.emissive_rgb[o3 + 1] = float_to_u8(e.y);
+				out.emissive_rgb[o3 + 2] = float_to_u8(e.z);
+			}
 		}
 	}
 
@@ -2085,6 +2091,37 @@ fn BakedPbrTextures synthesize_pbr_atlas(
 	return synthesize_pbr_impl(maps, fallback_prog, progs_by_mat, opts, allocator, transfer);
 }
 
+fn void init_tile_plane_maps(BakedMaps* maps, uint w, uint h, Allocator allocator) @private
+{
+	maps.init(w, h, allocator);
+	maps.tile_mode = true;
+	maps.bbox_size = { 1.0f, 1.0f, 1.0f };
+	float inv_w = 1.0f / (float)w;
+	float inv_h = 1.0f / (float)h;
+	maps.texel_world_size = 1.0f / (float)math::max(w, h);
+
+	for (uint y = 0; y < h; y++)
+	{
+		float v = ((float)y + 0.5f) * inv_h;
+		sz row = (sz)y * (sz)w;
+		for (uint x = 0; x < w; x++)
+		{
+			float u = ((float)x + 0.5f) * inv_w;
+			sz idx = row + (sz)x;
+			maps.valid[idx] = true;
+			maps.position[idx] = { u, 0.0f, v };
+			maps.bbox_norm[idx] = { u, 0.5f, v };
+			maps.normal[idx] = { 0.0f, 1.0f, 0.0f };
+			maps.bent_normal[idx] = { 0.0f, 1.0f, 0.0f };
+			// `cross((0,1,0), (1,0,0)) * (+1) = (0,0,-1) = -dP/dv` matching OpenGL +G up.
+			maps.tangent[idx] = { 1.0f, 0.0f, 0.0f, 1.0f };
+			maps.ao[idx] = 1.0f;
+			maps.contact_ao[idx] = 1.0f;
+			maps.thickness[idx] = 1.0f;
+		}
+	}
+}
+
 <*
  Synthesize a seamless repeating 2D PBR texture set on a periodic `[0, 1)^2` tile plane.
 
@@ -2106,36 +2143,659 @@ fn BakedPbrTextures synthesize_tileable_pbr(
 	Allocator allocator = mem)
 {
 	BakedMaps maps;
-	maps.init(res, res, allocator);
+	init_tile_plane_maps(&maps, res, res, allocator);
 	defer maps.free();
 
-	maps.tile_mode = true;
-	maps.bbox_size = { 1.0f, 1.0f, 1.0f };
-	float inv_res = 1.0f / (float)res;
-	maps.texel_world_size = inv_res;
+	return synthesize_pbr(&maps, prog, opts, allocator);
+}
 
-	for (uint y = 0; y < res; y++)
+struct FlipbookCellExt @private
+{
+	bool has_sheen;
+	bool has_sheen_texture;
+	Vec3f sheen_color_factor;
+	float sheen_roughness_factor;
+	char[] sheen_rgba;
+	bool has_clearcoat;
+	bool has_clearcoat_texture;
+	float clearcoat_factor;
+	float clearcoat_roughness_factor;
+	char[] clearcoat_rgb;
+	bool has_clearcoat_normal;
+	char[] clearcoat_normal_rgb;
+	bool has_anisotropy;
+	bool has_anisotropy_texture;
+	float anisotropy_strength;
+	float anisotropy_rotation;
+	char[] anisotropy_rgb;
+	bool has_specular;
+	bool has_specular_texture;
+	float specular_factor;
+	Vec3f specular_color_factor;
+	char[] specular_rgba;
+	bool has_transmission;
+	bool has_transmission_texture;
+	float transmission_factor;
+	bool has_volume;
+	bool has_thickness_texture;
+	float thickness_factor;
+	char[] transmission_volume_rgb;
+}
+
+fn void FlipbookCellExt.free(&self, Allocator allocator)
+{
+	if (self.sheen_rgba.len > 0) alloc::free(allocator, self.sheen_rgba);
+	if (self.clearcoat_rgb.len > 0) alloc::free(allocator, self.clearcoat_rgb);
+	if (self.clearcoat_normal_rgb.len > 0) alloc::free(allocator, self.clearcoat_normal_rgb);
+	if (self.anisotropy_rgb.len > 0) alloc::free(allocator, self.anisotropy_rgb);
+	if (self.specular_rgba.len > 0) alloc::free(allocator, self.specular_rgba);
+	if (self.transmission_volume_rgb.len > 0) alloc::free(allocator, self.transmission_volume_rgb);
+	*self = {};
+}
+
+fn FlipbookCellExt steal_cell_extensions(BakedPbrTextures* cell) @private
+{
+	FlipbookCellExt ext = {
+		.has_sheen = cell.has_sheen,
+		.has_sheen_texture = cell.has_sheen_texture,
+		.sheen_color_factor = cell.sheen_color_factor,
+		.sheen_roughness_factor = cell.sheen_roughness_factor,
+		.sheen_rgba = cell.sheen_rgba,
+		.has_clearcoat = cell.has_clearcoat,
+		.has_clearcoat_texture = cell.has_clearcoat_texture,
+		.clearcoat_factor = cell.clearcoat_factor,
+		.clearcoat_roughness_factor = cell.clearcoat_roughness_factor,
+		.clearcoat_rgb = cell.clearcoat_rgb,
+		.has_clearcoat_normal = cell.has_clearcoat_normal,
+		.clearcoat_normal_rgb = cell.clearcoat_normal_rgb,
+		.has_anisotropy = cell.has_anisotropy,
+		.has_anisotropy_texture = cell.has_anisotropy_texture,
+		.anisotropy_strength = cell.anisotropy_strength,
+		.anisotropy_rotation = cell.anisotropy_rotation,
+		.anisotropy_rgb = cell.anisotropy_rgb,
+		.has_specular = cell.has_specular,
+		.has_specular_texture = cell.has_specular_texture,
+		.specular_factor = cell.specular_factor,
+		.specular_color_factor = cell.specular_color_factor,
+		.specular_rgba = cell.specular_rgba,
+		.has_transmission = cell.has_transmission,
+		.has_transmission_texture = cell.has_transmission_texture,
+		.transmission_factor = cell.transmission_factor,
+		.has_volume = cell.has_volume,
+		.has_thickness_texture = cell.has_thickness_texture,
+		.thickness_factor = cell.thickness_factor,
+		.transmission_volume_rgb = cell.transmission_volume_rgb,
+	};
+	cell.sheen_rgba = {};
+	cell.clearcoat_rgb = {};
+	cell.clearcoat_normal_rgb = {};
+	cell.anisotropy_rgb = {};
+	cell.specular_rgba = {};
+	cell.transmission_volume_rgb = {};
+	return ext;
+}
+
+fn void blit_cell_bytes(
+	char[] dst,
+	uint dst_w,
+	char[] src,
+	uint cell_w,
+	uint cell_h,
+	uint cx0,
+	uint cy0,
+	sz channels) @private
+{
+	sz row_bytes = (sz)cell_w * channels;
+	for (uint y = 0; y < cell_h; y++)
 	{
-		float v = ((float)y + 0.5f) * inv_res;
-		sz row = (sz)y * (sz)res;
-		for (uint x = 0; x < res; x++)
+		sz dst_off = ((sz)(cy0 + y) * (sz)dst_w + (sz)cx0) * channels;
+		sz src_off = (sz)y * row_bytes;
+		dst[dst_off : row_bytes] = src[src_off : row_bytes];
+	}
+}
+
+fn void fill_cell_bytes3(
+	char[] dst,
+	uint dst_w,
+	uint cell_w,
+	uint cell_h,
+	uint cx0,
+	uint cy0,
+	char c0,
+	char c1,
+	char c2) @private
+{
+	for (uint y = 0; y < cell_h; y++)
+	{
+		sz row_off = ((sz)(cy0 + y) * (sz)dst_w + (sz)cx0) * 3;
+		for (uint x = 0; x < cell_w; x++)
 		{
-			float u = ((float)x + 0.5f) * inv_res;
-			sz idx = row + (sz)x;
-			maps.valid[idx] = true;
-			maps.position[idx] = { u, 0.0f, v };
-			maps.bbox_norm[idx] = { u, 0.5f, v };
-			maps.normal[idx] = { 0.0f, 1.0f, 0.0f };
-			maps.bent_normal[idx] = { 0.0f, 1.0f, 0.0f };
-			// `cross((0,1,0), (1,0,0)) * (+1) = (0,0,-1) = -dP/dv` matching OpenGL +G up.
-			maps.tangent[idx] = { 1.0f, 0.0f, 0.0f, 1.0f };
-			maps.ao[idx] = 1.0f;
-			maps.contact_ao[idx] = 1.0f;
-			maps.thickness[idx] = 1.0f;
+			sz o = row_off + (sz)x * 3;
+			dst[o + 0] = c0;
+			dst[o + 1] = c1;
+			dst[o + 2] = c2;
+		}
+	}
+}
+
+fn void fill_cell_bytes4(
+	char[] dst,
+	uint dst_w,
+	uint cell_w,
+	uint cell_h,
+	uint cx0,
+	uint cy0,
+	char c0,
+	char c1,
+	char c2,
+	char c3) @private
+{
+	for (uint y = 0; y < cell_h; y++)
+	{
+		sz row_off = ((sz)(cy0 + y) * (sz)dst_w + (sz)cx0) * 4;
+		for (uint x = 0; x < cell_w; x++)
+		{
+			sz o = row_off + (sz)x * 4;
+			dst[o + 0] = c0;
+			dst[o + 1] = c1;
+			dst[o + 2] = c2;
+			dst[o + 3] = c3;
+		}
+	}
+}
+
+fn void blit_cell_vec3f(
+	Vec3f[] dst,
+	uint dst_w,
+	Vec3f[] src,
+	uint cell_w,
+	uint cell_h,
+	uint cx0,
+	uint cy0) @private
+{
+	for (uint y = 0; y < cell_h; y++)
+	{
+		sz dst_off = (sz)(cy0 + y) * (sz)dst_w + (sz)cx0;
+		sz src_off = (sz)y * (sz)cell_w;
+		dst[dst_off : (sz)cell_w] = src[src_off : (sz)cell_w];
+	}
+}
+
+fn void merge_flipbook_extensions(
+	BakedPbrTextures* out,
+	FlipbookCellExt[] exts,
+	uint cols,
+	uint cell_w,
+	uint cell_h,
+	Allocator allocator) @private
+{
+	const float TOL = 1.0f / 255.0f;
+	uint atlas_w = out.width;
+	sz atlas_count = (sz)atlas_w * (sz)out.height;
+
+	bool any_sheen = false;
+	bool sheen_tex = false;
+	bool any_cc = false;
+	bool cc_tex = false;
+	bool any_cc_norm = false;
+	bool any_aniso = false;
+	bool aniso_tex = false;
+	bool any_spec = false;
+	bool spec_tex = false;
+	bool any_trans = false;
+	bool trans_tex = false;
+	bool any_vol = false;
+	bool thick_tex = false;
+	float thick_max = 0.0f;
+
+	FlipbookCellExt first = exts[0];
+	foreach (e : exts)
+	{
+		if (e.has_sheen) any_sheen = true;
+		if (e.has_sheen_texture
+			|| e.has_sheen != first.has_sheen
+			|| math::abs(e.sheen_color_factor.x - first.sheen_color_factor.x) > TOL
+			|| math::abs(e.sheen_color_factor.y - first.sheen_color_factor.y) > TOL
+			|| math::abs(e.sheen_color_factor.z - first.sheen_color_factor.z) > TOL
+			|| math::abs(e.sheen_roughness_factor - first.sheen_roughness_factor) > TOL)
+		{
+			sheen_tex = true;
+		}
+
+		if (e.has_clearcoat) any_cc = true;
+		if (e.has_clearcoat_texture
+			|| e.has_clearcoat != first.has_clearcoat
+			|| math::abs(e.clearcoat_factor - first.clearcoat_factor) > TOL
+			|| math::abs(e.clearcoat_roughness_factor - first.clearcoat_roughness_factor) > TOL)
+		{
+			cc_tex = true;
+		}
+
+		if (e.has_clearcoat_normal) any_cc_norm = true;
+
+		if (e.has_anisotropy) any_aniso = true;
+		if (e.has_anisotropy_texture
+			|| e.has_anisotropy != first.has_anisotropy
+			|| math::abs(e.anisotropy_strength - first.anisotropy_strength) > TOL
+			|| math::abs(e.anisotropy_rotation - first.anisotropy_rotation) > 1e-3f)
+		{
+			aniso_tex = true;
+		}
+
+		if (e.has_specular) any_spec = true;
+		if (e.has_specular_texture
+			|| e.has_specular != first.has_specular
+			|| math::abs(e.specular_factor - first.specular_factor) > TOL
+			|| math::abs(e.specular_color_factor.x - first.specular_color_factor.x) > TOL
+			|| math::abs(e.specular_color_factor.y - first.specular_color_factor.y) > TOL
+			|| math::abs(e.specular_color_factor.z - first.specular_color_factor.z) > TOL)
+		{
+			spec_tex = true;
+		}
+
+		if (e.has_transmission) any_trans = true;
+		if (e.has_transmission_texture
+			|| e.has_transmission != first.has_transmission
+			|| math::abs(e.transmission_factor - first.transmission_factor) > TOL)
+		{
+			trans_tex = true;
+		}
+
+		if (e.has_volume) any_vol = true;
+		if (e.thickness_factor > thick_max) thick_max = e.thickness_factor;
+		if (e.has_thickness_texture
+			|| math::abs(e.thickness_factor - first.thickness_factor) > math::max(1e-4f, first.thickness_factor * TOL))
+		{
+			thick_tex = true;
 		}
 	}
 
-	return synthesize_pbr(&maps, prog, opts, allocator);
+	if (any_sheen)
+	{
+		out.has_sheen = true;
+		if (!sheen_tex)
+		{
+			out.has_sheen_texture = false;
+			out.sheen_color_factor = first.sheen_color_factor;
+			out.sheen_roughness_factor = first.sheen_roughness_factor;
+		}
+		else
+		{
+			out.has_sheen_texture = true;
+			out.sheen_color_factor = { 1.0f, 1.0f, 1.0f };
+			out.sheen_roughness_factor = 1.0f;
+			out.sheen_rgba = alloc::new_array(allocator, char, atlas_count * 4);
+			foreach (f, &e : exts)
+			{
+				uint cx0 = ((uint)f % cols) * cell_w;
+				uint cy0 = ((uint)f / cols) * cell_h;
+				if (e.has_sheen_texture && e.sheen_rgba.len >= (sz)cell_w * (sz)cell_h * 4)
+				{
+					blit_cell_bytes(out.sheen_rgba, atlas_w, e.sheen_rgba, cell_w, cell_h, cx0, cy0, 4);
+				}
+				else if (e.has_sheen)
+				{
+					fill_cell_bytes4(
+						out.sheen_rgba, atlas_w, cell_w, cell_h, cx0, cy0,
+						float_to_u8(e.sheen_color_factor.x),
+						float_to_u8(e.sheen_color_factor.y),
+						float_to_u8(e.sheen_color_factor.z),
+						float_to_u8(e.sheen_roughness_factor));
+				}
+			}
+		}
+	}
+
+	if (any_cc)
+	{
+		out.has_clearcoat = true;
+		if (!cc_tex)
+		{
+			out.has_clearcoat_texture = false;
+			out.clearcoat_factor = first.clearcoat_factor;
+			out.clearcoat_roughness_factor = first.clearcoat_roughness_factor;
+		}
+		else
+		{
+			out.has_clearcoat_texture = true;
+			out.clearcoat_factor = 1.0f;
+			out.clearcoat_roughness_factor = 1.0f;
+			out.clearcoat_rgb = alloc::new_array(allocator, char, atlas_count * 3);
+			foreach (f, &e : exts)
+			{
+				uint cx0 = ((uint)f % cols) * cell_w;
+				uint cy0 = ((uint)f / cols) * cell_h;
+				if (e.has_clearcoat_texture && e.clearcoat_rgb.len >= (sz)cell_w * (sz)cell_h * 3)
+				{
+					blit_cell_bytes(out.clearcoat_rgb, atlas_w, e.clearcoat_rgb, cell_w, cell_h, cx0, cy0, 3);
+				}
+				else if (e.has_clearcoat)
+				{
+					fill_cell_bytes3(
+						out.clearcoat_rgb, atlas_w, cell_w, cell_h, cx0, cy0,
+						float_to_u8(e.clearcoat_factor),
+						float_to_u8(e.clearcoat_roughness_factor),
+						0);
+				}
+			}
+		}
+	}
+
+	if (any_cc_norm)
+	{
+		out.has_clearcoat_normal = true;
+		out.clearcoat_normal_rgb = alloc::new_array(allocator, char, atlas_count * 3);
+		foreach (f, &e : exts)
+		{
+			uint cx0 = ((uint)f % cols) * cell_w;
+			uint cy0 = ((uint)f / cols) * cell_h;
+			if (e.has_clearcoat_normal && e.clearcoat_normal_rgb.len >= (sz)cell_w * (sz)cell_h * 3)
+			{
+				blit_cell_bytes(out.clearcoat_normal_rgb, atlas_w, e.clearcoat_normal_rgb, cell_w, cell_h, cx0, cy0, 3);
+			}
+			else
+			{
+				fill_cell_bytes3(out.clearcoat_normal_rgb, atlas_w, cell_w, cell_h, cx0, cy0, 128, 128, 255);
+			}
+		}
+	}
+
+	if (any_aniso)
+	{
+		out.has_anisotropy = true;
+		if (!aniso_tex)
+		{
+			out.has_anisotropy_texture = false;
+			out.anisotropy_strength = first.anisotropy_strength;
+			out.anisotropy_rotation = first.anisotropy_rotation;
+		}
+		else
+		{
+			out.has_anisotropy_texture = true;
+			out.anisotropy_strength = 1.0f;
+			out.anisotropy_rotation = 0.0f;
+			out.anisotropy_rgb = alloc::new_array(allocator, char, atlas_count * 3);
+			foreach (f, &e : exts)
+			{
+				uint cx0 = ((uint)f % cols) * cell_w;
+				uint cy0 = ((uint)f / cols) * cell_h;
+				if (e.has_anisotropy_texture && e.anisotropy_rgb.len >= (sz)cell_w * (sz)cell_h * 3)
+				{
+					blit_cell_bytes(out.anisotropy_rgb, atlas_w, e.anisotropy_rgb, cell_w, cell_h, cx0, cy0, 3);
+				}
+				else if (e.has_anisotropy)
+				{
+					float cr = math::cos(e.anisotropy_rotation);
+					float sr = math::sin(e.anisotropy_rotation);
+					fill_cell_bytes3(
+						out.anisotropy_rgb, atlas_w, cell_w, cell_h, cx0, cy0,
+						math::abs(cr) < 1e-5f ? 128 : float_to_u8(cr * 0.5f + 0.5f),
+						math::abs(sr) < 1e-5f ? 128 : float_to_u8(sr * 0.5f + 0.5f),
+						float_to_u8(e.anisotropy_strength));
+				}
+				else
+				{
+					fill_cell_bytes3(out.anisotropy_rgb, atlas_w, cell_w, cell_h, cx0, cy0, 255, 128, 0);
+				}
+			}
+		}
+	}
+
+	if (any_spec)
+	{
+		out.has_specular = true;
+		if (!spec_tex)
+		{
+			out.has_specular_texture = false;
+			out.specular_factor = first.specular_factor;
+			out.specular_color_factor = first.specular_color_factor;
+		}
+		else
+		{
+			out.has_specular_texture = true;
+			out.specular_factor = 1.0f;
+			out.specular_color_factor = { 1.0f, 1.0f, 1.0f };
+			out.specular_rgba = alloc::new_array(allocator, char, atlas_count * 4);
+			foreach (f, &e : exts)
+			{
+				uint cx0 = ((uint)f % cols) * cell_w;
+				uint cy0 = ((uint)f / cols) * cell_h;
+				if (e.has_specular_texture && e.specular_rgba.len >= (sz)cell_w * (sz)cell_h * 4)
+				{
+					blit_cell_bytes(out.specular_rgba, atlas_w, e.specular_rgba, cell_w, cell_h, cx0, cy0, 4);
+				}
+				else if (e.has_specular)
+				{
+					fill_cell_bytes4(
+						out.specular_rgba, atlas_w, cell_w, cell_h, cx0, cy0,
+						float_to_u8(e.specular_color_factor.x),
+						float_to_u8(e.specular_color_factor.y),
+						float_to_u8(e.specular_color_factor.z),
+						float_to_u8(e.specular_factor));
+				}
+				else
+				{
+					fill_cell_bytes4(out.specular_rgba, atlas_w, cell_w, cell_h, cx0, cy0, 255, 255, 255, 255);
+				}
+			}
+		}
+	}
+
+	if (any_trans)
+	{
+		out.has_transmission = true;
+		if (!trans_tex)
+		{
+			out.has_transmission_texture = false;
+			out.transmission_factor = first.transmission_factor;
+		}
+		else
+		{
+			out.has_transmission_texture = true;
+			out.transmission_factor = 1.0f;
+		}
+	}
+
+	bool has_thick_val = any_vol && thick_max > 1e-5f;
+	out.has_volume = any_vol;
+	if (has_thick_val)
+	{
+		if (!thick_tex)
+		{
+			out.has_thickness_texture = false;
+			out.thickness_factor = first.thickness_factor;
+		}
+		else
+		{
+			out.has_thickness_texture = true;
+			out.thickness_factor = thick_max;
+		}
+	}
+
+	if (out.has_transmission_texture || out.has_thickness_texture)
+	{
+		out.transmission_volume_rgb = alloc::new_array(allocator, char, atlas_count * 3);
+		char def_r = out.has_transmission ? float_to_u8(out.transmission_factor) : 0;
+		char def_g = has_thick_val ? 255 : 0;
+		float inv_thick = (out.has_thickness_texture && thick_max > 1e-6f) ? (1.0f / thick_max) : 0.0f;
+		foreach (f, &e : exts)
+		{
+			uint cx0 = ((uint)f % cols) * cell_w;
+			uint cy0 = ((uint)f / cols) * cell_h;
+			bool has_cell_tv = (e.has_transmission_texture || e.has_thickness_texture)
+				&& e.transmission_volume_rgb.len >= (sz)cell_w * (sz)cell_h * 3;
+			for (uint y = 0; y < cell_h; y++)
+			{
+				sz dst_row = ((sz)(cy0 + y) * (sz)atlas_w + (sz)cx0) * 3;
+				sz src_row = (sz)y * (sz)cell_w * 3;
+				for (uint x = 0; x < cell_w; x++)
+				{
+					sz dst_o = dst_row + (sz)x * 3;
+					sz src_o = src_row + (sz)x * 3;
+					char r_val = out.has_transmission_texture
+						? (has_cell_tv && e.has_transmission_texture
+							? e.transmission_volume_rgb[src_o + 0]
+							: (e.has_transmission ? float_to_u8(e.transmission_factor) : 0))
+						: def_r;
+					char g_val;
+					if (out.has_thickness_texture)
+					{
+						float raw_th = (has_cell_tv && e.has_thickness_texture)
+							? ((float)e.transmission_volume_rgb[src_o + 1] / 255.0f) * e.thickness_factor
+							: e.thickness_factor;
+						g_val = float_to_u8(raw_th * inv_thick);
+					}
+					else
+					{
+						g_val = def_g;
+					}
+					out.transmission_volume_rgb[dst_o + 0] = r_val;
+					out.transmission_volume_rgb[dst_o + 1] = g_val;
+					out.transmission_volume_rgb[dst_o + 2] = 0;
+				}
+			}
+		}
+	}
+}
+
+<*
+ Synthesize a multi-frame procedural sprite-sheet / flipbook PBR texture atlas.
+
+ Evaluates each cell independently at `(cell_w, cell_h)` with `time` stepping from `0.0`
+ across `cols * rows` frames (`k / (N - 1)` when `loop == false` so the final frame hits `1.0`,
+ or `k / N` when `loop == true` for seamless cycle wrap) and packs them into an
+ `atlas_w x atlas_h` sheet with zero cross-cell normal or spatial-pass bleed.
+
+ @param [&in] prog : "Compiled procedural PBR program (typically referencing `time`)"
+ @param res : "Target total atlas resolution before integer cell rounding (`> 0`, default `512`)"
+ @param cols : "Horizontal frame count (`>= 1`, default `4`)"
+ @param rows : "Vertical frame count (`>= 1`, default `4`)"
+ @param loop : "True for seamless loop timing `k / N`; false for `k / (N - 1)` ending at `1.0`"
+ @param opts : "Bump strength, worker thread count, and dielectric albedo AO options"
+ @param [&inout] allocator : "Owner allocator for returned pixel buffers"
+ @require res > 0 : "Flipbook resolution must be positive"
+ @require cols >= 1 && rows >= 1 : "Flipbook grid dimensions must be at least 1"
+
+ @return "Synthesized flipbook texture set. Caller releases with `BakedPbrTextures.free()`"
+*>
+fn BakedPbrTextures synthesize_flipbook_pbr(
+	TexProgram* prog,
+	uint res = 512,
+	uint cols = 4,
+	uint rows = 4,
+	bool loop = false,
+	SynthOptions opts = {},
+	Allocator allocator = mem)
+{
+	uint cell_w = math::max(1u, res / cols);
+	uint cell_h = math::max(1u, res / rows);
+	uint atlas_w = cell_w * cols;
+	uint atlas_h = cell_h * rows;
+	sz cell_count = (sz)cell_w * (sz)cell_h;
+	sz atlas_count = (sz)atlas_w * (sz)atlas_h;
+	uint total_frames = cols * rows;
+
+	BakedMaps cell_maps;
+	init_tile_plane_maps(&cell_maps, cell_w, cell_h, allocator);
+	defer cell_maps.free();
+
+	Vec3f[] cell_hdr = alloc::new_array(allocator, Vec3f, cell_count);
+	defer alloc::free(allocator, cell_hdr);
+	Vec3f[] atlas_hdr = alloc::new_array(allocator, Vec3f, atlas_count);
+	defer alloc::free(allocator, atlas_hdr);
+
+	FlipbookCellExt[] exts = alloc::new_array(allocator, FlipbookCellExt, (sz)total_frames);
+	defer
+	{
+		foreach (&e : exts) e.free(allocator);
+		alloc::free(allocator, exts);
+	}
+
+	bool prog_auto_fb_scale = !prog.has_uv_scale && (prog.flipbook_cols > 1 || prog.flipbook_rows > 1);
+	bool use_prog_uv_scale = prog.has_uv_scale
+		|| (!prog_auto_fb_scale
+			&& (prog.uv_scale.x != 0.0f || prog.uv_scale.y != 0.0f)
+			&& (math::abs(prog.uv_scale.x - 1.0f) > 1e-6f || math::abs(prog.uv_scale.y - 1.0f) > 1e-6f));
+
+	BakedPbrTextures out = {
+		.allocator = allocator,
+		.width = atlas_w,
+		.height = atlas_h,
+		.albedo_rgba = alloc::new_array(allocator, char, atlas_count * 4),
+		.orm_rgb = alloc::new_array(allocator, char, atlas_count * 3),
+		.normal_rgb = alloc::new_array(allocator, char, atlas_count * 3),
+		.tileable = true,
+		.flipbook_cols = cols,
+		.flipbook_rows = rows,
+		.flipbook_loop = loop,
+		.uv_scale = use_prog_uv_scale
+			? prog.uv_scale
+			: (Vec2f){ 1.0f / (float)cols, 1.0f / (float)rows },
+		.uv_offset = prog.uv_offset,
+		.uv_rot = prog.uv_rot,
+		.ktx_hint = prog.ktx_hint,
+		.has_ior = prog.has_ior && math::abs(prog.ior - 1.5f) > 1e-5f,
+		.ior = (prog.has_ior && math::abs(prog.ior - 1.5f) > 1e-5f) ? prog.ior : 1.5f,
+		.unlit = prog.unlit,
+		.specular_factor = 1.0f,
+		.specular_color_factor = { 1.0f, 1.0f, 1.0f },
+		.attenuation_color = prog.has_attenuation ? prog.attenuation_color : (Vec3f){ 1.0f, 1.0f, 1.0f },
+		.attenuation_distance = prog.has_attenuation ? prog.attenuation_distance : 0.0f,
+		.dispersion = math::is_finite(prog.dispersion) ? math::max(0.0f, prog.dispersion) : 0.0f,
+		.double_sided = prog.double_sided,
+	};
+
+	bool global_has_emissive = false;
+	float global_peak_emissive = 0.0f;
+
+	for (uint f = 0; f < total_frames; f++)
+	{
+		uint r = f / cols;
+		uint c = f % cols;
+		uint cx0 = c * cell_w;
+		uint cy0 = r * cell_h;
+
+		float frame_time = total_frames <= 1
+			? 0.0f
+			: (loop ? (float)f / (float)total_frames : (float)f / (float)(total_frames - 1));
+		cell_maps.time = frame_time;
+
+		BakedPbrTextures cell = synthesize_pbr_impl(&cell_maps, prog, {}, opts, allocator, null, cell_hdr);
+		if (cell.has_alpha) out.has_alpha = true;
+		if (cell.has_emissive)
+		{
+			global_has_emissive = true;
+			if (cell.emissive_strength > global_peak_emissive) global_peak_emissive = cell.emissive_strength;
+			blit_cell_vec3f(atlas_hdr, atlas_w, cell_hdr, cell_w, cell_h, cx0, cy0);
+		}
+
+		blit_cell_bytes(out.albedo_rgba, atlas_w, cell.albedo_rgba, cell_w, cell_h, cx0, cy0, 4);
+		blit_cell_bytes(out.orm_rgb, atlas_w, cell.orm_rgb, cell_w, cell_h, cx0, cy0, 3);
+		blit_cell_bytes(out.normal_rgb, atlas_w, cell.normal_rgb, cell_w, cell_h, cx0, cy0, 3);
+
+		exts[(sz)f] = steal_cell_extensions(&cell);
+		cell.free();
+	}
+
+	merge_flipbook_extensions(&out, exts, cols, cell_w, cell_h, allocator);
+
+	if (global_has_emissive)
+	{
+		out.has_emissive = true;
+		out.emissive_strength = global_peak_emissive > 1.0f ? global_peak_emissive : 1.0f;
+		float inv_peak = global_peak_emissive > 1.0f ? (1.0f / global_peak_emissive) : 1.0f;
+		out.emissive_rgb = alloc::new_array(allocator, char, atlas_count * 3);
+		for (sz idx = 0; idx < atlas_count; idx++)
+		{
+			Vec3f e = atlas_hdr[idx] * inv_peak;
+			sz o3 = idx * 3;
+			out.emissive_rgb[o3 + 0] = float_to_u8(e.x);
+			out.emissive_rgb[o3 + 1] = float_to_u8(e.y);
+			out.emissive_rgb[o3 + 2] = float_to_u8(e.z);
+		}
+	}
+
+	return out;
 }
 
 fn char[] copy_ktx_passthrough(char[] raw, Allocator allocator) @private

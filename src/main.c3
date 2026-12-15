@@ -25,6 +25,7 @@ Usage:
   kiln --mcp [--root DIR]
   kiln --mcp-http <port> [--root DIR]
   kiln eval <file.kiln> [--out out.glb] [--preview [view:]out.png]... [--view VIEW]
+            [--time SEC] [--anim-frames N]
             [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
             [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG] [--focus TARGET]
             [--ref ref.png] [--width N] [--height N] [--wireframe] [--merge]
@@ -35,27 +36,29 @@ Usage:
   kiln build <file.kiln> [same options as eval]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--cull-hidden] [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
-              [--preview [view:]out.png]... [--view VIEW] [--cam-yaw DEG] [--cam-pitch DEG]
-              [--cam-zoom K] [--cam-dist M] [--cam-pos X,Y,Z] [--cam-target X,Y,Z]
-              [--ortho|--persp] [--fov DEG] [--focus TARGET] [--ref ref.png] [--width N]
-              [--height N] [--wireframe] [--bake RES] [--atlas] [--ao-samples N]
-              [--ao-in-albedo N] [--edge-width M] [--channel CH] [--maps-dir DIR]
-              [--preset NAME] [--textures FMT] [--ktx-quality N]
+              [--preview [view:]out.png]... [--view VIEW] [--time SEC] [--anim-frames N]
+              [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
+              [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG]
+              [--focus TARGET] [--ref ref.png] [--width N] [--height N] [--wireframe]
+              [--bake RES] [--atlas] [--ao-samples N] [--ao-in-albedo N]
+              [--edge-width M] [--channel CH] [--maps-dir DIR] [--preset NAME]
+              [--textures FMT] [--ktx-quality N]
   kiln bake <file.kiln> [--out out.glb] [--res 512] [--atlas] [--ao-samples 32]
             [--ao-in-albedo 0.30] [--edge-width M] [--collider MODE] [--cull-hidden]
             [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
-            [--preview [view:]out.png]... [--view VIEW] [--cam-yaw DEG] [--cam-pitch DEG]
-            [--cam-zoom K] [--cam-dist M] [--cam-pos X,Y,Z] [--cam-target X,Y,Z]
-            [--ortho|--persp] [--fov DEG] [--focus TARGET] [--ref ref.png] [--width N]
-            [--height N] [--wireframe] [--channel CH] [--maps-dir DIR] [--merge]
-            [--part NAME] [--preset NAME] [--textures FMT] [--ktx-quality N]
+            [--preview [view:]out.png]... [--view VIEW] [--time SEC] [--anim-frames N]
+            [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
+            [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG]
+            [--focus TARGET] [--ref ref.png] [--width N] [--height N] [--wireframe]
+            [--channel CH] [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME]
+            [--textures FMT] [--ktx-quality N]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
   kiln measure <front.png> [side.png] [--height M]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|expressions|mcp]
 
 Views:
-  quad (default), iso, front, back, right, left, top, ring (turntable) (repeatable --preview [view:]out.png)
+  quad (default), iso, front, back, right, left, top, ring (turntable), strip (animation frames) (repeatable --preview [view:]out.png)
 
 Channels:
   shaded (default), clay (matcap), albedo, normal, roughness, metallic, ao, uv,
@@ -161,6 +164,22 @@ fn float? parse_finite_float(String raw, String label) @private
 		return server::TOOL_BAD_ARGS~;
 	}
 	return (float)parsed;
+}
+
+fn double? parse_finite_double(String raw, String label) @private
+{
+	double? parsed = raw.to_double();
+	if (catch parsed)
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a finite number)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	if (!math::is_finite(parsed))
+	{
+		io::eprintfn("error: invalid %s '%s' (expected a finite number)", label, raw);
+		return server::TOOL_BAD_ARGS~;
+	}
+	return parsed;
 }
 
 fn float? parse_positive_float(String raw, String label) @private
@@ -367,6 +386,7 @@ fn String preview_view_name(preview::PreviewView v) @private
 		case LEFT:  return "left";
 		case TOP:   return "top";
 		case RING:  return "ring";
+		case STRIP: return "strip";
 	}
 }
 
@@ -416,6 +436,9 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	bool cam_perspective = false;
 	float cam_fov_deg = 0.0f;
 	String focus = "";
+	bool has_anim_time = false;
+	double anim_time = 0.0;
+	uint anim_frames = 8;
 
 	for (sz i = 0; i < sub_args.len; i++)
 	{
@@ -451,6 +474,28 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 			if (catch val) return 1;
 			view_str = val;
 			has_explicit_view = true;
+		}
+		else if (arg == "--time")
+		{
+			String? val = take_flag_value(sub_args, &i, "--time");
+			if (catch val) return 1;
+			double? t = parse_finite_double(val, "time");
+			if (catch t) return 1;
+			anim_time = t;
+			has_anim_time = true;
+		}
+		else if (arg == "--anim-frames")
+		{
+			String? val = take_flag_value(sub_args, &i, "--anim-frames");
+			if (catch val) return 1;
+			int? n = parse_positive_int(val, "anim-frames");
+			if (catch n) return 1;
+			if (n < 2 || n > 16)
+			{
+				io::eprintfn("error: invalid anim-frames '%s' (expected an integer in 2..16)", val);
+				return 1;
+			}
+			anim_frames = (uint)n;
 		}
 		else if (arg == "--cam-yaw")
 		{
@@ -734,7 +779,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 	PreviewView? view = preview::parse_view(view_str);
 	if (catch view)
 	{
-		io::eprintfn("error: invalid view '%s' (expected quad, iso, front, back, right, left, top, or ring)", view_str);
+		io::eprintfn("error: invalid view '%s' (expected quad, iso, front, back, right, left, top, ring, or strip)", view_str);
 		return 1;
 	}
 	foreach (&spec : previews)
@@ -988,6 +1033,9 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @privat
 					.cam_perspective = cam_perspective,
 					.cam_fov_deg = cam_fov_deg,
 					.focus = focus,
+					.anim_time = anim_time,
+					.has_anim_time = has_anim_time,
+					.anim_frames = anim_frames,
 				}
 			))
 			{

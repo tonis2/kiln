@@ -11,7 +11,7 @@ import std::collections::map;
 import std::math;
 import kiln::kmath;
 
-excuse PART_NOT_FOUND, GROUP_NOT_FOUND, MATERIAL_NOT_FOUND;
+excuse PART_NOT_FOUND, GROUP_NOT_FOUND, MATERIAL_NOT_FOUND, ANIMATION_NOT_FOUND;
 
 <* Default neutral light-grey sRGB base color for untextured geometry. *>
 const Vec4f DEFAULT_BASE_COLOR = { 0.78f, 0.78f, 0.80f, 1.0f };
@@ -423,6 +423,7 @@ struct Scene
 	HashMap {String, sz} part_map;      // part name -> index in `parts`
 	List {SceneNamedGroup} groups;      // insertion-ordered root hierarchical groups
 	HashMap {String, sz} group_map;     // group name -> index in `groups`
+	List {AnimClip} animations;         // insertion-ordered animation clips
 	String last_part;                   // most recently created/modified part or group name (owned)
 	bool default_smooth;                // scene-wide default shading
 	float default_smooth_angle;         // scene-wide default crease angle in degrees
@@ -479,6 +480,7 @@ fn void Scene.init(&self, Allocator allocator)
 	self.part_map.init(allocator);
 	self.groups.init(allocator);
 	self.group_map.init(allocator);
+	self.animations.init(allocator);
 	self.default_smooth = true;
 	self.default_smooth_angle = 35.0f;
 	self.default_pivot = ORIGIN;
@@ -512,6 +514,9 @@ fn void Scene.free(&self)
 	self.groups.free();
 	self.group_map.free();
 
+	foreach (&a : self.animations) a.free();
+	self.animations.free();
+
 	if (self.last_part.len > 0) alloc::free(self.allocator, self.last_part);
 	self.last_part = "";
 }
@@ -532,6 +537,7 @@ fn Scene Scene.clone(&self, Allocator allocator)
 	copy.part_map.init(allocator);
 	copy.groups.init(allocator, self.groups.len());
 	copy.group_map.init(allocator);
+	copy.animations.init(allocator, self.animations.len());
 	copy.default_smooth = self.default_smooth;
 	copy.default_smooth_angle = self.default_smooth_angle;
 	copy.default_pivot = self.default_pivot;
@@ -577,6 +583,11 @@ fn Scene Scene.clone(&self, Allocator allocator)
 		};
 		copy.groups.push(dg);
 		copy.group_map[dg.name] = i;
+	}
+
+	foreach (&a : self.animations)
+	{
+		copy.animations.push(a.clone(allocator));
 	}
 
 	return copy;
@@ -978,4 +989,54 @@ fn Aabb3d Scene.aabb(&self)
 		box.merge(g.group.aabb());
 	}
 	return box;
+}
+
+<*
+ Insert or replace an animation clip by name, taking ownership of `clip`.
+
+ Moves directly when `clip.allocator == self.allocator`; otherwise clones onto `self.allocator`
+ and frees `clip`. Callers must not call `clip.free()` afterwards.
+
+ @param [&inout] self : "Target scene"
+ @param clip : "Owned animation clip moved into the scene"
+ @require self.allocator != null : "Scene not initialized"
+ @require clip.name.len > 0 : "Animation clip name cannot be empty"
+*>
+fn void Scene.add_animation(&self, AnimClip clip)
+{
+	AnimClip owned = clip;
+	if (clip.allocator != self.allocator)
+	{
+		owned = clip.clone(self.allocator);
+		clip.free();
+	}
+
+	foreach (i, &existing : self.animations)
+	{
+		if (existing.name == owned.name)
+		{
+			existing.free();
+			self.animations[i] = owned;
+			return;
+		}
+	}
+	self.animations.push(owned);
+}
+
+<*
+ Look up a named animation clip, returning a borrowed pointer invalid after scene mutations.
+
+ @param [&inout] self : "Scene to search"
+ @param name : "Animation clip name"
+
+ @return "Borrowed pointer to the animation clip"
+ @return? ANIMATION_NOT_FOUND
+*>
+fn AnimClip*? Scene.find_animation(&self, String name)
+{
+	foreach (i, &a : self.animations)
+	{
+		if (a.name == name) return self.animations.get_ref(i);
+	}
+	return ANIMATION_NOT_FOUND~;
 }

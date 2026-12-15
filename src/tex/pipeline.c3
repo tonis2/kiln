@@ -538,13 +538,40 @@ fn void SharedOccluder.free(&self)
 	}
 }
 
+fn bool prog_is_flipbook(TexProgram* prog) @local @inline
+{
+	return prog != null && (prog.flipbook_cols > 1 || prog.flipbook_rows > 1);
+}
+
+fn bool prog_is_tileable_or_flipbook(TexProgram* prog) @local @inline
+{
+	return prog != null && (prog.tileable || prog_is_flipbook(prog));
+}
+
+fn BakedPbrTextures synthesize_tileable_or_flipbook(
+	TexProgram* prog_ptr,
+	uint tile_res,
+	SynthOptions synth,
+	Allocator allocator) @local
+{
+	if (prog_ptr.direct.enabled) return synthesize_direct_pbr(prog_ptr, allocator);
+	if (prog_is_flipbook(prog_ptr))
+	{
+		uint cols = math::max(prog_ptr.flipbook_cols, 1u);
+		uint rows = math::max(prog_ptr.flipbook_rows, 1u);
+		return synthesize_flipbook_pbr(
+			prog_ptr, tile_res, cols, rows, prog_ptr.flipbook_loop, synth, allocator);
+	}
+	return synthesize_tileable_pbr(prog_ptr, tile_res, synth, allocator);
+}
+
 fn bool is_material_tileable(
 	mesh::MatId mid,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts) @local
 {
-	if (opts.override_shader != null) return opts.override_shader.tileable;
-	if (shaders != null && shaders.has_key(mid)) return shaders.get_ref(mid)!!.tileable;
+	if (opts.override_shader != null) return prog_is_tileable_or_flipbook(opts.override_shader);
+	if (shaders != null && shaders.has_key(mid)) return prog_is_tileable_or_flipbook(shaders.get_ref(mid)!!);
 	return false;
 }
 
@@ -586,12 +613,12 @@ fn void apply_tileable_box_uvs(
 	sz total_corners = m.face_verts.len();
 	if (total_corners == 0 || m.faces.len() == 0) return;
 
-	if (m.uvs.len() != total_corners)
-	{
-		m.uvs.clear();
-		m.uvs.reserve(total_corners);
-		for (sz i = 0; i < total_corners; i++) m.uvs.push({ 0.0f, 0.0f });
-	}
+	bool had_uvs = m.uvs.len() == total_corners;
+	if (had_uvs) return;
+
+	m.uvs.clear();
+	m.uvs.reserve(total_corners);
+	for (sz i = 0; i < total_corners; i++) m.uvs.push({ 0.0f, 0.0f });
 
 	for (sz fi = 0; fi < m.faces.len(); fi++)
 	{
@@ -1186,7 +1213,7 @@ fn BakedPart? bake_one_mesh(
 				scene, mid, shaders, opts, &flat_prog, &owns_flat, allocator);
 			if (prog_ptr == null) continue;
 
-			if (prog_ptr.tileable)
+			if (prog_is_tileable_or_flipbook(prog_ptr))
 			{
 				if (prog_ptr.direct.enabled && baked != null)
 				{
@@ -1196,9 +1223,7 @@ fn BakedPart? bake_one_mesh(
 					}
 					continue;
 				}
-				BakedPbrTextures textures = prog_ptr.direct.enabled
-					? synthesize_direct_pbr(prog_ptr, allocator)
-					: synthesize_tileable_pbr(prog_ptr, tile_res, opts.synth, allocator);
+				BakedPbrTextures textures = synthesize_tileable_or_flipbook(prog_ptr, tile_res, opts.synth, allocator);
 				out.mat_ids.push(mid);
 				out.textures.push(textures);
 				continue;
@@ -1244,7 +1269,7 @@ fn BakedPart? bake_one_mesh(
 		if (opts.override_shader != null)
 		{
 			any_material_active = true;
-			if (!opts.override_shader.tileable)
+			if (!prog_is_tileable_or_flipbook(opts.override_shader))
 			{
 				any_non_tileable = true;
 				if (opts.override_shader.uses_thickness) need_thickness = true;
@@ -1254,7 +1279,7 @@ fn BakedPart? bake_one_mesh(
 		{
 			any_material_active = true;
 			TexProgram* sh = shaders.get_ref(mid)!!;
-			if (!sh.tileable)
+			if (!prog_is_tileable_or_flipbook(sh))
 			{
 				any_non_tileable = true;
 				if (sh.uses_thickness) need_thickness = true;
@@ -1304,7 +1329,7 @@ fn BakedPart? bake_one_mesh(
 			scene, mid, shaders, opts, &flat_prog, &owns_flat, allocator);
 		if (prog_ptr == null) continue;
 
-		if (prog_ptr.tileable && prog_ptr.direct.enabled && baked != null)
+		if (prog_is_tileable_or_flipbook(prog_ptr) && prog_ptr.direct.enabled && baked != null)
 		{
 			if (!baked.shared_materials.has_key(mid))
 			{
@@ -1313,8 +1338,8 @@ fn BakedPart? bake_one_mesh(
 			continue;
 		}
 
-		BakedPbrTextures textures = prog_ptr.tileable
-			? (prog_ptr.direct.enabled ? synthesize_direct_pbr(prog_ptr, allocator) : synthesize_tileable_pbr(prog_ptr, tile_res, opts.synth, allocator))
+		BakedPbrTextures textures = prog_is_tileable_or_flipbook(prog_ptr)
+			? synthesize_tileable_or_flipbook(prog_ptr, tile_res, opts.synth, allocator)
 			: synthesize_pbr(maps_ptr, prog_ptr, opts.synth, allocator, tx_ptr);
 		out.mat_ids.push(mid);
 		out.textures.push(textures);

@@ -2,7 +2,7 @@
  Progressive, token-efficient `.kiln` language documentation for AI agents.
 
  Agents request only the topic they need (`core`, `modeling`, `booleans`, `sculpt`, `selectors`,
- `curves`, `deform`, `materials`, `tex_nodes`, `presets`, `uv`, `expressions`, `mcp`) rather than
+ `curves`, `deform`, `materials`, `tex_nodes`, `presets`, `uv`, `vfx`, `expressions`, `mcp`) rather than
  loading the entire reference up front.
 *>
 module kiln::lang;
@@ -32,7 +32,7 @@ Leading '|' continues a pipe chain. Newlines ignored inside (...) and [...].
   posts   = [post() | move(x, 0, 0) for x in range(-2, 3) if x != 0]
   flange  = plate | cut(cyl(0.08, 0.5), at=[(cos(rad(i*60))*0.5, 0, sin(rad(i*60))*0.5) for i in range(6)])
 
-Topics: core (default), modeling, booleans, sculpt, selectors, curves, deform, materials, tex_nodes, presets, uv, expressions, mcp.`;
+Topics: core (default), modeling, booleans, sculpt, selectors, curves, deform, materials, tex_nodes, presets, uv, vfx, expressions, mcp.`;
 
 const String SPEC_MODELING =
 `# .kiln Modeling Reference
@@ -45,6 +45,7 @@ Double-precision geometry; keeps watertight outward CCW winding.
   sphere(r, segs=24, rings=16) / icosphere(r, subdiv=2)
   torus(major, minor, major_segs=32, minor_segs=16, axis=y)
   plane(w, d, segs_x=1, segs_z=1) # open XZ quad grid
+  vfx_{ribbon,slash,cone,ring,dome,billboard}(...) # UV-mapped VFX (see "vfx")
   load(path, scale=1, weld=true, center=false, ground=false, groups_as_tags=true, node="") # .obj/.glb/.gltf (import_mesh alias)
   transfer_tags(source, max_dist=0, normalize_bounds=true) # copy RegionId tags from source mesh/part
 
@@ -228,7 +229,7 @@ material hull = preset("painted_metal", color="#3a4c5e", wear=.6, grime=.3)
 ## Base Stages
 pbr(color,rough=,metal=,height=,bump=,normal=,normal_flip_y=,alpha=,ao=,emissive=,emissive_strength=,sheen=,sheen_rough=,
   clearcoat=,clearcoat_rough=,clearcoat_bump=,anisotropy=,anisotropy_rot=,specular=,specular_color=,
-  transmission=,thickness=,attenuation_color=,attenuation_dist=,dispersion=,ior=1.5,unlit=false,double_sided=,seed=,ktx="auto|uastc|etc1s")
+  transmission=,thickness=,attenuation_color=,attenuation_dist=,dispersion=,ior=1.5,unlit=false,double_sided=,seed=,flipbook=,flipbook_loop=,ktx="auto|uastc|etc1s")
 preset(name,color=,rust=,wear=,grime=,scratches=,scale=,seed=,ktx=) # see "presets"
 load_mat(path,albedo=,normal=,orm=,rough=,metal=,ao=,height=,emissive=,tint=,layer=0,mode="uv|triplanar",
   uv_scale=,uv_offset=,uv_rot=,normal_flip_y=,normal_strength=1,bump_distance=0,bump_strength=1,double_sided=,tileable=true,ktx=)
@@ -251,7 +252,7 @@ volume(thickness=.1,attenuation_color=,attenuation_dist=,dispersion=,mask=)
 ior(val) | dispersion(val) | unlit(b=true) | double_sided(b=true)
 
 ## Context, Noises & 3D Masks
-Vars: x,y,z,bx,by,bz,nx,ny,nz,bent_nx/ny/nz,ao,thickness,edge_wear(wear),cavity,curvature(curv),u,v
+Vars: x,y,z,bx,by,bz,nx,ny,nz,bent_nx/ny/nz,ao,thickness,edge_wear(wear),cavity,curvature(curv),u,v,time
 Math: sin,cos,abs,sqrt,floor,ceil,fract,pow,min,max,step,clamp,lerp/mix,smoothstep
 Noises: perlin(s),fbm(s,oct=4),ridged(s,oct=4),warped(s,warp=.65),worley(s),worley_edge(s),cell_id(s=4),drips(s=4,length=1),brushed(sx,sy,sz),scratches(s,..),fibers(s,..)
 Masks: mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0),mask_capsule(a=,b=,r=.1,soft=.35,mirror_x=0)
@@ -333,7 +334,7 @@ Auto-unwrapped on bake if UVs are absent; use UV ops for explicit control.
   ao_samples  Contact AO samples/texel (default 32; 0 disables)
   ao_in_albedo Dielectric crevice AO darkening in albedo (0..1; default .30)
   channel     shaded|clay|albedo|normal|roughness|metallic|ao|uv
-  view        quad|iso|front|back|right|left|top|ring (8-angle 360 sheet)
+  view        quad|iso|front|back|right|left|top|ring|strip (--anim-frames N, --time T)
   camera      cam_{yaw,pitch,zoom,dist,pos,target,perspective,fov}, focus (CLI --cam-* / --focus)
   maps_dir    Write albedo.png, orm.png, normal.png, emissive.png
   preset      Global smart material preset override
@@ -364,7 +365,7 @@ const String SPEC_EXPRESSIONS =
 const String SPEC_MCP =
 `# .kiln MCP Agent Workflow
 1. Discover: inspect(topic="core"), or "modeling", "booleans", "sculpt", "selectors",
-   "curves", "deform", "materials", "tex_nodes", "presets", "uv", "expressions".
+   "curves", "deform", "materials", "tex_nodes", "presets", "uv", "vfx", "expressions".
 2. Build: eval .kiln scripts/statements (import "std/..."); errors roll back atomically.
 3. Verify: inspect returns bounds, UV metrics, grounded/supported, render_verts/acmr,
    budget summary; pass lint=true for contacts (contact|intersecting|near_gap) and issues.
@@ -373,13 +374,42 @@ const String SPEC_MCP =
 5. Export: checkpoint before edits; export .glb with bake_res, atlas, lods (2..8), lod_ratio,
    cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, collider.`;
 
+const String SPEC_VFX =
+`# .kiln VFX Geometry, Procedural Flipbooks & Animation DSL
+UV-mapped open shells, procedural unlit/alpha shaders, and glTF node + KHR_animation_pointer tracks.
+
+## VFX Geometry Builtins (continuous [0, 1]^2 UVs, Y-up)
+  vfx_ribbon(points, width=0.2, twist=0, taper=0, segs=0) # parallel-transport strip along [(x,y,z),...]
+  vfx_slash(radius=1, arc=150, width=0.35, tilt=0, taper=0.85, segs=32) # r=, arc_deg=, tilt_deg= aliases
+  vfx_cone(r_bot=0.15, r_top=0.8, h=1.5, twist=0, segs=24, rings=8) # height=, twist_deg= aliases
+  vfx_ring(r_inner=0.4, r_outer=1, dome_h=0, segs=32, rings=1) # radial_rings= alias
+  vfx_dome(r=1, height_frac=0.5, segs=24, rings=12) # radius= alias; 0.5=hemi, 1.0=sphere on y=0
+  vfx_billboard(w=1, h=1) # width=, height= aliases; 1-arg vfx_billboard(s) for sxs quad
+
+## Procedural VFX Materials & Stdlib (std/vfx.kiln)
+  pbr(..., unlit=true, double_sided=true, tileable=true, flipbook=(cols, rows), flipbook_loop=false)
+  time         Built-in [0, 1] scalar uniform inside material { ... } across flipbook frames
+  Shaders:     vfx_{fire,arcane,lightning,slash,rune_ring,explosion_flipbook}_mat(...)
+  Spell mesh:  vfx_spell_{vortex,slash,shockwave}(...)
+
+## Animation DSL (keys = [(t, value), ...], interp="linear|step")
+  Node TRS:    anim_pos(target, keys), anim_rot(target, keys) [deg; auto 120-deg spin split], anim_scale(target, keys) [s|(sx,sy,sz)]
+  Material:    anim_uv_offset(mat, keys), anim_uv_scale(mat, keys), anim_uv_rot(mat, keys) [deg]
+               anim_alpha(mat, keys), anim_color(mat, keys), anim_emissive(mat, keys), anim_emissive_color(mat, keys)
+  Clips:       anim(name, channels, duration=0, loop=true)
+               anim_flipbook(name, mat, cols=4, rows=4, duration=1, loop=true, channels=[])
+
+## Preview & glTF Export
+  Preview:     --view strip --anim-frames 8 (contact sheet) | --time T (single frame)
+  Export:      .glb emits standard TRS + KHR_animation_pointer tracks and kiln_vfx material extras.`;
+
 const String SPEC_UNKNOWN =
-`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, expressions, mcp.`;
+`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, vfx (aliases anim, animation), expressions, mcp.`;
 
 <*
  Return concise `.kiln` reference documentation for a progressive disclosure topic.
 
- @param [in] topic : "Topic name ('', 'core', 'modeling', 'booleans', 'csg', 'sculpt', 'sdf', 'decimate', 'selectors', 'curves', 'deform', 'materials', 'tex_nodes', 'nodes', 'tex_graph', 'graph', 'presets', 'uv', 'expressions', 'mcp')"
+ @param [in] topic : "Topic name ('', 'core', 'modeling', 'booleans', 'csg', 'sculpt', 'sdf', 'decimate', 'selectors', 'curves', 'deform', 'materials', 'tex_nodes', 'nodes', 'tex_graph', 'graph', 'presets', 'uv', 'vfx', 'anim', 'animation', 'expressions', 'mcp')"
 
  @return "Static reference text (borrowed; do not free)"
 *>
@@ -405,6 +435,9 @@ fn String get_spec(String topic = "")
 		case "graph":       return SPEC_TEX_NODES;
 		case "presets":     return SPEC_PRESETS;
 		case "uv":          return SPEC_UV;
+		case "vfx":
+		case "anim":
+		case "animation":   return SPEC_VFX;
 		case "expressions": return SPEC_EXPRESSIONS;
 		case "mcp":         return SPEC_MCP;
 		default:            return SPEC_UNKNOWN;
