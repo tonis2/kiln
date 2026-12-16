@@ -168,8 +168,8 @@ jobs:
             exit 1; }
           rm -f help.log
 
-          ./${{ matrix.exe }} inspect examples/crate.kiln --lint
-          ./${{ matrix.exe }} bake examples/crate.kiln --out smoke_ktx2.glb --res 64 --textures ktx2
+          ./${{ matrix.exe }} inspect examples/treasure_chest.kiln --lint
+          ./${{ matrix.exe }} bake examples/treasure_chest.kiln --out smoke_ktx2.glb --res 64 --textures ktx2
           test -s smoke_ktx2.glb || { echo "::error::smoke_ktx2.glb was not written"; exit 1; }
           rm -f smoke_ktx2.glb
 
