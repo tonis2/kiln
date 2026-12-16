@@ -177,12 +177,20 @@ fn StmtId? Parser.parse_assign_or_expr_stmt(&self)
 	});
 }
 
-fn ExprId? Parser.parse_rhs_or_block(&self, String eq_msg)
+fn ExprId? Parser.parse_rhs_or_block(&self, String eq_msg, bool allow_no_result = false)
 {
-	if (self.current().kind == LBRACE) return self.parse_block_expr();
+	if (self.current().kind == LBRACE) return self.parse_pipe_tail(self.parse_block_expr(allow_no_result)!);
 	self.expect(EQ, eq_msg)!;
 	self.skip_newlines();
 	return self.parse_expr();
+}
+
+fn bool Parser.is_anim_decl(&self)
+{
+	return self.current().kind == IDENT
+		&& self.current().lexeme == "anim"
+		&& self.peek_at(1).kind == IDENT
+		&& (self.peek_at(2).kind == EQ || self.peek_at(2).kind == LBRACE);
 }
 
 fn StmtId? Parser.parse_stmt(&self)
@@ -191,6 +199,7 @@ fn StmtId? Parser.parse_stmt(&self)
 	if (tok.kind == KW_DEF) return self.parse_def_stmt();
 	if (tok.kind == KW_IMPORT) return self.parse_import_stmt();
 	if (tok.kind == KW_MATERIAL && self.peek_at(1).kind != LPAREN) return self.parse_material_stmt();
+	if (self.is_anim_decl()) return self.parse_anim_stmt();
 	return self.parse_assign_or_expr_stmt();
 }
 
@@ -216,6 +225,19 @@ fn StmtId? Parser.parse_material_stmt(&self)
 		.line = kw.line,
 		.col = kw.col,
 		.material = { .name = name.lexeme, .value = val },
+	});
+}
+
+fn StmtId? Parser.parse_anim_stmt(&self)
+{
+	Token kw = self.advance();
+	Token name = self.expect(IDENT, "Expected animation name after 'anim'")!;
+	ExprId val = self.parse_rhs_or_block("Expected '=' or '{' after animation name", allow_no_result: true)!;
+	return self.prog.add_stmt({
+		.kind = ANIM,
+		.line = kw.line,
+		.col = kw.col,
+		.anim = { .name = name.lexeme, .value = val },
 	});
 }
 
@@ -313,9 +335,8 @@ fn ExprId? Parser.parse_ternary(&self)
 	});
 }
 
-fn ExprId? Parser.parse_pipe(&self)
+fn ExprId? Parser.parse_pipe_tail(&self, ExprId left)
 {
-	ExprId left = self.parse_or()!;
 	while (true)
 	{
 		// Multi-line pipe continuation: peek past any newlines (and skipped comment lines) for `|`.
@@ -336,6 +357,12 @@ fn ExprId? Parser.parse_pipe(&self)
 		});
 	}
 	return left;
+}
+
+fn ExprId? Parser.parse_pipe(&self)
+{
+	ExprId left = self.parse_or()!;
+	return self.parse_pipe_tail(left);
 }
 
 fn ExprId? Parser.parse_or(&self)
@@ -738,10 +765,15 @@ fn StmtId? Parser.parse_block_stmt(&self)
 		self.fail_at(tok, "Nested 'material' statements are not allowed inside a block");
 		return PARSE_ERROR~;
 	}
+	if (self.is_anim_decl())
+	{
+		self.fail_at(tok, "Nested 'anim' statements are not allowed inside a block");
+		return PARSE_ERROR~;
+	}
 	return self.parse_assign_or_expr_stmt();
 }
 
-fn ExprId? Parser.parse_block_expr(&self)
+fn ExprId? Parser.parse_block_expr(&self, bool allow_no_result = false)
 {
 	Token open = self.current();
 
@@ -802,7 +834,8 @@ fn ExprId? Parser.parse_block_expr(&self)
 
 	StmtId last_id = tmp_stmts[tmp_stmts.len() - 1];
 	Stmt* last_stmt = self.prog.stmt(last_id);
-	ExprId result_expr;
+	ExprId result_expr = NO_EXPR;
+	sz stmt_count = tmp_stmts.len() - 1;
 	if (last_stmt.kind == EXPR)
 	{
 		result_expr = last_stmt.expr.value;
@@ -810,6 +843,11 @@ fn ExprId? Parser.parse_block_expr(&self)
 	else if (last_stmt.kind == ASSIGN && last_stmt.assign.name == "out")
 	{
 		result_expr = last_stmt.assign.value;
+	}
+	else if (allow_no_result && last_stmt.kind == ASSIGN)
+	{
+		result_expr = NO_EXPR;
+		stmt_count = tmp_stmts.len();
 	}
 	else
 	{
@@ -819,7 +857,6 @@ fn ExprId? Parser.parse_block_expr(&self)
 	}
 
 	sz stmt_start = self.prog.block_stmts.len();
-	sz stmt_count = tmp_stmts.len() - 1;
 	if (stmt_count > 0)
 	{
 		self.prog.block_stmts.push_all(tmp_stmts.array_view()[0 : stmt_count]);

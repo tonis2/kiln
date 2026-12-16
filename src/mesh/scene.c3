@@ -139,12 +139,13 @@ struct GroupChild
 *>
 struct SceneGroup
 {
-	Allocator allocator;        // owner of `children`, child names, `extras`, and sub-groups
-	Vec3d translation;          // local glTF translation in meters
-	Vec4d rotation;             // local glTF unit quaternion `{ x, y, z, w }`
-	Vec3d scale;                // local glTF scale factors
-	NodeExtras extras;          // optional glTF node `extras` metadata
-	List {GroupChild} children; // insertion-ordered child meshes and nested groups
+	Allocator allocator;         // owner of `children`, child names, `extras`, `anims`, and sub-groups
+	Vec3d translation;           // local glTF translation in meters
+	Vec4d rotation;              // local glTF unit quaternion `{ x, y, z, w }`
+	Vec3d scale;                 // local glTF scale factors
+	NodeExtras extras;           // optional glTF node `extras` metadata
+	List {GroupChild} children;  // insertion-ordered child meshes and nested groups
+	List {NodeAnimBinding} anims; // declarative animation bindings attached to this group node
 }
 
 <* One named top-level group inside a `Scene`. *>
@@ -169,6 +170,7 @@ fn void SceneGroup.init(&self, Allocator allocator)
 	self.scale = { 1.0, 1.0, 1.0 };
 	self.extras.init(allocator);
 	self.children.init(allocator);
+	self.anims.init(allocator, 0);
 }
 
 <*
@@ -196,6 +198,8 @@ fn void SceneGroup.free(&self)
 			}
 		}
 		self.children.free();
+		foreach (&a : self.anims) a.free();
+		self.anims.free();
 		self.extras.free();
 	}
 	*self = {};
@@ -240,6 +244,14 @@ fn SceneGroup SceneGroup.clone(&self, Allocator allocator)
 					.kind = GROUP,
 					.group = sub_copy,
 				});
+		}
+	}
+	if (self.anims.len() > 0)
+	{
+		copy.anims.reserve(self.anims.len());
+		foreach (&a : self.anims)
+		{
+			copy.anims.push(a.clone(allocator));
 		}
 	}
 	return copy;
@@ -417,6 +429,109 @@ fn bool SceneGroup.has_geometry(&self)
 	return false;
 }
 
+<*
+ Return true if `self` has at least one animation binding attached directly to this group node.
+
+ @param [&in] self : "Group to inspect"
+
+ @return "True when `self.anims` is non-empty"
+*>
+fn bool SceneGroup.has_animations(&self) @inline => self.anims.len() > 0;
+
+<*
+ Return true if `self` or any descendant mesh/sub-group has at least one attached animation binding.
+
+ @param [&in] self : "Group to inspect recursively"
+
+ @return "True when any animation binding exists in this subtree"
+*>
+fn bool SceneGroup.has_any_animations(&self)
+{
+	if (self.anims.len() > 0) return true;
+	foreach (&c : self.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.has_animations()) return true;
+			case GROUP:
+				if (c.group != null && c.group.has_any_animations()) return true;
+		}
+	}
+	return false;
+}
+
+<*
+ Attach a declarative animation binding to `self`, taking ownership of `binding`.
+
+ Moves directly when `binding.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `binding`. Callers must not call `binding.free()` afterwards.
+
+ @param [&inout] self : "Target group"
+ @param binding : "Owned animation binding moved into `self`"
+ @require self.allocator != null : "SceneGroup not initialized"
+*>
+fn void SceneGroup.add_anim(&self, NodeAnimBinding binding)
+{
+	if (binding.allocator == self.allocator)
+	{
+		self.anims.push(binding);
+		return;
+	}
+	NodeAnimBinding owned = binding.clone(self.allocator);
+	binding.free();
+	self.anims.push(owned);
+}
+
+<* Declarative animation binding targeting a named `Scene` material. *>
+struct MatAnimEntry
+{
+	String mat_name;         // material name owned by `Scene.allocator`
+	NodeAnimBinding binding; // owned animation binding
+}
+
+<*
+ Release `mat_name` (via `allocator`) and `binding` owned by `self`.
+
+ @param [&inout] self : "Material animation entry to free"
+ @param [&inout] allocator : "Owner allocator of `mat_name`"
+*>
+fn void MatAnimEntry.free(&self, Allocator allocator)
+{
+	if (allocator != null && self.mat_name.len > 0)
+	{
+		alloc::free(allocator, self.mat_name);
+	}
+	self.binding.free();
+	*self = {};
+}
+
+<*
+ Deep-copy `self` onto `allocator`.
+
+ @param [&in] self : "Source entry"
+ @param [&inout] allocator : "Owner allocator for the copy"
+
+ @return "Independent deep copy"
+*>
+fn MatAnimEntry MatAnimEntry.clone(&self, Allocator allocator)
+{
+	return {
+		.mat_name = self.mat_name.len > 0 ? self.mat_name.copy(allocator) : "",
+		.binding = self.binding.clone(allocator),
+	};
+}
+
+<* Flipbook grid dimensions inferred for a material during `Scene.materialize_animations`. *>
+struct AnimFlipbookInfo
+{
+	int cols; // column count (`<= 0` = unknown)
+	int rows; // row count (`<= 0` = unknown)
+}
+
+<* Optional callback used by `Scene.materialize_animations` to infer flipbook grid dims from a material name. *>
+alias FlipbookLookupFn = fn AnimFlipbookInfo(void* ctx, String mat_name);
+
 <* Mutable modeling scene holding insertion-ordered parts, hierarchical groups, and materials. *>
 struct Scene
 {
@@ -428,6 +543,9 @@ struct Scene
 	List {SceneNamedGroup} groups;      // insertion-ordered root hierarchical groups
 	HashMap {String, sz} group_map;     // group name -> index in `groups`
 	List {AnimClip} animations;         // insertion-ordered animation clips
+	List {MatAnimEntry} mat_anims;      // declarative material animation bindings
+	List {SceneClipConfig} clip_configs;// explicit per-clip duration/loop overrides
+	String default_clip;                // preferred default clip name (owned, empty when unset)
 	String last_part;                   // most recently created/modified part or group name (owned)
 	bool default_smooth;                // scene-wide default shading
 	float default_smooth_angle;         // scene-wide default crease angle in degrees
@@ -485,6 +603,8 @@ fn void Scene.init(&self, Allocator allocator)
 	self.groups.init(allocator);
 	self.group_map.init(allocator);
 	self.animations.init(allocator);
+	self.mat_anims.init(allocator, 0);
+	self.clip_configs.init(allocator, 0);
 	self.default_smooth = true;
 	self.default_smooth_angle = 35.0f;
 	self.default_pivot = ORIGIN;
@@ -521,6 +641,15 @@ fn void Scene.free(&self)
 	foreach (&a : self.animations) a.free();
 	self.animations.free();
 
+	foreach (&ma : self.mat_anims) ma.free(self.allocator);
+	self.mat_anims.free();
+
+	foreach (&cc : self.clip_configs) cc.free();
+	self.clip_configs.free();
+
+	if (self.default_clip.len > 0) alloc::free(self.allocator, self.default_clip);
+	self.default_clip = "";
+
 	if (self.last_part.len > 0) alloc::free(self.allocator, self.last_part);
 	self.last_part = "";
 }
@@ -542,6 +671,9 @@ fn Scene Scene.clone(&self, Allocator allocator)
 	copy.groups.init(allocator, self.groups.len());
 	copy.group_map.init(allocator);
 	copy.animations.init(allocator, self.animations.len());
+	copy.mat_anims.init(allocator, self.mat_anims.len());
+	copy.clip_configs.init(allocator, self.clip_configs.len());
+	copy.default_clip = self.default_clip.len > 0 ? self.default_clip.copy(allocator) : "";
 	copy.default_smooth = self.default_smooth;
 	copy.default_smooth_angle = self.default_smooth_angle;
 	copy.default_pivot = self.default_pivot;
@@ -592,6 +724,16 @@ fn Scene Scene.clone(&self, Allocator allocator)
 	foreach (&a : self.animations)
 	{
 		copy.animations.push(a.clone(allocator));
+	}
+
+	foreach (&ma : self.mat_anims)
+	{
+		copy.mat_anims.push(ma.clone(allocator));
+	}
+
+	foreach (&cc : self.clip_configs)
+	{
+		copy.clip_configs.push(cc.clone(allocator));
 	}
 
 	return copy;
@@ -1057,4 +1199,585 @@ fn AnimClip*? Scene.find_animation(&self, String name)
 		if (a.name == name) return self.animations.get_ref(i);
 	}
 	return ANIMATION_NOT_FOUND~;
+}
+
+<*
+ Attach a declarative animation binding targeting material `mat_name`, taking ownership of `binding`.
+
+ Moves directly when `binding.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `binding`. Callers must not call `binding.free()` afterwards.
+
+ @param [&inout] self : "Target scene"
+ @param mat_name : "Target material name (copied)"
+ @param binding : "Owned animation binding moved into `self`"
+ @require self.allocator != null : "Scene not initialized"
+ @require mat_name.len > 0 : "Material name cannot be empty"
+*>
+fn void Scene.add_mat_anim(&self, String mat_name, NodeAnimBinding binding)
+{
+	NodeAnimBinding owned = binding;
+	if (binding.allocator != self.allocator)
+	{
+		owned = binding.clone(self.allocator);
+		binding.free();
+	}
+	self.mat_anims.push({
+		.mat_name = mat_name.copy(self.allocator),
+		.binding = owned,
+	});
+}
+
+<*
+ Store or update explicit duration and/or loop overrides for clip `name`.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Clip name (copied when inserting)"
+ @param duration : "Explicit duration in seconds (`> 0` overrides auto duration)"
+ @param has_loop : "True when `loop` explicitly overrides clip loop behavior"
+ @param loop : "Explicit loop flag applied when `has_loop` is true"
+ @require self.allocator != null : "Scene not initialized"
+ @require name.len > 0 : "Clip name cannot be empty"
+ @require math::is_finite(duration) && duration >= 0.0f : "Duration must be finite and non-negative"
+*>
+fn void Scene.set_clip_config(
+	&self,
+	String name,
+	float duration = 0.0f,
+	bool has_loop = false,
+	bool loop = true)
+{
+	foreach (&cc : self.clip_configs)
+	{
+		if (cc.name == name)
+		{
+			if (duration > 0.0f) cc.duration = duration;
+			if (has_loop)
+			{
+				cc.has_loop = true;
+				cc.loop = loop;
+			}
+			return;
+		}
+	}
+	SceneClipConfig cfg;
+	cfg.init(self.allocator, name, duration, has_loop, loop);
+	self.clip_configs.push(cfg);
+}
+
+<*
+ Set the preferred default animation clip name for preview and export (`""` clears).
+
+ @param [&inout] self : "Target scene"
+ @param name : "Preferred default clip name (copied when non-empty)"
+ @require self.allocator != null : "Scene not initialized"
+*>
+fn void Scene.set_default_clip(&self, String name)
+{
+	String next = name.len > 0 ? name.copy(self.allocator) : "";
+	if (self.default_clip.len > 0) alloc::free(self.allocator, self.default_clip);
+	self.default_clip = next;
+}
+
+<*
+ Return true if any root part, group subtree, or material in `self` has an attached animation binding.
+
+ @param [&in] self : "Scene to inspect"
+
+ @return "True when at least one declarative binding exists"
+*>
+fn bool Scene.has_any_bindings(&self)
+{
+	if (self.mat_anims.len() > 0) return true;
+	foreach (&p : self.parts)
+	{
+		if (p.mesh.has_animations()) return true;
+	}
+	foreach (&g : self.groups)
+	{
+		if (g.group.has_any_animations()) return true;
+	}
+	return false;
+}
+
+fn bool scene_group_node_has_binding(SceneGroup* grp, String rest_path) @local
+{
+	while (true)
+	{
+		if (try slash = rest_path.index_of_char('/'))
+		{
+			String seg = rest_path[:slash];
+			String tail = rest_path[slash + 1..];
+			bool found_child = false;
+			foreach (&c : grp.children)
+			{
+				if (c.kind == GROUP && c.group != null && c.name == seg)
+				{
+					grp = c.group;
+					rest_path = tail;
+					found_child = true;
+					break;
+				}
+			}
+			if (!found_child) return false;
+		}
+		else
+		{
+			foreach (&c : grp.children)
+			{
+				if (c.name != rest_path) continue;
+				switch (c.kind)
+				{
+					case MESH:  return c.mesh.has_animations();
+					case GROUP: return c.group != null && c.group.has_animations();
+				}
+			}
+			return false;
+		}
+	}
+}
+
+<*
+ Return true if the node at `node_path` (or `leaf_name` fallback) has a `NODE_*` animation
+ channel in `self.animations` or an attached declarative binding on that node.
+
+ @param [&in] self : "Scene to inspect"
+ @param node_path : "Hierarchical node path (e.g. `\"windmill/rotor\"`) or root name"
+ @param leaf_name : "Leaf node name for leaf-only channel fallback"
+
+ @return "True when the addressed node is animated"
+*>
+fn bool Scene.has_node_animation_at(&self, String node_path, String leaf_name)
+{
+	foreach (&clip : self.animations)
+	{
+		foreach (&ch : clip.channels)
+		{
+			if (ch.keys.len() == 0 || !anim_target_is_node(ch.kind)) continue;
+			if (anim_target_matches(ch.target_name, node_path, leaf_name)) return true;
+		}
+	}
+
+	if (!node_path.contains_char('/'))
+	{
+		if (try pidx = self.part_map[node_path])
+		{
+			if (self.parts[pidx].mesh.has_animations()) return true;
+		}
+		if (try gidx = self.group_map[node_path])
+		{
+			if (self.groups[gidx].group.has_animations()) return true;
+		}
+		return false;
+	}
+
+	if (try slash = node_path.index_of_char('/'))
+	{
+		String root = node_path[:slash];
+		String rest = node_path[slash + 1..];
+		if (try gidx = self.group_map[root])
+		{
+			return scene_group_node_has_binding(&self.groups[gidx].group, rest);
+		}
+	}
+	return false;
+}
+
+struct PendingAnimChannel @local
+{
+	AnimChannel ch;
+	float track_dur;
+	bool loop;
+	float delay;
+}
+
+struct PendingAnimClip @local
+{
+	String name;
+	List {PendingAnimChannel} channels;
+}
+
+fn void push_scene_anim_warning(List {String}* out, String msg) @local
+{
+	if (out == null || msg.len == 0) return;
+	foreach (prev : *out)
+	{
+		if (prev == msg) return;
+	}
+	Allocator alloc = out.is_initialized() ? out.allocator : mem;
+	if (out.allocator == null) out.init(alloc);
+	out.push(msg.copy(alloc));
+}
+
+fn void add_pending_anim_channel(
+	List {PendingAnimClip}* clips,
+	String clip_name,
+	AnimChannel ch,
+	float track_dur,
+	bool loop,
+	float delay) @local
+{
+	PendingAnimClip* target_clip = null;
+	foreach (&pc : *clips)
+	{
+		if (pc.name == clip_name)
+		{
+			target_clip = pc;
+			break;
+		}
+	}
+	if (target_clip == null)
+	{
+		List {PendingAnimChannel} chs;
+		chs.tinit(4);
+		clips.push({
+			.name = clip_name.copy(tmem),
+			.channels = chs,
+		});
+		target_clip = clips.get_ref(clips.len() - 1);
+	}
+	target_clip.channels.push({
+		.ch = ch,
+		.track_dur = track_dur,
+		.loop = loop,
+		.delay = delay,
+	});
+}
+
+fn void scene_materialize_binding(
+	Scene* self,
+	NodeAnimBinding* b,
+	String target_path,
+	bool is_node,
+	PolyMesh* mesh_ptr,
+	Vec3d rest_pos,
+	Vec4d rest_rot,
+	Vec3d rest_scale,
+	List {PendingAnimClip}* clips,
+	List {String}* warnings_out,
+	FlipbookLookupFn fb_lookup,
+	void* fb_ctx) @local
+{
+	String clip_name = b.effective_clip_name();
+	bool eff_loop = b.effective_loop();
+	AnimSpace eff_space = b.effective_space();
+	float src_dur = b.def.effective_duration();
+	if (b.def.is_flipbook && src_dur <= 0.0f) src_dur = 1.0f;
+	float track_dur = src_dur > 0.0f ? (src_dur / b.speed) : 0.0f;
+
+	bool needs_fb_synth = b.def.is_flipbook
+		&& (!b.def.has_track_kind(MAT_UV_OFFSET) || b.def.flipbook_cols <= 0 || b.def.flipbook_rows <= 0);
+	if (needs_fb_synth)
+	{
+		String mat_target = "";
+		if (!is_node)
+		{
+			mat_target = target_path;
+		}
+		else if (mesh_ptr != null && mesh_ptr.faces.len() > 0)
+		{
+			mat_target = self.material_of(mesh_ptr.faces[0].material).name;
+		}
+		if (mat_target.len > 0)
+		{
+			int cols = b.def.flipbook_cols;
+			int rows = b.def.flipbook_rows;
+			if ((cols <= 0 || rows <= 0) && fb_lookup != null)
+			{
+				AnimFlipbookInfo fb = fb_lookup(fb_ctx, mat_target);
+				if (fb.cols >= 1 && fb.rows >= 1)
+				{
+					cols = fb.cols;
+					rows = fb.rows;
+				}
+			}
+			if (cols <= 0 || rows <= 0)
+			{
+				cols = 4;
+				rows = 4;
+			}
+			cols = math::clamp(cols, 1, 64);
+			rows = math::clamp(rows, 1, 64);
+
+			AnimTrackDef fb_track;
+			fb_track.init(tmem, MAT_UV_OFFSET, STEP, STEP);
+			int total = cols * rows;
+			for (int fi = 0; fi < total; fi++)
+			{
+				int c = fi % cols;
+				int r = fi / cols;
+				float t = (float)((double)fi * (double)src_dur / (double)total);
+				fb_track.add_key(t, { (float)c / (float)cols, (float)r / (float)rows, 0.0f, 0.0f });
+			}
+			if (!eff_loop && total > 0)
+			{
+				int lc = (total - 1) % cols;
+				int lr = (total - 1) / cols;
+				fb_track.add_key(src_dur, { (float)lc / (float)cols, (float)lr / (float)rows, 0.0f, 0.0f });
+			}
+			AnimChannel fb_ch = materialize_track_channel(
+				&fb_track, mat_target, src_dur, eff_loop, b.phase, b.speed, b.delay,
+				eff_space, rest_pos, rest_rot, rest_scale, self.allocator);
+			add_pending_anim_channel(clips, clip_name, fb_ch, track_dur, eff_loop, b.delay);
+		}
+	}
+
+	foreach (&tr : b.def.tracks)
+	{
+		if (needs_fb_synth && tr.kind == MAT_UV_OFFSET) continue;
+		if (tr.keys.len() == 0) continue;
+
+		bool tr_is_node = anim_target_is_node(tr.kind);
+		if (tr_is_node && !is_node)
+		{
+			push_scene_anim_warning(
+				warnings_out,
+				string::tformat("material animation binding on '%s' ignores node transform track in clip '%s'", target_path, clip_name)
+			);
+			continue;
+		}
+		if (!tr_is_node && is_node)
+		{
+			if (mesh_ptr == null || mesh_ptr.faces.len() == 0) continue;
+			List {MatId} seen_mats;
+			seen_mats.tinit(4);
+			foreach (f : mesh_ptr.faces)
+			{
+				if (!seen_mats.contains(f.material)) seen_mats.push(f.material);
+			}
+			foreach (mid : seen_mats)
+			{
+				String mname = self.material_of(mid).name;
+				AnimChannel ch = materialize_track_channel(
+					tr, mname, src_dur, eff_loop, b.phase, b.speed, b.delay,
+					eff_space, rest_pos, rest_rot, rest_scale, self.allocator);
+				add_pending_anim_channel(clips, clip_name, ch, track_dur, eff_loop, b.delay);
+			}
+			continue;
+		}
+
+		AnimChannel ch = materialize_track_channel(
+			tr, target_path, src_dur, eff_loop, b.phase, b.speed, b.delay,
+			eff_space, rest_pos, rest_rot, rest_scale, self.allocator);
+		add_pending_anim_channel(clips, clip_name, ch, track_dur, eff_loop, b.delay);
+	}
+}
+
+fn void scene_materialize_group_bindings(
+	Scene* self,
+	String path_prefix,
+	SceneGroup* grp,
+	List {PendingAnimClip}* clips,
+	List {String}* warnings_out,
+	FlipbookLookupFn fb_lookup,
+	void* fb_ctx) @local
+{
+	foreach (&b : grp.anims)
+	{
+		scene_materialize_binding(
+			self, b, path_prefix, true, null,
+			grp.translation, grp.rotation, grp.scale,
+			clips, warnings_out, fb_lookup, fb_ctx);
+	}
+
+	Vec4d ident_rot = kmath::quat_identity();
+	Vec3d ident_scale = { 1.0, 1.0, 1.0 };
+	foreach (&c : grp.children)
+	{
+		String child_path = string::tformat("%s/%s", path_prefix, c.name);
+		switch (c.kind)
+		{
+			case MESH:
+				foreach (&b : c.mesh.anims)
+				{
+					scene_materialize_binding(
+						self, b, child_path, true, &c.mesh,
+						c.mesh.pivot, ident_rot, ident_scale,
+						clips, warnings_out, fb_lookup, fb_ctx);
+				}
+			case GROUP:
+				if (c.group != null)
+				{
+					scene_materialize_group_bindings(
+						self, child_path, c.group, clips, warnings_out, fb_lookup, fb_ctx);
+				}
+		}
+	}
+}
+
+fn void scene_finalize_clip_channels(
+	AnimClip* dst,
+	PendingAnimClip* pclip,
+	float target_dur,
+	List {String}* warnings_out) @local
+{
+	foreach (&pc : pclip.channels)
+	{
+		if (pc.loop && pc.track_dur > 1e-5f && pc.delay == 0.0f && pc.track_dur < target_dur - 1e-4f)
+		{
+			if (!tile_channel_to_duration(&pc.ch, pc.track_dur, target_dur))
+			{
+				push_scene_anim_warning(
+					warnings_out,
+					string::tformat(
+						"clip '%s' track on '%s' (%.3gs) does not evenly divide clip duration %.3gs",
+						pclip.name, pc.ch.target_name, (double)pc.track_dur, (double)target_dur
+					)
+				);
+			}
+		}
+		dst.add_channel(pc.ch);
+	}
+}
+
+fn void scene_prioritize_default_clip(Scene* self) @local
+{
+	if (self.default_clip.len == 0 || self.animations.len() <= 1) return;
+	for (sz i = 1; i < self.animations.len(); i++)
+	{
+		if (self.animations[i].name == self.default_clip)
+		{
+			AnimClip chosen = self.animations[i];
+			for (sz j = i; j > 0; j--)
+			{
+				self.animations[j] = self.animations[j - 1];
+			}
+			self.animations[0] = chosen;
+			return;
+		}
+	}
+}
+
+<*
+ Rebuild generated `self.animations` clips from all declarative bindings attached to parts,
+ hierarchical groups, and materials, preserving any manually-added clips (`generated == false`).
+
+ @param [&inout] self : "Scene to materialize animations on"
+ @param warnings_out : "Optional list receiving non-integer loop tiling warnings"
+ @param fb_lookup : "Optional callback to infer flipbook cols/rows from material programs"
+ @param fb_ctx : "Opaque context pointer forwarded to `fb_lookup`"
+ @require self.allocator != null : "Scene not initialized"
+*>
+fn void Scene.materialize_animations(
+	&self,
+	List {String}* warnings_out = null,
+	FlipbookLookupFn fb_lookup = null,
+	void* fb_ctx = null) => @pool()
+{
+	// Purge previously generated clips while keeping direct C3 API clips intact.
+	sz write = 0;
+	for (sz i = 0; i < self.animations.len(); i++)
+	{
+		if (self.animations[i].generated)
+		{
+			self.animations[i].free();
+		}
+		else
+		{
+			if (write != i) self.animations[write] = self.animations[i];
+			write++;
+		}
+	}
+	while (self.animations.len() > write) (void)self.animations.pop();
+
+	if (!self.has_any_bindings())
+	{
+		scene_prioritize_default_clip(self);
+		return;
+	}
+
+	List {PendingAnimClip} clips;
+	clips.tinit(4);
+
+	Vec4d ident_rot = kmath::quat_identity();
+	Vec3d ident_scale = { 1.0, 1.0, 1.0 };
+
+	foreach (&p : self.parts)
+	{
+		foreach (&b : p.mesh.anims)
+		{
+			scene_materialize_binding(
+				self, b, p.name, true, &p.mesh,
+				p.mesh.pivot, ident_rot, ident_scale,
+				&clips, warnings_out, fb_lookup, fb_ctx);
+		}
+	}
+
+	foreach (&g : self.groups)
+	{
+		scene_materialize_group_bindings(
+			self, g.name, &g.group, &clips, warnings_out, fb_lookup, fb_ctx);
+	}
+
+	foreach (&ma : self.mat_anims)
+	{
+		scene_materialize_binding(
+			self, &ma.binding, ma.mat_name, false, null,
+			{ 0.0, 0.0, 0.0 }, ident_rot, ident_scale,
+			&clips, warnings_out, fb_lookup, fb_ctx);
+	}
+
+	foreach (&pclip : clips)
+	{
+		if (pclip.channels.len() == 0) continue;
+
+		SceneClipConfig* cfg = null;
+		foreach (&cc : self.clip_configs)
+		{
+			if (cc.name == pclip.name)
+			{
+				cfg = cc;
+				break;
+			}
+		}
+
+		float auto_dur = 0.0f;
+		bool any_loop = false;
+		foreach (&pc : pclip.channels)
+		{
+			float end_t = pc.delay + pc.track_dur;
+			if (pc.track_dur <= 0.0f && pc.ch.keys.len() > 0)
+			{
+				end_t = math::max(end_t, pc.ch.keys[^1].time);
+			}
+			if (end_t > auto_dur) auto_dur = end_t;
+			if (pc.loop) any_loop = true;
+		}
+
+		float clip_dur = (cfg != null && cfg.duration > 0.0f) ? cfg.duration : auto_dur;
+		bool clip_loop = (cfg != null && cfg.has_loop) ? cfg.loop : any_loop;
+
+		AnimClip* existing = null;
+		foreach (&a : self.animations)
+		{
+			if (a.name == pclip.name)
+			{
+				existing = a;
+				break;
+			}
+		}
+
+		if (existing != null)
+		{
+			if (cfg != null && cfg.duration > 0.0f)
+			{
+				existing.duration = cfg.duration;
+			}
+			else if (existing.duration <= 0.0f && clip_dur > 0.0f)
+			{
+				existing.duration = clip_dur;
+			}
+			if (cfg != null && cfg.has_loop) existing.loop = cfg.loop;
+			float target_dur = math::max(clip_dur, existing.effective_duration());
+			scene_finalize_clip_channels(existing, pclip, target_dur, warnings_out);
+			continue;
+		}
+
+		AnimClip clip;
+		clip.init(self.allocator, pclip.name, clip_dur, clip_loop);
+		clip.generated = true;
+		scene_finalize_clip_channels(&clip, pclip, clip_dur, warnings_out);
+		self.animations.push(clip);
+	}
+
+	scene_prioritize_default_clip(self);
 }

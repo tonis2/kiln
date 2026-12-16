@@ -754,6 +754,51 @@ fn MatId EvalCtx.upsert_inline_tex_material(&self, tex::TexProgram tp) => @pool(
 	return id;
 }
 
+fn ExprId unwrap_trailing_anim_pipes(Program* prog, ExprId root, List {ExprId}* trailing_calls) @local
+{
+	ExprId cur_id = root;
+	while (true)
+	{
+		Expr* cur = prog.expr(cur_id);
+		if (cur.kind != PIPE) break;
+		Expr* rhs = prog.expr(cur.pipe.right);
+		if (rhs.kind != CALL || rhs.call.callee != "anim") break;
+		trailing_calls.push(cur.pipe.right);
+		cur_id = cur.pipe.left;
+	}
+	return cur_id;
+}
+
+fn void EvalCtx.flush_pending_mat_anims(&self, Value* mat_val, String mat_name)
+{
+	if (mat_val == null || mat_val.pending_mat_anims == null || mat_name.len == 0) return;
+	foreach (&b : *mat_val.pending_mat_anims)
+	{
+		self.ev.scene.add_mat_anim(mat_name, b.clone(self.ev.allocator));
+		b.free();
+	}
+	mat_val.pending_mat_anims.free();
+	alloc::free(mat_val.allocator, mat_val.pending_mat_anims);
+	mat_val.pending_mat_anims = null;
+}
+
+fn void? EvalCtx.apply_trailing_anim_pipes(
+	&self,
+	Program* prog,
+	Value* mat_val,
+	ExprId[] trailing_calls,
+	String registered_name)
+{
+	foreach_r (call_eid : trailing_calls)
+	{
+		Expr call_e = *prog.expr(call_eid);
+		Value next = self.eval_call(prog, call_e, mat_val)!;
+		mat_val.free();
+		*mat_val = next;
+	}
+	self.flush_pending_mat_anims(mat_val, registered_name);
+}
+
 fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 {
 	tex::TexBinding[] bindings = self.collect_tex_bindings(tmem);
@@ -762,9 +807,13 @@ fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 	DString tex_err;
 	tex_err.tinit();
 
+	List {ExprId} trailing_anim_calls;
+	trailing_anim_calls.tinit(4);
+	ExprId core_expr = unwrap_trailing_anim_pipes(prog, stmt.material.value, &trailing_anim_calls);
+
 	// Preserve all flat material fields (including `double_sided`) when aliasing a flat material variable directly (`material b = a`).
 	bool preserve_flat_alias = false;
-	Expr* root_e = prog.expr(stmt.material.value);
+	Expr* root_e = prog.expr(core_expr);
 	if (root_e.kind == IDENT && self.has_bound_ident(root_e.name))
 	{
 		foreach (&mat : materials)
@@ -781,7 +830,7 @@ fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 	{
 		tex::TexProgram? compiled = tex::compile_tex_program(
 			prog,
-			stmt.material.value,
+			core_expr,
 			bindings,
 			self.ev.allocator,
 			&tex_err,
@@ -795,12 +844,17 @@ fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 			MaterialDef def = material_def_from_tex_program(stmt.material.name, &tp);
 			MatId id = self.ev.scene.upsert_material(def);
 			tex_map_set(&self.ev.tex_programs, id, tp);
-			var_map_set(&self.ev.vars, stmt.material.name, val_mat(def, self.ev.allocator));
+			Value mat_val = val_mat(def, self.ev.allocator);
+			defer mat_val.free();
+			self.apply_trailing_anim_pipes(prog, &mat_val, trailing_anim_calls.array_view(), stmt.material.name)!;
+			Value moved = mat_val;
+			mat_val = {};
+			var_map_set(&self.ev.vars, stmt.material.name, moved);
 			return;
 		}
 	}
 
-	if (expr_uses_tex_pipe_ops(prog, stmt.material.value))
+	if (expr_uses_tex_pipe_ops(prog, core_expr))
 	{
 		if (tex_err.len() > 0)
 		{
@@ -814,10 +868,10 @@ fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 		return EVAL_ERROR~;
 	}
 
-	Value? val = self.eval_expr(prog, stmt.material.value);
+	Value? val = self.eval_expr(prog, core_expr);
 	if (catch err = val)
 	{
-		if (expr_starts_with_tex_base(prog, stmt.material.value, materials, macros) && tex_err.len() > 0)
+		if (expr_starts_with_tex_base(prog, core_expr, materials, macros) && tex_err.len() > 0)
 		{
 			self.ev.err_buf.clear();
 			self.ev.err_buf.append_string(tex_err.str_view());
@@ -836,7 +890,13 @@ fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 	def.name = stmt.material.name;
 	MatId id = self.ev.scene.upsert_material(def);
 	tex_map_remove(&self.ev.tex_programs, id);
-	var_map_set(&self.ev.vars, stmt.material.name, val_mat(def, self.ev.allocator));
+	self.flush_pending_mat_anims(&val, stmt.material.name);
+	Value mat_val = val_mat(def, self.ev.allocator);
+	defer mat_val.free();
+	self.apply_trailing_anim_pipes(prog, &mat_val, trailing_anim_calls.array_view(), stmt.material.name)!;
+	Value moved = mat_val;
+	mat_val = {};
+	var_map_set(&self.ev.vars, stmt.material.name, moved);
 }
 
 // --- Material constructors & focused modifier handlers ---
@@ -1312,6 +1372,7 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 	defer first_val.free();
 	Value* pre_first = null;
 	CallArg[] rest = args;
+	List {mesh::NodeAnimBinding}* pending_anims = null;
 
 	if (piped != null)
 	{
@@ -1322,6 +1383,7 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 		}
 		mat = *piped.mat;
 		mat.name = {};
+		pending_anims = piped.pending_mat_anims;
 	}
 	else if (args.len > 0 && args[0].name.len == 0)
 	{
@@ -1330,7 +1392,7 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 		{
 			mat = *first_val.mat;
 			mat.name = {};
-			first_val.free();
+			pending_anims = first_val.pending_mat_anims;
 			rest = args[1..];
 		}
 		else
@@ -1339,20 +1401,26 @@ fn Value? EvalCtx.eval_material_builtin(&self, Program* prog, Expr e, CallArg[] 
 		}
 	}
 
+	Value out;
 	switch (name)
 	{
-		case "emissive":     return self.eval_mat_mod_emissive(prog, e, mat, rest, pre_first);
-		case "sheen":        return self.eval_mat_mod_sheen(prog, e, mat, rest, pre_first);
-		case "clearcoat":    return self.eval_mat_mod_clearcoat(prog, mat, rest, pre_first);
+		case "emissive":     out = self.eval_mat_mod_emissive(prog, e, mat, rest, pre_first)!;
+		case "sheen":        out = self.eval_mat_mod_sheen(prog, e, mat, rest, pre_first)!;
+		case "clearcoat":    out = self.eval_mat_mod_clearcoat(prog, mat, rest, pre_first)!;
 		case "ior":
-		case "dispersion":   return self.eval_mat_mod_single_kw(prog, e, name, mat, rest, pre_first);
-		case "unlit":        return self.eval_mat_mod_unlit(prog, e, mat, rest, pre_first);
-		case "anisotropy":   return self.eval_mat_mod_anisotropy(prog, mat, rest, pre_first);
-		case "specular":     return self.eval_mat_mod_specular(prog, mat, rest, pre_first);
-		case "transmission": return self.eval_mat_mod_transmission(prog, mat, rest, pre_first);
-		case "volume":       return self.eval_mat_mod_volume(prog, mat, rest, pre_first);
-		default:             return self.eval_mat_mod_simple(prog, e, name, mat, rest, pre_first);
+		case "dispersion":   out = self.eval_mat_mod_single_kw(prog, e, name, mat, rest, pre_first)!;
+		case "unlit":        out = self.eval_mat_mod_unlit(prog, e, mat, rest, pre_first)!;
+		case "anisotropy":   out = self.eval_mat_mod_anisotropy(prog, mat, rest, pre_first)!;
+		case "specular":     out = self.eval_mat_mod_specular(prog, mat, rest, pre_first)!;
+		case "transmission": out = self.eval_mat_mod_transmission(prog, mat, rest, pre_first)!;
+		case "volume":       out = self.eval_mat_mod_volume(prog, mat, rest, pre_first)!;
+		default:             out = self.eval_mat_mod_simple(prog, e, name, mat, rest, pre_first)!;
 	}
+	if (pending_anims != null)
+	{
+		out.pending_mat_anims = clone_pending_mat_anims(pending_anims, self.ev.allocator);
+	}
+	return out;
 }
 
 // --- Inline material registration & color / mat operators ---
@@ -1468,7 +1536,9 @@ fn Value? EvalCtx.eval_color_builtin(&self, Program* prog, Expr e, CallArg[] arg
 			MaterialDef mat = *piped.mat;
 			mat.name = {};
 			mat.base_color = rgba;
-			return val_mat(mat, self.ev.allocator);
+			Value out = val_mat(mat, self.ev.allocator);
+			out.pending_mat_anims = clone_pending_mat_anims(piped.pending_mat_anims, self.ev.allocator);
+			return out;
 		}
 		self.set_error(e.line, e.col, "color() pipe target must be a mesh or material");
 		return EVAL_ERROR~;
@@ -1495,7 +1565,9 @@ fn Value? EvalCtx.eval_color_builtin(&self, Program* prog, Expr e, CallArg[] arg
 		MaterialDef mat = *first.mat;
 		mat.name = {};
 		mat.base_color = rgba;
-		return val_mat(mat, self.ev.allocator);
+		Value out = val_mat(mat, self.ev.allocator);
+		out.pending_mat_anims = clone_pending_mat_anims(first.pending_mat_anims, self.ev.allocator);
+		return out;
 	}
 
 	Vec4f rgba = self.parse_color_args(prog, args, eval_first ? &first : null, e.line, e.col)!;
@@ -1604,14 +1676,21 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 	defer tex_err.free();
 	bool tried_tex = false;
 
+	List {ExprId} trailing_anim_calls;
+	trailing_anim_calls.init(self.ev.allocator);
+	defer trailing_anim_calls.free();
+	ExprId core_pos_expr = has_first_pos
+		? unwrap_trailing_anim_pipes(prog, first_pos_expr, &trailing_anim_calls)
+		: NO_EXPR;
+
 	bool should_try_inline_tex = false;
-	if (has_first_pos && !has_overrides && prog.expr(first_pos_expr).kind != IDENT)
+	if (has_first_pos && !has_overrides && prog.expr(core_pos_expr).kind != IDENT)
 	{
 		@pool()
 		{
 			tex::TexMacroBinding[] macros = self.collect_tex_macros(tmem);
 			tex::TexMaterialBinding[] materials = self.collect_tex_materials(tmem);
-			should_try_inline_tex = expr_starts_with_tex_base(prog, first_pos_expr, materials, macros);
+			should_try_inline_tex = expr_starts_with_tex_base(prog, core_pos_expr, materials, macros);
 		};
 	}
 
@@ -1619,8 +1698,15 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 	{
 		tried_tex = true;
 		MatId tex_mat_id = 0;
-		if (self.try_compile_inline_tex_mat(prog, first_pos_expr, first_pos_line, first_pos_col, &tex_mat_id, &tex_err)!)
+		if (self.try_compile_inline_tex_mat(prog, core_pos_expr, first_pos_line, first_pos_col, &tex_mat_id, &tex_err)!)
 		{
+			if (trailing_anim_calls.len() > 0)
+			{
+				MaterialDef reg_def = self.ev.scene.material_of(tex_mat_id);
+				Value reg_val = val_mat(reg_def, self.ev.allocator);
+				defer reg_val.free();
+				self.apply_trailing_anim_pipes(prog, &reg_val, trailing_anim_calls.array_view(), reg_def.name)!;
+			}
 			if (has_faces)
 			{
 				mesh::op_set_faces_material(target.mesh, faces_sel, tex_mat_id);
@@ -1639,7 +1725,7 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 	defer first_pos.free();
 	if (has_first_pos)
 	{
-		Value? eval_pos = self.eval_expr(prog, first_pos_expr);
+		Value? eval_pos = self.eval_expr(prog, core_pos_expr);
 		if (catch err = eval_pos)
 		{
 			if (tried_tex && tex_err.len() > 0)
@@ -1732,6 +1818,18 @@ fn Value? EvalCtx.eval_op_mat(&self, Program* prog, Expr e, Value* target, CallA
 		mat_id = self.upsert_inline_material(mat);
 	}
 
+	if (has_first_pos && first_pos.kind == MATERIAL)
+	{
+		self.flush_pending_mat_anims(&first_pos, self.ev.scene.material_of(mat_id).name);
+	}
+	if (trailing_anim_calls.len() > 0)
+	{
+		MaterialDef reg_def = self.ev.scene.material_of(mat_id);
+		Value reg_val = val_mat(reg_def, self.ev.allocator);
+		defer reg_val.free();
+		self.apply_trailing_anim_pipes(prog, &reg_val, trailing_anim_calls.array_view(), reg_def.name)!;
+	}
+
 	if (has_faces)
 	{
 		mesh::op_set_faces_material(target.mesh, faces_sel, mat_id);
@@ -1771,21 +1869,29 @@ fn MatId? EvalCtx.resolve_material_slot_arg(&self, Value* v, sz line, sz col, St
 	if (v.kind == MATERIAL)
 	{
 		String name = v.mat.name;
+		MatId mat_id;
 		if (name.len > 0)
 		{
 			if (try existing_id = self.ev.scene.find_material(name))
 			{
 				if (material_props_equal(self.ev.scene.material_of(existing_id), *v.mat))
 				{
+					self.flush_pending_mat_anims(v, self.ev.scene.material_of(existing_id).name);
 					return existing_id;
 				}
+				mat_id = self.upsert_inline_material(*v.mat);
 			}
 			else
 			{
-				return self.ev.scene.upsert_material(*v.mat);
+				mat_id = self.ev.scene.upsert_material(*v.mat);
 			}
 		}
-		return self.upsert_inline_material(*v.mat);
+		else
+		{
+			mat_id = self.upsert_inline_material(*v.mat);
+		}
+		self.flush_pending_mat_anims(v, self.ev.scene.material_of(mat_id).name);
+		return mat_id;
 	}
 	self.set_errorf(line, col, "%s() material must be a material, material name, or slot index", op_name);
 	return EVAL_ERROR~;

@@ -674,7 +674,8 @@ fn void append_polymesh_geometry(
 
 fn void append_animated_polymesh(
 	RenderGeometry* geom,
-	String node_name,
+	String node_path,
+	String leaf_name,
 	PolyMesh* mesh_ptr,
 	int part_id,
 	Mat4d parent_xform,
@@ -683,7 +684,7 @@ fn void append_animated_polymesh(
 {
 	if (clip != null)
 	{
-		SampledNodeTrs trs = clip.sample_node(node_name, anim_t);
+		SampledNodeTrs trs = clip.sample_node(node_path, anim_t, fallback_leaf: leaf_name);
 		if (node_has_trs_anim(trs))
 		{
 			Mat4d xform = parent_xform.mul(
@@ -706,7 +707,8 @@ fn void append_animated_baked_part(
 {
 	if (clip != null)
 	{
-		SampledNodeTrs trs = clip.sample_node(bpart.part_name, anim_t);
+		String node_path = bpart.node_path.len > 0 ? bpart.node_path : bpart.part_name;
+		SampledNodeTrs trs = clip.sample_node(node_path, anim_t, fallback_leaf: bpart.part_name);
 		if (node_has_trs_anim(trs))
 		{
 			Mat4d xform = base_xform.mul(
@@ -720,17 +722,19 @@ fn void append_animated_baked_part(
 
 fn void append_scene_group_geometry(
 	RenderGeometry* geom,
+	String parent_path,
 	String grp_name,
 	SceneGroup* grp,
 	Mat4d parent_xform,
 	int* next_part_id,
 	AnimClip* clip = null,
-	float anim_t = 0.0f) @private
+	float anim_t = 0.0f) @private => @pool()
 {
+	String grp_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, grp_name) : grp_name;
 	Mat4d local_m;
 	if (clip != null)
 	{
-		SampledNodeTrs g_trs = clip.sample_node(grp_name, anim_t);
+		SampledNodeTrs g_trs = clip.sample_node(grp_path, anim_t, fallback_leaf: grp_name);
 		local_m = compose_animated_node_matrix(grp.translation, grp.rotation, grp.scale, g_trs);
 	}
 	else
@@ -743,11 +747,12 @@ fn void append_scene_group_geometry(
 		switch (c.kind)
 		{
 			case MESH:
-				append_animated_polymesh(geom, c.name, &c.mesh, (*next_part_id)++, cur, clip, anim_t);
+				String child_path = string::tformat("%s/%s", grp_path, c.name);
+				append_animated_polymesh(geom, child_path, c.name, &c.mesh, (*next_part_id)++, cur, clip, anim_t);
 			case GROUP:
 				if (c.group != null)
 				{
-					append_scene_group_geometry(geom, c.name, c.group, cur, next_part_id, clip, anim_t);
+					append_scene_group_geometry(geom, grp_path, c.name, c.group, cur, next_part_id, clip, anim_t);
 				}
 		}
 	}
@@ -759,12 +764,16 @@ fn void append_baked_group_geometry(
 	tex::BakedGroup* grp,
 	Mat4d parent_xform = kmath::mat4d_identity(),
 	AnimClip* clip = null,
-	float anim_t = 0.0f) @private
+	float anim_t = 0.0f,
+	String parent_path = "") @private => @pool()
 {
+	String grp_path = grp.node_path.len > 0
+		? grp.node_path
+		: (parent_path.len > 0 ? string::tformat("%s/%s", parent_path, grp.name) : grp.name);
 	Mat4d cur = parent_xform;
 	if (clip != null)
 	{
-		SampledNodeTrs g_trs = clip.sample_node(grp.name, anim_t);
+		SampledNodeTrs g_trs = clip.sample_node(grp_path, anim_t, fallback_leaf: grp.name);
 		cur = parent_xform.mul(compose_animated_node_matrix(grp.translation, grp.rotation, grp.scale, g_trs));
 	}
 	foreach (&c : grp.children)
@@ -776,7 +785,10 @@ fn void append_baked_group_geometry(
 				tex::BakedPart* bpart = baked.parts.get_ref(c.part_idx);
 				if (clip != null)
 				{
-					SampledNodeTrs c_trs = clip.sample_node(bpart.part_name, anim_t);
+					String child_path = bpart.node_path.len > 0
+						? bpart.node_path
+						: string::tformat("%s/%s", grp_path, bpart.part_name);
+					SampledNodeTrs c_trs = clip.sample_node(child_path, anim_t, fallback_leaf: bpart.part_name);
 					Mat4d cm = cur.mul(compose_animated_node_matrix(bpart.pivot, { 0.0, 0.0, 0.0, 1.0 }, { 1.0, 1.0, 1.0 }, c_trs));
 					append_trimesh_geometry(geom, &bpart.tri, { 0.0, 0.0, 0.0 }, (int)c.part_idx, bpart, baked, cm);
 				}
@@ -788,7 +800,7 @@ fn void append_baked_group_geometry(
 			case GROUP:
 				if (c.group != null)
 				{
-					append_baked_group_geometry(geom, baked, c.group, cur, clip, anim_t);
+					append_baked_group_geometry(geom, baked, c.group, cur, clip, anim_t, grp_path);
 				}
 		}
 	}
@@ -853,12 +865,12 @@ fn RenderGeometry? build_render_geometry(
 			if (try idx = scene.part_map[part_name])
 			{
 				ScenePart* part = scene.parts.get_ref(idx);
-				append_animated_polymesh(&geom, part.name, &part.mesh, (int)idx, ident, clip, anim_t);
+				append_animated_polymesh(&geom, part.name, part.name, &part.mesh, (int)idx, ident, clip, anim_t);
 			}
 			else if (try gidx = scene.group_map[part_name])
 			{
 				SceneNamedGroup* sgrp = scene.groups.get_ref(gidx);
-				append_scene_group_geometry(&geom, sgrp.name, &sgrp.group, ident, &next_part_id, clip, anim_t);
+				append_scene_group_geometry(&geom, "", sgrp.name, &sgrp.group, ident, &next_part_id, clip, anim_t);
 			}
 		}
 		else
@@ -867,12 +879,12 @@ fn RenderGeometry? build_render_geometry(
 			{
 				ScenePart* part = scene.parts.get_ref(i);
 				if (part.hidden) continue;
-				append_animated_polymesh(&geom, part.name, &part.mesh, (int)i, ident, clip, anim_t);
+				append_animated_polymesh(&geom, part.name, part.name, &part.mesh, (int)i, ident, clip, anim_t);
 			}
 			foreach (&grp : scene.groups)
 			{
 				if (grp.hidden) continue;
-				append_scene_group_geometry(&geom, grp.name, &grp.group, ident, &next_part_id, clip, anim_t);
+				append_scene_group_geometry(&geom, "", grp.name, &grp.group, ident, &next_part_id, clip, anim_t);
 			}
 		}
 	}

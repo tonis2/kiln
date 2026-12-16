@@ -19,21 +19,34 @@ width = 1.2
 _helper = box(width, 0.4, 0.8)
 body = _helper | bevel(all, 0.03, segs=2) | ground()
 
-# Define a PBR material (flat or procedural Tex-Pipe)
+# Define a PBR material (flat, Tex-Pipe, or node graph block with optional animation)
 material steel = preset("brushed_steel", wear=0.5)
+material water {
+  pbr(color="#1a5c8a", rough=0.15, tileable=true)
+} | anim(scroll_uv(speed=(0, -0.35), duration=2.0))
+
+# Define reusable target-free animations (expression or keyframe block) and attach via `| anim(...)`
+anim rotor_spin = spin(axis=z, rpm=10)
+anim door_open { duration = 0.7; loop = false; ease = in_out; rot = [(0.0, (0, 0, 0)), (0.7, (0, 95, 0))] }
+clip("idle")
+blades = box(2.0, 0.2, 0.1) | anim(rotor_spin, pivot=center)
+clip("") # clear default clip so subsequent attachments use each `anim` name
 
 # Define a reusable parametric macro
 def post(r=0.06, h=1.0) = cyl(r, h, segs=16) | ground()
 
-# Import macros and materials from std/ or a relative .kiln file
+# Import macros, materials, and animations from std/ or a relative .kiln file
 import "std/hardware.kiln"
 
 # Standalone scene commands
+clip("idle", duration=2.0, loop=true)
 del("tmp_part")
 checkpoint("v1")
 rollback("v1")
 undo()
 ```
+
+See [`animations.md`](animations.md) for all animation presets, hierarchical `group(...)` rigs, and `clip(...)` details.
 
 ### `import` Resolution
 
@@ -99,7 +112,7 @@ Operator precedence from lowest to highest:
 9. Unary: `-`, `!`, `not`
 10. Postfix: `f(a, k=v)`, `xs[i]`, `obj.field`
 
-**Keywords (11)**: `def`, `material`, `import`, `for`, `in`, `if`, `true`, `false`, `and`, `or`, `not`.
+**Keywords (11)**: `def`, `material`, `import`, `for`, `in`, `if`, `true`, `false`, `and`, `or`, `not`. (`anim` is contextual at statement start for `anim <name> = ...` / `anim <name> { ... }`, so `anim(...)` and parameter names remain usable.)
 
 ### Built-in Math & Helpers
 

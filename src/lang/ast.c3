@@ -69,6 +69,7 @@ enum StmtKind : char
 {
 	ASSIGN,
 	MATERIAL,
+	ANIM,
 	DEF,
 	IMPORT,
 	EXPR,
@@ -205,6 +206,12 @@ struct Stmt
 		}
 		<* Payload when `kind == MATERIAL`. *>
 		struct material
+		{
+			String name;
+			ExprId value;
+		}
+		<* Payload when `kind == ANIM`. *>
+		struct anim
 		{
 			String name;
 			ExprId value;

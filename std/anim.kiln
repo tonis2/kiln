@@ -1,0 +1,59 @@
+# kiln Standard Library — Ready-to-Use Scene & Prop Animation Helpers
+# Native Y-up, meters, degrees. Every macro returns a target-free AnimDef
+# attachable to meshes, groups, or materials via `| anim(...)`.
+
+# Normalize a 3-vector axis or map an axis string ("x"|"y"|"z"|"-x"|"-y"|"-z") to a unit 3-tuple.
+def _anim_axis_tuple(axis) {
+  len_a = sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2])
+  (axis[0] / len_a, axis[1] / len_a, axis[2] / len_a)
+}
+
+def _anim_axis_vec(axis) = (
+  (axis == "y" || axis == "+y" || axis == "Y" || axis == "+Y") ? (0, 1, 0)
+    : (axis == "-y" || axis == "-Y") ? (0, -1, 0)
+    : (axis == "x" || axis == "+x" || axis == "X" || axis == "+X") ? (1, 0, 0)
+    : (axis == "-x" || axis == "-X") ? (-1, 0, 0)
+    : (axis == "z" || axis == "+z" || axis == "Z" || axis == "+Z") ? (0, 0, 1)
+    : (axis == "-z" || axis == "-Z") ? (0, 0, -1)
+    : _anim_axis_tuple(axis)
+)
+
+# Continuous windmill rotor spin (default 10 RPM around +Z).
+def anim_windmill(rpm=10, axis="z") = spin(axis=axis, rpm=rpm)
+
+# Continuous cooling/ceiling fan spin (default 90 RPM around +Y).
+def anim_fan(rpm=90, axis="y") = spin(axis=axis, rpm=rpm)
+
+# Steady planetary or turntable rotation over `duration` seconds.
+def anim_planet_spin(duration=8.0, axis="y", deg=360.0) =
+  spin(axis=axis, duration=duration, deg=deg)
+
+# Floating & spinning pickup idle (set spin_duration=0 for hover-only bob).
+def anim_pickup_bob(amp=0.15, duration=2.0, spin_duration=3.0) = (
+  spin_duration > 0
+    ? spin(axis="y", duration=spin_duration) + bob(amp=amp, axis="y", duration=duration)
+    : bob(amp=amp, axis="y", duration=duration)
+)
+
+# Smoothly eased single-shot hinge swing for doors, gates, and hatches (default Y hinge).
+def anim_door_swing(angle=95.0, duration=0.75, axis="y") {
+  v = _anim_axis_vec(axis)
+  end_rot = (angle * v[0], angle * v[1], angle * v[2])
+  keyframe(duration=duration, loop=false, ease="in_out", rot=[(0.0, (0, 0, 0)), (duration, end_rot)])
+}
+
+# Smooth pendulum sway for hanging signs, lanterns, and chains.
+def anim_pendulum(angle=15.0, duration=3.0, axis="z") =
+  sway(angle=angle, axis=axis, duration=duration)
+
+# Gentle organic breathing scale pulse.
+def anim_breathe(min=0.95, max=1.05, duration=2.4) =
+  pulse(min=min, max=max, duration=duration)
+
+# Looping emissive glow pulse for beacons, crystals, and runes.
+def anim_beacon_glow(min=1.0, max=5.0, duration=1.6) =
+  pulse_emissive(min=min, max=max, duration=duration)
+
+# Continuous UV scroll for rivers, waterfalls, and conveyor surfaces.
+def anim_water_scroll(speed=(0.0, -0.35), duration=2.0) =
+  scroll_uv(speed=speed, duration=duration)

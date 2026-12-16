@@ -12,25 +12,22 @@ const String SPEC_CORE @local =
 Right-handed Y-up (+Y up, +Z forward, +X right), 1.0=1m, angles in deg.
 
 ## Statements
-  name = expr                  # bind var or scene part (_name stays temp)
-  material name = expr         # PBR material (or material name { ... } node graph)
-  def fn_name(a, b=1.0) = expr # parametric/shader macro (or { ... } block)
-  import "std/hardware.kiln"   # load shared macros/materials from std/ or relative path
-  expr                         # call or command (del, hide, show, checkpoint, rollback, undo)
+  name = expr             # bind var/part (_name=temp)
+  material name = expr    # PBR material (or material name { ... } node graph)
+  anim name = expr        # reusable anim (or anim name { ... } keyframes; see "vfx")
+  def fn(a, b=1.0) = expr # macro (or { ... } block)
+  import "std/hardware.kiln" # std/{hardware,arch,organic,anatomy,masks,materials,characters,vfx,anim}.kiln
+  expr                    # clip, del, hide, show, checkpoint, rollback, undo
 Statements end at newline/';'. Comments start with '#'.
 
 ## Pipe Chains
-  crate = box(1.0, 0.6, 0.8)
-    | bevel(all, 0.03, segs=2)
-    | inset(top, 0.06, depth=-0.03)
-    | ground()
-    | mat(wood)
+  crate = box(1, .6, .8) | bevel(all, .03, segs=2) | inset(top, .06, depth=-.03) | ground() | mat(wood)
 Leading '|' continues a pipe chain. Newlines ignored inside (...) and [...].
 
 ## Lists & Comprehensions
-  latches = [latch() | move(x, 0.58, 0.41) for x in [-0.38, 0.38]] | merge()
+  latches = [latch() | move(x, .58, .41) for x in [-.38, .38]] | merge()
   posts   = [post() | move(x, 0, 0) for x in range(-2, 3) if x != 0]
-  flange  = plate | cut(cyl(0.08, 0.5), at=[(cos(rad(i*60))*0.5, 0, sin(rad(i*60))*0.5) for i in range(6)])
+  flange  = plate | cut(cyl(.08, .5), at=[(cos(rad(i*60))*.5, 0, sin(rad(i*60))*.5) for i in range(6)])
 
 Topics: core (default), modeling, booleans, sculpt, selectors, curves, deform, materials, tex_nodes, presets, uv, vfx, expressions, mcp.`;
 
@@ -374,33 +371,36 @@ const String SPEC_MCP @local =
    cull_hidden, quantize, batch_flat, textures (png|ktx2|uastc|etc1s), maps_dir (PNG/KTX2), collider.`;
 
 const String SPEC_VFX @local =
-`# .kiln VFX Geometry, Procedural Flipbooks & Animation DSL
-UV-mapped open shells, procedural unlit/alpha shaders, and glTF node + KHR_animation_pointer tracks.
+`# .kiln VFX & Unified Declarative Animation
+UV-mapped open shells, procedural flipbooks, reusable anim defs, and glTF node + KHR_animation_pointer clips.
 
-## VFX Geometry Builtins (continuous [0, 1]^2 UVs, Y-up)
+## VFX Geometry & Materials (std/vfx.kiln)
   vfx_ribbon(points, width=0.2, twist=0, taper=0, segs=0) # parallel-transport strip along [(x,y,z),...]
   vfx_slash(radius=1, arc=150, width=0.35, tilt=0, taper=0.85, segs=32) # r=, arc_deg=, tilt_deg= aliases
   vfx_cone(r_bot=0.15, r_top=0.8, h=1.5, twist=0, segs=24, rings=8) # height=, twist_deg= aliases
   vfx_ring(r_inner=0.4, r_outer=1, dome_h=0, segs=32, rings=1) # radial_rings= alias
   vfx_dome(r=1, height_frac=0.5, segs=24, rings=12) # radius= alias; 0.5=hemi, 1.0=sphere on y=0
   vfx_billboard(w=1, h=1) # width=, height= aliases; 1-arg vfx_billboard(s) for sxs quad
+  pbr(..., unlit=true, double_sided=true, tileable=true, flipbook=(cols, rows), flipbook_loop=false) # time in [0,1]
+  Shaders: vfx_{fire,arcane,lightning,slash,rune_ring,explosion_flipbook}_mat(...) | Spell: vfx_spell_{vortex,slash,shockwave}(...)
 
-## Procedural VFX Materials & Stdlib (std/vfx.kiln)
-  pbr(..., unlit=true, double_sided=true, tileable=true, flipbook=(cols, rows), flipbook_loop=false)
-  time         Built-in [0, 1] scalar uniform inside material { ... } across flipbook frames
-  Shaders:     vfx_{fire,arcane,lightning,slash,rune_ring,explosion_flipbook}_mat(...)
-  Spell mesh:  vfx_spell_{vortex,slash,shockwave}(...)
+## Defining Animations & Stdlib (std/anim.kiln)
+  anim name = expr                  # reusable target-free AnimDef (or anim name { duration=..; loop=..; ease=..; rot=[..]; ... })
+  Node presets: spin(axis=y, duration=2, rpm=0, deg=360, loop=true, ease="linear")
+    orbit(radius=1, duration=6, axis=y, rx=0, rz=0, deg=360, tilt=0, face_tangent=false, loop=true)
+    bob(amp=0.2, axis=y, duration=2, symmetric=true, loop=true, ease="smooth")
+    sway(angle=15, axis=z, duration=3, loop=true, ease="smooth") | pulse(min=0.9, max=1.1, duration=1.5, loop=true, ease="smooth")
+  Mat presets:  scroll_uv(delta=(0,-1), speed=(0,0), duration=1, loop=true) | flipbook(duration=1, cols=0, rows=0, loop=true) # 0=auto-infer
+    fade(from=1, to=0, duration=1, hold=0, loop=false, ease="linear") | pulse_emissive(min=1, max=4, duration=1.5, loop=true, ease="smooth")
+    cycle_color(colors, duration=2, emissive=false, loop=true)
+  Keyframes & Compose: keyframe(pos=, rot=, scale=, uv_offset=, uv_scale=, uv_rot=, color=, alpha=, emissive=, emissive_color=, duration=0, loop=true, ease="linear", interp="", space="relative") | a + b | combine(a, b, ...)
+  std/anim.kiln: anim_{windmill,fan,planet_spin,pickup_bob,door_swing,pendulum,breathe,beacon_glow,water_scroll}
 
-## Animation DSL (keys = [(t, value), ...], interp="linear|step")
-  Node TRS:    anim_pos(target, keys), anim_rot(target, keys) [deg; auto 120-deg spin split], anim_scale(target, keys) [s|(sx,sy,sz)]
-  Material:    anim_uv_offset(mat, keys), anim_uv_scale(mat, keys), anim_uv_rot(mat, keys) [deg]
-               anim_alpha(mat, keys), anim_color(mat, keys), anim_emissive(mat, keys), anim_emissive_color(mat, keys)
-  Clips:       anim(name, channels, duration=0, loop=true)
-               anim_flipbook(name, mat, cols=4, rows=4, duration=1, loop=true, channels=[])
-
-## Preview & glTF Export
-  Preview:     --view strip --anim-frames 8 (contact sheet) | --time T (single frame)
-  Export:      .glb emits standard TRS + KHR_animation_pointer tracks and kiln_vfx material extras.`;
+## Attaching, Clips & Export
+  target | anim(def, clip="", phase=0, speed=1, delay=0, pivot=..., space="relative", loop=...) # mesh, group, or material (block/expr)
+  clip(name, duration=0, loop=true) # set scene default clip; clip("") or clip(none) clears
+  Relative TRS is default; shorter loops auto-tile to clip duration; group hierarchy emits "group/child" paths.
+  Preview: --view strip --anim-frames 8 | --time T. Export: .glb TRS + CUBICSPLINE + KHR_animation_pointer + kiln_vfx.`;
 
 const String SPEC_UNKNOWN @local =
 `Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, vfx (aliases anim, animation), expressions, mcp.`;

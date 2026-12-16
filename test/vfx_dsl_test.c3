@@ -112,26 +112,32 @@ fn void test_anim_dsl_node_material_and_360_spin()
 		defer ev.free();
 
 		String script =
-			"material fire_mat = pbr(\"#ff6600\", rough=0.8, unlit=true, double_sided=true, tileable=true)\n"
-			"vortex = vfx_cone(0.2, 0.9, 1.5, twist=120.0) | mat(fire_mat)\n"
-			"ring_p = vfx_ring(0.2, 1.0)\n"
-			"fx_grp = group(v=vortex, r=ring_p)\n"
-			"pos_ch = anim_pos(fx_grp, [(0.0, (0, 0, 0)), (1.0, (0, 2, 0))])\n"
-			"rot_ch = anim_rot(vortex, [(0.0, (0, 0, 0)), (1.0, (0, 360, 0))])\n"
-			"scl_ch = anim_scale(\"ring_p\", [(0.0, 0.5), (1.0, (1.0, 2.0, 3.0))])\n"
-			"anim(\"cast\", duration=1.0, loop=true, channels=[\n"
-			"  pos_ch,\n"
-			"  rot_ch,\n"
-			"  scl_ch,\n"
-			"  anim_uv_offset(fire_mat, [(0.0, (0.0, 0.0)), (1.0, (0.5, -1.0))]),\n"
-			"  anim_uv_scale(\"fire_mat\", [(0.0, 1.0), (1.0, (2.0, 4.0))]),\n"
-			"  anim_uv_rot(fire_mat, [(0.0, 0.0), (1.0, 180.0)]),\n"
-			"  anim_alpha(fire_mat, [(0.0, 1.0), (1.0, 0.25)]),\n"
-			"  anim_color(fire_mat, [(0.0, \"#ff0000\"), (1.0, (0.0, 1.0, 0.5, 0.5))]),\n"
-			"  anim_emissive(fire_mat, [(0.0, 1.0), (1.0, 5.0)]),\n"
-			"  anim_emissive_color(fire_mat, [(0.0, \"#ff8800\"), (1.0, (0.2, 0.6, 1.0))])\n"
-			"])\n"
-			"anim(\"step_rot\", anim_rot(\"vortex\", [(0.0, (0, 0, 0)), (1.0, (0, 360, 0))], interp=\"step\"), loop=false)\n";
+			"clip(\"cast\", duration=1.0, loop=true)\n"
+			"anim vortex_spin = spin(axis=y, duration=1.0)\n"
+			"anim lift_grp {\n"
+			"  duration = 1.0\n"
+			"  pos = [(0.0, (0, 0, 0)), (1.0, (0, 2, 0))]\n"
+			"}\n"
+			"anim fire_uv = combine(\n"
+			"  scroll_uv(delta=(0.5, -1.0), duration=1.0),\n"
+			"  keyframe(duration=1.0, uv_scale=[(0.0, 1.0), (1.0, (2.0, 4.0))], uv_rot=[(0.0, 0.0), (1.0, 180.0)])\n"
+			")\n"
+			"anim fire_alpha = fade(from=1.0, to=0.25, duration=1.0, loop=true)\n"
+			"anim fire_tint = cycle_color([\"#ff0000\", (0.0, 1.0, 0.5, 0.5)], duration=1.0)\n"
+			"anim fire_glow = keyframe(duration=1.0, emissive=[(0.0, 1.0), (1.0, 5.0)], emissive_color=[(0.0, \"#ff8800\"), (1.0, (0.2, 0.6, 1.0))])\n"
+			"anim fire_all = fire_uv + fire_alpha + fire_tint + fire_glow\n"
+			"material fire_mat = pbr(\"#ff6600\", rough=0.8, unlit=true, double_sided=true, tileable=true) | anim(fire_all)\n"
+			"_vortex = vfx_cone(0.2, 0.9, 1.5, twist=120.0) | mat(fire_mat) | anim(vortex_spin)\n"
+			"_ring_p = vfx_ring(0.2, 1.0) | anim(keyframe(duration=1.0, scale=[(0.0, 0.5), (1.0, (1.0, 2.0, 3.0))]))\n"
+			"fx_grp = group(v=_vortex, r=_ring_p) | anim(lift_grp)\n"
+			"clip(none)\n"
+			"anim step_rot {\n"
+			"  duration = 1.0\n"
+			"  loop = false\n"
+			"  interp = \"step\"\n"
+			"  rot = [(0.0, (0, 0, 0)), (1.0, (0, 360, 0))]\n"
+			"}\n"
+			"step_cone = vfx_cone(0.2, 0.9, 1.5) | mat(fire_mat) | anim(step_rot)\n";
 
 		lang::EvalResult res = ev.eval(script);
 		assert(res.ok, "%s", res.error);
@@ -142,11 +148,18 @@ fn void test_anim_dsl_node_material_and_360_spin()
 		test::eq(cast.loop, true);
 		test::eq(cast.channels.len(), (sz)10);
 
-		// Verify 360-deg spin subdivided into 4 keys (0, 120, 240, 360 deg) with hemisphere alignment.
-		mesh::AnimChannel* rot_ch = cast.channels.get_ref(1);
-		test::eq(rot_ch.kind, mesh::AnimTargetKind.NODE_ROTATION);
-		test::eq(rot_ch.target_name, "vortex");
-		test::eq(rot_ch.keys.len(), (sz)4);
+		// Verify 360-deg spin subdivided into 5 keys (0, 90, 180, 270, 360 deg) with hemisphere alignment.
+		mesh::AnimChannel* rot_ch = null;
+		foreach (&ch : cast.channels)
+		{
+			if (ch.kind == mesh::AnimTargetKind.NODE_ROTATION && ch.target_name == "fx_grp/v")
+			{
+				rot_ch = ch;
+				break;
+			}
+		}
+		assert(rot_ch != null, "Expected NODE_ROTATION channel on fx_grp/v");
+		test::eq(rot_ch.keys.len(), (sz)5);
 		for (sz i = 1; i < rot_ch.keys.len(); i++)
 		{
 			float[4] a = rot_ch.keys[i - 1].value;
@@ -156,9 +169,9 @@ fn void test_anim_dsl_node_material_and_360_spin()
 		}
 
 		// Sampling 360-deg spin at 0.25, 0.50, 0.75 produces true 90, 180, 270 deg rotations!
-		mesh::SampledNodeTrs s25 = cast.sample_node("vortex", 0.25f);
-		mesh::SampledNodeTrs s50 = cast.sample_node("vortex", 0.50f);
-		mesh::SampledNodeTrs s75 = cast.sample_node("vortex", 0.75f);
+		mesh::SampledNodeTrs s25 = cast.sample_node("fx_grp/v", 0.25f);
+		mesh::SampledNodeTrs s50 = cast.sample_node("fx_grp/v", 0.50f);
+		mesh::SampledNodeTrs s75 = cast.sample_node("fx_grp/v", 0.75f);
 		Vec4f q90 = mesh::euler_deg_to_quat({ 0, 90, 0 });
 		Vec4f q180 = mesh::euler_deg_to_quat({ 0, 180, 0 });
 		Vec4f q270 = mesh::euler_deg_to_quat({ 0, 270, 0 });
@@ -166,18 +179,19 @@ fn void test_anim_dsl_node_material_and_360_spin()
 		test::eq_approx(math::abs(s50.rotation.dot(q180)), 1.0f, delta: 1e-4f);
 		test::eq_approx(math::abs(s75.rotation.dot(q270)), 1.0f, delta: 1e-4f);
 
-		// Verify STEP mode does not insert intermediate sub-keys.
+		// Verify STEP mode does not insert intermediate sub-keys, and clip name defaults to `step_rot`.
 		mesh::AnimClip* step_clip = ev.scene.find_animation("step_rot")!!;
 		test::eq(step_clip.loop, false);
 		test::eq(step_clip.channels.len(), (sz)1);
+		test::eq(step_clip.channels[0].target_name, "step_cone");
 		test::eq(step_clip.channels[0].interp, mesh::AnimInterp.STEP);
 		test::eq(step_clip.channels[0].keys.len(), (sz)2);
 
-		// Verify node translation and scalar/vec3 scale sampling.
+		// Verify node translation on group and scalar/vec3 scale sampling on nested child.
 		mesh::SampledNodeTrs grp_s = cast.sample_node("fx_grp", 0.5f);
 		test::eq(grp_s.has_translation, true);
 		test::eq_approx(grp_s.translation.y, 1.0f, delta: 1e-5f);
-		mesh::SampledNodeTrs rng_s = cast.sample_node("ring_p", 0.5f);
+		mesh::SampledNodeTrs rng_s = cast.sample_node("fx_grp/r", 0.5f);
 		test::eq(rng_s.has_scale, true);
 		test::eq_approx(rng_s.scale.x, 0.75f, delta: 1e-5f);
 		test::eq_approx(rng_s.scale.y, 1.25f, delta: 1e-5f);
@@ -205,10 +219,19 @@ fn void test_anim_dsl_node_material_and_360_spin()
 		test::eq_approx(ms.emissive_color.x, 0.6f, delta: 1e-4f);
 		test::eq_approx(ms.emissive_color.z, 0.5f, delta: 1e-4f);
 
-		// Bad animation statement rolls back cleanly without corrupting existing clips.
-		lang::EvalResult bad = ev.eval("anim(\"bad\", [anim_emissive(fire_mat, [(0.0, -1.0)])])\n");
+		// Bad animation statements fail cleanly without corrupting existing clips.
+		lang::EvalResult bad = ev.eval("material bad_m = pbr(\"#fff\") | anim(keyframe(emissive=[(0.0, -1.0)]))\n");
 		test::eq(bad.ok, false);
 		bad.free();
+		lang::EvalResult bad_pe = ev.eval("material bad_m2 = pbr(\"#fff\") | anim(pulse_emissive(min=-0.5, max=2.0))\n");
+		test::eq(bad_pe.ok, false);
+		bad_pe.free();
+		lang::EvalResult bad_mesh_mat = ev.eval("bad_b = box(1) | anim(scroll_uv())\n");
+		test::eq(bad_mesh_mat.ok, false);
+		bad_mesh_mat.free();
+		lang::EvalResult bad_mat_node = ev.eval("material bad_m3 = pbr(\"#fff\") | anim(spin())\n");
+		test::eq(bad_mat_node.ok, false);
+		bad_mat_node.free();
 		test::eq(ev.scene.animations.len(), (sz)2);
 	}
 
@@ -228,12 +251,11 @@ fn void test_anim_flipbook_dsl()
 
 		String script =
 			"material fb4 { pbr(color=(time, 0, 0), alpha=1.0, unlit=true, flipbook=(4, 4)) }\n"
+			"  | anim(flipbook(duration=1.6, loop=true), clip=\"loop_4x4\")\n"
 			"material fb_rect { pbr(color=(time, 0, 0), unlit=true, flipbook=(4, 2)) }\n"
+			"fb_rect | anim(flipbook(duration=0.8, cols=4, rows=2, loop=false) + fade(from=1.0, to=0.2, duration=0.8, hold=0.4), clip=\"oneshot_4x2\")\n"
 			"card = vfx_billboard(1.0) | mat(fb4)\n"
-			"anim_flipbook(\"loop_4x4\", fb4, duration=1.6, loop=true)\n"
-			"anim_flipbook(\"oneshot_4x2\", \"fb_rect\", cols=4, rows=2, duration=0.8, loop=false, channels=[\n"
-			"  anim_scale(card, [(0.0, 0.5), (0.8, 1.5)])\n"
-			"])\n";
+			"  | anim(keyframe(duration=0.8, loop=false, scale=[(0.0, 0.5), (0.8, 1.5)]), clip=\"oneshot_4x2\")\n";
 
 		lang::EvalResult res = ev.eval(script);
 		assert(res.ok, "%s", res.error);
@@ -262,12 +284,25 @@ fn void test_anim_flipbook_dsl()
 		test::eq_approx(ch4.keys[15].value[0], 0.75f, delta: 1e-6f);
 		test::eq_approx(ch4.keys[15].value[1], 0.75f, delta: 1e-6f);
 
-		// 2. Non-looping 4x2: 8 cells + 1 end-cap key at duration = 0.8s + merged scale channel.
+		// 2. Non-looping 4x2: 8 cells + 1 end-cap key at duration = 0.8s + composed fade + card scale channel.
 		mesh::AnimClip* c2 = ev.scene.find_animation("oneshot_4x2")!!;
 		test::eq(c2.loop, false);
 		test::eq_approx(c2.duration, 0.8f, delta: 1e-6f);
-		test::eq(c2.channels.len(), (sz)2);
-		mesh::AnimChannel* ch2 = c2.channels.get_ref(0);
+		test::eq(c2.channels.len(), (sz)3);
+		mesh::AnimChannel* ch2 = null;
+		mesh::AnimChannel* ch_scale = null;
+		mesh::AnimChannel* ch_alpha = null;
+		foreach (&ch : c2.channels)
+		{
+			switch (ch.kind)
+			{
+				case MAT_UV_OFFSET: ch2 = ch;
+				case NODE_SCALE:    ch_scale = ch;
+				case MAT_ALPHA:     ch_alpha = ch;
+				default:            break;
+			}
+		}
+		assert(ch2 != null && ch_scale != null && ch_alpha != null, "Missing expected channels in oneshot_4x2");
 		test::eq(ch2.keys.len(), (sz)9);
 		test::eq_approx(ch2.keys[7].time, 0.7f, delta: 1e-6f);
 		test::eq_approx(ch2.keys[7].value[0], 0.75f, delta: 1e-6f);
@@ -275,7 +310,13 @@ fn void test_anim_flipbook_dsl()
 		test::eq_approx(ch2.keys[8].time, 0.8f, delta: 1e-6f);
 		test::eq_approx(ch2.keys[8].value[0], 0.75f, delta: 1e-6f);
 		test::eq_approx(ch2.keys[8].value[1], 0.50f, delta: 1e-6f);
-		test::eq(c2.channels[1].kind, mesh::AnimTargetKind.NODE_SCALE);
+		test::eq_approx(c2.sample_material("fb_rect", 0.4f).alpha, 1.0f, delta: 1e-5f);
+		test::eq_approx(c2.sample_material("fb_rect", 0.6f).alpha, 0.6f, delta: 1e-5f);
+
+		// Duplicate MAT_UV_OFFSET composition (flipbook + scroll_uv) rejects cleanly.
+		lang::EvalResult bad_dup = ev.eval("anim bad_fb = flipbook(duration=1.0) + scroll_uv()\n");
+		test::eq(bad_dup.ok, false);
+		bad_dup.free();
 	}
 
 	test::eq(tracker.has_leaks(), false);
@@ -294,24 +335,19 @@ fn void test_std_vfx_library_bake_and_spec()
 
 		String script =
 			"import \"std/vfx.kiln\"\n"
-			"material m_fire   = vfx_fire_mat()\n"
+			"material m_fire   = vfx_fire_mat() | anim(scroll_uv(delta=(0, -1), duration=1.0), clip=\"vfx_cast\")\n"
 			"material m_arcane = vfx_arcane_mat()\n"
 			"material m_bolt   = vfx_lightning_mat()\n"
 			"material m_slash  = vfx_slash_mat()\n"
 			"material m_rune   = vfx_rune_ring_mat(rings=3, ticks=16)\n"
-			"material m_blast  = vfx_explosion_flipbook_mat(cols=4, rows=4)\n"
-			"p_vortex = vfx_spell_vortex() | mat(m_fire)\n"
+			"material m_blast  = vfx_explosion_flipbook_mat(cols=4, rows=4) | anim(flipbook(duration=0.8, loop=false), clip=\"vfx_boom\")\n"
+			"p_vortex = vfx_spell_vortex() | mat(m_fire) | anim(spin(axis=y, duration=1.0), clip=\"vfx_cast\")\n"
 			"p_arcane = vfx_dome(r=0.8, height_frac=0.6) | mat(m_arcane)\n"
 			"p_bolt   = vfx_ribbon([(0, 0, 0), (0.3, 1.0, 0.1), (-0.2, 2.0, 0.0)], width=0.25, segs=10) | mat(m_bolt)\n"
 			"p_slash  = vfx_spell_slash() | mat(m_slash)\n"
 			"p_rune   = vfx_billboard(1.5) | rot(-90, 0, 0) | mat(m_rune)\n"
 			"p_blast  = vfx_billboard(1.6) | mat(m_blast)\n"
-			"p_wave   = vfx_spell_shockwave() | mat(m_arcane)\n"
-			"anim(\"vfx_cast\", [\n"
-			"  anim_rot(p_vortex, [(0.0, (0, 0, 0)), (1.0, (0, 360, 0))]),\n"
-			"  anim_uv_offset(m_fire, [(0.0, (0, 0)), (1.0, (0, -1))])\n"
-			"])\n"
-			"anim_flipbook(\"vfx_boom\", m_blast, duration=0.8, loop=false)\n";
+			"p_wave   = vfx_spell_shockwave() | mat(m_arcane)\n";
 
 		lang::EvalResult res = ev.eval(script);
 		assert(res.ok, "%s", res.error);
@@ -389,7 +425,8 @@ fn void test_std_vfx_library_bake_and_spec()
 		test::eq(vfx_spec, lang::get_spec("anim"));
 		test::eq(vfx_spec, lang::get_spec("animation"));
 		test::eq(vfx_spec.contains("vfx_ribbon("), true);
-		test::eq(vfx_spec.contains("anim_flipbook("), true);
+		test::eq(vfx_spec.contains("flipbook("), true);
+		test::eq(vfx_spec.contains("spin("), true);
 		test::eq(lang::get_spec("core").contains("vfx"), true);
 		test::eq(lang::get_spec("modeling").contains("vfx_"), true);
 		test::eq(lang::get_spec("materials").contains("flipbook"), true);
@@ -421,8 +458,11 @@ fn void test_vfx_dsl_edge_cases_undo_and_inline_mats()
 			"rune_1 = vfx_billboard(1.0) | mat(vfx_rune_ring_mat(rings=1, ticks=8, seed=9))\n"
 			"fb_2x2 = vfx_billboard(1.0) | mat(vfx_explosion_flipbook_mat(cols=2, rows=2, seed=12))\n"
 			"checkpoint(\"pre_anim\")\n"
-			"[anim_rot(c0, [(1.0, (0, -360, 0)), (0.0, (0, 0, 0))]), anim_pos(\"r0\", [(0, (0, 0, 0)), (1, (1, 0, 0))])] | anim(\"neg_spin\")\n"
-			"anim(\"double_spin\", anim_rot(\"d0\", [(0.0, (0, 0, 0)), (2.0, (0, 720, 0))]))\n";
+			"c0 = c0 | anim(keyframe(rot=[(1.0, (0, -360, 0)), (0.0, (0, 0, 0))]), clip=\"neg_spin\")\n"
+			"r0 = r0 | anim(keyframe(pos=[(0, (0, 0, 0)), (1, (1, 0, 0))]), clip=\"neg_spin\")\n"
+			"d0 = d0 | anim(keyframe(rot=[(0.0, (0, 0, 0)), (2.0, (0, 720, 0))]), clip=\"double_spin\")\n"
+			"s0 = s0 | anim(spin(axis=y, deg=-360, duration=1.0), clip=\"spin_turns\")\n"
+			"b0 = b0 | anim(spin(axis=y, deg=720, duration=2.0), clip=\"spin_turns\")\n";
 
 		lang::EvalResult res = ev.eval(script);
 		assert(res.ok, "%s", res.error);
@@ -447,24 +487,39 @@ fn void test_vfx_dsl_edge_cases_undo_and_inline_mats()
 		Vec4f q_pos90 = mesh::euler_deg_to_quat({ 0, 90, 0 });
 		test::eq_approx(math::abs(dbl.sample_node("d0", 0.25f).rotation.dot(q_pos90)), 1.0f, delta: 1e-4f);
 
-		// Rollback removes both animation clips cleanly; undo restores them.
+		// Negative and 720-deg spin() preset verification.
+		mesh::AnimClip* turns = ev.scene.find_animation("spin_turns")!!;
+		test::eq(turns.channels.len(), (sz)2);
+		test::eq_approx(math::abs(turns.sample_node("s0", 0.25f).rotation.dot(q_neg90)), 1.0f, delta: 1e-4f);
+		test::eq_approx(math::abs(turns.sample_node("b0", 0.25f).rotation.dot(q_pos90)), 1.0f, delta: 1e-4f);
+
+		// Rollback removes all animation clips cleanly; undo restores them.
 		ev.rollback("pre_anim")!!;
 		test::eq(ev.scene.animations.len(), (sz)0);
 		ev.undo()!!;
-		test::eq(ev.scene.animations.len(), (sz)2);
+		test::eq(ev.scene.animations.len(), (sz)3);
 
 		// Verify piped VFX primitive is rejected cleanly.
 		lang::EvalResult bad_pipe = ev.eval("x = box(1) | vfx_cone()\n");
 		test::eq(bad_pipe.ok, false);
 		bad_pipe.free();
 
-		// Verify hidden part identifier is rejected by anim_rot(hidden_part, ...).
-		lang::EvalResult hide_res = ev.eval("hide(\"c0\")\n");
-		assert(hide_res.ok, "%s", hide_res.error);
-		hide_res.free();
-		lang::EvalResult hidden_id = ev.eval("anim(\"h\", anim_rot(c0, [(0, (0,0,0)), (1, (0,90,0))]))\n");
-		test::eq(hidden_id.ok, false);
-		hidden_id.free();
+		// Verify deleted part identifier is rejected cleanly and invalid anim options fail.
+		lang::EvalResult del_res = ev.eval("del(\"c0\")\n");
+		assert(del_res.ok, "%s", del_res.error);
+		del_res.free();
+		lang::EvalResult deleted_id = ev.eval("c1 = c0 | anim(spin())\n");
+		test::eq(deleted_id.ok, false);
+		deleted_id.free();
+		lang::EvalResult bad_speed = ev.eval("x_spd = d0 | anim(spin(), speed=0.0)\n");
+		test::eq(bad_speed.ok, false);
+		bad_speed.free();
+		lang::EvalResult bad_delay = ev.eval("x_dly = d0 | anim(spin(), delay=-0.1)\n");
+		test::eq(bad_delay.ok, false);
+		bad_delay.free();
+		lang::EvalResult bad_clip = ev.eval("x_clp = d0 | anim(spin(), clip=\"\")\n");
+		test::eq(bad_clip.ok, false);
+		bad_clip.free();
 
 		// Verify vfx_rune_ring_mat has crisp alpha=1 on outer SDF ring (0.94, 0.5) and 0 at corner (0.02, 0.02).
 		mesh::MatId r1_mid = ev.scene.find_part("rune_1")!!.mesh.faces[0].material;

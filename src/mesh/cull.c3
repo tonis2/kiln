@@ -1015,16 +1015,59 @@ fn CullStats cull_contact_faces(
 	return stats;
 }
 
+fn void cull_collect_group_occluders(
+	Scene* scene,
+	String path_prefix,
+	String leaf_name,
+	SceneGroup* grp,
+	Mat4d parent_xform,
+	List {PolyMesh*}* extras) @local
+{
+	if (grp.has_animations() || scene.has_node_animation_at(path_prefix, leaf_name)) return;
+
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	bool has_xform = !cur.is_identity();
+	foreach (&c : grp.children)
+	{
+		String child_path = string::tformat("%s/%s", path_prefix, c.name);
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				if (c.mesh.has_animations() || scene.has_node_animation_at(child_path, c.name)) continue;
+				if (!has_xform)
+				{
+					extras.push(&c.mesh);
+				}
+				else
+				{
+					PolyMesh* wm = alloc::new(tmem, PolyMesh);
+					*wm = c.mesh.clone(tmem);
+					wm.transform(cur);
+					extras.push(wm);
+				}
+			case GROUP:
+				if (c.group != null)
+				{
+					cull_collect_group_occluders(scene, child_path, c.name, c.group, cur, extras);
+				}
+		}
+	}
+}
+
 <*
- Cull hidden contact faces on `work_mesh` against peer visible parts in `scene` and
- disconnected internal shells inside `work_mesh`.
+ Cull hidden contact faces on `work_mesh` against peer visible parts and static groups in `scene`
+ and disconnected internal shells inside `work_mesh`.
 
- When `target_part_idx >= 0`, every other visible non-empty part in `scene` acts as an
- external occluder. Pass `target_part_idx = -1` when `work_mesh` already merges all
- visible parts (culling happens between disconnected shells inside `work_mesh` using
- `scene`'s material opacity table).
+ Animated target parts/meshes and animated peer parts or group subtrees are skipped so moving
+ geometry never loses faces or deletes faces on adjacent static geometry.
 
- @param [&in] scene : "Scene providing peer parts and material opacity definitions"
+ When `target_part_idx >= 0`, every other static visible non-empty part and group subtree in
+ `scene` acts as an external occluder. Pass `target_part_idx = -1` when `work_mesh` already merges
+ all visible parts (culling happens between disconnected shells inside `work_mesh` using `scene`'s
+ material opacity table).
+
+ @param [&in] scene : "Scene providing peer parts, groups, animations, and material opacity definitions"
  @param target_part_idx : "Index of the target part in `scene.parts`, or `-1` for a merged scene mesh"
  @param [&inout] work_mesh : "Working mesh mutated in place"
  @param contact_eps : "Maximum plane distance in meters for flush coplanar contact (> 0)"
@@ -1041,12 +1084,26 @@ fn CullStats cull_scene_part_contacts(
 	double contact_eps = DEFAULT_CONTACT_EPS,
 	bool[] mat_opaque_override = {}) => @pool()
 {
+	sz nf = work_mesh.faces.len();
+	if (work_mesh.has_animations())
+	{
+		return { .faces_before = nf, .faces_after = nf };
+	}
+	if (target_part_idx >= 0)
+	{
+		ScenePart* target = scene.parts.get_ref(target_part_idx);
+		if (target.mesh.has_animations() || scene.has_node_animation_at(target.name, target.name))
+		{
+			return { .faces_before = nf, .faces_after = nf };
+		}
+	}
+
 	bool[] mat_opaque = mat_opaque_override.len > 0
 		? mat_opaque_override
 		: scene_material_opaque_mask(scene, tmem);
 
 	List {PolyMesh*} extras;
-	extras.tinit(scene.parts.len());
+	extras.tinit(scene.parts.len() + scene.groups.len());
 
 	if (target_part_idx >= 0)
 	{
@@ -1055,7 +1112,15 @@ fn CullStats cull_scene_part_contacts(
 			if (i == target_part_idx) continue;
 			ScenePart* peer = scene.parts.get_ref(i);
 			if (peer.hidden || peer.mesh.verts.len() == 0 || peer.mesh.faces.len() == 0) continue;
+			if (peer.mesh.has_animations() || scene.has_node_animation_at(peer.name, peer.name)) continue;
 			extras.push(&peer.mesh);
+		}
+
+		Mat4d ident = kmath::mat4d_identity();
+		foreach (&g : scene.groups)
+		{
+			if (g.hidden) continue;
+			cull_collect_group_occluders(scene, g.name, g.name, &g.group, ident, &extras);
 		}
 	}
 

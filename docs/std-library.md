@@ -1,6 +1,6 @@
 # Standard Library Catalog (`std/`)
 
-`kiln` ships with parametric, watertight 2-manifold geometry macros (`std/hardware.kiln`, `std/arch.kiln`, `std/organic.kiln`, `std/anatomy.kiln`) and procedural mask & smart-material shader macros (`std/masks.kiln`, `std/materials.kiln`, `std/characters.kiln`). All geometry dimensions are in native right-handed **Y-up** meters.
+`kiln` ships with parametric, watertight 2-manifold geometry macros (`std/hardware.kiln`, `std/arch.kiln`, `std/organic.kiln`, `std/anatomy.kiln`), procedural mask & smart-material shader macros (`std/masks.kiln`, `std/materials.kiln`, `std/characters.kiln`), and declarative game-scene animation helpers (`std/anim.kiln`). All geometry dimensions are in native right-handed **Y-up** meters.
 
 ```python
 import "std/hardware.kiln"
@@ -10,6 +10,7 @@ import "std/anatomy.kiln"
 import "std/masks.kiln"
 import "std/materials.kiln"
 import "std/characters.kiln"
+import "std/anim.kiln"
 ```
 
 ---
@@ -237,4 +238,39 @@ _crest_plate = fitted_garment(_hero, region="chest", offset=0.012, thickness=0.0
   | mat(stamped_steel)
 
 knight = merge([_hero, _hair, _crest_plate]) | ground()
+```
+
+---
+
+## `std/anim.kiln` (9 Macros)
+
+Ready-to-use declarative game-scene animation helpers returning target-free `AnimDef` values attachable to meshes, `group(...)` rigs, or materials via `| anim(...)` (see [`animations.md`](animations.md)). Parameters named `axis` accept axis strings (`"x"`, `"y"`, `"z"`, `"-x"`, `"-y"`, `"-z"`) or 3-tuples `(ax, ay, az)`.
+
+| Macro & Signature | Animation Behavior |
+|---|---|
+| `anim_windmill(rpm=10, axis="z")` | Continuous windmill rotor spin (`spin(axis=axis, rpm=rpm)`) |
+| `anim_fan(rpm=90, axis="y")` | Continuous ceiling/cooling fan spin (`spin(axis=axis, rpm=rpm)`) |
+| `anim_planet_spin(duration=8.0, axis="y", deg=360.0)` | Steady planetary or turntable rotation (`spin(axis=axis, duration=duration, deg=deg)`) |
+| `anim_pickup_bob(amp=0.15, duration=2.0, spin_duration=3.0)` | Combined Y-axis spin and smooth bob (`bob` only when `spin_duration <= 0`) |
+| `anim_door_swing(angle=95.0, duration=0.75, axis="y")` | Non-looping `in_out` hinge swing from `(0, 0, 0)` to `angle` degrees around `axis` |
+| `anim_pendulum(angle=15.0, duration=3.0, axis="z")` | Smooth pendulum sway (`sway(angle=angle, axis=axis, duration=duration)`) |
+| `anim_breathe(min=0.95, max=1.05, duration=2.4)` | Gentle looping scale pulse (`pulse(min=min, max=max, duration=duration)`) |
+| `anim_beacon_glow(min=1.0, max=5.0, duration=1.6)` | Looping `MAT_EMISSIVE_STRENGTH` glow pulse (`pulse_emissive(...)`) |
+| `anim_water_scroll(speed=(0.0, -0.35), duration=2.0)` | Continuous `MAT_UV_OFFSET` scroll (`scroll_uv(speed=speed, duration=duration)`) |
+
+### Example
+
+```python
+import "std/anim.kiln"
+
+material beacon_mat = pbr(color="#2266ff", emissive="#44aaff", emissive_strength=2.0) | anim(anim_beacon_glow(), clip="beacon")
+material river_mat  = pbr(color="#1a5c8a", rough=0.15, tileable=true) | anim(anim_water_scroll(), clip="river")
+
+clip("idle")
+pickup = icosphere(0.25) | move(0, 1.0, 0) | anim(anim_pickup_bob(), pivot=center)
+beacon = box(0.3, 0.8, 0.3) | ground() | move(2.0, 0, 0) | mat(beacon_mat)
+river  = box(2.0, 0.04, 4.0) | ground() | move(-2.0, 0, 0) | mat(river_mat)
+
+clip("")
+door = box(0.9, 2.1, 0.08) | move(0.45, 1.05, 2.0) | anim(anim_door_swing(), pivot=(0, 0, 2.0), clip="open")
 ```

@@ -156,6 +156,8 @@ struct GlbExportTracker @private
 	Allocator allocator;
 	MatAnimFlags[] mat_flags;
 	HashMap {String, uint} node_map;
+	HashMap {String, uint} leaf_map;
+	HashMap {String, sz} leaf_counts;
 	HashMap {String, bool} anim_nodes;
 	List {ExportedMatInfo} exported_mats;
 }
@@ -169,6 +171,8 @@ fn void GlbExportTracker.init(&self, Allocator allocator, sz mat_count)
 		self.mat_flags = alloc::new_array(allocator, MatAnimFlags, mat_count);
 	}
 	self.node_map.init(allocator);
+	self.leaf_map.init(allocator);
+	self.leaf_counts.init(allocator);
 	self.anim_nodes.init(allocator);
 	self.exported_mats.init(allocator);
 }
@@ -179,6 +183,8 @@ fn void GlbExportTracker.free(&self)
 	{
 		if (self.mat_flags.len > 0) alloc::free(self.allocator, self.mat_flags);
 		self.node_map.free();
+		self.leaf_map.free();
+		self.leaf_counts.free();
 		self.anim_nodes.free();
 		foreach (&em : self.exported_mats)
 		{
@@ -196,18 +202,42 @@ fn MatAnimFlags GlbExportTracker.flags_for(&self, MatId id) @inline
 	return self.mat_flags[(sz)id];
 }
 
-fn bool GlbExportTracker.is_node_animated(&self, String name) @inline
+fn bool GlbExportTracker.is_node_animated(&self, String node_path, String leaf_name = "") @inline
 {
-	return name.len > 0 && self.anim_nodes.has_key(name);
+	if (node_path.len > 0 && self.anim_nodes.has_key(node_path)) return true;
+	if (leaf_name.len > 0 && self.anim_nodes.has_key(leaf_name)) return true;
+	return false;
 }
 
-fn void GlbExportTracker.record_node(&self, String name, uint node_idx, bool is_top_level)
+fn void GlbExportTracker.record_node(&self, String node_path, String leaf_name, uint node_idx, bool is_top_level)
 {
-	if (name.len == 0) return;
-	if (is_top_level || !self.node_map.has_key(name))
+	if (node_path.len > 0)
 	{
-		self.node_map[name] = node_idx;
+		if (is_top_level || !self.node_map.has_key(node_path))
+		{
+			self.node_map[node_path] = node_idx;
+		}
 	}
+	if (leaf_name.len > 0 && !is_top_level)
+	{
+		sz prev = self.leaf_counts[leaf_name] ?? 0;
+		self.leaf_counts[leaf_name] = prev + 1;
+		if (prev == 0 && !self.leaf_map.has_key(leaf_name))
+		{
+			self.leaf_map[leaf_name] = node_idx;
+		}
+	}
+}
+
+fn uint? GlbExportTracker.lookup_node(&self, String target)
+{
+	if (target.len == 0) return NOT_FOUND~;
+	if (try idx = self.node_map[target]) return idx;
+	if (!target.contains_char('/') && (self.leaf_counts[target] ?? 0) == 1)
+	{
+		if (try idx = self.leaf_map[target]) return idx;
+	}
+	return NOT_FOUND~;
 }
 
 fn void GlbExportTracker.record_material(
@@ -2338,6 +2368,30 @@ fn void emit_unbaked_lods(
 	}
 }
 
+fn uint create_anim_lod_parent(
+	GlbExportCtx* ctx,
+	String name,
+	String node_path,
+	Vec3 pivot,
+	int parent_node,
+	mesh::NodeExtras* extras
+) @private
+{
+	uint anim_parent = ctx.builder.add_node(name, mesh: -1, translation: pivot);
+	if (parent_node >= 0)
+	{
+		ctx.builder.add_child((uint)parent_node, anim_parent);
+	}
+	else
+	{
+		ctx.builder.add_root(anim_parent);
+	}
+	apply_node_extras(ctx.builder, anim_parent, extras);
+	ctx.tracker.record_node(node_path, name, anim_parent, is_top_level: parent_node < 0);
+	ctx.stats.nodes++;
+	return anim_parent;
+}
+
 fn bool? emit_baked_part_lods(
 	GlbExportCtx* ctx,
 	tex::BakedPart* part,
@@ -2347,7 +2401,8 @@ fn bool? emit_baked_part_lods(
 	bool has_external_colliders = false,
 	uint* out_lod0_node = null,
 	int parent_node = -1,
-	bool record_part_node = true
+	bool record_part_node = true,
+	String parent_path = ""
 ) @private => @pool()
 {
 	Vec3 pivot = kmath::vec3d_to_f(part.pivot);
@@ -2357,33 +2412,52 @@ fn bool? emit_baked_part_lods(
 	int[] baked_mat_remap = alloc::new_array(tmem, int, ctx.scene.materials.len());
 	foreach (&slot : baked_mat_remap) *slot = -1;
 
+	String node_path = parent_path.len > 0
+		? string::tformat("%s/%s", parent_path, part.part_name)
+		: (part.node_path.len > 0 ? part.node_path : part.part_name);
 	String lod0_name = extra_lods > 0
 		? string::tformat("%s_LOD0", part.part_name)
 		: part.part_name;
-	bool animated_part = record_part_node && ctx.tracker.is_node_animated(part.part_name);
+	bool animated_part = record_part_node && ctx.tracker.is_node_animated(node_path, part.part_name);
+	bool use_anim_lod_parent = animated_part && extra_lods > 0;
+
+	if (use_anim_lod_parent && (part.tri.positions.len() == 0
+		|| math::min(part.tri.tri_materials.len(), part.tri.indices.len() / 3) == 0))
+	{
+		return false;
+	}
+
+	int lod_parent = parent_node;
+	Vec3 lod_translation = pivot;
+	if (use_anim_lod_parent)
+	{
+		lod_parent = (int)create_anim_lod_parent(
+			ctx, part.part_name, node_path, pivot, parent_node, &part.extras);
+		lod_translation = { 0, 0, 0 };
+	}
 
 	uint lod0_node = 0;
 	bool ok = emit_tri_mesh(
 		ctx,
 		lod0_name,
 		&part.tri,
-		pivot,
+		lod_translation,
 		part,
 		multi_part,
 		collider_mode,
 		out_node: &lod0_node,
 		collider_tri: collider_tri,
 		has_external_colliders: has_external_colliders,
-		preserve_node_trs: animated_part,
+		preserve_node_trs: animated_part && !use_anim_lod_parent,
 		baked_mat_remap: baked_mat_remap,
-		parent_node: parent_node,
-		extras: &part.extras
+		parent_node: lod_parent,
+		extras: use_anim_lod_parent ? null : &part.extras
 	)!;
 	if (!ok) return false;
 	if (out_lod0_node != null) *out_lod0_node = lod0_node;
-	if (record_part_node)
+	if (record_part_node && !use_anim_lod_parent)
 	{
-		ctx.tracker.record_node(part.part_name, lod0_node, is_top_level: parent_node < 0);
+		ctx.tracker.record_node(node_path, part.part_name, lod0_node, is_top_level: parent_node < 0);
 	}
 
 	for (sz li = 0; li < extra_lods; li++)
@@ -2393,12 +2467,12 @@ fn bool? emit_baked_part_lods(
 			ctx,
 			lod_name,
 			part.lods.get_ref(li),
-			pivot,
+			lod_translation,
 			part,
 			multi_part,
 			NONE,
 			baked_mat_remap: baked_mat_remap,
-			parent_node: parent_node
+			parent_node: lod_parent
 		)!;
 	}
 	return true;
@@ -2409,7 +2483,8 @@ fn bool emit_unbaked_mesh_node(
 	sz part_idx,
 	String name,
 	PolyMesh* mesh_ptr,
-	int parent_node = -1
+	int parent_node = -1,
+	String parent_path = ""
 ) @private => @pool()
 {
 	ColliderMode eff = resolve_collider_mode(ctx.opts.collider_mode, mesh_ptr.collider);
@@ -2440,29 +2515,45 @@ fn bool emit_unbaked_mesh_node(
 	}
 
 	TriMesh tri = work_ptr.triangulate(tmem);
-	if (tri.tri_materials.len() == 0) return false;
+	if (tri.positions.len() == 0 || tri.tri_materials.len() == 0 || tri.indices.len() < 3) return false;
+
+	String node_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, name) : name;
+	bool is_animated = ctx.tracker.is_node_animated(node_path, name);
+	bool use_anim_lod_parent = is_animated && ctx.opts.lods > 1;
+
+	int lod_parent = parent_node;
+	Vec3 lod_translation = pivot;
+	if (use_anim_lod_parent)
+	{
+		lod_parent = (int)create_anim_lod_parent(
+			ctx, name, node_path, pivot, parent_node, &mesh_ptr.extras);
+		lod_translation = { 0, 0, 0 };
+	}
 
 	uint lod0_node = 0;
 	bool ok = emit_tri_mesh(
 		ctx,
 		lod0_name,
 		&tri,
-		pivot,
+		lod_translation,
 		null,
 		false,
 		eff,
 		out_node: &lod0_node,
 		collider_tri: collider_tri,
-		preserve_node_trs: ctx.tracker.is_node_animated(name),
-		parent_node: parent_node,
-		extras: &mesh_ptr.extras
+		preserve_node_trs: is_animated && !use_anim_lod_parent,
+		parent_node: lod_parent,
+		extras: use_anim_lod_parent ? null : &mesh_ptr.extras
 	) ?? false;
 	if (!ok) return false;
-	ctx.tracker.record_node(name, lod0_node, is_top_level: parent_node < 0);
+	if (!use_anim_lod_parent)
+	{
+		ctx.tracker.record_node(node_path, name, lod0_node, is_top_level: parent_node < 0);
+	}
 
 	if (ctx.opts.lods > 1)
 	{
-		emit_unbaked_lods(ctx, name, work_ptr, pivot, parent_node);
+		emit_unbaked_lods(ctx, name, work_ptr, lod_translation, lod_parent);
 	}
 	return true;
 }
@@ -2476,10 +2567,12 @@ fn void emit_unbaked_group(
 	GlbExportCtx* ctx,
 	String name,
 	mesh::SceneGroup* grp,
-	int parent_node
-) @private
+	int parent_node,
+	String parent_path = ""
+) @private => @pool()
 {
 	GltfBuilder* builder = ctx.builder;
+	String grp_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, name) : name;
 	uint gnode = builder.add_node(
 		name,
 		mesh: -1,
@@ -2496,7 +2589,7 @@ fn void emit_unbaked_group(
 		builder.add_root(gnode);
 	}
 	apply_node_extras(builder, gnode, &grp.extras);
-	ctx.tracker.record_node(name, gnode, is_top_level: parent_node < 0);
+	ctx.tracker.record_node(grp_path, name, gnode, is_top_level: parent_node < 0);
 	ctx.stats.nodes++;
 
 	foreach (&c : grp.children)
@@ -2504,11 +2597,11 @@ fn void emit_unbaked_group(
 		switch (c.kind)
 		{
 			case MESH:
-				emit_unbaked_mesh_node(ctx, -1, c.name, &c.mesh, parent_node: (int)gnode);
+				emit_unbaked_mesh_node(ctx, -1, c.name, &c.mesh, parent_node: (int)gnode, parent_path: grp_path);
 			case GROUP:
 				if (c.group != null)
 				{
-					emit_unbaked_group(ctx, c.name, c.group, (int)gnode);
+					emit_unbaked_group(ctx, c.name, c.group, (int)gnode, parent_path: grp_path);
 				}
 		}
 	}
@@ -2876,11 +2969,15 @@ fn void? emit_baked_group(
 	GlbExportCtx* ctx,
 	tex::BakedGroup* grp,
 	int parent_node,
-	bool multi_part
-) @private
+	bool multi_part,
+	String parent_path = ""
+) @private => @pool()
 {
 	GltfBuilder* builder = ctx.builder;
 	tex::BakedScene* baked = ctx.opts.baked;
+	String grp_path = parent_path.len > 0
+		? string::tformat("%s/%s", parent_path, grp.name)
+		: (grp.node_path.len > 0 ? grp.node_path : grp.name);
 	uint gnode = builder.add_node(
 		grp.name,
 		mesh: -1,
@@ -2897,7 +2994,7 @@ fn void? emit_baked_group(
 		builder.add_root(gnode);
 	}
 	apply_node_extras(builder, gnode, &grp.extras);
-	ctx.tracker.record_node(grp.name, gnode, is_top_level: parent_node < 0);
+	ctx.tracker.record_node(grp_path, grp.name, gnode, is_top_level: parent_node < 0);
 	ctx.stats.nodes++;
 
 	foreach (&c : grp.children)
@@ -2908,11 +3005,11 @@ fn void? emit_baked_group(
 				if (c.part_idx < 0 || c.part_idx >= baked.parts.len()) continue;
 				tex::BakedPart* part = baked.parts.get_ref(c.part_idx);
 				ColliderMode eff = resolve_collider_mode(ctx.opts.collider_mode, part.collider);
-				(void)emit_baked_part_lods(ctx, part, multi_part, eff, parent_node: (int)gnode)!;
+				(void)emit_baked_part_lods(ctx, part, multi_part, eff, parent_node: (int)gnode, parent_path: grp_path)!;
 			case GROUP:
 				if (c.group != null)
 				{
-					emit_baked_group(ctx, c.group, (int)gnode, multi_part)!;
+					emit_baked_group(ctx, c.group, (int)gnode, multi_part, parent_path: grp_path)!;
 				}
 		}
 	}
@@ -3244,6 +3341,13 @@ fn void push_export_warning(GlbExportCtx* ctx, String msg) @private
 	out.push(msg.copy(alloc));
 }
 
+fn float srgb_to_linear_deriv(float c) @private @inline
+{
+	float x = math::clamp(c, 0.0f, 1.0f);
+	if (x <= 0.04045f) return 1.0f / 12.92f;
+	return (2.4f / 1.055f) * math::pow((x + 0.055f) / 1.055f, 1.4f);
+}
+
 fn bool emit_node_anim_channel(
 	GlbExportCtx* ctx,
 	String clip_name,
@@ -3254,7 +3358,7 @@ fn bool emit_node_anim_channel(
 	gltf::Interpolation interp
 ) @private
 {
-	uint? node_idx = ctx.tracker.node_map[ch.target_name];
+	uint? node_idx = ctx.tracker.lookup_node(ch.target_name);
 	if (catch node_idx)
 	{
 		push_export_warning(
@@ -3274,16 +3378,48 @@ fn bool emit_node_anim_channel(
 	gltf::AnimationProperty prop;
 	if (ch.kind == NODE_ROTATION)
 	{
-		Quaternionf[] rots = alloc::new_array(tmem, Quaternionf, keys.len);
-		foreach (ki, k : keys) rots[ki] = normalize_gltf_quat(k.value);
-		out_acc = ctx.builder.add_rotations(rots);
+		if (interp == gltf::Interpolation.CUBICSPLINE)
+		{
+			Quaternionf[] rots = alloc::new_array(tmem, Quaternionf, keys.len * 3);
+			foreach (ki, k : keys)
+			{
+				Quaternionf q_in;
+				q_in.v = k.in_tangent;
+				Quaternionf q_out;
+				q_out.v = k.out_tangent;
+				rots[ki * 3 + 0] = q_in;
+				rots[ki * 3 + 1] = normalize_gltf_quat(k.value);
+				rots[ki * 3 + 2] = q_out;
+			}
+			out_acc = ctx.builder.add_rotations(rots);
+		}
+		else
+		{
+			Quaternionf[] rots = alloc::new_array(tmem, Quaternionf, keys.len);
+			foreach (ki, k : keys) rots[ki] = normalize_gltf_quat(k.value);
+			out_acc = ctx.builder.add_rotations(rots);
+		}
 		prop = gltf::AnimationProperty.ROTATION;
 	}
 	else
 	{
-		Vec3[] vecs = alloc::new_array(tmem, Vec3, keys.len);
-		foreach (ki, k : keys) vecs[ki] = { k.value[0], k.value[1], k.value[2] };
-		out_acc = ctx.builder.add_vectors(vecs);
+		if (interp == gltf::Interpolation.CUBICSPLINE)
+		{
+			Vec3[] vecs = alloc::new_array(tmem, Vec3, keys.len * 3);
+			foreach (ki, k : keys)
+			{
+				vecs[ki * 3 + 0] = { k.in_tangent[0], k.in_tangent[1], k.in_tangent[2] };
+				vecs[ki * 3 + 1] = { k.value[0], k.value[1], k.value[2] };
+				vecs[ki * 3 + 2] = { k.out_tangent[0], k.out_tangent[1], k.out_tangent[2] };
+			}
+			out_acc = ctx.builder.add_vectors(vecs);
+		}
+		else
+		{
+			Vec3[] vecs = alloc::new_array(tmem, Vec3, keys.len);
+			foreach (ki, k : keys) vecs[ki] = { k.value[0], k.value[1], k.value[2] };
+			out_acc = ctx.builder.add_vectors(vecs);
+		}
 		prop = ch.kind == NODE_TRANSLATION
 			? gltf::AnimationProperty.TRANSLATION
 			: gltf::AnimationProperty.SCALE;
@@ -3327,6 +3463,7 @@ fn bool emit_mat_anim_channel(
 	}
 
 	GltfBuilder* builder = ctx.builder;
+	bool is_cubic = interp == gltf::Interpolation.CUBICSPLINE;
 	switch (ch.kind)
 	{
 		case MAT_UV_OFFSET:
@@ -3355,16 +3492,44 @@ fn bool emit_mat_anim_channel(
 			String prop;
 			if (ch.kind == MAT_UV_ROTATION)
 			{
-				float[] rots = alloc::new_array(tmem, float, keys.len);
-				foreach (ki, k : keys) rots[ki] = k.value[0];
-				out_acc = builder.add_scalars(rots);
+				if (is_cubic)
+				{
+					float[] rots = alloc::new_array(tmem, float, keys.len * 3);
+					foreach (ki, k : keys)
+					{
+						rots[ki * 3 + 0] = k.in_tangent[0];
+						rots[ki * 3 + 1] = k.value[0];
+						rots[ki * 3 + 2] = k.out_tangent[0];
+					}
+					out_acc = builder.add_scalars(rots);
+				}
+				else
+				{
+					float[] rots = alloc::new_array(tmem, float, keys.len);
+					foreach (ki, k : keys) rots[ki] = k.value[0];
+					out_acc = builder.add_scalars(rots);
+				}
 				prop = "rotation";
 			}
 			else
 			{
-				Vec2[] vecs = alloc::new_array(tmem, Vec2, keys.len);
-				foreach (ki, k : keys) vecs[ki] = { k.value[0], k.value[1] };
-				out_acc = builder.add_vec2_keys(vecs);
+				if (is_cubic)
+				{
+					Vec2[] vecs = alloc::new_array(tmem, Vec2, keys.len * 3);
+					foreach (ki, k : keys)
+					{
+						vecs[ki * 3 + 0] = { k.in_tangent[0], k.in_tangent[1] };
+						vecs[ki * 3 + 1] = { k.value[0], k.value[1] };
+						vecs[ki * 3 + 2] = { k.out_tangent[0], k.out_tangent[1] };
+					}
+					out_acc = builder.add_vec2_keys(vecs);
+				}
+				else
+				{
+					Vec2[] vecs = alloc::new_array(tmem, Vec2, keys.len);
+					foreach (ki, k : keys) vecs[ki] = { k.value[0], k.value[1] };
+					out_acc = builder.add_vec2_keys(vecs);
+				}
 				prop = ch.kind == MAT_UV_OFFSET ? "offset" : "scale";
 			}
 			uint samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
@@ -3377,17 +3542,40 @@ fn bool emit_mat_anim_channel(
 		case MAT_BASE_COLOR:
 			uint anim_idx = ensure_clip_animation(ctx, clip_name, anim_idx_slot);
 			uint in_acc = builder.add_times(times);
-			Vec4[] cols = alloc::new_array(tmem, Vec4, keys.len);
-			foreach (ki, k : keys)
+			uint out_acc;
+			if (is_cubic)
 			{
-				cols[ki] = {
-					kmath::srgb_to_linear(k.value[0]),
-					kmath::srgb_to_linear(k.value[1]),
-					kmath::srgb_to_linear(k.value[2]),
-					math::clamp(k.value[3], 0.0f, 1.0f),
-				};
+				Vec4[] cols = alloc::new_array(tmem, Vec4, keys.len * 3);
+				foreach (ki, k : keys)
+				{
+					float dr = srgb_to_linear_deriv(k.value[0]);
+					float dg = srgb_to_linear_deriv(k.value[1]);
+					float db = srgb_to_linear_deriv(k.value[2]);
+					cols[ki * 3 + 0] = { k.in_tangent[0] * dr, k.in_tangent[1] * dg, k.in_tangent[2] * db, k.in_tangent[3] };
+					cols[ki * 3 + 1] = {
+						kmath::srgb_to_linear(k.value[0]),
+						kmath::srgb_to_linear(k.value[1]),
+						kmath::srgb_to_linear(k.value[2]),
+						math::clamp(k.value[3], 0.0f, 1.0f),
+					};
+					cols[ki * 3 + 2] = { k.out_tangent[0] * dr, k.out_tangent[1] * dg, k.out_tangent[2] * db, k.out_tangent[3] };
+				}
+				out_acc = builder.add_vec4_keys(cols);
 			}
-			uint out_acc = builder.add_vec4_keys(cols);
+			else
+			{
+				Vec4[] cols = alloc::new_array(tmem, Vec4, keys.len);
+				foreach (ki, k : keys)
+				{
+					cols[ki] = {
+						kmath::srgb_to_linear(k.value[0]),
+						kmath::srgb_to_linear(k.value[1]),
+						kmath::srgb_to_linear(k.value[2]),
+						math::clamp(k.value[3], 0.0f, 1.0f),
+					};
+				}
+				out_acc = builder.add_vec4_keys(cols);
+			}
 			uint samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
 			foreach (em : matched)
 			{
@@ -3413,17 +3601,37 @@ fn bool emit_mat_anim_channel(
 				}
 				else
 				{
-					Vec4[] cols = alloc::new_array(tmem, Vec4, keys.len);
-					foreach (ki, k : keys)
+					uint out_acc;
+					if (is_cubic)
 					{
-						cols[ki] = {
-							em.linear_base_rgb.x,
-							em.linear_base_rgb.y,
-							em.linear_base_rgb.z,
-							math::clamp(k.value[0], 0.0f, 1.0f),
-						};
+						Vec4[] cols = alloc::new_array(tmem, Vec4, keys.len * 3);
+						foreach (ki, k : keys)
+						{
+							cols[ki * 3 + 0] = { 0.0f, 0.0f, 0.0f, k.in_tangent[0] };
+							cols[ki * 3 + 1] = {
+								em.linear_base_rgb.x,
+								em.linear_base_rgb.y,
+								em.linear_base_rgb.z,
+								math::clamp(k.value[0], 0.0f, 1.0f),
+							};
+							cols[ki * 3 + 2] = { 0.0f, 0.0f, 0.0f, k.out_tangent[0] };
+						}
+						out_acc = builder.add_vec4_keys(cols);
 					}
-					uint out_acc = builder.add_vec4_keys(cols);
+					else
+					{
+						Vec4[] cols = alloc::new_array(tmem, Vec4, keys.len);
+						foreach (ki, k : keys)
+						{
+							cols[ki] = {
+								em.linear_base_rgb.x,
+								em.linear_base_rgb.y,
+								em.linear_base_rgb.z,
+								math::clamp(k.value[0], 0.0f, 1.0f),
+							};
+						}
+						out_acc = builder.add_vec4_keys(cols);
+					}
 					samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
 					seen.push({ .rgb = em.linear_base_rgb, .sampler = samp });
 				}
@@ -3438,9 +3646,24 @@ fn bool emit_mat_anim_channel(
 		case MAT_EMISSIVE_STRENGTH:
 			uint anim_idx = ensure_clip_animation(ctx, clip_name, anim_idx_slot);
 			uint in_acc = builder.add_times(times);
-			float[] vals = alloc::new_array(tmem, float, keys.len);
-			foreach (ki, k : keys) vals[ki] = math::max(k.value[0], 0.0f);
-			uint out_acc = builder.add_scalars(vals);
+			uint out_acc;
+			if (is_cubic)
+			{
+				float[] vals = alloc::new_array(tmem, float, keys.len * 3);
+				foreach (ki, k : keys)
+				{
+					vals[ki * 3 + 0] = k.in_tangent[0];
+					vals[ki * 3 + 1] = math::max(k.value[0], 0.0f);
+					vals[ki * 3 + 2] = k.out_tangent[0];
+				}
+				out_acc = builder.add_scalars(vals);
+			}
+			else
+			{
+				float[] vals = alloc::new_array(tmem, float, keys.len);
+				foreach (ki, k : keys) vals[ki] = math::max(k.value[0], 0.0f);
+				out_acc = builder.add_scalars(vals);
+			}
 			uint samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
 			foreach (em : matched)
 			{
@@ -3455,16 +3678,38 @@ fn bool emit_mat_anim_channel(
 		case MAT_EMISSIVE_COLOR:
 			uint anim_idx = ensure_clip_animation(ctx, clip_name, anim_idx_slot);
 			uint in_acc = builder.add_times(times);
-			Vec3[] vecs = alloc::new_array(tmem, Vec3, keys.len);
-			foreach (ki, k : keys)
+			uint out_acc;
+			if (is_cubic)
 			{
-				vecs[ki] = {
-					math::max(kmath::srgb_to_linear(k.value[0]), 0.0f),
-					math::max(kmath::srgb_to_linear(k.value[1]), 0.0f),
-					math::max(kmath::srgb_to_linear(k.value[2]), 0.0f),
-				};
+				Vec3[] vecs = alloc::new_array(tmem, Vec3, keys.len * 3);
+				foreach (ki, k : keys)
+				{
+					float dr = srgb_to_linear_deriv(k.value[0]);
+					float dg = srgb_to_linear_deriv(k.value[1]);
+					float db = srgb_to_linear_deriv(k.value[2]);
+					vecs[ki * 3 + 0] = { k.in_tangent[0] * dr, k.in_tangent[1] * dg, k.in_tangent[2] * db };
+					vecs[ki * 3 + 1] = {
+						math::max(kmath::srgb_to_linear(k.value[0]), 0.0f),
+						math::max(kmath::srgb_to_linear(k.value[1]), 0.0f),
+						math::max(kmath::srgb_to_linear(k.value[2]), 0.0f),
+					};
+					vecs[ki * 3 + 2] = { k.out_tangent[0] * dr, k.out_tangent[1] * dg, k.out_tangent[2] * db };
+				}
+				out_acc = builder.add_vectors(vecs);
 			}
-			uint out_acc = builder.add_vectors(vecs);
+			else
+			{
+				Vec3[] vecs = alloc::new_array(tmem, Vec3, keys.len);
+				foreach (ki, k : keys)
+				{
+					vecs[ki] = {
+						math::max(kmath::srgb_to_linear(k.value[0]), 0.0f),
+						math::max(kmath::srgb_to_linear(k.value[1]), 0.0f),
+						math::max(kmath::srgb_to_linear(k.value[2]), 0.0f),
+					};
+				}
+				out_acc = builder.add_vectors(vecs);
+			}
 			uint samp = builder.add_sampler(anim_idx, in_acc, out_acc, interp);
 			foreach (em : matched)
 			{
@@ -3550,9 +3795,13 @@ fn void emit_animations_and_vfx_extras(GlbExportCtx* ctx) @private => @pool()
 				float[] times = alloc::new_array(tmem, float, keys.len);
 				foreach (ki, k : keys) times[ki] = k.time;
 
-				gltf::Interpolation interp = (ch.interp == mesh::AnimInterp.STEP)
-					? gltf::Interpolation.STEP
-					: gltf::Interpolation.LINEAR;
+				gltf::Interpolation interp;
+				switch (ch.interp)
+				{
+					case LINEAR:      interp = gltf::Interpolation.LINEAR;
+					case STEP:        interp = gltf::Interpolation.STEP;
+					case CUBICSPLINE: interp = gltf::Interpolation.CUBICSPLINE;
+				}
 
 				bool emitted = false;
 				switch (ch.kind)

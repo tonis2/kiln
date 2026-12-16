@@ -11,6 +11,7 @@ import std::collections::list;
 import std::collections::map;
 import std::io::path;
 import std::math;
+import collision;
 import kiln::kmath;
 import kiln::mesh;
 
@@ -59,6 +60,7 @@ struct BakeCache
 struct BakedPart
 {
 	String part_name;                    // owned by `BakedScene.allocator`
+	String node_path;                    // hierarchical node path (e.g. `"group/part"`), owned by `BakedScene.allocator`
 	Vec3d pivot;                         // local export origin matching `part.mesh.pivot` (or `{0,0,0}` if merged)
 	mesh::ColliderMode collider;         // authored physics collider copied from `part.mesh.collider`
 	mesh::NodeExtras extras;             // optional glTF node `extras` copied from `part.mesh.extras`
@@ -85,6 +87,7 @@ struct BakedGroupChild
 struct BakedGroup
 {
 	String name;                     // owned by `BakedScene.allocator`
+	String node_path;                // hierarchical node path (e.g. `"group/sub"`), owned by `BakedScene.allocator`
 	Vec3d translation;               // local glTF translation in meters
 	Vec4d rotation;                  // local glTF unit quaternion `{ x, y, z, w }`
 	Vec3d scale;                     // local glTF scale
@@ -205,6 +208,7 @@ fn BakedPbrTextures*? BakedPart.find_texture(&self, mesh::MatId mat_id)
 fn void free_baked_part(BakedPart* self, Allocator allocator) @local
 {
 	if (self.part_name.len > 0) alloc::free(allocator, self.part_name);
+	if (self.node_path.len > 0) alloc::free(allocator, self.node_path);
 	self.extras.free();
 	self.tri.free();
 	foreach (&lod : self.lods) lod.free();
@@ -218,6 +222,7 @@ fn void free_baked_part(BakedPart* self, Allocator allocator) @local
 fn void free_baked_group(BakedGroup* self, Allocator allocator) @local
 {
 	if (self.name.len > 0) alloc::free(allocator, self.name);
+	if (self.node_path.len > 0) alloc::free(allocator, self.node_path);
 	self.extras.free();
 	foreach (&c : self.children)
 	{
@@ -359,36 +364,59 @@ fn void hash_occluder_mesh(mesh::PolyMesh* m, Mat4d xform, bool has_xform, ulong
 	foreach (vi : m.face_verts) hash_u64(h, (ulong)vi);
 }
 
-fn void hash_occluder_group(mesh::SceneGroup* grp, Mat4d parent_xform, ulong* h) @local
+fn bool is_root_part_animated(mesh::Scene* scene, mesh::ScenePart* part) @local @inline
 {
+	return part.mesh.has_animations() || scene.has_node_animation_at(part.name, part.name);
+}
+
+fn void hash_occluder_group(
+	mesh::Scene* scene,
+	String path_prefix,
+	String leaf_name,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform,
+	bool include_animated,
+	ulong* h) @local => @pool()
+{
+	if (!include_animated && (grp.has_animations() || scene.has_node_animation_at(path_prefix, leaf_name))) return;
 	Mat4d cur = parent_xform.mul(grp.local_matrix());
 	bool has_xform = !cur.is_identity();
 	foreach (&c : grp.children)
 	{
+		String child_path = string::tformat("%s/%s", path_prefix, c.name);
 		switch (c.kind)
 		{
 			case MESH:
+				if (!include_animated && (c.mesh.has_animations() || scene.has_node_animation_at(child_path, c.name)))
+				{
+					continue;
+				}
 				hash_occluder_mesh(&c.mesh, cur, has_xform, h);
 			case GROUP:
-				if (c.group != null) hash_occluder_group(c.group, cur, h);
+				if (c.group != null)
+				{
+					hash_occluder_group(scene, child_path, c.name, c.group, cur, include_animated, h);
+				}
 		}
 	}
 }
 
-// Hash all visible scene occluders so moving a neighboring part or group invalidates cross-part AO cache entries.
-fn ulong compute_occluder_scene_hash(mesh::Scene* scene) @local
+// Hash visible static scene occluders so moving a neighboring static part or group invalidates
+// cross-part AO cache entries while animated parts do not perturb static AO caches.
+fn ulong compute_occluder_scene_hash(mesh::Scene* scene, bool include_animated = false) @local
 {
 	ulong h = 0xcbf29ce484222325;
 	Mat4d ident = kmath::mat4d_identity();
 	foreach (&part : scene.parts)
 	{
 		if (part.hidden) continue;
+		if (!include_animated && is_root_part_animated(scene, part)) continue;
 		hash_occluder_mesh(&part.mesh, ident, false, &h);
 	}
 	foreach (&grp : scene.groups)
 	{
 		if (grp.hidden) continue;
-		hash_occluder_group(&grp.group, ident, &h);
+		hash_occluder_group(scene, grp.name, grp.name, &grp.group, ident, include_animated, &h);
 	}
 	return kmath::splitmix64(h);
 }
@@ -544,10 +572,114 @@ fn mesh::MatId normalize_scene_mat(mesh::Scene* scene, mesh::MatId id) @local @i
 	return (sz)id < scene.materials.len() ? id : (mesh::MatId)0;
 }
 
+fn void collect_static_occluder_polymesh(
+	mesh::PolyMesh* pm,
+	Mat4d xform,
+	bool has_xform,
+	List {Vec3f}* verts,
+	List {collision::Triangle}* tris) @local => @pool()
+{
+	if (pm.verts.len() == 0 || pm.faces.len() == 0) return;
+
+	sz max_face_tris = 0;
+	foreach (f : pm.faces)
+	{
+		if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
+	}
+	if (max_face_tris == 0) return;
+	sz[3][] face_tris = alloc::new_array(tmem, sz[3], max_face_tris);
+
+	Vec3d[] xverts = pm.verts.array_view();
+	bool flip = false;
+	if (has_xform)
+	{
+		xverts = alloc::new_array(tmem, Vec3d, pm.verts.len());
+		foreach (i, v : pm.verts) xverts[i] = xform.mul_point(v);
+		flip = xform.det3() < 0.0;
+	}
+
+	uint base_v = (uint)verts.len();
+	foreach (v : xverts) verts.push(kmath::vec3d_to_f(v));
+
+	for (sz fi = 0; fi < pm.faces.len(); fi++)
+	{
+		mesh::Face f = pm.faces[fi];
+		if (f.count < 3) continue;
+		uint[] loop = pm.face_indices(fi);
+		sz n_tris = mesh::triangulate_face_corners(xverts, loop, { 0, 0, 0 }, face_tris);
+		for (sz ti = 0; ti < n_tris; ti++)
+		{
+			sz[3] t = face_tris[ti];
+			if (flip)
+			{
+				tris.push({ base_v + loop[t[0]], base_v + loop[t[2]], base_v + loop[t[1]] });
+			}
+			else
+			{
+				tris.push({ base_v + loop[t[0]], base_v + loop[t[1]], base_v + loop[t[2]] });
+			}
+		}
+	}
+}
+
+fn void collect_static_occluder_group(
+	mesh::Scene* scene,
+	String path_prefix,
+	String leaf_name,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform,
+	List {Vec3f}* verts,
+	List {collision::Triangle}* tris) @local => @pool()
+{
+	if (grp.has_animations() || scene.has_node_animation_at(path_prefix, leaf_name)) return;
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	bool has_xform = !cur.is_identity();
+	foreach (&c : grp.children)
+	{
+		String child_path = string::tformat("%s/%s", path_prefix, c.name);
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.has_animations() || scene.has_node_animation_at(child_path, c.name)) continue;
+				collect_static_occluder_polymesh(&c.mesh, cur, has_xform, verts, tris);
+			case GROUP:
+				if (c.group != null)
+				{
+					collect_static_occluder_group(scene, child_path, c.name, c.group, cur, verts, tris);
+				}
+		}
+	}
+}
+
+fn void init_static_scene_occluder(BakeOccluder* occ, mesh::Scene* scene, Allocator allocator) @local
+{
+	*occ = {};
+	occ.allocator = allocator;
+	occ.verts.init(allocator);
+	occ.tris.init(allocator);
+
+	Mat4d ident = kmath::mat4d_identity();
+	foreach (&part : scene.parts)
+	{
+		if (part.hidden || is_root_part_animated(scene, part)) continue;
+		collect_static_occluder_polymesh(&part.mesh, ident, false, &occ.verts, &occ.tris);
+	}
+	foreach (&grp : scene.groups)
+	{
+		if (grp.hidden) continue;
+		collect_static_occluder_group(scene, grp.name, grp.name, &grp.group, ident, &occ.verts, &occ.tris);
+	}
+	if (occ.tris.len() > 0)
+	{
+		occ.bvh = collision::create_tri_bvh(occ.verts.entries, occ.tris.entries, occ.tris.len(), allocator);
+	}
+}
+
 struct SharedOccluder @local
 {
 	mesh::Scene* scene;
 	bool ao_enabled;
+	bool include_animated;
 	bool initialized;
 	BakeOccluder occ;
 	Allocator allocator;
@@ -558,7 +690,14 @@ fn BakeOccluder* SharedOccluder.acquire(&self, mesh::TriMesh* fallback_tri, Vec3
 	if (!self.ao_enabled && !need_bvh) return null;
 	if (!self.initialized)
 	{
-		self.occ.init(self.scene, fallback_tri, pivot, self.allocator);
+		if (self.scene != null && !self.include_animated)
+		{
+			init_static_scene_occluder(&self.occ, self.scene, self.allocator);
+		}
+		else
+		{
+			self.occ.init(self.scene, fallback_tri, pivot, self.allocator);
+		}
 		self.initialized = true;
 	}
 	return &self.occ;
@@ -842,7 +981,8 @@ fn void? run_slices_transfer(
 			texel_regions);
 		for (sz i = 0; i < count; i++) part_mask[i] = part_mask[i] && orig_valid[i];
 
-		mesh::Scene* occ_scene = (!bake_opts.disable_ao && s.scene != null
+		bool part_animated = s.part != null && s.scene != null && is_root_part_animated(s.scene, s.part);
+		mesh::Scene* occ_scene = (!bake_opts.disable_ao && !part_animated && s.scene != null
 			&& (s.scene.parts.len() > 1 || s.scene.groups.len() > 0))
 			? s.scene
 			: null;
@@ -1464,7 +1604,9 @@ fn BakedPart? bake_one_mesh(
 	Allocator allocator,
 	Mat4d world_xform = kmath::mat4d_identity(),
 	bool is_group_child = false,
-	PartTransferSlice[] override_slices = {}) @local
+	PartTransferSlice[] override_slices = {},
+	String node_path = "",
+	bool is_animated = false) @local
 {
 	mesh::PolyMesh work_copy;
 	bool cloned = false;
@@ -1550,9 +1692,11 @@ fn BakedPart? bake_one_mesh(
 
 	uint tile_res = resolve_res(opts.bake.res);
 	bool has_world_xform = !world_xform.is_identity();
+	String resolved_path = node_path.len > 0 ? node_path : part_name;
 
 	BakedPart out = {
 		.part_name = part_name.copy(allocator),
+		.node_path = resolved_path.copy(allocator),
 		.pivot = work_mesh.pivot,
 		.collider = work_mesh.collider,
 		.extras = work_mesh.extras.clone(allocator),
@@ -1634,12 +1778,23 @@ fn BakedPart? bake_one_mesh(
 	defer geom_target.free();
 	mesh::TriMesh* src_uv_ptr = has_src_uv_tri ? &src_uv_tri : null;
 
+	// Animated parts bake AO against their own local mesh only, never baking frozen shadows from static parts.
+	SharedOccluder self_occ = {
+		.scene = null,
+		.ao_enabled = !opts.bake.disable_ao,
+		.allocator = allocator,
+	};
+	defer self_occ.free();
+	SharedOccluder* eff_occ = is_animated ? &self_occ : occluder;
+	bool eff_has_occ_hash = is_animated ? false : has_occluder_hash;
+	ulong eff_occ_hash = is_animated ? 0 : occluder_hash;
+
 	if (opts.single_atlas && distinct.len() > 0)
 	{
 		BakedPbrTextures atlas_tex;
 		if (!synthesize_atlas_for_materials(
-			scene, distinct.array_view(), &geom_target, occluder,
-			has_occluder_hash, occluder_hash, shaders, opts, cache,
+			scene, distinct.array_view(), &geom_target, eff_occ,
+			eff_has_occ_hash, eff_occ_hash, shaders, opts, cache,
 			src_uv_ptr, transfer_slices, &atlas_tex, allocator)!)
 		{
 			return out;
@@ -1659,15 +1814,15 @@ fn BakedPart? bake_one_mesh(
 	if (per_material_atlas)
 	{
 		bake_one_mesh_per_material(
-			scene, baked, &out, distinct.array_view(), &geom_target, occluder,
-			has_occluder_hash, occluder_hash, shaders, opts, part_has_bake_source,
+			scene, baked, &out, distinct.array_view(), &geom_target, eff_occ,
+			eff_has_occ_hash, eff_occ_hash, shaders, opts, part_has_bake_source,
 			tile_res, cache, src_uv_ptr, transfer_slices, allocator)!;
 		return out;
 	}
 
 	bake_one_mesh_shared_uv(
-		scene, baked, &out, distinct.array_view(), &geom_target, occluder,
-		has_occluder_hash, occluder_hash, shaders, opts, part_has_bake_source,
+		scene, baked, &out, distinct.array_view(), &geom_target, eff_occ,
+		eff_has_occ_hash, eff_occ_hash, shaders, opts, part_has_bake_source,
 		tile_res, cache, src_uv_ptr, transfer_slices, allocator)!;
 	return out;
 }
@@ -1791,6 +1946,7 @@ fn bool? bake_shared_scene_atlas(
 
 		BakedPart bp = {
 			.part_name = src_part.name.copy(allocator),
+			.node_path = src_part.name.copy(allocator),
 			.pivot = wm.pivot,
 			.collider = wm.collider,
 			.extras = wm.extras.clone(allocator),
@@ -1898,20 +2054,37 @@ fn bool? bake_shared_scene_atlas(
 	return true;
 }
 
-fn sz count_group_visible_meshes(mesh::SceneGroup* grp) @local
+fn void count_group_visible_meshes_ex(
+	mesh::Scene* scene,
+	String path_prefix,
+	String leaf_name,
+	mesh::SceneGroup* grp,
+	bool ancestor_animated,
+	sz* total_out,
+	sz* static_out) @local => @pool()
 {
-	sz n = 0;
+	bool cur_animated = ancestor_animated || grp.has_animations() || scene.has_node_animation_at(path_prefix, leaf_name);
 	foreach (&c : grp.children)
 	{
+		String child_path = string::tformat("%s/%s", path_prefix, c.name);
 		switch (c.kind)
 		{
 			case MESH:
-				if (c.mesh.verts.len() > 0 && c.mesh.faces.len() > 0) n++;
+				if (c.mesh.verts.len() > 0 && c.mesh.faces.len() > 0)
+				{
+					(*total_out)++;
+					if (!cur_animated && !c.mesh.has_animations() && !scene.has_node_animation_at(child_path, c.name))
+					{
+						(*static_out)++;
+					}
+				}
 			case GROUP:
-				if (c.group != null) n += count_group_visible_meshes(c.group);
+				if (c.group != null)
+				{
+					count_group_visible_meshes_ex(scene, child_path, c.name, c.group, cur_animated, total_out, static_out);
+				}
 		}
 	}
-	return n;
 }
 
 fn void append_group_meshes_world(
@@ -1965,11 +2138,16 @@ fn BakedGroup? bake_group_rec(
 	double unwrap_angle,
 	double unwrap_margin,
 	BakeCache* cache,
-	Allocator allocator) @local
+	Allocator allocator,
+	String parent_path = "",
+	bool ancestor_animated = false) @local => @pool()
 {
+	String grp_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, group_name) : group_name;
+	bool cur_animated = ancestor_animated || grp.has_animations() || scene.has_node_animation_at(grp_path, group_name);
 	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
 	BakedGroup out = {
 		.name = group_name.copy(allocator),
+		.node_path = grp_path.copy(allocator),
 		.translation = grp.translation,
 		.rotation = grp.rotation,
 		.scale = grp.scale,
@@ -1980,10 +2158,12 @@ fn BakedGroup? bake_group_rec(
 
 	foreach (&c : grp.children)
 	{
+		String child_path = string::tformat("%s/%s", grp_path, c.name);
 		switch (c.kind)
 		{
 			case MESH:
 				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				bool mesh_animated = cur_animated || c.mesh.has_animations() || scene.has_node_animation_at(child_path, c.name);
 				BakedPart? bp = bake_one_mesh(
 					scene,
 					baked,
@@ -2001,7 +2181,9 @@ fn BakedGroup? bake_group_rec(
 					cache,
 					allocator,
 					world_xform: cur_xform,
-					is_group_child: true
+					is_group_child: true,
+					node_path: child_path,
+					is_animated: mesh_animated
 				);
 				if (catch err = bp)
 				{
@@ -2032,7 +2214,9 @@ fn BakedGroup? bake_group_rec(
 					unwrap_angle,
 					unwrap_margin,
 					cache,
-					allocator)!;
+					allocator,
+					parent_path: grp_path,
+					ancestor_animated: cur_animated)!;
 				BakedGroup* heap_sub = alloc::new(allocator, BakedGroup);
 				*heap_sub = sub;
 				out.children.push({
@@ -2086,7 +2270,9 @@ fn void? bake_scene_named_target(
 			unwrap_angle,
 			unwrap_margin,
 			cache,
-			allocator)!;
+			allocator,
+			node_path: part.name,
+			is_animated: is_root_part_animated(scene, part))!;
 		baked.part_map[bp.part_name] = 0;
 		baked.parts.push(bp);
 		return;
@@ -2215,6 +2401,7 @@ fn void? bake_scene_merged(
 	SharedOccluder occ = {
 		.scene = opts.cull_hidden ? scene : null,
 		.ao_enabled = !opts.bake.disable_ao,
+		.include_animated = true,
 		.allocator = allocator,
 	};
 	defer occ.free();
@@ -2222,6 +2409,7 @@ fn void? bake_scene_merged(
 	SceneBakeOptions merge_opts = opts;
 	if (any_merge_transfer && opts.cull_hidden) merge_opts.cull_hidden = false;
 	bool merge_occ_hash = opts.cull_hidden && (!opts.bake.disable_ao || any_uses_thickness);
+	ulong merge_hash = merge_occ_hash ? compute_occluder_scene_hash(scene, include_animated: true) : 0;
 	BakedPart bp = bake_one_mesh(
 		scene,
 		baked,
@@ -2230,7 +2418,7 @@ fn void? bake_scene_merged(
 		&merged,
 		&occ,
 		merge_occ_hash,
-		merge_occ_hash ? occluder_hash : 0,
+		merge_hash,
 		shaders,
 		mat_opaque,
 		merge_opts,
@@ -2238,7 +2426,8 @@ fn void? bake_scene_merged(
 		unwrap_margin,
 		cache,
 		allocator,
-		override_slices: merge_slices.array_view())!;
+		override_slices: merge_slices.array_view(),
+		node_path: "merged")!;
 	baked.merged = true;
 	baked.part_map[bp.part_name] = 0;
 	baked.parts.push(bp);
@@ -2291,16 +2480,22 @@ fn BakedScene? bake_scene(
 	defer if (mat_opaque.len > 0) alloc::free(allocator, mat_opaque);
 
 	sz visible_non_empty = 0;
+	sz static_visible_non_empty = 0;
 	foreach (&part : scene.parts)
 	{
 		if (!part.hidden && part.mesh.verts.len() > 0 && part.mesh.faces.len() > 0)
 		{
 			visible_non_empty++;
+			if (!is_root_part_animated(scene, part)) static_visible_non_empty++;
 		}
 	}
 	foreach (&grp : scene.groups)
 	{
-		if (!grp.hidden) visible_non_empty += count_group_visible_meshes(&grp.group);
+		if (!grp.hidden)
+		{
+			count_group_visible_meshes_ex(
+				scene, grp.name, grp.name, &grp.group, false, &visible_non_empty, &static_visible_non_empty);
+		}
 	}
 
 	bool any_uses_thickness = opts.bake.bake_thickness
@@ -2315,7 +2510,7 @@ fn BakedScene? bake_scene(
 
 	bool any_non_tileable_bake = scene_needs_non_tileable_bake(scene, shaders, opts);
 	bool has_occluder_hash = any_non_tileable_bake
-		&& (visible_non_empty > 1 || opts.cull_hidden)
+		&& (static_visible_non_empty > 1 || opts.cull_hidden)
 		&& (!opts.bake.disable_ao || any_uses_thickness);
 	ulong occluder_hash = has_occluder_hash ? compute_occluder_scene_hash(scene) : 0;
 
@@ -2382,7 +2577,9 @@ fn BakedScene? bake_scene(
 			unwrap_angle,
 			unwrap_margin,
 			cache,
-			allocator);
+			allocator,
+			node_path: part.name,
+			is_animated: is_root_part_animated(scene, part));
 		if (catch err = bp)
 		{
 			if (err == BAKE_EMPTY_SCENE && opts.cull_hidden) continue;
@@ -2569,7 +2766,8 @@ fn BakedPart? build_direct_part(
 	SceneBakeOptions opts,
 	Allocator allocator,
 	Mat4d world_xform = kmath::mat4d_identity(),
-	bool is_group_child = false) @local
+	bool is_group_child = false,
+	String node_path = "") @local
 {
 	mesh::PolyMesh work_copy;
 	bool cloned = false;
@@ -2614,8 +2812,10 @@ fn BakedPart? build_direct_part(
 		work_mesh = &work_copy;
 	}
 
+	String resolved_path = node_path.len > 0 ? node_path : part_name;
 	BakedPart out = {
 		.part_name = part_name.copy(allocator),
+		.node_path = resolved_path.copy(allocator),
 		.pivot = work_mesh.pivot,
 		.collider = work_mesh.collider,
 		.extras = work_mesh.extras.clone(allocator),
@@ -2645,11 +2845,14 @@ fn BakedGroup? build_direct_group_rec(
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	bool[] mat_opaque,
 	SceneBakeOptions opts,
-	Allocator allocator) @local
+	Allocator allocator,
+	String parent_path = "") @local => @pool()
 {
+	String grp_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, group_name) : group_name;
 	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
 	BakedGroup out = {
 		.name = group_name.copy(allocator),
+		.node_path = grp_path.copy(allocator),
 		.translation = grp.translation,
 		.rotation = grp.rotation,
 		.scale = grp.scale,
@@ -2660,6 +2863,7 @@ fn BakedGroup? build_direct_group_rec(
 
 	foreach (&c : grp.children)
 	{
+		String child_path = string::tformat("%s/%s", grp_path, c.name);
 		switch (c.kind)
 		{
 			case MESH:
@@ -2675,7 +2879,8 @@ fn BakedGroup? build_direct_group_rec(
 					opts,
 					allocator,
 					world_xform: cur_xform,
-					is_group_child: true
+					is_group_child: true,
+					node_path: child_path
 				);
 				if (catch err = bp)
 				{
@@ -2700,7 +2905,8 @@ fn BakedGroup? build_direct_group_rec(
 					shaders,
 					mat_opaque,
 					opts,
-					allocator)!;
+					allocator,
+					parent_path: grp_path)!;
 				BakedGroup* heap_sub = alloc::new(allocator, BakedGroup);
 				*heap_sub = sub;
 				out.children.push({

@@ -583,15 +583,13 @@ fn void test_issue1_animation_drop_warnings_and_vfx_extras()
 `material water = pbr(color="#1d5f8a", rough=0.15)
   | bump(0.08 * fbm(4, 3))
   | tile(scale=1.0)
+  | anim(scroll_uv(delta=(1, 0), duration=1.0), clip="water_flow")
 material unused_mat = pbr(color="#aa3333", rough=0.7)
+  | anim(fade(from=1.0, to=0.2, duration=1.0), clip="water_flow")
 
 pond = box(2, 0.2, 2) | mat(water)
-
-anim("water_flow", channels=[
-  anim_uv_offset(water, [(0, (0, 0)), (1, (1, 0))]),
-  anim_pos("ghost_node", [(0, (0, 0, 0)), (1, (0, 1, 0))]),
-  anim_alpha(unused_mat, [(0, 1.0), (1, 0.2)])
-])
+ghost_node = box(0.5) | anim(spin(axis=y, duration=1.0), clip="water_flow")
+hide("ghost_node")
 `);
 		assert(ev_res.ok, "Anim warning eval failed: %s", ev_res.error);
 		ev_res.free();
@@ -646,8 +644,8 @@ anim("water_flow", channels=[
 `material water = pbr(color="#1d5f8a", rough=0.15)
   | bump(0.08 * fbm(4, 3))
   | tile(scale=1.0)
+  | anim(scroll_uv(delta=(1, 0), duration=1.0), clip="water_flow")
 pond = box(2, 0.2, 2) | mat(water)
-anim("water_flow", channels=[anim_uv_offset(water, [(0, (0, 0)), (1, (1, 0))])])
 `);
 		assert(ev_res2.ok, "Valid water_flow eval failed: %s", ev_res2.error);
 		ev_res2.free();

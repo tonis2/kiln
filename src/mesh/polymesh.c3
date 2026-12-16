@@ -338,6 +338,8 @@ struct PolyMesh
 	List {String} region_names;
 	<* Authored per-edge crease weights in `[0,1]` keyed by sorted vertex pair. *>
 	HashMap {ulong, double} edge_creases;
+	<* Declarative animation bindings attached to this mesh node. *>
+	List {NodeAnimBinding} anims;
 }
 
 <*
@@ -371,13 +373,14 @@ fn void PolyMesh.init(&self, Allocator allocator)
 	self.extras.init(allocator);
 	self.region_names.init(allocator);
 	self.edge_creases.init(allocator, 4);
+	self.anims.init(allocator, 0);
 	self.smooth_shading = true;
 	self.smooth_angle_deg = 35.0f;
 }
 
 <*
  Copy mesh-level metadata (`smooth_shading`, `smooth_angle_deg`, `pivot`, `collider`,
- `extras`, and `region_names`) from `src` onto `self`.
+ `extras`, `region_names`, and `anims`) from `src` onto `self`.
 
  @param [&inout] self : "Destination mesh"
  @param [&in] src : "Source mesh"
@@ -393,6 +396,16 @@ fn void PolyMesh.copy_meta_from(&self, PolyMesh* src)
 	self.extras.clear();
 	self.extras.merge_from(&src.extras);
 	self.copy_regions_from(src);
+	foreach (&a : self.anims) a.free();
+	self.anims.clear();
+	if (src.anims.len() > 0)
+	{
+		self.anims.reserve(src.anims.len());
+		foreach (&a : src.anims)
+		{
+			self.anims.push(a.clone(self.allocator));
+		}
+	}
 }
 
 <*
@@ -421,7 +434,9 @@ fn void PolyMesh.free(&self)
 		{
 			if (name.len > 0) alloc::free(self.allocator, name);
 		}
+		foreach (&a : self.anims) a.free();
 	}
+	self.anims.free();
 	self.region_names.free();
 	self.verts.free();
 	self.face_verts.free();
@@ -471,6 +486,37 @@ fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
 		copy.edge_creases[entry.key] = entry.value;
 	};
 	return copy;
+}
+
+<*
+ Return true if `self` has at least one attached declarative animation binding.
+
+ @param [&in] self : "Mesh to inspect"
+
+ @return "True when `self.anims` is non-empty"
+*>
+fn bool PolyMesh.has_animations(&self) @inline => self.anims.len() > 0;
+
+<*
+ Attach a declarative animation binding to `self`, taking ownership of `binding`.
+
+ Moves directly when `binding.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `binding`. Callers must not call `binding.free()` afterwards.
+
+ @param [&inout] self : "Target mesh"
+ @param binding : "Owned animation binding moved into `self`"
+ @require self.allocator != null : "PolyMesh not initialized"
+*>
+fn void PolyMesh.add_anim(&self, NodeAnimBinding binding)
+{
+	if (binding.allocator == self.allocator)
+	{
+		self.anims.push(binding);
+		return;
+	}
+	NodeAnimBinding owned = binding.clone(self.allocator);
+	binding.free();
+	self.anims.push(owned);
 }
 
 <* Pack an undirected vertex-index pair into a canonical 64-bit key `(min << 32) | max`. *>

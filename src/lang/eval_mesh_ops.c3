@@ -974,6 +974,20 @@ fn void? EvalCtx.collect_merge_meshes(&self, Value* v, List {PolyMesh}* out_mesh
 	return EVAL_ERROR~;
 }
 
+fn void clear_mesh_anims(PolyMesh* m) @local
+{
+	foreach (&a : m.anims) a.free();
+	m.anims.clear();
+}
+
+fn void EvalCtx.warn_dropped_mesh_anims(&self)
+{
+	self.res.warnings.push(string::format(
+		self.ev.allocator,
+		"animation attached to mesh was dropped by boolean/merge op; use group(...) to keep animated parts separate"
+	));
+}
+
 fn Value? EvalCtx.eval_op_merge(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
 {
 	self.reject_kwargs(args, e.call.callee)!;
@@ -1006,7 +1020,17 @@ fn Value? EvalCtx.eval_op_merge(&self, Program* prog, Expr e, CallArg[] args, Va
 		self.collect_merge_meshes(&v, &collected, &first_smooth, &first_pivot, &have_first, arg.line, arg.col)!;
 	}
 
+	foreach (&m : collected)
+	{
+		if (m.has_animations())
+		{
+			self.warn_dropped_mesh_anims();
+			break;
+		}
+	}
+
 	PolyMesh merged = mesh::op_merge(collected.array_view(), self.ev.allocator);
+	clear_mesh_anims(&merged);
 	if (collected.len() > 0)
 	{
 		merged.collider = collected[0].collider;
@@ -3750,10 +3774,15 @@ fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, C
 			*target = {};
 			return out;
 		}
+		if (target.mesh.has_animations() || other_mesh.has_animations())
+		{
+			self.warn_dropped_mesh_anims();
+		}
 		if (op != INTERSECT && merge_coplanar && !custom_tol)
 		{
 			PolyMesh? out = mesh::op_bool_batch(target.mesh, other_mesh, offsets.array_view(), op, self.ev.allocator);
 			if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
+			clear_mesh_anims(&out);
 			return val_mesh_from(out, target, self.ev.allocator);
 		}
 		// Sequential evaluation for `INTERSECT` (where batch-merging cutters would union them) or custom options.
@@ -3770,7 +3799,13 @@ fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, C
 			cur.free();
 			cur = next;
 		}
+		clear_mesh_anims(&cur);
 		return val_mesh_from(cur, target, self.ev.allocator);
+	}
+
+	if (target.mesh.has_animations() || other_mesh.has_animations())
+	{
+		self.warn_dropped_mesh_anims();
 	}
 
 	if (has_single_at)
@@ -3780,11 +3815,13 @@ fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, C
 		mesh::op_move(&shifted, single_at.x, single_at.y, single_at.z);
 		PolyMesh? out = mesh::op_boolean(target.mesh, &shifted, op, opts, self.ev.allocator);
 		if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
+		clear_mesh_anims(&out);
 		return val_mesh_from(out, target, self.ev.allocator);
 	}
 
 	PolyMesh? out = mesh::op_boolean(target.mesh, other_mesh, op, opts, self.ev.allocator);
 	if (catch err = out) return self.csg_err(e.line, e.col, op_name, err);
+	clear_mesh_anims(&out);
 	return val_mesh_from(out, target, self.ev.allocator);
 }
 

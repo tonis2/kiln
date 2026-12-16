@@ -55,7 +55,7 @@ enum ValueKind : char
 	FACE_SELECTOR,
 	EDGE_SELECTOR,
 	BOUNDARY_EDGE_SEL,
-	ANIM_CHANNEL,
+	ANIM_DEF,
 }
 
 struct BakeSourceAttachment @private
@@ -92,6 +92,8 @@ struct Value
 	bool pivot_set;
 	<* Optional attached high-poly bake source when `kind == MESH` (`null` otherwise). *>
 	BakeSourceAttachment* bake_src;
+	<* Optional pending material animation bindings when `kind == MATERIAL` (`null` otherwise). *>
+	List {mesh::NodeAnimBinding}* pending_mat_anims;
 	union
 	{
 		<* Numeric value when `kind == NUMBER`. *>
@@ -114,8 +116,8 @@ struct Value
 		FaceSelector* face_sel;
 		<* Edge selector when `kind == EDGE_SELECTOR`. *>
 		EdgeSelector edge_sel;
-		<* Owned animation channel when `kind == ANIM_CHANNEL`. *>
-		mesh::AnimChannel* anim_ch;
+		<* Owned animation definition when `kind == ANIM_DEF`. *>
+		mesh::AnimDef* anim_def;
 	}
 }
 
@@ -245,6 +247,15 @@ fn BakeSourceAttachment* clone_bake_src(BakeSourceAttachment* src, Allocator all
 	return bs;
 }
 
+fn List {mesh::NodeAnimBinding}* clone_pending_mat_anims(List {mesh::NodeAnimBinding}* src, Allocator allocator) @private
+{
+	if (src == null || src.len() == 0) return null;
+	List {mesh::NodeAnimBinding}* copy = alloc::new(allocator, List {mesh::NodeAnimBinding});
+	copy.init(allocator, src.len());
+	foreach (&b : *src) copy.push(b.clone(allocator));
+	return copy;
+}
+
 fn Value val_none() @private => { .kind = NONE };
 
 fn Value val_num(double v) @private => { .kind = NUMBER, .num = v };
@@ -348,22 +359,22 @@ fn Value val_boundary_edge_sel(FaceSelector sel, Allocator allocator) @private =
 
 fn Value val_edge_sel(EdgeSelector sel) @private => { .kind = EDGE_SELECTOR, .edge_sel = sel };
 
-fn Value val_anim_channel(mesh::AnimChannel ch, Allocator allocator) @private
+fn Value val_anim_def(mesh::AnimDef def, Allocator allocator) @private
 {
-	mesh::AnimChannel* cp = alloc::new(allocator, mesh::AnimChannel);
-	if (ch.allocator == allocator)
+	mesh::AnimDef* dp = alloc::new(allocator, mesh::AnimDef);
+	if (def.allocator == allocator)
 	{
-		*cp = ch;
+		*dp = def;
 	}
 	else
 	{
-		*cp = ch.clone(allocator);
-		ch.free();
+		*dp = def.clone(allocator);
+		def.free();
 	}
 	return {
-		.kind = ANIM_CHANNEL,
+		.kind = ANIM_DEF,
 		.allocator = allocator,
-		.anim_ch = cp,
+		.anim_def = dp,
 	};
 }
 
@@ -435,11 +446,17 @@ fn void Value.free(&self)
 				free_owned_str(&self.mat.name, self.allocator);
 				alloc::free(self.allocator, self.mat);
 			}
-		case ANIM_CHANNEL:
-			if (self.anim_ch != null)
+			if (self.pending_mat_anims != null)
 			{
-				self.anim_ch.free();
-				alloc::free(self.allocator, self.anim_ch);
+				foreach (&b : *self.pending_mat_anims) b.free();
+				self.pending_mat_anims.free();
+				alloc::free(self.allocator, self.pending_mat_anims);
+			}
+		case ANIM_DEF:
+			if (self.anim_def != null)
+			{
+				self.anim_def.free();
+				alloc::free(self.allocator, self.anim_def);
 			}
 	}
 	*self = {};
@@ -486,15 +503,17 @@ fn Value Value.clone(&self, Allocator allocator)
 				.sdf = copy,
 			};
 		case MATERIAL:
-			return val_mat(*self.mat, allocator);
+			Value out = val_mat(*self.mat, allocator);
+			out.pending_mat_anims = clone_pending_mat_anims(self.pending_mat_anims, allocator);
+			return out;
 		case FACE_SELECTOR:
 			return val_face_sel(*self.face_sel, allocator);
 		case BOUNDARY_EDGE_SEL:
 			return val_boundary_edge_sel(*self.face_sel, allocator);
 		case EDGE_SELECTOR:
 			return val_edge_sel(self.edge_sel);
-		case ANIM_CHANNEL:
-			return val_anim_channel(self.anim_ch.clone(allocator), allocator);
+		case ANIM_DEF:
+			return val_anim_def(self.anim_def.clone(allocator), allocator);
 	}
 }
 
@@ -515,7 +534,7 @@ fn bool value_is_truthy(Value* v) @local
 		case FACE_SELECTOR:     return true;
 		case EDGE_SELECTOR:     return true;
 		case BOUNDARY_EDGE_SEL: return true;
-		case ANIM_CHANNEL:      return true;
+		case ANIM_DEF:          return true;
 	}
 }
 
@@ -624,35 +643,18 @@ fn bool value_equals(Value* a, Value* b) @local
 			return true;
 		case MATERIAL:
 			if (a.mat == null || b.mat == null) return a.mat == b.mat;
-			return a.mat.name == b.mat.name && material_props_equal(*a.mat, *b.mat);
+			sz pa = a.pending_mat_anims != null ? a.pending_mat_anims.len() : 0;
+			sz pb = b.pending_mat_anims != null ? b.pending_mat_anims.len() : 0;
+			return a.mat.name == b.mat.name && pa == pb && material_props_equal(*a.mat, *b.mat);
 		case FACE_SELECTOR:
 		case BOUNDARY_EDGE_SEL:
 			if (a.face_sel == null || b.face_sel == null) return a.face_sel == b.face_sel;
 			return mesh::face_selectors_equal(*a.face_sel, *b.face_sel);
 		case EDGE_SELECTOR:
 			return edge_selector_equals(a.edge_sel, b.edge_sel);
-		case ANIM_CHANNEL:
-			if (a.anim_ch == null || b.anim_ch == null) return a.anim_ch == b.anim_ch;
-			if (a.anim_ch.kind != b.anim_ch.kind
-				|| a.anim_ch.interp != b.anim_ch.interp
-				|| a.anim_ch.target_name != b.anim_ch.target_name
-				|| a.anim_ch.keys.len() != b.anim_ch.keys.len())
-			{
-				return false;
-			}
-			foreach (i, ka : a.anim_ch.keys)
-			{
-				mesh::AnimKeyframe kb = b.anim_ch.keys[i];
-				if (ka.time != kb.time
-					|| ka.value[0] != kb.value[0]
-					|| ka.value[1] != kb.value[1]
-					|| ka.value[2] != kb.value[2]
-					|| ka.value[3] != kb.value[3])
-				{
-					return false;
-				}
-			}
-			return true;
+		case ANIM_DEF:
+			if (a.anim_def == null || b.anim_def == null) return a.anim_def == b.anim_def;
+			return anim_defs_equal(a.anim_def, b.anim_def);
 	}
 }
 
@@ -1055,6 +1057,20 @@ fn void? Evaluator.undo(&self)
 	ev_restore_snapshot(self, snap);
 }
 
+fn mesh::AnimFlipbookInfo eval_flipbook_lookup(void* ctx, String mat_name) @private
+{
+	if (ctx == null || mat_name.len == 0) return {};
+	Evaluator* ev = (Evaluator*)ctx;
+	MatId? mid = ev.scene.find_material(mat_name);
+	if (catch mid) return {};
+	tex::TexProgram* tp = ev.tex_programs.get_ref(mid) ?? null;
+	if (tp != null && tp.flipbook_cols >= 1 && tp.flipbook_rows >= 1 && tp.flipbook_cols * tp.flipbook_rows > 1)
+	{
+		return { .cols = (int)tp.flipbook_cols, .rows = (int)tp.flipbook_rows };
+	}
+	return {};
+}
+
 <*
  Parse and execute `.kiln` source code transactionally against `self`.
 
@@ -1169,6 +1185,8 @@ fn EvalResult Evaluator.eval(&self, String code)
 		Program done = self.retained_programs.pop()!!;
 		done.free();
 	}
+
+	self.scene.materialize_animations(&res.warnings, &eval_flipbook_lookup, self);
 
 	if (self.did_undo_in_eval)
 	{
@@ -1307,6 +1325,10 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 
 		case MATERIAL:
 			self.eval_material_stmt(prog, stmt)!;
+			return;
+
+		case ANIM:
+			self.eval_anim_stmt(prog, stmt)!;
 			return;
 
 		case IMPORT:
@@ -1547,6 +1569,11 @@ fn Value? EvalCtx.eval_block(&self, Program* prog, Expr e)
 				return EVAL_ERROR~;
 		}
 	}
+	if (e.block.result == NO_EXPR)
+	{
+		self.set_error(e.line, e.col, "Block expression must end with a result expression");
+		return EVAL_ERROR~;
+	}
 	return self.eval_expr(prog, e.block.result);
 }
 
@@ -1688,7 +1715,12 @@ fn Value? EvalCtx.eval_binary(&self, Program* prog, Expr e)
 				foreach (&el : *rhs.elems) out.elems.push(el.clone(self.ev.allocator));
 				return out;
 			}
-			self.set_error(e.line, e.col, "'+' requires two numbers, two strings, two lists, or face selectors");
+			if (lhs.kind == ANIM_DEF && rhs.kind == ANIM_DEF)
+			{
+				Value*[2] pair = { &lhs, &rhs };
+				return self.combine_anim_values(pair[..], e.line, e.col, "+");
+			}
+			self.set_error(e.line, e.col, "'+' requires two numbers, two strings, two lists, two animations, or face selectors");
 			return EVAL_ERROR~;
 
 		case SUB:
@@ -2565,17 +2597,19 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 			return self.eval_vfx_prim_builtin(prog, e, args, piped);
 
 		case "anim":
-		case "anim_flipbook":
-		case "anim_pos":
-		case "anim_rot":
-		case "anim_scale":
-		case "anim_uv_offset":
-		case "anim_uv_scale":
-		case "anim_uv_rot":
-		case "anim_alpha":
-		case "anim_color":
-		case "anim_emissive":
-		case "anim_emissive_color":
+		case "clip":
+		case "spin":
+		case "orbit":
+		case "bob":
+		case "sway":
+		case "pulse":
+		case "scroll_uv":
+		case "flipbook":
+		case "fade":
+		case "pulse_emissive":
+		case "cycle_color":
+		case "keyframe":
+		case "combine":
 			return self.eval_anim_builtin(prog, e, args, piped);
 
 		case "sdf_sphere":
