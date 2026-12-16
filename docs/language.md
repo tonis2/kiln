@@ -145,6 +145,9 @@ Selectors accept bare identifiers, strings, or constructor calls in native Y-up 
 | `by_normal((nx, ny, nz), angle=30)` | Faces within `angle` degrees of the given normal (also accepts `nx, ny, nz`) |
 | `by_box((minx, miny, minz), (maxx, maxy, maxz))` | Faces whose centroid lies inside the world-space AABB |
 | `by_mat(mat_or_name)` | Faces currently assigned the given material or material name |
+| `by_tag(pattern_or_list)` | Faces matching a `tag()` / `region()` name, `"a\|b*"` wildcard, or list (`by_region` alias) |
+
+Face selectors combine with boolean algebra (`!` / `not` > `&` > `+`, `-`; aliases `sel_not`, `sel_and`, `sel_or`, `sel_sub`), e.g. `by_tag("chest") - by_box((-0.05, 0.8, 0), (0.05, 1.5, 0.4))`.
 
 ### Edge Selectors (`bevel`)
 

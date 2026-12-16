@@ -404,7 +404,7 @@ The baking pipeline runs across up to 8 worker threads (`res` in `32..4096`, def
 Export baked `.glb` assets with GPU-transcodable KTX2 textures (full mip chains with sRGB-aware color filtering and unit-length normal renormalization) via `--textures` / `--ktx-quality` on the CLI (`eval`, `build`, `export`, `bake`) or `textures` / `ktx_quality` on MCP `eval` and `export`:
 
 ```bash
-kiln bake crate.kiln --out crate.glb --res 512 --textures ktx2 --ktx-quality 90
+kiln bake examples/treasure_chest.kiln --out chest.glb --res 512 --textures ktx2 --ktx-quality 90
 ```
 
 | Mode (`--textures` / MCP `textures`) | Albedo & Emissive (sRGB) | Normal, ORM & Extension Maps (Sheen, Clearcoat, Anisotropy, Specular, Transmission/Volume) | Best For |
@@ -432,9 +432,10 @@ kiln bake crate.kiln --out crate.glb --res 512 --textures ktx2 --ktx-quality 90
 
 The pure-CPU Cook-Torrance GGX studio previewer renders without any GPU:
 
-- **Views (`--view` / MCP `view`)**: `quad` (default 2×2 sheet: ISO, FRONT, RIGHT, TOP), `iso`, `front`, `back`, `right`, `left`, `top`.
+- **Views (`--view` / MCP `view`)**: `quad` (default 2×2 sheet: ISO, FRONT, RIGHT, TOP), `iso`, `front`, `back`, `right`, `left`, `top`, `ring` (8-angle 360° turntable sheet), `strip` (animation frame contact sheet via `--anim-frames 2..16`; inspect a single timestamp with `--time SEC`).
 - **Debug channels (`--channel` / MCP `channel`)**:
   - `shaded` (default): Full Cook-Torrance GGX PBR with 3-point + hemisphere studio lighting and ACES filmic tonemapping
+  - `clay` (alias `matcap`): Neutral sculpted clay shading with cavity and key/rim lighting (does not trigger texture baking)
   - `albedo`: Linear/sRGB base color without lighting
   - `normal`: Tangent-space / world normal visualization
   - `roughness`: Roughness channel grayscale

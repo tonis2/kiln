@@ -30,27 +30,11 @@ Execute a `.kiln` script or incremental statements transactionally against the p
 |---|---|---|---|
 | `code` / `source` | `string` | *(required)* | `.kiln` script or statements to execute |
 | `preview` | `boolean` | `true` | Render and attach studio preview PNG when visible parts exist |
-| `view` | `string` | `"quad"` | `quad`, `iso`, `front`, `back`, `right`, `left`, `top` |
 | `width`, `height` | `integer` | `512` | Preview dimensions clamped to `64..2048` |
 | `wireframe` | `boolean` | `false` | Overlay triangle wireframe edges on the preview |
 | `export_path` | `string` | `""` | Optional `.glb` destination to export immediately on success |
-| `merge` | `boolean` | `false` | Merge visible parts into one glTF mesh/node on export |
-| `collider` | `string` | `"none"` | Optional export override: `none`, `box`, `sphere`, `capsule`, `convex` (`quickhull`), `mesh` (defaults to per-part `.kiln` `collider(...)`) |
-| `cull_hidden` | `boolean` | `false` | Cull faces 100% covered by flush opposite-facing opaque solids before UV unwrap, baking, and `.glb` export (colliders and AO stay watertight; CLI `--cull-hidden`) |
-| `quantize` | `boolean` | `false` | Quantize vertex attributes using `KHR_mesh_quantization` (`SHORT` positions + node transform, `BYTE` normals/tangents, `USHORT` `[0,1]` UVs; CLI `--quantize`) |
-| `lods` | `integer` | `0` | Number of LOD levels to export (`0` or `1` = LOD0 only; `2..8` emits `<name>_LOD0.._LOD{N-1}` sharing LOD0 textures; CLI `--lods`) |
-| `bake_res` | `integer` | `0` | PBR bake resolution (`32..4096`; `0` = fast unbaked flat preview) |
-| `bake_flat` | `boolean` | `false` | Also bake flat `pbr(...)` materials when baking (default skips flat materials so they stay glTF factors / `--batch-flat` compatible; CLI `--bake-flat`) |
-| `bake_materials` | `string[]` | `[]` | Optional material names to bake; skips other materials and supports standalone `maps_dir` baking without geometry when no `export_path`/preview is emitted (CLI `--material NAME`) |
-| `atlas` | `boolean` | `false` | Pack all materials (and visible parts) into one shared UV atlas and single glTF material (CLI `--atlas`) |
-| `ao_samples` | `integer` | `32` | Hemisphere contact AO rays per texel (`0` disables AO) |
-| `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`; `0` disables) |
-| `edge_width` | `number` | `0` | Sharp `edge_wear`/`cavity` falloff in meters (`0` = auto `3.5%` bbox diag capped per feature; CLI `--edge-width`) |
-| `textures` | `string` | `"png"` | Embedded `.glb` and `maps_dir` texture format: `png`, `ktx2` (ETC1S color + UASTC normal/ORM), `uastc`, `etc1s` |
-| `ktx_quality` | `integer` | `90` | KTX2 ETC1S quality (`1..100`) when `textures` is `ktx2` or `etc1s` |
-| `channel` | `string` | `"shaded"` | `shaded`, `albedo`, `normal`, `roughness`, `metallic`, `ao`, `uv` |
-| `maps_dir` | `string` | `""` | Optional directory to write baked PNG or KTX2 maps matching `textures` |
-| `preset` | `string` | `""` | Optional global smart material preset override |
+
+Also accepts all [shared preview/camera and export/bake parameters](#shared-preview-export-and-bake-parameters) below.
 
 ### 2. `inspect`
 
@@ -70,27 +54,55 @@ Export all visible parts (or a single named `part`) to a binary `.glb` file, opt
 |---|---|---|---|
 | `path` | `string` | *(required)* | Destination `.glb` path |
 | `part` | `string` | `""` | Optional single part name |
-| `merge` | `boolean` | `false` | Merge visible parts into one glTF mesh/node |
-| `collider` | `string` | `"none"` | Optional export override: `none`, `box`, `sphere`, `capsule`, `convex` (`quickhull`), `mesh` (defaults to per-part `.kiln` `collider(...)`) |
-| `cull_hidden` | `boolean` | `false` | Cull faces 100% covered by flush opposite-facing opaque solids before UV unwrap, baking, and `.glb` export (colliders and AO stay watertight; CLI `--cull-hidden`) |
-| `quantize` | `boolean` | `false` | Quantize vertex attributes using `KHR_mesh_quantization` (`SHORT` positions + node transform, `BYTE` normals/tangents, `USHORT` `[0,1]` UVs; CLI `--quantize`) |
-| `lods` | `integer` | `0` | Number of LOD levels to export (`0` or `1` = LOD0 only; `2..8` emits `<name>_LOD0.._LOD{N-1}` sharing LOD0 textures; CLI `--lods`) |
 | `preview_path` | `string` | `""` | Optional studio preview `.png` path |
-| `view` | `string` | `"quad"` | Preview camera preset |
-| `bake_res` | `integer` | `0` | Bake resolution (`32..4096`; `0` exports flat materials) |
-| `bake_flat` | `boolean` | `false` | Also bake flat `pbr(...)` materials when baking (CLI `--bake-flat`) |
-| `bake_materials` | `string[]` | `[]` | Optional material names to bake; skips other materials (CLI `--material NAME`) |
-| `atlas` | `boolean` | `false` | Pack all materials (and visible parts) into one shared UV atlas and single glTF material (CLI `--atlas`) |
-| `ao_samples` | `integer` | `32` | AO ray samples per texel (`0` disables AO) |
-| `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`) |
-| `edge_width` | `number` | `0` | Sharp `edge_wear`/`cavity` falloff in meters (`0` = auto capped per feature; CLI `--edge-width`) |
-| `textures` | `string` | `"png"` | Embedded `.glb` and `maps_dir` texture format: `png`, `ktx2`, `uastc`, `etc1s` |
-| `ktx_quality` | `integer` | `90` | KTX2 ETC1S quality (`1..100`) |
-| `channel` | `string` | `"shaded"` | Preview debug channel |
-| `maps_dir` | `string` | `""` | Optional directory for baked PNG or KTX2 maps matching `textures` |
-| `preset` | `string` | `""` | Optional global smart preset override |
+
+Also accepts all [shared preview/camera and export/bake parameters](#shared-preview-export-and-bake-parameters) below.
+
+### Shared Preview, Export, and Bake Parameters
+
+Used by both `eval` and `export` (CLI flags shown in parentheses where names differ):
+
+#### Preview & Debug Camera
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `view` | `string` | `"quad"` | `quad`, `iso`, `front`, `back`, `right`, `left`, `top`, `ring` (8-angle 360° sheet), `strip` (animation frames) |
+| `anim_time` | `number` | — | Playback timestamp in seconds for single-frame preview (CLI `--time SEC`) |
+| `anim_frames` | `integer` | `8` | Frame count in `2..16` when `view="strip"` (CLI `--anim-frames N`) |
+| `cam_yaw`, `cam_pitch` | `number` | — | Orbit azimuth (`0=+Z`, `90=+X`) and elevation (`-85..85°`); defaults view to `iso` |
+| `cam_zoom`, `cam_dist` | `number` | — | Framing zoom multiplier (`> 0`) or explicit distance / ortho span in meters |
+| `cam_pos`, `cam_target` | `string` | — | Explicit world camera eye or look-at target `"x,y,z"` in meters |
+| `cam_perspective` | `boolean` | — | Projection override (`true`=perspective, `false`=orthographic; CLI `--persp`/`--ortho`) |
+| `cam_fov` | `number` | — | Perspective vertical FOV in degrees (`10..120`; CLI `--fov DEG`) |
+| `focus` | `string` | `""` | Auto-frame target: part name, region tag expression, or `"x,y,z[:r]"` |
+| `channel` | `string` | `"shaded"` | `shaded`, `clay` (unbaked matcap), `albedo`, `normal`, `roughness`, `metallic`, `ao`, `uv`, `sheen`, `clearcoat`, `anisotropy`, `specular`, `transmission`, `thickness` |
+
+#### Export & PBR Baking
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `merge` | `boolean` | `false` | Merge visible parts into one glTF mesh/node |
+| `collider` | `string` | `"none"` | Override: `none`, `box`, `sphere`, `capsule`, `convex` (`quickhull`), `mesh` (defaults to per-part `.kiln` `collider(...)`) |
+| `cull_hidden` | `boolean` | `false` | Cull faces fully covered by flush opaque solids before UV/bake/export (colliders and AO stay watertight; CLI `--cull-hidden`) |
+| `quantize` | `boolean` | `false` | Quantize attributes via `KHR_mesh_quantization` (`SHORT` pos, `BYTE` normal/tangent, `USHORT` UVs; CLI `--quantize`) |
+| `batch_flat` | `boolean` | `false` | Merge `>= 2` opaque matte dielectric flat primitives per mesh into one `COLOR_0` primitive (CLI `--batch-flat`) |
+| `lods` | `integer` | `0` | LOD count (`0`/`1` = LOD0 only; `2..8` emits `<name>_LOD0.._LOD{N-1}` sharing LOD0 textures) |
+| `lod_ratio` | `number` | `0.5` | Per-step triangle retention ratio between consecutive LODs in `0.05..0.95` (CLI `--lod-ratio`) |
+| `bake_res` | `integer` | `0` | PBR bake resolution (`32..4096`; `0` = unbaked flat preview/export; CLI `--bake` / `--res`) |
+| `bake_flat` | `boolean` | `false` | Also bake flat `pbr(...)` materials (default skips them so they stay glTF factors; CLI `--bake-flat`) |
+| `bake_materials` | `string[]` | `[]` | Bake only the named material(s); supports standalone `maps_dir` baking with zero geometry (CLI `--material NAME`) |
+| `atlas` | `boolean` | `false` | Pack all materials and visible parts into one shared UV atlas and single glTF material |
+| `ao_samples` | `integer` | `32` | Hemisphere contact AO rays per texel (`0` disables AO) |
+| `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`; `0` disables) |
+| `edge_width` | `number` | `0` | Sharp `edge_wear`/`cavity` falloff in meters (`0` = auto `3.5%` bbox diag capped per feature) |
+| `textures` | `string` | `"png"` | Embedded `.glb` and `maps_dir` format: `png`, `ktx2` (ETC1S color + UASTC normal/ORM), `uastc`, `etc1s` |
+| `ktx_quality` | `integer` | `90` | KTX2 quality in `1..100` |
+| `maps_dir` | `string` | `""` | Optional directory to write baked PNG or KTX2 maps matching `textures` |
+| `preset` | `string` | `""` | Optional global smart material preset override |
 
 When `.glb` export drops an animation channel (e.g., UV animation on an unbaked material without `KHR_texture_transform`, or an unused/missing material or node), both `eval` and `export` return actionable diagnostics in `"warnings"`.
+
+CLI-only helpers: `kiln eval`/`export`/`bake` also accept `--ref ref.png` for orthographic silhouette IoU diff overlays, and `kiln measure <front.png> [side.png] [--height M]` measures turnaround proportions directly.
 
 ### 4. `tx`
 
@@ -103,9 +115,9 @@ Manage session transaction history:
 
 ## Progressive `spec` Discovery
 
-Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (or CLI `kiln spec --topic <name>`) on demand. All 13 topics total **21.8 KB** (`83–251` words per topic):
+Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (or CLI `kiln spec --topic <name>`) on demand. All 14 topics total **26.1 KB** (`85–306` words per topic):
 
-`core` (default), `modeling`, `booleans` (alias `csg`), `sculpt` (aliases `sdf`, `decimate`), `selectors`, `curves`, `deform`, `materials`, `tex_nodes` (aliases `nodes`, `tex_graph`, `graph`), `presets`, `uv`, `expressions`, `mcp`.
+`core` (default), `modeling`, `booleans` (alias `csg`), `sculpt` (aliases `sdf`, `decimate`), `selectors`, `curves`, `deform`, `materials`, `tex_nodes` (aliases `nodes`, `tex_graph`, `graph`), `presets`, `uv`, `vfx`, `expressions`, `mcp`.
 
 ## Assembly Lint (`collision.c3l`)
 

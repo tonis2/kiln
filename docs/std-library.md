@@ -1,6 +1,6 @@
 # Standard Library Catalog (`std/`)
 
-`kiln` ships with parametric, watertight 2-manifold geometry macros (`std/hardware.kiln`, `std/arch.kiln`, `std/organic.kiln`, `std/anatomy.kiln`), procedural mask & smart-material shader macros (`std/masks.kiln`, `std/materials.kiln`, `std/characters.kiln`), and declarative game-scene animation helpers (`std/anim.kiln`). All geometry dimensions are in native right-handed **Y-up** meters.
+`kiln` ships with **92 public macros across 9 modules**: parametric geometry (`std/hardware.kiln`, `std/arch.kiln`, `std/organic.kiln`, `std/anatomy.kiln`), procedural masks & smart shaders (`std/masks.kiln`, `std/materials.kiln`, `std/characters.kiln`), VFX shaders & spell shells (`std/vfx.kiln`), and declarative animation helpers (`std/anim.kiln`). All geometry dimensions are in native right-handed **Y-up** meters.
 
 ```python
 import "std/hardware.kiln"
@@ -10,6 +10,7 @@ import "std/anatomy.kiln"
 import "std/masks.kiln"
 import "std/materials.kiln"
 import "std/characters.kiln"
+import "std/vfx.kiln"
 import "std/anim.kiln"
 ```
 
@@ -238,6 +239,34 @@ _crest_plate = fitted_garment(_hero, region="chest", offset=0.012, thickness=0.0
   | mat(stamped_steel)
 
 knight = merge([_hero, _hair, _crest_plate]) | ground()
+```
+
+---
+
+## `std/vfx.kiln` (9 Macros)
+
+Unlit, double-sided, alpha-masked procedural VFX shaders (including a `time`-driven flipbook) and composable UV-mapped spell mesh helpers (see [`vfx-pipeline.md`](vfx-pipeline.md)).
+
+| Macro & Signature | Behavior |
+|---|---|
+| `vfx_fire_mat(core="#fff4c2", mid="#ff6b1a", edge="#991a00", strength=4.5, scale=4.0, seed=1)` | Vertical turbulent flame streaks with top/bottom alpha fade |
+| `vfx_arcane_mat(core="#e8f6ff", mid="#4dc8ff", edge="#4b22c8", strength=5.0, scale=5.0, seed=2)` | Swirling Voronoi + warped FBM arcane plasma with glowing cell veins |
+| `vfx_lightning_mat(core="#ffffff", glow="#55c8ff", strength=7.0, scale=6.0, seed=3)` | Ridged electric arcs with white-hot core and plasma halo |
+| `vfx_slash_mat(core="#ffffff", mid="#48e5ff", edge="#1b4fd8", strength=5.5, seed=4)` | Directional crescent weapon-slash gradient (`u` radial, `v` sweep) |
+| `vfx_rune_ring_mat(color="#55e8ff", strength=4.5, rings=3, ticks=16, seed=5)` | Concentric SDF magic rings, inner hex seal, and radial ticks |
+| `vfx_explosion_flipbook_mat(core="#fff8cc", mid="#ff6a14", smoke="#2a1e1a", cols=4, rows=4, strength=5.5, seed=6)` | `time`-driven sprite-sheet flipbook from ignition to fire to eroding smoke |
+| `vfx_spell_vortex(r_bot=0.25, r_top=0.9, h=1.8, twist=180.0)` | Open twisted vortex cone shell grounded at `y = 0` (`vfx_cone` wrapper) |
+| `vfx_spell_slash(radius=1.1, arc=160.0, width=0.38)` | Curved crescent weapon-slash arc along `+Z` (`vfx_slash` wrapper) |
+| `vfx_spell_shockwave(r_inner=0.15, r_outer=1.0, dome_h=0.06)` | Arched XZ ground shockwave ring (`vfx_ring` wrapper with `radial_rings=4`) |
+
+### Example
+
+```python
+import "std/vfx.kiln"
+
+clip("cast", duration=1.2, loop=true)
+material fire = vfx_fire_mat() | anim(scroll_uv(delta=(0, -1), duration=1.2))
+vortex = vfx_spell_vortex(h=1.8) | mat(fire) | anim(spin(axis=y, duration=1.2), pivot=center)
 ```
 
 ---
