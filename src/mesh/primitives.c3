@@ -288,29 +288,42 @@ fn PolyMesh? prim_icosphere(double r, int subdiv = 2, Allocator allocator = mem)
 <*
  Create a closed cylinder with n-gon end caps and quad sides centered along `axis`.
 
+ `phase_deg = 0.0` places ring vertex 0 on `+X` when `axis == Y` (CCW around `axis`).
+
  @param r : "Radius in meters (> 0)"
  @param h : "Height along `axis` in meters (> 0)"
  @param segs : "Radial segments (3..256)"
  @param axis : "Principal symmetry axis"
  @param [&inout] allocator : "Allocator for the returned mesh"
+ @param phase_deg : "Start angle offset around `axis` in degrees (finite; 0.0 places vertex 0 on +X for axis = Y)"
 
  @return "Owned watertight cylinder mesh"
  @return? INVALID_PRIMITIVE_ARGS
 *>
-fn PolyMesh? prim_cyl(double r, double h, int segs = 24, Axis axis = Y, Allocator allocator = mem)
+fn PolyMesh? prim_cyl(double r, double h, int segs = 24, Axis axis = Y, Allocator allocator = mem, double phase_deg = 0.0)
 {
-	if (!valid_pos(r) || !valid_pos(h) || segs < 3 || segs > MAX_PRIM_SEGS)
+	if (!valid_pos(r) || !valid_pos(h) || segs < 3 || segs > MAX_PRIM_SEGS || !math::is_finite(phase_deg))
 	{
 		return INVALID_PRIMITIVE_ARGS~;
 	}
 
-	return prim_cone(r, r, h, segs, axis, allocator);
+	return prim_cone(r, r, h, segs, axis, allocator, phase_deg);
+}
+
+fn void append_cone_ring(PolyMesh* out, double r, double y, int segs, double phase_rad, double step, Axis axis) @local
+{
+	for (int j = 0; j < segs; j++)
+	{
+		double theta = phase_rad + step * (double)j;
+		out.add_vert(orient_from_y({ r * math::cos(theta), y, -r * math::sin(theta) }, axis));
+	}
 }
 
 <*
  Create a closed cone or frustum centered along `axis`.
 
  Supports pointed top (`r_top == 0`), pointed bottom (`r_bottom == 0`), and frustum (`both > 0`).
+ `phase_deg = 0.0` places ring vertex 0 on `+X` when `axis == Y` (CCW around `axis`).
 
  @param r_bottom : "Radius at `-h/2` along `axis` (>= 0)"
  @param r_top : "Radius at `+h/2` along `axis` (>= 0)"
@@ -318,16 +331,18 @@ fn PolyMesh? prim_cyl(double r, double h, int segs = 24, Axis axis = Y, Allocato
  @param segs : "Radial segments (3..256)"
  @param axis : "Principal symmetry axis"
  @param [&inout] allocator : "Allocator for the returned mesh"
+ @param phase_deg : "Start angle offset around `axis` in degrees (finite; 0.0 places vertex 0 on +X for axis = Y)"
 
  @return "Owned watertight cone or frustum mesh"
  @return? INVALID_PRIMITIVE_ARGS
 *>
-fn PolyMesh? prim_cone(double r_bottom, double r_top, double h, int segs = 24, Axis axis = Y, Allocator allocator = mem)
+fn PolyMesh? prim_cone(double r_bottom, double r_top, double h, int segs = 24, Axis axis = Y, Allocator allocator = mem, double phase_deg = 0.0)
 {
 	if (!valid_nonneg(r_bottom) || !valid_nonneg(r_top)
 		|| (r_bottom == 0.0 && r_top == 0.0)
 		|| !valid_pos(h)
-		|| segs < 3 || segs > MAX_PRIM_SEGS)
+		|| segs < 3 || segs > MAX_PRIM_SEGS
+		|| !math::is_finite(phase_deg))
 	{
 		return INVALID_PRIMITIVE_ARGS~;
 	}
@@ -337,6 +352,7 @@ fn PolyMesh? prim_cone(double r_bottom, double r_top, double h, int segs = 24, A
 
 	double hh = h * 0.5;
 	double step = (2.0 * math::PI) / (double)segs;
+	double phase_rad = phase_deg * (math::PI / 180.0);
 	uint[MAX_PRIM_SEGS] cap;
 
 	if (r_bottom > 0.0 && r_top > 0.0)
@@ -345,16 +361,8 @@ fn PolyMesh? prim_cone(double r_bottom, double r_top, double h, int segs = 24, A
 		out.faces.reserve((sz)segs + 2);
 		out.face_verts.reserve((sz)segs * 6);
 
-		for (int j = 0; j < segs; j++)
-		{
-			double theta = step * (double)j;
-			out.add_vert(orient_from_y({ r_bottom * math::cos(theta), -hh, -r_bottom * math::sin(theta) }, axis));
-		}
-		for (int j = 0; j < segs; j++)
-		{
-			double theta = step * (double)j;
-			out.add_vert(orient_from_y({ r_top * math::cos(theta), hh, -r_top * math::sin(theta) }, axis));
-		}
+		append_cone_ring(&out, r_bottom, -hh, segs, phase_rad, step, axis);
+		append_cone_ring(&out, r_top, hh, segs, phase_rad, step, axis);
 
 		for (int j = 0; j < segs; j++)
 		{
@@ -378,11 +386,7 @@ fn PolyMesh? prim_cone(double r_bottom, double r_top, double h, int segs = 24, A
 		out.faces.reserve((sz)segs + 1);
 		out.face_verts.reserve((sz)segs * 4);
 
-		for (int j = 0; j < segs; j++)
-		{
-			double theta = step * (double)j;
-			out.add_vert(orient_from_y({ r_bottom * math::cos(theta), -hh, -r_bottom * math::sin(theta) }, axis));
-		}
+		append_cone_ring(&out, r_bottom, -hh, segs, phase_rad, step, axis);
 		uint apex = out.add_vert(orient_from_y({ 0.0, hh, 0.0 }, axis));
 
 		for (int j = 0; j < segs; j++)
@@ -402,11 +406,7 @@ fn PolyMesh? prim_cone(double r_bottom, double r_top, double h, int segs = 24, A
 		out.face_verts.reserve((sz)segs * 4);
 
 		uint apex = out.add_vert(orient_from_y({ 0.0, -hh, 0.0 }, axis));
-		for (int j = 0; j < segs; j++)
-		{
-			double theta = step * (double)j;
-			out.add_vert(orient_from_y({ r_top * math::cos(theta), hh, -r_top * math::sin(theta) }, axis));
-		}
+		append_cone_ring(&out, r_top, hh, segs, phase_rad, step, axis);
 
 		for (int j = 0; j < segs; j++)
 		{

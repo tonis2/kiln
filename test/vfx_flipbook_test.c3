@@ -396,7 +396,8 @@ fn void test_bake_scene_flipbook_and_preserve_explicit_mesh_uvs()
 		test::eq_approx(fx_bp.tri.uvs[2].y, 1.0, delta: 1e-5);
 
 		// 3. `bake_scene` dispatched `fx_quad` to `synthesize_flipbook_pbr`.
-		tex::BakedPbrTextures* fb_tex = fx_bp.find_texture(fb_mat)!!;
+		tex::BakedPbrTextures* fb_tex = baked.find_texture_for(fx_bp, fb_mat);
+		assert(fb_tex != null, "Expected baked flipbook texture for vfx_sheet");
 		test::eq(fb_tex.flipbook_cols, 4u);
 		test::eq(fb_tex.flipbook_rows, 4u);
 		test::eq(fb_tex.flipbook_loop, false);

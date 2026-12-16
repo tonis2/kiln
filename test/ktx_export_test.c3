@@ -688,8 +688,9 @@ p_lacquer = box(0.6) | move( 0.6, 0.3, 0) | mat(lacquer_ktx)
 		"extensionsUsed must include KHR_materials_ior");
 
 	// Every emitted texture (core + sheen + clearcoat + clearcoat_normal) must use KHR_texture_basisu.
+	// 4 (velvet) + 5 (lacquer) = 9 pre-dedup; TextureDedupCache collapses the 2 identical flat normal maps -> 8.
 	Object* json_textures = doc_json.get("textures")!!;
-	test::eq(json_textures.get_len(), (sz)9);
+	test::eq(json_textures.get_len(), (sz)8);
 	for (sz i = 0; i < json_textures.get_len(); i++)
 	{
 		Object* tex_obj = json_textures.get_at(i);
@@ -703,8 +704,8 @@ p_lacquer = box(0.6) | move( 0.6, 0.3, 0) | mat(lacquer_ktx)
 	stream.load_all_buffers()!!;
 	stream.load_all_images()!!;
 
-	// 4 (velvet: albedo, orm, normal, sheen) + 5 (lacquer: albedo, orm, normal, clearcoat, clearcoat_normal).
-	test::eq(stream.gltf.images.len(), (sz)9);
+	// 4 (velvet: albedo, orm, normal, sheen) + 5 (lacquer: albedo, orm, normal, clearcoat, clearcoat_normal), minus 1 shared flat normal map.
+	test::eq(stream.gltf.images.len(), (sz)8);
 	foreach (&img : stream.gltf.images)
 	{
 		test::eq(img.mimeType, gltf::ImageType.IMAGE_KTX2);
@@ -828,9 +829,10 @@ p_glass = box(0.6) | move( 1.2, 0.3, 0) | mat(glass_ktx)
 	assert(kiln_ktx_test_helpers::json_array_has_string(doc_json, "extensionsUsed", gltf::MATERIALS_IOR_EXTENSION),
 		"extensionsUsed must include KHR_materials_ior");
 
-	// Every emitted texture (4 aniso + 4 spec + 4 glass = 12) must use KHR_texture_basisu.
+	// Every emitted texture (4 aniso + 4 spec + 4 glass = 12 pre-dedup) must use KHR_texture_basisu.
+	// TextureDedupCache collapses the 3 identical flat normal maps into 1 shared image/texture -> 10.
 	Object* json_textures = doc_json.get("textures")!!;
-	test::eq(json_textures.get_len(), (sz)12);
+	test::eq(json_textures.get_len(), (sz)10);
 	for (sz i = 0; i < json_textures.get_len(); i++)
 	{
 		Object* tex_obj = json_textures.get_at(i);
@@ -844,7 +846,7 @@ p_glass = box(0.6) | move( 1.2, 0.3, 0) | mat(glass_ktx)
 	stream.load_all_buffers()!!;
 	stream.load_all_images()!!;
 
-	test::eq(stream.gltf.images.len(), (sz)12);
+	test::eq(stream.gltf.images.len(), (sz)10);
 	foreach (&img : stream.gltf.images)
 	{
 		test::eq(img.mimeType, gltf::ImageType.IMAGE_KTX2);

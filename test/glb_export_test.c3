@@ -3,6 +3,7 @@ module kiln_glb_test_helpers;
 import std::collections::object;
 import std::encoding::json;
 import std::io::file;
+import std::io::path;
 import gltf;
 
 fn Object* parse_glb_json(String path, Allocator allocator)
@@ -47,6 +48,14 @@ fn gltf::Mesh* find_gltf_mesh(gltf::Gltf* doc, String name)
 		if (m.name == name) return m;
 	}
 	return null;
+}
+
+fn void remove_tree_quiet(String dir_path) => @pool()
+{
+	if (try p = path::new(tmem, dir_path))
+	{
+		if (path::exists(p)) (void)path::rmtree(p);
+	}
 }
 
 module kiln_glb_test @test;
@@ -454,9 +463,21 @@ fn void test_export_empty_and_write_errors()
 	test::@error(glb::export_glb(&empty, "/tmp/kiln_test_empty.glb"), glb::EXPORT_EMPTY_SCENE);
 	test::@error(glb::export_glb(&empty, "/tmp/kiln_test_empty.glb", { .part_name = "blank" }), glb::EXPORT_EMPTY_SCENE);
 
-	// Unwritable directory returns EXPORT_WRITE_FAILED.
+	// Missing parent directories are auto-created on export; unwritable parent paths still return EXPORT_WRITE_FAILED.
 	empty.set_part("solid", make_quad({ 0.0, 0.0, 0.0 }, 0.5, 0));
-	test::@error(glb::export_glb(&empty, "/tmp/kiln_nonexistent_dir_xyz/out.glb"), glb::EXPORT_WRITE_FAILED);
+
+	String nested_root = "/tmp/kiln_nonexistent_dir_xyz";
+	String nested_out = "/tmp/kiln_nonexistent_dir_xyz/nested/out.glb";
+	kiln_glb_test_helpers::remove_tree_quiet(nested_root);
+	defer kiln_glb_test_helpers::remove_tree_quiet(nested_root);
+	GlbExportStats nested_stats = glb::export_glb(&empty, nested_out)!!;
+	test::gt(nested_stats.bytes, (sz)0);
+	test::eq(file::is_file(nested_out), true);
+
+	String blocker_file = "/tmp/kiln_not_a_dir_file";
+	file::save(blocker_file, "not a directory")!!;
+	defer (void)file::delete(blocker_file);
+	test::@error(glb::export_glb(&empty, "/tmp/kiln_not_a_dir_file/out.glb"), glb::EXPORT_WRITE_FAILED);
 }
 
 fn void test_export_unbaked_pbr_extensions()
@@ -686,9 +707,10 @@ p_unlit        = box(0.6) | move( 2.5, 0.3, 0) | mat(unlit_mat)
 	stream.load_all_buffers()!!;
 	stream.load_all_images()!!;
 
-	// 4 (hdr) + 3 (sheen_scalar) + 4 (sheen_tex) + 3 (cc_scalar) + 5 (cc_tex) + 3 (unlit) = 22 images.
-	test::eq(stream.gltf.images.len(), (sz)22);
-	test::eq(stream.gltf.textures.len(), (sz)22);
+	// Without dedup: 4 (hdr) + 3 (sheen_scalar) + 4 (sheen_tex) + 3 (cc_scalar) + 5 (cc_tex) + 3 (unlit) = 22.
+	// TextureDedupCache deduplicates the 6 identical flat normal maps (-5) and matching rough=0.5 ORM of hdr_mat/unlit_mat (-1) -> 16.
+	test::eq(stream.gltf.images.len(), (sz)16);
+	test::eq(stream.gltf.textures.len(), (sz)16);
 
 	// 1. Baked HDR emissive strength.
 	gltf::Material* m_hdr = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "hdr_mat");
@@ -1061,9 +1083,10 @@ p_unlit_p2     = box(0.6) | move( 3.0, 0.3, 0) | mat(unlit_p2)
 	stream.load_all_buffers()!!;
 	stream.load_all_images()!!;
 
-	// 3 (aniso_scalar) + 4 (aniso_tex) + 3 (spec_scalar) + 4 (spec_tex) + 3 (glass_scalar) + 4 (glass_tex) + 3 (unlit_p2) = 24 images.
-	test::eq(stream.gltf.images.len(), (sz)24);
-	test::eq(stream.gltf.textures.len(), (sz)24);
+	// Without dedup: 3 (aniso_scalar) + 4 (aniso_tex) + 3 (spec_scalar) + 4 (spec_tex) + 3 (glass_scalar) + 4 (glass_tex) + 3 (unlit_p2) = 24.
+	// TextureDedupCache deduplicates all 7 identical flat normal maps to 1 shared image/texture (-6) -> 18.
+	test::eq(stream.gltf.images.len(), (sz)18);
+	test::eq(stream.gltf.textures.len(), (sz)18);
 
 	// 1. Baked anisotropy scalar zero-texture fast path.
 	gltf::Material* m_aniso_s = kiln_glb_test_helpers::find_gltf_material(&stream.gltf, "aniso_scalar");

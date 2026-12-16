@@ -1892,7 +1892,8 @@ fn void test_glb_khr_texture_transform_roundtrip_and_tileable_pipeline()
 	test::eq(cache.hits, (sz)0);
 
 	BakedPart* plinth_bp = tiled_baked.find_part("plinth")!!;
-	BakedPbrTextures* plinth_tex = plinth_bp.find_texture(brass_id)!!;
+	BakedPbrTextures* plinth_tex = tiled_baked.find_texture_for(plinth_bp, brass_id);
+	assert(plinth_tex != null, "Expected baked texture for tiled_brass");
 	test::eq(plinth_tex.tileable, true);
 	test::eq_approx(plinth_tex.uv_scale.x, 2.0, delta: 1e-5);
 	test::eq_approx(plinth_tex.uv_scale.y, 3.0, delta: 1e-5);

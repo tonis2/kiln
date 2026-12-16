@@ -344,7 +344,8 @@ fn void test_std_vfx_library_bake_and_spec()
 		{
 			mesh::MatId mid = ev.scene.find_material(mname)!!;
 			tex::BakedPart* bp = baked.find_part(part_for_mat[i])!!;
-			tex::BakedPbrTextures* btex = bp.find_texture(mid)!!;
+			tex::BakedPbrTextures* btex = baked.find_texture_for(bp, mid);
+			assert(btex != null, "Expected baked texture for VFX material");
 			test::eq(btex.unlit, true);
 			test::eq(btex.double_sided, true);
 			test::eq(btex.tileable, true);
@@ -368,7 +369,9 @@ fn void test_std_vfx_library_bake_and_spec()
 
 		// Verify vfx_explosion_flipbook_mat synthesized a 4x4 sheet with bright ignition -> dissipated smoke.
 		mesh::MatId blast_id = ev.scene.find_material("m_blast")!!;
-		tex::BakedPbrTextures* blast_tex = baked.find_part("p_blast")!!.find_texture(blast_id)!!;
+		tex::BakedPart* blast_bp = baked.find_part("p_blast")!!;
+		tex::BakedPbrTextures* blast_tex = baked.find_texture_for(blast_bp, blast_id);
+		assert(blast_tex != null, "Expected baked texture for m_blast");
 		test::eq(blast_tex.flipbook_cols, 4u);
 		test::eq(blast_tex.flipbook_rows, 4u);
 		test::eq_approx(blast_tex.uv_scale.x, 0.25, delta: 1e-5);

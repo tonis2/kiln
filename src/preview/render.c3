@@ -15,6 +15,7 @@ module kiln::preview;
 
 import std::collections::list;
 import std::io::file;
+import std::io::path;
 import std::math;
 import std::math::vector;
 import std::sort;
@@ -4155,18 +4156,28 @@ fn char[]? render_scene_png(Scene* scene, PreviewOptions opts = {}, Allocator al
 }
 
 <*
- Render `scene` as a PNG and write it to `path`.
+ Render `scene` as a PNG and write it to `out_path`.
 
  @param [&in] scene : "Scene to render"
- @param path : "Destination file path"
+ @param out_path : "Destination file path"
  @param opts : "Preview view, resolution, part filter, wireframe, baked PBR scene, and channel"
- @require path.len > 0 : "Output path cannot be empty"
+ @require out_path.len > 0 : "Output path cannot be empty"
 
- @return? RENDER_EMPTY_SCENE, RENDER_INVALID_FOCUS, RENDER_ENCODE_FAILED, file::save!
+ @return? RENDER_EMPTY_SCENE, RENDER_INVALID_FOCUS, RENDER_ENCODE_FAILED, path::mkdir!, file::save!
 *>
-fn void? render_scene_to_file(Scene* scene, String path, PreviewOptions opts = {})
+fn void? render_scene_to_file(Scene* scene, String out_path, PreviewOptions opts = {})
 {
 	char[] png_bytes = render_scene_png(scene, opts, mem)!;
 	defer alloc::free(mem, png_bytes);
-	file::save(path, png_bytes)!;
+	@pool()
+	{
+		if (try dir = out_path.path_tdirname())
+		{
+			if (dir.len > 0 && dir != "." && !file::is_dir(dir))
+			{
+				path::mkdir(dir, recursive: true)!;
+			}
+		}
+	};
+	file::save(out_path, png_bytes)!;
 }

@@ -32,9 +32,10 @@ Usage:
             [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG] [--focus TARGET]
             [--ref ref.png] [--width N] [--height N] [--wireframe] [--merge]
             [--part NAME] [--collider MODE] [--cull-hidden] [--quantize]
-            [--batch-flat] [--lods N] [--lod-ratio R] [--bake RES] [--atlas]
-            [--ao-samples N] [--ao-in-albedo N] [--edge-width M] [--channel CH]
-            [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
+            [--batch-flat] [--lods N] [--lod-ratio R] [--bake RES] [--bake-flat]
+            [--material NAME]... [--atlas] [--ao-samples N] [--ao-in-albedo N]
+            [--edge-width M] [--channel CH] [--maps-dir DIR] [--preset NAME]
+            [--textures FMT] [--ktx-quality N]
   kiln build <file.kiln> [same options as eval]
   kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--cull-hidden] [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
@@ -42,18 +43,18 @@ Usage:
               [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
               [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG]
               [--focus TARGET] [--ref ref.png] [--width N] [--height N] [--wireframe]
-              [--bake RES] [--atlas] [--ao-samples N] [--ao-in-albedo N]
-              [--edge-width M] [--channel CH] [--maps-dir DIR] [--preset NAME]
-              [--textures FMT] [--ktx-quality N]
-  kiln bake <file.kiln> [--out out.glb] [--res 512] [--atlas] [--ao-samples 32]
-            [--ao-in-albedo 0.30] [--edge-width M] [--collider MODE] [--cull-hidden]
-            [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
-            [--preview [view:]out.png]... [--view VIEW] [--time SEC] [--anim-frames N]
-            [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
-            [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG]
-            [--focus TARGET] [--ref ref.png] [--width N] [--height N] [--wireframe]
-            [--channel CH] [--maps-dir DIR] [--merge] [--part NAME] [--preset NAME]
-            [--textures FMT] [--ktx-quality N]
+              [--bake RES] [--bake-flat] [--material NAME]... [--atlas]
+              [--ao-samples N] [--ao-in-albedo N] [--edge-width M] [--channel CH]
+              [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
+  kiln bake <file.kiln> [--out out.glb] [--res 512] [--bake-flat] [--material NAME]...
+            [--atlas] [--ao-samples 32] [--ao-in-albedo 0.30] [--edge-width M]
+            [--collider MODE] [--cull-hidden] [--quantize] [--batch-flat] [--lods N]
+            [--lod-ratio R] [--preview [view:]out.png]... [--view VIEW] [--time SEC]
+            [--anim-frames N] [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K]
+            [--cam-dist M] [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp]
+            [--fov DEG] [--focus TARGET] [--ref ref.png] [--width N] [--height N]
+            [--wireframe] [--channel CH] [--maps-dir DIR] [--merge] [--part NAME]
+            [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint]
   kiln measure <front.png> [side.png] [--height M]
@@ -333,6 +334,8 @@ struct ScriptCmdOpts @local
 	bool cull_hidden;
 	bool quantize;
 	bool batch_flat;
+	bool bake_flat;
+	List {String} bake_materials;
 	bool single_atlas;
 	bool textures_explicit;
 	tex::TexProgram override_prog;
@@ -351,11 +354,13 @@ fn void ScriptCmdOpts.init(&self, ScriptCmdMode mode)
 		.preview_opts = { .anim_frames = 8 },
 	};
 	self.previews.init(mem);
+	self.bake_materials.init(mem);
 }
 
 fn void ScriptCmdOpts.free(&self)
 {
 	self.previews.free();
+	self.bake_materials.free();
 	if (self.has_override)
 	{
 		self.override_prog.free();
@@ -488,6 +493,16 @@ fn CliAction? parse_script_cmd_args(
 			case "--res":
 				String val = take_flag_value(sub_args, &i, arg)!;
 				opts.bake_res = (uint)parse_int_opt(val, "bake resolution", 1, int::max, "a positive integer")!;
+			case "--bake-flat":
+				opts.bake_flat = true;
+			case "--material":
+				String val = take_flag_value(sub_args, &i, "--material")!;
+				if (val.len == 0)
+				{
+					io::eprintfn("error: --material NAME cannot be empty");
+					return CLI_BAD_ARGS~;
+				}
+				opts.bake_materials.push(val);
 			case "--ao-samples":
 				String val = take_flag_value(sub_args, &i, "--ao-samples")!;
 				opts.ao_samples = parse_int_opt(val, "ao-samples", 0, int::max, "a non-negative integer")!;
@@ -615,6 +630,33 @@ fn void CliPreparedTextures.free(&self)
 	}
 }
 
+fn tex::MapWriteFormat map_write_format_from_glb(glb::TextureFormat fmt) @local
+{
+	switch (fmt)
+	{
+		case PNG:        return PNG;
+		case KTX2:       return KTX2;
+		case KTX2_UASTC: return KTX2_UASTC;
+		case KTX2_ETC1S: return KTX2_ETC1S;
+	}
+}
+
+fn void report_bake_error(mesh::Scene* scene, ScriptCmdOpts* opts, fault err) @local
+{
+	if (err == tex::BAKE_MATERIAL_NOT_FOUND)
+	{
+		foreach (mname : opts.bake_materials)
+		{
+			if (!scene.mat_map.has_key(mname))
+			{
+				io::eprintfn("error: failed to bake '%s': material '%s' not found in scene", opts.input_path, mname);
+				return;
+			}
+		}
+	}
+	io::eprintfn("error: failed to bake '%s': %s", opts.input_path, err);
+}
+
 fn CliPreparedTextures? prepare_scene_textures(
 	lang::Evaluator* ev,
 	ScriptCmdOpts* opts,
@@ -626,6 +668,7 @@ fn CliPreparedTextures? prepare_scene_textures(
 		|| opts.single_atlas
 		|| (opts.maps_dir.len > 0)
 		|| opts.has_override
+		|| (opts.bake_materials.len() > 0)
 		|| ev.scene.has_bake_sources()
 		|| (opts.previews.len() > 0 && opts.preview_opts.channel != SHADED && opts.preview_opts.channel != CLAY);
 
@@ -635,6 +678,27 @@ fn CliPreparedTextures? prepare_scene_textures(
 			? opts.bake_res
 			: ((mode == BAKE || opts.single_atlas || ev.scene.has_bake_sources()) ? tex::DEFAULT_BAKE_RES : 256);
 		uint actual_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
+		if (opts.bake_materials.len() > 0
+			&& opts.out_path.len == 0
+			&& opts.previews.len() == 0
+			&& opts.maps_dir.len > 0)
+		{
+			tex::BakedScene? s_res = tex::bake_materials_standalone(
+				&ev.scene,
+				&ev.tex_programs,
+				opts.bake_materials.array_view(),
+				actual_res,
+				{ .ao_in_albedo = opts.ao_in_albedo },
+				mem
+			);
+			if (catch err = s_res)
+			{
+				report_bake_error(&ev.scene, opts, err);
+				return err~;
+			}
+			return { .baked = s_res, .has_baked = true };
+		}
+
 		tex::SceneBakeOptions bake_opts = {
 			.bake = {
 				.res = actual_res,
@@ -647,6 +711,8 @@ fn CliPreparedTextures? prepare_scene_textures(
 			},
 			.part_name = opts.part_name,
 			.merge_all = opts.merge,
+			.skip_flat_materials = !opts.bake_flat,
+			.bake_materials = opts.bake_materials.array_view(),
 			.override_shader = opts.has_override ? &opts.override_prog : null,
 			.cull_hidden = opts.cull_hidden,
 			.single_atlas = opts.single_atlas,
@@ -656,7 +722,7 @@ fn CliPreparedTextures? prepare_scene_textures(
 		tex::BakedScene? b_res = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, &ev.bake_cache, mem);
 		if (catch err = b_res)
 		{
-			io::eprintfn("error: failed to bake '%s': %s", opts.input_path, err);
+			report_bake_error(&ev.scene, opts, err);
 			return err~;
 		}
 		return { .baked = b_res, .has_baked = true };
@@ -685,6 +751,14 @@ fn CliPreparedTextures? prepare_scene_textures(
 
 fn bool export_and_report_glb(mesh::Scene* scene, ScriptCmdOpts* opts, tex::BakedScene* baked) @local
 {
+	List {String} export_warnings;
+	export_warnings.init(mem);
+	defer
+	{
+		foreach (w : export_warnings) alloc::free(mem, w);
+		export_warnings.free();
+	}
+
 	GlbExportStats? stats = glb::export_glb(
 		scene,
 		opts.out_path,
@@ -701,12 +775,28 @@ fn bool export_and_report_glb(mesh::Scene* scene, ScriptCmdOpts* opts, tex::Bake
 			.lod_ratio = opts.lod_ratio,
 			.disable_ktx_passthrough = (opts.textures_explicit && opts.tex_format == PNG),
 			.batch_flat = opts.batch_flat,
+			.warnings_out = &export_warnings,
 		}
 	);
 	if (catch err = stats)
 	{
-		io::eprintfn("error: failed to export '%s': %s", opts.out_path, err);
+		if (err == glb::EXPORT_WRITE_FAILED)
+		{
+			io::eprintfn(
+				"error: failed to export '%s': could not create parent directory or write file (%s)",
+				opts.out_path,
+				err
+			);
+		}
+		else
+		{
+			io::eprintfn("error: failed to export '%s': %s", opts.out_path, err);
+		}
 		return false;
+	}
+	foreach (w : export_warnings)
+	{
+		io::eprintfn("warning: %s", w);
 	}
 	if (stats.colliders > 0)
 	{
@@ -847,7 +937,12 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @local
 
 	if (opts.maps_dir.len > 0 && prep.has_baked)
 	{
-		if (catch err = tex::write_baked_scene_maps(&prep.baked, opts.maps_dir, &ev.scene))
+		tex::MapWriteOptions write_opts = {
+			.format = map_write_format_from_glb(opts.tex_format),
+			.ktx_quality = opts.ktx_quality,
+			.disable_ktx_passthrough = (opts.textures_explicit && opts.tex_format == PNG),
+		};
+		if (catch err = tex::write_baked_scene_maps(&prep.baked, opts.maps_dir, &ev.scene, write_opts))
 		{
 			io::eprintfn("error: failed to write PBR maps to '%s': %s", opts.maps_dir, err);
 			return 1;

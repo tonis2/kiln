@@ -11,6 +11,7 @@
 *>
 module kiln::tex;
 
+import std::io::file;
 import std::io::path;
 import std::math;
 import std::math::vector;
@@ -2916,41 +2917,74 @@ fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator 
 	return out;
 }
 
-fn void? save_pbr_png(
-	uint width,
-	uint height,
-	image::PixelFormat fmt,
+fn void? save_pbr_map_file(
+	BakedPbrTextures* tex,
+	image::PixelFormat px_fmt,
 	char[] pixels,
+	char[] raw_ktx2,
+	MapRole role,
+	bool force_opaque,
 	String clean_dir,
 	String prefix,
-	String suffix) @local
+	String base_name,
+	MapWriteOptions write_opts) @local
 {
+	if (write_opts.format == PNG)
+	{
+		Image img = {
+			.width = tex.width,
+			.height = tex.height,
+			.bit_depth = 8,
+			.format = px_fmt,
+			.pixels = pixels,
+		};
+		image::png::save_file(&img, string::tformat("%s/%s%s.png", clean_dir, prefix, base_name))!;
+		return;
+	}
+
+	String out_path = string::tformat("%s/%s%s.ktx2", clean_dir, prefix, base_name);
+	if (!write_opts.disable_ktx_passthrough && raw_ktx2.len > 0)
+	{
+		file::save(out_path, raw_ktx2)!;
+		return;
+	}
+
 	Image img = {
-		.width = width,
-		.height = height,
+		.width = tex.width,
+		.height = tex.height,
 		.bit_depth = 8,
-		.format = fmt,
+		.format = px_fmt,
 		.pixels = pixels,
 	};
-	image::png::save_file(&img, string::tformat("%s/%s%s", clean_dir, prefix, suffix))!;
+	char[] ktx_bytes = encode_map_ktx2(
+		&img, tex.ktx_hint, role, write_opts.format,
+		write_opts.ktx_quality, force_opaque, mem)!;
+	defer alloc::free(mem, ktx_bytes);
+	file::save(out_path, ktx_bytes)!;
 }
 
 <*
- Write synthesized PBR texture buffers as PNG files into `dir`.
+ Write synthesized PBR texture buffers as PNG or KTX2 files into `dir`.
 
- Writes `<dir>/<prefix>albedo.png`, `orm.png`, `normal.png`, and optional `emissive.png`,
- `sheen.png`, `clearcoat.png`, `clearcoat_normal.png`, `anisotropy.png`, `specular.png`,
- and `transmission_volume.png` when present. Creates `dir` recursively if it does not yet exist.
+ Writes `<dir>/<prefix>albedo.<ext>`, `orm.<ext>`, `normal.<ext>`, and optional `emissive.<ext>`,
+ `sheen.<ext>`, `clearcoat.<ext>`, `clearcoat_normal.<ext>`, `anisotropy.<ext>`, `specular.<ext>`,
+ `transmission_volume.<ext>`, and `height.<ext>` when present (omitting `orm`/`normal` when
+ `omit_orm`/`omit_normal` is set). Creates `dir` recursively if it does not yet exist.
 
  @param [&in] tex : "Synthesized texture buffers"
  @param [in] dir : "Output directory path"
  @param [in] prefix : "Optional filename prefix (e.g. `crate_`)"
+ @param write_opts : "Output format (`PNG` or KTX2 variants), quality, and passthrough options"
  @require tex.width > 0 && tex.height > 0 : "Textures must have positive dimensions"
  @require dir.len > 0 : "Output directory cannot be empty"
 
- @return? path::mkdir!, image::png::save_file!
+ @return? path::mkdir!, image::png::save_file!, encode_map_ktx2!, file::save!
 *>
-fn void? write_pbr_maps_dir(BakedPbrTextures* tex, String dir, String prefix = "")
+fn void? write_pbr_maps_dir(
+	BakedPbrTextures* tex,
+	String dir,
+	String prefix = "",
+	MapWriteOptions write_opts = {})
 {
 	path::mkdir(dir, recursive: true)!;
 
@@ -2960,50 +2994,76 @@ fn void? write_pbr_maps_dir(BakedPbrTextures* tex, String dir, String prefix = "
 		clean_dir = clean_dir[:clean_dir.len - 1];
 	}
 
+	bool use_ktx = write_opts.format != PNG;
+	bool passthrough = use_ktx && !write_opts.disable_ktx_passthrough;
 	sz px_count = (sz)tex.width * (sz)tex.height;
 	@pool()
 	{
-		save_pbr_png(tex.width, tex.height, RGBA, tex.albedo_rgba, clean_dir, prefix, "albedo.png")!;
-
-		if (tex.orm_rgb.len >= px_count * 3)
+		if (tex.albedo_rgba.len >= px_count * 4 || (passthrough && tex.raw_albedo_ktx2.len > 0))
 		{
-			save_pbr_png(tex.width, tex.height, RGB, tex.orm_rgb, clean_dir, prefix, "orm.png")!;
+			save_pbr_map_file(
+				tex, RGBA, tex.albedo_rgba, tex.raw_albedo_ktx2, ALBEDO,
+				!tex.has_alpha, clean_dir, prefix, "albedo", write_opts)!;
 		}
-		if (tex.normal_rgb.len >= px_count * 3)
+		if (!tex.omit_orm && (tex.orm_rgb.len >= px_count * 3 || (passthrough && tex.raw_orm_ktx2.len > 0)))
 		{
-			save_pbr_png(tex.width, tex.height, RGB, tex.normal_rgb, clean_dir, prefix, "normal.png")!;
+			save_pbr_map_file(
+				tex, RGB, tex.orm_rgb, tex.raw_orm_ktx2, ORM,
+				false, clean_dir, prefix, "orm", write_opts)!;
 		}
-		if (tex.has_emissive && tex.emissive_rgb.len >= px_count * 3)
+		if (!tex.omit_normal && (tex.normal_rgb.len >= px_count * 3 || (passthrough && tex.raw_normal_ktx2.len > 0)))
 		{
-			save_pbr_png(tex.width, tex.height, RGB, tex.emissive_rgb, clean_dir, prefix, "emissive.png")!;
+			save_pbr_map_file(
+				tex, RGB, tex.normal_rgb, tex.raw_normal_ktx2, NORMAL,
+				false, clean_dir, prefix, "normal", write_opts)!;
+		}
+		if (tex.has_emissive && (tex.emissive_rgb.len >= px_count * 3 || (passthrough && tex.raw_emissive_ktx2.len > 0)))
+		{
+			save_pbr_map_file(
+				tex, RGB, tex.emissive_rgb, tex.raw_emissive_ktx2, EMISSIVE,
+				false, clean_dir, prefix, "emissive", write_opts)!;
 		}
 		if (tex.has_sheen_texture && tex.sheen_rgba.len >= px_count * 4)
 		{
-			save_pbr_png(tex.width, tex.height, RGBA, tex.sheen_rgba, clean_dir, prefix, "sheen.png")!;
+			save_pbr_map_file(
+				tex, RGBA, tex.sheen_rgba, {}, SHEEN,
+				false, clean_dir, prefix, "sheen", write_opts)!;
 		}
 		if (tex.has_clearcoat_texture && tex.clearcoat_rgb.len >= px_count * 3)
 		{
-			save_pbr_png(tex.width, tex.height, RGB, tex.clearcoat_rgb, clean_dir, prefix, "clearcoat.png")!;
+			save_pbr_map_file(
+				tex, RGB, tex.clearcoat_rgb, {}, CLEARCOAT,
+				false, clean_dir, prefix, "clearcoat", write_opts)!;
 		}
 		if (tex.has_clearcoat_normal && tex.clearcoat_normal_rgb.len >= px_count * 3)
 		{
-			save_pbr_png(tex.width, tex.height, RGB, tex.clearcoat_normal_rgb, clean_dir, prefix, "clearcoat_normal.png")!;
+			save_pbr_map_file(
+				tex, RGB, tex.clearcoat_normal_rgb, {}, CLEARCOAT_NORMAL,
+				false, clean_dir, prefix, "clearcoat_normal", write_opts)!;
 		}
 		if (tex.has_anisotropy_texture && tex.anisotropy_rgb.len >= px_count * 3)
 		{
-			save_pbr_png(tex.width, tex.height, RGB, tex.anisotropy_rgb, clean_dir, prefix, "anisotropy.png")!;
+			save_pbr_map_file(
+				tex, RGB, tex.anisotropy_rgb, {}, ANISOTROPY,
+				false, clean_dir, prefix, "anisotropy", write_opts)!;
 		}
 		if (tex.has_specular_texture && tex.specular_rgba.len >= px_count * 4)
 		{
-			save_pbr_png(tex.width, tex.height, RGBA, tex.specular_rgba, clean_dir, prefix, "specular.png")!;
+			save_pbr_map_file(
+				tex, RGBA, tex.specular_rgba, {}, SPECULAR,
+				false, clean_dir, prefix, "specular", write_opts)!;
 		}
 		if ((tex.has_transmission_texture || tex.has_thickness_texture) && tex.transmission_volume_rgb.len >= px_count * 3)
 		{
-			save_pbr_png(tex.width, tex.height, RGB, tex.transmission_volume_rgb, clean_dir, prefix, "transmission_volume.png")!;
+			save_pbr_map_file(
+				tex, RGB, tex.transmission_volume_rgb, {}, TRANSMISSION_VOLUME,
+				false, clean_dir, prefix, "transmission_volume", write_opts)!;
 		}
-		if (tex.has_height && tex.height_gray.len >= px_count)
+		if (tex.has_height && (tex.height_gray.len >= px_count || (passthrough && tex.raw_height_ktx2.len > 0)))
 		{
-			save_pbr_png(tex.width, tex.height, GRAYSCALE, tex.height_gray, clean_dir, prefix, "height.png")!;
+			save_pbr_map_file(
+				tex, GRAYSCALE, tex.height_gray, tex.raw_height_ktx2, HEIGHT,
+				false, clean_dir, prefix, "height", write_opts)!;
 		}
 	};
 }

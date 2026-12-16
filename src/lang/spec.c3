@@ -40,8 +40,8 @@ Double-precision geometry; keeps watertight outward CCW winding.
 
 ## Primitives & Import
   box(s) / box(w, h, d)
-  cyl(r, h, segs=24, axis=y) / capsule(r, h, segs=24, rings=8, axis=y)
-  cone(r, h) / cone(r_bot, r_top, h, segs=24, axis=y)
+  cyl(r, h, segs=24, axis=y, phase=0) / capsule(r, h, segs=24, rings=8, axis=y)
+  cone(r, h) / cone(r_bot, r_top, h, segs=24, axis=y, phase=0) # v0=+X (axis=y); phase=45 aligns segs=4 w/ box
   sphere(r, segs=24, rings=16) / icosphere(r, subdiv=2)
   torus(major, minor, major_segs=32, minor_segs=16, axis=y)
   plane(w, d, segs_x=1, segs_z=1) # open XZ quad grid
@@ -219,12 +219,9 @@ const String SPEC_MATERIALS @local =
 `# .kiln Materials & Tex-Pipe
 glTF 2.0 PBR (sRGB display colors; slot 0 is "default").
 
-## Tex-Pipe Syntax (Base + Stages)
-material crate = pbr("#434f3a", rough=.46, metal=.18)
-  | panel_lines(scale=3, width=.03, depth=.2, vary=.05)
-  | layer(color="#b8c0c8", rough=.22, metal=.95, bump=-.05, mask=edge_wear)
-  | emissive("#00e5ff", strength=2.5, mask=smoothstep(.84, .92, by))
-material hull = preset("painted_metal", color="#3a4c5e", wear=.6, grime=.3)
+## Tex-Pipe
+material crate=pbr("#434f3a",rough=.46,metal=.18)|panel_lines(scale=3,width=.03,depth=.2,vary=.05)
+  |layer(color="#b8c0c8",rough=.22,metal=.95,bump=-.05,mask=edge_wear)|emissive("#00e5ff",strength=2.5,mask=smoothstep(.84,.92,by))
 
 ## Base Stages
 pbr(color,rough=,metal=,height=,bump=,normal=,normal_flip_y=,alpha=,ao=,emissive=,emissive_strength=,sheen=,sheen_rough=,
@@ -234,9 +231,9 @@ preset(name,color=,rust=,wear=,grime=,scratches=,scale=,seed=,ktx=) # see "prese
 load_mat(path,albedo=,normal=,orm=,rough=,metal=,ao=,height=,emissive=,tint=,layer=0,mode="uv|triplanar",
   uv_scale=,uv_offset=,uv_rot=,normal_flip_y=,normal_strength=1,bump_distance=0,bump_strength=1,double_sided=,tileable=true,ktx=)
 
-## Pipeline Stages (optional mask=expr)
+## Stages (optional mask=expr)
 layer/coat(color=,rough=,metal=,height=,bump=,normal=,normal_flip_y=,alpha=,ao=,emissive=,sheen=,clearcoat=,anisotropy=,specular=,transmission=,thickness=,mask=)
-bump(amount,mask=) | stripe(axis=by,pos=.5,width=.1,soft=.008,color=,rough=,metal=,bump=,emissive=,mask=)
+bump(amount,mask=)|stripe(axis=by,pos=.5,width=.1,soft=.008,color=,rough=,metal=,bump=,emissive=,mask=)
 weave(scale=24,color_a=,color_b=,rough_a=,rough_b=,metal=,bump=,mask=)
 checker(scale=8,color_a=,color_b=,rough=,rough_b=,metal=,bump=,mask=)
 bricks(scale=6,mortar=.08,vary=.08,color=,mortar_color=,rough=,metal=,bump=,mask=)
@@ -244,22 +241,24 @@ hex(scale=12,gap=.08,color=,gap_color=,rough=,metal=,bump=,mask=)
 panel_lines(scale=3,width=.02,depth=.18,vary=.05,color=,rough=,metal=,mask=)
 image/tex(path,scale=1,strength=1,rough=,metal=,bump=0,mode="triplanar|uv",layer=0,mask=1)
 decal_proj(source,pos=,dir=,up=,size=,depth=.15,mirror_x=0,height_map=,normal_map=,height_strength=,cavity_strength=,border_fade=,normal_falloff=,color=,rough=,metal=,bump=,opacity=1,mask=1)
-emissive(color,strength=1,mask=) | alpha(value,mask=)
-sheen(color,rough=.5,mask=) | clearcoat(factor=1,rough=.08,bump=0,mask=)
-anisotropy(strength=.6,rot=0,mask=) | specular(factor=1,color="#fff",ior=,mask=)
+emissive(color,strength=1,mask=)|alpha(value,mask=)
+sheen(color,rough=.5,mask=)|clearcoat(factor=1,rough=.08,bump=0,mask=)
+anisotropy(strength=.6,rot=0,mask=)|specular(factor=1,color="#fff",ior=,mask=)
 transmission(factor=1,ior=,thickness=,attenuation_color=,attenuation_dist=,dispersion=,mask=)
 volume(thickness=.1,attenuation_color=,attenuation_dist=,dispersion=,mask=)
-ior(val) | dispersion(val) | unlit(b=true) | double_sided(b=true)
+ior(val)|dispersion(val)|unlit(b=true)|double_sided(b=true)
 
-## Context, Noises & 3D Masks
+## Context & Noises
 Vars: x,y,z,bx,by,bz,nx,ny,nz,bent_nx/ny/nz,ao,thickness,edge_wear(wear),cavity,curvature(curv),u,v,time
 Math: sin,cos,abs,sqrt,floor,ceil,fract,pow,min,max,step,clamp,lerp/mix,smoothstep
 Noises: perlin(s),fbm(s,oct=4),ridged(s,oct=4),warped(s,warp=.65),worley(s),worley_edge(s),cell_id(s=4),drips(s=4,length=1),brushed(sx,sy,sz),scratches(s,..),fibers(s,..)
 Masks: mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0),mask_capsule(a=,b=,r=.1,soft=.35,mirror_x=0)
 
-## Flat Modifiers & Assignment
+## Flat & Assign
 color("#rrggbb")|metallic(m)|roughness(r)|alpha(a)|sheen(c,r)|clearcoat(f,r)|anisotropy(s,rot)|specular(f,c)|transmission(t)|volume(th)|dispersion(d)|ior(n)|unlit(b)|double_sided(b)
-mesh|mat(crate)|mat(preset("weathered_copper")|hex(scale=12))|color("#c32",faces=top)#see "tex_nodes"`;
+mesh|mat(crate)|mat(preset("weathered_copper")|hex(scale=12))|color("#c32",faces=top)#see "tex_nodes"
+
+## Bake: --bake skips flat pbr() (--bake-flat/bake_flat); tileable/flipbook share 1 mat; --material/bake_materials; --maps-dir follows --textures.`;
 
 const String SPEC_TEX_NODES @local =
 `# .kiln Tex-Graph Nodes
@@ -336,7 +335,7 @@ Auto-unwrapped on bake if UVs are absent; use UV ops for explicit control.
   channel     shaded|clay|albedo|normal|roughness|metallic|ao|uv
   view        quad|iso|front|back|right|left|top|ring|strip (--anim-frames N, --time T)
   camera      cam_{yaw,pitch,zoom,dist,pos,target,perspective,fov}, focus (CLI --cam-* / --focus)
-  maps_dir    Write albedo.png, orm.png, normal.png, emissive.png
+  maps_dir    Write albedo/orm/normal/emissive maps (PNG or KTX2 matching --textures)
   preset      Global smart material preset override
   textures    png (default), ktx2 (ETC1S color, UASTC normal/ORM), uastc, etc1s
   ktx_quality KTX2 quality (1..100, default 90)
@@ -370,9 +369,9 @@ const String SPEC_MCP @local =
 3. Verify: inspect returns bounds, UV metrics, grounded/supported, render_verts/acmr,
    budget summary; pass lint=true for contacts (contact|intersecting|near_gap) and issues.
 4. Preview & bake: clay (--channel clay) / ring (--view ring) + --cam-{yaw,pitch,zoom,dist,pos,target,fov} + --focus,
-   or PBR bake (bake_res, ao_samples, edge_width, preset, channel, maps_dir).
-5. Export: checkpoint before edits; export .glb with bake_res, atlas, lods (2..8), lod_ratio,
-   cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, collider.`;
+   or PBR bake (bake_res, bake_flat, bake_materials, ao_samples, edge_width, preset, channel, maps_dir).
+5. Export: checkpoint before edits; export .glb with bake_res, bake_flat, bake_materials, atlas, lods (2..8), lod_ratio,
+   cull_hidden, quantize, batch_flat, textures (png|ktx2|uastc|etc1s), maps_dir (PNG/KTX2), collider.`;
 
 const String SPEC_VFX @local =
 `# .kiln VFX Geometry, Procedural Flipbooks & Animation DSL

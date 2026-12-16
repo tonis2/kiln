@@ -40,14 +40,16 @@ Execute a `.kiln` script or incremental statements transactionally against the p
 | `quantize` | `boolean` | `false` | Quantize vertex attributes using `KHR_mesh_quantization` (`SHORT` positions + node transform, `BYTE` normals/tangents, `USHORT` `[0,1]` UVs; CLI `--quantize`) |
 | `lods` | `integer` | `0` | Number of LOD levels to export (`0` or `1` = LOD0 only; `2..8` emits `<name>_LOD0.._LOD{N-1}` sharing LOD0 textures; CLI `--lods`) |
 | `bake_res` | `integer` | `0` | PBR bake resolution (`32..4096`; `0` = fast unbaked flat preview) |
+| `bake_flat` | `boolean` | `false` | Also bake flat `pbr(...)` materials when baking (default skips flat materials so they stay glTF factors / `--batch-flat` compatible; CLI `--bake-flat`) |
+| `bake_materials` | `string[]` | `[]` | Optional material names to bake; skips other materials and supports standalone `maps_dir` baking without geometry when no `export_path`/preview is emitted (CLI `--material NAME`) |
 | `atlas` | `boolean` | `false` | Pack all materials (and visible parts) into one shared UV atlas and single glTF material (CLI `--atlas`) |
 | `ao_samples` | `integer` | `32` | Hemisphere contact AO rays per texel (`0` disables AO) |
 | `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`; `0` disables) |
 | `edge_width` | `number` | `0` | Sharp `edge_wear`/`cavity` falloff in meters (`0` = auto `3.5%` bbox diag capped per feature; CLI `--edge-width`) |
-| `textures` | `string` | `"png"` | Embedded `.glb` texture format: `png`, `ktx2` (ETC1S color + UASTC normal/ORM), `uastc`, `etc1s` |
+| `textures` | `string` | `"png"` | Embedded `.glb` and `maps_dir` texture format: `png`, `ktx2` (ETC1S color + UASTC normal/ORM), `uastc`, `etc1s` |
 | `ktx_quality` | `integer` | `90` | KTX2 ETC1S quality (`1..100`) when `textures` is `ktx2` or `etc1s` |
 | `channel` | `string` | `"shaded"` | `shaded`, `albedo`, `normal`, `roughness`, `metallic`, `ao`, `uv` |
-| `maps_dir` | `string` | `""` | Optional directory to write baked PNG maps |
+| `maps_dir` | `string` | `""` | Optional directory to write baked PNG or KTX2 maps matching `textures` |
 | `preset` | `string` | `""` | Optional global smart material preset override |
 
 ### 2. `inspect`
@@ -76,15 +78,19 @@ Export all visible parts (or a single named `part`) to a binary `.glb` file, opt
 | `preview_path` | `string` | `""` | Optional studio preview `.png` path |
 | `view` | `string` | `"quad"` | Preview camera preset |
 | `bake_res` | `integer` | `0` | Bake resolution (`32..4096`; `0` exports flat materials) |
+| `bake_flat` | `boolean` | `false` | Also bake flat `pbr(...)` materials when baking (CLI `--bake-flat`) |
+| `bake_materials` | `string[]` | `[]` | Optional material names to bake; skips other materials (CLI `--material NAME`) |
 | `atlas` | `boolean` | `false` | Pack all materials (and visible parts) into one shared UV atlas and single glTF material (CLI `--atlas`) |
 | `ao_samples` | `integer` | `32` | AO ray samples per texel (`0` disables AO) |
 | `ao_in_albedo` | `number` | `0.30` | Dielectric-only crevice AO darkening in albedo (`0..1`) |
 | `edge_width` | `number` | `0` | Sharp `edge_wear`/`cavity` falloff in meters (`0` = auto capped per feature; CLI `--edge-width`) |
-| `textures` | `string` | `"png"` | Embedded `.glb` texture format: `png`, `ktx2`, `uastc`, `etc1s` |
+| `textures` | `string` | `"png"` | Embedded `.glb` and `maps_dir` texture format: `png`, `ktx2`, `uastc`, `etc1s` |
 | `ktx_quality` | `integer` | `90` | KTX2 ETC1S quality (`1..100`) |
 | `channel` | `string` | `"shaded"` | Preview debug channel |
-| `maps_dir` | `string` | `""` | Optional directory for baked PNG maps |
+| `maps_dir` | `string` | `""` | Optional directory for baked PNG or KTX2 maps matching `textures` |
 | `preset` | `string` | `""` | Optional global smart preset override |
+
+When `.glb` export drops an animation channel (e.g., UV animation on an unbaked material without `KHR_texture_transform`, or an unused/missing material or node), both `eval` and `export` return actionable diagnostics in `"warnings"`.
 
 ### 4. `tx`
 

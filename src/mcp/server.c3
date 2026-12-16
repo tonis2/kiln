@@ -80,12 +80,14 @@ const String SCHEMA_EXPORT_BAKE_PROPS @local =
 	`"lods":{"type":"integer","description":"Number of LOD levels to export (0 or 1 = LOD0 only; 2..8 emits <name>_LOD0.._LOD{N-1} sharing LOD0 textures, default 0)."},`
 	`"lod_ratio":{"type":"number","description":"Per-step triangle retention ratio between consecutive LOD levels in 0.05..0.95 (default 0.5)."},`
 	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 disables baking, default 0)."},`
+	`"bake_flat":{"type":"boolean","description":"Also bake flat pbr(...) materials when baking (default false skips flat materials so they remain lightweight glTF factors)."},`
+	`"bake_materials":{"type":"array","items":{"type":"string"},"description":"Optional list of material names to bake; skips other materials and supports standalone baking to maps_dir without geometry."},`
 	`"atlas":{"type":"boolean","description":"Pack all materials (and visible parts) into one shared UV atlas and single glTF material (default false)."},`
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
 	`"edge_width":{"type":"number","description":"Sharp edge_wear/cavity falloff width in meters (0 = auto 3.5% bbox diag capped per feature, > 0 = explicit width)."},`
 	`"channel":{"type":"string","enum":["shaded","clay","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness"],"description":"Preview output channel (default shaded; 'clay' renders unbaked matcap; PBR channels auto-bake)."},`
-	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps (albedo, orm, normal, emissive)."},`
+	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG or KTX2 maps matching textures (albedo, orm, normal, emissive)."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
 	`"textures":{"type":"string","enum":["png","ktx2","uastc","etc1s"],"description":"Embedded glTF texture format when baking (default png; ktx2 uses ETC1S for color/emissive and UASTC for normal/ORM)."},`
 	`"ktx_quality":{"type":"integer","description":"KTX2 encoding quality in 1..100 (default 90)."}`;
@@ -938,6 +940,8 @@ struct ExportBakeArgs @local
 	uint lods;
 	double lod_ratio;
 	uint bake_res;
+	bool bake_flat;
+	List {String} bake_materials;
 	bool single_atlas;
 	int ao_samples;
 	float ao_in_albedo;
@@ -953,6 +957,7 @@ struct ExportBakeArgs @local
 
 fn void ExportBakeArgs.free(&self)
 {
+	self.bake_materials.free();
 	if (self.has_override)
 	{
 		self.override_prog.free();
@@ -963,6 +968,7 @@ fn void ExportBakeArgs.free(&self)
 fn ExportBakeArgs? parse_export_bake_args(Object* args, DString* detail) @local
 {
 	ExportBakeArgs out;
+	out.bake_materials.init(mem);
 	defer catch out.free();
 
 	out.merge = opt_bool(args, "merge", false, detail)!;
@@ -974,6 +980,26 @@ fn ExportBakeArgs? parse_export_bake_args(Object* args, DString* detail) @local
 	double lod_ratio = opt_float(args, "lod_ratio", tex::DEFAULT_LOD_RATIO, detail)!;
 	String view_str = opt_string(args, "view", "quad", detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
+	out.bake_flat = opt_bool(args, "bake_flat", false, detail)!;
+	if (has_non_null_arg(args, "bake_materials"))
+	{
+		Object* mat_arr = args.get("bake_materials") ?? null;
+		if (mat_arr == null || !mat_arr.is_array())
+		{
+			detail.append_string("argument `bake_materials` must be an array of non-empty strings");
+			return TOOL_BAD_ARGS~;
+		}
+		for (sz i = 0; i < mat_arr.get_len(); i++)
+		{
+			String item = mat_arr.get_string_at(i) ?? "";
+			if (item.len == 0)
+			{
+				detail.append_string("argument `bake_materials` must be an array of non-empty strings");
+				return TOOL_BAD_ARGS~;
+			}
+			out.bake_materials.push(item);
+		}
+	}
 	out.single_atlas = opt_bool(args, "atlas", false, detail)!;
 	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
 	double ao_in_albedo = opt_float(args, "ao_in_albedo", 0.30, detail)!;
@@ -1094,6 +1120,47 @@ fn void PreparedTextures.free(&self)
 	}
 }
 
+fn tex::MapWriteFormat map_write_format_from_glb(glb::TextureFormat fmt) @local
+{
+	switch (fmt)
+	{
+		case PNG:        return PNG;
+		case KTX2:       return KTX2;
+		case KTX2_UASTC: return KTX2_UASTC;
+		case KTX2_ETC1S: return KTX2_ETC1S;
+	}
+}
+
+fn tex::MapWriteOptions make_map_write_options(ExportBakeArgs* eb) @local
+{
+	return {
+		.format = map_write_format_from_glb(eb.texture_format),
+		.ktx_quality = eb.ktx_quality,
+		.disable_ktx_passthrough = (eb.textures_explicit && eb.texture_format == PNG),
+	};
+}
+
+fn void append_bake_error_detail(
+	mesh::Scene* scene,
+	String[] mat_names,
+	fault err,
+	DString* detail
+) @local
+{
+	if (err == tex::BAKE_MATERIAL_NOT_FOUND)
+	{
+		foreach (mname : mat_names)
+		{
+			if (!scene.mat_map.has_key(mname))
+			{
+				detail.appendf("material `%s` not found in scene", mname);
+				return;
+			}
+		}
+	}
+	detail.appendf("bake failed: %s", err);
+}
+
 fn PreparedTextures? prepare_baked_or_direct_scene(
 	lang::Evaluator* ev,
 	ExportBakeArgs* eb,
@@ -1101,6 +1168,7 @@ fn PreparedTextures? prepare_baked_or_direct_scene(
 	bool merge_all,
 	bool allow_channel_auto_bake,
 	bool has_maps_dir,
+	bool has_output_or_preview,
 	DString* detail
 ) @local
 {
@@ -1109,6 +1177,7 @@ fn PreparedTextures? prepare_baked_or_direct_scene(
 		|| eb.single_atlas
 		|| has_maps_dir
 		|| eb.has_override
+		|| (eb.bake_materials.len() > 0)
 		|| ev.scene.has_bake_sources()
 		|| (allow_channel_auto_bake && eb.preview_opts.channel != SHADED && eb.preview_opts.channel != CLAY);
 
@@ -1118,6 +1187,26 @@ fn PreparedTextures? prepare_baked_or_direct_scene(
 			? eb.bake_res
 			: ((eb.single_atlas || ev.scene.has_bake_sources()) ? tex::DEFAULT_BAKE_RES : 256);
 		out.actual_baked_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
+		if (eb.bake_materials.len() > 0 && has_maps_dir && !has_output_or_preview)
+		{
+			tex::BakedScene? s_res = tex::bake_materials_standalone(
+				&ev.scene,
+				&ev.tex_programs,
+				eb.bake_materials.array_view(),
+				out.actual_baked_res,
+				{ .ao_in_albedo = eb.ao_in_albedo },
+				mem
+			);
+			if (catch err = s_res)
+			{
+				append_bake_error_detail(&ev.scene, eb.bake_materials.array_view(), err, detail);
+				return TOOL_FAILED~;
+			}
+			out.baked = s_res;
+			out.has_baked = true;
+			return out;
+		}
+
 		tex::SceneBakeOptions bake_opts = {
 			.bake = {
 				.res = out.actual_baked_res,
@@ -1130,6 +1219,8 @@ fn PreparedTextures? prepare_baked_or_direct_scene(
 			},
 			.part_name = part_name,
 			.merge_all = merge_all,
+			.skip_flat_materials = !eb.bake_flat,
+			.bake_materials = eb.bake_materials.array_view(),
 			.override_shader = eb.has_override ? &eb.override_prog : null,
 			.cull_hidden = eb.cull_hidden,
 			.single_atlas = eb.single_atlas,
@@ -1145,7 +1236,7 @@ fn PreparedTextures? prepare_baked_or_direct_scene(
 		);
 		if (catch err = b_res)
 		{
-			detail.appendf("bake failed: %s", err);
+			append_bake_error_detail(&ev.scene, eb.bake_materials.array_view(), err, detail);
 			return TOOL_FAILED~;
 		}
 		out.baked = b_res;
@@ -1179,7 +1270,8 @@ fn PreparedTextures? prepare_baked_or_direct_scene(
 fn glb::GlbExportOptions make_glb_export_options(
 	ExportBakeArgs* eb,
 	PreparedTextures* prep,
-	String part_name = ""
+	String part_name = "",
+	List {String}* warnings_out = null
 ) @local
 {
 	return {
@@ -1195,6 +1287,7 @@ fn glb::GlbExportOptions make_glb_export_options(
 		.lod_ratio = eb.lod_ratio,
 		.disable_ktx_passthrough = (eb.textures_explicit && eb.texture_format == PNG),
 		.batch_flat = eb.batch_flat,
+		.warnings_out = warnings_out,
 	};
 }
 
@@ -1264,9 +1357,11 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	EvalResult res = host.evaluator.eval(code);
 	defer res.free();
 
+	bool has_output_or_preview = resolved_export_path.len > 0 || (want_preview && host.evaluator.scene.has_visible_geometry());
+	bool can_standalone_bake = res.ok && resolved_maps_dir.len > 0 && eb.bake_materials.len() > 0 && !has_output_or_preview;
 	PreparedTextures prep;
 	defer prep.free();
-	if (host.evaluator.scene.has_visible_geometry() && (res.ok || want_preview))
+	if ((host.evaluator.scene.has_visible_geometry() && (res.ok || want_preview)) || can_standalone_bake)
 	{
 		prep = prepare_baked_or_direct_scene(
 			host.evaluator,
@@ -1275,8 +1370,17 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 			resolved_export_path.len > 0 && eb.merge,
 			true,
 			resolved_maps_dir.len > 0,
+			has_output_or_preview,
 			detail
 		)!;
+	}
+
+	List {String} export_warnings;
+	export_warnings.init(mem);
+	defer
+	{
+		foreach (w : export_warnings) alloc::free(mem, w);
+		export_warnings.free();
 	}
 
 	bool did_export = false;
@@ -1286,7 +1390,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		GlbExportStats? stats = glb::export_glb(
 			&host.evaluator.scene,
 			resolved_export_path,
-			make_glb_export_options(&eb, &prep)
+			make_glb_export_options(&eb, &prep, warnings_out: &export_warnings)
 		);
 		if (catch err = stats)
 		{
@@ -1300,7 +1404,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	bool wrote_maps = false;
 	if (resolved_maps_dir.len > 0 && res.ok && prep.has_baked)
 	{
-		if (catch err = tex::write_baked_scene_maps(&prep.baked, resolved_maps_dir, &host.evaluator.scene))
+		if (catch err = tex::write_baked_scene_maps(&prep.baked, resolved_maps_dir, &host.evaluator.scene, make_map_write_options(&eb)))
 		{
 			detail.appendf("writing PBR maps to `%s` failed: %s", resolved_maps_dir, err);
 			return TOOL_FAILED~;
@@ -1366,12 +1470,18 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		report.append_char(']');
 	}
 
-	if (res.warnings.len() > 0)
+	if (res.warnings.len() > 0 || export_warnings.len() > 0)
 	{
 		report.append_string(`,"warnings":[`);
-		foreach (i, w : res.warnings)
+		sz warn_idx = 0;
+		foreach (w : res.warnings)
 		{
-			if (i > 0) report.append_char(',');
+			if (warn_idx++ > 0) report.append_char(',');
+			append_json_string(&report, w);
+		}
+		foreach (w : export_warnings)
+		{
+			if (warn_idx++ > 0) report.append_char(',');
 			append_json_string(&report, w);
 		}
 		report.append_char(']');
@@ -1520,14 +1630,23 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 		eb.merge,
 		resolved_preview.len > 0,
 		resolved_maps_dir.len > 0,
+		resolved_path.len > 0 || resolved_preview.len > 0,
 		detail
 	)!;
 	defer prep.free();
 
+	List {String} export_warnings;
+	export_warnings.init(mem);
+	defer
+	{
+		foreach (w : export_warnings) alloc::free(mem, w);
+		export_warnings.free();
+	}
+
 	GlbExportStats? stats = glb::export_glb(
 		&host.evaluator.scene,
 		resolved_path,
-		make_glb_export_options(&eb, &prep, part_name)
+		make_glb_export_options(&eb, &prep, part_name, warnings_out: &export_warnings)
 	);
 	if (catch err = stats)
 	{
@@ -1571,7 +1690,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 
 	if (resolved_maps_dir.len > 0 && prep.has_baked)
 	{
-		if (catch err = tex::write_baked_scene_maps(&prep.baked, resolved_maps_dir, &host.evaluator.scene))
+		if (catch err = tex::write_baked_scene_maps(&prep.baked, resolved_maps_dir, &host.evaluator.scene, make_map_write_options(&eb)))
 		{
 			detail.appendf("writing PBR maps to `%s` failed: %s", resolved_maps_dir, err);
 			return TOOL_FAILED~;
@@ -1595,6 +1714,16 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	{
 		out.append_string(`,"maps_dir":`);
 		append_json_string(&out, resolved_maps_dir);
+	}
+	if (export_warnings.len() > 0)
+	{
+		out.append_string(`,"warnings":[`);
+		foreach (i, w : export_warnings)
+		{
+			if (i > 0) out.append_char(',');
+			append_json_string(&out, w);
+		}
+		out.append_char(']');
 	}
 	out.append_char('}');
 	return out.copy_str(mem);

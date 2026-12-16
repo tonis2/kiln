@@ -21,14 +21,13 @@ import std::collections::list;
 import std::collections::map;
 import std::io;
 import std::io::file;
+import std::io::path;
 import std::math;
 import std::math::quaternion;
 import std::math::vector;
 import gltf;
 import image;
 import image::png;
-import ktx::basis;
-import ktx::mipgen;
 import kiln::kmath;
 import kiln::mesh;
 import kiln::tex;
@@ -110,6 +109,7 @@ struct GlbExportOptions
 	double lod_ratio;             // per-step triangle retention ratio in `[0.05, 0.95]` (`<= 0` -> `0.5`)
 	bool disable_ktx_passthrough; // when true, re-encode direct `.ktx2` maps according to `texture_format` instead of verbatim passthrough
 	bool batch_flat;              // when true, merge >= 2 matte opaque dielectric flat primitives per mesh via `COLOR_0`
+	List {String}* warnings_out;  // optional initialized list receiving owned warning strings allocated with `warnings_out.allocator`
 }
 
 <* Summary counts of geometry, colliders, and bytes written to a `.glb` file. *>
@@ -566,21 +566,6 @@ fn uint resolve_material(GlbExportCtx* ctx, MatId id) @private
 	return gltf_mat;
 }
 
-enum MapRole : char @private
-{
-	ALBEDO,
-	ORM,
-	NORMAL,
-	EMISSIVE,
-	HEIGHT,
-	SHEEN,
-	CLEARCOAT,
-	CLEARCOAT_NORMAL,
-	ANISOTROPY,
-	SPECULAR,
-	TRANSMISSION_VOLUME,
-}
-
 struct TexEncodeOpts @private
 {
 	TextureFormat format;
@@ -588,14 +573,25 @@ struct TexEncodeOpts @private
 	bool preserve_ktx2;
 }
 
-// Per-export deduplication cache for direct `load_mat` textures sharing identical source bytes.
+fn tex::MapWriteFormat map_write_format(TextureFormat fmt) @private @inline
+{
+	switch (fmt)
+	{
+		case PNG:        return PNG;
+		case KTX2:       return KTX2;
+		case KTX2_UASTC: return KTX2_UASTC;
+		case KTX2_ETC1S: return KTX2_ETC1S;
+	}
+}
+
+// Per-export deduplication cache for baked textures sharing identical source bytes.
 struct CachedTextureEntry @private
 {
 	ulong hash;
 	char[] src_bytes; // borrowed from persistent `BakedPbrTextures` buffer alive for the whole export
 	uint width;
 	uint height;
-	MapRole role;
+	tex::MapRole role;
 	bool is_raw_ktx2;
 	bool force_opaque;
 	uint basis_fmt;
@@ -639,7 +635,7 @@ fn uint? TextureDedupCache.find(
 	char[] src_bytes,
 	uint width,
 	uint height,
-	MapRole role,
+	tex::MapRole role,
 	bool is_raw_ktx2,
 	bool force_opaque,
 	uint basis_fmt,
@@ -671,7 +667,7 @@ fn void TextureDedupCache.insert(
 	char[] src_bytes,
 	uint width,
 	uint height,
-	MapRole role,
+	tex::MapRole role,
 	bool is_raw_ktx2,
 	bool force_opaque,
 	uint basis_fmt,
@@ -691,39 +687,6 @@ fn void TextureDedupCache.insert(
 		.sampler_idx = sampler_idx,
 		.tex_idx = tex_idx,
 	});
-}
-
-fn uint resolve_ktx_codec(TextureFormat fmt, tex::KtxHint hint, MapRole role) @private
-{
-	switch (fmt)
-	{
-		case PNG:        return basis::ETC1S;
-		case KTX2_UASTC: return basis::UASTC_4X4;
-		case KTX2_ETC1S: return basis::ETC1S;
-		case KTX2:
-			switch (hint)
-			{
-				case UASTC: return basis::UASTC_4X4;
-				case ETC1S: return basis::ETC1S;
-				case AUTO:
-					switch (role)
-					{
-						case NORMAL:
-						case ORM:
-						case HEIGHT:
-						case SHEEN:
-						case CLEARCOAT:
-						case CLEARCOAT_NORMAL:
-						case ANISOTROPY:
-						case SPECULAR:
-						case TRANSMISSION_VOLUME:
-							return basis::UASTC_4X4;
-						case ALBEDO:
-						case EMISSIVE:
-							return basis::ETC1S;
-					}
-			}
-	}
 }
 
 fn uint add_raw_ktx2_texture(
@@ -771,7 +734,7 @@ fn uint? add_encoded_texture(
 	String name,
 	image::Image* img,
 	tex::KtxHint hint,
-	MapRole role,
+	tex::MapRole role,
 	int sampler_idx,
 	TexEncodeOpts enc,
 	bool force_opaque = false,
@@ -779,7 +742,8 @@ fn uint? add_encoded_texture(
 	char[] dedup_src = {}
 ) @private => @pool()
 {
-	uint basis_fmt = enc.format == PNG ? 0u : resolve_ktx_codec(enc.format, hint, role);
+	tex::MapWriteFormat write_fmt = map_write_format(enc.format);
+	uint basis_fmt = enc.format == PNG ? 0u : tex::resolve_ktx_codec(write_fmt, hint, role);
 	ulong h = 0;
 	if (dedup != null && dedup_src.len > 0)
 	{
@@ -800,83 +764,15 @@ fn uint? add_encoded_texture(
 		return tex_idx;
 	}
 
-	sz pixel_count = (sz)img.width * (sz)img.height;
-	char[] rgba;
-	if (img.format == RGBA)
-	{
-		if (force_opaque)
-		{
-			bool all_opaque = true;
-			for (sz i = 3; i < pixel_count * 4; i += 4)
-			{
-				if (img.pixels[i] != 255)
-				{
-					all_opaque = false;
-					break;
-				}
-			}
-			if (all_opaque)
-			{
-				rgba = img.pixels[:pixel_count * 4];
-			}
-			else
-			{
-				rgba = alloc::new_array(tmem, char, pixel_count * 4);
-				rgba[..] = img.pixels[:pixel_count * 4];
-				for (sz i = 3; i < pixel_count * 4; i += 4) rgba[i] = 255;
-			}
-		}
-		else
-		{
-			rgba = img.pixels[:pixel_count * 4];
-		}
-	}
-	else if (img.format == GRAYSCALE)
-	{
-		rgba = alloc::new_array(tmem, char, pixel_count * 4);
-		for (sz i = 0; i < pixel_count; i++)
-		{
-			char g = img.pixels[i];
-			rgba[i * 4 + 0] = g;
-			rgba[i * 4 + 1] = g;
-			rgba[i * 4 + 2] = g;
-			rgba[i * 4 + 3] = 255;
-		}
-	}
-	else
-	{
-		rgba = alloc::new_array(tmem, char, pixel_count * 4);
-		for (sz i = 0; i < pixel_count; i++)
-		{
-			rgba[i * 4 + 0] = img.pixels[i * 3 + 0];
-			rgba[i * 4 + 1] = img.pixels[i * 3 + 1];
-			rgba[i * 4 + 2] = img.pixels[i * 3 + 2];
-			rgba[i * 4 + 3] = 255;
-		}
-	}
-
-	bool is_srgb = (role == ALBEDO || role == EMISSIVE || role == SHEEN || role == SPECULAR);
-	bool is_normal = (role == NORMAL || role == CLEARCOAT_NORMAL);
-	mipgen::Options[1] mips = { { .srgb = is_srgb, .renormalize = is_normal } };
-	CInt quality = (CInt)(enc.ktx_quality > 0 ? math::clamp(enc.ktx_quality, 1, 100) : 90);
-	CInt effort = basis_fmt == basis::UASTC_4X4 ? (CInt)5 : (CInt)2;
-	char[][1] one = { rgba };
-
-	// `basis::encode` / `container::write` run inside `@pool()`, so return bytes on `mem` to avoid popping them.
-	char[]? ktx2_bytes = basis::encode(
-		mem,
-		basis_fmt,
-		one[..],
-		img.width,
-		img.height,
-		basis::TexType.D2,
-		{
-			.quality = quality,
-			.effort = effort,
-			.srgb = is_srgb,
-			.mipmaps = true,
-			.image_mips = mips[..],
-		}
+	if (img.width == 0 || img.height == 0) return EXPORT_WRITE_FAILED~;
+	char[]? ktx2_bytes = tex::encode_map_ktx2(
+		img,
+		hint,
+		role,
+		write_fmt,
+		enc.ktx_quality,
+		force_opaque: force_opaque,
+		allocator: mem
 	);
 	if (catch ktx2_bytes) return EXPORT_WRITE_FAILED~;
 	defer alloc::free(mem, ktx2_bytes);
@@ -1004,14 +900,14 @@ fn WriteTextureRef? add_baked_map_texture(
 	tex::BakedPbrTextures* btex,
 	char[] pixels,
 	image::PixelFormat fmt,
-	MapRole role,
+	tex::MapRole role,
 	bool emit_xform,
 	char[] raw_ktx2 = {},
 	bool allow_dedup = false
 ) @private => @pool()
 {
 	String tex_name = string::tformat("%s_%s", mat_label, suffix);
-	TextureDedupCache* dedup = (allow_dedup && btex.is_direct) ? &ctx.dedup : null;
+	TextureDedupCache* dedup = allow_dedup ? &ctx.dedup : null;
 	uint tex_idx;
 	if (ctx.enc.preserve_ktx2 && raw_ktx2.len > 0)
 	{
@@ -1055,7 +951,7 @@ fn uint? emit_baked_material(
 	{
 		ctx.sampler_idx = (int)builder.add_texture_sampler();
 	}
-	TextureDedupCache* active_dedup = btex.is_direct ? &ctx.dedup : null;
+	TextureDedupCache* active_dedup = &ctx.dedup;
 
 	MaterialDef mat_def = ctx.scene.material_of(mat_id);
 	MatAnimFlags anim_flags = ctx.tracker.flags_for(mat_id);
@@ -1183,7 +1079,7 @@ fn uint? emit_baked_material(
 		{
 			// Preserve alpha (linear sheen roughness) alongside sRGB RGB sheen color.
 			WriteTextureRef sheen_ref = add_baked_map_texture(
-				ctx, mat_label, "sheen", btex, btex.sheen_rgba, RGBA, SHEEN, emit_xform)!;
+				ctx, mat_label, "sheen", btex, btex.sheen_rgba, RGBA, SHEEN, emit_xform, allow_dedup: true)!;
 			builder.set_material_sheen(
 				gltf_mat,
 				color_factor: { 1.0f, 1.0f, 1.0f },
@@ -1215,7 +1111,7 @@ fn uint? emit_baked_material(
 		if (btex.has_clearcoat_texture && btex.clearcoat_rgb.len >= pixel_count * 3)
 		{
 			cc_ref = add_baked_map_texture(
-				ctx, mat_label, "clearcoat", btex, btex.clearcoat_rgb, RGB, CLEARCOAT, emit_xform)!;
+				ctx, mat_label, "clearcoat", btex, btex.clearcoat_rgb, RGB, CLEARCOAT, emit_xform, allow_dedup: true)!;
 			cc_factor = 1.0f;
 			cc_rough = 1.0f;
 		}
@@ -1224,7 +1120,7 @@ fn uint? emit_baked_material(
 		if (btex.has_clearcoat_normal && btex.clearcoat_normal_rgb.len >= pixel_count * 3)
 		{
 			cc_norm_ref = add_baked_map_texture(
-				ctx, mat_label, "clearcoat_normal", btex, btex.clearcoat_normal_rgb, RGB, CLEARCOAT_NORMAL, emit_xform)!;
+				ctx, mat_label, "clearcoat_normal", btex, btex.clearcoat_normal_rgb, RGB, CLEARCOAT_NORMAL, emit_xform, allow_dedup: true)!;
 		}
 
 		builder.set_material_clearcoat(
@@ -1243,7 +1139,7 @@ fn uint? emit_baked_material(
 		if (btex.has_anisotropy_texture && btex.anisotropy_rgb.len >= pixel_count * 3)
 		{
 			WriteTextureRef aniso_ref = add_baked_map_texture(
-				ctx, mat_label, "anisotropy", btex, btex.anisotropy_rgb, RGB, ANISOTROPY, emit_xform)!;
+				ctx, mat_label, "anisotropy", btex, btex.anisotropy_rgb, RGB, ANISOTROPY, emit_xform, allow_dedup: true)!;
 			builder.set_material_anisotropy(
 				gltf_mat,
 				strength: 1.0f,
@@ -1268,7 +1164,7 @@ fn uint? emit_baked_material(
 		{
 			// Preserve alpha (linear specularFactor) alongside sRGB RGB specularColor.
 			WriteTextureRef spec_ref = add_baked_map_texture(
-				ctx, mat_label, "specular", btex, btex.specular_rgba, RGBA, SPECULAR, emit_xform)!;
+				ctx, mat_label, "specular", btex, btex.specular_rgba, RGBA, SPECULAR, emit_xform, allow_dedup: true)!;
 			builder.set_material_specular(
 				gltf_mat,
 				factor: 1.0f,
@@ -1299,7 +1195,7 @@ fn uint? emit_baked_material(
 	{
 		// R carries transmissionFactor and G carries normalized thicknessFactor in one shared map.
 		tv_ref = add_baked_map_texture(
-			ctx, mat_label, "transmission_volume", btex, btex.transmission_volume_rgb, RGB, TRANSMISSION_VOLUME, emit_xform)!;
+			ctx, mat_label, "transmission_volume", btex, btex.transmission_volume_rgb, RGB, TRANSMISSION_VOLUME, emit_xform, allow_dedup: true)!;
 	}
 
 	if (btex.has_transmission)
@@ -3335,7 +3231,20 @@ fn uint? find_alpha_sampler(AlphaSamplerEntry[] entries, Vec3f rgb) @private
 	return NOT_FOUND~;
 }
 
-fn void emit_node_anim_channel(
+fn void push_export_warning(GlbExportCtx* ctx, String msg) @private
+{
+	List {String}* out = ctx.opts.warnings_out;
+	if (out == null || msg.len == 0) return;
+	foreach (prev : *out)
+	{
+		if (prev == msg) return;
+	}
+	Allocator alloc = out.is_initialized() ? out.allocator : mem;
+	if (out.allocator == null) out.init(alloc);
+	out.push(msg.copy(alloc));
+}
+
+fn bool emit_node_anim_channel(
 	GlbExportCtx* ctx,
 	String clip_name,
 	int* anim_idx_slot,
@@ -3346,7 +3255,18 @@ fn void emit_node_anim_channel(
 ) @private
 {
 	uint? node_idx = ctx.tracker.node_map[ch.target_name];
-	if (catch node_idx) return;
+	if (catch node_idx)
+	{
+		push_export_warning(
+			ctx,
+			string::tformat(
+				"animation '%s' targets node '%s' which is not in the exported scene (check part name, hidden state, or --merge)",
+				clip_name,
+				ch.target_name
+			)
+		);
+		return false;
+	}
 
 	uint anim_idx = ensure_clip_animation(ctx, clip_name, anim_idx_slot);
 	uint in_acc = ctx.builder.add_times(times);
@@ -3370,9 +3290,10 @@ fn void emit_node_anim_channel(
 	}
 	uint samp = ctx.builder.add_sampler(anim_idx, in_acc, out_acc, interp);
 	ctx.builder.add_channel(anim_idx, samp, node_idx, prop);
+	return true;
 }
 
-fn void emit_mat_anim_channel(
+fn bool emit_mat_anim_channel(
 	GlbExportCtx* ctx,
 	String clip_name,
 	int* anim_idx_slot,
@@ -3392,7 +3313,18 @@ fn void emit_mat_anim_channel(
 			matched.push(em);
 		}
 	}
-	if (matched.len() == 0) return;
+	if (matched.len() == 0)
+	{
+		push_export_warning(
+			ctx,
+			string::tformat(
+				"animation '%s' targets material '%s' which is not used by any exported geometry",
+				clip_name,
+				ch.target_name
+			)
+		);
+		return false;
+	}
 
 	GltfBuilder* builder = ctx.builder;
 	switch (ch.kind)
@@ -3400,7 +3332,22 @@ fn void emit_mat_anim_channel(
 		case MAT_UV_OFFSET:
 		case MAT_UV_SCALE:
 		case MAT_UV_ROTATION:
-			if (!any_mat_has_uv_texture(matched.array_view())) return;
+			if (!any_mat_has_uv_texture(matched.array_view()))
+			{
+				String prop_label = ch.kind == MAT_UV_OFFSET
+					? "uv_offset"
+					: (ch.kind == MAT_UV_SCALE ? "uv_scale" : "uv_rot");
+				push_export_warning(
+					ctx,
+					string::tformat(
+						"animation '%s' (%s) targets material '%s' which has no exported texture (no KHR_texture_transform); bake the material with --bake or use load_mat(...)",
+						clip_name,
+						prop_label,
+						ch.target_name
+					)
+				);
+				return false;
+			}
 
 			uint anim_idx = ensure_clip_animation(ctx, clip_name, anim_idx_slot);
 			uint in_acc = builder.add_times(times);
@@ -3425,6 +3372,7 @@ fn void emit_mat_anim_channel(
 			{
 				emit_uv_pointer_channels(builder, anim_idx, samp, em, prop);
 			}
+			return true;
 
 		case MAT_BASE_COLOR:
 			uint anim_idx = ensure_clip_animation(ctx, clip_name, anim_idx_slot);
@@ -3449,6 +3397,7 @@ fn void emit_mat_anim_channel(
 					string::tformat("/materials/%d/pbrMetallicRoughness/baseColorFactor", em.gltf_mat_idx)
 				);
 			}
+			return true;
 
 		case MAT_ALPHA:
 			uint anim_idx = ensure_clip_animation(ctx, clip_name, anim_idx_slot);
@@ -3484,6 +3433,7 @@ fn void emit_mat_anim_channel(
 					string::tformat("/materials/%d/pbrMetallicRoughness/baseColorFactor", em.gltf_mat_idx)
 				);
 			}
+			return true;
 
 		case MAT_EMISSIVE_STRENGTH:
 			uint anim_idx = ensure_clip_animation(ctx, clip_name, anim_idx_slot);
@@ -3500,6 +3450,7 @@ fn void emit_mat_anim_channel(
 					string::tformat("/materials/%d/extensions/KHR_materials_emissive_strength/emissiveStrength", em.gltf_mat_idx)
 				);
 			}
+			return true;
 
 		case MAT_EMISSIVE_COLOR:
 			uint anim_idx = ensure_clip_animation(ctx, clip_name, anim_idx_slot);
@@ -3523,15 +3474,16 @@ fn void emit_mat_anim_channel(
 					string::tformat("/materials/%d/emissiveFactor", em.gltf_mat_idx)
 				);
 			}
+			return true;
 
 		case NODE_TRANSLATION:
 		case NODE_ROTATION:
 		case NODE_SCALE:
-			return;
+			return false;
 	}
 }
 
-fn void emit_vfx_extras_json(GlbExportCtx* ctx) @private => @pool()
+fn void emit_vfx_extras_json(GlbExportCtx* ctx, sz[] emitted_channels) @private => @pool()
 {
 	List {ExportedMatInfo*} flipbooks;
 	flipbooks.tinit();
@@ -3544,21 +3496,29 @@ fn void emit_vfx_extras_json(GlbExportCtx* ctx) @private => @pool()
 		}
 	}
 
-	if (ctx.scene.animations.len() == 0 && flipbooks.len() == 0) return;
+	sz emitted_clip_count = 0;
+	foreach (cnt : emitted_channels)
+	{
+		if (cnt > 0) emitted_clip_count++;
+	}
+	if (emitted_clip_count == 0 && flipbooks.len() == 0) return;
 
 	DString vfx;
 	vfx.tinit();
 	vfx.append_string(`{"clips":[`);
+	sz written_clips = 0;
 	foreach (ci, &clip : ctx.scene.animations)
 	{
-		if (ci > 0) vfx.append_char(',');
+		if (ci >= emitted_channels.len || emitted_channels[ci] == 0) continue;
+		if (written_clips > 0) vfx.append_char(',');
+		written_clips++;
 		vfx.append_string(`{"name":`);
 		append_vfx_json_string(&vfx, clip.name);
 		vfx.append_string(`,"duration":`);
 		append_vfx_json_float(&vfx, clip.effective_duration());
 		vfx.append_string(`,"loop":`);
 		vfx.append_string(clip.loop ? "true" : "false");
-		vfx.appendf(`,"channels":%d}`, clip.channels.len());
+		vfx.appendf(`,"channels":%d}`, emitted_channels[ci]);
 	}
 	vfx.append_string(`],"flipbooks":[`);
 	foreach (fi, fb : flipbooks)
@@ -3575,7 +3535,10 @@ fn void emit_vfx_extras_json(GlbExportCtx* ctx) @private => @pool()
 
 fn void emit_animations_and_vfx_extras(GlbExportCtx* ctx) @private => @pool()
 {
-	foreach (&clip : ctx.scene.animations)
+	sz[] emitted_channels = ctx.scene.animations.len() > 0
+		? alloc::new_array(tmem, sz, ctx.scene.animations.len())
+		: {};
+	foreach (ci, &clip : ctx.scene.animations)
 	{
 		int anim_idx_slot = -1;
 		foreach (&ch : clip.channels)
@@ -3591,12 +3554,13 @@ fn void emit_animations_and_vfx_extras(GlbExportCtx* ctx) @private => @pool()
 					? gltf::Interpolation.STEP
 					: gltf::Interpolation.LINEAR;
 
+				bool emitted = false;
 				switch (ch.kind)
 				{
 					case NODE_TRANSLATION:
 					case NODE_SCALE:
 					case NODE_ROTATION:
-						emit_node_anim_channel(ctx, clip.name, &anim_idx_slot, ch, keys, times, interp);
+						emitted = emit_node_anim_channel(ctx, clip.name, &anim_idx_slot, ch, keys, times, interp);
 					case MAT_UV_OFFSET:
 					case MAT_UV_SCALE:
 					case MAT_UV_ROTATION:
@@ -3604,18 +3568,30 @@ fn void emit_animations_and_vfx_extras(GlbExportCtx* ctx) @private => @pool()
 					case MAT_ALPHA:
 					case MAT_EMISSIVE_STRENGTH:
 					case MAT_EMISSIVE_COLOR:
-						emit_mat_anim_channel(ctx, clip.name, &anim_idx_slot, ch, keys, times, interp);
+						emitted = emit_mat_anim_channel(ctx, clip.name, &anim_idx_slot, ch, keys, times, interp);
 				}
+				if (emitted) emitted_channels[ci]++;
 			};
 		}
 	}
 
-	emit_vfx_extras_json(ctx);
+	emit_vfx_extras_json(ctx, emitted_channels);
 }
 
-fn void? write_glb_file(String path, char[] data) @private
+fn void? write_glb_file(String out_path, char[] data) @private
 {
-	File? handle = file::open(path, "wb");
+	@pool()
+	{
+		if (try dir = out_path.path_tdirname())
+		{
+			if (dir.len > 0 && dir != "." && !file::is_dir(dir))
+			{
+				if (catch path::mkdir(dir, recursive: true)) return EXPORT_WRITE_FAILED~;
+			}
+		}
+	};
+
+	File? handle = file::open(out_path, "wb");
 	if (catch handle) return EXPORT_WRITE_FAILED~;
 
 	if (catch io::write_all(&handle, data))

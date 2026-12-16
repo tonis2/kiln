@@ -188,6 +188,110 @@ fn void test_prim_cone_variants_and_axes()
 	test::@error(mesh::prim_cone(1.0, 0.0, 2.0, 2), mesh::INVALID_PRIMITIVE_ARGS);
 }
 
+fn void test_prim_cyl_cone_phase()
+{
+	double r = 0.8;
+	double h = 2.0;
+
+	// Default phase_deg = 0.0 places vertex 0 on +X and segs=4 corners on ±X/±Z.
+	PolyMesh cyl0 = mesh::prim_cyl(r, h, 4)!!;
+	defer cyl0.free();
+	test::eq(mesh::check_invariants(&cyl0).ok, true);
+	test::eq_approx(cyl0.verts[0].x, r, delta: 1e-9);
+	test::eq_approx(cyl0.verts[0].z, 0.0, delta: 1e-9);
+	foreach (v : cyl0.verts)
+	{
+		bool on_x = math::abs(math::abs(v.x) - r) < 1e-9 && math::abs(v.z) < 1e-9;
+		bool on_z = math::abs(math::abs(v.z) - r) < 1e-9 && math::abs(v.x) < 1e-9;
+		test::eq(on_x || on_z, true);
+	}
+
+	PolyMesh cone0 = mesh::prim_cone(r, 0.0, h, 4)!!;
+	defer cone0.free();
+	test::eq(mesh::check_invariants(&cone0).ok, true);
+	test::eq_approx(cone0.verts[0].x, r, delta: 1e-9);
+	test::eq_approx(cone0.verts[0].z, 0.0, delta: 1e-9);
+	foreach (v : cone0.verts)
+	{
+		if (math::abs(v.x) < 1e-12 && math::abs(v.z) < 1e-12) continue; // apex
+		bool on_x = math::abs(math::abs(v.x) - r) < 1e-9 && math::abs(v.z) < 1e-9;
+		bool on_z = math::abs(math::abs(v.z) - r) < 1e-9 && math::abs(v.x) < 1e-9;
+		test::eq(on_x || on_z, true);
+	}
+
+	// phase_deg = 45.0 aligns segs=4 corners to |x| == |z| == r * sqrt(0.5).
+	double r_top = 0.3;
+	PolyMesh[4] aligned = {
+		mesh::prim_cyl(r, h, 4, Y, phase_deg: 45.0)!!,
+		mesh::prim_cone(r, r_top, h, 4, Y, phase_deg: 45.0)!!,
+		mesh::prim_cone(r, 0.0, h, 4, Y, phase_deg: 45.0)!!,
+		mesh::prim_cone(0.0, r, h, 4, Y, phase_deg: 45.0)!!,
+	};
+	defer foreach (&m : aligned) m.free();
+
+	double[4] expected_vols = {
+		2.0 * r * r * h,
+		2.0 * (r * r + r * r_top + r_top * r_top) * h / 3.0,
+		2.0 * r * r * h / 3.0,
+		2.0 * r * r * h / 3.0,
+	};
+	int[4] expected_apices = { 0, 0, 1, 1 };
+
+	foreach (idx, &m : aligned)
+	{
+		MeshInvariants inv = mesh::check_invariants(m);
+		test::eq(inv.ok, true);
+		test::eq(inv.watertight, true);
+		test::eq(inv.consistent_winding, true);
+		test::eq(inv.genus, 0);
+		test::eq_approx(inv.volume, expected_vols[idx], delta: 1e-9);
+
+		double max_half = r * math::sqrt(0.5);
+		test::eq_approx(inv.bounds.min.x, -max_half, delta: 1e-9);
+		test::eq_approx(inv.bounds.max.x,  max_half, delta: 1e-9);
+		test::eq_approx(inv.bounds.min.z, -max_half, delta: 1e-9);
+		test::eq_approx(inv.bounds.max.z,  max_half, delta: 1e-9);
+
+		int apices = 0;
+		foreach (v : m.verts)
+		{
+			if (math::abs(v.x) < 1e-12 && math::abs(v.z) < 1e-12)
+			{
+				apices++;
+				continue;
+			}
+			double ring_r = (idx == 1 && v.y > 0.0) ? r_top : r;
+			double corner = ring_r * math::sqrt(0.5);
+			test::eq_approx(math::abs(v.x), corner, delta: 1e-9);
+			test::eq_approx(math::abs(v.z), corner, delta: 1e-9);
+		}
+		test::eq(apices, expected_apices[idx]);
+	}
+
+	// Other axes remain watertight with exact square-prism bounds.
+	PolyMesh cyl_x = mesh::prim_cyl(r, h, 4, X, phase_deg: 45.0)!!;
+	defer cyl_x.free();
+	MeshInvariants inv_x = mesh::check_invariants(&cyl_x);
+	test::eq(inv_x.ok, true);
+	test::eq_approx(inv_x.bounds.max.y, r * math::sqrt(0.5), delta: 1e-9);
+	test::eq_approx(inv_x.bounds.max.z, r * math::sqrt(0.5), delta: 1e-9);
+
+	PolyMesh cyl_z = mesh::prim_cyl(r, h, 4, Z, phase_deg: 45.0)!!;
+	defer cyl_z.free();
+	MeshInvariants inv_z = mesh::check_invariants(&cyl_z);
+	test::eq(inv_z.ok, true);
+	test::eq_approx(inv_z.bounds.max.x, r * math::sqrt(0.5), delta: 1e-9);
+	test::eq_approx(inv_z.bounds.max.y, r * math::sqrt(0.5), delta: 1e-9);
+
+	// Non-finite phase_deg must be rejected cleanly.
+	test::@error(mesh::prim_cyl(1.0, 2.0, phase_deg: double::nan), mesh::INVALID_PRIMITIVE_ARGS);
+	test::@error(mesh::prim_cyl(1.0, 2.0, phase_deg: double::inf), mesh::INVALID_PRIMITIVE_ARGS);
+	test::@error(mesh::prim_cyl(1.0, 2.0, phase_deg: -double::inf), mesh::INVALID_PRIMITIVE_ARGS);
+	test::@error(mesh::prim_cone(1.0, 0.0, 2.0, phase_deg: double::nan), mesh::INVALID_PRIMITIVE_ARGS);
+	test::@error(mesh::prim_cone(1.0, 0.5, 2.0, phase_deg: double::inf), mesh::INVALID_PRIMITIVE_ARGS);
+	test::@error(mesh::prim_cone(0.0, 1.0, 2.0, phase_deg: -double::inf), mesh::INVALID_PRIMITIVE_ARGS);
+}
+
 fn void test_prim_torus_axes_and_genus()
 {
 	double major_r = 2.0;

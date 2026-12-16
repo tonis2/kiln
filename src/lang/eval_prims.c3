@@ -172,7 +172,8 @@ fn Value? EvalCtx.eval_prim_cyl(&self, Program* prog, Expr e, CallArg[] args)
 	bool has_h = false;
 	int segs = 24;
 	Axis axis = Y;
-	String[*] pos_names = { "r", "h", "segs", "axis" };
+	double phase = 0.0;
+	String[*] pos_names = { "r", "h", "segs", "axis", "phase" };
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -190,6 +191,7 @@ fn Value? EvalCtx.eval_prim_cyl(&self, Program* prog, Expr e, CallArg[] args)
 			case "r": case "radius":      r = self.expect_num(&v, arg.line, arg.col, "cyl radius")!; has_r = true;
 			case "h": case "height":      h = self.expect_num(&v, arg.line, arg.col, "cyl height")!; has_h = true;
 			case "segs": case "segments": segs = self.expect_int(&v, arg.line, arg.col, "cyl segs")!;
+			case "phase": case "phase_deg": phase = self.expect_num(&v, arg.line, arg.col, "cyl phase")!;
 			default:
 				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'cyl'", arg.name);
 				return EVAL_ERROR~;
@@ -200,7 +202,7 @@ fn Value? EvalCtx.eval_prim_cyl(&self, Program* prog, Expr e, CallArg[] args)
 		self.set_error(e.line, e.col, "cyl() requires radius 'r' and height 'h'");
 		return EVAL_ERROR~;
 	}
-	PolyMesh? m = mesh::prim_cyl(r, h, segs, axis, self.ev.allocator);
+	PolyMesh? m = mesh::prim_cyl(r, h, segs, axis, self.ev.allocator, phase_deg: phase);
 	if (catch m) return self.prim_err(e.line, e.col, "cyl");
 	return val_mesh(m, self.ev.allocator);
 }
@@ -222,8 +224,9 @@ fn Value? EvalCtx.eval_prim_cone(&self, Program* prog, Expr e, CallArg[] args)
 	bool has_h = false;
 	int segs = 24;
 	Axis axis = Y;
+	double phase = 0.0;
 	String[*] pointed_pos = { "r_bottom", "h" };
-	String[*] frustum_pos = { "r_bottom", "r_top", "h", "segs", "axis" };
+	String[*] frustum_pos = { "r_bottom", "r_top", "h", "segs", "axis", "phase" };
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -248,6 +251,8 @@ fn Value? EvalCtx.eval_prim_cone(&self, Program* prog, Expr e, CallArg[] args)
 				has_h = true;
 			case "segs": case "segments":
 				segs = self.expect_int(&v, arg.line, arg.col, "cone segs")!;
+			case "phase": case "phase_deg":
+				phase = self.expect_num(&v, arg.line, arg.col, "cone phase")!;
 			default:
 				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'cone'", arg.name);
 				return EVAL_ERROR~;
@@ -258,7 +263,7 @@ fn Value? EvalCtx.eval_prim_cone(&self, Program* prog, Expr e, CallArg[] args)
 		self.set_error(e.line, e.col, "cone() requires (r, h) or (r_bottom, r_top, h)");
 		return EVAL_ERROR~;
 	}
-	PolyMesh? m = mesh::prim_cone(r_bot, r_top, h, segs, axis, self.ev.allocator);
+	PolyMesh? m = mesh::prim_cone(r_bot, r_top, h, segs, axis, self.ev.allocator, phase_deg: phase);
 	if (catch m) return self.prim_err(e.line, e.col, "cone");
 	return val_mesh(m, self.ev.allocator);
 }

@@ -7,14 +7,16 @@ All polygon modeling in `kiln` runs in double precision (`Vec3d`) and maintains 
 | Constructor | Description |
 |---|---|
 | `box(s)` / `box(w, h, d)` | Centered cube or box (`X`, `Y`, `Z` dimensions in meters) |
-| `cyl(r, h, segs=24, axis=y)` | Cylinder aligned along `x`, `y`, or `z` |
-| `cone(r, h)` / `cone(r_bot, r_top, h, segs=24, axis=y)` | Pointed cone or truncated frustum |
+| `cyl(r, h, segs=24, axis=y, phase=0)` | Cylinder aligned along `x`, `y`, or `z` (`phase` start angle in degrees) |
+| `cone(r, h)` / `cone(r_bot, r_top, h, segs=24, axis=y, phase=0)` | Pointed cone or truncated frustum |
 | `sphere(r, segs=24, rings=16)` | UV sphere |
 | `icosphere(r, subdiv=2)` | Geodesic icosahedron subdivision sphere |
 | `torus(major, minor, major_segs=32, minor_segs=16, axis=y)` | Torus ring |
 | `capsule(r, h, segs=24, rings=8, axis=y)` | Cylinder capped with hemispheres |
 | `plane(w, d, segs_x=1, segs_z=1)` | Open quad grid in the XZ plane |
 | `load(path, scale=1.0, weld=true, weld_eps=1e-6, center=false, ground=false, groups_as_tags=true, import_materials=true, node="")` | Import `.obj`, `.glb`, or `.gltf` into a `PolyMesh` preserving quads/n-gons, UVs, materials, and OBJ `g`/`o` region tags (`import_mesh` alias) |
+
+> **Polygon start angle (`phase`)**: `cyl` and `cone` place vertex `0` on `+X` when `axis=y` and `phase=0` (rotating CCW around `axis`), so `segs=4` places corners on `±X`/`±Z` as a 45° diamond. Pass `phase=45` to align a 4-sided prism or pyramid cap with an axis-aligned `box`, e.g., `cyl(r, h, segs=4, phase=45)` or `cone(r_bot, 0, h, segs=4, phase=45)` (`phase_deg=` alias).
 
 ```python
 prop = load("base.glb") | scale(1.2) | bevel(sharp, 0.01)

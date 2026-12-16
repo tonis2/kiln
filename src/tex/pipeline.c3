@@ -14,8 +14,8 @@ import std::math;
 import kiln::kmath;
 import kiln::mesh;
 
-<* Returned when scene baking finds no visible geometry, a missing part, or an unbaked material slot. *>
-excuse BAKE_EMPTY_SCENE, BAKE_PART_NOT_FOUND, BAKE_TEXTURE_NOT_FOUND;
+<* Returned when scene baking finds no visible geometry, a missing part, a missing material, or an unbaked material slot. *>
+excuse BAKE_EMPTY_SCENE, BAKE_PART_NOT_FOUND, BAKE_TEXTURE_NOT_FOUND, BAKE_MATERIAL_NOT_FOUND;
 
 <*
  Hash `MatId` by its underlying `uint` so `HashMap {MatId, TexProgram}` works directly.
@@ -106,7 +106,7 @@ struct BakedScene
 	bool has_shared_atlas;               // true when multiple parts share `shared_atlas` across the scene
 	mesh::MatId shared_atlas_mat;        // canonical material slot backing `shared_atlas`
 	BakedPbrTextures shared_atlas;       // scene-wide shared atlas texture set when `has_shared_atlas` is true
-	HashMap {mesh::MatId, BakedPbrTextures} shared_materials; // deduplicated direct `load_mat` textures shared across parts
+	HashMap {mesh::MatId, BakedPbrTextures} shared_materials; // deduplicated direct `load_mat`, tileable/flipbook, and standalone textures
 }
 
 <* Configuration for `bake_scene`. *>
@@ -118,7 +118,8 @@ struct SceneBakeOptions
 	double unwrap_margin;                // auto-unwrap UV gutter margin (`<= 0` -> ~4 texels for bake res)
 	String part_name;                    // empty = bake all visible parts; non-empty = isolate that part
 	bool merge_all;                      // when true and `part_name` empty, merge visible parts into `"merged"`
-	bool skip_flat_materials;            // when true, skip synthesizing maps for materials absent from `shaders`
+	bool skip_flat_materials;            // when true, skip synthesizing maps for non-procedural flat materials
+	String[] bake_materials;             // empty = default behavior; non-empty = only bake listed material names
 	TexProgram* override_shader;         // optional global shader overriding per-material lookup
 	bool cull_hidden;                    // when true, cull 100%-covered contact faces before UV unwrap and bake
 	bool single_atlas;                   // when true, bake all materials of a part into one shared UV atlas and material
@@ -414,6 +415,7 @@ fn void apply_box_uvs_impl(
 	mesh::Scene* scene,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts,
+	bool part_has_bake_source,
 	bool tileable_only) @local
 {
 	sz total_corners = m.face_verts.len();
@@ -433,7 +435,7 @@ fn void apply_box_uvs_impl(
 		if (tileable_only)
 		{
 			mesh::MatId mid = normalize_scene_mat(scene, f.material);
-			if (!is_material_tileable(mid, shaders, opts)) continue;
+			if (!is_material_tileable(scene, mid, shaders, opts, part_has_bake_source)) continue;
 		}
 
 		Vec3d n = m.face_normal(fi);
@@ -473,33 +475,44 @@ fn void apply_box_uvs_impl(
 
 fn void apply_all_box_uvs(mesh::PolyMesh* m) @local
 {
-	apply_box_uvs_impl(m, null, null, {}, false);
+	apply_box_uvs_impl(m, null, null, {}, false, false);
 }
 
 fn void apply_tileable_box_uvs(
 	mesh::PolyMesh* m,
 	mesh::Scene* scene,
 	HashMap {mesh::MatId, TexProgram}* shaders,
-	SceneBakeOptions opts) @local
+	SceneBakeOptions opts,
+	bool part_has_bake_source) @local
 {
-	apply_box_uvs_impl(m, scene, shaders, opts, true);
+	apply_box_uvs_impl(m, scene, shaders, opts, part_has_bake_source, true);
 }
 
 fn bool mesh_uses_uv_images(
 	mesh::Scene* scene,
 	mesh::PolyMesh* m,
 	HashMap {mesh::MatId, TexProgram}* shaders,
-	SceneBakeOptions opts) @local
+	SceneBakeOptions opts,
+	bool part_has_bake_source) @local
 {
-	if (opts.override_shader != null) return opts.override_shader.uses_uv_images;
-	if (shaders == null) return false;
+	if (shaders == null && opts.override_shader == null) return false;
 	foreach (f : m.faces)
 	{
 		if (f.count < 3) continue;
 		mesh::MatId mid = normalize_scene_mat(scene, f.material);
-		if (try sh = shaders.get_ref(mid))
+		if (!material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)) continue;
+		if (!opts.single_atlas && is_material_tileable(scene, mid, shaders, opts, part_has_bake_source)) continue;
+		if (opts.override_shader != null)
 		{
-			if (sh.uses_uv_images) return true;
+			if (opts.override_shader.uses_uv_images) return true;
+			continue;
+		}
+		if (shaders != null)
+		{
+			if (try sh = shaders.get_ref(mid))
+			{
+				if (sh.uses_uv_images) return true;
+			}
 		}
 	}
 	return false;
@@ -587,11 +600,49 @@ fn BakedPbrTextures synthesize_tileable_or_flipbook(
 	return synthesize_tileable_pbr(prog_ptr, tile_res, synth, allocator);
 }
 
-fn bool is_material_tileable(
+fn bool material_needs_bake(
+	mesh::Scene* scene,
 	mesh::MatId mid,
 	HashMap {mesh::MatId, TexProgram}* shaders,
-	SceneBakeOptions opts) @local
+	SceneBakeOptions opts,
+	bool part_has_bake_source) @local
 {
+	if (opts.bake_materials.len > 0)
+	{
+		String mname = scene.material_of(mid).name;
+		foreach (want : opts.bake_materials)
+		{
+			if (mname == want) return true;
+		}
+		if (shaders != null)
+		{
+			if (try sh = shaders.get_ref(mid))
+			{
+				// Keep `load_mat(...)` direct passthrough active even when filtering specific procedural materials.
+				if (sh.direct.enabled) return true;
+			}
+		}
+		return false;
+	}
+	if (opts.override_shader != null || opts.single_atlas || part_has_bake_source) return true;
+	if (shaders != null)
+	{
+		if (try sh = shaders.get_ref(mid))
+		{
+			return sh.is_procedural || sh.direct.enabled || !opts.skip_flat_materials;
+		}
+	}
+	return !opts.skip_flat_materials;
+}
+
+fn bool is_material_tileable(
+	mesh::Scene* scene,
+	mesh::MatId mid,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	bool part_has_bake_source) @local
+{
+	if (!material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)) return false;
 	if (opts.override_shader != null) return prog_is_tileable_or_flipbook(opts.override_shader);
 	if (shaders != null)
 	{
@@ -605,11 +656,14 @@ fn void count_mesh_material_modes(
 	mesh::PolyMesh* m,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts,
+	bool part_has_bake_source,
 	sz* out_tileable,
-	sz* out_non_tileable) @local => @pool()
+	sz* out_non_tileable,
+	sz* out_skipped = null) @local => @pool()
 {
 	*out_tileable = 0;
 	*out_non_tileable = 0;
+	if (out_skipped != null) *out_skipped = 0;
 	if (m.faces.len() == 0) return;
 	bool[] seen = alloc::new_array(tmem, bool, scene.materials.len());
 	foreach (f : m.faces)
@@ -618,7 +672,12 @@ fn void count_mesh_material_modes(
 		mesh::MatId mid = normalize_scene_mat(scene, f.material);
 		if (seen[(sz)mid]) continue;
 		seen[(sz)mid] = true;
-		if (is_material_tileable(mid, shaders, opts))
+		if (!material_needs_bake(scene, mid, shaders, opts, part_has_bake_source))
+		{
+			if (out_skipped != null) (*out_skipped)++;
+			continue;
+		}
+		if (is_material_tileable(scene, mid, shaders, opts, part_has_bake_source))
 		{
 			(*out_tileable)++;
 		}
@@ -627,6 +686,76 @@ fn void count_mesh_material_modes(
 			(*out_non_tileable)++;
 		}
 	}
+}
+
+fn bool mesh_needs_non_tileable_bake(
+	mesh::Scene* scene,
+	mesh::PolyMesh* m,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	bool part_has_bake_source) @local
+{
+	if (m.verts.len() == 0 || m.faces.len() == 0) return false;
+	if (opts.single_atlas) return true;
+	foreach (f : m.faces)
+	{
+		if (f.count < 3) continue;
+		mesh::MatId mid = normalize_scene_mat(scene, f.material);
+		if (!material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)) continue;
+		if (!is_material_tileable(scene, mid, shaders, opts, part_has_bake_source)) return true;
+	}
+	return false;
+}
+
+fn bool group_needs_non_tileable_bake(
+	mesh::Scene* scene,
+	mesh::SceneGroup* grp,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts) @local
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (mesh_needs_non_tileable_bake(scene, &c.mesh, shaders, opts, false)) return true;
+			case GROUP:
+				if (c.group != null && group_needs_non_tileable_bake(scene, c.group, shaders, opts)) return true;
+		}
+	}
+	return false;
+}
+
+fn bool scene_needs_non_tileable_bake(
+	mesh::Scene* scene,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts) @local
+{
+	if (opts.part_name.len > 0)
+	{
+		if (try idx = scene.part_map[opts.part_name])
+		{
+			mesh::ScenePart* part = scene.parts.get_ref(idx);
+			return mesh_needs_non_tileable_bake(scene, &part.mesh, shaders, opts, part.has_bake_source);
+		}
+		if (try gidx = scene.group_map[opts.part_name])
+		{
+			mesh::SceneNamedGroup* grp = scene.groups.get_ref(gidx);
+			return group_needs_non_tileable_bake(scene, &grp.group, shaders, opts);
+		}
+		return false;
+	}
+	foreach (&part : scene.parts)
+	{
+		if (part.hidden) continue;
+		if (mesh_needs_non_tileable_bake(scene, &part.mesh, shaders, opts, part.has_bake_source)) return true;
+	}
+	foreach (&grp : scene.groups)
+	{
+		if (grp.hidden) continue;
+		if (group_needs_non_tileable_bake(scene, &grp.group, shaders, opts)) return true;
+	}
+	return false;
 }
 
 struct PartTransferSlice @local
@@ -873,22 +1002,20 @@ fn TexProgram* resolve_material_program(
 	mesh::MatId mid,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts,
+	bool part_has_bake_source,
 	TexProgram* flat_prog,
 	bool* owns_flat,
 	Allocator allocator) @local
 {
+	if (!material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)) return null;
 	if (opts.override_shader != null) return opts.override_shader;
 	if (shaders != null)
 	{
 		if (try sh = shaders.get_ref(mid)) return sh;
 	}
-	if (!opts.skip_flat_materials)
-	{
-		*flat_prog = tex_program_from_flat(scene.material_of(mid), allocator);
-		*owns_flat = true;
-		return flat_prog;
-	}
-	return null;
+	*flat_prog = tex_program_from_flat(scene.material_of(mid), allocator);
+	*owns_flat = true;
+	return flat_prog;
 }
 
 fn bool[] build_bake_opaque_mask(
@@ -921,7 +1048,8 @@ fn void build_part_lods(
 	mesh::PolyMesh* work_mesh,
 	SceneBakeOptions opts,
 	List {mesh::TriMesh}* out_lods,
-	Allocator allocator) @local
+	Allocator allocator,
+	bool with_tangents = true) @local
 {
 	if (opts.lods <= 1) return;
 
@@ -954,7 +1082,7 @@ fn void build_part_lods(
 			}
 		}
 		mesh::TriMesh lod_tri = cur_poly.triangulate(allocator);
-		mesh::compute_tangents(&lod_tri);
+		if (with_tangents) mesh::compute_tangents(&lod_tri);
 		out_lods.push(lod_tri);
 	}
 }
@@ -1051,10 +1179,11 @@ fn bool? synthesize_atlas_for_materials(
 	bool atlas_need_thickness = opts.bake.bake_thickness;
 	bool atlas_double_sided = false;
 	TexProgram* fallback_prog = null;
+	bool part_has_bake_source = transfer_slices.len > 0;
 	foreach (mid : distinct)
 	{
 		TexProgram* p = resolve_material_program(
-			scene, mid, shaders, opts, &flat_progs[(sz)mid], &owns_flat[(sz)mid], allocator);
+			scene, mid, shaders, opts, part_has_bake_source, &flat_progs[(sz)mid], &owns_flat[(sz)mid], allocator);
 		if (p == null) continue;
 		progs_by_mat[(sz)mid] = p;
 		if (fallback_prog == null) fallback_prog = p;
@@ -1121,6 +1250,7 @@ fn void? bake_one_mesh_per_material(
 	ulong occluder_hash,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts,
+	bool part_has_bake_source,
 	uint tile_res,
 	BakeCache* cache,
 	mesh::TriMesh* src_uv_tri,
@@ -1134,16 +1264,16 @@ fn void? bake_one_mesh_per_material(
 		defer if (owns_flat) flat_prog.free();
 
 		TexProgram* prog_ptr = resolve_material_program(
-			scene, mid, shaders, opts, &flat_prog, &owns_flat, allocator);
+			scene, mid, shaders, opts, part_has_bake_source, &flat_prog, &owns_flat, allocator);
 		if (prog_ptr == null) continue;
 
 		if (prog_is_tileable_or_flipbook(prog_ptr))
 		{
-			if (prog_ptr.direct.enabled && baked != null)
+			if (baked != null && opts.override_shader == null)
 			{
 				if (!baked.shared_materials.has_key(mid))
 				{
-					baked.shared_materials[mid] = synthesize_direct_pbr(prog_ptr, allocator);
+					baked.shared_materials[mid] = synthesize_tileable_or_flipbook(prog_ptr, tile_res, opts.synth, allocator);
 				}
 				continue;
 			}
@@ -1200,6 +1330,7 @@ fn void? bake_one_mesh_shared_uv(
 	ulong occluder_hash,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts,
+	bool part_has_bake_source,
 	uint tile_res,
 	BakeCache* cache,
 	mesh::TriMesh* src_uv_tri,
@@ -1208,15 +1339,20 @@ fn void? bake_one_mesh_shared_uv(
 {
 	bool any_material_active = false;
 	bool any_non_tileable = false;
+	sz non_tileable_count = 0;
+	mesh::MatId single_non_tileable_mid = 0;
 	bool need_thickness = opts.bake.bake_thickness;
 	foreach (mid : distinct)
 	{
+		if (!material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)) continue;
+		any_material_active = true;
 		if (opts.override_shader != null)
 		{
-			any_material_active = true;
 			if (!prog_is_tileable_or_flipbook(opts.override_shader))
 			{
 				any_non_tileable = true;
+				non_tileable_count++;
+				single_non_tileable_mid = mid;
 				if (opts.override_shader.uses_thickness) need_thickness = true;
 			}
 			continue;
@@ -1225,20 +1361,19 @@ fn void? bake_one_mesh_shared_uv(
 		{
 			if (try sh = shaders.get_ref(mid))
 			{
-				any_material_active = true;
 				if (!prog_is_tileable_or_flipbook(sh))
 				{
 					any_non_tileable = true;
+					non_tileable_count++;
+					single_non_tileable_mid = mid;
 					if (sh.uses_thickness) need_thickness = true;
 				}
 				continue;
 			}
 		}
-		if (!opts.skip_flat_materials)
-		{
-			any_material_active = true;
-			any_non_tileable = true;
-		}
+		any_non_tileable = true;
+		non_tileable_count++;
+		single_non_tileable_mid = mid;
 	}
 	if (!any_material_active) return;
 
@@ -1256,6 +1391,12 @@ fn void? bake_one_mesh_shared_uv(
 
 		BakeOptions shared_bake = opts.bake;
 		shared_bake.bake_thickness = need_thickness;
+		if (non_tileable_count == 1 && distinct.len > 1)
+		{
+			// Avoid wasting AO raycasts or overwriting gutters with skipped flat or tileable faces.
+			shared_bake.filter_material = true;
+			shared_bake.material_filter = single_non_tileable_mid;
+		}
 		maps_ptr = lookup_or_bake_maps(
 			bake_mesh,
 			bake_tri,
@@ -1280,21 +1421,26 @@ fn void? bake_one_mesh_shared_uv(
 		defer if (owns_flat) flat_prog.free();
 
 		TexProgram* prog_ptr = resolve_material_program(
-			scene, mid, shaders, opts, &flat_prog, &owns_flat, allocator);
+			scene, mid, shaders, opts, part_has_bake_source, &flat_prog, &owns_flat, allocator);
 		if (prog_ptr == null) continue;
 
-		if (prog_is_tileable_or_flipbook(prog_ptr) && prog_ptr.direct.enabled && baked != null)
+		if (prog_is_tileable_or_flipbook(prog_ptr))
 		{
-			if (!baked.shared_materials.has_key(mid))
+			if (baked != null && opts.override_shader == null)
 			{
-				baked.shared_materials[mid] = synthesize_direct_pbr(prog_ptr, allocator);
+				if (!baked.shared_materials.has_key(mid))
+				{
+					baked.shared_materials[mid] = synthesize_tileable_or_flipbook(prog_ptr, tile_res, opts.synth, allocator);
+				}
+				continue;
 			}
+			BakedPbrTextures textures = synthesize_tileable_or_flipbook(prog_ptr, tile_res, opts.synth, allocator);
+			out.mat_ids.push(mid);
+			out.textures.push(textures);
 			continue;
 		}
 
-		BakedPbrTextures textures = prog_is_tileable_or_flipbook(prog_ptr)
-			? synthesize_tileable_or_flipbook(prog_ptr, tile_res, opts.synth, allocator)
-			: synthesize_pbr(maps_ptr, prog_ptr, opts.synth, allocator, tx_ptr);
+		BakedPbrTextures textures = synthesize_pbr(maps_ptr, prog_ptr, opts.synth, allocator, tx_ptr);
 		out.mat_ids.push(mid);
 		out.textures.push(textures);
 	}
@@ -1341,15 +1487,26 @@ fn BakedPart? bake_one_mesh(
 		work_mesh = &work_copy;
 	}
 
+	bool part_has_bake_source = (target_part_idx >= 0 && (sz)target_part_idx < scene.parts.len()
+		&& scene.parts[target_part_idx].has_bake_source)
+		|| override_slices.len > 0;
+	sz n_tileable;
+	sz n_non_tileable;
+	sz n_skipped;
+	count_mesh_material_modes(
+		scene, work_mesh, shaders, opts, part_has_bake_source,
+		&n_tileable, &n_non_tileable, &n_skipped);
+	bool any_needs_bake = n_tileable > 0 || n_non_tileable > 0;
+
 	bool need_unwrap = !mesh_has_valid_uvs(work_mesh)
 		|| (opts.single_atlas && !mesh_uvs_in_unit_square(work_mesh));
 	mesh::TriMesh src_uv_tri;
 	bool has_src_uv_tri = false;
 	defer if (has_src_uv_tri) src_uv_tri.free();
 
-	if (need_unwrap)
+	if (any_needs_bake && need_unwrap)
 	{
-		if (mesh_uses_uv_images(scene, work_mesh, shaders, opts))
+		if (mesh_uses_uv_images(scene, work_mesh, shaders, opts, part_has_bake_source))
 		{
 			src_uv_tri = build_src_uv_tri(work_mesh, world_xform, allocator);
 			has_src_uv_tri = true;
@@ -1366,18 +1523,15 @@ fn BakedPart? bake_one_mesh(
 		}
 		else
 		{
-			sz n_tileable;
-			sz n_non_tileable;
-			count_mesh_material_modes(scene, &work_copy, shaders, opts, &n_tileable, &n_non_tileable);
 			if (n_non_tileable > 0)
 			{
-				if (n_tileable + n_non_tileable > 1)
+				if (n_tileable + n_non_tileable + n_skipped > 1)
 				{
 					foreach (&f : work_copy.faces)
 					{
 						f.material = normalize_scene_mat(scene, f.material);
 					}
-					// Pack each non-tileable material independently into its own full [0, 1]^2 atlas.
+					// Pack each material independently so skipped flat materials neither steal atlas space nor waste AO rays.
 					mesh::op_uv_unwrap_per_material(&work_copy, unwrap_angle, unwrap_margin)!;
 					per_material_atlas = true;
 				}
@@ -1388,7 +1542,7 @@ fn BakedPart? bake_one_mesh(
 			}
 			if (n_tileable > 0)
 			{
-				apply_tileable_box_uvs(&work_copy, scene, shaders, opts);
+				apply_tileable_box_uvs(&work_copy, scene, shaders, opts, part_has_bake_source);
 			}
 		}
 		work_mesh = &work_copy;
@@ -1414,9 +1568,22 @@ fn BakedPart? bake_one_mesh(
 
 	if (out.tri.positions.len() == 0 || out.tri.indices.len() < 3) return BAKE_EMPTY_SCENE~;
 
-	// Compute MikkTSpace tangents before baking so normal-map synthesis and export share one TBN basis.
-	mesh::compute_tangents(&out.tri);
-	build_part_lods(work_mesh, opts, &out.lods, allocator);
+	if (any_needs_bake)
+	{
+		// Compute MikkTSpace tangents before baking so normal-map synthesis and export share one TBN basis.
+		mesh::compute_tangents(&out.tri);
+	}
+	build_part_lods(work_mesh, opts, &out.lods, allocator, with_tangents: any_needs_bake);
+
+	if (!any_needs_bake)
+	{
+		foreach (&raw_mid : out.tri.tri_materials) *raw_mid = normalize_scene_mat(scene, *raw_mid);
+		foreach (&lod : out.lods)
+		{
+			foreach (&raw_mid : lod.tri_materials) *raw_mid = normalize_scene_mat(scene, *raw_mid);
+		}
+		return out;
+	}
 
 	PartTransferSlice[1] single_slice_buf;
 	PartTransferSlice[] transfer_slices = override_slices;
@@ -1493,15 +1660,15 @@ fn BakedPart? bake_one_mesh(
 	{
 		bake_one_mesh_per_material(
 			scene, baked, &out, distinct.array_view(), &geom_target, occluder,
-			has_occluder_hash, occluder_hash, shaders, opts, tile_res, cache,
-			src_uv_ptr, transfer_slices, allocator)!;
+			has_occluder_hash, occluder_hash, shaders, opts, part_has_bake_source,
+			tile_res, cache, src_uv_ptr, transfer_slices, allocator)!;
 		return out;
 	}
 
 	bake_one_mesh_shared_uv(
 		scene, baked, &out, distinct.array_view(), &geom_target, occluder,
-		has_occluder_hash, occluder_hash, shaders, opts, tile_res, cache,
-		src_uv_ptr, transfer_slices, allocator)!;
+		has_occluder_hash, occluder_hash, shaders, opts, part_has_bake_source,
+		tile_res, cache, src_uv_ptr, transfer_slices, allocator)!;
 	return out;
 }
 
@@ -1562,7 +1729,7 @@ fn bool? bake_shared_scene_atlas(
 	bool any_src_uv = false;
 	foreach (&wm : work_meshes)
 	{
-		if (mesh_uses_uv_images(scene, wm, shaders, opts))
+		if (mesh_uses_uv_images(scene, wm, shaders, opts, false))
 		{
 			any_src_uv = true;
 			break;
@@ -2089,7 +2256,7 @@ fn void? bake_scene_merged(
  @require scene.materials.len() > 0 : "Scene must be initialized"
 
  @return "Owned `BakedScene`; release with `BakedScene.free()`"
- @return? BAKE_EMPTY_SCENE, BAKE_PART_NOT_FOUND, BAKE_INVALID_ARGS, BAKE_NO_UVS, mesh::INVALID_UV_ARGS, mesh::UV_UNWRAP_FAILED
+ @return? BAKE_EMPTY_SCENE, BAKE_PART_NOT_FOUND, BAKE_MATERIAL_NOT_FOUND, BAKE_INVALID_ARGS, BAKE_NO_UVS, mesh::INVALID_UV_ARGS, mesh::UV_UNWRAP_FAILED
 *>
 fn BakedScene? bake_scene(
 	mesh::Scene* scene,
@@ -2104,6 +2271,10 @@ fn BakedScene? bake_scene(
 		return BAKE_INVALID_ARGS~;
 	}
 	validate_lod_options(opts)!;
+	foreach (mname : opts.bake_materials)
+	{
+		if (!scene.mat_map.has_key(mname)) return BAKE_MATERIAL_NOT_FOUND~;
+	}
 
 	uint bake_res = resolve_res(opts.bake.res);
 	double auto_margin = math::clamp(AUTO_GUTTER_TEXELS / (double)bake_res, AUTO_MARGIN_MIN, AUTO_MARGIN_MAX);
@@ -2142,7 +2313,10 @@ fn BakedScene? bake_scene(
 		};
 	}
 
-	bool has_occluder_hash = (visible_non_empty > 1 || opts.cull_hidden) && (!opts.bake.disable_ao || any_uses_thickness);
+	bool any_non_tileable_bake = scene_needs_non_tileable_bake(scene, shaders, opts);
+	bool has_occluder_hash = any_non_tileable_bake
+		&& (visible_non_empty > 1 || opts.cull_hidden)
+		&& (!opts.bake.disable_ao || any_uses_thickness);
 	ulong occluder_hash = has_occluder_hash ? compute_occluder_scene_hash(scene) : 0;
 
 	if (opts.part_name.len > 0)
@@ -2245,6 +2419,65 @@ fn BakedScene? bake_scene(
 	}
 
 	if (baked.parts.len() == 0 && baked.groups.len() == 0) return BAKE_EMPTY_SCENE~;
+	return baked;
+}
+
+<*
+ Synthesize standalone PBR texture sets for named materials without requiring scene geometry.
+
+ Populates `BakedScene.shared_materials` for each requested material: direct `load_mat(...)`
+ materials keep native-resolution passthrough maps, flipbooks synthesize multi-frame atlases,
+ and procedural or flat materials evaluate on a seamless `[0, 1)^2` tile plane.
+
+ @param [&in] scene : "Source scene containing material definitions"
+ @param [in] shaders : "Optional map from `MatId` to compiled `TexProgram`"
+ @param [in] material_names : "Non-empty list of material names to bake"
+ @param res : "Target map resolution in texels (`0` -> `DEFAULT_BAKE_RES`)"
+ @param synth : "Synthesis options (bump strength, threads, AO grounding)"
+ @param [&inout] allocator : "Owner allocator for returned `BakedScene`"
+ @require scene.materials.len() > 0 : "Scene must be initialized"
+
+ @return "Owned `BakedScene` with `shared_materials` populated; release with `BakedScene.free()`"
+ @return? BAKE_INVALID_ARGS, BAKE_MATERIAL_NOT_FOUND
+*>
+fn BakedScene? bake_materials_standalone(
+	mesh::Scene* scene,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	String[] material_names,
+	uint res = DEFAULT_BAKE_RES,
+	SynthOptions synth = {},
+	Allocator allocator = mem)
+{
+	if (material_names.len == 0) return BAKE_INVALID_ARGS~;
+	foreach (mname : material_names)
+	{
+		if (!scene.mat_map.has_key(mname)) return BAKE_MATERIAL_NOT_FOUND~;
+	}
+
+	BakedScene baked;
+	baked.init(allocator);
+	defer catch baked.free();
+
+	uint resolved_res = resolve_res(res);
+	foreach (mname : material_names)
+	{
+		mesh::MatId mid = scene.mat_map[mname] ?? BAKE_MATERIAL_NOT_FOUND~!;
+		if (baked.shared_materials.has_key(mid)) continue;
+
+		if (shaders != null)
+		{
+			if (try sh = shaders.get_ref(mid))
+			{
+				baked.shared_materials[mid] = synthesize_tileable_or_flipbook(sh, resolved_res, synth, allocator);
+				continue;
+			}
+		}
+
+		TexProgram flat_prog = tex_program_from_flat(scene.material_of(mid), allocator);
+		defer flat_prog.free();
+		baked.shared_materials[mid] = synthesize_tileable_pbr(&flat_prog, resolved_res, synth, allocator);
+	}
+
 	return baked;
 }
 
@@ -2629,32 +2862,37 @@ fn String sanitize_filename_token(String raw) @local
 }
 
 <*
- Write all synthesized PBR texture maps in `baked` as PNG files into `dir`.
+ Write all synthesized PBR texture maps in `baked` as PNG or KTX2 files into `dir`.
 
- Uses bare `albedo.png` / `orm.png` / `normal.png` / `emissive.png` names when `baked`
- contains a single part with a single material; otherwise writes `<part>_<mat>_*.png`.
- Creates `dir` recursively if it does not yet exist.
+ Uses bare `albedo.<ext>` / `orm.<ext>` / `normal.<ext>` / `emissive.<ext>` names when
+ `baked` contains a single material across at most one part (including standalone bakes);
+ otherwise writes `<mat>_*.<ext>` or `<part>_<mat>_*.<ext>`. Creates `dir` recursively if needed.
 
  @param [&in] baked : "Baked scene to export"
  @param [in] dir : "Destination directory path"
  @param [in] scene : "Optional source scene used to resolve material names"
+ @param write_opts : "Output format (`PNG` or KTX2 variants), quality, and passthrough options"
  @require dir.len > 0 : "Output directory cannot be empty"
 
  @return? path::mkdir!, write_pbr_maps_dir!
 *>
-fn void? write_baked_scene_maps(BakedScene* baked, String dir, mesh::Scene* scene = null) => @pool()
+fn void? write_baked_scene_maps(
+	BakedScene* baked,
+	String dir,
+	mesh::Scene* scene = null,
+	MapWriteOptions write_opts = {}) => @pool()
 {
 	path::mkdir(dir, recursive: true)!;
 
 	if (baked.has_shared_atlas)
 	{
-		write_pbr_maps_dir(&baked.shared_atlas, dir, "")!;
+		write_pbr_maps_dir(&baked.shared_atlas, dir, "", write_opts)!;
 		return;
 	}
 
 	sz total_sets = baked.shared_materials.len();
 	foreach (&part : baked.parts) total_sets += part.textures.len();
-	bool bare_names = baked.parts.len() == 1 && total_sets == 1;
+	bool bare_names = baked.parts.len() <= 1 && total_sets == 1;
 
 	baked.shared_materials.@each_entry(; entry)
 	{
@@ -2667,7 +2905,7 @@ fn void? write_baked_scene_maps(BakedScene* baked, String dir, mesh::Scene* scen
 				: string::tformat("mat%d", (uint)mid);
 			prefix = string::tformat("%s_", sanitize_filename_token(mat_name));
 		}
-		write_pbr_maps_dir(&entry.value, dir, prefix)!;
+		write_pbr_maps_dir(&entry.value, dir, prefix, write_opts)!;
 	};
 
 	foreach (&part : baked.parts)
@@ -2691,7 +2929,7 @@ fn void? write_baked_scene_maps(BakedScene* baked, String dir, mesh::Scene* scen
 					prefix = string::tformat("%s_%s_", part_tok, sanitize_filename_token(mat_name));
 				}
 			}
-			write_pbr_maps_dir(part.textures.get_ref(i), dir, prefix)!;
+			write_pbr_maps_dir(part.textures.get_ref(i), dir, prefix, write_opts)!;
 		}
 	}
 }
