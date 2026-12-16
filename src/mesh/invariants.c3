@@ -8,7 +8,6 @@ module kiln::mesh;
 
 import std::collections::map;
 import std::math;
-import std::math::vector;
 import kiln::kmath;
 
 <* Minimum non-degenerate face area in square meters. *>
@@ -40,13 +39,7 @@ struct EdgeCount @private
 	uint rev;  // half-edges oriented (max -> min)
 }
 
-fn ulong undirected_edge_key(uint a, uint b) @private @inline
-{
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
-}
-
+<* Find the union-find root of `x` with path compression. *>
 fn uint uf_find(uint[] parent, uint x) @private
 {
 	uint root = x;
@@ -58,6 +51,14 @@ fn uint uf_find(uint[] parent, uint x) @private
 		x = next;
 	}
 	return root;
+}
+
+<* Union the disjoint sets containing `a` and `b` in `parent`. *>
+fn void uf_union(uint[] parent, uint a, uint b) @private @inline
+{
+	uint ra = uf_find(parent, a);
+	uint rb = uf_find(parent, b);
+	if (ra != rb) parent[rb] = ra;
 }
 
 <*
@@ -92,8 +93,6 @@ fn MeshInvariants check_invariants(PolyMesh* mesh) => @pool()
 	HashMap {ulong, EdgeCount} edges;
 	edges.tinit(mesh.face_verts.len() + 16);
 
-	double signed_vol6 = 0.0;
-
 	for (sz fi = 0; fi < mesh.faces.len(); fi++)
 	{
 		uint[] loop = mesh.face_indices(fi);
@@ -113,15 +112,6 @@ fn MeshInvariants check_invariants(PolyMesh* mesh) => @pool()
 			inv.surface_area += area;
 		}
 
-		// Accumulate signed volume via tetrahedra from the origin.
-		Vec3d v0 = mesh.verts[loop[0]];
-		for (sz k = 1; k + 1 < loop.len; k++)
-		{
-			Vec3d v1 = mesh.verts[loop[k]];
-			Vec3d v2 = mesh.verts[loop[k + 1]];
-			signed_vol6 += v0.dot(v1.cross(v2));
-		}
-
 		// Record directed half-edges against their undirected edge key and union vertices.
 		for (sz k = 0; k < loop.len; k++)
 		{
@@ -129,9 +119,7 @@ fn MeshInvariants check_invariants(PolyMesh* mesh) => @pool()
 			uint b = loop[(k + 1) % loop.len];
 			vert_used[a] = true;
 			if (a == b) continue;
-			uint ra = uf_find(uf_parent, a);
-			uint rb = uf_find(uf_parent, b);
-			if (ra != rb) uf_parent[rb] = ra;
+			uf_union(uf_parent, a, b);
 
 			ulong key = undirected_edge_key(a, b);
 			EdgeCount ec = edges[key] ?? {};
@@ -140,7 +128,7 @@ fn MeshInvariants check_invariants(PolyMesh* mesh) => @pool()
 		}
 	}
 
-	inv.volume = signed_vol6 / 6.0;
+	inv.volume = mesh.signed_volume();
 	inv.edges = edges.len();
 
 	edges.@each(; ulong _key, EdgeCount ec)

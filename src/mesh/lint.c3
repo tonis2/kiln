@@ -35,31 +35,19 @@ struct DenseDetail @local
 	double factor; // highest density relative to the scene average
 }
 
-fn sz dense_find(sz[] parent, sz x) @local
-{
-	while (parent[x] != x)
-	{
-		parent[x] = parent[parent[x]];
-		x = parent[x];
-	}
-	return x;
-}
-
 // Connected pieces are vertex-connected face sets, so merged-but-separate detail (rivets, coins)
 // is judged on its own rather than diluted by the part it was merged into.
 fn DenseDetail find_dense_detail(PolyMesh* m, double scene_density) @local => @pool()
 {
 	sz nv = m.verts.len();
 	if (nv == 0 || scene_density <= 0.0) return {};
-	sz[] parent = alloc::new_array(tmem, sz, nv);
-	foreach (i, &p : parent) *p = i;
+	uint[] parent = alloc::new_array(tmem, uint, nv);
+	foreach (i, &p : parent) *p = (uint)i;
 	foreach (f : m.faces)
 	{
 		for (sz k = 1; k < f.count; k++)
 		{
-			sz a = dense_find(parent, m.face_verts[f.start]);
-			sz b = dense_find(parent, m.face_verts[f.start + k]);
-			if (a != b) parent[a] = b;
+			uf_union(parent, m.face_verts[f.start], m.face_verts[f.start + k]);
 		}
 	}
 	sz[] piece_tris = alloc::new_array(tmem, sz, nv);
@@ -67,7 +55,7 @@ fn DenseDetail find_dense_detail(PolyMesh* m, double scene_density) @local => @p
 	foreach (fi, f : m.faces)
 	{
 		if (f.count < 3) continue;
-		sz root = dense_find(parent, m.face_verts[f.start]);
+		uint root = uf_find(parent, m.face_verts[f.start]);
 		piece_tris[root] += f.count - 2;
 		piece_area[root] += m.face_area(fi);
 	}
@@ -85,11 +73,11 @@ fn DenseDetail find_dense_detail(PolyMesh* m, double scene_density) @local => @p
 }
 
 <* Pairwise spatial classification between two visible parts. *>
-enum ContactKind : char
+enum ContactKind : char (String label_str)
 {
-	CONTACT,
-	INTERSECTING,
-	NEAR_GAP,
+	CONTACT      { "contact" },
+	INTERSECTING { "intersecting" },
+	NEAR_GAP     { "near_gap" },
 }
 
 <*
@@ -98,15 +86,7 @@ enum ContactKind : char
  @param self : "Contact classification"
  @return "Lowercase label (`contact`, `intersecting`, or `near_gap`)"
 *>
-fn String ContactKind.label(self)
-{
-	switch (self)
-	{
-		case CONTACT: return "contact";
-		case INTERSECTING: return "intersecting";
-		case NEAR_GAP: return "near_gap";
-	}
-}
+fn String ContactKind.label(self) => self.label_str;
 
 <* Thresholds and optional part filter for `lint_scene`. *>
 struct LintOptions
@@ -230,18 +210,14 @@ fn void SceneLintReport.free(&self)
 	*self = {};
 }
 
-// ============================================================================
-// Narrow-phase triangle geometry helpers
-// ============================================================================
-
-struct TriPairHit @private
+struct TriPairHit @local
 {
 	bool touches;
 	bool pierces;
 	double pierce_depth;
 }
 
-struct PairResult @private
+struct PairResult @local
 {
 	bool related;
 	ContactKind kind;
@@ -249,23 +225,7 @@ struct PairResult @private
 	double penetration;
 }
 
-fn bool aabb3d_overlaps_eps(Aabb3d a, Aabb3d b, double eps) @private @inline
-{
-	if (!a.valid || !b.valid) return false;
-	return a.min.x <= b.max.x + eps && a.max.x >= b.min.x - eps
-		&& a.min.y <= b.max.y + eps && a.max.y >= b.min.y - eps
-		&& a.min.z <= b.max.z + eps && a.max.z >= b.min.z - eps;
-}
-
-fn bool aabb3d_contains_point(Aabb3d box, Vec3d p) @private @inline
-{
-	return box.valid
-		&& p.x >= box.min.x && p.x <= box.max.x
-		&& p.y >= box.min.y && p.y <= box.max.y
-		&& p.z >= box.min.z && p.z <= box.max.z;
-}
-
-fn double tri_tri_distance(collision::TriangleVerts ta, collision::TriangleVerts tb) @private
+fn double tri_tri_distance(collision::TriangleVerts ta, collision::TriangleVerts tb) @local
 {
 	float min_sq = float::max;
 
@@ -305,7 +265,7 @@ fn double tri_tri_distance(collision::TriangleVerts ta, collision::TriangleVerts
 	return math::sqrt((double)min_sq);
 }
 
-fn bool tri_plane_interval(Vec3d[3] v, double[3] d, Vec3d dir, double* lo, double* hi) @private
+fn bool tri_plane_interval(Vec3d[3] v, double[3] d, Vec3d dir, double* lo, double* hi) @local
 {
 	double min_t = double::max;
 	double max_t = -double::max;
@@ -340,7 +300,7 @@ fn bool tri_plane_interval(Vec3d[3] v, double[3] d, Vec3d dir, double* lo, doubl
 }
 
 // Non-coplanar Moller line-interval test distinguishing flush boundary touch from transverse piercing.
-fn TriPairHit tri_tri_pierce_test(collision::TriangleVerts ta, collision::TriangleVerts tb, double pen_eps) @private
+fn TriPairHit tri_tri_pierce_test(collision::TriangleVerts ta, collision::TriangleVerts tb, double pen_eps) @local
 {
 	Vec3d[3] a = { kmath::vec3f_to_d(ta[0]), kmath::vec3f_to_d(ta[1]), kmath::vec3f_to_d(ta[2]) };
 	Vec3d[3] b = { kmath::vec3f_to_d(tb[0]), kmath::vec3f_to_d(tb[1]), kmath::vec3f_to_d(tb[2]) };
@@ -396,25 +356,18 @@ fn TriPairHit tri_tri_pierce_test(collision::TriangleVerts ta, collision::Triang
 	return hit;
 }
 
-fn double aabb_point_dist_sq(collision::Aabb3 box, Vec3d p) @private @inline
+fn double aabb_point_dist_sq(collision::Aabb3 box, Vec3d p) @local @inline
 {
-	double dx = 0.0;
-	if (p.x < (double)box.min.x) { dx = (double)box.min.x - p.x; }
-	else if (p.x > (double)box.max.x) { dx = p.x - (double)box.max.x; }
-
-	double dy = 0.0;
-	if (p.y < (double)box.min.y) { dy = (double)box.min.y - p.y; }
-	else if (p.y > (double)box.max.y) { dy = p.y - (double)box.max.y; }
-
-	double dz = 0.0;
-	if (p.z < (double)box.min.z) { dz = (double)box.min.z - p.z; }
-	else if (p.z > (double)box.max.z) { dz = p.z - (double)box.max.z; }
-
-	return dx * dx + dy * dy + dz * dz;
+	Aabb3d box_d = {
+		.min = kmath::vec3f_to_d(box.min),
+		.max = kmath::vec3f_to_d(box.max),
+		.valid = true,
+	};
+	return box_d.point_dist_sq(p);
 }
 
 // Iterative nearer-child-first BVH query returning exact distance from `p` to the mesh surface.
-fn double point_to_bvh_distance(Vec3d p, collision::TriBVH* bvh) @private
+fn double point_to_bvh_distance(Vec3d p, collision::TriBVH* bvh) @local
 {
 	if (bvh == null || bvh.nodes.len() == 0) return double::max;
 
@@ -468,7 +421,7 @@ fn double point_to_bvh_distance(Vec3d p, collision::TriBVH* bvh) @private
 	return best_sq < double::max ? math::sqrt(best_sq) : double::max;
 }
 
-fn bool ray_box_hits_d(collision::Aabb3 box, Vec3d orig, Vec3d inv_dir) @private @inline
+fn bool ray_box_hits_d(collision::Aabb3 box, Vec3d orig, Vec3d inv_dir) @local @inline
 {
 	double tmin = 0.0;
 	double tmax = double::max;
@@ -492,7 +445,7 @@ fn bool ray_box_hits_d(collision::Aabb3 box, Vec3d orig, Vec3d inv_dir) @private
 	return tmax >= 0.0;
 }
 
-fn bool ray_tri_hit_d(Vec3d orig, Vec3d dir, collision::TriangleVerts tri) @private @inline
+fn bool ray_tri_hit_d(Vec3d orig, Vec3d dir, collision::TriangleVerts tri) @local @inline
 {
 	Vec3d v0 = kmath::vec3f_to_d(tri[0]);
 	Vec3d v1 = kmath::vec3f_to_d(tri[1]);
@@ -517,7 +470,7 @@ fn bool ray_tri_hit_d(Vec3d orig, Vec3d dir, collision::TriangleVerts tri) @priv
 	return t > 1e-9;
 }
 
-fn sz count_ray_hits(collision::TriBVH* bvh, Vec3d orig, Vec3d dir) @private
+fn sz count_ray_hits(collision::TriBVH* bvh, Vec3d orig, Vec3d dir) @local
 {
 	if (bvh == null || bvh.nodes.len() == 0) return 0;
 
@@ -552,7 +505,7 @@ fn sz count_ray_hits(collision::TriBVH* bvh, Vec3d orig, Vec3d dir) @private
 }
 
 // 3-ray skewed majority parity avoids edge/vertex double-counting degeneracies.
-fn bool point_inside_bvh(Vec3d p, collision::TriBVH* bvh) @private
+fn bool point_inside_bvh(Vec3d p, collision::TriBVH* bvh) @local
 {
 	Vec3d[3] dirs = {
 		kmath::vec3d_safe_norm({ 0.731043, 0.519281, 0.440423 }),
@@ -575,7 +528,7 @@ fn double check_mesh_containment(
 	collision::Mesh* dst,
 	Aabb3d overlap_box,
 	double pen_eps
-) @private
+) @local
 {
 	if (dst.bvh == null || src.triangles.len() == 0) return 0.0;
 
@@ -598,7 +551,7 @@ fn double check_mesh_containment(
 
 		Vec3d c = (v0 + v1 + v2) * (1.0 / 3.0);
 		Vec3d probe = src_solid ? (c - n * nudge) : c;
-		if (!aabb3d_contains_point(overlap_box, probe)) continue;
+		if (!overlap_box.contains_point(probe)) continue;
 		if (src_solid && !point_inside_bvh(probe, src.bvh)) continue;
 		if (!point_inside_bvh(probe, dst.bvh)) continue;
 
@@ -612,7 +565,7 @@ fn double check_mesh_containment(
 	for (sz vi = 0; vi < vert_count; vi += vert_stride)
 	{
 		Vec3d vp = kmath::vec3f_to_d(src_verts[vi]);
-		if (!aabb3d_contains_point(overlap_box, vp)) continue;
+		if (!overlap_box.contains_point(vp)) continue;
 		if (!point_inside_bvh(vp, dst.bvh)) continue;
 
 		double depth = point_to_bvh_distance(vp, dst.bvh);
@@ -630,10 +583,10 @@ fn PairResult classify_pair(
 	double contact_eps,
 	double pen_eps,
 	double near_gap_eps
-) @private
+) @local
 {
 	if (mesh_a.bvh == null || mesh_b.bvh == null) return {};
-	if (!aabb3d_overlaps_eps(inv_a.bounds, inv_b.bounds, near_gap_eps + 1e-5)) return {};
+	if (!inv_a.bounds.overlaps_padded(inv_b.bounds, near_gap_eps + 1e-5)) return {};
 
 	double min_dist = double::max;
 	double max_pen = 0.0;
@@ -749,7 +702,7 @@ fn bool lint_loop_in_bounds(uint[] loop, sz vcount) @local @inline
 }
 
 // Build a world-space `collision::Mesh` directly from `PolyMesh` vertices (which are already in world space).
-fn collision::Mesh build_world_collision_mesh(PolyMesh* mesh, Allocator allocator) @private
+fn collision::Mesh build_world_collision_mesh(PolyMesh* mesh, Allocator allocator) @local
 {
 	collision::Mesh col;
 	col.init(allocator, mesh.verts.len(), mesh.tri_count());
@@ -803,7 +756,7 @@ fn collision::Mesh build_world_collision_mesh(PolyMesh* mesh, Allocator allocato
 	return col;
 }
 
-fn double compute_uv_coverage(PolyMesh* mesh) @private => @pool()
+fn double compute_uv_coverage(PolyMesh* mesh) @local => @pool()
 {
 	if (mesh.uvs.len() == 0 || mesh.uvs.len() != mesh.face_verts.len()) return 0.0;
 	sz max_face_tris = 0;
@@ -846,7 +799,7 @@ fn void push_issue(
 	String code,
 	String severity,
 	String message
-) @private
+) @local
 {
 	Allocator a = report.allocator;
 	report.issues.push({
@@ -1102,6 +1055,216 @@ fn void lint_collect_group(
 	}
 }
 
+// Classify nearby visible pairs, record relations, and propagate ground support via BFS.
+// Must run inside an active `@pool()`. Returns true when at least one part touches ground.
+fn bool solve_assembly_support(
+	SceneLintReport* report,
+	List {collision::Mesh}* col_meshes,
+	double contact_eps,
+	double pen_eps,
+	double near_gap_eps,
+	Allocator allocator
+) @local
+{
+	sz vis_count = report.parts.len();
+	List {sz}[] adj = alloc::new_array(tmem, List {sz}, vis_count);
+	for (sz i = 0; i < vis_count; i++) adj[i].tinit();
+
+	for (sz i = 0; i < vis_count; i++)
+	{
+		for (sz j = i + 1; j < vis_count; j++)
+		{
+			PairResult pr = classify_pair(
+				col_meshes.get_ref(i),
+				&report.parts.get_ref(i).inv,
+				col_meshes.get_ref(j),
+				&report.parts.get_ref(j).inv,
+				contact_eps,
+				pen_eps,
+				near_gap_eps
+			);
+			if (!pr.related) continue;
+
+			report.relations.push({
+				.part_a = report.parts[i].name.copy(allocator),
+				.part_b = report.parts[j].name.copy(allocator),
+				.kind = pr.kind,
+				.distance = pr.distance,
+				.penetration = pr.penetration,
+			});
+
+			if (pr.kind == CONTACT || pr.kind == INTERSECTING)
+			{
+				adj[i].push(j);
+				adj[j].push(i);
+			}
+		}
+	}
+
+	List {sz} queue;
+	queue.tinit(vis_count);
+	bool any_grounded = false;
+	for (sz i = 0; i < vis_count; i++)
+	{
+		if (report.parts[i].grounded)
+		{
+			any_grounded = true;
+			queue.push(i);
+		}
+	}
+
+	sz head = 0;
+	while (head < queue.len())
+	{
+		sz u = queue[head++];
+		foreach (v : adj[u])
+		{
+			if (report.parts[v].supported) continue;
+			report.parts.get_ref(v).supported = true;
+			queue.push(v);
+		}
+	}
+
+	return any_grounded;
+}
+
+// Emit per-part topology, grounding, UV, triangle-density, and HDR emissive diagnostics.
+// Must run inside an active `@pool()`.
+fn void emit_part_issues(
+	Scene* scene,
+	SceneLintReport* report,
+	PolyMesh*[] part_meshes,
+	sz mat_slots,
+	double total_area,
+	double contact_eps,
+	bool any_grounded,
+	String part_filter
+) @local
+{
+	sz vis_count = report.parts.len();
+	bool[] emissive_checked = alloc::new_array(tmem, bool, mat_slots);
+	foreach (pidx, &info : report.parts)
+	{
+		if (!lint_name_matches_filter(info.name, part_filter)) continue;
+
+		MeshInvariants inv = info.inv;
+		if (!inv.watertight)
+		{
+			String msg = string::tformat(
+				"Part '%s' is not watertight (boundary_edges=%d, non_manifold_edges=%d)",
+				info.name,
+				inv.boundary_edges,
+				inv.non_manifold_edges
+			);
+			push_issue(report, info.name, "", "non_watertight", "error", msg);
+		}
+		if (inv.nan_verts > 0)
+		{
+			String msg = string::tformat("Part '%s' has %d non-finite vertex coordinate(s)", info.name, inv.nan_verts);
+			push_issue(report, info.name, "", "nan_verts", "error", msg);
+		}
+		if (inv.degenerate_faces > 0)
+		{
+			String msg = string::tformat("Part '%s' has %d degenerate face(s)", info.name, inv.degenerate_faces);
+			push_issue(report, info.name, "", "degenerate_faces", "error", msg);
+		}
+		if (inv.volume <= 1e-12)
+		{
+			String msg = string::tformat("Part '%s' has zero or non-positive volume (%.6g)", info.name, inv.volume);
+			push_issue(report, info.name, "", "zero_volume", "error", msg);
+		}
+		if (inv.bounds.valid && !info.supported)
+		{
+			if (inv.bounds.min.y > contact_eps)
+			{
+				String msg = string::tformat(
+					"Part '%s' is floating above ground y=0 (min.y=%.4g)",
+					info.name,
+					inv.bounds.min.y
+				);
+				push_issue(report, info.name, "", "floating", "warning", msg);
+			}
+			else if (vis_count > 1 && any_grounded)
+			{
+				String msg = string::tformat("Part '%s' is disjoint from grounded assembly", info.name);
+				push_issue(report, info.name, "", "disjoint", "warning", msg);
+			}
+		}
+		if (info.has_uvs && info.uv_coverage > 1.05)
+		{
+			String msg = string::tformat(
+				"Part '%s' has overlapping UVs (coverage=%.3f > 1.0)",
+				info.name,
+				info.uv_coverage
+			);
+			push_issue(report, info.name, "", "uv_overlap", "warning", msg);
+		}
+		PolyMesh* sp_mesh = part_meshes[pidx];
+		if (total_area > 0.0)
+		{
+			DenseDetail dense = find_dense_detail(sp_mesh, (double)report.total_tris / total_area);
+			if (dense.pieces > 0 && dense.tris * 5 >= inv.tris)
+			{
+				String msg = string::tformat(
+					"Part '%s': %d small piece(s) use %d of %d tris (up to %.0fx the scene's triangle density); lower their segs or bake the detail into the normal map",
+					info.name,
+					dense.pieces,
+					dense.tris,
+					inv.tris,
+					dense.factor
+				);
+				push_issue(report, info.name, "", "dense_detail", "info", msg);
+			}
+		}
+		foreach (f : sp_mesh.faces)
+		{
+			if (f.count < 3) continue;
+			sz mid = (sz)f.material < scene.materials.len() ? (sz)f.material : 0;
+			if (emissive_checked[mid]) continue;
+			emissive_checked[mid] = true;
+			if (mid < scene.materials.len())
+			{
+				check_emissive_saturation(report, info.name, scene.materials[mid]);
+			}
+		}
+	}
+}
+
+// Emit pairwise assembly issues once per relation touching `part_filter`.
+// Must run inside an active `@pool()`.
+fn void emit_relation_issues(SceneLintReport* report, String part_filter) @local
+{
+	foreach (&rel : report.relations)
+	{
+		if (!lint_name_matches_filter(rel.part_a, part_filter)
+			&& !lint_name_matches_filter(rel.part_b, part_filter))
+		{
+			continue;
+		}
+		switch (rel.kind)
+		{
+			case CONTACT:
+				break;
+			case INTERSECTING:
+				String msg = string::tformat(
+					"Parts '%s' and '%s' intersect (penetration=%.4gm)",
+					rel.part_a,
+					rel.part_b,
+					rel.penetration
+				);
+				push_issue(report, rel.part_a, rel.part_b, "intersecting", "warning", msg);
+			case NEAR_GAP:
+				String msg = string::tformat(
+					"Parts '%s' and '%s' have a small gap (distance=%.4gm)",
+					rel.part_a,
+					rel.part_b,
+					rel.distance
+				);
+				push_issue(report, rel.part_a, rel.part_b, "near_gap", "warning", msg);
+		}
+	}
+}
+
 <*
  Inspect all visible parts and hierarchical groups of `scene` for topology invariants, UV budget,
  pairwise triangle-level contact/intersection/near-gap relations, and ground support.
@@ -1158,7 +1321,7 @@ fn SceneLintReport lint_scene(
 		List {PolyMesh*} part_meshes;
 		part_meshes.tinit(scene.parts.len());
 
-		// 1. Collect visible root parts and world-transformed group leaf meshes.
+		// Collect visible root parts and world-transformed group leaf meshes.
 		foreach (scene_idx, &part : scene.parts)
 		{
 			if (part.hidden) continue;
@@ -1198,187 +1361,27 @@ fn SceneLintReport lint_scene(
 			);
 		}
 
-		sz vis_count = report.parts.len();
-		if (vis_count == 0) return report;
+		if (report.parts.len() == 0) return report;
 
-		// 2. Pairwise narrow-phase classification and adjacency list for BFS support propagation.
-		List {sz}[] adj = alloc::new_array(tmem, List {sz}, vis_count);
-		for (sz i = 0; i < vis_count; i++) adj[i].tinit();
-
-		for (sz i = 0; i < vis_count; i++)
-		{
-			for (sz j = i + 1; j < vis_count; j++)
-			{
-				PairResult pr = classify_pair(
-					col_meshes.get_ref(i),
-					&report.parts.get_ref(i).inv,
-					col_meshes.get_ref(j),
-					&report.parts.get_ref(j).inv,
-					contact_eps,
-					pen_eps,
-					near_gap_eps
-				);
-				if (!pr.related) continue;
-
-				report.relations.push({
-					.part_a = report.parts[i].name.copy(allocator),
-					.part_b = report.parts[j].name.copy(allocator),
-					.kind = pr.kind,
-					.distance = pr.distance,
-					.penetration = pr.penetration,
-				});
-
-				if (pr.kind == CONTACT || pr.kind == INTERSECTING)
-				{
-					adj[i].push(j);
-					adj[j].push(i);
-				}
-			}
-		}
-
-		// 3. BFS from grounded parts over CONTACT and INTERSECTING edges.
-		List {sz} queue;
-		queue.tinit(vis_count);
-		bool any_grounded = false;
-		for (sz i = 0; i < vis_count; i++)
-		{
-			if (report.parts[i].grounded)
-			{
-				any_grounded = true;
-				queue.push(i);
-			}
-		}
-
-		sz head = 0;
-		while (head < queue.len())
-		{
-			sz u = queue[head++];
-			foreach (v : adj[u])
-			{
-				if (report.parts[v].supported) continue;
-				report.parts.get_ref(v).supported = true;
-				queue.push(v);
-			}
-		}
-
-		// 4. Emit per-part issues (filtered by `opts.part_name` when non-empty).
-		bool[] emissive_checked = alloc::new_array(tmem, bool, mat_slots);
-		foreach (pidx, &info : report.parts)
-		{
-			if (!lint_name_matches_filter(info.name, opts.part_name)) continue;
-
-			MeshInvariants inv = info.inv;
-			if (!inv.watertight)
-			{
-				String msg = string::tformat(
-					"Part '%s' is not watertight (boundary_edges=%d, non_manifold_edges=%d)",
-					info.name,
-					inv.boundary_edges,
-					inv.non_manifold_edges
-				);
-				push_issue(&report, info.name, "", "non_watertight", "error", msg);
-			}
-			if (inv.nan_verts > 0)
-			{
-				String msg = string::tformat("Part '%s' has %d non-finite vertex coordinate(s)", info.name, inv.nan_verts);
-				push_issue(&report, info.name, "", "nan_verts", "error", msg);
-			}
-			if (inv.degenerate_faces > 0)
-			{
-				String msg = string::tformat("Part '%s' has %d degenerate face(s)", info.name, inv.degenerate_faces);
-				push_issue(&report, info.name, "", "degenerate_faces", "error", msg);
-			}
-			if (inv.volume <= 1e-12)
-			{
-				String msg = string::tformat("Part '%s' has zero or non-positive volume (%.6g)", info.name, inv.volume);
-				push_issue(&report, info.name, "", "zero_volume", "error", msg);
-			}
-			if (inv.bounds.valid && !info.supported)
-			{
-				if (inv.bounds.min.y > contact_eps)
-				{
-					String msg = string::tformat(
-						"Part '%s' is floating above ground y=0 (min.y=%.4g)",
-						info.name,
-						inv.bounds.min.y
-					);
-					push_issue(&report, info.name, "", "floating", "warning", msg);
-				}
-				else if (vis_count > 1 && any_grounded)
-				{
-					String msg = string::tformat("Part '%s' is disjoint from grounded assembly", info.name);
-					push_issue(&report, info.name, "", "disjoint", "warning", msg);
-				}
-			}
-			if (info.has_uvs && info.uv_coverage > 1.05)
-			{
-				String msg = string::tformat(
-					"Part '%s' has overlapping UVs (coverage=%.3f > 1.0)",
-					info.name,
-					info.uv_coverage
-				);
-				push_issue(&report, info.name, "", "uv_overlap", "warning", msg);
-			}
-			PolyMesh* sp_mesh = part_meshes[pidx];
-			if (total_area > 0.0)
-			{
-				DenseDetail dense = find_dense_detail(sp_mesh, (double)report.total_tris / total_area);
-				if (dense.pieces > 0 && dense.tris * 5 >= inv.tris)
-				{
-					String msg = string::tformat(
-						"Part '%s': %d small piece(s) use %d of %d tris (up to %.0fx the scene's triangle density); lower their segs or bake the detail into the normal map",
-						info.name,
-						dense.pieces,
-						dense.tris,
-						inv.tris,
-						dense.factor
-					);
-					push_issue(&report, info.name, "", "dense_detail", "info", msg);
-				}
-			}
-			foreach (f : sp_mesh.faces)
-			{
-				if (f.count < 3) continue;
-				sz mid = (sz)f.material < scene.materials.len() ? (sz)f.material : 0;
-				if (emissive_checked[mid]) continue;
-				emissive_checked[mid] = true;
-				if (mid < scene.materials.len())
-				{
-					check_emissive_saturation(&report, info.name, scene.materials[mid]);
-				}
-			}
-		}
-
-		// 5. Emit pairwise assembly issues once per pair touching the active filter.
-		foreach (&rel : report.relations)
-		{
-			if (!lint_name_matches_filter(rel.part_a, opts.part_name)
-				&& !lint_name_matches_filter(rel.part_b, opts.part_name))
-			{
-				continue;
-			}
-			switch (rel.kind)
-			{
-				case CONTACT:
-					break;
-				case INTERSECTING:
-					String msg = string::tformat(
-						"Parts '%s' and '%s' intersect (penetration=%.4gm)",
-						rel.part_a,
-						rel.part_b,
-						rel.penetration
-					);
-					push_issue(&report, rel.part_a, rel.part_b, "intersecting", "warning", msg);
-				case NEAR_GAP:
-					String msg = string::tformat(
-						"Parts '%s' and '%s' have a small gap (distance=%.4gm)",
-						rel.part_a,
-						rel.part_b,
-						rel.distance
-					);
-					push_issue(&report, rel.part_a, rel.part_b, "near_gap", "warning", msg);
-			}
-		}
+		bool any_grounded = solve_assembly_support(
+			&report,
+			&col_meshes,
+			contact_eps,
+			pen_eps,
+			near_gap_eps,
+			allocator
+		);
+		emit_part_issues(
+			scene,
+			&report,
+			part_meshes.array_view(),
+			mat_slots,
+			total_area,
+			contact_eps,
+			any_grounded,
+			opts.part_name
+		);
+		emit_relation_issues(&report, opts.part_name);
 	};
 
 	return report;

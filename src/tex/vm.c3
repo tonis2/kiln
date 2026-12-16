@@ -2,10 +2,11 @@
  Zero-allocation typed register bytecode VM runtime for kiln's material node graph.
 
  Evaluates compiled `TexProgram` graphs per texel using a fixed stack-allocated
- `TexVmState` (~2.2 KB) with scalar, color, pattern, and PBR material registers,
- 3D domain-warping position stack, and multi-pass spatial buffer hooks.
- Performs zero heap allocations during `eval` and `eval_spatial_input`, making it
- safe to invoke from multi-threaded scanline texture synthesizers.
+ `TexVmState` (~1.6 KB) with scalar, color, and pattern registers, 3D domain-warping
+ position stack, and multi-pass spatial buffer hooks; PBR material registers live
+ locally inside `TexProgram.eval` so spatial passes skip zeroing them. Performs zero
+ heap allocations during `eval` and `eval_spatial_input`, making it safe to invoke
+ from multi-threaded scanline texture synthesizers.
 *>
 module kiln::tex;
 
@@ -275,8 +276,6 @@ struct TexWarpDesc
 	TexSlopeBlurMode mode;
 	<* Source pattern register index (`0..15`) providing `local_u`, `local_v`, and `cell_id` for `CELL_UV_*`. *>
 	int pat_reg;
-	<* Destination pattern register index (`0..15`) written by `CELL_UV_PATTERN`. *>
-	int dst_preg;
 	<* Base rotation in degrees for `CELL_UV_*`. *>
 	TexExprRef rot_deg;
 	<* Per-cell random rotation spread in degrees for `CELL_UV_*`. *>
@@ -387,7 +386,7 @@ enum SpatialOpKind : char
 	CACHE,
 }
 
-<* Descriptor for one 2D spatial filter pass backing `READ_BUF(out_slot)`. *>
+<* Descriptor for one 2D spatial filter pass backing `READ_BUF(pass_idx)`. *>
 struct TexSpatialPass
 {
 	<* Spatial filter operation. *>
@@ -406,8 +405,6 @@ struct TexSpatialPass
 	float angle;
 	<* Gradient contrast threshold for `EDGE_DETECT` (default `0.15`). *>
 	float threshold;
-	<* Destination slot index inside `EvalCtx.spatial_bufs`. *>
-	uint out_slot;
 }
 
 <* Pipeline stage category stored in `TexProgram.layers`. *>
@@ -554,37 +551,68 @@ struct TexLayer
 *>
 struct DirectTexDesc
 {
-	bool enabled;              // true when direct native-resolution passthrough is active
-	int albedo_img;            // basecolor/albedo image index (`< 0` = constant neutral)
-	bool albedo_has_alpha;     // true when albedo alpha channel represents opacity
-	int normal_img;            // tangent-space normal image index (`< 0` = none)
-	bool normal_flip_y;        // true to invert Y (DirectX -> OpenGL)
-	float normal_strength;     // constant normal scale (`<= 0` -> `1.0`)
-	int orm_img;               // packed ORM image index (`R=AO, G=Rough, B=Metal`, `< 0` = none)
-	int ao_img;                // separate AO image index (`< 0` = none)
-	int ao_chan;               // scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a)
-	int rough_img;             // separate roughness image index (`< 0` = none)
-	int rough_chan;            // scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a)
-	int metal_img;             // separate metallic image index (`< 0` = none)
-	int metal_chan;            // scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a)
-	int height_img;            // height map image index (`< 0` = none)
-	int height_chan;           // scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a)
-	float bump_distance;       // parallax/relief depth in meters (`> 0` emits `CUSTOM_materials_layers`)
-	float bump_strength;       // parallax/relief strength multiplier (default `1.0`)
-	int emissive_img;          // emissive RGB image index (`< 0` = none)
-	float emissive_strength;   // constant emissive strength multiplier (`>= 0`)
-	float rough_factor;        // scalar roughness fallback when no ORM/rough map
-	float metal_factor;        // scalar metallic fallback when no ORM/metal map
-	float ao_factor;           // scalar AO fallback when no ORM/AO map
-	float alpha_override;      // explicit opacity override in `[0, 1]` when `has_alpha_override`
-	bool has_alpha_override;   // true when `load_mat(alpha=...)` overrides albedo alpha
-	bool has_tint;             // true when `load_mat(tint=...)` / `color=` multiplies `baseColorFactor`
-	Vec3f tint_srgb;           // display sRGB tint in `[0, 1]` (default `{ 1, 1, 1 }`)
-	bool albedo_passthrough;   // true when `images[albedo_img].raw_ktx2` can pass through verbatim
-	bool normal_passthrough;   // true when `images[normal_img].raw_ktx2` can pass through verbatim
-	bool orm_passthrough;      // true when `images[orm_img].raw_ktx2` can pass through verbatim
-	bool emissive_passthrough; // true when `images[emissive_img].raw_ktx2` can pass through verbatim
-	bool height_passthrough;   // true when `images[height_img].raw_ktx2` can pass through verbatim
+	<* True when direct native-resolution passthrough is active. *>
+	bool enabled;
+	<* Basecolor/albedo image index (`< 0` = constant neutral). *>
+	int albedo_img;
+	<* True when albedo alpha channel represents opacity. *>
+	bool albedo_has_alpha;
+	<* Tangent-space normal image index (`< 0` = none). *>
+	int normal_img;
+	<* True to invert Y (DirectX green-down -> OpenGL green-up). *>
+	bool normal_flip_y;
+	<* Constant normal scale (`<= 0` -> `1.0`). *>
+	float normal_strength;
+	<* Packed ORM image index (`R=AO, G=Rough, B=Metal`, `< 0` = none). *>
+	int orm_img;
+	<* Separate AO image index (`< 0` = none). *>
+	int ao_img;
+	<* AO scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a). *>
+	int ao_chan;
+	<* Separate roughness image index (`< 0` = none). *>
+	int rough_img;
+	<* Roughness scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a). *>
+	int rough_chan;
+	<* Separate metallic image index (`< 0` = none). *>
+	int metal_img;
+	<* Metallic scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a). *>
+	int metal_chan;
+	<* Height map image index (`< 0` = none). *>
+	int height_img;
+	<* Height scalar channel (`0`=luma, `1`=r, `2`=g, `3`=b, `4`=a). *>
+	int height_chan;
+	<* Parallax/relief depth in meters (`> 0` emits `CUSTOM_materials_layers`). *>
+	float bump_distance;
+	<* Parallax/relief strength multiplier (default `1.0`). *>
+	float bump_strength;
+	<* Emissive RGB image index (`< 0` = none). *>
+	int emissive_img;
+	<* Constant emissive strength multiplier (`>= 0`). *>
+	float emissive_strength;
+	<* Scalar roughness fallback when no ORM/rough map is present. *>
+	float rough_factor;
+	<* Scalar metallic fallback when no ORM/metal map is present. *>
+	float metal_factor;
+	<* Scalar AO fallback when no ORM/AO map is present. *>
+	float ao_factor;
+	<* Explicit opacity override in `[0, 1]` when `has_alpha_override` is true. *>
+	float alpha_override;
+	<* True when `load_mat(alpha=...)` overrides albedo alpha. *>
+	bool has_alpha_override;
+	<* True when `load_mat(tint=...)` / `color=` multiplies `baseColorFactor`. *>
+	bool has_tint;
+	<* Display sRGB tint in `[0, 1]` (default `{ 1, 1, 1 }`). *>
+	Vec3f tint_srgb;
+	<* True when `images[albedo_img].raw_ktx2` can pass through verbatim. *>
+	bool albedo_passthrough;
+	<* True when `images[normal_img].raw_ktx2` can pass through verbatim. *>
+	bool normal_passthrough;
+	<* True when `images[orm_img].raw_ktx2` can pass through verbatim. *>
+	bool orm_passthrough;
+	<* True when `images[emissive_img].raw_ktx2` can pass through verbatim. *>
+	bool emissive_passthrough;
+	<* True when `images[height_img].raw_ktx2` can pass through verbatim. *>
+	bool height_passthrough;
 }
 
 <*
@@ -848,6 +876,11 @@ fn TexProgram tex_program_from_preset(PresetParams params, Allocator allocator =
 	prog.init(allocator);
 	prog.seed = params.seed;
 	prog.is_procedural = true;
+	prog.uses_detail_bump = true;
+	prog.uses_sheen = params.kind.uses_sheen;
+	prog.uses_clearcoat = params.kind.uses_clearcoat;
+	prog.uses_clearcoat_bump = params.kind.uses_clearcoat_bump;
+	prog.uses_anisotropy = params.kind.uses_anisotropy;
 	prog.layers.push({
 		.kind = BASE_PRESET,
 		.preset = params,
@@ -919,6 +952,7 @@ fn TexProgram tex_program_from_flat(mesh::MaterialDef mat, Allocator allocator =
 		prog.ior = mat.ior;
 	}
 	prog.unlit = mat.unlit;
+	prog.double_sided = mat.double_sided;
 	bool has_aniso = mat.anisotropy > 1e-6f;
 	if (has_aniso || math::abs(mat.anisotropy_rotation) > 1e-6f)
 	{
@@ -982,12 +1016,11 @@ fn TexProgram tex_program_from_flat(mesh::MaterialDef mat, Allocator allocator =
 
 // --- Zero-allocation stack-resident VM state & runtime evaluator ---
 
-struct TexVmState @private
+struct TexVmState @local
 {
 	float[TEX_VM_SREG_CAP] sregs;
 	Vec4f[TEX_VM_CREG_CAP] cregs;
 	PatternSample[TEX_VM_PREG_CAP] pregs;
-	PbrSample[TEX_VM_MREG_CAP] mregs;
 	Vec3f[TEX_VM_POS_CAP] pos_stack;
 	int pos_sp;
 	bool local_coords;
@@ -995,6 +1028,30 @@ struct TexVmState @private
 	int sp;
 	Vec4f[TEX_VM_CSTACK_CAP] cstack;
 	int csp;
+}
+
+<* Guard runtime float-to-uint seed casts against NaN/Inf and out-of-range values. *>
+fn uint safe_seed_off(float v) @local @inline
+{
+	if (!math::is_finite(v)) return 0u;
+	return (uint)math::clamp(math::round(v), 0.0f, 1_000_000_000.0f);
+}
+
+<* Guard runtime float-to-int casts against NaN/Inf and clamp to `[lo, hi]`. *>
+fn int safe_round_i(float v, int lo, int hi) @local @inline
+{
+	if (!math::is_finite(v)) return lo;
+	float r = math::round(v);
+	if (r <= (float)lo) return lo;
+	if (r >= (float)hi) return hi;
+	return (int)r;
+}
+
+<* Guard runtime float-to-int floor casts against NaN/Inf and huge magnitudes. *>
+fn int safe_floor_i(float v) @local @inline
+{
+	if (!math::is_finite(v)) return 0;
+	return (int)math::floor(math::clamp(v, -1_000_000_000.0f, 1_000_000_000.0f));
 }
 
 fn float pattern_field_value(PatternSample* p, int field_idx) @local @inline
@@ -1118,16 +1175,17 @@ fn Vec3f compute_cell_uv_pos(TexProgram* prog, TexWarpDesc* d, EvalCtx* ctx, Tex
 	float j_sc = eval_scalar_ref(prog, d.jitter_scale, ctx, vm, 0.0f);
 	float uv_sc = eval_scalar_ref(prog, d.uv_scale, ctx, vm, 1.0f);
 
-	uint cid = (uint)math::round(math::clamp(ps.cell_id, 0.0f, 1.0f) * 16_777_215.0f);
+	float cid_f = math::is_finite(ps.cell_id) ? math::clamp(ps.cell_id, 0.0f, 1.0f) : 0.0f;
+	uint cid = (uint)math::round(cid_f * 16_777_215.0f);
 	int lo = (int)(cid & 0xFFFFu);
 	int hi = (int)(cid >> 16);
 	uint h_seed = prog.seed + (uint)d.seed_bias + 911u;
 
-	float h0 = pat_hash3_f32(lo, hi, 0, h_seed);
-	float h1 = pat_hash3_f32(lo, hi, 1, h_seed);
-	float h2 = pat_hash3_f32(lo, hi, 2, h_seed);
-	float h3 = pat_hash3_f32(lo, hi, 3, h_seed);
-	float h4 = pat_hash3_f32(lo, hi, 4, h_seed);
+	float h0 = kmath::hash3_f32(lo, hi, 0, h_seed);
+	float h1 = kmath::hash3_f32(lo, hi, 1, h_seed);
+	float h2 = kmath::hash3_f32(lo, hi, 2, h_seed);
+	float h3 = kmath::hash3_f32(lo, hi, 3, h_seed);
+	float h4 = kmath::hash3_f32(lo, hi, 4, h_seed);
 
 	float off_u = (h0 * 2.0f - 1.0f) * j_off;
 	float off_v = (h1 * 2.0f - 1.0f) * j_off;
@@ -1144,227 +1202,166 @@ fn Vec3f compute_cell_uv_pos(TexProgram* prog, TexWarpDesc* d, EvalCtx* ctx, Tex
 	return { ru, cell_y, rv };
 }
 
+enum WarpTargetKind : char @local
+{
+	SCALAR,
+	COLOR,
+	PATTERN,
+}
+
+fn void eval_warp_target_at(
+	TexProgram* prog,
+	TexExprRef target,
+	EvalCtx* ctx,
+	TexVmState* vm,
+	Vec3f shifted_p,
+	WarpTargetKind target_kind,
+	bool set_local) @local
+{
+	bool pushed = vm.pos_sp < (int)TEX_VM_POS_CAP - 1;
+	bool prev_local = vm.local_coords;
+	if (pushed)
+	{
+		if (set_local) vm.local_coords = true;
+		vm.pos_stack[++vm.pos_sp] = shifted_p;
+	}
+	defer if (pushed)
+	{
+		vm.pos_sp--;
+		if (set_local) vm.local_coords = prev_local;
+	}
+
+	switch (target_kind)
+	{
+		case SCALAR:
+			float v = eval_scalar_ref(prog, target, ctx, vm, 0.0f);
+			if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = v;
+		case COLOR:
+			Vec4f c = eval_color_ref(prog, target, ctx, vm, { 0, 0, 0, 1 });
+			if (vm.csp < (int)TEX_VM_CSTACK_CAP) vm.cstack[vm.csp++] = c;
+		case PATTERN:
+			if (target.valid && !target.is_const && target.len > 0)
+			{
+				int base_sp = vm.sp;
+				int base_csp = vm.csp;
+				exec_code_slice(prog, prog.code.array_view(), (sz)target.start, (sz)target.len, ctx, vm);
+				vm.sp = base_sp;
+				vm.csp = base_csp;
+			}
+	}
+}
+
+fn void eval_slope_blur(
+	TexProgram* prog,
+	TexWarpDesc* d,
+	EvalCtx* ctx,
+	TexVmState* vm,
+	float intensity,
+	bool is_color) @local
+{
+	Vec3f base_p = vm.pos_stack[vm.pos_sp];
+	bool do_march = vm.pos_sp < (int)TEX_VM_POS_CAP - 1 && math::abs(intensity) > 1e-7f;
+	int steps = math::clamp(d.samples, 1, 8);
+
+	if (!is_color)
+	{
+		float acc = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
+		if (do_march)
+		{
+			Vec3f step_vec = eval_tangent_tetra_grad(prog, d.field_a, ctx, vm, 0.012f) * (intensity / (float)steps);
+			vm.pos_sp++;
+			for (int k = 1; k <= steps; k++)
+			{
+				vm.pos_stack[vm.pos_sp] = base_p + step_vec * (float)k;
+				float samp = eval_scalar_ref(prog, d.target, ctx, vm, acc);
+				switch (d.mode)
+				{
+					case MIN: acc = math::min(acc, samp);
+					case MAX: acc = math::max(acc, samp);
+					case AVG: acc += samp;
+				}
+			}
+			vm.pos_sp--;
+			if (d.mode == AVG) acc /= (float)(steps + 1);
+		}
+		if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = acc;
+		return;
+	}
+
+	Vec4f acc = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
+	if (do_march)
+	{
+		Vec3f step_vec = eval_tangent_tetra_grad(prog, d.field_a, ctx, vm, 0.012f) * (intensity / (float)steps);
+		vm.pos_sp++;
+		for (int k = 1; k <= steps; k++)
+		{
+			vm.pos_stack[vm.pos_sp] = base_p + step_vec * (float)k;
+			Vec4f samp = eval_color_ref(prog, d.target, ctx, vm, acc);
+			switch (d.mode)
+			{
+				case MIN:
+					acc = {
+						math::min(acc.x, samp.x),
+						math::min(acc.y, samp.y),
+						math::min(acc.z, samp.z),
+						math::min(acc.w, samp.w),
+					};
+				case MAX:
+					acc = {
+						math::max(acc.x, samp.x),
+						math::max(acc.y, samp.y),
+						math::max(acc.z, samp.z),
+						math::max(acc.w, samp.w),
+					};
+				case AVG:
+					acc = acc + samp;
+			}
+		}
+		vm.pos_sp--;
+		if (d.mode == AVG) acc = acc * (1.0f / (float)(steps + 1));
+	}
+	if (vm.csp < (int)TEX_VM_CSTACK_CAP) vm.cstack[vm.csp++] = acc;
+}
+
 fn void exec_warp_desc(TexProgram* prog, TexWarpDesc* d, EvalCtx* ctx, TexVmState* vm) @local
 {
 	Vec3f base_p = vm.pos_stack[vm.pos_sp];
-	bool can_push = vm.pos_sp < (int)TEX_VM_POS_CAP - 1;
 	float intensity = d.intensity.valid ? eval_scalar_ref(prog, d.intensity, ctx, vm, 0.05f) : 0.05f;
 
 	switch (d.kind)
 	{
 		case WARP_SCALAR_FIELD:
-			Vec3f g_tan = eval_tangent_tetra_grad(prog, d.field_a, ctx, vm, 0.015f);
-			float out_v;
-			if (can_push)
-			{
-				vm.pos_stack[++vm.pos_sp] = base_p + g_tan * intensity;
-				out_v = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
-				vm.pos_sp--;
-			}
-			else
-			{
-				out_v = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
-			}
-			if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = out_v;
-
 		case WARP_COLOR_SCALAR:
 			Vec3f g_tan = eval_tangent_tetra_grad(prog, d.field_a, ctx, vm, 0.015f);
-			Vec4f out_c;
-			if (can_push)
-			{
-				vm.pos_stack[++vm.pos_sp] = base_p + g_tan * intensity;
-				out_c = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
-				vm.pos_sp--;
-			}
-			else
-			{
-				out_c = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
-			}
-			if (vm.csp < (int)TEX_VM_CSTACK_CAP) vm.cstack[vm.csp++] = out_c;
+			eval_warp_target_at(prog, d.target, ctx, vm, base_p + g_tan * intensity,
+				d.kind == WARP_SCALAR_FIELD ? SCALAR : COLOR, set_local: false);
 
 		case WARP_VEC3_FIELD:
-			float dx = eval_scalar_ref(prog, d.field_a, ctx, vm, 0.0f);
-			float dy = eval_scalar_ref(prog, d.field_b, ctx, vm, 0.0f);
-			float dz = eval_scalar_ref(prog, d.field_c, ctx, vm, 0.0f);
-			float out_v;
-			if (can_push)
-			{
-				vm.pos_stack[++vm.pos_sp] = base_p + (Vec3f){ dx, dy, dz } * intensity;
-				out_v = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
-				vm.pos_sp--;
-			}
-			else
-			{
-				out_v = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
-			}
-			if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = out_v;
-
 		case WARP_COLOR_VEC3:
 			float dx = eval_scalar_ref(prog, d.field_a, ctx, vm, 0.0f);
 			float dy = eval_scalar_ref(prog, d.field_b, ctx, vm, 0.0f);
 			float dz = eval_scalar_ref(prog, d.field_c, ctx, vm, 0.0f);
-			Vec4f out_c;
-			if (can_push)
-			{
-				vm.pos_stack[++vm.pos_sp] = base_p + (Vec3f){ dx, dy, dz } * intensity;
-				out_c = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
-				vm.pos_sp--;
-			}
-			else
-			{
-				out_c = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
-			}
-			if (vm.csp < (int)TEX_VM_CSTACK_CAP) vm.cstack[vm.csp++] = out_c;
+			eval_warp_target_at(prog, d.target, ctx, vm, base_p + (Vec3f){ dx, dy, dz } * intensity,
+				d.kind == WARP_VEC3_FIELD ? SCALAR : COLOR, set_local: false);
 
 		case DIR_WARP_SCALAR:
-			float w = eval_scalar_ref(prog, d.field_a, ctx, vm, 0.0f);
-			float out_v;
-			if (can_push)
-			{
-				vm.pos_stack[++vm.pos_sp] = base_p + d.dir * (w * intensity);
-				out_v = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
-				vm.pos_sp--;
-			}
-			else
-			{
-				out_v = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
-			}
-			if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = out_v;
-
 		case DIR_WARP_COLOR:
 			float w = eval_scalar_ref(prog, d.field_a, ctx, vm, 0.0f);
-			Vec4f out_c;
-			if (can_push)
-			{
-				vm.pos_stack[++vm.pos_sp] = base_p + d.dir * (w * intensity);
-				out_c = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
-				vm.pos_sp--;
-			}
-			else
-			{
-				out_c = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
-			}
-			if (vm.csp < (int)TEX_VM_CSTACK_CAP) vm.cstack[vm.csp++] = out_c;
+			eval_warp_target_at(prog, d.target, ctx, vm, base_p + d.dir * (w * intensity),
+				d.kind == DIR_WARP_SCALAR ? SCALAR : COLOR, set_local: false);
 
 		case SLOPE_BLUR_SCALAR:
-			int steps = math::clamp(d.samples, 1, 8);
-			float acc = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
-			if (can_push && math::abs(intensity) > 1e-7f)
-			{
-				Vec3f g_tan = eval_tangent_tetra_grad(prog, d.field_a, ctx, vm, 0.012f);
-				Vec3f step_vec = g_tan * (intensity / (float)steps);
-				vm.pos_sp++;
-				for (int k = 1; k <= steps; k++)
-				{
-					vm.pos_stack[vm.pos_sp] = base_p + step_vec * (float)k;
-					float samp = eval_scalar_ref(prog, d.target, ctx, vm, acc);
-					switch (d.mode)
-					{
-						case MIN: acc = math::min(acc, samp);
-						case MAX: acc = math::max(acc, samp);
-						case AVG: acc += samp;
-					}
-				}
-				vm.pos_sp--;
-				if (d.mode == AVG) acc /= (float)(steps + 1);
-			}
-			if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = acc;
+			eval_slope_blur(prog, d, ctx, vm, intensity, is_color: false);
 
 		case SLOPE_BLUR_COLOR:
-			int steps = math::clamp(d.samples, 1, 8);
-			Vec4f acc = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
-			if (can_push && math::abs(intensity) > 1e-7f)
-			{
-				Vec3f g_tan = eval_tangent_tetra_grad(prog, d.field_a, ctx, vm, 0.012f);
-				Vec3f step_vec = g_tan * (intensity / (float)steps);
-				vm.pos_sp++;
-				for (int k = 1; k <= steps; k++)
-				{
-					vm.pos_stack[vm.pos_sp] = base_p + step_vec * (float)k;
-					Vec4f samp = eval_color_ref(prog, d.target, ctx, vm, acc);
-					switch (d.mode)
-					{
-						case MIN:
-							acc = {
-								math::min(acc.x, samp.x),
-								math::min(acc.y, samp.y),
-								math::min(acc.z, samp.z),
-								math::min(acc.w, samp.w),
-							};
-						case MAX:
-							acc = {
-								math::max(acc.x, samp.x),
-								math::max(acc.y, samp.y),
-								math::max(acc.z, samp.z),
-								math::max(acc.w, samp.w),
-							};
-						case AVG:
-							acc = acc + samp;
-					}
-				}
-				vm.pos_sp--;
-				if (d.mode == AVG) acc = acc * (1.0f / (float)(steps + 1));
-			}
-			if (vm.csp < (int)TEX_VM_CSTACK_CAP) vm.cstack[vm.csp++] = acc;
+			eval_slope_blur(prog, d, ctx, vm, intensity, is_color: true);
 
 		case CELL_UV_SCALAR:
-			Vec3f local_p = compute_cell_uv_pos(prog, d, ctx, vm);
-			float out_v;
-			if (can_push)
-			{
-				bool prev_local = vm.local_coords;
-				vm.local_coords = true;
-				vm.pos_stack[++vm.pos_sp] = local_p;
-				out_v = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
-				vm.pos_sp--;
-				vm.local_coords = prev_local;
-			}
-			else
-			{
-				out_v = eval_scalar_ref(prog, d.target, ctx, vm, 0.0f);
-			}
-			if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = out_v;
-
 		case CELL_UV_COLOR:
-			Vec3f local_p = compute_cell_uv_pos(prog, d, ctx, vm);
-			Vec4f out_c;
-			if (can_push)
-			{
-				bool prev_local = vm.local_coords;
-				vm.local_coords = true;
-				vm.pos_stack[++vm.pos_sp] = local_p;
-				out_c = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
-				vm.pos_sp--;
-				vm.local_coords = prev_local;
-			}
-			else
-			{
-				out_c = eval_color_ref(prog, d.target, ctx, vm, { 0, 0, 0, 1 });
-			}
-			if (vm.csp < (int)TEX_VM_CSTACK_CAP) vm.cstack[vm.csp++] = out_c;
-
 		case CELL_UV_PATTERN:
 			Vec3f local_p = compute_cell_uv_pos(prog, d, ctx, vm);
-			if (d.target.valid && !d.target.is_const && d.target.len > 0)
-			{
-				int base_sp = vm.sp;
-				int base_csp = vm.csp;
-				if (can_push)
-				{
-					bool prev_local = vm.local_coords;
-					vm.local_coords = true;
-					vm.pos_stack[++vm.pos_sp] = local_p;
-					exec_code_slice(prog, prog.code.array_view(), (sz)d.target.start, (sz)d.target.len, ctx, vm);
-					vm.pos_sp--;
-					vm.local_coords = prev_local;
-				}
-				else
-				{
-					exec_code_slice(prog, prog.code.array_view(), (sz)d.target.start, (sz)d.target.len, ctx, vm);
-				}
-				vm.sp = base_sp;
-				vm.csp = base_csp;
-			}
+			WarpTargetKind tk = d.kind == CELL_UV_SCALAR ? SCALAR : (d.kind == CELL_UV_COLOR ? COLOR : PATTERN);
+			eval_warp_target_at(prog, d.target, ctx, vm, local_p, tk, set_local: true);
 	}
 }
 
@@ -1378,20 +1375,14 @@ fn void exec_scatter_layer(
 	float v,
 	int per_x,
 	int per_y,
-	bool periodic,
-	float scale,
-	float pos_jitter,
-	float rot_deg,
-	float rot_jitter,
-	float scale_jitter,
-	float vary,
-	float density,
+	ScatterParams* sp,
 	uint layer_seed) @local
 {
 	if (vm.pos_sp >= (int)TEX_VM_POS_CAP - 1) return;
+	if (!math::is_finite(u) || !math::is_finite(v)) return;
 
-	int ix = (int)math::floor(u);
-	int iy = (int)math::floor(v);
+	int ix = safe_floor_i(u);
+	int iy = safe_floor_i(v);
 	bool prev_local = vm.local_coords;
 	vm.local_coords = true;
 	vm.pos_sp++;
@@ -1400,10 +1391,7 @@ fn void exec_scatter_layer(
 	{
 		for (int dx = -1; dx <= 1; dx++)
 		{
-			ScatterCellXform xf = eval_scatter_cell(
-				u, v, ix + dx, iy + dy, per_x, per_y, periodic,
-				scale, pos_jitter, rot_deg, rot_jitter, scale_jitter,
-				vary, density, layer_seed);
+			ScatterCellXform xf = eval_scatter_cell_params(u, v, ix + dx, iy + dy, per_x, per_y, sp, layer_seed);
 			if (!xf.active) continue;
 
 			vm.pos_stack[vm.pos_sp] = { xf.local_uv.x, xf.cell_id * 17.3f, xf.local_uv.y };
@@ -1441,16 +1429,18 @@ fn PatternSample exec_scatter_desc(
 	float cols = eval_scalar_ref(prog, desc.cols, ctx, vm, desc.is_splatter ? 6.0f : 4.0f);
 	float rows = desc.is_splatter ? cols : eval_scalar_ref(prog, desc.rows, ctx, vm, 4.0f);
 	int layers = desc.is_splatter
-		? math::clamp((int)math::round(eval_scalar_ref(prog, desc.layers, ctx, vm, 3.0f)), 1, 8)
+		? safe_round_i(eval_scalar_ref(prog, desc.layers, ctx, vm, 3.0f), 1, 8)
 		: 1;
-	float density = desc.is_splatter ? eval_scalar_ref(prog, desc.density, ctx, vm, 0.65f) : 1.0f;
-	float scale = eval_scalar_ref(prog, desc.scale, ctx, vm, desc.is_splatter ? 0.65f : 0.7f);
-	float pos_jitter = desc.is_splatter ? 0.45f : eval_scalar_ref(prog, desc.pos_jitter, ctx, vm, 0.15f);
-	float rot_deg = eval_scalar_ref(prog, desc.rot_deg, ctx, vm, 0.0f);
-	float rot_jitter = eval_scalar_ref(prog, desc.rot_jitter, ctx, vm, desc.is_splatter ? 180.0f : 0.0f);
-	float scale_jitter = eval_scalar_ref(prog, desc.scale_jitter, ctx, vm, desc.is_splatter ? 0.35f : 0.15f);
-	float vary = eval_scalar_ref(prog, desc.vary, ctx, vm, desc.is_splatter ? 0.35f : 0.25f);
-	uint s_off = (uint)math::max(0.0f, math::round(eval_scalar_ref(prog, desc.seed_off, ctx, vm, 0.0f)));
+	ScatterParams sp = {
+		.scale = eval_scalar_ref(prog, desc.scale, ctx, vm, desc.is_splatter ? 0.65f : 0.7f),
+		.pos_jitter = desc.is_splatter ? 0.45f : eval_scalar_ref(prog, desc.pos_jitter, ctx, vm, 0.15f),
+		.rot_deg = eval_scalar_ref(prog, desc.rot_deg, ctx, vm, 0.0f),
+		.rot_jitter = eval_scalar_ref(prog, desc.rot_jitter, ctx, vm, desc.is_splatter ? 180.0f : 0.0f),
+		.scale_jitter = eval_scalar_ref(prog, desc.scale_jitter, ctx, vm, desc.is_splatter ? 0.35f : 0.15f),
+		.vary = eval_scalar_ref(prog, desc.vary, ctx, vm, desc.is_splatter ? 0.35f : 0.25f),
+		.density = desc.is_splatter ? eval_scalar_ref(prog, desc.density, ctx, vm, 0.65f) : 1.0f,
+	};
+	uint s_off = safe_seed_off(eval_scalar_ref(prog, desc.seed_off, ctx, vm, 0.0f));
 	uint pat_seed = prog.seed + s_off + (uint)desc.seed_bias;
 
 	if (eff_tile)
@@ -1462,9 +1452,7 @@ fn PatternSample exec_scatter_desc(
 			int per_y = kmath::snap_period(rows);
 			float u = kmath::fract_f(cur_pos.x) * (float)per_x;
 			float v = kmath::fract_f(cur_pos.z) * (float)per_y;
-			exec_scatter_layer(
-				prog, desc, &acc, ctx, vm, u, v, per_x, per_y, true,
-				scale, pos_jitter, rot_deg, rot_jitter, scale_jitter, vary, 1.0f, pat_seed + 3571u);
+			exec_scatter_layer(prog, desc, &acc, ctx, vm, u, v, per_x, per_y, &sp, pat_seed + SCATTER_PLANE_SEED_STEP);
 		}
 		else
 		{
@@ -1474,14 +1462,11 @@ fn PatternSample exec_scatter_desc(
 			float uz = kmath::fract_f(cur_pos.z);
 			for (int li = 0; li < layers; li++)
 			{
-				float off_x = pat_hash3_f32(li, 0, 1, pat_seed + 509u);
-				float off_y = pat_hash3_f32(0, li, 1, pat_seed + 563u);
-				float lu = kmath::fract_f(ux + off_x) * fper;
-				float lv = kmath::fract_f(uz + off_y) * fper;
-				uint layer_seed = pat_seed + (uint)li * 9973u + 3571u;
-				exec_scatter_layer(
-					prog, desc, &acc, ctx, vm, lu, lv, per, per, true,
-					scale, 0.45f, rot_deg, rot_jitter, scale_jitter, vary, density, layer_seed);
+				Vec2f off = scatter_layer_offset(li, 1, pat_seed);
+				float lu = kmath::fract_f(ux + off.x) * fper;
+				float lv = kmath::fract_f(uz + off.y) * fper;
+				uint layer_seed = pat_seed + (uint)li * SCATTER_LAYER_SEED_STEP + SCATTER_PLANE_SEED_STEP;
+				exec_scatter_layer(prog, desc, &acc, ctx, vm, lu, lv, per, per, &sp, layer_seed);
 			}
 		}
 		return acc;
@@ -1489,7 +1474,7 @@ fn PatternSample exec_scatter_desc(
 
 	float cf = math::max(cols, 1e-4f);
 	float rf = math::max(rows, 1e-4f);
-	Vec3f w = pat_triplanar_weights(ctx.normal);
+	Vec3f w = triplanar_weights(ctx.normal);
 	bool has_x = w.x > 1e-5f;
 	bool has_y = w.y > 1e-5f;
 	bool has_z = w.z > 1e-5f;
@@ -1499,24 +1484,9 @@ fn PatternSample exec_scatter_desc(
 	PatternSample sz_sample;
 	if (!desc.is_splatter)
 	{
-		if (has_x)
-		{
-			exec_scatter_layer(
-				prog, desc, &sx, ctx, vm, cur_pos.z * cf, cur_pos.y * rf, 0, 0, false,
-				scale, pos_jitter, rot_deg, rot_jitter, scale_jitter, vary, 1.0f, pat_seed);
-		}
-		if (has_y)
-		{
-			exec_scatter_layer(
-				prog, desc, &sy, ctx, vm, cur_pos.x * cf, cur_pos.z * rf, 0, 0, false,
-				scale, pos_jitter, rot_deg, rot_jitter, scale_jitter, vary, 1.0f, pat_seed + 3571u);
-		}
-		if (has_z)
-		{
-			exec_scatter_layer(
-				prog, desc, &sz_sample, ctx, vm, cur_pos.x * cf, cur_pos.y * rf, 0, 0, false,
-				scale, pos_jitter, rot_deg, rot_jitter, scale_jitter, vary, 1.0f, pat_seed + 7142u);
-		}
+		if (has_x) exec_scatter_layer(prog, desc, &sx, ctx, vm, cur_pos.z * cf, cur_pos.y * rf, 0, 0, &sp, pat_seed);
+		if (has_y) exec_scatter_layer(prog, desc, &sy, ctx, vm, cur_pos.x * cf, cur_pos.z * rf, 0, 0, &sp, pat_seed + SCATTER_PLANE_SEED_STEP);
+		if (has_z) exec_scatter_layer(prog, desc, &sz_sample, ctx, vm, cur_pos.x * cf, cur_pos.y * rf, 0, 0, &sp, pat_seed + 2u * SCATTER_PLANE_SEED_STEP);
 	}
 	else
 	{
@@ -1525,29 +1495,21 @@ fn PatternSample exec_scatter_desc(
 		float pz = cur_pos.z * cf;
 		for (int li = 0; li < layers; li++)
 		{
+			uint base_ls = pat_seed + (uint)li * SCATTER_LAYER_SEED_STEP;
 			if (has_x)
 			{
-				float ox = pat_hash3_f32(li, 0, 0, pat_seed + 509u);
-				float oy = pat_hash3_f32(0, li, 0, pat_seed + 563u);
-				exec_scatter_layer(
-					prog, desc, &sx, ctx, vm, pz + ox, py + oy, 0, 0, false,
-					scale, 0.45f, rot_deg, rot_jitter, scale_jitter, vary, density, pat_seed + (uint)li * 9973u);
+				Vec2f off = scatter_layer_offset(li, 0, pat_seed);
+				exec_scatter_layer(prog, desc, &sx, ctx, vm, pz + off.x, py + off.y, 0, 0, &sp, base_ls);
 			}
 			if (has_y)
 			{
-				float ox = pat_hash3_f32(li, 0, 1, pat_seed + 509u);
-				float oy = pat_hash3_f32(0, li, 1, pat_seed + 563u);
-				exec_scatter_layer(
-					prog, desc, &sy, ctx, vm, px + ox, pz + oy, 0, 0, false,
-					scale, 0.45f, rot_deg, rot_jitter, scale_jitter, vary, density, pat_seed + (uint)li * 9973u + 3571u);
+				Vec2f off = scatter_layer_offset(li, 1, pat_seed);
+				exec_scatter_layer(prog, desc, &sy, ctx, vm, px + off.x, pz + off.y, 0, 0, &sp, base_ls + SCATTER_PLANE_SEED_STEP);
 			}
 			if (has_z)
 			{
-				float ox = pat_hash3_f32(li, 0, 2, pat_seed + 509u);
-				float oy = pat_hash3_f32(0, li, 2, pat_seed + 563u);
-				exec_scatter_layer(
-					prog, desc, &sz_sample, ctx, vm, px + ox, py + oy, 0, 0, false,
-					scale, 0.45f, rot_deg, rot_jitter, scale_jitter, vary, density, pat_seed + (uint)li * 9973u + 7142u);
+				Vec2f off = scatter_layer_offset(li, 2, pat_seed);
+				exec_scatter_layer(prog, desc, &sz_sample, ctx, vm, px + off.x, py + off.y, 0, 0, &sp, base_ls + 2u * SCATTER_PLANE_SEED_STEP);
 			}
 		}
 	}
@@ -1833,7 +1795,7 @@ fn Vec4f eval_decal_color(
 	return eval_decal_hit_color(prog, d, &hit, ctx, vm);
 }
 
-fn Vec3f decal_normal_to_tangent_space(Vec3f dn, Vec3f surf_n_raw, DecalProjHit* hit) @local @inline
+fn Vec3f decal_normal_to_tangent_space(Vec3f dn, Vec3f surf_n_raw, Vec4f surf_tan, DecalProjHit* hit) @local @inline
 {
 	Vec3f orig_n = kmath::vec3f_safe_norm(surf_n_raw);
 	if (orig_n.dot(orig_n) < 0.5f) orig_n = hit.front;
@@ -1854,12 +1816,29 @@ fn Vec3f decal_normal_to_tangent_space(Vec3f dn, Vec3f surf_n_raw, DecalProjHit*
 	if (n_world.dot(n_world) < 0.5f) n_world = n_mir;
 	if (hit.flipped_x) n_world.x = -n_world.x;
 
-	Vec3f ref_up = math::abs(orig_n.y) < 0.99f ? (Vec3f){ 0.0f, 1.0f, 0.0f } : (Vec3f){ 1.0f, 0.0f, 0.0f };
-	Vec3f t_ref = kmath::vec3f_safe_norm(ref_up.cross(orig_n));
-	if (t_ref.dot(t_ref) < 0.5f) t_ref = { 1.0f, 0.0f, 0.0f };
-	Vec3f b_ref = kmath::vec3f_safe_norm(orig_n.cross(t_ref));
+	// Encode into the mesh's MikkTSpace tangent frame when available; fall back to a synthetic frame standalone.
+	Vec3f t_frame;
+	Vec3f b_frame;
+	Vec3f t_xyz = { surf_tan.x, surf_tan.y, surf_tan.z };
+	if (t_xyz.dot(t_xyz) > 0.25f)
+	{
+		Vec3f t_ortho = kmath::vec3f_safe_norm(t_xyz - orig_n * t_xyz.dot(orig_n));
+		if (t_ortho.dot(t_ortho) >= 0.5f)
+		{
+			t_frame = t_ortho;
+			float b_sign = surf_tan.w < 0.0f ? -1.0f : 1.0f;
+			b_frame = kmath::vec3f_safe_norm(orig_n.cross(t_frame) * b_sign);
+		}
+	}
+	if (t_frame.dot(t_frame) < 0.5f)
+	{
+		Vec3f ref_up = math::abs(orig_n.y) < 0.99f ? (Vec3f){ 0.0f, 1.0f, 0.0f } : (Vec3f){ 1.0f, 0.0f, 0.0f };
+		t_frame = kmath::vec3f_safe_norm(ref_up.cross(orig_n));
+		if (t_frame.dot(t_frame) < 0.5f) t_frame = { 1.0f, 0.0f, 0.0f };
+		b_frame = kmath::vec3f_safe_norm(orig_n.cross(t_frame));
+	}
 
-	Vec3f tn = { n_world.dot(t_ref), n_world.dot(b_ref), math::max(0.05f, n_world.dot(orig_n)) };
+	Vec3f tn = { n_world.dot(t_frame), n_world.dot(b_frame), math::max(0.05f, n_world.dot(orig_n)) };
 	tn = kmath::vec3f_safe_norm(tn);
 	if (tn.dot(tn) < 0.5f) return { 0.0f, 0.0f, 1.0f };
 	return tn;
@@ -1867,29 +1846,12 @@ fn Vec3f decal_normal_to_tangent_space(Vec3f dn, Vec3f surf_n_raw, DecalProjHit*
 
 fn float sample_spatial_buf_bilinear(float[] buf, uint w, uint h, float u, float v) @local @inline
 {
+	if (!math::is_finite(u) || !math::is_finite(v)) return 0.0f;
 	float fx = kmath::fract_f(u) * (float)w - 0.5f;
 	float fy = kmath::fract_f(v) * (float)h - 0.5f;
-	int iw = (int)w;
-	int ih = (int)h;
-	int x0 = (int)math::floor(fx);
-	int y0 = (int)math::floor(fy);
-	float tx = fx - (float)x0;
-	float ty = fy - (float)y0;
-	int ix0 = kmath::wrap_period_i(x0, iw);
-	int iy0 = kmath::wrap_period_i(y0, ih);
-	int ix1 = kmath::wrap_period_i(x0 + 1, iw);
-	int iy1 = kmath::wrap_period_i(y0 + 1, ih);
-
-	sz r0 = (sz)iy0 * (sz)w;
-	sz r1 = (sz)iy1 * (sz)w;
-	float v00 = buf[r0 + (sz)ix0];
-	float v10 = buf[r0 + (sz)ix1];
-	float v01 = buf[r1 + (sz)ix0];
-	float v11 = buf[r1 + (sz)ix1];
-
-	float top = v00 + (v10 - v00) * tx;
-	float bot = v01 + (v11 - v01) * tx;
-	return top + (bot - top) * ty;
+	int x0 = safe_floor_i(fx);
+	int y0 = safe_floor_i(fy);
+	return sample_tile_bilinear_offset(buf, w, h, 0u, 0u, x0, y0, fx - (float)x0, fy - (float)y0);
 }
 
 fn float eval_spatial_fallback(TexProgram* prog, TexSpatialPass* spass, EvalCtx* ctx, TexVmState* vm) @local
@@ -1954,25 +1916,406 @@ fn float eval_spatial_fallback(TexProgram* prog, TexSpatialPass* spass, EvalCtx*
 	}
 }
 
+fn void store_pattern_result(TexVmState* vm, PatternSample pat, int reg_target, int field_idx) @local @inline
+{
+	if (reg_target >= 0 && reg_target < (int)TEX_VM_PREG_CAP)
+	{
+		vm.pregs[reg_target] = pat;
+	}
+	else if (vm.sp < (int)TEX_VM_STACK_CAP)
+	{
+		vm.sstack[vm.sp++] = pattern_field_value(&pat, field_idx);
+	}
+}
+
+fn Vec2f sdf2d_coord(Vec3f cur_pos, bool local_coords) @local @inline
+{
+	return local_coords
+		? (Vec2f){ cur_pos.x, cur_pos.z }
+		: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
+}
+
+fn void exec_pattern_op(
+	TexProgram* prog,
+	TexExprOp ins,
+	Vec3f cur_pos,
+	uint seed,
+	EvalCtx* ctx,
+	TexVmState* vm,
+	bool eff_tile) @local
+{
+	switch (ins.op)
+	{
+		case EVAL_TILE_GRID:
+			if (vm.sp < 7) return;
+			vm.sp -= 7;
+			int b = vm.sp;
+			uint pat_seed = seed + safe_seed_off(vm.sstack[b + 6]) + (uint)(ins.aux >> 3);
+			PatternSample pat = eff_tile
+				? tile_grid_tile(
+					cur_pos,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+					vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5],
+					pat_seed)
+				: tile_grid3(
+					cur_pos, ctx.normal,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+					vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5],
+					pat_seed);
+			store_pattern_result(vm, pat, ins.target, ins.aux & 7);
+
+		case EVAL_VORONOI:
+			if (vm.sp < 5) return;
+			vm.sp -= 5;
+			int b = vm.sp;
+			uint pat_seed = seed + safe_seed_off(vm.sstack[b + 4]) + (uint)(ins.aux >> 3);
+			PatternSample pat = eff_tile
+				? voronoi_tile(
+					cur_pos,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+					pat_seed)
+				: voronoi3(
+					cur_pos,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+					pat_seed);
+			store_pattern_result(vm, pat, ins.target, ins.aux & 7);
+
+		case EVAL_PLANKS:
+			if (vm.sp < 8) return;
+			vm.sp -= 8;
+			int b = vm.sp;
+			uint pat_seed = seed + safe_seed_off(vm.sstack[b + 7]) + (uint)(ins.aux >> 3);
+			PatternSample pat = eff_tile
+				? planks_tile(
+					cur_pos,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+					vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
+					pat_seed)
+				: planks3(
+					cur_pos, ctx.normal,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+					vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
+					pat_seed);
+			store_pattern_result(vm, pat, ins.target, ins.aux & 7);
+
+		case EVAL_CRACKS:
+			if (vm.sp < 6) return;
+			vm.sp -= 6;
+			int b = vm.sp;
+			uint pat_seed = seed + safe_seed_off(vm.sstack[b + 5]) + (uint)(ins.aux >> 3);
+			int oct = safe_round_i(vm.sstack[b + 4], 1, 8);
+			PatternSample pat = eff_tile
+				? cracks_tile(
+					cur_pos,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+					vm.sstack[b + 3], oct, pat_seed)
+				: cracks3(
+					cur_pos,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+					vm.sstack[b + 3], oct, pat_seed);
+			store_pattern_result(vm, pat, ins.target, ins.aux & 7);
+
+		case EVAL_WOOD_GRAIN:
+			if (vm.sp < 5) return;
+			vm.sp -= 5;
+			int b = vm.sp;
+			uint pat_seed = seed + safe_seed_off(vm.sstack[b + 4]) + (uint)(ins.aux >> 3);
+			Vec4f wg = eff_tile
+				? kmath::wood_grain3_tile(
+					cur_pos,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+					pat_seed)
+				: kmath::wood_grain3(
+					cur_pos,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+					pat_seed);
+			PatternSample pat = {
+				.height = wg.y,
+				.mask = wg.z,
+				.cell_id = wg.x,
+				.edge_dist = wg.w,
+				.tilt = (wg.x - 0.5f) * 2.0f,
+				.local_u = kmath::fract_f(cur_pos.x),
+				.local_v = kmath::fract_f(cur_pos.z),
+			};
+			store_pattern_result(vm, pat, ins.target, ins.aux & 7);
+
+		case EVAL_UNEVEN_BRICKS:
+			if (vm.sp < 8) return;
+			vm.sp -= 8;
+			int b = vm.sp;
+			uint pat_seed = seed + safe_seed_off(vm.sstack[b + 7]) + (uint)(ins.aux >> 3);
+			PatternSample pat = eff_tile
+				? uneven_bricks_tile(
+					cur_pos,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+					vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
+					pat_seed)
+				: uneven_bricks3(
+					cur_pos, ctx.normal,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+					vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
+					pat_seed);
+			store_pattern_result(vm, pat, ins.target, ins.aux & 7);
+
+		case EVAL_WEAVE_GRID:
+			if (vm.sp < 6) return;
+			vm.sp -= 6;
+			int b = vm.sp;
+			uint pat_seed = seed + safe_seed_off(vm.sstack[b + 5]) + (uint)(ins.aux >> 3);
+			int stitch = safe_round_i(vm.sstack[b + 2], 1, 4);
+			PatternSample pat = eff_tile
+				? weave_grid_tile(
+					cur_pos,
+					vm.sstack[b + 0], vm.sstack[b + 1], stitch,
+					vm.sstack[b + 3], vm.sstack[b + 4],
+					pat_seed)
+				: weave_grid3(
+					cur_pos, ctx.normal,
+					vm.sstack[b + 0], vm.sstack[b + 1], stitch,
+					vm.sstack[b + 3], vm.sstack[b + 4],
+					pat_seed);
+			store_pattern_result(vm, pat, ins.target, ins.aux & 7);
+
+		case EVAL_TILER:
+			if (vm.sp < 10) return;
+			vm.sp -= 10;
+			int b = vm.sp;
+			uint pat_seed = seed + safe_seed_off(vm.sstack[b + 9]) + (uint)(ins.aux >> 7);
+			StampShape shape = StampShape::from_ordinal(math::clamp((ins.aux >> 3) & 15, 0, (int)StampShape::len - 1));
+			PatternSample pat = eff_tile
+				? tiler_tile(
+					cur_pos, shape,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+					vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
+					vm.sstack[b + 8], pat_seed)
+				: tiler3(
+					cur_pos, ctx.normal, shape,
+					vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+					vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
+					vm.sstack[b + 8], pat_seed);
+			store_pattern_result(vm, pat, ins.target, ins.aux & 7);
+
+		case EVAL_SPLATTER:
+			if (vm.sp < 10) return;
+			vm.sp -= 10;
+			int b = vm.sp;
+			uint pat_seed = seed + safe_seed_off(vm.sstack[b + 9]) + (uint)(ins.aux >> 7);
+			StampShape shape = StampShape::from_ordinal(math::clamp((ins.aux >> 3) & 15, 0, (int)StampShape::len - 1));
+			int layers = safe_round_i(vm.sstack[b + 1], 1, 8);
+			PatternSample pat = eff_tile
+				? splatter_tile(
+					cur_pos, shape,
+					vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
+					vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
+					vm.sstack[b + 8], pat_seed)
+				: splatter3(
+					cur_pos, ctx.normal, shape,
+					vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
+					vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
+					vm.sstack[b + 8], pat_seed);
+			store_pattern_result(vm, pat, ins.target, ins.aux & 7);
+
+		case EVAL_SCATTER:
+			TexScatterDesc[] scatters = prog.scatters.array_view();
+			if (ins.target < 0 || (sz)ins.target >= scatters.len) return;
+			PatternSample pat = exec_scatter_desc(prog, &scatters[ins.target], ctx, vm, eff_tile);
+			if (ins.aux >= 0 && ins.aux < (int)TEX_VM_PREG_CAP)
+			{
+				vm.pregs[ins.aux] = pat;
+			}
+			else if (ins.aux < 0 && vm.sp < (int)TEX_VM_STACK_CAP)
+			{
+				vm.sstack[vm.sp++] = pattern_field_value(&pat, -(ins.aux + 1));
+			}
+
+		default:
+			return;
+	}
+}
+
+fn void exec_noise_op(
+	TexExprOp ins,
+	Vec3f cur_pos,
+	uint seed,
+	TexVmState* vm,
+	bool eff_tile) @local
+{
+	switch (ins.op)
+	{
+		case NOISE_PERLIN:
+			if (vm.sp < 2) return;
+			vm.sp--;
+			uint s = seed + safe_seed_off(vm.sstack[vm.sp]) + (uint)ins.aux;
+			float sc = vm.sstack[vm.sp - 1];
+			vm.sstack[vm.sp - 1] = eff_tile
+				? kmath::perlin3_01_tile(cur_pos, sc, s)
+				: kmath::perlin3_01(cur_pos * sc, s);
+
+		case NOISE_FBM:
+			if (vm.sp < 3) return;
+			vm.sp -= 2;
+			uint s = seed + safe_seed_off(vm.sstack[vm.sp + 1]) + (uint)ins.aux;
+			float sc = vm.sstack[vm.sp - 1];
+			int oct = safe_round_i(vm.sstack[vm.sp], 1, 8);
+			vm.sstack[vm.sp - 1] = eff_tile
+				? kmath::fbm3_tile(cur_pos, sc, oct, s)
+				: kmath::fbm3(cur_pos * sc, oct, s);
+
+		case NOISE_RIDGED:
+			if (vm.sp < 3) return;
+			vm.sp -= 2;
+			uint s = seed + safe_seed_off(vm.sstack[vm.sp + 1]) + (uint)ins.aux;
+			float sc = vm.sstack[vm.sp - 1];
+			int oct = safe_round_i(vm.sstack[vm.sp], 1, 8);
+			vm.sstack[vm.sp - 1] = eff_tile
+				? kmath::ridged3_tile(cur_pos, sc, oct, s)
+				: kmath::ridged3(cur_pos * sc, oct, s);
+
+		case NOISE_WARPED:
+			if (vm.sp < 3) return;
+			vm.sp -= 2;
+			uint s = seed + safe_seed_off(vm.sstack[vm.sp + 1]) + (uint)ins.aux;
+			float sc = vm.sstack[vm.sp - 1];
+			float w = vm.sstack[vm.sp];
+			vm.sstack[vm.sp - 1] = eff_tile
+				? kmath::warped_fbm3_tile(cur_pos, sc, w, s)
+				: kmath::warped_fbm3(cur_pos * sc, w, 4, s);
+
+		case NOISE_WORLEY:
+			if (vm.sp < 2) return;
+			vm.sp--;
+			uint s = seed + safe_seed_off(vm.sstack[vm.sp]) + (uint)ins.aux;
+			float sc = vm.sstack[vm.sp - 1];
+			vm.sstack[vm.sp - 1] = eff_tile
+				? kmath::worley3_tile(cur_pos, sc, s).x
+				: kmath::worley3(cur_pos * sc, s).x;
+
+		case NOISE_WORLEY_EDGE:
+			if (vm.sp < 2) return;
+			vm.sp--;
+			uint s = seed + safe_seed_off(vm.sstack[vm.sp]) + (uint)ins.aux;
+			float sc = vm.sstack[vm.sp - 1];
+			vm.sstack[vm.sp - 1] = eff_tile
+				? kmath::worley_edge3_tile(cur_pos, sc, s)
+				: kmath::worley_edge3(cur_pos * sc, s);
+
+		case NOISE_BRUSHED:
+			if (vm.sp < 4) return;
+			vm.sp -= 3;
+			int b = vm.sp - 1;
+			uint s = seed + safe_seed_off(vm.sstack[b + 3]) + (uint)ins.aux;
+			Vec3f sc = { vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] };
+			vm.sstack[b] = eff_tile
+				? kmath::brushed3_tile(cur_pos, sc, s)
+				: kmath::brushed3(cur_pos, sc, s);
+
+		case NOISE_SCRATCHES:
+			if (vm.sp < 8) return;
+			vm.sp -= 7;
+			int b = vm.sp - 1;
+			int layers = safe_round_i(vm.sstack[b + 1], 1, 6);
+			uint s = seed + safe_seed_off(vm.sstack[b + 7]) + (uint)ins.aux;
+			vm.sstack[b] = eff_tile
+				? kmath::scratches3_tile_ex(
+					cur_pos, vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
+					vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], s)
+				: kmath::scratches3_ex(
+					cur_pos, vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
+					vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], s);
+
+		case NOISE_FIBERS:
+			if (vm.sp < 7) return;
+			vm.sp -= 6;
+			int b = vm.sp - 1;
+			uint s = seed + safe_seed_off(vm.sstack[b + 6]) + (uint)ins.aux;
+			vm.sstack[b] = eff_tile
+				? kmath::fibers3_tile(
+					cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+					vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], s)
+				: kmath::fibers3(
+					cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+					vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], s);
+
+		case NOISE_DRIPS:
+			if (vm.sp < 3) return;
+			vm.sp -= 2;
+			uint s = seed + safe_seed_off(vm.sstack[vm.sp + 1]) + (uint)ins.aux;
+			float sc = vm.sstack[vm.sp - 1];
+			float len_v = vm.sstack[vm.sp];
+			vm.sstack[vm.sp - 1] = eff_tile
+				? kmath::drips3_tile(cur_pos, sc, len_v, s)
+				: kmath::drips3(cur_pos, sc, len_v, s);
+
+		case NOISE_CELL_ID:
+			if (vm.sp < 2) return;
+			vm.sp--;
+			uint s = seed + safe_seed_off(vm.sstack[vm.sp]) + (uint)ins.aux;
+			float sc = vm.sstack[vm.sp - 1];
+			vm.sstack[vm.sp - 1] = eff_tile
+				? kmath::worley_cell3_tile(cur_pos, sc, s).y
+				: kmath::worley_cell3(cur_pos * sc, s).y;
+
+		case NOISE_FBM_ANISO:
+			if (vm.sp < 5) return;
+			vm.sp -= 4;
+			int b = vm.sp - 1;
+			uint s = seed + safe_seed_off(vm.sstack[b + 4]) + (uint)ins.aux;
+			Vec3f sc = { vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] };
+			int oct = safe_round_i(vm.sstack[b + 3], 1, 8);
+			vm.sstack[b] = eff_tile
+				? kmath::fbm_aniso3_tile(cur_pos, sc, oct, s)
+				: kmath::fbm_aniso3(cur_pos, sc, oct, s);
+
+		case NOISE_HAMMERED:
+			if (vm.sp < 3) return;
+			vm.sp -= 2;
+			int b = vm.sp - 1;
+			uint s = seed + safe_seed_off(vm.sstack[b + 2]) + (uint)ins.aux;
+			vm.sstack[b] = eff_tile
+				? kmath::hammered3_tile(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s)
+				: kmath::hammered3(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s);
+
+		case NOISE_MICRO_PITTING:
+			if (vm.sp < 3) return;
+			vm.sp -= 2;
+			int b = vm.sp - 1;
+			uint s = seed + safe_seed_off(vm.sstack[b + 2]) + (uint)ins.aux;
+			vm.sstack[b] = eff_tile
+				? kmath::micro_pitting3_tile(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s)
+				: kmath::micro_pitting3(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s);
+
+		case NOISE_GRUNGE:
+			if (vm.sp < 2) return;
+			vm.sp--;
+			uint s = seed + safe_seed_off(vm.sstack[vm.sp]) + (uint)ins.aux;
+			float sc = vm.sstack[vm.sp - 1];
+			vm.sstack[vm.sp - 1] = eff_tile
+				? kmath::grunge_stains3_tile(cur_pos, sc, s)
+				: kmath::grunge_stains3(cur_pos, sc, s);
+
+		default:
+			return;
+	}
+}
+
 fn void exec_code_slice(
 	TexProgram* prog,
 	TexExprOp[] code,
 	sz start,
 	sz len,
 	EvalCtx* ctx,
-	TexVmState* vm) @private
+	TexVmState* vm) @local
 {
 	Vec4f[] const_colors = prog.const_colors.array_view();
 	GradientStop[] gradients = prog.gradients.array_view();
 	CurvePoint[] curves = prog.curves.array_view();
 	TexImage[] images = prog.images.array_view();
 	TexWarpDesc[] warps = prog.warps.array_view();
-	TexScatterDesc[] scatters = prog.scatters.array_view();
 	TexDecalDesc[] decals = prog.decals.array_view();
 	TexSpatialPass[] passes = prog.spatial_passes.array_view();
 	uint seed = prog.seed;
-	bool tile_mode = ctx.tile_mode;
-	bool eff_tile = tile_mode && !vm.local_coords;
+	bool eff_tile = ctx.tile_mode && !vm.local_coords;
 
 	sz pc = start;
 	sz end = start + len;
@@ -2059,269 +2402,17 @@ fn void exec_code_slice(
 				}
 
 			case EVAL_TILE_GRID:
-				if (vm.sp >= 7)
-				{
-					vm.sp -= 7;
-					int b = vm.sp;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 6]));
-					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
-					PatternSample pat = eff_tile
-						? tile_grid_tile(
-							cur_pos,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
-							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5],
-							pat_seed)
-						: tile_grid3(
-							cur_pos, ctx.normal,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
-							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5],
-							pat_seed);
-					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
-					{
-						vm.pregs[ins.target] = pat;
-					}
-					else if (vm.sp < (int)TEX_VM_STACK_CAP)
-					{
-						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
-					}
-				}
 			case EVAL_VORONOI:
-				if (vm.sp >= 5)
-				{
-					vm.sp -= 5;
-					int b = vm.sp;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 4]));
-					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
-					PatternSample pat = eff_tile
-						? voronoi_tile(
-							cur_pos,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
-							pat_seed)
-						: voronoi3(
-							cur_pos,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
-							pat_seed);
-					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
-					{
-						vm.pregs[ins.target] = pat;
-					}
-					else if (vm.sp < (int)TEX_VM_STACK_CAP)
-					{
-						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
-					}
-				}
 			case EVAL_PLANKS:
-				if (vm.sp >= 8)
-				{
-					vm.sp -= 8;
-					int b = vm.sp;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 7]));
-					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
-					PatternSample pat = eff_tile
-						? planks_tile(
-							cur_pos,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
-							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
-							pat_seed)
-						: planks3(
-							cur_pos, ctx.normal,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
-							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
-							pat_seed);
-					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
-					{
-						vm.pregs[ins.target] = pat;
-					}
-					else if (vm.sp < (int)TEX_VM_STACK_CAP)
-					{
-						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
-					}
-				}
 			case EVAL_CRACKS:
-				if (vm.sp >= 6)
-				{
-					vm.sp -= 6;
-					int b = vm.sp;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 5]));
-					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
-					int oct = (int)math::round(vm.sstack[b + 4]);
-					PatternSample pat = eff_tile
-						? cracks_tile(
-							cur_pos,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
-							vm.sstack[b + 3], oct, pat_seed)
-						: cracks3(
-							cur_pos,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
-							vm.sstack[b + 3], oct, pat_seed);
-					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
-					{
-						vm.pregs[ins.target] = pat;
-					}
-					else if (vm.sp < (int)TEX_VM_STACK_CAP)
-					{
-						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
-					}
-				}
 			case EVAL_WOOD_GRAIN:
-				if (vm.sp >= 5)
-				{
-					vm.sp -= 5;
-					int b = vm.sp;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 4]));
-					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
-					Vec4f wg = eff_tile
-						? kmath::wood_grain3_tile(
-							cur_pos,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
-							pat_seed)
-						: kmath::wood_grain3(
-							cur_pos,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
-							pat_seed);
-					PatternSample pat = {
-						.height = wg.y,
-						.mask = wg.z,
-						.cell_id = wg.x,
-						.edge_dist = wg.w,
-						.tilt = (wg.x - 0.5f) * 2.0f,
-						.local_u = kmath::fract_f(cur_pos.x),
-						.local_v = kmath::fract_f(cur_pos.z),
-					};
-					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
-					{
-						vm.pregs[ins.target] = pat;
-					}
-					else if (vm.sp < (int)TEX_VM_STACK_CAP)
-					{
-						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
-					}
-				}
 			case EVAL_UNEVEN_BRICKS:
-				if (vm.sp >= 8)
-				{
-					vm.sp -= 8;
-					int b = vm.sp;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 7]));
-					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
-					PatternSample pat = eff_tile
-						? uneven_bricks_tile(
-							cur_pos,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
-							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
-							pat_seed)
-						: uneven_bricks3(
-							cur_pos, ctx.normal,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
-							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6],
-							pat_seed);
-					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
-					{
-						vm.pregs[ins.target] = pat;
-					}
-					else if (vm.sp < (int)TEX_VM_STACK_CAP)
-					{
-						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
-					}
-				}
 			case EVAL_WEAVE_GRID:
-				if (vm.sp >= 6)
-				{
-					vm.sp -= 6;
-					int b = vm.sp;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 5]));
-					uint pat_seed = seed + s_off + (uint)(ins.aux >> 3);
-					int stitch = (int)math::round(vm.sstack[b + 2]);
-					PatternSample pat = eff_tile
-						? weave_grid_tile(
-							cur_pos,
-							vm.sstack[b + 0], vm.sstack[b + 1], stitch,
-							vm.sstack[b + 3], vm.sstack[b + 4],
-							pat_seed)
-						: weave_grid3(
-							cur_pos, ctx.normal,
-							vm.sstack[b + 0], vm.sstack[b + 1], stitch,
-							vm.sstack[b + 3], vm.sstack[b + 4],
-							pat_seed);
-					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
-					{
-						vm.pregs[ins.target] = pat;
-					}
-					else if (vm.sp < (int)TEX_VM_STACK_CAP)
-					{
-						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
-					}
-				}
 			case EVAL_TILER:
-				if (vm.sp >= 10)
-				{
-					vm.sp -= 10;
-					int b = vm.sp;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 9]));
-					uint pat_seed = seed + s_off + (uint)(ins.aux >> 7);
-					StampShape shape = StampShape::from_ordinal(math::clamp((ins.aux >> 3) & 15, 0, (int)StampShape::len - 1));
-					PatternSample pat = eff_tile
-						? tiler_tile(
-							cur_pos, shape,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
-							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
-							vm.sstack[b + 8], pat_seed)
-						: tiler3(
-							cur_pos, ctx.normal, shape,
-							vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
-							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
-							vm.sstack[b + 8], pat_seed);
-					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
-					{
-						vm.pregs[ins.target] = pat;
-					}
-					else if (vm.sp < (int)TEX_VM_STACK_CAP)
-					{
-						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
-					}
-				}
 			case EVAL_SPLATTER:
-				if (vm.sp >= 10)
-				{
-					vm.sp -= 10;
-					int b = vm.sp;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 9]));
-					uint pat_seed = seed + s_off + (uint)(ins.aux >> 7);
-					StampShape shape = StampShape::from_ordinal(math::clamp((ins.aux >> 3) & 15, 0, (int)StampShape::len - 1));
-					int layers = (int)math::round(vm.sstack[b + 1]);
-					PatternSample pat = eff_tile
-						? splatter_tile(
-							cur_pos, shape,
-							vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
-							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
-							vm.sstack[b + 8], pat_seed)
-						: splatter3(
-							cur_pos, ctx.normal, shape,
-							vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
-							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], vm.sstack[b + 7],
-							vm.sstack[b + 8], pat_seed);
-					if (ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
-					{
-						vm.pregs[ins.target] = pat;
-					}
-					else if (vm.sp < (int)TEX_VM_STACK_CAP)
-					{
-						vm.sstack[vm.sp++] = pattern_field_value(&pat, ins.aux & 7);
-					}
-				}
 			case EVAL_SCATTER:
-				if (ins.target >= 0 && (sz)ins.target < scatters.len)
-				{
-					PatternSample pat = exec_scatter_desc(prog, &scatters[ins.target], ctx, vm, eff_tile);
-					if (ins.aux >= 0 && ins.aux < (int)TEX_VM_PREG_CAP)
-					{
-						vm.pregs[ins.aux] = pat;
-					}
-					else if (ins.aux < 0 && vm.sp < (int)TEX_VM_STACK_CAP)
-					{
-						vm.sstack[vm.sp++] = pattern_field_value(&pat, -(ins.aux + 1));
-					}
-				}
+				exec_pattern_op(prog, ins, cur_pos, seed, ctx, vm, eff_tile);
+
 			case LOAD_PAT_FIELD:
 				if (vm.sp < (int)TEX_VM_STACK_CAP && ins.target >= 0 && ins.target < (int)TEX_VM_PREG_CAP)
 				{
@@ -2486,207 +2577,37 @@ fn void exec_code_slice(
 				}
 
 			case NOISE_PERLIN:
-				if (vm.sp >= 2)
-				{
-					vm.sp--;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
-					uint s = seed + s_off + (uint)ins.aux;
-					float sc = vm.sstack[vm.sp - 1];
-					vm.sstack[vm.sp - 1] = eff_tile
-						? kmath::perlin3_01_tile(cur_pos, sc, s)
-						: kmath::perlin3_01(cur_pos * sc, s);
-				}
 			case NOISE_FBM:
-				if (vm.sp >= 3)
-				{
-					vm.sp -= 2;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp + 1]));
-					uint s = seed + s_off + (uint)ins.aux;
-					float sc = vm.sstack[vm.sp - 1];
-					int oct = (int)math::round(vm.sstack[vm.sp]);
-					vm.sstack[vm.sp - 1] = eff_tile
-						? kmath::fbm3_tile(cur_pos, sc, oct, s)
-						: kmath::fbm3(cur_pos * sc, oct, s);
-				}
 			case NOISE_RIDGED:
-				if (vm.sp >= 3)
-				{
-					vm.sp -= 2;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp + 1]));
-					uint s = seed + s_off + (uint)ins.aux;
-					float sc = vm.sstack[vm.sp - 1];
-					int oct = (int)math::round(vm.sstack[vm.sp]);
-					vm.sstack[vm.sp - 1] = eff_tile
-						? kmath::ridged3_tile(cur_pos, sc, oct, s)
-						: kmath::ridged3(cur_pos * sc, oct, s);
-				}
 			case NOISE_WARPED:
-				if (vm.sp >= 3)
-				{
-					vm.sp -= 2;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp + 1]));
-					uint s = seed + s_off + (uint)ins.aux;
-					float sc = vm.sstack[vm.sp - 1];
-					float w = vm.sstack[vm.sp];
-					vm.sstack[vm.sp - 1] = eff_tile
-						? kmath::warped_fbm3_tile(cur_pos, sc, w, s)
-						: kmath::warped_fbm3(cur_pos * sc, w, 4, s);
-				}
 			case NOISE_WORLEY:
-				if (vm.sp >= 2)
-				{
-					vm.sp--;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
-					uint s = seed + s_off + (uint)ins.aux;
-					float sc = vm.sstack[vm.sp - 1];
-					vm.sstack[vm.sp - 1] = eff_tile
-						? kmath::worley3_tile(cur_pos, sc, s).x
-						: kmath::worley3(cur_pos * sc, s).x;
-				}
 			case NOISE_WORLEY_EDGE:
-				if (vm.sp >= 2)
-				{
-					vm.sp--;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
-					uint s = seed + s_off + (uint)ins.aux;
-					float sc = vm.sstack[vm.sp - 1];
-					vm.sstack[vm.sp - 1] = eff_tile
-						? kmath::worley_edge3_tile(cur_pos, sc, s)
-						: kmath::worley_edge3(cur_pos * sc, s);
-				}
 			case NOISE_BRUSHED:
-				if (vm.sp >= 4)
-				{
-					vm.sp -= 3;
-					int b = vm.sp - 1;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 3]));
-					uint s = seed + s_off + (uint)ins.aux;
-					Vec3f sc = { vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] };
-					vm.sstack[b] = eff_tile
-						? kmath::brushed3_tile(cur_pos, sc, s)
-						: kmath::brushed3(cur_pos, sc, s);
-				}
 			case NOISE_SCRATCHES:
-				if (vm.sp >= 8)
-				{
-					vm.sp -= 7;
-					int b = vm.sp - 1;
-					int layers = (int)math::round(vm.sstack[b + 1]);
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 7]));
-					uint s = seed + s_off + (uint)ins.aux;
-					vm.sstack[b] = eff_tile
-						? kmath::scratches3_tile_ex(
-							cur_pos, vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
-							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], s)
-						: kmath::scratches3_ex(
-							cur_pos, vm.sstack[b + 0], layers, vm.sstack[b + 2], vm.sstack[b + 3],
-							vm.sstack[b + 4], vm.sstack[b + 5], vm.sstack[b + 6], s);
-				}
 			case NOISE_FIBERS:
-				if (vm.sp >= 7)
-				{
-					vm.sp -= 6;
-					int b = vm.sp - 1;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 6]));
-					uint s = seed + s_off + (uint)ins.aux;
-					vm.sstack[b] = eff_tile
-						? kmath::fibers3_tile(
-							cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
-							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], s)
-						: kmath::fibers3(
-							cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
-							vm.sstack[b + 3], vm.sstack[b + 4], vm.sstack[b + 5], s);
-				}
 			case NOISE_DRIPS:
-				if (vm.sp >= 3)
-				{
-					vm.sp -= 2;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp + 1]));
-					uint s = seed + s_off + (uint)ins.aux;
-					float sc = vm.sstack[vm.sp - 1];
-					float len_v = vm.sstack[vm.sp];
-					vm.sstack[vm.sp - 1] = eff_tile
-						? kmath::drips3_tile(cur_pos, sc, len_v, s)
-						: kmath::drips3(cur_pos, sc, len_v, s);
-				}
 			case NOISE_CELL_ID:
-				if (vm.sp >= 2)
-				{
-					vm.sp--;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
-					uint s = seed + s_off + (uint)ins.aux;
-					float sc = vm.sstack[vm.sp - 1];
-					vm.sstack[vm.sp - 1] = eff_tile
-						? kmath::worley_cell3_tile(cur_pos, sc, s).y
-						: kmath::worley_cell3(cur_pos * sc, s).y;
-				}
 			case NOISE_FBM_ANISO:
-				if (vm.sp >= 5)
-				{
-					vm.sp -= 4;
-					int b = vm.sp - 1;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 4]));
-					uint s = seed + s_off + (uint)ins.aux;
-					Vec3f sc = { vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2] };
-					int oct = (int)math::round(vm.sstack[b + 3]);
-					vm.sstack[b] = eff_tile
-						? kmath::fbm_aniso3_tile(cur_pos, sc, oct, s)
-						: kmath::fbm_aniso3(cur_pos, sc, oct, s);
-				}
 			case NOISE_HAMMERED:
-				if (vm.sp >= 3)
-				{
-					vm.sp -= 2;
-					int b = vm.sp - 1;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 2]));
-					uint s = seed + s_off + (uint)ins.aux;
-					vm.sstack[b] = eff_tile
-						? kmath::hammered3_tile(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s)
-						: kmath::hammered3(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s);
-				}
 			case NOISE_MICRO_PITTING:
-				if (vm.sp >= 3)
-				{
-					vm.sp -= 2;
-					int b = vm.sp - 1;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[b + 2]));
-					uint s = seed + s_off + (uint)ins.aux;
-					vm.sstack[b] = eff_tile
-						? kmath::micro_pitting3_tile(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s)
-						: kmath::micro_pitting3(cur_pos, vm.sstack[b + 0], vm.sstack[b + 1], s);
-				}
 			case NOISE_GRUNGE:
-				if (vm.sp >= 2)
-				{
-					vm.sp--;
-					uint s_off = (uint)math::max(0.0f, math::round(vm.sstack[vm.sp]));
-					uint s = seed + s_off + (uint)ins.aux;
-					float sc = vm.sstack[vm.sp - 1];
-					vm.sstack[vm.sp - 1] = eff_tile
-						? kmath::grunge_stains3_tile(cur_pos, sc, s)
-						: kmath::grunge_stains3(cur_pos, sc, s);
-				}
+				exec_noise_op(ins, cur_pos, seed, vm, eff_tile);
 
 			case SD_CIRCLE:
 				if (vm.sp >= 3)
 				{
 					vm.sp -= 2;
 					int b = vm.sp - 1;
-					Vec2f p2 = vm.local_coords
-						? (Vec2f){ cur_pos.x, cur_pos.z }
-						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
-					vm.sstack[b] = sd2d_circle(p2, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2]);
+					vm.sstack[b] = sd2d_circle(sdf2d_coord(cur_pos, vm.local_coords), vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2]);
 				}
 			case SD_BOX:
 				if (vm.sp >= 5)
 				{
 					vm.sp -= 4;
 					int b = vm.sp - 1;
-					Vec2f p2 = vm.local_coords
-						? (Vec2f){ cur_pos.x, cur_pos.z }
-						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
 					vm.sstack[b] = sd2d_box(
-						p2, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+						sdf2d_coord(cur_pos, vm.local_coords),
+						vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
 						vm.sstack[b + 3], vm.sstack[b + 4]);
 				}
 			case SD_POLYGON:
@@ -2694,12 +2615,10 @@ fn void exec_code_slice(
 				{
 					vm.sp -= 5;
 					int b = vm.sp - 1;
-					Vec2f p2 = vm.local_coords
-						? (Vec2f){ cur_pos.x, cur_pos.z }
-						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
-					int sides = (int)math::round(vm.sstack[b + 0]);
+					int sides = safe_round_i(vm.sstack[b + 0], 3, 16);
 					vm.sstack[b] = sd2d_polygon(
-						p2, sides, vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
+						sdf2d_coord(cur_pos, vm.local_coords),
+						sides, vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3],
 						vm.sstack[b + 4], vm.sstack[b + 5]);
 				}
 			case SD_CAPSULE:
@@ -2707,11 +2626,9 @@ fn void exec_code_slice(
 				{
 					vm.sp -= 4;
 					int b = vm.sp - 1;
-					Vec2f p2 = vm.local_coords
-						? (Vec2f){ cur_pos.x, cur_pos.z }
-						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
 					vm.sstack[b] = sd2d_capsule(
-						p2, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+						sdf2d_coord(cur_pos, vm.local_coords),
+						vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
 						vm.sstack[b + 3], vm.sstack[b + 4]);
 				}
 			case SD_RING:
@@ -2719,22 +2636,18 @@ fn void exec_code_slice(
 				{
 					vm.sp -= 3;
 					int b = vm.sp - 1;
-					Vec2f p2 = vm.local_coords
-						? (Vec2f){ cur_pos.x, cur_pos.z }
-						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
 					vm.sstack[b] = sd2d_ring(
-						p2, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3]);
+						sdf2d_coord(cur_pos, vm.local_coords),
+						vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2], vm.sstack[b + 3]);
 				}
 			case SD_CROSS:
 				if (vm.sp >= 5)
 				{
 					vm.sp -= 4;
 					int b = vm.sp - 1;
-					Vec2f p2 = vm.local_coords
-						? (Vec2f){ cur_pos.x, cur_pos.z }
-						: (Vec2f){ kmath::fract_f(cur_pos.x), kmath::fract_f(cur_pos.z) };
 					vm.sstack[b] = sd2d_cross(
-						p2, vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
+						sdf2d_coord(cur_pos, vm.local_coords),
+						vm.sstack[b + 0], vm.sstack[b + 1], vm.sstack[b + 2],
 						vm.sstack[b + 3], vm.sstack[b + 4]);
 				}
 			case SD_UNION:
@@ -2969,7 +2882,7 @@ fn void exec_code_slice(
 	}
 }
 
-fn float eval_scalar_ref(TexProgram* prog, TexExprRef ref, EvalCtx* ctx, TexVmState* vm, float def_val) @private
+fn float eval_scalar_ref(TexProgram* prog, TexExprRef ref, EvalCtx* ctx, TexVmState* vm, float def_val) @local
 {
 	if (!ref.valid) return def_val;
 	if (ref.is_const) return ref.const_val;
@@ -2982,7 +2895,7 @@ fn float eval_scalar_ref(TexProgram* prog, TexExprRef ref, EvalCtx* ctx, TexVmSt
 	return math::is_finite(result) ? result : def_val;
 }
 
-fn Vec4f eval_color_ref(TexProgram* prog, TexExprRef ref, EvalCtx* ctx, TexVmState* vm, Vec4f def_val) @private
+fn Vec4f eval_color_ref(TexProgram* prog, TexExprRef ref, EvalCtx* ctx, TexVmState* vm, Vec4f def_val) @local
 {
 	if (!ref.valid) return def_val;
 	int base_sp = vm.sp;
@@ -2999,7 +2912,7 @@ fn Vec4f eval_color_ref(TexProgram* prog, TexExprRef ref, EvalCtx* ctx, TexVmSta
 	};
 }
 
-fn Vec4f eval_color_val(TexProgram* prog, TexColorVal* cv, EvalCtx* ctx, TexVmState* vm, Vec4f def_val) @private @inline
+fn Vec4f eval_color_val(TexProgram* prog, TexColorVal* cv, EvalCtx* ctx, TexVmState* vm, Vec4f def_val) @local @inline
 {
 	if (!cv.valid) return def_val;
 	if (!cv.is_dynamic) return cv.const_color;
@@ -3048,7 +2961,7 @@ fn void run_setup_ops(TexProgram* prog, sz count, EvalCtx* ctx, TexVmState* vm) 
 	vm.csp = 0;
 }
 
-fn void blend_emissive_hdr(PbrSample* s, Vec3f col, float strength, float mask) @private @inline
+fn void blend_emissive_hdr(PbrSample* s, Vec3f col, float strength, float mask) @local @inline
 {
 	Vec3f old_hdr = s.emissive * s.emissive_strength;
 	Vec3f new_hdr = clamp_rgb(col) * math::max(0.0f, strength);
@@ -3069,6 +2982,572 @@ fn void blend_emissive_hdr(PbrSample* s, Vec3f col, float strength, float mask) 
 		s.emissive = hdr;
 		s.emissive_strength = 1.0f;
 	}
+}
+
+fn void blend_normal_map_onto(PbrSample* s, Vec3f tn, float w) @local @inline
+{
+	Vec3f bn = s.has_tangent_normal ? s.tangent_normal : (Vec3f){ 0.0f, 0.0f, 1.0f };
+	s.tangent_normal = blend_tangent_normals(bn, tn, w);
+	s.has_tangent_normal = true;
+}
+
+fn void ensure_specular_initialized(PbrSample* s) @local @inline
+{
+	if (!s.has_specular)
+	{
+		s.specular = 1.0f;
+		s.specular_color = { 1.0f, 1.0f, 1.0f };
+		s.has_specular = true;
+	}
+}
+
+fn float eval_anisotropy_rad(TexProgram* prog, TexExprRef ref, EvalCtx* ctx, TexVmState* vm, float fallback) @local @inline
+{
+	float deg = eval_scalar_ref(prog, ref, ctx, vm, 0.0f);
+	return math::is_finite(deg) ? (float)kmath::deg_to_rad((double)deg) : fallback;
+}
+
+fn float eval_nonneg_thickness(TexProgram* prog, TexExprRef ref, EvalCtx* ctx, TexVmState* vm, float fallback) @local @inline
+{
+	float th = eval_scalar_ref(prog, ref, ctx, vm, fallback);
+	return math::is_finite(th) ? math::max(0.0f, th) : fallback;
+}
+
+fn void eval_base_pbr_stage(TexProgram* prog, TexLayer* layer, EvalCtx* ctx, TexVmState* vm, PbrSample* s) @local
+{
+	*s = default_pbr_sample();
+	Vec4f base_c = eval_color_val(prog, &layer.color_a, ctx, vm, { 0.78f, 0.78f, 0.80f, 1.0f });
+	s.albedo = clamp_rgb({ base_c.x, base_c.y, base_c.z });
+	s.alpha = layer.alpha.valid
+		? math::clamp(eval_scalar_ref(prog, layer.alpha, ctx, vm, 1.0f), 0.0f, 1.0f)
+		: math::clamp(base_c.w, 0.0f, 1.0f);
+	s.roughness = math::clamp(eval_scalar_ref(prog, layer.rough_a, ctx, vm, 0.55f), 0.02f, 1.0f);
+	s.metallic = math::clamp(eval_scalar_ref(prog, layer.metal, ctx, vm, 0.0f), 0.0f, 1.0f);
+	s.ao = math::clamp(eval_scalar_ref(prog, layer.ao, ctx, vm, 1.0f), 0.0f, 1.0f);
+	s.height = eval_scalar_ref(prog, layer.height, ctx, vm, 0.0f) + eval_scalar_ref(prog, layer.bump, ctx, vm, 0.0f);
+	s.detail_bump = eval_scalar_ref(prog, layer.detail_bump, ctx, vm, 0.0f);
+	s.normal_strength = math::clamp(eval_scalar_ref(prog, layer.normal_strength, ctx, vm, 1.0f), 0.0f, 8.0f);
+	if (layer.normal_map.valid)
+	{
+		Vec4f nc = eval_color_val(prog, &layer.normal_map, ctx, vm, { 0.5f, 0.5f, 1.0f, 1.0f });
+		s.tangent_normal = decode_tangent_normal(nc, layer.normal_flip_y);
+		s.has_tangent_normal = true;
+	}
+	s.emissive = { 0, 0, 0 };
+	s.emissive_strength = 0.0f;
+	if (layer.color_b.valid)
+	{
+		Vec4f ec = eval_color_val(prog, &layer.color_b, ctx, vm, { 0, 0, 0, 1 });
+		float es = eval_scalar_ref(prog, layer.emissive_strength, ctx, vm, 1.0f);
+		blend_emissive_hdr(s, { ec.x, ec.y, ec.z }, es, 1.0f);
+	}
+	if (layer.sheen_color.valid)
+	{
+		Vec4f sc = eval_color_val(prog, &layer.sheen_color, ctx, vm, { 0, 0, 0, 1 });
+		s.sheen_color = clamp_rgb({ sc.x, sc.y, sc.z });
+		s.sheen_roughness = math::clamp(eval_scalar_ref(prog, layer.sheen_rough, ctx, vm, 0.5f), 0.0f, 1.0f);
+	}
+	else if (layer.sheen_rough.valid)
+	{
+		s.sheen_roughness = math::clamp(eval_scalar_ref(prog, layer.sheen_rough, ctx, vm, 0.0f), 0.0f, 1.0f);
+	}
+	if (layer.clearcoat.valid)
+	{
+		s.clearcoat = math::clamp(eval_scalar_ref(prog, layer.clearcoat, ctx, vm, 0.0f), 0.0f, 1.0f);
+		s.clearcoat_roughness = math::clamp(eval_scalar_ref(prog, layer.clearcoat_rough, ctx, vm, 0.08f), 0.0f, 1.0f);
+	}
+	else if (layer.clearcoat_rough.valid)
+	{
+		s.clearcoat_roughness = math::clamp(eval_scalar_ref(prog, layer.clearcoat_rough, ctx, vm, 0.0f), 0.0f, 1.0f);
+	}
+	if (layer.clearcoat_bump.valid)
+	{
+		s.clearcoat_bump = eval_scalar_ref(prog, layer.clearcoat_bump, ctx, vm, 0.0f);
+	}
+	if (layer.anisotropy.valid)
+	{
+		s.anisotropy = math::clamp(eval_scalar_ref(prog, layer.anisotropy, ctx, vm, 0.0f), 0.0f, 1.0f);
+	}
+	if (layer.anisotropy_rot.valid)
+	{
+		s.anisotropy_rotation = eval_anisotropy_rad(prog, layer.anisotropy_rot, ctx, vm, 0.0f);
+	}
+	if (layer.specular.valid || layer.specular_color.valid)
+	{
+		s.has_specular = true;
+		s.specular = layer.specular.valid
+			? math::clamp(eval_scalar_ref(prog, layer.specular, ctx, vm, 1.0f), 0.0f, 1.0f)
+			: 1.0f;
+		if (layer.specular_color.valid)
+		{
+			Vec4f spc = eval_color_val(prog, &layer.specular_color, ctx, vm, { 1.0f, 1.0f, 1.0f, 1.0f });
+			s.specular_color = clamp_rgb({ spc.x, spc.y, spc.z });
+		}
+		else
+		{
+			s.specular_color = { 1.0f, 1.0f, 1.0f };
+		}
+	}
+	if (layer.transmission.valid)
+	{
+		s.transmission = math::clamp(eval_scalar_ref(prog, layer.transmission, ctx, vm, 0.0f), 0.0f, 1.0f);
+	}
+	if (layer.thickness.valid)
+	{
+		s.thickness = eval_nonneg_thickness(prog, layer.thickness, ctx, vm, 0.0f);
+	}
+}
+
+fn void eval_mat_blend_stage(TexProgram* prog, TexLayer* layer, EvalCtx* ctx, TexVmState* vm, PbrSample* s, PbrSample src) @local
+{
+	float raw_m = math::clamp(eval_scalar_ref(prog, layer.mask, ctx, vm, 1.0f), 0.0f, 1.0f)
+		* math::clamp(eval_scalar_ref(prog, layer.opacity, ctx, vm, 1.0f), 0.0f, 1.0f);
+	if (raw_m <= 1e-6f) return;
+
+	float w = raw_m;
+	if (layer.use_height_blend)
+	{
+		float hc = math::clamp(eval_scalar_ref(prog, layer.height_contrast, ctx, vm, 0.75f), 0.0f, 1.0f);
+		float ho = eval_scalar_ref(prog, layer.height_offset, ctx, vm, 0.0f);
+		w = height_blend_weight(s.height, src.height, raw_m, hc, ho);
+	}
+	if (w <= 1e-6f) return;
+
+	Vec3f blended_col = blend_rgb(layer.color_blend, s.albedo, src.albedo);
+	s.albedo = s.albedo.lerp(clamp_rgb(blended_col), w);
+	float blended_r = blend_scalar(layer.rough_blend, s.roughness, src.roughness);
+	s.roughness = math::clamp(kmath::lerp_f(s.roughness, blended_r, w), 0.02f, 1.0f);
+	s.metallic = math::clamp(kmath::lerp_f(s.metallic, src.metallic, w), 0.0f, 1.0f);
+	s.ao = math::clamp(kmath::lerp_f(s.ao, src.ao, w), 0.0f, 1.0f);
+	s.alpha = math::clamp(kmath::lerp_f(s.alpha, src.alpha, w), 0.0f, 1.0f);
+	s.height = apply_height_blend(layer.height_blend, s.height, src.height, w);
+	s.detail_bump = kmath::lerp_f(s.detail_bump, src.detail_bump, w);
+	s.normal_strength = math::clamp(kmath::lerp_f(s.normal_strength, src.normal_strength, w), 0.0f, 8.0f);
+	if (s.has_tangent_normal || src.has_tangent_normal)
+	{
+		Vec3f tn = src.has_tangent_normal ? src.tangent_normal : (Vec3f){ 0.0f, 0.0f, 1.0f };
+		blend_normal_map_onto(s, tn, w);
+	}
+	blend_emissive_hdr(s, src.emissive, src.emissive_strength, w);
+	s.sheen_color = s.sheen_color.lerp(clamp_rgb(src.sheen_color), w);
+	s.sheen_roughness = math::clamp(kmath::lerp_f(s.sheen_roughness, src.sheen_roughness, w), 0.0f, 1.0f);
+	s.clearcoat = math::clamp(kmath::lerp_f(s.clearcoat, src.clearcoat, w), 0.0f, 1.0f);
+	s.clearcoat_roughness = math::clamp(kmath::lerp_f(s.clearcoat_roughness, src.clearcoat_roughness, w), 0.0f, 1.0f);
+	s.clearcoat_bump = kmath::lerp_f(s.clearcoat_bump, src.clearcoat_bump, w);
+	s.anisotropy = math::clamp(kmath::lerp_f(s.anisotropy, src.anisotropy, w), 0.0f, 1.0f);
+	s.anisotropy_rotation = kmath::lerp_f(s.anisotropy_rotation, src.anisotropy_rotation, w);
+	if (s.has_specular || src.has_specular)
+	{
+		ensure_specular_initialized(s);
+		float sf_b = src.has_specular ? src.specular : 1.0f;
+		Vec3f sc_b = src.has_specular ? src.specular_color : (Vec3f){ 1.0f, 1.0f, 1.0f };
+		s.specular = math::clamp(kmath::lerp_f(s.specular, sf_b, w), 0.0f, 1.0f);
+		s.specular_color = s.specular_color.lerp(clamp_rgb(sc_b), w);
+	}
+	s.transmission = math::clamp(kmath::lerp_f(s.transmission, src.transmission, w), 0.0f, 1.0f);
+	s.thickness = math::max(0.0f, kmath::lerp_f(s.thickness, src.thickness, w));
+}
+
+fn void eval_layer_stage(TexProgram* prog, TexLayer* layer, EvalCtx* ctx, TexVmState* vm, PbrSample* s) @local
+{
+	float raw_m = math::clamp(eval_scalar_ref(prog, layer.mask, ctx, vm, 1.0f), 0.0f, 1.0f)
+		* math::clamp(eval_scalar_ref(prog, layer.opacity, ctx, vm, 1.0f), 0.0f, 1.0f);
+	if (raw_m <= 1e-6f) return;
+
+	bool has_h = layer.height.valid;
+	bool has_b = layer.bump.valid;
+	float top_h = has_h ? eval_scalar_ref(prog, layer.height, ctx, vm, s.height) : s.height;
+	float bump_val = has_b ? eval_scalar_ref(prog, layer.bump, ctx, vm, 0.0f) : 0.0f;
+	float cmp_h = has_h ? (top_h + bump_val) : (s.height + bump_val);
+
+	float w = raw_m;
+	if (layer.use_height_blend)
+	{
+		float hc = math::clamp(eval_scalar_ref(prog, layer.height_contrast, ctx, vm, 0.75f), 0.0f, 1.0f);
+		float ho = eval_scalar_ref(prog, layer.height_offset, ctx, vm, 0.0f);
+		w = height_blend_weight(s.height, cmp_h, raw_m, hc, ho);
+	}
+	if (w <= 1e-6f) return;
+
+	if (layer.color_a.valid)
+	{
+		Vec4f c = eval_color_val(prog, &layer.color_a, ctx, vm, { s.albedo.x, s.albedo.y, s.albedo.z, s.alpha });
+		Vec3f top_rgb = clamp_rgb({ c.x, c.y, c.z });
+		Vec3f blended = blend_rgb(layer.color_blend, s.albedo, top_rgb);
+		s.albedo = s.albedo.lerp(clamp_rgb(blended), w);
+		if (layer.color_a.has_alpha && !layer.alpha.valid)
+		{
+			s.alpha = kmath::lerp_f(s.alpha, math::clamp(c.w, 0.0f, 1.0f), w);
+		}
+	}
+	if (layer.rough_a.valid)
+	{
+		float top_r = math::clamp(eval_scalar_ref(prog, layer.rough_a, ctx, vm, s.roughness), 0.02f, 1.0f);
+		float blended_r = blend_scalar(layer.rough_blend, s.roughness, top_r);
+		s.roughness = math::clamp(kmath::lerp_f(s.roughness, blended_r, w), 0.02f, 1.0f);
+	}
+	if (layer.metal.valid)
+	{
+		float met = math::clamp(eval_scalar_ref(prog, layer.metal, ctx, vm, s.metallic), 0.0f, 1.0f);
+		s.metallic = kmath::lerp_f(s.metallic, met, w);
+	}
+	if (has_h) s.height = apply_height_blend(layer.height_blend, s.height, top_h, w);
+	if (has_b) s.height += bump_val * w;
+	if (layer.detail_bump.valid) s.detail_bump += eval_scalar_ref(prog, layer.detail_bump, ctx, vm, 0.0f) * w;
+	if (layer.normal_strength.valid)
+	{
+		float ns = math::clamp(eval_scalar_ref(prog, layer.normal_strength, ctx, vm, s.normal_strength), 0.0f, 8.0f);
+		s.normal_strength = kmath::lerp_f(s.normal_strength, ns, w);
+	}
+	if (layer.normal_map.valid)
+	{
+		Vec4f nc = eval_color_val(prog, &layer.normal_map, ctx, vm, { 0.5f, 0.5f, 1.0f, 1.0f });
+		blend_normal_map_onto(s, decode_tangent_normal(nc, layer.normal_flip_y), w);
+	}
+	else if (s.has_tangent_normal && (layer.color_a.valid || has_h))
+	{
+		s.tangent_normal = blend_tangent_normals(s.tangent_normal, { 0.0f, 0.0f, 1.0f }, w);
+	}
+	if (layer.alpha.valid)
+	{
+		float a = math::clamp(eval_scalar_ref(prog, layer.alpha, ctx, vm, s.alpha), 0.0f, 1.0f);
+		s.alpha = kmath::lerp_f(s.alpha, a, w);
+	}
+	if (layer.ao.valid)
+	{
+		float ao_v = math::clamp(eval_scalar_ref(prog, layer.ao, ctx, vm, s.ao), 0.0f, 1.0f);
+		s.ao = kmath::lerp_f(s.ao, ao_v, w);
+	}
+	if (layer.color_b.valid)
+	{
+		Vec4f ec = eval_color_val(prog, &layer.color_b, ctx, vm, { 0, 0, 0, 1 });
+		float es = eval_scalar_ref(prog, layer.emissive_strength, ctx, vm, 1.0f);
+		blend_emissive_hdr(s, { ec.x, ec.y, ec.z }, es, w);
+	}
+	if (layer.sheen_color.valid)
+	{
+		Vec4f sc = eval_color_val(prog, &layer.sheen_color, ctx, vm, { s.sheen_color.x, s.sheen_color.y, s.sheen_color.z, 1.0f });
+		s.sheen_color = s.sheen_color.lerp(clamp_rgb({ sc.x, sc.y, sc.z }), w);
+	}
+	if (layer.sheen_rough.valid)
+	{
+		float sr = math::clamp(eval_scalar_ref(prog, layer.sheen_rough, ctx, vm, s.sheen_roughness), 0.0f, 1.0f);
+		s.sheen_roughness = kmath::lerp_f(s.sheen_roughness, sr, w);
+	}
+	if (layer.clearcoat.valid)
+	{
+		float cc = math::clamp(eval_scalar_ref(prog, layer.clearcoat, ctx, vm, s.clearcoat), 0.0f, 1.0f);
+		s.clearcoat = kmath::lerp_f(s.clearcoat, cc, w);
+	}
+	if (layer.clearcoat_rough.valid)
+	{
+		float ccr = math::clamp(eval_scalar_ref(prog, layer.clearcoat_rough, ctx, vm, s.clearcoat_roughness), 0.0f, 1.0f);
+		s.clearcoat_roughness = kmath::lerp_f(s.clearcoat_roughness, ccr, w);
+	}
+	if (layer.clearcoat_bump.valid)
+	{
+		s.clearcoat_bump += eval_scalar_ref(prog, layer.clearcoat_bump, ctx, vm, 0.0f) * w;
+	}
+	if (layer.anisotropy.valid)
+	{
+		float an = math::clamp(eval_scalar_ref(prog, layer.anisotropy, ctx, vm, s.anisotropy), 0.0f, 1.0f);
+		s.anisotropy = kmath::lerp_f(s.anisotropy, an, w);
+	}
+	if (layer.anisotropy_rot.valid)
+	{
+		float rad = eval_anisotropy_rad(prog, layer.anisotropy_rot, ctx, vm, s.anisotropy_rotation);
+		s.anisotropy_rotation = kmath::lerp_f(s.anisotropy_rotation, rad, w);
+	}
+	if (layer.specular.valid || layer.specular_color.valid)
+	{
+		ensure_specular_initialized(s);
+		if (layer.specular.valid)
+		{
+			float sf = math::clamp(eval_scalar_ref(prog, layer.specular, ctx, vm, s.specular), 0.0f, 1.0f);
+			s.specular = kmath::lerp_f(s.specular, sf, w);
+		}
+		if (layer.specular_color.valid)
+		{
+			Vec4f spc = eval_color_val(prog, &layer.specular_color, ctx, vm, { s.specular_color.x, s.specular_color.y, s.specular_color.z, 1.0f });
+			s.specular_color = s.specular_color.lerp(clamp_rgb({ spc.x, spc.y, spc.z }), w);
+		}
+	}
+	if (layer.transmission.valid)
+	{
+		float tr = math::clamp(eval_scalar_ref(prog, layer.transmission, ctx, vm, s.transmission), 0.0f, 1.0f);
+		s.transmission = kmath::lerp_f(s.transmission, tr, w);
+	}
+	if (layer.thickness.valid)
+	{
+		float th = eval_nonneg_thickness(prog, layer.thickness, ctx, vm, s.thickness);
+		s.thickness = kmath::lerp_f(s.thickness, th, w);
+	}
+}
+
+fn void eval_bricks_stage(TexProgram* prog, TexLayer* layer, uint seed, EvalCtx* ctx, TexVmState* vm, PbrSample* s) @local
+{
+	float m = math::clamp(eval_scalar_ref(prog, layer.mask, ctx, vm, 1.0f), 0.0f, 1.0f);
+	if (m <= 1e-6f) return;
+	float sc = math::max(1e-4f, eval_scalar_ref(prog, layer.scale, ctx, vm, 6.0f));
+	float mortar = eval_scalar_ref(prog, layer.param_a, ctx, vm, 0.08f);
+	float vary = math::clamp(eval_scalar_ref(prog, layer.vary, ctx, vm, 0.08f), 0.0f, 1.0f);
+	BrickSample br = eval_bricks_3d(ctx.pos, ctx.normal, sc, mortar, seed + 131u);
+
+	Vec4f bc = eval_color_val(prog, &layer.color_a, ctx, vm, { 0.56f, 0.24f, 0.18f, 1.0f });
+	Vec4f mc = eval_color_val(prog, &layer.color_b, ctx, vm, { 0.62f, 0.60f, 0.55f, 1.0f });
+	float grain = kmath::fbm3(ctx.pos * (sc * 2.2f), 3, seed + 173u);
+
+	float v_tint = vary * 1.5f;
+	Vec3f tint_cool = {
+		math::max(0.2f, 1.0f - v_tint),
+		math::max(0.2f, 1.0f - v_tint * 0.80f),
+		math::max(0.2f, 1.0f - v_tint * 0.45f),
+	};
+	Vec3f tint_warm = {
+		1.0f + v_tint,
+		1.0f + v_tint * 0.45f,
+		math::max(0.2f, 1.0f - v_tint * 0.35f),
+	};
+	Vec3f tint = tint_cool.lerp(tint_warm, br.tint);
+	float block_luma = math::max(0.2f, 1.0f + (br.relief_var - 0.5f) * 2.0f * vary);
+	Vec3f brick_col = (Vec3f){ bc.x, bc.y, bc.z } * tint * block_luma * (0.90f + 0.20f * grain);
+	Vec3f mortar_col = (Vec3f){ mc.x, mc.y, mc.z } * (0.90f + 0.18f * grain);
+	Vec3f final_col = mortar_col.lerp(brick_col, br.brick_mask);
+
+	float br_rough = math::clamp(eval_scalar_ref(prog, layer.rough_a, ctx, vm, 0.84f), 0.02f, 1.0f);
+	float rough_mod = (br.rough_var - 0.5f) * 2.0f * vary;
+	float r_brick = math::clamp(br_rough * (0.94f + 0.12f * (1.0f - grain)) + rough_mod, 0.02f, 1.0f);
+	float r_out = kmath::lerp_f(math::min(1.0f, br_rough + 0.10f), r_brick, br.brick_mask);
+	float b_amt = eval_scalar_ref(prog, layer.bump, ctx, vm, 0.18f);
+	float block_relief = ((br.relief_var - 0.5f) * 0.8f * br.height + br.face_tilt * 0.45f) * vary;
+
+	s.albedo = s.albedo.lerp(clamp_rgb(final_col), m);
+	s.roughness = kmath::lerp_f(s.roughness, math::clamp(r_out, 0.02f, 1.0f), m);
+	if (layer.metal.valid)
+	{
+		float met = math::clamp(eval_scalar_ref(prog, layer.metal, ctx, vm, s.metallic), 0.0f, 1.0f);
+		s.metallic = kmath::lerp_f(s.metallic, met * br.brick_mask, m);
+	}
+	s.height += ((br.height - 0.5f) * b_amt + block_relief * b_amt + (grain - 0.5f) * b_amt * 0.18f) * m;
+}
+
+fn void eval_panel_lines_stage(TexProgram* prog, TexLayer* layer, uint seed, EvalCtx* ctx, TexVmState* vm, PbrSample* s) @local
+{
+	float base_m = math::clamp(eval_scalar_ref(prog, layer.mask, ctx, vm, 1.0f), 0.0f, 1.0f);
+	if (base_m <= 1e-6f) return;
+	float sc = math::max(1e-4f, eval_scalar_ref(prog, layer.scale, ctx, vm, 3.0f));
+	float width = eval_scalar_ref(prog, layer.param_a, ctx, vm, 0.02f);
+	float depth = eval_scalar_ref(prog, layer.bump, ctx, vm, 0.18f);
+	float vary = math::clamp(eval_scalar_ref(prog, layer.vary, ctx, vm, 0.05f), 0.0f, 1.0f);
+	float seam_raw = eval_panel_lines_3d(ctx.pos, ctx.normal, sc, width);
+	float seam = seam_raw * base_m;
+
+	if (vary > 1e-6f)
+	{
+		float panel_m = (1.0f - seam_raw) * base_m;
+		if (panel_m > 1e-6f)
+		{
+			Vec2f pvar = eval_panel_cell_3d(ctx.pos, ctx.normal, sc, seed + 163u);
+			float alb_delta = (pvar.x - 0.5f) * 2.0f * vary;
+			float rgh_delta = (pvar.y - 0.5f) * 2.0f * vary;
+			s.albedo = clamp_rgb(s.albedo * (1.0f + alb_delta * panel_m));
+			s.roughness = math::clamp(s.roughness + rgh_delta * panel_m, 0.02f, 1.0f);
+		}
+	}
+
+	if (seam <= 1e-6f) return;
+
+	s.height -= depth * seam;
+	if (layer.color_a.valid)
+	{
+		Vec4f sc_col = eval_color_val(prog, &layer.color_a, ctx, vm, { 0.05f, 0.05f, 0.06f, 1.0f });
+		s.albedo = s.albedo.lerp(clamp_rgb({ sc_col.x, sc_col.y, sc_col.z }), seam);
+	}
+	else
+	{
+		s.albedo = s.albedo.lerp(s.albedo * 0.30f, seam);
+	}
+	if (layer.rough_a.valid)
+	{
+		float r = math::clamp(eval_scalar_ref(prog, layer.rough_a, ctx, vm, 0.85f), 0.02f, 1.0f);
+		s.roughness = kmath::lerp_f(s.roughness, r, seam);
+	}
+	else
+	{
+		s.roughness = kmath::lerp_f(s.roughness, 0.88f, seam * 0.6f);
+	}
+	if (layer.metal.valid)
+	{
+		float met = math::clamp(eval_scalar_ref(prog, layer.metal, ctx, vm, 0.0f), 0.0f, 1.0f);
+		s.metallic = kmath::lerp_f(s.metallic, met, seam);
+	}
+	s.ao *= math::clamp(1.0f - 0.40f * seam, 0.0f, 1.0f);
+}
+
+fn void eval_decal_proj_stage(
+	TexProgram* prog,
+	TexLayer* layer,
+	TexImage[] images,
+	TexDecalDesc[] decals,
+	EvalCtx* ctx,
+	TexVmState* vm,
+	PbrSample* s) @local
+{
+	float base_m = math::clamp(eval_scalar_ref(prog, layer.mask, ctx, vm, 1.0f), 0.0f, 1.0f)
+		* math::clamp(eval_scalar_ref(prog, layer.opacity, ctx, vm, 1.0f), 0.0f, 1.0f);
+	if (base_m <= 1e-6f) return;
+	if (layer.decal_idx < 0 || (sz)layer.decal_idx >= decals.len) return;
+	TexDecalDesc* dd = &decals[layer.decal_idx];
+	DecalProjHit hit = eval_decal_projection(prog, dd, ctx, vm);
+	if (!hit.active) return;
+
+	float w = 0.0f;
+	bool apply_color = false;
+	Vec3f decal_rgb = s.albedo;
+	if (dd.kind == DECAL_SCALAR)
+	{
+		float dm = math::clamp(eval_decal_hit_scalar(prog, dd, &hit, ctx, vm), 0.0f, 1.0f);
+		w = math::clamp(dm * base_m, 0.0f, 1.0f);
+		if (w <= 1e-6f) return;
+		if (layer.color_a.valid)
+		{
+			Vec4f c = eval_color_val(prog, &layer.color_a, ctx, vm, { s.albedo.x, s.albedo.y, s.albedo.z, 1.0f });
+			decal_rgb = clamp_rgb({ c.x, c.y, c.z });
+			apply_color = true;
+		}
+	}
+	else
+	{
+		Vec4f dc = eval_decal_hit_color(prog, dd, &hit, ctx, vm);
+		w = math::clamp(dc.w * base_m, 0.0f, 1.0f);
+		if (w <= 1e-6f) return;
+		decal_rgb = clamp_rgb({ dc.x, dc.y, dc.z });
+		if (layer.color_a.valid)
+		{
+			Vec4f tint_c = eval_color_val(prog, &layer.color_a, ctx, vm, { 1.0f, 1.0f, 1.0f, 1.0f });
+			decal_rgb = clamp_rgb({
+				decal_rgb.x * tint_c.x,
+				decal_rgb.y * tint_c.y,
+				decal_rgb.z * tint_c.z,
+			});
+		}
+		apply_color = true;
+	}
+
+	if (apply_color) s.albedo = s.albedo.lerp(decal_rgb, w);
+	if (layer.rough_a.valid)
+	{
+		float r = math::clamp(eval_scalar_ref(prog, layer.rough_a, ctx, vm, s.roughness), 0.02f, 1.0f);
+		s.roughness = kmath::lerp_f(s.roughness, r, w);
+	}
+	if (layer.metal.valid)
+	{
+		float met = math::clamp(eval_scalar_ref(prog, layer.metal, ctx, vm, s.metallic), 0.0f, 1.0f);
+		s.metallic = kmath::lerp_f(s.metallic, met, w);
+	}
+	if (layer.bump.valid) s.height += eval_scalar_ref(prog, layer.bump, ctx, vm, 0.0f) * w;
+
+	bool has_hmap = dd.height_img >= 0 && (sz)dd.height_img < images.len;
+	float h_luma = 0.5f;
+	float h_mid = 0.5f;
+	if (has_hmap)
+	{
+		Vec4f hc = images[dd.height_img].sample_bilinear_clamped(hit.u, 1.0f - hit.v);
+		h_luma = extract_color_channel(hc, 0);
+		float mid_v = eval_scalar_ref(prog, layer.height_mid, ctx, vm, 0.5f);
+		h_mid = math::is_finite(mid_v) ? mid_v : 0.5f;
+		float h_str = eval_scalar_ref(prog, layer.height_strength, ctx, vm, 0.08f);
+		if (math::is_finite(h_str)) s.height += (h_luma - h_mid) * h_str * w;
+	}
+	if (layer.detail_bump.valid) s.detail_bump += eval_scalar_ref(prog, layer.detail_bump, ctx, vm, 0.0f) * w;
+	if (layer.ao.valid)
+	{
+		float ao_v = math::clamp(eval_scalar_ref(prog, layer.ao, ctx, vm, s.ao), 0.0f, 1.0f);
+		s.ao = kmath::lerp_f(s.ao, ao_v, w);
+	}
+	if (has_hmap && layer.cavity_strength.valid)
+	{
+		float cav_str = eval_scalar_ref(prog, layer.cavity_strength, ctx, vm, 0.0f);
+		if (math::is_finite(cav_str) && cav_str > 0.0f)
+		{
+			float drop = math::max(0.0f, h_mid - h_luma) * cav_str * w;
+			if (drop > 0.0f) s.ao = math::clamp(s.ao * math::clamp(1.0f - drop, 0.0f, 1.0f), 0.0f, 1.0f);
+		}
+	}
+
+	bool has_nmap = dd.normal_img >= 0 && (sz)dd.normal_img < images.len;
+	if (has_nmap || layer.normal_strength.valid)
+	{
+		float d_ns = math::clamp(eval_scalar_ref(prog, layer.normal_strength, ctx, vm, 1.0f), 0.0f, 8.0f);
+		s.normal_strength = kmath::lerp_f(s.normal_strength, d_ns, w);
+	}
+	if (has_nmap)
+	{
+		Vec4f nc = images[dd.normal_img].sample_bilinear_clamped(hit.u, 1.0f - hit.v);
+		Vec3f dn = decode_tangent_normal(nc, layer.normal_flip_y);
+		blend_normal_map_onto(s, decal_normal_to_tangent_space(dn, ctx.normal, ctx.tangent, &hit), w);
+	}
+	else if (s.has_tangent_normal && (apply_color || has_hmap))
+	{
+		s.tangent_normal = blend_tangent_normals(s.tangent_normal, { 0.0f, 0.0f, 1.0f }, w);
+	}
+	if (layer.clearcoat.valid)
+	{
+		float cc = math::clamp(eval_scalar_ref(prog, layer.clearcoat, ctx, vm, s.clearcoat), 0.0f, 1.0f);
+		s.clearcoat = kmath::lerp_f(s.clearcoat, cc, w);
+	}
+	if (layer.clearcoat_rough.valid)
+	{
+		float ccr = math::clamp(eval_scalar_ref(prog, layer.clearcoat_rough, ctx, vm, s.clearcoat_roughness), 0.0f, 1.0f);
+		s.clearcoat_roughness = kmath::lerp_f(s.clearcoat_roughness, ccr, w);
+	}
+	if (layer.color_b.valid)
+	{
+		Vec4f ec = eval_color_val(prog, &layer.color_b, ctx, vm, { 0, 0, 0, 1 });
+		float es = eval_scalar_ref(prog, layer.emissive_strength, ctx, vm, 1.0f);
+		blend_emissive_hdr(s, { ec.x, ec.y, ec.z }, es, w);
+	}
+}
+
+fn void clamp_pbr_sample(PbrSample* out) @local @inline
+{
+	out.albedo = clamp_rgb(out.albedo);
+	out.alpha = math::clamp(out.alpha, 0.0f, 1.0f);
+	out.roughness = math::clamp(out.roughness, 0.02f, 1.0f);
+	out.metallic = math::clamp(out.metallic, 0.0f, 1.0f);
+	out.ao = math::clamp(out.ao, 0.0f, 1.0f);
+	out.emissive = clamp_rgb(out.emissive);
+	out.emissive_strength = math::max(0.0f, out.emissive_strength);
+	if (!math::is_finite(out.height)) out.height = 0.0f;
+	if (!math::is_finite(out.detail_bump)) out.detail_bump = 0.0f;
+	out.normal_strength = math::is_finite(out.normal_strength) ? math::clamp(out.normal_strength, 0.0f, 8.0f) : 1.0f;
+	if (!out.has_tangent_normal
+		|| !math::is_finite(out.tangent_normal.x)
+		|| !math::is_finite(out.tangent_normal.y)
+		|| !math::is_finite(out.tangent_normal.z)
+		|| out.tangent_normal.dot(out.tangent_normal) < 0.25f)
+	{
+		out.tangent_normal = { 0.0f, 0.0f, 1.0f };
+	}
+	out.sheen_color = clamp_rgb(out.sheen_color);
+	out.sheen_roughness = math::is_finite(out.sheen_roughness) ? math::clamp(out.sheen_roughness, 0.0f, 1.0f) : 0.0f;
+	out.clearcoat = math::is_finite(out.clearcoat) ? math::clamp(out.clearcoat, 0.0f, 1.0f) : 0.0f;
+	out.clearcoat_roughness = math::is_finite(out.clearcoat_roughness) ? math::clamp(out.clearcoat_roughness, 0.0f, 1.0f) : 0.0f;
+	if (!math::is_finite(out.clearcoat_bump)) out.clearcoat_bump = 0.0f;
+	out.anisotropy = math::is_finite(out.anisotropy) ? math::clamp(out.anisotropy, 0.0f, 1.0f) : 0.0f;
+	if (!math::is_finite(out.anisotropy_rotation)) out.anisotropy_rotation = 0.0f;
+	if (!out.has_specular)
+	{
+		out.specular = 1.0f;
+		out.specular_color = { 1.0f, 1.0f, 1.0f };
+	}
+	else
+	{
+		out.specular = math::is_finite(out.specular) ? math::clamp(out.specular, 0.0f, 1.0f) : 1.0f;
+		out.specular_color = clamp_rgb(out.specular_color);
+	}
+	out.transmission = math::is_finite(out.transmission) ? math::clamp(out.transmission, 0.0f, 1.0f) : 0.0f;
+	out.thickness = math::is_finite(out.thickness) ? math::max(0.0f, out.thickness) : 0.0f;
 }
 
 <*
@@ -3105,9 +3584,10 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 {
 	TexVmState vm;
 	vm.pos_stack[0] = ctx.pos;
+	PbrSample[TEX_VM_MREG_CAP] mregs;
 	uint out_reg = self.output_mat_reg < (uint)TEX_VM_MREG_CAP ? self.output_mat_reg : 0u;
-	vm.mregs[0] = default_pbr_sample();
-	if (out_reg != 0u) vm.mregs[out_reg] = default_pbr_sample();
+	mregs[0] = default_pbr_sample();
+	if (out_reg != 0u) mregs[out_reg] = default_pbr_sample();
 
 	run_setup_ops(self, self.setup_ops.len(), ctx, &vm);
 
@@ -3119,94 +3599,12 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 	foreach (&layer : layers)
 	{
 		uint dst_idx = layer.dst_mat_reg < (uint)TEX_VM_MREG_CAP ? layer.dst_mat_reg : 0u;
-		PbrSample* s = &vm.mregs[dst_idx];
+		PbrSample* s = &mregs[dst_idx];
 
 		switch (layer.kind)
 		{
 			case BASE_PBR:
-				*s = default_pbr_sample();
-				Vec4f base_c = eval_color_val(self, &layer.color_a, ctx, &vm, { 0.78f, 0.78f, 0.80f, 1.0f });
-				s.albedo = clamp_rgb({ base_c.x, base_c.y, base_c.z });
-				s.alpha = layer.alpha.valid
-					? math::clamp(eval_scalar_ref(self, layer.alpha, ctx, &vm, 1.0f), 0.0f, 1.0f)
-					: math::clamp(base_c.w, 0.0f, 1.0f);
-				s.roughness = math::clamp(eval_scalar_ref(self, layer.rough_a, ctx, &vm, 0.55f), 0.02f, 1.0f);
-				s.metallic = math::clamp(eval_scalar_ref(self, layer.metal, ctx, &vm, 0.0f), 0.0f, 1.0f);
-				s.ao = math::clamp(eval_scalar_ref(self, layer.ao, ctx, &vm, 1.0f), 0.0f, 1.0f);
-				s.height = eval_scalar_ref(self, layer.height, ctx, &vm, 0.0f) + eval_scalar_ref(self, layer.bump, ctx, &vm, 0.0f);
-				s.detail_bump = eval_scalar_ref(self, layer.detail_bump, ctx, &vm, 0.0f);
-				s.normal_strength = math::clamp(eval_scalar_ref(self, layer.normal_strength, ctx, &vm, 1.0f), 0.0f, 8.0f);
-				if (layer.normal_map.valid)
-				{
-					Vec4f nc = eval_color_val(self, &layer.normal_map, ctx, &vm, { 0.5f, 0.5f, 1.0f, 1.0f });
-					s.tangent_normal = decode_tangent_normal(nc, layer.normal_flip_y);
-					s.has_tangent_normal = true;
-				}
-				s.emissive = { 0, 0, 0 };
-				s.emissive_strength = 0.0f;
-				if (layer.color_b.valid)
-				{
-					Vec4f ec = eval_color_val(self, &layer.color_b, ctx, &vm, { 0, 0, 0, 1 });
-					float es = eval_scalar_ref(self, layer.emissive_strength, ctx, &vm, 1.0f);
-					blend_emissive_hdr(s, { ec.x, ec.y, ec.z }, es, 1.0f);
-				}
-				if (layer.sheen_color.valid)
-				{
-					Vec4f sc = eval_color_val(self, &layer.sheen_color, ctx, &vm, { 0, 0, 0, 1 });
-					s.sheen_color = clamp_rgb({ sc.x, sc.y, sc.z });
-					s.sheen_roughness = math::clamp(eval_scalar_ref(self, layer.sheen_rough, ctx, &vm, 0.5f), 0.0f, 1.0f);
-				}
-				else if (layer.sheen_rough.valid)
-				{
-					s.sheen_roughness = math::clamp(eval_scalar_ref(self, layer.sheen_rough, ctx, &vm, 0.0f), 0.0f, 1.0f);
-				}
-				if (layer.clearcoat.valid)
-				{
-					s.clearcoat = math::clamp(eval_scalar_ref(self, layer.clearcoat, ctx, &vm, 0.0f), 0.0f, 1.0f);
-					s.clearcoat_roughness = math::clamp(eval_scalar_ref(self, layer.clearcoat_rough, ctx, &vm, 0.08f), 0.0f, 1.0f);
-				}
-				else if (layer.clearcoat_rough.valid)
-				{
-					s.clearcoat_roughness = math::clamp(eval_scalar_ref(self, layer.clearcoat_rough, ctx, &vm, 0.0f), 0.0f, 1.0f);
-				}
-				if (layer.clearcoat_bump.valid)
-				{
-					s.clearcoat_bump = eval_scalar_ref(self, layer.clearcoat_bump, ctx, &vm, 0.0f);
-				}
-				if (layer.anisotropy.valid)
-				{
-					s.anisotropy = math::clamp(eval_scalar_ref(self, layer.anisotropy, ctx, &vm, 0.0f), 0.0f, 1.0f);
-				}
-				if (layer.anisotropy_rot.valid)
-				{
-					float deg = eval_scalar_ref(self, layer.anisotropy_rot, ctx, &vm, 0.0f);
-					s.anisotropy_rotation = math::is_finite(deg) ? (float)kmath::deg_to_rad((double)deg) : 0.0f;
-				}
-				if (layer.specular.valid || layer.specular_color.valid)
-				{
-					s.has_specular = true;
-					s.specular = layer.specular.valid
-						? math::clamp(eval_scalar_ref(self, layer.specular, ctx, &vm, 1.0f), 0.0f, 1.0f)
-						: 1.0f;
-					if (layer.specular_color.valid)
-					{
-						Vec4f spc = eval_color_val(self, &layer.specular_color, ctx, &vm, { 1.0f, 1.0f, 1.0f, 1.0f });
-						s.specular_color = clamp_rgb({ spc.x, spc.y, spc.z });
-					}
-					else
-					{
-						s.specular_color = { 1.0f, 1.0f, 1.0f };
-					}
-				}
-				if (layer.transmission.valid)
-				{
-					s.transmission = math::clamp(eval_scalar_ref(self, layer.transmission, ctx, &vm, 0.0f), 0.0f, 1.0f);
-				}
-				if (layer.thickness.valid)
-				{
-					float th = eval_scalar_ref(self, layer.thickness, ctx, &vm, 0.0f);
-					s.thickness = math::is_finite(th) ? math::max(0.0f, th) : 0.0f;
-				}
+				eval_base_pbr_stage(self, layer, ctx, &vm, s);
 
 			case BASE_PRESET:
 				PresetParams pp = layer.preset;
@@ -3226,219 +3624,18 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 
 			case MAT_COPY:
 				uint src_idx = layer.src_mat_reg < (uint)TEX_VM_MREG_CAP ? layer.src_mat_reg : 0u;
-				*s = vm.mregs[src_idx];
+				*s = mregs[src_idx];
 
 			case MAT_BLEND:
 				uint src_idx = layer.src_mat_reg < (uint)TEX_VM_MREG_CAP ? layer.src_mat_reg : 0u;
-				PbrSample src = vm.mregs[src_idx];
-				float raw_m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f)
-					* math::clamp(eval_scalar_ref(self, layer.opacity, ctx, &vm, 1.0f), 0.0f, 1.0f);
-				if (raw_m <= 1e-6f) break;
-
-				float w = raw_m;
-				if (layer.use_height_blend)
-				{
-					float hc = math::clamp(eval_scalar_ref(self, layer.height_contrast, ctx, &vm, 0.75f), 0.0f, 1.0f);
-					float ho = eval_scalar_ref(self, layer.height_offset, ctx, &vm, 0.0f);
-					w = height_blend_weight(s.height, src.height, raw_m, hc, ho);
-				}
-				if (w <= 1e-6f) break;
-
-				Vec3f blended_col = blend_rgb(layer.color_blend, s.albedo, src.albedo);
-				s.albedo = s.albedo.lerp(clamp_rgb(blended_col), w);
-				float blended_r = blend_scalar(layer.rough_blend, s.roughness, src.roughness);
-				s.roughness = math::clamp(kmath::lerp_f(s.roughness, blended_r, w), 0.02f, 1.0f);
-				s.metallic = math::clamp(kmath::lerp_f(s.metallic, src.metallic, w), 0.0f, 1.0f);
-				s.ao = math::clamp(kmath::lerp_f(s.ao, src.ao, w), 0.0f, 1.0f);
-				s.alpha = math::clamp(kmath::lerp_f(s.alpha, src.alpha, w), 0.0f, 1.0f);
-				s.height = apply_height_blend(layer.height_blend, s.height, src.height, w);
-				s.detail_bump = kmath::lerp_f(s.detail_bump, src.detail_bump, w);
-				s.normal_strength = math::clamp(kmath::lerp_f(s.normal_strength, src.normal_strength, w), 0.0f, 8.0f);
-				if (s.has_tangent_normal || src.has_tangent_normal)
-				{
-					Vec3f bn = s.has_tangent_normal ? s.tangent_normal : (Vec3f){ 0.0f, 0.0f, 1.0f };
-					Vec3f tn = src.has_tangent_normal ? src.tangent_normal : (Vec3f){ 0.0f, 0.0f, 1.0f };
-					s.tangent_normal = blend_tangent_normals(bn, tn, w);
-					s.has_tangent_normal = true;
-				}
-				blend_emissive_hdr(s, src.emissive, src.emissive_strength, w);
-				s.sheen_color = s.sheen_color.lerp(clamp_rgb(src.sheen_color), w);
-				s.sheen_roughness = math::clamp(kmath::lerp_f(s.sheen_roughness, src.sheen_roughness, w), 0.0f, 1.0f);
-				s.clearcoat = math::clamp(kmath::lerp_f(s.clearcoat, src.clearcoat, w), 0.0f, 1.0f);
-				s.clearcoat_roughness = math::clamp(kmath::lerp_f(s.clearcoat_roughness, src.clearcoat_roughness, w), 0.0f, 1.0f);
-				s.clearcoat_bump = kmath::lerp_f(s.clearcoat_bump, src.clearcoat_bump, w);
-				s.anisotropy = math::clamp(kmath::lerp_f(s.anisotropy, src.anisotropy, w), 0.0f, 1.0f);
-				s.anisotropy_rotation = kmath::lerp_f(s.anisotropy_rotation, src.anisotropy_rotation, w);
-				if (s.has_specular || src.has_specular)
-				{
-					float sf_a = s.has_specular ? s.specular : 1.0f;
-					float sf_b = src.has_specular ? src.specular : 1.0f;
-					Vec3f sc_a = s.has_specular ? s.specular_color : (Vec3f){ 1.0f, 1.0f, 1.0f };
-					Vec3f sc_b = src.has_specular ? src.specular_color : (Vec3f){ 1.0f, 1.0f, 1.0f };
-					s.specular = math::clamp(kmath::lerp_f(sf_a, sf_b, w), 0.0f, 1.0f);
-					s.specular_color = sc_a.lerp(clamp_rgb(sc_b), w);
-					s.has_specular = true;
-				}
-				s.transmission = math::clamp(kmath::lerp_f(s.transmission, src.transmission, w), 0.0f, 1.0f);
-				s.thickness = math::max(0.0f, kmath::lerp_f(s.thickness, src.thickness, w));
+				eval_mat_blend_stage(self, layer, ctx, &vm, s, mregs[src_idx]);
 
 			case LAYER:
-				float raw_m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f)
-					* math::clamp(eval_scalar_ref(self, layer.opacity, ctx, &vm, 1.0f), 0.0f, 1.0f);
-				if (raw_m <= 1e-6f) break;
-
-				bool has_h = layer.height.valid;
-				bool has_b = layer.bump.valid;
-				float top_h = has_h ? eval_scalar_ref(self, layer.height, ctx, &vm, s.height) : s.height;
-				float bump_val = has_b ? eval_scalar_ref(self, layer.bump, ctx, &vm, 0.0f) : 0.0f;
-				float cmp_h = has_h ? (top_h + bump_val) : (s.height + bump_val);
-
-				float w = raw_m;
-				if (layer.use_height_blend)
-				{
-					float hc = math::clamp(eval_scalar_ref(self, layer.height_contrast, ctx, &vm, 0.75f), 0.0f, 1.0f);
-					float ho = eval_scalar_ref(self, layer.height_offset, ctx, &vm, 0.0f);
-					w = height_blend_weight(s.height, cmp_h, raw_m, hc, ho);
-				}
-				if (w <= 1e-6f) break;
-
-				if (layer.color_a.valid)
-				{
-					Vec4f c = eval_color_val(self, &layer.color_a, ctx, &vm, { s.albedo.x, s.albedo.y, s.albedo.z, s.alpha });
-					Vec3f top_rgb = clamp_rgb({ c.x, c.y, c.z });
-					Vec3f blended = blend_rgb(layer.color_blend, s.albedo, top_rgb);
-					s.albedo = s.albedo.lerp(clamp_rgb(blended), w);
-					if (layer.color_a.has_alpha && !layer.alpha.valid)
-					{
-						s.alpha = kmath::lerp_f(s.alpha, math::clamp(c.w, 0.0f, 1.0f), w);
-					}
-				}
-				if (layer.rough_a.valid)
-				{
-					float top_r = math::clamp(eval_scalar_ref(self, layer.rough_a, ctx, &vm, s.roughness), 0.02f, 1.0f);
-					float blended_r = blend_scalar(layer.rough_blend, s.roughness, top_r);
-					s.roughness = math::clamp(kmath::lerp_f(s.roughness, blended_r, w), 0.02f, 1.0f);
-				}
-				if (layer.metal.valid)
-				{
-					float met = math::clamp(eval_scalar_ref(self, layer.metal, ctx, &vm, s.metallic), 0.0f, 1.0f);
-					s.metallic = kmath::lerp_f(s.metallic, met, w);
-				}
-				if (has_h)
-				{
-					s.height = apply_height_blend(layer.height_blend, s.height, top_h, w);
-				}
-				if (has_b)
-				{
-					s.height += bump_val * w;
-				}
-				if (layer.detail_bump.valid)
-				{
-					s.detail_bump += eval_scalar_ref(self, layer.detail_bump, ctx, &vm, 0.0f) * w;
-				}
-				if (layer.normal_strength.valid)
-				{
-					float ns = math::clamp(eval_scalar_ref(self, layer.normal_strength, ctx, &vm, s.normal_strength), 0.0f, 8.0f);
-					s.normal_strength = kmath::lerp_f(s.normal_strength, ns, w);
-				}
-				if (layer.normal_map.valid)
-				{
-					Vec4f nc = eval_color_val(self, &layer.normal_map, ctx, &vm, { 0.5f, 0.5f, 1.0f, 1.0f });
-					Vec3f tn = decode_tangent_normal(nc, layer.normal_flip_y);
-					Vec3f bn = s.has_tangent_normal ? s.tangent_normal : (Vec3f){ 0.0f, 0.0f, 1.0f };
-					s.tangent_normal = blend_tangent_normals(bn, tn, w);
-					s.has_tangent_normal = true;
-				}
-				else if (s.has_tangent_normal && (layer.color_a.valid || has_h))
-				{
-					s.tangent_normal = blend_tangent_normals(s.tangent_normal, { 0.0f, 0.0f, 1.0f }, w);
-				}
-				if (layer.alpha.valid)
-				{
-					float a = math::clamp(eval_scalar_ref(self, layer.alpha, ctx, &vm, s.alpha), 0.0f, 1.0f);
-					s.alpha = kmath::lerp_f(s.alpha, a, w);
-				}
-				if (layer.ao.valid)
-				{
-					float ao_v = math::clamp(eval_scalar_ref(self, layer.ao, ctx, &vm, s.ao), 0.0f, 1.0f);
-					s.ao = kmath::lerp_f(s.ao, ao_v, w);
-				}
-				if (layer.color_b.valid)
-				{
-					Vec4f ec = eval_color_val(self, &layer.color_b, ctx, &vm, { 0, 0, 0, 1 });
-					float es = eval_scalar_ref(self, layer.emissive_strength, ctx, &vm, 1.0f);
-					blend_emissive_hdr(s, { ec.x, ec.y, ec.z }, es, w);
-				}
-				if (layer.sheen_color.valid)
-				{
-					Vec4f sc = eval_color_val(self, &layer.sheen_color, ctx, &vm, { s.sheen_color.x, s.sheen_color.y, s.sheen_color.z, 1.0f });
-					s.sheen_color = s.sheen_color.lerp(clamp_rgb({ sc.x, sc.y, sc.z }), w);
-				}
-				if (layer.sheen_rough.valid)
-				{
-					float sr = math::clamp(eval_scalar_ref(self, layer.sheen_rough, ctx, &vm, s.sheen_roughness), 0.0f, 1.0f);
-					s.sheen_roughness = kmath::lerp_f(s.sheen_roughness, sr, w);
-				}
-				if (layer.clearcoat.valid)
-				{
-					float cc = math::clamp(eval_scalar_ref(self, layer.clearcoat, ctx, &vm, s.clearcoat), 0.0f, 1.0f);
-					s.clearcoat = kmath::lerp_f(s.clearcoat, cc, w);
-				}
-				if (layer.clearcoat_rough.valid)
-				{
-					float ccr = math::clamp(eval_scalar_ref(self, layer.clearcoat_rough, ctx, &vm, s.clearcoat_roughness), 0.0f, 1.0f);
-					s.clearcoat_roughness = kmath::lerp_f(s.clearcoat_roughness, ccr, w);
-				}
-				if (layer.clearcoat_bump.valid)
-				{
-					s.clearcoat_bump += eval_scalar_ref(self, layer.clearcoat_bump, ctx, &vm, 0.0f) * w;
-				}
-				if (layer.anisotropy.valid)
-				{
-					float an = math::clamp(eval_scalar_ref(self, layer.anisotropy, ctx, &vm, s.anisotropy), 0.0f, 1.0f);
-					s.anisotropy = kmath::lerp_f(s.anisotropy, an, w);
-				}
-				if (layer.anisotropy_rot.valid)
-				{
-					float deg = eval_scalar_ref(self, layer.anisotropy_rot, ctx, &vm, 0.0f);
-					float rad = math::is_finite(deg) ? (float)kmath::deg_to_rad((double)deg) : s.anisotropy_rotation;
-					s.anisotropy_rotation = kmath::lerp_f(s.anisotropy_rotation, rad, w);
-				}
-				if (layer.specular.valid || layer.specular_color.valid)
-				{
-					if (!s.has_specular)
-					{
-						s.specular = 1.0f;
-						s.specular_color = { 1.0f, 1.0f, 1.0f };
-						s.has_specular = true;
-					}
-					if (layer.specular.valid)
-					{
-						float sf = math::clamp(eval_scalar_ref(self, layer.specular, ctx, &vm, s.specular), 0.0f, 1.0f);
-						s.specular = kmath::lerp_f(s.specular, sf, w);
-					}
-					if (layer.specular_color.valid)
-					{
-						Vec4f spc = eval_color_val(self, &layer.specular_color, ctx, &vm, { s.specular_color.x, s.specular_color.y, s.specular_color.z, 1.0f });
-						s.specular_color = s.specular_color.lerp(clamp_rgb({ spc.x, spc.y, spc.z }), w);
-					}
-				}
-				if (layer.transmission.valid)
-				{
-					float tr = math::clamp(eval_scalar_ref(self, layer.transmission, ctx, &vm, s.transmission), 0.0f, 1.0f);
-					s.transmission = kmath::lerp_f(s.transmission, tr, w);
-				}
-				if (layer.thickness.valid)
-				{
-					float th = eval_scalar_ref(self, layer.thickness, ctx, &vm, s.thickness);
-					float th_clamped = math::is_finite(th) ? math::max(0.0f, th) : s.thickness;
-					s.thickness = kmath::lerp_f(s.thickness, th_clamped, w);
-				}
+				eval_layer_stage(self, layer, ctx, &vm, s);
 
 			case BUMP:
 				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
-				float amt = eval_scalar_ref(self, layer.bump, ctx, &vm, 0.0f);
-				s.height += amt * m;
+				s.height += eval_scalar_ref(self, layer.bump, ctx, &vm, 0.0f) * m;
 
 			case STRIPE:
 				float base_m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
@@ -3477,10 +3674,7 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 					float met = math::clamp(eval_scalar_ref(self, layer.metal, ctx, &vm, s.metallic), 0.0f, 1.0f);
 					s.metallic = kmath::lerp_f(s.metallic, met, m);
 				}
-				if (layer.bump.valid)
-				{
-					s.height += eval_scalar_ref(self, layer.bump, ctx, &vm, 0.0f) * m;
-				}
+				if (layer.bump.valid) s.height += eval_scalar_ref(self, layer.bump, ctx, &vm, 0.0f) * m;
 				if (layer.alpha.valid)
 				{
 					float a = math::clamp(eval_scalar_ref(self, layer.alpha, ctx, &vm, s.alpha), 0.0f, 1.0f);
@@ -3501,18 +3695,15 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 
 				Vec4f ca = eval_color_val(self, &layer.color_a, ctx, &vm, { 0.09f, 0.09f, 0.10f, 1.0f });
 				Vec4f cb = eval_color_val(self, &layer.color_b, ctx, &vm, { 0.17f, 0.17f, 0.19f, 1.0f });
-				Vec3f col_a = { ca.x, ca.y, ca.z };
-				Vec3f col_b = { cb.x, cb.y, cb.z };
-				Vec3f w_col = col_b.lerp(col_a, tw.strand_a) * tw.shade;
+				Vec3f w_col = ((Vec3f){ cb.x, cb.y, cb.z }).lerp({ ca.x, ca.y, ca.z }, tw.strand_a) * tw.shade;
 
 				float ra = math::clamp(eval_scalar_ref(self, layer.rough_a, ctx, &vm, 0.22f), 0.02f, 1.0f);
 				float rb = math::clamp(eval_scalar_ref(self, layer.rough_b, ctx, &vm, 0.38f), 0.02f, 1.0f);
-				float w_rough = kmath::lerp_f(rb, ra, tw.strand_a);
 				float w_metal = math::clamp(eval_scalar_ref(self, layer.metal, ctx, &vm, 0.12f), 0.0f, 1.0f);
 				float w_bump = eval_scalar_ref(self, layer.bump, ctx, &vm, 0.14f);
 
 				s.albedo = s.albedo.lerp(clamp_rgb(w_col), m);
-				s.roughness = kmath::lerp_f(s.roughness, w_rough, m);
+				s.roughness = kmath::lerp_f(s.roughness, kmath::lerp_f(rb, ra, tw.strand_a), m);
 				s.metallic = kmath::lerp_f(s.metallic, w_metal, m);
 				s.height += (tw.height - 0.5f) * w_bump * m;
 
@@ -3520,9 +3711,9 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
 				if (m <= 1e-6f) break;
 				float sc = math::max(1e-4f, eval_scalar_ref(self, layer.scale, ctx, &vm, 8.0f));
-				int cx = (int)math::floor(ctx.pos.x * sc);
-				int cy = (int)math::floor(ctx.pos.y * sc);
-				int cz = (int)math::floor(ctx.pos.z * sc);
+				int cx = safe_floor_i(ctx.pos.x * sc);
+				int cy = safe_floor_i(ctx.pos.y * sc);
+				int cz = safe_floor_i(ctx.pos.z * sc);
 				bool is_a = ((cx + cy + cz) & 1) == 0;
 
 				Vec4f ca = eval_color_val(self, &layer.color_a, ctx, &vm, { 0.86f, 0.86f, 0.86f, 1.0f });
@@ -3546,41 +3737,7 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				if (b_amt != 0.0f) s.height += (is_a ? 0.5f : -0.5f) * b_amt * m;
 
 			case BRICKS:
-				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
-				if (m <= 1e-6f) break;
-				float sc = math::max(1e-4f, eval_scalar_ref(self, layer.scale, ctx, &vm, 6.0f));
-				float mortar = eval_scalar_ref(self, layer.param_a, ctx, &vm, 0.08f);
-				float vary = math::clamp(eval_scalar_ref(self, layer.vary, ctx, &vm, 0.08f), 0.0f, 1.0f);
-				BrickSample br = eval_bricks_3d(ctx.pos, ctx.normal, sc, mortar, seed + 131u);
-
-				Vec4f bc = eval_color_val(self, &layer.color_a, ctx, &vm, { 0.56f, 0.24f, 0.18f, 1.0f });
-				Vec4f mc = eval_color_val(self, &layer.color_b, ctx, &vm, { 0.62f, 0.60f, 0.55f, 1.0f });
-				float grain = kmath::fbm3(ctx.pos * (sc * 2.2f), 3, seed + 173u);
-
-				float v_tint = vary * 1.5f;
-				Vec3f tint_cool = { 1.0f - v_tint, 1.0f - v_tint * 0.80f, 1.0f - v_tint * 0.45f };
-				Vec3f tint_warm = { 1.0f + v_tint, 1.0f + v_tint * 0.45f, 1.0f - v_tint * 0.35f };
-				Vec3f tint = tint_cool.lerp(tint_warm, br.tint);
-				float block_luma = 1.0f + (br.relief_var - 0.5f) * 2.0f * vary;
-				Vec3f brick_col = (Vec3f){ bc.x, bc.y, bc.z } * tint * block_luma * (0.90f + 0.20f * grain);
-				Vec3f mortar_col = (Vec3f){ mc.x, mc.y, mc.z } * (0.90f + 0.18f * grain);
-				Vec3f final_col = mortar_col.lerp(brick_col, br.brick_mask);
-
-				float br_rough = math::clamp(eval_scalar_ref(self, layer.rough_a, ctx, &vm, 0.84f), 0.02f, 1.0f);
-				float rough_mod = (br.rough_var - 0.5f) * 2.0f * vary;
-				float r_brick = math::clamp(br_rough * (0.94f + 0.12f * (1.0f - grain)) + rough_mod, 0.02f, 1.0f);
-				float r_out = kmath::lerp_f(math::min(1.0f, br_rough + 0.10f), r_brick, br.brick_mask);
-				float b_amt = eval_scalar_ref(self, layer.bump, ctx, &vm, 0.18f);
-				float block_relief = ((br.relief_var - 0.5f) * 0.8f * br.height + br.face_tilt * 0.45f) * vary;
-
-				s.albedo = s.albedo.lerp(clamp_rgb(final_col), m);
-				s.roughness = kmath::lerp_f(s.roughness, math::clamp(r_out, 0.02f, 1.0f), m);
-				if (layer.metal.valid)
-				{
-					float met = math::clamp(eval_scalar_ref(self, layer.metal, ctx, &vm, s.metallic), 0.0f, 1.0f);
-					s.metallic = kmath::lerp_f(s.metallic, met * br.brick_mask, m);
-				}
-				s.height += ((br.height - 0.5f) * b_amt + block_relief * b_amt + (grain - 0.5f) * b_amt * 0.18f) * m;
+				eval_bricks_stage(self, layer, seed, ctx, &vm, s);
 
 			case HEX:
 				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
@@ -3602,67 +3759,17 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				if (layer.rough_a.valid)
 				{
 					float r_panel = math::clamp(eval_scalar_ref(self, layer.rough_a, ctx, &vm, s.roughness), 0.02f, 1.0f);
-					float r_hex = kmath::lerp_f(0.85f, r_panel, hx.panel_mask);
-					s.roughness = kmath::lerp_f(s.roughness, r_hex, m);
+					s.roughness = kmath::lerp_f(s.roughness, kmath::lerp_f(0.85f, r_panel, hx.panel_mask), m);
 				}
 				if (layer.metal.valid)
 				{
 					float met = math::clamp(eval_scalar_ref(self, layer.metal, ctx, &vm, s.metallic), 0.0f, 1.0f);
 					s.metallic = kmath::lerp_f(s.metallic, met * hx.panel_mask, m);
 				}
-				float b_amt = eval_scalar_ref(self, layer.bump, ctx, &vm, 0.16f);
-				s.height += (hx.height - 0.5f) * b_amt * m;
+				s.height += (hx.height - 0.5f) * eval_scalar_ref(self, layer.bump, ctx, &vm, 0.16f) * m;
 
 			case PANEL_LINES:
-				float base_m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
-				if (base_m <= 1e-6f) break;
-				float sc = math::max(1e-4f, eval_scalar_ref(self, layer.scale, ctx, &vm, 3.0f));
-				float width = eval_scalar_ref(self, layer.param_a, ctx, &vm, 0.02f);
-				float depth = eval_scalar_ref(self, layer.bump, ctx, &vm, 0.18f);
-				float vary = math::clamp(eval_scalar_ref(self, layer.vary, ctx, &vm, 0.05f), 0.0f, 1.0f);
-				float seam_raw = eval_panel_lines_3d(ctx.pos, ctx.normal, sc, width);
-				float seam = seam_raw * base_m;
-
-				if (vary > 1e-6f)
-				{
-					float panel_m = (1.0f - seam_raw) * base_m;
-					if (panel_m > 1e-6f)
-					{
-						Vec2f pvar = eval_panel_cell_3d(ctx.pos, ctx.normal, sc, seed + 163u);
-						float alb_delta = (pvar.x - 0.5f) * 2.0f * vary;
-						float rgh_delta = (pvar.y - 0.5f) * 2.0f * vary;
-						s.albedo = clamp_rgb(s.albedo * (1.0f + alb_delta * panel_m));
-						s.roughness = math::clamp(s.roughness + rgh_delta * panel_m, 0.02f, 1.0f);
-					}
-				}
-
-				if (seam <= 1e-6f) break;
-
-				s.height -= depth * seam;
-				if (layer.color_a.valid)
-				{
-					Vec4f sc_col = eval_color_val(self, &layer.color_a, ctx, &vm, { 0.05f, 0.05f, 0.06f, 1.0f });
-					s.albedo = s.albedo.lerp(clamp_rgb({ sc_col.x, sc_col.y, sc_col.z }), seam);
-				}
-				else
-				{
-					s.albedo = s.albedo.lerp(s.albedo * 0.30f, seam);
-				}
-				if (layer.rough_a.valid)
-				{
-					float r = math::clamp(eval_scalar_ref(self, layer.rough_a, ctx, &vm, 0.85f), 0.02f, 1.0f);
-					s.roughness = kmath::lerp_f(s.roughness, r, seam);
-				}
-				else
-				{
-					s.roughness = kmath::lerp_f(s.roughness, 0.88f, seam * 0.6f);
-				}
-				if (layer.metal.valid)
-				{
-					float met = math::clamp(eval_scalar_ref(self, layer.metal, ctx, &vm, 0.0f), 0.0f, 1.0f);
-					s.metallic = kmath::lerp_f(s.metallic, met, seam);
-				}
-				s.ao *= math::clamp(1.0f - 0.40f * seam, 0.0f, 1.0f);
+				eval_panel_lines_stage(self, layer, seed, ctx, &vm, s);
 
 			case EMISSIVE:
 				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
@@ -3724,20 +3831,14 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				s.anisotropy = kmath::lerp_f(s.anisotropy, an, m);
 				if (layer.anisotropy_rot.valid)
 				{
-					float deg = eval_scalar_ref(self, layer.anisotropy_rot, ctx, &vm, 0.0f);
-					float rad = math::is_finite(deg) ? (float)kmath::deg_to_rad((double)deg) : s.anisotropy_rotation;
+					float rad = eval_anisotropy_rad(self, layer.anisotropy_rot, ctx, &vm, s.anisotropy_rotation);
 					s.anisotropy_rotation = kmath::lerp_f(s.anisotropy_rotation, rad, m);
 				}
 
 			case SPECULAR:
 				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
 				if (m <= 1e-6f) break;
-				if (!s.has_specular)
-				{
-					s.specular = 1.0f;
-					s.specular_color = { 1.0f, 1.0f, 1.0f };
-					s.has_specular = true;
-				}
+				ensure_specular_initialized(s);
 				if (layer.specular.valid)
 				{
 					float sf = math::clamp(eval_scalar_ref(self, layer.specular, ctx, &vm, 1.0f), 0.0f, 1.0f);
@@ -3756,22 +3857,19 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				s.transmission = kmath::lerp_f(s.transmission, tr, m);
 				if (layer.thickness.valid)
 				{
-					float th = eval_scalar_ref(self, layer.thickness, ctx, &vm, s.thickness);
-					float th_clamped = math::is_finite(th) ? math::max(0.0f, th) : s.thickness;
-					s.thickness = kmath::lerp_f(s.thickness, th_clamped, m);
+					float th = eval_nonneg_thickness(self, layer.thickness, ctx, &vm, s.thickness);
+					s.thickness = kmath::lerp_f(s.thickness, th, m);
 				}
 
 			case VOLUME:
 				float m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
 				if (m <= 1e-6f) break;
-				float th = eval_scalar_ref(self, layer.thickness, ctx, &vm, 0.1f);
-				float th_clamped = math::is_finite(th) ? math::max(0.0f, th) : 0.1f;
-				s.thickness = kmath::lerp_f(s.thickness, th_clamped, m);
+				float th = eval_nonneg_thickness(self, layer.thickness, ctx, &vm, 0.1f);
+				s.thickness = kmath::lerp_f(s.thickness, th, m);
 
 			case IMAGE:
 				float base_m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f);
-				if (base_m <= 1e-6f) break;
-				if (layer.image_idx >= images.len) break;
+				if (base_m <= 1e-6f || layer.image_idx >= images.len) break;
 				float sc = math::max(1e-4f, eval_scalar_ref(self, layer.scale, ctx, &vm, 1.0f));
 				float str = math::clamp(eval_scalar_ref(self, layer.strength, ctx, &vm, 1.0f), 0.0f, 1.0f);
 
@@ -3798,179 +3896,11 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 				}
 
 			case DECAL_PROJ:
-				float base_m = math::clamp(eval_scalar_ref(self, layer.mask, ctx, &vm, 1.0f), 0.0f, 1.0f)
-					* math::clamp(eval_scalar_ref(self, layer.opacity, ctx, &vm, 1.0f), 0.0f, 1.0f);
-				if (base_m <= 1e-6f) break;
-				if (layer.decal_idx < 0 || (sz)layer.decal_idx >= decals.len) break;
-				TexDecalDesc* dd = &decals[layer.decal_idx];
-				DecalProjHit hit = eval_decal_projection(self, dd, ctx, &vm);
-				if (!hit.active) break;
-
-				float w = 0.0f;
-				bool apply_color = false;
-				Vec3f decal_rgb = s.albedo;
-				if (dd.kind == DECAL_SCALAR)
-				{
-					float dm = math::clamp(eval_decal_hit_scalar(self, dd, &hit, ctx, &vm), 0.0f, 1.0f);
-					w = math::clamp(dm * base_m, 0.0f, 1.0f);
-					if (w <= 1e-6f) break;
-					if (layer.color_a.valid)
-					{
-						Vec4f c = eval_color_val(self, &layer.color_a, ctx, &vm, { s.albedo.x, s.albedo.y, s.albedo.z, 1.0f });
-						decal_rgb = clamp_rgb({ c.x, c.y, c.z });
-						apply_color = true;
-					}
-				}
-				else
-				{
-					Vec4f dc = eval_decal_hit_color(self, dd, &hit, ctx, &vm);
-					w = math::clamp(dc.w * base_m, 0.0f, 1.0f);
-					if (w <= 1e-6f) break;
-					decal_rgb = clamp_rgb({ dc.x, dc.y, dc.z });
-					if (layer.color_a.valid)
-					{
-						Vec4f tint_c = eval_color_val(self, &layer.color_a, ctx, &vm, { 1.0f, 1.0f, 1.0f, 1.0f });
-						decal_rgb = clamp_rgb({
-							decal_rgb.x * tint_c.x,
-							decal_rgb.y * tint_c.y,
-							decal_rgb.z * tint_c.z,
-						});
-					}
-					apply_color = true;
-				}
-
-				if (apply_color)
-				{
-					s.albedo = s.albedo.lerp(decal_rgb, w);
-				}
-				if (layer.rough_a.valid)
-				{
-					float r = math::clamp(eval_scalar_ref(self, layer.rough_a, ctx, &vm, s.roughness), 0.02f, 1.0f);
-					s.roughness = kmath::lerp_f(s.roughness, r, w);
-				}
-				if (layer.metal.valid)
-				{
-					float met = math::clamp(eval_scalar_ref(self, layer.metal, ctx, &vm, s.metallic), 0.0f, 1.0f);
-					s.metallic = kmath::lerp_f(s.metallic, met, w);
-				}
-				if (layer.bump.valid)
-				{
-					s.height += eval_scalar_ref(self, layer.bump, ctx, &vm, 0.0f) * w;
-				}
-				bool has_hmap = dd.height_img >= 0 && (sz)dd.height_img < images.len;
-				float h_luma = 0.5f;
-				float h_mid = 0.5f;
-				if (has_hmap)
-				{
-					Vec4f hc = images[dd.height_img].sample_bilinear_clamped(hit.u, 1.0f - hit.v);
-					h_luma = extract_color_channel(hc, 0);
-					float mid_v = eval_scalar_ref(self, layer.height_mid, ctx, &vm, 0.5f);
-					h_mid = math::is_finite(mid_v) ? mid_v : 0.5f;
-					float h_str = eval_scalar_ref(self, layer.height_strength, ctx, &vm, 0.08f);
-					if (math::is_finite(h_str))
-					{
-						s.height += (h_luma - h_mid) * h_str * w;
-					}
-				}
-				if (layer.detail_bump.valid)
-				{
-					s.detail_bump += eval_scalar_ref(self, layer.detail_bump, ctx, &vm, 0.0f) * w;
-				}
-				if (layer.ao.valid)
-				{
-					float ao_v = math::clamp(eval_scalar_ref(self, layer.ao, ctx, &vm, s.ao), 0.0f, 1.0f);
-					s.ao = kmath::lerp_f(s.ao, ao_v, w);
-				}
-				if (has_hmap && layer.cavity_strength.valid)
-				{
-					float cav_str = eval_scalar_ref(self, layer.cavity_strength, ctx, &vm, 0.0f);
-					if (math::is_finite(cav_str) && cav_str > 0.0f)
-					{
-						float drop = math::max(0.0f, h_mid - h_luma) * cav_str * w;
-						if (drop > 0.0f)
-						{
-							s.ao = math::clamp(s.ao * math::clamp(1.0f - drop, 0.0f, 1.0f), 0.0f, 1.0f);
-						}
-					}
-				}
-				bool has_nmap = dd.normal_img >= 0 && (sz)dd.normal_img < images.len;
-				if (has_nmap || layer.normal_strength.valid)
-				{
-					float d_ns = math::clamp(eval_scalar_ref(self, layer.normal_strength, ctx, &vm, 1.0f), 0.0f, 8.0f);
-					s.normal_strength = kmath::lerp_f(s.normal_strength, d_ns, w);
-				}
-				if (has_nmap)
-				{
-					Vec4f nc = images[dd.normal_img].sample_bilinear_clamped(hit.u, 1.0f - hit.v);
-					Vec3f dn = decode_tangent_normal(nc, layer.normal_flip_y);
-					Vec3f tn = decal_normal_to_tangent_space(dn, ctx.normal, &hit);
-					Vec3f bn = s.has_tangent_normal ? s.tangent_normal : (Vec3f){ 0.0f, 0.0f, 1.0f };
-					s.tangent_normal = blend_tangent_normals(bn, tn, w);
-					s.has_tangent_normal = true;
-				}
-				else if (s.has_tangent_normal && (apply_color || has_hmap))
-				{
-					s.tangent_normal = blend_tangent_normals(s.tangent_normal, { 0.0f, 0.0f, 1.0f }, w);
-				}
-				if (layer.clearcoat.valid)
-				{
-					float cc = math::clamp(eval_scalar_ref(self, layer.clearcoat, ctx, &vm, s.clearcoat), 0.0f, 1.0f);
-					s.clearcoat = kmath::lerp_f(s.clearcoat, cc, w);
-				}
-				if (layer.clearcoat_rough.valid)
-				{
-					float ccr = math::clamp(eval_scalar_ref(self, layer.clearcoat_rough, ctx, &vm, s.clearcoat_roughness), 0.0f, 1.0f);
-					s.clearcoat_roughness = kmath::lerp_f(s.clearcoat_roughness, ccr, w);
-				}
-				if (layer.color_b.valid)
-				{
-					Vec4f ec = eval_color_val(self, &layer.color_b, ctx, &vm, { 0, 0, 0, 1 });
-					float es = eval_scalar_ref(self, layer.emissive_strength, ctx, &vm, 1.0f);
-					blend_emissive_hdr(s, { ec.x, ec.y, ec.z }, es, w);
-				}
+				eval_decal_proj_stage(self, layer, images, decals, ctx, &vm, s);
 		}
 	}
 
-	PbrSample out = vm.mregs[out_reg];
-	out.albedo = clamp_rgb(out.albedo);
-	out.alpha = math::clamp(out.alpha, 0.0f, 1.0f);
-	out.roughness = math::clamp(out.roughness, 0.02f, 1.0f);
-	out.metallic = math::clamp(out.metallic, 0.0f, 1.0f);
-	out.ao = math::clamp(out.ao, 0.0f, 1.0f);
-	out.emissive = clamp_rgb(out.emissive);
-	out.emissive_strength = math::max(0.0f, out.emissive_strength);
-	if (!math::is_finite(out.height)) out.height = 0.0f;
-	if (!math::is_finite(out.detail_bump)) out.detail_bump = 0.0f;
-	out.normal_strength = math::is_finite(out.normal_strength) ? math::clamp(out.normal_strength, 0.0f, 8.0f) : 1.0f;
-	if (!out.has_tangent_normal)
-	{
-		out.tangent_normal = { 0.0f, 0.0f, 1.0f };
-	}
-	else if (!math::is_finite(out.tangent_normal.x)
-		|| !math::is_finite(out.tangent_normal.y)
-		|| !math::is_finite(out.tangent_normal.z)
-		|| out.tangent_normal.dot(out.tangent_normal) < 0.25f)
-	{
-		out.tangent_normal = { 0.0f, 0.0f, 1.0f };
-	}
-	out.sheen_color = clamp_rgb(out.sheen_color);
-	out.sheen_roughness = math::is_finite(out.sheen_roughness) ? math::clamp(out.sheen_roughness, 0.0f, 1.0f) : 0.0f;
-	out.clearcoat = math::is_finite(out.clearcoat) ? math::clamp(out.clearcoat, 0.0f, 1.0f) : 0.0f;
-	out.clearcoat_roughness = math::is_finite(out.clearcoat_roughness) ? math::clamp(out.clearcoat_roughness, 0.0f, 1.0f) : 0.0f;
-	if (!math::is_finite(out.clearcoat_bump)) out.clearcoat_bump = 0.0f;
-	out.anisotropy = math::is_finite(out.anisotropy) ? math::clamp(out.anisotropy, 0.0f, 1.0f) : 0.0f;
-	if (!math::is_finite(out.anisotropy_rotation)) out.anisotropy_rotation = 0.0f;
-	if (!out.has_specular)
-	{
-		out.specular = 1.0f;
-		out.specular_color = { 1.0f, 1.0f, 1.0f };
-	}
-	else
-	{
-		out.specular = math::is_finite(out.specular) ? math::clamp(out.specular, 0.0f, 1.0f) : 1.0f;
-		out.specular_color = clamp_rgb(out.specular_color);
-	}
-	out.transmission = math::is_finite(out.transmission) ? math::clamp(out.transmission, 0.0f, 1.0f) : 0.0f;
-	out.thickness = math::is_finite(out.thickness) ? math::max(0.0f, out.thickness) : 0.0f;
+	PbrSample out = mregs[out_reg];
+	clamp_pbr_sample(&out);
 	return out;
 }

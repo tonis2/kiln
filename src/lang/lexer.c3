@@ -162,6 +162,13 @@ fn char lex_advance(Lexer* lex) @local
 	return c;
 }
 
+fn bool lex_match(Lexer* lex, char expected) @local
+{
+	if (lex_eof(lex) || lex_peek(lex) != expected) return false;
+	lex_advance(lex);
+	return true;
+}
+
 fn void lex_skip_spaces_and_comments(Lexer* lex) @local
 {
 	while (!lex_eof(lex))
@@ -233,7 +240,14 @@ fn Token? lex_scan_string(Lexer* lex, sz start, sz start_line, sz start_col, DSt
 					if (err_out != null)
 					{
 						err_out.clear();
-						err_out.appendf("%d:%d: Unknown escape sequence '\\%c'", esc_line, esc_col, esc);
+						if (esc >= 32 && esc < 127)
+						{
+							err_out.appendf("%d:%d: Unknown escape sequence '\\%c'", esc_line, esc_col, esc);
+						}
+						else
+						{
+							err_out.appendf("%d:%d: Unknown escape sequence '\\x%02x'", esc_line, esc_col, (uint)esc);
+						}
 					}
 					return LEX_ERROR~;
 			}
@@ -387,66 +401,12 @@ fn Token? Lexer.next(&self, DString* err_out = null)
 		case '*': kind = STAR;
 		case '/': kind = SLASH;
 		case '%': kind = PERCENT;
-		case '=':
-			if (lex_peek(self) == '=')
-			{
-				lex_advance(self);
-				kind = EQ_EQ;
-			}
-			else
-			{
-				kind = EQ;
-			}
-		case '!':
-			if (lex_peek(self) == '=')
-			{
-				lex_advance(self);
-				kind = BANG_EQ;
-			}
-			else
-			{
-				kind = BANG;
-			}
-		case '<':
-			if (lex_peek(self) == '=')
-			{
-				lex_advance(self);
-				kind = LT_EQ;
-			}
-			else
-			{
-				kind = LT;
-			}
-		case '>':
-			if (lex_peek(self) == '=')
-			{
-				lex_advance(self);
-				kind = GT_EQ;
-			}
-			else
-			{
-				kind = GT;
-			}
-		case '|':
-			if (lex_peek(self) == '|')
-			{
-				lex_advance(self);
-				kind = PIPE_PIPE;
-			}
-			else
-			{
-				kind = PIPE;
-			}
-		case '&':
-			if (lex_peek(self) == '&')
-			{
-				lex_advance(self);
-				kind = AMP_AMP;
-			}
-			else
-			{
-				kind = AMP;
-			}
+		case '=': kind = lex_match(self, '=') ? EQ_EQ : EQ;
+		case '!': kind = lex_match(self, '=') ? BANG_EQ : BANG;
+		case '<': kind = lex_match(self, '=') ? LT_EQ : LT;
+		case '>': kind = lex_match(self, '=') ? GT_EQ : GT;
+		case '|': kind = lex_match(self, '|') ? PIPE_PIPE : PIPE;
+		case '&': kind = lex_match(self, '&') ? AMP_AMP : AMP;
 		default:
 			if (err_out != null)
 			{
@@ -513,10 +473,16 @@ fn List {Token}? tokenize(String source, Allocator allocator = mem, DString* err
 fn String unescape_string(String lexeme, Allocator allocator)
 {
 	String inner = lexeme[1 : lexeme.len - 2];
-	DString buf;
-	buf.init(allocator, inner.len);
-	defer buf.free();
 
+	sz out_len = 0;
+	for (sz i = 0; i < inner.len; i++)
+	{
+		if (inner[i] == '\\' && i + 1 < inner.len) i++;
+		out_len++;
+	}
+
+	char* buf = alloc::malloc(allocator, out_len + 1);
+	sz out = 0;
 	for (sz i = 0; i < inner.len; i++)
 	{
 		char c = inner[i];
@@ -525,19 +491,20 @@ fn String unescape_string(String lexeme, Allocator allocator)
 			i++;
 			switch (inner[i])
 			{
-				case '"':  buf.append_char('"');
-				case '\'': buf.append_char('\'');
-				case '\\': buf.append_char('\\');
-				case 'n':  buf.append_char('\n');
-				case 't':  buf.append_char('\t');
-				case 'r':  buf.append_char('\r');
-				default:   buf.append_char(inner[i]);
+				case '"':  buf[out++] = '"';
+				case '\'': buf[out++] = '\'';
+				case '\\': buf[out++] = '\\';
+				case 'n':  buf[out++] = '\n';
+				case 't':  buf[out++] = '\t';
+				case 'r':  buf[out++] = '\r';
+				default:   buf[out++] = inner[i];
 			}
 		}
 		else
 		{
-			buf.append_char(c);
+			buf[out++] = c;
 		}
 	}
-	return buf.copy_str(allocator);
+	buf[out_len] = 0;
+	return (String)buf[:out_len];
 }

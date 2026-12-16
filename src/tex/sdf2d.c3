@@ -45,6 +45,33 @@ struct ScatterCellXform
 	float tilt;
 }
 
+<* Shared per-instance scatter tuning passed into internal scatter evaluators. *>
+struct ScatterParams @private
+{
+	float scale;
+	float pos_jitter;
+	float rot_deg;
+	float rot_jitter;
+	float scale_jitter;
+	float vary;
+	float density;
+}
+
+<* Prime seed stride between triplanar scatter planes. *>
+const uint SCATTER_PLANE_SEED_STEP @private = 3571u;
+
+<* Prime seed stride between overlapping splatter layers. *>
+const uint SCATTER_LAYER_SEED_STEP @private = 9973u;
+
+<* Compute deterministic fractional `(u, v)` phase offset for one splatter layer and plane. *>
+fn Vec2f scatter_layer_offset(int li, int plane_id, uint seed) @private @inline
+{
+	return {
+		kmath::hash3_f32(li, 0, plane_id, seed + 509u),
+		kmath::hash3_f32(0, li, plane_id, seed + 563u),
+	};
+}
+
 <* Detailed stamp evaluation result used internally by scatter compositors. *>
 struct StampDetail @local
 {
@@ -354,7 +381,7 @@ fn float sd2d_show(float d, float bevel = 0.05f) @inline
 
  Recognizes `"circle"`, `"box"`, `"hex"`/`"hexagon"`, `"ring"`, `"capsule"`, `"cross"`, and `"dome"`.
 
- @param name : "Stamp shape name"
+ @param [in] name : "Stamp shape name"
 
  @return "Parsed `StampShape` enum value"
  @return? UNKNOWN_STAMP_SHAPE
@@ -472,6 +499,72 @@ fn float eval_stamp_shape(StampShape shape, Vec2f lu_lv, float bevel)
 // Reusable Cell-Instance Scatter Transform & Compositor
 // ---------------------------------------------------------------------------
 
+<* Compute one scatter cell transform from `sp`; `per_x > 0 && per_y > 0` wraps indices periodically. *>
+fn ScatterCellXform eval_scatter_cell_params(
+	float u,
+	float v,
+	int cx,
+	int cy,
+	int per_x,
+	int per_y,
+	ScatterParams* sp,
+	uint seed) @private
+{
+	bool periodic = per_x > 0 && per_y > 0;
+	int wx = periodic ? kmath::wrap_period_i(cx, per_x) : cx;
+	int wy = periodic ? kmath::wrap_period_i(cy, per_y) : cy;
+
+	float dens = math::clamp(sp.density, 0.0f, 1.0f);
+	if (dens <= 0.0f) return { .active = false };
+	if (dens < 1.0f && kmath::hash3_f32(wx, wy, 0, seed + 7u) >= dens)
+	{
+		return { .active = false };
+	}
+
+	float jit = math::clamp(sp.pos_jitter, 0.0f, 0.45f);
+	float jx = (kmath::hash3_f32(wx, wy, 0, seed + 19u) - 0.5f) * 2.0f * jit;
+	float jy = (kmath::hash3_f32(wx, wy, 0, seed + 41u) - 0.5f) * 2.0f * jit;
+	float center_x = (float)cx + 0.5f + jx;
+	float center_y = (float)cy + 0.5f + jy;
+
+	float base_sc = math::clamp(sp.scale, 0.05f, 1.35f);
+	float sj = math::clamp(sp.scale_jitter, 0.0f, 0.9f);
+	float s_rand = kmath::hash3_f32(wx, wy, 0, seed + 71u) * 2.0f - 1.0f;
+	float inst_scale = math::clamp(base_sc * (1.0f + s_rand * sj), 0.05f, 1.35f);
+
+	float r_rand = kmath::hash3_f32(wx, wy, 0, seed + 107u) * 2.0f - 1.0f;
+	float ang_rad = (float)kmath::deg_to_rad((double)(sp.rot_deg + r_rand * sp.rot_jitter));
+	float ca = math::cos(ang_rad);
+	float sa = math::sin(ang_rad);
+
+	float dx = (u - center_x) / inst_scale;
+	float dy = (v - center_y) / inst_scale;
+	Vec2f rot_d = { dx * ca + dy * sa, -dx * sa + dy * ca };
+	Vec2f local_uv = { rot_d.x + 0.5f, rot_d.y + 0.5f };
+
+	if (local_uv.x < -0.15f || local_uv.x > 1.15f || local_uv.y < -0.15f || local_uv.y > 1.15f)
+	{
+		return { .active = false };
+	}
+
+	float v_amt = math::clamp(sp.vary, 0.0f, 1.0f);
+	float cell_id = kmath::hash3_f32(wx, wy, 0, seed + 151u);
+	float h_rand = kmath::hash3_f32(wx, wy, 0, seed + 193u);
+	float height_scale = 1.0f - v_amt * 0.45f * (1.0f - h_rand);
+
+	float tx_rand = kmath::hash3_f32(wx, wy, 0, seed + 239u) * 2.0f - 1.0f;
+	float ty_rand = kmath::hash3_f32(wx, wy, 0, seed + 281u) * 2.0f - 1.0f;
+	float tilt = math::clamp((rot_d.x * tx_rand + rot_d.y * ty_rand) * v_amt, -1.0f, 1.0f);
+
+	return {
+		.active = true,
+		.local_uv = local_uv,
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.height_scale = math::clamp(height_scale, 0.1f, 1.0f),
+		.tilt = tilt,
+	};
+}
+
 <*
  Compute one scatter cell instance's local UV transform, ID, height multiplier, and tilt.
 
@@ -513,58 +606,18 @@ fn ScatterCellXform eval_scatter_cell(
 	float density,
 	uint seed)
 {
-	int wx = periodic ? kmath::wrap_period_i(cx, math::max(per_x, 1)) : cx;
-	int wy = periodic ? kmath::wrap_period_i(cy, math::max(per_y, 1)) : cy;
-
-	float dens = math::clamp(density, 0.0f, 1.0f);
-	if (dens <= 0.0f) return { .active = false };
-	if (dens < 1.0f && pat_hash3_f32(wx, wy, 0, seed + 7u) >= dens)
-	{
-		return { .active = false };
-	}
-
-	float jit = math::clamp(pos_jitter, 0.0f, 0.45f);
-	float jx = (pat_hash3_f32(wx, wy, 0, seed + 19u) - 0.5f) * 2.0f * jit;
-	float jy = (pat_hash3_f32(wx, wy, 0, seed + 41u) - 0.5f) * 2.0f * jit;
-	float center_x = (float)cx + 0.5f + jx;
-	float center_y = (float)cy + 0.5f + jy;
-
-	float base_sc = math::clamp(scale, 0.05f, 1.35f);
-	float sj = math::clamp(scale_jitter, 0.0f, 0.9f);
-	float s_rand = pat_hash3_f32(wx, wy, 0, seed + 71u) * 2.0f - 1.0f;
-	float inst_scale = math::clamp(base_sc * (1.0f + s_rand * sj), 0.05f, 1.35f);
-
-	float r_rand = pat_hash3_f32(wx, wy, 0, seed + 107u) * 2.0f - 1.0f;
-	float ang_rad = (float)kmath::deg_to_rad((double)(rot_deg + r_rand * rot_jitter_deg));
-	float ca = math::cos(ang_rad);
-	float sa = math::sin(ang_rad);
-
-	float dx = (u - center_x) / inst_scale;
-	float dy = (v - center_y) / inst_scale;
-	Vec2f rot_d = { dx * ca + dy * sa, -dx * sa + dy * ca };
-	Vec2f local_uv = { rot_d.x + 0.5f, rot_d.y + 0.5f };
-
-	if (local_uv.x < -0.15f || local_uv.x > 1.15f || local_uv.y < -0.15f || local_uv.y > 1.15f)
-	{
-		return { .active = false };
-	}
-
-	float v_amt = math::clamp(vary, 0.0f, 1.0f);
-	float cell_id = pat_hash3_f32(wx, wy, 0, seed + 151u);
-	float h_rand = pat_hash3_f32(wx, wy, 0, seed + 193u);
-	float height_scale = 1.0f - v_amt * 0.45f * (1.0f - h_rand);
-
-	float tx_rand = pat_hash3_f32(wx, wy, 0, seed + 239u) * 2.0f - 1.0f;
-	float ty_rand = pat_hash3_f32(wx, wy, 0, seed + 281u) * 2.0f - 1.0f;
-	float tilt = math::clamp((rot_d.x * tx_rand + rot_d.y * ty_rand) * v_amt, -1.0f, 1.0f);
-
-	return {
-		.active = true,
-		.local_uv = local_uv,
-		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
-		.height_scale = math::clamp(height_scale, 0.1f, 1.0f),
-		.tilt = tilt,
+	ScatterParams sp = {
+		.scale = scale,
+		.pos_jitter = pos_jitter,
+		.rot_deg = rot_deg,
+		.rot_jitter = rot_jitter_deg,
+		.scale_jitter = scale_jitter,
+		.vary = vary,
+		.density = density,
 	};
+	int px = periodic ? math::max(per_x, 1) : 0;
+	int py = periodic ? math::max(per_y, 1) : 0;
+	return eval_scatter_cell_params(u, v, cx, cy, px, py, &sp, seed);
 }
 
 <* Composite one 3x3 scatter layer into `acc` using height-max (lighten) Z-buffering. *>
@@ -574,15 +627,8 @@ fn void sdf2d_scatter_layer(
 	float v,
 	int per_x,
 	int per_y,
-	bool periodic,
 	StampShape shape,
-	float scale,
-	float pos_jitter,
-	float rot_deg,
-	float rot_jitter_deg,
-	float scale_jitter,
-	float vary,
-	float density,
+	ScatterParams* sp,
 	float bevel,
 	uint seed) @local
 {
@@ -593,10 +639,7 @@ fn void sdf2d_scatter_layer(
 	{
 		for (int dx = -1; dx <= 1; dx++)
 		{
-			ScatterCellXform xf = eval_scatter_cell(
-				u, v, ix + dx, iy + dy, per_x, per_y, periodic,
-				scale, pos_jitter, rot_deg, rot_jitter_deg, scale_jitter,
-				vary, density, seed);
+			ScatterCellXform xf = eval_scatter_cell_params(u, v, ix + dx, iy + dy, per_x, per_y, sp, seed);
 			if (!xf.active) continue;
 
 			StampDetail detail = sdf2d_eval_stamp_detail(shape, xf.local_uv, bevel);
@@ -624,25 +667,16 @@ fn PatternSample sdf2d_splatter_2d(
 	int plane_id,
 	StampShape shape,
 	int num_layers,
-	float density,
-	float scale,
-	float rot_deg,
-	float rot_jitter,
-	float scale_jitter,
-	float vary,
+	ScatterParams* sp,
 	float bevel,
 	uint seed) @local
 {
 	PatternSample acc;
 	for (int li = 0; li < num_layers; li++)
 	{
-		float off_x = pat_hash3_f32(li, 0, plane_id, seed + 509u);
-		float off_y = pat_hash3_f32(0, li, plane_id, seed + 563u);
-		uint layer_seed = seed + (uint)li * 9973u + (uint)plane_id * 3571u;
-		sdf2d_scatter_layer(
-			&acc, u + off_x, v + off_y, 0, 0, false,
-			shape, scale, 0.45f, rot_deg, rot_jitter, scale_jitter,
-			vary, density, bevel, layer_seed);
+		Vec2f off = scatter_layer_offset(li, plane_id, seed);
+		uint layer_seed = seed + (uint)li * SCATTER_LAYER_SEED_STEP + (uint)plane_id * SCATTER_PLANE_SEED_STEP;
+		sdf2d_scatter_layer(&acc, u + off.x, v + off.y, 0, 0, shape, sp, bevel, layer_seed);
 	}
 	return acc;
 }
@@ -687,7 +721,16 @@ fn PatternSample tiler3(
 {
 	float cf = math::max(cols, 1e-4f);
 	float rf = math::max(rows, 1e-4f);
-	Vec3f w = pat_triplanar_weights(normal);
+	Vec3f w = triplanar_weights(normal);
+	ScatterParams sp = {
+		.scale = scale,
+		.pos_jitter = jitter,
+		.rot_deg = rot_deg,
+		.rot_jitter = rot_jitter,
+		.scale_jitter = scale_jitter,
+		.vary = vary,
+		.density = 1.0f,
+	};
 
 	bool has_x = w.x > 1e-5f;
 	bool has_y = w.y > 1e-5f;
@@ -696,27 +739,9 @@ fn PatternSample tiler3(
 	PatternSample sx;
 	PatternSample sy;
 	PatternSample sz_sample;
-	if (has_x)
-	{
-		sdf2d_scatter_layer(
-			&sx, pos.z * cf, pos.y * rf, 0, 0, false,
-			shape, scale, jitter, rot_deg, rot_jitter, scale_jitter,
-			vary, 1.0f, bevel, seed);
-	}
-	if (has_y)
-	{
-		sdf2d_scatter_layer(
-			&sy, pos.x * cf, pos.z * rf, 0, 0, false,
-			shape, scale, jitter, rot_deg, rot_jitter, scale_jitter,
-			vary, 1.0f, bevel, seed + 3571u);
-	}
-	if (has_z)
-	{
-		sdf2d_scatter_layer(
-			&sz_sample, pos.x * cf, pos.y * rf, 0, 0, false,
-			shape, scale, jitter, rot_deg, rot_jitter, scale_jitter,
-			vary, 1.0f, bevel, seed + 7142u);
-	}
+	if (has_x) sdf2d_scatter_layer(&sx, pos.z * cf, pos.y * rf, 0, 0, shape, &sp, bevel, seed);
+	if (has_y) sdf2d_scatter_layer(&sy, pos.x * cf, pos.z * rf, 0, 0, shape, &sp, bevel, seed + SCATTER_PLANE_SEED_STEP);
+	if (has_z) sdf2d_scatter_layer(&sz_sample, pos.x * cf, pos.y * rf, 0, 0, shape, &sp, bevel, seed + 2u * SCATTER_PLANE_SEED_STEP);
 
 	return pat_combine_triplanar(w, has_x, sx, has_y, sy, has_z, sz_sample);
 }
@@ -760,12 +785,18 @@ fn PatternSample tiler_tile(
 	int per_y = kmath::snap_period(rows);
 	float u = kmath::fract_f(pos.x) * (float)per_x;
 	float v = kmath::fract_f(pos.z) * (float)per_y;
+	ScatterParams sp = {
+		.scale = scale,
+		.pos_jitter = jitter,
+		.rot_deg = rot_deg,
+		.rot_jitter = rot_jitter,
+		.scale_jitter = scale_jitter,
+		.vary = vary,
+		.density = 1.0f,
+	};
 
 	PatternSample acc;
-	sdf2d_scatter_layer(
-		&acc, u, v, per_x, per_y, true,
-		shape, scale, jitter, rot_deg, rot_jitter, scale_jitter,
-		vary, 1.0f, bevel, seed + 3571u);
+	sdf2d_scatter_layer(&acc, u, v, per_x, per_y, shape, &sp, bevel, seed + SCATTER_PLANE_SEED_STEP);
 	return acc;
 }
 
@@ -806,7 +837,16 @@ fn PatternSample splatter3(
 	float cf = math::max(count, 1e-4f);
 	int num_layers = math::clamp(layers, 1, 8);
 	Vec3f p = pos * cf;
-	Vec3f w = pat_triplanar_weights(normal);
+	Vec3f w = triplanar_weights(normal);
+	ScatterParams sp = {
+		.scale = scale,
+		.pos_jitter = 0.45f,
+		.rot_deg = rot_deg,
+		.rot_jitter = rot_jitter,
+		.scale_jitter = scale_jitter,
+		.vary = vary,
+		.density = density,
+	};
 
 	bool has_x = w.x > 1e-5f;
 	bool has_y = w.y > 1e-5f;
@@ -815,18 +855,9 @@ fn PatternSample splatter3(
 	PatternSample sx;
 	PatternSample sy;
 	PatternSample sz_sample;
-	if (has_x)
-	{
-		sx = sdf2d_splatter_2d(p.z, p.y, 0, shape, num_layers, density, scale, rot_deg, rot_jitter, scale_jitter, vary, bevel, seed);
-	}
-	if (has_y)
-	{
-		sy = sdf2d_splatter_2d(p.x, p.z, 1, shape, num_layers, density, scale, rot_deg, rot_jitter, scale_jitter, vary, bevel, seed);
-	}
-	if (has_z)
-	{
-		sz_sample = sdf2d_splatter_2d(p.x, p.y, 2, shape, num_layers, density, scale, rot_deg, rot_jitter, scale_jitter, vary, bevel, seed);
-	}
+	if (has_x) sx = sdf2d_splatter_2d(p.z, p.y, 0, shape, num_layers, &sp, bevel, seed);
+	if (has_y) sy = sdf2d_splatter_2d(p.x, p.z, 1, shape, num_layers, &sp, bevel, seed);
+	if (has_z) sz_sample = sdf2d_splatter_2d(p.x, p.y, 2, shape, num_layers, &sp, bevel, seed);
 
 	return pat_combine_triplanar(w, has_x, sx, has_y, sy, has_z, sz_sample);
 }
@@ -871,19 +902,24 @@ fn PatternSample splatter_tile(
 	int num_layers = math::clamp(layers, 1, 8);
 	float ux = kmath::fract_f(pos.x);
 	float uz = kmath::fract_f(pos.z);
+	ScatterParams sp = {
+		.scale = scale,
+		.pos_jitter = 0.45f,
+		.rot_deg = rot_deg,
+		.rot_jitter = rot_jitter,
+		.scale_jitter = scale_jitter,
+		.vary = vary,
+		.density = density,
+	};
 
 	PatternSample acc;
 	for (int li = 0; li < num_layers; li++)
 	{
-		float off_x = pat_hash3_f32(li, 0, 1, seed + 509u);
-		float off_y = pat_hash3_f32(0, li, 1, seed + 563u);
-		float lu = kmath::fract_f(ux + off_x) * fper;
-		float lv = kmath::fract_f(uz + off_y) * fper;
-		uint layer_seed = seed + (uint)li * 9973u + 3571u;
-		sdf2d_scatter_layer(
-			&acc, lu, lv, per, per, true,
-			shape, scale, 0.45f, rot_deg, rot_jitter, scale_jitter,
-			vary, density, bevel, layer_seed);
+		Vec2f off = scatter_layer_offset(li, 1, seed);
+		float lu = kmath::fract_f(ux + off.x) * fper;
+		float lv = kmath::fract_f(uz + off.y) * fper;
+		uint layer_seed = seed + (uint)li * SCATTER_LAYER_SEED_STEP + SCATTER_PLANE_SEED_STEP;
+		sdf2d_scatter_layer(&acc, lu, lv, per, per, shape, &sp, bevel, layer_seed);
 	}
 	return acc;
 }

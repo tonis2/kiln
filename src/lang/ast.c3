@@ -2,8 +2,8 @@
  Arena-indexed Abstract Syntax Tree for `.kiln` programs.
 
  Every expression, statement, argument slice, and owned string lives inside a
- single `Program` container indexed by `ExprId` / `StmtId` (`-1` = none),
- avoiding pointer-chasing trees and making cleanup a single `Program.free()`.
+ single `Program` container indexed by `ExprId` (`NO_EXPR` when absent) and
+ `StmtId`, avoiding pointer-chasing trees and making cleanup a single `Program.free()`.
 *>
 module kiln::lang;
 
@@ -12,14 +12,11 @@ import std::collections::list;
 <* Index into `Program.exprs`, or `NO_EXPR` (`-1`) when absent. *>
 typedef ExprId @constinit = int;
 
-<* Index into `Program.stmts`, or `NO_STMT` (`-1`) when absent. *>
+<* Index into `Program.stmts`. *>
 typedef StmtId @constinit = int;
 
 <* Sentinel indicating no expression node. *>
 const ExprId NO_EXPR = -1;
-
-<* Sentinel indicating no statement node. *>
-const StmtId NO_STMT = -1;
 
 <* Prefix unary operators. *>
 enum UnaryOp : char
@@ -97,10 +94,6 @@ struct ParamDef
 	String name;
 	<* Default value expression, or `NO_EXPR` (`-1`) when required. *>
 	ExprId default_value;
-	<* 1-based line number of the parameter. *>
-	sz line;
-	<* 1-based column number of the parameter. *>
-	sz col;
 }
 
 <* Tagged expression node stored in `Program.exprs`. *>

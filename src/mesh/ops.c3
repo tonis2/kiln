@@ -16,7 +16,8 @@ const int MAX_ARRAY_COUNT = 4096;
 <* Seam snapping and vertex weld tolerance for `op_mirror` in meters. *>
 const double MIRROR_WELD_EPS = 1e-7;
 
-fn double axis_coord(Vec3d v, Axis axis) @local @inline
+<* Return the component of `v` along `axis`. *>
+fn double axis_coord(Vec3d v, Axis axis) @private @inline
 {
 	switch (axis)
 	{
@@ -62,11 +63,7 @@ fn bool face_lies_on_mirror_plane(PolyMesh* m, Face f, Axis axis, double eps) @l
 fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Allocator allocator) @private
 {
 	PolyMesh out;
-	out.init(allocator);
-	out.smooth_shading = m.smooth_shading;
-	out.smooth_angle_deg = m.smooth_angle_deg;
-	out.pivot = m.pivot;
-	out.copy_regions_from(m);
+	out.init_like(m, allocator);
 	if (m.verts.len() == 0 || m.faces.len() == 0) return out;
 
 	bool has_uv = m.uvs.len() == m.face_verts.len() && m.uvs.len() > 0;
@@ -101,6 +98,25 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 			.uv_weight = f.uv_weight,
 			.region_id = f.region_id,
 		});
+	}
+
+	if (m.edge_creases.len() > 0)
+	{
+		sz nv = m.verts.len();
+		m.edge_creases.@each_entry(; entry)
+		{
+			uint old_a = (uint)(entry.key >> 32);
+			uint old_b = (uint)entry.key;
+			if (old_a < nv && old_b < nv)
+			{
+				int na = vmap[old_a];
+				int nb = vmap[old_b];
+				if (na >= 0 && nb >= 0 && na != nb)
+				{
+					out.set_edge_crease((uint)na, (uint)nb, entry.value);
+				}
+			}
+		};
 	}
 
 	return out;
@@ -161,98 +177,19 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
 			.region_id = mapped_rid,
 		});
 	}
-}
 
-struct SavedWeldFace @local
-{
-	RegionId region_id;
-	MatId material;
-	FaceSmoothMode smooth_mode;
-	float smooth_angle_deg;
-	float uv_weight;
-	sz count;
-	Aabb3d box;
-}
-
-// `PolyMesh.weld_vertices` resets `Face.region_id`; restore region tags onto surviving faces.
-fn void mesh_weld_preserving_regions(PolyMesh* m, double eps) @private => @pool()
-{
-	if (m.region_names.len() == 0 || m.faces.len() == 0)
+	if (src.edge_creases.len() > 0)
 	{
-		m.weld_vertices(eps);
-		return;
-	}
-
-	sz old_n = m.faces.len();
-	SavedWeldFace[] saved = alloc::new_array(tmem, SavedWeldFace, old_n);
-	for (sz fi = 0; fi < old_n; fi++)
-	{
-		Face f = m.faces[fi];
-		Aabb3d box;
-		for (sz k = 0; k < f.count; k++)
+		sz src_nv = src.verts.len();
+		src.edge_creases.@each_entry(; entry)
 		{
-			box.expand(m.verts[m.face_verts[f.start + k]]);
-		}
-		saved[fi] = {
-			.region_id = f.region_id,
-			.material = f.material,
-			.smooth_mode = f.smooth_mode,
-			.smooth_angle_deg = f.smooth_angle_deg,
-			.uv_weight = f.uv_weight,
-			.count = f.count,
-			.box = box,
-		};
-	}
-
-	m.weld_vertices(eps);
-
-	sz new_n = m.faces.len();
-	if (new_n == old_n)
-	{
-		for (sz fi = 0; fi < new_n; fi++)
-		{
-			m.faces[fi].region_id = saved[fi].region_id;
-		}
-		return;
-	}
-
-	double pad = eps * 2.0 + 1e-12;
-	sz old_i = 0;
-	for (sz new_i = 0; new_i < new_n; new_i++)
-	{
-		Face nf = m.faces[new_i];
-		uint[] loop = m.face_indices(new_i);
-		while (old_i < old_n)
-		{
-			SavedWeldFace sf = saved[old_i];
-			bool meta_match = sf.material == nf.material
-				&& sf.smooth_mode == nf.smooth_mode
-				&& sf.smooth_angle_deg == nf.smooth_angle_deg
-				&& sf.uv_weight == nf.uv_weight
-				&& sf.count >= nf.count;
-			if (meta_match && sf.box.valid)
+			uint a = (uint)(entry.key >> 32);
+			uint b = (uint)entry.key;
+			if (a < src_nv && b < src_nv && a != b)
 			{
-				bool verts_inside = true;
-				foreach (vi : loop)
-				{
-					Vec3d p = m.verts[vi];
-					if (p.x < sf.box.min.x - pad || p.x > sf.box.max.x + pad
-						|| p.y < sf.box.min.y - pad || p.y > sf.box.max.y + pad
-						|| p.z < sf.box.min.z - pad || p.z > sf.box.max.z + pad)
-					{
-						verts_inside = false;
-						break;
-					}
-				}
-				if (verts_inside)
-				{
-					m.faces[new_i].region_id = sf.region_id;
-					old_i++;
-					break;
-				}
+				dst.set_edge_crease(a + base_vert, b + base_vert, entry.value);
 			}
-			old_i++;
-		}
+		};
 	}
 }
 
@@ -442,10 +379,7 @@ fn PolyMesh op_mirror(PolyMesh* m, Axis axis, bool keep_original = true, bool we
 	}
 
 	PolyMesh out;
-	out.init(allocator);
-	out.smooth_shading = m.smooth_shading;
-	out.smooth_angle_deg = m.smooth_angle_deg;
-	out.pivot = m.pivot;
+	out.init_like(m, allocator);
 
 	if (weld)
 	{
@@ -454,7 +388,7 @@ fn PolyMesh op_mirror(PolyMesh* m, Axis axis, bool keep_original = true, bool we
 
 		append_transformed(&out, &cleaned, kmath::mat4d_identity());
 		append_transformed(&out, &cleaned, mir_mat);
-		mesh_weld_preserving_regions(&out, MIRROR_WELD_EPS);
+		out.weld_vertices(MIRROR_WELD_EPS);
 	}
 	else
 	{
@@ -484,10 +418,7 @@ fn PolyMesh? op_array(PolyMesh* m, int count, Vec3d step, Allocator allocator = 
 	}
 
 	PolyMesh out;
-	out.init(allocator);
-	out.smooth_shading = m.smooth_shading;
-	out.smooth_angle_deg = m.smooth_angle_deg;
-	out.pivot = m.pivot;
+	out.init_like(m, allocator);
 	out.verts.reserve(m.verts.len() * (sz)count);
 	out.faces.reserve(m.faces.len() * (sz)count);
 	out.face_verts.reserve(m.face_verts.len() * (sz)count);
@@ -523,10 +454,7 @@ fn PolyMesh? op_radial(PolyMesh* m, int count, double radius = 0.0, Axis axis = 
 	}
 
 	PolyMesh out;
-	out.init(allocator);
-	out.smooth_shading = m.smooth_shading;
-	out.smooth_angle_deg = m.smooth_angle_deg;
-	out.pivot = m.pivot;
+	out.init_like(m, allocator);
 	out.verts.reserve(m.verts.len() * (sz)count);
 	out.faces.reserve(m.faces.len() * (sz)count);
 	out.face_verts.reserve(m.face_verts.len() * (sz)count);
@@ -561,12 +489,12 @@ fn PolyMesh? op_radial(PolyMesh* m, int count, double radius = 0.0, Axis axis = 
 fn PolyMesh op_merge(PolyMesh[] meshes, Allocator allocator = mem)
 {
 	PolyMesh out;
-	out.init(allocator);
-	if (meshes.len == 0) return out;
-
-	out.smooth_shading = meshes[0].smooth_shading;
-	out.smooth_angle_deg = meshes[0].smooth_angle_deg;
-	out.pivot = meshes[0].pivot;
+	if (meshes.len == 0)
+	{
+		out.init(allocator);
+		return out;
+	}
+	out.init_like(&meshes[0], allocator);
 
 	Mat4d id = kmath::mat4d_identity();
 	foreach (&part : meshes)

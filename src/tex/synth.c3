@@ -14,8 +14,6 @@ module kiln::tex;
 import std::io::path;
 import std::math;
 import std::math::vector;
-import std::os;
-import std::thread;
 import image;
 import image::png;
 import kiln::kmath;
@@ -27,7 +25,7 @@ struct SynthOptions
 	float bump_strength;
 	<* Gutter dilation passes across uncovered texels (`0` defaults to `8`). *>
 	uint gutter_px;
-	<* Worker thread count (`0` = auto from `os::num_cpu()`). *>
+	<* Worker thread count (`0` = auto up to 8). *>
 	uint threads;
 	<* Linear-space crevice AO grounding folded into albedo (`[0, 1]`, default `0.0`). *>
 	float ao_in_albedo;
@@ -82,16 +80,150 @@ fn Vec3f combine_normals_rnm(Vec3f base, Vec3f detail) @private @inline
 	return rn;
 }
 
-fn Vec3f build_fallback_tangent(Vec3f n) @private @inline
-{
-	Vec3f up = math::abs(n.y) < 0.99f ? (Vec3f){ 0.0f, 1.0f, 0.0f } : (Vec3f){ 1.0f, 0.0f, 0.0f };
-	return kmath::vec3f_safe_norm(up.cross(n));
-}
-
 enum SynthPass : char @private
 {
 	SURFACE,
 	NORMALS,
+}
+
+struct SynthStats @local
+{
+	bool has_alpha;
+	bool has_emissive;
+	float peak_emissive;
+	bool has_valid;
+	bool has_sheen;
+	Vec3f sheen_col_min;
+	Vec3f sheen_col_max;
+	float sheen_rough_min;
+	float sheen_rough_max;
+	bool has_clearcoat;
+	float cc_min;
+	float cc_max;
+	float cc_rough_min;
+	float cc_rough_max;
+	float cc_bump_min;
+	float cc_bump_max;
+	bool has_anisotropy;
+	float aniso_min;
+	float aniso_max;
+	float aniso_cos_min;
+	float aniso_cos_max;
+	float aniso_sin_min;
+	float aniso_sin_max;
+	bool spec_non_default;
+	float spec_f_min;
+	float spec_f_max;
+	Vec3f spec_c_min;
+	Vec3f spec_c_max;
+	float trans_min;
+	float trans_max;
+	float thick_min;
+	float thick_max;
+}
+
+fn SynthStats synth_stats_init() @local @inline
+{
+	return {
+		.aniso_cos_min = 1.0f,
+		.aniso_cos_max = 1.0f,
+		.spec_f_min = 1.0f,
+		.spec_f_max = 1.0f,
+		.spec_c_min = { 1.0f, 1.0f, 1.0f },
+		.spec_c_max = { 1.0f, 1.0f, 1.0f },
+	};
+}
+
+fn void observe_f(bool first, float* lo, float* hi, float v) @local @inline
+{
+	if (first)
+	{
+		*lo = v;
+		*hi = v;
+		return;
+	}
+	if (v < *lo) *lo = v;
+	if (v > *hi) *hi = v;
+}
+
+fn void observe_v3(bool first, Vec3f* lo, Vec3f* hi, Vec3f v) @local @inline
+{
+	if (first)
+	{
+		*lo = v;
+		*hi = v;
+		return;
+	}
+	*lo = math::min(*lo, v);
+	*hi = math::max(*hi, v);
+}
+
+fn void SynthStats.merge(&self, SynthStats* other)
+{
+	if (other.has_alpha) self.has_alpha = true;
+	if (other.has_emissive) self.has_emissive = true;
+	if (other.peak_emissive > self.peak_emissive) self.peak_emissive = other.peak_emissive;
+	if (!other.has_valid) return;
+
+	if (other.has_sheen) self.has_sheen = true;
+	if (other.has_clearcoat) self.has_clearcoat = true;
+	if (other.has_anisotropy) self.has_anisotropy = true;
+	if (other.spec_non_default) self.spec_non_default = true;
+
+	if (!self.has_valid)
+	{
+		self.sheen_col_min = other.sheen_col_min;
+		self.sheen_col_max = other.sheen_col_max;
+		self.sheen_rough_min = other.sheen_rough_min;
+		self.sheen_rough_max = other.sheen_rough_max;
+		self.cc_min = other.cc_min;
+		self.cc_max = other.cc_max;
+		self.cc_rough_min = other.cc_rough_min;
+		self.cc_rough_max = other.cc_rough_max;
+		self.cc_bump_min = other.cc_bump_min;
+		self.cc_bump_max = other.cc_bump_max;
+		self.aniso_min = other.aniso_min;
+		self.aniso_max = other.aniso_max;
+		self.aniso_cos_min = other.aniso_cos_min;
+		self.aniso_cos_max = other.aniso_cos_max;
+		self.aniso_sin_min = other.aniso_sin_min;
+		self.aniso_sin_max = other.aniso_sin_max;
+		self.spec_f_min = other.spec_f_min;
+		self.spec_f_max = other.spec_f_max;
+		self.spec_c_min = other.spec_c_min;
+		self.spec_c_max = other.spec_c_max;
+		self.trans_min = other.trans_min;
+		self.trans_max = other.trans_max;
+		self.thick_min = other.thick_min;
+		self.thick_max = other.thick_max;
+		self.has_valid = true;
+		return;
+	}
+
+	self.sheen_col_min = math::min(self.sheen_col_min, other.sheen_col_min);
+	self.sheen_col_max = math::max(self.sheen_col_max, other.sheen_col_max);
+	self.sheen_rough_min = math::min(self.sheen_rough_min, other.sheen_rough_min);
+	self.sheen_rough_max = math::max(self.sheen_rough_max, other.sheen_rough_max);
+	self.cc_min = math::min(self.cc_min, other.cc_min);
+	self.cc_max = math::max(self.cc_max, other.cc_max);
+	self.cc_rough_min = math::min(self.cc_rough_min, other.cc_rough_min);
+	self.cc_rough_max = math::max(self.cc_rough_max, other.cc_rough_max);
+	self.cc_bump_min = math::min(self.cc_bump_min, other.cc_bump_min);
+	self.cc_bump_max = math::max(self.cc_bump_max, other.cc_bump_max);
+	self.aniso_min = math::min(self.aniso_min, other.aniso_min);
+	self.aniso_max = math::max(self.aniso_max, other.aniso_max);
+	self.aniso_cos_min = math::min(self.aniso_cos_min, other.aniso_cos_min);
+	self.aniso_cos_max = math::max(self.aniso_cos_max, other.aniso_cos_max);
+	self.aniso_sin_min = math::min(self.aniso_sin_min, other.aniso_sin_min);
+	self.aniso_sin_max = math::max(self.aniso_sin_max, other.aniso_sin_max);
+	self.spec_f_min = math::min(self.spec_f_min, other.spec_f_min);
+	self.spec_f_max = math::max(self.spec_f_max, other.spec_f_max);
+	self.spec_c_min = math::min(self.spec_c_min, other.spec_c_min);
+	self.spec_c_max = math::max(self.spec_c_max, other.spec_c_max);
+	self.trans_min = math::min(self.trans_min, other.trans_min);
+	self.trans_max = math::max(self.trans_max, other.trans_max);
+	self.thick_min = math::min(self.thick_min, other.thick_min);
+	self.thick_max = math::max(self.thick_max, other.thick_max);
 }
 
 struct SynthWorkerJob @private
@@ -126,39 +258,8 @@ struct SynthWorkerJob @private
 	float normal_scale;
 	float ao_in_albedo;
 	Vec3f inv_bbox;
-	bool has_alpha;
-	bool has_emissive;
-	float peak_emissive;
-	bool has_valid;
-	bool has_sheen;
-	Vec3f sheen_col_min;
-	Vec3f sheen_col_max;
-	float sheen_rough_min;
-	float sheen_rough_max;
-	bool has_clearcoat;
-	float cc_min;
-	float cc_max;
-	float cc_rough_min;
-	float cc_rough_max;
-	float cc_bump_min;
-	float cc_bump_max;
+	SynthStats stats;
 	bool has_cc_normal_detail;
-	bool has_anisotropy;
-	float aniso_min;
-	float aniso_max;
-	float aniso_cos_min;
-	float aniso_cos_max;
-	float aniso_sin_min;
-	float aniso_sin_max;
-	bool spec_non_default;
-	float spec_f_min;
-	float spec_f_max;
-	Vec3f spec_c_min;
-	Vec3f spec_c_max;
-	float trans_min;
-	float trans_max;
-	float thick_min;
-	float thick_max;
 }
 
 fn TexProgram* SynthWorkerJob.prog_for(&self, sz idx) @inline
@@ -195,11 +296,13 @@ fn EvalCtx build_eval_ctx(
 	if (bn.dot(bn) < 0.5f) bn = n;
 	float thick = maps.thickness.len >= count ? math::clamp(maps.thickness[idx], 0.0f, 1.0f) : 1.0f;
 	float cao = maps.contact_ao.len >= count ? math::clamp(maps.contact_ao[idx], 0.0f, 1.0f) : math::clamp(maps.ao[idx], 0.0f, 1.0f);
+	Vec4f tan = idx < maps.tangent.len ? maps.tangent[idx] : (Vec4f){ 0, 0, 0, 0 };
 	return {
 		.pos = maps.position[idx],
 		.bbox = maps.bbox_norm[idx],
 		.normal = n,
 		.bent_normal = bn,
+		.tangent = tan,
 		.ao = math::clamp(maps.ao[idx], 0.0f, 1.0f),
 		.contact_ao = cao,
 		.edge_wear = math::clamp(maps.edge_wear[idx], 0.0f, 1.0f),
@@ -270,6 +373,21 @@ fn Vec2f apply_prog_uv_transform(Vec2f uv, TexProgram* prog) @private @inline
 	return { su + prog.uv_offset.x, sv + prog.uv_offset.y };
 }
 
+fn Vec2f resolve_sample_uv(
+	BakedMaps* maps,
+	TexProgram* prog,
+	sz idx,
+	sz count,
+	float u,
+	float v) @local @inline
+{
+	if (maps.src_uv.len >= count && prog.uses_uv_images)
+	{
+		return apply_prog_uv_transform(maps.src_uv[idx], prog);
+	}
+	return { u, v };
+}
+
 fn Vec3f reproject_tangent_normal(
 	Vec3f n_src,
 	Vec3f surf_n,
@@ -286,17 +404,13 @@ fn Vec3f reproject_tangent_normal(
 		rn = { n_src.x * c - n_src.y * s, n_src.x * s + n_src.y * c, n_src.z };
 	}
 
-	Vec3f st_raw = { src_t4.x, src_t4.y, src_t4.z };
-	Vec3f st = kmath::vec3f_safe_norm(st_raw - surf_n * surf_n.dot(st_raw));
-	if (st.dot(st) < 0.5f) st = build_fallback_tangent(surf_n);
-	float s_sign = src_t4.w < 0.0f ? -1.0f : 1.0f;
-	Vec3f sb = kmath::vec3f_safe_norm(surf_n.cross(st) * s_sign);
+	Vec3f st;
+	Vec3f sb;
+	build_tbn_from_tangent(surf_n, src_t4, &st, &sb);
 
-	Vec3f dt_raw = { dst_t4.x, dst_t4.y, dst_t4.z };
-	Vec3f dt = kmath::vec3f_safe_norm(dt_raw - surf_n * surf_n.dot(dt_raw));
-	if (dt.dot(dt) < 0.5f) dt = build_fallback_tangent(surf_n);
-	float d_sign = dst_t4.w < 0.0f ? -1.0f : 1.0f;
-	Vec3f db = kmath::vec3f_safe_norm(surf_n.cross(dt) * d_sign);
+	Vec3f dt;
+	Vec3f db;
+	build_tbn_from_tangent(surf_n, dst_t4, &dt, &db);
 
 	Vec3f n_world = kmath::vec3f_safe_norm(st * rn.x + sb * rn.y + surf_n * rn.z);
 	if (n_world.dot(n_world) < 0.5f) return { 0.0f, 0.0f, 1.0f };
@@ -305,6 +419,155 @@ fn Vec3f reproject_tangent_normal(
 	out = kmath::vec3f_safe_norm(out);
 	if (out.dot(out) < 0.5f) return { 0.0f, 0.0f, 1.0f };
 	return out;
+}
+
+fn void write_invalid_texel(SynthWorkerJob* job, sz idx, bool is_proc) @local
+{
+	sz o4 = idx * 4;
+	sz o3 = idx * 3;
+	job.albedo_rgba[o4 + 0] = 0;
+	job.albedo_rgba[o4 + 1] = 0;
+	job.albedo_rgba[o4 + 2] = 0;
+	job.albedo_rgba[o4 + 3] = 255;
+	job.orm_rgb[o3 + 0] = 255;
+	job.orm_rgb[o3 + 1] = 140;
+	job.orm_rgb[o3 + 2] = 0;
+	job.normal_rgb[o3 + 0] = 128;
+	job.normal_rgb[o3 + 1] = 128;
+	job.normal_rgb[o3 + 2] = 255;
+	job.hdr_emissive[idx] = { 0, 0, 0 };
+	if (is_proc) job.height_buf[idx] = 0.0f;
+	if (job.detail_buf.len > 0) job.detail_buf[idx] = 0.0f;
+	if (job.norm_str_buf.len > 0) job.norm_str_buf[idx] = 1.0f;
+	if (job.map_normal_buf.len > 0) job.map_normal_buf[idx] = { 0.0f, 0.0f, 1.0f };
+	if (job.sheen_rgba.len > 0)
+	{
+		job.sheen_rgba[o4 + 0] = 0;
+		job.sheen_rgba[o4 + 1] = 0;
+		job.sheen_rgba[o4 + 2] = 0;
+		job.sheen_rgba[o4 + 3] = 0;
+	}
+	if (job.clearcoat_rgb.len > 0)
+	{
+		job.clearcoat_rgb[o3 + 0] = 0;
+		job.clearcoat_rgb[o3 + 1] = 0;
+		job.clearcoat_rgb[o3 + 2] = 0;
+	}
+	if (job.cc_bump_buf.len > 0) job.cc_bump_buf[idx] = 0.0f;
+	if (job.anisotropy_rgb.len > 0)
+	{
+		job.anisotropy_rgb[o3 + 0] = 255;
+		job.anisotropy_rgb[o3 + 1] = 128;
+		job.anisotropy_rgb[o3 + 2] = 0;
+	}
+	if (job.specular_rgba.len > 0)
+	{
+		job.specular_rgba[o4 + 0] = 255;
+		job.specular_rgba[o4 + 1] = 255;
+		job.specular_rgba[o4 + 2] = 255;
+		job.specular_rgba[o4 + 3] = 255;
+	}
+	if (job.trans_buf.len > 0) job.trans_buf[idx] = 0.0f;
+	if (job.thick_buf.len > 0) job.thick_buf[idx] = 0.0f;
+}
+
+fn void encode_extension_channels(
+	SynthWorkerJob* job,
+	PbrSample* center,
+	uint x,
+	uint y,
+	sz idx,
+	SynthStats* stats) @local
+{
+	sz o4 = idx * 4;
+	sz o3 = idx * 3;
+	bool first = !stats.has_valid;
+
+	if (job.sheen_rgba.len > 0)
+	{
+		Vec3f sc = clamp_rgb(center.sheen_color);
+		float sr = math::clamp(center.sheen_roughness, 0.0f, 1.0f);
+		job.sheen_rgba[o4 + 0] = float_to_u8_dither(sc.x, x, y, 10u);
+		job.sheen_rgba[o4 + 1] = float_to_u8_dither(sc.y, x, y, 11u);
+		job.sheen_rgba[o4 + 2] = float_to_u8_dither(sc.z, x, y, 12u);
+		job.sheen_rgba[o4 + 3] = float_to_u8_dither(sr, x, y, 13u);
+		if (math::max(sc.x, math::max(sc.y, sc.z)) > 1e-4f) stats.has_sheen = true;
+		observe_v3(first, &stats.sheen_col_min, &stats.sheen_col_max, sc);
+		observe_f(first, &stats.sheen_rough_min, &stats.sheen_rough_max, sr);
+	}
+
+	if (job.clearcoat_rgb.len > 0)
+	{
+		float cc = math::clamp(center.clearcoat, 0.0f, 1.0f);
+		float ccr = math::clamp(center.clearcoat_roughness, 0.0f, 1.0f);
+		job.clearcoat_rgb[o3 + 0] = float_to_u8_dither(cc, x, y, 14u);
+		job.clearcoat_rgb[o3 + 1] = float_to_u8_dither(ccr, x, y, 15u);
+		job.clearcoat_rgb[o3 + 2] = 0;
+		if (cc > 1e-4f) stats.has_clearcoat = true;
+		observe_f(first, &stats.cc_min, &stats.cc_max, cc);
+		observe_f(first, &stats.cc_rough_min, &stats.cc_rough_max, ccr);
+	}
+
+	if (job.cc_bump_buf.len > 0)
+	{
+		float ccb = math::is_finite(center.clearcoat_bump) ? center.clearcoat_bump : 0.0f;
+		job.cc_bump_buf[idx] = ccb;
+		observe_f(first, &stats.cc_bump_min, &stats.cc_bump_max, ccb);
+	}
+
+	if (job.anisotropy_rgb.len > 0)
+	{
+		float an = math::clamp(center.anisotropy, 0.0f, 1.0f);
+		float a_rot = math::is_finite(center.anisotropy_rotation) ? center.anisotropy_rotation : 0.0f;
+		float c_rot = math::cos(a_rot);
+		float s_rot = math::sin(a_rot);
+		job.anisotropy_rgb[o3 + 0] = math::abs(c_rot) < 1e-5f
+			? 128
+			: float_to_u8_dither(c_rot * 0.5f + 0.5f, x, y, 19u);
+		job.anisotropy_rgb[o3 + 1] = math::abs(s_rot) < 1e-5f
+			? 128
+			: float_to_u8_dither(s_rot * 0.5f + 0.5f, x, y, 20u);
+		job.anisotropy_rgb[o3 + 2] = float_to_u8_dither(an, x, y, 21u);
+		if (an > 1e-4f) stats.has_anisotropy = true;
+		observe_f(first, &stats.aniso_min, &stats.aniso_max, an);
+		observe_f(first, &stats.aniso_cos_min, &stats.aniso_cos_max, c_rot);
+		observe_f(first, &stats.aniso_sin_min, &stats.aniso_sin_max, s_rot);
+	}
+
+	if (job.specular_rgba.len > 0)
+	{
+		float sf = center.has_specular ? math::clamp(center.specular, 0.0f, 1.0f) : 1.0f;
+		Vec3f spc = center.has_specular ? clamp_rgb(center.specular_color) : (Vec3f){ 1.0f, 1.0f, 1.0f };
+		job.specular_rgba[o4 + 0] = float_to_u8_dither(spc.x, x, y, 22u);
+		job.specular_rgba[o4 + 1] = float_to_u8_dither(spc.y, x, y, 23u);
+		job.specular_rgba[o4 + 2] = float_to_u8_dither(spc.z, x, y, 24u);
+		job.specular_rgba[o4 + 3] = float_to_u8_dither(sf, x, y, 25u);
+		if (math::abs(sf - 1.0f) > 1e-4f
+			|| math::abs(spc.x - 1.0f) > 1e-4f
+			|| math::abs(spc.y - 1.0f) > 1e-4f
+			|| math::abs(spc.z - 1.0f) > 1e-4f)
+		{
+			stats.spec_non_default = true;
+		}
+		observe_f(first, &stats.spec_f_min, &stats.spec_f_max, sf);
+		observe_v3(first, &stats.spec_c_min, &stats.spec_c_max, spc);
+	}
+
+	if (job.trans_buf.len > 0)
+	{
+		float tr = math::clamp(center.transmission, 0.0f, 1.0f);
+		job.trans_buf[idx] = tr;
+		observe_f(first, &stats.trans_min, &stats.trans_max, tr);
+	}
+
+	if (job.thick_buf.len > 0)
+	{
+		float th = math::is_finite(center.thickness) ? math::max(0.0f, center.thickness) : 0.0f;
+		job.thick_buf[idx] = th;
+		observe_f(first, &stats.thick_min, &stats.thick_max, th);
+	}
+
+	stats.has_valid = true;
 }
 
 fn void synth_surface_range(SynthWorkerJob* job) @private
@@ -316,39 +579,7 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 	float inv_w = 1.0f / (float)w;
 	float inv_h = 1.0f / (float)h;
 	bool is_proc = job.height_buf.len > 0;
-
-	bool local_alpha = false;
-	bool local_emissive = false;
-	float local_peak = 0.0f;
-	bool local_has_valid = false;
-	bool local_has_sheen = false;
-	Vec3f local_sc_min = { 0, 0, 0 };
-	Vec3f local_sc_max = { 0, 0, 0 };
-	float local_sr_min = 0.0f;
-	float local_sr_max = 0.0f;
-	bool local_has_cc = false;
-	float local_cc_min = 0.0f;
-	float local_cc_max = 0.0f;
-	float local_ccr_min = 0.0f;
-	float local_ccr_max = 0.0f;
-	float local_ccb_min = 0.0f;
-	float local_ccb_max = 0.0f;
-	bool local_has_aniso = false;
-	float local_aniso_min = 0.0f;
-	float local_aniso_max = 0.0f;
-	float local_aniso_cos_min = 1.0f;
-	float local_aniso_cos_max = 1.0f;
-	float local_aniso_sin_min = 0.0f;
-	float local_aniso_sin_max = 0.0f;
-	bool local_spec_non_default = false;
-	float local_spec_f_min = 1.0f;
-	float local_spec_f_max = 1.0f;
-	Vec3f local_spec_c_min = { 1, 1, 1 };
-	Vec3f local_spec_c_max = { 1, 1, 1 };
-	float local_trans_min = 0.0f;
-	float local_trans_max = 0.0f;
-	float local_thick_min = 0.0f;
-	float local_thick_max = 0.0f;
+	SynthStats stats = synth_stats_init();
 
 	for (uint y = job.y_start; y < job.y_end; y++)
 	{
@@ -358,55 +589,9 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 		for (uint x = 0; x < w; x++)
 		{
 			sz idx = row_off + (sz)x;
-			sz o4 = idx * 4;
-			sz o3 = idx * 3;
-
 			if (!maps.valid[idx])
 			{
-				job.albedo_rgba[o4 + 0] = 0;
-				job.albedo_rgba[o4 + 1] = 0;
-				job.albedo_rgba[o4 + 2] = 0;
-				job.albedo_rgba[o4 + 3] = 255;
-				job.orm_rgb[o3 + 0] = 255;
-				job.orm_rgb[o3 + 1] = 140;
-				job.orm_rgb[o3 + 2] = 0;
-				job.normal_rgb[o3 + 0] = 128;
-				job.normal_rgb[o3 + 1] = 128;
-				job.normal_rgb[o3 + 2] = 255;
-				job.hdr_emissive[idx] = { 0, 0, 0 };
-				if (is_proc) job.height_buf[idx] = 0.0f;
-				if (job.detail_buf.len > 0) job.detail_buf[idx] = 0.0f;
-				if (job.norm_str_buf.len > 0) job.norm_str_buf[idx] = 1.0f;
-				if (job.map_normal_buf.len > 0) job.map_normal_buf[idx] = { 0.0f, 0.0f, 1.0f };
-				if (job.sheen_rgba.len > 0)
-				{
-					job.sheen_rgba[o4 + 0] = 0;
-					job.sheen_rgba[o4 + 1] = 0;
-					job.sheen_rgba[o4 + 2] = 0;
-					job.sheen_rgba[o4 + 3] = 0;
-				}
-				if (job.clearcoat_rgb.len > 0)
-				{
-					job.clearcoat_rgb[o3 + 0] = 0;
-					job.clearcoat_rgb[o3 + 1] = 0;
-					job.clearcoat_rgb[o3 + 2] = 0;
-				}
-				if (job.cc_bump_buf.len > 0) job.cc_bump_buf[idx] = 0.0f;
-				if (job.anisotropy_rgb.len > 0)
-				{
-					job.anisotropy_rgb[o3 + 0] = 255;
-					job.anisotropy_rgb[o3 + 1] = 128;
-					job.anisotropy_rgb[o3 + 2] = 0;
-				}
-				if (job.specular_rgba.len > 0)
-				{
-					job.specular_rgba[o4 + 0] = 255;
-					job.specular_rgba[o4 + 1] = 255;
-					job.specular_rgba[o4 + 2] = 255;
-					job.specular_rgba[o4 + 3] = 255;
-				}
-				if (job.trans_buf.len > 0) job.trans_buf[idx] = 0.0f;
-				if (job.thick_buf.len > 0) job.thick_buf[idx] = 0.0f;
+				write_invalid_texel(job, idx, is_proc);
 				continue;
 			}
 
@@ -414,19 +599,14 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 			if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
 
 			TexProgram* prog = job.prog_for(idx);
-			float sample_u = ((float)x + 0.5f) * inv_w;
-			float sample_v = v;
-			if (maps.src_uv.len >= count && prog.uses_uv_images)
-			{
-				Vec2f tuv = apply_prog_uv_transform(maps.src_uv[idx], prog);
-				sample_u = tuv.x;
-				sample_v = tuv.y;
-			}
-			EvalCtx ctx = build_eval_ctx(maps, idx, count, sample_u, sample_v, n, job.spatial_for(idx));
+			Vec2f suv = resolve_sample_uv(maps, prog, idx, count, ((float)x + 0.5f) * inv_w, v);
+			EvalCtx ctx = build_eval_ctx(maps, idx, count, suv.x, suv.y, n, job.spatial_for(idx));
 			PbrSample center = prog.eval(&ctx);
 
+			sz o4 = idx * 4;
+			sz o3 = idx * 3;
 			char alpha_u8 = float_to_u8(center.alpha);
-			if (alpha_u8 < 255) local_alpha = true;
+			if (alpha_u8 < 255) stats.has_alpha = true;
 
 			Vec3f alb = center.albedo;
 			if (job.ao_in_albedo > 1e-5f)
@@ -496,225 +676,16 @@ fn void synth_surface_range(SynthWorkerJob* job) @private
 			float c_max = math::max(hdr.x, math::max(hdr.y, hdr.z));
 			if (c_max > 1e-4f)
 			{
-				local_emissive = true;
-				if (c_max > local_peak) local_peak = c_max;
-				if (center.emissive_strength > local_peak) local_peak = center.emissive_strength;
+				stats.has_emissive = true;
+				if (c_max > stats.peak_emissive) stats.peak_emissive = c_max;
+				if (center.emissive_strength > stats.peak_emissive) stats.peak_emissive = center.emissive_strength;
 			}
 
-			if (job.sheen_rgba.len > 0)
-			{
-				Vec3f sc = clamp_rgb(center.sheen_color);
-				float sr = math::clamp(center.sheen_roughness, 0.0f, 1.0f);
-				job.sheen_rgba[o4 + 0] = float_to_u8_dither(sc.x, x, y, 10u);
-				job.sheen_rgba[o4 + 1] = float_to_u8_dither(sc.y, x, y, 11u);
-				job.sheen_rgba[o4 + 2] = float_to_u8_dither(sc.z, x, y, 12u);
-				job.sheen_rgba[o4 + 3] = float_to_u8_dither(sr, x, y, 13u);
-				if (math::max(sc.x, math::max(sc.y, sc.z)) > 1e-4f) local_has_sheen = true;
-				if (!local_has_valid)
-				{
-					local_sc_min = sc;
-					local_sc_max = sc;
-					local_sr_min = sr;
-					local_sr_max = sr;
-				}
-				else
-				{
-					local_sc_min = {
-						math::min(local_sc_min.x, sc.x),
-						math::min(local_sc_min.y, sc.y),
-						math::min(local_sc_min.z, sc.z),
-					};
-					local_sc_max = {
-						math::max(local_sc_max.x, sc.x),
-						math::max(local_sc_max.y, sc.y),
-						math::max(local_sc_max.z, sc.z),
-					};
-					local_sr_min = math::min(local_sr_min, sr);
-					local_sr_max = math::max(local_sr_max, sr);
-				}
-			}
-
-			if (job.clearcoat_rgb.len > 0)
-			{
-				float cc = math::clamp(center.clearcoat, 0.0f, 1.0f);
-				float ccr = math::clamp(center.clearcoat_roughness, 0.0f, 1.0f);
-				job.clearcoat_rgb[o3 + 0] = float_to_u8_dither(cc, x, y, 14u);
-				job.clearcoat_rgb[o3 + 1] = float_to_u8_dither(ccr, x, y, 15u);
-				job.clearcoat_rgb[o3 + 2] = 0;
-				if (cc > 1e-4f) local_has_cc = true;
-				if (!local_has_valid)
-				{
-					local_cc_min = cc;
-					local_cc_max = cc;
-					local_ccr_min = ccr;
-					local_ccr_max = ccr;
-				}
-				else
-				{
-					local_cc_min = math::min(local_cc_min, cc);
-					local_cc_max = math::max(local_cc_max, cc);
-					local_ccr_min = math::min(local_ccr_min, ccr);
-					local_ccr_max = math::max(local_ccr_max, ccr);
-				}
-			}
-
-			if (job.cc_bump_buf.len > 0)
-			{
-				float ccb = math::is_finite(center.clearcoat_bump) ? center.clearcoat_bump : 0.0f;
-				job.cc_bump_buf[idx] = ccb;
-				if (!local_has_valid)
-				{
-					local_ccb_min = ccb;
-					local_ccb_max = ccb;
-				}
-				else
-				{
-					local_ccb_min = math::min(local_ccb_min, ccb);
-					local_ccb_max = math::max(local_ccb_max, ccb);
-				}
-			}
-
-			if (job.anisotropy_rgb.len > 0)
-			{
-				float an = math::clamp(center.anisotropy, 0.0f, 1.0f);
-				float a_rot = math::is_finite(center.anisotropy_rotation) ? center.anisotropy_rotation : 0.0f;
-				float c_rot = math::cos(a_rot);
-				float s_rot = math::sin(a_rot);
-				job.anisotropy_rgb[o3 + 0] = math::abs(c_rot) < 1e-5f
-					? 128
-					: float_to_u8_dither(c_rot * 0.5f + 0.5f, x, y, 19u);
-				job.anisotropy_rgb[o3 + 1] = math::abs(s_rot) < 1e-5f
-					? 128
-					: float_to_u8_dither(s_rot * 0.5f + 0.5f, x, y, 20u);
-				job.anisotropy_rgb[o3 + 2] = float_to_u8_dither(an, x, y, 21u);
-				if (an > 1e-4f) local_has_aniso = true;
-				if (!local_has_valid)
-				{
-					local_aniso_min = an;
-					local_aniso_max = an;
-					local_aniso_cos_min = c_rot;
-					local_aniso_cos_max = c_rot;
-					local_aniso_sin_min = s_rot;
-					local_aniso_sin_max = s_rot;
-				}
-				else
-				{
-					local_aniso_min = math::min(local_aniso_min, an);
-					local_aniso_max = math::max(local_aniso_max, an);
-					local_aniso_cos_min = math::min(local_aniso_cos_min, c_rot);
-					local_aniso_cos_max = math::max(local_aniso_cos_max, c_rot);
-					local_aniso_sin_min = math::min(local_aniso_sin_min, s_rot);
-					local_aniso_sin_max = math::max(local_aniso_sin_max, s_rot);
-				}
-			}
-
-			if (job.specular_rgba.len > 0)
-			{
-				float sf = center.has_specular ? math::clamp(center.specular, 0.0f, 1.0f) : 1.0f;
-				Vec3f spc = center.has_specular ? clamp_rgb(center.specular_color) : (Vec3f){ 1.0f, 1.0f, 1.0f };
-				job.specular_rgba[o4 + 0] = float_to_u8_dither(spc.x, x, y, 22u);
-				job.specular_rgba[o4 + 1] = float_to_u8_dither(spc.y, x, y, 23u);
-				job.specular_rgba[o4 + 2] = float_to_u8_dither(spc.z, x, y, 24u);
-				job.specular_rgba[o4 + 3] = float_to_u8_dither(sf, x, y, 25u);
-				if (math::abs(sf - 1.0f) > 1e-4f
-					|| math::abs(spc.x - 1.0f) > 1e-4f
-					|| math::abs(spc.y - 1.0f) > 1e-4f
-					|| math::abs(spc.z - 1.0f) > 1e-4f)
-				{
-					local_spec_non_default = true;
-				}
-				if (!local_has_valid)
-				{
-					local_spec_f_min = sf;
-					local_spec_f_max = sf;
-					local_spec_c_min = spc;
-					local_spec_c_max = spc;
-				}
-				else
-				{
-					local_spec_f_min = math::min(local_spec_f_min, sf);
-					local_spec_f_max = math::max(local_spec_f_max, sf);
-					local_spec_c_min = {
-						math::min(local_spec_c_min.x, spc.x),
-						math::min(local_spec_c_min.y, spc.y),
-						math::min(local_spec_c_min.z, spc.z),
-					};
-					local_spec_c_max = {
-						math::max(local_spec_c_max.x, spc.x),
-						math::max(local_spec_c_max.y, spc.y),
-						math::max(local_spec_c_max.z, spc.z),
-					};
-				}
-			}
-
-			if (job.trans_buf.len > 0)
-			{
-				float tr = math::clamp(center.transmission, 0.0f, 1.0f);
-				job.trans_buf[idx] = tr;
-				if (!local_has_valid)
-				{
-					local_trans_min = tr;
-					local_trans_max = tr;
-				}
-				else
-				{
-					local_trans_min = math::min(local_trans_min, tr);
-					local_trans_max = math::max(local_trans_max, tr);
-				}
-			}
-
-			if (job.thick_buf.len > 0)
-			{
-				float th = math::is_finite(center.thickness) ? math::max(0.0f, center.thickness) : 0.0f;
-				job.thick_buf[idx] = th;
-				if (!local_has_valid)
-				{
-					local_thick_min = th;
-					local_thick_max = th;
-				}
-				else
-				{
-					local_thick_min = math::min(local_thick_min, th);
-					local_thick_max = math::max(local_thick_max, th);
-				}
-			}
-
-			local_has_valid = true;
+			encode_extension_channels(job, &center, x, y, idx, &stats);
 		}
 	}
 
-	job.has_alpha = local_alpha;
-	job.has_emissive = local_emissive;
-	job.peak_emissive = local_peak;
-	job.has_valid = local_has_valid;
-	job.has_sheen = local_has_sheen;
-	job.sheen_col_min = local_sc_min;
-	job.sheen_col_max = local_sc_max;
-	job.sheen_rough_min = local_sr_min;
-	job.sheen_rough_max = local_sr_max;
-	job.has_clearcoat = local_has_cc;
-	job.cc_min = local_cc_min;
-	job.cc_max = local_cc_max;
-	job.cc_rough_min = local_ccr_min;
-	job.cc_rough_max = local_ccr_max;
-	job.cc_bump_min = local_ccb_min;
-	job.cc_bump_max = local_ccb_max;
-	job.has_anisotropy = local_has_aniso;
-	job.aniso_min = local_aniso_min;
-	job.aniso_max = local_aniso_max;
-	job.aniso_cos_min = local_aniso_cos_min;
-	job.aniso_cos_max = local_aniso_cos_max;
-	job.aniso_sin_min = local_aniso_sin_min;
-	job.aniso_sin_max = local_aniso_sin_max;
-	job.spec_non_default = local_spec_non_default;
-	job.spec_f_min = local_spec_f_min;
-	job.spec_f_max = local_spec_f_max;
-	job.spec_c_min = local_spec_c_min;
-	job.spec_c_max = local_spec_c_max;
-	job.trans_min = local_trans_min;
-	job.trans_max = local_trans_max;
-	job.thick_min = local_thick_min;
-	job.thick_max = local_thick_max;
+	job.stats = stats;
 }
 
 fn Vec3f sample_buf_normal_interior(
@@ -862,12 +833,9 @@ fn void synth_texel_normals(
 	Vec3f n = kmath::vec3f_safe_norm(maps.normal[idx]);
 	if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
 
-	Vec4f t4 = maps.tangent[idx];
-	Vec3f t_raw = { t4.x, t4.y, t4.z };
-	Vec3f t = kmath::vec3f_safe_norm(t_raw - n * n.dot(t_raw));
-	if (t.dot(t) < 0.5f) t = build_fallback_tangent(n);
-	float sign = t4.w < 0.0f ? -1.0f : 1.0f;
-	Vec3f b = kmath::vec3f_safe_norm(n.cross(t) * sign);
+	Vec3f t;
+	Vec3f b;
+	build_tbn_from_tangent(n, maps.tangent[idx], &t, &b);
 
 	bool atlas_mode = job.atlas_progs.len > 0 && idx < maps.mat_id.len;
 	uint center_mat = atlas_mode ? maps.mat_id[idx] : 0;
@@ -938,7 +906,8 @@ fn void synth_texel_normals(
 	// Exact boundary / UV-seam fallback: centered 3D finite differences along (T, B).
 	// Leave `spatial_bufs` empty so shifted 3D probes use `READ_BUF` pointwise fallback instead of the unshifted center texel.
 	TexProgram* prog = texel_prog;
-	EvalCtx ctx_base = build_eval_ctx(maps, idx, count, u, v, n);
+	Vec2f suv = resolve_sample_uv(maps, prog, idx, count, u, v);
+	EvalCtx ctx_base = build_eval_ctx(maps, idx, count, suv.x, suv.y, n);
 
 	Vec3f dt = t * job.eps_3d;
 	EvalCtx ctx_tp = ctx_base;
@@ -1071,49 +1040,225 @@ fn void run_synth_job(SynthWorkerJob* job) @private
 	}
 }
 
-fn int synth_worker_entry(void* raw) @private
-{
-	@pool_init(mem, 64 * 1024)
-	{
-		run_synth_job((SynthWorkerJob*)raw);
-	};
-	return 0;
-}
+fn void synth_worker_run(void* raw) @local => run_synth_job((SynthWorkerJob*)raw);
 
-fn void dispatch_synth_jobs(SynthWorkerJob[] jobs, SynthPass pass, Allocator allocator) @private
+fn void dispatch_synth_jobs(SynthWorkerJob[] jobs, SynthPass pass) @local
 {
 	foreach (&j : jobs) j.pass = pass;
-	if (jobs.len <= 1)
-	{
-		if (jobs.len == 1) run_synth_job(&jobs[0]);
-		return;
-	}
+	run_worker_bands(jobs.ptr, SynthWorkerJob::size, jobs.len, &synth_worker_run);
+}
 
-	sz spawned_count = jobs.len - 1;
-	Thread[] threads = alloc::new_array(allocator, Thread, spawned_count);
-	defer alloc::free(allocator, threads);
-	bool[] started = alloc::new_array(allocator, bool, spawned_count);
-	defer alloc::free(allocator, started);
+struct PbrDilateFlags @local
+{
+	bool emissive;
+	bool sheen;
+	bool clearcoat;
+	bool clearcoat_normal;
+	bool anisotropy;
+	bool specular;
+	bool trans_vol;
+}
 
-	for (sz i = 1; i < jobs.len; i++)
+fn bool dilate_pbr_texel(
+	BakedPbrTextures* tex,
+	bool[] filled,
+	PbrDilateFlags f,
+	uint x,
+	uint y) @local
+{
+	uint w = tex.width;
+	uint h = tex.height;
+	uint sum_r = 0;
+	uint sum_g = 0;
+	uint sum_b = 0;
+	uint sum_a = 0;
+	uint sum_ao = 0;
+	uint sum_ro = 0;
+	uint sum_me = 0;
+	uint sum_er = 0;
+	uint sum_eg = 0;
+	uint sum_eb = 0;
+	uint sum_sr = 0;
+	uint sum_sg = 0;
+	uint sum_sb = 0;
+	uint sum_sa = 0;
+	uint sum_cc = 0;
+	uint sum_ccr = 0;
+	uint sum_aniso_str = 0;
+	Vec2f sum_aniso_dir = { 0, 0 };
+	uint sum_spr = 0;
+	uint sum_spg = 0;
+	uint sum_spb = 0;
+	uint sum_spa = 0;
+	uint sum_tvr = 0;
+	uint sum_tvg = 0;
+	Vec3f sum_n = { 0, 0, 0 };
+	Vec3f sum_ccn = { 0, 0, 0 };
+	uint weight = 0;
+
+	int y0 = y > 0 ? (int)y - 1 : 0;
+	int y1 = y + 1 < h ? (int)y + 1 : (int)h - 1;
+	int x0 = x > 0 ? (int)x - 1 : 0;
+	int x1 = x + 1 < w ? (int)x + 1 : (int)w - 1;
+
+	for (int ny = y0; ny <= y1; ny++)
 	{
-		if (try threads[i - 1].create(&synth_worker_entry, &jobs[i]))
+		sz nrow = (sz)ny * (sz)w;
+		for (int nx = x0; nx <= x1; nx++)
 		{
-			started[i - 1] = true;
-		}
-		else
-		{
-			run_synth_job(&jobs[i]);
+			if (nx == (int)x && ny == (int)y) continue;
+			sz n_idx = nrow + (sz)nx;
+			if (!filled[n_idx]) continue;
+
+			// Favor 4-connected neighbors over diagonals for crisper chart edges.
+			uint cw = (nx == (int)x || ny == (int)y) ? 2 : 1;
+			sz n4 = n_idx * 4;
+			sz n3 = n_idx * 3;
+			sum_r += (uint)tex.albedo_rgba[n4 + 0] * cw;
+			sum_g += (uint)tex.albedo_rgba[n4 + 1] * cw;
+			sum_b += (uint)tex.albedo_rgba[n4 + 2] * cw;
+			sum_a += (uint)tex.albedo_rgba[n4 + 3] * cw;
+
+			sum_ao += (uint)tex.orm_rgb[n3 + 0] * cw;
+			sum_ro += (uint)tex.orm_rgb[n3 + 1] * cw;
+			sum_me += (uint)tex.orm_rgb[n3 + 2] * cw;
+
+			Vec3f nn = {
+				(float)tex.normal_rgb[n3 + 0] / 255.0f * 2.0f - 1.0f,
+				(float)tex.normal_rgb[n3 + 1] / 255.0f * 2.0f - 1.0f,
+				(float)tex.normal_rgb[n3 + 2] / 255.0f * 2.0f - 1.0f,
+			};
+			sum_n += nn * (float)cw;
+
+			if (f.emissive)
+			{
+				sum_er += (uint)tex.emissive_rgb[n3 + 0] * cw;
+				sum_eg += (uint)tex.emissive_rgb[n3 + 1] * cw;
+				sum_eb += (uint)tex.emissive_rgb[n3 + 2] * cw;
+			}
+			if (f.sheen)
+			{
+				sum_sr += (uint)tex.sheen_rgba[n4 + 0] * cw;
+				sum_sg += (uint)tex.sheen_rgba[n4 + 1] * cw;
+				sum_sb += (uint)tex.sheen_rgba[n4 + 2] * cw;
+				sum_sa += (uint)tex.sheen_rgba[n4 + 3] * cw;
+			}
+			if (f.clearcoat)
+			{
+				sum_cc += (uint)tex.clearcoat_rgb[n3 + 0] * cw;
+				sum_ccr += (uint)tex.clearcoat_rgb[n3 + 1] * cw;
+			}
+			if (f.clearcoat_normal)
+			{
+				Vec3f cnn = {
+					(float)tex.clearcoat_normal_rgb[n3 + 0] / 255.0f * 2.0f - 1.0f,
+					(float)tex.clearcoat_normal_rgb[n3 + 1] / 255.0f * 2.0f - 1.0f,
+					(float)tex.clearcoat_normal_rgb[n3 + 2] / 255.0f * 2.0f - 1.0f,
+				};
+				sum_ccn += cnn * (float)cw;
+			}
+			if (f.anisotropy)
+			{
+				float ax = (float)tex.anisotropy_rgb[n3 + 0] / 255.0f * 2.0f - 1.0f;
+				float ay = (float)tex.anisotropy_rgb[n3 + 1] / 255.0f * 2.0f - 1.0f;
+				sum_aniso_dir.x += ax * (float)cw;
+				sum_aniso_dir.y += ay * (float)cw;
+				sum_aniso_str += (uint)tex.anisotropy_rgb[n3 + 2] * cw;
+			}
+			if (f.specular)
+			{
+				sum_spr += (uint)tex.specular_rgba[n4 + 0] * cw;
+				sum_spg += (uint)tex.specular_rgba[n4 + 1] * cw;
+				sum_spb += (uint)tex.specular_rgba[n4 + 2] * cw;
+				sum_spa += (uint)tex.specular_rgba[n4 + 3] * cw;
+			}
+			if (f.trans_vol)
+			{
+				sum_tvr += (uint)tex.transmission_volume_rgb[n3 + 0] * cw;
+				sum_tvg += (uint)tex.transmission_volume_rgb[n3 + 1] * cw;
+			}
+			weight += cw;
 		}
 	}
 
-	// Calling thread processes slice 0 while workers run slices 1..N-1.
-	run_synth_job(&jobs[0]);
+	if (weight == 0) return false;
 
-	for (sz i = 0; i < spawned_count; i++)
+	sz idx = (sz)y * (sz)w + (sz)x;
+	sz o4 = idx * 4;
+	sz o3 = idx * 3;
+	uint half_w = weight / 2;
+
+	tex.albedo_rgba[o4 + 0] = (char)((sum_r + half_w) / weight);
+	tex.albedo_rgba[o4 + 1] = (char)((sum_g + half_w) / weight);
+	tex.albedo_rgba[o4 + 2] = (char)((sum_b + half_w) / weight);
+	tex.albedo_rgba[o4 + 3] = (char)((sum_a + half_w) / weight);
+
+	tex.orm_rgb[o3 + 0] = (char)((sum_ao + half_w) / weight);
+	tex.orm_rgb[o3 + 1] = (char)((sum_ro + half_w) / weight);
+	tex.orm_rgb[o3 + 2] = (char)((sum_me + half_w) / weight);
+
+	Vec3f avg_n = kmath::vec3f_safe_norm(sum_n);
+	if (avg_n.dot(avg_n) < 0.5f) avg_n = { 0.0f, 0.0f, 1.0f };
+	tex.normal_rgb[o3 + 0] = float_to_u8(avg_n.x * 0.5f + 0.5f);
+	tex.normal_rgb[o3 + 1] = float_to_u8(avg_n.y * 0.5f + 0.5f);
+	tex.normal_rgb[o3 + 2] = float_to_u8(avg_n.z * 0.5f + 0.5f);
+
+	if (f.emissive)
 	{
-		if (started[i]) (void)threads[i].join();
+		tex.emissive_rgb[o3 + 0] = (char)((sum_er + half_w) / weight);
+		tex.emissive_rgb[o3 + 1] = (char)((sum_eg + half_w) / weight);
+		tex.emissive_rgb[o3 + 2] = (char)((sum_eb + half_w) / weight);
 	}
+	if (f.sheen)
+	{
+		tex.sheen_rgba[o4 + 0] = (char)((sum_sr + half_w) / weight);
+		tex.sheen_rgba[o4 + 1] = (char)((sum_sg + half_w) / weight);
+		tex.sheen_rgba[o4 + 2] = (char)((sum_sb + half_w) / weight);
+		tex.sheen_rgba[o4 + 3] = (char)((sum_sa + half_w) / weight);
+	}
+	if (f.clearcoat)
+	{
+		tex.clearcoat_rgb[o3 + 0] = (char)((sum_cc + half_w) / weight);
+		tex.clearcoat_rgb[o3 + 1] = (char)((sum_ccr + half_w) / weight);
+		tex.clearcoat_rgb[o3 + 2] = 0;
+	}
+	if (f.clearcoat_normal)
+	{
+		Vec3f avg_ccn = kmath::vec3f_safe_norm(sum_ccn);
+		if (avg_ccn.dot(avg_ccn) < 0.5f) avg_ccn = { 0.0f, 0.0f, 1.0f };
+		tex.clearcoat_normal_rgb[o3 + 0] = float_to_u8(avg_ccn.x * 0.5f + 0.5f);
+		tex.clearcoat_normal_rgb[o3 + 1] = float_to_u8(avg_ccn.y * 0.5f + 0.5f);
+		tex.clearcoat_normal_rgb[o3 + 2] = float_to_u8(avg_ccn.z * 0.5f + 0.5f);
+	}
+	if (f.anisotropy)
+	{
+		float len_sq = sum_aniso_dir.x * sum_aniso_dir.x + sum_aniso_dir.y * sum_aniso_dir.y;
+		float dx_n = 1.0f;
+		float dy_n = 0.0f;
+		if (len_sq > 1e-8f)
+		{
+			float inv_len = 1.0f / math::sqrt(len_sq);
+			dx_n = sum_aniso_dir.x * inv_len;
+			dy_n = sum_aniso_dir.y * inv_len;
+		}
+		tex.anisotropy_rgb[o3 + 0] = float_to_u8(dx_n * 0.5f + 0.5f);
+		tex.anisotropy_rgb[o3 + 1] = float_to_u8(dy_n * 0.5f + 0.5f);
+		tex.anisotropy_rgb[o3 + 2] = (char)((sum_aniso_str + half_w) / weight);
+	}
+	if (f.specular)
+	{
+		tex.specular_rgba[o4 + 0] = (char)((sum_spr + half_w) / weight);
+		tex.specular_rgba[o4 + 1] = (char)((sum_spg + half_w) / weight);
+		tex.specular_rgba[o4 + 2] = (char)((sum_spb + half_w) / weight);
+		tex.specular_rgba[o4 + 3] = (char)((sum_spa + half_w) / weight);
+	}
+	if (f.trans_vol)
+	{
+		tex.transmission_volume_rgb[o3 + 0] = (char)((sum_tvr + half_w) / weight);
+		tex.transmission_volume_rgb[o3 + 1] = (char)((sum_tvg + half_w) / weight);
+		tex.transmission_volume_rgb[o3 + 2] = 0;
+	}
+	return true;
 }
 
 fn void dilate_pbr_gutters(BakedPbrTextures* tex, bool[] initial_valid, uint passes, Allocator allocator) @private
@@ -1138,272 +1283,42 @@ fn void dilate_pbr_gutters(BakedPbrTextures* tex, bool[] initial_valid, uint pas
 	bool[] newly = alloc::new_array(allocator, bool, count);
 	defer alloc::free(allocator, newly);
 
-	char[] tmp_albedo = alloc::new_array(allocator, char, count * 4);
-	defer alloc::free(allocator, tmp_albedo);
-	char[] tmp_orm = alloc::new_array(allocator, char, count * 3);
-	defer alloc::free(allocator, tmp_orm);
-	char[] tmp_normal = alloc::new_array(allocator, char, count * 3);
-	defer alloc::free(allocator, tmp_normal);
-	char[] tmp_emissive;
-	if (tex.has_emissive)
-	{
-		tmp_emissive = alloc::new_array(allocator, char, count * 3);
-	}
-	defer if (tmp_emissive.len > 0) alloc::free(allocator, tmp_emissive);
+	PbrDilateFlags flags = {
+		.emissive = tex.has_emissive && tex.emissive_rgb.len >= count * 3,
+		.sheen = tex.has_sheen_texture && tex.sheen_rgba.len >= count * 4,
+		.clearcoat = tex.has_clearcoat_texture && tex.clearcoat_rgb.len >= count * 3,
+		.clearcoat_normal = tex.has_clearcoat_normal && tex.clearcoat_normal_rgb.len >= count * 3,
+		.anisotropy = tex.has_anisotropy_texture && tex.anisotropy_rgb.len >= count * 3,
+		.specular = tex.has_specular_texture && tex.specular_rgba.len >= count * 4,
+		.trans_vol = (tex.has_transmission_texture || tex.has_thickness_texture) && tex.transmission_volume_rgb.len >= count * 3,
+	};
 
-	bool dilate_sheen = tex.has_sheen_texture && tex.sheen_rgba.len >= count * 4;
-	char[] tmp_sheen;
-	if (dilate_sheen) tmp_sheen = alloc::new_array(allocator, char, count * 4);
-	defer if (tmp_sheen.len > 0) alloc::free(allocator, tmp_sheen);
-
-	bool dilate_cc = tex.has_clearcoat_texture && tex.clearcoat_rgb.len >= count * 3;
-	char[] tmp_cc;
-	if (dilate_cc) tmp_cc = alloc::new_array(allocator, char, count * 3);
-	defer if (tmp_cc.len > 0) alloc::free(allocator, tmp_cc);
-
-	bool dilate_cc_norm = tex.has_clearcoat_normal && tex.clearcoat_normal_rgb.len >= count * 3;
-	char[] tmp_cc_norm;
-	if (dilate_cc_norm) tmp_cc_norm = alloc::new_array(allocator, char, count * 3);
-	defer if (tmp_cc_norm.len > 0) alloc::free(allocator, tmp_cc_norm);
-
-	bool dilate_aniso = tex.has_anisotropy_texture && tex.anisotropy_rgb.len >= count * 3;
-	char[] tmp_aniso;
-	if (dilate_aniso) tmp_aniso = alloc::new_array(allocator, char, count * 3);
-	defer if (tmp_aniso.len > 0) alloc::free(allocator, tmp_aniso);
-
-	bool dilate_spec = tex.has_specular_texture && tex.specular_rgba.len >= count * 4;
-	char[] tmp_spec;
-	if (dilate_spec) tmp_spec = alloc::new_array(allocator, char, count * 4);
-	defer if (tmp_spec.len > 0) alloc::free(allocator, tmp_spec);
-
-	bool dilate_tv = (tex.has_transmission_texture || tex.has_thickness_texture) && tex.transmission_volume_rgb.len >= count * 3;
-	char[] tmp_tv;
-	if (dilate_tv) tmp_tv = alloc::new_array(allocator, char, count * 3);
-	defer if (tmp_tv.len > 0) alloc::free(allocator, tmp_tv);
-
+	// Writing directly to `tex.*` is bias-free because each pass only reads neighbors marked in `filled`
+	// and only writes uncovered texels (`!filled[idx]`), committing `newly` after the scan completes.
 	for (uint pass = 0; pass < passes; pass++)
 	{
 		bool any_filled = false;
-
 		for (uint y = 0; y < h; y++)
 		{
+			sz row = (sz)y * (sz)w;
 			for (uint x = 0; x < w; x++)
 			{
-				sz idx = (sz)y * (sz)w + (sz)x;
-				newly[idx] = false;
-				if (filled[idx]) continue;
-
-				uint sum_r = 0;
-				uint sum_g = 0;
-				uint sum_b = 0;
-				uint sum_a = 0;
-				uint sum_ao = 0;
-				uint sum_ro = 0;
-				uint sum_me = 0;
-				uint sum_er = 0;
-				uint sum_eg = 0;
-				uint sum_eb = 0;
-				uint sum_sr = 0;
-				uint sum_sg = 0;
-				uint sum_sb = 0;
-				uint sum_sa = 0;
-				uint sum_cc = 0;
-				uint sum_ccr = 0;
-				uint sum_aniso_str = 0;
-				Vec2f sum_aniso_dir = { 0, 0 };
-				uint sum_spr = 0;
-				uint sum_spg = 0;
-				uint sum_spb = 0;
-				uint sum_spa = 0;
-				uint sum_tvr = 0;
-				uint sum_tvg = 0;
-				Vec3f sum_n = { 0, 0, 0 };
-				Vec3f sum_ccn = { 0, 0, 0 };
-				uint weight = 0;
-
-				for (int dy = -1; dy <= 1; dy++)
+				sz idx = row + (sz)x;
+				if (filled[idx])
 				{
-					int ny = (int)y + dy;
-					if (ny < 0 || ny >= (int)h) continue;
-					for (int dx = -1; dx <= 1; dx++)
-					{
-						if (dx == 0 && dy == 0) continue;
-						int nx = (int)x + dx;
-						if (nx < 0 || nx >= (int)w) continue;
-
-						sz n_idx = (sz)ny * (sz)w + (sz)nx;
-						if (!filled[n_idx]) continue;
-
-						// Favor 4-connected neighbors over diagonals for crisper chart edges.
-						uint cw = (dx == 0 || dy == 0) ? 2 : 1;
-						sz n4 = n_idx * 4;
-						sz n3 = n_idx * 3;
-						sum_r += (uint)tex.albedo_rgba[n4 + 0] * cw;
-						sum_g += (uint)tex.albedo_rgba[n4 + 1] * cw;
-						sum_b += (uint)tex.albedo_rgba[n4 + 2] * cw;
-						sum_a += (uint)tex.albedo_rgba[n4 + 3] * cw;
-
-						sum_ao += (uint)tex.orm_rgb[n3 + 0] * cw;
-						sum_ro += (uint)tex.orm_rgb[n3 + 1] * cw;
-						sum_me += (uint)tex.orm_rgb[n3 + 2] * cw;
-
-						Vec3f nn = {
-							(float)tex.normal_rgb[n3 + 0] / 255.0f * 2.0f - 1.0f,
-							(float)tex.normal_rgb[n3 + 1] / 255.0f * 2.0f - 1.0f,
-							(float)tex.normal_rgb[n3 + 2] / 255.0f * 2.0f - 1.0f,
-						};
-						sum_n += nn * (float)cw;
-
-						if (tex.has_emissive)
-						{
-							sum_er += (uint)tex.emissive_rgb[n3 + 0] * cw;
-							sum_eg += (uint)tex.emissive_rgb[n3 + 1] * cw;
-							sum_eb += (uint)tex.emissive_rgb[n3 + 2] * cw;
-						}
-						if (dilate_sheen)
-						{
-							sum_sr += (uint)tex.sheen_rgba[n4 + 0] * cw;
-							sum_sg += (uint)tex.sheen_rgba[n4 + 1] * cw;
-							sum_sb += (uint)tex.sheen_rgba[n4 + 2] * cw;
-							sum_sa += (uint)tex.sheen_rgba[n4 + 3] * cw;
-						}
-						if (dilate_cc)
-						{
-							sum_cc += (uint)tex.clearcoat_rgb[n3 + 0] * cw;
-							sum_ccr += (uint)tex.clearcoat_rgb[n3 + 1] * cw;
-						}
-						if (dilate_cc_norm)
-						{
-							Vec3f cnn = {
-								(float)tex.clearcoat_normal_rgb[n3 + 0] / 255.0f * 2.0f - 1.0f,
-								(float)tex.clearcoat_normal_rgb[n3 + 1] / 255.0f * 2.0f - 1.0f,
-								(float)tex.clearcoat_normal_rgb[n3 + 2] / 255.0f * 2.0f - 1.0f,
-							};
-							sum_ccn += cnn * (float)cw;
-						}
-						if (dilate_aniso)
-						{
-							float ax = (float)tex.anisotropy_rgb[n3 + 0] / 255.0f * 2.0f - 1.0f;
-							float ay = (float)tex.anisotropy_rgb[n3 + 1] / 255.0f * 2.0f - 1.0f;
-							sum_aniso_dir.x += ax * (float)cw;
-							sum_aniso_dir.y += ay * (float)cw;
-							sum_aniso_str += (uint)tex.anisotropy_rgb[n3 + 2] * cw;
-						}
-						if (dilate_spec)
-						{
-							sum_spr += (uint)tex.specular_rgba[n4 + 0] * cw;
-							sum_spg += (uint)tex.specular_rgba[n4 + 1] * cw;
-							sum_spb += (uint)tex.specular_rgba[n4 + 2] * cw;
-							sum_spa += (uint)tex.specular_rgba[n4 + 3] * cw;
-						}
-						if (dilate_tv)
-						{
-							sum_tvr += (uint)tex.transmission_volume_rgb[n3 + 0] * cw;
-							sum_tvg += (uint)tex.transmission_volume_rgb[n3 + 1] * cw;
-						}
-						weight += cw;
-					}
+					newly[idx] = false;
+					continue;
 				}
-
-				if (weight == 0) continue;
-
-				sz o4 = idx * 4;
-				sz o3 = idx * 3;
-				uint half_w = weight / 2;
-				tmp_albedo[o4 + 0] = (char)((sum_r + half_w) / weight);
-				tmp_albedo[o4 + 1] = (char)((sum_g + half_w) / weight);
-				tmp_albedo[o4 + 2] = (char)((sum_b + half_w) / weight);
-				tmp_albedo[o4 + 3] = (char)((sum_a + half_w) / weight);
-
-				tmp_orm[o3 + 0] = (char)((sum_ao + half_w) / weight);
-				tmp_orm[o3 + 1] = (char)((sum_ro + half_w) / weight);
-				tmp_orm[o3 + 2] = (char)((sum_me + half_w) / weight);
-
-				Vec3f avg_n = kmath::vec3f_safe_norm(sum_n);
-				if (avg_n.dot(avg_n) < 0.5f) avg_n = { 0.0f, 0.0f, 1.0f };
-				tmp_normal[o3 + 0] = float_to_u8(avg_n.x * 0.5f + 0.5f);
-				tmp_normal[o3 + 1] = float_to_u8(avg_n.y * 0.5f + 0.5f);
-				tmp_normal[o3 + 2] = float_to_u8(avg_n.z * 0.5f + 0.5f);
-
-				if (tex.has_emissive)
-				{
-					tmp_emissive[o3 + 0] = (char)((sum_er + half_w) / weight);
-					tmp_emissive[o3 + 1] = (char)((sum_eg + half_w) / weight);
-					tmp_emissive[o3 + 2] = (char)((sum_eb + half_w) / weight);
-				}
-				if (dilate_sheen)
-				{
-					tmp_sheen[o4 + 0] = (char)((sum_sr + half_w) / weight);
-					tmp_sheen[o4 + 1] = (char)((sum_sg + half_w) / weight);
-					tmp_sheen[o4 + 2] = (char)((sum_sb + half_w) / weight);
-					tmp_sheen[o4 + 3] = (char)((sum_sa + half_w) / weight);
-				}
-				if (dilate_cc)
-				{
-					tmp_cc[o3 + 0] = (char)((sum_cc + half_w) / weight);
-					tmp_cc[o3 + 1] = (char)((sum_ccr + half_w) / weight);
-					tmp_cc[o3 + 2] = 0;
-				}
-				if (dilate_cc_norm)
-				{
-					Vec3f avg_ccn = kmath::vec3f_safe_norm(sum_ccn);
-					if (avg_ccn.dot(avg_ccn) < 0.5f) avg_ccn = { 0.0f, 0.0f, 1.0f };
-					tmp_cc_norm[o3 + 0] = float_to_u8(avg_ccn.x * 0.5f + 0.5f);
-					tmp_cc_norm[o3 + 1] = float_to_u8(avg_ccn.y * 0.5f + 0.5f);
-					tmp_cc_norm[o3 + 2] = float_to_u8(avg_ccn.z * 0.5f + 0.5f);
-				}
-				if (dilate_aniso)
-				{
-					float len_sq = sum_aniso_dir.x * sum_aniso_dir.x + sum_aniso_dir.y * sum_aniso_dir.y;
-					float dx_n = 1.0f;
-					float dy_n = 0.0f;
-					if (len_sq > 1e-8f)
-					{
-						float inv_len = 1.0f / math::sqrt(len_sq);
-						dx_n = sum_aniso_dir.x * inv_len;
-						dy_n = sum_aniso_dir.y * inv_len;
-					}
-					tmp_aniso[o3 + 0] = float_to_u8(dx_n * 0.5f + 0.5f);
-					tmp_aniso[o3 + 1] = float_to_u8(dy_n * 0.5f + 0.5f);
-					tmp_aniso[o3 + 2] = (char)((sum_aniso_str + half_w) / weight);
-				}
-				if (dilate_spec)
-				{
-					tmp_spec[o4 + 0] = (char)((sum_spr + half_w) / weight);
-					tmp_spec[o4 + 1] = (char)((sum_spg + half_w) / weight);
-					tmp_spec[o4 + 2] = (char)((sum_spb + half_w) / weight);
-					tmp_spec[o4 + 3] = (char)((sum_spa + half_w) / weight);
-				}
-				if (dilate_tv)
-				{
-					tmp_tv[o3 + 0] = (char)((sum_tvr + half_w) / weight);
-					tmp_tv[o3 + 1] = (char)((sum_tvg + half_w) / weight);
-					tmp_tv[o3 + 2] = 0;
-				}
-
-				newly[idx] = true;
-				any_filled = true;
+				bool filled_now = dilate_pbr_texel(tex, filled, flags, x, y);
+				newly[idx] = filled_now;
+				if (filled_now) any_filled = true;
 			}
 		}
 
 		if (!any_filled) break;
-
 		for (sz idx = 0; idx < count; idx++)
 		{
-			if (!newly[idx]) continue;
-			sz o4 = idx * 4;
-			sz o3 = idx * 3;
-			tex.albedo_rgba[o4 : 4] = tmp_albedo[o4 : 4];
-			tex.orm_rgb[o3 : 3] = tmp_orm[o3 : 3];
-			tex.normal_rgb[o3 : 3] = tmp_normal[o3 : 3];
-			if (tex.has_emissive) tex.emissive_rgb[o3 : 3] = tmp_emissive[o3 : 3];
-			if (dilate_sheen) tex.sheen_rgba[o4 : 4] = tmp_sheen[o4 : 4];
-			if (dilate_cc) tex.clearcoat_rgb[o3 : 3] = tmp_cc[o3 : 3];
-			if (dilate_cc_norm) tex.clearcoat_normal_rgb[o3 : 3] = tmp_cc_norm[o3 : 3];
-			if (dilate_aniso) tex.anisotropy_rgb[o3 : 3] = tmp_aniso[o3 : 3];
-			if (dilate_spec) tex.specular_rgba[o4 : 4] = tmp_spec[o4 : 4];
-			if (dilate_tv) tex.transmission_volume_rgb[o3 : 3] = tmp_tv[o3 : 3];
-			filled[idx] = true;
+			if (newly[idx]) filled[idx] = true;
 		}
 	}
 }
@@ -1415,6 +1330,320 @@ fn bool tex_program_has_preset(TexProgram* prog) @private @inline
 		if (l.kind == BASE_PRESET) return true;
 	}
 	return false;
+}
+
+fn float sanitize_dispersion(float d) @local @inline
+{
+	return math::is_finite(d) ? math::max(0.0f, d) : 0.0f;
+}
+
+fn void apply_optical_metadata(
+	BakedPbrTextures* out,
+	bool prog_has_ior,
+	float prog_ior,
+	float prog_dispersion,
+	bool has_attenuation,
+	float atten_dist,
+	Vec3f atten_col) @local @inline
+{
+	bool active_ior = prog_has_ior && math::abs(prog_ior - 1.5f) > 1e-5f;
+	out.has_ior = active_ior;
+	out.ior = active_ior ? prog_ior : 1.5f;
+	out.dispersion = sanitize_dispersion(prog_dispersion);
+	out.specular_factor = 1.0f;
+	out.specular_color_factor = { 1.0f, 1.0f, 1.0f };
+	out.attenuation_distance = has_attenuation ? atten_dist : 0.0f;
+	out.attenuation_color = has_attenuation ? atten_col : (Vec3f){ 1.0f, 1.0f, 1.0f };
+}
+
+fn void pack_hdr_emissive(
+	BakedPbrTextures* out,
+	Vec3f[] hdr_emissive,
+	float peak_emissive,
+	Allocator allocator) @local
+{
+	out.has_emissive = true;
+	out.emissive_strength = peak_emissive > 1.0f ? peak_emissive : 1.0f;
+	float inv_peak = peak_emissive > 1.0f ? (1.0f / peak_emissive) : 1.0f;
+	sz count = (sz)out.width * (sz)out.height;
+	out.emissive_rgb = alloc::new_array(allocator, char, count * 3);
+	for (sz idx = 0; idx < count; idx++)
+	{
+		Vec3f e = hdr_emissive[idx] * inv_peak;
+		sz o3 = idx * 3;
+		out.emissive_rgb[o3 + 0] = float_to_u8(e.x);
+		out.emissive_rgb[o3 + 1] = float_to_u8(e.y);
+		out.emissive_rgb[o3 + 2] = float_to_u8(e.z);
+	}
+}
+
+struct ProgramAggFlags @local
+{
+	bool any_proc;
+	bool any_detail;
+	bool any_norm_str;
+	bool any_normal_map;
+	bool any_double_sided;
+	bool may_sheen;
+	bool may_clearcoat;
+	bool may_cc_bump;
+	bool may_aniso;
+	bool may_spec;
+	bool may_trans;
+	bool may_vol;
+	bool any_attenuation;
+	float atten_dist;
+	Vec3f atten_col;
+	bool has_ior;
+	float eff_ior;
+	float eff_dispersion;
+	bool all_unlit;
+	KtxHint eff_ktx_hint;
+}
+
+fn ProgramAggFlags collect_program_flags(TexProgram* prog, TexProgram*[] progs_by_mat) @local
+{
+	bool is_atlas = progs_by_mat.len > 0;
+	ProgramAggFlags pf = {
+		.atten_col = { 1.0f, 1.0f, 1.0f },
+		.eff_ior = 1.5f,
+		.all_unlit = true,
+		.eff_ktx_hint = AUTO,
+	};
+	bool saw_any_prog = false;
+
+	sz scan_count = is_atlas ? progs_by_mat.len : 1;
+	for (sz pi = 0; pi < scan_count; pi++)
+	{
+		TexProgram* p = is_atlas ? progs_by_mat[pi] : prog;
+		if (p == null) continue;
+		saw_any_prog = true;
+		bool hp = tex_program_has_preset(p);
+		if (p.is_procedural) pf.any_proc = true;
+		if (p.uses_detail_bump) pf.any_detail = true;
+		if (p.uses_normal_strength) pf.any_norm_str = true;
+		if (p.uses_normal_map) pf.any_normal_map = true;
+		if (p.double_sided) pf.any_double_sided = true;
+		if (p.uses_sheen || hp) pf.may_sheen = true;
+		if (p.uses_clearcoat || hp) pf.may_clearcoat = true;
+		if (p.uses_clearcoat_bump || hp) pf.may_cc_bump = true;
+		if (p.uses_anisotropy || hp) pf.may_aniso = true;
+		if (p.uses_specular || hp) pf.may_spec = true;
+		if (p.uses_transmission || hp) pf.may_trans = true;
+		if (p.uses_volume || p.has_attenuation || hp) pf.may_vol = true;
+		if (p.has_attenuation && !pf.any_attenuation)
+		{
+			pf.any_attenuation = true;
+			pf.atten_dist = p.attenuation_distance;
+			pf.atten_col = p.attenuation_color;
+		}
+		if (p.has_ior && !pf.has_ior && math::abs(p.ior - 1.5f) > 1e-5f)
+		{
+			pf.has_ior = true;
+			pf.eff_ior = p.ior;
+		}
+		float disp = sanitize_dispersion(p.dispersion);
+		if (disp > pf.eff_dispersion) pf.eff_dispersion = disp;
+		if (!p.unlit) pf.all_unlit = false;
+		if (!is_atlas)
+		{
+			pf.eff_ktx_hint = p.ktx_hint;
+		}
+		else if (p.ktx_hint == UASTC)
+		{
+			pf.eff_ktx_hint = UASTC;
+		}
+	}
+	if (!saw_any_prog) pf.all_unlit = false;
+	return pf;
+}
+
+fn void finalize_pbr_extensions(
+	BakedPbrTextures* out,
+	BakedMaps* maps,
+	ProgramAggFlags* pf,
+	SynthStats* st,
+	char[] sheen_rgba,
+	char[] clearcoat_rgb,
+	char[] anisotropy_rgb,
+	char[] specular_rgba,
+	float[] trans_buf,
+	float[] thick_buf,
+	Allocator allocator) @local
+{
+	const float CONST_TOL = 1.0f / 255.0f;
+	uint w = maps.width;
+	uint h = maps.height;
+	sz count = (sz)w * (sz)h;
+
+	if (pf.may_sheen)
+	{
+		if (!st.has_sheen || !st.has_valid)
+		{
+			alloc::free(allocator, sheen_rgba);
+		}
+		else if ((st.sheen_col_max.x - st.sheen_col_min.x) <= CONST_TOL
+			&& (st.sheen_col_max.y - st.sheen_col_min.y) <= CONST_TOL
+			&& (st.sheen_col_max.z - st.sheen_col_min.z) <= CONST_TOL
+			&& (st.sheen_rough_max - st.sheen_rough_min) <= CONST_TOL)
+		{
+			alloc::free(allocator, sheen_rgba);
+			out.has_sheen = true;
+			out.has_sheen_texture = false;
+			out.sheen_color_factor = (st.sheen_col_min + st.sheen_col_max) * 0.5f;
+			out.sheen_roughness_factor = (st.sheen_rough_min + st.sheen_rough_max) * 0.5f;
+		}
+		else
+		{
+			out.has_sheen = true;
+			out.has_sheen_texture = true;
+			out.sheen_color_factor = { 1.0f, 1.0f, 1.0f };
+			out.sheen_roughness_factor = 1.0f;
+			out.sheen_rgba = sheen_rgba;
+		}
+	}
+
+	if (pf.may_clearcoat)
+	{
+		if (!st.has_clearcoat || !st.has_valid)
+		{
+			alloc::free(allocator, clearcoat_rgb);
+		}
+		else if ((st.cc_max - st.cc_min) <= CONST_TOL && (st.cc_rough_max - st.cc_rough_min) <= CONST_TOL)
+		{
+			alloc::free(allocator, clearcoat_rgb);
+			out.has_clearcoat = true;
+			out.has_clearcoat_texture = false;
+			out.clearcoat_factor = (st.cc_min + st.cc_max) * 0.5f;
+			out.clearcoat_roughness_factor = (st.cc_rough_min + st.cc_rough_max) * 0.5f;
+		}
+		else
+		{
+			out.has_clearcoat = true;
+			out.has_clearcoat_texture = true;
+			out.clearcoat_factor = 1.0f;
+			out.clearcoat_roughness_factor = 1.0f;
+			out.clearcoat_rgb = clearcoat_rgb;
+		}
+	}
+
+	if (pf.may_aniso)
+	{
+		if (!st.has_anisotropy || !st.has_valid)
+		{
+			alloc::free(allocator, anisotropy_rgb);
+		}
+		else if ((st.aniso_max - st.aniso_min) <= CONST_TOL
+			&& (st.aniso_cos_max - st.aniso_cos_min) <= CONST_TOL
+			&& (st.aniso_sin_max - st.aniso_sin_min) <= CONST_TOL)
+		{
+			alloc::free(allocator, anisotropy_rgb);
+			out.has_anisotropy = true;
+			out.has_anisotropy_texture = false;
+			out.anisotropy_strength = (st.aniso_min + st.aniso_max) * 0.5f;
+			float avg_cos = (st.aniso_cos_min + st.aniso_cos_max) * 0.5f;
+			float avg_sin = (st.aniso_sin_min + st.aniso_sin_max) * 0.5f;
+			out.anisotropy_rotation = math::atan2(avg_sin, avg_cos);
+		}
+		else
+		{
+			out.has_anisotropy = true;
+			out.has_anisotropy_texture = true;
+			out.anisotropy_strength = 1.0f;
+			out.anisotropy_rotation = 0.0f;
+			out.anisotropy_rgb = anisotropy_rgb;
+		}
+	}
+
+	if (pf.may_spec)
+	{
+		if (!st.spec_non_default || !st.has_valid)
+		{
+			alloc::free(allocator, specular_rgba);
+		}
+		else if ((st.spec_f_max - st.spec_f_min) <= CONST_TOL
+			&& (st.spec_c_max.x - st.spec_c_min.x) <= CONST_TOL
+			&& (st.spec_c_max.y - st.spec_c_min.y) <= CONST_TOL
+			&& (st.spec_c_max.z - st.spec_c_min.z) <= CONST_TOL)
+		{
+			alloc::free(allocator, specular_rgba);
+			out.has_specular = true;
+			out.has_specular_texture = false;
+			out.specular_factor = (st.spec_f_min + st.spec_f_max) * 0.5f;
+			out.specular_color_factor = (st.spec_c_min + st.spec_c_max) * 0.5f;
+		}
+		else
+		{
+			out.has_specular = true;
+			out.has_specular_texture = true;
+			out.specular_factor = 1.0f;
+			out.specular_color_factor = { 1.0f, 1.0f, 1.0f };
+			out.specular_rgba = specular_rgba;
+		}
+	}
+
+	if (pf.may_trans && st.has_valid && st.trans_max > 1e-4f)
+	{
+		out.has_transmission = true;
+		if ((st.trans_max - st.trans_min) <= CONST_TOL)
+		{
+			out.has_transmission_texture = false;
+			out.transmission_factor = (st.trans_min + st.trans_max) * 0.5f;
+		}
+		else
+		{
+			out.has_transmission_texture = true;
+			out.transmission_factor = 1.0f;
+		}
+	}
+
+	bool has_vol_thickness = pf.may_vol && st.has_valid && st.thick_max > 1e-5f;
+	out.has_volume = has_vol_thickness || pf.any_attenuation;
+	if (has_vol_thickness)
+	{
+		float thick_tol = math::max(1e-4f, st.thick_max * CONST_TOL);
+		if ((st.thick_max - st.thick_min) <= thick_tol)
+		{
+			out.has_thickness_texture = false;
+			out.thickness_factor = (st.thick_min + st.thick_max) * 0.5f;
+		}
+		else
+		{
+			out.has_thickness_texture = true;
+			out.thickness_factor = st.thick_max;
+		}
+	}
+
+	if (out.has_transmission_texture || out.has_thickness_texture)
+	{
+		out.transmission_volume_rgb = alloc::new_array(allocator, char, count * 3);
+		char const_r = out.has_transmission ? float_to_u8(out.transmission_factor) : 0;
+		char const_g = has_vol_thickness ? 255 : 0;
+		float inv_peak_thick = (out.has_thickness_texture && st.thick_max > 1e-6f) ? (1.0f / st.thick_max) : 0.0f;
+		for (uint y = 0; y < h; y++)
+		{
+			sz row_off = (sz)y * (sz)w;
+			for (uint x = 0; x < w; x++)
+			{
+				sz idx = row_off + (sz)x;
+				sz o3 = idx * 3;
+				if (!maps.valid[idx])
+				{
+					out.transmission_volume_rgb[o3 + 0] = 0;
+					out.transmission_volume_rgb[o3 + 1] = 0;
+					out.transmission_volume_rgb[o3 + 2] = 0;
+					continue;
+				}
+				out.transmission_volume_rgb[o3 + 0] = out.has_transmission_texture
+					? float_to_u8_dither(trans_buf[idx], x, y, 26u)
+					: const_r;
+				out.transmission_volume_rgb[o3 + 1] = out.has_thickness_texture
+					? float_to_u8_dither(thick_buf[idx] * inv_peak_thick, x, y, 27u)
+					: const_g;
+				out.transmission_volume_rgb[o3 + 2] = 0;
+			}
+		}
+	}
 }
 
 fn BakedPbrTextures synthesize_pbr_impl(
@@ -1437,15 +1666,7 @@ fn BakedPbrTextures synthesize_pbr_impl(
 	float bump_strength = opts.bump_strength > 0.0f ? opts.bump_strength : 1.0f;
 	uint gutter_px = opts.gutter_px > 0 ? opts.gutter_px : 8;
 	float ao_in_albedo = math::is_finite(opts.ao_in_albedo) ? math::clamp(opts.ao_in_albedo, 0.0f, 1.0f) : 0.0f;
-
-	uint req_threads = opts.threads;
-	if (req_threads == 0)
-	{
-		int cpus = os::num_cpu();
-		req_threads = cpus > 0 ? (uint)cpus : 1;
-	}
-	uint num_workers = math::min(req_threads, h);
-	if (num_workers < 1) num_workers = 1;
+	uint num_workers = resolve_threads(opts.threads, h);
 
 	Vec3f bs = maps.bbox_size;
 	float avg_bbox = (bs.x + bs.y + bs.z) / 3.0f;
@@ -1461,74 +1682,7 @@ fn BakedPbrTextures synthesize_pbr_impl(
 		bs.z > 1e-6f ? 1.0f / bs.z : 0.0f,
 	};
 
-	// Aggregate static material flags across either the single shader or all active atlas shaders.
-	bool any_proc = false;
-	bool any_detail = false;
-	bool any_norm_str = false;
-	bool may_sheen = false;
-	bool may_clearcoat = false;
-	bool may_cc_bump = false;
-	bool may_aniso = false;
-	bool may_spec = false;
-	bool may_trans = false;
-	bool may_vol = false;
-	bool any_attenuation = false;
-	float atten_dist = 0.0f;
-	Vec3f atten_col = { 1.0f, 1.0f, 1.0f };
-	bool has_ior = false;
-	float eff_ior = 1.5f;
-	float eff_dispersion = 0.0f;
-	bool all_unlit = true;
-	bool saw_any_prog = false;
-	KtxHint eff_ktx_hint = AUTO;
-
-	bool any_normal_map = false;
-	bool any_double_sided = false;
-	sz scan_count = is_atlas ? progs_by_mat.len : 1;
-	for (sz pi = 0; pi < scan_count; pi++)
-	{
-		TexProgram* p = is_atlas ? progs_by_mat[pi] : prog;
-		if (p == null) continue;
-		saw_any_prog = true;
-		bool hp = tex_program_has_preset(p);
-		if (p.is_procedural) any_proc = true;
-		if (p.uses_detail_bump) any_detail = true;
-		if (p.uses_normal_strength) any_norm_str = true;
-		if (p.uses_normal_map) any_normal_map = true;
-		if (p.double_sided) any_double_sided = true;
-		if (p.uses_sheen || hp) may_sheen = true;
-		if (p.uses_clearcoat || hp) may_clearcoat = true;
-		if (p.uses_clearcoat_bump || hp) may_cc_bump = true;
-		if (p.uses_anisotropy || hp) may_aniso = true;
-		if (p.uses_specular || hp) may_spec = true;
-		if (p.uses_transmission || hp) may_trans = true;
-		if (p.uses_volume || p.has_attenuation || hp) may_vol = true;
-		if (p.has_attenuation && !any_attenuation)
-		{
-			any_attenuation = true;
-			atten_dist = p.attenuation_distance;
-			atten_col = p.attenuation_color;
-		}
-		if (p.has_ior && !has_ior && math::abs(p.ior - 1.5f) > 1e-5f)
-		{
-			has_ior = true;
-			eff_ior = p.ior;
-		}
-		if (math::is_finite(p.dispersion) && p.dispersion > eff_dispersion)
-		{
-			eff_dispersion = p.dispersion;
-		}
-		if (!p.unlit) all_unlit = false;
-		if (!is_atlas)
-		{
-			eff_ktx_hint = p.ktx_hint;
-		}
-		else if (p.ktx_hint == UASTC)
-		{
-			eff_ktx_hint = UASTC;
-		}
-	}
-	if (!saw_any_prog) all_unlit = false;
+	ProgramAggFlags pf = collect_program_flags(prog, progs_by_mat);
 
 	bool baked_src_uv = !is_atlas && !maps.tile_mode && maps.src_uv.len >= count && prog.uses_uv_images;
 	bool emit_uv_xform = !is_atlas && !baked_src_uv;
@@ -1545,29 +1699,24 @@ fn BakedPbrTextures synthesize_pbr_impl(
 			: (Vec2f){ 1.0f, 1.0f },
 		.uv_offset = emit_uv_xform ? prog.uv_offset : (Vec2f){ 0.0f, 0.0f },
 		.uv_rot = emit_uv_xform ? prog.uv_rot : 0.0f,
-		.ktx_hint = eff_ktx_hint,
-		.has_ior = has_ior,
-		.ior = eff_ior,
-		.unlit = all_unlit,
-		.specular_factor = 1.0f,
-		.specular_color_factor = { 1.0f, 1.0f, 1.0f },
-		.attenuation_color = { 1.0f, 1.0f, 1.0f },
-		.dispersion = eff_dispersion,
-		.double_sided = any_double_sided,
+		.ktx_hint = pf.eff_ktx_hint,
+		.unlit = pf.all_unlit,
+		.double_sided = pf.any_double_sided,
 	};
+	apply_optical_metadata(&out, pf.has_ior, pf.eff_ior, pf.eff_dispersion, pf.any_attenuation, pf.atten_dist, pf.atten_col);
 
 	bool capture_hdr = out_hdr_emissive.len >= count;
 	Vec3f[] hdr_emissive = capture_hdr ? out_hdr_emissive : alloc::new_array(allocator, Vec3f, count);
 	defer if (!capture_hdr) alloc::free(allocator, hdr_emissive);
 
 	char[] sheen_rgba;
-	if (may_sheen) sheen_rgba = alloc::new_array(allocator, char, count * 4);
+	if (pf.may_sheen) sheen_rgba = alloc::new_array(allocator, char, count * 4);
 	char[] clearcoat_rgb;
-	if (may_clearcoat) clearcoat_rgb = alloc::new_array(allocator, char, count * 3);
+	if (pf.may_clearcoat) clearcoat_rgb = alloc::new_array(allocator, char, count * 3);
 	char[] anisotropy_rgb;
-	if (may_aniso) anisotropy_rgb = alloc::new_array(allocator, char, count * 3);
+	if (pf.may_aniso) anisotropy_rgb = alloc::new_array(allocator, char, count * 3);
 	char[] specular_rgba;
-	if (may_spec) specular_rgba = alloc::new_array(allocator, char, count * 4);
+	if (pf.may_spec) specular_rgba = alloc::new_array(allocator, char, count * 4);
 
 	float[] height_buf;
 	float[] detail_buf;
@@ -1576,16 +1725,16 @@ fn BakedPbrTextures synthesize_pbr_impl(
 	float[] cc_bump_buf;
 	float[] trans_buf;
 	float[] thick_buf;
-	if (any_proc)
+	if (pf.any_proc)
 	{
 		height_buf = alloc::new_array(allocator, float, count);
-		if (any_detail) detail_buf = alloc::new_array(allocator, float, count);
-		if (any_norm_str) norm_str_buf = alloc::new_array(allocator, float, count);
+		if (pf.any_detail) detail_buf = alloc::new_array(allocator, float, count);
+		if (pf.any_norm_str) norm_str_buf = alloc::new_array(allocator, float, count);
 	}
-	if (any_normal_map) map_normal_buf = alloc::new_array(allocator, Vec3f, count);
-	if (may_cc_bump) cc_bump_buf = alloc::new_array(allocator, float, count);
-	if (may_trans) trans_buf = alloc::new_array(allocator, float, count);
-	if (may_vol) thick_buf = alloc::new_array(allocator, float, count);
+	if (pf.any_normal_map) map_normal_buf = alloc::new_array(allocator, Vec3f, count);
+	if (pf.may_cc_bump) cc_bump_buf = alloc::new_array(allocator, float, count);
+	if (pf.may_trans) trans_buf = alloc::new_array(allocator, float, count);
+	if (pf.may_vol) thick_buf = alloc::new_array(allocator, float, count);
 	defer if (height_buf.len > 0) alloc::free(allocator, height_buf);
 	defer if (detail_buf.len > 0) alloc::free(allocator, detail_buf);
 	defer if (norm_str_buf.len > 0) alloc::free(allocator, norm_str_buf);
@@ -1632,6 +1781,9 @@ fn BakedPbrTextures synthesize_pbr_impl(
 
 	for (uint i = 0; i < num_workers; i++)
 	{
+		uint y0;
+		uint y1;
+		compute_band_range(i, num_workers, h, &y0, &y1);
 		jobs[i] = {
 			.maps = maps,
 			.prog = prog,
@@ -1655,8 +1807,8 @@ fn BakedPbrTextures synthesize_pbr_impl(
 			.trans_buf = trans_buf,
 			.thick_buf = thick_buf,
 			.pass = SURFACE,
-			.y_start = (h * i) / num_workers,
-			.y_end = (h * (i + 1)) / num_workers,
+			.y_start = y0,
+			.y_end = y1,
 			.texel_m = texel_m,
 			.eps_3d = eps_3d,
 			.normal_scale = normal_scale,
@@ -1666,309 +1818,19 @@ fn BakedPbrTextures synthesize_pbr_impl(
 	}
 
 	// Pass 1: evaluate surface PBR channels and populate scalar height/extension buffers.
-	dispatch_synth_jobs(jobs, SURFACE, allocator);
+	dispatch_synth_jobs(jobs, SURFACE);
 
 	// Deterministic reduction over worker slices in fixed order.
-	bool has_alpha = false;
-	bool has_emissive = false;
-	float peak_emissive = 0.0f;
-	bool any_valid = false;
-	bool has_sheen = false;
-	Vec3f sc_min = { 0, 0, 0 };
-	Vec3f sc_max = { 0, 0, 0 };
-	float sr_min = 0.0f;
-	float sr_max = 0.0f;
-	bool has_clearcoat = false;
-	float cc_min = 0.0f;
-	float cc_max = 0.0f;
-	float ccr_min = 0.0f;
-	float ccr_max = 0.0f;
-	float ccb_min = 0.0f;
-	float ccb_max = 0.0f;
-	bool has_aniso = false;
-	float aniso_min = 0.0f;
-	float aniso_max = 0.0f;
-	float aniso_cos_min = 1.0f;
-	float aniso_cos_max = 1.0f;
-	float aniso_sin_min = 0.0f;
-	float aniso_sin_max = 0.0f;
-	bool spec_non_default = false;
-	float spec_f_min = 1.0f;
-	float spec_f_max = 1.0f;
-	Vec3f spec_c_min = { 1, 1, 1 };
-	Vec3f spec_c_max = { 1, 1, 1 };
-	float trans_min = 0.0f;
-	float trans_max = 0.0f;
-	float thick_min = 0.0f;
-	float thick_max = 0.0f;
+	SynthStats stats = synth_stats_init();
+	foreach (&j : jobs) stats.merge(&j.stats);
 
-	for (uint i = 0; i < num_workers; i++)
-	{
-		SynthWorkerJob* j = &jobs[i];
-		if (j.has_alpha) has_alpha = true;
-		if (j.has_emissive) has_emissive = true;
-		if (j.peak_emissive > peak_emissive) peak_emissive = j.peak_emissive;
-		if (!j.has_valid) continue;
+	finalize_pbr_extensions(
+		&out, maps, &pf, &stats,
+		sheen_rgba, clearcoat_rgb, anisotropy_rgb, specular_rgba,
+		trans_buf, thick_buf, allocator);
 
-		if (j.has_sheen) has_sheen = true;
-		if (j.has_clearcoat) has_clearcoat = true;
-		if (j.has_anisotropy) has_aniso = true;
-		if (j.spec_non_default) spec_non_default = true;
-		if (!any_valid)
-		{
-			sc_min = j.sheen_col_min;
-			sc_max = j.sheen_col_max;
-			sr_min = j.sheen_rough_min;
-			sr_max = j.sheen_rough_max;
-			cc_min = j.cc_min;
-			cc_max = j.cc_max;
-			ccr_min = j.cc_rough_min;
-			ccr_max = j.cc_rough_max;
-			ccb_min = j.cc_bump_min;
-			ccb_max = j.cc_bump_max;
-			aniso_min = j.aniso_min;
-			aniso_max = j.aniso_max;
-			aniso_cos_min = j.aniso_cos_min;
-			aniso_cos_max = j.aniso_cos_max;
-			aniso_sin_min = j.aniso_sin_min;
-			aniso_sin_max = j.aniso_sin_max;
-			spec_f_min = j.spec_f_min;
-			spec_f_max = j.spec_f_max;
-			spec_c_min = j.spec_c_min;
-			spec_c_max = j.spec_c_max;
-			trans_min = j.trans_min;
-			trans_max = j.trans_max;
-			thick_min = j.thick_min;
-			thick_max = j.thick_max;
-			any_valid = true;
-		}
-		else
-		{
-			sc_min = {
-				math::min(sc_min.x, j.sheen_col_min.x),
-				math::min(sc_min.y, j.sheen_col_min.y),
-				math::min(sc_min.z, j.sheen_col_min.z),
-			};
-			sc_max = {
-				math::max(sc_max.x, j.sheen_col_max.x),
-				math::max(sc_max.y, j.sheen_col_max.y),
-				math::max(sc_max.z, j.sheen_col_max.z),
-			};
-			sr_min = math::min(sr_min, j.sheen_rough_min);
-			sr_max = math::max(sr_max, j.sheen_rough_max);
-			cc_min = math::min(cc_min, j.cc_min);
-			cc_max = math::max(cc_max, j.cc_max);
-			ccr_min = math::min(ccr_min, j.cc_rough_min);
-			ccr_max = math::max(ccr_max, j.cc_rough_max);
-			ccb_min = math::min(ccb_min, j.cc_bump_min);
-			ccb_max = math::max(ccb_max, j.cc_bump_max);
-			aniso_min = math::min(aniso_min, j.aniso_min);
-			aniso_max = math::max(aniso_max, j.aniso_max);
-			aniso_cos_min = math::min(aniso_cos_min, j.aniso_cos_min);
-			aniso_cos_max = math::max(aniso_cos_max, j.aniso_cos_max);
-			aniso_sin_min = math::min(aniso_sin_min, j.aniso_sin_min);
-			aniso_sin_max = math::max(aniso_sin_max, j.aniso_sin_max);
-			spec_f_min = math::min(spec_f_min, j.spec_f_min);
-			spec_f_max = math::max(spec_f_max, j.spec_f_max);
-			spec_c_min = {
-				math::min(spec_c_min.x, j.spec_c_min.x),
-				math::min(spec_c_min.y, j.spec_c_min.y),
-				math::min(spec_c_min.z, j.spec_c_min.z),
-			};
-			spec_c_max = {
-				math::max(spec_c_max.x, j.spec_c_max.x),
-				math::max(spec_c_max.y, j.spec_c_max.y),
-				math::max(spec_c_max.z, j.spec_c_max.z),
-			};
-			trans_min = math::min(trans_min, j.trans_min);
-			trans_max = math::max(trans_max, j.trans_max);
-			thick_min = math::min(thick_min, j.thick_min);
-			thick_max = math::max(thick_max, j.thick_max);
-		}
-	}
-
-	const float CONST_TOL = 1.0f / 255.0f;
-
-	if (may_sheen)
-	{
-		if (!has_sheen || !any_valid)
-		{
-			alloc::free(allocator, sheen_rgba);
-		}
-		else if ((sc_max.x - sc_min.x) <= CONST_TOL
-			&& (sc_max.y - sc_min.y) <= CONST_TOL
-			&& (sc_max.z - sc_min.z) <= CONST_TOL
-			&& (sr_max - sr_min) <= CONST_TOL)
-		{
-			alloc::free(allocator, sheen_rgba);
-			out.has_sheen = true;
-			out.has_sheen_texture = false;
-			out.sheen_color_factor = {
-				(sc_min.x + sc_max.x) * 0.5f,
-				(sc_min.y + sc_max.y) * 0.5f,
-				(sc_min.z + sc_max.z) * 0.5f,
-			};
-			out.sheen_roughness_factor = (sr_min + sr_max) * 0.5f;
-		}
-		else
-		{
-			out.has_sheen = true;
-			out.has_sheen_texture = true;
-			out.sheen_color_factor = { 1.0f, 1.0f, 1.0f };
-			out.sheen_roughness_factor = 1.0f;
-			out.sheen_rgba = sheen_rgba;
-		}
-	}
-
-	if (may_clearcoat)
-	{
-		if (!has_clearcoat || !any_valid)
-		{
-			alloc::free(allocator, clearcoat_rgb);
-		}
-		else if ((cc_max - cc_min) <= CONST_TOL && (ccr_max - ccr_min) <= CONST_TOL)
-		{
-			alloc::free(allocator, clearcoat_rgb);
-			out.has_clearcoat = true;
-			out.has_clearcoat_texture = false;
-			out.clearcoat_factor = (cc_min + cc_max) * 0.5f;
-			out.clearcoat_roughness_factor = (ccr_min + ccr_max) * 0.5f;
-		}
-		else
-		{
-			out.has_clearcoat = true;
-			out.has_clearcoat_texture = true;
-			out.clearcoat_factor = 1.0f;
-			out.clearcoat_roughness_factor = 1.0f;
-			out.clearcoat_rgb = clearcoat_rgb;
-		}
-	}
-
-	if (may_aniso)
-	{
-		if (!has_aniso || !any_valid)
-		{
-			alloc::free(allocator, anisotropy_rgb);
-		}
-		else if ((aniso_max - aniso_min) <= CONST_TOL
-			&& (aniso_cos_max - aniso_cos_min) <= CONST_TOL
-			&& (aniso_sin_max - aniso_sin_min) <= CONST_TOL)
-		{
-			alloc::free(allocator, anisotropy_rgb);
-			out.has_anisotropy = true;
-			out.has_anisotropy_texture = false;
-			out.anisotropy_strength = (aniso_min + aniso_max) * 0.5f;
-			float avg_cos = (aniso_cos_min + aniso_cos_max) * 0.5f;
-			float avg_sin = (aniso_sin_min + aniso_sin_max) * 0.5f;
-			out.anisotropy_rotation = math::atan2(avg_sin, avg_cos);
-		}
-		else
-		{
-			out.has_anisotropy = true;
-			out.has_anisotropy_texture = true;
-			out.anisotropy_strength = 1.0f;
-			out.anisotropy_rotation = 0.0f;
-			out.anisotropy_rgb = anisotropy_rgb;
-		}
-	}
-
-	if (may_spec)
-	{
-		if (!spec_non_default || !any_valid)
-		{
-			alloc::free(allocator, specular_rgba);
-		}
-		else if ((spec_f_max - spec_f_min) <= CONST_TOL
-			&& (spec_c_max.x - spec_c_min.x) <= CONST_TOL
-			&& (spec_c_max.y - spec_c_min.y) <= CONST_TOL
-			&& (spec_c_max.z - spec_c_min.z) <= CONST_TOL)
-		{
-			alloc::free(allocator, specular_rgba);
-			out.has_specular = true;
-			out.has_specular_texture = false;
-			out.specular_factor = (spec_f_min + spec_f_max) * 0.5f;
-			out.specular_color_factor = {
-				(spec_c_min.x + spec_c_max.x) * 0.5f,
-				(spec_c_min.y + spec_c_max.y) * 0.5f,
-				(spec_c_min.z + spec_c_max.z) * 0.5f,
-			};
-		}
-		else
-		{
-			out.has_specular = true;
-			out.has_specular_texture = true;
-			out.specular_factor = 1.0f;
-			out.specular_color_factor = { 1.0f, 1.0f, 1.0f };
-			out.specular_rgba = specular_rgba;
-		}
-	}
-
-	if (may_trans && any_valid && trans_max > 1e-4f)
-	{
-		out.has_transmission = true;
-		if ((trans_max - trans_min) <= CONST_TOL)
-		{
-			out.has_transmission_texture = false;
-			out.transmission_factor = (trans_min + trans_max) * 0.5f;
-		}
-		else
-		{
-			out.has_transmission_texture = true;
-			out.transmission_factor = 1.0f;
-		}
-	}
-
-	bool has_vol_thickness = may_vol && any_valid && thick_max > 1e-5f;
-	out.has_volume = has_vol_thickness || any_attenuation;
-	if (has_vol_thickness)
-	{
-		float thick_tol = math::max(1e-4f, thick_max * CONST_TOL);
-		if ((thick_max - thick_min) <= thick_tol)
-		{
-			out.has_thickness_texture = false;
-			out.thickness_factor = (thick_min + thick_max) * 0.5f;
-		}
-		else
-		{
-			out.has_thickness_texture = true;
-			out.thickness_factor = thick_max;
-		}
-	}
-	out.attenuation_distance = atten_dist;
-	out.attenuation_color = any_attenuation ? atten_col : (Vec3f){ 1.0f, 1.0f, 1.0f };
-
-	if (out.has_transmission_texture || out.has_thickness_texture)
-	{
-		out.transmission_volume_rgb = alloc::new_array(allocator, char, count * 3);
-		char const_r = out.has_transmission ? float_to_u8(out.transmission_factor) : 0;
-		char const_g = has_vol_thickness ? 255 : 0;
-		float inv_peak_thick = (out.has_thickness_texture && thick_max > 1e-6f) ? (1.0f / thick_max) : 0.0f;
-		for (uint y = 0; y < h; y++)
-		{
-			sz row_off = (sz)y * (sz)w;
-			for (uint x = 0; x < w; x++)
-			{
-				sz idx = row_off + (sz)x;
-				sz o3 = idx * 3;
-				if (!maps.valid[idx])
-				{
-					out.transmission_volume_rgb[o3 + 0] = 0;
-					out.transmission_volume_rgb[o3 + 1] = 0;
-					out.transmission_volume_rgb[o3 + 2] = 0;
-					continue;
-				}
-				out.transmission_volume_rgb[o3 + 0] = out.has_transmission_texture
-					? float_to_u8_dither(trans_buf[idx], x, y, 26u)
-					: const_r;
-				out.transmission_volume_rgb[o3 + 1] = out.has_thickness_texture
-					? float_to_u8_dither(thick_buf[idx] * inv_peak_thick, x, y, 27u)
-					: const_g;
-				out.transmission_volume_rgb[o3 + 2] = 0;
-			}
-		}
-	}
-
-	bool need_cc_normals = out.has_clearcoat && may_cc_bump && any_valid && (ccb_max - ccb_min) > 1e-6f;
+	bool need_cc_normals = out.has_clearcoat && pf.may_cc_bump && stats.has_valid
+		&& (stats.cc_bump_max - stats.cc_bump_min) > 1e-6f;
 	char[] cc_normal_rgb;
 	if (need_cc_normals)
 	{
@@ -1984,17 +1846,17 @@ fn BakedPbrTextures synthesize_pbr_impl(
 	}
 
 	// Pass 2: synthesize tangent-space normal maps from height/normal_map/transfer/clearcoat_bump buffers + seam fallback.
-	if (any_proc || any_normal_map || need_cc_normals || transfer_normals.len > 0)
+	if (pf.any_proc || pf.any_normal_map || need_cc_normals || transfer_normals.len > 0)
 	{
-		dispatch_synth_jobs(jobs, NORMALS, allocator);
+		dispatch_synth_jobs(jobs, NORMALS);
 	}
 
 	if (need_cc_normals)
 	{
 		bool has_cc_norm_detail = false;
-		for (uint i = 0; i < num_workers; i++)
+		foreach (&j : jobs)
 		{
-			if (jobs[i].has_cc_normal_detail) has_cc_norm_detail = true;
+			if (j.has_cc_normal_detail) has_cc_norm_detail = true;
 		}
 		if (has_cc_norm_detail)
 		{
@@ -2007,23 +1869,17 @@ fn BakedPbrTextures synthesize_pbr_impl(
 		}
 	}
 
-	out.has_alpha = has_alpha;
-	out.has_emissive = has_emissive;
-	if (has_emissive)
+	out.has_alpha = stats.has_alpha;
+	out.has_emissive = stats.has_emissive;
+	if (stats.has_emissive)
 	{
-		out.emissive_strength = peak_emissive > 1.0f ? peak_emissive : 1.0f;
-		if (!capture_hdr)
+		if (capture_hdr)
 		{
-			float inv_peak = peak_emissive > 1.0f ? (1.0f / peak_emissive) : 1.0f;
-			out.emissive_rgb = alloc::new_array(allocator, char, count * 3);
-			for (sz idx = 0; idx < count; idx++)
-			{
-				Vec3f e = hdr_emissive[idx] * inv_peak;
-				sz o3 = idx * 3;
-				out.emissive_rgb[o3 + 0] = float_to_u8(e.x);
-				out.emissive_rgb[o3 + 1] = float_to_u8(e.y);
-				out.emissive_rgb[o3 + 2] = float_to_u8(e.z);
-			}
+			out.emissive_strength = stats.peak_emissive > 1.0f ? stats.peak_emissive : 1.0f;
+		}
+		else
+		{
+			pack_hdr_emissive(&out, hdr_emissive, stats.peak_emissive, allocator);
 		}
 	}
 
@@ -2734,16 +2590,13 @@ fn BakedPbrTextures synthesize_flipbook_pbr(
 		.uv_offset = prog.uv_offset,
 		.uv_rot = prog.uv_rot,
 		.ktx_hint = prog.ktx_hint,
-		.has_ior = prog.has_ior && math::abs(prog.ior - 1.5f) > 1e-5f,
-		.ior = (prog.has_ior && math::abs(prog.ior - 1.5f) > 1e-5f) ? prog.ior : 1.5f,
 		.unlit = prog.unlit,
-		.specular_factor = 1.0f,
-		.specular_color_factor = { 1.0f, 1.0f, 1.0f },
-		.attenuation_color = prog.has_attenuation ? prog.attenuation_color : (Vec3f){ 1.0f, 1.0f, 1.0f },
-		.attenuation_distance = prog.has_attenuation ? prog.attenuation_distance : 0.0f,
-		.dispersion = math::is_finite(prog.dispersion) ? math::max(0.0f, prog.dispersion) : 0.0f,
 		.double_sided = prog.double_sided,
 	};
+	apply_optical_metadata(
+		&out,
+		prog.has_ior, prog.ior, prog.dispersion,
+		prog.has_attenuation, prog.attenuation_distance, prog.attenuation_color);
 
 	bool global_has_emissive = false;
 	float global_peak_emissive = 0.0f;
@@ -2781,18 +2634,7 @@ fn BakedPbrTextures synthesize_flipbook_pbr(
 
 	if (global_has_emissive)
 	{
-		out.has_emissive = true;
-		out.emissive_strength = global_peak_emissive > 1.0f ? global_peak_emissive : 1.0f;
-		float inv_peak = global_peak_emissive > 1.0f ? (1.0f / global_peak_emissive) : 1.0f;
-		out.emissive_rgb = alloc::new_array(allocator, char, atlas_count * 3);
-		for (sz idx = 0; idx < atlas_count; idx++)
-		{
-			Vec3f e = atlas_hdr[idx] * inv_peak;
-			sz o3 = idx * 3;
-			out.emissive_rgb[o3 + 0] = float_to_u8(e.x);
-			out.emissive_rgb[o3 + 1] = float_to_u8(e.y);
-			out.emissive_rgb[o3 + 2] = float_to_u8(e.z);
-		}
+		pack_hdr_emissive(&out, atlas_hdr, global_peak_emissive, allocator);
 	}
 
 	return out;
@@ -2827,17 +2669,142 @@ fn char[] resample_tex_rgba(TexImage* src, uint dst_w, uint dst_h, Allocator all
 
 fn char extract_u8_channel(char[] rgba, sz px_off, int chan) @private @inline
 {
-	switch (chan)
+	switch ((TexChannel)chan)
 	{
-		case 1: return rgba[px_off + 0];
-		case 2: return rgba[px_off + 1];
-		case 3: return rgba[px_off + 2];
-		case 4: return rgba[px_off + 3];
+		case R: return rgba[px_off + 0];
+		case G: return rgba[px_off + 1];
+		case B: return rgba[px_off + 2];
+		case A: return rgba[px_off + 3];
 		default:
+			// `TexChannel.LUMA` (or unspecified) computes Rec.709 luminance.
 			float r = (float)rgba[px_off + 0];
 			float g = (float)rgba[px_off + 1];
 			float b = (float)rgba[px_off + 2];
 			return (char)math::clamp(math::floor(r * 0.2126f + g * 0.7152f + b * 0.0722f + 0.5f), 0.0f, 255.0f);
+	}
+}
+
+fn char[] copy_resampled_rgb(
+	TexImage* src,
+	uint w,
+	uint h,
+	bool flip_y,
+	Allocator allocator) @local
+{
+	sz count = (sz)w * (sz)h;
+	char[] rgb = alloc::new_array(allocator, char, count * 3);
+	@pool()
+	{
+		char[] px = resample_tex_rgba(src, w, h, tmem);
+		for (sz i = 0; i < count; i++)
+		{
+			sz o4 = i * 4;
+			sz o3 = i * 3;
+			rgb[o3 + 0] = px[o4 + 0];
+			rgb[o3 + 1] = flip_y ? (char)(255 - (uint)px[o4 + 1]) : px[o4 + 1];
+			rgb[o3 + 2] = px[o4 + 2];
+		}
+	};
+	return rgb;
+}
+
+fn void pack_direct_albedo(
+	BakedPbrTextures* out,
+	DirectTexDesc* d,
+	TexImage[] imgs,
+	Allocator allocator) @local
+{
+	sz count = (sz)out.width * (sz)out.height;
+	if (d.albedo_img < 0 || (sz)d.albedo_img >= imgs.len)
+	{
+		out.albedo_rgba = alloc::new_array(allocator, char, count * 4);
+		char a8 = d.has_alpha_override ? float_to_u8(d.alpha_override) : 255;
+		out.has_alpha = a8 < 255;
+		for (sz i = 0; i < count; i++)
+		{
+			out.albedo_rgba[i * 4 + 0] = 255;
+			out.albedo_rgba[i * 4 + 1] = 255;
+			out.albedo_rgba[i * 4 + 2] = 255;
+			out.albedo_rgba[i * 4 + 3] = a8;
+		}
+		return;
+	}
+
+	out.albedo_rgba = resample_tex_rgba(&imgs[(sz)d.albedo_img], out.width, out.height, allocator);
+	if (d.has_alpha_override)
+	{
+		char a8 = float_to_u8(d.alpha_override);
+		for (sz i = 0; i < count; i++) out.albedo_rgba[i * 4 + 3] = a8;
+		out.has_alpha = a8 < 255;
+	}
+	else if (!d.albedo_has_alpha)
+	{
+		for (sz i = 0; i < count; i++) out.albedo_rgba[i * 4 + 3] = 255;
+		out.has_alpha = false;
+	}
+	else
+	{
+		for (sz i = 0; i < count; i++)
+		{
+			if (out.albedo_rgba[i * 4 + 3] < 255)
+			{
+				out.has_alpha = true;
+				break;
+			}
+		}
+	}
+	if (d.albedo_passthrough)
+	{
+		out.raw_albedo_ktx2 = copy_ktx_passthrough(imgs[(sz)d.albedo_img].raw_ktx2, allocator);
+	}
+}
+
+fn void pack_direct_orm(
+	BakedPbrTextures* out,
+	DirectTexDesc* d,
+	TexImage[] imgs,
+	Allocator allocator) @local
+{
+	if (d.orm_img < 0 && d.ao_img < 0 && d.rough_img < 0 && d.metal_img < 0)
+	{
+		out.omit_orm = true;
+		return;
+	}
+
+	uint w = out.width;
+	uint h = out.height;
+	sz count = (sz)w * (sz)h;
+	out.orm_rgb = alloc::new_array(allocator, char, count * 3);
+	char def_ao = float_to_u8(d.ao_factor);
+	char def_r = float_to_u8(math::clamp(d.rough_factor, 0.02f, 1.0f));
+	char def_m = float_to_u8(d.metal_factor);
+
+	@pool()
+	{
+		char[] orm_px = (d.orm_img >= 0 && (sz)d.orm_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.orm_img], w, h, tmem) : {};
+		char[] ao_px = (d.ao_img >= 0 && (sz)d.ao_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.ao_img], w, h, tmem) : {};
+		char[] r_px = (d.rough_img >= 0 && (sz)d.rough_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.rough_img], w, h, tmem) : {};
+		char[] m_px = (d.metal_img >= 0 && (sz)d.metal_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.metal_img], w, h, tmem) : {};
+
+		for (sz i = 0; i < count; i++)
+		{
+			sz o4 = i * 4;
+			sz o3 = i * 3;
+			char ao_v = orm_px.len > 0 ? orm_px[o4 + 0] : def_ao;
+			char r_v  = orm_px.len > 0 ? orm_px[o4 + 1] : def_r;
+			char m_v  = orm_px.len > 0 ? orm_px[o4 + 2] : def_m;
+			if (ao_px.len > 0) ao_v = extract_u8_channel(ao_px, o4, d.ao_chan);
+			if (r_px.len > 0)  r_v  = extract_u8_channel(r_px, o4, d.rough_chan);
+			if (m_px.len > 0)  m_v  = extract_u8_channel(m_px, o4, d.metal_chan);
+			out.orm_rgb[o3 + 0] = ao_v;
+			out.orm_rgb[o3 + 1] = r_v;
+			out.orm_rgb[o3 + 2] = m_v;
+		}
+	};
+
+	if (d.orm_passthrough && d.orm_img >= 0 && (sz)d.orm_img < imgs.len)
+	{
+		out.raw_orm_ktx2 = copy_ktx_passthrough(imgs[(sz)d.orm_img].raw_ktx2, allocator);
 	}
 }
 
@@ -2887,13 +2854,7 @@ fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator 
 		.uv_offset = prog.uv_offset,
 		.uv_rot = prog.uv_rot,
 		.ktx_hint = prog.ktx_hint,
-		.has_ior = prog.has_ior,
-		.ior = prog.has_ior ? prog.ior : 1.5f,
 		.unlit = prog.unlit,
-		.specular_factor = 1.0f,
-		.specular_color_factor = { 1.0f, 1.0f, 1.0f },
-		.attenuation_color = { 1.0f, 1.0f, 1.0f },
-		.dispersion = prog.dispersion,
 		.double_sided = prog.double_sided,
 		.is_direct = true,
 		.direct_roughness = math::clamp(d.rough_factor, 0.02f, 1.0f),
@@ -2903,107 +2864,14 @@ fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator 
 		.base_color_tint = d.has_tint ? d.tint_srgb : (Vec3f){ 1.0f, 1.0f, 1.0f },
 		.bump_strength = 1.0f,
 	};
+	apply_optical_metadata(&out, prog.has_ior, prog.ior, prog.dispersion, false, 0.0f, { 1.0f, 1.0f, 1.0f });
 
-	if (d.albedo_img >= 0 && (sz)d.albedo_img < imgs.len)
-	{
-		out.albedo_rgba = resample_tex_rgba(&imgs[(sz)d.albedo_img], w, h, allocator);
-		if (d.has_alpha_override)
-		{
-			char a8 = float_to_u8(d.alpha_override);
-			for (sz i = 0; i < count; i++) out.albedo_rgba[i * 4 + 3] = a8;
-			out.has_alpha = a8 < 255;
-		}
-		else if (!d.albedo_has_alpha)
-		{
-			for (sz i = 0; i < count; i++) out.albedo_rgba[i * 4 + 3] = 255;
-			out.has_alpha = false;
-		}
-		else
-		{
-			for (sz i = 0; i < count; i++)
-			{
-				if (out.albedo_rgba[i * 4 + 3] < 255)
-				{
-					out.has_alpha = true;
-					break;
-				}
-			}
-		}
-		if (d.albedo_passthrough)
-		{
-			out.raw_albedo_ktx2 = copy_ktx_passthrough(imgs[(sz)d.albedo_img].raw_ktx2, allocator);
-		}
-	}
-	else
-	{
-		out.albedo_rgba = alloc::new_array(allocator, char, count * 4);
-		char a8 = d.has_alpha_override ? float_to_u8(d.alpha_override) : 255;
-		out.has_alpha = a8 < 255;
-		for (sz i = 0; i < count; i++)
-		{
-			out.albedo_rgba[i * 4 + 0] = 255;
-			out.albedo_rgba[i * 4 + 1] = 255;
-			out.albedo_rgba[i * 4 + 2] = 255;
-			out.albedo_rgba[i * 4 + 3] = a8;
-		}
-	}
-
-	bool has_orm_src = d.orm_img >= 0 || d.ao_img >= 0 || d.rough_img >= 0 || d.metal_img >= 0;
-	if (!has_orm_src)
-	{
-		out.omit_orm = true;
-	}
-	else
-	{
-		out.orm_rgb = alloc::new_array(allocator, char, count * 3);
-		char def_ao = float_to_u8(d.ao_factor);
-		char def_r = float_to_u8(math::clamp(d.rough_factor, 0.02f, 1.0f));
-		char def_m = float_to_u8(d.metal_factor);
-
-		@pool()
-		{
-			char[] orm_px = (d.orm_img >= 0 && (sz)d.orm_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.orm_img], w, h, tmem) : {};
-			char[] ao_px = (d.ao_img >= 0 && (sz)d.ao_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.ao_img], w, h, tmem) : {};
-			char[] r_px = (d.rough_img >= 0 && (sz)d.rough_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.rough_img], w, h, tmem) : {};
-			char[] m_px = (d.metal_img >= 0 && (sz)d.metal_img < imgs.len) ? resample_tex_rgba(&imgs[(sz)d.metal_img], w, h, tmem) : {};
-
-			for (sz i = 0; i < count; i++)
-			{
-				sz o4 = i * 4;
-				sz o3 = i * 3;
-				char ao_v = orm_px.len > 0 ? orm_px[o4 + 0] : def_ao;
-				char r_v  = orm_px.len > 0 ? orm_px[o4 + 1] : def_r;
-				char m_v  = orm_px.len > 0 ? orm_px[o4 + 2] : def_m;
-				if (ao_px.len > 0) ao_v = extract_u8_channel(ao_px, o4, d.ao_chan);
-				if (r_px.len > 0)  r_v  = extract_u8_channel(r_px, o4, d.rough_chan);
-				if (m_px.len > 0)  m_v  = extract_u8_channel(m_px, o4, d.metal_chan);
-				out.orm_rgb[o3 + 0] = ao_v;
-				out.orm_rgb[o3 + 1] = r_v;
-				out.orm_rgb[o3 + 2] = m_v;
-			}
-		};
-
-		if (d.orm_passthrough && d.orm_img >= 0 && (sz)d.orm_img < imgs.len)
-		{
-			out.raw_orm_ktx2 = copy_ktx_passthrough(imgs[(sz)d.orm_img].raw_ktx2, allocator);
-		}
-	}
+	pack_direct_albedo(&out, &d, imgs, allocator);
+	pack_direct_orm(&out, &d, imgs, allocator);
 
 	if (d.normal_img >= 0 && (sz)d.normal_img < imgs.len)
 	{
-		out.normal_rgb = alloc::new_array(allocator, char, count * 3);
-		@pool()
-		{
-			char[] n_px = resample_tex_rgba(&imgs[(sz)d.normal_img], w, h, tmem);
-			for (sz i = 0; i < count; i++)
-			{
-				sz o4 = i * 4;
-				sz o3 = i * 3;
-				out.normal_rgb[o3 + 0] = n_px[o4 + 0];
-				out.normal_rgb[o3 + 1] = d.normal_flip_y ? (char)(255 - (uint)n_px[o4 + 1]) : n_px[o4 + 1];
-				out.normal_rgb[o3 + 2] = n_px[o4 + 2];
-			}
-		};
+		out.normal_rgb = copy_resampled_rgb(&imgs[(sz)d.normal_img], w, h, d.normal_flip_y, allocator);
 		if (d.normal_passthrough)
 		{
 			out.raw_normal_ktx2 = copy_ktx_passthrough(imgs[(sz)d.normal_img].raw_ktx2, allocator);
@@ -3016,19 +2884,7 @@ fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator 
 
 	if (d.emissive_img >= 0 && (sz)d.emissive_img < imgs.len)
 	{
-		out.emissive_rgb = alloc::new_array(allocator, char, count * 3);
-		@pool()
-		{
-			char[] e_px = resample_tex_rgba(&imgs[(sz)d.emissive_img], w, h, tmem);
-			for (sz i = 0; i < count; i++)
-			{
-				sz o4 = i * 4;
-				sz o3 = i * 3;
-				out.emissive_rgb[o3 + 0] = e_px[o4 + 0];
-				out.emissive_rgb[o3 + 1] = e_px[o4 + 1];
-				out.emissive_rgb[o3 + 2] = e_px[o4 + 2];
-			}
-		};
+		out.emissive_rgb = copy_resampled_rgb(&imgs[(sz)d.emissive_img], w, h, false, allocator);
 		out.has_emissive = true;
 		out.emissive_strength = d.emissive_strength > 0.0f ? d.emissive_strength : 1.0f;
 		if (d.emissive_passthrough)
@@ -3060,6 +2916,25 @@ fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator 
 	return out;
 }
 
+fn void? save_pbr_png(
+	uint width,
+	uint height,
+	image::PixelFormat fmt,
+	char[] pixels,
+	String clean_dir,
+	String prefix,
+	String suffix) @local
+{
+	Image img = {
+		.width = width,
+		.height = height,
+		.bit_depth = 8,
+		.format = fmt,
+		.pixels = pixels,
+	};
+	image::png::save_file(&img, string::tformat("%s/%s%s", clean_dir, prefix, suffix))!;
+}
+
 <*
  Write synthesized PBR texture buffers as PNG files into `dir`.
 
@@ -3085,136 +2960,50 @@ fn void? write_pbr_maps_dir(BakedPbrTextures* tex, String dir, String prefix = "
 		clean_dir = clean_dir[:clean_dir.len - 1];
 	}
 
+	sz px_count = (sz)tex.width * (sz)tex.height;
 	@pool()
 	{
-		Image albedo_img = {
-			.width = tex.width,
-			.height = tex.height,
-			.bit_depth = 8,
-			.format = RGBA,
-			.pixels = tex.albedo_rgba,
-		};
-		image::png::save_file(&albedo_img, string::tformat("%s/%s%s", clean_dir, prefix, "albedo.png"))!;
+		save_pbr_png(tex.width, tex.height, RGBA, tex.albedo_rgba, clean_dir, prefix, "albedo.png")!;
 
-		if (tex.orm_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
+		if (tex.orm_rgb.len >= px_count * 3)
 		{
-			Image orm_img = {
-				.width = tex.width,
-				.height = tex.height,
-				.bit_depth = 8,
-				.format = RGB,
-				.pixels = tex.orm_rgb,
-			};
-			image::png::save_file(&orm_img, string::tformat("%s/%s%s", clean_dir, prefix, "orm.png"))!;
+			save_pbr_png(tex.width, tex.height, RGB, tex.orm_rgb, clean_dir, prefix, "orm.png")!;
 		}
-
-		if (tex.normal_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
+		if (tex.normal_rgb.len >= px_count * 3)
 		{
-			Image normal_img = {
-				.width = tex.width,
-				.height = tex.height,
-				.bit_depth = 8,
-				.format = RGB,
-				.pixels = tex.normal_rgb,
-			};
-			image::png::save_file(&normal_img, string::tformat("%s/%s%s", clean_dir, prefix, "normal.png"))!;
+			save_pbr_png(tex.width, tex.height, RGB, tex.normal_rgb, clean_dir, prefix, "normal.png")!;
 		}
-
-		if (tex.has_emissive && tex.emissive_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
+		if (tex.has_emissive && tex.emissive_rgb.len >= px_count * 3)
 		{
-			Image emissive_img = {
-				.width = tex.width,
-				.height = tex.height,
-				.bit_depth = 8,
-				.format = RGB,
-				.pixels = tex.emissive_rgb,
-			};
-			image::png::save_file(&emissive_img, string::tformat("%s/%s%s", clean_dir, prefix, "emissive.png"))!;
+			save_pbr_png(tex.width, tex.height, RGB, tex.emissive_rgb, clean_dir, prefix, "emissive.png")!;
 		}
-
-		if (tex.has_sheen_texture && tex.sheen_rgba.len >= (sz)tex.width * (sz)tex.height * 4)
+		if (tex.has_sheen_texture && tex.sheen_rgba.len >= px_count * 4)
 		{
-			Image sheen_img = {
-				.width = tex.width,
-				.height = tex.height,
-				.bit_depth = 8,
-				.format = RGBA,
-				.pixels = tex.sheen_rgba,
-			};
-			image::png::save_file(&sheen_img, string::tformat("%s/%s%s", clean_dir, prefix, "sheen.png"))!;
+			save_pbr_png(tex.width, tex.height, RGBA, tex.sheen_rgba, clean_dir, prefix, "sheen.png")!;
 		}
-
-		if (tex.has_clearcoat_texture && tex.clearcoat_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
+		if (tex.has_clearcoat_texture && tex.clearcoat_rgb.len >= px_count * 3)
 		{
-			Image cc_img = {
-				.width = tex.width,
-				.height = tex.height,
-				.bit_depth = 8,
-				.format = RGB,
-				.pixels = tex.clearcoat_rgb,
-			};
-			image::png::save_file(&cc_img, string::tformat("%s/%s%s", clean_dir, prefix, "clearcoat.png"))!;
+			save_pbr_png(tex.width, tex.height, RGB, tex.clearcoat_rgb, clean_dir, prefix, "clearcoat.png")!;
 		}
-
-		if (tex.has_clearcoat_normal && tex.clearcoat_normal_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
+		if (tex.has_clearcoat_normal && tex.clearcoat_normal_rgb.len >= px_count * 3)
 		{
-			Image ccn_img = {
-				.width = tex.width,
-				.height = tex.height,
-				.bit_depth = 8,
-				.format = RGB,
-				.pixels = tex.clearcoat_normal_rgb,
-			};
-			image::png::save_file(&ccn_img, string::tformat("%s/%s%s", clean_dir, prefix, "clearcoat_normal.png"))!;
+			save_pbr_png(tex.width, tex.height, RGB, tex.clearcoat_normal_rgb, clean_dir, prefix, "clearcoat_normal.png")!;
 		}
-
-		if (tex.has_anisotropy_texture && tex.anisotropy_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
+		if (tex.has_anisotropy_texture && tex.anisotropy_rgb.len >= px_count * 3)
 		{
-			Image aniso_img = {
-				.width = tex.width,
-				.height = tex.height,
-				.bit_depth = 8,
-				.format = RGB,
-				.pixels = tex.anisotropy_rgb,
-			};
-			image::png::save_file(&aniso_img, string::tformat("%s/%s%s", clean_dir, prefix, "anisotropy.png"))!;
+			save_pbr_png(tex.width, tex.height, RGB, tex.anisotropy_rgb, clean_dir, prefix, "anisotropy.png")!;
 		}
-
-		if (tex.has_specular_texture && tex.specular_rgba.len >= (sz)tex.width * (sz)tex.height * 4)
+		if (tex.has_specular_texture && tex.specular_rgba.len >= px_count * 4)
 		{
-			Image spec_img = {
-				.width = tex.width,
-				.height = tex.height,
-				.bit_depth = 8,
-				.format = RGBA,
-				.pixels = tex.specular_rgba,
-			};
-			image::png::save_file(&spec_img, string::tformat("%s/%s%s", clean_dir, prefix, "specular.png"))!;
+			save_pbr_png(tex.width, tex.height, RGBA, tex.specular_rgba, clean_dir, prefix, "specular.png")!;
 		}
-
-		if ((tex.has_transmission_texture || tex.has_thickness_texture)
-			&& tex.transmission_volume_rgb.len >= (sz)tex.width * (sz)tex.height * 3)
+		if ((tex.has_transmission_texture || tex.has_thickness_texture) && tex.transmission_volume_rgb.len >= px_count * 3)
 		{
-			Image tv_img = {
-				.width = tex.width,
-				.height = tex.height,
-				.bit_depth = 8,
-				.format = RGB,
-				.pixels = tex.transmission_volume_rgb,
-			};
-			image::png::save_file(&tv_img, string::tformat("%s/%s%s", clean_dir, prefix, "transmission_volume.png"))!;
+			save_pbr_png(tex.width, tex.height, RGB, tex.transmission_volume_rgb, clean_dir, prefix, "transmission_volume.png")!;
 		}
-
-		if (tex.has_height && tex.height_gray.len >= (sz)tex.width * (sz)tex.height)
+		if (tex.has_height && tex.height_gray.len >= px_count)
 		{
-			Image h_img = {
-				.width = tex.width,
-				.height = tex.height,
-				.bit_depth = 8,
-				.format = GRAYSCALE,
-				.pixels = tex.height_gray,
-			};
-			image::png::save_file(&h_img, string::tformat("%s/%s%s", clean_dir, prefix, "height.png"))!;
+			save_pbr_png(tex.width, tex.height, GRAYSCALE, tex.height_gray, clean_dir, prefix, "height.png")!;
 		}
 	};
 }

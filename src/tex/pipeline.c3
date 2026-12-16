@@ -337,37 +337,25 @@ fn BakedGroup*? BakedScene.find_group(&self, String name)
 	return self.groups.get_ref(idx);
 }
 
-fn ulong pipe_mix_u64(ulong h, ulong v) @local @inline
-{
-	h ^= v;
-	return h * 0x100000001b3;
-}
-
-fn ulong pipe_mix_f64(ulong h, double v) @local @inline
-{
-	double norm = v == 0.0 ? 0.0 : v;
-	return pipe_mix_u64(h, bitcast(norm, ulong));
-}
-
 fn void hash_occluder_mesh(mesh::PolyMesh* m, Mat4d xform, bool has_xform, ulong* h) @local
 {
 	if (m.verts.len() == 0 || m.faces.len() == 0) return;
-	*h = pipe_mix_u64(*h, (ulong)m.verts.len());
+	hash_u64(h, (ulong)m.verts.len());
 	foreach (v : m.verts)
 	{
 		Vec3d p = has_xform ? xform.mul_point(v) : v;
-		*h = pipe_mix_f64(*h, p.x);
-		*h = pipe_mix_f64(*h, p.y);
-		*h = pipe_mix_f64(*h, p.z);
+		hash_f64(h, p.x);
+		hash_f64(h, p.y);
+		hash_f64(h, p.z);
 	}
-	*h = pipe_mix_u64(*h, (ulong)m.faces.len());
+	hash_u64(h, (ulong)m.faces.len());
 	foreach (f : m.faces)
 	{
-		*h = pipe_mix_u64(*h, (ulong)f.start);
-		*h = pipe_mix_u64(*h, (ulong)f.count);
+		hash_u64(h, (ulong)f.start);
+		hash_u64(h, (ulong)f.count);
 	}
-	*h = pipe_mix_u64(*h, (ulong)m.face_verts.len());
-	foreach (vi : m.face_verts) *h = pipe_mix_u64(*h, (ulong)vi);
+	hash_u64(h, (ulong)m.face_verts.len());
+	foreach (vi : m.face_verts) hash_u64(h, (ulong)vi);
 }
 
 fn void hash_occluder_group(mesh::SceneGroup* grp, Mat4d parent_xform, ulong* h) @local
@@ -421,24 +409,39 @@ fn bool mesh_uvs_in_unit_square(mesh::PolyMesh* m) @local
 	return true;
 }
 
-fn void apply_all_box_uvs(mesh::PolyMesh* m) @local
+fn void apply_box_uvs_impl(
+	mesh::PolyMesh* m,
+	mesh::Scene* scene,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	bool tileable_only) @local
 {
 	sz total_corners = m.face_verts.len();
 	if (total_corners == 0 || m.faces.len() == 0) return;
 
-	m.uvs.clear();
-	m.uvs.reserve(total_corners);
-	for (sz i = 0; i < total_corners; i++) m.uvs.push({ 0.0f, 0.0f });
+	if (m.uvs.len() != total_corners)
+	{
+		m.uvs.clear();
+		m.uvs.reserve(total_corners);
+		for (sz i = 0; i < total_corners; i++) m.uvs.push({ 0.0f, 0.0f });
+	}
 
 	for (sz fi = 0; fi < m.faces.len(); fi++)
 	{
 		mesh::Face f = m.faces[fi];
 		if (f.count < 3) continue;
+		if (tileable_only)
+		{
+			mesh::MatId mid = normalize_scene_mat(scene, f.material);
+			if (!is_material_tileable(mid, shaders, opts)) continue;
+		}
+
 		Vec3d n = m.face_normal(fi);
 		double ax = math::abs(n.x);
 		double ay = math::abs(n.y);
 		double az = math::abs(n.z);
 
+		// Bias slightly toward Y so 45-degree chamfered bevels share continuous top-down (x, z) grain.
 		bool use_y = ay >= ax * 0.85 && ay >= az * 0.85;
 		bool use_x = !use_y && ax >= az;
 
@@ -468,6 +471,20 @@ fn void apply_all_box_uvs(mesh::PolyMesh* m) @local
 	}
 }
 
+fn void apply_all_box_uvs(mesh::PolyMesh* m) @local
+{
+	apply_box_uvs_impl(m, null, null, {}, false);
+}
+
+fn void apply_tileable_box_uvs(
+	mesh::PolyMesh* m,
+	mesh::Scene* scene,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts) @local
+{
+	apply_box_uvs_impl(m, scene, shaders, opts, true);
+}
+
 fn bool mesh_uses_uv_images(
 	mesh::Scene* scene,
 	mesh::PolyMesh* m,
@@ -488,9 +505,13 @@ fn bool mesh_uses_uv_images(
 	return false;
 }
 
-fn mesh::TriMesh build_src_uv_tri(mesh::PolyMesh* src_mesh, Allocator allocator) @local
+fn mesh::TriMesh build_src_uv_tri(
+	mesh::PolyMesh* src_mesh,
+	Mat4d world_xform,
+	Allocator allocator) @local
 {
-	if (mesh_has_valid_uvs(src_mesh))
+	bool has_xform = !world_xform.is_identity();
+	if (mesh_has_valid_uvs(src_mesh) && !has_xform)
 	{
 		mesh::TriMesh st = src_mesh.triangulate(allocator);
 		mesh::compute_tangents(&st);
@@ -498,7 +519,8 @@ fn mesh::TriMesh build_src_uv_tri(mesh::PolyMesh* src_mesh, Allocator allocator)
 	}
 	mesh::PolyMesh tmp = src_mesh.clone(allocator);
 	defer tmp.free();
-	apply_all_box_uvs(&tmp);
+	if (!mesh_has_valid_uvs(&tmp)) apply_all_box_uvs(&tmp);
+	if (has_xform) tmp.transform(world_xform);
 	mesh::TriMesh st = tmp.triangulate(allocator);
 	mesh::compute_tangents(&st);
 	return st;
@@ -571,7 +593,10 @@ fn bool is_material_tileable(
 	SceneBakeOptions opts) @local
 {
 	if (opts.override_shader != null) return prog_is_tileable_or_flipbook(opts.override_shader);
-	if (shaders != null && shaders.has_key(mid)) return prog_is_tileable_or_flipbook(shaders.get_ref(mid)!!);
+	if (shaders != null)
+	{
+		if (try sh = shaders.get_ref(mid)) return prog_is_tileable_or_flipbook(sh);
+	}
 	return false;
 }
 
@@ -600,64 +625,6 @@ fn void count_mesh_material_modes(
 		else
 		{
 			(*out_non_tileable)++;
-		}
-	}
-}
-
-fn void apply_tileable_box_uvs(
-	mesh::PolyMesh* m,
-	mesh::Scene* scene,
-	HashMap {mesh::MatId, TexProgram}* shaders,
-	SceneBakeOptions opts) @local
-{
-	sz total_corners = m.face_verts.len();
-	if (total_corners == 0 || m.faces.len() == 0) return;
-
-	bool had_uvs = m.uvs.len() == total_corners;
-	if (had_uvs) return;
-
-	m.uvs.clear();
-	m.uvs.reserve(total_corners);
-	for (sz i = 0; i < total_corners; i++) m.uvs.push({ 0.0f, 0.0f });
-
-	for (sz fi = 0; fi < m.faces.len(); fi++)
-	{
-		mesh::Face f = m.faces[fi];
-		if (f.count < 3) continue;
-		mesh::MatId mid = normalize_scene_mat(scene, f.material);
-		if (!is_material_tileable(mid, shaders, opts)) continue;
-
-		Vec3d n = m.face_normal(fi);
-		double ax = math::abs(n.x);
-		double ay = math::abs(n.y);
-		double az = math::abs(n.z);
-
-		// Bias slightly toward Y so 45-degree chamfered bevels share continuous top-down (x, z) grain.
-		bool use_y = ay >= ax * 0.85 && ay >= az * 0.85;
-		bool use_x = !use_y && ax >= az;
-
-		for (sz ci = 0; ci < f.count; ci++)
-		{
-			sz slot = f.start + ci;
-			Vec3d v = m.verts[m.face_verts[slot]];
-			float u;
-			float v_coord;
-			if (use_y)
-			{
-				u = (float)v.x;
-				v_coord = (float)v.z;
-			}
-			else if (use_x)
-			{
-				u = (float)v.z;
-				v_coord = (float)-v.y;
-			}
-			else
-			{
-				u = (float)v.x;
-				v_coord = (float)-v.y;
-			}
-			m.uvs[slot] = { u, v_coord };
 		}
 	}
 }
@@ -710,7 +677,7 @@ fn void? run_slices_transfer(
 	}
 
 	out_tx.init(maps.width, maps.height, any_normal, any_height, allocator);
-	defer (catch err) out_tx.free();
+	defer catch out_tx.free();
 
 	sz count = (sz)maps.width * (sz)maps.height;
 	bool[] part_mask = alloc::new_array(allocator, bool, count);
@@ -731,8 +698,8 @@ fn void? run_slices_transfer(
 			: {};
 		defer if (tri_regs.len > 0) alloc::free(allocator, tri_regs);
 
-		mem::set(part_mask.ptr, 0, count);
-		mem::set(texel_regions.ptr, 0, count * mesh::RegionId::size);
+		foreach (&b : part_mask) *b = false;
+		foreach (&r : texel_regions) *r = 0;
 		rasterize_tri_range_regions(
 			tri,
 			tri_regs,
@@ -746,13 +713,13 @@ fn void? run_slices_transfer(
 			texel_regions);
 		for (sz i = 0; i < count; i++) part_mask[i] = part_mask[i] && orig_valid[i];
 
-		mesh::Scene* occ_scene = (!bake_opts.disable_ao && s.scene != null && s.scene.parts.len() > 1)
+		mesh::Scene* occ_scene = (!bake_opts.disable_ao && s.scene != null
+			&& (s.scene.parts.len() > 1 || s.scene.groups.len() > 0))
 			? s.scene
 			: null;
 		transfer_into_maps_internal(
 			maps,
 			out_tx,
-			tri,
 			&s.part.bake_source,
 			tx_opts,
 			part_mask,
@@ -784,11 +751,18 @@ fn BakedMaps*? lookup_or_bake_maps(
 	mesh::TriMesh* src_uv_tri = null,
 	PartTransferSlice[] transfer_slices = {},
 	TransferredMaps* local_transfer = null,
-	TransferredMaps** out_transfer = null) @local
+	TransferredMaps** out_transfer = null,
+	Mat4d world_xform = kmath::mat4d_identity()) @local
 {
 	if (out_transfer != null) *out_transfer = null;
 
 	ulong cache_key = compute_mesh_bake_hash(work_mesh, bake_opts);
+	if (!world_xform.is_identity())
+	{
+		ulong xh = 0x6c62272e07bb0142;
+		foreach (elem : world_xform.m) hash_f64(&xh, elem);
+		cache_key = kmath::splitmix64(cache_key ^ xh);
+	}
 	if (has_occluder_hash)
 	{
 		cache_key = kmath::splitmix64(cache_key ^ (occluder_hash * 0x9e3779b97f4a7c15));
@@ -798,8 +772,8 @@ fn BakedMaps*? lookup_or_bake_maps(
 		ulong sh = 0xcbf29ce484222325;
 		foreach (uv : src_uv_tri.uvs)
 		{
-			sh = pipe_mix_f64(sh, (double)uv.x);
-			sh = pipe_mix_f64(sh, (double)uv.y);
+			hash_f64(&sh, (double)uv.x);
+			hash_f64(&sh, (double)uv.y);
 		}
 		cache_key = kmath::splitmix64(cache_key ^ sh);
 	}
@@ -816,7 +790,9 @@ fn BakedMaps*? lookup_or_bake_maps(
 		if (!tx_opts.bake_ao) full_ao_override = false;
 		covered_tris += s.tri_end > s.tri_start ? s.tri_end - s.tri_start : 0;
 		ulong th = compute_transfer_hash(&s.part.bake_source, tx_opts, s.work_mesh);
-		cache_key = kmath::splitmix64(cache_key ^ pipe_mix_u64(pipe_mix_u64(th, (ulong)s.tri_start), (ulong)s.tri_end));
+		hash_u64(&th, (ulong)s.tri_start);
+		hash_u64(&th, (ulong)s.tri_end);
+		cache_key = kmath::splitmix64(cache_key ^ th);
 	}
 	if (!has_transfer || covered_tris < total_tris) full_ao_override = false;
 
@@ -850,24 +826,31 @@ fn BakedMaps*? lookup_or_bake_maps(
 
 		BakeOccluder* occ = occluder.acquire(tri, kmath::vec3d_to_f(work_mesh.pivot), need_bvh);
 		BakedMaps fresh = bake_geometry_maps_with_occluder(work_mesh, tri, occ, base_opts, cache.allocator, src_uv_tri)!;
-		defer (catch err) fresh.free();
+		bool fresh_owned = true;
+		defer if (fresh_owned) fresh.free();
 
+		TransferredMaps* cached_tx_ptr = null;
 		if (has_transfer)
 		{
 			sz count = (sz)fresh.width * (sz)fresh.height;
 			bool[] orig_valid = alloc::new_array(cache.allocator, bool, count);
 			defer alloc::free(cache.allocator, orig_valid);
-			mem::copy(orig_valid.ptr, fresh.valid.ptr, count);
+			orig_valid[..] = fresh.valid[:count];
 
 			TransferredMaps fresh_tx;
 			run_slices_transfer(&fresh, tri, bake_opts, transfer_slices, orig_valid, &fresh_tx, cache.allocator)!;
+			if (try old_tx = cache.transfer_maps.get_ref(cache_key)) old_tx.free();
 			cache.transfer_maps[cache_key] = fresh_tx;
-			if (out_transfer != null) *out_transfer = cache.transfer_maps.get_ref(cache_key)!!;
+			cached_tx_ptr = cache.transfer_maps.get_ref(cache_key) ?? BAKE_INVALID_ARGS~!;
 		}
 
+		if (try old_geom = cache.geom_maps.get_ref(cache_key)) old_geom.free();
 		cache.geom_maps[cache_key] = fresh;
+		fresh_owned = false;
 		cache.misses++;
-		return cache.geom_maps.get_ref(cache_key)!!;
+		BakedMaps* cached_geom_ptr = cache.geom_maps.get_ref(cache_key) ?? BAKE_INVALID_ARGS~!;
+		if (out_transfer != null) *out_transfer = cached_tx_ptr;
+		return cached_geom_ptr;
 	}
 
 	BakeOccluder* occ = occluder.acquire(tri, kmath::vec3d_to_f(work_mesh.pivot), need_bvh);
@@ -877,7 +860,7 @@ fn BakedMaps*? lookup_or_bake_maps(
 		sz count = (sz)local_maps.width * (sz)local_maps.height;
 		bool[] orig_valid = alloc::new_array(allocator, bool, count);
 		defer alloc::free(allocator, orig_valid);
-		mem::copy(orig_valid.ptr, local_maps.valid.ptr, count);
+		orig_valid[..] = local_maps.valid[:count];
 
 		run_slices_transfer(local_maps, tri, bake_opts, transfer_slices, orig_valid, local_transfer, allocator)!;
 		if (out_transfer != null) *out_transfer = local_transfer;
@@ -895,7 +878,10 @@ fn TexProgram* resolve_material_program(
 	Allocator allocator) @local
 {
 	if (opts.override_shader != null) return opts.override_shader;
-	if (shaders != null && shaders.has_key(mid)) return shaders.get_ref(mid)!!;
+	if (shaders != null)
+	{
+		if (try sh = shaders.get_ref(mid)) return sh;
+	}
 	if (!opts.skip_flat_materials)
 	{
 		*flat_prog = tex_program_from_flat(scene.material_of(mid), allocator);
@@ -973,6 +959,347 @@ fn void build_part_lods(
 	}
 }
 
+struct BakeGeomTarget @local
+{
+	mesh::Scene* scene;
+	mesh::PolyMesh* local_mesh;
+	mesh::TriMesh* local_tri;
+	Mat4d world_xform;
+	bool has_world_xform;
+	bool ready;
+	mesh::PolyMesh world_mesh;
+	mesh::TriMesh world_tri;
+	Allocator allocator;
+}
+
+// Lazily build a world-transformed scratch mesh + TriMesh for grouped meshes so AO, thickness,
+// and sharp edges bake in the same world frame as `SharedOccluder`'s BVH while `BakedPart.tri`
+// stays in local space for glTF `BakedGroup` node hierarchy export.
+fn void BakeGeomTarget.acquire(&self, mesh::PolyMesh** out_mesh, mesh::TriMesh** out_tri)
+{
+	if (!self.has_world_xform)
+	{
+		*out_mesh = self.local_mesh;
+		*out_tri = self.local_tri;
+		return;
+	}
+	if (!self.ready)
+	{
+		self.world_mesh = self.local_mesh.clone(self.allocator);
+		self.world_mesh.transform(self.world_xform);
+		self.world_tri = self.world_mesh.triangulate(self.allocator);
+		mesh::compute_tangents(&self.world_tri);
+		foreach (&raw_mid : self.world_tri.tri_materials)
+		{
+			*raw_mid = normalize_scene_mat(self.scene, *raw_mid);
+		}
+		self.ready = true;
+	}
+	*out_mesh = &self.world_mesh;
+	*out_tri = &self.world_tri;
+}
+
+fn void BakeGeomTarget.free(&self)
+{
+	if (!self.ready) return;
+	self.world_tri.free();
+	self.world_mesh.free();
+	self.ready = false;
+}
+
+fn void? validate_lod_options(SceneBakeOptions opts) @local
+{
+	if (opts.lods > MAX_LOD_LEVELS) return BAKE_INVALID_ARGS~;
+	if (!math::is_finite(opts.lod_ratio)
+		|| opts.lod_ratio < 0.0
+		|| (opts.lod_ratio > 0.0 && (opts.lod_ratio < MIN_LOD_RATIO || opts.lod_ratio > MAX_LOD_RATIO)))
+	{
+		return BAKE_INVALID_ARGS~;
+	}
+}
+
+fn bool? synthesize_atlas_for_materials(
+	mesh::Scene* scene,
+	mesh::MatId[] distinct,
+	BakeGeomTarget* geom_target,
+	SharedOccluder* occluder,
+	bool has_occluder_hash,
+	ulong occluder_hash,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	BakeCache* cache,
+	mesh::TriMesh* src_uv_tri,
+	PartTransferSlice[] transfer_slices,
+	BakedPbrTextures* out_tex,
+	Allocator allocator) @local
+{
+	sz mat_slots = scene.materials.len();
+	TexProgram*[] progs_by_mat = alloc::new_array(allocator, TexProgram*, mat_slots);
+	defer alloc::free(allocator, progs_by_mat);
+	TexProgram[] flat_progs = alloc::new_array(allocator, TexProgram, mat_slots);
+	bool[] owns_flat = alloc::new_array(allocator, bool, mat_slots);
+	defer
+	{
+		for (sz i = 0; i < mat_slots; i++)
+		{
+			if (owns_flat[i]) flat_progs[i].free();
+		}
+		alloc::free(allocator, flat_progs);
+		alloc::free(allocator, owns_flat);
+	}
+
+	bool atlas_need_thickness = opts.bake.bake_thickness;
+	bool atlas_double_sided = false;
+	TexProgram* fallback_prog = null;
+	foreach (mid : distinct)
+	{
+		TexProgram* p = resolve_material_program(
+			scene, mid, shaders, opts, &flat_progs[(sz)mid], &owns_flat[(sz)mid], allocator);
+		if (p == null) continue;
+		progs_by_mat[(sz)mid] = p;
+		if (fallback_prog == null) fallback_prog = p;
+		if (p.uses_thickness) atlas_need_thickness = true;
+		if (scene.material_of(mid).double_sided) atlas_double_sided = true;
+	}
+	if (fallback_prog == null) return false;
+
+	// Once atlas synthesis triggers, bake any flat materials via `tex_program_from_flat` so their
+	// faces render accurately in the atlas instead of falling back to another material's shader.
+	foreach (mid : distinct)
+	{
+		if (progs_by_mat[(sz)mid] != null) continue;
+		flat_progs[(sz)mid] = tex_program_from_flat(scene.material_of(mid), allocator);
+		owns_flat[(sz)mid] = true;
+		progs_by_mat[(sz)mid] = &flat_progs[(sz)mid];
+		if (scene.material_of(mid).double_sided) atlas_double_sided = true;
+	}
+
+	mesh::PolyMesh* bake_mesh;
+	mesh::TriMesh* bake_tri;
+	geom_target.acquire(&bake_mesh, &bake_tri);
+
+	BakeOptions atlas_bake = opts.bake;
+	atlas_bake.filter_material = false;
+	atlas_bake.bake_thickness = atlas_need_thickness;
+
+	BakedMaps atlas_local_maps;
+	defer atlas_local_maps.free();
+	TransferredMaps atlas_local_transfer;
+	defer atlas_local_transfer.free();
+	TransferredMaps* atlas_tx_ptr = null;
+	BakedMaps* maps_ptr = lookup_or_bake_maps(
+		bake_mesh,
+		bake_tri,
+		occluder,
+		atlas_bake,
+		has_occluder_hash,
+		occluder_hash,
+		cache,
+		&atlas_local_maps,
+		allocator,
+		src_uv_tri,
+		transfer_slices,
+		&atlas_local_transfer,
+		&atlas_tx_ptr,
+		geom_target.world_xform)!;
+
+	BakedPbrTextures atlas_tex = synthesize_pbr_atlas(
+		maps_ptr, progs_by_mat, fallback_prog, opts.synth, allocator, atlas_tx_ptr);
+	atlas_tex.double_sided = atlas_double_sided || atlas_tex.double_sided;
+	*out_tex = atlas_tex;
+	return true;
+}
+
+fn void? bake_one_mesh_per_material(
+	mesh::Scene* scene,
+	BakedScene* baked,
+	BakedPart* out,
+	mesh::MatId[] distinct,
+	BakeGeomTarget* geom_target,
+	SharedOccluder* occluder,
+	bool has_occluder_hash,
+	ulong occluder_hash,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	uint tile_res,
+	BakeCache* cache,
+	mesh::TriMesh* src_uv_tri,
+	PartTransferSlice[] transfer_slices,
+	Allocator allocator) @local
+{
+	foreach (mid : distinct)
+	{
+		TexProgram flat_prog;
+		bool owns_flat = false;
+		defer if (owns_flat) flat_prog.free();
+
+		TexProgram* prog_ptr = resolve_material_program(
+			scene, mid, shaders, opts, &flat_prog, &owns_flat, allocator);
+		if (prog_ptr == null) continue;
+
+		if (prog_is_tileable_or_flipbook(prog_ptr))
+		{
+			if (prog_ptr.direct.enabled && baked != null)
+			{
+				if (!baked.shared_materials.has_key(mid))
+				{
+					baked.shared_materials[mid] = synthesize_direct_pbr(prog_ptr, allocator);
+				}
+				continue;
+			}
+			BakedPbrTextures textures = synthesize_tileable_or_flipbook(prog_ptr, tile_res, opts.synth, allocator);
+			out.mat_ids.push(mid);
+			out.textures.push(textures);
+			continue;
+		}
+
+		mesh::PolyMesh* bake_mesh;
+		mesh::TriMesh* bake_tri;
+		geom_target.acquire(&bake_mesh, &bake_tri);
+
+		BakeOptions mat_bake = opts.bake;
+		mat_bake.filter_material = true;
+		mat_bake.material_filter = mid;
+		if (prog_ptr.uses_thickness) mat_bake.bake_thickness = true;
+
+		BakedMaps mat_local_maps;
+		defer mat_local_maps.free();
+		TransferredMaps mat_local_transfer;
+		defer mat_local_transfer.free();
+		TransferredMaps* mat_tx_ptr = null;
+		BakedMaps* maps_ptr = lookup_or_bake_maps(
+			bake_mesh,
+			bake_tri,
+			occluder,
+			mat_bake,
+			has_occluder_hash,
+			occluder_hash,
+			cache,
+			&mat_local_maps,
+			allocator,
+			src_uv_tri,
+			transfer_slices,
+			&mat_local_transfer,
+			&mat_tx_ptr,
+			geom_target.world_xform)!;
+
+		BakedPbrTextures textures = synthesize_pbr(maps_ptr, prog_ptr, opts.synth, allocator, mat_tx_ptr);
+		out.mat_ids.push(mid);
+		out.textures.push(textures);
+	}
+}
+
+fn void? bake_one_mesh_shared_uv(
+	mesh::Scene* scene,
+	BakedScene* baked,
+	BakedPart* out,
+	mesh::MatId[] distinct,
+	BakeGeomTarget* geom_target,
+	SharedOccluder* occluder,
+	bool has_occluder_hash,
+	ulong occluder_hash,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	uint tile_res,
+	BakeCache* cache,
+	mesh::TriMesh* src_uv_tri,
+	PartTransferSlice[] transfer_slices,
+	Allocator allocator) @local
+{
+	bool any_material_active = false;
+	bool any_non_tileable = false;
+	bool need_thickness = opts.bake.bake_thickness;
+	foreach (mid : distinct)
+	{
+		if (opts.override_shader != null)
+		{
+			any_material_active = true;
+			if (!prog_is_tileable_or_flipbook(opts.override_shader))
+			{
+				any_non_tileable = true;
+				if (opts.override_shader.uses_thickness) need_thickness = true;
+			}
+			continue;
+		}
+		if (shaders != null)
+		{
+			if (try sh = shaders.get_ref(mid))
+			{
+				any_material_active = true;
+				if (!prog_is_tileable_or_flipbook(sh))
+				{
+					any_non_tileable = true;
+					if (sh.uses_thickness) need_thickness = true;
+				}
+				continue;
+			}
+		}
+		if (!opts.skip_flat_materials)
+		{
+			any_material_active = true;
+			any_non_tileable = true;
+		}
+	}
+	if (!any_material_active) return;
+
+	BakedMaps local_maps;
+	defer local_maps.free();
+	TransferredMaps local_transfer;
+	defer local_transfer.free();
+	BakedMaps* maps_ptr = null;
+	TransferredMaps* tx_ptr = null;
+	if (any_non_tileable)
+	{
+		mesh::PolyMesh* bake_mesh;
+		mesh::TriMesh* bake_tri;
+		geom_target.acquire(&bake_mesh, &bake_tri);
+
+		BakeOptions shared_bake = opts.bake;
+		shared_bake.bake_thickness = need_thickness;
+		maps_ptr = lookup_or_bake_maps(
+			bake_mesh,
+			bake_tri,
+			occluder,
+			shared_bake,
+			has_occluder_hash,
+			occluder_hash,
+			cache,
+			&local_maps,
+			allocator,
+			src_uv_tri,
+			transfer_slices,
+			&local_transfer,
+			&tx_ptr,
+			geom_target.world_xform)!;
+	}
+
+	foreach (mid : distinct)
+	{
+		TexProgram flat_prog;
+		bool owns_flat = false;
+		defer if (owns_flat) flat_prog.free();
+
+		TexProgram* prog_ptr = resolve_material_program(
+			scene, mid, shaders, opts, &flat_prog, &owns_flat, allocator);
+		if (prog_ptr == null) continue;
+
+		if (prog_is_tileable_or_flipbook(prog_ptr) && prog_ptr.direct.enabled && baked != null)
+		{
+			if (!baked.shared_materials.has_key(mid))
+			{
+				baked.shared_materials[mid] = synthesize_direct_pbr(prog_ptr, allocator);
+			}
+			continue;
+		}
+
+		BakedPbrTextures textures = prog_is_tileable_or_flipbook(prog_ptr)
+			? synthesize_tileable_or_flipbook(prog_ptr, tile_res, opts.synth, allocator)
+			: synthesize_pbr(maps_ptr, prog_ptr, opts.synth, allocator, tx_ptr);
+		out.mat_ids.push(mid);
+		out.textures.push(textures);
+	}
+}
+
 fn BakedPart? bake_one_mesh(
 	mesh::Scene* scene,
 	BakedScene* baked,
@@ -1024,7 +1351,7 @@ fn BakedPart? bake_one_mesh(
 	{
 		if (mesh_uses_uv_images(scene, work_mesh, shaders, opts))
 		{
-			src_uv_tri = build_src_uv_tri(work_mesh, allocator);
+			src_uv_tri = build_src_uv_tri(work_mesh, world_xform, allocator);
 			has_src_uv_tri = true;
 		}
 		if (!cloned)
@@ -1067,14 +1394,15 @@ fn BakedPart? bake_one_mesh(
 		work_mesh = &work_copy;
 	}
 
-	uint tile_res = opts.bake.res > 0 ? math::clamp(opts.bake.res, MIN_BAKE_RES, MAX_BAKE_RES) : DEFAULT_BAKE_RES;
+	uint tile_res = resolve_res(opts.bake.res);
+	bool has_world_xform = !world_xform.is_identity();
 
 	BakedPart out = {
 		.part_name = part_name.copy(allocator),
 		.pivot = work_mesh.pivot,
 		.collider = work_mesh.collider,
 		.extras = work_mesh.extras.clone(allocator),
-		.has_world_xform = !world_xform.is_identity(),
+		.has_world_xform = has_world_xform,
 		.world_xform = world_xform,
 		.is_group_child = is_group_child,
 		.tri = work_mesh.triangulate(allocator),
@@ -1082,13 +1410,12 @@ fn BakedPart? bake_one_mesh(
 	out.lods.init(allocator);
 	out.mat_ids.init(allocator);
 	out.textures.init(allocator);
-	defer (catch err) free_baked_part(&out, allocator);
+	defer catch free_baked_part(&out, allocator);
 
 	if (out.tri.positions.len() == 0 || out.tri.indices.len() < 3) return BAKE_EMPTY_SCENE~;
 
 	// Compute MikkTSpace tangents before baking so normal-map synthesis and export share one TBN basis.
 	mesh::compute_tangents(&out.tri);
-
 	build_part_lods(work_mesh, opts, &out.lods, allocator);
 
 	PartTransferSlice[1] single_slice_buf;
@@ -1129,66 +1456,27 @@ fn BakedPart? bake_one_mesh(
 		}
 	};
 
+	BakeGeomTarget geom_target = {
+		.scene = scene,
+		.local_mesh = work_mesh,
+		.local_tri = &out.tri,
+		.world_xform = world_xform,
+		.has_world_xform = has_world_xform,
+		.allocator = allocator,
+	};
+	defer geom_target.free();
+	mesh::TriMesh* src_uv_ptr = has_src_uv_tri ? &src_uv_tri : null;
+
 	if (opts.single_atlas && distinct.len() > 0)
 	{
-		sz mat_slots = scene.materials.len();
-		TexProgram*[] progs_by_mat = alloc::new_array(allocator, TexProgram*, mat_slots);
-		defer alloc::free(allocator, progs_by_mat);
-		TexProgram[] flat_progs = alloc::new_array(allocator, TexProgram, mat_slots);
-		bool[] owns_flat = alloc::new_array(allocator, bool, mat_slots);
-		defer
+		BakedPbrTextures atlas_tex;
+		if (!synthesize_atlas_for_materials(
+			scene, distinct.array_view(), &geom_target, occluder,
+			has_occluder_hash, occluder_hash, shaders, opts, cache,
+			src_uv_ptr, transfer_slices, &atlas_tex, allocator)!)
 		{
-			for (sz i = 0; i < mat_slots; i++)
-			{
-				if (owns_flat[i]) flat_progs[i].free();
-			}
-			alloc::free(allocator, flat_progs);
-			alloc::free(allocator, owns_flat);
+			return out;
 		}
-
-		bool atlas_need_thickness = opts.bake.bake_thickness;
-		bool atlas_double_sided = false;
-		TexProgram* fallback_prog = null;
-		foreach (mid : distinct)
-		{
-			TexProgram* p = resolve_material_program(
-				scene, mid, shaders, opts, &flat_progs[(sz)mid], &owns_flat[(sz)mid], allocator);
-			if (p == null) continue;
-			progs_by_mat[(sz)mid] = p;
-			if (fallback_prog == null) fallback_prog = p;
-			if (p.uses_thickness) atlas_need_thickness = true;
-			if (scene.material_of(mid).double_sided) atlas_double_sided = true;
-		}
-		if (fallback_prog == null) return out;
-
-		BakeOptions atlas_bake = opts.bake;
-		atlas_bake.filter_material = false;
-		atlas_bake.bake_thickness = atlas_need_thickness;
-
-		BakedMaps atlas_local_maps;
-		defer atlas_local_maps.free();
-		TransferredMaps atlas_local_transfer;
-		defer atlas_local_transfer.free();
-		TransferredMaps* atlas_tx_ptr = null;
-		BakedMaps* maps_ptr = lookup_or_bake_maps(
-			work_mesh,
-			&out.tri,
-			occluder,
-			atlas_bake,
-			has_occluder_hash,
-			occluder_hash,
-			cache,
-			&atlas_local_maps,
-			allocator,
-			has_src_uv_tri ? &src_uv_tri : null,
-			transfer_slices,
-			&atlas_local_transfer,
-			&atlas_tx_ptr)!;
-
-		BakedPbrTextures atlas_tex = synthesize_pbr_atlas(
-			maps_ptr, progs_by_mat, fallback_prog, opts.synth, allocator, atlas_tx_ptr);
-		atlas_tex.double_sided = atlas_double_sided || atlas_tex.double_sided;
-
 		mesh::MatId atlas_mid = distinct[0];
 		foreach (&tm : out.tri.tri_materials) *tm = atlas_mid;
 		foreach (&lod : out.lods)
@@ -1203,148 +1491,17 @@ fn BakedPart? bake_one_mesh(
 
 	if (per_material_atlas)
 	{
-		foreach (mid : distinct)
-		{
-			TexProgram flat_prog;
-			bool owns_flat = false;
-			defer if (owns_flat) flat_prog.free();
-
-			TexProgram* prog_ptr = resolve_material_program(
-				scene, mid, shaders, opts, &flat_prog, &owns_flat, allocator);
-			if (prog_ptr == null) continue;
-
-			if (prog_is_tileable_or_flipbook(prog_ptr))
-			{
-				if (prog_ptr.direct.enabled && baked != null)
-				{
-					if (!baked.shared_materials.has_key(mid))
-					{
-						baked.shared_materials[mid] = synthesize_direct_pbr(prog_ptr, allocator);
-					}
-					continue;
-				}
-				BakedPbrTextures textures = synthesize_tileable_or_flipbook(prog_ptr, tile_res, opts.synth, allocator);
-				out.mat_ids.push(mid);
-				out.textures.push(textures);
-				continue;
-			}
-
-			BakeOptions mat_bake = opts.bake;
-			mat_bake.filter_material = true;
-			mat_bake.material_filter = mid;
-			if (prog_ptr.uses_thickness) mat_bake.bake_thickness = true;
-
-			BakedMaps mat_local_maps;
-			defer mat_local_maps.free();
-			TransferredMaps mat_local_transfer;
-			defer mat_local_transfer.free();
-			TransferredMaps* mat_tx_ptr = null;
-			BakedMaps* maps_ptr = lookup_or_bake_maps(
-				work_mesh,
-				&out.tri,
-				occluder,
-				mat_bake,
-				has_occluder_hash,
-				occluder_hash,
-				cache,
-				&mat_local_maps,
-				allocator,
-				has_src_uv_tri ? &src_uv_tri : null,
-				transfer_slices,
-				&mat_local_transfer,
-				&mat_tx_ptr)!;
-
-			BakedPbrTextures textures = synthesize_pbr(maps_ptr, prog_ptr, opts.synth, allocator, mat_tx_ptr);
-			out.mat_ids.push(mid);
-			out.textures.push(textures);
-		}
+		bake_one_mesh_per_material(
+			scene, baked, &out, distinct.array_view(), &geom_target, occluder,
+			has_occluder_hash, occluder_hash, shaders, opts, tile_res, cache,
+			src_uv_ptr, transfer_slices, allocator)!;
 		return out;
 	}
 
-	bool any_material_active = false;
-	bool any_non_tileable = false;
-	bool need_thickness = opts.bake.bake_thickness;
-	foreach (mid : distinct)
-	{
-		if (opts.override_shader != null)
-		{
-			any_material_active = true;
-			if (!prog_is_tileable_or_flipbook(opts.override_shader))
-			{
-				any_non_tileable = true;
-				if (opts.override_shader.uses_thickness) need_thickness = true;
-			}
-		}
-		else if (shaders != null && shaders.has_key(mid))
-		{
-			any_material_active = true;
-			TexProgram* sh = shaders.get_ref(mid)!!;
-			if (!prog_is_tileable_or_flipbook(sh))
-			{
-				any_non_tileable = true;
-				if (sh.uses_thickness) need_thickness = true;
-			}
-		}
-		else if (!opts.skip_flat_materials)
-		{
-			any_material_active = true;
-			any_non_tileable = true;
-		}
-	}
-	if (!any_material_active) return out;
-
-	BakedMaps local_maps;
-	defer local_maps.free();
-	TransferredMaps local_transfer;
-	defer local_transfer.free();
-	BakedMaps* maps_ptr = null;
-	TransferredMaps* tx_ptr = null;
-	if (any_non_tileable)
-	{
-		BakeOptions shared_bake = opts.bake;
-		shared_bake.bake_thickness = need_thickness;
-		maps_ptr = lookup_or_bake_maps(
-			work_mesh,
-			&out.tri,
-			occluder,
-			shared_bake,
-			has_occluder_hash,
-			occluder_hash,
-			cache,
-			&local_maps,
-			allocator,
-			has_src_uv_tri ? &src_uv_tri : null,
-			transfer_slices,
-			&local_transfer,
-			&tx_ptr)!;
-	}
-
-	foreach (mid : distinct)
-	{
-		TexProgram flat_prog;
-		bool owns_flat = false;
-		defer if (owns_flat) flat_prog.free();
-
-		TexProgram* prog_ptr = resolve_material_program(
-			scene, mid, shaders, opts, &flat_prog, &owns_flat, allocator);
-		if (prog_ptr == null) continue;
-
-		if (prog_is_tileable_or_flipbook(prog_ptr) && prog_ptr.direct.enabled && baked != null)
-		{
-			if (!baked.shared_materials.has_key(mid))
-			{
-				baked.shared_materials[mid] = synthesize_direct_pbr(prog_ptr, allocator);
-			}
-			continue;
-		}
-
-		BakedPbrTextures textures = prog_is_tileable_or_flipbook(prog_ptr)
-			? synthesize_tileable_or_flipbook(prog_ptr, tile_res, opts.synth, allocator)
-			: synthesize_pbr(maps_ptr, prog_ptr, opts.synth, allocator, tx_ptr);
-		out.mat_ids.push(mid);
-		out.textures.push(textures);
-	}
-
+	bake_one_mesh_shared_uv(
+		scene, baked, &out, distinct.array_view(), &geom_target, occluder,
+		has_occluder_hash, occluder_hash, shaders, opts, tile_res, cache,
+		src_uv_ptr, transfer_slices, allocator)!;
 	return out;
 }
 
@@ -1421,9 +1578,10 @@ fn bool? bake_shared_scene_atlas(
 	}
 	if (any_src_uv)
 	{
+		Mat4d ident = kmath::mat4d_identity();
 		foreach (&wm : work_meshes)
 		{
-			part_src_tris.push(build_src_uv_tri(wm, allocator));
+			part_src_tris.push(build_src_uv_tri(wm, ident, allocator));
 		}
 	}
 
@@ -1471,7 +1629,6 @@ fn bool? bake_shared_scene_atlas(
 			.extras = wm.extras.clone(allocator),
 			.world_xform = kmath::mat4d_identity(),
 			.tri = wm.triangulate(allocator),
-			.single_atlas = true,
 		};
 		bp.lods.init(allocator);
 		bp.mat_ids.init(allocator);
@@ -1542,67 +1699,26 @@ fn bool? bake_shared_scene_atlas(
 
 	if (baked.parts.len() == 0 || distinct.len() == 0) return BAKE_EMPTY_SCENE~;
 
-	sz mat_slots = scene.materials.len();
-	TexProgram*[] progs_by_mat = alloc::new_array(allocator, TexProgram*, mat_slots);
-	defer alloc::free(allocator, progs_by_mat);
-	TexProgram[] flat_progs = alloc::new_array(allocator, TexProgram, mat_slots);
-	bool[] owns_flat = alloc::new_array(allocator, bool, mat_slots);
-	defer
+	BakeGeomTarget shared_target = {
+		.scene = scene,
+		.local_mesh = &combined_poly,
+		.local_tri = &combined_tri,
+		.world_xform = kmath::mat4d_identity(),
+		.allocator = allocator,
+	};
+	BakedPbrTextures atlas_tex;
+	if (!synthesize_atlas_for_materials(
+		scene, distinct.array_view(), &shared_target, occ,
+		has_occluder_hash, occluder_hash, shaders, opts, cache,
+		any_src_uv ? &combined_src_tri : null, transfer_slices.array_view(), &atlas_tex, allocator)!)
 	{
-		for (sz i = 0; i < mat_slots; i++)
-		{
-			if (owns_flat[i]) flat_progs[i].free();
-		}
-		alloc::free(allocator, flat_progs);
-		alloc::free(allocator, owns_flat);
+		return true;
 	}
-
-	bool atlas_need_thickness = opts.bake.bake_thickness;
-	bool atlas_double_sided = false;
-	TexProgram* fallback_prog = null;
-	foreach (mid : distinct)
-	{
-		TexProgram* p = resolve_material_program(
-			scene, mid, shaders, opts, &flat_progs[(sz)mid], &owns_flat[(sz)mid], allocator);
-		if (p == null) continue;
-		progs_by_mat[(sz)mid] = p;
-		if (fallback_prog == null) fallback_prog = p;
-		if (p.uses_thickness) atlas_need_thickness = true;
-		if (scene.material_of(mid).double_sided) atlas_double_sided = true;
-	}
-	if (fallback_prog == null) return true;
-
-	BakeOptions atlas_bake = opts.bake;
-	atlas_bake.filter_material = false;
-	atlas_bake.bake_thickness = atlas_need_thickness;
-
-	BakedMaps atlas_local_maps;
-	defer atlas_local_maps.free();
-	TransferredMaps atlas_local_transfer;
-	defer atlas_local_transfer.free();
-	TransferredMaps* atlas_tx_ptr = null;
-	BakedMaps* maps_ptr = lookup_or_bake_maps(
-		&combined_poly,
-		&combined_tri,
-		occ,
-		atlas_bake,
-		has_occluder_hash,
-		occluder_hash,
-		cache,
-		&atlas_local_maps,
-		allocator,
-		any_src_uv ? &combined_src_tri : null,
-		transfer_slices.array_view(),
-		&atlas_local_transfer,
-		&atlas_tx_ptr)!;
-
-	BakedPbrTextures atlas_tex = synthesize_pbr_atlas(
-		maps_ptr, progs_by_mat, fallback_prog, opts.synth, allocator, atlas_tx_ptr);
-	atlas_tex.double_sided = atlas_double_sided || atlas_tex.double_sided;
 
 	mesh::MatId atlas_mid = distinct[0];
 	foreach (&bp : baked.parts)
 	{
+		bp.single_atlas = true;
 		foreach (&tm : bp.tri.tri_materials) *tm = atlas_mid;
 		foreach (&lod : bp.lods)
 		{
@@ -1693,7 +1809,7 @@ fn BakedGroup? bake_group_rec(
 		.extras = grp.extras.clone(allocator),
 	};
 	out.children.init(allocator, grp.children.len());
-	defer (catch err) free_baked_group(&out, allocator);
+	defer catch free_baked_group(&out, allocator);
 
 	foreach (&c : grp.children)
 	{
@@ -1763,6 +1879,204 @@ fn BakedGroup? bake_group_rec(
 	return out;
 }
 
+fn void? bake_scene_named_target(
+	mesh::Scene* scene,
+	BakedScene* baked,
+	bool has_occluder_hash,
+	ulong occluder_hash,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	bool[] mat_opaque,
+	SceneBakeOptions opts,
+	double unwrap_angle,
+	double unwrap_margin,
+	BakeCache* cache,
+	Allocator allocator) @local
+{
+	SharedOccluder occ = {
+		.scene = scene,
+		.ao_enabled = !opts.bake.disable_ao,
+		.allocator = allocator,
+	};
+	defer occ.free();
+
+	if (try idx = scene.part_map[opts.part_name])
+	{
+		mesh::ScenePart* part = scene.parts.get_ref(idx);
+		if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) return BAKE_EMPTY_SCENE~;
+
+		BakedPart bp = bake_one_mesh(
+			scene,
+			baked,
+			idx,
+			part.name,
+			&part.mesh,
+			&occ,
+			has_occluder_hash,
+			occluder_hash,
+			shaders,
+			mat_opaque,
+			opts,
+			unwrap_angle,
+			unwrap_margin,
+			cache,
+			allocator)!;
+		baked.part_map[bp.part_name] = 0;
+		baked.parts.push(bp);
+		return;
+	}
+	if (try gidx = scene.group_map[opts.part_name])
+	{
+		mesh::SceneNamedGroup* grp = scene.groups.get_ref(gidx);
+		BakedGroup bg = bake_group_rec(
+			scene,
+			baked,
+			grp.name,
+			&grp.group,
+			kmath::mat4d_identity(),
+			&occ,
+			has_occluder_hash,
+			occluder_hash,
+			shaders,
+			mat_opaque,
+			opts,
+			unwrap_angle,
+			unwrap_margin,
+			cache,
+			allocator)!;
+		baked.group_map[bg.name] = 0;
+		baked.groups.push(bg);
+		return;
+	}
+	return BAKE_PART_NOT_FOUND~;
+}
+
+fn void? bake_scene_merged(
+	mesh::Scene* scene,
+	BakedScene* baked,
+	bool any_uses_thickness,
+	ulong occluder_hash,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	bool[] mat_opaque,
+	SceneBakeOptions opts,
+	double unwrap_angle,
+	double unwrap_margin,
+	BakeCache* cache,
+	Allocator allocator) @local
+{
+	mesh::PolyMesh merged;
+	merged.init(allocator);
+	defer merged.free();
+	merged.smooth_shading = scene.default_smooth;
+	merged.smooth_angle_deg = scene.default_smooth_angle;
+	merged.pivot = { 0, 0, 0 };
+
+	bool any_merge_transfer = scene.has_bake_sources();
+	List {mesh::PolyMesh} merge_work_meshes;
+	merge_work_meshes.init(allocator);
+	defer
+	{
+		foreach (&wm : merge_work_meshes) wm.free();
+		merge_work_meshes.free();
+	}
+	List {PartTransferSlice} merge_slices;
+	merge_slices.init(allocator);
+	defer merge_slices.free();
+	List {sz} merge_work_idxs;
+	merge_work_idxs.init(allocator);
+	defer merge_work_idxs.free();
+
+	sz merged_count = 0;
+	sz tri_cursor = 0;
+	foreach (part_idx, &part : scene.parts)
+	{
+		if (part.hidden) continue;
+		if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
+
+		if (any_merge_transfer)
+		{
+			mesh::PolyMesh wm = part.mesh.clone(allocator);
+			if (opts.cull_hidden)
+			{
+				(void)mesh::cull_scene_part_contacts(
+					scene,
+					part_idx,
+					&wm,
+					mat_opaque_override: mat_opaque
+				);
+				if (wm.faces.len() == 0 || wm.verts.len() == 0)
+				{
+					wm.free();
+					continue;
+				}
+			}
+			merged.append(&wm);
+			sz part_tris = wm.tri_count();
+			sz wm_slot = merge_work_meshes.len();
+			merge_work_meshes.push(wm);
+			if (part.has_bake_source)
+			{
+				merge_work_idxs.push(wm_slot);
+				merge_slices.push({
+					.scene = scene,
+					.part_idx = part_idx,
+					.part = part,
+					.tri_start = tri_cursor,
+					.tri_end = tri_cursor + part_tris,
+				});
+			}
+			tri_cursor += part_tris;
+		}
+		else
+		{
+			merged.append(&part.mesh);
+		}
+		merged_count++;
+	}
+	for (sz si = 0; si < merge_slices.len(); si++)
+	{
+		merge_slices[si].work_mesh = merge_work_meshes.get_ref(merge_work_idxs[si]);
+	}
+	Mat4d ident = kmath::mat4d_identity();
+	foreach (&grp : scene.groups)
+	{
+		if (grp.hidden) continue;
+		append_group_meshes_world(&merged, &grp.group, ident, &merged_count, allocator);
+	}
+	if (merged_count == 0 || merged.faces.len() == 0) return BAKE_EMPTY_SCENE~;
+
+	// Keep the original unculled scene as AO/thickness occluder when `cull_hidden` removes contact faces.
+	SharedOccluder occ = {
+		.scene = opts.cull_hidden ? scene : null,
+		.ao_enabled = !opts.bake.disable_ao,
+		.allocator = allocator,
+	};
+	defer occ.free();
+
+	SceneBakeOptions merge_opts = opts;
+	if (any_merge_transfer && opts.cull_hidden) merge_opts.cull_hidden = false;
+	bool merge_occ_hash = opts.cull_hidden && (!opts.bake.disable_ao || any_uses_thickness);
+	BakedPart bp = bake_one_mesh(
+		scene,
+		baked,
+		-1,
+		"merged",
+		&merged,
+		&occ,
+		merge_occ_hash,
+		merge_occ_hash ? occluder_hash : 0,
+		shaders,
+		mat_opaque,
+		merge_opts,
+		unwrap_angle,
+		unwrap_margin,
+		cache,
+		allocator,
+		override_slices: merge_slices.array_view())!;
+	baked.merged = true;
+	baked.part_map[bp.part_name] = 0;
+	baked.parts.push(bp);
+}
+
 <*
  Unwrap (when needed), bake 3D geometry maps (with optional cache reuse), and synthesize
  per-material PBR textures for visible parts and hierarchical groups of `scene`.
@@ -1789,15 +2103,9 @@ fn BakedScene? bake_scene(
 	{
 		return BAKE_INVALID_ARGS~;
 	}
-	if (opts.lods > MAX_LOD_LEVELS) return BAKE_INVALID_ARGS~;
-	if (!math::is_finite(opts.lod_ratio)
-		|| opts.lod_ratio < 0.0
-		|| (opts.lod_ratio > 0.0 && (opts.lod_ratio < MIN_LOD_RATIO || opts.lod_ratio > MAX_LOD_RATIO)))
-	{
-		return BAKE_INVALID_ARGS~;
-	}
+	validate_lod_options(opts)!;
 
-	uint bake_res = opts.bake.res > 0 ? math::clamp(opts.bake.res, MIN_BAKE_RES, MAX_BAKE_RES) : DEFAULT_BAKE_RES;
+	uint bake_res = resolve_res(opts.bake.res);
 	double auto_margin = math::clamp(AUTO_GUTTER_TEXELS / (double)bake_res, AUTO_MARGIN_MIN, AUTO_MARGIN_MAX);
 	double unwrap_angle = opts.unwrap_angle_deg > 0.0 ? opts.unwrap_angle_deg : DEFAULT_UNWRAP_ANGLE_DEG;
 	double unwrap_margin = opts.unwrap_margin > 0.0 ? opts.unwrap_margin : auto_margin;
@@ -1806,7 +2114,7 @@ fn BakedScene? bake_scene(
 	baked.init(allocator);
 	baked.culled = opts.cull_hidden;
 	baked.single_atlas = opts.single_atlas;
-	defer (catch err) baked.free();
+	defer catch baked.free();
 
 	bool[] mat_opaque = opts.cull_hidden ? build_bake_opaque_mask(scene, shaders, opts, allocator) : {};
 	defer if (mat_opaque.len > 0) alloc::free(allocator, mat_opaque);
@@ -1839,178 +2147,17 @@ fn BakedScene? bake_scene(
 
 	if (opts.part_name.len > 0)
 	{
-		SharedOccluder occ = {
-			.scene = scene,
-			.ao_enabled = !opts.bake.disable_ao,
-			.allocator = allocator,
-		};
-		defer occ.free();
-
-		if (try idx = scene.part_map[opts.part_name])
-		{
-			mesh::ScenePart* part = scene.parts.get_ref(idx);
-			if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) return BAKE_EMPTY_SCENE~;
-
-			BakedPart bp = bake_one_mesh(
-				scene,
-				&baked,
-				idx,
-				part.name,
-				&part.mesh,
-				&occ,
-				has_occluder_hash,
-				occluder_hash,
-				shaders,
-				mat_opaque,
-				opts,
-				unwrap_angle,
-				unwrap_margin,
-				cache,
-				allocator)!;
-			baked.part_map[bp.part_name] = 0;
-			baked.parts.push(bp);
-			return baked;
-		}
-		if (try gidx = scene.group_map[opts.part_name])
-		{
-			mesh::SceneNamedGroup* grp = scene.groups.get_ref(gidx);
-			BakedGroup bg = bake_group_rec(
-				scene,
-				&baked,
-				grp.name,
-				&grp.group,
-				kmath::mat4d_identity(),
-				&occ,
-				has_occluder_hash,
-				occluder_hash,
-				shaders,
-				mat_opaque,
-				opts,
-				unwrap_angle,
-				unwrap_margin,
-				cache,
-				allocator)!;
-			baked.group_map[bg.name] = 0;
-			baked.groups.push(bg);
-			return baked;
-		}
-		return BAKE_PART_NOT_FOUND~;
+		bake_scene_named_target(
+			scene, &baked, has_occluder_hash, occluder_hash, shaders, mat_opaque,
+			opts, unwrap_angle, unwrap_margin, cache, allocator)!;
+		return baked;
 	}
 
 	if (opts.merge_all)
 	{
-		mesh::PolyMesh merged;
-		merged.init(allocator);
-		defer merged.free();
-		merged.smooth_shading = scene.default_smooth;
-		merged.smooth_angle_deg = scene.default_smooth_angle;
-		merged.pivot = { 0, 0, 0 };
-
-		bool any_merge_transfer = scene.has_bake_sources();
-		List {mesh::PolyMesh} merge_work_meshes;
-		merge_work_meshes.init(allocator);
-		defer
-		{
-			foreach (&wm : merge_work_meshes) wm.free();
-			merge_work_meshes.free();
-		}
-		List {PartTransferSlice} merge_slices;
-		merge_slices.init(allocator);
-		defer merge_slices.free();
-		List {sz} merge_work_idxs;
-		merge_work_idxs.init(allocator);
-		defer merge_work_idxs.free();
-
-		sz merged_count = 0;
-		sz tri_cursor = 0;
-		foreach (part_idx, &part : scene.parts)
-		{
-			if (part.hidden) continue;
-			if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
-
-			if (any_merge_transfer)
-			{
-				mesh::PolyMesh wm = part.mesh.clone(allocator);
-				if (opts.cull_hidden)
-				{
-					(void)mesh::cull_scene_part_contacts(
-						scene,
-						part_idx,
-						&wm,
-						mat_opaque_override: mat_opaque
-					);
-					if (wm.faces.len() == 0 || wm.verts.len() == 0)
-					{
-						wm.free();
-						continue;
-					}
-				}
-				merged.append(&wm);
-				sz part_tris = wm.tri_count();
-				sz wm_slot = merge_work_meshes.len();
-				merge_work_meshes.push(wm);
-				if (part.has_bake_source)
-				{
-					merge_work_idxs.push(wm_slot);
-					merge_slices.push({
-						.scene = scene,
-						.part_idx = part_idx,
-						.part = part,
-						.tri_start = tri_cursor,
-						.tri_end = tri_cursor + part_tris,
-					});
-				}
-				tri_cursor += part_tris;
-			}
-			else
-			{
-				merged.append(&part.mesh);
-			}
-			merged_count++;
-		}
-		for (sz si = 0; si < merge_slices.len(); si++)
-		{
-			merge_slices[si].work_mesh = merge_work_meshes.get_ref(merge_work_idxs[si]);
-		}
-		Mat4d ident = kmath::mat4d_identity();
-		foreach (&grp : scene.groups)
-		{
-			if (grp.hidden) continue;
-			append_group_meshes_world(&merged, &grp.group, ident, &merged_count, allocator);
-		}
-		if (merged_count == 0 || merged.faces.len() == 0) return BAKE_EMPTY_SCENE~;
-
-		// Keep the original unculled scene as AO/thickness occluder when `cull_hidden` removes contact faces.
-		SharedOccluder occ = {
-			.scene = opts.cull_hidden ? scene : null,
-			.ao_enabled = !opts.bake.disable_ao,
-			.allocator = allocator,
-		};
-		defer occ.free();
-
-		SceneBakeOptions merge_opts = opts;
-		if (any_merge_transfer && opts.cull_hidden) merge_opts.cull_hidden = false;
-		bool merge_occ_hash = opts.cull_hidden && (!opts.bake.disable_ao || any_uses_thickness);
-		BakedPart bp = bake_one_mesh(
-			scene,
-			&baked,
-			-1,
-			"merged",
-			&merged,
-			&occ,
-			merge_occ_hash,
-			merge_occ_hash ? occluder_hash : 0,
-			shaders,
-			mat_opaque,
-			merge_opts,
-			unwrap_angle,
-			unwrap_margin,
-			cache,
-			allocator,
-			override_slices: merge_slices.array_view())!;
-		baked.merged = true;
-		baked.part_map[bp.part_name] = 0;
-		baked.parts.push(bp);
+		bake_scene_merged(
+			scene, &baked, any_uses_thickness, occluder_hash, shaders, mat_opaque,
+			opts, unwrap_angle, unwrap_margin, cache, allocator)!;
 		return baked;
 	}
 
@@ -2247,7 +2394,7 @@ fn BakedPart? build_direct_part(
 	out.lods.init(allocator);
 	out.mat_ids.init(allocator);
 	out.textures.init(allocator);
-	defer (catch err) free_baked_part(&out, allocator);
+	defer catch free_baked_part(&out, allocator);
 
 	if (out.tri.positions.len() == 0 || out.tri.indices.len() < 3) return BAKE_EMPTY_SCENE~;
 	foreach (&tm : out.tri.tri_materials) *tm = normalize_scene_mat(scene, *tm);
@@ -2276,7 +2423,7 @@ fn BakedGroup? build_direct_group_rec(
 		.extras = grp.extras.clone(allocator),
 	};
 	out.children.init(allocator, grp.children.len());
-	defer (catch err) free_baked_group(&out, allocator);
+	defer catch free_baked_group(&out, allocator);
 
 	foreach (&c : grp.children)
 	{
@@ -2356,18 +2503,12 @@ fn BakedScene? build_direct_scene(
 	SceneBakeOptions opts = {},
 	Allocator allocator = mem)
 {
-	if (opts.lods > MAX_LOD_LEVELS) return BAKE_INVALID_ARGS~;
-	if (!math::is_finite(opts.lod_ratio)
-		|| opts.lod_ratio < 0.0
-		|| (opts.lod_ratio > 0.0 && (opts.lod_ratio < MIN_LOD_RATIO || opts.lod_ratio > MAX_LOD_RATIO)))
-	{
-		return BAKE_INVALID_ARGS~;
-	}
+	validate_lod_options(opts)!;
 
 	BakedScene baked;
 	baked.init(allocator);
 	baked.culled = opts.cull_hidden;
-	defer (catch err) baked.free();
+	defer catch baked.free();
 
 	bool[] mat_opaque = opts.cull_hidden ? build_bake_opaque_mask(scene, shaders, opts, allocator) : {};
 	defer if (mat_opaque.len > 0) alloc::free(allocator, mat_opaque);

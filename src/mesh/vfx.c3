@@ -44,56 +44,6 @@ fn void push_tri_with_uvs(
 	out.uvs.push(uvs[2]);
 }
 
-// Centripetal (alpha = 0.5) Catmull-Rom evaluation between `p1` and `p2` at local `u` in `[0, 1]`.
-fn Vec3d vfx_catmull_rom(Vec3d p0, Vec3d p1, Vec3d p2, Vec3d p3, double u) @local
-{
-	double dist12 = (p2 - p1).length();
-	if (dist12 <= 1e-15) return p1;
-
-	double d12 = math::sqrt(dist12);
-	double dist01 = (p1 - p0).length();
-	double dist23 = (p3 - p2).length();
-	double d01 = dist01 > 1e-15 ? math::sqrt(dist01) : d12;
-	double d23 = dist23 > 1e-15 ? math::sqrt(dist23) : d12;
-
-	double t0 = 0.0;
-	double t1 = d01;
-	double t2 = t1 + d12;
-	double t3 = t2 + d23;
-	double t = t1 + u * d12;
-
-	Vec3d a1 = p0 * ((t1 - t) / (t1 - t0)) + p1 * ((t - t0) / (t1 - t0));
-	Vec3d a2 = p1 * ((t2 - t) / (t2 - t1)) + p2 * ((t - t1) / (t2 - t1));
-	Vec3d a3 = p2 * ((t3 - t) / (t3 - t2)) + p3 * ((t - t2) / (t3 - t2));
-
-	Vec3d b1 = a1 * ((t2 - t) / (t2 - t0)) + a2 * ((t - t0) / (t2 - t0));
-	Vec3d b2 = a2 * ((t3 - t) / (t3 - t1)) + a3 * ((t - t1) / (t3 - t1));
-
-	return b1 * ((t2 - t) / (t2 - t1)) + b2 * ((t - t1) / (t2 - t1));
-}
-
-fn Vec3d vfx_transport_normal(Vec3d n_prev, Vec3d t_prev, Vec3d t_cur) @local
-{
-	Vec3d v = t_prev.cross(t_cur);
-	double sin_a = v.length();
-	double cos_a = math::clamp(t_prev.dot(t_cur), -1.0, 1.0);
-
-	Vec3d n_rot = n_prev;
-	if (sin_a > 1e-12)
-	{
-		Vec3d u = v / sin_a;
-		n_rot = n_prev * cos_a
-			+ u.cross(n_prev) * sin_a
-			+ u * (u.dot(n_prev) * (1.0 - cos_a));
-	}
-
-	Vec3d ortho = kmath::vec3d_safe_norm(n_rot - t_cur * t_cur.dot(n_rot));
-	if (ortho.length_sq() > 0.5) return ortho;
-
-	Vec3d ref = math::abs(t_cur.y) < 0.9 ? (Vec3d){ 0, 1, 0 } : (Vec3d){ 0, 0, 1 };
-	return kmath::vec3d_safe_norm(ref - t_cur * t_cur.dot(ref));
-}
-
 <*
  Create a UV-mapped ribbon strip swept along a 3D polyline using minimal-twist parallel-transport frames.
 
@@ -105,7 +55,7 @@ fn Vec3d vfx_transport_normal(Vec3d n_prev, Vec3d t_prev, Vec3d t_cur) @local
  @param width : "Maximum ribbon width in meters (> 0)"
  @param twist_deg : "Cumulative twist roll in degrees along the path"
  @param taper : "Endpoint width taper in `[0, 1]` (`0` = constant width, `1` = pointed ends)"
- @param segs : "Resampling segment count (`0` uses `points` directly; `1..256` resamples)"
+ @param segs : "Resampling segment count (`<= 0` uses `points` directly; `1..256` resamples)"
  @param [&inout] allocator : "Allocator for the returned mesh"
 
  @return "Owned UV-mapped open ribbon mesh"
@@ -180,7 +130,7 @@ fn PolyMesh? vfx_ribbon(
 				Vec3d p2 = clean[span + 1];
 				Vec3d p0 = span == 0 ? (p1 + (p1 - p2)) : clean[span - 1];
 				Vec3d p3 = (span + 2 >= clean_n) ? (p2 + (p2 - p1)) : clean[span + 2];
-				resampled[i] = vfx_catmull_rom(p0, p1, p2, p3, u);
+				resampled[i] = kmath::catmull_rom_centripetal(p0, p1, p2, p3, u);
 			}
 		}
 
@@ -254,7 +204,7 @@ fn PolyMesh? vfx_ribbon(
 
 	for (sz i = 0; i < n; i++)
 	{
-		if (i > 0) cur_n = vfx_transport_normal(cur_n, tangents[i - 1], tangents[i]);
+		if (i > 0) cur_n = kmath::transport_normal(cur_n, tangents[i - 1], tangents[i]);
 		Vec3d base_side = cur_n.cross(tangents[i]);
 
 		double v = arc_s[i] / total_len;
@@ -364,6 +314,8 @@ fn PolyMesh? vfx_slash(
 	uint[MAX_VFX_SEGS + 1] in_ids;
 	uint[MAX_VFX_SEGS + 1] out_ids;
 	float[MAX_VFX_SEGS + 1] v_vals;
+	bool has_origin = false;
+	uint origin_id = 0;
 
 	for (int i = 0; i <= segs; i++)
 	{
@@ -387,14 +339,24 @@ fn PolyMesh? vfx_slash(
 		double w_v = width * w_scale;
 		double r_in = math::max(0.0, radius - w_v);
 
-		Vec3d p_in = dir * r_in;
 		Vec3d p_out = dir * radius;
-		if (use_tilt)
+		if (use_tilt) p_out = tilt.mul_point(p_out);
+
+		if (r_in <= 1e-12)
 		{
-			p_in = tilt.mul_point(p_in);
-			p_out = tilt.mul_point(p_out);
+			if (!has_origin)
+			{
+				origin_id = out.add_vert({ 0.0, 0.0, 0.0 });
+				has_origin = true;
+			}
+			in_ids[i] = origin_id;
 		}
-		in_ids[i] = out.add_vert(p_in);
+		else
+		{
+			Vec3d p_in = dir * r_in;
+			if (use_tilt) p_in = tilt.mul_point(p_in);
+			in_ids[i] = out.add_vert(p_in);
+		}
 		out_ids[i] = out.add_vert(p_out);
 	}
 
@@ -414,6 +376,14 @@ fn PolyMesh? vfx_slash(
 		{
 			push_tri_with_uvs(&out, { in_ids[i], out_ids[i], out_ids[i + 1] }, {
 				{ 0.0f, v0 },
+				{ 1.0f, v0 },
+				{ 1.0f, v1 },
+			});
+		}
+		else if (in_ids[i] == in_ids[i + 1])
+		{
+			push_tri_with_uvs(&out, { in_ids[i], out_ids[i], out_ids[i + 1] }, {
+				{ 0.0f, (v0 + v1) * 0.5f },
 				{ 1.0f, v0 },
 				{ 1.0f, v1 },
 			});

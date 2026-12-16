@@ -9,7 +9,6 @@ import std::collections::map;
 import std::collections::object;
 import std::encoding::base64;
 import std::io;
-import std::io::path;
 import std::math;
 import std::thread;
 import mcp;
@@ -19,6 +18,7 @@ import kiln::tex;
 import kiln::glb;
 import kiln::preview;
 import kiln::lang;
+import kiln::sandbox;
 
 <* Semantic version reported by the CLI and MCP `initialize` handshake. *>
 const String KILN_VERSION = "0.1.0";
@@ -57,17 +57,10 @@ fn void ServerHost.init(&self, lang::Evaluator* evaluator, String root_dir = "")
 	}
 }
 
-const String SCHEMA_EVAL @private =
-	`{"type":"object","properties":{`
-	`"code":{"type":"string","description":"The .kiln script or incremental statements to execute."},`
-	`"source":{"type":"string","description":"Alias of code."},`
-	`"preview":{"type":"boolean","description":"Render and attach a studio preview PNG when visible parts exist (default true)."},`
+const String SCHEMA_PREVIEW_CAMERA_PROPS @local =
 	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top","ring","strip"],"description":"Preview camera preset (default quad; 'ring' renders an 8-angle 360-deg contact sheet; 'strip' renders animation frames)."},`
 	`"anim_time":{"type":"number","description":"Animation playback timestamp in seconds for single-frame preview evaluation."},`
 	`"anim_frames":{"type":"integer","description":"Number of animation frames in 2..16 when view='strip' (default 8)."},`
-	`"width":{"type":"integer","description":"Preview width in pixels, clamped to 64..2048 (default 512)."},`
-	`"height":{"type":"integer","description":"Preview height in pixels, clamped to 64..2048 (default 512)."},`
-	`"wireframe":{"type":"boolean","description":"Overlay triangle wireframe edges on the preview (default false)."},`
 	`"cam_yaw":{"type":"number","description":"Debug camera orbit azimuth in degrees (0=+Z front, 90=+X right). Defaults view to 'iso' when view omitted."},`
 	`"cam_pitch":{"type":"number","description":"Debug camera orbit elevation in degrees (-85..85). Defaults view to 'iso' when view omitted."},`
 	`"cam_zoom":{"type":"number","description":"Framing zoom multiplier (> 0; 2.0 frames 2x tighter)."},`
@@ -76,9 +69,10 @@ const String SCHEMA_EVAL @private =
 	`"cam_target":{"type":"string","description":"Explicit world look-at target 'x,y,z' in meters."},`
 	`"cam_perspective":{"type":"boolean","description":"Override camera projection (true=perspective, false=orthographic)."},`
 	`"cam_fov":{"type":"number","description":"Perspective vertical FOV in degrees (10..120)."},`
-	`"focus":{"type":"string","description":"Auto-framing target: scene part name, region tag expression, or 'x,y,z[:r]'."},`
-	`"export_path":{"type":"string","description":"Optional .glb path to export immediately when eval succeeds."},`
-	`"merge":{"type":"boolean","description":"Merge all visible parts into one glTF mesh/node when exporting (default false)."},`
+	`"focus":{"type":"string","description":"Auto-framing target: scene part name, region tag expression, or 'x,y,z[:r]'."},`;
+
+const String SCHEMA_EXPORT_BAKE_PROPS @local =
+	`"merge":{"type":"boolean","description":"Merge visible parts into one glTF mesh/node when exporting (default false)."},`
 	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
 	`"cull_hidden":{"type":"boolean","description":"Cull faces 100% covered by flush opposite-facing opaque solids before baking/export (default false)."},`
 	`"quantize":{"type":"boolean","description":"Quantize vertex attributes using KHR_mesh_quantization when exporting .glb (default false)."},`
@@ -94,53 +88,40 @@ const String SCHEMA_EVAL @private =
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps (albedo, orm, normal, emissive)."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
 	`"textures":{"type":"string","enum":["png","ktx2","uastc","etc1s"],"description":"Embedded glTF texture format when baking (default png; ktx2 uses ETC1S for color/emissive and UASTC for normal/ORM)."},`
-	`"ktx_quality":{"type":"integer","description":"KTX2 encoding quality in 1..100 (default 90)."}`
-	`},"anyOf":[{"required":["code"]},{"required":["source"]}]}`;
+	`"ktx_quality":{"type":"integer","description":"KTX2 encoding quality in 1..100 (default 90)."}`;
 
-const String SCHEMA_INSPECT @private =
+const String SCHEMA_EVAL_HEAD @local =
+	`{"type":"object","properties":{`
+	`"code":{"type":"string","description":"The .kiln script or incremental statements to execute."},`
+	`"source":{"type":"string","description":"Alias of code."},`
+	`"preview":{"type":"boolean","description":"Render and attach a studio preview PNG when visible parts exist (default true)."},`
+	`"width":{"type":"integer","description":"Preview width in pixels, clamped to 64..2048 (default 512)."},`
+	`"height":{"type":"integer","description":"Preview height in pixels, clamped to 64..2048 (default 512)."},`
+	`"wireframe":{"type":"boolean","description":"Overlay triangle wireframe edges on the preview (default false)."},`
+	`"export_path":{"type":"string","description":"Optional .glb path to export immediately when eval succeeds."},`;
+
+const String SCHEMA_EVAL @local =
+	SCHEMA_EVAL_HEAD +++ SCHEMA_PREVIEW_CAMERA_PROPS +++ SCHEMA_EXPORT_BAKE_PROPS
+	+++ `},"anyOf":[{"required":["code"]},{"required":["source"]}]}`;
+
+const String SCHEMA_INSPECT @local =
 	`{"type":"object","properties":{`
 	`"part":{"type":"string","description":"Optional part name to inspect; omit for all visible parts."},`
-	`"topic":{"type":"string","enum":["core","modeling","booleans","sculpt","selectors","curves","deform","materials","tex_nodes","presets","uv","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
+	`"topic":{"type":"string","enum":["core","modeling","booleans","sculpt","selectors","curves","deform","materials","tex_nodes","presets","uv","vfx","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
 	`"lint":{"type":"boolean","description":"Include triangle-level assembly contacts and geometry/assembly lint checks (default false)."}`
 	`}}`;
 
-const String SCHEMA_EXPORT @private =
+const String SCHEMA_EXPORT_HEAD @local =
 	`{"type":"object","properties":{`
 	`"path":{"type":"string","description":"Destination .glb file path."},`
 	`"part":{"type":"string","description":"Optional part name to export; omit for all visible parts."},`
-	`"merge":{"type":"boolean","description":"Merge visible parts into one glTF mesh/node (default false)."},`
-	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
-	`"cull_hidden":{"type":"boolean","description":"Cull faces 100% covered by flush opposite-facing opaque solids before baking/export (default false)."},`
-	`"quantize":{"type":"boolean","description":"Quantize vertex attributes using KHR_mesh_quantization (default false)."},`
-	`"batch_flat":{"type":"boolean","description":"Merge >= 2 opaque matte dielectric flat primitives per mesh into one primitive using COLOR_0 (default false)."},`
-	`"lods":{"type":"integer","description":"Number of LOD levels to export (0 or 1 = LOD0 only; 2..8 emits <name>_LOD0.._LOD{N-1} sharing LOD0 textures, default 0)."},`
-	`"lod_ratio":{"type":"number","description":"Per-step triangle retention ratio between consecutive LOD levels in 0.05..0.95 (default 0.5)."},`
-	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`
-	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top","ring","strip"],"description":"Camera preset for preview_path (default quad; 'ring' renders an 8-angle 360-deg contact sheet; 'strip' renders animation frames)."},`
-	`"anim_time":{"type":"number","description":"Animation playback timestamp in seconds for single-frame preview evaluation."},`
-	`"anim_frames":{"type":"integer","description":"Number of animation frames in 2..16 when view='strip' (default 8)."},`
-	`"cam_yaw":{"type":"number","description":"Debug camera orbit azimuth in degrees (0=+Z front, 90=+X right). Defaults view to 'iso' when view omitted."},`
-	`"cam_pitch":{"type":"number","description":"Debug camera orbit elevation in degrees (-85..85). Defaults view to 'iso' when view omitted."},`
-	`"cam_zoom":{"type":"number","description":"Framing zoom multiplier (> 0; 2.0 frames 2x tighter)."},`
-	`"cam_dist":{"type":"number","description":"Explicit camera distance / ortho span in meters (> 0)."},`
-	`"cam_pos":{"type":"string","description":"Explicit world camera eye position 'x,y,z' in meters. Defaults view to 'iso' when view omitted."},`
-	`"cam_target":{"type":"string","description":"Explicit world look-at target 'x,y,z' in meters."},`
-	`"cam_perspective":{"type":"boolean","description":"Override camera projection (true=perspective, false=orthographic)."},`
-	`"cam_fov":{"type":"number","description":"Perspective vertical FOV in degrees (10..120)."},`
-	`"focus":{"type":"string","description":"Auto-framing target: scene part name, region tag expression, or 'x,y,z[:r]'."},`
-	`"bake_res":{"type":"integer","description":"Bake procedural PBR textures at this resolution (32..4096; 0 exports flat materials, default 0)."},`
-	`"atlas":{"type":"boolean","description":"Pack all materials (and visible parts) into one shared UV atlas and single glTF material (default false)."},`
-	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
-	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
-	`"edge_width":{"type":"number","description":"Sharp edge_wear/cavity falloff width in meters (0 = auto 3.5% bbox diag capped per feature, > 0 = explicit width)."},`
-	`"channel":{"type":"string","enum":["shaded","clay","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness"],"description":"Preview channel for preview_path (default shaded; 'clay' renders unbaked matcap)."},`
-	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG maps alongside the .glb."},`
-	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
-	`"textures":{"type":"string","enum":["png","ktx2","uastc","etc1s"],"description":"Embedded glTF texture format when baking (default png; ktx2 uses ETC1S for color/emissive and UASTC for normal/ORM)."},`
-	`"ktx_quality":{"type":"integer","description":"KTX2 encoding quality in 1..100 (default 90)."}`
-	`},"required":["path"]}`;
+	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`;
 
-const String SCHEMA_TX @private =
+const String SCHEMA_EXPORT @local =
+	SCHEMA_EXPORT_HEAD +++ SCHEMA_PREVIEW_CAMERA_PROPS +++ SCHEMA_EXPORT_BAKE_PROPS
+	+++ `},"required":["path"]}`;
+
+const String SCHEMA_TX @local =
 	`{"type":"object","properties":{`
 	`"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"],"description":"Transaction action to execute."},`
 	`"tag":{"type":"string","description":"Checkpoint tag name (required for checkpoint and rollback)."}`
@@ -155,7 +136,7 @@ const String SCHEMA_TX @private =
 *>
 fn mcp::Server new_mcp_server(ServerHost* host)
 {
-	if (host != null && host.evaluator != null && host.root_dir.len > 0)
+	if (host.evaluator != null && host.root_dir.len > 0)
 	{
 		host.evaluator.set_sandbox_root(host.root_dir);
 		host.evaluator.set_base_dir(host.root_dir);
@@ -180,7 +161,7 @@ fn mcp::Server new_mcp_server(ServerHost* host)
 	server.add_tool({
 		.name = "inspect",
 		.description = "Inspect scene topology, bounds, UV coverage, texel density, budget summary, materials, and optional triangle-level contacts/lint "
-			"checks — or pass `topic` (core, modeling, booleans, sculpt, selectors, curves, deform, materials, tex_nodes, presets, uv, expressions, mcp) to read concise .kiln docs.",
+			"checks — or pass `topic` (core, modeling, booleans, sculpt, selectors, curves, deform, materials, tex_nodes, presets, uv, vfx, expressions, mcp) to read concise .kiln docs.",
 		.input_schema = SCHEMA_INSPECT,
 		.handler = &tool_inspect,
 		.user_data = host,
@@ -336,71 +317,7 @@ fn ServerHost*? require_host(void* user_data, DString* detail) @private
 	return host;
 }
 
-fn bool? opt_bool(Object* args, String key, bool fallback, DString* detail) @private
-{
-	if (args == null || !args.has_key(key)) return fallback;
-	if (try obj = args.get(key))
-	{
-		if (obj.is_null()) return fallback;
-	}
-	bool? val = args.get_bool(key);
-	if (catch val)
-	{
-		detail.appendf("argument `%s` must be a boolean", key);
-		return TOOL_BAD_ARGS~;
-	}
-	return val;
-}
-
-fn int? opt_int(Object* args, String key, int fallback, DString* detail) @private
-{
-	if (args == null || !args.has_key(key)) return fallback;
-	if (try obj = args.get(key))
-	{
-		if (obj.is_null()) return fallback;
-	}
-	int? val = args.get_int(key);
-	if (catch val)
-	{
-		detail.appendf("argument `%s` must be an integer", key);
-		return TOOL_BAD_ARGS~;
-	}
-	return val;
-}
-
-fn double? opt_float(Object* args, String key, double fallback, DString* detail) @private
-{
-	if (args == null || !args.has_key(key)) return fallback;
-	if (try obj = args.get(key))
-	{
-		if (obj.is_null()) return fallback;
-	}
-	double? val = args.get_float(key);
-	if (catch val)
-	{
-		detail.appendf("argument `%s` must be a number", key);
-		return TOOL_BAD_ARGS~;
-	}
-	return val;
-}
-
-fn String? opt_string(Object* args, String key, String fallback, DString* detail) @private
-{
-	if (args == null || !args.has_key(key)) return fallback;
-	if (try obj = args.get(key))
-	{
-		if (obj.is_null()) return fallback;
-	}
-	String? val = args.get_string(key);
-	if (catch val)
-	{
-		detail.appendf("argument `%s` must be a string", key);
-		return TOOL_BAD_ARGS~;
-	}
-	return val;
-}
-
-fn bool has_non_null_arg(Object* args, String key) @private
+fn bool has_non_null_arg(Object* args, String key) @local
 {
 	if (args == null || !args.has_key(key)) return false;
 	if (try obj = args.get(key))
@@ -410,11 +327,59 @@ fn bool has_non_null_arg(Object* args, String key) @private
 	return false;
 }
 
+fn bool? opt_bool(Object* args, String key, bool fallback, DString* detail) @local
+{
+	if (!has_non_null_arg(args, key)) return fallback;
+	bool? val = args.get_bool(key);
+	if (catch val)
+	{
+		detail.appendf("argument `%s` must be a boolean", key);
+		return TOOL_BAD_ARGS~;
+	}
+	return val;
+}
+
+fn int? opt_int(Object* args, String key, int fallback, DString* detail) @local
+{
+	if (!has_non_null_arg(args, key)) return fallback;
+	int? val = args.get_int(key);
+	if (catch val)
+	{
+		detail.appendf("argument `%s` must be an integer", key);
+		return TOOL_BAD_ARGS~;
+	}
+	return val;
+}
+
+fn double? opt_float(Object* args, String key, double fallback, DString* detail) @local
+{
+	if (!has_non_null_arg(args, key)) return fallback;
+	double? val = args.get_float(key);
+	if (catch val)
+	{
+		detail.appendf("argument `%s` must be a number", key);
+		return TOOL_BAD_ARGS~;
+	}
+	return val;
+}
+
+fn String? opt_string(Object* args, String key, String fallback, DString* detail) @local
+{
+	if (!has_non_null_arg(args, key)) return fallback;
+	String? val = args.get_string(key);
+	if (catch val)
+	{
+		detail.appendf("argument `%s` must be a string", key);
+		return TOOL_BAD_ARGS~;
+	}
+	return val;
+}
+
 fn void? parse_preview_camera_args(
 	Object* args,
 	preview::PreviewOptions* opts,
 	bool* out_has_explicit_cam,
-	DString* detail) @private
+	DString* detail) @local
 {
 	*out_has_explicit_cam = false;
 	if (args == null) return;
@@ -492,9 +457,9 @@ fn void? parse_preview_camera_args(
 	if (has_non_null_arg(args, "cam_fov"))
 	{
 		double v = opt_float(args, "cam_fov", 26.0, detail)!;
-		if (!math::is_finite(v) || v <= 0.0 || v >= 180.0 || !math::is_finite((float)v))
+		if (!math::is_finite(v) || v < 10.0 || v > 120.0)
 		{
-			detail.append_string("`cam_fov` must be a finite angle in (0, 180)");
+			detail.append_string("`cam_fov` must be a finite angle in 10..120");
 			return TOOL_BAD_ARGS~;
 		}
 		opts.cam_fov_deg = (float)v;
@@ -523,35 +488,13 @@ fn void? parse_preview_camera_args(
 	}
 }
 
-fn bool has_parent_segment(String raw) @private
-{
-	sz seg_start = 0;
-	for (sz i = 0; i <= raw.len; i++)
-	{
-		if (i < raw.len && raw[i] != '/' && raw[i] != '\\') continue;
-		if (i - seg_start == 2 && raw[seg_start] == '.' && raw[seg_start + 1] == '.')
-		{
-			return true;
-		}
-		seg_start = i + 1;
-	}
-	return false;
-}
-
-fn bool path_is_within(String target, String root) @private
-{
-	String r = root;
-	while (r.len > 1 && (r[^1] == '/' || r[^1] == '\\')) r = r[:r.len - 1];
-	if (r.len == 1 && (r[0] == '/' || r[0] == '\\'))
-	{
-		return target.len > 1 && (target[0] == '/' || target[0] == '\\');
-	}
-	if (target.len <= r.len || !target.starts_with(r)) return false;
-	char sep = target[r.len];
-	return sep == '/' || sep == '\\';
-}
-
-fn String? resolve_write_path(ServerHost* host, String raw_path, Allocator allocator, DString* detail) @private
+fn String? resolve_write_path(
+	ServerHost* host,
+	String raw_path,
+	Allocator allocator,
+	DString* detail,
+	bool allow_root = false
+) @local
 {
 	if (raw_path.len == 0)
 	{
@@ -569,66 +512,33 @@ fn String? resolve_write_path(ServerHost* host, String raw_path, Allocator alloc
 
 	if (host.root_dir.len == 0) return raw_path.copy(allocator);
 
-	if (has_parent_segment(raw_path))
+	if (sandbox::has_parent_segment(raw_path))
 	{
 		detail.appendf("path `%s` is forbidden: `..` segments are not allowed under root `%s`", raw_path, host.root_dir);
 		return TOOL_PATH_FORBIDDEN~;
 	}
 
-	// Copy the normalized result out of scratch before returning so callers may safely pass `tmem`.
-	DString resolved;
-	resolved.init(mem, 256);
-	defer resolved.free();
-
-	@pool()
+	String? resolved = sandbox::resolve_in_sandbox(
+		raw_path,
+		host.root_dir,
+		"",
+		allocator,
+		allow_root: allow_root,
+		allow_absolute_inside: true
+	);
+	if (catch err = resolved)
 	{
-		Path? root_abs = host.root_dir.to_absolute_path(tmem);
-		if (catch root_abs)
+		if (err == sandbox::SANDBOX_FORBIDDEN)
 		{
-			detail.appendf("invalid server root directory `%s`", host.root_dir);
-			return TOOL_PATH_FORBIDDEN~;
-		}
-
-		Path? raw_norm = path::tnew(raw_path);
-		if (catch raw_norm)
-		{
-			detail.appendf("invalid output path `%s`", raw_path);
-			return TOOL_PATH_FORBIDDEN~;
-		}
-
-		bool is_abs = raw_norm.is_absolute() ?? false;
-		Path target;
-		if (is_abs)
-		{
-			target = raw_norm;
+			detail.appendf("path `%s` escapes allowed root directory `%s`", raw_path, host.root_dir);
 		}
 		else
 		{
-			Path? joined = root_abs.tappend((String)raw_norm);
-			if (catch joined)
-			{
-				detail.appendf("could not resolve output path `%s` under `%s`", raw_path, host.root_dir);
-				return TOOL_PATH_FORBIDDEN~;
-			}
-			target = joined;
+			detail.appendf("could not resolve output path `%s` under `%s`", raw_path, host.root_dir);
 		}
-
-		String target_str = (String)target;
-		if (!path_is_within(target_str, (String)root_abs))
-		{
-			detail.appendf("path `%s` escapes allowed root directory `%s`", raw_path, (String)root_abs);
-			return TOOL_PATH_FORBIDDEN~;
-		}
-
-		resolved.append_string(target_str);
-	};
-
-	return resolved.copy_str(allocator);
-}
-
-fn bool scene_has_visible_geometry(mesh::Scene* scene) @private
-{
-	return scene.has_visible_geometry();
+		return TOOL_PATH_FORBIDDEN~;
+	}
+	return resolved;
 }
 
 // ============================================================================
@@ -691,54 +601,38 @@ fn bool inspect_name_matches(String name, String filter) @private @inline
 	return name.len > filter.len && name.starts_with(filter) && name[filter.len] == '/';
 }
 
-fn PolyMesh* find_group_leaf_mesh_rec(mesh::SceneGroup* grp, String rel_path) @private
+fn PolyMesh*? find_group_leaf_mesh_rec(mesh::SceneGroup* grp, String rel_path) @local
 {
-	sz slash = -1;
-	for (sz i = 0; i < rel_path.len; i++)
+	if (try slash = rel_path.index_of_char('/'))
 	{
-		if (rel_path[i] == '/')
+		String head = rel_path[:slash];
+		String tail = slash + 1 < rel_path.len ? rel_path[slash + 1..] : "";
+		foreach (&c : grp.children)
 		{
-			slash = i;
-			break;
+			if (c.name == head && c.kind == GROUP && c.group != null)
+			{
+				return find_group_leaf_mesh_rec(c.group, tail);
+			}
 		}
+		return NOT_FOUND~;
 	}
-	String head = slash >= 0 ? rel_path[:slash] : rel_path;
-	String tail = slash >= 0 ? rel_path[slash + 1..] : "";
 	foreach (&c : grp.children)
 	{
-		if (c.name != head) continue;
-		if (slash < 0 && c.kind == MESH) return &c.mesh;
-		if (slash >= 0 && c.kind == GROUP && c.group != null)
-		{
-			return find_group_leaf_mesh_rec(c.group, tail);
-		}
+		if (c.name == rel_path && c.kind == MESH) return &c.mesh;
 	}
-	return null;
+	return NOT_FOUND~;
 }
 
-fn PolyMesh* find_scene_leaf_mesh(mesh::Scene* scene, String path) @private
+fn PolyMesh*? find_scene_leaf_mesh(mesh::Scene* scene, String path) @local
 {
-	sz slash = -1;
-	for (sz i = 0; i < path.len; i++)
+	if (try slash = path.index_of_char('/'))
 	{
-		if (path[i] == '/')
-		{
-			slash = i;
-			break;
-		}
-	}
-	if (slash < 0)
-	{
-		if (try p = scene.find_part(path)) return &p.mesh;
-		return null;
-	}
-	String gname = path[:slash];
-	String rest = path[slash + 1..];
-	if (try g = scene.find_group(gname))
-	{
+		mesh::SceneNamedGroup* g = scene.find_group(path[:slash]) ?? NOT_FOUND~!;
+		String rest = slash + 1 < path.len ? path[slash + 1..] : "";
 		return find_group_leaf_mesh_rec(&g.group, rest);
 	}
-	return null;
+	mesh::ScenePart* p = scene.find_part(path) ?? NOT_FOUND~!;
+	return &p.mesh;
 }
 
 fn void append_part_inspect_json(
@@ -886,7 +780,7 @@ fn String format_inspect_json(
 			if (written_parts++ > 0) out.append_char(',');
 			PolyMesh* mesh_ptr = info.scene_index >= 0
 				? &scene.parts.get_ref(info.scene_index).mesh
-				: find_scene_leaf_mesh(scene, info.name);
+				: (find_scene_leaf_mesh(scene, info.name) ?? null);
 			append_part_inspect_json(
 				&out,
 				info.name,
@@ -1031,65 +925,79 @@ fn String format_inspect_json(
 }
 
 // ============================================================================
-// Tool handlers
+// Shared export / bake / preview helpers
 // ============================================================================
 
-fn String? tool_eval(Object* args, void* user_data, DString* detail) @private => @pool()
+struct ExportBakeArgs @local
 {
-	ServerHost* host = require_host(user_data, detail)!;
-	if (args == null)
-	{
-		detail.append_string("eval requires a `code` (or `source`) string");
-		return TOOL_BAD_ARGS~;
-	}
+	bool merge;
+	mesh::ColliderMode collider_mode;
+	bool cull_hidden;
+	bool quantize;
+	bool batch_flat;
+	uint lods;
+	double lod_ratio;
+	uint bake_res;
+	bool single_atlas;
+	int ao_samples;
+	float ao_in_albedo;
+	float edge_width;
+	String maps_dir_raw;
+	glb::TextureFormat texture_format;
+	bool textures_explicit;
+	int ktx_quality;
+	tex::TexProgram override_prog;
+	bool has_override;
+	preview::PreviewOptions preview_opts;
+}
 
-	String? code = args.get_string("code");
-	if (catch code) code = args.get_string("source");
-	if (catch code)
+fn void ExportBakeArgs.free(&self)
+{
+	if (self.has_override)
 	{
-		detail.append_string("eval requires a `code` (or `source`) string");
-		return TOOL_BAD_ARGS~;
+		self.override_prog.free();
+		self.has_override = false;
 	}
+}
 
-	bool want_preview = opt_bool(args, "preview", true, detail)!;
-	String view_str = opt_string(args, "view", "quad", detail)!;
-	int width = opt_int(args, "width", (int)preview::DEFAULT_WIDTH, detail)!;
-	int height = opt_int(args, "height", (int)preview::DEFAULT_HEIGHT, detail)!;
-	bool wireframe = opt_bool(args, "wireframe", false, detail)!;
-	String export_path_raw = opt_string(args, "export_path", "", detail)!;
-	bool merge = opt_bool(args, "merge", false, detail)!;
+fn ExportBakeArgs? parse_export_bake_args(Object* args, DString* detail) @local
+{
+	ExportBakeArgs out;
+	defer catch out.free();
+
+	out.merge = opt_bool(args, "merge", false, detail)!;
 	String collider_str = opt_string(args, "collider", "none", detail)!;
-	bool cull_hidden = opt_bool(args, "cull_hidden", false, detail)!;
-	bool quantize = opt_bool(args, "quantize", false, detail)!;
-	bool batch_flat = opt_bool(args, "batch_flat", false, detail)!;
+	out.cull_hidden = opt_bool(args, "cull_hidden", false, detail)!;
+	out.quantize = opt_bool(args, "quantize", false, detail)!;
+	out.batch_flat = opt_bool(args, "batch_flat", false, detail)!;
 	int lods = opt_int(args, "lods", 0, detail)!;
 	double lod_ratio = opt_float(args, "lod_ratio", tex::DEFAULT_LOD_RATIO, detail)!;
+	String view_str = opt_string(args, "view", "quad", detail)!;
 	int bake_res = opt_int(args, "bake_res", 0, detail)!;
-	bool single_atlas = opt_bool(args, "atlas", false, detail)!;
+	out.single_atlas = opt_bool(args, "atlas", false, detail)!;
 	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
 	double ao_in_albedo = opt_float(args, "ao_in_albedo", 0.30, detail)!;
 	double edge_width = opt_float(args, "edge_width", 0.0, detail)!;
 	String channel_str = opt_string(args, "channel", "shaded", detail)!;
-	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
+	out.maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
 	String preset_str = opt_string(args, "preset", "", detail)!;
 	String textures_str = opt_string(args, "textures", "png", detail)!;
 	int ktx_quality = opt_int(args, "ktx_quality", 90, detail)!;
-	preview::PreviewOptions preview_opts = {};
+
 	bool has_explicit_cam = false;
-	parse_preview_camera_args(args, &preview_opts, &has_explicit_cam, detail)!;
+	parse_preview_camera_args(args, &out.preview_opts, &has_explicit_cam, detail)!;
 	if (!has_non_null_arg(args, "view") && has_explicit_cam)
 	{
 		view_str = "iso";
 	}
 
-	glb::ColliderMode? parsed_collider = glb::parse_collider_mode(collider_str);
+	mesh::ColliderMode? parsed_collider = mesh::parse_collider_mode(collider_str);
 	if (catch parsed_collider)
 	{
 		detail.appendf("invalid collider `%s`: expected none, box, sphere, capsule, convex, quickhull, or mesh", collider_str);
 		return TOOL_BAD_ARGS~;
 	}
 	glb::TextureFormat? parsed_textures = glb::parse_texture_format(textures_str);
-	bool textures_explicit = args != null && args.has_key("textures");
 	if (catch parsed_textures)
 	{
 		detail.appendf("invalid textures format `%s`: expected png, ktx2, uastc, or etc1s", textures_str);
@@ -1110,11 +1018,6 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	if (catch parsed_channel)
 	{
 		detail.appendf("invalid channel `%s`: expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, or thickness", channel_str);
-		return TOOL_BAD_ARGS~;
-	}
-	if (width <= 0 || height <= 0)
-	{
-		detail.append_string("`width` and `height` must be positive integers");
 		return TOOL_BAD_ARGS~;
 	}
 	if (bake_res < 0)
@@ -1148,9 +1051,6 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		return TOOL_BAD_ARGS~;
 	}
 
-	tex::TexProgram override_prog;
-	bool has_override = false;
-	defer if (has_override) override_prog.free();
 	if (preset_str.len > 0)
 	{
 		tex::PresetKind? pk = tex::parse_preset(preset_str);
@@ -1159,9 +1059,190 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 			detail.appendf("unknown preset `%s`", preset_str);
 			return TOOL_BAD_ARGS~;
 		}
-		override_prog = tex::tex_program_from_preset(tex::default_preset_params(pk), mem);
-		has_override = true;
+		out.override_prog = tex::tex_program_from_preset(tex::default_preset_params(pk), mem);
+		out.has_override = true;
 	}
+
+	out.collider_mode = parsed_collider;
+	out.texture_format = parsed_textures;
+	out.textures_explicit = has_non_null_arg(args, "textures");
+	out.ktx_quality = ktx_quality;
+	out.bake_res = (uint)bake_res;
+	out.lods = (uint)lods;
+	out.lod_ratio = lod_ratio;
+	out.ao_samples = ao_samples;
+	out.ao_in_albedo = (float)ao_in_albedo;
+	out.edge_width = (float)edge_width;
+	out.preview_opts.view = parsed_view;
+	out.preview_opts.channel = parsed_channel;
+	return out;
+}
+
+struct PreparedTextures @local
+{
+	tex::BakedScene baked;
+	bool has_baked;
+	uint actual_baked_res;
+}
+
+fn void PreparedTextures.free(&self)
+{
+	if (self.has_baked)
+	{
+		self.baked.free();
+		self.has_baked = false;
+	}
+}
+
+fn PreparedTextures? prepare_baked_or_direct_scene(
+	lang::Evaluator* ev,
+	ExportBakeArgs* eb,
+	String part_name,
+	bool merge_all,
+	bool allow_channel_auto_bake,
+	bool has_maps_dir,
+	DString* detail
+) @local
+{
+	PreparedTextures out;
+	bool need_bake = (eb.bake_res > 0)
+		|| eb.single_atlas
+		|| has_maps_dir
+		|| eb.has_override
+		|| ev.scene.has_bake_sources()
+		|| (allow_channel_auto_bake && eb.preview_opts.channel != SHADED && eb.preview_opts.channel != CLAY);
+
+	if (need_bake)
+	{
+		uint eff_res = eb.bake_res > 0
+			? eb.bake_res
+			: ((eb.single_atlas || ev.scene.has_bake_sources()) ? tex::DEFAULT_BAKE_RES : 256);
+		out.actual_baked_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
+		tex::SceneBakeOptions bake_opts = {
+			.bake = {
+				.res = out.actual_baked_res,
+				.ao_samples = eb.ao_samples > 0 ? (uint)eb.ao_samples : 0,
+				.disable_ao = (eb.ao_samples == 0),
+				.edge_width = eb.edge_width,
+			},
+			.synth = {
+				.ao_in_albedo = eb.ao_in_albedo,
+			},
+			.part_name = part_name,
+			.merge_all = merge_all,
+			.override_shader = eb.has_override ? &eb.override_prog : null,
+			.cull_hidden = eb.cull_hidden,
+			.single_atlas = eb.single_atlas,
+			.lods = eb.lods,
+			.lod_ratio = eb.lod_ratio,
+		};
+		tex::BakedScene? b_res = tex::bake_scene(
+			&ev.scene,
+			&ev.tex_programs,
+			bake_opts,
+			&ev.bake_cache,
+			mem
+		);
+		if (catch err = b_res)
+		{
+			detail.appendf("bake failed: %s", err);
+			return TOOL_FAILED~;
+		}
+		out.baked = b_res;
+		out.has_baked = true;
+	}
+	else if (tex::scene_has_direct_textures(&ev.scene, &ev.tex_programs, part_name))
+	{
+		tex::BakedScene? d_res = tex::build_direct_scene(
+			&ev.scene,
+			&ev.tex_programs,
+			{
+				.part_name = part_name,
+				.merge_all = merge_all,
+				.cull_hidden = eb.cull_hidden,
+				.lods = eb.lods,
+				.lod_ratio = eb.lod_ratio,
+			},
+			mem
+		);
+		if (catch err = d_res)
+		{
+			detail.appendf("direct texture setup failed: %s", err);
+			return TOOL_FAILED~;
+		}
+		out.baked = d_res;
+		out.has_baked = true;
+	}
+	return out;
+}
+
+fn glb::GlbExportOptions make_glb_export_options(
+	ExportBakeArgs* eb,
+	PreparedTextures* prep,
+	String part_name = ""
+) @local
+{
+	return {
+		.part_name = part_name,
+		.merge_all = eb.merge,
+		.baked = prep.has_baked ? &prep.baked : null,
+		.collider_mode = eb.collider_mode,
+		.texture_format = eb.texture_format,
+		.ktx_quality = eb.ktx_quality,
+		.cull_hidden = eb.cull_hidden,
+		.quantize = eb.quantize,
+		.lods = eb.lods,
+		.lod_ratio = eb.lod_ratio,
+		.disable_ktx_passthrough = (eb.textures_explicit && eb.texture_format == PNG),
+		.batch_flat = eb.batch_flat,
+	};
+}
+
+fn mesh::Scene cull_scene_for_preview(mesh::Scene* src) @local
+{
+	mesh::Scene culled = src.clone(mem);
+	foreach (i, &p : culled.parts)
+	{
+		if (p.hidden || p.mesh.faces.len() == 0) continue;
+		(void)mesh::cull_scene_part_contacts(src, i, &p.mesh);
+	}
+	return culled;
+}
+
+// ============================================================================
+// Tool handlers
+// ============================================================================
+
+fn String? tool_eval(Object* args, void* user_data, DString* detail) @private => @pool()
+{
+	ServerHost* host = require_host(user_data, detail)!;
+	if (args == null)
+	{
+		detail.append_string("eval requires a `code` (or `source`) string");
+		return TOOL_BAD_ARGS~;
+	}
+
+	String? code = args.get_string("code");
+	if (catch code) code = args.get_string("source");
+	if (catch code)
+	{
+		detail.append_string("eval requires a `code` (or `source`) string");
+		return TOOL_BAD_ARGS~;
+	}
+
+	bool want_preview = opt_bool(args, "preview", true, detail)!;
+	int width = opt_int(args, "width", (int)preview::DEFAULT_WIDTH, detail)!;
+	int height = opt_int(args, "height", (int)preview::DEFAULT_HEIGHT, detail)!;
+	bool wireframe = opt_bool(args, "wireframe", false, detail)!;
+	String export_path_raw = opt_string(args, "export_path", "", detail)!;
+	if (width <= 0 || height <= 0)
+	{
+		detail.append_string("`width` and `height` must be positive integers");
+		return TOOL_BAD_ARGS~;
+	}
+
+	ExportBakeArgs eb = parse_export_bake_args(args, detail)!;
+	defer eb.free();
 
 	String resolved_export_path = "";
 	if (export_path_raw.len > 0)
@@ -1169,9 +1250,9 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		resolved_export_path = resolve_write_path(host, export_path_raw, tmem, detail)!;
 	}
 	String resolved_maps_dir = "";
-	if (maps_dir_raw.len > 0)
+	if (eb.maps_dir_raw.len > 0)
 	{
-		resolved_maps_dir = resolve_write_path(host, maps_dir_raw, tmem, detail)!;
+		resolved_maps_dir = resolve_write_path(host, eb.maps_dir_raw, tmem, detail, allow_root: true)!;
 	}
 
 	if (host.root_dir.len > 0 && host.evaluator.sandbox_root != host.root_dir)
@@ -1183,75 +1264,19 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	EvalResult res = host.evaluator.eval(code);
 	defer res.free();
 
-	uint actual_baked_res = 0;
-	tex::BakedScene baked;
-	bool has_baked = false;
-	defer if (has_baked) baked.free();
-
-	bool need_bake = (bake_res > 0)
-		|| single_atlas
-		|| (parsed_channel != SHADED && parsed_channel != CLAY)
-		|| (resolved_maps_dir.len > 0)
-		|| has_override
-		|| host.evaluator.scene.has_bake_sources();
-	if (need_bake && scene_has_visible_geometry(&host.evaluator.scene) && (res.ok || want_preview))
+	PreparedTextures prep;
+	defer prep.free();
+	if (host.evaluator.scene.has_visible_geometry() && (res.ok || want_preview))
 	{
-		uint eff_res = bake_res > 0 ? (uint)bake_res : ((single_atlas || host.evaluator.scene.has_bake_sources()) ? tex::DEFAULT_BAKE_RES : 256);
-		actual_baked_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
-		tex::SceneBakeOptions bake_opts = {
-			.bake = {
-				.res = actual_baked_res,
-				.ao_samples = ao_samples > 0 ? (uint)ao_samples : 0,
-				.disable_ao = (ao_samples == 0),
-				.edge_width = (float)edge_width,
-			},
-			.synth = {
-				.ao_in_albedo = (float)ao_in_albedo,
-			},
-			.merge_all = (resolved_export_path.len > 0 && merge),
-			.override_shader = has_override ? &override_prog : null,
-			.cull_hidden = cull_hidden,
-			.single_atlas = single_atlas,
-			.lods = (uint)lods,
-			.lod_ratio = lod_ratio,
-		};
-		tex::BakedScene? b_res = tex::bake_scene(
-			&host.evaluator.scene,
-			&host.evaluator.tex_programs,
-			bake_opts,
-			&host.evaluator.bake_cache,
-			mem
-		);
-		if (catch err = b_res)
-		{
-			detail.appendf("bake failed: %s", err);
-			return TOOL_FAILED~;
-		}
-		baked = b_res;
-		has_baked = true;
-	}
-	else if (scene_has_visible_geometry(&host.evaluator.scene)
-		&& (res.ok || want_preview)
-		&& tex::scene_has_direct_textures(&host.evaluator.scene, &host.evaluator.tex_programs))
-	{
-		tex::BakedScene? d_res = tex::build_direct_scene(
-			&host.evaluator.scene,
-			&host.evaluator.tex_programs,
-			{
-				.merge_all = (resolved_export_path.len > 0 && merge),
-				.cull_hidden = cull_hidden,
-				.lods = (uint)lods,
-				.lod_ratio = lod_ratio,
-			},
-			mem
-		);
-		if (catch err = d_res)
-		{
-			detail.appendf("direct texture setup failed: %s", err);
-			return TOOL_FAILED~;
-		}
-		baked = d_res;
-		has_baked = true;
+		prep = prepare_baked_or_direct_scene(
+			host.evaluator,
+			&eb,
+			"",
+			resolved_export_path.len > 0 && eb.merge,
+			true,
+			resolved_maps_dir.len > 0,
+			detail
+		)!;
 	}
 
 	bool did_export = false;
@@ -1261,19 +1286,7 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		GlbExportStats? stats = glb::export_glb(
 			&host.evaluator.scene,
 			resolved_export_path,
-			{
-				.merge_all = merge,
-				.baked = has_baked ? &baked : null,
-				.collider_mode = parsed_collider,
-				.texture_format = parsed_textures,
-				.ktx_quality = ktx_quality,
-				.cull_hidden = cull_hidden,
-				.quantize = quantize,
-				.lods = (uint)lods,
-				.lod_ratio = lod_ratio,
-				.disable_ktx_passthrough = (textures_explicit && parsed_textures == PNG),
-				.batch_flat = batch_flat,
-			}
+			make_glb_export_options(&eb, &prep)
 		);
 		if (catch err = stats)
 		{
@@ -1285,9 +1298,9 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	}
 
 	bool wrote_maps = false;
-	if (resolved_maps_dir.len > 0 && res.ok && has_baked)
+	if (resolved_maps_dir.len > 0 && res.ok && prep.has_baked)
 	{
-		if (catch err = tex::write_baked_scene_maps(&baked, resolved_maps_dir, &host.evaluator.scene))
+		if (catch err = tex::write_baked_scene_maps(&prep.baked, resolved_maps_dir, &host.evaluator.scene))
 		{
 			detail.appendf("writing PBR maps to `%s` failed: %s", resolved_maps_dir, err);
 			return TOOL_FAILED~;
@@ -1364,9 +1377,9 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		report.append_char(']');
 	}
 
-	if (has_baked)
+	if (prep.actual_baked_res > 0)
 	{
-		report.appendf(`,"baked_res":%d`, actual_baked_res);
+		report.appendf(`,"baked_res":%d`, prep.actual_baked_res);
 	}
 
 	if (wrote_maps)
@@ -1385,31 +1398,25 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	report.append_char('}');
 
 	String b64_png = "";
-	if (want_preview && scene_has_visible_geometry(&host.evaluator.scene))
+	if (want_preview && host.evaluator.scene.has_visible_geometry())
 	{
 		mesh::Scene preview_culled;
 		mesh::Scene* preview_scene = &host.evaluator.scene;
 		bool has_preview_culled = false;
 		defer if (has_preview_culled) preview_culled.free();
 
-		if (cull_hidden && !has_baked)
+		if (eb.cull_hidden && !prep.has_baked)
 		{
-			preview_culled = host.evaluator.scene.clone(mem);
+			preview_culled = cull_scene_for_preview(&host.evaluator.scene);
 			has_preview_culled = true;
-			foreach (i, &p : preview_culled.parts)
-			{
-				if (p.hidden || p.mesh.faces.len() == 0) continue;
-				(void)mesh::cull_scene_part_contacts(&host.evaluator.scene, i, &p.mesh);
-			}
 			preview_scene = &preview_culled;
 		}
 
-		preview_opts.view = parsed_view;
+		preview::PreviewOptions preview_opts = eb.preview_opts;
 		preview_opts.width = (uint)width;
 		preview_opts.height = (uint)height;
 		preview_opts.wireframe = wireframe;
-		preview_opts.baked = has_baked ? &baked : null;
-		preview_opts.channel = parsed_channel;
+		preview_opts.baked = prep.has_baked ? &prep.baked : null;
 
 		char[]? png_bytes = preview::render_scene_png(
 			preview_scene,
@@ -1481,12 +1488,7 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 		return TOOL_BAD_ARGS~;
 	}
 
-	String? raw_path = args.get_string("path");
-	if (catch raw_path)
-	{
-		detail.append_string("export requires a non-empty `path` string");
-		return TOOL_BAD_ARGS~;
-	}
+	String raw_path = args.get_string("path") ?? "";
 	if (raw_path.len == 0)
 	{
 		detail.append_string("export requires a non-empty `path` string");
@@ -1494,108 +1496,10 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	}
 
 	String part_name = opt_string(args, "part", "", detail)!;
-	bool merge = opt_bool(args, "merge", false, detail)!;
-	String collider_str = opt_string(args, "collider", "none", detail)!;
-	bool cull_hidden = opt_bool(args, "cull_hidden", false, detail)!;
-	bool quantize = opt_bool(args, "quantize", false, detail)!;
-	bool batch_flat = opt_bool(args, "batch_flat", false, detail)!;
-	int lods = opt_int(args, "lods", 0, detail)!;
-	double lod_ratio = opt_float(args, "lod_ratio", tex::DEFAULT_LOD_RATIO, detail)!;
 	String preview_path_raw = opt_string(args, "preview_path", "", detail)!;
-	String view_str = opt_string(args, "view", "quad", detail)!;
-	int bake_res = opt_int(args, "bake_res", 0, detail)!;
-	bool single_atlas = opt_bool(args, "atlas", false, detail)!;
-	int ao_samples = opt_int(args, "ao_samples", 32, detail)!;
-	double ao_in_albedo = opt_float(args, "ao_in_albedo", 0.30, detail)!;
-	double edge_width = opt_float(args, "edge_width", 0.0, detail)!;
-	String channel_str = opt_string(args, "channel", "shaded", detail)!;
-	String maps_dir_raw = opt_string(args, "maps_dir", "", detail)!;
-	String preset_str = opt_string(args, "preset", "", detail)!;
-	String textures_str = opt_string(args, "textures", "png", detail)!;
-	int ktx_quality = opt_int(args, "ktx_quality", 90, detail)!;
-	preview::PreviewOptions preview_opts = {};
-	bool has_explicit_cam = false;
-	parse_preview_camera_args(args, &preview_opts, &has_explicit_cam, detail)!;
-	if (!has_non_null_arg(args, "view") && has_explicit_cam)
-	{
-		view_str = "iso";
-	}
 
-	glb::ColliderMode? parsed_collider = glb::parse_collider_mode(collider_str);
-	if (catch parsed_collider)
-	{
-		detail.appendf("invalid collider `%s`: expected none, box, sphere, capsule, convex, quickhull, or mesh", collider_str);
-		return TOOL_BAD_ARGS~;
-	}
-	glb::TextureFormat? parsed_textures = glb::parse_texture_format(textures_str);
-	bool textures_explicit = args != null && args.has_key("textures");
-	if (catch parsed_textures)
-	{
-		detail.appendf("invalid textures format `%s`: expected png, ktx2, uastc, or etc1s", textures_str);
-		return TOOL_BAD_ARGS~;
-	}
-	if (ktx_quality < 1 || ktx_quality > 100)
-	{
-		detail.append_string("`ktx_quality` must be an integer in 1..100");
-		return TOOL_BAD_ARGS~;
-	}
-	PreviewView? parsed_view = preview::parse_view(view_str);
-	if (catch parsed_view)
-	{
-		detail.appendf("invalid view `%s`: expected quad, iso, front, back, right, left, top, ring, or strip", view_str);
-		return TOOL_BAD_ARGS~;
-	}
-	PreviewChannel? parsed_channel = preview::parse_channel(channel_str);
-	if (catch parsed_channel)
-	{
-		detail.appendf("invalid channel `%s`: expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, or thickness", channel_str);
-		return TOOL_BAD_ARGS~;
-	}
-	if (bake_res < 0)
-	{
-		detail.append_string("`bake_res` must be a non-negative integer");
-		return TOOL_BAD_ARGS~;
-	}
-	if (lods < 0 || lods > (int)tex::MAX_LOD_LEVELS)
-	{
-		detail.appendf("`lods` must be an integer in 0..%d", tex::MAX_LOD_LEVELS);
-		return TOOL_BAD_ARGS~;
-	}
-	if (!math::is_finite(lod_ratio) || lod_ratio < tex::MIN_LOD_RATIO || lod_ratio > tex::MAX_LOD_RATIO)
-	{
-		detail.appendf("`lod_ratio` must be a number in %.2f..%.2f", tex::MIN_LOD_RATIO, tex::MAX_LOD_RATIO);
-		return TOOL_BAD_ARGS~;
-	}
-	if (ao_samples < 0)
-	{
-		detail.append_string("`ao_samples` must be a non-negative integer");
-		return TOOL_BAD_ARGS~;
-	}
-	if (!math::is_finite(ao_in_albedo) || ao_in_albedo < 0.0 || ao_in_albedo > 1.0)
-	{
-		detail.append_string("`ao_in_albedo` must be a number in 0..1");
-		return TOOL_BAD_ARGS~;
-	}
-	if (!math::is_finite(edge_width) || edge_width < 0.0)
-	{
-		detail.append_string("`edge_width` must be a non-negative number");
-		return TOOL_BAD_ARGS~;
-	}
-
-	tex::TexProgram override_prog;
-	bool has_override = false;
-	defer if (has_override) override_prog.free();
-	if (preset_str.len > 0)
-	{
-		tex::PresetKind? pk = tex::parse_preset(preset_str);
-		if (catch pk)
-		{
-			detail.appendf("unknown preset `%s`", preset_str);
-			return TOOL_BAD_ARGS~;
-		}
-		override_prog = tex::tex_program_from_preset(tex::default_preset_params(pk), mem);
-		has_override = true;
-	}
+	ExportBakeArgs eb = parse_export_bake_args(args, detail)!;
+	defer eb.free();
 
 	String resolved_path = resolve_write_path(host, raw_path, tmem, detail)!;
 	String resolved_preview = "";
@@ -1604,99 +1508,26 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 		resolved_preview = resolve_write_path(host, preview_path_raw, tmem, detail)!;
 	}
 	String resolved_maps_dir = "";
-	if (maps_dir_raw.len > 0)
+	if (eb.maps_dir_raw.len > 0)
 	{
-		resolved_maps_dir = resolve_write_path(host, maps_dir_raw, tmem, detail)!;
+		resolved_maps_dir = resolve_write_path(host, eb.maps_dir_raw, tmem, detail, allow_root: true)!;
 	}
 
-	uint actual_baked_res = 0;
-	tex::BakedScene baked;
-	bool has_baked = false;
-	defer if (has_baked) baked.free();
-
-	bool need_bake = (bake_res > 0)
-		|| single_atlas
-		|| (resolved_maps_dir.len > 0)
-		|| has_override
-		|| host.evaluator.scene.has_bake_sources()
-		|| (resolved_preview.len > 0 && parsed_channel != SHADED && parsed_channel != CLAY);
-	if (need_bake)
-	{
-		uint eff_res = bake_res > 0 ? (uint)bake_res : ((single_atlas || host.evaluator.scene.has_bake_sources()) ? tex::DEFAULT_BAKE_RES : 256);
-		actual_baked_res = math::clamp(eff_res, tex::MIN_BAKE_RES, tex::MAX_BAKE_RES);
-		tex::SceneBakeOptions bake_opts = {
-			.bake = {
-				.res = actual_baked_res,
-				.ao_samples = ao_samples > 0 ? (uint)ao_samples : 0,
-				.disable_ao = (ao_samples == 0),
-				.edge_width = (float)edge_width,
-			},
-			.synth = {
-				.ao_in_albedo = (float)ao_in_albedo,
-			},
-			.part_name = part_name,
-			.merge_all = merge,
-			.override_shader = has_override ? &override_prog : null,
-			.cull_hidden = cull_hidden,
-			.single_atlas = single_atlas,
-			.lods = (uint)lods,
-			.lod_ratio = lod_ratio,
-		};
-		tex::BakedScene? b_res = tex::bake_scene(
-			&host.evaluator.scene,
-			&host.evaluator.tex_programs,
-			bake_opts,
-			&host.evaluator.bake_cache,
-			mem
-		);
-		if (catch err = b_res)
-		{
-			detail.appendf("bake failed: %s", err);
-			return TOOL_FAILED~;
-		}
-		baked = b_res;
-		has_baked = true;
-	}
-	else if (tex::scene_has_direct_textures(&host.evaluator.scene, &host.evaluator.tex_programs, part_name))
-	{
-		tex::BakedScene? d_res = tex::build_direct_scene(
-			&host.evaluator.scene,
-			&host.evaluator.tex_programs,
-			{
-				.part_name = part_name,
-				.merge_all = merge,
-				.cull_hidden = cull_hidden,
-				.lods = (uint)lods,
-				.lod_ratio = lod_ratio,
-			},
-			mem
-		);
-		if (catch err = d_res)
-		{
-			detail.appendf("direct texture setup failed: %s", err);
-			return TOOL_FAILED~;
-		}
-		baked = d_res;
-		has_baked = true;
-	}
+	PreparedTextures prep = prepare_baked_or_direct_scene(
+		host.evaluator,
+		&eb,
+		part_name,
+		eb.merge,
+		resolved_preview.len > 0,
+		resolved_maps_dir.len > 0,
+		detail
+	)!;
+	defer prep.free();
 
 	GlbExportStats? stats = glb::export_glb(
 		&host.evaluator.scene,
 		resolved_path,
-		{
-			.part_name = part_name,
-			.merge_all = merge,
-			.baked = has_baked ? &baked : null,
-			.collider_mode = parsed_collider,
-			.texture_format = parsed_textures,
-			.ktx_quality = ktx_quality,
-			.cull_hidden = cull_hidden,
-			.quantize = quantize,
-			.lods = (uint)lods,
-			.lod_ratio = lod_ratio,
-			.disable_ktx_passthrough = (textures_explicit && parsed_textures == PNG),
-			.batch_flat = batch_flat,
-		}
+		make_glb_export_options(&eb, &prep, part_name)
 	);
 	if (catch err = stats)
 	{
@@ -1711,22 +1542,16 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 		bool has_preview_culled = false;
 		defer if (has_preview_culled) preview_culled.free();
 
-		if (cull_hidden && !has_baked)
+		if (eb.cull_hidden && !prep.has_baked)
 		{
-			preview_culled = host.evaluator.scene.clone(mem);
+			preview_culled = cull_scene_for_preview(&host.evaluator.scene);
 			has_preview_culled = true;
-			foreach (i, &p : preview_culled.parts)
-			{
-				if (p.hidden || p.mesh.faces.len() == 0) continue;
-				(void)mesh::cull_scene_part_contacts(&host.evaluator.scene, i, &p.mesh);
-			}
 			preview_scene = &preview_culled;
 		}
 
-		preview_opts.view = parsed_view;
+		preview::PreviewOptions preview_opts = eb.preview_opts;
 		preview_opts.part_name = part_name;
-		preview_opts.baked = has_baked ? &baked : null;
-		preview_opts.channel = parsed_channel;
+		preview_opts.baked = prep.has_baked ? &prep.baked : null;
 
 		if (catch err = preview::render_scene_to_file(
 			preview_scene,
@@ -1734,14 +1559,19 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 			preview_opts
 		))
 		{
+			if (err == preview::RENDER_INVALID_FOCUS)
+			{
+				detail.appendf("invalid focus `%s`", preview_opts.focus);
+				return TOOL_BAD_ARGS~;
+			}
 			detail.appendf("preview render to `%s` failed: %s", resolved_preview, err);
 			return TOOL_FAILED~;
 		}
 	}
 
-	if (resolved_maps_dir.len > 0 && has_baked)
+	if (resolved_maps_dir.len > 0 && prep.has_baked)
 	{
-		if (catch err = tex::write_baked_scene_maps(&baked, resolved_maps_dir, &host.evaluator.scene))
+		if (catch err = tex::write_baked_scene_maps(&prep.baked, resolved_maps_dir, &host.evaluator.scene))
 		{
 			detail.appendf("writing PBR maps to `%s` failed: %s", resolved_maps_dir, err);
 			return TOOL_FAILED~;
@@ -1752,16 +1582,16 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 	out.init(tmem, 256);
 	out.append_string(`{"ok":true,`);
 	append_export_stats_fields(&out, resolved_path, stats);
-	if (has_baked)
+	if (prep.actual_baked_res > 0)
 	{
-		out.appendf(`,"baked_res":%d`, actual_baked_res);
+		out.appendf(`,"baked_res":%d`, prep.actual_baked_res);
 	}
 	if (resolved_preview.len > 0)
 	{
 		out.append_string(`,"preview_path":`);
 		append_json_string(&out, resolved_preview);
 	}
-	if (resolved_maps_dir.len > 0 && has_baked)
+	if (resolved_maps_dir.len > 0 && prep.has_baked)
 	{
 		out.append_string(`,"maps_dir":`);
 		append_json_string(&out, resolved_maps_dir);
@@ -1779,12 +1609,7 @@ fn String? tool_tx(Object* args, void* user_data, DString* detail) @private => @
 		return TOOL_BAD_ARGS~;
 	}
 
-	String? action = args.get_string("action");
-	if (catch action)
-	{
-		detail.append_string("tx requires an `action` string (checkpoint, rollback, undo, or reset)");
-		return TOOL_BAD_ARGS~;
-	}
+	String action = args.get_string("action") ?? "";
 	if (action.len == 0)
 	{
 		detail.append_string("tx requires an `action` string (checkpoint, rollback, undo, or reset)");

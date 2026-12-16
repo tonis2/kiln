@@ -60,11 +60,28 @@ struct VertPlan @local
 	sz wedge_start;       // start index in `wedge_disps` (2 for k==1, k for k>=2)
 }
 
-fn ulong bevel_edge_key(uint a, uint b) @local @inline
+struct BevelPlan @local
 {
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
+	PolyMesh* m;
+	int segs;
+	Vec3d[] fnormals;
+	List {BevelEdge} edges;
+	uint[] corner_next_edge;
+	uint[] corner_prev_edge;
+	sz[] corner_face;
+	sz[] vert_corner_head;
+	sz[] vert_corner_count;
+	sz[] corner_next_at_vert;
+	VertPlan[] vplans;
+	List {FanSpoke} fan_spokes;
+	sz active_sel;
+	List {sz} vert_sel_spokes;
+	List {Vec3d} wedge_disps;
+	double w_eff;
+	List {uint} arc_verts;
+	sz[] repl_start;
+	sz[] repl_len;
+	List {uint} repl_verts;
 }
 
 fn Vec3d bevel_quad_bezier(Vec3d p0, Vec3d ctrl, Vec3d p1, double t) @local @inline
@@ -260,11 +277,7 @@ fn void bevel_emit_corner_tri_patch(
 	Vec3d v_ctrl1,
 	Vec3d v_ctrl2,
 	int segs,
-	MatId mat,
-	FaceSmoothMode smooth_mode,
-	float smooth_angle_deg,
-	float uv_weight,
-	RegionId region_id) @local
+	FaceStyle style) @local
 {
 	// Boundary arcs in CCW order:
 	//   arc1: A -> B (j == 0, i = 0..segs)
@@ -308,10 +321,10 @@ fn void bevel_emit_corner_tri_patch(
 	{
 		for (int i = 0; i + j < segs; i++)
 		{
-			out.add_face({ grid[i][j], grid[i + 1][j], grid[i][j + 1] }, mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
+			add_styled_face(out, { grid[i][j], grid[i + 1][j], grid[i][j + 1] }, style);
 			if (i + j + 2 <= segs)
 			{
-				out.add_face({ grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1] }, mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
+				add_styled_face(out, { grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1] }, style);
 			}
 		}
 	}
@@ -324,11 +337,7 @@ fn void bevel_emit_corner_ngon_patch(
 	Vec3d[] corner_pts,
 	Vec3d[] edge_ctrls,
 	int segs,
-	MatId mat,
-	FaceSmoothMode smooth_mode,
-	float smooth_angle_deg,
-	float uv_weight,
-	RegionId region_id) @local
+	FaceStyle style) @local
 {
 	sz n = ring0.len;
 	sz k = corner_pts.len;
@@ -355,7 +364,7 @@ fn void bevel_emit_corner_ngon_patch(
 		for (sz i = 0; i < n; i++)
 		{
 			sz next = (i + 1) % n;
-			out.add_face({ center_id, ring0[i], ring0[next] }, mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
+			add_styled_face(out, { center_id, ring0[i], ring0[next] }, style);
 		}
 		return;
 	}
@@ -377,7 +386,7 @@ fn void bevel_emit_corner_ngon_patch(
 		for (sz i = 0; i < n; i++)
 		{
 			sz next = (i + 1) % n;
-			out.add_face({ prev_ring[i], prev_ring[next], cur_ring[next], cur_ring[i] }, mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
+			add_styled_face(out, { prev_ring[i], prev_ring[next], cur_ring[next], cur_ring[i] }, style);
 		}
 		for (sz i = 0; i < n; i++) prev_ring[i] = cur_ring[i];
 	}
@@ -385,40 +394,35 @@ fn void bevel_emit_corner_ngon_patch(
 	for (sz i = 0; i < n; i++)
 	{
 		sz next = (i + 1) % n;
-		out.add_face({ center_id, prev_ring[i], prev_ring[next] }, mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
+		add_styled_face(out, { center_id, prev_ring[i], prev_ring[next] }, style);
 	}
 }
 
-fn PolyMesh bevel_edges_impl(
-	PolyMesh* m,
-	EdgeSelector sel,
-	double width,
-	int segs,
-	Allocator allocator) @local => @pool()
+// Build undirected edge table, half-edge incidence counts, and per-corner edge/vertex links.
+fn bool bevel_build_topology(BevelPlan* plan, List {UndirectedEdge}* sel_edges) @local
 {
+	PolyMesh* m = plan.m;
 	sz vert_count = m.verts.len();
 	sz face_count = m.faces.len();
 	sz total_corners = m.face_verts.len();
 
-	List {UndirectedEdge} sel_edges = select_edges(m, sel, tmem);
-	if (sel_edges.len() == 0) return m.clone(allocator);
+	plan.fnormals = alloc::new_array(tmem, Vec3d, face_count);
+	for (sz fi = 0; fi < face_count; fi++) plan.fnormals[fi] = m.face_normal(fi);
 
-	// Build full undirected edge table with directed half-edge sides and per-corner links.
-	Vec3d[] fnormals = alloc::new_array(tmem, Vec3d, face_count);
-	for (sz fi = 0; fi < face_count; fi++) fnormals[fi] = m.face_normal(fi);
-
-	List {BevelEdge} edges;
-	edges.tinit(total_corners / 2 + 16);
+	plan.edges.tinit(total_corners / 2 + 16);
 	HashMap {ulong, uint} edge_map;
 	edge_map.tinit(total_corners + 16);
 
-	uint[] corner_next_edge = alloc::new_array(tmem, uint, total_corners);
-	uint[] corner_prev_edge = alloc::new_array(tmem, uint, total_corners);
-	sz[] corner_face = alloc::new_array(tmem, sz, total_corners);
-	sz[] vert_corner_head = alloc::new_array(tmem, sz, vert_count);
-	sz[] vert_corner_count = alloc::new_array(tmem, sz, vert_count);
-	sz[] corner_next_at_vert = alloc::new_array(tmem, sz, total_corners);
-	foreach (&h : vert_corner_head) *h = -1;
+	plan.corner_next_edge = alloc::new_array(tmem, uint, total_corners);
+	plan.corner_prev_edge = alloc::new_array(tmem, uint, total_corners);
+	foreach (&ei : plan.corner_next_edge) *ei = uint::max;
+	foreach (&ei : plan.corner_prev_edge) *ei = uint::max;
+
+	plan.corner_face = alloc::new_array(tmem, sz, total_corners);
+	plan.vert_corner_head = alloc::new_array(tmem, sz, vert_count);
+	plan.vert_corner_count = alloc::new_array(tmem, sz, vert_count);
+	plan.corner_next_at_vert = alloc::new_array(tmem, sz, total_corners);
+	foreach (&h : plan.vert_corner_head) *h = -1;
 
 	for (sz fi = 0; fi < face_count; fi++)
 	{
@@ -432,15 +436,15 @@ fn PolyMesh bevel_edges_impl(
 			uint a = loop[ci];
 			uint b = loop[(ci + 1) % f.count];
 
-			corner_face[slot] = fi;
-			corner_next_at_vert[slot] = vert_corner_head[a];
-			vert_corner_head[a] = slot;
-			vert_corner_count[a]++;
+			plan.corner_face[slot] = fi;
+			plan.corner_next_at_vert[slot] = plan.vert_corner_head[a];
+			plan.vert_corner_head[a] = slot;
+			plan.vert_corner_count[a]++;
 
 			if (a == b) continue;
 			uint lo = a < b ? a : b;
 			uint hi = a < b ? b : a;
-			ulong key = bevel_edge_key(lo, hi);
+			ulong key = undirected_edge_key(lo, hi);
 
 			uint ei;
 			if (try existing = edge_map[key])
@@ -449,8 +453,8 @@ fn PolyMesh bevel_edges_impl(
 			}
 			else
 			{
-				ei = (uint)edges.len();
-				edges.push({
+				ei = (uint)plan.edges.len();
+				plan.edges.push({
 					.v0 = lo,
 					.v1 = hi,
 					.face_left = -1,
@@ -460,7 +464,7 @@ fn PolyMesh bevel_edges_impl(
 				edge_map[key] = ei;
 			}
 
-			BevelEdge* e = &edges[ei];
+			BevelEdge* e = &plan.edges[ei];
 			if (a == lo)
 			{
 				if (e.fwd_count == 0) e.face_left = fi;
@@ -472,30 +476,39 @@ fn PolyMesh bevel_edges_impl(
 				e.rev_count++;
 			}
 
-			corner_next_edge[slot] = ei;
+			plan.corner_next_edge[slot] = ei;
 			sz next_slot = f.start + (ci + 1) % f.count;
-			corner_prev_edge[next_slot] = ei;
+			plan.corner_prev_edge[next_slot] = ei;
 		}
 	}
 
-	foreach (&e : edges)
+	if (plan.edges.len() == 0) return false;
+
+	foreach (&e : plan.edges)
 	{
 		e.manifold = e.fwd_count == 1 && e.rev_count == 1 && e.face_left != e.face_right;
 	}
 
-	foreach (se : sel_edges)
+	foreach (se : *sel_edges)
 	{
-		ulong key = bevel_edge_key(se.a, se.b);
+		ulong key = undirected_edge_key(se.a, se.b);
 		if (try ei = edge_map[key])
 		{
-			if (edges[ei].manifold) edges[ei].selected = true;
+			if (plan.edges[ei].manifold) plan.edges[ei].selected = true;
 		}
 	}
+	return true;
+}
 
-	// Build ordered CCW cyclic fan of spokes and faces around every vertex.
-	VertPlan[] vplans = alloc::new_array(tmem, VertPlan, vert_count);
-	List {FanSpoke} fan_spokes;
-	fan_spokes.tinit(total_corners + 8);
+// Build ordered CCW cyclic fans around every vertex and keep only edges with two closed manifold endpoints.
+fn bool bevel_build_vertex_fans(BevelPlan* plan) @local
+{
+	PolyMesh* m = plan.m;
+	sz vert_count = m.verts.len();
+	sz total_corners = m.face_verts.len();
+
+	plan.vplans = alloc::new_array(tmem, VertPlan, vert_count);
+	plan.fan_spokes.tinit(total_corners + 8);
 	List {sz} local_corners;
 	local_corners.tinit(16);
 	List {bool} local_visited;
@@ -503,18 +516,18 @@ fn PolyMesh bevel_edges_impl(
 
 	for (sz vi = 0; vi < vert_count; vi++)
 	{
-		sz deg = vert_corner_count[vi];
+		sz deg = plan.vert_corner_count[vi];
 		if (deg < 3) continue;
 
 		local_corners.clear();
 		local_visited.clear();
-		for (sz cur = vert_corner_head[vi]; cur >= 0; cur = corner_next_at_vert[cur])
+		for (sz cur = plan.vert_corner_head[vi]; cur >= 0; cur = plan.corner_next_at_vert[cur])
 		{
 			local_corners.push(cur);
 			local_visited.push(false);
 		}
 
-		sz start_pos = fan_spokes.len();
+		sz start_pos = plan.fan_spokes.len();
 		sz cur_local = 0;
 		bool ok = true;
 
@@ -528,10 +541,15 @@ fn PolyMesh bevel_edges_impl(
 			local_visited[cur_local] = true;
 
 			sz slot = local_corners[cur_local];
-			uint out_ei = corner_next_edge[slot];
-			uint in_ei = corner_prev_edge[slot];
-			BevelEdge out_e = edges[out_ei];
-			BevelEdge in_e = edges[in_ei];
+			uint out_ei = plan.corner_next_edge[slot];
+			uint in_ei = plan.corner_prev_edge[slot];
+			if (out_ei == uint::max || in_ei == uint::max)
+			{
+				ok = false;
+				break;
+			}
+			BevelEdge out_e = plan.edges[out_ei];
+			BevelEdge in_e = plan.edges[in_ei];
 			if (!out_e.manifold || !in_e.manifold)
 			{
 				ok = false;
@@ -539,10 +557,10 @@ fn PolyMesh bevel_edges_impl(
 			}
 
 			uint nb = out_e.v0 == (uint)vi ? out_e.v1 : out_e.v0;
-			fan_spokes.push({
+			plan.fan_spokes.push({
 				.edge_idx = out_ei,
 				.nb = nb,
-				.face_ccw = corner_face[slot],
+				.face_ccw = plan.corner_face[slot],
 				.corner_ccw = slot,
 			});
 
@@ -552,7 +570,7 @@ fn PolyMesh bevel_edges_impl(
 			for (sz j = 0; j < deg; j++)
 			{
 				sz cand = local_corners[j];
-				if (corner_face[cand] == next_face && corner_next_edge[cand] == in_ei)
+				if (plan.corner_face[cand] == next_face && plan.corner_next_edge[cand] == in_ei)
 				{
 					next_local = j;
 					break;
@@ -568,36 +586,43 @@ fn PolyMesh bevel_edges_impl(
 
 		if (ok && cur_local == 0)
 		{
-			vplans[vi].fan_start = start_pos;
-			vplans[vi].fan_deg = deg;
-			vplans[vi].closed = true;
+			plan.vplans[vi].fan_start = start_pos;
+			plan.vplans[vi].fan_deg = deg;
+			plan.vplans[vi].closed = true;
 		}
 		else
 		{
 			// Discard partial fan entries for non-closed or non-manifold vertices.
-			while (fan_spokes.len() > start_pos) (void)fan_spokes.pop();
+			while (plan.fan_spokes.len() > start_pos) (void)plan.fan_spokes.pop();
 		}
 	}
 
-	// Only bevel manifold edges whose both endpoints have closed 2-manifold fans.
 	sz active_sel = 0;
-	foreach (&e : edges)
+	foreach (&e : plan.edges)
 	{
 		if (!e.selected) continue;
-		if (!vplans[e.v0].closed || !vplans[e.v1].closed)
+		if (!plan.vplans[e.v0].closed || !plan.vplans[e.v1].closed)
 		{
 			e.selected = false;
 			continue;
 		}
 		active_sel++;
 	}
-	if (active_sel == 0) return m.clone(allocator);
+	plan.active_sel = active_sel;
+	return active_sel > 0;
+}
 
-	// Pass 1: plan per-vertex selected spokes, wedge unit-width displacements, and per-corner rates.
-	List {sz} vert_sel_spokes;
-	vert_sel_spokes.tinit(active_sel * 2 + 8);
-	List {Vec3d} wedge_disps;
-	wedge_disps.tinit(active_sel * 2 + 8);
+// Compute unit-width per-wedge displacements and clamp `plan.w_eff` uniformly to prevent inversion.
+fn bool bevel_plan_and_clamp(BevelPlan* plan, double width) @local
+{
+	PolyMesh* m = plan.m;
+	int segs = plan.segs;
+	sz vert_count = m.verts.len();
+	sz face_count = m.faces.len();
+	sz total_corners = m.face_verts.len();
+
+	plan.vert_sel_spokes.tinit(plan.active_sel * 2 + 8);
+	plan.wedge_disps.tinit(plan.active_sel * 2 + 8);
 
 	Vec3d[] corner_disp_start = alloc::new_array(tmem, Vec3d, total_corners);
 	Vec3d[] corner_disp_end = alloc::new_array(tmem, Vec3d, total_corners);
@@ -605,21 +630,21 @@ fn PolyMesh bevel_edges_impl(
 
 	for (sz vi = 0; vi < vert_count; vi++)
 	{
-		VertPlan* vp = &vplans[vi];
+		VertPlan* vp = &plan.vplans[vi];
 		if (!vp.closed) continue;
 
-		FanSpoke[] fan = fan_spokes.array_view()[vp.fan_start : vp.fan_deg];
-		vp.sel_start = vert_sel_spokes.len();
+		FanSpoke[] fan = plan.fan_spokes.array_view()[vp.fan_start : vp.fan_deg];
+		vp.sel_start = plan.vert_sel_spokes.len();
 		for (sz i = 0; i < vp.fan_deg; i++)
 		{
-			if (edges[fan[i].edge_idx].selected) vert_sel_spokes.push(i);
+			if (plan.edges[fan[i].edge_idx].selected) plan.vert_sel_spokes.push(i);
 		}
-		sz k = vert_sel_spokes.len() - vp.sel_start;
+		sz k = plan.vert_sel_spokes.len() - vp.sel_start;
 		vp.sel_count = k;
 		if (k == 0) continue;
 
-		vp.wedge_start = wedge_disps.len();
-		sz[] sel_idx = vert_sel_spokes.array_view()[vp.sel_start : k];
+		vp.wedge_start = plan.wedge_disps.len();
+		sz[] sel_idx = plan.vert_sel_spokes.array_view()[vp.sel_start : k];
 
 		if (k == 1)
 		{
@@ -630,11 +655,11 @@ fn PolyMesh bevel_edges_impl(
 
 			double rate_cw = 0.0;
 			double len_cw = 0.0;
-			Vec3d u_cw = bevel_slide_disp(m, fnormals, (uint)vi, fan[s0].nb, fan[s_prev].nb, fan[s_prev].face_ccw, false, &rate_cw, &len_cw);
+			Vec3d u_cw = bevel_slide_disp(m, plan.fnormals, (uint)vi, fan[s0].nb, fan[s_prev].nb, fan[s_prev].face_ccw, false, &rate_cw, &len_cw);
 
 			double rate_ccw = 0.0;
 			double len_ccw = 0.0;
-			Vec3d u_ccw = bevel_slide_disp(m, fnormals, (uint)vi, fan[s0].nb, fan[s_next].nb, fan[s0].face_ccw, true, &rate_ccw, &len_ccw);
+			Vec3d u_ccw = bevel_slide_disp(m, plan.fnormals, (uint)vi, fan[s0].nb, fan[s_next].nb, fan[s0].face_ccw, true, &rate_ccw, &len_ccw);
 
 			if (rate_cw > 1e-12 && len_cw > 1e-15)
 			{
@@ -647,8 +672,8 @@ fn PolyMesh bevel_edges_impl(
 				if (lim < w_eff) w_eff = lim;
 			}
 
-			wedge_disps.push(u_cw);
-			wedge_disps.push(u_ccw);
+			plan.wedge_disps.push(u_cw);
+			plan.wedge_disps.push(u_ccw);
 
 			sz cw_slot = fan[s_prev].corner_ccw;
 			corner_disp_start[cw_slot] = u_cw;
@@ -679,8 +704,8 @@ fn PolyMesh bevel_edges_impl(
 			{
 				sz s_start = sel_idx[wi];
 				sz s_end = sel_idx[(wi + 1) % k];
-				Vec3d u = bevel_wedge_disp(m, fnormals, (uint)vi, fan, s_start, s_end, &w_eff);
-				wedge_disps.push(u);
+				Vec3d u = bevel_wedge_disp(m, plan.fnormals, (uint)vi, fan, s_start, s_end, &w_eff);
+				plan.wedge_disps.push(u);
 
 				sz deg = vp.fan_deg;
 				sz count = (s_end - s_start + deg) % deg;
@@ -695,14 +720,14 @@ fn PolyMesh bevel_edges_impl(
 			// Record axial edge consumption rates for k >= 3 Bezier control point projection.
 			if (k >= 3)
 			{
-				Vec3d[] w_slice = wedge_disps.array_view()[vp.wedge_start : k];
+				Vec3d[] w_slice = plan.wedge_disps.array_view()[vp.wedge_start : k];
 				for (sz wi = 0; wi < k; wi++)
 				{
 					FanSpoke sp = fan[sel_idx[wi]];
 					Vec3d u_mid = (w_slice[(wi + k - 1) % k] + w_slice[wi]) * 0.5;
 					Vec3d e_dir = bevel_edge_unit_dir(m, (uint)vi, sp.nb);
 					double proj_rate = u_mid.dot(e_dir);
-					BevelEdge* e = &edges[sp.edge_idx];
+					BevelEdge* e = &plan.edges[sp.edge_idx];
 					if (e.v0 == (uint)vi)
 					{
 						e.proj0_rate = proj_rate;
@@ -716,7 +741,7 @@ fn PolyMesh bevel_edges_impl(
 		}
 	}
 
-	// Pass 2: uniform width clamp guaranteeing no face edge or bevel strip ever inverts.
+	// Uniform width clamp guaranteeing no face edge or bevel strip ever inverts.
 	for (sz fi = 0; fi < face_count; fi++)
 	{
 		Face f = m.faces[fi];
@@ -738,7 +763,7 @@ fn PolyMesh bevel_edges_impl(
 		}
 	}
 
-	foreach (e : edges)
+	foreach (e : plan.edges)
 	{
 		if (!e.selected) continue;
 		double total_proj = math::max(e.proj0_rate, 0.0) + math::max(e.proj1_rate, 0.0);
@@ -750,22 +775,23 @@ fn PolyMesh bevel_edges_impl(
 		if (lim < w_eff) w_eff = lim;
 	}
 
-	if (w_eff <= 1e-15) return m.clone(allocator);
+	plan.w_eff = w_eff;
+	return w_eff > 1e-15;
+}
 
-	// Pass 3: emit vertices, build shared edge arcs, record face corner replacements, and emit corner patches.
-	PolyMesh out;
-	out.init(allocator);
-	out.smooth_shading = m.smooth_shading;
-	out.smooth_angle_deg = m.smooth_angle_deg;
-	out.pivot = m.pivot;
-	out.copy_regions_from(m);
+// Emit output vertices, shared edge arcs, corner replacements, and valence >= 3 corner patches.
+fn void bevel_emit_vertices(BevelPlan* plan, PolyMesh* out) @local
+{
+	PolyMesh* m = plan.m;
+	int segs = plan.segs;
+	double w_eff = plan.w_eff;
+	sz vert_count = m.verts.len();
+	sz total_corners = m.face_verts.len();
 
-	List {uint} arc_verts;
-	arc_verts.tinit(active_sel * 2 * (sz)(segs + 1) + 16);
-	sz[] repl_start = alloc::new_array(tmem, sz, total_corners);
-	sz[] repl_len = alloc::new_array(tmem, sz, total_corners);
-	List {uint} repl_verts;
-	repl_verts.tinit(total_corners + active_sel * (sz)segs + 16);
+	plan.arc_verts.tinit(plan.active_sel * 2 * (sz)(segs + 1) + 16);
+	plan.repl_start = alloc::new_array(tmem, sz, total_corners);
+	plan.repl_len = alloc::new_array(tmem, sz, total_corners);
+	plan.repl_verts.tinit(total_corners + plan.active_sel * (sz)segs + 16);
 
 	uint[MAX_BEVEL_SEGS + 1] tmp_arc;
 	uint[MAX_BEVEL_SEGS + 1] tmp_arc_rev;
@@ -782,22 +808,22 @@ fn PolyMesh bevel_edges_impl(
 
 	for (sz vi = 0; vi < vert_count; vi++)
 	{
-		VertPlan vp = vplans[vi];
+		VertPlan vp = plan.vplans[vi];
 		Vec3d vpos = m.verts[vi];
 
 		if (!vp.closed || vp.sel_count == 0)
 		{
-			if (vert_corner_head[vi] < 0) continue;
+			if (plan.vert_corner_head[vi] < 0) continue;
 			uint vid = out.add_vert(vpos);
-			for (sz cur = vert_corner_head[vi]; cur >= 0; cur = corner_next_at_vert[cur])
+			for (sz cur = plan.vert_corner_head[vi]; cur >= 0; cur = plan.corner_next_at_vert[cur])
 			{
-				bevel_set_corner_single(cur, vid, repl_start, repl_len, &repl_verts);
+				bevel_set_corner_single(cur, vid, plan.repl_start, plan.repl_len, &plan.repl_verts);
 			}
 			continue;
 		}
 
-		FanSpoke[] fan = fan_spokes.array_view()[vp.fan_start : vp.fan_deg];
-		sz[] sel_idx = vert_sel_spokes.array_view()[vp.sel_start : vp.sel_count];
+		FanSpoke[] fan = plan.fan_spokes.array_view()[vp.fan_start : vp.fan_deg];
+		sz[] sel_idx = plan.vert_sel_spokes.array_view()[vp.sel_start : vp.sel_count];
 		sz k = vp.sel_count;
 		double inv_s = 1.0 / (double)segs;
 
@@ -806,8 +832,8 @@ fn PolyMesh bevel_edges_impl(
 			sz s0 = sel_idx[0];
 			sz deg = vp.fan_deg;
 			sz s_prev = (s0 + deg - 1) % deg;
-			Vec3d p_cw = vpos + w_eff * wedge_disps[vp.wedge_start];
-			Vec3d p_ccw = vpos + w_eff * wedge_disps[vp.wedge_start + 1];
+			Vec3d p_cw = vpos + w_eff * plan.wedge_disps[vp.wedge_start];
+			Vec3d p_ccw = vpos + w_eff * plan.wedge_disps[vp.wedge_start + 1];
 
 			tmp_arc[0] = out.add_vert(p_cw);
 			for (int s = 1; s < segs; s++)
@@ -816,9 +842,9 @@ fn PolyMesh bevel_edges_impl(
 			}
 			tmp_arc[segs] = out.add_vert(p_ccw);
 
-			bevel_store_edge_arc(&edges[fan[s0].edge_idx], (uint)vi, &arc_verts, tmp_arc[:segs + 1]);
-			bevel_set_corner_single(fan[s_prev].corner_ccw, tmp_arc[0], repl_start, repl_len, &repl_verts);
-			bevel_set_corner_single(fan[s0].corner_ccw, tmp_arc[segs], repl_start, repl_len, &repl_verts);
+			bevel_store_edge_arc(&plan.edges[fan[s0].edge_idx], (uint)vi, &plan.arc_verts, tmp_arc[:segs + 1]);
+			bevel_set_corner_single(fan[s_prev].corner_ccw, tmp_arc[0], plan.repl_start, plan.repl_len, &plan.repl_verts);
+			bevel_set_corner_single(fan[s0].corner_ccw, tmp_arc[segs], plan.repl_start, plan.repl_len, &plan.repl_verts);
 
 			sz unbev_count = deg - 2;
 			for (sz r = 0; r < unbev_count; r++)
@@ -826,14 +852,14 @@ fn PolyMesh bevel_edges_impl(
 				sz fi_r = (s0 + deg - 2 - r) % deg;
 				sz a0 = (r * (sz)segs) / unbev_count;
 				sz a1 = ((r + 1) * (sz)segs) / unbev_count;
-				bevel_set_corner_slice(fan[fi_r].corner_ccw, tmp_arc[a0..a1], repl_start, repl_len, &repl_verts);
+				bevel_set_corner_slice(fan[fi_r].corner_ccw, tmp_arc[a0..a1], plan.repl_start, plan.repl_len, &plan.repl_verts);
 			}
 		}
 		else if (k == 2)
 		{
 			// Wedge 0 lies CCW from sel[0] to sel[1]; Wedge 1 lies CCW from sel[1] to sel[0].
-			Vec3d p0 = vpos + w_eff * wedge_disps[vp.wedge_start];
-			Vec3d p1 = vpos + w_eff * wedge_disps[vp.wedge_start + 1];
+			Vec3d p0 = vpos + w_eff * plan.wedge_disps[vp.wedge_start];
+			Vec3d p1 = vpos + w_eff * plan.wedge_disps[vp.wedge_start + 1];
 
 			tmp_arc[0] = out.add_vert(p1);
 			for (int s = 1; s < segs; s++)
@@ -843,19 +869,19 @@ fn PolyMesh bevel_edges_impl(
 			tmp_arc[segs] = out.add_vert(p0);
 			for (int s = 0; s <= segs; s++) tmp_arc_rev[s] = tmp_arc[segs - s];
 
-			bevel_store_edge_arc(&edges[fan[sel_idx[0]].edge_idx], (uint)vi, &arc_verts, tmp_arc[:segs + 1]);
-			bevel_store_edge_arc(&edges[fan[sel_idx[1]].edge_idx], (uint)vi, &arc_verts, tmp_arc_rev[:segs + 1]);
+			bevel_store_edge_arc(&plan.edges[fan[sel_idx[0]].edge_idx], (uint)vi, &plan.arc_verts, tmp_arc[:segs + 1]);
+			bevel_store_edge_arc(&plan.edges[fan[sel_idx[1]].edge_idx], (uint)vi, &plan.arc_verts, tmp_arc_rev[:segs + 1]);
 
 			sz deg = vp.fan_deg;
 			sz count0 = (sel_idx[1] - sel_idx[0] + deg) % deg;
 			for (sz step = 0; step < count0; step++)
 			{
-				bevel_set_corner_single(fan[(sel_idx[0] + step) % deg].corner_ccw, tmp_arc[segs], repl_start, repl_len, &repl_verts);
+				bevel_set_corner_single(fan[(sel_idx[0] + step) % deg].corner_ccw, tmp_arc[segs], plan.repl_start, plan.repl_len, &plan.repl_verts);
 			}
 			sz count1 = (sel_idx[0] - sel_idx[1] + deg) % deg;
 			for (sz step = 0; step < count1; step++)
 			{
-				bevel_set_corner_single(fan[(sel_idx[1] + step) % deg].corner_ccw, tmp_arc[0], repl_start, repl_len, &repl_verts);
+				bevel_set_corner_single(fan[(sel_idx[1] + step) % deg].corner_ccw, tmp_arc[0], plan.repl_start, plan.repl_len, &plan.repl_verts);
 			}
 		}
 		else
@@ -869,7 +895,7 @@ fn PolyMesh bevel_edges_impl(
 			sz deg = vp.fan_deg;
 			for (sz wi = 0; wi < k; wi++)
 			{
-				Vec3d pw = vpos + w_eff * wedge_disps[vp.wedge_start + wi];
+				Vec3d pw = vpos + w_eff * plan.wedge_disps[vp.wedge_start + wi];
 				uint wid = out.add_vert(pw);
 				corner_wids.push(wid);
 				corner_wpts.push(pw);
@@ -879,7 +905,7 @@ fn PolyMesh bevel_edges_impl(
 				sz count = (s_end - s_start + deg) % deg;
 				for (sz step = 0; step < count; step++)
 				{
-					bevel_set_corner_single(fan[(s_start + step) % deg].corner_ccw, wid, repl_start, repl_len, &repl_verts);
+					bevel_set_corner_single(fan[(s_start + step) % deg].corner_ccw, wid, plan.repl_start, plan.repl_len, &plan.repl_verts);
 				}
 			}
 
@@ -905,50 +931,53 @@ fn PolyMesh bevel_edges_impl(
 				}
 				tmp_arc[segs] = id1;
 
-				sz arc_off = arc_verts.len();
-				bevel_store_edge_arc(&edges[sp.edge_idx], (uint)vi, &arc_verts, tmp_arc[:segs + 1]);
+				sz arc_off = plan.arc_verts.len();
+				bevel_store_edge_arc(&plan.edges[sp.edge_idx], (uint)vi, &plan.arc_verts, tmp_arc[:segs + 1]);
 				corner_arc_offsets.push(arc_off);
 			}
 
-			Face cf = m.faces[fan[sel_idx[0]].face_ccw];
+			FaceStyle cf_style = face_style_of(m.faces[fan[sel_idx[0]].face_ccw]);
 			if (segs == 1)
 			{
-				out.add_face(corner_wids.array_view(), cf.material, cf.smooth_mode, cf.smooth_angle_deg, cf.uv_weight, cf.region_id);
+				add_styled_face(out, corner_wids.array_view(), cf_style);
 			}
 			else if (k == 3)
 			{
-				uint[] a0 = arc_verts.array_view()[corner_arc_offsets[0] : segs + 1];
-				uint[] a1 = arc_verts.array_view()[corner_arc_offsets[1] : segs + 1];
-				uint[] a2 = arc_verts.array_view()[corner_arc_offsets[2] : segs + 1];
+				uint[] a0 = plan.arc_verts.array_view()[corner_arc_offsets[0] : segs + 1];
+				uint[] a1 = plan.arc_verts.array_view()[corner_arc_offsets[1] : segs + 1];
+				uint[] a2 = plan.arc_verts.array_view()[corner_arc_offsets[2] : segs + 1];
 				bevel_emit_corner_tri_patch(
-					&out, a0, a1, a2,
+					out, a0, a1, a2,
 					corner_ectrls[0], corner_ectrls[1], corner_ectrls[2],
-					segs, cf.material, cf.smooth_mode, cf.smooth_angle_deg, cf.uv_weight, cf.region_id);
+					segs, cf_style);
 			}
 			else
 			{
 				ring0_buf.clear();
 				for (sz wi = 0; wi < k; wi++)
 				{
-					uint[] arc = arc_verts.array_view()[corner_arc_offsets[wi] : segs + 1];
+					uint[] arc = plan.arc_verts.array_view()[corner_arc_offsets[wi] : segs + 1];
 					ring0_buf.push_all(arc[:segs]);
 				}
 				bevel_emit_corner_ngon_patch(
-					&out,
+					out,
 					ring0_buf.array_view(),
 					corner_wpts.array_view(),
 					corner_ectrls.array_view(),
 					segs,
-					cf.material,
-					cf.smooth_mode,
-					cf.smooth_angle_deg,
-					cf.uv_weight,
-					cf.region_id);
+					cf_style);
 			}
 		}
 	}
+}
 
-	// Pass 4: emit updated original faces with their replaced corner vertex loops.
+// Emit updated original faces with replaced corner loops and quad strips along selected edges.
+fn void bevel_emit_faces(BevelPlan* plan, PolyMesh* out) @local
+{
+	PolyMesh* m = plan.m;
+	int segs = plan.segs;
+	sz face_count = m.faces.len();
+
 	List {uint} face_buf;
 	face_buf.tinit(32);
 	for (sz fi = 0; fi < face_count; fi++)
@@ -959,27 +988,46 @@ fn PolyMesh bevel_edges_impl(
 		for (sz ci = 0; ci < f.count; ci++)
 		{
 			sz slot = f.start + ci;
-			face_buf.push_all(repl_verts.array_view()[repl_start[slot] : repl_len[slot]]);
+			face_buf.push_all(plan.repl_verts.array_view()[plan.repl_start[slot] : plan.repl_len[slot]]);
 		}
 		if (face_buf.len() >= 3)
 		{
-			out.add_face(face_buf.array_view(), f.material, f.smooth_mode, f.smooth_angle_deg, f.uv_weight, f.region_id);
+			add_styled_face(out, face_buf.array_view(), face_style_of(f));
 		}
 	}
 
-	// Pass 5: emit bevel quad strips along every selected edge.
-	foreach (e : edges)
+	foreach (e : plan.edges)
 	{
 		if (!e.selected) continue;
-		uint[] a = arc_verts.array_view()[e.arc_v0_offset : segs + 1];
-		uint[] b = arc_verts.array_view()[e.arc_v1_offset : segs + 1];
-		Face pf = m.faces[e.primary_face];
+		uint[] a = plan.arc_verts.array_view()[e.arc_v0_offset : segs + 1];
+		uint[] b = plan.arc_verts.array_view()[e.arc_v1_offset : segs + 1];
+		FaceStyle pf_style = face_style_of(m.faces[e.primary_face]);
 		for (int s = 0; s < segs; s++)
 		{
-			out.add_face({ a[s], b[segs - s], b[segs - s - 1], a[s + 1] }, pf.material, pf.smooth_mode, pf.smooth_angle_deg, pf.uv_weight, pf.region_id);
+			add_styled_face(out, { a[s], b[segs - s], b[segs - s - 1], a[s + 1] }, pf_style);
 		}
 	}
+}
 
+fn PolyMesh bevel_edges_impl(
+	PolyMesh* m,
+	EdgeSelector sel,
+	double width,
+	int segs,
+	Allocator allocator) @local => @pool()
+{
+	List {UndirectedEdge} sel_edges = select_edges(m, sel, tmem);
+	if (sel_edges.len() == 0) return m.clone(allocator);
+
+	BevelPlan plan = { .m = m, .segs = segs };
+	if (!bevel_build_topology(&plan, &sel_edges)) return m.clone(allocator);
+	if (!bevel_build_vertex_fans(&plan)) return m.clone(allocator);
+	if (!bevel_plan_and_clamp(&plan, width)) return m.clone(allocator);
+
+	PolyMesh out;
+	out.init_like(m, allocator);
+	bevel_emit_vertices(&plan, &out);
+	bevel_emit_faces(&plan, &out);
 	return out;
 }
 

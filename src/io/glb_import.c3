@@ -26,18 +26,8 @@ const sz IMPORT_MAX_FACES = 200_000;
 <* Upper safety limit on scene-graph nodes visited during one import. *>
 const sz IMPORT_MAX_NODES = 4_096;
 
-<* Options controlling scale, welding, placement, region tags, material upsert, and node filtering. *>
-struct GlbImportOptions
-{
-	double scale;           // uniform import scale (`<= 0` defaults to `1.0`)
-	bool weld;              // default true: weld coincident split vertices for clean downstream ops
-	double weld_eps;        // default 1e-6 (when <= 0, use 1e-6)
-	bool center;            // center XZ bounding box around `X = 0, Z = 0`
-	bool ground;            // shift minimum Y to `0.0`
-	bool groups_as_tags;    // default true: map glTF node (or mesh) names to `RegionId` face tags
-	bool import_materials;  // default true: upsert glTF PBR material factors into `scene`
-	String node_name;       // empty = merge all visual nodes; non-empty = import matching node only
-}
+<* Alias of `MeshImportOptions` for binary/JSON glTF imports. *>
+alias GlbImportOptions = MeshImportOptions;
 
 constset GltfPrimMode : sz @local
 {
@@ -116,6 +106,12 @@ struct ImportNodeRef @local
 {
 	uint node_index;
 	uint mesh_index;
+}
+
+struct NodeStackItem @local
+{
+	uint node_idx;
+	bool in_match;
 }
 
 struct PrimSpec @local
@@ -324,26 +320,29 @@ fn Vec3d? read_position(GltfStream* stream, gltf::Accessor acc, sz i) @local
 
 fn Vec2f? read_uv(GltfStream* stream, gltf::Accessor acc, sz i) @local
 {
+	Vec2f uv;
 	switch (acc.data_type)
 	{
 		case FLOAT:
-			PackedVec2 uv = stream.@cast_buffer(acc, i, PackedVec2);
-			return { uv.u, uv.v };
+			PackedVec2 raw = stream.@cast_buffer(acc, i, PackedVec2);
+			uv = { raw.u, raw.v };
 		case ICHAR:
-			PackedI8Vec2 uv = stream.@cast_buffer(acc, i, PackedI8Vec2);
-			return { decode_snorm8(uv.u, acc.normalize), decode_snorm8(uv.v, acc.normalize) };
+			PackedI8Vec2 raw = stream.@cast_buffer(acc, i, PackedI8Vec2);
+			uv = { decode_snorm8(raw.u, acc.normalize), decode_snorm8(raw.v, acc.normalize) };
 		case CHAR:
-			PackedU8Vec2 uv = stream.@cast_buffer(acc, i, PackedU8Vec2);
-			return { decode_unorm8(uv.u, acc.normalize), decode_unorm8(uv.v, acc.normalize) };
+			PackedU8Vec2 raw = stream.@cast_buffer(acc, i, PackedU8Vec2);
+			uv = { decode_unorm8(raw.u, acc.normalize), decode_unorm8(raw.v, acc.normalize) };
 		case SHORT:
-			PackedI16Vec2 uv = stream.@cast_buffer(acc, i, PackedI16Vec2);
-			return { decode_snorm16(uv.u, acc.normalize), decode_snorm16(uv.v, acc.normalize) };
+			PackedI16Vec2 raw = stream.@cast_buffer(acc, i, PackedI16Vec2);
+			uv = { decode_snorm16(raw.u, acc.normalize), decode_snorm16(raw.v, acc.normalize) };
 		case USHORT:
-			PackedU16Vec2 uv = stream.@cast_buffer(acc, i, PackedU16Vec2);
-			return { decode_unorm16(uv.u, acc.normalize), decode_unorm16(uv.v, acc.normalize) };
+			PackedU16Vec2 raw = stream.@cast_buffer(acc, i, PackedU16Vec2);
+			uv = { decode_unorm16(raw.u, acc.normalize), decode_unorm16(raw.v, acc.normalize) };
 		case UINT:
 			return IMPORT_OPEN_FAILED~;
 	}
+	if (!math::is_finite(uv.x) || !math::is_finite(uv.y)) return IMPORT_OPEN_FAILED~;
+	return uv;
 }
 
 fn PrimSpec? inspect_primitive(GltfStream* stream, gltf::Primitive* prim) @local
@@ -436,44 +435,38 @@ fn void? collect_target_nodes(
 	if (stream.gltf.scenes.len() > 0)
 	{
 		gltf::Scene* def_scene = stream.gltf.scenes.get_ref(0);
-		List {uint} stack;
+		List {NodeStackItem} stack;
 		stack.tinit(node_count);
-		List {bool} stack_matched;
-		stack_matched.tinit(node_count);
 		bool[] visited = alloc::new_array(tmem, bool, node_count);
 
 		for (sz i = def_scene.nodes.len(); i > 0; i--)
 		{
-			stack.push(def_scene.nodes[i - 1]);
-			stack_matched.push(false);
+			stack.push({ .node_idx = def_scene.nodes[i - 1], .in_match = false });
 		}
 
-		while (stack.len() > 0)
+		while (try item = stack.pop())
 		{
-			uint node_idx = stack.pop()!!;
-			bool in_match = stack_matched.pop()!!;
-			if ((sz)node_idx >= node_count || visited[node_idx]) continue;
-			visited[node_idx] = true;
+			if ((sz)item.node_idx >= node_count || visited[item.node_idx]) continue;
+			visited[item.node_idx] = true;
 
 			visited_nodes++;
 			if (visited_nodes > IMPORT_MAX_NODES) return IMPORT_BUDGET_EXCEEDED~;
 
-			gltf::Node* node = stream.gltf.nodes.get_ref(node_idx);
+			gltf::Node* node = stream.gltf.nodes.get_ref(item.node_idx);
 			if (!filter_name && (!node.visible || is_helper_node_name(node.name))) continue;
 
-			bool matched = in_match || (filter_name && node.name == opts.node_name);
+			bool matched = item.in_match || (filter_name && node.name == opts.node_name);
 			if (node.mesh >= 0 && (sz)node.mesh < mesh_count)
 			{
 				if (!filter_name || matched)
 				{
-					targets.push({ .node_index = node_idx, .mesh_index = (uint)node.mesh });
+					targets.push({ .node_index = item.node_idx, .mesh_index = (uint)node.mesh });
 				}
 			}
 
 			for (sz i = node.children.len(); i > 0; i--)
 			{
-				stack.push(node.children[i - 1]);
-				stack_matched.push(matched);
+				stack.push({ .node_idx = node.children[i - 1], .in_match = matched });
 			}
 		}
 		return;
@@ -520,7 +513,9 @@ fn MatId resolve_import_material(
 			kmath::linear_to_srgb(m.emissiveFactor.y),
 			kmath::linear_to_srgb(m.emissiveFactor.z),
 		},
-		.emissive_strength = m.emissiveStrength > 0.0f ? m.emissiveStrength : 1.0f,
+		.emissive_strength = (math::is_finite(m.emissiveStrength) && m.emissiveStrength >= 0.0f)
+			? m.emissiveStrength
+			: 1.0f,
 		.double_sided = m.doubleSided,
 		.ior = 1.5f,
 		.has_ior = false,
@@ -843,7 +838,7 @@ fn mesh::PolyMesh? import_stream(
 fn mesh::PolyMesh? import_glb(
 	String path,
 	mesh::Scene* scene = null,
-	GlbImportOptions opts = { .scale = 1.0, .weld = true, .weld_eps = 1e-6, .groups_as_tags = true, .import_materials = true },
+	GlbImportOptions opts = default_mesh_import_options(),
 	Allocator allocator = mem
 )
 {

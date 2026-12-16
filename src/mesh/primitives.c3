@@ -42,13 +42,6 @@ fn Vec3d orient_from_y(Vec3d p, Axis axis) @local @inline
 	}
 }
 
-fn ulong ico_edge_key(uint a, uint b) @local @inline
-{
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
-}
-
 fn PolyMesh build_revolved_solid(double top_y, double bot_y, RingProfile[] rings, int segs, Axis axis, Allocator allocator) @local
 {
 	PolyMesh out;
@@ -182,7 +175,7 @@ fn PolyMesh? prim_sphere(double r, int segs = 24, int rings = 16, Allocator allo
 
 fn uint icosphere_midpoint(PolyMesh* out, HashMap {ulong, uint}* cache, uint a, uint b, double r) @local
 {
-	ulong key = ico_edge_key(a, b);
+	ulong key = undirected_edge_key(a, b);
 	if (try cached = (*cache)[key]) return cached;
 
 	Vec3d mid = (out.verts[a] + out.verts[b]) * 0.5;

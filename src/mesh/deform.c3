@@ -31,23 +31,6 @@ struct CurveFrame @local
 	Vec3d up;
 }
 
-fn ulong deform_edge_key(uint a, uint b) @local @inline
-{
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
-}
-
-fn double deform_axis_get(Vec3d v, Axis axis) @local @inline
-{
-	switch (axis)
-	{
-		case X: return v.x;
-		case Y: return v.y;
-		case Z: return v.z;
-	}
-}
-
 fn void deform_axis_set(Vec3d* v, Axis axis, double val) @local @inline
 {
 	switch (axis)
@@ -115,33 +98,11 @@ fn Vec3d deform_rodrigues(Vec3d v, Vec3d unit_axis, double rad) @local @inline
 	return v * c + unit_axis.cross(v) * s + unit_axis * (unit_axis.dot(v) * (1.0 - c));
 }
 
-fn double deform_signed_volume(PolyMesh* m) @local
-{
-	double vol6 = 0.0;
-	for (sz fi = 0; fi < m.faces.len(); fi++)
-	{
-		uint[] loop = m.face_indices(fi);
-		if (loop.len < 3) continue;
-		Vec3d v0 = m.verts[loop[0]];
-		for (sz k = 1; k + 1 < loop.len; k++)
-		{
-			Vec3d v1 = m.verts[loop[k]];
-			Vec3d v2 = m.verts[loop[k + 1]];
-			vol6 += v0.dot(v1.cross(v2));
-		}
-	}
-	return vol6 / 6.0;
-}
-
 // One pass of midpoint + face-centroid quad subdivision, preserving topology and attributes.
 fn PolyMesh subdivide_linear_once(PolyMesh* src, Allocator allocator) @local => @pool()
 {
 	PolyMesh out;
-	out.init(allocator);
-	out.smooth_shading = src.smooth_shading;
-	out.smooth_angle_deg = src.smooth_angle_deg;
-	out.pivot = src.pivot;
-	out.copy_regions_from(src);
+	out.init_like(src, allocator);
 
 	if (src.verts.len() == 0 || src.faces.len() == 0) return out;
 
@@ -184,7 +145,7 @@ fn PolyMesh subdivide_linear_once(PolyMesh* src, Allocator allocator) @local => 
 			uint vb = src.face_verts[f.start + (i + 1) % f.count];
 			centroid += src.verts[va];
 
-			ulong key = deform_edge_key(va, vb);
+			ulong key = undirected_edge_key(va, vb);
 			uint mid_idx;
 			if (try cached = edge_mid[key])
 			{
@@ -250,7 +211,7 @@ fn PolyMesh subdivide_linear_once(PolyMesh* src, Allocator allocator) @local => 
 			double w = entry.value;
 			if (w > 0.0 && a != b && a < src_nv && b < src_nv)
 			{
-				if (try mid = edge_mid[deform_edge_key(a, b)])
+				if (try mid = edge_mid[undirected_edge_key(a, b)])
 				{
 					out.set_edge_crease(a, mid, w);
 					out.set_edge_crease(mid, b, w);
@@ -327,18 +288,18 @@ fn PolyMesh? op_deform_bend(PolyMesh* m, Axis axis = Y, Axis bend_dir = X, doubl
 	if (math::abs(angle_deg) < 1e-7 || out.verts.len() == 0) return out;
 
 	Aabb3d box = out.aabb();
-	double span = deform_axis_get(box.max, axis) - deform_axis_get(box.min, axis);
+	double span = axis_coord(box.max, axis) - axis_coord(box.min, axis);
 	if (span <= 1e-12) return out;
 
 	Vec3d center = box.center();
-	double c_axis = deform_axis_get(center, axis);
-	double c_bend = deform_axis_get(center, bend_dir);
+	double c_axis = axis_coord(center, axis);
+	double c_bend = axis_coord(center, bend_dir);
 	double radius = span / kmath::deg_to_rad(angle_deg);
 
 	foreach (&v : out.verts)
 	{
-		double s = deform_axis_get(*v, axis) - c_axis;
-		double d = deform_axis_get(*v, bend_dir) - c_bend;
+		double s = axis_coord(*v, axis) - c_axis;
+		double d = axis_coord(*v, bend_dir) - c_bend;
 		double phi = s / radius;
 		double sin_half = math::sin(phi * 0.5);
 		double r_eff = radius - d;
@@ -370,8 +331,8 @@ fn PolyMesh? op_deform_twist(PolyMesh* m, Axis axis = Y, double angle_deg = 90.0
 	if (math::abs(angle_deg) < 1e-7 || out.verts.len() == 0) return out;
 
 	Aabb3d box = out.aabb();
-	double min_a = deform_axis_get(box.min, axis);
-	double span = deform_axis_get(box.max, axis) - min_a;
+	double min_a = axis_coord(box.min, axis);
+	double span = axis_coord(box.max, axis) - min_a;
 	if (span <= 1e-12) return out;
 
 	Vec3d center = box.center();
@@ -379,7 +340,7 @@ fn PolyMesh? op_deform_twist(PolyMesh* m, Axis axis = Y, double angle_deg = 90.0
 
 	foreach (&v : out.verts)
 	{
-		double t = (deform_axis_get(*v, axis) - min_a) / span;
+		double t = (axis_coord(*v, axis) - min_a) / span;
 		double rad = total_rad * (t - 0.5);
 		*v = center + deform_rotate_axis(*v - center, axis, rad);
 	}
@@ -407,14 +368,14 @@ fn PolyMesh? op_deform_taper(PolyMesh* m, Axis axis = Y, double factor = 0.5, in
 	if (out.verts.len() == 0) return out;
 
 	Aabb3d box = out.aabb();
-	double min_a = deform_axis_get(box.min, axis);
-	double span = deform_axis_get(box.max, axis) - min_a;
+	double min_a = axis_coord(box.min, axis);
+	double span = axis_coord(box.max, axis) - min_a;
 	if (span <= 1e-12) return out;
 
 	Vec3d center = box.center();
 	foreach (&v : out.verts)
 	{
-		double t = (deform_axis_get(*v, axis) - min_a) / span;
+		double t = (axis_coord(*v, axis) - min_a) / span;
 		double scale = 1.0 + (factor - 1.0) * t;
 		*v = deform_scale_perp(*v, center, axis, scale);
 	}
@@ -442,14 +403,14 @@ fn PolyMesh? op_deform_bulge(PolyMesh* m, Axis axis = Y, double amount = 0.25, i
 	if (out.verts.len() == 0) return out;
 
 	Aabb3d box = out.aabb();
-	double min_a = deform_axis_get(box.min, axis);
-	double span = deform_axis_get(box.max, axis) - min_a;
+	double min_a = axis_coord(box.min, axis);
+	double span = axis_coord(box.max, axis) - min_a;
 	if (span <= 1e-12) return out;
 
 	Vec3d center = box.center();
 	foreach (&v : out.verts)
 	{
-		double t = math::clamp((deform_axis_get(*v, axis) - min_a) / span, 0.0, 1.0);
+		double t = math::clamp((axis_coord(*v, axis) - min_a) / span, 0.0, 1.0);
 		double scale = 1.0 + amount * math::sin(math::PI * t);
 		*v = deform_scale_perp(*v, center, axis, scale);
 	}
@@ -481,7 +442,7 @@ fn PolyMesh? op_deform_lattice(PolyMesh* m, Vec3d[8] corners, int subdivs = 0, A
 	PolyMesh out = op_subdivide_linear(m, subdivs, allocator)!;
 	if (out.verts.len() == 0) return out;
 
-	double vol_before = deform_signed_volume(&out);
+	double vol_before = out.signed_volume();
 	Aabb3d box = out.aabb();
 	Vec3d size = box.size();
 
@@ -501,7 +462,7 @@ fn PolyMesh? op_deform_lattice(PolyMesh* m, Vec3d[8] corners, int subdivs = 0, A
 		*p = c0 * (1.0 - w) + c1 * w;
 	}
 
-	double vol_after = deform_signed_volume(&out);
+	double vol_after = out.signed_volume();
 	if (math::abs(vol_before) > 1e-12)
 	{
 		if (vol_before * vol_after < 0.0) out.flip_winding();
@@ -573,16 +534,23 @@ fn PolyMesh? op_deform_curve(PolyMesh* m, Vec3d[] path, Axis axis = Y, int subdi
 		if (!kmath::is_finite_vec3d(pt)) return INVALID_DEFORM_ARGS~;
 	}
 
-	// Validate non-zero total arc length before allocating output memory.
-	double total_check = 0.0;
+	// Validate non-zero deduplicated arc length before allocating output memory.
+	Vec3d last_kept = path[0];
+	double kept_len = 0.0;
+	sz kept_count = 1;
 	for (sz i = 1; i < path.len; i++)
 	{
-		Vec3d diff = path[i] - path[i - 1];
-		total_check += math::sqrt(diff.dot(diff));
+		Vec3d diff = path[i] - last_kept;
+		double seg_len = math::sqrt(diff.dot(diff));
+		if (seg_len <= 1e-12) continue;
+		kept_len += seg_len;
+		last_kept = path[i];
+		kept_count++;
 	}
-	if (total_check <= 1e-12) return INVALID_DEFORM_ARGS~;
+	if (kept_count < 2 || kept_len <= 1e-12) return INVALID_DEFORM_ARGS~;
 
 	PolyMesh out = op_subdivide_linear(m, subdivs, allocator)!;
+	defer catch out.free();
 	if (out.verts.len() == 0) return out;
 
 	@pool()
@@ -608,6 +576,7 @@ fn PolyMesh? op_deform_curve(PolyMesh* m, Vec3d[] path, Axis axis = Y, int subdi
 		}
 
 		sz n = pts.len();
+		if (n < 2 || acc_len <= 1e-12) return INVALID_DEFORM_ARGS~;
 		Vec3d[] seg_t = alloc::new_array(tmem, Vec3d, n - 1);
 		for (sz i = 0; i + 1 < n; i++)
 		{
@@ -661,8 +630,8 @@ fn PolyMesh? op_deform_curve(PolyMesh* m, Vec3d[] path, Axis axis = Y, int subdi
 
 		Aabb3d box = out.aabb();
 		Vec3d center = box.center();
-		double min_a = deform_axis_get(box.min, axis);
-		double span = deform_axis_get(box.max, axis) - min_a;
+		double min_a = axis_coord(box.min, axis);
+		double span = axis_coord(box.max, axis) - min_a;
 
 		Axis perp1;
 		Axis perp2;
@@ -670,7 +639,7 @@ fn PolyMesh? op_deform_curve(PolyMesh* m, Vec3d[] path, Axis axis = Y, int subdi
 
 		foreach (&v : out.verts)
 		{
-			double t = span > 1e-12 ? math::clamp((deform_axis_get(*v, axis) - min_a) / span, 0.0, 1.0) : 0.5;
+			double t = span > 1e-12 ? math::clamp((axis_coord(*v, axis) - min_a) / span, 0.0, 1.0) : 0.5;
 			double s = t * acc_len;
 
 			// Binary search for the segment containing arc length `s`.
@@ -694,8 +663,8 @@ fn PolyMesh? op_deform_curve(PolyMesh* m, Vec3d[] path, Axis axis = Y, int subdi
 			Vec3d pos = pts[lo] * (1.0 - alpha) + pts[lo + 1] * alpha;
 			CurveFrame frame = curve_sample_frame(frames, seg_t, lo, alpha, axis);
 
-			double d1 = deform_axis_get(*v - center, perp1);
-			double d2 = deform_axis_get(*v - center, perp2);
+			double d1 = axis_coord(*v - center, perp1);
+			double d2 = axis_coord(*v - center, perp2);
 			*v = pos + frame.right * d1 + frame.up * d2;
 		}
 	};
@@ -703,24 +672,24 @@ fn PolyMesh? op_deform_curve(PolyMesh* m, Vec3d[] path, Axis axis = Y, int subdi
 	return out;
 }
 
-fn double perlin_fade(double t) @private @inline
+fn double perlin_fade(double t) @local @inline
 {
 	return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
 
-fn double perlin_lerp(double a, double b, double t) @private @inline
+fn double perlin_lerp(double a, double b, double t) @local @inline
 {
 	return a + (b - a) * t;
 }
 
-fn ulong perlin_hash3(long ix, long iy, long iz, ulong seed_hash) @private @inline
+fn ulong perlin_hash3(long ix, long iy, long iz, ulong seed_hash) @local @inline
 {
 	ulong h = kmath::splitmix64(seed_hash ^ ((ulong)ix * 0x9e3779b97f4a7c15));
 	h = kmath::splitmix64(h ^ ((ulong)iy * 0xbf58476d1ce4e5b9));
 	return kmath::splitmix64(h ^ ((ulong)iz * 0x94d049bb133111eb));
 }
 
-fn double perlin_grad3(ulong hash, double x, double y, double z) @private @inline
+fn double perlin_grad3(ulong hash, double x, double y, double z) @local @inline
 {
 	switch ((int)(hash % 12))
 	{
@@ -739,7 +708,7 @@ fn double perlin_grad3(ulong hash, double x, double y, double z) @private @inlin
 	}
 }
 
-fn double perlin_noise3d(Vec3d p, ulong seed_hash) @private
+fn double perlin_noise3d(Vec3d p, ulong seed_hash) @local
 {
 	double fx = math::floor(p.x);
 	double fy = math::floor(p.y);
@@ -777,7 +746,7 @@ fn double perlin_noise3d(Vec3d p, ulong seed_hash) @private
 	return perlin_lerp(nxy0, nxy1, w);
 }
 
-fn double perlin_fbm3d(Vec3d p, int octaves, long seed) @private
+fn double perlin_fbm3d(Vec3d p, int octaves, long seed) @local
 {
 	double total = 0.0;
 	double norm = 0.0;

@@ -39,8 +39,6 @@ const int PACK_SHAPE_BSEARCH_ITERS @local = 11;
 
 struct SegEdge @local
 {
-	uint v0;
-	uint v1;
 	sz face_left;
 	sz face_right;
 	uint fwd_count;
@@ -63,10 +61,10 @@ struct FaceAreaOrder @local
 
 struct LocalHalfEdge @local
 {
-	sz c0_fwd;
-	sz c1_fwd;
-	sz c0_rev;
-	sz c1_rev;
+	uint c0_fwd;
+	uint c1_fwd;
+	uint c0_rev;
+	uint c1_rev;
 	uint fwd_count;
 	uint rev_count;
 }
@@ -132,13 +130,6 @@ struct SkylineSeg @local
 	double x;
 	double y;
 	double w;
-}
-
-fn ulong uv_edge_key(uint a, uint b) @local @inline
-{
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
 }
 
 fn double uv_tri_signed_area(Vec2d a, Vec2d b, Vec2d c) @local @inline
@@ -227,40 +218,6 @@ fn int cmp_chart_order_width_desc(ChartOrder a, ChartOrder b) @local
 	return 0;
 }
 
-// Build a deterministic orthonormal frame `(t1, t2)` perpendicular to unit normal `n` with `t1 x t2 = n`.
-fn void uv_orthonormal_basis(Vec3d n, Vec3d* out_t1, Vec3d* out_t2) @local
-{
-	Vec3d unit_n = kmath::vec3d_safe_norm(n);
-	if (unit_n.dot(unit_n) <= 0.5) unit_n = { 0.0, 1.0, 0.0 };
-	Vec3d ref_axis = math::abs(unit_n.y) < 0.9 ? (Vec3d){ 0.0, 1.0, 0.0 } : (Vec3d){ 1.0, 0.0, 0.0 };
-	Vec3d t1 = kmath::vec3d_safe_norm(ref_axis.cross(unit_n));
-	if (t1.dot(t1) <= 0.5) t1 = { 1.0, 0.0, 0.0 };
-	Vec3d t2 = kmath::vec3d_safe_norm(unit_n.cross(t1));
-	*out_t1 = t1;
-	*out_t2 = t2;
-}
-
-fn sz dsu_find(sz[] parent, sz x) @local
-{
-	sz r = x;
-	while (parent[r] != r) r = parent[r];
-	sz cur = x;
-	while (parent[cur] != r)
-	{
-		sz next = parent[cur];
-		parent[cur] = r;
-		cur = next;
-	}
-	return r;
-}
-
-fn void dsu_union(sz[] parent, sz a, sz b) @local
-{
-	sz ra = dsu_find(parent, a);
-	sz rb = dsu_find(parent, b);
-	if (ra != rb) parent[rb] = ra;
-}
-
 // Project chart vertices onto the plane perpendicular to `n_proj`, aligned to 2D PCA axes.
 fn void project_chart_planar(
 	Vec3d[] positions,
@@ -269,7 +226,7 @@ fn void project_chart_planar(
 {
 	Vec3d b1;
 	Vec3d b2;
-	uv_orthonormal_basis(n_proj, &b1, &b2);
+	kmath::orthonormal_basis_d(n_proj, &b1, &b2);
 
 	Vec3d center = { 0.0, 0.0, 0.0 };
 	foreach (p : positions) center += p;
@@ -455,7 +412,7 @@ fn bool solve_chart_lscm(
 
 		Vec3d x_ax = e1 / len1;
 		Vec3d e2 = p2 - p0;
-		Vec3d n_vec = x_ax.cross(e2);
+		Vec3d n_vec = e1.cross(e2);
 		double area2 = math::sqrt(n_vec.dot(n_vec));
 		if (area2 <= 1e-14) continue;
 
@@ -467,6 +424,7 @@ fn bool solve_chart_lscm(
 		double y2 = e2.dot(y_ax);
 		if (y2 <= 1e-14) continue;
 
+		// Lévy LSCM normalization `1 / sqrt(4 * Area) = 1 / sqrt(2 * area2)` keeps energy vertex-order invariant.
 		double s = 1.0 / math::sqrt(2.0 * area2);
 		double wx0 = -y2 * s;
 		double wx1 = y2 * s;
@@ -714,7 +672,6 @@ fn void split_chart_and_recurse(
 	Vec3d[] fnormals,
 	double[] fareas,
 	sz[] chart_faces,
-	Vec3d seed_normal,
 	int depth,
 	List {UvChart}* charts,
 	List {sz}* all_slots,
@@ -815,7 +772,7 @@ fn void split_chart_and_recurse(
 			uint v0 = loop[k];
 			uint v1 = loop[(k + 1) % loop.len];
 			if (v0 == v1) continue;
-			ulong key = uv_edge_key(v0, v1);
+			ulong key = undirected_edge_key(v0, v1);
 			if (try other = edge_owner[key])
 			{
 				if (other != local_f && side[other] == side[local_f])
@@ -935,8 +892,8 @@ fn void flatten_and_emit_chart(
 	// This automatically splits any non-manifold pinch vertex touching two disconnected fans.
 	sz[] corner_slots = alloc::new_array(tmem, sz, total_corners);
 	uint[] corner_mesh_v = alloc::new_array(tmem, uint, total_corners);
-	sz[] dsu_parent = alloc::new_array(tmem, sz, total_corners);
-	for (sz i = 0; i < total_corners; i++) dsu_parent[i] = i;
+	uint[] dsu_parent = alloc::new_array(tmem, uint, total_corners);
+	for (sz i = 0; i < total_corners; i++) dsu_parent[i] = (uint)i;
 
 	HashMap {ulong, sz} edge_idx_map;
 	edge_idx_map.tinit(total_corners * 2 + 16);
@@ -960,14 +917,14 @@ fn void flatten_and_emit_chart(
 
 		for (sz k = 0; k < f.count; k++)
 		{
-			sz c0 = cur_c + k;
-			sz c1 = cur_c + (k + 1) % f.count;
+			uint c0 = (uint)(cur_c + k);
+			uint c1 = (uint)(cur_c + (k + 1) % f.count);
 			uint v0 = corner_mesh_v[c0];
 			uint v1 = corner_mesh_v[c1];
 			if (v0 == v1) continue;
 
 			uint lo = v0 < v1 ? v0 : v1;
-			ulong key = uv_edge_key(v0, v1);
+			ulong key = undirected_edge_key(v0, v1);
 			sz ei;
 			if (try existing = edge_idx_map[key])
 			{
@@ -1009,8 +966,8 @@ fn void flatten_and_emit_chart(
 		if (he.fwd_count == 1 && he.rev_count == 1)
 		{
 			// v0 -> v1 on fwd pairs with v1 -> v0 on rev: c0_fwd == c1_rev (at v0), c1_fwd == c0_rev (at v1).
-			dsu_union(dsu_parent, he.c0_fwd, he.c1_rev);
-			dsu_union(dsu_parent, he.c1_fwd, he.c0_rev);
+			uf_union(dsu_parent, he.c0_fwd, he.c1_rev);
+			uf_union(dsu_parent, he.c1_fwd, he.c0_rev);
 		}
 	}
 
@@ -1022,7 +979,7 @@ fn void flatten_and_emit_chart(
 
 	for (sz c = 0; c < total_corners; c++)
 	{
-		sz root = dsu_find(dsu_parent, c);
+		uint root = uf_find(dsu_parent, (uint)c);
 		if (root_to_lv[root] < 0)
 		{
 			root_to_lv[root] = local_pos.len();
@@ -1047,7 +1004,7 @@ fn void flatten_and_emit_chart(
 			{
 				uint a = corner_lv[base + k];
 				uint b = corner_lv[base + (k + 1) % f.count];
-				if (a != b) local_edges[uv_edge_key(a, b)] = true;
+				if (a != b) local_edges[undirected_edge_key(a, b)] = true;
 			}
 		}
 		sz euler = n_v - (sz)local_edges.len() + nf;
@@ -1055,7 +1012,7 @@ fn void flatten_and_emit_chart(
 		{
 			split_chart_and_recurse(
 				m, mesh_idx, fnormals, fareas,
-				chart_faces, seed_normal, depth,
+				chart_faces, depth,
 				charts, all_slots, all_uvs, all_tris);
 			return;
 		}
@@ -1136,7 +1093,7 @@ fn void flatten_and_emit_chart(
 	{
 		split_chart_and_recurse(
 			m, mesh_idx, fnormals, fareas,
-			chart_faces, seed_normal, depth,
+			chart_faces, depth,
 			charts, all_slots, all_uvs, all_tris);
 		return;
 	}
@@ -1255,8 +1212,7 @@ fn void segment_and_flatten_mesh(
 			if (v0 == v1) continue;
 
 			uint lo = v0 < v1 ? v0 : v1;
-			uint hi = v0 < v1 ? v1 : v0;
-			ulong key = uv_edge_key(lo, hi);
+			ulong key = undirected_edge_key(v0, v1);
 
 			uint ei;
 			if (try existing = edge_map[key])
@@ -1267,8 +1223,6 @@ fn void segment_and_flatten_mesh(
 			{
 				ei = (uint)edges.len();
 				edges.push({
-					.v0 = lo,
-					.v1 = hi,
 					.face_left = -1,
 					.face_right = -1,
 				});
@@ -1809,6 +1763,138 @@ fn void bitboard_stamp(
 	}
 }
 
+// Scan atlas rows in bottom-left order for the first non-colliding cell placement of `cur_mask`.
+// The first valid row already gives the minimum possible `top = gy + ch_cells` for this orientation.
+fn bool pack_shape_find_first_fit(
+	ulong[] atlas,
+	ulong[] cur_mask,
+	int cw,
+	int ch_cells,
+	int ax,
+	int ay,
+	int max_y,
+	int stride,
+	int* out_gx,
+	int* out_gy) @local
+{
+	int cwords = (cw + 63) >> 6;
+	int min_bit = ax;
+	int max_bit = ax + (PACK_GRID_DIM - cw);
+	int w_lo = min_bit >> 6;
+	int w_hi = max_bit >> 6;
+	ulong lo_mask = ~0UL << (min_bit & 63);
+	int hi_rem = max_bit & 63;
+	ulong hi_mask = hi_rem < 63 ? ((1UL << (hi_rem + 1)) - 1UL) : ~0UL;
+
+	for (int gy = 0; gy <= max_y; gy += stride)
+	{
+		sz anchor_row = (sz)(gy + ay) * PACK_GRID_WORDS;
+		for (int w = w_lo; w <= w_hi; w++)
+		{
+			ulong empty = ~atlas[anchor_row + (sz)w];
+			if (w == w_lo) empty &= lo_mask;
+			if (w == w_hi) empty &= hi_mask;
+
+			while (empty != 0)
+			{
+				int bit = empty.ctz();
+				empty &= empty - 1;
+				int gx = ((w << 6) + bit) - ax;
+				if (stride > 1 && (gx & (stride - 1)) != 0) continue;
+				if (bitboard_collides(atlas, cur_mask, cwords, ch_cells, gx, gy, ay)) continue;
+
+				*out_gx = gx;
+				*out_gy = gy;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+fn bool pack_shape_place_chart(
+	UvChart ch,
+	sz chart_count,
+	ChartTri[] all_tris,
+	Vec2d[] all_uvs,
+	double scale,
+	double half_pad,
+	double inv_g,
+	ulong[] atlas,
+	ulong[] cur_mask,
+	ulong[] best_mask,
+	PackPlacement* out_placement) @local
+{
+	if (scale * math::max(ch.width, ch.height) + 2.0 * half_pad > 1.0 + 1e-9) return false;
+
+	double bbox_area = ch.width * ch.height;
+	bool is_rect = bbox_area <= 1e-18 || (ch.area / bbox_area) > 0.92;
+	int orient_count = is_rect ? (math::abs(ch.width - ch.height) > 1e-9 ? 2 : 1) : 4;
+
+	int best_top = PACK_GRID_DIM + 1;
+	int best_y = PACK_GRID_DIM + 1;
+	int best_x = PACK_GRID_DIM + 1;
+	int best_cw = 0;
+	int best_ch = 0;
+	char best_rot = 0;
+	bool placed = false;
+
+	for (int rot = 0; rot < orient_count; rot++)
+	{
+		int cw;
+		int ch_cells;
+		int ax;
+		int ay;
+		if (!rasterize_chart_mask(
+			ch, all_tris, all_uvs, scale, half_pad, (char)rot,
+			cur_mask, &cw, &ch_cells, &ax, &ay))
+		{
+			continue;
+		}
+
+		int max_y = PACK_GRID_DIM - ch_cells;
+		if (placed && best_top - ch_cells < max_y) max_y = best_top - ch_cells;
+		if (max_y < 0) continue;
+
+		int stride = 1;
+		if (chart_count >= 32 && cw > 32 && ch_cells > 32) stride = 2;
+		if (chart_count >= 64 && cw > 96 && ch_cells > 96) stride = 4;
+
+		int gx;
+		int gy;
+		if (!pack_shape_find_first_fit(atlas, cur_mask, cw, ch_cells, ax, ay, max_y, stride, &gx, &gy))
+		{
+			continue;
+		}
+
+		int top = gy + ch_cells;
+		if (!placed
+			|| top < best_top
+			|| (top == best_top && gy < best_y)
+			|| (top == best_top && gy == best_y && gx < best_x))
+		{
+			placed = true;
+			best_top = top;
+			best_y = gy;
+			best_x = gx;
+			best_cw = cw;
+			best_ch = ch_cells;
+			best_rot = (char)rot;
+			sz used = (sz)ch_cells * PACK_GRID_WORDS;
+			best_mask[:used] = cur_mask[:used];
+		}
+	}
+
+	if (!placed) return false;
+	bitboard_stamp(atlas, best_mask, (best_cw + 63) >> 6, best_ch, best_x, best_y);
+	*out_placement = {
+		.origin_u = (double)best_x * inv_g + half_pad,
+		.origin_v = (double)best_y * inv_g + half_pad,
+		.rot = best_rot,
+	};
+	return true;
+}
+
 // Try packing exact chart silhouettes onto a `PACK_GRID_DIM^2` bitboard so charts nest inside
 // hollow frames, arches, L-brackets, and organic concavities while preserving `>= m_eff` gutters.
 fn bool pack_shape_try(
@@ -1831,103 +1917,12 @@ fn bool pack_shape_try(
 	foreach (ord : order)
 	{
 		sz ci = ord.chart_idx;
-		UvChart ch = charts[ci];
-		if (scale * math::max(ch.width, ch.height) + 2.0 * half_pad > 1.0 + 1e-9) return false;
-
-		double bbox_area = ch.width * ch.height;
-		bool is_rect = bbox_area <= 1e-18 || (ch.area / bbox_area) > 0.92;
-		int orient_count = is_rect ? (math::abs(ch.width - ch.height) > 1e-9 ? 2 : 1) : 4;
-
-		int best_top = PACK_GRID_DIM + 1;
-		int best_y = PACK_GRID_DIM + 1;
-		int best_x = PACK_GRID_DIM + 1;
-		int best_cw = 0;
-		int best_ch = 0;
-		char best_rot = 0;
-		bool placed = false;
-
-		for (int rot = 0; rot < orient_count; rot++)
+		if (!pack_shape_place_chart(
+			charts[ci], charts.len, all_tris, all_uvs, scale, half_pad, inv_g,
+			atlas, cur_mask, best_mask, &out_placements[ci]))
 		{
-			int cw;
-			int ch_cells;
-			int ax;
-			int ay;
-			if (!rasterize_chart_mask(
-				ch, all_tris, all_uvs, scale, half_pad, (char)rot,
-				cur_mask, &cw, &ch_cells, &ax, &ay))
-			{
-				continue;
-			}
-
-			int max_y = PACK_GRID_DIM - ch_cells;
-			if (placed && best_top - ch_cells < max_y) max_y = best_top - ch_cells;
-			if (max_y < 0) continue;
-
-			int cwords = (cw + 63) >> 6;
-			int stride = 1;
-			if (charts.len >= 32 && cw > 32 && ch_cells > 32) stride = 2;
-			if (charts.len >= 64 && cw > 96 && ch_cells > 96) stride = 4;
-
-			int min_bit = ax;
-			int max_bit = ax + (PACK_GRID_DIM - cw);
-			int w_lo = min_bit >> 6;
-			int w_hi = max_bit >> 6;
-			ulong lo_mask = ~0UL << (min_bit & 63);
-			int hi_rem = max_bit & 63;
-			ulong hi_mask = hi_rem < 63 ? ((1UL << (hi_rem + 1)) - 1UL) : ~0UL;
-
-			for (int gy = 0; gy <= max_y; gy += stride)
-			{
-				sz anchor_row = (sz)(gy + ay) * PACK_GRID_WORDS;
-				bool found_row = false;
-				for (int w = w_lo; w <= w_hi && !found_row; w++)
-				{
-					ulong empty = ~atlas[anchor_row + (sz)w];
-					if (w == w_lo) empty &= lo_mask;
-					if (w == w_hi) empty &= hi_mask;
-
-					while (empty != 0)
-					{
-						int bit = empty.ctz();
-						empty &= empty - 1;
-						int gx = ((w << 6) + bit) - ax;
-						if (stride > 1 && (gx & (stride - 1)) != 0) continue;
-
-						if (!bitboard_collides(atlas, cur_mask, cwords, ch_cells, gx, gy, ay))
-						{
-							int top = gy + ch_cells;
-							if (!placed
-								|| top < best_top
-								|| (top == best_top && gy < best_y)
-								|| (top == best_top && gy == best_y && gx < best_x))
-							{
-								placed = true;
-								best_top = top;
-								best_y = gy;
-								best_x = gx;
-								best_cw = cw;
-								best_ch = ch_cells;
-								best_rot = (char)rot;
-								sz used = (sz)ch_cells * PACK_GRID_WORDS;
-								best_mask[:used] = cur_mask[:used];
-							}
-							found_row = true;
-							break;
-						}
-					}
-				}
-				// First valid row for this orientation already gives its minimum possible `top = gy + ch`.
-				if (found_row) break;
-			}
+			return false;
 		}
-
-		if (!placed) return false;
-		bitboard_stamp(atlas, best_mask, (best_cw + 63) >> 6, best_ch, best_x, best_y);
-		out_placements[ci] = {
-			.origin_u = (double)best_x * inv_g + half_pad,
-			.origin_v = (double)best_y * inv_g + half_pad,
-			.rot = best_rot,
-		};
 	}
 
 	return true;
@@ -2121,14 +2116,6 @@ fn void? pack_charts_into_unit_square(
 			m.uvs[all_slots[g]] = { u, v };
 		}
 	}
-}
-
-fn Vec3d fallback_tangent_for_normal(Vec3d n) @local @inline
-{
-	Vec3d ref_axis = math::abs(n.y) < 0.9 ? (Vec3d){ 0.0, 1.0, 0.0 } : (Vec3d){ 1.0, 0.0, 0.0 };
-	Vec3d t = kmath::vec3d_safe_norm(ref_axis.cross(n));
-	if (t.dot(t) <= 0.5) return { 1.0, 0.0, 0.0 };
-	return t;
 }
 
 <*
@@ -2425,7 +2412,7 @@ fn void? op_uv_unwrap_per_material(PolyMesh* m, double angle_deg = 45.0, double 
 
 	m.uvs.reserve(est_corners);
 	for (sz i = 0; i < est_corners; i++) m.uvs.push({ 0.0f, 0.0f });
-	defer (catch err) m.uvs.clear();
+	defer catch m.uvs.clear();
 
 	PolyMesh*[1] single = { m };
 	UvChart[] chart_slice = charts.array_view();
@@ -2530,7 +2517,7 @@ fn void? op_atlas_pack(PolyMesh*[] meshes, double angle_deg = 45.0, double margi
 		m.uvs.reserve(total);
 		for (sz i = 0; i < total; i++) m.uvs.push({ 0.0f, 0.0f });
 	}
-	defer (catch err)
+	defer catch
 	{
 		foreach (m : meshes)
 		{
@@ -2584,7 +2571,10 @@ fn void split_mirrored_uv_vertices(TriMesh* tri) @local => @pool()
 		Vec3d n_face = kmath::vec3d_safe_norm(dp1.cross(dp2));
 		for (sz k = 0; k < 3; k++)
 		{
-			Vec3d nv = has_normals ? kmath::vec3f_to_d(tri.normals[vids[k]]) : n_face;
+			Vec3d nv = has_normals
+				? kmath::vec3d_safe_norm(kmath::vec3f_to_d(tri.normals[vids[k]]))
+				: n_face;
+			if (nv.dot(nv) <= 0.5) nv = n_face;
 			bool neg = nv.cross(t_dir).dot(b_dir) < 0.0;
 			corner_sign[ti + k] = neg ? UvSign.NEG : UvSign.POS;
 			double[] side_w = neg ? neg_w : pos_w;
@@ -2645,7 +2635,9 @@ fn void compute_tangents(TriMesh* tri) => @pool()
 				? kmath::vec3d_safe_norm(kmath::vec3f_to_d(tri.normals[vi]))
 				: (Vec3d){ 0.0, 1.0, 0.0 };
 			if (n.dot(n) <= 0.5) n = { 0.0, 1.0, 0.0 };
-			Vec3d t = fallback_tangent_for_normal(n);
+			Vec3d t;
+			Vec3d b;
+			kmath::orthonormal_basis_d(n, &t, &b);
 			tri.tangents.push({ (float)t.x, (float)t.y, (float)t.z, 1.0f });
 		}
 		return;
@@ -2730,7 +2722,9 @@ fn void compute_tangents(TriMesh* tri) => @pool()
 		Vec3d t_unit = kmath::vec3d_safe_norm(t - n * n.dot(t));
 		if (!kmath::is_finite_vec3d(t_unit) || t_unit.dot(t_unit) <= 0.5)
 		{
-			Vec3d fb = fallback_tangent_for_normal(n);
+			Vec3d fb;
+			Vec3d b;
+			kmath::orthonormal_basis_d(n, &fb, &b);
 			tri.tangents.push({ (float)fb.x, (float)fb.y, (float)fb.z, 1.0f });
 			continue;
 		}

@@ -22,21 +22,14 @@ fn Vec3f transfer_map_point(Vec3d p, Aabb3d box, bool normalize) @local @inline
 	return { (float)nx, (float)ny, (float)nz };
 }
 
-fn double transfer_aabb_dist_sq(collision::Aabb3 box, Vec3f p) @local @inline
+fn double bvh_aabb_dist_sq(collision::Aabb3 box, Vec3d p) @local @inline
 {
-	double dx = 0.0;
-	if (p.x < box.min.x) { dx = (double)box.min.x - (double)p.x; }
-	else if (p.x > box.max.x) { dx = (double)p.x - (double)box.max.x; }
-
-	double dy = 0.0;
-	if (p.y < box.min.y) { dy = (double)box.min.y - (double)p.y; }
-	else if (p.y > box.max.y) { dy = (double)p.y - (double)box.max.y; }
-
-	double dz = 0.0;
-	if (p.z < box.min.z) { dz = (double)box.min.z - (double)p.z; }
-	else if (p.z > box.max.z) { dz = (double)p.z - (double)box.max.z; }
-
-	return dx * dx + dy * dy + dz * dz;
+	Aabb3d box_d = {
+		.min = kmath::vec3f_to_d(box.min),
+		.max = kmath::vec3f_to_d(box.max),
+		.valid = true,
+	};
+	return box_d.point_dist_sq(p);
 }
 
 fn RegionId find_nearest_tagged_region(
@@ -50,12 +43,12 @@ fn RegionId find_nearest_tagged_region(
 	collision::BvhNode* nodes = bvh.nodes.entries;
 	uint[collision::BVH_STACK_DEPTH] node_stack;
 	double[collision::BVH_STACK_DEPTH] dist_stack;
+	Vec3d pd = kmath::vec3f_to_d(p);
 
-	double root_d = transfer_aabb_dist_sq(nodes[0].aabb, p);
+	double root_d = bvh_aabb_dist_sq(nodes[0].aabb, pd);
 	if (root_d > limit_sq) return 0;
 
 	double best_sq = limit_sq;
-	bool found = false;
 	RegionId best_rid = 0;
 
 	node_stack[0] = 0;
@@ -75,17 +68,12 @@ fn RegionId find_nearest_tagged_region(
 				uint tri_idx = bvh.order[node.first + i];
 				collision::TriangleVerts tri = bvh.leaf_tri(node, i);
 				Vec3f cp = tri.closest_point(p);
-				Vec3d diff = {
-					(double)p.x - (double)cp.x,
-					(double)p.y - (double)cp.y,
-					(double)p.z - (double)cp.z,
-				};
+				Vec3d diff = pd - kmath::vec3f_to_d(cp);
 				double dsq = diff.dot(diff);
-				if (dsq < best_sq || (!found && dsq <= best_sq))
+				if (dsq < best_sq || (best_rid == 0 && dsq <= best_sq))
 				{
 					best_sq = dsq;
 					best_rid = tri_regions[tri_idx];
-					found = true;
 				}
 			}
 			continue;
@@ -93,8 +81,8 @@ fn RegionId find_nearest_tagged_region(
 
 		uint left = (uint)(node - nodes) + 1;
 		uint right = node.first;
-		double dl = transfer_aabb_dist_sq(nodes[left].aabb, p);
-		double dr = transfer_aabb_dist_sq(nodes[right].aabb, p);
+		double dl = bvh_aabb_dist_sq(nodes[left].aabb, pd);
+		double dr = bvh_aabb_dist_sq(nodes[right].aabb, pd);
 
 		if (dl <= dr)
 		{
@@ -108,7 +96,7 @@ fn RegionId find_nearest_tagged_region(
 		}
 	}
 
-	return found ? best_rid : 0;
+	return best_rid;
 }
 
 fn sz count_tagged_faces(PolyMesh* m) @local
@@ -135,8 +123,6 @@ fn sz count_tagged_faces(PolyMesh* m) @local
  @param [&in] source : "Source mesh providing tagged faces"
  @param max_dist : "Optional maximum match distance (`<= 0` allows any distance)"
  @param normalize_bounds : "True normalizes source and target AABBs to `[0, 1]^3` before matching"
- @require target != null : "Target mesh must not be null"
- @require source != null : "Source mesh must not be null"
 
  @return "Total number of tagged faces (`region_id != 0`) on `target`"
  @return? INVALID_OP_ARGS

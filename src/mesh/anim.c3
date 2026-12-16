@@ -14,19 +14,19 @@ enum AnimInterp : char
 	STEP,
 }
 
-<* Property driven by an `AnimChannel`. *>
-enum AnimTargetKind : char
+<* Property driven by an `AnimChannel`, carrying its default 4-float payload when a channel is empty. *>
+enum AnimTargetKind : char (float[4] default_value)
 {
-	NODE_TRANSLATION,       // Vec3f meters in value[0..2]
-	NODE_ROTATION,          // Vec4f unit quaternion {x, y, z, w} in value[0..3]
-	NODE_SCALE,             // Vec3f scale factors in value[0..2]
-	MAT_UV_OFFSET,          // Vec2f UV offset in value[0..1]
-	MAT_UV_SCALE,           // Vec2f UV scale in value[0..1]
-	MAT_UV_ROTATION,        // float radians in value[0]
-	MAT_BASE_COLOR,         // Vec4f display sRGB RGB + alpha in value[0..3]
-	MAT_ALPHA,              // float opacity [0, 1] in value[0]
-	MAT_EMISSIVE_STRENGTH,  // float HDR strength >= 0 in value[0]
-	MAT_EMISSIVE_COLOR,     // Vec3f display sRGB RGB in value[0..2]
+	NODE_TRANSLATION      { { 0.0f, 0.0f, 0.0f, 0.0f } }, // Vec3f meters in value[0..2]
+	NODE_ROTATION         { { 0.0f, 0.0f, 0.0f, 1.0f } }, // Vec4f unit quaternion {x, y, z, w} in value[0..3]
+	NODE_SCALE            { { 1.0f, 1.0f, 1.0f, 0.0f } }, // Vec3f scale factors in value[0..2]
+	MAT_UV_OFFSET         { { 0.0f, 0.0f, 0.0f, 0.0f } }, // Vec2f UV offset in value[0..1]
+	MAT_UV_SCALE          { { 1.0f, 1.0f, 0.0f, 0.0f } }, // Vec2f UV scale in value[0..1]
+	MAT_UV_ROTATION       { { 0.0f, 0.0f, 0.0f, 0.0f } }, // float radians in value[0]
+	MAT_BASE_COLOR        { { 1.0f, 1.0f, 1.0f, 1.0f } }, // Vec4f display sRGB RGB + alpha in value[0..3]
+	MAT_ALPHA             { { 1.0f, 0.0f, 0.0f, 0.0f } }, // float opacity [0, 1] in value[0]
+	MAT_EMISSIVE_STRENGTH { { 1.0f, 0.0f, 0.0f, 0.0f } }, // float HDR strength >= 0 in value[0]
+	MAT_EMISSIVE_COLOR    { { 0.0f, 0.0f, 0.0f, 0.0f } }, // Vec3f display sRGB RGB in value[0..2]
 }
 
 <* Single keyframe sample at `time` seconds storing up to four float payload channels. *>
@@ -86,33 +86,10 @@ struct SampledMatAnim
 	Vec3f emissive_color;
 }
 
-fn float[4] default_channel_value(AnimTargetKind kind) @local @inline
-{
-	switch (kind)
-	{
-		case NODE_ROTATION:         return { 0.0f, 0.0f, 0.0f, 1.0f };
-		case NODE_SCALE:            return { 1.0f, 1.0f, 1.0f, 0.0f };
-		case MAT_UV_SCALE:          return { 1.0f, 1.0f, 0.0f, 0.0f };
-		case MAT_BASE_COLOR:        return { 1.0f, 1.0f, 1.0f, 1.0f };
-		case MAT_ALPHA:             return { 1.0f, 0.0f, 0.0f, 0.0f };
-		case MAT_EMISSIVE_STRENGTH: return { 1.0f, 0.0f, 0.0f, 0.0f };
-		case NODE_TRANSLATION:
-		case MAT_UV_OFFSET:
-		case MAT_UV_ROTATION:
-		case MAT_EMISSIVE_COLOR:    return { 0.0f, 0.0f, 0.0f, 0.0f };
-	}
-}
-
 fn float[4] normalize_quat_arr(float[4] q) @local @inline
 {
-	double x = (double)q[0];
-	double y = (double)q[1];
-	double z = (double)q[2];
-	double w = (double)q[3];
-	double len_sq = x * x + y * y + z * z + w * w;
-	if (len_sq <= 1e-20) return { 0.0f, 0.0f, 0.0f, 1.0f };
-	double inv = 1.0 / math::sqrt(len_sq);
-	return { (float)(x * inv), (float)(y * inv), (float)(z * inv), (float)(w * inv) };
+	Vec4d n = kmath::quat_norm({ (double)q[0], (double)q[1], (double)q[2], (double)q[3] });
+	return { (float)n.x, (float)n.y, (float)n.z, (float)n.w };
 }
 
 fn float[4] slerp_quat_arr(float[4] a, float[4] b, float u) @local
@@ -295,7 +272,7 @@ fn void AnimChannel.sort_keys(&self)
 fn float[4] AnimChannel.sample(&self, float t)
 {
 	sz n = self.keys.len();
-	if (n == 0) return default_channel_value(self.kind);
+	if (n == 0) return self.kind.default_value;
 
 	if (n == 1 || t <= self.keys[0].time)
 	{

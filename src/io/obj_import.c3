@@ -17,19 +17,7 @@ import std::math::vector;
 import kiln::kmath;
 import kiln::mesh;
 
-<* Options controlling Wavefront `.obj` import, scaling, welding, placement, tags, and materials. *>
-struct ObjImportOptions
-{
-	double scale;          // uniform scale factor (`<= 0` defaults to `1.0`)
-	bool weld;             // default true: weld coincident vertices while preserving region tags
-	double weld_eps;       // vertex weld tolerance in meters (`<= 0` defaults to `1e-6`)
-	bool center;           // default false: center XZ bounding box at `(0, 0)`
-	bool ground;           // default false: shift `min.y` to `0.0`
-	bool groups_as_tags;   // default true: map OBJ `g` and `o` declarations to `RegionId` face tags
-	bool import_materials; // default true: upsert `usemtl` / `mtllib` materials into `scene`
-}
-
-<* Unified options for `import_mesh` supporting `.obj`, `.glb`, and `.gltf`. *>
+<* Unified options for `import_mesh`, `import_obj`, and `import_glb`. *>
 struct MeshImportOptions
 {
 	double scale;          // uniform scale factor (`<= 0` defaults to `1.0`)
@@ -37,29 +25,13 @@ struct MeshImportOptions
 	double weld_eps;       // vertex weld tolerance in meters (`<= 0` defaults to `1e-6`)
 	bool center;           // default false: center XZ bounding box at `(0, 0)`
 	bool ground;           // default false: shift `min.y` to `0.0`
-	bool groups_as_tags;   // default true (`.obj` only): map `g`/`o` names to `RegionId` face tags
+	bool groups_as_tags;   // default true: map OBJ `g`/`o` or glTF node/mesh names to `RegionId` face tags
 	bool import_materials; // default true: import materials into `scene`
 	String node_name;      // optional (`.glb`/`.gltf` only): isolate a single named node
 }
 
-<*
- Return `ObjImportOptions` populated with standard `.obj` defaults
- (`scale = 1.0`, `weld = true`, `weld_eps = 1e-6`, `groups_as_tags = true`, `import_materials = true`).
-
- @return "Default `.obj` import options"
-*>
-fn ObjImportOptions default_obj_import_options()
-{
-	return {
-		.scale = 1.0,
-		.weld = true,
-		.weld_eps = 1e-6,
-		.center = false,
-		.ground = false,
-		.groups_as_tags = true,
-		.import_materials = true,
-	};
-}
+<* Alias of `MeshImportOptions` for Wavefront `.obj` imports. *>
+alias ObjImportOptions = MeshImportOptions;
 
 <*
  Return `MeshImportOptions` populated with standard defaults for `.obj`/`.glb`/`.gltf` import.
@@ -79,6 +51,13 @@ fn MeshImportOptions default_mesh_import_options()
 		.node_name = "",
 	};
 }
+
+<*
+ Return `ObjImportOptions` populated with standard `.obj` defaults.
+
+ @return "Default `.obj` import options"
+*>
+fn ObjImportOptions default_obj_import_options() => default_mesh_import_options();
 
 fn bool is_obj_space(char c) @local @inline
 {
@@ -184,7 +163,7 @@ fn bool read_logical_line(String src, sz* pos, DString* scratch, String* out_lin
 	scratch.clear();
 	bool used_scratch = false;
 
-	while (*pos < n)
+	while (true)
 	{
 		sz line_start = *pos;
 		sz i = line_start;
@@ -207,7 +186,7 @@ fn bool read_logical_line(String src, sz* pos, DString* scratch, String* out_lin
 		while (end > 0 && is_obj_space(seg[end - 1])) end--;
 		if (end > 0 && seg[end - 1] == '\\' && *pos < n)
 		{
-			if (!used_scratch) used_scratch = true;
+			used_scratch = true;
 			if (end > 1) scratch.append_string(seg[:end - 1]);
 			scratch.append_char(' ');
 			continue;
@@ -222,15 +201,10 @@ fn bool read_logical_line(String src, sz* pos, DString* scratch, String* out_lin
 		{
 			*out_line = seg;
 		}
-		return true;
+		break;
 	}
 
-	if (used_scratch)
-	{
-		*out_line = scratch.str_view();
-		return true;
-	}
-	return false;
+	return true;
 }
 
 fn String resolve_sibling_path(String base_path, String rel_name) @local
@@ -257,13 +231,9 @@ struct MtlEntry @local
 	bool has_pr;
 }
 
-fn void commit_mtl_entry(
-	HashMap {String, MaterialDef}* mtls,
-	MtlEntry* cur,
-	bool active,
-	Allocator name_alloc) @local
+fn void commit_mtl_entry(HashMap {String, MaterialDef}* mtls, MtlEntry* cur) @local
 {
-	if (!active || cur.def.name.len == 0) return;
+	if (cur.def.name.len == 0) return;
 	if (try existing = mtls.get_ref(cur.def.name))
 	{
 		// Keep key's owned string stable when overwriting.
@@ -273,7 +243,7 @@ fn void commit_mtl_entry(
 		return;
 	}
 	MaterialDef stored = cur.def;
-	stored.name = cur.def.name.copy(name_alloc);
+	stored.name = cur.def.name.copy(mem);
 	(*mtls)[stored.name] = stored;
 }
 
@@ -291,10 +261,7 @@ fn bool parse_mtl_rgb(String rest, Vec3f* out) @local
 	return true;
 }
 
-fn void parse_mtl_file(
-	String mtl_path,
-	HashMap {String, MaterialDef}* mtls,
-	Allocator name_alloc) @local => @pool()
+fn void parse_mtl_file(String mtl_path, HashMap {String, MaterialDef}* mtls) @local => @pool()
 {
 	char[]? raw = file::load(mem, mtl_path);
 	if (catch raw) return;
@@ -306,7 +273,7 @@ fn void parse_mtl_file(
 	scratch.tinit(256);
 
 	MtlEntry cur = { .def = mesh::default_material() };
-	bool active = false;
+	cur.def.name = "";
 	String line;
 
 	while (read_logical_line(text, &pos, &scratch, &line))
@@ -318,16 +285,20 @@ fn void parse_mtl_file(
 		String cmd = next_obj_token(&rest);
 		rest = rest.trim();
 
+		if (cmd == "newmtl")
+		{
+			commit_mtl_entry(mtls, &cur);
+			cur = { .def = mesh::default_material() };
+			cur.def.name = rest.len > 0 ? rest.copy(tmem) : "";
+			continue;
+		}
+		if (cur.def.name.len == 0) continue;
+
 		switch (cmd)
 		{
-			case "newmtl":
-				commit_mtl_entry(mtls, &cur, active, name_alloc);
-				cur = { .def = mesh::default_material() };
-				cur.def.name = rest.copy(tmem);
-				active = rest.len > 0;
 			case "Kd":
 				Vec3f col;
-				if (active && parse_mtl_rgb(rest, &col))
+				if (parse_mtl_rgb(rest, &col))
 				{
 					cur.def.base_color.x = col.x;
 					cur.def.base_color.y = col.y;
@@ -335,7 +306,7 @@ fn void parse_mtl_file(
 				}
 			case "Ks":
 				Vec3f spec;
-				if (active && parse_mtl_rgb(rest, &spec))
+				if (parse_mtl_rgb(rest, &spec))
 				{
 					cur.def.has_specular = true;
 					cur.def.specular = 1.0f;
@@ -343,38 +314,34 @@ fn void parse_mtl_file(
 				}
 			case "Ke":
 				Vec3f em;
-				if (active && parse_mtl_rgb(rest, &em))
+				if (parse_mtl_rgb(rest, &em))
 				{
 					cur.def.emissive = em;
 					if (em.x > 0.0f || em.y > 0.0f || em.z > 0.0f) cur.def.emissive_strength = 1.0f;
 				}
 			case "Ns":
-				if (!active || cur.has_pr) continue;
+				if (cur.has_pr) continue;
 				if (try ns = parse_obj_double(next_obj_token(&rest)))
 				{
 					float rough = math::sqrt(2.0f / (math::max((float)ns, 0.0f) + 2.0f));
 					cur.def.roughness = math::clamp(rough, 0.04f, 1.0f);
 				}
 			case "d":
-				if (!active) continue;
 				if (try alpha = parse_obj_double(next_obj_token(&rest)))
 				{
 					cur.def.base_color.w = math::clamp((float)alpha, 0.0f, 1.0f);
 				}
 			case "Tr":
-				if (!active) continue;
 				if (try tr = parse_obj_double(next_obj_token(&rest)))
 				{
 					cur.def.base_color.w = math::clamp(1.0f - (float)tr, 0.0f, 1.0f);
 				}
 			case "Pm":
-				if (!active) continue;
 				if (try pm = parse_obj_double(next_obj_token(&rest)))
 				{
 					cur.def.metallic = math::clamp((float)pm, 0.0f, 1.0f);
 				}
 			case "Pr":
-				if (!active) continue;
 				if (try pr = parse_obj_double(next_obj_token(&rest)))
 				{
 					cur.def.roughness = math::clamp((float)pr, 0.0f, 1.0f);
@@ -385,7 +352,7 @@ fn void parse_mtl_file(
 		}
 	}
 
-	commit_mtl_entry(mtls, &cur, active, name_alloc);
+	commit_mtl_entry(mtls, &cur);
 }
 
 fn void update_active_obj_region(
@@ -563,7 +530,7 @@ fn mesh::PolyMesh? import_obj(
 				if (opts.import_materials && scene != null && rest.len > 0)
 				{
 					String mtl_path = resolve_sibling_path(path, rest);
-					if (mtl_path.len > 0) parse_mtl_file(mtl_path, &mtl_defs, mem);
+					if (mtl_path.len > 0) parse_mtl_file(mtl_path, &mtl_defs);
 				}
 
 			case "usemtl":
@@ -576,19 +543,19 @@ fn mesh::PolyMesh? import_obj(
 					else if (try mtl_def = mtl_defs[rest])
 					{
 						cur_mat = scene.upsert_material(mtl_def);
-						used_mats[rest.tcopy()] = cur_mat;
+						used_mats[rest] = cur_mat;
 					}
 					else if (try existing_id = scene.find_material(rest))
 					{
 						cur_mat = existing_id;
-						used_mats[rest.tcopy()] = cur_mat;
+						used_mats[rest] = cur_mat;
 					}
 					else
 					{
 						MaterialDef def = mesh::default_material();
 						def.name = rest;
 						cur_mat = scene.upsert_material(def);
-						used_mats[rest.tcopy()] = cur_mat;
+						used_mats[rest] = cur_mat;
 					}
 				}
 
@@ -681,28 +648,11 @@ fn mesh::PolyMesh? import_mesh(
 	String lower = path.to_lower_tcopy();
 	if (lower.ends_with(".obj"))
 	{
-		return import_obj(path, scene, {
-			.scale = opts.scale,
-			.weld = opts.weld,
-			.weld_eps = opts.weld_eps,
-			.center = opts.center,
-			.ground = opts.ground,
-			.groups_as_tags = opts.groups_as_tags,
-			.import_materials = opts.import_materials,
-		}, allocator);
+		return import_obj(path, scene, opts, allocator);
 	}
 	if (lower.ends_with(".glb") || lower.ends_with(".gltf"))
 	{
-		return import_glb(path, scene, {
-			.scale = opts.scale,
-			.weld = opts.weld,
-			.weld_eps = opts.weld_eps,
-			.center = opts.center,
-			.ground = opts.ground,
-			.groups_as_tags = opts.groups_as_tags,
-			.import_materials = opts.import_materials,
-			.node_name = opts.node_name,
-		}, allocator);
+		return import_glb(path, scene, opts, allocator);
 	}
 	return IMPORT_OPEN_FAILED~;
 }

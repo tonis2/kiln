@@ -21,19 +21,28 @@ import ktx::util;
 <* Image decoding and metadata lookup failures. *>
 excuse IMG_UNSUPPORTED_FORMAT, IMG_DECODE_FAILED, IMG_EMPTY, IMG_LAYER_OUT_OF_RANGE, IMG_KV_NOT_FOUND;
 
+<* Scalar RGBA channel selector (`0`=luma, `1`=R, `2`=G, `3`=B, `4`=A). *>
+constset TexChannel : inline int
+{
+	LUMA = 0,
+	R    = 1,
+	G    = 2,
+	B    = 3,
+	A    = 4,
+}
+
 <* Channel source inside a packed multi-layer KTX2 file (`three.layers`). *>
 struct KtxChannelRef
 {
 	bool valid;  // true when this channel was assigned by `three.layers`
 	uint layer;  // 0-based KTX2 array layer index
-	int chan;    // 0=luma, 1=r, 2=g, 3=b, 4=a (for scalar slots); ignored for RGB slots
+	int chan;    // `TexChannel` code (0=luma, 1=r, 2=g, 3=b, 4=a); ignored for RGB slots
 }
 
 <* Parsed channel assignments from a KTX2 `three.layers` metadata entry. *>
 struct KtxLayerLayout
 {
 	bool valid;             // true when at least one recognized channel was parsed
-	uint layer_count;       // number of semicolon-separated layer entries
 	KtxChannelRef albedo;   // RGB basecolor/albedo layer
 	bool albedo_has_alpha;  // true only when `rgba=basecolor` or `a=alpha|opacity` on albedo layer
 	KtxChannelRef normal;   // RGB OpenGL tangent-space normal layer
@@ -100,13 +109,17 @@ fn bool is_ktx2_bytes(char[] raw) @inline
 fn bool is_passthrough_ktx2(char[] raw)
 {
 	if (!is_ktx2_bytes(raw)) return false;
-	// glTF `KHR_texture_basisu` requires vkFormat == 0 (ETC1S or UASTC), single 2D layer, 1 face, depth 0.
+	// glTF `KHR_texture_basisu` requires vkFormat == 0 (ETC1S or UASTC), non-array 2D (depth 0, layers 0), 1 face.
 	uint vk_fmt = util::rd32(raw, 12);
 	uint depth = util::rd32(raw, 28);
 	uint layers = util::rd32(raw, 32);
 	uint faces = util::rd32(raw, 36);
-	if (vk_fmt != 0 || depth > 1 || layers > 1 || faces > 1) return false;
-	return @ok(basis::info(raw));
+	if (vk_fmt != 0 || depth != 0 || layers != 0 || faces != 1) return false;
+	if (try bi = basis::info(raw))
+	{
+		return bi.width > 0 && bi.height > 0;
+	}
+	return false;
 }
 
 <*
@@ -319,28 +332,24 @@ fn String? read_ktx2_kv_string(char[] raw, String key, Allocator allocator)
 	return IMG_KV_NOT_FOUND~;
 }
 
-fn String trim_ws_ascii(String s) @local @inline
-{
-	sz a = 0;
-	sz b = s.len;
-	while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
-	while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
-	return a < b ? s[a..b - 1] : "";
-}
-
-fn int parse_channel_spec(String lhs) @local
+fn TexChannel? parse_channel_spec(String lhs) @local
 {
 	switch (lhs)
 	{
-		case "r": return 1;
-		case "g": return 2;
-		case "b": return 3;
-		case "a": return 4;
-		default:  return -1;
+		case "r": return TexChannel.R;
+		case "g": return TexChannel.G;
+		case "b": return TexChannel.B;
+		case "a": return TexChannel.A;
+		default:  return NOT_FOUND~;
 	}
 }
 
-fn void assign_three_layer_token(KtxLayerLayout* out, int* alpha_layer, uint layer, String token) @local
+fn void assign_three_layer_token(
+	KtxLayerLayout* out,
+	bool* has_alpha_layer,
+	uint* alpha_layer,
+	uint layer,
+	String token) @local
 {
 	sz eq = 0;
 	while (eq < token.len && token[eq] != '=') eq++;
@@ -358,27 +367,27 @@ fn void assign_three_layer_token(KtxLayerLayout* out, int* alpha_layer, uint lay
 			case "albedo":
 			case "color":
 			case "diffuse":
-				out.albedo = { .valid = true, .layer = layer, .chan = 0 };
+				out.albedo = { .valid = true, .layer = layer, .chan = TexChannel.LUMA };
 				if (lhs == "rgba") out.albedo_has_alpha = true;
 				out.valid = true;
 			case "normal":
 			case "nrm":
-				out.normal = { .valid = true, .layer = layer, .chan = 0 };
+				out.normal = { .valid = true, .layer = layer, .chan = TexChannel.LUMA };
 				out.valid = true;
 			case "orm":
 			case "ORM":
-				out.orm = { .valid = true, .layer = layer, .chan = 0 };
+				out.orm = { .valid = true, .layer = layer, .chan = TexChannel.LUMA };
 				out.valid = true;
 			case "emissive":
 			case "emission":
-				out.emissive = { .valid = true, .layer = layer, .chan = 0 };
+				out.emissive = { .valid = true, .layer = layer, .chan = TexChannel.LUMA };
 				out.valid = true;
 		}
 		return;
 	}
 
-	int chan = parse_channel_spec(lhs);
-	if (chan < 0) return;
+	TexChannel? chan = parse_channel_spec(lhs);
+	if (catch chan) return;
 
 	switch (rhs)
 	{
@@ -402,7 +411,11 @@ fn void assign_three_layer_token(KtxLayerLayout* out, int* alpha_layer, uint lay
 			out.valid = true;
 		case "alpha":
 		case "opacity":
-			if (chan == 4) *alpha_layer = (int)layer;
+			if (chan == TexChannel.A)
+			{
+				*has_alpha_layer = true;
+				*alpha_layer = layer;
+			}
 	}
 }
 
@@ -418,14 +431,16 @@ fn void assign_three_layer_token(KtxLayerLayout* out, int* alpha_layer, uint lay
 fn KtxLayerLayout parse_three_layers_layout(String spec)
 {
 	KtxLayerLayout out;
-	int alpha_layer = -1;
+	bool has_alpha_layer = false;
+	uint alpha_layer = 0;
 	uint layer = 0;
 	sz pos = 0;
 	while (pos <= spec.len)
 	{
 		sz end = pos;
 		while (end < spec.len && spec[end] != ';') end++;
-		String seg = end > pos ? trim_ws_ascii(spec[pos..end - 1]) : "";
+		String raw_seg = end > pos ? spec[pos..end - 1] : "";
+		String seg = raw_seg.trim(" \t\r\n");
 		if (seg.len > 0)
 		{
 			sz tp = 0;
@@ -436,7 +451,7 @@ fn KtxLayerLayout parse_three_layers_layout(String spec)
 				while (te < seg.len && seg[te] != ' ' && seg[te] != '\t') te++;
 				if (te > tp)
 				{
-					assign_three_layer_token(&out, &alpha_layer, layer, seg[tp..te - 1]);
+					assign_three_layer_token(&out, &has_alpha_layer, &alpha_layer, layer, seg[tp..te - 1]);
 				}
 				tp = te;
 			}
@@ -445,11 +460,10 @@ fn KtxLayerLayout parse_three_layers_layout(String spec)
 		if (end >= spec.len) break;
 		pos = end + 1;
 	}
-	if (out.albedo.valid && alpha_layer == (int)out.albedo.layer)
+	if (out.albedo.valid && has_alpha_layer && alpha_layer == out.albedo.layer)
 	{
 		out.albedo_has_alpha = true;
 	}
-	out.layer_count = layer;
 	return out;
 }
 

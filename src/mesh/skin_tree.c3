@@ -86,18 +86,6 @@ struct HalfEdgeSocket @local
 	uint[4] verts;
 }
 
-fn ulong skin_edge_key(uint a, uint b) @local @inline
-{
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
-}
-
-fn double orient2d(Vec2d a, Vec2d b, Vec2d c) @local @inline
-{
-	return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-}
-
 fn Vec3d scale_vec(Vec3d a, Vec3d b) @local @inline
 {
 	return { a.x * b.x, a.y * b.y, a.z * b.z };
@@ -268,6 +256,149 @@ fn void build_box_cell(PolyCell* cell, double b) @local
 	}
 }
 
+fn bool face_all_on_plane(uint[] loop, int[] side) @local
+{
+	foreach (vi : loop)
+	{
+		if (side[vi] != 0) return false;
+	}
+	return true;
+}
+
+fn uint get_or_add_split_vert(
+	PolyCell* cell,
+	List {double}* dist,
+	List {int}* side,
+	HashMap {ulong, uint}* split_map,
+	uint a,
+	uint b,
+	int sa) @local
+{
+	ulong ekey = undirected_edge_key(a, b);
+	if (try existing = (*split_map)[ekey]) return existing;
+
+	// Order endpoints consistently (INSIDE -> OUTSIDE) for symmetric floating-point evaluation.
+	uint va = sa < 0 ? a : b;
+	uint vb = sa < 0 ? b : a;
+	double t = (*dist)[va] / ((*dist)[va] - (*dist)[vb]);
+	Vec3d p_cut = cell.pts[va] + (cell.pts[vb] - cell.pts[va]) * t;
+	uint mid_v = (uint)cell.pts.len();
+	cell.pts.push(p_cut);
+	dist.push(0.0);
+	side.push(0);
+	(*split_map)[ekey] = mid_v;
+	return mid_v;
+}
+
+// Clip a single cell face against the active plane. Returns true if the face was coplanar with the plane.
+fn bool clip_cell_face(
+	PolyCell* cell,
+	PolyCellFace* f,
+	List {double}* dist,
+	List {int}* side,
+	HashMap {ulong, uint}* split_map,
+	HashMap {uint, uint}* cap_next,
+	List {PolyCellFace}* next_faces,
+	int branch_id) @local
+{
+	sz n_in = 0;
+	sz n_out = 0;
+	foreach (vi : f.loop)
+	{
+		if ((*side)[vi] < 0) n_in++;
+		if ((*side)[vi] > 0) n_out++;
+	}
+
+	if (n_in == 0)
+	{
+		if (n_out == 0 && f.loop.len() >= 3)
+		{
+			f.branch_id = branch_id;
+			next_faces.push(*f);
+			return true;
+		}
+		return false;
+	}
+
+	List {uint} clipped;
+	clipped.tinit(f.loop.len() + 2);
+	if (n_out == 0)
+	{
+		clipped.push_all(f.loop.array_view());
+	}
+	else
+	{
+		sz cnt = f.loop.len();
+		for (sz i = 0; i < cnt; i++)
+		{
+			uint a = f.loop[i];
+			uint b = f.loop[(i + 1) % cnt];
+			int sa = (*side)[a];
+			int sb = (*side)[b];
+
+			if (sa <= 0) clipped.push(a);
+			if ((sa < 0 && sb > 0) || (sa > 0 && sb < 0))
+			{
+				clipped.push(get_or_add_split_vert(cell, dist, side, split_map, a, b, sa));
+			}
+		}
+	}
+
+	// Compact consecutive duplicate indices that can occur if a split coincides with a vertex.
+	List {uint} clean;
+	clean.tinit(clipped.len());
+	foreach (vi : clipped)
+	{
+		if (clean.len() == 0 || clean[^1] != vi) clean.push(vi);
+	}
+	while (clean.len() > 1 && clean[^1] == clean[0]) (void)clean.pop();
+	if (clean.len() < 3) return false;
+
+	// Record reverse half-edges on the clip plane (`ON -> ON`) for the new cap loop.
+	for (sz i = 0; i < clean.len(); i++)
+	{
+		uint a = clean[i];
+		uint b = clean[(i + 1) % clean.len()];
+		if ((*side)[a] == 0 && (*side)[b] == 0) (*cap_next)[b] = a;
+	}
+
+	PolyCellFace nf;
+	nf.loop = clean;
+	nf.branch_id = f.branch_id;
+	next_faces.push(nf);
+	return false;
+}
+
+fn void build_cap_face(
+	HashMap {uint, uint}* cap_next,
+	int branch_id,
+	List {PolyCellFace}* next_faces) @local
+{
+	if (cap_next.len() < 3) return;
+
+	uint start_v = uint::max;
+	cap_next.@each(; uint k, uint _v)
+	{
+		if (k < start_v) start_v = k;
+	};
+	if (start_v == uint::max) return;
+
+	PolyCellFace cap;
+	cap.loop.tinit(cap_next.len());
+	cap.branch_id = branch_id;
+
+	uint cur = start_v;
+	sz limit = cap_next.len() + 2;
+	for (sz step = 0; step < limit; step++)
+	{
+		cap.loop.push(cur);
+		uint nxt = (*cap_next)[cur] ?? uint::max;
+		if (nxt == uint::max || nxt == start_v) break;
+		cur = nxt;
+	}
+	if (cap.loop.len() >= 3) next_faces.push(cap);
+}
+
 // Clip convex `cell` against half-space `normal . x <= plane_d` and tag the cap with `branch_id`.
 fn bool clip_poly_cell(PolyCell* cell, Vec3d normal, double plane_d, int branch_id) @local
 {
@@ -299,16 +430,7 @@ fn bool clip_poly_cell(PolyCell* cell, Vec3d normal, double plane_d, int branch_
 	{
 		foreach (&f : cell.faces)
 		{
-			bool all_on = true;
-			foreach (vi : f.loop)
-			{
-				if (side[vi] != 0)
-				{
-					all_on = false;
-					break;
-				}
-			}
-			if (all_on)
+			if (face_all_on_plane(f.loop.array_view(), side.array_view()))
 			{
 				f.branch_id = branch_id;
 				return true;
@@ -328,122 +450,13 @@ fn bool clip_poly_cell(PolyCell* cell, Vec3d normal, double plane_d, int branch_
 
 	foreach (&f : cell.faces)
 	{
-		sz n_in = 0;
-		sz n_out = 0;
-		foreach (vi : f.loop)
+		if (clip_cell_face(cell, f, &dist, &side, &split_map, &cap_next, &next_faces, branch_id))
 		{
-			if (side[vi] < 0) n_in++;
-			if (side[vi] > 0) n_out++;
-		}
-
-		if (n_in == 0)
-		{
-			if (n_out == 0 && f.loop.len() >= 3)
-			{
-				f.branch_id = branch_id;
-				next_faces.push(*f);
-				found_coplanar = true;
-			}
-			continue;
-		}
-
-		List {uint} clipped;
-		clipped.tinit(f.loop.len() + 2);
-
-		if (n_out == 0)
-		{
-			clipped.push_all(f.loop.array_view());
-		}
-		else
-		{
-			sz cnt = f.loop.len();
-			for (sz i = 0; i < cnt; i++)
-			{
-				uint a = f.loop[i];
-				uint b = f.loop[(i + 1) % cnt];
-				int sa = side[a];
-				int sb = side[b];
-
-				if (sa <= 0) clipped.push(a);
-
-				if ((sa < 0 && sb > 0) || (sa > 0 && sb < 0))
-				{
-					ulong ekey = skin_edge_key(a, b);
-					uint mid_v;
-					if (try existing = split_map[ekey])
-					{
-						mid_v = existing;
-					}
-					else
-					{
-						// Order endpoints consistently (INSIDE -> OUTSIDE) for symmetric floating-point evaluation.
-						uint va = sa < 0 ? a : b;
-						uint vb = sa < 0 ? b : a;
-						double t = dist[va] / (dist[va] - dist[vb]);
-						Vec3d p_cut = cell.pts[va] + (cell.pts[vb] - cell.pts[va]) * t;
-						mid_v = (uint)cell.pts.len();
-						cell.pts.push(p_cut);
-						dist.push(0.0);
-						side.push(0);
-						split_map[ekey] = mid_v;
-					}
-					clipped.push(mid_v);
-				}
-			}
-		}
-
-		// Compact consecutive duplicate indices that can occur if a split coincides with a vertex.
-		List {uint} clean;
-		clean.tinit(clipped.len());
-		foreach (vi : clipped)
-		{
-			if (clean.len() == 0 || clean[^1] != vi) clean.push(vi);
-		}
-		while (clean.len() > 1 && clean[^1] == clean[0]) (void)clean.pop();
-
-		if (clean.len() < 3) continue;
-
-		// Record reverse half-edges on the clip plane (`ON -> ON`) for the new cap loop.
-		for (sz i = 0; i < clean.len(); i++)
-		{
-			uint a = clean[i];
-			uint b = clean[(i + 1) % clean.len()];
-			if (side[a] == 0 && side[b] == 0) cap_next[b] = a;
-		}
-
-		PolyCellFace nf;
-		nf.loop = clean;
-		nf.branch_id = f.branch_id;
-		next_faces.push(nf);
-	}
-
-	if (!found_coplanar && cap_next.len() >= 3)
-	{
-		uint start_v = uint::max;
-		cap_next.@each(; uint k, uint _v)
-		{
-			if (k < start_v) start_v = k;
-		};
-
-		if (start_v != uint::max)
-		{
-			PolyCellFace cap;
-			cap.loop.tinit(cap_next.len());
-			cap.branch_id = branch_id;
-
-			uint cur = start_v;
-			sz limit = cap_next.len() + 2;
-			for (sz step = 0; step < limit; step++)
-			{
-				cap.loop.push(cur);
-				uint nxt = cap_next[cur] ?? uint::max;
-				if (nxt == uint::max || nxt == start_v) break;
-				cur = nxt;
-			}
-			if (cap.loop.len() >= 3) next_faces.push(cap);
+			found_coplanar = true;
 		}
 	}
 
+	if (!found_coplanar) build_cap_face(&cap_next, branch_id, &next_faces);
 	cell.faces = next_faces;
 	return true;
 }
@@ -513,6 +526,38 @@ fn bool cell_edge_safe_to_collapse(PolyCell* cell, uint a, uint b, List {uint}* 
 	return true;
 }
 
+fn uint[2]? find_shortest_collapsible_edge(
+	PolyCell* cell,
+	double min_sq,
+	List {uint}* nbrs_a,
+	List {uint}* nbrs_b) @local
+{
+	uint best_a = 0;
+	uint best_b = 0;
+	double best_sq = min_sq;
+
+	foreach (&f : cell.faces)
+	{
+		sz n = f.loop.len();
+		for (sz i = 0; i < n; i++)
+		{
+			uint a = f.loop[i];
+			uint b = f.loop[(i + 1) % n];
+			if (a == b) continue;
+			Vec3d d = cell.pts[a] - cell.pts[b];
+			double d2 = d.dot(d);
+			if (d2 < best_sq && cell_edge_safe_to_collapse(cell, a, b, nbrs_a, nbrs_b))
+			{
+				best_sq = d2;
+				best_a = a < b ? a : b;
+				best_b = a < b ? b : a;
+			}
+		}
+	}
+	if (best_a == best_b) return NOT_FOUND~;
+	return { best_a, best_b };
+}
+
 fn void collapse_tiny_cell_edges(PolyCell* cell, double min_len) @local
 {
 	double min_sq = min_len * min_len;
@@ -523,32 +568,10 @@ fn void collapse_tiny_cell_edges(PolyCell* cell, double min_len) @local
 
 	for (int pass = 0; pass < 8; pass++)
 	{
-		uint best_a = 0;
-		uint best_b = 0;
-		double best_sq = min_sq;
-		bool found = false;
-
-		foreach (&f : cell.faces)
-		{
-			sz n = f.loop.len();
-			for (sz i = 0; i < n; i++)
-			{
-				uint a = f.loop[i];
-				uint b = f.loop[(i + 1) % n];
-				if (a == b) continue;
-				Vec3d d = cell.pts[a] - cell.pts[b];
-				double d2 = d.dot(d);
-				if (d2 < best_sq && cell_edge_safe_to_collapse(cell, a, b, &nbrs_a, &nbrs_b))
-				{
-					best_sq = d2;
-					best_a = a < b ? a : b;
-					best_b = a < b ? b : a;
-					found = true;
-				}
-			}
-		}
-
-		if (!found) break;
+		uint[2]? edge = find_shortest_collapsible_edge(cell, min_sq, &nbrs_a, &nbrs_b);
+		if (catch edge) break;
+		uint best_a = edge[0];
+		uint best_b = edge[1];
 
 		int branches_a = 0;
 		int branches_b = 0;
@@ -702,7 +725,7 @@ fn void bridge_facet_to_quad(
 	for (sz j = 0; j < 4; j++)
 	{
 		sz j_prev = (j + 3) % 4;
-		if (orient2d(q2[j_prev], q2[j], p2[i0]) < -1e-12)
+		if (kmath::orient2d(q2[j_prev], q2[j], p2[i0]) < -1e-12)
 		{
 			Vec2d diff = p2[i0] - q2[j];
 			double d2 = diff.x * diff.x + diff.y * diff.y;
@@ -727,9 +750,9 @@ fn void bridge_facet_to_quad(
 
 		bool p_avail = p_done < m;
 		bool q_avail = q_done < 4;
-		bool q_ok = q_avail && orient2d(q2[qi], q2[q_next], p2[pi]) < -1e-12;
-		bool p_next_out = p_avail && orient2d(q2[qi], q2[q_next], p2[p_next]) < -1e-12;
-		bool p_ok = p_avail && (p_next_out || orient2d(q2[q_prev], q2[qi], p2[p_next]) < -1e-12);
+		bool q_ok = q_avail && kmath::orient2d(q2[qi], q2[q_next], p2[pi]) < -1e-12;
+		bool p_next_out = p_avail && kmath::orient2d(q2[qi], q2[q_next], p2[p_next]) < -1e-12;
+		bool p_ok = p_avail && (p_next_out || kmath::orient2d(q2[q_prev], q2[qi], p2[p_next]) < -1e-12);
 
 		if (q_ok && p_next_out)
 		{
@@ -795,7 +818,7 @@ fn void bridge_facet_to_quad(
 	}
 }
 
-fn bool? emit_hub_and_sockets(
+fn void? emit_hub_and_sockets(
 	PolyMesh* out,
 	SkinNode[] nodes,
 	int u,
@@ -956,8 +979,6 @@ fn bool? emit_hub_and_sockets(
 	{
 		if (!ok) return INVALID_SKIN_TREE~;
 	}
-
-	return true;
 }
 
 // Emit a mitered 4-vertex joint ring for a degree-2 chain node, storing both half-edge sockets.
@@ -1104,7 +1125,7 @@ fn void emit_bone_tube(
 	}
 }
 
-fn bool? validate_skin_tree(SkinNode[] nodes, SkinTreeOptions opts, int* out_limb_segs, float* out_uv_weight) @local
+fn void? validate_skin_tree(SkinNode[] nodes, SkinTreeOptions opts, int* out_limb_segs, float* out_uv_weight) @local
 {
 	if (nodes.len == 0) return INVALID_SKIN_TREE~;
 	if (opts.subdivs < 0 || opts.subdivs > 3) return INVALID_SKIN_TREE~;
@@ -1159,8 +1180,16 @@ fn bool? validate_skin_tree(SkinNode[] nodes, SkinTreeOptions opts, int* out_lim
 			cur = (sz)nodes[cur].parent;
 		}
 	}
+}
 
-	return true;
+fn uint[4]? find_socket_ring(HalfEdgeSocket[] half_edges, NodeAdj adj, int target_neighbor) @local
+{
+	for (sz k = 0; k < adj.count; k++)
+	{
+		HalfEdgeSocket he = half_edges[adj.start + k];
+		if (he.neighbor == target_neighbor) return he.verts;
+	}
+	return INVALID_SKIN_TREE~;
 }
 
 <*
@@ -1229,7 +1258,7 @@ fn PolyMesh? build_skin_tree(
 
 	PolyMesh out;
 	out.init(allocator);
-	defer (catch err) out.free();
+	defer catch out.free();
 
 	RegionId[] node_regions = alloc::new_array(tmem, RegionId, n);
 	for (sz i = 0; i < n; i++)
@@ -1270,24 +1299,11 @@ fn PolyMesh? build_skin_tree(
 		int p = nodes[c].parent;
 		if (p < 0) continue;
 
-		uint[4] start_ring;
-		bool found_start = false;
-		for (sz k = 0; k < adj[p].count; k++)
-		{
-			HalfEdgeSocket he = half_edges[adj[p].start + k];
-			if (he.neighbor == (int)c)
-			{
-				start_ring = he.verts;
-				found_start = true;
-				break;
-			}
-		}
+		uint[4] start_ring = find_socket_ring(half_edges, adj[p], (int)c)!;
 
 		// Parent link is always stored at slot 0 of child `c` when `parent >= 0`.
 		uint[4] child_out = half_edges[adj[c].start].verts;
 		uint[4] end_ring = { child_out[0], child_out[3], child_out[2], child_out[1] };
-
-		if (!found_start) return INVALID_SKIN_TREE~;
 
 		RegionId seg_reg = node_regions[c] != 0 ? node_regions[c] : node_regions[p];
 		emit_bone_tube(&out, start_ring, end_ring, limb_segs, uv_weight, seg_reg);

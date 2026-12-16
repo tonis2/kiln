@@ -289,29 +289,6 @@ struct SculptProjBasis @local
 	double border_fade;
 }
 
-fn ulong sculpt_edge_key(uint a, uint b) @local @inline
-{
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
-}
-
-fn double smoothstep_d(double edge0, double edge1, double x) @local @inline
-{
-	double denom = edge1 - edge0;
-	if (math::abs(denom) < 1e-12) return x >= edge1 ? 1.0 : 0.0;
-	double t = math::clamp((x - edge0) / denom, 0.0, 1.0);
-	return t * t * (3.0 - 2.0 * t);
-}
-
-fn double brush_falloff(double dist, double radius) @local @inline
-{
-	if (dist >= radius) return 0.0;
-	double t = dist / radius;
-	double u = 1.0 - t * t;
-	return u * u;
-}
-
 // Smooth C^1 union in [0, 1] avoids double-counting overlap ridges along X = 0.
 fn double combine_mirror_weights(double wr, double wl) @local @inline
 {
@@ -457,13 +434,7 @@ fn Vec3d sculpt_brush_vector(
 fn PolyMesh sculpt_subdivide_once(PolyMesh* src, Allocator allocator) @local => @pool()
 {
 	PolyMesh out;
-	out.init(allocator);
-	out.smooth_shading = src.smooth_shading;
-	out.smooth_angle_deg = src.smooth_angle_deg;
-	out.pivot = src.pivot;
-	out.collider = src.collider;
-	out.extras.merge_from(&src.extras);
-	out.copy_regions_from(src);
+	out.init_like(src, allocator);
 
 	if (src.verts.len() == 0 || src.faces.len() == 0) return out;
 
@@ -506,7 +477,7 @@ fn PolyMesh sculpt_subdivide_once(PolyMesh* src, Allocator allocator) @local => 
 			uint vb = src.face_verts[f.start + (i + 1) % f.count];
 			centroid += src.verts[va];
 
-			ulong key = sculpt_edge_key(va, vb);
+			ulong key = undirected_edge_key(va, vb);
 			uint mid_idx;
 			if (try cached = edge_mid[key])
 			{
@@ -572,7 +543,7 @@ fn PolyMesh sculpt_subdivide_once(PolyMesh* src, Allocator allocator) @local => 
 			double w = entry.value;
 			if (w > 0.0 && a != b && a < src_nv && b < src_nv)
 			{
-				if (try mid = edge_mid[sculpt_edge_key(a, b)])
+				if (try mid = edge_mid[undirected_edge_key(a, b)])
 				{
 					out.set_edge_crease(a, mid, w);
 					out.set_edge_crease(mid, b, w);
@@ -649,13 +620,19 @@ fn void compute_smooth_vertex_normals_from(PolyMesh* m, Vec3d[] verts, Vec3d[] o
 	}
 }
 
-// Accumulate Newell polygon area vectors per face to produce area-weighted unit vertex normals.
+<*
+ Accumulate Newell polygon area vectors per face to produce area-weighted unit vertex normals.
+
+ @param [&in] m : "Source mesh"
+ @param [inout] out_normals : "Destination unit normal buffer matching `m.verts.len()`"
+ @require out_normals.len == m.verts.len() : "Normal buffer must match mesh vertex count"
+*>
 fn void compute_smooth_vertex_normals(PolyMesh* m, Vec3d[] out_normals) @private
 {
 	compute_smooth_vertex_normals_from(m, m.verts.array_view(), out_normals);
 }
 
-// Flat 1-ring CSR vertex adjacency and open-boundary classification allocated in `tmem`.
+<* Flat 1-ring CSR vertex adjacency and open-boundary classification allocated in `tmem`. *>
 struct SculptAdjacency @private
 {
 	bool[] is_boundary;
@@ -664,7 +641,13 @@ struct SculptAdjacency @private
 	uint[] adj;
 }
 
-// Build 1-ring CSR adjacency for `m` in `tmem`. Must be called inside an active `@pool()`.
+<*
+ Build 1-ring CSR vertex adjacency for `m` in `tmem`. Must be called inside an active `@pool()`.
+
+ @param [&in] m : "Source mesh"
+
+ @return "Scratch CSR adjacency backed by `tmem`"
+*>
 fn SculptAdjacency sculpt_build_adjacency(PolyMesh* m) @private
 {
 	sz vert_count = m.verts.len();
@@ -692,7 +675,7 @@ fn SculptAdjacency sculpt_build_adjacency(PolyMesh* m) @private
 			if (v0 == v1) continue;
 			uint lo = v0 < v1 ? v0 : v1;
 			uint hi = v0 < v1 ? v1 : v0;
-			ulong key = sculpt_edge_key(lo, hi);
+			ulong key = undirected_edge_key(lo, hi);
 			if (try c = edge_counts[key])
 			{
 				edge_counts[key] = c + 1;
@@ -707,7 +690,7 @@ fn SculptAdjacency sculpt_build_adjacency(PolyMesh* m) @private
 
 	foreach (e : unique_edges)
 	{
-		ulong key = sculpt_edge_key(e[0], e[1]);
+		ulong key = undirected_edge_key(e[0], e[1]);
 		if ((edge_counts[key] ?? 0) == 1)
 		{
 			is_boundary[e[0]] = true;
@@ -741,7 +724,23 @@ fn SculptAdjacency sculpt_build_adjacency(PolyMesh* m) @private
 	};
 }
 
-// Execute `iterations` alternating Taubin (`lambda/mu`) Jacobi passes over `verts` in `tmem`.
+<*
+ Execute `iterations` alternating Taubin (`lambda` / `mu`) Jacobi passes over `verts` in `tmem`.
+ Must be called inside an active `@pool()`.
+
+ @param [inout] verts : "Vertex positions updated in place"
+ @param [&in] adj_data : "Prebuilt 1-ring CSR vertex adjacency matching `verts.len`"
+ @param [in] weights : "Optional per-vertex weights in `[0, 1]` (empty applies weight `1.0` to all)"
+ @param strength : "Step scale multiplier (`<= 0` is a no-op)"
+ @param iterations : "Number of shrink/expand pairs (`<= 0` is a no-op)"
+ @param mirror_x : "When true, pin vertices marked in `is_x0` onto `x = 0`"
+ @param [in] is_x0 : "Optional seam-vertex flags matching `verts.len`"
+ @param lambda : "Positive shrink factor (default `0.5`)"
+ @param mu : "Negative inflate factor (default `-0.53`)"
+ @require adj_data.deg.len == verts.len : "Adjacency vertex count must match verts"
+ @require weights.len == 0 || weights.len == verts.len : "Weights length must be empty or match verts"
+ @require is_x0.len == 0 || is_x0.len == verts.len : "Seam flags length must be empty or match verts"
+*>
 fn void sculpt_taubin_passes(
 	Vec3d[] verts,
 	SculptAdjacency* adj_data,
@@ -749,7 +748,9 @@ fn void sculpt_taubin_passes(
 	double strength,
 	int iterations,
 	bool mirror_x,
-	bool[] is_x0) @private
+	bool[] is_x0,
+	double lambda = 0.5,
+	double mu = -0.53) @private
 {
 	sz vert_count = verts.len;
 	if (vert_count == 0 || iterations <= 0 || strength <= 0.0) return;
@@ -758,7 +759,7 @@ fn void sculpt_taubin_passes(
 	Vec3d[] nxt = alloc::new_array(tmem, Vec3d, vert_count);
 	cur[..] = verts[..];
 
-	double[2] factors = { 0.5 * strength, -0.53 * strength };
+	double[2] factors = { lambda * strength, mu * strength };
 	for (int it = 0; it < iterations; it++)
 	{
 		foreach (f : factors)
@@ -793,47 +794,75 @@ fn void sculpt_taubin_passes(
 	verts[..] = cur[..];
 }
 
-struct SculptDistHeap @local
+<* One `(key, val)` priority entry popped from `SculptDistHeap`. *>
+struct SculptDistEntry @private
+{
+	double key;
+	uint val;
+}
+
+<* Scratch binary min-heap in `tmem` keyed by distance for geodesic Dijkstra traversals. *>
+struct SculptDistHeap @private
 {
 	List {double} keys;
 	List {uint} vals;
 }
 
-fn void SculptDistHeap.tinit(&self, sz cap)
+<*
+ Initialize `heap` in `tmem` with initial capacity `cap`. Must be called inside an active `@pool()`.
+
+ @param [&inout] heap : "Min-heap to initialize"
+ @param cap : "Initial capacity hint"
+*>
+fn void sculpt_heap_tinit(SculptDistHeap* heap, sz cap) @private
 {
-	self.keys.tinit(cap);
-	self.vals.tinit(cap);
+	heap.keys.tinit(cap);
+	heap.vals.tinit(cap);
 }
 
-fn void SculptDistHeap.push(&self, double key, uint val)
+<*
+ Push `(key, val)` onto `heap`, preserving min-heap order on `key`.
+
+ @param [&inout] heap : "Target min-heap"
+ @param key : "Priority distance key"
+ @param val : "Associated vertex index"
+*>
+fn void sculpt_heap_push(SculptDistHeap* heap, double key, uint val) @private
 {
-	sz i = self.keys.len();
-	self.keys.push(key);
-	self.vals.push(val);
+	sz i = heap.keys.len();
+	heap.keys.push(key);
+	heap.vals.push(val);
 	while (i > 0)
 	{
 		sz parent = (i - 1) / 2;
-		if (self.keys[parent] <= self.keys[i]) break;
-		@swap(self.keys[parent], self.keys[i]);
-		@swap(self.vals[parent], self.vals[i]);
+		if (heap.keys[parent] <= heap.keys[i]) break;
+		@swap(heap.keys[parent], heap.keys[i]);
+		@swap(heap.vals[parent], heap.vals[i]);
 		i = parent;
 	}
 }
 
-fn bool SculptDistHeap.pop(&self, double* out_key, uint* out_val)
+<*
+ Pop and return the minimum-key entry from `heap`, or `NOT_FOUND` when empty.
+
+ @param [&inout] heap : "Target min-heap"
+
+ @return "Minimum-key `(key, val)` entry"
+ @return? NOT_FOUND
+*>
+fn SculptDistEntry? sculpt_heap_pop(SculptDistHeap* heap) @private
 {
-	sz n = self.keys.len();
-	if (n == 0) return false;
-	*out_key = self.keys[0];
-	*out_val = self.vals[0];
+	sz n = heap.keys.len();
+	if (n == 0) return NOT_FOUND~;
+	SculptDistEntry top = { .key = heap.keys[0], .val = heap.vals[0] };
 	n--;
 	if (n > 0)
 	{
-		self.keys[0] = self.keys[n];
-		self.vals[0] = self.vals[n];
+		heap.keys[0] = heap.keys[n];
+		heap.vals[0] = heap.vals[n];
 	}
-	(void)self.keys.pop();
-	(void)self.vals.pop();
+	(void)heap.keys.pop();
+	(void)heap.vals.pop();
 
 	sz i = 0;
 	while (true)
@@ -841,90 +870,259 @@ fn bool SculptDistHeap.pop(&self, double* out_key, uint* out_val)
 		sz left = i * 2 + 1;
 		sz right = left + 1;
 		sz smallest = i;
-		if (left < n && self.keys[left] < self.keys[smallest]) smallest = left;
-		if (right < n && self.keys[right] < self.keys[smallest]) smallest = right;
+		if (left < n && heap.keys[left] < heap.keys[smallest]) smallest = left;
+		if (right < n && heap.keys[right] < heap.keys[smallest]) smallest = right;
 		if (smallest == i) break;
-		@swap(self.keys[i], self.keys[smallest]);
-		@swap(self.vals[i], self.vals[smallest]);
+		@swap(heap.keys[i], heap.keys[smallest]);
+		@swap(heap.vals[i], heap.vals[smallest]);
 		i = smallest;
 	}
-	return true;
+	return top;
 }
 
-fn ulong sculpt_sym_cell_key(long ix, long iy, long iz) @local @inline
+struct SculptSpatialHash @local
 {
-	ulong hx = (ulong)ix * 73856093;
-	ulong hy = (ulong)iy * 19349663;
-	ulong hz = (ulong)iz * 83492791;
-	return kmath::splitmix64(hx ^ hy ^ hz);
+	double inv_cell;
+	HashMap {ulong, sz} cell_head;
+	sz[] next;
 }
 
-// Find `-X` <-> `+X` vertex twin pairs within `eps`; returns `-1` per vertex without a twin.
+fn SculptSpatialHash sculpt_hash_build(Vec3d[] pts, double cell_size) @local
+{
+	double inv_cell = 1.0 / cell_size;
+	HashMap {ulong, sz} cell_head;
+	cell_head.tinit(pts.len * 2 + 16);
+	sz[] next = alloc::new_array(tmem, sz, pts.len);
+
+	foreach (i, p : pts)
+	{
+		ulong key = cell_hash_key(
+			(long)math::floor(p.x * inv_cell),
+			(long)math::floor(p.y * inv_cell),
+			(long)math::floor(p.z * inv_cell));
+		next[i] = cell_head[key] ?? -1;
+		cell_head[key] = i;
+	}
+	return { .inv_cell = inv_cell, .cell_head = cell_head, .next = next };
+}
+
+fn sz? sculpt_hash_nearest(
+	SculptSpatialHash* h,
+	Vec3d[] pts,
+	Vec3d target,
+	double max_dist_sq,
+	Vec3d[] norms = {},
+	Vec3d match_norm = { 0.0, 0.0, 0.0 }) @local
+{
+	long cx = (long)math::floor(target.x * h.inv_cell);
+	long cy = (long)math::floor(target.y * h.inv_cell);
+	long cz = (long)math::floor(target.z * h.inv_cell);
+	bool filter_norm = norms.len == pts.len && match_norm.dot(match_norm) > 0.5;
+
+	sz best = -1;
+	double best_d2 = max_dist_sq;
+	for (int off = 0; off < 27; off++)
+	{
+		long dx = (long)(off % 3) - 1;
+		long dy = (long)((off / 3) % 3) - 1;
+		long dz = (long)(off / 9) - 1;
+		sz? head = h.cell_head[cell_hash_key(cx + dx, cy + dy, cz + dz)];
+		if (catch head) continue;
+
+		for (sz cur = head; cur >= 0; cur = h.next[cur])
+		{
+			if (filter_norm && norms[cur].dot(match_norm) <= 0.3) continue;
+			Vec3d d = pts[cur] - target;
+			double d2 = d.dot(d);
+			if (d2 <= best_d2)
+			{
+				best_d2 = d2;
+				best = cur;
+			}
+		}
+	}
+
+	if (best < 0) return NOT_FOUND~;
+	return best;
+}
+
+<*
+ Find `-X` <-> `+X` vertex twin pairs within `eps`; writes `-1` per vertex without a twin.
+ Must be called inside an active `@pool()`.
+
+ @param [&in] m : "Source mesh"
+ @param eps : "Twin matching tolerance in meters"
+ @param [out] out_twin : "Destination twin-index slice matching `m.verts.len()`"
+ @require out_twin.len == m.verts.len() : "Twin buffer must match mesh vertex count"
+*>
 fn void sculpt_find_x_twins(PolyMesh* m, double eps, sz[] out_twin) @private
 {
 	sz nv = m.verts.len();
-	foreach (&tw : out_twin) *tw = -1;
+	for (sz i = 0; i < out_twin.len; i++) out_twin[i] = -1;
 	if (nv == 0 || eps <= 0.0) return;
 
-	double inv_eps = 1.0 / eps;
+	Vec3d[] verts = m.verts.array_view();
+	SculptSpatialHash grid = sculpt_hash_build(verts, eps);
 	double eps_sq = eps * eps;
-	HashMap {ulong, sz} cell_head;
-	cell_head.tinit(nv * 2 + 16);
-	sz[] vert_next = alloc::new_array(tmem, sz, nv);
 
 	for (sz i = 0; i < nv; i++)
 	{
-		Vec3d p = m.verts[i];
-		ulong key = sculpt_sym_cell_key(
-			(long)math::floor(p.x * inv_eps),
-			(long)math::floor(p.y * inv_eps),
-			(long)math::floor(p.z * inv_eps));
-		vert_next[i] = cell_head[key] ?? -1;
-		cell_head[key] = i;
-	}
-
-	for (sz i = 0; i < nv; i++)
-	{
-		Vec3d p = m.verts[i];
+		Vec3d p = verts[i];
 		if (math::abs(p.x) <= eps) continue;
 		Vec3d mp = { -p.x, p.y, p.z };
-		long cx = (long)math::floor(mp.x * inv_eps);
-		long cy = (long)math::floor(mp.y * inv_eps);
-		long cz = (long)math::floor(mp.z * inv_eps);
-
-		sz best_j = -1;
-		double best_d2 = eps_sq;
-		for (long dx = -1; dx <= 1; dx++)
+		if (try best_j = sculpt_hash_nearest(&grid, verts, mp, eps_sq))
 		{
-			for (long dy = -1; dy <= 1; dy++)
-			{
-				for (long dz = -1; dz <= 1; dz++)
-				{
-					ulong key = sculpt_sym_cell_key(cx + dx, cy + dy, cz + dz);
-					if (try head = cell_head[key])
-					{
-						sz cur = head;
-						while (cur >= 0)
-						{
-							Vec3d d = m.verts[cur] - mp;
-							double d2 = d.dot(d);
-							if (d2 <= best_d2)
-							{
-								best_d2 = d2;
-								best_j = cur;
-							}
-							cur = vert_next[cur];
-						}
-					}
-				}
-			}
+			out_twin[i] = best_j;
 		}
-		if (best_j >= 0) out_twin[i] = best_j;
 	}
 }
 
-// Compute per-vertex selection weights in `[0, 1]` with optional surface-metric boundary feathering
-// and X-mirror face expansion. Must be called inside an active `@pool()`.
+fn void sculpt_mirror_face_selection(PolyMesh* m, bool[] face_sel) @local
+{
+	sz nf = m.faces.len();
+	double edge_sum = 0.0;
+	sz edge_cnt = 0;
+	Vec3d[] fcentroids = alloc::new_array(tmem, Vec3d, nf);
+	Vec3d[] fnorms = alloc::new_array(tmem, Vec3d, nf);
+
+	for (sz fi = 0; fi < nf; fi++)
+	{
+		uint[] loop = m.face_indices(fi);
+		Vec3d c = { 0.0, 0.0, 0.0 };
+		for (sz k = 0; k < loop.len; k++)
+		{
+			Vec3d a = m.verts[loop[k]];
+			Vec3d b = m.verts[loop[(k + 1) % loop.len]];
+			c += a;
+			edge_sum += (b - a).length();
+			edge_cnt++;
+		}
+		fcentroids[fi] = loop.len > 0 ? c / (double)loop.len : (Vec3d){ 0.0, 0.0, 0.0 };
+		fnorms[fi] = m.face_normal(fi);
+	}
+
+	double avg_edge = edge_cnt > 0 ? edge_sum / (double)edge_cnt : 0.01;
+	double tol = math::max(avg_edge * 0.75, 1e-5);
+	SculptSpatialHash grid = sculpt_hash_build(fcentroids, tol);
+	double tol_sq = tol * tol;
+
+	bool[] mirrored_sel = alloc::new_array(tmem, bool, nf);
+	mirrored_sel[..] = face_sel[..];
+	for (sz fi = 0; fi < nf; fi++)
+	{
+		if (!face_sel[fi]) continue;
+		Vec3d mc = { -fcentroids[fi].x, fcentroids[fi].y, fcentroids[fi].z };
+		Vec3d mn = { -fnorms[fi].x, fnorms[fi].y, fnorms[fi].z };
+		if (try best_fj = sculpt_hash_nearest(&grid, fcentroids, mc, tol_sq, fnorms, mn))
+		{
+			mirrored_sel[best_fj] = true;
+		}
+	}
+	face_sel[..] = mirrored_sel[..];
+}
+
+fn void sculpt_feather_weights_geodesic(
+	PolyMesh* m,
+	uint[] sel_inc,
+	uint[] total_inc,
+	double feather,
+	SculptAdjacency* adj_opt,
+	double[] out_weights) @local
+{
+	sz nv = m.verts.len();
+	SculptAdjacency local_adj;
+	SculptAdjacency* adj = adj_opt;
+	if (adj == null)
+	{
+		local_adj = sculpt_build_adjacency(m);
+		adj = &local_adj;
+	}
+
+	double half_w = feather * 0.5;
+	double[] dist = alloc::new_array(tmem, double, nv);
+	SculptDistHeap heap;
+	sculpt_heap_tinit(&heap, nv / 4 + 16);
+
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (sel_inc[vi] > 0 && sel_inc[vi] < total_inc[vi])
+		{
+			dist[vi] = 0.0;
+			sculpt_heap_push(&heap, 0.0, (uint)vi);
+		}
+		else
+		{
+			dist[vi] = double::max;
+		}
+	}
+
+	if (heap.keys.len() == 0)
+	{
+		for (sz vi = 0; vi < nv; vi++)
+		{
+			out_weights[vi] = sel_inc[vi] > 0 ? 1.0 : 0.0;
+		}
+		return;
+	}
+
+	while (try top = sculpt_heap_pop(&heap))
+	{
+		double d_u = top.key;
+		uint u = top.val;
+		if (d_u > dist[u] || d_u >= half_w) continue;
+		bool u_bnd = sel_inc[u] > 0 && sel_inc[u] < total_inc[u];
+		bool u_in = sel_inc[u] == total_inc[u];
+		sz start = adj.adj_off[u];
+		sz end = adj.adj_off[u + 1];
+		for (sz j = start; j < end; j++)
+		{
+			uint v = adj.adj[j];
+			if (sel_inc[v] > 0 && sel_inc[v] < total_inc[v]) continue;
+			bool v_in = sel_inc[v] == total_inc[v];
+			if (!u_bnd && u_in != v_in) continue;
+			double nd = d_u + (m.verts[v] - m.verts[u]).length();
+			if (nd < dist[v] && nd < half_w)
+			{
+				dist[v] = nd;
+				sculpt_heap_push(&heap, nd, v);
+			}
+		}
+	}
+
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (sel_inc[vi] > 0 && sel_inc[vi] < total_inc[vi])
+		{
+			out_weights[vi] = 0.5;
+		}
+		else if (sel_inc[vi] > 0)
+		{
+			out_weights[vi] = dist[vi] < half_w ? kmath::smoothstep_d(-half_w, half_w, dist[vi]) : 1.0;
+		}
+		else
+		{
+			out_weights[vi] = dist[vi] < half_w ? kmath::smoothstep_d(-half_w, half_w, -dist[vi]) : 0.0;
+		}
+	}
+}
+
+<*
+ Compute per-vertex selection weights in `[0, 1]` with optional surface-metric boundary feathering
+ and X-mirror face expansion. Must be called inside an active `@pool()`.
+
+ @param [&in] m : "Source mesh"
+ @param faces : "Face selector mask"
+ @param feather : "Geodesic boundary feather width in meters (`<= 0` uses incidence fraction or binary mask)"
+ @param mirror_x : "When true, mirror selected faces and symmetrize vertex weights across `X = 0`"
+ @param hard_binary : "When true and `feather <= 0`, assign `1.0` to any incident vertex instead of fraction"
+ @param [in] adj_opt : "Optional prebuilt 1-ring adjacency (null builds one on demand)"
+ @param [inout] out_weights : "Destination weight buffer matching `m.verts.len()`"
+ @param [in] precomputed_twins : "Optional precomputed X-twin indices matching `m.verts.len()`"
+ @require out_weights.len == m.verts.len() : "Weights buffer must match mesh vertex count"
+ @require precomputed_twins.len == 0 || precomputed_twins.len == m.verts.len() : "Twins slice must be empty or match vertex count"
+
+ @return "True when at least one face was selected"
+*>
 fn bool sculpt_compute_feathered_weights(
 	PolyMesh* m,
 	FaceSelector faces,
@@ -932,7 +1130,8 @@ fn bool sculpt_compute_feathered_weights(
 	bool mirror_x,
 	bool hard_binary,
 	SculptAdjacency* adj_opt,
-	double[] out_weights) @private
+	double[] out_weights,
+	sz[] precomputed_twins = {}) @private
 {
 	if (faces.kind == ALL)
 	{
@@ -955,92 +1154,7 @@ fn bool sculpt_compute_feathered_weights(
 		if (fi >= 0 && fi < nf) face_sel[fi] = true;
 	}
 
-	if (mirror_x)
-	{
-		// Mirror selected faces across X=0 by matching face centroids and mirrored normals.
-		double edge_sum = 0.0;
-		sz edge_cnt = 0;
-		Vec3d[] fcentroids = alloc::new_array(tmem, Vec3d, nf);
-		Vec3d[] fnorms = alloc::new_array(tmem, Vec3d, nf);
-		for (sz fi = 0; fi < nf; fi++)
-		{
-			uint[] loop = m.face_indices(fi);
-			Vec3d c = { 0.0, 0.0, 0.0 };
-			for (sz k = 0; k < loop.len; k++)
-			{
-				Vec3d a = m.verts[loop[k]];
-				Vec3d b = m.verts[loop[(k + 1) % loop.len]];
-				c += a;
-				edge_sum += (b - a).length();
-				edge_cnt++;
-			}
-			fcentroids[fi] = loop.len > 0 ? c / (double)loop.len : (Vec3d){ 0.0, 0.0, 0.0 };
-			fnorms[fi] = m.face_normal(fi);
-		}
-		double avg_edge = edge_cnt > 0 ? edge_sum / (double)edge_cnt : 0.01;
-		double tol = math::max(avg_edge * 0.75, 1e-5);
-		double inv_tol = 1.0 / tol;
-		double tol_sq = tol * tol;
-
-		HashMap {ulong, sz} fcell_head;
-		fcell_head.tinit(nf * 2 + 16);
-		sz[] fnext = alloc::new_array(tmem, sz, nf);
-		for (sz fi = 0; fi < nf; fi++)
-		{
-			Vec3d c = fcentroids[fi];
-			ulong key = sculpt_sym_cell_key(
-				(long)math::floor(c.x * inv_tol),
-				(long)math::floor(c.y * inv_tol),
-				(long)math::floor(c.z * inv_tol));
-			fnext[fi] = fcell_head[key] ?? -1;
-			fcell_head[key] = fi;
-		}
-
-		bool[] mirrored_sel = alloc::new_array(tmem, bool, nf);
-		mirrored_sel[..] = face_sel[..];
-		for (sz fi = 0; fi < nf; fi++)
-		{
-			if (!face_sel[fi]) continue;
-			Vec3d mc = { -fcentroids[fi].x, fcentroids[fi].y, fcentroids[fi].z };
-			Vec3d mn = { -fnorms[fi].x, fnorms[fi].y, fnorms[fi].z };
-			long cx = (long)math::floor(mc.x * inv_tol);
-			long cy = (long)math::floor(mc.y * inv_tol);
-			long cz = (long)math::floor(mc.z * inv_tol);
-
-			sz best_fj = -1;
-			double best_d2 = tol_sq;
-			for (long dx = -1; dx <= 1; dx++)
-			{
-				for (long dy = -1; dy <= 1; dy++)
-				{
-					for (long dz = -1; dz <= 1; dz++)
-					{
-						ulong key = sculpt_sym_cell_key(cx + dx, cy + dy, cz + dz);
-						if (try head = fcell_head[key])
-						{
-							sz cur = head;
-							while (cur >= 0)
-							{
-								if (fnorms[cur].dot(mn) > 0.3 || fnorms[fi].dot(fnorms[fi]) <= 0.5)
-								{
-									Vec3d diff = fcentroids[cur] - mc;
-									double d2 = diff.dot(diff);
-									if (d2 <= best_d2)
-									{
-										best_d2 = d2;
-										best_fj = cur;
-									}
-								}
-								cur = fnext[cur];
-							}
-						}
-					}
-				}
-			}
-			if (best_fj >= 0) mirrored_sel[best_fj] = true;
-		}
-		face_sel[..] = mirrored_sel[..];
-	}
+	if (mirror_x) sculpt_mirror_face_selection(m, face_sel);
 
 	uint[] total_inc = alloc::new_array(tmem, uint, nv);
 	uint[] sel_inc = alloc::new_array(tmem, uint, nv);
@@ -1071,87 +1185,18 @@ fn bool sculpt_compute_feathered_weights(
 	}
 	else
 	{
-		SculptAdjacency local_adj;
-		SculptAdjacency* adj = adj_opt;
-		if (adj == null)
-		{
-			local_adj = sculpt_build_adjacency(m);
-			adj = &local_adj;
-		}
-
-		double half_w = feather * 0.5;
-		double[] dist = alloc::new_array(tmem, double, nv);
-		SculptDistHeap heap;
-		heap.tinit(nv / 4 + 16);
-
-		for (sz vi = 0; vi < nv; vi++)
-		{
-			if (sel_inc[vi] > 0 && sel_inc[vi] < total_inc[vi])
-			{
-				dist[vi] = 0.0;
-				heap.push(0.0, (uint)vi);
-			}
-			else
-			{
-				dist[vi] = double::max;
-			}
-		}
-
-		if (heap.keys.len() == 0)
-		{
-			for (sz vi = 0; vi < nv; vi++)
-			{
-				out_weights[vi] = sel_inc[vi] > 0 ? 1.0 : 0.0;
-			}
-		}
-		else
-		{
-			double d_u = 0.0;
-			uint u = 0;
-			while (heap.pop(&d_u, &u))
-			{
-				if (d_u > dist[u] || d_u >= half_w) continue;
-				bool u_bnd = sel_inc[u] > 0 && sel_inc[u] < total_inc[u];
-				bool u_in = sel_inc[u] == total_inc[u];
-				sz start = adj.adj_off[u];
-				sz end = adj.adj_off[u + 1];
-				for (sz j = start; j < end; j++)
-				{
-					uint v = adj.adj[j];
-					if (sel_inc[v] > 0 && sel_inc[v] < total_inc[v]) continue;
-					bool v_in = sel_inc[v] == total_inc[v];
-					if (!u_bnd && u_in != v_in) continue;
-					double nd = d_u + (m.verts[v] - m.verts[u]).length();
-					if (nd < dist[v] && nd < half_w)
-					{
-						dist[v] = nd;
-						heap.push(nd, v);
-					}
-				}
-			}
-
-			for (sz vi = 0; vi < nv; vi++)
-			{
-				if (sel_inc[vi] > 0 && sel_inc[vi] < total_inc[vi])
-				{
-					out_weights[vi] = 0.5;
-				}
-				else if (sel_inc[vi] > 0)
-				{
-					out_weights[vi] = dist[vi] < half_w ? smoothstep_d(-half_w, half_w, dist[vi]) : 1.0;
-				}
-				else
-				{
-					out_weights[vi] = dist[vi] < half_w ? smoothstep_d(-half_w, half_w, -dist[vi]) : 0.0;
-				}
-			}
-		}
+		sculpt_feather_weights_geodesic(m, sel_inc, total_inc, feather, adj_opt, out_weights);
 	}
 
 	if (mirror_x)
 	{
-		sz[] twins = alloc::new_array(tmem, sz, nv);
-		sculpt_find_x_twins(m, 1e-6, twins);
+		sz[] twins = precomputed_twins;
+		if (twins.len != nv)
+		{
+			sz[] built = alloc::new_array(tmem, sz, nv);
+			sculpt_find_x_twins(m, 1e-6, built);
+			twins = built;
+		}
 		for (sz vi = 0; vi < nv; vi++)
 		{
 			sz tw = twins[vi];
@@ -1167,10 +1212,10 @@ fn bool sculpt_compute_feathered_weights(
 	return true;
 }
 
-// Compute per-vertex selection fraction in [0, 1] so non-ALL selectors feather smoothly at region borders.
-fn bool compute_face_vert_weights(PolyMesh* m, FaceSelector faces, double[] out_weights) @local
+// Compute per-vertex selection fraction in [0, 1] with optional X-mirroring so non-ALL selectors feather cleanly.
+fn bool compute_face_vert_weights(PolyMesh* m, FaceSelector faces, bool mirror_x, double[] out_weights) @local
 {
-	return sculpt_compute_feathered_weights(m, faces, 0.0, false, false, null, out_weights);
+	return sculpt_compute_feathered_weights(m, faces, 0.0, mirror_x, false, null, out_weights);
 }
 
 fn SculptProjBasis? resolve_proj_basis(DisplaceProjParams* params) @local
@@ -1348,10 +1393,21 @@ fn double sample_height_bicubic(
 	return math::clamp(catmull_rom_1d(rows[0], rows[1], rows[2], rows[3], ty), clamp_lo, clamp_hi);
 }
 
-fn void closest_point_on_polyline(Vec3d p, Vec3d[] path, Vec3d* out_q, double* out_dist) @local
+struct PolylineHit @local
+{
+	Vec3d point;
+	double dist;
+	sz seg;
+	double t;
+}
+
+fn PolylineHit closest_point_on_polyline(Vec3d p, Vec3d[] path) @local
 {
 	double best_d2 = double::max;
 	Vec3d best_q = path[0];
+	sz best_seg = 0;
+	double best_t = 0.0;
+
 	for (sz i = 0; i + 1 < path.len; i++)
 	{
 		Vec3d a = path[i];
@@ -1366,10 +1422,11 @@ fn void closest_point_on_polyline(Vec3d p, Vec3d[] path, Vec3d* out_q, double* o
 		{
 			best_d2 = d2;
 			best_q = q;
+			best_seg = i;
+			best_t = t;
 		}
 	}
-	*out_q = best_q;
-	*out_dist = math::sqrt(best_d2);
+	return { .point = best_q, .dist = math::sqrt(best_d2), .seg = best_seg, .t = best_t };
 }
 
 <*
@@ -1394,7 +1451,7 @@ fn PolyMesh? op_displace_proj_grid(
 	float[] height_grid,
 	int grid_w,
 	int grid_h,
-	DisplaceProjParams params,
+	DisplaceProjParams params = DEFAULT_DISPLACE_PROJ_PARAMS,
 	Allocator allocator = mem) => @pool()
 {
 	if (grid_w <= 0 || grid_h <= 0) return INVALID_SCULPT_ARGS~;
@@ -1412,12 +1469,11 @@ fn PolyMesh? op_displace_proj_grid(
 	}
 
 	PolyMesh out = sculpt_prepare_mesh(src, params.subdivs, MAX_DEFORM_SUBDIVS, allocator)!;
-	defer catch out.free();
 
 	if (out.verts.len() == 0 || out.faces.len() == 0 || params.depth == 0.0) return out;
 
 	double[] face_w = alloc::new_array(tmem, double, out.verts.len());
-	if (!compute_face_vert_weights(&out, params.faces, face_w)) return out;
+	if (!compute_face_vert_weights(&out, params.faces, params.mirror_x, face_w)) return out;
 
 	float[] work_grid = alloc::new_array(tmem, float, height_grid.len);
 	work_grid[..] = height_grid[..];
@@ -1453,13 +1509,13 @@ fn PolyMesh? op_displace_proj_grid(
 
 		double nd = n_eval.dot(basis.dir);
 		if (nd <= basis.normal_falloff) continue;
-		double w_norm = smoothstep_d(basis.normal_falloff, upper_cos, nd);
+		double w_norm = kmath::smoothstep_d(basis.normal_falloff, upper_cos, nd);
 		if (w_norm <= 1e-9) continue;
 
 		Vec3d rel = p_eval - params.pos;
 		double proj_z = math::abs(rel.dot(basis.dir));
 		if (proj_z >= basis.reach) continue;
-		double w_depth = 1.0 - smoothstep_d(basis.reach * 0.75, basis.reach, proj_z);
+		double w_depth = 1.0 - kmath::smoothstep_d(basis.reach * 0.75, basis.reach, proj_z);
 		if (w_depth <= 1e-9) continue;
 
 		double u = rel.dot(basis.right) / params.size.x + 0.5;
@@ -1471,8 +1527,8 @@ fn PolyMesh? op_displace_proj_grid(
 		{
 			double du = math::min(u, 1.0 - u);
 			double dv = math::min(v, 1.0 - v);
-			w_border = smoothstep_d(0.0, basis.border_fade, du)
-				* smoothstep_d(0.0, basis.border_fade, dv);
+			w_border = kmath::smoothstep_d(0.0, basis.border_fade, du)
+				* kmath::smoothstep_d(0.0, basis.border_fade, dv);
 			if (w_border <= 1e-9) continue;
 		}
 
@@ -1509,7 +1565,7 @@ fn PolyMesh? op_displace_proj_bytes(
 	PolyMesh* src,
 	char[] image_bytes,
 	uint layer = 0,
-	DisplaceProjParams params = {},
+	DisplaceProjParams params = DEFAULT_DISPLACE_PROJ_PARAMS,
 	Allocator allocator = mem) => @pool()
 {
 	// Decode onto `allocator` rather than `tmem` because `basis::transcode` opens its own `@pool()`.
@@ -1571,13 +1627,13 @@ fn PolyMesh? op_sculpt_grab(
 	}
 
 	PolyMesh out = sculpt_prepare_mesh(src, subdivs, MAX_SCULPT_BRUSH_SUBDIVS, allocator)!;
-	defer catch out.free();
 
 	if (out.verts.len() == 0 || out.faces.len() == 0 || delta == (Vec3d){ 0.0, 0.0, 0.0 }) return out;
 
 	double[] face_w = alloc::new_array(tmem, double, out.verts.len());
-	if (!compute_face_vert_weights(&out, faces, face_w)) return out;
+	if (!compute_face_vert_weights(&out, faces, mirror_x, face_w)) return out;
 
+	bool has_mirror = mirror_x && math::abs(at.x) > 1e-6;
 	Vec3d at_l = { -at.x, at.y, at.z };
 
 	for (sz vi = 0; vi < out.verts.len(); vi++)
@@ -1587,18 +1643,29 @@ fn PolyMesh? op_sculpt_grab(
 
 		Vec3d orig = out.verts[vi];
 		Vec3d dr = orig - at;
-		double wr = brush_falloff(math::sqrt(dr.dot(dr)), radius);
+		double wr = falloff_weight(SMOOTH, math::sqrt(dr.dot(dr)), radius);
 
-		if (mirror_x)
+		if (has_mirror)
 		{
 			Vec3d dl = orig - at_l;
-			double wl = brush_falloff(math::sqrt(dl.dot(dl)), radius);
+			double wl = falloff_weight(SMOOTH, math::sqrt(dl.dot(dl)), radius);
 			double wyz = combine_mirror_weights(wr, wl);
 			if (wyz <= 0.0) continue;
 			Vec3d shift = {
 				(wr - wl) * delta.x * fw,
 				wyz * delta.y * fw,
 				wyz * delta.z * fw,
+			};
+			out.verts[vi] = orig + shift;
+			if (math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
+		}
+		else if (mirror_x)
+		{
+			if (wr <= 0.0) continue;
+			Vec3d shift = {
+				0.0,
+				wr * delta.y * fw,
+				wr * delta.z * fw,
 			};
 			out.verts[vi] = orig + shift;
 			if (math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
@@ -1647,12 +1714,11 @@ fn PolyMesh? op_sculpt_inflate(
 	}
 
 	PolyMesh out = sculpt_prepare_mesh(src, subdivs, MAX_SCULPT_BRUSH_SUBDIVS, allocator)!;
-	defer catch out.free();
 
 	if (out.verts.len() == 0 || out.faces.len() == 0 || amount == 0.0) return out;
 
 	double[] face_w = alloc::new_array(tmem, double, out.verts.len());
-	if (!compute_face_vert_weights(&out, faces, face_w)) return out;
+	if (!compute_face_vert_weights(&out, faces, mirror_x, face_w)) return out;
 
 	Vec3d[] vnormals = alloc::new_array(tmem, Vec3d, out.verts.len());
 	compute_smooth_vertex_normals(&out, vnormals);
@@ -1670,11 +1736,11 @@ fn PolyMesh? op_sculpt_inflate(
 
 		Vec3d orig = out.verts[vi];
 		Vec3d dr = orig - at;
-		double w = brush_falloff(math::sqrt(dr.dot(dr)), radius);
+		double w = falloff_weight(SMOOTH, math::sqrt(dr.dot(dr)), radius);
 		if (has_mirror)
 		{
 			Vec3d dl = orig - at_l;
-			double wl = brush_falloff(math::sqrt(dl.dot(dl)), radius);
+			double wl = falloff_weight(SMOOTH, math::sqrt(dl.dot(dl)), radius);
 			w = combine_mirror_weights(w, wl);
 		}
 		if (w <= 0.0) continue;
@@ -1732,13 +1798,12 @@ fn PolyMesh? op_sculpt_crease(
 	}
 
 	PolyMesh out = sculpt_prepare_mesh(src, subdivs, MAX_SCULPT_BRUSH_SUBDIVS, allocator)!;
-	defer catch out.free();
 
 	double eff_pinch = math::clamp(pinch, 0.0, 0.9);
 	if (out.verts.len() == 0 || out.faces.len() == 0 || (depth == 0.0 && eff_pinch == 0.0)) return out;
 
 	double[] face_w = alloc::new_array(tmem, double, out.verts.len());
-	if (!compute_face_vert_weights(&out, faces, face_w)) return out;
+	if (!compute_face_vert_weights(&out, faces, mirror_x, face_w)) return out;
 
 	Vec3d[] vnormals = alloc::new_array(tmem, Vec3d, out.verts.len());
 	compute_smooth_vertex_normals(&out, vnormals);
@@ -1760,17 +1825,13 @@ fn PolyMesh? op_sculpt_crease(
 		if (vn.dot(vn) <= 1e-24) continue;
 
 		Vec3d orig = out.verts[vi];
-		Vec3d qr;
-		double dr;
-		closest_point_on_polyline(orig, path, &qr, &dr);
-		double wr = brush_falloff(dr, radius);
+		PolylineHit hr = closest_point_on_polyline(orig, path);
+		double wr = falloff_weight(SMOOTH, hr.dist, radius);
 
 		if (has_mirror)
 		{
-			Vec3d ql;
-			double dl;
-			closest_point_on_polyline(orig, mirror_path, &ql, &dl);
-			double wl = brush_falloff(dl, radius);
+			PolylineHit hl = closest_point_on_polyline(orig, mirror_path);
+			double wl = falloff_weight(SMOOTH, hl.dist, radius);
 			double sum_w = wr + wl;
 			if (sum_w <= 0.0) continue;
 
@@ -1778,14 +1839,14 @@ fn PolyMesh? op_sculpt_crease(
 			Vec3d pinch_acc = { 0.0, 0.0, 0.0 };
 			if (wr > 0.0)
 			{
-				double ur = dr / radius;
-				Vec3d tr = (qr - orig) - vn * (qr - orig).dot(vn);
+				double ur = hr.dist / radius;
+				Vec3d tr = (hr.point - orig) - vn * (hr.point - orig).dot(vn);
 				pinch_acc += tr * (eff_pinch * (1.0 - ur) * (1.0 - ur) * ur * wr);
 			}
 			if (wl > 0.0)
 			{
-				double ul = dl / radius;
-				Vec3d tl = (ql - orig) - vn * (ql - orig).dot(vn);
+				double ul = hl.dist / radius;
+				Vec3d tl = (hl.point - orig) - vn * (hl.point - orig).dot(vn);
 				pinch_acc += tl * (eff_pinch * (1.0 - ul) * (1.0 - ul) * ul * wl);
 			}
 
@@ -1796,8 +1857,8 @@ fn PolyMesh? op_sculpt_crease(
 		else
 		{
 			if (wr <= 0.0) continue;
-			double u = dr / radius;
-			Vec3d t_diff = (qr - orig) - vn * (qr - orig).dot(vn);
+			double u = hr.dist / radius;
+			Vec3d t_diff = (hr.point - orig) - vn * (hr.point - orig).dot(vn);
 			Vec3d pinch_delta = t_diff * (eff_pinch * (1.0 - u) * (1.0 - u) * u);
 			out.verts[vi] = orig + (-vn * (depth * wr) + pinch_delta) * fw;
 			if (mirror_x && math::abs(orig.x) <= 1e-7) out.verts[vi].x = 0.0;
@@ -1845,13 +1906,12 @@ fn PolyMesh? op_sculpt_smooth(
 	}
 
 	PolyMesh out = src.clone(allocator);
-	defer catch out.free();
 
 	sz vert_count = out.verts.len();
 	if (vert_count == 0 || out.faces.len() == 0 || iterations == 0 || strength == 0.0) return out;
 
 	double[] weights = alloc::new_array(tmem, double, vert_count);
-	if (!compute_face_vert_weights(&out, faces, weights)) return out;
+	if (!compute_face_vert_weights(&out, faces, mirror_x, weights)) return out;
 
 	bool has_mirror = mirror_x && radius > 0.0 && math::abs(at.x) > 1e-6;
 	Vec3d at_l = { -at.x, at.y, at.z };
@@ -1860,11 +1920,11 @@ fn PolyMesh? op_sculpt_smooth(
 		if (weights[vi] <= 0.0 || radius <= 0.0) continue;
 		Vec3d orig = out.verts[vi];
 		Vec3d dr = orig - at;
-		double w = brush_falloff(math::sqrt(dr.dot(dr)), radius);
+		double w = falloff_weight(SMOOTH, math::sqrt(dr.dot(dr)), radius);
 		if (has_mirror)
 		{
 			Vec3d dl = orig - at_l;
-			w = combine_mirror_weights(w, brush_falloff(math::sqrt(dl.dot(dl)), radius));
+			w = combine_mirror_weights(w, falloff_weight(SMOOTH, math::sqrt(dl.dot(dl)), radius));
 		}
 		weights[vi] *= w;
 	}
@@ -1925,12 +1985,11 @@ fn PolyMesh? op_sculpt_brush(
 	if (!sculpt_brush_params_valid(params)) return INVALID_SCULPT_ARGS~;
 
 	PolyMesh out = sculpt_prepare_mesh(src, params.subdivs, MAX_SCULPT_BRUSH_SUBDIVS, allocator)!;
-	defer catch out.free();
 
 	if (out.verts.len() == 0 || out.faces.len() == 0) return out;
 
 	double[] face_w = alloc::new_array(tmem, double, out.verts.len());
-	if (!compute_face_vert_weights(&out, params.faces, face_w)) return out;
+	if (!compute_face_vert_weights(&out, params.faces, params.mirror_x, face_w)) return out;
 
 	Vec3d[] vnormals = alloc::new_array(tmem, Vec3d, out.verts.len());
 	compute_smooth_vertex_normals(&out, vnormals);
@@ -2044,33 +2103,6 @@ fn bool sculpt_stroke_params_valid(Vec3d[] points, SculptStrokeParams p) @local 
 	return true;
 }
 
-fn Vec3d stroke_eval_catmull_rom(Vec3d p0, Vec3d p1, Vec3d p2, Vec3d p3, double u) @local
-{
-	double dist12 = (p2 - p1).length();
-	if (dist12 <= 1e-15) return p1;
-
-	double d12 = math::sqrt(dist12);
-	double dist01 = (p1 - p0).length();
-	double dist23 = (p3 - p2).length();
-	double d01 = dist01 > 1e-15 ? math::sqrt(dist01) : d12;
-	double d23 = dist23 > 1e-15 ? math::sqrt(dist23) : d12;
-
-	double t0 = 0.0;
-	double t1 = d01;
-	double t2 = t1 + d12;
-	double t3 = t2 + d23;
-	double t = t1 + u * d12;
-
-	Vec3d a1 = p0 * ((t1 - t) / (t1 - t0)) + p1 * ((t - t0) / (t1 - t0));
-	Vec3d a2 = p1 * ((t2 - t) / (t2 - t1)) + p2 * ((t - t1) / (t2 - t1));
-	Vec3d a3 = p2 * ((t3 - t) / (t3 - t2)) + p3 * ((t - t2) / (t3 - t2));
-
-	Vec3d b1 = a1 * ((t2 - t) / (t2 - t0)) + a2 * ((t - t0) / (t2 - t0));
-	Vec3d b2 = a2 * ((t3 - t) / (t3 - t1)) + a3 * ((t - t1) / (t3 - t1));
-
-	return b1 * ((t2 - t) / (t2 - t1)) + b2 * ((t - t1) / (t2 - t1));
-}
-
 fn Vec3d[]? build_stroke_curve(
 	Vec3d[] clean,
 	double radius,
@@ -2094,53 +2126,8 @@ fn Vec3d[]? build_stroke_curve(
 		sz min_segs = math::max(clean.len * 8, (sz)24);
 		if (target_segs < min_segs) target_segs = min_segs;
 		if (target_segs > (sz)MAX_SCULPT_STROKE_SAMPLES) target_segs = (sz)MAX_SCULPT_STROKE_SAMPLES;
-
-		sz num_spans = clean.len - 1;
-		sz dense_segs = math::max(target_segs * 4, num_spans * 8);
-		if (dense_segs > (sz)MAX_SCULPT_STROKE_SAMPLES * 4) dense_segs = (sz)MAX_SCULPT_STROKE_SAMPLES * 4;
-		Vec3d[] dense = alloc::new_array(tmem, Vec3d, dense_segs + 1);
-		dense[0] = clean[0];
-		dense[dense_segs] = clean[clean.len - 1];
-
-		for (sz k = 1; k < dense_segs; k++)
-		{
-			double s = ((double)k / (double)dense_segs) * (double)num_spans;
-			sz span = (sz)math::floor(s);
-			double u = s - (double)span;
-			if (span >= num_spans)
-			{
-				span = num_spans - 1;
-				u = 1.0;
-			}
-			Vec3d p1 = clean[span];
-			Vec3d p2 = clean[span + 1];
-			Vec3d p0 = span == 0 ? (p1 + (p1 - p2)) : clean[span - 1];
-			Vec3d p3 = (span + 2 >= clean.len) ? (p2 + (p2 - p1)) : clean[span + 2];
-			dense[k] = stroke_eval_catmull_rom(p0, p1, p2, p3, u);
-		}
-
-		double[] cum = alloc::new_array(tmem, double, dense_segs + 1);
-		cum[0] = 0.0;
-		for (sz k = 0; k < dense_segs; k++)
-		{
-			cum[k + 1] = cum[k] + (dense[k + 1] - dense[k]).length();
-		}
-		double total_len = cum[dense_segs];
-		if (total_len <= 1e-12) return INVALID_SCULPT_ARGS~;
-
-		Vec3d[] out = alloc::new_array(tmem, Vec3d, target_segs + 1);
-		out[0] = clean[0];
-		out[target_segs] = clean[clean.len - 1];
-		sz seg = 0;
-		for (sz i = 1; i < target_segs; i++)
-		{
-			double s = total_len * ((double)i / (double)target_segs);
-			while (seg + 1 < dense_segs && cum[seg + 1] < s) seg++;
-			double seg_len = cum[seg + 1] - cum[seg];
-			double t = seg_len > 1e-15 ? (s - cum[seg]) / seg_len : 0.0;
-			out[i] = dense[seg] * (1.0 - t) + dense[seg + 1] * t;
-		}
-		return out;
+		return resample_catmull_rom_arclen(clean, target_segs, false, (sz)MAX_SCULPT_STROKE_SAMPLES * 4)
+			?? INVALID_SCULPT_ARGS~!;
 	}
 
 	if (!needs_stations || target_segs <= clean.len - 1)
@@ -2152,124 +2139,80 @@ fn Vec3d[]? build_stroke_curve(
 
 	// Resample linear polyline by arc length so local plane fits stay dense along long straight segments.
 	if (target_segs > (sz)MAX_SCULPT_STROKE_SAMPLES) target_segs = (sz)MAX_SCULPT_STROKE_SAMPLES;
-	double[] cum = alloc::new_array(tmem, double, clean.len);
-	cum[0] = 0.0;
-	for (sz i = 0; i + 1 < clean.len; i++) cum[i + 1] = cum[i] + (clean[i + 1] - clean[i]).length();
-
-	Vec3d[] out = alloc::new_array(tmem, Vec3d, target_segs + 1);
-	out[0] = clean[0];
-	out[target_segs] = clean[clean.len - 1];
-	sz seg = 0;
-	for (sz i = 1; i < target_segs; i++)
-	{
-		double s = chord_len * ((double)i / (double)target_segs);
-		while (seg + 1 < clean.len - 1 && cum[seg + 1] < s) seg++;
-		double seg_len = cum[seg + 1] - cum[seg];
-		double t = seg_len > 1e-15 ? (s - cum[seg]) / seg_len : 0.0;
-		out[i] = clean[seg] * (1.0 - t) + clean[seg + 1] * t;
-	}
-	return out;
+	return resample_polyline_arclen(clean, target_segs, false) ?? INVALID_SCULPT_ARGS~!;
 }
 
 fn double stroke_taper_weight(double u, double taper) @local @inline
 {
 	if (taper <= 1e-12) return 1.0;
 	if (u <= 0.0 || u >= 1.0) return 0.0;
-	if (u < taper) return smoothstep_d(0.0, taper, u);
-	if (u > 1.0 - taper) return smoothstep_d(0.0, taper, 1.0 - u);
+	if (u < taper) return kmath::smoothstep_d(0.0, taper, u);
+	if (u > 1.0 - taper) return kmath::smoothstep_d(0.0, taper, 1.0 - u);
 	return 1.0;
 }
 
-fn void stroke_closest_on_curve(
+struct StrokeCurveHit @local
+{
+	PolylineHit poly;
+	double u;
+}
+
+fn StrokeCurveHit stroke_closest_on_curve(
 	Vec3d p,
 	Vec3d[] curve,
 	double[] arc,
-	double total_len,
-	Vec3d* out_q,
-	double* out_dist,
-	double* out_u,
-	sz* out_seg,
-	double* out_t) @local
+	double total_len) @local
 {
-	double best_d2 = double::max;
-	Vec3d best_q = curve[0];
-	sz best_seg = 0;
-	double best_t = 0.0;
+	PolylineHit poly = closest_point_on_polyline(p, curve);
+	double seg_len = arc[poly.seg + 1] - arc[poly.seg];
+	double u = total_len > 1e-15 ? math::clamp((arc[poly.seg] + poly.t * seg_len) / total_len, 0.0, 1.0) : 0.0;
+	return { .poly = poly, .u = u };
+}
 
-	for (sz i = 0; i + 1 < curve.len; i++)
-	{
-		Vec3d a = curve[i];
-		Vec3d b = curve[i + 1];
-		Vec3d ab = b - a;
-		double ab2 = ab.dot(ab);
-		double t = ab2 > 1e-24 ? math::clamp((p - a).dot(ab) / ab2, 0.0, 1.0) : 0.0;
-		Vec3d q = a + ab * t;
-		Vec3d diff = p - q;
-		double d2 = diff.dot(diff);
-		if (d2 < best_d2)
-		{
-			best_d2 = d2;
-			best_q = q;
-			best_seg = i;
-			best_t = t;
-		}
-	}
-
-	*out_q = best_q;
-	*out_dist = math::sqrt(best_d2);
-	double seg_len = arc[best_seg + 1] - arc[best_seg];
-	*out_u = total_len > 1e-15 ? math::clamp((arc[best_seg] + best_t * seg_len) / total_len, 0.0, 1.0) : 0.0;
-	*out_seg = best_seg;
-	*out_t = best_t;
+fn double stroke_plane_signed_height(
+	Vec3d p,
+	Vec3d vn,
+	PolylineHit hit,
+	Vec3d[] plane_c,
+	Vec3d[] plane_n,
+	Vec3d* out_pn) @local @inline
+{
+	Vec3d pc = plane_c[hit.seg] * (1.0 - hit.t) + plane_c[hit.seg + 1] * hit.t;
+	Vec3d pn = kmath::vec3d_safe_norm(plane_n[hit.seg] * (1.0 - hit.t) + plane_n[hit.seg + 1] * hit.t);
+	if (pn.dot(pn) <= 0.5) pn = vn;
+	*out_pn = pn;
+	return (p - pc).dot(pn);
 }
 
 fn Vec3d stroke_eval_displacement(
 	SculptStrokeParams params,
 	Vec3d p,
 	Vec3d vn,
-	Vec3d q,
-	double dist,
-	sz seg,
-	double seg_t,
+	PolylineHit hit,
 	Vec3d[] plane_c,
 	Vec3d[] plane_n) @local
 {
+	Vec3d pn;
 	switch (params.kind)
 	{
 		case DRAW:
 			return vn * params.amount;
 
 		case CLAY:
-		{
-			Vec3d pc = plane_c[seg] * (1.0 - seg_t) + plane_c[seg + 1] * seg_t;
-			Vec3d pn = kmath::vec3d_safe_norm(plane_n[seg] * (1.0 - seg_t) + plane_n[seg + 1] * seg_t);
-			if (pn.dot(pn) <= 0.5) pn = vn;
-			double h = (p - pc).dot(pn);
+			double h = stroke_plane_signed_height(p, vn, hit, plane_c, plane_n, &pn);
 			return pn * (params.amount - h);
-		}
 
 		case FLATTEN:
-		{
-			Vec3d pc = plane_c[seg] * (1.0 - seg_t) + plane_c[seg + 1] * seg_t;
-			Vec3d pn = kmath::vec3d_safe_norm(plane_n[seg] * (1.0 - seg_t) + plane_n[seg + 1] * seg_t);
-			if (pn.dot(pn) <= 0.5) pn = vn;
-			double h = (p - pc).dot(pn);
+			double h = stroke_plane_signed_height(p, vn, hit, plane_c, plane_n, &pn);
 			return pn * (-math::clamp(h, -params.amount, params.amount));
-		}
 
 		case SCRAPE:
-		{
-			Vec3d pc = plane_c[seg] * (1.0 - seg_t) + plane_c[seg + 1] * seg_t;
-			Vec3d pn = kmath::vec3d_safe_norm(plane_n[seg] * (1.0 - seg_t) + plane_n[seg + 1] * seg_t);
-			if (pn.dot(pn) <= 0.5) pn = vn;
-			double h = (p - pc).dot(pn);
-			if (h <= 0.0) return { 0.0, 0.0, 0.0 };
-			return pn * (-math::min(h, params.amount));
-		}
+			double h = stroke_plane_signed_height(p, vn, hit, plane_c, plane_n, &pn);
+			return h > 0.0 ? pn * (-math::min(h, params.amount)) : (Vec3d){ 0.0, 0.0, 0.0 };
 
 		case PINCH:
 		{
-			Vec3d rel = q - p;
+			Vec3d rel = hit.point - p;
 			Vec3d tang = rel - vn * rel.dot(vn);
 			double tlen = math::sqrt(tang.dot(tang));
 			if (tlen <= 1e-12) return { 0.0, 0.0, 0.0 };
@@ -2280,10 +2223,10 @@ fn Vec3d stroke_eval_displacement(
 		case CREASE:
 		{
 			Vec3d normal_disp = -vn * params.amount;
-			Vec3d rel = q - p;
+			Vec3d rel = hit.point - p;
 			Vec3d tang = rel - vn * rel.dot(vn);
 			double tlen = math::sqrt(tang.dot(tang));
-			if (tlen <= 1e-12 || dist <= 1e-12) return normal_disp;
+			if (tlen <= 1e-12 || hit.dist <= 1e-12) return normal_disp;
 			double step = math::min(tlen * 0.65, math::abs(params.amount) * 0.65);
 			return normal_disp + tang * (step / tlen);
 		}
@@ -2300,7 +2243,6 @@ fn Vec3d stroke_eval_displacement(
  @param [&inout] m : "Mesh to sculpt in place"
  @param [in] points : "3D guide control points (`points.len >= 2`, finite)"
  @param params : "Brush kind, amplitude, radius, taper, falloff, symmetry, curve smoothing, and mask"
- @require m != null : "Mesh must not be null"
 
  @return? INVALID_SCULPT_ARGS
 *>
@@ -2332,7 +2274,7 @@ fn void? op_sculpt_stroke(
 	if (params.amount == 0.0 && params.kind != CLAY) return;
 
 	double[] face_w = alloc::new_array(tmem, double, nv);
-	if (!compute_face_vert_weights(m, params.faces, face_w)) return;
+	if (!compute_face_vert_weights(m, params.faces, params.mirror_x, face_w)) return;
 
 	Vec3d[] vnormals = alloc::new_array(tmem, Vec3d, nv);
 	compute_smooth_vertex_normals(m, vnormals);
@@ -2403,24 +2345,17 @@ fn void? op_sculpt_stroke(
 		Vec3d vn = vnormals[vi];
 		if (vn.dot(vn) <= 1e-24) continue;
 
-		Vec3d qr;
-		double dr;
-		double ur;
-		sz segr;
-		double tr;
-		stroke_closest_on_curve(orig, curve_r, arc, total_len, &qr, &dr, &ur, &segr, &tr);
-		double wr = falloff_weight(params.falloff, dr, params.radius) * stroke_taper_weight(ur, params.taper);
+		StrokeCurveHit hr = stroke_closest_on_curve(orig, curve_r, arc, total_len);
+		double wr = falloff_weight(params.falloff, hr.poly.dist, params.radius)
+			* stroke_taper_weight(hr.u, params.taper);
 
 		double wl = 0.0;
-		Vec3d ql = orig;
-		double dl = double::max;
-		double ul = 0.0;
-		sz segl = 0;
-		double tl = 0.0;
+		StrokeCurveHit hl;
 		if (has_mirror)
 		{
-			stroke_closest_on_curve(orig, curve_l, arc, total_len, &ql, &dl, &ul, &segl, &tl);
-			wl = falloff_weight(params.falloff, dl, params.radius) * stroke_taper_weight(ul, params.taper);
+			hl = stroke_closest_on_curve(orig, curve_l, arc, total_len);
+			wl = falloff_weight(params.falloff, hl.poly.dist, params.radius)
+				* stroke_taper_weight(hl.u, params.taper);
 		}
 
 		if (wr <= 0.0 && wl <= 0.0) continue;
@@ -2428,11 +2363,11 @@ fn void? op_sculpt_stroke(
 		Vec3d accum = { 0.0, 0.0, 0.0 };
 		if (wr > 0.0)
 		{
-			accum += stroke_eval_displacement(params, orig, vn, qr, dr, segr, tr, plane_cr, plane_nr) * wr;
+			accum += stroke_eval_displacement(params, orig, vn, hr.poly, plane_cr, plane_nr) * wr;
 		}
 		if (wl > 0.0)
 		{
-			accum += stroke_eval_displacement(params, orig, vn, ql, dl, segl, tl, plane_cl, plane_nl) * wl;
+			accum += stroke_eval_displacement(params, orig, vn, hl.poly, plane_cl, plane_nl) * wl;
 		}
 
 		double w_sum = wr + wl;
@@ -2474,13 +2409,134 @@ fn bool mesh_filter_params_valid(MeshFilterParams p) @local @inline
 	return true;
 }
 
+fn void sculpt_symmetrize_verts(Vec3d[] verts, sz[] twins, bool[] is_x0) @local
+{
+	for (sz vi = 0; vi < verts.len; vi++)
+	{
+		sz tw = twins[vi];
+		if (tw > vi && twins[tw] == vi)
+		{
+			Vec3d mir = { -verts[tw].x, verts[tw].y, verts[tw].z };
+			Vec3d sym = (verts[vi] + mir) * 0.5;
+			verts[vi] = sym;
+			verts[tw] = { -sym.x, sym.y, sym.z };
+		}
+		if (is_x0[vi]) verts[vi].x = 0.0;
+	}
+}
+
+fn void sculpt_run_inflate_filter(
+	PolyMesh* m,
+	Vec3d[] cur,
+	double[] weights,
+	MeshFilterParams params,
+	sz[] twins,
+	bool[] is_x0) @local
+{
+	sz nv = cur.len;
+	Vec3d[] nxt = alloc::new_array(tmem, Vec3d, nv);
+	Vec3d[] vnorms = alloc::new_array(tmem, Vec3d, nv);
+	double inflate_step = params.strength / (double)params.iters;
+
+	for (int it = 0; it < params.iters; it++)
+	{
+		compute_smooth_vertex_normals_from(m, cur, vnorms);
+		for (sz vi = 0; vi < nv; vi++)
+		{
+			double w = weights[vi];
+			if (w <= 0.0)
+			{
+				nxt[vi] = cur[vi];
+				continue;
+			}
+			Vec3d p = cur[vi] + vnorms[vi] * (inflate_step * w);
+			if (params.mirror_x && is_x0[vi]) p.x = 0.0;
+			nxt[vi] = p;
+		}
+		if (params.mirror_x) sculpt_symmetrize_verts(nxt, twins, is_x0);
+		cur[..] = nxt[..];
+	}
+}
+
+fn void sculpt_run_local_filter(
+	PolyMesh* m,
+	Vec3d[] cur,
+	SculptAdjacency* adj_data,
+	double[] weights,
+	MeshFilterParams params,
+	sz[] twins,
+	bool[] is_x0) @local
+{
+	sz nv = cur.len;
+	Vec3d[] nxt = alloc::new_array(tmem, Vec3d, nv);
+	Vec3d[] vnorms = alloc::new_array(tmem, Vec3d, nv);
+
+	for (int it = 0; it < params.iters; it++)
+	{
+		compute_smooth_vertex_normals_from(m, cur, vnorms);
+		for (sz vi = 0; vi < nv; vi++)
+		{
+			double w = weights[vi];
+			Vec3d n = vnorms[vi];
+			uint d = adj_data.deg[vi];
+			if (w <= 0.0 || adj_data.is_boundary[vi] || d == 0 || n.dot(n) <= 0.5)
+			{
+				nxt[vi] = cur[vi];
+				continue;
+			}
+
+			sz start = adj_data.adj_off[vi];
+			sz end = adj_data.adj_off[vi + 1];
+			Vec3d nb_sum = { 0.0, 0.0, 0.0 };
+			double edge_sum = 0.0;
+			for (sz j = start; j < end; j++)
+			{
+				Vec3d nb_p = cur[adj_data.adj[j]];
+				nb_sum += nb_p;
+				edge_sum += (nb_p - cur[vi]).length();
+			}
+			Vec3d avg_p = nb_sum / (double)d;
+			Vec3d p_new = cur[vi];
+
+			if (params.kind == RELAX)
+			{
+				Vec3d lap = avg_p - cur[vi];
+				Vec3d tang = lap - n * lap.dot(n);
+				p_new = cur[vi] + tang * (0.5 * params.strength * w);
+			}
+			else if (params.kind == FLATTEN)
+			{
+				Vec3d n_sum = n;
+				for (sz j = start; j < end; j++) n_sum += vnorms[adj_data.adj[j]];
+				Vec3d n_avg = kmath::vec3d_safe_norm(n_sum);
+				if (n_avg.dot(n_avg) <= 0.5) n_avg = n;
+				double h = (cur[vi] - avg_p).dot(n_avg);
+				p_new = cur[vi] - n_avg * (h * 0.5 * params.strength * w);
+			}
+			else
+			{
+				double avg_edge = edge_sum / (double)d;
+				Vec3d lap = avg_p - cur[vi];
+				double raw_push = -lap.dot(n) * (0.25 * params.strength);
+				double max_push = avg_edge * 0.25 * params.strength;
+				double clamped_push = math::clamp(raw_push, -max_push, max_push);
+				p_new = cur[vi] + n * (clamped_push * w);
+			}
+
+			if (params.mirror_x && is_x0[vi]) p_new.x = 0.0;
+			nxt[vi] = p_new;
+		}
+		if (params.mirror_x) sculpt_symmetrize_verts(nxt, twins, is_x0);
+		cur[..] = nxt[..];
+	}
+}
+
 <*
  Apply a region-masked global/local mesh filter (`SMOOTH`, `RELAX`, `INFLATE`, `SHARPEN`, or `FLATTEN`)
  to `m` in place, with optional metric boundary feathering and X-mirror symmetry.
 
  @param [&inout] m : "Mesh to filter in place"
  @param params : "Filter kind, strength, iteration count, face selector, feather width, and symmetry"
- @require m != null : "Mesh must not be null"
 
  @return? INVALID_SCULPT_ARGS
 *>
@@ -2492,13 +2548,6 @@ fn void? op_mesh_filter(
 
 	sz nv = m.verts.len();
 	if (nv == 0 || m.faces.len() == 0 || params.strength == 0.0) return;
-
-	SculptAdjacency adj_data = sculpt_build_adjacency(m);
-	double[] weights = alloc::new_array(tmem, double, nv);
-	if (!sculpt_compute_feathered_weights(m, params.faces, params.feather, params.mirror_x, false, &adj_data, weights))
-	{
-		return;
-	}
 
 	bool[] is_x0 = alloc::new_array(tmem, bool, nv);
 	sz[] twins = {};
@@ -2512,131 +2561,28 @@ fn void? op_mesh_filter(
 		}
 	}
 
+	SculptAdjacency adj_data = sculpt_build_adjacency(m);
+	double[] weights = alloc::new_array(tmem, double, nv);
+	if (!sculpt_compute_feathered_weights(
+		m, params.faces, params.feather, params.mirror_x, false, &adj_data, weights, twins))
+	{
+		return;
+	}
+
 	Vec3d[] cur = alloc::new_array(tmem, Vec3d, nv);
 	cur[..] = m.verts.array_view()[..];
 
-	if (params.kind == SMOOTH)
+	switch (params.kind)
 	{
-		sculpt_taubin_passes(cur, &adj_data, weights, params.strength, params.iters, params.mirror_x, is_x0);
-	}
-	else
-	{
-		Vec3d[] nxt = alloc::new_array(tmem, Vec3d, nv);
-		Vec3d[] vnorms = alloc::new_array(tmem, Vec3d, nv);
-
-		double inflate_step = params.strength / (double)params.iters;
-
-		for (int it = 0; it < params.iters; it++)
-		{
-			compute_smooth_vertex_normals_from(m, cur, vnorms);
-
-			for (sz vi = 0; vi < nv; vi++)
-			{
-				double w = weights[vi];
-				if (w <= 0.0)
-				{
-					nxt[vi] = cur[vi];
-					continue;
-				}
-
-				Vec3d n = vnorms[vi];
-				if (params.kind == INFLATE)
-				{
-					Vec3d p = cur[vi] + n * (inflate_step * w);
-					if (params.mirror_x && is_x0[vi]) p.x = 0.0;
-					nxt[vi] = p;
-					continue;
-				}
-
-				uint d = adj_data.deg[vi];
-				if (adj_data.is_boundary[vi] || d == 0 || n.dot(n) <= 0.5)
-				{
-					nxt[vi] = cur[vi];
-					continue;
-				}
-
-				sz start = adj_data.adj_off[vi];
-				sz end = adj_data.adj_off[vi + 1];
-				Vec3d nb_sum = { 0.0, 0.0, 0.0 };
-				double edge_sum = 0.0;
-				for (sz j = start; j < end; j++)
-				{
-					Vec3d nb_p = cur[adj_data.adj[j]];
-					nb_sum += nb_p;
-					edge_sum += (nb_p - cur[vi]).length();
-				}
-				Vec3d avg_p = nb_sum / (double)d;
-
-				Vec3d p_new = cur[vi];
-				switch (params.kind)
-				{
-					case RELAX:
-					{
-						Vec3d lap = avg_p - cur[vi];
-						Vec3d tang = lap - n * lap.dot(n);
-						p_new = cur[vi] + tang * (0.5 * params.strength * w);
-					}
-					case FLATTEN:
-					{
-						Vec3d n_sum = n;
-						for (sz j = start; j < end; j++) n_sum += vnorms[adj_data.adj[j]];
-						Vec3d n_avg = kmath::vec3d_safe_norm(n_sum);
-						if (n_avg.dot(n_avg) <= 0.5) n_avg = n;
-						double h = (cur[vi] - avg_p).dot(n_avg);
-						p_new = cur[vi] - n_avg * (h * 0.5 * params.strength * w);
-					}
-					case SHARPEN:
-					{
-						double avg_edge = edge_sum / (double)d;
-						Vec3d lap = avg_p - cur[vi];
-						double raw_push = -lap.dot(n) * (0.25 * params.strength);
-						double max_push = avg_edge * 0.25 * params.strength;
-						double clamped_push = math::clamp(raw_push, -max_push, max_push);
-						p_new = cur[vi] + n * (clamped_push * w);
-					}
-					case SMOOTH:
-					case INFLATE:
-						break;
-				}
-				if (params.mirror_x && is_x0[vi]) p_new.x = 0.0;
-				nxt[vi] = p_new;
-			}
-
-			if (params.mirror_x)
-			{
-				for (sz vi = 0; vi < nv; vi++)
-				{
-					sz tw = twins[vi];
-					if (tw > vi && twins[tw] == vi)
-					{
-						Vec3d mir = { -nxt[tw].x, nxt[tw].y, nxt[tw].z };
-						Vec3d sym = (nxt[vi] + mir) * 0.5;
-						nxt[vi] = sym;
-						nxt[tw] = { -sym.x, sym.y, sym.z };
-					}
-				}
-			}
-
-			Vec3d[] tmp = cur;
-			cur = nxt;
-			nxt = tmp;
-		}
-	}
-
-	if (params.mirror_x)
-	{
-		for (sz vi = 0; vi < nv; vi++)
-		{
-			sz tw = twins[vi];
-			if (tw > vi && twins[tw] == vi)
-			{
-				Vec3d mir = { -cur[tw].x, cur[tw].y, cur[tw].z };
-				Vec3d sym = (cur[vi] + mir) * 0.5;
-				cur[vi] = sym;
-				cur[tw] = { -sym.x, sym.y, sym.z };
-			}
-			if (is_x0[vi]) cur[vi].x = 0.0;
-		}
+		case SMOOTH:
+			sculpt_taubin_passes(cur, &adj_data, weights, params.strength, params.iters, params.mirror_x, is_x0);
+			if (params.mirror_x) sculpt_symmetrize_verts(cur, twins, is_x0);
+		case INFLATE:
+			sculpt_run_inflate_filter(m, cur, weights, params, twins, is_x0);
+		case RELAX:
+		case FLATTEN:
+		case SHARPEN:
+			sculpt_run_local_filter(m, cur, &adj_data, weights, params, twins, is_x0);
 	}
 
 	m.verts.array_view()[..] = cur[..];

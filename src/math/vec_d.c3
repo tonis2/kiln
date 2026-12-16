@@ -9,7 +9,7 @@ module kiln::kmath;
 import std::math;
 import std::math::vector;
 
-excuse INVALID_HEX_COLOR, SINGULAR_MATRIX;
+excuse INVALID_HEX_COLOR;
 
 alias Vec2d = double[<2>];
 alias Vec3d = double[<3>];
@@ -48,12 +48,43 @@ fn double rad_to_deg(double rad) @inline => rad * (180.0 / math::PI);
 
 <*
  Check that every component of `v` is finite (neither NaN nor infinite).
+
  @param v : "Vector to inspect"
+
  @return "True when x, y, and z are all finite"
 *>
 fn bool is_finite_vec3d(Vec3d v) @inline
 {
 	return math::is_finite(v.x) && math::is_finite(v.y) && math::is_finite(v.z);
+}
+
+<*
+ Check that every component of `v` is finite (neither NaN nor infinite).
+
+ @param v : "Vector to inspect"
+
+ @return "True when x, y, and z are all finite"
+*>
+fn bool is_finite_vec3f(Vec3f v) @inline
+{
+	return math::is_finite(v.x) && math::is_finite(v.y) && math::is_finite(v.z);
+}
+
+<*
+ Hermite smoothstep supporting both ascending (`edge0 < edge1`) and descending (`edge0 > edge1`) ramps.
+
+ @param edge0 : "Lower or start edge"
+ @param edge1 : "Upper or end edge"
+ @param x : "Input value"
+
+ @return "Smoothly clamped value in [0, 1]"
+*>
+fn double smoothstep_d(double edge0, double edge1, double x) @inline
+{
+	double denom = edge1 - edge0;
+	if (math::abs(denom) < 1e-12) return x >= edge1 ? 1.0 : 0.0;
+	double t = math::clamp((x - edge0) / denom, 0.0, 1.0);
+	return t * t * (3.0 - 2.0 * t);
 }
 
 <*
@@ -92,6 +123,39 @@ fn Vec3f vec3f_safe_norm(Vec3f v) @inline
 	float len_sq = v.dot(v);
 	if (len_sq <= 1e-20f) return { 0, 0, 0 };
 	return v / math::sqrt(len_sq);
+}
+
+<*
+ Build a right-handed orthonormal basis `(out_u, out_v)` perpendicular to `n` (`out_u x out_v == unit(n)`).
+
+ @param n : "Surface normal (normalized internally; falls back to `+Y` if zero)"
+ @param [&out] out_u : "First orthonormal tangent vector"
+ @param [&out] out_v : "Second orthonormal tangent vector"
+*>
+fn void orthonormal_basis_d(Vec3d n, Vec3d* out_u, Vec3d* out_v)
+{
+	Vec3d unit_n = vec3d_safe_norm(n);
+	if (unit_n.dot(unit_n) <= 0.5) unit_n = { 0.0, 1.0, 0.0 };
+	Vec3d ref = math::abs(unit_n.y) < 0.9 ? (Vec3d){ 0.0, 1.0, 0.0 } : (Vec3d){ 1.0, 0.0, 0.0 };
+	Vec3d u = vec3d_safe_norm(ref.cross(unit_n));
+	Vec3d v = vec3d_safe_norm(unit_n.cross(u));
+	*out_u = u;
+	*out_v = v;
+}
+
+<*
+ Build a deterministic fallback tangent `{ tx, ty, tz, 1.0 }` orthogonal to float normal `n`.
+
+ @param n : "Surface normal"
+
+ @return "Unit tangent vector with `+1` handedness sign"
+*>
+fn Vec4f fallback_tangent_f(Vec3f n) @inline
+{
+	Vec3f ref = math::abs(n.y) < 0.99f ? (Vec3f){ 0.0f, 1.0f, 0.0f } : (Vec3f){ 1.0f, 0.0f, 0.0f };
+	Vec3f t = vec3f_safe_norm(ref.cross(n));
+	if (t.dot(t) < 0.5f) t = { 1.0f, 0.0f, 0.0f };
+	return { t.x, t.y, t.z, 1.0f };
 }
 
 <*
@@ -152,6 +216,57 @@ fn double Aabb3d.diagonal(self)
 	if (!self.valid) return 0.0;
 	Vec3d s = self.max - self.min;
 	return math::sqrt(s.dot(s));
+}
+
+<*
+ Test whether `self` overlaps `other` when expanded by `pad` along each axis.
+
+ @param [&in] self : "First bounding box"
+ @param other : "Second bounding box"
+ @param pad : "Tolerance padding added around `self` in meters"
+
+ @return "True when both boxes are valid and overlap within `pad`"
+*>
+fn bool Aabb3d.overlaps_padded(&self, Aabb3d other, double pad) @inline
+{
+	if (!self.valid || !other.valid) return false;
+	return self.max.x + pad >= other.min.x && self.min.x - pad <= other.max.x
+		&& self.max.y + pad >= other.min.y && self.min.y - pad <= other.max.y
+		&& self.max.z + pad >= other.min.z && self.min.z - pad <= other.max.z;
+}
+
+<*
+ Test whether point `p` lies inside `self` (optionally expanded by `pad` along each axis).
+
+ @param [&in] self : "Bounding box"
+ @param p : "Query point"
+ @param pad : "Optional padding tolerance in meters (default `0.0`)"
+
+ @return "True when `self` is valid and contains `p` within `pad`"
+*>
+fn bool Aabb3d.contains_point(&self, Vec3d p, double pad = 0.0) @inline
+{
+	if (!self.valid) return false;
+	return p.x >= self.min.x - pad && p.x <= self.max.x + pad
+		&& p.y >= self.min.y - pad && p.y <= self.max.y + pad
+		&& p.z >= self.min.z - pad && p.z <= self.max.z + pad;
+}
+
+<*
+ Squared Euclidean distance from point `p` to `self` (`0` inside, `double::max` when empty).
+
+ @param [&in] self : "Bounding box"
+ @param p : "Query point"
+
+ @return "Squared distance to the nearest point on or inside `self`"
+*>
+fn double Aabb3d.point_dist_sq(&self, Vec3d p) @inline
+{
+	if (!self.valid) return double::max;
+	double dx = p.x < self.min.x ? self.min.x - p.x : (p.x > self.max.x ? p.x - self.max.x : 0.0);
+	double dy = p.y < self.min.y ? self.min.y - p.y : (p.y > self.max.y ? p.y - self.max.y : 0.0);
+	double dz = p.z < self.min.z ? self.min.z - p.z : (p.z > self.max.z ? p.z - self.max.z : 0.0);
+	return dx * dx + dy * dy + dz * dz;
 }
 
 <*
@@ -361,10 +476,9 @@ fn Vec4d quat_identity() @inline => { 0.0, 0.0, 0.0, 1.0 };
 *>
 fn Vec4d quat_norm(Vec4d q) @inline
 {
-	double len_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+	double len_sq = q.dot(q);
 	if (len_sq <= 1e-30) return quat_identity();
-	double inv = 1.0 / math::sqrt(len_sq);
-	return { q.x * inv, q.y * inv, q.z * inv, q.w * inv };
+	return q / math::sqrt(len_sq);
 }
 
 <*
@@ -502,7 +616,7 @@ fn float linear_to_srgb(float c) @inline
 	return 1.055f * math::pow(x, 1.0f / 2.4f) - 0.055f;
 }
 
-fn int? hex_nibble(char ch) @private
+fn int? hex_nibble(char ch) @local
 {
 	if (ch >= '0' && ch <= '9') return (int)(ch - '0');
 	if (ch >= 'a' && ch <= 'f') return 10 + (int)(ch - 'a');
@@ -511,8 +625,23 @@ fn int? hex_nibble(char ch) @private
 }
 
 <*
+ Decode two adjacent hex digits at `body[i..i+1]` into a byte value `[0, 255]`.
+
+ @param [in] body : "Hex digit string"
+ @param i : "Starting index of the two-digit byte"
+*>
+fn int? hex_byte(String body, sz i) @local
+{
+	int hi = hex_nibble(body[i])!;
+	int lo = hex_nibble(body[i + 1])!;
+	return (hi << 4) | lo;
+}
+
+<*
  Parse `#rgb`, `#rrggbb`, or `#rrggbbaa` into an sRGB `Vec4f` in `[0, 1]`.
- @param hex : "Color string starting with `#`"
+
+ @param [in] hex : "Color string starting with `#`"
+
  @return "Parsed sRGB color with alpha"
  @return? INVALID_HEX_COLOR
 *>
@@ -528,15 +657,15 @@ fn Vec4f? parse_hex_color(String hex)
 			int b = hex_nibble(body[2])!;
 			return { (float)(r * 17) / 255.0f, (float)(g * 17) / 255.0f, (float)(b * 17) / 255.0f, 1.0f };
 		case 6:
-			int r = (hex_nibble(body[0])! << 4) | hex_nibble(body[1])!;
-			int g = (hex_nibble(body[2])! << 4) | hex_nibble(body[3])!;
-			int b = (hex_nibble(body[4])! << 4) | hex_nibble(body[5])!;
+			int r = hex_byte(body, 0)!;
+			int g = hex_byte(body, 2)!;
+			int b = hex_byte(body, 4)!;
 			return { (float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, 1.0f };
 		case 8:
-			int r = (hex_nibble(body[0])! << 4) | hex_nibble(body[1])!;
-			int g = (hex_nibble(body[2])! << 4) | hex_nibble(body[3])!;
-			int b = (hex_nibble(body[4])! << 4) | hex_nibble(body[5])!;
-			int a = (hex_nibble(body[6])! << 4) | hex_nibble(body[7])!;
+			int r = hex_byte(body, 0)!;
+			int g = hex_byte(body, 2)!;
+			int b = hex_byte(body, 4)!;
+			int a = hex_byte(body, 6)!;
 			return { (float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, (float)a / 255.0f };
 		default:
 			return INVALID_HEX_COLOR~;
@@ -567,4 +696,239 @@ fn double det_rand(long index, long seed = 0) @inline
 	ulong h = splitmix64((ulong)index ^ splitmix64((ulong)seed));
 	// Top 53 bits map evenly onto [0, 1) in IEEE-754 double precision.
 	return (double)(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+<*
+ Compute the principal unit eigenvector of a symmetric 3x3 covariance matrix via cyclic Jacobi rotations.
+
+ @param sym_cov : "Upper triangle `{ cxx, cxy, cxz, cyy, cyz, czz }` of the covariance matrix"
+
+ @return "Unit eigenvector corresponding to the largest eigenvalue"
+ @return? NOT_FOUND
+*>
+fn Vec3d? jacobi_principal_axis(double[6] sym_cov)
+{
+	foreach (x : sym_cov)
+	{
+		if (!math::is_finite(x)) return NOT_FOUND~;
+	}
+
+	double[3][3] a = {
+		{ sym_cov[0], sym_cov[1], sym_cov[2] },
+		{ sym_cov[1], sym_cov[3], sym_cov[4] },
+		{ sym_cov[2], sym_cov[4], sym_cov[5] },
+	};
+	double[3][3] v = {
+		{ 1.0, 0.0, 0.0 },
+		{ 0.0, 1.0, 0.0 },
+		{ 0.0, 0.0, 1.0 },
+	};
+
+	const int[3] PAIR_P = { 0, 0, 1 };
+	const int[3] PAIR_Q = { 1, 2, 2 };
+
+	for (int sweep = 0; sweep < 20; sweep++)
+	{
+		for (int pair = 0; pair < 3; pair++)
+		{
+			int p = PAIR_P[pair];
+			int q = PAIR_Q[pair];
+			double g = a[p][q];
+			if (math::abs(g) <= 1e-24) continue;
+
+			double tau = (a[q][q] - a[p][p]) / (2.0 * g);
+			double t = tau >= 0.0
+				? 1.0 / (tau + math::sqrt(1.0 + tau * tau))
+				: -1.0 / (-tau + math::sqrt(1.0 + tau * tau));
+			double c = 1.0 / math::sqrt(1.0 + t * t);
+			double s = t * c;
+
+			a[p][p] -= t * g;
+			a[q][q] += t * g;
+			a[p][q] = 0.0;
+			a[q][p] = 0.0;
+
+			for (int r = 0; r < 3; r++)
+			{
+				if (r == p || r == q) continue;
+				double arp = a[r][p];
+				double arq = a[r][q];
+				double np = c * arp - s * arq;
+				double nq = s * arp + c * arq;
+				a[r][p] = np;
+				a[p][r] = np;
+				a[r][q] = nq;
+				a[q][r] = nq;
+			}
+
+			for (int r = 0; r < 3; r++)
+			{
+				double vrp = v[r][p];
+				double vrq = v[r][q];
+				v[r][p] = c * vrp - s * vrq;
+				v[r][q] = s * vrp + c * vrq;
+			}
+		}
+	}
+
+	int best = 0;
+	if (a[1][1] > a[best][best]) best = 1;
+	if (a[2][2] > a[best][best]) best = 2;
+	if (a[best][best] <= 1e-18) return NOT_FOUND~;
+
+	Vec3d axis = vec3d_safe_norm({ v[0][best], v[1][best], v[2][best] });
+	if (axis.dot(axis) <= 0.5) return NOT_FOUND~;
+	return axis;
+}
+
+<*
+ Evaluate a centripetal (`alpha = 0.5`) Catmull-Rom spline segment between `p1` and `p2`.
+
+ @param p0 : "Control point preceding `p1`"
+ @param p1 : "Segment start point (`t == 0`)"
+ @param p2 : "Segment end point (`t == 1`)"
+ @param p3 : "Control point following `p2`"
+ @param t : "Local segment parameter in `[0, 1]`"
+
+ @return "Interpolated point along the curve"
+*>
+fn Vec3d catmull_rom_centripetal(Vec3d p0, Vec3d p1, Vec3d p2, Vec3d p3, double t)
+{
+	double dist12 = (p2 - p1).length();
+	if (dist12 <= 1e-15) return p1;
+
+	double d12 = math::sqrt(dist12);
+	double dist01 = (p1 - p0).length();
+	double dist23 = (p3 - p2).length();
+	double d01 = dist01 > 1e-15 ? math::sqrt(dist01) : d12;
+	double d23 = dist23 > 1e-15 ? math::sqrt(dist23) : d12;
+
+	double t0 = 0.0;
+	double t1 = d01;
+	double t2 = t1 + d12;
+	double t3 = t2 + d23;
+	double k = t1 + t * d12;
+
+	Vec3d a1 = p0 * ((t1 - k) / (t1 - t0)) + p1 * ((k - t0) / (t1 - t0));
+	Vec3d a2 = p1 * ((t2 - k) / (t2 - t1)) + p2 * ((k - t1) / (t2 - t1));
+	Vec3d a3 = p2 * ((t3 - k) / (t3 - t2)) + p3 * ((k - t2) / (t3 - t2));
+
+	Vec3d b1 = a1 * ((t2 - k) / (t2 - t0)) + a2 * ((k - t0) / (t2 - t0));
+	Vec3d b2 = a2 * ((t3 - k) / (t3 - t1)) + a3 * ((k - t1) / (t3 - t1));
+
+	return b1 * ((t2 - k) / (t2 - t1)) + b2 * ((k - t1) / (t2 - t1));
+}
+
+<*
+ Parallel-transport unit normal `prev_n` from unit tangent `prev_t` onto `cur_t` via Rodrigues rotation.
+
+ @param prev_n : "Previous frame unit normal"
+ @param prev_t : "Previous frame unit tangent"
+ @param cur_t : "Current frame unit tangent"
+
+ @return "Minimal-twist unit normal orthogonal to `cur_t`"
+*>
+fn Vec3d transport_normal(Vec3d prev_n, Vec3d prev_t, Vec3d cur_t)
+{
+	Vec3d v = prev_t.cross(cur_t);
+	double sin_a = v.length();
+	double cos_a = math::clamp(prev_t.dot(cur_t), -1.0, 1.0);
+
+	Vec3d n_rot = prev_n;
+	if (sin_a > 1e-12)
+	{
+		Vec3d u = v / sin_a;
+		n_rot = prev_n * cos_a
+			+ u.cross(prev_n) * sin_a
+			+ u * (u.dot(prev_n) * (1.0 - cos_a));
+	}
+
+	Vec3d ortho = vec3d_safe_norm(n_rot - cur_t * cur_t.dot(n_rot));
+	if (ortho.length_sq() > 0.5) return ortho;
+
+	// Fallback uses +Y (or +Z when near vertical) so parallel transport stays X-mirror symmetric.
+	Vec3d ref = math::abs(cur_t.y) < 0.9 ? (Vec3d){ 0, 1, 0 } : (Vec3d){ 0, 0, 1 };
+	return vec3d_safe_norm(ref - cur_t * cur_t.dot(ref));
+}
+
+<* Closest point query result on a 3D triangle. *>
+struct ClosestTriHit
+{
+	<* Nearest point on or inside the triangle. *>
+	Vec3d point;
+	<* Barycentric weights `{ u, v, w }` for vertices `(a, b, c)` summing to 1. *>
+	Vec3d bary;
+	<* Squared Euclidean distance from the query point to `point`. *>
+	double dist_sq;
+}
+
+fn ClosestTriHit make_tri_hit(Vec3d query, Vec3d point, Vec3d bary) @local @inline
+{
+	Vec3d d = query - point;
+	return { point, bary, d.dot(d) };
+}
+
+<*
+ Find the closest point on triangle `(a, b, c)` to `p` using Ericson's Voronoi-region algorithm.
+
+ @param p : "Query point"
+ @param a : "First triangle vertex"
+ @param b : "Second triangle vertex"
+ @param c : "Third triangle vertex"
+
+ @return "Closest point, barycentric weights, and squared distance"
+*>
+fn ClosestTriHit closest_point_tri(Vec3d p, Vec3d a, Vec3d b, Vec3d c)
+{
+	Vec3d ab = b - a;
+	Vec3d ac = c - a;
+	Vec3d ap = p - a;
+	double d1 = ab.dot(ap);
+	double d2 = ac.dot(ap);
+	if (d1 <= 0.0 && d2 <= 0.0) return make_tri_hit(p, a, { 1.0, 0.0, 0.0 });
+
+	Vec3d bp = p - b;
+	double d3 = ab.dot(bp);
+	double d4 = ac.dot(bp);
+	if (d3 >= 0.0 && d4 <= d3) return make_tri_hit(p, b, { 0.0, 1.0, 0.0 });
+
+	double vc = d1 * d4 - d3 * d2;
+	if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+	{
+		double denom_ab = d1 - d3;
+		double v = denom_ab > 1e-30 ? d1 / denom_ab : 0.0;
+		return make_tri_hit(p, a + ab * v, { 1.0 - v, v, 0.0 });
+	}
+
+	Vec3d cp = p - c;
+	double d5 = ab.dot(cp);
+	double d6 = ac.dot(cp);
+	if (d6 >= 0.0 && d5 <= d6) return make_tri_hit(p, c, { 0.0, 0.0, 1.0 });
+
+	double vb = d5 * d2 - d1 * d6;
+	if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+	{
+		double denom_ac = d2 - d6;
+		double w = denom_ac > 1e-30 ? d2 / denom_ac : 0.0;
+		return make_tri_hit(p, a + ac * w, { 1.0 - w, 0.0, w });
+	}
+
+	double va = d3 * d6 - d5 * d4;
+	if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0)
+	{
+		double d43 = d4 - d3;
+		double denom_bc = d43 + (d5 - d6);
+		double w = denom_bc > 1e-30 ? d43 / denom_bc : 0.0;
+		return make_tri_hit(p, b + (c - b) * w, { 0.0, 1.0 - w, w });
+	}
+
+	double sum = va + vb + vc;
+	if (sum <= 1e-30)
+	{
+		return make_tri_hit(p, (a + b + c) * (1.0 / 3.0), { 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0 });
+	}
+	double denom = 1.0 / sum;
+	double v = vb * denom;
+	double w = vc * denom;
+	return make_tri_hit(p, a + ab * v + ac * w, { 1.0 - v - w, v, w });
 }

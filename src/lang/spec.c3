@@ -7,7 +7,7 @@
 *>
 module kiln::lang;
 
-const String SPEC_CORE =
+const String SPEC_CORE @local =
 `# .kiln Core Reference
 Right-handed Y-up (+Y up, +Z forward, +X right), 1.0=1m, angles in deg.
 
@@ -34,7 +34,7 @@ Leading '|' continues a pipe chain. Newlines ignored inside (...) and [...].
 
 Topics: core (default), modeling, booleans, sculpt, selectors, curves, deform, materials, tex_nodes, presets, uv, vfx, expressions, mcp.`;
 
-const String SPEC_MODELING =
+const String SPEC_MODELING @local =
 `# .kiln Modeling Reference
 Double-precision geometry; keeps watertight outward CCW winding.
 
@@ -81,7 +81,7 @@ Double-precision geometry; keeps watertight outward CCW winding.
 
 See also: booleans, sculpt, selectors, curves, deform, materials, presets, uv.`;
 
-const String SPEC_BOOLEANS =
+const String SPEC_BOOLEANS @local =
 `# .kiln Booleans (CSG) Reference
 Manifold CSG keeping materials, outward CCW, and watertight 2-manifold topology. Pipeable or direct.
 
@@ -103,7 +103,7 @@ Manifold CSG keeping materials, outward CCW, and watertight 2-manifold topology.
 
 Both operands must be watertight 2-manifold solids (open meshes roll back).`;
 
-const String SPEC_SCULPT =
+const String SPEC_SCULPT @local =
 `# .kiln SDF Sculpting, Anatomical Bases & QEM Decimation
 Organic solids via SDF graphs or parametric all-quad anatomical bases, then decimate.
 
@@ -131,7 +131,7 @@ Organic solids via SDF graphs or parametric all-quad anatomical bases, then deci
   decimate(ratio=0.5, target_tris=0, max_error=0, preserve_boundary=true, preserve_uv=true, preserve_materials=true, angle=35, focus=[], symmetric=false)
   character_humanoid / anatomy_muscle_sdf / smooth_base / hair_anime_bob / stylized_head / hair_{short,bob,hood} / iron_helmet / humanoid_{body,torso,arms,legs}`;
 
-const String SPEC_SELECTORS =
+const String SPEC_SELECTORS @local =
 `# .kiln Selectors Reference
 Selectors work as bare identifiers, strings, or calls in Y-up coordinates.
 
@@ -159,7 +159,7 @@ Selectors work as bare identifiers, strings, or calls in Y-up coordinates.
   body | color("#ff4422", faces=by_tag(["chest","abdomen"]))
   region_{min,max,size,center,normal}(sel) # pipe/direct; sel=FaceSelector|tag|list -> 3-tuple`;
 
-const String SPEC_CURVES =
+const String SPEC_CURVES @local =
 `# .kiln Curves & 2D/3D Builders Reference
 Curve evaluators return a list of 3-tuples (x, y, z) usable in sweep(), sculpt_crease(), or deform("curve").
 
@@ -181,7 +181,7 @@ Curve evaluators return a list of 3-tuples (x, y, z) usable in sweep(), sculpt_c
   load(path, scale=1, weld=true, center=false, ground=false, groups_as_tags=true, node="") # import_mesh alias; .obj/.glb/.gltf
   transfer_tags(source, max_dist=0, normalize_bounds=true) # transfer RegionId tags`;
 
-const String SPEC_DEFORM =
+const String SPEC_DEFORM @local =
 `# .kiln Subdivision, Deformers & Sculpt Brushes
 Pipeable (mesh | op(...)) or direct (op(mesh, ...)); preserves topology.
 
@@ -215,7 +215,7 @@ Pipeable (mesh | op(...)) or direct (op(mesh, ...)); preserves topology.
   sculpt_stroke(kind, points, amount=.01, radius=.05, taper=.2, spacing=0, falloff="smooth", mirror_x=false, smooth_curve=true, smooth_post=0, faces=all)
   mesh_filter(kind="smooth|relax|inflate|sharpen|flatten", strength=.35, iters=3, faces=all, feather=.02, mirror_x=false)`;
 
-const String SPEC_MATERIALS =
+const String SPEC_MATERIALS @local =
 `# .kiln Materials & Tex-Pipe
 glTF 2.0 PBR (sRGB display colors; slot 0 is "default").
 
@@ -261,7 +261,7 @@ Masks: mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0),mask_capsule(a=,b
 color("#rrggbb")|metallic(m)|roughness(r)|alpha(a)|sheen(c,r)|clearcoat(f,r)|anisotropy(s,rot)|specular(f,c)|transmission(t)|volume(th)|dispersion(d)|ior(n)|unlit(b)|double_sided(b)
 mesh|mat(crate)|mat(preset("weathered_copper")|hex(scale=12))|color("#c32",faces=top)#see "tex_nodes"`;
 
-const String SPEC_TEX_NODES =
+const String SPEC_TEX_NODES @local =
 `# .kiln Tex-Graph Nodes
 ## Blocks & Stdlib
 material m{..} def f(a,b=1){..}#locals;out=
@@ -298,7 +298,7 @@ image_{gray(p,s=1,channel=),color(p,s=1),normal(p,s=1,flip_y=0)}(..,mode="tripla
 Vars: contact_ao,bent_nx/ny/nz,thickness; normal=,normal_flip_y=
 layer/mat_blend(..,blend="normal|height",height_contrast=,height_offset=,opacity=1,{color,rough,height}_blend=)`;
 
-const String SPEC_PRESETS =
+const String SPEC_PRESETS @local =
 `# .kiln Smart Material Presets (13 Built-ins)
 Usage: preset("name", color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0)
 3D Y-up object space driven by baked AO, edge_wear, cavity, and curvature.
@@ -317,7 +317,7 @@ Usage: preset("name", color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=
   fabric             Woven cross-hatch fibers + soft fold variation
   stylized_paint     Painterly brushed color + rim highlights + cavity shading`;
 
-const String SPEC_UV =
+const String SPEC_UV @local =
 `# .kiln UV Mapping & Procedural PBR Baking
 Auto-unwrapped on bake if UVs are absent; use UV ops for explicit control.
 
@@ -343,7 +343,7 @@ Auto-unwrapped on bake if UVs are absent; use UV ops for explicit control.
   cull_hidden Drop 100%-covered flush faces before unwrap/export (--cull-hidden)
   lods / lod_ratio Emit 2..8 LODs with ratio 0.05..0.95 (--lods, --lod-ratio)`;
 
-const String SPEC_EXPRESSIONS =
+const String SPEC_EXPRESSIONS @local =
 `# .kiln Expressions & Grammar
 ## Literals & Collections
   Numbers: 42, 0.08, .5, 1e-3, 2.5E+2 | Bools: true, false
@@ -355,14 +355,14 @@ const String SPEC_EXPRESSIONS =
   1. Ternary:   cond ? a : b (right) | 2. Pipe: a | b (left, multiline '|')
   3. OR:        ||, or               | 4. AND:  &&, and
   5. Eq:        ==, !=               | 6. Cmp:  <, <=, >, >=
-  7. Intersect: & (selectors)        | 8. Add:  +, -
+  7. Add:       +, -                 | 8. Intersect: & (selectors)
   9. Mul:       *, /, %              | 10. Unary: -, !, not
  11. Postfix:   f(a, k=v), xs[i], obj.field (body.max.y, body.size)
 
 ## Keywords (11)
   def, material, import, for, in, if, true, false, and, or, not`;
 
-const String SPEC_MCP =
+const String SPEC_MCP @local =
 `# .kiln MCP Agent Workflow
 1. Discover: inspect(topic="core"), or "modeling", "booleans", "sculpt", "selectors",
    "curves", "deform", "materials", "tex_nodes", "presets", "uv", "vfx", "expressions".
@@ -374,7 +374,7 @@ const String SPEC_MCP =
 5. Export: checkpoint before edits; export .glb with bake_res, atlas, lods (2..8), lod_ratio,
    cull_hidden, quantize, textures (png|ktx2|uastc|etc1s), maps_dir, collider.`;
 
-const String SPEC_VFX =
+const String SPEC_VFX @local =
 `# .kiln VFX Geometry, Procedural Flipbooks & Animation DSL
 UV-mapped open shells, procedural unlit/alpha shaders, and glTF node + KHR_animation_pointer tracks.
 
@@ -403,21 +403,30 @@ UV-mapped open shells, procedural unlit/alpha shaders, and glTF node + KHR_anima
   Preview:     --view strip --anim-frames 8 (contact sheet) | --time T (single frame)
   Export:      .glb emits standard TRS + KHR_animation_pointer tracks and kiln_vfx material extras.`;
 
-const String SPEC_UNKNOWN =
+const String SPEC_UNKNOWN @local =
 `Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, vfx (aliases anim, animation), expressions, mcp.`;
 
 <*
  Return concise `.kiln` reference documentation for a progressive disclosure topic.
 
- @param [in] topic : "Topic name ('', 'core', 'modeling', 'booleans', 'csg', 'sculpt', 'sdf', 'decimate', 'selectors', 'curves', 'deform', 'materials', 'tex_nodes', 'nodes', 'tex_graph', 'graph', 'presets', 'uv', 'vfx', 'anim', 'animation', 'expressions', 'mcp')"
+ @param [in] topic : "Topic name or alias (trimmed, case-insensitive; empty selects `core`)"
 
  @return "Static reference text (borrowed; do not free)"
 *>
 fn String get_spec(String topic = "")
 {
-	switch (topic.trim())
+	String trimmed = topic.trim();
+	if (trimmed.len == 0) return SPEC_CORE;
+
+	char[32] buf;
+	if (trimmed.len > buf.len) return SPEC_UNKNOWN;
+	foreach (i, c : trimmed)
 	{
-		case "":
+		buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+	}
+
+	switch ((String)buf[:trimmed.len])
+	{
 		case "core":        return SPEC_CORE;
 		case "modeling":    return SPEC_MODELING;
 		case "booleans":
@@ -443,3 +452,12 @@ fn String get_spec(String topic = "")
 		default:            return SPEC_UNKNOWN;
 	}
 }
+
+<*
+ Return whether `topic` names a known `.kiln` spec topic or alias (empty selects `core`).
+
+ @param [in] topic : "Topic name or alias to test (trimmed, case-insensitive)"
+
+ @return "True when `topic` resolves to a documented spec topic"
+*>
+fn bool is_known_spec_topic(String topic) => get_spec(topic) != SPEC_UNKNOWN;

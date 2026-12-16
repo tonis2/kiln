@@ -1,6 +1,6 @@
 <*
- Surface-conforming 3D curve projection (`project_curve`) and collision-aware anime hair
- blade generation (`build_hair_lock`) over a `PolyMesh` target surface.
+ Surface-conforming 3D curve projection (`project_curve`), collision-aware anime hair
+ blade generation (`build_hair_lock`), and shared triangle BVH queries over a `PolyMesh`.
 *>
 module kiln::mesh;
 
@@ -12,12 +12,18 @@ import kiln::kmath;
 <* Returned when `project_curve` or `build_hair_lock` receives invalid or out-of-range arguments. *>
 excuse INVALID_SURFACE_CURVE_ARGS;
 
+<* Returned when `tri_bvh_build_mesh` receives an empty or degenerate mesh with no valid triangles. *>
+excuse TRI_BVH_EMPTY @private;
+
+<* Returned when `tri_bvh_build_mesh` detects a non-finite vertex coordinate while `check_finite` is enabled. *>
+excuse TRI_BVH_NON_FINITE @private;
+
 const int SC_MAX_CURVE_SEGS @local = 512;
 const int SC_MAX_SMOOTH_ITERS @local = 32;
 const int SC_MIN_HAIR_SEGS @local = 3;
 const int SC_MAX_HAIR_SEGS @local = 48;
-const sz SC_BVH_LEAF_MAX @local = 4;
-const sz SC_BVH_STACK_CAP @local = 256;
+const sz TRI_BVH_LEAF_MAX @local = 4;
+const sz TRI_BVH_STACK_CAP @local = 256;
 const double SC_DUP_DIST_SQ @local = 1e-24;
 const double SC_CLEARANCE_EPS @local = 1e-7;
 
@@ -59,22 +65,22 @@ fn HairLockParams hair_lock_defaults()
 	};
 }
 
-// --- Local BVH & Smooth Barycentric Normal Helpers ---
+// --- Shared Triangle BVH (`tmem`-backed) ---
 
-struct ScTri @local
+<* Triangulated face primitive stored inside a `TriBvh`. *>
+struct TriBvhTri @private
 {
 	Vec3d p0;
 	Vec3d p1;
 	Vec3d p2;
-	Vec3d n0;
-	Vec3d n1;
-	Vec3d n2;
 	Vec3d face_n;
 	Vec3d centroid;
 	Aabb3d box;
+	uint[3] verts;
 }
 
-struct ScBvhNode @local
+<* Node in a midpoint-split triangle BVH; leaf iff `left < 0`, while `start..start+count` always spans the subtree. *>
+struct TriBvhNode @private
 {
 	Aabb3d box;
 	sz left;
@@ -83,67 +89,25 @@ struct ScBvhNode @local
 	sz count;
 }
 
-struct ScSurfaceBvh @local
+<* Midpoint-split triangle BVH over a `PolyMesh`, allocated in `tmem`. *>
+struct TriBvh @private
 {
-	ScTri[] tris;
-	ScBvhNode[] nodes;
+	TriBvhTri[] tris;
+	TriBvhNode[] nodes;
 	sz[] order;
+	Aabb3d bounds;
 }
 
-fn Vec3d[] sc_compute_vertex_normals(PolyMesh* m) @local
+<* Result of a `tri_bvh_nearest` query. *>
+struct TriBvhHit @private
 {
-	sz nv = m.verts.len();
-	sz nf = m.faces.len();
-	Vec3d[] vnorms = alloc::new_array(tmem, Vec3d, nv);
-
-	for (sz fi = 0; fi < nf; fi++)
-	{
-		uint[] loop = m.face_indices(fi);
-		if (loop.len < 3) continue;
-
-		Vec3d area_vec = { 0, 0, 0 };
-		for (sz i = 0; i < loop.len; i++)
-		{
-			Vec3d a = m.verts[loop[i]];
-			Vec3d b = m.verts[loop[(i + 1) % loop.len]];
-			area_vec.x += (a.y - b.y) * (a.z + b.z);
-			area_vec.y += (a.z - b.z) * (a.x + b.x);
-			area_vec.z += (a.x - b.x) * (a.y + b.y);
-		}
-		if (area_vec.dot(area_vec) <= 1e-30) continue;
-		foreach (vi : loop) vnorms[vi] += area_vec;
-	}
-
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		Vec3d n = kmath::vec3d_safe_norm(vnorms[vi]);
-		if (n.dot(n) <= 0.5)
-		{
-			n = { 0, 1, 0 };
-		}
-		else if (math::abs(m.verts[vi].x) < 1e-7 && math::abs(n.x) < 1e-12)
-		{
-			// Eliminate 1e-16 accumulation noise on true X=0 symmetry seams.
-			n.x = 0.0;
-			n = kmath::vec3d_safe_norm(n);
-		}
-		vnorms[vi] = n;
-	}
-
-	return vnorms;
+	sz tri_idx;
+	ClosestTriHit closest;
 }
 
-fn double sc_point_aabb_dist_sq(Vec3d p, Aabb3d box) @local @inline
-{
-	double dx = p.x < box.min.x ? box.min.x - p.x : (p.x > box.max.x ? p.x - box.max.x : 0.0);
-	double dy = p.y < box.min.y ? box.min.y - p.y : (p.y > box.max.y ? p.y - box.max.y : 0.0);
-	double dz = p.z < box.min.z ? box.min.z - p.z : (p.z > box.max.z ? p.z - box.max.z : 0.0);
-	return dx * dx + dy * dy + dz * dz;
-}
-
-fn sz sc_bvh_build_node(
-	List {ScBvhNode}* nodes,
-	ScTri[] tris,
+fn sz tri_bvh_build_node(
+	List {TriBvhNode}* nodes,
+	TriBvhTri[] tris,
 	sz[] order,
 	sz start,
 	sz count,
@@ -153,7 +117,7 @@ fn sz sc_bvh_build_node(
 	Aabb3d cbox;
 	for (sz i = 0; i < count; i++)
 	{
-		ScTri* t = &tris[order[start + i]];
+		TriBvhTri* t = &tris[order[start + i]];
 		box.merge(t.box);
 		cbox.expand(t.centroid);
 	}
@@ -166,7 +130,7 @@ fn sz sc_bvh_build_node(
 		.start = start,
 		.count = count,
 	});
-	if (count <= SC_BVH_LEAF_MAX || depth >= 60) return idx;
+	if (count <= TRI_BVH_LEAF_MAX || depth >= 60) return idx;
 
 	Vec3d ext = cbox.size();
 	int axis = 0;
@@ -196,37 +160,50 @@ fn sz sc_bvh_build_node(
 	sz left_count = mid - start;
 	if (left_count == 0 || left_count == count) left_count = count / 2;
 
-	sz left = sc_bvh_build_node(nodes, tris, order, start, left_count, depth + 1);
-	sz right = sc_bvh_build_node(nodes, tris, order, start + left_count, count - left_count, depth + 1);
+	sz left = tri_bvh_build_node(nodes, tris, order, start, left_count, depth + 1);
+	sz right = tri_bvh_build_node(nodes, tris, order, start + left_count, count - left_count, depth + 1);
 
-	ScBvhNode* node = nodes.get_ref(idx);
+	TriBvhNode* node = nodes.get_ref(idx);
 	node.left = left;
 	node.right = right;
-	node.count = 0;
+	// Preserve `start` and `count` on internal nodes so dipole builders can iterate subtree triangles directly.
 	return idx;
 }
 
-fn ScSurfaceBvh? sc_build_surface_bvh(PolyMesh* target) @local
+<*
+ Build a midpoint-split triangle BVH over `src` in `tmem`. Must be called inside an active `@pool()`.
+
+ @param [&in] src : "Source mesh to triangulate and index"
+ @param min_area2 : "Minimum `2 * area` threshold below which degenerate triangles are skipped"
+ @param check_finite : "When true, fail with `TRI_BVH_NON_FINITE` if any referenced vertex is non-finite"
+
+ @return "Triangle BVH backed by `tmem`"
+ @return? TRI_BVH_EMPTY, TRI_BVH_NON_FINITE
+*>
+fn TriBvh? tri_bvh_build_mesh(
+	PolyMesh* src,
+	double min_area2 = 1e-15,
+	bool check_finite = false) @private
 {
-	if (target.verts.len() == 0 || target.faces.len() == 0) return INVALID_SURFACE_CURVE_ARGS~;
+	if (src.verts.len() == 0 || src.faces.len() == 0) return TRI_BVH_EMPTY~;
 
 	sz max_face_tris = 0;
-	foreach (f : target.faces)
+	foreach (f : src.faces)
 	{
 		if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
 	}
-	if (max_face_tris == 0) return INVALID_SURFACE_CURVE_ARGS~;
+	if (max_face_tris == 0) return TRI_BVH_EMPTY~;
 
-	Vec3d[] vnorms = sc_compute_vertex_normals(target);
 	sz[3][] face_tris = alloc::new_array(tmem, sz[3], max_face_tris);
-	Vec3d[] verts = target.verts.array_view();
+	Vec3d[] verts = src.verts.array_view();
 
-	List {ScTri} tris;
-	tris.tinit(target.tri_count() + 8);
+	List {TriBvhTri} tris;
+	tris.tinit(src.tri_count() + 8);
+	Aabb3d bounds;
 
-	for (sz fi = 0; fi < target.faces.len(); fi++)
+	for (sz fi = 0; fi < src.faces.len(); fi++)
 	{
-		uint[] loop = target.face_indices(fi);
+		uint[] loop = src.face_indices(fi);
 		if (loop.len < 3) continue;
 		sz n_tris = triangulate_face_corners(verts, loop, { 0, 0, 0 }, face_tris);
 		for (sz ti = 0; ti < n_tris; ti++)
@@ -240,190 +217,103 @@ fn ScSurfaceBvh? sc_build_surface_bvh(PolyMesh* target) @local
 			Vec3d p0 = verts[i0];
 			Vec3d p1 = verts[i1];
 			Vec3d p2 = verts[i2];
-			Vec3d face_n = kmath::vec3d_safe_norm((p1 - p0).cross(p2 - p0));
-			if (face_n.dot(face_n) <= 0.5) continue;
+			if (check_finite
+				&& (!kmath::is_finite_vec3d(p0)
+					|| !kmath::is_finite_vec3d(p1)
+					|| !kmath::is_finite_vec3d(p2)))
+			{
+				return TRI_BVH_NON_FINITE~;
+			}
+
+			Vec3d raw_cross = (p1 - p0).cross(p2 - p0);
+			double area2 = math::sqrt(raw_cross.dot(raw_cross));
+			if (area2 <= min_area2) continue;
 
 			Aabb3d box;
 			box.expand(p0);
 			box.expand(p1);
 			box.expand(p2);
+			bounds.merge(box);
 
 			tris.push({
 				.p0 = p0,
 				.p1 = p1,
 				.p2 = p2,
-				.n0 = vnorms[i0],
-				.n1 = vnorms[i1],
-				.n2 = vnorms[i2],
-				.face_n = face_n,
+				.face_n = raw_cross / area2,
 				.centroid = (p0 + p1 + p2) * (1.0 / 3.0),
 				.box = box,
+				.verts = { i0, i1, i2 },
 			});
 		}
 	}
 
-	if (tris.len() == 0) return INVALID_SURFACE_CURVE_ARGS~;
+	if (tris.len() == 0 || !bounds.valid) return TRI_BVH_EMPTY~;
 
 	sz[] order = alloc::new_array(tmem, sz, tris.len());
 	for (sz i = 0; i < tris.len(); i++) order[i] = i;
 
-	List {ScBvhNode} nodes;
+	List {TriBvhNode} nodes;
 	nodes.tinit(tris.len() * 2 + 2);
-	(void)sc_bvh_build_node(&nodes, tris.array_view(), order, 0, tris.len(), 0);
+	(void)tri_bvh_build_node(&nodes, tris.array_view(), order, 0, tris.len(), 0);
 
 	return {
 		.tris = tris.array_view(),
 		.nodes = nodes.array_view(),
 		.order = order,
+		.bounds = bounds,
 	};
 }
 
-// Ericson closest point on triangle `(a, b, c)` returning exact barycentric weights `(u, v, w)`.
-fn Vec3d sc_closest_point_tri(
-	Vec3d p,
-	Vec3d a,
-	Vec3d b,
-	Vec3d c,
-	double* out_u,
-	double* out_v,
-	double* out_w) @local
+<*
+ Find the closest triangle in `bvh` strictly closer than squared distance `limit_sq` to `p`.
+
+ @param [&in] bvh : "Triangle BVH built by `tri_bvh_build_mesh`"
+ @param p : "Query point in mesh space"
+ @param limit_sq : "Strict upper bound on squared distance (default `double::max`)"
+
+ @return "Closest triangle index and Voronoi closest-point hit"
+ @return? NOT_FOUND
+*>
+fn TriBvhHit? tri_bvh_nearest(TriBvh* bvh, Vec3d p, double limit_sq = double::max) @private
 {
-	Vec3d ab = b - a;
-	Vec3d ac = c - a;
-	Vec3d ap = p - a;
-	double d1 = ab.dot(ap);
-	double d2 = ac.dot(ap);
-	if (d1 <= 0.0 && d2 <= 0.0)
-	{
-		*out_u = 1.0;
-		*out_v = 0.0;
-		*out_w = 0.0;
-		return a;
-	}
+	if (bvh.nodes.len == 0) return NOT_FOUND~;
 
-	Vec3d bp = p - b;
-	double d3 = ab.dot(bp);
-	double d4 = ac.dot(bp);
-	if (d3 >= 0.0 && d4 <= d3)
-	{
-		*out_u = 0.0;
-		*out_v = 1.0;
-		*out_w = 0.0;
-		return b;
-	}
+	double best_d2 = limit_sq;
+	sz best_tri = -1;
+	ClosestTriHit best_hit;
 
-	double vc = d1 * d4 - d3 * d2;
-	if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
-	{
-		double v = d1 / (d1 - d3);
-		*out_u = 1.0 - v;
-		*out_v = v;
-		*out_w = 0.0;
-		return a + ab * v;
-	}
-
-	Vec3d cp = p - c;
-	double d5 = ab.dot(cp);
-	double d6 = ac.dot(cp);
-	if (d6 >= 0.0 && d5 <= d6)
-	{
-		*out_u = 0.0;
-		*out_v = 0.0;
-		*out_w = 1.0;
-		return c;
-	}
-
-	double vb = d5 * d2 - d1 * d6;
-	if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
-	{
-		double w = d2 / (d2 - d6);
-		*out_u = 1.0 - w;
-		*out_v = 0.0;
-		*out_w = w;
-		return a + ac * w;
-	}
-
-	double va = d3 * d6 - d5 * d4;
-	if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0)
-	{
-		double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-		*out_u = 0.0;
-		*out_v = 1.0 - w;
-		*out_w = w;
-		return b + (c - b) * w;
-	}
-
-	double sum = va + vb + vc;
-	if (sum <= 1e-30)
-	{
-		*out_u = 1.0 / 3.0;
-		*out_v = 1.0 / 3.0;
-		*out_w = 1.0 / 3.0;
-		return (a + b + c) * (1.0 / 3.0);
-	}
-
-	double denom = 1.0 / sum;
-	double v = vb * denom;
-	double w = vc * denom;
-	double u = 1.0 - v - w;
-	*out_u = u;
-	*out_v = v;
-	*out_w = w;
-	return a + ab * v + ac * w;
-}
-
-fn Vec3d sc_interp_normal(ScTri* tri, double u, double v, double w) @local @inline
-{
-	Vec3d sn = tri.n0 * u + tri.n1 * v + tri.n2 * w;
-	Vec3d unit = kmath::vec3d_safe_norm(sn);
-	return unit.dot(unit) > 0.5 ? unit : tri.face_n;
-}
-
-fn void sc_nearest_surface(
-	ScSurfaceBvh* bvh,
-	Vec3d p,
-	Vec3d* out_pt,
-	Vec3d* out_norm) @local
-{
-	double best_d2 = double::max;
-	Vec3d best_pt = p;
-	Vec3d best_norm = { 0, 1, 0 };
-
-	sz[SC_BVH_STACK_CAP] stack;
+	sz[TRI_BVH_STACK_CAP] stack;
 	sz sp = 0;
 	stack[sp++] = 0;
 
 	while (sp > 0)
 	{
-		ScBvhNode node = bvh.nodes[stack[--sp]];
-		if (sc_point_aabb_dist_sq(p, node.box) > best_d2) continue;
+		TriBvhNode node = bvh.nodes[stack[--sp]];
+		if (node.box.point_dist_sq(p) > best_d2) continue;
 
-		if (node.count > 0)
+		if (node.left < 0)
 		{
 			for (sz i = 0; i < node.count; i++)
 			{
-				ScTri* tri = &bvh.tris[bvh.order[node.start + i]];
-				if (sc_point_aabb_dist_sq(p, tri.box) > best_d2) continue;
+				sz tri_idx = bvh.order[node.start + i];
+				TriBvhTri* tri = &bvh.tris[tri_idx];
+				if (tri.box.point_dist_sq(p) > best_d2) continue;
 
-				double u = 0.0;
-				double v = 0.0;
-				double w = 0.0;
-				Vec3d q = sc_closest_point_tri(p, tri.p0, tri.p1, tri.p2, &u, &v, &w);
-				double d2 = (p - q).dot(p - q);
-				if (d2 < best_d2)
+				ClosestTriHit hit = kmath::closest_point_tri(p, tri.p0, tri.p1, tri.p2);
+				if (hit.dist_sq < best_d2)
 				{
-					best_d2 = d2;
-					best_pt = q;
-					best_norm = sc_interp_normal(tri, u, v, w);
+					best_d2 = hit.dist_sq;
+					best_tri = tri_idx;
+					best_hit = hit;
 				}
 			}
 			continue;
 		}
 
-		double dl = sc_point_aabb_dist_sq(p, bvh.nodes[node.left].box);
-		double dr = sc_point_aabb_dist_sq(p, bvh.nodes[node.right].box);
+		double dl = bvh.nodes[node.left].box.point_dist_sq(p);
+		double dr = bvh.nodes[node.right].box.point_dist_sq(p);
 		// Push farther child first so the closer child pops first and tightens `best_d2`.
-		if (sp + 2 <= SC_BVH_STACK_CAP)
+		if (sp + 2 <= TRI_BVH_STACK_CAP)
 		{
 			if (dl < dr)
 			{
@@ -438,124 +328,68 @@ fn void sc_nearest_surface(
 		}
 	}
 
-	*out_pt = best_pt;
-	*out_norm = best_norm;
+	if (best_tri < 0) return NOT_FOUND~;
+	return { .tri_idx = best_tri, .closest = best_hit };
+}
+
+// --- Smooth-Normal Surface Wrapper ---
+
+struct ScSurface @local
+{
+	TriBvh bvh;
+	Vec3d[] vnorms;
+}
+
+struct ScSurfaceHit @local
+{
+	Vec3d point;
+	Vec3d normal;
+}
+
+fn ScSurface? sc_build_surface(PolyMesh* target) @local
+{
+	TriBvh bvh = tri_bvh_build_mesh(target) ?? INVALID_SURFACE_CURVE_ARGS~!;
+	Vec3d[] vnorms = alloc::new_array(tmem, Vec3d, target.verts.len());
+	compute_smooth_vertex_normals(target, vnorms);
+
+	for (sz vi = 0; vi < vnorms.len; vi++)
+	{
+		Vec3d n = vnorms[vi];
+		if (n.dot(n) <= 0.5)
+		{
+			n = { 0.0, 1.0, 0.0 };
+		}
+		else if (math::abs(target.verts[vi].x) < 1e-7 && math::abs(n.x) < 1e-12)
+		{
+			// Eliminate 1e-16 accumulation noise on true X=0 symmetry seams.
+			n.x = 0.0;
+			n = kmath::vec3d_safe_norm(n);
+		}
+		vnorms[vi] = n;
+	}
+
+	return { .bvh = bvh, .vnorms = vnorms };
+}
+
+fn ScSurfaceHit sc_nearest_surface(ScSurface* surf, Vec3d p) @local
+{
+	if (try hit = tri_bvh_nearest(&surf.bvh, p))
+	{
+		TriBvhTri* tri = &surf.bvh.tris[hit.tri_idx];
+		Vec3d b = hit.closest.bary;
+		Vec3d sn = surf.vnorms[tri.verts[0]] * b.x
+			+ surf.vnorms[tri.verts[1]] * b.y
+			+ surf.vnorms[tri.verts[2]] * b.z;
+		Vec3d unit = kmath::vec3d_safe_norm(sn);
+		return {
+			.point = hit.closest.point,
+			.normal = unit.dot(unit) > 0.5 ? unit : tri.face_n,
+		};
+	}
+	return { .point = p, .normal = { 0.0, 1.0, 0.0 } };
 }
 
 // --- Surface-Conforming 3D Polyline Projection ---
-
-fn Vec3d sc_eval_catmull_rom(Vec3d p0, Vec3d p1, Vec3d p2, Vec3d p3, double u) @local
-{
-	double dist12 = (p2 - p1).length();
-	if (dist12 <= 1e-15) return p1;
-
-	double d12 = math::sqrt(dist12);
-	double dist01 = (p1 - p0).length();
-	double dist23 = (p3 - p2).length();
-	double d01 = dist01 > 1e-15 ? math::sqrt(dist01) : d12;
-	double d23 = dist23 > 1e-15 ? math::sqrt(dist23) : d12;
-
-	double t0 = 0.0;
-	double t1 = d01;
-	double t2 = t1 + d12;
-	double t3 = t2 + d23;
-	double t = t1 + u * d12;
-
-	Vec3d a1 = p0 * ((t1 - t) / (t1 - t0)) + p1 * ((t - t0) / (t1 - t0));
-	Vec3d a2 = p1 * ((t2 - t) / (t2 - t1)) + p2 * ((t - t1) / (t2 - t1));
-	Vec3d a3 = p2 * ((t3 - t) / (t3 - t2)) + p3 * ((t - t2) / (t3 - t2));
-
-	Vec3d b1 = a1 * ((t2 - t) / (t2 - t0)) + a2 * ((t - t0) / (t2 - t0));
-	Vec3d b2 = a2 * ((t3 - t) / (t3 - t1)) + a3 * ((t - t1) / (t3 - t1));
-
-	return b1 * ((t2 - t) / (t2 - t1)) + b2 * ((t - t1) / (t2 - t1));
-}
-
-fn Vec3d[]? sc_resample_catmull_rom(Vec3d[] pts, int target_segs, bool closed) @local
-{
-	sz n = pts.len;
-	sz num_spans = closed ? n : (n - 1);
-	int dense_segs = math::max(target_segs * 4, (int)num_spans * 8);
-	sz dense_n = closed ? (sz)dense_segs : ((sz)dense_segs + 1);
-	Vec3d[] dense = alloc::new_array(tmem, Vec3d, dense_n);
-
-	for (sz k = 0; k < dense_n; k++)
-	{
-		if (k == 0)
-		{
-			dense[0] = pts[0];
-			continue;
-		}
-		if (!closed && k == (sz)dense_segs)
-		{
-			dense[k] = pts[n - 1];
-			continue;
-		}
-
-		double s = ((double)k / (double)dense_segs) * (double)num_spans;
-		sz span = (sz)math::floor(s);
-		double u = s - (double)span;
-		if (closed)
-		{
-			span = span % num_spans;
-		}
-		else if (span >= num_spans)
-		{
-			span = num_spans - 1;
-			u = 1.0;
-		}
-
-		Vec3d p0;
-		Vec3d p1;
-		Vec3d p2;
-		Vec3d p3;
-		if (closed)
-		{
-			p0 = pts[(span + n - 1) % n];
-			p1 = pts[span];
-			p2 = pts[(span + 1) % n];
-			p3 = pts[(span + 2) % n];
-		}
-		else
-		{
-			p1 = pts[span];
-			p2 = pts[span + 1];
-			p0 = span == 0 ? (p1 + (p1 - p2)) : pts[span - 1];
-			p3 = (span + 2 >= n) ? (p2 + (p2 - p1)) : pts[span + 2];
-		}
-		dense[k] = sc_eval_catmull_rom(p0, p1, p2, p3, u);
-	}
-
-	double[] cum = alloc::new_array(tmem, double, (sz)dense_segs + 1);
-	cum[0] = 0.0;
-	for (sz k = 0; k < (sz)dense_segs; k++)
-	{
-		Vec3d nxt = dense[(k + 1) % dense_n];
-		cum[k + 1] = cum[k] + (nxt - dense[k]).length();
-	}
-	double total_len = cum[dense_segs];
-	if (total_len <= 1e-15) return INVALID_SURFACE_CURVE_ARGS~;
-
-	sz out_count = closed ? (sz)target_segs : ((sz)target_segs + 1);
-	Vec3d[] out = alloc::new_array(tmem, Vec3d, out_count);
-	out[0] = pts[0];
-	if (!closed) out[target_segs] = pts[n - 1];
-
-	sz seg = 0;
-	sz end_idx = closed ? out_count : (sz)target_segs;
-	for (sz i = 1; i < end_idx; i++)
-	{
-		double s = total_len * ((double)i / (double)target_segs);
-		while (seg + 1 < (sz)dense_segs && cum[seg + 1] < s) seg++;
-		double seg_len = cum[seg + 1] - cum[seg];
-		double t = seg_len > 1e-15 ? (s - cum[seg]) / seg_len : 0.0;
-		Vec3d a = dense[seg];
-		Vec3d b = dense[(seg + 1) % dense_n];
-		out[i] = a * (1.0 - t) + b * t;
-	}
-
-	return out;
-}
 
 <*
  Project an open or closed 3D polyline onto `target` with surface-normal offset `offset`.
@@ -570,9 +404,8 @@ fn Vec3d[]? sc_resample_catmull_rom(Vec3d[] pts, int target_segs, bool closed) @
  @param offset : "Signed offset along target smooth surface normal in meters"
  @param smooth_iters : "Laplacian smoothing passes (`0..32`)"
  @param closed : "True to treat the curve as a closed loop"
- @param segs : "Output segment count (`0` = auto-subdivide short curves, `1..512` = Catmull-Rom resample)"
+ @param segs : "Output segment count (`0` = auto-subdivide short curves, `1..512` open or `3..512` closed = Catmull-Rom resample)"
  @param [&inout] allocator : "Allocator for the returned point list"
- @require target != null : "Target mesh must not be null"
 
  @return "Owned list of surface-conforming 3D stations"
  @return? INVALID_SURFACE_CURVE_ARGS
@@ -593,7 +426,8 @@ fn List {Vec3d}? project_curve(
 	}
 	if (!math::is_finite(offset)
 		|| smooth_iters < 0 || smooth_iters > SC_MAX_SMOOTH_ITERS
-		|| segs < 0 || segs > SC_MAX_CURVE_SEGS)
+		|| segs < 0 || segs > SC_MAX_CURVE_SEGS
+		|| (closed && segs > 0 && segs < 3))
 	{
 		return INVALID_SURFACE_CURVE_ARGS~;
 	}
@@ -619,12 +453,12 @@ fn List {Vec3d}? project_curve(
 	Vec3d[] stations;
 	if (segs > 0)
 	{
-		stations = sc_resample_catmull_rom(clean_pts, segs, closed)!;
+		stations = resample_catmull_rom_arclen(clean_pts, (sz)segs, closed) ?? INVALID_SURFACE_CURVE_ARGS~!;
 	}
 	else if (clean_pts.len < 16)
 	{
 		int auto_segs = math::max((int)clean_pts.len * 4, 16);
-		stations = sc_resample_catmull_rom(clean_pts, auto_segs, closed)!;
+		stations = resample_catmull_rom_arclen(clean_pts, (sz)auto_segs, closed) ?? INVALID_SURFACE_CURVE_ARGS~!;
 	}
 	else
 	{
@@ -632,16 +466,14 @@ fn List {Vec3d}? project_curve(
 		for (sz i = 0; i < clean_pts.len; i++) stations[i] = clean_pts[i];
 	}
 
-	ScSurfaceBvh bvh = sc_build_surface_bvh(target)!;
+	ScSurface surf = sc_build_surface(target)!;
 	sz m = stations.len;
 
 	// Initial snap onto target surface + smooth normal offset.
 	for (sz i = 0; i < m; i++)
 	{
-		Vec3d surf_p;
-		Vec3d surf_n;
-		sc_nearest_surface(&bvh, stations[i], &surf_p, &surf_n);
-		stations[i] = surf_p + surf_n * offset;
+		ScSurfaceHit s = sc_nearest_surface(&surf, stations[i]);
+		stations[i] = s.point + s.normal * offset;
 	}
 
 	if (smooth_iters > 0)
@@ -662,10 +494,8 @@ fn List {Vec3d}? project_curve(
 
 			for (sz i = 0; i < m; i++)
 			{
-				Vec3d surf_p;
-				Vec3d surf_n;
-				sc_nearest_surface(&bvh, stations[i], &surf_p, &surf_n);
-				stations[i] = surf_p + surf_n * offset;
+				ScSurfaceHit s = sc_nearest_surface(&surf, stations[i]);
+				stations[i] = s.point + s.normal * offset;
 			}
 		}
 	}
@@ -678,13 +508,11 @@ fn List {Vec3d}? project_curve(
 
 		for (sz i = 0; i < m; i++)
 		{
-			Vec3d surf_p;
-			Vec3d surf_n;
-			sc_nearest_surface(&bvh, stations[i], &surf_p, &surf_n);
-			double sd = (stations[i] - surf_p).dot(surf_n);
+			ScSurfaceHit s = sc_nearest_surface(&surf, stations[i]);
+			double sd = (stations[i] - s.point).dot(s.normal);
 			if (sd < offset)
 			{
-				stations[i] += surf_n * (offset - sd + SC_CLEARANCE_EPS);
+				stations[i] += s.normal * (offset - sd + SC_CLEARANCE_EPS);
 				adjusted = true;
 			}
 		}
@@ -693,13 +521,11 @@ fn List {Vec3d}? project_curve(
 		{
 			sz j = (i + 1) % m;
 			Vec3d mid = (stations[i] + stations[j]) * 0.5;
-			Vec3d surf_p;
-			Vec3d surf_n;
-			sc_nearest_surface(&bvh, mid, &surf_p, &surf_n);
-			double sd = (mid - surf_p).dot(surf_n);
+			ScSurfaceHit s = sc_nearest_surface(&surf, mid);
+			double sd = (mid - s.point).dot(s.normal);
 			if (sd < offset)
 			{
-				Vec3d push = surf_n * (offset - sd + SC_CLEARANCE_EPS);
+				Vec3d push = s.normal * (offset - sd + SC_CLEARANCE_EPS);
 				stations[i] += push;
 				stations[j] += push;
 				adjusted = true;
@@ -731,28 +557,6 @@ fn bool sc_valid_hair_params(HairLockParams p) @local @inline
 	if (!math::is_finite(p.clearance) || p.clearance < 0.0) return false;
 	if (p.segs < SC_MIN_HAIR_SEGS || p.segs > SC_MAX_HAIR_SEGS) return false;
 	return true;
-}
-
-fn Vec3d sc_transport_normal(Vec3d n_prev, Vec3d t_prev, Vec3d t_cur) @local
-{
-	Vec3d v = t_prev.cross(t_cur);
-	double sin_a = v.length();
-	double cos_a = math::clamp(t_prev.dot(t_cur), -1.0, 1.0);
-
-	Vec3d n_rot = n_prev;
-	if (sin_a > 1e-12)
-	{
-		Vec3d u = v / sin_a;
-		n_rot = n_prev * cos_a
-			+ u.cross(n_prev) * sin_a
-			+ u * (u.dot(n_prev) * (1.0 - cos_a));
-	}
-
-	Vec3d ortho = kmath::vec3d_safe_norm(n_rot - t_cur * t_cur.dot(n_rot));
-	if (ortho.dot(ortho) > 0.5) return ortho;
-
-	Vec3d ref = math::abs(t_cur.y) < 0.9 ? (Vec3d){ 0, 1, 0 } : (Vec3d){ 0, 0, 1 };
-	return kmath::vec3d_safe_norm(ref - t_cur * t_cur.dot(ref));
 }
 
 fn Vec3d sc_rotate_around_axis(Vec3d v, Vec3d axis_unit, double angle_rad) @local @inline
@@ -793,7 +597,7 @@ fn void sc_hair_profile_dims(HairLockParams p, sz i, double embed, double* out_h
 // Compute twist-free surface-aligned frames `(T, N, B)` along spine `centers`,
 // where `N` faces outward away from `target` and `B = unit(T x N)`.
 fn void sc_build_hair_frames(
-	ScSurfaceBvh* bvh,
+	ScSurface* surf,
 	Vec3d[] centers,
 	Vec3d n_root,
 	Vec3d fallback_dir,
@@ -839,12 +643,10 @@ fn void sc_build_hair_frames(
 
 	for (sz i = 1; i < n; i++)
 	{
-		Vec3d n_tr = sc_transport_normal(n_dirs[i - 1], tangents[i - 1], tangents[i]);
+		Vec3d n_tr = kmath::transport_normal(n_dirs[i - 1], tangents[i - 1], tangents[i]);
 
-		Vec3d surf_p;
-		Vec3d surf_n;
-		sc_nearest_surface(bvh, centers[i], &surf_p, &surf_n);
-		Vec3d s_perp = surf_n - tangents[i] * tangents[i].dot(surf_n);
+		ScSurfaceHit s = sc_nearest_surface(surf, centers[i]);
+		Vec3d s_perp = s.normal - tangents[i] * tangents[i].dot(s.normal);
 		double sp_sq = s_perp.dot(s_perp);
 		if (sp_sq > 0.0625)
 		{
@@ -863,7 +665,7 @@ fn void sc_build_hair_frames(
 }
 
 fn bool sc_push_station_clearance(
-	ScSurfaceBvh* bvh,
+	ScSurface* surf,
 	Vec3d* center,
 	Vec3d n_dir,
 	Vec3d b_dir,
@@ -873,22 +675,18 @@ fn bool sc_push_station_clearance(
 	bool moved = false;
 	double[3] wing_off = { 0.0, hw, -hw };
 
-	Vec3d c_surf_p;
-	Vec3d c_surf_n;
-	sc_nearest_surface(bvh, *center, &c_surf_p, &c_surf_n);
-	Vec3d outward_ref = c_surf_n.dot(n_dir) > 0.1 ? c_surf_n : n_dir;
+	ScSurfaceHit c_hit = sc_nearest_surface(surf, *center);
+	Vec3d outward_ref = c_hit.normal.dot(n_dir) > 0.1 ? c_hit.normal : n_dir;
 
 	foreach (off : wing_off)
 	{
 		Vec3d pt = *center + b_dir * off;
-		Vec3d surf_p;
-		Vec3d surf_n;
-		sc_nearest_surface(bvh, pt, &surf_p, &surf_n);
-		double sd = (pt - surf_p).dot(surf_n);
+		ScSurfaceHit s = sc_nearest_surface(surf, pt);
+		double sd = (pt - s.point).dot(s.normal);
 		if (sd < req_dist)
 		{
-			Vec3d push_n = surf_n.dot(outward_ref) > 0.1 ? surf_n : outward_ref;
-			double denom = math::max(push_n.dot(surf_n), 0.35);
+			Vec3d push_n = s.normal.dot(outward_ref) > 0.1 ? s.normal : outward_ref;
+			double denom = math::max(push_n.dot(s.normal), 0.35);
 			*center += push_n * ((req_dist - sd) / denom + SC_CLEARANCE_EPS);
 			moved = true;
 		}
@@ -897,31 +695,21 @@ fn bool sc_push_station_clearance(
 	return moved;
 }
 
-fn PolyMesh? sc_build_single_hair_lock(
-	ScSurfaceBvh* bvh,
+// Trace initial smooth drape arc with scalp flare, tangential surface gliding, and distal curl.
+fn void sc_trace_hair_spine(
+	ScSurface* surf,
 	HairLockParams p,
-	Allocator allocator) @local
+	Vec3d p_surf,
+	Vec3d n_root,
+	Vec3d d_tip,
+	double embed,
+	double[] hts,
+	Vec3d[] centers) @local
 {
-	Vec3d p_surf;
-	Vec3d n_root;
-	sc_nearest_surface(bvh, p.root, &p_surf, &n_root);
-
-	Vec3d d_tip = kmath::vec3d_safe_norm(p.tip_dir);
-	double embed = math::min(0.0035, p.thick * 0.45);
 	double seg_len = p.len / (double)p.segs;
-	sz n_st = (sz)p.segs + 1;
-
-	Vec3d[] centers = alloc::new_array(tmem, Vec3d, n_st);
+	sz n_st = centers.len;
 	centers[0] = p_surf - n_root * embed;
 
-	Vec3d[] tangents = alloc::new_array(tmem, Vec3d, n_st);
-	Vec3d[] n_dirs = alloc::new_array(tmem, Vec3d, n_st);
-	Vec3d[] b_dirs = alloc::new_array(tmem, Vec3d, n_st);
-	double[] hws = alloc::new_array(tmem, double, n_st);
-	double[] hts = alloc::new_array(tmem, double, n_st);
-	for (sz i = 0; i < n_st; i++) sc_hair_profile_dims(p, i, embed, &hws[i], &hts[i]);
-
-	// Build initial smooth drape arc with scalp flare, surface-gliding deflection, and distal curl.
 	double flare_slope = math::clamp(p.flare_out / math::max(p.len * 0.28, 0.02), -0.8, 1.8);
 	Vec3d d_tan = d_tip - n_root * d_tip.dot(n_root);
 	if (d_tan.dot(d_tan) <= 1e-12)
@@ -946,16 +734,11 @@ fn PolyMesh? sc_build_single_hair_lock(
 	for (sz i = 1; i < n_st; i++)
 	{
 		double t = ((double)i - 0.5) / (double)p.segs;
-		Vec3d dir;
+		Vec3d dir = d_tip;
 		if (t < 0.35)
 		{
-			double u = t / 0.35;
-			double blend = u * u * (3.0 - 2.0 * u);
+			double blend = kmath::smoothstep_d(0.0, 0.35, t);
 			dir = kmath::vec3d_safe_norm(t_launch * (1.0 - blend) + d_tip * blend);
-		}
-		else
-		{
-			dir = d_tip;
 		}
 		if (t > 0.25 && math::abs(p.curl) > 1e-9)
 		{
@@ -966,39 +749,51 @@ fn PolyMesh? sc_build_single_hair_lock(
 		}
 
 		// Deflect inward-aiming segments tangentially around the scalp/body rather than diving through it.
-		Vec3d cur_p;
-		Vec3d cur_n;
-		sc_nearest_surface(bvh, cursor, &cur_p, &cur_n);
-		double cur_sd = (cursor - cur_p).dot(cur_n);
+		ScSurfaceHit cur_hit = sc_nearest_surface(surf, cursor);
+		double cur_sd = (cursor - cur_hit.point).dot(cur_hit.normal);
 		double glide_zone = p.clearance + hts[i] + math::max(p.flare_out, 0.0) + seg_len;
-		if (cur_sd < glide_zone && dir.dot(cur_n) < 0.0)
+		if (cur_sd < glide_zone && dir.dot(cur_hit.normal) < 0.0)
 		{
-			Vec3d slid = dir - cur_n * dir.dot(cur_n);
+			Vec3d slid = dir - cur_hit.normal * dir.dot(cur_hit.normal);
 			if (slid.dot(slid) > 1e-12) dir = kmath::vec3d_safe_norm(slid);
 		}
 		if (dir.dot(dir) <= 0.5) dir = d_tan;
 
 		double step_len = i == 1 ? math::max(seg_len, embed + p.clearance + hts[1]) : seg_len;
 		cursor += dir * step_len;
-		Vec3d nxt_p;
-		Vec3d nxt_n;
-		sc_nearest_surface(bvh, cursor, &nxt_p, &nxt_n);
-		double nxt_sd = (cursor - nxt_p).dot(nxt_n);
+		ScSurfaceHit nxt_hit = sc_nearest_surface(surf, cursor);
+		double nxt_sd = (cursor - nxt_hit.point).dot(nxt_hit.normal);
 		double min_sd = p.clearance + hts[i];
-		if (nxt_sd < min_sd) cursor += nxt_n * (min_sd - nxt_sd + SC_CLEARANCE_EPS);
+		if (nxt_sd < min_sd) cursor += nxt_hit.normal * (min_sd - nxt_sd + SC_CLEARANCE_EPS);
 		centers[i] = cursor;
 	}
+}
 
+// Relax spine with BVH collision push-out, interior smoothing, and arc-length enforcement.
+fn void sc_relax_hair_spine(
+	ScSurface* surf,
+	HairLockParams p,
+	Vec3d n_root,
+	Vec3d d_tip,
+	double embed,
+	double[] hws,
+	double[] hts,
+	Vec3d[] centers,
+	Vec3d[] tangents,
+	Vec3d[] n_dirs,
+	Vec3d[] b_dirs) @local
+{
+	double seg_len = p.len / (double)p.segs;
+	sz n_st = centers.len;
 	Vec3d[] smooth_buf = alloc::new_array(tmem, Vec3d, n_st);
 
-	// 4 passes of BVH collision push-out, light interior smoothing, and arc-length enforcement.
 	for (int pass = 0; pass < 4; pass++)
 	{
-		sc_build_hair_frames(bvh, centers, n_root, d_tip, tangents, n_dirs, b_dirs);
+		sc_build_hair_frames(surf, centers, n_root, d_tip, tangents, n_dirs, b_dirs);
 
 		for (sz i = 1; i < n_st; i++)
 		{
-			(void)sc_push_station_clearance(bvh, &centers[i], n_dirs[i], b_dirs[i], hws[i], p.clearance + hts[i]);
+			(void)sc_push_station_clearance(surf, &centers[i], n_dirs[i], b_dirs[i], hws[i], p.clearance + hts[i]);
 		}
 
 		for (sz i = 0; i < n_st; i++) smooth_buf[i] = centers[i];
@@ -1021,25 +816,39 @@ fn PolyMesh? sc_build_single_hair_lock(
 	// Final strict outward push so no station or lateral wing for i >= 1 penetrates within clearance.
 	for (int sub = 0; sub < 6; sub++)
 	{
-		sc_build_hair_frames(bvh, centers, n_root, d_tip, tangents, n_dirs, b_dirs);
+		sc_build_hair_frames(surf, centers, n_root, d_tip, tangents, n_dirs, b_dirs);
 		bool any_moved = false;
 		for (sz i = 1; i < n_st; i++)
 		{
-			if (sc_push_station_clearance(bvh, &centers[i], n_dirs[i], b_dirs[i], hws[i], p.clearance + hts[i]))
+			if (sc_push_station_clearance(surf, &centers[i], n_dirs[i], b_dirs[i], hws[i], p.clearance + hts[i]))
 			{
 				any_moved = true;
 			}
 		}
 		if (!any_moved) break;
 	}
-	sc_build_hair_frames(bvh, centers, n_root, d_tip, tangents, n_dirs, b_dirs);
+	sc_build_hair_frames(surf, centers, n_root, d_tip, tangents, n_dirs, b_dirs);
+}
 
+// Emit the watertight 6-vertex anime cross-section mesh from relaxed spine stations and frames.
+fn PolyMesh? sc_emit_hair_blade(
+	ScSurface* surf,
+	HairLockParams p,
+	double embed,
+	Vec3d[] centers,
+	Vec3d[] n_dirs,
+	Vec3d[] b_dirs,
+	double[] hws,
+	double[] hts,
+	Allocator allocator) @local
+{
+	sz n_st = centers.len;
 	bool sharp_apex = p.taper >= 0.99;
 	sz ring_count = sharp_apex ? (n_st - 1) : n_st;
 
 	PolyMesh out;
 	out.init(allocator);
-	defer (catch err) out.free();
+	defer catch out.free();
 
 	out.verts.reserve(ring_count * 6 + (sharp_apex ? 1 : 0));
 	out.faces.reserve((sz)p.segs * 6 + 4);
@@ -1063,11 +872,9 @@ fn PolyMesh? sc_build_single_hair_lock(
 			if (i == 0)
 			{
 				// Keep wide root wings tucked at/inside curved scalp surfaces.
-				Vec3d surf_p;
-				Vec3d surf_n;
-				sc_nearest_surface(bvh, v, &surf_p, &surf_n);
-				double sd = (v - surf_p).dot(surf_n);
-				if (sd > 0.0) v = surf_p - surf_n * (0.15 * embed);
+				ScSurfaceHit s = sc_nearest_surface(surf, v);
+				double sd = (v - s.point).dot(s.normal);
+				if (sd > 0.0) v = s.point - s.normal * (0.15 * embed);
 			}
 			out.add_vert(v);
 		}
@@ -1113,20 +920,34 @@ fn PolyMesh? sc_build_single_hair_lock(
 		out.add_face({ tb + 1, tb + 2, tb + 3, tb + 0 });
 	}
 
-	double vol6 = 0.0;
-	for (sz fi = 0; fi < out.faces.len(); fi++)
-	{
-		uint[] loop = out.face_indices(fi);
-		Vec3d v0 = out.verts[loop[0]];
-		for (sz k = 1; k + 1 < loop.len; k++)
-		{
-			vol6 += v0.dot(out.verts[loop[k]].cross(out.verts[loop[k + 1]]));
-		}
-	}
-	if (math::abs(vol6) <= 1e-18) return INVALID_SURFACE_CURVE_ARGS~;
-	if (vol6 < 0.0) out.flip_winding();
+	double vol = out.signed_volume();
+	if (math::abs(vol * 6.0) <= 1e-18) return INVALID_SURFACE_CURVE_ARGS~;
+	if (vol < 0.0) out.flip_winding();
 
 	return out;
+}
+
+fn PolyMesh? sc_build_single_hair_lock(
+	ScSurface* surf,
+	HairLockParams p,
+	Allocator allocator) @local
+{
+	ScSurfaceHit root_hit = sc_nearest_surface(surf, p.root);
+	Vec3d d_tip = kmath::vec3d_safe_norm(p.tip_dir);
+	double embed = math::min(0.0035, p.thick * 0.45);
+	sz n_st = (sz)p.segs + 1;
+
+	Vec3d[] centers = alloc::new_array(tmem, Vec3d, n_st);
+	Vec3d[] tangents = alloc::new_array(tmem, Vec3d, n_st);
+	Vec3d[] n_dirs = alloc::new_array(tmem, Vec3d, n_st);
+	Vec3d[] b_dirs = alloc::new_array(tmem, Vec3d, n_st);
+	double[] hws = alloc::new_array(tmem, double, n_st);
+	double[] hts = alloc::new_array(tmem, double, n_st);
+	for (sz i = 0; i < n_st; i++) sc_hair_profile_dims(p, i, embed, &hws[i], &hts[i]);
+
+	sc_trace_hair_spine(surf, p, root_hit.point, root_hit.normal, d_tip, embed, hts, centers);
+	sc_relax_hair_spine(surf, p, root_hit.normal, d_tip, embed, hws, hts, centers, tangents, n_dirs, b_dirs);
+	return sc_emit_hair_blade(surf, p, embed, centers, n_dirs, b_dirs, hws, hts, allocator);
 }
 
 <*
@@ -1141,7 +962,6 @@ fn PolyMesh? sc_build_single_hair_lock(
  @param [&in] target : "Target head or character mesh to root against and collide with"
  @param params : "Hair lock anchor, drape direction, dimensions, curl, flare, taper, clearance, segments, and X-mirroring"
  @param [&inout] allocator : "Allocator for the returned mesh"
- @require target != null : "Target mesh must not be null"
 
  @return "Owned watertight 2-manifold hair lock mesh"
  @return? INVALID_SURFACE_CURVE_ARGS
@@ -1156,10 +976,8 @@ fn PolyMesh? build_hair_lock(
 		return INVALID_SURFACE_CURVE_ARGS~;
 	}
 
-	ScSurfaceBvh bvh = sc_build_surface_bvh(target)!;
-
-	PolyMesh out = sc_build_single_hair_lock(&bvh, params, allocator)!;
-	defer (catch err) out.free();
+	ScSurface surf = sc_build_surface(target)!;
+	PolyMesh out = sc_build_single_hair_lock(&surf, params, allocator)!;
 
 	if (params.mirror_x && math::abs(params.root.x) > 1e-5)
 	{

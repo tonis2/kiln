@@ -10,7 +10,17 @@ module kiln::kmath;
 import std::math;
 import std::math::vector;
 
-fn uint hash3_u32(int x, int y, int z, uint seed) @private @inline
+<*
+ Deterministic 32-bit integer lattice hash for 3D cell coordinates and seed.
+
+ @param x : "Lattice X index"
+ @param y : "Lattice Y index"
+ @param z : "Lattice Z index"
+ @param seed : "Deterministic hash seed"
+
+ @return "32-bit mixed hash value"
+*>
+fn uint hash3_u32(int x, int y, int z, uint seed) @inline
 {
 	uint h = (uint)x * 374_761_393u
 		+ (uint)y * 668_265_263u
@@ -20,14 +30,28 @@ fn uint hash3_u32(int x, int y, int z, uint seed) @private @inline
 	return h ^ (h >> 16);
 }
 
-fn float hash3_f32(int x, int y, int z, uint seed) @private @inline
+<*
+ Deterministic float lattice hash in `[0, 1)` derived from `hash3_u32`.
+
+ @param x : "Lattice X index"
+ @param y : "Lattice Y index"
+ @param z : "Lattice Z index"
+ @param seed : "Deterministic hash seed"
+
+ @return "Uniform float in [0, 1)"
+*>
+fn float hash3_f32(int x, int y, int z, uint seed) @inline
 {
 	return (float)(hash3_u32(x, y, z, seed) & 0x00FF_FFFFu) * (1.0f / 16_777_216.0f);
 }
 
-fn float fade_f32(float t) @private @inline => t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+fn float sanitize_scale(float s, float fallback) @local @inline => math::is_finite(s) && s > 1e-4f ? s : fallback;
 
-fn float grad3_f32(uint hash, float x, float y, float z) @private @inline
+fn int hash_coord(int v, int per) @local @inline => per > 0 ? wrap_period_i(v, per) : v;
+
+fn float fade_f32(float t) @local @inline => t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+
+fn float grad3_f32(uint hash, float x, float y, float z) @local @inline
 {
 	switch (hash & 15u)
 	{
@@ -89,33 +113,33 @@ fn float step_f(float edge, float x) @inline => x >= edge ? 1.0f : 0.0f;
 *>
 fn float fract_f(float x) @inline => x - math::floor(x);
 
-<*
- Smooth 3D Perlin gradient noise returning values approximately in `[-1, 1]`.
- @param p : "3D sample coordinate"
- @param seed : "Deterministic hash seed"
- @return "Signed noise sample"
-*>
-fn float perlin3(Vec3f p, uint seed = 0)
+<* 3D Perlin gradient noise; when `px`/`pz > 0`, X/Z lattice indices wrap modulo `(px, pz)`. *>
+fn float perlin3_lattice(Vec3f q, int px, int pz, uint seed) @local
 {
-	int xi = (int)math::floor(p.x);
-	int yi = (int)math::floor(p.y);
-	int zi = (int)math::floor(p.z);
-	float xf = p.x - (float)xi;
-	float yf = p.y - (float)yi;
-	float zf = p.z - (float)zi;
+	int xi = (int)math::floor(q.x);
+	int yi = (int)math::floor(q.y);
+	int zi = (int)math::floor(q.z);
+	float xf = q.x - (float)xi;
+	float yf = q.y - (float)yi;
+	float zf = q.z - (float)zi;
+
+	int x0 = hash_coord(xi, px);
+	int x1 = hash_coord(xi + 1, px);
+	int z0 = hash_coord(zi, pz);
+	int z1 = hash_coord(zi + 1, pz);
 
 	float u = fade_f32(xf);
 	float v = fade_f32(yf);
 	float w = fade_f32(zf);
 
-	float g000 = grad3_f32(hash3_u32(xi,     yi,     zi,     seed), xf,        yf,        zf);
-	float g100 = grad3_f32(hash3_u32(xi + 1, yi,     zi,     seed), xf - 1.0f, yf,        zf);
-	float g010 = grad3_f32(hash3_u32(xi,     yi + 1, zi,     seed), xf,        yf - 1.0f, zf);
-	float g110 = grad3_f32(hash3_u32(xi + 1, yi + 1, zi,     seed), xf - 1.0f, yf - 1.0f, zf);
-	float g001 = grad3_f32(hash3_u32(xi,     yi,     zi + 1, seed), xf,        yf,        zf - 1.0f);
-	float g101 = grad3_f32(hash3_u32(xi + 1, yi,     zi + 1, seed), xf - 1.0f, yf,        zf - 1.0f);
-	float g011 = grad3_f32(hash3_u32(xi,     yi + 1, zi + 1, seed), xf,        yf - 1.0f, zf - 1.0f);
-	float g111 = grad3_f32(hash3_u32(xi + 1, yi + 1, zi + 1, seed), xf - 1.0f, yf - 1.0f, zf - 1.0f);
+	float g000 = grad3_f32(hash3_u32(x0, yi,     z0, seed), xf,        yf,        zf);
+	float g100 = grad3_f32(hash3_u32(x1, yi,     z0, seed), xf - 1.0f, yf,        zf);
+	float g010 = grad3_f32(hash3_u32(x0, yi + 1, z0, seed), xf,        yf - 1.0f, zf);
+	float g110 = grad3_f32(hash3_u32(x1, yi + 1, z0, seed), xf - 1.0f, yf - 1.0f, zf);
+	float g001 = grad3_f32(hash3_u32(x0, yi,     z1, seed), xf,        yf,        zf - 1.0f);
+	float g101 = grad3_f32(hash3_u32(x1, yi,     z1, seed), xf - 1.0f, yf,        zf - 1.0f);
+	float g011 = grad3_f32(hash3_u32(x0, yi + 1, z1, seed), xf,        yf - 1.0f, zf - 1.0f);
+	float g111 = grad3_f32(hash3_u32(x1, yi + 1, z1, seed), xf - 1.0f, yf - 1.0f, zf - 1.0f);
 
 	float x00 = lerp_f(g000, g100, u);
 	float x10 = lerp_f(g010, g110, u);
@@ -125,6 +149,9 @@ fn float perlin3(Vec3f p, uint seed = 0)
 	float y1 = lerp_f(x01, x11, v);
 	return lerp_f(y0, y1, w);
 }
+
+<* Smooth non-periodic 3D Perlin gradient noise returning values approximately in `[-1, 1]`. *>
+fn float perlin3(Vec3f p, uint seed = 0) @local @inline => perlin3_lattice(p, 0, 0, seed);
 
 <*
  3D Perlin gradient noise remapped to `[0, 1]`.
@@ -204,6 +231,108 @@ fn float warped_fbm3(Vec3f p, float warp = 0.65f, int octaves = 4, uint seed = 0
 	return fbm3(p + q * (warp * 2.0f), octaves, seed + 193u);
 }
 
+<* Running nearest-two squared distances and winning cell coordinates for a 3D Worley query. *>
+struct WorleyAcc @local
+{
+	float f1_sq;
+	float f2_sq;
+	int best_hx;
+	int best_cy;
+	int best_hz;
+}
+
+<* Nearest-two 3D Worley cell distances and winning hash coordinates. *>
+struct WorleyHit @local
+{
+	float d1;
+	float d2;
+	int best_hx;
+	int best_cy;
+	int best_hz;
+}
+
+<* Evaluate one jittered 3D Worley feature point at lattice cell `(cx, cy, cz)` hashed by `(hx, cy, hz)`. *>
+fn void worley3_eval_cell(WorleyAcc* acc, Vec3f q, int cx, int cy, int cz, int hx, int hz, uint seed) @local @inline
+{
+	Vec3f pt = {
+		(float)cx + hash3_f32(hx, cy, hz, seed + 11u),
+		(float)cy + hash3_f32(hx, cy, hz, seed + 37u),
+		(float)cz + hash3_f32(hx, cy, hz, seed + 73u),
+	};
+	Vec3f diff = pt - q;
+	float d2 = diff.dot(diff);
+	if (d2 < acc.f1_sq)
+	{
+		acc.f2_sq = acc.f1_sq;
+		acc.f1_sq = d2;
+		acc.best_hx = hx;
+		acc.best_cy = cy;
+		acc.best_hz = hz;
+	}
+	else if (d2 < acc.f2_sq)
+	{
+		acc.f2_sq = d2;
+	}
+}
+
+<* Shared 3D Worley search (`per > 0` wraps X/Z modulo `per`) with exact 5x5x5 outer-shell fallback when F2 > 1. *>
+fn WorleyHit worley3_query(Vec3f q, int per, uint seed) @local
+{
+	int ix = (int)math::floor(q.x);
+	int iy = (int)math::floor(q.y);
+	int iz = (int)math::floor(q.z);
+	WorleyAcc acc = {
+		.f1_sq = 1e9f,
+		.f2_sq = 1e9f,
+		.best_hx = hash_coord(ix, per),
+		.best_cy = iy,
+		.best_hz = hash_coord(iz, per),
+	};
+
+	for (int dz = -1; dz <= 1; dz++)
+	{
+		int cz = iz + dz;
+		int hz = hash_coord(cz, per);
+		for (int dy = -1; dy <= 1; dy++)
+		{
+			int cy = iy + dy;
+			for (int dx = -1; dx <= 1; dx++)
+			{
+				int cx = ix + dx;
+				worley3_eval_cell(&acc, q, cx, cy, cz, hash_coord(cx, per), hz, seed);
+			}
+		}
+	}
+
+	// Cells outside 3x3x3 are always > 1.0 away; only expand to the 5x5x5 shell when needed.
+	if (acc.f2_sq > 1.0f)
+	{
+		for (int dz = -2; dz <= 2; dz++)
+		{
+			int cz = iz + dz;
+			int hz = hash_coord(cz, per);
+			for (int dy = -2; dy <= 2; dy++)
+			{
+				int cy = iy + dy;
+				for (int dx = -2; dx <= 2; dx++)
+				{
+					if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1 && dz >= -1 && dz <= 1) continue;
+					int cx = ix + dx;
+					worley3_eval_cell(&acc, q, cx, cy, cz, hash_coord(cx, per), hz, seed);
+				}
+			}
+		}
+	}
+
+	return {
+		.d1 = math::sqrt(acc.f1_sq),
+		.d2 = math::sqrt(acc.f2_sq),
+		.best_hx = acc.best_hx,
+		.best_cy = acc.best_cy,
+		.best_hz = acc.best_hz,
+	};
+}
+
 <*
  3D Worley / Voronoi cellular noise returning `{ f1, f2 - f1 }` (nearest distance and cell-border distance).
  @param p : "3D sample coordinate"
@@ -212,44 +341,8 @@ fn float warped_fbm3(Vec3f p, float warp = 0.65f, int octaves = 4, uint seed = 0
 *>
 fn Vec2f worley3(Vec3f p, uint seed = 0)
 {
-	int ix = (int)math::floor(p.x);
-	int iy = (int)math::floor(p.y);
-	int iz = (int)math::floor(p.z);
-	float f1 = 1e9f;
-	float f2 = 1e9f;
-
-	for (int dz = -1; dz <= 1; dz++)
-	{
-		for (int dy = -1; dy <= 1; dy++)
-		{
-			for (int dx = -1; dx <= 1; dx++)
-			{
-				int cx = ix + dx;
-				int cy = iy + dy;
-				int cz = iz + dz;
-				Vec3f pt = {
-					(float)cx + hash3_f32(cx, cy, cz, seed + 11u),
-					(float)cy + hash3_f32(cx, cy, cz, seed + 37u),
-					(float)cz + hash3_f32(cx, cy, cz, seed + 73u),
-				};
-				Vec3f diff = pt - p;
-				float d2 = diff.dot(diff);
-				if (d2 < f1)
-				{
-					f2 = f1;
-					f1 = d2;
-				}
-				else if (d2 < f2)
-				{
-					f2 = d2;
-				}
-			}
-		}
-	}
-
-	float d1 = math::sqrt(f1);
-	float d2 = math::sqrt(f2);
-	return { math::clamp(d1, 0.0f, 1.0f), math::clamp(d2 - d1, 0.0f, 1.0f) };
+	WorleyHit hit = worley3_query(p, 0, seed);
+	return { math::clamp(hit.d1, 0.0f, 1.0f), math::clamp(hit.d2 - hit.d1, 0.0f, 1.0f) };
 }
 
 <*
@@ -273,51 +366,9 @@ fn float worley_edge3(Vec3f p, uint seed = 0) @inline
 *>
 fn Vec2f worley_cell3(Vec3f p, uint seed = 0)
 {
-	int ix = (int)math::floor(p.x);
-	int iy = (int)math::floor(p.y);
-	int iz = (int)math::floor(p.z);
-	float f1 = 1e9f;
-	float f2 = 1e9f;
-	int best_x = ix;
-	int best_y = iy;
-	int best_z = iz;
-
-	for (int dz = -1; dz <= 1; dz++)
-	{
-		for (int dy = -1; dy <= 1; dy++)
-		{
-			for (int dx = -1; dx <= 1; dx++)
-			{
-				int cx = ix + dx;
-				int cy = iy + dy;
-				int cz = iz + dz;
-				Vec3f pt = {
-					(float)cx + hash3_f32(cx, cy, cz, seed + 11u),
-					(float)cy + hash3_f32(cx, cy, cz, seed + 37u),
-					(float)cz + hash3_f32(cx, cy, cz, seed + 73u),
-				};
-				Vec3f diff = pt - p;
-				float d2 = diff.dot(diff);
-				if (d2 < f1)
-				{
-					f2 = f1;
-					f1 = d2;
-					best_x = cx;
-					best_y = cy;
-					best_z = cz;
-				}
-				else if (d2 < f2)
-				{
-					f2 = d2;
-				}
-			}
-		}
-	}
-
-	float d1 = math::sqrt(f1);
-	float d2 = math::sqrt(f2);
-	float cell_hash = hash3_f32(best_x, best_y, best_z, seed + 199u);
-	return { math::clamp(d2 - d1, 0.0f, 1.0f), cell_hash };
+	WorleyHit hit = worley3_query(p, 0, seed);
+	float cell_hash = hash3_f32(hit.best_hx, hit.best_cy, hit.best_hz, seed + 199u);
+	return { math::clamp(hit.d2 - hit.d1, 0.0f, 1.0f), cell_hash };
 }
 
 <*
@@ -330,8 +381,9 @@ fn Vec2f worley_cell3(Vec3f p, uint seed = 0)
 *>
 fn float drips3(Vec3f p, float scale = 4.0f, float length = 1.0f, uint seed = 0)
 {
-	float sc = scale > 1e-4f ? scale : 4.0f;
-	float len_inv = 1.0f / math::max(0.15f, length);
+	float sc = sanitize_scale(scale, 4.0f);
+	float len_val = math::is_finite(length) ? length : 1.0f;
+	float len_inv = 1.0f / math::max(0.15f, len_val);
 	// Slight horizontal domain warp prevents ruler-straight artificial vertical bands.
 	float wx = (fbm3(p * (sc * 0.45f) + (Vec3f){ 2.1f, 0.7f, 4.3f }, 2, seed + 811u) - 0.5f) * 0.35f;
 	float wz = (fbm3(p * (sc * 0.45f) + (Vec3f){ 6.7f, 3.1f, 1.9f }, 2, seed + 907u) - 0.5f) * 0.35f;
@@ -361,7 +413,7 @@ fn float brushed3(Vec3f p, Vec3f scale, uint seed = 0)
 }
 
 <* Clamped stroke geometry shared across curved scratch and fiber generators. *>
-struct StrokeParams @private
+struct StrokeParams @local
 {
 	float length;
 	float half_w;
@@ -371,7 +423,7 @@ struct StrokeParams @private
 }
 
 <* Profile tuning constants separating crisp hairline scratches from soft organic fibers. *>
-struct StrokeStyle @private
+struct StrokeStyle @local
 {
 	float len_min;
 	float len_span;
@@ -383,7 +435,7 @@ struct StrokeStyle @private
 	float inten_span;
 }
 
-const StrokeStyle SCRATCH_STYLE @private = {
+const StrokeStyle SCRATCH_STYLE @local = {
 	.len_min = 0.45f,
 	.len_span = 0.65f,
 	.wave_scale = 0.28f,
@@ -394,7 +446,7 @@ const StrokeStyle SCRATCH_STYLE @private = {
 	.inten_span = 0.55f,
 };
 
-const StrokeStyle FIBER_STYLE @private = {
+const StrokeStyle FIBER_STYLE @local = {
 	.len_min = 0.60f,
 	.len_span = 0.55f,
 	.wave_scale = 0.34f,
@@ -405,17 +457,17 @@ const StrokeStyle FIBER_STYLE @private = {
 	.inten_span = 0.45f,
 };
 
-const float[6] SCRATCH_LAYER_SCALES @private = { 1.0f, 1.11f, 1.23f, 1.37f, 1.51f, 1.67f };
-const float[6] SCRATCH_OFF_U @private = { 0.0f, 13.37f, 29.71f, 47.19f, 61.83f, 79.41f };
-const float[6] SCRATCH_OFF_V @private = { 0.0f, 19.63f, 37.29f, 53.81f, 71.17f, 89.59f };
-const float[6] SCRATCH_UV_U @private = { 0.0f, 0.37f, 0.71f, 0.19f, 0.83f, 0.41f };
-const float[6] SCRATCH_UV_V @private = { 0.0f, 0.63f, 0.29f, 0.81f, 0.17f, 0.59f };
+const float[6] SCRATCH_LAYER_SCALES @local = { 1.0f, 1.11f, 1.23f, 1.37f, 1.51f, 1.67f };
+const float[6] SCRATCH_OFF_U @local = { 0.0f, 13.37f, 29.71f, 47.19f, 61.83f, 79.41f };
+const float[6] SCRATCH_OFF_V @local = { 0.0f, 19.63f, 37.29f, 53.81f, 71.17f, 89.59f };
+const float[6] SCRATCH_UV_U @local = { 0.0f, 0.37f, 0.71f, 0.19f, 0.83f, 0.41f };
+const float[6] SCRATCH_UV_V @local = { 0.0f, 0.63f, 0.29f, 0.81f, 0.17f, 0.59f };
 
-const float[3] FIBER_LAYER_SCALES @private = { 1.0f, 1.17f, 1.39f };
-const float[3] FIBER_OFF_U @private = { 0.0f, 17.43f, 41.79f };
-const float[3] FIBER_OFF_V @private = { 0.0f, 23.81f, 59.17f };
-const float[3] FIBER_UV_U @private = { 0.0f, 0.31f, 0.67f };
-const float[3] FIBER_UV_V @private = { 0.0f, 0.57f, 0.19f };
+const float[3] FIBER_LAYER_SCALES @local = { 1.0f, 1.17f, 1.39f };
+const float[3] FIBER_OFF_U @local = { 0.0f, 17.43f, 41.79f };
+const float[3] FIBER_OFF_V @local = { 0.0f, 23.81f, 59.17f };
+const float[3] FIBER_UV_U @local = { 0.0f, 0.31f, 0.67f };
+const float[3] FIBER_UV_V @local = { 0.0f, 0.57f, 0.19f };
 
 <* Clamp and sanitize caller-supplied stroke parameters into safe 3x3-neighborhood bounds. *>
 fn StrokeParams make_stroke_params(
@@ -428,7 +480,7 @@ fn StrokeParams make_stroke_params(
 	float default_width,
 	float default_wave,
 	float default_jitter
-) @private @inline
+) @local @inline
 {
 	float len = math::is_finite(length) ? math::clamp(length, 0.05f, 0.90f) : default_len;
 	float wid = math::is_finite(width) ? math::clamp(width, 0.004f, 0.35f) : default_width;
@@ -455,7 +507,7 @@ fn float eval_cell_stroke(
 	StrokeParams sp,
 	StrokeStyle st,
 	uint seed
-) @private @inline
+) @local @inline
 {
 	// Keep cell centers inside [0.15, 0.85]^2 so strokes outside the 3x3 neighborhood stay >= 1.15 away.
 	float ox = 0.15f + 0.70f * hash3_f32(hx, hy, 0, seed + 11u);
@@ -470,9 +522,8 @@ fn float eval_cell_stroke(
 	float eff_hw = sp.half_w * st.width_scale;
 
 	// Circular pre-reject skips trig calls for cells outside the rotated stroke bounding box.
-	float max_along = half_len + eff_hw;
 	float max_perp = eff_hw + math::abs(wave_s) + 0.02f;
-	if (du * du + dv * dv > max_along * max_along + max_perp * max_perp) return 0.0f;
+	if (du * du + dv * dv > half_len * half_len + max_perp * max_perp) return 0.0f;
 
 	float ha = hash3_f32(hx, hy, 0, seed + 73u);
 	float theta = sp.angle_rad + (ha * 2.0f - 1.0f) * (float)math::PI * sp.angle_jitter;
@@ -480,17 +531,16 @@ fn float eval_cell_stroke(
 	float sn = math::sin(theta);
 
 	float along = du * cs + dv * sn;
-	if (math::abs(along) > max_along) return 0.0f;
+	if (math::abs(along) >= half_len) return 0.0f;
 	float perp = -du * sn + dv * cs;
 	if (math::abs(perp) > max_perp) return 0.0f;
 
-	float t = math::clamp(along / half_len, -1.0f, 1.0f);
+	float t = along / half_len;
 	float taper = math::sqrt(math::max(0.0f, 1.0f - t * t));
 	if (taper <= 1e-6f) return 0.0f;
 
 	float curved_perp = perp - math::sin(t * (float)math::PI) * wave_s;
-	float dx_end = along - t * half_len;
-	float dist = math::sqrt(dx_end * dx_end + curved_perp * curved_perp);
+	float dist = math::abs(curved_perp);
 	float hw = math::max(0.002f, eff_hw * (st.taper_floor + (1.0f - st.taper_floor) * taper));
 	if (dist >= hw) return 0.0f;
 
@@ -499,8 +549,8 @@ fn float eval_cell_stroke(
 	return smoothstep_f(hw, hw * st.core_ratio, dist) * taper * inten;
 }
 
-<* Single non-periodic 2D layer of curved tapered hairline scratches combined via `max`. *>
-fn float scratch_layer_2d(float u, float v, StrokeParams sp, uint seed) @private
+<* Single 2D layer of curved tapered hairline scratches combined via `max` (`per > 0` wraps modulo `per`). *>
+fn float scratch_layer_2d(float u, float v, int per, StrokeParams sp, uint seed) @local
 {
 	int ix = (int)math::floor(u);
 	int iy = (int)math::floor(v);
@@ -509,10 +559,11 @@ fn float scratch_layer_2d(float u, float v, StrokeParams sp, uint seed) @private
 	for (int dy = -1; dy <= 1; dy++)
 	{
 		int cy = iy + dy;
+		int hcy = hash_coord(cy, per);
 		for (int dx = -1; dx <= 1; dx++)
 		{
 			int cx = ix + dx;
-			float s = eval_cell_stroke(u, v, cx, cy, cx, cy, sp, SCRATCH_STYLE, seed);
+			float s = eval_cell_stroke(u, v, cx, cy, hash_coord(cx, per), hcy, sp, SCRATCH_STYLE, seed);
 			if (s > best) best = s;
 		}
 	}
@@ -520,20 +571,20 @@ fn float scratch_layer_2d(float u, float v, StrokeParams sp, uint seed) @private
 }
 
 <* Multi-layer non-periodic 2D curved hairline scratches combined via `max`. *>
-fn float scratch_layers_2d(float u, float v, int count, StrokeParams sp, uint seed) @private
+fn float scratch_layers_2d(float u, float v, int count, StrokeParams sp, uint seed) @local
 {
 	float best = 0.0f;
 	for (int l = 0; l < count; l++)
 	{
 		float ls = SCRATCH_LAYER_SCALES[l];
-		float s = scratch_layer_2d(u * ls + SCRATCH_OFF_U[l], v * ls + SCRATCH_OFF_V[l], sp, seed + (uint)l * 1013u);
+		float s = scratch_layer_2d(u * ls + SCRATCH_OFF_U[l], v * ls + SCRATCH_OFF_V[l], 0, sp, seed + (uint)l * 1013u);
 		if (s > best) best = s;
 	}
 	return best;
 }
 
-<* Single dense non-periodic 2D layer of overlapping curved organic fibers combined via screen blend. *>
-fn float fiber_layer_2d(float u, float v, StrokeParams sp, uint seed) @private
+<* Single dense 2D layer of overlapping curved organic fibers combined via screen blend (`per > 0` wraps modulo `per`). *>
+fn float fiber_layer_2d(float u, float v, int per, StrokeParams sp, uint seed) @local
 {
 	int ix = (int)math::floor(u);
 	int iy = (int)math::floor(v);
@@ -542,12 +593,14 @@ fn float fiber_layer_2d(float u, float v, StrokeParams sp, uint seed) @private
 	for (int dy = -1; dy <= 1; dy++)
 	{
 		int cy = iy + dy;
+		int hcy = hash_coord(cy, per);
 		for (int dx = -1; dx <= 1; dx++)
 		{
 			int cx = ix + dx;
+			int hcx = hash_coord(cx, per);
 			for (int k = 0; k < 3; k++)
 			{
-				float s = eval_cell_stroke(u, v, cx, cy, cx, cy, sp, FIBER_STYLE, seed + (uint)k * 419u);
+				float s = eval_cell_stroke(u, v, cx, cy, hcx, hcy, sp, FIBER_STYLE, seed + (uint)k * 419u);
 				if (s > 0.0f) acc = 1.0f - (1.0f - acc) * (1.0f - s);
 			}
 		}
@@ -556,13 +609,13 @@ fn float fiber_layer_2d(float u, float v, StrokeParams sp, uint seed) @private
 }
 
 <* Three-layer screen-blended non-periodic 2D curved micro-fiber mat. *>
-fn float fiber_layers_2d(float u, float v, StrokeParams sp, uint seed) @private
+fn float fiber_layers_2d(float u, float v, StrokeParams sp, uint seed) @local
 {
 	float acc = 0.0f;
 	for (int l = 0; l < 3; l++)
 	{
 		float ls = FIBER_LAYER_SCALES[l];
-		float f = fiber_layer_2d(u * ls + FIBER_OFF_U[l], v * ls + FIBER_OFF_V[l], sp, seed + (uint)l * 1511u);
+		float f = fiber_layer_2d(u * ls + FIBER_OFF_U[l], v * ls + FIBER_OFF_V[l], 0, sp, seed + (uint)l * 1511u);
 		acc = 1.0f - (1.0f - acc) * (1.0f - f);
 	}
 	return acc;
@@ -599,7 +652,7 @@ fn float scratches3_ex(
 	uint seed = 0
 )
 {
-	float sc = math::is_finite(scale) && scale > 1e-4f ? scale : 12.0f;
+	float sc = sanitize_scale(scale, 12.0f);
 	int count = math::clamp(layers, 1, 6);
 	StrokeParams sp = make_stroke_params(length, width, waviness, angle_deg, angle_jitter, 0.55f, 0.055f, 0.18f, 1.0f);
 	Vec3f q = p * sc;
@@ -658,7 +711,7 @@ fn float fibers3(
 	uint seed = 0
 )
 {
-	float sc = math::is_finite(scale) && scale > 1e-4f ? scale : 28.0f;
+	float sc = sanitize_scale(scale, 28.0f);
 	StrokeParams sp = make_stroke_params(length, width, waviness, angle_deg, angle_jitter, 0.65f, 0.08f, 0.25f, 0.35f);
 	Vec3f q = p * sc;
 
@@ -678,14 +731,14 @@ fn float fibers3(
 }
 
 <* Polynomial C1-continuous smooth minimum with blend radius `k > 0`. *>
-fn float smin_poly(float a, float b, float k) @private @inline
+fn float smin_poly(float a, float b, float k) @local @inline
 {
 	float h = math::max(k - math::abs(a - b), 0.0f) / k;
 	return math::min(a, b) - h * h * k * 0.25f;
 }
 
-<* Single layer of smooth-minimum 3D Worley parabolic hammer dimple bowls in `[0, 1]`. *>
-fn float hammered_layer3(Vec3f q, uint seed) @private
+<* Single layer of smooth-minimum 3D Worley parabolic hammer dimple bowls in `[0, 1]` (`per > 0` wraps X/Z). *>
+fn float hammered_layer3(Vec3f q, int per, uint seed) @local
 {
 	int ix = (int)math::floor(q.x);
 	int iy = (int)math::floor(q.y);
@@ -696,22 +749,24 @@ fn float hammered_layer3(Vec3f q, uint seed) @private
 
 	for (int dz = -1; dz <= 1; dz++)
 	{
+		int cz = iz + dz;
+		int hz = hash_coord(cz, per);
 		for (int dy = -1; dy <= 1; dy++)
 		{
+			int cy = iy + dy;
 			for (int dx = -1; dx <= 1; dx++)
 			{
 				int cx = ix + dx;
-				int cy = iy + dy;
-				int cz = iz + dz;
+				int hx = hash_coord(cx, per);
 				// Keeping jitter inside [0.12, 0.88] ensures out-of-neighborhood centers stay >= 1.12 away.
 				Vec3f pt = {
-					(float)cx + 0.12f + 0.76f * hash3_f32(cx, cy, cz, seed + 11u),
-					(float)cy + 0.12f + 0.76f * hash3_f32(cx, cy, cz, seed + 37u),
-					(float)cz + 0.12f + 0.76f * hash3_f32(cx, cy, cz, seed + 73u),
+					(float)cx + 0.12f + 0.76f * hash3_f32(hx, cy, hz, seed + 11u),
+					(float)cy + 0.12f + 0.76f * hash3_f32(hx, cy, hz, seed + 37u),
+					(float)cz + 0.12f + 0.76f * hash3_f32(hx, cy, hz, seed + 73u),
 				};
 				Vec3f diff = pt - q;
 				float d2 = diff.dot(diff);
-				float cell_hash = hash3_f32(cx, cy, cz, seed + 199u);
+				float cell_hash = hash3_f32(hx, cy, hz, seed + 199u);
 				float strike = 0.85f + 0.30f * cell_hash;
 				// Harder strikes carve slightly wider and deeper concave bowls.
 				float bowl = d2 * (2.2f / strike) + (1.15f - strike) * 0.18f;
@@ -723,8 +778,8 @@ fn float hammered_layer3(Vec3f q, uint seed) @private
 	return math::clamp(res, 0.0f, 1.0f);
 }
 
-<* Single scale of sparse circular Worley corrosion pits gated by a smooth cluster density. *>
-fn float pit_layer3(Vec3f q, float dens, float eff_dens, float base_r, uint seed) @private
+<* Single scale of sparse circular Worley corrosion pits gated by cluster density (`per > 0` wraps X/Z). *>
+fn float pit_layer3(Vec3f q, int per, float dens, float eff_dens, float base_r, uint seed) @local
 {
 	int ix = (int)math::floor(q.x);
 	int iy = (int)math::floor(q.y);
@@ -733,24 +788,26 @@ fn float pit_layer3(Vec3f q, float dens, float eff_dens, float base_r, uint seed
 
 	for (int dz = -1; dz <= 1; dz++)
 	{
+		int cz = iz + dz;
+		int hz = hash_coord(cz, per);
 		for (int dy = -1; dy <= 1; dy++)
 		{
+			int cy = iy + dy;
 			for (int dx = -1; dx <= 1; dx++)
 			{
 				int cx = ix + dx;
-				int cy = iy + dy;
-				int cz = iz + dz;
-				float spawn = hash3_f32(cx, cy, cz, seed + 199u);
+				int hx = hash_coord(cx, per);
+				float spawn = hash3_f32(hx, cy, hz, seed + 199u);
 				if (spawn >= dens) continue;
 				float gate = smoothstep_f(0.0f, 0.06f, eff_dens - spawn);
 				if (gate <= 1e-4f) continue;
 
 				Vec3f pt = {
-					(float)cx + 0.15f + 0.70f * hash3_f32(cx, cy, cz, seed + 11u),
-					(float)cy + 0.15f + 0.70f * hash3_f32(cx, cy, cz, seed + 37u),
-					(float)cz + 0.15f + 0.70f * hash3_f32(cx, cy, cz, seed + 73u),
+					(float)cx + 0.15f + 0.70f * hash3_f32(hx, cy, hz, seed + 11u),
+					(float)cy + 0.15f + 0.70f * hash3_f32(hx, cy, hz, seed + 37u),
+					(float)cz + 0.15f + 0.70f * hash3_f32(hx, cy, hz, seed + 73u),
 				};
-				float r_var = 0.65f + 0.50f * hash3_f32(cx, cy, cz, seed + 281u);
+				float r_var = 0.65f + 0.50f * hash3_f32(hx, cy, hz, seed + 281u);
 				float pit_r = base_r * r_var;
 				Vec3f diff = pt - q;
 				float d2 = diff.dot(diff);
@@ -812,9 +869,9 @@ fn float fbm_aniso3(Vec3f p, Vec3f scale, int octaves = 5, uint seed = 0)
 *>
 fn float hammered3(Vec3f p, float scale = 24.0f, float depth = 1.0f, uint seed = 0)
 {
-	float sc = scale > 1e-4f ? scale : 24.0f;
-	float primary = hammered_layer3(p * sc, seed);
-	float secondary = hammered_layer3(p * (sc * 1.75f) + (Vec3f){ 17.3f, 31.7f, 43.1f }, seed + 1307u);
+	float sc = sanitize_scale(scale, 24.0f);
+	float primary = hammered_layer3(p * sc, 0, seed);
+	float secondary = hammered_layer3(p * (sc * 1.75f) + (Vec3f){ 17.3f, 31.7f, 43.1f }, 0, seed + 1307u);
 	float raw = primary * 0.78f + secondary * 0.22f;
 	float d_amt = math::clamp(depth, 0.0f, 2.0f);
 	return math::clamp(1.0f - (1.0f - raw) * d_amt, 0.0f, 1.0f);
@@ -834,8 +891,8 @@ fn float hammered3(Vec3f p, float scale = 24.0f, float depth = 1.0f, uint seed =
 *>
 fn Vec4f wood_grain3(Vec3f p, float ring_scale = 18.0f, float pore_scale = 140.0f, float warp_amt = 0.45f, float splits = 0.25f, uint seed = 0)
 {
-	float r_sc = ring_scale > 1e-4f ? ring_scale : 18.0f;
-	float p_sc = pore_scale > 1e-4f ? pore_scale : 140.0f;
+	float r_sc = sanitize_scale(ring_scale, 18.0f);
+	float p_sc = sanitize_scale(pore_scale, 140.0f);
 	float w_amt = math::clamp(warp_amt, 0.0f, 3.0f);
 	float sp_amt = math::clamp(splits, 0.0f, 1.0f);
 
@@ -914,14 +971,14 @@ fn float micro_pitting3(Vec3f p, float scale = 65.0f, float density = 0.45f, uin
 {
 	float dens = math::clamp(density, 0.0f, 1.0f);
 	if (dens <= 1e-5f) return 0.0f;
-	float sc = scale > 1e-4f ? scale : 65.0f;
+	float sc = sanitize_scale(scale, 65.0f);
 
 	float cluster = fbm3(p * (sc * 0.08f) + (Vec3f){ 4.3f, 9.1f, 2.7f }, 3, seed + 503u);
 	float zone = smoothstep_f(0.28f, 0.72f, cluster);
 	float eff_dens = dens * (0.15f + 0.85f * zone);
 
-	float coarse = pit_layer3(p * sc, dens, eff_dens, 0.28f, seed);
-	float fine = pit_layer3(p * (sc * 2.15f) + (Vec3f){ 13.7f, 29.3f, 7.1f }, dens, eff_dens, 0.24f, seed + 733u);
+	float coarse = pit_layer3(p * sc, 0, dens, eff_dens, 0.28f, seed);
+	float fine = pit_layer3(p * (sc * 2.15f) + (Vec3f){ 13.7f, 29.3f, 7.1f }, 0, dens, eff_dens, 0.24f, seed + 733u);
 	return math::clamp(math::max(coarse, fine * 0.85f), 0.0f, 1.0f);
 }
 
@@ -939,7 +996,7 @@ fn float micro_pitting3(Vec3f p, float scale = 65.0f, float density = 0.45f, uin
 *>
 fn float grunge_stains3(Vec3f p, float scale = 8.0f, uint seed = 0)
 {
-	float sc = scale > 1e-4f ? scale : 8.0f;
+	float sc = sanitize_scale(scale, 8.0f);
 	Vec3f q = p * sc;
 
 	float broad_raw = warped_fbm3(q, 0.72f, 4, seed + 17u);
@@ -992,45 +1049,8 @@ fn int snap_period(float scale) @inline
 	return math::max(1, (int)math::round(s));
 }
 
-<* 3D Perlin gradient noise with X and Z lattice indices wrapped modulo `(px, pz)`. *>
-fn float perlin3_periodic(Vec3f q, int px, int pz, uint seed) @private
-{
-	int xi = (int)math::floor(q.x);
-	int yi = (int)math::floor(q.y);
-	int zi = (int)math::floor(q.z);
-	float xf = q.x - (float)xi;
-	float yf = q.y - (float)yi;
-	float zf = q.z - (float)zi;
-
-	int x0 = wrap_period_i(xi, px);
-	int x1 = wrap_period_i(xi + 1, px);
-	int z0 = wrap_period_i(zi, pz);
-	int z1 = wrap_period_i(zi + 1, pz);
-
-	float u = fade_f32(xf);
-	float v = fade_f32(yf);
-	float w = fade_f32(zf);
-
-	float g000 = grad3_f32(hash3_u32(x0, yi,     z0, seed), xf,        yf,        zf);
-	float g100 = grad3_f32(hash3_u32(x1, yi,     z0, seed), xf - 1.0f, yf,        zf);
-	float g010 = grad3_f32(hash3_u32(x0, yi + 1, z0, seed), xf,        yf - 1.0f, zf);
-	float g110 = grad3_f32(hash3_u32(x1, yi + 1, z0, seed), xf - 1.0f, yf - 1.0f, zf);
-	float g001 = grad3_f32(hash3_u32(x0, yi,     z1, seed), xf,        yf,        zf - 1.0f);
-	float g101 = grad3_f32(hash3_u32(x1, yi,     z1, seed), xf - 1.0f, yf,        zf - 1.0f);
-	float g011 = grad3_f32(hash3_u32(x0, yi + 1, z1, seed), xf,        yf - 1.0f, zf - 1.0f);
-	float g111 = grad3_f32(hash3_u32(x1, yi + 1, z1, seed), xf - 1.0f, yf - 1.0f, zf - 1.0f);
-
-	float x00 = lerp_f(g000, g100, u);
-	float x10 = lerp_f(g010, g110, u);
-	float x01 = lerp_f(g001, g101, u);
-	float x11 = lerp_f(g011, g111, u);
-	float y0 = lerp_f(x00, x10, v);
-	float y1 = lerp_f(x01, x11, v);
-	return lerp_f(y0, y1, w);
-}
-
 <* Multi-octave anisotropic ridged noise with exact power-of-two `(px, pz)` periodicity. *>
-fn float ridged_aniso_periodic(float ux, float y, float uz, int px, float sy, int pz, int octaves, uint seed) @private
+fn float ridged_aniso_periodic(float ux, float y, float uz, int px, float sy, int pz, int octaves, uint seed) @local
 {
 	int count = math::clamp(octaves, 1, 8);
 	int bpx = math::clamp(px, 1, 4096);
@@ -1051,7 +1071,7 @@ fn float ridged_aniso_periodic(float ux, float y, float uz, int px, float sy, in
 			y * sy * (float)(1 << i) + fi * 5.7f,
 			fz * (float)per_z + fi * 17.9f,
 		};
-		float n = 1.0f - math::abs(perlin3_periodic(q, per_x, per_z, seed + (uint)i * 1319u));
+		float n = 1.0f - math::abs(perlin3_lattice(q, per_x, per_z, seed + (uint)i * 1319u));
 		sum += amp * (n * n);
 		norm += amp;
 		amp *= 0.5f;
@@ -1060,7 +1080,7 @@ fn float ridged_aniso_periodic(float ux, float y, float uz, int px, float sy, in
 }
 
 <* Anisotropic periodic 3D Worley nearest distance (F1) with independent `(px, pz)` periods. *>
-fn float worley_aniso_f1_periodic(Vec3f p, int px, int pz, uint seed) @private
+fn float worley_aniso_f1_periodic(Vec3f p, int px, int pz, uint seed) @local
 {
 	int bpx = math::clamp(px, 1, 4096);
 	int bpz = math::clamp(pz, 1, 4096);
@@ -1095,89 +1115,6 @@ fn float worley_aniso_f1_periodic(Vec3f p, int px, int pz, uint seed) @private
 	return math::clamp(math::sqrt(f1), 0.0f, 1.0f);
 }
 
-<* Single layer of C1 smooth-minimum periodic Worley parabolic hammer dimples in `[0, 1]`. *>
-fn float hammered_layer3_periodic(Vec3f q, int per, uint seed) @private
-{
-	int ix = (int)math::floor(q.x);
-	int iy = (int)math::floor(q.y);
-	int iz = (int)math::floor(q.z);
-	float res = 1.0f;
-	const float K = 0.28f;
-
-	for (int dz = -1; dz <= 1; dz++)
-	{
-		int cz = iz + dz;
-		int wz = wrap_period_i(cz, per);
-		for (int dy = -1; dy <= 1; dy++)
-		{
-			int cy = iy + dy;
-			for (int dx = -1; dx <= 1; dx++)
-			{
-				int cx = ix + dx;
-				int wx = wrap_period_i(cx, per);
-				Vec3f pt = {
-					(float)cx + 0.12f + 0.76f * hash3_f32(wx, cy, wz, seed + 11u),
-					(float)cy + 0.12f + 0.76f * hash3_f32(wx, cy, wz, seed + 37u),
-					(float)cz + 0.12f + 0.76f * hash3_f32(wx, cy, wz, seed + 73u),
-				};
-				Vec3f diff = pt - q;
-				float d2 = diff.dot(diff);
-				float cell_hash = hash3_f32(wx, cy, wz, seed + 199u);
-				float strike = 0.85f + 0.30f * cell_hash;
-				float bowl = d2 * (2.2f / strike) + (1.15f - strike) * 0.18f;
-				res = smin_poly(res, bowl, K);
-			}
-		}
-	}
-
-	return math::clamp(res, 0.0f, 1.0f);
-}
-
-<* Single periodic scale of sparse circular Worley corrosion pits. *>
-fn float pit_layer3_periodic(Vec3f q, int per, float dens, float eff_dens, float base_r, uint seed) @private
-{
-	int ix = (int)math::floor(q.x);
-	int iy = (int)math::floor(q.y);
-	int iz = (int)math::floor(q.z);
-	float best = 0.0f;
-
-	for (int dz = -1; dz <= 1; dz++)
-	{
-		int cz = iz + dz;
-		int wz = wrap_period_i(cz, per);
-		for (int dy = -1; dy <= 1; dy++)
-		{
-			int cy = iy + dy;
-			for (int dx = -1; dx <= 1; dx++)
-			{
-				int cx = ix + dx;
-				int wx = wrap_period_i(cx, per);
-				float spawn = hash3_f32(wx, cy, wz, seed + 199u);
-				if (spawn >= dens) continue;
-				float gate = smoothstep_f(0.0f, 0.06f, eff_dens - spawn);
-				if (gate <= 1e-4f) continue;
-
-				Vec3f pt = {
-					(float)cx + 0.15f + 0.70f * hash3_f32(wx, cy, wz, seed + 11u),
-					(float)cy + 0.15f + 0.70f * hash3_f32(wx, cy, wz, seed + 37u),
-					(float)cz + 0.15f + 0.70f * hash3_f32(wx, cy, wz, seed + 73u),
-				};
-				float r_var = 0.65f + 0.50f * hash3_f32(wx, cy, wz, seed + 281u);
-				float pit_r = base_r * r_var;
-				Vec3f diff = pt - q;
-				float d2 = diff.dot(diff);
-				if (d2 >= pit_r * pit_r) continue;
-
-				float d = math::sqrt(d2);
-				float pit = smoothstep_f(pit_r, pit_r * 0.22f, d) * gate;
-				if (pit > best) best = pit;
-			}
-		}
-	}
-
-	return best;
-}
-
 <*
  Seamless 2D-tileable (`(X, Z)` periodic modulo 1) Perlin gradient noise in `[-1, 1]`.
 
@@ -1192,7 +1129,7 @@ fn float perlin3_tile(Vec3f p, float scale, uint seed = 0)
 	int per = snap_period(scale);
 	float fper = (float)per;
 	Vec3f q = { fract_f(p.x) * fper, p.y * fper, fract_f(p.z) * fper };
-	return perlin3_periodic(q, per, per, seed);
+	return perlin3_lattice(q, per, per, seed);
 }
 
 <*
@@ -1237,7 +1174,7 @@ fn float fbm3_tile(Vec3f p, float scale, int octaves = 4, uint seed = 0)
 		int per = base_per << i;
 		float fper = (float)per;
 		Vec3f q = { ux * fper, p.y * fper, uz * fper };
-		float n = math::clamp(perlin3_periodic(q, per, per, seed + (uint)i * 1013u) * 0.5f + 0.5f, 0.0f, 1.0f);
+		float n = math::clamp(perlin3_lattice(q, per, per, seed + (uint)i * 1013u) * 0.5f + 0.5f, 0.0f, 1.0f);
 		sum += amp * n;
 		norm += amp;
 		amp *= 0.5f;
@@ -1270,7 +1207,7 @@ fn float ridged3_tile(Vec3f p, float scale, int octaves = 4, uint seed = 0)
 		int per = base_per << i;
 		float fper = (float)per;
 		Vec3f q = { ux * fper, p.y * fper, uz * fper };
-		float n = 1.0f - math::abs(perlin3_periodic(q, per, per, seed + (uint)i * 1319u));
+		float n = 1.0f - math::abs(perlin3_lattice(q, per, per, seed + (uint)i * 1319u));
 		sum += amp * (n * n);
 		norm += amp;
 		amp *= 0.5f;
@@ -1338,7 +1275,7 @@ fn float fbm_aniso3_tile(Vec3f p, Vec3f scale, int octaves = 5, uint seed = 0)
 			p.y * sy * (float)(1 << i) + fi * 7.3f,
 			uz * (float)per_z + fi * 19.1f,
 		};
-		float n = math::clamp(perlin3_periodic(q, per_x, per_z, seed + (uint)i * 1031u) * 0.5f + 0.5f, 0.0f, 1.0f);
+		float n = math::clamp(perlin3_lattice(q, per_x, per_z, seed + (uint)i * 1031u) * 0.5f + 0.5f, 0.0f, 1.0f);
 		sum += amp * n;
 		norm += amp;
 		amp *= 0.52f;
@@ -1361,53 +1298,6 @@ fn float brushed3_tile(Vec3f p, Vec3f scale, uint seed = 0)
 	float a = fbm_aniso3_tile(tp, scale, 3, seed + 211u);
 	float b = fbm_aniso3_tile(tp + (Vec3f){ 0.31f, 0.74f, 0.19f }, scale * 2.0f, 1, seed + 307u);
 	return math::clamp(a * 0.65f + b * 0.35f, 0.0f, 1.0f);
-}
-
-<* Single periodic 2D layer of curved tapered hairline scratches wrapped modulo `per`. *>
-fn float scratch_layer_2d_periodic(float u, float v, int per, StrokeParams sp, uint seed) @private
-{
-	int ix = (int)math::floor(u);
-	int iy = (int)math::floor(v);
-	float best = 0.0f;
-
-	for (int dy = -1; dy <= 1; dy++)
-	{
-		int cy = iy + dy;
-		int wcy = wrap_period_i(cy, per);
-		for (int dx = -1; dx <= 1; dx++)
-		{
-			int cx = ix + dx;
-			int wcx = wrap_period_i(cx, per);
-			float s = eval_cell_stroke(u, v, cx, cy, wcx, wcy, sp, SCRATCH_STYLE, seed);
-			if (s > best) best = s;
-		}
-	}
-	return best;
-}
-
-<* Single periodic 2D layer of dense curved micro-fibers wrapped modulo `per` and screen-blended. *>
-fn float fiber_layer_2d_periodic(float u, float v, int per, StrokeParams sp, uint seed) @private
-{
-	int ix = (int)math::floor(u);
-	int iy = (int)math::floor(v);
-	float acc = 0.0f;
-
-	for (int dy = -1; dy <= 1; dy++)
-	{
-		int cy = iy + dy;
-		int wcy = wrap_period_i(cy, per);
-		for (int dx = -1; dx <= 1; dx++)
-		{
-			int cx = ix + dx;
-			int wcx = wrap_period_i(cx, per);
-			for (int k = 0; k < 3; k++)
-			{
-				float s = eval_cell_stroke(u, v, cx, cy, wcx, wcy, sp, FIBER_STYLE, seed + (uint)k * 419u);
-				if (s > 0.0f) acc = 1.0f - (1.0f - acc) * (1.0f - s);
-			}
-		}
-	}
-	return acc;
 }
 
 <*
@@ -1440,7 +1330,7 @@ fn float scratches3_tile_ex(
 	uint seed = 0
 )
 {
-	float sc = math::is_finite(scale) && scale > 1e-4f ? scale : 12.0f;
+	float sc = sanitize_scale(scale, 12.0f);
 	int count = math::clamp(layers, 1, 6);
 	StrokeParams sp = make_stroke_params(length, width, waviness, angle_deg, angle_jitter, 0.55f, 0.055f, 0.18f, 1.0f);
 	float ux = fract_f(p.x);
@@ -1453,7 +1343,7 @@ fn float scratches3_tile_ex(
 		float fper = (float)per;
 		float su = fract_f(ux + SCRATCH_UV_U[l]) * fper;
 		float sv = fract_f(uz + SCRATCH_UV_V[l]) * fper;
-		float s = scratch_layer_2d_periodic(su, sv, per, sp, seed + (uint)l * 1013u);
+		float s = scratch_layer_2d(su, sv, per, sp, seed + (uint)l * 1013u);
 		if (s > best) best = s;
 	}
 	return math::clamp(best, 0.0f, 1.0f);
@@ -1501,7 +1391,7 @@ fn float fibers3_tile(
 	uint seed = 0
 )
 {
-	float sc = math::is_finite(scale) && scale > 1e-4f ? scale : 28.0f;
+	float sc = sanitize_scale(scale, 28.0f);
 	StrokeParams sp = make_stroke_params(length, width, waviness, angle_deg, angle_jitter, 0.65f, 0.08f, 0.25f, 0.35f);
 	float ux = fract_f(p.x);
 	float uz = fract_f(p.z);
@@ -1513,117 +1403,19 @@ fn float fibers3_tile(
 		float fper = (float)per;
 		float su = fract_f(ux + FIBER_UV_U[l]) * fper;
 		float sv = fract_f(uz + FIBER_UV_V[l]) * fper;
-		float f = fiber_layer_2d_periodic(su, sv, per, sp, seed + (uint)l * 1511u);
+		float f = fiber_layer_2d(su, sv, per, sp, seed + (uint)l * 1511u);
 		acc = 1.0f - (1.0f - acc) * (1.0f - f);
 	}
 	return math::clamp(acc, 0.0f, 1.0f);
 }
 
-<* Nearest-two periodic 3D Worley cell hit. *>
-struct WorleyTileHit @private
-{
-	float d1;
-	float d2;
-	int best_wx;
-	int best_cy;
-	int best_wz;
-}
-
-<* Shared periodic 3D Worley search with exact 5x5x5 outer-shell fallback when F2 > 1. *>
-fn WorleyTileHit worley3_tile_query(Vec3f p, float scale, uint seed) @private
+<* Shared periodic 3D Worley query snapping `scale` to an integer X/Z lattice period. *>
+fn WorleyHit worley3_tile_query(Vec3f p, float scale, uint seed) @local @inline
 {
 	int per = snap_period(scale);
 	float fper = (float)per;
 	Vec3f q = { fract_f(p.x) * fper, p.y * fper, fract_f(p.z) * fper };
-	int ix = (int)math::floor(q.x);
-	int iy = (int)math::floor(q.y);
-	int iz = (int)math::floor(q.z);
-	float f1 = 1e9f;
-	float f2 = 1e9f;
-	int best_wx = wrap_period_i(ix, per);
-	int best_cy = iy;
-	int best_wz = wrap_period_i(iz, per);
-
-	for (int dz = -1; dz <= 1; dz++)
-	{
-		int cz = iz + dz;
-		int wz = wrap_period_i(cz, per);
-		for (int dy = -1; dy <= 1; dy++)
-		{
-			int cy = iy + dy;
-			for (int dx = -1; dx <= 1; dx++)
-			{
-				int cx = ix + dx;
-				int wx = wrap_period_i(cx, per);
-				Vec3f pt = {
-					(float)cx + hash3_f32(wx, cy, wz, seed + 11u),
-					(float)cy + hash3_f32(wx, cy, wz, seed + 37u),
-					(float)cz + hash3_f32(wx, cy, wz, seed + 73u),
-				};
-				Vec3f diff = pt - q;
-				float d2 = diff.dot(diff);
-				if (d2 < f1)
-				{
-					f2 = f1;
-					f1 = d2;
-					best_wx = wx;
-					best_cy = cy;
-					best_wz = wz;
-				}
-				else if (d2 < f2)
-				{
-					f2 = d2;
-				}
-			}
-		}
-	}
-
-	// Cells outside 3x3x3 are always > 1.0 away; only expand to the 5x5x5 shell when needed.
-	if (f2 > 1.0f)
-	{
-		for (int dz = -2; dz <= 2; dz++)
-		{
-			int cz = iz + dz;
-			int wz = wrap_period_i(cz, per);
-			for (int dy = -2; dy <= 2; dy++)
-			{
-				int cy = iy + dy;
-				for (int dx = -2; dx <= 2; dx++)
-				{
-					if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1 && dz >= -1 && dz <= 1) continue;
-					int cx = ix + dx;
-					int wx = wrap_period_i(cx, per);
-					Vec3f pt = {
-						(float)cx + hash3_f32(wx, cy, wz, seed + 11u),
-						(float)cy + hash3_f32(wx, cy, wz, seed + 37u),
-						(float)cz + hash3_f32(wx, cy, wz, seed + 73u),
-					};
-					Vec3f diff = pt - q;
-					float d2 = diff.dot(diff);
-					if (d2 < f1)
-					{
-						f2 = f1;
-						f1 = d2;
-						best_wx = wx;
-						best_cy = cy;
-						best_wz = wz;
-					}
-					else if (d2 < f2)
-					{
-						f2 = d2;
-					}
-				}
-			}
-		}
-	}
-
-	return {
-		.d1 = math::sqrt(f1),
-		.d2 = math::sqrt(f2),
-		.best_wx = best_wx,
-		.best_cy = best_cy,
-		.best_wz = best_wz,
-	};
+	return worley3_query(q, per, seed);
 }
 
 <*
@@ -1637,7 +1429,7 @@ fn WorleyTileHit worley3_tile_query(Vec3f p, float scale, uint seed) @private
 *>
 fn Vec2f worley3_tile(Vec3f p, float scale, uint seed = 0)
 {
-	WorleyTileHit hit = worley3_tile_query(p, scale, seed);
+	WorleyHit hit = worley3_tile_query(p, scale, seed);
 	return { math::clamp(hit.d1, 0.0f, 1.0f), math::clamp(hit.d2 - hit.d1, 0.0f, 1.0f) };
 }
 
@@ -1667,8 +1459,8 @@ fn float worley_edge3_tile(Vec3f p, float scale, uint seed = 0) @inline
 *>
 fn Vec2f worley_cell3_tile(Vec3f p, float scale, uint seed = 0)
 {
-	WorleyTileHit hit = worley3_tile_query(p, scale, seed);
-	float cell_hash = hash3_f32(hit.best_wx, hit.best_cy, hit.best_wz, seed + 199u);
+	WorleyHit hit = worley3_tile_query(p, scale, seed);
+	float cell_hash = hash3_f32(hit.best_hx, hit.best_cy, hit.best_hz, seed + 199u);
 	return { math::clamp(hit.d2 - hit.d1, 0.0f, 1.0f), cell_hash };
 }
 
@@ -1684,14 +1476,14 @@ fn Vec2f worley_cell3_tile(Vec3f p, float scale, uint seed = 0)
 *>
 fn float hammered3_tile(Vec3f p, float scale = 24.0f, float depth = 1.0f, uint seed = 0)
 {
-	float sc = scale > 1e-4f ? scale : 24.0f;
+	float sc = sanitize_scale(scale, 24.0f);
 	int per1 = snap_period(sc);
 	int per2 = snap_period(sc * 1.75f);
 	float ux = fract_f(p.x);
 	float uz = fract_f(p.z);
 
-	float primary = hammered_layer3_periodic({ ux * (float)per1, p.y * (float)per1, uz * (float)per1 }, per1, seed);
-	float secondary = hammered_layer3_periodic(
+	float primary = hammered_layer3({ ux * (float)per1, p.y * (float)per1, uz * (float)per1 }, per1, seed);
+	float secondary = hammered_layer3(
 		{ ux * (float)per2 + 17.3f, p.y * (float)per2 + 31.7f, uz * (float)per2 + 43.1f },
 		per2,
 		seed + 1307u
@@ -1718,8 +1510,8 @@ fn float hammered3_tile(Vec3f p, float scale = 24.0f, float depth = 1.0f, uint s
 *>
 fn Vec4f wood_grain3_tile(Vec3f p, float ring_scale = 18.0f, float pore_scale = 140.0f, float warp_amt = 0.45f, float splits = 0.25f, uint seed = 0)
 {
-	float r_sc = ring_scale > 1e-4f ? ring_scale : 18.0f;
-	float p_sc = pore_scale > 1e-4f ? pore_scale : 140.0f;
+	float r_sc = sanitize_scale(ring_scale, 18.0f);
+	float p_sc = sanitize_scale(pore_scale, 140.0f);
 	float w_amt = math::clamp(warp_amt, 0.0f, 3.0f);
 	float sp_amt = math::clamp(splits, 0.0f, 1.0f);
 
@@ -1804,7 +1596,7 @@ fn float micro_pitting3_tile(Vec3f p, float scale = 65.0f, float density = 0.45f
 {
 	float dens = math::clamp(density, 0.0f, 1.0f);
 	if (dens <= 1e-5f) return 0.0f;
-	float sc = scale > 1e-4f ? scale : 65.0f;
+	float sc = sanitize_scale(scale, 65.0f);
 	Vec3f tp = { fract_f(p.x), p.y, fract_f(p.z) };
 
 	int per1 = snap_period(sc);
@@ -1813,8 +1605,8 @@ fn float micro_pitting3_tile(Vec3f p, float scale = 65.0f, float density = 0.45f
 	float zone = smoothstep_f(0.28f, 0.72f, cluster);
 	float eff_dens = dens * (0.15f + 0.85f * zone);
 
-	float coarse = pit_layer3_periodic({ tp.x * (float)per1, tp.y * (float)per1, tp.z * (float)per1 }, per1, dens, eff_dens, 0.28f, seed);
-	float fine = pit_layer3_periodic(
+	float coarse = pit_layer3({ tp.x * (float)per1, tp.y * (float)per1, tp.z * (float)per1 }, per1, dens, eff_dens, 0.28f, seed);
+	float fine = pit_layer3(
 		{ tp.x * (float)per2 + 13.7f, tp.y * (float)per2 + 29.3f, tp.z * (float)per2 + 7.1f },
 		per2,
 		dens,
@@ -1836,7 +1628,7 @@ fn float micro_pitting3_tile(Vec3f p, float scale = 65.0f, float density = 0.45f
 *>
 fn float grunge_stains3_tile(Vec3f p, float scale = 8.0f, uint seed = 0)
 {
-	float sc = scale > 1e-4f ? scale : 8.0f;
+	float sc = sanitize_scale(scale, 8.0f);
 	Vec3f tp = { fract_f(p.x), p.y, fract_f(p.z) };
 
 	float broad_raw = warped_fbm3_tile(tp, sc, 0.72f, seed + 17u);
@@ -1866,8 +1658,9 @@ fn float grunge_stains3_tile(Vec3f p, float scale = 8.0f, uint seed = 0)
 *>
 fn float drips3_tile(Vec3f p, float scale = 4.0f, float length = 1.0f, uint seed = 0)
 {
-	float sc = scale > 1e-4f ? scale : 4.0f;
-	float len_inv = 1.0f / math::max(0.15f, length);
+	float sc = sanitize_scale(scale, 4.0f);
+	float len_val = math::is_finite(length) ? length : 1.0f;
+	float len_inv = 1.0f / math::max(0.15f, len_val);
 	int px1 = math::clamp(snap_period(sc), 1, 1024);
 	int pz1 = math::clamp(snap_period(sc * 0.22f * len_inv), 1, 1024);
 	int px2 = math::clamp(snap_period(sc * 2.1f), 1, 2048);

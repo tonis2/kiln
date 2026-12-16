@@ -9,10 +9,8 @@
 module kiln::tex;
 
 import std::collections::list;
-import std::collections::map;
 import std::math;
 import std::math::vector;
-import std::thread;
 import collision;
 import kiln::kmath;
 import kiln::mesh;
@@ -50,13 +48,11 @@ struct TransferredMaps
 	bool has_height;         // true when `transfer_height` holds normalized `[0, 1]` ray displacement
 	float[] transfer_height; // signed ray displacement height in `[0, 1]` around `0.5`
 	bool[] hit_valid;        // true for covered texels that matched a high-poly hit
-	ulong transfer_hash;     // hash of high-poly geometry and transfer options for cache reuse
 }
 
 <* Combined owned output of standalone `bake_transfer`. *>
 struct BakeTransferResult
 {
-	Allocator allocator;      // owner allocator
 	BakedMaps maps;           // low-poly UV geometry maps updated with transferred AO/curvature/cavity
 	TransferredMaps transfer; // transferred MikkTSpace tangent normals and optional displacement height
 }
@@ -283,7 +279,7 @@ fn HighTriData? build_high_tri_data(
 	out.allocator = allocator;
 	out.verts.init(allocator, nv);
 	out.tris.init(allocator, high_poly.tri_count() + 8);
-	defer (catch err) out.free();
+	defer catch out.free();
 
 	Vec3f bmin = kmath::vec3d_to_f(high_poly.verts[0]);
 	Vec3f bmax = bmin;
@@ -369,39 +365,10 @@ fn HighTriData? build_high_tri_data(
 	}
 
 	// Weld vertices by spatial proximity so UV/merge seams still share smooth high-poly normals.
-	float weld_eps = math::max(1e-6f, out.avg_bbox * 1e-5f);
-	float inv_eps = 1.0f / weld_eps;
-	float weld_eps_sq = weld_eps * weld_eps;
-
 	List {Vec3f} welded_pos;
 	welded_pos.tinit(nv);
-	HashMap {ulong, sz} cell_head;
-	cell_head.tinit(nv * 2 + 16);
-	List {sz} vert_next;
-	vert_next.tinit(nv);
 	uint[] vert_to_welded = alloc::new_array(tmem, uint, nv);
-
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		Vec3f p = out.verts[vi];
-		long cx = (long)math::floor(p.x * inv_eps);
-		long cy = (long)math::floor(p.y * inv_eps);
-		long cz = (long)math::floor(p.z * inv_eps);
-
-		sz found = lookup_welded_vert(p, cx, cy, cz, weld_eps_sq, &cell_head, &welded_pos, &vert_next);
-		if (found >= 0)
-		{
-			vert_to_welded[vi] = (uint)found;
-			continue;
-		}
-		ulong key = weld_cell_key(cx, cy, cz);
-		sz prev = cell_head[key] ?? -1;
-		sz idx = welded_pos.len();
-		welded_pos.push(p);
-		vert_next.push(prev);
-		cell_head[key] = idx;
-		vert_to_welded[vi] = (uint)idx;
-	}
+	weld_positions_spatial(out.verts.array_view(), out.avg_bbox, &welded_pos, vert_to_welded);
 
 	sz w_count = welded_pos.len();
 	sz[] w_head = alloc::new_array(tmem, sz, w_count);
@@ -680,37 +647,140 @@ fn float ray_box_entry_transfer(
 	return tmin;
 }
 
+struct TransferRayQuery @local
+{
+	HighTriData* high;
+	Vec3f origin;
+	Vec3f dir;
+	float max_t;
+	float origin_offset;
+	bool is_outward;
+	float max_distance;
+	Vec3f n_low;
+	bool use_tag_filter;
+	mesh::RegionId low_rid;
+	mesh::RegionId[] high_to_low_rid;
+	bool need_curvature;
+}
+
+fn void test_transfer_leaf_tri(
+	TransferRayQuery* q,
+	collision::TriBVH* bvh,
+	uint tri_idx,
+	float* t_limit,
+	TransferHit* best_tier0,
+	TransferHit* best_tier1) @local @inline
+{
+	collision::Triangle tri = bvh.triangles[tri_idx];
+	Vec3f v0 = bvh.vertices[tri.x];
+	Vec3f v1 = bvh.vertices[tri.y];
+	Vec3f v2 = bvh.vertices[tri.z];
+
+	Vec3f e1 = v1 - v0;
+	Vec3f e2 = v2 - v0;
+	Vec3f hvec = q.dir.cross(e2);
+	float a = e1.dot(hvec);
+	if (a > -TRANSFER_RAY_EPS && a < TRANSFER_RAY_EPS) return;
+
+	float f = 1.0f / a;
+	Vec3f svec = q.origin - v0;
+	float u = f * svec.dot(hvec);
+	if (u < 0.0f || u > 1.0f) return;
+
+	Vec3f qvec = svec.cross(e1);
+	float v = f * q.dir.dot(qvec);
+	if (v < 0.0f || u + v > 1.0f) return;
+
+	float hit_t = f * e2.dot(qvec);
+	if (hit_t < TRANSFER_RAY_EPS || hit_t > *t_limit) return;
+
+	float sd = q.is_outward ? (hit_t - q.origin_offset) : (q.origin_offset - hit_t);
+	float abs_sd = math::abs(sd);
+	if (abs_sd > q.max_distance) return;
+
+	bool tier0 = true;
+	if (q.use_tag_filter && q.low_rid != 0)
+	{
+		mesh::RegionId h_rid = q.high.tri_regions[tri_idx];
+		mesh::RegionId mapped = ((sz)h_rid < q.high_to_low_rid.len) ? q.high_to_low_rid[(sz)h_rid] : 0;
+		tier0 = (mapped == q.low_rid);
+	}
+	if (best_tier0.found)
+	{
+		if (!tier0 || abs_sd >= best_tier0.abs_sd) return;
+	}
+	else if (!tier0 && best_tier1.found && abs_sd >= best_tier1.abs_sd)
+	{
+		return;
+	}
+
+	float w1 = math::clamp(u, 0.0f, 1.0f);
+	float w2 = math::clamp(v, 0.0f, 1.0f);
+	float w0 = math::max(0.0f, 1.0f - w1 - w2);
+	float w_sum = w0 + w1 + w2;
+	if (w_sum > 1e-8f)
+	{
+		float inv_w = 1.0f / w_sum;
+		w0 *= inv_w;
+		w1 *= inv_w;
+		w2 *= inv_w;
+	}
+
+	Vec3f[3] cn = q.high.corner_normals[tri_idx];
+	Vec3f n_hit = kmath::vec3f_safe_norm(cn[0] * w0 + cn[1] * w1 + cn[2] * w2);
+	if (n_hit.dot(n_hit) < 0.5f) return;
+	if (n_hit.dot(q.n_low) <= TRANSFER_FRONT_DOT_MIN) return;
+	if (q.high.tri_n[tri_idx].dot(q.n_low) <= TRANSFER_GEO_DOT_MIN) return;
+
+	float curv = 0.0f;
+	if (q.need_curvature)
+	{
+		sz cb = (sz)tri_idx * 3;
+		curv = math::clamp(
+			q.high.corner_curv[cb] * w0 + q.high.corner_curv[cb + 1] * w1 + q.high.corner_curv[cb + 2] * w2,
+			-1.0f,
+			1.0f);
+	}
+
+	TransferHit rec = {
+		.found = true,
+		.abs_sd = abs_sd,
+		.signed_dist = sd,
+		.pos = v0 * w0 + v1 * w1 + v2 * w2,
+		.normal = n_hit,
+		.curvature = curv,
+	};
+	if (tier0)
+	{
+		*best_tier0 = rec;
+		*t_limit = math::min(q.max_t, q.origin_offset + abs_sd);
+	}
+	else
+	{
+		*best_tier1 = rec;
+	}
+}
+
 fn void bvh_query_transfer_ray(
-	HighTriData* high,
-	Vec3f origin,
-	Vec3f dir,
-	float max_t,
-	float origin_offset,
-	bool is_outward,
-	float max_distance,
-	Vec3f n_low,
-	bool use_tag_filter,
-	mesh::RegionId low_rid,
-	mesh::RegionId[] high_to_low_rid,
-	bool need_curvature,
+	TransferRayQuery* q,
 	TransferHit* best_tier0,
 	TransferHit* best_tier1) @local
 {
-	collision::TriBVH* bvh = high.bvh;
+	collision::TriBVH* bvh = q.high.bvh;
 	if (bvh == null || bvh.nodes.len() == 0) return;
 
 	Vec3f inv_dir = {
-		math::abs(dir.x) >= 1e-6f ? 1.0f / dir.x : 0.0f,
-		math::abs(dir.y) >= 1e-6f ? 1.0f / dir.y : 0.0f,
-		math::abs(dir.z) >= 1e-6f ? 1.0f / dir.z : 0.0f,
+		math::abs(q.dir.x) >= 1e-6f ? 1.0f / q.dir.x : 0.0f,
+		math::abs(q.dir.y) >= 1e-6f ? 1.0f / q.dir.y : 0.0f,
+		math::abs(q.dir.z) >= 1e-6f ? 1.0f / q.dir.z : 0.0f,
 	};
 
 	collision::BvhNode* nodes = bvh.nodes.entries;
 	uint[TRANSFER_BVH_STACK] node_stack;
 	float[TRANSFER_BVH_STACK] entry_stack;
 
-	float t_limit = best_tier0.found ? math::min(max_t, origin_offset + best_tier0.abs_sd) : max_t;
-	float root_t = ray_box_entry_transfer(nodes[0].aabb, origin, dir, inv_dir, t_limit);
+	float t_limit = best_tier0.found ? math::min(q.max_t, q.origin_offset + best_tier0.abs_sd) : q.max_t;
+	float root_t = ray_box_entry_transfer(nodes[0].aabb, q.origin, q.dir, inv_dir, t_limit);
 	if (root_t == float::max) return;
 
 	node_stack[0] = 0;
@@ -727,103 +797,15 @@ fn void bvh_query_transfer_ray(
 		{
 			for (uint i = 0; i < node.count; i++)
 			{
-				uint tri_idx = bvh.order[node.first + i];
-				collision::Triangle tri = bvh.triangles[tri_idx];
-				Vec3f v0 = bvh.vertices[tri.x];
-				Vec3f v1 = bvh.vertices[tri.y];
-				Vec3f v2 = bvh.vertices[tri.z];
-
-				Vec3f e1 = v1 - v0;
-				Vec3f e2 = v2 - v0;
-				Vec3f hvec = dir.cross(e2);
-				float a = e1.dot(hvec);
-				if (a > -TRANSFER_RAY_EPS && a < TRANSFER_RAY_EPS) continue;
-
-				float f = 1.0f / a;
-				Vec3f svec = origin - v0;
-				float u = f * svec.dot(hvec);
-				if (u < 0.0f || u > 1.0f) continue;
-
-				Vec3f qvec = svec.cross(e1);
-				float v = f * dir.dot(qvec);
-				if (v < 0.0f || u + v > 1.0f) continue;
-
-				float hit_t = f * e2.dot(qvec);
-				if (hit_t < TRANSFER_RAY_EPS || hit_t > t_limit) continue;
-
-				float sd = is_outward ? (hit_t - origin_offset) : (origin_offset - hit_t);
-				float abs_sd = math::abs(sd);
-				if (abs_sd > max_distance) continue;
-
-				bool tier0 = true;
-				if (use_tag_filter && low_rid != 0)
-				{
-					mesh::RegionId h_rid = high.tri_regions[tri_idx];
-					mesh::RegionId mapped = ((sz)h_rid < high_to_low_rid.len) ? high_to_low_rid[(sz)h_rid] : 0;
-					tier0 = (mapped == low_rid);
-				}
-				if (best_tier0.found)
-				{
-					if (!tier0 || abs_sd >= best_tier0.abs_sd) continue;
-				}
-				else if (!tier0 && best_tier1.found && abs_sd >= best_tier1.abs_sd)
-				{
-					continue;
-				}
-
-				float w1 = math::clamp(u, 0.0f, 1.0f);
-				float w2 = math::clamp(v, 0.0f, 1.0f);
-				float w0 = math::max(0.0f, 1.0f - w1 - w2);
-				float w_sum = w0 + w1 + w2;
-				if (w_sum > 1e-8f)
-				{
-					float inv_w = 1.0f / w_sum;
-					w0 *= inv_w;
-					w1 *= inv_w;
-					w2 *= inv_w;
-				}
-
-				Vec3f[3] cn = high.corner_normals[tri_idx];
-				Vec3f n_hit = kmath::vec3f_safe_norm(cn[0] * w0 + cn[1] * w1 + cn[2] * w2);
-				if (n_hit.dot(n_hit) < 0.5f) continue;
-				if (n_hit.dot(n_low) <= TRANSFER_FRONT_DOT_MIN) continue;
-				if (high.tri_n[tri_idx].dot(n_low) <= TRANSFER_GEO_DOT_MIN) continue;
-
-				float curv = 0.0f;
-				if (need_curvature)
-				{
-					sz cb = (sz)tri_idx * 3;
-					curv = math::clamp(
-						high.corner_curv[cb] * w0 + high.corner_curv[cb + 1] * w1 + high.corner_curv[cb + 2] * w2,
-						-1.0f,
-						1.0f);
-				}
-
-				TransferHit rec = {
-					.found = true,
-					.abs_sd = abs_sd,
-					.signed_dist = sd,
-					.pos = v0 * w0 + v1 * w1 + v2 * w2,
-					.normal = n_hit,
-					.curvature = curv,
-				};
-				if (tier0)
-				{
-					*best_tier0 = rec;
-					t_limit = math::min(max_t, origin_offset + abs_sd);
-				}
-				else
-				{
-					*best_tier1 = rec;
-				}
+				test_transfer_leaf_tri(q, bvh, bvh.order[node.first + i], &t_limit, best_tier0, best_tier1);
 			}
 			continue;
 		}
 
 		uint left = (uint)(node - nodes) + 1;
 		uint right = node.first;
-		float tl = ray_box_entry_transfer(nodes[left].aabb, origin, dir, inv_dir, t_limit);
-		float tr = ray_box_entry_transfer(nodes[right].aabb, origin, dir, inv_dir, t_limit);
+		float tl = ray_box_entry_transfer(nodes[left].aabb, q.origin, q.dir, inv_dir, t_limit);
+		float tr = ray_box_entry_transfer(nodes[right].aabb, q.origin, q.dir, inv_dir, t_limit);
 
 		if (sp + 2 > TRANSFER_BVH_STACK) continue;
 		if (tl <= tr)
@@ -892,38 +874,30 @@ fn void transfer_scanline_band(TransferWorkerCtx* ctx) @local
 			TransferHit tier1;
 
 			// Primary inward cage ray covers `signed_dist in [-distance, +cage_offset]`.
-			bvh_query_transfer_ray(
-				ctx.high,
-				p_low + n_low * ctx.cage_offset,
-				-n_low,
-				inward_max_t,
-				ctx.cage_offset,
-				false,
-				ctx.distance,
-				n_low,
-				ctx.use_tag_filter,
-				low_rid,
-				ctx.high_to_low_rid,
-				ctx.bake_curvature,
-				&tier0,
-				&tier1);
+			TransferRayQuery q_in = {
+				.high = ctx.high,
+				.origin = p_low + n_low * ctx.cage_offset,
+				.dir = -n_low,
+				.max_t = inward_max_t,
+				.origin_offset = ctx.cage_offset,
+				.is_outward = false,
+				.max_distance = ctx.distance,
+				.n_low = n_low,
+				.use_tag_filter = ctx.use_tag_filter,
+				.low_rid = low_rid,
+				.high_to_low_rid = ctx.high_to_low_rid,
+				.need_curvature = ctx.bake_curvature,
+			};
+			bvh_query_transfer_ray(&q_in, &tier0, &tier1);
 
 			// Outward ray catches sculpted ridges protruding past `cage_offset` up to `+distance`.
-			bvh_query_transfer_ray(
-				ctx.high,
-				p_low - n_low * ctx.eps_back,
-				n_low,
-				outward_max_t,
-				ctx.eps_back,
-				true,
-				ctx.distance,
-				n_low,
-				ctx.use_tag_filter,
-				low_rid,
-				ctx.high_to_low_rid,
-				ctx.bake_curvature,
-				&tier0,
-				&tier1);
+			TransferRayQuery q_out = q_in;
+			q_out.origin = p_low - n_low * ctx.eps_back;
+			q_out.dir = n_low;
+			q_out.max_t = outward_max_t;
+			q_out.origin_offset = ctx.eps_back;
+			q_out.is_outward = true;
+			bvh_query_transfer_ray(&q_out, &tier0, &tier1);
 
 			TransferHit best = tier0.found ? tier0 : tier1;
 			if (!best.found) continue;
@@ -932,16 +906,9 @@ fn void transfer_scanline_band(TransferWorkerCtx* ctx) @local
 
 			if (ctx.bake_normal && tx.has_normal)
 			{
-				Vec4f t4 = maps.tangent[idx];
-				Vec3f t_raw = { t4.x, t4.y, t4.z };
-				Vec3f t = kmath::vec3f_safe_norm(t_raw - n_low * n_low.dot(t_raw));
-				if (t.dot(t) < 0.5f)
-				{
-					Vec4f fb = orthonormal_tangent(n_low);
-					t = { fb.x, fb.y, fb.z };
-				}
-				float sign = t4.w < 0.0f ? -1.0f : 1.0f;
-				Vec3f b = kmath::vec3f_safe_norm(n_low.cross(t) * sign);
+				Vec3f t;
+				Vec3f b;
+				build_tbn_from_tangent(n_low, maps.tangent[idx], &t, &b);
 				Vec3f nt = {
 					best.normal.dot(t),
 					best.normal.dot(b),
@@ -980,32 +947,61 @@ fn void transfer_scanline_band(TransferWorkerCtx* ctx) @local
 			{
 				float sharp_convex = ctx.high.convex_edges.eval_proximity(best.pos, best.normal);
 				float concave = ctx.high.concave_edges.eval_proximity(best.pos, best.normal);
-				float sharp_mag = math::max(sharp_convex, concave);
-				float curv = math::clamp(
-					best.curvature * (1.0f - sharp_mag) + (sharp_convex - concave),
-					-1.0f,
-					1.0f);
-				maps.curvature[idx] = curv;
-
-				float curv_wear = kmath::smoothstep_f(0.28f, 0.72f, curv) * 0.85f;
-				maps.edge_wear[idx] = math::max(sharp_convex, curv_wear);
-
-				float ao_crevice = math::clamp((1.0f - ao) * 1.15f - 0.15f, 0.0f, 1.0f);
-				float base_cav = concave + ao_crevice - concave * ao_crevice;
-				float curv_cav = kmath::smoothstep_f(0.28f, 0.72f, -curv) * 0.85f;
-				maps.cavity[idx] = math::clamp(math::max(base_cav, curv_cav), 0.0f, 1.0f);
+				blend_texel_curvature_and_cavity(maps, idx, best.curvature, sharp_convex, concave, ao);
 			}
 		}
 	}
 }
 
-fn int transfer_worker_entry(void* raw) @local
+fn void transfer_worker_run(void* raw) @local => transfer_scanline_band((TransferWorkerCtx*)raw);
+
+fn bool dilate_transferred_texel(TransferredMaps* tx, bool[] cur_valid, uint x, uint y) @local
 {
-	@pool_init(mem, 64 * 1024)
+	uint w = tx.width;
+	uint h = tx.height;
+	int y0 = y > 0 ? (int)y - 1 : 0;
+	int y1 = y + 1 < h ? (int)y + 1 : (int)h - 1;
+	int x0 = x > 0 ? (int)x - 1 : 0;
+	int x1 = x + 1 < w ? (int)x + 1 : (int)w - 1;
+
+	Vec3f n_sum = { 0.0f, 0.0f, 0.0f };
+	float h_sum = 0.0f;
+	int n_count = 0;
+
+	for (int ny = y0; ny <= y1; ny++)
 	{
-		transfer_scanline_band((TransferWorkerCtx*)raw);
-	};
-	return 0;
+		sz nrow = (sz)ny * (sz)w;
+		for (int nx = x0; nx <= x1; nx++)
+		{
+			sz n_idx = nrow + (sz)nx;
+			if (!cur_valid[n_idx]) continue;
+			if (tx.has_normal) n_sum += tx.tangent_normal[n_idx];
+			if (tx.has_height) h_sum += tx.transfer_height[n_idx];
+			n_count++;
+		}
+	}
+	if (n_count == 0) return false;
+
+	sz idx = (sz)y * (sz)w + (sz)x;
+	if (tx.has_normal)
+	{
+		Vec3f n = kmath::vec3f_safe_norm(n_sum);
+		if (n.dot(n) < 0.5f)
+		{
+			n = { 0.0f, 0.0f, 1.0f };
+		}
+		else if (n.z < 0.05f)
+		{
+			n = kmath::vec3f_safe_norm({ n.x, n.y, 0.05f });
+			if (n.dot(n) < 0.5f) n = { 0.0f, 0.0f, 1.0f };
+		}
+		tx.tangent_normal[idx] = n;
+	}
+	if (tx.has_height)
+	{
+		tx.transfer_height[idx] = h_sum / (float)n_count;
+	}
+	return true;
 }
 
 fn void dilate_transferred_maps(
@@ -1021,87 +1017,37 @@ fn void dilate_transferred_maps(
 	sz count = (sz)w * (sz)h;
 	bool[] cur_valid = alloc::new_array(allocator, bool, count);
 	defer alloc::free(allocator, cur_valid);
-	mem::copy(cur_valid.ptr, orig_valid.ptr, count);
+	cur_valid[..] = orig_valid[:count];
 
-	bool[] next_valid = alloc::new_array(allocator, bool, count);
-	defer alloc::free(allocator, next_valid);
+	bool[] newly = alloc::new_array(allocator, bool, count);
+	defer alloc::free(allocator, newly);
 
-	Vec3f[] tmp_norm;
-	if (tx.has_normal) tmp_norm = alloc::new_array(allocator, Vec3f, count);
-	defer if (tmp_norm.len > 0) alloc::free(allocator, tmp_norm);
-
-	float[] tmp_height;
-	if (tx.has_height) tmp_height = alloc::new_array(allocator, float, count);
-	defer if (tmp_height.len > 0) alloc::free(allocator, tmp_height);
-
+	// Writing directly to `tx.*` is bias-free because each pass only reads texels already marked
+	// in `cur_valid` and only writes texels where `!cur_valid[idx]`, committing `newly` afterwards.
 	for (uint pass = 0; pass < passes; pass++)
 	{
 		bool any_filled = false;
 		for (uint y = 0; y < h; y++)
 		{
-			int y0 = y > 0 ? (int)y - 1 : 0;
-			int y1 = y + 1 < h ? (int)y + 1 : (int)h - 1;
 			sz row = (sz)y * (sz)w;
-
 			for (uint x = 0; x < w; x++)
 			{
 				sz idx = row + (sz)x;
-				next_valid[idx] = cur_valid[idx];
-				if (cur_valid[idx]) continue;
-
-				int x0 = x > 0 ? (int)x - 1 : 0;
-				int x1 = x + 1 < w ? (int)x + 1 : (int)w - 1;
-
-				Vec3f n_sum = { 0.0f, 0.0f, 0.0f };
-				float h_sum = 0.0f;
-				int n_count = 0;
-
-				for (int ny = y0; ny <= y1; ny++)
+				if (cur_valid[idx])
 				{
-					sz nrow = (sz)ny * (sz)w;
-					for (int nx = x0; nx <= x1; nx++)
-					{
-						sz n_idx = nrow + (sz)nx;
-						if (!cur_valid[n_idx]) continue;
-						if (tx.has_normal) n_sum += tx.tangent_normal[n_idx];
-						if (tx.has_height) h_sum += tx.transfer_height[n_idx];
-						n_count++;
-					}
+					newly[idx] = false;
+					continue;
 				}
-				if (n_count == 0) continue;
-
-				if (tx.has_normal)
-				{
-					Vec3f n = kmath::vec3f_safe_norm(n_sum);
-					if (n.dot(n) < 0.5f)
-					{
-						n = { 0.0f, 0.0f, 1.0f };
-					}
-					else if (n.z < 0.05f)
-					{
-						n = kmath::vec3f_safe_norm({ n.x, n.y, 0.05f });
-						if (n.dot(n) < 0.5f) n = { 0.0f, 0.0f, 1.0f };
-					}
-					tmp_norm[idx] = n;
-				}
-				if (tx.has_height)
-				{
-					tmp_height[idx] = h_sum / (float)n_count;
-				}
-				next_valid[idx] = true;
-				any_filled = true;
+				bool filled_now = dilate_transferred_texel(tx, cur_valid, x, y);
+				newly[idx] = filled_now;
+				if (filled_now) any_filled = true;
 			}
 		}
 
 		if (!any_filled) break;
 		for (sz i = 0; i < count; i++)
 		{
-			if (!cur_valid[i] && next_valid[i])
-			{
-				if (tx.has_normal) tx.tangent_normal[i] = tmp_norm[i];
-				if (tx.has_height) tx.transfer_height[i] = tmp_height[i];
-				cur_valid[i] = true;
-			}
+			if (newly[i]) cur_valid[i] = true;
 		}
 	}
 }
@@ -1109,7 +1055,6 @@ fn void dilate_transferred_maps(
 fn void? transfer_into_maps_internal(
 	BakedMaps* maps,
 	TransferredMaps* tx,
-	mesh::TriMesh* low_tri,
 	mesh::PolyMesh* high_poly,
 	BakeTransferOptions opts,
 	bool[] active_mask,
@@ -1172,45 +1117,14 @@ fn void? transfer_into_maps_internal(
 	}
 	defer if (high_to_low_rid.len > 0) alloc::free(allocator, high_to_low_rid);
 
-	if (num_threads <= 1)
-	{
-		TransferWorkerCtx ctx = {
-			.maps = maps,
-			.transfer = tx,
-			.high = &high,
-			.extra_occ_bvh = has_extra_occ ? extra_occ.bvh : null,
-			.active_mask = active_mask,
-			.texel_regions = texel_regions,
-			.high_to_low_rid = high_to_low_rid,
-			.use_tag_filter = use_tag_filter,
-			.bake_normal = r.bake_normal,
-			.bake_ao = r.bake_ao,
-			.bake_curvature = r.bake_curvature,
-			.bake_height = r.bake_height,
-			.distance = distance,
-			.cage_offset = cage_offset,
-			.eps_back = eps_back,
-			.ao_samples = ao_samples,
-			.ao_radius = ao_radius,
-			.ao_bias = ao_bias,
-			.y_start = 0,
-			.y_end = maps.height,
-		};
-		transfer_scanline_band(&ctx);
-		return;
-	}
-
 	@pool()
 	{
-		uint worker_count = num_threads - 1;
-		Thread[] workers = alloc::new_array(tmem, Thread, (sz)worker_count);
-		bool[] launched = alloc::new_array(tmem, bool, (sz)worker_count);
 		TransferWorkerCtx[] ctxs = alloc::new_array(tmem, TransferWorkerCtx, (sz)num_threads);
-
 		for (uint ti = 0; ti < num_threads; ti++)
 		{
-			uint y0 = (uint)(((ulong)ti * (ulong)maps.height) / (ulong)num_threads);
-			uint y1 = (uint)(((ulong)(ti + 1) * (ulong)maps.height) / (ulong)num_threads);
+			uint y0;
+			uint y1;
+			compute_band_range(ti, num_threads, maps.height, &y0, &y1);
 			ctxs[ti] = {
 				.maps = maps,
 				.transfer = tx,
@@ -1234,25 +1148,7 @@ fn void? transfer_into_maps_internal(
 				.y_end = y1,
 			};
 		}
-
-		for (uint wi = 0; wi < worker_count; wi++)
-		{
-			if (catch err = workers[wi].create(&transfer_worker_entry, &ctxs[wi]))
-			{
-				transfer_scanline_band(&ctxs[wi]);
-			}
-			else
-			{
-				launched[wi] = true;
-			}
-		}
-
-		transfer_scanline_band(&ctxs[worker_count]);
-
-		for (uint wi = 0; wi < worker_count; wi++)
-		{
-			if (launched[wi]) (void)workers[wi].join();
-		}
+		run_worker_bands(ctxs.ptr, TransferWorkerCtx::size, ctxs.len, &transfer_worker_run);
 	};
 }
 
@@ -1271,7 +1167,6 @@ fn void? transfer_into_maps_internal(
  @param opts : "Search distance, cage offset, map toggles, tag matching, AO, and dilation options"
  @param [&inout] allocator : "Owner allocator for returned `TransferredMaps`"
  @param [in] low_poly : "Optional source `PolyMesh` providing `RegionId` face tags for `match_tags`"
- @param [in] low_tri_regions : "Optional per-triangle `RegionId` slice for `low_tri` when `low_poly` is null"
  @param [in] occluder_scene : "Optional scene providing cross-part occluders for AO (excludes `ignore_part_idx`)"
  @param ignore_part_idx : "Part index excluded from `occluder_scene` (`-1` keeps all parts)"
  @param assume_undilated : "True when `maps.valid` reflects strictly rasterized UV coverage without prior dilation"
@@ -1288,7 +1183,6 @@ fn TransferredMaps? apply_bake_transfer(
 	BakeTransferOptions opts = default_bake_transfer_options(),
 	Allocator allocator = mem,
 	mesh::PolyMesh* low_poly = null,
-	mesh::RegionId[] low_tri_regions = {},
 	mesh::Scene* occluder_scene = null,
 	sz ignore_part_idx = -1,
 	bool assume_undilated = false,
@@ -1296,6 +1190,7 @@ fn TransferredMaps? apply_bake_transfer(
 	mesh::MatId material_filter = 0)
 {
 	if (maps == null || low_tri == null || high_poly == null) return BAKE_INVALID_ARGS~;
+	if (high_poly.verts.len() == 0 || high_poly.faces.len() == 0) return BAKE_INVALID_ARGS~;
 	if (maps.width == 0 || maps.height == 0) return BAKE_INVALID_ARGS~;
 	sz count = (sz)maps.width * (sz)maps.height;
 	if (maps.valid.len < count || maps.position.len < count || maps.normal.len < count || maps.tangent.len < count)
@@ -1312,23 +1207,20 @@ fn TransferredMaps? apply_bake_transfer(
 
 	TransferredMaps tx;
 	tx.init(maps.width, maps.height, r.bake_normal, r.bake_height, allocator);
-	tx.transfer_hash = compute_transfer_hash(high_poly, r, low_poly);
-	defer (catch err) tx.free();
+	defer catch tx.free();
 
 	sz tri_count = low_tri.indices.len() / 3;
-	mesh::RegionId[] owned_tri_regions;
-	mesh::RegionId[] tri_regs = low_tri_regions;
-	if (r.match_tags && tri_regs.len == 0 && low_poly != null && low_poly.region_names.len() > 0)
+	mesh::RegionId[] tri_regs;
+	if (r.match_tags && low_poly != null && low_poly.region_names.len() > 0 && high_poly.region_names.len() > 0)
 	{
-		owned_tri_regions = build_low_tri_regions(low_poly, tri_count, allocator);
-		tri_regs = owned_tri_regions;
+		tri_regs = build_low_tri_regions(low_poly, tri_count, allocator);
 	}
-	defer if (owned_tri_regions.len > 0) alloc::free(allocator, owned_tri_regions);
+	defer if (tri_regs.len > 0) alloc::free(allocator, tri_regs);
 
 	bool[] active_mask = alloc::new_array(allocator, bool, count);
 	defer alloc::free(allocator, active_mask);
 	mesh::RegionId[] texel_regions;
-	if (r.match_tags && tri_regs.len >= tri_count && high_poly.region_names.len() > 0)
+	if (tri_regs.len >= tri_count)
 	{
 		texel_regions = alloc::new_array(allocator, mesh::RegionId, count);
 	}
@@ -1341,26 +1233,21 @@ fn TransferredMaps? apply_bake_transfer(
 			low_tri, tri_regs, 0, tri_count, maps.width, maps.height, filter_material, material_filter, active_mask, texel_regions);
 		if (assume_undilated)
 		{
-			for (sz i = 0; i < count; i++) active_mask[i] = maps.valid[i];
+			active_mask[..] = maps.valid[:count];
 		}
 		else
 		{
-			for (sz i = 0; i < count; i++)
-			{
-				active_mask[i] = active_mask[i] && maps.valid[i];
-				maps.valid[i] = active_mask[i];
-			}
+			for (sz i = 0; i < count; i++) active_mask[i] = active_mask[i] && maps.valid[i];
 		}
 	}
 	else
 	{
-		mem::copy(active_mask.ptr, maps.valid.ptr, count);
+		active_mask[..] = maps.valid[:count];
 	}
 
 	transfer_into_maps_internal(
 		maps,
 		&tx,
-		low_tri,
 		high_poly,
 		r,
 		active_mask,
@@ -1369,6 +1256,12 @@ fn TransferredMaps? apply_bake_transfer(
 		occluder_scene,
 		ignore_part_idx,
 		allocator)!;
+
+	// Strip prior gutter dilation from `maps.valid` only after transfer succeeds so errors never mutate caller state.
+	if (need_raster && !assume_undilated)
+	{
+		maps.valid[:count] = active_mask[..];
+	}
 
 	uint gutter_px = r.no_dilation ? 0 : (r.gutter_px == 0 ? DEFAULT_GUTTER_PX : r.gutter_px);
 	if (gutter_px > 0)
@@ -1435,7 +1328,7 @@ fn BakeTransferResult? bake_transfer(
 	if (r_tx.bake_ao) base_opts.disable_ao = true;
 
 	BakedMaps maps = bake_geometry_maps(work_low, &low_tri, null, base_opts, allocator)!;
-	defer (catch err) maps.free();
+	defer catch maps.free();
 
 	TransferredMaps tx = apply_bake_transfer(
 		&maps,
@@ -1447,7 +1340,6 @@ fn BakeTransferResult? bake_transfer(
 		assume_undilated: true)!;
 
 	return {
-		.allocator = allocator,
 		.maps = maps,
 		.transfer = tx,
 	};

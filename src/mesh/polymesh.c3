@@ -50,33 +50,28 @@ enum PivotMode : char
 }
 
 <* Authored physics collider shape emitted during `.glb` export (`NONE` = omit). *>
-enum ColliderMode : char
+enum ColliderMode : char (String label_str)
 {
-	NONE,
-	BOX,
-	SPHERE,
-	CAPSULE,
-	CONVEX,
-	MESH,
+	NONE    { "none" },
+	BOX     { "box" },
+	SPHERE  { "sphere" },
+	CAPSULE { "capsule" },
+	CONVEX  { "convex" },
+	MESH    { "mesh" },
 }
 
 <*
  Parse a collider mode name (ASCII case-insensitive): `none`, `box`, `sphere`, `capsule`,
  `convex` / `quickhull` / `hull`, or `mesh`.
 
- @param name : "Mode name string"
+ @param [in] name : "Mode name string"
 
  @return "Parsed `ColliderMode`"
  @return? INVALID_COLLIDER_MODE
 *>
 fn ColliderMode? parse_collider_mode(String name) => @pool()
 {
-	char[] lower = alloc::new_array(tmem, char, name.len);
-	foreach (i, ch : name)
-	{
-		lower[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
-	}
-	switch ((String)lower)
+	switch (name.to_lower_tcopy())
 	{
 		case "none": return NONE;
 		case "box": return BOX;
@@ -98,18 +93,7 @@ fn ColliderMode? parse_collider_mode(String name) => @pool()
 
  @return "Canonical lowercase label"
 *>
-fn String ColliderMode.label(self)
-{
-	switch (self)
-	{
-		case NONE: return "none";
-		case BOX: return "box";
-		case SPHERE: return "sphere";
-		case CAPSULE: return "capsule";
-		case CONVEX: return "convex";
-		case MESH: return "mesh";
-	}
-}
+fn String ColliderMode.label(self) => self.label_str;
 
 <* Per-face normal shading override (`INHERIT` uses `PolyMesh.smooth_shading` / `smooth_angle_deg`). *>
 enum FaceSmoothMode : char
@@ -221,6 +205,24 @@ fn void NodeExtras.free(&self)
 }
 
 <*
+ Remove all key-value entries from `self` while keeping allocated capacity.
+
+ @param [&inout] self : "Extras map to clear"
+*>
+fn void NodeExtras.clear(&self)
+{
+	if (self.allocator != null)
+	{
+		foreach (&e : self.entries)
+		{
+			if (e.key.len > 0) alloc::free(self.allocator, e.key);
+			if (e.json_val.len > 0) alloc::free(self.allocator, e.json_val);
+		}
+	}
+	self.entries.clear();
+}
+
+<*
  Return true when `self` holds no key-value entries.
 
  @param [&in] self : "Extras map to inspect"
@@ -245,8 +247,9 @@ fn void NodeExtras.set(&self, String key, String json_val)
 	{
 		if (e.key == key)
 		{
+			String copied = json_val.copy(self.allocator);
 			if (e.json_val.len > 0) alloc::free(self.allocator, e.json_val);
-			e.json_val = json_val.copy(self.allocator);
+			e.json_val = copied;
 			return;
 		}
 	}
@@ -265,6 +268,7 @@ fn void NodeExtras.set(&self, String key, String json_val)
 *>
 fn void NodeExtras.merge_from(&self, NodeExtras* other)
 {
+	if (self == other) return;
 	foreach (&e : other.entries)
 	{
 		self.set(e.key, e.json_val);
@@ -346,7 +350,7 @@ struct TriMesh
 	List {Vec3f} positions;      // vertex positions in Y-up meters
 	List {Vec3f} normals;        // unit vertex normals
 	List {Vec2f} uvs;            // optional vertex UVs (empty if source had no UVs)
-	List {Vec4f} tangents;       // optional vertex tangents (populated in Phase 3)
+	List {Vec4f} tangents;       // optional vertex tangents { tx, ty, tz, sign } populated by compute_tangents
 	List {uint} indices;         // triangle indices (`3 * tri_count`)
 	List {MatId} tri_materials;  // material id per triangle (`tri_count`)
 }
@@ -369,6 +373,40 @@ fn void PolyMesh.init(&self, Allocator allocator)
 	self.edge_creases.init(allocator, 4);
 	self.smooth_shading = true;
 	self.smooth_angle_deg = 35.0f;
+}
+
+<*
+ Copy mesh-level metadata (`smooth_shading`, `smooth_angle_deg`, `pivot`, `collider`,
+ `extras`, and `region_names`) from `src` onto `self`.
+
+ @param [&inout] self : "Destination mesh"
+ @param [&in] src : "Source mesh"
+ @require self.allocator != null : "Destination PolyMesh not initialized"
+*>
+fn void PolyMesh.copy_meta_from(&self, PolyMesh* src)
+{
+	if (self == src) return;
+	self.smooth_shading = src.smooth_shading;
+	self.smooth_angle_deg = src.smooth_angle_deg;
+	self.pivot = src.pivot;
+	self.collider = src.collider;
+	self.extras.clear();
+	self.extras.merge_from(&src.extras);
+	self.copy_regions_from(src);
+}
+
+<*
+ Initialize an empty `PolyMesh` backed by `allocator` with mesh-level metadata copied from `src`.
+
+ @param [&inout] self : "Mesh to initialize"
+ @param [&in] src : "Source mesh providing metadata"
+ @param [&inout] allocator : "Allocator for mesh buffers"
+ @require self != src : "Cannot initialize a mesh from itself"
+*>
+fn void PolyMesh.init_like(&self, PolyMesh* src, Allocator allocator = mem)
+{
+	self.init(allocator);
+	self.copy_meta_from(src);
 }
 
 <*
@@ -423,17 +461,11 @@ fn void PolyMesh.clear(&self)
 fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
 {
 	PolyMesh copy;
-	copy.init(allocator);
+	copy.init_like(self, allocator);
 	copy.verts.push_all(self.verts.array_view());
 	copy.face_verts.push_all(self.face_verts.array_view());
 	copy.faces.push_all(self.faces.array_view());
 	copy.uvs.push_all(self.uvs.array_view());
-	copy.smooth_shading = self.smooth_shading;
-	copy.smooth_angle_deg = self.smooth_angle_deg;
-	copy.pivot = self.pivot;
-	copy.collider = self.collider;
-	copy.extras.merge_from(&self.extras);
-	copy.copy_regions_from(self);
 	self.edge_creases.@each_entry(; entry)
 	{
 		copy.edge_creases[entry.key] = entry.value;
@@ -441,12 +473,16 @@ fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
 	return copy;
 }
 
-fn ulong poly_edge_key(uint a, uint b) @local @inline
+<* Pack an undirected vertex-index pair into a canonical 64-bit key `(min << 32) | max`. *>
+fn ulong undirected_edge_key(uint a, uint b) @private @inline
 {
 	uint lo = a < b ? a : b;
 	uint hi = a < b ? b : a;
 	return ((ulong)lo << 32) | (ulong)hi;
 }
+
+<* Pack a directed half-edge `(a -> b)` into a 64-bit key `(a << 32) | b`. *>
+fn ulong directed_edge_key(uint a, uint b) @private @inline => ((ulong)a << 32) | (ulong)b;
 
 <*
  Set the undirected edge crease weight between vertices `a` and `b`, clamped to `[0, 1]`.
@@ -461,7 +497,7 @@ fn void PolyMesh.set_edge_crease(&self, uint a, uint b, double weight)
 {
 	if (a == b || a >= self.verts.len() || b >= self.verts.len()) return;
 	double w = math::is_nan(weight) ? 0.0 : math::clamp(weight, 0.0, 1.0);
-	ulong key = poly_edge_key(a, b);
+	ulong key = undirected_edge_key(a, b);
 	if (w <= 0.0)
 	{
 		(void)self.edge_creases.remove(key);
@@ -483,7 +519,7 @@ fn double PolyMesh.edge_crease(&self, uint a, uint b)
 {
 	if (a == b || a >= self.verts.len() || b >= self.verts.len()) return 0.0;
 	if (self.edge_creases.len() == 0) return 0.0;
-	if (try found = self.edge_creases.get_ref(poly_edge_key(a, b))) return *found;
+	if (try found = self.edge_creases.get_ref(undirected_edge_key(a, b))) return *found;
 	return 0.0;
 }
 
@@ -604,6 +640,32 @@ fn double PolyMesh.face_area(&self, sz face_idx)
 		sum += e1.cross(e2);
 	}
 	return 0.5 * std::math::sqrt(sum.dot(sum));
+}
+
+<*
+ Compute the signed enclosed volume of `self` in cubic meters via fan-triangulated tetrahedra
+ from the origin (positive for closed outward-wound meshes).
+
+ @param [&in] self : "Mesh to measure"
+
+ @return "Signed volume in cubic meters"
+*>
+fn double PolyMesh.signed_volume(&self)
+{
+	double vol6 = 0.0;
+	for (sz fi = 0; fi < self.faces.len(); fi++)
+	{
+		uint[] loop = self.face_indices(fi);
+		if (loop.len < 3) continue;
+		Vec3d v0 = self.verts[loop[0]];
+		for (sz k = 1; k + 1 < loop.len; k++)
+		{
+			Vec3d v1 = self.verts[loop[k]];
+			Vec3d v2 = self.verts[loop[k + 1]];
+			vol6 += v0.dot(v1.cross(v2));
+		}
+	}
+	return vol6 / 6.0;
 }
 
 <*
@@ -823,10 +885,8 @@ fn void PolyMesh.set_uv_weight(&self, float weight, sz[] faces = {})
 fn RegionId PolyMesh.intern_region(&self, String name)
 {
 	if (name.len == 0) return 0;
-	foreach (i, existing : self.region_names)
-	{
-		if (existing == name) return (RegionId)(i + 1);
-	}
+	RegionId existing = self.find_region(name);
+	if (existing != 0) return existing;
 	if (self.region_names.len() >= MAX_REGION_TAGS) return 0;
 	self.region_names.push(name.copy(self.allocator));
 	return (RegionId)self.region_names.len();
@@ -963,16 +1023,21 @@ fn void PolyMesh.transform(&self, Mat4d m)
 fn void PolyMesh.append(&self, PolyMesh* other)
 {
 	if (other.verts.len() == 0 || other.faces.len() == 0) return;
+	if (self == other)
+	{
+		PolyMesh tmp = other.clone(self.allocator != null ? self.allocator : mem);
+		defer tmp.free();
+		self.append(&tmp);
+		return;
+	}
+
 	uint base_vert = (uint)self.verts.len();
 	bool self_has_uv = self.uvs.len() == self.face_verts.len() && self.face_verts.len() > 0;
 	bool other_has_uv = other.uvs.len() == other.face_verts.len() && other.face_verts.len() > 0;
 
 	// Only preserve UVs when every part carries them; partial UVs are dropped until unwrap.
-	if (self_has_uv != other_has_uv && self.face_verts.len() > 0)
-	{
-		self.uvs.clear();
-		self_has_uv = false;
-	}
+	bool keep_uv = other_has_uv && (self.face_verts.len() == 0 || self_has_uv);
+	if (!keep_uv || self.face_verts.len() == 0) self.uvs.clear();
 
 	self.verts.push_all(other.verts.array_view());
 	foreach (f : other.faces)
@@ -981,7 +1046,7 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 		for (sz i = 0; i < f.count; i++)
 		{
 			self.face_verts.push(other.face_verts[f.start + i] + base_vert);
-			if (other_has_uv && (self_has_uv || start == 0))
+			if (keep_uv)
 			{
 				self.uvs.push(other.uvs[f.start + i]);
 			}
@@ -989,7 +1054,7 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 		FaceSmoothMode sm;
 		float sa;
 		other.resolve_face_shading(f, self.smooth_shading, self.smooth_angle_deg, &sm, &sa);
-		RegionId rid = self == other ? f.region_id : self.remap_region_from(other, f.region_id);
+		RegionId rid = self.remap_region_from(other, f.region_id);
 		self.faces.push({
 			.start = start,
 			.count = f.count,
@@ -1000,23 +1065,50 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 			.region_id = rid,
 		});
 	}
-	if (self != other)
+	other.edge_creases.@each_entry(; entry)
 	{
-		other.edge_creases.@each_entry(; entry)
-		{
-			uint a = (uint)(entry.key >> 32);
-			uint b = (uint)entry.key;
-			self.set_edge_crease(a + base_vert, b + base_vert, entry.value);
-		};
-	}
+		uint a = (uint)(entry.key >> 32);
+		uint b = (uint)entry.key;
+		self.set_edge_crease(a + base_vert, b + base_vert, entry.value);
+	};
 }
 
+<* Hash a 3D integer grid cell coordinate into a 64-bit spatial-bucket key. *>
 fn ulong cell_hash_key(long ix, long iy, long iz) @private @inline
 {
 	ulong hx = (ulong)ix * 73856093;
 	ulong hy = (ulong)iy * 19349663;
 	ulong hz = (ulong)iz * 83492791;
 	return kmath::splitmix64(hx ^ hy ^ hz);
+}
+
+fn uint? find_weld_match(
+	Vec3d p,
+	long cx,
+	long cy,
+	long cz,
+	double eps_sq,
+	HashMap {ulong, sz}* cell_head,
+	Vec3d[] new_verts,
+	sz[] vert_next) @local
+{
+	for (long dx = -1; dx <= 1; dx++)
+	{
+		for (long dy = -1; dy <= 1; dy++)
+		{
+			for (long dz = -1; dz <= 1; dz++)
+			{
+				sz? head = cell_head.get(cell_hash_key(cx + dx, cy + dy, cz + dz));
+				if (catch head) continue;
+				for (sz cur = head; cur >= 0; cur = vert_next[cur])
+				{
+					Vec3d diff = p - new_verts[cur];
+					if (diff.dot(diff) <= eps_sq) return (uint)cur;
+				}
+			}
+		}
+	}
+	return NOT_FOUND~;
 }
 
 <*
@@ -1033,7 +1125,7 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 	List {Vec3d} new_verts;
 	new_verts.tinit(self.verts.len());
 
-	// Spatial hash bucket: map quantized cell -> index into `bucket_heads`.
+	// Spatial hash bucket: map quantized cell -> head index in `vert_next`.
 	HashMap {ulong, sz} cell_head;
 	cell_head.tinit(self.verts.len() * 2 + 16);
 	List {sz} vert_next;
@@ -1048,47 +1140,18 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 		long cy = (long)std::math::floor(p.y * inv_eps);
 		long cz = (long)std::math::floor(p.z * inv_eps);
 
-		uint found_idx = (uint)new_verts.len();
-		bool matched = false;
-
-		for (long dx = -1; dx <= 1 && !matched; dx++)
+		if (try matched = find_weld_match(p, cx, cy, cz, eps_sq, &cell_head, new_verts.array_view(), vert_next.array_view()))
 		{
-			for (long dy = -1; dy <= 1 && !matched; dy++)
-			{
-				for (long dz = -1; dz <= 1 && !matched; dz++)
-				{
-					ulong key = cell_hash_key(cx + dx, cy + dy, cz + dz);
-					if (try head = cell_head[key])
-					{
-						sz cur = head;
-						while (cur >= 0)
-						{
-							Vec3d q = new_verts[cur];
-							Vec3d diff = p - q;
-							if (diff.dot(diff) <= eps_sq)
-							{
-								found_idx = (uint)cur;
-								matched = true;
-								break;
-							}
-							cur = vert_next[cur];
-						}
-					}
-				}
-			}
+			remap[vi] = matched;
+			continue;
 		}
-
-		if (!matched)
-		{
-			ulong key = cell_hash_key(cx, cy, cz);
-			sz prev = cell_head[key] ?? -1;
-			sz idx = new_verts.len();
-			new_verts.push(p);
-			vert_next.push(prev);
-			cell_head[key] = idx;
-			found_idx = (uint)idx;
-		}
-		remap[vi] = found_idx;
+		ulong key = cell_hash_key(cx, cy, cz);
+		sz prev = cell_head[key] ?? -1;
+		sz idx = new_verts.len();
+		new_verts.push(p);
+		vert_next.push(prev);
+		cell_head[key] = idx;
+		remap[vi] = (uint)idx;
 	}
 
 	HashMap {ulong, double} remapped_creases;
@@ -1106,7 +1169,7 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 				uint b = remap[old_b];
 				if (a != b)
 				{
-					ulong key = poly_edge_key(a, b);
+					ulong key = undirected_edge_key(a, b);
 					if (try existing = remapped_creases.get_ref(key))
 					{
 						if (entry.value > *existing) *existing = entry.value;
@@ -1301,16 +1364,9 @@ fn Vec3d triangulate_creased_corner_normal(
 	{
 		if (!fan.in_comp[ci]) continue;
 		sz adj_fi = face_corner_face[fan.slots[ci]];
-		bool seen = false;
-		foreach (sf : fan.seen_faces)
-		{
-			if (sf == adj_fi) { seen = true; break; }
-		}
-		if (!seen)
-		{
-			fan.seen_faces.push(adj_fi);
-			acc += fnormals[adj_fi];
-		}
+		if (fan.seen_faces.contains(adj_fi)) continue;
+		fan.seen_faces.push(adj_fi);
+		acc += fnormals[adj_fi];
 	}
 	Vec3d smoothed = kmath::vec3d_safe_norm(acc);
 	return smoothed.dot(smoothed) > 0.5 ? smoothed : fallback_n;

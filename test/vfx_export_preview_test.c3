@@ -418,6 +418,7 @@ fn void test_vfx_glb_export_animations_pointers_and_extras()
 				if (ch.target.path == gltf::AnimationProperty.POINTER)
 				{
 					gltf::PointerTarget pt = stream.gltf.resolve_pointer(ch.target.pointer);
+					defer pt.free();
 					assert(pt.category == gltf::PointerCategory.MATERIAL || pt.category == gltf::PointerCategory.TEXTURE_TRANSFORM,
 						"Pointer must resolve cleanly as MATERIAL or TEXTURE_TRANSFORM");
 				}

@@ -78,16 +78,35 @@ struct CoplEdgeBal @local
 	uint rev;
 }
 
-fn ulong copl_edge_key(uint a, uint b) @local @inline
+enum CoplRegionState : char @local
 {
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
+	DIRTY,
+	SIMPLIFIED,
+	VERBATIM,
+	FAILED,
 }
 
-fn ulong copl_dir_edge_key(uint a, uint b) @local @inline
+struct CoplRegion @local
 {
-	return ((ulong)a << 32) | (ulong)b;
+	CoplSpan faces_span;
+	CoplSpan out_span;
+	MatId material;
+	FaceSmoothMode smooth_mode;
+	float smooth_angle_deg;
+	float uv_weight;
+	RegionId region_id;
+	CoplRegionState state;
+}
+
+struct CoplMeshData @local
+{
+	Vec3d[] fnormals;
+	double[] fareas;
+	Vec3d[] fcentroids;
+	bool[] fvalid;
+	bool[] vert_pinned;
+	List {CoplEdge} edges;
+	sz[] he_twin_face;
 }
 
 fn Vec2d copl_project(CoplFrame f, Vec3d p) @local @inline
@@ -96,16 +115,23 @@ fn Vec2d copl_project(CoplFrame f, Vec3d p) @local @inline
 	return { d.dot(f.u_axis), d.dot(f.v_axis) };
 }
 
-fn double copl_ring_area2(Vec2d[] pts) @local
+fn void copl_sift_down(sz[] order, double[] areas, sz start, sz limit) @local
 {
-	if (pts.len < 3) return 0.0;
-	double area2 = 0.0;
-	sz n = pts.len;
-	for (sz i = 0; i < n; i++)
+	sz root = start;
+	while (true)
 	{
-		area2 += pts[i].cross(pts[(i + 1) % n]);
+		sz child = root * 2 + 1;
+		if (child >= limit) break;
+		if (child + 1 < limit && areas[order[child + 1]] < areas[order[child]])
+		{
+			child++;
+		}
+		if (areas[order[child]] >= areas[order[root]]) break;
+		sz tmp = order[root];
+		order[root] = order[child];
+		order[child] = tmp;
+		root = child;
 	}
-	return area2;
 }
 
 // Sort face indices by descending area so each coplanar region anchors on its best-conditioned face.
@@ -114,31 +140,10 @@ fn void copl_sort_faces_by_area_desc(sz[] order, double[] areas) @local
 	sz n = order.len;
 	if (n < 2) return;
 
-	// Build min-heap by area so popping places largest areas at the front after reversal,
-	// or build max-heap with inverted comparator so smallest ends up at the back.
+	// Build min-heap by area so popping places smallest areas at the back (descending order).
 	for (sz start = n / 2 - 1; start >= 0; start--)
 	{
-		sz root = start;
-		while (true)
-		{
-			sz child = root * 2 + 1;
-			if (child >= n) break;
-			if (child + 1 < n && areas[order[child + 1]] < areas[order[child]])
-			{
-				child++;
-			}
-			if (areas[order[child]] < areas[order[root]])
-			{
-				sz tmp = order[root];
-				order[root] = order[child];
-				order[child] = tmp;
-				root = child;
-			}
-			else
-			{
-				break;
-			}
-		}
+		copl_sift_down(order, areas, start, n);
 	}
 
 	for (sz end = n - 1; end > 0; end--)
@@ -146,28 +151,7 @@ fn void copl_sort_faces_by_area_desc(sz[] order, double[] areas) @local
 		sz tmp = order[0];
 		order[0] = order[end];
 		order[end] = tmp;
-
-		sz root = 0;
-		while (true)
-		{
-			sz child = root * 2 + 1;
-			if (child >= end) break;
-			if (child + 1 < end && areas[order[child + 1]] < areas[order[child]])
-			{
-				child++;
-			}
-			if (areas[order[child]] < areas[order[root]])
-			{
-				sz t = order[root];
-				order[root] = order[child];
-				order[child] = t;
-				root = child;
-			}
-			else
-			{
-				break;
-			}
-		}
+		copl_sift_down(order, areas, 0, end);
 	}
 }
 
@@ -194,9 +178,8 @@ fn void copl_simplify_open_chain(
 	stack.clear();
 	stack.push({ .start = 0, .count = chain.len - 1 });
 
-	while (stack.len() > 0)
+	while (try seg = stack.pop())
 	{
-		CoplSpan seg = stack.pop()!!;
 		sz lo = seg.start;
 		sz hi = seg.count;
 		if (hi - lo < 2) continue;
@@ -258,7 +241,7 @@ fn void copl_simplify_open_chain(
 
 		if (monotone && max_dist <= COPL_COLLINEAR_TOL * seg_len)
 		{
-			ulong key = copl_edge_key(chain[lo], chain[hi]);
+			ulong key = undirected_edge_key(chain[lo], chain[hi]);
 			if (!used_edges.has_key(key))
 			{
 				(*used_edges)[key] = true;
@@ -340,7 +323,7 @@ fn void copl_mark_collinear_verts(
 
 	foreach (bi, e : bedges)
 	{
-		used_edges[copl_edge_key(e.a, e.b)] = true;
+		used_edges[undirected_edge_key(e.a, e.b)] = true;
 		if (bdeg[e.a] == 0) { v_be0[e.a] = bi; }
 		else if (bdeg[e.a] == 1) { v_be1[e.a] = bi; }
 		bdeg[e.a]++;
@@ -1013,9 +996,8 @@ fn sz copl_find_convex_fan_apex(PolyMesh* m, uint[] loop, Vec2d[] pts, double ar
 	if (math::abs(total_turn - 2.0 * math::PI) > 0.1) return n;
 
 	// Search for an apex whose fan triangles are all strictly positive in 2D and 3D.
-	for (sz apex = 0; apex < n; apex++)
+	for APEX: (sz apex = 0; apex < n; apex++)
 	{
-		bool ok = true;
 		double fan_area2 = 0.0;
 		Vec2d p0 = pts[apex];
 		Vec3d v0 = m.verts[loop[apex]];
@@ -1025,22 +1007,14 @@ fn sz copl_find_convex_fan_apex(PolyMesh* m, uint[] loop, Vec2d[] pts, double ar
 			sz i1 = (apex + k) % n;
 			sz i2 = (apex + k + 1) % n;
 			double tri2 = kmath::orient2d(p0, pts[i1], pts[i2]);
-			if (tri2 <= COPL_EAR_MIN_AREA2)
-			{
-				ok = false;
-				break;
-			}
+			if (tri2 <= COPL_EAR_MIN_AREA2) continue APEX;
 			Vec3d e1 = m.verts[loop[i1]] - v0;
 			Vec3d e2 = m.verts[loop[i2]] - v0;
-			if (0.5 * e1.cross(e2).length() < MIN_FACE_AREA)
-			{
-				ok = false;
-				break;
-			}
+			if (0.5 * e1.cross(e2).length() < MIN_FACE_AREA) continue APEX;
 			fan_area2 += tri2;
 		}
 
-		if (ok && math::abs(fan_area2 - area2) <= 1e-5 * area2)
+		if (math::abs(fan_area2 - area2) <= 1e-5 * area2)
 		{
 			return apex;
 		}
@@ -1074,17 +1048,31 @@ fn bool copl_chain_boundary_loops(
 	List {uint} local_verts;
 	local_verts.tinit(n_he);
 
-	foreach (he : bhes)
+	sz[] he_from = alloc::new_array(tmem, sz, n_he);
+	sz[] he_to = alloc::new_array(tmem, sz, n_he);
+	foreach (i, he : bhes)
 	{
-		if (!vmap.has_key(he.a))
+		if (try la = vmap[he.a])
 		{
-			vmap[he.a] = local_verts.len();
-			local_verts.push(he.a);
+			he_from[i] = la;
 		}
-		if (!vmap.has_key(he.b))
+		else
 		{
-			vmap[he.b] = local_verts.len();
+			sz idx = local_verts.len();
+			vmap[he.a] = idx;
+			local_verts.push(he.a);
+			he_from[i] = idx;
+		}
+		if (try lb = vmap[he.b])
+		{
+			he_to[i] = lb;
+		}
+		else
+		{
+			sz idx = local_verts.len();
+			vmap[he.b] = idx;
 			local_verts.push(he.b);
+			he_to[i] = idx;
 		}
 	}
 
@@ -1098,10 +1086,10 @@ fn bool copl_chain_boundary_loops(
 	Vec2d[] lv_pos = alloc::new_array(tmem, Vec2d, n_lv);
 	for (sz i = 0; i < n_lv; i++) lv_pos[i] = copl_project(frame, m.verts[local_verts[i]]);
 
-	foreach (i, he : bhes)
+	for (sz i = 0; i < n_he; i++)
 	{
-		sz la = vmap[he.a]!!;
-		sz lb = vmap[he.b]!!;
+		sz la = he_from[i];
+		sz lb = he_to[i];
 		he_next[i] = out_head[la];
 		out_head[la] = i;
 		out_deg[la]++;
@@ -1135,8 +1123,8 @@ fn bool copl_chain_boundary_loops(
 			guard++;
 			uint prev_v = bhes[cur_he].a;
 			uint cur_v = bhes[cur_he].b;
-			sz l_prev = vmap[prev_v]!!;
-			sz l_cur = vmap[cur_v]!!;
+			sz l_prev = he_from[cur_he];
+			sz l_cur = he_to[cur_he];
 
 			sz best_he = -1;
 			if (out_deg[l_cur] == 1)
@@ -1159,7 +1147,7 @@ fn bool copl_chain_boundary_loops(
 					bool avail = !used[cand] || (cur_v == start_u && cand == start_he);
 					if (avail)
 					{
-						sz l_next = vmap[bhes[cand].b]!!;
+						sz l_next = he_to[cand];
 						Vec2d out_d = lv_pos[l_next] - lv_pos[l_cur];
 						double out_ang = math::atan2(out_d.y, out_d.x);
 						double cw = copl_cw_angle(back_ang, out_ang);
@@ -1235,7 +1223,7 @@ fn bool copl_verify_region_faces(
 			uint a = loop[k];
 			uint b = loop[(k + 1) % loop.len];
 			if (a == b) return false;
-			ulong key = copl_edge_key(a, b);
+			ulong key = undirected_edge_key(a, b);
 			CoplEdgeBal eb = bal[key] ?? {};
 			if (a < b) { eb.fwd++; } else { eb.rev++; }
 			bal[key] = eb;
@@ -1245,45 +1233,20 @@ fn bool copl_verify_region_faces(
 	if (math::abs(total_area - orig_area) > 1e-4 * math::max(1e-6, orig_area)) return false;
 
 	sz matched_boundary = 0;
-	bool topo_ok = true;
 	bal.@each(; ulong key, CoplEdgeBal eb)
 	{
-		if (topo_ok && !(eb.fwd == 1 && eb.rev == 1))
+		if (eb.fwd != 1 || eb.rev != 1)
 		{
-			if (eb.fwd == 1 && eb.rev == 0)
-			{
-				uint lo = (uint)(key >> 32);
-				uint hi = (uint)(key & 0xffffffff);
-				if (expected_bedges.has_key(copl_dir_edge_key(lo, hi)))
-				{
-					matched_boundary++;
-				}
-				else
-				{
-					topo_ok = false;
-				}
-			}
-			else if (eb.fwd == 0 && eb.rev == 1)
-			{
-				uint lo = (uint)(key >> 32);
-				uint hi = (uint)(key & 0xffffffff);
-				if (expected_bedges.has_key(copl_dir_edge_key(hi, lo)))
-				{
-					matched_boundary++;
-				}
-				else
-				{
-					topo_ok = false;
-				}
-			}
-			else
-			{
-				topo_ok = false;
-			}
+			if (eb.fwd + eb.rev != 1) return false;
+			uint lo = (uint)(key >> 32);
+			uint hi = (uint)(key & 0xffffffff);
+			ulong dkey = eb.fwd == 1 ? directed_edge_key(lo, hi) : directed_edge_key(hi, lo);
+			if (!expected_bedges.has_key(dkey)) return false;
+			matched_boundary++;
 		}
 	};
 
-	return topo_ok && matched_boundary == expected_bedge_count;
+	return matched_boundary == expected_bedge_count;
 }
 
 // Attempt to simplify one coplanar region into convex n-gons or minimal hole-bridged triangles.
@@ -1314,9 +1277,9 @@ fn bool copl_simplify_region(
 	Vec3d reg_n = kmath::vec3d_safe_norm(n_acc);
 	if (reg_n.dot(reg_n) < 0.5 || orig_area < MIN_FACE_AREA) return false;
 
-	Vec3d ref_v = math::abs(reg_n.y) < 0.9 ? (Vec3d){ 0.0, 1.0, 0.0 } : (Vec3d){ 1.0, 0.0, 0.0 };
-	Vec3d u_axis = kmath::vec3d_safe_norm(ref_v.cross(reg_n));
-	Vec3d v_axis = kmath::vec3d_safe_norm(reg_n.cross(u_axis));
+	Vec3d u_axis;
+	Vec3d v_axis;
+	kmath::orthonormal_basis_d(reg_n, &u_axis, &v_axis);
 	CoplFrame frame = {
 		.origin = c_acc / orig_area,
 		.u_axis = u_axis,
@@ -1384,7 +1347,7 @@ fn bool copl_simplify_region(
 		sz lcount = filt_verts.len() - lstart;
 		if (lcount < 3) return false;
 
-		double area2 = copl_ring_area2(filt_pts.array_view()[lstart:lcount]);
+		double area2 = poly_signed_area2(filt_pts.array_view()[lstart:lcount]);
 		if (math::abs(area2) <= 2.0 * MIN_FACE_AREA) return false;
 
 		sz li = loops.len();
@@ -1407,7 +1370,7 @@ fn bool copl_simplify_region(
 			uint a = fl[k];
 			uint b = fl[(k + 1) % lcount];
 			if (a == b) return false;
-			ulong dkey = copl_dir_edge_key(a, b);
+			ulong dkey = directed_edge_key(a, b);
 			if (expected_bedges.has_key(dkey)) return false;
 			expected_bedges[dkey] = 1;
 			expected_bedge_count++;
@@ -1545,50 +1508,34 @@ fn bool copl_simplify_region(
 	return true;
 }
 
-<*
- Simplify coplanar same-material connected face regions into clean convex n-gons or
- minimal hole-bridged triangles.
-
- Collapses interior Steiner vertices and global degree-2 collinear region-boundary chains
- while preserving watertightness, 2-manifoldness, sharp creases, per-face materials,
- and zero T-junctions. Falls back cleanly to original faces on any degenerate region.
-
- @param [&in] m : "Source polygonal mesh"
- @param normal_tol_deg : "Maximum angle in degrees between adjacent coplanar faces (>= 0)"
- @param [&inout] allocator : "Allocator for the returned mesh"
- @require math::is_finite(normal_tol_deg) && normal_tol_deg >= 0.0 : "Normal tolerance must be finite and non-negative"
-
- @return "Owned simplified mesh"
-*>
-fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocator allocator = mem) => @pool()
+// Precompute face normals, areas, centroids, validity, pinned non-manifold vertices, and half-edge twins.
+fn CoplMeshData copl_build_mesh_data(PolyMesh* m) @local
 {
 	sz nf = m.faces.len();
 	sz nv = m.verts.len();
-	if (nf <= 1 || nv == 0) return m.clone(allocator);
 
-	// Step 1: Precompute face normals, areas, centroids, validity, and clean manifold adjacency.
-	Vec3d[] fnormals = alloc::new_array(tmem, Vec3d, nf);
-	double[] fareas = alloc::new_array(tmem, double, nf);
-	Vec3d[] fcentroids = alloc::new_array(tmem, Vec3d, nf);
-	bool[] fvalid = alloc::new_array(tmem, bool, nf);
-	bool[] vert_pinned = alloc::new_array(tmem, bool, nv);
+	CoplMeshData md;
+	md.fnormals = alloc::new_array(tmem, Vec3d, nf);
+	md.fareas = alloc::new_array(tmem, double, nf);
+	md.fcentroids = alloc::new_array(tmem, Vec3d, nf);
+	md.fvalid = alloc::new_array(tmem, bool, nf);
+	md.vert_pinned = alloc::new_array(tmem, bool, nv);
+	md.edges.tinit(m.face_verts.len() / 2 + 16);
 
-	List {CoplEdge} edges;
-	edges.tinit(m.face_verts.len() / 2 + 16);
 	HashMap {ulong, sz} edge_map;
 	edge_map.tinit(m.face_verts.len() + 16);
 
 	for (sz fi = 0; fi < nf; fi++)
 	{
 		uint[] loop = m.face_indices(fi);
-		fnormals[fi] = m.face_normal(fi);
-		fareas[fi] = m.face_area(fi);
-		fcentroids[fi] = face_centroid(m, fi);
+		md.fnormals[fi] = m.face_normal(fi);
+		md.fareas[fi] = m.face_area(fi);
+		md.fcentroids[fi] = face_centroid(m, fi);
 
 		bool ok = loop.len >= 3
-			&& math::is_finite(fareas[fi])
-			&& fareas[fi] >= MIN_FACE_AREA
-			&& fnormals[fi].dot(fnormals[fi]) > 0.5;
+			&& math::is_finite(md.fareas[fi])
+			&& md.fareas[fi] >= MIN_FACE_AREA
+			&& md.fnormals[fi].dot(md.fnormals[fi]) > 0.5;
 
 		for (sz k = 0; k < loop.len; k++)
 		{
@@ -1599,10 +1546,10 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 				ok = false;
 				continue;
 			}
-			ulong key = copl_edge_key(a, b);
+			ulong key = undirected_edge_key(a, b);
 			if (try idx = edge_map[key])
 			{
-				CoplEdge* e = edges.get_ref(idx);
+				CoplEdge* e = md.edges.get_ref(idx);
 				if (a < b)
 				{
 					e.fwd_count++;
@@ -1616,11 +1563,11 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 			}
 			else
 			{
-				sz idx = edges.len();
+				sz idx = md.edges.len();
 				edge_map[key] = idx;
 				uint lo = a < b ? a : b;
 				uint hi = a < b ? b : a;
-				edges.push({
+				md.edges.push({
 					.lo = lo,
 					.hi = hi,
 					.fwd_face = a < b ? fi : -1,
@@ -1631,30 +1578,30 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 			}
 		}
 
-		fvalid[fi] = ok;
+		md.fvalid[fi] = ok;
 		if (!ok)
 		{
-			foreach (vi : loop) vert_pinned[vi] = true;
+			foreach (vi : loop) md.vert_pinned[vi] = true;
 		}
 	}
 
-	foreach (e : edges)
+	foreach (e : md.edges)
 	{
 		bool clean_interior = e.fwd_count == 1 && e.rev_count == 1 && e.fwd_face != e.rev_face;
 		bool clean_open = e.fwd_count + e.rev_count == 1;
 		if (!clean_interior && !clean_open)
 		{
-			vert_pinned[e.lo] = true;
-			vert_pinned[e.hi] = true;
+			md.vert_pinned[e.lo] = true;
+			md.vert_pinned[e.hi] = true;
 		}
 	}
 
-	sz[] he_twin_face = alloc::new_array(tmem, sz, m.face_verts.len());
-	foreach (&t : he_twin_face) *t = -1;
+	md.he_twin_face = alloc::new_array(tmem, sz, m.face_verts.len());
+	foreach (&t : md.he_twin_face) *t = -1;
 
 	for (sz fi = 0; fi < nf; fi++)
 	{
-		if (!fvalid[fi]) continue;
+		if (!md.fvalid[fi]) continue;
 		Face f = m.faces[fi];
 		uint[] loop = m.face_indices(fi);
 		for (sz k = 0; k < loop.len; k++)
@@ -1662,81 +1609,72 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 			uint a = loop[k];
 			uint b = loop[(k + 1) % loop.len];
 			if (a == b) continue;
-			sz ei = edge_map[copl_edge_key(a, b)]!!;
-			CoplEdge e = edges[ei];
+			sz? ei = edge_map[undirected_edge_key(a, b)];
+			if (catch ei) continue;
+			CoplEdge e = md.edges[ei];
 			if (e.fwd_count == 1 && e.rev_count == 1 && e.fwd_face != e.rev_face
-				&& fvalid[e.fwd_face] && fvalid[e.rev_face])
+				&& md.fvalid[e.fwd_face] && md.fvalid[e.rev_face])
 			{
-				he_twin_face[f.start + k] = (a < b) ? e.rev_face : e.fwd_face;
+				md.he_twin_face[f.start + k] = (a < b) ? e.rev_face : e.fwd_face;
 			}
 		}
 	}
 
-	// Step 2: Flood-fill coplanar connected regions seeded from largest-area faces first.
+	return md;
+}
+
+// Flood-fill coplanar connected regions seeded from largest-area faces first.
+fn void copl_build_regions(
+	PolyMesh* m,
+	CoplMeshData* md,
+	double normal_tol_deg,
+	sz[] face_region,
+	List {sz}* reg_faces_buf,
+	List {CoplRegion}* regions) @local
+{
+	sz nf = m.faces.len();
 	sz[] seed_order = alloc::new_array(tmem, sz, nf);
 	for (sz fi = 0; fi < nf; fi++) seed_order[fi] = fi;
-	copl_sort_faces_by_area_desc(seed_order, fareas);
+	copl_sort_faces_by_area_desc(seed_order, md.fareas);
 
 	double clamped_deg = math::clamp(normal_tol_deg, 0.0, 180.0);
 	double cos_tol = math::cos(kmath::deg_to_rad(clamped_deg)) - 1e-12;
 	double bbox_diag = m.aabb().diagonal();
 	double plane_tol = COPL_PLANE_TOL_REL * math::max(1.0, bbox_diag);
 
-	sz[] face_region = alloc::new_array(tmem, sz, nf);
 	foreach (&r : face_region) *r = -1;
-
-	List {sz} reg_faces_buf;
-	reg_faces_buf.tinit(nf);
-	List {CoplSpan} reg_spans;
-	reg_spans.tinit(nf);
-	List {MatId} reg_mats;
-	reg_mats.tinit(nf);
-	List {FaceSmoothMode} reg_smooth_modes;
-	reg_smooth_modes.tinit(nf);
-	List {float} reg_smooth_angles;
-	reg_smooth_angles.tinit(nf);
-	List {float} reg_uv_weights;
-	reg_uv_weights.tinit(nf);
-	List {RegionId} reg_tags;
-	reg_tags.tinit(nf);
-	List {bool} reg_force_keep;
-	reg_force_keep.tinit(nf);
-
 	sz[] queue = alloc::new_array(tmem, sz, nf);
 
 	foreach (seed : seed_order)
 	{
 		if (face_region[seed] >= 0) continue;
 
-		sz rid = reg_spans.len();
+		sz rid = regions.len();
 		sz rstart = reg_faces_buf.len();
 		face_region[seed] = rid;
 		reg_faces_buf.push(seed);
 		Face seed_f = m.faces[seed];
-		MatId mat = seed_f.material;
-		FaceSmoothMode sm = seed_f.smooth_mode;
-		float sa = seed_f.smooth_angle_deg;
-		float raw_uv_w = seed_f.uv_weight;
 		float eff_uv_w = m.face_uv_weight(seed);
-		RegionId reg_tag = seed_f.region_id;
 
-		if (!fvalid[seed])
+		if (!md.fvalid[seed])
 		{
-			reg_spans.push({ .start = rstart, .count = 1 });
-			reg_mats.push(mat);
-			reg_smooth_modes.push(sm);
-			reg_smooth_angles.push(sa);
-			reg_uv_weights.push(raw_uv_w);
-			reg_tags.push(reg_tag);
-			reg_force_keep.push(true);
+			regions.push({
+				.faces_span = { .start = rstart, .count = 1 },
+				.material = seed_f.material,
+				.smooth_mode = seed_f.smooth_mode,
+				.smooth_angle_deg = seed_f.smooth_angle_deg,
+				.uv_weight = seed_f.uv_weight,
+				.region_id = seed_f.region_id,
+				.state = FAILED,
+			});
 			continue;
 		}
 
-		Vec3d seed_n = fnormals[seed];
-		Vec3d seed_orig = fcentroids[seed];
-		Vec3d acc_n = seed_n * fareas[seed];
-		Vec3d acc_c = seed_orig * fareas[seed];
-		double acc_a = fareas[seed];
+		Vec3d seed_n = md.fnormals[seed];
+		Vec3d seed_orig = md.fcentroids[seed];
+		Vec3d acc_n = seed_n * md.fareas[seed];
+		Vec3d acc_c = seed_orig * md.fareas[seed];
+		double acc_a = md.fareas[seed];
 
 		sz q_head = 0;
 		sz q_tail = 0;
@@ -1751,14 +1689,18 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 
 			for (sz k = 0; k < face_a.count; k++)
 			{
-				sz fb = he_twin_face[face_a.start + k];
-				if (fb < 0 || face_region[fb] >= 0 || !fvalid[fb]) continue;
+				sz fb = md.he_twin_face[face_a.start + k];
+				if (fb < 0 || face_region[fb] >= 0 || !md.fvalid[fb]) continue;
 				Face face_b = m.faces[fb];
-				if (face_b.material != mat || face_b.smooth_mode != sm || face_b.smooth_angle_deg != sa || face_b.region_id != reg_tag) continue;
+				if (face_b.material != seed_f.material || face_b.smooth_mode != seed_f.smooth_mode
+					|| face_b.smooth_angle_deg != seed_f.smooth_angle_deg || face_b.region_id != seed_f.region_id)
+				{
+					continue;
+				}
 				if (math::abs(m.face_uv_weight(fb) - eff_uv_w) > 1e-4f) continue;
 
-				Vec3d nb = fnormals[fb];
-				if (fnormals[fa].dot(nb) < cos_tol) continue;
+				Vec3d nb = md.fnormals[fb];
+				if (md.fnormals[fa].dot(nb) < cos_tol) continue;
 				if (seed_n.dot(nb) < cos_tol) continue;
 				if (reg_n.dot(nb) < cos_tol) continue;
 
@@ -1768,33 +1710,33 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 				face_region[fb] = rid;
 				queue[q_tail++] = fb;
 				reg_faces_buf.push(fb);
-				acc_n += nb * fareas[fb];
-				acc_c += fcentroids[fb] * fareas[fb];
-				acc_a += fareas[fb];
+				acc_n += nb * md.fareas[fb];
+				acc_c += md.fcentroids[fb] * md.fareas[fb];
+				acc_a += md.fareas[fb];
 				reg_n = kmath::vec3d_safe_norm(acc_n);
 				reg_orig = acc_c / acc_a;
 			}
 		}
 
-		reg_spans.push({ .start = rstart, .count = reg_faces_buf.len() - rstart });
-		reg_mats.push(mat);
-		reg_smooth_modes.push(sm);
-		reg_smooth_angles.push(sa);
-		reg_uv_weights.push(raw_uv_w);
-		reg_tags.push(reg_tag);
-		reg_force_keep.push(false);
+		regions.push({
+			.faces_span = { .start = rstart, .count = reg_faces_buf.len() - rstart },
+			.material = seed_f.material,
+			.smooth_mode = seed_f.smooth_mode,
+			.smooth_angle_deg = seed_f.smooth_angle_deg,
+			.uv_weight = seed_f.uv_weight,
+			.region_id = seed_f.region_id,
+			.state = DIRTY,
+		});
 	}
+}
 
-	sz num_regions = reg_spans.len();
-
-	// Step 3: Build global region-boundary graph and mark collinear degree-2 vertices.
-	List {CoplBEdge} bedges;
-	bedges.tinit(edges.len());
-
-	foreach (e : edges)
+// Collect edges separating distinct regions or bordering non-manifold / open mesh boundaries.
+fn void copl_build_boundary_graph(CoplMeshData* md, sz[] face_region, List {CoplBEdge}* bedges) @local
+{
+	foreach (e : md.edges)
 	{
 		bool clean_interior = e.fwd_count == 1 && e.rev_count == 1 && e.fwd_face != e.rev_face;
-		if (clean_interior && fvalid[e.fwd_face] && fvalid[e.rev_face]
+		if (clean_interior && md.fvalid[e.fwd_face] && md.fvalid[e.rev_face]
 			&& face_region[e.fwd_face] == face_region[e.rev_face])
 		{
 			continue;
@@ -1817,29 +1759,31 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 		}
 		bedges.push({ .a = e.lo, .b = e.hi, .reg_lo = r_lo, .reg_hi = r_hi });
 	}
+}
 
-	bool[] drop_vert = alloc::new_array(tmem, bool, nv);
-	copl_mark_collinear_verts(m, bedges.array_view(), vert_pinned, drop_vert);
-
-	// Step 4: Simplify each region; if any region fails verification, un-drop its vertices
-	// and re-evaluate affected neighbor regions so fallback never introduces T-junctions.
-	bool[] reg_failed = alloc::new_array(tmem, bool, num_regions);
-	bool[] reg_dirty = alloc::new_array(tmem, bool, num_regions);
-	bool[] reg_verbatim = alloc::new_array(tmem, bool, num_regions);
-	CoplSpan[] reg_out = alloc::new_array(tmem, CoplSpan, num_regions);
-
-	for (sz rid = 0; rid < num_regions; rid++)
+fn bool copl_loop_uses_flag(uint[] loop, bool[] flags) @local @inline
+{
+	foreach (vi : loop)
 	{
-		reg_failed[rid] = reg_force_keep[rid];
-		reg_dirty[rid] = true;
+		if (flags[vi]) return true;
 	}
+	return false;
+}
 
-	List {uint} cand_fverts;
-	cand_fverts.tinit(m.face_verts.len());
-	List {CoplSpan} cand_faces;
-	cand_faces.tinit(nf);
-
-	bool[] vert_restored = alloc::new_array(tmem, bool, nv);
+// Simplify all dirty regions; if a region fails verification, restore its dropped vertices
+// and re-mark touching neighbor regions dirty so fallback never introduces T-junctions.
+fn void copl_simplify_all_regions(
+	PolyMesh* m,
+	CoplMeshData* md,
+	sz[] face_region,
+	sz[] reg_faces,
+	CoplRegion[] regions,
+	bool[] drop_vert,
+	List {uint}* cand_fverts,
+	List {CoplSpan}* cand_faces) @local
+{
+	sz num_regions = regions.len;
+	bool[] vert_restored = alloc::new_array(tmem, bool, m.verts.len());
 
 	for (sz iter = 0; iter <= num_regions; iter++)
 	{
@@ -1848,57 +1792,35 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 
 		for (sz rid = 0; rid < num_regions; rid++)
 		{
-			if (!reg_dirty[rid]) continue;
-			reg_dirty[rid] = false;
+			CoplRegion* reg = &regions[rid];
+			if (reg.state != DIRTY) continue;
 
-			CoplSpan rspan = reg_spans[rid];
-			sz[] rfaces = reg_faces_buf.array_view()[rspan.start:rspan.count];
-
-			if (reg_failed[rid])
-			{
-				reg_verbatim[rid] = true;
-				continue;
-			}
+			sz[] rfaces = reg_faces[reg.faces_span.start:reg.faces_span.count];
 
 			// Fast path: untouched 1-face region keeps its exact polygon.
-			if (rfaces.len == 1)
+			if (rfaces.len == 1 && !copl_loop_uses_flag(m.face_indices(rfaces[0]), drop_vert))
 			{
-				bool has_dropped = false;
-				uint[] loop = m.face_indices(rfaces[0]);
-				foreach (vi : loop)
-				{
-					if (drop_vert[vi])
-					{
-						has_dropped = true;
-						break;
-					}
-				}
-				if (!has_dropped)
-				{
-					reg_verbatim[rid] = true;
-					continue;
-				}
+				reg.state = VERBATIM;
+				continue;
 			}
 
 			sz fstart = cand_faces.len();
 			bool ok = copl_simplify_region(
-				m, rid, rfaces, face_region, he_twin_face,
-				fnormals, fareas, fcentroids, drop_vert,
-				&cand_fverts, &cand_faces);
+				m, rid, rfaces, face_region, md.he_twin_face,
+				md.fnormals, md.fareas, md.fcentroids, drop_vert,
+				cand_fverts, cand_faces);
 
 			if (ok)
 			{
-				reg_verbatim[rid] = false;
-				reg_out[rid] = { .start = fstart, .count = cand_faces.len() - fstart };
+				reg.state = SIMPLIFIED;
+				reg.out_span = { .start = fstart, .count = cand_faces.len() - fstart };
 			}
 			else
 			{
-				reg_failed[rid] = true;
-				reg_verbatim[rid] = true;
+				reg.state = FAILED;
 				foreach (fi : rfaces)
 				{
-					uint[] loop = m.face_indices(fi);
-					foreach (vi : loop)
+					foreach (vi : m.face_indices(fi))
 					{
 						if (drop_vert[vi])
 						{
@@ -1916,30 +1838,141 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 		// Any non-failed region touching a restored vertex must rebuild to stay T-junction-free.
 		for (sz rid = 0; rid < num_regions; rid++)
 		{
-			if (reg_failed[rid]) continue;
-			CoplSpan rspan = reg_spans[rid];
-			sz[] rfaces = reg_faces_buf.array_view()[rspan.start:rspan.count];
+			CoplRegion* reg = &regions[rid];
+			if (reg.state == FAILED) continue;
+			sz[] rfaces = reg_faces[reg.faces_span.start:reg.faces_span.count];
 			foreach (fi : rfaces)
 			{
-				uint[] loop = m.face_indices(fi);
-				foreach (vi : loop)
+				if (copl_loop_uses_flag(m.face_indices(fi), vert_restored))
 				{
-					if (vert_restored[vi])
-					{
-						reg_dirty[rid] = true;
-						break;
-					}
+					reg.state = DIRTY;
+					break;
 				}
-				if (reg_dirty[rid]) break;
+			}
+		}
+	}
+}
+
+fn void copl_emit_remapped_face(
+	PolyMesh* m,
+	PolyMesh* out,
+	uint[] loop,
+	uint[] vert_remap,
+	List {uint}* scratch_loop,
+	MatId mat,
+	FaceSmoothMode sm,
+	float sa,
+	float uv_w,
+	RegionId reg_tag) @local
+{
+	if (loop.len < 3) return;
+	scratch_loop.clear();
+	foreach (old_v : loop)
+	{
+		if (vert_remap[old_v] == uint::max)
+		{
+			vert_remap[old_v] = out.add_vert(m.verts[old_v]);
+		}
+		scratch_loop.push(vert_remap[old_v]);
+	}
+	out.add_face(scratch_loop.array_view(), mat, sm, sa, uv_w, reg_tag);
+}
+
+fn PolyMesh copl_emit_result(
+	PolyMesh* m,
+	sz[] reg_faces,
+	CoplRegion[] regions,
+	uint[] cand_fverts,
+	CoplSpan[] cand_faces,
+	Allocator allocator) @local
+{
+	PolyMesh out;
+	out.init_like(m, allocator);
+
+	uint[] vert_remap = alloc::new_array(tmem, uint, m.verts.len());
+	foreach (&vr : vert_remap) *vr = uint::max;
+
+	List {uint} scratch_loop;
+	scratch_loop.tinit(32);
+
+	foreach (&reg : regions)
+	{
+		if (reg.state == SIMPLIFIED)
+		{
+			CoplSpan[] ofaces = cand_faces[reg.out_span.start:reg.out_span.count];
+			foreach (cf : ofaces)
+			{
+				copl_emit_remapped_face(
+					m, &out, cand_fverts[cf.start:cf.count], vert_remap, &scratch_loop,
+					reg.material, reg.smooth_mode, reg.smooth_angle_deg, reg.uv_weight, reg.region_id);
+			}
+		}
+		else
+		{
+			sz[] rfaces = reg_faces[reg.faces_span.start:reg.faces_span.count];
+			foreach (fi : rfaces)
+			{
+				Face sf = m.faces[fi];
+				copl_emit_remapped_face(
+					m, &out, m.face_indices(fi), vert_remap, &scratch_loop,
+					sf.material, sf.smooth_mode, sf.smooth_angle_deg, sf.uv_weight, sf.region_id);
 			}
 		}
 	}
 
-	// Step 5: If no region changed topology, return an exact clone preserving UVs.
+	return out;
+}
+
+<*
+ Simplify coplanar same-material connected face regions into clean convex n-gons or
+ minimal hole-bridged triangles.
+
+ Collapses interior Steiner vertices and global degree-2 collinear region-boundary chains
+ while preserving watertightness, 2-manifoldness, sharp creases, per-face materials,
+ and zero T-junctions. Falls back cleanly to original faces on any degenerate region.
+
+ @param [&in] m : "Source polygonal mesh"
+ @param normal_tol_deg : "Maximum angle in degrees between adjacent coplanar faces (>= 0)"
+ @param [&inout] allocator : "Allocator for the returned mesh"
+ @require math::is_finite(normal_tol_deg) && normal_tol_deg >= 0.0 : "Normal tolerance must be finite and non-negative"
+
+ @return "Owned simplified mesh"
+*>
+fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocator allocator = mem) => @pool()
+{
+	sz nf = m.faces.len();
+	sz nv = m.verts.len();
+	if (nf <= 1 || nv == 0) return m.clone(allocator);
+
+	CoplMeshData md = copl_build_mesh_data(m);
+
+	sz[] face_region = alloc::new_array(tmem, sz, nf);
+	List {sz} reg_faces_buf;
+	reg_faces_buf.tinit(nf);
+	List {CoplRegion} regions;
+	regions.tinit(nf);
+	copl_build_regions(m, &md, normal_tol_deg, face_region, &reg_faces_buf, &regions);
+
+	List {CoplBEdge} bedges;
+	bedges.tinit(md.edges.len());
+	copl_build_boundary_graph(&md, face_region, &bedges);
+
+	bool[] drop_vert = alloc::new_array(tmem, bool, nv);
+	copl_mark_collinear_verts(m, bedges.array_view(), md.vert_pinned, drop_vert);
+
+	List {uint} cand_fverts;
+	cand_fverts.tinit(m.face_verts.len());
+	List {CoplSpan} cand_faces;
+	cand_faces.tinit(nf);
+	copl_simplify_all_regions(
+		m, &md, face_region, reg_faces_buf.array_view(), regions.array_view(),
+		drop_vert, &cand_fverts, &cand_faces);
+
+	// If no region changed topology, return an exact clone preserving UVs.
 	bool topology_changed = false;
-	for (sz rid = 0; rid < num_regions; rid++)
+	foreach (&reg : regions)
 	{
-		if (!reg_verbatim[rid])
+		if (reg.state == SIMPLIFIED)
 		{
 			topology_changed = true;
 			break;
@@ -1947,68 +1980,7 @@ fn PolyMesh op_merge_coplanar(PolyMesh* m, double normal_tol_deg = 0.5, Allocato
 	}
 	if (!topology_changed) return m.clone(allocator);
 
-	// Step 6: Emit final faces and compact unused vertices.
-	PolyMesh out;
-	out.init(allocator);
-	out.smooth_shading = m.smooth_shading;
-	out.smooth_angle_deg = m.smooth_angle_deg;
-	out.pivot = m.pivot;
-	out.copy_regions_from(m);
-
-	uint[] vert_remap = alloc::new_array(tmem, uint, nv);
-	foreach (&vr : vert_remap) *vr = uint::max;
-
-	List {uint} scratch_loop;
-	scratch_loop.tinit(32);
-
-	for (sz rid = 0; rid < num_regions; rid++)
-	{
-		if (reg_verbatim[rid])
-		{
-			CoplSpan rspan = reg_spans[rid];
-			sz[] rfaces = reg_faces_buf.array_view()[rspan.start:rspan.count];
-			foreach (fi : rfaces)
-			{
-				uint[] loop = m.face_indices(fi);
-				if (loop.len < 3) continue;
-				scratch_loop.clear();
-				foreach (old_v : loop)
-				{
-					if (vert_remap[old_v] == uint::max)
-					{
-						vert_remap[old_v] = out.add_vert(m.verts[old_v]);
-					}
-					scratch_loop.push(vert_remap[old_v]);
-				}
-				Face sf = m.faces[fi];
-				out.add_face(scratch_loop.array_view(), sf.material, sf.smooth_mode, sf.smooth_angle_deg, sf.uv_weight, sf.region_id);
-			}
-		}
-		else
-		{
-			MatId mat = reg_mats[rid];
-			FaceSmoothMode sm = reg_smooth_modes[rid];
-			float sa = reg_smooth_angles[rid];
-			float uv_w = reg_uv_weights[rid];
-			RegionId reg_tag = reg_tags[rid];
-			CoplSpan ospan = reg_out[rid];
-			CoplSpan[] ofaces = cand_faces.array_view()[ospan.start:ospan.count];
-			foreach (cf : ofaces)
-			{
-				uint[] loop = cand_fverts.array_view()[cf.start:cf.count];
-				scratch_loop.clear();
-				foreach (old_v : loop)
-				{
-					if (vert_remap[old_v] == uint::max)
-					{
-						vert_remap[old_v] = out.add_vert(m.verts[old_v]);
-					}
-					scratch_loop.push(vert_remap[old_v]);
-				}
-				out.add_face(scratch_loop.array_view(), mat, sm, sa, uv_w, reg_tag);
-			}
-		}
-	}
-
-	return out;
+	return copl_emit_result(
+		m, reg_faces_buf.array_view(), regions.array_view(),
+		cand_fverts.array_view(), cand_faces.array_view(), allocator);
 }

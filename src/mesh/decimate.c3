@@ -252,7 +252,6 @@ struct HeapItem @local
 	uint v;
 	uint ver_u;
 	uint ver_v;
-	Vec3d pos;
 }
 
 struct MinHeap @local
@@ -357,7 +356,6 @@ struct DecimateCtx @local
 	bool has_uvs;
 	bool detect_sharp;
 	bool sym_x_plane;            // true during `+X` half-mesh decimation for `symmetric=true`
-	Vec3d origin;
 	Vec3d[] pos;
 	SymMat4[] quadrics;
 	uint[] vert_ver;
@@ -392,9 +390,7 @@ fn double eval_focus_weight(DecimateFocus[] focus_local, Vec3d local_p) @local
 		double dist_sq = d.dot(d);
 		double r_sq = f.radius * f.radius;
 		if (dist_sq >= r_sq) continue;
-		double dist = math::sqrt(dist_sq);
-		double t = math::clamp((dist / f.radius - 0.75) / 0.25, 0.0, 1.0);
-		double s = t * t * (3.0 - 2.0 * t);
+		double s = kmath::smoothstep_d(0.75, 1.0, math::sqrt(dist_sq) / f.radius);
 		double w = f.weight + (1.0 - f.weight) * s;
 		if (w > max_boost) max_boost = w;
 		if (w < min_drop) min_drop = w;
@@ -409,13 +405,6 @@ fn void push_unique(List {Type}* list, Type val) <Type> @local
 		if (item == val) return;
 	}
 	list.push(val);
-}
-
-fn ulong dec_edge_key(uint a, uint b) @local @inline
-{
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
 }
 
 fn bool dec_uv_equal(Vec2f a, Vec2f b) @local @inline
@@ -725,33 +714,62 @@ fn bool check_interior_to_sym_collapse(
 	return true;
 }
 
-fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
+struct CollapseTopo @local
 {
-	CollapseEval res;
-	if (u == v || !ctx.vert_alive[u] || !ctx.vert_alive[v]) return res;
+	sz shared_count;
+	sz[2] shared_tris;
+	uint[2] opp_verts;
+}
 
-	VertStarInfo star_u = collect_vert_star(ctx, u, &ctx.tris_u, &ctx.edges_u);
-	VertStarInfo star_v = collect_vert_star(ctx, v, &ctx.tris_v, &ctx.edges_v);
+struct CollapsePins @local
+{
+	bool pin_u;
+	bool pin_v;
+	bool u_sym;
+	bool v_sym;
+	bool sharp_break;
+	bool edge_is_uv_seam;
+	bool edge_is_uv_dart;
+	bool both_on_relaxed_uv_seam;
+	Vec2f uv_u0;
+	Vec2f uv_v0;
+	Vec2f uv_u1;
+	Vec2f uv_v1;
+}
 
-	// Find live triangles shared by edge (u, v) and verify manifold orientation.
-	sz shared_count = 0;
-	sz[2] shared_tris = { -1, -1 };
-	uint[2] opp_verts = { 0, 0 };
+fn void expand_tri_ring_aabb(DecimateCtx* ctx, List {sz}* tri_list, Aabb3d* box) @local
+{
+	foreach (ti : *tri_list)
+	{
+		WorkTri* tri = &ctx.tris[ti];
+		for (sz k = 0; k < 3; k++) box.expand(ctx.pos[tri.v[k]]);
+	}
+}
+
+// Find live triangles shared by `(u, v)` and enforce 2-manifold orientation + exact simplicial link condition.
+fn bool check_collapse_topology(
+	DecimateCtx* ctx,
+	uint u,
+	uint v,
+	VertStarInfo star_u,
+	VertStarInfo star_v,
+	CollapseTopo* out) @local
+{
+	*out = { .shared_tris = { -1, -1 } };
 	uint fwd_dir = 0;
 	uint rev_dir = 0;
 
 	foreach (ti : ctx.tris_u)
 	{
 		WorkTri* tri = &ctx.tris[ti];
-		sz kv = tri_find_corner(tri, v);
-		if (kv < 0) continue;
+		if (tri_find_corner(tri, v) < 0) continue;
 
-		if (shared_count >= 2) return res; // non-manifold edge (> 2 triangles)
-		shared_tris[shared_count] = ti;
+		if (out.shared_count >= 2) return false; // non-manifold edge (> 2 triangles)
+		out.shared_tris[out.shared_count] = ti;
 
 		for (sz k = 0; k < 3; k++)
 		{
-			if (tri.v[k] != u && tri.v[k] != v) opp_verts[shared_count] = tri.v[k];
+			if (tri.v[k] != u && tri.v[k] != v) out.opp_verts[out.shared_count] = tri.v[k];
 		}
 
 		if (tri_has_directed_edge(tri, u, v))
@@ -762,15 +780,15 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 		{
 			rev_dir++;
 		}
-		shared_count++;
+		out.shared_count++;
 	}
 
-	if (shared_count != 1 && shared_count != 2) return res;
-	if (shared_count == 2 && (fwd_dir != 1 || rev_dir != 1)) return res;
+	if (out.shared_count != 1 && out.shared_count != 2) return false;
+	if (out.shared_count == 2 && (fwd_dir != 1 || rev_dir != 1)) return false;
 
 	// Never collapse an isolated single triangle or pinch two boundary chains across an interior edge.
-	if (shared_count == 1 && ctx.tris_u.len() + ctx.tris_v.len() <= 2) return res;
-	if (shared_count == 2 && star_u.is_boundary && star_v.is_boundary) return res;
+	if (out.shared_count == 1 && ctx.tris_u.len() + ctx.tris_v.len() <= 2) return false;
+	if (out.shared_count == 2 && star_u.is_boundary && star_v.is_boundary) return false;
 
 	// Vertex link condition: |N(u) ∩ N(v)| == |T(u, v)|.
 	sz common_verts = 0;
@@ -786,72 +804,84 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 			}
 		}
 	}
-	if (common_verts != shared_count) return res;
+	if (common_verts != out.shared_count) return false;
 
 	// Edge link condition for closed/interior edges: forbid collapsing a 4-triangle tetrahedron shell.
-	if (shared_count == 2
-		&& tris_have_edge(ctx, &ctx.tris_u, opp_verts[0], opp_verts[1], shared_tris[0], shared_tris[1])
-		&& tris_have_edge(ctx, &ctx.tris_v, opp_verts[0], opp_verts[1], shared_tris[0], shared_tris[1]))
+	if (out.shared_count == 2
+		&& tris_have_edge(ctx, &ctx.tris_u, out.opp_verts[0], out.opp_verts[1], out.shared_tris[0], out.shared_tris[1])
+		&& tris_have_edge(ctx, &ctx.tris_v, out.opp_verts[0], out.opp_verts[1], out.shared_tris[0], out.shared_tris[1]))
 	{
-		return res;
+		return false;
 	}
+
+	return true;
+}
+
+// Check material, UV seam, sharp crease, and symmetry constraints, and resolve endpoint pinning.
+fn bool resolve_collapse_pins(
+	DecimateCtx* ctx,
+	uint u,
+	uint v,
+	VertStarInfo star_u,
+	VertStarInfo star_v,
+	CollapseTopo* topo,
+	double edge_len_sq,
+	CollapsePins* out) @local
+{
+	*out = {};
+	sz shared_count = topo.shared_count;
+	sz[2] shared_tris = topo.shared_tris;
 
 	// Material preservation checks.
 	bool edge_is_mat_seam = shared_count == 2
 		&& ctx.tris[shared_tris[0]].mat != ctx.tris[shared_tris[1]].mat;
 	if (ctx.opts.preserve_materials)
 	{
-		if (star_u.mat_seams > 0 && star_v.mat_seams > 0 && !edge_is_mat_seam) return res;
-		if (edge_is_mat_seam && star_u.mat_seams != 2 && star_v.mat_seams != 2) return res;
+		if (star_u.mat_seams > 0 && star_v.mat_seams > 0 && !edge_is_mat_seam) return false;
+		if (edge_is_mat_seam && star_u.mat_seams != 2 && star_v.mat_seams != 2) return false;
 
 		// Ensure removing the shared triangles never eliminates a material completely.
 		uint m0 = (uint)ctx.tris[shared_tris[0]].mat;
 		if (shared_count == 1)
 		{
-			if ((ctx.mat_counts[m0] ?? 0) <= 1) return res;
+			if ((ctx.mat_counts[m0] ?? 0) <= 1) return false;
 		}
 		else
 		{
 			uint m1 = (uint)ctx.tris[shared_tris[1]].mat;
 			if (m0 == m1)
 			{
-				if ((ctx.mat_counts[m0] ?? 0) <= 2) return res;
+				if ((ctx.mat_counts[m0] ?? 0) <= 2) return false;
 			}
 			else
 			{
-				if ((ctx.mat_counts[m0] ?? 0) <= 1 || (ctx.mat_counts[m1] ?? 0) <= 1) return res;
+				if ((ctx.mat_counts[m0] ?? 0) <= 1 || (ctx.mat_counts[m1] ?? 0) <= 1) return false;
 			}
 		}
 	}
 
 	// UV seam inspection and protection.
-	bool edge_is_uv_seam = false;
-	bool edge_is_uv_dart = false;
 	bool dart_u_welded = false;
-	Vec2f uv_u0 = { 0, 0 };
-	Vec2f uv_v0 = { 0, 0 };
-	Vec2f uv_u1 = { 0, 0 };
-	Vec2f uv_v1 = { 0, 0 };
 	if (ctx.has_uvs)
 	{
 		WorkTri* t0 = &ctx.tris[shared_tris[0]];
-		uv_u0 = t0.uv[tri_find_corner(t0, u)];
-		uv_v0 = t0.uv[tri_find_corner(t0, v)];
-		uv_u1 = uv_u0;
-		uv_v1 = uv_v0;
+		out.uv_u0 = t0.uv[tri_find_corner(t0, u)];
+		out.uv_v0 = t0.uv[tri_find_corner(t0, v)];
+		out.uv_u1 = out.uv_u0;
+		out.uv_v1 = out.uv_v0;
 		if (shared_count == 2)
 		{
 			WorkTri* t1 = &ctx.tris[shared_tris[1]];
-			uv_u1 = t1.uv[tri_find_corner(t1, u)];
-			uv_v1 = t1.uv[tri_find_corner(t1, v)];
-			edge_is_uv_seam = !dec_uv_equal(uv_u0, uv_u1) || !dec_uv_equal(uv_v0, uv_v1);
-			if (edge_is_uv_seam)
+			out.uv_u1 = t1.uv[tri_find_corner(t1, u)];
+			out.uv_v1 = t1.uv[tri_find_corner(t1, v)];
+			out.edge_is_uv_seam = !dec_uv_equal(out.uv_u0, out.uv_u1) || !dec_uv_equal(out.uv_v0, out.uv_v1);
+			if (out.edge_is_uv_seam)
 			{
-				bool u_eq = dec_uv_equal(uv_u0, uv_u1);
-				bool v_eq = dec_uv_equal(uv_v0, uv_v1);
+				bool u_eq = dec_uv_equal(out.uv_u0, out.uv_u1);
+				bool v_eq = dec_uv_equal(out.uv_v0, out.uv_v1);
 				if (u_eq != v_eq)
 				{
-					edge_is_uv_dart = true;
+					out.edge_is_uv_dart = true;
 					dart_u_welded = u_eq;
 				}
 			}
@@ -859,267 +889,253 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 
 		if (ctx.opts.preserve_uv && !ctx.opts.relax_uv_seams)
 		{
-			if (star_u.uv_seams > 0 && star_v.uv_seams > 0 && !edge_is_uv_seam) return res;
-			if (edge_is_uv_seam)
+			if (star_u.uv_seams > 0 && star_v.uv_seams > 0 && !out.edge_is_uv_seam) return false;
+			if (out.edge_is_uv_seam)
 			{
-				if (star_u.uv_seams != 2 && star_v.uv_seams != 2) return res;
+				if (star_u.uv_seams != 2 && star_v.uv_seams != 2) return false;
 				// Reject dart tips where one endpoint is UV-split and the other is welded.
-				if (edge_is_uv_dart) return res;
+				if (out.edge_is_uv_dart) return false;
 			}
 		}
 	}
 
-	Vec3d pu = ctx.pos[u];
-	Vec3d pv = ctx.pos[v];
-	Vec3d edge_vec = pv - pu;
-	double edge_len_sq = edge_vec.dot(edge_vec);
-
 	// Sharp crease protection: hard-lock only macroscopic planar corners outside relaxed LOD mode;
 	// penalize curved/micro sharp collapses smoothly so noisy cavities never crush smooth domes.
-	bool edge_is_sharp = ctx.detect_sharp && ctx.sharp_edges.has_key(dec_edge_key(u, v));
-	bool sharp_break = false;
+	bool edge_is_sharp = ctx.detect_sharp && ctx.sharp_edges.has_key(undirected_edge_key(u, v));
 	if (ctx.detect_sharp)
 	{
 		bool both_structural = ctx.vert_sharp[u] == STRUCTURAL_CORNER && ctx.vert_sharp[v] == STRUCTURAL_CORNER;
 		if (!ctx.opts.relax_uv_seams && both_structural)
 		{
 			double min_struct = DEC_STRUCTURAL_EDGE_FRAC * ctx.min_extent;
-			if (edge_len_sq >= min_struct * min_struct) return res;
+			if (edge_len_sq >= min_struct * min_struct) return false;
 		}
 		bool cross_crease = ctx.vert_sharp[u] != NONE && ctx.vert_sharp[v] != NONE && !edge_is_sharp;
 		bool two_corners = (ctx.vert_sharp[u] == CORNER || ctx.vert_sharp[u] == STRUCTURAL_CORNER)
 			&& (ctx.vert_sharp[v] == CORNER || ctx.vert_sharp[v] == STRUCTURAL_CORNER);
-		sharp_break = cross_crease || two_corners;
+		out.sharp_break = cross_crease || two_corners;
 	}
 
 	// Determine endpoint pinning constraints so boundaries, symmetry plane, and material seams never drift.
-	bool pin_u = false;
-	bool pin_v = false;
-	bool u_sym = ctx.sym_x_plane && ctx.vert_on_sym[u];
-	bool v_sym = ctx.sym_x_plane && ctx.vert_on_sym[v];
+	out.u_sym = ctx.sym_x_plane && ctx.vert_on_sym[u];
+	out.v_sym = ctx.sym_x_plane && ctx.vert_on_sym[v];
 
 	if (ctx.sym_x_plane)
 	{
 		sz s0 = shared_tris[0];
 		sz s1 = shared_count > 1 ? shared_tris[1] : -1;
-		if (u_sym && !v_sym)
+		if (out.u_sym && !out.v_sym)
 		{
-			if (!check_interior_to_sym_collapse(ctx, u, v, &ctx.edges_u, &ctx.edges_v, &ctx.tris_v, opp_verts, shared_count, s0, s1))
+			if (!check_interior_to_sym_collapse(ctx, u, v, &ctx.edges_u, &ctx.edges_v, &ctx.tris_v, topo.opp_verts, shared_count, s0, s1))
 			{
-				return res;
+				return false;
 			}
-			pin_u = true;
+			out.pin_u = true;
 		}
-		else if (v_sym && !u_sym)
+		else if (out.v_sym && !out.u_sym)
 		{
-			if (!check_interior_to_sym_collapse(ctx, v, u, &ctx.edges_v, &ctx.edges_u, &ctx.tris_u, opp_verts, shared_count, s0, s1))
+			if (!check_interior_to_sym_collapse(ctx, v, u, &ctx.edges_v, &ctx.edges_u, &ctx.tris_u, topo.opp_verts, shared_count, s0, s1))
 			{
-				return res;
+				return false;
 			}
-			pin_v = true;
+			out.pin_v = true;
 		}
 	}
 
 	if (ctx.opts.preserve_boundary)
 	{
-		if (star_u.is_real_boundary && !star_v.is_real_boundary) pin_u = true;
-		if (star_v.is_real_boundary && !star_u.is_real_boundary) pin_v = true;
+		if (star_u.is_real_boundary && !star_v.is_real_boundary) out.pin_u = true;
+		if (star_v.is_real_boundary && !star_u.is_real_boundary) out.pin_v = true;
 	}
 	if (ctx.opts.preserve_materials)
 	{
-		if (star_u.mat_seams > 0 && star_v.mat_seams == 0) pin_u = true;
-		if (star_v.mat_seams > 0 && star_u.mat_seams == 0) pin_v = true;
+		if (star_u.mat_seams > 0 && star_v.mat_seams == 0) out.pin_u = true;
+		if (star_v.mat_seams > 0 && star_u.mat_seams == 0) out.pin_v = true;
 		if (edge_is_mat_seam)
 		{
-			if (star_u.mat_seams != 2) pin_u = true;
-			if (star_v.mat_seams != 2) pin_v = true;
+			if (star_u.mat_seams != 2) out.pin_u = true;
+			if (star_v.mat_seams != 2) out.pin_v = true;
 		}
 	}
-	if (pin_u && pin_v) return res;
+	if (out.pin_u && out.pin_v) return false;
 
-	bool both_on_relaxed_uv_seam = false;
 	if (ctx.opts.preserve_uv && ctx.has_uvs)
 	{
 		if (!ctx.opts.relax_uv_seams)
 		{
-			if (star_u.uv_seams > 0 && star_v.uv_seams == 0) pin_u = true;
-			if (star_v.uv_seams > 0 && star_u.uv_seams == 0) pin_v = true;
-			if (edge_is_uv_seam)
+			if (star_u.uv_seams > 0 && star_v.uv_seams == 0) out.pin_u = true;
+			if (star_v.uv_seams > 0 && star_u.uv_seams == 0) out.pin_v = true;
+			if (out.edge_is_uv_seam)
 			{
-				if (star_u.uv_seams != 2) pin_u = true;
-				if (star_v.uv_seams != 2) pin_v = true;
+				if (star_u.uv_seams != 2) out.pin_u = true;
+				if (star_v.uv_seams != 2) out.pin_v = true;
 			}
 		}
 		else
 		{
 			// On a dart tip, collapsing onto the welded endpoint avoids ambiguous multi-side UV updates.
-			if (edge_is_uv_dart)
+			if (out.edge_is_uv_dart)
 			{
-				if (dart_u_welded)
-				{
-					pin_u = true;
-				}
-				else
-				{
-					pin_v = true;
-				}
+				if (dart_u_welded) { out.pin_u = true; }
+				else { out.pin_v = true; }
 			}
-			else if (!pin_u && !pin_v)
+			else if (!out.pin_u && !out.pin_v)
 			{
-				if (star_u.uv_seams > 0 && star_v.uv_seams == 0)
-				{
-					pin_u = true;
-				}
-				else if (star_v.uv_seams > 0 && star_u.uv_seams == 0)
-				{
-					pin_v = true;
-				}
-				else if (edge_is_uv_seam && star_u.uv_seams != 2 && star_v.uv_seams == 2)
-				{
-					pin_u = true;
-				}
-				else if (edge_is_uv_seam && star_v.uv_seams != 2 && star_u.uv_seams == 2)
-				{
-					pin_v = true;
-				}
+				if (star_u.uv_seams > 0 && star_v.uv_seams == 0) { out.pin_u = true; }
+				else if (star_v.uv_seams > 0 && star_u.uv_seams == 0) { out.pin_v = true; }
+				else if (out.edge_is_uv_seam && star_u.uv_seams != 2 && star_v.uv_seams == 2) { out.pin_u = true; }
+				else if (out.edge_is_uv_seam && star_v.uv_seams != 2 && star_u.uv_seams == 2) { out.pin_v = true; }
 			}
-			both_on_relaxed_uv_seam = star_u.uv_seams > 0 && star_v.uv_seams > 0;
+			out.both_on_relaxed_uv_seam = star_u.uv_seams > 0 && star_v.uv_seams > 0;
 		}
 	}
-	if (pin_u && pin_v) return res;
+	if (out.pin_u && out.pin_v) return false;
 
-	if (ctx.detect_sharp && !pin_u && !pin_v)
+	if (ctx.detect_sharp && !out.pin_u && !out.pin_v)
 	{
 		if (ctx.vert_sharp[u] != NONE && ctx.vert_sharp[v] == NONE)
 		{
-			pin_u = true;
+			out.pin_u = true;
 		}
 		else if (ctx.vert_sharp[v] != NONE && ctx.vert_sharp[u] == NONE)
 		{
-			pin_v = true;
+			out.pin_v = true;
 		}
 		else if (!ctx.opts.relax_uv_seams)
 		{
-			if (ctx.vert_sharp[u] == STRUCTURAL_CORNER && ctx.vert_sharp[v] != STRUCTURAL_CORNER) pin_u = true;
-			if (ctx.vert_sharp[v] == STRUCTURAL_CORNER && ctx.vert_sharp[u] != STRUCTURAL_CORNER) pin_v = true;
+			if (ctx.vert_sharp[u] == STRUCTURAL_CORNER && ctx.vert_sharp[v] != STRUCTURAL_CORNER) out.pin_u = true;
+			if (ctx.vert_sharp[v] == STRUCTURAL_CORNER && ctx.vert_sharp[u] != STRUCTURAL_CORNER) out.pin_v = true;
 		}
 	}
-	if (pin_u && pin_v) return res;
 
-	// Build candidate target positions ordered by quadric error.
+	return !(out.pin_u && out.pin_v);
+}
+
+// Generate QEM target position candidates sorted by lowest quadric error.
+fn sz build_collapse_candidates(
+	DecimateCtx* ctx,
+	uint u,
+	uint v,
+	CollapsePins* pins,
+	double edge_len_sq,
+	CandidatePos[5]* cands) @local
+{
+	Vec3d pu = ctx.pos[u];
+	Vec3d pv = ctx.pos[v];
+	Vec3d edge_vec = pv - pu;
 	SymMat4 q = ctx.quadrics[u].add(ctx.quadrics[v]);
+
+	if (pins.pin_u)
+	{
+		(*cands)[0] = { .pos = pu, .cost = q.eval(pu), .seg_t = 0.0 };
+		return 1;
+	}
+	if (pins.pin_v)
+	{
+		(*cands)[0] = { .pos = pv, .cost = q.eval(pv), .seg_t = 1.0 };
+		return 1;
+	}
+
+	sz count = 0;
 	Vec3d mid = (pu + pv) * 0.5;
+	bool both_sym = pins.u_sym && pins.v_sym;
+
+	// When both endpoints lie on relaxed UV seams, prefer staying on the edge segment/endpoints.
+	Vec3d p_opt;
+	bool has_opt = !pins.both_on_relaxed_uv_seam
+		&& (both_sym ? q.solve_optimal_on_x0(&p_opt) : q.solve_optimal(&p_opt));
+	if (has_opt)
+	{
+		Vec3d off = p_opt - mid;
+		if (off.dot(off) <= 0.5625 * edge_len_sq + 1e-18)
+		{
+			// Keep the optimal point within the 1-ring AABB so curved surfaces never spike outward.
+			Aabb3d ring_box;
+			ring_box.expand(pu);
+			ring_box.expand(pv);
+			expand_tri_ring_aabb(ctx, &ctx.tris_u, &ring_box);
+			expand_tri_ring_aabb(ctx, &ctx.tris_v, &ring_box);
+			if (ring_box.contains_point(p_opt, 1e-9))
+			{
+				if (both_sym) p_opt.x = 0.0;
+				double t_opt = edge_len_sq > 1e-24
+					? math::clamp((p_opt - pu).dot(edge_vec) / edge_len_sq, 0.0, 1.0)
+					: 0.5;
+				(*cands)[count++] = { .pos = p_opt, .cost = q.eval(p_opt), .seg_t = t_opt };
+			}
+		}
+	}
+
+	double t_seg = q.optimal_segment_t(pu, pv);
+	Vec3d p_seg = pu + edge_vec * t_seg;
+	if (both_sym)
+	{
+		p_seg.x = 0.0;
+		mid.x = 0.0;
+	}
+	(*cands)[count++] = { .pos = p_seg, .cost = q.eval(p_seg), .seg_t = t_seg };
+	(*cands)[count++] = { .pos = mid, .cost = q.eval(mid), .seg_t = 0.5 };
+	(*cands)[count++] = { .pos = pu, .cost = q.eval(pu), .seg_t = 0.0 };
+	(*cands)[count++] = { .pos = pv, .cost = q.eval(pv), .seg_t = 1.0 };
+
+	// Insertion-sort candidates by lowest quadric error.
+	for (sz i = 1; i < count; i++)
+	{
+		CandidatePos key = (*cands)[i];
+		sz j = i - 1;
+		while (j >= 0 && (*cands)[j].cost > key.cost)
+		{
+			(*cands)[j + 1] = (*cands)[j];
+			j--;
+		}
+		(*cands)[j + 1] = key;
+	}
+	return count;
+}
+
+fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
+{
+	CollapseEval res;
+	if (u == v || !ctx.vert_alive[u] || !ctx.vert_alive[v]) return res;
+
+	VertStarInfo star_u = collect_vert_star(ctx, u, &ctx.tris_u, &ctx.edges_u);
+	VertStarInfo star_v = collect_vert_star(ctx, v, &ctx.tris_v, &ctx.edges_v);
+
+	CollapseTopo topo;
+	if (!check_collapse_topology(ctx, u, v, star_u, star_v, &topo)) return res;
+
+	Vec3d pu = ctx.pos[u];
+	Vec3d pv = ctx.pos[v];
+	Vec3d edge_vec = pv - pu;
+	double edge_len_sq = edge_vec.dot(edge_vec);
+
+	CollapsePins pins;
+	if (!resolve_collapse_pins(ctx, u, v, star_u, star_v, &topo, edge_len_sq, &pins)) return res;
 
 	CandidatePos[5] cands;
-	sz cand_count = 0;
+	sz cand_count = build_collapse_candidates(ctx, u, v, &pins, edge_len_sq, &cands);
 
-	if (pin_u)
-	{
-		cands[cand_count++] = { .pos = pu, .cost = q.eval(pu), .seg_t = 0.0 };
-	}
-	else if (pin_v)
-	{
-		cands[cand_count++] = { .pos = pv, .cost = q.eval(pv), .seg_t = 1.0 };
-	}
-	else
-	{
-		// When both endpoints lie on relaxed UV seams, prefer staying on the edge segment/endpoints.
-		Vec3d p_opt;
-		bool has_opt = false;
-		if (!both_on_relaxed_uv_seam)
-		{
-			has_opt = (u_sym && v_sym) ? q.solve_optimal_on_x0(&p_opt) : q.solve_optimal(&p_opt);
-		}
-		if (has_opt)
-		{
-			Vec3d off = p_opt - mid;
-			if (off.dot(off) <= 0.5625 * edge_len_sq + 1e-18)
-			{
-				// Keep the optimal point within the 1-ring AABB so curved surfaces never spike outward.
-				Vec3d ring_min = { math::min(pu.x, pv.x), math::min(pu.y, pv.y), math::min(pu.z, pv.z) };
-				Vec3d ring_max = { math::max(pu.x, pv.x), math::max(pu.y, pv.y), math::max(pu.z, pv.z) };
-				foreach (ti : ctx.tris_u)
-				{
-					WorkTri* tri = &ctx.tris[ti];
-					for (sz k = 0; k < 3; k++)
-					{
-						Vec3d wp = ctx.pos[tri.v[k]];
-						ring_min = { math::min(ring_min.x, wp.x), math::min(ring_min.y, wp.y), math::min(ring_min.z, wp.z) };
-						ring_max = { math::max(ring_max.x, wp.x), math::max(ring_max.y, wp.y), math::max(ring_max.z, wp.z) };
-					}
-				}
-				foreach (ti : ctx.tris_v)
-				{
-					WorkTri* tri = &ctx.tris[ti];
-					for (sz k = 0; k < 3; k++)
-					{
-						Vec3d wp = ctx.pos[tri.v[k]];
-						ring_min = { math::min(ring_min.x, wp.x), math::min(ring_min.y, wp.y), math::min(ring_min.z, wp.z) };
-						ring_max = { math::max(ring_max.x, wp.x), math::max(ring_max.y, wp.y), math::max(ring_max.z, wp.z) };
-					}
-				}
-				const double RING_EPS = 1e-9;
-				bool in_ring = p_opt.x >= ring_min.x - RING_EPS && p_opt.x <= ring_max.x + RING_EPS
-					&& p_opt.y >= ring_min.y - RING_EPS && p_opt.y <= ring_max.y + RING_EPS
-					&& p_opt.z >= ring_min.z - RING_EPS && p_opt.z <= ring_max.z + RING_EPS;
-				if (in_ring)
-				{
-					if (u_sym && v_sym) p_opt.x = 0.0;
-					double t_opt = edge_len_sq > 1e-24
-						? math::clamp((p_opt - pu).dot(edge_vec) / edge_len_sq, 0.0, 1.0)
-						: 0.5;
-					cands[cand_count++] = { .pos = p_opt, .cost = q.eval(p_opt), .seg_t = t_opt };
-				}
-			}
-		}
+	res.edge_is_uv_seam = pins.edge_is_uv_seam;
+	res.uv_u0 = pins.uv_u0;
+	res.uv_v0 = pins.uv_v0;
+	res.uv_u1 = pins.uv_u1;
+	res.uv_v1 = pins.uv_v1;
+	res.shared_count = topo.shared_count;
+	res.shared_tris = topo.shared_tris;
 
-		double t_seg = q.optimal_segment_t(pu, pv);
-		Vec3d p_seg = pu + edge_vec * t_seg;
-		if (u_sym && v_sym)
-		{
-			p_seg.x = 0.0;
-			mid.x = 0.0;
-		}
-		cands[cand_count++] = { .pos = p_seg, .cost = q.eval(p_seg), .seg_t = t_seg };
-		cands[cand_count++] = { .pos = mid, .cost = q.eval(mid), .seg_t = 0.5 };
-		cands[cand_count++] = { .pos = pu, .cost = q.eval(pu), .seg_t = 0.0 };
-		cands[cand_count++] = { .pos = pv, .cost = q.eval(pv), .seg_t = 1.0 };
-
-		// Insertion-sort candidates by lowest quadric error.
-		for (sz i = 1; i < cand_count; i++)
-		{
-			CandidatePos key = cands[i];
-			sz j = i - 1;
-			while (j >= 0 && cands[j].cost > key.cost)
-			{
-				cands[j + 1] = cands[j];
-				j--;
-			}
-			cands[j + 1] = key;
-		}
-	}
-
-	res.edge_is_uv_seam = edge_is_uv_seam;
-	res.uv_u0 = uv_u0;
-	res.uv_v0 = uv_v0;
-	res.uv_u1 = uv_u1;
-	res.uv_v1 = uv_v1;
-	res.shared_count = shared_count;
-	res.shared_tris = shared_tris;
-
-	sz skip0 = shared_tris[0];
-	sz skip1 = shared_count > 1 ? shared_tris[1] : -1;
+	sz skip0 = topo.shared_tris[0];
+	sz skip1 = topo.shared_count > 1 ? topo.shared_tris[1] : -1;
 
 	double cost_mult = 1.0;
 	double extra_edge_bias = 0.0;
-	if (sharp_break)
+	if (pins.sharp_break)
 	{
 		cost_mult *= 4.0;
 		extra_edge_bias += DEC_SHARP_BREAK_EDGE_PENALTY * edge_len_sq * edge_len_sq;
 	}
-	if (both_on_relaxed_uv_seam)
+	if (pins.both_on_relaxed_uv_seam)
 	{
-		bool straight_seam = edge_is_uv_seam && star_u.uv_seams == 2 && star_v.uv_seams == 2 && !edge_is_uv_dart;
+		bool straight_seam = pins.edge_is_uv_seam && star_u.uv_seams == 2 && star_v.uv_seams == 2 && !pins.edge_is_uv_dart;
 		if (straight_seam)
 		{
 			cost_mult *= 1.5;
@@ -1133,7 +1149,7 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 	}
 
 	double min_int_x = 0.0;
-	if (ctx.sym_x_plane && !u_sym && !v_sym)
+	if (ctx.sym_x_plane && !pins.u_sym && !pins.v_sym)
 	{
 		min_int_x = math::min(DEC_SYM_PLANE_EPS * 2.0, math::min(pu.x, pv.x));
 	}
@@ -1144,7 +1160,7 @@ fn CollapseEval evaluate_collapse(DecimateCtx* ctx, uint u, uint v) @local
 		if (!kmath::is_finite_vec3d(c.pos) || !math::is_finite(c.cost)) continue;
 		if (ctx.sym_x_plane)
 		{
-			if (u_sym || v_sym)
+			if (pins.u_sym || pins.v_sym)
 			{
 				c.pos.x = 0.0;
 			}
@@ -1185,7 +1201,6 @@ fn void push_edge_candidate(DecimateCtx* ctx, uint a, uint b) @local
 		.v = v,
 		.ver_u = ctx.vert_ver[u],
 		.ver_v = ctx.vert_ver[v],
-		.pos = ev.pos,
 	});
 }
 
@@ -1239,7 +1254,7 @@ fn void execute_collapse(DecimateCtx* ctx, uint u, uint v, CollapseEval* ev) @lo
 	// 3. Transfer sharp edge flags from v to u.
 	if (ctx.detect_sharp)
 	{
-		(void)ctx.sharp_edges.remove(dec_edge_key(u, v));
+		(void)ctx.sharp_edges.remove(undirected_edge_key(u, v));
 		sz sc = ctx.vert_tri_head[v];
 		while (sc >= 0)
 		{
@@ -1251,11 +1266,30 @@ fn void execute_collapse(DecimateCtx* ctx, uint u, uint v, CollapseEval* ev) @lo
 			{
 				uint w = tri.v[k];
 				if (w == u || w == v) continue;
-				ulong kv = dec_edge_key(v, w);
+				ulong kv = undirected_edge_key(v, w);
 				if (ctx.sharp_edges.has_key(kv))
 				{
 					(void)ctx.sharp_edges.remove(kv);
-					ctx.sharp_edges[dec_edge_key(u, w)] = true;
+					ctx.sharp_edges[undirected_edge_key(u, w)] = true;
+				}
+			}
+		}
+		// Transfer count==1 symmetry-seam sharp edges whose sole `+X` triangle was just collapsed.
+		for (sz i = 0; i < ev.shared_count; i++)
+		{
+			WorkTri* tri = &ctx.tris[ev.shared_tris[i]];
+			for (sz k = 0; k < 3; k++)
+			{
+				uint opp = tri.v[k];
+				if (opp == u || opp == v) continue;
+				ulong kv = undirected_edge_key(v, opp);
+				if (ctx.sharp_edges.has_key(kv))
+				{
+					(void)ctx.sharp_edges.remove(kv);
+					if (ctx.sym_x_plane && ctx.vert_on_sym[u] && ctx.vert_on_sym[opp])
+					{
+						ctx.sharp_edges[undirected_edge_key(u, opp)] = true;
+					}
 				}
 			}
 		}
@@ -1347,7 +1381,7 @@ fn void execute_collapse(DecimateCtx* ctx, uint u, uint v, CollapseEval* ev) @lo
 
 		push_unique {uint}(&ctx.ring_verts, w1);
 		push_unique {uint}(&ctx.ring_verts, w2);
-		push_unique {ulong}(&ctx.link_edges, dec_edge_key(w1, w2));
+		push_unique {ulong}(&ctx.link_edges, undirected_edge_key(w1, w2));
 	}
 
 	foreach (w : ctx.ring_verts) push_edge_candidate(ctx, u, w);
@@ -1385,7 +1419,7 @@ fn void classify_initial_edge(
 				if (ndot < cos_sharp - 1e-6)
 				{
 					add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_SHARP_WEIGHT * len_sq * fw);
-					ctx.sharp_edges[dec_edge_key(ie.a, ie.b)] = true;
+					ctx.sharp_edges[undirected_edge_key(ie.a, ie.b)] = true;
 					sharp_deg[ie.a]++;
 					sharp_deg[ie.b]++;
 				}
@@ -1428,7 +1462,7 @@ fn void classify_initial_edge(
 		if (ndot < cos_sharp - 1e-6)
 		{
 			add_edge_perp_penalty(ctx, ie.a, ie.b, ev, n0, n1, DEC_SHARP_WEIGHT * len_sq * fw);
-			ctx.sharp_edges[dec_edge_key(ie.a, ie.b)] = true;
+			ctx.sharp_edges[undirected_edge_key(ie.a, ie.b)] = true;
 			bool sym_cross = ctx.sym_x_plane && (ctx.vert_on_sym[ie.a] != ctx.vert_on_sym[ie.b]);
 			sharp_deg[ie.a] += (sym_cross && ctx.vert_on_sym[ie.a]) ? 2 : 1;
 			sharp_deg[ie.b] += (sym_cross && ctx.vert_on_sym[ie.b]) ? 2 : 1;
@@ -1450,11 +1484,7 @@ fn PolyMesh op_decimate_core(
 {
 	sz input_tris = mesh.tri_count();
 	PolyMesh out;
-	out.init(allocator);
-	out.smooth_shading = mesh.smooth_shading;
-	out.smooth_angle_deg = mesh.smooth_angle_deg;
-	out.pivot = mesh.pivot;
-	out.copy_regions_from(mesh);
+	out.init_like(mesh, allocator);
 
 	@pool()
 	{
@@ -1496,7 +1526,6 @@ fn PolyMesh op_decimate_core(
 		ctx.has_uvs = has_uvs;
 		ctx.detect_sharp = detect_sharp;
 		ctx.sym_x_plane = sym_x_plane;
-		ctx.origin = origin;
 		ctx.pos = alloc::new_array(tmem, Vec3d, vert_count);
 		ctx.quadrics = alloc::new_array(tmem, SymMat4, vert_count);
 		ctx.vert_ver = alloc::new_array(tmem, uint, vert_count);
@@ -1597,7 +1626,7 @@ fn PolyMesh op_decimate_core(
 				uint vj = tri.v[(k + 1) % 3];
 				uint lo = vi < vj ? vi : vj;
 				uint hi = vi < vj ? vj : vi;
-				ulong ek = ((ulong)lo << 32) | (ulong)hi;
+				ulong ek = undirected_edge_key(vi, vj);
 				InitEdge ie = init_edges[ek] ?? { .a = lo, .b = hi, .t0 = -1, .t1 = -1 };
 				if (ie.count == 0)
 				{
@@ -1693,7 +1722,6 @@ fn PolyMesh op_decimate_core(
 					.v = item.v,
 					.ver_u = ctx.vert_ver[item.u],
 					.ver_v = ctx.vert_ver[item.v],
-					.pos = ev.pos,
 				});
 				continue;
 			}
@@ -1752,7 +1780,7 @@ fn PolyMesh? op_decimate_symmetric(
 
 	PolyMesh half = clone_without_plane_faces(&bisected, X, DEC_SYM_PLANE_EPS, allocator);
 	defer half.free();
-	mesh_weld_preserving_regions(&half, DEC_SYM_PLANE_EPS);
+	half.weld_vertices(DEC_SYM_PLANE_EPS);
 
 	sz half_in_tris = half.tri_count();
 	if (half.faces.len() == 0 || half.verts.len() == 0 || half_in_tris == 0)
@@ -1796,9 +1824,7 @@ fn PolyMesh? op_decimate_symmetric(
 	defer half_dec.free();
 
 	PolyMesh mirrored = op_mirror(&half_dec, X, keep_original: true, weld: true, allocator: allocator);
-	mirrored.smooth_shading = mesh.smooth_shading;
-	mirrored.smooth_angle_deg = mesh.smooth_angle_deg;
-	mirrored.pivot = mesh.pivot;
+	mirrored.copy_meta_from(mesh);
 	return mirrored;
 }
 

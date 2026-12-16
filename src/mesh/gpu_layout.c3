@@ -70,13 +70,7 @@ fn void optimize_vertex_cache(uint[] indices, sz vertex_count) => @pool()
 	float[] vscore = alloc::new_array(tmem, float, vertex_count);
 	for (sz v = 0; v < vertex_count; v++) vscore[v] = forsyth_vertex_score(-1, remaining[v]);
 
-	float[] tscore = alloc::new_array(tmem, float, tri_count);
 	bool[] emitted = alloc::new_array(tmem, bool, tri_count);
-	for (sz t = 0; t < tri_count; t++)
-	{
-		tscore[t] = vscore[indices[t * 3]] + vscore[indices[t * 3 + 1]] + vscore[indices[t * 3 + 2]];
-	}
-
 	uint[] out = alloc::new_array(tmem, uint, indices.len);
 	// Room for the cache plus the 3 vertices pushed in front before the tail is evicted.
 	uint[FORSYTH_CACHE_SIZE + 3] cache;
@@ -85,9 +79,15 @@ fn void optimize_vertex_cache(uint[] indices, sz vertex_count) => @pool()
 	sz scan_cursor = 0;
 
 	sz best = 0;
+	float best_init_score = vscore[indices[0]] + vscore[indices[1]] + vscore[indices[2]];
 	for (sz t = 1; t < tri_count; t++)
 	{
-		if (tscore[t] > tscore[best]) best = t;
+		float score = vscore[indices[t * 3]] + vscore[indices[t * 3 + 1]] + vscore[indices[t * 3 + 2]];
+		if (score > best_init_score)
+		{
+			best_init_score = score;
+			best = t;
+		}
 	}
 
 	for (sz emitted_count = 0; emitted_count < tri_count; emitted_count++)
@@ -110,9 +110,11 @@ fn void optimize_vertex_cache(uint[] indices, sz vertex_count) => @pool()
 			remaining[v]--;
 		}
 
-		// LRU update: emitted vertices move to the front, the rest shift back.
+		// LRU update: emitted vertices move to the front (deduplicated for degenerate tris).
 		sz next_len = 0;
-		foreach (v : tv) next_cache[next_len++] = v;
+		next_cache[next_len++] = tv[0];
+		if (tv[1] != tv[0]) next_cache[next_len++] = tv[1];
+		if (tv[2] != tv[0] && tv[2] != tv[1]) next_cache[next_len++] = tv[2];
 		for (sz c = 0; c < cache_len; c++)
 		{
 			uint v = cache[c];
@@ -139,7 +141,6 @@ fn void optimize_vertex_cache(uint[] indices, sz vertex_count) => @pool()
 			{
 				uint t = adj[a];
 				float score = vscore[indices[t * 3]] + vscore[indices[t * 3 + 1]] + vscore[indices[t * 3 + 2]];
-				tscore[t] = score;
 				if (score > best_score || (score == best_score && (sz)t < next_best))
 				{
 					best_score = score;
@@ -170,6 +171,7 @@ fn void optimize_vertex_cache(uint[] indices, sz vertex_count) => @pool()
  @param vertex_count : "Number of vertices the indices refer to"
  @param cache_size : "Simulated FIFO cache entries"
  @require indices.len % 3 == 0 : "Indices must form whole triangles"
+ @require vertex_count >= 0 && vertex_count <= (sz)uint::max : "Vertex count out of range"
  @require cache_size > 0 : "Cache size must be positive"
 
  @return "Misses per triangle, or 0 for an empty list"

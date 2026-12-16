@@ -423,12 +423,8 @@ struct EdgeSelector
 	double sharp_deg;      // dihedral threshold in degrees for `SHARP`/`OUTER_RIM` (default `30.0` when `<= 0`)
 }
 
-fn ulong sel_edge_key(uint a, uint b) @local @inline
-{
-	return ((ulong)a << 32) | (ulong)b;
-}
-
-fn double compute_dihedral_deg(Vec3d na, Vec3d nb) @local @inline
+<* Compute the exterior dihedral angle in degrees (`[0, 180]`) between two unit face normals (`0` if degenerate). *>
+fn double compute_dihedral_deg(Vec3d na, Vec3d nb) @private @inline
 {
 	if (na.dot(na) <= 0.5 || nb.dot(nb) <= 0.5) return 0.0;
 	double cos_angle = math::clamp(na.dot(nb), -1.0, 1.0);
@@ -437,9 +433,9 @@ fn double compute_dihedral_deg(Vec3d na, Vec3d nb) @local @inline
 
 fn bool box_contains_point(Aabb3d box, Vec3d p) @local @inline
 {
-	return p.x >= box.min.x - BOX_SELECT_EPS && p.x <= box.max.x + BOX_SELECT_EPS
-		&& p.y >= box.min.y - BOX_SELECT_EPS && p.y <= box.max.y + BOX_SELECT_EPS
-		&& p.z >= box.min.z - BOX_SELECT_EPS && p.z <= box.max.z + BOX_SELECT_EPS;
+	// Callers may populate `min`/`max` without setting `valid`; `is_valid_select_box` already checked bounds.
+	box.valid = true;
+	return box.contains_point(p, BOX_SELECT_EPS);
 }
 
 fn bool face_matches_cardinal(Vec3d n, FaceSelectorKind kind) @local @inline
@@ -511,7 +507,7 @@ fn void extract_edges_into(PolyMesh* m, Vec3d[] fnormals, List {UndirectedEdge}*
 
 			uint a = v0 < v1 ? v0 : v1;
 			uint b = v0 < v1 ? v1 : v0;
-			ulong key = sel_edge_key(a, b);
+			ulong key = undirected_edge_key(a, b);
 
 			if (try idx = edge_index[key])
 			{
@@ -725,7 +721,7 @@ fn bool prepare_normal_query(Vec3d normal, double angle_deg, Vec3d* dir_out, dou
 	return true;
 }
 
-fn void eval_atom_mask(PolyMesh* m, FaceSelector* sel, FaceSelectorAtom atom, bool[] mask) @local
+fn void eval_atom_mask(PolyMesh* m, FaceSelectorAtom atom, String tag_pat, bool[] mask) @local
 {
 	sz face_count = m.faces.len();
 	switch (atom.kind)
@@ -738,12 +734,11 @@ fn void eval_atom_mask(PolyMesh* m, FaceSelector* sel, FaceSelectorAtom atom, bo
 				if (m.faces[fi].material == atom.material) mask[fi] = true;
 			}
 		case BY_TAG:
-			String pat = atom_tag_pattern(sel, atom);
-			if (pat.len == 0 || m.region_names.len() == 0) return;
+			if (tag_pat.len == 0 || m.region_names.len() == 0) return;
 			for (sz fi = 0; fi < face_count; fi++)
 			{
 				RegionId rid = m.faces[fi].region_id;
-				if (rid != 0 && region_matches_pattern(m.region_name(rid), pat)) mask[fi] = true;
+				if (rid != 0 && region_matches_pattern(m.region_name(rid), tag_pat)) mask[fi] = true;
 			}
 		case BY_BOX:
 			if (!is_valid_select_box(atom.box)) return;
@@ -776,7 +771,7 @@ fn void eval_atom_mask(PolyMesh* m, FaceSelector* sel, FaceSelectorAtom atom, bo
 	}
 }
 
-// Must run inside an active `@pool()`. Caller owns `out_mask` outside this pool when passing `tmem`.
+// Must run inside an active `@pool()`.
 fn void eval_compound_mask(PolyMesh* m, FaceSelector* sel, bool[] out_mask) @local
 {
 	if (!compound_is_valid(sel)) return;
@@ -792,7 +787,8 @@ fn void eval_compound_mask(PolyMesh* m, FaceSelector* sel, bool[] out_mask) @loc
 			case PUSH_ATOM:
 				if (sp >= MAX_FACE_SEL_OPS || op.atom_idx >= sel.atom_count) return;
 				bool[] buf = alloc::new_array(tmem, bool, face_count);
-				eval_atom_mask(m, sel, sel.atoms[op.atom_idx], buf);
+				FaceSelectorAtom atom = sel.atoms[op.atom_idx];
+				eval_atom_mask(m, atom, atom_tag_pattern(sel, atom), buf);
 				stack[sp++] = buf;
 			case OP_NOT:
 				if (sp < 1) return;
@@ -824,11 +820,6 @@ fn void eval_compound_mask(PolyMesh* m, FaceSelector* sel, bool[] out_mask) @loc
 	for (sz fi = 0; fi < face_count; fi++) out_mask[fi] = result[fi];
 }
 
-fn void eval_compound_mask_pooled(PolyMesh* m, FaceSelector* sel, bool[] out_mask) @local => @pool()
-{
-	eval_compound_mask(m, sel, out_mask);
-}
-
 <*
  Return the indices of all faces in `m` matching `sel`, in ascending face-index order.
 
@@ -838,80 +829,32 @@ fn void eval_compound_mask_pooled(PolyMesh* m, FaceSelector* sel, bool[] out_mas
 
  @return "Owned list of matching face indices; caller frees"
 *>
-fn List {sz} select_faces(PolyMesh* m, FaceSelector sel, Allocator allocator = mem)
+fn List {sz} select_faces(PolyMesh* m, FaceSelector sel, Allocator allocator = mem) => @pool()
 {
 	List {sz} out;
 	out.init(allocator);
 	sz face_count = m.faces.len();
 	if (face_count == 0) return out;
 
-	switch (sel.kind)
+	if (sel.kind == ALL)
 	{
-		case ALL:
-			out.reserve(face_count);
-			for (sz fi = 0; fi < face_count; fi++) out.push(fi);
-		case BY_MAT:
-			for (sz fi = 0; fi < face_count; fi++)
-			{
-				if (m.faces[fi].material == sel.material) out.push(fi);
-			}
-		case BY_TAG:
-			String pat = sel.tag_pattern();
-			if (pat.len == 0 || m.region_names.len() == 0) return out;
-			for (sz fi = 0; fi < face_count; fi++)
-			{
-				RegionId rid = m.faces[fi].region_id;
-				if (rid != 0 && region_matches_pattern(m.region_name(rid), pat)) out.push(fi);
-			}
-		case BY_BOX:
-			if (!is_valid_select_box(sel.box)) return out;
-			for (sz fi = 0; fi < face_count; fi++)
-			{
-				if (box_contains_point(sel.box, face_centroid(m, fi))) out.push(fi);
-			}
-		case BY_NORMAL:
-			Vec3d dir;
-			double cos_thresh;
-			if (!prepare_normal_query(sel.normal, sel.angle_deg, &dir, &cos_thresh)) return out;
-			for (sz fi = 0; fi < face_count; fi++)
-			{
-				Vec3d n = m.face_normal(fi);
-				if (n.dot(n) > 0.5 && n.dot(dir) >= cos_thresh - ANGLE_COS_EPS) out.push(fi);
-			}
-		case TOP:
-		case BOTTOM:
-		case FRONT:
-		case BACK:
-		case LEFT:
-		case RIGHT:
-		case SIDES:
-			for (sz fi = 0; fi < face_count; fi++)
-			{
-				if (face_matches_cardinal(m.face_normal(fi), sel.kind)) out.push(fi);
-			}
-		case COMPOUND:
-			if (allocator == tmem)
-			{
-				// Keep `out_mask` in the caller's pool so pushing into `out` after the inner pool survives.
-				bool[] mask = alloc::new_array(tmem, bool, face_count);
-				eval_compound_mask_pooled(m, &sel, mask);
-				for (sz fi = 0; fi < face_count; fi++)
-				{
-					if (mask[fi]) out.push(fi);
-				}
-			}
-			else
-			{
-				@pool()
-				{
-					bool[] mask = alloc::new_array(tmem, bool, face_count);
-					eval_compound_mask(m, &sel, mask);
-					for (sz fi = 0; fi < face_count; fi++)
-					{
-						if (mask[fi]) out.push(fi);
-					}
-				};
-			}
+		out.reserve(face_count);
+		for (sz fi = 0; fi < face_count; fi++) out.push(fi);
+		return out;
+	}
+
+	bool[] mask = alloc::new_array(tmem, bool, face_count);
+	if (sel.kind == COMPOUND)
+	{
+		eval_compound_mask(m, &sel, mask);
+	}
+	else
+	{
+		eval_atom_mask(m, selector_as_atom(&sel), sel.tag_pattern(), mask);
+	}
+	for (sz fi = 0; fi < face_count; fi++)
+	{
+		if (mask[fi]) out.push(fi);
 	}
 
 	return out;
@@ -979,14 +922,30 @@ fn List {UndirectedEdge} select_edges(PolyMesh* m, EdgeSelector sel, Allocator a
 	return out;
 }
 
-fn void select_face_boundary_edges_into(
+<*
+ Select every undirected perimeter edge of faces in `m` matching `faces`.
+
+ Includes every edge where at least one incident face matches `faces`, and either the edge
+ is an open mesh boundary (`is_boundary`) or another incident face does not match `faces`.
+
+ @param [&in] m : "Mesh to inspect"
+ @param faces : "Face selector defining the target face island or region"
+ @param [&inout] allocator : "Allocator for the returned edge list"
+
+ @return "Owned list of boundary/perimeter undirected edges; caller frees"
+*>
+fn List {UndirectedEdge} select_face_boundary_edges(
 	PolyMesh* m,
 	FaceSelector faces,
-	List {UndirectedEdge}* out) @local
+	Allocator allocator = mem) => @pool()
 {
+	List {UndirectedEdge} out;
+	out.init(allocator);
 	sz face_count = m.faces.len();
+	if (face_count == 0 || m.verts.len() == 0) return out;
+
 	List {sz} matched_faces = select_faces(m, faces, tmem);
-	if (matched_faces.len() == 0) return;
+	if (matched_faces.len() == 0) return out;
 
 	bool[] face_mask = alloc::new_array(tmem, bool, face_count);
 	foreach (fi : matched_faces)
@@ -1025,9 +984,7 @@ fn void select_face_boundary_edges_into(
 				uint v0 = loop[k];
 				uint v1 = loop[(k + 1) % loop.len];
 				if (v0 == v1) continue;
-				uint a = v0 < v1 ? v0 : v1;
-				uint b = v0 < v1 ? v1 : v0;
-				ulong key = sel_edge_key(a, b);
+				ulong key = undirected_edge_key(v0, v1);
 				nm_state[key] = (nm_state[key] ?? (char)0) | bit;
 			}
 		}
@@ -1037,7 +994,7 @@ fn void select_face_boundary_edges_into(
 	{
 		if (e.is_non_manifold)
 		{
-			if ((nm_state[sel_edge_key(e.a, e.b)] ?? (char)0) == (char)3) out.push(e);
+			if ((nm_state[undirected_edge_key(e.a, e.b)] ?? (char)0) == (char)3) out.push(e);
 			continue;
 		}
 		bool a_hit = face_mask[e.face_a];
@@ -1049,40 +1006,7 @@ fn void select_face_boundary_edges_into(
 		bool b_hit = e.face_b >= 0 && face_mask[e.face_b];
 		if (a_hit != b_hit) out.push(e);
 	}
-}
 
-<*
- Select every undirected perimeter edge of faces in `m` matching `faces`.
-
- Includes every edge where at least one incident face matches `faces`, and either the edge
- is an open mesh boundary (`is_boundary`) or another incident face does not match `faces`.
-
- @param [&in] m : "Mesh to inspect"
- @param faces : "Face selector defining the target face island or region"
- @param [&inout] allocator : "Allocator for the returned edge list"
-
- @return "Owned list of boundary/perimeter undirected edges; caller frees"
-*>
-fn List {UndirectedEdge} select_face_boundary_edges(
-	PolyMesh* m,
-	FaceSelector faces,
-	Allocator allocator = mem)
-{
-	List {UndirectedEdge} out;
-	out.init(allocator);
-	if (m.faces.len() == 0 || m.verts.len() == 0) return out;
-
-	if (allocator == tmem)
-	{
-		select_face_boundary_edges_into(m, faces, &out);
-	}
-	else
-	{
-		@pool()
-		{
-			select_face_boundary_edges_into(m, faces, &out);
-		};
-	}
 	return out;
 }
 
@@ -1180,7 +1104,6 @@ fn sz op_crease_edges(
 	sz face_count = m.faces.len();
 	List {sz} matched_faces = select_faces(m, face_sel, tmem);
 	if (matched_faces.len() == 0) return 0;
-	if (face_count <= 0) return 0;
 
 	bool[] face_mask = alloc::new_array(tmem, bool, face_count);
 	foreach (fi : matched_faces) face_mask[fi] = true;

@@ -21,20 +21,20 @@ enum EarStyle : char
 	GOBLIN,
 }
 
-<* Rest arm posture for `HumanoidBaseParams`. *>
-enum HumanoidPose : char
+<* Rest arm posture for `HumanoidBaseParams`, carrying arm drop and forward elbow angles in degrees. *>
+enum HumanoidPose : char (double arm_drop_deg, double elbow_fwd_deg)
 {
-	APOSE,
-	TPOSE,
-	RELAXED,
+	APOSE   { 36.0,  6.0 },
+	TPOSE   {  2.0,  6.0 },
+	RELAXED { 58.0, 10.0 },
 }
 
-<* Facial style preset for `HeadBaseParams` and `HumanoidBaseParams`. *>
-enum HeadStyle : char
+<* Facial style preset for `HeadBaseParams` and `HumanoidBaseParams`, carrying its minimum anime blend. *>
+enum HeadStyle : char (double base_anime)
 {
-	REALISTIC,
-	STYLIZED,
-	ANIME,
+	REALISTIC { 0.00 },
+	STYLIZED  { 0.45 },
+	ANIME     { 1.00 },
 }
 
 <* Whole-body stylized and realistic proportion presets for `HumanoidBaseParams`. *>
@@ -218,7 +218,6 @@ struct HumanoidBaseParams
 	double arm_len;        // arm length multiplier (`0.4 .. 2.0`, default `1.0`)
 	double neck_len;       // neck height multiplier (`0.3 .. 2.0`, default `1.0`)
 	double spine_arch;     // S-curve spinal posture (`-0.5 .. 1.5`, default `0.35`)
-	HumanoidArchetype archetype; // proportion preset tag (`ADULT` default)
 	double hand_scale;     // bilateral 5-finger hand scale (`0.5 .. 2.2`, default `1.0`)
 	double foot_scale;     // bilateral foot length/width/height scale (`0.5 .. 2.2`, default `1.0`)
 	double wrist_thick;    // distal forearm/wrist girth multiplier (`0.5 .. 2.0`, default `1.0`)
@@ -318,7 +317,6 @@ fn HumanoidBaseParams default_humanoid_base_params()
 		.arm_len = 1.0,
 		.neck_len = 1.0,
 		.spine_arch = 0.35,
-		.archetype = ADULT,
 		.hand_scale = 1.0,
 		.foot_scale = 1.0,
 		.wrist_thick = 1.0,
@@ -339,7 +337,6 @@ fn HumanoidBaseParams default_humanoid_base_params()
 fn HumanoidBaseParams humanoid_base_for_archetype(HumanoidArchetype arch)
 {
 	HumanoidBaseParams p = default_humanoid_base_params();
-	p.archetype = arch;
 	switch (arch)
 	{
 		case ADULT:
@@ -465,7 +462,7 @@ fn bool valid_mult(double v, double max_val = 4.0) @local @inline
 	return math::is_finite(v) && v > 0.1 && v <= max_val;
 }
 
-fn bool? validate_head_params(HeadBaseParams p) @local
+fn void? validate_head_params(HeadBaseParams p) @local
 {
 	if (!math::is_finite(p.scale) || p.scale <= 0.0) return INVALID_ANATOMY_ARGS~;
 	if (p.subdivs < 0 || p.subdivs > 2) return INVALID_ANATOMY_ARGS~;
@@ -495,10 +492,9 @@ fn bool? validate_head_params(HeadBaseParams p) @local
 	{
 		return INVALID_ANATOMY_ARGS~;
 	}
-	return true;
 }
 
-fn bool? validate_hand_params(HandBaseParams p) @local
+fn void? validate_hand_params(HandBaseParams p) @local
 {
 	if (!math::is_finite(p.scale) || p.scale <= 0.0) return INVALID_ANATOMY_ARGS~;
 	if (p.side != 1 && p.side != -1) return INVALID_ANATOMY_ARGS~;
@@ -511,10 +507,9 @@ fn bool? validate_hand_params(HandBaseParams p) @local
 	{
 		return INVALID_ANATOMY_ARGS~;
 	}
-	return true;
 }
 
-fn bool? validate_humanoid_params(HumanoidBaseParams p) @local
+fn void? validate_humanoid_params(HumanoidBaseParams p) @local
 {
 	if (!valid_range(p.height, 0.30, 10.0)) return INVALID_ANATOMY_ARGS~;
 	if (!valid_range(p.build, -1.5, 1.5)) return INVALID_ANATOMY_ARGS~;
@@ -542,7 +537,6 @@ fn bool? validate_humanoid_params(HumanoidBaseParams p) @local
 	if (!valid_range(p.muscle_tone, 0.0, 1.0)) return INVALID_ANATOMY_ARGS~;
 	if (p.subdivs < 0 || p.subdivs > 2) return INVALID_ANATOMY_ARGS~;
 	validate_head_params(p.head)!;
-	return true;
 }
 
 // Emits single-sided or exact X=0 mirrored all-quad geometry with zero weld tolerances.
@@ -662,6 +656,176 @@ fn Vec3d rotate_about_axis(Vec3d v, Vec3d axis_unit, double rad) @local
 	return v * c + axis_unit.cross(v) * s + axis_unit * (axis_unit.dot(v) * (1.0 - c));
 }
 
+// Emit the 4 fingers (Index, Middle, Ring, Pinky) out of knuckle sockets k = 0, 2, 4, 6.
+fn void emit_right_hand_fingers(
+	SymMeshBuilder* b,
+	HandBaseParams p,
+	Mat4d xform,
+	float uv_w,
+	uint[8] tp2,
+	uint[8] bp2,
+	double[8] p2_x,
+	double[8] p2_z,
+	double[8] p2_yt,
+	double[8] p2_yb,
+	RegionId[4] r_fingers) @local
+{
+	double s = p.scale;
+	double th = p.thick;
+	double fl = p.finger_len;
+
+	double[3][4] phal_lens = {
+		{ 0.040, 0.026, 0.022 }, // index
+		{ 0.044, 0.029, 0.023 }, // middle (total 0.091 + 0.096 = 0.187m)
+		{ 0.041, 0.027, 0.022 }, // ring
+		{ 0.032, 0.021, 0.018 }, // pinky
+	};
+	double[4] finger_rad_z = { 0.0086, 0.0090, 0.0084, 0.0072 };
+	double[4] finger_rad_y = { 0.0088, 0.0092, 0.0086, 0.0075 };
+	double[4] spread_deg = { 12.0, 1.5, -8.0, -19.0 };
+	double[4] rest_splay_deg = { 2.0, 0.0, -1.5, -4.0 };
+	double[4] curl_cascade = { 0.90, 1.00, 1.08, 1.16 };
+	double spread_eff = p.spread >= 0.0 ? p.spread : p.spread * 0.35;
+
+	for (sz fi = 0; fi < 4; fi++)
+	{
+		sz k = fi * 2;
+		uint[4] prev_ring = { tp2[k], bp2[k], bp2[k + 1], tp2[k + 1] };
+
+		double kx = 0.5 * (p2_x[k] + p2_x[k + 1]);
+		double kz = 0.5 * (p2_z[k] + p2_z[k + 1]);
+		double ky = 0.25 * (p2_yt[k] + p2_yt[k + 1] + p2_yb[k] + p2_yb[k + 1]);
+		Vec3d cursor = { kx, ky, kz };
+
+		double yaw_deg = spread_deg[fi] * spread_eff + rest_splay_deg[fi];
+		if (p.curl > 0.0) yaw_deg -= kz / (0.04 * s) * (4.0 * p.curl);
+		double yaw = kmath::deg_to_rad(yaw_deg);
+		Vec3d dir_flat = { math::cos(yaw), 0.0, math::sin(yaw) };
+		Vec3d side_z = { -math::sin(yaw), 0.0, math::cos(yaw) };
+		Vec3d up_y = { 0.0, 1.0, 0.0 };
+
+		double cf = math::clamp(p.curl * curl_cascade[fi], -0.25, 1.15);
+		double[4] cum_pitch = {
+			kmath::deg_to_rad(34.0 * cf),
+			kmath::deg_to_rad(68.0 * cf),
+			kmath::deg_to_rad(138.0 * cf),
+			kmath::deg_to_rad(192.0 * cf),
+		};
+
+		double rz = finger_rad_z[fi] * s * th;
+		double ry = finger_rad_y[fi] * s * th;
+		double l0 = phal_lens[fi][0] * s * fl;
+		double l1 = phal_lens[fi][1] * s * fl;
+		double l2 = phal_lens[fi][2] * s * fl;
+
+		// Extra stations refine knuckle creases, phalanx bellies, and the dorsal fingernail-bed bevel.
+		double rem_prox = math::max(0.004 * s, l0 - 0.008 * s * fl);
+		double[6] seg_step = {
+			0.008 * s * fl,
+			rem_prox * 0.50, rem_prox * 0.50,
+			l1,
+			l2 * 0.72, l2 * 0.28,
+		};
+		double[6] seg_pitch = {
+			cum_pitch[0], cum_pitch[0], cum_pitch[0],
+			cum_pitch[1], cum_pitch[2], cum_pitch[3],
+		};
+		double[6] seg_rz = { 1.02, 1.00, 0.98, 0.91, 0.87, 0.45 };
+		double[6] seg_ry = { 1.02, 0.99, 0.96, 0.89, 0.78, 0.40 };
+		double[6] seg_dorsal = { 0.0, 0.0, 0.0005, 0.0005, 0.0, 0.0 };
+		double[6] seg_nail_top = { 1.0, 1.0, 1.0, 1.0, 0.78, 0.65 };
+		double[6] seg_nail_z = { 1.0, 1.0, 1.0, 1.0, 0.92, 0.85 };
+		double[6] seg_pad_bot = { 1.0, 1.0, 1.0, 1.0, 1.08, 1.14 };
+
+		for (sz st = 0; st < 6; st++)
+		{
+			double cp = math::cos(seg_pitch[st]);
+			double sp = math::sin(seg_pitch[st]);
+			Vec3d fwd = dir_flat * cp - up_y * sp;
+			Vec3d n_up = up_y * cp + dir_flat * sp;
+			cursor += fwd * seg_step[st];
+
+			Vec3d ring_center = cursor + n_up * (seg_dorsal[st] * s * th);
+			double rsz = rz * seg_rz[st];
+			double rsz_top = rsz * seg_nail_z[st];
+			double rsy_top = ry * seg_ry[st] * seg_nail_top[st];
+			double rsy_bot = ry * seg_ry[st] * seg_pad_bot[st];
+			uint[4] cur_ring = {
+				b.add_side(xform.mul_point(ring_center + n_up * rsy_top + side_z * rsz_top)),
+				b.add_side(xform.mul_point(ring_center - n_up * rsy_bot + side_z * rsz)),
+				b.add_side(xform.mul_point(ring_center - n_up * rsy_bot - side_z * rsz)),
+				b.add_side(xform.mul_point(ring_center + n_up * rsy_top - side_z * rsz_top)),
+			};
+			b.bridge_ring_opp(prev_ring[..], cur_ring[..], uv_w, r_fingers[fi]);
+			prev_ring = cur_ring;
+		}
+		b.add_quad(prev_ring[0], prev_ring[1], prev_ring[2], prev_ring[3], uv_w, r_fingers[fi]);
+	}
+}
+
+// Emit the opposable thumb out of the +Z palm socket between W1 and P1 (CMC, shaft, MCP, IP, nail bed, tip).
+fn void emit_right_hand_thumb(
+	SymMeshBuilder* b,
+	HandBaseParams p,
+	Mat4d xform,
+	float uv_w,
+	uint[4] thumb_socket,
+	Vec3d start_pos,
+	RegionId r_thumb) @local
+{
+	double s = p.scale;
+	double th = p.thick;
+	double fl = p.finger_len;
+
+	uint[4] thumb_prev = thumb_socket;
+	Vec3d th_cursor = start_pos;
+	Vec3d th_base_dir = kmath::vec3d_safe_norm({ 0.66, -0.22, 0.72 });
+	Vec3d flex_axis = kmath::vec3d_safe_norm({ 0.48, 0.76, -0.44 });
+	double th_roll_full = kmath::deg_to_rad(28.0);
+
+	double[6] th_steps = {
+		0.009 * s * fl, 0.015 * s * fl, 0.016 * s * fl,
+		0.015 * s * fl, 0.013 * s * fl, 0.007 * s * fl,
+	};
+	double[6] th_angles = {
+		kmath::deg_to_rad(2.0 + 10.0 * p.thumb_curl),
+		kmath::deg_to_rad(7.0 + 20.0 * p.thumb_curl),
+		kmath::deg_to_rad(12.0 + 32.0 * p.thumb_curl),
+		kmath::deg_to_rad(15.0 + 48.0 * p.thumb_curl),
+		kmath::deg_to_rad(18.0 + 70.0 * p.thumb_curl),
+		kmath::deg_to_rad(20.0 + 84.0 * p.thumb_curl),
+	};
+	double[6] th_roll_frac = { 0.22, 0.52, 0.78, 0.94, 1.0, 1.0 };
+	double[6] th_rx = { 0.0138 * s * th, 0.0118 * s * th, 0.0106 * s * th, 0.0096 * s * th, 0.0084 * s * th, 0.0052 * s * th };
+	double[6] th_ry = { 0.0110 * s * th, 0.0108 * s * th, 0.0100 * s * th, 0.0090 * s * th, 0.0076 * s * th, 0.0046 * s * th };
+	double[6] th_nail_top = { 1.0, 1.0, 1.0, 1.0, 0.78, 0.66 };
+	double[6] th_pad_bot = { 1.0, 1.0, 1.0, 1.0, 1.08, 1.12 };
+
+	for (sz st = 0; st < 6; st++)
+	{
+		Vec3d fwd = rotate_about_axis(th_base_dir, flex_axis, th_angles[st]);
+		Vec3d n_side0 = kmath::vec3d_safe_norm(((Vec3d){ 0.0, 1.0, 0.0 }).cross(fwd));
+		Vec3d n_up0 = kmath::vec3d_safe_norm(fwd.cross(n_side0));
+		Vec3d n_up = rotate_about_axis(n_up0, fwd, -th_roll_full * th_roll_frac[st]);
+		Vec3d n_side = kmath::vec3d_safe_norm(n_up.cross(fwd));
+
+		th_cursor += fwd * th_steps[st];
+		double rx = th_rx[st];
+		double rx_top = st >= 4 ? rx * 0.90 : rx;
+		double ry_top = th_ry[st] * th_nail_top[st];
+		double ry_bot = th_ry[st] * th_pad_bot[st];
+		uint[4] cur_ring = {
+			b.add_side(xform.mul_point(th_cursor + n_up * ry_top - n_side * rx_top)),
+			b.add_side(xform.mul_point(th_cursor - n_up * ry_bot - n_side * rx)),
+			b.add_side(xform.mul_point(th_cursor - n_up * ry_bot + n_side * rx)),
+			b.add_side(xform.mul_point(th_cursor + n_up * ry_top + n_side * rx_top)),
+		};
+		b.bridge_ring_opp(thumb_prev[..], cur_ring[..], uv_w, r_thumb);
+		thumb_prev = cur_ring;
+	}
+	b.add_quad(thumb_prev[0], thumb_prev[1], thumb_prev[2], thumb_prev[3], uv_w, r_thumb);
+}
+
 // Emit an articulated 5-finger right hand into `b` using `xform` (wrist local origin at (0,0,0), +X distal, +Y dorsal, +Z thumb).
 // Returns the 12-vertex wrist collar ring `{ tw0[0..5], bw0[5..0] }` when `out_wrist != null`.
 fn void emit_right_hand(
@@ -676,7 +840,6 @@ fn void emit_right_hand(
 {
 	double s = p.scale;
 	double th = p.thick;
-	double fl = p.finger_len;
 	double w0_y_scale = wrist_ry_target > 0.0 ? math::clamp(wrist_ry_target / (0.016 * s * th), 0.45, 2.4) : 1.0;
 	double w0_z_scale = wrist_rz_target > 0.0 ? math::clamp(wrist_rz_target / (0.028 * s * th), 0.45, 2.4) : 1.0;
 	double w1_y_scale = 0.45 * w0_y_scale + 0.55;
@@ -808,145 +971,12 @@ fn void emit_right_hand(
 		b.add_quad(tp2[k], bp2[k], bp2[k + 1], tp2[k + 1], uv_w, r_palm);
 	}
 
-	// Emit the 4 fingers (Index, Middle, Ring, Pinky) out of sockets k = 0, 2, 4, 6.
-	double[3][4] phal_lens = {
-		{ 0.040, 0.026, 0.022 }, // index
-		{ 0.044, 0.029, 0.023 }, // middle (total 0.091 + 0.096 = 0.187m)
-		{ 0.041, 0.027, 0.022 }, // ring
-		{ 0.032, 0.021, 0.018 }, // pinky
-	};
-	double[4] finger_rad_z = { 0.0086, 0.0090, 0.0084, 0.0072 };
-	double[4] finger_rad_y = { 0.0088, 0.0092, 0.0086, 0.0075 };
-	double[4] spread_deg = { 12.0, 1.5, -8.0, -19.0 };
-	double[4] rest_splay_deg = { 2.0, 0.0, -1.5, -4.0 };
-	double[4] curl_cascade = { 0.90, 1.00, 1.08, 1.16 };
-
-	double spread_eff = p.spread >= 0.0 ? p.spread : p.spread * 0.35;
-
-	for (sz fi = 0; fi < 4; fi++)
-	{
-		sz k = fi * 2;
-		uint[4] prev_ring = { tp2[k], bp2[k], bp2[k + 1], tp2[k + 1] };
-
-		double kx = 0.5 * (p2_x[k] + p2_x[k + 1]);
-		double kz = 0.5 * (p2_z[k] + p2_z[k + 1]);
-		double ky = 0.25 * (p2_yt[k] + p2_yt[k + 1] + p2_yb[k] + p2_yb[k + 1]);
-		Vec3d cursor = { kx, ky, kz };
-
-		double yaw_deg = spread_deg[fi] * spread_eff + rest_splay_deg[fi];
-		if (p.curl > 0.0) yaw_deg -= (double)kz / (0.04 * s) * (4.0 * p.curl);
-		double yaw = kmath::deg_to_rad(yaw_deg);
-		Vec3d dir_flat = { math::cos(yaw), 0.0, math::sin(yaw) };
-		Vec3d side_z = { -math::sin(yaw), 0.0, math::cos(yaw) };
-		Vec3d up_y = { 0.0, 1.0, 0.0 };
-
-		double cf = math::clamp(p.curl * curl_cascade[fi], -0.25, 1.15);
-		double[4] cum_pitch = {
-			kmath::deg_to_rad(34.0 * cf),
-			kmath::deg_to_rad(68.0 * cf),
-			kmath::deg_to_rad(138.0 * cf),
-			kmath::deg_to_rad(192.0 * cf),
-		};
-
-		double rz = finger_rad_z[fi] * s * th;
-		double ry = finger_rad_y[fi] * s * th;
-		double l0 = phal_lens[fi][0] * s * fl;
-		double l1 = phal_lens[fi][1] * s * fl;
-		double l2 = phal_lens[fi][2] * s * fl;
-
-		// Extra stations refine knuckle creases, phalanx bellies, and the dorsal fingernail-bed bevel.
-		double rem_prox = math::max(0.004 * s, l0 - 0.008 * s * fl);
-		double[6] seg_step = {
-			0.008 * s * fl,
-			rem_prox * 0.50, rem_prox * 0.50,
-			l1,
-			l2 * 0.72, l2 * 0.28,
-		};
-		double[6] seg_pitch = {
-			cum_pitch[0], cum_pitch[0], cum_pitch[0],
-			cum_pitch[1], cum_pitch[2], cum_pitch[3],
-		};
-		double[6] seg_rz = { 1.02, 1.00, 0.98, 0.91, 0.87, 0.45 };
-		double[6] seg_ry = { 1.02, 0.99, 0.96, 0.89, 0.78, 0.40 };
-		double[6] seg_dorsal = { 0.0, 0.0, 0.0005, 0.0005, 0.0, 0.0 };
-		double[6] seg_nail_top = { 1.0, 1.0, 1.0, 1.0, 0.78, 0.65 };
-		double[6] seg_nail_z = { 1.0, 1.0, 1.0, 1.0, 0.92, 0.85 };
-		double[6] seg_pad_bot = { 1.0, 1.0, 1.0, 1.0, 1.08, 1.14 };
-
-		for (sz st = 0; st < 6; st++)
-		{
-			double cp = math::cos(seg_pitch[st]);
-			double sp = math::sin(seg_pitch[st]);
-			Vec3d fwd = dir_flat * cp - up_y * sp;
-			Vec3d n_up = up_y * cp + dir_flat * sp;
-			cursor += fwd * seg_step[st];
-
-			Vec3d ring_center = cursor + n_up * (seg_dorsal[st] * s * th);
-			double rsz = rz * seg_rz[st];
-			double rsz_top = rsz * seg_nail_z[st];
-			double rsy_top = ry * seg_ry[st] * seg_nail_top[st];
-			double rsy_bot = ry * seg_ry[st] * seg_pad_bot[st];
-			uint[4] cur_ring = {
-				b.add_side(xform.mul_point(ring_center + n_up * rsy_top + side_z * rsz_top)),
-				b.add_side(xform.mul_point(ring_center - n_up * rsy_bot + side_z * rsz)),
-				b.add_side(xform.mul_point(ring_center - n_up * rsy_bot - side_z * rsz)),
-				b.add_side(xform.mul_point(ring_center + n_up * rsy_top - side_z * rsz_top)),
-			};
-			b.bridge_ring_opp(prev_ring[..], cur_ring[..], uv_w, r_fingers[fi]);
-			prev_ring = cur_ring;
-		}
-		b.add_quad(prev_ring[0], prev_ring[1], prev_ring[2], prev_ring[3], uv_w, r_fingers[fi]);
-	}
-
-	// Emit opposable Thumb out of the +Z palm socket between W1 and P1 (6 stations: CMC, shaft, MCP, IP, nail bed, tip).
-	uint[4] thumb_prev = { tw1[0], bw1[0], bp1[0], tp1[0] };
-	Vec3d th_cursor = { 0.5 * (w1_x[0] + p1_x[0]) + 0.004 * s, -0.002 * s * th, 0.5 * (w1_z[0] + p1_z[0]) + 0.002 * s };
-
-	Vec3d th_base_dir = kmath::vec3d_safe_norm({ 0.66, -0.22, 0.72 });
-	Vec3d flex_axis = kmath::vec3d_safe_norm({ 0.48, 0.76, -0.44 });
-	double th_roll_full = kmath::deg_to_rad(28.0);
-
-	double[6] th_steps = {
-		0.009 * s * fl, 0.015 * s * fl, 0.016 * s * fl,
-		0.015 * s * fl, 0.013 * s * fl, 0.007 * s * fl,
-	};
-	double[6] th_angles = {
-		kmath::deg_to_rad(2.0 + 10.0 * p.thumb_curl),
-		kmath::deg_to_rad(7.0 + 20.0 * p.thumb_curl),
-		kmath::deg_to_rad(12.0 + 32.0 * p.thumb_curl),
-		kmath::deg_to_rad(15.0 + 48.0 * p.thumb_curl),
-		kmath::deg_to_rad(18.0 + 70.0 * p.thumb_curl),
-		kmath::deg_to_rad(20.0 + 84.0 * p.thumb_curl),
-	};
-	double[6] th_roll_frac = { 0.22, 0.52, 0.78, 0.94, 1.0, 1.0 };
-	double[6] th_rx = { 0.0138 * s * th, 0.0118 * s * th, 0.0106 * s * th, 0.0096 * s * th, 0.0084 * s * th, 0.0052 * s * th };
-	double[6] th_ry = { 0.0110 * s * th, 0.0108 * s * th, 0.0100 * s * th, 0.0090 * s * th, 0.0076 * s * th, 0.0046 * s * th };
-	double[6] th_nail_top = { 1.0, 1.0, 1.0, 1.0, 0.78, 0.66 };
-	double[6] th_pad_bot = { 1.0, 1.0, 1.0, 1.0, 1.08, 1.12 };
-
-	for (sz st = 0; st < 6; st++)
-	{
-		Vec3d fwd = rotate_about_axis(th_base_dir, flex_axis, th_angles[st]);
-		Vec3d n_side0 = kmath::vec3d_safe_norm(((Vec3d){ 0.0, 1.0, 0.0 }).cross(fwd));
-		Vec3d n_up0 = kmath::vec3d_safe_norm(fwd.cross(n_side0));
-		Vec3d n_up = rotate_about_axis(n_up0, fwd, -th_roll_full * th_roll_frac[st]);
-		Vec3d n_side = kmath::vec3d_safe_norm(n_up.cross(fwd));
-
-		th_cursor += fwd * th_steps[st];
-		double rx = th_rx[st];
-		double rx_top = st >= 4 ? rx * 0.90 : rx;
-		double ry_top = th_ry[st] * th_nail_top[st];
-		double ry_bot = th_ry[st] * th_pad_bot[st];
-		uint[4] cur_ring = {
-			b.add_side(xform.mul_point(th_cursor + n_up * ry_top - n_side * rx_top)),
-			b.add_side(xform.mul_point(th_cursor - n_up * ry_bot - n_side * rx)),
-			b.add_side(xform.mul_point(th_cursor - n_up * ry_bot + n_side * rx)),
-			b.add_side(xform.mul_point(th_cursor + n_up * ry_top + n_side * rx_top)),
-		};
-		b.bridge_ring_opp(thumb_prev[..], cur_ring[..], uv_w, r_thumb);
-		thumb_prev = cur_ring;
-	}
-	b.add_quad(thumb_prev[0], thumb_prev[1], thumb_prev[2], thumb_prev[3], uv_w, r_thumb);
+	emit_right_hand_fingers(b, p, xform, uv_w, tp2, bp2, p2_x, p2_z, p2_yt, p2_yb, r_fingers);
+	emit_right_hand_thumb(
+		b, p, xform, uv_w,
+		{ tw1[0], bw1[0], bp1[0], tp1[0] },
+		{ 0.5 * (w1_x[0] + p1_x[0]) + 0.004 * s, -0.002 * s * th, 0.5 * (w1_z[0] + p1_z[0]) + 0.002 * s },
+		r_thumb);
 }
 
 // Emit one all-quad 3D eyeball (mirrored symmetrically across X=0 by `b`) with concentric pupil/iris/sclera tags.
@@ -1049,11 +1079,7 @@ fn void emit_eyeballs_sym(
 		{
 			cur_ring[k] = b.add_side(center_r + (Vec3d){ rad * sp * cos_t[k], rad * sp * sin_t[k], rad * cp });
 		}
-		for (int k = 0; k < 16; k++)
-		{
-			int kn = (k + 1) % 16;
-			b.add_quad(prev_ring[k], cur_ring[k], cur_ring[kn], prev_ring[kn], 3.5f, ring_regs[ri]);
-		}
+		b.bridge_ring(prev_ring[..], cur_ring[..], 3.5f, ring_regs[ri]);
 		prev_ring = cur_ring;
 	}
 
@@ -1143,14 +1169,7 @@ fn void emit_half_cap_9(
 
 fn double head_eff_anime(HeadBaseParams p) @local @inline
 {
-	double base = 0.0;
-	switch (p.style)
-	{
-		case REALISTIC: base = 0.0;
-		case STYLIZED:  base = 0.45;
-		case ANIME:     base = 1.0;
-	}
-	return math::clamp(math::max(p.anime, base), 0.0, 1.0);
+	return math::clamp(math::max(p.anime, p.style.base_anime), 0.0, 1.0);
 }
 
 struct HeadEyeSpec @local
@@ -1454,76 +1473,57 @@ fn Vec3d head_grid_pos(
 
 // Feature-aligned head topology: a 10-column neck (welds to the torso collar), a 12-column
 // face grid, explicit 10-segment eye and 8-segment ear loops, and an 18-vertex mouth loop.
-<* Vertices across one half of a coarse neck ring. *>
-const int HEAD_NECK_COLS = 10;
+const int HEAD_NECK_COLS @local = 10;
+const int HEAD_FINE_COLS @local = 12;
+const int HEAD_OLD_ROWS @local = 14;
+const int HEAD_NECK_ROWS @local = 3;
+const int HEAD_FINE_ROWS @local = 12;
 
-<* Vertices across one half of a fine facial grid row. *>
-const int HEAD_FINE_COLS = 12;
-
-<* Number of rows in the legacy 14-row head control cage. *>
-const int HEAD_OLD_ROWS = 14;
-
-<* Number of coarse rings in the welded neck section. *>
-const int HEAD_NECK_ROWS = 3;
-
-<* Number of fine rings in the face and forehead section; the crown transition closes the skull. *>
-const int HEAD_FINE_ROWS = 12;
-
-<* Coarse neck ring levels in old control-row units. *>
 const double[HEAD_NECK_ROWS] HEAD_NECK_ROW_CTRL @local = {
 	0.0, 1.0, 2.0,
 };
 
-<* Fine facial row levels in old control-row units, aligned to brow, eye, nose, lip, and jaw features. *>
 const double[HEAD_FINE_ROWS] HEAD_FINE_ROW_CTRL @local = {
 	2.30, 3.45, 4.75, 5.85,
 	6.15, 6.65, 7.15, 7.70, 8.25, 9.00,
 	9.65, 10.80,
 };
 
-<* Fine facial column levels in old control-column units; central intervals split 1-to-3 for philtrum, nose, and lips. *>
 const double[HEAD_FINE_COLS] HEAD_FINE_COL_CTRL @local = {
 	0.0, 0.3333333333333333, 0.6666666666666666, 1.0,
 	2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0,
 };
 
-<* Fine column index corresponding to each legacy 10-column ring vertex. *>
 const int[HEAD_NECK_COLS] HEAD_OLD_COL_TO_FINE @local = {
 	0, 3, 4, 5, 6, 7, 8, 9, 10, 11,
 };
 
 // Patch cell spans in fine-grid indices. Mouth spans one tall row so the lip loop stays dense.
-const int HEAD_MOUTH_ROW = 2;
-const int HEAD_MOUTH_COLS = 4;
-const int HEAD_NOSTRIL_ROW = 4;
-const int HEAD_NOSTRIL_COL = 2;
-const int HEAD_EYE_ROW = 6;
-const int HEAD_EYE_COL = 4;
-const int HEAD_EYE_ROWS = 3;
-const int HEAD_EYE_COLS = 2;
-const int HEAD_EAR_ROW = 4;
-const int HEAD_EAR_COL = 7;
-const int HEAD_EAR_ROWS = 3;
-const int HEAD_EAR_COLS = 1;
-const int HEAD_BROW_ROW = 9;
+const int HEAD_MOUTH_ROW @local = 2;
+const int HEAD_MOUTH_COLS @local = 4;
+const int HEAD_NOSTRIL_ROW @local = 4;
+const int HEAD_NOSTRIL_COL @local = 2;
+const int HEAD_EYE_ROW @local = 6;
+const int HEAD_EYE_COL @local = 4;
+const int HEAD_EYE_ROWS @local = 3;
+const int HEAD_EYE_COLS @local = 2;
+const int HEAD_EAR_ROW @local = 4;
+const int HEAD_EAR_COL @local = 7;
+const int HEAD_EAR_ROWS @local = 3;
+const int HEAD_EAR_COLS @local = 1;
+const int HEAD_BROW_ROW @local = 9;
 
-<* Legacy 14x10 control cage sampled to place the higher-resolution head grid. *>
 struct HeadControlGrid @local
 {
 	Vec3d[HEAD_NECK_COLS][HEAD_OLD_ROWS] pt;
 }
 
-<* Face tags interned once per head build. *>
 struct HeadRegionSet @local
 {
-	RegionId neck;
 	RegionId face;
 	RegionId brows;
 	RegionId scalp;
 	RegionId nose;
-	RegionId lips;
-	RegionId lids;
-	RegionId ears;
 }
 
 // One-dimensional Catmull-Rom interpolation over uniformly spaced control values.
@@ -1724,8 +1724,6 @@ fn bool head_fine_vertex_is_interior(int r, int c) @local @inline
 {
 	if (r >= HEAD_EYE_ROW + 1 && r <= HEAD_EYE_ROW + HEAD_EYE_ROWS - 1
 		&& c >= HEAD_EYE_COL + 1 && c <= HEAD_EYE_COL + HEAD_EYE_COLS - 1) return true;
-	if (r >= HEAD_EAR_ROW + 1 && r <= HEAD_EAR_ROW + HEAD_EAR_ROWS - 1
-		&& c >= HEAD_EAR_COL + 1 && c <= HEAD_EAR_COL + HEAD_EAR_COLS - 1) return true;
 	if (r == HEAD_NOSTRIL_ROW + 1 && c == HEAD_NOSTRIL_COL + 1) return true;
 	return false;
 }
@@ -1839,23 +1837,41 @@ fn void emit_head_band_fine_to_coarse(
 	}
 }
 
-// Connect two matching 10-vertex side loops with all quads.
-fn void emit_ring10_band(SymMeshBuilder* b, uint[10] a, uint[10] c, float uv_w, RegionId reg) @local
+// Walk a rectangular fine-grid hole perimeter `[r0..r0+rows] x [c0..c0+cols]` CCW into `out_ring` / `out_pos`.
+fn void extract_fine_grid_hole_ring(
+	uint[HEAD_FINE_COLS][HEAD_FINE_ROWS]* fine_ids,
+	Vec3d[HEAD_FINE_COLS][HEAD_FINE_ROWS]* fine_loc,
+	int r0,
+	int c0,
+	int rows,
+	int cols,
+	uint[] out_ring,
+	Vec3d[] out_pos) @local
 {
-	for (int k = 0; k < 10; k++)
+	sz idx = 0;
+	for (int c = c0; c < c0 + cols; c++)
 	{
-		int kn = (k + 1) % 10;
-		b.add_quad(a[k], a[kn], c[kn], c[k], uv_w, reg);
+		out_ring[idx] = (*fine_ids)[r0][c];
+		out_pos[idx] = (*fine_loc)[r0][c];
+		idx++;
 	}
-}
-
-// Connect two matching 8-vertex side loops with all quads.
-fn void emit_ring8_band(SymMeshBuilder* b, uint[8] a, uint[8] c, float uv_w, RegionId reg) @local
-{
-	for (int k = 0; k < 8; k++)
+	for (int r = r0; r < r0 + rows; r++)
 	{
-		int kn = (k + 1) % 8;
-		b.add_quad(a[k], a[kn], c[kn], c[k], uv_w, reg);
+		out_ring[idx] = (*fine_ids)[r][c0 + cols];
+		out_pos[idx] = (*fine_loc)[r][c0 + cols];
+		idx++;
+	}
+	for (int c = c0 + cols; c > c0; c--)
+	{
+		out_ring[idx] = (*fine_ids)[r0 + rows][c];
+		out_pos[idx] = (*fine_loc)[r0 + rows][c];
+		idx++;
+	}
+	for (int r = r0 + rows; r > r0; r--)
+	{
+		out_ring[idx] = (*fine_ids)[r][c0];
+		out_pos[idx] = (*fine_loc)[r][c0];
+		idx++;
 	}
 }
 
@@ -2101,11 +2117,7 @@ fn void emit_nostril_patch(
 	}
 	uint center_id = b.add_side(origin + center_pos * s);
 
-	for (int k = 0; k < 8; k++)
-	{
-		int kn = (k + 1) % 8;
-		b.add_quad(hole_ring[k], hole_ring[kn], r1[kn], r1[k], UV_FACE, r_nose);
-	}
+	b.bridge_ring_opp(hole_ring[..], r1[..], UV_FACE, r_nose);
 	for (int i = 0; i < 4; i++)
 	{
 		int a = i * 2;
@@ -2198,12 +2210,12 @@ fn void emit_eye_patch(
 		id_back[k] = b.add_side(origin + back * s);
 	}
 
-	emit_ring10_band(b, rim_ids, id_fold, UV_FACE, r_face);
-	emit_ring10_band(b, id_fold, id_margin, UV_FACE, r_lids);
-	emit_ring10_band(b, id_margin, id_margin_in, UV_FACE, r_lids);
-	emit_ring10_band(b, id_margin_in, id_socket1, UV_FACE, r_lids);
-	emit_ring10_band(b, id_socket1, id_socket2, UV_FACE, r_lids);
-	emit_ring10_band(b, id_socket2, id_back, UV_FACE, r_lids);
+	b.bridge_ring_opp(rim_ids[..], id_fold[..], UV_FACE, r_face);
+	b.bridge_ring_opp(id_fold[..], id_margin[..], UV_FACE, r_lids);
+	b.bridge_ring_opp(id_margin[..], id_margin_in[..], UV_FACE, r_lids);
+	b.bridge_ring_opp(id_margin_in[..], id_socket1[..], UV_FACE, r_lids);
+	b.bridge_ring_opp(id_socket1[..], id_socket2[..], UV_FACE, r_lids);
+	b.bridge_ring_opp(id_socket2[..], id_back[..], UV_FACE, r_lids);
 
 	Vec3d back_center_loc = eye.center + (Vec3d){ 0.0, 0.0, -eye.r_ball * 1.42 };
 	uint back_center = b.add_side(origin + back_center_loc * s);
@@ -2319,9 +2331,9 @@ fn void emit_ear_patch(
 	center_pos += ext * 0.10;
 	uint concha_center = b.add_side(origin + center_pos * s);
 
-	emit_ring8_band(b, hole_ids, r_root, UV_HEAD, r_ears);
-	emit_ring8_band(b, r_root, r_helix, UV_HEAD, r_ears);
-	emit_ring8_band(b, r_helix, r_concha, UV_HEAD, r_ears);
+	b.bridge_ring_opp(hole_ids[..], r_root[..], UV_HEAD, r_ears);
+	b.bridge_ring_opp(r_root[..], r_helix[..], UV_HEAD, r_ears);
+	b.bridge_ring_opp(r_helix[..], r_concha[..], UV_HEAD, r_ears);
 	for (int i = 0; i < 4; i++)
 	{
 		int a = i * 2;
@@ -2356,14 +2368,10 @@ fn void emit_head_sym(
 	RegionId r_lids = b.out.intern_region("eyelids");
 	RegionId r_ears = b.out.intern_region("ears");
 	HeadRegionSet rs = {
-		.neck = r_neck,
 		.face = r_face,
 		.brows = r_brows,
 		.scalp = r_scalp,
 		.nose = r_nose,
-		.lips = r_lips,
-		.lids = r_lids,
-		.ears = r_ears,
 	};
 
 	HeadEyeSpec eye = compute_head_eye_spec(p);
@@ -2506,31 +2514,9 @@ fn void emit_head_sym(
 	{
 		uint[8] nostril_ring;
 		Vec3d[8] nostril_pos;
-		int idx = 0;
-		for (int c = HEAD_NOSTRIL_COL; c < HEAD_NOSTRIL_COL + 2; c++)
-		{
-			nostril_ring[idx] = fine_ids[HEAD_NOSTRIL_ROW][c];
-			nostril_pos[idx] = fine_loc[HEAD_NOSTRIL_ROW][c];
-			idx++;
-		}
-		for (int r = HEAD_NOSTRIL_ROW; r < HEAD_NOSTRIL_ROW + 2; r++)
-		{
-			nostril_ring[idx] = fine_ids[r][HEAD_NOSTRIL_COL + 2];
-			nostril_pos[idx] = fine_loc[r][HEAD_NOSTRIL_COL + 2];
-			idx++;
-		}
-		for (int c = HEAD_NOSTRIL_COL + 2; c > HEAD_NOSTRIL_COL; c--)
-		{
-			nostril_ring[idx] = fine_ids[HEAD_NOSTRIL_ROW + 2][c];
-			nostril_pos[idx] = fine_loc[HEAD_NOSTRIL_ROW + 2][c];
-			idx++;
-		}
-		for (int r = HEAD_NOSTRIL_ROW + 2; r > HEAD_NOSTRIL_ROW; r--)
-		{
-			nostril_ring[idx] = fine_ids[r][HEAD_NOSTRIL_COL];
-			nostril_pos[idx] = fine_loc[r][HEAD_NOSTRIL_COL];
-			idx++;
-		}
+		extract_fine_grid_hole_ring(
+			&fine_ids, &fine_loc, HEAD_NOSTRIL_ROW, HEAD_NOSTRIL_COL, 2, 2,
+			nostril_ring[..], nostril_pos[..]);
 		emit_nostril_patch(b, p, eye, origin, s, nostril_ring, nostril_pos, r_nose);
 	}
 
@@ -2538,31 +2524,9 @@ fn void emit_head_sym(
 	{
 		uint[10] eye_ring;
 		Vec3d[10] eye_pos;
-		int idx = 0;
-		for (int c = HEAD_EYE_COL; c < HEAD_EYE_COL + HEAD_EYE_COLS; c++)
-		{
-			eye_ring[idx] = fine_ids[HEAD_EYE_ROW][c];
-			eye_pos[idx] = fine_loc[HEAD_EYE_ROW][c];
-			idx++;
-		}
-		for (int r = HEAD_EYE_ROW; r < HEAD_EYE_ROW + HEAD_EYE_ROWS; r++)
-		{
-			eye_ring[idx] = fine_ids[r][HEAD_EYE_COL + HEAD_EYE_COLS];
-			eye_pos[idx] = fine_loc[r][HEAD_EYE_COL + HEAD_EYE_COLS];
-			idx++;
-		}
-		for (int c = HEAD_EYE_COL + HEAD_EYE_COLS; c > HEAD_EYE_COL; c--)
-		{
-			eye_ring[idx] = fine_ids[HEAD_EYE_ROW + HEAD_EYE_ROWS][c];
-			eye_pos[idx] = fine_loc[HEAD_EYE_ROW + HEAD_EYE_ROWS][c];
-			idx++;
-		}
-		for (int r = HEAD_EYE_ROW + HEAD_EYE_ROWS; r > HEAD_EYE_ROW; r--)
-		{
-			eye_ring[idx] = fine_ids[r][HEAD_EYE_COL];
-			eye_pos[idx] = fine_loc[r][HEAD_EYE_COL];
-			idx++;
-		}
+		extract_fine_grid_hole_ring(
+			&fine_ids, &fine_loc, HEAD_EYE_ROW, HEAD_EYE_COL, HEAD_EYE_ROWS, HEAD_EYE_COLS,
+			eye_ring[..], eye_pos[..]);
 		emit_eye_patch(b, p, eye, origin, s, eye_ring, eye_pos, r_face, r_lids);
 		if (p.include_eyes)
 		{
@@ -2574,31 +2538,9 @@ fn void emit_head_sym(
 	{
 		uint[8] ear_ring;
 		Vec3d[8] ear_pos;
-		int idx = 0;
-		for (int c = HEAD_EAR_COL; c < HEAD_EAR_COL + HEAD_EAR_COLS; c++)
-		{
-			ear_ring[idx] = fine_ids[HEAD_EAR_ROW][c];
-			ear_pos[idx] = fine_loc[HEAD_EAR_ROW][c];
-			idx++;
-		}
-		for (int r = HEAD_EAR_ROW; r < HEAD_EAR_ROW + HEAD_EAR_ROWS; r++)
-		{
-			ear_ring[idx] = fine_ids[r][HEAD_EAR_COL + HEAD_EAR_COLS];
-			ear_pos[idx] = fine_loc[r][HEAD_EAR_COL + HEAD_EAR_COLS];
-			idx++;
-		}
-		for (int c = HEAD_EAR_COL + HEAD_EAR_COLS; c > HEAD_EAR_COL; c--)
-		{
-			ear_ring[idx] = fine_ids[HEAD_EAR_ROW + HEAD_EAR_ROWS][c];
-			ear_pos[idx] = fine_loc[HEAD_EAR_ROW + HEAD_EAR_ROWS][c];
-			idx++;
-		}
-		for (int r = HEAD_EAR_ROW + HEAD_EAR_ROWS; r > HEAD_EAR_ROW; r--)
-		{
-			ear_ring[idx] = fine_ids[r][HEAD_EAR_COL];
-			ear_pos[idx] = fine_loc[r][HEAD_EAR_COL];
-			idx++;
-		}
+		extract_fine_grid_hole_ring(
+			&fine_ids, &fine_loc, HEAD_EAR_ROW, HEAD_EAR_COL, HEAD_EAR_ROWS, HEAD_EAR_COLS,
+			ear_ring[..], ear_pos[..]);
 		emit_ear_patch(b, p, origin, s, ear_ring, ear_pos, r_ears);
 	}
 
@@ -2712,7 +2654,7 @@ fn void eval_leg_ring_profile(
 	double mt,
 	double s_w,
 	double lt,
-	double at_s10,
+	double at_ank,
 	double fs,
 	double rx,
 	double rz,
@@ -2790,20 +2732,20 @@ fn void eval_leg_ring_profile(
 		{
 			// Asymmetric ankle malleoli: medial higher & slightly anterior; lateral lower & posterior.
 			double w_mal = st == 15 ? 1.0 : 0.42;
-			double bump = 0.0042 * s_w * lt * at_s10 * (0.85 + 0.15 * math::min(fs, 1.5)) * w_mal;
+			double bump = 0.0042 * s_w * lt * at_ank * (0.85 + 0.15 * math::min(fs, 1.5)) * w_mal;
 			if (k == 1 || k == 0 || k == 2)
 			{
 				double f = k == 1 ? 1.0 : 0.55;
 				dx_off -= bump * f;
-				dy_off += 0.0032 * s_w * lt * at_s10 * w_mal * f;
-				dz_off += 0.0024 * s_w * lt * at_s10 * w_mal * f;
+				dy_off += 0.0032 * s_w * lt * at_ank * w_mal * f;
+				dz_off += 0.0024 * s_w * lt * at_ank * w_mal * f;
 			}
 			else if (k == 7 || k == 6 || k == 8)
 			{
 				double f = k == 7 ? 1.0 : 0.55;
 				dx_off += bump * f;
-				dy_off -= 0.0012 * s_w * lt * at_s10 * w_mal * f;
-				dz_off -= 0.0024 * s_w * lt * at_s10 * w_mal * f;
+				dy_off -= 0.0012 * s_w * lt * at_ank * w_mal * f;
+				dz_off -= 0.0024 * s_w * lt * at_ank * w_mal * f;
 			}
 		}
 
@@ -2965,8 +2907,20 @@ fn void emit_humanoid_leg_sym(
 		if (st == 15) ankle = ring;
 	}
 
-	// Sculpted 6-column x 7-station foot: curved calcaneus heel cup, high medial arch, talus instep,
-	// grounded metatarsal ball, 12-vert ankle collar (st=1..4, col=1..4), and 5 two-segment toes.
+	emit_humanoid_foot_sym(b, ankle, ank_x, s_w, fs, fw, s_foot_y, r_foot);
+}
+
+// Emit sculpted 6-column x 7-station arched foot + ankle collar bridge + 5 two-segment toes grounded at y=0.
+fn void emit_humanoid_foot_sym(
+	SymMeshBuilder* b,
+	uint[12] ankle,
+	double ank_x,
+	double s_w,
+	double fs,
+	double fw,
+	double s_foot_y,
+	RegionId r_foot) @local
+{
 	double z_ank = -0.005 * s_w;
 	double[6][7] fz = {
 		{ -0.056, -0.065, -0.068, -0.068, -0.064, -0.054 }, // st=0 curved heel cup
@@ -3080,8 +3034,6 @@ fn void eval_arm_ring_profile(
 	sz st,
 	double twist_rad,
 	double mt,
-	double s_w,
-	double lt,
 	double rad_elb,
 	double rad_wrs,
 	Vec3d center,
@@ -3172,16 +3124,8 @@ fn void emit_humanoid_arm_sym(
 	RegionId r_uarm = b.out.intern_region("upper_arm");
 	RegionId r_farm = b.out.intern_region("forearm");
 
-	double pose_deg = 36.0;
-	switch (p.pose)
-	{
-		case APOSE:   pose_deg = 36.0;
-		case TPOSE:   pose_deg = 2.0;
-		case RELAXED: pose_deg = 58.0;
-	}
-	double elbow_fwd_deg = p.pose == RELAXED ? 10.0 : 6.0;
-	double ang = kmath::deg_to_rad(pose_deg);
-	double efwd = kmath::deg_to_rad(elbow_fwd_deg);
+	double ang = kmath::deg_to_rad(p.pose.arm_drop_deg);
+	double efwd = kmath::deg_to_rad(p.pose.elbow_fwd_deg);
 
 	Vec3d u_dir = { math::cos(ang), -math::sin(ang), 0.0 };
 	Vec3d u_z = { 0.0, 0.0, 1.0 };
@@ -3222,9 +3166,8 @@ fn void emit_humanoid_arm_sym(
 	double w_w0 = math::clamp(0.60 * wt + 0.40 * hs, 0.40, 2.5);
 
 	double ss = p.shoulder_slope;
-	double delt_lift = math::clamp(1.0 - 0.85 * ss, 0.15, 1.35) * (0.25 + 0.75 * mt);
 	double delt_drop = math::max(0.0, ss) * 0.005 * s_w;
-	double delt_cap = math::clamp(1.0 - 0.12 * math::max(0.0, ss), 0.82, 1.06);
+	double delt_cap = math::max(1.0 - 0.12 * math::max(0.0, ss), 0.82);
 	double mid_lift = 0.30 + 0.70 * mt;
 
 	double elb_off = (0.015 + 0.009 * (1.0 - mt)) * s_arm;
@@ -3324,7 +3267,7 @@ fn void emit_humanoid_arm_sym(
 		double twist_deg = st >= 12 ? 3.75 * (double)(st - 11) : 0.0;
 		Vec3d[12] pts;
 		eval_arm_ring_profile(
-			st, kmath::deg_to_rad(twist_deg), mt, s_w, lt, rad_elb, rad_wrs,
+			st, kmath::deg_to_rad(twist_deg), mt, rad_elb, rad_wrs,
 			arm_pts[st], ay, az, arm_ry[st], arm_rz[st], &pts);
 		uint[12] ring;
 		for (int k = 0; k < 12; k++) ring[k] = b.add_side(pts[k]);
@@ -4040,7 +3983,7 @@ fn PolyMesh? build_head_base(HeadBaseParams params = default_head_base_params(),
 
 	PolyMesh mesh;
 	mesh.init(allocator);
-	defer (catch err) mesh.free();
+	defer catch mesh.free();
 
 	SymMeshBuilder b;
 	b.tinit(&mesh, true, 512);
@@ -4071,7 +4014,7 @@ fn PolyMesh? build_hand_base(HandBaseParams params = default_hand_base_params(),
 
 	PolyMesh mesh;
 	mesh.init(allocator);
-	defer (catch err) mesh.free();
+	defer catch mesh.free();
 
 	SymMeshBuilder b;
 	b.tinit(&mesh, false, 256);
@@ -4122,7 +4065,7 @@ fn PolyMesh? build_humanoid_base(HumanoidBaseParams params = default_humanoid_ba
 
 	PolyMesh mesh;
 	mesh.init(allocator);
-	defer (catch err) mesh.free();
+	defer catch mesh.free();
 
 	SymMeshBuilder b;
 	b.tinit(&mesh, true, 1024);

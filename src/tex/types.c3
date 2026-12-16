@@ -45,6 +45,8 @@ struct EvalCtx
 	Vec3f bbox;             // normalized bbox `(bx, by, bz)` where `by` is Y-up height
 	Vec3f normal;           // unit surface normal `(nx, ny, nz)`
 	Vec3f bent_normal;      // average unoccluded world-space normal (defaults to `normal`)
+	<* MikkTSpace vertex tangent (tx, ty, tz, sign), zero when unset. *>
+	Vec4f tangent;
 	float ao;               // baked ambient occlusion `[0, 1]`
 	float contact_ao;       // tight micro-crevice contact AO `[0, 1]` (`1.0` when unbaked)
 	float thickness;        // baked thickness `[0, 1]` (`1.0` when not baked)
@@ -186,6 +188,7 @@ struct BakedPbrTextures
 
 <*
  Allocate zeroed buffers for a `width x height` set of geometry maps.
+
  @param [&inout] self : "Maps container to initialize"
  @param width : "Texture width (> 0)"
  @param height : "Texture height (> 0)"
@@ -225,6 +228,7 @@ fn void BakedMaps.init(&self, uint width, uint height, Allocator allocator)
 
 <*
  Release all texel arrays owned by `self`.
+
  @param [&inout] self : "Maps container to free"
 *>
 fn void BakedMaps.free(&self)
@@ -250,8 +254,10 @@ fn void BakedMaps.free(&self)
 
 <*
  Deep-copy `self` onto `allocator`.
+
  @param [&in] self : "Source image"
  @param [&inout] allocator : "Owner allocator for the copy"
+
  @return "Independent copy of `self`"
 *>
 fn TexImage TexImage.clone(&self, Allocator allocator)
@@ -276,6 +282,7 @@ fn TexImage TexImage.clone(&self, Allocator allocator)
 
 <*
  Release pixel storage owned by `self`.
+
  @param [&inout] self : "Image to free"
 *>
 fn void TexImage.free(&self)
@@ -288,11 +295,41 @@ fn void TexImage.free(&self)
 	*self = {};
 }
 
+fn Vec4f sample_rgba8_bilinear_taps(
+	char[] rgba,
+	int w,
+	int ix0,
+	int ix1,
+	int iy0,
+	int iy1,
+	float tx,
+	float ty) @local @inline
+{
+	sz r0 = (sz)iy0 * (sz)w;
+	sz r1 = (sz)iy1 * (sz)w;
+	sz o00 = (r0 + (sz)ix0) * 4;
+	sz o10 = (r0 + (sz)ix1) * 4;
+	sz o01 = (r1 + (sz)ix0) * 4;
+	sz o11 = (r1 + (sz)ix1) * 4;
+
+	const float INV255 = 1.0f / 255.0f;
+	Vec4f c00 = { (float)rgba[o00] * INV255, (float)rgba[o00 + 1] * INV255, (float)rgba[o00 + 2] * INV255, (float)rgba[o00 + 3] * INV255 };
+	Vec4f c10 = { (float)rgba[o10] * INV255, (float)rgba[o10 + 1] * INV255, (float)rgba[o10 + 2] * INV255, (float)rgba[o10 + 3] * INV255 };
+	Vec4f c01 = { (float)rgba[o01] * INV255, (float)rgba[o01 + 1] * INV255, (float)rgba[o01 + 2] * INV255, (float)rgba[o01 + 3] * INV255 };
+	Vec4f c11 = { (float)rgba[o11] * INV255, (float)rgba[o11 + 1] * INV255, (float)rgba[o11 + 2] * INV255, (float)rgba[o11 + 3] * INV255 };
+
+	Vec4f top = c00 + (c10 - c00) * tx;
+	Vec4f bot = c01 + (c11 - c01) * tx;
+	return top + (bot - top) * ty;
+}
+
 <*
  Sample `self` with wrapped repeat UV coordinates and bilinear filtering in `[0, 1]` RGBA.
+
  @param [&in] self : "Image to sample"
  @param u : "Horizontal UV coordinate (wraps modulo 1)"
  @param v : "Vertical UV coordinate (wraps modulo 1)"
+
  @return "Filtered display sRGB RGBA color in `[0, 1]`"
 *>
 fn Vec4f TexImage.sample_bilinear(&self, float u, float v)
@@ -305,29 +342,15 @@ fn Vec4f TexImage.sample_bilinear(&self, float u, float v)
 	float fv = kmath::fract_f(v) * (float)self.height - 0.5f;
 	int w = (int)self.width;
 	int h = (int)self.height;
-	int x0 = (int)std::math::floor(fu);
-	int y0 = (int)std::math::floor(fv);
+	int x0 = (int)math::floor(fu);
+	int y0 = (int)math::floor(fv);
 	float tx = fu - (float)x0;
 	float ty = fv - (float)y0;
 	int ix0 = ((x0 % w) + w) % w;
 	int iy0 = ((y0 % h) + h) % h;
 	int ix1 = (ix0 + 1) % w;
 	int iy1 = (iy0 + 1) % h;
-
-	sz o00 = ((sz)iy0 * (sz)w + (sz)ix0) * 4;
-	sz o10 = ((sz)iy0 * (sz)w + (sz)ix1) * 4;
-	sz o01 = ((sz)iy1 * (sz)w + (sz)ix0) * 4;
-	sz o11 = ((sz)iy1 * (sz)w + (sz)ix1) * 4;
-
-	const float INV255 = 1.0f / 255.0f;
-	Vec4f c00 = { (float)self.rgba[o00] * INV255, (float)self.rgba[o00 + 1] * INV255, (float)self.rgba[o00 + 2] * INV255, (float)self.rgba[o00 + 3] * INV255 };
-	Vec4f c10 = { (float)self.rgba[o10] * INV255, (float)self.rgba[o10 + 1] * INV255, (float)self.rgba[o10 + 2] * INV255, (float)self.rgba[o10 + 3] * INV255 };
-	Vec4f c01 = { (float)self.rgba[o01] * INV255, (float)self.rgba[o01 + 1] * INV255, (float)self.rgba[o01 + 2] * INV255, (float)self.rgba[o01 + 3] * INV255 };
-	Vec4f c11 = { (float)self.rgba[o11] * INV255, (float)self.rgba[o11 + 1] * INV255, (float)self.rgba[o11 + 2] * INV255, (float)self.rgba[o11 + 3] * INV255 };
-
-	Vec4f top = c00 + (c10 - c00) * tx;
-	Vec4f bot = c01 + (c11 - c01) * tx;
-	return top + (bot - top) * ty;
+	return sample_rgba8_bilinear_taps(self.rgba, w, ix0, ix1, iy0, iy1, tx, ty);
 }
 
 <*
@@ -351,33 +374,20 @@ fn Vec4f TexImage.sample_bilinear_clamped(&self, float u, float v)
 	float fv = math::clamp(v, 0.0f, 1.0f) * (float)self.height - 0.5f;
 	int w = (int)self.width;
 	int h = (int)self.height;
-	int x0 = (int)std::math::floor(fu);
-	int y0 = (int)std::math::floor(fv);
+	int x0 = (int)math::floor(fu);
+	int y0 = (int)math::floor(fv);
 	float tx = fu - (float)x0;
 	float ty = fv - (float)y0;
 	int ix0 = math::clamp(x0, 0, w - 1);
 	int iy0 = math::clamp(y0, 0, h - 1);
 	int ix1 = math::clamp(x0 + 1, 0, w - 1);
 	int iy1 = math::clamp(y0 + 1, 0, h - 1);
-
-	sz o00 = ((sz)iy0 * (sz)w + (sz)ix0) * 4;
-	sz o10 = ((sz)iy0 * (sz)w + (sz)ix1) * 4;
-	sz o01 = ((sz)iy1 * (sz)w + (sz)ix0) * 4;
-	sz o11 = ((sz)iy1 * (sz)w + (sz)ix1) * 4;
-
-	const float INV255 = 1.0f / 255.0f;
-	Vec4f c00 = { (float)self.rgba[o00] * INV255, (float)self.rgba[o00 + 1] * INV255, (float)self.rgba[o00 + 2] * INV255, (float)self.rgba[o00 + 3] * INV255 };
-	Vec4f c10 = { (float)self.rgba[o10] * INV255, (float)self.rgba[o10 + 1] * INV255, (float)self.rgba[o10 + 2] * INV255, (float)self.rgba[o10 + 3] * INV255 };
-	Vec4f c01 = { (float)self.rgba[o01] * INV255, (float)self.rgba[o01 + 1] * INV255, (float)self.rgba[o01 + 2] * INV255, (float)self.rgba[o01 + 3] * INV255 };
-	Vec4f c11 = { (float)self.rgba[o11] * INV255, (float)self.rgba[o11 + 1] * INV255, (float)self.rgba[o11 + 2] * INV255, (float)self.rgba[o11 + 3] * INV255 };
-
-	Vec4f top = c00 + (c10 - c00) * tx;
-	Vec4f bot = c01 + (c11 - c01) * tx;
-	return top + (bot - top) * ty;
+	return sample_rgba8_bilinear_taps(self.rgba, w, ix0, ix1, iy0, iy1, tx, ty);
 }
 
 <*
  Release all pixel buffers owned by `self`.
+
  @param [&inout] self : "Texture set to free"
 *>
 fn void BakedPbrTextures.free(&self)
@@ -404,6 +414,7 @@ fn void BakedPbrTextures.free(&self)
 
 <*
  Build a default neutral PBR sample before shader layers execute.
+
  @return "Neutral grey dielectric sample"
 *>
 fn PbrSample default_pbr_sample() @inline
@@ -429,4 +440,28 @@ fn PbrSample default_pbr_sample() @inline
 		.transmission = 0.0f,
 		.thickness = 0.0f,
 	};
+}
+
+<* Build an orthonormal hemisphere basis `(out_t, out_b)` perpendicular to unit normal `n`. *>
+fn void build_orthonormal_basis_f(Vec3f n, Vec3f* out_t, Vec3f* out_b) @private @inline
+{
+	Vec4f fb = kmath::fallback_tangent_f(n);
+	Vec3f t = { fb.x, fb.y, fb.z };
+	*out_t = t;
+	*out_b = n.cross(t);
+}
+
+<* Orthonormalize a MikkTSpace `(tx, ty, tz, sign)` tangent against `n`, falling back deterministically if degenerate. *>
+fn void build_tbn_from_tangent(Vec3f n, Vec4f t4, Vec3f* out_t, Vec3f* out_b) @private @inline
+{
+	Vec3f t_raw = { t4.x, t4.y, t4.z };
+	Vec3f t = kmath::vec3f_safe_norm(t_raw - n * n.dot(t_raw));
+	if (t.dot(t) < 0.5f)
+	{
+		Vec4f fb = kmath::fallback_tangent_f(n);
+		t = { fb.x, fb.y, fb.z };
+	}
+	float sign = t4.w < 0.0f ? -1.0f : 1.0f;
+	*out_t = t;
+	*out_b = kmath::vec3f_safe_norm(n.cross(t) * sign);
 }

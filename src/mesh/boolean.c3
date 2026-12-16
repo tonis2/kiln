@@ -140,7 +140,6 @@ struct CsgFrame @local
 	Vec3d origin;
 	Vec3d u;
 	Vec3d v;
-	Vec3d normal;
 }
 
 struct CsgIsectEnd @local
@@ -156,41 +155,7 @@ struct CsgWorkSeg @local
 	sz other_tri;
 }
 
-struct CsgWorkPt @local
-{
-	uint id;
-	Vec2d pos;
-}
-
-fn ulong csg_edge_key(uint a, uint b) @local @inline
-{
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
-}
-
-fn ulong csg_cell_key(long ix, long iy, long iz) @local @inline
-{
-	ulong hx = (ulong)ix * 73856093;
-	ulong hy = (ulong)iy * 19349663;
-	ulong hz = (ulong)iz * 83492791;
-	return kmath::splitmix64(hx ^ hy ^ hz);
-}
-
-fn bool csg_aabb_overlaps(Aabb3d a, Aabb3d b, double pad) @local @inline
-{
-	if (!a.valid || !b.valid) return false;
-	return a.max.x + pad >= b.min.x && b.max.x + pad >= a.min.x
-		&& a.max.y + pad >= b.min.y && b.max.y + pad >= a.min.y
-		&& a.max.z + pad >= b.min.z && b.max.z + pad >= a.min.z;
-}
-
-fn bool csg_aabb_contains_pt(Aabb3d box, Vec3d p, double pad) @local @inline
-{
-	return p.x >= box.min.x - pad && p.x <= box.max.x + pad
-		&& p.y >= box.min.y - pad && p.y <= box.max.y + pad
-		&& p.z >= box.min.z - pad && p.z <= box.max.z + pad;
-}
+const int CSG_BVH_MAX_DEPTH @local = 64;
 
 fn CsgFrame csg_make_frame(Vec3d origin, Vec3d p1, Vec3d normal) @local @inline
 {
@@ -201,7 +166,7 @@ fn CsgFrame csg_make_frame(Vec3d origin, Vec3d p1, Vec3d normal) @local @inline
 		u = kmath::vec3d_safe_norm(normal.cross(ref_axis));
 	}
 	Vec3d v = kmath::vec3d_safe_norm(normal.cross(u));
-	return { .origin = origin, .u = u, .v = v, .normal = normal };
+	return { .origin = origin, .u = u, .v = v };
 }
 
 fn Vec2d csg_project(CsgFrame f, Vec3d p) @local @inline
@@ -236,20 +201,16 @@ fn uint CsgVertPool.intern(&self, Vec3d p)
 		{
 			for (long dz = -1; dz <= 1; dz++)
 			{
-				ulong key = csg_cell_key(cx + dx, cy + dy, cz + dz);
-				if (try head = self.cell_head[key])
+				sz? head = self.cell_head.get(cell_hash_key(cx + dx, cy + dy, cz + dz));
+				if (catch head) continue;
+				for (sz cur = head; cur >= 0; cur = self.vert_next[cur])
 				{
-					sz cur = head;
-					while (cur >= 0)
+					Vec3d d = p - self.verts[cur];
+					double d2 = d.dot(d);
+					if (d2 <= best_d2)
 					{
-						Vec3d d = p - self.verts[cur];
-						double d2 = d.dot(d);
-						if (d2 <= best_d2)
-						{
-							best_d2 = d2;
-							best_id = (uint)cur;
-						}
-						cur = self.vert_next[cur];
+						best_d2 = d2;
+						best_id = (uint)cur;
 					}
 				}
 			}
@@ -258,7 +219,7 @@ fn uint CsgVertPool.intern(&self, Vec3d p)
 
 	if (best_id != uint::max) return best_id;
 
-	ulong key = csg_cell_key(cx, cy, cz);
+	ulong key = cell_hash_key(cx, cy, cz);
 	sz prev = self.cell_head[key] ?? -1;
 	sz idx = self.verts.len();
 	self.verts.push(p);
@@ -323,142 +284,6 @@ fn void csg_push_tri(
 	});
 }
 
-// Triangulate a simple (possibly concave) polygon face via convexity fast-path or exact ear clipping.
-fn void csg_triangulate_face(
-	CsgVertPool* pool,
-	uint[] vids,
-	MatId mat,
-	FaceSmoothMode smooth_mode,
-	float smooth_angle_deg,
-	float uv_weight,
-	RegionId region_id,
-	List {CsgTri}* out) @local
-{
-	if (vids.len < 3) return;
-	if (vids.len == 3)
-	{
-		csg_push_tri(pool, out, vids[0], vids[1], vids[2], mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
-		return;
-	}
-
-	// Compute Newell normal of the polygon loop in canonical pool space.
-	Vec3d n_acc = { 0, 0, 0 };
-	for (sz i = 0; i < vids.len; i++)
-	{
-		Vec3d a = pool.verts[vids[i]];
-		Vec3d b = pool.verts[vids[(i + 1) % vids.len]];
-		n_acc.x += (a.y - b.y) * (a.z + b.z);
-		n_acc.y += (a.z - b.z) * (a.x + b.x);
-		n_acc.z += (a.x - b.x) * (a.y + b.y);
-	}
-	Vec3d normal = kmath::vec3d_safe_norm(n_acc);
-	if (normal.dot(normal) <= 0.5) return;
-
-	CsgFrame frame = csg_make_frame(pool.verts[vids[0]], pool.verts[vids[1]], normal);
-
-	List {CsgWorkPt} ring;
-	ring.tinit(vids.len);
-	foreach (vid : vids)
-	{
-		ring.push({ .id = vid, .pos = csg_project(frame, pool.verts[vid]) });
-	}
-
-	// Fast path: strictly convex polygon can be fanned cleanly from vertex 0.
-	bool strictly_convex = true;
-	for (sz i = 0; i < ring.len(); i++)
-	{
-		Vec2d prev = ring[(i + ring.len() - 1) % ring.len()].pos;
-		Vec2d curr = ring[i].pos;
-		Vec2d next = ring[(i + 1) % ring.len()].pos;
-		if (kmath::orient2d(prev, curr, next) <= 0.0)
-		{
-			strictly_convex = false;
-			break;
-		}
-	}
-	if (strictly_convex)
-	{
-		for (sz k = 1; k + 1 < ring.len(); k++)
-		{
-			csg_push_tri(pool, out, ring[0].id, ring[k].id, ring[k + 1].id, mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
-		}
-		return;
-	}
-
-	// Ear-clip arbitrary concave or collinear-edged polygons using exact `orient2d`.
-	while (ring.len() > 3)
-	{
-		sz n = ring.len();
-		sz best = -1;
-		double best_score = -1.0;
-
-		for (sz i = 0; i < n; i++)
-		{
-			CsgWorkPt prev = ring[(i + n - 1) % n];
-			CsgWorkPt curr = ring[i];
-			CsgWorkPt next = ring[(i + 1) % n];
-
-			double area2 = kmath::orient2d(prev.pos, curr.pos, next.pos);
-			if (area2 <= 0.0) continue;
-
-			bool blocked = false;
-			for (sz j = 0; j < n; j++)
-			{
-				CsgWorkPt z = ring[j];
-				if (z.id == prev.id || z.id == curr.id || z.id == next.id) continue;
-				if (kmath::orient2d(prev.pos, curr.pos, z.pos) >= 0.0
-					&& kmath::orient2d(curr.pos, next.pos, z.pos) >= 0.0
-					&& kmath::orient2d(next.pos, prev.pos, z.pos) >= 0.0)
-				{
-					blocked = true;
-					break;
-				}
-			}
-			if (blocked) continue;
-
-			Vec2d d0 = curr.pos - prev.pos;
-			Vec2d d1 = next.pos - curr.pos;
-			Vec2d d2 = prev.pos - next.pos;
-			double perim_sq = d0.dot(d0) + d1.dot(d1) + d2.dot(d2);
-			double score = perim_sq > 0.0 ? (area2 / perim_sq) : area2;
-			if (score > best_score)
-			{
-				best_score = score;
-				best = i;
-			}
-		}
-
-		if (best < 0)
-		{
-			// Fallback on nearly-degenerate pinch: pick the largest positive ear ignoring boundary touch.
-			for (sz i = 0; i < n; i++)
-			{
-				double area2 = kmath::orient2d(
-					ring[(i + n - 1) % n].pos,
-					ring[i].pos,
-					ring[(i + 1) % n].pos);
-				if (area2 > best_score)
-				{
-					best_score = area2;
-					best = i;
-				}
-			}
-			if (best < 0) best = 0;
-		}
-
-		uint a = ring[(best + n - 1) % n].id;
-		uint b = ring[best].id;
-		uint c = ring[(best + 1) % n].id;
-		csg_push_tri(pool, out, a, b, c, mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
-		ring.remove_at(best);
-	}
-
-	if (ring.len() == 3)
-	{
-		csg_push_tri(pool, out, ring[0].id, ring[1].id, ring[2].id, mat, smooth_mode, smooth_angle_deg, uv_weight, region_id);
-	}
-}
-
 fn List {CsgTri} csg_triangulate_mesh(
 	PolyMesh* m,
 	Vec3d offset,
@@ -478,6 +303,14 @@ fn List {CsgTri} csg_triangulate_mesh(
 	List {uint} clean;
 	clean.tinit(16);
 
+	sz max_face_tris = 0;
+	foreach (f : m.faces)
+	{
+		if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
+	}
+	sz[3][] face_tris = max_face_tris > 0 ? alloc::new_array(tmem, sz[3], max_face_tris) : {};
+	Vec3d[] pool_verts = pool.verts.array_view();
+
 	for (sz fi = 0; fi < m.faces.len(); fi++)
 	{
 		uint[] loop = m.face_indices(fi);
@@ -495,7 +328,17 @@ fn List {CsgTri} csg_triangulate_mesh(
 		FaceSmoothMode sm;
 		float sa;
 		m.resolve_face_shading(sf, dst_smooth, dst_angle, &sm, &sa);
-		csg_triangulate_face(pool, clean.array_view(), sf.material, sm, sa, sf.uv_weight, sf.region_id, &tris);
+
+		uint[] loop_clean = clean.array_view();
+		sz n_tris = triangulate_face_corners(pool_verts, loop_clean, { 0, 0, 0 }, face_tris);
+		for (sz ti = 0; ti < n_tris; ti++)
+		{
+			sz[3] t = face_tris[ti];
+			csg_push_tri(
+				pool, &tris,
+				loop_clean[t[0]], loop_clean[t[1]], loop_clean[t[2]],
+				sf.material, sm, sa, sf.uv_weight, sf.region_id);
+		}
 	}
 
 	return tris;
@@ -508,7 +351,8 @@ fn int csg_bvh_build_node(
 	CsgTri[] tris,
 	Vec3d[] centroids,
 	sz start,
-	sz count) @local
+	sz count,
+	int depth) @local
 {
 	Aabb3d box;
 	Aabb3d cbox;
@@ -522,7 +366,7 @@ fn int csg_bvh_build_node(
 	int idx = (int)bvh.nodes.len();
 	bvh.nodes.push({ .box = box, .left = -1, .right = -1, .start = start, .count = count });
 
-	if (count <= 4) return idx;
+	if (count <= 4 || depth >= CSG_BVH_MAX_DEPTH) return idx;
 
 	Vec3d ext = cbox.size();
 	int axis = 0;
@@ -562,20 +406,21 @@ fn int csg_bvh_build_node(
 				sz tmp = bvh.order[lo];
 				bvh.order[lo] = bvh.order[hi];
 				bvh.order[hi] = tmp;
-				if (hi == 0) break;
 				hi--;
 			}
 		}
 		mid = lo;
 	}
 
-	if (mid <= start || mid >= start + count)
+	// Fall back to balanced median partition on empty or deeply skewed splits.
+	if (mid <= start || mid >= start + count
+		|| (depth >= 32 && (mid - start < count / 8 || start + count - mid < count / 8)))
 	{
 		mid = start + count / 2;
 	}
 
-	int left = csg_bvh_build_node(bvh, tris, centroids, start, mid - start);
-	int right = csg_bvh_build_node(bvh, tris, centroids, mid, start + count - mid);
+	int left = csg_bvh_build_node(bvh, tris, centroids, start, mid - start, depth + 1);
+	int right = csg_bvh_build_node(bvh, tris, centroids, mid, start + count - mid, depth + 1);
 	bvh.nodes[idx].left = left;
 	bvh.nodes[idx].right = right;
 	bvh.nodes[idx].count = 0;
@@ -596,7 +441,7 @@ fn CsgBvh csg_bvh_build(CsgVertPool* pool, CsgTri[] tris) @local
 		CsgTri t = tris[i];
 		centroids[i] = (pool.verts[t.v[0]] + pool.verts[t.v[1]] + pool.verts[t.v[2]]) * (1.0 / 3.0);
 	}
-	csg_bvh_build_node(&bvh, tris, centroids, 0, tris.len);
+	csg_bvh_build_node(&bvh, tris, centroids, 0, tris.len, 0);
 	return bvh;
 }
 
@@ -615,12 +460,11 @@ fn void csg_bvh_find_pairs(
 	stack.tinit(128);
 	stack.push({ 0, 0 });
 
-	while (stack.len() > 0)
+	while (try item = stack.pop())
 	{
-		int[2] item = stack.pop()!!;
 		CsgBvhNode na = bvh_a.nodes[item[0]];
 		CsgBvhNode nb = bvh_b.nodes[item[1]];
-		if (!csg_aabb_overlaps(na.box, nb.box, pad)) continue;
+		if (!na.box.overlaps_padded(nb.box, pad)) continue;
 
 		if (na.count > 0 && nb.count > 0)
 		{
@@ -631,7 +475,7 @@ fn void csg_bvh_find_pairs(
 				for (sz j = nb.start; j < nb.start + nb.count; j++)
 				{
 					sz ib = bvh_b.order[j];
-					if (csg_aabb_overlaps(ba, tris_b[ib].box, pad))
+					if (ba.overlaps_padded(tris_b[ib].box, pad))
 					{
 						out.push({ ia, ib });
 					}
@@ -721,7 +565,7 @@ fn void CsgEdgeSplits.tinit(&self, sz est)
 fn bool CsgEdgeSplits.add(&self, uint a, uint b, uint vid)
 {
 	if (vid == a || vid == b) return false;
-	ulong key = csg_edge_key(a, b);
+	ulong key = undirected_edge_key(a, b);
 	sz h = self.head[key] ?? -1;
 	for (sz cur = h; cur >= 0; cur = self.nodes[cur].next)
 	{
@@ -887,6 +731,35 @@ fn uint csg_resolve_end(CsgVertPool* pool, CsgIsectEnd e) @local @inline
 	return pool.intern(e.pos);
 }
 
+// Evaluate signed distances and plane-side signs of `tri`'s vertices against `plane_tri`.
+// Returns false when `tri` lies strictly on one side of `plane_tri` (no intersection possible).
+fn bool csg_classify_verts_vs_plane(
+	CsgVertPool* pool,
+	CsgTri tri,
+	CsgTri plane_tri,
+	double plane_eps,
+	double[3]* out_sds,
+	int[3]* out_signs) @local
+{
+	for (int k = 0; k < 3; k++)
+	{
+		uint vid = tri.v[k];
+		if (csg_is_tri_corner(plane_tri, vid))
+		{
+			(*out_sds)[k] = 0.0;
+			(*out_signs)[k] = 0;
+		}
+		else
+		{
+			double sd = csg_tri_signed_dist(pool, plane_tri, pool.verts[vid]);
+			(*out_sds)[k] = sd;
+			(*out_signs)[k] = sd > plane_eps ? 1 : (sd < -plane_eps ? -1 : 0);
+		}
+	}
+	int[3] s = *out_signs;
+	return !((s[0] > 0 && s[1] > 0 && s[2] > 0) || (s[0] < 0 && s[1] < 0 && s[2] < 0));
+}
+
 fn void csg_intersect_tri_pair(
 	CsgVertPool* pool,
 	sz ia,
@@ -899,41 +772,11 @@ fn void csg_intersect_tri_pair(
 {
 	double[3] sdb;
 	int[3] sb;
-	for (int k = 0; k < 3; k++)
-	{
-		uint vid = tb.v[k];
-		if (csg_is_tri_corner(ta, vid))
-		{
-			sdb[k] = 0.0;
-			sb[k] = 0;
-		}
-		else
-		{
-			double sd = csg_tri_signed_dist(pool, ta, pool.verts[vid]);
-			sdb[k] = sd;
-			sb[k] = sd > plane_eps ? 1 : (sd < -plane_eps ? -1 : 0);
-		}
-	}
-	if ((sb[0] > 0 && sb[1] > 0 && sb[2] > 0) || (sb[0] < 0 && sb[1] < 0 && sb[2] < 0)) return;
+	if (!csg_classify_verts_vs_plane(pool, tb, ta, plane_eps, &sdb, &sb)) return;
 
 	double[3] sda;
 	int[3] sa;
-	for (int k = 0; k < 3; k++)
-	{
-		uint vid = ta.v[k];
-		if (csg_is_tri_corner(tb, vid))
-		{
-			sda[k] = 0.0;
-			sa[k] = 0;
-		}
-		else
-		{
-			double sd = csg_tri_signed_dist(pool, tb, pool.verts[vid]);
-			sda[k] = sd;
-			sa[k] = sd > plane_eps ? 1 : (sd < -plane_eps ? -1 : 0);
-		}
-	}
-	if ((sa[0] > 0 && sa[1] > 0 && sa[2] > 0) || (sa[0] < 0 && sa[1] < 0 && sa[2] < 0)) return;
+	if (!csg_classify_verts_vs_plane(pool, ta, tb, plane_eps, &sda, &sa)) return;
 
 	bool all_b_on_a = sb[0] == 0 && sb[1] == 0 && sb[2] == 0;
 	bool all_a_on_b = sa[0] == 0 && sa[1] == 0 && sa[2] == 0;
@@ -1044,7 +887,7 @@ fn void csg_intersect_tri_pair(
 
 // --- Intra-triangle PSLG cleanup & zero-T-junction edge-split propagation ---
 
-fn bool csg_point_on_seg_3d(Vec3d p, Vec3d a, Vec3d b, double tol, double* out_s) @local
+fn bool csg_point_on_seg_3d(Vec3d p, Vec3d a, Vec3d b, double tol) @local
 {
 	Vec3d ab = b - a;
 	double len_sq = ab.dot(ab);
@@ -1056,9 +899,7 @@ fn bool csg_point_on_seg_3d(Vec3d p, Vec3d a, Vec3d b, double tol, double* out_s
 	if (s * len <= tol || (1.0 - s) * len <= tol) return false;
 	Vec3d proj = a + ab * s;
 	Vec3d diff = p - proj;
-	if (diff.dot(diff) > tol * tol) return false;
-	*out_s = s;
-	return true;
+	return diff.dot(diff) <= tol * tol;
 }
 
 // Clean up constrained segments inside one touched triangle: deduplicate, split at near-collinear
@@ -1259,6 +1100,75 @@ fn bool csg_cleanup_tri_pslg(
 	return any_new_pt;
 }
 
+// Outer-edge snap tolerance matching `triangulate_constrained_tri`'s `outer_tol`.
+fn double csg_outer_snap_tol(Vec2d[3] q, double[3] edge_len) @local @inline
+{
+	double base_area2 = kmath::orient2d(q[0], q[1], q[2]);
+	double max_edge = math::max(edge_len[0], math::max(edge_len[1], edge_len[2]));
+	if (base_area2 <= 0.0 || max_edge <= 0.0) return 0.0;
+	return math::min(1e-11, (base_area2 / max_edge) * 1e-4);
+}
+
+fn bool csg_record_edge_splits_for_pt(
+	CsgVertPool* pool,
+	CsgTri t,
+	CsgFrame f,
+	Vec2d[3] q,
+	double[3] edge_len,
+	double snap_tol,
+	uint wid,
+	CsgEdgeSplits* splits) @local
+{
+	if (csg_is_tri_corner(t, wid)) return false;
+
+	bool added = false;
+	bool matched_3d = false;
+	Vec3d pw = pool.verts[wid];
+	for (int e = 0; e < 3; e++)
+	{
+		uint a = t.v[e];
+		uint b = t.v[(e + 1) % 3];
+		if (wid == a || wid == b) continue;
+		double len = (pool.verts[b] - pool.verts[a]).length();
+		double tol = math::max(math::max(pool.eps * 1.75, 1e-9 * len), snap_tol);
+		if (csg_point_on_seg_3d(pw, pool.verts[a], pool.verts[b], tol))
+		{
+			matched_3d = true;
+			if (splits.add(a, b, wid)) added = true;
+		}
+	}
+	if (matched_3d || snap_tol <= 0.0) return added;
+
+	// Propagate borderline 2D projections that retriangulation / CDT will snap onto an outer edge.
+	Vec2d p2 = csg_project(f, pw);
+	double[3] sds = {
+		kmath::orient2d(q[0], q[1], p2) / edge_len[0],
+		kmath::orient2d(q[1], q[2], p2) / edge_len[1],
+		kmath::orient2d(q[2], q[0], p2) / edge_len[2],
+	};
+	double neg_tol = -pool.eps * 2.0;
+	if (sds[0] < neg_tol || sds[1] < neg_tol || sds[2] < neg_tol) return added;
+
+	for (int e = 0; e < 3; e++)
+	{
+		if (sds[e] > snap_tol) continue;
+		Vec2d qa = q[e];
+		Vec2d qb = q[(e + 1) % 3];
+		Vec2d ab = qb - qa;
+		double ab_sq = ab.dot(ab);
+		if (ab_sq > 1e-24)
+		{
+			double s = (p2 - qa).dot(ab) / ab_sq;
+			if (s * edge_len[e] > snap_tol && (1.0 - s) * edge_len[e] > snap_tol)
+			{
+				if (splits.add(t.v[e], t.v[(e + 1) % 3], wid)) added = true;
+			}
+		}
+		break;
+	}
+	return added;
+}
+
 fn bool csg_collect_edge_splits(
 	CsgVertPool* pool,
 	CsgTri[] tris,
@@ -1270,24 +1180,27 @@ fn bool csg_collect_edge_splits(
 	{
 		if (!acc.touched[ti]) continue;
 		CsgTri t = tris[ti];
+		CsgFrame f = csg_make_frame(pool.verts[t.v[0]], pool.verts[t.v[1]], t.normal);
+		Vec2d[3] q = {
+			csg_project(f, pool.verts[t.v[0]]),
+			csg_project(f, pool.verts[t.v[1]]),
+			csg_project(f, pool.verts[t.v[2]]),
+		};
+		double[3] edge_len = {
+			math::sqrt((q[1] - q[0]).dot(q[1] - q[0])),
+			math::sqrt((q[2] - q[1]).dot(q[2] - q[1])),
+			math::sqrt((q[0] - q[2]).dot(q[0] - q[2])),
+		};
+		double snap_tol = (edge_len[0] > 0.0 && edge_len[1] > 0.0 && edge_len[2] > 0.0)
+			? csg_outer_snap_tol(q, edge_len)
+			: 0.0;
 
 		// Inspect all isolated points and segment endpoints attached to `t`.
 		for (sz cur = acc.pt_head[ti]; cur >= 0; cur = acc.pts[cur].next)
 		{
-			uint w = acc.pts[cur].vid;
-			Vec3d pw = pool.verts[w];
-			for (int e = 0; e < 3; e++)
+			if (csg_record_edge_splits_for_pt(pool, t, f, q, edge_len, snap_tol, acc.pts[cur].vid, splits))
 			{
-				uint a = t.v[e];
-				uint b = t.v[(e + 1) % 3];
-				if (w == a || w == b) continue;
-				double len = (pool.verts[b] - pool.verts[a]).length();
-				double tol = math::max(pool.eps * 1.75, 1e-9 * len);
-				double s = 0.0;
-				if (csg_point_on_seg_3d(pw, pool.verts[a], pool.verts[b], tol, &s))
-				{
-					if (splits.add(a, b, w)) added = true;
-				}
+				added = true;
 			}
 		}
 
@@ -1296,20 +1209,9 @@ fn bool csg_collect_edge_splits(
 			uint[2] ends = { acc.segs[cur].a, acc.segs[cur].b };
 			foreach (w : ends)
 			{
-				if (csg_is_tri_corner(t, w)) continue;
-				Vec3d pw = pool.verts[w];
-				for (int e = 0; e < 3; e++)
+				if (csg_record_edge_splits_for_pt(pool, t, f, q, edge_len, snap_tol, w, splits))
 				{
-					uint a = t.v[e];
-					uint b = t.v[(e + 1) % 3];
-					if (w == a || w == b) continue;
-					double len = (pool.verts[b] - pool.verts[a]).length();
-					double tol = math::max(pool.eps * 1.75, 1e-9 * len);
-					double s = 0.0;
-					if (csg_point_on_seg_3d(pw, pool.verts[a], pool.verts[b], tol, &s))
-					{
-						if (splits.add(a, b, w)) added = true;
-					}
+					added = true;
 				}
 			}
 		}
@@ -1329,7 +1231,7 @@ fn void csg_propagate_edge_splits(
 		{
 			uint a = t.v[e];
 			uint b = t.v[(e + 1) % 3];
-			ulong key = csg_edge_key(a, b);
+			ulong key = undirected_edge_key(a, b);
 			if (try head = splits.head[key])
 			{
 				for (sz cur = head; cur >= 0; cur = splits.nodes[cur].next)
@@ -1409,7 +1311,7 @@ fn void? csg_retriangulate_mesh(
 		{
 			uint a = t.v[e];
 			uint b = t.v[(e + 1) % 3];
-			ulong key = csg_edge_key(a, b);
+			ulong key = undirected_edge_key(a, b);
 			if (try head = splits.head[key])
 			{
 				Vec3d pa3 = pool.verts[a];
@@ -1418,8 +1320,9 @@ fn void? csg_retriangulate_mesh(
 				Vec2d qa = q[e];
 				Vec2d qb = q[(e + 1) % 3];
 				char mask = (char)(1 << e);
+				double close_sq = math::min(1e-20, pool.eps_sq * 0.01);
 
-				for (sz cur = head; cur >= 0; cur = splits.nodes[cur].next)
+				for SPLIT_CUR: (sz cur = head; cur >= 0; cur = splits.nodes[cur].next)
 				{
 					uint wid = splits.nodes[cur].vid;
 					if (gid_to_local.has_key(wid)) continue;
@@ -1428,18 +1331,11 @@ fn void? csg_retriangulate_mesh(
 					Vec2d pos2d = qa + (qb - qa) * s;
 
 					// Guard against two distinct split vertices projecting onto the exact same 2D point.
-					double close_sq = math::min(1e-20, pool.eps_sq * 0.01);
-					bool too_close = false;
 					foreach (existing : pts)
 					{
 						Vec2d diff = pos2d - existing.pos;
-						if (diff.dot(diff) <= close_sq)
-						{
-							too_close = true;
-							break;
-						}
+						if (diff.dot(diff) <= close_sq) continue SPLIT_CUR;
 					}
-					if (too_close) continue;
 
 					sz local_idx = pts.len();
 					pts.push({ .pos = pos2d, .global_id = wid });
@@ -1455,6 +1351,7 @@ fn void? csg_retriangulate_mesh(
 			math::sqrt((q[2] - q[1]).dot(q[2] - q[1])),
 			math::sqrt((q[0] - q[2]).dot(q[0] - q[2])),
 		};
+		double snap_tol = csg_outer_snap_tol(q, edge_len);
 
 		for (sz cur = acc.pt_head[ti]; cur >= 0; cur = acc.pts[cur].next)
 		{
@@ -1467,12 +1364,12 @@ fn void? csg_retriangulate_mesh(
 			double sd2 = kmath::orient2d(q[2], q[0], p2) / edge_len[2];
 			if (sd0 < -pool.eps * 2.0 || sd1 < -pool.eps * 2.0 || sd2 < -pool.eps * 2.0) continue;
 
-			// Snap any borderline interior point cleanly onto its outer edge.
+			// Snap any borderline interior point cleanly onto its outer edge using the CDT-aligned tolerance.
 			char mask = 0;
 			double[3] sds = { sd0, sd1, sd2 };
 			for (int e = 0; e < 3; e++)
 			{
-				if (sds[e] <= 1e-11)
+				if (sds[e] <= snap_tol)
 				{
 					Vec2d qa = q[e];
 					Vec2d qb = q[(e + 1) % 3];
@@ -1502,7 +1399,7 @@ fn void? csg_retriangulate_mesh(
 		}
 
 		List {CdtTri}? cdt_res = triangulate_constrained_tri(pts.array_view(), segs.array_view(), tmem);
-		if (catch err = cdt_res)
+		if (catch cdt_res)
 		{
 			return CSG_FAILED~;
 		}
@@ -1572,7 +1469,8 @@ fn CsgTriClass csg_classify_subtri(
 	CsgSubTri st,
 	CsgTri[] other_tris,
 	CsgBvh* other_bvh,
-	double diag) @local
+	double diag,
+	List {int}* bvh_stack) @local
 {
 	if (other_tris.len == 0 || other_bvh.nodes.len() == 0) return OUTSIDE;
 
@@ -1581,25 +1479,24 @@ fn CsgTriClass csg_classify_subtri(
 	double copl_tol = math::min(1e-7 * scale, math::max(1e-10, 1e-6 * diag));
 
 	// Step 1: Check coplanar incidence on `other`'s boundary via BVH.
-	int[128] stack;
-	sz sp = 0;
-	stack[sp++] = 0;
+	bvh_stack.clear();
+	bvh_stack.push(0);
 
 	bool found_copl = false;
 	double best_margin = -double::max;
 	double best_ndot = 0.0;
 
-	while (sp > 0)
+	while (try node_idx = bvh_stack.pop())
 	{
-		CsgBvhNode node = other_bvh.nodes[stack[--sp]];
-		if (!csg_aabb_contains_pt(node.box, c, copl_tol)) continue;
+		CsgBvhNode node = other_bvh.nodes[node_idx];
+		if (!node.box.contains_point(c, copl_tol)) continue;
 
 		if (node.count > 0)
 		{
 			for (sz i = node.start; i < node.start + node.count; i++)
 			{
 				CsgTri tb = other_tris[other_bvh.order[i]];
-				if (!csg_aabb_contains_pt(tb.box, c, copl_tol)) continue;
+				if (!tb.box.contains_point(c, copl_tol)) continue;
 
 				double ndot = st.normal.dot(tb.normal);
 				if (math::abs(ndot) <= 0.9995) continue;
@@ -1642,10 +1539,10 @@ fn CsgTriClass csg_classify_subtri(
 				}
 			}
 		}
-		else if (sp + 2 <= 128)
+		else
 		{
-			stack[sp++] = node.left;
-			stack[sp++] = node.right;
+			bvh_stack.push(node.left);
+			bvh_stack.push(node.right);
 		}
 	}
 
@@ -1659,14 +1556,16 @@ fn CsgTriClass csg_classify_subtri(
 	Vec3d inv_dir = { 1.0 / ray_dir.x, 1.0 / ray_dir.y, 1.0 / ray_dir.z };
 	double ray_pad = 1e-7 * scale;
 
-	sp = 0;
-	stack[sp++] = 0;
+	bvh_stack.clear();
+	bvh_stack.push(0);
 	int hits = 0;
 	bool ambiguous = false;
 
-	while (sp > 0 && !ambiguous)
+	while (!ambiguous)
 	{
-		CsgBvhNode node = other_bvh.nodes[stack[--sp]];
+		int? node_idx = bvh_stack.pop();
+		if (catch node_idx) break;
+		CsgBvhNode node = other_bvh.nodes[node_idx];
 		if (!csg_ray_hits_aabb(c, inv_dir, node.box, ray_pad)) continue;
 
 		if (node.count > 0)
@@ -1716,10 +1615,10 @@ fn CsgTriClass csg_classify_subtri(
 				hits++;
 			}
 		}
-		else if (sp + 2 <= 128)
+		else
 		{
-			stack[sp++] = node.left;
-			stack[sp++] = node.right;
+			bvh_stack.push(node.left);
+			bvh_stack.push(node.right);
 		}
 	}
 
@@ -1848,19 +1747,17 @@ fn PolyMesh? csg_boolean_attempt(
 
 	// Classify sub-triangles and assemble output PolyMesh with compacted vertices.
 	PolyMesh out;
-	out.init(allocator);
-	defer (catch err) out.free();
-	out.smooth_shading = a.smooth_shading;
-	out.smooth_angle_deg = a.smooth_angle_deg;
-	out.pivot = a.pivot;
-	out.copy_regions_from(a);
+	out.init_like(a, allocator);
 
 	uint[] remap = alloc::new_array(tmem, uint, pool.verts.len());
 	foreach (&r : remap) *r = uint::max;
 
+	List {int} bvh_stack;
+	bvh_stack.tinit(128);
+
 	foreach (st : sub_a)
 	{
-		CsgTriClass cls = csg_classify_subtri(&pool, st, tris_b.array_view(), &bvh_b, diag);
+		CsgTriClass cls = csg_classify_subtri(&pool, st, tris_b.array_view(), &bvh_b, diag, &bvh_stack);
 		if (!csg_keep_from_a(op, cls)) continue;
 		uint[3] tri;
 		for (int k = 0; k < 3; k++)
@@ -1874,7 +1771,7 @@ fn PolyMesh? csg_boolean_attempt(
 
 	foreach (st : sub_b)
 	{
-		CsgTriClass cls = csg_classify_subtri(&pool, st, tris_a.array_view(), &bvh_a, diag);
+		CsgTriClass cls = csg_classify_subtri(&pool, st, tris_a.array_view(), &bvh_a, diag, &bvh_stack);
 		bool flip = false;
 		if (!csg_keep_from_b(op, cls, &flip)) continue;
 		uint[3] tri;
@@ -1960,21 +1857,22 @@ fn PolyMesh? op_boolean(
 	double fast_pad = 1e-7 * math::max(1.0, diag);
 
 	// Disjoint AABB fast path (flush/touching meshes fall through to coplanar CSG).
-	if (!csg_aabb_overlaps(box_a, box_b, fast_pad))
+	if (!box_a.overlaps_padded(box_b, fast_pad))
 	{
 		switch (op)
 		{
 			case UNION:
 				PolyMesh[2] parts = { *a, *b };
-				return op_merge(parts[..], allocator);
+				PolyMesh merged = op_merge(parts[..], allocator);
+				merged.collider = a.collider;
+				merged.extras.clear();
+				merged.extras.merge_from(&a.extras);
+				return merged;
 			case SUBTRACT:
 				return a.clone(allocator);
 			case INTERSECT:
 				PolyMesh empty;
-				empty.init(allocator);
-				empty.smooth_shading = a.smooth_shading;
-				empty.smooth_angle_deg = a.smooth_angle_deg;
-				empty.pivot = a.pivot;
+				empty.init_like(a, allocator);
 				return empty;
 		}
 	}
@@ -1992,7 +1890,7 @@ fn PolyMesh? op_boolean(
 	foreach (jitter : jitters)
 	{
 		PolyMesh? attempt = csg_boolean_attempt(a, b, op, jitter, diag, allocator);
-		if (catch err = attempt) continue;
+		if (catch attempt) continue;
 
 		if (attempt.faces.len() == 0)
 		{
@@ -2033,9 +1931,6 @@ fn PolyMesh? op_boolean(
 		}
 	}
 
-	raw.smooth_shading = a.smooth_shading;
-	raw.smooth_angle_deg = a.smooth_angle_deg;
-	raw.pivot = a.pivot;
 	return raw;
 }
 
@@ -2087,9 +1982,10 @@ fn PolyMesh? op_bool_intersect(PolyMesh* a, PolyMesh* b, Allocator allocator = m
 <*
  Apply `op` between `base` and translated copies of `cutter` at each position in `offsets`.
 
- Greedily groups `offsets` into disjoint batches whose translated cutter AABBs do not overlap,
- merges each batch via `op_merge`, and executes a single `op_boolean` per batch. Returns a
- clone of `base` when `offsets` is empty.
+ For `UNION` and `SUBTRACT`, greedily groups `offsets` into disjoint batches whose translated
+ cutter AABBs do not overlap, merges each batch via `op_merge`, and executes a single `op_boolean`
+ per batch. For `INTERSECT`, evaluates offsets sequentially (`base ∩ c0 ∩ c1 ∩ ...`) and stops
+ early as soon as the intersection becomes empty. Returns a clone of `base` when `offsets` is empty.
 
  @param [&in] base : "Base mesh"
  @param [&in] cutter : "Cutter mesh instanced at each offset"
@@ -2123,6 +2019,25 @@ fn PolyMesh? op_bool_batch(
 		return CSG_NON_MANIFOLD_INPUT~;
 	}
 
+	PolyMesh cur = base.clone(allocator);
+	defer catch cur.free();
+
+	// INTERSECT is not distributive over disjoint cutter unions: evaluate sequentially.
+	if (op == INTERSECT)
+	{
+		foreach (off : offsets)
+		{
+			if (cur.faces.len() == 0) break;
+			PolyMesh moved = cutter.clone(allocator);
+			defer moved.free();
+			op_move(&moved, off.x, off.y, off.z);
+			PolyMesh next = op_boolean(&cur, &moved, INTERSECT, allocator: allocator)!;
+			cur.free();
+			cur = next;
+		}
+		return cur;
+	}
+
 	Aabb3d cutter_box = cutter.aabb();
 	double pad = 1e-6 * math::max(1.0, cutter_box.diagonal());
 
@@ -2132,16 +2047,13 @@ fn PolyMesh? op_bool_batch(
 	List {Aabb3d} batch_boxes;
 	batch_boxes.tinit(offsets.len);
 
-	PolyMesh cur = base.clone(allocator);
-	defer (catch err) cur.free();
-
 	sz remaining = offsets.len;
 	while (remaining > 0)
 	{
 		batch_idx.clear();
 		batch_boxes.clear();
 
-		for (sz i = 0; i < offsets.len; i++)
+		for CAND: (sz i = 0; i < offsets.len; i++)
 		{
 			if (assigned[i]) continue;
 			Vec3d off = offsets[i];
@@ -2150,22 +2062,14 @@ fn PolyMesh? op_bool_batch(
 				.max = cutter_box.max + off,
 				.valid = true,
 			};
-			bool overlaps = false;
 			foreach (existing : batch_boxes)
 			{
-				if (csg_aabb_overlaps(cand, existing, pad))
-				{
-					overlaps = true;
-					break;
-				}
+				if (cand.overlaps_padded(existing, pad)) continue CAND;
 			}
-			if (!overlaps)
-			{
-				assigned[i] = true;
-				remaining--;
-				batch_idx.push(i);
-				batch_boxes.push(cand);
-			}
+			assigned[i] = true;
+			remaining--;
+			batch_idx.push(i);
+			batch_boxes.push(cand);
 		}
 
 		// Build merged disjoint cutter batch using `op_merge`.
@@ -2188,6 +2092,9 @@ fn PolyMesh? op_bool_batch(
 				next.smooth_shading = base.smooth_shading;
 				next.smooth_angle_deg = base.smooth_angle_deg;
 				next.pivot = base.pivot;
+				next.collider = base.collider;
+				next.extras.clear();
+				next.extras.merge_from(&base.extras);
 				cur.free();
 				cur = next;
 				continue;

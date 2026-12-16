@@ -53,7 +53,7 @@ struct CdtWorkTri @local
 	bool alive;           // true while active in the triangulation
 }
 
-struct CdtFlipItem @local
+struct CdtEdgeSlot @local
 {
 	int tri;
 	int edge;
@@ -65,12 +65,6 @@ struct CdtCavityEdge @local
 	int b;
 	int nbr;
 	bool constrained;
-}
-
-struct CdtEdgeSlot @local
-{
-	int tri;
-	int edge;
 }
 
 struct CdtParamVert @local
@@ -86,7 +80,7 @@ struct CdtState @local
 	List {char} outer_mask;
 	List {CdtWorkTri} tris;
 	List {int} tri_tag;
-	List {CdtFlipItem} flip_stack;
+	List {CdtEdgeSlot} flip_stack;
 	int tag_gen;
 	int last_tri;
 }
@@ -97,11 +91,6 @@ fn double cdt_dist_sq(Vec2d a, Vec2d b) @local @inline
 {
 	Vec2d d = a - b;
 	return d.dot(d);
-}
-
-fn ulong cdt_dir_edge_key(int a, int b) @local @inline
-{
-	return ((ulong)(uint)a << 32) | (ulong)(uint)b;
 }
 
 fn int cdt_cmp_param(CdtParamVert a, CdtParamVert b) @local
@@ -151,9 +140,10 @@ fn void cdt_legalize_edges(CdtState* st, int restrict_tag) @local
 	}
 
 	sz flips = 0;
-	while (st.flip_stack.len() > 0 && flips < max_flips)
+	while (flips < max_flips)
 	{
-		CdtFlipItem item = st.flip_stack.pop()!!;
+		CdtEdgeSlot? item = st.flip_stack.pop();
+		if (catch item) break;
 		int t = item.tri;
 		int e = item.edge;
 		if (t < 0 || !st.tris[t].alive) continue;
@@ -233,6 +223,8 @@ fn void cdt_split_boundary_edge(CdtState* st, int t, int e, int v) @local
 	int a = st.tris[t].v[e];
 	int b = st.tris[t].v[(e + 1) % 3];
 	int c = st.tris[t].v[(e + 2) % 3];
+	// Propagate outer-edge bitmask when an interior-classified vertex lands collinearly on a boundary edge.
+	st.outer_mask[v] |= (st.outer_mask[a] & st.outer_mask[b]);
 	bool con_ab = st.tris[t].constrained[e];
 	int adj_bc = st.tris[t].adj[(e + 1) % 3];
 	bool con_bc = st.tris[t].constrained[(e + 1) % 3];
@@ -428,7 +420,7 @@ fn void? cdt_ear_clip(CdtState* st, int[] poly, List {int[3]}* out_tris) @local
 		double best_score = -1.0;
 		bool pick_best = n <= 32;
 
-		for (sz i = 0; i < n; i++)
+		for EAR: (sz i = 0; i < n; i++)
 		{
 			int prev = rem[(i + n - 1) % n];
 			int curr = rem[i];
@@ -443,7 +435,6 @@ fn void? cdt_ear_clip(CdtState* st, int[] poly, List {int[3]}* out_tris) @local
 
 			char diag_outer = st.outer_mask[prev] & st.outer_mask[next];
 			Vec2d diag_vec = p_next - p_prev;
-			bool blocked = false;
 			for (sz j = 0; j < n; j++)
 			{
 				int z = rem[j];
@@ -453,19 +444,16 @@ fn void? cdt_ear_clip(CdtState* st, int[] poly, List {int[3]}* out_tris) @local
 					&& kmath::orient2d(p_curr, p_next, pz) >= 0.0
 					&& kmath::orient2d(p_next, p_prev, pz) >= 0.0)
 				{
-					blocked = true;
-					break;
+					continue EAR;
 				}
 				// Prevent diagonals from skipping over an intermediate vertex on the same outer edge.
 				if ((diag_outer & st.outer_mask[z]) != 0
 					&& (pz - p_prev).dot(diag_vec) > 0.0
 					&& (pz - p_next).dot(-diag_vec) > 0.0)
 				{
-					blocked = true;
-					break;
+					continue EAR;
 				}
 			}
-			if (blocked) continue;
 
 			if (!pick_best)
 			{
@@ -520,6 +508,20 @@ fn void cdt_optimize_cavity(CdtState* st, int[] cavity_tris, int gen) @local
 	cdt_legalize_edges(st, gen);
 }
 
+fn void? cdt_stitch_cavity_edges(
+	CdtState* st,
+	CdtCavityEdge[] edges,
+	HashMap {ulong, CdtEdgeSlot}* edge_map) @local
+{
+	foreach (ext : edges)
+	{
+		CdtEdgeSlot slot = edge_map.get(directed_edge_key((uint)ext.a, (uint)ext.b)) ?? CDT_FAILED~!;
+		st.tris[slot.tri].adj[slot.edge] = ext.nbr;
+		st.tris[slot.tri].constrained[slot.edge] = ext.constrained;
+		cdt_patch_neighbor(st, ext.nbr, ext.b, ext.a, slot.tri);
+	}
+}
+
 // Recover one atomic constrained sub-segment `(u, v)` with no collinear vertices strictly between `u` and `v`.
 fn void? cdt_recover_atomic_segment(CdtState* st, int u, int v) @local
 {
@@ -551,7 +553,7 @@ fn void? cdt_recover_atomic_segment(CdtState* st, int u, int v) @local
 	// Find the unique triangle incident to `u` whose opposite edge is entered by ray `u -> v`.
 	int t0 = -1;
 	int start_k = -1;
-	for (sz ti = 0; ti < n_tris; ti++)
+	for FIND_START: (sz ti = 0; ti < n_tris; ti++)
 	{
 		CdtWorkTri* t = &st.tris[ti];
 		if (!t.alive) continue;
@@ -566,10 +568,9 @@ fn void? cdt_recover_atomic_segment(CdtState* st, int u, int v) @local
 			{
 				t0 = (int)ti;
 				start_k = k;
-				break;
+				break FIND_START;
 			}
 		}
-		if (t0 >= 0) break;
 	}
 	if (t0 < 0) return CDT_FAILED~;
 
@@ -690,7 +691,7 @@ fn void? cdt_recover_atomic_segment(CdtState* st, int u, int v) @local
 		{
 			int ea = verts[e];
 			int eb = verts[(e + 1) % 3];
-			ulong twin_key = cdt_dir_edge_key(eb, ea);
+			ulong twin_key = directed_edge_key((uint)eb, (uint)ea);
 			if (try twin = edge_map.get(twin_key))
 			{
 				st.tris[t_idx].adj[e] = twin.tri;
@@ -701,25 +702,13 @@ fn void? cdt_recover_atomic_segment(CdtState* st, int u, int v) @local
 					st.tris[twin.tri].constrained[twin.edge] = true;
 				}
 			}
-			edge_map.set(cdt_dir_edge_key(ea, eb), { t_idx, e });
+			edge_map.set(directed_edge_key((uint)ea, (uint)eb), { t_idx, e });
 		}
 	}
 
 	// Stitch all external boundary edges of L and R back to surrounding triangles.
-	foreach (ext : left_rev)
-	{
-		CdtEdgeSlot slot = edge_map.get(cdt_dir_edge_key(ext.a, ext.b)) ?? CDT_FAILED~!;
-		st.tris[slot.tri].adj[slot.edge] = ext.nbr;
-		st.tris[slot.tri].constrained[slot.edge] = ext.constrained;
-		cdt_patch_neighbor(st, ext.nbr, ext.b, ext.a, slot.tri);
-	}
-	foreach (ext : right_fwd)
-	{
-		CdtEdgeSlot slot = edge_map.get(cdt_dir_edge_key(ext.a, ext.b)) ?? CDT_FAILED~!;
-		st.tris[slot.tri].adj[slot.edge] = ext.nbr;
-		st.tris[slot.tri].constrained[slot.edge] = ext.constrained;
-		cdt_patch_neighbor(st, ext.nbr, ext.b, ext.a, slot.tri);
-	}
+	cdt_stitch_cavity_edges(st, left_rev.array_view(), &edge_map)!;
+	cdt_stitch_cavity_edges(st, right_fwd.array_view(), &edge_map)!;
 
 	int[] strip_view = strip.array_view();
 	cdt_optimize_cavity(st, strip_view[:num_left], gen_left);
@@ -767,6 +756,195 @@ fn void? cdt_recover_segment(CdtState* st, int u0, int v0) @local
 		prev = cv.vert;
 	}
 	cdt_recover_atomic_segment(st, prev, v0)!;
+}
+
+// Classify, snap near-outer-edge points, reject outside points, and deduplicate `pts[3..]`.
+fn void cdt_ingest_points(
+	CdtState* st,
+	CdtPoint[] pts,
+	double[3] edge_len,
+	double outer_tol,
+	double merge_tol_sq,
+	int[] alias_map) @local
+{
+	Vec2d p0 = st.pos[0];
+	Vec2d p1 = st.pos[1];
+	Vec2d p2 = st.pos[2];
+
+	for PTS: (sz i = 3; i < pts.len; i++)
+	{
+		Vec2d p = pts[i].pos;
+
+		for (int k = 0; k < 3; k++)
+		{
+			if (cdt_dist_sq(p, st.pos[k]) <= merge_tol_sq)
+			{
+				alias_map[i] = k;
+				continue PTS;
+			}
+		}
+
+		double[3] orient = {
+			kmath::orient2d(p0, p1, p),
+			kmath::orient2d(p1, p2, p),
+			kmath::orient2d(p2, p0, p),
+		};
+		double[3] sd = {
+			orient[0] / edge_len[0],
+			orient[1] / edge_len[1],
+			orient[2] / edge_len[2],
+		};
+
+		if (sd[0] < -outer_tol || sd[1] < -outer_tol || sd[2] < -outer_tol) continue;
+
+		int best_e = -1;
+		double best_abs = outer_tol + 1.0;
+		double best_t = 0.0;
+		for (int e = 0; e < 3; e++)
+		{
+			double a_sd = math::abs(sd[e]);
+			if (a_sd > outer_tol) continue;
+			Vec2d pa = st.pos[e];
+			Vec2d pb = st.pos[(sz)((e + 1) % 3)];
+			Vec2d ab = pb - pa;
+			double t = (p - pa).dot(ab) / ab.dot(ab);
+			if (t <= 0.0 || t >= 1.0) continue;
+			if (a_sd < best_abs)
+			{
+				best_abs = a_sd;
+				best_e = e;
+				best_t = t;
+			}
+		}
+
+		Vec2d cand_pos = p;
+		char mask = 0;
+		if (best_e >= 0)
+		{
+			int a_idx = best_e;
+			int b_idx = (best_e + 1) % 3;
+			Vec2d pa = st.pos[a_idx];
+			Vec2d pb = st.pos[b_idx];
+			cand_pos = orient[best_e] == 0.0 ? p : (pa + (pb - pa) * best_t);
+			if (cdt_dist_sq(cand_pos, pa) <= merge_tol_sq)
+			{
+				alias_map[i] = a_idx;
+				continue;
+			}
+			if (cdt_dist_sq(cand_pos, pb) <= merge_tol_sq)
+			{
+				alias_map[i] = b_idx;
+				continue;
+			}
+			mask = (char)(1 << best_e);
+		}
+		else if (sd[0] < 0.0 || sd[1] < 0.0 || sd[2] < 0.0)
+		{
+			// Slightly outside past a base corner and not within merge tolerance of any corner.
+			continue;
+		}
+
+		for (sz u = 0; u < st.pos.len(); u++)
+		{
+			if (cdt_dist_sq(cand_pos, st.pos[u]) <= merge_tol_sq)
+			{
+				alias_map[i] = (int)u;
+				continue PTS;
+			}
+		}
+
+		int new_v = (int)st.pos.len();
+		st.pos.push(cand_pos);
+		st.global_ids.push(pts[i].global_id);
+		st.outer_mask.push(mask);
+		alias_map[i] = new_v;
+	}
+}
+
+// Insert all outer-edge vertices sorted along each outer edge to guarantee zero T-junctions.
+fn void? cdt_insert_outer_vertices(CdtState* st) @local
+{
+	for (int oe = 0; oe < 3; oe++)
+	{
+		int start_v = oe;
+		int end_v = (oe + 1) % 3;
+		Vec2d pa = st.pos[start_v];
+		Vec2d ab = st.pos[end_v] - pa;
+		char bit = (char)(1 << oe);
+
+		List {CdtParamVert} on_edge;
+		on_edge.tinit();
+		for (sz v = 3; v < st.pos.len(); v++)
+		{
+			if (st.outer_mask[v] == bit)
+			{
+				on_edge.push({ (int)v, (st.pos[v] - pa).dot(ab) });
+			}
+		}
+		if (on_edge.len() > 1)
+		{
+			sort::quicksort(on_edge.array_view(), &cdt_cmp_param);
+		}
+
+		int cur_start = start_v;
+		foreach (pv : on_edge)
+		{
+			int found_t = -1;
+			int found_e = -1;
+			for FIND_EDGE: (sz ti = 0; ti < st.tris.len(); ti++)
+			{
+				CdtWorkTri* t = &st.tris[ti];
+				if (!t.alive) continue;
+				for (int e = 0; e < 3; e++)
+				{
+					if (t.adj[e] < 0 && t.v[e] == cur_start && t.v[(e + 1) % 3] == end_v)
+					{
+						found_t = (int)ti;
+						found_e = e;
+						break FIND_EDGE;
+					}
+				}
+			}
+			if (found_t < 0) return CDT_FAILED~;
+			cdt_split_boundary_edge(st, found_t, found_e, pv.vert);
+			cur_start = pv.vert;
+		}
+	}
+}
+
+// Insert all strictly interior vertices incrementally with Delaunay legalization.
+fn void? cdt_insert_interior_vertices(CdtState* st) @local
+{
+	for (sz v = 3; v < st.pos.len(); v++)
+	{
+		if (st.outer_mask[v] != 0) continue;
+		Vec2d pv = st.pos[v];
+		int t_idx = cdt_locate_point(st, pv);
+		if (t_idx < 0) return CDT_FAILED~;
+
+		CdtWorkTri* t = &st.tris[t_idx];
+		double o0 = kmath::orient2d(st.pos[t.v[0]], st.pos[t.v[1]], pv);
+		double o1 = kmath::orient2d(st.pos[t.v[1]], st.pos[t.v[2]], pv);
+		double o2 = kmath::orient2d(st.pos[t.v[2]], st.pos[t.v[0]], pv);
+
+		if (o0 > 0.0 && o1 > 0.0 && o2 > 0.0)
+		{
+			cdt_split_interior(st, t_idx, (int)v);
+			continue;
+		}
+
+		int zero_count = (o0 == 0.0 ? 1 : 0) + (o1 == 0.0 ? 1 : 0) + (o2 == 0.0 ? 1 : 0);
+		if (zero_count != 1) return CDT_FAILED~;
+		int e = o0 == 0.0 ? 0 : (o1 == 0.0 ? 1 : 2);
+		if (st.tris[t_idx].adj[e] < 0)
+		{
+			cdt_split_boundary_edge(st, t_idx, e, (int)v);
+		}
+		else
+		{
+			cdt_split_interior_edge(st, t_idx, e, (int)v)!;
+		}
+	}
 }
 
 <*
@@ -856,108 +1034,7 @@ fn List {CdtTri}? triangulate_constrained_tri(
 	st.outer_mask.push(0b110);
 	alias_map[2] = 2;
 
-	// Classify, snap near-outer-edge points, reject outside points, and deduplicate `pts[3..]`.
-	for (sz i = 3; i < pts.len; i++)
-	{
-		Vec2d p = pts[i].pos;
-
-		bool corner_hit = false;
-		for (int k = 0; k < 3; k++)
-		{
-			if (cdt_dist_sq(p, st.pos[k]) <= merge_tol_sq)
-			{
-				alias_map[i] = k;
-				corner_hit = true;
-				break;
-			}
-		}
-		if (corner_hit) continue;
-
-		double[3] orient = {
-			kmath::orient2d(p0, p1, p),
-			kmath::orient2d(p1, p2, p),
-			kmath::orient2d(p2, p0, p),
-		};
-		double[3] sd = {
-			orient[0] / edge_len[0],
-			orient[1] / edge_len[1],
-			orient[2] / edge_len[2],
-		};
-
-		if (sd[0] < -outer_tol || sd[1] < -outer_tol || sd[2] < -outer_tol)
-		{
-			continue;
-		}
-
-		int best_e = -1;
-		double best_abs = outer_tol + 1.0;
-		double best_t = 0.0;
-		for (int e = 0; e < 3; e++)
-		{
-			double a_sd = math::abs(sd[e]);
-			if (a_sd > outer_tol) continue;
-			int b_idx = (e + 1) % 3;
-			Vec2d pa = st.pos[e];
-			Vec2d pb = st.pos[b_idx];
-			Vec2d ab = pb - pa;
-			double t = (p - pa).dot(ab) / ab.dot(ab);
-			if (t <= 0.0 || t >= 1.0) continue;
-			if (a_sd < best_abs)
-			{
-				best_abs = a_sd;
-				best_e = e;
-				best_t = t;
-			}
-		}
-
-		Vec2d cand_pos = p;
-		char mask = 0;
-		if (best_e >= 0)
-		{
-			int a_idx = best_e;
-			int b_idx = (best_e + 1) % 3;
-			Vec2d pa = st.pos[a_idx];
-			Vec2d pb = st.pos[b_idx];
-			cand_pos = orient[best_e] == 0.0 ? p : (pa + (pb - pa) * best_t);
-			if (cdt_dist_sq(cand_pos, pa) <= merge_tol_sq)
-			{
-				alias_map[i] = a_idx;
-				continue;
-			}
-			if (cdt_dist_sq(cand_pos, pb) <= merge_tol_sq)
-			{
-				alias_map[i] = b_idx;
-				continue;
-			}
-			mask = (char)(1 << best_e);
-		}
-		else if (sd[0] < 0.0 || sd[1] < 0.0 || sd[2] < 0.0)
-		{
-			// Slightly outside past a base corner and not within merge tolerance of any corner.
-			continue;
-		}
-
-		int dup = -1;
-		for (sz u = 0; u < st.pos.len(); u++)
-		{
-			if (cdt_dist_sq(cand_pos, st.pos[u]) <= merge_tol_sq)
-			{
-				dup = (int)u;
-				break;
-			}
-		}
-		if (dup >= 0)
-		{
-			alias_map[i] = dup;
-			continue;
-		}
-
-		int new_v = (int)st.pos.len();
-		st.pos.push(cand_pos);
-		st.global_ids.push(pts[i].global_id);
-		st.outer_mask.push(mask);
-		alias_map[i] = new_v;
-	}
+	cdt_ingest_points(&st, pts, edge_len, outer_tol, merge_tol_sq, alias_map);
 
 	// Reject any constrained segment referencing an ignored out-of-bounds vertex.
 	foreach (seg : segs)
@@ -976,87 +1053,9 @@ fn List {CdtTri}? triangulate_constrained_tri(
 		.alive = true,
 	});
 
-	// Step 2A: Insert all outer-edge vertices sorted along each outer edge to guarantee zero T-junctions.
-	for (int oe = 0; oe < 3; oe++)
-	{
-		int start_v = oe;
-		int end_v = (oe + 1) % 3;
-		Vec2d pa = st.pos[start_v];
-		Vec2d ab = st.pos[end_v] - pa;
-		char bit = (char)(1 << oe);
-
-		List {CdtParamVert} on_edge;
-		on_edge.tinit();
-		for (sz v = 3; v < st.pos.len(); v++)
-		{
-			if (st.outer_mask[v] == bit)
-			{
-				on_edge.push({ (int)v, (st.pos[v] - pa).dot(ab) });
-			}
-		}
-		if (on_edge.len() > 1)
-		{
-			sort::quicksort(on_edge.array_view(), &cdt_cmp_param);
-		}
-
-		int cur_start = start_v;
-		foreach (pv : on_edge)
-		{
-			int found_t = -1;
-			int found_e = -1;
-			for (sz ti = 0; ti < st.tris.len(); ti++)
-			{
-				CdtWorkTri* t = &st.tris[ti];
-				if (!t.alive) continue;
-				for (int e = 0; e < 3; e++)
-				{
-					if (t.adj[e] < 0 && t.v[e] == cur_start && t.v[(e + 1) % 3] == end_v)
-					{
-						found_t = (int)ti;
-						found_e = e;
-						break;
-					}
-				}
-				if (found_t >= 0) break;
-			}
-			if (found_t < 0) return CDT_FAILED~;
-			cdt_split_boundary_edge(&st, found_t, found_e, pv.vert);
-			cur_start = pv.vert;
-		}
-	}
-
-	// Step 2B: Insert all strictly interior vertices incrementally with Delaunay legalization.
-	for (sz v = 3; v < st.pos.len(); v++)
-	{
-		if (st.outer_mask[v] != 0) continue;
-		Vec2d pv = st.pos[v];
-		int t_idx = cdt_locate_point(&st, pv);
-		if (t_idx < 0) return CDT_FAILED~;
-
-		CdtWorkTri* t = &st.tris[t_idx];
-		double o0 = kmath::orient2d(st.pos[t.v[0]], st.pos[t.v[1]], pv);
-		double o1 = kmath::orient2d(st.pos[t.v[1]], st.pos[t.v[2]], pv);
-		double o2 = kmath::orient2d(st.pos[t.v[2]], st.pos[t.v[0]], pv);
-
-		if (o0 > 0.0 && o1 > 0.0 && o2 > 0.0)
-		{
-			cdt_split_interior(&st, t_idx, (int)v);
-		}
-		else
-		{
-			int zero_count = (o0 == 0.0 ? 1 : 0) + (o1 == 0.0 ? 1 : 0) + (o2 == 0.0 ? 1 : 0);
-			if (zero_count != 1) return CDT_FAILED~;
-			int e = o0 == 0.0 ? 0 : (o1 == 0.0 ? 1 : 2);
-			if (st.tris[t_idx].adj[e] < 0)
-			{
-				cdt_split_boundary_edge(&st, t_idx, e, (int)v);
-			}
-			else
-			{
-				cdt_split_interior_edge(&st, t_idx, e, (int)v)!;
-			}
-		}
-	}
+	// Step 2: Insert outer-edge vertices first (zero T-junctions), then interior vertices.
+	cdt_insert_outer_vertices(&st)!;
+	cdt_insert_interior_vertices(&st)!;
 
 	// Step 3: Recover all constrained segments.
 	foreach (seg : segs)
@@ -1075,7 +1074,7 @@ fn List {CdtTri}? triangulate_constrained_tri(
 
 	List {CdtTri} out;
 	out.init(allocator, alive_count);
-	defer (catch err) out.free();
+	defer catch out.free();
 
 	foreach (t : st.tris)
 	{
@@ -1119,10 +1118,10 @@ fn Vec3d poly_loop_newell_normal(Vec3d[] verts, uint[] loop) @local
 
 fn bool poly_project_loop_2d(Vec3d[] verts, uint[] loop, Vec3d normal, Vec2d[] out_pts) @local
 {
-	Vec3d ref = math::abs(normal.y) < 0.9 ? (Vec3d){ 0.0, 1.0, 0.0 } : (Vec3d){ 1.0, 0.0, 0.0 };
-	Vec3d u = kmath::vec3d_safe_norm(ref.cross(normal));
-	Vec3d v = kmath::vec3d_safe_norm(normal.cross(u));
-	if (u.dot(u) <= 0.5 || v.dot(v) <= 0.5) return false;
+	if (normal.dot(normal) <= 0.5) return false;
+	Vec3d u;
+	Vec3d v;
+	kmath::orthonormal_basis_d(normal, &u, &v);
 
 	Vec3d origin = verts[loop[0]];
 	if (!kmath::is_finite_vec3d(origin)) return false;
@@ -1136,7 +1135,8 @@ fn bool poly_project_loop_2d(Vec3d[] verts, uint[] loop, Vec3d normal, Vec2d[] o
 	return true;
 }
 
-fn double poly_signed_area2(Vec2d[] pts) @local
+<* Twice the signed area of a 2D polygon loop via the shoelace formula (positive for CCW). *>
+fn double poly_signed_area2(Vec2d[] pts) @private
 {
 	double area2 = 0.0;
 	sz n = pts.len;
@@ -1414,7 +1414,7 @@ fn void poly_lawson_flip_2d(Vec2d[] pts, PolyWorkTri[] wtris, sz poly_len) @loca
 	sz m = wtris.len;
 	if (m < 2) return;
 
-	List {CdtFlipItem} stack;
+	List {CdtEdgeSlot} stack;
 	stack.tinit(m * 3);
 	for (sz ti = 0; ti < m; ti++)
 	{
@@ -1429,9 +1429,10 @@ fn void poly_lawson_flip_2d(Vec2d[] pts, PolyWorkTri[] wtris, sz poly_len) @loca
 	if (max_flips > CDT_MAX_CAVITY_FLIPS) max_flips = CDT_MAX_CAVITY_FLIPS;
 
 	sz flips = 0;
-	while (stack.len() > 0 && flips < max_flips)
+	while (flips < max_flips)
 	{
-		CdtFlipItem item = stack.pop()!!;
+		CdtEdgeSlot? item = stack.pop();
+		if (catch item) break;
 		int t = item.tri;
 		int e = item.edge;
 		int nbr = wtris[t].adj[e];
@@ -1511,12 +1512,12 @@ fn bool poly_triangulate_ngon_2d(Vec2d[] pts, double total_area2, sz[3][] out_tr
 		{
 			int ea = v[e];
 			int eb = v[(e + 1) % 3];
-			if (try twin = edge_map.get(cdt_dir_edge_key(eb, ea)))
+			if (try twin = edge_map.get(directed_edge_key((uint)eb, (uint)ea)))
 			{
 				wtris[ti].adj[e] = twin.tri;
 				wtris[twin.tri].adj[twin.edge] = (int)ti;
 			}
-			edge_map.set(cdt_dir_edge_key(ea, eb), { (int)ti, e });
+			edge_map.set(directed_edge_key((uint)ea, (uint)eb), { (int)ti, e });
 		}
 	}
 
@@ -1542,6 +1543,32 @@ fn bool poly_triangulate_ngon_2d(Vec2d[] pts, double total_area2, sz[3][] out_tr
 		out_tris[ti] = { (sz)wtris[ti].v[0], (sz)wtris[ti].v[1], (sz)wtris[ti].v[2] };
 	}
 	return true;
+}
+
+// Project `loop` into a CCW 2D coordinate frame, retrying with Newell normal when caller normal projects flat.
+fn double poly_project_loop_ccw(
+	Vec3d[] verts,
+	uint[] loop,
+	Vec3d normal,
+	bool allow_newell_fallback,
+	Vec2d[] out_pts) @local
+{
+	if (!poly_project_loop_2d(verts, loop, normal, out_pts)) return 0.0;
+	double area2 = poly_signed_area2(out_pts);
+	if (area2 == 0.0 && allow_newell_fallback)
+	{
+		Vec3d newell = poly_loop_newell_normal(verts, loop);
+		if (newell.dot(newell) > 0.5 && poly_project_loop_2d(verts, loop, newell, out_pts))
+		{
+			area2 = poly_signed_area2(out_pts);
+		}
+	}
+	if (area2 < 0.0)
+	{
+		foreach (&p : out_pts) p.y = -p.y;
+		area2 = -area2;
+	}
+	return math::is_finite(area2) ? area2 : 0.0;
 }
 
 <*
@@ -1605,26 +1632,8 @@ fn sz triangulate_face_corners(
 	if (n == 4)
 	{
 		Vec2d[4] qpts;
-		if (!poly_project_loop_2d(verts, loop, normal, qpts[..]))
-		{
-			poly_emit_fan(4, out_tris);
-			return 2;
-		}
-		double area2 = poly_signed_area2(qpts[..]);
-		if (area2 == 0.0 && used_caller_normal)
-		{
-			Vec3d newell = poly_loop_newell_normal(verts, loop);
-			if (newell.dot(newell) > 0.5 && poly_project_loop_2d(verts, loop, newell, qpts[..]))
-			{
-				area2 = poly_signed_area2(qpts[..]);
-			}
-		}
-		if (area2 < 0.0)
-		{
-			foreach (&p : qpts) p.y = -p.y;
-			area2 = -area2;
-		}
-		if (area2 <= 0.0 || !math::is_finite(area2))
+		double area2 = poly_project_loop_ccw(verts, loop, normal, used_caller_normal, qpts[..]);
+		if (area2 <= 0.0)
 		{
 			poly_emit_fan(4, out_tris);
 			return 2;
@@ -1637,26 +1646,8 @@ fn sz triangulate_face_corners(
 	@pool()
 	{
 		Vec2d[] pts = alloc::new_array(tmem, Vec2d, n);
-		if (!poly_project_loop_2d(verts, loop, normal, pts))
-		{
-			poly_emit_fan(n, out_tris);
-			return n - 2;
-		}
-		double area2 = poly_signed_area2(pts);
-		if (area2 == 0.0 && used_caller_normal)
-		{
-			Vec3d newell = poly_loop_newell_normal(verts, loop);
-			if (newell.dot(newell) > 0.5 && poly_project_loop_2d(verts, loop, newell, pts))
-			{
-				area2 = poly_signed_area2(pts);
-			}
-		}
-		if (area2 < 0.0)
-		{
-			foreach (&p : pts) p.y = -p.y;
-			area2 = -area2;
-		}
-		if (area2 <= 0.0 || !math::is_finite(area2) || !poly_triangulate_ngon_2d(pts, area2, out_tris))
+		double area2 = poly_project_loop_ccw(verts, loop, normal, used_caller_normal, pts);
+		if (area2 <= 0.0 || !poly_triangulate_ngon_2d(pts, area2, out_tris))
 		{
 			poly_emit_fan(n, out_tris);
 		}

@@ -297,11 +297,6 @@ fn void test_parse_collider_mode_and_labels()
 	test::@error(mesh::parse_collider_mode("auto"), mesh::INVALID_COLLIDER_MODE);
 	test::@error(mesh::parse_collider_mode("banana"), mesh::INVALID_COLLIDER_MODE);
 
-	// Re-exported `kiln::glb` alias/parser stays consistent.
-	test::eq(glb::parse_collider_mode("quickhull")!!, glb::ColliderMode.CONVEX);
-	test::@error(glb::parse_collider_mode("coacd"), glb::INVALID_COLLIDER_MODE);
-	test::@error(glb::parse_collider_mode("auto"), glb::INVALID_COLLIDER_MODE);
-
 	test::eq(mesh::ColliderMode.NONE.label(), "none");
 	test::eq(mesh::ColliderMode.BOX.label(), "box");
 	test::eq(mesh::ColliderMode.SPHERE.label(), "sphere");

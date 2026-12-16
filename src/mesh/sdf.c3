@@ -9,10 +9,8 @@
 module kiln::mesh;
 
 import std::collections::list;
-import std::collections::map;
 import std::math;
 import std::math::vector;
-import std::sort;
 import kiln::kmath;
 
 <* Errors returned by SDF isosurface extraction. *>
@@ -126,57 +124,29 @@ struct SdfBounds @local
 
 struct SdfLipBound @local
 {
-	double lip;         // multiplicative Lipschitz upper bound (>= 1.0)
-	double slack;       // additive jump/displacement slack (>= 0.0)
-	double iso_stretch; // conservative world-space expansion factor per unit positive iso_level
+	double lip;           // multiplicative Lipschitz upper bound (>= 1.0)
+	double slack;         // additive jump/displacement slack (>= 0.0)
+	double iso_stretch;   // conservative world-space expansion factor per unit positive iso_level
+	double scale_stretch; // pure non-uniform TRANSFORM max_scale / min_scale stretch (>= 1.0)
 }
 
-// Kuhn 6-tetrahedra decomposition of unit cube corners `dx | (dy << 1) | (dz << 2)`.
-// Every tet has positive orientation (`det > 0`) and opposite cube faces share identical diagonals.
-const char[4][6] KUHN_TETS @local = {
-	{ 0, 1, 3, 7 },
-	{ 0, 1, 7, 5 },
-	{ 0, 2, 7, 3 },
-	{ 0, 2, 6, 7 },
-	{ 0, 4, 5, 7 },
-	{ 0, 4, 7, 6 },
-};
+struct SdfAnalysisCache @local
+{
+	bool[] has_lip;
+	SdfLipBound[] lips;
+	bool[] has_bounds;
+	SdfBounds[] bounds;
+}
 
-// Local endpoint indices (0..3) for each of the 6 edges of a tetrahedron.
-const char[2][6] TET_EDGE_CORNERS @local = {
-	{ 0, 1 }, // 0: e01
-	{ 0, 2 }, // 1: e02
-	{ 0, 3 }, // 2: e03
-	{ 1, 2 }, // 3: e12
-	{ 1, 3 }, // 4: e13
-	{ 2, 3 }, // 5: e23
-};
-
-// Triangle count (0, 1, or 2) emitted for each 4-bit inside mask (`d <= iso`).
-const char[16] TET_TRI_COUNT @local = {
-	0, 1, 1, 2, 1, 2, 2, 1,
-	1, 2, 2, 1, 2, 1, 1, 0,
-};
-
-// Outward CCW edge triples (up to 2 triangles = 6 edge indices) per inside mask for a positive tet.
-const char[6][16] TET_TRI_EDGES @local = {
-	{ 0, 0, 0, 0, 0, 0 }, // 0
-	{ 0, 1, 2, 0, 0, 0 }, // 1: v0 inside
-	{ 0, 4, 3, 0, 0, 0 }, // 2: v1 inside
-	{ 1, 2, 4, 1, 4, 3 }, // 3: v0, v1 inside
-	{ 1, 3, 5, 0, 0, 0 }, // 4: v2 inside
-	{ 0, 3, 5, 0, 5, 2 }, // 5: v0, v2 inside
-	{ 0, 4, 5, 0, 5, 1 }, // 6: v1, v2 inside
-	{ 2, 4, 5, 0, 0, 0 }, // 7: v3 outside
-	{ 2, 5, 4, 0, 0, 0 }, // 8: v3 inside
-	{ 0, 5, 4, 0, 1, 5 }, // 9: v0, v3 inside
-	{ 0, 5, 3, 0, 2, 5 }, // 10: v1, v3 inside
-	{ 1, 5, 3, 0, 0, 0 }, // 11: v2 outside
-	{ 1, 4, 2, 1, 3, 4 }, // 12: v2, v3 inside
-	{ 0, 3, 4, 0, 0, 0 }, // 13: v1 outside
-	{ 0, 2, 1, 0, 0, 0 }, // 14: v0 outside
-	{ 0, 0, 0, 0, 0, 0 }, // 15
-};
+fn SdfAnalysisCache sdf_analysis_cache_tinit(sz node_count) @local
+{
+	return {
+		.has_lip = alloc::new_array(tmem, bool, node_count),
+		.lips = alloc::new_array(tmem, SdfLipBound, node_count),
+		.has_bounds = alloc::new_array(tmem, bool, node_count),
+		.bounds = alloc::new_array(tmem, SdfBounds, node_count),
+	};
+}
 
 fn SdfBounds unbounded_bounds() @local @inline
 {
@@ -570,7 +540,7 @@ fn SdfNodeId reduce_chain_balanced(SdfGraph* g, SdfNodeId[] segs, double k) @loc
  @param k : "Smooth union blend radius (`<= 0` for sharp union)"
  @require points.len > 0 : "Chain requires at least one node"
  @require points.len == radii.len : "Chain points and radii lengths must match"
- @require math::is_finite(k) && k >= 0.0 : "Chain blend radius must be finite and non-negative"
+ @require math::is_finite(k) : "Chain blend radius must be finite"
  @require points.len > 1 || (math::is_finite(radii[0]) && radii[0] > 0.0) : "Single-node chain requires positive radius"
 
  @return "Handle to the combined chain root node"
@@ -927,7 +897,7 @@ fn SdfNodeId SdfGraph.add_mirror(&self, SdfNodeId child, Axis axis)
  @require math::is_finite(offset) && offset >= 0.0 : "Garment offset must be finite and non-negative"
  @require math::is_finite(thickness) && thickness > 0.0 : "Garment thickness must be positive"
  @require math::is_finite(flare) && flare >= 0.0 : "Garment flare must be finite and non-negative"
- @require math::is_finite(k) && k >= 0.0 : "Garment mask blend radius must be finite and non-negative"
+ @require math::is_finite(k) : "Garment mask blend radius must be finite"
 
  @return "Handle to the new garment node"
 *>
@@ -940,14 +910,19 @@ fn SdfNodeId SdfGraph.add_garment(
 	double flare = 0.0,
 	double k = 0.008)
 {
-	SdfBounds body_b = sdf_node_bounds(self, body);
-	double y_top = body_b.empty ? double::inf : body_b.max.y;
-	if (mask != NO_SDF_NODE)
+	double y_ref = 0.0;
+	@pool()
 	{
-		SdfBounds mask_b = sdf_node_bounds(self, mask);
-		if (!mask_b.empty && mask_b.max.y < y_top) y_top = mask_b.max.y;
-	}
-	double y_ref = math::is_finite(y_top) ? y_top : 0.0;
+		SdfAnalysisCache cache = sdf_analysis_cache_tinit(self.nodes.len());
+		SdfBounds body_b = sdf_node_bounds_memo(self, body, &cache);
+		double y_top = body_b.empty ? double::inf : body_b.max.y;
+		if (mask != NO_SDF_NODE)
+		{
+			SdfBounds mask_b = sdf_node_bounds_memo(self, mask, &cache);
+			if (!mask_b.empty && mask_b.max.y < y_top) y_top = mask_b.max.y;
+		}
+		y_ref = math::is_finite(y_top) ? y_top : 0.0;
+	};
 
 	return push_node(self, {
 		.kind = GARMENT,
@@ -1171,18 +1146,22 @@ fn Vec3d SdfGraph.gradient(&self, SdfNodeId root, Vec3d p, double eps = 1e-4)
 	return kmath::vec3d_safe_norm(sdf_grad_raw(self, root, p, eps));
 }
 
-fn SdfBounds sdf_node_bounds(SdfGraph* graph, SdfNodeId id) @local
+fn SdfBounds sdf_node_bounds_memo(SdfGraph* graph, SdfNodeId id, SdfAnalysisCache* cache) @local
 {
-	SdfNode* n = &graph.nodes[(sz)(int)id];
+	sz idx = (sz)(int)id;
+	if (cache.has_bounds[idx]) return cache.bounds[idx];
+
+	SdfNode* n = &graph.nodes[idx];
+	SdfBounds res;
 	switch (n.kind)
 	{
 		case SPHERE:
 			Vec3d r = { n.p0, n.p0, n.p0 };
-			return { .min = -r, .max = r, .empty = false };
+			res = { .min = -r, .max = r, .empty = false };
 
 		case BOX:
 		case ROUND_BOX:
-			return { .min = -n.v0, .max = n.v0, .empty = false };
+			res = { .min = -n.v0, .max = n.v0, .empty = false };
 
 		case CAPSULE:
 			Vec3d r = { n.p0, n.p0, n.p0 };
@@ -1196,12 +1175,12 @@ fn SdfBounds sdf_node_bounds(SdfGraph* graph, SdfNodeId id) @local
 				math::max(n.v0.y, n.v1.y),
 				math::max(n.v0.z, n.v1.z),
 			};
-			return { .min = lo - r, .max = hi + r, .empty = false };
+			res = { .min = lo - r, .max = hi + r, .empty = false };
 
 		case TAPER_CAPSULE:
 			double r0 = n.p0;
 			double r1 = n.p1;
-			return {
+			res = {
 				.min = {
 					math::min(n.v0.x - r0, n.v1.x - r1),
 					math::min(n.v0.y - r0, n.v1.y - r1),
@@ -1218,20 +1197,20 @@ fn SdfBounds sdf_node_bounds(SdfGraph* graph, SdfNodeId id) @local
 		case TORUS:
 			double xz = n.p0 + n.p1;
 			double y = n.p1;
-			return { .min = { -xz, -y, -xz }, .max = { xz, y, xz }, .empty = false };
+			res = { .min = { -xz, -y, -xz }, .max = { xz, y, xz }, .empty = false };
 
 		case ELLIPSOID:
-			return { .min = -n.v0, .max = n.v0, .empty = false };
+			res = { .min = -n.v0, .max = n.v0, .empty = false };
 
 		case CONE:
 			double rm = math::max(n.p0, n.p1);
 			double hh = n.p2 * 0.5;
-			return { .min = { -rm, -hh, -rm }, .max = { rm, hh, rm }, .empty = false };
+			res = { .min = { -rm, -hh, -rm }, .max = { rm, hh, rm }, .empty = false };
 
 		case CYL:
 			double r = n.p0;
 			double hh = n.p1 * 0.5;
-			return { .min = { -r, -hh, -r }, .max = { r, hh, r }, .empty = false };
+			res = { .min = { -r, -hh, -r }, .max = { r, hh, r }, .empty = false };
 
 		case PLANE:
 			SdfBounds b = unbounded_bounds();
@@ -1248,125 +1227,180 @@ fn SdfBounds sdf_node_bounds(SdfGraph* graph, SdfNodeId id) @local
 			{
 				if (vn.z > 0.0) { b.max.z = n.p0; } else { b.min.z = -n.p0; }
 			}
-			return b;
+			res = b;
 
 		case UNION:
-			SdfBounds ba = sdf_node_bounds(graph, n.a);
-			SdfBounds bb = sdf_node_bounds(graph, n.b);
+			SdfBounds ba = sdf_node_bounds_memo(graph, n.a, cache);
+			SdfBounds bb = sdf_node_bounds_memo(graph, n.b, cache);
 			double k = math::max(n.p0, 0.0);
-			if (ba.empty) return bounds_pad(bb, k);
-			if (bb.empty) return bounds_pad(ba, k);
-			SdfBounds merged = {
-				.min = {
-					math::min(ba.min.x, bb.min.x),
-					math::min(ba.min.y, bb.min.y),
-					math::min(ba.min.z, bb.min.z),
-				},
-				.max = {
-					math::max(ba.max.x, bb.max.x),
-					math::max(ba.max.y, bb.max.y),
-					math::max(ba.max.z, bb.max.z),
-				},
-				.empty = false,
-			};
-			return bounds_pad(merged, k);
-
-		case SUBTRACT:
-			SdfBounds ba = sdf_node_bounds(graph, n.a);
-			return bounds_pad(ba, math::max(n.p0, 0.0));
-
-		case INTERSECT:
-			return bounds_intersect(sdf_node_bounds(graph, n.a), sdf_node_bounds(graph, n.b));
-
-		case TRANSFORM:
-			SdfBounds bc = sdf_node_bounds(graph, n.a);
-			if (bc.empty) return empty_bounds();
-			if (!bounds_is_finite(bc)) return unbounded_bounds();
-			Aabb3d xformed;
-			for (int corner = 0; corner < 8; corner++)
+			double pad = 0.0;
+			if (k > 0.0)
 			{
-				Vec3d c = {
-					(corner & 1) != 0 ? bc.max.x : bc.min.x,
-					(corner & 2) != 0 ? bc.max.y : bc.min.y,
-					(corner & 4) != 0 ? bc.max.z : bc.min.z,
-				};
-				xformed.expand(n.fwd_matrix.mul_point(c));
+				// Polynomial smin lowers the SDF by at most 0.25 * k, so outward expansion is bounded by 0.25 * k * iso_stretch.
+				SdfLipBound la = sdf_node_lip_memo(graph, n.a, cache);
+				SdfLipBound lb = sdf_node_lip_memo(graph, n.b, cache);
+				double stretch = math::max(la.iso_stretch, lb.iso_stretch);
+				pad = math::max(k, 0.25 * k * stretch);
 			}
-			return { .min = xformed.min, .max = xformed.max, .empty = false };
-
-		case DISPLACE:
-			return bounds_pad(sdf_node_bounds(graph, n.a), math::abs(n.p0));
-
-		case SHELL:
-			return bounds_pad(sdf_node_bounds(graph, n.a), n.p0 * 0.5);
-
-		case ROUND:
-			return bounds_pad(sdf_node_bounds(graph, n.a), n.p0);
-
-		case MIRROR:
-			SdfBounds bc = sdf_node_bounds(graph, n.a);
-			if (bc.empty) return empty_bounds();
-			switch (n.axis)
+			if (ba.empty)
 			{
-				case X:
-					double ext = math::max(bc.max.x, 0.0);
-					bc.min.x = -ext;
-					bc.max.x = ext;
-				case Y:
-					double ext = math::max(bc.max.y, 0.0);
-					bc.min.y = -ext;
-					bc.max.y = ext;
-				case Z:
-					double ext = math::max(bc.max.z, 0.0);
-					bc.min.z = -ext;
-					bc.max.z = ext;
+				res = bounds_pad(bb, pad);
 			}
-			return bc;
-
-		case GARMENT:
-			SdfBounds ba = sdf_node_bounds(graph, n.a);
-			if (ba.empty) return empty_bounds();
-			SdfLipBound body_lip = sdf_node_lip(graph, n.a);
-			double base_pad = n.p0 + n.p1;
-			double flare = n.p2;
-			double y_ref = n.v0.y;
-			bool has_mask = n.b != NO_SDF_NODE;
-			SdfBounds bm = has_mask ? sdf_node_bounds(graph, n.b) : unbounded_bounds();
-			if (has_mask && bm.empty) return empty_bounds();
-
-			SdfBounds inflated;
-			if (flare <= 0.0)
+			else if (bb.empty)
 			{
-				inflated = bounds_pad(ba, base_pad * body_lip.iso_stretch);
-			}
-			else if (has_mask && math::is_finite(bm.min.y))
-			{
-				double max_flare = flare * math::max(0.0, y_ref - bm.min.y);
-				inflated = bounds_pad(ba, (base_pad + max_flare) * body_lip.iso_stretch);
+				res = bounds_pad(ba, pad);
 			}
 			else
 			{
-				double eff_flare = flare * body_lip.iso_stretch;
-				if (eff_flare >= 0.99 || !bounds_is_finite(ba))
+				SdfBounds merged = {
+					.min = {
+						math::min(ba.min.x, bb.min.x),
+						math::min(ba.min.y, bb.min.y),
+						math::min(ba.min.z, bb.min.z),
+					},
+					.max = {
+						math::max(ba.max.x, bb.max.x),
+						math::max(ba.max.y, bb.max.y),
+						math::max(ba.max.z, bb.max.z),
+					},
+					.empty = false,
+				};
+				res = bounds_pad(merged, pad);
+			}
+
+		case SUBTRACT:
+			SdfBounds ba = sdf_node_bounds_memo(graph, n.a, cache);
+			res = bounds_pad(ba, math::max(n.p0, 0.0));
+
+		case INTERSECT:
+			res = bounds_intersect(
+				sdf_node_bounds_memo(graph, n.a, cache),
+				sdf_node_bounds_memo(graph, n.b, cache));
+
+		case TRANSFORM:
+			SdfBounds bc = sdf_node_bounds_memo(graph, n.a, cache);
+			if (bc.empty)
+			{
+				res = empty_bounds();
+			}
+			else if (!bounds_is_finite(bc))
+			{
+				res = unbounded_bounds();
+			}
+			else
+			{
+				Aabb3d xformed;
+				for (int corner = 0; corner < 8; corner++)
 				{
-					inflated = unbounded_bounds();
+					Vec3d c = {
+						(corner & 1) != 0 ? bc.max.x : bc.min.x,
+						(corner & 2) != 0 ? bc.max.y : bc.min.y,
+						(corner & 4) != 0 ? bc.max.z : bc.min.z,
+					};
+					xformed.expand(n.fwd_matrix.mul_point(c));
+				}
+				res = { .min = xformed.min, .max = xformed.max, .empty = false };
+			}
+
+		case DISPLACE:
+			// Non-uniform TRANSFORM scales distance by min_scale while geometry spans max_scale.
+			// Axis-aligned ellipsoid distance is exact along principal axes for small displacements.
+			double stretch = sdf_node_lip_memo(graph, n.a, cache).scale_stretch;
+			res = bounds_pad(sdf_node_bounds_memo(graph, n.a, cache), math::abs(n.p0) * stretch);
+
+		case SHELL:
+			double stretch = sdf_node_lip_memo(graph, n.a, cache).iso_stretch;
+			res = bounds_pad(sdf_node_bounds_memo(graph, n.a, cache), n.p0 * 0.5 * stretch);
+
+		case ROUND:
+			double stretch = sdf_node_lip_memo(graph, n.a, cache).iso_stretch;
+			res = bounds_pad(sdf_node_bounds_memo(graph, n.a, cache), n.p0 * stretch);
+
+		case MIRROR:
+			SdfBounds bc = sdf_node_bounds_memo(graph, n.a, cache);
+			if (bc.empty)
+			{
+				res = empty_bounds();
+			}
+			else
+			{
+				switch (n.axis)
+				{
+					case X:
+						double ext = math::max(bc.max.x, 0.0);
+						bc.min.x = -ext;
+						bc.max.x = ext;
+					case Y:
+						double ext = math::max(bc.max.y, 0.0);
+						bc.min.y = -ext;
+						bc.max.y = ext;
+					case Z:
+						double ext = math::max(bc.max.z, 0.0);
+						bc.min.z = -ext;
+						bc.max.z = ext;
+				}
+				res = bc;
+			}
+
+		case GARMENT:
+			SdfBounds ba = sdf_node_bounds_memo(graph, n.a, cache);
+			if (ba.empty)
+			{
+				res = empty_bounds();
+			}
+			else
+			{
+				SdfLipBound body_lip = sdf_node_lip_memo(graph, n.a, cache);
+				double base_pad = n.p0 + n.p1;
+				double flare = n.p2;
+				double y_ref = n.v0.y;
+				bool has_mask = n.b != NO_SDF_NODE;
+				SdfBounds bm = has_mask ? sdf_node_bounds_memo(graph, n.b, cache) : unbounded_bounds();
+				if (has_mask && bm.empty)
+				{
+					res = empty_bounds();
 				}
 				else
 				{
-					double extra_down = (base_pad + flare * math::max(0.0, y_ref - ba.min.y))
-						* body_lip.iso_stretch / (1.0 - eff_flare);
-					double y_low = ba.min.y - extra_down;
-					double xz_pad = (base_pad + flare * math::max(0.0, y_ref - y_low)) * body_lip.iso_stretch;
-					double top_pad = base_pad * body_lip.iso_stretch;
-					inflated = {
-						.min = { ba.min.x - xz_pad, y_low, ba.min.z - xz_pad },
-						.max = { ba.max.x + xz_pad, ba.max.y + top_pad, ba.max.z + xz_pad },
-						.empty = false,
-					};
+					SdfBounds inflated;
+					if (flare <= 0.0)
+					{
+						inflated = bounds_pad(ba, base_pad * body_lip.iso_stretch);
+					}
+					else if (has_mask && math::is_finite(bm.min.y))
+					{
+						double max_flare = flare * math::max(0.0, y_ref - bm.min.y);
+						inflated = bounds_pad(ba, (base_pad + max_flare) * body_lip.iso_stretch);
+					}
+					else
+					{
+						double eff_flare = flare * body_lip.iso_stretch;
+						if (eff_flare >= 0.99 || !bounds_is_finite(ba))
+						{
+							inflated = unbounded_bounds();
+						}
+						else
+						{
+							double extra_down = (base_pad + flare * math::max(0.0, y_ref - ba.min.y))
+								* body_lip.iso_stretch / (1.0 - eff_flare);
+							double y_low = ba.min.y - extra_down;
+							double xz_pad = (base_pad + flare * math::max(0.0, y_ref - y_low)) * body_lip.iso_stretch;
+							double top_pad = base_pad * body_lip.iso_stretch;
+							inflated = {
+								.min = { ba.min.x - xz_pad, y_low, ba.min.z - xz_pad },
+								.max = { ba.max.x + xz_pad, ba.max.y + top_pad, ba.max.z + xz_pad },
+								.empty = false,
+							};
+						}
+					}
+					res = has_mask ? bounds_intersect(inflated, bm) : inflated;
 				}
 			}
-			return has_mask ? bounds_intersect(inflated, bm) : inflated;
 	}
+
+	cache.bounds[idx] = res;
+	cache.has_bounds[idx] = true;
+	return res;
 }
 
 <*
@@ -1381,19 +1415,32 @@ fn SdfBounds sdf_node_bounds(SdfGraph* graph, SdfNodeId id) @local
 
  @return "Conservative finite bounding box, or invalid when empty/unbounded"
 *>
-fn Aabb3d SdfGraph.bounds(&self, SdfNodeId root)
+fn Aabb3d SdfGraph.bounds(&self, SdfNodeId root) => @pool()
 {
-	SdfBounds b = sdf_node_bounds(self, root);
+	SdfAnalysisCache cache = sdf_analysis_cache_tinit(self.nodes.len());
+	SdfBounds b = sdf_node_bounds_memo(self, root, &cache);
 	if (!bounds_is_finite(b)) return {};
 	return { .min = b.min, .max = b.max, .valid = true };
 }
 
-// Validate node references and recursion depth before running extraction.
-fn int? sdf_validate_depth(SdfGraph* graph, SdfNodeId id, int depth) @local
+// Validate node references and recursion depth in O(N) via per-node subtree-height memoization.
+fn int? sdf_validate_depth_memo(SdfGraph* graph, SdfNodeId id, int depth, int[] memo_height) @local
 {
 	if (!graph.valid_node(id)) return INVALID_SDF_ARGS~;
 	if (depth > MAX_SDF_DEPTH) return SDF_LIMIT_EXCEEDED~;
-	SdfNode* n = &graph.nodes[(sz)(int)id];
+
+	sz idx = (sz)(int)id;
+	int cached = memo_height[idx];
+	if (cached == -2) return SDF_LIMIT_EXCEEDED~;
+	if (cached >= 0)
+	{
+		if (depth + cached > MAX_SDF_DEPTH) return SDF_LIMIT_EXCEEDED~;
+		return cached;
+	}
+
+	memo_height[idx] = -2;
+	SdfNode* n = &graph.nodes[idx];
+	int h = 0;
 	switch (n.kind)
 	{
 		case SPHERE:
@@ -1406,34 +1453,52 @@ fn int? sdf_validate_depth(SdfGraph* graph, SdfNodeId id, int depth) @local
 		case CONE:
 		case CYL:
 		case PLANE:
-			return depth;
+			h = 0;
 		case UNION:
 		case SUBTRACT:
 		case INTERSECT:
-			int da = sdf_validate_depth(graph, n.a, depth + 1)!;
-			int db = sdf_validate_depth(graph, n.b, depth + 1)!;
-			return math::max(da, db);
+			int ha = sdf_validate_depth_memo(graph, n.a, depth + 1, memo_height)!;
+			int hb = sdf_validate_depth_memo(graph, n.b, depth + 1, memo_height)!;
+			h = 1 + math::max(ha, hb);
 		case TRANSFORM:
 		case DISPLACE:
 		case SHELL:
 		case ROUND:
 		case MIRROR:
-			return sdf_validate_depth(graph, n.a, depth + 1)!;
+			h = 1 + sdf_validate_depth_memo(graph, n.a, depth + 1, memo_height)!;
 		case GARMENT:
-			int da = sdf_validate_depth(graph, n.a, depth + 1)!;
+			int ha = sdf_validate_depth_memo(graph, n.a, depth + 1, memo_height)!;
 			if (n.b != NO_SDF_NODE)
 			{
-				int db = sdf_validate_depth(graph, n.b, depth + 1)!;
-				return math::max(da, db);
+				int hb = sdf_validate_depth_memo(graph, n.b, depth + 1, memo_height)!;
+				h = 1 + math::max(ha, hb);
 			}
-			return da;
+			else
+			{
+				h = 1 + ha;
+			}
 	}
+
+	memo_height[idx] = h;
+	return h;
+}
+
+fn void? sdf_validate_graph(SdfGraph* graph, SdfNodeId root) @local
+{
+	if (!graph.valid_node(root)) return INVALID_SDF_ARGS~;
+	int[] memo_height = alloc::new_array(tmem, int, graph.nodes.len());
+	foreach (&h : memo_height) *h = -1;
+	(void)sdf_validate_depth_memo(graph, root, 0, memo_height)!;
 }
 
 // Compute provably safe block-culling Lipschitz factor, additive slack, and positive-iso stretch.
-fn SdfLipBound sdf_node_lip(SdfGraph* graph, SdfNodeId id) @local
+fn SdfLipBound sdf_node_lip_memo(SdfGraph* graph, SdfNodeId id, SdfAnalysisCache* cache) @local
 {
-	SdfNode* n = &graph.nodes[(sz)(int)id];
+	sz idx = (sz)(int)id;
+	if (cache.has_lip[idx]) return cache.lips[idx];
+
+	SdfNode* n = &graph.nodes[idx];
+	SdfLipBound res;
 	switch (n.kind)
 	{
 		case SPHERE:
@@ -1445,639 +1510,136 @@ fn SdfLipBound sdf_node_lip(SdfGraph* graph, SdfNodeId id) @local
 		case CONE:
 		case CYL:
 		case PLANE:
-			return { .lip = 1.0, .slack = 0.0, .iso_stretch = 1.0 };
+			res = { .lip = 1.0, .slack = 0.0, .iso_stretch = 1.0, .scale_stretch = 1.0 };
 
 		case ELLIPSOID:
 			double rmin = math::min(n.v0.x, math::min(n.v0.y, n.v0.z));
 			double rmax = math::max(n.v0.x, math::max(n.v0.y, n.v0.z));
 			double ratio = rmax / math::max(rmin, 1e-12);
-			return { .lip = ratio * ratio, .slack = rmax - rmin, .iso_stretch = ratio };
+			res = { .lip = ratio * ratio, .slack = rmax - rmin, .iso_stretch = ratio, .scale_stretch = 1.0 };
 
 		case UNION:
 		case SUBTRACT:
 		case INTERSECT:
-			SdfLipBound la = sdf_node_lip(graph, n.a);
-			SdfLipBound lb = sdf_node_lip(graph, n.b);
-			return {
+			SdfLipBound la = sdf_node_lip_memo(graph, n.a, cache);
+			SdfLipBound lb = sdf_node_lip_memo(graph, n.b, cache);
+			res = {
 				.lip = math::max(la.lip, lb.lip),
 				.slack = math::max(la.slack, lb.slack),
 				.iso_stretch = math::max(la.iso_stretch, lb.iso_stretch),
+				.scale_stretch = math::max(la.scale_stretch, lb.scale_stretch),
 			};
 
 		case TRANSFORM:
-			SdfLipBound lc = sdf_node_lip(graph, n.a);
+			SdfLipBound lc = sdf_node_lip_memo(graph, n.a, cache);
 			double ratio = n.p2 / math::max(n.p1, 1e-15);
-			return {
+			res = {
 				.lip = lc.lip,
 				.slack = lc.slack * n.p1,
 				.iso_stretch = lc.iso_stretch * ratio,
+				.scale_stretch = lc.scale_stretch * ratio,
 			};
 
 		case DISPLACE:
-			SdfLipBound lc = sdf_node_lip(graph, n.a);
+			SdfLipBound lc = sdf_node_lip_memo(graph, n.a, cache);
 			// Zero-centered noise spans [-1, 1], so two samples differ by at most 2 * |amp|.
-			return {
+			res = {
 				.lip = lc.lip,
 				.slack = lc.slack + 2.0 * math::abs(n.p0),
 				.iso_stretch = lc.iso_stretch,
+				.scale_stretch = lc.scale_stretch,
 			};
 
 		case SHELL:
 		case ROUND:
 		case MIRROR:
-			return sdf_node_lip(graph, n.a);
+			res = sdf_node_lip_memo(graph, n.a, cache);
 
 		case GARMENT:
-			SdfLipBound lb = sdf_node_lip(graph, n.a);
+			SdfLipBound lb = sdf_node_lip_memo(graph, n.a, cache);
 			double flare = n.p2;
 			double eff_flare = flare * lb.iso_stretch;
 			double shell_iso = eff_flare < 0.9
 				? (lb.iso_stretch / (1.0 - eff_flare))
 				: (lb.iso_stretch * 10.0);
-			SdfLipBound res = {
+			res = {
 				.lip = lb.lip + flare,
 				.slack = lb.slack,
 				.iso_stretch = shell_iso,
+				.scale_stretch = lb.scale_stretch,
 			};
 			if (n.b != NO_SDF_NODE)
 			{
-				SdfLipBound lm = sdf_node_lip(graph, n.b);
+				SdfLipBound lm = sdf_node_lip_memo(graph, n.b, cache);
 				res.lip = math::max(res.lip, lm.lip);
 				res.slack = math::max(res.slack, lm.slack);
 				res.iso_stretch = math::max(res.iso_stretch, lm.iso_stretch);
+				res.scale_stretch = math::max(res.scale_stretch, lm.scale_stretch);
 			}
-			return res;
-	}
-}
-
-fn ulong grid_edge_key(uint c0, uint c1) @local @inline
-{
-	uint lo = c0 < c1 ? c0 : c1;
-	uint hi = c0 < c1 ? c1 : c0;
-	return ((ulong)lo << 32) | (ulong)hi;
-}
-
-// Fetch or emit the welded zero-crossing vertex on grid edge `(c0, c1)`.
-fn uint get_or_add_edge_vert(
-	PolyMesh* mesh,
-	HashMap {ulong, uint}* edge_verts,
-	uint c0,
-	Vec3d p0,
-	double d0,
-	uint c1,
-	Vec3d p1,
-	double d1,
-	double iso,
-	double t_min) @local
-{
-	ulong key = grid_edge_key(c0, c1);
-	if (try existing = (*edge_verts)[key]) return existing;
-
-	// Always interpolate from lower corner id to higher for deterministic bit-exact placement.
-	Vec3d a_p = p0;
-	Vec3d b_p = p1;
-	double a_d = d0;
-	double b_d = d1;
-	if (c1 < c0)
-	{
-		a_p = p1;
-		b_p = p0;
-		a_d = d1;
-		b_d = d0;
 	}
 
-	double denom = b_d - a_d;
-	double t = math::abs(denom) > 1e-18 ? (iso - a_d) / denom : 0.5;
-	t = math::clamp(t, t_min, 1.0 - t_min);
-	uint vid = mesh.add_vert(a_p + (b_p - a_p) * t);
-	(*edge_verts)[key] = vid;
-	return vid;
+	cache.lips[idx] = res;
+	cache.has_lip[idx] = true;
+	return res;
 }
 
-// Verify every triangle incident to `vi` remains non-degenerate and unflipped at `cand`.
-fn bool vertex_move_is_safe(
-	PolyMesh* mesh,
-	uint vi,
-	Vec3d cand,
-	sz[] vert_tri_head,
-	sz[] corner_next,
-	sz[] corner_tri) @local
-{
-	if (!kmath::is_finite_vec3d(cand)) return false;
-
-	Vec3d old_pos = mesh.verts[vi];
-	sz cur = vert_tri_head[vi];
-	while (cur >= 0)
-	{
-		sz fi = corner_tri[cur];
-		sz base = mesh.faces[fi].start;
-		uint i0 = mesh.face_verts[base];
-		uint i1 = mesh.face_verts[base + 1];
-		uint i2 = mesh.face_verts[base + 2];
-
-		Vec3d o0 = i0 == vi ? old_pos : mesh.verts[i0];
-		Vec3d o1 = i1 == vi ? old_pos : mesh.verts[i1];
-		Vec3d o2 = i2 == vi ? old_pos : mesh.verts[i2];
-		Vec3d old_cross = (o1 - o0).cross(o2 - o0);
-		double old_len_sq = old_cross.dot(old_cross);
-		if (old_len_sq <= 0.0) return false;
-		double old_len = math::sqrt(old_len_sq);
-		double old_area = 0.5 * old_len;
-
-		Vec3d n0 = i0 == vi ? cand : mesh.verts[i0];
-		Vec3d n1 = i1 == vi ? cand : mesh.verts[i1];
-		Vec3d n2 = i2 == vi ? cand : mesh.verts[i2];
-		Vec3d new_cross = (n1 - n0).cross(n2 - n0);
-		double new_len_sq = new_cross.dot(new_cross);
-		if (new_len_sq <= 0.0) return false;
-		double new_len = math::sqrt(new_len_sq);
-		double new_area = 0.5 * new_len;
-
-		double area_floor = math::max(MIN_FACE_AREA * 2.0, old_area * 0.1);
-		if (new_area <= area_floor) return false;
-
-		double cos_angle = old_cross.dot(new_cross) / (old_len * new_len);
-		if (cos_angle <= 0.3) return false;
-
-		cur = corner_next[cur];
-	}
-	return true;
-}
-
-// Guarded Gauss-Seidel tangent Laplacian relaxation + Newton projection onto `f(p) = iso`.
-fn void project_surface_verts(
-	PolyMesh* mesh,
-	SdfGraph* graph,
-	SdfNodeId root,
-	double iso,
-	double h,
-	int iters) @local
-{
-	sz n_verts = mesh.verts.len();
-	sz n_faces = mesh.faces.len();
-	if (n_verts == 0 || n_faces == 0 || iters <= 0) return;
-
-	Vec3d[] orig_pos = alloc::new_array(tmem, Vec3d, n_verts);
-	for (sz i = 0; i < n_verts; i++) orig_pos[i] = mesh.verts[i];
-
-	// Build vertex -> incident triangle linked list in scratch memory.
-	sz[] vert_tri_head = alloc::new_array(tmem, sz, n_verts);
-	foreach (&hd : vert_tri_head) *hd = -1;
-	sz[] corner_next = alloc::new_array(tmem, sz, mesh.face_verts.len());
-	sz[] corner_tri = alloc::new_array(tmem, sz, mesh.face_verts.len());
-
-	for (sz fi = 0; fi < n_faces; fi++)
-	{
-		Face f = mesh.faces[fi];
-		for (sz k = 0; k < f.count; k++)
-		{
-			sz slot = f.start + k;
-			uint vi = mesh.face_verts[slot];
-			corner_next[slot] = vert_tri_head[vi];
-			corner_tri[slot] = fi;
-			vert_tri_head[vi] = slot;
-		}
-	}
-
-	double max_disp = 0.45 * h;
-	double grad_eps = math::clamp(h * 0.01, 1e-6, 1e-4);
-
-	for (int iter = 0; iter < iters; iter++)
-	{
-		for (sz vi = 0; vi < n_verts; vi++)
-		{
-			sz cur = vert_tri_head[vi];
-			if (cur < 0) continue;
-
-			Vec3d p = mesh.verts[vi];
-
-			// In a closed 2-manifold fan, every 1-ring neighbor appears twice across incident tris.
-			Vec3d sum = { 0, 0, 0 };
-			int count = 0;
-			while (cur >= 0)
-			{
-				sz fi = corner_tri[cur];
-				sz base = mesh.faces[fi].start;
-				for (sz k = 0; k < 3; k++)
-				{
-					uint u = mesh.face_verts[base + k];
-					if (u != (uint)vi)
-					{
-						sum += mesh.verts[u];
-						count++;
-					}
-				}
-				cur = corner_next[cur];
-			}
-
-			Vec3d g0 = sdf_grad_raw(graph, root, p, grad_eps);
-			Vec3d p_smooth = p;
-			if (count > 0)
-			{
-				Vec3d avg = sum / (double)count;
-				Vec3d lap = avg - p;
-				Vec3d n0 = kmath::vec3d_safe_norm(g0);
-				Vec3d tang = lap - n0 * lap.dot(n0);
-				p_smooth = p + tang * 0.25;
-			}
-
-			// Newton step onto `f(p) = iso` using true gradient magnitude.
-			Vec3d cand = p_smooth;
-			double d = graph.eval(root, p_smooth) - iso;
-			Vec3d g = sdf_grad_raw(graph, root, p_smooth, grad_eps);
-			double g_sq = g.dot(g);
-			if (g_sq > 1e-18)
-			{
-				Vec3d step = g * (d / g_sq);
-				double step_len = math::sqrt(step.dot(step));
-				if (step_len > max_disp) step *= max_disp / step_len;
-				cand = p_smooth - step;
-			}
-
-			Vec3d from_orig = cand - orig_pos[vi];
-			double orig_dist = math::sqrt(from_orig.dot(from_orig));
-			if (orig_dist > max_disp)
-			{
-				cand = orig_pos[vi] + from_orig * (max_disp / orig_dist);
-			}
-
-			if (vertex_move_is_safe(mesh, (uint)vi, cand, vert_tri_head, corner_next, corner_tri))
-			{
-				mesh.verts[vi] = cand;
-				continue;
-			}
-
-			// Fallback: pure Newton projection without tangent smoothing near sharp creases.
-			double g0_sq = g0.dot(g0);
-			if (g0_sq > 1e-18)
-			{
-				double d_raw = graph.eval(root, p) - iso;
-				Vec3d step = g0 * (d_raw / g0_sq);
-				double step_len = math::sqrt(step.dot(step));
-				if (step_len > max_disp) step *= max_disp / step_len;
-				Vec3d newton_cand = p - step;
-				Vec3d d_orig = newton_cand - orig_pos[vi];
-				double d_len = math::sqrt(d_orig.dot(d_orig));
-				if (d_len > max_disp) newton_cand = orig_pos[vi] + d_orig * (max_disp / d_len);
-				if (vertex_move_is_safe(mesh, (uint)vi, newton_cand, vert_tri_head, corner_next, corner_tri))
-				{
-					mesh.verts[vi] = newton_cand;
-				}
-			}
-		}
-	}
-}
-
-struct GridContext @local
+struct SdfMtField (MtField) @private
 {
 	SdfGraph* graph;
 	SdfNodeId root;
 	SdfLipBound lip;
-	Vec3d origin;
-	double h;
 	double iso;
-	double t_min;
-	int stride_y;
-	int stride_z;
-	bool sub_cull_2x2;
-	MatId material;
 }
 
-const int MACRO_BLOCK_SIZE @local = 16;
-const int CORNER_CACHE_X_MASK @local = 31;
-const int CORNER_CACHE_Y_MASK @local = 31;
-const int CORNER_CACHE_Z_MASK @local = 15;
-const sz CORNER_CACHE_SIZE @local = 32 * 32 * 16;
+fn double SdfMtField.eval(&self, Vec3d pt) @dynamic => self.graph.eval(self.root, pt);
 
-// Fixed-size 3D-tiled direct-mapped corner cache (`256 KB` in tmem) shared across adjacent
-// active blocks along X, Y, and Z without allocating a dense `nx * ny * nz` grid.
-// Stores `cid + 1` so zero-initialized slots never collide with corner `0`.
-struct CornerCacheSlot @local
+fn bool SdfMtField.can_cull_sphere(&self, Vec3d center, double half_diag) @dynamic
 {
-	uint cid_plus_one;
-	double d;
+	double cull_r = half_diag * self.lip.lip * 1.05 + self.lip.slack + 1e-6;
+	return math::abs(self.graph.eval(self.root, center) - self.iso) > cull_r;
 }
 
-fn double corner_cache_eval(
-	GridContext* ctx,
-	CornerCacheSlot[] cache,
-	int gx, int gy, int gz,
-	uint cid) @local @inline
+struct SdfMtProjector (MtProjector) @private
 {
-	int slot = (gx & CORNER_CACHE_X_MASK)
-		| ((gy & CORNER_CACHE_Y_MASK) << 5)
-		| ((gz & CORNER_CACHE_Z_MASK) << 10);
-	CornerCacheSlot* entry = &cache[slot];
-	uint tag = cid + 1;
-	if (entry.cid_plus_one == tag) return entry.d;
-	Vec3d pt = {
-		ctx.origin.x + (double)gx * ctx.h,
-		ctx.origin.y + (double)gy * ctx.h,
-		ctx.origin.z + (double)gz * ctx.h,
-	};
-	double dv = ctx.graph.eval(ctx.root, pt);
-	entry.cid_plus_one = tag;
-	entry.d = dv;
-	return dv;
+	SdfGraph* graph;
+	SdfNodeId root;
+	double iso;
+	double grad_eps;
+	double max_disp;
+	Vec3d last_g0;
 }
 
-fn bool block_can_cull(GridContext* ctx, int x0, int y0, int z0, int x1, int y1, int z1) @local @inline
+fn Vec3d sdf_newton_step(Vec3d p, double d, Vec3d g, double max_disp) @local @inline
 {
-	Vec3d blk_center = {
-		ctx.origin.x + (double)(x0 + x1) * 0.5 * ctx.h,
-		ctx.origin.y + (double)(y0 + y1) * 0.5 * ctx.h,
-		ctx.origin.z + (double)(z0 + z1) * 0.5 * ctx.h,
-	};
-	double bdx = (double)(x1 - x0) * ctx.h;
-	double bdy = (double)(y1 - y0) * ctx.h;
-	double bdz = (double)(z1 - z0) * ctx.h;
-	double half_diag = 0.5 * math::sqrt(bdx * bdx + bdy * bdy + bdz * bdz);
-	double cull_r = half_diag * ctx.lip.lip * 1.05 + ctx.lip.slack + 1e-6;
-	return math::abs(ctx.graph.eval(ctx.root, blk_center) - ctx.iso) > cull_r;
+	double g_sq = g.dot(g);
+	if (g_sq <= 1e-18) return p;
+	Vec3d step = g * (d / g_sq);
+	double step_len = math::sqrt(step.dot(step));
+	if (step_len > max_disp) step *= max_disp / step_len;
+	return p - step;
 }
 
-fn ulong pack_block_key(int bx, int by, int bz) @local @inline
+fn Vec3d SdfMtProjector.prepare_normal(&self, Vec3d p, Vec3d _mesh_n) @dynamic
 {
-	return ((ulong)(uint)bz << 32) | ((ulong)(uint)by << 16) | (ulong)(uint)bx;
+	(void)_mesh_n;
+	self.last_g0 = sdf_grad_raw(self.graph, self.root, p, self.grad_eps);
+	return kmath::vec3d_safe_norm(self.last_g0);
 }
 
-// Hierarchically cull coarse blocks (`16 -> 8 -> 4`) and collect surviving `4x4x4` block keys.
-fn void collect_active_blocks(
-	GridContext* ctx,
-	List {ulong}* out_blocks,
-	int x0, int y0, int z0,
-	int x1, int y1, int z1,
-	int block_size) @local
+fn Vec3d? SdfMtProjector.project_primary(&self, Vec3d p_smooth, Vec3d _mesh_n) @dynamic
 {
-	if (block_can_cull(ctx, x0, y0, z0, x1, y1, z1)) return;
-
-	int sx = x1 - x0;
-	int sy = y1 - y0;
-	int sz_c = z1 - z0;
-	while (block_size > 4)
-	{
-		int half = block_size / 2;
-		if (sx > half || sy > half || sz_c > half) break;
-		block_size = half;
-	}
-
-	if (block_size <= 4)
-	{
-		out_blocks.push(pack_block_key(x0, y0, z0));
-		return;
-	}
-
-	int sub = block_size / 2;
-	for (int bz = z0; bz < z1; bz += sub)
-	{
-		int bz1 = math::min(bz + sub, z1);
-		for (int by = y0; by < y1; by += sub)
-		{
-			int by1 = math::min(by + sub, y1);
-			for (int bx = x0; bx < x1; bx += sub)
-			{
-				int bx1 = math::min(bx + sub, x1);
-				collect_active_blocks(ctx, out_blocks, bx, by, bz, bx1, by1, bz1, sub);
-			}
-		}
-	}
+	(void)_mesh_n;
+	double d = self.graph.eval(self.root, p_smooth) - self.iso;
+	Vec3d g = sdf_grad_raw(self.graph, self.root, p_smooth, self.grad_eps);
+	return sdf_newton_step(p_smooth, d, g, self.max_disp);
 }
 
-fn void? march_cell_tets(
-	GridContext* ctx,
-	PolyMesh* out,
-	HashMap {ulong, uint}* edge_verts,
-	Vec3d[8]* cp,
-	double[8]* cd,
-	uint[8]* cid) @local
+fn Vec3d? SdfMtProjector.project_fallback(&self, Vec3d p, Vec3d _mesh_n) @dynamic
 {
-	for (int ti = 0; ti < 6; ti++)
-	{
-		char[4] tc = KUHN_TETS[ti];
-		uint tmask = 0;
-		for (int v = 0; v < 4; v++)
-		{
-			if ((*cd)[tc[v]] <= ctx.iso) tmask |= (1u << v);
-		}
-		int tri_n = (int)TET_TRI_COUNT[tmask];
-		if (tri_n == 0) continue;
-
-		if (out.faces.len() + (sz)tri_n > MAX_SDF_TRIS) return SDF_LIMIT_EXCEEDED~;
-
-		char[6] edges = TET_TRI_EDGES[tmask];
-		for (int k = 0; k < tri_n; k++)
-		{
-			uint[3] tri_v;
-			for (int m = 0; m < 3; m++)
-			{
-				char e = edges[k * 3 + m];
-				int c0 = tc[TET_EDGE_CORNERS[e][0]];
-				int c1 = tc[TET_EDGE_CORNERS[e][1]];
-				tri_v[m] = get_or_add_edge_vert(
-					out, edge_verts,
-					(*cid)[c0], (*cp)[c0], (*cd)[c0],
-					(*cid)[c1], (*cp)[c1], (*cd)[c1],
-					ctx.iso, ctx.t_min);
-			}
-			out.add_face(tri_v[..], ctx.material);
-		}
-	}
-}
-
-fn void eval_octant_corners(
-	GridContext* ctx,
-	CornerCacheSlot[] cache,
-	double[125]* block_d,
-	char[125]* block_has,
-	int bx, int by, int bz,
-	int lx0, int lx1,
-	int ly0, int ly1,
-	int lz0, int lz1,
-	int b_sy, int b_sz,
-	bool* any_in,
-	bool* any_out) @local
-{
-	for (int lz = lz0; lz <= lz1; lz++)
-	{
-		int gz = bz + lz;
-		int gz_off = gz * ctx.stride_z;
-		int bz_off = lz * b_sz;
-		for (int ly = ly0; ly <= ly1; ly++)
-		{
-			int gy = by + ly;
-			int gyz_off = gy * ctx.stride_y + gz_off;
-			int byz_off = ly * b_sy + bz_off;
-			for (int lx = lx0; lx <= lx1; lx++)
-			{
-				int bi = lx + byz_off;
-				if ((*block_has)[bi] != 0) continue;
-				int gx = bx + lx;
-				uint cid = (uint)(gx + gyz_off);
-				double dv = corner_cache_eval(ctx, cache, gx, gy, gz, cid);
-				(*block_d)[bi] = dv;
-				(*block_has)[bi] = 1;
-				if (dv <= ctx.iso) { *any_in = true; } else { *any_out = true; }
-			}
-		}
-	}
-}
-
-// March one active `4x4x4` block in exact local `(lz, ly, lx)` raster order.
-// Sub-culls empty `2x2x2` octants when slack is small while keeping identical raster cell order.
-fn void? march_block_4x4x4(
-	GridContext* ctx,
-	CornerCacheSlot[] cache,
-	PolyMesh* out,
-	HashMap {ulong, uint}* edge_verts,
-	sz* active_voxels,
-	int bx, int by, int bz,
-	int sx_c, int sy_c, int sz_c) @local
-{
-	uint oct_mask = 0xFF;
-	if (ctx.sub_cull_2x2 && (sx_c > 2 || sy_c > 2 || sz_c > 2))
-	{
-		oct_mask = 0;
-		for (int oz = 0; oz < 2; oz++)
-		{
-			int z0 = bz + oz * 2;
-			if (z0 >= bz + sz_c) continue;
-			int z1 = math::min(z0 + 2, bz + sz_c);
-			for (int oy = 0; oy < 2; oy++)
-			{
-				int y0 = by + oy * 2;
-				if (y0 >= by + sy_c) continue;
-				int y1 = math::min(y0 + 2, by + sy_c);
-				for (int ox = 0; ox < 2; ox++)
-				{
-					int x0 = bx + ox * 2;
-					if (x0 >= bx + sx_c) continue;
-					int x1 = math::min(x0 + 2, bx + sx_c);
-					if (!block_can_cull(ctx, x0, y0, z0, x1, y1, z1))
-					{
-						oct_mask |= (1u << (ox | (oy << 1) | (oz << 2)));
-						*active_voxels += (sz)(x1 - x0) * (sz)(y1 - y0) * (sz)(z1 - z0);
-					}
-				}
-			}
-		}
-		if (oct_mask == 0) return;
-	}
-	else
-	{
-		*active_voxels += (sz)sx_c * (sz)sy_c * (sz)sz_c;
-	}
-	if (*active_voxels > MAX_SDF_ACTIVE_VOXELS) return SDF_LIMIT_EXCEEDED~;
-
-	int cx_n = sx_c + 1;
-	int cy_n = sy_c + 1;
-	int b_sy = cx_n;
-	int b_sz = cx_n * cy_n;
-
-	double[125] block_d @noinit;
-	char[125] block_has;
-	bool any_in = false;
-	bool any_out = false;
-
-	if (oct_mask == 0xFF)
-	{
-		eval_octant_corners(
-			ctx, cache, &block_d, &block_has,
-			bx, by, bz, 0, sx_c, 0, sy_c, 0, sz_c, b_sy, b_sz, &any_in, &any_out);
-	}
-	else
-	{
-		for (int oz = 0; oz < 2; oz++)
-		{
-			int lz0 = oz * 2;
-			if (lz0 >= sz_c) continue;
-			int lz1 = math::min(lz0 + 2, sz_c);
-			for (int oy = 0; oy < 2; oy++)
-			{
-				int ly0 = oy * 2;
-				if (ly0 >= sy_c) continue;
-				int ly1 = math::min(ly0 + 2, sy_c);
-				for (int ox = 0; ox < 2; ox++)
-				{
-					int lx0 = ox * 2;
-					if (lx0 >= sx_c) continue;
-					if ((oct_mask & (1u << (ox | (oy << 1) | (oz << 2)))) == 0) continue;
-					int lx1 = math::min(lx0 + 2, sx_c);
-					eval_octant_corners(
-						ctx, cache, &block_d, &block_has,
-						bx, by, bz, lx0, lx1, ly0, ly1, lz0, lz1, b_sy, b_sz, &any_in, &any_out);
-				}
-			}
-		}
-	}
-
-	if (!any_in || !any_out) return;
-
-	for (int lz = 0; lz < sz_c; lz++)
-	{
-		int gz = bz + lz;
-		double z0 = ctx.origin.z + (double)gz * ctx.h;
-		double z1 = ctx.origin.z + (double)(gz + 1) * ctx.h;
-		int oz_bit = lz >= 2 ? 4 : 0;
-		for (int ly = 0; ly < sy_c; ly++)
-		{
-			int gy = by + ly;
-			double y0 = ctx.origin.y + (double)gy * ctx.h;
-			double y1 = ctx.origin.y + (double)(gy + 1) * ctx.h;
-			int oyz_bit = oz_bit | (ly >= 2 ? 2 : 0);
-			for (int lx = 0; lx < sx_c; lx++)
-			{
-				int oct_bit = oyz_bit | (lx >= 2 ? 1 : 0);
-				if ((oct_mask & (1u << oct_bit)) == 0) continue;
-
-				int base_b = lx + ly * b_sy + lz * b_sz;
-				double[8] cd = {
-					block_d[base_b],
-					block_d[base_b + 1],
-					block_d[base_b + b_sy],
-					block_d[base_b + 1 + b_sy],
-					block_d[base_b + b_sz],
-					block_d[base_b + 1 + b_sz],
-					block_d[base_b + b_sy + b_sz],
-					block_d[base_b + 1 + b_sy + b_sz],
-				};
-
-				uint cell_mask = 0;
-				for (int c = 0; c < 8; c++)
-				{
-					if (cd[c] <= ctx.iso) cell_mask |= (1u << c);
-				}
-				if (cell_mask == 0 || cell_mask == 255) continue;
-
-				int gx = bx + lx;
-				double x0 = ctx.origin.x + (double)gx * ctx.h;
-				double x1 = ctx.origin.x + (double)(gx + 1) * ctx.h;
-				Vec3d[8] cp = {
-					{ x0, y0, z0 },
-					{ x1, y0, z0 },
-					{ x0, y1, z0 },
-					{ x1, y1, z0 },
-					{ x0, y0, z1 },
-					{ x1, y0, z1 },
-					{ x0, y1, z1 },
-					{ x1, y1, z1 },
-				};
-
-				uint base_g = (uint)(gx + gy * ctx.stride_y + gz * ctx.stride_z);
-				uint[8] cid = {
-					base_g,
-					base_g + 1,
-					base_g + (uint)ctx.stride_y,
-					base_g + 1 + (uint)ctx.stride_y,
-					base_g + (uint)ctx.stride_z,
-					base_g + 1 + (uint)ctx.stride_z,
-					base_g + (uint)ctx.stride_y + (uint)ctx.stride_z,
-					base_g + 1 + (uint)ctx.stride_y + (uint)ctx.stride_z,
-				};
-
-				march_cell_tets(ctx, out, edge_verts, &cp, &cd, &cid)!;
-			}
-		}
-	}
+	(void)_mesh_n;
+	if (self.last_g0.dot(self.last_g0) <= 1e-18) return NOT_FOUND~;
+	double d_raw = self.graph.eval(self.root, p) - self.iso;
+	return sdf_newton_step(p, d_raw, self.last_g0, self.max_disp);
 }
 
 <*
@@ -2114,8 +1676,9 @@ fn PolyMesh? sdf_extract_mesh(
 		return INVALID_SDF_ARGS~;
 	}
 
-	(void)sdf_validate_depth(graph, root, 0)!;
-	SdfLipBound lip = sdf_node_lip(graph, root);
+	sdf_validate_graph(graph, root)!;
+	SdfAnalysisCache cache = sdf_analysis_cache_tinit(graph.nodes.len());
+	SdfLipBound lip = sdf_node_lip_memo(graph, root, &cache);
 
 	Vec3d bmin;
 	Vec3d bmax;
@@ -2133,7 +1696,7 @@ fn PolyMesh? sdf_extract_mesh(
 	}
 	else
 	{
-		SdfBounds auto_b = sdf_node_bounds(graph, root);
+		SdfBounds auto_b = sdf_node_bounds_memo(graph, root, &cache);
 		if (auto_b.empty) return SDF_EMPTY_SURFACE~;
 		if (!bounds_is_finite(auto_b)) return SDF_LIMIT_EXCEEDED~;
 		if (opts.iso_level > 0.0)
@@ -2182,70 +1745,46 @@ fn PolyMesh? sdf_extract_mesh(
 
 	PolyMesh out;
 	out.init(allocator);
-	defer (catch err) out.free();
+	defer catch out.free();
 
 	out.smooth_shading = true;
 	out.smooth_angle_deg = opts.smooth_angle_deg > 0.0f ? opts.smooth_angle_deg : 60.0f;
 
-	GridContext ctx = {
+	SdfMtField field = {
 		.graph = graph,
 		.root = root,
 		.lip = lip,
+		.iso = opts.iso_level,
+	};
+
+	MtGridConfig grid_cfg = {
 		.origin = origin,
 		.h = h,
 		.iso = opts.iso_level,
 		// Keep clamped cut vertices far enough from corners that triangles exceed MIN_FACE_AREA.
 		.t_min = math::clamp(math::max(1e-3, 1e-5 / h), 1e-3, 0.15),
-		.stride_y = nx + 1,
-		.stride_z = (nx + 1) * (ny + 1),
+		.nx = nx,
+		.ny = ny,
+		.nz = nz,
 		.sub_cull_2x2 = lip.slack <= 2.0 * h,
 		.material = opts.material,
+		.max_active_voxels = MAX_SDF_ACTIVE_VOXELS,
+		.max_tris = MAX_SDF_TRIS,
 	};
 
-	CornerCacheSlot[] corner_cache = alloc::new_array(tmem, CornerCacheSlot, CORNER_CACHE_SIZE);
-
-	HashMap {ulong, uint} edge_verts;
-	edge_verts.tinit((sz)(nx + ny + nz) * 64 + 256);
-
-	List {ulong} slab_blocks;
-	slab_blocks.tinit(256);
-
-	sz active_voxels = 0;
-	for (int mz = 0; mz < nz; mz += MACRO_BLOCK_SIZE)
-	{
-		int mz1 = math::min(mz + MACRO_BLOCK_SIZE, nz);
-		slab_blocks.clear();
-		for (int my = 0; my < ny; my += MACRO_BLOCK_SIZE)
-		{
-			int my1 = math::min(my + MACRO_BLOCK_SIZE, ny);
-			for (int mx = 0; mx < nx; mx += MACRO_BLOCK_SIZE)
-			{
-				int mx1 = math::min(mx + MACRO_BLOCK_SIZE, nx);
-				collect_active_blocks(&ctx, &slab_blocks, mx, my, mz, mx1, my1, mz1, MACRO_BLOCK_SIZE);
-			}
-		}
-		if (slab_blocks.len() == 0) continue;
-		// Sort each slab's active blocks into canonical `(bz, by, bx)` raster order for deterministic mesh output.
-		sort::quicksort(slab_blocks.array_view());
-		foreach (key : slab_blocks)
-		{
-			int bx = (int)(key & 0xFFFF);
-			int by = (int)((key >> 16) & 0xFFFF);
-			int bz = (int)((key >> 32) & 0xFFFF);
-			int sx_c = math::min(4, nx - bx);
-			int sy_c = math::min(4, ny - by);
-			int sz_c = math::min(4, nz - bz);
-			march_block_4x4x4(
-				&ctx, corner_cache, &out, &edge_verts, &active_voxels,
-				bx, by, bz, sx_c, sy_c, sz_c)!;
-		}
-	}
-
+	if (catch mt_extract_surface(&field, grid_cfg, &out)) return SDF_LIMIT_EXCEEDED~;
 	if (out.faces.len() == 0) return SDF_EMPTY_SURFACE~;
 
 	if (opts.project_iters > 0)
 	{
-		project_surface_verts(&out, graph, root, ctx.iso, h, opts.project_iters);
+		SdfMtProjector projector = {
+			.graph = graph,
+			.root = root,
+			.iso = opts.iso_level,
+			.grad_eps = math::clamp(h * 0.01, 1e-6, 1e-4),
+			.max_disp = 0.45 * h,
+		};
+		mt_relax_project_verts(&out, h, opts.project_iters, false, &projector);
 	}
 
 	return out;

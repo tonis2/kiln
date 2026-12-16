@@ -87,31 +87,8 @@ struct CurvePoint
 }
 
 // ---------------------------------------------------------------------------
-// File-local deterministic hashes & geometry helpers
+// Shared triplanar weights & file-local pattern shaping helpers
 // ---------------------------------------------------------------------------
-
-<* Mix three integer coordinates and a seed into a 32-bit hash. *>
-fn uint pat_hash3_u32(int x, int y, int z, uint seed) @private @inline
-{
-	uint h = (uint)x * 374_761_393u
-		+ (uint)y * 668_265_263u
-		+ (uint)z * 2_147_483_647u
-		+ seed * 1_597_334_677u;
-	h = (h ^ (h >> 13)) * 1_274_126_177u;
-	return h ^ (h >> 16);
-}
-
-<* Map a 3D integer hash uniformly into `[0, 1)`. *>
-fn float pat_hash3_f32(int x, int y, int z, uint seed) @private @inline
-{
-	return (float)(pat_hash3_u32(x, y, z, seed) & 0x00FF_FFFFu) * (1.0f / 16_777_216.0f);
-}
-
-<* Map a 2D cell and triplanar plane index into `[0, 1)`. *>
-fn float pat_hash2_f32(int x, int y, int plane_id, uint seed) @private @inline
-{
-	return pat_hash3_f32(x, y, plane_id, seed);
-}
 
 <* Euclidean floor division by a positive divisor so negative coordinates never mirror. *>
 fn int pat_floor_div(int a, int b) @local @inline
@@ -121,8 +98,8 @@ fn int pat_floor_div(int a, int b) @local @inline
 	return r < 0 ? (q - 1) : q;
 }
 
-<* Compute sharpened `pow(abs(n), 4)` triplanar blend weights summing to 1. *>
-fn Vec3f pat_triplanar_weights(Vec3f normal) @private @inline
+<* Compute normalized `pow(abs(n), 4)` triplanar blend weights summing to 1. *>
+fn Vec3f triplanar_weights(Vec3f normal) @private @inline
 {
 	Vec3f an = { math::abs(normal.x), math::abs(normal.y), math::abs(normal.z) };
 	float len_sq = an.dot(an);
@@ -168,9 +145,9 @@ fn PatVoronoiHit pat_voronoi_query(Vec3f p, float jitter, uint seed) @local
 				int cy = iy + dy;
 				int cz = iz + dz;
 				Vec3f pt = {
-					(float)cx + 0.5f + (pat_hash3_f32(cx, cy, cz, seed + 11u) - 0.5f) * jitter,
-					(float)cy + 0.5f + (pat_hash3_f32(cx, cy, cz, seed + 37u) - 0.5f) * jitter,
-					(float)cz + 0.5f + (pat_hash3_f32(cx, cy, cz, seed + 73u) - 0.5f) * jitter,
+					(float)cx + 0.5f + (kmath::hash3_f32(cx, cy, cz, seed + 11u) - 0.5f) * jitter,
+					(float)cy + 0.5f + (kmath::hash3_f32(cx, cy, cz, seed + 37u) - 0.5f) * jitter,
+					(float)cz + 0.5f + (kmath::hash3_f32(cx, cy, cz, seed + 73u) - 0.5f) * jitter,
 				};
 				Vec3f off = p - pt;
 				float d2 = off.dot(off);
@@ -205,11 +182,179 @@ fn PatVoronoiHit pat_voronoi_query(Vec3f p, float jitter, uint seed) @local
 fn float pat_cell_slope(int cx, int cy, int cz, Vec3f offset, uint seed) @local @inline
 {
 	Vec3f dir = kmath::vec3f_safe_norm({
-		pat_hash3_f32(cx, cy, cz, seed + 311u) * 2.0f - 1.0f,
-		pat_hash3_f32(cx, cy, cz, seed + 359u) * 2.0f - 1.0f,
-		pat_hash3_f32(cx, cy, cz, seed + 409u) * 2.0f - 1.0f,
+		kmath::hash3_f32(cx, cy, cz, seed + 311u) * 2.0f - 1.0f,
+		kmath::hash3_f32(cx, cy, cz, seed + 359u) * 2.0f - 1.0f,
+		kmath::hash3_f32(cx, cy, cz, seed + 409u) * 2.0f - 1.0f,
 	});
 	return math::clamp(offset.dot(dir) * 1.4f, -1.0f, 1.0f);
+}
+
+<* Shared beveled seam profile shared by tile, brick, and plank cells. *>
+struct PatBevelProfile @local
+{
+	float mask;
+	float profile;
+	float edge_dist;
+}
+
+<* Compute antialiased seam mask, chamfer bevel profile, and normalized interior distance. *>
+fn PatBevelProfile pat_bevel_profile(float d, float d_max, float gap, float bevel) @local @inline
+{
+	float half_gap = math::min(gap * 0.5f, d_max * 0.9f);
+	float bevel_w = math::min(bevel, math::max(d_max - half_gap, 0.0f));
+
+	float mask = 1.0f;
+	if (half_gap > 1e-5f)
+	{
+		float aa = math::min(half_gap * 0.2f, 0.004f);
+		mask = kmath::smoothstep_f(half_gap - aa, half_gap + aa, d);
+	}
+	float profile = bevel_w > 1e-5f ? kmath::smoothstep_f(half_gap, half_gap + bevel_w, d) : mask;
+	float edge_dist = math::clamp((d - half_gap) / math::max(d_max - half_gap, 1e-5f), 0.0f, 1.0f);
+	return { .mask = mask, .profile = profile, .edge_dist = edge_dist };
+}
+
+<* Shape one beveled tile or brick cell into a clamped `PatternSample`. *>
+fn PatternSample pat_shape_tile_cell(
+	int col,
+	int row,
+	int plane_id,
+	float fu,
+	float fv,
+	float d,
+	float d_max,
+	float gap,
+	float bevel,
+	float vary,
+	uint seed) @local @inline
+{
+	PatBevelProfile bp = pat_bevel_profile(d, d_max, gap, bevel);
+	float cell_id = kmath::hash3_f32(col, row, plane_id, seed + 17u);
+	float h_rand = kmath::hash3_f32(col, row, plane_id, seed + 53u);
+	float tx_rand = kmath::hash3_f32(col, row, plane_id, seed + 97u) * 2.0f - 1.0f;
+	float ty_rand = kmath::hash3_f32(col, row, plane_id, seed + 149u) * 2.0f - 1.0f;
+
+	float raw_tilt = ((fu * 2.0f - 1.0f) * tx_rand + (fv * 2.0f - 1.0f) * ty_rand) * 0.5f;
+	float tilt = math::clamp(raw_tilt * vary, -1.0f, 1.0f) * bp.mask;
+
+	float base_elev = 1.0f - vary * 0.35f * (1.0f - h_rand);
+	float tile_h = math::clamp(base_elev + raw_tilt * vary * 0.12f, 0.1f, 1.0f);
+	float height = math::clamp(bp.profile * tile_h, 0.0f, 1.0f);
+
+	return {
+		.height = height,
+		.mask = math::clamp(bp.mask, 0.0f, 1.0f),
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.edge_dist = bp.edge_dist,
+		.tilt = math::clamp(tilt, -1.0f, 1.0f),
+		.local_u = math::clamp(fu, 0.0f, 1.0f),
+		.local_v = math::clamp(fv, 0.0f, 1.0f),
+	};
+}
+
+<* Shape one beveled wood plank cell with precomputed grain micro-relief into a `PatternSample`. *>
+fn PatternSample pat_shape_plank_cell(
+	int col,
+	int row,
+	int plane_id,
+	float fu,
+	float fv,
+	float ratio,
+	float gap,
+	float bevel,
+	float vary,
+	float grain_delta,
+	uint seed) @local @inline
+{
+	float du_phys = math::min(fu, 1.0f - fu) * ratio;
+	float dv = math::min(fv, 1.0f - fv);
+	PatBevelProfile bp = pat_bevel_profile(math::min(du_phys, dv), math::min(0.5f, 0.5f * ratio), gap, bevel);
+
+	float cell_id = kmath::hash3_f32(col, row, plane_id, seed + 23u);
+	float h_rand = kmath::hash3_f32(col, row, plane_id, seed + 61u);
+	float tx_rand = kmath::hash3_f32(col, row, plane_id, seed + 103u) * 2.0f - 1.0f;
+	float ty_rand = kmath::hash3_f32(col, row, plane_id, seed + 157u) * 2.0f - 1.0f;
+
+	// Planks cup and warp slightly more across their width than along their length.
+	float raw_tilt = (fu * 2.0f - 1.0f) * tx_rand * 0.35f + (fv * 2.0f - 1.0f) * ty_rand * 0.65f;
+	float tilt = math::clamp(raw_tilt * vary, -1.0f, 1.0f) * bp.mask;
+
+	float base_elev = 1.0f - vary * 0.25f * (1.0f - h_rand);
+	float plank_h = math::clamp(base_elev + raw_tilt * vary * 0.08f + grain_delta, 0.1f, 1.0f);
+	float height = math::clamp(bp.profile * plank_h, 0.0f, 1.0f);
+
+	return {
+		.height = height,
+		.mask = math::clamp(bp.mask, 0.0f, 1.0f),
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.edge_dist = bp.edge_dist,
+		.tilt = math::clamp(tilt, -1.0f, 1.0f),
+		.local_u = math::clamp(fu, 0.0f, 1.0f),
+		.local_v = math::clamp(fv, 0.0f, 1.0f),
+	};
+}
+
+<* Shape a Voronoi cell border distance and hashes into a clamped `PatternSample`. *>
+fn PatternSample pat_finish_voronoi(
+	float border,
+	float g,
+	float b,
+	float cell_id,
+	float h_var,
+	float raw_tilt,
+	Vec2f uv_off) @local @inline
+{
+	float mask = g > 1e-5f ? kmath::smoothstep_f(g * 0.5f, g, border) : 1.0f;
+	float edge_dist = math::clamp((border - g) / math::max(1.0f - g, 1e-4f), 0.0f, 1.0f);
+	float bevel_profile = b > 1e-5f ? kmath::smoothstep_f(g, g + b, border) : mask;
+
+	float tilt = math::clamp(raw_tilt * mask, -1.0f, 1.0f);
+	float dome = 0.90f + 0.10f * edge_dist;
+	float cell_h = math::clamp((0.76f + 0.20f * h_var) * dome + raw_tilt * 0.08f, 0.15f, 1.0f);
+	float height = math::clamp(bevel_profile * cell_h, 0.0f, 1.0f);
+
+	return {
+		.height = height,
+		.mask = math::clamp(mask, 0.0f, 1.0f),
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.edge_dist = edge_dist,
+		.tilt = tilt,
+		.local_u = math::clamp(0.5f + uv_off.x * 0.85f, 0.0f, 1.0f),
+		.local_v = math::clamp(0.5f + uv_off.y * 0.85f, 0.0f, 1.0f),
+	};
+}
+
+<* Band weight peaking along the chipped rims bordering a fracture crack. *>
+fn float pat_crack_lip(float border, float w) @local @inline
+{
+	return kmath::smoothstep_f(0.0f, w * 0.5f, border)
+		* (1.0f - kmath::smoothstep_f(w * 0.5f, w * 2.5f, border));
+}
+
+<* Shape a fracture crack border distance and precomputed rim roughness into a `PatternSample`. *>
+fn PatternSample pat_finish_cracks(
+	float border,
+	float w,
+	float d,
+	float lip_rough,
+	float cell_id,
+	float raw_tilt,
+	Vec2f uv_off) @local @inline
+{
+	float mask = 1.0f - kmath::smoothstep_f(0.0f, w, border);
+	float edge_dist = math::clamp(border, 0.0f, 1.0f);
+	float height = math::clamp(1.0f - d * mask + lip_rough, 0.0f, 1.0f);
+	float tilt = math::clamp(raw_tilt * (1.0f - mask), -1.0f, 1.0f);
+
+	return {
+		.height = height,
+		.mask = math::clamp(mask, 0.0f, 1.0f),
+		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
+		.edge_dist = edge_dist,
+		.tilt = tilt,
+		.local_u = math::clamp(0.5f + uv_off.x * 0.85f, 0.0f, 1.0f),
+		.local_v = math::clamp(0.5f + uv_off.y * 0.85f, 0.0f, 1.0f),
+	};
 }
 
 <* Evaluate one 2D triplanar tile slice with isotropic seam width and mitered bevels. *>
@@ -234,44 +379,9 @@ fn PatternSample pat_tile_2d(
 	// Measure horizontal border distance in row-height units so seams have uniform physical width.
 	float du_phys = math::min(fu, 1.0f - fu) * ratio;
 	float dv = math::min(fv, 1.0f - fv);
-	float d = math::min(du_phys, dv);
-	float d_max = math::min(0.5f, 0.5f * ratio);
-
-	float half_gap = math::min(gap * 0.5f, d_max * 0.9f);
-	float bevel_w = math::min(bevel, math::max(d_max - half_gap, 0.0f));
-
-	float mask = 1.0f;
-	if (half_gap > 1e-5f)
-	{
-		float aa = math::min(half_gap * 0.2f, 0.004f);
-		mask = kmath::smoothstep_f(half_gap - aa, half_gap + aa, d);
-	}
-	float profile = bevel_w > 1e-5f ? kmath::smoothstep_f(half_gap, half_gap + bevel_w, d) : mask;
-	float edge_dist = math::clamp((d - half_gap) / math::max(d_max - half_gap, 1e-5f), 0.0f, 1.0f);
-
-	float cell_id = pat_hash2_f32(col, row, plane_id, seed + 17u);
-	float h_rand = pat_hash2_f32(col, row, plane_id, seed + 53u);
-	float tx_rand = pat_hash2_f32(col, row, plane_id, seed + 97u) * 2.0f - 1.0f;
-	float ty_rand = pat_hash2_f32(col, row, plane_id, seed + 149u) * 2.0f - 1.0f;
-
-	float lu = fu * 2.0f - 1.0f;
-	float lv = fv * 2.0f - 1.0f;
-	float raw_tilt = (lu * tx_rand + lv * ty_rand) * 0.5f;
-	float tilt = math::clamp(raw_tilt * vary, -1.0f, 1.0f) * mask;
-
-	float base_elev = 1.0f - vary * 0.35f * (1.0f - h_rand);
-	float tile_h = math::clamp(base_elev + raw_tilt * vary * 0.12f, 0.1f, 1.0f);
-	float height = math::clamp(profile * tile_h, 0.0f, 1.0f);
-
-	return {
-		.height = height,
-		.mask = math::clamp(mask, 0.0f, 1.0f),
-		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
-		.edge_dist = edge_dist,
-		.tilt = math::clamp(tilt, -1.0f, 1.0f),
-		.local_u = math::clamp(fu, 0.0f, 1.0f),
-		.local_v = math::clamp(fv, 0.0f, 1.0f),
-	};
+	return pat_shape_tile_cell(
+		col, row, plane_id, fu, fv, math::min(du_phys, dv), math::min(0.5f, 0.5f * ratio),
+		gap, bevel, vary, seed);
 }
 
 <* Evaluate one 2D triplanar wood-plank slice with per-plank offset 3D wood grain. *>
@@ -295,42 +405,14 @@ fn PatternSample pat_plank_2d(
 	int col = (int)math::floor(col_coord);
 	float fu = col_coord - (float)col;
 
-	float du_phys = math::min(fu, 1.0f - fu) * ratio;
-	float dv = math::min(fv, 1.0f - fv);
-	float d = math::min(du_phys, dv);
-	float d_max = math::min(0.5f, 0.5f * ratio);
-
-	float half_gap = math::min(gap * 0.5f, d_max * 0.9f);
-	float bevel_w = math::min(bevel, math::max(d_max - half_gap, 0.0f));
-
-	float mask = 1.0f;
-	if (half_gap > 1e-5f)
-	{
-		float aa = math::min(half_gap * 0.2f, 0.004f);
-		mask = kmath::smoothstep_f(half_gap - aa, half_gap + aa, d);
-	}
-	float profile = bevel_w > 1e-5f ? kmath::smoothstep_f(half_gap, half_gap + bevel_w, d) : mask;
-	float edge_dist = math::clamp((d - half_gap) / math::max(d_max - half_gap, 1e-5f), 0.0f, 1.0f);
-
-	float cell_id = pat_hash2_f32(col, row, plane_id, seed + 23u);
-	float h_rand = pat_hash2_f32(col, row, plane_id, seed + 61u);
-	float tx_rand = pat_hash2_f32(col, row, plane_id, seed + 103u) * 2.0f - 1.0f;
-	float ty_rand = pat_hash2_f32(col, row, plane_id, seed + 157u) * 2.0f - 1.0f;
-
-	float lu = fu * 2.0f - 1.0f;
-	float lv = fv * 2.0f - 1.0f;
-	// Planks cup and warp slightly more across their width than along their length.
-	float raw_tilt = lu * tx_rand * 0.35f + lv * ty_rand * 0.65f;
-	float tilt = math::clamp(raw_tilt * vary, -1.0f, 1.0f) * mask;
-
 	float grain_delta = 0.0f;
 	if (grain > 1e-5f)
 	{
 		// Independent 3D offset per board breaks grain continuity across butt joints and seams.
 		Vec3f grain_off = {
-			pat_hash2_f32(col, row, plane_id, seed + 211u) * 37.0f,
-			pat_hash2_f32(col, row, plane_id, seed + 263u) * 37.0f,
-			pat_hash2_f32(col, row, plane_id, seed + 317u) * 37.0f,
+			kmath::hash3_f32(col, row, plane_id, seed + 211u) * 37.0f,
+			kmath::hash3_f32(col, row, plane_id, seed + 263u) * 37.0f,
+			kmath::hash3_f32(col, row, plane_id, seed + 317u) * 37.0f,
 		};
 		Vec3f gp = (Vec3f){ u * 0.8f, v * 11.0f, w_axis * 4.0f } + grain_off;
 		float ring_warp = kmath::fbm3(gp * (Vec3f){ 0.5f, 0.45f, 0.5f }, 3, seed + 401u);
@@ -340,19 +422,7 @@ fn PatternSample pat_plank_2d(
 		grain_delta = grain_signed * grain * 0.14f;
 	}
 
-	float base_elev = 1.0f - vary * 0.25f * (1.0f - h_rand);
-	float plank_h = math::clamp(base_elev + raw_tilt * vary * 0.08f + grain_delta, 0.1f, 1.0f);
-	float height = math::clamp(profile * plank_h, 0.0f, 1.0f);
-
-	return {
-		.height = height,
-		.mask = math::clamp(mask, 0.0f, 1.0f),
-		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
-		.edge_dist = edge_dist,
-		.tilt = math::clamp(tilt, -1.0f, 1.0f),
-		.local_u = math::clamp(fu, 0.0f, 1.0f),
-		.local_v = math::clamp(fv, 0.0f, 1.0f),
-	};
+	return pat_shape_plank_cell(col, row, plane_id, fu, fv, ratio, gap, bevel, vary, grain_delta, seed);
 }
 
 <* Compute one jittered vertical mortar joint position along a masonry course. *>
@@ -365,7 +435,7 @@ fn float pat_uneven_bricks_joint(
 	uint seed) @local @inline
 {
 	int key_j = cols > 0 ? kmath::wrap_period_i(j, cols) : j;
-	float jit = (pat_hash2_f32(key_j, wrow, plane_id, seed + 29u) - 0.5f) * 2.0f * max_jitter;
+	float jit = (kmath::hash3_f32(key_j, wrow, plane_id, seed + 29u) - 0.5f) * 2.0f * max_jitter;
 	return (float)j + jit;
 }
 
@@ -419,44 +489,9 @@ fn PatternSample pat_uneven_bricks_eval(
 
 	float du_phys = math::min(u_shifted - e_left, e_right - u_shifted) * eff_ratio;
 	float dv = math::min(cfv, 1.0f - cfv);
-	float d = math::min(du_phys, dv);
-	float d_max = math::min(0.5f, 0.5f * bw * eff_ratio);
-
-	float half_gap = math::min(gap * 0.5f, d_max * 0.9f);
-	float bevel_w = math::min(bevel, math::max(d_max - half_gap, 0.0f));
-
-	float mask = 1.0f;
-	if (half_gap > 1e-5f)
-	{
-		float aa = math::min(half_gap * 0.2f, 0.004f);
-		mask = kmath::smoothstep_f(half_gap - aa, half_gap + aa, d);
-	}
-	float profile = bevel_w > 1e-5f ? kmath::smoothstep_f(half_gap, half_gap + bevel_w, d) : mask;
-	float edge_dist = math::clamp((d - half_gap) / math::max(d_max - half_gap, 1e-5f), 0.0f, 1.0f);
-
-	float cell_id = pat_hash2_f32(w_brick, wrow, plane_id, seed + 17u);
-	float h_rand = pat_hash2_f32(w_brick, wrow, plane_id, seed + 53u);
-	float tx_rand = pat_hash2_f32(w_brick, wrow, plane_id, seed + 97u) * 2.0f - 1.0f;
-	float ty_rand = pat_hash2_f32(w_brick, wrow, plane_id, seed + 149u) * 2.0f - 1.0f;
-
-	float lu = fu * 2.0f - 1.0f;
-	float lv = cfv * 2.0f - 1.0f;
-	float raw_tilt = (lu * tx_rand + lv * ty_rand) * 0.5f;
-	float tilt = math::clamp(raw_tilt * vary, -1.0f, 1.0f) * mask;
-
-	float base_elev = 1.0f - vary * 0.35f * (1.0f - h_rand);
-	float tile_h = math::clamp(base_elev + raw_tilt * vary * 0.12f, 0.1f, 1.0f);
-	float height = math::clamp(profile * tile_h, 0.0f, 1.0f);
-
-	return {
-		.height = height,
-		.mask = math::clamp(mask, 0.0f, 1.0f),
-		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
-		.edge_dist = edge_dist,
-		.tilt = math::clamp(tilt, -1.0f, 1.0f),
-		.local_u = fu,
-		.local_v = cfv,
-	};
+	return pat_shape_tile_cell(
+		w_brick, wrow, plane_id, fu, cfv, math::min(du_phys, dv), math::min(0.5f, 0.5f * bw * eff_ratio),
+		gap, bevel, vary, seed);
 }
 
 <* Evaluate one non-periodic 2D triplanar slice of variable-length masonry bricks. *>
@@ -473,7 +508,7 @@ fn PatternSample pat_uneven_bricks_2d(
 {
 	int row = (int)math::floor(v);
 	float fv = v - (float)row;
-	float shift = pat_hash2_f32(row, 0, plane_id, seed + 13u);
+	float shift = kmath::hash3_f32(row, 0, plane_id, seed + 13u);
 	float u_shifted = u / ratio + shift;
 	return pat_uneven_bricks_eval(u_shifted, fv, row, plane_id, 0, ratio, max_jitter, gap, bevel, vary, seed);
 }
@@ -525,10 +560,10 @@ fn PatternSample pat_weave_2d(
 	float weft_slope = (warp_over ? -1.0f : 1.0f) * math::cos(weft_along * (float)math::PI);
 
 	// Key strand hashes along the thread's axis so each yarn has consistent ID and height.
-	float warp_id = pat_hash2_f32(wcol, 0, plane_id, seed + 17u);
-	float weft_id = pat_hash2_f32(0, wrow, plane_id, seed + 131u);
-	float warp_hvar = 1.0f - vary * 0.20f * (1.0f - pat_hash2_f32(wcol, 1, plane_id, seed + 53u));
-	float weft_hvar = 1.0f - vary * 0.20f * (1.0f - pat_hash2_f32(1, wrow, plane_id, seed + 173u));
+	float warp_id = kmath::hash3_f32(wcol, 0, plane_id, seed + 17u);
+	float weft_id = kmath::hash3_f32(0, wrow, plane_id, seed + 131u);
+	float warp_hvar = 1.0f - vary * 0.20f * (1.0f - kmath::hash3_f32(wcol, 1, plane_id, seed + 53u));
+	float weft_hvar = 1.0f - vary * 0.20f * (1.0f - kmath::hash3_f32(1, wrow, plane_id, seed + 173u));
 
 	float h_warp = warp_prof * (0.30f + 0.70f * warp_arch) * warp_hvar;
 	float h_weft = weft_prof * (0.30f + 0.70f * weft_arch) * weft_hvar;
@@ -684,7 +719,7 @@ fn PatternSample tile_grid3(
 	float v_amt = math::clamp(vary, 0.0f, 1.0f);
 
 	Vec3f p = pos * sc;
-	Vec3f w = pat_triplanar_weights(normal);
+	Vec3f w = triplanar_weights(normal);
 
 	// Y-up: side walls (±X, ±Z) both stack rows along Y so mortar courses align around corners.
 	bool has_x = w.x > 1e-5f;
@@ -728,29 +763,10 @@ fn PatternSample voronoi3(
 
 	PatVoronoiHit hit = pat_voronoi_query(pos * sc, jit, seed);
 	float border = math::max(hit.d2 - hit.d1, 0.0f);
-
-	float mask = g > 1e-5f ? kmath::smoothstep_f(g * 0.5f, g, border) : 1.0f;
-	float edge_dist = math::clamp((border - g) / math::max(1.0f - g, 1e-4f), 0.0f, 1.0f);
-	float bevel_profile = b > 1e-5f ? kmath::smoothstep_f(g, g + b, border) : mask;
-
-	float cell_id = pat_hash3_f32(hit.cell_x, hit.cell_y, hit.cell_z, seed + 199u);
-	float h_var = pat_hash3_f32(hit.cell_x, hit.cell_y, hit.cell_z, seed + 257u);
+	float cell_id = kmath::hash3_f32(hit.cell_x, hit.cell_y, hit.cell_z, seed + 199u);
+	float h_var = kmath::hash3_f32(hit.cell_x, hit.cell_y, hit.cell_z, seed + 257u);
 	float raw_tilt = pat_cell_slope(hit.cell_x, hit.cell_y, hit.cell_z, hit.offset, seed);
-	float tilt = math::clamp(raw_tilt * mask, -1.0f, 1.0f);
-
-	float dome = 0.90f + 0.10f * edge_dist;
-	float cell_h = math::clamp((0.76f + 0.20f * h_var) * dome + raw_tilt * 0.08f, 0.15f, 1.0f);
-	float height = math::clamp(bevel_profile * cell_h, 0.0f, 1.0f);
-
-	return {
-		.height = height,
-		.mask = math::clamp(mask, 0.0f, 1.0f),
-		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
-		.edge_dist = edge_dist,
-		.tilt = tilt,
-		.local_u = math::clamp(0.5f + hit.offset.x * 0.85f, 0.0f, 1.0f),
-		.local_v = math::clamp(0.5f + hit.offset.z * 0.85f, 0.0f, 1.0f),
-	};
+	return pat_finish_voronoi(border, g, b, cell_id, h_var, raw_tilt, { hit.offset.x, hit.offset.z });
 }
 
 <*
@@ -789,7 +805,7 @@ fn PatternSample planks3(
 	float gr_amt = math::clamp(grain, 0.0f, 1.0f);
 
 	Vec3f p = pos * sc;
-	Vec3f w = pat_triplanar_weights(normal);
+	Vec3f w = triplanar_weights(normal);
 
 	bool has_x = w.x > 1e-5f;
 	bool has_y = w.y > 1e-5f;
@@ -846,31 +862,14 @@ fn PatternSample cracks3(
 
 	PatVoronoiHit hit = pat_voronoi_query(p, 1.0f, seed);
 	float border = math::max(hit.d2 - hit.d1, 0.0f);
-
-	float mask = 1.0f - kmath::smoothstep_f(0.0f, w, border);
-	float edge_dist = math::clamp(border, 0.0f, 1.0f);
-
 	// Subtle micro-roughness concentrated on the chipped rims bordering each crack.
-	float lip = kmath::smoothstep_f(0.0f, w * 0.5f, border)
-		* (1.0f - kmath::smoothstep_f(w * 0.5f, w * 2.5f, border));
+	float lip = pat_crack_lip(border, w);
 	float lip_rough = lip > 1e-5f
 		? (lip * (kmath::perlin3_01(p * 6.0f, seed + 613u) - 0.5f) * d * 0.12f)
 		: 0.0f;
-	float height = math::clamp(1.0f - d * mask + lip_rough, 0.0f, 1.0f);
-
-	float cell_id = pat_hash3_f32(hit.cell_x, hit.cell_y, hit.cell_z, seed + 199u);
+	float cell_id = kmath::hash3_f32(hit.cell_x, hit.cell_y, hit.cell_z, seed + 199u);
 	float raw_tilt = pat_cell_slope(hit.cell_x, hit.cell_y, hit.cell_z, hit.offset, seed);
-	float tilt = math::clamp(raw_tilt * (1.0f - mask), -1.0f, 1.0f);
-
-	return {
-		.height = height,
-		.mask = math::clamp(mask, 0.0f, 1.0f),
-		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
-		.edge_dist = edge_dist,
-		.tilt = tilt,
-		.local_u = math::clamp(0.5f + hit.offset.x * 0.85f, 0.0f, 1.0f),
-		.local_v = math::clamp(0.5f + hit.offset.z * 0.85f, 0.0f, 1.0f),
-	};
+	return pat_finish_cracks(border, w, d, lip_rough, cell_id, raw_tilt, { hit.offset.x, hit.offset.z });
 }
 
 <*
@@ -911,7 +910,7 @@ fn PatternSample uneven_bricks3(
 	float v_amt = math::clamp(vary, 0.0f, 1.0f);
 
 	Vec3f p = pos * sc;
-	Vec3f w = pat_triplanar_weights(normal);
+	Vec3f w = triplanar_weights(normal);
 
 	bool has_x = w.x > 1e-5f;
 	bool has_y = w.y > 1e-5f;
@@ -958,7 +957,7 @@ fn PatternSample weave_grid3(
 	float v_amt = math::clamp(vary, 0.0f, 1.0f);
 
 	Vec3f p = pos * sc;
-	Vec3f w = pat_triplanar_weights(normal);
+	Vec3f w = triplanar_weights(normal);
 
 	bool has_x = w.x > 1e-5f;
 	bool has_y = w.y > 1e-5f;
@@ -1008,8 +1007,8 @@ fn PatVoronoiHit2d pat_voronoi_query_tile(float u, float v, int per, float jitte
 		{
 			int cx = ix + dx;
 			int wx = kmath::wrap_period_i(cx, per);
-			float px = (float)cx + 0.5f + (pat_hash3_f32(wx, 0, wz, seed + 11u) - 0.5f) * jitter;
-			float pz = (float)cz + 0.5f + (pat_hash3_f32(wx, 0, wz, seed + 73u) - 0.5f) * jitter;
+			float px = (float)cx + 0.5f + (kmath::hash3_f32(wx, 0, wz, seed + 11u) - 0.5f) * jitter;
+			float pz = (float)cz + 0.5f + (kmath::hash3_f32(wx, 0, wz, seed + 73u) - 0.5f) * jitter;
 			Vec2f off = { u - px, v - pz };
 			float d2 = off.dot(off);
 			if (d2 < f1_sq)
@@ -1040,8 +1039,8 @@ fn PatVoronoiHit2d pat_voronoi_query_tile(float u, float v, int per, float jitte
 fn float pat_cell_slope_2d(int wx, int wz, Vec2f offset, uint seed) @local @inline
 {
 	Vec2f dir = {
-		pat_hash3_f32(wx, 0, wz, seed + 311u) * 2.0f - 1.0f,
-		pat_hash3_f32(wx, 0, wz, seed + 409u) * 2.0f - 1.0f,
+		kmath::hash3_f32(wx, 0, wz, seed + 311u) * 2.0f - 1.0f,
+		kmath::hash3_f32(wx, 0, wz, seed + 409u) * 2.0f - 1.0f,
 	};
 	float len_sq = dir.dot(dir);
 	if (len_sq > 1e-12f)
@@ -1109,44 +1108,9 @@ fn PatternSample tile_grid_tile(
 
 	float du_phys = math::min(fu, 1.0f - fu) * eff_ratio;
 	float dv = math::min(fv, 1.0f - fv);
-	float d = math::min(du_phys, dv);
-	float d_max = math::min(0.5f, 0.5f * eff_ratio);
-
-	float half_gap = math::min(g * 0.5f, d_max * 0.9f);
-	float bevel_w = math::min(b, math::max(d_max - half_gap, 0.0f));
-
-	float mask = 1.0f;
-	if (half_gap > 1e-5f)
-	{
-		float aa = math::min(half_gap * 0.2f, 0.004f);
-		mask = kmath::smoothstep_f(half_gap - aa, half_gap + aa, d);
-	}
-	float profile = bevel_w > 1e-5f ? kmath::smoothstep_f(half_gap, half_gap + bevel_w, d) : mask;
-	float edge_dist = math::clamp((d - half_gap) / math::max(d_max - half_gap, 1e-5f), 0.0f, 1.0f);
-
-	float cell_id = pat_hash2_f32(wcol, wrow, 1, seed + 17u);
-	float h_rand = pat_hash2_f32(wcol, wrow, 1, seed + 53u);
-	float tx_rand = pat_hash2_f32(wcol, wrow, 1, seed + 97u) * 2.0f - 1.0f;
-	float ty_rand = pat_hash2_f32(wcol, wrow, 1, seed + 149u) * 2.0f - 1.0f;
-
-	float lu = fu * 2.0f - 1.0f;
-	float lv = fv * 2.0f - 1.0f;
-	float raw_tilt = (lu * tx_rand + lv * ty_rand) * 0.5f;
-	float tilt = math::clamp(raw_tilt * v_amt, -1.0f, 1.0f) * mask;
-
-	float base_elev = 1.0f - v_amt * 0.35f * (1.0f - h_rand);
-	float tile_h = math::clamp(base_elev + raw_tilt * v_amt * 0.12f, 0.1f, 1.0f);
-	float height = math::clamp(profile * tile_h, 0.0f, 1.0f);
-
-	return {
-		.height = height,
-		.mask = math::clamp(mask, 0.0f, 1.0f),
-		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
-		.edge_dist = edge_dist,
-		.tilt = math::clamp(tilt, -1.0f, 1.0f),
-		.local_u = math::clamp(fu, 0.0f, 1.0f),
-		.local_v = math::clamp(fv, 0.0f, 1.0f),
-	};
+	return pat_shape_tile_cell(
+		wcol, wrow, 1, fu, fv, math::min(du_phys, dv), math::min(0.5f, 0.5f * eff_ratio),
+		g, b, v_amt, seed);
 }
 
 <*
@@ -1179,29 +1143,10 @@ fn PatternSample voronoi_tile(
 	float v = kmath::fract_f(pos.z) * fper;
 	PatVoronoiHit2d hit = pat_voronoi_query_tile(u, v, per, jit, seed);
 	float border = math::max(hit.d2 - hit.d1, 0.0f);
-
-	float mask = g > 1e-5f ? kmath::smoothstep_f(g * 0.5f, g, border) : 1.0f;
-	float edge_dist = math::clamp((border - g) / math::max(1.0f - g, 1e-4f), 0.0f, 1.0f);
-	float bevel_profile = b > 1e-5f ? kmath::smoothstep_f(g, g + b, border) : mask;
-
-	float cell_id = pat_hash3_f32(hit.cell_x, 0, hit.cell_z, seed + 199u);
-	float h_var = pat_hash3_f32(hit.cell_x, 0, hit.cell_z, seed + 257u);
+	float cell_id = kmath::hash3_f32(hit.cell_x, 0, hit.cell_z, seed + 199u);
+	float h_var = kmath::hash3_f32(hit.cell_x, 0, hit.cell_z, seed + 257u);
 	float raw_tilt = pat_cell_slope_2d(hit.cell_x, hit.cell_z, hit.offset, seed);
-	float tilt = math::clamp(raw_tilt * mask, -1.0f, 1.0f);
-
-	float dome = 0.90f + 0.10f * edge_dist;
-	float cell_h = math::clamp((0.76f + 0.20f * h_var) * dome + raw_tilt * 0.08f, 0.15f, 1.0f);
-	float height = math::clamp(bevel_profile * cell_h, 0.0f, 1.0f);
-
-	return {
-		.height = height,
-		.mask = math::clamp(mask, 0.0f, 1.0f),
-		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
-		.edge_dist = edge_dist,
-		.tilt = tilt,
-		.local_u = math::clamp(0.5f + hit.offset.x * 0.85f, 0.0f, 1.0f),
-		.local_v = math::clamp(0.5f + hit.offset.y * 0.85f, 0.0f, 1.0f),
-	};
+	return pat_finish_voronoi(border, g, b, cell_id, h_var, raw_tilt, hit.offset);
 }
 
 <*
@@ -1259,41 +1204,14 @@ fn PatternSample planks_tile(
 	float fu = col_coord - (float)col;
 	int wcol = kmath::wrap_period_i(col, cols);
 
-	float du_phys = math::min(fu, 1.0f - fu) * eff_ratio;
-	float dv = math::min(fv, 1.0f - fv);
-	float d = math::min(du_phys, dv);
-	float d_max = math::min(0.5f, 0.5f * eff_ratio);
-
-	float half_gap = math::min(g * 0.5f, d_max * 0.9f);
-	float bevel_w = math::min(b, math::max(d_max - half_gap, 0.0f));
-
-	float mask = 1.0f;
-	if (half_gap > 1e-5f)
-	{
-		float aa = math::min(half_gap * 0.2f, 0.004f);
-		mask = kmath::smoothstep_f(half_gap - aa, half_gap + aa, d);
-	}
-	float profile = bevel_w > 1e-5f ? kmath::smoothstep_f(half_gap, half_gap + bevel_w, d) : mask;
-	float edge_dist = math::clamp((d - half_gap) / math::max(d_max - half_gap, 1e-5f), 0.0f, 1.0f);
-
-	float cell_id = pat_hash2_f32(wcol, wrow, 1, seed + 23u);
-	float h_rand = pat_hash2_f32(wcol, wrow, 1, seed + 61u);
-	float tx_rand = pat_hash2_f32(wcol, wrow, 1, seed + 103u) * 2.0f - 1.0f;
-	float ty_rand = pat_hash2_f32(wcol, wrow, 1, seed + 157u) * 2.0f - 1.0f;
-
-	float lu = fu * 2.0f - 1.0f;
-	float lv = fv * 2.0f - 1.0f;
-	float raw_tilt = lu * tx_rand * 0.35f + lv * ty_rand * 0.65f;
-	float tilt = math::clamp(raw_tilt * v_amt, -1.0f, 1.0f) * mask;
-
 	float grain_delta = 0.0f;
 	if (gr_amt > 1e-5f)
 	{
 		// Per-board phase offset breaks grain continuity across joints while staying periodic along X.
 		Vec3f grain_off = {
-			pat_hash2_f32(wcol, wrow, 1, seed + 211u),
-			pat_hash2_f32(wcol, wrow, 1, seed + 263u),
-			pat_hash2_f32(wcol, wrow, 1, seed + 317u),
+			kmath::hash3_f32(wcol, wrow, 1, seed + 211u),
+			kmath::hash3_f32(wcol, wrow, 1, seed + 263u),
+			kmath::hash3_f32(wcol, wrow, 1, seed + 317u),
 		};
 		Vec3f gp = { ux + grain_off.x, pos.y + grain_off.y, uz + grain_off.z };
 		float gx_ring = (float)math::clamp(cols, 1, 256);
@@ -1308,19 +1226,7 @@ fn PatternSample planks_tile(
 		grain_delta = grain_signed * gr_amt * 0.14f;
 	}
 
-	float base_elev = 1.0f - v_amt * 0.25f * (1.0f - h_rand);
-	float plank_h = math::clamp(base_elev + raw_tilt * v_amt * 0.08f + grain_delta, 0.1f, 1.0f);
-	float height = math::clamp(profile * plank_h, 0.0f, 1.0f);
-
-	return {
-		.height = height,
-		.mask = math::clamp(mask, 0.0f, 1.0f),
-		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
-		.edge_dist = edge_dist,
-		.tilt = math::clamp(tilt, -1.0f, 1.0f),
-		.local_u = math::clamp(fu, 0.0f, 1.0f),
-		.local_v = math::clamp(fv, 0.0f, 1.0f),
-	};
+	return pat_shape_plank_cell(wcol, wrow, 1, fu, fv, eff_ratio, g, b, v_amt, grain_delta, seed);
 }
 
 <*
@@ -1366,30 +1272,13 @@ fn PatternSample cracks_tile(
 	float v = kmath::fract_f(wp.z) * fper;
 	PatVoronoiHit2d hit = pat_voronoi_query_tile(u, v, per, 1.0f, seed);
 	float border = math::max(hit.d2 - hit.d1, 0.0f);
-
-	float mask = 1.0f - kmath::smoothstep_f(0.0f, w, border);
-	float edge_dist = math::clamp(border, 0.0f, 1.0f);
-
-	float lip = kmath::smoothstep_f(0.0f, w * 0.5f, border)
-		* (1.0f - kmath::smoothstep_f(w * 0.5f, w * 2.5f, border));
+	float lip = pat_crack_lip(border, w);
 	float lip_rough = lip > 1e-5f
 		? (lip * (kmath::perlin3_01_tile(wp, fper * 6.0f, seed + 613u) - 0.5f) * d * 0.12f)
 		: 0.0f;
-	float height = math::clamp(1.0f - d * mask + lip_rough, 0.0f, 1.0f);
-
-	float cell_id = pat_hash3_f32(hit.cell_x, 0, hit.cell_z, seed + 199u);
+	float cell_id = kmath::hash3_f32(hit.cell_x, 0, hit.cell_z, seed + 199u);
 	float raw_tilt = pat_cell_slope_2d(hit.cell_x, hit.cell_z, hit.offset, seed);
-	float tilt = math::clamp(raw_tilt * (1.0f - mask), -1.0f, 1.0f);
-
-	return {
-		.height = height,
-		.mask = math::clamp(mask, 0.0f, 1.0f),
-		.cell_id = math::clamp(cell_id, 0.0f, 1.0f),
-		.edge_dist = edge_dist,
-		.tilt = tilt,
-		.local_u = math::clamp(0.5f + hit.offset.x * 0.85f, 0.0f, 1.0f),
-		.local_v = math::clamp(0.5f + hit.offset.y * 0.85f, 0.0f, 1.0f),
-	};
+	return pat_finish_cracks(border, w, d, lip_rough, cell_id, raw_tilt, hit.offset);
 }
 
 <*
@@ -1443,7 +1332,7 @@ fn PatternSample uneven_bricks_tile(
 	float fv = v_scaled - (float)row;
 	int wrow = kmath::wrap_period_i(row, rows);
 
-	float shift = pat_hash2_f32(wrow, 0, 1, seed + 13u);
+	float shift = kmath::hash3_f32(wrow, 0, 1, seed + 13u);
 	float u_raw = ux * fcols + shift;
 	float u_shifted = u_raw - math::floor(u_raw / fcols) * fcols;
 	if (u_shifted < 0.0f || u_shifted >= fcols) u_shifted = 0.0f;
@@ -1503,7 +1392,7 @@ fn PatternSample weave_grid_tile(
  Matching is ASCII case-insensitive and supports `"aluminum"`/`"aluminium"` and
  `"chrome"`/`"chromium"`.
 
- @param name : "Canonical metal name (e.g. `\"gold\"`, `\"copper\"`, `\"steel\"`)"
+ @param [in] name : "Canonical metal name (e.g. `\"gold\"`, `\"copper\"`, `\"steel\"`)"
 
  @return "Display sRGB RGBA `F0` color in `[0, 1]` with `a = 1.0`"
  @return? UNKNOWN_METAL_F0

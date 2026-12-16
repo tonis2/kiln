@@ -100,7 +100,6 @@ fn void test_preset_parsing_and_metadata()
 		String id = kind.id();
 		test::gt(id.len, (sz)0);
 		test::gt(kind.summary().len, (sz)0);
-		test::eq(tex::preset_description(kind), kind.summary());
 		PresetKind parsed = tex::parse_preset(id)!!;
 		test::eq(parsed, kind);
 	}

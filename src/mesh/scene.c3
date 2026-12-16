@@ -229,8 +229,12 @@ fn SceneGroup SceneGroup.clone(&self, Allocator allocator)
 					.mesh = c.mesh.clone(allocator),
 				});
 			case GROUP:
-				SceneGroup* sub_copy = alloc::new(allocator, SceneGroup);
-				*sub_copy = c.group.clone(allocator);
+				SceneGroup* sub_copy = null;
+				if (c.group != null)
+				{
+					sub_copy = alloc::new(allocator, SceneGroup);
+					*sub_copy = c.group.clone(allocator);
+				}
 				copy.children.push({
 					.name = c.name.copy(allocator),
 					.kind = GROUP,
@@ -653,18 +657,21 @@ fn MaterialDef Scene.material_of(&self, MatId id)
 *>
 fn void Scene.set_part(&self, String name, PolyMesh mesh, bool hidden = false)
 {
-	(void)self.remove_group(name);
-	if (try idx = self.part_map[name])
+	// Copy `name` up front so removing a same-named group or freeing `last_part` cannot invalidate it.
+	String owned = name.copy(self.allocator);
+	(void)self.remove_group(owned);
+	if (try idx = self.part_map[owned])
 	{
 		self.parts[idx].mesh.free();
 		self.parts[idx].clear_bake_source();
 		self.parts[idx].mesh = mesh;
 		self.parts[idx].hidden = hidden;
+		alloc::free(self.allocator, owned);
+		owned = self.parts[idx].name;
 	}
 	else
 	{
 		sz idx = self.parts.len();
-		String owned = name.copy(self.allocator);
 		self.parts.push({
 			.name = owned,
 			.mesh = mesh,
@@ -679,8 +686,13 @@ fn void Scene.set_part(&self, String name, PolyMesh mesh, bool hidden = false)
 
 	if (!hidden)
 	{
+		String next_last = owned.copy(self.allocator);
 		if (self.last_part.len > 0) alloc::free(self.allocator, self.last_part);
-		self.last_part = name.copy(self.allocator);
+		self.last_part = next_last;
+	}
+	else if (self.last_part == owned)
+	{
+		scene_refresh_last_part(self);
 	}
 }
 
@@ -705,9 +717,8 @@ fn ScenePart*? Scene.find_part(&self, String name)
 *>
 fn bool Scene.remove_part(&self, String name)
 {
-	sz? maybe_idx = self.part_map[name];
-	if (catch maybe_idx) return false;
-	sz idx = maybe_idx;
+	sz? idx = self.part_map[name];
+	if (catch idx) return false;
 
 	bool was_last = self.last_part == name;
 	(void)self.part_map.remove(name);
@@ -813,19 +824,19 @@ fn void scene_refresh_last_part(Scene* self) @local
 {
 	if (self.last_part.len > 0) alloc::free(self.allocator, self.last_part);
 	self.last_part = "";
-	for (sz i = self.groups.len() - 1; i >= 0; i--)
+	foreach_r (&g : self.groups)
 	{
-		if (!self.groups[i].hidden)
+		if (!g.hidden)
 		{
-			self.last_part = self.groups[i].name.copy(self.allocator);
+			self.last_part = g.name.copy(self.allocator);
 			return;
 		}
 	}
-	for (sz i = self.parts.len() - 1; i >= 0; i--)
+	foreach_r (&p : self.parts)
 	{
-		if (!self.parts[i].hidden)
+		if (!p.hidden)
 		{
-			self.last_part = self.parts[i].name.copy(self.allocator);
+			self.last_part = p.name.copy(self.allocator);
 			return;
 		}
 	}
@@ -842,25 +853,33 @@ fn void scene_refresh_last_part(Scene* self) @local
 *>
 fn void Scene.set_group(&self, String name, SceneGroup group, bool hidden = false)
 {
-	(void)self.remove_part(name);
-	if (try idx = self.group_map[name])
+	// Copy `name` up front so removing a same-named part or freeing `last_part` cannot invalidate it.
+	String owned = name.copy(self.allocator);
+	(void)self.remove_part(owned);
+	if (try idx = self.group_map[owned])
 	{
 		self.groups[idx].group.free();
 		self.groups[idx].group = group;
 		self.groups[idx].hidden = hidden;
+		alloc::free(self.allocator, owned);
+		owned = self.groups[idx].name;
 	}
 	else
 	{
 		sz idx = self.groups.len();
-		String owned = name.copy(self.allocator);
 		self.groups.push({ .name = owned, .group = group, .hidden = hidden });
 		self.group_map[owned] = idx;
 	}
 
 	if (!hidden)
 	{
+		String next_last = owned.copy(self.allocator);
 		if (self.last_part.len > 0) alloc::free(self.allocator, self.last_part);
-		self.last_part = name.copy(self.allocator);
+		self.last_part = next_last;
+	}
+	else if (self.last_part == owned)
+	{
+		scene_refresh_last_part(self);
 	}
 }
 
@@ -889,9 +908,8 @@ fn SceneNamedGroup*? Scene.find_group(&self, String name)
 *>
 fn bool Scene.remove_group(&self, String name)
 {
-	sz? maybe_idx = self.group_map[name];
-	if (catch maybe_idx) return false;
-	sz idx = maybe_idx;
+	sz? idx = self.group_map[name];
+	if (catch idx) return false;
 
 	bool was_last = self.last_part == name;
 	(void)self.group_map.remove(name);

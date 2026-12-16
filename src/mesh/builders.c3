@@ -48,12 +48,7 @@ struct TubeStation
 *>
 fn LoftCapMode? parse_loft_cap_mode(String name) => @pool()
 {
-	char[] lower = alloc::new_array(tmem, char, name.len);
-	foreach (i, ch : name)
-	{
-		lower[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
-	}
-	switch ((String)lower)
+	switch (name.to_lower_tcopy())
 	{
 		case "flat":  return FLAT;
 		case "dome":  return DOME;
@@ -119,24 +114,6 @@ fn bool lift2d_flips_handedness(Axis axis) @local @inline
 		case X: return true;
 		case Z: return false;
 	}
-}
-
-fn double mesh_signed_volume(PolyMesh* m) @local
-{
-	double vol6 = 0.0;
-	for (sz fi = 0; fi < m.faces.len(); fi++)
-	{
-		uint[] loop = m.face_indices(fi);
-		if (loop.len < 3) continue;
-		Vec3d v0 = m.verts[loop[0]];
-		for (sz k = 1; k + 1 < loop.len; k++)
-		{
-			Vec3d v1 = m.verts[loop[k]];
-			Vec3d v2 = m.verts[loop[k + 1]];
-			vol6 += v0.dot(v1.cross(v2));
-		}
-	}
-	return vol6 / 6.0;
 }
 
 // Twice the signed 2D shoelace area; positive is CCW in `(x, y)`.
@@ -317,6 +294,36 @@ fn void splice_hole_indexed(IndexedPt2[] outer, sz* outer_count, IndexedPt2[] ho
 	insert_pt2(outer, outer_count, at + m + 1, bridge_outer);
 }
 
+struct BridgeCrossing @local
+{
+	sz edge_at;
+	double x;
+}
+
+// Upward edges (`b.y > a.y`) have polygon interior on their `-x` side, facing the `+x` ray from `m`.
+fn BridgeCrossing? find_rightward_crossing(IndexedPt2[] outer, Vec2d m) @local
+{
+	sz n = outer.len;
+	sz edge_at = -1;
+	double crossing_x = double::max;
+	for (sz i = 0; i < n; i++)
+	{
+		Vec2d a = outer[i].p;
+		Vec2d b = outer[(i + 1) % n].p;
+		if (b.y <= a.y || m.y < a.y || m.y > b.y) continue;
+		double t = (m.y - a.y) / (b.y - a.y);
+		double ix = a.x + t * (b.x - a.x);
+		if (ix <= m.x + BUILDER_EPS) continue;
+		if (edge_at < 0 || ix < crossing_x - BUILDER_EPS)
+		{
+			edge_at = i;
+			crossing_x = ix;
+		}
+	}
+	if (edge_at < 0) return NOT_FOUND~;
+	return { .edge_at = edge_at, .x = crossing_x };
+}
+
 // Bridge one CW hole into the CCW working ring using rightward ray visibility and wedge disambiguation.
 fn void bridge_hole_indexed(IndexedPt2[] outer, sz* outer_count, IndexedPt2[] hole) @local
 {
@@ -330,31 +337,10 @@ fn void bridge_hole_indexed(IndexedPt2[] outer, sz* outer_count, IndexedPt2[] ho
 		}
 	}
 	Vec2d m = hole[start].p;
-
 	sz n = *outer_count;
-	bool found = false;
-	sz edge_at = 0;
-	double crossing_x = 0.0;
 
-	// Upward edges (b.y > a.y) have polygon interior on their -x (left) side, facing the +x ray from m.
-	for (sz i = 0; i < n; i++)
-	{
-		Vec2d a = outer[i].p;
-		Vec2d b = outer[(i + 1) % n].p;
-		if (b.y <= a.y) continue;
-		if (m.y < a.y || m.y > b.y) continue;
-		double t = (m.y - a.y) / (b.y - a.y);
-		double ix = a.x + t * (b.x - a.x);
-		if (ix <= m.x + BUILDER_EPS) continue;
-		if (!found || ix < crossing_x - BUILDER_EPS)
-		{
-			found = true;
-			crossing_x = ix;
-			edge_at = i;
-		}
-	}
-
-	if (!found)
+	BridgeCrossing? cross_opt = find_rightward_crossing(outer[:n], m);
+	if (catch cross_opt)
 	{
 		sz nearest = 0;
 		double best_d = (outer[0].p - m).length_sq();
@@ -370,12 +356,13 @@ fn void bridge_hole_indexed(IndexedPt2[] outer, sz* outer_count, IndexedPt2[] ho
 		splice_hole_indexed(outer, outer_count, hole, start, nearest);
 		return;
 	}
+	BridgeCrossing cross = cross_opt;
 
-	sz idx_a = edge_at;
-	sz idx_b = (edge_at + 1) % n;
+	sz idx_a = cross.edge_at;
+	sz idx_b = (cross.edge_at + 1) % n;
 	Vec2d edge_a = outer[idx_a].p;
 	Vec2d edge_b = outer[idx_b].p;
-	Vec2d crossing = { crossing_x, m.y };
+	Vec2d crossing = { cross.x, m.y };
 
 	// Pick the endpoint with x >= crossing_x so triangle (m, crossing, P) stays strictly in x >= m.x.
 	sz idx_p;
@@ -447,55 +434,90 @@ fn void bridge_hole_indexed(IndexedPt2[] outer, sz* outer_count, IndexedPt2[] ho
 	splice_hole_indexed(outer, outer_count, hole, start, visible);
 }
 
+// Collapse adjacent duplicate IDs and zero-area bridge hairpins (`prev.id == next.id`).
+fn void simplify_ear_ring(IndexedPt2[] pts, sz* count) @local
+{
+	while (*count >= 3)
+	{
+		sz n = *count;
+		bool changed = false;
+		for (sz i = 0; i < n; i++)
+		{
+			sz next = (i + 1) % n;
+			if (pts[i].id == pts[next].id)
+			{
+				remove_pt2(pts, count, next);
+				changed = true;
+				break;
+			}
+		}
+		if (changed) continue;
+		if (n < 4) break;
+
+		for (sz i = 0; i < n; i++)
+		{
+			sz prev = (i + n - 1) % n;
+			sz next = (i + 1) % n;
+			if (pts[prev].id != pts[next].id) continue;
+			sz hi = next > i ? next : i;
+			sz lo = next > i ? i : next;
+			remove_pt2(pts, count, hi);
+			remove_pt2(pts, count, lo);
+			changed = true;
+			break;
+		}
+		if (!changed) break;
+	}
+}
+
+fn bool ear_contains_other_vertex(IndexedPt2[] pts, sz m, sz prev, sz cur, sz next) @local
+{
+	IndexedPt2 a = pts[prev];
+	IndexedPt2 b = pts[cur];
+	IndexedPt2 c = pts[next];
+	for (sz j = 0; j < m; j++)
+	{
+		if (j == prev || j == cur || j == next) continue;
+		IndexedPt2 v = pts[j];
+		if (v.id == a.id || v.id == b.id || v.id == c.id) continue;
+		if (points_coincide_2d(v.p, a.p) || points_coincide_2d(v.p, b.p) || points_coincide_2d(v.p, c.p)) continue;
+		if (point_in_triangle_2d(v.p, a.p, b.p, c.p)) return true;
+	}
+	return false;
+}
+
+fn sz find_next_ear(IndexedPt2[] pts, sz m) @local
+{
+	sz fallback = m;
+	double fallback_area2 = 0.0;
+	for (sz i = 0; i < m; i++)
+	{
+		sz prev = (i + m - 1) % m;
+		sz next = (i + 1) % m;
+		double cross = (pts[i].p - pts[prev].p).cross(pts[next].p - pts[i].p);
+		if (cross <= EAR_MIN_AREA2) continue;
+		if (!ear_contains_other_vertex(pts, m, prev, i, next)) return i;
+		if (fallback == m || cross < fallback_area2)
+		{
+			fallback = i;
+			fallback_area2 = cross;
+		}
+	}
+	return fallback != m ? fallback : 0;
+}
+
 // Ear-clip a CCW simple indexed polygon (possibly containing bridged slits) into `out_tris`.
 fn void ear_clip_indexed(List {uint[3]}* out_tris, IndexedPt2[] ring) @local
 {
 	if (ring.len < 3) return;
 
 	IndexedPt2[] pts = alloc::new_array(tmem, IndexedPt2, ring.len);
-	for (sz i = 0; i < ring.len; i++) pts[i] = ring[i];
+	pts[..] = ring[..];
 	sz count = ring.len;
 
 	while (count >= 3)
 	{
-		// Collapse adjacent duplicate IDs and zero-area bridge hairpins (prev.id == next.id).
-		bool simplified = true;
-		while (simplified && count >= 3)
-		{
-			simplified = false;
-			for (sz i = 0; i < count; i++)
-			{
-				sz next = (i + 1) % count;
-				if (pts[i].id == pts[next].id)
-				{
-					remove_pt2(pts, &count, next);
-					simplified = true;
-					break;
-				}
-			}
-			if (simplified || count < 4) continue;
-			for (sz i = 0; i < count; i++)
-			{
-				sz prev = (i + count - 1) % count;
-				sz next = (i + 1) % count;
-				if (pts[prev].id == pts[next].id)
-				{
-					if (next > i)
-					{
-						remove_pt2(pts, &count, next);
-						remove_pt2(pts, &count, i);
-					}
-					else
-					{
-						remove_pt2(pts, &count, i);
-						remove_pt2(pts, &count, next);
-					}
-					simplified = true;
-					break;
-				}
-			}
-		}
-
+		simplify_ear_ring(pts, &count);
 		if (count < 3) break;
 		if (count == 3)
 		{
@@ -511,49 +533,7 @@ fn void ear_clip_indexed(List {uint[3]}* out_tris, IndexedPt2[] ring) @local
 		}
 
 		sz m = count;
-		sz chosen = m;
-		sz fallback = m;
-		double fallback_area2 = 0.0;
-
-		for (sz i = 0; i < m; i++)
-		{
-			sz prev = (i + m - 1) % m;
-			sz next = (i + 1) % m;
-			IndexedPt2 a = pts[prev];
-			IndexedPt2 b = pts[i];
-			IndexedPt2 c = pts[next];
-			double cross = (b.p - a.p).cross(c.p - b.p);
-			if (cross <= EAR_MIN_AREA2) continue;
-
-			bool empty = true;
-			for (sz j = 0; j < m; j++)
-			{
-				if (j == prev || j == i || j == next) continue;
-				IndexedPt2 v = pts[j];
-				if (v.id == a.id || v.id == b.id || v.id == c.id) continue;
-				if (points_coincide_2d(v.p, a.p) || points_coincide_2d(v.p, b.p) || points_coincide_2d(v.p, c.p)) continue;
-				if (point_in_triangle_2d(v.p, a.p, b.p, c.p))
-				{
-					empty = false;
-					break;
-				}
-			}
-
-			if (empty)
-			{
-				chosen = i;
-				break;
-			}
-
-			if (fallback == m || cross < fallback_area2)
-			{
-				fallback = i;
-				fallback_area2 = cross;
-			}
-		}
-
-		if (chosen == m) chosen = fallback != m ? fallback : 0;
-
+		sz chosen = find_next_ear(pts, m);
 		sz prev = (chosen + m - 1) % m;
 		sz next = (chosen + 1) % m;
 		IndexedPt2 a = pts[prev];
@@ -704,32 +684,141 @@ fn List {Vec3d}? eval_bezier(Vec3d[] control_pts, int segs = 24, Allocator alloc
 	return out;
 }
 
-// Centripetal (alpha = 0.5) Catmull-Rom evaluation between `p1` and `p2` at local `u` in `[0, 1]`.
-fn Vec3d eval_catmull_rom_centripetal(Vec3d p0, Vec3d p1, Vec3d p2, Vec3d p3, double u) @local
+<*
+ Sample centripetal Catmull-Rom spline over `pts` at global span coordinate `s` in `[0, num_spans]`.
+
+ @param [in] pts : "Control points (`pts.len >= 2`)"
+ @param num_spans : "Span count (`pts.len` when closed, `pts.len - 1` when open)"
+ @param closed : "True to wrap control points cyclically; false reflects phantom endpoints"
+ @param s : "Global parameter along `[0, num_spans]`"
+
+ @return "Interpolated 3D point"
+*>
+fn Vec3d sample_catmull_rom_at(Vec3d[] pts, sz num_spans, bool closed, double s) @private
 {
-	double dist12 = (p2 - p1).length();
-	if (dist12 <= 1e-15) return p1;
+	sz n = pts.len;
+	sz span = (sz)math::floor(s);
+	double u = s - (double)span;
+	if (closed)
+	{
+		span = span % num_spans;
+	}
+	else if (span >= num_spans)
+	{
+		span = num_spans - 1;
+		u = 1.0;
+	}
 
-	double d12 = math::sqrt(dist12);
-	double dist01 = (p1 - p0).length();
-	double dist23 = (p3 - p2).length();
-	double d01 = dist01 > 1e-15 ? math::sqrt(dist01) : d12;
-	double d23 = dist23 > 1e-15 ? math::sqrt(dist23) : d12;
+	Vec3d p0;
+	Vec3d p1;
+	Vec3d p2;
+	Vec3d p3;
+	if (closed)
+	{
+		p0 = pts[(span + n - 1) % n];
+		p1 = pts[span];
+		p2 = pts[(span + 1) % n];
+		p3 = pts[(span + 2) % n];
+	}
+	else
+	{
+		p1 = pts[span];
+		p2 = pts[span + 1];
+		p0 = span == 0 ? (p1 + (p1 - p2)) : pts[span - 1];
+		p3 = (span + 2 >= n) ? (p2 + (p2 - p1)) : pts[span + 2];
+	}
+	return kmath::catmull_rom_centripetal(p0, p1, p2, p3, u);
+}
 
-	double t0 = 0.0;
-	double t1 = d01;
-	double t2 = t1 + d12;
-	double t3 = t2 + d23;
-	double t = t1 + u * d12;
+<*
+ Uniformly resample an open or closed 3D polyline by arc length into `tmem`.
+ Must be called inside an active `@pool()`.
 
-	Vec3d a1 = p0 * ((t1 - t) / (t1 - t0)) + p1 * ((t - t0) / (t1 - t0));
-	Vec3d a2 = p1 * ((t2 - t) / (t2 - t1)) + p2 * ((t - t1) / (t2 - t1));
-	Vec3d a3 = p2 * ((t3 - t) / (t3 - t2)) + p3 * ((t - t2) / (t3 - t2));
+ @param [in] dense : "Input polyline (`>= 2` open, `>= 3` closed)"
+ @param target_segs : "Target segment count (`> 0`); emits `target_segs` (closed) or `target_segs + 1` (open) points"
+ @param closed : "True when `dense` wraps from last point back to `dense[0]`"
+ @param min_len : "Minimum total arc length required (default `1e-15`)"
+ @require dense.len >= 2 : "Polyline needs at least 2 points"
+ @require target_segs > 0 : "Target segment count must be positive"
 
-	Vec3d b1 = a1 * ((t2 - t) / (t2 - t0)) + a2 * ((t - t0) / (t2 - t0));
-	Vec3d b2 = a2 * ((t3 - t) / (t3 - t1)) + a3 * ((t - t1) / (t3 - t1));
+ @return "Resampled 3D stations backed by `tmem`"
+ @return? INVALID_BUILDER_ARGS
+*>
+fn Vec3d[]? resample_polyline_arclen(
+	Vec3d[] dense,
+	sz target_segs,
+	bool closed,
+	double min_len = 1e-15) @private
+{
+	sz dense_n = dense.len;
+	sz dense_segs = closed ? dense_n : (dense_n - 1);
+	double[] cum = alloc::new_array(tmem, double, dense_segs + 1);
+	cum[0] = 0.0;
+	for (sz k = 0; k < dense_segs; k++)
+	{
+		Vec3d nxt = dense[(k + 1) % dense_n];
+		cum[k + 1] = cum[k] + (nxt - dense[k]).length();
+	}
+	double total_len = cum[dense_segs];
+	if (total_len <= min_len) return INVALID_BUILDER_ARGS~;
 
-	return b1 * ((t2 - t) / (t2 - t1)) + b2 * ((t - t1) / (t2 - t1));
+	sz out_count = closed ? target_segs : (target_segs + 1);
+	Vec3d[] out = alloc::new_array(tmem, Vec3d, out_count);
+	out[0] = dense[0];
+	if (!closed) out[target_segs] = dense[dense_n - 1];
+
+	sz seg = 0;
+	sz end_idx = closed ? out_count : target_segs;
+	for (sz i = 1; i < end_idx; i++)
+	{
+		double s = total_len * ((double)i / (double)target_segs);
+		while (seg + 1 < dense_segs && cum[seg + 1] < s) seg++;
+		double seg_len = cum[seg + 1] - cum[seg];
+		double t = seg_len > 1e-15 ? (s - cum[seg]) / seg_len : 0.0;
+		Vec3d a = dense[seg];
+		Vec3d b = dense[(seg + 1) % dense_n];
+		out[i] = a * (1.0 - t) + b * t;
+	}
+	return out;
+}
+
+<*
+ Evaluate a centripetal Catmull-Rom spline densely and resample it uniformly by arc length in `tmem`.
+ Must be called inside an active `@pool()`.
+
+ @param [in] pts : "Control points (`>= 2` open, `>= 3` closed)"
+ @param target_segs : "Target segment count (`> 0`)"
+ @param closed : "True for a closed periodic spline"
+ @param max_dense_segs : "Optional cap on dense evaluation segments (`0` = uncapped)"
+ @require pts.len >= 2 : "Spline needs at least 2 control points"
+ @require target_segs > 0 : "Target segment count must be positive"
+
+ @return "Arc-length resampled spline stations backed by `tmem`"
+ @return? INVALID_BUILDER_ARGS
+*>
+fn Vec3d[]? resample_catmull_rom_arclen(
+	Vec3d[] pts,
+	sz target_segs,
+	bool closed,
+	sz max_dense_segs = 0) @private
+{
+	sz n = pts.len;
+	sz num_spans = closed ? n : (n - 1);
+	sz dense_segs = math::max(target_segs * 4, num_spans * 8);
+	if (max_dense_segs > 0 && dense_segs > max_dense_segs) dense_segs = max_dense_segs;
+
+	sz dense_n = closed ? dense_segs : (dense_segs + 1);
+	Vec3d[] dense = alloc::new_array(tmem, Vec3d, dense_n);
+	dense[0] = pts[0];
+	if (!closed) dense[dense_segs] = pts[n - 1];
+
+	sz loop_end = closed ? dense_n : dense_segs;
+	for (sz k = 1; k < loop_end; k++)
+	{
+		double s = ((double)k / (double)dense_segs) * (double)num_spans;
+		dense[k] = sample_catmull_rom_at(pts, num_spans, closed, s);
+	}
+	return resample_polyline_arclen(dense, target_segs, closed);
 }
 
 <*
@@ -782,41 +871,8 @@ fn List {Vec3d}? eval_spline(Vec3d[] control_pts, int segs = 24, bool closed = f
 			out.push(pts[n - 1]);
 			continue;
 		}
-
 		double s = ((double)i / (double)segs) * (double)num_spans;
-		sz span = (sz)math::floor(s);
-		double u = s - (double)span;
-		if (closed)
-		{
-			span = span % num_spans;
-		}
-		else if (span >= num_spans)
-		{
-			span = num_spans - 1;
-			u = 1.0;
-		}
-
-		Vec3d p0;
-		Vec3d p1;
-		Vec3d p2;
-		Vec3d p3;
-
-		if (closed)
-		{
-			p0 = pts[(span + n - 1) % n];
-			p1 = pts[span];
-			p2 = pts[(span + 1) % n];
-			p3 = pts[(span + 2) % n];
-		}
-		else
-		{
-			p1 = pts[span];
-			p2 = pts[span + 1];
-			p0 = span == 0 ? (p1 + (p1 - p2)) : pts[span - 1];
-			p3 = (span + 2 >= n) ? (p2 + (p2 - p1)) : pts[span + 2];
-		}
-
-		out.push(eval_catmull_rom_centripetal(p0, p1, p2, p3, u));
+		out.push(sample_catmull_rom_at(pts, num_spans, closed, s));
 	}
 
 	return out;
@@ -899,7 +955,7 @@ fn PolyMesh? build_extrude2d(
 
 	PolyMesh out;
 	out.init(allocator);
-	defer (catch err) out.free();
+	defer catch out.free();
 
 	out.verts.reserve(total_2d * 2);
 	out.faces.reserve(cap_tris.len() * 2 + total_2d);
@@ -976,7 +1032,7 @@ fn PolyMesh? build_extrude2d(
 		}
 	}
 
-	if (mesh_signed_volume(&out) <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
+	if (out.signed_volume() <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
 	return out;
 }
 
@@ -1076,7 +1132,7 @@ fn PolyMesh? build_lathe(
 
 	PolyMesh out;
 	out.init(allocator);
-	defer (catch err) out.free();
+	defer catch out.free();
 
 	int ring_cols = full_revolve ? segs : (segs + 1);
 	uint[] vert_base = alloc::new_array(tmem, uint, m);
@@ -1171,7 +1227,7 @@ fn PolyMesh? build_lathe(
 		}
 	}
 
-	double vol = mesh_signed_volume(&out);
+	double vol = out.signed_volume();
 	if (math::abs(vol) <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
 	if (vol < 0.0) out.flip_winding();
 
@@ -1181,33 +1237,16 @@ fn PolyMesh? build_lathe(
 // Resample a closed 3D ring uniformly by arc length to `target_n` points.
 fn Vec3d[]? resample_ring_3d(Vec3d[] ring, sz target_n) @local
 {
-	sz k = ring.len;
-	double[] cum = alloc::new_array(tmem, double, k + 1);
-	cum[0] = 0.0;
-	for (sz i = 0; i < k; i++)
+	if (ring.len == target_n)
 	{
-		cum[i + 1] = cum[i] + (ring[(i + 1) % k] - ring[i]).length();
-	}
-	double perimeter = cum[k];
-	if (perimeter <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
-
-	Vec3d[] out = alloc::new_array(tmem, Vec3d, target_n);
-	if (k == target_n)
-	{
-		for (sz i = 0; i < k; i++) out[i] = ring[i];
+		double perimeter = 0.0;
+		for (sz i = 0; i < ring.len; i++) perimeter += (ring[(i + 1) % ring.len] - ring[i]).length();
+		if (perimeter <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
+		Vec3d[] out = alloc::new_array(tmem, Vec3d, ring.len);
+		out[..] = ring[..];
 		return out;
 	}
-
-	sz seg = 0;
-	for (sz j = 0; j < target_n; j++)
-	{
-		double s = perimeter * (double)j / (double)target_n;
-		while (seg + 1 < k && cum[seg + 1] < s) seg++;
-		double seg_len = cum[seg + 1] - cum[seg];
-		double t = seg_len > 1e-15 ? (s - cum[seg]) / seg_len : 0.0;
-		out[j] = ring[seg] * (1.0 - t) + ring[(seg + 1) % k] * t;
-	}
-	return out;
+	return resample_polyline_arclen(ring, target_n, true, BUILDER_EPS);
 }
 
 // Rotate `v` by the minimal rotation that maps unit vector `from_dir` onto `to_dir`.
@@ -1276,33 +1315,8 @@ fn Vec3d[] align_ring_to_prev(Vec3d[] prev, Vec3d[] cur) @local
 	{
 		oriented[j] = should_reverse ? cur[m - 1 - j] : cur[j];
 	}
-	if (should_reverse) n_cur = -n_cur;
 
-	bool can_transport = n_prev.length_sq() > 0.5 && n_cur.length_sq() > 0.5;
-	Vec3d[] prev_offsets = alloc::new_array(tmem, Vec3d, m);
-	for (sz j = 0; j < m; j++)
-	{
-		Vec3d off = prev[j] - c_prev;
-		prev_offsets[j] = can_transport ? rotate_between_dirs(off, n_prev, n_cur) : off;
-	}
-
-	sz best_shift = 0;
-	double best_cost = double::max;
-	for (sz shift = 0; shift < m; shift++)
-	{
-		double cost = 0.0;
-		for (sz j = 0; j < m; j++)
-		{
-			Vec3d cur_off = oriented[(j + shift) % m] - c_cur;
-			cost += (prev_offsets[j] - cur_off).length_sq();
-		}
-		if (cost < best_cost)
-		{
-			best_cost = cost;
-			best_shift = shift;
-		}
-	}
-
+	sz best_shift = best_seam_shift(prev, oriented);
 	Vec3d[] aligned = alloc::new_array(tmem, Vec3d, m);
 	for (sz j = 0; j < m; j++)
 	{
@@ -1360,9 +1374,7 @@ fn void? emit_ring_cap(PolyMesh* out, Vec3d[] ring, uint base, bool forward) @lo
 	Vec3d u_axis = kmath::vec3d_safe_norm(ref - normal * normal.dot(ref));
 	Vec3d v_axis = normal.cross(u_axis);
 
-	Vec3d centroid = { 0, 0, 0 };
-	foreach (p : ring) centroid += p;
-	centroid /= (double)m;
+	Vec3d centroid = ring_centroid(ring);
 
 	Vec2d[] proj = alloc::new_array(tmem, Vec2d, m);
 	for (sz i = 0; i < m; i++)
@@ -1568,7 +1580,7 @@ fn PolyMesh? build_loft_core(
 
 	PolyMesh out;
 	out.init(allocator);
-	defer (catch err) out.free();
+	defer catch out.free();
 
 	sz band_count = closed_loop ? s_count : (s_count - 1);
 	sz extra_verts = 0;
@@ -1635,7 +1647,7 @@ fn PolyMesh? build_loft_core(
 
 	if (closed_caps || closed_loop)
 	{
-		double vol = mesh_signed_volume(&out);
+		double vol = out.signed_volume();
 		if (math::abs(vol) <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
 		if (vol < 0.0) out.flip_winding();
 	}
@@ -1777,28 +1789,76 @@ fn PolyMesh? build_loft_2d(
 	return build_loft(sections, closed_caps, false, allocator, align, cap_start, cap_end);
 }
 
-// Parallel-transport unit normal `n_prev` from unit tangent `t_prev` onto `t_cur` via Rodrigues rotation.
-fn Vec3d transport_normal(Vec3d n_prev, Vec3d t_prev, Vec3d t_cur) @local
+struct PathFrames @local
 {
-	Vec3d v = t_prev.cross(t_cur);
-	double sin_a = v.length();
-	double cos_a = math::clamp(t_prev.dot(t_cur), -1.0, 1.0);
+	double[] arc_s;
+	double total_len;
+	Vec3d[] tangents;
+	Vec3d[] primary;
+	double holonomy;
+}
 
-	Vec3d n_rot = n_prev;
-	if (sin_a > 1e-12)
+// Compute cumulative arc length, averaged unit tangents, minimal-twist Bishop parallel-transport
+// primary normals seeded from `+Y` (falling back to `vert_fallback` when near vertical), and closed holonomy.
+fn PathFrames? build_path_frames(Vec3d[] pts, bool closed, Vec3d vert_fallback) @local
+{
+	sz n = pts.len;
+	double[] arc_s = alloc::new_array(tmem, double, n);
+	arc_s[0] = 0.0;
+	for (sz i = 1; i < n; i++)
 	{
-		Vec3d u = v / sin_a;
-		n_rot = n_prev * cos_a
-			+ u.cross(n_prev) * sin_a
-			+ u * (u.dot(n_prev) * (1.0 - cos_a));
+		arc_s[i] = arc_s[i - 1] + (pts[i] - pts[i - 1]).length();
+	}
+	double total_len = closed
+		? (arc_s[n - 1] + (pts[0] - pts[n - 1]).length())
+		: arc_s[n - 1];
+	if (total_len <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
+
+	Vec3d[] tangents = alloc::new_array(tmem, Vec3d, n);
+	for (sz i = 0; i < n; i++)
+	{
+		if (!closed && i == 0)
+		{
+			tangents[i] = kmath::vec3d_safe_norm(pts[1] - pts[0]);
+		}
+		else if (!closed && i == n - 1)
+		{
+			tangents[i] = kmath::vec3d_safe_norm(pts[n - 1] - pts[n - 2]);
+		}
+		else
+		{
+			Vec3d d0 = kmath::vec3d_safe_norm(pts[i] - pts[(i + n - 1) % n]);
+			Vec3d d1 = kmath::vec3d_safe_norm(pts[(i + 1) % n] - pts[i]);
+			Vec3d avg = kmath::vec3d_safe_norm(d0 + d1);
+			tangents[i] = avg.length_sq() > 0.5 ? avg : d1;
+		}
+		if (tangents[i].length_sq() < 0.5) return INVALID_BUILDER_ARGS~;
 	}
 
-	Vec3d ortho = kmath::vec3d_safe_norm(n_rot - t_cur * t_cur.dot(n_rot));
-	if (ortho.length_sq() > 0.5) return ortho;
+	Vec3d[] primary = alloc::new_array(tmem, Vec3d, n);
+	Vec3d ref = math::abs(tangents[0].y) < 0.9 ? (Vec3d){ 0, 1, 0 } : vert_fallback;
+	primary[0] = kmath::vec3d_safe_norm(ref - tangents[0] * tangents[0].dot(ref));
+	for (sz i = 1; i < n; i++)
+	{
+		primary[i] = kmath::transport_normal(primary[i - 1], tangents[i - 1], tangents[i]);
+	}
 
-	// Fallback uses +Y (or +Z when near vertical) so parallel transport stays X-mirror symmetric.
-	Vec3d ref = math::abs(t_cur.y) < 0.9 ? (Vec3d){ 0, 1, 0 } : (Vec3d){ 0, 0, 1 };
-	return kmath::vec3d_safe_norm(ref - t_cur * t_cur.dot(ref));
+	double holonomy = 0.0;
+	if (closed)
+	{
+		Vec3d p_back = kmath::transport_normal(primary[n - 1], tangents[n - 1], tangents[0]);
+		double cos_d = math::clamp(p_back.dot(primary[0]), -1.0, 1.0);
+		double sin_d = (p_back.cross(primary[0])).dot(tangents[0]);
+		holonomy = math::atan2(sin_d, cos_d);
+	}
+
+	return {
+		.arc_s = arc_s,
+		.total_len = total_len,
+		.tangents = tangents,
+		.primary = primary,
+		.holonomy = holonomy,
+	};
 }
 
 <*
@@ -1857,77 +1917,23 @@ fn PolyMesh? build_sweep(
 	if (p_count < 2 || (closed && p_count < 3)) return INVALID_BUILDER_ARGS~;
 	pts = pts[:p_count];
 
-	// Compute cumulative arc lengths and unit path tangents.
-	double[] arc_s = alloc::new_array(tmem, double, p_count);
-	arc_s[0] = 0.0;
-	for (sz i = 1; i < p_count; i++)
-	{
-		arc_s[i] = arc_s[i - 1] + (pts[i] - pts[i - 1]).length();
-	}
-	double total_len = closed
-		? (arc_s[p_count - 1] + (pts[0] - pts[p_count - 1]).length())
-		: arc_s[p_count - 1];
-	if (total_len <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
-
-	Vec3d[] tangents = alloc::new_array(tmem, Vec3d, p_count);
-	for (sz i = 0; i < p_count; i++)
-	{
-		if (!closed && i == 0)
-		{
-			tangents[i] = kmath::vec3d_safe_norm(pts[1] - pts[0]);
-		}
-		else if (!closed && i == p_count - 1)
-		{
-			tangents[i] = kmath::vec3d_safe_norm(pts[p_count - 1] - pts[p_count - 2]);
-		}
-		else
-		{
-			Vec3d d0 = kmath::vec3d_safe_norm(pts[i] - pts[(i + p_count - 1) % p_count]);
-			Vec3d d1 = kmath::vec3d_safe_norm(pts[(i + 1) % p_count] - pts[i]);
-			Vec3d avg = kmath::vec3d_safe_norm(d0 + d1);
-			tangents[i] = avg.length_sq() > 0.5 ? avg : d1;
-		}
-		if (tangents[i].length_sq() < 0.5) return INVALID_BUILDER_ARGS~;
-	}
-
-	// Build Bishop parallel-transport frame `(N, B, T)` with zero gimbal flip.
-	Vec3d[] normals = alloc::new_array(tmem, Vec3d, p_count);
-	Vec3d[] binormals = alloc::new_array(tmem, Vec3d, p_count);
-
-	Vec3d ref = math::abs(tangents[0].y) < 0.9 ? (Vec3d){ 0, 1, 0 } : (Vec3d){ 1, 0, 0 };
-	normals[0] = kmath::vec3d_safe_norm(ref - tangents[0] * tangents[0].dot(ref));
-	binormals[0] = tangents[0].cross(normals[0]);
-
-	for (sz i = 1; i < p_count; i++)
-	{
-		normals[i] = transport_normal(normals[i - 1], tangents[i - 1], tangents[i]);
-		binormals[i] = tangents[i].cross(normals[i]);
-	}
-
-	// For closed paths, compute frame holonomy around the loop and distribute it smoothly.
-	double holonomy = 0.0;
-	if (closed)
-	{
-		Vec3d n_back = transport_normal(normals[p_count - 1], tangents[p_count - 1], tangents[0]);
-		double cos_d = math::clamp(n_back.dot(normals[0]), -1.0, 1.0);
-		double sin_d = (n_back.cross(normals[0])).dot(tangents[0]);
-		holonomy = math::atan2(sin_d, cos_d);
-	}
-
+	PathFrames pf = build_path_frames(pts, closed, { 1, 0, 0 })!;
 	double twist_rad = kmath::deg_to_rad(twist_deg);
 	sz m = clean_prof.len;
 	Vec3d[][] rings = alloc::new_array(tmem, Vec3d[], p_count);
 
 	for (sz i = 0; i < p_count; i++)
 	{
-		double t = arc_s[i] / total_len;
+		double t = pf.arc_s[i] / pf.total_len;
 		double sc = 1.0 + (scale_end - 1.0) * t;
-		double rot = twist_rad * t + holonomy * t;
+		double rot = twist_rad * t + pf.holonomy * t;
 		double cr = math::cos(rot);
 		double sr = math::sin(rot);
 
-		Vec3d u_dir = normals[i] * cr + binormals[i] * sr;
-		Vec3d v_dir = binormals[i] * cr - normals[i] * sr;
+		Vec3d n_dir = pf.primary[i];
+		Vec3d b_dir = pf.tangents[i].cross(n_dir);
+		Vec3d u_dir = n_dir * cr + b_dir * sr;
+		Vec3d v_dir = b_dir * cr - n_dir * sr;
 
 		Vec3d[] ring = alloc::new_array(tmem, Vec3d, m);
 		for (sz k = 0; k < m; k++)
@@ -2030,61 +2036,11 @@ fn PolyMesh? build_tube(
 	if (s_count < 2 || (closed_loop && s_count < 3)) return INVALID_BUILDER_ARGS~;
 	sts = sts[:s_count];
 
-	double[] arc_s = alloc::new_array(tmem, double, s_count);
-	arc_s[0] = 0.0;
-	for (sz i = 1; i < s_count; i++)
-	{
-		arc_s[i] = arc_s[i - 1] + (sts[i].pos - sts[i - 1].pos).length();
-	}
-	double total_len = closed_loop
-		? (arc_s[s_count - 1] + (sts[0].pos - sts[s_count - 1].pos).length())
-		: arc_s[s_count - 1];
-	if (total_len <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
+	Vec3d[] pts = alloc::new_array(tmem, Vec3d, s_count);
+	for (sz i = 0; i < s_count; i++) pts[i] = sts[i].pos;
 
-	Vec3d[] tangents = alloc::new_array(tmem, Vec3d, s_count);
-	for (sz i = 0; i < s_count; i++)
-	{
-		if (!closed_loop && i == 0)
-		{
-			tangents[i] = kmath::vec3d_safe_norm(sts[1].pos - sts[0].pos);
-		}
-		else if (!closed_loop && i == s_count - 1)
-		{
-			tangents[i] = kmath::vec3d_safe_norm(sts[s_count - 1].pos - sts[s_count - 2].pos);
-		}
-		else
-		{
-			Vec3d d0 = kmath::vec3d_safe_norm(sts[i].pos - sts[(i + s_count - 1) % s_count].pos);
-			Vec3d d1 = kmath::vec3d_safe_norm(sts[(i + 1) % s_count].pos - sts[i].pos);
-			Vec3d avg = kmath::vec3d_safe_norm(d0 + d1);
-			tangents[i] = avg.length_sq() > 0.5 ? avg : d1;
-		}
-		if (tangents[i].length_sq() < 0.5) return INVALID_BUILDER_ARGS~;
-	}
-
-	// Build X-mirror-symmetric right-handed frame `(u_dir, v_dir, tangent)` seeded from +Y (or +Z when vertical).
-	Vec3d[] u_dirs = alloc::new_array(tmem, Vec3d, s_count);
-	Vec3d[] v_dirs = alloc::new_array(tmem, Vec3d, s_count);
-
-	Vec3d ref = math::abs(tangents[0].y) < 0.9 ? (Vec3d){ 0, 1, 0 } : (Vec3d){ 0, 0, 1 };
-	v_dirs[0] = kmath::vec3d_safe_norm(ref - tangents[0] * tangents[0].dot(ref));
-	u_dirs[0] = v_dirs[0].cross(tangents[0]);
-
-	for (sz i = 1; i < s_count; i++)
-	{
-		v_dirs[i] = transport_normal(v_dirs[i - 1], tangents[i - 1], tangents[i]);
-		u_dirs[i] = v_dirs[i].cross(tangents[i]);
-	}
-
-	double holonomy = 0.0;
-	if (closed_loop)
-	{
-		Vec3d v_back = transport_normal(v_dirs[s_count - 1], tangents[s_count - 1], tangents[0]);
-		double cos_d = math::clamp(v_back.dot(v_dirs[0]), -1.0, 1.0);
-		double sin_d = (v_back.cross(v_dirs[0])).dot(tangents[0]);
-		holonomy = math::atan2(sin_d, cos_d);
-	}
-
+	// Seed fallback along `+Z` when near vertical so limbs stay X-mirror symmetric.
+	PathFrames pf = build_path_frames(pts, closed_loop, { 0, 0, 1 })!;
 	double twist_rad = kmath::deg_to_rad(twist_deg);
 	sz m = clean_prof.len;
 	Vec3d[][] rings = alloc::new_array(tmem, Vec3d[], s_count);
@@ -2092,13 +2048,15 @@ fn PolyMesh? build_tube(
 	for (sz i = 0; i < s_count; i++)
 	{
 		TubeStation st = sts[i];
-		double t = arc_s[i] / total_len;
-		double rot = twist_rad * t + holonomy * t + kmath::deg_to_rad(st.roll_deg);
+		double t = pf.arc_s[i] / pf.total_len;
+		double rot = twist_rad * t + pf.holonomy * t + kmath::deg_to_rad(st.roll_deg);
 		double cr = math::cos(rot);
 		double sr = math::sin(rot);
 
-		Vec3d u = u_dirs[i] * cr + v_dirs[i] * sr;
-		Vec3d v = v_dirs[i] * cr - u_dirs[i] * sr;
+		Vec3d v_dir = pf.primary[i];
+		Vec3d u_dir = v_dir.cross(pf.tangents[i]);
+		Vec3d u = u_dir * cr + v_dir * sr;
+		Vec3d v = v_dir * cr - u_dir * sr;
 
 		Vec3d[] ring = alloc::new_array(tmem, Vec3d, m);
 		for (sz k = 0; k < m; k++)
@@ -2116,7 +2074,7 @@ fn PolyMesh? build_tube(
 		true,
 		cap_start,
 		cap_end,
-		-tangents[0],
-		tangents[s_count - 1],
+		-pf.tangents[0],
+		pf.tangents[s_count - 1],
 		allocator);
 }

@@ -13,22 +13,98 @@ import kiln::kmath;
 <* Returned when a preset identifier cannot be mapped to any `PresetKind`. *>
 excuse UNKNOWN_PRESET;
 
-<* Built-in 3D procedural smart material presets. *>
-enum PresetKind : char (String id_name, String desc)
+<* Built-in 3D procedural smart material presets with default parameters and extension flags. *>
+enum PresetKind : char (
+	String id_name,
+	String desc,
+	Vec3f def_color,
+	float def_rust,
+	float def_wear,
+	float def_grime,
+	float def_scratches,
+	bool uses_sheen,
+	bool uses_clearcoat,
+	bool uses_clearcoat_bump,
+	bool uses_anisotropy)
 {
-	RUSTED_STEEL      { "rusted_steel",      "Brushed steel with cavity-driven pitted iron-oxide rust blooms" },
-	PAINTED_METAL     { "painted_metal",     "Satin industrial paint with chipped edges revealing scratched steel" },
-	BRUSHED_STEEL     { "brushed_steel",     "Anisotropic directional brushed steel with micro-scratches and oiled crevices" },
-	WEATHERED_COPPER  { "weathered_copper",  "Warm metallic copper with matte teal verdigris patina in cavities and streaks" },
-	ANODIZED_ALUMINUM { "anodized_aluminum", "Bead-blasted anodized aluminum with bright raw metallic edge scuffs" },
-	RALLY_PAINT       { "rally_paint",       "Automotive paint with orange-peel clearcoat, chipped edges, and lower-Y road grime" },
-	CAST_IRON         { "cast_iron",         "Rough dark sand-cast pitted iron with burnished metallic edges" },
-	CONCRETE          { "concrete",          "Architectural poured concrete with mineral aggregate, rain streaks, and damp moss" },
-	OAK_WOOD          { "oak_wood",          "3D cylindrical oak growth rings with anisotropic wood fiber grain and satin varnish" },
-	RUBBER_TIRE       { "rubber_tire",       "Matte dark vulcanized rubber with micro-pebble grain and lower-Y road dust" },
-	STONE_BRICK       { "stone_brick",       "3D triplanar running-bond dressed stone blocks with recessed mortar and moss" },
-	FABRIC            { "fabric",            "3D woven cloth cross-hatch fibers with soft grazing sheen and fold variation" },
-	STYLIZED_PAINT    { "stylized_paint",    "Painterly hand-brushed color modulation with crisp edge rim highlights and cavity shading" },
+	RUSTED_STEEL {
+		"rusted_steel",
+		"Brushed steel with cavity-driven pitted iron-oxide rust blooms",
+		{ 0.78f, 0.80f, 0.83f }, 0.58f, 0.45f, 0.35f, 0.40f,
+		false, false, false, false
+	},
+	PAINTED_METAL {
+		"painted_metal",
+		"Satin industrial paint with chipped edges revealing scratched steel",
+		{ 0.24f, 0.35f, 0.39f }, 0.15f, 0.55f, 0.30f, 0.35f,
+		false, false, false, false
+	},
+	BRUSHED_STEEL {
+		"brushed_steel",
+		"Anisotropic directional brushed steel with micro-scratches and oiled crevices",
+		{ 0.79f, 0.81f, 0.84f }, 0.05f, 0.25f, 0.28f, 0.45f,
+		false, false, false, true
+	},
+	WEATHERED_COPPER {
+		"weathered_copper",
+		"Warm metallic copper with matte teal verdigris patina in cavities and streaks",
+		{ 0.94f, 0.74f, 0.64f }, 0.55f, 0.35f, 0.30f, 0.25f,
+		false, false, false, false
+	},
+	ANODIZED_ALUMINUM {
+		"anodized_aluminum",
+		"Bead-blasted anodized aluminum with bright raw metallic edge scuffs",
+		{ 0.68f, 0.76f, 0.86f }, 0.0f, 0.40f, 0.15f, 0.30f,
+		false, false, false, false
+	},
+	RALLY_PAINT {
+		"rally_paint",
+		"Automotive paint with orange-peel clearcoat, chipped edges, and lower-Y road grime",
+		{ 0.78f, 0.13f, 0.11f }, 0.0f, 0.45f, 0.50f, 0.30f,
+		false, true, true, false
+	},
+	CAST_IRON {
+		"cast_iron",
+		"Rough dark sand-cast pitted iron with burnished metallic edges",
+		{ 0.74f, 0.76f, 0.79f }, 0.20f, 0.50f, 0.35f, 0.25f,
+		false, false, false, false
+	},
+	CONCRETE {
+		"concrete",
+		"Architectural poured concrete with mineral aggregate, rain streaks, and damp moss",
+		{ 0.58f, 0.57f, 0.54f }, 0.28f, 0.30f, 0.45f, 0.0f,
+		false, false, false, false
+	},
+	OAK_WOOD {
+		"oak_wood",
+		"3D cylindrical oak growth rings with anisotropic wood fiber grain and satin varnish",
+		{ 0.49f, 0.32f, 0.17f }, 0.0f, 0.28f, 0.25f, 0.20f,
+		false, true, false, false
+	},
+	RUBBER_TIRE {
+		"rubber_tire",
+		"Matte dark vulcanized rubber with micro-pebble grain and lower-Y road dust",
+		{ 0.10f, 0.10f, 0.11f }, 0.0f, 0.30f, 0.48f, 0.20f,
+		false, false, false, false
+	},
+	STONE_BRICK {
+		"stone_brick",
+		"3D triplanar running-bond dressed stone blocks with recessed mortar and moss",
+		{ 0.50f, 0.45f, 0.39f }, 0.32f, 0.35f, 0.40f, 0.0f,
+		false, false, false, false
+	},
+	FABRIC {
+		"fabric",
+		"3D woven cloth cross-hatch fibers with soft grazing sheen and fold variation",
+		{ 0.34f, 0.39f, 0.45f }, 0.0f, 0.22f, 0.25f, 0.0f,
+		true, false, false, false
+	},
+	STYLIZED_PAINT {
+		"stylized_paint",
+		"Painterly hand-brushed color modulation with crisp edge rim highlights and cavity shading",
+		{ 0.32f, 0.52f, 0.68f }, 0.0f, 0.62f, 0.42f, 0.0f,
+		false, false, false, false
+	},
 }
 
 <* Tuning parameters passed into `eval_preset`. *>
@@ -46,7 +122,7 @@ struct PresetParams
 	float wear;
 	<* Crevice grime, oil, or lower-Y road dust intensity in `[0, 1]`. *>
 	float grime;
-	<* Surface micro-scratch intensity in `[0, 1]`. *>
+	<* Surface micro-scratch intensity in `[0, 1]` (unused by `concrete`, `stone_brick`, `fabric`, `stylized_paint`). *>
 	float scratches;
 	<* World-space frequency multiplier (`<= 0` defaults to `1.0`). *>
 	float scale;
@@ -75,15 +151,6 @@ fn String PresetKind.id(self) => self.id_name;
 fn String PresetKind.summary(self) => self.desc;
 
 <*
- Return a short human-readable description of `kind`.
-
- @param kind : "Preset variant"
-
- @return "Description string"
-*>
-fn String preset_description(PresetKind kind) => kind.desc;
-
-<*
  Build default physically-tuned `PresetParams` for `kind`.
 
  @param kind : "Preset variant"
@@ -92,94 +159,17 @@ fn String preset_description(PresetKind kind) => kind.desc;
 *>
 fn PresetParams default_preset_params(PresetKind kind)
 {
-	PresetParams p = {
+	return {
 		.kind = kind,
 		.has_color = false,
+		.color = kind.def_color,
+		.rust = kind.def_rust,
+		.wear = kind.def_wear,
+		.grime = kind.def_grime,
+		.scratches = kind.def_scratches,
 		.scale = 1.0f,
 		.seed = 0,
 	};
-	switch (kind)
-	{
-		case RUSTED_STEEL:
-			p.color = { 0.78f, 0.80f, 0.83f };
-			p.rust = 0.58f;
-			p.wear = 0.45f;
-			p.grime = 0.35f;
-			p.scratches = 0.40f;
-		case PAINTED_METAL:
-			p.color = { 0.24f, 0.35f, 0.39f };
-			p.rust = 0.15f;
-			p.wear = 0.55f;
-			p.grime = 0.30f;
-			p.scratches = 0.35f;
-		case BRUSHED_STEEL:
-			p.color = { 0.79f, 0.81f, 0.84f };
-			p.rust = 0.05f;
-			p.wear = 0.25f;
-			p.grime = 0.28f;
-			p.scratches = 0.45f;
-		case WEATHERED_COPPER:
-			p.color = { 0.94f, 0.74f, 0.64f };
-			p.rust = 0.55f;
-			p.wear = 0.35f;
-			p.grime = 0.30f;
-			p.scratches = 0.25f;
-		case ANODIZED_ALUMINUM:
-			p.color = { 0.68f, 0.76f, 0.86f };
-			p.rust = 0.0f;
-			p.wear = 0.40f;
-			p.grime = 0.15f;
-			p.scratches = 0.30f;
-		case RALLY_PAINT:
-			p.color = { 0.78f, 0.13f, 0.11f };
-			p.rust = 0.0f;
-			p.wear = 0.45f;
-			p.grime = 0.50f;
-			p.scratches = 0.30f;
-		case CAST_IRON:
-			p.color = { 0.74f, 0.76f, 0.79f };
-			p.rust = 0.20f;
-			p.wear = 0.50f;
-			p.grime = 0.35f;
-			p.scratches = 0.25f;
-		case CONCRETE:
-			p.color = { 0.58f, 0.57f, 0.54f };
-			p.rust = 0.28f;
-			p.wear = 0.30f;
-			p.grime = 0.45f;
-			p.scratches = 0.15f;
-		case OAK_WOOD:
-			p.color = { 0.49f, 0.32f, 0.17f };
-			p.rust = 0.0f;
-			p.wear = 0.28f;
-			p.grime = 0.25f;
-			p.scratches = 0.20f;
-		case RUBBER_TIRE:
-			p.color = { 0.10f, 0.10f, 0.11f };
-			p.rust = 0.0f;
-			p.wear = 0.30f;
-			p.grime = 0.48f;
-			p.scratches = 0.20f;
-		case STONE_BRICK:
-			p.color = { 0.50f, 0.45f, 0.39f };
-			p.rust = 0.32f;
-			p.wear = 0.35f;
-			p.grime = 0.40f;
-			p.scratches = 0.15f;
-		case FABRIC:
-			p.color = { 0.34f, 0.39f, 0.45f };
-			p.rust = 0.0f;
-			p.wear = 0.22f;
-			p.grime = 0.25f;
-			p.scratches = 0.10f;
-		case STYLIZED_PAINT:
-			p.color = { 0.32f, 0.52f, 0.68f };
-			p.rust = 0.0f;
-			p.wear = 0.62f;
-			p.grime = 0.42f;
-			p.scratches = 0.15f;
-	}
-	return p;
 }
 
 <*
@@ -280,37 +270,19 @@ fn Vec3f clamp_rgb(Vec3f c) @private @inline
 	};
 }
 
-fn float effective_wear(EvalCtx* ctx) @private @inline
+fn float effective_wear(EvalCtx* ctx) @local @inline
 {
 	return math::max(ctx.edge_wear, kmath::smoothstep_f(0.15f, 0.70f, ctx.curvature) * 0.75f);
 }
 
-fn float effective_cavity(EvalCtx* ctx) @private @inline
+fn float effective_cavity(EvalCtx* ctx) @local @inline
 {
 	return math::max(ctx.cavity, kmath::smoothstep_f(0.15f, 0.70f, -ctx.curvature) * 0.75f);
 }
 
-fn float vertical_factor(Vec3f normal) @private @inline
+fn float vertical_factor(Vec3f normal) @local @inline
 {
 	return kmath::smoothstep_f(0.92f, 0.22f, math::abs(normal.y));
-}
-
-fn Vec3f triplanar_weights(Vec3f normal) @private @inline
-{
-	Vec3f an = { math::abs(normal.x), math::abs(normal.y), math::abs(normal.z) };
-	Vec3f w = an * an;
-	w = w * w;
-	float sum = w.x + w.y + w.z;
-	if (sum <= 1e-8f) return { 0.0f, 1.0f, 0.0f };
-	return w / sum;
-}
-
-fn float cell_hash2(int x, int y, uint seed) @private @inline
-{
-	uint h = (uint)x * 374_761_393u + (uint)y * 668_265_263u + seed * 1_597_334_677u;
-	h = (h ^ (h >> 13)) * 1_274_126_177u;
-	h ^= h >> 16;
-	return (float)(h & 0x00FF_FFFFu) * (1.0f / 16_777_216.0f);
 }
 
 struct BrickSample @private
@@ -325,7 +297,7 @@ struct BrickSample @private
 	float below_seam;   // peaks directly beneath horizontal mortar courses in [0, 1]
 }
 
-fn BrickSample eval_bricks_2d(float u, float v, float scale, float mortar, uint seed) @private
+fn BrickSample eval_bricks_2d(float u, float v, float scale, float mortar, uint seed) @local
 {
 	float m = math::clamp(mortar, 0.005f, 0.45f);
 	float gy = v * scale;
@@ -356,11 +328,11 @@ fn BrickSample eval_bricks_2d(float u, float v, float scale, float mortar, uint 
 	float edge_chip = mask * (1.0f - inner_x * inner_y);
 	float below_seam = kmath::smoothstep_f(0.28f, 0.94f, fy) * mask;
 
-	float tint = cell_hash2(col, row, seed);
-	float rough_var = cell_hash2(col, row, seed + 101u);
-	float relief_var = cell_hash2(col, row, seed + 211u);
-	float tilt_u = (cell_hash2(col, row, seed + 307u) - 0.5f) * 2.0f;
-	float tilt_v = (cell_hash2(col, row, seed + 401u) - 0.5f) * 2.0f;
+	float tint = kmath::hash3_f32(col, row, 0, seed);
+	float rough_var = kmath::hash3_f32(col, row, 0, seed + 101u);
+	float relief_var = kmath::hash3_f32(col, row, 0, seed + 211u);
+	float tilt_u = (kmath::hash3_f32(col, row, 0, seed + 307u) - 0.5f) * 2.0f;
+	float tilt_v = (kmath::hash3_f32(col, row, 0, seed + 401u) - 0.5f) * 2.0f;
 	float face_tilt = ((fx - 0.5f) * tilt_u + (fy - 0.5f) * tilt_v) * mask;
 
 	return {
@@ -402,7 +374,7 @@ struct TwillSample @private
 	float shade;      // inter-tow crevice darkening multiplier in [0.5, 1]
 }
 
-fn TwillSample eval_twill_2d(float u, float v, float scale) @private
+fn TwillSample eval_twill_2d(float u, float v, float scale) @local
 {
 	float gx = u * scale;
 	float gy = v * scale;
@@ -447,7 +419,7 @@ struct HexSample @private
 	float height;     // beveled hex height in [0, 1]
 }
 
-fn HexSample eval_hex_2d(float u, float v, float scale, float gap) @private
+fn HexSample eval_hex_2d(float u, float v, float scale, float gap) @local
 {
 	const float SQRT3 = 1.7320508f;
 	float px = u * scale;
@@ -492,7 +464,7 @@ fn HexSample eval_hex_3d(Vec3f pos, Vec3f normal, float scale, float gap) @priva
 	};
 }
 
-fn float eval_panel_seam_2d(float u, float v, float scale, float width) @private
+fn float eval_panel_seam_2d(float u, float v, float scale, float width) @local
 {
 	float fx = kmath::fract_f(u * scale);
 	float fy = kmath::fract_f(v * scale);
@@ -512,11 +484,11 @@ fn float eval_panel_lines_3d(Vec3f pos, Vec3f normal, float scale, float width) 
 	return math::clamp(s_x * w.x + s_y * w.y + s_z * w.z, 0.0f, 1.0f);
 }
 
-fn float eval_panel_hash_2d(float u, float v, float scale, uint seed) @private @inline
+fn float eval_panel_hash_2d(float u, float v, float scale, uint seed) @local @inline
 {
 	int ix = (int)math::floor(u * scale);
 	int iy = (int)math::floor(v * scale);
-	return cell_hash2(ix, iy, seed);
+	return kmath::hash3_f32(ix, iy, 0, seed);
 }
 
 fn Vec2f eval_panel_cell_3d(Vec3f pos, Vec3f normal, float scale, uint seed) @private
@@ -534,14 +506,14 @@ fn Vec2f eval_panel_cell_3d(Vec3f pos, Vec3f normal, float scale, uint seed) @pr
 	};
 }
 
-struct ClothWeaveSample @private
+struct ClothWeaveSample @local
 {
 	float height;       // over-under yarn elevation in [0, 1]
 	float warp_weight;  // 1 on warp yarn, 0 on weft yarn
 	float gap_ao;       // inter-yarn crevice shading multiplier in [0.62, 1]
 }
 
-fn ClothWeaveSample eval_cloth_weave_2d(float u, float v, float scale) @private
+fn ClothWeaveSample eval_cloth_weave_2d(float u, float v, float scale) @local
 {
 	float gx = u * scale;
 	float gy = v * scale;
@@ -567,7 +539,7 @@ fn ClothWeaveSample eval_cloth_weave_2d(float u, float v, float scale) @private
 	};
 }
 
-fn ClothWeaveSample eval_cloth_weave_3d(Vec3f pos, Vec3f normal, float scale) @private
+fn ClothWeaveSample eval_cloth_weave_3d(Vec3f pos, Vec3f normal, float scale) @local
 {
 	Vec3f w = triplanar_weights(normal);
 	ClothWeaveSample s_x = eval_cloth_weave_2d(pos.z, pos.y, scale);
@@ -582,7 +554,7 @@ fn ClothWeaveSample eval_cloth_weave_3d(Vec3f pos, Vec3f normal, float scale) @p
 
 // --- Preset evaluators (all zero-allocation, native Y-up) ---
 
-fn PbrSample eval_rusted_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, float scratch_amt, uint seed) @private
+fn PbrSample eval_rusted_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, float scratch_amt, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -657,7 +629,7 @@ fn PbrSample eval_rusted_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust
 	};
 }
 
-fn PbrSample eval_painted_metal(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, float scratch_amt, uint seed) @private
+fn PbrSample eval_painted_metal(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, float scratch_amt, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -729,7 +701,7 @@ fn PbrSample eval_painted_metal(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rus
 	};
 }
 
-fn PbrSample eval_brushed_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, float scratch_amt, uint seed) @private
+fn PbrSample eval_brushed_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, float scratch_amt, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -793,7 +765,7 @@ fn PbrSample eval_brushed_steel(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rus
 	};
 }
 
-fn PbrSample eval_weathered_copper(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, float scratch_amt, uint seed) @private
+fn PbrSample eval_weathered_copper(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, float scratch_amt, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -862,7 +834,7 @@ fn PbrSample eval_weathered_copper(EvalCtx* ctx, Vec3f base_col, Vec3f p, float 
 	};
 }
 
-fn PbrSample eval_anodized_aluminum(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, float scratch_amt, uint seed) @private
+fn PbrSample eval_anodized_aluminum(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, float scratch_amt, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -909,7 +881,7 @@ fn PbrSample eval_anodized_aluminum(EvalCtx* ctx, Vec3f base_col, Vec3f p, float
 	};
 }
 
-fn PbrSample eval_rally_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, float scratch_amt, uint seed) @private
+fn PbrSample eval_rally_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, float scratch_amt, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -986,7 +958,7 @@ fn PbrSample eval_rally_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear,
 	};
 }
 
-fn PbrSample eval_cast_iron(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, uint seed) @private
+fn PbrSample eval_cast_iron(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, float scratch_amt, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -998,9 +970,10 @@ fn PbrSample eval_cast_iron(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, f
 	float cast_cell = kmath::smoothstep_f(0.18f, 0.72f, kmath::worley3(p * 14.0f, seed + 59u).x);
 	float pits = kmath::micro_pitting3(p, 48.0f, 0.42f, seed + 67u);
 	float drip = kmath::drips3(p, 4.8f, 1.30f, seed + 79u);
+	float sc = kmath::scratches3(p, 14.0f, seed + 97u) * scratch_amt;
 
-	float h = (cast_macro - 0.5f) * 0.048f + (cast_dimple - 0.5f) * 0.032f + (cast_cell - 0.5f) * 0.032f - pits * 0.055f;
-	float detail_b = (cast_dimple - 0.5f) * 0.024f - pits * 0.042f;
+	float h = (cast_macro - 0.5f) * 0.048f + (cast_dimple - 0.5f) * 0.032f + (cast_cell - 0.5f) * 0.032f - pits * 0.055f - sc * 0.040f;
+	float detail_b = (cast_dimple - 0.5f) * 0.024f - pits * 0.042f - sc * 0.030f;
 
 	// Heavy raw cast iron reads dark through high roughness (0.42..0.56) while preserving physical iron F0.
 	Vec3f col = clamp_rgb(base_col * (0.95f + 0.08f * cast_macro));
@@ -1014,11 +987,11 @@ fn PbrSample eval_cast_iron(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, f
 	rough = kmath::lerp_f(rough, 0.86f, scale_mask * 0.90f);
 	metal = kmath::lerp_f(metal, 0.0f, kmath::smoothstep_f(0.18f, 0.46f, scale_mask));
 
-	// Burnished bright raw-iron edges and convex ridges
+	// Burnished bright raw-iron edges, convex ridges, and gouge scratches cut through dark mill-scale.
 	Vec3f burnish_col = clamp_rgb(base_col * 1.08f + (Vec3f){ 0.04f, 0.04f, 0.05f });
-	col = col.lerp(burnish_col, burnish * 0.82f);
-	rough = kmath::lerp_f(rough, 0.16f, burnish * 0.86f);
-	metal = kmath::lerp_f(metal, 1.0f, kmath::smoothstep_f(0.20f, 0.52f, burnish));
+	col = col.lerp(burnish_col, math::max(burnish * 0.82f, sc * 0.65f));
+	rough = kmath::lerp_f(rough, 0.16f, math::max(burnish * 0.86f, sc * 0.55f));
+	metal = kmath::lerp_f(metal, 1.0f, math::max(kmath::smoothstep_f(0.20f, 0.52f, burnish), kmath::smoothstep_f(0.25f, 0.60f, sc)));
 	h = kmath::lerp_f(h, 0.032f, burnish * 0.55f);
 
 	// Crisp dielectric iron-oxide rust in cavities plus vertical -Y oxide streaks
@@ -1046,7 +1019,7 @@ fn PbrSample eval_cast_iron(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, f
 	};
 }
 
-fn PbrSample eval_concrete(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, uint seed) @private
+fn PbrSample eval_concrete(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -1118,7 +1091,7 @@ fn PbrSample eval_concrete(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, fl
 	};
 }
 
-fn PbrSample eval_oak_wood(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, float scratch_amt, uint seed) @private
+fn PbrSample eval_oak_wood(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, float scratch_amt, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -1129,8 +1102,8 @@ fn PbrSample eval_oak_wood(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, fl
 	float pf = plank_u - (float)plank_idx;
 	float seam_dist = math::min(pf, 1.0f - pf);
 	float plank_mask = kmath::smoothstep_f(0.0f, 0.028f, seam_dist);
-	float plank_h1 = cell_hash2(plank_idx, 1, seed + 13u);
-	float plank_h2 = cell_hash2(plank_idx, 2, seed + 29u);
+	float plank_h1 = kmath::hash3_f32(plank_idx, 1, 0, seed + 13u);
+	float plank_h2 = kmath::hash3_f32(plank_idx, 2, 0, seed + 29u);
 
 	// Warped concentric cathedral growth rings running along Y.
 	float cx = (plank_h1 - 0.5f) * 0.45f;
@@ -1193,7 +1166,7 @@ fn PbrSample eval_oak_wood(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, fl
 	};
 }
 
-fn PbrSample eval_rubber_tire(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, float scratch_amt, uint seed) @private
+fn PbrSample eval_rubber_tire(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, float scratch_amt, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -1236,7 +1209,7 @@ fn PbrSample eval_rubber_tire(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear,
 	};
 }
 
-fn PbrSample eval_stone_brick(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, uint seed) @private
+fn PbrSample eval_stone_brick(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust, float wear, float grime, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -1331,7 +1304,7 @@ fn PbrSample eval_stone_brick(EvalCtx* ctx, Vec3f base_col, Vec3f p, float rust,
 	};
 }
 
-fn PbrSample eval_fabric(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, uint seed) @private
+fn PbrSample eval_fabric(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -1378,7 +1351,7 @@ fn PbrSample eval_fabric(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, floa
 	};
 }
 
-fn PbrSample eval_stylized_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, uint seed) @private
+fn PbrSample eval_stylized_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float wear, float grime, uint seed) @local
 {
 	float eff_wear = effective_wear(ctx);
 	float eff_cav = effective_cavity(ctx);
@@ -1440,8 +1413,7 @@ fn PbrSample eval_stylized_paint(EvalCtx* ctx, Vec3f base_col, Vec3f p, float we
 *>
 fn PbrSample eval_preset(EvalCtx* ctx, PresetParams* params)
 {
-	PresetParams def = default_preset_params(params.kind);
-	Vec3f base_col = params.has_color ? clamp_rgb(params.color) : def.color;
+	Vec3f base_col = params.has_color ? clamp_rgb(params.color) : params.kind.def_color;
 	float scale = params.scale > 1e-4f ? params.scale : 1.0f;
 	float rust = math::clamp(params.rust, 0.0f, 1.0f);
 	float wear = math::clamp(params.wear, 0.0f, 1.0f);
@@ -1458,7 +1430,7 @@ fn PbrSample eval_preset(EvalCtx* ctx, PresetParams* params)
 		case WEATHERED_COPPER:  return eval_weathered_copper(ctx, base_col, p, rust, wear, grime, scratches, seed);
 		case ANODIZED_ALUMINUM: return eval_anodized_aluminum(ctx, base_col, p, wear, grime, scratches, seed);
 		case RALLY_PAINT:       return eval_rally_paint(ctx, base_col, p, wear, grime, scratches, seed);
-		case CAST_IRON:         return eval_cast_iron(ctx, base_col, p, rust, wear, grime, seed);
+		case CAST_IRON:         return eval_cast_iron(ctx, base_col, p, rust, wear, grime, scratches, seed);
 		case CONCRETE:          return eval_concrete(ctx, base_col, p, rust, wear, grime, seed);
 		case OAK_WOOD:          return eval_oak_wood(ctx, base_col, p, wear, grime, scratches, seed);
 		case RUBBER_TIRE:       return eval_rubber_tire(ctx, base_col, p, wear, grime, scratches, seed);

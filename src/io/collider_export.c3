@@ -17,23 +17,6 @@ import gltf;
 import kiln::kmath;
 import kiln::mesh;
 
-<* Re-exported physics collider shape enum defined on `kiln::mesh`. *>
-alias ColliderMode = mesh::ColliderMode;
-
-<* Re-exported excuse returned by `parse_collider_mode` for unrecognized names. *>
-const fault INVALID_COLLIDER_MODE = mesh::INVALID_COLLIDER_MODE;
-
-<*
- Parse a collider mode name (ASCII case-insensitive): `none`, `box`, `sphere`, `capsule`,
- `convex` / `quickhull` / `hull`, or `mesh`.
-
- @param name : "Mode name string"
-
- @return "Parsed `ColliderMode`"
- @return? mesh::INVALID_COLLIDER_MODE
-*>
-fn ColliderMode? parse_collider_mode(String name) => mesh::parse_collider_mode(name);
-
 enum ColliderAttach : char @private
 {
 	DIRECT,
@@ -136,8 +119,54 @@ fn void compute_local_bounds(Vec3[] positions, Vec3* out_min, Vec3* out_max) @pr
 	*out_max = bmax;
 }
 
+fn void push_flat_collision_tri(
+	List {Vec3}* positions,
+	List {Vec3}* normals,
+	List {uint}* indices,
+	Vec3 a,
+	Vec3 b,
+	Vec3 c
+) @local
+{
+	Vec3 n = kmath::vec3f_safe_norm((b - a).cross(c - a));
+	if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
+
+	uint base = (uint)positions.len();
+	positions.push(a);
+	positions.push(b);
+	positions.push(c);
+	normals.push(n);
+	normals.push(n);
+	normals.push(n);
+	indices.push(base);
+	indices.push(base + 1);
+	indices.push(base + 2);
+}
+
+fn uint? upload_collision_mesh(
+	GltfBuilder* builder,
+	String name,
+	Vec3[] positions,
+	Vec3[] normals,
+	uint[] indices,
+	GlbExportStats* stats
+) @local
+{
+	if (indices.len == 0) return NOT_FOUND~;
+
+	uint gltf_mesh = builder.add_mesh(name);
+	WriteAttribute[2] attrs = {
+		{ .name = "POSITION", .accessor = builder.add_positions(positions) },
+		{ .name = "NORMAL", .accessor = builder.add_vec3(normals) },
+	};
+	uint idx_acc = builder.add_indices(indices);
+	builder.add_primitive(gltf_mesh, attrs[..], indices: (int)idx_acc, material: -1);
+	stats.collider_meshes++;
+	return gltf_mesh;
+}
+
 // Emit a collision-only glTF mesh (unreferenced by visual nodes) with flat face normals.
-fn int emit_collision_mesh(
+fn uint? emit_collision_mesh(
 	GltfBuilder* builder,
 	String name,
 	collision::Mesh* hull,
@@ -146,7 +175,7 @@ fn int emit_collision_mesh(
 {
 	sz vert_count = hull.vertices.len();
 	sz tri_count = hull.triangles.len();
-	if (vert_count == 0 || tri_count == 0) return -1;
+	if (vert_count == 0 || tri_count == 0) return NOT_FOUND~;
 
 	List {Vec3} positions;
 	positions.tinit(tri_count * 3);
@@ -158,39 +187,28 @@ fn int emit_collision_mesh(
 	foreach (tri : hull.triangles)
 	{
 		if (!tri.in_range(vert_count)) continue;
-		Vec3 a = hull.vertices[tri.x];
-		Vec3 b = hull.vertices[tri.y];
-		Vec3 c = hull.vertices[tri.z];
-		Vec3 n = kmath::vec3f_safe_norm((b - a).cross(c - a));
-		if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
-
-		uint base = (uint)positions.len();
-		positions.push(a);
-		positions.push(b);
-		positions.push(c);
-		normals.push(n);
-		normals.push(n);
-		normals.push(n);
-		indices.push(base);
-		indices.push(base + 1);
-		indices.push(base + 2);
+		push_flat_collision_tri(
+			&positions,
+			&normals,
+			&indices,
+			hull.vertices[tri.x],
+			hull.vertices[tri.y],
+			hull.vertices[tri.z]
+		);
 	}
 
-	if (indices.len() == 0) return -1;
-
-	uint gltf_mesh = builder.add_mesh(name);
-	WriteAttribute[2] attrs = {
-		{ .name = "POSITION", .accessor = builder.add_positions(positions.array_view()) },
-		{ .name = "NORMAL", .accessor = builder.add_vec3(normals.array_view()) },
-	};
-	uint idx_acc = builder.add_indices(indices.array_view());
-	builder.add_primitive(gltf_mesh, attrs[..], indices: (int)idx_acc, material: -1);
-	stats.collider_meshes++;
-	return (int)gltf_mesh;
+	return upload_collision_mesh(
+		builder,
+		name,
+		positions.array_view(),
+		normals.array_view(),
+		indices.array_view(),
+		stats
+	);
 }
 
 // Emit a collision-only triangle glTF mesh directly from a `TriMesh` with flat face normals.
-fn int emit_collision_trimesh(
+fn uint? emit_collision_trimesh(
 	GltfBuilder* builder,
 	String name,
 	TriMesh* tri,
@@ -199,7 +217,7 @@ fn int emit_collision_trimesh(
 {
 	sz vert_count = tri.positions.len();
 	sz tri_count = tri.indices.len() / 3;
-	if (vert_count == 0 || tri_count == 0) return -1;
+	if (vert_count == 0 || tri_count == 0) return NOT_FOUND~;
 
 	List {Vec3} positions;
 	positions.tinit(tri_count * 3);
@@ -214,35 +232,24 @@ fn int emit_collision_trimesh(
 		uint i1 = tri.indices[ti * 3 + 1];
 		uint i2 = tri.indices[ti * 3 + 2];
 		if ((sz)i0 >= vert_count || (sz)i1 >= vert_count || (sz)i2 >= vert_count) continue;
-		Vec3 a = tri.positions[i0];
-		Vec3 b = tri.positions[i1];
-		Vec3 c = tri.positions[i2];
-		Vec3 n = kmath::vec3f_safe_norm((b - a).cross(c - a));
-		if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
-
-		uint base = (uint)positions.len();
-		positions.push(a);
-		positions.push(b);
-		positions.push(c);
-		normals.push(n);
-		normals.push(n);
-		normals.push(n);
-		indices.push(base);
-		indices.push(base + 1);
-		indices.push(base + 2);
+		push_flat_collision_tri(
+			&positions,
+			&normals,
+			&indices,
+			tri.positions[i0],
+			tri.positions[i1],
+			tri.positions[i2]
+		);
 	}
 
-	if (indices.len() == 0) return -1;
-
-	uint gltf_mesh = builder.add_mesh(name);
-	WriteAttribute[2] attrs = {
-		{ .name = "POSITION", .accessor = builder.add_positions(positions.array_view()) },
-		{ .name = "NORMAL", .accessor = builder.add_vec3(normals.array_view()) },
-	};
-	uint idx_acc = builder.add_indices(indices.array_view());
-	builder.add_primitive(gltf_mesh, attrs[..], indices: (int)idx_acc, material: -1);
-	stats.collider_meshes++;
-	return (int)gltf_mesh;
+	return upload_collision_mesh(
+		builder,
+		name,
+		positions.array_view(),
+		normals.array_view(),
+		indices.array_view(),
+		stats
+	);
 }
 
 fn void emit_convex_collider(
@@ -260,15 +267,24 @@ fn void emit_convex_collider(
 
 	if (hull.triangles.len() == 0)
 	{
-		int fallback_mesh = attach == CHILD
-			? emit_collision_trimesh(builder, string::tformat("%s.collider", name), tri, stats)
-			: visual_mesh_idx;
-		attach_mesh_collider(builder, node_idx, name, fallback_mesh, true, attach, stats);
+		if (attach == CHILD)
+		{
+			if (try fallback = emit_collision_trimesh(builder, string::tformat("%s.collider", name), tri, stats))
+			{
+				attach_mesh_collider(builder, node_idx, name, (int)fallback, true, attach, stats);
+			}
+		}
+		else
+		{
+			attach_mesh_collider(builder, node_idx, name, visual_mesh_idx, true, attach, stats);
+		}
 		return;
 	}
 
-	int hull_mesh = emit_collision_mesh(builder, string::tformat("%s.collider", name), &hull, stats);
-	attach_mesh_collider(builder, node_idx, name, hull_mesh, true, attach, stats);
+	if (try hull_mesh = emit_collision_mesh(builder, string::tformat("%s.collider", name), &hull, stats))
+	{
+		attach_mesh_collider(builder, node_idx, name, (int)hull_mesh, true, attach, stats);
+	}
 }
 
 fn void emit_collider_impl(
@@ -289,48 +305,44 @@ fn void emit_collider_impl(
 		case NONE:
 			return;
 		case BOX:
-			Vec3 bmin;
-			Vec3 bmax;
-			compute_local_bounds(tri.positions.array_view(), &bmin, &bmax);
-			Vec3 size = math::max(bmax - bmin, (Vec3){ 1e-5f, 1e-5f, 1e-5f });
-			Vec3 center = (bmin + bmax) * 0.5f;
-			uint shape_idx = add_unique_shape(builder, { .type = BOX, .size = size });
-			gltf::Collider col = empty_collider();
-			col.shape = (int)shape_idx;
-			attach_implicit_collider(builder, node_idx, name, center, col, attach, stats);
 		case SPHERE:
-			Vec3 bmin;
-			Vec3 bmax;
-			compute_local_bounds(tri.positions.array_view(), &bmin, &bmax);
-			Vec3 center = (bmin + bmax) * 0.5f;
-			float max_dist_sq = 0.0f;
-			foreach (p : tri.positions)
-			{
-				Vec3 d = p - center;
-				float dsq = d.dot(d);
-				if (dsq > max_dist_sq) max_dist_sq = dsq;
-			}
-			float radius = math::max(math::sqrt(max_dist_sq), 1e-5f);
-			uint shape_idx = add_unique_shape(builder, { .type = SPHERE, .radius = radius });
-			gltf::Collider col = empty_collider();
-			col.shape = (int)shape_idx;
-			attach_implicit_collider(builder, node_idx, name, center, col, attach, stats);
 		case CAPSULE:
 			Vec3 bmin;
 			Vec3 bmax;
 			compute_local_bounds(tri.positions.array_view(), &bmin, &bmax);
-			Vec3 size = bmax - bmin;
 			Vec3 center = (bmin + bmax) * 0.5f;
-			float radius = math::max(math::max(size.x, size.z) * 0.5f, 1e-5f);
-			float height = math::max(0.0f, size.y - 2.0f * radius);
-			uint shape_idx = add_unique_shape(builder, {
-				.type = CAPSULE,
-				.height = height,
-				.radius_top = radius,
-				.radius_bottom = radius,
-			});
+			gltf::Shape shape;
+			if (mode == BOX)
+			{
+				Vec3 size = math::max(bmax - bmin, (Vec3){ 1e-5f, 1e-5f, 1e-5f });
+				shape = { .type = BOX, .size = size };
+			}
+			else if (mode == SPHERE)
+			{
+				float max_dist_sq = 0.0f;
+				foreach (p : tri.positions)
+				{
+					Vec3 d = p - center;
+					float dsq = d.dot(d);
+					if (dsq > max_dist_sq) max_dist_sq = dsq;
+				}
+				float radius = math::max(math::sqrt(max_dist_sq), 1e-5f);
+				shape = { .type = SPHERE, .radius = radius };
+			}
+			else
+			{
+				Vec3 size = bmax - bmin;
+				float radius = math::max(math::max(size.x, size.z) * 0.5f, 1e-5f);
+				float height = math::max(0.0f, size.y - 2.0f * radius);
+				shape = {
+					.type = CAPSULE,
+					.height = height,
+					.radius_top = radius,
+					.radius_bottom = radius,
+				};
+			}
 			gltf::Collider col = empty_collider();
-			col.shape = (int)shape_idx;
+			col.shape = (int)add_unique_shape(builder, shape);
 			attach_implicit_collider(builder, node_idx, name, center, col, attach, stats);
 		case CONVEX:
 			emit_convex_collider(builder, node_idx, visual_mesh_idx, name, tri, attach, stats);
@@ -339,8 +351,10 @@ fn void emit_collider_impl(
 			{
 				@pool()
 				{
-					int col_mesh = emit_collision_trimesh(builder, string::tformat("%s.collider", name), tri, stats);
-					attach_mesh_collider(builder, node_idx, name, col_mesh, false, CHILD, stats);
+					if (try col_mesh = emit_collision_trimesh(builder, string::tformat("%s.collider", name), tri, stats))
+					{
+						attach_mesh_collider(builder, node_idx, name, (int)col_mesh, false, CHILD, stats);
+					}
 				};
 			}
 			else
@@ -373,7 +387,7 @@ fn void emit_node_collider(
 	TriMesh* tri,
 	ColliderMode mode,
 	GlbExportStats* stats
-)
+) @private
 {
 	emit_collider_impl(builder, node_idx, visual_mesh_idx, name, tri, mode, DIRECT, stats);
 }
@@ -400,7 +414,7 @@ fn void emit_child_collider(
 	TriMesh* tri,
 	ColliderMode mode,
 	GlbExportStats* stats
-)
+) @private
 {
 	emit_collider_impl(builder, parent_node_idx, -1, name, tri, mode, CHILD, stats);
 }

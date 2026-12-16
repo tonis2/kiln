@@ -59,12 +59,6 @@ struct LoopQuadSplit @local
 	sz c_b_out;
 }
 
-struct LoopDistNode @local
-{
-	double dist;
-	uint vert;
-}
-
 struct LoopAxisFrame @local
 {
 	Vec3d e_axis;
@@ -76,11 +70,11 @@ struct LoopAxisFrame @local
 	Vec3d[17] centers;
 }
 
-fn ulong loop_edge_key(uint a, uint b) @local @inline
+struct LoopEdgeGraph @local
 {
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
+	List {LoopEdge} edges;
+	HashMap {ulong, sz} edge_map;
+	sz[] face_edge_ids;
 }
 
 fn bool loop_edge_is_manifold(LoopEdge* e) @local @inline
@@ -101,14 +95,6 @@ fn double loop_point_seg_dist2(Vec3d p, Vec3d a, Vec3d b) @local @inline
 	Vec3d proj = a + ab * t;
 	Vec3d d = p - proj;
 	return d.dot(d);
-}
-
-fn double loop_smoothstep(double edge0, double edge1, double x) @local @inline
-{
-	double denom = edge1 - edge0;
-	if (math::abs(denom) < 1e-12) return x >= edge1 ? 1.0 : 0.0;
-	double t = math::clamp((x - edge0) / denom, 0.0, 1.0);
-	return t * t * (3.0 - 2.0 * t);
 }
 
 fn double loop_wendland_c2(double d, double radius) @local @inline
@@ -193,28 +179,15 @@ fn void loop_compute_split_params(int cuts, double slide, double[] out_u) @local
 fn Vec3d loop_centripetal_catmull_rom(Vec3d p0, Vec3d p1, Vec3d p2, Vec3d p3, double u) @local
 {
 	Vec3d p_lin = p1 + (p2 - p1) * u;
-	double d01 = math::sqrt((p1 - p0).dot(p1 - p0));
-	double d12 = math::sqrt((p2 - p1).dot(p2 - p1));
-	double d23 = math::sqrt((p3 - p2).dot(p3 - p2));
+	double d01 = (p1 - p0).length();
+	double d12 = (p2 - p1).length();
+	double d23 = (p3 - p2).length();
 	if (d01 <= 1e-12 || d12 <= 1e-12 || d23 <= 1e-12) return p_lin;
 
-	double t0 = 0.0;
-	double t1 = math::sqrt(d01);
-	double t2 = t1 + math::sqrt(d12);
-	double t3 = t2 + math::sqrt(d23);
-	double t = t1 + u * (t2 - t1);
-
-	Vec3d a1 = p0 * ((t1 - t) / (t1 - t0)) + p1 * ((t - t0) / (t1 - t0));
-	Vec3d a2 = p1 * ((t2 - t) / (t2 - t1)) + p2 * ((t - t1) / (t2 - t1));
-	Vec3d a3 = p2 * ((t3 - t) / (t3 - t2)) + p3 * ((t - t2) / (t3 - t2));
-
-	Vec3d b1 = a1 * ((t2 - t) / (t2 - t0)) + a2 * ((t - t0) / (t2 - t0));
-	Vec3d b2 = a2 * ((t3 - t) / (t3 - t1)) + a3 * ((t - t1) / (t3 - t1));
-
-	Vec3d c = b1 * ((t2 - t) / (t2 - t1)) + b2 * ((t - t1) / (t2 - t1));
+	Vec3d c = kmath::catmull_rom_centripetal(p0, p1, p2, p3, u);
 	Vec3d disp = c - p_lin;
 	double max_disp = 0.35 * d12;
-	double disp_len = math::sqrt(disp.dot(disp));
+	double disp_len = disp.length();
 	if (disp_len > max_disp && disp_len > 1e-18)
 	{
 		c = p_lin + disp * (max_disp / disp_len);
@@ -231,19 +204,18 @@ fn bool loop_quad_has_distinct_verts(uint[] loop) @local @inline
 }
 
 // Inspect quad `fi` entered across directed edge `(a -> b)` and resolve opposite edge `(a_out -> b_out)`.
-fn bool loop_step_quad(
+fn LoopQuadSplit? loop_step_quad(
 	PolyMesh* m,
 	sz fi,
 	sz e_in,
 	sz[] face_edge_ids,
 	uint a_in,
-	uint b_in,
-	LoopQuadSplit* out_step) @local
+	uint b_in) @local
 {
 	Face f = m.faces[fi];
-	if (f.count != 4) return false;
+	if (f.count != 4) return NOT_FOUND~;
 	uint[] loop = m.face_indices(fi);
-	if (!loop_quad_has_distinct_verts(loop)) return false;
+	if (!loop_quad_has_distinct_verts(loop)) return NOT_FOUND~;
 
 	for (sz c = 0; c < 4; c++)
 	{
@@ -255,8 +227,8 @@ fn bool loop_step_quad(
 			sz c2 = (c + 2) % 4;
 			sz c3 = (c + 3) % 4;
 			sz e_out = face_edge_ids[f.start + c2];
-			if (e_out < 0 || e_out == e_in) return false;
-			*out_step = {
+			if (e_out < 0 || e_out == e_in) return NOT_FOUND~;
+			return {
 				.in_ring = true,
 				.fwd = true,
 				.e_in = e_in,
@@ -270,15 +242,14 @@ fn bool loop_step_quad(
 				.c_a_out = c3,
 				.c_b_out = c2,
 			};
-			return true;
 		}
 		if (u == b_in && v == a_in)
 		{
 			sz c2 = (c + 2) % 4;
 			sz c3 = (c + 3) % 4;
 			sz e_out = face_edge_ids[f.start + c2];
-			if (e_out < 0 || e_out == e_in) return false;
-			*out_step = {
+			if (e_out < 0 || e_out == e_in) return NOT_FOUND~;
+			return {
 				.in_ring = true,
 				.fwd = false,
 				.e_in = e_in,
@@ -292,26 +263,25 @@ fn bool loop_step_quad(
 				.c_a_out = c2,
 				.c_b_out = c3,
 			};
-			return true;
 		}
 	}
-	return false;
+	return NOT_FOUND~;
 }
 
 // Find longitudinal continuation vertex beyond `endpoint_v` opposite `other_v` across transverse quad neighbors.
-fn bool loop_find_continuation(
+fn Vec3d? loop_find_continuation(
 	PolyMesh* m,
 	LoopEdge[] edges,
 	sz[] face_edge_ids,
 	sz ei,
 	uint endpoint_v,
-	uint other_v,
-	Vec3d* out_pos) @local
+	uint other_v) @local
 {
 	LoopEdge* e = &edges[ei];
 	sz[2] inc_faces = { e.face_a, (e.inc_count == 2 && !e.same_dir) ? e.face_b : -1 };
 	uint[2] trans_verts;
 	sz[2] trans_edges = { -1, -1 };
+	sz[2] trans_faces = { -1, -1 };
 	sz n_trans = 0;
 
 	foreach (fq : inc_faces)
@@ -327,6 +297,7 @@ fn bool loop_find_continuation(
 			{
 				trans_verts[n_trans] = v;
 				trans_edges[n_trans] = face_edge_ids[f.start + c];
+				trans_faces[n_trans] = fq;
 				n_trans++;
 				break;
 			}
@@ -334,6 +305,7 @@ fn bool loop_find_continuation(
 			{
 				trans_verts[n_trans] = u;
 				trans_edges[n_trans] = face_edge_ids[f.start + c];
+				trans_faces[n_trans] = fq;
 				n_trans++;
 				break;
 			}
@@ -345,7 +317,7 @@ fn bool loop_find_continuation(
 	for (sz ti = 0; ti < n_trans; ti++)
 	{
 		sz te_idx = trans_edges[ti];
-		sz fq = inc_faces[ti];
+		sz fq = trans_faces[ti];
 		if (te_idx < 0) continue;
 		LoopEdge* te = &edges[te_idx];
 		if (!loop_edge_is_manifold(te) || te.inc_count != 2) continue;
@@ -362,28 +334,15 @@ fn bool loop_find_continuation(
 			uint v_cand = v_prev == ct ? v_next : v_prev;
 			if (v_cand == other_v) break;
 			// Reject valence-3 corners whose adjacent quad only wraps into the other transverse edge.
-			bool is_trans = false;
-			for (sz k = 0; k < n_trans; k++)
-			{
-				if (v_cand == trans_verts[k])
-				{
-					is_trans = true;
-					break;
-				}
-			}
-			if (!is_trans) cands[n_cands++] = v_cand;
+			if ((n_trans > 0 && v_cand == trans_verts[0]) || (n_trans > 1 && v_cand == trans_verts[1])) break;
+			cands[n_cands++] = v_cand;
 			break;
 		}
 	}
 
-	if (n_cands == 0) return false;
-	if (n_cands == 1 || cands[0] == cands[1])
-	{
-		*out_pos = m.verts[cands[0]];
-		return true;
-	}
-	*out_pos = (m.verts[cands[0]] + m.verts[cands[1]]) * 0.5;
-	return true;
+	if (n_cands == 0) return NOT_FOUND~;
+	if (n_cands == 1 || cands[0] == cands[1]) return m.verts[cands[0]];
+	return (m.verts[cands[0]] + m.verts[cands[1]]) * 0.5;
 }
 
 fn void loop_get_edge_splits(
@@ -435,7 +394,7 @@ fn void loop_push_corner_with_edge_splits(
 	if (has_uv) poly_uvs.push(uv_u);
 	if (u == v) return;
 
-	if (try ei = (*edge_map)[loop_edge_key(u, v)])
+	if (try ei = (*edge_map)[undirected_edge_key(u, v)])
 	{
 		LoopEdge* e = &edges[ei];
 		if (e.split)
@@ -474,8 +433,9 @@ fn bool loop_walk_ring_dir(
 	while (cur_face >= 0)
 	{
 		if (quad_splits[cur_face].in_ring) break;
-		LoopQuadSplit step;
-		if (!loop_step_quad(src, cur_face, cur_ei, face_edge_ids, cur_a, cur_b, &step)) break;
+		LoopQuadSplit? step_opt = loop_step_quad(src, cur_face, cur_ei, face_edge_ids, cur_a, cur_b);
+		if (catch step_opt) break;
+		LoopQuadSplit step = step_opt;
 		quad_splits[cur_face] = step;
 
 		if (step.e_out == seed_ei) return true;
@@ -502,45 +462,9 @@ fn bool loop_walk_ring_dir(
 	return false;
 }
 
-fn PolyMesh? loop_cut_single_pass(
-	PolyMesh* src,
-	Vec3d at,
-	Vec3d dir,
-	int cuts,
-	double slide,
-	bool smooth,
-	bool mirror_snap_x,
-	FaceSelector faces,
-	Allocator allocator,
-	bool* out_split_neg_x,
-	bool* out_split_pos_x) @local => @pool()
+// Build undirected edge adjacency across the entire mesh to walk rings and stitch non-quads.
+fn LoopEdgeGraph loop_build_edge_graph(PolyMesh* src) @local
 {
-	*out_split_neg_x = false;
-	*out_split_pos_x = false;
-
-	sz face_count = src.faces.len();
-	sz vert_count = src.verts.len();
-	if (face_count == 0 || vert_count == 0) return INVALID_LOOP_OP_ARGS~;
-
-	Vec3d d_unit = kmath::vec3d_safe_norm(dir);
-	if (d_unit.dot(d_unit) <= 0.5) return INVALID_LOOP_OP_ARGS~;
-
-	List {sz} sel_faces = select_faces(src, faces, tmem);
-	if (sel_faces.len() == 0) return INVALID_LOOP_OP_ARGS~;
-
-	bool[] is_sel_quad = alloc::new_array(tmem, bool, face_count);
-	sz sel_quad_count = 0;
-	foreach (fi : sel_faces)
-	{
-		if (src.faces[fi].count == 4)
-		{
-			is_sel_quad[fi] = true;
-			sel_quad_count++;
-		}
-	}
-	if (sel_quad_count == 0) return INVALID_LOOP_OP_ARGS~;
-
-	// Build undirected edge adjacency across the entire mesh to walk rings and stitch non-quads.
 	List {LoopEdge} edges;
 	edges.tinit(src.face_verts.len() / 2 + 16);
 	HashMap {ulong, sz} edge_map;
@@ -548,7 +472,7 @@ fn PolyMesh? loop_cut_single_pass(
 	sz[] face_edge_ids = alloc::new_array(tmem, sz, src.face_verts.len());
 	foreach (&fe : face_edge_ids) *fe = -1;
 
-	for (sz fi = 0; fi < face_count; fi++)
+	for (sz fi = 0; fi < src.faces.len(); fi++)
 	{
 		Face f = src.faces[fi];
 		if (f.count < 3) continue;
@@ -560,7 +484,7 @@ fn PolyMesh? loop_cut_single_pass(
 			if (u == v) continue;
 			uint lo = u < v ? u : v;
 			uint hi = u < v ? v : u;
-			ulong key = loop_edge_key(lo, hi);
+			ulong key = undirected_edge_key(lo, hi);
 			if (try idx = edge_map[key])
 			{
 				LoopEdge* e = edges.get_ref(idx);
@@ -590,7 +514,17 @@ fn PolyMesh? loop_cut_single_pass(
 		}
 	}
 
-	// Select seed edge on a selected quad aligned with `dir`, falling back to closest quad edge.
+	return { .edges = edges, .edge_map = edge_map, .face_edge_ids = face_edge_ids };
+}
+
+// Select seed edge on a selected quad aligned with `d_unit`, falling back to closest quad edge.
+fn sz? loop_pick_seed_edge(
+	PolyMesh* src,
+	LoopEdge[] edges,
+	bool[] is_sel_quad,
+	Vec3d at,
+	Vec3d d_unit) @local
+{
 	sz best_aligned = -1;
 	double best_aligned_d2 = double::max;
 	double best_aligned_dot = -1.0;
@@ -617,89 +551,43 @@ fn PolyMesh? loop_cut_single_pass(
 
 		if (abs_dot >= 0.35)
 		{
-			if (d2 < best_aligned_d2 - 1e-12 || (math::abs(d2 - best_aligned_d2) <= 1e-12 && abs_dot > best_aligned_dot))
+			if (d2 < best_aligned_d2 - 1e-12
+				|| (math::abs(d2 - best_aligned_d2) <= 1e-12 && abs_dot > best_aligned_dot))
 			{
 				best_aligned = ei;
 				best_aligned_d2 = d2;
 				best_aligned_dot = abs_dot;
 			}
 		}
-		else
+		else if (d2 < best_fallback_d2 - 1e-9
+			|| (math::abs(d2 - best_fallback_d2) <= 1e-9 && abs_dot > best_fallback_dot))
 		{
-			if (d2 < best_fallback_d2 - 1e-9 || (math::abs(d2 - best_fallback_d2) <= 1e-9 && abs_dot > best_fallback_dot))
-			{
-				best_fallback = ei;
-				best_fallback_d2 = d2;
-				best_fallback_dot = abs_dot;
-			}
+			best_fallback = ei;
+			best_fallback_d2 = d2;
+			best_fallback_dot = abs_dot;
 		}
 	}
 
 	sz seed_ei = best_aligned >= 0 ? best_aligned : best_fallback;
 	if (seed_ei < 0) return INVALID_LOOP_OP_ARGS~;
+	return seed_ei;
+}
 
-	LoopEdge seed_e = edges[seed_ei];
-	uint a0 = seed_e.v0;
-	uint b0 = seed_e.v1;
-	if ((src.verts[b0] - src.verts[a0]).dot(d_unit) < 0.0)
-	{
-		a0 = seed_e.v1;
-		b0 = seed_e.v0;
-	}
-
-	LoopQuadSplit[] quad_splits = alloc::new_array(tmem, LoopQuadSplit, face_count);
-	bool[] edge_queued = alloc::new_array(tmem, bool, edges.len());
-	List {LoopCutStep} cut_steps;
-	cut_steps.tinit(64);
-	cut_steps.push({ .edge_idx = seed_ei, .a = a0, .b = b0 });
-	edge_queued[seed_ei] = true;
-
-	// Walk Direction 1 from seed edge across first incident quad, then Direction 2 if open.
-	sz dir1_start = -1;
-	if (seed_e.face_a >= 0 && src.faces[seed_e.face_a].count == 4)
-	{
-		dir1_start = seed_e.face_a;
-	}
-	else if (seed_e.inc_count == 2 && seed_e.face_b >= 0 && src.faces[seed_e.face_b].count == 4)
-	{
-		dir1_start = seed_e.face_b;
-	}
-
-	bool closed_ring = loop_walk_ring_dir(
-		src, dir1_start, seed_ei, a0, b0, edges.array_view(), face_edge_ids,
-		quad_splits, edge_queued, &cut_steps);
-
-	if (!closed_ring && seed_e.inc_count == 2 && seed_e.face_b >= 0 && seed_e.face_b != dir1_start)
-	{
-		sz dir2_start = src.faces[seed_e.face_b].count == 4 && !quad_splits[seed_e.face_b].in_ring ? seed_e.face_b : -1;
-		(void)loop_walk_ring_dir(
-			src, dir2_start, seed_ei, a0, b0, edges.array_view(), face_edge_ids,
-			quad_splits, edge_queued, &cut_steps);
-	}
-
-	// Build output mesh preserving mesh-level metadata and region table.
-	PolyMesh out;
-	out.init(allocator);
-	defer catch out.free();
-	out.smooth_shading = src.smooth_shading;
-	out.smooth_angle_deg = src.smooth_angle_deg;
-	out.pivot = src.pivot;
-	out.collider = src.collider;
-	out.extras.merge_from(&src.extras);
-	out.copy_regions_from(src);
-
-	bool has_uv = src.uvs.len() == src.face_verts.len() && src.uvs.len() > 0;
-	out.verts.reserve(vert_count + cut_steps.len() * (sz)cuts);
-	out.verts.push_all(src.verts.array_view());
-
-	double[MAX_LOOP_CUTS] u_params;
-	loop_compute_split_params(cuts, slide, u_params[:cuts]);
-
-	List {uint} split_verts;
-	split_verts.tinit(cut_steps.len() * (sz)cuts);
-	List {double} split_ts;
-	split_ts.tinit(cut_steps.len() * (sz)cuts);
-
+fn void loop_emit_cut_vertices(
+	PolyMesh* src,
+	PolyMesh* out,
+	LoopEdge[] edges,
+	sz[] face_edge_ids,
+	LoopCutStep[] cut_steps,
+	double[] u_params,
+	bool smooth,
+	bool mirror_snap_x,
+	List {uint}* split_verts,
+	List {double}* split_ts,
+	bool* out_split_neg_x,
+	bool* out_split_pos_x) @local
+{
+	int cuts = (int)u_params.len;
 	foreach (cs : cut_steps)
 	{
 		LoopEdge* e = &edges[cs.edge_idx];
@@ -707,11 +595,21 @@ fn PolyMesh? loop_cut_single_pass(
 
 		Vec3d pa = src.verts[cs.a];
 		Vec3d pb = src.verts[cs.b];
-		Vec3d p_prev;
-		Vec3d p_next;
-		bool use_catmull = smooth
-			&& loop_find_continuation(src, edges.array_view(), face_edge_ids, cs.edge_idx, cs.a, cs.b, &p_prev)
-			&& loop_find_continuation(src, edges.array_view(), face_edge_ids, cs.edge_idx, cs.b, cs.a, &p_next);
+		Vec3d p_prev = { 0, 0, 0 };
+		Vec3d p_next = { 0, 0, 0 };
+		bool use_catmull = false;
+		if (smooth)
+		{
+			if (try pv = loop_find_continuation(src, edges, face_edge_ids, cs.edge_idx, cs.a, cs.b))
+			{
+				if (try nv = loop_find_continuation(src, edges, face_edge_ids, cs.edge_idx, cs.b, cs.a))
+				{
+					p_prev = pv;
+					p_next = nv;
+					use_catmull = true;
+				}
+			}
+		}
 		bool edge_on_x0 = mirror_snap_x && math::abs(pa.x) <= 1e-7 && math::abs(pb.x) <= 1e-7;
 
 		e.split = true;
@@ -734,15 +632,19 @@ fn PolyMesh? loop_cut_single_pass(
 			split_ts.push(uk);
 		}
 	}
+}
 
-	uint[] sv_slice = split_verts.array_view();
-	double[] st_slice = split_ts.array_view();
-
-	sz est_faces = face_count + cut_steps.len() * (sz)cuts;
-	out.faces.reserve(est_faces);
-	out.face_verts.reserve(src.face_verts.len() + cut_steps.len() * (sz)cuts * 4);
-	if (has_uv) out.uvs.reserve(src.uvs.len() + cut_steps.len() * (sz)cuts * 4);
-
+fn void loop_emit_cut_faces(
+	PolyMesh* src,
+	PolyMesh* out,
+	LoopEdge[] edges,
+	HashMap {ulong, sz}* edge_map,
+	LoopQuadSplit[] quad_splits,
+	int cuts,
+	uint[] sv_slice,
+	double[] st_slice,
+	bool has_uv) @local
+{
 	uint[] row_in = alloc::new_array(tmem, uint, (sz)(cuts + 2));
 	uint[] row_out = alloc::new_array(tmem, uint, (sz)(cuts + 2));
 	Vec2f[] uv_in = alloc::new_array(tmem, Vec2f, (sz)(cuts + 2));
@@ -755,7 +657,7 @@ fn PolyMesh? loop_cut_single_pass(
 	List {Vec2f} poly_uv;
 	poly_uv.tinit(32);
 
-	for (sz fi = 0; fi < face_count; fi++)
+	for (sz fi = 0; fi < src.faces.len(); fi++)
 	{
 		Face f = src.faces[fi];
 		if (f.count < 3) continue;
@@ -772,7 +674,7 @@ fn PolyMesh? loop_cut_single_pass(
 				Vec2f ub = has_uv ? src.uvs[f.start + cn] : (Vec2f){ 0, 0 };
 				loop_push_corner_with_edge_splits(
 					&poly_v, &poly_uv, has_uv, loop[c], loop[cn], ua, ub,
-					edges.array_view(), &edge_map, cuts, sv_slice, st_slice,
+					edges, edge_map, cuts, sv_slice, st_slice,
 					tmp_v[:cuts], tmp_t[:cuts]);
 			}
 			out.add_face(poly_v.array_view(), f.material, f.smooth_mode, f.smooth_angle_deg, f.uv_weight, f.region_id);
@@ -837,7 +739,7 @@ fn PolyMesh? loop_cut_single_pass(
 					sz cn = (c + 1) % 4;
 					loop_push_corner_with_edge_splits(
 						&poly_v, &poly_uv, has_uv, qv[c], qv[cn], quv[c], quv[cn],
-						edges.array_view(), &edge_map, cuts, sv_slice, st_slice,
+						edges, edge_map, cuts, sv_slice, st_slice,
 						tmp_v[:cuts], tmp_t[:cuts]);
 				}
 				out.add_face(poly_v.array_view(), f.material, f.smooth_mode, f.smooth_angle_deg, f.uv_weight, f.region_id);
@@ -850,38 +752,169 @@ fn PolyMesh? loop_cut_single_pass(
 			}
 		}
 	}
+}
 
-	if (src.edge_creases.len() > 0)
+fn void loop_propagate_one_crease(
+	PolyMesh* out,
+	LoopEdge[] edges,
+	HashMap {ulong, sz}* edge_map,
+	int cuts,
+	uint[] sv_slice,
+	sz vert_count,
+	ulong raw_key,
+	double w) @local
+{
+	uint a = (uint)(raw_key >> 32);
+	uint b = (uint)raw_key;
+	if (w <= 0.0 || a == b || a >= vert_count || b >= vert_count) return;
+
+	if (try ei = (*edge_map)[undirected_edge_key(a, b)])
 	{
-		LoopEdge[] edge_slice = edges.array_view();
-		src.edge_creases.@each_entry(; entry)
+		LoopEdge* e = &edges[ei];
+		if (e.split)
 		{
-			uint a = (uint)(entry.key >> 32);
-			uint b = (uint)entry.key;
-			double w = entry.value;
-			if (w > 0.0 && a != b && a < vert_count && b < vert_count)
+			uint prev = e.split_a;
+			for (int k = 0; k < cuts; k++)
 			{
-				bool handled_split = false;
-				if (try ei = edge_map[loop_edge_key(a, b)])
-				{
-					LoopEdge* e = &edge_slice[ei];
-					if (e.split)
-					{
-						uint prev = e.split_a;
-						for (int k = 0; k < cuts; k++)
-						{
-							uint mid = sv_slice[e.split_off + k];
-							out.set_edge_crease(prev, mid, w);
-							prev = mid;
-						}
-						out.set_edge_crease(prev, e.split_b, w);
-						handled_split = true;
-					}
-				}
-				if (!handled_split) out.set_edge_crease(a, b, w);
+				uint mid = sv_slice[e.split_off + k];
+				out.set_edge_crease(prev, mid, w);
+				prev = mid;
 			}
-		};
+			out.set_edge_crease(prev, e.split_b, w);
+			return;
+		}
 	}
+	out.set_edge_crease(a, b, w);
+}
+
+fn void loop_propagate_creases(
+	PolyMesh* src,
+	PolyMesh* out,
+	LoopEdge[] edges,
+	HashMap {ulong, sz}* edge_map,
+	int cuts,
+	uint[] sv_slice) @local
+{
+	if (src.edge_creases.len() == 0) return;
+	sz vert_count = src.verts.len();
+
+	src.edge_creases.@each_entry(; entry)
+	{
+		loop_propagate_one_crease(out, edges, edge_map, cuts, sv_slice, vert_count, entry.key, entry.value);
+	};
+}
+
+fn PolyMesh? loop_cut_single_pass(
+	PolyMesh* src,
+	Vec3d at,
+	Vec3d dir,
+	int cuts,
+	double slide,
+	bool smooth,
+	bool mirror_snap_x,
+	FaceSelector faces,
+	Allocator allocator,
+	bool* out_split_neg_x,
+	bool* out_split_pos_x) @local => @pool()
+{
+	*out_split_neg_x = false;
+	*out_split_pos_x = false;
+
+	sz face_count = src.faces.len();
+	sz vert_count = src.verts.len();
+	if (face_count == 0 || vert_count == 0) return INVALID_LOOP_OP_ARGS~;
+
+	Vec3d d_unit = kmath::vec3d_safe_norm(dir);
+	if (d_unit.dot(d_unit) <= 0.5) return INVALID_LOOP_OP_ARGS~;
+
+	List {sz} sel_faces = select_faces(src, faces, tmem);
+	if (sel_faces.len() == 0) return INVALID_LOOP_OP_ARGS~;
+
+	bool[] is_sel_quad = alloc::new_array(tmem, bool, face_count);
+	sz sel_quad_count = 0;
+	foreach (fi : sel_faces)
+	{
+		if (src.faces[fi].count == 4)
+		{
+			is_sel_quad[fi] = true;
+			sel_quad_count++;
+		}
+	}
+	if (sel_quad_count == 0) return INVALID_LOOP_OP_ARGS~;
+
+	LoopEdgeGraph graph = loop_build_edge_graph(src);
+	LoopEdge[] edge_slice = graph.edges.array_view();
+	sz seed_ei = loop_pick_seed_edge(src, edge_slice, is_sel_quad, at, d_unit)!;
+
+	LoopEdge seed_e = edge_slice[seed_ei];
+	uint a0 = seed_e.v0;
+	uint b0 = seed_e.v1;
+	if ((src.verts[b0] - src.verts[a0]).dot(d_unit) < 0.0)
+	{
+		a0 = seed_e.v1;
+		b0 = seed_e.v0;
+	}
+
+	LoopQuadSplit[] quad_splits = alloc::new_array(tmem, LoopQuadSplit, face_count);
+	bool[] edge_queued = alloc::new_array(tmem, bool, edge_slice.len);
+	List {LoopCutStep} cut_steps;
+	cut_steps.tinit(64);
+	cut_steps.push({ .edge_idx = seed_ei, .a = a0, .b = b0 });
+	edge_queued[seed_ei] = true;
+
+	// Walk Direction 1 from seed edge across first incident quad, then Direction 2 if open.
+	sz dir1_start = -1;
+	if (seed_e.face_a >= 0 && src.faces[seed_e.face_a].count == 4)
+	{
+		dir1_start = seed_e.face_a;
+	}
+	else if (seed_e.inc_count == 2 && seed_e.face_b >= 0 && src.faces[seed_e.face_b].count == 4)
+	{
+		dir1_start = seed_e.face_b;
+	}
+
+	bool closed_ring = loop_walk_ring_dir(
+		src, dir1_start, seed_ei, a0, b0, edge_slice, graph.face_edge_ids,
+		quad_splits, edge_queued, &cut_steps);
+
+	if (!closed_ring && seed_e.inc_count == 2 && seed_e.face_b >= 0 && seed_e.face_b != dir1_start)
+	{
+		sz dir2_start = src.faces[seed_e.face_b].count == 4 && !quad_splits[seed_e.face_b].in_ring ? seed_e.face_b : -1;
+		(void)loop_walk_ring_dir(
+			src, dir2_start, seed_ei, a0, b0, edge_slice, graph.face_edge_ids,
+			quad_splits, edge_queued, &cut_steps);
+	}
+
+	PolyMesh out;
+	out.init_like(src, allocator);
+
+	bool has_uv = src.uvs.len() == src.face_verts.len() && src.uvs.len() > 0;
+	out.verts.reserve(vert_count + cut_steps.len() * (sz)cuts);
+	out.verts.push_all(src.verts.array_view());
+
+	double[MAX_LOOP_CUTS] u_params;
+	loop_compute_split_params(cuts, slide, u_params[:cuts]);
+
+	List {uint} split_verts;
+	split_verts.tinit(cut_steps.len() * (sz)cuts);
+	List {double} split_ts;
+	split_ts.tinit(cut_steps.len() * (sz)cuts);
+
+	loop_emit_cut_vertices(
+		src, &out, edge_slice, graph.face_edge_ids, cut_steps.array_view(),
+		u_params[:cuts], smooth, mirror_snap_x, &split_verts, &split_ts,
+		out_split_neg_x, out_split_pos_x);
+
+	uint[] sv_slice = split_verts.array_view();
+	double[] st_slice = split_ts.array_view();
+
+	sz est_faces = face_count + cut_steps.len() * (sz)cuts;
+	out.faces.reserve(est_faces);
+	out.face_verts.reserve(src.face_verts.len() + cut_steps.len() * (sz)cuts * 4);
+	if (has_uv) out.uvs.reserve(src.uvs.len() + cut_steps.len() * (sz)cuts * 4);
+
+	loop_emit_cut_faces(src, &out, edge_slice, &graph.edge_map, quad_splits, cuts, sv_slice, st_slice, has_uv);
+	loop_propagate_creases(src, &out, edge_slice, &graph.edge_map, cuts, sv_slice);
 
 	return out;
 }
@@ -957,120 +990,13 @@ fn PolyMesh? op_loop_cut(
 	return pass1;
 }
 
-fn void loop_heap_push(List {LoopDistNode}* heap, LoopDistNode node) @local
+fn Vec3d loop_sym3_mul(double[6] c, Vec3d v) @local @inline
 {
-	sz idx = heap.len();
-	heap.push(node);
-	while (idx > 0)
-	{
-		sz parent = (idx - 1) / 2;
-		if ((*heap)[parent].dist <= (*heap)[idx].dist) break;
-		LoopDistNode tmp = (*heap)[parent];
-		(*heap)[parent] = (*heap)[idx];
-		(*heap)[idx] = tmp;
-		idx = parent;
-	}
-}
-
-fn LoopDistNode loop_heap_pop(List {LoopDistNode}* heap) @local
-{
-	LoopDistNode top = (*heap)[0];
-	sz last = heap.len() - 1;
-	(*heap)[0] = (*heap)[last];
-	(void)heap.pop();
-	sz idx = 0;
-	while (true)
-	{
-		sz left = idx * 2 + 1;
-		sz right = left + 1;
-		sz smallest = idx;
-		if (left < last && (*heap)[left].dist < (*heap)[smallest].dist) smallest = left;
-		if (right < last && (*heap)[right].dist < (*heap)[smallest].dist) smallest = right;
-		if (smallest == idx) break;
-		LoopDistNode tmp = (*heap)[idx];
-		(*heap)[idx] = (*heap)[smallest];
-		(*heap)[smallest] = tmp;
-		idx = smallest;
-	}
-	return top;
-}
-
-// Compute principal eigenvector of a 3x3 symmetric covariance matrix via Jacobi rotations.
-fn bool loop_jacobi_principal_axis(double[3][3] cov, Vec3d* out_axis) @local
-{
-	double[3][3] a = cov;
-	double[3][3] v = {
-		{ 1.0, 0.0, 0.0 },
-		{ 0.0, 1.0, 0.0 },
-		{ 0.0, 0.0, 1.0 },
+	return {
+		c[0] * v.x + c[1] * v.y + c[2] * v.z,
+		c[1] * v.x + c[3] * v.y + c[4] * v.z,
+		c[2] * v.x + c[4] * v.y + c[5] * v.z,
 	};
-	const int[3] PAIR_P = { 0, 0, 1 };
-	const int[3] PAIR_Q = { 1, 2, 2 };
-
-	for (int sweep = 0; sweep < 20; sweep++)
-	{
-		for (int pair = 0; pair < 3; pair++)
-		{
-			int p = PAIR_P[pair];
-			int q = PAIR_Q[pair];
-			double g = a[p][q];
-			if (math::abs(g) <= 1e-24) continue;
-
-			double tau = (a[q][q] - a[p][p]) / (2.0 * g);
-			double t = tau >= 0.0
-				? 1.0 / (tau + math::sqrt(1.0 + tau * tau))
-				: -1.0 / (-tau + math::sqrt(1.0 + tau * tau));
-			double c = 1.0 / math::sqrt(1.0 + t * t);
-			double s = t * c;
-
-			a[p][p] -= t * g;
-			a[q][q] += t * g;
-			a[p][q] = 0.0;
-			a[q][p] = 0.0;
-
-			for (int r = 0; r < 3; r++)
-			{
-				if (r == p || r == q) continue;
-				double arp = a[r][p];
-				double arq = a[r][q];
-				double np = c * arp - s * arq;
-				double nq = s * arp + c * arq;
-				a[r][p] = np;
-				a[p][r] = np;
-				a[r][q] = nq;
-				a[q][r] = nq;
-			}
-
-			for (int r = 0; r < 3; r++)
-			{
-				double vrp = v[r][p];
-				double vrq = v[r][q];
-				v[r][p] = c * vrp - s * vrq;
-				v[r][q] = s * vrp + c * vrq;
-			}
-		}
-	}
-
-	int best = 0;
-	if (a[1][1] > a[best][best]) best = 1;
-	if (a[2][2] > a[best][best]) best = 2;
-	double l_max = a[best][best];
-	if (l_max <= 1e-18) return false;
-
-	double l_mid = 0.0;
-	double l_min = double::max;
-	for (int k = 0; k < 3; k++)
-	{
-		if (k != best && a[k][k] > l_mid) l_mid = a[k][k];
-		if (a[k][k] < l_min) l_min = a[k][k];
-	}
-	// Reject 2D sheets/single planar rings (`l_min ~ 0`) and isotropic patches so wider probe resolves tube axis.
-	if (l_mid > l_max * 0.60 || l_min <= l_max * 1e-6) return false;
-
-	Vec3d axis = kmath::vec3d_safe_norm({ v[0][best], v[1][best], v[2][best] });
-	if (axis.dot(axis) <= 0.5) return false;
-	*out_axis = axis;
-	return true;
 }
 
 fn void loop_run_dijkstra(
@@ -1082,41 +1008,39 @@ fn void loop_run_dijkstra(
 	double[] out_dist) @local => @pool()
 {
 	foreach (&d : out_dist) *d = double::max;
-	List {LoopDistNode} heap;
-	heap.tinit(seeds.len * 4 + 32);
+	SculptDistHeap heap;
+	sculpt_heap_tinit(&heap, seeds.len * 4 + 32);
 
 	foreach (s : seeds)
 	{
 		if (out_dist[s] > 0.0)
 		{
 			out_dist[s] = 0.0;
-			loop_heap_push(&heap, { .dist = 0.0, .vert = s });
+			sculpt_heap_push(&heap, 0.0, s);
 		}
 	}
 
-	while (heap.len() > 0)
+	while (try cur = sculpt_heap_pop(&heap))
 	{
-		LoopDistNode cur = loop_heap_pop(&heap);
-		if (cur.dist > out_dist[cur.vert]) continue;
+		if (cur.key > out_dist[cur.val]) continue;
 
-		sz start = adj_off[cur.vert];
-		sz end = adj_off[cur.vert + 1];
+		sz start = adj_off[cur.val];
+		sz end = adj_off[cur.val + 1];
 		for (sz j = start; j < end; j++)
 		{
 			uint nb = adj_to[j];
-			double nd = cur.dist + adj_len[j];
+			double nd = cur.key + adj_len[j];
 			if (nd < max_dist && nd < out_dist[nb])
 			{
 				out_dist[nb] = nd;
-				loop_heap_push(&heap, { .dist = nd, .vert = nb });
+				sculpt_heap_push(&heap, nd, nb);
 			}
 		}
 	}
 }
 
-fn Vec3d loop_pca_axis_within_radius(PolyMesh* m, double[] dist, double radius, Vec3d fallback, bool* out_found = null) @local
+fn Vec3d? loop_pca_axis_within_radius(PolyMesh* m, double[] dist, double radius) @local
 {
-	if (out_found != null) *out_found = false;
 	Vec3d mean = { 0, 0, 0 };
 	sz count = 0;
 	for (sz vi = 0; vi < m.verts.len(); vi++)
@@ -1127,29 +1051,44 @@ fn Vec3d loop_pca_axis_within_radius(PolyMesh* m, double[] dist, double radius, 
 			count++;
 		}
 	}
-	if (count < 3) return fallback;
+	if (count < 3) return NOT_FOUND~;
 	mean /= (double)count;
 
-	double[3][3] cov;
+	double[6] cov;
 	for (sz vi = 0; vi < m.verts.len(); vi++)
 	{
 		if (dist[vi] >= radius) continue;
 		Vec3d d = m.verts[vi] - mean;
-		cov[0][0] += d.x * d.x;
-		cov[0][1] += d.x * d.y;
-		cov[0][2] += d.x * d.z;
-		cov[1][1] += d.y * d.y;
-		cov[1][2] += d.y * d.z;
-		cov[2][2] += d.z * d.z;
+		cov[0] += d.x * d.x;
+		cov[1] += d.x * d.y;
+		cov[2] += d.x * d.z;
+		cov[3] += d.y * d.y;
+		cov[4] += d.y * d.z;
+		cov[5] += d.z * d.z;
 	}
-	cov[1][0] = cov[0][1];
-	cov[2][0] = cov[0][2];
-	cov[2][1] = cov[1][2];
 
-	Vec3d e_axis;
-	if (!loop_jacobi_principal_axis(cov, &e_axis)) return fallback;
-	if (out_found != null) *out_found = true;
-	return e_axis;
+	Vec3d axis = kmath::jacobi_principal_axis(cov)!;
+	double l_max = axis.dot(loop_sym3_mul(cov, axis));
+	if (l_max <= 1e-18) return NOT_FOUND~;
+
+	// Project covariance onto the orthogonal plane to recover the remaining two eigenvalues.
+	Vec3d u;
+	Vec3d w;
+	kmath::orthonormal_basis_d(axis, &u, &w);
+	Vec3d cu = loop_sym3_mul(cov, u);
+	Vec3d cw = loop_sym3_mul(cov, w);
+	double b00 = u.dot(cu);
+	double b01 = u.dot(cw);
+	double b11 = w.dot(cw);
+	double half_tr = 0.5 * (b00 + b11);
+	double half_diff = 0.5 * (b00 - b11);
+	double disc = math::sqrt(half_diff * half_diff + b01 * b01);
+	double l_mid = half_tr + disc;
+	double l_min = half_tr - disc;
+
+	// Reject 2D sheets/single planar rings (`l_min ~ 0`) and isotropic patches so wider probe resolves tube axis.
+	if (l_mid > l_max * 0.60 || l_min <= l_max * 1e-6) return NOT_FOUND~;
+	return axis;
 }
 
 // Trace a closed circumferential ring loop around `e_axis` through `v_seed` when `at` targets
@@ -1418,14 +1357,16 @@ fn void loop_prepare_side_frame(
 	Vec3d e_axis = axis_fallback;
 	if (auto_axis)
 	{
-		bool found_pca = false;
-		e_axis = loop_pca_axis_within_radius(src, out_dist, max_d + 1e-6, axis_fallback, &found_pca);
-		if (!found_pca)
+		if (try pca = loop_pca_axis_within_radius(src, out_dist, max_d + 1e-6))
+		{
+			e_axis = pca;
+		}
+		else
 		{
 			double probe_r = math::max(radius * 2.5, 0.55);
 			double[] probe_dist = alloc::new_array(tmem, double, nv);
 			loop_run_dijkstra(single_seed[..], probe_r, adj_off, adj_to, adj_len, probe_dist);
-			e_axis = loop_pca_axis_within_radius(src, probe_dist, probe_r, axis_fallback);
+			e_axis = loop_pca_axis_within_radius(src, probe_dist, probe_r) ?? axis_fallback;
 		}
 	}
 
@@ -1437,12 +1378,107 @@ fn void loop_prepare_side_frame(
 		loop_run_dijkstra(seeds.array_view(), max_d, adj_off, adj_to, adj_len, out_dist);
 		if (auto_axis)
 		{
-			e_axis = loop_pca_axis_within_radius(src, out_dist, max_d + 1e-6, e_axis);
+			e_axis = loop_pca_axis_within_radius(src, out_dist, max_d + 1e-6) ?? e_axis;
 		}
 	}
 	if (auto_axis && e_axis.dot(axis_fallback) < 0.0) e_axis = -e_axis;
 
 	loop_build_axis_frame(src, out_dist, radius, e_axis, src.verts[v_seed], center_sym, out_frame);
+}
+
+fn double[] loop_build_adj_lengths(PolyMesh* src, SculptAdjacency* adj) @local
+{
+	sz nv = src.verts.len();
+	double[] adj_len = alloc::new_array(tmem, double, adj.adj.len);
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		Vec3d pv = src.verts[vi];
+		for (sz j = adj.adj_off[vi]; j < adj.adj_off[vi + 1]; j++)
+		{
+			adj_len[j] = (src.verts[adj.adj[j]] - pv).length();
+		}
+	}
+	return adj_len;
+}
+
+fn void loop_apply_ring_deform(
+	PolyMesh* src,
+	PolyMesh* out,
+	double[] dist_r,
+	LoopAxisFrame* frame_r,
+	bool has_mirror,
+	double[] dist_l,
+	LoopAxisFrame* frame_l,
+	Vec2d scale,
+	Vec3d shift,
+	Vec3d shift_l,
+	double radius,
+	bool center_sym,
+	bool[] is_x0) @local
+{
+	sz nv = src.verts.len();
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		Vec3d orig = src.verts[vi];
+		double wr = loop_wendland_c2(dist_r[vi], radius);
+		double wl = has_mirror ? loop_wendland_c2(dist_l[vi], radius) : 0.0;
+		if (wr <= 0.0 && wl <= 0.0) continue;
+
+		if (has_mirror && wr > 0.0 && wl > 0.0)
+		{
+			Vec3d dr = loop_compute_vertex_delta(frame_r, orig, scale, shift);
+			Vec3d dl = loop_compute_vertex_delta(frame_l, orig, scale, shift_l);
+			double w_union = wr + wl - wr * wl;
+			Vec3d d_blend = (dr * wr + dl * wl) / (wr + wl);
+			out.verts[vi] = orig + d_blend * w_union;
+		}
+		else if (wr > 0.0)
+		{
+			Vec3d dr = loop_compute_vertex_delta(frame_r, orig, scale, shift);
+			out.verts[vi] = orig + dr * wr;
+		}
+		else
+		{
+			Vec3d dl = loop_compute_vertex_delta(frame_l, orig, scale, shift_l);
+			out.verts[vi] = orig + dl * wl;
+		}
+
+		if (center_sym && is_x0[vi]) out.verts[vi].x = 0.0;
+	}
+}
+
+fn void loop_smooth_ring_transition(
+	PolyMesh* out,
+	SculptAdjacency* adj,
+	double[] dist_r,
+	bool has_mirror,
+	double[] dist_l,
+	double radius,
+	int smooth_iters,
+	bool center_sym,
+	bool[] is_x0) @local
+{
+	if (smooth_iters <= 0) return;
+
+	sz nv = out.verts.len();
+	double r_smooth = radius * 1.40;
+	double[] smooth_w = alloc::new_array(tmem, double, nv);
+	bool any_smooth = false;
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		double d = dist_r[vi];
+		if (has_mirror && dist_l[vi] < d) d = dist_l[vi];
+		if (d >= r_smooth || adj.is_boundary[vi] || adj.deg[vi] == 0) continue;
+		double sw = 1.0 - kmath::smoothstep_d(0.25 * radius, r_smooth, d);
+		if (sw > 0.0)
+		{
+			smooth_w[vi] = sw;
+			any_smooth = true;
+		}
+	}
+	if (!any_smooth) return;
+
+	sculpt_taubin_passes(out.verts.array_view(), adj, smooth_w, 1.0, smooth_iters, center_sym, is_x0, 0.45, -0.47);
 }
 
 <*
@@ -1515,72 +1551,8 @@ fn PolyMesh? op_shape_ring(
 	}
 	if (!any_sel_vert) return INVALID_LOOP_OP_ARGS~;
 
-	// Build deduplicated full-mesh 1-ring CSR graph for geodesic Dijkstra & Taubin smoothing.
-	HashMap {ulong, uint} edge_counts;
-	edge_counts.tinit(src.face_verts.len() + 16);
-	List {uint[2]} unique_edges;
-	unique_edges.tinit(src.face_verts.len() / 2 + 16);
-
-	for (sz fi = 0; fi < src.faces.len(); fi++)
-	{
-		uint[] loop = src.face_indices(fi);
-		if (loop.len < 2) continue;
-		for (sz k = 0; k < loop.len; k++)
-		{
-			uint v0 = loop[k];
-			uint v1 = loop[(k + 1) % loop.len];
-			if (v0 == v1) continue;
-			uint lo = v0 < v1 ? v0 : v1;
-			uint hi = v0 < v1 ? v1 : v0;
-			ulong key = loop_edge_key(lo, hi);
-			if (try cnt = edge_counts[key])
-			{
-				edge_counts[key] = cnt + 1;
-			}
-			else
-			{
-				edge_counts[key] = 1;
-				unique_edges.push({ lo, hi });
-			}
-		}
-	}
-
-	bool[] is_boundary = alloc::new_array(tmem, bool, nv);
-	uint[] deg = alloc::new_array(tmem, uint, nv);
-	foreach (e : unique_edges)
-	{
-		if ((edge_counts[loop_edge_key(e[0], e[1])] ?? 0) == 1)
-		{
-			is_boundary[e[0]] = true;
-			is_boundary[e[1]] = true;
-		}
-		deg[e[0]]++;
-		deg[e[1]]++;
-	}
-
-	sz[] adj_off = alloc::new_array(tmem, sz, nv + 1);
-	sz[] adj_cur = alloc::new_array(tmem, sz, nv);
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		adj_off[vi + 1] = adj_off[vi] + (sz)deg[vi];
-		adj_cur[vi] = adj_off[vi];
-	}
-
-	uint[] adj_to = alloc::new_array(tmem, uint, adj_off[nv]);
-	double[] adj_len = alloc::new_array(tmem, double, adj_off[nv]);
-	foreach (e : unique_edges)
-	{
-		uint a = e[0];
-		uint b = e[1];
-		Vec3d diff = src.verts[b] - src.verts[a];
-		double len = math::sqrt(diff.dot(diff));
-		sz ia = adj_cur[a]++;
-		sz ib = adj_cur[b]++;
-		adj_to[ia] = b;
-		adj_len[ia] = len;
-		adj_to[ib] = a;
-		adj_len[ib] = len;
-	}
+	SculptAdjacency adj = sculpt_build_adjacency(src);
+	double[] adj_len = loop_build_adj_lengths(src, &adj);
 
 	double max_d = radius * 1.45;
 	bool auto_axis = axis.dot(axis) <= 1e-12;
@@ -1591,7 +1563,7 @@ fn PolyMesh? op_shape_ring(
 	LoopAxisFrame frame_r;
 	loop_prepare_side_frame(
 		src, at, is_sel_vert, auto_axis, axis_init_r, radius, max_d, center_sym,
-		adj_off, adj_to, adj_len, dist_r, &frame_r);
+		adj.adj_off, adj.adj, adj_len, dist_r, &frame_r);
 
 	bool has_mirror = mirror_x && math::abs(at.x) > 1e-4;
 	double[] dist_l = {};
@@ -1619,7 +1591,7 @@ fn PolyMesh? op_shape_ring(
 		Vec3d e_axis_l_init = { -frame_r.e_axis.x, frame_r.e_axis.y, frame_r.e_axis.z };
 		loop_prepare_side_frame(
 			src, at_l, is_sel_l, auto_axis, e_axis_l_init, radius, max_d, center_sym,
-			adj_off, adj_to, adj_len, dist_l, &frame_l);
+			adj.adj_off, adj.adj, adj_len, dist_l, &frame_l);
 
 		if (math::abs(frame_l.e_axis.dot(e_axis_l_init)) > 0.999999)
 		{
@@ -1629,7 +1601,6 @@ fn PolyMesh? op_shape_ring(
 	}
 
 	PolyMesh out = src.clone(allocator);
-	defer catch out.free();
 
 	bool[] is_x0 = alloc::new_array(tmem, bool, nv);
 	if (center_sym)
@@ -1640,90 +1611,11 @@ fn PolyMesh? op_shape_ring(
 		}
 	}
 
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		Vec3d orig = src.verts[vi];
-		double wr = loop_wendland_c2(dist_r[vi], radius);
-		double wl = has_mirror ? loop_wendland_c2(dist_l[vi], radius) : 0.0;
-		if (wr <= 0.0 && wl <= 0.0) continue;
-
-		if (has_mirror && wr > 0.0 && wl > 0.0)
-		{
-			Vec3d dr = loop_compute_vertex_delta(&frame_r, orig, scale, shift);
-			Vec3d dl = loop_compute_vertex_delta(&frame_l, orig, scale, shift_l);
-			double w_union = wr + wl - wr * wl;
-			Vec3d d_blend = (dr * wr + dl * wl) / (wr + wl);
-			out.verts[vi] = orig + d_blend * w_union;
-		}
-		else if (wr > 0.0)
-		{
-			Vec3d dr = loop_compute_vertex_delta(&frame_r, orig, scale, shift);
-			out.verts[vi] = orig + dr * wr;
-		}
-		else
-		{
-			Vec3d dl = loop_compute_vertex_delta(&frame_l, orig, scale, shift_l);
-			out.verts[vi] = orig + dl * wl;
-		}
-
-		if (center_sym && is_x0[vi]) out.verts[vi].x = 0.0;
-	}
-
-	if (smooth_iters > 0)
-	{
-		double r_smooth = radius * 1.40;
-		double[] smooth_w = alloc::new_array(tmem, double, nv);
-		bool any_smooth = false;
-		for (sz vi = 0; vi < nv; vi++)
-		{
-			double d = dist_r[vi];
-			if (has_mirror && dist_l[vi] < d) d = dist_l[vi];
-			if (d >= r_smooth || is_boundary[vi] || deg[vi] == 0) continue;
-			double sw = 1.0 - loop_smoothstep(0.25 * radius, r_smooth, d);
-			if (sw > 0.0)
-			{
-				smooth_w[vi] = sw;
-				any_smooth = true;
-			}
-		}
-
-		if (any_smooth)
-		{
-			Vec3d[] cur = alloc::new_array(tmem, Vec3d, nv);
-			Vec3d[] nxt = alloc::new_array(tmem, Vec3d, nv);
-			cur[..] = out.verts.array_view()[..];
-
-			double[2] taubin = { 0.45, -0.47 };
-			for (int it = 0; it < smooth_iters; it++)
-			{
-				foreach (fac : taubin)
-				{
-					for (sz vi = 0; vi < nv; vi++)
-					{
-						double sw = smooth_w[vi];
-						uint d = deg[vi];
-						if (sw <= 0.0 || d == 0)
-						{
-							nxt[vi] = cur[vi];
-							continue;
-						}
-						Vec3d nb_sum = { 0.0, 0.0, 0.0 };
-						sz s0 = adj_off[vi];
-						sz s1 = adj_off[vi + 1];
-						for (sz j = s0; j < s1; j++) nb_sum += cur[adj_to[j]];
-						Vec3d lap = nb_sum / (double)d - cur[vi];
-						Vec3d p = cur[vi] + lap * (fac * sw);
-						if (center_sym && is_x0[vi]) p.x = 0.0;
-						nxt[vi] = p;
-					}
-					Vec3d[] tmp = cur;
-					cur = nxt;
-					nxt = tmp;
-				}
-			}
-			out.verts.array_view()[..] = cur[..];
-		}
-	}
+	loop_apply_ring_deform(
+		src, &out, dist_r, &frame_r, has_mirror, dist_l, &frame_l,
+		scale, shift, shift_l, radius, center_sym, is_x0);
+	loop_smooth_ring_transition(
+		&out, &adj, dist_r, has_mirror, dist_l, radius, smooth_iters, center_sym, is_x0);
 
 	return out;
 }

@@ -46,19 +46,10 @@ struct SubsurfVertAccum @local
 	double sharp_w2;
 }
 
-fn ulong subsurf_edge_key(uint a, uint b) @local @inline
-{
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
-}
-
 fn bool subsurf_is_dihedral_creased(Vec3d na, Vec3d nb, double crease_angle_deg) @local @inline
 {
 	if (na.dot(na) <= 0.5 || nb.dot(nb) <= 0.5) return false;
-	double cos_angle = math::clamp(na.dot(nb), -1.0, 1.0);
-	double angle_deg = kmath::rad_to_deg(math::acos(cos_angle));
-	return angle_deg >= crease_angle_deg - 1e-9;
+	return compute_dihedral_deg(na, nb) >= crease_angle_deg - 1e-9;
 }
 
 fn void subsurf_accum_endpoint(SubsurfVertAccum[] vacc, uint v, uint other, Vec3d mid, double weight) @local @inline
@@ -89,7 +80,7 @@ fn void subsurf_accum_endpoint(SubsurfVertAccum[] vacc, uint v, uint other, Vec3
 }
 
 // Predict the final face count across `levels` iterations without allocating geometry.
-fn sz? subsurf_check_face_budget(PolyMesh* m, int levels) @local
+fn void? subsurf_check_face_budget(PolyMesh* m, int levels) @local
 {
 	sz faces = 0;
 	foreach (f : m.faces)
@@ -106,7 +97,6 @@ fn sz? subsurf_check_face_budget(PolyMesh* m, int levels) @local
 		if (faces > MAX_SUBSURF_FACES / 4) return SUBSURF_LIMIT_EXCEEDED~;
 		faces *= 4;
 	}
-	return faces;
 }
 
 // Execute a single n-gon Catmull-Clark iteration using `@pool()` for step-local scratch.
@@ -155,7 +145,7 @@ fn PolyMesh subsurf_step(
 			vacc[a].face_sum += centroid;
 			vacc[a].face_count++;
 
-			ulong key = subsurf_edge_key(a, b);
+			ulong key = undirected_edge_key(a, b);
 			uint ei;
 			if (try existing = edge_map[key])
 			{
@@ -208,11 +198,7 @@ fn PolyMesh subsurf_step(
 	}
 
 	PolyMesh out;
-	out.init(allocator);
-	out.smooth_shading = src.smooth_shading;
-	out.smooth_angle_deg = src.smooth_angle_deg;
-	out.pivot = src.pivot;
-	out.copy_regions_from(src);
+	out.init_like(src, allocator);
 
 	out.verts.reserve(vert_count + edges.len() + valid_faces);
 	out.faces.reserve(next_faces);
@@ -260,10 +246,6 @@ fn PolyMesh subsurf_step(
 				if (blend >= 1.0)
 				{
 					updated = sharp_pos;
-				}
-				else if (blend <= 0.0)
-				{
-					updated = smooth;
 				}
 				else
 				{
@@ -376,7 +358,7 @@ fn PolyMesh? op_subsurf(
 		return INVALID_SUBSURF_ARGS~;
 	}
 
-	(void)subsurf_check_face_budget(m, levels)!;
+	subsurf_check_face_budget(m, levels)!;
 
 	PolyMesh cur = subsurf_step(m, crease, crease_angle_deg, allocator);
 	for (int lv = 1; lv < levels; lv++)

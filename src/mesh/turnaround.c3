@@ -10,7 +10,6 @@
 module kiln::mesh;
 
 import std::collections::list;
-import std::collections::map;
 import std::io::file;
 import std::math;
 import std::math::vector;
@@ -104,6 +103,18 @@ struct ScanRun @local
 {
 	int x0;
 	int x1;
+}
+
+struct LegPair @local
+{
+	ScanRun left;
+	ScanRun right;
+}
+
+struct VertRun @local
+{
+	uint y0;
+	uint y1;
 }
 
 struct ScanRow @local
@@ -398,19 +409,14 @@ fn RowTable? build_row_table(bool[] mask, uint w, uint h) @local
 	for (uint y = 0; y < h; y++)
 	{
 		sz row_off = (sz)y * (sz)w;
-		bool has_fg = false;
 		for (uint x = 0; x < w; x++)
 		{
 			if (mask[row_off + (sz)x])
 			{
-				has_fg = true;
+				if (y < y_top) y_top = y;
+				if (y > y_bot) y_bot = y;
 				break;
 			}
-		}
-		if (has_fg)
-		{
-			if (y < y_top) y_top = y;
-			if (y > y_bot) y_bot = y;
 		}
 	}
 
@@ -481,36 +487,37 @@ fn ScanRun[] row_runs(RowTable* rt, uint y) @local @inline
 	return rt.runs.array_view()[sr.start : sr.count];
 }
 
-fn bool find_central_run(RowTable* rt, uint y, double x_center, ScanRun* out_run) @local
+fn ScanRun? find_central_run(RowTable* rt, uint y, double x_center) @local
 {
 	ScanRun[] runs = row_runs(rt, y);
-	if (runs.len == 0) return false;
+	if (runs.len == 0) return NOT_FOUND~;
 
 	bool found = false;
+	ScanRun best;
 	double best_dist = double::max;
 	foreach (r : runs)
 	{
-		if ((double)r.x0 - 1.5 <= x_center && (double)r.x1 + 1.5 >= x_center)
+		if ((double)r.x0 - 1.5 > x_center || (double)r.x1 + 1.5 < x_center) continue;
+		double mid = 0.5 * (double)(r.x0 + r.x1);
+		double d = math::abs(mid - x_center);
+		if (!found || d < best_dist)
 		{
-			double mid = 0.5 * (double)(r.x0 + r.x1);
-			double d = math::abs(mid - x_center);
-			if (!found || d < best_dist)
-			{
-				best_dist = d;
-				*out_run = r;
-				found = true;
-			}
+			best_dist = d;
+			best = r;
+			found = true;
 		}
 	}
-	return found;
+	if (!found) return NOT_FOUND~;
+	return best;
 }
 
-fn bool find_nearest_run(RowTable* rt, uint y, double x_center, double max_offset, ScanRun* out_run) @local
+fn ScanRun? find_nearest_run(RowTable* rt, uint y, double x_center, double max_offset) @local
 {
-	if (find_central_run(rt, y, x_center, out_run)) return true;
+	if (try central = find_central_run(rt, y, x_center)) return central;
 
 	ScanRun[] runs = row_runs(rt, y);
 	bool found = false;
+	ScanRun best;
 	double best_dist = max_offset;
 	foreach (r : runs)
 	{
@@ -519,11 +526,12 @@ fn bool find_nearest_run(RowTable* rt, uint y, double x_center, double max_offse
 		if (d <= best_dist)
 		{
 			best_dist = d;
-			*out_run = r;
+			best = r;
 			found = true;
 		}
 	}
-	return found;
+	if (!found) return NOT_FOUND~;
+	return best;
 }
 
 fn double estimate_front_x_center(RowTable* rt, bool[] mask, uint w) @local
@@ -563,8 +571,7 @@ fn double estimate_front_x_center(RowTable* rt, bool[] mask, uint w) @local
 	{
 		double t = row_to_t(rt, y);
 		if (!((t >= 0.48 && t <= 0.68) || (t >= 0.84 && t <= 0.96))) continue;
-		ScanRun r;
-		if (find_central_run(rt, y, x_med, &r))
+		if (try r = find_central_run(rt, y, x_med))
 		{
 			mids.push(0.5 * (double)(r.x0 + r.x1));
 		}
@@ -573,17 +580,15 @@ fn double estimate_front_x_center(RowTable* rt, bool[] mask, uint w) @local
 }
 
 // Find the innermost pair of leg runs straddling `x_center` within `max_leg_offset`.
-fn bool find_leg_pair(
+fn LegPair? find_leg_pair(
 	RowTable* rt,
 	uint y,
 	double x_center,
 	double max_leg_offset,
-	int min_leg_px,
-	ScanRun* out_left,
-	ScanRun* out_right) @local
+	int min_leg_px) @local
 {
 	ScanRun[] runs = row_runs(rt, y);
-	if (runs.len < 2) return false;
+	if (runs.len < 2) return NOT_FOUND~;
 
 	bool has_l = false;
 	bool has_r = false;
@@ -621,11 +626,9 @@ fn bool find_leg_pair(
 		}
 	}
 
-	if (!has_l || !has_r) return false;
-	if (best_r.x0 - best_l.x1 - 1 < 1) return false;
-	*out_left = best_l;
-	*out_right = best_r;
-	return true;
+	if (!has_l || !has_r) return NOT_FOUND~;
+	if (best_r.x0 - best_l.x1 - 1 < 1) return NOT_FOUND~;
+	return { .left = best_l, .right = best_r };
 }
 
 fn double detect_crotch_t(RowTable* rt, double x_center) @local
@@ -646,9 +649,7 @@ fn double detect_crotch_t(RowTable* rt, double x_center) @local
 	// Scan downward from torso into thighs so touching knees/ankles never trigger early.
 	for (uint y = y_hi; y <= y_lo; y++)
 	{
-		ScanRun rl;
-		ScanRun rr;
-		if (find_leg_pair(rt, y, x_center, max_leg_off, min_leg_px, &rl, &rr))
+		if (@ok(find_leg_pair(rt, y, x_center, max_leg_off, min_leg_px)))
 		{
 			if (!saw_pelvis) continue;
 			if (split_streak == 0) first_split_y = y;
@@ -662,10 +663,9 @@ fn double detect_crotch_t(RowTable* rt, double x_center) @local
 		else
 		{
 			split_streak = 0;
-			ScanRun rc;
-			if (find_central_run(rt, y, x_center, &rc) && (rc.x1 - rc.x0 + 1) >= min_leg_px * 2)
+			if (try rc = find_central_run(rt, y, x_center))
 			{
-				saw_pelvis = true;
+				if ((rc.x1 - rc.x0 + 1) >= min_leg_px * 2) saw_pelvis = true;
 			}
 		}
 	}
@@ -690,8 +690,7 @@ fn double detect_neck_t(RowTable* rt, double x_center, double* out_head_w_px) @l
 	head_mids.tinit(64);
 	for (uint y = t_to_row(rt, 0.96); y <= t_to_row(rt, 0.84); y++)
 	{
-		ScanRun r;
-		if (find_nearest_run(rt, y, x_center, 0.18 * fg_h, &r))
+		if (try r = find_nearest_run(rt, y, x_center, 0.18 * fg_h))
 		{
 			head_mids.push(0.5 * (double)(r.x0 + r.x1));
 		}
@@ -703,8 +702,7 @@ fn double detect_neck_t(RowTable* rt, double x_center, double* out_head_w_px) @l
 	for (sz i = 0; i < n; i++)
 	{
 		uint y = y_top_head + (uint)i;
-		ScanRun r;
-		if (find_nearest_run(rt, y, x_head, 0.12 * fg_h, &r))
+		if (try r = find_nearest_run(rt, y, x_head, 0.12 * fg_h))
 		{
 			raw_w[i] = (double)(r.x1 - r.x0 + 1);
 			valid[i] = true;
@@ -789,43 +787,87 @@ fn double detect_neck_t(RowTable* rt, double x_center, double* out_head_w_px) @l
 	return neck_t;
 }
 
-// Find continuous vertical foreground run [vy0, vy1] containing (or overlapping) the arm band at column x.
-fn bool vertical_run_through_band(
+// Find continuous vertical foreground run [y0, y1] containing (or overlapping) the arm band at column x.
+fn VertRun? vertical_run_through_band(
 	bool[] mask,
 	uint w,
 	uint h,
 	uint x,
 	uint band_y_top,
-	uint band_y_bot,
-	uint* out_vy0,
-	uint* out_vy1) @local
+	uint band_y_bot) @local
 {
 	uint seed_y = h;
 	uint mid_y = (band_y_top + band_y_bot) / 2;
 	int best_d = int::max;
 	for (uint y = band_y_top; y <= band_y_bot; y++)
 	{
-		if (mask[(sz)y * (sz)w + (sz)x])
+		if (!mask[(sz)y * (sz)w + (sz)x]) continue;
+		int d = (int)y - (int)mid_y;
+		if (d < 0) d = -d;
+		if (d < best_d)
 		{
-			int d = (int)y - (int)mid_y;
-			if (d < 0) d = -d;
-			if (d < best_d)
-			{
-				best_d = d;
-				seed_y = y;
-			}
+			best_d = d;
+			seed_y = y;
 		}
 	}
-	if (seed_y >= h) return false;
+	if (seed_y >= h) return NOT_FOUND~;
 
 	uint vy0 = seed_y;
 	while (vy0 > 0 && mask[(sz)(vy0 - 1) * (sz)w + (sz)x]) vy0--;
 	uint vy1 = seed_y;
 	while (vy1 + 1 < h && mask[(sz)(vy1 + 1) * (sz)w + (sz)x]) vy1++;
 
-	*out_vy0 = vy0;
-	*out_vy1 = vy1;
-	return true;
+	return { .y0 = vy0, .y1 = vy1 };
+}
+
+const sz ARM_PROFILE_COLS @local = 65;
+
+fn void fill_missing_arm_samples(
+	double[ARM_PROFILE_COLS]* raw_thick,
+	double[ARM_PROFILE_COLS]* raw_cy_px,
+	bool[ARM_PROFILE_COLS]* has_cy,
+	double fallback_cy_px) @local
+{
+	for (sz s = 0; s < ARM_PROFILE_COLS; s++)
+	{
+		if ((*raw_thick)[s] <= 0.0)
+		{
+			sz prev = s;
+			while (prev > 0 && (*raw_thick)[prev] <= 0.0) prev--;
+			sz next = s;
+			while (next + 1 < ARM_PROFILE_COLS && (*raw_thick)[next] <= 0.0) next++;
+			if ((*raw_thick)[prev] > 0.0 && (*raw_thick)[next] > 0.0)
+			{
+				double f = next > prev ? (double)(s - prev) / (double)(next - prev) : 0.0;
+				(*raw_thick)[s] = (*raw_thick)[prev] + ((*raw_thick)[next] - (*raw_thick)[prev]) * f;
+			}
+			else
+			{
+				(*raw_thick)[s] = (*raw_thick)[prev] > 0.0 ? (*raw_thick)[prev] : (*raw_thick)[next];
+			}
+		}
+
+		if (!(*has_cy)[s])
+		{
+			sz prev = s;
+			while (prev > 0 && !(*has_cy)[prev]) prev--;
+			sz next = s;
+			while (next + 1 < ARM_PROFILE_COLS && !(*has_cy)[next]) next++;
+			if ((*has_cy)[prev] && (*has_cy)[next])
+			{
+				double f = next > prev ? (double)(s - prev) / (double)(next - prev) : 0.0;
+				(*raw_cy_px)[s] = (*raw_cy_px)[prev] + ((*raw_cy_px)[next] - (*raw_cy_px)[prev]) * f;
+			}
+			else if ((*has_cy)[prev] || (*has_cy)[next])
+			{
+				(*raw_cy_px)[s] = (*has_cy)[prev] ? (*raw_cy_px)[prev] : (*raw_cy_px)[next];
+			}
+			else
+			{
+				(*raw_cy_px)[s] = fallback_cy_px;
+			}
+		}
+	}
 }
 
 // Measure outstretched arm diameter and vertical centerline profiles along X from shoulder root to tip.
@@ -838,7 +880,8 @@ fn bool measure_arm_profile(
 	double shoulder_w_px,
 	uint armpit_y,
 	uint shoulder_y,
-	uint crotch_y,
+	int min_arm_x,
+	int max_arm_x,
 	double px_per_meter,
 	double* out_arm_span_m,
 	double* out_hand_scale_ratio,
@@ -850,21 +893,8 @@ fn bool measure_arm_profile(
 	double fg_h = (double)(rt.y_bot - rt.y_top + 1);
 	double height_m = fg_h / px_per_meter;
 	double y_span_px = math::max((double)(rt.y_bot - rt.y_top), 1.0);
-	int x_sh_r = (int)math::ceil(x_center + 0.5 * shoulder_w_px);
-	int x_sh_l = (int)math::floor(x_center - 0.5 * shoulder_w_px);
-	x_sh_r = math::clamp(x_sh_r, 0, (int)w - 1);
-	x_sh_l = math::clamp(x_sh_l, 0, (int)w - 1);
-
-	int min_arm_x = (int)w;
-	int max_arm_x = -1;
-	for (uint y = shoulder_y; y <= crotch_y; y++)
-	{
-		foreach (r : row_runs(rt, y))
-		{
-			if (r.x0 < min_arm_x) min_arm_x = r.x0;
-			if (r.x1 > max_arm_x) max_arm_x = r.x1;
-		}
-	}
+	int x_sh_r = math::clamp((int)math::ceil(x_center + 0.5 * shoulder_w_px), 0, (int)w - 1);
+	int x_sh_l = math::clamp((int)math::floor(x_center - 0.5 * shoulder_w_px), 0, (int)w - 1);
 
 	double total_span_px = max_arm_x >= min_arm_x ? (double)(max_arm_x - min_arm_x + 1) : shoulder_w_px;
 	double reach_r = (double)(max_arm_x - x_sh_r);
@@ -888,23 +918,22 @@ fn bool measure_arm_profile(
 		return false;
 	}
 
-	const sz ARM_COLS = 65;
-	double[ARM_COLS] raw_thick;
-	double[ARM_COLS] raw_cy_px;
-	bool[ARM_COLS] has_cy;
-	double[ARM_COLS] y_track_r;
-	double[ARM_COLS] y_track_l;
-	bool[ARM_COLS] has_r;
-	bool[ARM_COLS] has_l;
-	bool[ARM_COLS] multi_run_distal;
+	double[ARM_PROFILE_COLS] raw_thick;
+	double[ARM_PROFILE_COLS] raw_cy_px;
+	bool[ARM_PROFILE_COLS] has_cy;
+	double[ARM_PROFILE_COLS] y_track_r;
+	double[ARM_PROFILE_COLS] y_track_l;
+	bool[ARM_PROFILE_COLS] has_r;
+	bool[ARM_PROFILE_COLS] has_l;
+	bool[ARM_PROFILE_COLS] multi_run_distal;
 
 	double y_cur_r = 0.5 * (double)(shoulder_y + armpit_y);
 	double y_cur_l = y_cur_r;
 	double search_r = math::max(8.0, 0.14 * fg_h);
 
-	for (sz s = 0; s < ARM_COLS; s++)
+	for (sz s = 0; s < ARM_PROFILE_COLS; s++)
 	{
-		double u = (double)s / (double)(ARM_COLS - 1);
+		double u = (double)s / (double)(ARM_PROFILE_COLS - 1);
 		double sum_th = 0.0;
 		int cnt = 0;
 
@@ -953,24 +982,22 @@ fn bool measure_arm_profile(
 				}
 			}
 
-			if (run_count > 0)
+			if (run_count == 0) continue;
+			if (run_count >= 2 && u > 0.70) multi_run_distal[s] = true;
+			if (side == 0)
 			{
-				if (run_count >= 2 && u > 0.70) multi_run_distal[s] = true;
-				if (side == 0)
-				{
-					y_cur_r = best_cy;
-					y_track_r[s] = best_cy;
-					has_r[s] = true;
-				}
-				else
-				{
-					y_cur_l = best_cy;
-					y_track_l[s] = best_cy;
-					has_l[s] = true;
-				}
-				sum_th += best_th;
-				cnt++;
+				y_cur_r = best_cy;
+				y_track_r[s] = best_cy;
+				has_r[s] = true;
 			}
+			else
+			{
+				y_cur_l = best_cy;
+				y_track_l[s] = best_cy;
+				has_l[s] = true;
+			}
+			sum_th += best_th;
+			cnt++;
 		}
 		raw_thick[s] = cnt > 0 ? sum_th / (double)cnt : 0.0;
 		if (has_r[s] && has_l[s])
@@ -990,67 +1017,27 @@ fn bool measure_arm_profile(
 		}
 	}
 
-	// Fill any isolated missing sample via linear neighbor interpolation.
-	for (sz s = 0; s < ARM_COLS; s++)
-	{
-		if (raw_thick[s] <= 0.0)
-		{
-			sz prev = s;
-			while (prev > 0 && raw_thick[prev] <= 0.0) prev--;
-			sz next = s;
-			while (next + 1 < ARM_COLS && raw_thick[next] <= 0.0) next++;
-			if (raw_thick[prev] > 0.0 && raw_thick[next] > 0.0)
-			{
-				double f = next > prev ? (double)(s - prev) / (double)(next - prev) : 0.0;
-				raw_thick[s] = raw_thick[prev] + (raw_thick[next] - raw_thick[prev]) * f;
-			}
-			else
-			{
-				raw_thick[s] = raw_thick[prev] > 0.0 ? raw_thick[prev] : raw_thick[next];
-			}
-		}
-
-		if (!has_cy[s])
-		{
-			sz prev = s;
-			while (prev > 0 && !has_cy[prev]) prev--;
-			sz next = s;
-			while (next + 1 < ARM_COLS && !has_cy[next]) next++;
-			if (has_cy[prev] && has_cy[next])
-			{
-				double f = next > prev ? (double)(s - prev) / (double)(next - prev) : 0.0;
-				raw_cy_px[s] = raw_cy_px[prev] + (raw_cy_px[next] - raw_cy_px[prev]) * f;
-			}
-			else if (has_cy[prev] || has_cy[next])
-			{
-				raw_cy_px[s] = has_cy[prev] ? raw_cy_px[prev] : raw_cy_px[next];
-			}
-			else
-			{
-				raw_cy_px[s] = 0.5 * (double)(shoulder_y + armpit_y);
-			}
-		}
-	}
+	fill_missing_arm_samples(&raw_thick, &raw_cy_px, &has_cy, 0.5 * (double)(shoulder_y + armpit_y));
 
 	// Convert vertical scanline thickness to perpendicular arm thickness along slope dy/dx.
-	double[ARM_COLS] perp_thick;
+	double[ARM_PROFILE_COLS] perp_thick;
 	double dy_tip_sum = 0.0;
 	int dy_tip_cnt = 0;
-	for (sz s = 0; s < ARM_COLS; s++)
+	for (sz s = 0; s < ARM_PROFILE_COLS; s++)
 	{
 		sz a = s > 3 ? s - 3 : 0;
-		sz b = s + 3 < ARM_COLS ? s + 3 : ARM_COLS - 1;
+		sz b = s + 3 < ARM_PROFILE_COLS ? s + 3 : ARM_PROFILE_COLS - 1;
 		double slope_sum = 0.0;
 		int slope_cnt = 0;
 		if (has_r[a] && has_r[b] && b > a)
 		{
-			double dx = (double)(b - a) / (double)(ARM_COLS - 1) * math::max(1.0, reach_r);
+			double dx = (double)(b - a) / (double)(ARM_PROFILE_COLS - 1) * math::max(1.0, reach_r);
 			slope_sum += math::abs(y_track_r[b] - y_track_r[a]) / dx;
 			slope_cnt++;
 		}
 		if (has_l[a] && has_l[b] && b > a)
 		{
-			double dx = (double)(b - a) / (double)(ARM_COLS - 1) * math::max(1.0, reach_l);
+			double dx = (double)(b - a) / (double)(ARM_PROFILE_COLS - 1) * math::max(1.0, reach_l);
 			slope_sum += math::abs(y_track_l[b] - y_track_l[a]) / dx;
 			slope_cnt++;
 		}
@@ -1058,14 +1045,14 @@ fn bool measure_arm_profile(
 		perp_thick[s] = raw_thick[s] / math::sqrt(1.0 + slope * slope);
 	}
 
-	if (has_r[ARM_COLS - 1] && has_r[0])
+	if (has_r[ARM_PROFILE_COLS - 1] && has_r[0])
 	{
-		dy_tip_sum += math::abs(y_track_r[ARM_COLS - 1] - y_track_r[0]);
+		dy_tip_sum += math::abs(y_track_r[ARM_PROFILE_COLS - 1] - y_track_r[0]);
 		dy_tip_cnt++;
 	}
-	if (has_l[ARM_COLS - 1] && has_l[0])
+	if (has_l[ARM_PROFILE_COLS - 1] && has_l[0])
 	{
-		dy_tip_sum += math::abs(y_track_l[ARM_COLS - 1] - y_track_l[0]);
+		dy_tip_sum += math::abs(y_track_l[ARM_PROFILE_COLS - 1] - y_track_l[0]);
 		dy_tip_cnt++;
 	}
 	double avg_dy = dy_tip_cnt > 0 ? dy_tip_sum / (double)dy_tip_cnt : 0.0;
@@ -1075,8 +1062,8 @@ fn bool measure_arm_profile(
 	*out_arm_span_m = reach_m;
 
 	// Detect wrist pinch vs hand/palm flare in distal 60..86% of reach.
-	sz w_lo = (sz)math::round(0.60 * (double)(ARM_COLS - 1));
-	sz w_hi = (sz)math::round(0.86 * (double)(ARM_COLS - 1));
+	sz w_lo = (sz)math::round(0.60 * (double)(ARM_PROFILE_COLS - 1));
+	sz w_hi = (sz)math::round(0.86 * (double)(ARM_PROFILE_COLS - 1));
 	sz wrist_idx = w_lo;
 	double wrist_th = double::max;
 	for (sz s = w_lo; s <= w_hi; s++)
@@ -1089,7 +1076,7 @@ fn bool measure_arm_profile(
 	}
 
 	bool has_hand_flare = false;
-	for (sz s = wrist_idx + 1; s < ARM_COLS - 2; s++)
+	for (sz s = wrist_idx + 1; s < ARM_PROFILE_COLS - 2; s++)
 	{
 		if (multi_run_distal[s] || perp_thick[s] > wrist_th * 1.12)
 		{
@@ -1098,7 +1085,7 @@ fn bool measure_arm_profile(
 		}
 	}
 
-	double arm_end_u = has_hand_flare ? (double)wrist_idx / (double)(ARM_COLS - 1) : 0.96;
+	double arm_end_u = has_hand_flare ? (double)wrist_idx / (double)(ARM_PROFILE_COLS - 1) : 0.96;
 	*out_horiz_half_m = horiz_half / px_per_meter;
 	*out_arm_end_u = arm_end_u;
 	if (has_hand_flare)
@@ -1115,9 +1102,9 @@ fn bool measure_arm_profile(
 	for (sz k = 0; k < TURNAROUND_LIMB_SAMPLES; k++)
 	{
 		double u = arm_end_u * ((double)k / (double)(TURNAROUND_LIMB_SAMPLES - 1));
-		double fidx = u * (double)(ARM_COLS - 1);
+		double fidx = u * (double)(ARM_PROFILE_COLS - 1);
 		sz i0 = (sz)math::floor(fidx);
-		if (i0 >= ARM_COLS - 1) i0 = ARM_COLS - 2;
+		if (i0 >= ARM_PROFILE_COLS - 1) i0 = ARM_PROFILE_COLS - 2;
 		double a = fidx - (double)i0;
 		double th_px = perp_thick[i0] + (perp_thick[i0 + 1] - perp_thick[i0]) * a;
 		double cy_px = raw_cy_px[i0] + (raw_cy_px[i0 + 1] - raw_cy_px[i0]) * a;
@@ -1308,6 +1295,8 @@ struct TorsoMetrics @local
 	double w_below_armpit_px;
 	uint armpit_y;
 	uint shoulder_y;
+	int arm_band_min_x;
+	int arm_band_max_x;
 }
 
 fn TorsoMetrics analyze_torso_metrics(
@@ -1328,8 +1317,7 @@ fn TorsoMetrics analyze_torso_metrics(
 	lower_ws.tinit(128);
 	for (uint y = t_to_row(rt, lower_hi_t); y <= t_to_row(rt, lower_lo_t); y++)
 	{
-		ScanRun rc;
-		if (find_central_run(rt, y, x_center, &rc)) lower_ws.push((double)(rc.x1 - rc.x0 + 1));
+		if (try rc = find_central_run(rt, y, x_center)) lower_ws.push((double)(rc.x1 - rc.x0 + 1));
 	}
 	double median_lower_px = lower_ws.len() > 0 ? median_of_slice(lower_ws.array_view()) : 0.14 * fg_h;
 	double arm_jump_px = 1.45 * median_lower_px;
@@ -1342,8 +1330,8 @@ fn TorsoMetrics analyze_torso_metrics(
 
 	for (uint y = y_torso_mid; y >= y_torso_top; y--)
 	{
-		ScanRun rc;
-		double rw = find_central_run(rt, y, x_center, &rc) ? (double)(rc.x1 - rc.x0 + 1) : 0.0;
+		double rw = 0.0;
+		if (try rc = find_central_run(rt, y, x_center)) rw = (double)(rc.x1 - rc.x0 + 1);
 		if (rw > arm_jump_px)
 		{
 			if (!found_arm_band)
@@ -1372,8 +1360,7 @@ fn TorsoMetrics analyze_torso_metrics(
 	double waist_px = double::max;
 	for (uint y = y_waist_hi; y <= y_waist_lo; y++)
 	{
-		ScanRun rc;
-		if (find_central_run(rt, y, x_center, &rc))
+		if (try rc = find_central_run(rt, y, x_center))
 		{
 			double rw = (double)(rc.x1 - rc.x0 + 1);
 			if (rw < waist_px)
@@ -1391,8 +1378,7 @@ fn TorsoMetrics analyze_torso_metrics(
 	uint hip_y = t_to_row(rt, crotch_t + 0.30 * (waist_t - crotch_t));
 	for (uint y = y_crotch; y >= waist_y; y--)
 	{
-		ScanRun rc;
-		if (find_central_run(rt, y, x_center, &rc))
+		if (try rc = find_central_run(rt, y, x_center))
 		{
 			double rw = (double)(rc.x1 - rc.x0 + 1);
 			if (rw > hip_px + 0.5)
@@ -1411,8 +1397,7 @@ fn TorsoMetrics analyze_torso_metrics(
 	upper_ws.tinit(32);
 	for (uint y = t_to_row(rt, armpit_t - 0.005); y <= t_to_row(rt, math::max(waist_t, armpit_t - 0.035)); y++)
 	{
-		ScanRun rc;
-		if (find_central_run(rt, y, x_center, &rc)) upper_ws.push((double)(rc.x1 - rc.x0 + 1));
+		if (try rc = find_central_run(rt, y, x_center)) upper_ws.push((double)(rc.x1 - rc.x0 + 1));
 	}
 	if (upper_ws.len() > 0) w_below_armpit_px = median_of_slice(upper_ws.array_view());
 
@@ -1441,11 +1426,9 @@ fn TorsoMetrics analyze_torso_metrics(
 		{
 			int x = x_c + sign * dx;
 			if (x < 0 || x >= (int)w) continue;
-			uint vy0;
-			uint vy1;
-			if (vertical_run_through_band(mask, w, h, (uint)x, shoulder_y, y_crotch, &vy0, &vy1))
+			if (try vr = vertical_run_through_band(mask, w, h, (uint)x, shoulder_y, y_crotch))
 			{
-				double th = (double)(vy1 - vy0 + 1);
+				double th = (double)(vr.y1 - vr.y0 + 1);
 				if (th < 0.20 * fg_h) arm_ths.push(th);
 			}
 		}
@@ -1456,31 +1439,27 @@ fn TorsoMetrics analyze_torso_metrics(
 	int col_r = x_c;
 	while (col_r + 1 < (int)w)
 	{
-		uint vy0;
-		uint vy1;
-		if (!vertical_run_through_band(mask, w, h, (uint)(col_r + 1), shoulder_y, armpit_y, &vy0, &vy1)) break;
-		if ((double)(vy1 - vy0 + 1) <= torso_thick_thresh) break;
+		VertRun? vr = vertical_run_through_band(mask, w, h, (uint)(col_r + 1), shoulder_y, armpit_y);
+		if (catch vr) break;
+		if ((double)(vr.y1 - vr.y0 + 1) <= torso_thick_thresh) break;
 		col_r++;
 	}
 	int col_l = x_c;
 	while (col_l > 0)
 	{
-		uint vy0;
-		uint vy1;
-		if (!vertical_run_through_band(mask, w, h, (uint)(col_l - 1), shoulder_y, armpit_y, &vy0, &vy1)) break;
-		if ((double)(vy1 - vy0 + 1) <= torso_thick_thresh) break;
+		VertRun? vr = vertical_run_through_band(mask, w, h, (uint)(col_l - 1), shoulder_y, armpit_y);
+		if (catch vr) break;
+		if ((double)(vr.y1 - vr.y0 + 1) <= torso_thick_thresh) break;
 		col_l--;
 	}
 	double w_col_drop_px = col_r >= col_l ? (double)(col_r - col_l + 1) : w_below_armpit_px;
 
 	double t_slope_lo = math::max(waist_t, armpit_t - 0.055);
 	double t_slope_hi = math::max(t_slope_lo + 0.01, armpit_t - 0.008);
-	ScanRun r_slo;
-	ScanRun r_shi;
-	double w_slo = find_central_run(rt, t_to_row(rt, t_slope_lo), x_center, &r_slo)
-		? (double)(r_slo.x1 - r_slo.x0 + 1) : w_below_armpit_px;
-	double w_shi = find_central_run(rt, t_to_row(rt, t_slope_hi), x_center, &r_shi)
-		? (double)(r_shi.x1 - r_shi.x0 + 1) : w_below_armpit_px;
+	double w_slo = w_below_armpit_px;
+	if (try r_slo = find_central_run(rt, t_to_row(rt, t_slope_lo), x_center)) w_slo = (double)(r_slo.x1 - r_slo.x0 + 1);
+	double w_shi = w_below_armpit_px;
+	if (try r_shi = find_central_run(rt, t_to_row(rt, t_slope_hi), x_center)) w_shi = (double)(r_shi.x1 - r_shi.x0 + 1);
 	double rib_slope = math::clamp((w_shi - w_slo) / math::max(t_slope_hi - t_slope_lo, 0.01), -0.3 * fg_h, 1.5 * fg_h);
 	double w_extrap_px = w_below_armpit_px + 0.80 * rib_slope * (shoulder_t - armpit_t);
 
@@ -1490,8 +1469,7 @@ fn TorsoMetrics analyze_torso_metrics(
 		w_below_armpit_px * 1.28);
 	if (!found_arm_band)
 	{
-		ScanRun r_sh;
-		if (find_central_run(rt, shoulder_y, x_center, &r_sh)) shoulder_w_px = (double)(r_sh.x1 - r_sh.x0 + 1);
+		if (try r_sh = find_central_run(rt, shoulder_y, x_center)) shoulder_w_px = (double)(r_sh.x1 - r_sh.x0 + 1);
 	}
 
 	return {
@@ -1507,6 +1485,8 @@ fn TorsoMetrics analyze_torso_metrics(
 		.w_below_armpit_px = w_below_armpit_px,
 		.armpit_y = armpit_y,
 		.shoulder_y = shoulder_y,
+		.arm_band_min_x = full_min_x,
+		.arm_band_max_x = full_max_x,
 	};
 }
 
@@ -1536,31 +1516,25 @@ fn double measure_leg_diam_profile(
 	{
 		double u = (double)k / (double)(TURNAROUND_LIMB_SAMPLES - 1);
 		uint y = t_to_row(rt, leg_prox_t * (1.0 - u) + ankle_t * u);
-		ScanRun rl;
-		ScanRun rr;
 		double d_m = 0.0;
 		double cx_m = 0.0;
-		if (find_leg_pair(rt, y, x_center, max_leg_off, min_leg_px, &rl, &rr))
+		if (try lp = find_leg_pair(rt, y, x_center, max_leg_off, min_leg_px))
 		{
-			d_m = 0.5 * (double)((rl.x1 - rl.x0 + 1) + (rr.x1 - rr.x0 + 1)) / px_per_meter;
-			double mid_l = 0.5 * (double)(rl.x0 + rl.x1);
-			double mid_r = 0.5 * (double)(rr.x0 + rr.x1);
+			d_m = 0.5 * (double)((lp.left.x1 - lp.left.x0 + 1) + (lp.right.x1 - lp.right.x0 + 1)) / px_per_meter;
+			double mid_l = 0.5 * (double)(lp.left.x0 + lp.left.x1);
+			double mid_r = 0.5 * (double)(lp.right.x0 + lp.right.x1);
 			cx_m = math::max(0.5 * (mid_r - mid_l) / px_per_meter, 0.0);
 			has_cx[k] = true;
 		}
-		else
+		else if (try rc = find_central_run(rt, y, x_center))
 		{
-			ScanRun rc;
-			if (find_central_run(rt, y, x_center, &rc))
-			{
-				d_m = 0.5 * (double)(rc.x1 - rc.x0 + 1) / px_per_meter;
-				cx_m = 0.5 * math::max(d_m, 1e-3);
-				has_cx[k] = true;
-			}
-			else if (k > 0)
-			{
-				d_m = (*out_leg_diam_m)[k - 1];
-			}
+			d_m = 0.5 * (double)(rc.x1 - rc.x0 + 1) / px_per_meter;
+			cx_m = 0.5 * math::max(d_m, 1e-3);
+			has_cx[k] = true;
+		}
+		else if (k > 0)
+		{
+			d_m = (*out_leg_diam_m)[k - 1];
 		}
 		(*out_leg_diam_m)[k] = math::max(d_m, 1e-3);
 		(*out_leg_cx_m)[k] = cx_m;
@@ -1613,35 +1587,35 @@ fn void build_full_body_width_profile(
 
 		if (t < crotch_t)
 		{
-			ScanRun rl;
-			ScanRun rr;
-			if (find_leg_pair(rt, y, x_center, max_leg_off, min_leg_px, &rl, &rr))
+			if (try lp = find_leg_pair(rt, y, x_center, max_leg_off, min_leg_px))
 			{
-				w_m = (double)(rr.x1 - rl.x0 + 1) / px_per_meter;
+				w_m = (double)(lp.right.x1 - lp.left.x0 + 1) / px_per_meter;
 			}
-			else
+			else if (try rc = find_nearest_run(rt, y, x_center, max_leg_off))
 			{
-				ScanRun rc;
-				if (find_nearest_run(rt, y, x_center, max_leg_off, &rc)) w_m = (double)(rc.x1 - rc.x0 + 1) / px_per_meter;
+				w_m = (double)(rc.x1 - rc.x0 + 1) / px_per_meter;
 			}
 		}
 		else if (t < tm.armpit_t)
 		{
-			ScanRun rc;
-			if (find_central_run(rt, y, x_center, &rc)) w_m = (double)(rc.x1 - rc.x0 + 1) / px_per_meter;
+			if (try rc = find_central_run(rt, y, x_center)) w_m = (double)(rc.x1 - rc.x0 + 1) / px_per_meter;
 		}
 		else if (t <= tm.shoulder_t)
 		{
 			double u = (t - tm.armpit_t) / math::max(tm.shoulder_t - tm.armpit_t, 1e-5);
 			double interp = w_armpit_m + (tm.shoulder_w_m - w_armpit_m) * u;
-			ScanRun rc;
-			w_m = find_central_run(rt, y, x_center, &rc)
-				? math::min((double)(rc.x1 - rc.x0 + 1) / px_per_meter, interp) : interp;
+			if (try rc = find_central_run(rt, y, x_center))
+			{
+				w_m = math::min((double)(rc.x1 - rc.x0 + 1) / px_per_meter, interp);
+			}
+			else
+			{
+				w_m = interp;
+			}
 		}
 		else
 		{
-			ScanRun rc;
-			if (find_nearest_run(rt, y, x_center, 0.15 * fg_h, &rc)) w_m = (double)(rc.x1 - rc.x0 + 1) / px_per_meter;
+			if (try rc = find_nearest_run(rt, y, x_center, 0.15 * fg_h)) w_m = (double)(rc.x1 - rc.x0 + 1) / px_per_meter;
 		}
 
 		if (w_m <= 0.0 && k > 0) w_m = (*out_full_body_w)[k - 1];
@@ -1678,6 +1652,14 @@ fn JointLandmark make_joint_landmark(
 	};
 }
 
+fn sz limb_station_idx(double frac) @local @inline
+{
+	return (sz)math::clamp(
+		(long)math::round(frac * (double)(TURNAROUND_LIMB_SAMPLES - 1)),
+		(long)0,
+		(long)(TURNAROUND_LIMB_SAMPLES - 1));
+}
+
 fn JointLandmark[JOINT_LANDMARK_COUNT] build_joint_landmarks(
 	double height_m,
 	double crotch_t,
@@ -1698,7 +1680,7 @@ fn JointLandmark[JOINT_LANDMARK_COUNT] build_joint_landmarks(
 
 	sz ankle_k = TURNAROUND_LIMB_SAMPLES - 1;
 	double ankle_w = (*leg_diam_m)[ankle_k];
-	for (sz k = 29; k < TURNAROUND_LIMB_SAMPLES; k++)
+	for (sz k = limb_station_idx(0.90625); k < TURNAROUND_LIMB_SAMPLES; k++)
 	{
 		if ((*leg_diam_m)[k] < ankle_w - 1e-4)
 		{
@@ -1708,11 +1690,13 @@ fn JointLandmark[JOINT_LANDMARK_COUNT] build_joint_landmarks(
 	}
 	double ankle_u = (double)ankle_k / (double)(TURNAROUND_LIMB_SAMPLES - 1);
 
-	sz calf_k = 22;
+	sz calf_k = limb_station_idx(0.6875);
+	sz calf_k_lo = limb_station_idx(0.5625);
+	sz calf_k_hi = limb_station_idx(0.8125);
 	double calf_min = double::max;
 	double calf_max = -double::max;
 	sz calf_max_k = calf_k;
-	for (sz k = 18; k <= 26; k++)
+	for (sz k = calf_k_lo; k <= calf_k_hi; k++)
 	{
 		double w = (*leg_diam_m)[k];
 		if (w < calf_min) calf_min = w;
@@ -1725,10 +1709,12 @@ fn JointLandmark[JOINT_LANDMARK_COUNT] build_joint_landmarks(
 	if (calf_max - calf_min > 1e-4) calf_k = calf_max_k;
 	double calf_u = math::min((double)calf_k / (double)(TURNAROUND_LIMB_SAMPLES - 1), ankle_u - 0.06);
 
-	sz knee_k_lo = 10;
-	sz knee_k_hi = (sz)math::min(17.0, math::floor((calf_u - 0.06) * (double)(TURNAROUND_LIMB_SAMPLES - 1)));
+	sz knee_k_lo = limb_station_idx(0.3125);
+	sz knee_k_hi = math::min(
+		limb_station_idx(0.53125),
+		(sz)math::max((long)math::floor((calf_u - 0.06) * (double)(TURNAROUND_LIMB_SAMPLES - 1)), (long)0));
 	if (knee_k_hi < knee_k_lo) knee_k_hi = knee_k_lo;
-	sz knee_k = 14;
+	sz knee_k = limb_station_idx(0.4375);
 	double knee_min = double::max;
 	double knee_max = -double::max;
 	sz knee_min_k = knee_k;
@@ -1766,11 +1752,13 @@ fn JointLandmark[JOINT_LANDMARK_COUNT] build_joint_landmarks(
 	double wrist_w_m;
 	if (has_arms)
 	{
-		sz elbow_k = 16;
+		sz elbow_k = limb_station_idx(0.50);
+		sz elbow_k_lo = limb_station_idx(0.375);
+		sz elbow_k_hi = limb_station_idx(0.625);
 		double elbow_min = double::max;
 		double elbow_max = -double::max;
 		sz elbow_min_k = elbow_k;
-		for (sz k = 12; k <= 20; k++)
+		for (sz k = elbow_k_lo; k <= elbow_k_hi; k++)
 		{
 			double d = (*arm_diam_m)[k];
 			if (d > elbow_max) elbow_max = d;
@@ -1875,7 +1863,7 @@ fn TurnaroundAnalysis? analyze_turnaround_core(
 	double arm_end_u = 0.0;
 	bool has_arms = measure_arm_profile(
 		&rt, front_mask, front_w, front_h, x_center, tm.shoulder_w_px,
-		tm.armpit_y, tm.shoulder_y, t_to_row(&rt, crotch_t), px_per_meter,
+		tm.armpit_y, tm.shoulder_y, tm.arm_band_min_x, tm.arm_band_max_x, px_per_meter,
 		&arm_reach_m, &hand_scale_ratio, &arm_horiz_half_m, &arm_end_u, &arm_diam_m, &arm_cy_m);
 
 	double arm_sum_m = 0.0;
@@ -2065,7 +2053,7 @@ fn TurnaroundAnalysis? analyze_turnaround_files(
 fn String format_turnaround_report(TurnaroundAnalysis* a, Allocator allocator = mem)
 {
 	DString out;
-	out.init(allocator, 1024);
+	out.init(mem, 1024);
 	defer out.free();
 
 	double h_safe = math::max(a.height_m, 1e-4);
@@ -2138,15 +2126,7 @@ fn String format_turnaround_report(TurnaroundAnalysis* a, Allocator allocator = 
 	return out.copy_str(allocator);
 }
 
-fn double turn_smoothstep(double edge0, double edge1, double x) @local @inline
-{
-	double denom = edge1 - edge0;
-	if (math::abs(denom) < 1e-12) return x >= edge1 ? 1.0 : 0.0;
-	double t = math::clamp((x - edge0) / denom, 0.0, 1.0);
-	return t * t * (3.0 - 2.0 * t);
-}
-
-// Measure region Y cross-section spans matching `op_silhouette`'s 129-slice & end-sliver filtering.
+// Measure region Y cross-section spans using `silhouette.c3`'s shared 129-slice analyzer.
 fn void measure_mesh_y_slices(
 	PolyMesh* m,
 	FaceSelector sel,
@@ -2155,7 +2135,6 @@ fn void measure_mesh_y_slices(
 	double[] out_span_z,
 	double[] out_cz) @local => @pool()
 {
-	const sz SLICE_N = 129;
 	List {sz} sel_faces = select_faces(m, sel, tmem);
 	Aabb3d reg_box;
 	bool[] is_sel_vert = alloc::new_array(tmem, bool, m.verts.len());
@@ -2168,190 +2147,82 @@ fn void measure_mesh_y_slices(
 		}
 	}
 
-	double y_min = reg_box.min.y;
-	double span_y = math::max(reg_box.max.y - y_min, 1e-6);
-
-	double[] min_x = alloc::new_array(tmem, double, SLICE_N);
-	double[] max_x = alloc::new_array(tmem, double, SLICE_N);
-	double[] min_z = alloc::new_array(tmem, double, SLICE_N);
-	double[] max_z = alloc::new_array(tmem, double, SLICE_N);
-	bool[] has_hit = alloc::new_array(tmem, bool, SLICE_N);
-	int[] hit_cnt = alloc::new_array(tmem, int, SLICE_N);
-	for (sz k = 0; k < SLICE_N; k++)
-	{
-		min_x[k] = double::max;
-		max_x[k] = -double::max;
-		min_z[k] = double::max;
-		max_z[k] = -double::max;
-	}
-
-	for (sz vi = 0; vi < m.verts.len(); vi++)
-	{
-		if (!is_sel_vert[vi]) continue;
-		Vec3d v = m.verts[vi];
-		double tv = math::clamp((v.y - y_min) / span_y, 0.0, 1.0);
-		sz k = (sz)math::round(tv * (double)(SLICE_N - 1));
-		double sk = (double)k / (double)(SLICE_N - 1);
-		if (math::abs(tv - sk) <= 1e-6)
-		{
-			has_hit[k] = true;
-			hit_cnt[k]++;
-			if (v.x < min_x[k]) min_x[k] = v.x;
-			if (v.x > max_x[k]) max_x[k] = v.x;
-			if (v.z < min_z[k]) min_z[k] = v.z;
-			if (v.z > max_z[k]) max_z[k] = v.z;
-		}
-	}
-
-	foreach (fi : sel_faces)
-	{
-		uint[] loop = m.face_indices(fi);
-		if (loop.len < 2) continue;
-		for (sz i = 0; i < loop.len; i++)
-		{
-			Vec3d va = m.verts[loop[i]];
-			Vec3d vb = m.verts[loop[(i + 1) % loop.len]];
-			double ta = (va.y - y_min) / span_y;
-			double tb = (vb.y - y_min) / span_y;
-			if (math::abs(tb - ta) <= 1e-9) continue;
-
-			double t_lo = math::min(ta, tb);
-			double t_hi = math::max(ta, tb);
-			sz k0 = (sz)math::max((long)math::ceil((t_lo - 1e-9) * (double)(SLICE_N - 1)), (long)0);
-			sz k1 = (sz)math::min((long)math::floor((t_hi + 1e-9) * (double)(SLICE_N - 1)), (long)(SLICE_N - 1));
-
-			for (sz k = k0; k <= k1; k++)
-			{
-				double sk = (double)k / (double)(SLICE_N - 1);
-				double a = math::clamp((sk - ta) / (tb - ta), 0.0, 1.0);
-				double px = va.x + (vb.x - va.x) * a;
-				double pz = va.z + (vb.z - va.z) * a;
-				has_hit[k] = true;
-				hit_cnt[k]++;
-				if (px < min_x[k]) min_x[k] = px;
-				if (px > max_x[k]) max_x[k] = px;
-				if (pz < min_z[k]) min_z[k] = pz;
-				if (pz > max_z[k]) max_z[k] = pz;
-			}
-		}
-	}
-
-	double floor_sx = math::max(reg_box.size().x * 0.08, 1e-4);
-	double floor_sz = math::max(reg_box.size().z * 0.08, 1e-4);
-	double[] span_x = alloc::new_array(tmem, double, SLICE_N);
-	double[] span_z = alloc::new_array(tmem, double, SLICE_N);
-	double[] cz = alloc::new_array(tmem, double, SLICE_N);
-	bool[] valid_hit = alloc::new_array(tmem, bool, SLICE_N);
-	sz valid_cnt = 0;
-
-	for (sz k = 0; k < SLICE_N; k++)
-	{
-		if (has_hit[k])
-		{
-			double sx_k = max_x[k] - min_x[k];
-			double sz_k = max_z[k] - min_z[k];
-			span_x[k] = sx_k;
-			span_z[k] = sz_k;
-			cz[k] = 0.5 * (min_z[k] + max_z[k]);
-			if (hit_cnt[k] >= 4 && sx_k >= floor_sx && sz_k >= floor_sz)
-			{
-				valid_hit[k] = true;
-				valid_cnt++;
-			}
-		}
-	}
-
-	if (valid_cnt > 0)
-	{
-		if (sel.kind != ALL)
-		{
-			double sum_x = 0.0;
-			double sum_z = 0.0;
-			sz mid_n = 0;
-			for (sz k = 16; k + 16 < SLICE_N; k++)
-			{
-				if (valid_hit[k])
-				{
-					sum_x += span_x[k];
-					sum_z += span_z[k];
-					mid_n++;
-				}
-			}
-			if (mid_n > 0)
-			{
-				double ref_x = (sum_x / (double)mid_n) * 0.48;
-				double ref_z = (sum_z / (double)mid_n) * 0.48;
-				sz kept_n = 0;
-				for (sz k = 0; k < SLICE_N; k++)
-				{
-					if (!valid_hit[k]) continue;
-					bool near_end = (k < 18 || k + 18 >= SLICE_N);
-					if (near_end && (span_x[k] < ref_x || span_z[k] < ref_z))
-					{
-						valid_hit[k] = false;
-					}
-					else
-					{
-						kept_n++;
-					}
-				}
-				if (kept_n == 0)
-				{
-					for (sz k = 0; k < SLICE_N; k++)
-					{
-						valid_hit[k] = has_hit[k] && hit_cnt[k] >= 4 && span_x[k] >= floor_sx && span_z[k] >= floor_sz;
-					}
-				}
-			}
-		}
-		has_hit[..] = valid_hit[..];
-	}
-
-	for (sz k = 0; k < SLICE_N; k++)
-	{
-		if (has_hit[k])
-		{
-			span_x[k] = math::max(span_x[k], 1e-4);
-			span_z[k] = math::max(span_z[k], 1e-4);
-		}
-	}
-
-	for (sz k = 0; k < SLICE_N; k++)
-	{
-		if (has_hit[k]) continue;
-		sz prev = k;
-		while (prev > 0 && !has_hit[prev]) prev--;
-		sz next = k;
-		while (next + 1 < SLICE_N && !has_hit[next]) next++;
-		if (has_hit[prev] && has_hit[next])
-		{
-			double u = next > prev ? (double)(k - prev) / (double)(next - prev) : 0.0;
-			span_x[k] = span_x[prev] + (span_x[next] - span_x[prev]) * u;
-			span_z[k] = span_z[prev] + (span_z[next] - span_z[prev]) * u;
-			cz[k] = cz[prev] + (cz[next] - cz[prev]) * u;
-		}
-		else if (has_hit[prev] || has_hit[next])
-		{
-			sz src_k = has_hit[prev] ? prev : next;
-			span_x[k] = span_x[src_k];
-			span_z[k] = span_z[src_k];
-			cz[k] = cz[src_k];
-		}
-		else
-		{
-			span_x[k] = math::max(reg_box.size().x, 1e-4);
-			span_z[k] = math::max(reg_box.size().z, 1e-4);
-			cz[k] = reg_box.center().z;
-		}
-	}
-
+	AxisSliceProfile slices = measure_axis_slices(
+		m, sel_faces.array_view(), is_sel_vert, reg_box, Axis.Y, Axis.X, Axis.Z, sel.kind != ALL);
 	for (sz k = 0; k < out_knots; k++)
 	{
 		double t = out_knots > 1 ? (double)k / (double)(out_knots - 1) : 0.0;
-		out_span_x[k] = sample_profile_slice(span_x, t);
-		out_span_z[k] = sample_profile_slice(span_z, t);
-		out_cz[k] = sample_profile_slice(cz, t);
+		out_span_x[k] = sample_profile_slice(slices.span1, t);
+		out_span_z[k] = sample_profile_slice(slices.span2, t);
+		out_cz[k] = sample_profile_slice(slices.c2, t);
 	}
+}
+
+fn PolyMesh? fit_silhouette_with_analysis(
+	PolyMesh* m,
+	FaceSelector sel,
+	Aabb3d full_box,
+	Aabb3d sel_box,
+	TurnaroundAnalysis* a,
+	TurnaroundTraceExtra* extra,
+	double feather,
+	int subdivs,
+	Allocator allocator,
+	bool pin_ends) @local
+{
+	const sz FIT_KNOTS = 17;
+	double[FIT_KNOTS] cur_wx;
+	double[FIT_KNOTS] cur_wz;
+	double[FIT_KNOTS] cur_cz;
+	measure_mesh_y_slices(m, sel, FIT_KNOTS, cur_wx[..], cur_wz[..], cur_cz[..]);
+
+	double char_y_min = full_box.min.y;
+	double char_h = full_box.size().y;
+	double sel_y_min = sel_box.min.y;
+	double sel_h = sel_box.size().y;
+
+	SilhouettePoint[FIT_KNOTS] knots;
+	for (sz k = 0; k < FIT_KNOTS; k++)
+	{
+		double t_knot = (double)k / (double)(FIT_KNOTS - 1);
+		double y_m = sel_y_min + t_knot * sel_h;
+		double t_body = math::clamp((y_m - char_y_min) / char_h, 0.0, 1.0);
+
+		double w1 = math::max(sample_profile_65(&a.full_body_w, t_body), 0.004);
+		double w2;
+		double shift2;
+		if (a.has_side)
+		{
+			w2 = math::max(sample_profile_65(&extra.side_data.body_d, t_body), 0.004);
+			shift2 = sample_profile_65(&extra.side_data.body_cz, t_body) - cur_cz[k];
+		}
+		else
+		{
+			// Scale Z depth proportionally to front X width change so cross-section stays natural.
+			double ratio = math::clamp(w1 / math::max(cur_wx[k], 1e-4), 0.35, 2.5);
+			w2 = math::max(cur_wz[k] * ratio, 0.004);
+			shift2 = 0.0;
+		}
+
+		if (pin_ends && sel.kind != ALL)
+		{
+			double dist_end = math::min(t_knot, 1.0 - t_knot);
+			double pin_w = kmath::smoothstep_d(0.0, 0.12, dist_end);
+			w1 = math::max(cur_wx[k] + (w1 - cur_wx[k]) * pin_w, 0.004);
+			w2 = math::max(cur_wz[k] + (w2 - cur_wz[k]) * pin_w, 0.004);
+			shift2 *= pin_w;
+		}
+
+		knots[k] = {
+			.t = t_knot,
+			.w1 = w1,
+			.w2 = w2,
+			.shift1 = 0.0,
+			.shift2 = shift2,
+		};
+	}
+
+	return op_silhouette(m, knots[..], Axis.Y, SilhouetteMode.TARGET, sel, feather, subdivs, allocator);
 }
 
 <*
@@ -2413,59 +2284,8 @@ fn PolyMesh? op_fit_silhouette_rgba(
 		side_rgba, side_w, side_h,
 		full_box.size().y, &extra)!;
 
-	const sz FIT_KNOTS = 17;
-	double[FIT_KNOTS] cur_wx;
-	double[FIT_KNOTS] cur_wz;
-	double[FIT_KNOTS] cur_cz;
-	measure_mesh_y_slices(m, sel, FIT_KNOTS, cur_wx[..], cur_wz[..], cur_cz[..]);
-
-	double char_y_min = full_box.min.y;
-	double char_h = full_box.size().y;
-	double sel_y_min = sel_box.min.y;
-	double sel_h = sel_box.size().y;
-
-	SilhouettePoint[FIT_KNOTS] knots;
-	for (sz k = 0; k < FIT_KNOTS; k++)
-	{
-		double t_knot = (double)k / (double)(FIT_KNOTS - 1);
-		double y_m = sel_y_min + t_knot * sel_h;
-		double t_body = math::clamp((y_m - char_y_min) / char_h, 0.0, 1.0);
-
-		double w1 = math::max(sample_profile_65(&a.full_body_w, t_body), 0.004);
-		double w2;
-		double shift2;
-		if (a.has_side)
-		{
-			w2 = math::max(sample_profile_65(&extra.side_data.body_d, t_body), 0.004);
-			shift2 = sample_profile_65(&extra.side_data.body_cz, t_body) - cur_cz[k];
-		}
-		else
-		{
-			// Scale Z depth proportionally to front X width change so cross-section stays natural.
-			double ratio = math::clamp(w1 / math::max(cur_wx[k], 1e-4), 0.35, 2.5);
-			w2 = math::max(cur_wz[k] * ratio, 0.004);
-			shift2 = 0.0;
-		}
-
-		if (pin_ends && sel.kind != ALL)
-		{
-			double dist_end = math::min(t_knot, 1.0 - t_knot);
-			double pin_w = turn_smoothstep(0.0, 0.12, dist_end);
-			w1 = math::max(cur_wx[k] + (w1 - cur_wx[k]) * pin_w, 0.004);
-			w2 = math::max(cur_wz[k] + (w2 - cur_wz[k]) * pin_w, 0.004);
-			shift2 *= pin_w;
-		}
-
-		knots[k] = {
-			.t = t_knot,
-			.w1 = w1,
-			.w2 = w2,
-			.shift1 = 0.0,
-			.shift2 = shift2,
-		};
-	}
-
-	return op_silhouette(m, knots[..], Axis.Y, SilhouetteMode.TARGET, sel, feather, subdivs, allocator);
+	return fit_silhouette_with_analysis(
+		m, sel, full_box, sel_box, &a, &extra, feather, subdivs, allocator, pin_ends);
 }
 
 <*
@@ -2494,9 +2314,8 @@ fn PolyMesh? op_fit_silhouette_files(
 	bool pin_ends = false)
 {
 	if (m.verts.len() == 0 || m.faces.len() == 0) return INVALID_SILHOUETTE_ARGS~;
-	Allocator dec_alloc = allocator == tmem ? mem : allocator;
 
-	tex::TexImage front_img = load_turnaround_image(front_path, dec_alloc)!;
+	tex::TexImage front_img = load_turnaround_image(front_path, mem)!;
 	defer front_img.free();
 
 	if (side_path.len == 0)
@@ -2507,7 +2326,7 @@ fn PolyMesh? op_fit_silhouette_files(
 			{}, 0, 0, feather, subdivs, allocator, pin_ends);
 	}
 
-	tex::TexImage side_img = load_turnaround_image(side_path, dec_alloc)!;
+	tex::TexImage side_img = load_turnaround_image(side_path, mem)!;
 	defer side_img.free();
 
 	return op_fit_silhouette_rgba(
@@ -2517,361 +2336,7 @@ fn PolyMesh? op_fit_silhouette_files(
 		feather, subdivs, allocator, pin_ends);
 }
 
-struct TurnCsrGraph @local
-{
-	sz[] adj_off;
-	uint[] adj;
-	double[] adj_len;
-	uint[] deg;
-	bool[] is_boundary;
-}
-
-struct TurnHeapNode @local
-{
-	double dist;
-	uint vert;
-}
-
-fn ulong turn_edge_key(uint a, uint b) @local @inline
-{
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
-}
-
-fn void turn_heap_push(List {TurnHeapNode}* heap, TurnHeapNode node) @local
-{
-	sz idx = heap.len();
-	heap.push(node);
-	while (idx > 0)
-	{
-		sz parent = (idx - 1) / 2;
-		if ((*heap)[parent].dist <= (*heap)[idx].dist) break;
-		TurnHeapNode tmp = (*heap)[parent];
-		(*heap)[parent] = (*heap)[idx];
-		(*heap)[idx] = tmp;
-		idx = parent;
-	}
-}
-
-fn TurnHeapNode turn_heap_pop(List {TurnHeapNode}* heap) @local
-{
-	TurnHeapNode top = (*heap)[0];
-	sz last = heap.len() - 1;
-	(*heap)[0] = (*heap)[last];
-	(void)heap.pop();
-	sz idx = 0;
-	while (true)
-	{
-		sz left = idx * 2 + 1;
-		sz right = left + 1;
-		sz smallest = idx;
-		if (left < last && (*heap)[left].dist < (*heap)[smallest].dist) smallest = left;
-		if (right < last && (*heap)[right].dist < (*heap)[smallest].dist) smallest = right;
-		if (smallest == idx) break;
-		TurnHeapNode tmp = (*heap)[idx];
-		(*heap)[idx] = (*heap)[smallest];
-		(*heap)[smallest] = tmp;
-		idx = smallest;
-	}
-	return top;
-}
-
-// Build flat 1-ring CSR adjacency graph and boundary vertex flags in `tmem`.
-fn TurnCsrGraph turn_build_csr_graph(PolyMesh* m) @local
-{
-	sz nv = m.verts.len();
-	HashMap {ulong, uint} edge_counts;
-	edge_counts.tinit(m.face_verts.len() + 16);
-	List {uint[2]} unique_edges;
-	unique_edges.tinit(m.face_verts.len() / 2 + 16);
-
-	for (sz fi = 0; fi < m.faces.len(); fi++)
-	{
-		uint[] loop = m.face_indices(fi);
-		if (loop.len < 2) continue;
-		for (sz k = 0; k < loop.len; k++)
-		{
-			uint v0 = loop[k];
-			uint v1 = loop[(k + 1) % loop.len];
-			if (v0 == v1) continue;
-			uint lo = v0 < v1 ? v0 : v1;
-			uint hi = v0 < v1 ? v1 : v0;
-			ulong key = turn_edge_key(lo, hi);
-			if (try c = edge_counts[key])
-			{
-				edge_counts[key] = c + 1;
-			}
-			else
-			{
-				edge_counts[key] = 1;
-				unique_edges.push({ lo, hi });
-			}
-		}
-	}
-
-	bool[] is_boundary = alloc::new_array(tmem, bool, nv);
-	uint[] deg = alloc::new_array(tmem, uint, nv);
-	foreach (e : unique_edges)
-	{
-		if ((edge_counts[turn_edge_key(e[0], e[1])] ?? 0) == 1)
-		{
-			is_boundary[e[0]] = true;
-			is_boundary[e[1]] = true;
-		}
-		deg[e[0]]++;
-		deg[e[1]]++;
-	}
-
-	sz[] adj_off = alloc::new_array(tmem, sz, nv + 1);
-	sz[] adj_cur = alloc::new_array(tmem, sz, nv);
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		adj_off[vi + 1] = adj_off[vi] + (sz)deg[vi];
-		adj_cur[vi] = adj_off[vi];
-	}
-
-	uint[] adj = alloc::new_array(tmem, uint, adj_off[nv]);
-	double[] adj_len = alloc::new_array(tmem, double, adj_off[nv]);
-	foreach (e : unique_edges)
-	{
-		uint a = e[0];
-		uint b = e[1];
-		Vec3d d = m.verts[b] - m.verts[a];
-		double len = math::sqrt(d.dot(d));
-		sz ia = adj_cur[a]++;
-		sz ib = adj_cur[b]++;
-		adj[ia] = b;
-		adj_len[ia] = len;
-		adj[ib] = a;
-		adj_len[ib] = len;
-	}
-
-	return {
-		.adj_off = adj_off,
-		.adj = adj,
-		.adj_len = adj_len,
-		.deg = deg,
-		.is_boundary = is_boundary,
-	};
-}
-
-fn void turn_compute_feather_weights(
-	PolyMesh* m,
-	bool[] is_sel_vert,
-	double feather,
-	double[] out_weights) @local => @pool()
-{
-	sz nv = m.verts.len();
-	bool any_unsel = false;
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		if (is_sel_vert[vi])
-		{
-			out_weights[vi] = 1.0;
-		}
-		else
-		{
-			out_weights[vi] = 0.0;
-			any_unsel = true;
-		}
-	}
-	if (!any_unsel || feather <= 1e-9) return;
-
-	TurnCsrGraph g = turn_build_csr_graph(m);
-	double[] dist = alloc::new_array(tmem, double, nv);
-	List {TurnHeapNode} heap;
-	heap.tinit(nv / 4 + 16);
-
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		if (is_sel_vert[vi])
-		{
-			dist[vi] = 0.0;
-			bool touches_unsel = false;
-			for (sz j = g.adj_off[vi]; j < g.adj_off[vi + 1]; j++)
-			{
-				if (!is_sel_vert[g.adj[j]])
-				{
-					touches_unsel = true;
-					break;
-				}
-			}
-			if (touches_unsel) turn_heap_push(&heap, { .dist = 0.0, .vert = (uint)vi });
-		}
-		else
-		{
-			dist[vi] = double::max;
-		}
-	}
-
-	while (heap.len() > 0)
-	{
-		TurnHeapNode cur = turn_heap_pop(&heap);
-		if (cur.dist > dist[cur.vert]) continue;
-		for (sz j = g.adj_off[cur.vert]; j < g.adj_off[cur.vert + 1]; j++)
-		{
-			uint nb = g.adj[j];
-			if (is_sel_vert[nb]) continue;
-			double nd = cur.dist + g.adj_len[j];
-			if (nd < feather && nd < dist[nb])
-			{
-				dist[nb] = nd;
-				turn_heap_push(&heap, { .dist = nd, .vert = nb });
-			}
-		}
-	}
-
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		if (!is_sel_vert[vi] && dist[vi] < feather)
-		{
-			out_weights[vi] = 1.0 - turn_smoothstep(0.0, feather, dist[vi]);
-		}
-	}
-}
-
-fn void turn_taubin_smooth_inplace(
-	PolyMesh* m,
-	double[] weights,
-	int iters,
-	double lambda_v,
-	double mu_v,
-	bool mirror_x) @local => @pool()
-{
-	sz nv = m.verts.len();
-	if (nv == 0 || m.faces.len() == 0 || iters <= 0) return;
-
-	TurnCsrGraph g = turn_build_csr_graph(m);
-	bool[] is_x0 = alloc::new_array(tmem, bool, nv);
-	if (mirror_x)
-	{
-		for (sz vi = 0; vi < nv; vi++)
-		{
-			if (math::abs(m.verts[vi].x) <= 1e-7) is_x0[vi] = true;
-		}
-	}
-
-	Vec3d[] cur = alloc::new_array(tmem, Vec3d, nv);
-	Vec3d[] nxt = alloc::new_array(tmem, Vec3d, nv);
-	cur[..] = m.verts.array_view()[..];
-
-	double[2] factors = { lambda_v, mu_v };
-	for (int it = 0; it < iters; it++)
-	{
-		foreach (f : factors)
-		{
-			for (sz vi = 0; vi < nv; vi++)
-			{
-				double w = weights[vi];
-				uint d = g.deg[vi];
-				if (w <= 0.0 || g.is_boundary[vi] || d == 0)
-				{
-					nxt[vi] = cur[vi];
-					continue;
-				}
-				Vec3d nb_sum = { 0.0, 0.0, 0.0 };
-				for (sz j = g.adj_off[vi]; j < g.adj_off[vi + 1]; j++)
-				{
-					nb_sum += cur[g.adj[j]];
-				}
-				Vec3d lap = nb_sum / (double)d - cur[vi];
-				Vec3d p = cur[vi] + lap * (f * w);
-				if (mirror_x && is_x0[vi]) p.x = 0.0;
-				nxt[vi] = p;
-			}
-			Vec3d[] tmp = cur;
-			cur = nxt;
-			nxt = tmp;
-		}
-	}
-
-	m.verts.array_view()[..] = cur[..];
-}
-
-fn uint turn_uf_find(uint[] parent, uint x) @local
-{
-	uint root = x;
-	while (parent[root] != root) root = parent[root];
-	while (parent[x] != root)
-	{
-		uint next = parent[x];
-		parent[x] = root;
-		x = next;
-	}
-	return root;
-}
-
-fn bool turn_jacobi_axis(double[3][3] cov, Vec3d* out_axis) @local
-{
-	double[3][3] a = cov;
-	double[3][3] v = {
-		{ 1.0, 0.0, 0.0 },
-		{ 0.0, 1.0, 0.0 },
-		{ 0.0, 0.0, 1.0 },
-	};
-	const int[3] PAIR_P = { 0, 0, 1 };
-	const int[3] PAIR_Q = { 1, 2, 2 };
-
-	for (int sweep = 0; sweep < 20; sweep++)
-	{
-		for (int pair = 0; pair < 3; pair++)
-		{
-			int p = PAIR_P[pair];
-			int q = PAIR_Q[pair];
-			double g = a[p][q];
-			if (math::abs(g) <= 1e-24) continue;
-			double tau = (a[q][q] - a[p][p]) / (2.0 * g);
-			double t = tau >= 0.0
-				? 1.0 / (tau + math::sqrt(1.0 + tau * tau))
-				: -1.0 / (-tau + math::sqrt(1.0 + tau * tau));
-			double c = 1.0 / math::sqrt(1.0 + t * t);
-			double s = t * c;
-			a[p][p] -= t * g;
-			a[q][q] += t * g;
-			a[p][q] = 0.0;
-			a[q][p] = 0.0;
-			for (int r = 0; r < 3; r++)
-			{
-				if (r == p || r == q) continue;
-				double arp = a[r][p];
-				double arq = a[r][q];
-				a[r][p] = c * arp - s * arq;
-				a[p][r] = a[r][p];
-				a[r][q] = s * arp + c * arq;
-				a[q][r] = a[r][q];
-			}
-			for (int r = 0; r < 3; r++)
-			{
-				double vrp = v[r][p];
-				double vrq = v[r][q];
-				v[r][p] = c * vrp - s * vrq;
-				v[r][q] = s * vrp + c * vrq;
-			}
-		}
-	}
-
-	int best = 0;
-	if (a[1][1] > a[best][best]) best = 1;
-	if (a[2][2] > a[best][best]) best = 2;
-	if (a[best][best] <= 1e-18) return false;
-	Vec3d axis = kmath::vec3d_safe_norm({ v[0][best], v[1][best], v[2][best] });
-	if (axis.dot(axis) <= 0.5) return false;
-	*out_axis = axis;
-	return true;
-}
-
-fn Vec3d turn_eval_limb_center(Vec3d[] centers, int cid, sz center_n, double sk) @local @inline
-{
-	double fidx_c = sk * (double)(center_n - 1);
-	sz kc0 = (sz)math::floor(fidx_c);
-	if (kc0 >= center_n - 1) kc0 = center_n - 2;
-	double ac = fidx_c - (double)kc0;
-	sz base = (sz)cid * center_n;
-	return centers[base + kc0] + (centers[base + kc0 + 1] - centers[base + kc0]) * ac;
-}
-
-// Measure average proximal-to-distal cross-section diameters matching `op_limb_profile(..., mode = TARGET)`.
+// Measure average proximal-to-distal cross-section diameters using `silhouette.c3`'s shared limb analyzer.
 fn bool turn_measure_limb_diameters(
 	PolyMesh* m,
 	FaceSelector sel,
@@ -2882,349 +2347,39 @@ fn bool turn_measure_limb_diameters(
 	List {sz} sel_faces = select_faces(m, sel, tmem);
 	if (sel_faces.len() == 0) return false;
 
-	sz nv = m.verts.len();
-	bool[] is_sel_vert = alloc::new_array(tmem, bool, nv);
-	uint[] uf_parent = alloc::new_array(tmem, uint, nv);
-	for (sz vi = 0; vi < nv; vi++) uf_parent[vi] = (uint)vi;
+	LimbAnalysis? la_opt = analyze_limb_components(m, sel_faces.array_view(), true);
+	if (catch la_opt) return false;
+	LimbAnalysis la = la_opt;
 
-	foreach (fi : sel_faces)
-	{
-		uint[] loop = m.face_indices(fi);
-		if (loop.len == 0) continue;
-		uint r0 = turn_uf_find(uf_parent, loop[0]);
-		is_sel_vert[loop[0]] = true;
-		for (sz k = 1; k < loop.len; k++)
-		{
-			is_sel_vert[loop[k]] = true;
-			uint rk = turn_uf_find(uf_parent, loop[k]);
-			if (rk != r0) uf_parent[rk] = r0;
-		}
-	}
-
-	int[] vert_comp = alloc::new_array(tmem, int, nv);
-	foreach (&vc : vert_comp) *vc = -1;
-	HashMap {uint, int} root_to_comp;
-	root_to_comp.tinit(16);
-	int comp_count = 0;
-
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		if (!is_sel_vert[vi]) continue;
-		uint root = turn_uf_find(uf_parent, (uint)vi);
-		if (try cid = root_to_comp[root])
-		{
-			vert_comp[vi] = cid;
-		}
-		else
-		{
-			int cid = comp_count++;
-			root_to_comp[root] = cid;
-			vert_comp[vi] = cid;
-		}
-	}
-	if (comp_count == 0) return false;
-
-	Vec3d[] means = alloc::new_array(tmem, Vec3d, comp_count);
-	sz[] vcounts = alloc::new_array(tmem, sz, comp_count);
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		int cid = vert_comp[vi];
-		if (cid < 0) continue;
-		means[cid] += m.verts[vi];
-		vcounts[cid]++;
-	}
-	for (int cid = 0; cid < comp_count; cid++)
-	{
-		if (vcounts[cid] == 0) return false;
-		means[cid] /= (double)vcounts[cid];
-	}
-
-	double[3][3][] covs = alloc::new_array(tmem, double[3][3], comp_count);
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		int cid = vert_comp[vi];
-		if (cid < 0) continue;
-		Vec3d d = m.verts[vi] - means[cid];
-		covs[cid][0][0] += d.x * d.x;
-		covs[cid][0][1] += d.x * d.y;
-		covs[cid][0][2] += d.x * d.z;
-		covs[cid][1][1] += d.y * d.y;
-		covs[cid][1][2] += d.y * d.z;
-		covs[cid][2][2] += d.z * d.z;
-	}
-
-	Vec3d[] d_limb = alloc::new_array(tmem, Vec3d, comp_count);
-	Vec3d[] u_up = alloc::new_array(tmem, Vec3d, comp_count);
-	Vec3d[] u_fwd = alloc::new_array(tmem, Vec3d, comp_count);
-	double[] s_min = alloc::new_array(tmem, double, comp_count);
-	double[] span = alloc::new_array(tmem, double, comp_count);
-
-	for (int cid = 0; cid < comp_count; cid++)
-	{
-		covs[cid][1][0] = covs[cid][0][1];
-		covs[cid][2][0] = covs[cid][0][2];
-		covs[cid][2][1] = covs[cid][1][2];
-
-		Vec3d dl;
-		if (!turn_jacobi_axis(covs[cid], &dl)) return false;
-		Vec3d mu = means[cid];
-		bool is_arm = math::abs(dl.x) > 0.45;
-		if (is_arm)
-		{
-			if (mu.x >= 0.0 ? (dl.x < 0.0) : (dl.x > 0.0)) dl = -dl;
-		}
-		else if (dl.y > 0.0)
-		{
-			dl = -dl;
-		}
-
-		Vec3d uf;
-		Vec3d uu;
-		if (math::abs(dl.z) < 0.9)
-		{
-			uf = kmath::vec3d_safe_norm((Vec3d){ 0.0, 0.0, 1.0 } - dl * dl.z);
-			uu = kmath::vec3d_safe_norm(uf.cross(dl));
-			if (is_arm)
-			{
-				if (uu.y < 0.0) uu = -uu;
-			}
-			else
-			{
-				if (mu.x >= 0.0 ? (uu.x < 0.0) : (uu.x > 0.0)) uu = -uu;
-			}
-		}
-		else
-		{
-			uu = kmath::vec3d_safe_norm((Vec3d){ 0.0, 1.0, 0.0 } - dl * dl.y);
-			uf = kmath::vec3d_safe_norm(dl.cross(uu));
-		}
-
-		d_limb[cid] = dl;
-		u_up[cid] = uu;
-		u_fwd[cid] = uf;
-		s_min[cid] = double::max;
-		span[cid] = -double::max;
-	}
-
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		int cid = vert_comp[vi];
-		if (cid < 0) continue;
-		double s = m.verts[vi].dot(d_limb[cid]);
-		if (s < s_min[cid]) s_min[cid] = s;
-		if (s > span[cid]) span[cid] = s;
-	}
-	for (int cid = 0; cid < comp_count; cid++)
-	{
-		span[cid] -= s_min[cid];
-		if (span[cid] <= 1e-6) return false;
-	}
-
-	const sz CENTER_N = 17;
-	double[] slice_wsum = alloc::new_array(tmem, double, (sz)comp_count * CENTER_N);
-	Vec3d[] slice_psum = alloc::new_array(tmem, Vec3d, (sz)comp_count * CENTER_N);
-	const double INV_2SIG2 = 1.0 / (2.0 * 0.075 * 0.075);
-
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		int cid = vert_comp[vi];
-		if (cid < 0) continue;
-		Vec3d v = m.verts[vi];
-		double tv = (v.dot(d_limb[cid]) - s_min[cid]) / span[cid];
-		sz base = (sz)cid * CENTER_N;
-		for (sz k = 0; k < CENTER_N; k++)
-		{
-			double dt = tv - (double)k / (double)(CENTER_N - 1);
-			double w = math::exp(-(dt * dt) * INV_2SIG2);
-			slice_wsum[base + k] += w;
-			slice_psum[base + k] += v * w;
-		}
-	}
-
-	Vec3d[] centers = alloc::new_array(tmem, Vec3d, (sz)comp_count * CENTER_N);
-	for (int cid = 0; cid < comp_count; cid++)
-	{
-		sz base = (sz)cid * CENTER_N;
-		for (sz k = 0; k < CENTER_N; k++)
-		{
-			double ws = slice_wsum[base + k];
-			centers[base + k] = ws > 1e-30 ? slice_psum[base + k] / ws : means[cid];
-		}
-	}
-
-	const sz SPAN_N = 65;
-	sz n_tot = (sz)comp_count * SPAN_N;
-	double[] min_u = alloc::new_array(tmem, double, n_tot);
-	double[] max_u = alloc::new_array(tmem, double, n_tot);
-	double[] min_f = alloc::new_array(tmem, double, n_tot);
-	double[] max_f = alloc::new_array(tmem, double, n_tot);
-	int[] hit_cnt = alloc::new_array(tmem, int, n_tot);
-	for (sz i = 0; i < n_tot; i++)
-	{
-		min_u[i] = double::max;
-		max_u[i] = -double::max;
-		min_f[i] = double::max;
-		max_f[i] = -double::max;
-	}
-
-	for (sz vi = 0; vi < nv; vi++)
-	{
-		int cid = vert_comp[vi];
-		if (cid < 0) continue;
-		Vec3d v = m.verts[vi];
-		double tv = math::clamp((v.dot(d_limb[cid]) - s_min[cid]) / span[cid], 0.0, 1.0);
-		sz k = (sz)math::round(tv * (double)(SPAN_N - 1));
-		double sk = (double)k / (double)(SPAN_N - 1);
-		if (math::abs(tv - sk) <= 1e-5)
-		{
-			Vec3d cen = turn_eval_limb_center(centers, cid, CENTER_N, sk);
-			Vec3d rel = v - cen;
-			double pu = rel.dot(u_up[cid]);
-			double pf = rel.dot(u_fwd[cid]);
-			sz idx = (sz)cid * SPAN_N + k;
-			hit_cnt[idx]++;
-			if (pu < min_u[idx]) min_u[idx] = pu;
-			if (pu > max_u[idx]) max_u[idx] = pu;
-			if (pf < min_f[idx]) min_f[idx] = pf;
-			if (pf > max_f[idx]) max_f[idx] = pf;
-		}
-	}
-
-	foreach (fi : sel_faces)
-	{
-		uint[] loop = m.face_indices(fi);
-		if (loop.len < 2) continue;
-		int cid = vert_comp[loop[0]];
-		if (cid < 0) continue;
-		for (sz i = 0; i < loop.len; i++)
-		{
-			Vec3d va = m.verts[loop[i]];
-			Vec3d vb = m.verts[loop[(i + 1) % loop.len]];
-			double ta = (va.dot(d_limb[cid]) - s_min[cid]) / span[cid];
-			double tb = (vb.dot(d_limb[cid]) - s_min[cid]) / span[cid];
-			if (math::abs(tb - ta) <= 1e-9) continue;
-
-			double t_lo = math::min(ta, tb);
-			double t_hi = math::max(ta, tb);
-			sz k0 = (sz)math::max((long)math::ceil((t_lo - 1e-9) * (double)(SPAN_N - 1)), (long)0);
-			sz k1 = (sz)math::min((long)math::floor((t_hi + 1e-9) * (double)(SPAN_N - 1)), (long)(SPAN_N - 1));
-
-			for (sz k = k0; k <= k1; k++)
-			{
-				double sk = (double)k / (double)(SPAN_N - 1);
-				double alpha = math::clamp((sk - ta) / (tb - ta), 0.0, 1.0);
-				Vec3d v_hit = va + (vb - va) * alpha;
-				Vec3d cen = turn_eval_limb_center(centers, cid, CENTER_N, sk);
-				Vec3d rel = v_hit - cen;
-				double pu = rel.dot(u_up[cid]);
-				double pf = rel.dot(u_fwd[cid]);
-				sz idx = (sz)cid * SPAN_N + k;
-				hit_cnt[idx]++;
-				if (pu < min_u[idx]) min_u[idx] = pu;
-				if (pu > max_u[idx]) max_u[idx] = pu;
-				if (pf < min_f[idx]) min_f[idx] = pf;
-				if (pf > max_f[idx]) max_f[idx] = pf;
-			}
-		}
-	}
-
-	double[] acc_up = alloc::new_array(tmem, double, out_knots);
-	double[] acc_fwd = alloc::new_array(tmem, double, out_knots);
-	double[] sp_up = alloc::new_array(tmem, double, SPAN_N);
-	double[] sp_fwd = alloc::new_array(tmem, double, SPAN_N);
-	bool[] has_hit = alloc::new_array(tmem, bool, SPAN_N);
-
-	for (int cid = 0; cid < comp_count; cid++)
-	{
-		sz base = (sz)cid * SPAN_N;
-		double sum_u = 0.0;
-		double sum_f = 0.0;
-		sz valid_n = 0;
-		for (sz k = 0; k < SPAN_N; k++)
-		{
-			has_hit[k] = false;
-			sz idx = base + k;
-			if (hit_cnt[idx] >= 4)
-			{
-				double su = max_u[idx] - min_u[idx];
-				double sf = max_f[idx] - min_f[idx];
-				if (su > 1e-4 && sf > 1e-4)
-				{
-					sp_up[k] = su;
-					sp_fwd[k] = sf;
-					has_hit[k] = true;
-					if (k >= 3 && k + 3 < SPAN_N)
-					{
-						sum_u += su;
-						sum_f += sf;
-						valid_n++;
-					}
-				}
-			}
-		}
-		if (valid_n == 0)
-		{
-			for (sz k = 0; k < SPAN_N; k++)
-			{
-				sz idx = base + k;
-				if (hit_cnt[idx] >= 2 && max_u[idx] - min_u[idx] > 1e-4 && max_f[idx] - min_f[idx] > 1e-4)
-				{
-					sp_up[k] = max_u[idx] - min_u[idx];
-					sp_fwd[k] = max_f[idx] - min_f[idx];
-					has_hit[k] = true;
-					sum_u += sp_up[k];
-					sum_f += sp_fwd[k];
-					valid_n++;
-				}
-			}
-		}
-		if (valid_n == 0)
-		{
-			for (sz k = 0; k < out_knots; k++)
-			{
-				acc_up[k] += 0.06;
-				acc_fwd[k] += 0.06;
-			}
-			continue;
-		}
-		double ref_u = sum_u / (double)valid_n;
-		double ref_f = sum_f / (double)valid_n;
-		for (sz k = 0; k < SPAN_N; k++)
-		{
-			if (has_hit[k] && (sp_up[k] < ref_u * 0.16 || sp_fwd[k] < ref_f * 0.16)) has_hit[k] = false;
-		}
-		for (sz k = 0; k < SPAN_N; k++)
-		{
-			if (has_hit[k]) continue;
-			sz prev = k;
-			while (prev > 0 && !has_hit[prev]) prev--;
-			sz next = k;
-			while (next + 1 < SPAN_N && !has_hit[next]) next++;
-			if (has_hit[prev] && has_hit[next])
-			{
-				double u = next > prev ? (double)(k - prev) / (double)(next - prev) : 0.0;
-				sp_up[k] = sp_up[prev] + (sp_up[next] - sp_up[prev]) * u;
-				sp_fwd[k] = sp_fwd[prev] + (sp_fwd[next] - sp_fwd[prev]) * u;
-			}
-			else
-			{
-				sz src_k = has_hit[prev] ? prev : next;
-				sp_up[k] = has_hit[src_k] ? sp_up[src_k] : ref_u;
-				sp_fwd[k] = has_hit[src_k] ? sp_fwd[src_k] : ref_f;
-			}
-		}
-		for (sz k = 0; k < out_knots; k++)
-		{
-			double tk = out_knots > 1 ? (double)k / (double)(out_knots - 1) : 0.0;
-			acc_up[k] += sample_profile_slice(sp_up, tk);
-			acc_fwd[k] += sample_profile_slice(sp_fwd, tk);
-		}
-	}
+	sz comp_count = la.comps.len;
+	double[] span_up = alloc::new_array(tmem, double, comp_count * LIMB_SPAN_SAMPLES);
+	double[] span_fwd = alloc::new_array(tmem, double, comp_count * LIMB_SPAN_SAMPLES);
+	double[] floor_up = alloc::new_array(tmem, double, comp_count);
+	double[] floor_fwd = alloc::new_array(tmem, double, comp_count);
+	measure_limb_target_spans(
+		m, sel_faces.array_view(), la.vert_comp, la.comps, span_up, span_fwd, floor_up, floor_fwd);
 
 	for (sz k = 0; k < out_knots; k++)
 	{
-		out_up[k] = acc_up[k] / (double)comp_count;
-		out_fwd[k] = acc_fwd[k] / (double)comp_count;
+		out_up[k] = 0.0;
+		out_fwd[k] = 0.0;
+	}
+	for (sz cid = 0; cid < comp_count; cid++)
+	{
+		sz base = cid * LIMB_SPAN_SAMPLES;
+		double[] comp_up = span_up[base:LIMB_SPAN_SAMPLES];
+		double[] comp_fwd = span_fwd[base:LIMB_SPAN_SAMPLES];
+		for (sz k = 0; k < out_knots; k++)
+		{
+			double tk = out_knots > 1 ? (double)k / (double)(out_knots - 1) : 0.0;
+			out_up[k] += sample_profile_slice(comp_up, tk);
+			out_fwd[k] += sample_profile_slice(comp_fwd, tk);
+		}
+	}
+	for (sz k = 0; k < out_knots; k++)
+	{
+		out_up[k] /= (double)comp_count;
+		out_fwd[k] /= (double)comp_count;
 	}
 	return true;
 }
@@ -3302,7 +2457,7 @@ fn PolyMesh? trace_stage_torso(
 		double shift2 = ref_shift2 * strength;
 
 		// Pin outer 12% ends smoothly toward the mesh's own cross-sections to avoid neck/hip steps.
-		double pin_w = turn_smoothstep(0.0, 0.12, math::min(t_knot, 1.0 - t_knot));
+		double pin_w = kmath::smoothstep_d(0.0, 0.12, math::min(t_knot, 1.0 - t_knot));
 		w1 = math::max(cur_wx[k] + (w1 - cur_wx[k]) * pin_w, 0.004);
 		w2 = math::max(cur_wz[k] + (w2 - cur_wz[k]) * pin_w, 0.004);
 		shift2 *= pin_w;
@@ -3428,7 +2583,7 @@ fn PolyMesh? trace_stage_legs(
 		double cur_cx = wsum[k] > 1e-20 ? xsum[k] / wsum[k] : 0.08;
 		double ref_cx = sample_profile_slice(a.leg_cx_m[..], t_k);
 		double raw_dx = math::clamp((ref_cx - cur_cx) * strength, -0.14 * char_h, 0.14 * char_h);
-		double ramp = turn_smoothstep(0.03, 0.55, t_k);
+		double ramp = kmath::smoothstep_d(0.03, 0.55, t_k);
 		double dx = raw_dx * ramp;
 		if (dx < 0.0)
 		{
@@ -3467,6 +2622,7 @@ fn PolyMesh? trace_stage_legs(
 fn PolyMesh? trace_stage_arms(
 	PolyMesh* cur,
 	TurnaroundAnalysis* a,
+	double char_y_min,
 	double char_h,
 	double strength,
 	Allocator allocator) @local => @pool()
@@ -3549,7 +2705,7 @@ fn PolyMesh? trace_stage_arms(
 			double dt = tv - (double)k / (double)(KNOTS - 1);
 			double w = math::exp(-(dt * dt) * INV_2SIG2);
 			wsum[k] += w;
-			ysum[k] += v.y * w;
+			ysum[k] += (v.y - char_y_min) * w;
 		}
 	}
 
@@ -3560,7 +2716,7 @@ fn PolyMesh? trace_stage_arms(
 		double cur_cy = wsum[k] > 1e-20 ? ysum[k] / wsum[k] : a.arm_cy_m[0];
 		double ref_cy = sample_profile_slice(a.arm_cy_m[..], t_k);
 		double raw_dy = math::clamp((ref_cy - cur_cy) * strength, -0.09 * char_h, 0.09 * char_h);
-		dy_knots[k] = raw_dy * turn_smoothstep(0.05, 0.65, t_k);
+		dy_knots[k] = raw_dy * kmath::smoothstep_d(0.05, 0.65, t_k);
 	}
 
 	double dy_wrist = dy_knots[KNOTS - 1];
@@ -3613,7 +2769,7 @@ fn void trace_stage_head_inplace(
 	mark_selector_verts(cur, sel_skin_opt, is_skin_vert);
 
 	double[] weights = alloc::new_array(tmem, double, nv);
-	turn_compute_feather_weights(cur, is_skin_vert, 0.04, weights);
+	compute_feather_weights(cur, is_skin_vert, 0.04, weights);
 
 	double head_cz = skull_box.center().z;
 	for (sz vi = 0; vi < nv; vi++)
@@ -3666,7 +2822,7 @@ fn void trace_stage_fair_and_ground(
 	int smooth_iters,
 	bool has_anatomy) @local => @pool()
 {
-	if (smooth_iters > 0)
+	if (smooth_iters > 0 && cur.verts.len() > 0 && cur.faces.len() > 0)
 	{
 		sz nv = cur.verts.len();
 		double[] weights = alloc::new_array(tmem, double, nv);
@@ -3691,7 +2847,14 @@ fn void trace_stage_fair_and_ground(
 		{
 			foreach (&w : weights) *w = 1.0;
 		}
-		turn_taubin_smooth_inplace(cur, weights, smooth_iters, 0.42, -0.44, true);
+
+		SculptAdjacency adj = sculpt_build_adjacency(cur);
+		bool[] is_x0 = alloc::new_array(tmem, bool, nv);
+		for (sz vi = 0; vi < nv; vi++)
+		{
+			if (math::abs(cur.verts[vi].x) <= 1e-7) is_x0[vi] = true;
+		}
+		sculpt_taubin_passes(cur.verts.array_view(), &adj, weights, 1.0, smooth_iters, true, is_x0, 0.42, -0.44);
 	}
 	op_ground(cur, orig_min_y);
 }
@@ -3702,7 +2865,7 @@ fn void trace_stage_fair_and_ground(
 
  Uses endpoint-pinned torso fitting, clamped bilateral limb profiling and centerline X/Y alignment,
  uniform orbital-socket eyeball preservation, and volume-preserving Taubin junction fairing
- (`lambda = 0.42`, `mu = -0.44`) while freezing delicate facial/hand/foot feature regions.
+ while freezing delicate facial/hand/foot feature regions.
  Untagged meshes fall back gracefully to whole-body `op_fit_silhouette_rgba` plus Taubin smoothing.
 
  @param [&in] m : "Source mesh (e.g. `humanoid_base`)"
@@ -3752,11 +2915,8 @@ fn PolyMesh? op_trace_turnaround_rgba(
 	bool has_anatomy = (m.find_region("pelvis") != 0 && m.find_region("chest") != 0);
 	if (!has_anatomy)
 	{
-		PolyMesh fitted = op_fit_silhouette_rgba(
-			m, { .kind = ALL },
-			front_rgba, front_w, front_h,
-			side_rgba, side_w, side_h,
-			feather: 0.04, subdivs: 0, allocator: allocator)!;
+		PolyMesh fitted = fit_silhouette_with_analysis(
+			m, { .kind = ALL }, full_box, full_box, &a, &extra, 0.04, 0, allocator, false)!;
 		defer catch fitted.free();
 		if (math::abs(strength - 1.0) > 1e-9 && fitted.verts.len() == m.verts.len())
 		{
@@ -3772,17 +2932,16 @@ fn PolyMesh? op_trace_turnaround_rgba(
 
 	double char_h = full_box.size().y;
 
-	// Stage A: Endpoint-pinned torso silhouette (`pelvis|abdomen|chest`).
-	PolyMesh stage_a = trace_stage_torso(m, &a, strength, allocator)!;
+	// Stage A & B intermediates live on `mem` so caller `allocator` only receives the final mesh.
+	PolyMesh stage_a = trace_stage_torso(m, &a, strength, mem)!;
 	defer stage_a.free();
 
-	// Stage B: Bilateral leg girth + centerline X alignment + rigid foot carry.
-	PolyMesh stage_b = trace_stage_legs(&stage_a, &a, char_h, strength, allocator)!;
+	PolyMesh stage_b = trace_stage_legs(&stage_a, &a, char_h, strength, mem)!;
 	defer stage_b.free();
 
 	// Stage C: Bilateral arm thickness + gentle Y alignment + rigid hand carry.
 	PolyMesh out = extra.has_arms
-		? trace_stage_arms(&stage_b, &a, char_h, strength, allocator)!
+		? trace_stage_arms(&stage_b, &a, full_box.min.y, char_h, strength, allocator)!
 		: stage_b.clone(allocator);
 	defer catch out.free();
 
@@ -3829,9 +2988,7 @@ fn PolyMesh? op_trace_turnaround_files(
 		return m.clone(allocator);
 	}
 
-	Allocator dec_alloc = allocator == tmem ? mem : allocator;
-
-	tex::TexImage front_img = load_turnaround_image(front_path, dec_alloc)!;
+	tex::TexImage front_img = load_turnaround_image(front_path, mem)!;
 	defer front_img.free();
 
 	if (side_path.len == 0)
@@ -3842,7 +2999,7 @@ fn PolyMesh? op_trace_turnaround_files(
 			{}, 0, 0, strength, smooth_iters, allocator);
 	}
 
-	tex::TexImage side_img = load_turnaround_image(side_path, dec_alloc)!;
+	tex::TexImage side_img = load_turnaround_image(side_path, mem)!;
 	defer side_img.free();
 
 	return op_trace_turnaround_rgba(

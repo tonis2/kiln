@@ -10,22 +10,26 @@ module kiln::kmath;
 import std::math;
 
 // IEEE-754 double machine epsilon = 2^-53 and Veltkamp split constant = 2^27 + 1.
-const double PRED_EPS = 1.1102230246251565e-16;
-const double PRED_SPLITTER = 134217729.0;
+const double PRED_EPS @local = 1.1102230246251565e-16;
+const double PRED_SPLITTER @local = 134217729.0;
 
 // Shewchuk Stage-A fast-filter error constants.
-const double CCWERRBOUND_A = (3.0 + 16.0 * PRED_EPS) * PRED_EPS;
-const double O3DERRBOUND_A = (7.0 + 56.0 * PRED_EPS) * PRED_EPS;
-const double ICCERRBOUND_A = (10.0 + 96.0 * PRED_EPS) * PRED_EPS;
+const double CCWERRBOUND_A @local = (3.0 + 16.0 * PRED_EPS) * PRED_EPS;
+const double O3DERRBOUND_A @local = (7.0 + 56.0 * PRED_EPS) * PRED_EPS;
+const double ICCERRBOUND_A @local = (10.0 + 96.0 * PRED_EPS) * PRED_EPS;
 
-struct TwoVal @private
+// A compressed IEEE-754 double expansion spans at most ~42 non-overlapping components.
+const sz EXP_COMPRESSED_CAP @local = 48;
+const sz EXP_SCRATCH_CAP @local = 128;
+
+struct TwoVal @local
 {
 	double hi;
 	double lo;
 }
 
 // Exact sum `a + b = hi + lo` (Knuth's TwoSum, no magnitude ordering required).
-fn TwoVal two_sum(double a, double b) @private @inline
+fn TwoVal two_sum(double a, double b) @local @inline
 {
 	double x = a + b;
 	double b_virt = x - a;
@@ -36,7 +40,7 @@ fn TwoVal two_sum(double a, double b) @private @inline
 }
 
 // Exact difference `a - b = hi + lo`.
-fn TwoVal two_diff(double a, double b) @private @inline
+fn TwoVal two_diff(double a, double b) @local @inline
 {
 	double x = a - b;
 	double b_virt = a - x;
@@ -47,7 +51,7 @@ fn TwoVal two_diff(double a, double b) @private @inline
 }
 
 // Veltkamp split of `a` into exact 26-bit halves `hi + lo`.
-fn TwoVal split_f64(double a) @private @inline
+fn TwoVal split_f64(double a) @local @inline
 {
 	double c = PRED_SPLITTER * a;
 	double a_big = c - a;
@@ -56,7 +60,7 @@ fn TwoVal split_f64(double a) @private @inline
 }
 
 // Exact product `a * b = hi + lo` (Dekker's TwoProduct without FMA assumptions).
-fn TwoVal two_prod(double a, double b) @private @inline
+fn TwoVal two_prod(double a, double b) @local @inline
 {
 	double x = a * b;
 	TwoVal sa = split_f64(a);
@@ -67,8 +71,96 @@ fn TwoVal two_prod(double a, double b) @private @inline
 	return { x, (sa.lo * sb.lo) - err3 };
 }
 
-// Add scalar `b` to non-overlapping expansion `e`, writing zero-eliminated result to `h`.
-fn sz grow_expansion_zeroelim(double[] e, double b, double[] h) @private
+fn sz clamped_exp_cap(sz raw) @local @inline
+{
+	if (raw < 1) return 1;
+	return raw < EXP_COMPRESSED_CAP ? raw : EXP_COMPRESSED_CAP;
+}
+
+// Exact sign-preserving estimate of a non-overlapping expansion (most significant term decides sign).
+fn double expansion_estimate(double[] e) @local @inline
+{
+	double sum = 0.0;
+	foreach (v : e) sum += v;
+	return sum;
+}
+
+<*
+ Shewchuk top-down / bottom-up expansion compression pass (safe when `e` and `h` alias).
+ Bounds finite double expansions to `<= EXP_COMPRESSED_CAP` terms while preserving exact sum and sign.
+
+ @require h.len >= e.len && h.len >= 1 : "Output buffer too small for compress_expansion"
+*>
+fn sz compress_expansion(double[] e, double[] h) @local
+{
+	if (e.len == 0)
+	{
+		h[0] = 0.0;
+		return 1;
+	}
+	if (e.len == 1)
+	{
+		h[0] = e[0];
+		return 1;
+	}
+	foreach (v : e)
+	{
+		if (!math::is_finite(v))
+		{
+			h[0] = expansion_estimate(e);
+			return 1;
+		}
+	}
+
+	sz bottom = e.len - 1;
+	double q_acc = e[bottom];
+	for (sz i = e.len - 2; i >= 0; i--)
+	{
+		TwoVal s = two_sum(q_acc, e[i]);
+		if (!math::is_finite(s.hi))
+		{
+			h[0] = s.hi;
+			return 1;
+		}
+		if (s.lo != 0.0)
+		{
+			h[bottom--] = s.hi;
+			q_acc = s.lo;
+		}
+		else
+		{
+			q_acc = s.hi;
+		}
+	}
+
+	sz top = 0;
+	for (sz i = bottom + 1; i < e.len; i++)
+	{
+		TwoVal s = two_sum(h[i], q_acc);
+		if (!math::is_finite(s.hi))
+		{
+			h[0] = s.hi;
+			return 1;
+		}
+		if (s.lo != 0.0)
+		{
+			h[top++] = s.lo;
+		}
+		q_acc = s.hi;
+	}
+	if (q_acc != 0.0 || top == 0)
+	{
+		h[top++] = q_acc;
+	}
+	return top;
+}
+
+<*
+ Add scalar `b` to non-overlapping expansion `e`, writing zero-eliminated result to `h`.
+
+ @require h.len >= e.len + 1 : "Output buffer too small for grow_expansion"
+*>
+fn sz grow_expansion_zeroelim(double[] e, double b, double[] h) @local
 {
 	double q = b;
 	sz h_idx = 0;
@@ -88,115 +180,116 @@ fn sz grow_expansion_zeroelim(double[] e, double b, double[] h) @private
 	return h_idx;
 }
 
-// Sum two non-overlapping expansions `e` and `f` into `h` (zero-eliminated).
-fn sz expansion_sum_zeroelim(double[] e, double[] f, double[] h) @private
+<*
+ Sum two non-overlapping expansions `e` and `f` into `h` (zero-eliminated and compressed).
+
+ @require e.len <= EXP_SCRATCH_CAP : "Left expansion exceeds scratch capacity"
+ @require h.len >= clamped_exp_cap(e.len + f.len) : "Output buffer too small for expansion sum"
+*>
+fn sz expansion_sum_zeroelim(double[] e, double[] f, double[] h) @local
 {
-	double[1024] cur;
+	double[EXP_SCRATCH_CAP] cur;
 	sz n = e.len;
 	for (sz i = 0; i < n; i++) cur[i] = e[i];
 	foreach (fv : f)
 	{
+		if (fv == 0.0) continue;
+		if (n >= EXP_SCRATCH_CAP)
+		{
+			n = compress_expansion(cur[:n], cur[..]);
+		}
 		n = grow_expansion_zeroelim(cur[:n], fv, cur[..]);
 	}
+	n = compress_expansion(cur[:n], cur[..]);
+	assert(n <= h.len, "Compressed expansion sum exceeds output buffer");
 	for (sz i = 0; i < n; i++) h[i] = cur[i];
 	return n;
 }
 
-// Multiply non-overlapping expansion `e` by scalar `b` into `h` (zero-eliminated).
-fn sz scale_expansion_zeroelim(double[] e, double b, double[] h) @private
+<*
+ Multiply non-overlapping expansion `e` by scalar `b` into `h` (zero-eliminated and compressed).
+
+ @require h.len >= clamped_exp_cap(e.len * 2) : "Output buffer too small for scaled expansion"
+*>
+fn sz scale_expansion_zeroelim(double[] e, double b, double[] h) @local
 {
 	if (b == 0.0 || e.len == 0)
 	{
 		h[0] = 0.0;
 		return 1;
 	}
-	double[1024] acc;
+	double[EXP_SCRATCH_CAP] acc;
 	sz acc_len = 0;
 	foreach (en : e)
 	{
 		TwoVal p = two_prod(en, b);
-		if (p.lo != 0.0) acc_len = grow_expansion_zeroelim(acc[:acc_len], p.lo, acc[..]);
-		if (p.hi != 0.0) acc_len = grow_expansion_zeroelim(acc[:acc_len], p.hi, acc[..]);
+		if (p.lo != 0.0)
+		{
+			if (acc_len >= EXP_SCRATCH_CAP) acc_len = compress_expansion(acc[:acc_len], acc[..]);
+			acc_len = grow_expansion_zeroelim(acc[:acc_len], p.lo, acc[..]);
+		}
+		if (p.hi != 0.0)
+		{
+			if (acc_len >= EXP_SCRATCH_CAP) acc_len = compress_expansion(acc[:acc_len], acc[..]);
+			acc_len = grow_expansion_zeroelim(acc[:acc_len], p.hi, acc[..]);
+		}
 	}
 	if (acc_len == 0)
 	{
 		h[0] = 0.0;
 		return 1;
 	}
+	acc_len = compress_expansion(acc[:acc_len], acc[..]);
+	assert(acc_len <= h.len, "Compressed scaled expansion exceeds output buffer");
 	for (sz i = 0; i < acc_len; i++) h[i] = acc[i];
 	return acc_len;
 }
 
-// Exact sign-preserving estimate of a non-overlapping expansion (most significant term decides sign).
-fn double expansion_estimate(double[] e) @private @inline
+<*
+ Multiply expansion `e` by a two-component value `b` into `out`.
+
+ @require out.len >= clamped_exp_cap(e.len * 4) : "Output buffer too small for TwoVal scaling"
+*>
+fn sz scale_expansion_by_twoval(double[] e, TwoVal b, double[] out) @local
 {
-	double sum = 0.0;
-	foreach (v : e) sum += v;
-	return sum;
+	double[EXP_COMPRESSED_CAP] p1;
+	sz n1 = scale_expansion_zeroelim(e, b.lo, p1[..]);
+	double[EXP_COMPRESSED_CAP] p2;
+	sz n2 = scale_expansion_zeroelim(e, b.hi, p2[..]);
+	return expansion_sum_zeroelim(p1[:n1], p2[:n2], out);
+}
+
+<*
+ Exact 2x2 determinant `u1 * v2 - u2 * v1` of two-component values into `out`.
+
+ @require out.len >= 16 : "Output buffer too small for 2x2 exact determinant"
+*>
+fn sz exact_det2_from_twovals(TwoVal u1, TwoVal u2, TwoVal v1, TwoVal v2, double[] out) @local
+{
+	double[2] e_u1 = { u1.lo, u1.hi };
+	double[2] e_u2 = { u2.lo, u2.hi };
+	double[8] pos;
+	sz npos = scale_expansion_by_twoval(e_u1[..], v2, pos[..]);
+	double[8] neg;
+	sz nneg = scale_expansion_by_twoval(e_u2[..], (TwoVal){ -v1.hi, -v1.lo }, neg[..]);
+	return expansion_sum_zeroelim(pos[:npos], neg[:nneg], out);
 }
 
 // Exact determinant of `(a - c) x (b - c)` using non-overlapping expansions.
-fn double orient2d_exact(Vec2d a, Vec2d b, Vec2d c) @private
+fn double orient2d_exact(Vec2d a, Vec2d b, Vec2d c) @local
 {
 	TwoVal acx = two_diff(a.x, c.x);
 	TwoVal bcx = two_diff(b.x, c.x);
 	TwoVal acy = two_diff(a.y, c.y);
 	TwoVal bcy = two_diff(b.y, c.y);
 
-	double[32] axby;
-	sz n1 = 0;
-	double[4] t1 = { acx.lo, acx.hi, 0, 0 };
-	double[8] p1;
-	sz pn1 = scale_expansion_zeroelim(t1[:2], bcy.lo, p1[..]);
-	double[8] p2;
-	sz pn2 = scale_expansion_zeroelim(t1[:2], bcy.hi, p2[..]);
-	n1 = expansion_sum_zeroelim(p1[:pn1], p2[:pn2], axby[..]);
-
-	double[32] bxay;
-	double[4] t2 = { bcx.lo, bcx.hi, 0, 0 };
-	double[8] p3;
-	sz pn3 = scale_expansion_zeroelim(t2[:2], -acy.lo, p3[..]);
-	double[8] p4;
-	sz pn4 = scale_expansion_zeroelim(t2[:2], -acy.hi, p4[..]);
-	sz n2 = expansion_sum_zeroelim(p3[:pn3], p4[:pn4], bxay[..]);
-
-	double[64] total;
-	sz nt = expansion_sum_zeroelim(axby[:n1], bxay[:n2], total[..]);
+	double[16] total;
+	sz nt = exact_det2_from_twovals(acx, acy, bcx, bcy, total[..]);
 	double est = expansion_estimate(total[:nt]);
 	return est != 0.0 ? est : total[nt - 1];
 }
 
-fn sz exact_det2_from_twovals(TwoVal u1, TwoVal u2, TwoVal v1, TwoVal v2, double[] out) @private
-{
-	double[2] e_u1 = { u1.lo, u1.hi };
-	double[2] e_u2 = { u2.lo, u2.hi };
-	double[8] m1;
-	sz n1 = scale_expansion_zeroelim(e_u1[..], v2.lo, m1[..]);
-	double[8] m2;
-	sz n2 = scale_expansion_zeroelim(e_u1[..], v2.hi, m2[..]);
-	double[16] pos;
-	sz npos = expansion_sum_zeroelim(m1[:n1], m2[:n2], pos[..]);
-
-	double[8] m3;
-	sz n3 = scale_expansion_zeroelim(e_u2[..], -v1.lo, m3[..]);
-	double[8] m4;
-	sz n4 = scale_expansion_zeroelim(e_u2[..], -v1.hi, m4[..]);
-	double[16] neg;
-	sz nneg = expansion_sum_zeroelim(m3[:n3], m4[:n4], neg[..]);
-
-	return expansion_sum_zeroelim(pos[:npos], neg[:nneg], out);
-}
-
-fn sz scale_expansion_by_twoval(double[] e, TwoVal b, double[] out) @private
-{
-	double[256] p1;
-	sz n1 = scale_expansion_zeroelim(e, b.lo, p1[..]);
-	double[256] p2;
-	sz n2 = scale_expansion_zeroelim(e, b.hi, p2[..]);
-	return expansion_sum_zeroelim(p1[:n1], p2[:n2], out);
-}
-
-fn double orient3d_exact(Vec3d a, Vec3d b, Vec3d c, Vec3d d) @private
+fn double orient3d_exact(Vec3d a, Vec3d b, Vec3d c, Vec3d d) @local
 {
 	TwoVal adx = two_diff(a.x, d.x);
 	TwoVal bdx = two_diff(b.x, d.x);
@@ -208,48 +301,58 @@ fn double orient3d_exact(Vec3d a, Vec3d b, Vec3d c, Vec3d d) @private
 	TwoVal bdz = two_diff(b.z, d.z);
 	TwoVal cdz = two_diff(c.z, d.z);
 
-	double[32] bc_xy;
+	double[16] bc_xy;
 	sz n_bc = exact_det2_from_twovals(bdx, bdy, cdx, cdy, bc_xy[..]);
-	double[256] term_a;
+	double[EXP_COMPRESSED_CAP] term_a;
 	sz n_a = scale_expansion_by_twoval(bc_xy[:n_bc], adz, term_a[..]);
 
-	double[32] ca_xy;
+	double[16] ca_xy;
 	sz n_ca = exact_det2_from_twovals(cdx, cdy, adx, ady, ca_xy[..]);
-	double[256] term_b;
+	double[EXP_COMPRESSED_CAP] term_b;
 	sz n_b = scale_expansion_by_twoval(ca_xy[:n_ca], bdz, term_b[..]);
 
-	double[32] ab_xy;
+	double[16] ab_xy;
 	sz n_ab = exact_det2_from_twovals(adx, ady, bdx, bdy, ab_xy[..]);
-	double[256] term_c;
+	double[EXP_COMPRESSED_CAP] term_c;
 	sz n_c = scale_expansion_by_twoval(ab_xy[:n_ab], cdz, term_c[..]);
 
-	double[512] ab_sum;
+	double[EXP_COMPRESSED_CAP] ab_sum;
 	sz n_absum = expansion_sum_zeroelim(term_a[:n_a], term_b[:n_b], ab_sum[..]);
-	double[1024] total;
+	double[EXP_COMPRESSED_CAP] total;
 	sz nt = expansion_sum_zeroelim(ab_sum[:n_absum], term_c[:n_c], total[..]);
 	double est = expansion_estimate(total[:nt]);
 	return est != 0.0 ? est : total[nt - 1];
 }
 
-fn sz exact_sq_len_2d(TwoVal dx, TwoVal dy, double[] out) @private
+<*
+ Exact squared length `dx^2 + dy^2` of a 2D two-component displacement vector into `out`.
+
+ @require out.len >= 16 : "Output buffer too small for exact 2D squared length"
+*>
+fn sz exact_sq_len_2d(TwoVal dx, TwoVal dy, double[] out) @local
 {
 	double[2] ex = { dx.lo, dx.hi };
 	double[2] ey = { dy.lo, dy.hi };
-	double[32] xx;
+	double[8] xx;
 	sz nx = scale_expansion_by_twoval(ex[..], dx, xx[..]);
-	double[32] yy;
+	double[8] yy;
 	sz ny = scale_expansion_by_twoval(ey[..], dy, yy[..]);
 	return expansion_sum_zeroelim(xx[:nx], yy[:ny], out);
 }
 
-fn sz multiply_expansions(double[] e, double[] f, double[] out) @private
+<*
+ Multiply two compressed non-overlapping expansions `e` and `f` into `out`.
+
+ @require out.len >= EXP_COMPRESSED_CAP : "Output buffer too small for expansion product"
+*>
+fn sz multiply_expansions(double[] e, double[] f, double[] out) @local
 {
-	double[1024] acc;
+	double[EXP_COMPRESSED_CAP] acc;
 	sz acc_len = 0;
 	foreach (fv : f)
 	{
 		if (fv == 0.0) continue;
-		double[512] scaled;
+		double[EXP_COMPRESSED_CAP] scaled;
 		sz ns = scale_expansion_zeroelim(e, fv, scaled[..]);
 		acc_len = expansion_sum_zeroelim(acc[:acc_len], scaled[:ns], acc[..]);
 	}
@@ -262,7 +365,7 @@ fn sz multiply_expansions(double[] e, double[] f, double[] out) @private
 	return acc_len;
 }
 
-fn double incircle2d_exact(Vec2d a, Vec2d b, Vec2d c, Vec2d d) @private
+fn double incircle2d_exact(Vec2d a, Vec2d b, Vec2d c, Vec2d d) @local
 {
 	TwoVal adx = two_diff(a.x, d.x);
 	TwoVal ady = two_diff(a.y, d.y);
@@ -271,30 +374,30 @@ fn double incircle2d_exact(Vec2d a, Vec2d b, Vec2d c, Vec2d d) @private
 	TwoVal cdx = two_diff(c.x, d.x);
 	TwoVal cdy = two_diff(c.y, d.y);
 
-	double[32] bc;
+	double[16] bc;
 	sz n_bc = exact_det2_from_twovals(bdx, bdy, cdx, cdy, bc[..]);
-	double[32] ca;
+	double[16] ca;
 	sz n_ca = exact_det2_from_twovals(cdx, cdy, adx, ady, ca[..]);
-	double[32] ab;
+	double[16] ab;
 	sz n_ab = exact_det2_from_twovals(adx, ady, bdx, bdy, ab[..]);
 
-	double[64] alift;
+	double[16] alift;
 	sz n_al = exact_sq_len_2d(adx, ady, alift[..]);
-	double[64] blift;
+	double[16] blift;
 	sz n_bl = exact_sq_len_2d(bdx, bdy, blift[..]);
-	double[64] clift;
+	double[16] clift;
 	sz n_cl = exact_sq_len_2d(cdx, cdy, clift[..]);
 
-	double[512] ta;
+	double[EXP_COMPRESSED_CAP] ta;
 	sz n_ta = multiply_expansions(bc[:n_bc], alift[:n_al], ta[..]);
-	double[512] tb;
+	double[EXP_COMPRESSED_CAP] tb;
 	sz n_tb = multiply_expansions(ca[:n_ca], blift[:n_bl], tb[..]);
-	double[512] tc;
+	double[EXP_COMPRESSED_CAP] tc;
 	sz n_tc = multiply_expansions(ab[:n_ab], clift[:n_cl], tc[..]);
 
-	double[1024] sum_ab;
+	double[EXP_COMPRESSED_CAP] sum_ab;
 	sz n_sab = expansion_sum_zeroelim(ta[:n_ta], tb[:n_tb], sum_ab[..]);
-	double[1024] total;
+	double[EXP_COMPRESSED_CAP] total;
 	sz nt = expansion_sum_zeroelim(sum_ab[:n_sab], tc[:n_tc], total[..]);
 	double est = expansion_estimate(total[:nt]);
 	return est != 0.0 ? est : total[nt - 1];
@@ -332,7 +435,7 @@ fn double orient2d(Vec2d a, Vec2d b, Vec2d c)
 	}
 
 	double errbound = CCWERRBOUND_A * det_sum;
-	if (det >= errbound || -det >= errbound) return det;
+	if (det > errbound || -det > errbound) return det;
 	return orient2d_exact(a, b, c);
 }
 

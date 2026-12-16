@@ -26,6 +26,7 @@ const double CULL_TURN_EPS @local = 1e-12;
 const double CULL_REMAINING_AREA_REL @local = 1e-5;
 const sz CULL_MAX_FRAGMENTS @local = 256;
 const sz CULL_BVH_LEAF_MAX @local = 8;
+const sz CULL_BVH_MAX_DEPTH @local = 64;
 
 <* Summary of faces and triangles removed by hidden contact-face culling. *>
 struct CullStats
@@ -118,34 +119,6 @@ fn Vec2d[] CullPolyPool.slice(&self, CullPoly2d p) @inline
 	return self.pts.array_view()[p.start:p.len];
 }
 
-fn ulong cull_edge_key(uint a, uint b) @local @inline
-{
-	uint lo = a < b ? a : b;
-	uint hi = a < b ? b : a;
-	return ((ulong)lo << 32) | (ulong)hi;
-}
-
-fn sz cull_dsu_find(sz[] parent, sz x) @local
-{
-	sz root = x;
-	while (parent[root] != root) root = parent[root];
-	sz cur = x;
-	while (parent[cur] != root)
-	{
-		sz next = parent[cur];
-		parent[cur] = root;
-		cur = next;
-	}
-	return root;
-}
-
-fn void cull_dsu_union(sz[] parent, sz a, sz b) @local
-{
-	sz ra = cull_dsu_find(parent, a);
-	sz rb = cull_dsu_find(parent, b);
-	if (ra != rb) parent[rb] = ra;
-}
-
 fn bool cull_face_is_opaque(MatId mat, bool[] mat_opaque) @local @inline
 {
 	if (mat_opaque.len == 0) return true;
@@ -154,27 +127,10 @@ fn bool cull_face_is_opaque(MatId mat, bool[] mat_opaque) @local @inline
 	return mat_opaque[0];
 }
 
-fn bool cull_aabb_overlaps_padded(Aabb3d a, Aabb3d b, double eps) @local @inline
-{
-	if (!a.valid || !b.valid) return false;
-	return a.max.x + eps >= b.min.x && a.min.x - eps <= b.max.x
-		&& a.max.y + eps >= b.min.y && a.min.y - eps <= b.max.y
-		&& a.max.z + eps >= b.min.z && a.min.z - eps <= b.max.z;
-}
-
 fn bool cull_aabb2d_overlaps(Vec2d amin, Vec2d amax, Vec2d bmin, Vec2d bmax) @local @inline
 {
 	return amax.x >= bmin.x - 1e-12 && amin.x <= bmax.x + 1e-12
 		&& amax.y >= bmin.y - 1e-12 && amin.y <= bmax.y + 1e-12;
-}
-
-fn void cull_orthonormal_basis(Vec3d n, Vec3d* out_u, Vec3d* out_v) @local
-{
-	Vec3d ref = math::abs(n.y) < 0.9 ? (Vec3d){ 0.0, 1.0, 0.0 } : (Vec3d){ 1.0, 0.0, 0.0 };
-	Vec3d u = kmath::vec3d_safe_norm(ref.cross(n));
-	Vec3d v = kmath::vec3d_safe_norm(n.cross(u));
-	*out_u = u;
-	*out_v = v;
 }
 
 // Compute unit normal, centroid, tight AABB, and area for one polygon face.
@@ -211,13 +167,13 @@ fn bool cull_compute_face_info(PolyMesh* m, sz fi, sz mesh_idx, sz shell_id, Cul
 }
 
 // Compute connected shell IDs per face via undirected vertex-index edge adjacency.
-fn sz[] cull_compute_shells(PolyMesh* m) @local
+fn uint[] cull_compute_shells(PolyMesh* m) @local
 {
 	sz nf = m.faces.len();
-	sz[] parent = alloc::new_array(tmem, sz, nf);
-	for (sz fi = 0; fi < nf; fi++) parent[fi] = fi;
+	uint[] parent = alloc::new_array(tmem, uint, nf);
+	for (sz fi = 0; fi < nf; fi++) parent[fi] = (uint)fi;
 
-	HashMap {ulong, sz} edge_face;
+	HashMap {ulong, uint} edge_face;
 	edge_face.tinit(m.face_verts.len() + 16);
 
 	for (sz fi = 0; fi < nf; fi++)
@@ -229,19 +185,19 @@ fn sz[] cull_compute_shells(PolyMesh* m) @local
 			uint a = loop[k];
 			uint b = loop[(k + 1) % loop.len];
 			if (a == b) continue;
-			ulong key = cull_edge_key(a, b);
+			ulong key = undirected_edge_key(a, b);
 			if (try prev = edge_face[key])
 			{
-				cull_dsu_union(parent, fi, prev);
+				uf_union(parent, (uint)fi, prev);
 			}
 			else
 			{
-				edge_face[key] = fi;
+				edge_face[key] = (uint)fi;
 			}
 		}
 	}
 
-	for (sz fi = 0; fi < nf; fi++) parent[fi] = cull_dsu_find(parent, fi);
+	for (sz fi = 0; fi < nf; fi++) parent[fi] = uf_find(parent, (uint)fi);
 	return parent;
 }
 
@@ -251,7 +207,8 @@ fn sz cull_bvh_build_range(
 	CullFaceInfo[] occs,
 	sz[] order,
 	sz start,
-	sz count) @local
+	sz count,
+	sz depth = 0) @local
 {
 	Aabb3d bounds;
 	Aabb3d cbounds;
@@ -277,7 +234,7 @@ fn sz cull_bvh_build_range(
 		.count = count,
 	});
 
-	if (count <= CULL_BVH_LEAF_MAX) return node_idx;
+	if (count <= CULL_BVH_LEAF_MAX || depth >= CULL_BVH_MAX_DEPTH) return node_idx;
 
 	Vec3d ext = cbounds.size();
 	int axis = 0;
@@ -310,8 +267,8 @@ fn sz cull_bvh_build_range(
 		left_count = count / 2;
 	}
 
-	sz left_idx = cull_bvh_build_range(nodes, occs, order, start, left_count);
-	sz right_idx = cull_bvh_build_range(nodes, occs, order, start + left_count, count - left_count);
+	sz left_idx = cull_bvh_build_range(nodes, occs, order, start, left_count, depth + 1);
+	sz right_idx = cull_bvh_build_range(nodes, occs, order, start + left_count, count - left_count, depth + 1);
 
 	CullBvhNode* node = nodes.get_ref(node_idx);
 	node.left = left_idx;
@@ -333,7 +290,7 @@ fn double cull_max_opp_normal_dot(Vec3d opp_n, Vec3d n_min, Vec3d n_max) @local 
 fn bool cull_faces_coplanar_opposite(CullFaceInfo* f, CullFaceInfo* g, double eps) @local
 {
 	if (f.normal.dot(g.normal) > CULL_NORMAL_DOT_MAX) return false;
-	if (!cull_aabb_overlaps_padded(f.aabb, g.aabb, eps)) return false;
+	if (!f.aabb.overlaps_padded(g.aabb, eps)) return false;
 
 	// Fast translation-invariant centroid rejection before checking every vertex.
 	if (math::abs(f.normal.dot(g.origin - f.origin)) > eps) return false;
@@ -352,18 +309,6 @@ fn bool cull_faces_coplanar_opposite(CullFaceInfo* f, CullFaceInfo* g, double ep
 	}
 
 	return true;
-}
-
-fn double cull_poly_area2(Vec2d[] pts) @local
-{
-	sz n = pts.len;
-	if (n < 3) return 0.0;
-	double area2 = 0.0;
-	for (sz i = 0; i < n; i++)
-	{
-		area2 += pts[i].cross(pts[(i + 1) % n]);
-	}
-	return area2;
 }
 
 // Remove consecutive near-duplicate vertices and redundant collinear vertices along straight edges.
@@ -445,7 +390,7 @@ fn bool cull_project_face_ccw(
 	cull_clean_ring_2d(out_ring);
 	if (out_ring.len() < 3) return false;
 
-	double area2 = cull_poly_area2(out_ring.array_view());
+	double area2 = poly_signed_area2(out_ring.array_view());
 	if (math::abs(area2) <= 2.0 * CULL_POLY_EPS) return false;
 	if (area2 < 0.0)
 	{
@@ -506,7 +451,7 @@ fn bool cull_decompose_convex(Vec2d[] ring, double ring_area, CullPolyPool* out_
 		for (int pass = 0; pass < 2 && best_pos < 0; pass++)
 		{
 			double min_cross = pass == 0 ? CULL_TURN_EPS : -CULL_TURN_EPS;
-			for (sz i = 0; i < m; i++)
+			for EAR: (sz i = 0; i < m; i++)
 			{
 				sz ia = active[(i + m - 1) % m];
 				sz ib = active[i];
@@ -518,7 +463,6 @@ fn bool cull_decompose_convex(Vec2d[] ring, double ring_area, CullPolyPool* out_
 				double cross = (b - a).cross(c - a);
 				if (cross <= min_cross) continue;
 
-				bool contains_other = false;
 				for (sz j = 0; j < m; j++)
 				{
 					sz idx = active[j];
@@ -533,13 +477,8 @@ fn bool cull_decompose_convex(Vec2d[] ring, double ring_area, CullPolyPool* out_
 					{
 						continue;
 					}
-					if (cull_point_in_ccw_tri(pt, a, b, c))
-					{
-						contains_other = true;
-						break;
-					}
+					if (cull_point_in_ccw_tri(pt, a, b, c)) continue EAR;
 				}
-				if (contains_other) continue;
 
 				double max_e2 = math::max(
 					(b - a).dot(b - a),
@@ -686,7 +625,7 @@ fn bool cull_subtract_convex(
 			cull_clip_halfplane(cur_buf.array_view(), ea, out_n, outside_buf);
 			if (outside_buf.len() >= 3)
 			{
-				double out_area = 0.5 * cull_poly_area2(outside_buf.array_view());
+				double out_area = 0.5 * poly_signed_area2(outside_buf.array_view());
 				if (out_area > min_frag_area)
 				{
 					next.push_poly(outside_buf.array_view(), out_area);
@@ -705,7 +644,7 @@ fn bool cull_subtract_convex(
 
 		if (has_overlap)
 		{
-			double cov_area = 0.5 * cull_poly_area2(cur_buf.array_view());
+			double cov_area = 0.5 * poly_signed_area2(cur_buf.array_view());
 			if (cov_area <= min_frag_area) has_overlap = false;
 		}
 
@@ -760,13 +699,76 @@ fn bool[] scene_material_opaque_mask(Scene* scene, Allocator allocator)
 	return mask;
 }
 
+// Subtract all coplanar opposite-facing candidates from `f` in its 2D plane; true when 100% covered.
+fn bool cull_face_is_fully_covered(
+	CullFaceInfo* f,
+	sz[] candidates,
+	CullFaceInfo[] occs,
+	List {Vec2d}* ring_buf,
+	List {Vec2d}* cur_buf,
+	List {Vec2d}* inside_buf,
+	List {Vec2d}* outside_buf,
+	CullPolyPool* pool_a,
+	CullPolyPool* pool_b,
+	CullPolyPool* occ_pieces) @local
+{
+	Vec3d basis_u;
+	Vec3d basis_v;
+	kmath::orthonormal_basis_d(f.normal, &basis_u, &basis_v);
+
+	double f_area2d = 0.0;
+	if (!cull_project_face_ccw(f, f.origin, basis_u, basis_v, ring_buf, &f_area2d)) return false;
+	double min_frag_area = math::min(CULL_POLY_EPS, f_area2d * 1e-8);
+
+	CullPolyPool* rem = pool_a;
+	CullPolyPool* next = pool_b;
+	rem.clear();
+	if (!cull_decompose_convex(ring_buf.array_view(), f_area2d, rem, min_frag_area)) return false;
+
+	foreach (oi : candidates)
+	{
+		CullFaceInfo* g = &occs[oi];
+		double g_area2d = 0.0;
+		if (!cull_project_face_ccw(g, f.origin, basis_u, basis_v, ring_buf, &g_area2d)) continue;
+
+		occ_pieces.clear();
+		if (!cull_decompose_convex(ring_buf.array_view(), g_area2d, occ_pieces, min_frag_area)) continue;
+
+		for (sz pi = 0; pi < occ_pieces.polys.len(); pi++)
+		{
+			CullPoly2d op = occ_pieces.polys[pi];
+			if (!cull_subtract_convex(
+				rem,
+				next,
+				occ_pieces.slice(op),
+				op.bmin,
+				op.bmax,
+				min_frag_area,
+				cur_buf,
+				inside_buf,
+				outside_buf))
+			{
+				return false;
+			}
+			CullPolyPool* swap_tmp = rem;
+			rem = next;
+			next = swap_tmp;
+			if (rem.polys.len() == 0) return true;
+		}
+	}
+
+	double rem_area = 0.0;
+	foreach (p : rem.polys) rem_area += p.area;
+	return rem_area <= CULL_REMAINING_AREA_REL * f_area2d;
+}
+
 <*
  Remove faces of `target` that are 100% covered by coplanar opposite-facing faces
  of another solid (`extra_occluders`) or another disconnected shell inside `target`.
 
  Coverage is computed via exact 2D convex polygon subtraction in each target face's plane
  so partially visible faces are never dropped. Remaining vertices are compacted and UVs,
- shading settings, pivot, and collider are preserved.
+ edge creases, shading settings, pivot, and collider are preserved.
 
  @param [&inout] target : "Target mesh mutated in place"
  @param [in] extra_occluders : "Optional external occluder meshes in the same world coordinate space"
@@ -791,7 +793,7 @@ fn CullStats cull_contact_faces(
 	Aabb3d target_aabb = target.aabb();
 	if (!target_aabb.valid) return stats;
 
-	sz[] shell_ids = cull_compute_shells(target);
+	uint[] shell_ids = cull_compute_shells(target);
 
 	// Precompute valid target face metadata once.
 	CullFaceInfo[] target_faces = alloc::new_array(tmem, CullFaceInfo, nf);
@@ -801,7 +803,7 @@ fn CullStats cull_contact_faces(
 
 	for (sz fi = 0; fi < nf; fi++)
 	{
-		if (!cull_compute_face_info(target, fi, 0, shell_ids[fi], &target_faces[fi])) continue;
+		if (!cull_compute_face_info(target, fi, 0, (sz)shell_ids[fi], &target_faces[fi])) continue;
 		target_valid[fi] = true;
 		if (cull_internal_shells && cull_face_is_opaque(target.faces[fi].material, mat_opaque))
 		{
@@ -812,7 +814,7 @@ fn CullStats cull_contact_faces(
 	foreach (ei, ext : extra_occluders)
 	{
 		if (ext == null || ext == target || ext.verts.len() == 0 || ext.faces.len() == 0) continue;
-		if (!cull_aabb_overlaps_padded(target_aabb, ext.aabb(), contact_eps)) continue;
+		if (!target_aabb.overlaps_padded(ext.aabb(), contact_eps)) continue;
 
 		sz ext_nf = ext.faces.len();
 		for (sz fi = 0; fi < ext_nf; fi++)
@@ -820,7 +822,7 @@ fn CullStats cull_contact_faces(
 			if (!cull_face_is_opaque(ext.faces[fi].material, mat_opaque)) continue;
 			CullFaceInfo info;
 			if (!cull_compute_face_info(ext, fi, ei + 1, -1, &info)) continue;
-			if (!cull_aabb_overlaps_padded(target_aabb, info.aabb, contact_eps)) continue;
+			if (!target_aabb.overlaps_padded(info.aabb, contact_eps)) continue;
 			occs.push(info);
 		}
 	}
@@ -859,6 +861,7 @@ fn CullStats cull_contact_faces(
 
 	List {sz} stack;
 	stack.tinit(64);
+	CullFaceInfo[] occ_slice = occs.array_view();
 
 	for (sz fi = 0; fi < nf; fi++)
 	{
@@ -870,10 +873,10 @@ fn CullStats cull_contact_faces(
 		candidates.clear();
 		stack.clear();
 		stack.push(0);
-		while (stack.len() > 0)
+		while (try node_idx = stack.pop())
 		{
-			CullBvhNode* node = bvh.get_ref(stack.pop()!!);
-			if (!cull_aabb_overlaps_padded(f.aabb, node.bounds, contact_eps)) continue;
+			CullBvhNode* node = bvh.get_ref(node_idx);
+			if (!f.aabb.overlaps_padded(node.bounds, contact_eps)) continue;
 			if (cull_max_opp_normal_dot(opp_n, node.n_min, node.n_max) < -CULL_NORMAL_DOT_MAX - 1e-12)
 			{
 				continue;
@@ -883,7 +886,7 @@ fn CullStats cull_contact_faces(
 				for (sz i = 0; i < node.count; i++)
 				{
 					sz oi = order[node.left + i];
-					CullFaceInfo* g = occs.get_ref(oi);
+					CullFaceInfo* g = &occ_slice[oi];
 					if (g.mesh_idx == 0 && g.shell_id == f.shell_id) continue;
 					if (cull_faces_coplanar_opposite(f, g, contact_eps))
 					{
@@ -901,62 +904,13 @@ fn CullStats cull_contact_faces(
 		if (candidates.len() == 0) continue;
 		if (candidates.len() > 1 && candidates.len() <= 64)
 		{
-			cull_sort_candidates_desc(candidates.array_view(), occs.array_view());
+			cull_sort_candidates_desc(candidates.array_view(), occ_slice);
 		}
 
-		Vec3d basis_u;
-		Vec3d basis_v;
-		cull_orthonormal_basis(f.normal, &basis_u, &basis_v);
-
-		double f_area2d = 0.0;
-		if (!cull_project_face_ccw(f, f.origin, basis_u, basis_v, &ring_buf, &f_area2d)) continue;
-		double min_frag_area = math::min(CULL_POLY_EPS, f_area2d * 1e-8);
-
-		CullPolyPool* rem = &pool_a;
-		CullPolyPool* next = &pool_b;
-		rem.clear();
-		if (!cull_decompose_convex(ring_buf.array_view(), f_area2d, rem, min_frag_area)) continue;
-
-		bool aborted = false;
-		foreach (oi : candidates)
-		{
-			CullFaceInfo* g = occs.get_ref(oi);
-			double g_area2d = 0.0;
-			if (!cull_project_face_ccw(g, f.origin, basis_u, basis_v, &ring_buf, &g_area2d)) continue;
-
-			occ_pieces.clear();
-			if (!cull_decompose_convex(ring_buf.array_view(), g_area2d, &occ_pieces, min_frag_area)) continue;
-
-			for (sz pi = 0; pi < occ_pieces.polys.len(); pi++)
-			{
-				CullPoly2d op = occ_pieces.polys[pi];
-				if (!cull_subtract_convex(
-					rem,
-					next,
-					occ_pieces.slice(op),
-					op.bmin,
-					op.bmax,
-					min_frag_area,
-					&cur_buf,
-					&inside_buf,
-					&outside_buf))
-				{
-					aborted = true;
-					break;
-				}
-				CullPolyPool* swap_tmp = rem;
-				rem = next;
-				next = swap_tmp;
-				if (rem.polys.len() == 0) break;
-			}
-			if (aborted || rem.polys.len() == 0) break;
-		}
-
-		if (aborted) continue;
-
-		double rem_area = 0.0;
-		foreach (p : rem.polys) rem_area += p.area;
-		if (rem_area <= CULL_REMAINING_AREA_REL * f_area2d)
+		if (cull_face_is_fully_covered(
+			f, candidates.array_view(), occ_slice,
+			&ring_buf, &cur_buf, &inside_buf, &outside_buf,
+			&pool_a, &pool_b, &occ_pieces))
 		{
 			culled[fi] = true;
 			stats.faces_culled++;
@@ -968,13 +922,14 @@ fn CullStats cull_contact_faces(
 	if (stats.faces_culled == 0) return stats;
 	stats.faces_after = nf - stats.faces_culled;
 
-	// Rebuild face/vertex/UV buffers in scratch and compact out unreferenced vertices.
+	// Rebuild face/vertex/UV/crease buffers in scratch and compact out unreferenced vertices.
 	bool has_uvs = target.uvs.len() == target.face_verts.len() && target.uvs.len() > 0;
-	int[] v_remap = alloc::new_array(tmem, int, target.verts.len());
-	foreach (&slot : v_remap) *slot = -1;
+	sz old_vert_count = target.verts.len();
+	uint[] v_remap = alloc::new_array(tmem, uint, old_vert_count);
+	foreach (&slot : v_remap) *slot = uint::max;
 
 	List {Vec3d} new_verts;
-	new_verts.tinit(target.verts.len());
+	new_verts.tinit(old_vert_count);
 	List {uint} new_fverts;
 	new_fverts.tinit(target.face_verts.len());
 	List {Face} new_faces;
@@ -991,14 +946,14 @@ fn CullStats cull_contact_faces(
 		{
 			sz slot = f.start + k;
 			uint old_vi = target.face_verts[slot];
-			int mapped = v_remap[old_vi];
-			if (mapped < 0)
+			uint mapped = v_remap[old_vi];
+			if (mapped == uint::max)
 			{
-				mapped = (int)new_verts.len();
+				mapped = (uint)new_verts.len();
 				v_remap[old_vi] = mapped;
 				new_verts.push(target.verts[old_vi]);
 			}
-			new_fverts.push((uint)mapped);
+			new_fverts.push(mapped);
 			if (has_uvs) new_uvs.push(target.uvs[slot]);
 		}
 		new_faces.push({
@@ -1012,6 +967,34 @@ fn CullStats cull_contact_faces(
 		});
 	}
 
+	HashMap {ulong, double} remapped_creases;
+	if (target.edge_creases.len() > 0)
+	{
+		remapped_creases.tinit(target.edge_creases.len() * 2 + 4);
+		target.edge_creases.@each_entry(; entry)
+		{
+			uint old_a = (uint)(entry.key >> 32);
+			uint old_b = (uint)entry.key;
+			if (old_a < old_vert_count && old_b < old_vert_count)
+			{
+				uint a = v_remap[old_a];
+				uint b = v_remap[old_b];
+				if (a != uint::max && b != uint::max && a != b)
+				{
+					ulong key = undirected_edge_key(a, b);
+					if (try existing = remapped_creases.get_ref(key))
+					{
+						if (entry.value > *existing) *existing = entry.value;
+					}
+					else
+					{
+						remapped_creases[key] = entry.value;
+					}
+				}
+			}
+		};
+	}
+
 	target.verts.clear();
 	target.verts.push_all(new_verts.array_view());
 	target.face_verts.clear();
@@ -1020,6 +1003,14 @@ fn CullStats cull_contact_faces(
 	target.faces.push_all(new_faces.array_view());
 	target.uvs.clear();
 	if (has_uvs) target.uvs.push_all(new_uvs.array_view());
+	if (target.edge_creases.len() > 0)
+	{
+		target.edge_creases.clear();
+		remapped_creases.@each_entry(; entry)
+		{
+			target.edge_creases[entry.key] = entry.value;
+		};
+	}
 
 	return stats;
 }
@@ -1080,7 +1071,6 @@ fn CullStats cull_scene_part_contacts(
 // --- Watertight Under-Garment Body Culling (`op_cull_under`) ---
 
 const sz CULL_UNDER_BVH_LEAF_MAX @local = 4;
-const sz CULL_UNDER_BVH_MAX_DEPTH @local = 64;
 const double CULL_UNDER_MIN_RAY_T @local = -0.004;
 
 struct CullUnderTri @local
@@ -1101,16 +1091,18 @@ struct CullUnderBvhNode @local
 	sz count;
 }
 
+struct CullUnderBvh @local
+{
+	List {CullUnderTri} tris;
+	List {CullUnderBvhNode} nodes;
+	sz[] order;
+}
+
 struct CullUnderBoundaryHe @local
 {
 	uint from;
 	uint to;
 	sz src_face;
-}
-
-fn ulong cull_dir_edge_key(uint a, uint b) @local @inline
-{
-	return ((ulong)a << 32) | (ulong)b;
 }
 
 fn bool cull_under_ray_hits_aabb(Vec3d orig, Vec3d dir, Aabb3d box, double t_lo, double t_hi) @local @inline
@@ -1191,7 +1183,7 @@ fn sz cull_under_bvh_build(
 		.start = start,
 		.count = count,
 	});
-	if (count <= CULL_UNDER_BVH_LEAF_MAX || depth >= CULL_UNDER_BVH_MAX_DEPTH) return idx;
+	if (count <= CULL_UNDER_BVH_LEAF_MAX || depth >= CULL_BVH_MAX_DEPTH) return idx;
 
 	Vec3d ext = cbounds.size();
 	int axis = 0;
@@ -1244,9 +1236,9 @@ fn bool cull_under_ray_hits_bvh(
 	stack.clear();
 	stack.push(0);
 
-	while (stack.len() > 0)
+	while (try node_idx = stack.pop())
 	{
-		CullUnderBvhNode node = bvh[stack.pop()!!];
+		CullUnderBvhNode node = bvh[node_idx];
 		if (!cull_under_ray_hits_aabb(orig, dir, node.bounds, t_lo, t_hi)) continue;
 
 		if (node.count > 0)
@@ -1283,7 +1275,7 @@ fn sz cull_count_kept_edges(
 		uint a = loop[k];
 		uint b = loop[(k + 1) % loop.len];
 		if (a == b) continue;
-		if (try head = (*edge_head)[cull_edge_key(a, b)])
+		if (try head = (*edge_head)[undirected_edge_key(a, b)])
 		{
 			for (sz slot = head; slot >= 0; slot = edge_next[slot])
 			{
@@ -1314,46 +1306,9 @@ fn PolyMesh cull_clone_with_zero_stats(PolyMesh* body, CullStats* stats_out, All
 	return body.clone(allocator);
 }
 
-<*
- Strip unseen skin faces of `body` occluded underneath opaque clothing shells (`garments`),
- keeping `keep_rim_rings` overlap quad rings tucked inside garment openings and closing every cut
- boundary loop into a 100% watertight 2-manifold mesh.
-
- Protects `"eye*"` region faces (`eye_sclera`, `eye_iris`, `eye_pupil`), drops fully occluded
- disconnected shells only when other visible shells remain, regularizes bowtie/pinch vertices on
- cut boundaries so boundary loops form simple disjoint cycles, and caps holes with low-weight
- (`uv_weight = 0.25f`) flat stump caps inheriting adjacent materials.
-
- @param [&in] body : "Base character/body mesh"
- @param [in] garments : "Opaque clothing/armor shells occluding `body`"
- @param max_depth : "Maximum outward normal ray distance in meters (`> 0`, default `0.045`)"
- @param keep_rim_rings : "Overlap skin rings kept tucked inside garment rims (`0..8`, default `1`)"
- @param stats_out : "Optional face/triangle culling summary output (may be null)"
- @param [&inout] allocator : "Owner allocator for the returned culled mesh"
- @require body != null : "Body mesh must not be null"
-
- @return "Owned watertight 2-manifold culled body mesh"
- @return? INVALID_CULL_UNDER_ARGS
-*>
-fn PolyMesh? op_cull_under(
-	PolyMesh* body,
-	PolyMesh*[] garments,
-	double max_depth = 0.045,
-	int keep_rim_rings = 1,
-	CullStats* stats_out = null,
-	Allocator allocator = mem) => @pool()
+// Triangulate all garment shells into a flat double-precision triangle AABB-BVH in scratch memory.
+fn bool cull_under_build_garment_bvh(PolyMesh*[] garments, CullUnderBvh* out) @local
 {
-	if (!math::is_finite(max_depth) || max_depth <= 0.0) return INVALID_CULL_UNDER_ARGS~;
-	if (keep_rim_rings < 0 || keep_rim_rings > 8) return INVALID_CULL_UNDER_ARGS~;
-
-	sz nf = body.faces.len();
-	sz nv = body.verts.len();
-	if (garments.len == 0 || nf == 0 || nv == 0)
-	{
-		return cull_clone_with_zero_stats(body, stats_out, allocator);
-	}
-
-	// Triangulate all garment shells into a fast triangle AABB-BVH.
 	sz max_face_tris = 0;
 	sz total_garment_tris = 0;
 	foreach (gm : garments)
@@ -1365,14 +1320,10 @@ fn PolyMesh? op_cull_under(
 			if (f.count >= 3 && f.count - 2 > max_face_tris) max_face_tris = f.count - 2;
 		}
 	}
-	if (total_garment_tris == 0 || max_face_tris == 0)
-	{
-		return cull_clone_with_zero_stats(body, stats_out, allocator);
-	}
+	if (total_garment_tris == 0 || max_face_tris == 0) return false;
 
 	sz[3][] face_tris = alloc::new_array(tmem, sz[3], max_face_tris);
-	List {CullUnderTri} tris;
-	tris.tinit(total_garment_tris + 8);
+	out.tris.tinit(total_garment_tris + 8);
 
 	foreach (gm : garments)
 	{
@@ -1396,7 +1347,7 @@ fn PolyMesh? op_cull_under(
 				box.expand(p0);
 				box.expand(p1);
 				box.expand(p2);
-				tris.push({
+				out.tris.push({
 					.p0 = p0,
 					.p1 = p1,
 					.p2 = p2,
@@ -1407,27 +1358,32 @@ fn PolyMesh? op_cull_under(
 		}
 	}
 
-	if (tris.len() == 0)
-	{
-		return cull_clone_with_zero_stats(body, stats_out, allocator);
-	}
+	if (out.tris.len() == 0) return false;
 
-	sz[] order = alloc::new_array(tmem, sz, tris.len());
-	for (sz i = 0; i < tris.len(); i++) order[i] = i;
+	out.order = alloc::new_array(tmem, sz, out.tris.len());
+	for (sz i = 0; i < out.tris.len(); i++) out.order[i] = i;
 
-	List {CullUnderBvhNode} bvh;
-	bvh.tinit(tris.len() * 2 + 2);
-	(void)cull_under_bvh_build(&bvh, tris.array_view(), order, 0, tris.len());
+	out.nodes.tinit(out.tris.len() * 2 + 2);
+	(void)cull_under_bvh_build(&out.nodes, out.tris.array_view(), out.order, 0, out.tris.len());
+	return true;
+}
 
-	CullUnderTri[] tri_slice = tris.array_view();
-	CullUnderBvhNode[] bvh_slice = bvh.array_view();
+// Classify body faces as occluded by garment shells while protecting `"eye*"` region faces.
+fn sz cull_under_classify_faces(
+	PolyMesh* body,
+	CullUnderBvh* garment_bvh,
+	double max_depth,
+	bool[] is_eye,
+	bool[] occluded) @local
+{
+	CullUnderTri[] tri_slice = garment_bvh.tris.array_view();
+	CullUnderBvhNode[] bvh_slice = garment_bvh.nodes.array_view();
+	sz[] order = garment_bvh.order;
 
 	List {sz} bvh_stack;
 	bvh_stack.tinit(64);
 
-	// Occlusion test per body face; never cull `"eye*"` region faces.
-	bool[] is_eye = alloc::new_array(tmem, bool, nf);
-	bool[] occluded = alloc::new_array(tmem, bool, nf);
+	sz nf = body.faces.len();
 	sz visible_count = 0;
 
 	for (sz fi = 0; fi < nf; fi++)
@@ -1483,14 +1439,21 @@ fn PolyMesh? op_cull_under(
 		}
 	}
 
-	// Keep body valid if zero faces remain visible across all connected shells.
-	if (visible_count == 0 || visible_count == nf)
-	{
-		return cull_clone_with_zero_stats(body, stats_out, allocator);
-	}
+	return visible_count;
+}
 
-	// Build undirected edge-to-face and vertex-to-face adjacency on `body`.
+// Dilate visible faces by `keep_rim_rings` and regularize cut boundaries into disjoint simple cycles.
+fn sz cull_under_regularize_kept(
+	PolyMesh* body,
+	bool[] is_eye,
+	bool[] occluded,
+	int keep_rim_rings,
+	bool[] kept) @local
+{
+	sz nf = body.faces.len();
+	sz nv = body.verts.len();
 	sz total_corners = body.face_verts.len();
+
 	sz[] vert_face_head = alloc::new_array(tmem, sz, nv);
 	foreach (&h : vert_face_head) *h = -1;
 	sz[] corner_next_at_vert = alloc::new_array(tmem, sz, total_corners);
@@ -1516,7 +1479,7 @@ fn PolyMesh? op_cull_under(
 
 			if (a != b)
 			{
-				ulong ekey = cull_edge_key(a, b);
+				ulong ekey = undirected_edge_key(a, b);
 				edge_face[ci] = fi;
 				edge_next[ci] = edge_head[ekey] ?? -1;
 				edge_head[ekey] = ci;
@@ -1531,7 +1494,6 @@ fn PolyMesh? op_cull_under(
 	}
 
 	// BFS safety rim dilation from visible faces.
-	bool[] kept = alloc::new_array(tmem, bool, nf);
 	List {sz} frontier;
 	frontier.tinit(nf);
 	List {sz} next_frontier;
@@ -1557,7 +1519,7 @@ fn PolyMesh? op_cull_under(
 				uint a = loop[k];
 				uint b = loop[(k + 1) % loop.len];
 				if (a == b) continue;
-				if (try head = edge_head[cull_edge_key(a, b)])
+				if (try head = edge_head[undirected_edge_key(a, b)])
 				{
 					for (sz slot = head; slot >= 0; slot = edge_next[slot])
 					{
@@ -1575,7 +1537,6 @@ fn PolyMesh? op_cull_under(
 		frontier.push_all(next_frontier.array_view());
 	}
 
-	// Iteratively regularize cut boundaries until every loop is a disjoint simple closed cycle.
 	HashMap {ulong, bool} kept_he;
 	kept_he.tinit(total_corners + 16);
 	uint[] bnd_in = alloc::new_array(tmem, uint, nv);
@@ -1632,7 +1593,7 @@ fn PolyMesh? op_cull_under(
 			{
 				uint u = loop[k];
 				uint v = loop[(k + 1) % loop.len];
-				if (u != v) kept_he[cull_dir_edge_key(u, v)] = true;
+				if (u != v) kept_he[directed_edge_key(u, v)] = true;
 			}
 		}
 
@@ -1647,7 +1608,7 @@ fn PolyMesh? op_cull_under(
 				uint u = loop[k];
 				uint v = loop[(k + 1) % loop.len];
 				if (u == v) continue;
-				if (!kept_he.has_key(cull_dir_edge_key(v, u)))
+				if (!kept_he.has_key(directed_edge_key(v, u)))
 				{
 					bnd_out[u]++;
 					bnd_in[v]++;
@@ -1680,54 +1641,12 @@ fn PolyMesh? op_cull_under(
 	{
 		if (kept[fi]) kept_faces++;
 	}
-	if (kept_faces == 0 || kept_faces == nf)
-	{
-		return cull_clone_with_zero_stats(body, stats_out, allocator);
-	}
+	return kept_faces;
+}
 
-	PolyMesh out;
-	out.init(allocator);
-	defer (catch err) out.free();
-	out.smooth_shading = body.smooth_shading;
-	out.smooth_angle_deg = body.smooth_angle_deg;
-	out.pivot = body.pivot;
-	out.collider = body.collider;
-	out.extras.merge_from(&body.extras);
-	out.copy_regions_from(body);
-
-	bool has_uvs = body.uvs.len() == body.face_verts.len() && body.uvs.len() > 0;
-	int[] v_remap = alloc::new_array(tmem, int, nv);
-	foreach (&slot : v_remap) *slot = -1;
-
-	out.verts.reserve(nv);
-	out.faces.reserve(kept_faces + 64);
-	out.face_verts.reserve(kept_faces * 4 + 192);
-	if (has_uvs) out.uvs.reserve(kept_faces * 4 + 192);
-
-	List {uint} mapped_loop;
-	mapped_loop.tinit(16);
-	for (sz fi = 0; fi < nf; fi++)
-	{
-		if (!kept[fi]) continue;
-		Face f = body.faces[fi];
-		mapped_loop.clear();
-		for (sz k = 0; k < f.count; k++)
-		{
-			sz slot = f.start + k;
-			uint old_vi = body.face_verts[slot];
-			int mapped = v_remap[old_vi];
-			if (mapped < 0)
-			{
-				mapped = (int)out.add_vert(body.verts[old_vi]);
-				v_remap[old_vi] = mapped;
-			}
-			mapped_loop.push((uint)mapped);
-			if (has_uvs) out.uvs.push(body.uvs[slot]);
-		}
-		out.add_face(mapped_loop.array_view(), f.material, f.smooth_mode, f.smooth_angle_deg, f.uv_weight, f.region_id);
-	}
-
-	// Collect unmatched boundary half-edges on `out` and cap every closed boundary cycle.
+// Cap every unmatched boundary cycle on `out` with flat low-UV-weight stump caps.
+fn void cull_under_cap_loops(PolyMesh* out, bool has_uvs) @local
+{
 	HashMap {ulong, bool} out_he;
 	out_he.tinit(out.face_verts.len() + 16);
 	for (sz fi = 0; fi < out.faces.len(); fi++)
@@ -1737,7 +1656,7 @@ fn PolyMesh? op_cull_under(
 		{
 			uint u = loop[k];
 			uint v = loop[(k + 1) % loop.len];
-			if (u != v) out_he[cull_dir_edge_key(u, v)] = true;
+			if (u != v) out_he[directed_edge_key(u, v)] = true;
 		}
 	}
 
@@ -1755,7 +1674,7 @@ fn PolyMesh? op_cull_under(
 			uint u = loop[k];
 			uint v = loop[(k + 1) % loop.len];
 			if (u == v) continue;
-			if (!out_he.has_key(cull_dir_edge_key(v, u)))
+			if (!out_he.has_key(directed_edge_key(v, u)))
 			{
 				sz hi = bnd_hes.len();
 				bnd_hes.push({ .from = u, .to = v, .src_face = fi });
@@ -1836,6 +1755,106 @@ fn PolyMesh? op_cull_under(
 			}
 		}
 	}
+}
+
+<*
+ Strip unseen skin faces of `body` occluded underneath opaque clothing shells (`garments`),
+ keeping `keep_rim_rings` overlap quad rings tucked inside garment openings and closing every cut
+ boundary loop into a 100% watertight 2-manifold mesh.
+
+ Protects `"eye*"` region faces (`eye_sclera`, `eye_iris`, `eye_pupil`), drops fully occluded
+ disconnected shells only when other visible shells remain, regularizes bowtie/pinch vertices on
+ cut boundaries so boundary loops form simple disjoint cycles, and caps holes with low-weight
+ (`uv_weight = 0.25f`) flat stump caps inheriting adjacent materials.
+
+ @param [&in] body : "Base character/body mesh"
+ @param [in] garments : "Opaque clothing/armor shells occluding `body`"
+ @param max_depth : "Maximum outward normal ray distance in meters (`> 0`, default `0.045`)"
+ @param keep_rim_rings : "Overlap skin rings kept tucked inside garment rims (`0..8`, default `1`)"
+ @param stats_out : "Optional face/triangle culling summary output (may be null)"
+ @param [&inout] allocator : "Owner allocator for the returned culled mesh"
+
+ @return "Owned watertight 2-manifold culled body mesh"
+ @return? INVALID_CULL_UNDER_ARGS
+*>
+fn PolyMesh? op_cull_under(
+	PolyMesh* body,
+	PolyMesh*[] garments,
+	double max_depth = 0.045,
+	int keep_rim_rings = 1,
+	CullStats* stats_out = null,
+	Allocator allocator = mem) => @pool()
+{
+	if (!math::is_finite(max_depth) || max_depth <= 0.0) return INVALID_CULL_UNDER_ARGS~;
+	if (keep_rim_rings < 0 || keep_rim_rings > 8) return INVALID_CULL_UNDER_ARGS~;
+
+	sz nf = body.faces.len();
+	sz nv = body.verts.len();
+	if (garments.len == 0 || nf == 0 || nv == 0)
+	{
+		return cull_clone_with_zero_stats(body, stats_out, allocator);
+	}
+
+	CullUnderBvh garment_bvh;
+	if (!cull_under_build_garment_bvh(garments, &garment_bvh))
+	{
+		return cull_clone_with_zero_stats(body, stats_out, allocator);
+	}
+
+	bool[] is_eye = alloc::new_array(tmem, bool, nf);
+	bool[] occluded = alloc::new_array(tmem, bool, nf);
+	sz visible_count = cull_under_classify_faces(body, &garment_bvh, max_depth, is_eye, occluded);
+
+	// Keep body valid if zero faces remain visible across all connected shells.
+	if (visible_count == 0 || visible_count == nf)
+	{
+		return cull_clone_with_zero_stats(body, stats_out, allocator);
+	}
+
+	bool[] kept = alloc::new_array(tmem, bool, nf);
+	sz kept_faces = cull_under_regularize_kept(body, is_eye, occluded, keep_rim_rings, kept);
+	if (kept_faces == 0 || kept_faces == nf)
+	{
+		return cull_clone_with_zero_stats(body, stats_out, allocator);
+	}
+
+	PolyMesh out;
+	out.init_like(body, allocator);
+
+	bool has_uvs = body.uvs.len() == body.face_verts.len() && body.uvs.len() > 0;
+	uint[] v_remap = alloc::new_array(tmem, uint, nv);
+	foreach (&slot : v_remap) *slot = uint::max;
+
+	out.verts.reserve(nv);
+	out.faces.reserve(kept_faces + 64);
+	out.face_verts.reserve(kept_faces * 4 + 192);
+	if (has_uvs) out.uvs.reserve(kept_faces * 4 + 192);
+
+	List {uint} mapped_loop;
+	mapped_loop.tinit(16);
+	for (sz fi = 0; fi < nf; fi++)
+	{
+		if (!kept[fi]) continue;
+		Face f = body.faces[fi];
+		if (f.count < 3) continue;
+		mapped_loop.clear();
+		for (sz k = 0; k < f.count; k++)
+		{
+			sz slot = f.start + k;
+			uint old_vi = body.face_verts[slot];
+			uint mapped = v_remap[old_vi];
+			if (mapped == uint::max)
+			{
+				mapped = out.add_vert(body.verts[old_vi]);
+				v_remap[old_vi] = mapped;
+			}
+			mapped_loop.push(mapped);
+			if (has_uvs) out.uvs.push(body.uvs[slot]);
+		}
+		out.add_face(mapped_loop.array_view(), f.material, f.smooth_mode, f.smooth_angle_deg, f.uv_weight, f.region_id);
+	}
+
+	cull_under_cap_loops(&out, has_uvs);
 
 	if (stats_out != null)
 	{

@@ -17,29 +17,6 @@ excuse PARSE_ERROR;
 // Keep conservative so debug (-O0) recursive-descent parsing stays well inside Windows' 1 MB default stack.
 const int MAX_PARSE_DEPTH = 64;
 
-<* Structured diagnostic location and message for a lex or parse error. *>
-struct ParseDiagnostic
-{
-	<* Human-readable error text (borrowed literal or buffer view). *>
-	String message;
-	<* 1-based line number of the failing token. *>
-	sz line;
-	<* 1-based column number of the failing token. *>
-	sz col;
-}
-
-<*
- Format `self` as `line:col: message` into `out`.
-
- @param [&in] self : "Diagnostic to format"
- @param [&inout] out : "Destination string builder"
-*>
-fn void ParseDiagnostic.format(&self, DString* out)
-{
-	out.clear();
-	out.appendf("%d:%d: %s", self.line, self.col, self.message);
-}
-
 struct CompClause @local
 {
 	Token tok;
@@ -62,8 +39,21 @@ fn Token Parser.current(&self) => self.tokens[self.pos];
 
 fn Token Parser.peek_at(&self, sz offset)
 {
-	sz idx = self.pos + offset;
-	if (idx >= self.tokens.len) return self.tokens[self.tokens.len - 1];
+	if (self.nest_depth <= 0)
+	{
+		sz idx = self.pos + offset;
+		if (idx >= self.tokens.len) return self.tokens[self.tokens.len - 1];
+		return self.tokens[idx];
+	}
+
+	sz idx = self.pos;
+	sz last = self.tokens.len - 1;
+	while (idx < last && self.tokens[idx].kind == NEWLINE) idx++;
+	for (sz step = 0; step < offset && idx < last; step++)
+	{
+		idx++;
+		while (idx < last && self.tokens[idx].kind == NEWLINE) idx++;
+	}
 	return self.tokens[idx];
 }
 
@@ -86,16 +76,11 @@ fn void Parser.enter_group(&self)
 	self.advance();
 }
 
-fn Token? Parser.leave_group(&self, TokenKind closing, String what)
+fn Token? Parser.leave_group(&self, TokenKind closing, String msg)
 {
 	if (self.current().kind != closing)
 	{
-		Token got = self.current();
-		if (self.err_out != null)
-		{
-			self.err_out.clear();
-			self.err_out.appendf("%d:%d: Expected %s %s, got %s", got.line, got.col, closing.label, what, got.kind.label);
-		}
+		self.fail_expected(self.current(), msg);
 		return PARSE_ERROR~;
 	}
 	// Decrement before advancing so a newline immediately after `)` or `]` terminates the statement.
@@ -106,21 +91,39 @@ fn Token? Parser.leave_group(&self, TokenKind closing, String what)
 fn void Parser.fail_at(&self, Token tok, String msg)
 {
 	if (self.err_out == null) return;
-	ParseDiagnostic diag = { .message = msg, .line = tok.line, .col = tok.col };
-	diag.format(self.err_out);
+	self.err_out.clear();
+	self.err_out.appendf("%d:%d: %s", tok.line, tok.col, msg);
+}
+
+fn void Parser.fail_expected(&self, Token got, String expected)
+{
+	if (self.err_out == null) return;
+	self.err_out.clear();
+	self.err_out.appendf("%d:%d: %s, got %s", got.line, got.col, expected, got.kind.label);
 }
 
 fn Token? Parser.expect(&self, TokenKind kind, String msg)
 {
 	if (self.current().kind == kind) return self.advance();
-	Token got = self.current();
-	if (self.err_out != null)
-	{
-		self.err_out.clear();
-		self.err_out.appendf("%d:%d: %s, got %s", got.line, got.col, msg, got.kind.label);
-	}
+	self.fail_expected(self.current(), msg);
 	return PARSE_ERROR~;
 }
+
+fn String Parser.decode_string_token(&self, Token tok)
+{
+	if (tok.has_escapes)
+	{
+		return self.prog.add_owned_string(unescape_string(tok.lexeme, self.prog.allocator));
+	}
+	return tok.lexeme[1 : tok.lexeme.len - 2];
+}
+
+fn ExprId Parser.add_binary(&self, Token op, BinaryOp bop, ExprId left, ExprId right) => self.prog.add_expr({
+	.kind = BINARY,
+	.line = op.line,
+	.col = op.col,
+	.binary = { .op = bop, .left = left, .right = right },
+});
 
 fn void? Parser.parse_all(&self)
 {
@@ -142,30 +145,15 @@ fn void? Parser.parse_all(&self)
 		}
 		else if (next != EOF)
 		{
-			Token got = self.current();
-			if (self.err_out != null)
-			{
-				self.err_out.clear();
-				self.err_out.appendf("%d:%d: Expected newline or ';' after statement, got %s", got.line, got.col, got.kind.label);
-			}
+			self.fail_expected(self.current(), "Expected newline or ';' after statement");
 			return PARSE_ERROR~;
 		}
 	}
 }
 
-fn StmtId? Parser.parse_stmt(&self)
+fn StmtId? Parser.parse_assign_or_expr_stmt(&self)
 {
 	Token tok = self.current();
-
-	if (tok.kind == KW_DEF) return self.parse_def_stmt();
-
-	if (tok.kind == KW_IMPORT) return self.parse_import_stmt();
-
-	if (tok.kind == KW_MATERIAL && self.peek_at(1).kind != LPAREN)
-	{
-		return self.parse_material_stmt();
-	}
-
 	if (tok.kind == IDENT && self.peek_at(1).kind == EQ)
 	{
 		self.advance(); // ident
@@ -189,18 +177,32 @@ fn StmtId? Parser.parse_stmt(&self)
 	});
 }
 
+fn ExprId? Parser.parse_rhs_or_block(&self, String eq_msg)
+{
+	if (self.current().kind == LBRACE) return self.parse_block_expr();
+	self.expect(EQ, eq_msg)!;
+	self.skip_newlines();
+	return self.parse_expr();
+}
+
+fn StmtId? Parser.parse_stmt(&self)
+{
+	Token tok = self.current();
+	if (tok.kind == KW_DEF) return self.parse_def_stmt();
+	if (tok.kind == KW_IMPORT) return self.parse_import_stmt();
+	if (tok.kind == KW_MATERIAL && self.peek_at(1).kind != LPAREN) return self.parse_material_stmt();
+	return self.parse_assign_or_expr_stmt();
+}
+
 fn StmtId? Parser.parse_import_stmt(&self)
 {
 	Token kw = self.advance();
 	Token path_tok = self.expect(STRING, "Expected string path after 'import'")!;
-	String path_str = path_tok.has_escapes
-		? self.prog.add_owned_string(unescape_string(path_tok.lexeme, self.prog.allocator))
-		: path_tok.lexeme[1 : path_tok.lexeme.len - 2];
 	return self.prog.add_stmt({
 		.kind = IMPORT,
 		.line = kw.line,
 		.col = kw.col,
-		.import_stmt = { .path = path_str },
+		.import_stmt = { .path = self.decode_string_token(path_tok) },
 	});
 }
 
@@ -208,17 +210,7 @@ fn StmtId? Parser.parse_material_stmt(&self)
 {
 	Token kw = self.advance();
 	Token name = self.expect(IDENT, "Expected material name after 'material'")!;
-	ExprId val;
-	if (self.current().kind == LBRACE)
-	{
-		val = self.parse_block_expr()!;
-	}
-	else
-	{
-		self.expect(EQ, "Expected '=' or '{' after material name")!;
-		self.skip_newlines();
-		val = self.parse_expr()!;
-	}
+	ExprId val = self.parse_rhs_or_block("Expected '=' or '{' after material name")!;
 	return self.prog.add_stmt({
 		.kind = MATERIAL,
 		.line = kw.line,
@@ -233,7 +225,8 @@ fn StmtId? Parser.parse_def_stmt(&self)
 	Token name = self.expect(IDENT, "Expected function name after 'def'")!;
 	if (self.current().kind != LPAREN)
 	{
-		self.expect(LPAREN, "Expected '(' after function name")!;
+		self.fail_expected(self.current(), "Expected '(' after function name");
+		return PARSE_ERROR~;
 	}
 	self.enter_group();
 
@@ -261,8 +254,6 @@ fn StmtId? Parser.parse_def_stmt(&self)
 		tmp_params.push({
 			.name = p_tok.lexeme,
 			.default_value = def_val,
-			.line = p_tok.line,
-			.col = p_tok.col,
 		});
 
 		if (self.current().kind == COMMA)
@@ -275,18 +266,8 @@ fn StmtId? Parser.parse_def_stmt(&self)
 		}
 	}
 
-	self.leave_group(RPAREN, "after parameter list")!;
-	ExprId body;
-	if (self.current().kind == LBRACE)
-	{
-		body = self.parse_block_expr()!;
-	}
-	else
-	{
-		self.expect(EQ, "Expected '=' or '{' after parameter list")!;
-		self.skip_newlines();
-		body = self.parse_expr()!;
-	}
+	self.leave_group(RPAREN, "Expected ')' after parameter list")!;
+	ExprId body = self.parse_rhs_or_block("Expected '=' or '{' after parameter list")!;
 
 	sz param_start = self.prog.params.len();
 	self.prog.params.push_all(tmp_params.array_view());
@@ -323,7 +304,7 @@ fn ExprId? Parser.parse_ternary(&self)
 	Token q = self.advance();
 	ExprId then_expr = self.parse_expr()!;
 	self.expect(COLON, "Expected ':' in ternary expression")!;
-	ExprId else_expr = self.parse_ternary()!;
+	ExprId else_expr = self.parse_expr()!;
 	return self.prog.add_expr({
 		.kind = TERNARY,
 		.line = q.line,
@@ -364,12 +345,7 @@ fn ExprId? Parser.parse_or(&self)
 	{
 		Token op = self.advance();
 		ExprId right = self.parse_and()!;
-		left = self.prog.add_expr({
-			.kind = BINARY,
-			.line = op.line,
-			.col = op.col,
-			.binary = { .op = OR, .left = left, .right = right },
-		});
+		left = self.add_binary(op, OR, left, right);
 	}
 	return left;
 }
@@ -381,12 +357,7 @@ fn ExprId? Parser.parse_and(&self)
 	{
 		Token op = self.advance();
 		ExprId right = self.parse_equality()!;
-		left = self.prog.add_expr({
-			.kind = BINARY,
-			.line = op.line,
-			.col = op.col,
-			.binary = { .op = AND, .left = left, .right = right },
-		});
+		left = self.add_binary(op, AND, left, right);
 	}
 	return left;
 }
@@ -397,14 +368,8 @@ fn ExprId? Parser.parse_equality(&self)
 	while (self.current().kind == EQ_EQ || self.current().kind == BANG_EQ)
 	{
 		Token op = self.advance();
-		BinaryOp bop = op.kind == EQ_EQ ? EQ : NE;
 		ExprId right = self.parse_comparison()!;
-		left = self.prog.add_expr({
-			.kind = BINARY,
-			.line = op.line,
-			.col = op.col,
-			.binary = { .op = bop, .left = left, .right = right },
-		});
+		left = self.add_binary(op, op.kind == EQ_EQ ? EQ : NE, left, right);
 	}
 	return left;
 }
@@ -425,12 +390,7 @@ fn ExprId? Parser.parse_comparison(&self)
 		}
 		Token op = self.advance();
 		ExprId right = self.parse_additive()!;
-		left = self.prog.add_expr({
-			.kind = BINARY,
-			.line = op.line,
-			.col = op.col,
-			.binary = { .op = bop, .left = left, .right = right },
-		});
+		left = self.add_binary(op, bop, left, right);
 	}
 }
 
@@ -440,14 +400,8 @@ fn ExprId? Parser.parse_additive(&self)
 	while (self.current().kind == PLUS || self.current().kind == MINUS)
 	{
 		Token op = self.advance();
-		BinaryOp bop = op.kind == PLUS ? ADD : SUB;
 		ExprId right = self.parse_bit_and()!;
-		left = self.prog.add_expr({
-			.kind = BINARY,
-			.line = op.line,
-			.col = op.col,
-			.binary = { .op = bop, .left = left, .right = right },
-		});
+		left = self.add_binary(op, op.kind == PLUS ? ADD : SUB, left, right);
 	}
 	return left;
 }
@@ -459,12 +413,7 @@ fn ExprId? Parser.parse_bit_and(&self)
 	{
 		Token op = self.advance();
 		ExprId right = self.parse_multiplicative()!;
-		left = self.prog.add_expr({
-			.kind = BINARY,
-			.line = op.line,
-			.col = op.col,
-			.binary = { .op = BIT_AND, .left = left, .right = right },
-		});
+		left = self.add_binary(op, BIT_AND, left, right);
 	}
 	return left;
 }
@@ -484,41 +433,50 @@ fn ExprId? Parser.parse_multiplicative(&self)
 		}
 		Token op = self.advance();
 		ExprId right = self.parse_unary()!;
-		left = self.prog.add_expr({
-			.kind = BINARY,
-			.line = op.line,
-			.col = op.col,
-			.binary = { .op = bop, .left = left, .right = right },
-		});
+		left = self.add_binary(op, bop, left, right);
 	}
 }
 
 fn ExprId? Parser.parse_unary(&self)
 {
-	Token tok = self.current();
-	if (tok.kind == MINUS)
+	TokenKind first_kind = self.current().kind;
+	if (first_kind != MINUS && first_kind != BANG && first_kind != KW_NOT)
 	{
-		self.advance();
-		ExprId operand = self.parse_unary()!;
-		return self.prog.add_expr({
+		return self.parse_postfix();
+	}
+
+	// Parse prefix chains iteratively so pathological `-----...1` cannot overflow the call stack.
+	List {Token} ops;
+	ops.init(self.prog.allocator);
+	defer ops.free();
+
+	while (true)
+	{
+		Token tok = self.current();
+		if (tok.kind != MINUS && tok.kind != BANG && tok.kind != KW_NOT) break;
+		if (self.depth + (int)ops.len() >= MAX_PARSE_DEPTH)
+		{
+			self.fail_at(tok, "Maximum expression nesting depth exceeded");
+			return PARSE_ERROR~;
+		}
+		ops.push(self.advance());
+	}
+
+	int added = (int)ops.len();
+	self.depth += added;
+	defer self.depth -= added;
+
+	ExprId operand = self.parse_postfix()!;
+	foreach_r (tok : ops)
+	{
+		operand = self.prog.add_expr({
 			.kind = UNARY,
 			.line = tok.line,
 			.col = tok.col,
-			.unary = { .op = NEG, .operand = operand },
+			.unary = { .op = tok.kind == MINUS ? NEG : NOT, .operand = operand },
 		});
 	}
-	if (tok.kind == BANG || tok.kind == KW_NOT)
-	{
-		self.advance();
-		ExprId operand = self.parse_unary()!;
-		return self.prog.add_expr({
-			.kind = UNARY,
-			.line = tok.line,
-			.col = tok.col,
-			.unary = { .op = NOT, .operand = operand },
-		});
-	}
-	return self.parse_postfix();
+	return operand;
 }
 
 fn ExprId? Parser.parse_postfix(&self)
@@ -531,7 +489,7 @@ fn ExprId? Parser.parse_postfix(&self)
 		{
 			self.enter_group();
 			ExprId idx = self.parse_expr()!;
-			self.leave_group(RBRACKET, "after index expression")!;
+			self.leave_group(RBRACKET, "Expected ']' after index expression")!;
 			target = self.prog.add_expr({
 				.kind = INDEX,
 				.line = tok.line,
@@ -546,7 +504,8 @@ fn ExprId? Parser.parse_postfix(&self)
 			Token field = self.current();
 			if (field.kind != IDENT && field.kind != KW_MATERIAL)
 			{
-				self.expect(IDENT, "Expected field name after '.'")!;
+				self.fail_expected(field, "Expected field name after '.'");
+				return PARSE_ERROR~;
 			}
 			self.advance();
 			target = self.prog.add_expr({
@@ -612,7 +571,7 @@ fn ExprId? Parser.parse_call(&self, Token callee)
 		}
 	}
 
-	self.leave_group(RPAREN, "after call arguments")!;
+	self.leave_group(RPAREN, "Expected ')' after call arguments")!;
 
 	sz arg_start = self.prog.call_args.len();
 	self.prog.call_args.push_all(tmp_args.array_view());
@@ -628,6 +587,33 @@ fn ExprId? Parser.parse_call(&self, Token callee)
 	});
 }
 
+fn ExprId? Parser.finish_elem_list(&self, Token open, ExprId first, ExprKind kind, TokenKind closing, String close_msg)
+{
+	// Buffer elements locally so nested tuples/lists do not interleave into `prog.expr_args`.
+	List {ExprId} tmp_elems;
+	tmp_elems.init(self.prog.allocator);
+	defer tmp_elems.free();
+	tmp_elems.push(first);
+
+	while (self.current().kind == COMMA)
+	{
+		self.advance();
+		if (self.current().kind == closing) break;
+		tmp_elems.push(self.parse_expr()!);
+	}
+
+	self.leave_group(closing, close_msg)!;
+
+	sz elem_start = self.prog.expr_args.len();
+	self.prog.expr_args.push_all(tmp_elems.array_view());
+	return self.prog.add_expr({
+		.kind = kind,
+		.line = open.line,
+		.col = open.col,
+		.elems = { .elem_start = elem_start, .elem_count = tmp_elems.len() },
+	});
+}
+
 fn ExprId? Parser.parse_paren_or_tuple(&self)
 {
 	Token open = self.current();
@@ -635,7 +621,7 @@ fn ExprId? Parser.parse_paren_or_tuple(&self)
 
 	if (self.current().kind == RPAREN)
 	{
-		self.leave_group(RPAREN, "for empty tuple")!;
+		self.leave_group(RPAREN, "Expected ')' for empty tuple")!;
 		return self.prog.add_expr({
 			.kind = TUPLE,
 			.line = open.line,
@@ -647,32 +633,11 @@ fn ExprId? Parser.parse_paren_or_tuple(&self)
 	ExprId first = self.parse_expr()!;
 	if (self.current().kind != COMMA)
 	{
-		self.leave_group(RPAREN, "after parenthesized expression")!;
+		self.leave_group(RPAREN, "Expected ')' after parenthesized expression")!;
 		return first;
 	}
 
-	List {ExprId} tmp_elems;
-	tmp_elems.init(self.prog.allocator);
-	defer tmp_elems.free();
-	tmp_elems.push(first);
-
-	while (self.current().kind == COMMA)
-	{
-		self.advance();
-		if (self.current().kind == RPAREN) break;
-		tmp_elems.push(self.parse_expr()!);
-	}
-
-	self.leave_group(RPAREN, "after tuple elements")!;
-
-	sz elem_start = self.prog.expr_args.len();
-	self.prog.expr_args.push_all(tmp_elems.array_view());
-	return self.prog.add_expr({
-		.kind = TUPLE,
-		.line = open.line,
-		.col = open.col,
-		.elems = { .elem_start = elem_start, .elem_count = tmp_elems.len() },
-	});
+	return self.finish_elem_list(open, first, TUPLE, RPAREN, "Expected ')' after tuple elements");
 }
 
 fn ExprId? Parser.parse_list_or_comp(&self)
@@ -682,7 +647,7 @@ fn ExprId? Parser.parse_list_or_comp(&self)
 
 	if (self.current().kind == RBRACKET)
 	{
-		self.leave_group(RBRACKET, "for empty list")!;
+		self.leave_group(RBRACKET, "Expected ']' for empty list")!;
 		return self.prog.add_expr({
 			.kind = LIST,
 			.line = open.line,
@@ -692,34 +657,8 @@ fn ExprId? Parser.parse_list_or_comp(&self)
 	}
 
 	ExprId first = self.parse_expr()!;
-
-	if (self.current().kind == KW_FOR)
-	{
-		return self.parse_list_comp(open, first);
-	}
-
-	List {ExprId} tmp_elems;
-	tmp_elems.init(self.prog.allocator);
-	defer tmp_elems.free();
-	tmp_elems.push(first);
-
-	while (self.current().kind == COMMA)
-	{
-		self.advance();
-		if (self.current().kind == RBRACKET) break;
-		tmp_elems.push(self.parse_expr()!);
-	}
-
-	self.leave_group(RBRACKET, "after list elements")!;
-
-	sz elem_start = self.prog.expr_args.len();
-	self.prog.expr_args.push_all(tmp_elems.array_view());
-	return self.prog.add_expr({
-		.kind = LIST,
-		.line = open.line,
-		.col = open.col,
-		.elems = { .elem_start = elem_start, .elem_count = tmp_elems.len() },
-	});
+	if (self.current().kind == KW_FOR) return self.parse_list_comp(open, first);
+	return self.finish_elem_list(open, first, LIST, RBRACKET, "Expected ']' after list elements");
 }
 
 fn ExprId? Parser.parse_list_comp(&self, Token open, ExprId body)
@@ -746,19 +685,7 @@ fn ExprId? Parser.parse_list_comp(&self, Token open, ExprId body)
 		{
 			Token if_tok = self.advance();
 			ExprId cond = self.parse_expr()!;
-			if (filter == NO_EXPR)
-			{
-				filter = cond;
-			}
-			else
-			{
-				filter = self.prog.add_expr({
-					.kind = BINARY,
-					.line = if_tok.line,
-					.col = if_tok.col,
-					.binary = { .op = AND, .left = filter, .right = cond },
-				});
-			}
+			filter = filter == NO_EXPR ? cond : self.add_binary(if_tok, AND, filter, cond);
 		}
 
 		clauses.push({
@@ -769,7 +696,7 @@ fn ExprId? Parser.parse_list_comp(&self, Token open, ExprId body)
 		});
 	}
 
-	self.leave_group(RBRACKET, "after list comprehension")!;
+	self.leave_group(RBRACKET, "Expected ']' after list comprehension")!;
 
 	// Emit innermost-to-outermost so each clause stores the next clause's ExprId.
 	ExprId next_id = NO_EXPR;
@@ -811,37 +738,12 @@ fn StmtId? Parser.parse_block_stmt(&self)
 		self.fail_at(tok, "Nested 'material' statements are not allowed inside a block");
 		return PARSE_ERROR~;
 	}
-
-	if (tok.kind == IDENT && self.peek_at(1).kind == EQ)
-	{
-		self.advance(); // ident
-		self.advance(); // '='
-		self.skip_newlines();
-		ExprId val = self.parse_expr()!;
-		return self.prog.add_stmt({
-			.kind = ASSIGN,
-			.line = tok.line,
-			.col = tok.col,
-			.assign = { .name = tok.lexeme, .value = val },
-		});
-	}
-
-	ExprId val = self.parse_expr()!;
-	return self.prog.add_stmt({
-		.kind = EXPR,
-		.line = tok.line,
-		.col = tok.col,
-		.expr = { .value = val },
-	});
+	return self.parse_assign_or_expr_stmt();
 }
 
 fn ExprId? Parser.parse_block_expr(&self)
 {
 	Token open = self.current();
-	if (open.kind != LBRACE)
-	{
-		self.expect(LBRACE, "Expected '{' to start block")!;
-	}
 
 	// Reset nesting depth so newlines separate statements even inside `mat({ ... })`.
 	int saved_nest = self.nest_depth;
@@ -883,12 +785,7 @@ fn ExprId? Parser.parse_block_expr(&self)
 		}
 		else if (next != RBRACE)
 		{
-			Token got = self.current();
-			if (self.err_out != null)
-			{
-				self.err_out.clear();
-				self.err_out.appendf("%d:%d: Expected newline, ';', or '}' after statement, got %s", got.line, got.col, got.kind.label);
-			}
+			self.fail_expected(self.current(), "Expected newline, ';', or '}' after statement");
 			return PARSE_ERROR~;
 		}
 	}
@@ -971,14 +868,11 @@ fn ExprId? Parser.parse_primary(&self)
 			});
 		case STRING:
 			self.advance();
-			String text = tok.has_escapes
-				? self.prog.add_owned_string(unescape_string(tok.lexeme, self.prog.allocator))
-				: tok.lexeme[1 : tok.lexeme.len - 2];
 			return self.prog.add_expr({
 				.kind = STRING,
 				.line = tok.line,
 				.col = tok.col,
-				.text = text,
+				.text = self.decode_string_token(tok),
 			});
 		case IDENT:
 			self.advance();
@@ -995,7 +889,7 @@ fn ExprId? Parser.parse_primary(&self)
 				self.advance();
 				return self.parse_call(tok);
 			}
-			self.fail_at(tok, "Expected expression, got 'material'");
+			self.fail_expected(tok, "Expected expression");
 			return PARSE_ERROR~;
 		case LPAREN:
 			return self.parse_paren_or_tuple();
@@ -1004,11 +898,7 @@ fn ExprId? Parser.parse_primary(&self)
 		case LBRACE:
 			return self.parse_block_expr();
 		default:
-			if (self.err_out != null)
-			{
-				self.err_out.clear();
-				self.err_out.appendf("%d:%d: Expected expression, got %s", tok.line, tok.col, tok.kind.label);
-			}
+			self.fail_expected(tok, "Expected expression");
 			return PARSE_ERROR~;
 	}
 }
