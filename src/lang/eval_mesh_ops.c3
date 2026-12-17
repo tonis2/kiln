@@ -28,12 +28,44 @@ fn Value? EvalCtx.extract_mesh_target(&self, Program* prog, Expr e, CallArg[] ar
 	}
 	if (args.len == 0 || args[0].name.len > 0)
 	{
+		if ((e.call.callee == "tag" || e.call.callee == "region") && args.len > 0 && args[0].name.len > 0)
+		{
+			self.set_errorf(
+				e.line, e.col,
+				"'%s' requires a mesh as piped input or first argument (to select faces by tag, did you mean by_tag(\"name\")?)",
+				e.call.callee
+			);
+			return EVAL_ERROR~;
+		}
 		self.set_errorf(e.line, e.col, "'%s' requires a mesh as piped input or first argument", e.call.callee);
 		return EVAL_ERROR~;
 	}
 	Value target = self.eval_expr(prog, args[0].value)!;
 	if (target.kind != MESH)
 	{
+		if ((e.call.callee == "tag" || e.call.callee == "region") && target.kind == STRING)
+		{
+			@pool()
+			{
+				DString hint;
+				hint.tinit(64);
+				if (target.str.len > 0)
+				{
+					mesh::append_json_escaped_string(&hint, target.str);
+				}
+				else
+				{
+					hint.append_string(`"name"`);
+				}
+				target.free();
+				self.set_errorf(
+					args[0].line, args[0].col,
+					"'%s' first argument must be a mesh (to select faces by tag, did you mean by_tag(%s)?)",
+					e.call.callee, hint.str_view()
+				);
+			};
+			return EVAL_ERROR~;
+		}
 		target.free();
 		self.set_errorf(args[0].line, args[0].col, "'%s' first argument must be a mesh", e.call.callee);
 		return EVAL_ERROR~;
@@ -463,6 +495,9 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "uv_project":
 			return self.eval_op_uv_project(prog, e, &target, rest);
+
+		case "uv_jitter":
+			return self.eval_op_uv_jitter(prog, e, &target, rest);
 
 		case "uv_weight":
 			return self.eval_op_uv_weight(prog, e, &target, rest);
@@ -3774,6 +3809,101 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 	if (catch mesh::op_uv_project(target.mesh, proj, scale, axis, flip_v))
 	{
 		self.set_error(e.line, e.col, "uv_project() requires finite scale > 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_op_uv_jitter(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	double offset = 1.0;
+	double rot_deg = 0.0;
+	double rot_step_deg = 0.0;
+	double scale_var = 0.0;
+	long seed_val = 0;
+	bool flip_all = false;
+	bool flip_u = false;
+	bool flip_v = false;
+	bool has_flip_u = false;
+	bool has_flip_v = false;
+	bool has_faces = false;
+	FaceSelector faces_sel;
+	String[*] pos_names = { "offset", "rot", "seed" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "uv_jitter")!;
+		if (key == "faces" || key == "sel")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			has_faces = true;
+			continue;
+		}
+		if (key == "region" || key == "tag")
+		{
+			faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "uv_jitter")!;
+			has_faces = true;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "offset":
+				offset = self.expect_num(&v, arg.line, arg.col, "uv_jitter offset")!;
+			case "rot":
+			case "rot_deg":
+				rot_deg = self.expect_num(&v, arg.line, arg.col, "uv_jitter rot")!;
+			case "rot_step":
+			case "rot_step_deg":
+				rot_step_deg = self.expect_num(&v, arg.line, arg.col, "uv_jitter rot_step")!;
+			case "scale":
+			case "scale_var":
+				scale_var = self.expect_num(&v, arg.line, arg.col, "uv_jitter scale")!;
+			case "seed":
+				seed_val = self.expect_long(&v, arg.line, arg.col, "uv_jitter seed")!;
+			case "flip":
+				flip_all = self.expect_bool(&v, arg.line, arg.col, "uv_jitter flip")!;
+			case "flip_u":
+				flip_u = self.expect_bool(&v, arg.line, arg.col, "uv_jitter flip_u")!;
+				has_flip_u = true;
+			case "flip_v":
+				flip_v = self.expect_bool(&v, arg.line, arg.col, "uv_jitter flip_v")!;
+				has_flip_v = true;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'uv_jitter'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	uint seed = (uint)((ulong)seed_val ^ ((ulong)seed_val >> 32));
+	bool eff_flip_u = has_flip_u ? flip_u : flip_all;
+	bool eff_flip_v = has_flip_v ? flip_v : flip_all;
+
+	if (catch err = mesh::op_uv_jitter(
+		target.mesh,
+		offset: offset,
+		rot_deg: rot_deg,
+		rot_step_deg: rot_step_deg,
+		scale_var: scale_var,
+		seed: seed,
+		flip_u: eff_flip_u,
+		flip_v: eff_flip_v,
+		sel: has_faces ? &faces_sel : null))
+	{
+		if (err == mesh::UV_MISSING)
+		{
+			self.set_error(e.line, e.col, "uv_jitter() requires UVs; run unwrap() or uv_project() first");
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "uv_jitter() requires finite offset >= 0, rot >= 0, rot_step >= 0, and scale in [0, 1)");
+		}
 		return EVAL_ERROR~;
 	}
 

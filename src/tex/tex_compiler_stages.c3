@@ -959,6 +959,43 @@ fn lang::ExprId? TexCompiler.parse_single_stage_arg(
 	return val_id;
 }
 
+fn void TexCompiler.warn_const_bump(&self, String stage_name, TexLayer* layer, bool has_mask_or_blend)
+{
+	if (self.warnings_out == null || has_mask_or_blend) return;
+	if (!layer.bump.valid || !layer.bump.is_const) return;
+	if (!math::is_finite(layer.bump.const_val) || layer.bump.const_val == 0.0f) return;
+
+	if (layer.height.valid)
+	{
+		if (layer.bump.const_val > 0.0f)
+		{
+			self.pending_warnings.push(string::format(
+				self.warn_alloc,
+				"%s() has constant bump=%.4g alongside height=; constant bump adds a flat height offset with zero normal effect — use normal_strength=%.4g to scale height normal intensity",
+				stage_name,
+				(double)layer.bump.const_val,
+				(double)layer.bump.const_val));
+		}
+		else
+		{
+			self.pending_warnings.push(string::format(
+				self.warn_alloc,
+				"%s() has constant bump=%.4g alongside height=; constant bump adds a flat height offset with zero normal effect — use normal_strength=<scale> (0..8) to scale height normal intensity",
+				stage_name,
+				(double)layer.bump.const_val));
+		}
+		return;
+	}
+
+	if (stage_name == "pbr")
+	{
+		self.pending_warnings.push(string::format(
+			self.warn_alloc,
+			"pbr() has constant bump=%.4g; constant bump adds a flat height offset with zero normal effect — pass a procedural expression to bump= or height=, or use normal_strength= to scale height normal intensity",
+			(double)layer.bump.const_val));
+	}
+}
+
 // --- Material stage compilers ---
 
 fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
@@ -1062,6 +1099,7 @@ fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] arg
 			};
 		}
 	}
+	self.warn_const_bump("pbr", &layer, false);
 	self.prog.layers.push(layer);
 }
 
@@ -1197,6 +1235,7 @@ fn void? TexCompiler.compile_layer_stage(&self, lang::Expr* e, lang::CallArg[] a
 		self.fail_fmt(e, "Unknown layer() argument '%s'", arg.name);
 		return TEX_COMPILE_ERROR~;
 	}
+	self.warn_const_bump("layer", &layer, layer.mask.valid || layer.opacity.valid || layer.use_height_blend);
 	self.prog.layers.push(layer);
 }
 

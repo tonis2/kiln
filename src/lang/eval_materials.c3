@@ -893,7 +893,9 @@ fn void? EvalCtx.eval_material_stmt(&self, Program* prog, Stmt stmt) => @pool()
 			self.ev.base_dir,
 			self.ev.sandbox_root,
 			macros,
-			materials
+			materials,
+			&self.res.warnings,
+			self.ev.allocator
 		);
 		if (try tp = compiled)
 		{
@@ -1655,7 +1657,9 @@ fn bool? EvalCtx.try_compile_inline_tex_mat(
 		self.ev.base_dir,
 		self.ev.sandbox_root,
 		macros,
-		materials
+		materials,
+		&self.res.warnings,
+		self.ev.allocator
 	);
 	if (try tp = compiled)
 	{

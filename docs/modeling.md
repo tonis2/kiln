@@ -125,6 +125,7 @@ branch = skin_tree([
 | `bake_from(high, distance=0.0, cage_offset=0.0, match_tags=true, maps="normal,ao,curvature")` | Attach a high-poly bake source to a low-poly mesh (piped or `bake_from("part", high)`) for tangent-space normal, AO, curvature, and optional `height` map transfer (`bake_transfer` alias) |
 | `smooth(angle=35)` / `flat()` | Set crease-angle smooth shading or flat shading |
 | `mat(name, faces=...)` / `color(hex, faces=...)` | Whole-mesh or per-face material assignment |
+| `uv_jitter(offset=1.0, rot=0.0, seed=0, rot_step=0.0, scale=0.0, flip=false, flip_u=false, flip_v=false, faces=all)` | Deterministically offset, rotate (continuous `rot` or snapped `rot_step`), scale (`1±scale`), and flip each connected mesh island's UVs around its UV centroid so tileable materials vary organically across modular cobbles, stone blocks, or planks in one draw call |
 
 ### Named Face Regions, Compound Selectors & Fitted Garments
 

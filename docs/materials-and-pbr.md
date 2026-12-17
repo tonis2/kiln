@@ -226,7 +226,7 @@ Warp nodes distort 3D evaluation coordinates seamlessly across UV seams (accepti
 
 ### Images as Signals (PNG, JPEG & KTX2)
 
-In addition to `image(...)` and `load_mat(...)`, PNG, JPEG, and KTX2 textures (BasisLZ/ETC1S, UASTC+Zstd, and VkFormat RGBA/BCn/ASTC containers, including multi-layer KTX2 via `layer=`) can feed any scalar mask, height, color, or tangent-space normal input directly (sandbox-enforced under MCP). Script-scope string variables (e.g. `tex = "textures/roof.ktx2"`) can also be passed as path arguments:
+In addition to `image(...)` and `load_mat(...)`, PNG, JPEG, and KTX2 textures (BasisLZ/ETC1S, UASTC+Zstd, and VkFormat RGBA/BCn/ASTC containers, including multi-layer KTX2 via `layer=`) can feed any scalar mask, height, color, or tangent-space normal input directly (sandbox-enforced under MCP). Compile-time string expressions — including script-scope string variables, macro parameters, `+` path concatenation (e.g. `tex_dir + "roof.ktx2"`), and compile-time ternaries — can be passed directly as path arguments:
 
 - `image_gray(path, scale=1, channel="luma", mode="triplanar", layer=0)` — `channel` in `luma|r|g|b|a`; `mode` in `triplanar|uv`.
 - `image_color(path, scale=1, mode="triplanar", layer=0)` — returns an RGBA color value (`triplanar|uv`).
@@ -278,10 +278,16 @@ material mossy_roof = load_mat("references/materials/antigravity/roof_tile.ktx2"
 - **`bent_nx`, `bent_ny`, `bent_nz`**: Average unoccluded world-space hemisphere direction baked automatically alongside contact AO (ideal for directional sky/dust masks such as `bent_ny`).
 - **`thickness`**: Inverted-normal raytraced local thickness in `[0, 1]` (`0` = thin edges/shells, `1` = deep interior). Baked lazily only when a shader actually references `thickness`, so materials that do not use it pay zero extra raytracing cost.
 
-### Layered RNM Micro-Normals & Per-Texel Normal Strength
+### Height, Bump, RNM Micro-Normals & Per-Texel Normal Strength
 
+Understanding the four surface relief controls on `pbr(...)` and `layer(...)` / `coat(...)`:
+
+- **`height=`**: Macro surface elevation field (e.g. `blocks.height`, `fbm(4)`) differentiated across neighboring texels into the tangent-space normal map and compared during `blend="height"` compositing. On `pbr(...)`, `height=` is evaluated directly without scaling.
+- **`bump=`**: Additive height offset (`s.height = height + bump` on `pbr(...)`; `s.height += bump * w` on `layer(...)`).
+  - On `pbr(...)`, `bump=` **must be a spatially varying expression** (such as `bump=fbm(20) * 0.05`) to create micro-bump slopes. Passing a constant scalar like `pbr(height=h, bump=0.04)` adds a flat offset with zero spatial gradient and **does not** scale `height=` normals (the compiler emits a non-fatal warning); use **`normal_strength=`** to scale height normal intensity instead.
+  - On a masked `layer(...)` / `coat(...)` (or with `blend="height"`), a constant `bump=` (such as `bump=-0.04, mask=edge_wear`) creates a real step-height bevel along the mask boundary.
 - **`detail=` (alias `detail_bump=`)**: Available on `pbr(...)` and `layer(...)` / `coat(...)`. Differentiated independently from macro `height` and combined via **Reoriented Normal Mapping (RNM)** so fine surface micro-grain wraps cleanly over macro bevels and panels without flattening macro tilt. Layers stack `detail=` additively weighted by their blend mask.
-- **`normal_strength=`**: Per-texel normal map strength multiplier (`[0, 8]`, default `1.0`) available on `pbr(...)` and `layer(...)` / `coat(...)`.
+- **`normal_strength=`**: Per-texel tangent-space normal map strength multiplier (`[0, 8]`, default `1.0`) available on `pbr(...)`, `layer(...)` / `coat(...)`, and `load_mat(...)` (use `< 1.0` to soften or `> 1.0` to sharpen height/detail/normal-map slopes, `0.0` for flat normals).
 
 ### Seamless 2D Tileable PBR & `KHR_texture_transform`
 

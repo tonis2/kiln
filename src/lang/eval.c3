@@ -3013,6 +3013,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "displace":
 		case "unwrap":
 		case "uv_project":
+		case "uv_jitter":
 		case "uv_weight":
 		case "crease":
 		case "add":

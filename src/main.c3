@@ -26,27 +26,27 @@ Usage:
   kiln --version | -V
   kiln --mcp [--root DIR]
   kiln --mcp-http <port> [--root DIR]
-  kiln eval <file.kiln> [--out out.glb] [--preview [view:]out.png]... [--view VIEW]
+  kiln eval <file.kiln> [-o, --out out.glb] [--preview [view:]out.png]... [--view VIEW]
             [--time SEC] [--anim-frames N]
             [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
             [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG] [--focus TARGET]
             [--ref ref.png] [--width N] [--height N] [--wireframe] [--merge]
             [--part NAME] [--collider MODE] [--cull-hidden] [--quantize]
-            [--batch-flat] [--lods N] [--lod-ratio R] [--bake RES] [--bake-flat]
+            [--batch-flat] [--lods N] [--lod-ratio R] [--bake [RES]] [--res RES] [--bake-flat]
             [--material NAME]... [--atlas] [--ao-samples N] [--ao-in-albedo N]
             [--edge-width M] [--channel CH] [--maps-dir DIR] [--preset NAME]
             [--textures FMT] [--ktx-quality N]
   kiln build <file.kiln> [same options as eval]
-  kiln export <file.kiln> --out <out.glb> [--merge] [--part NAME] [--collider MODE]
+  kiln export <file.kiln> -o, --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--cull-hidden] [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
               [--preview [view:]out.png]... [--view VIEW] [--time SEC] [--anim-frames N]
               [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
               [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG]
               [--focus TARGET] [--ref ref.png] [--width N] [--height N] [--wireframe]
-              [--bake RES] [--bake-flat] [--material NAME]... [--atlas]
+              [--bake [RES]] [--res RES] [--bake-flat] [--material NAME]... [--atlas]
               [--ao-samples N] [--ao-in-albedo N] [--edge-width M] [--channel CH]
               [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
-  kiln bake <file.kiln> [--out out.glb] [--res 512] [--bake-flat] [--material NAME]...
+  kiln bake <file.kiln> [-o, --out out.glb] [--res 512] [--bake [RES]] [--bake-flat] [--material NAME]...
             [--atlas] [--ao-samples 32] [--ao-in-albedo 0.30] [--edge-width M]
             [--collider MODE] [--cull-hidden] [--quantize] [--batch-flat] [--lods N]
             [--lod-ratio R] [--preview [view:]out.png]... [--view VIEW] [--time SEC]
@@ -76,7 +76,8 @@ Textures:
 Options:
   --merge  Merge non-instanced parts while preserving instanced nodes as EXT_mesh_gpu_instancing`;
 
-enum CliAction : char @local
+<* Action returned by CLI argument parsers. *>
+enum CliAction : char
 {
 	RUN,
 	SHOW_HELP,
@@ -87,11 +88,32 @@ fn void print_usage() @local
 	io::printn(USAGE_TEXT);
 }
 
-fn String? take_flag_value(String[] args, sz* idx, String flag) @local
+macro void cli_error(DString* err_out, String fmt, ...) @local
+{
+	if (err_out != null)
+	{
+		err_out.clear();
+		err_out.appendf(fmt, ...$vaarg);
+	}
+	else
+	{
+		io::eprintfn(fmt, ...$vaarg);
+	}
+}
+
+fn bool is_cli_flag_token(String arg) @local
+{
+	if (!arg.starts_with("-")) return false;
+	// Negative numbers (`-5`, `-0`, `-.5`) must be parsed as invalid resolutions, not flags.
+	if (arg.len > 1 && ((arg[1] >= '0' && arg[1] <= '9') || arg[1] == '.')) return false;
+	return true;
+}
+
+fn String? take_flag_value(String[] args, sz* idx, String flag, DString* err_out = null) @local
 {
 	if (*idx + 1 >= args.len)
 	{
-		io::eprintfn("error: missing value for %s", flag);
+		cli_error(err_out, "error: missing value for %s", flag);
 		return CLI_BAD_ARGS~;
 	}
 	(*idx)++;
@@ -103,14 +125,15 @@ fn int? parse_int_opt(
 	String label,
 	int min_val,
 	int max_val,
-	String expected
+	String expected,
+	DString* err_out = null
 ) @local
 {
 	if (try parsed = raw.to_int())
 	{
 		if (parsed >= min_val && parsed <= max_val) return parsed;
 	}
-	io::eprintfn("error: invalid %s '%s' (expected %s)", label, raw, expected);
+	cli_error(err_out, "error: invalid %s '%s' (expected %s)", label, raw, expected);
 	return CLI_BAD_ARGS~;
 }
 
@@ -121,7 +144,8 @@ fn double? parse_double_opt(
 	double max_val,
 	String expected,
 	bool exclusive_min = false,
-	bool exclusive_max = false
+	bool exclusive_max = false,
+	DString* err_out = null
 ) @local
 {
 	if (try parsed = raw.to_double())
@@ -130,7 +154,7 @@ fn double? parse_double_opt(
 		bool hi_ok = exclusive_max ? (parsed < max_val) : (parsed <= max_val);
 		if (math::is_finite(parsed) && lo_ok && hi_ok) return parsed;
 	}
-	io::eprintfn("error: invalid %s '%s' (expected %s)", label, raw, expected);
+	cli_error(err_out, "error: invalid %s '%s' (expected %s)", label, raw, expected);
 	return CLI_BAD_ARGS~;
 }
 
@@ -141,7 +165,8 @@ fn float? parse_float_opt(
 	float max_val,
 	String expected,
 	bool exclusive_min = false,
-	bool exclusive_max = false
+	bool exclusive_max = false,
+	DString* err_out = null
 ) @local
 {
 	if (try parsed = raw.to_double())
@@ -151,7 +176,7 @@ fn float? parse_float_opt(
 		bool hi_ok = exclusive_max ? (parsed < (double)max_val) : (parsed <= (double)max_val);
 		if (math::is_finite(parsed) && math::is_finite(f) && lo_ok && hi_ok) return f;
 	}
-	io::eprintfn("error: invalid %s '%s' (expected %s)", label, raw, expected);
+	cli_error(err_out, "error: invalid %s '%s' (expected %s)", label, raw, expected);
 	return CLI_BAD_ARGS~;
 }
 
@@ -286,25 +311,30 @@ fn bool eval_file_into(lang::Evaluator* ev, String path) @local
 	return true;
 }
 
-enum ScriptCmdMode : char @local
+<* Execution mode for script-evaluating CLI subcommands. *>
+enum ScriptCmdMode : char
 {
 	EVAL,
 	EXPORT,
 	BAKE,
 }
 
-struct PreviewSpec @local
+<* Parsed `--preview` output target and optional view override. *>
+struct PreviewSpec
 {
+	<* Preview camera view. *>
 	preview::PreviewView view;
+	<* True when the argument specified a `view:` prefix. *>
 	bool has_explicit_view;
+	<* Output PNG path (borrowed from CLI arguments). *>
 	String path;
 }
 
-fn PreviewSpec? parse_preview_spec(String raw) @local
+fn PreviewSpec? parse_preview_spec(String raw, DString* err_out = null) @local
 {
 	if (raw.len == 0)
 	{
-		io::eprintfn("error: --preview path cannot be empty");
+		cli_error(err_out, "error: --preview path cannot be empty");
 		return CLI_BAD_ARGS~;
 	}
 	if (try colon = raw.index_of_char(':'))
@@ -316,7 +346,7 @@ fn PreviewSpec? parse_preview_spec(String raw) @local
 			{
 				if (colon + 1 >= raw.len)
 				{
-					io::eprintfn("error: missing output path after view prefix in --preview '%s'", raw);
+					cli_error(err_out, "error: missing output path after view prefix in --preview '%s'", raw);
 					return CLI_BAD_ARGS~;
 				}
 				return {
@@ -333,40 +363,78 @@ fn PreviewSpec? parse_preview_spec(String raw) @local
 	};
 }
 
-struct ScriptCmdOpts @local
+<* Parsed options for `eval`, `build`, `export`, and `bake` CLI subcommands. *>
+struct ScriptCmdOpts
 {
+	<* Allocator owning `previews`, `bake_materials`, and `override_prog`. *>
+	Allocator allocator;
+	<* Input `.kiln` script path (borrowed from CLI arguments). *>
 	String input_path;
+	<* Output `.glb` path (borrowed from CLI arguments). *>
 	String out_path;
+	<* Optional reference PNG path (borrowed from CLI arguments). *>
 	String ref_path;
+	<* Requested preview renders. *>
 	List {PreviewSpec} previews;
+	<* Selected preview channel string. *>
 	String channel_str;
+	<* Optional directory for standalone PBR texture map output. *>
 	String maps_dir;
+	<* Optional target part, group, or instance set name. *>
 	String part_name;
+	<* Collider export mode. *>
 	mesh::ColliderMode collider_mode;
+	<* Output texture encoding format. *>
 	glb::TextureFormat tex_format;
+	<* Bake resolution in texels (`0` unless baking is requested). *>
 	uint bake_res;
+	<* Requested LOD count (`0` disables LOD generation). *>
 	uint lods;
+	<* Target triangle decimation ratio per LOD step. *>
 	double lod_ratio;
+	<* Contact AO sample count per texel. *>
 	int ao_samples;
+	<* Dielectric crevice AO darkening factor in albedo. *>
 	float ao_in_albedo;
+	<* Bevel/edge highlight width for baking. *>
 	float edge_width;
+	<* KTX2 encoding quality in `1..100`. *>
 	int ktx_quality;
+	<* True to merge non-instanced scene parts. *>
 	bool merge;
+	<* True to cull occluded flush faces. *>
 	bool cull_hidden;
+	<* True to apply glTF mesh quantization. *>
 	bool quantize;
+	<* True to batch flat-shaded parts sharing a material. *>
 	bool batch_flat;
+	<* True to include flat `pbr()` materials when baking. *>
 	bool bake_flat;
+	<* Material names restricted for baking (empty bakes all eligible). *>
 	List {String} bake_materials;
+	<* True to pack baked materials into one shared texture atlas. *>
 	bool single_atlas;
+	<* True when `--textures` was explicitly specified. *>
 	bool textures_explicit;
+	<* Optional global preset shader override. *>
 	tex::TexProgram override_prog;
+	<* True when `override_prog` is initialized. *>
 	bool has_override;
+	<* Camera and viewport options for preview rendering. *>
 	preview::PreviewOptions preview_opts;
 }
 
-fn void ScriptCmdOpts.init(&self, ScriptCmdMode mode)
+<*
+ Initialize `self` with mode-specific defaults (`BAKE` defaults `bake_res` to `DEFAULT_BAKE_RES`).
+
+ @param [&out] self : "Options struct to initialize"
+ @param mode : "Subcommand mode"
+ @param [&inout] allocator : "Allocator for option lists and preset override"
+*>
+fn void ScriptCmdOpts.init(&self, ScriptCmdMode mode, Allocator allocator = mem)
 {
 	*self = {
+		.allocator = allocator,
 		.channel_str = "shaded",
 		.bake_res = mode == BAKE ? tex::DEFAULT_BAKE_RES : 0,
 		.ao_samples = 32,
@@ -374,10 +442,15 @@ fn void ScriptCmdOpts.init(&self, ScriptCmdMode mode)
 		.ktx_quality = 90,
 		.preview_opts = { .anim_frames = 8 },
 	};
-	self.previews.init(mem);
-	self.bake_materials.init(mem);
+	self.previews.init(allocator);
+	self.bake_materials.init(allocator);
 }
 
+<*
+ Release option lists and optional override shader owned by `self`.
+
+ @param [&inout] self : "Options struct to free"
+*>
 fn void ScriptCmdOpts.free(&self)
 {
 	self.previews.free();
@@ -389,12 +462,25 @@ fn void ScriptCmdOpts.free(&self)
 	}
 }
 
+<*
+ Parse CLI arguments for `eval`, `build`, `export`, or `bake` into `opts`.
+
+ @param [in] cmd : "Subcommand name for diagnostics"
+ @param [in] sub_args : "CLI arguments following the subcommand"
+ @param mode : "Subcommand mode"
+ @param [&inout] opts : "Initialized options struct populated on success"
+ @param [inout] err_out : "Optional buffer receiving the error message instead of stderr"
+
+ @return "`RUN` when execution should proceed, or `SHOW_HELP` on `-h`/`--help`"
+ @return? CLI_BAD_ARGS
+*>
 fn CliAction? parse_script_cmd_args(
 	String cmd,
 	String[] sub_args,
 	ScriptCmdMode mode,
-	ScriptCmdOpts* opts
-) @local => @pool()
+	ScriptCmdOpts* opts,
+	DString* err_out = null
+) => @pool()
 {
 	String view_str = "quad";
 	String collider_str = "none";
@@ -409,52 +495,52 @@ fn CliAction? parse_script_cmd_args(
 		{
 			case "-h":
 			case "--help":
-				print_usage();
 				return SHOW_HELP;
+			case "-o":
 			case "--out":
-				opts.out_path = take_flag_value(sub_args, &i, "--out")!;
+				opts.out_path = take_flag_value(sub_args, &i, arg, err_out)!;
 			case "--preview":
-				String val = take_flag_value(sub_args, &i, "--preview")!;
-				opts.previews.push(parse_preview_spec(val)!);
+				String val = take_flag_value(sub_args, &i, "--preview", err_out)!;
+				opts.previews.push(parse_preview_spec(val, err_out)!);
 			case "--ref":
-				opts.ref_path = take_flag_value(sub_args, &i, "--ref")!;
+				opts.ref_path = take_flag_value(sub_args, &i, "--ref", err_out)!;
 			case "--view":
-				view_str = take_flag_value(sub_args, &i, "--view")!;
+				view_str = take_flag_value(sub_args, &i, "--view", err_out)!;
 				has_explicit_view = true;
 			case "--time":
-				String val = take_flag_value(sub_args, &i, "--time")!;
-				opts.preview_opts.anim_time = parse_double_opt(val, "time", -double::max, double::max, "a finite number")!;
+				String val = take_flag_value(sub_args, &i, "--time", err_out)!;
+				opts.preview_opts.anim_time = parse_double_opt(val, "time", -double::max, double::max, "a finite number", err_out: err_out)!;
 				opts.preview_opts.has_anim_time = true;
 			case "--anim-frames":
-				String val = take_flag_value(sub_args, &i, "--anim-frames")!;
-				opts.preview_opts.anim_frames = (uint)parse_int_opt(val, "anim-frames", 2, 16, "an integer in 2..16")!;
+				String val = take_flag_value(sub_args, &i, "--anim-frames", err_out)!;
+				opts.preview_opts.anim_frames = (uint)parse_int_opt(val, "anim-frames", 2, 16, "an integer in 2..16", err_out)!;
 			case "--cam-yaw":
-				String val = take_flag_value(sub_args, &i, "--cam-yaw")!;
-				opts.preview_opts.cam_yaw_deg = parse_float_opt(val, "cam-yaw", -float::max, float::max, "a finite number")!;
+				String val = take_flag_value(sub_args, &i, "--cam-yaw", err_out)!;
+				opts.preview_opts.cam_yaw_deg = parse_float_opt(val, "cam-yaw", -float::max, float::max, "a finite number", err_out: err_out)!;
 				opts.preview_opts.has_cam_yaw = true;
 			case "--cam-pitch":
-				String val = take_flag_value(sub_args, &i, "--cam-pitch")!;
-				opts.preview_opts.cam_pitch_deg = parse_float_opt(val, "cam-pitch", -float::max, float::max, "a finite number")!;
+				String val = take_flag_value(sub_args, &i, "--cam-pitch", err_out)!;
+				opts.preview_opts.cam_pitch_deg = parse_float_opt(val, "cam-pitch", -float::max, float::max, "a finite number", err_out: err_out)!;
 				opts.preview_opts.has_cam_pitch = true;
 			case "--cam-zoom":
-				String val = take_flag_value(sub_args, &i, "--cam-zoom")!;
-				opts.preview_opts.cam_zoom = parse_float_opt(val, "cam-zoom", 0.0f, float::max, "a positive number", exclusive_min: true)!;
+				String val = take_flag_value(sub_args, &i, "--cam-zoom", err_out)!;
+				opts.preview_opts.cam_zoom = parse_float_opt(val, "cam-zoom", 0.0f, float::max, "a positive number", exclusive_min: true, err_out: err_out)!;
 			case "--cam-dist":
-				String val = take_flag_value(sub_args, &i, "--cam-dist")!;
-				opts.preview_opts.cam_dist = parse_float_opt(val, "cam-dist", 0.0f, float::max, "a positive number", exclusive_min: true)!;
+				String val = take_flag_value(sub_args, &i, "--cam-dist", err_out)!;
+				opts.preview_opts.cam_dist = parse_float_opt(val, "cam-dist", 0.0f, float::max, "a positive number", exclusive_min: true, err_out: err_out)!;
 			case "--cam-pos":
-				String val = take_flag_value(sub_args, &i, "--cam-pos")!;
+				String val = take_flag_value(sub_args, &i, "--cam-pos", err_out)!;
 				if (!preview::parse_vec3f_csv(val, &opts.preview_opts.cam_pos))
 				{
-					io::eprintfn("error: invalid cam-pos '%s' (expected 'x,y,z')", val);
+					cli_error(err_out, "error: invalid cam-pos '%s' (expected 'x,y,z')", val);
 					return CLI_BAD_ARGS~;
 				}
 				opts.preview_opts.has_cam_pos = true;
 			case "--cam-target":
-				String val = take_flag_value(sub_args, &i, "--cam-target")!;
+				String val = take_flag_value(sub_args, &i, "--cam-target", err_out)!;
 				if (!preview::parse_vec3f_csv(val, &opts.preview_opts.cam_target))
 				{
-					io::eprintfn("error: invalid cam-target '%s' (expected 'x,y,z')", val);
+					cli_error(err_out, "error: invalid cam-target '%s' (expected 'x,y,z')", val);
 					return CLI_BAD_ARGS~;
 				}
 				opts.preview_opts.has_cam_target = true;
@@ -465,25 +551,25 @@ fn CliAction? parse_script_cmd_args(
 				opts.preview_opts.has_proj_override = true;
 				opts.preview_opts.cam_perspective = true;
 			case "--fov":
-				String val = take_flag_value(sub_args, &i, "--fov")!;
+				String val = take_flag_value(sub_args, &i, "--fov", err_out)!;
 				opts.preview_opts.cam_fov_deg = parse_float_opt(
 					val, "fov", 0.0f, 180.0f, "degrees in (0, 180)",
-					exclusive_min: true, exclusive_max: true
+					exclusive_min: true, exclusive_max: true, err_out: err_out
 				)!;
 			case "--focus":
-				String val = take_flag_value(sub_args, &i, "--focus")!;
+				String val = take_flag_value(sub_args, &i, "--focus", err_out)!;
 				if (val.len == 0)
 				{
-					io::eprintfn("error: focus target cannot be empty");
+					cli_error(err_out, "error: focus target cannot be empty");
 					return CLI_BAD_ARGS~;
 				}
 				opts.preview_opts.focus = val;
 			case "--width":
-				String val = take_flag_value(sub_args, &i, "--width")!;
-				opts.preview_opts.width = (uint)parse_int_opt(val, "width", 1, int::max, "a positive integer")!;
+				String val = take_flag_value(sub_args, &i, "--width", err_out)!;
+				opts.preview_opts.width = (uint)parse_int_opt(val, "width", 1, int::max, "a positive integer", err_out)!;
 			case "--height":
-				String val = take_flag_value(sub_args, &i, "--height")!;
-				opts.preview_opts.height = (uint)parse_int_opt(val, "height", 1, int::max, "a positive integer")!;
+				String val = take_flag_value(sub_args, &i, "--height", err_out)!;
+				opts.preview_opts.height = (uint)parse_int_opt(val, "height", 1, int::max, "a positive integer", err_out)!;
 			case "--wireframe":
 				opts.preview_opts.wireframe = true;
 			case "--merge":
@@ -497,60 +583,74 @@ fn CliAction? parse_script_cmd_args(
 			case "--atlas":
 				opts.single_atlas = true;
 			case "--lods":
-				String val = take_flag_value(sub_args, &i, "--lods")!;
+				String val = take_flag_value(sub_args, &i, "--lods", err_out)!;
 				opts.lods = (uint)parse_int_opt(
 					val, "lods", 1, (int)tex::MAX_LOD_LEVELS,
-					string::tformat("an integer in 1..%d", tex::MAX_LOD_LEVELS)
+					string::tformat("an integer in 1..%d", tex::MAX_LOD_LEVELS),
+					err_out
 				)!;
 			case "--lod-ratio":
-				String val = take_flag_value(sub_args, &i, "--lod-ratio")!;
+				String val = take_flag_value(sub_args, &i, "--lod-ratio", err_out)!;
 				opts.lod_ratio = parse_double_opt(
 					val, "lod-ratio", tex::MIN_LOD_RATIO, tex::MAX_LOD_RATIO,
-					string::tformat("a number in %.2f..%.2f", tex::MIN_LOD_RATIO, tex::MAX_LOD_RATIO)
+					string::tformat("a number in %.2f..%.2f", tex::MIN_LOD_RATIO, tex::MAX_LOD_RATIO),
+					err_out: err_out
 				)!;
 			case "--part":
-				opts.part_name = take_flag_value(sub_args, &i, "--part")!;
+				opts.part_name = take_flag_value(sub_args, &i, "--part", err_out)!;
 			case "--bake":
+				if (i + 1 < sub_args.len
+					&& !is_cli_flag_token(sub_args[i + 1])
+					&& !(opts.input_path.len == 0 && sub_args[i + 1].ends_with(".kiln")))
+				{
+					String val = take_flag_value(sub_args, &i, "--bake", err_out)!;
+					opts.bake_res = (uint)parse_int_opt(val, "bake resolution", 1, int::max, "a positive integer", err_out)!;
+				}
+				else if (opts.bake_res == 0)
+				{
+					// Bare `--bake` defaults to 512 without clobbering an earlier `--res`.
+					opts.bake_res = tex::DEFAULT_BAKE_RES;
+				}
 			case "--res":
-				String val = take_flag_value(sub_args, &i, arg)!;
-				opts.bake_res = (uint)parse_int_opt(val, "bake resolution", 1, int::max, "a positive integer")!;
+				String val = take_flag_value(sub_args, &i, arg, err_out)!;
+				opts.bake_res = (uint)parse_int_opt(val, "bake resolution", 1, int::max, "a positive integer", err_out)!;
 			case "--bake-flat":
 				opts.bake_flat = true;
 			case "--material":
-				String val = take_flag_value(sub_args, &i, "--material")!;
+				String val = take_flag_value(sub_args, &i, "--material", err_out)!;
 				if (val.len == 0)
 				{
-					io::eprintfn("error: --material NAME cannot be empty");
+					cli_error(err_out, "error: --material NAME cannot be empty");
 					return CLI_BAD_ARGS~;
 				}
 				opts.bake_materials.push(val);
 			case "--ao-samples":
-				String val = take_flag_value(sub_args, &i, "--ao-samples")!;
-				opts.ao_samples = parse_int_opt(val, "ao-samples", 0, int::max, "a non-negative integer")!;
+				String val = take_flag_value(sub_args, &i, "--ao-samples", err_out)!;
+				opts.ao_samples = parse_int_opt(val, "ao-samples", 0, int::max, "a non-negative integer", err_out)!;
 			case "--ao-in-albedo":
-				String val = take_flag_value(sub_args, &i, "--ao-in-albedo")!;
-				opts.ao_in_albedo = parse_float_opt(val, "ao-in-albedo", 0.0f, 1.0f, "a number in 0..1")!;
+				String val = take_flag_value(sub_args, &i, "--ao-in-albedo", err_out)!;
+				opts.ao_in_albedo = parse_float_opt(val, "ao-in-albedo", 0.0f, 1.0f, "a number in 0..1", err_out: err_out)!;
 			case "--edge-width":
-				String val = take_flag_value(sub_args, &i, "--edge-width")!;
-				opts.edge_width = parse_float_opt(val, "edge-width", 0.0f, float::max, "a non-negative number")!;
+				String val = take_flag_value(sub_args, &i, "--edge-width", err_out)!;
+				opts.edge_width = parse_float_opt(val, "edge-width", 0.0f, float::max, "a non-negative number", err_out: err_out)!;
 			case "--channel":
-				opts.channel_str = take_flag_value(sub_args, &i, "--channel")!;
+				opts.channel_str = take_flag_value(sub_args, &i, "--channel", err_out)!;
 			case "--maps-dir":
-				opts.maps_dir = take_flag_value(sub_args, &i, "--maps-dir")!;
+				opts.maps_dir = take_flag_value(sub_args, &i, "--maps-dir", err_out)!;
 			case "--preset":
-				preset_name = take_flag_value(sub_args, &i, "--preset")!;
+				preset_name = take_flag_value(sub_args, &i, "--preset", err_out)!;
 			case "--collider":
-				collider_str = take_flag_value(sub_args, &i, "--collider")!;
+				collider_str = take_flag_value(sub_args, &i, "--collider", err_out)!;
 			case "--textures":
-				textures_str = take_flag_value(sub_args, &i, "--textures")!;
+				textures_str = take_flag_value(sub_args, &i, "--textures", err_out)!;
 				opts.textures_explicit = true;
 			case "--ktx-quality":
-				String val = take_flag_value(sub_args, &i, "--ktx-quality")!;
-				opts.ktx_quality = parse_int_opt(val, "ktx-quality", 1, 100, "an integer in 1..100")!;
+				String val = take_flag_value(sub_args, &i, "--ktx-quality", err_out)!;
+				opts.ktx_quality = parse_int_opt(val, "ktx-quality", 1, 100, "an integer in 1..100", err_out)!;
 			default:
 				if (arg.starts_with("-"))
 				{
-					io::eprintfn("error: unknown option for %s: '%s'", cmd, arg);
+					cli_error(err_out, "error: unknown option for %s: '%s'", cmd, arg);
 					return CLI_BAD_ARGS~;
 				}
 				if (opts.input_path.len == 0)
@@ -559,7 +659,7 @@ fn CliAction? parse_script_cmd_args(
 				}
 				else
 				{
-					io::eprintfn("error: unexpected extra argument '%s'", arg);
+					cli_error(err_out, "error: unexpected extra argument '%s'", arg);
 					return CLI_BAD_ARGS~;
 				}
 		}
@@ -567,17 +667,17 @@ fn CliAction? parse_script_cmd_args(
 
 	if (opts.input_path.len == 0)
 	{
-		io::eprintfn("error: %s requires a <file.kiln> path", cmd);
+		cli_error(err_out, "error: %s requires a <file.kiln> path", cmd);
 		return CLI_BAD_ARGS~;
 	}
 	if (mode == EXPORT && opts.out_path.len == 0)
 	{
-		io::eprintfn("error: export requires --out <out.glb>");
+		cli_error(err_out, "error: export requires -o, --out <out.glb>");
 		return CLI_BAD_ARGS~;
 	}
 	if (mode == BAKE && opts.out_path.len == 0 && opts.previews.len() == 0 && opts.maps_dir.len == 0)
 	{
-		io::eprintfn("error: bake requires at least one of --out <out.glb>, --preview <[view:]out.png>, or --maps-dir <dir>");
+		cli_error(err_out, "error: bake requires at least one of -o, --out <out.glb>, --preview <[view:]out.png>, or --maps-dir <dir>");
 		return CLI_BAD_ARGS~;
 	}
 
@@ -589,7 +689,7 @@ fn CliAction? parse_script_cmd_args(
 	PreviewView? view = preview::parse_view(view_str);
 	if (catch view)
 	{
-		io::eprintfn("error: invalid view '%s' (expected quad, iso, front, back, right, left, top, ring, or strip)", view_str);
+		cli_error(err_out, "error: invalid view '%s' (expected quad, iso, front, back, right, left, top, ring, or strip)", view_str);
 		return CLI_BAD_ARGS~;
 	}
 	foreach (&spec : opts.previews)
@@ -600,7 +700,7 @@ fn CliAction? parse_script_cmd_args(
 	PreviewChannel? channel = preview::parse_channel(opts.channel_str);
 	if (catch channel)
 	{
-		io::eprintfn("error: invalid channel '%s' (expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, or thickness)", opts.channel_str);
+		cli_error(err_out, "error: invalid channel '%s' (expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, or thickness)", opts.channel_str);
 		return CLI_BAD_ARGS~;
 	}
 	opts.preview_opts.channel = channel;
@@ -608,7 +708,7 @@ fn CliAction? parse_script_cmd_args(
 	mesh::ColliderMode? collider_mode = mesh::parse_collider_mode(collider_str);
 	if (catch collider_mode)
 	{
-		io::eprintfn("error: invalid collider '%s' (expected none, box, sphere, capsule, convex, quickhull, or mesh)", collider_str);
+		cli_error(err_out, "error: invalid collider '%s' (expected none, box, sphere, capsule, convex, quickhull, or mesh)", collider_str);
 		return CLI_BAD_ARGS~;
 	}
 	opts.collider_mode = collider_mode;
@@ -616,7 +716,7 @@ fn CliAction? parse_script_cmd_args(
 	glb::TextureFormat? tex_format = glb::parse_texture_format(textures_str);
 	if (catch tex_format)
 	{
-		io::eprintfn("error: invalid textures format '%s' (expected png, ktx2, uastc, or etc1s)", textures_str);
+		cli_error(err_out, "error: invalid textures format '%s' (expected png, ktx2, uastc, or etc1s)", textures_str);
 		return CLI_BAD_ARGS~;
 	}
 	opts.tex_format = tex_format;
@@ -626,10 +726,10 @@ fn CliAction? parse_script_cmd_args(
 		tex::PresetKind? pk = tex::parse_preset(preset_name);
 		if (catch pk)
 		{
-			io::eprintfn("error: unknown preset '%s' (run `kiln presets` to list available presets)", preset_name);
+			cli_error(err_out, "error: unknown preset '%s' (run `kiln presets` to list available presets)", preset_name);
 			return CLI_BAD_ARGS~;
 		}
-		opts.override_prog = tex::tex_program_from_preset(tex::default_preset_params(pk), mem);
+		opts.override_prog = tex::tex_program_from_preset(tex::default_preset_params(pk), opts.allocator);
 		opts.has_override = true;
 	}
 
@@ -901,7 +1001,11 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode, String 
 
 	CliAction? action = parse_script_cmd_args(cmd, sub_args, mode, &opts);
 	if (catch action) return 1;
-	if (action == SHOW_HELP) return 0;
+	if (action == SHOW_HELP)
+	{
+		print_usage();
+		return 0;
+	}
 
 	lang::Evaluator ev;
 	init_evaluator_with_exe_fallback(&ev, argv0);

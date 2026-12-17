@@ -19,6 +19,9 @@ excuse INVALID_UV_ARGS;
 <* Returned when automatic UV unwrapping or atlas packing cannot produce a valid layout. *>
 excuse UV_UNWRAP_FAILED;
 
+<* Returned when a UV operation requires existing per-corner UVs on a non-empty mesh. *>
+excuse UV_MISSING;
+
 <* Parametric UV projection mode for `op_uv_project`. *>
 enum UvProjection : char
 {
@@ -2331,6 +2334,286 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 	{
 		foreach (&uv : m.uvs) uv.y = -uv.y;
 	}
+}
+
+fn long uv_quantize_mm(double v) @local @inline
+{
+	if (!math::is_finite(v)) return 0;
+	double scaled = math::round(v * 1000.0);
+	if (scaled > 9e18) return (long)9e18;
+	if (scaled < -9e18) return -(long)9e18;
+	return (long)scaled;
+}
+
+fn double uv_hash_unit(ulong state, ulong stream_idx) @local @inline
+{
+	ulong h = kmath::splitmix64(state ^ kmath::splitmix64(stream_idx + 1));
+	return (double)(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+fn void uv_jitter_island(
+	PolyMesh* m,
+	sz[] island_faces,
+	double offset,
+	double rot_deg,
+	double rot_step_deg,
+	double scale_var,
+	uint seed,
+	bool flip_u,
+	bool flip_v,
+	sz[] vert_stamp,
+	sz stamp_id,
+	HashMap {ulong, uint}* key_counts) @local
+{
+	Vec3d pos_sum = { 0.0, 0.0, 0.0 };
+	sz unique_verts = 0;
+	double sum_u = 0.0;
+	double sum_v = 0.0;
+	sz corner_total = 0;
+	sz vert_count = m.verts.len();
+
+	foreach (fi : island_faces)
+	{
+		Face f = m.faces[fi];
+		for (sz ci = 0; ci < f.count; ci++)
+		{
+			sz slot = f.start + ci;
+			uint vi = m.face_verts[slot];
+			if ((sz)vi < vert_count && vert_stamp[vi] != stamp_id)
+			{
+				vert_stamp[vi] = stamp_id;
+				pos_sum += m.verts[vi];
+				unique_verts++;
+			}
+			Vec2f uv = m.uvs[slot];
+			sum_u += (double)uv.x;
+			sum_v += (double)uv.y;
+			corner_total++;
+		}
+	}
+	if (corner_total == 0) return;
+
+	Vec3d centroid = unique_verts > 0 ? pos_sum / (double)unique_verts : (Vec3d){ 0.0, 0.0, 0.0 };
+	double cu = sum_u / (double)corner_total;
+	double cv = sum_v / (double)corner_total;
+
+	// Quantized 3D centroid + topology counts keep jitter invariant to island ordering when distinct.
+	long qx = uv_quantize_mm(centroid.x);
+	long qy = uv_quantize_mm(centroid.y);
+	long qz = uv_quantize_mm(centroid.z);
+	ulong key = kmath::splitmix64((ulong)qx);
+	key = kmath::splitmix64(key ^ (ulong)qy);
+	key = kmath::splitmix64(key ^ (ulong)qz);
+	key = kmath::splitmix64(key ^ (ulong)unique_verts);
+	key = kmath::splitmix64(key ^ (ulong)island_faces.len);
+
+	uint dup_idx = (*key_counts)[key] ?? 0;
+	(*key_counts)[key] = dup_idx + 1;
+
+	ulong seed_mix = kmath::splitmix64(((ulong)seed << 32) | (ulong)dup_idx);
+	ulong rng_state = kmath::splitmix64(key ^ seed_mix);
+
+	double du = offset > 0.0 ? offset * uv_hash_unit(rng_state, 0) : 0.0;
+	double dv = offset > 0.0 ? offset * uv_hash_unit(rng_state, 1) : 0.0;
+
+	double ang_deg = 0.0;
+	double r_rot = uv_hash_unit(rng_state, 2);
+	if (rot_step_deg > 0.0)
+	{
+		if (rot_deg > 0.0)
+		{
+			double ratio = rot_deg / rot_step_deg;
+			long max_k = ratio > 1e12 ? (long)1e12 : (long)math::floor(ratio + 1e-9);
+			long count = 2 * max_k + 1;
+			long idx = (long)math::floor(r_rot * (double)count);
+			if (idx >= count) idx = count - 1;
+			ang_deg = (double)(idx - max_k) * rot_step_deg;
+		}
+		else
+		{
+			double ratio = 360.0 / rot_step_deg;
+			long n_steps = ratio > 1e12 ? (long)1e12 : (long)math::ceil(ratio - 1e-9);
+			if (n_steps < 1) n_steps = 1;
+			long idx = (long)math::floor(r_rot * (double)n_steps);
+			if (idx >= n_steps) idx = n_steps - 1;
+			ang_deg = (double)idx * rot_step_deg;
+		}
+	}
+	else if (rot_deg > 0.0)
+	{
+		ang_deg = (r_rot * 2.0 - 1.0) * rot_deg;
+	}
+
+	double sc = scale_var > 0.0
+		? (1.0 - scale_var) + uv_hash_unit(rng_state, 3) * (2.0 * scale_var)
+		: 1.0;
+	double sx = (flip_u && uv_hash_unit(rng_state, 4) >= 0.5) ? -sc : sc;
+	double sy = (flip_v && uv_hash_unit(rng_state, 5) >= 0.5) ? -sc : sc;
+
+	if (du == 0.0 && dv == 0.0 && ang_deg == 0.0 && sx == 1.0 && sy == 1.0) return;
+
+	double rad = kmath::deg_to_rad(ang_deg);
+	double ca = math::cos(rad);
+	double sa = math::sin(rad);
+	if (math::abs(ca) < 1e-14) ca = 0.0;
+	if (math::abs(sa) < 1e-14) sa = 0.0;
+	if (math::abs(ca - 1.0) < 1e-14) ca = 1.0;
+	if (math::abs(ca + 1.0) < 1e-14) ca = -1.0;
+	if (math::abs(sa - 1.0) < 1e-14) sa = 1.0;
+	if (math::abs(sa + 1.0) < 1e-14) sa = -1.0;
+
+	foreach (fi : island_faces)
+	{
+		Face f = m.faces[fi];
+		for (sz ci = 0; ci < f.count; ci++)
+		{
+			sz slot = f.start + ci;
+			Vec2f uv = m.uvs[slot];
+			double x = ((double)uv.x - cu) * sx;
+			double y = ((double)uv.y - cv) * sy;
+			double rx = x * ca - y * sa;
+			double ry = x * sa + y * ca;
+			m.uvs[slot] = { (float)(rx + cu + du), (float)(ry + cv + dv) };
+		}
+	}
+}
+
+<*
+ Deterministically offset, rotate, scale, and flip per-island UVs on `m` in place so one
+ tileable material varies organically across disconnected modular pieces (cobbles, bricks, planks).
+
+ Connected islands are vertex-connected components of active faces (`sel`, or all faces when
+ `sel == null`), seeded from each island's quantized 3D centroid, topology counts, and `seed`.
+
+ @param [&inout] m : "Target mesh with existing per-corner UVs (`m.has_uvs()`)"
+ @param offset : "Maximum UV translation in `[0, offset)` along U and V (`>= 0`, finite)"
+ @param rot_deg : "Maximum rotation range in degrees around each island's UV centroid (`>= 0`, finite)"
+ @param rot_step_deg : "Optional discrete angle snap increment in degrees (`>= 0`, finite; `0` = continuous)"
+ @param scale_var : "Relative scale jitter range `[1 - scale_var, 1 + scale_var]` (`[0, 1)`, finite)"
+ @param seed : "Deterministic RNG seed"
+ @param flip_u : "Randomly mirror U around each island's UV centroid with 50% probability"
+ @param flip_v : "Randomly mirror V around each island's UV centroid with 50% probability"
+ @param [in] sel : "Optional face selector filtering which faces participate (`null` = all faces)"
+
+ @return? INVALID_UV_ARGS, UV_MISSING
+*>
+fn void? op_uv_jitter(
+	PolyMesh* m,
+	double offset = 1.0,
+	double rot_deg = 0.0,
+	double rot_step_deg = 0.0,
+	double scale_var = 0.0,
+	uint seed = 0,
+	bool flip_u = false,
+	bool flip_v = false,
+	FaceSelector* sel = null) => @pool()
+{
+	if (!math::is_finite(offset) || offset < 0.0) return INVALID_UV_ARGS~;
+	if (!math::is_finite(rot_deg) || rot_deg < 0.0) return INVALID_UV_ARGS~;
+	if (!math::is_finite(rot_step_deg) || rot_step_deg < 0.0) return INVALID_UV_ARGS~;
+	if (!math::is_finite(scale_var) || scale_var < 0.0 || scale_var >= 1.0) return INVALID_UV_ARGS~;
+
+	sz face_count = m.faces.len();
+	sz vert_count = m.verts.len();
+	sz total_corners = m.face_verts.len();
+	if (face_count == 0 || vert_count == 0 || total_corners == 0) return;
+
+	if (!m.has_uvs()) return UV_MISSING~;
+
+	bool[] active = alloc::new_array(tmem, bool, face_count);
+	sz active_count = 0;
+	if (sel == null || sel.kind == ALL)
+	{
+		for (sz fi = 0; fi < face_count; fi++)
+		{
+			if (m.faces[fi].count >= 3)
+			{
+				active[fi] = true;
+				active_count++;
+			}
+		}
+	}
+	else
+	{
+		List {sz} matched = select_faces(m, *sel, tmem);
+		foreach (fi : matched)
+		{
+			if (m.faces[fi].count >= 3 && !active[fi])
+			{
+				active[fi] = true;
+				active_count++;
+			}
+		}
+	}
+	if (active_count == 0) return;
+
+	// Build vertex-to-active-face incidence chains once for O(V + F + corners) island traversal.
+	sz[] vert_head = alloc::new_array(tmem, sz, vert_count);
+	foreach (&h : vert_head) *h = -1;
+	sz[] corner_next = alloc::new_array(tmem, sz, total_corners);
+	sz[] corner_face = alloc::new_array(tmem, sz, total_corners);
+
+	for (sz fi = 0; fi < face_count; fi++)
+	{
+		if (!active[fi]) continue;
+		Face f = m.faces[fi];
+		for (sz ci = 0; ci < f.count; ci++)
+		{
+			sz slot = f.start + ci;
+			uint vi = m.face_verts[slot];
+			if ((sz)vi >= vert_count) continue;
+			corner_next[slot] = vert_head[vi];
+			corner_face[slot] = fi;
+			vert_head[vi] = slot;
+		}
+	}
+
+	bool[] visited = alloc::new_array(tmem, bool, face_count);
+	sz[] vert_stamp = alloc::new_array(tmem, sz, vert_count);
+	List {sz} queue;
+	queue.tinit(active_count);
+	HashMap {ulong, uint} key_counts;
+	key_counts.tinit(64);
+	sz stamp_id = 0;
+
+	for (sz start_fi = 0; start_fi < face_count; start_fi++)
+	{
+		if (!active[start_fi] || visited[start_fi]) continue;
+
+		visited[start_fi] = true;
+		queue.clear();
+		queue.push(start_fi);
+
+		for (sz qh = 0; qh < queue.len(); qh++)
+		{
+			sz cur = queue[qh];
+			uint[] loop = m.face_indices(cur);
+			foreach (vi : loop)
+			{
+				if ((sz)vi >= vert_count) continue;
+				sz head = vert_head[vi];
+				vert_head[vi] = -1;
+				for (sz c = head; c >= 0; c = corner_next[c])
+				{
+					sz nb = corner_face[c];
+					if (!visited[nb])
+					{
+						visited[nb] = true;
+						queue.push(nb);
+					}
+				}
+			}
+		}
+
+		stamp_id++;
+		uv_jitter_island(
+			m, queue.array_view(),
+			offset, rot_deg, rot_step_deg, scale_var,
+			seed, flip_u, flip_v,
+			vert_stamp, stamp_id, &key_counts);
+	}
+
+	m.uvs_auto = false;
 }
 
 <*

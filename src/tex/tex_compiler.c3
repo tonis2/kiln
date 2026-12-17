@@ -47,6 +47,7 @@ struct TexMaterialBinding
 const int MAX_TEX_MACRO_DEPTH @private = 16;
 const int MAX_TEX_REEMIT_DEPTH @private = 16;
 const int MAX_TEX_INFER_DEPTH @private = 16;
+const int MAX_TEX_CONST_EVAL_DEPTH @private = 32;
 
 enum TexSymKind : char @private
 {
@@ -224,6 +225,8 @@ struct TexCompiler @private
 	TexMacroBinding[] macros;
 	TexMaterialBinding[] materials;
 	DString* err_out;
+	List {String}* warnings_out;
+	Allocator warn_alloc;
 	String base_dir;
 	String sandbox_root;
 	List {TexExprOp}* cur_buf;
@@ -233,6 +236,8 @@ struct TexCompiler @private
 	sz cur_cstack;
 	List {TexSym} syms;
 	List {LoadedImageKey} loaded_images;
+	List {String} owned_strings;
+	List {String} pending_warnings;
 	sz sym_floor;
 	sz sym_limit;
 	uint next_sreg;
@@ -271,6 +276,25 @@ fn void TexCompiler.free_loaded_images(&self)
 		if (k.resolved_path.len > 0) alloc::free(self.prog.allocator, k.resolved_path);
 	}
 	self.loaded_images.free();
+}
+
+fn void TexCompiler.free_owned_strings(&self)
+{
+	foreach (s : self.owned_strings)
+	{
+		if (s.len > 0) alloc::free(self.prog.allocator, s);
+	}
+	self.owned_strings.free();
+}
+
+fn void TexCompiler.free_pending_warnings(&self)
+{
+	if (self.warnings_out == null) return;
+	foreach (w : self.pending_warnings)
+	{
+		if (w.ptr != null) alloc::free(self.warn_alloc, w);
+	}
+	self.pending_warnings.free();
 }
 
 // --- Error, stack, scope, and code-buffer helpers ---
@@ -682,45 +706,260 @@ fn void TexCompiler.set_prog_double_sided(&self, uint dst_mreg, bool val)
 	}
 }
 
-// --- Enum / string parsers ---
+// --- Enum / string parsers & compile-time constant evaluation ---
+
+enum ConstEvalKind : char @local
+{
+	CE_BOOL,
+	CE_NUM,
+	CE_STRING,
+}
+
+struct ConstEvalVal @local
+{
+	ConstEvalKind kind;
+	bool flag;
+	double num;
+	String str;
+}
+
+fn bool const_val_is_truthy(ConstEvalVal* v) @local @inline
+{
+	switch (v.kind)
+	{
+		case CE_BOOL:   return v.flag;
+		case CE_NUM:    return v.num != 0.0;
+		case CE_STRING: return v.str.len > 0;
+	}
+}
+
+fn String TexCompiler.concat_owned_string(&self, String a, String b)
+{
+	if (a.len == 0) return b;
+	if (b.len == 0) return a;
+	char[] buf = alloc::new_array(self.prog.allocator, char, a.len + b.len);
+	mem::copy(buf.ptr, a.ptr, a.len);
+	mem::copy(buf.ptr + a.len, b.ptr, b.len);
+	String joined = (String)buf;
+	self.owned_strings.push(joined);
+	return joined;
+}
+
+fn bool TexCompiler.try_eval_const_binary(&self, lang::Expr* e, ConstEvalVal* out, int depth)
+{
+	lang::BinaryOp op = e.binary.op;
+	if (op == AND || op == OR)
+	{
+		ConstEvalVal lhs;
+		if (!self.try_eval_const(e.binary.left, &lhs, depth + 1)) return false;
+		bool lt = const_val_is_truthy(&lhs);
+		if (op == AND && !lt)
+		{
+			*out = { .kind = CE_BOOL, .flag = false };
+			return true;
+		}
+		if (op == OR && lt)
+		{
+			*out = { .kind = CE_BOOL, .flag = true };
+			return true;
+		}
+		ConstEvalVal rhs;
+		if (!self.try_eval_const(e.binary.right, &rhs, depth + 1)) return false;
+		*out = { .kind = CE_BOOL, .flag = const_val_is_truthy(&rhs) };
+		return true;
+	}
+
+	ConstEvalVal lhs;
+	ConstEvalVal rhs;
+	if (!self.try_eval_const(e.binary.left, &lhs, depth + 1)) return false;
+	if (!self.try_eval_const(e.binary.right, &rhs, depth + 1)) return false;
+
+	switch (op)
+	{
+		case ADD:
+			if (lhs.kind == CE_STRING && rhs.kind == CE_STRING)
+			{
+				*out = { .kind = CE_STRING, .str = self.concat_owned_string(lhs.str, rhs.str) };
+				return true;
+			}
+			if (lhs.kind == CE_NUM && rhs.kind == CE_NUM)
+			{
+				double r = lhs.num + rhs.num;
+				if (!math::is_finite(r)) return false;
+				*out = { .kind = CE_NUM, .num = r };
+				return true;
+			}
+			return false;
+
+		case SUB:
+		case MUL:
+		case DIV:
+		case MOD:
+			if (lhs.kind != CE_NUM || rhs.kind != CE_NUM) return false;
+			double r = 0.0;
+			switch (op)
+			{
+				case SUB: r = lhs.num - rhs.num;
+				case MUL: r = lhs.num * rhs.num;
+				case DIV:
+					if (rhs.num == 0.0) return false;
+					r = lhs.num / rhs.num;
+				case MOD:
+					if (rhs.num == 0.0) return false;
+					double q = math::floor(lhs.num / rhs.num);
+					r = lhs.num - q * rhs.num;
+					if (r == 0.0) r = 0.0;
+				default:
+					return false;
+			}
+			if (!math::is_finite(r)) return false;
+			*out = { .kind = CE_NUM, .num = r };
+			return true;
+
+		case EQ:
+		case NE:
+			bool eq = false;
+			if (lhs.kind == CE_STRING && rhs.kind == CE_STRING)
+			{
+				eq = (lhs.str == rhs.str);
+			}
+			else if (lhs.kind != CE_STRING && rhs.kind != CE_STRING)
+			{
+				double ln = lhs.kind == CE_BOOL ? (lhs.flag ? 1.0 : 0.0) : lhs.num;
+				double rn = rhs.kind == CE_BOOL ? (rhs.flag ? 1.0 : 0.0) : rhs.num;
+				eq = (ln == rn);
+			}
+			*out = { .kind = CE_BOOL, .flag = (op == EQ) ? eq : !eq };
+			return true;
+
+		case LT:
+		case LE:
+		case GT:
+		case GE:
+			if (lhs.kind != CE_NUM || rhs.kind != CE_NUM) return false;
+			bool cmp = false;
+			switch (op)
+			{
+				case LT: cmp = lhs.num < rhs.num;
+				case LE: cmp = lhs.num <= rhs.num;
+				case GT: cmp = lhs.num > rhs.num;
+				case GE: cmp = lhs.num >= rhs.num;
+				default: break;
+			}
+			*out = { .kind = CE_BOOL, .flag = cmp };
+			return true;
+
+		case BIT_AND:
+		case AND:
+		case OR:
+			return false;
+	}
+}
+
+fn bool TexCompiler.try_eval_const(&self, lang::ExprId id, ConstEvalVal* out, int depth = 0)
+{
+	if (id == lang::NO_EXPR || depth >= MAX_TEX_CONST_EVAL_DEPTH) return false;
+	lang::Expr* e = self.ast.expr(id);
+
+	switch (e.kind)
+	{
+		case STRING:
+			*out = { .kind = CE_STRING, .str = e.text };
+			return true;
+
+		case NUMBER:
+			if (!math::is_finite(e.num)) return false;
+			*out = { .kind = CE_NUM, .num = e.num };
+			return true;
+
+		case BOOL:
+			*out = { .kind = CE_BOOL, .flag = e.flag };
+			return true;
+
+		case IDENT:
+			if (try sym = self.find_sym(e.name))
+			{
+				switch (sym.kind)
+				{
+					case SYM_STRING:
+						*out = { .kind = CE_STRING, .str = sym.str_val };
+						return true;
+					case SYM_SCALAR:
+						if (!sym.is_const || !math::is_finite(sym.const_scalar)) return false;
+						*out = { .kind = CE_NUM, .num = (double)sym.const_scalar };
+						return true;
+					case SYM_AST_REF:
+						if (sym.def_ast == null
+							|| sym.def_expr == lang::NO_EXPR
+							|| self.reemit_depth >= MAX_TEX_REEMIT_DEPTH)
+						{
+							return false;
+						}
+						TexScopeGuard g = self.push_scope(
+							sym.def_ast, sym.def_sym_floor, sym.def_sym_limit, sym.def_expr, count_reemit: true);
+						defer self.leave_sym_scope(g);
+						return self.try_eval_const(g.def_expr, out, depth + 1);
+					default:
+						return false;
+				}
+			}
+			if (e.name == "pi" || e.name == "PI")
+			{
+				*out = { .kind = CE_NUM, .num = math::PI };
+				return true;
+			}
+			if (try b = self.find_binding(e.name))
+			{
+				if (b.is_string)
+				{
+					*out = { .kind = CE_STRING, .str = b.str_val };
+					return true;
+				}
+				if (!is_shader_builtin_scalar_ident(e.name)
+					&& !b.is_color
+					&& b.tuple_len == 0
+					&& math::is_finite(b.scalar))
+				{
+					*out = { .kind = CE_NUM, .num = (double)b.scalar };
+					return true;
+				}
+			}
+			return false;
+
+		case UNARY:
+			ConstEvalVal op;
+			if (!self.try_eval_const(e.unary.operand, &op, depth + 1)) return false;
+			switch (e.unary.op)
+			{
+				case NEG:
+					if (op.kind != CE_NUM) return false;
+					*out = { .kind = CE_NUM, .num = -op.num };
+					return true;
+				case NOT:
+					*out = { .kind = CE_BOOL, .flag = !const_val_is_truthy(&op) };
+					return true;
+			}
+
+		case BINARY:
+			return self.try_eval_const_binary(e, out, depth);
+
+		case TERNARY:
+			ConstEvalVal cond_v;
+			if (!self.try_eval_const(e.ternary.cond, &cond_v, depth + 1)) return false;
+			lang::ExprId branch = const_val_is_truthy(&cond_v) ? e.ternary.then_expr : e.ternary.else_expr;
+			return self.try_eval_const(branch, out, depth + 1);
+
+		default:
+			return false;
+	}
+}
 
 fn bool TexCompiler.try_resolve_string_arg(&self, lang::ExprId id, String* out)
 {
-	lang::Expr* e = self.ast.expr(id);
-	if (e.kind == STRING)
-	{
-		*out = e.text;
-		return true;
-	}
-	if (e.kind != IDENT) return false;
-
-	if (try sym = self.find_sym(e.name))
-	{
-		if (sym.kind == SYM_STRING)
-		{
-			*out = sym.str_val;
-			return true;
-		}
-		if (sym.kind == SYM_AST_REF
-			&& sym.def_ast != null
-			&& sym.def_expr != lang::NO_EXPR
-			&& self.reemit_depth < MAX_TEX_REEMIT_DEPTH)
-		{
-			TexScopeGuard g = self.push_scope(
-				sym.def_ast, sym.def_sym_floor, sym.def_sym_limit, sym.def_expr, count_reemit: true);
-			defer self.leave_sym_scope(g);
-			return self.try_resolve_string_arg(g.def_expr, out);
-		}
-	}
-	if (try b = self.find_binding(e.name))
-	{
-		if (b.is_string)
-		{
-			*out = b.str_val;
-			return true;
-		}
-	}
-	return false;
+	ConstEvalVal v;
+	if (!self.try_eval_const(id, &v) || v.kind != CE_STRING) return false;
+	*out = v.str;
+	return true;
 }
 
 fn String? TexCompiler.resolve_string_arg(&self, lang::ExprId id, String what, bool allow_ident = false)
@@ -1261,9 +1500,21 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 	{
 		case NUMBER:
 		case BOOL:
-		case BINARY:
 		case FIELD:
 		case INDEX:
+			return TY_SCALAR;
+
+		case BINARY:
+			if (e.binary.op == ADD)
+			{
+				self.infer_depth++;
+				defer self.infer_depth--;
+				if (self.infer_expr_type(e.binary.left) == TY_STRING
+					&& self.infer_expr_type(e.binary.right) == TY_STRING)
+				{
+					return TY_STRING;
+				}
+			}
 			return TY_SCALAR;
 
 		case UNARY:
@@ -1284,7 +1535,13 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 		case TERNARY:
 			self.infer_depth++;
 			defer self.infer_depth--;
-			return self.infer_expr_type(e.ternary.then_expr) == TY_COLOR ? TY_COLOR : TY_SCALAR;
+			TexExprType then_ty = self.infer_expr_type(e.ternary.then_expr);
+			if (then_ty == TY_COLOR) return TY_COLOR;
+			if (then_ty == TY_STRING && self.infer_expr_type(e.ternary.else_expr) == TY_STRING)
+			{
+				return TY_STRING;
+			}
+			return TY_SCALAR;
 
 		case IDENT:
 			if (try sym = self.find_sym(e.name))
@@ -2055,6 +2312,8 @@ fn void? TexCompiler.expand_macro_as_material(
  @param [in] sandbox_root : "Optional sandbox directory restricting image file access"
  @param [in] macros : "Optional user or imported `def` macros expandable inside the material graph"
  @param [in] materials : "Optional existing scene materials reusable or blendable inside the graph"
+ @param [inout] warnings_out : "Optional list receiving non-fatal compiler warning strings"
+ @param [inout] warn_alloc : "Optional allocator owning pushed warning strings (defaults to `warnings_out.allocator` or `allocator`)"
  @require root >= 0 && (sz)root < ast.exprs.len() : "Root ExprId out of range"
 
  @return "Compiled `TexProgram`. Caller frees with `TexProgram.free()`"
@@ -2069,9 +2328,15 @@ fn TexProgram? compile_tex_program(
 	String base_dir = "",
 	String sandbox_root = "",
 	TexMacroBinding[] macros = {},
-	TexMaterialBinding[] materials = {})
+	TexMaterialBinding[] materials = {},
+	List {String}* warnings_out = null,
+	Allocator warn_alloc = null)
 {
 	if (err_out != null) err_out.clear();
+
+	Allocator eff_warn_alloc = warn_alloc != null
+		? warn_alloc
+		: (warnings_out != null && warnings_out.allocator != null ? warnings_out.allocator : allocator);
 
 	TexProgram prog;
 	prog.init(allocator);
@@ -2084,6 +2349,8 @@ fn TexProgram? compile_tex_program(
 		.macros = macros,
 		.materials = materials,
 		.err_out = err_out,
+		.warnings_out = warnings_out,
+		.warn_alloc = eff_warn_alloc,
 		.base_dir = base_dir,
 		.sandbox_root = sandbox_root,
 		.mreg_used = 1u, // reserve register 0 for final output
@@ -2092,7 +2359,16 @@ fn TexProgram? compile_tex_program(
 	defer compiler.syms.free();
 	compiler.loaded_images.init(allocator);
 	defer compiler.free_loaded_images();
+	compiler.owned_strings.init(allocator);
+	defer compiler.free_owned_strings();
+	if (warnings_out != null) compiler.pending_warnings.init(eff_warn_alloc);
+	defer compiler.free_pending_warnings();
 
 	compiler.compile_material_into(root, 0u)!;
+	if (warnings_out != null && compiler.pending_warnings.len() > 0)
+	{
+		foreach (w : compiler.pending_warnings) warnings_out.push(w);
+		compiler.pending_warnings.clear(); // ownership transferred to `warnings_out`
+	}
 	return prog;
 }

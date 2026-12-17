@@ -22,7 +22,7 @@ Statements end at newline/';'. Comments start with '#'.
 
 ## Pipe Chains
   crate = box(1,.6,.8) | bevel(all,.03,segs=2) | inset(top,.06,depth=-.03) | ground() | mat(wood)
-Leading '|' continues a pipe chain. Newlines ignored inside (...) and [...].
+Leading '|', '?', ':', '+' continue expressions across newlines (leading '-' starts a new statement). Newlines ignored inside (...) and [...].
 
 ## Lists & Comprehensions
   latches = [latch() | move(x,.58,.41) for x in [-.38,.38]] | merge()
@@ -211,15 +211,16 @@ glTF 2.0 PBR (sRGB colors; slot 0 is "default").
 material crate=pbr("#434f3a",rough=.46,metal=.18)|panel_lines(scale=3,width=.03,depth=.2)|layer(color="#b8c0c8",rough=.22,metal=.95,mask=edge_wear)|emissive("#0ff",strength=2.5,mask=smoothstep(.84,.92,by))
 
 ## Base Stages
-pbr(color,rough=,metal=,height=,bump=,normal=,normal_flip_y=,alpha=,ao=,emissive=,emissive_strength=,sheen=,sheen_rough=,
+pbr(color,rough=,metal=,height=,bump=,detail=,normal=,normal_flip_y=,normal_strength=1,alpha=,ao=,emissive=,emissive_strength=,sheen=,sheen_rough=,
   clearcoat=,clearcoat_rough=,clearcoat_bump=,anisotropy=,anisotropy_rot=,specular=,specular_color=,
-  transmission=,thickness=,attenuation_color=,attenuation_dist=,dispersion=,ior=1.5,unlit=false,double_sided=,seed=,flipbook=,flipbook_loop=,world_uv=,ktx="auto|uastc|etc1s")
+  transmission=,thickness=,attenuation_{color,dist}=,dispersion=,ior=1.5,unlit=false,double_sided=,seed=,flipbook=,flipbook_loop=,world_uv=,ktx="auto|uastc|etc1s")
 preset(name,color=,rust=,wear=,grime=,scratches=,scale=,seed=,world_uv=,ktx=) # see "presets"
 load_mat(path,albedo=,normal=,orm=,rough=,metal=,ao=,height=,emissive=,tint=,layer=0,mode="uv|triplanar",
   uv_scale=,uv_offset=,uv_rot=,world_uv=,normal_flip_y=,normal_strength=1,bump_distance=0,bump_strength=1,double_sided=,tileable=true,ktx=)
+# height= normals scale via normal_strength= (const bump= warns); paths accept vars/+/?:
 
 ## Stages (optional mask=expr)
-layer/coat(color=,rough=,metal=,height=,bump=,normal=,normal_flip_y=,alpha=,ao=,emissive=,sheen=,clearcoat=,anisotropy=,specular=,transmission=,thickness=,mask=)
+layer/coat(color=,rough=,metal=,height=,bump=,detail=,normal=,normal_flip_y=,normal_strength=,alpha=,ao=,emissive=,sheen=,clearcoat=,anisotropy=,specular=,transmission=,thickness=,mask=)
 bump(amount,mask=)|stripe(axis=by,pos=.5,width=.1,soft=.008,color=,rough=,metal=,bump=,emissive=,mask=)
 weave(scale=24,color_a=,color_b=,rough_a=,rough_b=,metal=,bump=,mask=)
 checker(scale=8,color_a=,color_b=,rough=,rough_b=,metal=,bump=,mask=)
@@ -245,7 +246,7 @@ Masks: mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0),mask_capsule(a=,b
 color("#rrggbb")|metallic(m)|roughness(r)|alpha(a)|sheen(c,r)|clearcoat(f,r)|anisotropy(s,rot)|specular(f,c)|transmission(t)|volume(th)|dispersion(d)|ior(n)|unlit(b)|double_sided(b)
 mesh|mat(crate,world_uv=true|s|(su,sv))|mat(preset("weathered_copper")|hex(scale=12))|color("#c32",faces=top)#auto_uv= alias
 
-## Bake: --bake skips flat pbr() (--bake-flat); tileable/flipbook share 1 mat; --material; --maps-dir follows --textures.`;
+## Bake: -o/--out; --bake [N]/--res N skips flat pbr() (--bake-flat); tileable/flipbook share 1 mat; --material; --maps-dir.`;
 
 const String SPEC_TEX_NODES @local =
 `# .kiln Tex-Graph Nodes
@@ -310,6 +311,7 @@ Primitives/builders emit 1UV=1m UVs; merge() backfills UVs; mat(...,world_uv=) p
 ## UV Operators
   mesh | unwrap(angle=45,margin=.01) # LSCM unwrap + skyline pack
   mesh | uv_project(mode="box",scale=1,axis=y,flip_v=false) # box|planar|cylindrical
+  mesh | uv_jitter(offset=1,rot=0,seed=0,rot_step=0,scale=0,flip=false,flip_u=false,flip_v=false,faces=all) # per-island UV jitter for tileables
   mesh | uv_weight(weight,faces=all) # per-face texel priority [0.1..8]
   atlas(parts=[],angle=45,margin=.01) # pack parts into shared [0,1]^2
   bake_from(high,distance=0,cage_offset=0,match_tags=true,maps="normal,ao,curvature") # bake_transfer
@@ -339,10 +341,10 @@ const String SPEC_EXPRESSIONS @local =
   Records: {k: v, "key": v}, {} (access r.k or r["key"])
 
 ## Precedence (lowest to highest)
-  1. Ternary:   cond ? a : b (right) | 2. Pipe: a | b (left, multiline '|')
-  3. OR:        ||, or               | 4. AND:  &&, and
-  5. Eq:        ==, !=               | 6. Cmp:  <, <=, >, >=
-  7. Add:       +, -                 | 8. Intersect: & (selectors)
+  1. Ternary:   cond ? a : b (right, multiline '?', ':') | 2. Pipe: a | b (left, multiline '|')
+  3. OR:        ||, or                                   | 4. AND:  &&, and
+  5. Eq:        ==, !=                                   | 6. Cmp:  <, <=, >, >=
+  7. Add:       +, - (multiline '+')                     | 8. Intersect: & (selectors)
   9. Mul:       *, /, %              | 10. Unary: -, !, not
  11. Postfix:   f(a, k=v), xs[i], obj.field (body.max.y, body.size)
 

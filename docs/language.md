@@ -59,9 +59,9 @@ See [`animations.md`](animations.md) for all animation presets, hierarchical `gr
 - Relative imports resolve from the current script directory (or CWD). When running with `--root DIR`, non-`std/` imports cannot contain `..` or escape the sandbox root.
 - Cyclic imports are detected and rejected cleanly.
 
-## Pipe Chains
+## Pipe Chains & Multiline Continuation
 
-The pipe operator `|` passes the left-hand value as the implicit first argument to the right-hand operation. A leading `|` on the next line continues the chain across blank lines and comments. Newlines are ignored freely inside `(...)`, `[...]`, and record literals `{...}`.
+The pipe operator `|` passes the left-hand value as the implicit first argument to the right-hand operation. At top level and inside `{ ... }` blocks, `|`, `?`, `:`, and binary `+` continue an expression across newlines, blank lines, and `#` comments — both when placed at the start of the next line and when followed by a newline. Newlines are also ignored freely inside `(...)`, `[...]`, and record literals `{...}`. A leading `-` on a new line starts a separate statement (unary negation), not binary subtraction.
 
 ```python
 crate = box(1.2, 0.6, 0.8)
@@ -69,6 +69,15 @@ crate = box(1.2, 0.6, 0.8)
   | inset(top, 0.06, depth=-0.025)
   | ground()
   | mat(steel)
+
+def make_parts(nc) {
+  v = (nc > 1)
+    ? box(1.0)
+    : cyl(0.5, 1.0)
+  parts = [v]
+    + [sphere(0.25) | move(0, 1.0, 0)]
+  parts | merge()
+}
 ```
 
 ## Literals, Tuples, Lists, Records & Comprehensions
@@ -126,13 +135,13 @@ ribs = [
 
 Operator precedence from lowest to highest:
 
-1. Ternary: `cond ? then_expr : else_expr` (right-associative)
-2. Pipe: `a | b` (left-associative)
+1. Ternary: `cond ? then_expr : else_expr` (right-associative; `?` and `:` continue across newlines)
+2. Pipe: `a | b` (left-associative; `|` continues across newlines)
 3. Logical OR: `||`, `or`
 4. Logical AND: `&&`, `and`
 5. Equality: `==`, `!=`
 6. Comparison: `<`, `<=`, `>`, `>=`
-7. Additive: `+`, `-`
+7. Additive: `+`, `-` (`+` continues across newlines; leading `-` on a new line is unary)
 8. Multiplicative: `*`, `/`, `%`
 9. Unary: `-`, `!`, `not`
 10. Postfix: `f(a, k=v)`, `xs[i]`, `obj.field`

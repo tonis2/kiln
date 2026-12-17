@@ -2,7 +2,7 @@
  Recursive-descent parser for the `.kiln` modeling language.
 
  Parses tokenized source directly into an arena-indexed `Program`. Supports
- multi-line pipe chains, newline-insensitive `(...)` / `[...]` groups,
+ multi-line `|`, `?`, `:`, and `+` continuations, newline-insensitive `(...)` / `[...]` groups,
  block-scoped `{ ... }` expressions, `{ key: value }` record literals,
  keyword arguments, tuples, and list comprehensions with optional `if` filters.
 *>
@@ -318,14 +318,33 @@ fn ExprId? Parser.parse_expr(&self)
 	return self.parse_ternary();
 }
 
+fn bool Parser.consume_continued(&self, TokenKind kind, Token* tok_out)
+{
+	// Skip newlines/comment-only lines only when the continuation token actually follows,
+	// preserving statement boundaries (and unary `-` on a new line) otherwise.
+	sz next_idx = self.pos;
+	while (self.tokens[next_idx].kind == NEWLINE) next_idx++;
+	if (self.tokens[next_idx].kind != kind) return false;
+
+	*tok_out = self.tokens[next_idx];
+	self.pos = next_idx + 1;
+	self.skip_newlines();
+	return true;
+}
+
 fn ExprId? Parser.parse_ternary(&self)
 {
 	ExprId cond = self.parse_pipe()!;
-	if (self.current().kind != QUESTION) return cond;
+	Token q;
+	if (!self.consume_continued(QUESTION, &q)) return cond;
 
-	Token q = self.advance();
 	ExprId then_expr = self.parse_expr()!;
-	self.expect(COLON, "Expected ':' in ternary expression")!;
+	Token colon;
+	if (!self.consume_continued(COLON, &colon))
+	{
+		self.fail_expected(self.current(), "Expected ':' in ternary expression");
+		return PARSE_ERROR~;
+	}
 	ExprId else_expr = self.parse_expr()!;
 	return self.prog.add_expr({
 		.kind = TERNARY,
@@ -337,17 +356,9 @@ fn ExprId? Parser.parse_ternary(&self)
 
 fn ExprId? Parser.parse_pipe_tail(&self, ExprId left)
 {
-	while (true)
+	Token pipe_tok;
+	while (self.consume_continued(PIPE, &pipe_tok))
 	{
-		// Multi-line pipe continuation: peek past any newlines (and skipped comment lines) for `|`.
-		sz next_idx = self.pos;
-		while (self.tokens[next_idx].kind == NEWLINE) next_idx++;
-		if (self.tokens[next_idx].kind != PIPE) break;
-
-		Token pipe_tok = self.tokens[next_idx];
-		self.pos = next_idx + 1;
-		self.skip_newlines();
-
 		ExprId right = self.parse_or()!;
 		left = self.prog.add_expr({
 			.kind = PIPE,
@@ -424,11 +435,26 @@ fn ExprId? Parser.parse_comparison(&self)
 fn ExprId? Parser.parse_additive(&self)
 {
 	ExprId left = self.parse_bit_and()!;
-	while (self.current().kind == PLUS || self.current().kind == MINUS)
+	while (true)
 	{
-		Token op = self.advance();
+		Token op;
+		BinaryOp bop;
+		if (self.current().kind == MINUS)
+		{
+			// Never look past newlines for `-`: a leading `-` on the next line is unary negation.
+			op = self.advance();
+			bop = SUB;
+		}
+		else if (self.consume_continued(PLUS, &op))
+		{
+			bop = ADD;
+		}
+		else
+		{
+			break;
+		}
 		ExprId right = self.parse_bit_and()!;
-		left = self.add_binary(op, op.kind == PLUS ? ADD : SUB, left, right);
+		left = self.add_binary(op, bop, left, right);
 	}
 	return left;
 }
