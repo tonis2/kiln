@@ -330,6 +330,7 @@ fn void test_bake_scene_flipbook_and_preserve_explicit_mesh_uvs()
 		mesh::PolyMesh billboard = mesh::prim_plane(1.0, 1.0, 1, 1, &tracker)!!;
 		billboard.transform(kmath::mat4d_translate({ 3.5, 4.5, 5.5 }));
 		billboard.uvs.clear();
+		billboard.uvs_auto = false;
 		billboard.uvs.push({ 0.10f, 0.20f });
 		billboard.uvs.push({ 0.85f, 0.20f });
 		billboard.uvs.push({ 0.85f, 0.90f });
@@ -340,6 +341,7 @@ fn void test_bake_scene_flipbook_and_preserve_explicit_mesh_uvs()
 		mesh::PolyMesh fx_quad = mesh::prim_plane(1.0, 1.0, 1, 1, &tracker)!!;
 		fx_quad.transform(kmath::mat4d_translate({ -2.0, 1.0, 3.0 }));
 		fx_quad.uvs.clear();
+		fx_quad.uvs_auto = false;
 		fx_quad.uvs.push({ 0.0f, 0.0f });
 		fx_quad.uvs.push({ 1.0f, 0.0f });
 		fx_quad.uvs.push({ 1.0f, 1.0f });
@@ -349,6 +351,8 @@ fn void test_bake_scene_flipbook_and_preserve_explicit_mesh_uvs()
 
 		// Also verify an untextured `prim_box` still receives fallback box UVs.
 		mesh::PolyMesh raw_box = mesh::prim_box(1.0, 1.0, 1.0, &tracker)!!;
+		raw_box.uvs.clear();
+		raw_box.uvs_auto = false;
 		raw_box.transform(kmath::mat4d_translate({ 5.0, 0.5, 0.0 }));
 		raw_box.set_material(tile_mat);
 		ev.scene.set_part("raw_box", raw_box);

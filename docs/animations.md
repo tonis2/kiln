@@ -74,7 +74,7 @@ Every preset returns a first-class, target-free `AnimDef` value:
 | **General** | `keyframe(pos=, rot=, scale=, uv_offset=, uv_scale=, uv_rot=, color=, alpha=, emissive=, emissive_color=, duration=0.0, loop=true, ease="linear", interp="", space="relative")` | Any combination of node and material keyframe lists (`dur=` alias). |
 | **Compose** | `a + b` or `combine(a, b, ...)` / `a \| combine(b)` | Merges non-overlapping tracks (`duration = max`, `loop = any`, `space = first`). Errors if two inputs drive the same track kind or combine multiple flipbooks / `uv_offset`. |
 
-> **Axis arguments**: Builtins (`spin`, `orbit`, `bob`, `sway`) accept bare identifiers (`x`, `y`, `z`, `+x`, `-x`, ...), strings (`"y"`, `"-z"`), or non-zero 3-tuples `(ax, ay, az)`. User `def` macros evaluate arguments eagerly, so pass strings (`"y"`) or 3-tuples when calling helpers like `anim_windmill(axis="x")` in `std/anim.kiln`.
+> **Axis arguments**: Builtins (`spin`, `orbit`, `bob`, `sway`) and `def` macro parameters named `axis` (or ending in `_axis`, such as `anim_windmill(axis=x)` in `std/anim.kiln`) accept bare identifiers (`x`, `y`, `z`, `-x`, `-y`, `-z`), strings (`"y"`, `"-z"`), or non-zero 3-tuples `(ax, ay, az)`.
 
 ---
 

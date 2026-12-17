@@ -1028,6 +1028,10 @@ fn PolyMesh bevel_edges_impl(
 	out.init_like(m, allocator);
 	bevel_emit_vertices(&plan, &out);
 	bevel_emit_faces(&plan, &out);
+	if (m.has_uvs() && !out.is_empty() && out.uvs.len() == 0)
+	{
+		out.fill_default_box_uvs(1.0);
+	}
 	return out;
 }
 

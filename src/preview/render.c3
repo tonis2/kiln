@@ -659,21 +659,40 @@ fn void append_trimesh_geometry(
 
 fn void append_polymesh_geometry(
 	RenderGeometry* geom,
+	Scene* scene,
 	PolyMesh* mesh_ptr,
 	int part_id,
 	Mat4d world_xform = kmath::mat4d_identity(),
 	bool zero_pivot = false) @private
 {
-	if (mesh_ptr.faces.len() == 0 || mesh_ptr.verts.len() == 0) return;
+	if (mesh_ptr == null || mesh_ptr.is_empty()) return;
 
-	TriMesh tri = mesh_ptr.triangulate(geom.allocator);
+	PolyMesh wuv_copy;
+	bool has_wuv = false;
+	defer if (has_wuv) wuv_copy.free();
+	PolyMesh* eff_mesh = mesh_ptr;
+	if (scene != null && tex::mesh_has_world_uv_material(scene, mesh_ptr))
+	{
+		wuv_copy = mesh_ptr.clone(geom.allocator);
+		has_wuv = true;
+		// When `zero_pivot` is true, `append_trimesh_geometry` receives vertices shifted by `-pivot`
+		// and applies `world_xform`; otherwise vertices in `tri` restore `+pivot` before `world_xform`.
+		Mat4d uv_xform = zero_pivot
+			? world_xform.mul(kmath::mat4d_translate(-mesh_ptr.pivot))
+			: world_xform;
+		tex::apply_world_uv_to_mesh(scene, &wuv_copy, uv_xform);
+		eff_mesh = &wuv_copy;
+	}
+
+	TriMesh tri = eff_mesh.triangulate(geom.allocator);
 	defer tri.free();
-	Vec3d piv = zero_pivot ? (Vec3d){ 0.0, 0.0, 0.0 } : mesh_ptr.pivot;
+	Vec3d piv = zero_pivot ? (Vec3d){ 0.0, 0.0, 0.0 } : eff_mesh.pivot;
 	append_trimesh_geometry(geom, &tri, piv, part_id, null, null, world_xform);
 }
 
 fn void append_animated_polymesh(
 	RenderGeometry* geom,
+	Scene* scene,
 	String node_path,
 	String leaf_name,
 	PolyMesh* mesh_ptr,
@@ -682,6 +701,7 @@ fn void append_animated_polymesh(
 	AnimClip* clip,
 	float anim_t) @private
 {
+	if (mesh_ptr == null || mesh_ptr.is_empty()) return;
 	if (clip != null)
 	{
 		SampledNodeTrs trs = clip.sample_node(node_path, anim_t, fallback_leaf: leaf_name);
@@ -689,11 +709,11 @@ fn void append_animated_polymesh(
 		{
 			Mat4d xform = parent_xform.mul(
 				compose_animated_node_matrix(mesh_ptr.pivot, { 0.0, 0.0, 0.0, 1.0 }, { 1.0, 1.0, 1.0 }, trs));
-			append_polymesh_geometry(geom, mesh_ptr, part_id, xform, zero_pivot: true);
+			append_polymesh_geometry(geom, scene, mesh_ptr, part_id, xform, zero_pivot: true);
 			return;
 		}
 	}
-	append_polymesh_geometry(geom, mesh_ptr, part_id, parent_xform);
+	append_polymesh_geometry(geom, scene, mesh_ptr, part_id, parent_xform);
 }
 
 fn void append_animated_baked_part(
@@ -722,6 +742,7 @@ fn void append_animated_baked_part(
 
 fn void append_scene_group_geometry(
 	RenderGeometry* geom,
+	Scene* scene,
 	String parent_path,
 	String grp_name,
 	SceneGroup* grp,
@@ -747,12 +768,13 @@ fn void append_scene_group_geometry(
 		switch (c.kind)
 		{
 			case MESH:
+				if (c.mesh.is_empty()) continue;
 				String child_path = string::tformat("%s/%s", grp_path, c.name);
-				append_animated_polymesh(geom, child_path, c.name, &c.mesh, (*next_part_id)++, cur, clip, anim_t);
+				append_animated_polymesh(geom, scene, child_path, c.name, &c.mesh, (*next_part_id)++, cur, clip, anim_t);
 			case GROUP:
 				if (c.group != null)
 				{
-					append_scene_group_geometry(geom, grp_path, c.name, c.group, cur, next_part_id, clip, anim_t);
+					append_scene_group_geometry(geom, scene, grp_path, c.name, c.group, cur, next_part_id, clip, anim_t);
 				}
 		}
 	}
@@ -865,12 +887,12 @@ fn RenderGeometry? build_render_geometry(
 			if (try idx = scene.part_map[part_name])
 			{
 				ScenePart* part = scene.parts.get_ref(idx);
-				append_animated_polymesh(&geom, part.name, part.name, &part.mesh, (int)idx, ident, clip, anim_t);
+				append_animated_polymesh(&geom, scene, part.name, part.name, &part.mesh, (int)idx, ident, clip, anim_t);
 			}
 			else if (try gidx = scene.group_map[part_name])
 			{
 				SceneNamedGroup* sgrp = scene.groups.get_ref(gidx);
-				append_scene_group_geometry(&geom, "", sgrp.name, &sgrp.group, ident, &next_part_id, clip, anim_t);
+				append_scene_group_geometry(&geom, scene, "", sgrp.name, &sgrp.group, ident, &next_part_id, clip, anim_t);
 			}
 		}
 		else
@@ -878,13 +900,13 @@ fn RenderGeometry? build_render_geometry(
 			for (sz i = 0; i < scene.parts.len(); i++)
 			{
 				ScenePart* part = scene.parts.get_ref(i);
-				if (part.hidden) continue;
-				append_animated_polymesh(&geom, part.name, part.name, &part.mesh, (int)i, ident, clip, anim_t);
+				if (part.hidden || part.mesh.is_empty()) continue;
+				append_animated_polymesh(&geom, scene, part.name, part.name, &part.mesh, (int)i, ident, clip, anim_t);
 			}
 			foreach (&grp : scene.groups)
 			{
 				if (grp.hidden) continue;
-				append_scene_group_geometry(&geom, "", grp.name, &grp.group, ident, &next_part_id, clip, anim_t);
+				append_scene_group_geometry(&geom, scene, "", grp.name, &grp.group, ident, &next_part_id, clip, anim_t);
 			}
 		}
 	}
@@ -968,6 +990,7 @@ fn bool find_group_child_aabb(SceneGroup* grp, String target_name, Mat4d parent_
 			switch (c.kind)
 			{
 				case MESH:
+					if (c.mesh.is_empty()) return false;
 					bool has_xform = !cur.is_identity();
 					foreach (v : c.mesh.verts)
 					{
@@ -976,7 +999,7 @@ fn bool find_group_child_aabb(SceneGroup* grp, String target_name, Mat4d parent_
 					}
 					return out_box.valid;
 				case GROUP:
-					if (c.group != null)
+					if (c.group != null && c.group.has_geometry())
 					{
 						*out_box = c.group.aabb(cur);
 						return out_box.valid;
@@ -1045,7 +1068,7 @@ fn FocusTarget? build_focus_target(Scene* scene, PreviewOptions opts) @private =
 		if (try idx = scene.part_map[f])
 		{
 			ScenePart* part = scene.parts.get_ref(idx);
-			if (!part.hidden || opts.part_name == f)
+			if ((!part.hidden || opts.part_name == f) && !part.mesh.is_empty())
 			{
 				Aabb3d box = part.mesh.aabb();
 				if (box.valid) return focus_from_box(box);
@@ -1054,7 +1077,7 @@ fn FocusTarget? build_focus_target(Scene* scene, PreviewOptions opts) @private =
 		if (try gidx = scene.group_map[f])
 		{
 			SceneNamedGroup* grp = scene.groups.get_ref(gidx);
-			if (!grp.hidden || opts.part_name == f)
+			if ((!grp.hidden || opts.part_name == f) && grp.group.has_geometry())
 			{
 				Aabb3d box = grp.group.aabb();
 				if (box.valid) return focus_from_box(box);

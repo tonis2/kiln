@@ -21,6 +21,8 @@ macro PolyMesh make_uv_box(double w, double h, double d, Vec3d center, MatId mat
 	// Assign distinct material to +Y top face (index 4 in `prim_box`).
 	box.faces[4].material = mat_top;
 
+	box.uvs.clear();
+	box.uvs_auto = false;
 	for (sz fi = 0; fi < 6; fi++)
 	{
 		box.uvs.push({ 0.0f, 0.0f });
@@ -282,6 +284,8 @@ fn void test_helper_nodes_skipped_and_partial_uvs_dropped()
 
 	// Add a visual part without UVs -> partial UVs must result in empty `uvs`.
 	PolyMesh plain = mesh::prim_box(1.0, 1.0, 1.0, mem)!!;
+	plain.uvs.clear();
+	plain.uvs_auto = false;
 	plain.transform(kmath::mat4d_translate({ 5.0, 0.5, 0.0 }));
 	src.set_part("plain", plain);
 	(void)glb::export_glb(&src, path)!!;

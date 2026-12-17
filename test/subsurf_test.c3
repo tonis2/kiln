@@ -277,6 +277,8 @@ fn void test_subsurf_materials_metadata_uvs_and_multishell()
 	cube.pivot = { 0.1, -0.2, 0.3 };
 
 	// Attach per-corner UVs matching face_verts.
+	cube.uvs.clear();
+	cube.uvs_auto = false;
 	for (sz i = 0; i < cube.face_verts.len(); i++)
 	{
 		cube.uvs.push({ (float)(i % 4) * 0.25f, (float)(i / 4) * 0.1f });

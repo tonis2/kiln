@@ -1033,6 +1033,7 @@ fn PolyMesh? build_extrude2d(
 	}
 
 	if (out.signed_volume() <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
+	out.fill_default_box_uvs(1.0);
 	return out;
 }
 
@@ -1230,6 +1231,7 @@ fn PolyMesh? build_lathe(
 	double vol = out.signed_volume();
 	if (math::abs(vol) <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
 	if (vol < 0.0) out.flip_winding();
+	out.fill_default_box_uvs(1.0);
 
 	return out;
 }
@@ -1673,6 +1675,7 @@ fn PolyMesh? build_loft_core(
 		if (outward_dot < 0.0) out.flip_winding();
 	}
 
+	out.fill_default_box_uvs(1.0);
 	return out;
 }
 

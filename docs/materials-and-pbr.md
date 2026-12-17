@@ -19,9 +19,9 @@ material crate_paint = pbr(color=olive, rough=0.44 + 0.12 * fbm(20, 3), metal=0.
 
 ### Base Stages
 
-- `pbr(color, rough=, metal=, height=, bump=, detail=, normal=, normal_flip_y=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=|sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=, transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=, unlit=, double_sided=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
-- `preset(name, color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0, tileable=, uv_scale=, uv_offset=, uv_rot=, ktx=)`
-- `load_mat(path, albedo=, normal=, orm=, rough=, metal=, ao=, height=, emissive=, layer=0, mode="uv|triplanar", uv_scale=, uv_offset=, uv_rot=, normal_flip_y=false, normal_strength=1.0, emissive_strength=1.0, alpha=, double_sided=false, ior=, unlit=false, tileable=true, ktx=)` — load a pre-made PNG/JPEG/KTX2 PBR material (single texture, explicit map paths, folder auto-discovery, or multi-layer `three.layers` KTX2 pack)
+- `pbr(color, rough=, metal=, height=, bump=, detail=, normal=, normal_flip_y=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=|sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=, transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=, unlit=, double_sided=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=, world_uv=, auto_uv=, ktx=)`
+- `preset(name, color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0, tileable=, uv_scale=, uv_offset=, uv_rot=, world_uv=, auto_uv=, ktx=)`
+- `load_mat(path, albedo=, normal=, orm=, rough=, metal=, ao=, height=, emissive=, layer=0, mode="uv|triplanar", uv_scale=, uv_offset=, uv_rot=, world_uv=, auto_uv=, normal_flip_y=false, normal_strength=1.0, emissive_strength=1.0, alpha=, double_sided=false, ior=, unlit=false, tileable=true, ktx=)` — load a pre-made PNG/JPEG/KTX2 PBR material (single texture, explicit map paths, folder auto-discovery, or multi-layer `three.layers` KTX2 pack)
 
 ### Pipeline Stages
 
@@ -52,12 +52,12 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 | `ior` | `ior(value)` (constant finite number `>= 1.0`, default `1.5`) — dielectric index of refraction (`KHR_materials_ior`) |
 | `unlit` | `unlit(value=true)` (constant boolean) — shadeless unlit shading (`KHR_materials_unlit`) |
 | `double_sided` | `double_sided(value=true)` (constant boolean) — render both front and back faces (`doubleSided: true` in glTF) |
-| `tile` | `tile(scale=, offset=, rot=, seamless=true)` — mark a material for seamless 2D repeating tile baking (`seamless=true` by default) and configure glTF `KHR_texture_transform` UV scale, offset, and rotation (degrees) |
-| `uv_transform` | `uv_transform(scale=, offset=, rot=, tileable=)` — configure glTF `KHR_texture_transform` UV scale (`s` or `(sx, sy)`), offset `(ox, oy)`, and rotation (degrees) without changing `tileable` unless passed explicitly |
+| `tile` | `tile(scale=, offset=, rot=, seamless=true, world_uv=, auto_uv=)` — mark a material for seamless 2D repeating tile baking (`seamless=true` by default) and configure glTF `KHR_texture_transform` UV scale, offset, and rotation (degrees) |
+| `uv_transform` | `uv_transform(scale=, offset=, rot=, tileable=, world_uv=, auto_uv=)` — configure glTF `KHR_texture_transform` UV scale (`s` or `(sx, sy)`), offset `(ox, oy)`, and rotation (degrees) without changing `tileable` unless passed explicitly |
 
 ### Legacy Flat Modifiers & Assignment
 
-Flat glTF material chains remain supported: `color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | emissive(col, strength=) | sheen(col, rough=) | clearcoat(factor, rough=) | anisotropy(strength, rot=) | specular(factor, color=) | transmission(factor, ...) | volume(thickness, ...) | dispersion(value) | ior(n) | unlit(true) | double_sided(true)`. Inline `mat(...)` overrides also accept `sheen=`/`sheen_color=`, `sheen_rough=`, `clearcoat=`, `clearcoat_rough=`, `anisotropy=`, `anisotropy_rot=`, `specular=`, `specular_color=`, `transmission=`, `thickness=`, `attenuation_color=`, `attenuation_dist=`, `dispersion=`, `ior=`, and `unlit=`.
+Flat glTF material chains remain supported: `color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | emissive(col, strength=) | sheen(col, rough=) | clearcoat(factor, rough=) | anisotropy(strength, rot=) | specular(factor, color=) | transmission(factor, ...) | volume(thickness, ...) | dispersion(value) | ior(n) | unlit(true) | double_sided(true)`. Inline `mat(...)` overrides also accept `sheen=`/`sheen_color=`, `sheen_rough=`, `clearcoat=`, `clearcoat_rough=`, `anisotropy=`, `anisotropy_rot=`, `specular=`, `specular_color=`, `transmission=`, `thickness=`, `attenuation_color=`, `attenuation_dist=`, `dispersion=`, `ior=`, `unlit=`, and `world_uv=`/`auto_uv=`.
 
 Assign materials to whole parts or selected faces, either by name or inline:
 
@@ -370,7 +370,12 @@ Any scalar parameter inside a Tex-Pipe stage (such as `rough=`, `bump=`, or `mas
 
 ## UV Mapping & MikkTSpace Tangents
 
-Parts lacking UVs are automatically unwrapped when baked: single-material parts pack into `[0, 1]^2`, while **multi-material parts (and `--merge` multi-material scenes) automatically run per-material full-atlas UV packing** so each distinct material fills 100% of its own `[0, 1]^2` UV atlas rather than competing for space in one cramped shared layout. Parts that already have explicit UVs from `unwrap()`, `uv_project()`, or `atlas()` preserve their single-atlas layout untouched. Use explicit UV operators when you want custom seams, projection, or shared atlases:
+All built-in primitives and solid builders emit default metric UVs (`1.0 UV = 1.0 m`), and `merge()` backfills missing sub-meshes with metric box UVs. For world-space tiling aligned across transformed or differently scaled parts, pass **`world_uv=`** (alias **`auto_uv=`**) on `pbr(...)`, `preset(...)`, `load_mat(...)`, `tile(...)`, `uv_transform(...)`, or `mat(...)`:
+
+- **`world_uv=true`**: Auto-projects world-space box UVs from final post-transform vertex coordinates at `1.0` repeat/meter during both unbaked (`build`) and baked (`bake` / `export`) `.glb` output.
+- **`world_uv=s` or `world_uv=(su, sv)`**: Projects world-space box UVs scaled by `s` or `(su, sv)` repeats per meter (for example, `load_mat("roof_tile.ktx2", world_uv=0.5)` or `mat(brick, world_uv=(2, 2))`).
+
+Parts lacking UVs are otherwise automatically unwrapped when baked: single-material parts pack into `[0, 1]^2`, while **multi-material parts (and `--merge` multi-material scenes) automatically run per-material full-atlas UV packing** so each distinct material fills 100% of its own `[0, 1]^2` UV atlas rather than competing for space in one cramped shared layout. Parts with explicit `unwrap()`, `uv_project()`, or `atlas()` UVs preserve their single-atlas layout untouched. Use explicit UV operators when you want custom seams, projection, or shared atlases:
 
 ```python
 mesh | unwrap(angle=45.0, margin=0.01)            # conformal LSCM unwrap + skyline/exact-shape pack into [0,1]^2

@@ -342,6 +342,8 @@ fn void test_weighted_subsurf_preserves_metadata_uvs_and_regions()
 	cube.smooth_shading = false;
 	cube.smooth_angle_deg = 27.5f;
 	cube.pivot = { 0.1, -0.2, 0.3 };
+	cube.uvs.clear();
+	cube.uvs_auto = false;
 	for (sz i = 0; i < cube.face_verts.len(); i++)
 	{
 		cube.uvs.push({ (float)(i % 4) * 0.25f, (float)(i / 4) * 0.1f });
@@ -443,6 +445,8 @@ fn void test_crease_splits_triangulated_normals_cube_and_cylinder()
 		// 1. Smooth cube (120 deg threshold): uncreased and weight < 0.5 stay smooth; weight >= 0.5 splits normals.
 		PolyMesh cube = mesh::prim_box(1.0, 1.0, 1.0, &tracker)!!;
 		defer cube.free();
+		cube.uvs.clear();
+		cube.uvs_auto = false;
 		cube.set_smooth(120.0f);
 
 		TriMesh smooth_tri = cube.triangulate(&tracker);

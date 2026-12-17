@@ -407,6 +407,11 @@ fn PolyMesh? op_extrude_faces(PolyMesh* m, FaceSelector sel, double dist, Alloca
 		add_styled_face(&out, { a, b, bp, ap }, be.style);
 	}
 
+	if (m.has_uvs() && !out.is_empty() && out.uvs.len() == 0)
+	{
+		out.fill_default_box_uvs(1.0);
+	}
+
 	return out;
 }
 
@@ -651,6 +656,11 @@ fn PolyMesh? op_inset_faces(PolyMesh* m, FaceSelector sel, double amount, double
 		}
 	}
 
+	if (m.has_uvs() && !out.is_empty() && out.uvs.len() == 0)
+	{
+		out.fill_default_box_uvs(1.0);
+	}
+
 	return out;
 }
 
@@ -677,9 +687,13 @@ fn PolyMesh? op_shell(
 	bool has_open_faces = false,
 	Allocator allocator = mem) => @pool()
 {
-	if (!math::is_finite(thickness) || thickness <= 0.0 || m.faces.len() == 0 || m.verts.len() == 0)
+	if (!math::is_finite(thickness) || thickness <= 0.0)
 	{
 		return INVALID_TOPO_ARGS~;
+	}
+	if (m.is_empty())
+	{
+		return m.clone(allocator);
 	}
 
 	sz face_count = m.faces.len();
@@ -803,6 +817,11 @@ fn PolyMesh? op_shell(
 		uint u_in = (uint)inner_map[re.from];
 		uint v_in = (uint)inner_map[re.to];
 		add_styled_face(&out, { v_out, u_out, u_in, v_in }, re.style);
+	}
+
+	if (m.has_uvs() && !out.is_empty() && out.uvs.len() == 0)
+	{
+		out.fill_default_box_uvs(1.0);
 	}
 
 	return out;
@@ -1610,7 +1629,11 @@ fn PolyMesh? op_bisect(
 
 	PolyMesh out;
 	out.init_like(m, allocator);
-	if (!has_in) return out;
+	if (!has_in)
+	{
+		out.uvs_auto = false;
+		return out;
+	}
 
 	int[] orig_map = alloc::new_array(tmem, int, vert_count);
 	foreach (&slot : orig_map) *slot = -1;
@@ -1720,6 +1743,16 @@ fn PolyMesh? op_bisect(
 	if (cap)
 	{
 		topo_cap_cut_plane(&out, cut_n, cut_d);
+	}
+
+	if (out.is_empty())
+	{
+		out.uvs.clear();
+		out.uvs_auto = false;
+	}
+	else if (m.has_uvs() && !out.has_uvs())
+	{
+		out.fill_default_box_uvs(1.0);
 	}
 
 	return out;

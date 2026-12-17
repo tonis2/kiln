@@ -736,6 +736,10 @@ struct TexProgram
 	Vec2f uv_offset;
 	<* glTF `KHR_texture_transform` UV rotation in radians (`0` = identity). *>
 	float uv_rot;
+	<* True when world-space auto-UV box projection is configured on this material. *>
+	bool has_world_uv;
+	<* World-space UV repeats per meter (`{ 1, 1 }` default when `has_world_uv`). *>
+	Vec2f world_uv;
 	<* Optional per-material KTX2 compression hint (`AUTO`, `UASTC`, or `ETC1S`). *>
 	KtxHint ktx_hint;
 }
@@ -753,6 +757,8 @@ fn void TexProgram.init(&self, Allocator allocator)
 	self.ior = 1.5f;
 	self.attenuation_color = { 1.0f, 1.0f, 1.0f };
 	self.uv_scale = { 1.0f, 1.0f };
+	self.has_world_uv = false;
+	self.world_uv = { 1.0f, 1.0f };
 	self.direct = default_direct_tex_desc();
 	self.code.init(allocator);
 	self.layers.init(allocator);
@@ -846,6 +852,8 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.uv_scale = (self.uv_scale.x != 0.0f || self.uv_scale.y != 0.0f) ? self.uv_scale : (Vec2f){ 1.0f, 1.0f };
 	copy.uv_offset = self.uv_offset;
 	copy.uv_rot = self.uv_rot;
+	copy.has_world_uv = self.has_world_uv;
+	copy.world_uv = (self.world_uv.x > 0.0f && self.world_uv.y > 0.0f) ? self.world_uv : (Vec2f){ 1.0f, 1.0f };
 	copy.ktx_hint = self.ktx_hint;
 
 	if (self.code.len() > 0) copy.code.push_all(self.code.array_view());
@@ -953,6 +961,11 @@ fn TexProgram tex_program_from_flat(mesh::MaterialDef mat, Allocator allocator =
 	}
 	prog.unlit = mat.unlit;
 	prog.double_sided = mat.double_sided;
+	if (mat.has_world_uv)
+	{
+		prog.has_world_uv = true;
+		prog.world_uv = mat.effective_world_uv();
+	}
 	bool has_aniso = mat.anisotropy > 1e-6f;
 	if (has_aniso || math::abs(mat.anisotropy_rotation) > 1e-6f)
 	{

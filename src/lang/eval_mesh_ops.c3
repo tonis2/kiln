@@ -183,6 +183,62 @@ fn Value? EvalCtx.eval_group_overloaded_op(&self, Program* prog, Expr e, Value* 
 	}
 }
 
+fn bool empty_sculpt_err_is_recoverable(String op_name, String err_msg) @local
+{
+	switch (op_name)
+	{
+		case "voxel_remesh":     return err_msg.contains("produced an empty surface");
+		case "extract":          return err_msg.contains("matched zero faces on the source mesh");
+		case "shrinkwrap":       return err_msg.contains("requires non-empty meshes");
+		case "silhouette":       return err_msg.contains("requires curve.len >= 2");
+		case "limb_profile":     return err_msg.contains("requires curve.len >= 2");
+		case "fit_silhouette":   return err_msg.contains("requires non-empty face selection");
+		case "trace_turnaround": return err_msg.contains("requires non-empty mesh");
+		case "loop_cut":         return err_msg.contains("requires quad faces matched by 'faces'");
+		case "shape_ring":       return err_msg.contains("requires non-empty face selection");
+		case "ffd":              return err_msg.contains("requires grid dimensions in 2..7");
+		default:                 return false;
+	}
+}
+
+fn Value? EvalCtx.run_sculpt_op_empty_safe(&self, Program* prog, Expr e, Value* target, CallArg[] rest)
+{
+	String name = e.call.callee;
+	sz prev_err_len = self.ev.err_buf.len();
+	bool was_empty = target.mesh.is_empty();
+
+	Value? res;
+	switch (name)
+	{
+		case "extract":          res = self.eval_op_extract(prog, e, target, rest);
+		case "shrinkwrap":       res = self.eval_op_shrinkwrap(prog, e, target, rest);
+		case "voxel_remesh":     res = self.eval_op_voxel_remesh(prog, e, target, rest);
+		case "silhouette":       res = self.eval_op_silhouette(prog, e, target, rest);
+		case "limb_profile":     res = self.eval_op_limb_profile(prog, e, target, rest);
+		case "fit_silhouette":   res = self.eval_op_fit_silhouette(prog, e, target, rest);
+		case "trace_turnaround": res = self.eval_op_trace_turnaround(prog, e, target, rest);
+		case "loop_cut":         res = self.eval_op_loop_cut(prog, e, target, rest);
+		case "shape_ring":       res = self.eval_op_shape_ring(prog, e, target, rest);
+		case "ffd":              res = self.eval_op_ffd(prog, e, target, rest);
+		default:                 return EVAL_ERROR~;
+	}
+
+	if (catch err = res)
+	{
+		if (was_empty && prev_err_len == 0
+			&& empty_sculpt_err_is_recoverable(name, self.ev.err_buf.str_view()))
+		{
+			self.ev.err_buf.clear();
+			Value out = *target;
+			*target = {};
+			if (name == "voxel_remesh") out.smooth_set = true;
+			return out;
+		}
+		return err~;
+	}
+	return res;
+}
+
 fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
 {
 	String name = e.call.callee;
@@ -377,10 +433,16 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 			return self.eval_op_tag(prog, e, &target, rest);
 
 		case "extract":
-			return self.eval_op_extract(prog, e, &target, rest);
-
 		case "shrinkwrap":
-			return self.eval_op_shrinkwrap(prog, e, &target, rest);
+		case "voxel_remesh":
+		case "silhouette":
+		case "limb_profile":
+		case "fit_silhouette":
+		case "trace_turnaround":
+		case "loop_cut":
+		case "shape_ring":
+		case "ffd":
+			return self.run_sculpt_op_empty_safe(prog, e, &target, rest);
 
 		case "displace_proj":
 			return self.eval_op_displace_proj(prog, e, &target, rest);
@@ -406,32 +468,8 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "mesh_filter":
 			return self.eval_op_mesh_filter(prog, e, &target, rest);
 
-		case "voxel_remesh":
-			return self.eval_op_voxel_remesh(prog, e, &target, rest);
-
 		case "transfer_tags":
 			return self.eval_op_transfer_tags(prog, e, &target, rest);
-
-		case "silhouette":
-			return self.eval_op_silhouette(prog, e, &target, rest);
-
-		case "limb_profile":
-			return self.eval_op_limb_profile(prog, e, &target, rest);
-
-		case "fit_silhouette":
-			return self.eval_op_fit_silhouette(prog, e, &target, rest);
-
-		case "trace_turnaround":
-			return self.eval_op_trace_turnaround(prog, e, &target, rest);
-
-		case "loop_cut":
-			return self.eval_op_loop_cut(prog, e, &target, rest);
-
-		case "shape_ring":
-			return self.eval_op_shape_ring(prog, e, &target, rest);
-
-		case "ffd":
-			return self.eval_op_ffd(prog, e, &target, rest);
 
 		default:
 			return EVAL_ERROR~;
@@ -943,15 +981,18 @@ fn Value? EvalCtx.eval_op_radial(&self, Program* prog, Expr e, Value* target, Ca
 	return val_mesh_from(out, target, self.ev.allocator);
 }
 
-fn void? EvalCtx.collect_merge_meshes(&self, Value* v, List {PolyMesh}* out_meshes, bool* first_smooth, bool* first_pivot, bool* have_first, sz line, sz col)
+fn void? EvalCtx.collect_merge_meshes(&self, Value* v, List {PolyMesh}* out_meshes, bool* first_smooth, bool* first_pivot, bool* have_first, bool* have_non_empty, sz line, sz col)
 {
 	if (v.kind == MESH)
 	{
-		if (!*have_first)
+		bool is_non_empty = !v.mesh.is_empty();
+		// Prefer metadata (`smooth_set`, `pivot_set`) from the first non-empty input so `merge(empty(), a)` equals `a`.
+		if (!*have_first || (!*have_non_empty && is_non_empty))
 		{
 			*first_smooth = v.smooth_set;
 			*first_pivot = v.pivot_set;
 			*have_first = true;
+			if (is_non_empty) *have_non_empty = true;
 		}
 		PolyMesh cloned = v.mesh.clone(self.ev.allocator);
 		if (!v.smooth_set)
@@ -966,7 +1007,7 @@ fn void? EvalCtx.collect_merge_meshes(&self, Value* v, List {PolyMesh}* out_mesh
 	{
 		foreach (&el : *v.elems)
 		{
-			self.collect_merge_meshes(el, out_meshes, first_smooth, first_pivot, have_first, line, col)!;
+			self.collect_merge_meshes(el, out_meshes, first_smooth, first_pivot, have_first, have_non_empty, line, col)!;
 		}
 		return;
 	}
@@ -988,7 +1029,7 @@ fn void EvalCtx.warn_dropped_mesh_anims(&self)
 	));
 }
 
-fn Value? EvalCtx.eval_op_merge(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+fn Value? EvalCtx.eval_op_merge(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
 {
 	self.reject_kwargs(args, e.call.callee)!;
 	if (piped == null && args.len == 0)
@@ -1008,16 +1049,17 @@ fn Value? EvalCtx.eval_op_merge(&self, Program* prog, Expr e, CallArg[] args, Va
 	bool first_smooth = false;
 	bool first_pivot = false;
 	bool have_first = false;
+	bool have_non_empty = false;
 
 	if (piped != null)
 	{
-		self.collect_merge_meshes(piped, &collected, &first_smooth, &first_pivot, &have_first, e.line, e.col)!;
+		self.collect_merge_meshes(piped, &collected, &first_smooth, &first_pivot, &have_first, &have_non_empty, e.line, e.col)!;
 	}
 	foreach (arg : args)
 	{
 		Value v = self.eval_expr(prog, arg.value)!;
 		defer v.free();
-		self.collect_merge_meshes(&v, &collected, &first_smooth, &first_pivot, &have_first, arg.line, arg.col)!;
+		self.collect_merge_meshes(&v, &collected, &first_smooth, &first_pivot, &have_first, &have_non_empty, arg.line, arg.col)!;
 	}
 
 	foreach (&m : collected)
@@ -1029,12 +1071,20 @@ fn Value? EvalCtx.eval_op_merge(&self, Program* prog, Expr e, CallArg[] args, Va
 		}
 	}
 
-	PolyMesh merged = mesh::op_merge(collected.array_view(), self.ev.allocator);
-	clear_mesh_anims(&merged);
-	if (collected.len() > 0)
+	List {PolyMesh} non_empty;
+	non_empty.tinit(collected.len());
+	foreach (&m : collected)
 	{
-		merged.collider = collected[0].collider;
-		if (!collected[0].extras.is_empty()) merged.extras.merge_from(&collected[0].extras);
+		if (!m.is_empty()) non_empty.push(*m);
+	}
+
+	PolyMesh[] merge_inputs = non_empty.len() > 0 ? non_empty.array_view() : collected.array_view();
+	PolyMesh merged = mesh::op_merge(merge_inputs, self.ev.allocator);
+	clear_mesh_anims(&merged);
+	if (merge_inputs.len > 0)
+	{
+		merged.collider = merge_inputs[0].collider;
+		if (!merge_inputs[0].extras.is_empty()) merged.extras.merge_from(&merge_inputs[0].extras);
 	}
 	return val_mesh(merged, self.ev.allocator, first_smooth, first_pivot);
 }
@@ -2430,6 +2480,19 @@ fn Value? EvalCtx.eval_op_subsurf(&self, Program* prog, Expr e, Value* target, C
 		}
 	}
 
+	if (levels < 1 || levels > mesh::MAX_SUBSURF_LEVELS
+		|| !math::is_finite(angle) || angle < 0.0 || angle > 180.0)
+	{
+		self.set_errorf(e.line, e.col, "subsurf() requires levels in 1..%d and angle in [0, 180]", mesh::MAX_SUBSURF_LEVELS);
+		return EVAL_ERROR~;
+	}
+	if (target.mesh.is_empty())
+	{
+		Value out = *target;
+		*target = {};
+		return out;
+	}
+
 	PolyMesh? out = mesh::op_subsurf(target.mesh, levels, crease, angle, self.ev.allocator);
 	if (catch err = out)
 	{
@@ -3788,9 +3851,10 @@ fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, C
 		// Sequential evaluation for `INTERSECT` (where batch-merging cutters would union them) or custom options.
 		PolyMesh cur = target.mesh.clone(self.ev.allocator);
 		defer catch cur.free();
+		bool other_empty = other_mesh.is_empty();
 		foreach (i, off : offsets)
 		{
-			if (i > 0 && cur.faces.len() == 0) break;
+			if (cur.faces.len() == 0 && (op != UNION || other_empty)) break;
 			PolyMesh shifted = other_mesh.clone(self.ev.allocator);
 			defer shifted.free();
 			mesh::op_move(&shifted, off.x, off.y, off.z);
@@ -3798,6 +3862,11 @@ fn Value? EvalCtx.eval_op_boolean(&self, Program* prog, Expr e, Value* target, C
 			if (catch err = next) return self.csg_err(e.line, e.col, op_name, err);
 			cur.free();
 			cur = next;
+		}
+		if (cur.is_empty())
+		{
+			cur.uvs.clear();
+			cur.uvs_auto = false;
 		}
 		clear_mesh_anims(&cur);
 		return val_mesh_from(cur, target, self.ev.allocator);

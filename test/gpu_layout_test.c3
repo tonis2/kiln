@@ -47,6 +47,8 @@ macro void shuffle_tris(uint[] idx)
 fn void test_triangulate_welds_smooth_and_splits_hard_edges() => @pool()
 {
 	PolyMesh sphere = mesh::prim_sphere(1.0, 20, 12, tmem)!!;
+	sphere.uvs.clear();
+	sphere.uvs_auto = false;
 	TriMesh st = sphere.triangulate(tmem);
 	// 20 * 11 ring vertices + 2 poles, each shared by all its smooth faces.
 	test::eq(st.positions.len(), 222);

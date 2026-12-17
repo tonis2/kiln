@@ -180,14 +180,32 @@ fn McpRootArgs? parse_mcp_root_arg(String[] flag_args, String cmd_flag) @local
 	return { .action = RUN, .root_dir = root_dir };
 }
 
-fn int run_mcp_stdio(String[] sub_args) @local
+fn void init_evaluator_with_exe_fallback(lang::Evaluator* ev, String argv0) @local
+{
+	ev.init(mem);
+	if (ev.exe_dir.len == 0 && argv0.len > 0 && (argv0.contains("/") || argv0.contains("\\")))
+	{
+		@pool()
+		{
+			if (try abs = argv0.to_absolute_path(tmem))
+			{
+				if (try dir = ((String)abs).path_tdirname())
+				{
+					ev.set_exe_dir(dir);
+				}
+			}
+		};
+	}
+}
+
+fn int run_mcp_stdio(String[] sub_args, String argv0 = "") @local
 {
 	McpRootArgs? parsed = parse_mcp_root_arg(sub_args, "--mcp");
 	if (catch parsed) return 1;
 	if (parsed.action == SHOW_HELP) return 0;
 
 	lang::Evaluator ev;
-	ev.init(mem);
+	init_evaluator_with_exe_fallback(&ev, argv0);
 	defer ev.free();
 
 	server::ServerHost host;
@@ -196,7 +214,7 @@ fn int run_mcp_stdio(String[] sub_args) @local
 	return 0;
 }
 
-fn int run_mcp_http(String[] sub_args) @local
+fn int run_mcp_http(String[] sub_args, String argv0 = "") @local
 {
 	if (sub_args.len == 0)
 	{
@@ -218,7 +236,7 @@ fn int run_mcp_http(String[] sub_args) @local
 	if (parsed.action == SHOW_HELP) return 0;
 
 	lang::Evaluator ev;
-	ev.init(mem);
+	init_evaluator_with_exe_fallback(&ev, argv0);
 	defer ev.free();
 
 	server::ServerHost host;
@@ -879,7 +897,7 @@ fn bool render_cli_previews(
 	return true;
 }
 
-fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @local
+fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode, String argv0 = "") @local
 {
 	ScriptCmdOpts opts;
 	opts.init(mode);
@@ -890,7 +908,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode) @local
 	if (action == SHOW_HELP) return 0;
 
 	lang::Evaluator ev;
-	ev.init(mem);
+	init_evaluator_with_exe_fallback(&ev, argv0);
 	defer ev.free();
 
 	if (!eval_file_into(&ev, opts.input_path)) return 1;
@@ -1002,7 +1020,7 @@ fn int run_presets_cmd(String[] sub_args) @local
 	return 0;
 }
 
-fn int run_inspect_cmd(String[] sub_args) @local
+fn int run_inspect_cmd(String[] sub_args, String argv0 = "") @local
 {
 	String input_path = "";
 	String part_name = "";
@@ -1049,7 +1067,7 @@ fn int run_inspect_cmd(String[] sub_args) @local
 	}
 
 	lang::Evaluator ev;
-	ev.init(mem);
+	init_evaluator_with_exe_fallback(&ev, argv0);
 	defer ev.free();
 
 	if (!eval_file_into(&ev, input_path)) return 1;
@@ -1203,6 +1221,7 @@ fn int main(String[] args)
 		return 0;
 	}
 
+	String argv0 = args[0];
 	String cmd = args[1];
 	String[] rest = args.len > 2 ? args[2..] : {};
 
@@ -1219,21 +1238,21 @@ fn int main(String[] args)
 			io::printfn("kiln %s", server::KILN_VERSION);
 			return 0;
 		case "--mcp":
-			return run_mcp_stdio(rest);
+			return run_mcp_stdio(rest, argv0);
 		case "--mcp-http":
-			return run_mcp_http(rest);
+			return run_mcp_http(rest, argv0);
 		case "eval":
-			return run_script_cmd("eval", rest, EVAL);
+			return run_script_cmd("eval", rest, EVAL, argv0);
 		case "build":
-			return run_script_cmd("build", rest, EVAL);
+			return run_script_cmd("build", rest, EVAL, argv0);
 		case "export":
-			return run_script_cmd("export", rest, EXPORT);
+			return run_script_cmd("export", rest, EXPORT, argv0);
 		case "bake":
-			return run_script_cmd("bake", rest, BAKE);
+			return run_script_cmd("bake", rest, BAKE, argv0);
 		case "presets":
 			return run_presets_cmd(rest);
 		case "inspect":
-			return run_inspect_cmd(rest);
+			return run_inspect_cmd(rest, argv0);
 		case "measure":
 			return run_measure_cmd(rest);
 		case "spec":

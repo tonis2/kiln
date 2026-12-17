@@ -841,8 +841,28 @@ fn void test_error_invalid_and_non_manifold_inputs()
 	empty.init(mem);
 	defer empty.free();
 
-	test::@error(mesh::op_bool_union(&empty, &box), mesh::CSG_INVALID_INPUT);
-	test::@error(mesh::op_bool_union(&box, &empty), mesh::CSG_INVALID_INPUT);
+	PolyMesh u_eb = mesh::op_bool_union(&empty, &box)!!;
+	defer u_eb.free();
+	MeshInvariants inv_ueb = @assert_valid_manifold(&u_eb);
+	test::eq_approx(inv_ueb.volume, 1.0, delta: 1e-7);
+
+	PolyMesh u_be = mesh::op_bool_union(&box, &empty)!!;
+	defer u_be.free();
+	MeshInvariants inv_ube = @assert_valid_manifold(&u_be);
+	test::eq_approx(inv_ube.volume, 1.0, delta: 1e-7);
+
+	PolyMesh d_be = mesh::op_bool_subtract(&box, &empty)!!;
+	defer d_be.free();
+	MeshInvariants inv_dbe = @assert_valid_manifold(&d_be);
+	test::eq_approx(inv_dbe.volume, 1.0, delta: 1e-7);
+
+	PolyMesh d_eb = mesh::op_bool_subtract(&empty, &box)!!;
+	defer d_eb.free();
+	test::eq(d_eb.is_empty(), true);
+
+	PolyMesh i_eb = mesh::op_bool_intersect(&empty, &box)!!;
+	defer i_eb.free();
+	test::eq(i_eb.is_empty(), true);
 
 	BoolOptions bad_opts = {
 		.merge_coplanar = true,

@@ -2155,6 +2155,7 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 	if (!math::is_finite(scale) || scale <= 0.0) return INVALID_UV_ARGS~;
 
 	m.uvs.clear();
+	m.uvs_auto = false;
 	sz total_corners = m.face_verts.len();
 	sz face_count = m.faces.len();
 	if (face_count == 0 || total_corners == 0) return;
@@ -2165,39 +2166,7 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 	switch (proj)
 	{
 		case BOX:
-			for (sz fi = 0; fi < face_count; fi++)
-			{
-				Face f = m.faces[fi];
-				if (f.count < 3) continue;
-				Vec3d n = m.face_normal(fi);
-				double ax = math::abs(n.x);
-				double ay = math::abs(n.y);
-				double az = math::abs(n.z);
-
-				for (sz ci = 0; ci < f.count; ci++)
-				{
-					sz slot = f.start + ci;
-					Vec3d p = m.verts[m.face_verts[slot]];
-					double u;
-					double v;
-					if (ax >= ay && ax >= az)
-					{
-						u = (n.x >= 0.0 ? -p.z : p.z) * scale;
-						v = p.y * scale;
-					}
-					else if (ay >= az)
-					{
-						u = p.x * scale;
-						v = (n.y >= 0.0 ? -p.z : p.z) * scale;
-					}
-					else
-					{
-						u = (n.z >= 0.0 ? p.x : -p.x) * scale;
-						v = p.y * scale;
-					}
-					m.uvs[slot] = { (float)u, (float)v };
-				}
-			}
+			m.fill_box_uvs_range(0, scale);
 
 		case PLANAR:
 			Vec3d e_u;
@@ -2395,6 +2364,7 @@ fn void? op_uv_unwrap_per_material(PolyMesh* m, double angle_deg = 45.0, double 
 	validate_unwrap_args(angle_deg, margin)!;
 
 	m.uvs.clear();
+	m.uvs_auto = false;
 	if (m.faces.len() == 0 || m.verts.len() == 0) return;
 
 	sz est_corners = m.face_verts.len();
@@ -2503,6 +2473,7 @@ fn void? op_atlas_pack(PolyMesh*[] meshes, double angle_deg = 45.0, double margi
 	{
 		if (m == null) continue;
 		m.uvs.clear();
+		m.uvs_auto = false;
 		if (m.faces.len() == 0 || m.verts.len() == 0) continue;
 		segment_and_flatten_mesh(m, mi, angle_deg, &charts, &all_slots, &all_uvs, &all_tris);
 	}

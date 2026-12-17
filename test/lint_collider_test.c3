@@ -244,6 +244,8 @@ fn void test_lint_budget_draw_calls_and_uv_metrics()
 	PolyMesh p2 = make_grounded_box(1.0, 1.0, 1.0, dx: 1.0);
 	p2.set_material(mat_b);
 	p2.faces[0].material = mat_c;
+	p2.uvs.clear();
+	p2.uvs_auto = false;
 	foreach (f : p2.faces)
 	{
 		p2.uvs.push({ 0.0f, 0.0f });

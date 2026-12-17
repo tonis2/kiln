@@ -301,11 +301,13 @@ fn void test_shell()
 	test::eq(inv_hol.genus, 0);
 	test::eq_approx(inv_hol.volume, 1.0 - 0.8 * 0.8 * 0.8, delta: 1e-9);
 
-	// Invalid arguments and degenerate all-open shell.
+	// Empty input returns empty mesh; invalid arguments and degenerate all-open shell fail cleanly.
 	PolyMesh empty;
 	empty.init(mem);
 	defer empty.free();
-	test::@error(mesh::op_shell(&empty, 0.1), mesh::INVALID_TOPO_ARGS);
+	PolyMesh empty_shell = mesh::op_shell(&empty, 0.1)!!;
+	defer empty_shell.free();
+	test::eq(empty_shell.is_empty(), true);
 	test::@error(mesh::op_shell(&box, 0.0), mesh::INVALID_TOPO_ARGS);
 	test::@error(mesh::op_shell(&box, -0.05), mesh::INVALID_TOPO_ARGS);
 	test::@error(mesh::op_shell(&box, double::nan), mesh::INVALID_TOPO_ARGS);

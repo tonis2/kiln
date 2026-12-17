@@ -412,6 +412,12 @@ fn void TexCompiler.merge_ext_program_metadata(&self, TexProgram* ext, uint dst_
 		self.prog.uv_rot = ext.uv_rot;
 		if (dst_mreg == 0u) self.props_set.uv_rot = true;
 	}
+	if (!self.props_set.world_uv && ext.has_world_uv)
+	{
+		self.prog.has_world_uv = true;
+		self.prog.world_uv = (ext.world_uv.x > 0.0f && ext.world_uv.y > 0.0f) ? ext.world_uv : (Vec2f){ 1.0f, 1.0f };
+		if (dst_mreg == 0u) self.props_set.world_uv = true;
+	}
 	if (!self.props_set.ktx_hint && ext.ktx_hint != AUTO)
 	{
 		self.prog.ktx_hint = ext.ktx_hint;
@@ -551,6 +557,12 @@ fn void TexCompiler.emit_flat_material_into(&self, mesh::MaterialDef mat, uint d
 		self.prog.double_sided = true;
 		if (dst_mreg == 0u) self.props_set.double_sided = true;
 	}
+	if (!self.props_set.world_uv && mat.has_world_uv)
+	{
+		self.prog.has_world_uv = true;
+		self.prog.world_uv = mat.effective_world_uv();
+		if (dst_mreg == 0u) self.props_set.world_uv = true;
+	}
 	bool has_aniso = mat.anisotropy > 1e-6f;
 	if (has_aniso || math::abs(mat.anisotropy_rotation) > 1e-6f)
 	{
@@ -643,6 +655,43 @@ fn Vec2f? TexCompiler.compile_const_vec2_arg(&self, lang::ExprId id, String what
 		return TEX_COMPILE_ERROR~;
 	}
 	return out;
+}
+
+fn bool? TexCompiler.compile_const_world_uv_arg(&self, lang::ExprId id, String what, Vec2f* out_scale)
+{
+	lang::Expr* e = self.ast.expr(id);
+	if (e.kind == BOOL)
+	{
+		*out_scale = { 1.0f, 1.0f };
+		return e.flag;
+	}
+	if (e.kind == IDENT)
+	{
+		if (try sym = self.find_sym(e.name))
+		{
+			if (sym.def_ast != null && sym.def_expr != lang::NO_EXPR
+				&& (sym.kind == SYM_AST_REF || sym.kind == SYM_SCALAR))
+			{
+				TexScopeGuard g = self.enter_sym_scope(e, sym)!;
+				defer self.leave_sym_scope(g);
+				return self.compile_const_world_uv_arg(g.def_expr, what, out_scale);
+			}
+		}
+	}
+	TexExprRef[2] refs = self.compile_vec2_exprs(id, what, allow_scalar: true)!;
+	if (!refs[0].is_const || !refs[1].is_const)
+	{
+		self.fail_fmt(e, "%s must be a constant boolean, positive number, or positive 2-tuple", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	Vec2f sc = { refs[0].const_val, refs[1].const_val };
+	if (!math::is_finite(sc.x) || !math::is_finite(sc.y) || sc.x <= 0.0f || sc.y <= 0.0f)
+	{
+		self.fail_fmt(e, "%s scale must be finite and > 0 (or boolean)", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	*out_scale = sc;
+	return true;
 }
 
 fn uint? TexCompiler.validate_flipbook_dim(&self, lang::Expr* e, float val, String what)
@@ -986,6 +1035,12 @@ fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] arg
 			case "uv_rot":
 				float rot = self.compile_const_deg_arg(arg.value, "pbr(uv_rot=...)")!;
 				self.set_prog_uv_rot(dst_mreg, rot);
+			case "world_uv":
+			case "auto_uv":
+				Vec2f wuv = { 1.0f, 1.0f };
+				String wwhat = k == "auto_uv" ? "pbr(auto_uv=...)" : "pbr(world_uv=...)";
+				bool wuv_en = self.compile_const_world_uv_arg(arg.value, wwhat, &wuv)!;
+				self.set_prog_world_uv(dst_mreg, wuv_en, wuv);
 			case "ktx":
 				String ktx_str = self.resolve_string_arg(arg.value, "pbr(ktx=...)")!;
 				KtxHint hint = self.parse_ktx_hint(self.ast.expr(arg.value), ktx_str)!;
@@ -1108,6 +1163,12 @@ fn void? TexCompiler.compile_preset_stage(&self, lang::Expr* e, lang::CallArg[] 
 			case "uv_rot":
 				float rot = self.compile_const_deg_arg(arg.value, "preset(uv_rot=...)")!;
 				self.set_prog_uv_rot(dst_mreg, rot);
+			case "world_uv":
+			case "auto_uv":
+				Vec2f wuv = { 1.0f, 1.0f };
+				String wwhat = k == "auto_uv" ? "preset(auto_uv=...)" : "preset(world_uv=...)";
+				bool wuv_en = self.compile_const_world_uv_arg(arg.value, wwhat, &wuv)!;
+				self.set_prog_world_uv(dst_mreg, wuv_en, wuv);
 			case "ktx":
 				String ktx_str = self.resolve_string_arg(arg.value, "preset(ktx=...)")!;
 				KtxHint hint = self.parse_ktx_hint(self.ast.expr(arg.value), ktx_str)!;
@@ -2041,6 +2102,9 @@ struct LoadMatArgs @local
 	Vec2f uv_offset;
 	bool has_uv_rot;
 	float uv_rot;
+	bool has_world_uv_arg;
+	bool world_uv_enabled;
+	Vec2f world_uv;
 	bool has_double_sided;
 	bool double_sided;
 	bool has_ior;
@@ -2095,6 +2159,7 @@ fn LoadMatArgs? TexCompiler.parse_load_mat_args(&self, lang::Expr* e, lang::Call
 		.tileable_val = true,
 		.scale_val = { 1.0f, 1.0f },
 		.uv_scale_val = { 1.0f, 1.0f },
+		.world_uv = { 1.0f, 1.0f },
 		.tint_srgb = { 1.0f, 1.0f, 1.0f },
 		.bump_strength = 1.0f,
 	};
@@ -2165,6 +2230,11 @@ fn LoadMatArgs? TexCompiler.parse_load_mat_args(&self, lang::Expr* e, lang::Call
 			case "uv_rot":
 				la.uv_rot = self.compile_const_deg_arg(arg.value, "load_mat(uv_rot=...)")!;
 				la.has_uv_rot = true;
+			case "world_uv":
+			case "auto_uv":
+				String wwhat = k == "auto_uv" ? "load_mat(auto_uv=...)" : "load_mat(world_uv=...)";
+				la.world_uv_enabled = self.compile_const_world_uv_arg(arg.value, wwhat, &la.world_uv)!;
+				la.has_world_uv_arg = true;
 			case "tileable":
 				la.tileable_val = self.compile_const_bool_arg(arg.value, "load_mat(tileable=...)")!;
 				la.explicit_tileable = true;
@@ -2561,6 +2631,7 @@ fn void? TexCompiler.compile_load_mat_stage(&self, lang::Expr* e, lang::CallArg[
 	}
 	if (la.has_uv_offset) self.set_prog_uv_offset(dst_mreg, la.uv_offset);
 	if (la.has_uv_rot) self.set_prog_uv_rot(dst_mreg, la.uv_rot);
+	if (la.has_world_uv_arg) self.set_prog_world_uv(dst_mreg, la.world_uv_enabled, la.world_uv);
 	if (la.has_double_sided) self.set_prog_double_sided(dst_mreg, la.double_sided);
 	if (la.has_ior) self.set_prog_ior(dst_mreg, la.ior);
 	if (la.has_unlit) self.set_prog_unlit(dst_mreg, la.unlit);
@@ -2624,6 +2695,14 @@ fn void? TexCompiler.compile_tile_stage(&self, lang::Expr* e, lang::CallArg[] ar
 			case "tileable":
 				seamless_val = self.compile_const_bool_arg(arg.value, arg.name)!;
 				seamless_set = true;
+			case "world_uv":
+			case "auto_uv":
+				Vec2f wuv = { 1.0f, 1.0f };
+				String wwhat = arg.name == "auto_uv"
+					? (is_tile_stage ? "tile(auto_uv=...)" : "uv_transform(auto_uv=...)")
+					: (is_tile_stage ? "tile(world_uv=...)" : "uv_transform(world_uv=...)");
+				bool wuv_en = self.compile_const_world_uv_arg(arg.value, wwhat, &wuv)!;
+				self.set_prog_world_uv(dst_mreg, wuv_en, wuv);
 			default:
 				self.fail_fmt(e, is_tile_stage ? "Unknown tile() argument '%s'" : "Unknown uv_transform() argument '%s'", arg.name);
 				return TEX_COMPILE_ERROR~;

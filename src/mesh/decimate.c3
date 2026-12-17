@@ -1475,6 +1475,19 @@ fn void classify_initial_edge(
 	}
 }
 
+fn void finalize_decimate_uvs(PolyMesh* out, bool auto_uv) @local
+{
+	if (!out.is_empty() && auto_uv)
+	{
+		out.fill_default_box_uvs(1.0);
+	}
+	else if (out.is_empty())
+	{
+		out.uvs.clear();
+		out.uvs_auto = false;
+	}
+}
+
 fn PolyMesh op_decimate_core(
 	PolyMesh* mesh,
 	DecimateOptions opts,
@@ -1485,11 +1498,13 @@ fn PolyMesh op_decimate_core(
 	sz input_tris = mesh.tri_count();
 	PolyMesh out;
 	out.init_like(mesh, allocator);
+	bool auto_uv = mesh.uvs_auto;
 
 	@pool()
 	{
 		sz vert_count = mesh.verts.len();
-		bool has_uvs = mesh.uvs.len() == mesh.face_verts.len() && mesh.uvs.len() > 0;
+		// Auto-generated metric box UVs are not authored chart boundaries and must not lock QEM collapses.
+		bool has_uvs = !auto_uv && mesh.uvs.len() == mesh.face_verts.len() && mesh.uvs.len() > 0;
 		bool detect_sharp = opts.sharp_angle_deg > 0.0 && opts.sharp_angle_deg < 180.0;
 		double cos_sharp = detect_sharp ? math::cos(kmath::deg_to_rad(opts.sharp_angle_deg)) : -2.0;
 
@@ -1766,6 +1781,7 @@ fn PolyMesh op_decimate_core(
 		}
 	};
 
+	finalize_decimate_uvs(&out, auto_uv);
 	return out;
 }
 
@@ -1825,6 +1841,7 @@ fn PolyMesh? op_decimate_symmetric(
 
 	PolyMesh mirrored = op_mirror(&half_dec, X, keep_original: true, weld: true, allocator: allocator);
 	mirrored.copy_meta_from(mesh);
+	finalize_decimate_uvs(&mirrored, mesh.uvs_auto);
 	return mirrored;
 }
 

@@ -44,6 +44,8 @@ struct MaterialDef
 	Vec3f attenuation_color;    // display sRGB [0, 1] (valid when `has_volume`, else {1, 1, 1})
 	bool has_volume;            // true when volume thickness or attenuation was configured
 	float dispersion;           // >= 0 (`KHR_materials_dispersion.dispersion`; 0 disables)
+	bool has_world_uv;          // true when world-space auto-UV box projection is enabled on this material
+	Vec2f world_uv;             // repeats per final world meter when `has_world_uv` (`{1, 1}` = 1 repeat/m)
 }
 
 <*
@@ -81,6 +83,15 @@ fn Vec3f MaterialDef.effective_specular_color(self) => self.has_specular ? self.
  @return "Display sRGB attenuation color in `[0, 1]`"
 *>
 fn Vec3f MaterialDef.effective_attenuation_color(self) => self.has_volume ? self.attenuation_color : (Vec3f){ 1.0f, 1.0f, 1.0f };
+
+<*
+ Return the effective world-space UV repeats per final world meter (`{ 1, 1 }` when unset).
+
+ @param self : "Material definition to query"
+
+ @return "World-space UV repeats per final world meter"
+*>
+fn Vec2f MaterialDef.effective_world_uv(self) => self.has_world_uv ? self.world_uv : (Vec2f){ 1.0f, 1.0f };
 
 <* One named part inside a `Scene`. *>
 struct ScenePart
@@ -584,6 +595,8 @@ fn MaterialDef default_material()
 		.attenuation_color = { 1.0f, 1.0f, 1.0f },
 		.has_volume = false,
 		.dispersion = 0.0f,
+		.has_world_uv = false,
+		.world_uv = { 1.0f, 1.0f },
 	};
 }
 

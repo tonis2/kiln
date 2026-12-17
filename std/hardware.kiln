@@ -99,3 +99,79 @@ def wheel(r=0.35, width=0.22, hub_r=0.16, segs=24) =
     (hub_r * 0.42, width * 0.36),
     (0.0, width * 0.36)
   ], segs=segs, axis=x)
+
+# Extruded spur gear with trapezoidal tooth profile and optional central bore, centered at origin along `axis`.
+def gear(r=0.30, teeth=12, thick=0.06, bore_r=0.08, tooth_h=0.045, axis=y) {
+  n = max(4, round(teeth))
+  step = 360.0 / n
+  r_root = max(0.01, r - tooth_h * 0.45)
+  r_tip = r + tooth_h * 0.55
+  pts = [
+    (
+      cos(rad((i + ((k == 0) ? 0.14 : (k == 1) ? 0.30 : (k == 2) ? 0.52 : 0.68)) * step))
+        * ((k == 1 || k == 2) ? r_tip : r_root),
+      sin(rad((i + ((k == 0) ? 0.14 : (k == 1) ? 0.30 : (k == 2) ? 0.52 : 0.68)) * step))
+        * ((k == 1 || k == 2) ? r_tip : r_root)
+    )
+    for i in range(n)
+    for k in range(4)
+  ]
+  body = extrude2d(pts, -thick * 0.5, thick * 0.5, axis=axis)
+  (
+    (bore_r > 0.0)
+      ? (body | cut(cyl(bore_r, thick * 2.5, segs=max(12, n), axis=axis)))
+      : body
+  )
+}
+
+# Radial dial tick marks in the XY plane facing +Z (longer/wider major ticks every `major_every` steps).
+def radial_ticks(r=0.45, count=12, tick_len=0.06, tick_w=0.015, thick=0.012, major_every=3, major_scale=1.5) {
+  n = max(1, round(count))
+  me = max(0, round(major_every))
+  merge([
+    box(
+      (me > 0 && (i % me) == 0) ? tick_w * min(1.6, 0.5 + 0.5 * major_scale) : tick_w,
+      (me > 0 && (i % me) == 0) ? tick_len * major_scale : tick_len,
+      thick
+    )
+      | move(0, r - ((me > 0 && (i % me) == 0) ? tick_len * major_scale : tick_len) * 0.5, 0)
+      | rot(0, 0, -i * 360.0 / n)
+    for i in range(n)
+  ])
+}
+
+# Complete clock face in the XY plane facing +Z with back plate, beveled bezel, 12 ticks, pin, and hands.
+def clock_dial(r=0.50, thick=0.05, bezel_w=0.04, hour_deg=300, min_deg=60) {
+  bw = min(bezel_w, r * 0.35)
+  inner_r = max(0.05, r - bw)
+  plate = cyl(r, thick * 0.70, segs=32, axis=z)
+    | move(0, 0, -thick * 0.15)
+  bezel = cyl(r, thick * 0.80, segs=32, axis=z)
+    | cut(cyl(inner_r, thick * 1.4, segs=32, axis=z))
+    | bevel(sharp, min(bw, thick * 0.80) * 0.20, segs=1)
+    | move(0, 0, thick * 0.10)
+  ticks = radial_ticks(
+    r=inner_r * 0.92,
+    count=12,
+    tick_len=inner_r * 0.16,
+    tick_w=max(0.008, r * 0.03),
+    thick=thick * 0.16,
+    major_every=3,
+    major_scale=1.5
+  )
+    | move(0, 0, thick * 0.24)
+  h_len = inner_r * 0.56
+  h_tail = h_len * 0.18
+  hour_hand = box(max(0.012, r * 0.065), h_len + h_tail, thick * 0.14)
+    | move(0, (h_len - h_tail) * 0.5, thick * 0.28)
+    | rot(0, 0, -hour_deg)
+  m_len = inner_r * 0.80
+  m_tail = m_len * 0.16
+  min_hand = box(max(0.009, r * 0.042), m_len + m_tail, thick * 0.12)
+    | move(0, (m_len - m_tail) * 0.5, thick * 0.38)
+    | rot(0, 0, -min_deg)
+  pin = cyl(max(0.014, r * 0.07), thick * 0.36, segs=16, axis=z)
+    | bevel(sharp, min(r * 0.012, thick * 0.05), segs=1)
+    | move(0, 0, thick * 0.34)
+  merge([plate, bezel, ticks, hour_hand, min_hand, pin])
+}

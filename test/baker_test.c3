@@ -14,6 +14,7 @@ import kiln::tex;
 macro void assign_grid_quad_uvs(PolyMesh* m, int cols, int rows)
 {
 	m.uvs.clear();
+	m.uvs_auto = false;
 	m.uvs.reserve(m.face_verts.len());
 	float cw = 1.0f / (float)cols;
 	float ch = 1.0f / (float)rows;
@@ -135,6 +136,8 @@ macro PolyMesh make_uv_thin_l(double t, double len, Allocator allocator = mem)
 macro PolyMesh make_subrect_quad(Allocator allocator = mem)
 {
 	PolyMesh q = mesh::prim_plane(1.0, 1.0, 1, 1, allocator)!!;
+	q.uvs.clear();
+	q.uvs_auto = false;
 	q.uvs.push({ 0.25f, 0.25f });
 	q.uvs.push({ 0.75f, 0.25f });
 	q.uvs.push({ 0.75f, 0.75f });
@@ -146,6 +149,8 @@ fn void test_missing_uvs_and_invalid_args()
 {
 	PolyMesh box = mesh::prim_box(1.0, 1.0, 1.0)!!;
 	defer box.free();
+	box.uvs.clear();
+	box.uvs_auto = false;
 	TriMesh tri = box.triangulate(mem);
 	defer tri.free();
 
@@ -249,6 +254,8 @@ fn void test_gltf_uv_origin_tangents_and_hidden_occluders()
 	PolyMesh plane = mesh::prim_plane(2.0, 2.0, 1, 1)!!;
 	defer plane.free();
 	// prim_plane single quad face is { v00(-1,0,-1), v01(-1,0,+1), v11(+1,0,+1), v10(+1,0,-1) }.
+	plane.uvs.clear();
+	plane.uvs_auto = false;
 	plane.uvs.push({ 0.0f, 0.0f }); // (-1, 0, -1) -> top-left
 	plane.uvs.push({ 0.0f, 1.0f }); // (-1, 0, +1) -> bottom-left
 	plane.uvs.push({ 1.0f, 1.0f }); // (+1, 0, +1) -> bottom-right
@@ -575,6 +582,8 @@ fn void test_zero_leaks_single_and_multithreaded()
 		// Exercise error path under tracker as well.
 		PolyMesh no_uv = mesh::prim_box(1.0, 1.0, 1.0, &tracker)!!;
 		defer no_uv.free();
+		no_uv.uvs.clear();
+		no_uv.uvs_auto = false;
 		TriMesh no_uv_tri = no_uv.triangulate(&tracker);
 		defer no_uv_tri.free();
 		test::@error(tex::bake_geometry_maps(&no_uv, &no_uv_tri, null, { .res = 32 }, &tracker), tex::BAKE_NO_UVS);
@@ -743,6 +752,8 @@ fn void test_curvature_concave_l_shape_pocket_and_flat_plane()
 		double r2 = v.x * v.x + v.z * v.z;
 		v.y = -0.35 * math::exp(-r2 / (2.0 * 0.35 * 0.35));
 	}
+	pocket.uvs.clear();
+	pocket.uvs_auto = false;
 	pocket.uvs.reserve(pocket.face_verts.len());
 	foreach (vi : pocket.face_verts)
 	{
@@ -977,6 +988,8 @@ fn void test_synth_uv_jacobian_normals_rotated_and_mirrored()
 	{
 		PolyMesh plane = mesh::prim_plane(1.0, 1.0, 1, 1)!!;
 		defer plane.free();
+		plane.uvs.clear();
+		plane.uvs_auto = false;
 		for (sz k = 0; k < 4; k++) plane.uvs.push(layout[k]);
 
 		TriMesh ptri = plane.triangulate(mem);
@@ -1021,6 +1034,8 @@ fn void test_bent_normal_tilts_away_from_wall_and_dilates()
 	// so `+U` maps to `+X` and gutters exist outside the chart.
 	PolyMesh floor = mesh::prim_plane(2.0, 2.0, 1, 1)!!;
 	defer floor.free();
+	floor.uvs.clear();
+	floor.uvs_auto = false;
 	floor.uvs.push({ 0.25f, 0.25f }); // (-1, 0, -1)
 	floor.uvs.push({ 0.25f, 0.75f }); // (-1, 0, +1)
 	floor.uvs.push({ 0.75f, 0.75f }); // (+1, 0, +1)

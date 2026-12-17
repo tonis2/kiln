@@ -1,6 +1,6 @@
 # Standard Library Catalog (`std/`)
 
-`kiln` ships with **92 public macros across 9 modules**: parametric geometry (`std/hardware.kiln`, `std/arch.kiln`, `std/organic.kiln`, `std/anatomy.kiln`), procedural masks & smart shaders (`std/masks.kiln`, `std/materials.kiln`, `std/characters.kiln`), VFX shaders & spell shells (`std/vfx.kiln`), and declarative animation helpers (`std/anim.kiln`). All geometry dimensions are in native right-handed **Y-up** meters.
+`kiln` ships with **107 public macros across 9 modules**: parametric geometry (`std/hardware.kiln`, `std/arch.kiln`, `std/organic.kiln`, `std/anatomy.kiln`), procedural masks & smart shaders (`std/masks.kiln`, `std/materials.kiln`, `std/characters.kiln`), VFX shaders & spell shells (`std/vfx.kiln`), and declarative animation helpers (`std/anim.kiln`). All geometry dimensions are in native right-handed **Y-up** meters.
 
 ```python
 import "std/hardware.kiln"
@@ -16,9 +16,9 @@ import "std/anim.kiln"
 
 ---
 
-## `std/hardware.kiln` (8 Macros)
+## `std/hardware.kiln` (11 Macros)
 
-Parametric fasteners, brackets, latches, handles, and mechanical wheels. Round parts take `segs` (and `rings` / `bend_segs`) so small or distant detail can fit a low-poly triangle budget.
+Parametric fasteners, brackets, latches, handles, mechanical wheels, gears, and clock dials. Round parts take `segs` (and `rings` / `bend_segs`) so small or distant detail can fit a low-poly triangle budget.
 
 | Macro & Signature | Geometry & Orientation |
 |---|---|
@@ -30,6 +30,9 @@ Parametric fasteners, brackets, latches, handles, and mechanical wheels. Round p
 | `handle_bar(span=0.30, stand_h=0.06, bar_r=0.016, segs=12, bend_segs=5)` | Swept D-shaped industrial grab handle with rounded bends; feet seated at `y = 0` |
 | `crate_latch(w=0.10, h=0.14, d=0.03, segs=12)` | Beveled latch hasp plate with hinge barrel (`+Y`) and slotted clasp cutout |
 | `wheel(r=0.35, width=0.22, hub_r=0.16, segs=24)` | Upright beveled wheel with dual-sided recessed hub dish and axle boss (axle along `X`) |
+| `gear(r=0.30, teeth=12, thick=0.06, bore_r=0.08, tooth_h=0.045, axis=y)` | Extruded spur gear with trapezoidal teeth and optional central bore (`bore_r > 0`), centered along `axis` |
+| `radial_ticks(r=0.45, count=12, tick_len=0.06, tick_w=0.015, thick=0.012, major_every=3, major_scale=1.5)` | Radial dial tick marks in the XY plane facing `+Z`, with longer/wider major ticks every `major_every` steps |
+| `clock_dial(r=0.50, thick=0.05, bezel_w=0.04, hour_deg=300, min_deg=60)` | Complete clock face in the XY plane facing `+Z` (back plate, beveled outer bezel ring, 12 `radial_ticks`, center pin, and rotated hour/minute hands) |
 
 ### Example
 
@@ -38,6 +41,7 @@ import "std/hardware.kiln"
 
 material iron = preset("cast_iron", wear=0.6)
 material steel = preset("brushed_steel", wear=0.4)
+material brass = pbr(color="#d4a84f", rough=0.25, metal=0.95)
 
 bracket = bracket_l(w=0.30, h=0.30, d=0.18, t=0.04) | ground() | mat(iron)
 bolts = [
@@ -46,13 +50,15 @@ bolts = [
     | mat(steel)
   for z in [-0.045, 0.045]
 ] | merge()
+cog = gear(r=0.24, teeth=16, thick=0.05, axis=z) | move(0, 0.35, 0) | mat(brass)
+clock = clock_dial(r=0.42, hour_deg=300, min_deg=60) | move(0.9, 0.6, 0) | mat(brass)
 ```
 
 ---
 
-## `std/arch.kiln` (7 Macros)
+## `std/arch.kiln` (19 Macros)
 
-Modular architectural building blocks ready for kitbashing and level assembly.
+Modular architectural, roofing, timber framing, masonry, and diorama plinth building blocks ready for kitbashing and level assembly.
 
 | Macro & Signature | Geometry & Orientation |
 |---|---|
@@ -63,6 +69,18 @@ Modular architectural building blocks ready for kitbashing and level assembly.
 | `stair_flight(steps=6, width=1.2, rise=0.18, run=0.28)` | Stepped staircase extruded cleanly along `X`, centered in `X`/`Z` and grounded at `y = 0` |
 | `window_frame(w=1.0, h=1.3, depth=0.16, frame_t=0.08)` | Four-pane window frame with recessed central mullion and transom crossbar, centered at origin |
 | `battlement(w=2.4, h=1.1, depth=0.45, merlons=3)` | Crenellated castle parapet wall segment with `merlons` merlons and embrasures, grounded at `y = 0` |
+| `roof_gable(span=4.0, depth=5.0, rise=1.6, overhang=0.25, thick=0.14)` | Pitched two-slope chevron gable roof extruded along `Z`; bearing plates at `x = ±span/2` sit at `y = 0` with overhang eaves |
+| `roof_hip(span=4.0, depth=5.0, rise=1.6, overhang=0.25, thick=0.14)` | Four-slope hipped roof lofted from eave footprint at `y = 0` up to a clamped ridge at `y = rise` |
+| `roof_pyramid(w=3.0, d=3.0, rise=2.2, overhang=0.20, thick=0.12)` | Four-sided pyramidal tower/turret roof rising to apex at `y = rise` with optional base fascia skirt `thick`, grounded at `y = 0` |
+| `shingle_slope(w=4.0, length=2.4, rows=6, cols=8, thick=0.025, overlap=0.15)` | Staggered overlapping roof shingle courses in XZ (`w` along `X`, `length` along `Z`), seated at `y = 0` |
+| `dormer(w=1.0, h=1.2, depth=1.1, roof_rise=0.45, overhang=0.12, thick=0.08)` | Gable-roofed dormer housing with side cheeks, front window cutout/frame, sill, and pitched roof cap, grounded at `y = 0`, facing `+Z` |
+| `chimney(w=0.65, d=0.65, h=1.8, cap_overhang=0.08, flues=1)` | Stepped masonry chimney stack with corbelled crown cap and `flues` terracotta flue pot(s), grounded at `y = 0` |
+| `porch_hood(w=1.6, depth=0.9, rise=0.38, thick=0.08, brackets=true)` | Cantilevered entry canopy extending `+Z` from `z = 0`, with optional diagonal timber support brackets (`beam_between`) |
+| `frame_rect(w=1.2, h=1.8, depth=0.12, bar_w=0.08)` | Four-sided beveled rectangular timber framing ring centered at origin |
+| `half_timber_bay(w=2.0, h=2.4, depth=0.12, bar_w=0.10, brace="x")` | Modular half-timbered wall bay centered at origin with `brace="x"\|"k"\|"slash"\|"backslash"\|"studs"\|"none"` |
+| `fence(length=2.4, height=1.0, style="picket", posts=3, post_w=0.08, rail_h=0.05)` | Modular fence run along `X` grounded at `y = 0`; supports `"picket"` (pointed pickets) and `"rail"` (split rails) |
+| `stone_wall(length=2.4, h=0.9, depth=0.35, courses=3, steps=0)` | Coursed staggered beveled stone wall along `X` grounded at `y = 0`; `steps > 0` terraces height across `steps` segments |
+| `strata_slab(w=6.0, d=6.0, layers=3, h=0.6, taper=0.08)` | Layered tabletop diorama base plinth with `layers` stepped beveled geological strata, grounded at `y = 0` |
 
 ### Example
 
@@ -70,10 +88,13 @@ Modular architectural building blocks ready for kitbashing and level assembly.
 import "std/arch.kiln"
 
 material stone = preset("stone_brick", grime=0.5)
+material timber = preset("oak_wood", wear=0.3)
 
-gate = arch_block(w=2.2, h=2.6, depth=0.5, opening_w=1.2, spring_h=1.4) | mat(stone)
-parapet = battlement(w=2.2, h=0.9, depth=0.5, merlons=3) | on(gate) | mat(stone)
-steps = stair_flight(steps=4, width=1.2) | move(0, 0, 0.85) | mat(stone)
+plinth = strata_slab(w=6.0, d=5.0, layers=3, h=0.5) | mat(stone)
+bay = half_timber_bay(w=2.4, h=2.2, brace="k") | move(0, 1.6, 0) | mat(timber)
+roof = roof_gable(span=3.2, depth=3.6, rise=1.2) | move(0, 2.7, 0) | mat(stone)
+stack = chimney(h=2.0, flues=2) | move(1.0, 2.4, -0.8) | mat(stone)
+wall = stone_wall(length=3.0, h=0.9, steps=3) | move(0, 0.5, 1.6) | mat(stone)
 ```
 
 ---
@@ -273,7 +294,7 @@ vortex = vfx_spell_vortex(h=1.8) | mat(fire) | anim(spin(axis=y, duration=1.2), 
 
 ## `std/anim.kiln` (9 Macros)
 
-Ready-to-use declarative game-scene animation helpers returning target-free `AnimDef` values attachable to meshes, `group(...)` rigs, or materials via `| anim(...)` (see [`animations.md`](animations.md)). Parameters named `axis` accept axis strings (`"x"`, `"y"`, `"z"`, `"-x"`, `"-y"`, `"-z"`) or 3-tuples `(ax, ay, az)`.
+Ready-to-use declarative game-scene animation helpers returning target-free `AnimDef` values attachable to meshes, `group(...)` rigs, or materials via `| anim(...)` (see [`animations.md`](animations.md)). Parameters named `axis` accept bare identifiers (`axis=x`, `axis=-z`), strings (`"x"`, `"y"`, `"z"`, `"-x"`, `"-y"`, `"-z"`), or 3-tuples `(ax, ay, az)`.
 
 | Macro & Signature | Animation Behavior |
 |---|---|

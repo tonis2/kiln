@@ -12,7 +12,9 @@ import std::collections::map;
 import std::io::file;
 import std::io::path;
 import std::math;
+import std::os;
 import std::os::env;
+import libc;
 import kiln::kmath;
 import kiln::mesh;
 import kiln::sandbox;
@@ -210,6 +212,8 @@ struct Evaluator
 	List {EvalSnapshot} eval_popped_undos;
 	<* Owned directory of the currently executing script (empty means CWD). *>
 	String base_dir;
+	<* Owned directory containing the running executable (empty if unavailable). *>
+	String exe_dir;
 	<* Owned optional MCP sandbox root restricting non-`std/` imports. *>
 	String sandbox_root;
 	<* Active canonical paths currently being imported (cycle guard). *>
@@ -916,6 +920,10 @@ fn void Evaluator.init(&self, Allocator allocator)
 	self.err_buf.init(allocator);
 	self.eval_popped_undos.init(allocator);
 	self.import_stack.init(allocator);
+	if (try detected_exe_dir = resolve_current_exe_dir(allocator))
+	{
+		self.exe_dir = detected_exe_dir;
+	}
 }
 
 <*
@@ -950,6 +958,7 @@ fn void Evaluator.free(&self)
 	self.eval_popped_undos.free();
 
 	free_owned_str(&self.base_dir, self.allocator);
+	free_owned_str(&self.exe_dir, self.allocator);
 	free_owned_str(&self.sandbox_root, self.allocator);
 	foreach (&p : self.import_stack) free_owned_str(p, self.allocator);
 	self.import_stack.free();
@@ -970,6 +979,18 @@ fn void Evaluator.set_base_dir(&self, String dir)
 }
 
 <*
+ Set the executable directory used as a fallback root for resolving `std/` imports.
+
+ @param [&inout] self : "Evaluator to configure"
+ @param [in] dir : "Executable directory path (copied; empty disables exe-relative lookup)"
+*>
+fn void Evaluator.set_exe_dir(&self, String dir)
+{
+	free_owned_str(&self.exe_dir, self.allocator);
+	self.exe_dir = dup_owned_str(dir, self.allocator);
+}
+
+<*
  Restrict non-`std/` `import` statements to paths within `root`.
 
  @param [&inout] self : "Evaluator to configure"
@@ -984,7 +1005,7 @@ fn void Evaluator.set_sandbox_root(&self, String root)
 <*
  Reset `self` back to a fresh empty scene with no variables, macros, history, or checkpoints.
 
- Preserves configured `base_dir` and `sandbox_root`.
+ Preserves configured `base_dir`, `exe_dir`, and `sandbox_root`.
 
  @param [&inout] self : "Evaluator to reset"
 *>
@@ -992,12 +1013,16 @@ fn void Evaluator.reset(&self)
 {
 	Allocator alloc = self.allocator;
 	String saved_base = self.base_dir;
+	String saved_exe = self.exe_dir;
 	String saved_sandbox = self.sandbox_root;
 	self.base_dir = {};
+	self.exe_dir = {};
 	self.sandbox_root = {};
 	self.free();
 	self.init(alloc);
 	self.base_dir = saved_base;
+	free_owned_str(&self.exe_dir, alloc);
+	self.exe_dir = saved_exe;
 	self.sandbox_root = saved_sandbox;
 }
 
@@ -1368,17 +1393,21 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 					}
 				}
 
+				bool is_empty = (mesh.verts.len() == 0 || mesh.faces.len() == 0);
 				if (!smooth_set)
 				{
 					mesh.smooth_shading = self.ev.scene.default_smooth;
 					mesh.smooth_angle_deg = self.ev.scene.default_smooth_angle;
 				}
-				if (!pivot_set)
+				if (!pivot_set && !is_empty)
 				{
 					mesh::op_set_pivot(&mesh, self.ev.scene.default_pivot, self.ev.default_pivot_custom);
 				}
 
-				self.check_part_warnings(name, &mesh);
+				if (!is_empty)
+				{
+					self.check_part_warnings(name, &mesh);
+				}
 				var_map_remove(&self.ev.vars, name);
 				self.ev.scene.set_part(name, mesh);
 				mesh = {}; // ownership moved into `self.ev.scene`
@@ -1439,6 +1468,7 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 
 fn void EvalCtx.check_part_warnings(&self, String name, PolyMesh* mesh)
 {
+	if (mesh.verts.len() == 0 || mesh.faces.len() == 0) return;
 	MeshInvariants inv = mesh::check_invariants(mesh);
 	if (inv.faces == 0)
 	{
@@ -2575,12 +2605,18 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "color":
 			return self.eval_color_builtin(prog, e, args, piped);
 
+		case "empty":
 		case "box":
 		case "sphere":
 		case "icosphere":
 		case "cyl":
 		case "cone":
 		case "torus":
+		case "arch":
+		case "wedge":
+		case "prism":
+		case "gable":
+		case "beam_between":
 		case "capsule":
 		case "plane":
 		case "head_base":
@@ -2772,6 +2808,46 @@ fn bool has_param(ParamDef[] params, String name) @local
 	return false;
 }
 
+fn bool is_axis_param(String param_name) @local @inline
+{
+	return param_name == "axis" || param_name.ends_with("_axis");
+}
+
+fn bool is_axis_ident_name(String name) @local @inline
+{
+	return name == "x" || name == "y" || name == "z" || name == "X" || name == "Y" || name == "Z";
+}
+
+fn Value? EvalCtx.eval_macro_arg_expr(&self, Program* expr_prog, ExprId eid, String param_name)
+{
+	if (is_axis_param(param_name))
+	{
+		Expr expr = *expr_prog.expr(eid);
+		if (expr.kind == IDENT && is_axis_ident_name(expr.name))
+		{
+			if (!self.has_bound_ident(expr.name))
+			{
+				return val_str(expr.name, self.ev.allocator);
+			}
+			Value v = self.eval_expr(expr_prog, eid)!;
+			if (v.kind == STRING || v.kind == TUPLE || v.kind == LIST) return v;
+			// Non-axis bindings (e.g. `for x in ...`) fall back to bare axis name, matching `parse_axis_arg`.
+			v.free();
+			return val_str(expr.name, self.ev.allocator);
+		}
+		if (expr.kind == UNARY && expr.unary.op == NEG)
+		{
+			Expr inner = *expr_prog.expr(expr.unary.operand);
+			if (inner.kind == IDENT && !self.has_bound_ident(inner.name) && is_axis_ident_name(inner.name))
+			{
+				char[2] signed_axis = { '-', inner.name[0] };
+				return val_str((String)signed_axis[..], self.ev.allocator);
+			}
+		}
+	}
+	return self.eval_expr(expr_prog, eid);
+}
+
 fn Value? EvalCtx.eval_user_macro(&self, Program* caller_prog, Expr call_expr, MacroDef def, CallArg[] args, Value* piped)
 {
 	if (self.ev.call_depth >= MAX_CALL_DEPTH)
@@ -2803,8 +2879,7 @@ fn Value? EvalCtx.eval_user_macro(&self, Program* caller_prog, Expr call_expr, M
 
 	foreach (arg : args)
 	{
-		Value v = self.eval_expr(caller_prog, arg.value)!;
-		defer v.free();
+		String param_name;
 		if (arg.name.len == 0)
 		{
 			if (pos_idx >= params.len)
@@ -2812,9 +2887,7 @@ fn Value? EvalCtx.eval_user_macro(&self, Program* caller_prog, Expr call_expr, M
 				self.set_errorf(arg.line, arg.col, "Too many positional arguments for '%s' (expected at most %d)", call_expr.call.callee, params.len);
 				return EVAL_ERROR~;
 			}
-			Value moved = v;
-			v = {};
-			var_map_set(&frame, params[pos_idx].name, moved);
+			param_name = params[pos_idx].name;
 			pos_idx++;
 		}
 		else
@@ -2824,15 +2897,15 @@ fn Value? EvalCtx.eval_user_macro(&self, Program* caller_prog, Expr call_expr, M
 				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, call_expr.call.callee);
 				return EVAL_ERROR~;
 			}
-			if (frame.has_key(arg.name))
-			{
-				self.set_errorf(arg.line, arg.col, "Multiple values passed for parameter '%s' of '%s'", arg.name, call_expr.call.callee);
-				return EVAL_ERROR~;
-			}
-			Value moved = v;
-			v = {};
-			var_map_set(&frame, arg.name, moved);
+			param_name = arg.name;
 		}
+		if (frame.has_key(param_name))
+		{
+			self.set_errorf(arg.line, arg.col, "Multiple values passed for parameter '%s' of '%s'", param_name, call_expr.call.callee);
+			return EVAL_ERROR~;
+		}
+		Value v = self.eval_macro_arg_expr(caller_prog, arg.value, param_name)!;
+		var_map_set(&frame, param_name, v);
 	}
 
 	// Evaluate missing default expressions in caller/global scope.
@@ -2844,7 +2917,7 @@ fn Value? EvalCtx.eval_user_macro(&self, Program* caller_prog, Expr call_expr, M
 			self.set_errorf(call_expr.line, call_expr.col, "Missing required argument '%s' for '%s'", p.name, call_expr.call.callee);
 			return EVAL_ERROR~;
 		}
-		Value dv = self.eval_expr(def_prog, p.default_value)!;
+		Value dv = self.eval_macro_arg_expr(def_prog, p.default_value, p.name)!;
 		var_map_set(&frame, p.name, dv);
 	}
 
@@ -3291,6 +3364,119 @@ fn Value? EvalCtx.eval_minmax(&self, Program* prog, Expr e, CallArg[] args, bool
 
 // --- File Imports & Sandboxed Asset Path Resolution ---
 
+extern fn char* posix_realpath(ZString path, char* resolved_path) @cname("realpath") @feat(POSIX) @local;
+
+<*
+ Resolve the directory containing the running executable, resolving symlinks where supported.
+
+ @param [&inout] allocator : "Allocator for the returned directory path"
+
+ @return "Owned directory path containing the running executable"
+ @return? EVAL_ERROR
+*>
+fn String? resolve_current_exe_dir(Allocator allocator)
+{
+	String out_heap = "";
+	bool caller_passed_tmem = (allocator == tmem);
+	@pool()
+	{
+		String exe_path = "";
+
+		$switch:
+			$case env::DARWIN:
+				char[4096] buf;
+				uint size = buf.len;
+				if (darwin::darwin_NSGetExecutablePath(&buf, &size) == 0)
+				{
+					exe_path = ((ZString)&buf).str_view();
+				}
+				else if (size > buf.len)
+				{
+					char[] dyn_buf = alloc::new_array(tmem, char, (sz)size + 1);
+					if (darwin::darwin_NSGetExecutablePath(dyn_buf.ptr, &size) == 0)
+					{
+						exe_path = ((ZString)dyn_buf.ptr).str_view();
+					}
+				}
+			$case env::LINUX:
+				char[4096] buf;
+				sz n = libc::readlink("/proc/self/exe", &buf, (int)(buf.len - 1));
+				if (n > 0 && n < buf.len)
+				{
+					buf[n] = '\0';
+					exe_path = ((ZString)&buf).str_view();
+				}
+			$case env::WIN32:
+				Char16[4096] wbuf;
+				Win32_DWORD n = win32::getModuleFileNameW(null, (Win32_LPWSTR)&wbuf, wbuf.len);
+				if (n > 0 && n < wbuf.len)
+				{
+					if (try s = string::tfrom_wstring((WString)&wbuf))
+					{
+						exe_path = s;
+					}
+				}
+		$endswitch
+
+		if (exe_path.len == 0) return EVAL_ERROR~;
+
+		String resolved_exe = "";
+		$if env::POSIX:
+			char* resolved = posix_realpath(exe_path.zstr_tcopy(), null);
+			if (resolved != null)
+			{
+				defer libc::free(resolved);
+				String canon = ((ZString)resolved).str_view();
+				if (canon.len > 0)
+				{
+					resolved_exe = canon.tcopy();
+				}
+			}
+		$endif
+
+		if (resolved_exe.len == 0)
+		{
+			if (try abs = exe_path.to_absolute_path(tmem))
+			{
+				resolved_exe = (String)abs;
+			}
+			else
+			{
+				resolved_exe = exe_path;
+			}
+		}
+
+		Path exe_p = path::tnew(resolved_exe) ?? EVAL_ERROR~!;
+		String dir = exe_p.dirname();
+		if (dir.len == 0) return EVAL_ERROR~;
+		if (!caller_passed_tmem)
+		{
+			return dir.copy(allocator);
+		}
+		out_heap = dir.copy(mem);
+	};
+	defer out_heap.free(mem);
+	return out_heap.copy(allocator);
+}
+
+fn String? try_resolve_std_from_exe_dir(String exe_dir, String tail, Allocator allocator) @local => @pool()
+{
+	if (exe_dir.len == 0) return EVAL_ERROR~;
+	Path exe_p = exe_dir.to_absolute_path(tmem) ?? path::tnew(exe_dir) ?? EVAL_ERROR~!;
+	if (try std_p = exe_p.tappend("std"))
+	{
+		if (try hit = try_join_existing_file((String)std_p, tail, allocator)) return hit;
+	}
+	if (try parent_p = exe_p.parent())
+	{
+		if (try share_p = parent_p.tappend("share/kiln/std"))
+		{
+			if (try hit = try_join_existing_file((String)share_p, tail, allocator)) return hit;
+		}
+	}
+	return try_walk_up_std(exe_dir, tail, allocator);
+}
+
 fn String copy_resolved_path(String cand, bool make_abs, Allocator allocator) @local
 {
 	if (make_abs)
@@ -3486,6 +3672,10 @@ fn String? EvalCtx.resolve_std_import_path(&self, String raw_path, sz line, sz c
 			if (try hit = try_walk_up_std((String)cwd, tail, self.ev.allocator)) return hit;
 		}
 	};
+	if (self.ev.exe_dir.len > 0)
+	{
+		if (try hit = try_resolve_std_from_exe_dir(self.ev.exe_dir, tail, self.ev.allocator)) return hit;
+	}
 
 	self.set_errorf(line, col, "Cannot import '%s': file not found", raw_path);
 	return EVAL_ERROR~;

@@ -58,7 +58,9 @@ fn bool material_props_equal(MaterialDef a, MaterialDef b) @private
 		&& a.thickness == b.thickness
 		&& a.attenuation_distance == b.attenuation_distance
 		&& a.effective_attenuation_color() == b.effective_attenuation_color()
-		&& a.dispersion == b.dispersion;
+		&& a.dispersion == b.dispersion
+		&& a.has_world_uv == b.has_world_uv
+		&& a.effective_world_uv() == b.effective_world_uv();
 }
 
 // --- Shared material override & pre-evaluated first-arg helpers ---
@@ -138,6 +140,43 @@ fn Value*? EvalCtx.eval_or_first_val(
 }
 
 // --- Material keyword application & preset lookup ---
+
+fn bool? EvalCtx.parse_world_uv_value(&self, Value* v, sz line, sz col, String kw, Vec2f* out_scale)
+{
+	if (v.kind == BOOL)
+	{
+		*out_scale = { 1.0f, 1.0f };
+		return v.flag;
+	}
+	if (v.kind == NUMBER)
+	{
+		double s = self.expect_num(v, line, col, kw)!;
+		float fs = (float)s;
+		if (s <= 0.0 || !math::is_finite(fs) || fs <= 0.0f)
+		{
+			self.set_errorf(line, col, "%s scale must be finite and > 0 (or boolean)", kw);
+			return EVAL_ERROR~;
+		}
+		*out_scale = { fs, fs };
+		return true;
+	}
+	if (v.kind == TUPLE && v.elems != null && v.elems.len() == 2)
+	{
+		double u = self.expect_num(v.elems.get_ref(0), line, col, kw)!;
+		double vv = self.expect_num(v.elems.get_ref(1), line, col, kw)!;
+		float fu = (float)u;
+		float fv = (float)vv;
+		if (u <= 0.0 || vv <= 0.0 || !math::is_finite(fu) || !math::is_finite(fv) || fu <= 0.0f || fv <= 0.0f)
+		{
+			self.set_errorf(line, col, "%s scale must be finite and > 0 (or boolean)", kw);
+			return EVAL_ERROR~;
+		}
+		*out_scale = { fu, fv };
+		return true;
+	}
+	self.set_errorf(line, col, "%s must be a boolean, positive number, or positive 2-tuple (u, v)", kw);
+	return EVAL_ERROR~;
+}
 
 fn void? EvalCtx.apply_material_kwarg(&self, MaterialDef* mat, String kw, Value* v, sz line, sz col, String callee)
 {
@@ -259,6 +298,11 @@ fn void? EvalCtx.apply_material_kwarg(&self, MaterialDef* mat, String kw, Value*
 				return EVAL_ERROR~;
 			}
 			mat.dispersion = (float)disp;
+		case "world_uv":
+		case "auto_uv":
+			Vec2f wuv_scale = { 1.0f, 1.0f };
+			mat.has_world_uv = self.parse_world_uv_value(v, line, col, kw, &wuv_scale)!;
+			mat.world_uv = wuv_scale;
 		default:
 			self.set_errorf(line, col, "Unknown keyword argument '%s' for '%s'", kw, callee);
 			return EVAL_ERROR~;
@@ -283,6 +327,7 @@ fn MaterialDef? find_legacy_preset_def(String name) @local
 				.specular = 1.0f,
 				.specular_color = { 1.0f, 1.0f, 1.0f },
 				.attenuation_color = { 1.0f, 1.0f, 1.0f },
+				.world_uv = { 1.0f, 1.0f },
 			};
 		}
 	}
@@ -332,6 +377,7 @@ fn MaterialDef? find_preset_def(String name) @local
 		.attenuation_color = { 1.0f, 1.0f, 1.0f },
 		.has_volume = s.thickness > 1e-6f,
 		.dispersion = 0.0f,
+		.world_uv = { 1.0f, 1.0f },
 	};
 }
 
@@ -341,6 +387,14 @@ fn bool try_value_to_tex_binding(String name, Value* v, tex::TexBinding* out) @l
 {
 	switch (v.kind)
 	{
+		case BOOL:
+			*out = {
+				.name = name,
+				.is_color = false,
+				.scalar = v.flag ? 1.0f : 0.0f,
+			};
+			return true;
+
 		case NUMBER:
 			if (!math::is_finite(v.num)) return false;
 			*out = {
@@ -713,6 +767,8 @@ fn MaterialDef material_def_from_tex_program(String name, tex::TexProgram* prog)
 		.attenuation_color = prog.has_attenuation ? prog.attenuation_color : (Vec3f){ 1.0f, 1.0f, 1.0f },
 		.has_volume = has_vol,
 		.dispersion = math::is_finite(prog.dispersion) ? math::max(0.0f, prog.dispersion) : 0.0f,
+		.has_world_uv = prog.has_world_uv,
+		.world_uv = (prog.world_uv.x > 0.0f && prog.world_uv.y > 0.0f) ? prog.world_uv : (Vec2f){ 1.0f, 1.0f },
 	};
 
 	// Keep unbaked display factors identical to flat presets for untuned single-layer `preset(...)`.
@@ -921,6 +977,7 @@ fn Value? EvalCtx.eval_mat_pbr(&self, Program* prog, Expr e, CallArg[] args, Val
 		.specular = 1.0f,
 		.specular_color = { 1.0f, 1.0f, 1.0f },
 		.attenuation_color = { 1.0f, 1.0f, 1.0f },
+		.world_uv = { 1.0f, 1.0f },
 	};
 	MaterialOverrideState ov = material_override_begin(&mat);
 	String[*] pos_names = { "color", "roughness", "metallic" };

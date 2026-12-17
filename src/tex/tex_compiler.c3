@@ -113,6 +113,7 @@ bitstruct ProgPropsSet : ushort @private
 	bool uv_scale;
 	bool uv_offset;
 	bool uv_rot;
+	bool world_uv;
 	bool ktx_hint;
 	bool ior;
 	bool unlit;
@@ -600,6 +601,16 @@ fn void TexCompiler.set_prog_uv_rot(&self, uint dst_mreg, float rad)
 	{
 		self.prog.uv_rot = rad;
 		if (dst_mreg == 0u) self.props_set.uv_rot = true;
+	}
+}
+
+fn void TexCompiler.set_prog_world_uv(&self, uint dst_mreg, bool enabled, Vec2f scale)
+{
+	if (dst_mreg == 0u || !self.props_set.world_uv)
+	{
+		self.prog.has_world_uv = enabled;
+		self.prog.world_uv = scale;
+		if (dst_mreg == 0u) self.props_set.world_uv = true;
 	}
 }
 

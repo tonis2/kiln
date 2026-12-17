@@ -925,6 +925,7 @@ fn void lint_collect_mesh(
 	Allocator allocator
 ) @local
 {
+	if (mesh_ptr == null || mesh_ptr.is_empty()) return;
 	MeshInvariants inv = check_invariants(mesh_ptr);
 	foreach (&slot : part_mat_used) *slot = false;
 	sz mat_count = 0;
@@ -1008,6 +1009,7 @@ fn void lint_collect_group(
 			switch (c.kind)
 			{
 				case MESH:
+					if (c.mesh.is_empty()) continue;
 					PolyMesh* mptr = &c.mesh;
 					if (has_xform)
 					{
@@ -1190,7 +1192,9 @@ fn void emit_part_issues(
 				push_issue(report, info.name, "", "disjoint", "warning", msg);
 			}
 		}
-		if (info.has_uvs && info.uv_coverage > 1.05)
+		PolyMesh* sp_mesh = part_meshes[pidx];
+		if (sp_mesh.is_empty()) continue;
+		if (info.has_uvs && !sp_mesh.uvs_auto && info.uv_coverage > 1.05)
 		{
 			String msg = string::tformat(
 				"Part '%s' has overlapping UVs (coverage=%.3f > 1.0)",
@@ -1199,7 +1203,47 @@ fn void emit_part_issues(
 			);
 			push_issue(report, info.name, "", "uv_overlap", "warning", msg);
 		}
-		PolyMesh* sp_mesh = part_meshes[pidx];
+		if (!info.has_uvs)
+		{
+			bool has_wuv_mat = false;
+			String wuv_mat_name = "";
+			foreach (f : sp_mesh.faces)
+			{
+				if (f.count < 3) continue;
+				MatId mid = (sz)f.material < scene.materials.len() ? f.material : (MatId)0;
+				MaterialDef mat = scene.material_of(mid);
+				if (mat.has_world_uv)
+				{
+					has_wuv_mat = true;
+					wuv_mat_name = mat.name;
+					break;
+				}
+			}
+			if (has_wuv_mat)
+			{
+				String msg = wuv_mat_name.len > 0
+					? string::tformat(
+						"Part '%s' has no UVs for material '%s' with world_uv; run uv_project() or rebuild from a UV-bearing primitive",
+						info.name,
+						wuv_mat_name
+					)
+					: string::tformat(
+						"Part '%s' has no UVs for a material with world_uv; run uv_project() or rebuild from a UV-bearing primitive",
+						info.name
+					);
+				push_issue(report, info.name, "", "missing_uvs", "warning", msg);
+			}
+			else if (sp_mesh.uvs.len() > 0)
+			{
+				String msg = string::tformat(
+					"Part '%s' has incomplete UVs (%d entries for %d face corners); run unwrap() or uv_project()",
+					info.name,
+					sp_mesh.uvs.len(),
+					sp_mesh.face_verts.len()
+				);
+				push_issue(report, info.name, "", "missing_uvs", "warning", msg);
+			}
+		}
 		if (total_area > 0.0)
 		{
 			DenseDetail dense = find_dense_detail(sp_mesh, (double)report.total_tris / total_area);
@@ -1321,10 +1365,10 @@ fn SceneLintReport lint_scene(
 		List {PolyMesh*} part_meshes;
 		part_meshes.tinit(scene.parts.len());
 
-		// Collect visible root parts and world-transformed group leaf meshes.
+		// Collect visible non-empty root parts and world-transformed group leaf meshes.
 		foreach (scene_idx, &part : scene.parts)
 		{
-			if (part.hidden) continue;
+			if (part.hidden || part.mesh.is_empty()) continue;
 			lint_collect_mesh(
 				scene,
 				&report,

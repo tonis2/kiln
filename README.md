@@ -115,8 +115,8 @@ crystal = crystal_cluster(scale_s=0.45) | on(monolith) | mat(rune)
 ## Features
 
 ### Modeling, Characters & Sculpting
-- **Pipe-based `.kiln` DSL**: Transactional scripting with variables, `def` macros, comprehensions, `import` modules, named checkpoints, and atomic rollback on error.
-- **Manifold mesh kernel**: Double-precision Y-up primitives, `load()` for `.obj`/`.glb`/`.gltf`, alignment/arrays (`on`, `ground`, `mirror`, `radial`), curve builders (`extrude2d`, `lathe`, `loft`, `sweep`, `tube`, `skin_tree`), topology ops (`bevel`, `inset`, `loop_cut`, `subsurf`, `crease`, `cull_contacts`, `cull_under`), and deformers.
+- **Pipe-based `.kiln` DSL**: Transactional scripting with variables, `def` macros (with `axis` forwarding), comprehensions, CWD-independent `std/` `import` modules, named checkpoints, and atomic rollback on error.
+- **Manifold mesh kernel**: Double-precision Y-up primitives (`box`, `arch`, `wedge`, `prism`, `gable`, `beam_between`, partial `torus`, `empty()`), `load()` for `.obj`/`.glb`/`.gltf`, default metric UVs (`1.0 UV = 1.0 m`) with `merge()` UV backfill, alignment/arrays (`on`, `ground`, `mirror`, `radial`), curve builders (`extrude2d`, `lathe`, `loft`, `sweep`, `tube`, `skin_tree`), topology ops (`bevel`, `inset`, `loop_cut`, `subsurf`, `crease`, `cull_contacts`, `cull_under`), and deformers.
 - **Exact CSG & organic sculpting**: Manifold `add`/`cut`/`intersect`, analytic SDF modeling (`sdf_mesh`), `voxel_remesh`, QEM `decimate`, and sculpt brushes/strokes (`sculpt_brush`, `sculpt_stroke`, `mesh_filter`).
 - **3D character pipeline**: All-quad `humanoid_base` / `head_base` / `hand_base` with region tags, `kiln measure` turnaround calibration, `trace_turnaround`, `shape_ring`, surface-extracted garments (`extract`, `shrinkwrap`), hair locks, and high-to-low `bake_from`.
 
@@ -126,12 +126,12 @@ crystal = crystal_cluster(scale_s=0.45) | on(monolith) | mat(rune)
 
 ### Materials, Baking & Engine Export
 - **Procedural Tex-Graph & PBR baking**: Bytecode-compiled node graphs, 13 built-in smart presets, 3D/periodic patterns (`tile_grid`, `uneven_bricks`, `planks`, `wood_grain`, `weave_grid`, `voronoi`, `scratches`, `hammered`), `cell_uv`, 2D SDFs, spatial filters (`height_ao`, `slope_blur`), and seamless `tileable=true` synthesis.
-- **Auto-UV, MikkTSpace & KTX2 export**: Conformal LSCM `unwrap`, `--atlas` packing, multi-threaded BVH AO/cavity/curvature baking up to 4096×4096, selective `--bake-flat` / `--material` baking, shared material deduplication, and PNG or KTX2 (`--textures ktx2|uastc|etc1s`) export.
+- **Auto-UV, MikkTSpace & KTX2 export**: Default metric UVs on primitives/builders, per-material `world_uv` / `auto_uv` post-transform box projection, conformal LSCM `unwrap`, `--atlas` packing, multi-threaded BVH AO/cavity/curvature baking up to 4096×4096, selective `--bake-flat` / `--material` baking, shared material deduplication, and PNG or KTX2 (`--textures ktx2|uastc|etc1s`) export.
 - **Game-ready output**: Per-part `KHR_physics_rigid_bodies` colliders (`collider(...)`), `--lods`, `--quantize`, `--cull-hidden`, `--batch-flat`, and `collision.c3l` assembly lint (`inspect --lint`).
 
 ### Preview & Tooling
 - **Pure-CPU GGX studio previewer**: `quad`, `iso`, orthographic, 360° `ring`, and animation `strip` contact sheets, `--ref` silhouette diffs, debug camera framing (`--focus`, `--cam-yaw`/`--cam-pitch`), and channels including `clay` (matcap), PBR maps, and `uv`.
-- **Standard library & MCP server**: **92 public macros** across **9 `std/` modules**, plus a 4-tool sandboxed MCP server (`eval`, `inspect`, `export`, `tx`) over stdio or HTTP with progressive `spec` docs.
+- **Standard library & MCP server**: **107 public macros** across **9 `std/` modules**, plus a 4-tool sandboxed MCP server (`eval`, `inspect`, `export`, `tx`) over stdio or HTTP with progressive `spec` docs.
 
 
 ## Building & Testing
@@ -211,17 +211,17 @@ kiln --mcp-http 8080 --root .
 | [`examples/pillar.kiln`](examples/pillar.kiln) | 38 | 404 | Mossy brick pillar | Procedural `bricks`, directional `+Y` moss masks, concrete & weathered copper presets |
 | [`examples/flange.kiln`](examples/flange.kiln) | 34 | 1,012 | Mechanical mounting hub | Exact manifold CSG `add` + batched `cut(..., at=[...])`, per-face materials, `hex` pattern |
 
-### Standard Library (`std/`) — 92 Public Macros across 9 Modules
+### Standard Library (`std/`) — 107 Public Macros across 9 Modules
 
 | Module | Public Macros |
 |---|---|
 | [`std/anatomy.kiln`](std/anatomy.kiln) (22) | `smooth_base`, `anatomy_muscle_sdf`, `character_humanoid`, `fitted_garment`, `fitted_gloves`, `fitted_hair_short`, `hair_anime_bob`, plus legacy low-poly builders (`stylized_head`, `humanoid_body`, `quadruped_body`, `lp_hand`, `lp_boot`, `lp_belt`, `hair_short`, `hair_bob`, `hair_hood`, `iron_helmet`, ...) |
+| [`std/arch.kiln`](std/arch.kiln) (19) | `plank`, `beam`, `column_pillar`, `arch_block`, `stair_flight`, `window_frame`, `battlement`, `roof_gable`, `roof_hip`, `roof_pyramid`, `shingle_slope`, `dormer`, `chimney`, `porch_hood`, `frame_rect`, `half_timber_bay`, `fence`, `stone_wall`, `strata_slab` |
 | [`std/characters.kiln`](std/characters.kiln) (15) | `eye_sclera_mat`, `eye_iris_mat`, `eye_pupil_mat`, `lip_mat`, `stamp_relief`, `painted_skin`, `painted_cloth`, `painted_leather`, `painted_hair`, `painted_fur`, `smart_skin`, `smart_cloth`, `smart_fur`, `paint_eye`, `paint_face` |
+| [`std/hardware.kiln`](std/hardware.kiln) (11) | `hex_bolt`, `rivet`, `washer`, `hex_nut`, `bracket_l`, `handle_bar`, `crate_latch`, `wheel`, `gear`, `radial_ticks`, `clock_dial` |
 | [`std/anim.kiln`](std/anim.kiln) (9) | `anim_windmill`, `anim_fan`, `anim_planet_spin`, `anim_pickup_bob`, `anim_door_swing`, `anim_pendulum`, `anim_breathe`, `anim_beacon_glow`, `anim_water_scroll` |
 | [`std/vfx.kiln`](std/vfx.kiln) (9) | `vfx_fire_mat`, `vfx_arcane_mat`, `vfx_lightning_mat`, `vfx_slash_mat`, `vfx_rune_ring_mat`, `vfx_explosion_flipbook_mat`, `vfx_spell_vortex`, `vfx_spell_slash`, `vfx_spell_shockwave` |
-| [`std/hardware.kiln`](std/hardware.kiln) (8) | `hex_bolt`, `rivet`, `washer`, `hex_nut`, `bracket_l`, `handle_bar`, `crate_latch`, `wheel` |
 | [`std/materials.kiln`](std/materials.kiln) (8) | `smart_moss`, `smart_rust`, `smart_edge_chip`, `smart_grime`, `smart_stone_wall`, `smart_aged_bronze`, `smart_oak_planks`, `smart_woven_cloth` |
-| [`std/arch.kiln`](std/arch.kiln) (7) | `plank`, `beam`, `column_pillar`, `arch_block`, `stair_flight`, `window_frame`, `battlement` |
 | [`std/masks.kiln`](std/masks.kiln) (7) | `mask_edge_wear`, `mask_dirt`, `mask_dust`, `mask_rust`, `mask_ground`, `mask_light`, `mask_drips` |
 | [`std/organic.kiln`](std/organic.kiln) (7) | `rock_boulder`, `rock_crag`, `mushroom`, `tree_trunk`, `canopy_cluster`, `crystal_spire`, `crystal_cluster` |
 

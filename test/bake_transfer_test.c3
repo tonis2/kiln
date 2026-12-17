@@ -11,6 +11,7 @@ fn PolyMesh make_uv_quad_plane(double size = 1.0, double y_offset = 0.0, String 
 	if (y_offset != 0.0) p.transform(kmath::mat4d_translate({ 0.0, y_offset, 0.0 }));
 	// prim_plane single quad order: (-half,0,-half), (-half,0,+half), (+half,0,+half), (+half,0,-half)
 	p.uvs.clear();
+	p.uvs_auto = false;
 	p.uvs.push({ 0.04f, 0.04f });
 	p.uvs.push({ 0.04f, 0.96f });
 	p.uvs.push({ 0.96f, 0.96f });
@@ -71,6 +72,8 @@ fn PolyMesh make_two_slab_low(Allocator allocator = mem)
 	PolyMesh a = mesh::prim_plane(1.0, 1.0, 1, 1, allocator)!!;
 	defer a.free();
 	a.set_region_tag("a");
+	a.uvs.clear();
+	a.uvs_auto = false;
 	a.uvs.push({ 0.05f, 0.10f });
 	a.uvs.push({ 0.05f, 0.90f });
 	a.uvs.push({ 0.45f, 0.90f });
@@ -80,6 +83,8 @@ fn PolyMesh make_two_slab_low(Allocator allocator = mem)
 	defer b.free();
 	b.transform(kmath::mat4d_translate({ 0.0, 0.012, 0.0 }));
 	b.set_region_tag("b");
+	b.uvs.clear();
+	b.uvs_auto = false;
 	b.uvs.push({ 0.55f, 0.10f });
 	b.uvs.push({ 0.55f, 0.90f });
 	b.uvs.push({ 0.95f, 0.90f });

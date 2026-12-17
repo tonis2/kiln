@@ -327,6 +327,8 @@ struct PolyMesh
 	List {uint} face_verts;      // flat polygon loop vertex indices
 	List {Face} faces;           // face descriptors into `face_verts`
 	List {Vec2f} uvs;            // optional per-corner UVs (empty or matches `face_verts.len()`)
+	<* True when `uvs` were auto-generated (primitives/builders/backfill) rather than explicit unwrap/import. *>
+	bool uvs_auto;
 	bool smooth_shading;         // false = flat face normals, true = angle-weighted smooth normals
 	float smooth_angle_deg;      // crease threshold in degrees when `smooth_shading` is true
 	Vec3d pivot;                 // local export origin in mesh space
@@ -379,7 +381,7 @@ fn void PolyMesh.init(&self, Allocator allocator)
 }
 
 <*
- Copy mesh-level metadata (`smooth_shading`, `smooth_angle_deg`, `pivot`, `collider`,
+ Copy mesh-level metadata (`uvs_auto`, `smooth_shading`, `smooth_angle_deg`, `pivot`, `collider`,
  `extras`, `region_names`, and `anims`) from `src` onto `self`.
 
  @param [&inout] self : "Destination mesh"
@@ -389,6 +391,7 @@ fn void PolyMesh.init(&self, Allocator allocator)
 fn void PolyMesh.copy_meta_from(&self, PolyMesh* src)
 {
 	if (self == src) return;
+	self.uvs_auto = src.uvs_auto;
 	self.smooth_shading = src.smooth_shading;
 	self.smooth_angle_deg = src.smooth_angle_deg;
 	self.pivot = src.pivot;
@@ -464,6 +467,7 @@ fn void PolyMesh.clear(&self)
 	self.face_verts.clear();
 	self.faces.clear();
 	self.uvs.clear();
+	self.uvs_auto = false;
 	self.edge_creases.clear();
 }
 
@@ -486,6 +490,101 @@ fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
 		copy.edge_creases[entry.key] = entry.value;
 	};
 	return copy;
+}
+
+<*
+ Return true if `self` has no vertices or no faces.
+
+ @param [&in] self : "Mesh to inspect"
+
+ @return "True when `verts` or `faces` is empty"
+*>
+fn bool PolyMesh.is_empty(&self) @inline => self.verts.len() == 0 || self.faces.len() == 0;
+
+<*
+ Return true when `self` carries a complete per-corner UV array matching `face_verts`.
+
+ @param [&in] self : "Mesh to inspect"
+
+ @return "True when `uvs` is non-empty and matches `face_verts.len()`"
+*>
+fn bool PolyMesh.has_uvs(&self) @inline => self.uvs.len() > 0 && self.uvs.len() == self.face_verts.len();
+
+<*
+ Populate metric triplanar box UVs (`1 UV = 1m * scale`, matching `op_uv_project(BOX)`)
+ for faces `face_start .. self.faces.len() - 1`, resizing `self.uvs` to `self.face_verts.len()`.
+
+ @param [&inout] self : "Target mesh"
+ @param face_start : "First face index to populate (`>= 0`)"
+ @param scale : "Uniform UV coordinate multiplier (`> 0`, finite)"
+ @require face_start >= 0 : "Start face index must be non-negative"
+ @require math::is_finite(scale) && scale > 0.0 : "Box UV scale must be finite and positive"
+*>
+fn void PolyMesh.fill_box_uvs_range(&self, sz face_start, double scale = 1.0)
+{
+	sz face_count = self.faces.len();
+	sz total = self.face_verts.len();
+	if (face_count == 0 || total == 0)
+	{
+		self.uvs.clear();
+		return;
+	}
+	if (face_start >= face_count) return;
+
+	sz start_fi = (face_start > 0 && self.uvs.len() < self.faces[face_start].start) ? 0 : face_start;
+	while (self.uvs.len() > total) (void)self.uvs.pop();
+	if (self.uvs.len() < total)
+	{
+		self.uvs.reserve(total - self.uvs.len());
+		while (self.uvs.len() < total) self.uvs.push({ 0.0f, 0.0f });
+	}
+
+	for (sz fi = start_fi; fi < face_count; fi++)
+	{
+		Face f = self.faces[fi];
+		if (f.count < 3) continue;
+		Vec3d n = self.face_normal(fi);
+		double ax = math::abs(n.x);
+		double ay = math::abs(n.y);
+		double az = math::abs(n.z);
+
+		for (sz ci = 0; ci < f.count; ci++)
+		{
+			sz slot = f.start + ci;
+			Vec3d p = self.verts[self.face_verts[slot]];
+			double u;
+			double v;
+			if (ax >= ay && ax >= az)
+			{
+				u = (n.x >= 0.0 ? -p.z : p.z) * scale;
+				v = p.y * scale;
+			}
+			else if (ay >= az)
+			{
+				u = p.x * scale;
+				v = (n.y >= 0.0 ? -p.z : p.z) * scale;
+			}
+			else
+			{
+				u = (n.z >= 0.0 ? p.x : -p.x) * scale;
+				v = p.y * scale;
+			}
+			self.uvs[slot] = { (float)u, (float)v };
+		}
+	}
+}
+
+<*
+ Populate metric triplanar box UVs (`1 UV = 1m * scale`) on every face and set `uvs_auto = true`.
+
+ @param [&inout] self : "Target mesh"
+ @param scale : "Uniform UV coordinate multiplier (`> 0`, finite)"
+ @require math::is_finite(scale) && scale > 0.0 : "Box UV scale must be finite and positive"
+*>
+fn void PolyMesh.fill_default_box_uvs(&self, double scale = 1.0)
+{
+	self.fill_box_uvs_range(0, scale);
+	self.uvs_auto = !self.is_empty() && self.has_uvs();
 }
 
 <*
@@ -1062,13 +1161,60 @@ fn void PolyMesh.transform(&self, Mat4d m)
 }
 
 <*
+ Synchronize UV buffers and `uvs_auto` on `dst` right before appending `src` faces.
+
+ @param [&inout] dst : "Destination mesh"
+ @param [&in] src : "Source mesh being appended"
+ @param [&out] out_keep_uv : "Set true when `src` carries UVs to copy"
+ @param [&out] out_backfill_src : "Set true when newly appended faces from `src` need box-UV backfill"
+ @param [&out] out_face_start : "Starting face index in `dst` for post-append backfill"
+*>
+fn void prepare_append_uvs(
+	PolyMesh* dst,
+	PolyMesh* src,
+	bool* out_keep_uv,
+	bool* out_backfill_src,
+	sz* out_face_start) @private
+{
+	bool dst_empty = dst.is_empty() || dst.face_verts.len() == 0;
+	bool dst_has_uv = !dst_empty && dst.has_uvs();
+	bool src_has_uv = src.has_uvs();
+
+	*out_keep_uv = src_has_uv;
+	*out_face_start = dst.faces.len();
+	bool backfill_dst = !dst_empty && !dst_has_uv && src_has_uv;
+	bool backfill_src = !dst_empty && dst_has_uv && !src_has_uv;
+	*out_backfill_src = backfill_src;
+
+	if (dst_empty)
+	{
+		if (dst.uvs.len() > 0) dst.uvs.clear();
+		dst.uvs_auto = src_has_uv ? src.uvs_auto : false;
+	}
+	else if (dst_has_uv && src_has_uv)
+	{
+		dst.uvs_auto = dst.uvs_auto && src.uvs_auto;
+	}
+	else if (backfill_dst)
+	{
+		dst.fill_box_uvs_range(0, 1.0);
+		dst.uvs_auto = src.uvs_auto;
+	}
+	else if (!backfill_src)
+	{
+		if (dst.uvs.len() > 0) dst.uvs.clear();
+		dst.uvs_auto = false;
+	}
+}
+
+<*
  Append another mesh's vertices and faces into `self`.
  @param [&inout] self : "Destination mesh"
  @param [&in] other : "Source mesh to append"
 *>
 fn void PolyMesh.append(&self, PolyMesh* other)
 {
-	if (other.verts.len() == 0 || other.faces.len() == 0) return;
+	if (other.is_empty()) return;
 	if (self == other)
 	{
 		PolyMesh tmp = other.clone(self.allocator != null ? self.allocator : mem);
@@ -1078,12 +1224,10 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 	}
 
 	uint base_vert = (uint)self.verts.len();
-	bool self_has_uv = self.uvs.len() == self.face_verts.len() && self.face_verts.len() > 0;
-	bool other_has_uv = other.uvs.len() == other.face_verts.len() && other.face_verts.len() > 0;
-
-	// Only preserve UVs when every part carries them; partial UVs are dropped until unwrap.
-	bool keep_uv = other_has_uv && (self.face_verts.len() == 0 || self_has_uv);
-	if (!keep_uv || self.face_verts.len() == 0) self.uvs.clear();
+	bool keep_uv;
+	bool backfill_other;
+	sz face_start;
+	prepare_append_uvs(self, other, &keep_uv, &backfill_other, &face_start);
 
 	self.verts.push_all(other.verts.array_view());
 	foreach (f : other.faces)
@@ -1110,6 +1254,10 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 			.uv_weight = f.uv_weight,
 			.region_id = rid,
 		});
+	}
+	if (backfill_other)
+	{
+		self.fill_box_uvs_range(face_start, 1.0);
 	}
 	other.edge_creases.@each_entry(; entry)
 	{

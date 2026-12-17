@@ -15,6 +15,8 @@ fn void test_subdivide_linear()
 	cube.smooth_angle_deg = 25.0f;
 	cube.pivot = { 0.1, 0.2, 0.3 };
 	for (sz i = 0; i < cube.faces.len(); i++) cube.faces[i].material = (MatId)(i % 3);
+	cube.uvs.clear();
+	cube.uvs_auto = false;
 	for (sz i = 0; i < cube.face_verts.len(); i++) cube.uvs.push({ (float)(i % 4) * 0.25f, 0.5f });
 
 	sz[4] expected_faces = { 6, 24, 96, 384 };

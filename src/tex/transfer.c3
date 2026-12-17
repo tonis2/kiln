@@ -1310,7 +1310,7 @@ fn BakeTransferResult? bake_transfer(
 	defer if (cloned_low) low_copy.free();
 	mesh::PolyMesh* work_low = low;
 
-	if (low.uvs.len() == 0 || low.uvs.len() != low.face_verts.len())
+	if (low.uvs.len() == 0 || low.uvs.len() != low.face_verts.len() || low.uvs_auto)
 	{
 		low_copy = low.clone(allocator);
 		cloned_low = true;

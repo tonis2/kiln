@@ -734,8 +734,12 @@ fn void test_op_merge_materials_and_smoothing()
 	test::eq(empty_merged.verts.len(), 0);
 	test::eq(empty_merged.faces.len(), 0);
 
-	// UVs are preserved when all non-empty inputs have them, and dropped when mixed.
+	// UVs are preserved across both uniform and mixed inputs (missing sides receive default box UVs).
+	a.uvs.clear();
+	a.uvs_auto = false;
 	for (sz i = 0; i < a.face_verts.len(); i++) a.uvs.push({ 0.25f, 0.75f });
+	b.uvs.clear();
+	b.uvs_auto = false;
 	for (sz i = 0; i < b.face_verts.len(); i++) b.uvs.push({ 0.5f, 0.5f });
 	PolyMesh[2] both_uv = { a, b };
 	PolyMesh merged_uv = mesh::op_merge(both_uv[..]);
@@ -745,10 +749,13 @@ fn void test_op_merge_materials_and_smoothing()
 	test::eq_approx(merged_uv.uvs[^1].x, 0.5f, delta: 1e-6);
 
 	b.uvs.clear();
+	b.uvs_auto = false;
 	PolyMesh[2] mixed_uv = { a, b };
 	PolyMesh merged_mixed = mesh::op_merge(mixed_uv[..]);
 	defer merged_mixed.free();
-	test::eq(merged_mixed.uvs.len(), 0);
+	test::eq(merged_mixed.uvs.len(), merged_mixed.face_verts.len());
+	test::eq_approx(merged_mixed.uvs[0].x, 0.25f, delta: 1e-6);
+	test::eq_approx(merged_mixed.uvs[0].y, 0.75f, delta: 1e-6);
 }
 
 fn void test_primitives_triangulate_cleanly()

@@ -323,7 +323,10 @@ fn void test_export_smooth_part_shares_vertices_in_cache_order()
 	mesh::Scene scene;
 	scene.init(mem);
 	defer scene.free();
-	scene.set_part("ball", mesh::prim_sphere(1.0, 32, 24)!!);
+	PolyMesh ball = mesh::prim_sphere(1.0, 32, 24)!!;
+	ball.uvs.clear();
+	ball.uvs_auto = false;
+	scene.set_part("ball", ball);
 
 	String out_path = "/tmp/kiln_test_smooth.glb";
 	GlbExportStats stats = glb::export_glb(&scene, out_path)!!;

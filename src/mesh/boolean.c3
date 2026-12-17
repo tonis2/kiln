@@ -1826,9 +1826,31 @@ fn PolyMesh? op_boolean(
 	{
 		return CSG_INVALID_INPUT~;
 	}
-	if (a.verts.len() == 0 || a.faces.len() == 0 || b.verts.len() == 0 || b.faces.len() == 0)
+	bool a_empty = a.is_empty();
+	bool b_empty = b.is_empty();
+	if (a_empty || b_empty)
 	{
-		return CSG_INVALID_INPUT~;
+		switch (op)
+		{
+			case UNION:
+				if (!a_empty) return a.clone(allocator);
+				if (!b_empty) return b.clone(allocator);
+				PolyMesh empty_u;
+				empty_u.init_like(a, allocator);
+				empty_u.uvs_auto = false;
+				return empty_u;
+			case SUBTRACT:
+				if (!a_empty && b_empty) return a.clone(allocator);
+				PolyMesh empty_s;
+				empty_s.init_like(a, allocator);
+				empty_s.uvs_auto = false;
+				return empty_s;
+			case INTERSECT:
+				PolyMesh empty_i;
+				empty_i.init_like(a, allocator);
+				empty_i.uvs_auto = false;
+				return empty_i;
+		}
 	}
 
 	if (opts.require_watertight_input)
@@ -1869,10 +1891,16 @@ fn PolyMesh? op_boolean(
 				merged.extras.merge_from(&a.extras);
 				return merged;
 			case SUBTRACT:
-				return a.clone(allocator);
+				PolyMesh sub_out = a.clone(allocator);
+				if ((a.has_uvs() || b.has_uvs()) && !sub_out.is_empty() && sub_out.uvs.len() == 0)
+				{
+					sub_out.fill_default_box_uvs(1.0);
+				}
+				return sub_out;
 			case INTERSECT:
 				PolyMesh empty;
 				empty.init_like(a, allocator);
+				empty.uvs_auto = false;
 				return empty;
 		}
 	}
@@ -1929,6 +1957,16 @@ fn PolyMesh? op_boolean(
 		{
 			merged.free();
 		}
+	}
+
+	if (raw.is_empty())
+	{
+		raw.uvs.clear();
+		raw.uvs_auto = false;
+	}
+	else if ((a.has_uvs() || b.has_uvs()) && raw.uvs.len() == 0)
+	{
+		raw.fill_default_box_uvs(1.0);
 	}
 
 	return raw;
@@ -2003,20 +2041,39 @@ fn PolyMesh? op_bool_batch(
 	BoolOp op,
 	Allocator allocator = mem) => @pool()
 {
-	if (offsets.len == 0) return base.clone(allocator);
-
-	if (base.verts.len() == 0 || base.faces.len() == 0
-		|| cutter.verts.len() == 0 || cutter.faces.len() == 0)
-	{
-		return CSG_INVALID_INPUT~;
-	}
 	foreach (off : offsets)
 	{
 		if (!kmath::is_finite_vec3d(off)) return CSG_INVALID_INPUT~;
 	}
-	if (!check_invariants(base).ok || !check_invariants(cutter).ok)
+	if (offsets.len == 0) return base.clone(allocator);
+
+	bool base_empty = base.is_empty();
+	bool cutter_empty = cutter.is_empty();
+	if (!base_empty && !check_invariants(base).ok)
 	{
 		return CSG_NON_MANIFOLD_INPUT~;
+	}
+	if (!cutter_empty && !check_invariants(cutter).ok)
+	{
+		return CSG_NON_MANIFOLD_INPUT~;
+	}
+	if (cutter_empty)
+	{
+		if (op == INTERSECT)
+		{
+			PolyMesh empty;
+			empty.init_like(base, allocator);
+			empty.uvs_auto = false;
+			return empty;
+		}
+		return base.clone(allocator);
+	}
+	if (base_empty && op != UNION)
+	{
+		PolyMesh empty;
+		empty.init_like(base, allocator);
+		empty.uvs_auto = false;
+		return empty;
 	}
 
 	PolyMesh cur = base.clone(allocator);
@@ -2105,6 +2162,16 @@ fn PolyMesh? op_bool_batch(
 		PolyMesh next = op_boolean(&cur, &batch_mesh, op, allocator: allocator)!;
 		cur.free();
 		cur = next;
+	}
+
+	if (cur.is_empty())
+	{
+		cur.uvs.clear();
+		cur.uvs_auto = false;
+	}
+	else if ((base.has_uvs() || cutter.has_uvs()) && cur.uvs.len() == 0)
+	{
+		cur.fill_default_box_uvs(1.0);
 	}
 
 	return cur;

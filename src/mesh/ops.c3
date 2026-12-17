@@ -119,21 +119,20 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 		};
 	}
 
+	if (out.is_empty()) out.uvs_auto = false;
 	return out;
 }
 
 // Append `src` transformed by `xform` into `dst` (which must not alias `src`),
-// preserving face materials, UVs (when every non-empty part has them), and outward winding.
+// preserving face materials, UVs (backfilling missing sides with metric box UVs), and outward winding.
 fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
 {
-	if (src.verts.len() == 0 || src.faces.len() == 0) return;
+	if (src.is_empty()) return;
 
-	bool dst_empty = dst.face_verts.len() == 0;
-	bool dst_has_uv = !dst_empty && dst.uvs.len() == dst.face_verts.len();
-	bool src_has_uv = src.face_verts.len() > 0 && src.uvs.len() == src.face_verts.len();
-	bool keep_uv = src_has_uv && (dst_empty || dst_has_uv);
-
-	if (!keep_uv && dst.uvs.len() > 0) dst.uvs.clear();
+	bool keep_uv;
+	bool backfill_src;
+	sz face_start;
+	prepare_append_uvs(dst, src, &keep_uv, &backfill_src, &face_start);
 
 	uint base_vert = (uint)dst.verts.len();
 	dst.verts.reserve(src.verts.len());
@@ -178,6 +177,11 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
 		});
 	}
 
+	if (backfill_src)
+	{
+		dst.fill_box_uvs_range(face_start, 1.0);
+	}
+
 	if (src.edge_creases.len() > 0)
 	{
 		sz src_nv = src.verts.len();
@@ -204,6 +208,7 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
 *>
 fn void op_move(PolyMesh* m, double dx, double dy, double dz)
 {
+	if (m.is_empty()) return;
 	Vec3d delta = { dx, dy, dz };
 	foreach (&v : m.verts) *v += delta;
 	m.pivot += delta;
@@ -220,6 +225,7 @@ fn void op_move(PolyMesh* m, double dx, double dy, double dz)
 *>
 fn void op_rot(PolyMesh* m, double rx_deg, double ry_deg, double rz_deg)
 {
+	if (m.is_empty()) return;
 	m.transform(kmath::mat4d_rotate_euler_deg({ rx_deg, ry_deg, rz_deg }));
 }
 
@@ -240,6 +246,7 @@ fn void? op_scale(PolyMesh* m, double scale_x, double scale_y, double scale_z)
 	{
 		return INVALID_OP_ARGS~;
 	}
+	if (m.is_empty()) return;
 	m.transform(kmath::mat4d_scale({ scale_x, scale_y, scale_z }));
 }
 
@@ -254,6 +261,7 @@ fn void? op_scale(PolyMesh* m, double scale_x, double scale_y, double scale_z)
 *>
 fn void op_align(PolyMesh* m, Axis axis, AlignMode mode, double target)
 {
+	if (m.is_empty()) return;
 	Aabb3d box = m.aabb();
 	if (!box.valid) return;
 
@@ -284,6 +292,7 @@ fn void op_align(PolyMesh* m, Axis axis, AlignMode mode, double target)
 *>
 fn void op_on(PolyMesh* m, PolyMesh* base, double gap = 0.0)
 {
+	if (m.is_empty() || base.is_empty()) return;
 	Aabb3d base_box = base.aabb();
 	if (!base_box.valid) return;
 	op_align(m, Y, MIN, base_box.max.y + gap);
@@ -311,6 +320,7 @@ fn void op_ground(PolyMesh* m, double y = 0.0)
 *>
 fn void op_center(PolyMesh* m, bool cx = true, bool cy = false, bool cz = true)
 {
+	if (m.is_empty()) return;
 	Aabb3d box = m.aabb();
 	if (!box.valid) return;
 
@@ -362,6 +372,14 @@ fn void op_set_pivot(PolyMesh* m, PivotMode mode, Vec3d custom = { 0, 0, 0 })
 *>
 fn PolyMesh op_mirror(PolyMesh* m, Axis axis, bool keep_original = true, bool weld = true, Allocator allocator = mem)
 {
+	if (m.is_empty())
+	{
+		PolyMesh out;
+		out.init_like(m, allocator);
+		out.uvs_auto = false;
+		return out;
+	}
+
 	Vec3d scale_vec = { 1, 1, 1 };
 	switch (axis)
 	{
@@ -396,6 +414,7 @@ fn PolyMesh op_mirror(PolyMesh* m, Axis axis, bool keep_original = true, bool we
 		append_transformed(&out, m, mir_mat);
 	}
 
+	if (out.is_empty()) out.uvs_auto = false;
 	return out;
 }
 
@@ -419,6 +438,11 @@ fn PolyMesh? op_array(PolyMesh* m, int count, Vec3d step, Allocator allocator = 
 
 	PolyMesh out;
 	out.init_like(m, allocator);
+	if (m.is_empty())
+	{
+		out.uvs_auto = false;
+		return out;
+	}
 	out.verts.reserve(m.verts.len() * (sz)count);
 	out.faces.reserve(m.faces.len() * (sz)count);
 	out.face_verts.reserve(m.face_verts.len() * (sz)count);
@@ -429,6 +453,7 @@ fn PolyMesh? op_array(PolyMesh* m, int count, Vec3d step, Allocator allocator = 
 		append_transformed(&out, m, tr);
 	}
 
+	if (out.is_empty()) out.uvs_auto = false;
 	return out;
 }
 
@@ -455,6 +480,11 @@ fn PolyMesh? op_radial(PolyMesh* m, int count, double radius = 0.0, Axis axis = 
 
 	PolyMesh out;
 	out.init_like(m, allocator);
+	if (m.is_empty())
+	{
+		out.uvs_auto = false;
+		return out;
+	}
 	out.verts.reserve(m.verts.len() * (sz)count);
 	out.faces.reserve(m.faces.len() * (sz)count);
 	out.face_verts.reserve(m.face_verts.len() * (sz)count);
@@ -475,6 +505,7 @@ fn PolyMesh? op_radial(PolyMesh* m, int count, double radius = 0.0, Axis axis = 
 		append_transformed(&out, m, xform);
 	}
 
+	if (out.is_empty()) out.uvs_auto = false;
 	return out;
 }
 
@@ -501,6 +532,7 @@ fn PolyMesh op_merge(PolyMesh[] meshes, Allocator allocator = mem)
 	{
 		append_transformed(&out, part, id);
 	}
+	if (out.is_empty()) out.uvs_auto = false;
 
 	return out;
 }

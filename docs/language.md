@@ -32,8 +32,8 @@ clip("idle")
 blades = box(2.0, 0.2, 0.1) | anim(rotor_spin, pivot=center)
 clip("") # clear default clip so subsequent attachments use each `anim` name
 
-# Define a reusable parametric macro
-def post(r=0.06, h=1.0) = cyl(r, h, segs=16) | ground()
+# Define a reusable parametric macro (`axis` / `*_axis` params forward bare `x`/`y`/`z`/`-y` or strings)
+def post(r=0.06, h=1.0, axis=y) = cyl(r, h, segs=16, axis=axis) | ground()
 
 # Import macros, materials, and animations from std/ or a relative .kiln file
 import "std/hardware.kiln"
@@ -48,9 +48,14 @@ undo()
 
 See [`animations.md`](animations.md) for all animation presets, hierarchical `group(...)` rigs, and `clip(...)` details.
 
+### `def` Macros & `axis` Forwarding
+
+- Define parametric macros with `def name(args...) = expr` or a scoped block `def name(args...) { ... }` ending in a result expression (or `out = ...`).
+- Parameters named `axis` or ending in `_axis` automatically accept both bare identifiers (`axis=x`, `axis=y`, `axis=z`, `axis=-y`) and strings (`"x"`, `"y"`, `"z"`), including as parameter defaults (e.g., `def gear_cyl(r, h, axis=y) = cyl(r, h, axis=axis)`).
+
 ### `import` Resolution
 
-- `import "std/<name>.kiln"` searches (in order): explicit `std_dir`, the `KILN_STD_DIR` environment variable, `./std`, and up to 4 parent directories from the current script or working directory. `..` segments are rejected.
+- `import "std/<name>.kiln"` searches (in order): the `KILN_STD_DIR` environment variable, `./std`, up to 4 parent directories from the current script directory (`base_dir`), up to 4 parent directories from CWD, and relative to the `kiln` executable directory (`<exe_dir>/std`, `<exe_dir>/../share/kiln/std`, and up to 4 parent directories from `<exe_dir>`), so `import "std/..."` works from any working directory. `..` segments are rejected.
 - Relative imports resolve from the current script directory (or CWD). When running with `--root DIR`, non-`std/` imports cannot contain `..` or escape the sandbox root.
 - Cyclic imports are detected and rejected cleanly.
 

@@ -510,14 +510,14 @@ fn void test_mcp_phase3_bake_channels_maps_and_inspect()
 	defer r_insp1.free();
 	Object* insp1 = json::parse(mem, p3_get_text_payload(r_insp1))!!;
 	defer insp1.free();
-	test::eq(insp1.get("parts")!!.get_at(0).get_bool("has_uvs")!!, false);
+	test::eq(insp1.get("parts")!!.get_at(0).get_bool("has_uvs")!!, true);
 	// Material 0 is "default" (procedural=false), material 1 is "hull" (procedural=true).
 	Object* mats1 = insp1.get("materials")!!;
 	test::eq(mats1.get_at(0).get_bool("procedural")!!, false);
 	test::eq(mats1.get_at(1).get_string("name")!!, "hull");
 	test::eq(mats1.get_at(1).get_bool("procedural")!!, true);
 
-	// Unwrap crate and verify `has_uvs` becomes true.
+	// Unwrap crate and verify `has_uvs` remains true with packed [0, 1]^2 UVs.
 	Object* r_uv = p3_rpc_call(
 		&srv,
 		`{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"eval","arguments":{`
@@ -532,6 +532,17 @@ fn void test_mcp_phase3_bake_channels_maps_and_inspect()
 	Object* insp2 = json::parse(mem, p3_get_text_payload(r_insp2))!!;
 	defer insp2.free();
 	test::eq(insp2.get("parts")!!.get_at(0).get_bool("has_uvs")!!, true);
+
+	PolyMesh* crate_uv = &ev.scene.find_part("crate")!!.mesh;
+	test::eq(crate_uv.uvs_auto, false);
+	test::eq(crate_uv.uvs.len(), crate_uv.face_verts.len());
+	foreach (uv : crate_uv.uvs)
+	{
+		test::ge(uv.x, -1e-5f);
+		test::le(uv.x, 1.0f + 1e-5f);
+		test::ge(uv.y, -1e-5f);
+		test::le(uv.y, 1.0f + 1e-5f);
+	}
 
 	// 4. Baked MCP `export` with `maps_dir` and `preview_path` (cleaned up on defer!).
 	String glb_path = "/tmp/kiln_phase3_mcp_export.glb";

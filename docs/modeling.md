@@ -11,10 +11,18 @@ All polygon modeling in `kiln` runs in double precision (`Vec3d`) and maintains 
 | `cone(r, h)` / `cone(r_bot, r_top, h, segs=24, axis=y, phase=0)` | Pointed cone or truncated frustum |
 | `sphere(r, segs=24, rings=16)` | UV sphere |
 | `icosphere(r, subdiv=2)` | Geodesic icosahedron subdivision sphere |
-| `torus(major, minor, major_segs=32, minor_segs=16, axis=y)` | Torus ring |
+| `torus(major, minor, major_segs=32, minor_segs=16, axis=y, arc=360, phase=0)` | Full or capped partial-arc torus (`arc < 360` emits watertight end caps; `phase` start angle in degrees) |
 | `capsule(r, h, segs=24, rings=8, axis=y)` | Cylinder capped with hemispheres |
 | `plane(w, d, segs_x=1, segs_z=1)` | Open quad grid in the XZ plane |
+| `arch(r, width, depth, segs=16, arc=180, axis=z)` | Watertight rectangular-section arch ring (inner radius `r`, radial thickness `width`, depth `depth`, springing at `y = 0` for `axis=z`; `arc=360` closes into a ring) |
+| `wedge(w, h, d)` | Watertight right-triangular wedge centered at origin (vertical back at `-d/2`, sloping down toward `+d/2`) |
+| `prism(r, h, sides=3, axis=y, phase=0)` | Flat-shaded regular `sides`-sided prism aligned along `axis` |
+| `gable(span, rise, thick, axis=z)` | Symmetric triangular pitched gable wall/roof prism (base at `y = 0`, ridge at `y = rise`) |
+| `beam_between(a, b, w, h=w, extend=0, segs=0)` | Watertight beam connecting 3D points `a` and `b` via an orthonormal frame with grain-aligned metric UVs (rectangular by default; cylindrical when `segs >= 3` or `round=true`) |
+| `empty()` | Empty `PolyMesh` identity element: no-ops through transforms, modifiers, and `mat()`, and acts as identity for `merge()`, `add()`, `cut()`, and `intersect()` |
 | `load(path, scale=1.0, weld=true, weld_eps=1e-6, center=false, ground=false, groups_as_tags=true, import_materials=true, node="")` | Import `.obj`, `.glb`, or `.gltf` into a `PolyMesh` preserving quads/n-gons, UVs, materials, and OBJ `g`/`o` region tags (`import_mesh` alias) |
+
+> **Default metric UVs (`1.0 UV = 1.0 m`)**: Every built-in primitive (`box`, `sphere`, `icosphere`, `cyl`, `cone`, `torus`, `capsule`, `plane`, `arch`, `wedge`, `prism`, `gable`, `beam_between`) and solid builder (`extrude2d`, `lathe`, `loft`, `sweep`, `tube`) emits default metric UVs out of the box, and `merge()` preserves UVs by backfilling metric box UVs on missing sub-meshes instead of dropping `TEXCOORD_0`. See [`materials-and-pbr.md`](materials-and-pbr.md#uv-mapping--mikktspace-tangents) for per-material `world_uv` / `auto_uv`.
 
 > **Polygon start angle (`phase`)**: `cyl` and `cone` place vertex `0` on `+X` when `axis=y` and `phase=0` (rotating CCW around `axis`), so `segs=4` places corners on `±X`/`±Z` as a 45° diamond. Pass `phase=45` to align a 4-sided prism or pyramid cap with an axis-aligned `box`, e.g., `cyl(r, h, segs=4, phase=45)` or `cone(r_bot, 0, h, segs=4, phase=45)` (`phase_deg=` alias).
 
@@ -38,11 +46,11 @@ body = import_mesh("artist_base.obj", scale=1.0, center=true, ground=true) | tra
 | `mirror(axis=x, keep=true, weld=true)` | Mirror across an axis plane, optionally keeping original and welding seam vertices |
 | `array(n, dx, dy, dz)` | Linear repetition of `n` copies offset by `(dx, dy, dz)` |
 | `radial(n, r=0, axis=y)` | Circular array of `n` copies at radius `r` around `axis` |
-| `merge(a, b, ...)` | Combine meshes or lists of meshes into one `PolyMesh` |
+| `merge(a, b, ...)` | Combine meshes or lists of meshes into one `PolyMesh`, preserving/backfilling metric UVs (`empty()` is the identity) |
 
 ## 2D Profiles, Curves & Solid Builders
 
-Curve evaluators return lists of 3-tuples `(x, y, z)` directly consumable by `sweep()` and `deform("curve")`. All solid builders produce watertight meshes with outward CCW winding.
+Curve evaluators return lists of 3-tuples `(x, y, z)` directly consumable by `sweep()` and `deform("curve")`. All solid builders produce watertight meshes with outward CCW winding and default metric UVs (`1.0 UV = 1.0 m`).
 
 | Function | Description |
 |---|---|
@@ -135,7 +143,7 @@ Booleans use adaptive exact geometric predicates and constrained Delaunay retria
 | `intersect(other, at=..., merge_coplanar=true)` | `common` | Boolean intersection (`A ∩ B`) |
 | `simplify_coplanar(tol=0.5)` | `merge_coplanar` | Merge coplanar same-material faces into clean n-gons (`tol` in degrees) |
 
-- **`other`**: Any watertight mesh expression or the string name of an existing scene part (e.g. `cut("bolt")`).
+- **`other`**: Any watertight mesh expression, `empty()` (identity element), or the string name of an existing scene part (e.g. `cut("bolt")`).
 - **`at=`**: Pass `(x, y, z)` to offset a single copy or a list `[(x, y, z), ...]` to batch multiple instances. Disjoint offsets in `add`/`cut` execute in fast batched CSG passes.
 - **`merge_coplanar=true`** (default): Re-merges coplanar regions into clean n-gons so downstream `bevel(sharp, ...)` works cleanly.
 - **Requirements**: Both operands must be watertight 2-manifold solids. Open surfaces (such as `plane()`) fail cleanly and roll back transactionally.

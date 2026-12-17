@@ -23,12 +23,18 @@ fn Value? EvalCtx.eval_prim_builtin(&self, Program* prog, Expr e, CallArg[] args
 
 	switch (name)
 	{
+		case "empty":         return self.eval_prim_empty(e, args);
 		case "box":           return self.eval_prim_box(prog, e, args);
 		case "sphere":        return self.eval_prim_sphere(prog, e, args);
 		case "icosphere":     return self.eval_prim_icosphere(prog, e, args);
 		case "cyl":           return self.eval_prim_cyl(prog, e, args);
 		case "cone":          return self.eval_prim_cone(prog, e, args);
 		case "torus":         return self.eval_prim_torus(prog, e, args);
+		case "arch":          return self.eval_prim_arch(prog, e, args);
+		case "wedge":         return self.eval_prim_wedge(prog, e, args);
+		case "prism":         return self.eval_prim_prism(prog, e, args);
+		case "gable":         return self.eval_prim_gable(prog, e, args);
+		case "beam_between":  return self.eval_prim_beam_between(prog, e, args);
 		case "capsule":       return self.eval_prim_capsule(prog, e, args);
 		case "plane":         return self.eval_prim_plane(prog, e, args);
 		case "head_base":     return self.eval_prim_head_base(prog, e, args);
@@ -36,6 +42,14 @@ fn Value? EvalCtx.eval_prim_builtin(&self, Program* prog, Expr e, CallArg[] args
 		case "humanoid_base": return self.eval_prim_humanoid_base(prog, e, args);
 		default:              return EVAL_ERROR~;
 	}
+}
+
+fn Value? EvalCtx.eval_prim_empty(&self, Expr e, CallArg[] args)
+{
+	if (args.len != 0) return self.arity_err(e, "empty", "0");
+	PolyMesh m;
+	m.init(self.ev.allocator);
+	return val_mesh(m, self.ev.allocator);
 }
 
 fn Value? EvalCtx.eval_prim_box(&self, Program* prog, Expr e, CallArg[] args)
@@ -277,7 +291,9 @@ fn Value? EvalCtx.eval_prim_torus(&self, Program* prog, Expr e, CallArg[] args)
 	int major_segs = 32;
 	int minor_segs = 16;
 	Axis axis = Y;
-	String[*] pos_names = { "major_r", "minor_r", "major_segs", "minor_segs", "axis" };
+	double arc = 360.0;
+	double phase = 0.0;
+	String[*] pos_names = { "major_r", "minor_r", "major_segs", "minor_segs", "axis", "arc", "phase" };
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -292,10 +308,12 @@ fn Value? EvalCtx.eval_prim_torus(&self, Program* prog, Expr e, CallArg[] args)
 		defer v.free();
 		switch (key)
 		{
-			case "major_r": case "major":   major_r = self.expect_num(&v, arg.line, arg.col, "torus major_r")!; has_major = true;
-			case "minor_r": case "minor":   minor_r = self.expect_num(&v, arg.line, arg.col, "torus minor_r")!; has_minor = true;
-			case "major_segs": case "segs": major_segs = self.expect_int(&v, arg.line, arg.col, "torus major_segs")!;
-			case "minor_segs":              minor_segs = self.expect_int(&v, arg.line, arg.col, "torus minor_segs")!;
+			case "major_r": case "major":    major_r = self.expect_num(&v, arg.line, arg.col, "torus major_r")!; has_major = true;
+			case "minor_r": case "minor":    minor_r = self.expect_num(&v, arg.line, arg.col, "torus minor_r")!; has_minor = true;
+			case "major_segs": case "segs":  major_segs = self.expect_int(&v, arg.line, arg.col, "torus major_segs")!;
+			case "minor_segs":               minor_segs = self.expect_int(&v, arg.line, arg.col, "torus minor_segs")!;
+			case "arc": case "arc_deg":      arc = self.expect_num(&v, arg.line, arg.col, "torus arc")!;
+			case "phase": case "phase_deg":  phase = self.expect_num(&v, arg.line, arg.col, "torus phase")!;
 			default:
 				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'torus'", arg.name);
 				return EVAL_ERROR~;
@@ -306,8 +324,262 @@ fn Value? EvalCtx.eval_prim_torus(&self, Program* prog, Expr e, CallArg[] args)
 		self.set_error(e.line, e.col, "torus() requires major_r and minor_r");
 		return EVAL_ERROR~;
 	}
-	PolyMesh? m = mesh::prim_torus(major_r, minor_r, major_segs, minor_segs, axis, self.ev.allocator);
+	PolyMesh? m = mesh::prim_torus(
+		major_r, minor_r, major_segs, minor_segs, axis, self.ev.allocator, arc_deg: arc, phase_deg: phase);
 	if (catch m) return self.prim_err(e.line, e.col, "torus");
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_prim_arch(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double r = 0.0;
+	double width = 0.0;
+	double depth = 0.0;
+	bool has_r = false;
+	bool has_width = false;
+	bool has_depth = false;
+	int segs = 16;
+	double arc = 180.0;
+	Axis axis = Z;
+	String[*] pos_names = { "r", "width", "depth", "segs", "arc", "axis" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "arch")!;
+		if (key == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "r": case "radius": case "r_inner":
+				r = self.expect_num(&v, arg.line, arg.col, "arch r")!;
+				has_r = true;
+			case "width": case "w": case "thick": case "thickness":
+				width = self.expect_num(&v, arg.line, arg.col, "arch width")!;
+				has_width = true;
+			case "depth": case "d":
+				depth = self.expect_num(&v, arg.line, arg.col, "arch depth")!;
+				has_depth = true;
+			case "segs": case "segments":
+				segs = self.expect_int(&v, arg.line, arg.col, "arch segs")!;
+			case "arc": case "arc_deg":
+				arc = self.expect_num(&v, arg.line, arg.col, "arch arc")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'arch'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+	if (!has_r || !has_width || !has_depth)
+	{
+		self.set_error(e.line, e.col, "arch() requires r, width, and depth");
+		return EVAL_ERROR~;
+	}
+	PolyMesh? m = mesh::prim_arch(r, width, depth, segs, arc, axis, self.ev.allocator);
+	if (catch m) return self.prim_err(e.line, e.col, "arch");
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_prim_wedge(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double w = 0.0;
+	double h = 0.0;
+	double d = 0.0;
+	bool has_w = false;
+	bool has_h = false;
+	bool has_d = false;
+	String[*] pos_names = { "w", "h", "d" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "wedge")!;
+		switch (key)
+		{
+			case "w": case "width":  w = self.expect_num(&v, arg.line, arg.col, "wedge width")!; has_w = true;
+			case "h": case "height": h = self.expect_num(&v, arg.line, arg.col, "wedge height")!; has_h = true;
+			case "d": case "depth":  d = self.expect_num(&v, arg.line, arg.col, "wedge depth")!; has_d = true;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'wedge'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+	if (!has_w || !has_h || !has_d)
+	{
+		self.set_error(e.line, e.col, "wedge() requires width 'w', height 'h', and depth 'd'");
+		return EVAL_ERROR~;
+	}
+	PolyMesh? m = mesh::prim_wedge(w, h, d, self.ev.allocator);
+	if (catch m) return self.prim_err(e.line, e.col, "wedge");
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_prim_prism(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double r = 0.0;
+	double h = 0.0;
+	bool has_r = false;
+	bool has_h = false;
+	int sides = 3;
+	Axis axis = Y;
+	double phase = 0.0;
+	String[*] pos_names = { "r", "h", "sides", "axis", "phase" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "prism")!;
+		if (key == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "r": case "radius":
+				r = self.expect_num(&v, arg.line, arg.col, "prism radius")!;
+				has_r = true;
+			case "h": case "height":
+				h = self.expect_num(&v, arg.line, arg.col, "prism height")!;
+				has_h = true;
+			case "sides": case "segs": case "segments": case "n":
+				sides = self.expect_int(&v, arg.line, arg.col, "prism sides")!;
+			case "phase": case "phase_deg":
+				phase = self.expect_num(&v, arg.line, arg.col, "prism phase")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'prism'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+	if (!has_r || !has_h)
+	{
+		self.set_error(e.line, e.col, "prism() requires radius 'r' and height 'h'");
+		return EVAL_ERROR~;
+	}
+	PolyMesh? m = mesh::prim_prism(r, h, sides, axis, self.ev.allocator, phase_deg: phase);
+	if (catch m) return self.prim_err(e.line, e.col, "prism");
+	return val_mesh(m, self.ev.allocator, smooth_set: true);
+}
+
+fn Value? EvalCtx.eval_prim_gable(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double span = 0.0;
+	double rise = 0.0;
+	double thick = 0.0;
+	bool has_span = false;
+	bool has_rise = false;
+	bool has_thick = false;
+	Axis axis = Z;
+	String[*] pos_names = { "span", "rise", "thick", "axis" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "gable")!;
+		if (key == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "span": case "w": case "width":
+				span = self.expect_num(&v, arg.line, arg.col, "gable span")!;
+				has_span = true;
+			case "rise": case "h": case "height":
+				rise = self.expect_num(&v, arg.line, arg.col, "gable rise")!;
+				has_rise = true;
+			case "thick": case "thickness": case "depth": case "d":
+				thick = self.expect_num(&v, arg.line, arg.col, "gable thick")!;
+				has_thick = true;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'gable'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+	if (!has_span || !has_rise || !has_thick)
+	{
+		self.set_error(e.line, e.col, "gable() requires span, rise, and thick");
+		return EVAL_ERROR~;
+	}
+	PolyMesh? m = mesh::prim_gable(span, rise, thick, axis, self.ev.allocator);
+	if (catch m) return self.prim_err(e.line, e.col, "gable");
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_prim_beam_between(&self, Program* prog, Expr e, CallArg[] args)
+{
+	Vec3d a = { 0, 0, 0 };
+	Vec3d b = { 0, 0, 0 };
+	double w = 0.0;
+	double h = 0.0;
+	double extend = 0.0;
+	int segs = 0;
+	bool has_a = false;
+	bool has_b = false;
+	bool has_w = false;
+	bool has_h = false;
+	bool round_true = false;
+	String[*] pos_names = { "a", "b", "w", "h", "extend", "segs" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "beam_between")!;
+		switch (key)
+		{
+			case "a": case "from": case "start":
+				a = self.expect_vec3(&v, arg.line, arg.col, "beam_between a")!;
+				has_a = true;
+			case "b": case "to": case "end":
+				b = self.expect_vec3(&v, arg.line, arg.col, "beam_between b")!;
+				has_b = true;
+			case "w": case "width":
+				w = self.expect_num(&v, arg.line, arg.col, "beam_between w")!;
+				has_w = true;
+			case "h": case "height":
+				h = self.expect_num(&v, arg.line, arg.col, "beam_between h")!;
+				has_h = true;
+			case "extend": case "ext":
+				extend = self.expect_num(&v, arg.line, arg.col, "beam_between extend")!;
+			case "segs": case "segments":
+				segs = self.expect_int(&v, arg.line, arg.col, "beam_between segs")!;
+			case "round":
+				if (v.kind == BOOL)
+				{
+					round_true = v.flag;
+				}
+				else
+				{
+					segs = self.expect_int(&v, arg.line, arg.col, "beam_between round")!;
+				}
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'beam_between'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+	if (!has_a || !has_b || !has_w)
+	{
+		self.set_error(e.line, e.col, "beam_between() requires endpoints 'a', 'b', and width 'w'");
+		return EVAL_ERROR~;
+	}
+	if (!has_h) h = w;
+	if (round_true && segs == 0) segs = 12;
+
+	PolyMesh? m = mesh::prim_beam_between(a, b, w, h, extend, segs, self.ev.allocator);
+	if (catch m) return self.prim_err(e.line, e.col, "beam_between");
 	return val_mesh(m, self.ev.allocator);
 }
 

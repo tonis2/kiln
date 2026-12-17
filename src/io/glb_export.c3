@@ -2214,7 +2214,7 @@ fn void emit_scene_part_world_collider(
 	GlbExportStats* stats
 ) @private => @pool()
 {
-	if (part.mesh.collider == NONE) return;
+	if (part.mesh.collider == NONE || part.mesh.is_empty()) return;
 	TriMesh tri = part.mesh.triangulate(tmem);
 	if (tri.positions.len() == 0 || tri.indices.len() < 3) return;
 	Vec3 offset = kmath::vec3d_to_f(part.mesh.pivot);
@@ -2392,6 +2392,26 @@ fn uint create_anim_lod_parent(
 	return anim_parent;
 }
 
+fn bool baked_group_has_parts(tex::BakedScene* baked, tex::BakedGroup* grp) @private
+{
+	if (baked == null || grp == null) return false;
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.part_idx >= 0 && c.part_idx < baked.parts.len())
+				{
+					tex::BakedPart* part = baked.parts.get_ref(c.part_idx);
+					if (part.tri.positions.len() > 0 && part.tri.indices.len() >= 3) return true;
+				}
+			case GROUP:
+				if (c.group != null && baked_group_has_parts(baked, c.group)) return true;
+		}
+	}
+	return false;
+}
+
 fn bool? emit_baked_part_lods(
 	GlbExportCtx* ctx,
 	tex::BakedPart* part,
@@ -2405,6 +2425,12 @@ fn bool? emit_baked_part_lods(
 	String parent_path = ""
 ) @private => @pool()
 {
+	if (part == null || part.tri.positions.len() == 0
+		|| math::min(part.tri.tri_materials.len(), part.tri.indices.len() / 3) == 0)
+	{
+		return false;
+	}
+
 	Vec3 pivot = kmath::vec3d_to_f(part.pivot);
 	sz extra_lods = resolve_baked_extra_lods(part, ctx.opts.lods);
 
@@ -2420,12 +2446,6 @@ fn bool? emit_baked_part_lods(
 		: part.part_name;
 	bool animated_part = record_part_node && ctx.tracker.is_node_animated(node_path, part.part_name);
 	bool use_anim_lod_parent = animated_part && extra_lods > 0;
-
-	if (use_anim_lod_parent && (part.tri.positions.len() == 0
-		|| math::min(part.tri.tri_materials.len(), part.tri.indices.len() / 3) == 0))
-	{
-		return false;
-	}
 
 	int lod_parent = parent_node;
 	Vec3 lod_translation = pivot;
@@ -2484,9 +2504,12 @@ fn bool emit_unbaked_mesh_node(
 	String name,
 	PolyMesh* mesh_ptr,
 	int parent_node = -1,
-	String parent_path = ""
+	String parent_path = "",
+	Mat4d world_xform = kmath::mat4d_identity()
 ) @private => @pool()
 {
+	if (mesh_ptr == null || mesh_ptr.is_empty()) return false;
+
 	ColliderMode eff = resolve_collider_mode(ctx.opts.collider_mode, mesh_ptr.collider);
 	Vec3 pivot = kmath::vec3d_to_f(mesh_ptr.pivot);
 	String lod0_name = ctx.opts.lods > 1 ? string::tformat("%s_LOD0", name) : name;
@@ -2512,6 +2535,17 @@ fn bool emit_unbaked_mesh_node(
 			orig_tri = mesh_ptr.triangulate(tmem);
 			collider_tri = &orig_tri;
 		}
+	}
+
+	if (tex::mesh_has_world_uv_material(ctx.scene, work_ptr))
+	{
+		if (!cloned)
+		{
+			work_copy = mesh_ptr.clone(mem);
+			cloned = true;
+			work_ptr = &work_copy;
+		}
+		tex::apply_world_uv_to_mesh(ctx.scene, work_ptr, world_xform);
 	}
 
 	TriMesh tri = work_ptr.triangulate(tmem);
@@ -2563,16 +2597,20 @@ fn bool emit_scene_part(GlbExportCtx* ctx, sz part_idx, ScenePart* part) @privat
 	return emit_unbaked_mesh_node(ctx, part_idx, part.name, &part.mesh);
 }
 
-fn void emit_unbaked_group(
+fn bool emit_unbaked_group(
 	GlbExportCtx* ctx,
 	String name,
 	mesh::SceneGroup* grp,
 	int parent_node,
-	String parent_path = ""
+	String parent_path = "",
+	Mat4d parent_xform = kmath::mat4d_identity()
 ) @private => @pool()
 {
+	if (grp == null || !grp.has_geometry()) return false;
+
 	GltfBuilder* builder = ctx.builder;
 	String grp_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, name) : name;
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
 	uint gnode = builder.add_node(
 		name,
 		mesh: -1,
@@ -2597,29 +2635,47 @@ fn void emit_unbaked_group(
 		switch (c.kind)
 		{
 			case MESH:
-				emit_unbaked_mesh_node(ctx, -1, c.name, &c.mesh, parent_node: (int)gnode, parent_path: grp_path);
+				emit_unbaked_mesh_node(
+					ctx, -1, c.name, &c.mesh, parent_node: (int)gnode, parent_path: grp_path, world_xform: cur_xform);
 			case GROUP:
 				if (c.group != null)
 				{
-					emit_unbaked_group(ctx, c.name, c.group, (int)gnode, parent_path: grp_path);
+					emit_unbaked_group(ctx, c.name, c.group, (int)gnode, parent_path: grp_path, parent_xform: cur_xform);
 				}
 		}
 	}
+	return true;
 }
 
 fn void append_mesh_to_merged(
 	TriMesh* merged,
 	PolyMesh* src_mesh,
 	bool* keep_uvs,
-	bool* keep_tangents
+	bool* keep_tangents,
+	mesh::Scene* scene = null
 ) @private => @pool()
 {
-	TriMesh part_tri = src_mesh.triangulate(tmem);
+	if (src_mesh == null || src_mesh.is_empty()) return;
+
+	PolyMesh wuv_copy;
+	bool has_wuv_copy = false;
+	defer if (has_wuv_copy) wuv_copy.free();
+	PolyMesh* eff_mesh = src_mesh;
+	if (scene != null && tex::mesh_has_world_uv_material(scene, src_mesh))
+	{
+		wuv_copy = src_mesh.clone(mem);
+		has_wuv_copy = true;
+		tex::apply_world_uv_to_mesh(scene, &wuv_copy);
+		eff_mesh = &wuv_copy;
+	}
+
+	TriMesh part_tri = eff_mesh.triangulate(tmem);
 	sz vert_count = part_tri.positions.len();
 	if (vert_count == 0 || part_tri.tri_materials.len() == 0) return;
 
 	bool has_uvs = part_tri.uvs.len() == vert_count;
 	bool has_tangents = part_tri.tangents.len() == vert_count;
+	Vec3f offset = kmath::vec3d_to_f(eff_mesh.pivot);
 
 	if (merged.positions.len() == 0)
 	{
@@ -2628,11 +2684,17 @@ fn void append_mesh_to_merged(
 	}
 	else
 	{
-		// Only keep optional attributes when every merged part provides them.
-		if (*keep_uvs && !has_uvs)
+		if (!*keep_uvs && has_uvs)
 		{
-			merged.uvs.clear();
-			*keep_uvs = false;
+			// Backfill metric box UVs for earlier UV-less parts so TEXCOORD_0 stays intact across the merged mesh.
+			sz existing = merged.positions.len();
+			merged.uvs.reserve(existing);
+			for (sz i = 0; i < existing; i++)
+			{
+				merged.uvs.push(tex::box_uv_from_pos_norm(
+					kmath::vec3f_to_d(merged.positions[i]), kmath::vec3f_to_d(merged.normals[i])));
+			}
+			*keep_uvs = true;
 		}
 		if (*keep_tangents && !has_tangents)
 		{
@@ -2642,10 +2704,24 @@ fn void append_mesh_to_merged(
 	}
 
 	uint base_vert = (uint)merged.positions.len();
-	Vec3f offset = kmath::vec3d_to_f(src_mesh.pivot);
 	foreach (pos : part_tri.positions) merged.positions.push(pos + offset);
 	merged.normals.push_all(part_tri.normals.array_view());
-	if (*keep_uvs) merged.uvs.push_all(part_tri.uvs.array_view());
+	if (*keep_uvs)
+	{
+		if (has_uvs)
+		{
+			merged.uvs.push_all(part_tri.uvs.array_view());
+		}
+		else
+		{
+			merged.uvs.reserve(vert_count);
+			for (sz i = 0; i < vert_count; i++)
+			{
+				merged.uvs.push(tex::box_uv_from_pos_norm(
+					kmath::vec3f_to_d(part_tri.positions[i] + offset), kmath::vec3f_to_d(part_tri.normals[i])));
+			}
+		}
+	}
 	if (*keep_tangents) merged.tangents.push_all(part_tri.tangents.array_view());
 	foreach (idx : part_tri.indices) merged.indices.push(idx + base_vert);
 	merged.tri_materials.push_all(part_tri.tri_materials.array_view());
@@ -2717,11 +2793,11 @@ fn void append_group_to_merged_tri(
 						(void)mesh::cull_scene_part_contacts(scene, -1, &work);
 						if (work.faces.len() == 0) continue;
 					}
-					append_mesh_to_merged(merged, &work, keep_uvs, keep_tangents);
+					append_mesh_to_merged(merged, &work, keep_uvs, keep_tangents, scene);
 				}
 				else
 				{
-					append_mesh_to_merged(merged, &c.mesh, keep_uvs, keep_tangents);
+					append_mesh_to_merged(merged, &c.mesh, keep_uvs, keep_tangents, scene);
 				}
 			case GROUP:
 				if (c.group != null)
@@ -2775,6 +2851,10 @@ fn bool emit_merged_scene(GlbExportCtx* ctx) @private
 			append_group_to_merged_poly(&merged_poly, ctx.scene, &grp.group, ident, ctx.opts.cull_hidden);
 		}
 		if (merged_poly.faces.len() == 0) return false;
+		if (tex::mesh_has_world_uv_material(ctx.scene, &merged_poly))
+		{
+			tex::apply_world_uv_to_mesh(ctx.scene, &merged_poly);
+		}
 
 		lod0_tri = merged_poly.triangulate(mem);
 		has_lod0_tri = true;
@@ -2788,18 +2868,18 @@ fn bool emit_merged_scene(GlbExportCtx* ctx) @private
 
 		foreach (part_idx, &part : ctx.scene.parts)
 		{
-			if (part.hidden) continue;
+			if (part.hidden || part.mesh.is_empty()) continue;
 			if (ctx.opts.cull_hidden)
 			{
 				PolyMesh work = part.mesh.clone(mem);
 				defer work.free();
 				(void)mesh::cull_scene_part_contacts(ctx.scene, part_idx, &work);
 				if (work.faces.len() == 0) continue;
-				append_mesh_to_merged(&lod0_tri, &work, &keep_uvs, &keep_tangents);
+				append_mesh_to_merged(&lod0_tri, &work, &keep_uvs, &keep_tangents, ctx.scene);
 			}
 			else
 			{
-				append_mesh_to_merged(&lod0_tri, &part.mesh, &keep_uvs, &keep_tangents);
+				append_mesh_to_merged(&lod0_tri, &part.mesh, &keep_uvs, &keep_tangents, ctx.scene);
 			}
 		}
 		foreach (&grp : ctx.scene.groups)
@@ -2965,7 +3045,7 @@ fn bool? emit_baked_merged_level(
 	return true;
 }
 
-fn void? emit_baked_group(
+fn bool? emit_baked_group(
 	GlbExportCtx* ctx,
 	tex::BakedGroup* grp,
 	int parent_node,
@@ -2973,6 +3053,8 @@ fn void? emit_baked_group(
 	String parent_path = ""
 ) @private => @pool()
 {
+	if (!baked_group_has_parts(ctx.opts.baked, grp)) return false;
+
 	GltfBuilder* builder = ctx.builder;
 	tex::BakedScene* baked = ctx.opts.baked;
 	String grp_path = parent_path.len > 0
@@ -3009,10 +3091,11 @@ fn void? emit_baked_group(
 			case GROUP:
 				if (c.group != null)
 				{
-					emit_baked_group(ctx, c.group, (int)gnode, multi_part, parent_path: grp_path)!;
+					(void)emit_baked_group(ctx, c.group, (int)gnode, multi_part, parent_path: grp_path)!;
 				}
 		}
 	}
+	return true;
 }
 
 fn void? emit_baked_scene(GlbExportCtx* ctx) @private
@@ -3052,7 +3135,10 @@ fn void? emit_baked_scene(GlbExportCtx* ctx) @private
 		}
 		if (try gidx = baked.group_map[ctx.opts.part_name])
 		{
-			emit_baked_group(ctx, baked.groups.get_ref(gidx), -1, multi_part)!;
+			if (!emit_baked_group(ctx, baked.groups.get_ref(gidx), -1, multi_part)!)
+			{
+				return EXPORT_EMPTY_SCENE~;
+			}
 			return;
 		}
 		return EXPORT_PART_NOT_FOUND~;
@@ -3135,9 +3221,9 @@ fn void? emit_baked_scene(GlbExportCtx* ctx) @private
 	}
 	foreach (&grp : baked.groups)
 	{
-		emit_baked_group(ctx, grp, -1, multi_part)!;
+		(void)emit_baked_group(ctx, grp, -1, multi_part)!;
 	}
-	if (ctx.stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
+	if (ctx.stats.nodes == 0 || ctx.stats.meshes == 0) return EXPORT_EMPTY_SCENE~;
 }
 
 fn void append_vfx_json_string(DString* out, String s) @private
@@ -3905,7 +3991,10 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 		else if (try gidx = scene.group_map[opts.part_name])
 		{
 			mesh::SceneNamedGroup* grp = scene.groups.get_ref(gidx);
-			emit_unbaked_group(&ctx, grp.name, &grp.group, -1);
+			if (!emit_unbaked_group(&ctx, grp.name, &grp.group, -1))
+			{
+				return EXPORT_EMPTY_SCENE~;
+			}
 		}
 		else
 		{
@@ -3928,7 +4017,7 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 			if (grp.hidden) continue;
 			emit_unbaked_group(&ctx, grp.name, &grp.group, -1);
 		}
-		if (ctx.stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
+		if (ctx.stats.nodes == 0 || ctx.stats.meshes == 0) return EXPORT_EMPTY_SCENE~;
 	}
 
 	emit_animations_and_vfx_extras(&ctx);

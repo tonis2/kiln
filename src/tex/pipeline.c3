@@ -438,35 +438,238 @@ fn bool mesh_uvs_in_unit_square(mesh::PolyMesh* m) @local
 	return true;
 }
 
+enum BoxUvMode : char @local
+{
+	ALL,
+	TILEABLE_ONLY,
+	WORLD_UV_ONLY,
+}
+
+fn Vec2f sanitize_world_uv(Vec2f wuv) @local @inline
+{
+	return (math::is_finite(wuv.x) && math::is_finite(wuv.y) && wuv.x > 0.0f && wuv.y > 0.0f)
+		? wuv : (Vec2f){ 1.0f, 1.0f };
+}
+
+<*
+ Compute metric triplanar box UVs (`1 UV = 1m * scale`) from world/local position and face normal,
+ matching `PolyMesh.fill_box_uvs_range` axis orientation and allowing anisotropic `(u, v)` repeats.
+
+ @param p : "Vertex position in projection space"
+ @param n : "Face normal in projection space"
+ @param scale : "UV repeats per meter (`{ 1, 1 }` for 1 UV = 1m)"
+
+ @return "Projected 2D UV coordinate"
+*>
+fn Vec2f box_uv_from_pos_norm(Vec3d p, Vec3d n, Vec2f scale = { 1.0f, 1.0f }) @inline
+{
+	double ax = math::abs(n.x);
+	double ay = math::abs(n.y);
+	double az = math::abs(n.z);
+	double u;
+	double v;
+	if (ax >= ay && ax >= az)
+	{
+		u = (n.x >= 0.0 ? -p.z : p.z) * (double)scale.x;
+		v = p.y * (double)scale.y;
+	}
+	else if (ay >= az)
+	{
+		u = p.x * (double)scale.x;
+		v = (n.y >= 0.0 ? -p.z : p.z) * (double)scale.y;
+	}
+	else
+	{
+		u = (n.z >= 0.0 ? p.x : -p.x) * (double)scale.x;
+		v = p.y * (double)scale.y;
+	}
+	return { (float)u, (float)v };
+}
+
+<*
+ Compute the unit polygon face normal for `face_idx` on `m` after applying `world_xform`.
+
+ @param [&in] m : "Source mesh"
+ @param face_idx : "Polygon face index on `m`"
+ @param world_xform : "Transform mapping mesh vertices into target world space"
+ @require face_idx < m.faces.len() : "Face index out of bounds"
+
+ @return "Unit face normal in target space"
+*>
+fn Vec3d world_face_normal(mesh::PolyMesh* m, sz face_idx, Mat4d world_xform)
+{
+	if (world_xform.is_identity()) return m.face_normal(face_idx);
+	mesh::Face f = m.faces[face_idx];
+	uint[] loop = m.face_indices(face_idx);
+	Vec3d n = { 0, 0, 0 };
+	for (sz ci = 0; ci < f.count; ci++)
+	{
+		Vec3d a = world_xform.mul_point(m.verts[loop[ci]]);
+		Vec3d b = world_xform.mul_point(m.verts[loop[(ci + 1) % f.count]]);
+		n.x += (a.y - b.y) * (a.z + b.z);
+		n.y += (a.z - b.z) * (a.x + b.x);
+		n.z += (a.x - b.x) * (a.y + b.y);
+	}
+	return kmath::vec3d_safe_norm(n);
+}
+
+<*
+ Return true if any face with `>= 3` vertices on `m` uses a scene material with `has_world_uv` enabled.
+
+ @param [in] scene : "Scene owning `m` and its materials"
+ @param [in] m : "Mesh to inspect"
+
+ @return "True when at least one face requests world-space UV projection"
+*>
+fn bool mesh_has_world_uv_material(mesh::Scene* scene, mesh::PolyMesh* m)
+{
+	if (scene == null || m == null || m.is_empty()) return false;
+	foreach (f : m.faces)
+	{
+		if (f.count < 3) continue;
+		mesh::MatId mid = normalize_scene_mat(scene, f.material);
+		if (scene.material_of(mid).has_world_uv) return true;
+	}
+	return false;
+}
+
+<*
+ Reproject per-corner UVs on faces whose scene material has `has_world_uv` enabled using final
+ world-space coordinates (`world_xform * v`) scaled by `mat.effective_world_uv()`.
+
+ @param [&in] scene : "Scene containing material definitions"
+ @param [&inout] m : "Target mesh whose `world_uv` faces are updated"
+ @param world_xform : "Accumulated node/group transform into final world coordinates"
+*>
+fn void apply_world_uv_to_mesh(
+	mesh::Scene* scene,
+	mesh::PolyMesh* m,
+	Mat4d world_xform = kmath::mat4d_identity())
+{
+	if (scene == null || m == null || m.is_empty()) return;
+	sz total = m.face_verts.len();
+	if (total == 0) return;
+
+	if (m.uvs.len() != total) m.fill_box_uvs_range(0, 1.0);
+
+	bool has_xform = !world_xform.is_identity();
+	for (sz fi = 0; fi < m.faces.len(); fi++)
+	{
+		mesh::Face f = m.faces[fi];
+		if (f.count < 3) continue;
+		mesh::MatId mid = normalize_scene_mat(scene, f.material);
+		mesh::MaterialDef mat = scene.material_of(mid);
+		if (!mat.has_world_uv) continue;
+
+		Vec2f wuv = sanitize_world_uv(mat.effective_world_uv());
+		Vec3d n = has_xform ? world_face_normal(m, fi, world_xform) : m.face_normal(fi);
+
+		for (sz ci = 0; ci < f.count; ci++)
+		{
+			sz slot = f.start + ci;
+			Vec3d p = m.verts[m.face_verts[slot]];
+			if (has_xform) p = world_xform.mul_point(p);
+			m.uvs[slot] = box_uv_from_pos_norm(p, n, wuv);
+		}
+	}
+	m.uvs_auto = false;
+}
+
+fn bool resolve_material_world_uv(
+	mesh::Scene* scene,
+	mesh::MatId mid,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	Vec2f* out_scale,
+	TexProgram* override_shader = null) @local
+{
+	if (override_shader != null)
+	{
+		if (override_shader.has_world_uv)
+		{
+			*out_scale = sanitize_world_uv(override_shader.world_uv);
+			return true;
+		}
+		return false;
+	}
+	if (shaders != null)
+	{
+		if (try sh = shaders.get_ref(mid))
+		{
+			if (sh.has_world_uv)
+			{
+				*out_scale = sanitize_world_uv(sh.world_uv);
+				return true;
+			}
+		}
+	}
+	if (scene != null)
+	{
+		mesh::MaterialDef mat = scene.material_of(mid);
+		if (mat.has_world_uv)
+		{
+			*out_scale = sanitize_world_uv(mat.effective_world_uv());
+			return true;
+		}
+	}
+	return false;
+}
+
 fn void apply_box_uvs_impl(
 	mesh::PolyMesh* m,
 	mesh::Scene* scene,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts,
 	bool part_has_bake_source,
-	bool tileable_only) @local
+	BoxUvMode mode,
+	bool skip_non_tileable_baked = false,
+	Mat4d world_xform = kmath::mat4d_identity()) @local
 {
 	sz total_corners = m.face_verts.len();
 	if (total_corners == 0 || m.faces.len() == 0) return;
 
 	if (m.uvs.len() != total_corners)
 	{
-		m.uvs.clear();
-		m.uvs.reserve(total_corners);
-		for (sz i = 0; i < total_corners; i++) m.uvs.push({ 0.0f, 0.0f });
+		if (mode == WORLD_UV_ONLY)
+		{
+			m.fill_box_uvs_range(0, 1.0);
+		}
+		else
+		{
+			m.uvs.clear();
+			m.uvs.reserve(total_corners);
+			for (sz i = 0; i < total_corners; i++) m.uvs.push({ 0.0f, 0.0f });
+		}
 	}
 
+	bool has_xform = !world_xform.is_identity();
 	for (sz fi = 0; fi < m.faces.len(); fi++)
 	{
 		mesh::Face f = m.faces[fi];
 		if (f.count < 3) continue;
-		if (tileable_only)
+
+		mesh::MatId mid = scene != null ? normalize_scene_mat(scene, f.material) : (mesh::MatId)0;
+		Vec2f wuv = { 1.0f, 1.0f };
+		bool has_wuv = scene != null && resolve_material_world_uv(scene, mid, shaders, &wuv, opts.override_shader);
+
+		switch (mode)
 		{
-			mesh::MatId mid = normalize_scene_mat(scene, f.material);
-			if (!is_material_tileable(scene, mid, shaders, opts, part_has_bake_source)) continue;
+			case ALL:
+				break;
+			case TILEABLE_ONLY:
+				if (!is_material_tileable(scene, mid, shaders, opts, part_has_bake_source)) continue;
+			case WORLD_UV_ONLY:
+				if (!has_wuv) continue;
+				if (skip_non_tileable_baked
+					&& material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)
+					&& !is_material_tileable(scene, mid, shaders, opts, part_has_bake_source))
+				{
+					continue;
+				}
 		}
 
-		Vec3d n = m.face_normal(fi);
+		bool use_world = has_wuv && has_xform;
+		Vec3d n = use_world ? world_face_normal(m, fi, world_xform) : m.face_normal(fi);
+
 		double ax = math::abs(n.x);
 		double ay = math::abs(n.y);
 		double az = math::abs(n.z);
@@ -479,6 +682,7 @@ fn void apply_box_uvs_impl(
 		{
 			sz slot = f.start + ci;
 			Vec3d v = m.verts[m.face_verts[slot]];
+			if (use_world) v = world_xform.mul_point(v);
 			float u;
 			float v_coord;
 			if (use_y)
@@ -496,14 +700,9 @@ fn void apply_box_uvs_impl(
 				u = (float)v.x;
 				v_coord = (float)-v.y;
 			}
-			m.uvs[slot] = { u, v_coord };
+			m.uvs[slot] = { u * wuv.x, v_coord * wuv.y };
 		}
 	}
-}
-
-fn void apply_all_box_uvs(mesh::PolyMesh* m) @local
-{
-	apply_box_uvs_impl(m, null, null, {}, false, false);
 }
 
 fn void apply_tileable_box_uvs(
@@ -511,9 +710,52 @@ fn void apply_tileable_box_uvs(
 	mesh::Scene* scene,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts,
-	bool part_has_bake_source) @local
+	bool part_has_bake_source,
+	Mat4d world_xform = kmath::mat4d_identity()) @local
 {
-	apply_box_uvs_impl(m, scene, shaders, opts, part_has_bake_source, true);
+	apply_box_uvs_impl(m, scene, shaders, opts, part_has_bake_source, TILEABLE_ONLY, false, world_xform);
+}
+
+fn void apply_world_uv_box_uvs(
+	mesh::PolyMesh* m,
+	mesh::Scene* scene,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	bool part_has_bake_source,
+	Mat4d world_xform,
+	bool skip_non_tileable_baked) @local
+{
+	apply_box_uvs_impl(
+		m, scene, shaders, opts, part_has_bake_source, WORLD_UV_ONLY, skip_non_tileable_baked, world_xform);
+}
+
+fn bool mesh_needs_world_uv_pass(
+	mesh::Scene* scene,
+	mesh::PolyMesh* m,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	bool part_has_bake_source,
+	bool skip_non_tileable_baked,
+	bool skip_already_tiled) @local
+{
+	if (scene == null || m == null || m.is_empty()) return false;
+	Vec2f dummy;
+	foreach (f : m.faces)
+	{
+		if (f.count < 3) continue;
+		mesh::MatId mid = normalize_scene_mat(scene, f.material);
+		if (!resolve_material_world_uv(scene, mid, shaders, &dummy, opts.override_shader)) continue;
+		bool is_tile = is_material_tileable(scene, mid, shaders, opts, part_has_bake_source);
+		if (skip_already_tiled && is_tile) continue;
+		if (skip_non_tileable_baked
+			&& material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)
+			&& !is_tile)
+		{
+			continue;
+		}
+		return true;
+	}
+	return false;
 }
 
 fn bool mesh_uses_uv_images(
@@ -547,12 +789,17 @@ fn bool mesh_uses_uv_images(
 }
 
 fn mesh::TriMesh build_src_uv_tri(
+	mesh::Scene* scene,
 	mesh::PolyMesh* src_mesh,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	bool part_has_bake_source,
 	Mat4d world_xform,
 	Allocator allocator) @local
 {
 	bool has_xform = !world_xform.is_identity();
-	if (mesh_has_valid_uvs(src_mesh) && !has_xform)
+	bool need_wuv = mesh_needs_world_uv_pass(scene, src_mesh, shaders, opts, part_has_bake_source, false, false);
+	if (mesh_has_valid_uvs(src_mesh) && !has_xform && !need_wuv)
 	{
 		mesh::TriMesh st = src_mesh.triangulate(allocator);
 		mesh::compute_tangents(&st);
@@ -560,7 +807,14 @@ fn mesh::TriMesh build_src_uv_tri(
 	}
 	mesh::PolyMesh tmp = src_mesh.clone(allocator);
 	defer tmp.free();
-	if (!mesh_has_valid_uvs(&tmp)) apply_all_box_uvs(&tmp);
+	if (!mesh_has_valid_uvs(&tmp))
+	{
+		apply_box_uvs_impl(&tmp, scene, shaders, opts, part_has_bake_source, ALL, false, world_xform);
+	}
+	else if (need_wuv)
+	{
+		apply_world_uv_box_uvs(&tmp, scene, shaders, opts, part_has_bake_source, world_xform, false);
+	}
 	if (has_xform) tmp.transform(world_xform);
 	mesh::TriMesh st = tmp.triangulate(allocator);
 	mesh::compute_tangents(&st);
@@ -1608,6 +1862,8 @@ fn BakedPart? bake_one_mesh(
 	String node_path = "",
 	bool is_animated = false) @local
 {
+	if (src_mesh == null || src_mesh.is_empty()) return BAKE_EMPTY_SCENE~;
+
 	mesh::PolyMesh work_copy;
 	bool cloned = false;
 	defer if (cloned) work_copy.free();
@@ -1641,16 +1897,19 @@ fn BakedPart? bake_one_mesh(
 	bool any_needs_bake = n_tileable > 0 || n_non_tileable > 0;
 
 	bool need_unwrap = !mesh_has_valid_uvs(work_mesh)
+		|| (n_non_tileable > 0 && work_mesh.uvs_auto)
 		|| (opts.single_atlas && !mesh_uvs_in_unit_square(work_mesh));
 	mesh::TriMesh src_uv_tri;
 	bool has_src_uv_tri = false;
 	defer if (has_src_uv_tri) src_uv_tri.free();
 
+	bool ran_tileable_box_uvs = false;
 	if (any_needs_bake && need_unwrap)
 	{
 		if (mesh_uses_uv_images(scene, work_mesh, shaders, opts, part_has_bake_source))
 		{
-			src_uv_tri = build_src_uv_tri(work_mesh, world_xform, allocator);
+			src_uv_tri = build_src_uv_tri(
+				scene, work_mesh, shaders, opts, part_has_bake_source, world_xform, allocator);
 			has_src_uv_tri = true;
 		}
 		if (!cloned)
@@ -1684,9 +1943,27 @@ fn BakedPart? bake_one_mesh(
 			}
 			if (n_tileable > 0)
 			{
-				apply_tileable_box_uvs(&work_copy, scene, shaders, opts, part_has_bake_source);
+				apply_tileable_box_uvs(&work_copy, scene, shaders, opts, part_has_bake_source, world_xform);
+				ran_tileable_box_uvs = true;
 			}
 		}
+		work_mesh = &work_copy;
+	}
+
+	if (!opts.single_atlas
+		&& mesh_needs_world_uv_pass(
+			scene, work_mesh, shaders, opts, part_has_bake_source,
+			skip_non_tileable_baked: any_needs_bake,
+			skip_already_tiled: ran_tileable_box_uvs))
+	{
+		if (!cloned)
+		{
+			work_copy = src_mesh.clone(allocator);
+			cloned = true;
+		}
+		apply_world_uv_box_uvs(
+			&work_copy, scene, shaders, opts, part_has_bake_source, world_xform,
+			skip_non_tileable_baked: any_needs_bake);
 		work_mesh = &work_copy;
 	}
 
@@ -1903,7 +2180,7 @@ fn bool? bake_shared_scene_atlas(
 		Mat4d ident = kmath::mat4d_identity();
 		foreach (&wm : work_meshes)
 		{
-			part_src_tris.push(build_src_uv_tri(wm, ident, allocator));
+			part_src_tris.push(build_src_uv_tri(scene, wm, shaders, opts, false, ident, allocator));
 		}
 	}
 
@@ -2187,7 +2464,7 @@ fn BakedGroup? bake_group_rec(
 				);
 				if (catch err = bp)
 				{
-					if (err == BAKE_EMPTY_SCENE && opts.cull_hidden) continue;
+					if (err == BAKE_EMPTY_SCENE) continue;
 					return err~;
 				}
 				sz slot = baked.parts.len();
@@ -2298,6 +2575,7 @@ fn void? bake_scene_named_target(
 			allocator)!;
 		baked.group_map[bg.name] = 0;
 		baked.groups.push(bg);
+		if (baked.parts.len() == 0) return BAKE_EMPTY_SCENE~;
 		return;
 	}
 	return BAKE_PART_NOT_FOUND~;
@@ -2582,7 +2860,7 @@ fn BakedScene? bake_scene(
 			is_animated: is_root_part_animated(scene, part));
 		if (catch err = bp)
 		{
-			if (err == BAKE_EMPTY_SCENE && opts.cull_hidden) continue;
+			if (err == BAKE_EMPTY_SCENE) continue;
 			return err~;
 		}
 		sz slot = baked.parts.len();
@@ -2615,7 +2893,7 @@ fn BakedScene? bake_scene(
 		baked.groups.push(bg);
 	}
 
-	if (baked.parts.len() == 0 && baked.groups.len() == 0) return BAKE_EMPTY_SCENE~;
+	if (baked.parts.len() == 0) return BAKE_EMPTY_SCENE~;
 	return baked;
 }
 
@@ -2769,6 +3047,8 @@ fn BakedPart? build_direct_part(
 	bool is_group_child = false,
 	String node_path = "") @local
 {
+	if (src_mesh == null || src_mesh.is_empty()) return BAKE_EMPTY_SCENE~;
+
 	mesh::PolyMesh work_copy;
 	bool cloned = false;
 	defer if (cloned) work_copy.free();
@@ -2801,14 +3081,23 @@ fn BakedPart? build_direct_part(
 		}
 	}
 
-	if (has_direct_face && !mesh_has_valid_uvs(work_mesh))
+	bool need_box = has_direct_face && !mesh_has_valid_uvs(work_mesh);
+	bool need_wuv = mesh_needs_world_uv_pass(scene, work_mesh, shaders, opts, false, false, false);
+	if (need_box || need_wuv)
 	{
 		if (!cloned)
 		{
 			work_copy = src_mesh.clone(allocator);
 			cloned = true;
 		}
-		apply_all_box_uvs(&work_copy);
+		if (need_box)
+		{
+			apply_box_uvs_impl(&work_copy, scene, shaders, opts, false, ALL, false, world_xform);
+		}
+		else
+		{
+			apply_world_uv_box_uvs(&work_copy, scene, shaders, opts, false, world_xform, false);
+		}
 		work_mesh = &work_copy;
 	}
 
@@ -2884,7 +3173,7 @@ fn BakedGroup? build_direct_group_rec(
 				);
 				if (catch err = bp)
 				{
-					if (err == BAKE_EMPTY_SCENE && opts.cull_hidden) continue;
+					if (err == BAKE_EMPTY_SCENE) continue;
 					return err~;
 				}
 				sz slot = baked.parts.len();
@@ -2978,6 +3267,7 @@ fn BakedScene? build_direct_scene(
 				allocator)!;
 			baked.group_map[bg.name] = 0;
 			baked.groups.push(bg);
+			if (baked.parts.len() == 0) return BAKE_EMPTY_SCENE~;
 			return baked;
 		}
 		return BAKE_PART_NOT_FOUND~;
@@ -3020,7 +3310,7 @@ fn BakedScene? build_direct_scene(
 		BakedPart? bp = build_direct_part(scene, &baked, part_idx, part.name, &part.mesh, shaders, mat_opaque, opts, allocator);
 		if (catch err = bp)
 		{
-			if (err == BAKE_EMPTY_SCENE && opts.cull_hidden) continue;
+			if (err == BAKE_EMPTY_SCENE) continue;
 			return err~;
 		}
 		sz slot = baked.parts.len();
@@ -3047,7 +3337,7 @@ fn BakedScene? build_direct_scene(
 		baked.groups.push(bg);
 	}
 
-	if (baked.parts.len() == 0 && baked.groups.len() == 0) return BAKE_EMPTY_SCENE~;
+	if (baked.parts.len() == 0) return BAKE_EMPTY_SCENE~;
 	return baked;
 }
 

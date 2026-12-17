@@ -852,6 +852,8 @@ fn void test_compute_tangents_unwrapped_and_fallback()
 	// 2. Fallback when `tri.uvs` is empty (no UV unwrap performed).
 	PolyMesh box_no_uv = mesh::prim_box(1.0, 1.0, 1.0)!!;
 	defer box_no_uv.free();
+	box_no_uv.uvs.clear();
+	box_no_uv.uvs_auto = false;
 	TriMesh tri_no_uv = box_no_uv.triangulate(mem);
 	defer tri_no_uv.free();
 	test::eq(tri_no_uv.uvs.len(), 0);
