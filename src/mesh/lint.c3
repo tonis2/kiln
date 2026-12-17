@@ -88,13 +88,76 @@ enum ContactKind : char (String label_str)
 *>
 fn String ContactKind.label(self) => self.label_str;
 
-<* Thresholds and optional part filter for `lint_scene`. *>
+<* Returned by `parse_contacts_mode` for an unrecognized mode name. *>
+excuse INVALID_CONTACTS_MODE;
+
+<* Contact reporting filter mode for `lint_scene` and `inspect` output. *>
+enum ContactsMode : char (String label_str)
+{
+	ALL         { "all" },
+	CROSS_GROUP { "cross-group" },
+	SUMMARY     { "summary" },
+}
+
+<*
+ Return the canonical lowercase name of a `ContactsMode`.
+
+ @param self : "Contacts mode"
+ @return "Canonical lowercase label (`all`, `cross-group`, or `summary`)"
+*>
+fn String ContactsMode.label(self) => self.label_str;
+
+<*
+ Parse a contacts reporting mode name (ASCII case-insensitive): `all`, `cross-group`
+ (or `cross_group`), or `summary`.
+
+ @param [in] raw : "Mode name string"
+
+ @return "Parsed `ContactsMode`"
+ @return? INVALID_CONTACTS_MODE
+*>
+fn ContactsMode? parse_contacts_mode(String raw) => @pool()
+{
+	switch (raw.to_lower_tcopy())
+	{
+		case "all": return ALL;
+		case "cross-group":
+		case "cross_group":
+			return CROSS_GROUP;
+		case "summary": return SUMMARY;
+		default: return INVALID_CONTACTS_MODE~;
+	}
+}
+
+<*
+ Return true when both part names belong to the same top-level group or prototype prefix
+ (i.e., share the non-empty substring before their first `'/'`).
+
+ @param [in] part_a : "First part or hierarchical leaf path"
+ @param [in] part_b : "Second part or hierarchical leaf path"
+
+ @return "True when both paths share the same top-level group prefix"
+*>
+fn bool is_intra_group_pair(String part_a, String part_b)
+{
+	if (try slash_a = part_a.index_of_char('/'))
+	{
+		if (try slash_b = part_b.index_of_char('/'))
+		{
+			return slash_a > 0 && slash_b > 0 && part_a[:slash_a] == part_b[:slash_b];
+		}
+	}
+	return false;
+}
+
+<* Thresholds, contact filter mode, and optional part filter for `lint_scene`. *>
 struct LintOptions
 {
-	double contact_eps;      // <= this distance without piercing is CONTACT (default 2e-3 m)
-	double penetration_eps;  // > this overlap depth is INTERSECTING (default 1e-3 m)
-	double near_gap_eps;     // (contact_eps, near_gap_eps] is NEAR_GAP (default 0.02 m)
-	String part_name;        // optional part filter for emitted issues; contact graph always uses all visible parts
+	double contact_eps;         // <= this distance without piercing is CONTACT (default 2e-3 m)
+	double penetration_eps;     // > this overlap depth is INTERSECTING (default 1e-3 m)
+	double near_gap_eps;        // (contact_eps, near_gap_eps] is NEAR_GAP (default 0.02 m)
+	String part_name;           // optional part filter for emitted issues; contact graph always uses all visible parts
+	ContactsMode contacts_mode; // controls intra-group pairwise relation filtering in emitted issues
 }
 
 <*
@@ -109,6 +172,7 @@ fn LintOptions default_lint_options()
 		.penetration_eps = DEFAULT_PENETRATION_EPS,
 		.near_gap_eps = DEFAULT_NEAR_GAP_EPS,
 		.part_name = "",
+		.contacts_mode = ALL,
 	};
 }
 
@@ -1341,13 +1405,23 @@ fn void emit_part_issues(
 }
 
 // Emit pairwise assembly issues once per relation touching `part_filter`.
+// In `CROSS_GROUP` mode, intra-group pairs are suppressed here while still remaining
+// in `report.relations` for summary counts and ground-support propagation.
 // Must run inside an active `@pool()`.
-fn void emit_relation_issues(SceneLintReport* report, String part_filter) @local
+fn void emit_relation_issues(
+	SceneLintReport* report,
+	String part_filter,
+	ContactsMode contacts_mode
+) @local
 {
 	foreach (&rel : report.relations)
 	{
 		if (!lint_name_matches_filter(rel.part_a, part_filter)
 			&& !lint_name_matches_filter(rel.part_b, part_filter))
+		{
+			continue;
+		}
+		if (contacts_mode == CROSS_GROUP && is_intra_group_pair(rel.part_a, rel.part_b))
 		{
 			continue;
 		}
@@ -1576,7 +1650,7 @@ fn SceneLintReport lint_scene(
 			contact_eps,
 			opts.part_name
 		);
-		emit_relation_issues(&report, opts.part_name);
+		emit_relation_issues(&report, opts.part_name, opts.contacts_mode);
 	};
 
 	return report;

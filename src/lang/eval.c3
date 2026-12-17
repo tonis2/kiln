@@ -1551,6 +1551,7 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 				if (!is_empty)
 				{
 					self.check_part_warnings(name, &mesh);
+					self.check_mesh_anim_pivot_warning(name, &mesh, pivot_set);
 				}
 				var_map_remove(&self.ev.vars, name);
 				self.ev.scene.set_part(name, mesh);
@@ -1661,6 +1662,46 @@ fn void EvalCtx.check_part_warnings(&self, String name, PolyMesh* mesh)
 	{
 		self.res.warnings.push(string::format(self.ev.allocator, "Part '%s' has non-positive enclosed volume", name));
 	}
+}
+
+<*
+ Emit a warning when a committed mesh with an unset origin `(0,0,0)` pivot has a
+ rotation or scale animation while its geometry center is more than `0.05m` from origin.
+
+ @param [&inout] self : "Evaluator context"
+ @param label : "Part or child node label (`\"\"` falls back to `\"mesh\"`)"
+ @param [&in] mesh : "Committed mesh after scene defaults have been applied"
+ @param pivot_set : "True when `pivot(...)` or `anim(..., pivot=...)` explicitly set the pivot"
+*>
+fn void EvalCtx.check_mesh_anim_pivot_warning(&self, String label, PolyMesh* mesh, bool pivot_set)
+{
+	if (pivot_set || self.ev.scene.default_pivot != ORIGIN) return;
+	if (mesh.is_empty() || mesh.anims.len() == 0) return;
+	if (mesh.pivot.x != 0.0 || mesh.pivot.y != 0.0 || mesh.pivot.z != 0.0) return;
+
+	bool has_rot_or_scale = false;
+	foreach (&b : mesh.anims)
+	{
+		if (b.def.has_track_kind(NODE_ROTATION) || b.def.has_track_kind(NODE_SCALE))
+		{
+			has_rot_or_scale = true;
+			break;
+		}
+	}
+	if (!has_rot_or_scale) return;
+
+	Aabb3d box = mesh.aabb();
+	if (!box.valid) return;
+	double dist = box.center().length();
+	if (dist <= 0.05) return;
+
+	String target_label = label.len > 0 ? label : "mesh";
+	self.res.warnings.push(string::format(
+		self.ev.allocator,
+		"%s has rotation/scale animation with origin (0,0,0) pivot while geometry center is %.2fm away; pass pivot=center or pivot=(x,y,z) to anim()",
+		target_label,
+		dist
+	));
 }
 
 // --- Expressions ---

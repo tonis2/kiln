@@ -32,7 +32,7 @@ Parametric fasteners, brackets, latches, handles, mechanical wheels, gears, and 
 | `wheel(r=0.35, width=0.22, hub_r=0.16, segs=24)` | Upright beveled wheel with dual-sided recessed hub dish and axle boss (axle along `X`) |
 | `gear(r=0.30, teeth=12, thick=0.06, bore_r=0.08, tooth_h=0.045, axis=y)` | Extruded spur gear with trapezoidal teeth and optional central bore (`bore_r > 0`), centered along `axis` |
 | `radial_ticks(r=0.45, count=12, tick_len=0.06, tick_w=0.015, thick=0.012, major_every=3, major_scale=1.5)` | Radial dial tick marks in the XY plane facing `+Z`, with longer/wider major ticks every `major_every` steps |
-| `clock_dial(r=0.50, thick=0.05, bezel_w=0.04, hour_deg=300, min_deg=60)` | Complete clock face in the XY plane facing `+Z` (back plate, beveled outer bezel ring, 12 `radial_ticks`, center pin, and rotated hour/minute hands) |
+| `clock_dial(r=0.50, thick=0.05, bezel_w=0.04, hour_deg=300, min_deg=60)` | Complete clock face in the XY plane facing `+Z` (back plate, beveled outer bezel ring, 12 `radial_ticks`, center pin, and rotated hour/minute hands), with region tags `dial_face`, `bezel`, `ticks`, `hands`, and `pin` for `by_tag(...)` styling |
 
 ### Example
 
@@ -42,6 +42,7 @@ import "std/hardware.kiln"
 material iron = preset("cast_iron", wear=0.6)
 material steel = preset("brushed_steel", wear=0.4)
 material brass = pbr(color="#d4a84f", rough=0.25, metal=0.95)
+material cream = pbr(color="#f0ead8", rough=0.75)
 
 bracket = bracket_l(w=0.30, h=0.30, d=0.18, t=0.04) | ground() | mat(iron)
 bolts = [
@@ -51,7 +52,10 @@ bolts = [
   for z in [-0.045, 0.045]
 ] | merge()
 cog = gear(r=0.24, teeth=16, thick=0.05, axis=z) | move(0, 0.35, 0) | mat(brass)
-clock = clock_dial(r=0.42, hour_deg=300, min_deg=60) | move(0.9, 0.6, 0) | mat(brass)
+clock = clock_dial(r=0.42, hour_deg=300, min_deg=60)
+  | move(0.9, 0.6, 0)
+  | mat(brass)
+  | mat(cream, faces=by_tag("dial_face"))
 ```
 
 ---

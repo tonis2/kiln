@@ -938,6 +938,7 @@ fn ProtoId? EvalCtx.intern_instance_target(&self, Value* target, String hint_nam
 			PolyMesh prepared = target.mesh.clone(self.ev.allocator);
 			defer prepared.free();
 			self.apply_mesh_scene_defaults(&prepared, target.smooth_set, target.pivot_set);
+			self.check_mesh_anim_pivot_warning(hint_name, &prepared, target.pivot_set);
 			return self.ev.scene.intern_mesh_prototype(&prepared, hint_name);
 
 		case GROUP:
@@ -1706,6 +1707,7 @@ fn void? EvalCtx.add_group_child_value(
 			bool pivot_set = val.pivot_set;
 			*val = {};
 			self.apply_mesh_scene_defaults(&m, smooth_set, pivot_set);
+			self.check_mesh_anim_pivot_warning(cname, &m, pivot_set);
 			grp.add_mesh(cname, m);
 			return;
 

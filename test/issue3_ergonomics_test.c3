@@ -910,3 +910,70 @@ fn void test_issue3_std_arch_and_hardware_helpers()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_issue4_clock_dial_region_tags()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	mem::@scoped(&tracker)
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+			"import \"std/hardware.kiln\"\n"
+			"material m_bezel = pbr(color=\"#d4a84f\", rough=0.25, metal=0.95)\n"
+			"material m_face  = pbr(color=\"#f0ead8\", rough=0.75)\n"
+			"material m_ticks = pbr(color=\"#222222\", rough=0.50)\n"
+			"material m_hands = pbr(color=\"#111111\", rough=0.35, metal=0.80)\n"
+			"material m_pin   = pbr(color=\"#aa3322\", rough=0.30, metal=0.90)\n"
+			"clock = clock_dial()\n"
+			"  | mat(m_bezel, faces=by_tag(\"bezel\"))\n"
+			"  | mat(m_face, faces=by_tag(\"dial_face\"))\n"
+			"  | mat(m_ticks, faces=by_tag(\"ticks\"))\n"
+			"  | mat(m_hands, faces=by_tag(\"hands\"))\n"
+			"  | mat(m_pin, faces=by_tag(\"pin\"))\n";
+
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "clock_dial region tags eval failed: %s", res.error);
+		test::eq(res.warnings.len(), (sz)0);
+		res.free();
+
+		kiln_issue3_ergonomics_helpers::assert_watertight_part(&ev.scene, "clock", "clock_dial_tags");
+
+		mesh::PolyMesh* m = &ev.scene.find_part("clock")!!.mesh;
+		mesh::MatId id_bezel = ev.scene.find_material("m_bezel")!!;
+		mesh::MatId id_face = ev.scene.find_material("m_face")!!;
+		mesh::MatId id_ticks = ev.scene.find_material("m_ticks")!!;
+		mesh::MatId id_hands = ev.scene.find_material("m_hands")!!;
+		mesh::MatId id_pin = ev.scene.find_material("m_pin")!!;
+
+		sz c_bezel = 0;
+		sz c_face = 0;
+		sz c_ticks = 0;
+		sz c_hands = 0;
+		sz c_pin = 0;
+		sz c_other = 0;
+		foreach (&f : m.faces)
+		{
+			if (f.material == id_bezel) { c_bezel++; }
+			else if (f.material == id_face) { c_face++; }
+			else if (f.material == id_ticks) { c_ticks++; }
+			else if (f.material == id_hands) { c_hands++; }
+			else if (f.material == id_pin) { c_pin++; }
+			else { c_other++; }
+		}
+		test::eq(c_face, (sz)1);
+		test::gt(c_bezel, (sz)0);
+		test::eq(c_ticks, (sz)(12 * 6));
+		test::eq(c_hands, (sz)(2 * 6));
+		test::gt(c_pin, (sz)0);
+		test::eq(c_other, (sz)0);
+	};
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}

@@ -141,15 +141,20 @@ def radial_ticks(r=0.45, count=12, tick_len=0.06, tick_w=0.015, thick=0.012, maj
 }
 
 # Complete clock face in the XY plane facing +Z with back plate, beveled bezel, 12 ticks, pin, and hands.
+# Semantic region tags: `dial_face` (front plate face), `bezel` (outer ring & back housing), `ticks`, `hands`, `pin`.
+# Example: `clock_dial() | mat(brass) | mat(cream, faces=by_tag("dial_face"))`
 def clock_dial(r=0.50, thick=0.05, bezel_w=0.04, hour_deg=300, min_deg=60) {
   bw = min(bezel_w, r * 0.35)
   inner_r = max(0.05, r - bw)
   plate = cyl(r, thick * 0.70, segs=32, axis=z)
     | move(0, 0, -thick * 0.15)
+    | tag("bezel")
+    | tag("dial_face", faces=front)
   bezel = cyl(r, thick * 0.80, segs=32, axis=z)
     | cut(cyl(inner_r, thick * 1.4, segs=32, axis=z))
     | bevel(sharp, min(bw, thick * 0.80) * 0.20, segs=1)
     | move(0, 0, thick * 0.10)
+    | tag("bezel")
   ticks = radial_ticks(
     r=inner_r * 0.92,
     count=12,
@@ -160,18 +165,22 @@ def clock_dial(r=0.50, thick=0.05, bezel_w=0.04, hour_deg=300, min_deg=60) {
     major_scale=1.5
   )
     | move(0, 0, thick * 0.24)
+    | tag("ticks")
   h_len = inner_r * 0.56
   h_tail = h_len * 0.18
   hour_hand = box(max(0.012, r * 0.065), h_len + h_tail, thick * 0.14)
     | move(0, (h_len - h_tail) * 0.5, thick * 0.28)
     | rot(0, 0, -hour_deg)
+    | tag("hands")
   m_len = inner_r * 0.80
   m_tail = m_len * 0.16
   min_hand = box(max(0.009, r * 0.042), m_len + m_tail, thick * 0.12)
     | move(0, (m_len - m_tail) * 0.5, thick * 0.38)
     | rot(0, 0, -min_deg)
+    | tag("hands")
   pin = cyl(max(0.014, r * 0.07), thick * 0.36, segs=16, axis=z)
     | bevel(sharp, min(r * 0.012, thick * 0.05), segs=1)
     | move(0, 0, thick * 0.34)
+    | tag("pin")
   merge([plate, bezel, ticks, hour_hand, min_hand, pin])
 }

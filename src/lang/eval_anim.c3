@@ -2208,25 +2208,6 @@ fn Value? EvalCtx.apply_anim_binding(&self, Program* prog, Expr e, Value* target
 		target.pivot_set = true;
 	}
 
-	if (target.kind == MESH
-		&& !target.pivot_set
-		&& self.ev.scene.default_pivot == ORIGIN
-		&& target.mesh.pivot.x == 0.0
-		&& target.mesh.pivot.y == 0.0
-		&& target.mesh.pivot.z == 0.0
-		&& (def.has_track_kind(NODE_ROTATION) || def.has_track_kind(NODE_SCALE)))
-	{
-		Aabb3d box = target.mesh.aabb();
-		if (box.valid && box.center().length() > 0.05)
-		{
-			self.res.warnings.push(string::format(
-				self.ev.allocator,
-				"mesh has rotation/scale animation with origin (0,0,0) pivot while geometry center is %.2fm away; pass pivot=center or pivot=(x,y,z) to anim()",
-				box.center().length()
-			));
-		}
-	}
-
 	double wrapped_phase = phase - math::floor(phase);
 	if (wrapped_phase < 0.0 || wrapped_phase >= 1.0) wrapped_phase = 0.0;
 
@@ -2253,6 +2234,7 @@ fn Value? EvalCtx.apply_anim_binding(&self, Program* prog, Expr e, Value* target
 		(float)speed,
 		(float)delay
 	);
+	binding.implicit_clip = (!has_clip && self.ev.scene.default_clip.len == 0 && def.name.len == 0);
 	binding.has_space_override = has_space;
 	binding.space_override = space_override;
 	binding.has_loop_override = has_loop;
@@ -2331,9 +2313,72 @@ fn Value? EvalCtx.eval_anim_attach(&self, Program* prog, Expr e, CallArg[] args,
 	return self.apply_anim_binding(prog, e, &target, args[1..]);
 }
 
+fn void value_adopt_implicit_clip(Value* v, String clip_name) @local
+{
+	if (v == null) return;
+	switch (v.kind)
+	{
+		case MESH:
+			if (v.mesh != null)
+			{
+				foreach (&b : v.mesh.anims) b.adopt_implicit_clip(clip_name);
+			}
+		case GROUP:
+			if (v.group != null) v.group.adopt_implicit_clip(clip_name);
+		case INSTANCES:
+			if (v.inst_set != null) v.inst_set.adopt_implicit_clip(clip_name);
+		case MATERIAL:
+			if (v.pending_mat_anims != null)
+			{
+				foreach (&b : *v.pending_mat_anims) b.adopt_implicit_clip(clip_name);
+			}
+		case LIST:
+		case TUPLE:
+			if (v.elems != null)
+			{
+				foreach (&el : *v.elems) value_adopt_implicit_clip(el, clip_name);
+			}
+		case RECORD:
+			if (v.fields != null)
+			{
+				foreach (&f : *v.fields) value_adopt_implicit_clip(&f.val, clip_name);
+			}
+		case NONE:
+		case NUMBER:
+		case BOOL:
+		case STRING:
+		case SDF:
+		case FACE_SELECTOR:
+		case EDGE_SELECTOR:
+		case BOUNDARY_EDGE_SEL:
+		case ANIM_DEF:
+			break;
+	}
+}
+
+fn void var_map_adopt_implicit_clip(VarMap* map, String clip_name) @local
+{
+	if (map == null || map.is_empty()) return;
+	map.@each_entry(; entry)
+	{
+		value_adopt_implicit_clip(&entry.value, clip_name);
+	};
+}
+
+fn void EvalCtx.adopt_implicit_clip(&self, String clip_name)
+{
+	if (clip_name.len == 0) return;
+	self.ev.scene.adopt_implicit_clip(clip_name);
+	var_map_adopt_implicit_clip(&self.ev.vars, clip_name);
+	foreach (&sc : self.ev.scopes)
+	{
+		var_map_adopt_implicit_clip(sc, clip_name);
+	}
+}
+
 fn Value? EvalCtx.eval_anim_clip_directive(&self, Program* prog, Expr e, CallArg[] args) => @pool()
 {
-	if (args.len == 0) return self.arity_err(e, "clip", "1..3");
+	if (args.len == 0) return self.arity_err(e, "clip", "1..4");
 
 	String clip_name = "";
 	bool has_name = false;
@@ -2342,6 +2387,8 @@ fn Value? EvalCtx.eval_anim_clip_directive(&self, Program* prog, Expr e, CallArg
 	bool has_duration = false;
 	bool has_loop = false;
 	bool loop = true;
+	bool has_adopt_default = false;
+	bool adopt_default = true;
 	String[*] pos_names = { "name", "duration", "loop" };
 	sz pos = 0;
 
@@ -2380,6 +2427,9 @@ fn Value? EvalCtx.eval_anim_clip_directive(&self, Program* prog, Expr e, CallArg
 			case "loop":
 				loop = self.expect_bool(&v, arg.line, arg.col, "clip loop")!;
 				has_loop = true;
+			case "adopt_default":
+				adopt_default = self.expect_bool(&v, arg.line, arg.col, "clip adopt_default")!;
+				has_adopt_default = true;
 			default:
 				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'clip'", arg.name);
 				return EVAL_ERROR~;
@@ -2399,9 +2449,9 @@ fn Value? EvalCtx.eval_anim_clip_directive(&self, Program* prog, Expr e, CallArg
 
 	if (is_clear)
 	{
-		if (has_duration || has_loop)
+		if (has_duration || has_loop || has_adopt_default)
 		{
-			self.set_error(e.line, e.col, "clip() cannot specify duration or loop when clearing default clip");
+			self.set_error(e.line, e.col, "clip() cannot specify duration, loop, or adopt_default when clearing default clip");
 			return EVAL_ERROR~;
 		}
 		self.ev.scene.set_default_clip("");
@@ -2409,6 +2459,10 @@ fn Value? EvalCtx.eval_anim_clip_directive(&self, Program* prog, Expr e, CallArg
 	}
 
 	self.ev.scene.set_default_clip(clip_name);
+	if (adopt_default)
+	{
+		self.adopt_implicit_clip(clip_name);
+	}
 	if (duration > 0.0 || has_loop)
 	{
 		self.ev.scene.set_clip_config(clip_name, (float)duration, has_loop, loop);

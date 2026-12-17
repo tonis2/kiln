@@ -389,7 +389,7 @@ UV-mapped open shells, procedural flipbooks, reusable anim defs, and glTF node +
 
 ## Attaching, Clips & Export
   target | anim(def, clip="", phase=0, speed=1, delay=0, pivot=..., space="relative", loop=...) # mesh, group, or material (block/expr)
-  clip(name, duration=0, loop=true) # set scene default clip; clip("") or clip(none) clears
+  clip(name, duration=0, loop=true, adopt_default=true) # set default clip & adopt earlier implicit "default" bindings (e.g. imported kits); opt out via adopt_default=false or explicit clip="default"; clip("")/clip(none) clears
   Relative TRS is default; shorter loops auto-tile to clip duration; group hierarchy emits "group/child" paths.
   Preview: --view strip --anim-frames 8 | --time T. Export: .glb TRS + CUBICSPLINE + KHR_animation_pointer + kiln_vfx.`;
 

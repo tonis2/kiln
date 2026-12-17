@@ -1260,3 +1260,126 @@ fn void test_lint_emissive_saturation_hint()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_is_intra_group_pair()
+{
+	test::eq(mesh::is_intra_group_pair("path_cobbles", "plaza_cobbles"), false);
+	test::eq(mesh::is_intra_group_pair("cottage/roof", "plaza_cobbles"), false);
+	test::eq(mesh::is_intra_group_pair("plaza_cobbles", "cottage/roof"), false);
+	test::eq(mesh::is_intra_group_pair("door/frame", "door/panel"), true);
+	test::eq(mesh::is_intra_group_pair("cottage/door/frame", "cottage/door/panel"), true);
+	test::eq(mesh::is_intra_group_pair("cottage/door/frame", "cottage/roof"), true);
+	test::eq(mesh::is_intra_group_pair("tree/canopy", "cottage/roof"), false);
+	test::eq(mesh::is_intra_group_pair("/foo", "/bar"), false);
+	test::eq(mesh::is_intra_group_pair("", "a/b"), false);
+}
+
+fn void test_parse_contacts_mode_and_labels()
+{
+	test::eq(mesh::parse_contacts_mode("all")!!, mesh::ContactsMode.ALL);
+	test::eq(mesh::parse_contacts_mode("ALL")!!, mesh::ContactsMode.ALL);
+	test::eq(mesh::parse_contacts_mode("cross-group")!!, mesh::ContactsMode.CROSS_GROUP);
+	test::eq(mesh::parse_contacts_mode("CROSS-GROUP")!!, mesh::ContactsMode.CROSS_GROUP);
+	test::eq(mesh::parse_contacts_mode("cross_group")!!, mesh::ContactsMode.CROSS_GROUP);
+	test::eq(mesh::parse_contacts_mode("summary")!!, mesh::ContactsMode.SUMMARY);
+	test::eq(mesh::parse_contacts_mode("Summary")!!, mesh::ContactsMode.SUMMARY);
+	test::@error(mesh::parse_contacts_mode(""), mesh::INVALID_CONTACTS_MODE);
+	test::@error(mesh::parse_contacts_mode("none"), mesh::INVALID_CONTACTS_MODE);
+	test::@error(mesh::parse_contacts_mode("banana"), mesh::INVALID_CONTACTS_MODE);
+
+	test::eq(mesh::ContactsMode.ALL.label(), "all");
+	test::eq(mesh::ContactsMode.CROSS_GROUP.label(), "cross-group");
+	test::eq(mesh::ContactsMode.SUMMARY.label(), "summary");
+}
+
+fn void test_lint_contacts_mode_modular_groups()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	mem::@scoped(&tracker)
+	{
+		mesh::Scene scene;
+		scene.init(&tracker);
+		defer scene.free();
+
+		// Modular cottage group: intra-group contact chain (base -> roof -> chimney) plus
+		// intentional intra-group overlap (`cottage/door/frame` vs `cottage/door/panel`).
+		SceneGroup door;
+		door.init(&tracker);
+		door.add_mesh("frame", make_grounded_box(0.8, 0.8, 0.2, dz: 1.2));
+		door.add_mesh("panel", make_grounded_box(0.6, 0.7, 0.2, dz: 1.25));
+
+		SceneGroup cottage;
+		cottage.init(&tracker);
+		cottage.add_mesh("base", make_grounded_box(2.0, 1.0, 2.0));
+		cottage.add_mesh("roof", make_grounded_box(2.2, 0.5, 2.2, dy: 1.0));
+		cottage.add_mesh("chimney", make_grounded_box(0.3, 0.4, 0.3, dx: -0.6, dy: 1.5));
+		cottage.add_group("door", door);
+		scene.set_group("cottage", cottage);
+
+		// Tree group whose canopy rests on trunk (intra-group contact) and pokes cottage/roof (cross-group overlap).
+		SceneGroup tree;
+		tree.init(&tracker);
+		tree.add_mesh("trunk", make_grounded_box(0.4, 1.1, 0.4, dx: 1.8));
+		tree.add_mesh("canopy", make_grounded_box(1.4, 0.8, 1.4, dx: 1.6, dy: 1.1));
+		scene.set_group("tree", tree);
+
+		// Overlapping root parts (`path_cobbles` vs `plaza_cobbles`).
+		scene.set_part("path_cobbles", make_grounded_box(1.0, 0.1, 1.0, dx: 0.0, dz: 4.0));
+		scene.set_part("plaza_cobbles", make_grounded_box(1.0, 0.1, 1.4, dx: 0.6, dz: 4.0));
+
+		// 1. ALL (default): reports both intra-group and cross-group intersecting issues.
+		SceneLintReport rep_all = mesh::lint_scene(&scene, mesh::default_lint_options(), &tracker);
+		defer rep_all.free();
+		test::eq(rep_all.relations.len(), (sz)6);
+		test::eq(rep_all.issues.len(), (sz)3);
+		test::eq(has_pair_issue(&rep_all, "cottage/door/frame", "cottage/door/panel", "intersecting"), true);
+		test::eq(has_pair_issue(&rep_all, "cottage/roof", "tree/canopy", "intersecting"), true);
+		test::eq(has_pair_issue(&rep_all, "path_cobbles", "plaza_cobbles", "intersecting"), true);
+
+		// 2. CROSS_GROUP: suppresses `cottage/door/frame` vs `cottage/door/panel` from issues,
+		//    keeps cross-group defects, retains full relations, and preserves intra-group support.
+		LintOptions opts_cg = mesh::default_lint_options();
+		opts_cg.contacts_mode = CROSS_GROUP;
+		SceneLintReport rep_cg = mesh::lint_scene(&scene, opts_cg, &tracker);
+		defer rep_cg.free();
+		test::eq(rep_cg.relations.len(), (sz)6);
+		test::eq(rep_cg.issues.len(), (sz)2);
+		test::eq(has_pair_issue(&rep_cg, "cottage/door/frame", "cottage/door/panel", "intersecting"), false);
+		test::eq(has_pair_issue(&rep_cg, "cottage/roof", "tree/canopy", "intersecting"), true);
+		test::eq(has_pair_issue(&rep_cg, "path_cobbles", "plaza_cobbles", "intersecting"), true);
+
+		bool found_chimney = false;
+		bool found_canopy = false;
+		foreach (&p : rep_cg.parts)
+		{
+			if (p.name == "cottage/chimney")
+			{
+				found_chimney = true;
+				test::eq(p.grounded, false);
+				test::eq(p.supported, true);
+			}
+			if (p.name == "tree/canopy")
+			{
+				found_canopy = true;
+				test::eq(p.grounded, false);
+				test::eq(p.supported, true);
+			}
+		}
+		test::eq(found_chimney, true);
+		test::eq(found_canopy, true);
+
+		// 3. SUMMARY: keeps full relations and all lint issues as normal.
+		LintOptions opts_sum = mesh::default_lint_options();
+		opts_sum.contacts_mode = SUMMARY;
+		SceneLintReport rep_sum = mesh::lint_scene(&scene, opts_sum, &tracker);
+		defer rep_sum.free();
+		test::eq(rep_sum.relations.len(), (sz)6);
+		test::eq(rep_sum.issues.len(), (sz)3);
+	};
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}

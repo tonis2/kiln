@@ -111,6 +111,7 @@ struct NodeAnimBinding
 	float phase;              // normalized cyclic phase offset in `[0, 1)` for looping anims
 	float speed;              // playback speed multiplier (`> 0`, default `1.0`)
 	float delay;              // start delay in seconds (`>= 0`, default `0.0`)
+	bool implicit_clip;       // true when clip defaulted implicitly to `"default"`
 	bool has_space_override;  // true when `space_override` overrides `def.space`
 	AnimSpace space_override; // per-binding space override
 	bool has_loop_override;   // true when `loop_override` overrides `def.loop`
@@ -958,11 +959,29 @@ fn NodeAnimBinding NodeAnimBinding.clone(&self, Allocator allocator)
 {
 	NodeAnimBinding copy;
 	copy.init(allocator, self.def.clone(allocator), self.clip_name, self.phase, self.speed, self.delay);
+	copy.implicit_clip = self.implicit_clip;
 	copy.has_space_override = self.has_space_override;
 	copy.space_override = self.space_override;
 	copy.has_loop_override = self.has_loop_override;
 	copy.loop_override = self.loop_override;
 	return copy;
+}
+
+<*
+ Retarget `self` to `clip_name` when `self.implicit_clip` is true, clearing `implicit_clip`.
+
+ @param [&inout] self : "Binding to inspect and optionally retarget"
+ @param clip_name : "Target clip name (copied onto `self.allocator`)"
+ @require self.allocator != null : "NodeAnimBinding not initialized"
+ @require clip_name.len > 0 : "Clip name cannot be empty"
+*>
+fn void NodeAnimBinding.adopt_implicit_clip(&self, String clip_name)
+{
+	if (!self.implicit_clip) return;
+	String next = clip_name.copy(self.allocator);
+	if (self.clip_name.len > 0) alloc::free(self.allocator, self.clip_name);
+	self.clip_name = next;
+	self.implicit_clip = false;
 }
 
 <*

@@ -56,7 +56,7 @@ Usage:
             [--wireframe] [--channel CH] [--maps-dir DIR] [--merge] [--part NAME]
             [--preset NAME] [--textures FMT] [--ktx-quality N]
   kiln presets
-  kiln inspect <file.kiln> [--part NAME] [--lint]
+  kiln inspect <file.kiln> [--part NAME] [--lint] [--contacts all|cross-group|summary]
   kiln measure <front.png> [side.png] [--height M]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|vfx|expressions|mcp]
 
@@ -1028,6 +1028,7 @@ fn int run_inspect_cmd(String[] sub_args, String argv0 = "") @local
 	String input_path = "";
 	String part_name = "";
 	bool lint = false;
+	mesh::ContactsMode contacts_mode = ALL;
 
 	for (sz i = 0; i < sub_args.len; i++)
 	{
@@ -1045,6 +1046,29 @@ fn int run_inspect_cmd(String[] sub_args, String argv0 = "") @local
 		}
 		else if (arg == "--lint")
 		{
+			lint = true;
+		}
+		else if (arg == "--contacts" || arg.starts_with("--contacts="))
+		{
+			String raw_mode = "";
+			if (arg == "--contacts")
+			{
+				String? val = take_flag_value(sub_args, &i, "--contacts");
+				if (catch val) return 1;
+				raw_mode = val;
+			}
+			else
+			{
+				String prefix = "--contacts=";
+				raw_mode = arg.len > prefix.len ? arg[prefix.len..] : "";
+			}
+			mesh::ContactsMode? parsed = mesh::parse_contacts_mode(raw_mode);
+			if (catch parsed)
+			{
+				io::eprintfn("error: invalid contacts '%s' (expected all, cross-group, or summary)", raw_mode);
+				return 1;
+			}
+			contacts_mode = parsed;
 			lint = true;
 		}
 		else if (arg.starts_with("-"))
@@ -1084,7 +1108,7 @@ fn int run_inspect_cmd(String[] sub_args, String argv0 = "") @local
 		}
 	}
 
-	String report = server::format_inspect_json(&ev.scene, part_name, lint, mem, &ev.tex_programs);
+	String report = server::format_inspect_json(&ev.scene, part_name, lint, mem, &ev.tex_programs, contacts_mode);
 	defer alloc::free(mem, report);
 	io::printn(report);
 	return 0;

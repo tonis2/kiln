@@ -66,6 +66,8 @@ fn void test_initialize_and_tools_list()
 		test::gt(tool.get_string("description")!!.len, 0);
 		test::eq(tool.get("inputSchema")!!.get_string("type")!!, "object");
 	}
+	Object* inspect_props = tools.get_at(1).get("inputSchema")!!.get("properties")!!;
+	test::eq(inspect_props.has_key("contacts"), true);
 }
 
 fn void test_eval_multipart_with_preview_and_source_alias()
@@ -513,4 +515,166 @@ fn void test_tx_checkpoint_rollback_undo_reset()
 	);
 	defer bad_undo.free();
 	test::eq(bad_undo.has_key("error"), true);
+}
+
+macro bool json_lint_has_pair(Object* lint_arr, String a, String b, String code)
+{
+	for (sz i = 0; i < lint_arr.get_len(); i++)
+	{
+		Object* item = lint_arr.get_at(i);
+		if (item.get_string("code")!! != code) continue;
+		String pa = item.get_string("part")!!;
+		String pb = item.has_key("other_part") ? item.get_string("other_part")!! : "";
+		if ((pa == a && pb == b) || (pa == b && pb == a)) return true;
+	}
+	return false;
+}
+
+fn void test_inspect_contacts_modes_and_summary()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	server::ServerHost host = { .evaluator = &ev };
+	mcp::Server srv = server::new_mcp_server(&host);
+
+	Object* build_resp = rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"eval","arguments":{`
+		`"code":"_base = box(2.0, 1.0, 2.0) | ground()\n`
+		`_roof = box(2.2, 0.5, 2.2) | on(_base)\n`
+		`_chimney = box(0.3, 0.4, 0.3) | on(_roof) | move(-0.6, 0, 0)\n`
+		`_frame = box(0.8, 0.8, 0.2) | ground() | move(0, 0, 1.2)\n`
+		`_panel = box(0.6, 0.7, 0.2) | ground() | move(0, 0, 1.25)\n`
+		`_door = group(frame=_frame, panel=_panel)\n`
+		`cottage = group(base=_base, roof=_roof, chimney=_chimney, door=_door)\n`
+		`_trunk = box(0.4, 1.1, 0.4) | ground() | move(1.8, 0, 0)\n`
+		`_canopy = box(1.4, 0.8, 1.4) | on(_trunk) | move(1.6, 0, 0)\n`
+		`tree = group(trunk=_trunk, canopy=_canopy)\n`
+		`path_cobbles = box(1.0, 0.1, 1.0) | ground() | move(0, 0, 4)\n`
+		`plaza_cobbles = box(1.0, 0.1, 1.4) | ground() | move(0.6, 0, 4)\n`
+		`curb = box(0.4, 0.1, 0.4) | ground() | move(1.31, 0, 4)","preview":false}}}`
+	);
+	defer build_resp.free();
+	Object* build_data = json::parse(mem, get_text_payload(build_resp))!!;
+	defer build_data.free();
+	test::eq(build_data.get_bool("ok")!!, true);
+
+	// 1. `lint: true` (default `contacts: "all"`): emits full contacts_summary, all 7 contacts, and all 4 lint issues.
+	Object* all_resp = rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"inspect","arguments":{"lint":true}}}`
+	);
+	defer all_resp.free();
+	Object* all_data = json::parse(mem, get_text_payload(all_resp))!!;
+	defer all_data.free();
+
+	Object* all_sum = all_data.get("contacts_summary")!!;
+	test::eq(all_sum.get_int("total")!!, 7);
+	test::eq(all_sum.get_int("contact")!!, 3);
+	test::eq(all_sum.get_int("intersecting")!!, 3);
+	test::eq(all_sum.get_int("near_gap")!!, 1);
+	test::eq(all_sum.get_int("intra_group")!!, 4);
+	test::eq(all_sum.get_int("cross_group")!!, 3);
+	test::eq(all_sum.get_int("cross_group_intersecting")!!, 2);
+	test::eq(all_sum.get_int("cross_group_near_gap")!!, 1);
+	test::eq(all_data.get("contacts")!!.get_len(), (sz)7);
+	Object* all_lint = all_data.get("lint")!!;
+	test::eq(all_lint.get_len(), (sz)4);
+	test::eq(json_lint_has_pair(all_lint, "cottage/door/frame", "cottage/door/panel", "intersecting"), true);
+	test::eq(json_lint_has_pair(all_lint, "cottage/roof", "tree/canopy", "intersecting"), true);
+	test::eq(json_lint_has_pair(all_lint, "path_cobbles", "plaza_cobbles", "intersecting"), true);
+	test::eq(json_lint_has_pair(all_lint, "plaza_cobbles", "curb", "near_gap"), true);
+
+	// 2. `contacts: "cross-group"` without `lint`: auto-enables lint, keeps summary counts,
+	//    and suppresses intra-group pairs in both `contacts` and `lint`.
+	Object* cg_resp = rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"inspect","arguments":{"contacts":"cross-group"}}}`
+	);
+	defer cg_resp.free();
+	Object* cg_data = json::parse(mem, get_text_payload(cg_resp))!!;
+	defer cg_data.free();
+
+	Object* cg_sum = cg_data.get("contacts_summary")!!;
+	test::eq(cg_sum.get_int("total")!!, 7);
+	test::eq(cg_sum.get_int("intra_group")!!, 4);
+	test::eq(cg_sum.get_int("cross_group")!!, 3);
+	test::eq(cg_sum.get_int("cross_group_intersecting")!!, 2);
+	test::eq(cg_sum.get_int("cross_group_near_gap")!!, 1);
+
+	Object* cg_contacts = cg_data.get("contacts")!!;
+	test::eq(cg_contacts.get_len(), (sz)3);
+	for (sz i = 0; i < cg_contacts.get_len(); i++)
+	{
+		Object* c = cg_contacts.get_at(i);
+		test::eq(mesh::is_intra_group_pair(c.get_string("a")!!, c.get_string("b")!!), false);
+	}
+	Object* cg_lint = cg_data.get("lint")!!;
+	test::eq(cg_lint.get_len(), (sz)3);
+	test::eq(json_lint_has_pair(cg_lint, "cottage/door/frame", "cottage/door/panel", "intersecting"), false);
+	test::eq(json_lint_has_pair(cg_lint, "cottage/roof", "tree/canopy", "intersecting"), true);
+	test::eq(json_lint_has_pair(cg_lint, "path_cobbles", "plaza_cobbles", "intersecting"), true);
+	test::eq(json_lint_has_pair(cg_lint, "plaza_cobbles", "curb", "near_gap"), true);
+
+	// 3. `contacts: "summary"` auto-enables lint, keeps `contacts_summary` & `lint`, and emits empty `contacts: []`.
+	Object* sum_resp = rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":73,"method":"tools/call","params":{"name":"inspect","arguments":{"contacts":"summary"}}}`
+	);
+	defer sum_resp.free();
+	Object* sum_data = json::parse(mem, get_text_payload(sum_resp))!!;
+	defer sum_data.free();
+
+	test::eq(sum_data.get("contacts_summary")!!.get_int("total")!!, 7);
+	test::eq(sum_data.get("contacts")!!.get_len(), (sz)0);
+	test::eq(sum_data.get("lint")!!.get_len(), (sz)4);
+
+	// 4. Explicit `"lint": false` overrides auto-enable even when `contacts` is supplied.
+	Object* nolint_resp = rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":74,"method":"tools/call","params":{"name":"inspect","arguments":{"contacts":"summary","lint":false}}}`
+	);
+	defer nolint_resp.free();
+	Object* nolint_data = json::parse(mem, get_text_payload(nolint_resp))!!;
+	defer nolint_data.free();
+	test::eq(nolint_data.has_key("lint"), false);
+	test::eq(nolint_data.has_key("contacts_summary"), false);
+	test::eq(nolint_data.has_key("contacts"), false);
+
+	// 5. Group-filtered inspect with `part: "cottage"` and `contacts: "cross-group"` filters both
+	//    `contacts_summary` and `contacts` cleanly.
+	Object* grp_resp = rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":75,"method":"tools/call","params":{"name":"inspect","arguments":{"part":"cottage","contacts":"cross-group"}}}`
+	);
+	defer grp_resp.free();
+	Object* grp_data = json::parse(mem, get_text_payload(grp_resp))!!;
+	defer grp_data.free();
+
+	Object* grp_sum = grp_data.get("contacts_summary")!!;
+	test::eq(grp_sum.get_int("total")!!, 4);
+	test::eq(grp_sum.get_int("intra_group")!!, 3);
+	test::eq(grp_sum.get_int("cross_group")!!, 1);
+	test::eq(grp_sum.get_int("cross_group_intersecting")!!, 1);
+	test::eq(grp_sum.get_int("cross_group_near_gap")!!, 0);
+	test::eq(grp_data.get("contacts")!!.get_len(), (sz)1);
+	test::eq(grp_data.get("lint")!!.get_len(), (sz)1);
+
+	// 6. Invalid `contacts` mode returns a JSON-RPC error.
+	Object* bad_resp = rpc_call(
+		&srv,
+		`{"jsonrpc":"2.0","id":76,"method":"tools/call","params":{"name":"inspect","arguments":{"contacts":"bogus"}}}`
+	);
+	defer bad_resp.free();
+	test::eq(bad_resp.has_key("error"), true);
+
+	// 7. Direct `format_inspect_json` helper accepts optional `ContactsMode`.
+	String direct_sum = server::format_inspect_json(&ev.scene, "", true, mem, &ev.tex_programs, mesh::ContactsMode.SUMMARY);
+	defer alloc::free(mem, direct_sum);
+	Object* direct_obj = json::parse(mem, direct_sum)!!;
+	defer direct_obj.free();
+	test::eq(direct_obj.get("contacts_summary")!!.get_int("total")!!, 7);
+	test::eq(direct_obj.get("contacts")!!.get_len(), (sz)0);
 }

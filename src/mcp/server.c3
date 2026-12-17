@@ -110,7 +110,8 @@ const String SCHEMA_INSPECT @local =
 	`{"type":"object","properties":{`
 	`"part":{"type":"string","description":"Optional part, group, or instance set name to inspect; omit for all visible items."},`
 	`"topic":{"type":"string","enum":["core","modeling","booleans","sculpt","selectors","curves","deform","materials","tex_nodes","presets","uv","vfx","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
-	`"lint":{"type":"boolean","description":"Include triangle-level assembly contacts and geometry/assembly lint checks (default false)."}`
+	`"lint":{"type":"boolean","description":"Include triangle-level assembly contacts and geometry/assembly lint checks (default false)."},`
+	`"contacts":{"type":"string","enum":["all","cross-group","summary"],"description":"Contact filtering mode when lint is enabled: 'all' (default), 'cross-group' (suppress intra-group/intra-prototype overlaps in contacts and lint), or 'summary' (omit raw contacts list, keep contacts_summary counts)."}`
 	`}}`;
 
 const String SCHEMA_EXPORT_HEAD @local =
@@ -1065,6 +1066,108 @@ fn InspectSummaryStats collect_inspect_summary_stats(mesh::Scene* scene, String 
 	return stats;
 }
 
+fn bool inspect_relation_matches(mesh::PartRelation* rel, String part_name) @local @inline
+{
+	return inspect_name_matches(rel.part_a, part_name) || inspect_name_matches(rel.part_b, part_name);
+}
+
+fn void append_inspect_lint_and_contacts(
+	DString* out,
+	mesh::SceneLintReport* report,
+	String part_name,
+	mesh::ContactsMode contacts_mode
+) @local
+{
+	out.append_string(`,"lint":[`);
+	foreach (i, &iss : report.issues)
+	{
+		if (i > 0) out.append_char(',');
+		out.append_string(`{"part":`);
+		append_json_string(out, iss.part);
+		if (iss.other_part.len > 0)
+		{
+			out.append_string(`,"other_part":`);
+			append_json_string(out, iss.other_part);
+		}
+		out.append_string(`,"code":`);
+		append_json_string(out, iss.code);
+		out.append_string(`,"severity":`);
+		append_json_string(out, iss.severity);
+		out.append_string(`,"message":`);
+		append_json_string(out, iss.message);
+		out.append_char('}');
+	}
+
+	sz total = 0;
+	sz contact_cnt = 0;
+	sz intersecting_cnt = 0;
+	sz near_gap_cnt = 0;
+	sz intra_group_cnt = 0;
+	sz cross_group_cnt = 0;
+	sz cross_intersecting_cnt = 0;
+	sz cross_near_gap_cnt = 0;
+	foreach (&rel : report.relations)
+	{
+		if (!inspect_relation_matches(rel, part_name)) continue;
+		total++;
+		bool intra = mesh::is_intra_group_pair(rel.part_a, rel.part_b);
+		if (intra)
+		{
+			intra_group_cnt++;
+		}
+		else
+		{
+			cross_group_cnt++;
+		}
+		switch (rel.kind)
+		{
+			case CONTACT:
+				contact_cnt++;
+			case INTERSECTING:
+				intersecting_cnt++;
+				if (!intra) cross_intersecting_cnt++;
+			case NEAR_GAP:
+				near_gap_cnt++;
+				if (!intra) cross_near_gap_cnt++;
+		}
+	}
+
+	out.appendf(
+		`],"contacts_summary":{"total":%d,"contact":%d,"intersecting":%d,"near_gap":%d,"intra_group":%d,"cross_group":%d,"cross_group_intersecting":%d,"cross_group_near_gap":%d},"contacts":[`,
+		total,
+		contact_cnt,
+		intersecting_cnt,
+		near_gap_cnt,
+		intra_group_cnt,
+		cross_group_cnt,
+		cross_intersecting_cnt,
+		cross_near_gap_cnt
+	);
+
+	if (contacts_mode != SUMMARY)
+	{
+		sz rel_written = 0;
+		foreach (&rel : report.relations)
+		{
+			if (!inspect_relation_matches(rel, part_name)) continue;
+			if (contacts_mode == CROSS_GROUP && mesh::is_intra_group_pair(rel.part_a, rel.part_b)) continue;
+			if (rel_written++ > 0) out.append_char(',');
+			out.append_string(`{"a":`);
+			append_json_string(out, rel.part_a);
+			out.append_string(`,"b":`);
+			append_json_string(out, rel.part_b);
+			out.append_string(`,"kind":`);
+			append_json_string(out, rel.kind.label());
+			out.append_string(`,"distance":`);
+			append_json_num(out, rel.distance);
+			out.append_string(`,"penetration":`);
+			append_json_num(out, rel.penetration);
+			out.append_char('}');
+		}
+	}
+	out.append_char(']');
+}
+
 <*
  Format scene geometry invariants, budget summary, materials, and optional triangle-level
  contacts and lint diagnostics as JSON.
@@ -1074,9 +1177,10 @@ fn InspectSummaryStats collect_inspect_summary_stats(mesh::Scene* scene, String 
 
  @param [&in] scene : "Scene to inspect"
  @param part_name : "Optional part, group, or instance set name to filter to; empty inspects all visible items"
- @param lint : "When true, append `lint` diagnostics and pairwise `contacts` arrays"
+ @param lint : "When true, append `lint`, `contacts_summary`, and `contacts` fields"
  @param [&inout] allocator : "Allocator owning the returned JSON string"
  @param [in] tex_programs : "Optional compiled Tex-Pipe shader map used to mark procedural materials"
+ @param contacts_mode : "Filtering mode for `contacts` and pairwise `lint` issues when `lint` is true"
 
  @return "Owned JSON string; release with `alloc::free(allocator, str)`"
 *>
@@ -1085,7 +1189,8 @@ fn String format_inspect_json(
 	String part_name = "",
 	bool lint = false,
 	Allocator allocator = mem,
-	HashMap {mesh::MatId, tex::TexProgram}* tex_programs = null
+	HashMap {mesh::MatId, tex::TexProgram}* tex_programs = null,
+	mesh::ContactsMode contacts_mode = ALL
 )
 {
 	// Keep the output buffer and lint report on `mem` outside `@pool` so callers may safely pass `tmem`.
@@ -1095,6 +1200,7 @@ fn String format_inspect_json(
 
 	mesh::LintOptions lopts = mesh::default_lint_options();
 	lopts.part_name = part_name;
+	lopts.contacts_mode = contacts_mode;
 	mesh::SceneLintReport report = mesh::lint_scene(scene, lopts, mem);
 	defer report.free();
 
@@ -1237,45 +1343,7 @@ fn String format_inspect_json(
 
 		if (lint)
 		{
-			out.append_string(`,"lint":[`);
-			foreach (i, &iss : report.issues)
-			{
-				if (i > 0) out.append_char(',');
-				out.append_string(`{"part":`);
-				append_json_string(&out, iss.part);
-				if (iss.other_part.len > 0)
-				{
-					out.append_string(`,"other_part":`);
-					append_json_string(&out, iss.other_part);
-				}
-				out.append_string(`,"code":`);
-				append_json_string(&out, iss.code);
-				out.append_string(`,"severity":`);
-				append_json_string(&out, iss.severity);
-				out.append_string(`,"message":`);
-				append_json_string(&out, iss.message);
-				out.append_char('}');
-			}
-			out.append_string(`],"contacts":[`);
-
-			sz rel_written = 0;
-			foreach (&rel : report.relations)
-			{
-				if (part_name.len > 0 && rel.part_a != part_name && rel.part_b != part_name) continue;
-				if (rel_written++ > 0) out.append_char(',');
-				out.append_string(`{"a":`);
-				append_json_string(&out, rel.part_a);
-				out.append_string(`,"b":`);
-				append_json_string(&out, rel.part_b);
-				out.append_string(`,"kind":`);
-				append_json_string(&out, rel.kind.label());
-				out.append_string(`,"distance":`);
-				append_json_num(&out, rel.distance);
-				out.append_string(`,"penetration":`);
-				append_json_num(&out, rel.penetration);
-				out.append_char('}');
-			}
-			out.append_char(']');
+			append_inspect_lint_and_contacts(&out, &report, part_name, contacts_mode);
 		}
 
 		out.append_char('}');
@@ -1955,7 +2023,15 @@ fn String? tool_inspect(Object* args, void* user_data, DString* detail) @private
 	}
 
 	String part_name = opt_string(args, "part", "", detail)!;
-	bool lint = opt_bool(args, "lint", false, detail)!;
+	bool has_contacts = has_non_null_arg(args, "contacts");
+	String contacts_str = opt_string(args, "contacts", "all", detail)!;
+	mesh::ContactsMode? parsed_contacts = mesh::parse_contacts_mode(contacts_str);
+	if (catch parsed_contacts)
+	{
+		detail.appendf("invalid contacts `%s`: expected all, cross-group, or summary", contacts_str);
+		return TOOL_BAD_ARGS~;
+	}
+	bool lint = opt_bool(args, "lint", has_contacts && contacts_str.len > 0, detail)!;
 
 	if (part_name.len > 0)
 	{
@@ -1966,7 +2042,14 @@ fn String? tool_inspect(Object* args, void* user_data, DString* detail) @private
 		}
 	}
 
-	return format_inspect_json(&host.evaluator.scene, part_name, lint, mem, &host.evaluator.tex_programs);
+	return format_inspect_json(
+		&host.evaluator.scene,
+		part_name,
+		lint,
+		mem,
+		&host.evaluator.tex_programs,
+		parsed_contacts
+	);
 }
 
 fn String? tool_export(Object* args, void* user_data, DString* detail) @private => @pool()

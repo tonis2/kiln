@@ -910,3 +910,204 @@ fn void test_anim_warnings_lods_ao_and_cull_safeguards()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_off_origin_anim_pivot_warnings()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	mem::@scoped(&tracker)
+	{
+		String[*] warn_scripts = {
+			"g = box(0.2) | move(0, 3, 1) | anim(spin(axis=\"z\"))\n",
+			"g = box(0.2) | anim(spin(axis=\"z\")) | move(0, 3, 1)\n",
+			"g = group(gear = box(0.2) | move(0, 3, 1) | anim(spin(axis=\"z\")))\n",
+			"g = instances(box(0.2) | move(0, 3, 1) | anim(spin(axis=\"z\")), [(0, 0, 0)])\n",
+		};
+		foreach (i, sc : warn_scripts)
+		{
+			lang::Evaluator ev;
+			ev.init(&tracker);
+			defer ev.free();
+
+			lang::EvalResult res = ev.eval(sc);
+			assert(res.ok, "Warn case %d eval failed: %s", i, res.error);
+			assert(kiln_scene_anim_helpers::warnings_contain(res.warnings.array_view(), "origin (0,0,0) pivot"),
+				"Expected origin (0,0,0) pivot warning for case %d", i);
+			res.free();
+		}
+
+		String[*] quiet_scripts = {
+			"g = box(0.2) | move(0, 3, 1) | anim(spin(axis=\"z\"), pivot=center)\n",
+			"g = box(0.2) | move(0, 3, 1) | anim(spin(axis=\"z\")) | pivot(center)\n",
+			"pivot(center)\ng = box(0.2) | move(0, 3, 1) | anim(spin(axis=\"z\"))\n",
+			"g = box(0.2) | anim(spin(axis=\"z\"))\n",
+		};
+		foreach (i, sc : quiet_scripts)
+		{
+			lang::Evaluator ev;
+			ev.init(&tracker);
+			defer ev.free();
+
+			lang::EvalResult res = ev.eval(sc);
+			assert(res.ok, "Quiet case %d eval failed: %s", i, res.error);
+			test::eq(res.warnings.len(), (sz)0);
+			res.free();
+		}
+	};
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_clip_adopts_imported_implicit_default_bindings()
+{
+	String kit_imp_path = "/tmp/kiln_town_square_kit_implicit.kiln";
+	String kit_exp_path = "/tmp/kiln_town_square_kit_explicit.kiln";
+	defer (void)file::delete(kit_imp_path);
+	defer (void)file::delete(kit_exp_path);
+
+	file::save(kit_imp_path, (char[])(
+		"material water_fountain = pbr(\"#3388aa\", rough=0.15) | anim(scroll_uv(delta=(0, 0.25), duration=2.0))\n"
+		"_kit_spinner = box(0.3) | anim(spin(axis=y, duration=2.0))\n"
+	))!!;
+	file::save(kit_exp_path, (char[])(
+		"material water_fountain = pbr(\"#3388aa\", rough=0.15) | anim(scroll_uv(delta=(0, 0.25), duration=2.0), clip=\"default\")\n"
+	))!!;
+
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	mem::@scoped(&tracker)
+	{
+		// 1. Imported implicit "default" material & helper bindings are adopted by clip("town_idle") with 0 warnings.
+		{
+			lang::Evaluator ev;
+			ev.init(&tracker);
+			defer ev.free();
+			ev.set_base_dir("/tmp");
+
+			lang::EvalResult res = ev.eval(
+				"import \"kiln_town_square_kit_implicit.kiln\"\n"
+				"clip(\"town_idle\")\n"
+				"weather_vane = box(0.2) | anim(spin(axis=y, duration=2.0))\n"
+				"fountain_pool = box(2.0, 0.2, 2.0) | mat(water_fountain)\n"
+				"kit_prop = _kit_spinner | move(3, 0, 0) | pivot(center)\n"
+			);
+			assert(res.ok, "Kit adoption eval failed: %s", res.error);
+			test::eq(res.warnings.len(), (sz)0);
+			res.free();
+
+			test::eq(ev.scene.animations.len(), (sz)1);
+			test::eq(@ok(ev.scene.find_animation("default")), false);
+			mesh::AnimClip* clip = ev.scene.find_animation("town_idle")!!;
+			test::eq(clip.channels.len(), (sz)3);
+
+			bool saw_mat = false;
+			bool saw_vane = false;
+			bool saw_prop = false;
+			foreach (&ch : clip.channels)
+			{
+				if (ch.target_name == "water_fountain" && ch.kind == mesh::AnimTargetKind.MAT_UV_OFFSET) saw_mat = true;
+				if (ch.target_name == "weather_vane" && ch.kind == mesh::AnimTargetKind.NODE_ROTATION) saw_vane = true;
+				if (ch.target_name == "kit_prop" && ch.kind == mesh::AnimTargetKind.NODE_ROTATION) saw_prop = true;
+			}
+			assert(saw_mat && saw_vane && saw_prop, "Expected material UV track and both node tracks in town_idle");
+
+			// A later clip("walk") must NOT steal bindings already adopted by "town_idle".
+			lang::EvalResult res2 = ev.eval(
+				"clip(\"walk\")\n"
+				"walker = box(0.4) | move(-3, 0, 0) | pivot(center) | anim(bob(amp=0.2, duration=1.0))\n"
+			);
+			assert(res2.ok, "Second clip eval failed: %s", res2.error);
+			test::eq(res2.warnings.len(), (sz)0);
+			res2.free();
+
+			test::eq(ev.scene.animations.len(), (sz)2);
+			test::eq(ev.scene.find_animation("town_idle")!!.channels.len(), (sz)3);
+			test::eq(ev.scene.find_animation("walk")!!.channels.len(), (sz)1);
+		}
+
+		// 2. Explicit clip="default" is NEVER overwritten by clip("town_idle").
+		{
+			lang::Evaluator ev;
+			ev.init(&tracker);
+			defer ev.free();
+			ev.set_base_dir("/tmp");
+
+			lang::EvalResult res = ev.eval(
+				"import \"kiln_town_square_kit_explicit.kiln\"\n"
+				"clip(\"town_idle\")\n"
+				"weather_vane = box(0.2) | anim(spin(axis=y, duration=2.0))\n"
+				"fountain_pool = box(2.0, 0.2, 2.0) | mat(water_fountain)\n"
+			);
+			assert(res.ok, "Explicit default eval failed: %s", res.error);
+			test::eq(res.warnings.len(), (sz)0);
+			res.free();
+
+			test::eq(ev.scene.animations.len(), (sz)2);
+			mesh::AnimClip* c_def = ev.scene.find_animation("default")!!;
+			mesh::AnimClip* c_idle = ev.scene.find_animation("town_idle")!!;
+			test::eq(c_def.channels.len(), (sz)1);
+			test::eq(c_def.channels[0].target_name, "water_fountain");
+			test::eq(c_idle.channels.len(), (sz)1);
+			test::eq(c_idle.channels[0].target_name, "weather_vane");
+		}
+
+		// 3. adopt_default=false preserves earlier implicit "default" bindings; clearing rejects adopt_default.
+		{
+			lang::Evaluator ev;
+			ev.init(&tracker);
+			defer ev.free();
+			ev.set_base_dir("/tmp");
+
+			lang::EvalResult res = ev.eval(
+				"import \"kiln_town_square_kit_implicit.kiln\"\n"
+				"clip(\"town_idle\", adopt_default=false)\n"
+				"weather_vane = box(0.2) | anim(spin(axis=y, duration=2.0))\n"
+				"fountain_pool = box(2.0, 0.2, 2.0) | mat(water_fountain)\n"
+			);
+			assert(res.ok, "adopt_default=false eval failed: %s", res.error);
+			res.free();
+
+			test::eq(ev.scene.animations.len(), (sz)2);
+			mesh::AnimClip* c_def = ev.scene.find_animation("default")!!;
+			mesh::AnimClip* c_idle = ev.scene.find_animation("town_idle")!!;
+			test::eq(c_def.channels.len(), (sz)1);
+			test::eq(c_def.channels[0].target_name, "water_fountain");
+			test::eq(c_idle.channels.len(), (sz)1);
+			test::eq(c_idle.channels[0].target_name, "weather_vane");
+
+			lang::EvalResult bad_clear = ev.eval("clip(none, adopt_default=false)\n");
+			test::eq(bad_clear.ok, false);
+			bad_clear.free();
+		}
+
+		// 4. Imported implicit "default" binding alongside explicit clip="..." without clip(...) warns.
+		{
+			lang::Evaluator ev;
+			ev.init(&tracker);
+			defer ev.free();
+			ev.set_base_dir("/tmp");
+
+			lang::EvalResult res = ev.eval(
+				"import \"kiln_town_square_kit_implicit.kiln\"\n"
+				"weather_vane = box(0.2) | anim(spin(axis=y, duration=2.0), clip=\"town_idle\")\n"
+				"fountain_pool = box(2.0, 0.2, 2.0) | mat(water_fountain)\n"
+			);
+			assert(res.ok, "Stray default warning eval failed: %s", res.error);
+			assert(kiln_scene_anim_helpers::warnings_contain(
+				res.warnings.array_view(),
+				"clip 'default' contains implicit animation binding(s)"
+			), "Expected stray default clip warning");
+			res.free();
+
+			test::eq(ev.scene.animations.len(), (sz)2);
+		}
+	};
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}

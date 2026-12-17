@@ -119,8 +119,8 @@ Each binding resolves its glTF clip name in this priority order:
 4. `"default"` for anonymous inline expressions (e.g., `| anim(spin())`).
 
 Use `clip(...)` at the top level to group multiple animations into one clip or customize its clip metadata:
-- `clip("idle")` — sets `"idle"` as the default clip for subsequent `| anim(...)` bindings and prioritizes it as the primary clip (`animations[0]`).
-- `clip("cast", duration=1.2, loop=true)` — also configures explicit clip duration (`> 0`) and loop flag.
+- `clip("idle")` — sets `"idle"` as the default clip for subsequent `| anim(...)` bindings, adopts any earlier implicit `"default"` bindings (such as animated materials or helpers from imported kits), and prioritizes `"idle"` as the primary clip (`animations[0]`). Already-adopted bindings (and explicit `clip="default"`) are never overwritten by later `clip(...)` calls.
+- `clip("cast", duration=1.2, loop=true, adopt_default=true)` — also configures explicit clip duration (`> 0`) and loop flag; pass `adopt_default=false` (or explicit `clip="default"` on `| anim(...)`) to opt out of adopting earlier implicit `"default"` bindings.
 - `clip("")` or `clip(none)` — clears the active default clip so subsequent bindings revert to their `anim` variable names (or `"default"`).
 
 ### Auto-Tiling Unequal Loop Durations

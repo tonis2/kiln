@@ -643,6 +643,31 @@ fn void SceneGroup.add_anim(&self, NodeAnimBinding binding)
 }
 
 <*
+ Retarget any implicit `"default"` animation bindings in `self` and its descendants to `clip_name`.
+
+ @param [&inout] self : "Group hierarchy to update"
+ @param clip_name : "Target clip name"
+ @require self.allocator != null : "SceneGroup not initialized"
+ @require clip_name.len > 0 : "Clip name cannot be empty"
+*>
+fn void SceneGroup.adopt_implicit_clip(&self, String clip_name)
+{
+	foreach (&b : self.anims) b.adopt_implicit_clip(clip_name);
+	foreach (&c : self.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				foreach (&b : c.mesh.anims) b.adopt_implicit_clip(clip_name);
+			case GROUP:
+				if (c.group != null) c.group.adopt_implicit_clip(clip_name);
+			case INSTANCES:
+				if (c.inst != null) c.inst.adopt_implicit_clip(clip_name);
+		}
+	}
+}
+
+<*
  Initialize an empty `SceneInstanceSet` with identity TRS backed by `allocator`.
 
  @param [&out] self : "Instance set to initialize"
@@ -803,6 +828,19 @@ fn void SceneInstanceSet.add_anim(&self, NodeAnimBinding binding)
 	NodeAnimBinding owned = binding.clone(self.allocator);
 	binding.free();
 	self.anims.push(owned);
+}
+
+<*
+ Retarget any implicit `"default"` animation bindings on `self` to `clip_name`.
+
+ @param [&inout] self : "Instance set to update"
+ @param clip_name : "Target clip name"
+ @require self.allocator != null : "SceneInstanceSet not initialized"
+ @require clip_name.len > 0 : "Clip name cannot be empty"
+*>
+fn void SceneInstanceSet.adopt_implicit_clip(&self, String clip_name)
+{
+	foreach (&b : self.anims) b.adopt_implicit_clip(clip_name);
 }
 
 <*
@@ -2359,6 +2397,34 @@ fn void Scene.set_default_clip(&self, String name)
 }
 
 <*
+ Retarget all currently registered implicit `"default"` bindings in `self` to `clip_name`.
+
+ @param [&inout] self : "Scene whose implicit bindings are retargeted"
+ @param clip_name : "Target clip name"
+ @require self.allocator != null : "Scene not initialized"
+ @require clip_name.len > 0 : "Clip name cannot be empty"
+*>
+fn void Scene.adopt_implicit_clip(&self, String clip_name)
+{
+	foreach (&p : self.parts)
+	{
+		foreach (&b : p.mesh.anims) b.adopt_implicit_clip(clip_name);
+	}
+	foreach (&g : self.groups)
+	{
+		g.group.adopt_implicit_clip(clip_name);
+	}
+	foreach (&ni : self.instances)
+	{
+		ni.inst.adopt_implicit_clip(clip_name);
+	}
+	foreach (&ma : self.mat_anims)
+	{
+		ma.binding.adopt_implicit_clip(clip_name);
+	}
+}
+
+<*
  Return true if any root part, group subtree, or material in `self` has an attached animation binding.
 
  @param [&in] self : "Scene to inspect"
@@ -2483,6 +2549,7 @@ struct PendingAnimClip @local
 {
 	String name;
 	List {PendingAnimChannel} channels;
+	bool has_implicit_clip;
 }
 
 fn void push_scene_anim_warning(List {String}* out, String msg) @local
@@ -2503,7 +2570,8 @@ fn void add_pending_anim_channel(
 	AnimChannel ch,
 	float track_dur,
 	bool loop,
-	float delay) @local
+	float delay,
+	bool implicit_clip) @local
 {
 	PendingAnimClip* target_clip = null;
 	foreach (&pc : *clips)
@@ -2521,8 +2589,13 @@ fn void add_pending_anim_channel(
 		clips.push({
 			.name = clip_name.copy(tmem),
 			.channels = chs,
+			.has_implicit_clip = implicit_clip,
 		});
 		target_clip = clips.get_ref(clips.len() - 1);
+	}
+	else if (implicit_clip)
+	{
+		target_clip.has_implicit_clip = true;
 	}
 	target_clip.channels.push({
 		.ch = ch,
@@ -2606,7 +2679,7 @@ fn void scene_materialize_binding(
 			AnimChannel fb_ch = materialize_track_channel(
 				&fb_track, mat_target, src_dur, eff_loop, b.phase, b.speed, b.delay,
 				eff_space, rest_pos, rest_rot, rest_scale, self.allocator);
-			add_pending_anim_channel(clips, clip_name, fb_ch, track_dur, eff_loop, b.delay);
+			add_pending_anim_channel(clips, clip_name, fb_ch, track_dur, eff_loop, b.delay, b.implicit_clip);
 		}
 	}
 
@@ -2639,7 +2712,7 @@ fn void scene_materialize_binding(
 				AnimChannel ch = materialize_track_channel(
 					tr, mname, src_dur, eff_loop, b.phase, b.speed, b.delay,
 					eff_space, rest_pos, rest_rot, rest_scale, self.allocator);
-				add_pending_anim_channel(clips, clip_name, ch, track_dur, eff_loop, b.delay);
+				add_pending_anim_channel(clips, clip_name, ch, track_dur, eff_loop, b.delay, b.implicit_clip);
 			}
 			continue;
 		}
@@ -2647,7 +2720,7 @@ fn void scene_materialize_binding(
 		AnimChannel ch = materialize_track_channel(
 			tr, target_path, src_dur, eff_loop, b.phase, b.speed, b.delay,
 			eff_space, rest_pos, rest_rot, rest_scale, self.allocator);
-		add_pending_anim_channel(clips, clip_name, ch, track_dur, eff_loop, b.delay);
+		add_pending_anim_channel(clips, clip_name, ch, track_dur, eff_loop, b.delay, b.implicit_clip);
 	}
 }
 
@@ -2891,4 +2964,36 @@ fn void Scene.materialize_animations(
 	}
 
 	scene_prioritize_default_clip(self);
+
+	if (warnings_out != null && self.animations.len() > 1)
+	{
+		bool has_generated_default = false;
+		foreach (&a : self.animations)
+		{
+			if (a.generated && a.name == "default")
+			{
+				has_generated_default = true;
+				break;
+			}
+		}
+		bool has_implicit_default = false;
+		if (has_generated_default)
+		{
+			foreach (&pclip : clips)
+			{
+				if (pclip.name == "default" && pclip.has_implicit_clip && pclip.channels.len() > 0)
+				{
+					has_implicit_default = true;
+					break;
+				}
+			}
+		}
+		if (has_implicit_default)
+		{
+			push_scene_anim_warning(
+				warnings_out,
+				"clip 'default' contains implicit animation binding(s) alongside named clip(s); call clip(\"<name>\") or pass clip=\"<name>\" to anim() to unify them"
+			);
+		}
+	}
 }
