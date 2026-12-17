@@ -44,9 +44,37 @@ body = import_mesh("artist_base.obj", scale=1.0, center=true, ground=true) | tra
 | `center(x=true, y=false, z=true)` | Center AABB on selected axes |
 | `pivot(origin\|center\|base\|(x, y, z))` | Set export origin pivot without shifting world geometry |
 | `mirror(axis=x, keep=true, weld=true)` | Mirror across an axis plane, optionally keeping original and welding seam vertices |
-| `array(n, dx, dy, dz)` | Linear repetition of `n` copies offset by `(dx, dy, dz)` |
-| `radial(n, r=0, axis=y)` | Circular array of `n` copies at radius `r` around `axis` |
-| `merge(a, b, ...)` | Combine meshes or lists of meshes into one `PolyMesh`, preserving/backfilling metric UVs (`empty()` is the identity) |
+| `array(n, dx, dy, dz, instanced=false)` / `array(n, step, instanced=false)` | Linear repetition of `n` copies offset by `(dx, dy, dz)` (`instanced=true` emits GPU instances for meshes or groups) |
+| `radial(n, r=0, axis=y, instanced=false)` | Circular array of `n` copies at radius `r` around `axis` (`instanced=true` emits GPU instances for meshes or groups) |
+| `instances(target, transforms)` | GPU-instance a mesh or `group(...)` across a list/tuple of `(x, y, z)` offsets or `{ pos:, rot:, scale:, color: }` records |
+| `instance(target, pos=(0,0,0), rot=(0,0,0), scale=1, color=...)` | Single GPU-instanced placement sharing `target`'s prototype mesh |
+| `merge(a, b, ...)` | Combine meshes or lists of meshes into one `PolyMesh`, preserving/backfilling metric UVs (`empty()` is the identity; rejects instanced sets) |
+
+### GPU Instancing (`EXT_mesh_gpu_instancing`)
+
+Use `instances()`, `instance()`, or `instanced=true` on `array()`/`radial()` to repeat props, foliage, fasteners, or `group(...)` assemblies without duplicating vertex buffers:
+
+- **`instances(target, transforms)`** (or `target | instances(transforms)`): Accepts a `MESH` or `GROUP` and a list/tuple of placements. Each placement is either:
+  - A `(x, y, z)` translation tuple shorthand, or
+  - A `{ pos:, rot:, scale:, color: }` record (aliases: `position`/`t` for `pos`, `rotation`/`r` for `rot`, `s` for `scale`, `tint`/`c` for `color`). `rot` is intrinsic XYZ Euler angles in degrees, `scale` accepts a uniform scalar or `(sx, sy, sz)` 3-tuple, and `color` accepts hex strings or RGB/RGBA tuples in display sRGB (exported as linear RGBA `_COLOR_0`).
+- **`instance(target, pos=(0,0,0), rot=(0,0,0), scale=1, color=...)`**: Creates a single instanced placement sharing the same prototype mesh.
+- **Opt-in array/radial instancing**: Pass `instanced=true` to `array(n, step, instanced=true)` (or `array(n, dx, dy, dz, instanced=true)`) and `radial(n, r=0, axis=y, instanced=true)` for both meshes and `group(...)` values.
+- **`_template` convention**: Name prototype definitions with a leading underscore (`_wall = ...`) so the template is not also emitted as a standalone scene part at the origin, or pipe directly (`wall_bay(...) | ground() | instances([...])`).
+- **Supported operations**: Instanced sets support `move`, `rot`, `scale`, `ground`, `extras`, `anim(...)` animations, nesting inside `group(...)` children, `hide`/`show`/`del`, and `.min`, `.max`, `.size`, `.center`, and `.count` property queries. `merge()` rejects instanced sets — use `group(...)` to compose them without flattening.
+
+```python
+_post = cyl(0.06, 1.2, segs=12) | ground() | mat(wood)
+
+fence_posts = _post | instances([
+  { pos: (0, 0, 0), rot: (0, 5, 0), scale: 1.0, color: "#d9c2a3" },
+  { pos: (1.5, 0, 0), rot: (0, -3, 0), scale: (1, 1.05, 1), color: "#c8ae8c" },
+  (3.0, 0, 0),
+])
+
+corner_post = _post | instance(pos=(4.5, 0, 0), rot=(0, 90, 0))
+lamp_ring   = lantern() | radial(6, r=2.4, axis=y, instanced=true)
+bay_row     = group(post=_post, cap=box(0.2, 0.05, 0.2) | on(_post)) | array(4, (1.5, 0, 0), instanced=true)
+```
 
 ## 2D Profiles, Curves & Solid Builders
 

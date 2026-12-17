@@ -212,6 +212,7 @@ struct RenderGeometry @private
 	List {MatId} tri_materials;
 	List {int} tri_part_ids;
 	List {tex::BakedPbrTextures*} tri_textures;
+	List {Vec4f} tri_tints; // lazily initialized only when a non-white tint is appended
 	Aabb3d bounds;
 }
 
@@ -260,6 +261,7 @@ fn void RenderGeometry.free(&self)
 	self.tri_materials.free();
 	self.tri_part_ids.free();
 	self.tri_textures.free();
+	self.tri_tints.free();
 }
 
 <*
@@ -577,6 +579,19 @@ fn Mat4d compose_animated_node_matrix(
 	return kmath::mat4d_from_trs(eff_t, eff_r, eff_s);
 }
 
+const int MAX_PROTO_NESTING @private = 16;
+
+fn Vec4f instance_linear_tint(mesh::InstanceTransform* tr) @private @inline
+{
+	if (!tr.has_color) return { 1.0f, 1.0f, 1.0f, 1.0f };
+	return {
+		kmath::srgb_to_linear(tr.color.x),
+		kmath::srgb_to_linear(tr.color.y),
+		kmath::srgb_to_linear(tr.color.z),
+		math::clamp(tr.color.w, 0.0f, 1.0f),
+	};
+}
+
 fn void append_trimesh_geometry(
 	RenderGeometry* geom,
 	TriMesh* tri,
@@ -584,7 +599,8 @@ fn void append_trimesh_geometry(
 	int part_id,
 	tex::BakedPart* baked_part,
 	tex::BakedScene* baked_scene = null,
-	Mat4d world_xform = kmath::mat4d_identity()) @private
+	Mat4d world_xform = kmath::mat4d_identity(),
+	Vec4f tint = { 1.0f, 1.0f, 1.0f, 1.0f }) @private
 {
 	if (tri.indices.len() < 3 || tri.positions.len() == 0) return;
 
@@ -632,7 +648,22 @@ fn void append_trimesh_geometry(
 		}
 	}
 
+	sz prev_tri_count = geom.tri_materials.len();
 	sz tri_count = tri.indices.len() / 3;
+	bool has_tint = tint.x != 1.0f || tint.y != 1.0f || tint.z != 1.0f || tint.w != 1.0f;
+	bool track_tints = has_tint || geom.tri_tints.is_initialized();
+	if (track_tints)
+	{
+		if (!geom.tri_tints.is_initialized())
+		{
+			geom.tri_tints.init(geom.allocator, prev_tri_count + tri_count);
+		}
+		while (geom.tri_tints.len() < prev_tri_count)
+		{
+			geom.tri_tints.push({ 1.0f, 1.0f, 1.0f, 1.0f });
+		}
+	}
+
 	for (sz t = 0; t < tri_count; t++)
 	{
 		MatId mid = tri.tri_materials[t];
@@ -654,6 +685,7 @@ fn void append_trimesh_geometry(
 			? baked_scene.find_texture_for(baked_part, mid)
 			: (baked_part != null ? (baked_part.find_texture(mid) ?? null) : null);
 		geom.tri_textures.push(btex);
+		if (track_tints) geom.tri_tints.push(tint);
 	}
 }
 
@@ -740,6 +772,209 @@ fn void append_animated_baked_part(
 	append_trimesh_geometry(geom, &bpart.tri, bpart.pivot, part_id, bpart, baked, base_xform);
 }
 
+struct ProtoTriLeaf @private
+{
+	TriMesh tri;
+	Vec3d pivot;
+}
+
+fn void append_tri_leaf_from_polymesh(
+	Scene* scene,
+	PolyMesh* src,
+	Mat4d xform,
+	bool flatten_pivot,
+	Allocator allocator,
+	List {ProtoTriLeaf}* out_leaves) @private
+{
+	if (src == null || src.is_empty()) return;
+
+	bool need_xform = !xform.is_identity();
+	bool need_wuv = scene != null && tex::mesh_has_world_uv_material(scene, src);
+	if (need_xform || need_wuv)
+	{
+		PolyMesh work = src.clone(allocator);
+		defer work.free();
+		if (need_xform)
+		{
+			work.transform(xform);
+			// Flatten GROUP leaves directly into prototype space with zero pivot, matching `pipeline.c3`.
+			if (flatten_pivot) work.pivot = { 0.0, 0.0, 0.0 };
+		}
+		if (need_wuv)
+		{
+			tex::apply_world_uv_to_mesh(scene, &work, kmath::mat4d_identity());
+		}
+		TriMesh tri = work.triangulate(allocator);
+		if (tri.indices.len() < 3 || tri.positions.len() == 0)
+		{
+			tri.free();
+			return;
+		}
+		out_leaves.push({ .tri = tri, .pivot = work.pivot });
+		return;
+	}
+
+	TriMesh tri = src.triangulate(allocator);
+	if (tri.indices.len() < 3 || tri.positions.len() == 0)
+	{
+		tri.free();
+		return;
+	}
+	out_leaves.push({ .tri = tri, .pivot = src.pivot });
+}
+
+fn void collect_proto_group_tri_leaves(
+	Scene* scene,
+	SceneGroup* grp,
+	Mat4d parent_xform,
+	int depth,
+	Allocator allocator,
+	List {ProtoTriLeaf}* out_leaves) @private
+{
+	if (grp == null) return;
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				append_tri_leaf_from_polymesh(scene, &c.mesh, cur_xform, true, allocator, out_leaves);
+			case GROUP:
+				if (c.group != null)
+				{
+					collect_proto_group_tri_leaves(scene, c.group, cur_xform, depth, allocator, out_leaves);
+				}
+			case INSTANCES:
+				if (c.inst == null || c.inst.transforms.len() == 0 || depth >= MAX_PROTO_NESTING) continue;
+				ScenePrototype*? sub_res = scene.find_prototype(c.inst.proto_id);
+				if (catch sub_res) continue;
+				Mat4d set_xform = cur_xform.mul(c.inst.local_matrix());
+				foreach (&tr : c.inst.transforms)
+				{
+					Mat4d inst_xform = set_xform.mul(tr.local_matrix());
+					switch (sub_res.kind)
+					{
+						case MESH:
+							append_tri_leaf_from_polymesh(scene, &sub_res.mesh, inst_xform, true, allocator, out_leaves);
+						case GROUP:
+							collect_proto_group_tri_leaves(scene, &sub_res.group, inst_xform, depth + 1, allocator, out_leaves);
+					}
+				}
+		}
+	}
+}
+
+fn void append_scene_instance_set_geometry(
+	RenderGeometry* geom,
+	Scene* scene,
+	String parent_path,
+	String name,
+	SceneInstanceSet* inst,
+	Mat4d parent_xform,
+	int* next_part_id,
+	AnimClip* clip = null,
+	float anim_t = 0.0f) @private => @pool()
+{
+	if (inst == null || inst.transforms.len() == 0) return;
+	ScenePrototype*? proto_res = scene.find_prototype(inst.proto_id);
+	if (catch proto_res) return;
+	ScenePrototype* proto = proto_res;
+
+	String inst_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, name) : name;
+	Mat4d local_m;
+	if (clip != null)
+	{
+		SampledNodeTrs trs = clip.sample_node(inst_path, anim_t, fallback_leaf: name);
+		local_m = compose_animated_node_matrix(inst.translation, inst.rotation, inst.scale, trs);
+	}
+	else
+	{
+		local_m = inst.local_matrix();
+	}
+	Mat4d node_xform = parent_xform.mul(local_m);
+
+	List {ProtoTriLeaf} leaves;
+	leaves.init(geom.allocator, 4);
+	defer
+	{
+		foreach (&leaf : leaves) leaf.tri.free();
+		leaves.free();
+	}
+
+	switch (proto.kind)
+	{
+		case MESH:
+			append_tri_leaf_from_polymesh(scene, &proto.mesh, kmath::mat4d_identity(), false, geom.allocator, &leaves);
+		case GROUP:
+			collect_proto_group_tri_leaves(scene, &proto.group, kmath::mat4d_identity(), 0, geom.allocator, &leaves);
+	}
+	if (leaves.len() == 0) return;
+
+	foreach (&tr : inst.transforms)
+	{
+		Mat4d inst_xform = node_xform.mul(tr.local_matrix());
+		Vec4f tint = instance_linear_tint(tr);
+		foreach (&leaf : leaves)
+		{
+			append_trimesh_geometry(
+				geom,
+				&leaf.tri,
+				leaf.pivot,
+				(*next_part_id)++,
+				null,
+				null,
+				inst_xform,
+				tint);
+		}
+	}
+}
+
+fn void append_baked_instance_set_geometry(
+	RenderGeometry* geom,
+	tex::BakedScene* baked,
+	tex::BakedInstanceSet* binst,
+	Mat4d parent_xform = kmath::mat4d_identity(),
+	AnimClip* clip = null,
+	float anim_t = 0.0f) @private
+{
+	if (binst == null || binst.transforms.len() == 0) return;
+	if (binst.proto_idx < 0 || binst.proto_idx >= baked.prototypes.len()) return;
+	tex::BakedPrototype* bproto = baked.prototypes.get_ref(binst.proto_idx);
+
+	Mat4d local_m;
+	if (clip != null)
+	{
+		String node_path = binst.node_path.len > 0 ? binst.node_path : binst.name;
+		SampledNodeTrs trs = clip.sample_node(node_path, anim_t, fallback_leaf: binst.name);
+		local_m = compose_animated_node_matrix(binst.translation, binst.rotation, binst.scale, trs);
+	}
+	else
+	{
+		local_m = kmath::mat4d_from_trs(binst.translation, binst.rotation, binst.scale);
+	}
+	Mat4d node_xform = parent_xform.mul(local_m);
+
+	foreach (&tr : binst.transforms)
+	{
+		Mat4d inst_xform = node_xform.mul(tr.local_matrix());
+		Vec4f tint = instance_linear_tint(tr);
+		foreach (&leaf : bproto.leaves)
+		{
+			if (leaf.part_idx < 0 || leaf.part_idx >= baked.parts.len()) continue;
+			tex::BakedPart* bpart = baked.parts.get_ref(leaf.part_idx);
+			append_trimesh_geometry(
+				geom,
+				&bpart.tri,
+				bpart.pivot,
+				(int)leaf.part_idx,
+				bpart,
+				baked,
+				inst_xform,
+				tint);
+		}
+	}
+}
+
 fn void append_scene_group_geometry(
 	RenderGeometry* geom,
 	Scene* scene,
@@ -776,6 +1011,12 @@ fn void append_scene_group_geometry(
 				{
 					append_scene_group_geometry(geom, scene, grp_path, c.name, c.group, cur, next_part_id, clip, anim_t);
 				}
+			case INSTANCES:
+				if (c.inst != null)
+				{
+					append_scene_instance_set_geometry(
+						geom, scene, grp_path, c.name, c.inst, cur, next_part_id, clip, anim_t);
+				}
 		}
 	}
 }
@@ -792,12 +1033,17 @@ fn void append_baked_group_geometry(
 	String grp_path = grp.node_path.len > 0
 		? grp.node_path
 		: (parent_path.len > 0 ? string::tformat("%s/%s", parent_path, grp.name) : grp.name);
-	Mat4d cur = parent_xform;
+	Mat4d local_m;
 	if (clip != null)
 	{
 		SampledNodeTrs g_trs = clip.sample_node(grp_path, anim_t, fallback_leaf: grp.name);
-		cur = parent_xform.mul(compose_animated_node_matrix(grp.translation, grp.rotation, grp.scale, g_trs));
+		local_m = compose_animated_node_matrix(grp.translation, grp.rotation, grp.scale, g_trs);
 	}
+	else
+	{
+		local_m = kmath::mat4d_from_trs(grp.translation, grp.rotation, grp.scale);
+	}
+	Mat4d cur = parent_xform.mul(local_m);
 	foreach (&c : grp.children)
 	{
 		switch (c.kind)
@@ -824,6 +1070,10 @@ fn void append_baked_group_geometry(
 				{
 					append_baked_group_geometry(geom, baked, c.group, cur, clip, anim_t, grp_path);
 				}
+			case INSTANCES:
+				if (c.inst_idx < 0 || c.inst_idx >= baked.instances.len()) continue;
+				append_baked_instance_set_geometry(
+					geom, baked, baked.instances.get_ref(c.inst_idx), cur, clip, anim_t);
 		}
 	}
 }
@@ -855,18 +1105,9 @@ fn RenderGeometry? build_render_geometry(
 			{
 				append_baked_group_geometry(&geom, baked, baked.groups.get_ref(gidx), ident, clip, anim_t);
 			}
-		}
-		else if (clip != null)
-		{
-			for (sz i = 0; i < baked.parts.len(); i++)
+			else if (try iidx = baked.instance_map[part_name])
 			{
-				tex::BakedPart* bpart = baked.parts.get_ref(i);
-				if (bpart.is_group_child) continue;
-				append_animated_baked_part(&geom, baked, bpart, (int)i, ident, clip, anim_t);
-			}
-			for (sz g = 0; g < baked.groups.len(); g++)
-			{
-				append_baked_group_geometry(&geom, baked, baked.groups.get_ref(g), ident, clip, anim_t);
+				append_baked_instance_set_geometry(&geom, baked, baked.instances.get_ref(iidx), ident, clip, anim_t);
 			}
 		}
 		else
@@ -874,8 +1115,20 @@ fn RenderGeometry? build_render_geometry(
 			for (sz i = 0; i < baked.parts.len(); i++)
 			{
 				tex::BakedPart* bpart = baked.parts.get_ref(i);
-				Mat4d xform = bpart.has_world_xform ? bpart.world_xform : ident;
-				append_trimesh_geometry(&geom, &bpart.tri, bpart.pivot, (int)i, bpart, baked, xform);
+				// Prototype leaves are drawn exclusively through `BakedInstanceSet` transforms.
+				if (bpart.is_group_child || bpart.is_proto_leaf) continue;
+				Mat4d base_xform = bpart.has_world_xform ? bpart.world_xform : ident;
+				append_animated_baked_part(&geom, baked, bpart, (int)i, base_xform, clip, anim_t);
+			}
+			for (sz g = 0; g < baked.groups.len(); g++)
+			{
+				append_baked_group_geometry(&geom, baked, baked.groups.get_ref(g), ident, clip, anim_t);
+			}
+			for (sz ii = 0; ii < baked.instances.len(); ii++)
+			{
+				tex::BakedInstanceSet* binst = baked.instances.get_ref(ii);
+				if (binst.is_group_child) continue;
+				append_baked_instance_set_geometry(&geom, baked, binst, ident, clip, anim_t);
 			}
 		}
 	}
@@ -894,6 +1147,12 @@ fn RenderGeometry? build_render_geometry(
 				SceneNamedGroup* sgrp = scene.groups.get_ref(gidx);
 				append_scene_group_geometry(&geom, scene, "", sgrp.name, &sgrp.group, ident, &next_part_id, clip, anim_t);
 			}
+			else if (try iidx = scene.instance_map[part_name])
+			{
+				SceneNamedInstanceSet* sinst = scene.instances.get_ref(iidx);
+				append_scene_instance_set_geometry(
+					&geom, scene, "", sinst.name, &sinst.inst, ident, &next_part_id, clip, anim_t);
+			}
 		}
 		else
 		{
@@ -907,6 +1166,12 @@ fn RenderGeometry? build_render_geometry(
 			{
 				if (grp.hidden) continue;
 				append_scene_group_geometry(&geom, scene, "", grp.name, &grp.group, ident, &next_part_id, clip, anim_t);
+			}
+			foreach (&sinst : scene.instances)
+			{
+				if (sinst.hidden) continue;
+				append_scene_instance_set_geometry(
+					&geom, scene, "", sinst.name, &sinst.inst, ident, &next_part_id, clip, anim_t);
 			}
 		}
 	}
@@ -965,8 +1230,62 @@ fn void expand_selector_in_mesh(mesh::PolyMesh* m, mesh::FaceSelector sel, Mat4d
 	}
 }
 
-fn void expand_selector_in_group(SceneGroup* grp, mesh::FaceSelector sel, Mat4d parent_xform, Aabb3d* box) @private
+fn void expand_selector_in_instance_set(
+	Scene* scene,
+	SceneInstanceSet* inst,
+	mesh::FaceSelector sel,
+	Mat4d parent_xform,
+	Aabb3d* box,
+	int depth = 0) @private
 {
+	if (scene == null || inst == null || inst.transforms.len() == 0 || depth >= MAX_PROTO_NESTING) return;
+	ScenePrototype*? pr_res = scene.find_prototype(inst.proto_id);
+	if (catch pr_res) return;
+	ScenePrototype* pr = pr_res;
+
+	Aabb3d proto_box;
+	Mat4d ident = kmath::mat4d_identity();
+	switch (pr.kind)
+	{
+		case MESH:
+			expand_selector_in_mesh(&pr.mesh, sel, ident, &proto_box);
+		case GROUP:
+			expand_selector_in_group(scene, &pr.group, sel, ident, &proto_box, depth + 1);
+	}
+	if (!proto_box.valid) return;
+
+	Vec3d[8] corners = {
+		{ proto_box.min.x, proto_box.min.y, proto_box.min.z },
+		{ proto_box.max.x, proto_box.min.y, proto_box.min.z },
+		{ proto_box.min.x, proto_box.max.y, proto_box.min.z },
+		{ proto_box.max.x, proto_box.max.y, proto_box.min.z },
+		{ proto_box.min.x, proto_box.min.y, proto_box.max.z },
+		{ proto_box.max.x, proto_box.min.y, proto_box.max.z },
+		{ proto_box.min.x, proto_box.max.y, proto_box.max.z },
+		{ proto_box.max.x, proto_box.max.y, proto_box.max.z },
+	};
+
+	Mat4d set_xform = parent_xform.mul(inst.local_matrix());
+	foreach (&tr : inst.transforms)
+	{
+		Mat4d xform = set_xform.mul(tr.local_matrix());
+		foreach (c : corners)
+		{
+			Vec3d p = xform.mul_point(c);
+			if (kmath::is_finite_vec3d(p)) box.expand(p);
+		}
+	}
+}
+
+fn void expand_selector_in_group(
+	Scene* scene,
+	SceneGroup* grp,
+	mesh::FaceSelector sel,
+	Mat4d parent_xform,
+	Aabb3d* box,
+	int depth = 0) @private
+{
+	if (grp == null) return;
 	Mat4d cur = parent_xform.mul(grp.local_matrix());
 	foreach (&c : grp.children)
 	{
@@ -975,17 +1294,40 @@ fn void expand_selector_in_group(SceneGroup* grp, mesh::FaceSelector sel, Mat4d 
 			case MESH:
 				expand_selector_in_mesh(&c.mesh, sel, cur, box);
 			case GROUP:
-				if (c.group != null) expand_selector_in_group(c.group, sel, cur, box);
+				if (c.group != null) expand_selector_in_group(scene, c.group, sel, cur, box, depth);
+			case INSTANCES:
+				if (c.inst != null) expand_selector_in_instance_set(scene, c.inst, sel, cur, box, depth);
 		}
 	}
 }
 
-fn bool find_group_child_aabb(SceneGroup* grp, String target_name, Mat4d parent_xform, Aabb3d* out_box) @private
+fn bool find_group_child_aabb(
+	Scene* scene,
+	SceneGroup* grp,
+	String target_path,
+	Mat4d parent_xform,
+	Aabb3d* out_box,
+	bool allow_deep_bare = true) @private
 {
+	if (grp == null) return false;
 	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	if (try slash = target_path.index_of_char('/'))
+	{
+		String head = target_path[:slash];
+		String tail = target_path[slash + 1..];
+		foreach (&c : grp.children)
+		{
+			if (c.kind == GROUP && c.group != null && c.name == head)
+			{
+				if (find_group_child_aabb(scene, c.group, tail, cur, out_box, allow_deep_bare: false)) return true;
+			}
+		}
+		return false;
+	}
+
 	foreach (&c : grp.children)
 	{
-		if (c.name == target_name)
+		if (c.name == target_path)
 		{
 			switch (c.kind)
 			{
@@ -999,17 +1341,23 @@ fn bool find_group_child_aabb(SceneGroup* grp, String target_name, Mat4d parent_
 					}
 					return out_box.valid;
 				case GROUP:
-					if (c.group != null && c.group.has_geometry())
+					if (c.group != null && c.group.has_geometry(scene))
 					{
-						*out_box = c.group.aabb(cur);
+						*out_box = c.group.aabb(cur, scene);
+						return out_box.valid;
+					}
+				case INSTANCES:
+					if (c.inst != null && scene != null && c.inst.has_geometry(scene))
+					{
+						*out_box = c.inst.aabb(scene, cur);
 						return out_box.valid;
 					}
 			}
 			return false;
 		}
-		if (c.kind == GROUP && c.group != null)
+		if (allow_deep_bare && c.kind == GROUP && c.group != null)
 		{
-			if (find_group_child_aabb(c.group, target_name, cur, out_box)) return true;
+			if (find_group_child_aabb(scene, c.group, target_path, cur, out_box, allow_deep_bare: true)) return true;
 		}
 	}
 	return false;
@@ -1027,7 +1375,11 @@ fn Aabb3d collect_selector_aabb(Scene* scene, String part_name, mesh::FaceSelect
 		}
 		else if (try gidx = scene.group_map[part_name])
 		{
-			expand_selector_in_group(&scene.groups.get_ref(gidx).group, sel, ident, &box);
+			expand_selector_in_group(scene, &scene.groups.get_ref(gidx).group, sel, ident, &box);
+		}
+		else if (try iidx = scene.instance_map[part_name])
+		{
+			expand_selector_in_instance_set(scene, &scene.instances.get_ref(iidx).inst, sel, ident, &box);
 		}
 		return box;
 	}
@@ -1040,7 +1392,12 @@ fn Aabb3d collect_selector_aabb(Scene* scene, String part_name, mesh::FaceSelect
 	foreach (&grp : scene.groups)
 	{
 		if (grp.hidden) continue;
-		expand_selector_in_group(&grp.group, sel, ident, &box);
+		expand_selector_in_group(scene, &grp.group, sel, ident, &box);
+	}
+	foreach (&sinst : scene.instances)
+	{
+		if (sinst.hidden) continue;
+		expand_selector_in_instance_set(scene, &sinst.inst, sel, ident, &box);
 	}
 	return box;
 }
@@ -1062,7 +1419,7 @@ fn FocusTarget? build_focus_target(Scene* scene, PreviewOptions opts) @private =
 		};
 	}
 
-	// 2. Scene part or group name (frame that item while keeping full scene context visible).
+	// 2. Scene part, group, or instance set name (frame that item while keeping full scene context visible).
 	if (opts.part_name.len == 0 || opts.part_name == f)
 	{
 		if (try idx = scene.part_map[f])
@@ -1077,9 +1434,18 @@ fn FocusTarget? build_focus_target(Scene* scene, PreviewOptions opts) @private =
 		if (try gidx = scene.group_map[f])
 		{
 			SceneNamedGroup* grp = scene.groups.get_ref(gidx);
-			if ((!grp.hidden || opts.part_name == f) && grp.group.has_geometry())
+			if ((!grp.hidden || opts.part_name == f) && grp.group.has_geometry(scene))
 			{
-				Aabb3d box = grp.group.aabb();
+				Aabb3d box = grp.group.aabb(kmath::mat4d_identity(), scene);
+				if (box.valid) return focus_from_box(box);
+			}
+		}
+		if (try iidx = scene.instance_map[f])
+		{
+			SceneNamedInstanceSet* sinst = scene.instances.get_ref(iidx);
+			if ((!sinst.hidden || opts.part_name == f) && sinst.inst.has_geometry(scene))
+			{
+				Aabb3d box = sinst.inst.aabb(scene);
 				if (box.valid) return focus_from_box(box);
 			}
 		}
@@ -1090,8 +1456,16 @@ fn FocusTarget? build_focus_target(Scene* scene, PreviewOptions opts) @private =
 	{
 		if (try gidx = scene.group_map[opts.part_name])
 		{
+			String rel_f = f;
+			String prefix = string::tformat("%s/", opts.part_name);
+			if (f.starts_with(prefix) && f.len > prefix.len)
+			{
+				rel_f = f[prefix.len..];
+			}
 			Aabb3d child_box;
-			if (find_group_child_aabb(&scene.groups.get_ref(gidx).group, f, ident, &child_box))
+			if (find_group_child_aabb(
+				scene, &scene.groups.get_ref(gidx).group, rel_f, ident, &child_box,
+				allow_deep_bare: !rel_f.contains_char('/')))
 			{
 				return focus_from_box(child_box);
 			}
@@ -1099,11 +1473,21 @@ fn FocusTarget? build_focus_target(Scene* scene, PreviewOptions opts) @private =
 	}
 	else
 	{
+		bool has_slash = f.contains_char('/');
 		foreach (&grp : scene.groups)
 		{
 			if (grp.hidden) continue;
+			String rel_f = f;
+			if (has_slash)
+			{
+				String prefix = string::tformat("%s/", grp.name);
+				if (!f.starts_with(prefix) || f.len <= prefix.len) continue;
+				rel_f = f[prefix.len..];
+			}
 			Aabb3d child_box;
-			if (find_group_child_aabb(&grp.group, f, ident, &child_box))
+			if (find_group_child_aabb(
+				scene, &grp.group, rel_f, ident, &child_box,
+				allow_deep_bare: !has_slash))
 			{
 				return focus_from_box(child_box);
 			}
@@ -2114,6 +2498,34 @@ struct SampledBakedMaterial @private
 	float ao;
 }
 
+fn LinearMaterial tint_linear_material(LinearMaterial* base, Vec4f tint) @private @inline
+{
+	LinearMaterial m = *base;
+	m.albedo = {
+		base.albedo.x * tint.x,
+		base.albedo.y * tint.y,
+		base.albedo.z * tint.z,
+	};
+	m.albedo_srgb = {
+		kmath::linear_to_srgb(m.albedo.x),
+		kmath::linear_to_srgb(m.albedo.y),
+		kmath::linear_to_srgb(m.albedo.z),
+	};
+	m.diffuse_color = m.albedo * (1.0f - m.metallic);
+	if (m.metallic > 1e-5f)
+	{
+		float f0_d = ior_to_f0(m.ior);
+		Vec3f dielectric_f0 = {
+			math::min(f0_d * m.specular_color.x, 1.0f) * m.specular_factor,
+			math::min(f0_d * m.specular_color.y, 1.0f) * m.specular_factor,
+			math::min(f0_d * m.specular_color.z, 1.0f) * m.specular_factor,
+		};
+		m.f0 = dielectric_f0 * (1.0f - m.metallic) + m.albedo * m.metallic;
+	}
+	m.alpha = math::clamp(base.alpha * tint.w, 0.0f, 1.0f);
+	return m;
+}
+
 fn SampledBakedMaterial sample_baked_pbr_material(
 	LinearMaterial* base_mat,
 	tex::BakedPbrTextures* btex,
@@ -2123,7 +2535,8 @@ fn SampledBakedMaterial sample_baked_pbr_material(
 	Vec3f normal,
 	Vec3f tan_xyz,
 	float tan_w,
-	bool flipped) @private @inline
+	bool flipped,
+	Vec4f tint = { 1.0f, 1.0f, 1.0f, 1.0f }) @private @inline
 {
 	Vec4f alb_srgb = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, tuv, wrap);
 	Vec3f orm = sample_btex_orm(btex, tuv, wrap);
@@ -2165,18 +2578,28 @@ fn SampledBakedMaterial sample_baked_pbr_material(
 		kmath::srgb_to_linear(alb_srgb.z),
 	};
 	Vec3f px_albedo_srgb = { alb_srgb.x, alb_srgb.y, alb_srgb.z };
-	if (has_tint)
+	bool has_inst_rgb_tint = tint.x != 1.0f || tint.y != 1.0f || tint.z != 1.0f;
+	if (has_tint || has_inst_rgb_tint)
 	{
-		lin_albedo.x *= kmath::srgb_to_linear(base_tint_srgb.x);
-		lin_albedo.y *= kmath::srgb_to_linear(base_tint_srgb.y);
-		lin_albedo.z *= kmath::srgb_to_linear(base_tint_srgb.z);
+		if (has_tint)
+		{
+			lin_albedo.x *= kmath::srgb_to_linear(base_tint_srgb.x);
+			lin_albedo.y *= kmath::srgb_to_linear(base_tint_srgb.y);
+			lin_albedo.z *= kmath::srgb_to_linear(base_tint_srgb.z);
+		}
+		if (has_inst_rgb_tint)
+		{
+			lin_albedo.x *= tint.x;
+			lin_albedo.y *= tint.y;
+			lin_albedo.z *= tint.z;
+		}
 		px_albedo_srgb = {
 			kmath::linear_to_srgb(lin_albedo.x),
 			kmath::linear_to_srgb(lin_albedo.y),
 			kmath::linear_to_srgb(lin_albedo.z),
 		};
 	}
-	float px_alpha = math::clamp(alb_srgb.w * factor_alpha, 0.0f, 1.0f);
+	float px_alpha = math::clamp(alb_srgb.w * factor_alpha * tint.w, 0.0f, 1.0f);
 	float rough = math::clamp(orm.y, 0.045f, 1.0f);
 	float metal = math::clamp(orm.z, 0.0f, 1.0f);
 	float alpha = rough * rough;
@@ -2390,7 +2813,8 @@ fn Vec3f shade_fragment(
 	bool flipped,
 	SampledMatAnim* ma = null,
 	float* out_alpha = null,
-	Vec3f* out_emissive = null) @private @inline
+	Vec3f* out_emissive = null,
+	Vec4f tint = { 1.0f, 1.0f, 1.0f, 1.0f }) @private @inline
 {
 	Vec2f tuv = btex != null ? apply_tex_uv_transform(uv, btex, ma) : uv;
 	bool wrap = tex_uses_repeat_wrap(btex, ma);
@@ -2412,7 +2836,7 @@ fn Vec3f shade_fragment(
 				{
 					factor_a = math::clamp(ma.alpha, 0.0f, 1.0f);
 				}
-				*out_alpha = math::clamp(tex_a * factor_a, 0.0f, 1.0f);
+				*out_alpha = math::clamp(tex_a * factor_a * tint.w, 0.0f, 1.0f);
 			}
 			else
 			{
@@ -2446,7 +2870,7 @@ fn Vec3f shade_fragment(
 			}
 
 			SampledBakedMaterial sampled = sample_baked_pbr_material(
-				mat, btex, ma, tuv, wrap, normal, tan_xyz, tan_w, flipped);
+				mat, btex, ma, tuv, wrap, normal, tan_xyz, tan_w, flipped, tint);
 			if (out_alpha != null) *out_alpha = sampled.mat.alpha;
 			if (out_emissive != null) *out_emissive = sampled.mat.emissive;
 
@@ -2459,18 +2883,33 @@ fn Vec3f shade_fragment(
 			if (btex != null)
 			{
 				Vec4f a = sample_rgba_bilinear(btex.albedo_rgba, btex.width, btex.height, tuv, wrap);
+				float lr = kmath::srgb_to_linear(a.x);
+				float lg = kmath::srgb_to_linear(a.y);
+				float lb = kmath::srgb_to_linear(a.z);
+				bool any_tint = false;
 				if (ma != null && ma.has_base_color)
 				{
-					float lr = kmath::srgb_to_linear(a.x) * kmath::srgb_to_linear(ma.base_color.x);
-					float lg = kmath::srgb_to_linear(a.y) * kmath::srgb_to_linear(ma.base_color.y);
-					float lb = kmath::srgb_to_linear(a.z) * kmath::srgb_to_linear(ma.base_color.z);
-					return { kmath::linear_to_srgb(lr), kmath::linear_to_srgb(lg), kmath::linear_to_srgb(lb) };
+					lr *= kmath::srgb_to_linear(ma.base_color.x);
+					lg *= kmath::srgb_to_linear(ma.base_color.y);
+					lb *= kmath::srgb_to_linear(ma.base_color.z);
+					any_tint = true;
 				}
-				if (btex.has_base_color_tint)
+				else if (btex.has_base_color_tint)
 				{
-					float lr = kmath::srgb_to_linear(a.x) * kmath::srgb_to_linear(btex.base_color_tint.x);
-					float lg = kmath::srgb_to_linear(a.y) * kmath::srgb_to_linear(btex.base_color_tint.y);
-					float lb = kmath::srgb_to_linear(a.z) * kmath::srgb_to_linear(btex.base_color_tint.z);
+					lr *= kmath::srgb_to_linear(btex.base_color_tint.x);
+					lg *= kmath::srgb_to_linear(btex.base_color_tint.y);
+					lb *= kmath::srgb_to_linear(btex.base_color_tint.z);
+					any_tint = true;
+				}
+				if (tint.x != 1.0f || tint.y != 1.0f || tint.z != 1.0f)
+				{
+					lr *= tint.x;
+					lg *= tint.y;
+					lb *= tint.z;
+					any_tint = true;
+				}
+				if (any_tint)
+				{
 					return { kmath::linear_to_srgb(lr), kmath::linear_to_srgb(lg), kmath::linear_to_srgb(lb) };
 				}
 				return { a.x, a.y, a.z };
@@ -2725,7 +3164,8 @@ fn void rasterize_triangle_impl(
 	ProjectedVert v0,
 	ProjectedVert v1,
 	ProjectedVert v2,
-	int part_id) <TRANSPARENT> @private
+	int part_id,
+	Vec4f tint = { 1.0f, 1.0f, 1.0f, 1.0f }) <TRANSPARENT> @private
 {
 	$if TRANSPARENT:
 		(void)part_id;
@@ -2766,6 +3206,15 @@ fn void rasterize_triangle_impl(
 	int min_y = math::max(vp_y0, (int)math::floor(fmin_y));
 	int max_y = math::min(vp_y1, (int)math::ceil(fmax_y));
 	if (min_x > max_x || min_y > max_y) return;
+
+	LinearMaterial tinted_mat_buf;
+	LinearMaterial* eff_mat = mat;
+	bool has_tint = tint.x != 1.0f || tint.y != 1.0f || tint.z != 1.0f || tint.w != 1.0f;
+	if (has_tint && btex == null)
+	{
+		tinted_mat_buf = tint_linear_material(mat, tint);
+		eff_mat = &tinted_mat_buf;
+	}
 
 	// Geometric fallback normal in case a mesh supplied degenerate zero normals.
 	Vec3f tri_geo_n = kmath::vec3f_safe_norm((v1.world_pos - v0.world_pos).cross(v2.world_pos - v0.world_pos));
@@ -2860,8 +3309,8 @@ fn void rasterize_triangle_impl(
 				float src_alpha = 1.0f;
 				Vec3f src_emissive = { 0.0f, 0.0f, 0.0f };
 				Vec3f src_rgb = shade_fragment(
-					cam, mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped,
-					ma, &src_alpha, &src_emissive);
+					cam, eff_mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped,
+					ma, &src_alpha, &src_emissive, tint);
 				if (src_alpha > 1e-4f)
 				{
 					fb.colors[idx] = blend_transparent_pixel(src_rgb, fb.colors[idx], src_alpha, src_emissive);
@@ -2869,7 +3318,9 @@ fn void rasterize_triangle_impl(
 			$else
 				fb.depths[idx] = depth;
 				fb.part_ids[idx] = part_id;
-				fb.colors[idx] = shade_fragment(cam, mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped, ma);
+				fb.colors[idx] = shade_fragment(
+					cam, eff_mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped,
+					ma, null, null, tint);
 			$endif
 		}
 	}
@@ -2886,9 +3337,10 @@ fn void rasterize_triangle(
 	ProjectedVert v0,
 	ProjectedVert v1,
 	ProjectedVert v2,
-	int part_id) @private @inline
+	int part_id,
+	Vec4f tint = { 1.0f, 1.0f, 1.0f, 1.0f }) @private @inline
 {
-	rasterize_triangle_impl {false}(fb, vp, cam, mat, btex, ma, channel, v0, v1, v2, part_id);
+	rasterize_triangle_impl {false}(fb, vp, cam, mat, btex, ma, channel, v0, v1, v2, part_id, tint);
 }
 
 fn void rasterize_triangle_transparent(
@@ -2901,9 +3353,10 @@ fn void rasterize_triangle_transparent(
 	PreviewChannel channel,
 	ProjectedVert v0,
 	ProjectedVert v1,
-	ProjectedVert v2) @private @inline
+	ProjectedVert v2,
+	Vec4f tint = { 1.0f, 1.0f, 1.0f, 1.0f }) @private @inline
 {
-	rasterize_triangle_impl {true}(fb, vp, cam, mat, btex, ma, channel, v0, v1, v2, -1);
+	rasterize_triangle_impl {true}(fb, vp, cam, mat, btex, ma, channel, v0, v1, v2, -1, tint);
 }
 
 fn void apply_silhouette_pass(Framebuffer* fb, Viewport vp, float depth_scale) @private
@@ -3310,7 +3763,10 @@ fn void render_viewport(
 		LinearMaterial* mat = &materials[mat_idx];
 		tex::BakedPbrTextures* btex = geom.tri_textures[t];
 		SampledMatAnim* ma = mat_idx < mat_anims.len ? &mat_anims[mat_idx] : null;
-		bool is_trans = (btex != null && btex.has_alpha) || mat.alpha < 0.999f;
+		Vec4f tri_tint = t < geom.tri_tints.len()
+			? geom.tri_tints[t]
+			: (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
+		bool is_trans = (btex != null && btex.has_alpha) || mat.alpha < 0.999f || tri_tint.w < 0.999f;
 
 		Vec3f p0 = geom.positions[i0];
 		Vec3f p1 = geom.positions[i1];
@@ -3330,7 +3786,7 @@ fn void render_viewport(
 			}
 			else
 			{
-				rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, v0, v1, v2, geom.tri_part_ids[t]);
+				rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, v0, v1, v2, geom.tri_part_ids[t], tri_tint);
 			}
 		}
 		else if (z0 > NEAR_CLIP_Z || z1 > NEAR_CLIP_Z || z2 > NEAR_CLIP_Z)
@@ -3358,11 +3814,11 @@ fn void render_viewport(
 				}
 				else
 				{
-					rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, pv0, pv1, pv2, geom.tri_part_ids[t]);
+					rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, pv0, pv1, pv2, geom.tri_part_ids[t], tri_tint);
 					if (cn == 4)
 					{
 						ProjectedVert pv3 = project_vertex(&cam, vp, clipped[3].pos, clipped[3].normal, clipped[3].uv, clipped[3].tangent);
-						rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, pv0, pv2, pv3, geom.tri_part_ids[t]);
+						rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, pv0, pv2, pv3, geom.tri_part_ids[t], tri_tint);
 					}
 				}
 			}
@@ -3383,7 +3839,10 @@ fn void render_viewport(
 		sort::quicksort(trans_tris.array_view(), &cmp_trans_tri_back_to_front);
 		foreach (tt : trans_tris)
 		{
-			rasterize_triangle_transparent(fb, vp, &cam, tt.mat, tt.btex, tt.ma, channel, tt.v0, tt.v1, tt.v2);
+			Vec4f tt_tint = tt.tri_idx < geom.tri_tints.len()
+				? geom.tri_tints[tt.tri_idx]
+				: (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
+			rasterize_triangle_transparent(fb, vp, &cam, tt.mat, tt.btex, tt.ma, channel, tt.v0, tt.v1, tt.v2, tt_tint);
 		}
 	}
 

@@ -1432,6 +1432,9 @@ fn void collect_occluder_group(
 				collect_occluder_polymesh(&c.mesh, cur, has_xform, verts, tris);
 			case GROUP:
 				if (c.group != null) collect_occluder_group(c.group, cur, verts, tris);
+			case INSTANCES:
+				// Instanced children are excluded from cross-part occluders: prototypes bake self-AO only.
+				break;
 		}
 	}
 }
@@ -1442,6 +1445,7 @@ fn void collect_occluder_scene(
 	List {Vec3f}* verts,
 	List {collision::Triangle}* tris) @local
 {
+	// Skip top-level `occluder_scene.instances` for the same reason as `case INSTANCES:`.
 	Mat4d ident = kmath::mat4d_identity();
 	foreach (pi, &part : occluder_scene.parts)
 	{

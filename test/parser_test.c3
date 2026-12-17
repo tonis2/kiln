@@ -1067,3 +1067,262 @@ cube = [a + b + c for a in xs for b in ys for c in zs]
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), 0);
 }
+
+fn void test_record_literals_and_disambiguation()
+{
+	String src =
+`empty = {}
+inst = { pos: (0.64, 0.0, 0.0), rot: (0, 90, 0), scale: (1, 1.2, 1), color: "#ffccaa" }
+multiline = {
+  # comment before first key
+  pos: (1, 2, 3),
+  "rot"
+  : (0, 45, 0),
+  "esc\nkey": true,
+  material: wood,
+}
+nested = { a: { inner: 1, deeper: foo(x=2, y=3) }, b: bar(p={ k: 4 }, q=5) }
+rows = [{ pos: (x, 0, 0) } for x in [0, 1]]
+picked = flag ? { a: 1 } : { b: 2 }
+field_acc = { pos: (1, 2, 3) }.pos
+idx_acc = { "my-key": 42 }["my-key"]
+piped = { a: 1 } | build()
+material rec_mat = { pos: (0, 0, 0) }
+def make_inst(x) {
+  p = (x, 0, 0)
+  {
+    pos: p,
+    rot: (0, 0, 0),
+  }
+}
+cfg = {
+  mat: {
+    r = 0.5
+    pbr(rough=r)
+  },
+  pos: (0, 0, 0),
+}
+blk_str = { "hello" }
+blk_ident = { x }
+blk_tern = { cond ? a : b }
+{ standalone: 99 }
+def rec_fn() = { pos: (0, 0, 0) }
+empty_in_call = foo({})
+empty_in_blk = { {} }
+`;
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	Program prog = lang::parse_program(src, mem, &err)!!;
+	defer prog.free();
+
+	test::eq(err.len(), 0);
+	test::eq(prog.top_stmts.len(), 19);
+
+	// 0: empty = {}
+	Expr* e0 = prog.expr(prog.stmt(prog.top_stmts[0]).assign.value);
+	test::eq(e0.kind, ExprKind.RECORD);
+	test::eq(e0.record.field_count, 0);
+	test::eq(prog.call_arg_slice(e0.record.field_start, e0.record.field_count).len, 0);
+
+	// 1: inst = { pos: ..., rot: ..., scale: ..., color: ... }
+	Expr* e1 = prog.expr(prog.stmt(prog.top_stmts[1]).assign.value);
+	test::eq(e1.kind, ExprKind.RECORD);
+	CallArg[] f1 = prog.call_arg_slice(e1.record.field_start, e1.record.field_count);
+	test::eq(f1.len, 4);
+	test::eq(f1[0].name, "pos");
+	test::eq(prog.expr(f1[0].value).kind, ExprKind.TUPLE);
+	test::eq(f1[1].name, "rot");
+	test::eq(prog.expr(f1[1].value).kind, ExprKind.TUPLE);
+	test::eq(f1[2].name, "scale");
+	test::eq(prog.expr(f1[2].value).kind, ExprKind.TUPLE);
+	test::eq(f1[3].name, "color");
+	test::eq(prog.expr(f1[3].value).text, "#ffccaa");
+
+	// 2: multiline record with comments, newline before ':', escaped string key, and `material` key
+	Expr* e2 = prog.expr(prog.stmt(prog.top_stmts[2]).assign.value);
+	test::eq(e2.kind, ExprKind.RECORD);
+	CallArg[] f2 = prog.call_arg_slice(e2.record.field_start, e2.record.field_count);
+	test::eq(f2.len, 4);
+	test::eq(f2[0].name, "pos");
+	test::eq(f2[1].name, "rot");
+	test::eq(f2[2].name, "esc\nkey");
+	test::eq(prog.expr(f2[2].value).flag, true);
+	test::eq(f2[3].name, "material");
+	test::eq(prog.expr(f2[3].value).name, "wood");
+
+	// 3: nested records and calls preserve non-interleaved `call_args` slices
+	Expr* e3 = prog.expr(prog.stmt(prog.top_stmts[3]).assign.value);
+	test::eq(e3.kind, ExprKind.RECORD);
+	CallArg[] f3 = prog.call_arg_slice(e3.record.field_start, e3.record.field_count);
+	test::eq(f3.len, 2);
+	test::eq(f3[0].name, "a");
+	test::eq(f3[1].name, "b");
+
+	Expr* rec_a = prog.expr(f3[0].value);
+	test::eq(rec_a.kind, ExprKind.RECORD);
+	CallArg[] fa = prog.call_arg_slice(rec_a.record.field_start, rec_a.record.field_count);
+	test::eq(fa.len, 2);
+	test::eq(fa[0].name, "inner");
+	test::eq_approx(prog.expr(fa[0].value).num, 1.0, delta: 1e-12);
+	test::eq(fa[1].name, "deeper");
+	Expr* foo_call = prog.expr(fa[1].value);
+	test::eq(foo_call.kind, ExprKind.CALL);
+	test::eq(foo_call.call.callee, "foo");
+	CallArg[] foo_args = prog.call_arg_slice(foo_call.call.arg_start, foo_call.call.arg_count);
+	test::eq(foo_args.len, 2);
+	test::eq(foo_args[0].name, "x");
+	test::eq(foo_args[1].name, "y");
+
+	Expr* bar_call = prog.expr(f3[1].value);
+	test::eq(bar_call.kind, ExprKind.CALL);
+	CallArg[] bar_args = prog.call_arg_slice(bar_call.call.arg_start, bar_call.call.arg_count);
+	test::eq(bar_args.len, 2);
+	test::eq(bar_args[0].name, "p");
+	test::eq(bar_args[1].name, "q");
+	Expr* rec_p = prog.expr(bar_args[0].value);
+	test::eq(rec_p.kind, ExprKind.RECORD);
+	CallArg[] fp = prog.call_arg_slice(rec_p.record.field_start, rec_p.record.field_count);
+	test::eq(fp.len, 1);
+	test::eq(fp[0].name, "k");
+	test::eq_approx(prog.expr(fp[0].value).num, 4.0, delta: 1e-12);
+
+	// 4..9: list comp, ternary, field, index, pipe, material = record
+	Expr* comp = prog.expr(prog.stmt(prog.top_stmts[4]).assign.value);
+	test::eq(comp.kind, ExprKind.LIST_COMP);
+	test::eq(prog.expr(comp.list_comp.body).kind, ExprKind.RECORD);
+
+	Expr* tern = prog.expr(prog.stmt(prog.top_stmts[5]).assign.value);
+	test::eq(tern.kind, ExprKind.TERNARY);
+	test::eq(prog.expr(tern.ternary.then_expr).kind, ExprKind.RECORD);
+	test::eq(prog.expr(tern.ternary.else_expr).kind, ExprKind.RECORD);
+
+	Expr* fld = prog.expr(prog.stmt(prog.top_stmts[6]).assign.value);
+	test::eq(fld.kind, ExprKind.FIELD);
+	test::eq(fld.field_op.field, "pos");
+	test::eq(prog.expr(fld.field_op.target).kind, ExprKind.RECORD);
+
+	Expr* idx = prog.expr(prog.stmt(prog.top_stmts[7]).assign.value);
+	test::eq(idx.kind, ExprKind.INDEX);
+	test::eq(prog.expr(idx.index_op.target).kind, ExprKind.RECORD);
+	test::eq(prog.expr(idx.index_op.index).text, "my-key");
+
+	Expr* piped = prog.expr(prog.stmt(prog.top_stmts[8]).assign.value);
+	test::eq(piped.kind, ExprKind.PIPE);
+	test::eq(prog.expr(piped.pipe.left).kind, ExprKind.RECORD);
+	test::eq(prog.expr(piped.pipe.right).call.callee, "build");
+
+	Expr* rec_mat = prog.expr(prog.stmt(prog.top_stmts[9]).material.value);
+	test::eq(rec_mat.kind, ExprKind.RECORD);
+
+	// 10..11: block returning record, and record containing block
+	Expr* fn_blk = prog.expr(prog.stmt(prog.top_stmts[10]).fn_def.body);
+	test::eq(fn_blk.kind, ExprKind.BLOCK);
+	test::eq(prog.expr(fn_blk.block.result).kind, ExprKind.RECORD);
+
+	Expr* cfg = prog.expr(prog.stmt(prog.top_stmts[11]).assign.value);
+	test::eq(cfg.kind, ExprKind.RECORD);
+	CallArg[] cfg_fields = prog.call_arg_slice(cfg.record.field_start, cfg.record.field_count);
+	test::eq(cfg_fields.len, 2);
+	test::eq(prog.expr(cfg_fields[0].value).kind, ExprKind.BLOCK);
+	test::eq(prog.expr(cfg_fields[1].value).kind, ExprKind.TUPLE);
+
+	// 12..14: blocks starting with string, ident, or ternary stay BLOCK
+	test::eq(prog.expr(prog.stmt(prog.top_stmts[12]).assign.value).kind, ExprKind.BLOCK);
+	test::eq(prog.expr(prog.stmt(prog.top_stmts[13]).assign.value).kind, ExprKind.BLOCK);
+	test::eq(prog.expr(prog.stmt(prog.top_stmts[14]).assign.value).kind, ExprKind.BLOCK);
+
+	// 15: standalone record expression statement
+	Stmt* s15 = prog.stmt(prog.top_stmts[15]);
+	test::eq(s15.kind, StmtKind.EXPR);
+	test::eq(prog.expr(s15.expr.value).kind, ExprKind.RECORD);
+
+	// 16..18: def = record, empty record in call, empty record inside block
+	test::eq(prog.expr(prog.stmt(prog.top_stmts[16]).fn_def.body).kind, ExprKind.RECORD);
+
+	Expr* call17 = prog.expr(prog.stmt(prog.top_stmts[17]).assign.value);
+	test::eq(call17.kind, ExprKind.CALL);
+	CallArg[] args17 = prog.call_arg_slice(call17.call.arg_start, call17.call.arg_count);
+	test::eq(args17.len, 1);
+	test::eq(prog.expr(args17[0].value).kind, ExprKind.RECORD);
+	test::eq(prog.expr(args17[0].value).record.field_count, 0);
+
+	Expr* blk18 = prog.expr(prog.stmt(prog.top_stmts[18]).assign.value);
+	test::eq(blk18.kind, ExprKind.BLOCK);
+	test::eq(prog.expr(blk18.block.result).kind, ExprKind.RECORD);
+	test::eq(prog.expr(blk18.block.result).record.field_count, 0);
+}
+
+fn void test_record_literal_errors_and_no_leaks()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	// Valid record with escaped string key frees cleanly
+	Program ok = lang::parse_program("r = { \"a\\nb\": 1, pos: (0.64, 0, 0) }", &tracker, &err)!!;
+	ok.free();
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+
+	// 1. Empty string key
+	test::@error(lang::parse_program("r = { \"\": 1 }", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().contains("cannot be empty"), true);
+
+	// 2. Duplicate identifier key
+	test::@error(lang::parse_program("r = { a: 1, a: 2 }", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().contains("Duplicate record key 'a'"), true);
+
+	// 3. Duplicate mixed identifier & string key
+	test::@error(lang::parse_program("r = { a: 1, \"a\": 2 }", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().contains("Duplicate record key 'a'"), true);
+
+	// 4. Duplicate escaped string key
+	test::@error(lang::parse_program("r = { \"a\\nb\": 1, \"a\\nb\": 2 }", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().contains("Duplicate record key"), true);
+
+	// 5. Invalid key token after comma
+	test::@error(lang::parse_program("r = { a: 1, 123: 2 }", &tracker, &err), lang::PARSE_ERROR);
+
+	// 6. Missing colon on second field
+	test::@error(lang::parse_program("r = { a: 1, b }", &tracker, &err), lang::PARSE_ERROR);
+
+	// 7. Missing field value
+	test::@error(lang::parse_program("r = { a: }", &tracker, &err), lang::PARSE_ERROR);
+
+	// 8. Missing comma / semicolon separator
+	test::@error(lang::parse_program("r = { a: 1 b: 2 }", &tracker, &err), lang::PARSE_ERROR);
+	test::@error(lang::parse_program("r = { a: 1; b: 2 }", &tracker, &err), lang::PARSE_ERROR);
+
+	// 9. Unclosed record
+	test::@error(lang::parse_program("r = { a: 1", &tracker, &err), lang::PARSE_ERROR);
+	test::@error(lang::parse_program("r = { a: 1,", &tracker, &err), lang::PARSE_ERROR);
+
+	// 10. Block forms on material/def/anim still reject empty `{}`
+	test::@error(lang::parse_program("material m {}", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().contains("Block cannot be empty"), true);
+	test::@error(lang::parse_program("def f() {}", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().contains("Block cannot be empty"), true);
+	test::@error(lang::parse_program("anim a {}", &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().contains("Block cannot be empty"), true);
+
+	// 11. Deeply nested records hit MAX_PARSE_DEPTH
+	DString deep;
+	deep.init(mem);
+	defer deep.free();
+	deep.append("r = ");
+	for (int i = 0; i < 80; i++) deep.append("{ a: ");
+	deep.append_char('1');
+	for (int i = 0; i < 80; i++) deep.append(" }");
+	test::@error(lang::parse_program(deep.str_view(), &tracker, &err), lang::PARSE_ERROR);
+	test::eq(err.str_view().contains("nesting depth"), true);
+
+	// 12. All failed record parse paths leak zero bytes
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}

@@ -72,7 +72,7 @@ const String SCHEMA_PREVIEW_CAMERA_PROPS @local =
 	`"focus":{"type":"string","description":"Auto-framing target: scene part name, region tag expression, or 'x,y,z[:r]'."},`;
 
 const String SCHEMA_EXPORT_BAKE_PROPS @local =
-	`"merge":{"type":"boolean","description":"Merge visible parts into one glTF mesh/node when exporting (default false)."},`
+	`"merge":{"type":"boolean","description":"Merge visible non-instanced parts into one glTF mesh/node when exporting (preserving instanced nodes as EXT_mesh_gpu_instancing; default false)."},`
 	`"collider":{"type":"string","enum":["none","box","sphere","capsule","convex","quickhull","mesh"],"description":"Optional KHR_physics_rigid_bodies collider override for .glb export (default 'none' emits part-authored colliders)."},`
 	`"cull_hidden":{"type":"boolean","description":"Cull faces 100% covered by flush opposite-facing opaque solids before baking/export (default false)."},`
 	`"quantize":{"type":"boolean","description":"Quantize vertex attributes using KHR_mesh_quantization when exporting .glb (default false)."},`
@@ -108,7 +108,7 @@ const String SCHEMA_EVAL @local =
 
 const String SCHEMA_INSPECT @local =
 	`{"type":"object","properties":{`
-	`"part":{"type":"string","description":"Optional part name to inspect; omit for all visible parts."},`
+	`"part":{"type":"string","description":"Optional part, group, or instance set name to inspect; omit for all visible items."},`
 	`"topic":{"type":"string","enum":["core","modeling","booleans","sculpt","selectors","curves","deform","materials","tex_nodes","presets","uv","vfx","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
 	`"lint":{"type":"boolean","description":"Include triangle-level assembly contacts and geometry/assembly lint checks (default false)."}`
 	`}}`;
@@ -116,7 +116,7 @@ const String SCHEMA_INSPECT @local =
 const String SCHEMA_EXPORT_HEAD @local =
 	`{"type":"object","properties":{`
 	`"path":{"type":"string","description":"Destination .glb file path."},`
-	`"part":{"type":"string","description":"Optional part name to export; omit for all visible parts."},`
+	`"part":{"type":"string","description":"Optional part, group, or instance set name to export; omit for all visible items."},`
 	`"preview_path":{"type":"string","description":"Optional .png path to render a studio preview alongside the .glb."},`;
 
 const String SCHEMA_EXPORT @local =
@@ -290,13 +290,14 @@ fn void append_export_stats_fields(DString* out, String path_str, GlbExportStats
 	out.append_string(`"path":`);
 	append_json_string(out, path_str);
 	out.appendf(
-		`,"nodes":%d,"meshes":%d,"primitives":%d,"materials":%d,"vertices":%d,"triangles":%d,"colliders":%d,"collider_meshes":%d,"animations":%d,"bytes":%d`,
+		`,"nodes":%d,"meshes":%d,"primitives":%d,"materials":%d,"vertices":%d,"triangles":%d,"instances":%d,"colliders":%d,"collider_meshes":%d,"animations":%d,"bytes":%d`,
 		stats.nodes,
 		stats.meshes,
 		stats.primitives,
 		stats.materials,
 		stats.vertices,
 		stats.triangles,
+		stats.instances,
 		stats.colliders,
 		stats.collider_meshes,
 		stats.animations,
@@ -603,7 +604,20 @@ fn bool inspect_name_matches(String name, String filter) @private @inline
 	return name.len > filter.len && name.starts_with(filter) && name[filter.len] == '/';
 }
 
-fn PolyMesh*? find_group_leaf_mesh_rec(mesh::SceneGroup* grp, String rel_path) @local
+fn PolyMesh*? find_proto_leaf_mesh(mesh::Scene* scene, mesh::ProtoId pid, String rel_path) @local
+{
+	if (scene == null || pid == mesh::INVALID_PROTO || (sz)pid >= scene.prototypes.len()) return NOT_FOUND~;
+	mesh::ScenePrototype* pr = scene.prototypes.get_ref((sz)pid);
+	switch (pr.kind)
+	{
+		case MESH:
+			return rel_path.len == 0 ? &pr.mesh : NOT_FOUND~;
+		case GROUP:
+			return rel_path.len > 0 ? find_group_leaf_mesh_rec(scene, &pr.group, rel_path) : NOT_FOUND~;
+	}
+}
+
+fn PolyMesh*? find_group_leaf_mesh_rec(mesh::Scene* scene, mesh::SceneGroup* grp, String rel_path) @local
 {
 	if (try slash = rel_path.index_of_char('/'))
 	{
@@ -611,16 +625,26 @@ fn PolyMesh*? find_group_leaf_mesh_rec(mesh::SceneGroup* grp, String rel_path) @
 		String tail = slash + 1 < rel_path.len ? rel_path[slash + 1..] : "";
 		foreach (&c : grp.children)
 		{
-			if (c.name == head && c.kind == GROUP && c.group != null)
+			if (c.name != head) continue;
+			if (c.kind == GROUP && c.group != null)
 			{
-				return find_group_leaf_mesh_rec(c.group, tail);
+				return find_group_leaf_mesh_rec(scene, c.group, tail);
+			}
+			if (c.kind == INSTANCES && c.inst != null)
+			{
+				return find_proto_leaf_mesh(scene, c.inst.proto_id, tail);
 			}
 		}
 		return NOT_FOUND~;
 	}
 	foreach (&c : grp.children)
 	{
-		if (c.name == rel_path && c.kind == MESH) return &c.mesh;
+		if (c.name != rel_path) continue;
+		if (c.kind == MESH) return &c.mesh;
+		if (c.kind == INSTANCES && c.inst != null)
+		{
+			return find_proto_leaf_mesh(scene, c.inst.proto_id, "");
+		}
 	}
 	return NOT_FOUND~;
 }
@@ -629,12 +653,24 @@ fn PolyMesh*? find_scene_leaf_mesh(mesh::Scene* scene, String path) @local
 {
 	if (try slash = path.index_of_char('/'))
 	{
-		mesh::SceneNamedGroup* g = scene.find_group(path[:slash]) ?? NOT_FOUND~!;
+		String head = path[:slash];
 		String rest = slash + 1 < path.len ? path[slash + 1..] : "";
-		return find_group_leaf_mesh_rec(&g.group, rest);
+		if (try g = scene.find_group(head))
+		{
+			return find_group_leaf_mesh_rec(scene, &g.group, rest);
+		}
+		if (try ni = scene.find_instance_set(head))
+		{
+			return find_proto_leaf_mesh(scene, ni.inst.proto_id, rest);
+		}
+		return NOT_FOUND~;
 	}
-	mesh::ScenePart* p = scene.find_part(path) ?? NOT_FOUND~!;
-	return &p.mesh;
+	if (try p = scene.find_part(path)) return &p.mesh;
+	if (try ni = scene.find_instance_set(path))
+	{
+		return find_proto_leaf_mesh(scene, ni.inst.proto_id, "");
+	}
+	return NOT_FOUND~;
 }
 
 fn void append_part_inspect_json(
@@ -706,9 +742,188 @@ fn void append_part_inspect_json(
 	out.append_char('}');
 }
 
-fn void append_group_inspect_json(DString* out, String name, mesh::SceneGroup* grp, Mat4d parent_xform) @private => @pool()
+fn void append_aabb_json(DString* out, Aabb3d box) @private
 {
-	Aabb3d box = grp.aabb(parent_xform);
+	Vec3d bmin = box.valid ? box.min : (Vec3d){ 0, 0, 0 };
+	Vec3d bmax = box.valid ? box.max : (Vec3d){ 0, 0, 0 };
+	out.append_string(`{"min":`);
+	append_json_vec3(out, bmin);
+	out.append_string(`,"max":`);
+	append_json_vec3(out, bmax);
+	out.append_string(`,"size":`);
+	append_json_vec3(out, box.size());
+	out.append_char('}');
+}
+
+const int MAX_INSPECT_PROTO_DEPTH @local = 16;
+
+fn sz group_tri_count(mesh::Scene* scene, mesh::SceneGroup* grp, int depth) @private
+{
+	if (grp == null || depth >= MAX_INSPECT_PROTO_DEPTH) return 0;
+	sz total = 0;
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				total += c.mesh.tri_count();
+			case GROUP:
+				total += group_tri_count(scene, c.group, depth);
+			case INSTANCES:
+				if (c.inst != null && scene != null && c.inst.transforms.len() > 0)
+				{
+					total += proto_tri_count(scene, c.inst.proto_id, depth + 1) * c.inst.transforms.len();
+				}
+		}
+	}
+	return total;
+}
+
+fn sz proto_tri_count(mesh::Scene* scene, mesh::ProtoId pid, int depth = 0) @private
+{
+	if (scene == null || depth >= MAX_INSPECT_PROTO_DEPTH) return 0;
+	if (pid == mesh::INVALID_PROTO || (sz)pid >= scene.prototypes.len()) return 0;
+	mesh::ScenePrototype* pr = scene.prototypes.get_ref((sz)pid);
+	switch (pr.kind)
+	{
+		case MESH:  return pr.mesh.tri_count();
+		case GROUP: return group_tri_count(scene, &pr.group, depth);
+	}
+}
+
+fn String proto_kind_label(mesh::Scene* scene, mesh::ProtoId pid) @private
+{
+	if (scene == null || pid == mesh::INVALID_PROTO || (sz)pid >= scene.prototypes.len()) return "unknown";
+	switch (scene.prototypes.get_ref((sz)pid).kind)
+	{
+		case MESH:  return "mesh";
+		case GROUP: return "group";
+	}
+}
+
+struct InstanceAttrFlags @private
+{
+	bool has_rotation;
+	bool has_scale;
+	bool has_color;
+}
+
+fn InstanceAttrFlags detect_instance_attr_flags(mesh::InstanceTransform[] transforms) @private
+{
+	InstanceAttrFlags flags;
+	foreach (&tr : transforms)
+	{
+		if (!flags.has_rotation)
+		{
+			Vec4d r = kmath::quat_norm(tr.rotation);
+			if (math::abs(r.x) > 1e-6 || math::abs(r.y) > 1e-6 || math::abs(r.z) > 1e-6
+				|| math::abs(math::abs(r.w) - 1.0) > 1e-6)
+			{
+				flags.has_rotation = true;
+			}
+		}
+		if (!flags.has_scale)
+		{
+			if (math::abs(tr.scale.x - 1.0) > 1e-6 || math::abs(tr.scale.y - 1.0) > 1e-6
+				|| math::abs(tr.scale.z - 1.0) > 1e-6)
+			{
+				flags.has_scale = true;
+			}
+		}
+		if (tr.has_color) flags.has_color = true;
+		if (flags.has_rotation && flags.has_scale && flags.has_color) break;
+	}
+	return flags;
+}
+
+fn void append_instance_set_inspect_json(
+	DString* out,
+	mesh::Scene* scene,
+	mesh::SceneNamedInstanceSet* ni
+) @private
+{
+	long proto_id = ni.inst.proto_id == mesh::INVALID_PROTO ? -1 : (long)ni.inst.proto_id;
+	String proto_kind = proto_kind_label(scene, ni.inst.proto_id);
+	sz count = ni.inst.transforms.len();
+	InstanceAttrFlags flags = detect_instance_attr_flags(ni.inst.transforms.array_view());
+	sz unique_tris = proto_tri_count(scene, ni.inst.proto_id);
+	sz instanced_tris = unique_tris * count;
+	Aabb3d box = scene != null ? ni.inst.aabb(scene) : (Aabb3d){};
+
+	out.append_string(`{"name":`);
+	append_json_string(out, ni.name);
+	out.appendf(`,"proto_id":%d,"proto_kind":`, proto_id);
+	append_json_string(out, proto_kind);
+	out.appendf(
+		`,"count":%d,"has_rotation":%s,"has_scale":%s,"has_color":%s,"unique_triangles":%d,"instanced_triangles":%d,"bounds":`,
+		count,
+		flags.has_rotation ? "true" : "false",
+		flags.has_scale ? "true" : "false",
+		flags.has_color ? "true" : "false",
+		unique_tris,
+		instanced_tris
+	);
+	append_aabb_json(out, box);
+	out.append_char('}');
+}
+
+fn void append_group_children_json(
+	DString* out,
+	mesh::Scene* scene,
+	mesh::SceneGroup* grp,
+	Mat4d cur
+) @private
+{
+	foreach (i, &c : grp.children)
+	{
+		if (i > 0) out.append_char(',');
+		out.append_string(`{"name":`);
+		append_json_string(out, c.name);
+		switch (c.kind)
+		{
+			case MESH:
+				out.append_string(`,"kind":"mesh"}`);
+			case GROUP:
+				out.append_string(`,"kind":"group"`);
+				if (c.group != null)
+				{
+					Mat4d child_cur = cur.mul(c.group.local_matrix());
+					Aabb3d child_box = c.group.aabb(cur, scene);
+					out.append_string(`,"bounds":`);
+					append_aabb_json(out, child_box);
+					out.append_string(`,"children":[`);
+					append_group_children_json(out, scene, c.group, child_cur);
+					out.append_char(']');
+				}
+				out.append_char('}');
+			case INSTANCES:
+				out.append_string(`,"kind":"instances"`);
+				long proto_id = -1;
+				sz count = 0;
+				Aabb3d child_box;
+				if (c.inst != null)
+				{
+					if (c.inst.proto_id != mesh::INVALID_PROTO) proto_id = (long)c.inst.proto_id;
+					count = c.inst.transforms.len();
+					if (scene != null) child_box = c.inst.aabb(scene, cur);
+				}
+				out.appendf(`,"proto_id":%d,"count":%d,"bounds":`, proto_id, count);
+				append_aabb_json(out, child_box);
+				out.append_char('}');
+		}
+	}
+}
+
+fn void append_group_inspect_json(
+	DString* out,
+	mesh::Scene* scene,
+	String name,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform
+) @private => @pool()
+{
+	Aabb3d box = grp.aabb(parent_xform, scene);
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
 	Vec3d bmin = box.valid ? box.min : (Vec3d){ 0, 0, 0 };
 	Vec3d bmax = box.valid ? box.max : (Vec3d){ 0, 0, 0 };
 	out.append_string(`{"name":`);
@@ -724,11 +939,7 @@ fn void append_group_inspect_json(DString* out, String name, mesh::SceneGroup* g
 	out.append_string(`,"size":`);
 	append_json_vec3(out, box.size());
 	out.append_string(`,"children":[`);
-	foreach (i, &c : grp.children)
-	{
-		if (i > 0) out.append_char(',');
-		append_json_string(out, c.name);
-	}
+	append_group_children_json(out, scene, grp, cur);
 	out.append_char(']');
 	if (!grp.extras.is_empty())
 	{
@@ -736,6 +947,122 @@ fn void append_group_inspect_json(DString* out, String name, mesh::SceneGroup* g
 		out.append_string(grp.extras.to_json(tmem));
 	}
 	out.append_char('}');
+}
+
+struct InspectSummaryStats @private
+{
+	sz non_inst_tris;
+	sz instance_sets;
+	sz instances;
+	sz unique_proto_tris;
+	sz inst_expanded_tris;
+	Aabb3d bounds;
+}
+
+fn Aabb3d mesh_xform_aabb(PolyMesh* m, Mat4d xform) @private
+{
+	if (m == null || m.verts.len() == 0) return {};
+	if (xform.is_identity()) return m.aabb();
+	Aabb3d box;
+	foreach (v : m.verts) box.expand(xform.mul_point(v));
+	return box;
+}
+
+fn void record_summary_instance_set(
+	mesh::Scene* scene,
+	mesh::SceneInstanceSet* inst,
+	Mat4d parent_xform,
+	InspectSummaryStats* stats,
+	List {mesh::ProtoId}* seen_protos
+) @private
+{
+	if (inst == null) return;
+	stats.instance_sets++;
+	sz cnt = inst.transforms.len();
+	stats.instances += cnt;
+	if (cnt == 0 || scene == null) return;
+
+	sz ptris = proto_tri_count(scene, inst.proto_id);
+	stats.inst_expanded_tris += ptris * cnt;
+	if (inst.proto_id != mesh::INVALID_PROTO && !seen_protos.contains(inst.proto_id))
+	{
+		seen_protos.push(inst.proto_id);
+		stats.unique_proto_tris += ptris;
+	}
+	stats.bounds.merge(inst.aabb(scene, parent_xform));
+}
+
+fn void collect_group_summary_stats(
+	mesh::Scene* scene,
+	String prefix,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform,
+	String part_name,
+	InspectSummaryStats* stats,
+	List {mesh::ProtoId}* seen_protos
+) @private => @pool()
+{
+	if (grp == null) return;
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		String child_path = string::tformat("%s/%s", prefix, c.name);
+		switch (c.kind)
+		{
+			case MESH:
+				if (inspect_name_matches(child_path, part_name))
+				{
+					stats.non_inst_tris += c.mesh.tri_count();
+					stats.bounds.merge(mesh_xform_aabb(&c.mesh, cur));
+				}
+			case GROUP:
+				if (c.group != null)
+				{
+					collect_group_summary_stats(
+						scene, child_path, c.group, cur, part_name, stats, seen_protos
+					);
+				}
+			case INSTANCES:
+				if (c.inst != null && inspect_name_matches(child_path, part_name))
+				{
+					record_summary_instance_set(scene, c.inst, cur, stats, seen_protos);
+				}
+		}
+	}
+}
+
+// Collect summary triangle, instance, and expanded world-bounds stats inside an active `@pool()`.
+fn InspectSummaryStats collect_inspect_summary_stats(mesh::Scene* scene, String part_name) @private
+{
+	InspectSummaryStats stats;
+	if (scene == null) return stats;
+
+	List {mesh::ProtoId} seen_protos;
+	seen_protos.tinit(scene.prototypes.len());
+
+	foreach (&p : scene.parts)
+	{
+		if (part_name.len > 0 ? (p.name != part_name) : p.hidden) continue;
+		stats.non_inst_tris += p.mesh.tri_count();
+		stats.bounds.merge(p.mesh.aabb());
+	}
+
+	Mat4d ident = kmath::mat4d_identity();
+	foreach (&grp : scene.groups)
+	{
+		bool grp_matches = part_name.len > 0
+			? (inspect_name_matches(part_name, grp.name) || inspect_name_matches(grp.name, part_name))
+			: !grp.hidden;
+		if (!grp_matches) continue;
+		collect_group_summary_stats(scene, grp.name, &grp.group, ident, part_name, &stats, &seen_protos);
+	}
+
+	foreach (&ni : scene.instances)
+	{
+		if (part_name.len > 0 ? (ni.name != part_name) : ni.hidden) continue;
+		record_summary_instance_set(scene, &ni.inst, ident, &stats, &seen_protos);
+	}
+	return stats;
 }
 
 <*
@@ -746,7 +1073,7 @@ fn void append_group_inspect_json(DString* out, String name, mesh::SceneGroup* g
  surfaces produce identical output.
 
  @param [&in] scene : "Scene to inspect"
- @param part_name : "Optional part name to filter to; empty inspects all visible parts"
+ @param part_name : "Optional part, group, or instance set name to filter to; empty inspects all visible items"
  @param lint : "When true, append `lint` diagnostics and pairwise `contacts` arrays"
  @param [&inout] allocator : "Allocator owning the returned JSON string"
  @param [in] tex_programs : "Optional compiled Tex-Pipe shader map used to mark procedural materials"
@@ -830,7 +1157,28 @@ fn String format_inspect_json(
 					continue;
 				}
 				if (written_groups++ > 0) out.append_char(',');
-				append_group_inspect_json(&out, grp.name, &grp.group, ident);
+				append_group_inspect_json(&out, scene, grp.name, &grp.group, ident);
+			}
+		}
+
+		bool has_root_instances = false;
+		foreach (&ni : scene.instances)
+		{
+			if (part_name.len > 0 ? (ni.name == part_name) : !ni.hidden)
+			{
+				has_root_instances = true;
+				break;
+			}
+		}
+		if (has_root_instances)
+		{
+			out.append_string(`],"instances":[`);
+			sz written_instances = 0;
+			foreach (&ni : scene.instances)
+			{
+				if (part_name.len > 0 ? (ni.name != part_name) : ni.hidden) continue;
+				if (written_instances++ > 0) out.append_char(',');
+				append_instance_set_inspect_json(&out, scene, ni);
 			}
 		}
 
@@ -866,16 +1214,26 @@ fn String format_inspect_json(
 			out.append_char('}');
 		}
 
+		InspectSummaryStats sum_stats = collect_inspect_summary_stats(scene, part_name);
+		sz summary_unique_tris = sum_stats.non_inst_tris + sum_stats.unique_proto_tris;
+		sz summary_instanced_tris = sum_stats.non_inst_tris + sum_stats.inst_expanded_tris;
+
 		out.appendf(
-			`],"summary":{"parts":%d,"tris":%d,"verts":%d,"render_verts":%d,"draw_calls":%d,"materials":%d,"animations":%d}`,
+			`],"summary":{"parts":%d,"tris":%d,"verts":%d,"render_verts":%d,"draw_calls":%d,"materials":%d,"animations":%d,"instance_sets":%d,"instances":%d,"unique_triangles":%d,"instanced_triangles":%d,"bounds":`,
 			report.total_parts,
 			report.total_tris,
 			report.total_verts,
 			render_verts,
 			report.draw_calls,
 			report.unique_materials,
-			scene.animations.len()
+			scene.animations.len(),
+			sum_stats.instance_sets,
+			sum_stats.instances,
+			summary_unique_tris,
+			summary_instanced_tris
 		);
+		append_aabb_json(&out, sum_stats.bounds);
+		out.append_char('}');
 
 		if (lint)
 		{
@@ -1465,7 +1823,29 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 		{
 			if (grp.hidden) continue;
 			if (grp_written++ > 0) report.append_char(',');
-			append_group_inspect_json(&report, grp.name, &grp.group, ident);
+			append_group_inspect_json(&report, &host.evaluator.scene, grp.name, &grp.group, ident);
+		}
+		report.append_char(']');
+	}
+
+	bool has_visible_inst = false;
+	foreach (&ni : host.evaluator.scene.instances)
+	{
+		if (!ni.hidden)
+		{
+			has_visible_inst = true;
+			break;
+		}
+	}
+	if (has_visible_inst)
+	{
+		report.append_string(`,"instances":[`);
+		sz inst_written = 0;
+		foreach (&ni : host.evaluator.scene.instances)
+		{
+			if (ni.hidden) continue;
+			if (inst_written++ > 0) report.append_char(',');
+			append_instance_set_inspect_json(&report, &host.evaluator.scene, ni);
 		}
 		report.append_char(']');
 	}
@@ -1581,7 +1961,7 @@ fn String? tool_inspect(Object* args, void* user_data, DString* detail) @private
 	{
 		if (!host.evaluator.scene.has_item(part_name))
 		{
-			detail.appendf("part or group `%s` not found in scene", part_name);
+			detail.appendf("part, group, or instance set `%s` not found in scene", part_name);
 			return TOOL_FAILED~;
 		}
 	}
@@ -1784,11 +2164,18 @@ fn String? tool_tx(Object* args, void* user_data, DString* detail) @private => @
 			return TOOL_BAD_ARGS~;
 	}
 
+	InspectSummaryStats tx_stats = collect_inspect_summary_stats(&host.evaluator.scene, "");
+
 	DString out;
-	out.init(tmem, 128);
+	out.init(tmem, 192);
 	out.append_string(`{"ok":true,"action":`);
 	append_json_string(&out, action);
-	out.appendf(`,"part_count":%d`, host.evaluator.scene.parts.len());
+	out.appendf(
+		`,"part_count":%d,"instance_set_count":%d,"instance_count":%d`,
+		host.evaluator.scene.parts.len(),
+		tx_stats.instance_sets,
+		tx_stats.instances
+	);
 	if (tag.len > 0 && (action == "checkpoint" || action == "rollback"))
 	{
 		out.append_string(`,"tag":`);

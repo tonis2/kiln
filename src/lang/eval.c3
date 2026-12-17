@@ -58,7 +58,19 @@ enum ValueKind : char
 	EDGE_SELECTOR,
 	BOUNDARY_EDGE_SEL,
 	ANIM_DEF,
+	RECORD,
+	INSTANCES,
 }
+
+<* One named entry inside a `RECORD` runtime value. *>
+struct RecordField
+{
+	String key; // owned by the enclosing `Value.allocator`
+	Value val;  // owned value
+}
+
+<* Owned field list for a `RECORD` runtime value. *>
+alias RecordFieldList = List {RecordField};
 
 struct BakeSourceAttachment @private
 {
@@ -120,6 +132,10 @@ struct Value
 		EdgeSelector edge_sel;
 		<* Owned animation definition when `kind == ANIM_DEF`. *>
 		mesh::AnimDef* anim_def;
+		<* Owned field list when `kind == RECORD`. *>
+		RecordFieldList* fields;
+		<* Owned instanced placement set when `kind == INSTANCES`. *>
+		SceneInstanceSet* inst_set;
 	}
 }
 
@@ -382,6 +398,36 @@ fn Value val_anim_def(mesh::AnimDef def, Allocator allocator) @private
 	};
 }
 
+fn Value val_record(Allocator allocator, sz cap = 0) @private
+{
+	RecordFieldList* list = alloc::new(allocator, RecordFieldList);
+	list.init(allocator, cap > 0 ? cap : 4);
+	return {
+		.kind = RECORD,
+		.allocator = allocator,
+		.fields = list,
+	};
+}
+
+fn Value val_instances(SceneInstanceSet inst, Allocator allocator) @private
+{
+	SceneInstanceSet* ip = alloc::new(allocator, SceneInstanceSet);
+	if (inst.allocator == allocator)
+	{
+		*ip = inst;
+	}
+	else
+	{
+		*ip = inst.clone(allocator);
+		inst.free();
+	}
+	return {
+		.kind = INSTANCES,
+		.allocator = allocator,
+		.inst_set = ip,
+	};
+}
+
 fn Value val_vec3_tuple(Vec3d v, Allocator allocator) @private
 {
 	Value tup = val_seq(TUPLE, allocator, 3);
@@ -462,6 +508,23 @@ fn void Value.free(&self)
 				self.anim_def.free();
 				alloc::free(self.allocator, self.anim_def);
 			}
+		case RECORD:
+			if (self.fields != null)
+			{
+				foreach (&f : *self.fields)
+				{
+					free_owned_str(&f.key, self.allocator);
+					f.val.free();
+				}
+				self.fields.free();
+				alloc::free(self.allocator, self.fields);
+			}
+		case INSTANCES:
+			if (self.inst_set != null)
+			{
+				self.inst_set.free();
+				alloc::free(self.allocator, self.inst_set);
+			}
 	}
 	*self = {};
 }
@@ -518,6 +581,22 @@ fn Value Value.clone(&self, Allocator allocator)
 			return val_edge_sel(self.edge_sel);
 		case ANIM_DEF:
 			return val_anim_def(self.anim_def.clone(allocator), allocator);
+		case RECORD:
+			sz count = self.fields != null ? self.fields.len() : 0;
+			Value out = val_record(allocator, count);
+			if (self.fields != null)
+			{
+				foreach (&f : *self.fields)
+				{
+					out.fields.push({
+						.key = dup_owned_str(f.key, allocator),
+						.val = f.val.clone(allocator),
+					});
+				}
+			}
+			return out;
+		case INSTANCES:
+			return val_instances(self.inst_set.clone(allocator), allocator);
 	}
 }
 
@@ -539,6 +618,8 @@ fn bool value_is_truthy(Value* v) @local
 		case EDGE_SELECTOR:     return true;
 		case BOUNDARY_EDGE_SEL: return true;
 		case ANIM_DEF:          return true;
+		case RECORD:            return v.fields != null && v.fields.len() > 0;
+		case INSTANCES:         return true;
 	}
 }
 
@@ -659,6 +740,58 @@ fn bool value_equals(Value* a, Value* b) @local
 		case ANIM_DEF:
 			if (a.anim_def == null || b.anim_def == null) return a.anim_def == b.anim_def;
 			return anim_defs_equal(a.anim_def, b.anim_def);
+		case RECORD:
+			sz len_a = a.fields != null ? a.fields.len() : 0;
+			sz len_b = b.fields != null ? b.fields.len() : 0;
+			if (len_a != len_b) return false;
+			if (len_a == 0) return true;
+			foreach (&fa : *a.fields)
+			{
+				bool matched = false;
+				foreach (&fb : *b.fields)
+				{
+					if (fb.key == fa.key)
+					{
+						if (!value_equals(&fa.val, &fb.val)) return false;
+						matched = true;
+						break;
+					}
+				}
+				if (!matched) return false;
+			}
+			return true;
+		case INSTANCES:
+			if (a.inst_set == null || b.inst_set == null) return a.inst_set == b.inst_set;
+			SceneInstanceSet* ia = a.inst_set;
+			SceneInstanceSet* ib = b.inst_set;
+			if (ia.proto_id != ib.proto_id
+				|| ia.translation != ib.translation
+				|| ia.rotation != ib.rotation
+				|| ia.scale != ib.scale
+				|| ia.transforms.len() != ib.transforms.len()
+				|| ia.extras.entries.len() != ib.extras.entries.len()
+				|| ia.anims.len() != ib.anims.len())
+			{
+				return false;
+			}
+			foreach (i, &ea : ia.extras.entries)
+			{
+				mesh::ExtraEntry eb = ib.extras.entries[i];
+				if (ea.key != eb.key || ea.json_val != eb.json_val) return false;
+			}
+			foreach (i, &ta : ia.transforms)
+			{
+				InstanceTransform* tb = ib.transforms.get_ref(i);
+				if (ta.translation != tb.translation
+					|| ta.rotation != tb.rotation
+					|| ta.scale != tb.scale
+					|| ta.has_color != tb.has_color
+					|| (ta.has_color && ta.color != tb.color))
+				{
+					return false;
+				}
+			}
+			return true;
 	}
 }
 
@@ -1315,6 +1448,11 @@ fn Value? EvalCtx.lookup_ident(&self, String name, sz line, sz col)
 		return val_group(grp.group.clone(self.ev.allocator), self.ev.allocator);
 	}
 
+	if (try ni = self.ev.scene.find_instance_set(name))
+	{
+		return val_instances(ni.inst.clone(self.ev.allocator), self.ev.allocator);
+	}
+
 	if (try mat_id = self.ev.scene.find_material(name))
 	{
 		return val_mat(self.ev.scene.material_of(mat_id), self.ev.allocator);
@@ -1331,6 +1469,20 @@ fn Value? EvalCtx.lookup_ident(&self, String name, sz line, sz col)
 }
 
 // --- Statements ---
+
+fn void EvalCtx.apply_mesh_scene_defaults(&self, PolyMesh* mesh, bool smooth_set, bool pivot_set)
+{
+	if (!smooth_set)
+	{
+		mesh.smooth_shading = self.ev.scene.default_smooth;
+		mesh.smooth_angle_deg = self.ev.scene.default_smooth_angle;
+	}
+	bool is_empty = (mesh.verts.len() == 0 || mesh.faces.len() == 0);
+	if (!pivot_set && !is_empty)
+	{
+		mesh::op_set_pivot(mesh, self.ev.scene.default_pivot, self.ev.default_pivot_custom);
+	}
+}
 
 fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 {
@@ -1394,15 +1546,7 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 				}
 
 				bool is_empty = (mesh.verts.len() == 0 || mesh.faces.len() == 0);
-				if (!smooth_set)
-				{
-					mesh.smooth_shading = self.ev.scene.default_smooth;
-					mesh.smooth_angle_deg = self.ev.scene.default_smooth_angle;
-				}
-				if (!pivot_set && !is_empty)
-				{
-					mesh::op_set_pivot(&mesh, self.ev.scene.default_pivot, self.ev.default_pivot_custom);
-				}
+				self.apply_mesh_scene_defaults(&mesh, smooth_set, pivot_set);
 
 				if (!is_empty)
 				{
@@ -1450,6 +1594,26 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 				val = {};
 				var_map_remove(&self.ev.vars, name);
 				self.ev.scene.set_group(name, grp);
+				result_add_modified_part(self.res, name);
+				return;
+			}
+
+			if (val.kind == INSTANCES)
+			{
+				String name = stmt.assign.name;
+				if (name.len > 0 && name[0] == '_')
+				{
+					Value moved = val;
+					val = {};
+					var_map_set(&self.ev.vars, name, moved);
+					return;
+				}
+
+				SceneInstanceSet inst = *val.inst_set;
+				alloc::free(val.allocator, val.inst_set);
+				val = {};
+				var_map_remove(&self.ev.vars, name);
+				self.ev.scene.set_instance_set(name, inst);
 				result_add_modified_part(self.res, name);
 				return;
 			}
@@ -1573,6 +1737,20 @@ fn Value? EvalCtx.eval_expr(&self, Program* prog, ExprId eid)
 
 		case BLOCK:
 			return self.eval_block(prog, e);
+
+		case RECORD:
+			CallArg[] fields = prog.call_arg_slice(e.record.field_start, e.record.field_count);
+			Value out = val_record(self.ev.allocator, fields.len);
+			defer catch out.free();
+			foreach (f : fields)
+			{
+				Value fv = self.eval_expr(prog, f.value)!;
+				out.fields.push({
+					.key = dup_owned_str(f.name, self.ev.allocator),
+					.val = fv,
+				});
+			}
+			return out;
 	}
 }
 
@@ -1887,6 +2065,24 @@ fn Value? EvalCtx.eval_index(&self, Program* prog, Expr e)
 	Value idx_val = self.eval_expr(prog, e.index_op.index)!;
 	defer idx_val.free();
 
+	if (target.kind == RECORD)
+	{
+		if (idx_val.kind != STRING)
+		{
+			self.set_error(e.line, e.col, "Record index must be a string key");
+			return EVAL_ERROR~;
+		}
+		if (target.fields != null)
+		{
+			foreach (&f : *target.fields)
+			{
+				if (f.key == idx_val.str) return f.val.clone(self.ev.allocator);
+			}
+		}
+		self.set_errorf(e.line, e.col, "Record has no key '%s'", idx_val.str);
+		return EVAL_ERROR~;
+	}
+
 	long idx = self.expect_long(&idx_val, e.line, e.col, "Index")!;
 
 	if (target.kind == LIST || target.kind == TUPLE)
@@ -1967,7 +2163,7 @@ fn Value? EvalCtx.eval_field(&self, Program* prog, Expr e)
 
 	if (target.kind == GROUP)
 	{
-		Aabb3d box = target.group.aabb();
+		Aabb3d box = target.group.aabb(kmath::mat4d_identity(), &self.ev.scene);
 		switch (field)
 		{
 			case "min":    return val_vec3_tuple(box.valid ? box.min : (Vec3d){ 0, 0, 0 }, self.ev.allocator);
@@ -1978,6 +2174,39 @@ fn Value? EvalCtx.eval_field(&self, Program* prog, Expr e)
 				self.set_errorf(e.line, e.col, "Unknown group property '.%s' (expected min, max, size, or center)", field);
 				return EVAL_ERROR~;
 		}
+	}
+
+	if (target.kind == INSTANCES)
+	{
+		if (field == "count")
+		{
+			sz count = target.inst_set != null ? target.inst_set.transforms.len() : 0;
+			return val_num((double)count);
+		}
+		Aabb3d box = target.inst_set != null ? target.inst_set.aabb(&self.ev.scene) : (Aabb3d){};
+		switch (field)
+		{
+			case "min":    return val_vec3_tuple(box.valid ? box.min : (Vec3d){ 0, 0, 0 }, self.ev.allocator);
+			case "max":    return val_vec3_tuple(box.valid ? box.max : (Vec3d){ 0, 0, 0 }, self.ev.allocator);
+			case "size":   return val_vec3_tuple(box.size(), self.ev.allocator);
+			case "center": return val_vec3_tuple(box.center(), self.ev.allocator);
+			default:
+				self.set_errorf(e.line, e.col, "Unknown instances property '.%s' (expected min, max, size, center, or count)", field);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (target.kind == RECORD)
+	{
+		if (target.fields != null)
+		{
+			foreach (&f : *target.fields)
+			{
+				if (f.key == field) return f.val.clone(self.ev.allocator);
+			}
+		}
+		self.set_errorf(e.line, e.col, "Record has no field '%s'", field);
+		return EVAL_ERROR~;
 	}
 
 	if (target.kind == MATERIAL)
@@ -2548,6 +2777,12 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "group":
 			return self.eval_op_group(prog, e, args, piped);
 
+		case "instances":
+			return self.eval_op_instances(prog, e, args, piped);
+
+		case "instance":
+			return self.eval_op_instance(prog, e, args, piped);
+
 		case "extras":
 			return self.eval_op_extras(prog, e, args, piped);
 
@@ -2972,21 +3207,22 @@ fn Value? EvalCtx.eval_scene_cmd(&self, Program* prog, Expr e, CallArg[] args, V
 			defer v.free();
 			if (v.kind != STRING || v.str.len == 0)
 			{
-				self.set_error(e.line, e.col, "del() expects a non-empty part or group name string");
+				self.set_error(e.line, e.col, "del() expects a non-empty part, group, or instance set name string");
 				return EVAL_ERROR~;
 			}
 			bool removed_part = self.ev.scene.remove_part(v.str);
 			bool removed_group = self.ev.scene.remove_group(v.str);
+			bool removed_inst = self.ev.scene.remove_instance_set(v.str);
 			bool removed_var = false;
 			if (self.ev.vars.has_key(v.str))
 			{
 				var_map_remove(&self.ev.vars, v.str);
 				removed_var = true;
 			}
-			if (removed_part || removed_group) result_remove_modified_part(self.res, v.str);
-			if (!removed_part && !removed_group && !removed_var)
+			if (removed_part || removed_group || removed_inst) result_remove_modified_part(self.res, v.str);
+			if (!removed_part && !removed_group && !removed_inst && !removed_var)
 			{
-				self.set_errorf(e.line, e.col, "del(): part, group, or variable '%s' not found", v.str);
+				self.set_errorf(e.line, e.col, "del(): part, group, instance set, or variable '%s' not found", v.str);
 				return EVAL_ERROR~;
 			}
 			return val_none();
@@ -2999,12 +3235,12 @@ fn Value? EvalCtx.eval_scene_cmd(&self, Program* prog, Expr e, CallArg[] args, V
 			defer v.free();
 			if (v.kind != STRING || v.str.len == 0)
 			{
-				self.set_errorf(e.line, e.col, "%s() expects a non-empty part or group name string", e.call.callee);
+				self.set_errorf(e.line, e.col, "%s() expects a non-empty part, group, or instance set name string", e.call.callee);
 				return EVAL_ERROR~;
 			}
 			if (!self.ev.scene.set_hidden(v.str, do_hide))
 			{
-				self.set_errorf(e.line, e.col, "%s(): part or group '%s' not found", e.call.callee, v.str);
+				self.set_errorf(e.line, e.col, "%s(): part, group, or instance set '%s' not found", e.call.callee, v.str);
 				return EVAL_ERROR~;
 			}
 			return val_none();
@@ -3192,10 +3428,12 @@ fn Value? EvalCtx.eval_len_value(&self, Value* v, sz line, sz col)
 	switch (v.kind)
 	{
 		case LIST:
-		case TUPLE:  return val_num((double)v.elems.len());
-		case STRING: return val_num((double)v.str.len);
+		case TUPLE:     return val_num((double)v.elems.len());
+		case STRING:    return val_num((double)v.str.len);
+		case RECORD:    return val_num((double)(v.fields != null ? v.fields.len() : 0));
+		case INSTANCES: return val_num((double)(v.inst_set != null ? v.inst_set.transforms.len() : 0));
 		default:
-			self.set_error(line, col, "len() requires a list, tuple, or string");
+			self.set_error(line, col, "len() requires a list, tuple, string, record, or instance set");
 			return EVAL_ERROR~;
 	}
 }

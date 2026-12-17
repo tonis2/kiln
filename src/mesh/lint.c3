@@ -910,6 +910,44 @@ fn bool lint_name_matches_filter(String name, String filter) @local @inline
 	return name.len > filter.len && name.starts_with(filter) && name[filter.len] == '/';
 }
 
+struct ProtoLintTarget @local
+{
+	bool used;
+	bool queued;
+	String set_path;
+	bool matched_filter;
+}
+
+fn void lint_register_proto_ref(
+	ProtoLintTarget[] targets,
+	List {ProtoId}* queue,
+	ProtoId pid,
+	String set_path,
+	String part_filter
+) @local
+{
+	if (pid == INVALID_PROTO || (sz)pid >= targets.len) return;
+	bool matches = part_filter.len > 0 && lint_name_matches_filter(set_path, part_filter);
+	ProtoLintTarget* t = &targets[(sz)pid];
+	if (!t.used)
+	{
+		t.used = true;
+		t.set_path = set_path.copy(mem);
+		t.matched_filter = matches;
+		if (!t.queued)
+		{
+			t.queued = true;
+			queue.push(pid);
+		}
+	}
+	else if (matches && !t.matched_filter)
+	{
+		if (t.set_path.len > 0) alloc::free(mem, t.set_path);
+		t.set_path = set_path.copy(mem);
+		t.matched_filter = true;
+	}
+}
+
 fn void lint_collect_mesh(
 	Scene* scene,
 	SceneLintReport* report,
@@ -922,6 +960,8 @@ fn void lint_collect_mesh(
 	double* total_area,
 	List {collision::Mesh}* col_meshes,
 	List {PolyMesh*}* part_meshes,
+	List {int}* part_domains,
+	int domain_id,
 	Allocator allocator
 ) @local
 {
@@ -964,6 +1004,7 @@ fn void lint_collect_mesh(
 		.collider = mesh_ptr.collider,
 	});
 	part_meshes.push(mesh_ptr);
+	part_domains.push(domain_id);
 
 	report.total_parts++;
 	report.total_tris += inv.tris;
@@ -995,7 +1036,12 @@ fn void lint_collect_group(
 	double* total_area,
 	List {collision::Mesh}* col_meshes,
 	List {PolyMesh*}* part_meshes,
+	List {int}* part_domains,
+	int domain_id,
 	List {PolyMesh*}* owned_world_meshes,
+	ProtoLintTarget[] proto_targets,
+	List {ProtoId}* proto_queue,
+	String part_filter,
 	Allocator allocator
 ) @local
 {
@@ -1031,6 +1077,8 @@ fn void lint_collect_group(
 						total_area,
 						col_meshes,
 						part_meshes,
+						part_domains,
+						domain_id,
 						allocator
 					);
 				case GROUP:
@@ -1048,23 +1096,36 @@ fn void lint_collect_group(
 							total_area,
 							col_meshes,
 							part_meshes,
+							part_domains,
+							domain_id,
 							owned_world_meshes,
+							proto_targets,
+							proto_queue,
+							part_filter,
 							allocator
 						);
+					}
+				case INSTANCES:
+					if (c.inst != null && c.inst.transforms.len() > 0)
+					{
+						lint_register_proto_ref(proto_targets, proto_queue, c.inst.proto_id, child_path, part_filter);
 					}
 			}
 		};
 	}
 }
 
-// Classify nearby visible pairs, record relations, and propagate ground support via BFS.
-// Must run inside an active `@pool()`. Returns true when at least one part touches ground.
-fn bool solve_assembly_support(
+// Classify nearby visible pairs within the same coordinate domain, record relations, and
+// propagate ground support via BFS. Must run inside an active `@pool()`.
+fn void solve_assembly_support(
 	SceneLintReport* report,
 	List {collision::Mesh}* col_meshes,
+	int[] part_domains,
 	double contact_eps,
 	double pen_eps,
 	double near_gap_eps,
+	sz[] domain_vis_count,
+	bool[] domain_any_grounded,
 	Allocator allocator
 ) @local
 {
@@ -1076,6 +1137,9 @@ fn bool solve_assembly_support(
 	{
 		for (sz j = i + 1; j < vis_count; j++)
 		{
+			// Only compare parts living in the same coordinate frame (world=0 or same GROUP prototype).
+			if (part_domains[i] != part_domains[j]) continue;
+
 			PairResult pr = classify_pair(
 				col_meshes.get_ref(i),
 				&report.parts.get_ref(i).inv,
@@ -1105,12 +1169,13 @@ fn bool solve_assembly_support(
 
 	List {sz} queue;
 	queue.tinit(vis_count);
-	bool any_grounded = false;
 	for (sz i = 0; i < vis_count; i++)
 	{
+		int dom = part_domains[i];
+		domain_vis_count[dom]++;
 		if (report.parts[i].grounded)
 		{
-			any_grounded = true;
+			domain_any_grounded[dom] = true;
 			queue.push(i);
 		}
 	}
@@ -1126,8 +1191,6 @@ fn bool solve_assembly_support(
 			queue.push(v);
 		}
 	}
-
-	return any_grounded;
 }
 
 // Emit per-part topology, grounding, UV, triangle-density, and HDR emissive diagnostics.
@@ -1136,14 +1199,15 @@ fn void emit_part_issues(
 	Scene* scene,
 	SceneLintReport* report,
 	PolyMesh*[] part_meshes,
+	int[] part_domains,
+	sz[] domain_vis_count,
+	bool[] domain_any_grounded,
 	sz mat_slots,
 	double total_area,
 	double contact_eps,
-	bool any_grounded,
 	String part_filter
 ) @local
 {
-	sz vis_count = report.parts.len();
 	bool[] emissive_checked = alloc::new_array(tmem, bool, mat_slots);
 	foreach (pidx, &info : report.parts)
 	{
@@ -1175,7 +1239,9 @@ fn void emit_part_issues(
 			String msg = string::tformat("Part '%s' has zero or non-positive volume (%.6g)", info.name, inv.volume);
 			push_issue(report, info.name, "", "zero_volume", "error", msg);
 		}
-		if (inv.bounds.valid && !info.supported)
+		int dom = part_domains[pidx];
+		bool check_ground = (dom == 0) || (domain_vis_count[dom] > 1 && domain_any_grounded[dom]);
+		if (check_ground && inv.bounds.valid && !info.supported)
 		{
 			if (inv.bounds.min.y > contact_eps)
 			{
@@ -1186,7 +1252,7 @@ fn void emit_part_issues(
 				);
 				push_issue(report, info.name, "", "floating", "warning", msg);
 			}
-			else if (vis_count > 1 && any_grounded)
+			else if (domain_vis_count[dom] > 1 && domain_any_grounded[dom])
 			{
 				String msg = string::tformat("Part '%s' is disjoint from grounded assembly", info.name);
 				push_issue(report, info.name, "", "disjoint", "warning", msg);
@@ -1364,8 +1430,20 @@ fn SceneLintReport lint_scene(
 		double total_area = 0.0;
 		List {PolyMesh*} part_meshes;
 		part_meshes.tinit(scene.parts.len());
+		List {int} part_domains;
+		part_domains.tinit(scene.parts.len());
 
-		// Collect visible non-empty root parts and world-transformed group leaf meshes.
+		ProtoLintTarget[] proto_targets = scene.prototypes.len() > 0
+			? alloc::new_array(tmem, ProtoLintTarget, scene.prototypes.len())
+			: {};
+		defer foreach (&pt : proto_targets)
+		{
+			if (pt.set_path.len > 0) alloc::free(mem, pt.set_path);
+		}
+		List {ProtoId} proto_queue;
+		proto_queue.tinit(scene.prototypes.len());
+
+		// Collect visible non-empty root parts and world-transformed group leaf meshes (domain 0).
 		foreach (scene_idx, &part : scene.parts)
 		{
 			if (part.hidden || part.mesh.is_empty()) continue;
@@ -1381,6 +1459,8 @@ fn SceneLintReport lint_scene(
 				&total_area,
 				&col_meshes,
 				&part_meshes,
+				&part_domains,
+				0,
 				allocator
 			);
 		}
@@ -1400,29 +1480,100 @@ fn SceneLintReport lint_scene(
 				&total_area,
 				&col_meshes,
 				&part_meshes,
+				&part_domains,
+				0,
 				&owned_world_meshes,
+				proto_targets,
+				&proto_queue,
+				opts.part_name,
 				allocator
 			);
 		}
 
+		foreach (&ni : scene.instances)
+		{
+			if (ni.hidden || ni.inst.transforms.len() == 0) continue;
+			lint_register_proto_ref(proto_targets, &proto_queue, ni.inst.proto_id, ni.name, opts.part_name);
+		}
+
+		// Lint each referenced prototype once in its own local domain so N instances never
+		// multiply topology/BVH checks or falsely intersect world-origin parts.
+		int next_domain = 1;
+		for (sz qi = 0; qi < proto_queue.len(); qi++)
+		{
+			ProtoId pid = proto_queue[qi];
+			ScenePrototype* pr = scene.prototypes.get_ref((sz)pid);
+			String set_path = proto_targets[(sz)pid].set_path;
+			int dom = next_domain++;
+			switch (pr.kind)
+			{
+				case MESH:
+					if (pr.mesh.is_empty()) continue;
+					lint_collect_mesh(
+						scene,
+						&report,
+						-1,
+						set_path,
+						&pr.mesh,
+						contact_eps,
+						scene_mat_used,
+						part_mat_used,
+						&total_area,
+						&col_meshes,
+						&part_meshes,
+						&part_domains,
+						dom,
+						allocator
+					);
+				case GROUP:
+					lint_collect_group(
+						scene,
+						&report,
+						set_path,
+						&pr.group,
+						ident,
+						contact_eps,
+						scene_mat_used,
+						part_mat_used,
+						&total_area,
+						&col_meshes,
+						&part_meshes,
+						&part_domains,
+						dom,
+						&owned_world_meshes,
+						proto_targets,
+						&proto_queue,
+						opts.part_name,
+						allocator
+					);
+			}
+		}
+
 		if (report.parts.len() == 0) return report;
 
-		bool any_grounded = solve_assembly_support(
+		sz[] domain_vis_count = alloc::new_array(tmem, sz, (sz)next_domain);
+		bool[] domain_any_grounded = alloc::new_array(tmem, bool, (sz)next_domain);
+		solve_assembly_support(
 			&report,
 			&col_meshes,
+			part_domains.array_view(),
 			contact_eps,
 			pen_eps,
 			near_gap_eps,
+			domain_vis_count,
+			domain_any_grounded,
 			allocator
 		);
 		emit_part_issues(
 			scene,
 			&report,
 			part_meshes.array_view(),
+			part_domains.array_view(),
+			domain_vis_count,
+			domain_any_grounded,
 			mat_slots,
 			total_area,
 			contact_eps,
-			any_grounded,
 			opts.part_name
 		);
 		emit_relation_issues(&report, opts.part_name);

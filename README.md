@@ -115,8 +115,8 @@ crystal = crystal_cluster(scale_s=0.45) | on(monolith) | mat(rune)
 ## Features
 
 ### Modeling, Characters & Sculpting
-- **Pipe-based `.kiln` DSL**: Transactional scripting with variables, `def` macros (with `axis` forwarding), comprehensions, CWD-independent `std/` `import` modules, named checkpoints, and atomic rollback on error.
-- **Manifold mesh kernel**: Double-precision Y-up primitives (`box`, `arch`, `wedge`, `prism`, `gable`, `beam_between`, partial `torus`, `empty()`), `load()` for `.obj`/`.glb`/`.gltf`, default metric UVs (`1.0 UV = 1.0 m`) with `merge()` UV backfill, alignment/arrays (`on`, `ground`, `mirror`, `radial`), curve builders (`extrude2d`, `lathe`, `loft`, `sweep`, `tube`, `skin_tree`), topology ops (`bevel`, `inset`, `loop_cut`, `subsurf`, `crease`, `cull_contacts`, `cull_under`), and deformers.
+- **Pipe-based `.kiln` DSL**: Transactional scripting with variables, `def` macros (with `axis` forwarding), record literals (`{ key: value }`), comprehensions, CWD-independent `std/` `import` modules, named checkpoints, and atomic rollback on error.
+- **Manifold mesh kernel**: Double-precision Y-up primitives (`box`, `arch`, `wedge`, `prism`, `gable`, `beam_between`, partial `torus`, `empty()`), `load()` for `.obj`/`.glb`/`.gltf`, default metric UVs (`1.0 UV = 1.0 m`) with `merge()` UV backfill, alignment/arrays (`on`, `ground`, `mirror`, `radial`), GPU instancing (`instances`, `instance`, `instanced=true` on `array`/`radial`), curve builders (`extrude2d`, `lathe`, `loft`, `sweep`, `tube`, `skin_tree`), topology ops (`bevel`, `inset`, `loop_cut`, `subsurf`, `crease`, `cull_contacts`, `cull_under`), and deformers.
 - **Exact CSG & organic sculpting**: Manifold `add`/`cut`/`intersect`, analytic SDF modeling (`sdf_mesh`), `voxel_remesh`, QEM `decimate`, and sculpt brushes/strokes (`sculpt_brush`, `sculpt_stroke`, `mesh_filter`).
 - **3D character pipeline**: All-quad `humanoid_base` / `head_base` / `hand_base` with region tags, `kiln measure` turnaround calibration, `trace_turnaround`, `shape_ring`, surface-extracted garments (`extract`, `shrinkwrap`), hair locks, and high-to-low `bake_from`.
 
@@ -128,6 +128,7 @@ crystal = crystal_cluster(scale_s=0.45) | on(monolith) | mat(rune)
 - **Procedural Tex-Graph & PBR baking**: Bytecode-compiled node graphs, 13 built-in smart presets, 3D/periodic patterns (`tile_grid`, `uneven_bricks`, `planks`, `wood_grain`, `weave_grid`, `voronoi`, `scratches`, `hammered`), `cell_uv`, 2D SDFs, spatial filters (`height_ao`, `slope_blur`), and seamless `tileable=true` synthesis.
 - **Auto-UV, MikkTSpace & KTX2 export**: Default metric UVs on primitives/builders, per-material `world_uv` / `auto_uv` post-transform box projection, conformal LSCM `unwrap`, `--atlas` packing, multi-threaded BVH AO/cavity/curvature baking up to 4096×4096, selective `--bake-flat` / `--material` baking, shared material deduplication, and PNG or KTX2 (`--textures ktx2|uastc|etc1s`) export.
 - **Game-ready output**: Per-part `KHR_physics_rigid_bodies` colliders (`collider(...)`), `--lods`, `--quantize`, `--cull-hidden`, `--batch-flat`, and `collision.c3l` assembly lint (`inspect --lint`).
+- **GPU instancing (`EXT_mesh_gpu_instancing`)**: Emits `"EXT_mesh_gpu_instancing"` in `extensionsUsed` with deduplicated shared glTF meshes, `TRANSLATION` (`VEC3`), and non-default `ROTATION` (`VEC4` quaternion), `SCALE` (`VEC3`), and linear RGBA `_COLOR_0` (`VEC4`) attributes. Works with `--textures ktx2`/`uastc` (`tileable=true`), `--quantize`, `--lods`, `extras`, colliders, and `three.c3`; `--merge` preserves instanced nodes (with a warning), while `GlbExportStats.instances` and `kiln inspect` report instance counts, unique vs instanced triangles, and expanded world bounds.
 
 ### Preview & Tooling
 - **Pure-CPU GGX studio previewer**: `quad`, `iso`, orthographic, 360° `ring`, and animation `strip` contact sheets, `--ref` silhouette diffs, debug camera framing (`--focus`, `--cam-yaw`/`--cam-pitch`), and channels including `clay` (matcap), PBR maps, and `uv`.
@@ -280,13 +281,13 @@ Measured on AMD Ryzen 7 7800X3D with `c3c 0.8.6` release build (`--safe=no -O3 -
 
 Read only the guide you need:
 
-- [`.kiln` Language Reference](docs/language.md) — syntax, Y-up conventions, statements, pipes, comprehensions, expressions, selectors, and checkpoints.
-- [Modeling, Booleans & SDF Sculpting](docs/modeling.md) — primitives, `load()`, transforms, curve builders, topology ops, deformers, manifold CSG, SDF sculpting, `voxel_remesh`, and QEM `decimate`.
+- [`.kiln` Language Reference](docs/language.md) — syntax, Y-up conventions, statements, pipes, records, comprehensions, expressions, selectors, and checkpoints.
+- [Modeling, Booleans & SDF Sculpting](docs/modeling.md) — primitives, `load()`, transforms, GPU instancing (`instances`, `instance`), curve builders, topology ops, deformers, manifold CSG, SDF sculpting, `voxel_remesh`, and QEM `decimate`.
 - [Character Modeling Pipeline](docs/character-pipeline.md) — `kiln measure`, `humanoid_base` / `smooth_base`, `loop_cut`, `trace_turnaround`, `shape_ring`, garments/hair, `bake_from`, and the ~5K-tri workflow.
 - [Scene & Prop Animations](docs/animations.md) — declarative `anim` definitions, node/material presets, `group(...)` hierarchies, `clip(...)`, auto-tiling, and `CUBICSPLINE` export.
 - [VFX & Flipbook Pipeline](docs/vfx-pipeline.md) — continuous-UV VFX shells, `time`-driven procedural flipbooks, `--view strip`, `KHR_animation_pointer`, and `extras.kiln_vfx`.
 - [Materials, Presets & PBR Baking](docs/materials-and-pbr.md) — PBR model, 13 smart presets, Tex-Graph nodes, selective `--bake-flat`/`--material` baking, KTX2 compression, and preview channels.
-- [MCP Server, Lint & Engine Integration](docs/mcp-and-engine.md) — 4-tool MCP API, `--root` sandbox, progressive `spec`, `collision.c3l` assembly lint, and per-part `collider(...)` export.
+- [MCP Server, Lint & Engine Integration](docs/mcp-and-engine.md) — 4-tool MCP API, `--root` sandbox, progressive `spec`, `collision.c3l` assembly lint, `EXT_mesh_gpu_instancing` export, and per-part `collider(...)` export.
 - [Standard Library Catalog (`std/`)](docs/std-library.md) — signatures, defaults, and examples for all 9 `std/` modules.
 
 ## License

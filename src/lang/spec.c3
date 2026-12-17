@@ -51,8 +51,9 @@ Double-precision Y-up watertight CCW meshes (default 1UV=1m UVs). Pipeable or di
   move(x,y,z) / rot(rx,ry,rz) / scale(s) / scale(sx,sy,sz)
   align(axis,min|center|max,val=0) / on(base,gap=0) / ground(y=0) / center(x=true,y=false,z=true)
   pivot(origin|center|base|(x,y,z)) / mirror(axis=x,keep=true,weld=true)
-  array(n,dx,dy,dz) / radial(n,r=0,axis=y) / merge(a,b,...) # preserves/backfills UVs
-  group(k=mesh|grp,...) / extras(k=v,...)
+  array(n,dx,dy,dz,instanced=false) / radial(n,r=0,axis=y,instanced=false) / merge(a,b,...) # preserves/backfills UVs
+  instances(target,transforms) / instance(target,pos=,rot=,scale=,color=) # (x,y,z) or {pos:,rot:,scale:,color:}
+  group(k=mesh|grp|inst,...) / extras(k=v,...)
 
 ## Topology, Regions & Garments
   extrude(faces,dist) / inset(faces,amount,depth=0) / bevel(edges,width,segs=1) # d=,amt=,w=
@@ -335,6 +336,7 @@ const String SPEC_EXPRESSIONS @local =
   Strings: "text", 'text' (\", \', \\, \n, \t, \r)
   Tuples:  (a, b), (a, b, c), (a,) 1-tuple, () empty; (a) grouping
   Lists:   [a, b, c], [] | Comps: [expr for x in a if c1 for y in b if c2]
+  Records: {k: v, "key": v}, {} (access r.k or r["key"])
 
 ## Precedence (lowest to highest)
   1. Ternary:   cond ? a : b (right) | 2. Pipe: a | b (left, multiline '|')

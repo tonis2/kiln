@@ -2166,18 +2166,18 @@ fn Value? EvalCtx.apply_anim_binding(&self, Program* prog, Expr e, Value* target
 
 	bool has_node = def.has_node_tracks();
 	bool has_mat = def.has_material_tracks();
-	if (target.kind == MESH || target.kind == GROUP)
+	if (target.kind == MESH || target.kind == GROUP || target.kind == INSTANCES)
 	{
 		if (!has_node)
 		{
-			self.set_error(e.line, e.col, "anim(): animation has only material tracks and cannot be attached to a mesh or group (attach it to a material instead)");
+			self.set_error(e.line, e.col, "anim(): animation has only material tracks and cannot be attached to a mesh, group, or instance set (attach it to a material instead)");
 			return EVAL_ERROR~;
 		}
 		if (has_mat)
 		{
-			String msg = target.kind == GROUP
-				? "animation attached to group contains material tracks that will be ignored (attach material animations to a material instead)"
-				: "animation attached to mesh also contains material tracks (prefer attaching material animations directly to the material)";
+			String msg = "animation attached to mesh also contains material tracks (prefer attaching material animations directly to the material)";
+			if (target.kind == GROUP) msg = "animation attached to group contains material tracks that will be ignored (attach material animations to a material instead)";
+			if (target.kind == INSTANCES) msg = "animation attached to instance set contains material tracks that will be ignored (attach material animations to a material instead)";
 			self.res.warnings.push(string::format(self.ev.allocator, "%s", msg));
 		}
 	}
@@ -2267,6 +2267,9 @@ fn Value? EvalCtx.apply_anim_binding(&self, Program* prog, Expr e, Value* target
 		case GROUP:
 			target.group.add_anim(binding);
 			binding = {};
+		case INSTANCES:
+			target.inst_set.add_anim(binding);
+			binding = {};
 		case MATERIAL:
 			if (target.mat.name.len > 0 && @ok(self.ev.scene.find_material(target.mat.name)))
 			{
@@ -2296,9 +2299,9 @@ fn Value? EvalCtx.eval_anim_attach(&self, Program* prog, Expr e, CallArg[] args,
 {
 	if (piped != null)
 	{
-		if (piped.kind != MESH && piped.kind != GROUP && piped.kind != MATERIAL)
+		if (piped.kind != MESH && piped.kind != GROUP && piped.kind != MATERIAL && piped.kind != INSTANCES)
 		{
-			self.set_error(e.line, e.col, "anim() piped target must be a mesh, group, or material");
+			self.set_error(e.line, e.col, "anim() piped target must be a mesh, group, instance set, or material");
 			return EVAL_ERROR~;
 		}
 		Value target = *piped;
@@ -2314,15 +2317,15 @@ fn Value? EvalCtx.eval_anim_attach(&self, Program* prog, Expr e, CallArg[] args,
 	}
 	if (args[0].name.len > 0 && args[0].name != "target")
 	{
-		self.set_error(args[0].line, args[0].col, "anim() first argument must be the target (mesh, group, or material)");
+		self.set_error(args[0].line, args[0].col, "anim() first argument must be the target (mesh, group, instance set, or material)");
 		return EVAL_ERROR~;
 	}
 
 	Value target = self.eval_expr(prog, args[0].value)!;
 	defer target.free();
-	if (target.kind != MESH && target.kind != GROUP && target.kind != MATERIAL)
+	if (target.kind != MESH && target.kind != GROUP && target.kind != MATERIAL && target.kind != INSTANCES)
 	{
-		self.set_error(args[0].line, args[0].col, "anim() target must be a mesh, group, or material");
+		self.set_error(args[0].line, args[0].col, "anim() target must be a mesh, group, instance set, or material");
 		return EVAL_ERROR~;
 	}
 	return self.apply_anim_binding(prog, e, &target, args[1..]);

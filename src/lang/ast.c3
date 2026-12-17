@@ -62,6 +62,7 @@ enum ExprKind : char
 	INDEX,
 	FIELD,
 	BLOCK,
+	RECORD,
 }
 
 <* Discriminant for `Stmt` AST nodes. *>
@@ -75,10 +76,10 @@ enum StmtKind : char
 	EXPR,
 }
 
-<* One positional or keyword argument in a `CALL` expression. *>
+<* One positional/keyword argument in a `CALL` expression or field entry in a `RECORD` literal. *>
 struct CallArg
 {
-	<* Keyword name (borrowed from `Program.source`), or `""` when positional. *>
+	<* Keyword or field name (owned by `Program` via `source` or `owned_strings`), or `""` when positional. *>
 	String name;
 	<* Argument value expression. *>
 	ExprId value;
@@ -184,6 +185,12 @@ struct Expr
 			sz stmt_count;
 			ExprId result;
 		}
+		<* Payload when `kind == RECORD` (entries stored in `Program.call_args`). *>
+		struct record
+		{
+			sz field_start;
+			sz field_count;
+		}
 	}
 }
 
@@ -252,7 +259,7 @@ struct Program
 	List {Stmt} stmts;
 	<* Flat backing store for `TUPLE` and `LIST` element slices. *>
 	List {ExprId} expr_args;
-	<* Flat backing store for `CALL` argument slices. *>
+	<* Flat backing store for `CALL` argument and `RECORD` field slices. *>
 	List {CallArg} call_args;
 	<* Flat backing store for `DEF` parameter slices. *>
 	List {ParamDef} params;

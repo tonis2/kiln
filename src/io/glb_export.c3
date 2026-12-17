@@ -112,7 +112,7 @@ struct GlbExportOptions
 	List {String}* warnings_out;  // optional initialized list receiving owned warning strings allocated with `warnings_out.allocator`
 }
 
-<* Summary counts of geometry, colliders, and bytes written to a `.glb` file. *>
+<* Summary counts of geometry, instances, colliders, and bytes written to a `.glb` file. *>
 struct GlbExportStats
 {
 	sz nodes;            // glTF visual nodes emitted
@@ -121,11 +121,14 @@ struct GlbExportStats
 	sz materials;        // unique glTF materials emitted
 	sz vertices;         // compacted visual vertices emitted across all primitives
 	sz triangles;        // visual triangles emitted across all primitives
+	sz instances;        // logical GPU instance placements emitted across EXT_mesh_gpu_instancing nodes
 	sz colliders;        // KHR_physics_rigid_bodies colliders emitted
 	sz collider_meshes;  // collision-only glTF hull meshes emitted
 	sz animations;       // glTF animation clips emitted
 	sz bytes;            // `.glb` file size written to disk in bytes
 }
+
+const int MAX_PROTO_NESTING @private = 16;
 
 struct MatAnimFlags @private
 {
@@ -308,6 +311,44 @@ fn uint FlatBatchCache.resolve(
 	return gltf_mat;
 }
 
+struct EmittedProtoLeaf @private
+{
+	String name;
+	uint gltf_mesh;
+	List {uint} lod_meshes;
+	QuantizeTransform qt;
+	List {QuantizeTransform} lod_qts;
+	Vec3d pivot;
+	ColliderMode collider;
+	NodeExtras extras;
+	bool has_collider_tri;
+	TriMesh collider_tri;
+}
+
+fn void EmittedProtoLeaf.free(&self, Allocator allocator)
+{
+	if (self.name.len > 0) alloc::free(allocator, self.name);
+	self.lod_meshes.free();
+	self.lod_qts.free();
+	self.extras.free();
+	if (self.has_collider_tri) self.collider_tri.free();
+	*self = {};
+}
+
+struct EmittedProto @private
+{
+	bool built;
+	mesh::ProtoKind kind;
+	List {EmittedProtoLeaf} leaves;
+}
+
+fn void EmittedProto.free(&self, Allocator allocator)
+{
+	foreach (&leaf : self.leaves) leaf.free(allocator);
+	self.leaves.free();
+	*self = {};
+}
+
 struct GlbExportCtx @private
 {
 	Allocator allocator;
@@ -322,6 +363,7 @@ struct GlbExportCtx @private
 	TextureDedupCache dedup;
 	FlatBatchCache flat_batch;
 	GlbExportTracker tracker;
+	EmittedProto[] proto_cache;
 	GlbExportStats stats;
 }
 
@@ -356,6 +398,12 @@ fn void GlbExportCtx.init(
 		foreach (&slot : self.shared_mat_remap) *slot = -1;
 	}
 
+	sz proto_count = opts.baked != null ? opts.baked.prototypes.len() : scene.prototypes.len();
+	if (proto_count > 0)
+	{
+		self.proto_cache = alloc::new_array(allocator, EmittedProto, proto_count);
+	}
+
 	self.dedup.init(allocator);
 	self.flat_batch.init();
 	self.tracker.init(allocator, mat_count);
@@ -367,10 +415,53 @@ fn void GlbExportCtx.free(&self)
 	{
 		if (self.mat_remap.len > 0) alloc::free(self.allocator, self.mat_remap);
 		if (self.shared_mat_remap.len > 0) alloc::free(self.allocator, self.shared_mat_remap);
+		foreach (&ep : self.proto_cache) ep.free(self.allocator);
+		if (self.proto_cache.len > 0) alloc::free(self.allocator, self.proto_cache);
 		self.dedup.free();
 		self.tracker.free();
 	}
 	*self = {};
+}
+
+fn bool instance_has_node_binding(mesh::SceneInstanceSet* inst) @private
+{
+	if (inst == null) return false;
+	foreach (&b : inst.anims)
+	{
+		foreach (&tr : b.def.tracks)
+		{
+			if (tr.keys.len() == 0) continue;
+			if (tr.kind == NODE_TRANSLATION || tr.kind == NODE_ROTATION || tr.kind == NODE_SCALE)
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+fn void scan_inst_bindings_rec(
+	GlbExportCtx* ctx,
+	mesh::SceneGroup* grp,
+	String grp_path
+) @private => @pool()
+{
+	foreach (&c : grp.children)
+	{
+		String child_path = string::tformat("%s/%s", grp_path, c.name);
+		switch (c.kind)
+		{
+			case MESH:
+				break;
+			case GROUP:
+				if (c.group != null) scan_inst_bindings_rec(ctx, c.group, child_path);
+			case INSTANCES:
+				if (c.inst != null && instance_has_node_binding(c.inst))
+				{
+					ctx.tracker.anim_nodes[child_path] = true;
+				}
+		}
+	}
 }
 
 fn void pre_scan_animations(GlbExportCtx* ctx) @private
@@ -412,6 +503,18 @@ fn void pre_scan_animations(GlbExportCtx* ctx) @private
 					}
 			}
 		}
+	}
+
+	foreach (&ni : ctx.scene.instances)
+	{
+		if (instance_has_node_binding(&ni.inst))
+		{
+			ctx.tracker.anim_nodes[ni.name] = true;
+		}
+	}
+	foreach (&grp : ctx.scene.groups)
+	{
+		scan_inst_bindings_rec(ctx, &grp.group, grp.name);
 	}
 }
 
@@ -2018,6 +2121,8 @@ fn bool group_has_authored_colliders(mesh::SceneGroup* grp) @private
 				if (c.mesh.collider != NONE && c.mesh.verts.len() > 0 && c.mesh.faces.len() > 0) return true;
 			case GROUP:
 				if (c.group != null && group_has_authored_colliders(c.group)) return true;
+			case INSTANCES:
+				break;
 		}
 	}
 	return false;
@@ -2043,6 +2148,7 @@ fn bool baked_has_authored_colliders(tex::BakedScene* baked) @private
 {
 	foreach (&part : baked.parts)
 	{
+		if (part.is_proto_leaf) continue;
 		if (part.collider != NONE && part.tri.positions.len() > 0 && part.tri.indices.len() >= 3)
 		{
 			return true;
@@ -2077,6 +2183,8 @@ fn void append_group_combined_tri(TriMesh* combined, mesh::SceneGroup* grp, Mat4
 				foreach (idx : ptri.indices) combined.indices.push(idx + base_vert);
 			case GROUP:
 				if (c.group != null) append_group_combined_tri(combined, c.group, cur);
+			case INSTANCES:
+				break;
 		}
 	}
 }
@@ -2276,6 +2384,8 @@ fn void emit_group_world_colliders(
 				emit_child_collider(builder, parent_node, c.name, &tri, src.collider, stats);
 			case GROUP:
 				if (c.group != null) emit_group_world_colliders(builder, parent_node, c.group, cur, stats);
+			case INSTANCES:
+				break;
 		}
 	}
 }
@@ -2309,6 +2419,34 @@ fn TriMesh* baked_part_lod_tri(tex::BakedPart* part, sz level) @private @inline
 	return part.lods.get_ref(idx);
 }
 
+fn mesh::DecimateOptions make_lod_decimate_opts(double lod_ratio) @private @inline
+{
+	return {
+		.ratio = lod_ratio > 0.0 ? lod_ratio : tex::DEFAULT_LOD_RATIO,
+		.preserve_boundary = true,
+		.preserve_uv = true,
+		.preserve_materials = true,
+		.sharp_angle_deg = 35.0,
+		.relax_uv_seams = true,
+	};
+}
+
+fn void decimate_lod_step(PolyMesh* cur_poly, mesh::DecimateOptions dec_opts) @private
+{
+	if (try dec = mesh::op_decimate(cur_poly, dec_opts, mem))
+	{
+		if (dec.faces.len() > 0 && dec.verts.len() > 0)
+		{
+			cur_poly.free();
+			*cur_poly = dec;
+		}
+		else
+		{
+			dec.free();
+		}
+	}
+}
+
 fn void emit_unbaked_lods(
 	GlbExportCtx* ctx,
 	String base_name,
@@ -2322,30 +2460,11 @@ fn void emit_unbaked_lods(
 	PolyMesh cur_poly = work_mesh.clone(mem);
 	defer cur_poly.free();
 
-	double step_ratio = ctx.opts.lod_ratio > 0.0 ? ctx.opts.lod_ratio : tex::DEFAULT_LOD_RATIO;
-	mesh::DecimateOptions dec_opts = {
-		.ratio = step_ratio,
-		.preserve_boundary = true,
-		.preserve_uv = true,
-		.preserve_materials = true,
-		.sharp_angle_deg = 35.0,
-		.relax_uv_seams = true,
-	};
+	mesh::DecimateOptions dec_opts = make_lod_decimate_opts(ctx.opts.lod_ratio);
 
 	for (uint level = 1; level < ctx.opts.lods; level++)
 	{
-		if (try dec = mesh::op_decimate(&cur_poly, dec_opts, mem))
-		{
-			if (dec.faces.len() > 0 && dec.verts.len() > 0)
-			{
-				cur_poly.free();
-				cur_poly = dec;
-			}
-			else
-			{
-				dec.free();
-			}
-		}
+		decimate_lod_step(&cur_poly, dec_opts);
 
 		@pool()
 		{
@@ -2392,6 +2511,23 @@ fn uint create_anim_lod_parent(
 	return anim_parent;
 }
 
+fn bool baked_instance_set_has_geometry(tex::BakedScene* baked, tex::BakedInstanceSet* bi) @private
+{
+	if (baked == null || bi == null || bi.transforms.len() == 0) return false;
+	if (bi.proto_idx < 0 || bi.proto_idx >= baked.prototypes.len()) return false;
+	tex::BakedPrototype* bp = baked.prototypes.get_ref(bi.proto_idx);
+	foreach (&leaf : bp.leaves)
+	{
+		if (leaf.part_idx < 0 || leaf.part_idx >= baked.parts.len()) continue;
+		tex::BakedPart* part = baked.parts.get_ref(leaf.part_idx);
+		if (part.tri.positions.len() > 0 && math::min(part.tri.tri_materials.len(), part.tri.indices.len() / 3) > 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 fn bool baked_group_has_parts(tex::BakedScene* baked, tex::BakedGroup* grp) @private
 {
 	if (baked == null || grp == null) return false;
@@ -2407,6 +2543,11 @@ fn bool baked_group_has_parts(tex::BakedScene* baked, tex::BakedGroup* grp) @pri
 				}
 			case GROUP:
 				if (c.group != null && baked_group_has_parts(baked, c.group)) return true;
+			case INSTANCES:
+				if (c.inst_idx >= 0 && c.inst_idx < baked.instances.len())
+				{
+					if (baked_instance_set_has_geometry(baked, baked.instances.get_ref(c.inst_idx))) return true;
+				}
 		}
 	}
 	return false;
@@ -2597,7 +2738,890 @@ fn bool emit_scene_part(GlbExportCtx* ctx, sz part_idx, ScenePart* part) @privat
 	return emit_unbaked_mesh_node(ctx, part_idx, part.name, &part.mesh);
 }
 
-fn bool emit_unbaked_group(
+struct EmittedInstAttrs @private
+{
+	WriteAttribute[4] attrs;
+	sz count;
+}
+
+struct CachedInstAttrKey @private
+{
+	Vec3d pivot;
+	QuantizeTransform qt;
+	EmittedInstAttrs attrs;
+}
+
+// Per Khronos EXT_mesh_gpu_instancing, instance attribute bufferViews omit `"target"` (`target = -1`).
+fn uint add_instance_vec3(GltfBuilder* builder, Vec3[] data) @private
+{
+	sz offset = builder.begin_view();
+	foreach (v : data)
+	{
+		builder.append_f32(v.x);
+		builder.append_f32(v.y);
+		builder.append_f32(v.z);
+	}
+	return builder.add_accessor(builder.end_view(offset), DataType.FLOAT, AccessorType.VEC3, (uint)data.len);
+}
+
+fn uint add_instance_vec4(GltfBuilder* builder, Vec4[] data) @private
+{
+	sz offset = builder.begin_view();
+	foreach (v : data)
+	{
+		builder.append_f32(v.x);
+		builder.append_f32(v.y);
+		builder.append_f32(v.z);
+		builder.append_f32(v.w);
+	}
+	return builder.add_accessor(builder.end_view(offset), DataType.FLOAT, AccessorType.VEC4, (uint)data.len);
+}
+
+fn EmittedInstAttrs emit_instance_attributes(
+	GltfBuilder* builder,
+	InstanceTransform[] transforms,
+	Vec3d pivot,
+	QuantizeTransform qt
+) @private => @pool()
+{
+	Vec3d center = pivot + (qt.enabled ? kmath::vec3f_to_d(qt.center) : (Vec3d){ 0.0, 0.0, 0.0 });
+	Vec3d qscale = qt.enabled ? kmath::vec3f_to_d(qt.scale) : (Vec3d){ 1.0, 1.0, 1.0 };
+
+	Vec3[] translations = alloc::new_array(tmem, Vec3, transforms.len);
+	bool has_rot = false;
+	bool has_scale = false;
+	bool has_color = false;
+
+	foreach (i, &tr : transforms)
+	{
+		Vec4d r = kmath::quat_norm(tr.rotation);
+		if (!has_rot && (math::abs(r.x) > 1e-6 || math::abs(r.y) > 1e-6 || math::abs(r.z) > 1e-6
+			|| math::abs(math::abs(r.w) - 1.0) > 1e-6))
+		{
+			has_rot = true;
+		}
+		Vec3d scaled_center = { tr.scale.x * center.x, tr.scale.y * center.y, tr.scale.z * center.z };
+		Vec3d t_prime = tr.translation + kmath::quat_rotate_vec3d(r, scaled_center);
+		translations[i] = kmath::vec3d_to_f(t_prime);
+
+		Vec3d es = { tr.scale.x * qscale.x, tr.scale.y * qscale.y, tr.scale.z * qscale.z };
+		if (!has_scale && (math::abs(es.x - 1.0) > 1e-6 || math::abs(es.y - 1.0) > 1e-6 || math::abs(es.z - 1.0) > 1e-6))
+		{
+			has_scale = true;
+		}
+		if (tr.has_color) has_color = true;
+	}
+
+	EmittedInstAttrs out = {};
+	out.attrs[out.count++] = { .name = "TRANSLATION", .accessor = add_instance_vec3(builder, translations) };
+
+	if (has_rot)
+	{
+		Vec4[] rotations = alloc::new_array(tmem, Vec4, transforms.len);
+		foreach (i, &tr : transforms)
+		{
+			Vec4d r = kmath::quat_norm(tr.rotation);
+			rotations[i] = { (float)r.x, (float)r.y, (float)r.z, (float)r.w };
+		}
+		out.attrs[out.count++] = { .name = "ROTATION", .accessor = add_instance_vec4(builder, rotations) };
+	}
+
+	if (has_scale)
+	{
+		Vec3[] scales = alloc::new_array(tmem, Vec3, transforms.len);
+		foreach (i, &tr : transforms)
+		{
+			scales[i] = {
+				(float)(tr.scale.x * qscale.x),
+				(float)(tr.scale.y * qscale.y),
+				(float)(tr.scale.z * qscale.z),
+			};
+		}
+		out.attrs[out.count++] = { .name = "SCALE", .accessor = add_instance_vec3(builder, scales) };
+	}
+
+	if (has_color)
+	{
+		Vec4[] colors = alloc::new_array(tmem, Vec4, transforms.len);
+		foreach (i, &tr : transforms)
+		{
+			if (tr.has_color)
+			{
+				colors[i] = {
+					kmath::srgb_to_linear(tr.color.x),
+					kmath::srgb_to_linear(tr.color.y),
+					kmath::srgb_to_linear(tr.color.z),
+					math::clamp(tr.color.w, 0.0f, 1.0f),
+				};
+			}
+			else
+			{
+				colors[i] = { 1.0f, 1.0f, 1.0f, 1.0f };
+			}
+		}
+		out.attrs[out.count++] = { .name = "_COLOR_0", .accessor = add_instance_vec4(builder, colors) };
+	}
+
+	return out;
+}
+
+fn bool vec3d_exact_eq(Vec3d a, Vec3d b) @private @inline
+{
+	return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+fn bool qt_exact_eq(QuantizeTransform a, QuantizeTransform b) @private @inline
+{
+	if (a.enabled != b.enabled) return false;
+	if (!a.enabled) return true;
+	return a.center.x == b.center.x && a.center.y == b.center.y && a.center.z == b.center.z
+		&& a.scale.x == b.scale.x && a.scale.y == b.scale.y && a.scale.z == b.scale.z;
+}
+
+fn EmittedInstAttrs resolve_cached_inst_attrs(
+	GltfBuilder* builder,
+	List {CachedInstAttrKey}* cache,
+	InstanceTransform[] transforms,
+	Vec3d pivot,
+	QuantizeTransform qt
+) @private
+{
+	foreach (&entry : *cache)
+	{
+		if (vec3d_exact_eq(entry.pivot, pivot) && qt_exact_eq(entry.qt, qt))
+		{
+			return entry.attrs;
+		}
+	}
+	EmittedInstAttrs fresh = emit_instance_attributes(builder, transforms, pivot, qt);
+	cache.push({ .pivot = pivot, .qt = qt, .attrs = fresh });
+	return fresh;
+}
+
+fn void mat4d_decompose_trs(Mat4d mat, Vec3d* out_t, Vec4d* out_q, Vec3d* out_s) @private
+{
+	*out_t = { mat.m[12], mat.m[13], mat.m[14] };
+	Vec3d c0 = { mat.m[0], mat.m[1], mat.m[2] };
+	Vec3d c1 = { mat.m[4], mat.m[5], mat.m[6] };
+	Vec3d c2 = { mat.m[8], mat.m[9], mat.m[10] };
+
+	double sx = math::sqrt(c0.dot(c0));
+	double sy = math::sqrt(c1.dot(c1));
+	double sz_val = math::sqrt(c2.dot(c2));
+	if (mat.det3() < 0.0)
+	{
+		sx = -sx;
+		c0 = -c0;
+	}
+	*out_s = { sx, sy, sz_val };
+
+	Vec3d ux = math::abs(sx) > 1e-12 ? c0 / sx : (Vec3d){ 1.0, 0.0, 0.0 };
+	Vec3d uy = math::abs(sy) > 1e-12 ? c1 / sy : (Vec3d){ 0.0, 1.0, 0.0 };
+	Vec3d uz = math::abs(sz_val) > 1e-12 ? c2 / sz_val : (Vec3d){ 0.0, 0.0, 1.0 };
+
+	double r00 = ux.x;
+	double r10 = ux.y;
+	double r20 = ux.z;
+	double r01 = uy.x;
+	double r11 = uy.y;
+	double r21 = uy.z;
+	double r02 = uz.x;
+	double r12 = uz.y;
+	double r22 = uz.z;
+
+	double trace = r00 + r11 + r22;
+	double qx;
+	double qy;
+	double qz;
+	double qw;
+	if (trace > 0.0)
+	{
+		double s = 2.0 * math::sqrt(math::max(trace + 1.0, 0.0));
+		if (s <= 1e-12)
+		{
+			*out_q = kmath::quat_identity();
+			return;
+		}
+		qw = 0.25 * s;
+		qx = (r21 - r12) / s;
+		qy = (r02 - r20) / s;
+		qz = (r10 - r01) / s;
+	}
+	else if (r00 > r11 && r00 > r22)
+	{
+		double s = 2.0 * math::sqrt(math::max(1.0 + r00 - r11 - r22, 0.0));
+		if (s <= 1e-12)
+		{
+			*out_q = kmath::quat_identity();
+			return;
+		}
+		qw = (r21 - r12) / s;
+		qx = 0.25 * s;
+		qy = (r01 + r10) / s;
+		qz = (r02 + r20) / s;
+	}
+	else if (r11 > r22)
+	{
+		double s = 2.0 * math::sqrt(math::max(1.0 + r11 - r00 - r22, 0.0));
+		if (s <= 1e-12)
+		{
+			*out_q = kmath::quat_identity();
+			return;
+		}
+		qw = (r02 - r20) / s;
+		qx = (r01 + r10) / s;
+		qy = 0.25 * s;
+		qz = (r12 + r21) / s;
+	}
+	else
+	{
+		double s = 2.0 * math::sqrt(math::max(1.0 + r22 - r00 - r11, 0.0));
+		if (s <= 1e-12)
+		{
+			*out_q = kmath::quat_identity();
+			return;
+		}
+		qw = (r10 - r01) / s;
+		qx = (r02 + r20) / s;
+		qy = (r12 + r21) / s;
+		qz = 0.25 * s;
+	}
+	*out_q = kmath::quat_norm({ qx, qy, qz, qw });
+}
+
+fn void copy_collider_tri(TriMesh* dst, TriMesh* src, Allocator allocator) @private
+{
+	dst.init(allocator);
+	dst.positions.push_all(src.positions.array_view());
+	dst.indices.push_all(src.indices.array_view());
+}
+
+fn EmittedProtoLeaf make_emitted_proto_leaf(
+	GlbExportCtx* ctx,
+	String leaf_rel,
+	uint gltf_mesh,
+	QuantizeTransform qt0,
+	Vec3d pivot,
+	ColliderMode collider,
+	mesh::NodeExtras* extras,
+	TriMesh* lod0_tri
+) @private
+{
+	EmittedProtoLeaf leaf = {
+		.name = leaf_rel.len > 0 ? leaf_rel.copy(ctx.allocator) : "",
+		.gltf_mesh = gltf_mesh,
+		.qt = qt0,
+		.pivot = pivot,
+		.collider = collider,
+	};
+	leaf.lod_meshes.init(ctx.allocator);
+	leaf.lod_qts.init(ctx.allocator);
+	if (extras != null && !extras.is_empty())
+	{
+		leaf.extras = extras.clone(ctx.allocator);
+	}
+	if (resolve_collider_mode(ctx.opts.collider_mode, collider) != NONE)
+	{
+		copy_collider_tri(&leaf.collider_tri, lod0_tri, ctx.allocator);
+		leaf.has_collider_tri = true;
+	}
+	return leaf;
+}
+
+fn void? emit_unbaked_proto_leaf(
+	GlbExportCtx* ctx,
+	String mesh_label,
+	String leaf_rel,
+	PolyMesh* work_mesh,
+	List {EmittedProtoLeaf}* out_leaves
+) @private => @pool()
+{
+	if (work_mesh == null || work_mesh.is_empty()) return;
+
+	PolyMesh wuv_copy;
+	bool cloned = false;
+	defer if (cloned) wuv_copy.free();
+	PolyMesh* eff_mesh = work_mesh;
+	if (tex::mesh_has_world_uv_material(ctx.scene, work_mesh))
+	{
+		wuv_copy = work_mesh.clone(mem);
+		cloned = true;
+		tex::apply_world_uv_to_mesh(ctx.scene, &wuv_copy);
+		eff_mesh = &wuv_copy;
+	}
+
+	TriMesh lod0_tri = eff_mesh.triangulate(tmem);
+	sz tri_count = math::min(lod0_tri.tri_materials.len(), lod0_tri.indices.len() / 3);
+	if (lod0_tri.positions.len() == 0 || tri_count == 0) return;
+
+	QuantizeTransform qt0 = ctx.opts.quantize
+		? compute_tri_quantize_transform(&lod0_tri, { 0, 0, 0 })
+		: (QuantizeTransform){};
+	String lod0_name = ctx.opts.lods > 1
+		? string::tformat("%s_LOD0", mesh_label)
+		: mesh_label;
+	uint gltf_mesh = ctx.builder.add_mesh(lod0_name);
+	sz emitted = emit_tri_primitives(ctx, gltf_mesh, &lod0_tri, { 0, 0, 0 }, null, false, qt0)!;
+	if (emitted == 0) return;
+	ctx.stats.meshes++;
+
+	EmittedProtoLeaf leaf = make_emitted_proto_leaf(
+		ctx, leaf_rel, gltf_mesh, qt0, eff_mesh.pivot, eff_mesh.collider, &eff_mesh.extras, &lod0_tri);
+	defer catch leaf.free(ctx.allocator);
+
+	if (ctx.opts.lods > 1)
+	{
+		PolyMesh cur_poly = eff_mesh.clone(mem);
+		defer cur_poly.free();
+
+		mesh::DecimateOptions dec_opts = make_lod_decimate_opts(ctx.opts.lod_ratio);
+
+		for (uint level = 1; level < ctx.opts.lods; level++)
+		{
+			decimate_lod_step(&cur_poly, dec_opts);
+
+			@pool()
+			{
+				TriMesh lod_tri = cur_poly.triangulate(tmem);
+				sz lod_tris = math::min(lod_tri.tri_materials.len(), lod_tri.indices.len() / 3);
+				if (lod_tri.positions.len() > 0 && lod_tris > 0)
+				{
+					QuantizeTransform lod_qt = ctx.opts.quantize
+						? compute_tri_quantize_transform(&lod_tri, { 0, 0, 0 })
+						: (QuantizeTransform){};
+					String lod_name = string::tformat("%s_LOD%d", mesh_label, level);
+					uint lod_mesh = ctx.builder.add_mesh(lod_name);
+					sz lod_emitted = emit_tri_primitives(ctx, lod_mesh, &lod_tri, { 0, 0, 0 }, null, false, lod_qt)!;
+					if (lod_emitted > 0)
+					{
+						ctx.stats.meshes++;
+						leaf.lod_meshes.push(lod_mesh);
+						leaf.lod_qts.push(lod_qt);
+					}
+				}
+			};
+		}
+	}
+
+	out_leaves.push(leaf);
+}
+
+fn void? collect_unbaked_proto_group_leaves(
+	GlbExportCtx* ctx,
+	String proto_label,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform,
+	String rel_prefix,
+	int depth,
+	List {EmittedProtoLeaf}* out_leaves
+) @private => @pool()
+{
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		String child_rel = rel_prefix.len > 0 ? string::tformat("%s/%s", rel_prefix, c.name) : c.name;
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				PolyMesh work = c.mesh.clone(mem);
+				defer work.free();
+				if (!cur_xform.is_identity()) work.transform(cur_xform);
+				// Flatten every GROUP leaf into prototype space with zero pivot so sibling leaves share instance accessors.
+				work.pivot = { 0.0, 0.0, 0.0 };
+				String leaf_label = string::tformat("%s/%s", proto_label, child_rel);
+				emit_unbaked_proto_leaf(ctx, leaf_label, child_rel, &work, out_leaves)!;
+			case GROUP:
+				if (c.group != null)
+				{
+					collect_unbaked_proto_group_leaves(
+						ctx, proto_label, c.group, cur_xform, child_rel, depth, out_leaves)!;
+				}
+			case INSTANCES:
+				if (c.inst == null || c.inst.transforms.len() == 0 || depth >= MAX_PROTO_NESTING) continue;
+				mesh::ScenePrototype*? sub_res = ctx.scene.find_prototype(c.inst.proto_id);
+				if (catch sub_res) continue;
+				Mat4d set_xform = cur_xform.mul(c.inst.local_matrix());
+				foreach (ti, &tr : c.inst.transforms)
+				{
+					Mat4d inst_xform = set_xform.mul(tr.local_matrix());
+					String inst_rel = c.inst.transforms.len() == 1
+						? child_rel
+						: string::tformat("%s#%d", child_rel, ti);
+					switch (sub_res.kind)
+					{
+						case MESH:
+							if (sub_res.mesh.verts.len() == 0 || sub_res.mesh.faces.len() == 0) continue;
+							PolyMesh work = sub_res.mesh.clone(mem);
+							defer work.free();
+							if (!inst_xform.is_identity()) work.transform(inst_xform);
+							work.pivot = { 0.0, 0.0, 0.0 };
+							String leaf_label = string::tformat("%s/%s", proto_label, inst_rel);
+							emit_unbaked_proto_leaf(ctx, leaf_label, inst_rel, &work, out_leaves)!;
+						case GROUP:
+							collect_unbaked_proto_group_leaves(
+								ctx, proto_label, &sub_res.group, inst_xform, inst_rel, depth + 1, out_leaves)!;
+					}
+				}
+		}
+	}
+}
+
+fn EmittedProto*? ensure_unbaked_proto(GlbExportCtx* ctx, mesh::ProtoId proto_id) @private => @pool()
+{
+	if (proto_id == mesh::INVALID_PROTO || (sz)proto_id >= ctx.proto_cache.len) return null;
+	EmittedProto* ep = &ctx.proto_cache[(sz)proto_id];
+	if (ep.built) return ep;
+
+	mesh::ScenePrototype* src_proto = ctx.scene.prototypes.get_ref((sz)proto_id);
+	ep.built = true;
+	ep.kind = src_proto.kind;
+	ep.leaves.init(ctx.allocator);
+
+	String proto_label = src_proto.name.len > 0
+		? src_proto.name
+		: string::tformat("proto_%d", (uint)proto_id);
+
+	switch (src_proto.kind)
+	{
+		case MESH:
+			if (!src_proto.mesh.is_empty())
+			{
+				emit_unbaked_proto_leaf(ctx, proto_label, "", &src_proto.mesh, &ep.leaves)!;
+			}
+		case GROUP:
+			collect_unbaked_proto_group_leaves(
+				ctx, proto_label, &src_proto.group, kmath::mat4d_identity(), "", 0, &ep.leaves)!;
+	}
+	return ep;
+}
+
+fn EmittedProto*? ensure_baked_proto(GlbExportCtx* ctx, sz proto_idx) @private => @pool()
+{
+	tex::BakedScene* baked = ctx.opts.baked;
+	if (baked == null || proto_idx < 0 || proto_idx >= ctx.proto_cache.len) return null;
+	EmittedProto* ep = &ctx.proto_cache[proto_idx];
+	if (ep.built) return ep;
+
+	tex::BakedPrototype* bproto = baked.prototypes.get_ref(proto_idx);
+	ep.built = true;
+	ep.kind = bproto.kind;
+	ep.leaves.init(ctx.allocator);
+
+	bool multi_part = baked.parts.len() > 1;
+	foreach (&bleaf : bproto.leaves)
+	{
+		if (bleaf.part_idx < 0 || bleaf.part_idx >= baked.parts.len()) continue;
+		tex::BakedPart* bpart = baked.parts.get_ref(bleaf.part_idx);
+		sz tri_count = math::min(bpart.tri.tri_materials.len(), bpart.tri.indices.len() / 3);
+		if (bpart.tri.positions.len() == 0 || tri_count == 0) continue;
+
+		sz extra_lods = resolve_baked_extra_lods(bpart, ctx.opts.lods);
+		int[] baked_mat_remap = alloc::new_array(tmem, int, ctx.scene.materials.len());
+		foreach (&slot : baked_mat_remap) *slot = -1;
+
+		QuantizeTransform qt0 = ctx.opts.quantize
+			? compute_tri_quantize_transform(&bpart.tri, { 0, 0, 0 })
+			: (QuantizeTransform){};
+		String lod0_name = extra_lods > 0
+			? string::tformat("%s_LOD0", bpart.part_name)
+			: bpart.part_name;
+		uint gltf_mesh = ctx.builder.add_mesh(lod0_name);
+		sz emitted = emit_tri_primitives(
+			ctx, gltf_mesh, &bpart.tri, { 0, 0, 0 }, bpart, multi_part, qt0, baked_mat_remap: baked_mat_remap)!;
+		if (emitted == 0) continue;
+		ctx.stats.meshes++;
+
+		EmittedProtoLeaf leaf = make_emitted_proto_leaf(
+			ctx, bleaf.name, gltf_mesh, qt0, bpart.pivot, bpart.collider, &bpart.extras, &bpart.tri);
+		defer catch leaf.free(ctx.allocator);
+
+		for (sz li = 0; li < extra_lods; li++)
+		{
+			TriMesh* lod_tri = bpart.lods.get_ref(li);
+			sz lod_tris = math::min(lod_tri.tri_materials.len(), lod_tri.indices.len() / 3);
+			if (lod_tri.positions.len() == 0 || lod_tris == 0) continue;
+
+			QuantizeTransform lod_qt = ctx.opts.quantize
+				? compute_tri_quantize_transform(lod_tri, { 0, 0, 0 })
+				: (QuantizeTransform){};
+			String lod_name = string::tformat("%s_LOD%d", bpart.part_name, li + 1);
+			uint lod_mesh = ctx.builder.add_mesh(lod_name);
+			sz lod_emitted = emit_tri_primitives(
+				ctx, lod_mesh, lod_tri, { 0, 0, 0 }, bpart, multi_part, lod_qt, baked_mat_remap: baked_mat_remap)!;
+			if (lod_emitted > 0)
+			{
+				ctx.stats.meshes++;
+				leaf.lod_meshes.push(lod_mesh);
+				leaf.lod_qts.push(lod_qt);
+			}
+		}
+
+		ep.leaves.push(leaf);
+	}
+	return ep;
+}
+
+fn void attach_gltf_node(GltfBuilder* builder, uint node_idx, int parent_node) @private @inline
+{
+	if (parent_node >= 0)
+	{
+		builder.add_child((uint)parent_node, node_idx);
+	}
+	else
+	{
+		builder.add_root(node_idx);
+	}
+}
+
+fn bool emit_instance_set_common(
+	GlbExportCtx* ctx,
+	EmittedProto* ep,
+	String name,
+	String node_path,
+	Vec3d translation,
+	Vec4d rotation,
+	Vec3d scale,
+	mesh::NodeExtras* inst_extras,
+	InstanceTransform[] transforms,
+	int parent_node = -1,
+	String anim_leaf_name = ""
+) @private => @pool()
+{
+	if (ep == null || ep.leaves.len() == 0 || transforms.len == 0) return false;
+
+	GltfBuilder* builder = ctx.builder;
+	Vec3 tr_t = kmath::vec3d_to_f(translation);
+	Vec4d nr = kmath::quat_norm(rotation);
+	Quaternionf q_rot = { (float)nr.x, (float)nr.y, (float)nr.z, (float)nr.w };
+	Vec3 tr_s = kmath::vec3d_to_f(scale);
+
+	String eff_leaf = anim_leaf_name.len > 0 ? anim_leaf_name : name;
+	bool is_top_level = parent_node < 0 && eff_leaf == node_path;
+
+	List {CachedInstAttrKey} attr_cache;
+	attr_cache.tinit();
+
+	switch (ep.kind)
+	{
+		case MESH:
+			EmittedProtoLeaf* leaf = ep.leaves.get_ref(0);
+			sz lod_count = 1 + leaf.lod_meshes.len();
+
+			mesh::NodeExtras merged_extras;
+			mesh::NodeExtras* eff_extras = inst_extras;
+			if (!leaf.extras.is_empty())
+			{
+				if (inst_extras != null && !inst_extras.is_empty())
+				{
+					merged_extras = leaf.extras.clone(tmem);
+					merged_extras.merge_from(inst_extras);
+					eff_extras = &merged_extras;
+				}
+				else
+				{
+					eff_extras = &leaf.extras;
+				}
+			}
+			ColliderMode eff_col = resolve_collider_mode(ctx.opts.collider_mode, leaf.collider);
+
+			if (lod_count == 1)
+			{
+				uint node = builder.add_node(
+					name,
+					mesh: (int)leaf.gltf_mesh,
+					translation: tr_t,
+					rotation: q_rot,
+					scale: tr_s
+				);
+				attach_gltf_node(builder, node, parent_node);
+				apply_node_extras(builder, node, eff_extras);
+				EmittedInstAttrs iattrs = resolve_cached_inst_attrs(
+					builder, &attr_cache, transforms, leaf.pivot, leaf.qt);
+				builder.add_instancing(node, iattrs.attrs[0:iattrs.count]);
+				if (eff_col != NONE && leaf.has_collider_tri)
+				{
+					emit_watertight_node_collider(
+						builder, node, (int)leaf.gltf_mesh, name, &leaf.collider_tri, null,
+						eff_col, leaf.qt.enabled, &ctx.stats
+					);
+				}
+				ctx.tracker.record_node(node_path, eff_leaf, node, is_top_level: is_top_level);
+				ctx.stats.nodes++;
+			}
+			else
+			{
+				bool is_animated = ctx.tracker.is_node_animated(node_path, eff_leaf);
+				int lod_parent = parent_node;
+				Vec3 lod_t = tr_t;
+				Quaternionf lod_r = q_rot;
+				Vec3 lod_s = tr_s;
+				if (is_animated)
+				{
+					uint anim_parent = builder.add_node(
+						name, mesh: -1, translation: tr_t, rotation: q_rot, scale: tr_s);
+					attach_gltf_node(builder, anim_parent, parent_node);
+					apply_node_extras(builder, anim_parent, eff_extras);
+					ctx.tracker.record_node(node_path, eff_leaf, anim_parent, is_top_level: is_top_level);
+					ctx.stats.nodes++;
+					lod_parent = (int)anim_parent;
+					lod_t = { 0, 0, 0 };
+					lod_r = { 0, 0, 0, 1 };
+					lod_s = { 1, 1, 1 };
+				}
+
+				for (sz li = 0; li < lod_count; li++)
+				{
+					uint mesh_idx = li == 0 ? leaf.gltf_mesh : leaf.lod_meshes[li - 1];
+					QuantizeTransform lqt = li == 0 ? leaf.qt : leaf.lod_qts[li - 1];
+					String lod_name = string::tformat("%s_LOD%d", name, li);
+					uint lod_node = builder.add_node(
+						lod_name, mesh: (int)mesh_idx, translation: lod_t, rotation: lod_r, scale: lod_s);
+					attach_gltf_node(builder, lod_node, lod_parent);
+					EmittedInstAttrs iattrs = resolve_cached_inst_attrs(
+						builder, &attr_cache, transforms, leaf.pivot, lqt);
+					builder.add_instancing(lod_node, iattrs.attrs[0:iattrs.count]);
+					if (li == 0)
+					{
+						if (!is_animated)
+						{
+							apply_node_extras(builder, lod_node, eff_extras);
+							ctx.tracker.record_node(node_path, eff_leaf, lod_node, is_top_level: is_top_level);
+						}
+						if (eff_col != NONE && leaf.has_collider_tri)
+						{
+							emit_watertight_node_collider(
+								builder, lod_node, (int)mesh_idx, name, &leaf.collider_tri, null,
+								eff_col, lqt.enabled, &ctx.stats
+							);
+						}
+					}
+					ctx.stats.nodes++;
+				}
+			}
+
+		case GROUP:
+			uint inst_node = builder.add_node(
+				name, mesh: -1, translation: tr_t, rotation: q_rot, scale: tr_s);
+			attach_gltf_node(builder, inst_node, parent_node);
+			apply_node_extras(builder, inst_node, inst_extras);
+			ctx.tracker.record_node(node_path, eff_leaf, inst_node, is_top_level: is_top_level);
+			ctx.stats.nodes++;
+
+			foreach (&leaf : ep.leaves)
+			{
+				sz lod_count = 1 + leaf.lod_meshes.len();
+				ColliderMode eff_col = resolve_collider_mode(ctx.opts.collider_mode, leaf.collider);
+				for (sz li = 0; li < lod_count; li++)
+				{
+					uint mesh_idx = li == 0 ? leaf.gltf_mesh : leaf.lod_meshes[li - 1];
+					QuantizeTransform lqt = li == 0 ? leaf.qt : leaf.lod_qts[li - 1];
+					String child_name = lod_count == 1
+						? leaf.name
+						: string::tformat("%s_LOD%d", leaf.name, li);
+					uint leaf_node = builder.add_node(child_name, mesh: (int)mesh_idx);
+					builder.add_child(inst_node, leaf_node);
+					EmittedInstAttrs iattrs = resolve_cached_inst_attrs(
+						builder, &attr_cache, transforms, leaf.pivot, lqt);
+					builder.add_instancing(leaf_node, iattrs.attrs[0:iattrs.count]);
+					if (li == 0)
+					{
+						apply_node_extras(builder, leaf_node, &leaf.extras);
+						if (eff_col != NONE && leaf.has_collider_tri)
+						{
+							emit_watertight_node_collider(
+								builder, leaf_node, (int)mesh_idx, leaf.name, &leaf.collider_tri, null,
+								eff_col, lqt.enabled, &ctx.stats
+							);
+						}
+					}
+					ctx.stats.nodes++;
+				}
+			}
+	}
+
+	ctx.stats.instances += transforms.len;
+	return true;
+}
+
+fn bool? emit_unbaked_instance_set(
+	GlbExportCtx* ctx,
+	String name,
+	String node_path,
+	mesh::SceneInstanceSet* inst,
+	int parent_node = -1,
+	Mat4d ancestor_xform = kmath::mat4d_identity(),
+	String anim_leaf_name = ""
+) @private
+{
+	if (inst == null || inst.transforms.len() == 0) return false;
+	EmittedProto* ep = ensure_unbaked_proto(ctx, inst.proto_id)!;
+	if (ep == null || ep.leaves.len() == 0) return false;
+
+	Vec3d tr_t = inst.translation;
+	Vec4d tr_r = inst.rotation;
+	Vec3d tr_s = inst.scale;
+	if (!ancestor_xform.is_identity())
+	{
+		Mat4d combined = ancestor_xform.mul(inst.local_matrix());
+		mat4d_decompose_trs(combined, &tr_t, &tr_r, &tr_s);
+	}
+
+	return emit_instance_set_common(
+		ctx,
+		ep,
+		name,
+		node_path,
+		tr_t,
+		tr_r,
+		tr_s,
+		&inst.extras,
+		inst.transforms.array_view(),
+		parent_node: parent_node,
+		anim_leaf_name: anim_leaf_name
+	);
+}
+
+fn bool? emit_baked_instance_set_node(
+	GlbExportCtx* ctx,
+	tex::BakedInstanceSet* binst,
+	int parent_node = -1,
+	Mat4d ancestor_xform = kmath::mat4d_identity(),
+	String override_name = "",
+	String override_path = "",
+	String anim_leaf_name = ""
+) @private
+{
+	if (binst == null || binst.transforms.len() == 0) return false;
+	EmittedProto* ep = ensure_baked_proto(ctx, binst.proto_idx)!;
+	if (ep == null || ep.leaves.len() == 0) return false;
+
+	String name = override_name.len > 0 ? override_name : binst.name;
+	String node_path = override_path.len > 0
+		? override_path
+		: (binst.node_path.len > 0 ? binst.node_path : name);
+	Vec3d tr_t = binst.translation;
+	Vec4d tr_r = binst.rotation;
+	Vec3d tr_s = binst.scale;
+	if (!ancestor_xform.is_identity())
+	{
+		Mat4d local = kmath::mat4d_from_trs(binst.translation, binst.rotation, binst.scale);
+		Mat4d combined = ancestor_xform.mul(local);
+		mat4d_decompose_trs(combined, &tr_t, &tr_r, &tr_s);
+	}
+
+	return emit_instance_set_common(
+		ctx,
+		ep,
+		name,
+		node_path,
+		tr_t,
+		tr_r,
+		tr_s,
+		&binst.extras,
+		binst.transforms.array_view(),
+		parent_node: parent_node,
+		anim_leaf_name: anim_leaf_name
+	);
+}
+
+fn void? emit_unbaked_merged_group_instances(
+	GlbExportCtx* ctx,
+	String grp_path,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform,
+	sz* preserved_count
+) @private => @pool()
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		String child_path = string::tformat("%s/%s", grp_path, c.name);
+		switch (c.kind)
+		{
+			case MESH:
+				break;
+			case GROUP:
+				if (c.group != null)
+				{
+					emit_unbaked_merged_group_instances(ctx, child_path, c.group, cur, preserved_count)!;
+				}
+			case INSTANCES:
+				if (c.inst != null && emit_unbaked_instance_set(
+					ctx,
+					child_path,
+					child_path,
+					c.inst,
+					parent_node: -1,
+					ancestor_xform: cur,
+					anim_leaf_name: c.name
+				)!)
+				{
+					(*preserved_count)++;
+				}
+		}
+	}
+}
+
+fn void? emit_baked_merged_group_instances(
+	GlbExportCtx* ctx,
+	tex::BakedGroup* grp,
+	Mat4d parent_xform,
+	String parent_path,
+	sz* preserved_count
+) @private => @pool()
+{
+	tex::BakedScene* baked = ctx.opts.baked;
+	String grp_path = parent_path.len > 0
+		? string::tformat("%s/%s", parent_path, grp.name)
+		: (grp.node_path.len > 0 ? grp.node_path : grp.name);
+	Mat4d cur = parent_xform.mul(kmath::mat4d_from_trs(grp.translation, grp.rotation, grp.scale));
+	foreach (&c : grp.children)
+	{
+		String child_path = string::tformat("%s/%s", grp_path, c.name);
+		switch (c.kind)
+		{
+			case MESH:
+				break;
+			case GROUP:
+				if (c.group != null)
+				{
+					emit_baked_merged_group_instances(ctx, c.group, cur, grp_path, preserved_count)!;
+				}
+			case INSTANCES:
+				if (c.inst_idx >= 0 && c.inst_idx < baked.instances.len())
+				{
+					tex::BakedInstanceSet* binst = baked.instances.get_ref(c.inst_idx);
+					if (emit_baked_instance_set_node(
+						ctx,
+						binst,
+						parent_node: -1,
+						ancestor_xform: cur,
+						override_name: child_path,
+						override_path: child_path,
+						anim_leaf_name: c.name
+					)!)
+					{
+						(*preserved_count)++;
+					}
+				}
+		}
+	}
+}
+
+fn void emit_merge_preserved_warning(GlbExportCtx* ctx, sz preserved_count) @private => @pool()
+{
+	if (preserved_count <= 0) return;
+	push_export_warning(
+		ctx,
+		string::tformat(
+			"--merge preserved %d instanced node(s) as EXT_mesh_gpu_instancing instead of flattening them",
+			preserved_count
+		)
+	);
+}
+
+fn bool? emit_unbaked_group(
 	GlbExportCtx* ctx,
 	String name,
 	mesh::SceneGroup* grp,
@@ -2606,7 +3630,7 @@ fn bool emit_unbaked_group(
 	Mat4d parent_xform = kmath::mat4d_identity()
 ) @private => @pool()
 {
-	if (grp == null || !grp.has_geometry()) return false;
+	if (grp == null || !grp.has_geometry(ctx.scene)) return false;
 
 	GltfBuilder* builder = ctx.builder;
 	String grp_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, name) : name;
@@ -2640,7 +3664,20 @@ fn bool emit_unbaked_group(
 			case GROUP:
 				if (c.group != null)
 				{
-					emit_unbaked_group(ctx, c.name, c.group, (int)gnode, parent_path: grp_path, parent_xform: cur_xform);
+					emit_unbaked_group(ctx, c.name, c.group, (int)gnode, parent_path: grp_path, parent_xform: cur_xform)!;
+				}
+			case INSTANCES:
+				if (c.inst != null)
+				{
+					String child_path = string::tformat("%s/%s", grp_path, c.name);
+					emit_unbaked_instance_set(
+						ctx,
+						c.name,
+						child_path,
+						c.inst,
+						parent_node: (int)gnode,
+						anim_leaf_name: c.name
+					)!;
 				}
 		}
 	}
@@ -2761,6 +3798,8 @@ fn void append_group_to_merged_poly(
 				}
 			case GROUP:
 				if (c.group != null) append_group_to_merged_poly(merged_poly, scene, c.group, cur, cull_hidden);
+			case INSTANCES:
+				break;
 		}
 	}
 }
@@ -2804,11 +3843,13 @@ fn void append_group_to_merged_tri(
 				{
 					append_group_to_merged_tri(merged, scene, c.group, cur, cull_hidden, keep_uvs, keep_tangents);
 				}
+			case INSTANCES:
+				break;
 		}
 	}
 }
 
-fn bool emit_merged_scene(GlbExportCtx* ctx) @private
+fn bool? emit_merged_scene(GlbExportCtx* ctx) @private
 {
 	Mat4d ident = kmath::mat4d_identity();
 	PolyMesh merged_poly;
@@ -2850,14 +3891,21 @@ fn bool emit_merged_scene(GlbExportCtx* ctx) @private
 			if (grp.hidden) continue;
 			append_group_to_merged_poly(&merged_poly, ctx.scene, &grp.group, ident, ctx.opts.cull_hidden);
 		}
-		if (merged_poly.faces.len() == 0) return false;
-		if (tex::mesh_has_world_uv_material(ctx.scene, &merged_poly))
+		if (merged_poly.faces.len() > 0)
 		{
-			tex::apply_world_uv_to_mesh(ctx.scene, &merged_poly);
-		}
+			if (tex::mesh_has_world_uv_material(ctx.scene, &merged_poly))
+			{
+				tex::apply_world_uv_to_mesh(ctx.scene, &merged_poly);
+			}
 
-		lod0_tri = merged_poly.triangulate(mem);
-		has_lod0_tri = true;
+			lod0_tri = merged_poly.triangulate(mem);
+			has_lod0_tri = true;
+		}
+		else
+		{
+			merged_poly.free();
+			has_merged_poly = false;
+		}
 	}
 	else
 	{
@@ -2889,43 +3937,59 @@ fn bool emit_merged_scene(GlbExportCtx* ctx) @private
 		}
 	}
 
-	if (lod0_tri.tri_materials.len() == 0) return false;
-
-	TriMesh orig_combined;
-	bool has_orig_combined = false;
-	defer if (has_orig_combined) orig_combined.free();
-	if (ctx.opts.cull_hidden && ctx.opts.collider_mode != NONE)
+	if (has_lod0_tri && lod0_tri.tri_materials.len() > 0)
 	{
-		orig_combined = build_scene_combined_tri(ctx.scene, mem);
-		has_orig_combined = true;
+		TriMesh orig_combined;
+		bool has_orig_combined = false;
+		defer if (has_orig_combined) orig_combined.free();
+		if (ctx.opts.cull_hidden && ctx.opts.collider_mode != NONE)
+		{
+			orig_combined = build_scene_combined_tri(ctx.scene, mem);
+			has_orig_combined = true;
+		}
+
+		bool has_authored_colliders = (ctx.opts.collider_mode == NONE) && scene_has_authored_colliders(ctx.scene);
+
+		uint merged_node = 0;
+		bool ok = emit_tri_mesh(
+			ctx,
+			root_name,
+			&lod0_tri,
+			{ 0, 0, 0 },
+			null,
+			false,
+			ctx.opts.collider_mode,
+			out_node: &merged_node,
+			collider_tri: has_orig_combined ? &orig_combined : null,
+			has_external_colliders: has_authored_colliders
+		) ?? false;
+		if (ok)
+		{
+			if (ctx.opts.collider_mode == NONE)
+			{
+				emit_scene_world_colliders(ctx, merged_node);
+			}
+			if (has_merged_poly)
+			{
+				emit_unbaked_lods(ctx, "scene", &merged_poly, { 0, 0, 0 });
+			}
+		}
 	}
 
-	bool has_authored_colliders = (ctx.opts.collider_mode == NONE) && scene_has_authored_colliders(ctx.scene);
-
-	uint merged_node = 0;
-	bool ok = emit_tri_mesh(
-		ctx,
-		root_name,
-		&lod0_tri,
-		{ 0, 0, 0 },
-		null,
-		false,
-		ctx.opts.collider_mode,
-		out_node: &merged_node,
-		collider_tri: has_orig_combined ? &orig_combined : null,
-		has_external_colliders: has_authored_colliders
-	) ?? false;
-	if (!ok) return false;
-
-	if (ctx.opts.collider_mode == NONE)
+	sz preserved_inst = 0;
+	foreach (&ni : ctx.scene.instances)
 	{
-		emit_scene_world_colliders(ctx, merged_node);
+		if (ni.hidden) continue;
+		if (emit_unbaked_instance_set(ctx, ni.name, ni.name, &ni.inst)!) preserved_inst++;
 	}
-	if (has_merged_poly)
+	foreach (&grp : ctx.scene.groups)
 	{
-		emit_unbaked_lods(ctx, "scene", &merged_poly, { 0, 0, 0 });
+		if (grp.hidden) continue;
+		emit_unbaked_merged_group_instances(ctx, grp.name, &grp.group, ident, &preserved_inst)!;
 	}
-	return true;
+	if (preserved_inst > 0) emit_merge_preserved_warning(ctx, preserved_inst);
+
+	return ctx.stats.nodes > 0 && ctx.stats.meshes > 0;
 }
 
 fn bool? emit_baked_merged_level(
@@ -2946,6 +4010,7 @@ fn bool? emit_baked_merged_level(
 	Vec3 pmax = { 0.0f, 0.0f, 0.0f };
 	foreach (&part : baked.parts)
 	{
+		if (part.is_proto_leaf) continue;
 		Vec3 offset = kmath::vec3d_to_f(part.pivot);
 		extend_tri_bounds(baked_part_lod_tri(part, level), offset, &has_bounds, &pmin, &pmax);
 	}
@@ -2959,6 +4024,7 @@ fn bool? emit_baked_merged_level(
 	sz prims_before = ctx.stats.primitives;
 	foreach (pi, &part : baked.parts)
 	{
+		if (part.is_proto_leaf) continue;
 		Vec3 offset = kmath::vec3d_to_f(part.pivot);
 		int[] part_remap = all_baked_remaps[pi * mat_count : mat_count];
 		(void)emit_tri_primitives(
@@ -3020,6 +4086,7 @@ fn bool? emit_baked_merged_level(
 			defer combined.free();
 			foreach (&part : baked.parts)
 			{
+				if (part.is_proto_leaf) continue;
 				if (part.tri.positions.len() == 0 || part.tri.indices.len() < 3) continue;
 				uint base_vert = (uint)combined.positions.len();
 				Vec3 offset = kmath::vec3d_to_f(part.pivot);
@@ -3039,6 +4106,7 @@ fn bool? emit_baked_merged_level(
 	{
 		foreach (&part : baked.parts)
 		{
+			if (part.is_proto_leaf) continue;
 			emit_baked_part_world_collider(builder, node, part, &ctx.stats);
 		}
 	}
@@ -3093,6 +4161,20 @@ fn bool? emit_baked_group(
 				{
 					(void)emit_baked_group(ctx, c.group, (int)gnode, multi_part, parent_path: grp_path)!;
 				}
+			case INSTANCES:
+				if (c.inst_idx >= 0 && c.inst_idx < baked.instances.len())
+				{
+					tex::BakedInstanceSet* binst = baked.instances.get_ref(c.inst_idx);
+					String child_path = string::tformat("%s/%s", grp_path, c.name);
+					(void)emit_baked_instance_set_node(
+						ctx,
+						binst,
+						parent_node: (int)gnode,
+						override_name: c.name,
+						override_path: child_path,
+						anim_leaf_name: c.name
+					)!;
+				}
 		}
 	}
 	return true;
@@ -3141,30 +4223,59 @@ fn void? emit_baked_scene(GlbExportCtx* ctx) @private
 			}
 			return;
 		}
+		if (try iidx = baked.instance_map[ctx.opts.part_name])
+		{
+			tex::BakedInstanceSet* binst = baked.instances.get_ref(iidx);
+			if (!emit_baked_instance_set_node(ctx, binst)!)
+			{
+				return EXPORT_EMPTY_SCENE~;
+			}
+			return;
+		}
 		return EXPORT_PART_NOT_FOUND~;
 	}
 
 	if (ctx.opts.merge_all && !baked.merged)
 	{
+		bool has_non_proto_parts = false;
 		sz max_extra = 0;
 		foreach (&part : baked.parts)
 		{
+			if (part.is_proto_leaf) continue;
+			has_non_proto_parts = true;
 			sz pe = resolve_baked_extra_lods(part, ctx.opts.lods);
 			if (pe > max_extra) max_extra = pe;
 		}
 
-		sz mat_count = ctx.scene.materials.len();
-		int[] all_baked_remaps = alloc::new_array(mem, int, baked.parts.len() * mat_count);
-		defer alloc::free(mem, all_baked_remaps);
-		foreach (&slot : all_baked_remaps) *slot = -1;
-
-		for (sz level = 0; level <= max_extra; level++)
+		if (has_non_proto_parts)
 		{
-			bool ok = emit_baked_merged_level(
-				ctx, all_baked_remaps, mat_count, multi_part, use_scene_colliders, level, max_extra > 0
-			)!;
-			if (level == 0 && !ok) return EXPORT_EMPTY_SCENE~;
+			sz mat_count = ctx.scene.materials.len();
+			int[] all_baked_remaps = alloc::new_array(mem, int, baked.parts.len() * mat_count);
+			defer alloc::free(mem, all_baked_remaps);
+			foreach (&slot : all_baked_remaps) *slot = -1;
+
+			for (sz level = 0; level <= max_extra; level++)
+			{
+				bool ok = emit_baked_merged_level(
+					ctx, all_baked_remaps, mat_count, multi_part, use_scene_colliders, level, max_extra > 0
+				)!;
+				if (level == 0 && !ok) break;
+			}
 		}
+
+		sz preserved_inst = 0;
+		foreach (&binst : baked.instances)
+		{
+			if (binst.is_group_child) continue;
+			if (emit_baked_instance_set_node(ctx, binst)!) preserved_inst++;
+		}
+		Mat4d ident = kmath::mat4d_identity();
+		foreach (&grp : baked.groups)
+		{
+			emit_baked_merged_group_instances(ctx, grp, ident, "", &preserved_inst)!;
+		}
+		if (preserved_inst > 0) emit_merge_preserved_warning(ctx, preserved_inst);
+		if (ctx.stats.nodes == 0 || ctx.stats.meshes == 0) return EXPORT_EMPTY_SCENE~;
 		return;
 	}
 
@@ -3182,6 +4293,7 @@ fn void? emit_baked_scene(GlbExportCtx* ctx) @private
 
 		foreach (&part : baked.parts)
 		{
+			if (part.is_proto_leaf) continue;
 			uint merged_node = 0;
 			bool emitted = emit_baked_part_lods(
 				ctx,
@@ -3198,13 +4310,20 @@ fn void? emit_baked_scene(GlbExportCtx* ctx) @private
 				emit_scene_world_colliders(ctx, merged_node);
 			}
 		}
-		if (ctx.stats.nodes == 0) return EXPORT_EMPTY_SCENE~;
+		sz preserved_inst = 0;
+		foreach (&binst : baked.instances)
+		{
+			if (binst.is_group_child) continue;
+			if (emit_baked_instance_set_node(ctx, binst)!) preserved_inst++;
+		}
+		if (preserved_inst > 0) emit_merge_preserved_warning(ctx, preserved_inst);
+		if (ctx.stats.nodes == 0 || ctx.stats.meshes == 0) return EXPORT_EMPTY_SCENE~;
 		return;
 	}
 
 	foreach (&part : baked.parts)
 	{
-		if (part.is_group_child) continue;
+		if (part.is_group_child || part.is_proto_leaf) continue;
 		ColliderMode eff = resolve_collider_mode(ctx.opts.collider_mode, part.collider);
 		TriMesh orig_tri;
 		bool has_orig = false;
@@ -3222,6 +4341,11 @@ fn void? emit_baked_scene(GlbExportCtx* ctx) @private
 	foreach (&grp : baked.groups)
 	{
 		(void)emit_baked_group(ctx, grp, -1, multi_part)!;
+	}
+	foreach (&binst : baked.instances)
+	{
+		if (binst.is_group_child) continue;
+		(void)emit_baked_instance_set_node(ctx, binst)!;
 	}
 	if (ctx.stats.nodes == 0 || ctx.stats.meshes == 0) return EXPORT_EMPTY_SCENE~;
 }
@@ -3991,7 +5115,15 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 		else if (try gidx = scene.group_map[opts.part_name])
 		{
 			mesh::SceneNamedGroup* grp = scene.groups.get_ref(gidx);
-			if (!emit_unbaked_group(&ctx, grp.name, &grp.group, -1))
+			if (!emit_unbaked_group(&ctx, grp.name, &grp.group, -1)!)
+			{
+				return EXPORT_EMPTY_SCENE~;
+			}
+		}
+		else if (try iidx = scene.instance_map[opts.part_name])
+		{
+			mesh::SceneNamedInstanceSet* ni = scene.instances.get_ref(iidx);
+			if (!emit_unbaked_instance_set(&ctx, ni.name, ni.name, &ni.inst)!)
 			{
 				return EXPORT_EMPTY_SCENE~;
 			}
@@ -4003,7 +5135,7 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 	}
 	else if (opts.merge_all)
 	{
-		if (!emit_merged_scene(&ctx)) return EXPORT_EMPTY_SCENE~;
+		if (!emit_merged_scene(&ctx)!) return EXPORT_EMPTY_SCENE~;
 	}
 	else
 	{
@@ -4015,7 +5147,12 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 		foreach (&grp : scene.groups)
 		{
 			if (grp.hidden) continue;
-			emit_unbaked_group(&ctx, grp.name, &grp.group, -1);
+			(void)emit_unbaked_group(&ctx, grp.name, &grp.group, -1)!;
+		}
+		foreach (&ni : scene.instances)
+		{
+			if (ni.hidden) continue;
+			(void)emit_unbaked_instance_set(&ctx, ni.name, ni.name, &ni.inst)!;
 		}
 		if (ctx.stats.nodes == 0 || ctx.stats.meshes == 0) return EXPORT_EMPTY_SCENE~;
 	}

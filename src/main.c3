@@ -71,7 +71,10 @@ Colliders:
   none (default), box, sphere, capsule, convex (quickhull), mesh
 
 Textures:
-  png (default), ktx2 (ETC1S color + UASTC normal/ORM), uastc, etc1s`;
+  png (default), ktx2 (ETC1S color + UASTC normal/ORM), uastc, etc1s
+
+Options:
+  --merge  Merge non-instanced parts while preserving instanced nodes as EXT_mesh_gpu_instancing`;
 
 enum CliAction : char @local
 {
@@ -816,29 +819,22 @@ fn bool export_and_report_glb(mesh::Scene* scene, ScriptCmdOpts* opts, tex::Bake
 	{
 		io::eprintfn("warning: %s", w);
 	}
-	if (stats.colliders > 0)
+	@pool()
 	{
-		io::printfn(
-			"exported %s (%d nodes, %d meshes, %d tris, %d colliders, %d bytes)",
+		DString msg;
+		msg.tinit(128);
+		msg.appendf(
+			"exported %s (%d nodes, %d meshes, %d tris",
 			opts.out_path,
 			stats.nodes,
 			stats.meshes,
-			stats.triangles,
-			stats.colliders,
-			stats.bytes
+			stats.triangles
 		);
-	}
-	else
-	{
-		io::printfn(
-			"exported %s (%d nodes, %d meshes, %d tris, %d bytes)",
-			opts.out_path,
-			stats.nodes,
-			stats.meshes,
-			stats.triangles,
-			stats.bytes
-		);
-	}
+		if (stats.instances > 0) msg.appendf(", %d instances", stats.instances);
+		if (stats.colliders > 0) msg.appendf(", %d colliders", stats.colliders);
+		msg.appendf(", %d bytes)", stats.bytes);
+		io::printn(msg.str_view());
+	};
 	return true;
 }
 
@@ -915,7 +911,7 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode, String 
 
 	if (opts.part_name.len > 0 && !ev.scene.has_item(opts.part_name))
 	{
-		io::eprintfn("error: part or group '%s' not found in scene", opts.part_name);
+		io::eprintfn("error: part, group, or instance set '%s' not found in scene", opts.part_name);
 		return 1;
 	}
 
@@ -985,14 +981,21 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode, String 
 		{
 			if (!g.hidden) visible_groups++;
 		}
-		if (visible_groups > 0)
+		sz visible_instances = 0;
+		foreach (&ni : ev.scene.instances)
 		{
-			io::printfn("ok: %s (%d visible parts, %d visible groups, %d materials)", opts.input_path, visible, visible_groups, ev.scene.materials.len());
+			if (!ni.hidden) visible_instances++;
 		}
-		else
+		@pool()
 		{
-			io::printfn("ok: %s (%d visible parts, %d materials)", opts.input_path, visible, ev.scene.materials.len());
-		}
+			DString msg;
+			msg.tinit(128);
+			msg.appendf("ok: %s (%d visible parts", opts.input_path, visible);
+			if (visible_groups > 0) msg.appendf(", %d visible groups", visible_groups);
+			if (visible_instances > 0) msg.appendf(", %d visible instance sets", visible_instances);
+			msg.appendf(", %d materials)", ev.scene.materials.len());
+			io::printn(msg.str_view());
+		};
 	}
 
 	return 0;
@@ -1076,7 +1079,7 @@ fn int run_inspect_cmd(String[] sub_args, String argv0 = "") @local
 	{
 		if (!ev.scene.has_item(part_name))
 		{
-			io::eprintfn("error: part or group '%s' not found in scene", part_name);
+			io::eprintfn("error: part, group, or instance set '%s' not found in scene", part_name);
 			return 1;
 		}
 	}

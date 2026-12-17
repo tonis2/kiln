@@ -3,8 +3,8 @@
 
  Parses tokenized source directly into an arena-indexed `Program`. Supports
  multi-line pipe chains, newline-insensitive `(...)` / `[...]` groups,
- block-scoped `{ ... }` expressions, keyword arguments, tuples, and list
- comprehensions with optional `if` filters.
+ block-scoped `{ ... }` expressions, `{ key: value }` record literals,
+ keyword arguments, tuples, and list comprehensions with optional `if` filters.
 *>
 module kiln::lang;
 
@@ -874,6 +874,103 @@ fn ExprId? Parser.parse_block_expr(&self, bool allow_no_result = false)
 	});
 }
 
+fn bool Parser.is_record_literal(&self)
+{
+	// Skip newlines manually because `peek_at` only skips them when `nest_depth > 0`.
+	sz offset = 1;
+	while (self.peek_at(offset).kind == NEWLINE) offset++;
+
+	Token first = self.peek_at(offset);
+	if (first.kind == RBRACE) return true;
+	if (first.kind != IDENT && first.kind != KW_MATERIAL && first.kind != STRING) return false;
+
+	offset++;
+	while (self.peek_at(offset).kind == NEWLINE) offset++;
+	return self.peek_at(offset).kind == COLON;
+}
+
+fn ExprId? Parser.parse_record_expr(&self)
+{
+	Token open = self.current();
+	self.enter_group(); // consumes '{'
+
+	// Buffer fields locally so nested records/calls do not interleave into `prog.call_args`.
+	List {CallArg} tmp_fields;
+	tmp_fields.init(self.prog.allocator);
+	defer tmp_fields.free();
+
+	while (self.current().kind != RBRACE)
+	{
+		Token key_tok = self.current();
+		String key;
+		if (key_tok.kind == IDENT || key_tok.kind == KW_MATERIAL)
+		{
+			key = key_tok.lexeme;
+			self.advance();
+		}
+		else if (key_tok.kind == STRING)
+		{
+			key = self.decode_string_token(key_tok);
+			self.advance();
+			if (key.len == 0)
+			{
+				self.fail_at(key_tok, "Record key cannot be empty");
+				return PARSE_ERROR~;
+			}
+		}
+		else
+		{
+			self.fail_expected(key_tok, "Expected record field name or string key");
+			return PARSE_ERROR~;
+		}
+
+		foreach (existing : tmp_fields)
+		{
+			if (existing.name == key)
+			{
+				if (self.err_out != null)
+				{
+					self.err_out.clear();
+					self.err_out.appendf("%d:%d: Duplicate record key '%s'", key_tok.line, key_tok.col, key);
+				}
+				return PARSE_ERROR~;
+			}
+		}
+
+		self.expect(COLON, "Expected ':' after record key")!;
+		ExprId val = self.parse_expr()!;
+		tmp_fields.push({
+			.name = key,
+			.value = val,
+			.line = key_tok.line,
+			.col = key_tok.col,
+		});
+
+		if (self.current().kind == COMMA)
+		{
+			self.advance();
+		}
+		else
+		{
+			break;
+		}
+	}
+
+	self.leave_group(RBRACE, "Expected '}' after record fields")!;
+
+	sz field_start = self.prog.call_args.len();
+	if (tmp_fields.len() > 0) self.prog.call_args.push_all(tmp_fields.array_view());
+	return self.prog.add_expr({
+		.kind = RECORD,
+		.line = open.line,
+		.col = open.col,
+		.record = {
+			.field_start = field_start,
+			.field_count = tmp_fields.len(),
+		},
+	});
+}
+
 fn ExprId? Parser.parse_primary(&self)
 {
 	Token tok = self.current();
@@ -933,6 +1030,7 @@ fn ExprId? Parser.parse_primary(&self)
 		case LBRACKET:
 			return self.parse_list_or_comp();
 		case LBRACE:
+			if (self.is_record_literal()) return self.parse_record_expr();
 			return self.parse_block_expr();
 		default:
 			self.fail_expected(tok, "Expected expression");

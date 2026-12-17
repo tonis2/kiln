@@ -73,6 +73,24 @@ fn bool is_group_overloaded_op(String name) @local
 		case "rot":
 		case "scale":
 		case "ground":
+		case "array":
+		case "pattern_linear":
+		case "radial":
+		case "pattern_radial":
+			return true;
+		default:
+			return false;
+	}
+}
+
+fn bool is_instances_overloaded_op(String name) @local
+{
+	switch (name)
+	{
+		case "move":
+		case "rot":
+		case "scale":
+		case "ground":
 			return true;
 		default:
 			return false;
@@ -87,14 +105,16 @@ fn Value? EvalCtx.extract_mesh_sdf_or_group_target(
 	Value* piped,
 	bool allow_sdf,
 	bool allow_group,
-	CallArg[]* rest_out
+	CallArg[]* rest_out,
+	bool allow_instances = false
 )
 {
 	if (piped != null)
 	{
 		bool ok = piped.kind == MESH
 			|| (allow_sdf && piped.kind == SDF)
-			|| (allow_group && piped.kind == GROUP);
+			|| (allow_group && piped.kind == GROUP)
+			|| (allow_instances && piped.kind == INSTANCES);
 		if (!ok)
 		{
 			self.set_errorf(e.line, e.col, "'%s' cannot be applied to this target type", e.call.callee);
@@ -113,7 +133,8 @@ fn Value? EvalCtx.extract_mesh_sdf_or_group_target(
 	Value target = self.eval_expr(prog, args[0].value)!;
 	bool ok = target.kind == MESH
 		|| (allow_sdf && target.kind == SDF)
-		|| (allow_group && target.kind == GROUP);
+		|| (allow_group && target.kind == GROUP)
+		|| (allow_instances && target.kind == INSTANCES);
 	if (!ok)
 	{
 		target.free();
@@ -124,7 +145,25 @@ fn Value? EvalCtx.extract_mesh_sdf_or_group_target(
 	return target;
 }
 
-fn Value? EvalCtx.eval_group_overloaded_op(&self, Program* prog, Expr e, Value* target, CallArg[] rest)
+fn double? EvalCtx.parse_ground_y_arg(&self, Program* prog, Expr e, CallArg[] rest)
+{
+	if (rest.len > 1)
+	{
+		self.set_error(e.line, e.col, "ground() accepts at most 1 argument (y=0)");
+		return EVAL_ERROR~;
+	}
+	if (rest.len == 0) return 0.0;
+	if (rest[0].name.len > 0 && rest[0].name != "y")
+	{
+		self.set_errorf(rest[0].line, rest[0].col, "Unknown keyword argument '%s' for 'ground'", rest[0].name);
+		return EVAL_ERROR~;
+	}
+	Value v = self.eval_expr(prog, rest[0].value)!;
+	defer v.free();
+	return self.expect_num(&v, rest[0].line, rest[0].col, "ground y");
+}
+
+fn Value? EvalCtx.eval_group_overloaded_op(&self, Program* prog, Expr e, Value* target, CallArg[] rest, String target_hint = "")
 {
 	switch (e.call.callee)
 	{
@@ -154,31 +193,66 @@ fn Value? EvalCtx.eval_group_overloaded_op(&self, Program* prog, Expr e, Value* 
 			return out;
 
 		case "ground":
-			double y = 0.0;
-			if (rest.len > 1)
-			{
-				self.set_error(e.line, e.col, "ground() accepts at most 1 argument (y=0)");
-				return EVAL_ERROR~;
-			}
-			if (rest.len == 1)
-			{
-				if (rest[0].name.len > 0 && rest[0].name != "y")
-				{
-					self.set_errorf(rest[0].line, rest[0].col, "Unknown keyword argument '%s' for 'ground'", rest[0].name);
-					return EVAL_ERROR~;
-				}
-				Value v = self.eval_expr(prog, rest[0].value)!;
-				defer v.free();
-				y = self.expect_num(&v, rest[0].line, rest[0].col, "ground y")!;
-			}
-			Aabb3d box = target.group.aabb();
+			double y = self.parse_ground_y_arg(prog, e, rest)!;
+			Aabb3d box = target.group.aabb(kmath::mat4d_identity(), &self.ev.scene);
 			if (box.valid) target.group.move(0.0, y - box.min.y, 0.0);
 			Value out = *target;
 			*target = {};
 			return out;
 
+		case "array":
+		case "pattern_linear":
+			return self.eval_op_array(prog, e, target, rest, target_hint);
+
+		case "radial":
+		case "pattern_radial":
+			return self.eval_op_radial(prog, e, target, rest, target_hint);
+
 		default:
 			self.set_errorf(e.line, e.col, "'%s' does not support groups", e.call.callee);
+			return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_instances_overloaded_op(&self, Program* prog, Expr e, Value* target, CallArg[] rest)
+{
+	switch (e.call.callee)
+	{
+		case "move":
+			Vec3d d = self.parse_vec3_args(prog, rest, e.line, e.col, "move", 0.0)!;
+			target.inst_set.move(d.x, d.y, d.z);
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "rot":
+			Vec3d r = self.parse_vec3_args(prog, rest, e.line, e.col, "rot", 0.0)!;
+			target.inst_set.rot(r.x, r.y, r.z);
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "scale":
+			Vec3d s = self.parse_scale_args(prog, rest, e.line, e.col)!;
+			if (catch target.inst_set.apply_scale(s.x, s.y, s.z))
+			{
+				self.set_error(e.line, e.col, "scale() factors must be finite and non-zero");
+				return EVAL_ERROR~;
+			}
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "ground":
+			double y = self.parse_ground_y_arg(prog, e, rest)!;
+			Aabb3d box = target.inst_set.aabb(&self.ev.scene);
+			if (box.valid) target.inst_set.move(0.0, y - box.min.y, 0.0);
+			Value out = *target;
+			*target = {};
+			return out;
+
+		default:
+			self.set_errorf(e.line, e.col, "'%s' does not support instances", e.call.callee);
 			return EVAL_ERROR~;
 	}
 }
@@ -251,10 +325,16 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 	CallArg[] rest;
 	bool allow_sdf = is_sdf_overloaded_op(name);
 	bool allow_group = is_group_overloaded_op(name);
-	Value target;
-	if (allow_sdf || allow_group)
+	bool allow_inst = is_instances_overloaded_op(name);
+	String target_hint = "";
+	if (piped == null && args.len > 0 && args[0].name.len == 0)
 	{
-		target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, allow_sdf, allow_group, &rest)!;
+		target_hint = derive_ident_hint(prog, args[0].value);
+	}
+	Value target;
+	if (allow_sdf || allow_group || allow_inst)
+	{
+		target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, allow_sdf, allow_group, &rest, allow_inst)!;
 	}
 	else
 	{
@@ -268,7 +348,11 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 	}
 	if (target.kind == GROUP)
 	{
-		return self.eval_group_overloaded_op(prog, e, &target, rest);
+		return self.eval_group_overloaded_op(prog, e, &target, rest, target_hint);
+	}
+	if (target.kind == INSTANCES)
+	{
+		return self.eval_instances_overloaded_op(prog, e, &target, rest);
 	}
 
 	switch (name)
@@ -305,23 +389,7 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 			return self.eval_op_on(prog, e, &target, rest);
 
 		case "ground":
-			double y = 0.0;
-			if (rest.len > 1)
-			{
-				self.set_error(e.line, e.col, "ground() accepts at most 1 argument (y=0)");
-				return EVAL_ERROR~;
-			}
-			if (rest.len == 1)
-			{
-				if (rest[0].name.len > 0 && rest[0].name != "y")
-				{
-					self.set_errorf(rest[0].line, rest[0].col, "Unknown keyword argument '%s' for 'ground'", rest[0].name);
-					return EVAL_ERROR~;
-				}
-				Value v = self.eval_expr(prog, rest[0].value)!;
-				defer v.free();
-				y = self.expect_num(&v, rest[0].line, rest[0].col, "ground y")!;
-			}
+			double y = self.parse_ground_y_arg(prog, e, rest)!;
 			mesh::op_ground(target.mesh, y);
 			Value out = target;
 			target = {};
@@ -335,11 +403,11 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "array":
 		case "pattern_linear":
-			return self.eval_op_array(prog, e, &target, rest);
+			return self.eval_op_array(prog, e, &target, rest, target_hint);
 
 		case "radial":
 		case "pattern_radial":
-			return self.eval_op_radial(prog, e, &target, rest);
+			return self.eval_op_radial(prog, e, &target, rest, target_hint);
 
 		case "mat":
 			return self.eval_op_mat(prog, e, &target, rest);
@@ -836,13 +904,441 @@ fn Value? EvalCtx.eval_op_mirror(&self, Program* prog, Value* target, CallArg[] 
 	return val_mesh_from(mirrored, target, self.ev.allocator);
 }
 
-fn Value? EvalCtx.eval_op_array(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+fn String derive_ident_hint(Program* prog, ExprId eid) @local
+{
+	Expr ae = *prog.expr(eid);
+	if (ae.kind == IDENT && ae.name.len > 0)
+	{
+		return ae.name[0] == '_' ? (ae.name.len > 1 ? ae.name[1..] : "") : ae.name;
+	}
+	return "";
+}
+
+fn Vec4d quat_from_axis_angle_rad(Vec3d unit_axis, double rad) @local @inline
+{
+	double half = rad * 0.5;
+	Vec3d s = unit_axis * math::sin(half);
+	return kmath::quat_norm({ s.x, s.y, s.z, math::cos(half) });
+}
+
+fn ProtoId? EvalCtx.intern_instance_target(&self, Value* target, String hint_name, sz line, sz col)
+{
+	switch (target.kind)
+	{
+		case MESH:
+			if (self.ev.scene.prototypes.len() >= (sz)mesh::INVALID_PROTO)
+			{
+				self.set_error(line, col, "Scene prototype table is full");
+				return EVAL_ERROR~;
+			}
+			if (target.smooth_set && target.pivot_set)
+			{
+				return self.ev.scene.intern_mesh_prototype(target.mesh, hint_name);
+			}
+			PolyMesh prepared = target.mesh.clone(self.ev.allocator);
+			defer prepared.free();
+			self.apply_mesh_scene_defaults(&prepared, target.smooth_set, target.pivot_set);
+			return self.ev.scene.intern_mesh_prototype(&prepared, hint_name);
+
+		case GROUP:
+			if (self.ev.scene.prototypes.len() >= (sz)mesh::INVALID_PROTO)
+			{
+				self.set_error(line, col, "Scene prototype table is full");
+				return EVAL_ERROR~;
+			}
+			return self.ev.scene.intern_group_prototype(target.group, hint_name);
+
+		default:
+			self.set_error(line, col, "instances() target must be a mesh or group");
+			return EVAL_ERROR~;
+	}
+}
+
+fn Vec3d? EvalCtx.parse_instance_scale_value(&self, Value* v, sz line, sz col)
+{
+	if (v.kind == NUMBER)
+	{
+		double s = self.expect_num(v, line, col, "instance scale")!;
+		if (s == 0.0)
+		{
+			self.set_error(line, col, "instance scale must be finite and non-zero");
+			return EVAL_ERROR~;
+		}
+		return { s, s, s };
+	}
+	if (v.kind == TUPLE || v.kind == LIST)
+	{
+		Vec3d sv = self.expect_vec3(v, line, col, "instance scale")!;
+		if (sv.x == 0.0 || sv.y == 0.0 || sv.z == 0.0)
+		{
+			self.set_error(line, col, "instance scale must be finite and non-zero");
+			return EVAL_ERROR~;
+		}
+		return sv;
+	}
+	self.set_error(line, col, "instance scale must be a non-zero finite number or 3-tuple (sx, sy, sz)");
+	return EVAL_ERROR~;
+}
+
+fn void? EvalCtx.apply_instance_transform_field(
+	&self,
+	String key,
+	Value* val,
+	InstanceTransform* tr,
+	bool* has_pos,
+	bool* has_rot,
+	bool* has_scale,
+	bool* has_color,
+	sz line,
+	sz col,
+	String ctx_name)
+{
+	switch (key)
+	{
+		case "pos": case "position": case "t":
+			if (*has_pos)
+			{
+				self.set_errorf(line, col, "%s() received conflicting 'pos' argument", ctx_name);
+				return EVAL_ERROR~;
+			}
+			tr.translation = self.expect_vec3(val, line, col, "instance pos")!;
+			*has_pos = true;
+		case "rot": case "rotation": case "r":
+			if (*has_rot)
+			{
+				self.set_errorf(line, col, "%s() received multiple 'rot' arguments", ctx_name);
+				return EVAL_ERROR~;
+			}
+			Vec3d r = self.expect_vec3(val, line, col, "instance rot")!;
+			tr.rotation = kmath::quat_from_euler_deg(r);
+			*has_rot = true;
+		case "scale": case "s":
+			if (*has_scale)
+			{
+				self.set_errorf(line, col, "%s() received multiple 'scale' arguments", ctx_name);
+				return EVAL_ERROR~;
+			}
+			tr.scale = self.parse_instance_scale_value(val, line, col)!;
+			*has_scale = true;
+		case "color": case "tint": case "c":
+			if (*has_color)
+			{
+				self.set_errorf(line, col, "%s() received multiple 'color' arguments", ctx_name);
+				return EVAL_ERROR~;
+			}
+			tr.color = self.expect_color(val, line, col, "instance color")!;
+			tr.has_color = true;
+			*has_color = true;
+		default:
+			if (ctx_name == "instance")
+			{
+				self.set_errorf(line, col, "Unknown keyword argument '%s' for 'instance'", key);
+			}
+			else
+			{
+				self.set_errorf(line, col, "Unknown instance transform key '%s' (expected pos, rot, scale, or color)", key);
+			}
+			return EVAL_ERROR~;
+	}
+}
+
+fn InstanceTransform? EvalCtx.parse_instance_record(
+	&self,
+	Value* v,
+	sz line,
+	sz col,
+	bool* has_pos,
+	bool* has_rot,
+	bool* has_scale,
+	bool* has_color)
+{
+	InstanceTransform tr = mesh::instance_transform_identity();
+	if (v.fields != null)
+	{
+		foreach (&f : *v.fields)
+		{
+			self.apply_instance_transform_field(f.key, &f.val, &tr, has_pos, has_rot, has_scale, has_color, line, col, "instances")!;
+		}
+	}
+	return tr;
+}
+
+fn InstanceTransform? EvalCtx.parse_instance_transform_value(&self, Value* v, sz line, sz col)
+{
+	if (v.kind == TUPLE || v.kind == LIST)
+	{
+		InstanceTransform tr = mesh::instance_transform_identity();
+		tr.translation = self.expect_vec3(v, line, col, "instance position")!;
+		return tr;
+	}
+	if (v.kind == RECORD)
+	{
+		bool has_pos = false;
+		bool has_rot = false;
+		bool has_scale = false;
+		bool has_color = false;
+		return self.parse_instance_record(v, line, col, &has_pos, &has_rot, &has_scale, &has_color);
+	}
+	self.set_error(line, col, "Instance transform must be a (x, y, z) tuple/list or { pos:, rot:, scale:, color: } record");
+	return EVAL_ERROR~;
+}
+
+fn Value? EvalCtx.build_instance_set_from_list(
+	&self,
+	Value* target,
+	String hint_name,
+	Value* transforms_val,
+	sz line,
+	sz col,
+	sz tf_line,
+	sz tf_col)
+{
+	if (target.kind != MESH && target.kind != GROUP)
+	{
+		self.set_error(line, col, "instances() target must be a mesh or group");
+		return EVAL_ERROR~;
+	}
+	if (transforms_val.kind != LIST && transforms_val.kind != TUPLE)
+	{
+		self.set_error(tf_line, tf_col, "instances() transforms must be a list or tuple");
+		return EVAL_ERROR~;
+	}
+	sz n = transforms_val.elems != null ? transforms_val.elems.len() : 0;
+	if (n > mesh::MAX_INSTANCE_COUNT)
+	{
+		self.set_errorf(tf_line, tf_col, "instances() count %d exceeds maximum (%d)", n, mesh::MAX_INSTANCE_COUNT);
+		return EVAL_ERROR~;
+	}
+
+	SceneInstanceSet inst;
+	inst.init(self.ev.allocator);
+	defer catch inst.free();
+	inst.transforms.reserve(n);
+	if (transforms_val.elems != null)
+	{
+		foreach (&el : *transforms_val.elems)
+		{
+			inst.transforms.push(self.parse_instance_transform_value(el, tf_line, tf_col)!);
+		}
+	}
+	inst.proto_id = self.intern_instance_target(target, hint_name, line, col)!;
+	return val_instances(inst, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_instances(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	if (piped != null)
+	{
+		if (args.len != 1)
+		{
+			self.set_error(e.line, e.col, "instances() expects 1 argument (transforms) when piped");
+			return EVAL_ERROR~;
+		}
+		if (args[0].name.len > 0 && args[0].name != "transforms" && args[0].name != "at")
+		{
+			self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'instances'", args[0].name);
+			return EVAL_ERROR~;
+		}
+		Value tf_val = self.eval_expr(prog, args[0].value)!;
+		defer tf_val.free();
+		return self.build_instance_set_from_list(piped, "", &tf_val, e.line, e.col, args[0].line, args[0].col);
+	}
+
+	Value target_val;
+	defer target_val.free();
+	Value tf_val;
+	defer tf_val.free();
+	bool has_target = false;
+	bool has_tf = false;
+	String hint_name = "";
+	sz tf_line = e.line;
+	sz tf_col = e.col;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "target")
+		{
+			if (has_target)
+			{
+				self.set_error(arg.line, arg.col, "Multiple values for instances() target");
+				return EVAL_ERROR~;
+			}
+			hint_name = derive_ident_hint(prog, arg.value);
+			target_val = self.eval_expr(prog, arg.value)!;
+			has_target = true;
+		}
+		else if (arg.name == "transforms" || arg.name == "at")
+		{
+			if (has_tf)
+			{
+				self.set_error(arg.line, arg.col, "Multiple values for instances() transforms");
+				return EVAL_ERROR~;
+			}
+			tf_val = self.eval_expr(prog, arg.value)!;
+			tf_line = arg.line;
+			tf_col = arg.col;
+			has_tf = true;
+		}
+		else if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					if (has_target)
+					{
+						self.set_error(arg.line, arg.col, "Multiple values for instances() target");
+						return EVAL_ERROR~;
+					}
+					hint_name = derive_ident_hint(prog, arg.value);
+					target_val = self.eval_expr(prog, arg.value)!;
+					has_target = true;
+				case 1:
+					if (has_tf)
+					{
+						self.set_error(arg.line, arg.col, "Multiple values for instances() transforms");
+						return EVAL_ERROR~;
+					}
+					tf_val = self.eval_expr(prog, arg.value)!;
+					tf_line = arg.line;
+					tf_col = arg.col;
+					has_tf = true;
+				default:
+					self.set_error(arg.line, arg.col, "instances() expects 2 arguments (target, transforms)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'instances'", arg.name);
+			return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_target || !has_tf)
+	{
+		self.set_error(e.line, e.col, "instances() requires a target (mesh or group) and transforms list");
+		return EVAL_ERROR~;
+	}
+	return self.build_instance_set_from_list(&target_val, hint_name, &tf_val, e.line, e.col, tf_line, tf_col);
+}
+
+fn Value? EvalCtx.eval_op_instance(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	Value target_val;
+	defer target_val.free();
+	Value* target_ptr = null;
+	String hint_name = "";
+	sz skip_arg_idx = -1;
+
+	if (piped != null)
+	{
+		target_ptr = piped;
+	}
+	else
+	{
+		foreach (i, arg : args)
+		{
+			if (arg.name == "target")
+			{
+				skip_arg_idx = i;
+				hint_name = derive_ident_hint(prog, arg.value);
+				target_val = self.eval_expr(prog, arg.value)!;
+				target_ptr = &target_val;
+				break;
+			}
+		}
+		if (target_ptr == null)
+		{
+			if (args.len == 0 || args[0].name.len > 0)
+			{
+				self.set_error(e.line, e.col, "instance() requires a target mesh or group");
+				return EVAL_ERROR~;
+			}
+			skip_arg_idx = 0;
+			hint_name = derive_ident_hint(prog, args[0].value);
+			target_val = self.eval_expr(prog, args[0].value)!;
+			target_ptr = &target_val;
+		}
+	}
+
+	if (target_ptr.kind != MESH && target_ptr.kind != GROUP)
+	{
+		self.set_error(e.line, e.col, "instance() target must be a mesh or group");
+		return EVAL_ERROR~;
+	}
+
+	InstanceTransform tr = mesh::instance_transform_identity();
+	bool pos_was_record = false;
+	bool has_pos = false;
+	bool has_rot = false;
+	bool has_scale = false;
+	bool has_color = false;
+
+	sz pos_arg_idx = -1;
+	foreach (i, arg : args)
+	{
+		if (i == skip_arg_idx || arg.name.len > 0) continue;
+		if (pos_arg_idx >= 0)
+		{
+			self.set_error(arg.line, arg.col, "instance() accepts at most one positional transform ((x, y, z) or { ... })");
+			return EVAL_ERROR~;
+		}
+		pos_arg_idx = i;
+	}
+
+	if (pos_arg_idx >= 0)
+	{
+		CallArg pa = args[pos_arg_idx];
+		Value pv = self.eval_expr(prog, pa.value)!;
+		defer pv.free();
+		if (pv.kind == RECORD)
+		{
+			pos_was_record = true;
+			tr = self.parse_instance_record(&pv, pa.line, pa.col, &has_pos, &has_rot, &has_scale, &has_color)!;
+		}
+		else if (pv.kind == TUPLE || pv.kind == LIST)
+		{
+			tr.translation = self.expect_vec3(&pv, pa.line, pa.col, "instance position")!;
+			has_pos = true;
+		}
+		else
+		{
+			self.set_error(pa.line, pa.col, "instance() positional transform must be a (x, y, z) tuple/list or { pos:, rot:, scale:, color: } record");
+			return EVAL_ERROR~;
+		}
+	}
+
+	foreach (i, arg : args)
+	{
+		if (i == skip_arg_idx || i == pos_arg_idx) continue;
+		if (pos_was_record)
+		{
+			self.set_errorf(arg.line, arg.col, "instance() cannot mix a transform record with keyword argument '%s'", arg.name);
+			return EVAL_ERROR~;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		self.apply_instance_transform_field(arg.name, &v, &tr, &has_pos, &has_rot, &has_scale, &has_color, arg.line, arg.col, "instance")!;
+	}
+
+	ProtoId pid = self.intern_instance_target(target_ptr, hint_name, e.line, e.col)!;
+	SceneInstanceSet inst;
+	inst.init(self.ev.allocator, pid);
+	defer catch inst.free();
+	inst.transforms.push(tr);
+	return val_instances(inst, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_array(&self, Program* prog, Expr e, Value* target, CallArg[] args, String target_hint = "")
 {
 	int count = 0;
 	bool has_count = false;
 	Vec3d step = { 0, 0, 0 };
 	bool has_step = false;
 	bool step_was_tuple = false;
+	bool instanced = false;
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -901,6 +1397,7 @@ fn Value? EvalCtx.eval_op_array(&self, Program* prog, Expr e, Value* target, Cal
 				case "dx": case "x": step.x = self.expect_num(&v, arg.line, arg.col, "array dx")!; has_step = true;
 				case "dy": case "y": step.y = self.expect_num(&v, arg.line, arg.col, "array dy")!; has_step = true;
 				case "dz": case "z": step.z = self.expect_num(&v, arg.line, arg.col, "array dz")!; has_step = true;
+				case "instanced":    instanced = self.expect_bool(&v, arg.line, arg.col, "array instanced")!;
 				default:
 					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, e.call.callee);
 					return EVAL_ERROR~;
@@ -913,6 +1410,32 @@ fn Value? EvalCtx.eval_op_array(&self, Program* prog, Expr e, Value* target, Cal
 		self.set_errorf(e.line, e.col, "%s() requires count 'n' and step offset", e.call.callee);
 		return EVAL_ERROR~;
 	}
+	if (target.kind == GROUP && !instanced)
+	{
+		self.set_errorf(e.line, e.col, "%s() on a group requires instanced=true", e.call.callee);
+		return EVAL_ERROR~;
+	}
+
+	if (instanced)
+	{
+		if (count < 1 || count > mesh::MAX_INSTANCE_COUNT || !kmath::is_finite_vec3d(step))
+		{
+			self.set_errorf(e.line, e.col, "%s(instanced=true) count must be in 1..%d with finite step", e.call.callee, mesh::MAX_INSTANCE_COUNT);
+			return EVAL_ERROR~;
+		}
+		ProtoId pid = self.intern_instance_target(target, target_hint, e.line, e.col)!;
+		SceneInstanceSet inst;
+		inst.init(self.ev.allocator, pid);
+		defer catch inst.free();
+		inst.transforms.reserve((sz)count);
+		for (int i = 0; i < count; i++)
+		{
+			InstanceTransform tr = mesh::instance_transform_identity();
+			tr.translation = step * (double)i;
+			inst.transforms.push(tr);
+		}
+		return val_instances(inst, self.ev.allocator);
+	}
 
 	PolyMesh? arrayed = mesh::op_array(target.mesh, count, step, self.ev.allocator);
 	if (catch arrayed)
@@ -923,12 +1446,13 @@ fn Value? EvalCtx.eval_op_array(&self, Program* prog, Expr e, Value* target, Cal
 	return val_mesh_from(arrayed, target, self.ev.allocator);
 }
 
-fn Value? EvalCtx.eval_op_radial(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+fn Value? EvalCtx.eval_op_radial(&self, Program* prog, Expr e, Value* target, CallArg[] args, String target_hint = "")
 {
 	int count = 0;
 	bool has_count = false;
 	double radius = 0.0;
 	Axis axis = Y;
+	bool instanced = false;
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -959,6 +1483,7 @@ fn Value? EvalCtx.eval_op_radial(&self, Program* prog, Expr e, Value* target, Ca
 			{
 				case "n": case "count":  count = self.expect_int(&v, arg.line, arg.col, "radial count")!; has_count = true;
 				case "r": case "radius": radius = self.expect_num(&v, arg.line, arg.col, "radial radius")!;
+				case "instanced":        instanced = self.expect_bool(&v, arg.line, arg.col, "radial instanced")!;
 				default:
 					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, e.call.callee);
 					return EVAL_ERROR~;
@@ -970,6 +1495,44 @@ fn Value? EvalCtx.eval_op_radial(&self, Program* prog, Expr e, Value* target, Ca
 	{
 		self.set_errorf(e.line, e.col, "%s() requires count 'n'", e.call.callee);
 		return EVAL_ERROR~;
+	}
+	if (target.kind == GROUP && !instanced)
+	{
+		self.set_errorf(e.line, e.col, "%s() on a group requires instanced=true", e.call.callee);
+		return EVAL_ERROR~;
+	}
+
+	if (instanced)
+	{
+		if (count < 1 || count > mesh::MAX_INSTANCE_COUNT || !math::is_finite(radius))
+		{
+			self.set_errorf(e.line, e.col, "%s(instanced=true) count must be in 1..%d with finite radius", e.call.callee, mesh::MAX_INSTANCE_COUNT);
+			return EVAL_ERROR~;
+		}
+		ProtoId pid = self.intern_instance_target(target, target_hint, e.line, e.col)!;
+		SceneInstanceSet inst;
+		inst.init(self.ev.allocator, pid);
+		defer catch inst.free();
+		inst.transforms.reserve((sz)count);
+
+		Vec3d radial_offset;
+		switch (axis)
+		{
+			case X: radial_offset = { 0.0, radius, 0.0 };
+			case Y: radial_offset = { radius, 0.0, 0.0 };
+			case Z: radial_offset = { radius, 0.0, 0.0 };
+		}
+		Vec3d axis_vec = axis_to_vec3d(axis);
+		double angle_step = (2.0 * math::PI) / (double)count;
+		for (int i = 0; i < count; i++)
+		{
+			Vec4d q = quat_from_axis_angle_rad(axis_vec, angle_step * (double)i);
+			InstanceTransform tr = mesh::instance_transform_identity();
+			tr.translation = kmath::quat_rotate_vec3d(q, radial_offset);
+			tr.rotation = q;
+			inst.transforms.push(tr);
+		}
+		return val_instances(inst, self.ev.allocator);
 	}
 
 	PolyMesh? out = mesh::op_radial(target.mesh, count, radius, axis, self.ev.allocator);
@@ -983,6 +1546,11 @@ fn Value? EvalCtx.eval_op_radial(&self, Program* prog, Expr e, Value* target, Ca
 
 fn void? EvalCtx.collect_merge_meshes(&self, Value* v, List {PolyMesh}* out_meshes, bool* first_smooth, bool* first_pivot, bool* have_first, bool* have_non_empty, sz line, sz col)
 {
+	if (v.kind == INSTANCES)
+	{
+		self.set_error(line, col, "merge() flattens geometry and does not accept instances; use group(...) to combine instanced sets");
+		return EVAL_ERROR~;
+	}
 	if (v.kind == MESH)
 	{
 		bool is_non_empty = !v.mesh.is_empty();
@@ -1137,15 +1705,7 @@ fn void? EvalCtx.add_group_child_value(
 			bool smooth_set = val.smooth_set;
 			bool pivot_set = val.pivot_set;
 			*val = {};
-			if (!smooth_set)
-			{
-				m.smooth_shading = self.ev.scene.default_smooth;
-				m.smooth_angle_deg = self.ev.scene.default_smooth_angle;
-			}
-			if (!pivot_set)
-			{
-				mesh::op_set_pivot(&m, self.ev.scene.default_pivot, self.ev.default_pivot_custom);
-			}
+			self.apply_mesh_scene_defaults(&m, smooth_set, pivot_set);
 			grp.add_mesh(cname, m);
 			return;
 
@@ -1162,6 +1722,19 @@ fn void? EvalCtx.add_group_child_value(
 			grp.add_group(cname, sub);
 			return;
 
+		case INSTANCES:
+			if (explicit_name && grp.has_child(hint))
+			{
+				self.set_errorf(line, col, "group(): duplicate child name '%s'", hint);
+				return EVAL_ERROR~;
+			}
+			String cname = explicit_name ? hint : make_unique_group_child_name(grp, hint, auto_idx);
+			SceneInstanceSet inst = *val.inst_set;
+			alloc::free(val.allocator, val.inst_set);
+			*val = {};
+			grp.add_instances(cname, inst);
+			return;
+
 		case LIST:
 			if (val.elems == null) return;
 			foreach (i, &el : *val.elems)
@@ -1172,7 +1745,7 @@ fn void? EvalCtx.add_group_child_value(
 			return;
 
 		default:
-			self.set_error(line, col, "group() children must be meshes, groups, or lists of meshes/groups");
+			self.set_error(line, col, "group() children must be meshes, groups, instance sets, or lists of them");
 			return EVAL_ERROR~;
 	}
 }
@@ -1200,12 +1773,7 @@ fn Value? EvalCtx.eval_op_group(&self, Program* prog, Expr e, CallArg[] args, Va
 		else
 		{
 			// Derive a clean default node name from an identifier expression (stripping leading `_`).
-			String hint = "";
-			Expr ae = *prog.expr(arg.value);
-			if (ae.kind == IDENT && ae.name.len > 0)
-			{
-				hint = ae.name[0] == '_' ? (ae.name.len > 1 ? ae.name[1..] : "") : ae.name;
-			}
+			String hint = derive_ident_hint(prog, arg.value);
 			self.add_group_child_value(&grp, hint, false, &v, &auto_idx, arg.line, arg.col)!;
 		}
 	}
@@ -1217,7 +1785,7 @@ fn void? EvalCtx.append_extra_value_json(&self, Value* v, DString* out, sz line,
 {
 	if (depth > 16)
 	{
-		self.set_error(line, col, "extras() nested list/tuple exceeds maximum depth (16)");
+		self.set_error(line, col, "extras() nested value exceeds maximum depth (16)");
 		return EVAL_ERROR~;
 	}
 	switch (v.kind)
@@ -1257,8 +1825,22 @@ fn void? EvalCtx.append_extra_value_json(&self, Value* v, DString* out, sz line,
 			}
 			out.append_char(']');
 			return;
+		case RECORD:
+			out.append_char('{');
+			if (v.fields != null)
+			{
+				foreach (i, &f : *v.fields)
+				{
+					if (i > 0) out.append_char(',');
+					mesh::append_json_escaped_string(out, f.key);
+					out.append_char(':');
+					self.append_extra_value_json(&f.val, out, line, col, depth + 1)!;
+				}
+			}
+			out.append_char('}');
+			return;
 		default:
-			self.set_error(line, col, "extras() values must be strings, booleans, finite numbers, or lists/tuples");
+			self.set_error(line, col, "extras() values must be strings, booleans, finite numbers, lists/tuples, or records");
 			return EVAL_ERROR~;
 	}
 }
@@ -1266,7 +1848,7 @@ fn void? EvalCtx.append_extra_value_json(&self, Value* v, DString* out, sz line,
 fn Value? EvalCtx.eval_op_extras(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
 {
 	CallArg[] rest;
-	Value target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, false, true, &rest)!;
+	Value target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, false, true, &rest, allow_instances: true)!;
 	defer target.free();
 
 	if (rest.len == 0)
@@ -1275,7 +1857,14 @@ fn Value? EvalCtx.eval_op_extras(&self, Program* prog, Expr e, CallArg[] args, V
 		return EVAL_ERROR~;
 	}
 
-	mesh::NodeExtras* dst = target.kind == MESH ? &target.mesh.extras : &target.group.extras;
+	mesh::NodeExtras* dst;
+	switch (target.kind)
+	{
+		case MESH:      dst = &target.mesh.extras;
+		case GROUP:     dst = &target.group.extras;
+		case INSTANCES: dst = &target.inst_set.extras;
+		default:        unreachable();
+	}
 	foreach (arg : rest)
 	{
 		if (arg.name.len == 0)

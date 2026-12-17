@@ -61,7 +61,7 @@ See [`animations.md`](animations.md) for all animation presets, hierarchical `gr
 
 ## Pipe Chains
 
-The pipe operator `|` passes the left-hand value as the implicit first argument to the right-hand operation. A leading `|` on the next line continues the chain across blank lines and comments. Newlines are ignored freely inside `(...)` and `[...]`.
+The pipe operator `|` passes the left-hand value as the implicit first argument to the right-hand operation. A leading `|` on the next line continues the chain across blank lines and comments. Newlines are ignored freely inside `(...)`, `[...]`, and record literals `{...}`.
 
 ```python
 crate = box(1.2, 0.6, 0.8)
@@ -71,7 +71,7 @@ crate = box(1.2, 0.6, 0.8)
   | mat(steel)
 ```
 
-## Literals, Tuples, Lists & Comprehensions
+## Literals, Tuples, Lists, Records & Comprehensions
 
 | Kind | Syntax | Notes |
 |---|---|---|
@@ -80,6 +80,7 @@ crate = box(1.2, 0.6, 0.8)
 | Strings | `"text"`, `'text'` | Escapes: `\"`, `\'`, `\\`, `\n`, `\t`, `\r` |
 | Tuples | `(a, b)`, `(a, b, c)`, `(a,)`, `()` | `(a)` is grouping; 1-tuple needs trailing comma |
 | Lists | `[a, b, c]`, `[]` | Concatenatable with `+`, indexable with `xs[i]` |
+| Records | `{ key: value, ... }`, `{}` | Key-value maps; supports multi-line entries and trailing commas |
 | Comprehensions | `[expr for x in iter]`, `[expr for x in a if c1 for y in b if c2]` | Iterate over lists/tuples/`range(...)`; chain multiple `for`/`if` clauses (flat order) |
 
 ```python
@@ -89,10 +90,29 @@ rivets  = [rivet() | move(x, y, 0.3) for x in [-0.3, 0.3] for y in [0.1, 0.3]] |
 bolts   = [(cos(rad(i * 60)) * 0.56, 0, sin(rad(i * 60)) * 0.56) for i in range(6)]
 ```
 
+### Records & Block Disambiguation
+
+Record literals use `{ key: value, ... }` (or `{}` for an empty record), allow multi-line layouts and trailing commas, and support both dot (`r.pos`) and string-key bracket (`r["pos"]`) field access:
+
+```python
+empty_rec = {}
+placement = {
+  pos: (0.64, 0, 0),
+  rot: (0, 90, 0),
+  scale: (1, 1.2, 1),
+  color: "#ffccaa",
+}
+p = placement.pos
+c = placement["color"]
+```
+
+`{ ... }` is shared with scoped expression blocks (`{ a = 1; a * 2 }`): `{}` and `{ key: ... }` (where the opening `{` is immediately followed by `key:`) parse as record literals, while `{ ... }` without a leading `key:` parses as an expression block.
+
 ### Property Access
 
 - **Tuples**: `.x`/`.r`, `.y`/`.g`, `.z`/`.b`, `.w`/`.a`
-- **Meshes**: `.min`, `.max`, `.size`, `.center` (each returns a 3-tuple `(x, y, z)`)
+- **Records**: `.field` and `["field"]` (e.g., `r.pos`, `r["pos"]`)
+- **Meshes & Instanced Sets**: `.min`, `.max`, `.size`, `.center` (each returns a 3-tuple `(x, y, z)`); instanced sets also expose `.count`
 - **Materials**: `.metallic`, `.roughness`, `.alpha`, `.emissive_strength`, `.double_sided`
 
 ```python

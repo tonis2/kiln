@@ -56,6 +56,8 @@ struct BakeCache
 	sz misses;                           // cache misses baked and inserted
 }
 
+const int MAX_PROTO_NESTING @local = 16;
+
 <* Triangulated part geometry with UVs, MikkTSpace tangents, and synthesized PBR textures per material. *>
 struct BakedPart
 {
@@ -67,6 +69,7 @@ struct BakedPart
 	bool has_world_xform;                // true when `world_xform` carries a non-identity ancestor group transform
 	Mat4d world_xform;                   // accumulated ancestor group transform when `has_world_xform` is true
 	bool is_group_child;                 // true when referenced by a `BakedGroup` rather than emitted as a root node
+	bool is_proto_leaf;                  // true when owned by a `BakedPrototype` rather than emitted as a root/group node
 	mesh::TriMesh tri;                   // triangulated local-space LOD0 mesh with `uvs` and MikkTSpace `tangents`
 	List {mesh::TriMesh} lods;           // decimated LOD1..LOD{N-1} meshes sharing `mat_ids`/`textures` (empty when `lods <= 1`)
 	List {mesh::MatId} mat_ids;          // distinct material IDs synthesized for this part (1:1 with `textures`)
@@ -78,9 +81,10 @@ struct BakedPart
 struct BakedGroupChild
 {
 	String name;                // owned by `BakedScene.allocator`
-	mesh::GroupChildKind kind;  // MESH or GROUP
+	mesh::GroupChildKind kind;  // MESH, GROUP, or INSTANCES
 	sz part_idx;                // index into `BakedScene.parts` when `kind == MESH` (`-1` if empty/culled)
 	BakedGroup* group;          // owned nested sub-group when `kind == GROUP`
+	sz inst_idx;                // index into `BakedScene.instances` when `kind == INSTANCES` (`-1` if empty)
 }
 
 <* Hierarchical glTF group node preserved through baking and direct-material assembly. *>
@@ -95,20 +99,53 @@ struct BakedGroup
 	List {BakedGroupChild} children; // ordered children
 }
 
-<* Collection of baked parts, hierarchical groups, and PBR texture sets ready for `.glb` export and GGX preview. *>
+<* One baked leaf mesh belonging to a `BakedPrototype` (1 entry for `MESH`, K entries for `GROUP`). *>
+struct BakedProtoLeaf
+{
+	String name;  // owned by `BakedScene.allocator` ("" for MESH proto, leaf path/name for GROUP proto)
+	sz part_idx;  // index into `BakedScene.parts` (`-1` if empty)
+}
+
+<* Deduplicated baked prototype shared by one or more `BakedInstanceSet`s. *>
+struct BakedPrototype
+{
+	mesh::ProtoId proto_id;
+	mesh::ProtoKind kind;
+	String name;                  // owned by `BakedScene.allocator`
+	List {BakedProtoLeaf} leaves; // leaves baked in prototype local space
+}
+
+<* Baked instanced placement set referencing a `BakedPrototype` by index. *>
+struct BakedInstanceSet
+{
+	String name;                               // owned by `BakedScene.allocator`
+	String node_path;                          // hierarchical path (e.g. "town/walls"), owned by `BakedScene.allocator`
+	sz proto_idx;                              // index into `BakedScene.prototypes` (`-1` if empty)
+	Vec3d translation;
+	Vec4d rotation;
+	Vec3d scale;
+	mesh::NodeExtras extras;
+	List {mesh::InstanceTransform} transforms;
+	bool is_group_child;                       // true when referenced by a `BakedGroup` rather than root
+}
+
+<* Collection of baked parts, hierarchical groups, prototypes, instances, and PBR texture sets ready for `.glb` export and GGX preview. *>
 struct BakedScene
 {
-	Allocator allocator;                 // owner of all part names, meshes, groups, textures, and maps
-	List {BakedPart} parts;              // insertion-ordered baked parts (root parts + group leaf meshes)
-	HashMap {String, sz} part_map;       // root part name -> index in `parts`
-	List {BakedGroup} groups;            // insertion-ordered top-level baked groups
-	HashMap {String, sz} group_map;      // top-level group name -> index in `groups`
-	bool merged;                         // true when all visible parts were merged into one baked mesh
-	bool culled;                         // true when hidden contact faces were culled before baking
-	bool single_atlas;                   // true when `--atlas` compacted multi-material parts into one material
-	bool has_shared_atlas;               // true when multiple parts share `shared_atlas` across the scene
-	mesh::MatId shared_atlas_mat;        // canonical material slot backing `shared_atlas`
-	BakedPbrTextures shared_atlas;       // scene-wide shared atlas texture set when `has_shared_atlas` is true
+	Allocator allocator;                    // owner of all part names, meshes, groups, prototypes, instances, textures, and maps
+	List {BakedPart} parts;                 // insertion-ordered baked parts (root parts + group leaf meshes + prototype leaves)
+	HashMap {String, sz} part_map;          // root part name -> index in `parts`
+	List {BakedGroup} groups;               // insertion-ordered top-level baked groups
+	HashMap {String, sz} group_map;         // top-level group name -> index in `groups`
+	List {BakedPrototype} prototypes;       // deduplicated baked prototypes referenced by `instances`
+	List {BakedInstanceSet} instances;      // insertion-ordered instanced placement sets (root + group children)
+	HashMap {String, sz} instance_map;      // root instance set name -> index in `instances`
+	bool merged;                            // true when all visible non-instanced parts were merged into one baked mesh
+	bool culled;                            // true when hidden contact faces were culled before baking
+	bool single_atlas;                      // true when `--atlas` compacted multi-material parts into one material
+	bool has_shared_atlas;                  // true when multiple parts share `shared_atlas` across the scene
+	mesh::MatId shared_atlas_mat;           // canonical material slot backing `shared_atlas`
+	BakedPbrTextures shared_atlas;          // scene-wide shared atlas texture set when `has_shared_atlas` is true
 	HashMap {mesh::MatId, BakedPbrTextures} shared_materials; // deduplicated direct `load_mat`, tileable/flipbook, and standalone textures
 }
 
@@ -237,11 +274,31 @@ fn void free_baked_group(BakedGroup* self, Allocator allocator) @local
 	*self = {};
 }
 
+fn void free_baked_prototype(BakedPrototype* self, Allocator allocator) @local
+{
+	if (self.name.len > 0) alloc::free(allocator, self.name);
+	foreach (&leaf : self.leaves)
+	{
+		if (leaf.name.len > 0) alloc::free(allocator, leaf.name);
+	}
+	self.leaves.free();
+	*self = {};
+}
+
+fn void free_baked_instance_set(BakedInstanceSet* self, Allocator allocator) @local
+{
+	if (self.name.len > 0) alloc::free(allocator, self.name);
+	if (self.node_path.len > 0) alloc::free(allocator, self.node_path);
+	self.extras.free();
+	self.transforms.free();
+	*self = {};
+}
+
 <*
  Initialize an empty `BakedScene` owned by `allocator`.
 
  @param [&out] self : "Baked scene to initialize"
- @param [&inout] allocator : "Owner allocator for parts, groups, meshes, and textures"
+ @param [&inout] allocator : "Owner allocator for parts, groups, prototypes, instances, meshes, and textures"
 *>
 fn void BakedScene.init(&self, Allocator allocator)
 {
@@ -251,11 +308,14 @@ fn void BakedScene.init(&self, Allocator allocator)
 	self.part_map.init(allocator);
 	self.groups.init(allocator);
 	self.group_map.init(allocator);
+	self.prototypes.init(allocator);
+	self.instances.init(allocator);
+	self.instance_map.init(allocator);
 	self.shared_materials.init(allocator);
 }
 
 <*
- Release every baked part, group, mesh, texture set, and lookup map owned by `self`.
+ Release every baked part, group, prototype, instance set, mesh, texture set, and lookup map owned by `self`.
 
  @param [&inout] self : "Baked scene to free"
 *>
@@ -268,6 +328,11 @@ fn void BakedScene.free(&self)
 	foreach (&grp : self.groups) free_baked_group(grp, self.allocator);
 	self.groups.free();
 	self.group_map.free();
+	foreach (&proto : self.prototypes) free_baked_prototype(proto, self.allocator);
+	self.prototypes.free();
+	foreach (&inst : self.instances) free_baked_instance_set(inst, self.allocator);
+	self.instances.free();
+	self.instance_map.free();
 	if (self.has_shared_atlas) self.shared_atlas.free();
 	self.shared_materials.@each_entry(; entry)
 	{
@@ -343,6 +408,39 @@ fn BakedGroup*? BakedScene.find_group(&self, String name)
 	return self.groups.get_ref(idx);
 }
 
+<*
+ Look up a baked prototype by source `ProtoId`.
+
+ @param [&inout] self : "Baked scene to search"
+ @param id : "Source prototype id"
+
+ @return "Borrowed pointer to the baked prototype; invalid after `BakedScene.free()`"
+ @return? BAKE_PART_NOT_FOUND
+*>
+fn BakedPrototype*? BakedScene.find_prototype_by_id(&self, mesh::ProtoId id)
+{
+	foreach (&pr : self.prototypes)
+	{
+		if (pr.proto_id == id) return pr;
+	}
+	return BAKE_PART_NOT_FOUND~;
+}
+
+<*
+ Look up a baked top-level instanced placement set by name.
+
+ @param [&inout] self : "Baked scene to search"
+ @param name : "Instance set name"
+
+ @return "Borrowed pointer to the baked instance set; invalid after `BakedScene.free()`"
+ @return? BAKE_PART_NOT_FOUND
+*>
+fn BakedInstanceSet*? BakedScene.find_instance_set(&self, String name)
+{
+	sz idx = self.instance_map[name] ?? BAKE_PART_NOT_FOUND~!;
+	return self.instances.get_ref(idx);
+}
+
 fn void hash_occluder_mesh(mesh::PolyMesh* m, Mat4d xform, bool has_xform, ulong* h) @local
 {
 	if (m.verts.len() == 0 || m.faces.len() == 0) return;
@@ -397,6 +495,9 @@ fn void hash_occluder_group(
 				{
 					hash_occluder_group(scene, child_path, c.name, c.group, cur, include_animated, h);
 				}
+			case INSTANCES:
+				// Instanced children are excluded from scene occluders: prototypes bake self-AO only.
+				break;
 		}
 	}
 }
@@ -901,6 +1002,9 @@ fn void collect_static_occluder_group(
 				{
 					collect_static_occluder_group(scene, child_path, c.name, c.group, cur, verts, tris);
 				}
+			case INSTANCES:
+				// Instanced children are excluded from scene occluders: prototypes bake self-AO only.
+				break;
 		}
 	}
 }
@@ -1100,11 +1204,42 @@ fn bool mesh_needs_non_tileable_bake(
 	return false;
 }
 
+fn bool proto_needs_non_tileable_bake(
+	mesh::Scene* scene,
+	mesh::ProtoId proto_id,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	int depth = 0) @local
+{
+	if (depth >= MAX_PROTO_NESTING) return false;
+	mesh::ScenePrototype*? pr = scene.find_prototype(proto_id);
+	if (catch pr) return false;
+	switch (pr.kind)
+	{
+		case MESH:
+			return mesh_needs_non_tileable_bake(scene, &pr.mesh, shaders, opts, false);
+		case GROUP:
+			return group_needs_non_tileable_bake(scene, &pr.group, shaders, opts, depth + 1);
+	}
+}
+
+fn bool instance_set_needs_non_tileable_bake(
+	mesh::Scene* scene,
+	mesh::SceneInstanceSet* inst,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	int depth = 0) @local
+{
+	if (inst == null || inst.transforms.len() == 0) return false;
+	return proto_needs_non_tileable_bake(scene, inst.proto_id, shaders, opts, depth);
+}
+
 fn bool group_needs_non_tileable_bake(
 	mesh::Scene* scene,
 	mesh::SceneGroup* grp,
 	HashMap {mesh::MatId, TexProgram}* shaders,
-	SceneBakeOptions opts) @local
+	SceneBakeOptions opts,
+	int depth = 0) @local
 {
 	foreach (&c : grp.children)
 	{
@@ -1113,7 +1248,9 @@ fn bool group_needs_non_tileable_bake(
 			case MESH:
 				if (mesh_needs_non_tileable_bake(scene, &c.mesh, shaders, opts, false)) return true;
 			case GROUP:
-				if (c.group != null && group_needs_non_tileable_bake(scene, c.group, shaders, opts)) return true;
+				if (c.group != null && group_needs_non_tileable_bake(scene, c.group, shaders, opts, depth)) return true;
+			case INSTANCES:
+				if (instance_set_needs_non_tileable_bake(scene, c.inst, shaders, opts, depth)) return true;
 		}
 	}
 	return false;
@@ -1136,6 +1273,11 @@ fn bool scene_needs_non_tileable_bake(
 			mesh::SceneNamedGroup* grp = scene.groups.get_ref(gidx);
 			return group_needs_non_tileable_bake(scene, &grp.group, shaders, opts);
 		}
+		if (try iidx = scene.instance_map[opts.part_name])
+		{
+			mesh::SceneNamedInstanceSet* ni = scene.instances.get_ref(iidx);
+			return instance_set_needs_non_tileable_bake(scene, &ni.inst, shaders, opts);
+		}
 		return false;
 	}
 	foreach (&part : scene.parts)
@@ -1147,6 +1289,11 @@ fn bool scene_needs_non_tileable_bake(
 	{
 		if (grp.hidden) continue;
 		if (group_needs_non_tileable_bake(scene, &grp.group, shaders, opts)) return true;
+	}
+	foreach (&ni : scene.instances)
+	{
+		if (ni.hidden) continue;
+		if (instance_set_needs_non_tileable_bake(scene, &ni.inst, shaders, opts)) return true;
 	}
 	return false;
 }
@@ -2055,16 +2202,18 @@ fn BakedPart? bake_one_mesh(
 	defer geom_target.free();
 	mesh::TriMesh* src_uv_ptr = has_src_uv_tri ? &src_uv_tri : null;
 
-	// Animated parts bake AO against their own local mesh only, never baking frozen shadows from static parts.
+	// Animated parts and prototypes (`occluder == null`) bake AO against their own local mesh only,
+	// never baking frozen world shadows onto moving parts or replicated instances.
 	SharedOccluder self_occ = {
 		.scene = null,
 		.ao_enabled = !opts.bake.disable_ao,
 		.allocator = allocator,
 	};
 	defer self_occ.free();
-	SharedOccluder* eff_occ = is_animated ? &self_occ : occluder;
-	bool eff_has_occ_hash = is_animated ? false : has_occluder_hash;
-	ulong eff_occ_hash = is_animated ? 0 : occluder_hash;
+	bool use_self_occ = is_animated || occluder == null;
+	SharedOccluder* eff_occ = use_self_occ ? &self_occ : occluder;
+	bool eff_has_occ_hash = use_self_occ ? false : has_occluder_hash;
+	ulong eff_occ_hash = use_self_occ ? 0 : occluder_hash;
 
 	if (opts.single_atlas && distinct.len() > 0)
 	{
@@ -2360,6 +2509,8 @@ fn void count_group_visible_meshes_ex(
 				{
 					count_group_visible_meshes_ex(scene, child_path, c.name, c.group, cur_animated, total_out, static_out);
 				}
+			case INSTANCES:
+				break;
 		}
 	}
 }
@@ -2396,6 +2547,406 @@ fn void append_group_meshes_world(
 				{
 					append_group_meshes_world(merged, c.group, cur, merged_count, allocator);
 				}
+			case INSTANCES:
+				// Instanced children are preserved separately or flattened by `merge_all`, not merged into one PolyMesh.
+				break;
+		}
+	}
+}
+
+struct ProtoBuildCtx @local
+{
+	mesh::Scene* scene;
+	BakedScene* baked;
+	HashMap {mesh::MatId, TexProgram}* shaders;
+	bool[] mat_opaque;
+	SceneBakeOptions opts;
+	double unwrap_angle;
+	double unwrap_margin;
+	BakeCache* cache;
+	Allocator allocator;
+	bool direct_only;
+}
+
+fn ProtoBuildCtx make_proto_ctx(
+	mesh::Scene* scene,
+	BakedScene* baked,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	bool[] mat_opaque,
+	SceneBakeOptions opts,
+	double unwrap_angle,
+	double unwrap_margin,
+	BakeCache* cache,
+	Allocator allocator,
+	bool direct_only) @local
+{
+	SceneBakeOptions proto_opts = opts;
+	// Prototypes never run cross-part contact culling against world-origin scene peers.
+	proto_opts.cull_hidden = false;
+	return {
+		.scene = scene,
+		.baked = baked,
+		.shaders = shaders,
+		.mat_opaque = mat_opaque,
+		.opts = proto_opts,
+		.unwrap_angle = unwrap_angle,
+		.unwrap_margin = unwrap_margin,
+		.cache = cache,
+		.allocator = allocator,
+		.direct_only = direct_only,
+	};
+}
+
+fn void mat4d_decompose_trs(Mat4d mat, Vec3d* out_t, Vec4d* out_q, Vec3d* out_s) @local
+{
+	*out_t = { mat.m[12], mat.m[13], mat.m[14] };
+	Vec3d c0 = { mat.m[0], mat.m[1], mat.m[2] };
+	Vec3d c1 = { mat.m[4], mat.m[5], mat.m[6] };
+	Vec3d c2 = { mat.m[8], mat.m[9], mat.m[10] };
+
+	double sx = math::sqrt(c0.dot(c0));
+	double sy = math::sqrt(c1.dot(c1));
+	double sz_val = math::sqrt(c2.dot(c2));
+	if (mat.det3() < 0.0)
+	{
+		sx = -sx;
+		c0 = -c0;
+	}
+	*out_s = { sx, sy, sz_val };
+
+	Vec3d ux = math::abs(sx) > 1e-12 ? c0 / sx : (Vec3d){ 1.0, 0.0, 0.0 };
+	Vec3d uy = math::abs(sy) > 1e-12 ? c1 / sy : (Vec3d){ 0.0, 1.0, 0.0 };
+	Vec3d uz = math::abs(sz_val) > 1e-12 ? c2 / sz_val : (Vec3d){ 0.0, 0.0, 1.0 };
+
+	double r00 = ux.x;
+	double r10 = ux.y;
+	double r20 = ux.z;
+	double r01 = uy.x;
+	double r11 = uy.y;
+	double r21 = uy.z;
+	double r02 = uz.x;
+	double r12 = uz.y;
+	double r22 = uz.z;
+
+	double trace = r00 + r11 + r22;
+	double qx;
+	double qy;
+	double qz;
+	double qw;
+	if (trace > 0.0)
+	{
+		double s = 2.0 * math::sqrt(math::max(trace + 1.0, 0.0));
+		if (s <= 1e-12)
+		{
+			*out_q = kmath::quat_identity();
+			return;
+		}
+		qw = 0.25 * s;
+		qx = (r21 - r12) / s;
+		qy = (r02 - r20) / s;
+		qz = (r10 - r01) / s;
+	}
+	else if (r00 > r11 && r00 > r22)
+	{
+		double s = 2.0 * math::sqrt(math::max(1.0 + r00 - r11 - r22, 0.0));
+		if (s <= 1e-12)
+		{
+			*out_q = kmath::quat_identity();
+			return;
+		}
+		qw = (r21 - r12) / s;
+		qx = 0.25 * s;
+		qy = (r01 + r10) / s;
+		qz = (r02 + r20) / s;
+	}
+	else if (r11 > r22)
+	{
+		double s = 2.0 * math::sqrt(math::max(1.0 + r11 - r00 - r22, 0.0));
+		if (s <= 1e-12)
+		{
+			*out_q = kmath::quat_identity();
+			return;
+		}
+		qw = (r02 - r20) / s;
+		qx = (r01 + r10) / s;
+		qy = 0.25 * s;
+		qz = (r12 + r21) / s;
+	}
+	else
+	{
+		double s = 2.0 * math::sqrt(math::max(1.0 + r22 - r00 - r11, 0.0));
+		if (s <= 1e-12)
+		{
+			*out_q = kmath::quat_identity();
+			return;
+		}
+		qw = (r10 - r01) / s;
+		qx = (r02 + r20) / s;
+		qy = (r12 + r21) / s;
+		qz = 0.25 * s;
+	}
+	*out_q = kmath::quat_norm({ qx, qy, qz, qw });
+}
+
+fn BakedPart? build_proto_leaf_part(
+	ProtoBuildCtx* ctx,
+	String part_name,
+	String node_path,
+	mesh::PolyMesh* src_mesh) @local
+{
+	BakedPart bp;
+	if (ctx.direct_only)
+	{
+		bp = build_direct_part(
+			ctx.scene,
+			ctx.baked,
+			-1,
+			part_name,
+			src_mesh,
+			ctx.shaders,
+			ctx.mat_opaque,
+			ctx.opts,
+			ctx.allocator,
+			world_xform: kmath::mat4d_identity(),
+			is_group_child: false,
+			node_path: node_path)!;
+	}
+	else
+	{
+		bp = bake_one_mesh(
+			ctx.scene,
+			ctx.baked,
+			-1,
+			part_name,
+			src_mesh,
+			null,
+			false,
+			0,
+			ctx.shaders,
+			ctx.mat_opaque,
+			ctx.opts,
+			ctx.unwrap_angle,
+			ctx.unwrap_margin,
+			ctx.cache,
+			ctx.allocator,
+			world_xform: kmath::mat4d_identity(),
+			is_group_child: false,
+			node_path: node_path,
+			is_animated: false)!;
+	}
+	bp.is_proto_leaf = true;
+	return bp;
+}
+
+fn void? bake_transformed_proto_leaf(
+	ProtoBuildCtx* ctx,
+	String proto_label,
+	String leaf_rel,
+	mesh::PolyMesh* src,
+	Mat4d xform,
+	List {BakedProtoLeaf}* out_leaves) @local => @pool()
+{
+	if (src == null || src.verts.len() == 0 || src.faces.len() == 0) return;
+	mesh::PolyMesh work = src.clone(ctx.allocator);
+	defer work.free();
+	if (!xform.is_identity()) work.transform(xform);
+	// Keep every GROUP leaf directly in prototype group space with zero pivot so all sibling
+	// leaves share the exact same instance transform accessors without per-leaf offset.
+	work.pivot = { 0.0, 0.0, 0.0 };
+	String leaf_part_name = string::tformat("%s/%s", proto_label, leaf_rel);
+	BakedPart? bp = build_proto_leaf_part(ctx, leaf_part_name, leaf_part_name, &work);
+	if (catch err = bp)
+	{
+		if (err == BAKE_EMPTY_SCENE) return;
+		return err~;
+	}
+	sz part_slot = ctx.baked.parts.len();
+	ctx.baked.parts.push(bp);
+	out_leaves.push({
+		.name = leaf_rel.copy(ctx.allocator),
+		.part_idx = part_slot,
+	});
+}
+
+fn void? collect_proto_group_leaves(
+	ProtoBuildCtx* ctx,
+	String proto_label,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform,
+	String rel_prefix,
+	int depth,
+	List {BakedProtoLeaf}* out_leaves) @local => @pool()
+{
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		String child_rel = rel_prefix.len > 0 ? string::tformat("%s/%s", rel_prefix, c.name) : c.name;
+		switch (c.kind)
+		{
+			case MESH:
+				bake_transformed_proto_leaf(ctx, proto_label, child_rel, &c.mesh, cur_xform, out_leaves)!;
+			case GROUP:
+				if (c.group != null)
+				{
+					collect_proto_group_leaves(ctx, proto_label, c.group, cur_xform, child_rel, depth, out_leaves)!;
+				}
+			case INSTANCES:
+				if (c.inst == null || c.inst.transforms.len() == 0 || depth >= MAX_PROTO_NESTING) continue;
+				mesh::ScenePrototype*? sub_res = ctx.scene.find_prototype(c.inst.proto_id);
+				if (catch sub_res) continue;
+				Mat4d set_xform = cur_xform.mul(c.inst.local_matrix());
+				foreach (ti, &tr : c.inst.transforms)
+				{
+					Mat4d inst_xform = set_xform.mul(tr.local_matrix());
+					String inst_rel = c.inst.transforms.len() == 1
+						? child_rel
+						: string::tformat("%s#%d", child_rel, ti);
+					switch (sub_res.kind)
+					{
+						case MESH:
+							bake_transformed_proto_leaf(
+								ctx, proto_label, inst_rel, &sub_res.mesh, inst_xform, out_leaves)!;
+						case GROUP:
+							collect_proto_group_leaves(
+								ctx, proto_label, &sub_res.group, inst_xform, inst_rel, depth + 1, out_leaves)!;
+					}
+				}
+		}
+	}
+}
+
+fn sz? ensure_baked_prototype(ProtoBuildCtx* ctx, mesh::ProtoId proto_id) @local => @pool()
+{
+	if (proto_id == mesh::INVALID_PROTO || (sz)proto_id >= ctx.scene.prototypes.len()) return -1;
+	foreach (i, &existing : ctx.baked.prototypes)
+	{
+		if (existing.proto_id == proto_id) return (sz)i;
+	}
+
+	mesh::ScenePrototype* src_proto = ctx.scene.prototypes.get_ref((sz)proto_id);
+	String proto_label = src_proto.name.len > 0
+		? src_proto.name
+		: string::tformat("proto_%d", (uint)proto_id);
+
+	BakedPrototype bproto = {
+		.proto_id = proto_id,
+		.kind = src_proto.kind,
+		.name = src_proto.name.len > 0 ? src_proto.name.copy(ctx.allocator) : "",
+	};
+	bproto.leaves.init(ctx.allocator);
+	defer catch free_baked_prototype(&bproto, ctx.allocator);
+
+	switch (src_proto.kind)
+	{
+		case MESH:
+			if (src_proto.mesh.verts.len() == 0 || src_proto.mesh.faces.len() == 0)
+			{
+				free_baked_prototype(&bproto, ctx.allocator);
+				return -1;
+			}
+			BakedPart? bp = build_proto_leaf_part(ctx, proto_label, proto_label, &src_proto.mesh);
+			if (catch err = bp)
+			{
+				if (err == BAKE_EMPTY_SCENE)
+				{
+					free_baked_prototype(&bproto, ctx.allocator);
+					return -1;
+				}
+				return err~;
+			}
+			sz part_slot = ctx.baked.parts.len();
+			ctx.baked.parts.push(bp);
+			bproto.leaves.push({
+				.name = "",
+				.part_idx = part_slot,
+			});
+		case GROUP:
+			collect_proto_group_leaves(
+				ctx, proto_label, &src_proto.group, kmath::mat4d_identity(), "", 0, &bproto.leaves)!;
+			if (bproto.leaves.len() == 0)
+			{
+				free_baked_prototype(&bproto, ctx.allocator);
+				return -1;
+			}
+	}
+
+	sz proto_slot = ctx.baked.prototypes.len();
+	ctx.baked.prototypes.push(bproto);
+	return proto_slot;
+}
+
+fn sz? emit_baked_instance_set(
+	ProtoBuildCtx* ctx,
+	String name,
+	String node_path,
+	mesh::SceneInstanceSet* src_inst,
+	bool is_group_child,
+	bool register_root = false,
+	Mat4d ancestor_xform = kmath::mat4d_identity()) @local
+{
+	if (src_inst == null || src_inst.transforms.len() == 0) return -1;
+	sz proto_idx = ensure_baked_prototype(ctx, src_inst.proto_id)!;
+	if (proto_idx < 0) return -1;
+
+	Vec3d tr_t = src_inst.translation;
+	Vec4d tr_r = src_inst.rotation;
+	Vec3d tr_s = src_inst.scale;
+	if (!ancestor_xform.is_identity())
+	{
+		Mat4d combined = ancestor_xform.mul(src_inst.local_matrix());
+		mat4d_decompose_trs(combined, &tr_t, &tr_r, &tr_s);
+	}
+
+	BakedInstanceSet binst = {
+		.name = name.copy(ctx.allocator),
+		.node_path = node_path.copy(ctx.allocator),
+		.proto_idx = proto_idx,
+		.translation = tr_t,
+		.rotation = tr_r,
+		.scale = tr_s,
+		.extras = src_inst.extras.clone(ctx.allocator),
+		.is_group_child = is_group_child,
+	};
+	binst.transforms.init(ctx.allocator, src_inst.transforms.len());
+	binst.transforms.push_all(src_inst.transforms.array_view());
+
+	sz islot = ctx.baked.instances.len();
+	ctx.baked.instances.push(binst);
+	if (register_root && !ctx.baked.instance_map.has_key(binst.name))
+	{
+		ctx.baked.instance_map[binst.name] = islot;
+	}
+	return islot;
+}
+
+fn void? collect_merged_group_instances(
+	ProtoBuildCtx* ctx,
+	String grp_path,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform) @local => @pool()
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		String child_path = string::tformat("%s/%s", grp_path, c.name);
+		switch (c.kind)
+		{
+			case MESH:
+				break;
+			case GROUP:
+				if (c.group != null)
+				{
+					collect_merged_group_instances(ctx, child_path, c.group, cur)!;
+				}
+			case INSTANCES:
+				(void)emit_baked_instance_set(
+					ctx,
+					child_path,
+					child_path,
+					c.inst,
+					is_group_child: false,
+					register_root: true,
+					ancestor_xform: cur)!;
 		}
 	}
 }
@@ -2403,6 +2954,7 @@ fn void append_group_meshes_world(
 fn BakedGroup? bake_group_rec(
 	mesh::Scene* scene,
 	BakedScene* baked,
+	ProtoBuildCtx* pctx,
 	String group_name,
 	mesh::SceneGroup* grp,
 	Mat4d parent_xform,
@@ -2473,12 +3025,14 @@ fn BakedGroup? bake_group_rec(
 					.name = c.name.copy(allocator),
 					.kind = MESH,
 					.part_idx = slot,
+					.inst_idx = -1,
 				});
 			case GROUP:
 				if (c.group == null) continue;
 				BakedGroup sub = bake_group_rec(
 					scene,
 					baked,
+					pctx,
 					c.name,
 					c.group,
 					cur_xform,
@@ -2501,6 +3055,21 @@ fn BakedGroup? bake_group_rec(
 					.kind = GROUP,
 					.part_idx = -1,
 					.group = heap_sub,
+					.inst_idx = -1,
+				});
+			case INSTANCES:
+				sz islot = emit_baked_instance_set(
+					pctx,
+					c.name,
+					child_path,
+					c.inst,
+					is_group_child: true)!;
+				if (islot < 0) continue;
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = INSTANCES,
+					.part_idx = -1,
+					.inst_idx = islot,
 				});
 		}
 	}
@@ -2526,6 +3095,8 @@ fn void? bake_scene_named_target(
 		.allocator = allocator,
 	};
 	defer occ.free();
+	ProtoBuildCtx pctx = make_proto_ctx(
+		scene, baked, shaders, mat_opaque, opts, unwrap_angle, unwrap_margin, cache, allocator, direct_only: false);
 
 	if (try idx = scene.part_map[opts.part_name])
 	{
@@ -2560,6 +3131,7 @@ fn void? bake_scene_named_target(
 		BakedGroup bg = bake_group_rec(
 			scene,
 			baked,
+			&pctx,
 			grp.name,
 			&grp.group,
 			kmath::mat4d_identity(),
@@ -2575,7 +3147,20 @@ fn void? bake_scene_named_target(
 			allocator)!;
 		baked.group_map[bg.name] = 0;
 		baked.groups.push(bg);
-		if (baked.parts.len() == 0) return BAKE_EMPTY_SCENE~;
+		if (baked.parts.len() == 0 && baked.instances.len() == 0) return BAKE_EMPTY_SCENE~;
+		return;
+	}
+	if (try iidx = scene.instance_map[opts.part_name])
+	{
+		mesh::SceneNamedInstanceSet* ni = scene.instances.get_ref(iidx);
+		sz islot = emit_baked_instance_set(
+			&pctx,
+			ni.name,
+			ni.name,
+			&ni.inst,
+			is_group_child: false,
+			register_root: true)!;
+		if (islot < 0) return BAKE_EMPTY_SCENE~;
 		return;
 	}
 	return BAKE_PART_NOT_FOUND~;
@@ -2673,42 +3258,74 @@ fn void? bake_scene_merged(
 		if (grp.hidden) continue;
 		append_group_meshes_world(&merged, &grp.group, ident, &merged_count, allocator);
 	}
-	if (merged_count == 0 || merged.faces.len() == 0) return BAKE_EMPTY_SCENE~;
 
-	// Keep the original unculled scene as AO/thickness occluder when `cull_hidden` removes contact faces.
-	SharedOccluder occ = {
-		.scene = opts.cull_hidden ? scene : null,
-		.ao_enabled = !opts.bake.disable_ao,
-		.include_animated = true,
-		.allocator = allocator,
-	};
-	defer occ.free();
+	if (merged_count > 0 && merged.faces.len() > 0)
+	{
+		// Keep the original unculled scene as AO/thickness occluder when `cull_hidden` removes contact faces.
+		SharedOccluder occ = {
+			.scene = opts.cull_hidden ? scene : null,
+			.ao_enabled = !opts.bake.disable_ao,
+			.include_animated = true,
+			.allocator = allocator,
+		};
+		defer occ.free();
 
-	SceneBakeOptions merge_opts = opts;
-	if (any_merge_transfer && opts.cull_hidden) merge_opts.cull_hidden = false;
-	bool merge_occ_hash = opts.cull_hidden && (!opts.bake.disable_ao || any_uses_thickness);
-	ulong merge_hash = merge_occ_hash ? compute_occluder_scene_hash(scene, include_animated: true) : 0;
-	BakedPart bp = bake_one_mesh(
-		scene,
-		baked,
-		-1,
-		"merged",
-		&merged,
-		&occ,
-		merge_occ_hash,
-		merge_hash,
-		shaders,
-		mat_opaque,
-		merge_opts,
-		unwrap_angle,
-		unwrap_margin,
-		cache,
-		allocator,
-		override_slices: merge_slices.array_view(),
-		node_path: "merged")!;
-	baked.merged = true;
-	baked.part_map[bp.part_name] = 0;
-	baked.parts.push(bp);
+		SceneBakeOptions merge_opts = opts;
+		if (any_merge_transfer && opts.cull_hidden) merge_opts.cull_hidden = false;
+		bool merge_occ_hash = opts.cull_hidden && (!opts.bake.disable_ao || any_uses_thickness);
+		ulong merge_hash = merge_occ_hash ? compute_occluder_scene_hash(scene, include_animated: true) : 0;
+		BakedPart? bp = bake_one_mesh(
+			scene,
+			baked,
+			-1,
+			"merged",
+			&merged,
+			&occ,
+			merge_occ_hash,
+			merge_hash,
+			shaders,
+			mat_opaque,
+			merge_opts,
+			unwrap_angle,
+			unwrap_margin,
+			cache,
+			allocator,
+			override_slices: merge_slices.array_view(),
+			node_path: "merged");
+		if (catch err = bp)
+		{
+			if (err != BAKE_EMPTY_SCENE) return err~;
+		}
+		else
+		{
+			baked.merged = true;
+			baked.part_map[bp.part_name] = 0;
+			baked.parts.push(bp);
+		}
+	}
+
+	// Preserve visible instanced sets alongside the merged non-instanced mesh so Wave 3A
+	// exports both and instanced-only scenes do not fail `--merge` with BAKE_EMPTY_SCENE.
+	ProtoBuildCtx pctx = make_proto_ctx(
+		scene, baked, shaders, mat_opaque, opts, unwrap_angle, unwrap_margin, cache, allocator, direct_only: false);
+	foreach (&ni : scene.instances)
+	{
+		if (ni.hidden) continue;
+		(void)emit_baked_instance_set(
+			&pctx,
+			ni.name,
+			ni.name,
+			&ni.inst,
+			is_group_child: false,
+			register_root: true)!;
+	}
+	foreach (&grp : scene.groups)
+	{
+		if (grp.hidden) continue;
+		collect_merged_group_instances(&pctx, grp.name, &grp.group, ident)!;
+	}
+
+	if (baked.parts.len() == 0 && baked.instances.len() == 0) return BAKE_EMPTY_SCENE~;
 }
 
 <*
@@ -2815,7 +3432,7 @@ fn BakedScene? bake_scene(
 	};
 	defer occ.free();
 
-	if (opts.single_atlas && visible_non_empty > 1 && scene.groups.len() == 0)
+	if (opts.single_atlas && visible_non_empty > 1 && scene.groups.len() == 0 && scene.instances.len() == 0)
 	{
 		if (bake_shared_scene_atlas(
 			scene,
@@ -2834,6 +3451,9 @@ fn BakedScene? bake_scene(
 			return baked;
 		}
 	}
+
+	ProtoBuildCtx pctx = make_proto_ctx(
+		scene, &baked, shaders, mat_opaque, opts, unwrap_angle, unwrap_margin, cache, allocator, direct_only: false);
 
 	foreach (part_idx, &part : scene.parts)
 	{
@@ -2875,6 +3495,7 @@ fn BakedScene? bake_scene(
 		BakedGroup bg = bake_group_rec(
 			scene,
 			&baked,
+			&pctx,
 			grp.name,
 			&grp.group,
 			ident,
@@ -2893,7 +3514,19 @@ fn BakedScene? bake_scene(
 		baked.groups.push(bg);
 	}
 
-	if (baked.parts.len() == 0) return BAKE_EMPTY_SCENE~;
+	foreach (&ni : scene.instances)
+	{
+		if (ni.hidden) continue;
+		(void)emit_baked_instance_set(
+			&pctx,
+			ni.name,
+			ni.name,
+			&ni.inst,
+			is_group_child: false,
+			register_root: true)!;
+	}
+
+	if (baked.parts.len() == 0 && baked.instances.len() == 0) return BAKE_EMPTY_SCENE~;
 	return baked;
 }
 
@@ -2973,10 +3606,39 @@ fn bool mesh_has_direct_textures(
 	return false;
 }
 
+fn bool proto_has_direct_textures(
+	mesh::Scene* scene,
+	mesh::ProtoId proto_id,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	int depth = 0) @local
+{
+	if (depth >= MAX_PROTO_NESTING) return false;
+	mesh::ScenePrototype*? pr = scene.find_prototype(proto_id);
+	if (catch pr) return false;
+	switch (pr.kind)
+	{
+		case MESH:
+			return mesh_has_direct_textures(scene, &pr.mesh, shaders);
+		case GROUP:
+			return group_has_direct_textures(scene, &pr.group, shaders, depth + 1);
+	}
+}
+
+fn bool instance_set_has_direct_textures(
+	mesh::Scene* scene,
+	mesh::SceneInstanceSet* inst,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	int depth = 0) @local
+{
+	if (inst == null || inst.transforms.len() == 0) return false;
+	return proto_has_direct_textures(scene, inst.proto_id, shaders, depth);
+}
+
 fn bool group_has_direct_textures(
 	mesh::Scene* scene,
 	mesh::SceneGroup* grp,
-	HashMap {mesh::MatId, TexProgram}* shaders) @local
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	int depth = 0) @local
 {
 	foreach (&c : grp.children)
 	{
@@ -2985,18 +3647,21 @@ fn bool group_has_direct_textures(
 			case MESH:
 				if (mesh_has_direct_textures(scene, &c.mesh, shaders)) return true;
 			case GROUP:
-				if (c.group != null && group_has_direct_textures(scene, c.group, shaders)) return true;
+				if (c.group != null && group_has_direct_textures(scene, c.group, shaders, depth)) return true;
+			case INSTANCES:
+				if (instance_set_has_direct_textures(scene, c.inst, shaders, depth)) return true;
 		}
 	}
 	return false;
 }
 
 <*
- Return true if any visible part or group (or named `part_name`) references an unmodified direct `load_mat(...)` material.
+ Return true if any visible part, group, or instanced placement set (or named `part_name`)
+ references an unmodified direct `load_mat(...)` material.
 
  @param [&in] scene : "Scene to inspect"
  @param [in] shaders : "Compiled material shader map"
- @param part_name : "Optional single part or group filter (empty checks all visible items)"
+ @param part_name : "Optional single part, group, or instance set filter (empty checks all visible items)"
 
  @return "True when at least one face uses a direct texture material"
 *>
@@ -3029,6 +3694,18 @@ fn bool scene_has_direct_textures(
 			continue;
 		}
 		if (group_has_direct_textures(scene, &grp.group, shaders)) return true;
+	}
+	foreach (&ni : scene.instances)
+	{
+		if (part_name.len > 0)
+		{
+			if (ni.name != part_name) continue;
+		}
+		else if (ni.hidden)
+		{
+			continue;
+		}
+		if (instance_set_has_direct_textures(scene, &ni.inst, shaders)) return true;
 	}
 	return false;
 }
@@ -3128,6 +3805,7 @@ fn BakedPart? build_direct_part(
 fn BakedGroup? build_direct_group_rec(
 	mesh::Scene* scene,
 	BakedScene* baked,
+	ProtoBuildCtx* pctx,
 	String group_name,
 	mesh::SceneGroup* grp,
 	Mat4d parent_xform,
@@ -3182,12 +3860,14 @@ fn BakedGroup? build_direct_group_rec(
 					.name = c.name.copy(allocator),
 					.kind = MESH,
 					.part_idx = slot,
+					.inst_idx = -1,
 				});
 			case GROUP:
 				if (c.group == null) continue;
 				BakedGroup sub = build_direct_group_rec(
 					scene,
 					baked,
+					pctx,
 					c.name,
 					c.group,
 					cur_xform,
@@ -3203,6 +3883,21 @@ fn BakedGroup? build_direct_group_rec(
 					.kind = GROUP,
 					.part_idx = -1,
 					.group = heap_sub,
+					.inst_idx = -1,
+				});
+			case INSTANCES:
+				sz islot = emit_baked_instance_set(
+					pctx,
+					c.name,
+					child_path,
+					c.inst,
+					is_group_child: true)!;
+				if (islot < 0) continue;
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = INSTANCES,
+					.part_idx = -1,
+					.inst_idx = islot,
 				});
 		}
 	}
@@ -3241,6 +3936,9 @@ fn BakedScene? build_direct_scene(
 	bool[] mat_opaque = opts.cull_hidden ? build_bake_opaque_mask(scene, shaders, opts, allocator) : {};
 	defer if (mat_opaque.len > 0) alloc::free(allocator, mat_opaque);
 
+	ProtoBuildCtx pctx = make_proto_ctx(
+		scene, &baked, shaders, mat_opaque, opts, 0.0, 0.0, null, allocator, direct_only: true);
+
 	if (opts.part_name.len > 0)
 	{
 		if (try idx = scene.part_map[opts.part_name])
@@ -3258,6 +3956,7 @@ fn BakedScene? build_direct_scene(
 			BakedGroup bg = build_direct_group_rec(
 				scene,
 				&baked,
+				&pctx,
 				grp.name,
 				&grp.group,
 				kmath::mat4d_identity(),
@@ -3267,7 +3966,20 @@ fn BakedScene? build_direct_scene(
 				allocator)!;
 			baked.group_map[bg.name] = 0;
 			baked.groups.push(bg);
-			if (baked.parts.len() == 0) return BAKE_EMPTY_SCENE~;
+			if (baked.parts.len() == 0 && baked.instances.len() == 0) return BAKE_EMPTY_SCENE~;
+			return baked;
+		}
+		if (try iidx = scene.instance_map[opts.part_name])
+		{
+			mesh::SceneNamedInstanceSet* ni = scene.instances.get_ref(iidx);
+			sz islot = emit_baked_instance_set(
+				&pctx,
+				ni.name,
+				ni.name,
+				&ni.inst,
+				is_group_child: false,
+				register_root: true)!;
+			if (islot < 0) return BAKE_EMPTY_SCENE~;
 			return baked;
 		}
 		return BAKE_PART_NOT_FOUND~;
@@ -3295,12 +4007,40 @@ fn BakedScene? build_direct_scene(
 			if (grp.hidden) continue;
 			append_group_meshes_world(&merged, &grp.group, ident, &merged_count, allocator);
 		}
-		if (merged_count == 0 || merged.faces.len() == 0) return BAKE_EMPTY_SCENE~;
+		if (merged_count > 0 && merged.faces.len() > 0)
+		{
+			BakedPart? bp = build_direct_part(
+				scene, &baked, -1, "merged", &merged, shaders, mat_opaque, opts, allocator);
+			if (catch err = bp)
+			{
+				if (err != BAKE_EMPTY_SCENE) return err~;
+			}
+			else
+			{
+				baked.merged = true;
+				baked.part_map[bp.part_name] = 0;
+				baked.parts.push(bp);
+			}
+		}
 
-		BakedPart bp = build_direct_part(scene, &baked, -1, "merged", &merged, shaders, mat_opaque, opts, allocator)!;
-		baked.merged = true;
-		baked.part_map[bp.part_name] = 0;
-		baked.parts.push(bp);
+		foreach (&ni : scene.instances)
+		{
+			if (ni.hidden) continue;
+			(void)emit_baked_instance_set(
+				&pctx,
+				ni.name,
+				ni.name,
+				&ni.inst,
+				is_group_child: false,
+				register_root: true)!;
+		}
+		foreach (&grp : scene.groups)
+		{
+			if (grp.hidden) continue;
+			collect_merged_group_instances(&pctx, grp.name, &grp.group, ident)!;
+		}
+
+		if (baked.parts.len() == 0 && baked.instances.len() == 0) return BAKE_EMPTY_SCENE~;
 		return baked;
 	}
 
@@ -3325,6 +4065,7 @@ fn BakedScene? build_direct_scene(
 		BakedGroup bg = build_direct_group_rec(
 			scene,
 			&baked,
+			&pctx,
 			grp.name,
 			&grp.group,
 			ident,
@@ -3337,7 +4078,19 @@ fn BakedScene? build_direct_scene(
 		baked.groups.push(bg);
 	}
 
-	if (baked.parts.len() == 0) return BAKE_EMPTY_SCENE~;
+	foreach (&ni : scene.instances)
+	{
+		if (ni.hidden) continue;
+		(void)emit_baked_instance_set(
+			&pctx,
+			ni.name,
+			ni.name,
+			&ni.inst,
+			is_group_child: false,
+			register_root: true)!;
+	}
+
+	if (baked.parts.len() == 0 && baked.instances.len() == 0) return BAKE_EMPTY_SCENE~;
 	return baked;
 }
 

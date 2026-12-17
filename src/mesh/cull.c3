@@ -1051,6 +1051,9 @@ fn void cull_collect_group_occluders(
 				{
 					cull_collect_group_occluders(scene, child_path, c.name, c.group, cur, extras);
 				}
+			case INSTANCES:
+				// Instanced children are excluded from peer contact culling: prototypes shouldn't cull world peers.
+				break;
 		}
 	}
 }
@@ -1116,6 +1119,7 @@ fn CullStats cull_scene_part_contacts(
 			extras.push(&peer.mesh);
 		}
 
+		// Top-level `scene.instances` are also omitted: prototypes are local-space assets, not placed peers.
 		Mat4d ident = kmath::mat4d_identity();
 		foreach (&g : scene.groups)
 		{

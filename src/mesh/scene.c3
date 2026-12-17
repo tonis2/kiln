@@ -11,7 +11,16 @@ import std::collections::map;
 import std::math;
 import kiln::kmath;
 
-excuse PART_NOT_FOUND, GROUP_NOT_FOUND, MATERIAL_NOT_FOUND, ANIMATION_NOT_FOUND;
+excuse PART_NOT_FOUND, GROUP_NOT_FOUND, INSTANCE_NOT_FOUND, MATERIAL_NOT_FOUND, ANIMATION_NOT_FOUND;
+
+<* Index into `Scene.prototypes` identifying a deduplicated mesh or group prototype. *>
+typedef ProtoId @constinit = uint;
+
+<* Sentinel `ProtoId` indicating an unset or invalid prototype reference. *>
+const ProtoId INVALID_PROTO = uint::max;
+
+<* Upper safety cap on instance transforms per instanced placement set. *>
+const sz MAX_INSTANCE_COUNT = 65536;
 
 <* Default neutral light-grey sRGB base color for untextured geometry. *>
 const Vec4f DEFAULT_BASE_COLOR = { 0.78f, 0.78f, 0.80f, 1.0f };
@@ -134,15 +143,94 @@ enum GroupChildKind : char
 {
 	MESH,
 	GROUP,
+	INSTANCES,
 }
 
-<* One named child entry inside a `SceneGroup` (either a leaf mesh or a nested sub-group). *>
+<* Discriminant for the asset kind stored in a `ScenePrototype`. *>
+enum ProtoKind : char
+{
+	MESH,
+	GROUP,
+}
+
+<* Deduplicated prototype asset owned by `Scene.prototypes`. *>
+struct ScenePrototype
+{
+	String name;        // optional label copied onto `Scene.allocator`
+	ProtoKind kind;     // MESH or GROUP
+	PolyMesh mesh;      // owned prototype mesh when `kind == MESH`
+	SceneGroup group;   // owned prototype group hierarchy when `kind == GROUP`
+	ulong content_hash; // structural 64-bit hash used for prototype deduplication
+}
+
+<* Per-instance local TRS placement and optional RGBA tint within a `SceneInstanceSet`. *>
+struct InstanceTransform
+{
+	Vec3d translation; // local translation in meters relative to set frame
+	Vec4d rotation;    // local unit quaternion `{ x, y, z, w }`
+	Vec3d scale;       // local non-uniform scale factors
+	bool has_color;    // true when `color` carries a per-instance tint (`_COLOR_0`)
+	Vec4f color;       // display sRGB RGBA tint when `has_color` is true
+}
+
+<*
+ Return an identity `InstanceTransform` with zero translation, identity rotation,
+ unit scale, and disabled color tint.
+
+ @return "Identity instance transform"
+*>
+fn InstanceTransform instance_transform_identity()
+{
+	return {
+		.translation = { 0.0, 0.0, 0.0 },
+		.rotation = kmath::quat_identity(),
+		.scale = { 1.0, 1.0, 1.0 },
+		.has_color = false,
+		.color = { 1.0f, 1.0f, 1.0f, 1.0f },
+	};
+}
+
+<*
+ Compose `self`'s local TRS into a double-precision 4x4 transform matrix (`T * R * S`).
+
+ @param [&in] self : "Instance transform to compose"
+
+ @return "Local 4x4 transform matrix"
+*>
+fn Mat4d InstanceTransform.local_matrix(&self)
+{
+	return kmath::mat4d_from_trs(self.translation, self.rotation, self.scale);
+}
+
+<* Placement set referencing a `ScenePrototype` by `ProtoId` with an array of instance transforms. *>
+struct SceneInstanceSet
+{
+	Allocator allocator;                 // owner of `extras`, `transforms`, and `anims`
+	ProtoId proto_id;                    // index into `Scene.prototypes`, or `INVALID_PROTO`
+	Vec3d translation;                   // local glTF set node translation in meters
+	Vec4d rotation;                      // local glTF set node unit quaternion `{ x, y, z, w }`
+	Vec3d scale;                         // local glTF set node scale factors
+	NodeExtras extras;                   // optional glTF node `extras` metadata
+	List {InstanceTransform} transforms; // insertion-ordered per-instance placements
+	List {NodeAnimBinding} anims;        // declarative animation bindings attached to this set node
+}
+
+<* One named top-level instanced placement set inside a `Scene`. *>
+struct SceneNamedInstanceSet
+{
+	String name;           // owned by `Scene.allocator`
+	SceneInstanceSet inst; // owned instanced placement set
+	bool hidden;           // skipped during scene export/render/lint when true
+}
+
+<* One named child entry inside a `SceneGroup` (mesh, nested sub-group, or instance set). *>
 struct GroupChild
 {
-	String name;           // owned by parent `SceneGroup.allocator`
-	GroupChildKind kind;   // MESH or GROUP
-	PolyMesh mesh;         // owned geometry when `kind == MESH`
-	SceneGroup* group;     // owned sub-group when `kind == GROUP`
+	String name;            // owned by parent `SceneGroup.allocator`
+	GroupChildKind kind;    // MESH, GROUP, or INSTANCES
+	PolyMesh mesh;          // owned geometry when `kind == MESH`
+	SceneGroup* group;      // owned sub-group when `kind == GROUP`
+	SceneInstanceSet* inst; // owned instance set when `kind == INSTANCES`
 }
 
 <*
@@ -206,6 +294,12 @@ fn void SceneGroup.free(&self)
 						c.group.free();
 						alloc::free(self.allocator, c.group);
 					}
+				case INSTANCES:
+					if (c.inst != null)
+					{
+						c.inst.free();
+						alloc::free(self.allocator, c.inst);
+					}
 			}
 		}
 		self.children.free();
@@ -254,6 +348,18 @@ fn SceneGroup SceneGroup.clone(&self, Allocator allocator)
 					.name = c.name.copy(allocator),
 					.kind = GROUP,
 					.group = sub_copy,
+				});
+			case INSTANCES:
+				SceneInstanceSet* inst_copy = null;
+				if (c.inst != null)
+				{
+					inst_copy = alloc::new(allocator, SceneInstanceSet);
+					*inst_copy = c.inst.clone(allocator);
+				}
+				copy.children.push({
+					.name = c.name.copy(allocator),
+					.kind = INSTANCES,
+					.inst = inst_copy,
 				});
 		}
 	}
@@ -324,6 +430,37 @@ fn void SceneGroup.add_group(&self, String name, SceneGroup sub)
 }
 
 <*
+ Append a named instanced placement set to `self`, taking ownership of `inst`.
+
+ Moves directly when `inst.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `inst`. Callers must not call `inst.free()` afterwards.
+
+ @param [&inout] self : "Target group"
+ @param name : "Child node name (copied)"
+ @param inst : "Owned instance set moved into the group"
+ @require self.allocator != null : "Group not initialized"
+ @require name.len > 0 : "Child name cannot be empty"
+*>
+fn void SceneGroup.add_instances(&self, String name, SceneInstanceSet inst)
+{
+	SceneInstanceSet* heap_inst = alloc::new(self.allocator, SceneInstanceSet);
+	if (inst.allocator == self.allocator)
+	{
+		*heap_inst = inst;
+	}
+	else
+	{
+		*heap_inst = inst.clone(self.allocator);
+		inst.free();
+	}
+	self.children.push({
+		.name = name.copy(self.allocator),
+		.kind = INSTANCES,
+		.inst = heap_inst,
+	});
+}
+
+<*
  Compose `self`'s local glTF TRS into a double-precision 4x4 transform matrix (`T * R * S`).
 
  @param [&in] self : "Group to query"
@@ -388,14 +525,15 @@ fn void? SceneGroup.apply_scale(&self, double scale_x, double scale_y, double sc
 }
 
 <*
- Compute the world-space AABB of all descendant mesh vertices under `parent_xform * self.local_matrix()`.
+ Compute the world-space AABB of all descendant geometry under `parent_xform * self.local_matrix()`.
 
  @param [&in] self : "Group to bound"
  @param parent_xform : "Accumulated ancestor transform matrix"
+ @param [in] scene : "Optional scene used to resolve `INSTANCES` prototype bounds"
 
  @return "World-space bounding box (invalid when no descendant vertices exist)"
 *>
-fn Aabb3d SceneGroup.aabb(&self, Mat4d parent_xform = kmath::mat4d_identity())
+fn Aabb3d SceneGroup.aabb(&self, Mat4d parent_xform = kmath::mat4d_identity(), Scene* scene = null)
 {
 	Mat4d cur = parent_xform.mul(self.local_matrix());
 	Aabb3d box;
@@ -411,7 +549,12 @@ fn Aabb3d SceneGroup.aabb(&self, Mat4d parent_xform = kmath::mat4d_identity())
 			case GROUP:
 				if (c.group != null)
 				{
-					box.merge(c.group.aabb(cur));
+					box.merge(c.group.aabb(cur, scene));
+				}
+			case INSTANCES:
+				if (c.inst != null && scene != null)
+				{
+					box.merge(c.inst.aabb(scene, cur));
 				}
 		}
 	}
@@ -419,13 +562,14 @@ fn Aabb3d SceneGroup.aabb(&self, Mat4d parent_xform = kmath::mat4d_identity())
 }
 
 <*
- Return true if `self` or any nested sub-group contains at least one non-empty mesh.
+ Return true if `self` or any nested sub-group contains at least one non-empty mesh or non-empty instance set.
 
  @param [&in] self : "Group to inspect"
+ @param [in] scene : "Optional scene used to resolve `INSTANCES` prototype geometry"
 
  @return "True when descendant geometry exists"
 *>
-fn bool SceneGroup.has_geometry(&self)
+fn bool SceneGroup.has_geometry(&self, Scene* scene = null)
 {
 	foreach (&c : self.children)
 	{
@@ -434,7 +578,9 @@ fn bool SceneGroup.has_geometry(&self)
 			case MESH:
 				if (c.mesh.verts.len() > 0 && c.mesh.faces.len() > 0) return true;
 			case GROUP:
-				if (c.group != null && c.group.has_geometry()) return true;
+				if (c.group != null && c.group.has_geometry(scene)) return true;
+			case INSTANCES:
+				if (c.inst != null && c.inst.has_geometry(scene)) return true;
 		}
 	}
 	return false;
@@ -450,7 +596,7 @@ fn bool SceneGroup.has_geometry(&self)
 fn bool SceneGroup.has_animations(&self) @inline => self.anims.len() > 0;
 
 <*
- Return true if `self` or any descendant mesh/sub-group has at least one attached animation binding.
+ Return true if `self` or any descendant mesh/sub-group/instance set has at least one attached animation binding.
 
  @param [&in] self : "Group to inspect recursively"
 
@@ -467,6 +613,8 @@ fn bool SceneGroup.has_any_animations(&self)
 				if (c.mesh.has_animations()) return true;
 			case GROUP:
 				if (c.group != null && c.group.has_any_animations()) return true;
+			case INSTANCES:
+				if (c.inst != null && c.inst.has_animations()) return true;
 		}
 	}
 	return false;
@@ -492,6 +640,240 @@ fn void SceneGroup.add_anim(&self, NodeAnimBinding binding)
 	NodeAnimBinding owned = binding.clone(self.allocator);
 	binding.free();
 	self.anims.push(owned);
+}
+
+<*
+ Initialize an empty `SceneInstanceSet` with identity TRS backed by `allocator`.
+
+ @param [&out] self : "Instance set to initialize"
+ @param [&inout] allocator : "Owner allocator for extras, transforms, and animations"
+ @param proto_id : "Referenced prototype id in `Scene.prototypes` (defaults to `INVALID_PROTO`)"
+*>
+fn void SceneInstanceSet.init(&self, Allocator allocator, ProtoId proto_id = INVALID_PROTO)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.proto_id = proto_id;
+	self.rotation = kmath::quat_identity();
+	self.scale = { 1.0, 1.0, 1.0 };
+	self.extras.init(allocator);
+	self.transforms.init(allocator);
+	self.anims.init(allocator, 0);
+}
+
+<*
+ Release all transforms, animation bindings, and extras owned by `self`.
+
+ @param [&inout] self : "Instance set to free"
+*>
+fn void SceneInstanceSet.free(&self)
+{
+	if (self.allocator != null)
+	{
+		self.transforms.free();
+		foreach (&a : self.anims) a.free();
+		self.anims.free();
+		self.extras.free();
+	}
+	*self = {};
+}
+
+<*
+ Deep-copy `self` onto `allocator`.
+
+ @param [&in] self : "Source instance set"
+ @param [&inout] allocator : "Owner allocator for the copy"
+
+ @return "Independent deep copy"
+*>
+fn SceneInstanceSet SceneInstanceSet.clone(&self, Allocator allocator)
+{
+	SceneInstanceSet copy;
+	copy.init(allocator, self.proto_id);
+	copy.translation = self.translation;
+	copy.rotation = self.rotation;
+	copy.scale = self.scale;
+	copy.extras.merge_from(&self.extras);
+	if (self.transforms.len() > 0)
+	{
+		copy.transforms.reserve(self.transforms.len());
+		copy.transforms.push_all(self.transforms.array_view());
+	}
+	if (self.anims.len() > 0)
+	{
+		copy.anims.reserve(self.anims.len());
+		foreach (&a : self.anims)
+		{
+			copy.anims.push(a.clone(allocator));
+		}
+	}
+	return copy;
+}
+
+<*
+ Compose `self`'s local glTF TRS into a double-precision 4x4 transform matrix (`T * R * S`).
+
+ @param [&in] self : "Instance set to query"
+
+ @return "Local 4x4 transform matrix"
+*>
+fn Mat4d SceneInstanceSet.local_matrix(&self)
+{
+	return kmath::mat4d_from_trs(self.translation, self.rotation, self.scale);
+}
+
+<*
+ Translate `self` in place by `(dx, dy, dz)` meters.
+
+ @param [&inout] self : "Instance set to translate"
+ @param dx : "Delta X in meters"
+ @param dy : "Delta Y in meters"
+ @param dz : "Delta Z in meters"
+ @require math::is_finite(dx) && math::is_finite(dy) && math::is_finite(dz) : "Translation must be finite"
+*>
+fn void SceneInstanceSet.move(&self, double dx, double dy, double dz)
+{
+	self.translation += { dx, dy, dz };
+}
+
+<*
+ Rotate `self` around the parent origin by intrinsic XYZ Euler degrees (`Rz * Ry * Rx`),
+ updating both local translation and quaternion rotation.
+
+ @param [&inout] self : "Instance set to rotate"
+ @param rx_deg : "Rotation around X in degrees"
+ @param ry_deg : "Rotation around Y in degrees"
+ @param rz_deg : "Rotation around Z in degrees"
+ @require math::is_finite(rx_deg) && math::is_finite(ry_deg) && math::is_finite(rz_deg) : "Rotation must be finite"
+*>
+fn void SceneInstanceSet.rot(&self, double rx_deg, double ry_deg, double rz_deg)
+{
+	Vec4d q = kmath::quat_from_euler_deg({ rx_deg, ry_deg, rz_deg });
+	self.translation = kmath::quat_rotate_vec3d(q, self.translation);
+	self.rotation = kmath::quat_norm(kmath::quat_mul(q, self.rotation));
+}
+
+<*
+ Scale `self` around the parent origin by `(scale_x, scale_y, scale_z)`, rejecting zero or non-finite factors.
+
+ @param [&inout] self : "Instance set to scale"
+ @param scale_x : "Scale factor along X"
+ @param scale_y : "Scale factor along Y"
+ @param scale_z : "Scale factor along Z"
+
+ @return? INVALID_OP_ARGS
+*>
+fn void? SceneInstanceSet.apply_scale(&self, double scale_x, double scale_y, double scale_z)
+{
+	if (!math::is_finite(scale_x) || !math::is_finite(scale_y) || !math::is_finite(scale_z)
+		|| scale_x == 0.0 || scale_y == 0.0 || scale_z == 0.0)
+	{
+		return INVALID_OP_ARGS~;
+	}
+	self.translation = { self.translation.x * scale_x, self.translation.y * scale_y, self.translation.z * scale_z };
+	self.scale = { self.scale.x * scale_x, self.scale.y * scale_y, self.scale.z * scale_z };
+}
+
+<*
+ Return true if `self` has at least one animation binding attached directly to this instance set node.
+
+ @param [&in] self : "Instance set to inspect"
+
+ @return "True when `self.anims` is non-empty"
+*>
+fn bool SceneInstanceSet.has_animations(&self) @inline => self.anims.len() > 0;
+
+<*
+ Attach a declarative animation binding to `self`, taking ownership of `binding`.
+
+ Moves directly when `binding.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `binding`. Callers must not call `binding.free()` afterwards.
+
+ @param [&inout] self : "Target instance set"
+ @param binding : "Owned animation binding moved into `self`"
+ @require self.allocator != null : "SceneInstanceSet not initialized"
+*>
+fn void SceneInstanceSet.add_anim(&self, NodeAnimBinding binding)
+{
+	if (binding.allocator == self.allocator)
+	{
+		self.anims.push(binding);
+		return;
+	}
+	NodeAnimBinding owned = binding.clone(self.allocator);
+	binding.free();
+	self.anims.push(owned);
+}
+
+<*
+ Return true if `self` has at least one instance transform and its prototype in `scene`
+ contains non-empty geometry.
+
+ @param [&in] self : "Instance set to inspect"
+ @param [in] scene : "Scene owning `self.proto_id`"
+
+ @return "True when resolved prototype geometry and at least one instance exist"
+*>
+fn bool SceneInstanceSet.has_geometry(&self, Scene* scene)
+{
+	if (scene == null || self.transforms.len() == 0) return false;
+	if (self.proto_id == INVALID_PROTO || (sz)self.proto_id >= scene.prototypes.len()) return false;
+	ScenePrototype* pr = scene.prototypes.get_ref((sz)self.proto_id);
+	switch (pr.kind)
+	{
+		case MESH:  return !pr.mesh.is_empty();
+		case GROUP: return pr.group.has_geometry(scene);
+	}
+}
+
+<*
+ Compute the world-space AABB across all instances in `self` in O(N) time by transforming
+ the 8 corners of the prototype's AABB through `parent_xform * self.local_matrix() * tr.local_matrix()`.
+
+ @param [&in] self : "Instance set to bound"
+ @param [in] scene : "Scene owning `self.proto_id`"
+ @param parent_xform : "Accumulated ancestor transform matrix"
+
+ @return "World-space bounding box (invalid when empty or prototype missing)"
+*>
+fn Aabb3d SceneInstanceSet.aabb(&self, Scene* scene, Mat4d parent_xform = kmath::mat4d_identity())
+{
+	if (scene == null || self.transforms.len() == 0) return {};
+	if (self.proto_id == INVALID_PROTO || (sz)self.proto_id >= scene.prototypes.len()) return {};
+
+	ScenePrototype* pr = scene.prototypes.get_ref((sz)self.proto_id);
+	Aabb3d proto_box;
+	switch (pr.kind)
+	{
+		case MESH:
+			proto_box = pr.mesh.aabb();
+		case GROUP:
+			proto_box = pr.group.aabb(kmath::mat4d_identity(), scene);
+	}
+	if (!proto_box.valid) return {};
+
+	Vec3d[8] corners = {
+		{ proto_box.min.x, proto_box.min.y, proto_box.min.z },
+		{ proto_box.max.x, proto_box.min.y, proto_box.min.z },
+		{ proto_box.min.x, proto_box.max.y, proto_box.min.z },
+		{ proto_box.max.x, proto_box.max.y, proto_box.min.z },
+		{ proto_box.min.x, proto_box.min.y, proto_box.max.z },
+		{ proto_box.max.x, proto_box.min.y, proto_box.max.z },
+		{ proto_box.min.x, proto_box.max.y, proto_box.max.z },
+		{ proto_box.max.x, proto_box.max.y, proto_box.max.z },
+	};
+
+	Mat4d set_xform = parent_xform.mul(self.local_matrix());
+	Aabb3d out;
+	foreach (&tr : self.transforms)
+	{
+		Mat4d xform = set_xform.mul(tr.local_matrix());
+		foreach (c : corners)
+		{
+			out.expand(xform.mul_point(c));
+		}
+	}
+	return out;
 }
 
 <* Declarative animation binding targeting a named `Scene` material. *>
@@ -543,24 +925,27 @@ struct AnimFlipbookInfo
 <* Optional callback used by `Scene.materialize_animations` to infer flipbook grid dims from a material name. *>
 alias FlipbookLookupFn = fn AnimFlipbookInfo(void* ctx, String mat_name);
 
-<* Mutable modeling scene holding insertion-ordered parts, hierarchical groups, and materials. *>
+<* Mutable modeling scene holding insertion-ordered parts, hierarchical groups, prototypes, instances, and materials. *>
 struct Scene
 {
-	Allocator allocator;                // owner of all strings, maps, parts, and groups
-	List {MaterialDef} materials;       // slot 0 is always `"default"`
-	HashMap {String, MatId} mat_map;    // material name -> slot id
-	List {ScenePart} parts;             // insertion-ordered root mesh parts
-	HashMap {String, sz} part_map;      // part name -> index in `parts`
-	List {SceneNamedGroup} groups;      // insertion-ordered root hierarchical groups
-	HashMap {String, sz} group_map;     // group name -> index in `groups`
-	List {AnimClip} animations;         // insertion-ordered animation clips
-	List {MatAnimEntry} mat_anims;      // declarative material animation bindings
-	List {SceneClipConfig} clip_configs;// explicit per-clip duration/loop overrides
-	String default_clip;                // preferred default clip name (owned, empty when unset)
-	String last_part;                   // most recently created/modified part or group name (owned)
-	bool default_smooth;                // scene-wide default shading
-	float default_smooth_angle;         // scene-wide default crease angle in degrees
-	PivotMode default_pivot;            // scene-wide default export pivot mode
+	Allocator allocator;                    // owner of all strings, maps, parts, groups, prototypes, and instances
+	List {MaterialDef} materials;           // slot 0 is always `"default"`
+	HashMap {String, MatId} mat_map;        // material name -> slot id
+	List {ScenePart} parts;                 // insertion-ordered root mesh parts
+	HashMap {String, sz} part_map;          // part name -> index in `parts`
+	List {SceneNamedGroup} groups;          // insertion-ordered root hierarchical groups
+	HashMap {String, sz} group_map;         // group name -> index in `groups`
+	List {ScenePrototype} prototypes;       // deduplicated mesh and group prototypes indexed by `ProtoId`
+	List {SceneNamedInstanceSet} instances; // insertion-ordered root instanced placement sets
+	HashMap {String, sz} instance_map;      // instance set name -> index in `instances`
+	List {AnimClip} animations;             // insertion-ordered animation clips
+	List {MatAnimEntry} mat_anims;          // declarative material animation bindings
+	List {SceneClipConfig} clip_configs;    // explicit per-clip duration/loop overrides
+	String default_clip;                    // preferred default clip name (owned, empty when unset)
+	String last_part;                       // most recently created/modified part, group, or instance set name (owned)
+	bool default_smooth;                    // scene-wide default shading
+	float default_smooth_angle;             // scene-wide default crease angle in degrees
+	PivotMode default_pivot;                // scene-wide default export pivot mode
 }
 
 <*
@@ -615,6 +1000,9 @@ fn void Scene.init(&self, Allocator allocator)
 	self.part_map.init(allocator);
 	self.groups.init(allocator);
 	self.group_map.init(allocator);
+	self.prototypes.init(allocator);
+	self.instances.init(allocator);
+	self.instance_map.init(allocator);
 	self.animations.init(allocator);
 	self.mat_anims.init(allocator, 0);
 	self.clip_configs.init(allocator, 0);
@@ -651,6 +1039,25 @@ fn void Scene.free(&self)
 	self.groups.free();
 	self.group_map.free();
 
+	foreach (&ni : self.instances)
+	{
+		alloc::free(self.allocator, ni.name);
+		ni.inst.free();
+	}
+	self.instances.free();
+	self.instance_map.free();
+
+	foreach (&pr : self.prototypes)
+	{
+		if (pr.name.len > 0) alloc::free(self.allocator, pr.name);
+		switch (pr.kind)
+		{
+			case MESH:  pr.mesh.free();
+			case GROUP: pr.group.free();
+		}
+	}
+	self.prototypes.free();
+
 	foreach (&a : self.animations) a.free();
 	self.animations.free();
 
@@ -683,6 +1090,9 @@ fn Scene Scene.clone(&self, Allocator allocator)
 	copy.part_map.init(allocator);
 	copy.groups.init(allocator, self.groups.len());
 	copy.group_map.init(allocator);
+	copy.prototypes.init(allocator, self.prototypes.len());
+	copy.instances.init(allocator, self.instances.len());
+	copy.instance_map.init(allocator);
 	copy.animations.init(allocator, self.animations.len());
 	copy.mat_anims.init(allocator, self.mat_anims.len());
 	copy.clip_configs.init(allocator, self.clip_configs.len());
@@ -732,6 +1142,33 @@ fn Scene Scene.clone(&self, Allocator allocator)
 		};
 		copy.groups.push(dg);
 		copy.group_map[dg.name] = i;
+	}
+
+	// Preserve prototype indices 1:1 so cloned instance sets keep valid `ProtoId` references.
+	foreach (&pr : self.prototypes)
+	{
+		ScenePrototype dpr = {
+			.name = pr.name.len > 0 ? pr.name.copy(allocator) : "",
+			.kind = pr.kind,
+			.content_hash = pr.content_hash,
+		};
+		switch (pr.kind)
+		{
+			case MESH:  dpr.mesh = pr.mesh.clone(allocator);
+			case GROUP: dpr.group = pr.group.clone(allocator);
+		}
+		copy.prototypes.push(dpr);
+	}
+
+	foreach (i, &ni : self.instances)
+	{
+		SceneNamedInstanceSet dni = {
+			.name = ni.name.copy(allocator),
+			.inst = ni.inst.clone(allocator),
+			.hidden = ni.hidden,
+		};
+		copy.instances.push(dni);
+		copy.instance_map[dni.name] = i;
 	}
 
 	foreach (&a : self.animations)
@@ -815,6 +1252,7 @@ fn void Scene.set_part(&self, String name, PolyMesh mesh, bool hidden = false)
 	// Copy `name` up front so removing a same-named group or freeing `last_part` cannot invalidate it.
 	String owned = name.copy(self.allocator);
 	(void)self.remove_group(owned);
+	(void)self.remove_instance_set(owned);
 	if (try idx = self.part_map[owned])
 	{
 		self.parts[idx].mesh.free();
@@ -979,6 +1417,14 @@ fn void scene_refresh_last_part(Scene* self) @local
 {
 	if (self.last_part.len > 0) alloc::free(self.allocator, self.last_part);
 	self.last_part = "";
+	foreach_r (&ni : self.instances)
+	{
+		if (!ni.hidden)
+		{
+			self.last_part = ni.name.copy(self.allocator);
+			return;
+		}
+	}
 	foreach_r (&g : self.groups)
 	{
 		if (!g.hidden)
@@ -1008,9 +1454,10 @@ fn void scene_refresh_last_part(Scene* self) @local
 *>
 fn void Scene.set_group(&self, String name, SceneGroup group, bool hidden = false)
 {
-	// Copy `name` up front so removing a same-named part or freeing `last_part` cannot invalidate it.
+	// Copy `name` up front so removing a same-named part/instance or freeing `last_part` cannot invalidate it.
 	String owned = name.copy(self.allocator);
 	(void)self.remove_part(owned);
+	(void)self.remove_instance_set(owned);
 	if (try idx = self.group_map[owned])
 	{
 		self.groups[idx].group.free();
@@ -1084,27 +1531,631 @@ fn bool Scene.remove_group(&self, String name)
 	return true;
 }
 
+const ulong PROTO_HASH_OFFSET @local = 0xcbf29ce484222325;
+const ulong PROTO_HASH_PRIME @local = 0x100000001b3;
+
+fn void proto_hash_u64(ulong* h, ulong v) @local @inline
+{
+	*h = kmath::splitmix64(*h ^ v);
+}
+
+fn void proto_hash_sz(ulong* h, sz v) @local @inline => proto_hash_u64(h, (ulong)v);
+fn void proto_hash_bool(ulong* h, bool v) @local @inline => proto_hash_u64(h, v ? 1 : 0);
+fn void proto_hash_uint(ulong* h, uint v) @local @inline => proto_hash_u64(h, (ulong)v);
+fn void proto_hash_int(ulong* h, int v) @local @inline => proto_hash_u64(h, (ulong)(long)v);
+
+fn void proto_hash_double(ulong* h, double v) @local @inline
+{
+	double norm = v == 0.0 ? 0.0 : v;
+	proto_hash_u64(h, bitcast(norm, ulong));
+}
+
+fn void proto_hash_float(ulong* h, float v) @local @inline
+{
+	float norm = v == 0.0f ? 0.0f : v;
+	proto_hash_u64(h, (ulong)bitcast(norm, uint));
+}
+
+fn void proto_hash_vec2f(ulong* h, Vec2f v) @local @inline
+{
+	proto_hash_float(h, v.x);
+	proto_hash_float(h, v.y);
+}
+
+fn void proto_hash_vec3d(ulong* h, Vec3d v) @local @inline
+{
+	proto_hash_double(h, v.x);
+	proto_hash_double(h, v.y);
+	proto_hash_double(h, v.z);
+}
+
+fn void proto_hash_vec4d(ulong* h, Vec4d v) @local @inline
+{
+	proto_hash_double(h, v.x);
+	proto_hash_double(h, v.y);
+	proto_hash_double(h, v.z);
+	proto_hash_double(h, v.w);
+}
+
+fn void proto_hash_vec4f(ulong* h, Vec4f v) @local @inline
+{
+	proto_hash_float(h, v.x);
+	proto_hash_float(h, v.y);
+	proto_hash_float(h, v.z);
+	proto_hash_float(h, v.w);
+}
+
+fn void proto_hash_str(ulong* h, String s) @local
+{
+	proto_hash_sz(h, s.len);
+	ulong sh = PROTO_HASH_OFFSET;
+	foreach (ch : s)
+	{
+		sh ^= (ulong)ch;
+		sh *= PROTO_HASH_PRIME;
+	}
+	proto_hash_u64(h, sh);
+}
+
+fn void proto_hash_extras(ulong* h, NodeExtras* ex) @local
+{
+	proto_hash_sz(h, ex.entries.len());
+	foreach (&e : ex.entries)
+	{
+		proto_hash_str(h, e.key);
+		proto_hash_str(h, e.json_val);
+	}
+}
+
+fn bool proto_extras_equals(NodeExtras* a, NodeExtras* b) @local
+{
+	if (a.entries.len() != b.entries.len()) return false;
+	foreach (i, &ea : a.entries)
+	{
+		ExtraEntry* eb = b.entries.get_ref(i);
+		if (ea.key != eb.key || ea.json_val != eb.json_val) return false;
+	}
+	return true;
+}
+
+fn void proto_hash_anims(ulong* h, List {NodeAnimBinding}* anims) @local
+{
+	proto_hash_sz(h, anims.len());
+	foreach (&b : *anims)
+	{
+		proto_hash_str(h, b.clip_name);
+		proto_hash_float(h, b.phase);
+		proto_hash_float(h, b.speed);
+		proto_hash_float(h, b.delay);
+		proto_hash_bool(h, b.has_space_override);
+		if (b.has_space_override) proto_hash_uint(h, (uint)b.space_override.ordinal);
+		proto_hash_bool(h, b.has_loop_override);
+		if (b.has_loop_override) proto_hash_bool(h, b.loop_override);
+
+		proto_hash_str(h, b.def.name);
+		proto_hash_float(h, b.def.duration);
+		proto_hash_bool(h, b.def.loop);
+		proto_hash_uint(h, (uint)b.def.space.ordinal);
+		proto_hash_bool(h, b.def.is_flipbook);
+		proto_hash_int(h, b.def.flipbook_cols);
+		proto_hash_int(h, b.def.flipbook_rows);
+		proto_hash_sz(h, b.def.tracks.len());
+		foreach (&tr : b.def.tracks)
+		{
+			proto_hash_uint(h, (uint)tr.kind.ordinal);
+			proto_hash_uint(h, (uint)tr.interp.ordinal);
+			proto_hash_uint(h, (uint)tr.ease.ordinal);
+			proto_hash_sz(h, tr.keys.len());
+			foreach (&k : tr.keys)
+			{
+				proto_hash_float(h, k.time);
+				for (sz ci = 0; ci < 4; ci++)
+				{
+					proto_hash_float(h, k.value[ci]);
+					proto_hash_float(h, k.in_tangent[ci]);
+					proto_hash_float(h, k.out_tangent[ci]);
+				}
+			}
+		}
+	}
+}
+
+fn bool proto_anims_equals(List {NodeAnimBinding}* a, List {NodeAnimBinding}* b) @local
+{
+	if (a.len() != b.len()) return false;
+	foreach (i, &ba : *a)
+	{
+		NodeAnimBinding* bb = b.get_ref(i);
+		if (ba.clip_name != bb.clip_name
+			|| ba.phase != bb.phase
+			|| ba.speed != bb.speed
+			|| ba.delay != bb.delay
+			|| ba.has_space_override != bb.has_space_override
+			|| (ba.has_space_override && ba.space_override != bb.space_override)
+			|| ba.has_loop_override != bb.has_loop_override
+			|| (ba.has_loop_override && ba.loop_override != bb.loop_override))
+		{
+			return false;
+		}
+		AnimDef* da = &ba.def;
+		AnimDef* db = &bb.def;
+		if (da.name != db.name
+			|| da.duration != db.duration
+			|| da.loop != db.loop
+			|| da.space != db.space
+			|| da.is_flipbook != db.is_flipbook
+			|| da.flipbook_cols != db.flipbook_cols
+			|| da.flipbook_rows != db.flipbook_rows
+			|| da.tracks.len() != db.tracks.len())
+		{
+			return false;
+		}
+		foreach (ti, &ta : da.tracks)
+		{
+			AnimTrackDef* tb = db.tracks.get_ref(ti);
+			if (ta.kind != tb.kind
+				|| ta.interp != tb.interp
+				|| ta.ease != tb.ease
+				|| ta.keys.len() != tb.keys.len())
+			{
+				return false;
+			}
+			foreach (ki, &ka : ta.keys)
+			{
+				AnimKeyframe* kb = tb.keys.get_ref(ki);
+				if (ka.time != kb.time) return false;
+				for (sz ci = 0; ci < 4; ci++)
+				{
+					if (ka.value[ci] != kb.value[ci]
+						|| ka.in_tangent[ci] != kb.in_tangent[ci]
+						|| ka.out_tangent[ci] != kb.out_tangent[ci])
+					{
+						return false;
+					}
+				}
+			}
+		}
+	}
+	return true;
+}
+
+fn ulong polymesh_struct_hash(PolyMesh* m) @local
+{
+	ulong h = PROTO_HASH_OFFSET;
+
+	proto_hash_sz(&h, m.verts.len());
+	foreach (v : m.verts) proto_hash_vec3d(&h, v);
+
+	proto_hash_sz(&h, m.face_verts.len());
+	foreach (vi : m.face_verts) proto_hash_uint(&h, vi);
+
+	proto_hash_sz(&h, m.faces.len());
+	foreach (&f : m.faces)
+	{
+		proto_hash_sz(&h, f.start);
+		proto_hash_sz(&h, f.count);
+		proto_hash_uint(&h, (uint)f.material);
+		proto_hash_uint(&h, (uint)f.smooth_mode.ordinal);
+		proto_hash_float(&h, f.smooth_angle_deg);
+		proto_hash_float(&h, f.uv_weight);
+		proto_hash_uint(&h, (uint)f.region_id);
+	}
+
+	proto_hash_sz(&h, m.uvs.len());
+	foreach (uv : m.uvs) proto_hash_vec2f(&h, uv);
+
+	proto_hash_bool(&h, m.uvs_auto);
+	proto_hash_bool(&h, m.smooth_shading);
+	proto_hash_float(&h, m.smooth_angle_deg);
+	proto_hash_vec3d(&h, m.pivot);
+	proto_hash_uint(&h, (uint)m.collider.ordinal);
+	proto_hash_extras(&h, &m.extras);
+
+	proto_hash_sz(&h, m.region_names.len());
+	foreach (rname : m.region_names) proto_hash_str(&h, rname);
+
+	proto_hash_sz(&h, m.edge_creases.len());
+	if (m.edge_creases.len() > 0)
+	{
+		// Order-independent mix so HashMap capacity/bucket order never perturbs the structural hash.
+		ulong crease_xor = 0;
+		ulong crease_sum = 0;
+		m.edge_creases.@each_entry(; entry)
+		{
+			ulong eh = PROTO_HASH_OFFSET;
+			proto_hash_u64(&eh, entry.key);
+			proto_hash_double(&eh, entry.value);
+			crease_xor ^= eh;
+			crease_sum += eh;
+		};
+		proto_hash_u64(&h, crease_xor);
+		proto_hash_u64(&h, crease_sum);
+	}
+
+	proto_hash_anims(&h, &m.anims);
+	return h;
+}
+
+fn bool polymesh_struct_equals(PolyMesh* a, PolyMesh* b) @local
+{
+	if (a == b) return true;
+	if (a.verts.len() != b.verts.len()
+		|| a.face_verts.len() != b.face_verts.len()
+		|| a.faces.len() != b.faces.len()
+		|| a.uvs.len() != b.uvs.len()
+		|| a.uvs_auto != b.uvs_auto
+		|| a.smooth_shading != b.smooth_shading
+		|| a.smooth_angle_deg != b.smooth_angle_deg
+		|| a.pivot != b.pivot
+		|| a.collider != b.collider
+		|| a.region_names.len() != b.region_names.len()
+		|| a.edge_creases.len() != b.edge_creases.len()
+		|| a.anims.len() != b.anims.len()
+		|| a.extras.entries.len() != b.extras.entries.len())
+	{
+		return false;
+	}
+
+	foreach (i, v : a.verts)
+	{
+		if (v != b.verts[i]) return false;
+	}
+	foreach (i, vi : a.face_verts)
+	{
+		if (vi != b.face_verts[i]) return false;
+	}
+	foreach (i, &fa : a.faces)
+	{
+		Face* fb = b.faces.get_ref(i);
+		if (fa.start != fb.start
+			|| fa.count != fb.count
+			|| fa.material != fb.material
+			|| fa.smooth_mode != fb.smooth_mode
+			|| fa.smooth_angle_deg != fb.smooth_angle_deg
+			|| fa.uv_weight != fb.uv_weight
+			|| fa.region_id != fb.region_id)
+		{
+			return false;
+		}
+	}
+	foreach (i, uv : a.uvs)
+	{
+		if (uv != b.uvs[i]) return false;
+	}
+	foreach (i, rname : a.region_names)
+	{
+		if (rname != b.region_names[i]) return false;
+	}
+	if (!proto_extras_equals(&a.extras, &b.extras)) return false;
+
+	if (a.edge_creases.len() > 0)
+	{
+		a.edge_creases.@each_entry(; entry)
+		{
+			if (try bv = b.edge_creases.get(entry.key))
+			{
+				if (entry.value != bv) return false;
+			}
+			else
+			{
+				return false;
+			}
+		};
+	}
+
+	return proto_anims_equals(&a.anims, &b.anims);
+}
+
+fn void proto_hash_instance_set(ulong* h, SceneInstanceSet* inst) @local
+{
+	proto_hash_uint(h, (uint)inst.proto_id);
+	proto_hash_vec3d(h, inst.translation);
+	proto_hash_vec4d(h, inst.rotation);
+	proto_hash_vec3d(h, inst.scale);
+	proto_hash_extras(h, &inst.extras);
+	proto_hash_sz(h, inst.transforms.len());
+	foreach (&tr : inst.transforms)
+	{
+		proto_hash_vec3d(h, tr.translation);
+		proto_hash_vec4d(h, tr.rotation);
+		proto_hash_vec3d(h, tr.scale);
+		proto_hash_bool(h, tr.has_color);
+		if (tr.has_color) proto_hash_vec4f(h, tr.color);
+	}
+	proto_hash_anims(h, &inst.anims);
+}
+
+fn bool instance_set_struct_equals(SceneInstanceSet* a, SceneInstanceSet* b) @local
+{
+	if (a == b) return true;
+	if (a.proto_id != b.proto_id
+		|| a.translation != b.translation
+		|| a.rotation != b.rotation
+		|| a.scale != b.scale
+		|| a.transforms.len() != b.transforms.len()
+		|| !proto_extras_equals(&a.extras, &b.extras)
+		|| !proto_anims_equals(&a.anims, &b.anims))
+	{
+		return false;
+	}
+	foreach (i, &ta : a.transforms)
+	{
+		InstanceTransform* tb = b.transforms.get_ref(i);
+		if (ta.translation != tb.translation
+			|| ta.rotation != tb.rotation
+			|| ta.scale != tb.scale
+			|| ta.has_color != tb.has_color
+			|| (ta.has_color && ta.color != tb.color))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+fn void proto_hash_group_into(ulong* h, SceneGroup* grp) @local
+{
+	proto_hash_vec3d(h, grp.translation);
+	proto_hash_vec4d(h, grp.rotation);
+	proto_hash_vec3d(h, grp.scale);
+	proto_hash_extras(h, &grp.extras);
+	proto_hash_sz(h, grp.children.len());
+	foreach (&c : grp.children)
+	{
+		proto_hash_str(h, c.name);
+		proto_hash_uint(h, (uint)c.kind.ordinal);
+		switch (c.kind)
+		{
+			case MESH:
+				proto_hash_u64(h, polymesh_struct_hash(&c.mesh));
+			case GROUP:
+				proto_hash_bool(h, c.group != null);
+				if (c.group != null) proto_hash_group_into(h, c.group);
+			case INSTANCES:
+				proto_hash_bool(h, c.inst != null);
+				if (c.inst != null) proto_hash_instance_set(h, c.inst);
+		}
+	}
+	proto_hash_anims(h, &grp.anims);
+}
+
+fn ulong scene_group_struct_hash(SceneGroup* grp) @local
+{
+	ulong h = PROTO_HASH_OFFSET;
+	proto_hash_group_into(&h, grp);
+	return h;
+}
+
+fn bool scene_group_struct_equals(SceneGroup* a, SceneGroup* b) @local
+{
+	if (a == b) return true;
+	if (a.translation != b.translation
+		|| a.rotation != b.rotation
+		|| a.scale != b.scale
+		|| a.children.len() != b.children.len()
+		|| !proto_extras_equals(&a.extras, &b.extras)
+		|| !proto_anims_equals(&a.anims, &b.anims))
+	{
+		return false;
+	}
+	foreach (i, &ca : a.children)
+	{
+		GroupChild* cb = b.children.get_ref(i);
+		if (ca.name != cb.name || ca.kind != cb.kind) return false;
+		switch (ca.kind)
+		{
+			case MESH:
+				if (!polymesh_struct_equals(&ca.mesh, &cb.mesh)) return false;
+			case GROUP:
+				if ((ca.group == null) != (cb.group == null)) return false;
+				if (ca.group != null && !scene_group_struct_equals(ca.group, cb.group)) return false;
+			case INSTANCES:
+				if ((ca.inst == null) != (cb.inst == null)) return false;
+				if (ca.inst != null && !instance_set_struct_equals(ca.inst, cb.inst)) return false;
+		}
+	}
+	return true;
+}
+
 <*
- Return true if a root part or root group with `name` exists in `self`.
+ Intern a mesh prototype in `self.prototypes`, deduplicating via structural hash and exact equality.
+ Clones `src` onto `self.allocator` only on a cache miss.
+
+ @param [&inout] self : "Target scene"
+ @param [&in] src : "Source prototype mesh"
+ @param name : "Optional prototype label stored on insertion (copied)"
+ @require self.allocator != null : "Scene not initialized"
+ @require self.prototypes.len() < (sz)INVALID_PROTO : "Prototype table full"
+
+ @return "Prototype id in `self.prototypes`"
+*>
+fn ProtoId Scene.intern_mesh_prototype(&self, PolyMesh* src, String name = "")
+{
+	ulong h = polymesh_struct_hash(src);
+	foreach (i, &pr : self.prototypes)
+	{
+		if (pr.kind == MESH && pr.content_hash == h && polymesh_struct_equals(&pr.mesh, src))
+		{
+			return (ProtoId)i;
+		}
+	}
+	ProtoId id = (ProtoId)self.prototypes.len();
+	self.prototypes.push({
+		.name = name.len > 0 ? name.copy(self.allocator) : "",
+		.kind = MESH,
+		.mesh = src.clone(self.allocator),
+		.content_hash = h,
+	});
+	return id;
+}
+
+<*
+ Intern a group prototype in `self.prototypes`, deduplicating via structural hash and exact equality.
+ Clones `src` onto `self.allocator` only on a cache miss.
+
+ @param [&inout] self : "Target scene"
+ @param [&in] src : "Source prototype group"
+ @param name : "Optional prototype label stored on insertion (copied)"
+ @require self.allocator != null : "Scene not initialized"
+ @require self.prototypes.len() < (sz)INVALID_PROTO : "Prototype table full"
+
+ @return "Prototype id in `self.prototypes`"
+*>
+fn ProtoId Scene.intern_group_prototype(&self, SceneGroup* src, String name = "")
+{
+	ulong h = scene_group_struct_hash(src);
+	foreach (i, &pr : self.prototypes)
+	{
+		if (pr.kind == GROUP && pr.content_hash == h && scene_group_struct_equals(&pr.group, src))
+		{
+			return (ProtoId)i;
+		}
+	}
+	ProtoId id = (ProtoId)self.prototypes.len();
+	self.prototypes.push({
+		.name = name.len > 0 ? name.copy(self.allocator) : "",
+		.kind = GROUP,
+		.group = src.clone(self.allocator),
+		.content_hash = h,
+	});
+	return id;
+}
+
+<*
+ Look up a prototype by `id`, returning a borrowed pointer invalid after scene mutations.
+
+ @param [&inout] self : "Scene to search"
+ @param id : "Prototype id"
+
+ @return "Borrowed pointer to the prototype"
+ @return? PART_NOT_FOUND
+*>
+fn ScenePrototype*? Scene.find_prototype(&self, ProtoId id)
+{
+	if (id == INVALID_PROTO || (sz)id >= self.prototypes.len()) return PART_NOT_FOUND~;
+	return self.prototypes.get_ref((sz)id);
+}
+
+<*
+ Insert or replace a named instanced placement set in `self`, taking ownership of `inst`.
+
+ Moves directly when `inst.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `inst`. Removes any same-named part or group.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Instance set name (copied)"
+ @param inst : "Owned instance set moved into the scene"
+ @param hidden : "Mark instance set hidden from export/render/lint"
+ @require name.len > 0 : "Instance set name cannot be empty"
+*>
+fn void Scene.set_instance_set(&self, String name, SceneInstanceSet inst, bool hidden = false)
+{
+	// Copy `name` up front so removing a same-named part/group or freeing `last_part` cannot invalidate it.
+	String owned = name.copy(self.allocator);
+	(void)self.remove_part(owned);
+	(void)self.remove_group(owned);
+
+	SceneInstanceSet stored = inst;
+	if (inst.allocator != self.allocator)
+	{
+		stored = inst.clone(self.allocator);
+		inst.free();
+	}
+
+	if (try idx = self.instance_map[owned])
+	{
+		self.instances[idx].inst.free();
+		self.instances[idx].inst = stored;
+		self.instances[idx].hidden = hidden;
+		alloc::free(self.allocator, owned);
+		owned = self.instances[idx].name;
+	}
+	else
+	{
+		sz idx = self.instances.len();
+		self.instances.push({ .name = owned, .inst = stored, .hidden = hidden });
+		self.instance_map[owned] = idx;
+	}
+
+	if (!hidden)
+	{
+		String next_last = owned.copy(self.allocator);
+		if (self.last_part.len > 0) alloc::free(self.allocator, self.last_part);
+		self.last_part = next_last;
+	}
+	else if (self.last_part == owned)
+	{
+		scene_refresh_last_part(self);
+	}
+}
+
+<*
+ Look up a named instanced placement set, returning a borrowed pointer invalid after scene mutations.
+
+ @param [&inout] self : "Scene to search"
+ @param name : "Instance set name"
+
+ @return "Borrowed pointer to the named instance set"
+ @return? INSTANCE_NOT_FOUND
+*>
+fn SceneNamedInstanceSet*? Scene.find_instance_set(&self, String name)
+{
+	sz idx = self.instance_map[name] ?? INSTANCE_NOT_FOUND~!;
+	return self.instances.get_ref(idx);
+}
+
+<*
+ Remove and free a named instanced placement set, preserving order of remaining sets.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Instance set name to delete"
+
+ @return "True if the instance set existed and was removed"
+*>
+fn bool Scene.remove_instance_set(&self, String name)
+{
+	sz? idx = self.instance_map[name];
+	if (catch idx) return false;
+
+	bool was_last = self.last_part == name;
+	(void)self.instance_map.remove(name);
+	alloc::free(self.allocator, self.instances[idx].name);
+	self.instances[idx].inst.free();
+	self.instances.remove_at(idx);
+
+	for (sz i = idx; i < self.instances.len(); i++)
+	{
+		self.instance_map[self.instances[i].name] = i;
+	}
+
+	if (was_last)
+	{
+		scene_refresh_last_part(self);
+	}
+	return true;
+}
+
+<*
+ Return true if a root part, root group, or root instance set with `name` exists in `self`.
 
  @param [&in] self : "Scene to query"
- @param name : "Part or group name"
+ @param name : "Part, group, or instance set name"
 
  @return "True when found"
 *>
 fn bool Scene.has_item(&self, String name)
 {
-	return self.part_map.has_key(name) || self.group_map.has_key(name);
+	return self.part_map.has_key(name) || self.group_map.has_key(name) || self.instance_map.has_key(name);
 }
 
 <*
- Set the visibility flag on a named part or group.
+ Set the visibility flag on a named part, group, or instance set.
 
  @param [&inout] self : "Target scene"
- @param name : "Part or group name"
+ @param name : "Part, group, or instance set name"
  @param hidden : "True to hide, false to show"
 
- @return "True if the named part or group existed"
+ @return "True if the named item existed"
 *>
 fn bool Scene.set_hidden(&self, String name, bool hidden)
 {
@@ -1120,11 +2171,17 @@ fn bool Scene.set_hidden(&self, String name, bool hidden)
 		if (hidden && self.last_part == name) scene_refresh_last_part(self);
 		return true;
 	}
+	if (try idx = self.instance_map[name])
+	{
+		self.instances[idx].hidden = hidden;
+		if (hidden && self.last_part == name) scene_refresh_last_part(self);
+		return true;
+	}
 	return false;
 }
 
 <*
- Return true if at least one visible root part or visible group contains non-empty geometry.
+ Return true if at least one visible root part, visible group, or visible instance set contains non-empty geometry.
 
  @param [&in] self : "Scene to inspect"
 
@@ -1138,13 +2195,17 @@ fn bool Scene.has_visible_geometry(&self)
 	}
 	foreach (&g : self.groups)
 	{
-		if (!g.hidden && g.group.has_geometry()) return true;
+		if (!g.hidden && g.group.has_geometry(self)) return true;
+	}
+	foreach (&ni : self.instances)
+	{
+		if (!ni.hidden && ni.inst.has_geometry(self)) return true;
 	}
 	return false;
 }
 
 <*
- Compute the combined bounding box across all visible parts and groups in `self`.
+ Compute the combined bounding box across all visible parts, groups, and instance sets in `self`.
  @param [&in] self : "Scene to bound"
  @return "Combined world AABB"
 *>
@@ -1156,10 +2217,16 @@ fn Aabb3d Scene.aabb(&self)
 		if (p.hidden) continue;
 		box.merge(p.mesh.aabb());
 	}
+	Mat4d ident = kmath::mat4d_identity();
 	foreach (&g : self.groups)
 	{
 		if (g.hidden) continue;
-		box.merge(g.group.aabb());
+		box.merge(g.group.aabb(ident, self));
+	}
+	foreach (&ni : self.instances)
+	{
+		if (ni.hidden) continue;
+		box.merge(ni.inst.aabb(self));
 	}
 	return box;
 }
@@ -1309,6 +2376,10 @@ fn bool Scene.has_any_bindings(&self)
 	{
 		if (g.group.has_any_animations()) return true;
 	}
+	foreach (&ni : self.instances)
+	{
+		if (ni.inst.has_animations()) return true;
+	}
 	return false;
 }
 
@@ -1340,8 +2411,9 @@ fn bool scene_group_node_has_binding(SceneGroup* grp, String rest_path) @local
 				if (c.name != rest_path) continue;
 				switch (c.kind)
 				{
-					case MESH:  return c.mesh.has_animations();
-					case GROUP: return c.group != null && c.group.has_animations();
+					case MESH:      return c.mesh.has_animations();
+					case GROUP:     return c.group != null && c.group.has_animations();
+					case INSTANCES: return c.inst != null && c.inst.has_animations();
 				}
 			}
 			return false;
@@ -1379,6 +2451,10 @@ fn bool Scene.has_node_animation_at(&self, String node_path, String leaf_name)
 		if (try gidx = self.group_map[node_path])
 		{
 			if (self.groups[gidx].group.has_animations()) return true;
+		}
+		if (try iidx = self.instance_map[node_path])
+		{
+			if (self.instances[iidx].inst.has_animations()) return true;
 		}
 		return false;
 	}
@@ -1613,6 +2689,17 @@ fn void scene_materialize_group_bindings(
 					scene_materialize_group_bindings(
 						self, child_path, c.group, clips, warnings_out, fb_lookup, fb_ctx);
 				}
+			case INSTANCES:
+				if (c.inst != null)
+				{
+					foreach (&b : c.inst.anims)
+					{
+						scene_materialize_binding(
+							self, b, child_path, true, null,
+							c.inst.translation, c.inst.rotation, c.inst.scale,
+							clips, warnings_out, fb_lookup, fb_ctx);
+					}
+				}
 		}
 	}
 }
@@ -1719,6 +2806,17 @@ fn void Scene.materialize_animations(
 	{
 		scene_materialize_group_bindings(
 			self, g.name, &g.group, &clips, warnings_out, fb_lookup, fb_ctx);
+	}
+
+	foreach (&ni : self.instances)
+	{
+		foreach (&b : ni.inst.anims)
+		{
+			scene_materialize_binding(
+				self, b, ni.name, true, null,
+				ni.inst.translation, ni.inst.rotation, ni.inst.scale,
+				&clips, warnings_out, fb_lookup, fb_ctx);
+		}
 	}
 
 	foreach (&ma : self.mat_anims)

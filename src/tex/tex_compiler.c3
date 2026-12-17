@@ -1278,6 +1278,7 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 
 		case LIST:
 		case LIST_COMP:
+		case RECORD:
 			return TY_OTHER;
 
 		case TERNARY:
