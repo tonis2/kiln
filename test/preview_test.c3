@@ -1586,3 +1586,81 @@ fn void test_parse_and_render_phase2_channels()
 	test::eq(baked_thick_tex.pixels[ctr + 1], (char)90);
 	test::eq(baked_thick_tex.pixels[ctr + 2], (char)90);
 }
+
+fn void test_large_planar_slab_no_edge_pinholes_or_clay_stipples()
+{
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	// Build a 66 m x 24 m slab with a 32-segment curved notch so ear-clipping spans long diagonals.
+	const sz ARC_SEGS = 32;
+	Vec2d[ARC_SEGS + 5] pts;
+	pts[0] = { -33.0, -12.0 };
+	pts[1] = { 33.0, -12.0 };
+	pts[2] = { 33.0, 12.0 };
+	for (sz i = 0; i <= ARC_SEGS; i++)
+	{
+		double angle = (double)i * math::PI / (double)ARC_SEGS;
+		pts[3 + i] = { 8.0 * math::cos(angle), 12.0 - 8.0 * math::sin(angle) };
+	}
+	pts[ARC_SEGS + 4] = { -33.0, 12.0 };
+
+	PolyMesh slab = mesh::build_extrude2d(pts[..], 0.0, 0.35, allocator: mem)!!;
+	scene.set_part("slab", slab);
+	// Expand scene bounds past 110 m to exercise large-span clay cavity and depth precision.
+	scene.set_part("far_marker", @make_cube({ 60.0, 3.0, -55.0 }, { 2.0, 3.0, 2.0 }));
+
+	Image img = preview::render_scene_image(&scene, {
+		.view = ISO,
+		.width = 256,
+		.height = 256,
+		.channel = CLAY,
+		.has_cam_pos = true,
+		.cam_pos = { -20.0f, 8.0f, 18.0f },
+		.has_cam_target = true,
+		.cam_target = { 0.0f, 0.0f, 0.0f },
+	}, mem)!!;
+	defer img.free();
+
+	sz bright_interior = 0;
+	sz pinholes = 0;
+	sz stipple_dips = 0;
+	for (uint y = 3; y + 3 < img.height; y++)
+	{
+		for (uint x = 3; x + 3 < img.width; x++)
+		{
+			int min_ring = 1000000;
+			long sum_ring = 0;
+			int ring_cnt = 0;
+			for (int dy = -2; dy <= 2; dy++)
+			{
+				for (int dx = -2; dx <= 2; dx++)
+				{
+					if (math::abs(dx) != 2 && math::abs(dy) != 2) continue;
+					int rl = @pixel_luma(&img, (uint)((int)x + dx), (uint)((int)y + dy));
+					if (rl < min_ring) min_ring = rl;
+					sum_ring += (long)rl;
+					ring_cnt++;
+				}
+			}
+			// Only inspect pixels whose 2-ring lies entirely on the bright top face (excluding vertical rim walls).
+			if (min_ring <= 18500) continue;
+			bright_interior++;
+			int lum = @pixel_luma(&img, x, y);
+			int avg_ring = (int)(sum_ring / (long)ring_cnt);
+			if (lum < 11000)
+			{
+				pinholes++;
+			}
+			else if (avg_ring - lum > 800)
+			{
+				stipple_dips++;
+			}
+		}
+	}
+
+	test::gt(bright_interior, (sz)20000);
+	test::eq(pinholes, (sz)0);
+	test::eq(stipple_dips, (sz)0);
+}

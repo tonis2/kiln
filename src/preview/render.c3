@@ -218,10 +218,10 @@ struct RenderGeometry @private
 
 struct ProjectedVert @private
 {
-	float sx;
-	float sy;
-	float z;
-	float inv_z;
+	double sx;
+	double sy;
+	double z;
+	double inv_z;
 	Vec3f world_pos;
 	Vec3f normal;
 	Vec2f uv;
@@ -1866,28 +1866,36 @@ fn ProjectedVert project_vertex(
 	Vec2f uv,
 	Vec4f tangent) @private @inline
 {
-	Vec3f rel = world_pos - cam.eye;
-	float cz = rel.dot(cam.forward);
+	double rx = (double)world_pos.x - (double)cam.eye.x;
+	double ry = (double)world_pos.y - (double)cam.eye.y;
+	double rz = (double)world_pos.z - (double)cam.eye.z;
+	double cz = rx * (double)cam.forward.x + ry * (double)cam.forward.y + rz * (double)cam.forward.z;
 
-	float sx;
-	float sy;
-	float inv_z;
+	double sx;
+	double sy;
+	double inv_z;
 
 	if (cam.perspective)
 	{
-		float safe_z = math::max(cz, 1e-5f);
-		inv_z = 1.0f / safe_z;
-		float ndc_x = (rel.dot(cam.right) * inv_z) / cam.tan_half_x;
-		float ndc_y = (rel.dot(cam.up) * inv_z) / cam.tan_half_y;
-		sx = (float)vp.x + (ndc_x * 0.5f + 0.5f) * (float)vp.w;
-		sy = (float)vp.y + (0.5f - ndc_y * 0.5f) * (float)vp.h;
+		double safe_z = math::max(cz, 1e-5);
+		inv_z = 1.0 / safe_z;
+		double vx = rx * (double)cam.right.x + ry * (double)cam.right.y + rz * (double)cam.right.z;
+		double vy = rx * (double)cam.up.x + ry * (double)cam.up.y + rz * (double)cam.up.z;
+		double ndc_x = (vx * inv_z) / (double)cam.tan_half_x;
+		double ndc_y = (vy * inv_z) / (double)cam.tan_half_y;
+		sx = (double)vp.x + (ndc_x * 0.5 + 0.5) * (double)vp.w;
+		sy = (double)vp.y + (0.5 - ndc_y * 0.5) * (double)vp.h;
 	}
 	else
 	{
-		Vec3f c_rel = world_pos - cam.center;
-		inv_z = 1.0f;
-		sx = (float)vp.x + (float)vp.w * 0.5f + c_rel.dot(cam.right) * cam.px_per_meter;
-		sy = (float)vp.y + (float)vp.h * 0.5f - c_rel.dot(cam.up) * cam.px_per_meter;
+		double crx = (double)world_pos.x - (double)cam.center.x;
+		double cry = (double)world_pos.y - (double)cam.center.y;
+		double crz = (double)world_pos.z - (double)cam.center.z;
+		double cx = crx * (double)cam.right.x + cry * (double)cam.right.y + crz * (double)cam.right.z;
+		double cy = crx * (double)cam.up.x + cry * (double)cam.up.y + crz * (double)cam.up.z;
+		inv_z = 1.0;
+		sx = (double)vp.x + (double)vp.w * 0.5 + cx * (double)cam.px_per_meter;
+		sy = (double)vp.y + (double)vp.h * 0.5 - cy * (double)cam.px_per_meter;
 	}
 
 	return {
@@ -1903,9 +1911,26 @@ fn ProjectedVert project_vertex(
 }
 
 // Signed 2D edge function; positive for CCW 3D front faces in Y-down screen space.
-fn float edge_fn(float ax, float ay, float bx, float by, float px, float py) @private @inline
+fn double edge_fn(double ax, double ay, double bx, double by, double px, double py) @private @inline
 {
 	return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+}
+
+// Top-left fill tie-breaker for Y-down screen space where positive edge_fn lies inside:
+// left edges go downward (by > ay); top edges go left horizontally (by == ay && bx < ax).
+fn bool is_top_left_edge(double ax, double ay, double bx, double by) @private @inline
+{
+	return by > ay || (by == ay && bx < ax);
+}
+
+// Canonical endpoint ordering guarantees e(A, B, P) == -e(B, A, P) bit-for-bit across shared edges.
+fn double edge_fn_canonical(double ax, double ay, double bx, double by, double px, double py) @private @inline
+{
+	if (ay > by || (ay == by && ax > bx))
+	{
+		return -edge_fn(bx, by, ax, ay, px, py);
+	}
+	return edge_fn(ax, ay, bx, by, px, py);
 }
 
 fn float resolve_uv_coord(float c) @private @inline
@@ -3170,13 +3195,13 @@ fn void rasterize_triangle_impl(
 	$if TRANSPARENT:
 		(void)part_id;
 	$endif
-	if (v0.z <= 1e-5f || v1.z <= 1e-5f || v2.z <= 1e-5f) return;
+	if (v0.z <= 1e-5 || v1.z <= 1e-5 || v2.z <= 1e-5) return;
 
-	float area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
-	if (math::abs(area) < 1e-6f) return;
+	double area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
+	if (math::abs(area) < 1e-12) return;
 
 	bool flipped = false;
-	if (area < 0.0f)
+	if (area < 0.0)
 	{
 		bool dbl = mat.double_sided || (btex != null && btex.double_sided);
 		if (!dbl) return;
@@ -3187,10 +3212,10 @@ fn void rasterize_triangle_impl(
 		flipped = true;
 	}
 
-	float fmin_x = math::min(v0.sx, math::min(v1.sx, v2.sx));
-	float fmax_x = math::max(v0.sx, math::max(v1.sx, v2.sx));
-	float fmin_y = math::min(v0.sy, math::min(v1.sy, v2.sy));
-	float fmax_y = math::max(v0.sy, math::max(v1.sy, v2.sy));
+	double fmin_x = math::min(v0.sx, math::min(v1.sx, v2.sx));
+	double fmax_x = math::max(v0.sx, math::max(v1.sx, v2.sx));
+	double fmin_y = math::min(v0.sy, math::min(v1.sy, v2.sy));
+	double fmax_y = math::max(v0.sy, math::max(v1.sy, v2.sy));
 	if (!math::is_finite(fmin_x) || !math::is_finite(fmax_x) || !math::is_finite(fmin_y) || !math::is_finite(fmax_y))
 	{
 		return;
@@ -3201,10 +3226,11 @@ fn void rasterize_triangle_impl(
 	int vp_x1 = (int)(vp.x + vp.w) - 1;
 	int vp_y1 = (int)(vp.y + vp.h) - 1;
 
-	int min_x = math::max(vp_x0, (int)math::floor(fmin_x));
-	int max_x = math::min(vp_x1, (int)math::ceil(fmax_x));
-	int min_y = math::max(vp_y0, (int)math::floor(fmin_y));
-	int max_y = math::min(vp_y1, (int)math::ceil(fmax_y));
+	// Clamp in double before casting to int so far off-screen projected vertices cannot overflow int.
+	int min_x = fmin_x <= (double)vp_x0 ? vp_x0 : (fmin_x > (double)vp_x1 ? vp_x1 + 1 : (int)math::floor(fmin_x));
+	int max_x = fmax_x >= (double)vp_x1 ? vp_x1 : (fmax_x < (double)vp_x0 ? vp_x0 - 1 : (int)math::ceil(fmax_x));
+	int min_y = fmin_y <= (double)vp_y0 ? vp_y0 : (fmin_y > (double)vp_y1 ? vp_y1 + 1 : (int)math::floor(fmin_y));
+	int max_y = fmax_y >= (double)vp_y1 ? vp_y1 : (fmax_y < (double)vp_y0 ? vp_y0 - 1 : (int)math::ceil(fmax_y));
 	if (min_x > max_x || min_y > max_y) return;
 
 	LinearMaterial tinted_mat_buf;
@@ -3224,85 +3250,72 @@ fn void rasterize_triangle_impl(
 	Vec3f n1 = flipped ? -v1.normal : v1.normal;
 	Vec3f n2 = flipped ? -v2.normal : v2.normal;
 
-	float inv_area = 1.0f / area;
+	double inv_area = 1.0 / area;
 	bool need_uv_tan = btex != null || channel == UV || (channel == SHADED && mat.anisotropy > 1e-5f);
+	bool tl0 = is_top_left_edge(v1.sx, v1.sy, v2.sx, v2.sy);
+	bool tl1 = is_top_left_edge(v2.sx, v2.sy, v0.sx, v0.sy);
+	bool tl2 = is_top_left_edge(v0.sx, v0.sy, v1.sx, v1.sy);
 
-	// Precompute perspective-weighted attributes once per triangle.
-	Vec3f n0_w = n0 * v0.inv_z;
-	Vec3f n1_w = n1 * v1.inv_z;
-	Vec3f n2_w = n2 * v2.inv_z;
-	Vec3f p0_w = v0.world_pos * v0.inv_z;
-	Vec3f p1_w = v1.world_pos * v1.inv_z;
-	Vec3f p2_w = v2.world_pos * v2.inv_z;
-
-	Vec2f uv0_w = v0.uv * v0.inv_z;
-	Vec2f uv1_w = v1.uv * v1.inv_z;
-	Vec2f uv2_w = v2.uv * v2.inv_z;
 	Vec3f t0_raw = { v0.tangent.x, v0.tangent.y, v0.tangent.z };
 	Vec3f t1_raw = { v1.tangent.x, v1.tangent.y, v1.tangent.z };
 	Vec3f t2_raw = { v2.tangent.x, v2.tangent.y, v2.tangent.z };
-	Vec3f t0_w = t0_raw * v0.inv_z;
-	Vec3f t1_w = t1_raw * v1.inv_z;
-	Vec3f t2_w = t2_raw * v2.inv_z;
-	float tw0_w = v0.tangent.w * v0.inv_z;
-	float tw1_w = v1.tangent.w * v1.inv_z;
-	float tw2_w = v2.tangent.w * v2.inv_z;
 
 	for (int py = min_y; py <= max_y; py++)
 	{
-		float cy = (float)py + 0.5f;
+		double cy = (double)py + 0.5;
 		sz row_off = (sz)py * (sz)fb.width;
 
 		for (int px = min_x; px <= max_x; px++)
 		{
-			float cx = (float)px + 0.5f;
-			float e0 = edge_fn(v1.sx, v1.sy, v2.sx, v2.sy, cx, cy);
-			if (e0 < 0.0f) continue;
-			float e1 = edge_fn(v2.sx, v2.sy, v0.sx, v0.sy, cx, cy);
-			if (e1 < 0.0f) continue;
-			float e2 = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, cx, cy);
-			if (e2 < 0.0f) continue;
+			double cx = (double)px + 0.5;
+			double e0 = edge_fn_canonical(v1.sx, v1.sy, v2.sx, v2.sy, cx, cy);
+			if (e0 < 0.0 || (e0 == 0.0 && !tl0)) continue;
+			double e1 = edge_fn_canonical(v2.sx, v2.sy, v0.sx, v0.sy, cx, cy);
+			if (e1 < 0.0 || (e1 == 0.0 && !tl1)) continue;
+			double e2 = edge_fn_canonical(v0.sx, v0.sy, v1.sx, v1.sy, cx, cy);
+			if (e2 < 0.0 || (e2 == 0.0 && !tl2)) continue;
 
-			float w0 = e0 * inv_area;
-			float w1 = e1 * inv_area;
-			float w2 = e2 * inv_area;
+			double w0 = e0 * inv_area;
+			double w1 = e1 * inv_area;
+			double w2 = e2 * inv_area;
 
 			float depth;
-			Vec3f world_pos;
-			Vec3f normal;
-			Vec2f uv = { 0.0f, 0.0f };
-			Vec3f tan_xyz = { 1.0f, 0.0f, 0.0f };
-			float tan_w = 1.0f;
+			float pw0;
+			float pw1;
+			float pw2;
 
 			if (cam.perspective)
 			{
-				float inv_z = w0 * v0.inv_z + w1 * v1.inv_z + w2 * v2.inv_z;
-				if (inv_z <= 1e-8f) continue;
-				depth = 1.0f / inv_z;
-				world_pos = (p0_w * w0 + p1_w * w1 + p2_w * w2) * depth;
-				normal = kmath::vec3f_safe_norm((n0_w * w0 + n1_w * w1 + n2_w * w2) * depth);
-				if (need_uv_tan)
-				{
-					uv = (uv0_w * w0 + uv1_w * w1 + uv2_w * w2) * depth;
-					tan_xyz = (t0_w * w0 + t1_w * w1 + t2_w * w2) * depth;
-					tan_w = (tw0_w * w0 + tw1_w * w1 + tw2_w * w2) * depth;
-				}
+				double inv_z = w0 * v0.inv_z + w1 * v1.inv_z + w2 * v2.inv_z;
+				if (inv_z <= 1e-12) continue;
+				double depth_d = 1.0 / inv_z;
+				depth = (float)depth_d;
+				pw0 = (float)(w0 * v0.inv_z * depth_d);
+				pw1 = (float)(w1 * v1.inv_z * depth_d);
+				pw2 = (float)(w2 * v2.inv_z * depth_d);
 			}
 			else
 			{
-				depth = w0 * v0.z + w1 * v1.z + w2 * v2.z;
-				world_pos = v0.world_pos * w0 + v1.world_pos * w1 + v2.world_pos * w2;
-				normal = kmath::vec3f_safe_norm(n0 * w0 + n1 * w1 + n2 * w2);
-				if (need_uv_tan)
-				{
-					uv = v0.uv * w0 + v1.uv * w1 + v2.uv * w2;
-					tan_xyz = t0_raw * w0 + t1_raw * w1 + t2_raw * w2;
-					tan_w = v0.tangent.w * w0 + v1.tangent.w * w1 + v2.tangent.w * w2;
-				}
+				depth = (float)(w0 * v0.z + w1 * v1.z + w2 * v2.z);
+				pw0 = (float)w0;
+				pw1 = (float)w1;
+				pw2 = (float)w2;
 			}
 
 			sz idx = row_off + (sz)px;
 			if (depth >= fb.depths[idx]) continue;
+
+			Vec3f world_pos = v0.world_pos * pw0 + v1.world_pos * pw1 + v2.world_pos * pw2;
+			Vec3f normal = kmath::vec3f_safe_norm(n0 * pw0 + n1 * pw1 + n2 * pw2);
+			Vec2f uv = { 0.0f, 0.0f };
+			Vec3f tan_xyz = { 1.0f, 0.0f, 0.0f };
+			float tan_w = 1.0f;
+			if (need_uv_tan)
+			{
+				uv = v0.uv * pw0 + v1.uv * pw1 + v2.uv * pw2;
+				tan_xyz = t0_raw * pw0 + t1_raw * pw1 + t2_raw * pw2;
+				tan_w = v0.tangent.w * pw0 + v1.tangent.w * pw1 + v2.tangent.w * pw2;
+			}
 
 			if (normal.dot(normal) < 0.5f) normal = tri_geo_n;
 			$if TRANSPARENT:
@@ -3359,7 +3372,16 @@ fn void rasterize_triangle_transparent(
 	rasterize_triangle_impl {true}(fb, vp, cam, mat, btex, ma, channel, v0, v1, v2, -1, tint);
 }
 
-fn void apply_silhouette_pass(Framebuffer* fb, Viewport vp, float depth_scale) @private
+fn float planar_midpoint_depth(float da, float db, bool perspective) @private @inline
+{
+	if (!perspective) return 0.5f * (da + db);
+	// In perspective projection, 1/z is linear on flat planes, so harmonic mean matches exact planar depth.
+	double sum = (double)da + (double)db;
+	if (sum <= 1e-12) return 0.5f * (da + db);
+	return (float)((2.0 * (double)da * (double)db) / sum);
+}
+
+fn void apply_silhouette_pass(Framebuffer* fb, Viewport vp, float depth_scale, bool perspective) @private
 {
 	float inv_scale = 1.0f / math::max(depth_scale, 1e-4f);
 	float bg_thresh = DEPTH_BG * 0.5f;
@@ -3402,15 +3424,17 @@ fn void apply_silhouette_pass(Framebuffer* fb, Viewport vp, float depth_scale) @
 				near_seam = true;
 			}
 
-			// Depth Laplacian vanishes on tilted planes but spikes at true occluding discontinuities.
+			// Depth deviation from planar interpolation vanishes on flat tilted planes even at grazing angles.
 			float lap = 0.0f;
 			if (has_l && has_r && d_l < bg_thresh && d_r < bg_thresh)
 			{
-				lap = math::max(lap, math::abs(d_l + d_r - 2.0f * d_c) * inv_scale);
+				float d_mid = planar_midpoint_depth(d_l, d_r, perspective);
+				lap = math::max(lap, math::abs(d_mid - d_c) * 2.0f * inv_scale);
 			}
 			if (has_u && has_d && d_u < bg_thresh && d_d < bg_thresh)
 			{
-				lap = math::max(lap, math::abs(d_u + d_d - 2.0f * d_c) * inv_scale);
+				float d_mid = planar_midpoint_depth(d_u, d_d, perspective);
+				lap = math::max(lap, math::abs(d_mid - d_c) * 2.0f * inv_scale);
 			}
 
 			float shade = 1.0f;
@@ -3445,29 +3469,29 @@ fn void plot_wire_pixel(
 	fb.colors[idx] = dst * 0.45f + wire_col * 0.55f;
 }
 
-fn bool clip_line_viewport(float x0, float y0, float x1, float y1, Viewport vp, float* out_t0, float* out_t1) @private
+fn bool clip_line_viewport(double x0, double y0, double x1, double y1, Viewport vp, double* out_t0, double* out_t1) @private
 {
-	float dx = x1 - x0;
-	float dy = y1 - y0;
-	float xmin = (float)vp.x;
-	float xmax = (float)(vp.x + vp.w);
-	float ymin = (float)vp.y;
-	float ymax = (float)(vp.y + vp.h);
+	double dx = x1 - x0;
+	double dy = y1 - y0;
+	double xmin = (double)vp.x;
+	double xmax = (double)(vp.x + vp.w);
+	double ymin = (double)vp.y;
+	double ymax = (double)(vp.y + vp.h);
 
-	float[4] p = { -dx, dx, -dy, dy };
-	float[4] q = { x0 - xmin, xmax - x0, y0 - ymin, ymax - y0 };
-	float t0 = 0.0f;
-	float t1 = 1.0f;
+	double[4] p = { -dx, dx, -dy, dy };
+	double[4] q = { x0 - xmin, xmax - x0, y0 - ymin, ymax - y0 };
+	double t0 = 0.0;
+	double t1 = 1.0;
 	for (sz i = 0; i < 4; i++)
 	{
-		if (p[i] == 0.0f)
+		if (p[i] == 0.0)
 		{
-			if (q[i] < 0.0f) return false;
+			if (q[i] < 0.0) return false;
 		}
 		else
 		{
-			float r = q[i] / p[i];
-			if (p[i] < 0.0f)
+			double r = q[i] / p[i];
+			if (p[i] < 0.0)
 			{
 				if (r > t1) return false;
 				if (r > t0) t0 = r;
@@ -3499,10 +3523,10 @@ fn void draw_wire_edge(
 	}
 
 	// Clip 2D screen segment to viewport so near-plane-clipped endpoints with large coords remain drawable.
-	float t0;
-	float t1;
+	double t0;
+	double t1;
 	if (!clip_line_viewport(a.sx, a.sy, b.sx, b.sy, vp, &t0, &t1)) return;
-	if (t0 > 0.0f || t1 < 1.0f)
+	if (t0 > 0.0 || t1 < 1.0)
 	{
 		ProjectedVert ca = {
 			.sx = a.sx + (b.sx - a.sx) * t0,
@@ -3543,7 +3567,7 @@ fn void draw_wire_edge(
 	int vp_x1 = (int)(vp.x + vp.w) - 1;
 	int vp_y1 = (int)(vp.y + vp.h) - 1;
 
-	float inv_steps = 1.0f / (float)steps;
+	double inv_steps = 1.0 / (double)steps;
 	int cur_x = x0;
 	int cur_y = y0;
 
@@ -3551,16 +3575,16 @@ fn void draw_wire_edge(
 	{
 		if (cur_x >= vp_x0 && cur_x <= vp_x1 && cur_y >= vp_y0 && cur_y <= vp_y1)
 		{
-			float t = (float)s * inv_steps;
+			double t = (double)s * inv_steps;
 			float z;
 			if (cam.perspective)
 			{
-				float iz = a.inv_z + (b.inv_z - a.inv_z) * t;
-				z = iz > 1e-8f ? 1.0f / iz : DEPTH_BG;
+				double iz = a.inv_z + (b.inv_z - a.inv_z) * t;
+				z = iz > 1e-12 ? (float)(1.0 / iz) : DEPTH_BG;
 			}
 			else
 			{
-				z = a.z + (b.z - a.z) * t;
+				z = (float)(a.z + (b.z - a.z) * t);
 			}
 			plot_wire_pixel(fb, cur_x, cur_y, z, z_bias, wire_drawn);
 		}
@@ -3580,7 +3604,7 @@ fn void draw_wire_edge(
 	}
 }
 
-fn void apply_clay_cavity_pass(Framebuffer* fb, Viewport vp, float depth_scale) @private
+fn void apply_clay_cavity_pass(Framebuffer* fb, Viewport vp, float depth_scale, bool perspective) @private
 {
 	float scale = math::max(depth_scale, 1e-4f);
 	float bg_thresh = DEPTH_BG * 0.5f;
@@ -3599,6 +3623,8 @@ fn void apply_clay_cavity_pass(Framebuffer* fb, Viewport vp, float depth_scale) 
 			float d_c = fb.depths[idx];
 			if (d_c >= bg_thresh) continue;
 
+			// Scale noise floor with both scene bounds and local depth so >100 m planes do not stipple.
+			float noise_eps = math::max(scale * 1e-5f, d_c * 2e-5f);
 			float concav = 0.0f;
 			int pairs = 0;
 			sz[4] offs_a = { idx - 1, idx - (sz)fb.width, idx - (sz)fb.width - 1, idx - (sz)fb.width + 1 };
@@ -3610,8 +3636,9 @@ fn void apply_clay_cavity_pass(Framebuffer* fb, Viewport vp, float depth_scale) 
 				float db = fb.depths[offs_b[p]];
 				if (da >= bg_thresh || db >= bg_thresh) continue;
 				if (math::abs(da - d_c) > max_step || math::abs(db - d_c) > max_step) continue;
-				float diff = d_c - 0.5f * (da + db);
-				if (diff > 0.0f) concav += diff;
+				float d_mid = planar_midpoint_depth(da, db, perspective);
+				float diff = d_c - d_mid;
+				if (diff > noise_eps) concav += diff - noise_eps;
 				pairs++;
 			}
 
@@ -3634,6 +3661,23 @@ struct ClipVert @private
 	float z;
 }
 
+// Canonical endpoint order (lo.z <= hi.z) guarantees identical near-clipped vertices across shared edges.
+fn ClipVert clip_edge_near(ClipVert a, ClipVert b, float near_z) @private @inline
+{
+	ClipVert lo = a.z <= b.z ? a : b;
+	ClipVert hi = a.z <= b.z ? b : a;
+	float t = (float)(((double)near_z - (double)lo.z) / ((double)hi.z - (double)lo.z));
+	Vec3f n = kmath::vec3f_safe_norm(lo.normal + (hi.normal - lo.normal) * t);
+	if (n.dot(n) < 0.5f) n = hi.normal;
+	return {
+		.pos = lo.pos + (hi.pos - lo.pos) * t,
+		.normal = n,
+		.uv = lo.uv + (hi.uv - lo.uv) * t,
+		.tangent = lo.tangent + (hi.tangent - lo.tangent) * t,
+		.z = near_z,
+	};
+}
+
 fn sz clip_tri_near(ClipVert[3] tri, float near_z, ClipVert[4]* out) @private
 {
 	ClipVert[4] poly;
@@ -3650,29 +3694,11 @@ fn sz clip_tri_near(ClipVert[3] tri, float near_z, ClipVert[4]* out) @private
 		}
 		else if (a_in && !b_in)
 		{
-			float t = (near_z - a.z) / (b.z - a.z);
-			Vec3f n = kmath::vec3f_safe_norm(a.normal + (b.normal - a.normal) * t);
-			if (n.dot(n) < 0.5f) n = a.normal;
-			poly[count++] = {
-				.pos = a.pos + (b.pos - a.pos) * t,
-				.normal = n,
-				.uv = a.uv + (b.uv - a.uv) * t,
-				.tangent = a.tangent + (b.tangent - a.tangent) * t,
-				.z = near_z,
-			};
+			poly[count++] = clip_edge_near(a, b, near_z);
 		}
 		else if (!a_in && b_in)
 		{
-			float t = (near_z - a.z) / (b.z - a.z);
-			Vec3f n = kmath::vec3f_safe_norm(a.normal + (b.normal - a.normal) * t);
-			if (n.dot(n) < 0.5f) n = b.normal;
-			poly[count++] = {
-				.pos = a.pos + (b.pos - a.pos) * t,
-				.normal = n,
-				.uv = a.uv + (b.uv - a.uv) * t,
-				.tangent = a.tangent + (b.tangent - a.tangent) * t,
-				.z = near_z,
-			};
+			poly[count++] = clip_edge_near(a, b, near_z);
 			poly[count++] = b;
 		}
 	}
@@ -3690,9 +3716,9 @@ fn void emit_trans_tri_if_visible(
 	SampledMatAnim* ma,
 	sz tri_idx) @private @inline
 {
-	float area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
-	if (math::abs(area) < 1e-6f) return;
-	if (area < 0.0f)
+	double area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
+	if (math::abs(area) < 1e-12) return;
+	if (area < 0.0)
 	{
 		bool dbl = mat.double_sided || (btex != null && btex.double_sided);
 		if (!dbl) return;
@@ -3704,7 +3730,7 @@ fn void emit_trans_tri_if_visible(
 		.mat = mat,
 		.btex = btex,
 		.ma = ma,
-		.sort_z = (v0.z + v1.z + v2.z) * (1.0f / 3.0f),
+		.sort_z = (float)((v0.z + v1.z + v2.z) * (1.0 / 3.0)),
 		.tri_idx = tri_idx,
 	});
 }
@@ -3747,7 +3773,7 @@ fn void render_viewport(
 		}
 	}
 	sz tri_count = geom.indices.len() / 3;
-	const float NEAR_CLIP_Z = 1e-4f;
+	float near_clip_z = cam.perspective ? math::clamp(depth_scale * 1e-4f, 1e-4f, 0.02f) : 1e-4f;
 
 	List {TransTri} trans_tris;
 	trans_tris.tinit();
@@ -3775,7 +3801,7 @@ fn void render_viewport(
 		float z1 = (p1 - cam.eye).dot(cam.forward);
 		float z2 = (p2 - cam.eye).dot(cam.forward);
 
-		if (z0 > NEAR_CLIP_Z && z1 > NEAR_CLIP_Z && z2 > NEAR_CLIP_Z)
+		if (z0 > near_clip_z && z1 > near_clip_z && z2 > near_clip_z)
 		{
 			ProjectedVert v0 = project_vertex(&cam, vp, p0, geom.normals[i0], geom.uvs[i0], geom.tangents[i0]);
 			ProjectedVert v1 = project_vertex(&cam, vp, p1, geom.normals[i1], geom.uvs[i1], geom.tangents[i1]);
@@ -3789,7 +3815,7 @@ fn void render_viewport(
 				rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, v0, v1, v2, geom.tri_part_ids[t], tri_tint);
 			}
 		}
-		else if (z0 > NEAR_CLIP_Z || z1 > NEAR_CLIP_Z || z2 > NEAR_CLIP_Z)
+		else if (z0 > near_clip_z || z1 > near_clip_z || z2 > near_clip_z)
 		{
 			ClipVert[3] in_tri = {
 				{ .pos = p0, .normal = geom.normals[i0], .uv = geom.uvs[i0], .tangent = geom.tangents[i0], .z = z0 },
@@ -3797,7 +3823,7 @@ fn void render_viewport(
 				{ .pos = p2, .normal = geom.normals[i2], .uv = geom.uvs[i2], .tangent = geom.tangents[i2], .z = z2 },
 			};
 			ClipVert[4] clipped;
-			sz cn = clip_tri_near(in_tri, NEAR_CLIP_Z, &clipped);
+			sz cn = clip_tri_near(in_tri, near_clip_z, &clipped);
 			if (cn >= 3)
 			{
 				ProjectedVert pv0 = project_vertex(&cam, vp, clipped[0].pos, clipped[0].normal, clipped[0].uv, clipped[0].tangent);
@@ -3827,10 +3853,10 @@ fn void render_viewport(
 
 	if (channel == SHADED || channel == CLAY)
 	{
-		apply_silhouette_pass(fb, vp, depth_scale);
+		apply_silhouette_pass(fb, vp, depth_scale, cam.perspective);
 		if (channel == CLAY)
 		{
-			apply_clay_cavity_pass(fb, vp, depth_scale);
+			apply_clay_cavity_pass(fb, vp, depth_scale, cam.perspective);
 		}
 	}
 
@@ -3868,20 +3894,20 @@ fn void render_viewport(
 			float z1 = (p1 - cam.eye).dot(cam.forward);
 			float z2 = (p2 - cam.eye).dot(cam.forward);
 
-			if (z0 > NEAR_CLIP_Z && z1 > NEAR_CLIP_Z && z2 > NEAR_CLIP_Z)
+			if (z0 > near_clip_z && z1 > near_clip_z && z2 > near_clip_z)
 			{
 				ProjectedVert v0 = project_vertex(&cam, vp, p0, geom.normals[i0], geom.uvs[i0], geom.tangents[i0]);
 				ProjectedVert v1 = project_vertex(&cam, vp, p1, geom.normals[i1], geom.uvs[i1], geom.tangents[i1]);
 				ProjectedVert v2 = project_vertex(&cam, vp, p2, geom.normals[i2], geom.uvs[i2], geom.tangents[i2]);
 
-				float area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
-				if (!dbl && area <= 0.0f) continue;
+				double area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
+				if (!dbl && area <= 0.0) continue;
 
 				draw_wire_edge(fb, vp, &cam, v0, v1, z_bias, wire_drawn);
 				draw_wire_edge(fb, vp, &cam, v1, v2, z_bias, wire_drawn);
 				draw_wire_edge(fb, vp, &cam, v2, v0, z_bias, wire_drawn);
 			}
-			else if (z0 > NEAR_CLIP_Z || z1 > NEAR_CLIP_Z || z2 > NEAR_CLIP_Z)
+			else if (z0 > near_clip_z || z1 > near_clip_z || z2 > near_clip_z)
 			{
 				ClipVert[3] in_tri = {
 					{ .pos = p0, .normal = geom.normals[i0], .uv = geom.uvs[i0], .tangent = geom.tangents[i0], .z = z0 },
@@ -3889,7 +3915,7 @@ fn void render_viewport(
 					{ .pos = p2, .normal = geom.normals[i2], .uv = geom.uvs[i2], .tangent = geom.tangents[i2], .z = z2 },
 				};
 				ClipVert[4] clipped;
-				sz cn = clip_tri_near(in_tri, NEAR_CLIP_Z, &clipped);
+				sz cn = clip_tri_near(in_tri, near_clip_z, &clipped);
 				if (cn >= 3)
 				{
 					ProjectedVert[4] pv;
@@ -3897,18 +3923,18 @@ fn void render_viewport(
 					{
 						pv[k] = project_vertex(&cam, vp, clipped[k].pos, clipped[k].normal, clipped[k].uv, clipped[k].tangent);
 					}
-					float area = edge_fn(pv[0].sx, pv[0].sy, pv[1].sx, pv[1].sy, pv[2].sx, pv[2].sy);
+					double area = edge_fn(pv[0].sx, pv[0].sy, pv[1].sx, pv[1].sy, pv[2].sx, pv[2].sy);
 					if (cn == 4)
 					{
 						area += edge_fn(pv[0].sx, pv[0].sy, pv[2].sx, pv[2].sy, pv[3].sx, pv[3].sy);
 					}
-					if (!dbl && area <= 0.0f) continue;
+					if (!dbl && area <= 0.0) continue;
 
 					for (sz k = 0; k < cn; k++)
 					{
 						sz kn = (k + 1) % cn;
-						// Skip the artificial near-plane cap edge where both endpoints sit on NEAR_CLIP_Z.
-						if (clipped[k].z <= NEAR_CLIP_Z && clipped[kn].z <= NEAR_CLIP_Z) continue;
+						// Skip the artificial near-plane cap edge where both endpoints sit on near_clip_z.
+						if (clipped[k].z <= near_clip_z && clipped[kn].z <= near_clip_z) continue;
 						draw_wire_edge(fb, vp, &cam, pv[k], pv[kn], z_bias, wire_drawn);
 					}
 				}

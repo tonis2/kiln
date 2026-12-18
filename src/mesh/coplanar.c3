@@ -44,7 +44,7 @@ struct CoplHalfEdge @local
 	uint b;
 }
 
-struct CoplPt2 @local
+struct CoplPt2 @private
 {
 	Vec2d p;
 	uint id;
@@ -902,6 +902,189 @@ fn void copl_ear_clip(List {uint[3]}* out_tris, CoplPt2[] ring) @local
 	}
 }
 
+fn int copl_find_tri_edge(uint[3] tri, uint a, uint b) @local @inline
+{
+	for (int e = 0; e < 3; e++)
+	{
+		if (tri[e] == a && tri[(e + 1) % 3] == b) return e;
+	}
+	return -1;
+}
+
+fn void copl_patch_tri_nbr(uint[3][] tv, int[3][] adj, int nbr, uint a, uint b, int new_tri) @local @inline
+{
+	if (nbr < 0) return;
+	int ne = copl_find_tri_edge(tv[nbr], a, b);
+	if (ne >= 0) adj[nbr][ne] = new_tri;
+}
+
+// Optimize an ear-clipped planar region triangulation via bounded Lawson Delaunay edge flips,
+// preserving every outer/hole boundary edge while eliminating skinny fan and bridge slivers.
+fn void copl_delaunay_flip(uint[3][] tris, CoplPt2[] outer_ring, CoplPt2[][] hole_rings) @private
+{
+	sz n_tris = tris.len;
+	if (n_tris < 2) return;
+
+	sz est_verts = outer_ring.len;
+	foreach (h : hole_rings) est_verts += h.len;
+
+	HashMap {uint, uint} id_to_local;
+	id_to_local.tinit(est_verts * 2 + 8);
+	List {Vec2d} lpos;
+	lpos.tinit(est_verts);
+	List {uint} lglobal;
+	lglobal.tinit(est_verts);
+
+	foreach (pt : outer_ring)
+	{
+		if (!id_to_local.has_key(pt.id))
+		{
+			id_to_local[pt.id] = (uint)lpos.len();
+			lpos.push(pt.p);
+			lglobal.push(pt.id);
+		}
+	}
+	foreach (h : hole_rings)
+	{
+		foreach (pt : h)
+		{
+			if (!id_to_local.has_key(pt.id))
+			{
+				id_to_local[pt.id] = (uint)lpos.len();
+				lpos.push(pt.p);
+				lglobal.push(pt.id);
+			}
+		}
+	}
+
+	HashMap {ulong, bool} boundary_edges;
+	boundary_edges.tinit(est_verts * 2 + 8);
+	for (sz k = 0; k < outer_ring.len; k++)
+	{
+		uint la = id_to_local[outer_ring[k].id] ?? 0;
+		uint lb = id_to_local[outer_ring[(k + 1) % outer_ring.len].id] ?? 0;
+		if (la != lb) boundary_edges[undirected_edge_key(la, lb)] = true;
+	}
+	foreach (h : hole_rings)
+	{
+		for (sz k = 0; k < h.len; k++)
+		{
+			uint la = id_to_local[h[k].id] ?? 0;
+			uint lb = id_to_local[h[(k + 1) % h.len].id] ?? 0;
+			if (la != lb) boundary_edges[undirected_edge_key(la, lb)] = true;
+		}
+	}
+
+	uint[3][] tv = alloc::new_array(tmem, uint[3], n_tris);
+	int[3][] adj = alloc::new_array(tmem, int[3], n_tris);
+	HashMap {ulong, sz} dir_he;
+	dir_he.tinit(n_tris * 6 + 16);
+	HashMap {ulong, int} edge_use;
+	edge_use.tinit(n_tris * 4 + 16);
+
+	for (sz t = 0; t < n_tris; t++)
+	{
+		adj[t] = { -1, -1, -1 };
+		for (int k = 0; k < 3; k++)
+		{
+			uint? lid = id_to_local[tris[t][k]];
+			if (catch lid) return;
+			tv[t][k] = lid;
+		}
+		for (int e = 0; e < 3; e++)
+		{
+			uint a = tv[t][e];
+			uint b = tv[t][(e + 1) % 3];
+			ulong dkey = directed_edge_key(a, b);
+			if (dir_he.has_key(dkey))
+			{
+				dir_he[dkey] = -2;
+			}
+			else
+			{
+				dir_he[dkey] = t * 3 + (sz)e;
+			}
+			ulong ukey = undirected_edge_key(a, b);
+			edge_use[ukey] = (edge_use[ukey] ?? 0) + 1;
+		}
+	}
+
+	List {int[2]} stack;
+	stack.tinit(n_tris * 2 + 16);
+	for (sz t = 0; t < n_tris; t++)
+	{
+		for (int e = 0; e < 3; e++)
+		{
+			uint a = tv[t][e];
+			uint b = tv[t][(e + 1) % 3];
+			if (boundary_edges.has_key(undirected_edge_key(a, b))) continue;
+			if ((dir_he[directed_edge_key(a, b)] ?? -1) < 0) continue;
+			sz twin_slot = dir_he[directed_edge_key(b, a)] ?? -1;
+			if (twin_slot < 0) continue;
+			int nt = (int)(twin_slot / 3);
+			if (nt == (int)t) continue;
+			adj[t][e] = nt;
+			if (nt > (int)t) stack.push({ (int)t, e });
+		}
+	}
+
+	sz max_flips = n_tris * n_tris * 2;
+	if (max_flips > 200_000) max_flips = 200_000;
+	sz flips = 0;
+
+	while (flips < max_flips)
+	{
+		int[2]? item = stack.pop();
+		if (catch item) break;
+		int t = item[0];
+		int e = item[1];
+		int n = adj[t][e];
+		if (n < 0) continue;
+
+		uint a = tv[t][e];
+		uint b = tv[t][(e + 1) % 3];
+		uint c = tv[t][(e + 2) % 3];
+		int ne = copl_find_tri_edge(tv[n], b, a);
+		if (ne < 0) continue;
+		uint d = tv[n][(ne + 2) % 3];
+		if (c == d || c == a || c == b || d == a || d == b) continue;
+
+		ulong cd_key = undirected_edge_key(c, d);
+		if ((edge_use[cd_key] ?? 0) > 0) continue;
+
+		if (kmath::orient2d(lpos[c], lpos[a], lpos[d]) <= COPL_EAR_MIN_AREA2) continue;
+		if (kmath::orient2d(lpos[d], lpos[b], lpos[c]) <= COPL_EAR_MIN_AREA2) continue;
+		if (kmath::incircle2d(lpos[a], lpos[b], lpos[c], lpos[d]) <= 0.0) continue;
+
+		int adj_bc = adj[t][(e + 1) % 3];
+		int adj_ca = adj[t][(e + 2) % 3];
+		int adj_ad = adj[n][(ne + 1) % 3];
+		int adj_db = adj[n][(ne + 2) % 3];
+
+		edge_use[undirected_edge_key(a, b)] = 0;
+		edge_use[cd_key] = 2;
+
+		tv[t] = { c, a, d };
+		adj[t] = { adj_ca, adj_ad, n };
+		tv[n] = { d, b, c };
+		adj[n] = { adj_db, adj_bc, t };
+
+		copl_patch_tri_nbr(tv, adj, adj_ad, d, a, t);
+		copl_patch_tri_nbr(tv, adj, adj_bc, c, b, n);
+
+		if (adj_ca >= 0) stack.push({ t, 0 });
+		if (adj_ad >= 0) stack.push({ t, 1 });
+		if (adj_db >= 0) stack.push({ n, 0 });
+		if (adj_bc >= 0) stack.push({ n, 1 });
+		flips++;
+	}
+
+	for (sz t = 0; t < n_tris; t++)
+	{
+		tris[t] = { lglobal[tv[t][0]], lglobal[tv[t][1]], lglobal[tv[t][2]] };
+	}
+}
+
 // Bridge assigned CW holes (sorted descending by rightmost x) into CCW `outer` and ear-clip.
 fn void copl_triangulate_with_holes(
 	List {uint[3]}* out_tris,
@@ -951,7 +1134,9 @@ fn void copl_triangulate_with_holes(
 		}
 	}
 
+	sz tri_start = out_tris.len();
 	copl_ear_clip(out_tris, work[:count]);
+	copl_delaunay_flip(out_tris.array_view()[tri_start..], outer_ring, hole_rings);
 }
 
 // Find a fan apex index making every fan triangle strictly positive-area if `loop` is simple and convex.

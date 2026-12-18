@@ -1136,6 +1136,15 @@ fn LintColMesh build_world_collision_mesh(Scene* scene, PolyMesh* mesh, Allocato
 	return out;
 }
 
+fn bool mesh_has_tiled_uvs(PolyMesh* mesh) @local
+{
+	foreach (uv : mesh.uvs)
+	{
+		if (uv.x < -0.02f || uv.x > 1.02f || uv.y < -0.02f || uv.y > 1.02f) return true;
+	}
+	return false;
+}
+
 fn double compute_uv_coverage(PolyMesh* mesh) @local => @pool()
 {
 	if (mesh.uvs.len() == 0 || mesh.uvs.len() != mesh.face_verts.len()) return 0.0;
@@ -1580,6 +1589,9 @@ fn void solve_assembly_support(
 	}
 }
 
+// Cross-material coplanar overlaps cause visible flicker (warning); same-material flush joints are advisory (info).
+fn String zfight_severity(ZFightStats st) @local @inline => st.diff_mat_pairs > 0 ? "warning" : "info";
+
 // Format a concise human-readable z-fighting diagnostic. Must run inside an active `@pool()`.
 fn String format_zfight_msg(String subject, ZFightStats st) @local
 {
@@ -1597,7 +1609,7 @@ fn String format_zfight_msg(String subject, ZFightStats st) @local
 		);
 	}
 	return string::tformat(
-		"%s %d overlapping coplanar triangle pair(s) (area=%.4gm^2, near (%.2f, %.2f, %.2f)) that may z-fight",
+		"%s %d same-material overlapping coplanar triangle pair(s) (area=%.4gm^2, near (%.2f, %.2f, %.2f))",
 		subject,
 		st.pairs,
 		st.total_area,
@@ -1678,12 +1690,24 @@ fn void emit_part_issues(
 		if (sp_mesh.is_empty()) continue;
 		if (info.has_uvs && !sp_mesh.uvs_auto && info.uv_coverage > 1.05)
 		{
-			String msg = string::tformat(
-				"Part '%s' has overlapping UVs (coverage=%.3f > 1.0)",
-				info.name,
-				info.uv_coverage
-			);
-			push_issue(report, info.name, "", "uv_overlap", "warning", msg);
+			if (mesh_has_tiled_uvs(sp_mesh))
+			{
+				String msg = string::tformat(
+					"Part '%s' uses tiled UVs outside [0, 1] (coverage=%.3f); valid for tileable materials, run unwrap() before atlas baking",
+					info.name,
+					info.uv_coverage
+				);
+				push_issue(report, info.name, "", "uv_overlap", "info", msg);
+			}
+			else
+			{
+				String msg = string::tformat(
+					"Part '%s' has overlapping UVs (coverage=%.3f > 1.0)",
+					info.name,
+					info.uv_coverage
+				);
+				push_issue(report, info.name, "", "uv_overlap", "warning", msg);
+			}
 		}
 		if (!info.has_uvs)
 		{
@@ -1732,7 +1756,7 @@ fn void emit_part_issues(
 			if (dense.pieces > 0 && dense.tris * 5 >= inv.tris)
 			{
 				String msg = string::tformat(
-					"Part '%s': %d small piece(s) use %d of %d tris (up to %.0fx the scene's triangle density); lower their segs or bake the detail into the normal map",
+					"Part '%s': %d small piece(s) use %d of %d tris (up to %.0fx the scene's triangle density); lower segs/rings (or use icosphere(r, subdiv=0)) or bake into the normal map",
 					info.name,
 					dense.pieces,
 					dense.tris,
@@ -1746,7 +1770,7 @@ fn void emit_part_issues(
 		if (self_zf.pairs > 0)
 		{
 			String subj = string::tformat("Part '%s' has", info.name);
-			push_issue(report, info.name, "", "z_fighting", "warning", format_zfight_msg(subj, self_zf));
+			push_issue(report, info.name, "", "z_fighting", zfight_severity(self_zf), format_zfight_msg(subj, self_zf));
 		}
 		foreach (f : sp_mesh.faces)
 		{
@@ -1820,7 +1844,7 @@ fn void emit_relation_issues(
 			continue;
 		}
 		String subj = string::tformat("Parts '%s' and '%s' have", name_a, name_b);
-		push_issue(report, name_a, name_b, "z_fighting", "warning", format_zfight_msg(subj, pzf.stats));
+		push_issue(report, name_a, name_b, "z_fighting", zfight_severity(pzf.stats), format_zfight_msg(subj, pzf.stats));
 	}
 }
 

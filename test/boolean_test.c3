@@ -1190,3 +1190,126 @@ fn void test_capsule_and_default_op_boolean()
 	MeshInvariants inv_s = @assert_valid_manifold(&s);
 	test::eq(inv_s.genus, 1);
 }
+
+fn void test_csg_planar_cap_delaunay_retriangulation()
+{
+	// Subtract a 48-seg cylinder from a 66 m x 24 m slab (both centered hole and edge notch)
+	// and verify the top planar cap has no ultra-skinny grazing fan slivers.
+	PolyMesh slab = mesh::prim_box(66.0, 0.35, 24.0)!!;
+	defer slab.free();
+
+	PolyMesh cyl_center = mesh::prim_cyl(8.0, 2.0, 48, Y)!!;
+	defer cyl_center.free();
+
+	PolyMesh holed = mesh::op_bool_subtract(&slab, &cyl_center)!!;
+	defer holed.free();
+	MeshInvariants inv_h = @assert_valid_manifold(&holed);
+	test::eq(inv_h.genus, 1);
+
+	double min_top_angle_deg = 180.0;
+	sz top_tris = 0;
+	for (sz fi = 0; fi < holed.faces.len(); fi++)
+	{
+		Vec3d n = holed.face_normal(fi);
+		if (n.y < 0.99) continue;
+		uint[] loop = holed.face_indices(fi);
+		test::eq(loop.len, (sz)3);
+		top_tris++;
+		for (sz k = 0; k < 3; k++)
+		{
+			Vec3d p = holed.verts[loop[k]];
+			Vec3d e1 = holed.verts[loop[(k + 1) % 3]] - p;
+			Vec3d e2 = holed.verts[loop[(k + 2) % 3]] - p;
+			double denom = e1.length() * e2.length();
+			test::gt(denom, 1e-12);
+			double cos_a = math::clamp(e1.dot(e2) / denom, -1.0, 1.0);
+			double ang_deg = math::acos(cos_a) * (180.0 / math::PI);
+			if (ang_deg < min_top_angle_deg) min_top_angle_deg = ang_deg;
+		}
+	}
+	// Verify Delaunay optimality (zero non-Delaunay interior diagonals) and balanced corner fans.
+	test::gt(top_tris, (sz)40);
+	test::gt(min_top_angle_deg, 0.3);
+
+	// Check every shared interior top-cap edge satisfies the empty-circumcircle Delaunay criterion.
+	sz[4] corner_deg;
+	for (sz i = 0; i < holed.faces.len(); i++)
+	{
+		if (holed.face_normal(i).y < 0.99) continue;
+		uint[] li = holed.face_indices(i);
+		foreach (vi : li)
+		{
+			Vec3d p = holed.verts[vi];
+			if (math::abs(p.x) > 32.5 && math::abs(p.z) > 11.5)
+			{
+				sz cid = (sz)(p.x > 0.0 ? 1 : 0) + (sz)(p.z > 0.0 ? 2 : 0);
+				corner_deg[cid]++;
+			}
+		}
+		for (sz j = i + 1; j < holed.faces.len(); j++)
+		{
+			if (holed.face_normal(j).y < 0.99) continue;
+			uint[] lj = holed.face_indices(j);
+			for (sz ei = 0; ei < 3; ei++)
+			{
+				uint a = li[ei];
+				uint b = li[(ei + 1) % 3];
+				uint c = li[(ei + 2) % 3];
+				for (sz ej = 0; ej < 3; ej++)
+				{
+					if (lj[ej] == b && lj[(ej + 1) % 3] == a)
+					{
+						uint d = lj[(ej + 2) % 3];
+						// In XZ plane, +Y normal corresponds to CCW in (x, -z).
+						Vec2d pa = { holed.verts[a].x, -holed.verts[a].z };
+						Vec2d pb = { holed.verts[b].x, -holed.verts[b].z };
+						Vec2d pc = { holed.verts[c].x, -holed.verts[c].z };
+						Vec2d pd = { holed.verts[d].x, -holed.verts[d].z };
+						if (kmath::orient2d(pc, pa, pd) > 1e-9 && kmath::orient2d(pd, pb, pc) > 1e-9)
+						{
+							test::le(kmath::incircle2d(pa, pb, pc, pd), 1e-6);
+						}
+					}
+				}
+			}
+		}
+	}
+	foreach (deg : corner_deg) test::ge(deg, (sz)10);
+
+	PolyMesh cyl_notch = mesh::prim_cyl(8.0, 2.0, 48, Y)!!;
+	defer cyl_notch.free();
+	mesh::op_move(&cyl_notch, 0.0, 0.0, 12.0);
+
+	PolyMesh notched = mesh::op_bool_subtract(&slab, &cyl_notch)!!;
+	defer notched.free();
+	MeshInvariants inv_n = @assert_valid_manifold(&notched);
+	test::eq(inv_n.genus, 0);
+
+	double min_notch_angle_deg = 180.0;
+	sz[4] notch_corner_deg;
+	for (sz fi = 0; fi < notched.faces.len(); fi++)
+	{
+		Vec3d n = notched.face_normal(fi);
+		if (n.y < 0.99) continue;
+		uint[] loop = notched.face_indices(fi);
+		for (sz k = 0; k < 3; k++)
+		{
+			Vec3d p = notched.verts[loop[k]];
+			if (math::abs(p.x) > 32.5 && math::abs(p.z) > 11.5)
+			{
+				sz cid = (sz)(p.x > 0.0 ? 1 : 0) + (sz)(p.z > 0.0 ? 2 : 0);
+				notch_corner_deg[cid]++;
+			}
+			Vec3d e1 = notched.verts[loop[(k + 1) % 3]] - p;
+			Vec3d e2 = notched.verts[loop[(k + 2) % 3]] - p;
+			double denom = e1.length() * e2.length();
+			test::gt(denom, 1e-12);
+			double cos_a = math::clamp(e1.dot(e2) / denom, -1.0, 1.0);
+			double ang_deg = math::acos(cos_a) * (180.0 / math::PI);
+			if (ang_deg < min_notch_angle_deg) min_notch_angle_deg = ang_deg;
+		}
+	}
+	test::gt(min_notch_angle_deg, 0.3);
+	// All four outer corners participate in the retriangulated cap (before CDT, front corners had only 1 tri).
+	foreach (deg : notch_corner_deg) test::ge(deg, (sz)4);
+}

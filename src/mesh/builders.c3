@@ -72,11 +72,7 @@ const double BRIDGE_ANGLE_EPS = 1e-9;
 <* Radius threshold below which a lathe profile point snaps to a single shared axis pole. *>
 const double LATHE_POLE_EPS = 1e-12;
 
-struct IndexedPt2 @local
-{
-	Vec2d p;
-	uint id;
-}
+alias IndexedPt2 @local = CoplPt2;
 
 fn bool is_finite_vec2d(Vec2d v) @local @inline
 {
@@ -595,7 +591,9 @@ fn void triangulate_polygon_2d(List {uint[3]}* out_tris, IndexedPt2[] outer_ring
 		}
 	}
 
+	sz tri_start = out_tris.len();
 	ear_clip_indexed(out_tris, work[:count]);
+	copl_delaunay_flip(out_tris.array_view()[tri_start..], outer_ring, hole_rings);
 }
 
 // Ear-clip a simple 2D polygon preserving its input boundary direction (`0 -> 1 -> ... -> n-1 -> 0`).
@@ -612,6 +610,7 @@ fn void triangulate_directed_loop_2d(List {uint[3]}* out_tris, Vec2d[] pts) @loc
 
 	sz start_len = out_tris.len();
 	ear_clip_indexed(out_tris, ring);
+	copl_delaunay_flip(out_tris.array_view()[start_len..], ring, {});
 
 	if (flip)
 	{

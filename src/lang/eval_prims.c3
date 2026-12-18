@@ -116,6 +116,8 @@ fn Value? EvalCtx.eval_prim_sphere(&self, Program* prog, Expr e, CallArg[] args)
 {
 	double r = 0.0;
 	bool has_r = false;
+	bool has_segs = false;
+	bool has_rings = false;
 	int segs = 24;
 	int rings = 16;
 	String[*] pos_names = { "r", "segs", "rings" };
@@ -129,8 +131,8 @@ fn Value? EvalCtx.eval_prim_sphere(&self, Program* prog, Expr e, CallArg[] args)
 		switch (key)
 		{
 			case "r": case "radius":      r = self.expect_num(&v, arg.line, arg.col, "sphere radius")!; has_r = true;
-			case "segs": case "segments": segs = self.expect_int(&v, arg.line, arg.col, "sphere segs")!;
-			case "rings":                 rings = self.expect_int(&v, arg.line, arg.col, "sphere rings")!;
+			case "segs": case "segments": segs = self.expect_int(&v, arg.line, arg.col, "sphere segs")!; has_segs = true;
+			case "rings":                 rings = self.expect_int(&v, arg.line, arg.col, "sphere rings")!; has_rings = true;
 			default:
 				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'sphere'", arg.name);
 				return EVAL_ERROR~;
@@ -141,6 +143,8 @@ fn Value? EvalCtx.eval_prim_sphere(&self, Program* prog, Expr e, CallArg[] args)
 		self.set_error(e.line, e.col, "sphere() requires radius 'r'");
 		return EVAL_ERROR~;
 	}
+	// Scale rings proportionally when the caller lowers segs without specifying rings explicitly.
+	if (has_segs && !has_rings) rings = math::max(2, (segs * 2) / 3);
 	PolyMesh? m = mesh::prim_sphere(r, segs, rings, self.ev.allocator);
 	if (catch m) return self.prim_err(e.line, e.col, "sphere");
 	return val_mesh(m, self.ev.allocator);
@@ -589,6 +593,8 @@ fn Value? EvalCtx.eval_prim_capsule(&self, Program* prog, Expr e, CallArg[] args
 	double h = 0.0;
 	bool has_r = false;
 	bool has_h = false;
+	bool has_segs = false;
+	bool has_rings = false;
 	int segs = 24;
 	int rings = 8;
 	Axis axis = Y;
@@ -609,8 +615,8 @@ fn Value? EvalCtx.eval_prim_capsule(&self, Program* prog, Expr e, CallArg[] args
 		{
 			case "r": case "radius":      r = self.expect_num(&v, arg.line, arg.col, "capsule radius")!; has_r = true;
 			case "h": case "height":      h = self.expect_num(&v, arg.line, arg.col, "capsule height")!; has_h = true;
-			case "segs": case "segments": segs = self.expect_int(&v, arg.line, arg.col, "capsule segs")!;
-			case "rings":                 rings = self.expect_int(&v, arg.line, arg.col, "capsule rings")!;
+			case "segs": case "segments": segs = self.expect_int(&v, arg.line, arg.col, "capsule segs")!; has_segs = true;
+			case "rings":                 rings = self.expect_int(&v, arg.line, arg.col, "capsule rings")!; has_rings = true;
 			default:
 				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'capsule'", arg.name);
 				return EVAL_ERROR~;
@@ -621,6 +627,7 @@ fn Value? EvalCtx.eval_prim_capsule(&self, Program* prog, Expr e, CallArg[] args
 		self.set_error(e.line, e.col, "capsule() requires radius 'r' and height 'h'");
 		return EVAL_ERROR~;
 	}
+	if (has_segs && !has_rings) rings = math::max(2, segs / 3);
 	PolyMesh? m = mesh::prim_capsule(r, h, segs, rings, axis, self.ev.allocator);
 	if (catch m) return self.prim_err(e.line, e.col, "capsule");
 	return val_mesh(m, self.ev.allocator);

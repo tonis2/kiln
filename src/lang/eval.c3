@@ -3068,6 +3068,16 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "region_normal":
 			return self.eval_region_query_builtin(prog, e, args, piped);
 
+		case "mirror_x":
+			self.set_error(e.line, e.col, "Unknown function 'mirror_x'; did you mean mirror(axis=x)?");
+			return EVAL_ERROR~;
+		case "mirror_y":
+			self.set_error(e.line, e.col, "Unknown function 'mirror_y'; did you mean mirror(axis=y)?");
+			return EVAL_ERROR~;
+		case "mirror_z":
+			self.set_error(e.line, e.col, "Unknown function 'mirror_z'; did you mean mirror(axis=z)?");
+			return EVAL_ERROR~;
+
 		default:
 			self.set_errorf(e.line, e.col, "Unknown function '%s'", callee);
 			return EVAL_ERROR~;

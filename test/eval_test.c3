@@ -812,3 +812,73 @@ grid_mesh = [box(0.1) | move(gx, gy, 0) for gx in [-1, 1] for gy in [0, 1]] | me
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), 0);
 }
+
+fn void test_lowpoly_sphere_and_icosphere_rings_scaling()
+{
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	EvalResult res = ev.eval(`
+ground = box(20, 0.2, 20) | ground()
+s3 = sphere(0.12, segs=3) | ground() | move(1, 0, 0)
+s4 = sphere(0.12, segs=4) | ground() | move(2, 0, 0)
+s6 = sphere(0.12, segs=6) | ground() | move(3, 0, 0)
+s4_explicit = sphere(0.12, segs=4, rings=16) | ground() | move(4, 0, 0)
+ico0 = icosphere(0.12, subdiv=0) | ground() | move(5, 0, 0)
+ico1 = icosphere(0.12, subdiv=1) | ground() | move(6, 0, 0)
+cap6 = capsule(0.1, 0.2, segs=6) | ground() | move(7, 0, 0)
+`);
+	defer res.free();
+	test::eq(res.ok, true);
+
+	test::eq(ev.scene.find_part("s3")!!.mesh.tri_count(), (sz)6);
+	test::eq(ev.scene.find_part("s4")!!.mesh.tri_count(), (sz)8);
+	test::eq(ev.scene.find_part("s6")!!.mesh.tri_count(), (sz)36);
+	test::eq(ev.scene.find_part("s4_explicit")!!.mesh.tri_count(), (sz)120);
+	test::eq(ev.scene.find_part("ico0")!!.mesh.tri_count(), (sz)20);
+	test::eq(ev.scene.find_part("ico1")!!.mesh.tri_count(), (sz)80);
+	test::eq(ev.scene.find_part("cap6")!!.mesh.tri_count(), (sz)48);
+
+	// Low-poly small props (`s4`, `s6`, `ico0`) should not trigger `dense_detail` lint.
+	mesh::SceneLintReport rep = mesh::lint_scene(&ev.scene);
+	defer rep.free();
+	foreach (&iss : rep.issues)
+	{
+		if (iss.code == "dense_detail")
+		{
+			test::ne(iss.part, "s3");
+			test::ne(iss.part, "s4");
+			test::ne(iss.part, "s6");
+			test::ne(iss.part, "ico0");
+		}
+	}
+}
+
+fn void test_mirror_axis_typo_error_hints()
+{
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String[4] bad_calls = {
+		`a = box(1) | move(1, 0, 0) | mirror_x()`,
+		`a = mirror_x(box(1))`,
+		`a = box(1) | mirror_y()`,
+		`a = box(1) | mirror_z()`,
+	};
+	String[4] want_hints = {
+		"did you mean mirror(axis=x)?",
+		"did you mean mirror(axis=x)?",
+		"did you mean mirror(axis=y)?",
+		"did you mean mirror(axis=z)?",
+	};
+
+	foreach (i, src : bad_calls)
+	{
+		EvalResult r = ev.eval(src);
+		test::eq(r.ok, false);
+		test::eq(r.error.contains(want_hints[i]), true);
+		r.free();
+	}
+}

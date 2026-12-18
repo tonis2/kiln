@@ -1516,3 +1516,101 @@ fn void test_lint_z_fighting_intra_and_inter_part()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_lint_tiled_uvs_and_zfighting_material_severity()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	mem::@scoped(&tracker)
+	{
+		mesh::Scene s;
+		s.init(&tracker);
+		defer s.free();
+
+		MatId wood_id = s.upsert_material({ .name = "wood", .base_color = { 0.4f, 0.25f, 0.15f, 1.0f }, .roughness = 0.8f });
+		MatId plaster_id = s.upsert_material({ .name = "plaster", .base_color = { 0.88f, 0.85f, 0.78f, 1.0f }, .roughness = 0.9f });
+
+		// 1. Tiled box-projected UVs outside [0, 1] downgrade uv_overlap from warning to info,
+		//    whereas unit-square overlapping UVs remain warning.
+		PolyMesh road = mesh::prim_box(12.0, 0.2, 6.0, &tracker)!!;
+		mesh::op_ground(&road);
+		mesh::op_uv_project(&road, BOX, scale: 0.5)!!;
+		road.set_material(plaster_id);
+		s.set_part("tiled_road", road);
+
+		PolyMesh stacked = mesh::prim_box(1.0, 1.0, 1.0, &tracker)!!;
+		mesh::op_ground(&stacked);
+		mesh::op_move(&stacked, 10.0, 0.0, 0.0);
+		stacked.uvs.clear();
+		stacked.uvs_auto = false;
+		foreach (f : stacked.faces)
+		{
+			stacked.uvs.push({ 0.0f, 0.0f });
+			stacked.uvs.push({ 1.0f, 0.0f });
+			stacked.uvs.push({ 1.0f, 1.0f });
+			stacked.uvs.push({ 0.0f, 1.0f });
+		}
+		stacked.set_material(wood_id);
+		s.set_part("stacked_uv", stacked);
+
+		// 2. Same-material flush timber post/beam joint -> z_fighting with severity "info".
+		PolyMesh post = mesh::prim_box(0.2, 2.0, 0.2, &tracker)!!;
+		mesh::op_ground(&post);
+		mesh::op_move(&post, -10.0, 0.0, 0.0);
+		post.set_material(wood_id);
+		s.set_part("post", post);
+
+		PolyMesh beam = mesh::prim_box(1.0, 0.2, 0.2, &tracker)!!;
+		mesh::op_ground(&beam);
+		mesh::op_move(&beam, -9.6, 1.4, 0.0); // front/back faces coplanar with post, same wood_id
+		beam.set_material(wood_id);
+		s.set_part("beam", beam);
+
+		// 3. Cross-material flush plaster/timber overlap -> z_fighting with severity "warning".
+		PolyMesh wall = mesh::prim_box(2.0, 2.0, 0.2, &tracker)!!;
+		mesh::op_ground(&wall);
+		mesh::op_move(&wall, -10.0, 0.0, 6.0);
+		wall.set_material(plaster_id);
+		s.set_part("wall_plaster", wall);
+
+		PolyMesh trim = mesh::prim_box(0.4, 0.4, 0.2, &tracker)!!;
+		mesh::op_ground(&trim);
+		mesh::op_move(&trim, -10.0, 0.8, 6.0); // coplanar front/back with wall_plaster, different mat
+		trim.set_material(wood_id);
+		s.set_part("trim_wood", trim);
+
+		SceneLintReport rep = mesh::lint_scene(&s, mesh::default_lint_options(), &tracker);
+		defer rep.free();
+
+		String tiled_sev = "";
+		String stacked_sev = "";
+		String same_zf_sev = "";
+		String cross_zf_sev = "";
+		foreach (&iss : rep.issues)
+		{
+			if (iss.code == "uv_overlap" && iss.part == "tiled_road") tiled_sev = iss.severity;
+			if (iss.code == "uv_overlap" && iss.part == "stacked_uv") stacked_sev = iss.severity;
+			if (iss.code == "z_fighting"
+				&& ((iss.part == "post" && iss.other_part == "beam") || (iss.part == "beam" && iss.other_part == "post")))
+			{
+				same_zf_sev = iss.severity;
+			}
+			if (iss.code == "z_fighting"
+				&& ((iss.part == "wall_plaster" && iss.other_part == "trim_wood")
+					|| (iss.part == "trim_wood" && iss.other_part == "wall_plaster")))
+			{
+				cross_zf_sev = iss.severity;
+			}
+		}
+
+		test::eq(tiled_sev, "info");
+		test::eq(stacked_sev, "warning");
+		test::eq(same_zf_sev, "info");
+		test::eq(cross_zf_sev, "warning");
+	};
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
