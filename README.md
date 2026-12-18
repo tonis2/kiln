@@ -284,6 +284,7 @@ Read only the guide you need:
 - [`.kiln` Language Reference](docs/language.md) — syntax, Y-up conventions, statements, pipes, records, comprehensions, expressions, selectors, and checkpoints.
 - [Modeling, Booleans & SDF Sculpting](docs/modeling.md) — primitives, `load()`, transforms, GPU instancing (`instances`, `instance`), curve builders, topology ops, deformers, manifold CSG, SDF sculpting, `voxel_remesh`, and QEM `decimate`.
 - [Character Modeling Pipeline](docs/character-pipeline.md) — `kiln measure`, `humanoid_base` / `smooth_base`, `loop_cut`, `trace_turnaround`, `shape_ring`, garments/hair, `bake_from`, and the ~5K-tri workflow.
+- [Modular Environment Pipeline](docs/environment.md) — staged environment workflow (parts kit → building archetypes → clay greybox → lint & polish → `.ktx2`/procedural PBR & weathering overlays → scene animations).
 - [Scene & Prop Animations](docs/animations.md) — declarative `anim` definitions, node/material presets, `group(...)` hierarchies, `clip(...)`, auto-tiling, and `CUBICSPLINE` export.
 - [VFX & Flipbook Pipeline](docs/vfx-pipeline.md) — continuous-UV VFX shells, `time`-driven procedural flipbooks, `--view strip`, `KHR_animation_pointer`, and `extras.kiln_vfx`.
 - [Materials, Presets & PBR Baking](docs/materials-and-pbr.md) — PBR model, 13 smart presets, Tex-Graph nodes, selective `--bake-flat`/`--material` baking, KTX2 compression, and preview channels.
