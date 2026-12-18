@@ -1,0 +1,243 @@
+# Geo-Pipe Showcase: Winding Cliff Trail, Overgrown Rope Bridge & Alpine Flora
+# Demonstrates: spline-driven curved suspension bridge (tangent-aligned planks, offset catenary
+# handrail ropes, vertical rope hangers), spiraling & draping bridge vines with GPU-instanced
+# leaves/blossoms, raycast-dropped trailside lantern posts, and Poisson-disk cliff flora.
+
+import "std/organic.kiln"
+import "std/arch.kiln"
+
+# --- Procedural PBR Materials ---
+material m_cliff = pbr("#69655d", rough=0.90, bump=ridged(1.6) * 0.45)
+  | layer(color="#4a6434", rough=0.88, mask=smoothstep(0.62, 0.88, ny) * smoothstep(0.25, 0.65, fbm(1.8)))
+  | layer(color="#837d72", rough=0.84, mask=edge_wear * 0.55)
+
+material m_water = pbr("#245a73", rough=0.34, metal=0.04)
+  | layer(color="#7bc4d6", rough=0.36, mask=smoothstep(0.55, 0.88, fbm(3.5)) * 0.35)
+
+material m_plank = preset("oak_wood", color="#7c5738", wear=0.32, grime=0.28, scale=2.2, seed=4)
+material m_post = preset("oak_wood", color="#5b3e28", wear=0.25, grime=0.35, scale=1.8, seed=13)
+material m_rope = pbr("#b89c6d", rough=0.88, bump=fbm(18.0) * 0.18)
+material m_stone = pbr("#878279", rough=0.86, bump=fbm(5.0) * 0.22)
+material m_pine = pbr("#2f572c", rough=0.82, bump=fbm(5.0) * 0.18)
+material m_vine = pbr("#3c5624", rough=0.76, bump=fbm(9.0) * 0.14)
+material m_leaf = pbr("#4e802e", rough=0.62)
+material m_flower = pbr("#e8c34a", rough=0.55) | emissive("#f0c848", strength=0.25)
+material m_lantern = pbr("#ffdfa0", rough=0.22) | emissive("#ffb84d", strength=3.4)
+material m_iron = preset("cast_iron", color="#2d3034", wear=0.30, seed=6)
+
+# --- Sculpted Gorge Cliffs & River ---
+_cliff_l = sdf_ellipsoid(2.6, 1.55, 2.8)
+  | smin(sdf_box(3.4, 2.2, 4.2) | move(-2.4, -0.35, 0.2), k=0.45)
+  | sdf_displace(amp=0.18, freq=0.75, octaves=3, seed=5, ridged=true)
+  | ssub(sdf_plane((0, -1, 0), -1.38), k=0.18)
+  | ssub(sdf_plane((0, 1, 0), 0.0), k=0.10)
+  | sdf_mesh(res=38)
+  | decimate(target_tris=950)
+  | move(-2.75, 0.0, -0.25)
+
+_cliff_r = sdf_ellipsoid(2.5, 1.60, 2.9)
+  | smin(sdf_box(3.4, 2.3, 4.2) | move(2.4, -0.30, -0.15), k=0.45)
+  | sdf_displace(amp=0.18, freq=0.72, octaves=3, seed=14, ridged=true)
+  | ssub(sdf_plane((0, -1, 0), -1.44), k=0.18)
+  | ssub(sdf_plane((0, 1, 0), 0.0), k=0.10)
+  | sdf_mesh(res=38)
+  | decimate(target_tris=950)
+  | move(2.75, 0.0, 0.25)
+
+cliffs = merge(_cliff_l, _cliff_r) | mat(m_cliff)
+
+river = box(9.6, 0.20, 5.2)
+  | move(0, 0.14, 0)
+  | mat(m_water)
+
+# --- Geo-Pipe 1: Catenary Curved Wooden Suspension Bridge ---
+_bridge_curve = spline([
+    (-2.35, 1.44, -0.42),
+    (-1.15, 1.24, -0.18),
+    (0.00, 1.16, 0.04),
+    (1.15, 1.26, 0.22),
+    (2.35, 1.48, 0.40)
+  ], segs=32)
+
+# Tangent-aligned weathered bridge planks following the bridge sag & curve
+_plank_a = box(1.38, 0.065, 0.19) | bevel(all, 0.010, segs=1) | mat(m_plank)
+_plank_b = box(1.34, 0.060, 0.18) | bevel(all, 0.010, segs=1) | mat(m_post)
+bridge_planks = _bridge_curve
+  | sample_curve(spacing=0.225, align="tangent")
+  | jitter_points(pos=(0.015, 0.006, 0.008), rot=(1.5, 1.8, 2.0), scale=(0.97, 1.03), color=("#7a5536", "#9a724d"), seed=17)
+  | place([_plank_a, _plank_b], seed=17)
+
+# Twin lower load cables under the planks
+_cable_l = _bridge_curve | curve_offset(-0.56)
+_cable_r = _bridge_curve | curve_offset(0.56)
+bridge_cables = [_cable_l, _cable_r]
+  | curve_tube(r=0.032, segs=6)
+  | move(0, -0.055, 0)
+  | mat(m_rope)
+
+# Sagging upper handrail ropes with deeper catenary dip
+_rail_center = spline([
+    (-2.38, 2.46, -0.43),
+    (-1.15, 2.10, -0.18),
+    (0.00, 1.98, 0.04),
+    (1.15, 2.12, 0.22),
+    (2.38, 2.50, 0.41)
+  ], segs=28)
+_rail_l = _rail_center | curve_offset(-0.72)
+_rail_r = _rail_center | curve_offset(0.72)
+handrail_ropes = [_rail_l, _rail_r]
+  | curve_tube(r=0.034, segs=6)
+  | mat(m_rope)
+
+# Vertical suspender ropes tying handrail cables down to bridge deck edges
+_top_l = _rail_l | sample_curve(count=11, start=0.06, end=0.94, align="up")
+_bot_l = _bridge_curve | curve_offset(-0.68) | sample_curve(count=11, start=0.06, end=0.94, align="up")
+_top_r = _rail_r | sample_curve(count=11, start=0.06, end=0.94, align="up")
+_bot_r = _bridge_curve | curve_offset(0.68) | sample_curve(count=11, start=0.06, end=0.94, align="up")
+_hanger_curves = [curve_line(_bot_l[i].pos, _top_l[i].pos, segs=2) for i in range(len(_top_l))]
+  + [curve_line(_bot_r[i].pos, _top_r[i].pos, segs=2) for i in range(len(_top_r))]
+suspender_ropes = _hanger_curves | curve_tube(r=0.015, segs=5) | mat(m_rope)
+
+# Heavy timber anchor pylons at all 4 bridge corners
+_pylon_proto = box(0.20, 1.38, 0.20)
+  | bevel(all, 0.02, segs=1)
+  | add(cone(0.16, 0.02, 0.14, segs=4, phase=45) | move(0, 0.75, 0))
+  | ground()
+  | mat(m_post)
+
+_pylon_pts = [
+  _bridge_curve | curve_offset(-0.74) | sample_curve(count=2, align="up"),
+  _bridge_curve | curve_offset(0.74) | sample_curve(count=2, align="up")
+]
+_pylon_flat = [p for row in _pylon_pts for p in row]
+  | snap_points(cliffs, mode="drop", dir=(0, -1, 0), lift=0.8, offset=-0.12, align_normal=0.0)
+bridge_pylons = _pylon_flat | place(_pylon_proto)
+
+# --- Geo-Pipe 1b: Climbing & Draping Vines Woven Across the Suspension Bridge ---
+_rail_l_pts = _rail_l | sample_curve(count=36, align="tangent")
+_rail_r_pts = _rail_r | sample_curve(count=36, align="tangent")
+
+# Helical vines twining around both sagging handrail ropes
+_vine_rail_l = [
+  (
+    _rail_l_pts[i].pos.x + cos(rad(i * 42)) * 0.048 * _rail_l_pts[i].normal.x,
+    _rail_l_pts[i].pos.y + cos(rad(i * 42)) * 0.048,
+    _rail_l_pts[i].pos.z + sin(rad(i * 42)) * 0.048
+  )
+  for i in range(len(_rail_l_pts))
+] | curve_noise(amp=0.025, freq=2.4, pin_ends=true, seed=41)
+
+_vine_rail_r = [
+  (
+    _rail_r_pts[i].pos.x + cos(rad(i * 42 + 90)) * 0.048 * _rail_r_pts[i].normal.x,
+    _rail_r_pts[i].pos.y + cos(rad(i * 42 + 90)) * 0.048,
+    _rail_r_pts[i].pos.z + sin(rad(i * 42 + 90)) * 0.048
+  )
+  for i in range(len(_rail_r_pts))
+] | curve_noise(amp=0.025, freq=2.4, pin_ends=true, seed=57)
+
+# Spiral vines climbing up all 4 timber anchor pylons
+_pylon_vines = [
+  curve_spiral(
+    r0=0.145,
+    r1=0.125,
+    h=1.18,
+    turns=(i % 2 == 0) ? 1.55 : -1.45,
+    segs=22,
+    center=(_pylon_flat[i].pos.x, _pylon_flat[i].pos.y + 0.08, _pylon_flat[i].pos.z)
+  ) | curve_noise(amp=0.015, freq=3.2, pin_ends=true, seed=61 + i * 13)
+  for i in range(len(_pylon_flat))
+]
+
+# Gently swaying hanging tendrils draping down from the handrail ropes over the gorge
+_drape_roots = (_rail_l | sample_curve(count=5, start=0.14, end=0.86, align="up"))
+  + (_rail_r | sample_curve(count=5, start=0.16, end=0.84, align="up"))
+_hanging_tendrils = [
+  spline([
+    _drape_roots[i].pos,
+    (_drape_roots[i].pos.x + (rand(i * 3, 19) - 0.5) * 0.14, _drape_roots[i].pos.y - 0.24, _drape_roots[i].pos.z + (rand(i * 3 + 1, 19) - 0.5) * 0.14),
+    (_drape_roots[i].pos.x + (rand(i * 3 + 2, 19) - 0.5) * 0.18, _drape_roots[i].pos.y - (0.44 + rand(i * 5, 19) * 0.34), _drape_roots[i].pos.z + (rand(i * 5 + 1, 19) - 0.5) * 0.18)
+  ], segs=8)
+  for i in range(len(_drape_roots))
+]
+
+_all_bridge_vines = [_vine_rail_l, _vine_rail_r] + _pylon_vines + _hanging_tendrils
+bridge_vine_stems = _all_bridge_vines | curve_tube(r0=0.020, r1=0.008, segs=5) | mat(m_vine)
+
+_b_leaf_a = ivy_leaf(0.135, thick=0.008) | mat(m_leaf)
+_b_leaf_b = ivy_leaf(0.100, thick=0.007) | mat(m_leaf)
+_b_blossom = icosphere(0.040, subdiv=0) | scale(1.2, 0.55, 1.2) | mat(m_flower)
+
+bridge_vine_leaves = _all_bridge_vines
+  | sample_curve(spacing=0.068, align="tangent")
+  | filter_points(noise_scale=2.2, noise_min=0.12, seed=43)
+  | jitter_points(pos=(0.015, 0.015, 0.015), rot=(45, 180, 45), scale=(0.82, 1.40), color=("#3a6e23", "#7eab3d"), seed=43)
+  | place([_b_leaf_a, _b_leaf_b, _b_blossom], weights=[6, 5, 1], seed=43)
+
+# --- Geo-Pipe 2: Winding Cliff Approach Trails + Raycast-Dropped Stones & Lanterns ---
+_trail_l = spline([(-4.45, 2.8, -1.25), (-3.50, 2.8, -0.78), (-2.55, 2.8, -0.46)], segs=16)
+_trail_r = spline([(2.55, 2.8, 0.44), (3.55, 2.8, 0.72), (4.45, 2.8, 1.25)], segs=16)
+
+_stone_a = cyl(0.26, 0.08, segs=7) | scale(1.15, 1.0, 0.85) | bevel(top_rim, 0.015, segs=1) | ground() | mat(m_stone)
+_stone_b = cyl(0.22, 0.075, segs=6) | scale(0.92, 1.0, 1.12) | bevel(top_rim, 0.015, segs=1) | ground() | mat(m_stone)
+
+_trail_stone_pts = [_trail_l, _trail_r]
+  | sample_curve(spacing=0.46, rows=2, row_spacing=0.42, stagger=0.5, align="up")
+  | snap_points(cliffs, mode="drop", dir=(0, -1, 0), lift=0.5, offset=-0.01, align_normal=0.55)
+  | jitter_points(pos=(0.04, 0, 0.04), rot=(2, 22, 2), scale=(0.86, 1.16), color=("#7b766e", "#a29c92"), seed=29)
+trail_stones = _trail_stone_pts | place([_stone_a, _stone_b], seed=29)
+
+# Trailside wooden lantern posts snapped to cliff ledges
+_post_lamp = merge(
+  box(0.10, 1.05, 0.10) | ground() | mat(m_post),
+  box(0.06, 0.06, 0.34) | move(0, 0.96, 0.15) | mat(m_post),
+  cone(0.12, 0.02, 0.10, segs=4, phase=45) | move(0, 0.91, 0.28) | mat(m_iron),
+  box(0.11, 0.16, 0.11) | move(0, 0.78, 0.28) | mat(m_lantern)
+)
+_lamp_pts = [_trail_l | curve_offset(0.75), _trail_r | curve_offset(-0.75)]
+  | sample_curve(count=2, start=0.18, end=0.82, align="up")
+  | snap_points(cliffs, mode="drop", dir=(0, -1, 0), lift=0.5, offset=-0.04, align_normal=0.0)
+trail_lanterns = _lamp_pts | place(_post_lamp)
+
+# --- Geo-Pipe 3: Poisson-Disk Cliff Flora (Alpine Pines, Rocks & Wildflowers) ---
+_pine_tree = merge(
+  cyl(0.065, 0.45, segs=6) | ground() | mat(m_post),
+  cone(0.42, 0.02, 0.75, segs=7) | move(0, 0.65, 0) | mat(m_pine),
+  cone(0.32, 0.02, 0.65, segs=7) | move(0, 1.05, 0) | mat(m_pine),
+  cone(0.20, 0.01, 0.48, segs=7) | move(0, 1.40, 0) | mat(m_pine)
+)
+_cliff_rock = icosphere(0.16, subdiv=1) | scale(1.3, 0.65, 0.95) | ground() | mat(m_stone)
+_wildflower = merge(
+  cyl(0.012, 0.11, segs=4) | ground() | mat(m_pine),
+  icosphere(0.042, subdiv=0) | scale(1.2, 0.5, 1.2) | move(0, 0.12, 0) | mat(m_flower)
+)
+
+_cliff_avoid = (
+    [_trail_l, _trail_r]
+      | sample_curve(spacing=0.35, align="up")
+      | snap_points(cliffs, mode="drop", dir=(0, -1, 0), lift=0.5)
+  ) + (_bridge_curve | sample_curve(spacing=0.35, align="up"))
+
+_bridge_avoid = _bridge_curve | sample_curve(spacing=0.30, align="up")
+
+_cliff_pts = cliffs
+  | scatter_surface(density=4.4, faces=top, min_dist=0.52, align="up", offset=-0.03, seed=71)
+  | filter_points(min_y=1.12, max_slope=36, avoid=_cliff_avoid, min_dist=0.92, seed=71)
+  | filter_points(avoid=_bridge_avoid, min_dist=1.28, seed=71)
+  | filter_points(avoid=_pylon_flat, min_dist=0.85, seed=71)
+
+cliff_pines = _cliff_pts
+  | filter_points(noise_scale=0.65, noise_min=0.28, prob=0.72, seed=73)
+  | jitter_points(rot=(4, 180, 4), scale=(0.72, 1.28), color=("#264c24", "#467537"), seed=73)
+  | place(_pine_tree)
+
+cliff_rocks = _cliff_pts
+  | filter_points(prob=0.45, seed=83)
+  | jitter_points(pos=(0.15, 0, 0.15), rot=(12, 180, 12), scale=(0.65, 1.55), color=("#716c63", "#9a9387"), seed=83)
+  | place(_cliff_rock)
+
+wildflowers = cliffs
+  | scatter_surface(density=5.5, faces=top, min_dist=0.22, align="surface", offset=-0.01, seed=91)
+  | filter_points(min_y=1.22, max_slope=30, avoid=_cliff_avoid, min_dist=0.65, noise_scale=1.1, noise_min=0.48, seed=91)
+  | jitter_points(rot=(10, 180, 10), scale=(0.75, 1.35), color=("#e0b23a", "#f2dc6b"), seed=91)
+  | place(_wildflower)
