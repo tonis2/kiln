@@ -184,6 +184,93 @@ struct BakedPbrTextures
 	char[] raw_normal_ktx2;     // optional verbatim single-layer KTX2 normal blob
 	char[] raw_emissive_ktx2;   // optional verbatim single-layer KTX2 emissive blob
 	char[] raw_height_ktx2;     // optional verbatim single-layer KTX2 height blob
+	BakedExportLayer[] export_layers; // optional runtime `CUSTOM_materials_layers` overlay stack
+}
+
+<* Blend mode for a runtime `CUSTOM_materials_layers` overlay layer. *>
+enum ExportLayerBlend : char
+{
+	MIX,
+	MULTIPLY,
+	ADD,
+	SUBTRACT,
+	SCREEN,
+	OVERLAY,
+	SOFT_LIGHT,
+	DIFFERENCE,
+	DARKEN,
+	LIGHTEN,
+}
+
+<* Mask source for a runtime `CUSTOM_materials_layers` overlay layer. *>
+enum ExportLayerMaskSource : char
+{
+	NONE,
+	TEXTURE,
+	VERTEX_COLOR,
+}
+
+<* Mask channel selector for a runtime `CUSTOM_materials_layers` overlay layer. *>
+enum ExportLayerMaskChannel : char
+{
+	R,
+	G,
+	B,
+	A,
+}
+
+<* Synthesized textures and factors for one runtime `CUSTOM_materials_layers` overlay layer. *>
+struct BakedExportLayer
+{
+	String name;                // owned layer label
+	bool enabled;               // false keeps the layer disabled in glTF
+	ExportLayerBlend blend_mode;
+	float opacity;              // layer blend weight in `[0, 1]`
+	Vec4f base_color_factor;    // display sRGB RGB `[0, 1]` + linear alpha `w`
+	bool has_surface_factors;   // true when roughness/metalness are explicitly authored (false leaves glTF defaults omitted)
+	float rough_factor;         // `[0, 1]` when `has_surface_factors`
+	float metal_factor;         // `[0, 1]` when `has_surface_factors`
+	Vec3f emissive_factor;      // display sRGB `[0, 1]`
+	float emissive_strength;    // linear multiplier (`>= 0`)
+	uint width;                 // texture width when any dynamic map is present
+	uint height;                // texture height when any dynamic map is present
+	char[] albedo_rgba;         // optional sRGB RGBA8 (`width * height * 4`)
+	char[] orm_rgb;             // optional linear RGB8 (`R=255, G=rough, B=metal`)
+	char[] normal_rgb;          // optional linear tangent-space normal RGB8
+	char[] emissive_rgb;        // optional sRGB RGB8
+	char[] height_gray;         // optional linear grayscale height (`width * height`)
+	float bump_strength;        // layer bump strength (default `1.0`)
+	float bump_distance;        // layer bump distance in meters (`> 0` emits layer height/bump)
+	Vec2f uv_scale;             // `KHR_texture_transform` scale for surface maps
+	Vec2f uv_offset;            // `KHR_texture_transform` offset for surface maps
+	bool has_uv_transform;      // true when `uv_scale` or `uv_offset` is non-identity
+	ExportLayerMaskSource mask_source;
+	ExportLayerMaskChannel mask_channel;
+	bool mask_invert;
+	String mask_attribute;      // owned vertex-color attribute name (empty = `COLOR_0`)
+	char[] mask_gray;           // optional linear grayscale mask (`width * height`)
+	Vec2f mask_uv_scale;        // `KHR_texture_transform` scale on `mask.texture`
+	Vec2f mask_uv_offset;       // `KHR_texture_transform` offset on `mask.texture`
+	bool has_mask_uv_transform; // true when `mask_uv_scale` or `mask_uv_offset` is non-identity
+}
+
+<*
+ Release all pixel buffers and owned strings belonging to `self`.
+
+ @param [&inout] self : "Layer entry to free"
+ @param [&inout] allocator : "Owner allocator matching the parent `BakedPbrTextures`"
+*>
+fn void BakedExportLayer.free(&self, Allocator allocator)
+{
+	if (self.name.len > 0) self.name.free(allocator);
+	if (self.mask_attribute.len > 0) self.mask_attribute.free(allocator);
+	if (self.albedo_rgba.len > 0) alloc::free(allocator, self.albedo_rgba);
+	if (self.orm_rgb.len > 0) alloc::free(allocator, self.orm_rgb);
+	if (self.normal_rgb.len > 0) alloc::free(allocator, self.normal_rgb);
+	if (self.emissive_rgb.len > 0) alloc::free(allocator, self.emissive_rgb);
+	if (self.height_gray.len > 0) alloc::free(allocator, self.height_gray);
+	if (self.mask_gray.len > 0) alloc::free(allocator, self.mask_gray);
+	*self = {};
 }
 
 <*
@@ -409,6 +496,11 @@ fn void BakedPbrTextures.free(&self)
 	if (self.raw_normal_ktx2.len > 0) alloc::free(self.allocator, self.raw_normal_ktx2);
 	if (self.raw_emissive_ktx2.len > 0) alloc::free(self.allocator, self.raw_emissive_ktx2);
 	if (self.raw_height_ktx2.len > 0) alloc::free(self.allocator, self.raw_height_ktx2);
+	if (self.export_layers.len > 0)
+	{
+		foreach (&el : self.export_layers) el.free(self.allocator);
+		alloc::free(self.allocator, self.export_layers);
+	}
 	*self = {};
 }
 

@@ -38,6 +38,7 @@ enum MapRole : char
 	SPECULAR,
 	TRANSMISSION_VOLUME,
 	HEIGHT,
+	MASK,
 }
 
 <* Disk map output options for `write_pbr_maps_dir` and `write_baked_scene_maps`. *>
@@ -75,6 +76,7 @@ fn uint resolve_ktx_codec(MapWriteFormat fmt, KtxHint hint, MapRole role)
 						case NORMAL:
 						case ORM:
 						case HEIGHT:
+						case MASK:
 						case SHEEN:
 						case CLEARCOAT:
 						case CLEARCOAT_NORMAL:

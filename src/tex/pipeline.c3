@@ -1086,7 +1086,7 @@ fn BakedPbrTextures synthesize_tileable_or_flipbook(
 	SynthOptions synth,
 	Allocator allocator) @local
 {
-	if (prog_ptr.direct.enabled) return synthesize_direct_pbr(prog_ptr, allocator);
+	if (prog_ptr.direct.enabled) return synthesize_direct_pbr(prog_ptr, allocator, tile_res);
 	if (prog_is_flipbook(prog_ptr))
 	{
 		uint cols = math::max(prog_ptr.flipbook_cols, 1u);
@@ -3752,7 +3752,8 @@ fn BakedPart? build_direct_part(
 				has_direct_face = true;
 				if (!baked.shared_materials.has_key(mid))
 				{
-					baked.shared_materials[mid] = synthesize_direct_pbr(sh, allocator);
+					uint ov_res = opts.bake.res >= 4 ? opts.bake.res : 512u;
+					baked.shared_materials[mid] = synthesize_direct_pbr(sh, allocator, ov_res);
 				}
 			}
 		}

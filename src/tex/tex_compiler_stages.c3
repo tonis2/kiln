@@ -317,6 +317,27 @@ fn void TexCompiler.relocate_ext_descriptors(&self, TexProgram* ext, ExtRelocBas
 		relocate_expr_ref(&l.cavity_strength, b.code_base);
 		self.prog.layers.push(l);
 	}
+
+	uint ext_out = ext.output_mat_reg < (uint)TEX_VM_MREG_CAP ? ext.output_mat_reg : 0u;
+	if (mreg_map[ext_out] == 0u)
+	{
+		foreach (&raw_el : ext.export_layers)
+		{
+			TexExportLayerDesc el = *raw_el;
+			el.name = raw_el.name.len > 0 ? raw_el.name.copy(self.prog.allocator) : "";
+			el.mask_attribute = raw_el.mask_attribute.len > 0 ? raw_el.mask_attribute.copy(self.prog.allocator) : "";
+			relocate_color_val(&el.color, b.code_base);
+			relocate_expr_ref(&el.rough, b.code_base);
+			relocate_expr_ref(&el.metal, b.code_base);
+			relocate_expr_ref(&el.height, b.code_base);
+			relocate_color_val(&el.normal_map, b.code_base);
+			relocate_expr_ref(&el.normal_strength, b.code_base);
+			relocate_color_val(&el.emissive, b.code_base);
+			relocate_expr_ref(&el.emissive_strength, b.code_base);
+			relocate_expr_ref(&el.mask, b.code_base);
+			self.prog.export_layers.push(el);
+		}
+	}
 }
 
 fn void TexCompiler.merge_ext_program_metadata(&self, TexProgram* ext, uint dst_mreg, int img_base)
@@ -2754,6 +2775,194 @@ fn void? TexCompiler.compile_tile_stage(&self, lang::Expr* e, lang::CallArg[] ar
 	}
 }
 
+fn ExportLayerBlend? TexCompiler.parse_export_blend_arg(&self, lang::ExprId id)
+{
+	String raw = self.resolve_string_arg(id, "overlay(blend=...)")!;
+	switch (raw)
+	{
+		case "mix":
+		case "normal":     return MIX;
+		case "multiply":   return MULTIPLY;
+		case "add":        return ADD;
+		case "subtract":   return SUBTRACT;
+		case "screen":     return SCREEN;
+		case "overlay":    return OVERLAY;
+		case "soft_light": return SOFT_LIGHT;
+		case "difference": return DIFFERENCE;
+		case "darken":     return DARKEN;
+		case "lighten":    return LIGHTEN;
+		default:
+			self.fail_fmt(
+				self.ast.expr(id),
+				"Unknown overlay(blend='%s'); expected mix, multiply, add, subtract, screen, overlay, soft_light, difference, darken, or lighten",
+				raw
+			);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn ExportLayerMaskSource? TexCompiler.parse_export_mask_source_arg(&self, lang::ExprId id)
+{
+	String raw = self.resolve_string_arg(id, "overlay(mask_source=...)")!;
+	switch (raw)
+	{
+		case "none":         return NONE;
+		case "texture":      return TEXTURE;
+		case "vertex_color": return VERTEX_COLOR;
+		default:
+			self.fail_fmt(
+				self.ast.expr(id),
+				"Unknown overlay(mask_source='%s'); expected none, texture, or vertex_color",
+				raw
+			);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn ExportLayerMaskChannel? TexCompiler.parse_export_mask_channel_arg(&self, lang::ExprId id)
+{
+	String raw = self.resolve_string_arg(id, "overlay(mask_channel=...)")!;
+	switch (raw)
+	{
+		case "r": case "R": return R;
+		case "g": case "G": return G;
+		case "b": case "B": return B;
+		case "a": case "A": return A;
+		default:
+			self.fail_fmt(
+				self.ast.expr(id),
+				"Unknown overlay(mask_channel='%s'); expected r, g, b, or a",
+				raw
+			);
+			return TEX_COMPILE_ERROR~;
+	}
+}
+
+fn void? TexCompiler.compile_overlay_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	if (dst_mreg != 0u)
+	{
+		self.fail(e, "overlay() can only be piped onto the primary material output");
+		return TEX_COMPILE_ERROR~;
+	}
+
+	TexExportLayerDesc desc = {
+		.enabled = true,
+		.blend_mode = MIX,
+		.opacity = 1.0f,
+		.tint_srgb = { 1.0f, 1.0f, 1.0f },
+		.bump_strength = 1.0f,
+		.mask_source = NONE,
+		.mask_channel = R,
+		.uv_scale = { 1.0f, 1.0f },
+		.mask_uv_scale = { 1.0f, 1.0f },
+	};
+	defer (catch err)
+	{
+		if (desc.name.len > 0) desc.name.free(self.prog.allocator);
+		if (desc.mask_attribute.len > 0) desc.mask_attribute.free(self.prog.allocator);
+	}
+	bool explicit_mask_source = false;
+
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			self.fail(e, "overlay() expects keyword arguments");
+			return TEX_COMPILE_ERROR~;
+		}
+		switch (arg.name)
+		{
+			case "name":
+				String s = self.resolve_string_arg(arg.value, "overlay(name=...)")!;
+				if (desc.name.len > 0) desc.name.free(self.prog.allocator);
+				desc.name = s.len > 0 ? s.copy(self.prog.allocator) : "";
+			case "enabled":
+				desc.enabled = self.compile_const_bool_arg(arg.value, "overlay(enabled=...)")!;
+			case "blend":
+				desc.blend_mode = self.parse_export_blend_arg(arg.value)!;
+			case "opacity":
+				float op = self.compile_const_nonneg_float_arg(arg.value, "overlay(opacity=...)")!;
+				desc.opacity = math::clamp(op, 0.0f, 1.0f);
+			case "color":
+				desc.color = self.compile_color(arg.value)!;
+			case "tint":
+				desc.tint_srgb = self.compile_const_color_arg(arg.value, "overlay(tint=...)")!;
+				desc.has_tint = true;
+			case "rough":
+			case "roughness":
+				desc.rough = self.compile_scalar(arg.value)!;
+			case "metal":
+			case "metallic":
+				desc.metal = self.compile_scalar(arg.value)!;
+			case "height":
+				desc.height = self.compile_scalar(arg.value)!;
+			case "normal":
+			case "normal_map":
+				desc.normal_map = self.compile_color(arg.value)!;
+			case "normal_flip_y":
+				desc.normal_flip_y = self.compile_const_bool_arg(arg.value, "overlay(normal_flip_y=...)")!;
+			case "normal_strength":
+				desc.normal_strength = self.compile_scalar(arg.value)!;
+			case "bump_distance":
+				desc.bump_distance = self.compile_const_nonneg_float_arg(arg.value, "overlay(bump_distance=...)")!;
+			case "bump_strength":
+				desc.bump_strength = self.compile_const_nonneg_float_arg(arg.value, "overlay(bump_strength=...)")!;
+			case "emissive":
+				desc.emissive = self.compile_color(arg.value)!;
+			case "emissive_strength":
+				desc.emissive_strength = self.compile_scalar(arg.value)!;
+			case "mask":
+				desc.mask = self.compile_scalar(arg.value)!;
+				if (!explicit_mask_source) desc.mask_source = TEXTURE;
+			case "mask_source":
+				desc.mask_source = self.parse_export_mask_source_arg(arg.value)!;
+				explicit_mask_source = true;
+			case "mask_channel":
+				desc.mask_channel = self.parse_export_mask_channel_arg(arg.value)!;
+			case "mask_invert":
+				desc.mask_invert = self.compile_const_bool_arg(arg.value, "overlay(mask_invert=...)")!;
+			case "mask_attribute":
+				String attr = self.resolve_string_arg(arg.value, "overlay(mask_attribute=...)")!;
+				if (desc.mask_attribute.len > 0) desc.mask_attribute.free(self.prog.allocator);
+				desc.mask_attribute = attr.len > 0 ? attr.copy(self.prog.allocator) : "";
+			case "scale":
+			case "uv_scale":
+				desc.uv_scale = self.compile_const_vec2_arg(arg.value, "overlay(uv_scale=...)", allow_scalar: true, reject_zero: true)!;
+				desc.has_uv_transform = true;
+			case "offset":
+			case "uv_offset":
+				desc.uv_offset = self.compile_const_vec2_arg(arg.value, "overlay(uv_offset=...)", allow_scalar: false, reject_zero: false)!;
+				desc.has_uv_transform = true;
+			case "mask_scale":
+			case "mask_uv_scale":
+				desc.mask_uv_scale = self.compile_const_vec2_arg(arg.value, "overlay(mask_uv_scale=...)", allow_scalar: true, reject_zero: true)!;
+				desc.has_mask_uv_transform = true;
+			case "mask_offset":
+			case "mask_uv_offset":
+				desc.mask_uv_offset = self.compile_const_vec2_arg(arg.value, "overlay(mask_uv_offset=...)", allow_scalar: false, reject_zero: false)!;
+				desc.has_mask_uv_transform = true;
+			case "res":
+				float r = self.compile_const_pos_float_arg(arg.value, "overlay(res=...)")!;
+				uint ru = (uint)math::round(r);
+				if (ru < 4 || ru > 4096)
+				{
+					self.fail(self.ast.expr(arg.value), "overlay(res=...) must be in [4, 4096]");
+					return TEX_COMPILE_ERROR~;
+				}
+				desc.res_override = ru;
+			case "tileable":
+				desc.tileable = self.compile_const_bool_arg(arg.value, "overlay(tileable=...)")!;
+				desc.explicit_tileable = true;
+			default:
+				self.fail_fmt(e, "Unknown overlay() argument '%s'", arg.name);
+				return TEX_COMPILE_ERROR~;
+		}
+	}
+
+	self.prog.export_layers.push(desc);
+}
+
 fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, uint dst_mreg)
 {
 	lang::Expr* e = self.ast.expr(stage_id);
@@ -2784,6 +2993,9 @@ fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, 
 			return;
 		case "uv_transform":
 			self.compile_tile_stage(e, args, is_tile_stage: false, dst_mreg: dst_mreg)!;
+			return;
+		case "overlay":
+			self.compile_overlay_stage(e, args, dst_mreg)!;
 			return;
 		default:
 			break;

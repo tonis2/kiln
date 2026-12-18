@@ -1070,6 +1070,91 @@ fn WriteTextureRef? add_baked_map_texture(
 	return texture_ref_transformed(tex_idx, btex, emit_xform);
 }
 
+fn WriteTextureRef? add_layer_map_texture(
+	GlbExportCtx* ctx,
+	String mat_label,
+	sz layer_idx,
+	String suffix,
+	uint width,
+	uint height,
+	tex::KtxHint ktx_hint,
+	char[] pixels,
+	image::PixelFormat fmt,
+	tex::MapRole role,
+	Vec2f uv_scale,
+	Vec2f uv_offset,
+	bool emit_xform
+) @private => @pool()
+{
+	String tex_name = string::tformat("%s_layer%d_%s", mat_label, (int)layer_idx, suffix);
+	image::Image img = {
+		.width = width,
+		.height = height,
+		.bit_depth = 8,
+		.format = fmt,
+		.pixels = pixels,
+	};
+	uint tex_idx = add_encoded_texture(
+		ctx.builder,
+		tex_name,
+		&img,
+		ktx_hint,
+		role,
+		ctx.sampler_idx,
+		ctx.enc,
+		force_opaque: false,
+		dedup: &ctx.dedup,
+		dedup_src: pixels)!;
+	Vec2 scale = (uv_scale.x != 0.0f || uv_scale.y != 0.0f)
+		? (Vec2){ uv_scale.x, uv_scale.y }
+		: (Vec2){ 1.0f, 1.0f };
+	return {
+		.texture = (int)tex_idx,
+		.rotation = 0.0f,
+		.offset = { uv_offset.x, uv_offset.y },
+		.scale = scale,
+		.emit_transform = emit_xform,
+	};
+}
+
+fn gltf::LayerBlendMode map_export_blend(tex::ExportLayerBlend b) @private @inline
+{
+	switch (b)
+	{
+		case MIX:        return MIX;
+		case MULTIPLY:   return MULTIPLY;
+		case ADD:        return ADD;
+		case SUBTRACT:   return SUBTRACT;
+		case SCREEN:     return SCREEN;
+		case OVERLAY:    return OVERLAY;
+		case SOFT_LIGHT: return SOFT_LIGHT;
+		case DIFFERENCE: return DIFFERENCE;
+		case DARKEN:     return DARKEN;
+		case LIGHTEN:    return LIGHTEN;
+	}
+}
+
+fn gltf::LayerMaskSource map_export_mask_source(tex::ExportLayerMaskSource s) @private @inline
+{
+	switch (s)
+	{
+		case NONE:         return NONE;
+		case TEXTURE:      return TEXTURE;
+		case VERTEX_COLOR: return VERTEX_COLOR;
+	}
+}
+
+fn gltf::LayerMaskChannel map_export_mask_channel(tex::ExportLayerMaskChannel c) @private @inline
+{
+	switch (c)
+	{
+		case R: return R;
+		case G: return G;
+		case B: return B;
+		case A: return A;
+	}
+}
+
 fn uint? emit_baked_material(
 	GlbExportCtx* ctx,
 	String part_name,
@@ -1376,17 +1461,110 @@ fn uint? emit_baked_material(
 
 	bool has_height = btex.has_height && btex.bump_distance > 0.0f
 		&& (btex.height_gray.len >= pixel_count || (ctx.enc.preserve_ktx2 && btex.raw_height_ktx2.len > 0));
-	if (has_height)
+	bool has_export_layers = btex.export_layers.len > 0;
+	if (has_height || has_export_layers)
 	{
-		WriteTextureRef height_ref = add_baked_map_texture(
-			ctx, mat_label, "height", btex, btex.height_gray, GRAYSCALE, HEIGHT, emit_xform,
-			raw_ktx2: btex.raw_height_ktx2, allow_dedup: true)!;
-		float bump_str = math::is_finite(btex.bump_strength) ? math::max(btex.bump_strength, 0.0f) : 1.0f;
-		(void)builder.add_material_layers(
-			gltf_mat,
-			height: height_ref,
-			bump: { .strength = bump_str, .distance = btex.bump_distance }
-		);
+		WriteTextureRef height_ref = gltf::NO_TEXTURE_REF;
+		gltf::LayerBump base_bump = gltf::DEFAULT_LAYER_BUMP;
+		if (has_height)
+		{
+			height_ref = add_baked_map_texture(
+				ctx, mat_label, "height", btex, btex.height_gray, GRAYSCALE, HEIGHT, emit_xform,
+				raw_ktx2: btex.raw_height_ktx2, allow_dedup: true)!;
+			float bump_str = math::is_finite(btex.bump_strength) ? math::max(btex.bump_strength, 0.0f) : 1.0f;
+			base_bump = { .strength = bump_str, .distance = btex.bump_distance };
+		}
+		uint stack = builder.add_material_layers(gltf_mat, height: height_ref, bump: base_bump);
+
+		foreach (li, &el : btex.export_layers)
+		{
+			gltf::WriteMaterialLayer wl = gltf::material_layer(el.name);
+			wl.enabled = el.enabled;
+			wl.blend_mode = map_export_blend(el.blend_mode);
+			wl.opacity = math::clamp(el.opacity, 0.0f, 1.0f);
+			wl.baseColorFactor = {
+				kmath::srgb_to_linear(el.base_color_factor.x),
+				kmath::srgb_to_linear(el.base_color_factor.y),
+				kmath::srgb_to_linear(el.base_color_factor.z),
+				math::clamp(el.base_color_factor.w, 0.0f, 1.0f),
+			};
+
+			if (el.has_surface_factors || el.orm_rgb.len > 0)
+			{
+				wl.roughnessFactor = math::clamp(el.rough_factor, 0.0f, 1.0f);
+				wl.metallicFactor = math::clamp(el.metal_factor, 0.0f, 1.0f);
+			}
+
+			if (el.emissive_strength > 0.0f
+				&& (el.emissive_rgb.len > 0 || el.emissive_factor.x > 0.0f || el.emissive_factor.y > 0.0f || el.emissive_factor.z > 0.0f))
+			{
+				wl.emissiveFactor = {
+					kmath::srgb_to_linear(el.emissive_factor.x) * el.emissive_strength,
+					kmath::srgb_to_linear(el.emissive_factor.y) * el.emissive_strength,
+					kmath::srgb_to_linear(el.emissive_factor.z) * el.emissive_strength,
+				};
+			}
+
+			bool el_xform = el.has_uv_transform
+				|| math::abs(el.uv_scale.x - 1.0f) > 1e-5f
+				|| math::abs(el.uv_scale.y - 1.0f) > 1e-5f
+				|| math::abs(el.uv_offset.x) > 1e-5f
+				|| math::abs(el.uv_offset.y) > 1e-5f;
+			sz el_px = (sz)el.width * (sz)el.height;
+
+			if (el.albedo_rgba.len >= el_px * 4 && el_px > 0)
+			{
+				wl.baseColorTexture = add_layer_map_texture(
+					ctx, mat_label, li, "albedo", el.width, el.height, btex.ktx_hint,
+					el.albedo_rgba, RGBA, ALBEDO, el.uv_scale, el.uv_offset, el_xform)!;
+			}
+			if (el.orm_rgb.len >= el_px * 3 && el_px > 0)
+			{
+				wl.metallicRoughnessTexture = add_layer_map_texture(
+					ctx, mat_label, li, "orm", el.width, el.height, btex.ktx_hint,
+					el.orm_rgb, RGB, ORM, el.uv_scale, el.uv_offset, el_xform)!;
+			}
+			if (el.normal_rgb.len >= el_px * 3 && el_px > 0)
+			{
+				wl.normalTexture = add_layer_map_texture(
+					ctx, mat_label, li, "normal", el.width, el.height, btex.ktx_hint,
+					el.normal_rgb, RGB, NORMAL, el.uv_scale, el.uv_offset, el_xform)!;
+			}
+			if (el.emissive_rgb.len >= el_px * 3 && el_px > 0)
+			{
+				wl.emissiveTexture = add_layer_map_texture(
+					ctx, mat_label, li, "emissive", el.width, el.height, btex.ktx_hint,
+					el.emissive_rgb, RGB, EMISSIVE, el.uv_scale, el.uv_offset, el_xform)!;
+			}
+			if (el.height_gray.len >= el_px && el_px > 0 && el.bump_distance > 0.0f)
+			{
+				wl.heightTexture = add_layer_map_texture(
+					ctx, mat_label, li, "height", el.width, el.height, btex.ktx_hint,
+					el.height_gray, GRAYSCALE, HEIGHT, el.uv_scale, el.uv_offset, el_xform)!;
+				wl.bump = {
+					.strength = math::is_finite(el.bump_strength) ? math::max(el.bump_strength, 0.0f) : 1.0f,
+					.distance = el.bump_distance,
+				};
+			}
+
+			wl.mask.source = map_export_mask_source(el.mask_source);
+			wl.mask.channel = map_export_mask_channel(el.mask_channel);
+			wl.mask.invert = el.mask_invert;
+			wl.mask.attribute = el.mask_attribute;
+			if (el.mask_source == TEXTURE && el.mask_gray.len >= el_px && el_px > 0)
+			{
+				bool mask_xform = el.has_mask_uv_transform
+					|| math::abs(el.mask_uv_scale.x - 1.0f) > 1e-5f
+					|| math::abs(el.mask_uv_scale.y - 1.0f) > 1e-5f
+					|| math::abs(el.mask_uv_offset.x) > 1e-5f
+					|| math::abs(el.mask_uv_offset.y) > 1e-5f;
+				wl.mask.texture = add_layer_map_texture(
+					ctx, mat_label, li, "mask", el.width, el.height, btex.ktx_hint,
+					el.mask_gray, GRAYSCALE, MASK, el.mask_uv_scale, el.mask_uv_offset, mask_xform)!;
+			}
+
+			builder.add_layer(stack, wl);
+		}
 	}
 
 	ctx.stats.materials++;

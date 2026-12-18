@@ -645,6 +645,73 @@ fn DirectTexDesc default_direct_tex_desc() @inline
 	};
 }
 
+<* Compiled descriptor for one runtime `CUSTOM_materials_layers` overlay stage (`| overlay(...)`). *>
+struct TexExportLayerDesc
+{
+	<* Optional layer label (owned by `TexProgram.allocator`). *>
+	String name;
+	<* Whether the exported layer is enabled in glTF (default `true`). *>
+	bool enabled;
+	<* Blend mode over the layers below it. *>
+	ExportLayerBlend blend_mode;
+	<* Constant opacity in `[0, 1]` (default `1.0`). *>
+	float opacity;
+	<* Layer color (constant sRGB factor or dynamic procedural albedo map). *>
+	TexColorVal color;
+	<* Optional constant sRGB tint applied when `color` is dynamic. *>
+	bool has_tint;
+	<* Display sRGB tint in `[0, 1]` (default `{ 1, 1, 1 }`). *>
+	Vec3f tint_srgb;
+	<* Layer roughness (constant factor or dynamic procedural map). *>
+	TexExprRef rough;
+	<* Layer metalness (constant factor or dynamic procedural map). *>
+	TexExprRef metal;
+	<* Layer height field for normal/parallax generation. *>
+	TexExprRef height;
+	<* Optional explicit tangent-space normal map expression. *>
+	TexColorVal normal_map;
+	<* Invert green channel on `normal_map` (DirectX -> OpenGL). *>
+	bool normal_flip_y;
+	<* Normal strength multiplier for `height`-derived normals. *>
+	TexExprRef normal_strength;
+	<* Layer parallax/bump depth in meters (`> 0` emits layer `heightTexture` + `bump`). *>
+	float bump_distance;
+	<* Layer parallax/bump strength multiplier (default `1.0`). *>
+	float bump_strength;
+	<* Layer emissive color (constant factor or dynamic emissive map). *>
+	TexColorVal emissive;
+	<* Emissive intensity multiplier (default `1.0`). *>
+	TexExprRef emissive_strength;
+	<* Optional procedural scalar mask expression in `[0, 1]`. *>
+	TexExprRef mask;
+	<* Mask source (`NONE`, `TEXTURE`, or `VERTEX_COLOR`). *>
+	ExportLayerMaskSource mask_source;
+	<* Mask channel (`R`, `G`, `B`, `A`). *>
+	ExportLayerMaskChannel mask_channel;
+	<* Invert the resolved mask weight. *>
+	bool mask_invert;
+	<* Optional vertex-color attribute name for `VERTEX_COLOR` masks (owned by `TexProgram.allocator`). *>
+	String mask_attribute;
+	<* UV transform scale for layer surface maps (`{ 1, 1 }` default). *>
+	Vec2f uv_scale;
+	<* UV transform offset for layer surface maps (`{ 0, 0 }` default). *>
+	Vec2f uv_offset;
+	<* True when `uv_scale` or `uv_offset` was explicitly authored. *>
+	bool has_uv_transform;
+	<* UV transform scale for `mask.texture` (`{ 1, 1 }` default). *>
+	Vec2f mask_uv_scale;
+	<* UV transform offset for `mask.texture` (`{ 0, 0 }` default). *>
+	Vec2f mask_uv_offset;
+	<* True when `mask_uv_scale` or `mask_uv_offset` was explicitly authored. *>
+	bool has_mask_uv_transform;
+	<* Optional resolution override (`0` = inherit bake resolution). *>
+	uint res_override;
+	<* True when `tileable` was explicitly set on this overlay stage. *>
+	bool explicit_tileable;
+	<* Force seamless tileable synthesis even on a non-tileable base material. *>
+	bool tileable;
+}
+
 <* Compiled zero-allocation procedural PBR material graph program. *>
 struct TexProgram
 {
@@ -654,6 +721,8 @@ struct TexProgram
 	List {TexExprOp} code;
 	<* Ordered material stages evaluated sequentially into `mregs`. *>
 	List {TexLayer} layers;
+	<* Ordered runtime `CUSTOM_materials_layers` overlay stages attached via `| overlay(...)`. *>
+	List {TexExportLayerDesc} export_layers;
 	<* Owned 8-bit sRGB RGBA images referenced by `IMAGE` stages and `SAMPLE_IMAGE_*` ops. *>
 	List {TexImage} images;
 	<* Constant sRGB RGBA color literals referenced by `PUSH_COLOR`. *>
@@ -762,6 +831,7 @@ fn void TexProgram.init(&self, Allocator allocator)
 	self.direct = default_direct_tex_desc();
 	self.code.init(allocator);
 	self.layers.init(allocator);
+	self.export_layers.init(allocator);
 	self.images.init(allocator);
 	self.const_colors.init(allocator);
 	self.gradients.init(allocator);
@@ -783,6 +853,12 @@ fn void TexProgram.free(&self)
 	if (self.allocator == null) return;
 	self.code.free();
 	self.layers.free();
+	foreach (&el : self.export_layers)
+	{
+		if (el.name.len > 0) el.name.free(self.allocator);
+		if (el.mask_attribute.len > 0) el.mask_attribute.free(self.allocator);
+	}
+	self.export_layers.free();
 	foreach (&img : self.images) img.free();
 	self.images.free();
 	self.const_colors.free();
@@ -810,6 +886,7 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.allocator = allocator;
 	copy.code.init(allocator, self.code.len());
 	copy.layers.init(allocator, self.layers.len());
+	copy.export_layers.init(allocator, self.export_layers.len());
 	copy.images.init(allocator, self.images.len());
 	copy.const_colors.init(allocator, self.const_colors.len());
 	copy.gradients.init(allocator, self.gradients.len());
@@ -858,6 +935,13 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 
 	if (self.code.len() > 0) copy.code.push_all(self.code.array_view());
 	if (self.layers.len() > 0) copy.layers.push_all(self.layers.array_view());
+	foreach (&el : self.export_layers)
+	{
+		TexExportLayerDesc el_copy = *el;
+		el_copy.name = el.name.len > 0 ? el.name.copy(allocator) : "";
+		el_copy.mask_attribute = el.mask_attribute.len > 0 ? el.mask_attribute.copy(allocator) : "";
+		copy.export_layers.push(el_copy);
+	}
 	foreach (&img : self.images) copy.images.push(img.clone(allocator));
 	if (self.const_colors.len() > 0) copy.const_colors.push_all(self.const_colors.array_view());
 	if (self.gradients.len() > 0) copy.gradients.push_all(self.gradients.array_view());
@@ -1029,7 +1113,7 @@ fn TexProgram tex_program_from_flat(mesh::MaterialDef mat, Allocator allocator =
 
 // --- Zero-allocation stack-resident VM state & runtime evaluator ---
 
-struct TexVmState @local
+struct TexVmState @private
 {
 	float[TEX_VM_SREG_CAP] sregs;
 	Vec4f[TEX_VM_CREG_CAP] cregs;
@@ -2895,7 +2979,7 @@ fn void exec_code_slice(
 	}
 }
 
-fn float eval_scalar_ref(TexProgram* prog, TexExprRef ref, EvalCtx* ctx, TexVmState* vm, float def_val) @local
+fn float eval_scalar_ref(TexProgram* prog, TexExprRef ref, EvalCtx* ctx, TexVmState* vm, float def_val) @private
 {
 	if (!ref.valid) return def_val;
 	if (ref.is_const) return ref.const_val;
@@ -2925,7 +3009,7 @@ fn Vec4f eval_color_ref(TexProgram* prog, TexExprRef ref, EvalCtx* ctx, TexVmSta
 	};
 }
 
-fn Vec4f eval_color_val(TexProgram* prog, TexColorVal* cv, EvalCtx* ctx, TexVmState* vm, Vec4f def_val) @local @inline
+fn Vec4f eval_color_val(TexProgram* prog, TexColorVal* cv, EvalCtx* ctx, TexVmState* vm, Vec4f def_val) @private @inline
 {
 	if (!cv.valid) return def_val;
 	if (!cv.is_dynamic) return cv.const_color;
@@ -2957,7 +3041,7 @@ fn Vec4f eval_const_color_ops(TexProgram* prog, TexExprOp[] ops) @private
 	};
 }
 
-fn void run_setup_ops(TexProgram* prog, sz count, EvalCtx* ctx, TexVmState* vm) @local
+fn void run_setup_ops(TexProgram* prog, sz count, EvalCtx* ctx, TexVmState* vm) @private
 {
 	TexExprOp[] code = prog.code.array_view();
 	TexExprRef[] setups = prog.setup_ops.array_view();

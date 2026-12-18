@@ -1888,6 +1888,11 @@ fn BakedPbrTextures synthesize_pbr_impl(
 	{
 		dilate_pbr_gutters(&out, maps.valid, gutter_px, allocator);
 	}
+	if (progs_by_mat.len == 0 && prog != null && prog.export_layers.len() > 0)
+	{
+		synthesize_export_layers(
+			prog, maps, math::max(w, h), gutter_px, &out, allocator);
+	}
 	return out;
 }
 
@@ -2822,7 +2827,7 @@ fn void pack_direct_orm(
 
  @return "Direct native-resolution `BakedPbrTextures`. Caller releases with `BakedPbrTextures.free()`"
 *>
-fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator = mem)
+fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator = mem, uint overlay_res = 512)
 {
 	DirectTexDesc d = prog.direct;
 	TexImage[] imgs = prog.images.array_view();
@@ -2914,7 +2919,368 @@ fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator 
 		}
 	}
 
+	if (prog.export_layers.len() > 0)
+	{
+		synthesize_export_layers(prog, null, overlay_res, 0u, &out, allocator);
+	}
+
 	return out;
+}
+
+fn void dilate_layer_map_u8(
+	char[] buf,
+	sz chans,
+	uint w,
+	uint h,
+	bool[] initial_valid,
+	uint passes,
+	Allocator allocator) @local
+{
+	if (passes == 0 || buf.len < (sz)w * (sz)h * chans) return;
+	sz count = (sz)w * (sz)h;
+	bool[] valid_a = alloc::new_array(allocator, bool, count);
+	bool[] valid_b = alloc::new_array(allocator, bool, count);
+	defer alloc::free(allocator, valid_a);
+	defer alloc::free(allocator, valid_b);
+	valid_a[..] = initial_valid[:count];
+
+	int[4] dx = { -1, 1, 0, 0 };
+	int[4] dy = { 0, 0, -1, 1 };
+	for (uint pass = 0; pass < passes; pass++)
+	{
+		bool any_filled = false;
+		valid_b[..] = valid_a[..];
+		for (uint y = 0; y < h; y++)
+		{
+			for (uint x = 0; x < w; x++)
+			{
+				sz idx = (sz)y * (sz)w + (sz)x;
+				if (valid_a[idx]) continue;
+				int[4] sum;
+				int n = 0;
+				for (sz k = 0; k < 4; k++)
+				{
+					int nx = (int)x + dx[k];
+					int ny = (int)y + dy[k];
+					if (nx < 0 || ny < 0 || nx >= (int)w || ny >= (int)h) continue;
+					sz nidx = (sz)ny * (sz)w + (sz)nx;
+					if (!valid_a[nidx]) continue;
+					for (sz c = 0; c < chans; c++) sum[c] += (int)buf[nidx * chans + c];
+					n++;
+				}
+				if (n > 0)
+				{
+					for (sz c = 0; c < chans; c++) buf[idx * chans + c] = (char)(sum[c] / n);
+					valid_b[idx] = true;
+					any_filled = true;
+				}
+			}
+		}
+		valid_a[..] = valid_b[..];
+		if (!any_filled) break;
+	}
+}
+
+fn void synthesize_export_layers(
+	TexProgram* prog,
+	BakedMaps* source_maps,
+	uint default_res,
+	uint gutter_px,
+	BakedPbrTextures* out,
+	Allocator allocator) @private
+{
+	sz layer_count = prog.export_layers.len();
+	if (layer_count == 0) return;
+
+	out.export_layers = alloc::new_array(allocator, BakedExportLayer, layer_count);
+	uint base_res = default_res >= 4 ? default_res : 512u;
+
+	for (sz li = 0; li < layer_count; li++)
+	{
+		TexExportLayerDesc* desc = prog.export_layers.get_ref(li);
+		BakedExportLayer* el = &out.export_layers[li];
+
+		*el = {
+			.name = desc.name.len > 0 ? desc.name.copy(allocator) : "",
+			.enabled = desc.enabled,
+			.blend_mode = desc.blend_mode,
+			.opacity = math::clamp(desc.opacity, 0.0f, 1.0f),
+			.base_color_factor = { 1.0f, 1.0f, 1.0f, 1.0f },
+			.rough_factor = 1.0f,
+			.metal_factor = 1.0f,
+			.bump_strength = desc.bump_strength,
+			.bump_distance = desc.bump_distance,
+			.uv_scale = desc.uv_scale,
+			.uv_offset = desc.uv_offset,
+			.has_uv_transform = desc.has_uv_transform,
+			.mask_source = desc.mask_source,
+			.mask_channel = desc.mask_channel,
+			.mask_invert = desc.mask_invert,
+			.mask_attribute = desc.mask_attribute.len > 0 ? desc.mask_attribute.copy(allocator) : "",
+			.mask_uv_scale = desc.mask_uv_scale,
+			.mask_uv_offset = desc.mask_uv_offset,
+			.has_mask_uv_transform = desc.has_mask_uv_transform,
+		};
+
+		bool dyn_color = desc.color.valid && desc.color.is_dynamic;
+		bool dyn_rough = desc.rough.valid && !desc.rough.is_const;
+		bool dyn_metal = desc.metal.valid && !desc.metal.is_const;
+		bool dyn_orm = dyn_rough || dyn_metal;
+		bool dyn_normal_map = desc.normal_map.valid;
+		bool dyn_height = desc.height.valid && !desc.height.is_const;
+		bool dyn_emissive = desc.emissive.valid && desc.emissive.is_dynamic;
+		bool dyn_mask = desc.mask.valid && !desc.mask.is_const;
+
+		if (dyn_color)
+		{
+			if (desc.has_tint)
+			{
+				el.base_color_factor = { desc.tint_srgb.x, desc.tint_srgb.y, desc.tint_srgb.z, 1.0f };
+			}
+		}
+		else if (desc.color.valid)
+		{
+			Vec4f cc = desc.color.const_color;
+			if (desc.has_tint)
+			{
+				cc.x *= desc.tint_srgb.x;
+				cc.y *= desc.tint_srgb.y;
+				cc.z *= desc.tint_srgb.z;
+			}
+			el.base_color_factor = {
+				math::clamp(cc.x, 0.0f, 1.0f),
+				math::clamp(cc.y, 0.0f, 1.0f),
+				math::clamp(cc.z, 0.0f, 1.0f),
+				math::clamp(cc.w, 0.0f, 1.0f),
+			};
+		}
+		else if (desc.has_tint)
+		{
+			el.base_color_factor = { desc.tint_srgb.x, desc.tint_srgb.y, desc.tint_srgb.z, 1.0f };
+		}
+
+		bool has_surf = desc.rough.valid || desc.metal.valid;
+		el.has_surface_factors = has_surf;
+		if (dyn_orm)
+		{
+			el.rough_factor = 1.0f;
+			el.metal_factor = 1.0f;
+		}
+		else if (has_surf)
+		{
+			el.rough_factor = desc.rough.valid ? math::clamp(desc.rough.const_val, 0.02f, 1.0f) : 1.0f;
+			// Default omitted metalness to dielectric 0 when roughness is authored so dust/dirt is never metallic.
+			el.metal_factor = desc.metal.valid ? math::clamp(desc.metal.const_val, 0.0f, 1.0f) : 0.0f;
+		}
+
+		float em_str = (desc.emissive_strength.valid && desc.emissive_strength.is_const)
+			? math::max(desc.emissive_strength.const_val, 0.0f)
+			: 1.0f;
+		if (dyn_emissive)
+		{
+			el.emissive_factor = { 1.0f, 1.0f, 1.0f };
+			el.emissive_strength = em_str;
+		}
+		else if (desc.emissive.valid)
+		{
+			el.emissive_factor = {
+				math::clamp(desc.emissive.const_color.x, 0.0f, 1.0f),
+				math::clamp(desc.emissive.const_color.y, 0.0f, 1.0f),
+				math::clamp(desc.emissive.const_color.z, 0.0f, 1.0f),
+			};
+			el.emissive_strength = em_str;
+		}
+
+		if (desc.mask.valid && desc.mask.is_const)
+		{
+			float mv = math::clamp(desc.mask.const_val, 0.0f, 1.0f);
+			if (desc.mask_invert)
+			{
+				mv = 1.0f - mv;
+				el.mask_invert = false;
+			}
+			el.opacity = math::clamp(el.opacity * mv, 0.0f, 1.0f);
+			if (el.mask_source == TEXTURE) el.mask_source = NONE;
+		}
+
+		bool any_dyn = dyn_color || dyn_orm || dyn_normal_map || dyn_height || dyn_emissive || dyn_mask;
+		if (!any_dyn) continue;
+
+		bool use_source = source_maps != null
+			&& !source_maps.tile_mode
+			&& !desc.tileable
+			&& !desc.has_uv_transform
+			&& !desc.has_mask_uv_transform
+			&& desc.res_override == 0;
+
+		uint res = desc.res_override > 0 ? desc.res_override : base_res;
+		BakedMaps tile_maps;
+		BakedMaps* emaps = source_maps;
+		if (!use_source)
+		{
+			init_tile_plane_maps(&tile_maps, res, res, allocator);
+			emaps = &tile_maps;
+		}
+		defer if (!use_source) tile_maps.free();
+
+		uint w = emaps.width;
+		uint h = emaps.height;
+		sz count = (sz)w * (sz)h;
+		el.width = w;
+		el.height = h;
+
+		if (dyn_color) el.albedo_rgba = alloc::new_array(allocator, char, count * 4);
+		if (dyn_orm) el.orm_rgb = alloc::new_array(allocator, char, count * 3);
+		if (dyn_normal_map || dyn_height) el.normal_rgb = alloc::new_array(allocator, char, count * 3);
+		if (dyn_emissive) el.emissive_rgb = alloc::new_array(allocator, char, count * 3);
+		if (dyn_height && desc.bump_distance > 0.0f) el.height_gray = alloc::new_array(allocator, char, count);
+		if (dyn_mask) el.mask_gray = alloc::new_array(allocator, char, count);
+
+		float[] h_buf;
+		if (dyn_height) h_buf = alloc::new_array(allocator, float, count);
+		defer if (h_buf.len > 0) alloc::free(allocator, h_buf);
+
+		float def_rough = desc.rough.valid && desc.rough.is_const
+			? math::clamp(desc.rough.const_val, 0.02f, 1.0f)
+			: 0.85f;
+		float def_metal = desc.metal.valid && desc.metal.is_const
+			? math::clamp(desc.metal.const_val, 0.0f, 1.0f)
+			: 0.0f;
+		float norm_str = (desc.normal_strength.valid && desc.normal_strength.is_const)
+			? math::max(desc.normal_strength.const_val, 0.0f)
+			: 1.0f;
+
+		float inv_w = 1.0f / (float)w;
+		float inv_h = 1.0f / (float)h;
+		TexVmState vm;
+
+		for (uint y = 0; y < h; y++)
+		{
+			float v = ((float)y + 0.5f) * inv_h;
+			sz row = (sz)y * (sz)w;
+			for (uint x = 0; x < w; x++)
+			{
+				sz idx = row + (sz)x;
+				if (!emaps.valid[idx])
+				{
+					if (el.albedo_rgba.len > 0)
+					{
+						el.albedo_rgba[idx * 4 + 0] = 255;
+						el.albedo_rgba[idx * 4 + 1] = 255;
+						el.albedo_rgba[idx * 4 + 2] = 255;
+						el.albedo_rgba[idx * 4 + 3] = 255;
+					}
+					if (el.orm_rgb.len > 0)
+					{
+						el.orm_rgb[idx * 3 + 0] = 255;
+						el.orm_rgb[idx * 3 + 1] = float_to_u8(def_rough);
+						el.orm_rgb[idx * 3 + 2] = float_to_u8(def_metal);
+					}
+					if (el.normal_rgb.len > 0)
+					{
+						el.normal_rgb[idx * 3 + 0] = 128;
+						el.normal_rgb[idx * 3 + 1] = 128;
+						el.normal_rgb[idx * 3 + 2] = 255;
+					}
+					if (el.height_gray.len > 0) el.height_gray[idx] = 128;
+					continue;
+				}
+
+				Vec3f n = kmath::vec3f_safe_norm(emaps.normal[idx]);
+				if (n.dot(n) < 0.5f) n = { 0.0f, 1.0f, 0.0f };
+				float u = ((float)x + 0.5f) * inv_w;
+				EvalCtx ctx = build_eval_ctx(emaps, idx, count, u, v, n);
+
+				vm = {};
+				vm.pos_stack[0] = ctx.pos;
+				if (prog.setup_ops.len() > 0)
+				{
+					run_setup_ops(prog, prog.setup_ops.len(), &ctx, &vm);
+				}
+
+				if (dyn_color)
+				{
+					Vec4f c = eval_color_val(prog, &desc.color, &ctx, &vm, { 1, 1, 1, 1 });
+					el.albedo_rgba[idx * 4 + 0] = float_to_u8(c.x);
+					el.albedo_rgba[idx * 4 + 1] = float_to_u8(c.y);
+					el.albedo_rgba[idx * 4 + 2] = float_to_u8(c.z);
+					el.albedo_rgba[idx * 4 + 3] = float_to_u8(c.w);
+				}
+
+				if (dyn_orm)
+				{
+					float r = desc.rough.valid ? math::clamp(eval_scalar_ref(prog, desc.rough, &ctx, &vm, def_rough), 0.02f, 1.0f) : def_rough;
+					float m = desc.metal.valid ? math::clamp(eval_scalar_ref(prog, desc.metal, &ctx, &vm, def_metal), 0.0f, 1.0f) : def_metal;
+					el.orm_rgb[idx * 3 + 0] = 255;
+					el.orm_rgb[idx * 3 + 1] = float_to_u8(r);
+					el.orm_rgb[idx * 3 + 2] = float_to_u8(m);
+				}
+
+				if (dyn_normal_map)
+				{
+					Vec4f nc = eval_color_val(prog, &desc.normal_map, &ctx, &vm, { 0.5f, 0.5f, 1.0f, 1.0f });
+					float ny_c = desc.normal_flip_y ? (1.0f - nc.y) : nc.y;
+					el.normal_rgb[idx * 3 + 0] = float_to_u8(nc.x);
+					el.normal_rgb[idx * 3 + 1] = float_to_u8(ny_c);
+					el.normal_rgb[idx * 3 + 2] = float_to_u8(nc.z);
+				}
+
+				if (dyn_height)
+				{
+					float hv = math::clamp(eval_scalar_ref(prog, desc.height, &ctx, &vm, 0.5f), 0.0f, 1.0f);
+					h_buf[idx] = hv;
+					if (el.height_gray.len > 0) el.height_gray[idx] = float_to_u8(hv);
+				}
+
+				if (dyn_emissive)
+				{
+					Vec4f ec = eval_color_val(prog, &desc.emissive, &ctx, &vm, { 0, 0, 0, 1 });
+					el.emissive_rgb[idx * 3 + 0] = float_to_u8(ec.x);
+					el.emissive_rgb[idx * 3 + 1] = float_to_u8(ec.y);
+					el.emissive_rgb[idx * 3 + 2] = float_to_u8(ec.z);
+				}
+
+				if (dyn_mask)
+				{
+					float mv = math::clamp(eval_scalar_ref(prog, desc.mask, &ctx, &vm, 0.0f), 0.0f, 1.0f);
+					el.mask_gray[idx] = float_to_u8(mv);
+				}
+			}
+		}
+
+		if (dyn_height && !dyn_normal_map)
+		{
+			float scale_px = norm_str * (float)math::max(w, h) * 0.015f;
+			for (uint y = 0; y < h; y++)
+			{
+				uint ym = emaps.tile_mode ? (y == 0 ? h - 1 : y - 1) : (y > 0 ? y - 1 : 0);
+				uint yp = emaps.tile_mode ? (y + 1 < h ? y + 1 : 0) : (y + 1 < h ? y + 1 : h - 1);
+				for (uint x = 0; x < w; x++)
+				{
+					sz idx = (sz)y * (sz)w + (sz)x;
+					if (!emaps.valid[idx]) continue;
+					uint xm = emaps.tile_mode ? (x == 0 ? w - 1 : x - 1) : (x > 0 ? x - 1 : 0);
+					uint xp = emaps.tile_mode ? (x + 1 < w ? x + 1 : 0) : (x + 1 < w ? x + 1 : w - 1);
+					float dh_x = (h_buf[(sz)y * (sz)w + (sz)xp] - h_buf[(sz)y * (sz)w + (sz)xm]) * 0.5f;
+					float dh_y = (h_buf[(sz)yp * (sz)w + (sz)x] - h_buf[(sz)ym * (sz)w + (sz)x]) * 0.5f;
+					Vec3f tn = gradient_to_tangent_normal(dh_x, -dh_y, scale_px);
+					el.normal_rgb[idx * 3 + 0] = float_to_u8(tn.x * 0.5f + 0.5f);
+					el.normal_rgb[idx * 3 + 1] = float_to_u8(tn.y * 0.5f + 0.5f);
+					el.normal_rgb[idx * 3 + 2] = float_to_u8(tn.z * 0.5f + 0.5f);
+				}
+			}
+		}
+
+		if (!emaps.tile_mode && gutter_px > 0)
+		{
+			if (el.albedo_rgba.len > 0) dilate_layer_map_u8(el.albedo_rgba, 4, w, h, emaps.valid, gutter_px, allocator);
+			if (el.orm_rgb.len > 0) dilate_layer_map_u8(el.orm_rgb, 3, w, h, emaps.valid, gutter_px, allocator);
+			if (el.normal_rgb.len > 0) dilate_layer_map_u8(el.normal_rgb, 3, w, h, emaps.valid, gutter_px, allocator);
+			if (el.emissive_rgb.len > 0) dilate_layer_map_u8(el.emissive_rgb, 3, w, h, emaps.valid, gutter_px, allocator);
+			if (el.height_gray.len > 0) dilate_layer_map_u8(el.height_gray, 1, w, h, emaps.valid, gutter_px, allocator);
+			if (el.mask_gray.len > 0) dilate_layer_map_u8(el.mask_gray, 1, w, h, emaps.valid, gutter_px, allocator);
+		}
+	}
 }
 
 fn void? save_pbr_map_file(
