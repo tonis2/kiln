@@ -2984,15 +2984,22 @@ fn Value? EvalCtx.eval_project_curve(&self, Program* prog, Expr e, CallArg[] arg
 {
 	Value tgt_val;
 	defer tgt_val.free();
-	bool has_tgt = piped != null;
-	PolyMesh* tgt_mesh = piped != null ? self.resolve_mesh_or_part_name(piped, e.line, e.col, "project_curve")! : null;
+	bool piped_is_pts = piped != null && (piped.kind == LIST || piped.kind == TUPLE);
+	bool has_tgt = piped != null && !piped_is_pts;
+	PolyMesh* tgt_mesh = has_tgt ? self.resolve_mesh_or_part_name(piped, e.line, e.col, "project_curve")! : null;
 	sz tgt_line = e.line;
 	sz tgt_col = e.col;
-	int pos_shift = (piped != null || eval_has_target_kwarg(args)) ? 0 : -1;
 
 	List {Vec3d} pts;
 	pts.tinit();
 	bool has_pts = false;
+	if (piped_is_pts)
+	{
+		self.extract_curve_points(piped, e.line, e.col, "project_curve pts", &pts)!;
+		has_pts = true;
+	}
+	int pos_shift = (has_tgt || eval_has_target_kwarg(args)) ? 0 : -1;
+	if (piped_is_pts) pos_shift = eval_has_target_kwarg(args) ? 1 : 0;
 	double offset = 0.004;
 	int smooth_iters = 2;
 	bool closed = false;
@@ -3005,7 +3012,7 @@ fn Value? EvalCtx.eval_project_curve(&self, Program* prog, Expr e, CallArg[] arg
 		defer v.free();
 		if (arg.name.len == 0)
 		{
-			if (pos_shift < 0 && pos == 0)
+			if ((pos_shift < 0 && pos == 0) || (piped_is_pts && !has_tgt && pos == 0))
 			{
 				tgt_val = v;
 				v = {};
@@ -3024,7 +3031,7 @@ fn Value? EvalCtx.eval_project_curve(&self, Program* prog, Expr e, CallArg[] arg
 							self.set_error(arg.line, arg.col, "Duplicate 'pts' argument for 'project_curve'");
 							return EVAL_ERROR~;
 						}
-						self.expect_vec3_list(&v, arg.line, arg.col, "project_curve pts", &pts)!;
+						self.extract_curve_points(&v, arg.line, arg.col, "project_curve pts", &pts)!;
 						has_pts = true;
 					case 1:
 						offset = self.expect_num(&v, arg.line, arg.col, "project_curve offset")!;
@@ -3065,7 +3072,7 @@ fn Value? EvalCtx.eval_project_curve(&self, Program* prog, Expr e, CallArg[] arg
 						self.set_error(arg.line, arg.col, "Duplicate 'pts' argument for 'project_curve'");
 						return EVAL_ERROR~;
 					}
-					self.expect_vec3_list(&v, arg.line, arg.col, "project_curve pts", &pts)!;
+					self.extract_curve_points(&v, arg.line, arg.col, "project_curve pts", &pts)!;
 					has_pts = true;
 				case "offset":
 					offset = self.expect_num(&v, arg.line, arg.col, "project_curve offset")!;

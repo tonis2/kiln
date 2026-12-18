@@ -531,3 +531,107 @@ def strata_slab(w=6.0, d=6.0, layers=3, h=0.6, taper=0.08) {
   ])
     | ground()
 }
+
+# --- Curved Architecture & Curve-Driven Helpers ---
+
+# Tangent polar placement record on a circular arc of radius `r` centered at `(0, 0, arc_r)`.
+# At `angle = 0`, sits at `(0, y, arc_r - r)` facing `+Z` (inward toward the arc center).
+def place_on_arc(r=6.0, angle=0.0, y=0.0, arc_r=0.0) {
+  a = rad(angle)
+  sa = sin(a)
+  ca = cos(a)
+  {
+    pos: (r * sa, y, arc_r - r * ca),
+    rot: (0.0, -angle, 0.0),
+    normal: (-sa, 0.0, ca),
+    tangent: (ca, 0.0, sa)
+  }
+}
+
+# Watertight annular-sector curved wall centered at `(0, 0, arc_r)`, grounded at y = 0.
+def arc_wall(r=6.0, span_deg=30.0, h=3.2, thick=0.35, segs=16, arc_r=0.0) {
+  ns = max(2, round(segs))
+  r_in = max(0.05, r - thick * 0.5)
+  r_out = r + thick * 0.5
+  a0 = -span_deg * 0.5
+  da = span_deg / ns
+  outer_pts = [(r_out * sin(rad(a0 + i * da)), arc_r - r_out * cos(rad(a0 + i * da))) for i in range(ns + 1)]
+  inner_pts = [(r_in * sin(rad(a0 + (ns - i) * da)), arc_r - r_in * cos(rad(a0 + (ns - i) * da))) for i in range(ns + 1)]
+  extrude2d(outer_pts + inner_pts, 0.0, h, axis=y)
+    | flat()
+}
+
+# Internal flat-projected angular roof slice for one side (`side = 1` inner, `-1` outer) of `arc_roof`.
+def _arc_roof_slice(r_eave, r_mid, y_eave, rise, thick, a_mid, half_da, arc_r, uv_scale, side) {
+  run = abs(r_mid - r_eave)
+  dy = rise - y_eave
+  slen = sqrt(run * run + dy * dy)
+  pitch = deg(atan2(dy, run))
+  tda = sin(half_da) / max(0.001, cos(half_da))
+  hw_eave = max(0.01, r_eave * tda)
+  hw_ridge = max(0.01, r_mid * tda)
+  u_off = r_mid * rad(a_mid) * uv_scale
+  trap = (side > 0)
+    ? [(-hw_ridge, -slen * 0.5), (hw_ridge, -slen * 0.5), (hw_eave, slen * 0.5), (-hw_eave, slen * 0.5)]
+    : [(-hw_eave, -slen * 0.5), (hw_eave, -slen * 0.5), (hw_ridge, slen * 0.5), (-hw_ridge, slen * 0.5)]
+  extrude2d(trap, 0.0, thick, axis=y)
+    | uv_project("box", scale=uv_scale, flip_v=true, offset=(u_off, 0.0))
+    | rot(side * pitch, 0.0, 0.0)
+    | move(0.0, (y_eave + rise) * 0.5, -(r_eave + r_mid) * 0.5)
+    | rot(0.0, -a_mid, 0.0)
+    | move(0.0, 0.0, arc_r)
+    | flat()
+}
+
+# Pitched two-slope curved roof over radial band `[r_inner, r_outer]` with continuous un-tilted arc UVs.
+def arc_roof(r_inner=5.0, r_outer=7.4, span_deg=30.0, rise=1.6, thick=0.14, segs=12, arc_r=0.0, overhang=0.25, uv_scale=0.5) {
+  ns = max(2, round(segs))
+  r_mid = (r_inner + r_outer) * 0.5
+  half_run = max(0.05, (r_outer - r_inner) * 0.5)
+  slope = rise / half_run
+  y_eave = -slope * overhang
+  r_in_e = max(0.05, r_inner - overhang)
+  r_out_e = r_outer + overhang
+  da = span_deg / ns
+  half_da = rad(da) * 0.5
+  a0 = -span_deg * 0.5
+  inner_slices = [
+    _arc_roof_slice(r_in_e, r_mid, y_eave, rise, thick, a0 + (i + 0.5) * da, half_da, arc_r, uv_scale, 1)
+    for i in range(ns)
+  ]
+  outer_slices = [
+    _arc_roof_slice(r_out_e, r_mid, y_eave, rise, thick, a0 + (i + 0.5) * da, half_da, arc_r, uv_scale, -1)
+    for i in range(ns)
+  ]
+  merge(inner_slices + outer_slices)
+}
+
+# Staggered GPU-instanced cobblestone path following any 3D curve.
+def cobble_path(path, width=2.0, rows=5, spacing=0.34, thick=0.06, stagger=0.5, seed=1) {
+  nr = max(1, round(rows))
+  row_w = width / nr
+  stone = box(spacing * 0.86, thick, row_w * 0.84)
+    | bevel(top_rim, min(0.012, thick * 0.28), segs=1)
+    | ground()
+  pts = path
+    | sample_curve(spacing=spacing, rows=nr, row_spacing=row_w, stagger=stagger, align="up")
+    | jitter_points(pos=(0.015, 0.004, 0.015), rot=(2.5, 8.0, 2.5), scale=(0.90, 1.08), seed=seed)
+  place(stone, pts)
+}
+
+# Timber post-and-rail fence following any 3D curve, merged into one watertight mesh.
+def fence_along(path, post_spacing=1.2, h=1.0, post_w=0.09, rail_count=2) {
+  nr = max(1, round(rail_count))
+  post = box(post_w, h, post_w)
+    | bevel(top_rim, post_w * 0.16, segs=1)
+    | ground()
+  pts = path | sample_curve(spacing=post_spacing, align="up")
+  posts = place(post, pts, mode="merged")
+  rails = [
+    path
+      | curve_tube(r=post_w * 0.34, segs=4)
+      | move(0.0, h * (0.34 + 0.46 * i / max(1, nr - 1)), 0.0)
+    for i in range(nr)
+  ]
+  merge([posts] + rails)
+}

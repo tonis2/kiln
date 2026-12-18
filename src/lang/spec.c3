@@ -29,7 +29,7 @@ Leading '|', '?', ':', '+' continue expressions across newlines (leading '-' sta
   posts   = [post() | move(x,0,0) for x in range(-2,3) if x != 0]
   flange  = plate | cut(cyl(.08,.5), at=[(cos(rad(i*60))*.5,0,sin(rad(i*60))*.5) for i in range(6)])
 
-Topics: core (default), modeling, booleans, sculpt, selectors, curves, deform, materials, tex_nodes, presets, uv, vfx, expressions, mcp.`;
+Topics: core (default), modeling, booleans, sculpt, selectors, curves, geo, deform, materials, tex_nodes, presets, uv, vfx, expressions, mcp.`;
 
 const String SPEC_MODELING @local =
 `# .kiln Modeling Reference
@@ -69,7 +69,7 @@ Double-precision Y-up watertight CCW meshes (default 1UV=1m UVs). Pipeable or di
 
 ## Booleans & Stdlib (std/{arch,hardware}.kiln)
   add/union, cut/subtract/diff, intersect/common(other,at=...,merge_coplanar=true) / simplify_coplanar(tol=0.5)
-  std/arch: plank, beam, column_pillar, arch_block, stair_flight, window_frame, battlement, roof_{gable,hip,pyramid}, shingle_slope, dormer, chimney, porch_hood, frame_rect, half_timber_bay, fence, stone_wall, strata_slab
+  std/arch: plank, beam, column_pillar, arch_block, stair_flight, window_frame, battlement, roof_{gable,hip,pyramid}, shingle_slope, dormer, chimney, porch_hood, frame_rect, half_timber_bay, fence, stone_wall, strata_slab, arc_{wall,roof}, place_on_arc, cobble_path, fence_along
   std/hardware: hex_bolt, rivet, washer, hex_nut, bracket_l, handle_bar, crate_latch, wheel, gear, radial_ticks, clock_dial
 
 See also: booleans, sculpt, selectors, curves, deform, materials, presets, uv.`;
@@ -167,7 +167,9 @@ Curves return 3-tuples (x,y,z) for sweep(), sculpt_crease(), deform("curve"). Bu
 
 ## External Asset Import & Tag Transfer
   load(path,scale=1,weld=true,center=false,ground=false,groups_as_tags=true,node="") # import_mesh; .obj/.glb/.gltf
-  transfer_tags(source,max_dist=0,normalize_bounds=true)`;
+  transfer_tags(source,max_dist=0,normalize_bounds=true)
+
+See "geo" for curve generators/modifiers, surface scatter, point frames, vines & place().`;
 
 const String SPEC_DEFORM @local =
 `# .kiln Subdivision, Deformers & Sculpt Brushes
@@ -310,7 +312,7 @@ Primitives/builders emit 1UV=1m UVs; merge() backfills UVs; mat(...,world_uv=) p
 
 ## UV Operators
   mesh | unwrap(angle=45,margin=.01) # LSCM unwrap + skyline pack
-  mesh | uv_project(mode="box",scale=1,axis=y,flip_v=false) # box|planar|cylindrical
+  mesh | uv_project(mode="box",scale=1,axis=y,flip_v=false,offset=(0,0)) # box|planar|cylindrical
   mesh | uv_jitter(offset=1,rot=0,seed=0,rot_step=0,scale=0,flip=false,flip_u=false,flip_v=false,faces=all) # per-island UV jitter for tileables
   mesh | uv_weight(weight,faces=all) # per-face texel priority [0.1..8]
   atlas(parts=[],angle=45,margin=.01) # pack parts into shared [0,1]^2
@@ -395,8 +397,35 @@ UV-mapped open shells, procedural flipbooks, reusable anim defs, and glTF node +
   Relative TRS is default; shorter loops auto-tile to clip duration; group hierarchy emits "group/child" paths.
   Preview: --view strip --anim-frames 8 | --time T. Export: .glb TRS + CUBICSPLINE + KHR_animation_pointer + kiln_vfx.`;
 
+const String SPEC_GEO @local =
+`# .kiln Geo-Pipe (Curves, Point Frames, Scatter & Placement)
+Composable Geometry-Nodes-style pipelines over 3D curves and PointFrame records.
+Frame record: {pos:(x,y,z), rot:(rx,ry,rz), quat:(qx,qy,qz,qw), scale:(sx,sy,sz), normal:, tangent:, u:0..1, dist:m, index:i[, color:]}
+PointFrames plug straight into instances() and list comprehensions ([p for p in pts if ...]).
+
+## Curve Generators & Modifiers (return [(x,y,z), ...])
+  curve_line(a,b,segs=8) | curve_arc(r=1,start=0,end=90,segs=16,axis=y,center=(0,0,0))
+  curve_circle(r=1,segs=24,axis=y,center=(0,0,0)) | curve_spiral(r0=.5,r1=r0,h=2,turns=2,segs=32,axis=y,center=(0,0,0))
+  curve | curve_resample(count=0,spacing=0,closed=false) | curve_trim(start=0,end=1,closed=false)
+  curve | curve_offset(dist,up=(0,1,0),closed=false)
+  curve | curve_noise(amp=.05,freq=2,octaves=3,seed=0,target=,offset=.004,pin_ends=false,closed=false)
+  spine | curve_branch(count=6,spacing=0,start=.12,end=.92,len=(.25,.55),angle=(25,55),segs=8,noise=.02,target=,offset=.006,seed=0) # -> [curve,...]
+  curve_or_list | curve_tube(r0=.02,r1=r0,segs=6,profile=[],closed=false,cap="flat",twist=0) # r= uniform alias
+
+## Point Distribution & Modifiers (return [Frame, ...])
+  curve_or_list | sample_curve(count=16,spacing=0,start=0,end=1,closed=false,rows=1,row_spacing=0,stagger=0,align="tangent|surface|up",target=,offset=0)
+  mesh | scatter_surface(count=32,density=0,faces=all,min_dist=0,align="surface|up",offset=0,seed=0) # Poisson when min_dist>0
+  pts | jitter_points(pos=0,rot=0,scale=(1,1),color=,local=true,uniform_scale=true,seed=0)
+  pts | filter_points(min_y=,max_y=,min_slope=,max_slope=,min_u=,max_u=,prob=1,noise_scale=1,noise_min=0,noise_max=1,avoid=,min_dist=0,seed=0)
+  pts | snap_points(target,mode="nearest|drop",dir=(0,-1,0),lift=.25,max_dist=0,offset=0,align_normal=1,drop_misses=true)
+
+## Placement & Stdlib Macros
+  pts | place(proto_or_list,mode="instanced|merged",weights=[],seed=0) # also proto | place(pts); multi-variant -> GPU-instanced group
+  std/arch.kiln:    arc_wall, arc_roof, place_on_arc, cobble_path, fence_along
+  std/organic.kiln: ivy_leaf, ivy_vine, climbing_vines, moss_scatter`;
+
 const String SPEC_UNKNOWN @local =
-`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, vfx (aliases anim, animation), expressions, mcp.`;
+`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, geo (aliases scatter, points, geo_pipe), deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, vfx (aliases anim, animation), expressions, mcp.`;
 
 <*
  Return concise `.kiln` reference documentation for a progressive disclosure topic.
@@ -428,6 +457,10 @@ fn String get_spec(String topic = "")
 		case "decimate":    return SPEC_SCULPT;
 		case "selectors":   return SPEC_SELECTORS;
 		case "curves":      return SPEC_CURVES;
+		case "geo":
+		case "scatter":
+		case "points":
+		case "geo_pipe":    return SPEC_GEO;
 		case "deform":      return SPEC_DEFORM;
 		case "materials":   return SPEC_MATERIALS;
 		case "tex_nodes":

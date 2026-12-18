@@ -2977,6 +2977,24 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "import_mesh":
 			return self.eval_builder_builtin(prog, e, args, piped);
 
+		case "curve_line":
+		case "curve_arc":
+		case "curve_circle":
+		case "curve_spiral":
+		case "curve_resample":
+		case "curve_trim":
+		case "curve_offset":
+		case "curve_noise":
+		case "curve_branch":
+		case "curve_tube":
+		case "sample_curve":
+		case "scatter_surface":
+		case "jitter_points":
+		case "filter_points":
+		case "snap_points":
+		case "place":
+			return self.eval_geo_pipe_builtin(prog, e, args, piped);
+
 		case "move":
 		case "rot":
 		case "scale":

@@ -2150,12 +2150,17 @@ fn UvProjection? parse_uv_projection(String name) => @pool()
  @param scale : "Uniform UV coordinate multiplier (> 0, finite)"
  @param axis : "Principal axis for `PLANAR` and `CYLINDRICAL` projections"
  @param flip_v : "Negate V for glTF top-down texture coordinates"
+ @param offset : "Additive UV coordinate offset `(du, dv)` applied after projection"
 
  @return? INVALID_UV_ARGS
 *>
-fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis axis = Y, bool flip_v = false) => @pool()
+fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis axis = Y, bool flip_v = false, Vec2d offset = { 0.0, 0.0 }) => @pool()
 {
-	if (!math::is_finite(scale) || scale <= 0.0) return INVALID_UV_ARGS~;
+	if (!math::is_finite(scale) || scale <= 0.0
+		|| !math::is_finite(offset.x) || !math::is_finite(offset.y))
+	{
+		return INVALID_UV_ARGS~;
+	}
 
 	m.uvs.clear();
 	m.uvs_auto = false;
@@ -2333,6 +2338,11 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 	if (flip_v)
 	{
 		foreach (&uv : m.uvs) uv.y = -uv.y;
+	}
+	if (offset.x != 0.0 || offset.y != 0.0)
+	{
+		Vec2f off_f = { (float)offset.x, (float)offset.y };
+		foreach (&uv : m.uvs) *uv += off_f;
 	}
 }
 

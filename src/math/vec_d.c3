@@ -528,6 +528,140 @@ fn Vec3d quat_rotate_vec3d(Vec4d q, Vec3d v) @inline
 }
 
 <*
+ Build a unit quaternion `{ x, y, z, w }` whose columns map local `(+X, +Y, +Z)` to
+ the right-handed orthonormal basis `(right, up, forward)`.
+ @param right : "World-space local +X direction"
+ @param up : "World-space local +Y direction"
+ @param forward : "World-space local +Z direction"
+ @return "Unit rotation quaternion"
+*>
+fn Vec4d quat_from_basis(Vec3d right, Vec3d up, Vec3d forward)
+{
+	Vec3d u = vec3d_safe_norm(up);
+	if (u.dot(u) <= 0.5) u = { 0.0, 1.0, 0.0 };
+	Vec3d f = vec3d_safe_norm(forward - u * u.dot(forward));
+	if (f.dot(f) <= 0.5)
+	{
+		Vec3d r0 = vec3d_safe_norm(right - u * u.dot(right));
+		if (r0.dot(r0) > 0.5)
+		{
+			f = vec3d_safe_norm(r0.cross(u));
+		}
+		else
+		{
+			Vec3d ref = math::abs(u.z) < 0.9 ? (Vec3d){ 0.0, 0.0, 1.0 } : (Vec3d){ 1.0, 0.0, 0.0 };
+			f = vec3d_safe_norm(ref - u * u.dot(ref));
+		}
+	}
+	Vec3d r = vec3d_safe_norm(u.cross(f));
+	f = vec3d_safe_norm(r.cross(u));
+
+	double m00 = r.x;
+	double m10 = r.y;
+	double m20 = r.z;
+	double m01 = u.x;
+	double m11 = u.y;
+	double m21 = u.z;
+	double m02 = f.x;
+	double m12 = f.y;
+	double m22 = f.z;
+
+	double trace = m00 + m11 + m22;
+	Vec4d q;
+	if (trace > 0.0)
+	{
+		double s = 0.5 / math::sqrt(trace + 1.0);
+		q = { (m21 - m12) * s, (m02 - m20) * s, (m10 - m01) * s, 0.25 / s };
+	}
+	else if (m00 > m11 && m00 > m22)
+	{
+		double s = 2.0 * math::sqrt(math::max(1.0 + m00 - m11 - m22, 1e-30));
+		q = { 0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s };
+	}
+	else if (m11 > m22)
+	{
+		double s = 2.0 * math::sqrt(math::max(1.0 + m11 - m00 - m22, 1e-30));
+		q = { (m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s };
+	}
+	else
+	{
+		double s = 2.0 * math::sqrt(math::max(1.0 + m22 - m00 - m11, 1e-30));
+		q = { (m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s };
+	}
+	return quat_norm(q);
+}
+
+<*
+ Convert a unit quaternion `{ x, y, z, w }` to intrinsic XYZ Euler angles `(rx, ry, rz)`
+ in degrees matching `quat_from_euler_deg` (`Rz * Ry * Rx`).
+ @param q : "Rotation quaternion"
+ @return "Euler angles `(rx, ry, rz)` in degrees"
+*>
+fn Vec3d quat_to_euler_deg(Vec4d q)
+{
+	Vec4d nq = quat_norm(q);
+	double x = nq.x;
+	double y = nq.y;
+	double z = nq.z;
+	double w = nq.w;
+	double xx = x * x;
+	double yy = y * y;
+	double zz = z * z;
+	double r20 = 2.0 * (x * z - w * y);
+	double sy = math::clamp(-r20, -1.0, 1.0);
+	double ry = math::asin(sy);
+
+	double rx;
+	double rz;
+	if (math::abs(r20) < 0.999999)
+	{
+		double r21 = 2.0 * (y * z + w * x);
+		double r22 = 1.0 - 2.0 * (xx + yy);
+		double r10 = 2.0 * (x * y + w * z);
+		double r00 = 1.0 - 2.0 * (yy + zz);
+		rx = math::atan2(r21, r22);
+		rz = math::atan2(r10, r00);
+	}
+	else
+	{
+		double r01 = 2.0 * (x * y - w * z);
+		double r11 = 1.0 - 2.0 * (xx + zz);
+		rx = 0.0;
+		rz = math::atan2(-r01, r11);
+	}
+	return { rad_to_deg(rx), rad_to_deg(ry), rad_to_deg(rz) };
+}
+
+<*
+ Shortest-arc spherical linear interpolation between unit quaternions `a` and `b`.
+ @param a : "Start quaternion"
+ @param b : "End quaternion"
+ @param t : "Blend factor clamped to `[0, 1]`"
+ @return "Interpolated unit quaternion"
+*>
+fn Vec4d quat_slerp(Vec4d a, Vec4d b, double t)
+{
+	Vec4d qa = quat_norm(a);
+	Vec4d qb = quat_norm(b);
+	double u = math::clamp(t, 0.0, 1.0);
+	double d = qa.dot(qb);
+	if (d < 0.0)
+	{
+		qb = -qb;
+		d = -d;
+	}
+	if (d > 0.9995)
+	{
+		return quat_norm(qa + (qb - qa) * u);
+	}
+	double theta = math::acos(math::clamp(d, -1.0, 1.0));
+	double sin_t = math::sin(theta);
+	double w0 = math::sin((1.0 - u) * theta) / sin_t;
+	double w1 = math::sin(u * theta) / sin_t;
+	return quat_norm(qa * w0 + qb * w1);
+}
+
+<*
  Compose a column-major 4x4 transform matrix `T * R * S` from glTF TRS components.
  @param t : "Translation in meters"
  @param q : "Unit rotation quaternion `{ x, y, z, w }`"

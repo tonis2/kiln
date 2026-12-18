@@ -939,7 +939,7 @@ fn Value? EvalCtx.eval_op_mirror(&self, Program* prog, Value* target, CallArg[] 
 	return val_mesh_from(mirrored, target, self.ev.allocator);
 }
 
-fn String derive_ident_hint(Program* prog, ExprId eid) @local
+fn String derive_ident_hint(Program* prog, ExprId eid) @private
 {
 	Expr ae = *prog.expr(eid);
 	if (ae.kind == IDENT && ae.name.len > 0)
@@ -1016,6 +1016,27 @@ fn Vec3d? EvalCtx.parse_instance_scale_value(&self, Value* v, sz line, sz col)
 	return EVAL_ERROR~;
 }
 
+fn Vec4d? EvalCtx.expect_quat(&self, Value* v, sz line, sz col, String what)
+{
+	if ((v.kind != TUPLE && v.kind != LIST) || v.elems == null || v.elems.len() != 4)
+	{
+		self.set_errorf(line, col, "Expected 4-tuple (qx, qy, qz, qw) for %s", what);
+		return EVAL_ERROR~;
+	}
+	double[4] q;
+	for (sz i = 0; i < 4; i++)
+	{
+		Value* el = v.elems.get_ref(i);
+		if (el.kind != NUMBER || !math::is_finite(el.num))
+		{
+			self.set_errorf(line, col, "%s components must be finite numbers", what);
+			return EVAL_ERROR~;
+		}
+		q[i] = el.num;
+	}
+	return kmath::quat_norm({ q[0], q[1], q[2], q[3] });
+}
+
 fn void? EvalCtx.apply_instance_transform_field(
 	&self,
 	String key,
@@ -1023,6 +1044,7 @@ fn void? EvalCtx.apply_instance_transform_field(
 	InstanceTransform* tr,
 	bool* has_pos,
 	bool* has_rot,
+	bool* has_quat,
 	bool* has_scale,
 	bool* has_color,
 	sz line,
@@ -1046,8 +1068,16 @@ fn void? EvalCtx.apply_instance_transform_field(
 				return EVAL_ERROR~;
 			}
 			Vec3d r = self.expect_vec3(val, line, col, "instance rot")!;
-			tr.rotation = kmath::quat_from_euler_deg(r);
+			if (!*has_quat) tr.rotation = kmath::quat_from_euler_deg(r);
 			*has_rot = true;
+		case "quat": case "q":
+			if (*has_quat)
+			{
+				self.set_errorf(line, col, "%s() received multiple 'quat' arguments", ctx_name);
+				return EVAL_ERROR~;
+			}
+			tr.rotation = self.expect_quat(val, line, col, "instance quat")!;
+			*has_quat = true;
 		case "scale": case "s":
 			if (*has_scale)
 			{
@@ -1065,6 +1095,9 @@ fn void? EvalCtx.apply_instance_transform_field(
 			tr.color = self.expect_color(val, line, col, "instance color")!;
 			tr.has_color = true;
 			*has_color = true;
+		case "normal": case "tangent": case "u": case "dist": case "radius": case "index":
+			// PointFrame metadata fields from Geo-Pipe pass through cleanly to instances().
+			return;
 		default:
 			if (ctx_name == "instance")
 			{
@@ -1072,7 +1105,7 @@ fn void? EvalCtx.apply_instance_transform_field(
 			}
 			else
 			{
-				self.set_errorf(line, col, "Unknown instance transform key '%s' (expected pos, rot, scale, or color)", key);
+				self.set_errorf(line, col, "Unknown instance transform key '%s' (expected pos, rot, quat, scale, or color)", key);
 			}
 			return EVAL_ERROR~;
 	}
@@ -1085,6 +1118,7 @@ fn InstanceTransform? EvalCtx.parse_instance_record(
 	sz col,
 	bool* has_pos,
 	bool* has_rot,
+	bool* has_quat,
 	bool* has_scale,
 	bool* has_color)
 {
@@ -1093,7 +1127,7 @@ fn InstanceTransform? EvalCtx.parse_instance_record(
 	{
 		foreach (&f : *v.fields)
 		{
-			self.apply_instance_transform_field(f.key, &f.val, &tr, has_pos, has_rot, has_scale, has_color, line, col, "instances")!;
+			self.apply_instance_transform_field(f.key, &f.val, &tr, has_pos, has_rot, has_quat, has_scale, has_color, line, col, "instances")!;
 		}
 	}
 	return tr;
@@ -1111,9 +1145,10 @@ fn InstanceTransform? EvalCtx.parse_instance_transform_value(&self, Value* v, sz
 	{
 		bool has_pos = false;
 		bool has_rot = false;
+		bool has_quat = false;
 		bool has_scale = false;
 		bool has_color = false;
-		return self.parse_instance_record(v, line, col, &has_pos, &has_rot, &has_scale, &has_color);
+		return self.parse_instance_record(v, line, col, &has_pos, &has_rot, &has_quat, &has_scale, &has_color);
 	}
 	self.set_error(line, col, "Instance transform must be a (x, y, z) tuple/list or { pos:, rot:, scale:, color: } record");
 	return EVAL_ERROR~;
@@ -1309,6 +1344,7 @@ fn Value? EvalCtx.eval_op_instance(&self, Program* prog, Expr e, CallArg[] args,
 	bool pos_was_record = false;
 	bool has_pos = false;
 	bool has_rot = false;
+	bool has_quat = false;
 	bool has_scale = false;
 	bool has_color = false;
 
@@ -1332,7 +1368,7 @@ fn Value? EvalCtx.eval_op_instance(&self, Program* prog, Expr e, CallArg[] args,
 		if (pv.kind == RECORD)
 		{
 			pos_was_record = true;
-			tr = self.parse_instance_record(&pv, pa.line, pa.col, &has_pos, &has_rot, &has_scale, &has_color)!;
+			tr = self.parse_instance_record(&pv, pa.line, pa.col, &has_pos, &has_rot, &has_quat, &has_scale, &has_color)!;
 		}
 		else if (pv.kind == TUPLE || pv.kind == LIST)
 		{
@@ -1356,7 +1392,7 @@ fn Value? EvalCtx.eval_op_instance(&self, Program* prog, Expr e, CallArg[] args,
 		}
 		Value v = self.eval_expr(prog, arg.value)!;
 		defer v.free();
-		self.apply_instance_transform_field(arg.name, &v, &tr, &has_pos, &has_rot, &has_scale, &has_color, arg.line, arg.col, "instance")!;
+		self.apply_instance_transform_field(arg.name, &v, &tr, &has_pos, &has_rot, &has_quat, &has_scale, &has_color, arg.line, arg.col, "instance")!;
 	}
 
 	ProtoId pid = self.intern_instance_target(target_ptr, hint_name, e.line, e.col)!;
@@ -3760,6 +3796,7 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 	double scale = 1.0;
 	Axis axis = Y;
 	bool flip_v = false;
+	Vec2d offset = { 0.0, 0.0 };
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -3799,6 +3836,17 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 		{
 			flip_v = self.expect_bool(&v, arg.line, arg.col, "uv_project flip_v")!;
 		}
+		else if (arg.name == "offset")
+		{
+			if (v.kind == NUMBER)
+			{
+				offset = { self.expect_num(&v, arg.line, arg.col, "uv_project offset")!, 0.0 };
+			}
+			else
+			{
+				offset = self.expect_vec2(&v, arg.line, arg.col, "uv_project offset")!;
+			}
+		}
 		else
 		{
 			self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'uv_project'", arg.name);
@@ -3806,9 +3854,9 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 		}
 	}
 
-	if (catch mesh::op_uv_project(target.mesh, proj, scale, axis, flip_v))
+	if (catch mesh::op_uv_project(target.mesh, proj, scale, axis, flip_v, offset))
 	{
-		self.set_error(e.line, e.col, "uv_project() requires finite scale > 0");
+		self.set_error(e.line, e.col, "uv_project() requires finite scale > 0 and finite offset");
 		return EVAL_ERROR~;
 	}
 

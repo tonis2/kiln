@@ -110,3 +110,66 @@ def crystal_cluster(scale_s=1.0) =
     | bisect(normal=(0, 1, 0), offset=0.0, clear_inner=true, cap=true)
     | flat()
     | ground()
+
+# --- Geo-Pipe Foliage & Surface Dressing Macros ---
+
+# Compact low-poly ivy leaf blade anchored at stem base (0, 0, 0) extending along +Z in the XZ plane.
+def ivy_leaf(size=0.09, thick=0.006) =
+  extrude2d([
+    (0.0, 0.0),
+    (size * 0.42, size * 0.28),
+    (size * 0.32, size * 0.68),
+    (0.0, size),
+    (-size * 0.32, size * 0.68),
+    (-size * 0.42, size * 0.28)
+  ], 0.0, thick, axis=y)
+    | flat()
+
+# Climbing ivy vine clinging to `target` along `ctrl_pts`: noisy spine + surface-hugging tendrils + GPU-instanced leaves.
+def ivy_vine(target, ctrl_pts, seed=1, stem_r=0.020, tip_r=0.005, branch_spacing=0.45, leaf_spacing=0.08, leaf_size=0.09, offset=0.012, avoid=[], avoid_dist=0.08) {
+  spine = project_curve(target, ctrl_pts, offset=offset, segs=28)
+    | curve_noise(amp=0.032, freq=2.2, target=target, offset=offset, pin_ends=true, seed=seed)
+  tendrils = spine
+    | curve_branch(spacing=branch_spacing, len=(0.18, 0.44), angle=(25, 55), segs=6, target=target, offset=offset, seed=seed)
+  all_curves = [spine] + tendrils
+  stems = all_curves | curve_tube(r0=stem_r, r1=tip_r, segs=5)
+  leaf_pts = all_curves
+    | sample_curve(spacing=leaf_spacing, target=target, align="surface", offset=offset + stem_r * 0.35)
+    | filter_points(avoid=avoid, min_dist=avoid_dist, noise_scale=2.4, noise_min=0.20, seed=seed)
+    | jitter_points(rot=(22, 48, 24), scale=(0.72, 1.32), seed=seed)
+  leaves = place(ivy_leaf(leaf_size), leaf_pts)
+  group(stems=stems, leaves=leaves)
+}
+
+# Multi-vine climbing ivy cluster across a list of control-point paths on `target`.
+def climbing_vines(target, paths, seed=1, stem_r=0.020, tip_r=0.005, branch_spacing=0.50, leaf_spacing=0.09, leaf_size=0.09, offset=0.012, avoid=[], avoid_dist=0.08) {
+  spines = [
+    project_curve(target, paths[i], offset=offset, segs=24)
+      | curve_noise(amp=0.032, freq=2.2, target=target, offset=offset, pin_ends=true, seed=seed + i * 17)
+    for i in range(len(paths))
+  ]
+  tendrils = [
+    b
+    for i in range(len(spines))
+    for b in curve_branch(spines[i], spacing=branch_spacing, len=(0.18, 0.42), angle=(25, 55), segs=6, target=target, offset=offset, seed=seed + i * 31)
+  ]
+  all_curves = spines + tendrils
+  stems = all_curves | curve_tube(r0=stem_r, r1=tip_r, segs=5)
+  leaf_pts = all_curves
+    | sample_curve(spacing=leaf_spacing, target=target, align="surface", offset=offset + stem_r * 0.35)
+    | filter_points(avoid=avoid, min_dist=avoid_dist, noise_scale=2.2, noise_min=0.22, seed=seed)
+    | jitter_points(rot=(24, 52, 24), scale=(0.72, 1.34), seed=seed)
+  leaves = place(ivy_leaf(leaf_size), leaf_pts)
+  group(stems=stems, leaves=leaves)
+}
+
+# Noise-clumped, slope-filtered GPU-instanced moss tufts scattered across selected faces of `target`.
+def moss_scatter(target, faces=top, density=14.0, min_dist=0.14, patch_size=0.08, seed=1, max_slope=55.0) {
+  tuft = icosphere(patch_size, subdiv=0)
+    | scale(1.15, 0.42, 0.95)
+    | ground()
+  pts = scatter_surface(target, faces=faces, density=density, min_dist=min_dist, align="surface", seed=seed)
+    | filter_points(max_slope=max_slope, noise_scale=1.8, noise_min=0.35, seed=seed)
+    | jitter_points(rot=(10, 180, 10), scale=(0.70, 1.40), seed=seed)
+  place(tuft, pts)
+}

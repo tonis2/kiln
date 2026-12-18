@@ -1791,7 +1791,7 @@ fn PolyMesh? build_loft_2d(
 	return build_loft(sections, closed_caps, false, allocator, align, cap_start, cap_end);
 }
 
-struct PathFrames @local
+struct PathFrames @private
 {
 	double[] arc_s;
 	double total_len;
@@ -1802,7 +1802,7 @@ struct PathFrames @local
 
 // Compute cumulative arc length, averaged unit tangents, minimal-twist Bishop parallel-transport
 // primary normals seeded from `+Y` (falling back to `vert_fallback` when near vertical), and closed holonomy.
-fn PathFrames? build_path_frames(Vec3d[] pts, bool closed, Vec3d vert_fallback) @local
+fn PathFrames? build_path_frames(Vec3d[] pts, bool closed, Vec3d vert_fallback) @private
 {
 	sz n = pts.len;
 	double[] arc_s = alloc::new_array(tmem, double, n);

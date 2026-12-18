@@ -105,6 +105,15 @@ struct TriBvhHit @private
 	ClosestTriHit closest;
 }
 
+<* Result of a `tri_bvh_raycast` query. *>
+struct TriBvhRayHit @private
+{
+	sz tri_idx;
+	double t;
+	Vec3d point;
+	Vec3d bary;
+}
+
 fn sz tri_bvh_build_node(
 	List {TriBvhNode}* nodes,
 	TriBvhTri[] tris,
@@ -332,21 +341,154 @@ fn TriBvhHit? tri_bvh_nearest(TriBvh* bvh, Vec3d p, double limit_sq = double::ma
 	return { .tri_idx = best_tri, .closest = best_hit };
 }
 
+fn bool ray_aabb_hit(Aabb3d box, Vec3d orig, Vec3d inv_dir, double max_t, double* out_tmin) @local @inline
+{
+	double tmin = 0.0;
+	double tmax = max_t;
+	for (int axis = 0; axis < 3; axis++)
+	{
+		double t0 = (box.min[axis] - orig[axis]) * inv_dir[axis];
+		double t1 = (box.max[axis] - orig[axis]) * inv_dir[axis];
+		if (t0 > t1)
+		{
+			double tmp = t0;
+			t0 = t1;
+			t1 = tmp;
+		}
+		if (t0 > tmin) tmin = t0;
+		if (t1 < tmax) tmax = t1;
+		if (tmax < tmin) return false;
+	}
+	*out_tmin = tmin;
+	return true;
+}
+
+<*
+ Cast a ray `origin + t * dir` (`0 <= t <= max_t`) against `bvh` and return the nearest triangle hit.
+
+ @param [&in] bvh : "Triangle BVH built by `tri_bvh_build_mesh`"
+ @param origin : "Ray origin in mesh space"
+ @param dir : "Ray direction (need not be unit length, must be non-zero)"
+ @param max_t : "Upper bound on ray parameter `t` (default `double::max`)"
+
+ @return "Nearest ray-triangle intersection"
+ @return? NOT_FOUND
+*>
+fn TriBvhRayHit? tri_bvh_raycast(TriBvh* bvh, Vec3d origin, Vec3d dir, double max_t = double::max) @private
+{
+	if (bvh.nodes.len == 0 || dir.dot(dir) <= 1e-30 || max_t < 0.0) return NOT_FOUND~;
+
+	Vec3d inv_dir = {
+		math::abs(dir.x) > 1e-30 ? (1.0 / dir.x) : (dir.x >= 0.0 ? 1e30 : -1e30),
+		math::abs(dir.y) > 1e-30 ? (1.0 / dir.y) : (dir.y >= 0.0 ? 1e30 : -1e30),
+		math::abs(dir.z) > 1e-30 ? (1.0 / dir.z) : (dir.z >= 0.0 ? 1e30 : -1e30),
+	};
+
+	double best_t = max_t;
+	sz best_tri = -1;
+	Vec3d best_bary;
+
+	double root_tmin;
+	if (!ray_aabb_hit(bvh.nodes[0].box, origin, inv_dir, best_t, &root_tmin)) return NOT_FOUND~;
+
+	sz[TRI_BVH_STACK_CAP] stack;
+	sz sp = 0;
+	stack[sp++] = 0;
+
+	while (sp > 0)
+	{
+		TriBvhNode node = bvh.nodes[stack[--sp]];
+		double node_tmin;
+		if (!ray_aabb_hit(node.box, origin, inv_dir, best_t, &node_tmin)) continue;
+
+		if (node.left < 0)
+		{
+			for (sz i = 0; i < node.count; i++)
+			{
+				sz tri_idx = bvh.order[node.start + i];
+				TriBvhTri* tri = &bvh.tris[tri_idx];
+				Vec3d e1 = tri.p1 - tri.p0;
+				Vec3d e2 = tri.p2 - tri.p0;
+				Vec3d pvec = dir.cross(e2);
+				double det = e1.dot(pvec);
+				if (math::abs(det) <= 1e-15) continue;
+
+				double inv_det = 1.0 / det;
+				Vec3d tvec = origin - tri.p0;
+				double u = tvec.dot(pvec) * inv_det;
+				if (u < -1e-9 || u > 1.0 + 1e-9) continue;
+
+				Vec3d qvec = tvec.cross(e1);
+				double v = dir.dot(qvec) * inv_det;
+				if (v < -1e-9 || u + v > 1.0 + 1e-9) continue;
+
+				double t = e2.dot(qvec) * inv_det;
+				if (t >= 0.0 && t < best_t)
+				{
+					best_t = t;
+					best_tri = tri_idx;
+					double uc = math::clamp(u, 0.0, 1.0);
+					double vc = math::clamp(v, 0.0, 1.0 - uc);
+					best_bary = { 1.0 - uc - vc, uc, vc };
+				}
+			}
+			continue;
+		}
+
+		double tl;
+		double tr;
+		bool hl = ray_aabb_hit(bvh.nodes[node.left].box, origin, inv_dir, best_t, &tl);
+		bool hr = ray_aabb_hit(bvh.nodes[node.right].box, origin, inv_dir, best_t, &tr);
+		if (hl && hr)
+		{
+			if (sp + 2 <= TRI_BVH_STACK_CAP)
+			{
+				if (tl < tr)
+				{
+					stack[sp++] = node.right;
+					stack[sp++] = node.left;
+				}
+				else
+				{
+					stack[sp++] = node.left;
+					stack[sp++] = node.right;
+				}
+			}
+		}
+		else if (hl && sp < TRI_BVH_STACK_CAP)
+		{
+			stack[sp++] = node.left;
+		}
+		else if (hr && sp < TRI_BVH_STACK_CAP)
+		{
+			stack[sp++] = node.right;
+		}
+	}
+
+	if (best_tri < 0) return NOT_FOUND~;
+	return {
+		.tri_idx = best_tri,
+		.t = best_t,
+		.point = origin + dir * best_t,
+		.bary = best_bary,
+	};
+}
+
 // --- Smooth-Normal Surface Wrapper ---
 
-struct ScSurface @local
+struct ScSurface @private
 {
 	TriBvh bvh;
 	Vec3d[] vnorms;
 }
 
-struct ScSurfaceHit @local
+struct ScSurfaceHit @private
 {
 	Vec3d point;
 	Vec3d normal;
 }
 
-fn ScSurface? sc_build_surface(PolyMesh* target) @local
+fn ScSurface? sc_build_surface(PolyMesh* target) @private
 {
 	TriBvh bvh = tri_bvh_build_mesh(target) ?? INVALID_SURFACE_CURVE_ARGS~!;
 	Vec3d[] vnorms = alloc::new_array(tmem, Vec3d, target.verts.len());
@@ -371,7 +513,7 @@ fn ScSurface? sc_build_surface(PolyMesh* target) @local
 	return { .bvh = bvh, .vnorms = vnorms };
 }
 
-fn ScSurfaceHit sc_nearest_surface(ScSurface* surf, Vec3d p) @local
+fn ScSurfaceHit sc_nearest_surface(ScSurface* surf, Vec3d p) @private
 {
 	if (try hit = tri_bvh_nearest(&surf.bvh, p))
 	{
