@@ -23,6 +23,15 @@ const double DEFAULT_PENETRATION_EPS = 1e-3;
 <* Default maximum gap (meters) reported as a near-miss between nearby parts. *>
 const double DEFAULT_NEAR_GAP_EPS = 0.02;
 
+<* Default maximum plane separation (meters) for coplanar z-fighting detection. *>
+const double DEFAULT_ZFIGHT_EPS = 1.5e-3;
+
+// Coplanar z-fighting thresholds: parallel normals within ~3.1 deg, overlap >= 1 cm^2,
+// and inscribed width (2*area/perimeter) >= 2 mm so sub-millimeter edge seams don't trigger.
+const double ZFIGHT_NORMAL_COS @local = 0.9985;
+const double ZFIGHT_MIN_AREA @local = 1e-4;
+const double ZFIGHT_MIN_WIDTH @local = 2e-3;
+
 // Budget hint thresholds: a connected piece is "dense" when it has at least this many triangles
 // and this many times the scene's average triangles per m^2 (e.g. 240-tri rivets on a crate).
 const sz DENSE_MIN_TRIS @local = 48;
@@ -156,6 +165,7 @@ struct LintOptions
 	double contact_eps;         // <= this distance without piercing is CONTACT (default 2e-3 m)
 	double penetration_eps;     // > this overlap depth is INTERSECTING (default 1e-3 m)
 	double near_gap_eps;        // (contact_eps, near_gap_eps] is NEAR_GAP (default 0.02 m)
+	double zfight_eps;          // <= this plane separation for overlapping coplanar tris is z_fighting (default 1.5e-3 m)
 	String part_name;           // optional part filter for emitted issues; contact graph always uses all visible parts
 	ContactsMode contacts_mode; // controls intra-group pairwise relation filtering in emitted issues
 }
@@ -171,6 +181,7 @@ fn LintOptions default_lint_options()
 		.contact_eps = DEFAULT_CONTACT_EPS,
 		.penetration_eps = DEFAULT_PENETRATION_EPS,
 		.near_gap_eps = DEFAULT_NEAR_GAP_EPS,
+		.zfight_eps = DEFAULT_ZFIGHT_EPS,
 		.part_name = "",
 		.contacts_mode = ALL,
 	};
@@ -274,6 +285,61 @@ fn void SceneLintReport.free(&self)
 	*self = {};
 }
 
+struct TriMeta @local
+{
+	sz face_idx;
+	MatId mat;
+	bool double_sided;
+}
+
+struct LintColMesh @local
+{
+	collision::Mesh col;
+	List {TriMeta} meta;
+}
+
+fn void LintColMesh.free(&self)
+{
+	self.col.free();
+	self.meta.free();
+}
+
+struct ZFightHit @local
+{
+	bool hit;
+	double area;
+	double separation;
+	Vec3d sample_pos;
+}
+
+struct ZFightStats @local
+{
+	sz pairs;
+	sz diff_mat_pairs;
+	double total_area;
+	double best_area;
+	Vec3d sample_pos;
+}
+
+fn void ZFightStats.record(&self, ZFightHit hit, bool diff_mat)
+{
+	self.pairs++;
+	if (diff_mat) self.diff_mat_pairs++;
+	self.total_area += hit.area;
+	if (hit.area > self.best_area)
+	{
+		self.best_area = hit.area;
+		self.sample_pos = hit.sample_pos;
+	}
+}
+
+struct PairZFight @local
+{
+	sz part_a_idx;
+	sz part_b_idx;
+	ZFightStats stats;
+}
+
 struct TriPairHit @local
 {
 	bool touches;
@@ -287,6 +353,211 @@ struct PairResult @local
 	ContactKind kind;
 	double distance;
 	double penetration;
+	ZFightStats zfight;
+}
+
+fn double cross2d(Vec2d a, Vec2d b) @local @inline => a.x * b.y - a.y * b.x;
+
+// Clip convex 2D polygon `src[0..src_len-1]` against the left half-plane of directed edge `e0 -> e1`.
+fn sz clip_poly_halfplane(Vec2d[] src, sz src_len, Vec2d e0, Vec2d e1, Vec2d[] dst) @local
+{
+	if (src_len < 3) return 0;
+	Vec2d edge = e1 - e0;
+	sz out = 0;
+	Vec2d prev = src[src_len - 1];
+	double prev_d = cross2d(edge, prev - e0);
+	bool prev_in = prev_d >= -1e-12;
+
+	for (sz i = 0; i < src_len; i++)
+	{
+		Vec2d cur = src[i];
+		double cur_d = cross2d(edge, cur - e0);
+		bool cur_in = cur_d >= -1e-12;
+
+		if (cur_in != prev_in)
+		{
+			double denom = prev_d - cur_d;
+			if (math::abs(denom) > 1e-15 && out < dst.len)
+			{
+				double t = math::clamp(prev_d / denom, 0.0, 1.0);
+				dst[out++] = prev + (cur - prev) * t;
+			}
+		}
+		if (cur_in && out < dst.len)
+		{
+			dst[out++] = cur;
+		}
+		prev = cur;
+		prev_d = cur_d;
+		prev_in = cur_in;
+	}
+	return out;
+}
+
+// Detect same-facing (or double-sided) coplanar/near-coplanar triangles with non-zero 2D overlap area.
+fn ZFightHit tri_tri_zfight(
+	Vec3d[3] a,
+	Vec3d n_a,
+	bool ds_a,
+	collision::TriangleVerts tb,
+	bool ds_b,
+	double eps
+) @local
+{
+	Vec3d[3] b = { kmath::vec3f_to_d(tb[0]), kmath::vec3f_to_d(tb[1]), kmath::vec3f_to_d(tb[2]) };
+	Vec3d n_b = kmath::vec3d_safe_norm((b[1] - b[0]).cross(b[2] - b[0]));
+	if (n_b.dot(n_b) < 0.5) return {};
+
+	double ndot = n_a.dot(n_b);
+	bool both_sided = ds_a || ds_b;
+	if (both_sided ? (math::abs(ndot) < ZFIGHT_NORMAL_COS) : (ndot < ZFIGHT_NORMAL_COS)) return {};
+
+	double db0 = n_a.dot(b[0] - a[0]);
+	double db1 = n_a.dot(b[1] - a[0]);
+	double db2 = n_a.dot(b[2] - a[0]);
+	if ((db0 > eps && db1 > eps && db2 > eps) || (db0 < -eps && db1 < -eps && db2 < -eps)) return {};
+
+	double da0 = n_b.dot(a[0] - b[0]);
+	double da1 = n_b.dot(a[1] - b[0]);
+	double da2 = n_b.dot(a[2] - b[0]);
+	if ((da0 > eps && da1 > eps && da2 > eps) || (da0 < -eps && da1 < -eps && da2 < -eps)) return {};
+
+	Vec3d up = math::abs(n_a.x) < 0.9 ? (Vec3d){ 1.0, 0.0, 0.0 } : (Vec3d){ 0.0, 1.0, 0.0 };
+	Vec3d u = kmath::vec3d_safe_norm(up.cross(n_a));
+	Vec3d v = n_a.cross(u);
+
+	Vec2d[3] pa = {
+		{ 0.0, 0.0 },
+		{ u.dot(a[1] - a[0]), v.dot(a[1] - a[0]) },
+		{ u.dot(a[2] - a[0]), v.dot(a[2] - a[0]) },
+	};
+	if (cross2d(pa[1] - pa[0], pa[2] - pa[0]) < 1e-12) return {};
+
+	Vec2d[9] poly_a;
+	Vec2d[9] poly_b;
+	poly_a[0] = { u.dot(b[0] - a[0]), v.dot(b[0] - a[0]) };
+	poly_a[1] = { u.dot(b[1] - a[0]), v.dot(b[1] - a[0]) };
+	poly_a[2] = { u.dot(b[2] - a[0]), v.dot(b[2] - a[0]) };
+	if (cross2d(poly_a[1] - poly_a[0], poly_a[2] - poly_a[0]) < 0.0)
+	{
+		Vec2d tmp = poly_a[1];
+		poly_a[1] = poly_a[2];
+		poly_a[2] = tmp;
+	}
+
+	sz n = 3;
+	n = clip_poly_halfplane(poly_a[..], n, pa[0], pa[1], poly_b[..]);
+	if (n < 3) return {};
+	n = clip_poly_halfplane(poly_b[..], n, pa[1], pa[2], poly_a[..]);
+	if (n < 3) return {};
+	n = clip_poly_halfplane(poly_a[..], n, pa[2], pa[0], poly_b[..]);
+	if (n < 3) return {};
+
+	double twice_area = 0.0;
+	double perimeter = 0.0;
+	Vec2d centroid_2d = { 0.0, 0.0 };
+	for (sz k = 0; k < n; k++)
+	{
+		Vec2d p0 = poly_b[k];
+		Vec2d p1 = poly_b[(k + 1) % n];
+		twice_area += p0.x * p1.y - p1.x * p0.y;
+		Vec2d edge = p1 - p0;
+		perimeter += math::sqrt(edge.x * edge.x + edge.y * edge.y);
+		centroid_2d += p0;
+	}
+	double area = 0.5 * math::abs(twice_area);
+	if (area < ZFIGHT_MIN_AREA || perimeter <= 1e-9) return {};
+	if ((2.0 * area / perimeter) < ZFIGHT_MIN_WIDTH) return {};
+
+	centroid_2d = centroid_2d * (1.0 / (double)n);
+	Vec3d sample_pos = a[0] + u * centroid_2d.x + v * centroid_2d.y;
+
+	double sep = math::abs(n_b.dot(sample_pos - b[0]));
+	if (sep > eps) return {};
+
+	return {
+		.hit = true,
+		.area = area,
+		.separation = sep,
+		.sample_pos = sample_pos,
+	};
+}
+
+// Return true when a coplanar overlap is completely hidden: either resting face-down on the y=0
+// ground plane, or with its front-side probe buried strictly inside a watertight solid mesh.
+fn bool zfight_occluded(
+	Vec3d sample_pos,
+	Vec3d n_a,
+	bool both_sided,
+	double contact_eps,
+	collision::TriBVH* solid_a,
+	collision::TriBVH* solid_b
+) @local
+{
+	if (!both_sided && math::abs(sample_pos.y) <= contact_eps && n_a.y < -0.99) return true;
+	double probe_eps = 3e-3;
+	Vec3d front = sample_pos + n_a * probe_eps;
+	bool front_hidden = (solid_a != null && point_inside_bvh(front, solid_a))
+		|| (solid_b != null && point_inside_bvh(front, solid_b));
+	if (!both_sided) return front_hidden;
+	Vec3d back = sample_pos - n_a * probe_eps;
+	bool back_hidden = (solid_a != null && point_inside_bvh(back, solid_a))
+		|| (solid_b != null && point_inside_bvh(back, solid_b));
+	return front_hidden && back_hidden;
+}
+
+// Query each triangle of a part against its own BVH to catch visible merged coplanar overlaps.
+fn ZFightStats detect_self_zfighting(
+	LintColMesh* lcm,
+	MeshInvariants* inv,
+	double contact_eps,
+	double zfight_eps
+) @local
+{
+	collision::Mesh* cm = &lcm.col;
+	if (cm.bvh == null || cm.triangles.len() < 2) return {};
+
+	ZFightStats stats;
+	Vec3[] verts = cm.vertices.array_view();
+	TriMeta[] metas = lcm.meta.array_view();
+	collision::TriBVH* solid_bvh = (inv.watertight && inv.volume > 1e-12) ? cm.bvh : null;
+	float pad = (float)(zfight_eps + 1e-4);
+
+	for (sz ti = 0; ti < cm.triangles.len(); ti++)
+	{
+		collision::Triangle tri_a = cm.triangles[ti];
+		if (!tri_a.in_range(verts.len)) continue;
+		collision::TriangleVerts ta = tri_a.verts(verts);
+		Vec3d[3] a = { kmath::vec3f_to_d(ta[0]), kmath::vec3f_to_d(ta[1]), kmath::vec3f_to_d(ta[2]) };
+		Vec3d n_a = kmath::vec3d_safe_norm((a[1] - a[0]).cross(a[2] - a[0]));
+		if (n_a.dot(n_a) < 0.5) continue;
+
+		TriMeta ma = metas[ti];
+		collision::Aabb3 query_box = ta.aabb().grow(pad);
+		bool never = false;
+		cm.bvh.@walk_leaves(query_box, &never; collision::BvhNode* leaf)
+		{
+			for (uint k = 0; k < leaf.count; k++)
+			{
+				sz tj = (sz)cm.bvh.order[leaf.first + k];
+				if (tj <= ti) continue;
+				TriMeta mb = metas[tj];
+				if (ma.face_idx == mb.face_idx) continue;
+
+				collision::TriangleVerts tb = cm.bvh.leaf_tri(leaf, k);
+				if (!tb.overlaps_aabb(query_box)) continue;
+
+				ZFightHit hit = tri_tri_zfight(a, n_a, ma.double_sided, tb, mb.double_sided, zfight_eps);
+				if (hit.hit
+					&& !zfight_occluded(hit.sample_pos, n_a, ma.double_sided || mb.double_sided, contact_eps, solid_bvh, null))
+				{
+					stats.record(hit, ma.mat != mb.mat);
+				}
+			}
+		};
+	}
+
+	return stats;
 }
 
 fn double tri_tri_distance(collision::TriangleVerts ta, collision::TriangleVerts tb) @local
@@ -640,47 +911,82 @@ fn double check_mesh_containment(
 }
 
 fn PairResult classify_pair(
-	collision::Mesh* mesh_a,
+	LintColMesh* lcm_a,
 	MeshInvariants* inv_a,
-	collision::Mesh* mesh_b,
+	LintColMesh* lcm_b,
 	MeshInvariants* inv_b,
 	double contact_eps,
 	double pen_eps,
-	double near_gap_eps
+	double near_gap_eps,
+	double zfight_eps
 ) @local
 {
+	collision::Mesh* mesh_a = &lcm_a.col;
+	collision::Mesh* mesh_b = &lcm_b.col;
 	if (mesh_a.bvh == null || mesh_b.bvh == null) return {};
-	if (!inv_a.bounds.overlaps_padded(inv_b.bounds, near_gap_eps + 1e-5)) return {};
+	double broad_pad = math::max(near_gap_eps, zfight_eps) + 1e-5;
+	if (!inv_a.bounds.overlaps_padded(inv_b.bounds, broad_pad)) return {};
 
 	double min_dist = double::max;
 	double max_pen = 0.0;
 	bool penetrating = false;
+	ZFightStats zfight;
 
 	Vec3[] verts_a = mesh_a.vertices.array_view();
-	foreach (tri_idx : mesh_a.triangles)
+	TriMeta[] metas_a = lcm_a.meta.array_view();
+	TriMeta[] metas_b = lcm_b.meta.array_view();
+	collision::TriBVH* solid_bvh_a = (inv_a.watertight && inv_a.volume > 1e-12) ? mesh_a.bvh : null;
+	collision::TriBVH* solid_bvh_b = (inv_b.watertight && inv_b.volume > 1e-12) ? mesh_b.bvh : null;
+	double min_query_pad = math::max(pen_eps, zfight_eps) + 1e-4;
+
+	foreach (ti, tri_idx : mesh_a.triangles)
 	{
 		if (!tri_idx.in_range(verts_a.len)) continue;
 		collision::TriangleVerts ta = tri_idx.verts(verts_a);
+		Vec3d[3] a = { kmath::vec3f_to_d(ta[0]), kmath::vec3f_to_d(ta[1]), kmath::vec3f_to_d(ta[2]) };
+		Vec3d n_a = kmath::vec3d_safe_norm((a[1] - a[0]).cross(a[2] - a[0]));
+		bool valid_na = n_a.dot(n_a) >= 0.5;
+		TriMeta ma = metas_a[ti];
+
 		double query_pad = math::min(near_gap_eps, min_dist) + 1e-4;
-		if (query_pad < pen_eps + 1e-4) query_pad = pen_eps + 1e-4;
+		if (query_pad < min_query_pad) query_pad = min_query_pad;
 		collision::Aabb3 query_box = ta.aabb().grow((float)query_pad);
 
-		mesh_b.bvh.@foreach_triangle(query_box; collision::TriangleVerts tb)
+		bool never = false;
+		mesh_b.bvh.@walk_leaves(query_box, &never; collision::BvhNode* leaf)
 		{
-			TriPairHit hit = tri_tri_pierce_test(ta, tb, pen_eps);
-			if (hit.touches)
+			for (uint k = 0; k < leaf.count; k++)
 			{
-				min_dist = 0.0;
-				if (hit.pierces)
+				collision::TriangleVerts tb = mesh_b.bvh.leaf_tri(leaf, k);
+				if (!tb.overlaps_aabb(query_box)) continue;
+
+				TriPairHit hit = tri_tri_pierce_test(ta, tb, pen_eps);
+				if (hit.touches)
 				{
-					penetrating = true;
-					if (hit.pierce_depth > max_pen) max_pen = hit.pierce_depth;
+					min_dist = 0.0;
+					if (hit.pierces)
+					{
+						penetrating = true;
+						if (hit.pierce_depth > max_pen) max_pen = hit.pierce_depth;
+					}
 				}
-			}
-			else if (min_dist > 0.0)
-			{
-				double d = tri_tri_distance(ta, tb);
-				if (d < min_dist) min_dist = d;
+				else if (min_dist > 0.0)
+				{
+					double d = tri_tri_distance(ta, tb);
+					if (d < min_dist) min_dist = d;
+				}
+
+				if (valid_na)
+				{
+					sz tj = (sz)mesh_b.bvh.order[leaf.first + k];
+					TriMeta mb = metas_b[tj];
+					ZFightHit zf = tri_tri_zfight(a, n_a, ma.double_sided, tb, mb.double_sided, zfight_eps);
+					if (zf.hit
+						&& !zfight_occluded(zf.sample_pos, n_a, ma.double_sided || mb.double_sided, contact_eps, solid_bvh_a, solid_bvh_b))
+					{
+						zfight.record(zf, ma.mat != mb.mat);
+					}
+				}
 			}
 		};
 	}
@@ -743,17 +1049,17 @@ fn PairResult classify_pair(
 
 	if (penetrating)
 	{
-		return { .related = true, .kind = INTERSECTING, .distance = 0.0, .penetration = max_pen };
+		return { .related = true, .kind = INTERSECTING, .distance = 0.0, .penetration = max_pen, .zfight = zfight };
 	}
 	if (min_dist <= contact_eps)
 	{
-		return { .related = true, .kind = CONTACT, .distance = min_dist, .penetration = 0.0 };
+		return { .related = true, .kind = CONTACT, .distance = min_dist, .penetration = 0.0, .zfight = zfight };
 	}
 	if (min_dist <= near_gap_eps)
 	{
-		return { .related = true, .kind = NEAR_GAP, .distance = min_dist, .penetration = 0.0 };
+		return { .related = true, .kind = NEAR_GAP, .distance = min_dist, .penetration = 0.0, .zfight = zfight };
 	}
-	return {};
+	return { .zfight = zfight };
 }
 
 fn bool lint_loop_in_bounds(uint[] loop, sz vcount) @local @inline
@@ -765,13 +1071,15 @@ fn bool lint_loop_in_bounds(uint[] loop, sz vcount) @local @inline
 	return true;
 }
 
-// Build a world-space `collision::Mesh` directly from `PolyMesh` vertices (which are already in world space).
-fn collision::Mesh build_world_collision_mesh(PolyMesh* mesh, Allocator allocator) @local
+// Build a world-space `LintColMesh` with per-triangle face/material metadata for BVH & z-fighting checks.
+fn LintColMesh build_world_collision_mesh(Scene* scene, PolyMesh* mesh, Allocator allocator) @local
 {
-	collision::Mesh col;
-	col.init(allocator, mesh.verts.len(), mesh.tri_count());
+	LintColMesh out;
+	sz est_tris = mesh.tri_count();
+	out.col.init(allocator, mesh.verts.len(), est_tris);
+	out.meta.init(allocator, est_tris);
 
-	foreach (v : mesh.verts) col.vertices.push(kmath::vec3d_to_f(v));
+	foreach (v : mesh.verts) out.col.vertices.push(kmath::vec3d_to_f(v));
 
 	sz vcount = mesh.verts.len();
 	@pool()
@@ -788,6 +1096,12 @@ fn collision::Mesh build_world_collision_mesh(PolyMesh* mesh, Allocator allocato
 		{
 			Face f = mesh.faces[fi];
 			if (f.count < 3) continue;
+			MatId mid = (sz)f.material < scene.materials.len() ? f.material : (MatId)0;
+			TriMeta tm = {
+				.face_idx = fi,
+				.mat = mid,
+				.double_sided = scene.material_of(mid).double_sided,
+			};
 			uint[] loop = mesh.face_indices(fi);
 			if (!lint_loop_in_bounds(loop, vcount))
 			{
@@ -799,7 +1113,8 @@ fn collision::Mesh build_world_collision_mesh(PolyMesh* mesh, Allocator allocato
 					uint v2 = loop[k + 1];
 					if ((sz)v1 >= vcount || (sz)v2 >= vcount) continue;
 					if (v0 == v1 || v1 == v2 || v2 == v0) continue;
-					col.triangles.push({ v0, v1, v2 });
+					out.col.triangles.push({ v0, v1, v2 });
+					out.meta.push(tm);
 				}
 				continue;
 			}
@@ -810,14 +1125,15 @@ fn collision::Mesh build_world_collision_mesh(PolyMesh* mesh, Allocator allocato
 				uint v1 = loop[face_tris[ti][1]];
 				uint v2 = loop[face_tris[ti][2]];
 				if (v0 == v1 || v1 == v2 || v2 == v0) continue;
-				col.triangles.push({ v0, v1, v2 });
+				out.col.triangles.push({ v0, v1, v2 });
+				out.meta.push(tm);
 			}
 		}
 	};
 
-	if (col.vertices.len() > 0) col.aabb = col.get_aabb();
-	if (col.triangles.len() > 0) col.build_bvh();
-	return col;
+	if (out.col.vertices.len() > 0) out.col.aabb = out.col.get_aabb();
+	if (out.col.triangles.len() > 0) out.col.build_bvh();
+	return out;
 }
 
 fn double compute_uv_coverage(PolyMesh* mesh) @local => @pool()
@@ -1022,7 +1338,7 @@ fn void lint_collect_mesh(
 	bool[] scene_mat_used,
 	bool[] part_mat_used,
 	double* total_area,
-	List {collision::Mesh}* col_meshes,
+	List {LintColMesh}* col_meshes,
 	List {PolyMesh*}* part_meshes,
 	List {int}* part_domains,
 	int domain_id,
@@ -1079,11 +1395,11 @@ fn void lint_collect_mesh(
 	// Never build a BVH over non-finite coordinates.
 	if (inv.nan_verts == 0 && mesh_ptr.verts.len() > 0 && mesh_ptr.faces.len() > 0)
 	{
-		col_meshes.push(build_world_collision_mesh(mesh_ptr, mem));
+		col_meshes.push(build_world_collision_mesh(scene, mesh_ptr, mem));
 	}
 	else
 	{
-		collision::Mesh empty_col;
+		LintColMesh empty_col;
 		col_meshes.push(empty_col);
 	}
 }
@@ -1098,7 +1414,7 @@ fn void lint_collect_group(
 	bool[] scene_mat_used,
 	bool[] part_mat_used,
 	double* total_area,
-	List {collision::Mesh}* col_meshes,
+	List {LintColMesh}* col_meshes,
 	List {PolyMesh*}* part_meshes,
 	List {int}* part_domains,
 	int domain_id,
@@ -1183,11 +1499,13 @@ fn void lint_collect_group(
 // propagate ground support via BFS. Must run inside an active `@pool()`.
 fn void solve_assembly_support(
 	SceneLintReport* report,
-	List {collision::Mesh}* col_meshes,
+	List {LintColMesh}* col_meshes,
 	int[] part_domains,
 	double contact_eps,
 	double pen_eps,
 	double near_gap_eps,
+	double zfight_eps,
+	List {PairZFight}* pair_zfights,
 	sz[] domain_vis_count,
 	bool[] domain_any_grounded,
 	Allocator allocator
@@ -1211,8 +1529,13 @@ fn void solve_assembly_support(
 				&report.parts.get_ref(j).inv,
 				contact_eps,
 				pen_eps,
-				near_gap_eps
+				near_gap_eps,
+				zfight_eps
 			);
+			if (pr.zfight.pairs > 0)
+			{
+				pair_zfights.push({ .part_a_idx = i, .part_b_idx = j, .stats = pr.zfight });
+			}
 			if (!pr.related) continue;
 
 			report.relations.push({
@@ -1257,11 +1580,39 @@ fn void solve_assembly_support(
 	}
 }
 
-// Emit per-part topology, grounding, UV, triangle-density, and HDR emissive diagnostics.
+// Format a concise human-readable z-fighting diagnostic. Must run inside an active `@pool()`.
+fn String format_zfight_msg(String subject, ZFightStats st) @local
+{
+	if (st.diff_mat_pairs > 0)
+	{
+		return string::tformat(
+			"%s %d overlapping coplanar triangle pair(s) (%d cross-material, area=%.4gm^2, near (%.2f, %.2f, %.2f)) that may z-fight",
+			subject,
+			st.pairs,
+			st.diff_mat_pairs,
+			st.total_area,
+			st.sample_pos.x,
+			st.sample_pos.y,
+			st.sample_pos.z
+		);
+	}
+	return string::tformat(
+		"%s %d overlapping coplanar triangle pair(s) (area=%.4gm^2, near (%.2f, %.2f, %.2f)) that may z-fight",
+		subject,
+		st.pairs,
+		st.total_area,
+		st.sample_pos.x,
+		st.sample_pos.y,
+		st.sample_pos.z
+	);
+}
+
+// Emit per-part topology, grounding, UV, z-fighting, triangle-density, and HDR emissive diagnostics.
 // Must run inside an active `@pool()`.
 fn void emit_part_issues(
 	Scene* scene,
 	SceneLintReport* report,
+	List {LintColMesh}* col_meshes,
 	PolyMesh*[] part_meshes,
 	int[] part_domains,
 	sz[] domain_vis_count,
@@ -1269,6 +1620,7 @@ fn void emit_part_issues(
 	sz mat_slots,
 	double total_area,
 	double contact_eps,
+	double zfight_eps,
 	String part_filter
 ) @local
 {
@@ -1390,6 +1742,12 @@ fn void emit_part_issues(
 				push_issue(report, info.name, "", "dense_detail", "info", msg);
 			}
 		}
+		ZFightStats self_zf = detect_self_zfighting(col_meshes.get_ref(pidx), &info.inv, contact_eps, zfight_eps);
+		if (self_zf.pairs > 0)
+		{
+			String subj = string::tformat("Part '%s' has", info.name);
+			push_issue(report, info.name, "", "z_fighting", "warning", format_zfight_msg(subj, self_zf));
+		}
 		foreach (f : sp_mesh.faces)
 		{
 			if (f.count < 3) continue;
@@ -1410,6 +1768,7 @@ fn void emit_part_issues(
 // Must run inside an active `@pool()`.
 fn void emit_relation_issues(
 	SceneLintReport* report,
+	PairZFight[] pair_zfights,
 	String part_filter,
 	ContactsMode contacts_mode
 ) @local
@@ -1447,6 +1806,22 @@ fn void emit_relation_issues(
 				push_issue(report, rel.part_a, rel.part_b, "near_gap", "warning", msg);
 		}
 	}
+	foreach (&pzf : pair_zfights)
+	{
+		String name_a = report.parts[pzf.part_a_idx].name;
+		String name_b = report.parts[pzf.part_b_idx].name;
+		if (!lint_name_matches_filter(name_a, part_filter)
+			&& !lint_name_matches_filter(name_b, part_filter))
+		{
+			continue;
+		}
+		if (contacts_mode == CROSS_GROUP && is_intra_group_pair(name_a, name_b))
+		{
+			continue;
+		}
+		String subj = string::tformat("Parts '%s' and '%s' have", name_a, name_b);
+		push_issue(report, name_a, name_b, "z_fighting", "warning", format_zfight_msg(subj, pzf.stats));
+	}
 }
 
 <*
@@ -1475,8 +1850,9 @@ fn SceneLintReport lint_scene(
 	double pen_eps = opts.penetration_eps > 0.0 ? opts.penetration_eps : DEFAULT_PENETRATION_EPS;
 	double near_gap_eps = opts.near_gap_eps > 0.0 ? opts.near_gap_eps : DEFAULT_NEAR_GAP_EPS;
 	if (near_gap_eps < contact_eps) near_gap_eps = contact_eps;
+	double zfight_eps = opts.zfight_eps > 0.0 ? opts.zfight_eps : DEFAULT_ZFIGHT_EPS;
 
-	List {collision::Mesh} col_meshes;
+	List {LintColMesh} col_meshes;
 	col_meshes.init(mem, scene.parts.len());
 	defer
 	{
@@ -1627,6 +2003,8 @@ fn SceneLintReport lint_scene(
 
 		sz[] domain_vis_count = alloc::new_array(tmem, sz, (sz)next_domain);
 		bool[] domain_any_grounded = alloc::new_array(tmem, bool, (sz)next_domain);
+		List {PairZFight} pair_zfights;
+		pair_zfights.tinit();
 		solve_assembly_support(
 			&report,
 			&col_meshes,
@@ -1634,6 +2012,8 @@ fn SceneLintReport lint_scene(
 			contact_eps,
 			pen_eps,
 			near_gap_eps,
+			zfight_eps,
+			&pair_zfights,
 			domain_vis_count,
 			domain_any_grounded,
 			allocator
@@ -1641,6 +2021,7 @@ fn SceneLintReport lint_scene(
 		emit_part_issues(
 			scene,
 			&report,
+			&col_meshes,
 			part_meshes.array_view(),
 			part_domains.array_view(),
 			domain_vis_count,
@@ -1648,9 +2029,10 @@ fn SceneLintReport lint_scene(
 			mat_slots,
 			total_area,
 			contact_eps,
+			zfight_eps,
 			opts.part_name
 		);
-		emit_relation_issues(&report, opts.part_name, opts.contacts_mode);
+		emit_relation_issues(&report, pair_zfights.array_view(), opts.part_name, opts.contacts_mode);
 	};
 
 	return report;

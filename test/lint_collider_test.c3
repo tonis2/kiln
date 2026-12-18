@@ -1330,14 +1330,16 @@ fn void test_lint_contacts_mode_modular_groups()
 		scene.set_part("path_cobbles", make_grounded_box(1.0, 0.1, 1.0, dx: 0.0, dz: 4.0));
 		scene.set_part("plaza_cobbles", make_grounded_box(1.0, 0.1, 1.4, dx: 0.6, dz: 4.0));
 
-		// 1. ALL (default): reports both intra-group and cross-group intersecting issues.
+		// 1. ALL (default): reports both intra-group and cross-group intersecting issues
+		//    plus visible top-face z_fighting on the coplanar `path_cobbles` / `plaza_cobbles` slabs.
 		SceneLintReport rep_all = mesh::lint_scene(&scene, mesh::default_lint_options(), &tracker);
 		defer rep_all.free();
 		test::eq(rep_all.relations.len(), (sz)6);
-		test::eq(rep_all.issues.len(), (sz)3);
+		test::eq(rep_all.issues.len(), (sz)4);
 		test::eq(has_pair_issue(&rep_all, "cottage/door/frame", "cottage/door/panel", "intersecting"), true);
 		test::eq(has_pair_issue(&rep_all, "cottage/roof", "tree/canopy", "intersecting"), true);
 		test::eq(has_pair_issue(&rep_all, "path_cobbles", "plaza_cobbles", "intersecting"), true);
+		test::eq(has_pair_issue(&rep_all, "path_cobbles", "plaza_cobbles", "z_fighting"), true);
 
 		// 2. CROSS_GROUP: suppresses `cottage/door/frame` vs `cottage/door/panel` from issues,
 		//    keeps cross-group defects, retains full relations, and preserves intra-group support.
@@ -1346,10 +1348,11 @@ fn void test_lint_contacts_mode_modular_groups()
 		SceneLintReport rep_cg = mesh::lint_scene(&scene, opts_cg, &tracker);
 		defer rep_cg.free();
 		test::eq(rep_cg.relations.len(), (sz)6);
-		test::eq(rep_cg.issues.len(), (sz)2);
+		test::eq(rep_cg.issues.len(), (sz)3);
 		test::eq(has_pair_issue(&rep_cg, "cottage/door/frame", "cottage/door/panel", "intersecting"), false);
 		test::eq(has_pair_issue(&rep_cg, "cottage/roof", "tree/canopy", "intersecting"), true);
 		test::eq(has_pair_issue(&rep_cg, "path_cobbles", "plaza_cobbles", "intersecting"), true);
+		test::eq(has_pair_issue(&rep_cg, "path_cobbles", "plaza_cobbles", "z_fighting"), true);
 
 		bool found_chimney = false;
 		bool found_canopy = false;
@@ -1377,7 +1380,137 @@ fn void test_lint_contacts_mode_modular_groups()
 		SceneLintReport rep_sum = mesh::lint_scene(&scene, opts_sum, &tracker);
 		defer rep_sum.free();
 		test::eq(rep_sum.relations.len(), (sz)6);
-		test::eq(rep_sum.issues.len(), (sz)3);
+		test::eq(rep_sum.issues.len(), (sz)4);
+	};
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}
+
+fn void test_lint_z_fighting_intra_and_inter_part()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	mem::@scoped(&tracker)
+	{
+		// 1. Intra-part coplanar overlap (merged roof slab + front bargeboard sharing z=+0.5 with different materials).
+		{
+			mesh::Scene s;
+			s.init(&tracker);
+			defer s.free();
+			MatId tile_id = s.upsert_material({ .name = "tile", .base_color = { 0.7f, 0.3f, 0.2f, 1.0f }, .roughness = 0.7f });
+			MatId wood_id = s.upsert_material({ .name = "wood", .base_color = { 0.4f, 0.25f, 0.15f, 1.0f }, .roughness = 0.8f });
+
+			PolyMesh slab = mesh::prim_box(1.0, 0.2, 1.0, &tracker)!!;
+			defer slab.free();
+			mesh::op_ground(&slab);
+			mesh::op_move(&slab, 0.0, 1.0, 0.0);
+			slab.set_material(tile_id);
+
+			PolyMesh barge = mesh::prim_box(0.8, 0.16, 0.08, &tracker)!!;
+			defer barge.free();
+			mesh::op_ground(&barge);
+			mesh::op_move(&barge, 0.0, 1.02, 0.46); // front face at z = +0.50 (coplanar with slab!)
+			barge.set_material(wood_id);
+
+			PolyMesh merged = mesh::op_merge({ slab, barge }, &tracker);
+			s.set_part("dormer", merged);
+
+			SceneLintReport rep = mesh::lint_scene(&s, mesh::default_lint_options(), &tracker);
+			defer rep.free();
+			test::eq(has_issue(&rep, "dormer", "z_fighting"), true);
+
+			bool saw_cross_mat = false;
+			foreach (&iss : rep.issues)
+			{
+				if (iss.code == "z_fighting" && iss.message.contains("cross-material")) saw_cross_mat = true;
+			}
+			test::eq(saw_cross_mat, true);
+		}
+
+		// 2. Same bargeboard recessed by 2 cm behind slab front face (z=+0.48 vs z=+0.50): zero z_fighting.
+		{
+			mesh::Scene s;
+			s.init(&tracker);
+			defer s.free();
+
+			PolyMesh slab = mesh::prim_box(1.0, 0.2, 1.0, &tracker)!!;
+			defer slab.free();
+			mesh::op_ground(&slab);
+			mesh::op_move(&slab, 0.0, 1.0, 0.0);
+
+			PolyMesh barge = mesh::prim_box(0.8, 0.16, 0.08, &tracker)!!;
+			defer barge.free();
+			mesh::op_ground(&barge);
+			mesh::op_move(&barge, 0.0, 0.88, 0.44); // front at z=+0.48, tucked under slab
+
+			PolyMesh merged = mesh::op_merge({ slab, barge }, &tracker);
+			s.set_part("dormer_clean", merged);
+
+			SceneLintReport rep = mesh::lint_scene(&s, mesh::default_lint_options(), &tracker);
+			defer rep.free();
+			test::eq(has_issue(&rep, "dormer_clean", "z_fighting"), false);
+		}
+
+		// 3. Inter-part near-coplanar overlap (0.8 mm <= 1.5 mm) vs separated (4 mm > 1.5 mm) vs adjacent (zero area).
+		{
+			mesh::Scene s;
+			s.init(&tracker);
+			defer s.free();
+
+			PolyMesh wall = mesh::prim_box(2.0, 2.0, 0.2, &tracker)!!;
+			mesh::op_ground(&wall);
+			PolyMesh near_trim = mesh::prim_box(0.5, 0.5, 0.1, &tracker)!!;
+			mesh::op_ground(&near_trim);
+			mesh::op_move(&near_trim, 0.0, 0.5, 0.0508); // front at z = +0.1008 (0.8 mm proud of wall front z=+0.10)
+			PolyMesh far_trim = mesh::prim_box(0.5, 0.5, 0.1, &tracker)!!;
+			mesh::op_ground(&far_trim);
+			mesh::op_move(&far_trim, 0.6, 0.5, 0.054); // front at z = +0.104 (4 mm proud)
+			PolyMesh neighbor = mesh::prim_box(2.0, 2.0, 0.2, &tracker)!!;
+			mesh::op_ground(&neighbor);
+			mesh::op_move(&neighbor, 2.0, 0.0, 0.0); // coplanar front, adjacent edge only (zero overlap area)
+
+			s.set_part("wall", wall);
+			s.set_part("near_trim", near_trim);
+			s.set_part("far_trim", far_trim);
+			s.set_part("neighbor", neighbor);
+
+			SceneLintReport rep = mesh::lint_scene(&s, mesh::default_lint_options(), &tracker);
+			defer rep.free();
+			test::eq(has_pair_issue(&rep, "wall", "near_trim", "z_fighting"), true);
+			test::eq(has_pair_issue(&rep, "wall", "far_trim", "z_fighting"), false);
+			test::eq(has_pair_issue(&rep, "wall", "neighbor", "z_fighting"), false);
+		}
+
+		// 4. Opposite-facing flush contact on single-sided meshes does NOT z-fight,
+		//    while an open double-sided card flush on a visible top face DOES.
+		{
+			mesh::Scene s;
+			s.init(&tracker);
+			defer s.free();
+			MatId ds_id = s.upsert_material({ .name = "foliage", .base_color = { 0.3f, 0.6f, 0.2f, 1.0f }, .roughness = 0.8f, .double_sided = true });
+
+			PolyMesh a = mesh::prim_box(1.0, 1.0, 1.0, &tracker)!!;
+			mesh::op_ground(&a);
+			PolyMesh card;
+			card.init(&tracker);
+			// Downward-facing (-Y) double-sided quad flush on box top (y = 1.0), open air above.
+			card.add_vert({ -0.3, 1.0, -0.3 });
+			card.add_vert({  0.3, 1.0, -0.3 });
+			card.add_vert({  0.3, 1.0,  0.3 });
+			card.add_vert({ -0.3, 1.0,  0.3 });
+			card.add_face({ 0, 1, 2, 3 });
+			card.set_material(ds_id);
+
+			s.set_part("ds_bot", a);
+			s.set_part("ds_card", card);
+
+			SceneLintReport rep = mesh::lint_scene(&s, mesh::default_lint_options(), &tracker);
+			defer rep.free();
+			test::eq(has_pair_issue(&rep, "ds_bot", "ds_card", "z_fighting"), true);
+		}
 	};
 
 	test::eq(tracker.has_leaks(), false);

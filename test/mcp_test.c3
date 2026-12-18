@@ -581,10 +581,11 @@ fn void test_inspect_contacts_modes_and_summary()
 	test::eq(all_sum.get_int("cross_group_near_gap")!!, 1);
 	test::eq(all_data.get("contacts")!!.get_len(), (sz)7);
 	Object* all_lint = all_data.get("lint")!!;
-	test::eq(all_lint.get_len(), (sz)4);
+	test::eq(all_lint.get_len(), (sz)5);
 	test::eq(json_lint_has_pair(all_lint, "cottage/door/frame", "cottage/door/panel", "intersecting"), true);
 	test::eq(json_lint_has_pair(all_lint, "cottage/roof", "tree/canopy", "intersecting"), true);
 	test::eq(json_lint_has_pair(all_lint, "path_cobbles", "plaza_cobbles", "intersecting"), true);
+	test::eq(json_lint_has_pair(all_lint, "path_cobbles", "plaza_cobbles", "z_fighting"), true);
 	test::eq(json_lint_has_pair(all_lint, "plaza_cobbles", "curb", "near_gap"), true);
 
 	// 2. `contacts: "cross-group"` without `lint`: auto-enables lint, keeps summary counts,
@@ -612,10 +613,11 @@ fn void test_inspect_contacts_modes_and_summary()
 		test::eq(mesh::is_intra_group_pair(c.get_string("a")!!, c.get_string("b")!!), false);
 	}
 	Object* cg_lint = cg_data.get("lint")!!;
-	test::eq(cg_lint.get_len(), (sz)3);
+	test::eq(cg_lint.get_len(), (sz)4);
 	test::eq(json_lint_has_pair(cg_lint, "cottage/door/frame", "cottage/door/panel", "intersecting"), false);
 	test::eq(json_lint_has_pair(cg_lint, "cottage/roof", "tree/canopy", "intersecting"), true);
 	test::eq(json_lint_has_pair(cg_lint, "path_cobbles", "plaza_cobbles", "intersecting"), true);
+	test::eq(json_lint_has_pair(cg_lint, "path_cobbles", "plaza_cobbles", "z_fighting"), true);
 	test::eq(json_lint_has_pair(cg_lint, "plaza_cobbles", "curb", "near_gap"), true);
 
 	// 3. `contacts: "summary"` auto-enables lint, keeps `contacts_summary` & `lint`, and emits empty `contacts: []`.
@@ -629,7 +631,7 @@ fn void test_inspect_contacts_modes_and_summary()
 
 	test::eq(sum_data.get("contacts_summary")!!.get_int("total")!!, 7);
 	test::eq(sum_data.get("contacts")!!.get_len(), (sz)0);
-	test::eq(sum_data.get("lint")!!.get_len(), (sz)4);
+	test::eq(sum_data.get("lint")!!.get_len(), (sz)5);
 
 	// 4. Explicit `"lint": false` overrides auto-enable even when `contacts` is supplied.
 	Object* nolint_resp = rpc_call(
