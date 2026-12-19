@@ -1054,6 +1054,10 @@ fn void cull_collect_group_occluders(
 			case INSTANCES:
 				// Instanced children are excluded from peer contact culling: prototypes shouldn't cull world peers.
 				break;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }

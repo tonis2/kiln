@@ -105,10 +105,31 @@ fn bool is_group_overloaded_op(String name) @local
 		case "rot":
 		case "scale":
 		case "ground":
+		case "against":
 		case "array":
 		case "pattern_linear":
 		case "radial":
 		case "pattern_radial":
+		case "mat":
+		case "tag":
+		case "region":
+		case "uv_project":
+		case "uv_jitter":
+		case "collider":
+		case "paint_vcolor":
+			return true;
+		default:
+			return false;
+	}
+}
+
+fn bool is_scene_node_overloaded_op(String name) @local
+{
+	switch (name)
+	{
+		case "move":
+		case "rot":
+		case "scale":
 			return true;
 		default:
 			return false;
@@ -138,15 +159,18 @@ fn Value? EvalCtx.extract_mesh_sdf_or_group_target(
 	bool allow_sdf,
 	bool allow_group,
 	CallArg[]* rest_out,
-	bool allow_instances = false
+	bool allow_instances = false,
+	bool allow_scene_nodes = false
 )
 {
 	if (piped != null)
 	{
+		bool is_node = piped.kind == LIGHT || piped.kind == CAMERA || piped.kind == SOCKET;
 		bool ok = piped.kind == MESH
 			|| (allow_sdf && piped.kind == SDF)
 			|| (allow_group && piped.kind == GROUP)
-			|| (allow_instances && piped.kind == INSTANCES);
+			|| (allow_instances && piped.kind == INSTANCES)
+			|| (allow_scene_nodes && is_node);
 		if (!ok)
 		{
 			self.set_errorf(e.line, e.col, "'%s' cannot be applied to this target type", e.call.callee);
@@ -159,18 +183,59 @@ fn Value? EvalCtx.extract_mesh_sdf_or_group_target(
 	}
 	if (args.len == 0 || args[0].name.len > 0)
 	{
+		if ((e.call.callee == "tag" || e.call.callee == "region") && args.len > 0 && args[0].name.len > 0)
+		{
+			self.set_errorf(
+				e.line, e.col,
+				"'%s' requires a mesh as piped input or first argument (to select faces by tag, did you mean by_tag(\"name\")?)",
+				e.call.callee
+			);
+			return EVAL_ERROR~;
+		}
 		self.set_errorf(e.line, e.col, "'%s' requires a target as piped input or first argument", e.call.callee);
 		return EVAL_ERROR~;
 	}
 	Value target = self.eval_expr(prog, args[0].value)!;
+	bool is_node = target.kind == LIGHT || target.kind == CAMERA || target.kind == SOCKET;
 	bool ok = target.kind == MESH
 		|| (allow_sdf && target.kind == SDF)
 		|| (allow_group && target.kind == GROUP)
-		|| (allow_instances && target.kind == INSTANCES);
+		|| (allow_instances && target.kind == INSTANCES)
+		|| (allow_scene_nodes && is_node);
 	if (!ok)
 	{
+		if ((e.call.callee == "tag" || e.call.callee == "region") && target.kind == STRING)
+		{
+			@pool()
+			{
+				DString hint;
+				hint.tinit(64);
+				if (target.str.len > 0)
+				{
+					mesh::append_json_escaped_string(&hint, target.str);
+				}
+				else
+				{
+					hint.append_string(`"name"`);
+				}
+				target.free();
+				self.set_errorf(
+					args[0].line, args[0].col,
+					"'%s' first argument must be a mesh (to select faces by tag, did you mean by_tag(%s)?)",
+					e.call.callee, hint.str_view()
+				);
+			};
+			return EVAL_ERROR~;
+		}
 		target.free();
-		self.set_errorf(args[0].line, args[0].col, "'%s' first argument has unsupported target type", e.call.callee);
+		if (e.call.callee == "tag" || e.call.callee == "region")
+		{
+			self.set_errorf(args[0].line, args[0].col, "'%s' first argument must be a mesh", e.call.callee);
+		}
+		else
+		{
+			self.set_errorf(args[0].line, args[0].col, "'%s' first argument has unsupported target type", e.call.callee);
+		}
 		return EVAL_ERROR~;
 	}
 	*rest_out = args[1..];
@@ -232,6 +297,9 @@ fn Value? EvalCtx.eval_group_overloaded_op(&self, Program* prog, Expr e, Value* 
 			*target = {};
 			return out;
 
+		case "against":
+			return self.eval_op_against(prog, e, target, rest);
+
 		case "array":
 		case "pattern_linear":
 			return self.eval_op_array(prog, e, target, rest, target_hint);
@@ -240,8 +308,99 @@ fn Value? EvalCtx.eval_group_overloaded_op(&self, Program* prog, Expr e, Value* 
 		case "pattern_radial":
 			return self.eval_op_radial(prog, e, target, rest, target_hint);
 
+		case "mat":
+			return self.eval_group_mat(prog, e, target, rest);
+
+		case "tag":
+		case "region":
+			return self.eval_group_tag(prog, e, target, rest);
+
+		case "uv_project":
+			return self.eval_op_uv_project(prog, e, target, rest);
+
+		case "uv_jitter":
+			return self.eval_op_uv_jitter(prog, e, target, rest);
+
+		case "collider":
+			return self.eval_op_collider(prog, e, target, rest);
+
+		case "paint_vcolor":
+			return self.eval_op_paint_vcolor(prog, e, target, rest);
+
 		default:
 			self.set_errorf(e.line, e.col, "'%s' does not support groups", e.call.callee);
+			return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_scene_node_overloaded_op(&self, Program* prog, Expr e, Value* target, CallArg[] rest)
+{
+	switch (e.call.callee)
+	{
+		case "move":
+			Vec3d d = self.parse_vec3_args(prog, rest, e.line, e.col, "move", 0.0)!;
+			switch (target.kind)
+			{
+				case LIGHT:  target.light.translation += d;
+				case CAMERA: target.camera.translation += d;
+				case SOCKET: target.socket.translation += d;
+				default:     unreachable();
+			}
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "rot":
+			Vec3d r = self.parse_vec3_args(prog, rest, e.line, e.col, "rot", 0.0)!;
+			// Rotate translation around the parent origin to match `SceneGroup.rot`.
+			Vec4d q = kmath::quat_from_euler_deg(r);
+			switch (target.kind)
+			{
+				case LIGHT:
+					target.light.translation = kmath::quat_rotate_vec3d(q, target.light.translation);
+					target.light.rotation = kmath::quat_norm(kmath::quat_mul(q, target.light.rotation));
+				case CAMERA:
+					target.camera.translation = kmath::quat_rotate_vec3d(q, target.camera.translation);
+					target.camera.rotation = kmath::quat_norm(kmath::quat_mul(q, target.camera.rotation));
+				case SOCKET:
+					target.socket.translation = kmath::quat_rotate_vec3d(q, target.socket.translation);
+					target.socket.rotation = kmath::quat_norm(kmath::quat_mul(q, target.socket.rotation));
+				default:
+					unreachable();
+			}
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "scale":
+			if (target.kind != SOCKET)
+			{
+				self.set_error(e.line, e.col, "scale() is only supported on sockets (not lights or cameras)");
+				return EVAL_ERROR~;
+			}
+			Vec3d s = self.parse_scale_args(prog, rest, e.line, e.col)!;
+			if (!math::is_finite(s.x) || !math::is_finite(s.y) || !math::is_finite(s.z)
+				|| s.x == 0.0 || s.y == 0.0 || s.z == 0.0)
+			{
+				self.set_error(e.line, e.col, "scale() factors must be finite and non-zero");
+				return EVAL_ERROR~;
+			}
+			target.socket.translation = {
+				target.socket.translation.x * s.x,
+				target.socket.translation.y * s.y,
+				target.socket.translation.z * s.z,
+			};
+			target.socket.scale = {
+				target.socket.scale.x * s.x,
+				target.socket.scale.y * s.y,
+				target.socket.scale.z * s.z,
+			};
+			Value out = *target;
+			*target = {};
+			return out;
+
+		default:
+			self.set_errorf(e.line, e.col, "'%s' does not support lights, cameras, or sockets", e.call.callee);
 			return EVAL_ERROR~;
 	}
 }
@@ -358,15 +517,16 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 	bool allow_sdf = is_sdf_overloaded_op(name);
 	bool allow_group = is_group_overloaded_op(name);
 	bool allow_inst = is_instances_overloaded_op(name);
+	bool allow_nodes = is_scene_node_overloaded_op(name);
 	String target_hint = "";
 	if (piped == null && args.len > 0 && args[0].name.len == 0)
 	{
 		target_hint = derive_ident_hint(prog, args[0].value);
 	}
 	Value target;
-	if (allow_sdf || allow_group || allow_inst)
+	if (allow_sdf || allow_group || allow_inst || allow_nodes)
 	{
-		target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, allow_sdf, allow_group, &rest, allow_inst)!;
+		target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, allow_sdf, allow_group, &rest, allow_inst, allow_nodes)!;
 	}
 	else
 	{
@@ -385,6 +545,10 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 	if (target.kind == INSTANCES)
 	{
 		return self.eval_instances_overloaded_op(prog, e, &target, rest);
+	}
+	if (target.kind == LIGHT || target.kind == CAMERA || target.kind == SOCKET)
+	{
+		return self.eval_scene_node_overloaded_op(prog, e, &target, rest);
 	}
 
 	switch (name)
@@ -419,6 +583,9 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "on":
 			return self.eval_op_on(prog, e, &target, rest);
+
+		case "against":
+			return self.eval_op_against(prog, e, &target, rest);
 
 		case "ground":
 			double y = self.parse_ground_y_arg(prog, e, rest)!;
@@ -504,6 +671,12 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "crease":
 			return self.eval_op_crease(prog, e, &target, rest);
+
+		case "carve_curve":
+			return self.eval_op_carve_curve(prog, e, &target, rest);
+
+		case "paint_vcolor":
+			return self.eval_op_paint_vcolor(prog, e, &target, rest);
 
 		case "add":
 		case "union":
@@ -1808,6 +1981,45 @@ fn void? EvalCtx.add_group_child_value(
 			grp.add_instances(cname, inst);
 			return;
 
+		case LIGHT:
+			if (explicit_name && grp.has_child(hint))
+			{
+				self.set_errorf(line, col, "group(): duplicate child name '%s'", hint);
+				return EVAL_ERROR~;
+			}
+			String cname = explicit_name ? hint : make_unique_group_child_name(grp, hint, auto_idx);
+			mesh::SceneLight light = *val.light;
+			alloc::free(val.allocator, val.light);
+			*val = {};
+			grp.add_light(cname, light);
+			return;
+
+		case CAMERA:
+			if (explicit_name && grp.has_child(hint))
+			{
+				self.set_errorf(line, col, "group(): duplicate child name '%s'", hint);
+				return EVAL_ERROR~;
+			}
+			String cname = explicit_name ? hint : make_unique_group_child_name(grp, hint, auto_idx);
+			mesh::SceneCamera cam = *val.camera;
+			alloc::free(val.allocator, val.camera);
+			*val = {};
+			grp.add_camera(cname, cam);
+			return;
+
+		case SOCKET:
+			if (explicit_name && grp.has_child(hint))
+			{
+				self.set_errorf(line, col, "group(): duplicate child name '%s'", hint);
+				return EVAL_ERROR~;
+			}
+			String cname = explicit_name ? hint : make_unique_group_child_name(grp, hint, auto_idx);
+			mesh::SceneSocket sock = *val.socket;
+			alloc::free(val.allocator, val.socket);
+			*val = {};
+			grp.add_socket(cname, sock);
+			return;
+
 		case LIST:
 			if (val.elems == null) return;
 			foreach (i, &el : *val.elems)
@@ -1818,7 +2030,7 @@ fn void? EvalCtx.add_group_child_value(
 			return;
 
 		default:
-			self.set_error(line, col, "group() children must be meshes, groups, instance sets, or lists of them");
+			self.set_error(line, col, "group() children must be meshes, groups, instance sets, lights, cameras, sockets, or lists of them");
 			return EVAL_ERROR~;
 	}
 }
@@ -1921,7 +2133,7 @@ fn void? EvalCtx.append_extra_value_json(&self, Value* v, DString* out, sz line,
 fn Value? EvalCtx.eval_op_extras(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
 {
 	CallArg[] rest;
-	Value target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, false, true, &rest, allow_instances: true)!;
+	Value target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, false, true, &rest, allow_instances: true, allow_scene_nodes: true)!;
 	defer target.free();
 
 	if (rest.len == 0)
@@ -1936,6 +2148,9 @@ fn Value? EvalCtx.eval_op_extras(&self, Program* prog, Expr e, CallArg[] args, V
 		case MESH:      dst = &target.mesh.extras;
 		case GROUP:     dst = &target.group.extras;
 		case INSTANCES: dst = &target.inst_set.extras;
+		case LIGHT:     dst = &target.light.extras;
+		case CAMERA:    dst = &target.camera.extras;
+		case SOCKET:    dst = &target.socket.extras;
 		default:        unreachable();
 	}
 	foreach (arg : rest)
@@ -1987,19 +2202,880 @@ fn mesh::ColliderMode? EvalCtx.parse_collider_arg(&self, Program* prog, ExprId e
 	return EVAL_ERROR~;
 }
 
+fn void collect_group_meshes_xform(SceneGroup* grp, Mat4d parent_xform, List {PolyMesh}* out, Allocator allocator) @local
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.is_empty()) continue;
+				PolyMesh copy = c.mesh.clone(allocator);
+				copy.transform(cur);
+				out.push(copy);
+			case GROUP:
+				if (c.group != null)
+				{
+					collect_group_meshes_xform(c.group, cur, out, allocator);
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn void apply_group_collider_recursive(
+	SceneGroup* grp,
+	mesh::ColliderMode mode,
+	bool trigger,
+	bool only,
+	PolyMesh* proxy_or_null) @local
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				c.mesh.collider = mode;
+				c.mesh.collider_is_trigger = trigger;
+				c.mesh.collider_only = only;
+				if (proxy_or_null != null)
+				{
+					c.mesh.set_collider_proxy(proxy_or_null);
+				}
+				else
+				{
+					c.mesh.clear_collider_proxy();
+				}
+			case GROUP:
+				if (c.group != null)
+				{
+					apply_group_collider_recursive(c.group, mode, trigger, only, proxy_or_null);
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
 fn Value? EvalCtx.eval_op_collider(&self, Program* prog, Expr e, Value* target, CallArg[] args)
 {
-	if (args.len != 1)
+	if (args.len == 0)
 	{
-		self.set_error(e.line, e.col, "collider() expects 1 argument (mode='none'|'box'|'sphere'|'capsule'|'convex'|'quickhull'|'hull'|'mesh')");
+		self.set_error(e.line, e.col, "collider() expects a mode or proxy mesh/group (e.g. collider('convex', trigger=false, visual=true))");
 		return EVAL_ERROR~;
 	}
-	if (args[0].name.len > 0 && args[0].name != "mode")
+
+	bool has_mode = false;
+	mesh::ColliderMode mode = mesh::ColliderMode.CONVEX;
+	bool trigger = false;
+	bool visual = true;
+	bool has_proxy = false;
+	PolyMesh proxy_mesh;
+	proxy_mesh.init(self.ev.allocator);
+	defer proxy_mesh.free();
+
+	sz pos = 0;
+	foreach (arg : args)
 	{
-		self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'collider'", args[0].name);
+		if (arg.name == "mode")
+		{
+			mode = self.parse_collider_arg(prog, arg.value, arg.line, arg.col)!;
+			has_mode = true;
+			continue;
+		}
+		if (arg.name == "proxy")
+		{
+			Value pv = self.eval_expr(prog, arg.value)!;
+			defer pv.free();
+			if (pv.kind == MESH)
+			{
+				proxy_mesh.free();
+				proxy_mesh = pv.mesh.clone(self.ev.allocator);
+				has_proxy = true;
+			}
+			else if (pv.kind == GROUP)
+			{
+				List {PolyMesh} collected;
+				collected.init(self.ev.allocator);
+				defer
+				{
+					foreach (&cm : collected) cm.free();
+					collected.free();
+				}
+				collect_group_meshes_xform(pv.group, kmath::mat4d_identity(), &collected, self.ev.allocator);
+				proxy_mesh.free();
+				proxy_mesh = mesh::op_merge(collected.array_view(), self.ev.allocator);
+				has_proxy = true;
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "collider() proxy must be a mesh or group");
+				return EVAL_ERROR~;
+			}
+			continue;
+		}
+		if (arg.name == "trigger")
+		{
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			trigger = self.expect_bool(&v, arg.line, arg.col, "collider trigger")!;
+			continue;
+		}
+		if (arg.name == "visual")
+		{
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			visual = self.expect_bool(&v, arg.line, arg.col, "collider visual")!;
+			continue;
+		}
+		if (arg.name.len > 0)
+		{
+			self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'collider'", arg.name);
+			return EVAL_ERROR~;
+		}
+
+		if (pos > 0)
+		{
+			self.set_error(arg.line, arg.col, "collider() accepts at most 1 positional argument (mode or proxy mesh/group)");
+			return EVAL_ERROR~;
+		}
+		pos++;
+
+		Expr aexpr = *prog.expr(arg.value);
+		if (aexpr.kind == IDENT && !self.has_bound_ident(aexpr.name))
+		{
+			if (try parsed = mesh::parse_collider_mode(aexpr.name))
+			{
+				mode = parsed;
+				has_mode = true;
+				continue;
+			}
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (v.kind == STRING)
+		{
+			if (try parsed = mesh::parse_collider_mode(v.str))
+			{
+				mode = parsed;
+				has_mode = true;
+				continue;
+			}
+			self.set_errorf(
+				arg.line, arg.col,
+				"Unknown collider mode '%s' (expected 'none', 'box', 'sphere', 'capsule', 'convex', 'quickhull', 'hull', or 'mesh')",
+				v.str
+			);
+			return EVAL_ERROR~;
+		}
+		if (v.kind == MESH)
+		{
+			proxy_mesh.free();
+			proxy_mesh = v.mesh.clone(self.ev.allocator);
+			has_proxy = true;
+			continue;
+		}
+		if (v.kind == GROUP)
+		{
+			List {PolyMesh} collected;
+			collected.init(self.ev.allocator);
+			defer
+			{
+				foreach (&cm : collected) cm.free();
+				collected.free();
+			}
+			collect_group_meshes_xform(v.group, kmath::mat4d_identity(), &collected, self.ev.allocator);
+			proxy_mesh.free();
+			proxy_mesh = mesh::op_merge(collected.array_view(), self.ev.allocator);
+			has_proxy = true;
+			continue;
+		}
+		self.set_error(arg.line, arg.col, "collider() expects a mode string/identifier or a proxy mesh/group");
 		return EVAL_ERROR~;
 	}
-	target.mesh.collider = self.parse_collider_arg(prog, args[0].value, args[0].line, args[0].col)!;
+
+	if (!has_mode && !has_proxy)
+	{
+		self.set_error(e.line, e.col, "collider() requires a mode or proxy mesh/group");
+		return EVAL_ERROR~;
+	}
+
+	bool only = !visual;
+	PolyMesh* proxy_ptr = has_proxy ? &proxy_mesh : null;
+	if (target.kind == GROUP)
+	{
+		apply_group_collider_recursive(target.group, mode, trigger, only, proxy_ptr);
+	}
+	else
+	{
+		target.mesh.collider = mode;
+		target.mesh.collider_is_trigger = trigger;
+		target.mesh.collider_only = only;
+		if (proxy_ptr != null)
+		{
+			target.mesh.set_collider_proxy(proxy_ptr);
+		}
+		else
+		{
+			target.mesh.clear_collider_proxy();
+		}
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_group_mat(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	if (args.len == 0)
+	{
+		self.set_error(e.line, e.col, "mat() requires a material, material name, or PBR keyword properties");
+		return EVAL_ERROR~;
+	}
+
+	bool has_faces = false;
+	FaceSelector faces_sel;
+	CallArg[] mat_args = alloc::new_array(tmem, CallArg, args.len);
+	sz n_mat = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "faces")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			has_faces = true;
+			continue;
+		}
+		mat_args[n_mat++] = arg;
+	}
+
+	// Probe `eval_op_mat` once on a single triangle so args and inline Tex-Pipes are only evaluated once.
+	PolyMesh probe;
+	probe.init(self.ev.allocator);
+	uint v0 = probe.add_vert({ 0.0, 0.0, 0.0 });
+	uint v1 = probe.add_vert({ 1.0, 0.0, 0.0 });
+	uint v2 = probe.add_vert({ 0.0, 0.0, 1.0 });
+	uint[3] tri = { v0, v1, v2 };
+	probe.add_face(tri[..]);
+	Value probe_val = val_mesh(probe, self.ev.allocator);
+	Value resolved = self.eval_op_mat(prog, e, &probe_val, mat_args[:n_mat])!;
+	defer resolved.free();
+	MatId mat_id = resolved.mesh.faces[0].material;
+
+	apply_group_material_recursive(target.group, has_faces, faces_sel, mat_id);
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn void apply_group_tag_recursive(SceneGroup* grp, FaceSelector faces_sel, String tag_name) @local
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				mesh::op_set_faces_tag(&c.mesh, faces_sel, tag_name);
+			case GROUP:
+				if (c.group != null) apply_group_tag_recursive(c.group, faces_sel, tag_name);
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn Value? EvalCtx.eval_group_tag(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	String op_name = e.call.callee;
+	Value name_val;
+	defer name_val.free();
+	bool has_name = false;
+	FaceSelector faces_sel = { .kind = ALL };
+	String[*] pos_names = { "name", "faces" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], op_name)!;
+		if (key == "faces" || key == "sel")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "name": case "tag": case "region":
+				if (v.kind != STRING)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() region tag name must be a string", op_name);
+					return EVAL_ERROR~;
+				}
+				name_val.free();
+				name_val = v;
+				v = {};
+				has_name = true;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, op_name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_name)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires a region tag name string", op_name);
+		return EVAL_ERROR~;
+	}
+
+	apply_group_tag_recursive(target.group, faces_sel, name_val.str);
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn mesh::Side? parse_side_string(String s) @local => @pool()
+{
+	switch (s.to_lower_tcopy())
+	{
+		case "front":  case "+z": return mesh::Side.FRONT;
+		case "back":   case "-z": return mesh::Side.BACK;
+		case "right":  case "+x": return mesh::Side.RIGHT;
+		case "left":   case "-x": return mesh::Side.LEFT;
+		case "top":    case "+y": return mesh::Side.TOP;
+		case "bottom": case "-y": return mesh::Side.BOTTOM;
+		default:                  return EVAL_ERROR~;
+	}
+}
+
+fn mesh::Side? EvalCtx.parse_side_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try s = parse_side_string(arg.name)) return s;
+	}
+	if (arg.kind == UNARY && arg.unary.op == NEG)
+	{
+		Expr inner = *prog.expr(arg.unary.operand);
+		if (inner.kind == IDENT && !self.has_bound_ident(inner.name) && is_axis_ident_name(inner.name))
+		{
+			char[2] signed_axis = { '-', inner.name[0] };
+			if (try s = parse_side_string((String)signed_axis[..])) return s;
+		}
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (try s = parse_side_string(v.str)) return s;
+		self.set_errorf(line, col, "Unknown side '%s' (expected front, back, right, left, top, bottom, or ±x/±y/±z)", v.str);
+		return EVAL_ERROR~;
+	}
+	self.set_error(line, col, "against() side must be front, back, right, left, top, bottom, or ±x/±y/±z");
+	return EVAL_ERROR~;
+}
+
+fn Vec3d compute_against_delta(
+	Aabb3d box,
+	Vec3d target_min,
+	Vec3d target_max,
+	mesh::Side side,
+	double gap,
+	double embed,
+	bool has_at,
+	Vec2d at) @local
+{
+	double offset = gap - embed;
+	Vec3d tc = (target_min + target_max) * 0.5;
+	Vec3d mc = box.center();
+	double dx = 0.0;
+	double dy = 0.0;
+	double dz = 0.0;
+
+	switch (side)
+	{
+		case FRONT:
+			dz = (target_max.z + offset) - box.min.z;
+			if (has_at)
+			{
+				dx = (tc.x + at.x) - mc.x;
+				dy = (tc.y + at.y) - mc.y;
+			}
+		case BACK:
+			dz = (target_min.z - offset) - box.max.z;
+			if (has_at)
+			{
+				dx = (tc.x + at.x) - mc.x;
+				dy = (tc.y + at.y) - mc.y;
+			}
+		case RIGHT:
+			dx = (target_max.x + offset) - box.min.x;
+			if (has_at)
+			{
+				dz = (tc.z + at.x) - mc.z;
+				dy = (tc.y + at.y) - mc.y;
+			}
+		case LEFT:
+			dx = (target_min.x - offset) - box.max.x;
+			if (has_at)
+			{
+				dz = (tc.z + at.x) - mc.z;
+				dy = (tc.y + at.y) - mc.y;
+			}
+		case TOP:
+			dy = (target_max.y + offset) - box.min.y;
+			if (has_at)
+			{
+				dx = (tc.x + at.x) - mc.x;
+				dz = (tc.z + at.y) - mc.z;
+			}
+		case BOTTOM:
+			dy = (target_min.y - offset) - box.max.y;
+			if (has_at)
+			{
+				dx = (tc.x + at.x) - mc.x;
+				dz = (tc.z + at.y) - mc.z;
+			}
+	}
+	return { dx, dy, dz };
+}
+
+fn Value? EvalCtx.eval_op_against(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Value ref_val;
+	defer ref_val.free();
+	bool has_ref = false;
+	mesh::Side side = mesh::Side.FRONT;
+	bool has_at = false;
+	Vec2d at = { 0.0, 0.0 };
+	double embed = 0.0;
+	double gap = 0.0;
+	String[*] pos_names = { "target", "side", "at", "embed", "gap" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "against")!;
+		if (key == "side")
+		{
+			side = self.parse_side_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "target":
+				ref_val.free();
+				ref_val = v;
+				v = {};
+				has_ref = true;
+			case "at":
+				at = self.expect_vec2(&v, arg.line, arg.col, "against at")!;
+				has_at = true;
+			case "embed":
+				embed = self.expect_num(&v, arg.line, arg.col, "against embed")!;
+			case "gap":
+				gap = self.expect_num(&v, arg.line, arg.col, "against gap")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'against'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_ref)
+	{
+		self.set_error(e.line, e.col, "against() requires a target mesh, group, or part/group name");
+		return EVAL_ERROR~;
+	}
+
+	Aabb3d tbox;
+	if (ref_val.kind == MESH)
+	{
+		tbox = ref_val.mesh.aabb();
+	}
+	else if (ref_val.kind == GROUP)
+	{
+		tbox = ref_val.group.aabb(kmath::mat4d_identity(), &self.ev.scene);
+	}
+	else if (ref_val.kind == STRING)
+	{
+		if (try part = self.ev.scene.find_part(ref_val.str))
+		{
+			tbox = part.mesh.aabb();
+		}
+		else if (try grp = self.ev.scene.find_group(ref_val.str))
+		{
+			tbox = grp.group.aabb(kmath::mat4d_identity(), &self.ev.scene);
+		}
+		else
+		{
+			self.set_errorf(e.line, e.col, "against(): target part or group '%s' not found in scene", ref_val.str);
+			return EVAL_ERROR~;
+		}
+	}
+	else
+	{
+		self.set_error(e.line, e.col, "against() target must be a mesh, group, or part/group name string");
+		return EVAL_ERROR~;
+	}
+
+	if (!tbox.valid)
+	{
+		self.set_error(e.line, e.col, "against() target has no geometry");
+		return EVAL_ERROR~;
+	}
+
+	if (target.kind == GROUP)
+	{
+		Aabb3d gbox = target.group.aabb(kmath::mat4d_identity(), &self.ev.scene);
+		if (gbox.valid)
+		{
+			Vec3d d = compute_against_delta(gbox, tbox.min, tbox.max, side, gap, embed, has_at, at);
+			if (d.x != 0.0 || d.y != 0.0 || d.z != 0.0) target.group.move(d.x, d.y, d.z);
+		}
+	}
+	else
+	{
+		mesh::op_against(target.mesh, tbox.min, tbox.max, side, gap, embed, has_at, at);
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_op_carve_curve(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	List {Vec3d} path_pts;
+	path_pts.tinit();
+	bool has_path = false;
+	double width = 2.0;
+	double depth = 0.0;
+	double falloff = 1.5;
+	bool flatten = true;
+	bool has_target_y = false;
+	double target_y = 0.0;
+	double bank = 0.0;
+	String[*] pos_names = { "path", "width", "depth", "falloff", "flatten", "target_y", "bank" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "carve_curve")!;
+		switch (key)
+		{
+			case "path":
+				path_pts.clear();
+				self.extract_curve_points(&v, arg.line, arg.col, "carve_curve path", &path_pts)!;
+				has_path = true;
+			case "width":
+				width = self.expect_num(&v, arg.line, arg.col, "carve_curve width")!;
+			case "depth":
+				depth = self.expect_num(&v, arg.line, arg.col, "carve_curve depth")!;
+			case "falloff":
+				falloff = self.expect_num(&v, arg.line, arg.col, "carve_curve falloff")!;
+			case "flatten":
+				flatten = self.expect_bool(&v, arg.line, arg.col, "carve_curve flatten")!;
+			case "target_y":
+				target_y = self.expect_num(&v, arg.line, arg.col, "carve_curve target_y")!;
+				has_target_y = true;
+			case "bank":
+				bank = self.expect_num(&v, arg.line, arg.col, "carve_curve bank")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'carve_curve'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_path || path_pts.len() == 0)
+	{
+		self.set_error(e.line, e.col, "carve_curve() requires a non-empty path list or curve");
+		return EVAL_ERROR~;
+	}
+	mesh::op_carve_curve(target.mesh, path_pts.array_view(), width, depth, falloff, flatten, has_target_y, target_y, bank);
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn mesh::VColorChannel? EvalCtx.parse_vcolor_channel_arg(&self, Program* prog, ExprId eid, sz line, sz col) => @pool()
+{
+	DString word;
+	word.tinit(16);
+	self.parse_enum_word_arg(prog, eid, line, col, "paint_vcolor channel", &word)!;
+	switch (word.str_view().to_lower_tcopy())
+	{
+		case "r":    return mesh::VColorChannel.R;
+		case "g":    return mesh::VColorChannel.G;
+		case "b":    return mesh::VColorChannel.B;
+		case "a":    return mesh::VColorChannel.A;
+		case "rgba": return mesh::VColorChannel.RGBA;
+		default:
+			self.set_error(line, col, "paint_vcolor() channel must be one of: r, g, b, a, rgba");
+			return EVAL_ERROR~;
+	}
+}
+
+fn mesh::VColorSource? EvalCtx.parse_vcolor_source_arg(&self, Program* prog, ExprId eid, sz line, sz col) => @pool()
+{
+	DString word;
+	word.tinit(16);
+	self.parse_enum_word_arg(prog, eid, line, col, "paint_vcolor by", &word)!;
+	switch (word.str_view().to_lower_tcopy())
+	{
+		case "slope":    return mesh::VColorSource.SLOPE;
+		case "height":   return mesh::VColorSource.HEIGHT;
+		case "curve":    return mesh::VColorSource.CURVE;
+		case "noise":    return mesh::VColorSource.NOISE;
+		case "tag":      return mesh::VColorSource.TAG;
+		case "ao":       return mesh::VColorSource.AO;
+		case "constant": return mesh::VColorSource.CONSTANT;
+		default:
+			self.set_error(line, col, "paint_vcolor() by must be one of: slope, height, curve, noise, tag, ao, constant");
+			return EVAL_ERROR~;
+	}
+}
+
+fn mesh::VColorBlend? EvalCtx.parse_vcolor_blend_arg(&self, Program* prog, ExprId eid, sz line, sz col) => @pool()
+{
+	DString word;
+	word.tinit(16);
+	self.parse_enum_word_arg(prog, eid, line, col, "paint_vcolor blend", &word)!;
+	switch (word.str_view().to_lower_tcopy())
+	{
+		case "replace": return mesh::VColorBlend.REPLACE;
+		case "max":     return mesh::VColorBlend.MAX;
+		case "add":     return mesh::VColorBlend.ADD;
+		case "mul":     return mesh::VColorBlend.MUL;
+		default:
+			self.set_error(line, col, "paint_vcolor() blend must be one of: replace, max, add, mul");
+			return EVAL_ERROR~;
+	}
+}
+
+fn void apply_paint_vcolor_to_mesh(
+	PolyMesh* m,
+	mesh::PaintVColorOpts opts,
+	bool has_tag,
+	String tag_str,
+	bool has_faces,
+	FaceSelector faces_sel) @local => @pool()
+{
+	if (m.is_empty()) return;
+
+	bool[] mask = {};
+	if (has_faces)
+	{
+		mask = alloc::new_array(tmem, bool, m.faces.len());
+		List {sz} sel_ids = mesh::select_faces(m, faces_sel, tmem);
+		foreach (fi : sel_ids)
+		{
+			if (fi < mask.len) mask[fi] = true;
+		}
+	}
+
+	opts.tag_region_id = 0;
+	if (opts.source == TAG && has_tag)
+	{
+		RegionId rid = m.find_region(tag_str);
+		if (rid != 0)
+		{
+			opts.tag_region_id = rid;
+		}
+		else
+		{
+			// Pass an explicit mask (even if all-false) so `op_paint_vcolor` never falls back to `faces`.
+			bool[] tag_mask = alloc::new_array(tmem, bool, m.faces.len());
+			if (try tag_sel = mesh::make_tag_selector(tag_str))
+			{
+				List {sz} tag_ids = mesh::select_faces(m, tag_sel, tmem);
+				foreach (fi : tag_ids)
+				{
+					if (fi < tag_mask.len && (!has_faces || mask[fi])) tag_mask[fi] = true;
+				}
+			}
+			mask = tag_mask;
+		}
+	}
+
+	mesh::op_paint_vcolor(m, opts, mask);
+}
+
+fn void apply_paint_vcolor_to_group(
+	SceneGroup* grp,
+	mesh::PaintVColorOpts opts,
+	bool has_tag,
+	String tag_str,
+	bool has_faces,
+	FaceSelector faces_sel) @local
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				apply_paint_vcolor_to_mesh(&c.mesh, opts, has_tag, tag_str, has_faces, faces_sel);
+			case GROUP:
+				if (c.group != null)
+				{
+					apply_paint_vcolor_to_group(c.group, opts, has_tag, tag_str, has_faces, faces_sel);
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn Value? EvalCtx.eval_op_paint_vcolor(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	List {Vec3d} path_pts;
+	path_pts.tinit();
+	mesh::PaintVColorOpts opts = {
+		.channel = mesh::VColorChannel.R,
+		.source = mesh::VColorSource.SLOPE,
+		.blend = mesh::VColorBlend.REPLACE,
+		.strength = 1.0,
+		.invert = false,
+		.blur = 0,
+		.min_deg = 0.0,
+		.max_deg = 90.0,
+		.min_y = 0.0,
+		.max_y = 1.0,
+		.width = 1.0,
+		.falloff = 1.0,
+		.curve_3d = false,
+		.freq = 1.0,
+		.octaves = 4,
+		.seed = 0,
+		.lo = 0.0,
+		.hi = 1.0,
+		.radius = 1.0,
+		.value = 1.0f,
+		.color = { 1.0f, 1.0f, 1.0f, 1.0f },
+	};
+	bool has_tag = false;
+	String tag_str = "";
+	bool has_faces = false;
+	FaceSelector faces_sel;
+	String[*] pos_names = { "channel", "by" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "paint_vcolor")!;
+		switch (key)
+		{
+			case "channel":
+				opts.channel = self.parse_vcolor_channel_arg(prog, arg.value, arg.line, arg.col)!;
+				continue;
+			case "by": case "source":
+				opts.source = self.parse_vcolor_source_arg(prog, arg.value, arg.line, arg.col)!;
+				continue;
+			case "blend":
+				opts.blend = self.parse_vcolor_blend_arg(prog, arg.value, arg.line, arg.col)!;
+				continue;
+			case "faces": case "sel":
+				faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+				has_faces = true;
+				continue;
+			default:
+				break;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "strength":
+				double s = self.expect_num(&v, arg.line, arg.col, "paint_vcolor strength")!;
+				if (s < 0.0)
+				{
+					self.set_error(arg.line, arg.col, "paint_vcolor() strength must be >= 0");
+					return EVAL_ERROR~;
+				}
+				opts.strength = s;
+			case "invert":
+				opts.invert = self.expect_bool(&v, arg.line, arg.col, "paint_vcolor invert")!;
+			case "blur":
+				opts.blur = self.expect_int(&v, arg.line, arg.col, "paint_vcolor blur")!;
+			case "min_deg":
+				opts.min_deg = self.expect_num(&v, arg.line, arg.col, "paint_vcolor min_deg")!;
+			case "max_deg":
+				opts.max_deg = self.expect_num(&v, arg.line, arg.col, "paint_vcolor max_deg")!;
+			case "min_y":
+				opts.min_y = self.expect_num(&v, arg.line, arg.col, "paint_vcolor min_y")!;
+			case "max_y":
+				opts.max_y = self.expect_num(&v, arg.line, arg.col, "paint_vcolor max_y")!;
+			case "path":
+				path_pts.clear();
+				self.extract_curve_points(&v, arg.line, arg.col, "paint_vcolor path", &path_pts)!;
+			case "width":
+				opts.width = self.expect_num(&v, arg.line, arg.col, "paint_vcolor width")!;
+			case "falloff":
+				opts.falloff = self.expect_num(&v, arg.line, arg.col, "paint_vcolor falloff")!;
+			case "curve_3d":
+				opts.curve_3d = self.expect_bool(&v, arg.line, arg.col, "paint_vcolor curve_3d")!;
+			case "freq":
+				opts.freq = self.expect_num(&v, arg.line, arg.col, "paint_vcolor freq")!;
+			case "octaves":
+				opts.octaves = self.expect_int(&v, arg.line, arg.col, "paint_vcolor octaves")!;
+			case "seed":
+				long sv = self.expect_long(&v, arg.line, arg.col, "paint_vcolor seed")!;
+				opts.seed = (uint)((ulong)sv ^ ((ulong)sv >> 32));
+			case "lo":
+				opts.lo = self.expect_num(&v, arg.line, arg.col, "paint_vcolor lo")!;
+			case "hi":
+				opts.hi = self.expect_num(&v, arg.line, arg.col, "paint_vcolor hi")!;
+			case "tag":
+				if (v.kind != STRING || v.str.len == 0)
+				{
+					self.set_error(arg.line, arg.col, "paint_vcolor() tag must be a non-empty string");
+					return EVAL_ERROR~;
+				}
+				tag_str = v.str.tcopy();
+				has_tag = true;
+			case "radius":
+				opts.radius = self.expect_num(&v, arg.line, arg.col, "paint_vcolor radius")!;
+			case "value":
+				opts.value = (float)self.expect_num(&v, arg.line, arg.col, "paint_vcolor value")!;
+			case "color":
+				opts.color = self.expect_color(&v, arg.line, arg.col, "paint_vcolor color")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'paint_vcolor'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	opts.path = path_pts.array_view();
+	if (target.kind == GROUP)
+	{
+		apply_paint_vcolor_to_group(target.group, opts, has_tag, tag_str, has_faces, faces_sel);
+	}
+	else
+	{
+		apply_paint_vcolor_to_mesh(target.mesh, opts, has_tag, tag_str, has_faces, faces_sel);
+	}
+
 	Value out = *target;
 	*target = {};
 	return out;
@@ -3783,11 +4859,39 @@ fn UvProjection? EvalCtx.parse_uv_proj_arg(&self, Program* prog, ExprId eid, sz 
 	if (v.kind == STRING)
 	{
 		if (try proj = mesh::parse_uv_projection(v.str)) return proj;
-		self.set_errorf(line, col, "Unknown uv_project mode '%s' (expected 'box', 'planar', or 'cylindrical')", v.str);
+		self.set_errorf(line, col, "Unknown uv_project mode '%s' (expected 'box', 'planar', 'cylindrical', or 'slope')", v.str);
 		return EVAL_ERROR~;
 	}
-	self.set_error(line, col, "uv_project() mode must be 'box', 'planar', or 'cylindrical'");
+	self.set_error(line, col, "uv_project() mode must be 'box', 'planar', 'cylindrical', or 'slope'");
 	return EVAL_ERROR~;
+}
+
+fn void? apply_group_uv_project_recursive(
+	SceneGroup* grp,
+	UvProjection proj,
+	double scale,
+	Axis axis,
+	bool flip_v,
+	Vec2d offset) @local
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				mesh::op_uv_project(&c.mesh, proj, scale, axis, flip_v, offset)!;
+			case GROUP:
+				if (c.group != null)
+				{
+					apply_group_uv_project_recursive(c.group, proj, scale, axis, flip_v, offset)!;
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
 }
 
 fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -3854,7 +4958,15 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 		}
 	}
 
-	if (catch mesh::op_uv_project(target.mesh, proj, scale, axis, flip_v, offset))
+	if (target.kind == GROUP)
+	{
+		if (catch apply_group_uv_project_recursive(target.group, proj, scale, axis, flip_v, offset))
+		{
+			self.set_error(e.line, e.col, "uv_project() requires finite scale > 0 and finite offset");
+			return EVAL_ERROR~;
+		}
+	}
+	else if (catch mesh::op_uv_project(target.mesh, proj, scale, axis, flip_v, offset))
 	{
 		self.set_error(e.line, e.col, "uv_project() requires finite scale > 0 and finite offset");
 		return EVAL_ERROR~;
@@ -3863,6 +4975,49 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 	Value out = *target;
 	*target = {};
 	return out;
+}
+
+fn void? apply_group_uv_jitter_recursive(
+	SceneGroup* grp,
+	double offset,
+	double rot_deg,
+	double rot_step_deg,
+	double scale_var,
+	uint seed,
+	bool flip_u,
+	bool flip_v,
+	FaceSelector* sel) @local
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				mesh::op_uv_jitter(
+					&c.mesh,
+					offset: offset,
+					rot_deg: rot_deg,
+					rot_step_deg: rot_step_deg,
+					scale_var: scale_var,
+					seed: seed,
+					flip_u: flip_u,
+					flip_v: flip_v,
+					sel: sel
+				)!;
+			case GROUP:
+				if (c.group != null)
+				{
+					apply_group_uv_jitter_recursive(
+						c.group, offset, rot_deg, rot_step_deg, scale_var, seed, flip_u, flip_v, sel
+					)!;
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
 }
 
 fn Value? EvalCtx.eval_op_uv_jitter(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -3933,7 +5088,25 @@ fn Value? EvalCtx.eval_op_uv_jitter(&self, Program* prog, Expr e, Value* target,
 	bool eff_flip_u = has_flip_u ? flip_u : flip_all;
 	bool eff_flip_v = has_flip_v ? flip_v : flip_all;
 
-	if (catch err = mesh::op_uv_jitter(
+	if (target.kind == GROUP)
+	{
+		if (catch err = apply_group_uv_jitter_recursive(
+			target.group,
+			offset, rot_deg, rot_step_deg, scale_var, seed, eff_flip_u, eff_flip_v,
+			has_faces ? &faces_sel : null))
+		{
+			if (err == mesh::UV_MISSING)
+			{
+				self.set_error(e.line, e.col, "uv_jitter() requires UVs; run unwrap() or uv_project() first");
+			}
+			else
+			{
+				self.set_error(e.line, e.col, "uv_jitter() requires finite offset >= 0, rot >= 0, rot_step >= 0, and scale in [0, 1)");
+			}
+			return EVAL_ERROR~;
+		}
+	}
+	else if (catch err = mesh::op_uv_jitter(
 		target.mesh,
 		offset: offset,
 		rot_deg: rot_deg,

@@ -124,6 +124,9 @@ struct GlbExportStats
 	sz instances;        // logical GPU instance placements emitted across EXT_mesh_gpu_instancing nodes
 	sz colliders;        // KHR_physics_rigid_bodies colliders emitted
 	sz collider_meshes;  // collision-only glTF hull meshes emitted
+	sz lights;           // KHR_lights_punctual light nodes emitted
+	sz cameras;          // glTF perspective camera nodes emitted
+	sz sockets;          // empty attachment socket nodes emitted
 	sz animations;       // glTF animation clips emitted
 	sz bytes;            // `.glb` file size written to disk in bytes
 }
@@ -320,6 +323,7 @@ struct EmittedProtoLeaf @private
 	List {QuantizeTransform} lod_qts;
 	Vec3d pivot;
 	ColliderMode collider;
+	bool collider_is_trigger;
 	NodeExtras extras;
 	bool has_collider_tri;
 	TriMesh collider_tri;
@@ -460,6 +464,10 @@ fn void scan_inst_bindings_rec(
 				{
 					ctx.tracker.anim_nodes[child_path] = true;
 				}
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }
@@ -2015,6 +2023,7 @@ fn void emit_primitive_bucket(
 	sz[] bucket_tris,
 	bool has_uvs,
 	bool has_tangents,
+	bool has_colors,
 	uint[] remap,
 	uint[] seen,
 	uint tag,
@@ -2029,6 +2038,8 @@ fn void emit_primitive_bucket(
 	if (has_uvs) prim_uv.tinit();
 	List {Vec4} prim_tan;
 	if (has_tangents) prim_tan.tinit();
+	List {Vec4} prim_col;
+	if (has_colors) prim_col.tinit();
 	List {uint} prim_idx;
 	prim_idx.tinit(bucket_tris.len * 3);
 
@@ -2055,11 +2066,12 @@ fn void emit_primitive_bucket(
 			prim_norm.push(tri.normals[src]);
 			if (has_uvs) prim_uv.push(tri.uvs[src]);
 			if (has_tangents) prim_tan.push(tri.tangents[src]);
+			if (has_colors) prim_col.push(tri.colors[src]);
 		}
 		prim_idx.push(dst);
 	}
 
-	WriteAttribute[4] attrs;
+	WriteAttribute[5] attrs;
 	sz attr_count = append_base_prim_attrs(
 		ctx.builder,
 		attrs[..],
@@ -2074,6 +2086,10 @@ fn void emit_primitive_bucket(
 			? add_quantized_tangents(ctx.builder, prim_tan.array_view())
 			: ctx.builder.add_vec4(prim_tan.array_view());
 		attrs[attr_count++] = { .name = "TANGENT", .accessor = tan_acc };
+	}
+	if (has_colors)
+	{
+		attrs[attr_count++] = { .name = "COLOR_0", .accessor = add_vertex_colors(ctx.builder, prim_col.array_view()) };
 	}
 
 	uint idx_acc = ctx.builder.add_indices(prim_idx.array_view());
@@ -2144,6 +2160,7 @@ fn sz? emit_tri_primitives(
 
 	bool has_uvs = tri.uvs.len() == vert_count;
 	bool has_tangents = tri.tangents.len() == vert_count;
+	bool has_colors = tri.colors.len() == vert_count && vert_count > 0;
 
 	// Discover material buckets in first-seen order and count triangles per bucket.
 	List {MatId} prim_mats;
@@ -2193,7 +2210,7 @@ fn sz? emit_tri_primitives(
 	bool[] is_batchable = {};
 	sz batchable_count = 0;
 	sz first_batchable = -1;
-	if (ctx.opts.batch_flat && bucket_count >= 2)
+	if (ctx.opts.batch_flat && bucket_count >= 2 && tri.colors.len() == 0)
 	{
 		is_batchable = alloc::new_array(tmem, bool, bucket_count);
 		for (sz b = 0; b < bucket_count; b++)
@@ -2248,6 +2265,7 @@ fn sz? emit_tri_primitives(
 			bucket_tris,
 			has_uvs,
 			has_tangents,
+			has_colors,
 			remap,
 			seen,
 			(uint)(b + 1),
@@ -2268,25 +2286,36 @@ fn void emit_watertight_node_collider(
 	TriMesh* collider_tri,
 	ColliderMode mode,
 	bool quantized,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	bool is_trigger = false,
+	bool force_col_mesh = false
 ) @private => @pool()
 {
 	if (mode == NONE) return;
 	TriMesh* src = collider_tri != null ? collider_tri : visual_tri;
 	if (src == null || src.positions.len() == 0) return;
-	// Emit a collision-only watertight unquantized trimesh when visual triangles were culled
-	// or live in quantized [-1, 1] space instead of local meters.
+	// Emit a collision-only watertight unquantized trimesh when visual triangles were culled,
+	// sourced from a proxy mesh, or live in quantized [-1, 1] space instead of local meters.
 	bool culled_visual = collider_tri != null && collider_tri != visual_tri
 		&& (visual_tri == null || collider_tri.indices.len() != visual_tri.indices.len());
-	if (mode == MESH && (quantized || culled_visual))
+	int col_visual_mesh = (quantized || force_col_mesh || culled_visual) ? -1 : visual_mesh_idx;
+	if (mode == MESH && col_visual_mesh < 0)
 	{
 		if (try col_mesh = emit_collision_trimesh(builder, string::tformat("%s.collider", name), src, stats))
 		{
-			attach_mesh_collider(builder, node_idx, name, (int)col_mesh, false, DIRECT, stats);
+			attach_mesh_collider(builder, node_idx, name, (int)col_mesh, false, DIRECT, stats, is_trigger);
 		}
 		return;
 	}
-	emit_node_collider(builder, node_idx, quantized ? -1 : visual_mesh_idx, name, src, mode, stats);
+	emit_node_collider(builder, node_idx, col_visual_mesh, name, src, mode, stats, is_trigger);
+}
+
+fn bool mesh_has_authored_collider(PolyMesh* m) @private @inline
+{
+	if (m == null) return false;
+	if (m.collider == NONE && !m.collider_only) return false;
+	return (m.verts.len() > 0 && m.faces.len() > 0)
+		|| (m.collider_proxy != null && !m.collider_proxy.is_empty());
 }
 
 fn bool group_has_authored_colliders(mesh::SceneGroup* grp) @private
@@ -2296,10 +2325,14 @@ fn bool group_has_authored_colliders(mesh::SceneGroup* grp) @private
 		switch (c.kind)
 		{
 			case MESH:
-				if (c.mesh.collider != NONE && c.mesh.verts.len() > 0 && c.mesh.faces.len() > 0) return true;
+				if (mesh_has_authored_collider(&c.mesh)) return true;
 			case GROUP:
 				if (c.group != null && group_has_authored_colliders(c.group)) return true;
 			case INSTANCES:
+				break;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
 				break;
 		}
 	}
@@ -2310,7 +2343,7 @@ fn bool scene_has_authored_colliders(mesh::Scene* scene) @private
 {
 	foreach (&part : scene.parts)
 	{
-		if (!part.hidden && part.mesh.collider != NONE && part.mesh.verts.len() > 0 && part.mesh.faces.len() > 0)
+		if (!part.hidden && mesh_has_authored_collider(&part.mesh))
 		{
 			return true;
 		}
@@ -2327,7 +2360,9 @@ fn bool baked_has_authored_colliders(tex::BakedScene* baked) @private
 	foreach (&part : baked.parts)
 	{
 		if (part.is_proto_leaf) continue;
-		if (part.collider != NONE && part.tri.positions.len() > 0 && part.tri.indices.len() >= 3)
+		if (part.collider == NONE && !part.collider_only) continue;
+		if ((part.tri.positions.len() > 0 && part.tri.indices.len() >= 3)
+			|| (part.has_collider_proxy && part.collider_proxy_tri.positions.len() > 0 && part.collider_proxy_tri.indices.len() >= 3))
 		{
 			return true;
 		}
@@ -2344,7 +2379,7 @@ fn void append_group_combined_tri(TriMesh* combined, mesh::SceneGroup* grp, Mat4
 		switch (c.kind)
 		{
 			case MESH:
-				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				if (c.mesh.collider_only || c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
 				PolyMesh tmp;
 				PolyMesh* src = &c.mesh;
 				if (has_xform)
@@ -2363,6 +2398,10 @@ fn void append_group_combined_tri(TriMesh* combined, mesh::SceneGroup* grp, Mat4
 				if (c.group != null) append_group_combined_tri(combined, c.group, cur);
 			case INSTANCES:
 				break;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }
@@ -2373,7 +2412,7 @@ fn TriMesh build_scene_combined_tri(mesh::Scene* scene, Allocator allocator) @pr
 	combined.init(allocator);
 	foreach (&part : scene.parts)
 	{
-		if (part.hidden || part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
+		if (part.hidden || part.mesh.collider_only || part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
 		TriMesh ptri = part.mesh.triangulate(tmem);
 		if (ptri.positions.len() == 0 || ptri.indices.len() < 3) continue;
 		uint base_vert = (uint)combined.positions.len();
@@ -2415,7 +2454,9 @@ fn bool? emit_tri_mesh(
 	bool preserve_node_trs = false,
 	int[] baked_mat_remap = {},
 	int parent_node = -1,
-	mesh::NodeExtras* extras = null
+	mesh::NodeExtras* extras = null,
+	bool is_trigger = false,
+	bool force_col_mesh = false
 ) @private
 {
 	sz vert_count = tri.positions.len();
@@ -2483,7 +2524,9 @@ fn bool? emit_tri_mesh(
 	ctx.stats.nodes++;
 	if (collider_mode != NONE)
 	{
-		emit_watertight_node_collider(builder, node, (int)gltf_mesh, name, tri, collider_tri, collider_mode, qt.enabled, &ctx.stats);
+		emit_watertight_node_collider(
+			builder, node, (int)gltf_mesh, name, tri, collider_tri, collider_mode, qt.enabled, &ctx.stats,
+			is_trigger: is_trigger, force_col_mesh: force_col_mesh);
 	}
 	return true;
 }
@@ -2500,7 +2543,15 @@ fn void emit_scene_part_world_collider(
 	GlbExportStats* stats
 ) @private => @pool()
 {
-	if (part.mesh.collider == NONE || part.mesh.is_empty()) return;
+	if (!mesh_has_authored_collider(&part.mesh)) return;
+	ColliderMode mode = part.mesh.collider != NONE ? part.mesh.collider : MESH;
+	if (part.mesh.collider_proxy != null && !part.mesh.collider_proxy.is_empty())
+	{
+		emit_proxy_collider(
+			builder, parent_node, part.name, part.mesh.collider_proxy, mode,
+			part.mesh.collider_is_trigger, CHILD, stats);
+		return;
+	}
 	TriMesh tri = part.mesh.triangulate(tmem);
 	if (tri.positions.len() == 0 || tri.indices.len() < 3) return;
 	Vec3 offset = kmath::vec3d_to_f(part.mesh.pivot);
@@ -2508,7 +2559,7 @@ fn void emit_scene_part_world_collider(
 	{
 		foreach (&p : tri.positions) *p += offset;
 	}
-	emit_child_collider(builder, parent_node, part.name, &tri, part.mesh.collider, stats);
+	emit_child_collider(builder, parent_node, part.name, &tri, mode, stats, part.mesh.collider_is_trigger);
 }
 
 fn void emit_baked_part_world_collider(
@@ -2518,14 +2569,17 @@ fn void emit_baked_part_world_collider(
 	GlbExportStats* stats
 ) @private => @pool()
 {
-	if (part.collider == NONE || part.tri.positions.len() == 0 || part.tri.indices.len() < 3) return;
+	if (part.collider == NONE && !part.collider_only) return;
+	ColliderMode mode = part.collider != NONE ? part.collider : MESH;
+	TriMesh* src = part.has_collider_proxy ? &part.collider_proxy_tri : &part.tri;
+	if (src.positions.len() == 0 || src.indices.len() < 3) return;
 	TriMesh world_tri;
 	world_tri.init(tmem);
 	Vec3 offset = kmath::vec3d_to_f(part.pivot);
-	world_tri.positions.reserve(part.tri.positions.len());
-	foreach (pos : part.tri.positions) world_tri.positions.push(pos + offset);
-	world_tri.indices.push_all(part.tri.indices.array_view());
-	emit_child_collider(builder, parent_node, part.part_name, &world_tri, part.collider, stats);
+	world_tri.positions.reserve(src.positions.len());
+	foreach (pos : src.positions) world_tri.positions.push(pos + offset);
+	world_tri.indices.push_all(src.indices.array_view());
+	emit_child_collider(builder, parent_node, part.part_name, &world_tri, mode, stats, part.collider_is_trigger);
 }
 
 fn void emit_group_world_colliders(
@@ -2543,14 +2597,25 @@ fn void emit_group_world_colliders(
 		switch (c.kind)
 		{
 			case MESH:
-				if (c.mesh.collider == NONE || c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				if (!mesh_has_authored_collider(&c.mesh)) continue;
 				PolyMesh tmp;
+				bool cloned = false;
+				defer if (cloned) tmp.free();
 				PolyMesh* src = &c.mesh;
 				if (has_xform)
 				{
-					tmp = c.mesh.clone(tmem);
+					tmp = c.mesh.clone(mem);
+					cloned = true;
 					tmp.transform(cur);
 					src = &tmp;
+				}
+				ColliderMode mode = src.collider != NONE ? src.collider : MESH;
+				if (src.collider_proxy != null && !src.collider_proxy.is_empty())
+				{
+					emit_proxy_collider(
+						builder, parent_node, c.name, src.collider_proxy, mode,
+						src.collider_is_trigger, CHILD, stats);
+					continue;
 				}
 				TriMesh tri = src.triangulate(tmem);
 				if (tri.positions.len() == 0 || tri.indices.len() < 3) continue;
@@ -2559,10 +2624,14 @@ fn void emit_group_world_colliders(
 				{
 					foreach (&p : tri.positions) *p += offset;
 				}
-				emit_child_collider(builder, parent_node, c.name, &tri, src.collider, stats);
+				emit_child_collider(builder, parent_node, c.name, &tri, mode, stats, src.collider_is_trigger);
 			case GROUP:
 				if (c.group != null) emit_group_world_colliders(builder, parent_node, c.group, cur, stats);
 			case INSTANCES:
+				break;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
 				break;
 		}
 	}
@@ -2706,6 +2775,324 @@ fn bool baked_instance_set_has_geometry(tex::BakedScene* baked, tex::BakedInstan
 	return false;
 }
 
+fn bool has_non_empty_export(GlbExportCtx* ctx) @private @inline
+{
+	return ctx.stats.nodes > 0
+		&& (ctx.stats.meshes > 0
+			|| ctx.stats.colliders > 0
+			|| ctx.stats.lights > 0
+			|| ctx.stats.cameras > 0
+			|| ctx.stats.sockets > 0);
+}
+
+fn gltf::LightType gltf_light_type(mesh::LightKind kind) @private @inline
+{
+	switch (kind)
+	{
+		case POINT:       return gltf::LightType.POINT;
+		case SPOT:        return gltf::LightType.SPOT;
+		case DIRECTIONAL: return gltf::LightType.DIRECTIONAL;
+	}
+}
+
+fn void emit_scene_light_at(
+	GlbExportCtx* ctx,
+	String name,
+	mesh::SceneLight* l,
+	Vec3d translation,
+	Vec4d rotation,
+	int parent_node = -1,
+	String node_path = "",
+	String anim_leaf_name = ""
+) @private
+{
+	if (l == null) return;
+	Vec3 lin_color = {
+		kmath::srgb_to_linear(l.color.x),
+		kmath::srgb_to_linear(l.color.y),
+		kmath::srgb_to_linear(l.color.z),
+	};
+	float intensity = (math::is_finite(l.intensity) && l.intensity >= 0.0f) ? l.intensity : 0.0f;
+	float range = (math::is_finite(l.range) && l.range > 0.0f) ? l.range : 0.0f;
+	float half_pi = (float)math::HALF_PI;
+	float outer_rad = math::clamp((float)kmath::deg_to_rad((double)l.outer_cone_deg), 0.0f, half_pi);
+	float inner_rad = math::clamp((float)kmath::deg_to_rad((double)l.inner_cone_deg), 0.0f, outer_rad);
+
+	uint light_idx = ctx.builder.add_light(
+		name,
+		gltf_light_type(l.kind),
+		color: lin_color,
+		intensity: intensity,
+		range: range,
+		inner_cone_angle: inner_rad,
+		outer_cone_angle: outer_rad
+	);
+	Vec4d nr = kmath::quat_norm(rotation);
+	uint node = ctx.builder.add_node(
+		name,
+		mesh: -1,
+		translation: kmath::vec3d_to_f(translation),
+		rotation: { (float)nr.x, (float)nr.y, (float)nr.z, (float)nr.w }
+	);
+	ctx.builder.set_node_light(node, light_idx);
+	attach_gltf_node(ctx.builder, node, parent_node);
+	apply_node_extras(ctx.builder, node, &l.extras);
+	String eff_path = node_path.len > 0 ? node_path : name;
+	String eff_leaf = anim_leaf_name.len > 0 ? anim_leaf_name : name;
+	ctx.tracker.record_node(eff_path, eff_leaf, node, is_top_level: parent_node < 0 && eff_leaf == eff_path);
+	ctx.stats.nodes++;
+	ctx.stats.lights++;
+}
+
+fn void emit_scene_light(
+	GlbExportCtx* ctx,
+	String name,
+	mesh::SceneLight* l,
+	int parent_node = -1,
+	String node_path = "",
+	String anim_leaf_name = ""
+) @private
+{
+	if (l == null) return;
+	emit_scene_light_at(ctx, name, l, l.translation, l.rotation, parent_node, node_path, anim_leaf_name);
+}
+
+fn void emit_scene_camera_at(
+	GlbExportCtx* ctx,
+	String name,
+	mesh::SceneCamera* c,
+	Vec3d translation,
+	Vec4d rotation,
+	int parent_node = -1,
+	String node_path = "",
+	String anim_leaf_name = ""
+) @private
+{
+	if (c == null) return;
+	float yfov = math::clamp((float)kmath::deg_to_rad((double)c.fov_deg), 1e-4f, (float)math::PI - 1e-4f);
+	float znear = (math::is_finite(c.znear) && c.znear > 0.0f) ? c.znear : 0.05f;
+	float zfar = (math::is_finite(c.zfar) && c.zfar > 0.0f) ? c.zfar : 0.0f;
+	float aspect = (math::is_finite(c.aspect) && c.aspect > 0.0f) ? c.aspect : 0.0f;
+
+	uint cam_idx = ctx.builder.add_camera(name, yfov, znear, zfar: zfar, aspect: aspect);
+	Vec4d nr = kmath::quat_norm(rotation);
+	uint node = ctx.builder.add_node(
+		name,
+		mesh: -1,
+		translation: kmath::vec3d_to_f(translation),
+		rotation: { (float)nr.x, (float)nr.y, (float)nr.z, (float)nr.w }
+	);
+	ctx.builder.set_node_camera(node, cam_idx);
+	attach_gltf_node(ctx.builder, node, parent_node);
+	apply_node_extras(ctx.builder, node, &c.extras);
+	String eff_path = node_path.len > 0 ? node_path : name;
+	String eff_leaf = anim_leaf_name.len > 0 ? anim_leaf_name : name;
+	ctx.tracker.record_node(eff_path, eff_leaf, node, is_top_level: parent_node < 0 && eff_leaf == eff_path);
+	ctx.stats.nodes++;
+	ctx.stats.cameras++;
+}
+
+fn void emit_scene_camera(
+	GlbExportCtx* ctx,
+	String name,
+	mesh::SceneCamera* c,
+	int parent_node = -1,
+	String node_path = "",
+	String anim_leaf_name = ""
+) @private
+{
+	if (c == null) return;
+	emit_scene_camera_at(ctx, name, c, c.translation, c.rotation, parent_node, node_path, anim_leaf_name);
+}
+
+fn void emit_scene_socket_at(
+	GlbExportCtx* ctx,
+	String name,
+	mesh::SceneSocket* s,
+	Vec3d translation,
+	Vec4d rotation,
+	Vec3d scale,
+	int parent_node = -1,
+	String node_path = "",
+	String anim_leaf_name = ""
+) @private
+{
+	if (s == null) return;
+	Vec4d nr = kmath::quat_norm(rotation);
+	uint node = ctx.builder.add_node(
+		name,
+		mesh: -1,
+		translation: kmath::vec3d_to_f(translation),
+		rotation: { (float)nr.x, (float)nr.y, (float)nr.z, (float)nr.w },
+		scale: kmath::vec3d_to_f(scale)
+	);
+	attach_gltf_node(ctx.builder, node, parent_node);
+	apply_node_extras(ctx.builder, node, &s.extras);
+	String eff_path = node_path.len > 0 ? node_path : name;
+	String eff_leaf = anim_leaf_name.len > 0 ? anim_leaf_name : name;
+	ctx.tracker.record_node(eff_path, eff_leaf, node, is_top_level: parent_node < 0 && eff_leaf == eff_path);
+	ctx.stats.nodes++;
+	ctx.stats.sockets++;
+}
+
+fn void emit_scene_socket(
+	GlbExportCtx* ctx,
+	String name,
+	mesh::SceneSocket* s,
+	int parent_node = -1,
+	String node_path = "",
+	String anim_leaf_name = ""
+) @private
+{
+	if (s == null) return;
+	emit_scene_socket_at(ctx, name, s, s.translation, s.rotation, s.scale, parent_node, node_path, anim_leaf_name);
+}
+
+fn void emit_root_rig_nodes(GlbExportCtx* ctx) @private
+{
+	foreach (&nl : ctx.scene.lights)
+	{
+		if (!nl.hidden) emit_scene_light(ctx, nl.name, &nl.light);
+	}
+	foreach (&nc : ctx.scene.cameras)
+	{
+		if (!nc.hidden) emit_scene_camera(ctx, nc.name, &nc.camera);
+	}
+	foreach (&ns : ctx.scene.sockets)
+	{
+		if (!ns.hidden) emit_scene_socket(ctx, ns.name, &ns.socket);
+	}
+}
+
+fn void emit_unbaked_merged_group_rig_nodes(
+	GlbExportCtx* ctx,
+	String grp_path,
+	mesh::SceneGroup* grp,
+	Mat4d parent_xform
+) @private => @pool()
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		String child_path = string::tformat("%s/%s", grp_path, c.name);
+		switch (c.kind)
+		{
+			case MESH:
+			case INSTANCES:
+				break;
+			case GROUP:
+				if (c.group != null) emit_unbaked_merged_group_rig_nodes(ctx, child_path, c.group, cur);
+			case LIGHT:
+				if (c.light != null)
+				{
+					Vec3d wt;
+					Vec4d wq;
+					Vec3d ws;
+					mat4d_decompose_trs(cur.mul(c.light.local_matrix()), &wt, &wq, &ws);
+					emit_scene_light_at(ctx, child_path, c.light, wt, wq, -1, child_path, c.name);
+				}
+			case CAMERA:
+				if (c.camera != null)
+				{
+					Vec3d wt;
+					Vec4d wq;
+					Vec3d ws;
+					mat4d_decompose_trs(cur.mul(c.camera.local_matrix()), &wt, &wq, &ws);
+					emit_scene_camera_at(ctx, child_path, c.camera, wt, wq, -1, child_path, c.name);
+				}
+			case SOCKET:
+				if (c.socket != null)
+				{
+					Vec3d wt;
+					Vec4d wq;
+					Vec3d ws;
+					mat4d_decompose_trs(cur.mul(c.socket.local_matrix()), &wt, &wq, &ws);
+					emit_scene_socket_at(ctx, child_path, c.socket, wt, wq, ws, -1, child_path, c.name);
+				}
+		}
+	}
+}
+
+fn void emit_baked_merged_group_rig_nodes(
+	GlbExportCtx* ctx,
+	tex::BakedGroup* grp,
+	Mat4d parent_xform,
+	String parent_path
+) @private => @pool()
+{
+	String grp_path = parent_path.len > 0
+		? string::tformat("%s/%s", parent_path, grp.name)
+		: (grp.node_path.len > 0 ? grp.node_path : grp.name);
+	Mat4d cur = parent_xform.mul(kmath::mat4d_from_trs(grp.translation, grp.rotation, grp.scale));
+	foreach (&c : grp.children)
+	{
+		String child_path = string::tformat("%s/%s", grp_path, c.name);
+		switch (c.kind)
+		{
+			case MESH:
+			case INSTANCES:
+				break;
+			case GROUP:
+				if (c.group != null) emit_baked_merged_group_rig_nodes(ctx, c.group, cur, grp_path);
+			case LIGHT:
+				if (c.light != null)
+				{
+					Vec3d wt;
+					Vec4d wq;
+					Vec3d ws;
+					mat4d_decompose_trs(cur.mul(c.light.local_matrix()), &wt, &wq, &ws);
+					emit_scene_light_at(ctx, child_path, c.light, wt, wq, -1, child_path, c.name);
+				}
+			case CAMERA:
+				if (c.camera != null)
+				{
+					Vec3d wt;
+					Vec4d wq;
+					Vec3d ws;
+					mat4d_decompose_trs(cur.mul(c.camera.local_matrix()), &wt, &wq, &ws);
+					emit_scene_camera_at(ctx, child_path, c.camera, wt, wq, -1, child_path, c.name);
+				}
+			case SOCKET:
+				if (c.socket != null)
+				{
+					Vec3d wt;
+					Vec4d wq;
+					Vec3d ws;
+					mat4d_decompose_trs(cur.mul(c.socket.local_matrix()), &wt, &wq, &ws);
+					emit_scene_socket_at(ctx, child_path, c.socket, wt, wq, ws, -1, child_path, c.name);
+				}
+		}
+	}
+}
+
+fn bool group_has_exportable_children(mesh::SceneGroup* grp, mesh::Scene* scene) @private
+{
+	if (grp == null) return false;
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if ((c.mesh.verts.len() > 0 && c.mesh.faces.len() > 0)
+					|| (c.mesh.collider_only && c.mesh.collider_proxy != null && !c.mesh.collider_proxy.is_empty()))
+				{
+					return true;
+				}
+			case GROUP:
+				if (c.group != null && group_has_exportable_children(c.group, scene)) return true;
+			case INSTANCES:
+				if (c.inst != null && c.inst.has_geometry(scene)) return true;
+			case LIGHT:
+				if (c.light != null) return true;
+			case CAMERA:
+				if (c.camera != null) return true;
+			case SOCKET:
+				if (c.socket != null) return true;
+		}
+	}
+	return false;
+}
+
 fn bool baked_group_has_parts(tex::BakedScene* baked, tex::BakedGroup* grp) @private
 {
 	if (baked == null || grp == null) return false;
@@ -2717,7 +3104,13 @@ fn bool baked_group_has_parts(tex::BakedScene* baked, tex::BakedGroup* grp) @pri
 				if (c.part_idx >= 0 && c.part_idx < baked.parts.len())
 				{
 					tex::BakedPart* part = baked.parts.get_ref(c.part_idx);
-					if (part.tri.positions.len() > 0 && part.tri.indices.len() >= 3) return true;
+					if ((part.tri.positions.len() > 0 && part.tri.indices.len() >= 3)
+						|| (part.collider_only && part.has_collider_proxy
+							&& part.collider_proxy_tri.positions.len() > 0
+							&& part.collider_proxy_tri.indices.len() >= 3))
+					{
+						return true;
+					}
 				}
 			case GROUP:
 				if (c.group != null && baked_group_has_parts(baked, c.group)) return true;
@@ -2726,6 +3119,12 @@ fn bool baked_group_has_parts(tex::BakedScene* baked, tex::BakedGroup* grp) @pri
 				{
 					if (baked_instance_set_has_geometry(baked, baked.instances.get_ref(c.inst_idx))) return true;
 				}
+			case LIGHT:
+				if (c.light != null) return true;
+			case CAMERA:
+				if (c.camera != null) return true;
+			case SOCKET:
+				if (c.socket != null) return true;
 		}
 	}
 	return false;
@@ -2744,22 +3143,45 @@ fn bool? emit_baked_part_lods(
 	String parent_path = ""
 ) @private => @pool()
 {
-	if (part == null || part.tri.positions.len() == 0
+	if (part == null) return false;
+
+	Vec3 pivot = kmath::vec3d_to_f(part.pivot);
+	String node_path = parent_path.len > 0
+		? string::tformat("%s/%s", parent_path, part.part_name)
+		: (part.node_path.len > 0 ? part.node_path : part.part_name);
+
+	if (part.collider_only)
+	{
+		ColliderMode eff_col = collider_mode != NONE ? collider_mode : (part.collider != NONE ? part.collider : MESH);
+		TriMesh* col_src = part.has_collider_proxy
+			? &part.collider_proxy_tri
+			: (collider_tri != null ? collider_tri : &part.tri);
+		if (col_src == null || col_src.positions.len() == 0 || col_src.indices.len() < 3) return false;
+		uint node = ctx.builder.add_node(part.part_name, mesh: -1, translation: pivot);
+		attach_gltf_node(ctx.builder, node, parent_node);
+		apply_node_extras(ctx.builder, node, &part.extras);
+		if (out_lod0_node != null) *out_lod0_node = node;
+		if (record_part_node)
+		{
+			ctx.tracker.record_node(node_path, part.part_name, node, is_top_level: parent_node < 0);
+		}
+		ctx.stats.nodes++;
+		emit_node_collider(ctx.builder, node, -1, part.part_name, col_src, eff_col, &ctx.stats, part.collider_is_trigger);
+		return true;
+	}
+
+	if (part.tri.positions.len() == 0
 		|| math::min(part.tri.tri_materials.len(), part.tri.indices.len() / 3) == 0)
 	{
 		return false;
 	}
 
-	Vec3 pivot = kmath::vec3d_to_f(part.pivot);
 	sz extra_lods = resolve_baked_extra_lods(part, ctx.opts.lods);
 
 	// Cache baked material indices per BakedPart so LOD1..LOD{N-1} share LOD0's textures.
 	int[] baked_mat_remap = alloc::new_array(tmem, int, ctx.scene.materials.len());
 	foreach (&slot : baked_mat_remap) *slot = -1;
 
-	String node_path = parent_path.len > 0
-		? string::tformat("%s/%s", parent_path, part.part_name)
-		: (part.node_path.len > 0 ? part.node_path : part.part_name);
 	String lod0_name = extra_lods > 0
 		? string::tformat("%s_LOD0", part.part_name)
 		: part.part_name;
@@ -2775,6 +3197,7 @@ fn bool? emit_baked_part_lods(
 		lod_translation = { 0, 0, 0 };
 	}
 
+	TriMesh* eff_col_tri = part.has_collider_proxy ? &part.collider_proxy_tri : collider_tri;
 	uint lod0_node = 0;
 	bool ok = emit_tri_mesh(
 		ctx,
@@ -2785,12 +3208,14 @@ fn bool? emit_baked_part_lods(
 		multi_part,
 		collider_mode,
 		out_node: &lod0_node,
-		collider_tri: collider_tri,
+		collider_tri: eff_col_tri,
 		has_external_colliders: has_external_colliders,
 		preserve_node_trs: animated_part && !use_anim_lod_parent,
 		baked_mat_remap: baked_mat_remap,
 		parent_node: lod_parent,
-		extras: use_anim_lod_parent ? null : &part.extras
+		extras: use_anim_lod_parent ? null : &part.extras,
+		is_trigger: part.collider_is_trigger,
+		force_col_mesh: part.has_collider_proxy
 	)!;
 	if (!ok) return false;
 	if (out_lod0_node != null) *out_lod0_node = lod0_node;
@@ -2827,10 +3252,42 @@ fn bool emit_unbaked_mesh_node(
 	Mat4d world_xform = kmath::mat4d_identity()
 ) @private => @pool()
 {
-	if (mesh_ptr == null || mesh_ptr.is_empty()) return false;
+	if (mesh_ptr == null) return false;
+	bool has_proxy = mesh_ptr.collider_proxy != null && !mesh_ptr.collider_proxy.is_empty();
+	if (mesh_ptr.is_empty() && !(mesh_ptr.collider_only && has_proxy)) return false;
 
 	ColliderMode eff = resolve_collider_mode(ctx.opts.collider_mode, mesh_ptr.collider);
 	Vec3 pivot = kmath::vec3d_to_f(mesh_ptr.pivot);
+	String node_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, name) : name;
+
+	if (mesh_ptr.collider_only)
+	{
+		ColliderMode col_mode = eff != NONE ? eff : MESH;
+		TriMesh col_tri;
+		if (!has_proxy)
+		{
+			col_tri = mesh_ptr.triangulate(tmem);
+			if (col_tri.positions.len() == 0 || col_tri.indices.len() < 3) return false;
+		}
+		uint node = ctx.builder.add_node(name, mesh: -1, translation: pivot);
+		attach_gltf_node(ctx.builder, node, parent_node);
+		apply_node_extras(ctx.builder, node, &mesh_ptr.extras);
+		ctx.tracker.record_node(node_path, name, node, is_top_level: parent_node < 0);
+		ctx.stats.nodes++;
+		if (has_proxy)
+		{
+			emit_proxy_collider(
+				ctx.builder, node, name, mesh_ptr.collider_proxy, col_mode,
+				mesh_ptr.collider_is_trigger, DIRECT, &ctx.stats, mesh_ptr.pivot);
+		}
+		else
+		{
+			emit_node_collider(
+				ctx.builder, node, -1, name, &col_tri, col_mode, &ctx.stats, mesh_ptr.collider_is_trigger);
+		}
+		return true;
+	}
+
 	String lod0_name = ctx.opts.lods > 1 ? string::tformat("%s_LOD0", name) : name;
 
 	PolyMesh work_copy;
@@ -2840,6 +3297,7 @@ fn bool emit_unbaked_mesh_node(
 
 	TriMesh orig_tri;
 	TriMesh* collider_tri = null;
+	bool force_col_mesh = false;
 
 	if (ctx.opts.cull_hidden)
 	{
@@ -2848,12 +3306,23 @@ fn bool emit_unbaked_mesh_node(
 		(void)mesh::cull_scene_part_contacts(ctx.scene, part_idx, &work_copy);
 		if (work_copy.faces.len() == 0) return false;
 		work_ptr = &work_copy;
+	}
 
-		if (eff != NONE)
+	if (eff != NONE && has_proxy)
+	{
+		orig_tri = mesh_ptr.collider_proxy.triangulate(tmem);
+		Vec3f shift = kmath::vec3d_to_f(mesh_ptr.collider_proxy.pivot - mesh_ptr.pivot);
+		if (shift.x != 0.0f || shift.y != 0.0f || shift.z != 0.0f)
 		{
-			orig_tri = mesh_ptr.triangulate(tmem);
-			collider_tri = &orig_tri;
+			foreach (&p : orig_tri.positions) *p += shift;
 		}
+		collider_tri = &orig_tri;
+		force_col_mesh = true;
+	}
+	else if (ctx.opts.cull_hidden && eff != NONE)
+	{
+		orig_tri = mesh_ptr.triangulate(tmem);
+		collider_tri = &orig_tri;
 	}
 
 	if (tex::mesh_has_world_uv_material(ctx.scene, work_ptr))
@@ -2870,7 +3339,6 @@ fn bool emit_unbaked_mesh_node(
 	TriMesh tri = work_ptr.triangulate(tmem);
 	if (tri.positions.len() == 0 || tri.tri_materials.len() == 0 || tri.indices.len() < 3) return false;
 
-	String node_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, name) : name;
 	bool is_animated = ctx.tracker.is_node_animated(node_path, name);
 	bool use_anim_lod_parent = is_animated && ctx.opts.lods > 1;
 
@@ -2896,7 +3364,9 @@ fn bool emit_unbaked_mesh_node(
 		collider_tri: collider_tri,
 		preserve_node_trs: is_animated && !use_anim_lod_parent,
 		parent_node: lod_parent,
-		extras: use_anim_lod_parent ? null : &mesh_ptr.extras
+		extras: use_anim_lod_parent ? null : &mesh_ptr.extras,
+		is_trigger: mesh_ptr.collider_is_trigger,
+		force_col_mesh: force_col_mesh
 	) ?? false;
 	if (!ok) return false;
 	if (!use_anim_lod_parent)
@@ -3181,6 +3651,7 @@ fn EmittedProtoLeaf make_emitted_proto_leaf(
 	QuantizeTransform qt0,
 	Vec3d pivot,
 	ColliderMode collider,
+	bool collider_is_trigger,
 	mesh::NodeExtras* extras,
 	TriMesh* lod0_tri
 ) @private
@@ -3191,6 +3662,7 @@ fn EmittedProtoLeaf make_emitted_proto_leaf(
 		.qt = qt0,
 		.pivot = pivot,
 		.collider = collider,
+		.collider_is_trigger = collider_is_trigger,
 	};
 	leaf.lod_meshes.init(ctx.allocator);
 	leaf.lod_qts.init(ctx.allocator);
@@ -3198,7 +3670,7 @@ fn EmittedProtoLeaf make_emitted_proto_leaf(
 	{
 		leaf.extras = extras.clone(ctx.allocator);
 	}
-	if (resolve_collider_mode(ctx.opts.collider_mode, collider) != NONE)
+	if (resolve_collider_mode(ctx.opts.collider_mode, collider) != NONE && lod0_tri != null)
 	{
 		copy_collider_tri(&leaf.collider_tri, lod0_tri, ctx.allocator);
 		leaf.has_collider_tri = true;
@@ -3243,8 +3715,21 @@ fn void? emit_unbaked_proto_leaf(
 	if (emitted == 0) return;
 	ctx.stats.meshes++;
 
+	TriMesh proxy_col_tri;
+	TriMesh* leaf_col_tri = &lod0_tri;
+	if (eff_mesh.collider_proxy != null && !eff_mesh.collider_proxy.is_empty())
+	{
+		proxy_col_tri = eff_mesh.collider_proxy.triangulate(tmem);
+		Vec3f shift = kmath::vec3d_to_f(eff_mesh.collider_proxy.pivot - eff_mesh.pivot);
+		if (shift.x != 0.0f || shift.y != 0.0f || shift.z != 0.0f)
+		{
+			foreach (&p : proxy_col_tri.positions) *p += shift;
+		}
+		leaf_col_tri = &proxy_col_tri;
+	}
 	EmittedProtoLeaf leaf = make_emitted_proto_leaf(
-		ctx, leaf_rel, gltf_mesh, qt0, eff_mesh.pivot, eff_mesh.collider, &eff_mesh.extras, &lod0_tri);
+		ctx, leaf_rel, gltf_mesh, qt0, eff_mesh.pivot, eff_mesh.collider, eff_mesh.collider_is_trigger,
+		&eff_mesh.extras, leaf_col_tri);
 	defer catch leaf.free(ctx.allocator);
 
 	if (ctx.opts.lods > 1)
@@ -3341,6 +3826,10 @@ fn void? collect_unbaked_proto_group_leaves(
 								ctx, proto_label, &sub_res.group, inst_xform, inst_rel, depth + 1, out_leaves)!;
 					}
 				}
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }
@@ -3410,8 +3899,10 @@ fn EmittedProto*? ensure_baked_proto(GlbExportCtx* ctx, sz proto_idx) @private =
 		if (emitted == 0) continue;
 		ctx.stats.meshes++;
 
+		TriMesh* leaf_col_tri = bpart.has_collider_proxy ? &bpart.collider_proxy_tri : &bpart.tri;
 		EmittedProtoLeaf leaf = make_emitted_proto_leaf(
-			ctx, bleaf.name, gltf_mesh, qt0, bpart.pivot, bpart.collider, &bpart.extras, &bpart.tri);
+			ctx, bleaf.name, gltf_mesh, qt0, bpart.pivot, bpart.collider, bpart.collider_is_trigger,
+			&bpart.extras, leaf_col_tri);
 		defer catch leaf.free(ctx.allocator);
 
 		for (sz li = 0; li < extra_lods; li++)
@@ -3521,7 +4012,7 @@ fn bool emit_instance_set_common(
 				{
 					emit_watertight_node_collider(
 						builder, node, (int)leaf.gltf_mesh, name, &leaf.collider_tri, null,
-						eff_col, leaf.qt.enabled, &ctx.stats
+						eff_col, leaf.qt.enabled, &ctx.stats, is_trigger: leaf.collider_is_trigger
 					);
 				}
 				ctx.tracker.record_node(node_path, eff_leaf, node, is_top_level: is_top_level);
@@ -3570,7 +4061,7 @@ fn bool emit_instance_set_common(
 						{
 							emit_watertight_node_collider(
 								builder, lod_node, (int)mesh_idx, name, &leaf.collider_tri, null,
-								eff_col, lqt.enabled, &ctx.stats
+								eff_col, lqt.enabled, &ctx.stats, is_trigger: leaf.collider_is_trigger
 							);
 						}
 					}
@@ -3609,7 +4100,7 @@ fn bool emit_instance_set_common(
 						{
 							emit_watertight_node_collider(
 								builder, leaf_node, (int)mesh_idx, leaf.name, &leaf.collider_tri, null,
-								eff_col, lqt.enabled, &ctx.stats
+								eff_col, lqt.enabled, &ctx.stats, is_trigger: leaf.collider_is_trigger
 							);
 						}
 					}
@@ -3737,6 +4228,10 @@ fn void? emit_unbaked_merged_group_instances(
 				{
 					(*preserved_count)++;
 				}
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }
@@ -3783,6 +4278,10 @@ fn void? emit_baked_merged_group_instances(
 						(*preserved_count)++;
 					}
 				}
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }
@@ -3808,7 +4307,7 @@ fn bool? emit_unbaked_group(
 	Mat4d parent_xform = kmath::mat4d_identity()
 ) @private => @pool()
 {
-	if (grp == null || !grp.has_geometry(ctx.scene)) return false;
+	if (!group_has_exportable_children(grp, ctx.scene)) return false;
 
 	GltfBuilder* builder = ctx.builder;
 	String grp_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, name) : name;
@@ -3857,6 +4356,24 @@ fn bool? emit_unbaked_group(
 						anim_leaf_name: c.name
 					)!;
 				}
+			case LIGHT:
+				if (c.light != null)
+				{
+					String child_path = string::tformat("%s/%s", grp_path, c.name);
+					emit_scene_light(ctx, c.name, c.light, parent_node: (int)gnode, node_path: child_path, anim_leaf_name: c.name);
+				}
+			case CAMERA:
+				if (c.camera != null)
+				{
+					String child_path = string::tformat("%s/%s", grp_path, c.name);
+					emit_scene_camera(ctx, c.name, c.camera, parent_node: (int)gnode, node_path: child_path, anim_leaf_name: c.name);
+				}
+			case SOCKET:
+				if (c.socket != null)
+				{
+					String child_path = string::tformat("%s/%s", grp_path, c.name);
+					emit_scene_socket(ctx, c.name, c.socket, parent_node: (int)gnode, node_path: child_path, anim_leaf_name: c.name);
+				}
 		}
 	}
 	return true;
@@ -3890,6 +4407,7 @@ fn void append_mesh_to_merged(
 
 	bool has_uvs = part_tri.uvs.len() == vert_count;
 	bool has_tangents = part_tri.tangents.len() == vert_count;
+	bool has_colors = part_tri.colors.len() == vert_count;
 	Vec3f offset = kmath::vec3d_to_f(eff_mesh.pivot);
 
 	if (merged.positions.len() == 0)
@@ -3918,6 +4436,15 @@ fn void append_mesh_to_merged(
 		}
 	}
 
+	bool merged_has_colors = merged.colors.len() > 0;
+	if (!merged_has_colors && has_colors)
+	{
+		sz existing = merged.positions.len();
+		merged.colors.reserve(existing);
+		for (sz i = 0; i < existing; i++) merged.colors.push({ 0.0f, 0.0f, 0.0f, 1.0f });
+		merged_has_colors = true;
+	}
+
 	uint base_vert = (uint)merged.positions.len();
 	foreach (pos : part_tri.positions) merged.positions.push(pos + offset);
 	merged.normals.push_all(part_tri.normals.array_view());
@@ -3938,6 +4465,18 @@ fn void append_mesh_to_merged(
 		}
 	}
 	if (*keep_tangents) merged.tangents.push_all(part_tri.tangents.array_view());
+	if (merged_has_colors)
+	{
+		if (has_colors)
+		{
+			merged.colors.push_all(part_tri.colors.array_view());
+		}
+		else
+		{
+			merged.colors.reserve(vert_count);
+			for (sz i = 0; i < vert_count; i++) merged.colors.push({ 0.0f, 0.0f, 0.0f, 1.0f });
+		}
+	}
 	foreach (idx : part_tri.indices) merged.indices.push(idx + base_vert);
 	merged.tri_materials.push_all(part_tri.tri_materials.array_view());
 }
@@ -3957,7 +4496,7 @@ fn void append_group_to_merged_poly(
 		switch (c.kind)
 		{
 			case MESH:
-				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				if (c.mesh.collider_only || c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
 				if (has_xform || cull_hidden)
 				{
 					PolyMesh work = c.mesh.clone(mem);
@@ -3977,6 +4516,10 @@ fn void append_group_to_merged_poly(
 			case GROUP:
 				if (c.group != null) append_group_to_merged_poly(merged_poly, scene, c.group, cur, cull_hidden);
 			case INSTANCES:
+				break;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
 				break;
 		}
 	}
@@ -3999,7 +4542,7 @@ fn void append_group_to_merged_tri(
 		switch (c.kind)
 		{
 			case MESH:
-				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				if (c.mesh.collider_only || c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
 				if (has_xform || cull_hidden)
 				{
 					PolyMesh work = c.mesh.clone(mem);
@@ -4022,6 +4565,10 @@ fn void append_group_to_merged_tri(
 					append_group_to_merged_tri(merged, scene, c.group, cur, cull_hidden, keep_uvs, keep_tangents);
 				}
 			case INSTANCES:
+				break;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
 				break;
 		}
 	}
@@ -4050,7 +4597,7 @@ fn bool? emit_merged_scene(GlbExportCtx* ctx) @private
 
 		foreach (part_idx, &part : ctx.scene.parts)
 		{
-			if (part.hidden || part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
+			if (part.hidden || part.mesh.collider_only || part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
 			if (ctx.opts.cull_hidden)
 			{
 				PolyMesh work = part.mesh.clone(mem);
@@ -4094,7 +4641,7 @@ fn bool? emit_merged_scene(GlbExportCtx* ctx) @private
 
 		foreach (part_idx, &part : ctx.scene.parts)
 		{
-			if (part.hidden || part.mesh.is_empty()) continue;
+			if (part.hidden || part.mesh.collider_only || part.mesh.is_empty()) continue;
 			if (ctx.opts.cull_hidden)
 			{
 				PolyMesh work = part.mesh.clone(mem);
@@ -4115,6 +4662,7 @@ fn bool? emit_merged_scene(GlbExportCtx* ctx) @private
 		}
 	}
 
+	bool has_authored_colliders = (ctx.opts.collider_mode == NONE) && scene_has_authored_colliders(ctx.scene);
 	if (has_lod0_tri && lod0_tri.tri_materials.len() > 0)
 	{
 		TriMesh orig_combined;
@@ -4125,8 +4673,6 @@ fn bool? emit_merged_scene(GlbExportCtx* ctx) @private
 			orig_combined = build_scene_combined_tri(ctx.scene, mem);
 			has_orig_combined = true;
 		}
-
-		bool has_authored_colliders = (ctx.opts.collider_mode == NONE) && scene_has_authored_colliders(ctx.scene);
 
 		uint merged_node = 0;
 		bool ok = emit_tri_mesh(
@@ -4153,6 +4699,13 @@ fn bool? emit_merged_scene(GlbExportCtx* ctx) @private
 			}
 		}
 	}
+	else if (has_authored_colliders)
+	{
+		uint merged_node = ctx.builder.add_node(root_name, mesh: -1, translation: { 0, 0, 0 });
+		ctx.builder.add_root(merged_node);
+		ctx.stats.nodes++;
+		emit_scene_world_colliders(ctx, merged_node);
+	}
 
 	sz preserved_inst = 0;
 	foreach (&ni : ctx.scene.instances)
@@ -4167,7 +4720,14 @@ fn bool? emit_merged_scene(GlbExportCtx* ctx) @private
 	}
 	if (preserved_inst > 0) emit_merge_preserved_warning(ctx, preserved_inst);
 
-	return ctx.stats.nodes > 0 && ctx.stats.meshes > 0;
+	emit_root_rig_nodes(ctx);
+	foreach (&grp : ctx.scene.groups)
+	{
+		if (grp.hidden) continue;
+		emit_unbaked_merged_group_rig_nodes(ctx, grp.name, &grp.group, ident);
+	}
+
+	return has_non_empty_export(ctx);
 }
 
 fn bool? emit_baked_merged_level(
@@ -4188,7 +4748,7 @@ fn bool? emit_baked_merged_level(
 	Vec3 pmax = { 0.0f, 0.0f, 0.0f };
 	foreach (&part : baked.parts)
 	{
-		if (part.is_proto_leaf) continue;
+		if (part.is_proto_leaf || part.collider_only) continue;
 		Vec3 offset = kmath::vec3d_to_f(part.pivot);
 		extend_tri_bounds(baked_part_lod_tri(part, level), offset, &has_bounds, &pmin, &pmax);
 	}
@@ -4202,7 +4762,7 @@ fn bool? emit_baked_merged_level(
 	sz prims_before = ctx.stats.primitives;
 	foreach (pi, &part : baked.parts)
 	{
-		if (part.is_proto_leaf) continue;
+		if (part.is_proto_leaf || part.collider_only) continue;
 		Vec3 offset = kmath::vec3d_to_f(part.pivot);
 		int[] part_remap = all_baked_remaps[pi * mat_count : mat_count];
 		(void)emit_tri_primitives(
@@ -4353,6 +4913,24 @@ fn bool? emit_baked_group(
 						anim_leaf_name: c.name
 					)!;
 				}
+			case LIGHT:
+				if (c.light != null)
+				{
+					String child_path = string::tformat("%s/%s", grp_path, c.name);
+					emit_scene_light(ctx, c.name, c.light, parent_node: (int)gnode, node_path: child_path, anim_leaf_name: c.name);
+				}
+			case CAMERA:
+				if (c.camera != null)
+				{
+					String child_path = string::tformat("%s/%s", grp_path, c.name);
+					emit_scene_camera(ctx, c.name, c.camera, parent_node: (int)gnode, node_path: child_path, anim_leaf_name: c.name);
+				}
+			case SOCKET:
+				if (c.socket != null)
+				{
+					String child_path = string::tformat("%s/%s", grp_path, c.name);
+					emit_scene_socket(ctx, c.name, c.socket, parent_node: (int)gnode, node_path: child_path, anim_leaf_name: c.name);
+				}
 		}
 	}
 	return true;
@@ -4453,7 +5031,12 @@ fn void? emit_baked_scene(GlbExportCtx* ctx) @private
 			emit_baked_merged_group_instances(ctx, grp, ident, "", &preserved_inst)!;
 		}
 		if (preserved_inst > 0) emit_merge_preserved_warning(ctx, preserved_inst);
-		if (ctx.stats.nodes == 0 || ctx.stats.meshes == 0) return EXPORT_EMPTY_SCENE~;
+		emit_root_rig_nodes(ctx);
+		foreach (&grp : baked.groups)
+		{
+			emit_baked_merged_group_rig_nodes(ctx, grp, ident, "");
+		}
+		if (!has_non_empty_export(ctx)) return EXPORT_EMPTY_SCENE~;
 		return;
 	}
 
@@ -4495,7 +5078,14 @@ fn void? emit_baked_scene(GlbExportCtx* ctx) @private
 			if (emit_baked_instance_set_node(ctx, binst)!) preserved_inst++;
 		}
 		if (preserved_inst > 0) emit_merge_preserved_warning(ctx, preserved_inst);
-		if (ctx.stats.nodes == 0 || ctx.stats.meshes == 0) return EXPORT_EMPTY_SCENE~;
+		emit_root_rig_nodes(ctx);
+		Mat4d ident = kmath::mat4d_identity();
+		foreach (&grp : ctx.scene.groups)
+		{
+			if (grp.hidden) continue;
+			emit_unbaked_merged_group_rig_nodes(ctx, grp.name, &grp.group, ident);
+		}
+		if (!has_non_empty_export(ctx)) return EXPORT_EMPTY_SCENE~;
 		return;
 	}
 
@@ -4525,7 +5115,8 @@ fn void? emit_baked_scene(GlbExportCtx* ctx) @private
 		if (binst.is_group_child) continue;
 		(void)emit_baked_instance_set_node(ctx, binst)!;
 	}
-	if (ctx.stats.nodes == 0 || ctx.stats.meshes == 0) return EXPORT_EMPTY_SCENE~;
+	emit_root_rig_nodes(ctx);
+	if (!has_non_empty_export(ctx)) return EXPORT_EMPTY_SCENE~;
 }
 
 fn void append_vfx_json_string(DString* out, String s) @private
@@ -5332,7 +5923,8 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 			if (ni.hidden) continue;
 			(void)emit_unbaked_instance_set(&ctx, ni.name, ni.name, &ni.inst)!;
 		}
-		if (ctx.stats.nodes == 0 || ctx.stats.meshes == 0) return EXPORT_EMPTY_SCENE~;
+		emit_root_rig_nodes(&ctx);
+		if (!has_non_empty_export(&ctx)) return EXPORT_EMPTY_SCENE~;
 	}
 
 	emit_animations_and_vfx_extras(&ctx);

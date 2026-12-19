@@ -2819,6 +2819,19 @@ fn ExportLayerMaskSource? TexCompiler.parse_export_mask_source_arg(&self, lang::
 	}
 }
 
+fn bool parse_vcolor_mask_shorthand(String raw, ExportLayerMaskChannel* out_ch) @local
+{
+	if (raw.len != 8 || raw[:7] != "vcolor.") return false;
+	switch (raw[7])
+	{
+		case 'r': case 'R': *out_ch = R; return true;
+		case 'g': case 'G': *out_ch = G; return true;
+		case 'b': case 'B': *out_ch = B; return true;
+		case 'a': case 'A': *out_ch = A; return true;
+		default: return false;
+	}
+}
+
 fn ExportLayerMaskChannel? TexCompiler.parse_export_mask_channel_arg(&self, lang::ExprId id)
 {
 	String raw = self.resolve_string_arg(id, "overlay(mask_channel=...)")!;
@@ -2913,8 +2926,20 @@ fn void? TexCompiler.compile_overlay_stage(&self, lang::Expr* e, lang::CallArg[]
 			case "emissive_strength":
 				desc.emissive_strength = self.compile_scalar(arg.value)!;
 			case "mask":
-				desc.mask = self.compile_scalar(arg.value)!;
-				if (!explicit_mask_source) desc.mask_source = TEXTURE;
+				String mask_str;
+				ExportLayerMaskChannel vcol_ch;
+				if (self.try_resolve_string_arg(arg.value, &mask_str)
+					&& parse_vcolor_mask_shorthand(mask_str, &vcol_ch))
+				{
+					desc.mask_source = VERTEX_COLOR;
+					desc.mask_channel = vcol_ch;
+					explicit_mask_source = true;
+				}
+				else
+				{
+					desc.mask = self.compile_scalar(arg.value)!;
+					if (!explicit_mask_source) desc.mask_source = TEXTURE;
+				}
 			case "mask_source":
 				desc.mask_source = self.parse_export_mask_source_arg(arg.value)!;
 				explicit_mask_source = true;

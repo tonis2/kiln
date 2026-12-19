@@ -60,6 +60,9 @@ enum ValueKind : char
 	ANIM_DEF,
 	RECORD,
 	INSTANCES,
+	LIGHT,
+	CAMERA,
+	SOCKET,
 }
 
 <* One named entry inside a `RECORD` runtime value. *>
@@ -136,6 +139,12 @@ struct Value
 		RecordFieldList* fields;
 		<* Owned instanced placement set when `kind == INSTANCES`. *>
 		SceneInstanceSet* inst_set;
+		<* Owned punctual light node when `kind == LIGHT`. *>
+		mesh::SceneLight* light;
+		<* Owned perspective camera node when `kind == CAMERA`. *>
+		mesh::SceneCamera* camera;
+		<* Owned attachment socket node when `kind == SOCKET`. *>
+		mesh::SceneSocket* socket;
 	}
 }
 
@@ -234,6 +243,8 @@ struct Evaluator
 	String sandbox_root;
 	<* Active canonical paths currently being imported (cycle guard). *>
 	List {String} import_stack;
+	<* Deduplicated canonical paths of files imported by this evaluator. *>
+	List {String} imported_files;
 }
 
 struct EvalCtx @private
@@ -318,6 +329,8 @@ fn Value val_mesh(PolyMesh m, Allocator allocator, bool smooth_set = false, bool
 fn Value val_mesh_from(PolyMesh m, Value* src, Allocator allocator) @private
 {
 	m.collider = src.mesh.collider;
+	m.collider_is_trigger = src.mesh.collider_is_trigger;
+	m.collider_only = src.mesh.collider_only;
 	if (m.extras.is_empty() && !src.mesh.extras.is_empty())
 	{
 		m.extras.merge_from(&src.mesh.extras);
@@ -428,6 +441,63 @@ fn Value val_instances(SceneInstanceSet inst, Allocator allocator) @private
 	};
 }
 
+fn Value val_light(mesh::SceneLight light, Allocator allocator) @private
+{
+	mesh::SceneLight* lp = alloc::new(allocator, mesh::SceneLight);
+	if (light.allocator == allocator)
+	{
+		*lp = light;
+	}
+	else
+	{
+		*lp = light.clone(allocator);
+		light.free();
+	}
+	return {
+		.kind = LIGHT,
+		.allocator = allocator,
+		.light = lp,
+	};
+}
+
+fn Value val_camera(mesh::SceneCamera cam, Allocator allocator) @private
+{
+	mesh::SceneCamera* cp = alloc::new(allocator, mesh::SceneCamera);
+	if (cam.allocator == allocator)
+	{
+		*cp = cam;
+	}
+	else
+	{
+		*cp = cam.clone(allocator);
+		cam.free();
+	}
+	return {
+		.kind = CAMERA,
+		.allocator = allocator,
+		.camera = cp,
+	};
+}
+
+fn Value val_socket(mesh::SceneSocket sock, Allocator allocator) @private
+{
+	mesh::SceneSocket* sp = alloc::new(allocator, mesh::SceneSocket);
+	if (sock.allocator == allocator)
+	{
+		*sp = sock;
+	}
+	else
+	{
+		*sp = sock.clone(allocator);
+		sock.free();
+	}
+	return {
+		.kind = SOCKET,
+		.allocator = allocator,
+		.socket = sp,
+	};
+}
+
 fn Value val_vec3_tuple(Vec3d v, Allocator allocator) @private
 {
 	Value tup = val_seq(TUPLE, allocator, 3);
@@ -525,6 +595,24 @@ fn void Value.free(&self)
 				self.inst_set.free();
 				alloc::free(self.allocator, self.inst_set);
 			}
+		case LIGHT:
+			if (self.light != null)
+			{
+				self.light.free();
+				alloc::free(self.allocator, self.light);
+			}
+		case CAMERA:
+			if (self.camera != null)
+			{
+				self.camera.free();
+				alloc::free(self.allocator, self.camera);
+			}
+		case SOCKET:
+			if (self.socket != null)
+			{
+				self.socket.free();
+				alloc::free(self.allocator, self.socket);
+			}
 	}
 	*self = {};
 }
@@ -597,6 +685,12 @@ fn Value Value.clone(&self, Allocator allocator)
 			return out;
 		case INSTANCES:
 			return val_instances(self.inst_set.clone(allocator), allocator);
+		case LIGHT:
+			return val_light(self.light.clone(allocator), allocator);
+		case CAMERA:
+			return val_camera(self.camera.clone(allocator), allocator);
+		case SOCKET:
+			return val_socket(self.socket.clone(allocator), allocator);
 	}
 }
 
@@ -620,6 +714,9 @@ fn bool value_is_truthy(Value* v) @local
 		case ANIM_DEF:          return true;
 		case RECORD:            return v.fields != null && v.fields.len() > 0;
 		case INSTANCES:         return true;
+		case LIGHT:             return true;
+		case CAMERA:            return true;
+		case SOCKET:            return true;
 	}
 }
 
@@ -790,6 +887,68 @@ fn bool value_equals(Value* a, Value* b) @local
 				{
 					return false;
 				}
+			}
+			return true;
+		case LIGHT:
+			if (a.light == null || b.light == null) return a.light == b.light;
+			mesh::SceneLight* la = a.light;
+			mesh::SceneLight* lb = b.light;
+			if (la.kind != lb.kind
+				|| la.color != lb.color
+				|| la.intensity != lb.intensity
+				|| la.range != lb.range
+				|| la.inner_cone_deg != lb.inner_cone_deg
+				|| la.outer_cone_deg != lb.outer_cone_deg
+				|| la.translation != lb.translation
+				|| la.rotation != lb.rotation
+				|| la.extras.entries.len() != lb.extras.entries.len()
+				|| la.anims.len() != lb.anims.len())
+			{
+				return false;
+			}
+			foreach (i, &ea : la.extras.entries)
+			{
+				mesh::ExtraEntry eb = lb.extras.entries[i];
+				if (ea.key != eb.key || ea.json_val != eb.json_val) return false;
+			}
+			return true;
+		case CAMERA:
+			if (a.camera == null || b.camera == null) return a.camera == b.camera;
+			mesh::SceneCamera* ca = a.camera;
+			mesh::SceneCamera* cb = b.camera;
+			if (ca.fov_deg != cb.fov_deg
+				|| ca.znear != cb.znear
+				|| ca.zfar != cb.zfar
+				|| ca.aspect != cb.aspect
+				|| ca.translation != cb.translation
+				|| ca.rotation != cb.rotation
+				|| ca.extras.entries.len() != cb.extras.entries.len()
+				|| ca.anims.len() != cb.anims.len())
+			{
+				return false;
+			}
+			foreach (i, &ea : ca.extras.entries)
+			{
+				mesh::ExtraEntry eb = cb.extras.entries[i];
+				if (ea.key != eb.key || ea.json_val != eb.json_val) return false;
+			}
+			return true;
+		case SOCKET:
+			if (a.socket == null || b.socket == null) return a.socket == b.socket;
+			mesh::SceneSocket* sa = a.socket;
+			mesh::SceneSocket* sb = b.socket;
+			if (sa.translation != sb.translation
+				|| sa.rotation != sb.rotation
+				|| sa.scale != sb.scale
+				|| sa.extras.entries.len() != sb.extras.entries.len()
+				|| sa.anims.len() != sb.anims.len())
+			{
+				return false;
+			}
+			foreach (i, &ea : sa.extras.entries)
+			{
+				mesh::ExtraEntry eb = sb.extras.entries[i];
+				if (ea.key != eb.key || ea.json_val != eb.json_val) return false;
 			}
 			return true;
 	}
@@ -1053,6 +1212,7 @@ fn void Evaluator.init(&self, Allocator allocator)
 	self.err_buf.init(allocator);
 	self.eval_popped_undos.init(allocator);
 	self.import_stack.init(allocator);
+	self.imported_files.init(allocator);
 	if (try detected_exe_dir = resolve_current_exe_dir(allocator))
 	{
 		self.exe_dir = detected_exe_dir;
@@ -1095,8 +1255,37 @@ fn void Evaluator.free(&self)
 	free_owned_str(&self.sandbox_root, self.allocator);
 	foreach (&p : self.import_stack) free_owned_str(p, self.allocator);
 	self.import_stack.free();
+	foreach (&p : self.imported_files) free_owned_str(p, self.allocator);
+	self.imported_files.free();
 
 	self.err_buf.free();
+}
+
+<*
+ Record a resolved imported file path in `self.imported_files` if not already present.
+
+ @param [&inout] self : "Evaluator tracking imported paths"
+ @param [in] resolved : "Canonical resolved file path (copied)"
+*>
+fn void Evaluator.record_imported_file(&self, String resolved)
+{
+	if (resolved.len == 0) return;
+	foreach (existing : self.imported_files)
+	{
+		if (existing == resolved) return;
+	}
+	self.imported_files.push(dup_owned_str(resolved, self.allocator));
+}
+
+<*
+ Clear all tracked imported file paths from `self.imported_files`.
+
+ @param [&inout] self : "Evaluator whose import list should be cleared"
+*>
+fn void Evaluator.clear_imported_files(&self)
+{
+	foreach (&p : self.imported_files) free_owned_str(p, self.allocator);
+	self.imported_files.clear();
 }
 
 <*
@@ -1453,6 +1642,21 @@ fn Value? EvalCtx.lookup_ident(&self, String name, sz line, sz col)
 		return val_instances(ni.inst.clone(self.ev.allocator), self.ev.allocator);
 	}
 
+	if (try nl = self.ev.scene.find_light(name))
+	{
+		return val_light(nl.light.clone(self.ev.allocator), self.ev.allocator);
+	}
+
+	if (try nc = self.ev.scene.find_camera(name))
+	{
+		return val_camera(nc.camera.clone(self.ev.allocator), self.ev.allocator);
+	}
+
+	if (try ns = self.ev.scene.find_socket(name))
+	{
+		return val_socket(ns.socket.clone(self.ev.allocator), self.ev.allocator);
+	}
+
 	if (try mat_id = self.ev.scene.find_material(name))
 	{
 		return val_mat(self.ev.scene.material_of(mat_id), self.ev.allocator);
@@ -1615,6 +1819,66 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 				val = {};
 				var_map_remove(&self.ev.vars, name);
 				self.ev.scene.set_instance_set(name, inst);
+				result_add_modified_part(self.res, name);
+				return;
+			}
+
+			if (val.kind == LIGHT)
+			{
+				String name = stmt.assign.name;
+				if (name.len > 0 && name[0] == '_')
+				{
+					Value moved = val;
+					val = {};
+					var_map_set(&self.ev.vars, name, moved);
+					return;
+				}
+
+				mesh::SceneLight light = *val.light;
+				alloc::free(val.allocator, val.light);
+				val = {};
+				var_map_remove(&self.ev.vars, name);
+				self.ev.scene.set_light(name, light);
+				result_add_modified_part(self.res, name);
+				return;
+			}
+
+			if (val.kind == CAMERA)
+			{
+				String name = stmt.assign.name;
+				if (name.len > 0 && name[0] == '_')
+				{
+					Value moved = val;
+					val = {};
+					var_map_set(&self.ev.vars, name, moved);
+					return;
+				}
+
+				mesh::SceneCamera cam = *val.camera;
+				alloc::free(val.allocator, val.camera);
+				val = {};
+				var_map_remove(&self.ev.vars, name);
+				self.ev.scene.set_camera(name, cam);
+				result_add_modified_part(self.res, name);
+				return;
+			}
+
+			if (val.kind == SOCKET)
+			{
+				String name = stmt.assign.name;
+				if (name.len > 0 && name[0] == '_')
+				{
+					Value moved = val;
+					val = {};
+					var_map_set(&self.ev.vars, name, moved);
+					return;
+				}
+
+				mesh::SceneSocket sock = *val.socket;
+				alloc::free(val.allocator, val.socket);
+				val = {};
+				var_map_remove(&self.ev.vars, name);
+				self.ev.scene.set_socket(name, sock);
 				result_add_modified_part(self.res, name);
 				return;
 			}
@@ -2853,6 +3117,8 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "smoothstep":
 		case "step":
 		case "rand":
+		case "rand_range":
+		case "pick":
 		case "range":
 		case "len":
 			return self.eval_math_builtin(prog, e, args, piped);
@@ -2879,7 +3145,18 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 			return self.eval_material_builtin(prog, e, args, piped);
 
 		case "color":
-			return self.eval_color_builtin(prog, e, args, piped);
+			return self.eval_color_dispatch(prog, e, args, piped);
+
+		case "point_light":
+		case "spot_light":
+		case "dir_light":
+		case "camera":
+		case "socket":
+		case "marker":
+			return self.eval_scene_node_builtin(prog, e, args, piped);
+
+		case "look_at":
+			return self.eval_op_look_at(prog, e, args, piped);
 
 		case "empty":
 		case "box":
@@ -2898,6 +3175,8 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "head_base":
 		case "hand_base":
 		case "humanoid_base":
+		case "heightfield":
+		case "trigger_box":
 			return self.eval_prim_builtin(prog, e, args, piped);
 
 		case "vfx_ribbon":
@@ -3000,6 +3279,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "scale":
 		case "align":
 		case "on":
+		case "against":
 		case "ground":
 		case "center":
 		case "pivot":
@@ -3034,6 +3314,8 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "uv_jitter":
 		case "uv_weight":
 		case "crease":
+		case "carve_curve":
+		case "paint_vcolor":
 		case "add":
 		case "union":
 		case "cut":
@@ -3118,7 +3400,7 @@ fn bool is_axis_param(String param_name) @local @inline
 	return param_name == "axis" || param_name.ends_with("_axis");
 }
 
-fn bool is_axis_ident_name(String name) @local @inline
+fn bool is_axis_ident_name(String name) @private @inline
 {
 	return name == "x" || name == "y" || name == "z" || name == "X" || name == "Y" || name == "Z";
 }
@@ -3277,22 +3559,28 @@ fn Value? EvalCtx.eval_scene_cmd(&self, Program* prog, Expr e, CallArg[] args, V
 			defer v.free();
 			if (v.kind != STRING || v.str.len == 0)
 			{
-				self.set_error(e.line, e.col, "del() expects a non-empty part, group, or instance set name string");
+				self.set_error(e.line, e.col, "del() expects a non-empty part, group, instance set, light, camera, or socket name string");
 				return EVAL_ERROR~;
 			}
 			bool removed_part = self.ev.scene.remove_part(v.str);
 			bool removed_group = self.ev.scene.remove_group(v.str);
 			bool removed_inst = self.ev.scene.remove_instance_set(v.str);
+			bool removed_light = self.ev.scene.remove_light(v.str);
+			bool removed_cam = self.ev.scene.remove_camera(v.str);
+			bool removed_sock = self.ev.scene.remove_socket(v.str);
 			bool removed_var = false;
 			if (self.ev.vars.has_key(v.str))
 			{
 				var_map_remove(&self.ev.vars, v.str);
 				removed_var = true;
 			}
-			if (removed_part || removed_group || removed_inst) result_remove_modified_part(self.res, v.str);
-			if (!removed_part && !removed_group && !removed_inst && !removed_var)
+			if (removed_part || removed_group || removed_inst || removed_light || removed_cam || removed_sock)
 			{
-				self.set_errorf(e.line, e.col, "del(): part, group, instance set, or variable '%s' not found", v.str);
+				result_remove_modified_part(self.res, v.str);
+			}
+			if (!removed_part && !removed_group && !removed_inst && !removed_light && !removed_cam && !removed_sock && !removed_var)
+			{
+				self.set_errorf(e.line, e.col, "del(): part, group, instance set, light, camera, socket, or variable '%s' not found", v.str);
 				return EVAL_ERROR~;
 			}
 			return val_none();
@@ -3305,12 +3593,12 @@ fn Value? EvalCtx.eval_scene_cmd(&self, Program* prog, Expr e, CallArg[] args, V
 			defer v.free();
 			if (v.kind != STRING || v.str.len == 0)
 			{
-				self.set_errorf(e.line, e.col, "%s() expects a non-empty part, group, or instance set name string", e.call.callee);
+				self.set_errorf(e.line, e.col, "%s() expects a non-empty part, group, instance set, light, camera, or socket name string", e.call.callee);
 				return EVAL_ERROR~;
 			}
 			if (!self.ev.scene.set_hidden(v.str, do_hide))
 			{
-				self.set_errorf(e.line, e.col, "%s(): part, group, or instance set '%s' not found", e.call.callee, v.str);
+				self.set_errorf(e.line, e.col, "%s(): part, group, instance set, light, camera, or socket '%s' not found", e.call.callee, v.str);
 				return EVAL_ERROR~;
 			}
 			return val_none();
@@ -3368,13 +3656,15 @@ fn Value? EvalCtx.eval_scene_cmd(&self, Program* prog, Expr e, CallArg[] args, V
 fn Value? EvalCtx.eval_math_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
 {
 	String name = e.call.callee;
-	if (piped != null && name != "len")
+	if (piped != null && name != "len" && name != "pick")
 	{
 		self.set_errorf(e.line, e.col, "'%s' does not accept a piped target", name);
 		return EVAL_ERROR~;
 	}
 
 	if (name == "rand") return self.eval_rand(prog, e, args);
+	if (name == "rand_range") return self.eval_rand_range(prog, e, args);
+	if (name == "pick") return self.eval_pick(prog, e, args, piped);
 	self.reject_kwargs(args, name)!;
 
 	if (name == "len")
@@ -3566,6 +3856,565 @@ fn Value? EvalCtx.eval_rand(&self, Program* prog, Expr e, CallArg[] args)
 		return EVAL_ERROR~;
 	}
 	return val_num(kmath::det_rand(i_val, seed_val));
+}
+
+fn Value? EvalCtx.eval_rand_range(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double lo = 0.0;
+	double hi = 0.0;
+	bool has_lo = false;
+	bool has_hi = false;
+	long seed_val = 0;
+	String[*] pos_names = { "lo", "hi", "seed" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "rand_range")!;
+		switch (key)
+		{
+			case "lo": case "min":
+				lo = self.expect_num(&v, arg.line, arg.col, "rand_range lo")!;
+				has_lo = true;
+			case "hi": case "max":
+				hi = self.expect_num(&v, arg.line, arg.col, "rand_range hi")!;
+				has_hi = true;
+			case "seed":
+				seed_val = self.expect_long(&v, arg.line, arg.col, "rand_range seed")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'rand_range'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_lo || !has_hi)
+	{
+		self.set_error(e.line, e.col, "rand_range() requires (lo, hi[, seed])");
+		return EVAL_ERROR~;
+	}
+	double r = kmath::det_rand(seed_val, 0);
+	return self.checked_num(lo + r * (hi - lo), e.line, e.col);
+}
+
+fn Value? EvalCtx.eval_pick(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	Value seq;
+	defer seq.free();
+	bool has_seq = false;
+	long seed_val = 0;
+	CallArg[] rest = args;
+
+	if (piped != null)
+	{
+		seq = *piped;
+		*piped = {};
+		has_seq = true;
+	}
+
+	String[*] piped_pos = { "seed" };
+	String[*] direct_pos = { "items", "seed" };
+	String[] pos_names = piped != null ? piped_pos[..] : direct_pos[..];
+	sz pos = 0;
+	foreach (arg : rest)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names, "pick")!;
+		switch (key)
+		{
+			case "items": case "list": case "seq":
+				if (has_seq)
+				{
+					self.set_error(arg.line, arg.col, "Multiple sequence values passed to pick()");
+					return EVAL_ERROR~;
+				}
+				seq = v;
+				v = {};
+				has_seq = true;
+			case "seed":
+				seed_val = self.expect_long(&v, arg.line, arg.col, "pick seed")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'pick'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_seq)
+	{
+		self.set_error(e.line, e.col, "pick() requires a non-empty list or tuple");
+		return EVAL_ERROR~;
+	}
+	if ((seq.kind != LIST && seq.kind != TUPLE) || seq.elems == null || seq.elems.len() == 0)
+	{
+		self.set_error(e.line, e.col, "pick() expects a non-empty list or tuple");
+		return EVAL_ERROR~;
+	}
+	double r = kmath::det_rand(seed_val, 1);
+	sz idx = (sz)math::floor(r * (double)seq.elems.len());
+	if (idx >= seq.elems.len()) idx = seq.elems.len() - 1;
+	return seq.elems.get_ref(idx).clone(self.ev.allocator);
+}
+
+fn void apply_group_material_recursive(SceneGroup* grp, bool has_faces, FaceSelector faces_sel, MatId id) @private
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (has_faces)
+				{
+					mesh::op_set_faces_material(&c.mesh, faces_sel, id);
+				}
+				else
+				{
+					c.mesh.set_material(id);
+				}
+			case GROUP:
+				if (c.group != null)
+				{
+					apply_group_material_recursive(c.group, has_faces, faces_sel, id);
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn Value? EvalCtx.apply_group_color(&self, Program* prog, Value* target, CallArg[] args, sz line, sz col)
+{
+	FaceSelector faces_sel;
+	bool has_faces = false;
+	Vec4f rgba = self.parse_mesh_color_args(prog, args, line, col, &faces_sel, &has_faces)!;
+	MaterialDef def = mesh::default_material();
+	def.base_color = rgba;
+	MatId id = self.upsert_inline_material(def);
+	apply_group_material_recursive(target.group, has_faces, faces_sel, id);
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_color_dispatch(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	if (piped != null)
+	{
+		if (piped.kind == GROUP) return self.apply_group_color(prog, piped, args, e.line, e.col);
+		return self.eval_color_builtin(prog, e, args, piped);
+	}
+	if (args.len > 0 && args[0].name.len == 0)
+	{
+		Value first = self.eval_expr(prog, args[0].value)!;
+		defer first.free();
+		if (first.kind == GROUP) return self.apply_group_color(prog, &first, args[1..], e.line, e.col);
+		if (first.kind == MESH) return self.apply_mesh_color(prog, &first, args[1..], e.line, e.col);
+		if (first.kind == MATERIAL)
+		{
+			Vec4f rgba = self.parse_color_args(prog, args[1..], null, e.line, e.col)!;
+			MaterialDef mat = *first.mat;
+			mat.name = {};
+			mat.base_color = rgba;
+			Value out = val_mat(mat, self.ev.allocator);
+			out.pending_mat_anims = clone_pending_mat_anims(first.pending_mat_anims, self.ev.allocator);
+			return out;
+		}
+		Vec4f rgba = self.parse_color_args(prog, args, &first, e.line, e.col)!;
+		MaterialDef mat = mesh::default_material();
+		mat.name = {};
+		mat.base_color = rgba;
+		return val_mat(mat, self.ev.allocator);
+	}
+	return self.eval_color_builtin(prog, e, args, null);
+}
+
+fn Value? EvalCtx.eval_scene_node_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
+{
+	String name = e.call.callee;
+	if (piped != null)
+	{
+		self.set_errorf(e.line, e.col, "'%s' cannot receive a piped target", name);
+		return EVAL_ERROR~;
+	}
+
+	switch (name)
+	{
+		case "point_light":
+			mesh::SceneLight light;
+			light.init(self.ev.allocator);
+			light.kind = mesh::LightKind.POINT;
+			light.intensity = 10.0f;
+			defer catch light.free();
+
+			String[*] pos_names = { "color", "intensity", "range", "pos" };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				String key = self.resolve_arg_key(arg, &pos, pos_names[..], name)!;
+				switch (key)
+				{
+					case "color":
+						Vec4f c = self.expect_color(&v, arg.line, arg.col, "point_light color")!;
+						light.color = { c.x, c.y, c.z };
+					case "intensity":
+						double val = self.expect_num(&v, arg.line, arg.col, "point_light intensity")!;
+						if (val < 0.0)
+						{
+							self.set_error(arg.line, arg.col, "point_light() intensity must be >= 0");
+							return EVAL_ERROR~;
+						}
+						light.intensity = (float)val;
+					case "range":
+						double val = self.expect_num(&v, arg.line, arg.col, "point_light range")!;
+						if (val < 0.0)
+						{
+							self.set_error(arg.line, arg.col, "point_light() range must be >= 0");
+							return EVAL_ERROR~;
+						}
+						light.range = (float)val;
+					case "pos": case "position":
+						light.translation = self.expect_vec3(&v, arg.line, arg.col, "point_light pos")!;
+					default:
+						self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'point_light'", arg.name);
+						return EVAL_ERROR~;
+				}
+			}
+			return val_light(light, self.ev.allocator);
+
+		case "spot_light":
+			mesh::SceneLight light;
+			light.init(self.ev.allocator);
+			light.kind = mesh::LightKind.SPOT;
+			light.intensity = 20.0f;
+			light.inner_cone_deg = 25.0f;
+			light.outer_cone_deg = 45.0f;
+			defer catch light.free();
+
+			bool has_target = false;
+			bool has_dir = false;
+			Vec3d target_pos = { 0.0, 0.0, 0.0 };
+			Vec3d dir_vec = { 0.0, -1.0, 0.0 };
+			Vec3d up_vec = { 0.0, 1.0, 0.0 };
+			String[*] pos_names = { "color", "intensity", "range", "inner", "outer", "pos", "target" };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				String key = self.resolve_arg_key(arg, &pos, pos_names[..], name)!;
+				switch (key)
+				{
+					case "color":
+						Vec4f c = self.expect_color(&v, arg.line, arg.col, "spot_light color")!;
+						light.color = { c.x, c.y, c.z };
+					case "intensity":
+						double val = self.expect_num(&v, arg.line, arg.col, "spot_light intensity")!;
+						if (val < 0.0)
+						{
+							self.set_error(arg.line, arg.col, "spot_light() intensity must be >= 0");
+							return EVAL_ERROR~;
+						}
+						light.intensity = (float)val;
+					case "range":
+						double val = self.expect_num(&v, arg.line, arg.col, "spot_light range")!;
+						if (val < 0.0)
+						{
+							self.set_error(arg.line, arg.col, "spot_light() range must be >= 0");
+							return EVAL_ERROR~;
+						}
+						light.range = (float)val;
+					case "inner": case "inner_cone":
+						light.inner_cone_deg = (float)self.expect_num(&v, arg.line, arg.col, "spot_light inner")!;
+					case "outer": case "outer_cone":
+						light.outer_cone_deg = (float)self.expect_num(&v, arg.line, arg.col, "spot_light outer")!;
+					case "pos": case "position":
+						light.translation = self.expect_vec3(&v, arg.line, arg.col, "spot_light pos")!;
+					case "target":
+						target_pos = self.expect_vec3(&v, arg.line, arg.col, "spot_light target")!;
+						has_target = true;
+					case "dir": case "direction":
+						dir_vec = self.expect_vec3(&v, arg.line, arg.col, "spot_light dir")!;
+						has_dir = true;
+					case "up":
+						up_vec = self.expect_vec3(&v, arg.line, arg.col, "spot_light up")!;
+					default:
+						self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'spot_light'", arg.name);
+						return EVAL_ERROR~;
+				}
+			}
+			if (light.inner_cone_deg < 0.0f || light.outer_cone_deg <= 0.0f
+				|| light.outer_cone_deg > 90.0f || light.inner_cone_deg > light.outer_cone_deg)
+			{
+				self.set_error(e.line, e.col, "spot_light() requires 0 <= inner <= outer <= 90 degrees (with outer > 0)");
+				return EVAL_ERROR~;
+			}
+			if (has_target)
+			{
+				light.rotation = mesh::scene_look_at_quat(light.translation, target_pos, up_vec);
+			}
+			else if (has_dir)
+			{
+				if (dir_vec.dot(dir_vec) <= 1e-18)
+				{
+					self.set_error(e.line, e.col, "spot_light() dir cannot be zero");
+					return EVAL_ERROR~;
+				}
+				light.rotation = mesh::scene_look_at_quat({ 0.0, 0.0, 0.0 }, dir_vec, up_vec);
+			}
+			return val_light(light, self.ev.allocator);
+
+		case "dir_light":
+			mesh::SceneLight light;
+			light.init(self.ev.allocator);
+			light.kind = mesh::LightKind.DIRECTIONAL;
+			light.intensity = 3.0f;
+			defer catch light.free();
+
+			bool has_target = false;
+			Vec3d target_pos = { 0.0, 0.0, 0.0 };
+			Vec3d dir_vec = { 0.0, -1.0, 0.0 };
+			Vec3d up_vec = { 0.0, 1.0, 0.0 };
+			String[*] pos_names = { "color", "intensity", "dir", "target" };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				String key = self.resolve_arg_key(arg, &pos, pos_names[..], name)!;
+				switch (key)
+				{
+					case "color":
+						Vec4f c = self.expect_color(&v, arg.line, arg.col, "dir_light color")!;
+						light.color = { c.x, c.y, c.z };
+					case "intensity":
+						double val = self.expect_num(&v, arg.line, arg.col, "dir_light intensity")!;
+						if (val < 0.0)
+						{
+							self.set_error(arg.line, arg.col, "dir_light() intensity must be >= 0");
+							return EVAL_ERROR~;
+						}
+						light.intensity = (float)val;
+					case "dir": case "direction":
+						dir_vec = self.expect_vec3(&v, arg.line, arg.col, "dir_light dir")!;
+					case "pos": case "position":
+						light.translation = self.expect_vec3(&v, arg.line, arg.col, "dir_light pos")!;
+					case "target":
+						target_pos = self.expect_vec3(&v, arg.line, arg.col, "dir_light target")!;
+						has_target = true;
+					case "up":
+						up_vec = self.expect_vec3(&v, arg.line, arg.col, "dir_light up")!;
+					default:
+						self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'dir_light'", arg.name);
+						return EVAL_ERROR~;
+				}
+			}
+			if (has_target)
+			{
+				light.rotation = mesh::scene_look_at_quat(light.translation, target_pos, up_vec);
+			}
+			else
+			{
+				if (dir_vec.dot(dir_vec) <= 1e-18)
+				{
+					self.set_error(e.line, e.col, "dir_light() dir cannot be zero");
+					return EVAL_ERROR~;
+				}
+				light.rotation = mesh::scene_look_at_quat({ 0.0, 0.0, 0.0 }, dir_vec, up_vec);
+			}
+			return val_light(light, self.ev.allocator);
+
+		case "camera":
+			mesh::SceneCamera cam;
+			cam.init(self.ev.allocator);
+			cam.fov_deg = 55.0f;
+			cam.znear = 0.1f;
+			cam.zfar = 0.0f;
+			cam.aspect = 0.0f;
+			defer catch cam.free();
+
+			bool has_target = false;
+			Vec3d target_pos = { 0.0, 0.0, 0.0 };
+			Vec3d up_vec = { 0.0, 1.0, 0.0 };
+			String[*] pos_names = { "fov", "near", "far", "aspect", "pos", "target" };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				String key = self.resolve_arg_key(arg, &pos, pos_names[..], name)!;
+				switch (key)
+				{
+					case "fov":
+						cam.fov_deg = (float)self.expect_num(&v, arg.line, arg.col, "camera fov")!;
+					case "near": case "znear":
+						cam.znear = (float)self.expect_num(&v, arg.line, arg.col, "camera near")!;
+					case "far": case "zfar":
+						cam.zfar = (float)self.expect_num(&v, arg.line, arg.col, "camera far")!;
+					case "aspect":
+						cam.aspect = (float)self.expect_num(&v, arg.line, arg.col, "camera aspect")!;
+					case "pos": case "position":
+						cam.translation = self.expect_vec3(&v, arg.line, arg.col, "camera pos")!;
+					case "target":
+						target_pos = self.expect_vec3(&v, arg.line, arg.col, "camera target")!;
+						has_target = true;
+					case "up":
+						up_vec = self.expect_vec3(&v, arg.line, arg.col, "camera up")!;
+					default:
+						self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'camera'", arg.name);
+						return EVAL_ERROR~;
+				}
+			}
+			if (cam.fov_deg <= 0.0f || cam.fov_deg >= 180.0f)
+			{
+				self.set_error(e.line, e.col, "camera() fov must be in (0, 180) degrees");
+				return EVAL_ERROR~;
+			}
+			if (cam.znear <= 0.0f || cam.zfar < 0.0f || (cam.zfar > 0.0f && cam.zfar <= cam.znear))
+			{
+				self.set_error(e.line, e.col, "camera() requires near > 0 and far == 0 or far > near");
+				return EVAL_ERROR~;
+			}
+			if (cam.aspect < 0.0f)
+			{
+				self.set_error(e.line, e.col, "camera() aspect must be >= 0");
+				return EVAL_ERROR~;
+			}
+			if (has_target)
+			{
+				cam.rotation = mesh::scene_look_at_quat(cam.translation, target_pos, up_vec);
+			}
+			return val_camera(cam, self.ev.allocator);
+
+		case "socket":
+		case "marker":
+			mesh::SceneSocket sock;
+			sock.init(self.ev.allocator);
+			defer catch sock.free();
+
+			String[*] pos_names = { "pos", "rot", "scale" };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				String key = self.resolve_arg_key(arg, &pos, pos_names[..], name)!;
+				switch (key)
+				{
+					case "pos": case "position":
+						sock.translation = self.expect_vec3(&v, arg.line, arg.col, string::tformat("%s pos", name))!;
+					case "rot": case "rotation":
+						Vec3d deg = self.expect_vec3(&v, arg.line, arg.col, string::tformat("%s rot", name))!;
+						sock.rotation = kmath::quat_from_euler_deg(deg);
+					case "scale":
+						if (v.kind == NUMBER)
+						{
+							double s = self.expect_num(&v, arg.line, arg.col, string::tformat("%s scale", name))!;
+							sock.scale = { s, s, s };
+						}
+						else
+						{
+							sock.scale = self.expect_vec3(&v, arg.line, arg.col, string::tformat("%s scale", name))!;
+						}
+						if (sock.scale.x == 0.0 || sock.scale.y == 0.0 || sock.scale.z == 0.0)
+						{
+							self.set_errorf(arg.line, arg.col, "%s() scale factors must be non-zero", name);
+							return EVAL_ERROR~;
+						}
+					default:
+						self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, name);
+						return EVAL_ERROR~;
+				}
+			}
+			return val_socket(sock, self.ev.allocator);
+
+		default:
+			return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_op_look_at(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	Value node;
+	defer node.free();
+	CallArg[] rest = args;
+
+	if (piped != null)
+	{
+		if (piped.kind != LIGHT && piped.kind != CAMERA && piped.kind != SOCKET)
+		{
+			self.set_error(e.line, e.col, "look_at() target must be a light, camera, or socket");
+			return EVAL_ERROR~;
+		}
+		node = *piped;
+		*piped = {};
+	}
+	else
+	{
+		if (args.len == 0 || args[0].name.len > 0)
+		{
+			self.set_error(e.line, e.col, "look_at() requires a light, camera, or socket as piped input or first argument");
+			return EVAL_ERROR~;
+		}
+		node = self.eval_expr(prog, args[0].value)!;
+		if (node.kind != LIGHT && node.kind != CAMERA && node.kind != SOCKET)
+		{
+			self.set_error(args[0].line, args[0].col, "look_at() first argument must be a light, camera, or socket");
+			return EVAL_ERROR~;
+		}
+		rest = args[1..];
+	}
+
+	bool has_target = false;
+	Vec3d target_pos = { 0.0, 0.0, 0.0 };
+	Vec3d up_vec = { 0.0, 1.0, 0.0 };
+	String[*] pos_names = { "target", "up" };
+	sz pos = 0;
+
+	foreach (arg : rest)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "look_at")!;
+		switch (key)
+		{
+			case "target":
+				target_pos = self.expect_vec3(&v, arg.line, arg.col, "look_at target")!;
+				has_target = true;
+			case "up":
+				up_vec = self.expect_vec3(&v, arg.line, arg.col, "look_at up")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'look_at'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_target)
+	{
+		self.set_error(e.line, e.col, "look_at() requires a target 3-tuple (x, y, z)");
+		return EVAL_ERROR~;
+	}
+
+	switch (node.kind)
+	{
+		case LIGHT:
+			node.light.rotation = mesh::scene_look_at_quat(node.light.translation, target_pos, up_vec);
+		case CAMERA:
+			node.camera.rotation = mesh::scene_look_at_quat(node.camera.translation, target_pos, up_vec);
+		case SOCKET:
+			node.socket.rotation = mesh::scene_look_at_quat(node.socket.translation, target_pos, up_vec);
+		default:
+			unreachable();
+	}
+
+	Value out = node;
+	node = {};
+	return out;
 }
 
 fn Value? EvalCtx.eval_range(&self, Program* prog, Expr e, CallArg[] args)
@@ -4087,6 +4936,8 @@ fn void? EvalCtx.eval_import_stmt(&self, Stmt stmt)
 		StmtId sub_sid = self.ev.retained_programs[imp_prog_idx].top_stmts[i];
 		self.eval_stmt(imp_prog_idx, sub_sid)!;
 	}
+
+	self.ev.record_imported_file(resolved);
 
 	if (!imp_has_def && self.ev.retained_programs.len() == imp_prog_idx + 1)
 	{

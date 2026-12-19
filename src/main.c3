@@ -7,7 +7,10 @@ import std::collections::list;
 import std::io;
 import std::io::file;
 import std::io::path;
+import libc;
 import std::math;
+import std::thread;
+import std::time;
 import kiln::mesh;
 import kiln::tex;
 import kiln::glb;
@@ -27,7 +30,7 @@ Usage:
   kiln --mcp [--root DIR]
   kiln --mcp-http <port> [--root DIR]
   kiln eval <file.kiln> [-o, --out out.glb] [--preview [view:]out.png]... [--view VIEW]
-            [--time SEC] [--anim-frames N]
+            [--camera NAME] [--time SEC] [--anim-frames N]
             [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
             [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG] [--focus TARGET]
             [--ref ref.png] [--width N] [--height N] [--wireframe] [--merge]
@@ -36,27 +39,28 @@ Usage:
             [--material NAME]... [--atlas] [--ao-samples N] [--ao-in-albedo N]
             [--edge-width M] [--channel CH] [--maps-dir DIR] [--preset NAME]
             [--textures FMT] [--ktx-quality N]
-  kiln build <file.kiln> [same options as eval]
+  kiln build <file.kiln> [same options as eval] [--watch] [--watch-ms N]
   kiln export <file.kiln> -o, --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--cull-hidden] [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
-              [--preview [view:]out.png]... [--view VIEW] [--time SEC] [--anim-frames N]
+              [--preview [view:]out.png]... [--view VIEW] [--camera NAME] [--time SEC] [--anim-frames N]
               [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
               [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG]
               [--focus TARGET] [--ref ref.png] [--width N] [--height N] [--wireframe]
               [--bake [RES]] [--res RES] [--bake-flat] [--material NAME]... [--atlas]
               [--ao-samples N] [--ao-in-albedo N] [--edge-width M] [--channel CH]
               [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
+              [--watch] [--watch-ms N]
   kiln bake <file.kiln> [-o, --out out.glb] [--res 512] [--bake [RES]] [--bake-flat] [--material NAME]...
             [--atlas] [--ao-samples 32] [--ao-in-albedo 0.30] [--edge-width M]
             [--collider MODE] [--cull-hidden] [--quantize] [--batch-flat] [--lods N]
-            [--lod-ratio R] [--preview [view:]out.png]... [--view VIEW] [--time SEC]
+            [--lod-ratio R] [--preview [view:]out.png]... [--view VIEW] [--camera NAME] [--time SEC]
             [--anim-frames N] [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K]
             [--cam-dist M] [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp]
             [--fov DEG] [--focus TARGET] [--ref ref.png] [--width N] [--height N]
             [--wireframe] [--channel CH] [--maps-dir DIR] [--merge] [--part NAME]
-            [--preset NAME] [--textures FMT] [--ktx-quality N]
+            [--preset NAME] [--textures FMT] [--ktx-quality N] [--watch] [--watch-ms N]
   kiln presets
-  kiln inspect <file.kiln> [--part NAME] [--lint] [--contacts all|cross-group|summary]
+  kiln inspect <file.kiln> [--part NAME] [--lint] [--contacts all|cross-group|summary] [--json]
   kiln measure <front.png> [side.png] [--height M]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|vfx|expressions|mcp]
 
@@ -363,6 +367,10 @@ fn PreviewSpec? parse_preview_spec(String raw, DString* err_out = null) @local
 	};
 }
 
+const int DEFAULT_WATCH_MS @local = 250;
+const int MIN_WATCH_MS @local = 50;
+const int MAX_WATCH_MS @local = 10000;
+
 <* Parsed options for `eval`, `build`, `export`, and `bake` CLI subcommands. *>
 struct ScriptCmdOpts
 {
@@ -374,6 +382,8 @@ struct ScriptCmdOpts
 	String out_path;
 	<* Optional reference PNG path (borrowed from CLI arguments). *>
 	String ref_path;
+	<* Optional named scene camera for preview rendering (borrowed from CLI arguments). *>
+	String camera_name;
 	<* Requested preview renders. *>
 	List {PreviewSpec} previews;
 	<* Selected preview channel string. *>
@@ -400,6 +410,10 @@ struct ScriptCmdOpts
 	float edge_width;
 	<* KTX2 encoding quality in `1..100`. *>
 	int ktx_quality;
+	<* True to watch entry and imported scripts for changes and rebuild. *>
+	bool watch;
+	<* Watch polling interval in milliseconds (clamped to `[50, 10000]`). *>
+	int watch_ms;
 	<* True to merge non-instanced scene parts. *>
 	bool merge;
 	<* True to cull occluded flush faces. *>
@@ -440,6 +454,7 @@ fn void ScriptCmdOpts.init(&self, ScriptCmdMode mode, Allocator allocator = mem)
 		.ao_samples = 32,
 		.ao_in_albedo = 0.30f,
 		.ktx_quality = 90,
+		.watch_ms = DEFAULT_WATCH_MS,
 		.preview_opts = { .anim_frames = 8 },
 	};
 	self.previews.init(allocator);
@@ -507,6 +522,30 @@ fn CliAction? parse_script_cmd_args(
 			case "--view":
 				view_str = take_flag_value(sub_args, &i, "--view", err_out)!;
 				has_explicit_view = true;
+			case "--camera":
+				String val = take_flag_value(sub_args, &i, "--camera", err_out)!;
+				if (val.len == 0)
+				{
+					cli_error(err_out, "error: --camera NAME cannot be empty");
+					return CLI_BAD_ARGS~;
+				}
+				opts.camera_name = val;
+			case "--watch":
+				if (cmd == "eval")
+				{
+					cli_error(err_out, "error: --watch is only supported for build, export, and bake");
+					return CLI_BAD_ARGS~;
+				}
+				opts.watch = true;
+			case "--watch-ms":
+				if (cmd == "eval")
+				{
+					cli_error(err_out, "error: --watch-ms is only supported for build, export, and bake");
+					return CLI_BAD_ARGS~;
+				}
+				String val = take_flag_value(sub_args, &i, "--watch-ms", err_out)!;
+				int raw_ms = parse_int_opt(val, "watch-ms", 1, int::max, "a positive integer", err_out)!;
+				opts.watch_ms = math::clamp(raw_ms, MIN_WATCH_MS, MAX_WATCH_MS);
 			case "--time":
 				String val = take_flag_value(sub_args, &i, "--time", err_out)!;
 				opts.preview_opts.anim_time = parse_double_opt(val, "time", -double::max, double::max, "a finite number", err_out: err_out)!;
@@ -681,7 +720,7 @@ fn CliAction? parse_script_cmd_args(
 		return CLI_BAD_ARGS~;
 	}
 
-	if (!has_explicit_view && (opts.preview_opts.has_cam_yaw || opts.preview_opts.has_cam_pitch || opts.preview_opts.has_cam_pos))
+	if (!has_explicit_view && (opts.preview_opts.has_cam_yaw || opts.preview_opts.has_cam_pitch || opts.preview_opts.has_cam_pos || opts.camera_name.len > 0))
 	{
 		view_str = "iso";
 	}
@@ -870,7 +909,12 @@ fn CliPreparedTextures? prepare_scene_textures(
 	return {};
 }
 
-fn bool export_and_report_glb(mesh::Scene* scene, ScriptCmdOpts* opts, tex::BakedScene* baked) @local
+fn bool export_and_report_glb(
+	mesh::Scene* scene,
+	ScriptCmdOpts* opts,
+	tex::BakedScene* baked,
+	bool atomic = false
+) @local => @pool()
 {
 	List {String} export_warnings;
 	export_warnings.init(mem);
@@ -880,9 +924,10 @@ fn bool export_and_report_glb(mesh::Scene* scene, ScriptCmdOpts* opts, tex::Bake
 		export_warnings.free();
 	}
 
+	String target_path = atomic ? string::tformat("%s.tmp", opts.out_path) : opts.out_path;
 	GlbExportStats? stats = glb::export_glb(
 		scene,
-		opts.out_path,
+		target_path,
 		{
 			.part_name = opts.part_name,
 			.merge_all = opts.merge,
@@ -901,6 +946,7 @@ fn bool export_and_report_glb(mesh::Scene* scene, ScriptCmdOpts* opts, tex::Bake
 	);
 	if (catch err = stats)
 	{
+		if (atomic) (void)file::delete(target_path);
 		if (err == glb::EXPORT_WRITE_FAILED)
 		{
 			io::eprintfn(
@@ -915,32 +961,42 @@ fn bool export_and_report_glb(mesh::Scene* scene, ScriptCmdOpts* opts, tex::Bake
 		}
 		return false;
 	}
+	if (atomic)
+	{
+		if (libc::rename(target_path.zstr_tcopy(), opts.out_path.zstr_tcopy()) != 0)
+		{
+			(void)file::delete(target_path);
+			io::eprintfn("error: failed to move '%s' to '%s'", target_path, opts.out_path);
+			return false;
+		}
+	}
 	foreach (w : export_warnings)
 	{
 		io::eprintfn("warning: %s", w);
 	}
-	@pool()
-	{
-		DString msg;
-		msg.tinit(128);
-		msg.appendf(
-			"exported %s (%d nodes, %d meshes, %d tris",
-			opts.out_path,
-			stats.nodes,
-			stats.meshes,
-			stats.triangles
-		);
-		if (stats.instances > 0) msg.appendf(", %d instances", stats.instances);
-		if (stats.colliders > 0) msg.appendf(", %d colliders", stats.colliders);
-		msg.appendf(", %d bytes)", stats.bytes);
-		io::printn(msg.str_view());
-	};
+	DString msg;
+	msg.tinit(128);
+	msg.appendf(
+		"exported %s (%d nodes, %d meshes, %d tris",
+		opts.out_path,
+		stats.nodes,
+		stats.meshes,
+		stats.triangles
+	);
+	if (stats.instances > 0) msg.appendf(", %d instances", stats.instances);
+	if (stats.colliders > 0) msg.appendf(", %d colliders", stats.colliders);
+	if (stats.lights > 0) msg.appendf(", %d lights", stats.lights);
+	if (stats.cameras > 0) msg.appendf(", %d cameras", stats.cameras);
+	if (stats.sockets > 0) msg.appendf(", %d sockets", stats.sockets);
+	msg.appendf(", %d bytes)", stats.bytes);
+	io::printn(msg.str_view());
 	return true;
 }
 
 fn bool render_cli_previews(
 	mesh::Scene* scene,
 	ScriptCmdOpts* opts,
+	preview::PreviewOptions* base_preview_opts,
 	tex::BakedScene* baked,
 	tex::TexImage* ref_img
 ) @local
@@ -965,7 +1021,7 @@ fn bool render_cli_previews(
 	foreach (spec : opts.previews)
 	{
 		preview::RefComparisonReport ref_report;
-		preview::PreviewOptions render_opts = opts.preview_opts;
+		preview::PreviewOptions render_opts = *base_preview_opts;
 		render_opts.view = spec.view;
 		render_opts.part_name = opts.part_name;
 		render_opts.baked = baked;
@@ -993,6 +1049,305 @@ fn bool render_cli_previews(
 	return true;
 }
 
+fn void count_visible_rig_in_group(mesh::SceneGroup* grp, sz* lights, sz* cameras, sz* sockets) @local
+{
+	if (grp == null) return;
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case LIGHT:
+				if (c.light != null) (*lights)++;
+			case CAMERA:
+				if (c.camera != null) (*cameras)++;
+			case SOCKET:
+				if (c.socket != null) (*sockets)++;
+			case GROUP:
+				if (c.group != null) count_visible_rig_in_group(c.group, lights, cameras, sockets);
+			case MESH:
+			case INSTANCES:
+				break;
+		}
+	}
+}
+
+fn bool execute_script_once(
+	lang::Evaluator* ev,
+	ScriptCmdOpts* opts,
+	ScriptCmdMode mode,
+	tex::TexImage* ref_img,
+	bool atomic_out,
+	bool* eval_ok_out = null
+) @local
+{
+	if (!eval_file_into(ev, opts.input_path))
+	{
+		if (eval_ok_out != null) *eval_ok_out = false;
+		return false;
+	}
+	if (eval_ok_out != null) *eval_ok_out = true;
+
+	if (opts.part_name.len > 0 && !ev.scene.has_item(opts.part_name))
+	{
+		io::eprintfn("error: part, group, or instance set '%s' not found in scene", opts.part_name);
+		return false;
+	}
+
+	preview::PreviewOptions run_preview_opts = opts.preview_opts;
+	if (opts.camera_name.len > 0)
+	{
+		@pool()
+		{
+			DString cam_err;
+			cam_err.tinit(128);
+			if (catch server::apply_scene_camera(&ev.scene, opts.camera_name, &run_preview_opts, &cam_err))
+			{
+				io::eprintfn("error: %s", cam_err.str_view());
+				return false;
+			}
+		};
+	}
+
+	CliPreparedTextures? prep = prepare_scene_textures(ev, opts, mode);
+	if (catch prep) return false;
+	defer prep.free();
+
+	tex::BakedScene* baked_ptr = prep.has_baked ? &prep.baked : null;
+
+	if (opts.out_path.len > 0)
+	{
+		if (!export_and_report_glb(&ev.scene, opts, baked_ptr, atomic: atomic_out)) return false;
+	}
+
+	if (opts.maps_dir.len > 0 && prep.has_baked)
+	{
+		tex::MapWriteOptions write_opts = {
+			.format = map_write_format_from_glb(opts.tex_format),
+			.ktx_quality = opts.ktx_quality,
+			.disable_ktx_passthrough = (opts.textures_explicit && opts.tex_format == PNG),
+		};
+		if (catch err = tex::write_baked_scene_maps(&prep.baked, opts.maps_dir, &ev.scene, write_opts))
+		{
+			io::eprintfn("error: failed to write PBR maps to '%s': %s", opts.maps_dir, err);
+			return false;
+		}
+		io::printfn("wrote PBR maps to %s", opts.maps_dir);
+	}
+
+	if (opts.previews.len() > 0)
+	{
+		if (!render_cli_previews(&ev.scene, opts, &run_preview_opts, baked_ptr, ref_img)) return false;
+	}
+
+	if (opts.out_path.len == 0 && opts.previews.len() == 0 && opts.maps_dir.len == 0)
+	{
+		sz visible = 0;
+		foreach (&p : ev.scene.parts)
+		{
+			if (!p.hidden) visible++;
+		}
+		sz visible_groups = 0;
+		sz visible_lights = 0;
+		sz visible_cameras = 0;
+		sz visible_sockets = 0;
+		foreach (&g : ev.scene.groups)
+		{
+			if (g.hidden) continue;
+			visible_groups++;
+			count_visible_rig_in_group(&g.group, &visible_lights, &visible_cameras, &visible_sockets);
+		}
+		foreach (&nl : ev.scene.lights) if (!nl.hidden) visible_lights++;
+		foreach (&nc : ev.scene.cameras) if (!nc.hidden) visible_cameras++;
+		foreach (&ns : ev.scene.sockets) if (!ns.hidden) visible_sockets++;
+		sz visible_instances = 0;
+		foreach (&ni : ev.scene.instances)
+		{
+			if (!ni.hidden) visible_instances++;
+		}
+		@pool()
+		{
+			DString msg;
+			msg.tinit(128);
+			msg.appendf("ok: %s (%d visible parts", opts.input_path, visible);
+			if (visible_groups > 0) msg.appendf(", %d visible groups", visible_groups);
+			if (visible_instances > 0) msg.appendf(", %d visible instance sets", visible_instances);
+			if (visible_lights > 0) msg.appendf(", %d lights", visible_lights);
+			if (visible_cameras > 0) msg.appendf(", %d cameras", visible_cameras);
+			if (visible_sockets > 0) msg.appendf(", %d sockets", visible_sockets);
+			msg.appendf(", %d materials)", ev.scene.materials.len());
+			io::printn(msg.str_view());
+		};
+	}
+
+	return true;
+}
+
+struct WatchEntry @local
+{
+	String path; // owned by `WatchState.allocator`
+	Time mtime;
+	long size;
+	bool exists;
+}
+
+struct WatchState @local
+{
+	Allocator allocator;
+	List {WatchEntry} entries;
+}
+
+fn void WatchState.init(&self, Allocator allocator)
+{
+	self.allocator = allocator;
+	self.entries.init(allocator);
+}
+
+fn void WatchState.free(&self)
+{
+	foreach (&e : self.entries) alloc::free(self.allocator, e.path);
+	self.entries.free();
+}
+
+fn WatchEntry stat_watch_path(String path) @local
+{
+	Time? mtime = file::last_modified(path);
+	long? size = file::get_size(path);
+	if (catch mtime) return { .path = path, .exists = false };
+	if (catch size) return { .path = path, .exists = false };
+	return { .path = path, .mtime = mtime, .size = size, .exists = true };
+}
+
+fn String canonical_watch_path_t(String p) @local
+{
+	if (try abs = p.to_absolute_path(tmem)) return (String)abs;
+	return p;
+}
+
+fn sz? WatchState.find_index(&self, String path)
+{
+	foreach (i, &e : self.entries)
+	{
+		if (e.path == path) return i;
+	}
+	return NOT_FOUND~;
+}
+
+fn void WatchState.sync_from_eval(&self, String entry_path, lang::Evaluator* ev, bool replace_imports) => @pool()
+{
+	List {String} desired;
+	desired.tinit(ev.imported_files.len() + 1);
+	String entry_abs = canonical_watch_path_t(entry_path);
+	desired.push(entry_abs);
+	foreach (imp : ev.imported_files)
+	{
+		String imp_abs = canonical_watch_path_t(imp);
+		if (!desired.contains(imp_abs)) desired.push(imp_abs);
+	}
+
+	if (!replace_imports)
+	{
+		foreach (p : desired)
+		{
+			if (@ok(self.find_index(p))) continue;
+			WatchEntry st = stat_watch_path(p);
+			st.path = p.copy(self.allocator);
+			self.entries.push(st);
+		}
+		return;
+	}
+
+	List {WatchEntry} next;
+	next.init(self.allocator, desired.len());
+	bool[] kept = alloc::new_array(tmem, bool, self.entries.len());
+	foreach (p : desired)
+	{
+		if (try idx = self.find_index(p))
+		{
+			next.push(self.entries[idx]);
+			kept[idx] = true;
+		}
+		else
+		{
+			WatchEntry st = stat_watch_path(p);
+			st.path = p.copy(self.allocator);
+			next.push(st);
+		}
+	}
+	foreach (i, &e : self.entries)
+	{
+		if (!kept[i]) alloc::free(self.allocator, e.path);
+	}
+	self.entries.free();
+	self.entries = next;
+}
+
+fn bool WatchState.poll_and_snapshot_changes(&self)
+{
+	bool changed = false;
+	foreach (&e : self.entries)
+	{
+		WatchEntry cur = stat_watch_path(e.path);
+		if (cur.exists != e.exists || cur.mtime != e.mtime || cur.size != e.size)
+		{
+			changed = true;
+			e.exists = cur.exists;
+			e.mtime = cur.mtime;
+			e.size = cur.size;
+		}
+	}
+	return changed;
+}
+
+fn int run_script_watch(
+	ScriptCmdOpts* opts,
+	ScriptCmdMode mode,
+	tex::TexImage* ref_img,
+	String argv0
+) @local
+{
+	WatchState watch;
+	watch.init(mem);
+	defer watch.free();
+
+	{
+		lang::Evaluator ev;
+		init_evaluator_with_exe_fallback(&ev, argv0);
+		defer ev.free();
+
+		bool eval_ok = false;
+		(void)execute_script_once(&ev, opts, mode, ref_img, atomic_out: true, eval_ok_out: &eval_ok);
+		watch.sync_from_eval(opts.input_path, &ev, replace_imports: eval_ok);
+	}
+
+	io::printfn("Watching %d file(s) (interval %dms)... Ctrl+C to stop", watch.entries.len(), opts.watch_ms);
+	(void)io::stdout().flush();
+
+	while (true)
+	{
+		(void)thread::sleep_ms((long)opts.watch_ms);
+		if (!watch.poll_and_snapshot_changes()) continue;
+
+		Clock t0 = clock::now();
+		lang::Evaluator ev;
+		init_evaluator_with_exe_fallback(&ev, argv0);
+		bool eval_ok = false;
+		bool build_ok = execute_script_once(&ev, opts, mode, ref_img, atomic_out: true, eval_ok_out: &eval_ok);
+		watch.sync_from_eval(opts.input_path, &ev, replace_imports: eval_ok);
+		ev.free();
+
+		long elapsed_ms = t0.to_now().to_ms();
+		if (build_ok)
+		{
+			io::printfn("rebuilt in %d ms", elapsed_ms);
+		}
+		else
+		{
+			io::eprintfn("rebuild failed after %d ms (watching %d file(s))", elapsed_ms, watch.entries.len());
+		}
+		(void)io::stdout().flush();
+	}
+}
+
 fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode, String argv0 = "") @local
 {
 	ScriptCmdOpts opts;
@@ -1005,18 +1360,6 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode, String 
 	{
 		print_usage();
 		return 0;
-	}
-
-	lang::Evaluator ev;
-	init_evaluator_with_exe_fallback(&ev, argv0);
-	defer ev.free();
-
-	if (!eval_file_into(&ev, opts.input_path)) return 1;
-
-	if (opts.part_name.len > 0 && !ev.scene.has_item(opts.part_name))
-	{
-		io::eprintfn("error: part, group, or instance set '%s' not found in scene", opts.part_name);
-		return 1;
 	}
 
 	tex::TexImage ref_img;
@@ -1042,67 +1385,17 @@ fn int run_script_cmd(String cmd, String[] sub_args, ScriptCmdMode mode, String 
 		has_ref = true;
 	}
 
-	CliPreparedTextures? prep = prepare_scene_textures(&ev, &opts, mode);
-	if (catch prep) return 1;
-	defer prep.free();
-
-	tex::BakedScene* baked_ptr = prep.has_baked ? &prep.baked : null;
-
-	if (opts.out_path.len > 0)
+	tex::TexImage* ref_ptr = has_ref ? &ref_img : null;
+	if (opts.watch)
 	{
-		if (!export_and_report_glb(&ev.scene, &opts, baked_ptr)) return 1;
+		return run_script_watch(&opts, mode, ref_ptr, argv0);
 	}
 
-	if (opts.maps_dir.len > 0 && prep.has_baked)
-	{
-		tex::MapWriteOptions write_opts = {
-			.format = map_write_format_from_glb(opts.tex_format),
-			.ktx_quality = opts.ktx_quality,
-			.disable_ktx_passthrough = (opts.textures_explicit && opts.tex_format == PNG),
-		};
-		if (catch err = tex::write_baked_scene_maps(&prep.baked, opts.maps_dir, &ev.scene, write_opts))
-		{
-			io::eprintfn("error: failed to write PBR maps to '%s': %s", opts.maps_dir, err);
-			return 1;
-		}
-		io::printfn("wrote PBR maps to %s", opts.maps_dir);
-	}
+	lang::Evaluator ev;
+	init_evaluator_with_exe_fallback(&ev, argv0);
+	defer ev.free();
 
-	if (opts.previews.len() > 0)
-	{
-		if (!render_cli_previews(&ev.scene, &opts, baked_ptr, has_ref ? &ref_img : null)) return 1;
-	}
-
-	if (opts.out_path.len == 0 && opts.previews.len() == 0 && opts.maps_dir.len == 0)
-	{
-		sz visible = 0;
-		foreach (&p : ev.scene.parts)
-		{
-			if (!p.hidden) visible++;
-		}
-		sz visible_groups = 0;
-		foreach (&g : ev.scene.groups)
-		{
-			if (!g.hidden) visible_groups++;
-		}
-		sz visible_instances = 0;
-		foreach (&ni : ev.scene.instances)
-		{
-			if (!ni.hidden) visible_instances++;
-		}
-		@pool()
-		{
-			DString msg;
-			msg.tinit(128);
-			msg.appendf("ok: %s (%d visible parts", opts.input_path, visible);
-			if (visible_groups > 0) msg.appendf(", %d visible groups", visible_groups);
-			if (visible_instances > 0) msg.appendf(", %d visible instance sets", visible_instances);
-			msg.appendf(", %d materials)", ev.scene.materials.len());
-			io::printn(msg.str_view());
-		};
-	}
-
-	return 0;
+	return execute_script_once(&ev, &opts, mode, ref_ptr, atomic_out: false) ? 0 : 1;
 }
 
 fn int run_presets_cmd(String[] sub_args) @local
@@ -1151,6 +1444,10 @@ fn int run_inspect_cmd(String[] sub_args, String argv0 = "") @local
 		else if (arg == "--lint")
 		{
 			lint = true;
+		}
+		else if (arg == "--json")
+		{
+			// JSON is already the default inspect output format.
 		}
 		else if (arg == "--contacts" || arg.starts_with("--contacts="))
 		{

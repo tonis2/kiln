@@ -1499,6 +1499,10 @@ fn void lint_collect_group(
 					{
 						lint_register_proto_ref(proto_targets, proto_queue, c.inst.proto_id, child_path, part_filter);
 					}
+				case LIGHT:
+				case CAMERA:
+				case SOCKET:
+					break;
 			}
 		};
 	}

@@ -14,6 +14,8 @@ All polygon modeling in `kiln` runs in double precision (`Vec3d`) and maintains 
 | `torus(major, minor, major_segs=32, minor_segs=16, axis=y, arc=360, phase=0)` | Full or capped partial-arc torus (`arc < 360` emits watertight end caps; `phase` start angle in degrees) |
 | `capsule(r, h, segs=24, rings=8, axis=y)` | Cylinder capped with hemispheres |
 | `plane(w, d, segs_x=1, segs_z=1)` | Open quad grid in the XZ plane |
+| `heightfield(w=10, d=10, segs_x=32, segs_z=32, amp=1, freq=0.25, octaves=4, seed=0, ridged=false, image="", thickness=0.5, solid=true)` | Procedural fBM/ridged or PNG/JPEG/KTX2 height-image terrain (watertight slab when `solid=true`, open sheet when `solid=false`; `segs=` alias) |
+| `trigger_box(w, h=w, d=w)` | Invisible box trigger volume (`collider=BOX`, `trigger=true`, `visual=false`; exports `mesh: -1` with `is_trigger` in `KHR_physics_rigid_bodies`) |
 | `arch(r, width, depth, segs=16, arc=180, axis=z)` | Watertight rectangular-section arch ring (inner radius `r`, radial thickness `width`, depth `depth`, springing at `y = 0` for `axis=z`; `arc=360` closes into a ring) |
 | `wedge(w, h, d)` | Watertight right-triangular wedge centered at origin (vertical back at `-d/2`, sloping down toward `+d/2`) |
 | `prism(r, h, sides=3, axis=y, phase=0)` | Flat-shaded regular `sides`-sided prism aligned along `axis` |
@@ -40,6 +42,7 @@ body = import_mesh("artist_base.obj", scale=1.0, center=true, ground=true) | tra
 | `scale(s)` / `scale(sx, sy, sz)` | Uniform or per-axis scale (negative mirror scales automatically preserve CCW winding) |
 | `align(axis, min\|center\|max, val=0)` | Snap AABB bound along `x`, `y`, or `z` to `val` |
 | `on(base, gap=0)` | Stack `min.y` onto `base.max.y + gap` |
+| `against(target, side=front, at=(0,0), embed=0, gap=0)` | Snap mesh or `group` against `target`'s `front`/`back`/`left`/`right`/`top`/`bottom` (or `"±x"`/`"±y"`/`"±z"`) side with optional tangent offset `at`, `embed`, and `gap` |
 | `ground(y=0)` | Seat `min.y` on `y` (default `y = 0`) |
 | `center(x=true, y=false, z=true)` | Center AABB on selected axes |
 | `pivot(origin\|center\|base\|(x, y, z))` | Set export origin pivot without shifting world geometry |
@@ -49,6 +52,8 @@ body = import_mesh("artist_base.obj", scale=1.0, center=true, ground=true) | tra
 | `instances(target, transforms)` | GPU-instance a mesh or `group(...)` across a list/tuple of `(x, y, z)` offsets or `{ pos:, rot:, scale:, color: }` records |
 | `instance(target, pos=(0,0,0), rot=(0,0,0), scale=1, color=...)` | Single GPU-instanced placement sharing `target`'s prototype mesh |
 | `merge(a, b, ...)` | Combine meshes or lists of meshes into one `PolyMesh`, preserving/backfilling metric UVs (`empty()` is the identity; rejects instanced sets) |
+
+> **Group propagation**: `mat(...)`, `color(...)`, `tag(...)`/`region(...)`, `uv_project(...)`, `uv_jitter(...)`, `collider(...)`, `paint_vcolor(...)`, and `against(...)` work directly on `group(...)` (and recursively on nested groups), letting you style, UV-project, tag, vertex-paint, collide, or wall-snap whole assemblies in one pipe stage.
 
 ### GPU Instancing (`EXT_mesh_gpu_instancing`)
 
@@ -124,8 +129,19 @@ branch = skin_tree([
 | `shrinkwrap(target, offset=0.004, mode="nearest\|normal", faces=all, blend=1.0, feather=0.0, max_dist=0.0, max_angle=0.0, relax=0)` | Conform vertices onto a target mesh or scene part with optional boundary `feather`, `max_dist`/`max_angle` guards against gap snapping, and tangential `relax` passes (`strength=` alias for `blend`) |
 | `bake_from(high, distance=0.0, cage_offset=0.0, match_tags=true, maps="normal,ao,curvature")` | Attach a high-poly bake source to a low-poly mesh (piped or `bake_from("part", high)`) for tangent-space normal, AO, curvature, and optional `height` map transfer (`bake_transfer` alias) |
 | `smooth(angle=35)` / `flat()` | Set crease-angle smooth shading or flat shading |
-| `mat(name, faces=...)` / `color(hex, faces=...)` | Whole-mesh or per-face material assignment |
+| `mat(name, faces=...)` / `color(hex, faces=...)` | Whole-mesh or per-face material assignment (also propagates recursively on `group`) |
+| `carve_curve(path, width=2, depth=0, falloff=1.5, flatten=true, target_y=, bank=0)` | Carve or grade a road/channel path into a `heightfield()` or terrain mesh with smooth shoulder `falloff`, optional `flatten`/`target_y`, and `bank` |
+| `paint_vcolor(channel="r\|g\|b\|a\|rgba", by="slope\|height\|curve\|noise\|tag\|ao\|constant", blend="replace\|max\|add\|mul", strength=1, invert=false, blur=0, min_deg, max_deg, min_y, max_y, path, width, falloff, curve_3d, freq, octaves, seed, lo, hi, tag, radius, value, color, faces=)` | Paint per-vertex `COLOR_0` weights or RGBA colors procedurally on meshes or groups (pairs with `overlay(..., mask="vcolor.r\|g\|b\|a")`) |
+| `uv_project(mode="box\|planar\|cylindrical\|slope", scale=1, axis=y, flip_v=false, offset=(0,0))` | Parametric UV projection; `mode="slope"` keeps `U` horizontal across sloped faces and runs `V` strictly down-slope |
 | `uv_jitter(offset=1.0, rot=0.0, seed=0, rot_step=0.0, scale=0.0, flip=false, flip_u=false, flip_v=false, faces=all)` | Deterministically offset, rotate (continuous `rot` or snapped `rot_step`), scale (`1±scale`), and flip each connected mesh island's UVs around its UV centroid so tileable materials vary organically across modular cobbles, stone blocks, or planks in one draw call |
+
+### Custom Collider Proxies & Trigger Volumes
+
+Attach physics colliders directly to meshes or groups without duplicating geometry boilerplate:
+
+- `collider(mode, trigger=false, visual=true)` — attach a `none`/`box`/`sphere`/`capsule`/`convex`/`mesh` collider (`visual=false` emits a collision-only node with `mesh: -1`; `trigger=true` flags `"trigger"` in `KHR_physics_rigid_bodies`).
+- `collider(proxy_mesh_or_group, mode="convex", trigger=false, visual=true)` (or `proxy=...`) — build the collider from a simplified proxy mesh or `group(...)` while rendering the detailed visual mesh.
+- `trigger_box(w, h=w, d=w)` — shorthand for an invisible box trigger volume (`collider=BOX`, `trigger=true`, `visual=false`).
 
 ### Named Face Regions, Compound Selectors & Fitted Garments
 

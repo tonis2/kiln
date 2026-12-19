@@ -10,6 +10,17 @@ import kiln::kmath;
 <* Returned when a mesh operator receives degenerate, non-finite, or out-of-range arguments. *>
 excuse INVALID_OP_ARGS;
 
+<* Target bounding-box face for `op_against`. *>
+enum Side : char
+{
+	FRONT,
+	BACK,
+	RIGHT,
+	LEFT,
+	TOP,
+	BOTTOM,
+}
+
 <* Upper safety cap on linear and radial array instance counts. *>
 const int MAX_ARRAY_COUNT = 4096;
 
@@ -67,6 +78,7 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 	if (m.verts.len() == 0 || m.faces.len() == 0) return out;
 
 	bool has_uv = m.uvs.len() == m.face_verts.len() && m.uvs.len() > 0;
+	bool has_vcolor = m.has_vcolors();
 	int[] vmap = alloc::new_array(allocator, int, m.verts.len());
 	defer alloc::free(allocator, vmap);
 	foreach (&slot : vmap) *slot = -1;
@@ -84,6 +96,7 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 			{
 				Vec3d p = axis_snap_zero(m.verts[old_vi], axis, eps);
 				mapped = (int)out.add_vert(p);
+				if (has_vcolor) out.vcolors.push(m.vcolors[old_vi]);
 				vmap[old_vi] = mapped;
 			}
 			out.face_verts.push((uint)mapped);
@@ -134,9 +147,25 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
 	sz face_start;
 	prepare_append_uvs(dst, src, &keep_uv, &backfill_src, &face_start);
 
+	bool emit_vcolor;
+	bool copy_src_vcolor;
+	prepare_append_vcolors(dst, src, &emit_vcolor, &copy_src_vcolor);
+
 	uint base_vert = (uint)dst.verts.len();
 	dst.verts.reserve(src.verts.len());
 	foreach (v : src.verts) dst.verts.push(xform.mul_point(v));
+	if (emit_vcolor)
+	{
+		dst.vcolors.reserve(src.verts.len());
+		if (copy_src_vcolor)
+		{
+			dst.vcolors.push_all(src.vcolors.array_view());
+		}
+		else
+		{
+			for (sz i = 0; i < src.verts.len(); i++) dst.vcolors.push({ 0.0f, 0.0f, 0.0f, 1.0f });
+		}
+	}
 
 	dst.faces.reserve(src.faces.len());
 	dst.face_verts.reserve(src.face_verts.len());
@@ -208,10 +237,15 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
 *>
 fn void op_move(PolyMesh* m, double dx, double dy, double dz)
 {
-	if (m.is_empty()) return;
+	if (m.is_empty())
+	{
+		if (m.collider_proxy != null) op_move(m.collider_proxy, dx, dy, dz);
+		return;
+	}
 	Vec3d delta = { dx, dy, dz };
 	foreach (&v : m.verts) *v += delta;
 	m.pivot += delta;
+	if (m.collider_proxy != null) op_move(m.collider_proxy, dx, dy, dz);
 }
 
 <*
@@ -225,7 +259,7 @@ fn void op_move(PolyMesh* m, double dx, double dy, double dz)
 *>
 fn void op_rot(PolyMesh* m, double rx_deg, double ry_deg, double rz_deg)
 {
-	if (m.is_empty()) return;
+	if (m.is_empty() && m.collider_proxy == null) return;
 	m.transform(kmath::mat4d_rotate_euler_deg({ rx_deg, ry_deg, rz_deg }));
 }
 
@@ -246,7 +280,7 @@ fn void? op_scale(PolyMesh* m, double scale_x, double scale_y, double scale_z)
 	{
 		return INVALID_OP_ARGS~;
 	}
-	if (m.is_empty()) return;
+	if (m.is_empty() && m.collider_proxy == null) return;
 	m.transform(kmath::mat4d_scale({ scale_x, scale_y, scale_z }));
 }
 
@@ -308,6 +342,92 @@ fn void op_on(PolyMesh* m, PolyMesh* base, double gap = 0.0)
 fn void op_ground(PolyMesh* m, double y = 0.0)
 {
 	op_align(m, Y, MIN, y);
+}
+
+<*
+ Snap `m` against one face of an axis-aligned target bounding box with optional clearance (`gap`),
+ penetration (`embed`), and tangential recentering (`at`).
+
+ @param [&inout] m : "Mesh to position (and its `collider_proxy` if present)"
+ @param target_min : "Minimum corner of the target bounding box"
+ @param target_max : "Maximum corner of the target bounding box"
+ @param side : "Target side to attach against"
+ @param gap : "Positive clearance away from the target face in meters"
+ @param embed : "Positive penetration depth into the target face in meters"
+ @param has_at : "When true, align `m`'s center on the two tangential axes to `target_center + at`"
+ @param at : "Tangential offset `(u, v)` from target center (XY for FRONT/BACK, ZY for RIGHT/LEFT, XZ for TOP/BOTTOM)"
+ @require kmath::is_finite_vec3d(target_min) && kmath::is_finite_vec3d(target_max) : "Target bounds must be finite"
+ @require math::is_finite(gap) && math::is_finite(embed) : "Gap and embed must be finite"
+ @require math::is_finite(at.x) && math::is_finite(at.y) : "Tangential offset must be finite"
+*>
+fn void op_against(
+	PolyMesh* m,
+	Vec3d target_min,
+	Vec3d target_max,
+	Side side,
+	double gap = 0.0,
+	double embed = 0.0,
+	bool has_at = false,
+	Vec2d at = { 0, 0 })
+{
+	if (m.is_empty()) return;
+	Aabb3d box = m.aabb();
+	if (!box.valid) return;
+
+	double offset = gap - embed;
+	Vec3d tc = (target_min + target_max) * 0.5;
+	Vec3d mc = box.center();
+	double dx = 0.0;
+	double dy = 0.0;
+	double dz = 0.0;
+
+	switch (side)
+	{
+		case FRONT:
+			dz = (target_max.z + offset) - box.min.z;
+			if (has_at)
+			{
+				dx = (tc.x + at.x) - mc.x;
+				dy = (tc.y + at.y) - mc.y;
+			}
+		case BACK:
+			dz = (target_min.z - offset) - box.max.z;
+			if (has_at)
+			{
+				dx = (tc.x + at.x) - mc.x;
+				dy = (tc.y + at.y) - mc.y;
+			}
+		case RIGHT:
+			dx = (target_max.x + offset) - box.min.x;
+			if (has_at)
+			{
+				dz = (tc.z + at.x) - mc.z;
+				dy = (tc.y + at.y) - mc.y;
+			}
+		case LEFT:
+			dx = (target_min.x - offset) - box.max.x;
+			if (has_at)
+			{
+				dz = (tc.z + at.x) - mc.z;
+				dy = (tc.y + at.y) - mc.y;
+			}
+		case TOP:
+			dy = (target_max.y + offset) - box.min.y;
+			if (has_at)
+			{
+				dx = (tc.x + at.x) - mc.x;
+				dz = (tc.z + at.y) - mc.z;
+			}
+		case BOTTOM:
+			dy = (target_min.y - offset) - box.max.y;
+			if (has_at)
+			{
+				dx = (tc.x + at.x) - mc.x;
+				dz = (tc.z + at.y) - mc.z;
+			}
+	}
+
+	if (dx != 0.0 || dy != 0.0 || dz != 0.0) op_move(m, dx, dy, dz);
 }
 
 <*

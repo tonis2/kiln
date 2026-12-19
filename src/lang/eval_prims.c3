@@ -5,10 +5,12 @@ module kiln::lang;
 
 import std::collections::list;
 import std::collections::map;
+import std::io::file;
 import std::math;
 import kiln::kmath;
 import kiln::mesh;
 import kiln::glb;
+import kiln::tex;
 
 // --- Geometry primitives ---
 
@@ -40,6 +42,8 @@ fn Value? EvalCtx.eval_prim_builtin(&self, Program* prog, Expr e, CallArg[] args
 		case "head_base":     return self.eval_prim_head_base(prog, e, args);
 		case "hand_base":     return self.eval_prim_hand_base(prog, e, args);
 		case "humanoid_base": return self.eval_prim_humanoid_base(prog, e, args);
+		case "heightfield":   return self.eval_prim_heightfield(prog, e, args);
+		case "trigger_box":   return self.eval_prim_trigger_box(prog, e, args);
 		default:              return EVAL_ERROR~;
 	}
 }
@@ -109,6 +113,185 @@ fn Value? EvalCtx.eval_prim_box(&self, Program* prog, Expr e, CallArg[] args)
 	}
 	PolyMesh? m = mesh::prim_box(w, h, d, self.ev.allocator);
 	if (catch m) return self.prim_err(e.line, e.col, "box");
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_prim_trigger_box(&self, Program* prog, Expr e, CallArg[] args)
+{
+	double w = 0.0;
+	double h = 0.0;
+	double d = 0.0;
+	bool has_w = false;
+	bool has_h = false;
+	bool has_d = false;
+	String[*] pos_names = { "w", "h", "d" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		double num = self.expect_num(&v, arg.line, arg.col, "trigger_box dimension")!;
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "trigger_box")!;
+		switch (key)
+		{
+			case "w": case "width":  w = num; has_w = true;
+			case "h": case "height": h = num; has_h = true;
+			case "d": case "depth":  d = num; has_d = true;
+			case "s": case "size":   w = num; h = num; d = num; has_w = true; has_h = true; has_d = true;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'trigger_box'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_w)
+	{
+		self.set_error(e.line, e.col, "trigger_box() requires width 'w' (w, h=w, d=w)");
+		return EVAL_ERROR~;
+	}
+	if (!has_h) h = w;
+	if (!has_d) d = w;
+
+	PolyMesh? m = mesh::prim_box(w, h, d, self.ev.allocator);
+	if (catch m) return self.prim_err(e.line, e.col, "trigger_box");
+	m.collider = mesh::ColliderMode.BOX;
+	m.collider_is_trigger = true;
+	m.collider_only = true;
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_prim_heightfield(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	double w = 10.0;
+	double d = 10.0;
+	int segs_x = 32;
+	int segs_z = 32;
+	double amp = 1.0;
+	double freq = 0.25;
+	int octaves = 4;
+	long seed_val = 0;
+	bool ridged = false;
+	String img_path = "";
+	sz img_line = e.line;
+	sz img_col = e.col;
+	double thickness = 0.5;
+	bool solid = true;
+
+	String[*] pos_names = { "w", "d", "segs_x", "segs_z", "amp", "freq", "octaves", "seed", "ridged", "image", "thickness", "solid" };
+	sz pos = 0;
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "heightfield")!;
+		switch (key)
+		{
+			case "w": case "width":
+				w = self.expect_num(&v, arg.line, arg.col, "heightfield w")!;
+			case "d": case "depth":
+				d = self.expect_num(&v, arg.line, arg.col, "heightfield d")!;
+			case "segs": case "segments":
+				int s = self.expect_int(&v, arg.line, arg.col, "heightfield segs")!;
+				segs_x = s;
+				segs_z = s;
+			case "segs_x":
+				segs_x = self.expect_int(&v, arg.line, arg.col, "heightfield segs_x")!;
+			case "segs_z":
+				segs_z = self.expect_int(&v, arg.line, arg.col, "heightfield segs_z")!;
+			case "amp": case "amplitude":
+				amp = self.expect_num(&v, arg.line, arg.col, "heightfield amp")!;
+			case "freq": case "frequency":
+				freq = self.expect_num(&v, arg.line, arg.col, "heightfield freq")!;
+			case "octaves":
+				octaves = self.expect_int(&v, arg.line, arg.col, "heightfield octaves")!;
+			case "seed":
+				seed_val = self.expect_long(&v, arg.line, arg.col, "heightfield seed")!;
+			case "ridged":
+				ridged = self.expect_bool(&v, arg.line, arg.col, "heightfield ridged")!;
+			case "image": case "path":
+				if (v.kind != STRING)
+				{
+					self.set_error(arg.line, arg.col, "heightfield() image must be a file path string");
+					return EVAL_ERROR~;
+				}
+				img_path = v.str.tcopy();
+				img_line = arg.line;
+				img_col = arg.col;
+			case "thickness":
+				thickness = self.expect_num(&v, arg.line, arg.col, "heightfield thickness")!;
+			case "solid":
+				solid = self.expect_bool(&v, arg.line, arg.col, "heightfield solid")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'heightfield'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	float[] height_img = {};
+	uint img_w = 0;
+	uint img_h = 0;
+	if (img_path.len > 0)
+	{
+		String resolved = self.resolve_asset_read_path(img_path, img_line, img_col, "heightfield", "image", true)!;
+		defer free_owned_str(&resolved, self.ev.allocator);
+
+		char[]? bytes = file::load(self.ev.allocator, resolved);
+		if (catch bytes)
+		{
+			self.set_errorf(img_line, img_col, "heightfield(): failed to read image '%s'", img_path);
+			return EVAL_ERROR~;
+		}
+		defer alloc::free(self.ev.allocator, bytes);
+
+		tex::TexImage? img = tex::decode_tex_image_bytes(bytes, 0, self.ev.allocator);
+		if (catch img)
+		{
+			self.set_errorf(img_line, img_col, "heightfield(): failed to decode image '%s'", img_path);
+			return EVAL_ERROR~;
+		}
+		defer img.free();
+
+		if (img.width == 0 || img.height == 0)
+		{
+			self.set_errorf(img_line, img_col, "heightfield(): image '%s' is empty", img_path);
+			return EVAL_ERROR~;
+		}
+		sz px_count = (sz)img.width * (sz)img.height;
+		if (img.rgba.len < px_count * 4)
+		{
+			self.set_errorf(img_line, img_col, "heightfield(): image '%s' buffer is truncated", img_path);
+			return EVAL_ERROR~;
+		}
+
+		// Match `op_displace_proj_bytes` Rec.709 luminance conversion into normalized [0, 1] heights.
+		height_img = alloc::new_array(tmem, float, px_count);
+		const double INV255 = 1.0 / 255.0;
+		for (sz i = 0; i < px_count; i++)
+		{
+			sz o = i * 4;
+			double r = (double)img.rgba[o + 0];
+			double g = (double)img.rgba[o + 1];
+			double b = (double)img.rgba[o + 2];
+			height_img[i] = (float)((0.2126 * r + 0.7152 * g + 0.0722 * b) * INV255);
+		}
+		img_w = img.width;
+		img_h = img.height;
+	}
+
+	uint seed = (uint)((ulong)seed_val ^ ((ulong)seed_val >> 32));
+	PolyMesh? m = mesh::prim_heightfield(
+		self.ev.allocator,
+		w, d, segs_x, segs_z,
+		amp, freq, octaves, seed, ridged,
+		height_img, img_w, img_h,
+		thickness, solid
+	);
+	if (catch m)
+	{
+		self.set_error(e.line, e.col, "heightfield() received invalid dimensions, segment counts (1..2048), frequency, or thickness");
+		return EVAL_ERROR~;
+	}
 	return val_mesh(m, self.ev.allocator);
 }
 

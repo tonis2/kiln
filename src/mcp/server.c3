@@ -59,6 +59,7 @@ fn void ServerHost.init(&self, lang::Evaluator* evaluator, String root_dir = "")
 
 const String SCHEMA_PREVIEW_CAMERA_PROPS @local =
 	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top","ring","strip"],"description":"Preview camera preset (default quad; 'ring' renders an 8-angle 360-deg contact sheet; 'strip' renders animation frames)."},`
+	`"camera":{"type":"string","description":"Named scene camera to render from (sets eye, target, vertical FOV, and perspective mode). Defaults view to 'iso' when view omitted."},`
 	`"anim_time":{"type":"number","description":"Animation playback timestamp in seconds for single-frame preview evaluation."},`
 	`"anim_frames":{"type":"integer","description":"Number of animation frames in 2..16 when view='strip' (default 8)."},`
 	`"cam_yaw":{"type":"number","description":"Debug camera orbit azimuth in degrees (0=+Z front, 90=+X right). Defaults view to 'iso' when view omitted."},`
@@ -674,6 +675,87 @@ fn PolyMesh*? find_scene_leaf_mesh(mesh::Scene* scene, String path) @local
 	return NOT_FOUND~;
 }
 
+fn void collect_group_camera_paths(mesh::SceneGroup* grp, String prefix, List {String}* out) @local
+{
+	if (grp == null) return;
+	foreach (&c : grp.children)
+	{
+		String path = string::tformat("%s/%s", prefix, c.name);
+		switch (c.kind)
+		{
+			case CAMERA:
+				if (c.camera != null) out.push(path);
+			case GROUP:
+				if (c.group != null) collect_group_camera_paths(c.group, path, out);
+			case MESH:
+			case INSTANCES:
+			case LIGHT:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+<*
+ Resolve `cam_name` against visible cameras in `scene` and apply its world pose to `opts`.
+
+ @param [&in] scene : "Scene to search for the named camera"
+ @param cam_name : "Camera name to resolve via `Scene.find_camera_world_pose`"
+ @param [&inout] opts : "Preview options receiving eye position, target, perspective mode, and vertical FOV"
+ @param [inout] detail : "Optional buffer receiving an error message listing available cameras on failure"
+
+ @return? TOOL_FAILED
+*>
+fn void? apply_scene_camera(
+	mesh::Scene* scene,
+	String cam_name,
+	preview::PreviewOptions* opts,
+	DString* detail = null
+) => @pool()
+{
+	mesh::WorldCameraPose? pose = scene.find_camera_world_pose(cam_name);
+	if (catch pose)
+	{
+		if (detail != null)
+		{
+			List {String} avail;
+			avail.tinit(scene.cameras.len());
+			foreach (&nc : scene.cameras)
+			{
+				if (!nc.hidden) avail.push(nc.name);
+			}
+			foreach (&g : scene.groups)
+			{
+				if (g.hidden) continue;
+				collect_group_camera_paths(&g.group, g.name, &avail);
+			}
+			if (avail.len() == 0)
+			{
+				detail.appendf("camera '%s' not found (scene has no visible cameras)", cam_name);
+			}
+			else
+			{
+				detail.appendf("camera '%s' not found (available cameras: ", cam_name);
+				foreach (i, name : avail)
+				{
+					if (i > 0) detail.append_string(", ");
+					detail.append_string(name);
+				}
+				detail.append_char(')');
+			}
+		}
+		return TOOL_FAILED~;
+	}
+
+	opts.has_cam_pos = true;
+	opts.cam_pos = pose.pos;
+	opts.has_cam_target = true;
+	opts.cam_target = pose.target;
+	opts.has_proj_override = true;
+	opts.cam_perspective = true;
+	opts.cam_fov_deg = pose.fov_deg;
+}
+
 fn void append_part_inspect_json(
 	DString* out,
 	String name,
@@ -693,6 +775,9 @@ fn void append_part_inspect_json(
 	Vec3d bmin = inv.bounds.valid ? inv.bounds.min : (Vec3d){ 0, 0, 0 };
 	Vec3d bmax = inv.bounds.valid ? inv.bounds.max : (Vec3d){ 0, 0, 0 };
 	RenderStats rs = mesh_ptr != null ? render_stats(mesh_ptr) : (RenderStats){};
+	bool is_trigger = mesh_ptr != null && mesh_ptr.collider_is_trigger;
+	bool collider_only = mesh_ptr != null && mesh_ptr.collider_only;
+	bool has_vcolors = mesh_ptr != null && mesh_ptr.has_vcolors();
 	*render_total += rs.verts;
 
 	out.append_string(`{"name":`);
@@ -733,7 +818,10 @@ fn void append_part_inspect_json(
 	out.append_string(`,"collider":`);
 	append_json_string(out, collider.label());
 	out.appendf(
-		`,"material_count":%d,"grounded":%s,"supported":%s,"render_verts":%d,"acmr":`,
+		`,"trigger":%s,"collider_only":%s,"has_vcolors":%s,"material_count":%d,"grounded":%s,"supported":%s,"render_verts":%d,"acmr":`,
+		is_trigger ? "true" : "false",
+		collider_only ? "true" : "false",
+		has_vcolors ? "true" : "false",
 		material_count,
 		grounded ? "true" : "false",
 		supported ? "true" : "false",
@@ -775,6 +863,10 @@ fn sz group_tri_count(mesh::Scene* scene, mesh::SceneGroup* grp, int depth) @pri
 				{
 					total += proto_tri_count(scene, c.inst.proto_id, depth + 1) * c.inst.transforms.len();
 				}
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 	return total;
@@ -911,6 +1003,12 @@ fn void append_group_children_json(
 				out.appendf(`,"proto_id":%d,"count":%d,"bounds":`, proto_id, count);
 				append_aabb_json(out, child_box);
 				out.append_char('}');
+			case LIGHT:
+				out.append_string(`,"kind":"light"}`);
+			case CAMERA:
+				out.append_string(`,"kind":"camera"}`);
+			case SOCKET:
+				out.append_string(`,"kind":"socket"}`);
 		}
 	}
 }
@@ -957,7 +1055,117 @@ struct InspectSummaryStats @private
 	sz instances;
 	sz unique_proto_tris;
 	sz inst_expanded_tris;
+	sz lights;
+	sz cameras;
+	sz sockets;
 	Aabb3d bounds;
+}
+
+fn String light_kind_label(mesh::LightKind kind) @local
+{
+	switch (kind)
+	{
+		case POINT:       return "point";
+		case SPOT:        return "spot";
+		case DIRECTIONAL: return "directional";
+	}
+}
+
+fn void append_light_entry_json(DString* out, String name, mesh::SceneLight* light, Mat4d parent_xform) @local
+{
+	out.append_string(`{"name":`);
+	append_json_string(out, name);
+	out.append_string(`,"kind":`);
+	append_json_string(out, light_kind_label(light.kind));
+	out.append_string(`,"color":`);
+	append_json_vec3f(out, light.color);
+	out.append_string(`,"intensity":`);
+	append_json_num(out, (double)light.intensity);
+	out.append_string(`,"range":`);
+	append_json_num(out, (double)light.range);
+	if (light.kind == SPOT)
+	{
+		out.append_string(`,"inner_cone_deg":`);
+		append_json_num(out, (double)light.inner_cone_deg);
+		out.append_string(`,"outer_cone_deg":`);
+		append_json_num(out, (double)light.outer_cone_deg);
+	}
+	out.append_string(`,"pos":`);
+	append_json_vec3(out, parent_xform.mul_point(light.translation));
+	out.append_char('}');
+}
+
+fn void append_camera_entry_json(DString* out, String name, mesh::SceneCamera* cam, Mat4d parent_xform) @local
+{
+	out.append_string(`{"name":`);
+	append_json_string(out, name);
+	out.append_string(`,"fov_deg":`);
+	append_json_num(out, (double)cam.fov_deg);
+	out.append_string(`,"znear":`);
+	append_json_num(out, (double)cam.znear);
+	out.append_string(`,"zfar":`);
+	append_json_num(out, (double)cam.zfar);
+	out.append_string(`,"pos":`);
+	append_json_vec3(out, parent_xform.mul_point(cam.translation));
+	out.append_char('}');
+}
+
+fn void append_socket_entry_json(DString* out, String name, mesh::SceneSocket* sock, Mat4d parent_xform) @local
+{
+	out.append_string(`{"name":`);
+	append_json_string(out, name);
+	out.append_string(`,"pos":`);
+	append_json_vec3(out, parent_xform.mul_point(sock.translation));
+	out.append_char('}');
+}
+
+fn void append_group_rig_entries_json(
+	DString* out,
+	mesh::SceneGroup* grp,
+	String prefix,
+	Mat4d parent_xform,
+	String part_name,
+	mesh::GroupChildKind target_kind,
+	sz* written
+) @local => @pool()
+{
+	if (grp == null) return;
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		String child_path = string::tformat("%s/%s", prefix, c.name);
+		if (c.kind == GROUP && c.group != null)
+		{
+			append_group_rig_entries_json(out, c.group, child_path, cur, part_name, target_kind, written);
+			continue;
+		}
+		if (c.kind != target_kind || !inspect_name_matches(child_path, part_name)) continue;
+		switch (target_kind)
+		{
+			case LIGHT:
+				if (c.light != null)
+				{
+					if ((*written)++ > 0) out.append_char(',');
+					append_light_entry_json(out, child_path, c.light, cur);
+				}
+			case CAMERA:
+				if (c.camera != null)
+				{
+					if ((*written)++ > 0) out.append_char(',');
+					append_camera_entry_json(out, child_path, c.camera, cur);
+				}
+			case SOCKET:
+				if (c.socket != null)
+				{
+					if ((*written)++ > 0) out.append_char(',');
+					append_socket_entry_json(out, child_path, c.socket, cur);
+				}
+			case MESH:
+			case GROUP:
+			case INSTANCES:
+				break;
+		}
+	}
 }
 
 fn Aabb3d mesh_xform_aabb(PolyMesh* m, Mat4d xform) @private
@@ -1028,6 +1236,12 @@ fn void collect_group_summary_stats(
 				{
 					record_summary_instance_set(scene, c.inst, cur, stats, seen_protos);
 				}
+			case LIGHT:
+				if (c.light != null && inspect_name_matches(child_path, part_name)) stats.lights++;
+			case CAMERA:
+				if (c.camera != null && inspect_name_matches(child_path, part_name)) stats.cameras++;
+			case SOCKET:
+				if (c.socket != null && inspect_name_matches(child_path, part_name)) stats.sockets++;
 		}
 	}
 }
@@ -1062,6 +1276,19 @@ fn InspectSummaryStats collect_inspect_summary_stats(mesh::Scene* scene, String 
 	{
 		if (part_name.len > 0 ? (ni.name != part_name) : ni.hidden) continue;
 		record_summary_instance_set(scene, &ni.inst, ident, &stats, &seen_protos);
+	}
+
+	foreach (&nl : scene.lights)
+	{
+		if (!nl.hidden && inspect_name_matches(nl.name, part_name)) stats.lights++;
+	}
+	foreach (&nc : scene.cameras)
+	{
+		if (!nc.hidden && inspect_name_matches(nc.name, part_name)) stats.cameras++;
+	}
+	foreach (&ns : scene.sockets)
+	{
+		if (!ns.hidden && inspect_name_matches(ns.name, part_name)) stats.sockets++;
 	}
 	return stats;
 }
@@ -1288,6 +1515,61 @@ fn String format_inspect_json(
 			}
 		}
 
+		Mat4d rig_ident = kmath::mat4d_identity();
+		out.append_string(`],"lights":[`);
+		sz written_lights = 0;
+		foreach (&nl : scene.lights)
+		{
+			if (nl.hidden || !inspect_name_matches(nl.name, part_name)) continue;
+			if (written_lights++ > 0) out.append_char(',');
+			append_light_entry_json(&out, nl.name, &nl.light, rig_ident);
+		}
+		foreach (&grp : scene.groups)
+		{
+			if (grp.hidden) continue;
+			bool grp_matches = part_name.len > 0
+				? (inspect_name_matches(part_name, grp.name) || inspect_name_matches(grp.name, part_name))
+				: true;
+			if (!grp_matches) continue;
+			append_group_rig_entries_json(&out, &grp.group, grp.name, rig_ident, part_name, LIGHT, &written_lights);
+		}
+
+		out.append_string(`],"cameras":[`);
+		sz written_cameras = 0;
+		foreach (&nc : scene.cameras)
+		{
+			if (nc.hidden || !inspect_name_matches(nc.name, part_name)) continue;
+			if (written_cameras++ > 0) out.append_char(',');
+			append_camera_entry_json(&out, nc.name, &nc.camera, rig_ident);
+		}
+		foreach (&grp : scene.groups)
+		{
+			if (grp.hidden) continue;
+			bool grp_matches = part_name.len > 0
+				? (inspect_name_matches(part_name, grp.name) || inspect_name_matches(grp.name, part_name))
+				: true;
+			if (!grp_matches) continue;
+			append_group_rig_entries_json(&out, &grp.group, grp.name, rig_ident, part_name, CAMERA, &written_cameras);
+		}
+
+		out.append_string(`],"sockets":[`);
+		sz written_sockets = 0;
+		foreach (&ns : scene.sockets)
+		{
+			if (ns.hidden || !inspect_name_matches(ns.name, part_name)) continue;
+			if (written_sockets++ > 0) out.append_char(',');
+			append_socket_entry_json(&out, ns.name, &ns.socket, rig_ident);
+		}
+		foreach (&grp : scene.groups)
+		{
+			if (grp.hidden) continue;
+			bool grp_matches = part_name.len > 0
+				? (inspect_name_matches(part_name, grp.name) || inspect_name_matches(grp.name, part_name))
+				: true;
+			if (!grp_matches) continue;
+			append_group_rig_entries_json(&out, &grp.group, grp.name, rig_ident, part_name, SOCKET, &written_sockets);
+		}
+
 		out.append_string(`],"materials":[`);
 
 		foreach (i, mat : scene.materials)
@@ -1325,7 +1607,7 @@ fn String format_inspect_json(
 		sz summary_instanced_tris = sum_stats.non_inst_tris + sum_stats.inst_expanded_tris;
 
 		out.appendf(
-			`],"summary":{"parts":%d,"tris":%d,"verts":%d,"render_verts":%d,"draw_calls":%d,"materials":%d,"animations":%d,"instance_sets":%d,"instances":%d,"unique_triangles":%d,"instanced_triangles":%d,"bounds":`,
+			`],"summary":{"parts":%d,"tris":%d,"verts":%d,"render_verts":%d,"draw_calls":%d,"materials":%d,"animations":%d,"lights":%d,"cameras":%d,"sockets":%d,"instance_sets":%d,"instances":%d,"unique_triangles":%d,"instanced_triangles":%d,"bounds":`,
 			report.total_parts,
 			report.total_tris,
 			report.total_verts,
@@ -1333,6 +1615,9 @@ fn String format_inspect_json(
 			report.draw_calls,
 			report.unique_materials,
 			scene.animations.len(),
+			sum_stats.lights,
+			sum_stats.cameras,
+			sum_stats.sockets,
 			sum_stats.instance_sets,
 			sum_stats.instances,
 			summary_unique_tris,
@@ -1378,6 +1663,7 @@ struct ExportBakeArgs @local
 	int ktx_quality;
 	tex::TexProgram override_prog;
 	bool has_override;
+	String camera_name;
 	preview::PreviewOptions preview_opts;
 }
 
@@ -1436,9 +1722,10 @@ fn ExportBakeArgs? parse_export_bake_args(Object* args, DString* detail) @local
 	String textures_str = opt_string(args, "textures", "png", detail)!;
 	int ktx_quality = opt_int(args, "ktx_quality", 90, detail)!;
 
+	out.camera_name = opt_string(args, "camera", "", detail)!;
 	bool has_explicit_cam = false;
 	parse_preview_camera_args(args, &out.preview_opts, &has_explicit_cam, detail)!;
-	if (!has_non_null_arg(args, "view") && has_explicit_cam)
+	if (!has_non_null_arg(args, "view") && (has_explicit_cam || out.camera_name.len > 0))
 	{
 		view_str = "iso";
 	}
@@ -1783,6 +2070,11 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 	EvalResult res = host.evaluator.eval(code);
 	defer res.free();
 
+	if (res.ok && eb.camera_name.len > 0)
+	{
+		apply_scene_camera(&host.evaluator.scene, eb.camera_name, &eb.preview_opts, detail)!;
+	}
+
 	bool has_output_or_preview = resolved_export_path.len > 0 || (want_preview && host.evaluator.scene.has_visible_geometry());
 	bool can_standalone_bake = res.ok && resolved_maps_dir.len > 0 && eb.bake_materials.len() > 0 && !has_output_or_preview;
 	PreparedTextures prep;
@@ -1878,6 +2170,9 @@ fn String? tool_eval(Object* args, void* user_data, DString* detail) @private =>
 			report.append_string(`,"collider":`);
 			append_json_string(&report, part.mesh.collider.label());
 		}
+		if (part.mesh.collider_is_trigger) report.append_string(`,"trigger":true`);
+		if (part.mesh.collider_only) report.append_string(`,"collider_only":true`);
+		if (part.mesh.has_vcolors()) report.append_string(`,"has_vcolors":true`);
 		report.append_char('}');
 	}
 	report.append_char(']');
@@ -2073,6 +2368,11 @@ fn String? tool_export(Object* args, void* user_data, DString* detail) @private 
 
 	ExportBakeArgs eb = parse_export_bake_args(args, detail)!;
 	defer eb.free();
+
+	if (eb.camera_name.len > 0)
+	{
+		apply_scene_camera(&host.evaluator.scene, eb.camera_name, &eb.preview_opts, detail)!;
+	}
 
 	String resolved_path = resolve_write_path(host, raw_path, tmem, detail)!;
 	String resolved_preview = "";

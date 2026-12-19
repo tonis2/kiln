@@ -160,6 +160,8 @@ Operator precedence from lowest to highest:
 | `lerp(a, b, t)` / `mix(a, b, t)` | Linear interpolation |
 | `step(edge, x)`, `smoothstep(e0, e1, x)` | Threshold and Hermite interpolation |
 | `rand(...)` | Deterministic pseudo-random number |
+| `rand_range(lo, hi[, seed])` | Deterministic pseudo-random number in `[lo, hi]` |
+| `pick(items[, seed])` | Deterministically pick one element from a non-empty list or tuple |
 | `range(stop)` / `range(start, stop[, step])` | Integer sequence list for comprehensions |
 | `len(xs)` | Length of a list, tuple, or string |
 
@@ -194,6 +196,31 @@ Face selectors combine with boolean algebra (`!` / `not` > `&` > `+`, `-`; alias
 | `sharp` / `"sharp:45"` / `sharp(deg=30)` | Interior edges with dihedral angle `>= deg` |
 | `boundary` | Open boundary edges (1 incident face) |
 
+## Declarative Rig Nodes (Lights, Cameras & Sockets)
+
+Scene scripts can declare engine-ready lights, cameras, and empty attachment sockets top-level or inside `group(...)`. All rig nodes export directly to glTF 2.0 (`KHR_lights_punctual`, `cameras`, and empty nodes with `mesh: -1` plus `extras`):
+
+| Constructor / Op | Description |
+|---|---|
+| `point_light(color, intensity=10, range=0, pos=(0,0,0))` | Punctual point light (`color` in display sRGB, exported linear) |
+| `spot_light(color, intensity=20, range=0, inner=25, outer=45, pos, target, dir, up=(0,1,0))` | Punctual spot light (`inner`/`outer` cone angles in degrees, `0 <= inner <= outer <= 90`) |
+| `dir_light(color, intensity=3, dir=(0,-1,0), target, pos, up=(0,1,0))` | Punctual directional light aligned along `dir` or toward `target` |
+| `camera(fov=55, near=0.1, far=0, aspect=0, pos=(0,0,0), target, up=(0,1,0))` | Perspective camera (`fov` vertical degrees in `(0, 180)`, `-Z` points toward `target`) |
+| `socket(pos, rot, scale=1)` / `marker(pos, rot, scale=1)` | Empty attachment node (`mesh: -1`) preserving TRS and custom `extras` |
+| `look_at(target, up=(0, 1, 0))` | Orient a light, camera, or socket so its local `-Z` faces `target` |
+
+Rig nodes accept `move`, `rot`, `scale` (sockets only), `extras`, `anim`, `hide`/`show`, and `del`.
+
+```python
+sun = dir_light(color="#fff4e0", intensity=4.0, dir=(0.4, -1.0, -0.5))
+hero_cam = camera(fov=50, pos=(0, 1.8, 6.0), target=(0, 1.2, 0))
+spawn = socket(pos=(0, 0, 2.0), rot=(0, 180, 0)) | extras(kind="spawn", id=1)
+lamp_rig = group(
+  bulb = point_light(color="#ffaa55", intensity=12, range=6, pos=(0, 2.2, 0)),
+  hook = marker(pos=(0, 2.5, 0)) | extras(kind="mount")
+) | move(4.0, 0, 0)
+```
+
 ## Checkpoints, Undo & Transactional Safety
 
 - Every `eval()` call saves an undo snapshot before executing and rolls back completely if any statement fails.
@@ -201,3 +228,8 @@ Face selectors combine with boolean algebra (`!` / `not` > `&` > `+`, `-`; alias
 - `rollback("tag")` restores a named checkpoint (pushing pre-rollback state onto the undo stack).
 - `undo()` reverts the last `eval` or `rollback`.
 - `del("part_name")` removes a part from the scene.
+
+## CLI Rig & Watch Flags
+
+- `--camera <name>`: Render preview frames from a named scene `camera(...)` (resolves world pose through parent `group(...)` transforms) in CLI `eval`/`export`/`bake` and MCP `eval`/`export`.
+- `--watch` / `--watch-ms <N>`: Re-run CLI `build`/`export`/`bake` automatically whenever the entry script or any imported `.kiln` file changes.

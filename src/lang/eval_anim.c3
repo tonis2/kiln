@@ -2166,11 +2166,12 @@ fn Value? EvalCtx.apply_anim_binding(&self, Program* prog, Expr e, Value* target
 
 	bool has_node = def.has_node_tracks();
 	bool has_mat = def.has_material_tracks();
-	if (target.kind == MESH || target.kind == GROUP || target.kind == INSTANCES)
+	if (target.kind == MESH || target.kind == GROUP || target.kind == INSTANCES
+		|| target.kind == LIGHT || target.kind == CAMERA || target.kind == SOCKET)
 	{
 		if (!has_node)
 		{
-			self.set_error(e.line, e.col, "anim(): animation has only material tracks and cannot be attached to a mesh, group, or instance set (attach it to a material instead)");
+			self.set_error(e.line, e.col, "anim(): animation has only material tracks and cannot be attached to a scene node (attach it to a material instead)");
 			return EVAL_ERROR~;
 		}
 		if (has_mat)
@@ -2178,6 +2179,9 @@ fn Value? EvalCtx.apply_anim_binding(&self, Program* prog, Expr e, Value* target
 			String msg = "animation attached to mesh also contains material tracks (prefer attaching material animations directly to the material)";
 			if (target.kind == GROUP) msg = "animation attached to group contains material tracks that will be ignored (attach material animations to a material instead)";
 			if (target.kind == INSTANCES) msg = "animation attached to instance set contains material tracks that will be ignored (attach material animations to a material instead)";
+			if (target.kind == LIGHT) msg = "animation attached to light contains material tracks that will be ignored (attach material animations to a material instead)";
+			if (target.kind == CAMERA) msg = "animation attached to camera contains material tracks that will be ignored (attach material animations to a material instead)";
+			if (target.kind == SOCKET) msg = "animation attached to socket contains material tracks that will be ignored (attach material animations to a material instead)";
 			self.res.warnings.push(string::format(self.ev.allocator, "%s", msg));
 		}
 	}
@@ -2252,6 +2256,15 @@ fn Value? EvalCtx.apply_anim_binding(&self, Program* prog, Expr e, Value* target
 		case INSTANCES:
 			target.inst_set.add_anim(binding);
 			binding = {};
+		case LIGHT:
+			target.light.add_anim(binding);
+			binding = {};
+		case CAMERA:
+			target.camera.add_anim(binding);
+			binding = {};
+		case SOCKET:
+			target.socket.add_anim(binding);
+			binding = {};
 		case MATERIAL:
 			if (target.mat.name.len > 0 && @ok(self.ev.scene.find_material(target.mat.name)))
 			{
@@ -2281,9 +2294,10 @@ fn Value? EvalCtx.eval_anim_attach(&self, Program* prog, Expr e, CallArg[] args,
 {
 	if (piped != null)
 	{
-		if (piped.kind != MESH && piped.kind != GROUP && piped.kind != MATERIAL && piped.kind != INSTANCES)
+		if (piped.kind != MESH && piped.kind != GROUP && piped.kind != MATERIAL && piped.kind != INSTANCES
+			&& piped.kind != LIGHT && piped.kind != CAMERA && piped.kind != SOCKET)
 		{
-			self.set_error(e.line, e.col, "anim() piped target must be a mesh, group, instance set, or material");
+			self.set_error(e.line, e.col, "anim() piped target must be a mesh, group, instance set, light, camera, socket, or material");
 			return EVAL_ERROR~;
 		}
 		Value target = *piped;
@@ -2305,9 +2319,10 @@ fn Value? EvalCtx.eval_anim_attach(&self, Program* prog, Expr e, CallArg[] args,
 
 	Value target = self.eval_expr(prog, args[0].value)!;
 	defer target.free();
-	if (target.kind != MESH && target.kind != GROUP && target.kind != MATERIAL && target.kind != INSTANCES)
+	if (target.kind != MESH && target.kind != GROUP && target.kind != MATERIAL && target.kind != INSTANCES
+		&& target.kind != LIGHT && target.kind != CAMERA && target.kind != SOCKET)
 	{
-		self.set_error(args[0].line, args[0].col, "anim() target must be a mesh, group, instance set, or material");
+		self.set_error(args[0].line, args[0].col, "anim() target must be a mesh, group, instance set, light, camera, socket, or material");
 		return EVAL_ERROR~;
 	}
 	return self.apply_anim_binding(prog, e, &target, args[1..]);
@@ -2327,6 +2342,12 @@ fn void value_adopt_implicit_clip(Value* v, String clip_name) @local
 			if (v.group != null) v.group.adopt_implicit_clip(clip_name);
 		case INSTANCES:
 			if (v.inst_set != null) v.inst_set.adopt_implicit_clip(clip_name);
+		case LIGHT:
+			if (v.light != null) v.light.adopt_implicit_clip(clip_name);
+		case CAMERA:
+			if (v.camera != null) v.camera.adopt_implicit_clip(clip_name);
+		case SOCKET:
+			if (v.socket != null) v.socket.adopt_implicit_clip(clip_name);
 		case MATERIAL:
 			if (v.pending_mat_anims != null)
 			{

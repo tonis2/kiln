@@ -91,7 +91,7 @@ Consistent local origins make kitbashing effortless and prevent subtle alignment
 | Asset Category | Local Origin `(0, 0, 0)` | Facing / Axis | Required Post-Op |
 |---|---|---|---|
 | **Grounded props & columns** (`column`, `barrel`, `signpost`, `fence`, `kiosk`, `stall`) | Centered in `X/Z`, base at `y = 0` | Front faces `+Z` | `\| ground()` |
-| **Wall-mounted pieces** (`window`, `balcony`, `corbel`, `awning`, `shop_sign`, `dormer`) | Centered in `X`, wall plane at `z = 0` | Extends into `+Z` | Embed rear `1–2 cm` into `-Z` for curved/rough walls |
+| **Wall-mounted pieces** (`window`, `balcony`, `corbel`, `awning`, `shop_sign`, `dormer`) | Centered in `X`, wall plane at `z = 0` | Extends into `+Z` | Snap via `against(wall, side=front, at=(x, y), embed=0.02)` |
 | **Building archetypes** (`house_*`, `gatehouse`) | Ground-floor facade center at `(0, 0, 0)` | Front faces `+Z`, depth extends `-Z` | `\| ground()` |
 | **Curved-plaza houses** | Concave facade center at `(0, 0, 0)` around `arc_r` | Faces `+Z` toward plaza center `(0, 0, +arc_r)` | Place via `move(0, 0, -arc_r) \| rot(0, theta, 0)` |
 
@@ -103,7 +103,7 @@ Tag every sub-mesh inside Stage 1 & 2 macros using stable material names:
 - **Hardware & Accents:** `"iron"`, `"bronze"`, `"gold"`
 - **Textiles & Nature:** `"cloth"`, `"banner_a"`, `"banner_b"`, `"foliage"`, `"earth"`, `"cobble_ground"`
 
-Because `apply_plaza_mats(m)` binds materials with `faces=by_tag("...")`, you can iterate on colors, weathering, or swap `.ktx2` texture packs in one file without touching a single modeling coordinate.
+Because `apply_plaza_mats(m)` binds materials with `faces=by_tag("...")` — and `mat(...)` propagates recursively into `group(...)` assemblies — you can iterate on colors, weathering, or swap `.ktx2` texture packs in one file without touching a single modeling coordinate.
 
 ---
 
@@ -154,7 +154,7 @@ def ridge_roof(w=4.6, d=5.2, rise=2.35, overhang_z=0.45, overhang_x=0.10, thick=
 
 ### B. Slope-Aligned UVs for Directional & Parallax Roof Tiles
 
-Never apply `uv_project` *after* rotating a pitched roof or curved barrel/conical roof — world-axis box projection stretches or tilts shingles diagonally across slopes. Instead:
+For already-tilted roof slabs, call `uv_project(mode="slope", scale=1.0)` so `U` stays horizontal across the slope and `V` runs strictly down-slope. For flat-authored or segmented curved barrel/conical strips:
 1. Build each roof slab, barrel strip, or conical/curved-arc wedge **flat in local XZ**.
 2. Call `uv_project(mode="box", scale=1.0, flip_v=true)` while flat (for segmented curved roofs, offset each slice along X by its cumulative arc length before projecting, then shift back).
 3. Tilt (`rot(pitch, 0, 0)`) and place into world/arc position.
@@ -243,6 +243,8 @@ material m_cobble_ground = load_mat(
 
 Notice how `mask_uv_scale=0.11..0.14` runs at a much lower frequency than the base cobblestones — this breaks up tile repetition naturally across wide squares and long avenues without enlarging the base texture resolution.
 
+For authored terrain, pair `heightfield(...) | carve_curve(...) | paint_vcolor(channel="r", by="curve", ...)` with `overlay(..., mask="vcolor.r")` to drive dirt roads or cliff rock directly from exported `COLOR_0` vertex colors (preserved in both unbaked and baked `.glb` output).
+
 ### Practical Procedural Shading Guidelines
 
 - **Timber vs. doors:** Use smooth broad-grain noise (`fbm` + `warped`, no plank seams) for beams, frames, and window mullions so strips never clash across corners; reserve vertical grain (`fbm_aniso`) for doors and gates where 3D plank geometry already defines seams.
@@ -267,7 +269,7 @@ wm_rotor = windmill_sails(blade_len=5.4, sail_w=1.05, tilt_deg=20.0)
   | anim(spin(axis=(sin(rad(28.0)), 0.0, cos(rad(28.0))), rpm=3.0), clip="wind")
 ```
 
-In your game engine, mark static buildings `static = true` / `collides = true` and exclude animated rotor/banner nodes from static shadow caches and collision. See [Scene & Prop Animations](animations.md) for full `anim(...)` and `clip(...)` details.
+In your game engine, mark static buildings `static = true` / `collides = true` and exclude animated rotor/banner nodes from static shadow caches and collision. You can also author `point_light`/`spot_light`/`dir_light`, `camera`, `socket`/`marker` spawn nodes, simplified proxy colliders (`collider(proxy, mode="convex")`), and invisible `trigger_box(...)` volumes directly in `scene.kiln`. See [Scene & Prop Animations](animations.md) for full `anim(...)` and `clip(...)` details.
 
 ---
 
@@ -290,6 +292,9 @@ kiln eval kiln/greybox.kiln --channel clay --width 1280 --height 720 \
 # Stage 4: Full geometry + cross-group contact + z-fighting audit
 kiln inspect kiln/greybox.kiln --lint --contacts cross-group
 
-# Stage 5 & 6: Bake procedural PBR + pack KTX2 .glb for engine runtime
-kiln export kiln/scene.kiln -o assets/scene.glb --bake 512 --textures ktx2
+# Render directly from a named scene camera(...)
+kiln eval kiln/scene.kiln --camera hero_cam --preview iso:hero_cam.png
+
+# Stage 5 & 6: Bake procedural PBR + pack KTX2 .glb (add --watch for live rebuilds)
+kiln export kiln/scene.kiln -o assets/scene.glb --bake 512 --textures ktx2 --watch
 ```

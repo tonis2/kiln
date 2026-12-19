@@ -1435,6 +1435,10 @@ fn void collect_occluder_group(
 			case INSTANCES:
 				// Instanced children are excluded from cross-part occluders: prototypes bake self-AO only.
 				break;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }

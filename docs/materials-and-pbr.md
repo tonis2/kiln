@@ -39,6 +39,7 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 | `hex` | `hex(scale=12, gap=0.08, color=, gap_color=, rough=, metal=, bump=, mask=)` — hexagonal tile/grip micro-pattern |
 | `panel_lines` | `panel_lines(scale=3, width=0.02, depth=0.18, vary=0.05, color=, rough=, metal=, mask=)` — recessed mechanical panel seams with deterministic per-panel albedo and roughness modulation |
 | `image` / `tex` | `image(path, scale=1.0, strength=1.0, rough=, metal=, bump=0.0, mode="triplanar\|uv", layer=0, mask=1.0)` — PNG, JPEG, or KTX2 texture blending albedo (modulated by image alpha × `strength` × `mask`), optional roughness/metallic, and luminance height bump in triplanar or mesh UV space |
+| `overlay` | `overlay(name=, color=, rough=, metal=, blend="mix\|multiply\|...", opacity=1, mask=, mask_source=, mask_channel=, mask_invert=false, mask_uv_scale=, uv_scale=, res=)` — emit a `CUSTOM_materials_layers` overlay layer (preserves direct `load_mat` height maps); `mask="vcolor.r\|g\|b\|a"` is shorthand for `mask_source="vertex_color", mask_channel="r\|g\|b\|a"` |
 | `decal_proj` | `decal_proj(source, pos=(0,0,0), dir=(0,0,1), up=(0,1,0), size=(0.1,0.1), depth=0.15, mirror_x=false, height_map=, normal_map=, height_strength=0.08, cavity_strength=0, border_fade=0, normal_falloff=, color=, rough=, metal=, bump=, opacity=1, mask=1)` — project a procedural expression, 2D SDF, or PNG/KTX2 texture along `dir` with optional `height_map`/`normal_map`, cavity AO darkening, `border_fade`, and `normal_falloff` |
 | `emissive` | `emissive(color, strength=1.0, mask=)` — self-illuminated emission (`strength > 1` exports `KHR_materials_emissive_strength` and scales HDR preview glow) |
 | `alpha` | `alpha(value, mask=)` — opacity in `[0, 1]` |
@@ -385,7 +386,7 @@ Parts lacking UVs are otherwise automatically unwrapped when baked: single-mater
 
 ```python
 mesh | unwrap(angle=45.0, margin=0.01)            # conformal LSCM unwrap + skyline/exact-shape pack into [0,1]^2
-mesh | uv_project(mode="box", scale=1.0, axis=y)  # parametric projection: "box", "planar", "cylindrical"
+mesh | uv_project(mode="box", scale=1.0, axis=y)  # "box", "planar", "cylindrical", or "slope" (U horizontal, V down-slope)
 atlas(parts=[], angle=45.0, margin=0.01)          # pack listed parts (or all visible) into a shared [0,1]^2 atlas
 ```
 
@@ -403,6 +404,7 @@ The baking pipeline runs across up to 8 worker threads (`res` in `32..4096`, def
 ### Selective Baking, Material Deduplication & Standalone Maps
 
 - **Flat materials stay flat by default**: Under `--bake` (CLI) or `bake_res > 0` (MCP), non-procedural flat `pbr(...)` materials are skipped by default so they remain lightweight glTF scalar factors compatible with `--batch-flat` (`COLOR_0` primitive merging). Pass `--bake-flat` (MCP `bake_flat: true`) to explicitly bake AO/textures onto flat materials; parts using `bake_from(...)` or `--atlas`/`--preset` always bake normally.
+- **Authored vertex colors (`COLOR_0`) preserved**: Meshes painted via `paint_vcolor(...)` export `COLOR_0` (`USHORT` `VEC4` normalized) in both unbaked and baked `.glb` output, and skip `--batch-flat` primitive color merging so vertex-color masks (e.g. `overlay(..., mask="vcolor.r")`) remain intact.
 - **Shared tileable/flipbook deduplication**: Mesh-independent `tileable` and `flipbook` materials synthesize once per scene and deduplicate to a single shared glTF material across all parts (matching `load_mat(...)`), while identical embedded texture buffers are deduplicated across materials.
 - **Single-material & standalone baking (`--material NAME`)**: Repeatable `--material NAME` (MCP `bake_materials`) restricts baking to the listed material(s) while leaving other materials unbaked/passthrough. Combining `--material NAME` with `--maps-dir DIR` and no `--out` or `--preview` runs standalone tileable/material synthesis directly to `DIR` (even on material-only `.kiln` scripts with zero parts):
   ```bash

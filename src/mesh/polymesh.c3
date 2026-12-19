@@ -327,6 +327,8 @@ struct PolyMesh
 	List {uint} face_verts;      // flat polygon loop vertex indices
 	List {Face} faces;           // face descriptors into `face_verts`
 	List {Vec2f} uvs;            // optional per-corner UVs (empty or matches `face_verts.len()`)
+	<* Optional per-vertex RGBA linear colors (empty or matches `verts.len()`). *>
+	List {Vec4f} vcolors;
 	<* True when `uvs` were auto-generated (primitives/builders/backfill) rather than explicit unwrap/import. *>
 	bool uvs_auto;
 	bool smooth_shading;         // false = flat face normals, true = angle-weighted smooth normals
@@ -334,6 +336,12 @@ struct PolyMesh
 	Vec3d pivot;                 // local export origin in mesh space
 	<* Authored physics collider shape emitted during `.glb` export (`NONE` = omit). *>
 	ColliderMode collider;
+	<* Mark exported collider as a sensor/trigger volume. *>
+	bool collider_is_trigger;
+	<* Emit collider/trigger only during glTF export (`mesh: -1`). *>
+	bool collider_only;
+	<* Optional owned proxy mesh used to generate the exported collider; null when unused. *>
+	PolyMesh* collider_proxy;
 	<* Optional glTF node `extras` metadata serialized on export. *>
 	NodeExtras extras;
 	<* Owned unique region tag names indexed by `(sz)Face.region_id - 1`. *>
@@ -354,6 +362,7 @@ struct TriMesh
 	List {Vec3f} positions;      // vertex positions in Y-up meters
 	List {Vec3f} normals;        // unit vertex normals
 	List {Vec2f} uvs;            // optional vertex UVs (empty if source had no UVs)
+	List {Vec4f} colors;         // optional per-vertex RGBA linear colors (empty if source had no vcolors)
 	List {Vec4f} tangents;       // optional vertex tangents { tx, ty, tz, sign } populated by compute_tangents
 	List {uint} indices;         // triangle indices (`3 * tri_count`)
 	List {MatId} tri_materials;  // material id per triangle (`tri_count`)
@@ -372,6 +381,7 @@ fn void PolyMesh.init(&self, Allocator allocator)
 	self.face_verts.init(allocator);
 	self.faces.init(allocator);
 	self.uvs.init(allocator);
+	self.vcolors.init(allocator);
 	self.extras.init(allocator);
 	self.region_names.init(allocator);
 	self.edge_creases.init(allocator, 4);
@@ -381,8 +391,45 @@ fn void PolyMesh.init(&self, Allocator allocator)
 }
 
 <*
+ Replace `self.collider_proxy` with a deep copy of `proxy`, or clear it when `proxy == null`.
+
+ @param [&inout] self : "Target mesh"
+ @param [in] proxy : "Source collider proxy mesh, or null to clear"
+ @require self.allocator != null : "PolyMesh not initialized"
+*>
+fn void PolyMesh.set_collider_proxy(&self, PolyMesh* proxy)
+{
+	if (proxy == null)
+	{
+		self.clear_collider_proxy();
+		return;
+	}
+	if (proxy == self.collider_proxy) return;
+	// Clone before freeing the existing proxy so self-derived inputs stay valid.
+	PolyMesh* copy = alloc::new(self.allocator, PolyMesh);
+	*copy = proxy.clone(self.allocator);
+	self.clear_collider_proxy();
+	self.collider_proxy = copy;
+}
+
+<*
+ Free and clear `self.collider_proxy` if present.
+
+ @param [&inout] self : "Target mesh"
+*>
+fn void PolyMesh.clear_collider_proxy(&self)
+{
+	if (self.collider_proxy == null) return;
+	PolyMesh* old = self.collider_proxy;
+	self.collider_proxy = null;
+	old.free();
+	if (self.allocator != null) alloc::free(self.allocator, old);
+}
+
+<*
  Copy mesh-level metadata (`uvs_auto`, `smooth_shading`, `smooth_angle_deg`, `pivot`, `collider`,
- `extras`, `region_names`, and `anims`) from `src` onto `self`.
+ `collider_is_trigger`, `collider_only`, `collider_proxy`, `extras`, `region_names`, and `anims`)
+ from `src` onto `self`.
 
  @param [&inout] self : "Destination mesh"
  @param [&in] src : "Source mesh"
@@ -396,6 +443,9 @@ fn void PolyMesh.copy_meta_from(&self, PolyMesh* src)
 	self.smooth_angle_deg = src.smooth_angle_deg;
 	self.pivot = src.pivot;
 	self.collider = src.collider;
+	self.collider_is_trigger = src.collider_is_trigger;
+	self.collider_only = src.collider_only;
+	self.set_collider_proxy(src.collider_proxy);
 	self.extras.clear();
 	self.extras.merge_from(&src.extras);
 	self.copy_regions_from(src);
@@ -439,12 +489,14 @@ fn void PolyMesh.free(&self)
 		}
 		foreach (&a : self.anims) a.free();
 	}
+	self.clear_collider_proxy();
 	self.anims.free();
 	self.region_names.free();
 	self.verts.free();
 	self.face_verts.free();
 	self.faces.free();
 	self.uvs.free();
+	self.vcolors.free();
 	self.extras.free();
 	self.edge_creases.free();
 }
@@ -467,6 +519,7 @@ fn void PolyMesh.clear(&self)
 	self.face_verts.clear();
 	self.faces.clear();
 	self.uvs.clear();
+	self.vcolors.clear();
 	self.uvs_auto = false;
 	self.edge_creases.clear();
 }
@@ -485,6 +538,7 @@ fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
 	copy.face_verts.push_all(self.face_verts.array_view());
 	copy.faces.push_all(self.faces.array_view());
 	copy.uvs.push_all(self.uvs.array_view());
+	copy.vcolors.push_all(self.vcolors.array_view());
 	self.edge_creases.@each_entry(; entry)
 	{
 		copy.edge_creases[entry.key] = entry.value;
@@ -509,6 +563,15 @@ fn bool PolyMesh.is_empty(&self) @inline => self.verts.len() == 0 || self.faces.
  @return "True when `uvs` is non-empty and matches `face_verts.len()`"
 *>
 fn bool PolyMesh.has_uvs(&self) @inline => self.uvs.len() > 0 && self.uvs.len() == self.face_verts.len();
+
+<*
+ Return true when `self` carries a complete per-vertex color array matching `verts`.
+
+ @param [&in] self : "Mesh to inspect"
+
+ @return "True when `vcolors` is non-empty and matches `verts.len()`"
+*>
+fn bool PolyMesh.has_vcolors(&self) @inline => self.vcolors.len() > 0 && self.vcolors.len() == self.verts.len();
 
 <*
  Populate metric triplanar box UVs (`1 UV = 1m * scale`, matching `op_uv_project(BOX)`)
@@ -1158,6 +1221,7 @@ fn void PolyMesh.transform(&self, Mat4d m)
 	foreach (&v : self.verts) *v = m.mul_point(*v);
 	self.pivot = m.mul_point(self.pivot);
 	if (m.det3() < 0.0) self.flip_winding();
+	if (self.collider_proxy != null) self.collider_proxy.transform(m);
 }
 
 <*
@@ -1208,6 +1272,44 @@ fn void prepare_append_uvs(
 }
 
 <*
+ Synchronize vertex-color buffers on `dst` right before appending `src` vertices.
+
+ @param [&inout] dst : "Destination mesh"
+ @param [&in] src : "Source mesh being appended"
+ @param [&out] out_emit_vcolor : "Set true when `dst.vcolors` must receive one color per appended `src` vertex"
+ @param [&out] out_copy_src_vcolor : "Set true when `src` provides valid `vcolors` to copy directly"
+*>
+fn void prepare_append_vcolors(
+	PolyMesh* dst,
+	PolyMesh* src,
+	bool* out_emit_vcolor,
+	bool* out_copy_src_vcolor) @private
+{
+	bool dst_empty = dst.verts.len() == 0;
+	bool dst_has = !dst_empty && dst.has_vcolors();
+	bool src_has = src.has_vcolors();
+
+	if (dst_empty)
+	{
+		if (dst.vcolors.len() > 0) dst.vcolors.clear();
+		*out_emit_vcolor = src_has;
+		*out_copy_src_vcolor = src_has;
+		return;
+	}
+	if (!dst_has && src_has)
+	{
+		dst.vcolors.clear();
+		dst.vcolors.reserve(dst.verts.len() + src.verts.len());
+		for (sz i = 0; i < dst.verts.len(); i++) dst.vcolors.push({ 0.0f, 0.0f, 0.0f, 1.0f });
+		*out_emit_vcolor = true;
+		*out_copy_src_vcolor = true;
+		return;
+	}
+	*out_emit_vcolor = dst_has;
+	*out_copy_src_vcolor = dst_has && src_has;
+}
+
+<*
  Append another mesh's vertices and faces into `self`.
  @param [&inout] self : "Destination mesh"
  @param [&in] other : "Source mesh to append"
@@ -1229,7 +1331,22 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 	sz face_start;
 	prepare_append_uvs(self, other, &keep_uv, &backfill_other, &face_start);
 
+	bool emit_vcolor;
+	bool copy_src_vcolor;
+	prepare_append_vcolors(self, other, &emit_vcolor, &copy_src_vcolor);
+
 	self.verts.push_all(other.verts.array_view());
+	if (emit_vcolor)
+	{
+		if (copy_src_vcolor)
+		{
+			self.vcolors.push_all(other.vcolors.array_view());
+		}
+		else
+		{
+			for (sz i = 0; i < other.verts.len(); i++) self.vcolors.push({ 0.0f, 0.0f, 0.0f, 1.0f });
+		}
+	}
 	foreach (f : other.faces)
 	{
 		sz start = self.face_verts.len();
@@ -1316,8 +1433,11 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 	if (self.verts.len() == 0) return;
 
 	double inv_eps = 1.0 / eps;
+	bool has_vcolors = self.has_vcolors();
 	List {Vec3d} new_verts;
 	new_verts.tinit(self.verts.len());
+	List {Vec4f} new_vcolors;
+	new_vcolors.tinit(has_vcolors ? self.verts.len() : 0);
 
 	// Spatial hash bucket: map quantized cell -> head index in `vert_next`.
 	HashMap {ulong, sz} cell_head;
@@ -1343,6 +1463,7 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 		sz prev = cell_head[key] ?? -1;
 		sz idx = new_verts.len();
 		new_verts.push(p);
+		if (has_vcolors) new_vcolors.push(self.vcolors[vi]);
 		vert_next.push(prev);
 		cell_head[key] = idx;
 		remap[vi] = (uint)idx;
@@ -1430,6 +1551,8 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 	self.faces.push_all(new_faces.array_view());
 	self.uvs.clear();
 	if (has_uvs) self.uvs.push_all(new_uvs.array_view());
+	self.vcolors.clear();
+	if (has_vcolors) self.vcolors.push_all(new_vcolors.array_view());
 	if (remapped_creases.len() > 0 || self.edge_creases.len() > 0)
 	{
 		self.edge_creases.clear();
@@ -1452,6 +1575,7 @@ fn void TriMesh.init(&self, Allocator allocator)
 	self.positions.init(allocator);
 	self.normals.init(allocator);
 	self.uvs.init(allocator);
+	self.colors.init(allocator);
 	self.tangents.init(allocator);
 	self.indices.init(allocator);
 	self.tri_materials.init(allocator);
@@ -1466,9 +1590,30 @@ fn void TriMesh.free(&self)
 	self.positions.free();
 	self.normals.free();
 	self.uvs.free();
+	self.colors.free();
 	self.tangents.free();
 	self.indices.free();
 	self.tri_materials.free();
+}
+
+<*
+ Deep-copy `self` using `allocator`.
+ @param [&in] self : "Source triangle mesh"
+ @param [&inout] allocator : "Allocator for the copy"
+ @return "Independent copy of `self`"
+*>
+fn TriMesh TriMesh.clone(&self, Allocator allocator)
+{
+	TriMesh copy;
+	copy.init(allocator);
+	copy.positions.push_all(self.positions.array_view());
+	copy.normals.push_all(self.normals.array_view());
+	copy.uvs.push_all(self.uvs.array_view());
+	copy.colors.push_all(self.colors.array_view());
+	copy.tangents.push_all(self.tangents.array_view());
+	copy.indices.push_all(self.indices.array_view());
+	copy.tri_materials.push_all(self.tri_materials.array_view());
+	return copy;
 }
 
 struct TriangulateCreaseFan @local
@@ -1582,6 +1727,7 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 	if (self.faces.len() == 0 || self.verts.len() == 0) return out;
 
 	bool has_uvs = self.uvs.len() == self.face_verts.len() && self.uvs.len() > 0;
+	bool has_colors = self.vcolors.len() == self.verts.len() && self.vcolors.len() > 0;
 	sz face_count = self.faces.len();
 
 	// Precompute face normals and effective per-face shading once in scratch memory.
@@ -1740,6 +1886,7 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 				out.positions.push(kmath::vec3d_to_f(self.verts[vi] - self.pivot));
 				out.normals.push(nf);
 				if (has_uvs) out.uvs.push(uv);
+				if (has_colors) out.colors.push(self.vcolors[vi]);
 				out_mat.push(f.material);
 				out_next.push(out_head[vi]);
 				out_head[vi] = found;

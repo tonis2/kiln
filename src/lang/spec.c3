@@ -33,46 +33,50 @@ Topics: core (default), modeling, booleans, sculpt, selectors, curves, geo, defo
 
 const String SPEC_MODELING @local =
 `# .kiln Modeling Reference
-Double-precision Y-up watertight CCW meshes (default 1UV=1m UVs). Pipeable or direct.
+Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
 
 ## Primitives & Import
-  box(s) / box(w,h,d) / wedge(w,h,d) / plane(w,d,segs_x=1,segs_z=1) # open XZ grid
+  box(s|w,h,d) / wedge(w,h,d) / plane(w,d,segs_x=1,segs_z=1)
   cyl(r,h,segs=24,axis=y,phase=0) / capsule(r,h,segs=24,rings=8,axis=y)
-  cone(r,h) / cone(r_bot,r_top,h,segs=24,axis=y,phase=0) / prism(r,h,sides=3,axis=y,phase=0) # phase=45 aligns segs=4 w/ box
-  sphere(r,segs=24,rings=16) / icosphere(r,subdiv=2) / empty() # identity PolyMesh
-  torus(major,minor,major_segs=32,minor_segs=16,axis=y,arc=360,phase=0) # arc<360 capped
-  arch(r,width,depth,segs=16,arc=180,axis=z) / gable(span,rise,thick,axis=z)
-  beam_between(a,b,w,h=w,extend=0,segs=0) # segs>=3 or round=true for cylinder
-  vfx_{ribbon,slash,cone,ring,dome,billboard}(...) # see "vfx"
-  load(path,scale=1,weld=true,center=false,ground=false,groups_as_tags=true,node="") # import_mesh
-  transfer_tags(source,max_dist=0,normalize_bounds=true)
+  cone(r,h|r_bot,r_top,h,segs=24,axis=y,phase=0) / prism(r,h,sides=3,axis=y,phase=0)
+  sphere(r,segs=24,rings=16) / icosphere(r,subdiv=2) / empty()
+  torus(maj,min,maj_s=32,min_s=16,axis=y,arc=360,phase=0)
+  arch(r,w,d,segs=16,arc=180,axis=z) / gable(span,rise,thick,axis=z)
+  beam_between(a,b,w,h=w,extend=0,segs=0) # round=true for cyl
+  heightfield(w,d,segs_x,segs_z,amp,freq,octaves,seed,ridged,image,thickness,solid) / trigger_box(w,h=w,d=w)
+  vfx_{ribbon,slash,cone,ring,dome,billboard}(...) # "vfx"
+  load(path,scale=1,weld=1,center=0,ground=0,groups_as_tags=1,node="")
+  transfer_tags(source,max_dist=0,normalize_bounds=1)
 
-## Transforms & Assembly
-  move(x,y,z) / rot(rx,ry,rz) / scale(s) / scale(sx,sy,sz)
-  align(axis,min|center|max,val=0) / on(base,gap=0) / ground(y=0) / center(x=true,y=false,z=true)
-  pivot(origin|center|base|(x,y,z)) / mirror(axis=x,keep=true,weld=true)
-  array(n,dx,dy,dz,instanced=false) / radial(n,r=0,axis=y,instanced=false) / merge(a,b,...) # preserves/backfills UVs
-  instances(target,transforms) / instance(target,pos=,rot=,scale=,color=) # (x,y,z) or {pos:,rot:,scale:,color:}
-  group(k=mesh|grp|inst,...) / extras(k=v,...)
+## Transforms, Assembly & Rig Nodes
+  move/rot(x,y,z) / scale(s|sx,sy,sz) / align(axis,min|center|max,val=0)
+  on(base,gap=0) / against(target,side=front,at=,embed=0,gap=0) / ground(y=0) / center(x=1,y=0,z=1)
+  pivot(origin|center|base|(x,y,z)) / mirror(axis=x,keep=1,weld=1)
+  array(n,dx,dy,dz,instanced=0) / radial(n,r=0,axis=y,instanced=0) / merge(...)
+  instances(target,transforms) / instance(target,pos=,rot=,scale=,color=)
+  group(k=...) / extras(k=v,...) / look_at(target,up=(0,1,0))
+  point_light/spot_light(color,intensity,range,inner,outer,pos,target) / dir_light(color,intensity,dir,target)
+  camera(fov=55,near=.1,far=0,aspect=0,pos=,target=) / socket/marker(pos=,rot=,scale=1)
 
-## Topology, Regions & Garments
-  extrude(faces,dist) / inset(faces,amount,depth=0) / bevel(edges,width,segs=1) # d=,amt=,w=
-  shell(thickness,open=top,open_top=true) / solidify(thickness) / bisect(normal=(0,1,0),offset=0,clear_inner=false,cap=true)
-  loop_cut(at,dir=(0,1,0),cuts=1,slide=0,smooth=true,mirror_x=false,faces=all)
-  subsurf(levels=1,crease=false,angle=45) / subdivide(levels=1) / crease(edges=all,weight=1,faces=all,boundary_of=)
-  decimate(ratio=0.5,target_tris=0,...) # see "sculpt"
-  cull_contacts([other],eps=.002) / cull_under(garments,max_depth=.045,keep_rim=1)
-  tag(name,faces=all) / extract([faces=all],offset=.006,thickness=.004,border_smooth=2,flare=0,solid=true)
-  shrinkwrap(target,offset=.004,mode="nearest|normal",faces=all,blend=1,feather=0,max_dist=0,max_angle=0,relax=0)
+## Topology, Terrain & VColor
+  extrude(faces,dist) / inset(faces,amt,depth=0) / bevel(edges,w,segs=1)
+  shell(t,open=top) / solidify(t) / bisect(normal,offset=0,clear_inner=0,cap=1)
+  loop_cut(at,dir,cuts=1,slide=0,smooth=1,mirror_x=0,faces=all)
+  subsurf(lvl=1,crease=0,angle=45) / subdivide(lvl=1) / crease(edges,w=1,faces,boundary_of=)
+  decimate(ratio=.5,target_tris=0) / cull_contacts([other]) / cull_under(garments)
+  tag(name,faces=all) / extract(faces,offset,thickness,border_smooth,flare,solid)
+  shrinkwrap(target,offset,mode,faces,blend,feather,max_dist,max_angle,relax)
   smooth(angle=35,faces=) / flat(faces=) / mat(name,faces=) / color(hex,faces=)
-  collider("none|box|sphere|capsule|convex|quickhull|mesh")
+  carve_curve(path,width=2,depth=0,falloff=1.5,flatten=1,target_y=,bank=0)
+  paint_vcolor(channel="r",by="slope|height|curve|noise|tag|ao|constant",blend,strength,invert,blur,faces=)
+  collider("none|box|sphere|capsule|convex|mesh"|proxy,mode="convex",trigger=0,visual=1)
 
 ## Booleans & Stdlib (std/{arch,hardware}.kiln)
-  add/union, cut/subtract/diff, intersect/common(other,at=...,merge_coplanar=true) / simplify_coplanar(tol=0.5)
-  std/arch: plank, beam, column_pillar, arch_block, stair_flight, window_frame, battlement, roof_{gable,hip,pyramid}, shingle_slope, dormer, chimney, porch_hood, frame_rect, half_timber_bay, fence, stone_wall, strata_slab, arc_{wall,roof}, place_on_arc, cobble_path, fence_along
-  std/hardware: hex_bolt, rivet, washer, hex_nut, bracket_l, handle_bar, crate_latch, wheel, gear, radial_ticks, clock_dial
+  add/cut/intersect(other,at=,merge_coplanar=1) / simplify_coplanar(tol=.5)
+  std/arch: plank,beam,column_pillar,arch_block,stair_flight,window_frame,battlement,roof_{gable,hip,pyramid},shingle_slope,dormer,chimney,porch_hood,frame_rect,half_timber_bay,fence,stone_wall,strata_slab,arc_{wall,roof},place_on_arc,cobble_path,fence_along
+  std/hardware: hex_bolt,rivet,washer,hex_nut,bracket_l,handle_bar,crate_latch,wheel,gear,radial_ticks,clock_dial
 
-See also: booleans, sculpt, selectors, curves, deform, materials, presets, uv.`;
+Also: booleans,sculpt,selectors,curves,deform,materials,presets,uv.`;
 
 const String SPEC_BOOLEANS @local =
 `# .kiln Booleans (CSG) Reference
@@ -210,7 +214,7 @@ const String SPEC_MATERIALS @local =
 glTF 2.0 PBR (sRGB colors; slot 0 is "default").
 
 ## Tex-Pipe
-material crate=pbr("#434f3a",rough=.46,metal=.18)|panel_lines(scale=3,width=.03,depth=.2)|layer(color="#b8c0c8",rough=.22,metal=.95,mask=edge_wear)|emissive("#0ff",strength=2.5,mask=smoothstep(.84,.92,by))
+material m=pbr("#434f3a",rough=.46,metal=.18)|layer(color="#b8c0c8",mask=edge_wear)|emissive("#0ff",strength=2.5,mask=by)
 
 ## Base Stages
 pbr(color,rough=,metal=,height=,bump=,detail=,normal=,normal_flip_y=,normal_strength=1,alpha=,ao=,emissive=,emissive_strength=,sheen=,sheen_rough=,
@@ -230,7 +234,8 @@ bricks(scale=6,mortar=.08,vary=.08,color=,mortar_color=,rough=,metal=,bump=,mask
 hex(scale=12,gap=.08,color=,gap_color=,rough=,metal=,bump=,mask=)
 panel_lines(scale=3,width=.02,depth=.18,vary=.05,color=,rough=,metal=,mask=)
 image/tex(path,scale=1,strength=1,rough=,metal=,bump=0,mode="triplanar|uv",layer=0,mask=1)
-decal_proj(source,pos=,dir=,up=,size=,depth=.15,mirror_x=0,height_map=,normal_map=,height_strength=,cavity_strength=,border_fade=,normal_falloff=,color=,rough=,metal=,bump=,opacity=1,mask=1)
+overlay(...,mask="vcolor.r") # vcolor.{r,g,b,a} mask
+decal_proj(src,pos=,dir=,up=,size=,depth=.15,mirror_x=0,height_map=,normal_map=,border_fade=,normal_falloff=,color=,rough=,metal=,bump=,opacity=1,mask=1)
 emissive(color,strength=1,mask=)|alpha(value,mask=)
 sheen(color,rough=.5,mask=)|clearcoat(factor=1,rough=.08,bump=0,mask=)
 anisotropy(strength=.6,rot=0,mask=)|specular(factor=1,color="#fff",ior=,mask=)
@@ -312,7 +317,7 @@ Primitives/builders emit 1UV=1m UVs; merge() backfills UVs; mat(...,world_uv=) p
 
 ## UV Operators
   mesh | unwrap(angle=45,margin=.01) # LSCM unwrap + skyline pack
-  mesh | uv_project(mode="box",scale=1,axis=y,flip_v=false,offset=(0,0)) # box|planar|cylindrical
+  mesh | uv_project(mode="box",scale=1,axis=y,flip_v=false,offset=(0,0)) # box|planar|cylindrical|slope
   mesh | uv_jitter(offset=1,rot=0,seed=0,rot_step=0,scale=0,flip=false,flip_u=false,flip_v=false,faces=all) # per-island UV jitter for tileables
   mesh | uv_weight(weight,faces=all) # per-face texel priority [0.1..8]
   atlas(parts=[],angle=45,margin=.01) # pack parts into shared [0,1]^2
@@ -351,7 +356,10 @@ const String SPEC_EXPRESSIONS @local =
  11. Postfix:   f(a, k=v), xs[i], obj.field (body.max.y, body.size)
 
 ## Keywords (11)
-  def, material, import, for, in, if, true, false, and, or, not`;
+  def, material, import, for, in, if, true, false, and, or, not
+
+## Deterministic Random
+  rand(i,seed=0) / rand_range(lo,hi,seed=0) / pick(list_or_tuple,seed=0)`;
 
 const String SPEC_MCP @local =
 `# .kiln MCP Agent Workflow

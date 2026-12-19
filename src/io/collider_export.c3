@@ -63,9 +63,11 @@ fn void attach_implicit_collider(
 	Vec3 center,
 	gltf::Collider col,
 	ColliderAttach attach,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	bool is_trigger = false
 ) @private => @pool()
 {
+	col.is_trigger = is_trigger;
 	if (attach == CHILD || center.length() > 1e-4f)
 	{
 		uint child = builder.add_node(string::tformat("%s.collider", name), mesh: -1, translation: center);
@@ -86,13 +88,15 @@ fn void attach_mesh_collider(
 	int mesh_idx,
 	bool convex_hull,
 	ColliderAttach attach,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	bool is_trigger = false
 ) @private => @pool()
 {
 	if (mesh_idx < 0) return;
 	gltf::Collider col = empty_collider();
 	col.mesh = mesh_idx;
 	col.convex_hull = convex_hull;
+	col.is_trigger = is_trigger;
 	if (attach == CHILD)
 	{
 		uint child = builder.add_node(string::tformat("%s.collider", name), mesh: -1);
@@ -259,7 +263,8 @@ fn void emit_convex_collider(
 	String name,
 	TriMesh* tri,
 	ColliderAttach attach,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	bool is_trigger = false
 ) @private => @pool()
 {
 	collision::Mesh hull = collision::quickhull(tri.positions.array_view(), mem);
@@ -267,23 +272,23 @@ fn void emit_convex_collider(
 
 	if (hull.triangles.len() == 0)
 	{
-		if (attach == CHILD)
+		if (attach == CHILD || visual_mesh_idx < 0)
 		{
 			if (try fallback = emit_collision_trimesh(builder, string::tformat("%s.collider", name), tri, stats))
 			{
-				attach_mesh_collider(builder, node_idx, name, (int)fallback, true, attach, stats);
+				attach_mesh_collider(builder, node_idx, name, (int)fallback, true, attach, stats, is_trigger);
 			}
 		}
 		else
 		{
-			attach_mesh_collider(builder, node_idx, name, visual_mesh_idx, true, attach, stats);
+			attach_mesh_collider(builder, node_idx, name, visual_mesh_idx, true, attach, stats, is_trigger);
 		}
 		return;
 	}
 
 	if (try hull_mesh = emit_collision_mesh(builder, string::tformat("%s.collider", name), &hull, stats))
 	{
-		attach_mesh_collider(builder, node_idx, name, (int)hull_mesh, true, attach, stats);
+		attach_mesh_collider(builder, node_idx, name, (int)hull_mesh, true, attach, stats, is_trigger);
 	}
 }
 
@@ -295,7 +300,8 @@ fn void emit_collider_impl(
 	TriMesh* tri,
 	ColliderMode mode,
 	ColliderAttach attach,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	bool is_trigger = false
 ) @private
 {
 	if (mode == NONE || tri.positions.len() == 0) return;
@@ -343,23 +349,23 @@ fn void emit_collider_impl(
 			}
 			gltf::Collider col = empty_collider();
 			col.shape = (int)add_unique_shape(builder, shape);
-			attach_implicit_collider(builder, node_idx, name, center, col, attach, stats);
+			attach_implicit_collider(builder, node_idx, name, center, col, attach, stats, is_trigger);
 		case CONVEX:
-			emit_convex_collider(builder, node_idx, visual_mesh_idx, name, tri, attach, stats);
+			emit_convex_collider(builder, node_idx, visual_mesh_idx, name, tri, attach, stats, is_trigger);
 		case MESH:
-			if (attach == CHILD)
+			if (attach == CHILD || visual_mesh_idx < 0)
 			{
 				@pool()
 				{
 					if (try col_mesh = emit_collision_trimesh(builder, string::tformat("%s.collider", name), tri, stats))
 					{
-						attach_mesh_collider(builder, node_idx, name, (int)col_mesh, false, CHILD, stats);
+						attach_mesh_collider(builder, node_idx, name, (int)col_mesh, false, attach, stats, is_trigger);
 					}
 				};
 			}
 			else
 			{
-				attach_mesh_collider(builder, node_idx, name, visual_mesh_idx, false, DIRECT, stats);
+				attach_mesh_collider(builder, node_idx, name, visual_mesh_idx, false, DIRECT, stats, is_trigger);
 			}
 	}
 }
@@ -377,6 +383,7 @@ fn void emit_collider_impl(
  @param [&in] tri : "Node-local triangulated geometry"
  @param mode : "Collider shape mode"
  @param [&inout] stats : "Export statistics incremented with emitted colliders and hull meshes"
+ @param is_trigger : "When true, emit a trigger/sensor volume instead of a solid collider"
  @require (sz)node_idx < builder.nodes.len() : "Node index out of bounds"
 *>
 fn void emit_node_collider(
@@ -386,10 +393,11 @@ fn void emit_node_collider(
 	String name,
 	TriMesh* tri,
 	ColliderMode mode,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	bool is_trigger = false
 ) @private
 {
-	emit_collider_impl(builder, node_idx, visual_mesh_idx, name, tri, mode, DIRECT, stats);
+	emit_collider_impl(builder, node_idx, visual_mesh_idx, name, tri, mode, DIRECT, stats, is_trigger);
 }
 
 <*
@@ -405,6 +413,7 @@ fn void emit_node_collider(
  @param [&in] tri : "Parent-local triangulated geometry for this collider part"
  @param mode : "Collider shape mode"
  @param [&inout] stats : "Export statistics incremented with emitted colliders and hull meshes"
+ @param is_trigger : "When true, emit a trigger/sensor volume instead of a solid collider"
  @require (sz)parent_node_idx < builder.nodes.len() : "Parent node index out of bounds"
 *>
 fn void emit_child_collider(
@@ -413,8 +422,49 @@ fn void emit_child_collider(
 	String name,
 	TriMesh* tri,
 	ColliderMode mode,
-	GlbExportStats* stats
+	GlbExportStats* stats,
+	bool is_trigger = false
 ) @private
 {
-	emit_collider_impl(builder, parent_node_idx, -1, name, tri, mode, CHILD, stats);
+	emit_collider_impl(builder, parent_node_idx, -1, name, tri, mode, CHILD, stats, is_trigger);
+}
+
+<*
+ Emit a `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` collider from a custom `PolyMesh` proxy.
+
+ Shifts triangulated proxy positions by `proxy.pivot - owner_pivot` so the collider aligns with
+ `node_idx`'s local frame (pass `{ 0, 0, 0 }` when `node_idx` sits at world origin).
+
+ @param [&inout] builder : "Target glTF builder"
+ @param node_idx : "Target glTF node index"
+ @param name : "Base name for collider child nodes and collision-only meshes"
+ @param [in] proxy : "Proxy collision mesh; no-op when null or empty"
+ @param mode : "Collider shape mode"
+ @param is_trigger : "When true, emit a trigger/sensor volume instead of a solid collider"
+ @param attach : "Attach directly on `node_idx` or on a `<name>.collider` child node"
+ @param [&inout] stats : "Export statistics incremented with emitted colliders and hull meshes"
+ @param owner_pivot : "Local export origin of the owning node subtracted from proxy coordinates"
+ @require (sz)node_idx < builder.nodes.len() : "Node index out of bounds"
+*>
+fn void emit_proxy_collider(
+	GltfBuilder* builder,
+	uint node_idx,
+	String name,
+	PolyMesh* proxy,
+	ColliderMode mode,
+	bool is_trigger,
+	ColliderAttach attach,
+	GlbExportStats* stats,
+	Vec3d owner_pivot = { 0.0, 0.0, 0.0 }
+) @private => @pool()
+{
+	if (proxy == null || proxy.is_empty() || mode == NONE) return;
+	TriMesh proxy_tri = proxy.triangulate(tmem);
+	if (proxy_tri.positions.len() == 0 || proxy_tri.indices.len() < 3) return;
+	Vec3f shift = kmath::vec3d_to_f(proxy.pivot - owner_pivot);
+	if (shift.x != 0.0f || shift.y != 0.0f || shift.z != 0.0f)
+	{
+		foreach (&p : proxy_tri.positions) *p += shift;
+	}
+	emit_collider_impl(builder, node_idx, -1, name, &proxy_tri, mode, attach, stats, is_trigger);
 }

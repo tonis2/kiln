@@ -65,6 +65,10 @@ struct BakedPart
 	String node_path;                    // hierarchical node path (e.g. `"group/part"`), owned by `BakedScene.allocator`
 	Vec3d pivot;                         // local export origin matching `part.mesh.pivot` (or `{0,0,0}` if merged)
 	mesh::ColliderMode collider;         // authored physics collider copied from `part.mesh.collider`
+	bool collider_is_trigger;            // authored trigger/sensor flag copied from `part.mesh.collider_is_trigger`
+	bool collider_only;                  // emit collider/trigger only during glTF export (`mesh: -1`)
+	bool has_collider_proxy;             // true when `collider_proxy_tri` carries an explicit proxy collider
+	mesh::TriMesh collider_proxy_tri;    // triangulated proxy collider in part-local frame (`-pivot`)
 	mesh::NodeExtras extras;             // optional glTF node `extras` copied from `part.mesh.extras`
 	bool has_world_xform;                // true when `world_xform` carries a non-identity ancestor group transform
 	Mat4d world_xform;                   // accumulated ancestor group transform when `has_world_xform` is true
@@ -81,10 +85,13 @@ struct BakedPart
 struct BakedGroupChild
 {
 	String name;                // owned by `BakedScene.allocator`
-	mesh::GroupChildKind kind;  // MESH, GROUP, or INSTANCES
+	mesh::GroupChildKind kind;  // MESH, GROUP, INSTANCES, LIGHT, CAMERA, or SOCKET
 	sz part_idx;                // index into `BakedScene.parts` when `kind == MESH` (`-1` if empty/culled)
 	BakedGroup* group;          // owned nested sub-group when `kind == GROUP`
 	sz inst_idx;                // index into `BakedScene.instances` when `kind == INSTANCES` (`-1` if empty)
+	mesh::SceneLight* light;    // owned light copy when `kind == LIGHT`
+	mesh::SceneCamera* camera;  // owned camera copy when `kind == CAMERA`
+	mesh::SceneSocket* socket;  // owned socket copy when `kind == SOCKET`
 }
 
 <* Hierarchical glTF group node preserved through baking and direct-material assembly. *>
@@ -242,12 +249,36 @@ fn BakedPbrTextures*? BakedPart.find_texture(&self, mesh::MatId mat_id)
 	return BAKE_TEXTURE_NOT_FOUND~;
 }
 
+fn bool mesh_has_collider_proxy(mesh::PolyMesh* m) @local @inline
+{
+	return m != null && m.collider_proxy != null && !m.collider_proxy.is_empty();
+}
+
+fn void init_baked_part_collider(BakedPart* bp, mesh::PolyMesh* src_mesh, Allocator allocator) @local
+{
+	bp.collider = src_mesh.collider;
+	bp.collider_is_trigger = src_mesh.collider_is_trigger;
+	bp.collider_only = src_mesh.collider_only;
+	if (mesh_has_collider_proxy(src_mesh))
+	{
+		mesh::TriMesh proxy_tri = src_mesh.collider_proxy.triangulate(allocator);
+		Vec3f shift = kmath::vec3d_to_f(src_mesh.collider_proxy.pivot - src_mesh.pivot);
+		if (shift.x != 0.0f || shift.y != 0.0f || shift.z != 0.0f)
+		{
+			foreach (&p : proxy_tri.positions) *p += shift;
+		}
+		bp.collider_proxy_tri = proxy_tri;
+		bp.has_collider_proxy = true;
+	}
+}
+
 fn void free_baked_part(BakedPart* self, Allocator allocator) @local
 {
 	if (self.part_name.len > 0) alloc::free(allocator, self.part_name);
 	if (self.node_path.len > 0) alloc::free(allocator, self.node_path);
 	self.extras.free();
 	self.tri.free();
+	if (self.has_collider_proxy) self.collider_proxy_tri.free();
 	foreach (&lod : self.lods) lod.free();
 	self.lods.free();
 	self.mat_ids.free();
@@ -268,6 +299,21 @@ fn void free_baked_group(BakedGroup* self, Allocator allocator) @local
 		{
 			free_baked_group(c.group, allocator);
 			alloc::free(allocator, c.group);
+		}
+		if (c.kind == LIGHT && c.light != null)
+		{
+			c.light.free();
+			alloc::free(allocator, c.light);
+		}
+		if (c.kind == CAMERA && c.camera != null)
+		{
+			c.camera.free();
+			alloc::free(allocator, c.camera);
+		}
+		if (c.kind == SOCKET && c.socket != null)
+		{
+			c.socket.free();
+			alloc::free(allocator, c.socket);
 		}
 	}
 	self.children.free();
@@ -443,7 +489,7 @@ fn BakedInstanceSet*? BakedScene.find_instance_set(&self, String name)
 
 fn void hash_occluder_mesh(mesh::PolyMesh* m, Mat4d xform, bool has_xform, ulong* h) @local
 {
-	if (m.verts.len() == 0 || m.faces.len() == 0) return;
+	if (m.collider_only || m.verts.len() == 0 || m.faces.len() == 0) return;
 	hash_u64(h, (ulong)m.verts.len());
 	foreach (v : m.verts)
 	{
@@ -497,6 +543,10 @@ fn void hash_occluder_group(
 				}
 			case INSTANCES:
 				// Instanced children are excluded from scene occluders: prototypes bake self-AO only.
+				break;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
 				break;
 		}
 	}
@@ -934,7 +984,7 @@ fn void collect_static_occluder_polymesh(
 	List {Vec3f}* verts,
 	List {collision::Triangle}* tris) @local => @pool()
 {
-	if (pm.verts.len() == 0 || pm.faces.len() == 0) return;
+	if (pm.collider_only || pm.verts.len() == 0 || pm.faces.len() == 0) return;
 
 	sz max_face_tris = 0;
 	foreach (f : pm.faces)
@@ -1004,6 +1054,10 @@ fn void collect_static_occluder_group(
 				}
 			case INSTANCES:
 				// Instanced children are excluded from scene occluders: prototypes bake self-AO only.
+				break;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
 				break;
 		}
 	}
@@ -1251,6 +1305,10 @@ fn bool group_needs_non_tileable_bake(
 				if (c.group != null && group_needs_non_tileable_bake(scene, c.group, shaders, opts, depth)) return true;
 			case INSTANCES:
 				if (instance_set_needs_non_tileable_bake(scene, c.inst, shaders, opts, depth)) return true;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 	return false;
@@ -2009,7 +2067,34 @@ fn BakedPart? bake_one_mesh(
 	String node_path = "",
 	bool is_animated = false) @local
 {
-	if (src_mesh == null || src_mesh.is_empty()) return BAKE_EMPTY_SCENE~;
+	bool has_proxy = mesh_has_collider_proxy(src_mesh);
+	if (src_mesh == null || (src_mesh.is_empty() && !(src_mesh.collider_only && has_proxy))) return BAKE_EMPTY_SCENE~;
+
+	if (src_mesh.collider_only)
+	{
+		String resolved_path = node_path.len > 0 ? node_path : part_name;
+		BakedPart col_out = {
+			.part_name = part_name.copy(allocator),
+			.node_path = resolved_path.copy(allocator),
+			.pivot = src_mesh.pivot,
+			.extras = src_mesh.extras.clone(allocator),
+			.has_world_xform = !world_xform.is_identity(),
+			.world_xform = world_xform,
+			.is_group_child = is_group_child,
+			.tri = src_mesh.triangulate(allocator),
+		};
+		col_out.lods.init(allocator);
+		col_out.mat_ids.init(allocator);
+		col_out.textures.init(allocator);
+		init_baked_part_collider(&col_out, src_mesh, allocator);
+		foreach (&raw_mid : col_out.tri.tri_materials) *raw_mid = normalize_scene_mat(scene, *raw_mid);
+		if (col_out.tri.positions.len() == 0 && !col_out.has_collider_proxy)
+		{
+			free_baked_part(&col_out, allocator);
+			return BAKE_EMPTY_SCENE~;
+		}
+		return col_out;
+	}
 
 	mesh::PolyMesh work_copy;
 	bool cloned = false;
@@ -2122,13 +2207,13 @@ fn BakedPart? bake_one_mesh(
 		.part_name = part_name.copy(allocator),
 		.node_path = resolved_path.copy(allocator),
 		.pivot = work_mesh.pivot,
-		.collider = work_mesh.collider,
 		.extras = work_mesh.extras.clone(allocator),
 		.has_world_xform = has_world_xform,
 		.world_xform = world_xform,
 		.is_group_child = is_group_child,
 		.tri = work_mesh.triangulate(allocator),
 	};
+	init_baked_part_collider(&out, work_mesh, allocator);
 	out.lods.init(allocator);
 	out.mat_ids.init(allocator);
 	out.textures.init(allocator);
@@ -2273,6 +2358,10 @@ fn bool? bake_shared_scene_atlas(
 	part_indices.init(allocator);
 	defer part_indices.free();
 
+	List {sz} collider_only_indices;
+	collider_only_indices.init(allocator);
+	defer collider_only_indices.free();
+
 	List {mesh::PolyMesh} work_meshes;
 	work_meshes.init(allocator);
 	defer
@@ -2283,7 +2372,16 @@ fn bool? bake_shared_scene_atlas(
 
 	foreach (part_idx, &part : scene.parts)
 	{
-		if (part.hidden || part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
+		if (part.hidden) continue;
+		if (part.mesh.collider_only)
+		{
+			if (!part.mesh.is_empty() || mesh_has_collider_proxy(&part.mesh))
+			{
+				collider_only_indices.push(part_idx);
+			}
+			continue;
+		}
+		if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
 		mesh::PolyMesh wm = part.mesh.clone(allocator);
 		if (opts.cull_hidden)
 		{
@@ -2304,7 +2402,11 @@ fn bool? bake_shared_scene_atlas(
 		work_meshes.push(wm);
 	}
 
-	if (work_meshes.len() == 0) return BAKE_EMPTY_SCENE~;
+	if (work_meshes.len() == 0)
+	{
+		if (collider_only_indices.len() > 0) return false;
+		return BAKE_EMPTY_SCENE~;
+	}
 	if (work_meshes.len() == 1) return false;
 
 	bool any_src_uv = false;
@@ -2374,11 +2476,11 @@ fn bool? bake_shared_scene_atlas(
 			.part_name = src_part.name.copy(allocator),
 			.node_path = src_part.name.copy(allocator),
 			.pivot = wm.pivot,
-			.collider = wm.collider,
 			.extras = wm.extras.clone(allocator),
 			.world_xform = kmath::mat4d_identity(),
 			.tri = wm.triangulate(allocator),
 		};
+		init_baked_part_collider(&bp, wm, allocator);
 		bp.lods.init(allocator);
 		bp.mat_ids.init(allocator);
 		bp.textures.init(allocator);
@@ -2477,6 +2579,25 @@ fn bool? bake_shared_scene_atlas(
 	baked.shared_atlas = atlas_tex;
 	baked.shared_atlas_mat = atlas_mid;
 	baked.has_shared_atlas = true;
+	foreach (cidx : collider_only_indices)
+	{
+		mesh::ScenePart* sp = scene.parts.get_ref(cidx);
+		BakedPart cbp = {
+			.part_name = sp.name.copy(allocator),
+			.node_path = sp.name.copy(allocator),
+			.pivot = sp.mesh.pivot,
+			.extras = sp.mesh.extras.clone(allocator),
+			.world_xform = kmath::mat4d_identity(),
+			.tri = sp.mesh.triangulate(allocator),
+		};
+		cbp.lods.init(allocator);
+		cbp.mat_ids.init(allocator);
+		cbp.textures.init(allocator);
+		init_baked_part_collider(&cbp, &sp.mesh, allocator);
+		sz slot = baked.parts.len();
+		baked.part_map[cbp.part_name] = slot;
+		baked.parts.push(cbp);
+	}
 	return true;
 }
 
@@ -2496,7 +2617,7 @@ fn void count_group_visible_meshes_ex(
 		switch (c.kind)
 		{
 			case MESH:
-				if (c.mesh.verts.len() > 0 && c.mesh.faces.len() > 0)
+				if (!c.mesh.collider_only && c.mesh.verts.len() > 0 && c.mesh.faces.len() > 0)
 				{
 					(*total_out)++;
 					if (!cur_animated && !c.mesh.has_animations() && !scene.has_node_animation_at(child_path, c.name))
@@ -2510,6 +2631,10 @@ fn void count_group_visible_meshes_ex(
 					count_group_visible_meshes_ex(scene, child_path, c.name, c.group, cur_animated, total_out, static_out);
 				}
 			case INSTANCES:
+				break;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
 				break;
 		}
 	}
@@ -2529,7 +2654,7 @@ fn void append_group_meshes_world(
 		switch (c.kind)
 		{
 			case MESH:
-				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				if (c.mesh.collider_only || c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
 				if (has_xform)
 				{
 					mesh::PolyMesh tmp = c.mesh.clone(allocator);
@@ -2549,6 +2674,10 @@ fn void append_group_meshes_world(
 				}
 			case INSTANCES:
 				// Instanced children are preserved separately or flattened by `merge_all`, not merged into one PolyMesh.
+				break;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
 				break;
 		}
 	}
@@ -2811,6 +2940,10 @@ fn void? collect_proto_group_leaves(
 								ctx, proto_label, &sub_res.group, inst_xform, inst_rel, depth + 1, out_leaves)!;
 					}
 				}
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }
@@ -2947,6 +3080,10 @@ fn void? collect_merged_group_instances(
 					is_group_child: false,
 					register_root: true,
 					ancestor_xform: cur)!;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }
@@ -2991,7 +3128,8 @@ fn BakedGroup? bake_group_rec(
 		switch (c.kind)
 		{
 			case MESH:
-				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				if ((c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0)
+					&& !(c.mesh.collider_only && mesh_has_collider_proxy(&c.mesh))) continue;
 				bool mesh_animated = cur_animated || c.mesh.has_animations() || scene.has_node_animation_at(child_path, c.name);
 				BakedPart? bp = bake_one_mesh(
 					scene,
@@ -3071,6 +3209,39 @@ fn BakedGroup? bake_group_rec(
 					.part_idx = -1,
 					.inst_idx = islot,
 				});
+			case LIGHT:
+				if (c.light == null) continue;
+				mesh::SceneLight* heap_light = alloc::new(allocator, mesh::SceneLight);
+				*heap_light = c.light.clone(allocator);
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = LIGHT,
+					.part_idx = -1,
+					.inst_idx = -1,
+					.light = heap_light,
+				});
+			case CAMERA:
+				if (c.camera == null) continue;
+				mesh::SceneCamera* heap_cam = alloc::new(allocator, mesh::SceneCamera);
+				*heap_cam = c.camera.clone(allocator);
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = CAMERA,
+					.part_idx = -1,
+					.inst_idx = -1,
+					.camera = heap_cam,
+				});
+			case SOCKET:
+				if (c.socket == null) continue;
+				mesh::SceneSocket* heap_sock = alloc::new(allocator, mesh::SceneSocket);
+				*heap_sock = c.socket.clone(allocator);
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = SOCKET,
+					.part_idx = -1,
+					.inst_idx = -1,
+					.socket = heap_sock,
+				});
 		}
 	}
 	return out;
@@ -3101,7 +3272,8 @@ fn void? bake_scene_named_target(
 	if (try idx = scene.part_map[opts.part_name])
 	{
 		mesh::ScenePart* part = scene.parts.get_ref(idx);
-		if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) return BAKE_EMPTY_SCENE~;
+		if ((part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0)
+			&& !(part.mesh.collider_only && mesh_has_collider_proxy(&part.mesh))) return BAKE_EMPTY_SCENE~;
 
 		BakedPart bp = bake_one_mesh(
 			scene,
@@ -3206,7 +3378,7 @@ fn void? bake_scene_merged(
 	foreach (part_idx, &part : scene.parts)
 	{
 		if (part.hidden) continue;
-		if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
+		if (part.mesh.collider_only || part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
 
 		if (any_merge_transfer)
 		{
@@ -3378,7 +3550,7 @@ fn BakedScene? bake_scene(
 	sz static_visible_non_empty = 0;
 	foreach (&part : scene.parts)
 	{
-		if (!part.hidden && part.mesh.verts.len() > 0 && part.mesh.faces.len() > 0)
+		if (!part.hidden && !part.mesh.collider_only && part.mesh.verts.len() > 0 && part.mesh.faces.len() > 0)
 		{
 			visible_non_empty++;
 			if (!is_root_part_animated(scene, part)) static_visible_non_empty++;
@@ -3458,7 +3630,8 @@ fn BakedScene? bake_scene(
 	foreach (part_idx, &part : scene.parts)
 	{
 		if (part.hidden) continue;
-		if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
+		if ((part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0)
+			&& !(part.mesh.collider_only && mesh_has_collider_proxy(&part.mesh))) continue;
 
 		BakedPart? bp = bake_one_mesh(
 			scene,
@@ -3650,6 +3823,10 @@ fn bool group_has_direct_textures(
 				if (c.group != null && group_has_direct_textures(scene, c.group, shaders, depth)) return true;
 			case INSTANCES:
 				if (instance_set_has_direct_textures(scene, c.inst, shaders, depth)) return true;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 	return false;
@@ -3724,7 +3901,34 @@ fn BakedPart? build_direct_part(
 	bool is_group_child = false,
 	String node_path = "") @local
 {
-	if (src_mesh == null || src_mesh.is_empty()) return BAKE_EMPTY_SCENE~;
+	bool has_proxy = mesh_has_collider_proxy(src_mesh);
+	if (src_mesh == null || (src_mesh.is_empty() && !(src_mesh.collider_only && has_proxy))) return BAKE_EMPTY_SCENE~;
+
+	if (src_mesh.collider_only)
+	{
+		String resolved_path = node_path.len > 0 ? node_path : part_name;
+		BakedPart col_out = {
+			.part_name = part_name.copy(allocator),
+			.node_path = resolved_path.copy(allocator),
+			.pivot = src_mesh.pivot,
+			.extras = src_mesh.extras.clone(allocator),
+			.has_world_xform = !world_xform.is_identity(),
+			.world_xform = world_xform,
+			.is_group_child = is_group_child,
+			.tri = src_mesh.triangulate(allocator),
+		};
+		col_out.lods.init(allocator);
+		col_out.mat_ids.init(allocator);
+		col_out.textures.init(allocator);
+		init_baked_part_collider(&col_out, src_mesh, allocator);
+		foreach (&tm : col_out.tri.tri_materials) *tm = normalize_scene_mat(scene, *tm);
+		if (col_out.tri.positions.len() == 0 && !col_out.has_collider_proxy)
+		{
+			free_baked_part(&col_out, allocator);
+			return BAKE_EMPTY_SCENE~;
+		}
+		return col_out;
+	}
 
 	mesh::PolyMesh work_copy;
 	bool cloned = false;
@@ -3784,13 +3988,13 @@ fn BakedPart? build_direct_part(
 		.part_name = part_name.copy(allocator),
 		.node_path = resolved_path.copy(allocator),
 		.pivot = work_mesh.pivot,
-		.collider = work_mesh.collider,
 		.extras = work_mesh.extras.clone(allocator),
 		.has_world_xform = !world_xform.is_identity(),
 		.world_xform = world_xform,
 		.is_group_child = is_group_child,
 		.tri = work_mesh.triangulate(allocator),
 	};
+	init_baked_part_collider(&out, work_mesh, allocator);
 	out.lods.init(allocator);
 	out.mat_ids.init(allocator);
 	out.textures.init(allocator);
@@ -3835,7 +4039,8 @@ fn BakedGroup? build_direct_group_rec(
 		switch (c.kind)
 		{
 			case MESH:
-				if (c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0) continue;
+				if ((c.mesh.verts.len() == 0 || c.mesh.faces.len() == 0)
+					&& !(c.mesh.collider_only && mesh_has_collider_proxy(&c.mesh))) continue;
 				BakedPart? bp = build_direct_part(
 					scene,
 					baked,
@@ -3900,6 +4105,39 @@ fn BakedGroup? build_direct_group_rec(
 					.part_idx = -1,
 					.inst_idx = islot,
 				});
+			case LIGHT:
+				if (c.light == null) continue;
+				mesh::SceneLight* heap_light = alloc::new(allocator, mesh::SceneLight);
+				*heap_light = c.light.clone(allocator);
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = LIGHT,
+					.part_idx = -1,
+					.inst_idx = -1,
+					.light = heap_light,
+				});
+			case CAMERA:
+				if (c.camera == null) continue;
+				mesh::SceneCamera* heap_cam = alloc::new(allocator, mesh::SceneCamera);
+				*heap_cam = c.camera.clone(allocator);
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = CAMERA,
+					.part_idx = -1,
+					.inst_idx = -1,
+					.camera = heap_cam,
+				});
+			case SOCKET:
+				if (c.socket == null) continue;
+				mesh::SceneSocket* heap_sock = alloc::new(allocator, mesh::SceneSocket);
+				*heap_sock = c.socket.clone(allocator);
+				out.children.push({
+					.name = c.name.copy(allocator),
+					.kind = SOCKET,
+					.part_idx = -1,
+					.inst_idx = -1,
+					.socket = heap_sock,
+				});
 		}
 	}
 	return out;
@@ -3945,7 +4183,8 @@ fn BakedScene? build_direct_scene(
 		if (try idx = scene.part_map[opts.part_name])
 		{
 			mesh::ScenePart* part = scene.parts.get_ref(idx);
-			if (part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) return BAKE_EMPTY_SCENE~;
+			if ((part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0)
+				&& !(part.mesh.collider_only && mesh_has_collider_proxy(&part.mesh))) return BAKE_EMPTY_SCENE~;
 			BakedPart bp = build_direct_part(scene, &baked, idx, part.name, &part.mesh, shaders, mat_opaque, opts, allocator)!;
 			baked.part_map[bp.part_name] = 0;
 			baked.parts.push(bp);
@@ -3998,7 +4237,7 @@ fn BakedScene? build_direct_scene(
 		sz merged_count = 0;
 		foreach (&part : scene.parts)
 		{
-			if (part.hidden || part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
+			if (part.hidden || part.mesh.collider_only || part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
 			merged.append(&part.mesh);
 			merged_count++;
 		}
@@ -4047,7 +4286,9 @@ fn BakedScene? build_direct_scene(
 
 	foreach (part_idx, &part : scene.parts)
 	{
-		if (part.hidden || part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0) continue;
+		if (part.hidden) continue;
+		if ((part.mesh.verts.len() == 0 || part.mesh.faces.len() == 0)
+			&& !(part.mesh.collider_only && mesh_has_collider_proxy(&part.mesh))) continue;
 		BakedPart? bp = build_direct_part(scene, &baked, part_idx, part.name, &part.mesh, shaders, mat_opaque, opts, allocator);
 		if (catch err = bp)
 		{

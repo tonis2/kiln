@@ -28,6 +28,7 @@ enum UvProjection : char
 	BOX,
 	PLANAR,
 	CYLINDRICAL,
+	SLOPE,
 }
 
 const double UV_PLANAR_COS_THRESH @local = 0.9993908270190958; // cos(2 deg)
@@ -2122,7 +2123,7 @@ fn void? pack_charts_into_unit_square(
 }
 
 <*
- Parse a case-insensitive UV projection mode name (`box`, `planar`, or `cylindrical`).
+ Parse a case-insensitive UV projection mode name (`box`, `planar`, `cylindrical`, or `slope`).
 
  @param [in] name : "Projection mode name"
 
@@ -2137,6 +2138,7 @@ fn UvProjection? parse_uv_projection(String name) => @pool()
 		case "box":         return BOX;
 		case "planar":      return PLANAR;
 		case "cylindrical": return CYLINDRICAL;
+		case "slope":       return SLOPE;
 		default:            return INVALID_UV_ARGS~;
 	}
 }
@@ -2331,6 +2333,34 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 				{
 					double u = face_axial[ci] ? u_mean : face_u[ci];
 					m.uvs[f.start + ci] = { (float)(u * scale), (float)(face_h[ci] * scale) };
+				}
+			}
+
+		case SLOPE:
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				Face f = m.faces[fi];
+				if (f.count < 3) continue;
+				Vec3d n = m.face_normal(fi);
+				Vec3d u_axis;
+				Vec3d v_axis;
+				if (math::abs(n.y) >= 0.999)
+				{
+					u_axis = { 1.0, 0.0, 0.0 };
+					v_axis = { 0.0, 0.0, 1.0 };
+				}
+				else
+				{
+					// Cross with world +Y so U stays horizontal and V runs down the slope.
+					u_axis = kmath::vec3d_safe_norm(((Vec3d){ 0.0, 1.0, 0.0 }).cross(n));
+					v_axis = kmath::vec3d_safe_norm(n.cross(u_axis));
+					if (v_axis.y > 0.0) v_axis = -v_axis;
+				}
+				for (sz ci = 0; ci < f.count; ci++)
+				{
+					sz slot = f.start + ci;
+					Vec3d p = m.verts[m.face_verts[slot]];
+					m.uvs[slot] = { (float)(p.dot(u_axis) * scale), (float)(p.dot(v_axis) * scale) };
 				}
 			}
 	}
@@ -2810,6 +2840,7 @@ fn void split_mirrored_uv_vertices(TriMesh* tri) @local => @pool()
 	sz idx_len = tri.indices.len() - tri.indices.len() % 3;
 	if (vert_count == 0 || idx_len == 0) return;
 	bool has_normals = tri.normals.len() == vert_count;
+	bool has_colors = tri.colors.len() == vert_count;
 
 	double[] pos_w = alloc::new_array(tmem, double, vert_count);
 	double[] neg_w = alloc::new_array(tmem, double, vert_count);
@@ -2859,6 +2890,7 @@ fn void split_mirrored_uv_vertices(TriMesh* tri) @local => @pool()
 			dup[vi] = (uint)tri.positions.len();
 			tri.positions.push(tri.positions[vi]);
 			if (has_normals) tri.normals.push(tri.normals[vi]);
+			if (has_colors) tri.colors.push(tri.colors[vi]);
 			tri.uvs.push(tri.uvs[vi]);
 		}
 		tri.indices[c] = dup[vi];

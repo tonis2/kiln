@@ -860,6 +860,10 @@ fn void collect_proto_group_tri_leaves(
 							collect_proto_group_tri_leaves(scene, &sub_res.group, inst_xform, depth + 1, allocator, out_leaves);
 					}
 				}
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }
@@ -1017,6 +1021,10 @@ fn void append_scene_group_geometry(
 					append_scene_instance_set_geometry(
 						geom, scene, grp_path, c.name, c.inst, cur, next_part_id, clip, anim_t);
 				}
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }
@@ -1074,6 +1082,10 @@ fn void append_baked_group_geometry(
 				if (c.inst_idx < 0 || c.inst_idx >= baked.instances.len()) continue;
 				append_baked_instance_set_geometry(
 					geom, baked, baked.instances.get_ref(c.inst_idx), cur, clip, anim_t);
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }
@@ -1297,6 +1309,10 @@ fn void expand_selector_in_group(
 				if (c.group != null) expand_selector_in_group(scene, c.group, sel, cur, box, depth);
 			case INSTANCES:
 				if (c.inst != null) expand_selector_in_instance_set(scene, c.inst, sel, cur, box, depth);
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 }
@@ -1352,6 +1368,10 @@ fn bool find_group_child_aabb(
 						*out_box = c.inst.aabb(scene, cur);
 						return out_box.valid;
 					}
+				case LIGHT:
+				case CAMERA:
+				case SOCKET:
+					return false;
 			}
 			return false;
 		}

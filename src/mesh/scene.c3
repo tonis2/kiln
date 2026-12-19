@@ -11,7 +11,7 @@ import std::collections::map;
 import std::math;
 import kiln::kmath;
 
-excuse PART_NOT_FOUND, GROUP_NOT_FOUND, INSTANCE_NOT_FOUND, MATERIAL_NOT_FOUND, ANIMATION_NOT_FOUND;
+excuse PART_NOT_FOUND, GROUP_NOT_FOUND, INSTANCE_NOT_FOUND, LIGHT_NOT_FOUND, CAMERA_NOT_FOUND, SOCKET_NOT_FOUND, MATERIAL_NOT_FOUND, ANIMATION_NOT_FOUND;
 
 <* Index into `Scene.prototypes` identifying a deduplicated mesh or group prototype. *>
 typedef ProtoId @constinit = uint;
@@ -144,6 +144,465 @@ enum GroupChildKind : char
 	MESH,
 	GROUP,
 	INSTANCES,
+	LIGHT,
+	CAMERA,
+	SOCKET,
+}
+
+<* Punctual light classification matching glTF `KHR_lights_punctual`. *>
+enum LightKind : char
+{
+	POINT,
+	SPOT,
+	DIRECTIONAL,
+}
+
+<*
+ Build a unit quaternion aiming local `-Z` from `from` toward `target` with `+Y` up,
+ matching glTF camera and directional/spot light conventions.
+
+ @param from : "Origin position in parent or world space"
+ @param target : "Point to look at"
+ @param up : "Preferred up direction (defaults to `{ 0, 1, 0 }`)"
+
+ @return "Unit rotation quaternion (identity when `target == from`)"
+*>
+fn Vec4d scene_look_at_quat(Vec3d from, Vec3d target, Vec3d up = { 0.0, 1.0, 0.0 })
+{
+	Vec3d forward = kmath::vec3d_safe_norm(target - from);
+	if (forward.dot(forward) <= 0.5) return kmath::quat_identity();
+	Vec3d z_axis = -forward;
+	Vec3d ref_up = kmath::vec3d_safe_norm(up);
+	if (ref_up.dot(ref_up) <= 0.5) ref_up = { 0.0, 1.0, 0.0 };
+	if (math::abs(z_axis.dot(ref_up)) > 0.999) ref_up = { 0.0, 0.0, 1.0 };
+	Vec3d x_axis = kmath::vec3d_safe_norm(ref_up.cross(z_axis));
+	Vec3d y_axis = z_axis.cross(x_axis);
+	return kmath::quat_from_basis(x_axis, y_axis, z_axis);
+}
+
+<* Punctual light node with display sRGB color, local pose, extras, and animation bindings. *>
+struct SceneLight
+{
+	Allocator allocator;         // owner of `extras` and `anims`
+	LightKind kind;              // POINT, SPOT, or DIRECTIONAL
+	Vec3f color;                 // display sRGB RGB in `[0, 1]`
+	float intensity;             // luminous intensity / illuminance factor
+	float range;                 // cutoff distance in meters (`<= 0` = infinite)
+	float inner_cone_deg;        // spot inner cone half-angle in degrees
+	float outer_cone_deg;        // spot outer cone half-angle in degrees
+	Vec3d translation;           // local translation in meters
+	Vec4d rotation;              // local unit quaternion `{ x, y, z, w }` (aims `-Z`)
+	NodeExtras extras;           // optional glTF node `extras` metadata
+	List {NodeAnimBinding} anims; // declarative animation bindings attached to this light node
+}
+
+<* One named top-level light inside a `Scene`. *>
+struct SceneNamedLight
+{
+	String name;      // owned by `Scene.allocator`
+	SceneLight light; // owned light node
+	bool hidden;      // skipped during scene export/render when true
+}
+
+<*
+ Initialize a default white point `SceneLight` backed by `allocator`.
+
+ @param [&out] self : "Light to initialize"
+ @param [&inout] allocator : "Owner allocator for extras and animations"
+*>
+fn void SceneLight.init(&self, Allocator allocator)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.kind = POINT;
+	self.color = { 1.0f, 1.0f, 1.0f };
+	self.intensity = 1.0f;
+	self.range = 0.0f;
+	self.inner_cone_deg = 0.0f;
+	self.outer_cone_deg = 45.0f;
+	self.rotation = kmath::quat_identity();
+	self.extras.init(allocator);
+	self.anims.init(allocator, 0);
+}
+
+<*
+ Release all extras and animation bindings owned by `self`.
+
+ @param [&inout] self : "Light to free"
+*>
+fn void SceneLight.free(&self)
+{
+	if (self.allocator != null)
+	{
+		foreach (&a : self.anims) a.free();
+		self.anims.free();
+		self.extras.free();
+	}
+	*self = {};
+}
+
+<*
+ Deep-copy `self` onto `allocator`.
+
+ @param [&in] self : "Source light"
+ @param [&inout] allocator : "Owner allocator for the copy"
+
+ @return "Independent deep copy"
+*>
+fn SceneLight SceneLight.clone(&self, Allocator allocator)
+{
+	SceneLight copy;
+	copy.init(allocator);
+	copy.kind = self.kind;
+	copy.color = self.color;
+	copy.intensity = self.intensity;
+	copy.range = self.range;
+	copy.inner_cone_deg = self.inner_cone_deg;
+	copy.outer_cone_deg = self.outer_cone_deg;
+	copy.translation = self.translation;
+	copy.rotation = self.rotation;
+	copy.extras.merge_from(&self.extras);
+	if (self.anims.len() > 0)
+	{
+		copy.anims.reserve(self.anims.len());
+		foreach (&a : self.anims) copy.anims.push(a.clone(allocator));
+	}
+	return copy;
+}
+
+<*
+ Compose `self`'s local translation and rotation into a 4x4 transform matrix (`T * R`).
+
+ @param [&in] self : "Light to query"
+
+ @return "Local 4x4 transform matrix"
+*>
+fn Mat4d SceneLight.local_matrix(&self)
+{
+	return kmath::mat4d_from_trs(self.translation, self.rotation, { 1.0, 1.0, 1.0 });
+}
+
+<*
+ Return true if `self` has at least one animation binding attached.
+
+ @param [&in] self : "Light to inspect"
+
+ @return "True when `self.anims` is non-empty"
+*>
+fn bool SceneLight.has_animations(&self) @inline => self.anims.len() > 0;
+
+<*
+ Attach a declarative animation binding to `self`, taking ownership of `binding`.
+
+ Moves directly when `binding.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `binding`.
+
+ @param [&inout] self : "Target light"
+ @param binding : "Owned animation binding moved into `self`"
+ @require self.allocator != null : "SceneLight not initialized"
+*>
+fn void SceneLight.add_anim(&self, NodeAnimBinding binding)
+{
+	if (binding.allocator == self.allocator)
+	{
+		self.anims.push(binding);
+		return;
+	}
+	NodeAnimBinding owned = binding.clone(self.allocator);
+	binding.free();
+	self.anims.push(owned);
+}
+
+<*
+ Retarget any implicit `"default"` animation bindings on `self` to `clip_name`.
+
+ @param [&inout] self : "Light to update"
+ @param clip_name : "Target clip name"
+ @require self.allocator != null : "SceneLight not initialized"
+ @require clip_name.len > 0 : "Clip name cannot be empty"
+*>
+fn void SceneLight.adopt_implicit_clip(&self, String clip_name)
+{
+	foreach (&b : self.anims) b.adopt_implicit_clip(clip_name);
+}
+
+<* Perspective camera node with vertical FOV, clip planes, optional aspect override, and local pose. *>
+struct SceneCamera
+{
+	Allocator allocator;         // owner of `extras` and `anims`
+	float fov_deg;               // vertical field of view in degrees
+	float znear;                 // near clip distance in meters (> 0)
+	float zfar;                  // far clip distance in meters (`<= 0` = infinite)
+	float aspect;                // width/height override (`<= 0` = inherit output aspect)
+	Vec3d translation;           // local translation in meters
+	Vec4d rotation;              // local unit quaternion `{ x, y, z, w }` (aims `-Z`)
+	NodeExtras extras;           // optional glTF node `extras` metadata
+	List {NodeAnimBinding} anims; // declarative animation bindings attached to this camera node
+}
+
+<* One named top-level camera inside a `Scene`. *>
+struct SceneNamedCamera
+{
+	String name;        // owned by `Scene.allocator`
+	SceneCamera camera; // owned camera node
+	bool hidden;        // skipped during scene export/render when true
+}
+
+<* World-space camera pose resolved from a root or grouped `SceneCamera`. *>
+struct WorldCameraPose
+{
+	Vec3f pos;     // world position in meters
+	Vec3f target;  // world point 1 meter along normalized forward (`-Z`)
+	float fov_deg; // vertical field of view in degrees
+}
+
+<*
+ Initialize a default perspective `SceneCamera` backed by `allocator`.
+
+ @param [&out] self : "Camera to initialize"
+ @param [&inout] allocator : "Owner allocator for extras and animations"
+*>
+fn void SceneCamera.init(&self, Allocator allocator)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.fov_deg = 45.0f;
+	self.znear = 0.05f;
+	self.zfar = 1000.0f;
+	self.aspect = 0.0f;
+	self.rotation = kmath::quat_identity();
+	self.extras.init(allocator);
+	self.anims.init(allocator, 0);
+}
+
+<*
+ Release all extras and animation bindings owned by `self`.
+
+ @param [&inout] self : "Camera to free"
+*>
+fn void SceneCamera.free(&self)
+{
+	if (self.allocator != null)
+	{
+		foreach (&a : self.anims) a.free();
+		self.anims.free();
+		self.extras.free();
+	}
+	*self = {};
+}
+
+<*
+ Deep-copy `self` onto `allocator`.
+
+ @param [&in] self : "Source camera"
+ @param [&inout] allocator : "Owner allocator for the copy"
+
+ @return "Independent deep copy"
+*>
+fn SceneCamera SceneCamera.clone(&self, Allocator allocator)
+{
+	SceneCamera copy;
+	copy.init(allocator);
+	copy.fov_deg = self.fov_deg;
+	copy.znear = self.znear;
+	copy.zfar = self.zfar;
+	copy.aspect = self.aspect;
+	copy.translation = self.translation;
+	copy.rotation = self.rotation;
+	copy.extras.merge_from(&self.extras);
+	if (self.anims.len() > 0)
+	{
+		copy.anims.reserve(self.anims.len());
+		foreach (&a : self.anims) copy.anims.push(a.clone(allocator));
+	}
+	return copy;
+}
+
+<*
+ Compose `self`'s local translation and rotation into a 4x4 transform matrix (`T * R`).
+
+ @param [&in] self : "Camera to query"
+
+ @return "Local 4x4 transform matrix"
+*>
+fn Mat4d SceneCamera.local_matrix(&self)
+{
+	return kmath::mat4d_from_trs(self.translation, self.rotation, { 1.0, 1.0, 1.0 });
+}
+
+<*
+ Return true if `self` has at least one animation binding attached.
+
+ @param [&in] self : "Camera to inspect"
+
+ @return "True when `self.anims` is non-empty"
+*>
+fn bool SceneCamera.has_animations(&self) @inline => self.anims.len() > 0;
+
+<*
+ Attach a declarative animation binding to `self`, taking ownership of `binding`.
+
+ Moves directly when `binding.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `binding`.
+
+ @param [&inout] self : "Target camera"
+ @param binding : "Owned animation binding moved into `self`"
+ @require self.allocator != null : "SceneCamera not initialized"
+*>
+fn void SceneCamera.add_anim(&self, NodeAnimBinding binding)
+{
+	if (binding.allocator == self.allocator)
+	{
+		self.anims.push(binding);
+		return;
+	}
+	NodeAnimBinding owned = binding.clone(self.allocator);
+	binding.free();
+	self.anims.push(owned);
+}
+
+<*
+ Retarget any implicit `"default"` animation bindings on `self` to `clip_name`.
+
+ @param [&inout] self : "Camera to update"
+ @param clip_name : "Target clip name"
+ @require self.allocator != null : "SceneCamera not initialized"
+ @require clip_name.len > 0 : "Clip name cannot be empty"
+*>
+fn void SceneCamera.adopt_implicit_clip(&self, String clip_name)
+{
+	foreach (&b : self.anims) b.adopt_implicit_clip(clip_name);
+}
+
+<* Named empty transform node used as an attachment/mount socket in exported scenes. *>
+struct SceneSocket
+{
+	Allocator allocator;         // owner of `extras` and `anims`
+	Vec3d translation;           // local translation in meters
+	Vec4d rotation;              // local unit quaternion `{ x, y, z, w }`
+	Vec3d scale;                 // local scale factors
+	NodeExtras extras;           // optional glTF node `extras` metadata
+	List {NodeAnimBinding} anims; // declarative animation bindings attached to this socket node
+}
+
+<* One named top-level attachment socket inside a `Scene`. *>
+struct SceneNamedSocket
+{
+	String name;        // owned by `Scene.allocator`
+	SceneSocket socket; // owned socket node
+	bool hidden;        // skipped during scene export/render when true
+}
+
+<*
+ Initialize an identity `SceneSocket` backed by `allocator`.
+
+ @param [&out] self : "Socket to initialize"
+ @param [&inout] allocator : "Owner allocator for extras and animations"
+*>
+fn void SceneSocket.init(&self, Allocator allocator)
+{
+	*self = {};
+	self.allocator = allocator;
+	self.rotation = kmath::quat_identity();
+	self.scale = { 1.0, 1.0, 1.0 };
+	self.extras.init(allocator);
+	self.anims.init(allocator, 0);
+}
+
+<*
+ Release all extras and animation bindings owned by `self`.
+
+ @param [&inout] self : "Socket to free"
+*>
+fn void SceneSocket.free(&self)
+{
+	if (self.allocator != null)
+	{
+		foreach (&a : self.anims) a.free();
+		self.anims.free();
+		self.extras.free();
+	}
+	*self = {};
+}
+
+<*
+ Deep-copy `self` onto `allocator`.
+
+ @param [&in] self : "Source socket"
+ @param [&inout] allocator : "Owner allocator for the copy"
+
+ @return "Independent deep copy"
+*>
+fn SceneSocket SceneSocket.clone(&self, Allocator allocator)
+{
+	SceneSocket copy;
+	copy.init(allocator);
+	copy.translation = self.translation;
+	copy.rotation = self.rotation;
+	copy.scale = self.scale;
+	copy.extras.merge_from(&self.extras);
+	if (self.anims.len() > 0)
+	{
+		copy.anims.reserve(self.anims.len());
+		foreach (&a : self.anims) copy.anims.push(a.clone(allocator));
+	}
+	return copy;
+}
+
+<*
+ Compose `self`'s local TRS into a 4x4 transform matrix (`T * R * S`).
+
+ @param [&in] self : "Socket to query"
+
+ @return "Local 4x4 transform matrix"
+*>
+fn Mat4d SceneSocket.local_matrix(&self)
+{
+	return kmath::mat4d_from_trs(self.translation, self.rotation, self.scale);
+}
+
+<*
+ Return true if `self` has at least one animation binding attached.
+
+ @param [&in] self : "Socket to inspect"
+
+ @return "True when `self.anims` is non-empty"
+*>
+fn bool SceneSocket.has_animations(&self) @inline => self.anims.len() > 0;
+
+<*
+ Attach a declarative animation binding to `self`, taking ownership of `binding`.
+
+ Moves directly when `binding.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `binding`.
+
+ @param [&inout] self : "Target socket"
+ @param binding : "Owned animation binding moved into `self`"
+ @require self.allocator != null : "SceneSocket not initialized"
+*>
+fn void SceneSocket.add_anim(&self, NodeAnimBinding binding)
+{
+	if (binding.allocator == self.allocator)
+	{
+		self.anims.push(binding);
+		return;
+	}
+	NodeAnimBinding owned = binding.clone(self.allocator);
+	binding.free();
+	self.anims.push(owned);
+}
+
+<*
+ Retarget any implicit `"default"` animation bindings on `self` to `clip_name`.
+
+ @param [&inout] self : "Socket to update"
+ @param clip_name : "Target clip name"
+ @require self.allocator != null : "SceneSocket not initialized"
+ @require clip_name.len > 0 : "Clip name cannot be empty"
+*>
+fn void SceneSocket.adopt_implicit_clip(&self, String clip_name)
+{
+	foreach (&b : self.anims) b.adopt_implicit_clip(clip_name);
 }
 
 <* Discriminant for the asset kind stored in a `ScenePrototype`. *>
@@ -223,14 +682,17 @@ struct SceneNamedInstanceSet
 	bool hidden;           // skipped during scene export/render/lint when true
 }
 
-<* One named child entry inside a `SceneGroup` (mesh, nested sub-group, or instance set). *>
+<* One named child entry inside a `SceneGroup` (mesh, nested sub-group, instance set, light, camera, or socket). *>
 struct GroupChild
 {
 	String name;            // owned by parent `SceneGroup.allocator`
-	GroupChildKind kind;    // MESH, GROUP, or INSTANCES
+	GroupChildKind kind;    // MESH, GROUP, INSTANCES, LIGHT, CAMERA, or SOCKET
 	PolyMesh mesh;          // owned geometry when `kind == MESH`
 	SceneGroup* group;      // owned sub-group when `kind == GROUP`
 	SceneInstanceSet* inst; // owned instance set when `kind == INSTANCES`
+	SceneLight* light;      // owned light node when `kind == LIGHT`
+	SceneCamera* camera;    // owned camera node when `kind == CAMERA`
+	SceneSocket* socket;    // owned socket node when `kind == SOCKET`
 }
 
 <*
@@ -300,6 +762,24 @@ fn void SceneGroup.free(&self)
 						c.inst.free();
 						alloc::free(self.allocator, c.inst);
 					}
+				case LIGHT:
+					if (c.light != null)
+					{
+						c.light.free();
+						alloc::free(self.allocator, c.light);
+					}
+				case CAMERA:
+					if (c.camera != null)
+					{
+						c.camera.free();
+						alloc::free(self.allocator, c.camera);
+					}
+				case SOCKET:
+					if (c.socket != null)
+					{
+						c.socket.free();
+						alloc::free(self.allocator, c.socket);
+					}
 			}
 		}
 		self.children.free();
@@ -360,6 +840,42 @@ fn SceneGroup SceneGroup.clone(&self, Allocator allocator)
 					.name = c.name.copy(allocator),
 					.kind = INSTANCES,
 					.inst = inst_copy,
+				});
+			case LIGHT:
+				SceneLight* light_copy = null;
+				if (c.light != null)
+				{
+					light_copy = alloc::new(allocator, SceneLight);
+					*light_copy = c.light.clone(allocator);
+				}
+				copy.children.push({
+					.name = c.name.copy(allocator),
+					.kind = LIGHT,
+					.light = light_copy,
+				});
+			case CAMERA:
+				SceneCamera* camera_copy = null;
+				if (c.camera != null)
+				{
+					camera_copy = alloc::new(allocator, SceneCamera);
+					*camera_copy = c.camera.clone(allocator);
+				}
+				copy.children.push({
+					.name = c.name.copy(allocator),
+					.kind = CAMERA,
+					.camera = camera_copy,
+				});
+			case SOCKET:
+				SceneSocket* socket_copy = null;
+				if (c.socket != null)
+				{
+					socket_copy = alloc::new(allocator, SceneSocket);
+					*socket_copy = c.socket.clone(allocator);
+				}
+				copy.children.push({
+					.name = c.name.copy(allocator),
+					.kind = SOCKET,
+					.socket = socket_copy,
 				});
 		}
 	}
@@ -461,6 +977,99 @@ fn void SceneGroup.add_instances(&self, String name, SceneInstanceSet inst)
 }
 
 <*
+ Append a named light node to `self`, taking ownership of `light`.
+
+ Moves directly when `light.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `light`. Callers must not call `light.free()` afterwards.
+
+ @param [&inout] self : "Target group"
+ @param name : "Child node name (copied)"
+ @param light : "Owned light moved into the group"
+ @require self.allocator != null : "Group not initialized"
+ @require name.len > 0 : "Child name cannot be empty"
+*>
+fn void SceneGroup.add_light(&self, String name, SceneLight light)
+{
+	SceneLight* heap_light = alloc::new(self.allocator, SceneLight);
+	if (light.allocator == self.allocator)
+	{
+		*heap_light = light;
+	}
+	else
+	{
+		*heap_light = light.clone(self.allocator);
+		light.free();
+	}
+	self.children.push({
+		.name = name.copy(self.allocator),
+		.kind = LIGHT,
+		.light = heap_light,
+	});
+}
+
+<*
+ Append a named camera node to `self`, taking ownership of `cam`.
+
+ Moves directly when `cam.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `cam`. Callers must not call `cam.free()` afterwards.
+
+ @param [&inout] self : "Target group"
+ @param name : "Child node name (copied)"
+ @param cam : "Owned camera moved into the group"
+ @require self.allocator != null : "Group not initialized"
+ @require name.len > 0 : "Child name cannot be empty"
+*>
+fn void SceneGroup.add_camera(&self, String name, SceneCamera cam)
+{
+	SceneCamera* heap_cam = alloc::new(self.allocator, SceneCamera);
+	if (cam.allocator == self.allocator)
+	{
+		*heap_cam = cam;
+	}
+	else
+	{
+		*heap_cam = cam.clone(self.allocator);
+		cam.free();
+	}
+	self.children.push({
+		.name = name.copy(self.allocator),
+		.kind = CAMERA,
+		.camera = heap_cam,
+	});
+}
+
+<*
+ Append a named socket node to `self`, taking ownership of `sock`.
+
+ Moves directly when `sock.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `sock`. Callers must not call `sock.free()` afterwards.
+
+ @param [&inout] self : "Target group"
+ @param name : "Child node name (copied)"
+ @param sock : "Owned socket moved into the group"
+ @require self.allocator != null : "Group not initialized"
+ @require name.len > 0 : "Child name cannot be empty"
+*>
+fn void SceneGroup.add_socket(&self, String name, SceneSocket sock)
+{
+	SceneSocket* heap_sock = alloc::new(self.allocator, SceneSocket);
+	if (sock.allocator == self.allocator)
+	{
+		*heap_sock = sock;
+	}
+	else
+	{
+		*heap_sock = sock.clone(self.allocator);
+		sock.free();
+	}
+	self.children.push({
+		.name = name.copy(self.allocator),
+		.kind = SOCKET,
+		.socket = heap_sock,
+	});
+}
+
+<*
  Compose `self`'s local glTF TRS into a double-precision 4x4 transform matrix (`T * R * S`).
 
  @param [&in] self : "Group to query"
@@ -556,6 +1165,10 @@ fn Aabb3d SceneGroup.aabb(&self, Mat4d parent_xform = kmath::mat4d_identity(), S
 				{
 					box.merge(c.inst.aabb(scene, cur));
 				}
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 	return box;
@@ -581,6 +1194,10 @@ fn bool SceneGroup.has_geometry(&self, Scene* scene = null)
 				if (c.group != null && c.group.has_geometry(scene)) return true;
 			case INSTANCES:
 				if (c.inst != null && c.inst.has_geometry(scene)) return true;
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
 		}
 	}
 	return false;
@@ -596,7 +1213,7 @@ fn bool SceneGroup.has_geometry(&self, Scene* scene = null)
 fn bool SceneGroup.has_animations(&self) @inline => self.anims.len() > 0;
 
 <*
- Return true if `self` or any descendant mesh/sub-group/instance set has at least one attached animation binding.
+ Return true if `self` or any descendant node has at least one attached animation binding.
 
  @param [&in] self : "Group to inspect recursively"
 
@@ -615,6 +1232,12 @@ fn bool SceneGroup.has_any_animations(&self)
 				if (c.group != null && c.group.has_any_animations()) return true;
 			case INSTANCES:
 				if (c.inst != null && c.inst.has_animations()) return true;
+			case LIGHT:
+				if (c.light != null && c.light.has_animations()) return true;
+			case CAMERA:
+				if (c.camera != null && c.camera.has_animations()) return true;
+			case SOCKET:
+				if (c.socket != null && c.socket.has_animations()) return true;
 		}
 	}
 	return false;
@@ -663,6 +1286,12 @@ fn void SceneGroup.adopt_implicit_clip(&self, String clip_name)
 				if (c.group != null) c.group.adopt_implicit_clip(clip_name);
 			case INSTANCES:
 				if (c.inst != null) c.inst.adopt_implicit_clip(clip_name);
+			case LIGHT:
+				if (c.light != null) c.light.adopt_implicit_clip(clip_name);
+			case CAMERA:
+				if (c.camera != null) c.camera.adopt_implicit_clip(clip_name);
+			case SOCKET:
+				if (c.socket != null) c.socket.adopt_implicit_clip(clip_name);
 		}
 	}
 }
@@ -976,6 +1605,12 @@ struct Scene
 	List {ScenePrototype} prototypes;       // deduplicated mesh and group prototypes indexed by `ProtoId`
 	List {SceneNamedInstanceSet} instances; // insertion-ordered root instanced placement sets
 	HashMap {String, sz} instance_map;      // instance set name -> index in `instances`
+	List {SceneNamedLight} lights;          // insertion-ordered root lights
+	HashMap {String, sz} light_map;         // light name -> index in `lights`
+	List {SceneNamedCamera} cameras;        // insertion-ordered root cameras
+	HashMap {String, sz} camera_map;        // camera name -> index in `cameras`
+	List {SceneNamedSocket} sockets;        // insertion-ordered root attachment sockets
+	HashMap {String, sz} socket_map;        // socket name -> index in `sockets`
 	List {AnimClip} animations;             // insertion-ordered animation clips
 	List {MatAnimEntry} mat_anims;          // declarative material animation bindings
 	List {SceneClipConfig} clip_configs;    // explicit per-clip duration/loop overrides
@@ -1041,6 +1676,12 @@ fn void Scene.init(&self, Allocator allocator)
 	self.prototypes.init(allocator);
 	self.instances.init(allocator);
 	self.instance_map.init(allocator);
+	self.lights.init(allocator);
+	self.light_map.init(allocator);
+	self.cameras.init(allocator);
+	self.camera_map.init(allocator);
+	self.sockets.init(allocator);
+	self.socket_map.init(allocator);
 	self.animations.init(allocator);
 	self.mat_anims.init(allocator, 0);
 	self.clip_configs.init(allocator, 0);
@@ -1084,6 +1725,30 @@ fn void Scene.free(&self)
 	}
 	self.instances.free();
 	self.instance_map.free();
+
+	foreach (&nl : self.lights)
+	{
+		alloc::free(self.allocator, nl.name);
+		nl.light.free();
+	}
+	self.lights.free();
+	self.light_map.free();
+
+	foreach (&nc : self.cameras)
+	{
+		alloc::free(self.allocator, nc.name);
+		nc.camera.free();
+	}
+	self.cameras.free();
+	self.camera_map.free();
+
+	foreach (&ns : self.sockets)
+	{
+		alloc::free(self.allocator, ns.name);
+		ns.socket.free();
+	}
+	self.sockets.free();
+	self.socket_map.free();
 
 	foreach (&pr : self.prototypes)
 	{
@@ -1131,6 +1796,12 @@ fn Scene Scene.clone(&self, Allocator allocator)
 	copy.prototypes.init(allocator, self.prototypes.len());
 	copy.instances.init(allocator, self.instances.len());
 	copy.instance_map.init(allocator);
+	copy.lights.init(allocator, self.lights.len());
+	copy.light_map.init(allocator);
+	copy.cameras.init(allocator, self.cameras.len());
+	copy.camera_map.init(allocator);
+	copy.sockets.init(allocator, self.sockets.len());
+	copy.socket_map.init(allocator);
 	copy.animations.init(allocator, self.animations.len());
 	copy.mat_anims.init(allocator, self.mat_anims.len());
 	copy.clip_configs.init(allocator, self.clip_configs.len());
@@ -1207,6 +1878,39 @@ fn Scene Scene.clone(&self, Allocator allocator)
 		};
 		copy.instances.push(dni);
 		copy.instance_map[dni.name] = i;
+	}
+
+	foreach (i, &nl : self.lights)
+	{
+		SceneNamedLight dnl = {
+			.name = nl.name.copy(allocator),
+			.light = nl.light.clone(allocator),
+			.hidden = nl.hidden,
+		};
+		copy.lights.push(dnl);
+		copy.light_map[dnl.name] = i;
+	}
+
+	foreach (i, &nc : self.cameras)
+	{
+		SceneNamedCamera dnc = {
+			.name = nc.name.copy(allocator),
+			.camera = nc.camera.clone(allocator),
+			.hidden = nc.hidden,
+		};
+		copy.cameras.push(dnc);
+		copy.camera_map[dnc.name] = i;
+	}
+
+	foreach (i, &ns : self.sockets)
+	{
+		SceneNamedSocket dns = {
+			.name = ns.name.copy(allocator),
+			.socket = ns.socket.clone(allocator),
+			.hidden = ns.hidden,
+		};
+		copy.sockets.push(dns);
+		copy.socket_map[dns.name] = i;
 	}
 
 	foreach (&a : self.animations)
@@ -1600,6 +2304,13 @@ fn void proto_hash_vec2f(ulong* h, Vec2f v) @local @inline
 	proto_hash_float(h, v.y);
 }
 
+fn void proto_hash_vec3f(ulong* h, Vec3f v) @local @inline
+{
+	proto_hash_float(h, v.x);
+	proto_hash_float(h, v.y);
+	proto_hash_float(h, v.z);
+}
+
 fn void proto_hash_vec3d(ulong* h, Vec3d v) @local @inline
 {
 	proto_hash_double(h, v.x);
@@ -1931,6 +2642,79 @@ fn bool instance_set_struct_equals(SceneInstanceSet* a, SceneInstanceSet* b) @lo
 	return true;
 }
 
+fn void proto_hash_light(ulong* h, SceneLight* l) @local
+{
+	proto_hash_uint(h, (uint)l.kind.ordinal);
+	proto_hash_vec3f(h, l.color);
+	proto_hash_float(h, l.intensity);
+	proto_hash_float(h, l.range);
+	proto_hash_float(h, l.inner_cone_deg);
+	proto_hash_float(h, l.outer_cone_deg);
+	proto_hash_vec3d(h, l.translation);
+	proto_hash_vec4d(h, l.rotation);
+	proto_hash_extras(h, &l.extras);
+	proto_hash_anims(h, &l.anims);
+}
+
+fn bool light_struct_equals(SceneLight* a, SceneLight* b) @local
+{
+	if (a == b) return true;
+	return a.kind == b.kind
+		&& a.color == b.color
+		&& a.intensity == b.intensity
+		&& a.range == b.range
+		&& a.inner_cone_deg == b.inner_cone_deg
+		&& a.outer_cone_deg == b.outer_cone_deg
+		&& a.translation == b.translation
+		&& a.rotation == b.rotation
+		&& proto_extras_equals(&a.extras, &b.extras)
+		&& proto_anims_equals(&a.anims, &b.anims);
+}
+
+fn void proto_hash_camera(ulong* h, SceneCamera* c) @local
+{
+	proto_hash_float(h, c.fov_deg);
+	proto_hash_float(h, c.znear);
+	proto_hash_float(h, c.zfar);
+	proto_hash_float(h, c.aspect);
+	proto_hash_vec3d(h, c.translation);
+	proto_hash_vec4d(h, c.rotation);
+	proto_hash_extras(h, &c.extras);
+	proto_hash_anims(h, &c.anims);
+}
+
+fn bool camera_struct_equals(SceneCamera* a, SceneCamera* b) @local
+{
+	if (a == b) return true;
+	return a.fov_deg == b.fov_deg
+		&& a.znear == b.znear
+		&& a.zfar == b.zfar
+		&& a.aspect == b.aspect
+		&& a.translation == b.translation
+		&& a.rotation == b.rotation
+		&& proto_extras_equals(&a.extras, &b.extras)
+		&& proto_anims_equals(&a.anims, &b.anims);
+}
+
+fn void proto_hash_socket(ulong* h, SceneSocket* s) @local
+{
+	proto_hash_vec3d(h, s.translation);
+	proto_hash_vec4d(h, s.rotation);
+	proto_hash_vec3d(h, s.scale);
+	proto_hash_extras(h, &s.extras);
+	proto_hash_anims(h, &s.anims);
+}
+
+fn bool socket_struct_equals(SceneSocket* a, SceneSocket* b) @local
+{
+	if (a == b) return true;
+	return a.translation == b.translation
+		&& a.rotation == b.rotation
+		&& a.scale == b.scale
+		&& proto_extras_equals(&a.extras, &b.extras)
+		&& proto_anims_equals(&a.anims, &b.anims);
+}
+
 fn void proto_hash_group_into(ulong* h, SceneGroup* grp) @local
 {
 	proto_hash_vec3d(h, grp.translation);
@@ -1952,6 +2736,15 @@ fn void proto_hash_group_into(ulong* h, SceneGroup* grp) @local
 			case INSTANCES:
 				proto_hash_bool(h, c.inst != null);
 				if (c.inst != null) proto_hash_instance_set(h, c.inst);
+			case LIGHT:
+				proto_hash_bool(h, c.light != null);
+				if (c.light != null) proto_hash_light(h, c.light);
+			case CAMERA:
+				proto_hash_bool(h, c.camera != null);
+				if (c.camera != null) proto_hash_camera(h, c.camera);
+			case SOCKET:
+				proto_hash_bool(h, c.socket != null);
+				if (c.socket != null) proto_hash_socket(h, c.socket);
 		}
 	}
 	proto_hash_anims(h, &grp.anims);
@@ -1990,6 +2783,15 @@ fn bool scene_group_struct_equals(SceneGroup* a, SceneGroup* b) @local
 			case INSTANCES:
 				if ((ca.inst == null) != (cb.inst == null)) return false;
 				if (ca.inst != null && !instance_set_struct_equals(ca.inst, cb.inst)) return false;
+			case LIGHT:
+				if ((ca.light == null) != (cb.light == null)) return false;
+				if (ca.light != null && !light_struct_equals(ca.light, cb.light)) return false;
+			case CAMERA:
+				if ((ca.camera == null) != (cb.camera == null)) return false;
+				if (ca.camera != null && !camera_struct_equals(ca.camera, cb.camera)) return false;
+			case SOCKET:
+				if ((ca.socket == null) != (cb.socket == null)) return false;
+				if (ca.socket != null && !socket_struct_equals(ca.socket, cb.socket)) return false;
 		}
 	}
 	return true;
@@ -2174,6 +2976,299 @@ fn bool Scene.remove_instance_set(&self, String name)
 }
 
 <*
+ Insert or replace a named light in `self`, taking ownership of `light`.
+
+ Moves directly when `light.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `light`. Callers must not call `light.free()` afterwards.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Light name (copied)"
+ @param light : "Owned light moved into the scene"
+ @param hidden : "Mark light hidden from export/render"
+ @require self.allocator != null : "Scene not initialized"
+ @require name.len > 0 : "Light name cannot be empty"
+*>
+fn void Scene.set_light(&self, String name, SceneLight light, bool hidden = false)
+{
+	String owned = name.copy(self.allocator);
+	SceneLight stored = light;
+	if (light.allocator != self.allocator)
+	{
+		stored = light.clone(self.allocator);
+		light.free();
+	}
+	if (try idx = self.light_map[owned])
+	{
+		self.lights[idx].light.free();
+		self.lights[idx].light = stored;
+		self.lights[idx].hidden = hidden;
+		alloc::free(self.allocator, owned);
+		return;
+	}
+	sz idx = self.lights.len();
+	self.lights.push({ .name = owned, .light = stored, .hidden = hidden });
+	self.light_map[owned] = idx;
+}
+
+<*
+ Look up a named light, returning a borrowed pointer invalid after scene mutations.
+
+ @param [&inout] self : "Scene to search"
+ @param name : "Light name"
+
+ @return "Borrowed pointer to the named light"
+ @return? LIGHT_NOT_FOUND
+*>
+fn SceneNamedLight*? Scene.find_light(&self, String name)
+{
+	sz idx = self.light_map[name] ?? LIGHT_NOT_FOUND~!;
+	return self.lights.get_ref(idx);
+}
+
+<*
+ Remove and free a named light, preserving order of remaining lights.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Light name to delete"
+
+ @return "True if the light existed and was removed"
+*>
+fn bool Scene.remove_light(&self, String name)
+{
+	sz? idx = self.light_map[name];
+	if (catch idx) return false;
+
+	(void)self.light_map.remove(name);
+	alloc::free(self.allocator, self.lights[idx].name);
+	self.lights[idx].light.free();
+	self.lights.remove_at(idx);
+
+	for (sz i = idx; i < self.lights.len(); i++)
+	{
+		self.light_map[self.lights[i].name] = i;
+	}
+	return true;
+}
+
+<*
+ Insert or replace a named camera in `self`, taking ownership of `cam`.
+
+ Moves directly when `cam.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `cam`. Callers must not call `cam.free()` afterwards.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Camera name (copied)"
+ @param cam : "Owned camera moved into the scene"
+ @param hidden : "Mark camera hidden from export/render"
+ @require self.allocator != null : "Scene not initialized"
+ @require name.len > 0 : "Camera name cannot be empty"
+*>
+fn void Scene.set_camera(&self, String name, SceneCamera cam, bool hidden = false)
+{
+	String owned = name.copy(self.allocator);
+	SceneCamera stored = cam;
+	if (cam.allocator != self.allocator)
+	{
+		stored = cam.clone(self.allocator);
+		cam.free();
+	}
+	if (try idx = self.camera_map[owned])
+	{
+		self.cameras[idx].camera.free();
+		self.cameras[idx].camera = stored;
+		self.cameras[idx].hidden = hidden;
+		alloc::free(self.allocator, owned);
+		return;
+	}
+	sz idx = self.cameras.len();
+	self.cameras.push({ .name = owned, .camera = stored, .hidden = hidden });
+	self.camera_map[owned] = idx;
+}
+
+<*
+ Look up a named camera, returning a borrowed pointer invalid after scene mutations.
+
+ @param [&inout] self : "Scene to search"
+ @param name : "Camera name"
+
+ @return "Borrowed pointer to the named camera"
+ @return? CAMERA_NOT_FOUND
+*>
+fn SceneNamedCamera*? Scene.find_camera(&self, String name)
+{
+	sz idx = self.camera_map[name] ?? CAMERA_NOT_FOUND~!;
+	return self.cameras.get_ref(idx);
+}
+
+<*
+ Remove and free a named camera, preserving order of remaining cameras.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Camera name to delete"
+
+ @return "True if the camera existed and was removed"
+*>
+fn bool Scene.remove_camera(&self, String name)
+{
+	sz? idx = self.camera_map[name];
+	if (catch idx) return false;
+
+	(void)self.camera_map.remove(name);
+	alloc::free(self.allocator, self.cameras[idx].name);
+	self.cameras[idx].camera.free();
+	self.cameras.remove_at(idx);
+
+	for (sz i = idx; i < self.cameras.len(); i++)
+	{
+		self.camera_map[self.cameras[i].name] = i;
+	}
+	return true;
+}
+
+<*
+ Insert or replace a named attachment socket in `self`, taking ownership of `sock`.
+
+ Moves directly when `sock.allocator == self.allocator`; otherwise clones onto
+ `self.allocator` and frees `sock`. Callers must not call `sock.free()` afterwards.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Socket name (copied)"
+ @param sock : "Owned socket moved into the scene"
+ @param hidden : "Mark socket hidden from export/render"
+ @require self.allocator != null : "Scene not initialized"
+ @require name.len > 0 : "Socket name cannot be empty"
+*>
+fn void Scene.set_socket(&self, String name, SceneSocket sock, bool hidden = false)
+{
+	String owned = name.copy(self.allocator);
+	SceneSocket stored = sock;
+	if (sock.allocator != self.allocator)
+	{
+		stored = sock.clone(self.allocator);
+		sock.free();
+	}
+	if (try idx = self.socket_map[owned])
+	{
+		self.sockets[idx].socket.free();
+		self.sockets[idx].socket = stored;
+		self.sockets[idx].hidden = hidden;
+		alloc::free(self.allocator, owned);
+		return;
+	}
+	sz idx = self.sockets.len();
+	self.sockets.push({ .name = owned, .socket = stored, .hidden = hidden });
+	self.socket_map[owned] = idx;
+}
+
+<*
+ Look up a named attachment socket, returning a borrowed pointer invalid after scene mutations.
+
+ @param [&inout] self : "Scene to search"
+ @param name : "Socket name"
+
+ @return "Borrowed pointer to the named socket"
+ @return? SOCKET_NOT_FOUND
+*>
+fn SceneNamedSocket*? Scene.find_socket(&self, String name)
+{
+	sz idx = self.socket_map[name] ?? SOCKET_NOT_FOUND~!;
+	return self.sockets.get_ref(idx);
+}
+
+<*
+ Remove and free a named attachment socket, preserving order of remaining sockets.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Socket name to delete"
+
+ @return "True if the socket existed and was removed"
+*>
+fn bool Scene.remove_socket(&self, String name)
+{
+	sz? idx = self.socket_map[name];
+	if (catch idx) return false;
+
+	(void)self.socket_map.remove(name);
+	alloc::free(self.allocator, self.sockets[idx].name);
+	self.sockets[idx].socket.free();
+	self.sockets.remove_at(idx);
+
+	for (sz i = idx; i < self.sockets.len(); i++)
+	{
+		self.socket_map[self.sockets[i].name] = i;
+	}
+	return true;
+}
+
+fn WorldCameraPose world_camera_pose_from_matrix(Mat4d world_mat, float fov_deg) @local
+{
+	Vec3d pos = world_mat.mul_point({ 0.0, 0.0, 0.0 });
+	Vec3d fwd = kmath::vec3d_safe_norm(world_mat.mul_dir({ 0.0, 0.0, -1.0 }));
+	if (fwd.dot(fwd) <= 0.5) fwd = { 0.0, 0.0, -1.0 };
+	return {
+		.pos = kmath::vec3d_to_f(pos),
+		.target = kmath::vec3d_to_f(pos + fwd),
+		.fov_deg = fov_deg,
+	};
+}
+
+fn WorldCameraPose? find_camera_pose_in_group(SceneGroup* grp, Mat4d parent_xform, String name) @local
+{
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case CAMERA:
+				if (c.camera != null && c.name == name)
+				{
+					return world_camera_pose_from_matrix(cur.mul(c.camera.local_matrix()), c.camera.fov_deg);
+				}
+			case GROUP:
+				if (c.group != null)
+				{
+					if (try pose = find_camera_pose_in_group(c.group, cur, name)) return pose;
+				}
+			case MESH:
+			case INSTANCES:
+			case LIGHT:
+			case SOCKET:
+				break;
+		}
+	}
+	return PART_NOT_FOUND~;
+}
+
+<*
+ Resolve the world-space pose of a visible camera named `name`, checking root
+ `self.cameras` first and then recursing through visible `self.groups`.
+
+ @param [&in] self : "Scene to search"
+ @param name : "Camera name"
+
+ @return "World-space position, forward target, and vertical FOV"
+ @return? PART_NOT_FOUND
+*>
+fn WorldCameraPose? Scene.find_camera_world_pose(&self, String name)
+{
+	if (try idx = self.camera_map[name])
+	{
+		SceneNamedCamera* nc = self.cameras.get_ref(idx);
+		if (!nc.hidden)
+		{
+			return world_camera_pose_from_matrix(nc.camera.local_matrix(), nc.camera.fov_deg);
+		}
+	}
+	Mat4d ident = kmath::mat4d_identity();
+	foreach (&g : self.groups)
+	{
+		if (g.hidden) continue;
+		if (try pose = find_camera_pose_in_group(&g.group, ident, name)) return pose;
+	}
+	return PART_NOT_FOUND~;
+}
+
+<*
  Return true if a root part, root group, or root instance set with `name` exists in `self`.
 
  @param [&in] self : "Scene to query"
@@ -2187,10 +3282,10 @@ fn bool Scene.has_item(&self, String name)
 }
 
 <*
- Set the visibility flag on a named part, group, or instance set.
+ Set the visibility flag on a named part, group, instance set, light, camera, or socket.
 
  @param [&inout] self : "Target scene"
- @param name : "Part, group, or instance set name"
+ @param name : "Scene item name"
  @param hidden : "True to hide, false to show"
 
  @return "True if the named item existed"
@@ -2213,6 +3308,21 @@ fn bool Scene.set_hidden(&self, String name, bool hidden)
 	{
 		self.instances[idx].hidden = hidden;
 		if (hidden && self.last_part == name) scene_refresh_last_part(self);
+		return true;
+	}
+	if (try idx = self.light_map[name])
+	{
+		self.lights[idx].hidden = hidden;
+		return true;
+	}
+	if (try idx = self.camera_map[name])
+	{
+		self.cameras[idx].hidden = hidden;
+		return true;
+	}
+	if (try idx = self.socket_map[name])
+	{
+		self.sockets[idx].hidden = hidden;
 		return true;
 	}
 	return false;
@@ -2418,6 +3528,18 @@ fn void Scene.adopt_implicit_clip(&self, String clip_name)
 	{
 		ni.inst.adopt_implicit_clip(clip_name);
 	}
+	foreach (&nl : self.lights)
+	{
+		nl.light.adopt_implicit_clip(clip_name);
+	}
+	foreach (&nc : self.cameras)
+	{
+		nc.camera.adopt_implicit_clip(clip_name);
+	}
+	foreach (&ns : self.sockets)
+	{
+		ns.socket.adopt_implicit_clip(clip_name);
+	}
 	foreach (&ma : self.mat_anims)
 	{
 		ma.binding.adopt_implicit_clip(clip_name);
@@ -2425,7 +3547,7 @@ fn void Scene.adopt_implicit_clip(&self, String clip_name)
 }
 
 <*
- Return true if any root part, group subtree, or material in `self` has an attached animation binding.
+ Return true if any root part, group subtree, instance set, light, camera, socket, or material in `self` has an attached animation binding.
 
  @param [&in] self : "Scene to inspect"
 
@@ -2445,6 +3567,18 @@ fn bool Scene.has_any_bindings(&self)
 	foreach (&ni : self.instances)
 	{
 		if (ni.inst.has_animations()) return true;
+	}
+	foreach (&nl : self.lights)
+	{
+		if (nl.light.has_animations()) return true;
+	}
+	foreach (&nc : self.cameras)
+	{
+		if (nc.camera.has_animations()) return true;
+	}
+	foreach (&ns : self.sockets)
+	{
+		if (ns.socket.has_animations()) return true;
 	}
 	return false;
 }
@@ -2480,6 +3614,9 @@ fn bool scene_group_node_has_binding(SceneGroup* grp, String rest_path) @local
 					case MESH:      return c.mesh.has_animations();
 					case GROUP:     return c.group != null && c.group.has_animations();
 					case INSTANCES: return c.inst != null && c.inst.has_animations();
+					case LIGHT:     return c.light != null && c.light.has_animations();
+					case CAMERA:    return c.camera != null && c.camera.has_animations();
+					case SOCKET:    return c.socket != null && c.socket.has_animations();
 				}
 			}
 			return false;
@@ -2521,6 +3658,18 @@ fn bool Scene.has_node_animation_at(&self, String node_path, String leaf_name)
 		if (try iidx = self.instance_map[node_path])
 		{
 			if (self.instances[iidx].inst.has_animations()) return true;
+		}
+		if (try lidx = self.light_map[node_path])
+		{
+			if (self.lights[lidx].light.has_animations()) return true;
+		}
+		if (try cidx = self.camera_map[node_path])
+		{
+			if (self.cameras[cidx].camera.has_animations()) return true;
+		}
+		if (try sidx = self.socket_map[node_path])
+		{
+			if (self.sockets[sidx].socket.has_animations()) return true;
 		}
 		return false;
 	}
@@ -2773,6 +3922,39 @@ fn void scene_materialize_group_bindings(
 							clips, warnings_out, fb_lookup, fb_ctx);
 					}
 				}
+			case LIGHT:
+				if (c.light != null)
+				{
+					foreach (&b : c.light.anims)
+					{
+						scene_materialize_binding(
+							self, b, child_path, true, null,
+							c.light.translation, c.light.rotation, ident_scale,
+							clips, warnings_out, fb_lookup, fb_ctx);
+					}
+				}
+			case CAMERA:
+				if (c.camera != null)
+				{
+					foreach (&b : c.camera.anims)
+					{
+						scene_materialize_binding(
+							self, b, child_path, true, null,
+							c.camera.translation, c.camera.rotation, ident_scale,
+							clips, warnings_out, fb_lookup, fb_ctx);
+					}
+				}
+			case SOCKET:
+				if (c.socket != null)
+				{
+					foreach (&b : c.socket.anims)
+					{
+						scene_materialize_binding(
+							self, b, child_path, true, null,
+							c.socket.translation, c.socket.rotation, c.socket.scale,
+							clips, warnings_out, fb_lookup, fb_ctx);
+					}
+				}
 		}
 	}
 }
@@ -2888,6 +4070,39 @@ fn void Scene.materialize_animations(
 			scene_materialize_binding(
 				self, b, ni.name, true, null,
 				ni.inst.translation, ni.inst.rotation, ni.inst.scale,
+				&clips, warnings_out, fb_lookup, fb_ctx);
+		}
+	}
+
+	foreach (&nl : self.lights)
+	{
+		foreach (&b : nl.light.anims)
+		{
+			scene_materialize_binding(
+				self, b, nl.name, true, null,
+				nl.light.translation, nl.light.rotation, ident_scale,
+				&clips, warnings_out, fb_lookup, fb_ctx);
+		}
+	}
+
+	foreach (&nc : self.cameras)
+	{
+		foreach (&b : nc.camera.anims)
+		{
+			scene_materialize_binding(
+				self, b, nc.name, true, null,
+				nc.camera.translation, nc.camera.rotation, ident_scale,
+				&clips, warnings_out, fb_lookup, fb_ctx);
+		}
+	}
+
+	foreach (&ns : self.sockets)
+	{
+		foreach (&b : ns.socket.anims)
+		{
+			scene_materialize_binding(
+				self, b, ns.name, true, null,
+				ns.socket.translation, ns.socket.rotation, ns.socket.scale,
 				&clips, warnings_out, fb_lookup, fb_ctx);
 		}
 	}
