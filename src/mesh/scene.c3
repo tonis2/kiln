@@ -700,11 +700,14 @@ struct GroupChild
 *>
 struct SceneGroup
 {
-	Allocator allocator;         // owner of `children`, child names, `extras`, `anims`, and sub-groups
+	Allocator allocator;         // owner of `children`, child names, `extras`, `anims`, `collider_proxy`, and sub-groups
 	Vec3d translation;           // local glTF translation in meters
 	Vec4d rotation;              // local glTF unit quaternion `{ x, y, z, w }`
 	Vec3d scale;                 // local glTF scale factors
 	NodeExtras extras;           // optional glTF node `extras` metadata
+	ColliderMode collider;       // group-level collider mode (attaches directly on the group node when proxy is set)
+	bool collider_is_trigger;    // marks the group-level collider as a non-solid trigger volume
+	PolyMesh* collider_proxy;    // optional owned group-level collider proxy mesh (null when unset)
 	List {GroupChild} children;  // insertion-ordered child meshes and nested groups
 	List {NodeAnimBinding} anims; // declarative animation bindings attached to this group node
 }
@@ -785,9 +788,70 @@ fn void SceneGroup.free(&self)
 		self.children.free();
 		foreach (&a : self.anims) a.free();
 		self.anims.free();
+		self.clear_collider_proxy();
 		self.extras.free();
 	}
 	*self = {};
+}
+
+<*
+ Return true when `self` carries a non-empty group-level collider proxy mesh.
+
+ @param [&in] self : "Group to inspect"
+
+ @return "True if `self.collider_proxy` has geometry"
+*>
+fn bool SceneGroup.has_collider_proxy(&self) @inline
+{
+	return self.collider_proxy != null && !self.collider_proxy.is_empty();
+}
+
+<*
+ Return true when `self` owns an authored group-level proxy collider.
+
+ @param [&in] self : "Group to inspect"
+
+ @return "True if a group-level collider should export on this node"
+*>
+fn bool SceneGroup.has_authored_collider(&self) @inline
+{
+	return self.collider != NONE && self.has_collider_proxy();
+}
+
+<*
+ Replace `self.collider_proxy` with a deep copy of `proxy`, or clear it when `proxy` is null.
+
+ @param [&inout] self : "Target group"
+ @param [in] proxy : "Proxy mesh to clone, or null to clear"
+ @require self.allocator != null : "Group not initialized"
+*>
+fn void SceneGroup.set_collider_proxy(&self, PolyMesh* proxy)
+{
+	if (proxy == null)
+	{
+		self.clear_collider_proxy();
+		return;
+	}
+	if (proxy == self.collider_proxy) return;
+	// Clone before freeing the existing proxy so self-derived inputs stay valid.
+	PolyMesh* copy = alloc::new(self.allocator, PolyMesh);
+	*copy = proxy.clone(self.allocator);
+	self.clear_collider_proxy();
+	self.collider_proxy = copy;
+}
+
+<*
+ Free and clear `self.collider_proxy` if present.
+
+ @param [&inout] self : "Target group"
+*>
+fn void SceneGroup.clear_collider_proxy(&self)
+{
+	if (self.collider_proxy == null) return;
+	PolyMesh* old = self.collider_proxy;
+	self.collider_proxy = null;
+	old.free();
+	if (self.allocator != null) alloc::free(self.allocator, old);
 }
 
 <*
@@ -806,6 +870,9 @@ fn SceneGroup SceneGroup.clone(&self, Allocator allocator)
 	copy.rotation = self.rotation;
 	copy.scale = self.scale;
 	copy.extras.merge_from(&self.extras);
+	copy.collider = self.collider;
+	copy.collider_is_trigger = self.collider_is_trigger;
+	if (self.collider_proxy != null) copy.set_collider_proxy(self.collider_proxy);
 	copy.children.reserve(self.children.len());
 	foreach (&c : self.children)
 	{
@@ -2031,6 +2098,78 @@ fn void Scene.set_part(&self, String name, PolyMesh mesh, bool hidden = false)
 	}
 }
 
+<* Borrowed lookup result returned by `Scene.find_node_by_path`. *>
+struct SceneNodeRef
+{
+	bool is_group;      // true when `group` is active; false when `mesh` is active
+	PolyMesh* mesh;     // borrowed mesh pointer (valid until scene mutates)
+	SceneGroup* group;  // borrowed group pointer (valid until scene mutates)
+	Mat4d parent_xform; // accumulated world transform of the owning parent group (identity for roots)
+}
+
+<*
+ Look up a top-level part/group or slash-delimited child path (e.g. `"wall_assembly/core"`).
+
+ @param [&inout] self : "Scene to search"
+ @param path : "Part name, group name, or `'/'`-separated nested path"
+ @return "Borrowed node reference plus its parent group transform"
+ @return? PART_NOT_FOUND
+*>
+fn SceneNodeRef? Scene.find_node_by_path(&self, String path) => @pool()
+{
+	if (path.len == 0) return PART_NOT_FOUND~;
+	if (!path.contains("/"))
+	{
+		if (try part = self.find_part(path))
+		{
+			return { .is_group = false, .mesh = &part.mesh, .parent_xform = kmath::mat4d_identity() };
+		}
+		if (try grp = self.find_group(path))
+		{
+			return { .is_group = true, .group = &grp.group, .parent_xform = kmath::mat4d_identity() };
+		}
+		return PART_NOT_FOUND~;
+	}
+
+	String[] segs = path.tsplit("/");
+	if (segs.len < 2 || segs[0].len == 0) return PART_NOT_FOUND~;
+	SceneNamedGroup*? root = self.find_group(segs[0]);
+	if (catch root) return PART_NOT_FOUND~;
+
+	SceneGroup* cur_grp = &root.group;
+	Mat4d cur_xform = cur_grp.local_matrix();
+	for (sz si = 1; si < segs.len; si++)
+	{
+		String seg = segs[si];
+		if (seg.len == 0) return PART_NOT_FOUND~;
+		bool is_last = (si == segs.len - 1);
+		bool matched = false;
+		foreach (&c : cur_grp.children)
+		{
+			if (c.name != seg) continue;
+			if (is_last)
+			{
+				if (c.kind == MESH)
+				{
+					return { .is_group = false, .mesh = &c.mesh, .parent_xform = cur_xform };
+				}
+				if (c.kind == GROUP && c.group != null)
+				{
+					return { .is_group = true, .group = c.group, .parent_xform = cur_xform };
+				}
+				return PART_NOT_FOUND~;
+			}
+			if (c.kind != GROUP || c.group == null) return PART_NOT_FOUND~;
+			cur_grp = c.group;
+			cur_xform = cur_xform.mul(cur_grp.local_matrix());
+			matched = true;
+			break;
+		}
+		if (!matched) return PART_NOT_FOUND~;
+	}
+	return PART_NOT_FOUND~;
+}
+
 <*
  Look up a named part, returning a borrowed pointer invalid after scene mutations.
  @param [&inout] self : "Scene to search"
@@ -2721,6 +2860,10 @@ fn void proto_hash_group_into(ulong* h, SceneGroup* grp) @local
 	proto_hash_vec4d(h, grp.rotation);
 	proto_hash_vec3d(h, grp.scale);
 	proto_hash_extras(h, &grp.extras);
+	proto_hash_uint(h, (uint)grp.collider.ordinal);
+	proto_hash_bool(h, grp.collider_is_trigger);
+	proto_hash_bool(h, grp.collider_proxy != null);
+	if (grp.collider_proxy != null) proto_hash_u64(h, polymesh_struct_hash(grp.collider_proxy));
 	proto_hash_sz(h, grp.children.len());
 	foreach (&c : grp.children)
 	{
@@ -2763,9 +2906,16 @@ fn bool scene_group_struct_equals(SceneGroup* a, SceneGroup* b) @local
 	if (a.translation != b.translation
 		|| a.rotation != b.rotation
 		|| a.scale != b.scale
+		|| a.collider != b.collider
+		|| a.collider_is_trigger != b.collider_is_trigger
+		|| (a.collider_proxy == null) != (b.collider_proxy == null)
 		|| a.children.len() != b.children.len()
 		|| !proto_extras_equals(&a.extras, &b.extras)
 		|| !proto_anims_equals(&a.anims, &b.anims))
+	{
+		return false;
+	}
+	if (a.collider_proxy != null && !polymesh_struct_equals(a.collider_proxy, b.collider_proxy))
 	{
 		return false;
 	}

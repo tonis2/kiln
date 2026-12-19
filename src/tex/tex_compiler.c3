@@ -1127,6 +1127,8 @@ fn TexStripeAxis? TexCompiler.compile_stripe_axis(&self, lang::ExprId id)
 			case "bx": return BBOX_X;
 			case "by": return BBOX_Y;
 			case "bz": return BBOX_Z;
+			case "u":  return UV_U;
+			case "v":  return UV_V;
 			default:   break;
 		}
 	}

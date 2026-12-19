@@ -42,7 +42,7 @@ body = import_mesh("artist_base.obj", scale=1.0, center=true, ground=true) | tra
 | `scale(s)` / `scale(sx, sy, sz)` | Uniform or per-axis scale (negative mirror scales automatically preserve CCW winding) |
 | `align(axis, min\|center\|max, val=0)` | Snap AABB bound along `x`, `y`, or `z` to `val` |
 | `on(base, gap=0)` | Stack `min.y` onto `base.max.y + gap` |
-| `against(target, side=front, at=(0,0), embed=0, gap=0)` | Snap mesh or `group` against `target`'s `front`/`back`/`left`/`right`/`top`/`bottom` (or `"±x"`/`"±y"`/`"±z"`) side with optional tangent offset `at`, `embed`, and `gap` |
+| `against(target, side=front, at=(0,0), embed=0, gap=0, target_faces=)` | Snap mesh or `group` against `target`'s (or `"group/child"` path's) `front`/`back`/`left`/`right`/`top`/`bottom` (or `"±x"`/`"±y"`/`"±z"`) side, optionally restricted to `target_faces=` (e.g. `by_tag("stone")`), with tangent offset `at`, `embed`, and `gap` |
 | `ground(y=0)` | Seat `min.y` on `y` (default `y = 0`) |
 | `center(x=true, y=false, z=true)` | Center AABB on selected axes |
 | `pivot(origin\|center\|base\|(x, y, z))` | Set export origin pivot without shifting world geometry |
@@ -140,7 +140,7 @@ branch = skin_tree([
 Attach physics colliders directly to meshes or groups without duplicating geometry boilerplate:
 
 - `collider(mode, trigger=false, visual=true)` — attach a `none`/`box`/`sphere`/`capsule`/`convex`/`mesh` collider (`visual=false` emits a collision-only node with `mesh: -1`; `trigger=true` flags `"trigger"` in `KHR_physics_rigid_bodies`).
-- `collider(proxy_mesh_or_group, mode="convex", trigger=false, visual=true)` (or `proxy=...`) — build the collider from a simplified proxy mesh or `group(...)` while rendering the detailed visual mesh.
+- `collider(proxy_mesh_or_group, mode="convex", trigger=false, visual=true)` (or `proxy=...`) — build the collider from a simplified proxy mesh or `group(...)` while rendering the detailed visual mesh (on a `group(...)`, attaches a single collider directly on the group node instead of duplicating it onto child meshes).
 - `trigger_box(w, h=w, d=w)` — shorthand for an invisible box trigger volume (`collider=BOX`, `trigger=true`, `visual=false`).
 
 ### Named Face Regions, Compound Selectors & Fitted Garments

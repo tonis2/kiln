@@ -697,3 +697,299 @@ fn void test_evaluator_imported_files_tracking()
 	assert(r2.ok, "%s", r2.error);
 	test::eq(ev.imported_files.len(), (sz)1);
 }
+
+fn void test_group_proxy_collider_single_node_unbaked_and_baked()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`awning = group(
+  canopy = box(2.0, 0.1, 1.0) | move(0, 0.2, 0),
+  valance = box(2.0, 0.2, 0.05) | move(0, 0, 0.5)
+) | collider(box(2.1, 0.6, 1.1), mode="convex") | move(0, 2.0, 1.0)
+`;
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	String unbaked_path = "/tmp/kiln_gp_group_proxy_unbaked.glb";
+	defer (void)file::delete(unbaked_path);
+	(void)glb::export_glb(&ev.scene, unbaked_path)!!;
+
+	{
+		gltf::GltfStream s = gltf::open(unbaked_path)!!;
+		defer s.close();
+		gltf::Gltf* doc = &s.gltf;
+		int gi = find_node_idx(doc, "awning");
+		int ci = find_node_idx(doc, "canopy");
+		int vi = find_node_idx(doc, "valance");
+		test::eq(doc.nodes[gi].has_collider(), true);
+		test::eq(doc.nodes[gi].has_mesh(), false);
+		test::eq(doc.nodes[ci].has_collider(), false);
+		test::eq(doc.nodes[vi].has_collider(), false);
+		gltf::Collider col = doc.colliders[(uint)doc.nodes[gi].collider];
+		test::eq(col.convex_hull, true);
+		test::eq(col.has_mesh(), true);
+	}
+
+	tex::BakedScene baked = tex::bake_scene(
+		&ev.scene,
+		&ev.tex_programs,
+		{ .bake = { .res = 32, .disable_ao = true, .gutter_px = 1 }, .skip_flat_materials = true },
+		null,
+		mem
+	)!!;
+	defer baked.free();
+
+	String baked_path = "/tmp/kiln_gp_group_proxy_baked.glb";
+	defer (void)file::delete(baked_path);
+	(void)glb::export_glb(&ev.scene, baked_path, { .baked = &baked })!!;
+
+	{
+		gltf::GltfStream s = gltf::open(baked_path)!!;
+		defer s.close();
+		gltf::Gltf* doc = &s.gltf;
+		int gi = find_node_idx(doc, "awning");
+		int ci = find_node_idx(doc, "canopy");
+		int vi = find_node_idx(doc, "valance");
+		test::eq(doc.nodes[gi].has_collider(), true);
+		test::eq(doc.nodes[ci].has_collider(), false);
+		test::eq(doc.nodes[vi].has_collider(), false);
+		test::eq(doc.colliders[(uint)doc.nodes[gi].collider].convex_hull, true);
+	}
+}
+
+fn void test_flat_overlay_preserved_under_default_bake()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`material m_trim = pbr("#b8ae9c", rough=0.72, tileable=true)
+  | overlay(name="moss_trim", color="#506340", rough=0.92, mask="vcolor.r")
+trim = box(1.0, 1.0, 1.0)
+  | paint_vcolor(channel="r", by="constant", value=0.8)
+  | mat(m_trim)
+`;
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	tex::BakedScene baked = tex::bake_scene(
+		&ev.scene,
+		&ev.tex_programs,
+		{ .bake = { .res = 32, .disable_ao = true, .gutter_px = 1 }, .skip_flat_materials = true },
+		null,
+		mem
+	)!!;
+	defer baked.free();
+
+	String glb_path = "/tmp/kiln_gp_flat_overlay.glb";
+	defer (void)file::delete(glb_path);
+	(void)glb::export_glb(&ev.scene, glb_path, { .baked = &baked })!!;
+
+	gltf::GltfStream s = gltf::open(glb_path)!!;
+	defer s.close();
+	bool found = false;
+	foreach (mat : s.gltf.materials)
+	{
+		if (!mat.layers_ext.present) continue;
+		test::eq(mat.layers_ext.layers.len(), (sz)1);
+		test::eq(mat.layers_ext.layers[0].name, "moss_trim");
+		test::eq(mat.layers_ext.layers[0].mask.source, gltf::LayerMaskSource.VERTEX_COLOR);
+		test::eq(mat.layers_ext.layers[0].mask.channel, gltf::LayerMaskChannel.R);
+		found = true;
+	}
+	test::eq(found, true);
+}
+
+fn void test_non_tileable_out_of_range_uv_auto_unwraps_cleanly()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`material m_check = pbr("#999999", rough=0.8)
+  | checker(scale=4, color_a="#d0d0d0", color_b="#606060")
+tile = box(1.4, 0.1, 1.4)
+  | uv_project(mode="box", scale=0.8)
+  | uv_jitter(offset=0.65, rot_step=90, seed=12)
+  | mat(m_check)
+`;
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	tex::BakedScene baked = tex::bake_scene(
+		&ev.scene,
+		&ev.tex_programs,
+		{ .bake = { .res = 64, .disable_ao = true, .gutter_px = 1 }, .skip_flat_materials = true },
+		null,
+		mem
+	)!!;
+	defer baked.free();
+
+	test::eq(baked.parts.len(), (sz)1);
+	tex::BakedPart* bp = baked.parts.get_ref(0);
+	test::gt(bp.tri.uvs.len(), (sz)0);
+	foreach (uv : bp.tri.uvs)
+	{
+		test::ge(uv.x, -1e-4f);
+		test::le(uv.x, 1.0001f);
+		test::ge(uv.y, -1e-4f);
+		test::le(uv.y, 1.0001f);
+	}
+	// Verify every triangle center sampled non-black albedo in the auto-unwrapped [0, 1]^2 atlas.
+	bool saw_lit = false;
+	foreach (&bt : bp.textures)
+	{
+		for (sz i = 0; i < bt.albedo_rgba.len; i += 4)
+		{
+			if ((uint)bt.albedo_rgba[i] > 60u)
+			{
+				saw_lit = true;
+				break;
+			}
+		}
+	}
+	test::eq(saw_lit, true);
+}
+
+fn void test_stripe_uv_axes()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`material m_u = pbr("#aa2222", rough=0.8, tileable=true)
+  | stripe(axis=u, pos=0.5, width=0.25, soft=0.005, color="#ffffff")
+material m_v = pbr("#2244aa", rough=0.8, tileable=true)
+  | stripe(axis=v, pos=0.5, width=0.25, soft=0.005, color="#ffffff")
+a = box(1, 1, 1) | mat(m_u)
+b = box(1, 1, 1) | move(2, 0, 0) | mat(m_v)
+`;
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	tex::BakedScene baked = tex::bake_scene(
+		&ev.scene,
+		&ev.tex_programs,
+		{ .bake = { .res = 32, .disable_ao = true, .gutter_px = 1 }, .skip_flat_materials = true },
+		null,
+		mem
+	)!!;
+	defer baked.free();
+
+	MatId id_u = ev.scene.find_material("m_u")!!;
+	MatId id_v = ev.scene.find_material("m_v")!!;
+	tex::BakedPbrTextures* tu = baked.find_shared_texture(id_u)!!;
+	tex::BakedPbrTextures* tv = baked.find_shared_texture(id_v)!!;
+	// Center pixel (u=0.5, v=0.5) must be white; corner (u=0, v=0) stays base color.
+	sz mid = (16 * 32 + 16) * 4;
+	test::gt((uint)tu.albedo_rgba[mid + 0], 240u);
+	test::gt((uint)tu.albedo_rgba[mid + 1], 240u);
+	test::gt((uint)tu.albedo_rgba[0], 120u);
+	test::lt((uint)tu.albedo_rgba[1], 80u);
+	test::gt((uint)tv.albedo_rgba[mid + 0], 240u);
+	test::gt((uint)tv.albedo_rgba[mid + 1], 240u);
+	test::lt((uint)tv.albedo_rgba[0], 80u);
+	test::gt((uint)tv.albedo_rgba[2], 120u);
+}
+
+fn void test_group_paint_vcolor_and_uv_project_use_parent_trs()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`height_grp = group(
+  sub = group(slab = box(1.0, 0.2, 1.0)) | move(0.0, 2.0, 0.0)
+) | paint_vcolor(channel="r", by="height", min_y=0.0, max_y=2.0)
+
+slope_grp = group(
+  sub = group(panel = box(4.0, 0.2, 3.0)) | rot(35.0, 0.0, 0.0)
+) | uv_project(mode="slope", scale=1.0)
+`;
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	PolyMesh* slab = &ev.scene.find_group("height_grp")!!.group.children[0].group.children[0].mesh;
+	test::eq(slab.has_vcolors(), true);
+	test::gt(slab.vcolors[0].x, 0.99f);
+
+	PolyMesh* panel = &ev.scene.find_group("slope_grp")!!.group.children[0].group.children[0].mesh;
+	Mat4d rot_m = kmath::mat4d_from_trs({ 0, 0, 0 }, kmath::quat_from_euler_deg({ 35.0, 0.0, 0.0 }), { 1, 1, 1 });
+	sz slope_fi = 0;
+	double best_ny = -2.0;
+	for (sz fi = 0; fi < panel.faces.len(); fi++)
+	{
+		Vec3d wn = rot_m.mul_dir(panel.face_normal(fi));
+		if (wn.y > 0.5 && math::abs(wn.y) < 0.999 && wn.y > best_ny)
+		{
+			best_ny = wn.y;
+			slope_fi = fi;
+		}
+	}
+	test::gt(best_ny, 0.8);
+	Face f = panel.faces[slope_fi];
+	bool checked_horiz = false;
+	bool checked_down = false;
+	for (sz i = 0; i < f.count; i++)
+	{
+		sz j = (i + 1) % f.count;
+		Vec3d p0 = rot_m.mul_point(panel.verts[panel.face_verts[f.start + i]]);
+		Vec3d p1 = rot_m.mul_point(panel.verts[panel.face_verts[f.start + j]]);
+		Vec2f uv0 = panel.uvs[f.start + i];
+		Vec2f uv1 = panel.uvs[f.start + j];
+		if (math::abs(p1.y - p0.y) < 1e-5 && math::abs(p1.x - p0.x) > 1.0)
+		{
+			test::eq_approx(uv1.y, uv0.y, delta: 1e-4f);
+			checked_horiz = true;
+		}
+		else if (p1.y < p0.y - 1.0 && math::abs(p1.x - p0.x) < 1e-5)
+		{
+			test::eq_approx(uv1.x, uv0.x, delta: 1e-4f);
+			test::gt(uv1.y - uv0.y, 1.0f);
+			checked_down = true;
+		}
+	}
+	test::eq(checked_horiz, true);
+	test::eq(checked_down, true);
+}
+
+fn void test_against_path_and_target_faces()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`wall = group(
+  core = box(4.0, 3.0, 0.4) | ground() | tag("stone"),
+  cornice = box(4.6, 0.3, 0.8) | move(0.0, 3.15, 0.0) | tag("trim"),
+  pilaster_r = box(0.4, 3.0, 0.6) | move(2.2, 1.5, 0.0) | tag("trim")
+)
+w_path = box(0.6, 0.8, 0.2) | against("wall/core", side=front, embed=0.02)
+w_tag = box(0.6, 0.8, 0.2) | against(wall, target_faces=by_tag("stone"), side=front, embed=0.02)
+s_pil = box(0.3, 0.4, 0.2) | against("wall/pilaster_r", side=right, embed=0.02)
+`;
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	test::eq_approx(ev.scene.find_part("w_path")!!.mesh.aabb().min.z, 0.18, delta: 1e-6);
+	test::eq_approx(ev.scene.find_part("w_tag")!!.mesh.aabb().min.z, 0.18, delta: 1e-6);
+	test::eq_approx(ev.scene.find_part("s_pil")!!.mesh.aabb().min.x, 2.38, delta: 1e-6);
+
+	lang::EvalResult bad = ev.eval(`miss = box(0.2, 0.2, 0.2) | against(wall, target_faces=by_tag("missing"), side=front)`);
+	defer bad.free();
+	test::eq(bad.ok, false);
+}

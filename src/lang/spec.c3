@@ -50,7 +50,7 @@ Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
 
 ## Transforms, Assembly & Rig Nodes
   move/rot(x,y,z) / scale(s|sx,sy,sz) / align(axis,min|center|max,val=0)
-  on(base,gap=0) / against(target,side=front,at=,embed=0,gap=0) / ground(y=0) / center(x=1,y=0,z=1)
+  on(base,gap=0) / against(target,side=front,at=,embed=0,gap=0,target_faces=) / ground(y=0) / center(x=1,y=0,z=1)
   pivot(origin|center|base|(x,y,z)) / mirror(axis=x,keep=1,weld=1)
   array(n,dx,dy,dz,instanced=0) / radial(n,r=0,axis=y,instanced=0) / merge(...)
   instances(target,transforms) / instance(target,pos=,rot=,scale=,color=)
@@ -219,7 +219,7 @@ material m=pbr("#434f3a",rough=.46,metal=.18)|layer(color="#b8c0c8",mask=edge_we
 ## Base Stages
 pbr(color,rough=,metal=,height=,bump=,detail=,normal=,normal_flip_y=,normal_strength=1,alpha=,ao=,emissive=,emissive_strength=,sheen=,sheen_rough=,
   clearcoat=,clearcoat_rough=,clearcoat_bump=,anisotropy=,anisotropy_rot=,specular=,specular_color=,
-  transmission=,thickness=,attenuation_{color,dist}=,dispersion=,ior=1.5,unlit=false,double_sided=,seed=,flipbook=,flipbook_loop=,world_uv=,ktx="auto|uastc|etc1s")
+  transmission=,thickness=,attenuation_{color,dist}=,dispersion=,ior=1.5,unlit=0,double_sided=,seed=,tileable=,flipbook=,flipbook_loop=,world_uv=,ktx=)
 preset(name,color=,rust=,wear=,grime=,scratches=,scale=,seed=,world_uv=,ktx=) # see "presets"
 load_mat(path,albedo=,normal=,orm=,rough=,metal=,ao=,height=,emissive=,tint=,layer=0,mode="uv|triplanar",
   uv_scale=,uv_offset=,uv_rot=,world_uv=,normal_flip_y=,normal_strength=1,bump_distance=0,bump_strength=1,double_sided=,tileable=true,ktx=)
@@ -227,7 +227,7 @@ load_mat(path,albedo=,normal=,orm=,rough=,metal=,ao=,height=,emissive=,tint=,lay
 
 ## Stages (optional mask=expr)
 layer/coat(color=,rough=,metal=,height=,bump=,detail=,normal=,normal_flip_y=,normal_strength=,alpha=,ao=,emissive=,sheen=,clearcoat=,anisotropy=,specular=,transmission=,thickness=,mask=)
-bump(amount,mask=)|stripe(axis=by,pos=.5,width=.1,soft=.008,color=,rough=,metal=,bump=,emissive=,mask=)
+bump(amount,mask=)|stripe(axis=by|u|v,pos=.5,width=.1,soft=.008,color=,rough=,metal=,bump=,emissive=,mask=)
 weave(scale=24,color_a=,color_b=,rough_a=,rough_b=,metal=,bump=,mask=)
 checker(scale=8,color_a=,color_b=,rough=,rough_b=,metal=,bump=,mask=)
 bricks(scale=6,mortar=.08,vary=.08,color=,mortar_color=,rough=,metal=,bump=,mask=)

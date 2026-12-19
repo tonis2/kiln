@@ -2232,9 +2232,11 @@ fn void apply_group_collider_recursive(
 	SceneGroup* grp,
 	mesh::ColliderMode mode,
 	bool trigger,
-	bool only,
-	PolyMesh* proxy_or_null) @local
+	bool only) @local
 {
+	grp.collider = NONE;
+	grp.collider_is_trigger = false;
+	grp.clear_collider_proxy();
 	foreach (&c : grp.children)
 	{
 		switch (c.kind)
@@ -2243,18 +2245,11 @@ fn void apply_group_collider_recursive(
 				c.mesh.collider = mode;
 				c.mesh.collider_is_trigger = trigger;
 				c.mesh.collider_only = only;
-				if (proxy_or_null != null)
-				{
-					c.mesh.set_collider_proxy(proxy_or_null);
-				}
-				else
-				{
-					c.mesh.clear_collider_proxy();
-				}
+				c.mesh.clear_collider_proxy();
 			case GROUP:
 				if (c.group != null)
 				{
-					apply_group_collider_recursive(c.group, mode, trigger, only, proxy_or_null);
+					apply_group_collider_recursive(c.group, mode, trigger, only);
 				}
 			case INSTANCES:
 			case LIGHT:
@@ -2413,7 +2408,18 @@ fn Value? EvalCtx.eval_op_collider(&self, Program* prog, Expr e, Value* target, 
 	PolyMesh* proxy_ptr = has_proxy ? &proxy_mesh : null;
 	if (target.kind == GROUP)
 	{
-		apply_group_collider_recursive(target.group, mode, trigger, only, proxy_ptr);
+		if (proxy_ptr != null)
+		{
+			// Attach a proxy once on the group node instead of duplicating it onto every child mesh.
+			apply_group_collider_recursive(target.group, NONE, false, only);
+			target.group.collider = mode;
+			target.group.collider_is_trigger = trigger;
+			target.group.set_collider_proxy(proxy_ptr);
+		}
+		else
+		{
+			apply_group_collider_recursive(target.group, mode, trigger, only);
+		}
 	}
 	else
 	{
@@ -2654,6 +2660,56 @@ fn Vec3d compute_against_delta(
 	return { dx, dy, dz };
 }
 
+fn Aabb3d mesh_aabb_with_selector(PolyMesh* m, Mat4d xform, bool has_sel, FaceSelector sel) @local => @pool()
+{
+	Aabb3d box;
+	if (m == null || m.verts.len() == 0) return box;
+	if (!has_sel)
+	{
+		foreach (v : m.verts) box.expand(xform.mul_point(v));
+		return box;
+	}
+	List {sz} ids = mesh::select_faces(m, sel, tmem);
+	foreach (fi : ids)
+	{
+		Face f = m.faces[fi];
+		for (sz k = 0; k < f.count; k++)
+		{
+			box.expand(xform.mul_point(m.verts[m.face_verts[f.start + k]]));
+		}
+	}
+	return box;
+}
+
+fn Aabb3d group_aabb_with_selector(
+	SceneGroup* grp,
+	Mat4d parent_xform,
+	mesh::Scene* scene,
+	bool has_sel,
+	FaceSelector sel) @local
+{
+	if (grp == null) return {};
+	if (!has_sel) return grp.aabb(parent_xform, scene);
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	Aabb3d box;
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				box.merge(mesh_aabb_with_selector(&c.mesh, cur, true, sel));
+			case GROUP:
+				if (c.group != null) box.merge(group_aabb_with_selector(c.group, cur, scene, true, sel));
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+	return box;
+}
+
 fn Value? EvalCtx.eval_op_against(&self, Program* prog, Expr e, Value* target, CallArg[] args)
 {
 	Value ref_val;
@@ -2664,6 +2720,8 @@ fn Value? EvalCtx.eval_op_against(&self, Program* prog, Expr e, Value* target, C
 	Vec2d at = { 0.0, 0.0 };
 	double embed = 0.0;
 	double gap = 0.0;
+	bool has_target_faces = false;
+	FaceSelector target_faces_sel;
 	String[*] pos_names = { "target", "side", "at", "embed", "gap" };
 	sz pos = 0;
 
@@ -2673,6 +2731,12 @@ fn Value? EvalCtx.eval_op_against(&self, Program* prog, Expr e, Value* target, C
 		if (key == "side")
 		{
 			side = self.parse_side_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		if (key == "target_faces")
+		{
+			target_faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			has_target_faces = true;
 			continue;
 		}
 		Value v = self.eval_expr(prog, arg.value)!;
@@ -2706,21 +2770,24 @@ fn Value? EvalCtx.eval_op_against(&self, Program* prog, Expr e, Value* target, C
 	Aabb3d tbox;
 	if (ref_val.kind == MESH)
 	{
-		tbox = ref_val.mesh.aabb();
+		tbox = mesh_aabb_with_selector(ref_val.mesh, kmath::mat4d_identity(), has_target_faces, target_faces_sel);
 	}
 	else if (ref_val.kind == GROUP)
 	{
-		tbox = ref_val.group.aabb(kmath::mat4d_identity(), &self.ev.scene);
+		tbox = group_aabb_with_selector(ref_val.group, kmath::mat4d_identity(), &self.ev.scene, has_target_faces, target_faces_sel);
 	}
 	else if (ref_val.kind == STRING)
 	{
-		if (try part = self.ev.scene.find_part(ref_val.str))
+		if (try nref = self.ev.scene.find_node_by_path(ref_val.str))
 		{
-			tbox = part.mesh.aabb();
-		}
-		else if (try grp = self.ev.scene.find_group(ref_val.str))
-		{
-			tbox = grp.group.aabb(kmath::mat4d_identity(), &self.ev.scene);
+			if (nref.is_group)
+			{
+				tbox = group_aabb_with_selector(nref.group, nref.parent_xform, &self.ev.scene, has_target_faces, target_faces_sel);
+			}
+			else
+			{
+				tbox = mesh_aabb_with_selector(nref.mesh, nref.parent_xform, has_target_faces, target_faces_sel);
+			}
 		}
 		else
 		{
@@ -2736,7 +2803,10 @@ fn Value? EvalCtx.eval_op_against(&self, Program* prog, Expr e, Value* target, C
 
 	if (!tbox.valid)
 	{
-		self.set_error(e.line, e.col, "against() target has no geometry");
+		self.set_error(
+			e.line,
+			e.col,
+			has_target_faces ? "against(): target_faces matched no geometry" : "against() target has no geometry");
 		return EVAL_ERROR~;
 	}
 
@@ -2920,22 +2990,39 @@ fn void apply_paint_vcolor_to_mesh(
 
 fn void apply_paint_vcolor_to_group(
 	SceneGroup* grp,
+	Mat4d parent_xform,
 	mesh::PaintVColorOpts opts,
 	bool has_tag,
 	String tag_str,
 	bool has_faces,
 	FaceSelector faces_sel) @local
 {
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
+	bool has_xform = !cur_xform.is_identity();
 	foreach (&c : grp.children)
 	{
 		switch (c.kind)
 		{
 			case MESH:
-				apply_paint_vcolor_to_mesh(&c.mesh, opts, has_tag, tag_str, has_faces, faces_sel);
+				if (!has_xform)
+				{
+					apply_paint_vcolor_to_mesh(&c.mesh, opts, has_tag, tag_str, has_faces, faces_sel);
+				}
+				else
+				{
+					// Sample height/slope/curve/noise in assembled group space without mutating local verts.
+					PolyMesh tmp = c.mesh.clone(mem);
+					defer tmp.free();
+					tmp.transform(cur_xform);
+					apply_paint_vcolor_to_mesh(&tmp, opts, has_tag, tag_str, has_faces, faces_sel);
+					c.mesh.vcolors.clear();
+					c.mesh.vcolors.reserve(tmp.vcolors.len());
+					c.mesh.vcolors.push_all(tmp.vcolors.array_view());
+				}
 			case GROUP:
 				if (c.group != null)
 				{
-					apply_paint_vcolor_to_group(c.group, opts, has_tag, tag_str, has_faces, faces_sel);
+					apply_paint_vcolor_to_group(c.group, cur_xform, opts, has_tag, tag_str, has_faces, faces_sel);
 				}
 			case INSTANCES:
 			case LIGHT:
@@ -3069,7 +3156,7 @@ fn Value? EvalCtx.eval_op_paint_vcolor(&self, Program* prog, Expr e, Value* targ
 	opts.path = path_pts.array_view();
 	if (target.kind == GROUP)
 	{
-		apply_paint_vcolor_to_group(target.group, opts, has_tag, tag_str, has_faces, faces_sel);
+		apply_paint_vcolor_to_group(target.group, kmath::mat4d_identity(), opts, has_tag, tag_str, has_faces, faces_sel);
 	}
 	else
 	{
@@ -4868,22 +4955,56 @@ fn UvProjection? EvalCtx.parse_uv_proj_arg(&self, Program* prog, ExprId eid, sz 
 
 fn void? apply_group_uv_project_recursive(
 	SceneGroup* grp,
+	Mat4d parent_xform,
 	UvProjection proj,
 	double scale,
 	Axis axis,
 	bool flip_v,
 	Vec2d offset) @local
 {
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
+	bool has_xform = !cur_xform.is_identity();
+	bool flipped = has_xform && cur_xform.det3() < 0.0;
 	foreach (&c : grp.children)
 	{
 		switch (c.kind)
 		{
 			case MESH:
-				mesh::op_uv_project(&c.mesh, proj, scale, axis, flip_v, offset)!;
+				if (!has_xform)
+				{
+					mesh::op_uv_project(&c.mesh, proj, scale, axis, flip_v, offset)!;
+				}
+				else
+				{
+					// Project in assembled group space without baking parent TRS into child vertices.
+					PolyMesh tmp = c.mesh.clone(mem);
+					defer tmp.free();
+					tmp.transform(cur_xform);
+					mesh::op_uv_project(&tmp, proj, scale, axis, flip_v, offset)!;
+					c.mesh.uvs.clear();
+					c.mesh.uvs.reserve(tmp.uvs.len());
+					c.mesh.uvs.push_all(tmp.uvs.array_view());
+					if (flipped)
+					{
+						// Undo the corner reversal performed by `flip_winding` on negative-det scales.
+						foreach (f : c.mesh.faces)
+						{
+							for (sz i = 0; i < f.count / 2; i++)
+							{
+								sz a = f.start + i;
+								sz b = f.start + f.count - 1 - i;
+								Vec2f u = c.mesh.uvs[a];
+								c.mesh.uvs[a] = c.mesh.uvs[b];
+								c.mesh.uvs[b] = u;
+							}
+						}
+					}
+					c.mesh.uvs_auto = false;
+				}
 			case GROUP:
 				if (c.group != null)
 				{
-					apply_group_uv_project_recursive(c.group, proj, scale, axis, flip_v, offset)!;
+					apply_group_uv_project_recursive(c.group, cur_xform, proj, scale, axis, flip_v, offset)!;
 				}
 			case INSTANCES:
 			case LIGHT:
@@ -4960,7 +5081,7 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 
 	if (target.kind == GROUP)
 	{
-		if (catch apply_group_uv_project_recursive(target.group, proj, scale, axis, flip_v, offset))
+		if (catch apply_group_uv_project_recursive(target.group, kmath::mat4d_identity(), proj, scale, axis, flip_v, offset))
 		{
 			self.set_error(e.line, e.col, "uv_project() requires finite scale > 0 and finite offset");
 			return EVAL_ERROR~;

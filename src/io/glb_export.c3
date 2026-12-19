@@ -2320,6 +2320,7 @@ fn bool mesh_has_authored_collider(PolyMesh* m) @private @inline
 
 fn bool group_has_authored_colliders(mesh::SceneGroup* grp) @private
 {
+	if (grp.has_authored_collider()) return true;
 	foreach (&c : grp.children)
 	{
 		switch (c.kind)
@@ -2355,6 +2356,21 @@ fn bool scene_has_authored_colliders(mesh::Scene* scene) @private
 	return false;
 }
 
+fn bool baked_group_has_authored_colliders(tex::BakedGroup* grp) @private
+{
+	if (grp == null) return false;
+	if (grp.collider != NONE && grp.has_collider_proxy
+		&& grp.collider_proxy_tri.positions.len() > 0 && grp.collider_proxy_tri.indices.len() >= 3)
+	{
+		return true;
+	}
+	foreach (&c : grp.children)
+	{
+		if (c.kind == GROUP && baked_group_has_authored_colliders(c.group)) return true;
+	}
+	return false;
+}
+
 fn bool baked_has_authored_colliders(tex::BakedScene* baked) @private
 {
 	foreach (&part : baked.parts)
@@ -2366,6 +2382,10 @@ fn bool baked_has_authored_colliders(tex::BakedScene* baked) @private
 		{
 			return true;
 		}
+	}
+	foreach (&grp : baked.groups)
+	{
+		if (baked_group_has_authored_colliders(grp)) return true;
 	}
 	return false;
 }
@@ -2592,6 +2612,23 @@ fn void emit_group_world_colliders(
 {
 	Mat4d cur = parent_xform.mul(grp.local_matrix());
 	bool has_xform = !cur.is_identity();
+	if (grp.has_authored_collider())
+	{
+		PolyMesh* proxy_src = grp.collider_proxy;
+		PolyMesh ptmp;
+		bool pcloned = false;
+		defer if (pcloned) ptmp.free();
+		if (has_xform)
+		{
+			ptmp = grp.collider_proxy.clone(mem);
+			pcloned = true;
+			ptmp.transform(cur);
+			proxy_src = &ptmp;
+		}
+		emit_proxy_collider(
+			builder, parent_node, "group.collider", proxy_src, grp.collider,
+			grp.collider_is_trigger, CHILD, stats);
+	}
 	foreach (&c : grp.children)
 	{
 		switch (c.kind)
@@ -3068,6 +3105,7 @@ fn void emit_baked_merged_group_rig_nodes(
 fn bool group_has_exportable_children(mesh::SceneGroup* grp, mesh::Scene* scene) @private
 {
 	if (grp == null) return false;
+	if (grp.has_authored_collider()) return true;
 	foreach (&c : grp.children)
 	{
 		switch (c.kind)
@@ -3096,6 +3134,11 @@ fn bool group_has_exportable_children(mesh::SceneGroup* grp, mesh::Scene* scene)
 fn bool baked_group_has_parts(tex::BakedScene* baked, tex::BakedGroup* grp) @private
 {
 	if (baked == null || grp == null) return false;
+	if (grp.collider != NONE && grp.has_collider_proxy
+		&& grp.collider_proxy_tri.positions.len() > 0 && grp.collider_proxy_tri.indices.len() >= 3)
+	{
+		return true;
+	}
 	foreach (&c : grp.children)
 	{
 		switch (c.kind)
@@ -4328,6 +4371,12 @@ fn bool? emit_unbaked_group(
 		builder.add_root(gnode);
 	}
 	apply_node_extras(builder, gnode, &grp.extras);
+	if (grp.has_authored_collider())
+	{
+		emit_proxy_collider(
+			builder, gnode, name, grp.collider_proxy, grp.collider,
+			grp.collider_is_trigger, DIRECT, &ctx.stats);
+	}
 	ctx.tracker.record_node(grp_path, name, gnode, is_top_level: parent_node < 0);
 	ctx.stats.nodes++;
 
@@ -4847,8 +4896,45 @@ fn bool? emit_baked_merged_level(
 			if (part.is_proto_leaf) continue;
 			emit_baked_part_world_collider(builder, node, part, &ctx.stats);
 		}
+		Mat4d ident = kmath::mat4d_identity();
+		foreach (&grp : baked.groups)
+		{
+			emit_baked_group_world_colliders(builder, node, grp, ident, &ctx.stats);
+		}
 	}
 	return true;
+}
+
+fn void emit_baked_group_world_colliders(
+	GltfBuilder* builder,
+	uint parent_node,
+	tex::BakedGroup* grp,
+	Mat4d parent_xform,
+	GlbExportStats* stats
+) @private => @pool()
+{
+	if (grp == null) return;
+	Mat4d cur = parent_xform.mul(kmath::mat4d_from_trs(grp.translation, grp.rotation, grp.scale));
+	if (grp.collider != NONE && grp.has_collider_proxy
+		&& grp.collider_proxy_tri.positions.len() > 0 && grp.collider_proxy_tri.indices.len() >= 3)
+	{
+		TriMesh world_tri;
+		world_tri.init(tmem);
+		world_tri.positions.reserve(grp.collider_proxy_tri.positions.len());
+		foreach (pos : grp.collider_proxy_tri.positions)
+		{
+			world_tri.positions.push(kmath::vec3d_to_f(cur.mul_point(kmath::vec3f_to_d(pos))));
+		}
+		world_tri.indices.push_all(grp.collider_proxy_tri.indices.array_view());
+		emit_child_collider(builder, parent_node, grp.name, &world_tri, grp.collider, stats, grp.collider_is_trigger);
+	}
+	foreach (&c : grp.children)
+	{
+		if (c.kind == GROUP && c.group != null)
+		{
+			emit_baked_group_world_colliders(builder, parent_node, c.group, cur, stats);
+		}
+	}
 }
 
 fn bool? emit_baked_group(
@@ -4882,6 +4968,13 @@ fn bool? emit_baked_group(
 		builder.add_root(gnode);
 	}
 	apply_node_extras(builder, gnode, &grp.extras);
+	if (grp.collider != NONE && grp.has_collider_proxy
+		&& grp.collider_proxy_tri.positions.len() > 0 && grp.collider_proxy_tri.indices.len() >= 3)
+	{
+		emit_collider_impl(
+			builder, gnode, -1, grp.name, &grp.collider_proxy_tri, grp.collider,
+			DIRECT, &ctx.stats, grp.collider_is_trigger);
+	}
 	ctx.tracker.record_node(grp_path, grp.name, gnode, is_top_level: parent_node < 0);
 	ctx.stats.nodes++;
 

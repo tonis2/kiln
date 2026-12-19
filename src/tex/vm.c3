@@ -235,6 +235,8 @@ enum TexStripeAxis : char
 	BBOX_X,
 	BBOX_Y,
 	BBOX_Z,
+	UV_U,
+	UV_V,
 }
 
 <* 3D domain-warping, tangent-plane slope-blur, and cell-local UV scope variant stored in `TexWarpDesc`. *>
@@ -3746,6 +3748,8 @@ fn PbrSample TexProgram.eval(&self, EvalCtx* ctx)
 					case BBOX_X: coord = ctx.bbox.x;
 					case BBOX_Y: coord = ctx.bbox.y;
 					case BBOX_Z: coord = ctx.bbox.z;
+					case UV_U:   coord = ctx.u;
+					case UV_V:   coord = ctx.v;
 				}
 				float pos_c = eval_scalar_ref(self, layer.param_a, ctx, &vm, 0.5f);
 				float width = math::max(0.0f, eval_scalar_ref(self, layer.param_b, ctx, &vm, 0.1f));

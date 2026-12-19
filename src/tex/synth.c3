@@ -382,7 +382,7 @@ fn Vec2f resolve_sample_uv(
 	float u,
 	float v) @local @inline
 {
-	if (maps.src_uv.len >= count && prog.uses_uv_images)
+	if (!maps.tile_mode && maps.src_uv.len >= count)
 	{
 		return apply_prog_uv_transform(maps.src_uv[idx], prog);
 	}
@@ -1685,7 +1685,7 @@ fn BakedPbrTextures synthesize_pbr_impl(
 
 	ProgramAggFlags pf = collect_program_flags(prog, progs_by_mat);
 
-	bool baked_src_uv = !is_atlas && !maps.tile_mode && maps.src_uv.len >= count && prog.uses_uv_images;
+	bool baked_src_uv = !is_atlas && !maps.tile_mode && maps.src_uv.len >= count;
 	bool emit_uv_xform = !is_atlas && !baked_src_uv;
 	BakedPbrTextures out = {
 		.allocator = allocator,

@@ -103,6 +103,10 @@ struct BakedGroup
 	Vec4d rotation;                  // local glTF unit quaternion `{ x, y, z, w }`
 	Vec3d scale;                     // local glTF scale
 	mesh::NodeExtras extras;         // optional glTF node `extras` metadata
+	mesh::ColliderMode collider;     // group-level collider mode when proxy is set
+	bool collider_is_trigger;        // exports as `isTrigger` when `collider != NONE`
+	bool has_collider_proxy;         // true when `collider_proxy_tri` holds an owned group-level proxy mesh
+	mesh::TriMesh collider_proxy_tri; // triangulated group-level collider proxy in group-local meters
 	List {BakedGroupChild} children; // ordered children
 }
 
@@ -287,11 +291,27 @@ fn void free_baked_part(BakedPart* self, Allocator allocator) @local
 	*self = {};
 }
 
+fn void init_baked_group_collider(BakedGroup* bg, mesh::SceneGroup* grp, Allocator allocator) @local
+{
+	if (!grp.has_authored_collider()) return;
+	bg.collider = grp.collider;
+	bg.collider_is_trigger = grp.collider_is_trigger;
+	mesh::TriMesh proxy_tri = grp.collider_proxy.triangulate(allocator);
+	Vec3f shift = kmath::vec3d_to_f(grp.collider_proxy.pivot);
+	if (shift.x != 0.0f || shift.y != 0.0f || shift.z != 0.0f)
+	{
+		foreach (&p : proxy_tri.positions) *p += shift;
+	}
+	bg.collider_proxy_tri = proxy_tri;
+	bg.has_collider_proxy = true;
+}
+
 fn void free_baked_group(BakedGroup* self, Allocator allocator) @local
 {
 	if (self.name.len > 0) alloc::free(allocator, self.name);
 	if (self.node_path.len > 0) alloc::free(allocator, self.node_path);
 	self.extras.free();
+	if (self.has_collider_proxy) self.collider_proxy_tri.free();
 	foreach (&c : self.children)
 	{
 		if (c.name.len > 0) alloc::free(allocator, c.name);
@@ -1180,7 +1200,7 @@ fn bool material_needs_bake(
 	{
 		if (try sh = shaders.get_ref(mid))
 		{
-			return sh.is_procedural || sh.direct.enabled || !opts.skip_flat_materials;
+			return sh.is_procedural || sh.direct.enabled || sh.export_layers.len() > 0 || !opts.skip_flat_materials;
 		}
 	}
 	return !opts.skip_flat_materials;
@@ -2128,8 +2148,10 @@ fn BakedPart? bake_one_mesh(
 		&n_tileable, &n_non_tileable, &n_skipped);
 	bool any_needs_bake = n_tileable > 0 || n_non_tileable > 0;
 
+	bool need_auto_unwrap = n_non_tileable > 0
+		&& (work_mesh.uvs_auto || !mesh_uvs_in_unit_square(work_mesh));
 	bool need_unwrap = !mesh_has_valid_uvs(work_mesh)
-		|| (n_non_tileable > 0 && work_mesh.uvs_auto)
+		|| need_auto_unwrap
 		|| (opts.single_atlas && !mesh_uvs_in_unit_square(work_mesh));
 	mesh::TriMesh src_uv_tri;
 	bool has_src_uv_tri = false;
@@ -2138,7 +2160,10 @@ fn BakedPart? bake_one_mesh(
 	bool ran_tileable_box_uvs = false;
 	if (any_needs_bake && need_unwrap)
 	{
-		if (mesh_uses_uv_images(scene, work_mesh, shaders, opts, part_has_bake_source))
+		// Preserve authored UVs (e.g. uv_project/uv_jitter) for sampling when auto-unwrapping into [0, 1]^2.
+		bool preserve_src_uv = mesh_uses_uv_images(scene, work_mesh, shaders, opts, part_has_bake_source)
+			|| (n_non_tileable > 0 && !work_mesh.uvs_auto && mesh_has_valid_uvs(work_mesh));
+		if (preserve_src_uv)
 		{
 			src_uv_tri = build_src_uv_tri(
 				scene, work_mesh, shaders, opts, part_has_bake_source, world_xform, allocator);
@@ -3119,6 +3144,7 @@ fn BakedGroup? bake_group_rec(
 		.scale = grp.scale,
 		.extras = grp.extras.clone(allocator),
 	};
+	init_baked_group_collider(&out, grp, allocator);
 	out.children.init(allocator, grp.children.len());
 	defer catch free_baked_group(&out, allocator);
 
@@ -4030,6 +4056,7 @@ fn BakedGroup? build_direct_group_rec(
 		.scale = grp.scale,
 		.extras = grp.extras.clone(allocator),
 	};
+	init_baked_group_collider(&out, grp, allocator);
 	out.children.init(allocator, grp.children.len());
 	defer catch free_baked_group(&out, allocator);
 
