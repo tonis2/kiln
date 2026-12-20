@@ -23,3 +23,8 @@ Before running `c3c test` with leak detection, ask the user.
 - Public functions, methods, and macros carry `<* *>` contracts (`@param`, `@require`, `@return`, `@return?`).
 - Errors use `excuse` and `T?` optionals — no sentinel returns or ignored optionals.
 - Keep comments concise and explain *why*, not what.
+
+
+## Working on features.
+
+When agent is working on features and discovers a bug/issue, difficult problem, collect these ideas in the end of the implementation and ask the user if they should create a github issue for these, 1 issue with checklist of items.
