@@ -1614,3 +1614,132 @@ fn void test_lint_tiled_uvs_and_zfighting_material_severity()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_lint_z_fighting_same_material_uv_and_vcolor_mismatch()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	mem::@scoped(&tracker)
+	{
+		mesh::Scene s;
+		s.init(&tracker);
+		defer s.free();
+
+		MatId trim_id = s.upsert_material({ .name = "iron_trim", .base_color = { 0.4f, 0.4f, 0.42f, 1.0f }, .roughness = 0.5f });
+		MatId flat_id = s.upsert_material({ .name = "flat_wood", .base_color = { 0.5f, 0.35f, 0.2f, 1.0f }, .roughness = 0.8f });
+
+		// 1. Same textured trim material with perpendicular/shifted UVs at overlapping corner -> warning.
+		PolyMesh bar_a = mesh::prim_box(1.0, 0.05, 0.12, &tracker)!!;
+		bar_a.uvs.clear();
+		bar_a.uvs_auto = false;
+		foreach (f : bar_a.faces)
+		{
+			bar_a.uvs.push({ 0.0f, 0.0f });
+			bar_a.uvs.push({ 1.0f, 0.0f });
+			bar_a.uvs.push({ 1.0f, 0.25f });
+			bar_a.uvs.push({ 0.0f, 0.25f });
+		}
+		bar_a.set_material(trim_id);
+
+		PolyMesh bar_b = mesh::prim_box(0.12, 0.05, 1.0, &tracker)!!;
+		mesh::op_move(&bar_b, 0.44, 0.0, 0.44);
+		bar_b.uvs.clear();
+		bar_b.uvs_auto = false;
+		foreach (f : bar_b.faces)
+		{
+			bar_b.uvs.push({ 0.15f, 0.50f });
+			bar_b.uvs.push({ 0.65f, 0.50f });
+			bar_b.uvs.push({ 0.65f, 0.75f });
+			bar_b.uvs.push({ 0.15f, 0.75f });
+		}
+		bar_b.set_material(trim_id);
+
+		PolyMesh corner = bar_a.clone(&tracker);
+		corner.append(&bar_b);
+		bar_a.free();
+		bar_b.free();
+		s.set_part("trim_corner", corner);
+
+		// 2. Same textured material with identical UVs modulo 1 -> info.
+		PolyMesh tile_a = mesh::prim_box(1.0, 0.1, 1.0, &tracker)!!;
+		mesh::op_move(&tile_a, 5.0, 0.0, 0.0);
+		tile_a.uvs.clear();
+		tile_a.uvs_auto = false;
+		foreach (f : tile_a.faces)
+		{
+			tile_a.uvs.push({ 0.0f, 0.0f });
+			tile_a.uvs.push({ 1.0f, 0.0f });
+			tile_a.uvs.push({ 1.0f, 1.0f });
+			tile_a.uvs.push({ 0.0f, 1.0f });
+		}
+		tile_a.set_material(trim_id);
+
+		PolyMesh tile_b = tile_a.clone(&tracker);
+		for (sz i = 0; i < tile_b.uvs.len(); i++) tile_b.uvs[i] = tile_b.uvs[i] + (Vec2f){ 1.0f, 2.0f };
+		PolyMesh same_uv = tile_a.clone(&tracker);
+		same_uv.append(&tile_b);
+		tile_a.free();
+		tile_b.free();
+		s.set_part("same_uv_tiles", same_uv);
+
+		// 3. Same untextured material with differing TINT vertex colors -> warning.
+		PolyMesh tint_a = mesh::prim_box(1.0, 0.1, 1.0, &tracker)!!;
+		mesh::op_move(&tint_a, -5.0, 0.0, 0.0);
+		tint_a.set_material(flat_id);
+		tint_a.vcolor_mode = TINT;
+		tint_a.vcolors.clear();
+		for (sz i = 0; i < tint_a.verts.len(); i++) tint_a.vcolors.push({ 0.8f, 0.6f, 0.4f, 1.0f });
+
+		PolyMesh tint_b = tint_a.clone(&tracker);
+		tint_b.vcolors.clear();
+		for (sz i = 0; i < tint_b.verts.len(); i++) tint_b.vcolors.push({ 0.2f, 0.2f, 0.2f, 1.0f });
+		PolyMesh diff_tint = tint_a.clone(&tracker);
+		diff_tint.append(&tint_b);
+		tint_a.free();
+		tint_b.free();
+		s.set_part("diff_tint_overlap", diff_tint);
+
+		@pool()
+		{
+			bool[] tex_flags = alloc::new_array(tmem, bool, s.materials.len());
+			tex_flags[(sz)trim_id] = true;
+			mesh::LintOptions opts = mesh::default_lint_options();
+			opts.textured_mats = tex_flags;
+
+			mesh::SceneLintReport rep = mesh::lint_scene(&s, opts, &tracker);
+			defer rep.free();
+
+			String trim_sev = "";
+			String trim_msg = "";
+			String same_uv_sev = "";
+			String tint_sev = "";
+			foreach (&iss : rep.issues)
+			{
+				if (iss.code != "z_fighting") continue;
+				if (iss.part == "trim_corner")
+				{
+					trim_sev = iss.severity;
+					trim_msg = iss.message;
+				}
+				else if (iss.part == "same_uv_tiles")
+				{
+					same_uv_sev = iss.severity;
+				}
+				else if (iss.part == "diff_tint_overlap")
+				{
+					tint_sev = iss.severity;
+				}
+			}
+
+			test::eq(trim_sev, "warning");
+			test::eq(trim_msg.contains("mismatched UV/color"), true);
+			test::eq(same_uv_sev, "info");
+			test::eq(tint_sev, "warning");
+		};
+	};
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}

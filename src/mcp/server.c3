@@ -1428,6 +1428,17 @@ fn String format_inspect_json(
 	mesh::LintOptions lopts = mesh::default_lint_options();
 	lopts.part_name = part_name;
 	lopts.contacts_mode = contacts_mode;
+	bool[] tex_flags = {};
+	defer if (tex_flags.len > 0) alloc::free(mem, tex_flags);
+	if (tex_programs != null && scene.materials.len() > 0)
+	{
+		tex_flags = alloc::new_array(mem, bool, scene.materials.len());
+		for (sz i = 0; i < scene.materials.len(); i++)
+		{
+			tex_flags[i] = tex_programs.has_key((mesh::MatId)i);
+		}
+		lopts.textured_mats = tex_flags;
+	}
 	mesh::SceneLintReport report = mesh::lint_scene(scene, lopts, mem);
 	defer report.free();
 

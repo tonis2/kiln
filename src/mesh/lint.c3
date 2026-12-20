@@ -31,6 +31,8 @@ const double DEFAULT_ZFIGHT_EPS = 1.5e-3;
 const double ZFIGHT_NORMAL_COS @local = 0.9985;
 const double ZFIGHT_MIN_AREA @local = 1e-4;
 const double ZFIGHT_MIN_WIDTH @local = 2e-3;
+const double ZFIGHT_UV_DIFF_EPS @local = 0.015;
+const float ZFIGHT_VCOLOR_DIFF_EPS @local = 0.02f;
 
 // Budget hint thresholds: a connected piece is "dense" when it has at least this many triangles
 // and this many times the scene's average triangles per m^2 (e.g. 240-tri rivets on a crate).
@@ -168,6 +170,7 @@ struct LintOptions
 	double zfight_eps;          // <= this plane separation for overlapping coplanar tris is z_fighting (default 1.5e-3 m)
 	String part_name;           // optional part filter for emitted issues; contact graph always uses all visible parts
 	ContactsMode contacts_mode; // controls intra-group pairwise relation filtering in emitted issues
+	bool[] textured_mats;       // optional per-MatId flags; when true, same-material coplanar UV mismatch warns
 }
 
 <*
@@ -290,6 +293,10 @@ struct TriMeta @local
 	sz face_idx;
 	MatId mat;
 	bool double_sided;
+	bool has_uv;
+	bool has_vcol;
+	Vec2f[3] uv;
+	Vec3f[3] vcol;
 }
 
 struct LintColMesh @local
@@ -310,21 +317,30 @@ struct ZFightHit @local
 	double area;
 	double separation;
 	Vec3d sample_pos;
+	Vec3d edge_pos;
 }
 
 struct ZFightStats @local
 {
 	sz pairs;
 	sz diff_mat_pairs;
+	sz uv_or_col_pairs;
 	double total_area;
 	double best_area;
 	Vec3d sample_pos;
 }
 
-fn void ZFightStats.record(&self, ZFightHit hit, bool diff_mat)
+fn void ZFightStats.record(&self, ZFightHit hit, bool diff_mat, bool uv_or_col = false)
 {
 	self.pairs++;
-	if (diff_mat) self.diff_mat_pairs++;
+	if (diff_mat)
+	{
+		self.diff_mat_pairs++;
+	}
+	else if (uv_or_col)
+	{
+		self.uv_or_col_pairs++;
+	}
 	self.total_area += hit.area;
 	if (hit.area > self.best_area)
 	{
@@ -471,6 +487,7 @@ fn ZFightHit tri_tri_zfight(
 
 	centroid_2d = centroid_2d * (1.0 / (double)n);
 	Vec3d sample_pos = a[0] + u * centroid_2d.x + v * centroid_2d.y;
+	Vec3d edge_pos = a[0] + u * poly_b[0].x + v * poly_b[0].y;
 
 	double sep = math::abs(n_b.dot(sample_pos - b[0]));
 	if (sep > eps) return {};
@@ -480,7 +497,86 @@ fn ZFightHit tri_tri_zfight(
 		.area = area,
 		.separation = sep,
 		.sample_pos = sample_pos,
+		.edge_pos = edge_pos,
 	};
+}
+
+fn Vec3d tri_barycentric(Vec3d[3] tri, Vec3d p) @local
+{
+	Vec3d v0 = tri[1] - tri[0];
+	Vec3d v1 = tri[2] - tri[0];
+	Vec3d v2 = p - tri[0];
+	double d00 = v0.dot(v0);
+	double d01 = v0.dot(v1);
+	double d11 = v1.dot(v1);
+	double d20 = v2.dot(v0);
+	double d21 = v2.dot(v1);
+	double denom = d00 * d11 - d01 * d01;
+	if (math::abs(denom) <= 1e-18) return { 1.0, 0.0, 0.0 };
+	double v = (d11 * d20 - d01 * d21) / denom;
+	double w = (d00 * d21 - d01 * d20) / denom;
+	return { 1.0 - v - w, v, w };
+}
+
+fn bool uv_pair_differs(Vec2f[3] uv_a, Vec3d bc_a, Vec2f[3] uv_b, Vec3d bc_b) @local @inline
+{
+	double ua = (double)uv_a[0].x * bc_a.x + (double)uv_a[1].x * bc_a.y + (double)uv_a[2].x * bc_a.z;
+	double va = (double)uv_a[0].y * bc_a.x + (double)uv_a[1].y * bc_a.y + (double)uv_a[2].y * bc_a.z;
+	double ub = (double)uv_b[0].x * bc_b.x + (double)uv_b[1].x * bc_b.y + (double)uv_b[2].x * bc_b.z;
+	double vb = (double)uv_b[0].y * bc_b.x + (double)uv_b[1].y * bc_b.y + (double)uv_b[2].y * bc_b.z;
+	double du = ua - ub;
+	double dv = va - vb;
+	return math::abs(du - math::round(du)) > ZFIGHT_UV_DIFF_EPS
+		|| math::abs(dv - math::round(dv)) > ZFIGHT_UV_DIFF_EPS;
+}
+
+fn Vec3f interp_vcol(TriMeta* m, Vec3d bc) @local @inline
+{
+	if (!m.has_vcol) return { 1.0f, 1.0f, 1.0f };
+	return {
+		(float)((double)m.vcol[0].x * bc.x + (double)m.vcol[1].x * bc.y + (double)m.vcol[2].x * bc.z),
+		(float)((double)m.vcol[0].y * bc.x + (double)m.vcol[1].y * bc.y + (double)m.vcol[2].y * bc.z),
+		(float)((double)m.vcol[0].z * bc.x + (double)m.vcol[1].z * bc.y + (double)m.vcol[2].z * bc.z),
+	};
+}
+
+fn bool vcol_pair_differs(TriMeta* ma, Vec3d bc_a, TriMeta* mb, Vec3d bc_b) @local @inline
+{
+	Vec3f ca = interp_vcol(ma, bc_a);
+	Vec3f cb = interp_vcol(mb, bc_b);
+	return math::abs(ca.x - cb.x) > ZFIGHT_VCOLOR_DIFF_EPS
+		|| math::abs(ca.y - cb.y) > ZFIGHT_VCOLOR_DIFF_EPS
+		|| math::abs(ca.z - cb.z) > ZFIGHT_VCOLOR_DIFF_EPS;
+}
+
+// Detect same-material overlaps that still flicker visibly due to mismatched UVs (on textured/trim mats)
+// or mismatched TINT vertex colors. Samples both overlap centroid and one overlap corner so perpendicular
+// trim straps crossing at an identical center UV still trigger.
+fn bool zfight_uv_or_col_mismatch(
+	Vec3d[3] a,
+	TriMeta* ma,
+	collision::TriangleVerts tb,
+	TriMeta* mb,
+	ZFightHit hit,
+	bool[] textured_mats
+) @local
+{
+	bool is_tex = (sz)ma.mat < textured_mats.len && textured_mats[(sz)ma.mat];
+	bool check_uv = is_tex && ma.has_uv && mb.has_uv;
+	bool check_col = ma.has_vcol || mb.has_vcol;
+	if (!check_uv && !check_col) return false;
+
+	Vec3d[3] b = { kmath::vec3f_to_d(tb[0]), kmath::vec3f_to_d(tb[1]), kmath::vec3f_to_d(tb[2]) };
+	Vec3d bc_a0 = tri_barycentric(a, hit.sample_pos);
+	Vec3d bc_b0 = tri_barycentric(b, hit.sample_pos);
+	if (check_uv && uv_pair_differs(ma.uv, bc_a0, mb.uv, bc_b0)) return true;
+	if (check_col && vcol_pair_differs(ma, bc_a0, mb, bc_b0)) return true;
+
+	Vec3d bc_a1 = tri_barycentric(a, hit.edge_pos);
+	Vec3d bc_b1 = tri_barycentric(b, hit.edge_pos);
+	if (check_uv && uv_pair_differs(ma.uv, bc_a1, mb.uv, bc_b1)) return true;
+	if (check_col && vcol_pair_differs(ma, bc_a1, mb, bc_b1)) return true;
+	return false;
 }
 
 // Return true when a coplanar overlap is completely hidden: either resting face-down on the y=0
@@ -511,7 +607,8 @@ fn ZFightStats detect_self_zfighting(
 	LintColMesh* lcm,
 	MeshInvariants* inv,
 	double contact_eps,
-	double zfight_eps
+	double zfight_eps,
+	bool[] textured_mats
 ) @local
 {
 	collision::Mesh* cm = &lcm.col;
@@ -551,7 +648,9 @@ fn ZFightStats detect_self_zfighting(
 				if (hit.hit
 					&& !zfight_occluded(hit.sample_pos, n_a, ma.double_sided || mb.double_sided, contact_eps, solid_bvh, null))
 				{
-					stats.record(hit, ma.mat != mb.mat);
+					bool diff_mat = ma.mat != mb.mat;
+					bool uv_col = !diff_mat && zfight_uv_or_col_mismatch(a, &ma, tb, &mb, hit, textured_mats);
+					stats.record(hit, diff_mat, uv_col);
 				}
 			}
 		};
@@ -918,7 +1017,8 @@ fn PairResult classify_pair(
 	double contact_eps,
 	double pen_eps,
 	double near_gap_eps,
-	double zfight_eps
+	double zfight_eps,
+	bool[] textured_mats
 ) @local
 {
 	collision::Mesh* mesh_a = &lcm_a.col;
@@ -984,7 +1084,9 @@ fn PairResult classify_pair(
 					if (zf.hit
 						&& !zfight_occluded(zf.sample_pos, n_a, ma.double_sided || mb.double_sided, contact_eps, solid_bvh_a, solid_bvh_b))
 					{
-						zfight.record(zf, ma.mat != mb.mat);
+						bool diff_mat = ma.mat != mb.mat;
+						bool uv_col = !diff_mat && zfight_uv_or_col_mismatch(a, &ma, tb, &mb, zf, textured_mats);
+						zfight.record(zf, diff_mat, uv_col);
 					}
 				}
 			}
@@ -1082,6 +1184,8 @@ fn LintColMesh build_world_collision_mesh(Scene* scene, PolyMesh* mesh, Allocato
 	foreach (v : mesh.verts) out.col.vertices.push(kmath::vec3d_to_f(v));
 
 	sz vcount = mesh.verts.len();
+	bool mesh_has_uvs = mesh.uvs.len() > 0 && mesh.uvs.len() == mesh.face_verts.len();
+	bool mesh_has_tint = mesh.vcolor_mode == TINT && mesh.vcolors.len() == vcount;
 	@pool()
 	{
 		sz max_face_tris = 0;
@@ -1097,7 +1201,7 @@ fn LintColMesh build_world_collision_mesh(Scene* scene, PolyMesh* mesh, Allocato
 			Face f = mesh.faces[fi];
 			if (f.count < 3) continue;
 			MatId mid = (sz)f.material < scene.materials.len() ? f.material : (MatId)0;
-			TriMeta tm = {
+			TriMeta base_tm = {
 				.face_idx = fi,
 				.mat = mid,
 				.double_sided = scene.material_of(mid).double_sided,
@@ -1113,6 +1217,20 @@ fn LintColMesh build_world_collision_mesh(Scene* scene, PolyMesh* mesh, Allocato
 					uint v2 = loop[k + 1];
 					if ((sz)v1 >= vcount || (sz)v2 >= vcount) continue;
 					if (v0 == v1 || v1 == v2 || v2 == v0) continue;
+					TriMeta tm = base_tm;
+					if (mesh_has_uvs && f.start + k + 1 < mesh.uvs.len())
+					{
+						tm.has_uv = true;
+						tm.uv = { mesh.uvs[f.start], mesh.uvs[f.start + k], mesh.uvs[f.start + k + 1] };
+					}
+					if (mesh_has_tint)
+					{
+						tm.has_vcol = true;
+						Vec4f c0 = mesh.vcolors[v0];
+						Vec4f c1 = mesh.vcolors[v1];
+						Vec4f c2 = mesh.vcolors[v2];
+						tm.vcol = { { c0.x, c0.y, c0.z }, { c1.x, c1.y, c1.z }, { c2.x, c2.y, c2.z } };
+					}
 					out.col.triangles.push({ v0, v1, v2 });
 					out.meta.push(tm);
 				}
@@ -1121,10 +1239,27 @@ fn LintColMesh build_world_collision_mesh(Scene* scene, PolyMesh* mesh, Allocato
 			sz n_tris = triangulate_face_corners(vert_slice, loop, { 0, 0, 0 }, face_tris);
 			for (sz ti = 0; ti < n_tris; ti++)
 			{
-				uint v0 = loop[face_tris[ti][0]];
-				uint v1 = loop[face_tris[ti][1]];
-				uint v2 = loop[face_tris[ti][2]];
+				sz c0_idx = face_tris[ti][0];
+				sz c1_idx = face_tris[ti][1];
+				sz c2_idx = face_tris[ti][2];
+				uint v0 = loop[c0_idx];
+				uint v1 = loop[c1_idx];
+				uint v2 = loop[c2_idx];
 				if (v0 == v1 || v1 == v2 || v2 == v0) continue;
+				TriMeta tm = base_tm;
+				if (mesh_has_uvs)
+				{
+					tm.has_uv = true;
+					tm.uv = { mesh.uvs[f.start + c0_idx], mesh.uvs[f.start + c1_idx], mesh.uvs[f.start + c2_idx] };
+				}
+				if (mesh_has_tint)
+				{
+					tm.has_vcol = true;
+					Vec4f c0 = mesh.vcolors[v0];
+					Vec4f c1 = mesh.vcolors[v1];
+					Vec4f c2 = mesh.vcolors[v2];
+					tm.vcol = { { c0.x, c0.y, c0.z }, { c1.x, c1.y, c1.z }, { c2.x, c2.y, c2.z } };
+				}
 				out.col.triangles.push({ v0, v1, v2 });
 				out.meta.push(tm);
 			}
@@ -1518,6 +1653,7 @@ fn void solve_assembly_support(
 	double pen_eps,
 	double near_gap_eps,
 	double zfight_eps,
+	bool[] textured_mats,
 	List {PairZFight}* pair_zfights,
 	sz[] domain_vis_count,
 	bool[] domain_any_grounded,
@@ -1543,7 +1679,8 @@ fn void solve_assembly_support(
 				contact_eps,
 				pen_eps,
 				near_gap_eps,
-				zfight_eps
+				zfight_eps,
+				textured_mats
 			);
 			if (pr.zfight.pairs > 0)
 			{
@@ -1593,12 +1730,26 @@ fn void solve_assembly_support(
 	}
 }
 
-// Cross-material coplanar overlaps cause visible flicker (warning); same-material flush joints are advisory (info).
-fn String zfight_severity(ZFightStats st) @local @inline => st.diff_mat_pairs > 0 ? "warning" : "info";
+// Cross-material or UV/tint-mismatched coplanar overlaps flicker visibly (warning); identical flush joints are info.
+fn String zfight_severity(ZFightStats st) @local @inline => (st.diff_mat_pairs > 0 || st.uv_or_col_pairs > 0) ? "warning" : "info";
 
 // Format a concise human-readable z-fighting diagnostic. Must run inside an active `@pool()`.
 fn String format_zfight_msg(String subject, ZFightStats st) @local
 {
+	if (st.diff_mat_pairs > 0 && st.uv_or_col_pairs > 0)
+	{
+		return string::tformat(
+			"%s %d overlapping coplanar triangle pair(s) (%d cross-material, %d mismatched UV/color, area=%.4gm^2, near (%.2f, %.2f, %.2f)) that may z-fight",
+			subject,
+			st.pairs,
+			st.diff_mat_pairs,
+			st.uv_or_col_pairs,
+			st.total_area,
+			st.sample_pos.x,
+			st.sample_pos.y,
+			st.sample_pos.z
+		);
+	}
 	if (st.diff_mat_pairs > 0)
 	{
 		return string::tformat(
@@ -1606,6 +1757,19 @@ fn String format_zfight_msg(String subject, ZFightStats st) @local
 			subject,
 			st.pairs,
 			st.diff_mat_pairs,
+			st.total_area,
+			st.sample_pos.x,
+			st.sample_pos.y,
+			st.sample_pos.z
+		);
+	}
+	if (st.uv_or_col_pairs > 0)
+	{
+		return string::tformat(
+			"%s %d same-material overlapping coplanar triangle pair(s) (%d mismatched UV/color, area=%.4gm^2, near (%.2f, %.2f, %.2f)) that may z-fight",
+			subject,
+			st.pairs,
+			st.uv_or_col_pairs,
 			st.total_area,
 			st.sample_pos.x,
 			st.sample_pos.y,
@@ -1637,6 +1801,7 @@ fn void emit_part_issues(
 	double total_area,
 	double contact_eps,
 	double zfight_eps,
+	bool[] textured_mats,
 	String part_filter
 ) @local
 {
@@ -1770,7 +1935,7 @@ fn void emit_part_issues(
 				push_issue(report, info.name, "", "dense_detail", "info", msg);
 			}
 		}
-		ZFightStats self_zf = detect_self_zfighting(col_meshes.get_ref(pidx), &info.inv, contact_eps, zfight_eps);
+		ZFightStats self_zf = detect_self_zfighting(col_meshes.get_ref(pidx), &info.inv, contact_eps, zfight_eps, textured_mats);
 		if (self_zf.pairs > 0)
 		{
 			String subj = string::tformat("Part '%s' has", info.name);
@@ -2041,6 +2206,7 @@ fn SceneLintReport lint_scene(
 			pen_eps,
 			near_gap_eps,
 			zfight_eps,
+			opts.textured_mats,
 			&pair_zfights,
 			domain_vis_count,
 			domain_any_grounded,
@@ -2058,6 +2224,7 @@ fn SceneLintReport lint_scene(
 			total_area,
 			contact_eps,
 			zfight_eps,
+			opts.textured_mats,
 			opts.part_name
 		);
 		emit_relation_issues(&report, pair_zfights.array_view(), opts.part_name, opts.contacts_mode);
