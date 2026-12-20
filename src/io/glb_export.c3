@@ -4557,10 +4557,16 @@ fn void append_mesh_to_merged(
 	bool merged_has_colors = merged.colors.len() > 0;
 	if (!merged_has_colors && has_colors)
 	{
+		merged.color_mode = part_tri.color_mode;
+		Vec4f fill = merged.color_mode.neutral();
 		sz existing = merged.positions.len();
 		merged.colors.reserve(existing);
-		for (sz i = 0; i < existing; i++) merged.colors.push({ 0.0f, 0.0f, 0.0f, 1.0f });
+		for (sz i = 0; i < existing; i++) merged.colors.push(fill);
 		merged_has_colors = true;
+	}
+	else if (merged_has_colors && has_colors && part_tri.color_mode == TINT)
+	{
+		merged.color_mode = TINT;
 	}
 
 	uint base_vert = (uint)merged.positions.len();
@@ -4591,8 +4597,9 @@ fn void append_mesh_to_merged(
 		}
 		else
 		{
+			Vec4f fill = merged.color_mode.neutral();
 			merged.colors.reserve(vert_count);
-			for (sz i = 0; i < vert_count; i++) merged.colors.push({ 0.0f, 0.0f, 0.0f, 1.0f });
+			for (sz i = 0; i < vert_count; i++) merged.colors.push(fill);
 		}
 	}
 	foreach (idx : part_tri.indices) merged.indices.push(idx + base_vert);

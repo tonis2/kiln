@@ -9,6 +9,7 @@ import std::math;
 import std::math::vector;
 import kiln::kmath;
 import kiln::mesh;
+import kiln::tex;
 
 // --- Mesh pipe / direct operators ---
 
@@ -114,9 +115,15 @@ fn bool is_group_overloaded_op(String name) @local
 		case "tag":
 		case "region":
 		case "uv_project":
+		case "uv_transform":
 		case "uv_jitter":
+		case "trim":
 		case "collider":
 		case "paint_vcolor":
+		case "tint":
+		case "vcolor_jitter":
+		case "vcolor_ao":
+		case "vcolor_grad":
 			return true;
 		default:
 			return false;
@@ -318,14 +325,32 @@ fn Value? EvalCtx.eval_group_overloaded_op(&self, Program* prog, Expr e, Value* 
 		case "uv_project":
 			return self.eval_op_uv_project(prog, e, target, rest);
 
+		case "uv_transform":
+			return self.eval_op_uv_transform(prog, e, target, rest);
+
 		case "uv_jitter":
 			return self.eval_op_uv_jitter(prog, e, target, rest);
+
+		case "trim":
+			return self.eval_op_trim(prog, e, target, rest);
 
 		case "collider":
 			return self.eval_op_collider(prog, e, target, rest);
 
 		case "paint_vcolor":
 			return self.eval_op_paint_vcolor(prog, e, target, rest);
+
+		case "tint":
+			return self.eval_op_tint(prog, e, target, rest);
+
+		case "vcolor_jitter":
+			return self.eval_op_vcolor_jitter(prog, e, target, rest);
+
+		case "vcolor_ao":
+			return self.eval_op_vcolor_ao(prog, e, target, rest);
+
+		case "vcolor_grad":
+			return self.eval_op_vcolor_grad(prog, e, target, rest);
 
 		default:
 			self.set_errorf(e.line, e.col, "'%s' does not support groups", e.call.callee);
@@ -663,11 +688,17 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "uv_project":
 			return self.eval_op_uv_project(prog, e, &target, rest);
 
+		case "uv_transform":
+			return self.eval_op_uv_transform(prog, e, &target, rest);
+
 		case "uv_jitter":
 			return self.eval_op_uv_jitter(prog, e, &target, rest);
 
 		case "uv_weight":
 			return self.eval_op_uv_weight(prog, e, &target, rest);
+
+		case "trim":
+			return self.eval_op_trim(prog, e, &target, rest);
 
 		case "crease":
 			return self.eval_op_crease(prog, e, &target, rest);
@@ -677,6 +708,18 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 
 		case "paint_vcolor":
 			return self.eval_op_paint_vcolor(prog, e, &target, rest);
+
+		case "tint":
+			return self.eval_op_tint(prog, e, &target, rest);
+
+		case "vcolor_jitter":
+			return self.eval_op_vcolor_jitter(prog, e, &target, rest);
+
+		case "vcolor_ao":
+			return self.eval_op_vcolor_ao(prog, e, &target, rest);
+
+		case "vcolor_grad":
+			return self.eval_op_vcolor_grad(prog, e, &target, rest);
 
 		case "add":
 		case "union":
@@ -4958,9 +5001,13 @@ fn void? apply_group_uv_project_recursive(
 	Mat4d parent_xform,
 	UvProjection proj,
 	double scale,
+	Vec2d scale_uv,
 	Axis axis,
+	double rot_deg,
+	bool flip_u,
 	bool flip_v,
-	Vec2d offset) @local
+	Vec2d offset,
+	FaceSelector* sel) @local
 {
 	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
 	bool has_xform = !cur_xform.is_identity();
@@ -4972,7 +5019,10 @@ fn void? apply_group_uv_project_recursive(
 			case MESH:
 				if (!has_xform)
 				{
-					mesh::op_uv_project(&c.mesh, proj, scale, axis, flip_v, offset)!;
+					mesh::op_uv_project(
+						&c.mesh, proj, scale, axis, flip_v, offset,
+						scale_uv: scale_uv, rot_deg: rot_deg, flip_u: flip_u, sel: sel
+					)!;
 				}
 				else
 				{
@@ -4980,31 +5030,39 @@ fn void? apply_group_uv_project_recursive(
 					PolyMesh tmp = c.mesh.clone(mem);
 					defer tmp.free();
 					tmp.transform(cur_xform);
-					mesh::op_uv_project(&tmp, proj, scale, axis, flip_v, offset)!;
-					c.mesh.uvs.clear();
-					c.mesh.uvs.reserve(tmp.uvs.len());
-					c.mesh.uvs.push_all(tmp.uvs.array_view());
-					if (flipped)
+					mesh::op_uv_project(
+						&tmp, proj, scale, axis, flip_v, offset,
+						scale_uv: scale_uv, rot_deg: rot_deg, flip_u: flip_u, sel: sel
+					)!;
+					if (tmp.has_uvs())
 					{
-						// Undo the corner reversal performed by `flip_winding` on negative-det scales.
-						foreach (f : c.mesh.faces)
+						c.mesh.uvs.clear();
+						c.mesh.uvs.reserve(tmp.uvs.len());
+						c.mesh.uvs.push_all(tmp.uvs.array_view());
+						if (flipped)
 						{
-							for (sz i = 0; i < f.count / 2; i++)
+							// Undo the corner reversal performed by `flip_winding` on negative-det scales.
+							foreach (f : c.mesh.faces)
 							{
-								sz a = f.start + i;
-								sz b = f.start + f.count - 1 - i;
-								Vec2f u = c.mesh.uvs[a];
-								c.mesh.uvs[a] = c.mesh.uvs[b];
-								c.mesh.uvs[b] = u;
+								for (sz i = 0; i < f.count / 2; i++)
+								{
+									sz a = f.start + i;
+									sz b = f.start + f.count - 1 - i;
+									Vec2f u = c.mesh.uvs[a];
+									c.mesh.uvs[a] = c.mesh.uvs[b];
+									c.mesh.uvs[b] = u;
+								}
 							}
 						}
+						c.mesh.uvs_auto = false;
 					}
-					c.mesh.uvs_auto = false;
 				}
 			case GROUP:
 				if (c.group != null)
 				{
-					apply_group_uv_project_recursive(c.group, cur_xform, proj, scale, axis, flip_v, offset)!;
+					apply_group_uv_project_recursive(
+						c.group, cur_xform, proj, scale, scale_uv, axis, rot_deg, flip_u, flip_v, offset, sel
+					)!;
 				}
 			case INSTANCES:
 			case LIGHT:
@@ -5019,9 +5077,14 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 {
 	UvProjection proj = BOX;
 	double scale = 1.0;
+	Vec2d scale_uv = { 0.0, 0.0 };
 	Axis axis = Y;
+	double rot_deg = 0.0;
+	bool flip_u = false;
 	bool flip_v = false;
 	Vec2d offset = { 0.0, 0.0 };
+	bool has_faces = false;
+	FaceSelector faces_sel;
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -5038,13 +5101,39 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 			if (arg.name.len == 0) pos++;
 			continue;
 		}
+		if (arg.name == "faces" || arg.name == "sel")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			has_faces = true;
+			continue;
+		}
+		if (arg.name == "tag" || arg.name == "region")
+		{
+			faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "uv_project")!;
+			has_faces = true;
+			continue;
+		}
 		Value v = self.eval_expr(prog, arg.value)!;
 		defer v.free();
 		if (arg.name.len == 0)
 		{
 			if (pos == 1)
 			{
-				scale = self.expect_num(&v, arg.line, arg.col, "uv_project scale")!;
+				if (v.kind == NUMBER)
+				{
+					scale = self.expect_num(&v, arg.line, arg.col, "uv_project scale")!;
+					scale_uv = { 0.0, 0.0 };
+				}
+				else
+				{
+					Vec2d s2 = self.expect_vec2(&v, arg.line, arg.col, "uv_project scale")!;
+					if (s2.x <= 0.0 || s2.y <= 0.0)
+					{
+						self.set_error(arg.line, arg.col, "uv_project() scale components must be > 0");
+						return EVAL_ERROR~;
+					}
+					scale_uv = s2;
+				}
 			}
 			else
 			{
@@ -5055,7 +5144,29 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 		}
 		else if (arg.name == "scale")
 		{
-			scale = self.expect_num(&v, arg.line, arg.col, "uv_project scale")!;
+			if (v.kind == NUMBER)
+			{
+				scale = self.expect_num(&v, arg.line, arg.col, "uv_project scale")!;
+				scale_uv = { 0.0, 0.0 };
+			}
+			else
+			{
+				Vec2d s2 = self.expect_vec2(&v, arg.line, arg.col, "uv_project scale")!;
+				if (s2.x <= 0.0 || s2.y <= 0.0)
+				{
+					self.set_error(arg.line, arg.col, "uv_project() scale components must be > 0");
+					return EVAL_ERROR~;
+				}
+				scale_uv = s2;
+			}
+		}
+		else if (arg.name == "rot" || arg.name == "rot_deg")
+		{
+			rot_deg = self.expect_num(&v, arg.line, arg.col, "uv_project rot")!;
+		}
+		else if (arg.name == "flip_u")
+		{
+			flip_u = self.expect_bool(&v, arg.line, arg.col, "uv_project flip_u")!;
 		}
 		else if (arg.name == "flip_v")
 		{
@@ -5081,15 +5192,19 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 
 	if (target.kind == GROUP)
 	{
-		if (catch apply_group_uv_project_recursive(target.group, kmath::mat4d_identity(), proj, scale, axis, flip_v, offset))
+		if (catch apply_group_uv_project_recursive(
+			target.group, kmath::mat4d_identity(), proj, scale, scale_uv, axis, rot_deg, flip_u, flip_v, offset,
+			has_faces ? &faces_sel : null))
 		{
-			self.set_error(e.line, e.col, "uv_project() requires finite scale > 0 and finite offset");
+			self.set_error(e.line, e.col, "uv_project() requires finite scale > 0, finite offset, and finite rot");
 			return EVAL_ERROR~;
 		}
 	}
-	else if (catch mesh::op_uv_project(target.mesh, proj, scale, axis, flip_v, offset))
+	else if (catch mesh::op_uv_project(
+		target.mesh, proj, scale, axis, flip_v, offset,
+		scale_uv: scale_uv, rot_deg: rot_deg, flip_u: flip_u, sel: has_faces ? &faces_sel : null))
 	{
-		self.set_error(e.line, e.col, "uv_project() requires finite scale > 0 and finite offset");
+		self.set_error(e.line, e.col, "uv_project() requires finite scale > 0, finite offset, and finite rot");
 		return EVAL_ERROR~;
 	}
 
@@ -5101,6 +5216,7 @@ fn Value? EvalCtx.eval_op_uv_project(&self, Program* prog, Expr e, Value* target
 fn void? apply_group_uv_jitter_recursive(
 	SceneGroup* grp,
 	double offset,
+	double offset_v,
 	double rot_deg,
 	double rot_step_deg,
 	double scale_var,
@@ -5123,13 +5239,14 @@ fn void? apply_group_uv_jitter_recursive(
 					seed: seed,
 					flip_u: flip_u,
 					flip_v: flip_v,
-					sel: sel
+					sel: sel,
+					offset_v: offset_v
 				)!;
 			case GROUP:
 				if (c.group != null)
 				{
 					apply_group_uv_jitter_recursive(
-						c.group, offset, rot_deg, rot_step_deg, scale_var, seed, flip_u, flip_v, sel
+						c.group, offset, offset_v, rot_deg, rot_step_deg, scale_var, seed, flip_u, flip_v, sel
 					)!;
 				}
 			case INSTANCES:
@@ -5144,6 +5261,7 @@ fn void? apply_group_uv_jitter_recursive(
 fn Value? EvalCtx.eval_op_uv_jitter(&self, Program* prog, Expr e, Value* target, CallArg[] args)
 {
 	double offset = 1.0;
+	double offset_v = -1.0;
 	double rot_deg = 0.0;
 	double rot_step_deg = 0.0;
 	double scale_var = 0.0;
@@ -5179,7 +5297,22 @@ fn Value? EvalCtx.eval_op_uv_jitter(&self, Program* prog, Expr e, Value* target,
 		switch (key)
 		{
 			case "offset":
-				offset = self.expect_num(&v, arg.line, arg.col, "uv_jitter offset")!;
+				if (v.kind == NUMBER)
+				{
+					offset = self.expect_num(&v, arg.line, arg.col, "uv_jitter offset")!;
+					offset_v = -1.0;
+				}
+				else
+				{
+					Vec2d off2 = self.expect_vec2(&v, arg.line, arg.col, "uv_jitter offset")!;
+					if (off2.x < 0.0 || off2.y < 0.0)
+					{
+						self.set_error(arg.line, arg.col, "uv_jitter() offset components must be >= 0");
+						return EVAL_ERROR~;
+					}
+					offset = off2.x;
+					offset_v = off2.y;
+				}
 			case "rot":
 			case "rot_deg":
 				rot_deg = self.expect_num(&v, arg.line, arg.col, "uv_jitter rot")!;
@@ -5213,7 +5346,7 @@ fn Value? EvalCtx.eval_op_uv_jitter(&self, Program* prog, Expr e, Value* target,
 	{
 		if (catch err = apply_group_uv_jitter_recursive(
 			target.group,
-			offset, rot_deg, rot_step_deg, scale_var, seed, eff_flip_u, eff_flip_v,
+			offset, offset_v, rot_deg, rot_step_deg, scale_var, seed, eff_flip_u, eff_flip_v,
 			has_faces ? &faces_sel : null))
 		{
 			if (err == mesh::UV_MISSING)
@@ -5236,7 +5369,8 @@ fn Value? EvalCtx.eval_op_uv_jitter(&self, Program* prog, Expr e, Value* target,
 		seed: seed,
 		flip_u: eff_flip_u,
 		flip_v: eff_flip_v,
-		sel: has_faces ? &faces_sel : null))
+		sel: has_faces ? &faces_sel : null,
+		offset_v: offset_v))
 	{
 		if (err == mesh::UV_MISSING)
 		{
@@ -5984,6 +6118,2028 @@ fn Value? EvalCtx.eval_op_simplify_coplanar(&self, Program* prog, Expr e, Value*
 	}
 	PolyMesh out = mesh::op_merge_coplanar(target.mesh, tol, self.ev.allocator);
 	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+// --- Trim sheets, uv_transform, and albedo-ready vertex color operators ---
+
+fn void trim_rec_push(Value* rec, String key, Value val, Allocator allocator) @local
+{
+	rec.fields.push({ .key = dup_owned_str(key, allocator), .val = val });
+}
+
+fn Value* trim_rec_find(Value* rec, String key) @local
+{
+	if (rec.kind != RECORD || rec.fields == null) return null;
+	foreach (&f : *rec.fields)
+	{
+		if (f.key == key) return &f.val;
+	}
+	return null;
+}
+
+// Mirrors `expr_starts_with_tex_base` in `eval_materials.c3` (which is `@local`).
+fn bool trim_expr_starts_with_tex_base(
+	Program* prog,
+	ExprId id,
+	tex::TexMaterialBinding[] materials,
+	tex::TexMacroBinding[] macros) @local
+{
+	Expr* cur = prog.expr(id);
+	while (cur.kind == PIPE)
+	{
+		cur = prog.expr(cur.pipe.left);
+	}
+	if (cur.kind == BLOCK) return true;
+	if (cur.kind == CALL)
+	{
+		if (cur.call.callee == "pbr" || cur.call.callee == "preset" || cur.call.callee == "mat_blend" || cur.call.callee == "load_mat")
+		{
+			return true;
+		}
+		foreach (&m : macros)
+		{
+			if (m.name == cur.call.callee) return true;
+		}
+		return false;
+	}
+	if (cur.kind == IDENT)
+	{
+		foreach (&mat : materials)
+		{
+			if (mat.name == cur.name) return true;
+		}
+	}
+	return false;
+}
+
+fn mesh::TrimRegionKind? parse_trim_strip_axis_string(String s) @local => @pool()
+{
+	switch (s.to_lower_tcopy())
+	{
+		case "u":
+		case "strip_u":
+		case "strip-u": return mesh::TrimRegionKind.STRIP_U;
+		case "v":
+		case "strip_v":
+		case "strip-v": return mesh::TrimRegionKind.STRIP_V;
+		default:        return EVAL_ERROR~;
+	}
+}
+
+fn mesh::TrimRegionKind? EvalCtx.parse_strip_axis_arg(&self, Program* prog, ExprId eid, sz line, sz col, String ctx_name)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try k = parse_trim_strip_axis_string(arg.name)) return k;
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (try k = parse_trim_strip_axis_string(v.str)) return k;
+	}
+	self.set_errorf(line, col, "%s() axis must be 'u' or 'v'", ctx_name);
+	return EVAL_ERROR~;
+}
+
+fn mesh::TrimRegionKind? EvalCtx.parse_trim_region_kind_arg(&self, Program* prog, ExprId eid, sz line, sz col, String ctx_name)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try k = mesh::parse_trim_region_kind(arg.name)) return k;
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (try k = mesh::parse_trim_region_kind(v.str)) return k;
+	}
+	self.set_errorf(line, col, "%s() mode must be 'rect', 'strip_u', or 'strip_v'", ctx_name);
+	return EVAL_ERROR~;
+}
+
+fn mesh::TrimProj? EvalCtx.parse_trim_proj_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try p = mesh::parse_trim_proj(arg.name)) return p;
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (try p = mesh::parse_trim_proj(v.str)) return p;
+		self.set_errorf(line, col, "Unknown trim proj '%s' (expected auto, face, box, planar, cylindrical, or existing)", v.str);
+		return EVAL_ERROR~;
+	}
+	self.set_error(line, col, "trim() proj must be auto, face, box, planar, cylindrical, or existing");
+	return EVAL_ERROR~;
+}
+
+fn mesh::TrimFit? EvalCtx.parse_trim_fit_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try f = mesh::parse_trim_fit(arg.name)) return f;
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (try f = mesh::parse_trim_fit(v.str)) return f;
+		self.set_errorf(line, col, "Unknown trim fit '%s' (expected auto, stretch, contain, cover, or meter)", v.str);
+		return EVAL_ERROR~;
+	}
+	self.set_error(line, col, "trim() fit must be auto, stretch, contain, cover, or meter");
+	return EVAL_ERROR~;
+}
+
+fn mesh::TintBlend? EvalCtx.parse_tint_blend_arg(&self, Program* prog, ExprId eid, sz line, sz col, String ctx_name)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try b = mesh::parse_tint_blend(arg.name)) return b;
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (try b = mesh::parse_tint_blend(v.str)) return b;
+		self.set_errorf(line, col, "Unknown %s blend '%s' (expected mul, replace, add, or mix)", ctx_name, v.str);
+		return EVAL_ERROR~;
+	}
+	self.set_errorf(line, col, "%s() blend must be mul, replace, add, or mix", ctx_name);
+	return EVAL_ERROR~;
+}
+
+fn mesh::VColorGroupBy? EvalCtx.parse_vcolor_group_by_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	Expr arg = *prog.expr(eid);
+	if (arg.kind == IDENT && !self.has_bound_ident(arg.name))
+	{
+		if (try g = mesh::parse_vcolor_group_by(arg.name)) return g;
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		if (try g = mesh::parse_vcolor_group_by(v.str)) return g;
+		self.set_errorf(line, col, "Unknown vcolor_jitter by '%s' (expected island, face, or part)", v.str);
+		return EVAL_ERROR~;
+	}
+	self.set_error(line, col, "vcolor_jitter() by must be island, face, or part");
+	return EVAL_ERROR~;
+}
+
+fn Vec2d? EvalCtx.expect_trim_pad(&self, Value* v, sz line, sz col, String what)
+{
+	if (v.kind == NUMBER)
+	{
+		double p = self.expect_num(v, line, col, what)!;
+		return { p, p };
+	}
+	return self.expect_vec2(v, line, col, what);
+}
+
+fn Value? EvalCtx.eval_trim_region_desc(
+	&self,
+	Program* prog,
+	Expr e,
+	CallArg[] args,
+	mesh::TrimRegionKind base_kind)
+{
+	bool is_rect = base_kind == mesh::TrimRegionKind.RECT;
+	String op_name = is_rect ? "rect" : "strip";
+
+	double[4] pos_vals = { 0, 0, 0, 0 };
+	sz pos_count = 0;
+	bool has_u = false;
+	bool has_v = false;
+	Vec2d u_span = { 0.0, 1.0 };
+	Vec2d v_span = { 0.0, 1.0 };
+	bool has_axis = false;
+	mesh::TrimRegionKind kind = base_kind;
+	Vec2d pad = { -1.0, -1.0 };
+	double meters = 0.0;
+	bool px = false;
+	bool px_explicit = false;
+
+	foreach (arg : args)
+	{
+		if (!is_rect && ((arg.name.len == 0 && pos_count == 2) || arg.name == "axis"))
+		{
+			kind = self.parse_strip_axis_arg(prog, arg.value, arg.line, arg.col, op_name)!;
+			has_axis = true;
+			if (arg.name.len == 0) pos_count++;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			sz max_pos = is_rect ? 4 : 2;
+			if (pos_count >= max_pos)
+			{
+				self.set_errorf(arg.line, arg.col, "Too many positional arguments for '%s'", op_name);
+				return EVAL_ERROR~;
+			}
+			pos_vals[pos_count++] = self.expect_num(&v, arg.line, arg.col, op_name)!;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "u":
+				u_span = self.expect_vec2(&v, arg.line, arg.col, is_rect ? "rect u" : "strip u")!;
+				has_u = true;
+			case "v":
+				v_span = self.expect_vec2(&v, arg.line, arg.col, is_rect ? "rect v" : "strip v")!;
+				has_v = true;
+			case "pad":
+				pad = self.expect_trim_pad(&v, arg.line, arg.col, is_rect ? "rect pad" : "strip pad")!;
+			case "meters":
+				meters = self.expect_num(&v, arg.line, arg.col, is_rect ? "rect meters" : "strip meters")!;
+			case "px":
+				px = self.expect_bool(&v, arg.line, arg.col, is_rect ? "rect px" : "strip px")!;
+				px_explicit = true;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, op_name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (meters < 0.0)
+	{
+		self.set_errorf(e.line, e.col, "%s() meters must be >= 0", op_name);
+		return EVAL_ERROR~;
+	}
+
+	double u0 = 0.0;
+	double v0 = 0.0;
+	double u1 = 1.0;
+	double v1 = 1.0;
+	bool full_span = false;
+
+	if (is_rect)
+	{
+		if (pos_count > 0 && (has_u || has_v))
+		{
+			self.set_error(e.line, e.col, "rect() cannot mix positional coordinates with u= or v=");
+			return EVAL_ERROR~;
+		}
+		if (has_u || has_v)
+		{
+			if (!has_u || !has_v)
+			{
+				self.set_error(e.line, e.col, "rect() requires both u=(u0, u1) and v=(v0, v1)");
+				return EVAL_ERROR~;
+			}
+			u0 = u_span.x;
+			u1 = u_span.y;
+			v0 = v_span.x;
+			v1 = v_span.y;
+		}
+		else if (pos_count == 4)
+		{
+			u0 = pos_vals[0];
+			v0 = pos_vals[1];
+			u1 = pos_vals[2];
+			v1 = pos_vals[3];
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "rect() requires (u0, v0, u1, v1) or u=(u0, u1), v=(v0, v1)");
+			return EVAL_ERROR~;
+		}
+		if (u0 >= u1 || v0 >= v1)
+		{
+			self.set_error(e.line, e.col, "rect() requires u0 < u1 and v0 < v1");
+			return EVAL_ERROR~;
+		}
+	}
+	else
+	{
+		sz coord_pos = pos_count >= 2 ? 2 : pos_count;
+		if (coord_pos > 0 && (has_u || has_v))
+		{
+			self.set_error(e.line, e.col, "strip() cannot mix positional coordinates with u= or v=");
+			return EVAL_ERROR~;
+		}
+		if (has_u && has_v)
+		{
+			u0 = u_span.x;
+			u1 = u_span.y;
+			v0 = v_span.x;
+			v1 = v_span.y;
+			full_span = false;
+			if (u0 >= u1 || v0 >= v1)
+			{
+				self.set_error(e.line, e.col, "strip() requires u0 < u1 and v0 < v1");
+				return EVAL_ERROR~;
+			}
+		}
+		else if (has_u)
+		{
+			if (!has_axis) kind = mesh::TrimRegionKind.STRIP_V;
+			u0 = u_span.x;
+			u1 = u_span.y;
+			v0 = 0.0;
+			v1 = 1.0;
+			full_span = true;
+			if (u0 >= u1)
+			{
+				self.set_error(e.line, e.col, "strip() requires u0 < u1");
+				return EVAL_ERROR~;
+			}
+		}
+		else if (has_v)
+		{
+			if (!has_axis) kind = mesh::TrimRegionKind.STRIP_U;
+			u0 = 0.0;
+			u1 = 1.0;
+			v0 = v_span.x;
+			v1 = v_span.y;
+			full_span = true;
+			if (v0 >= v1)
+			{
+				self.set_error(e.line, e.col, "strip() requires v0 < v1");
+				return EVAL_ERROR~;
+			}
+		}
+		else if (coord_pos == 2)
+		{
+			if (pos_vals[0] >= pos_vals[1])
+			{
+				self.set_error(e.line, e.col, "strip() requires start < end");
+				return EVAL_ERROR~;
+			}
+			full_span = true;
+			if (kind == mesh::TrimRegionKind.STRIP_V)
+			{
+				u0 = pos_vals[0];
+				u1 = pos_vals[1];
+				v0 = 0.0;
+				v1 = 1.0;
+			}
+			else
+			{
+				u0 = 0.0;
+				u1 = 1.0;
+				v0 = pos_vals[0];
+				v1 = pos_vals[1];
+			}
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "strip() requires (v0, v1) or u=(...)/v=(...)");
+			return EVAL_ERROR~;
+		}
+	}
+
+	String kind_str;
+	switch (kind)
+	{
+		case STRIP_U: kind_str = "strip_u";
+		case STRIP_V: kind_str = "strip_v";
+		case RECT:    kind_str = "rect";
+	}
+
+	Allocator alloc = self.ev.allocator;
+	Value rec = val_record(alloc, 11);
+	trim_rec_push(&rec, "_trim_kind", val_str(kind_str, alloc), alloc);
+	trim_rec_push(&rec, "u0", val_num(u0), alloc);
+	trim_rec_push(&rec, "v0", val_num(v0), alloc);
+	trim_rec_push(&rec, "u1", val_num(u1), alloc);
+	trim_rec_push(&rec, "v1", val_num(v1), alloc);
+	trim_rec_push(&rec, "pad_u", val_num(pad.x), alloc);
+	trim_rec_push(&rec, "pad_v", val_num(pad.y), alloc);
+	trim_rec_push(&rec, "meters", val_num(meters), alloc);
+	trim_rec_push(&rec, "px", val_bool(px), alloc);
+	trim_rec_push(&rec, "_px_explicit", val_bool(px_explicit), alloc);
+	trim_rec_push(&rec, "full_span", val_bool(full_span), alloc);
+	return rec;
+}
+
+fn Value? EvalCtx.eval_trim_cell_desc(&self, Program* prog, Expr e, CallArg[] args)
+{
+	bool has_col = false;
+	bool has_row = false;
+	int col_idx = 0;
+	int row_idx = 0;
+	int w = 1;
+	int h = 1;
+	mesh::TrimRegionKind mode = mesh::TrimRegionKind.RECT;
+	Vec2d pad = { -1.0, -1.0 };
+	double meters = 0.0;
+	String[*] pos_names = { "col", "row", "w", "h" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "cell")!;
+		if (key == "mode")
+		{
+			mode = self.parse_trim_region_kind_arg(prog, arg.value, arg.line, arg.col, "cell")!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "col":
+				col_idx = self.expect_int(&v, arg.line, arg.col, "cell col")!;
+				has_col = true;
+			case "row":
+				row_idx = self.expect_int(&v, arg.line, arg.col, "cell row")!;
+				has_row = true;
+			case "w":
+				w = self.expect_int(&v, arg.line, arg.col, "cell w")!;
+			case "h":
+				h = self.expect_int(&v, arg.line, arg.col, "cell h")!;
+			case "pad":
+				pad = self.expect_trim_pad(&v, arg.line, arg.col, "cell pad")!;
+			case "meters":
+				meters = self.expect_num(&v, arg.line, arg.col, "cell meters")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'cell'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_col || !has_row)
+	{
+		self.set_error(e.line, e.col, "cell() requires col and row integer indices");
+		return EVAL_ERROR~;
+	}
+	if (col_idx < 0 || row_idx < 0 || w <= 0 || h <= 0)
+	{
+		self.set_error(e.line, e.col, "cell() requires col >= 0, row >= 0, w > 0, and h > 0");
+		return EVAL_ERROR~;
+	}
+	if (meters < 0.0)
+	{
+		self.set_error(e.line, e.col, "cell() meters must be >= 0");
+		return EVAL_ERROR~;
+	}
+
+	String mode_str;
+	switch (mode)
+	{
+		case STRIP_U: mode_str = "strip_u";
+		case STRIP_V: mode_str = "strip_v";
+		case RECT:    mode_str = "rect";
+	}
+
+	Allocator alloc = self.ev.allocator;
+	Value rec = val_record(alloc, 9);
+	trim_rec_push(&rec, "_trim_kind", val_str("cell", alloc), alloc);
+	trim_rec_push(&rec, "col", val_num((double)col_idx), alloc);
+	trim_rec_push(&rec, "row", val_num((double)row_idx), alloc);
+	trim_rec_push(&rec, "w", val_num((double)w), alloc);
+	trim_rec_push(&rec, "h", val_num((double)h), alloc);
+	trim_rec_push(&rec, "mode", val_str(mode_str, alloc), alloc);
+	trim_rec_push(&rec, "pad_u", val_num(pad.x), alloc);
+	trim_rec_push(&rec, "pad_v", val_num(pad.y), alloc);
+	trim_rec_push(&rec, "meters", val_num(meters), alloc);
+	return rec;
+}
+
+fn bool? EvalCtx.decode_trim_region_entry(
+	&self,
+	String region_name,
+	Value* entry,
+	mesh::TrimSheet* sheet,
+	bool units_is_px,
+	sz line,
+	sz col,
+	mesh::TrimRegion* out_region)
+{
+	if (region_name.len == 0)
+	{
+		self.set_error(line, col, "trim_sheet() region name cannot be empty");
+		return EVAL_ERROR~;
+	}
+
+	mesh::TrimRegion r = {
+		.name = region_name,
+		.kind = mesh::TrimRegionKind.RECT,
+		.pad_u = -1.0,
+		.pad_v = -1.0,
+		.meters = 0.0,
+	};
+
+	if ((entry.kind == TUPLE || entry.kind == LIST) && entry.elems != null && entry.elems.len() == 4)
+	{
+		double u0 = self.expect_num(entry.elems.get_ref(0), line, col, "trim_sheet region u0")!;
+		double v0 = self.expect_num(entry.elems.get_ref(1), line, col, "trim_sheet region v0")!;
+		double u1 = self.expect_num(entry.elems.get_ref(2), line, col, "trim_sheet region u1")!;
+		double v1 = self.expect_num(entry.elems.get_ref(3), line, col, "trim_sheet region v1")!;
+		if (units_is_px)
+		{
+			if (sheet.tex_w <= 0.0 || sheet.tex_h <= 0.0)
+			{
+				self.set_errorf(line, col, "trim_sheet() region '%s' uses pixel units and requires size=(w, h)", region_name);
+				return EVAL_ERROR~;
+			}
+			u0 /= sheet.tex_w;
+			u1 /= sheet.tex_w;
+			v0 /= sheet.tex_h;
+			v1 /= sheet.tex_h;
+		}
+		r.u0 = u0;
+		r.v0 = v0;
+		r.u1 = u1;
+		r.v1 = v1;
+	}
+	else if (entry.kind == RECORD)
+	{
+		Value* kind_val = trim_rec_find(entry, "_trim_kind");
+		if (kind_val == null || kind_val.kind != STRING)
+		{
+			self.set_errorf(line, col, "trim_sheet() region '%s' must be strip(...), rect(...), cell(...), or (u0, v0, u1, v1)", region_name);
+			return EVAL_ERROR~;
+		}
+		Value* pad_u_v = trim_rec_find(entry, "pad_u");
+		Value* pad_v_v = trim_rec_find(entry, "pad_v");
+		Value* meters_v = trim_rec_find(entry, "meters");
+		if (pad_u_v != null) r.pad_u = self.expect_num(pad_u_v, line, col, "trim region pad_u")!;
+		if (pad_v_v != null) r.pad_v = self.expect_num(pad_v_v, line, col, "trim region pad_v")!;
+		if (meters_v != null) r.meters = self.expect_num(meters_v, line, col, "trim region meters")!;
+
+		if (kind_val.str == "cell")
+		{
+			if (sheet.grid_cols <= 0 || sheet.grid_rows <= 0)
+			{
+				self.set_errorf(line, col, "trim_sheet() cell region '%s' requires grid=(cols, rows)", region_name);
+				return EVAL_ERROR~;
+			}
+			Value* col_v = trim_rec_find(entry, "col");
+			Value* row_v = trim_rec_find(entry, "row");
+			Value* w_v = trim_rec_find(entry, "w");
+			Value* h_v = trim_rec_find(entry, "h");
+			Value* mode_v = trim_rec_find(entry, "mode");
+			if (col_v == null || row_v == null || w_v == null || h_v == null || mode_v == null || mode_v.kind != STRING)
+			{
+				self.set_errorf(line, col, "trim_sheet() invalid cell descriptor for region '%s'", region_name);
+				return EVAL_ERROR~;
+			}
+			int c = self.expect_int(col_v, line, col, "cell col")!;
+			int row = self.expect_int(row_v, line, col, "cell row")!;
+			int w = self.expect_int(w_v, line, col, "cell w")!;
+			int h = self.expect_int(h_v, line, col, "cell h")!;
+			if (c < 0 || row < 0 || w <= 0 || h <= 0
+				|| c + w > sheet.grid_cols || row + h > sheet.grid_rows)
+			{
+				self.set_errorf(
+					line, col,
+					"trim_sheet() cell region '%s' (%d,%d,%dx%d) exceeds grid (%dx%d)",
+					region_name, c, row, w, h, sheet.grid_cols, sheet.grid_rows
+				);
+				return EVAL_ERROR~;
+			}
+			mesh::TrimRegionKind? parsed_mode = mesh::parse_trim_region_kind(mode_v.str);
+			if (catch parsed_mode)
+			{
+				self.set_errorf(line, col, "trim_sheet() invalid cell mode '%s' for region '%s'", mode_v.str, region_name);
+				return EVAL_ERROR~;
+			}
+			r.kind = parsed_mode;
+			r.u0 = (double)c / (double)sheet.grid_cols;
+			r.u1 = (double)(c + w) / (double)sheet.grid_cols;
+			r.v0 = (double)row / (double)sheet.grid_rows;
+			r.v1 = (double)(row + h) / (double)sheet.grid_rows;
+			if (units_is_px && sheet.tex_w > 0.0 && sheet.tex_h > 0.0)
+			{
+				if (r.pad_u >= 0.0) r.pad_u /= sheet.tex_w;
+				if (r.pad_v >= 0.0) r.pad_v /= sheet.tex_h;
+			}
+		}
+		else
+		{
+			mesh::TrimRegionKind? parsed_kind = mesh::parse_trim_region_kind(kind_val.str);
+			if (catch parsed_kind)
+			{
+				self.set_errorf(line, col, "trim_sheet() unknown region kind '%s' for '%s'", kind_val.str, region_name);
+				return EVAL_ERROR~;
+			}
+			r.kind = parsed_kind;
+			Value* u0_v = trim_rec_find(entry, "u0");
+			Value* v0_v = trim_rec_find(entry, "v0");
+			Value* u1_v = trim_rec_find(entry, "u1");
+			Value* v1_v = trim_rec_find(entry, "v1");
+			if (u0_v == null || v0_v == null || u1_v == null || v1_v == null)
+			{
+				self.set_errorf(line, col, "trim_sheet() invalid region descriptor for '%s'", region_name);
+				return EVAL_ERROR~;
+			}
+			double u0 = self.expect_num(u0_v, line, col, "trim region u0")!;
+			double v0 = self.expect_num(v0_v, line, col, "trim region v0")!;
+			double u1 = self.expect_num(u1_v, line, col, "trim region u1")!;
+			double v1 = self.expect_num(v1_v, line, col, "trim region v1")!;
+
+			Value* px_v = trim_rec_find(entry, "px");
+			Value* px_exp_v = trim_rec_find(entry, "_px_explicit");
+			Value* full_v = trim_rec_find(entry, "full_span");
+			bool px_explicit = px_exp_v != null && px_exp_v.kind == BOOL && px_exp_v.flag;
+			bool px_flag = px_v != null && px_v.kind == BOOL && px_v.flag;
+			bool full_span = full_v != null && full_v.kind == BOOL && full_v.flag;
+			bool use_px = px_explicit ? px_flag : units_is_px;
+
+			if (use_px)
+			{
+				if (sheet.tex_w <= 0.0 || sheet.tex_h <= 0.0)
+				{
+					self.set_errorf(line, col, "trim_sheet() region '%s' uses pixel units and requires size=(w, h)", region_name);
+					return EVAL_ERROR~;
+				}
+				if (full_span && r.kind == mesh::TrimRegionKind.STRIP_U)
+				{
+					u0 = 0.0;
+					u1 = 1.0;
+					v0 /= sheet.tex_h;
+					v1 /= sheet.tex_h;
+				}
+				else if (full_span && r.kind == mesh::TrimRegionKind.STRIP_V)
+				{
+					u0 /= sheet.tex_w;
+					u1 /= sheet.tex_w;
+					v0 = 0.0;
+					v1 = 1.0;
+				}
+				else
+				{
+					u0 /= sheet.tex_w;
+					u1 /= sheet.tex_w;
+					v0 /= sheet.tex_h;
+					v1 /= sheet.tex_h;
+				}
+				if (r.pad_u >= 0.0) r.pad_u /= sheet.tex_w;
+				if (r.pad_v >= 0.0) r.pad_v /= sheet.tex_h;
+			}
+			r.u0 = u0;
+			r.v0 = v0;
+			r.u1 = u1;
+			r.v1 = v1;
+		}
+	}
+	else
+	{
+		self.set_errorf(line, col, "trim_sheet() region '%s' must be strip(...), rect(...), cell(...), or (u0, v0, u1, v1)", region_name);
+		return EVAL_ERROR~;
+	}
+
+	if (!math::is_finite(r.u0) || !math::is_finite(r.v0) || !math::is_finite(r.u1) || !math::is_finite(r.v1)
+		|| r.u0 < 0.0 || r.u1 > 1.0 || r.u0 >= r.u1
+		|| r.v0 < 0.0 || r.v1 > 1.0 || r.v0 >= r.v1)
+	{
+		self.set_errorf(line, col, "trim_sheet() region '%s' bounds must satisfy 0 <= u0 < u1 <= 1 and 0 <= v0 < v1 <= 1", region_name);
+		return EVAL_ERROR~;
+	}
+	if (!math::is_finite(r.pad_u) || !math::is_finite(r.pad_v) || !math::is_finite(r.meters) || r.meters < 0.0)
+	{
+		self.set_errorf(line, col, "trim_sheet() region '%s' has invalid pad or negative meters", region_name);
+		return EVAL_ERROR~;
+	}
+
+	*out_region = r;
+	return true;
+}
+
+fn Value? EvalCtx.eval_trim_sheet(&self, Program* prog, Expr e, CallArg[] args) => @pool()
+{
+	mesh::TrimSheet sheet;
+	sheet.init(self.ev.allocator);
+	sheet.meters = 1.0;
+	bool moved = false;
+	defer if (!moved) sheet.free();
+
+	bool has_mat_arg = false;
+	CallArg mat_arg;
+	bool has_regions = false;
+	Value regions_val;
+	defer regions_val.free();
+	sz regions_line = e.line;
+	sz regions_col = e.col;
+	bool units_is_px = false;
+
+	String[*] pos_names = { "material", "regions" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "trim_sheet")!;
+		if (key == "material" || key == "mat")
+		{
+			has_mat_arg = true;
+			mat_arg = arg;
+			continue;
+		}
+		if (key == "regions")
+		{
+			regions_val.free();
+			regions_val = self.eval_expr(prog, arg.value)!;
+			has_regions = true;
+			regions_line = arg.line;
+			regions_col = arg.col;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "size":
+				Vec2d sz2 = self.expect_vec2(&v, arg.line, arg.col, "trim_sheet size")!;
+				if ((sz2.x == 0.0 && sz2.y == 0.0) || (sz2.x > 0.0 && sz2.y > 0.0))
+				{
+					sheet.tex_w = sz2.x;
+					sheet.tex_h = sz2.y;
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "trim_sheet() size must be (0, 0) or positive (w, h)");
+					return EVAL_ERROR~;
+				}
+			case "meters":
+				double m = self.expect_num(&v, arg.line, arg.col, "trim_sheet meters")!;
+				if (m <= 0.0)
+				{
+					self.set_error(arg.line, arg.col, "trim_sheet() meters must be > 0");
+					return EVAL_ERROR~;
+				}
+				sheet.meters = m;
+			case "pad":
+				double p = self.expect_num(&v, arg.line, arg.col, "trim_sheet pad")!;
+				if (p < 0.0)
+				{
+					self.set_error(arg.line, arg.col, "trim_sheet() pad must be >= 0");
+					return EVAL_ERROR~;
+				}
+				sheet.pad_px = p;
+			case "grid":
+				if ((v.kind != TUPLE && v.kind != LIST) || v.elems == null || v.elems.len() != 2)
+				{
+					self.set_error(arg.line, arg.col, "trim_sheet() grid must be a 2-tuple (cols, rows)");
+					return EVAL_ERROR~;
+				}
+				int cols = self.expect_int(v.elems.get_ref(0), arg.line, arg.col, "trim_sheet grid cols")!;
+				int rows = self.expect_int(v.elems.get_ref(1), arg.line, arg.col, "trim_sheet grid rows")!;
+				if ((cols == 0 && rows == 0) || (cols > 0 && rows > 0))
+				{
+					sheet.grid_cols = cols;
+					sheet.grid_rows = rows;
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "trim_sheet() grid must be (0, 0) or positive (cols, rows)");
+					return EVAL_ERROR~;
+				}
+			case "units":
+				if (v.kind != STRING)
+				{
+					self.set_error(arg.line, arg.col, "trim_sheet() units must be 'uv' or 'px'");
+					return EVAL_ERROR~;
+				}
+				switch (v.str.to_lower_tcopy())
+				{
+					case "uv":
+						units_is_px = false;
+					case "px":
+					case "pixel":
+					case "pixels":
+						units_is_px = true;
+					default:
+						self.set_errorf(arg.line, arg.col, "Unknown trim_sheet units '%s' (expected 'uv' or 'px')", v.str);
+						return EVAL_ERROR~;
+				}
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'trim_sheet'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (sheet.pad_px > 0.0 && (sheet.tex_w <= 0.0 || sheet.tex_h <= 0.0))
+	{
+		self.set_error(e.line, e.col, "trim_sheet() pad > 0 is in pixels and requires size=(w, h)");
+		return EVAL_ERROR~;
+	}
+
+	if (has_mat_arg)
+	{
+		bool should_try_inline_tex = false;
+		if (prog.expr(mat_arg.value).kind != IDENT)
+		{
+			tex::TexMacroBinding[] macros = self.collect_tex_macros(tmem);
+			tex::TexMaterialBinding[] materials = self.collect_tex_materials(tmem);
+			should_try_inline_tex = trim_expr_starts_with_tex_base(prog, mat_arg.value, materials, macros);
+		}
+
+		bool compiled_tex = false;
+		DString tex_err;
+		tex_err.init(self.ev.allocator);
+		defer tex_err.free();
+
+		if (should_try_inline_tex)
+		{
+			MatId tex_mat_id = 0;
+			if (self.try_compile_inline_tex_mat(prog, mat_arg.value, mat_arg.line, mat_arg.col, &tex_mat_id, &tex_err)!)
+			{
+				sheet.set_material(self.ev.scene.material_of(tex_mat_id));
+				compiled_tex = true;
+			}
+		}
+
+		if (!compiled_tex)
+		{
+			Value? mv_opt = self.eval_expr(prog, mat_arg.value);
+			if (catch err = mv_opt)
+			{
+				if (should_try_inline_tex && tex_err.len() > 0)
+				{
+					self.ev.err_buf.clear();
+					self.ev.err_buf.append_string(tex_err.str_view());
+				}
+				return err~;
+			}
+			Value mv = mv_opt;
+			defer mv.free();
+			switch (mv.kind)
+			{
+				case NONE:
+					break;
+				case MATERIAL:
+					sheet.set_material(*mv.mat);
+				case STRING:
+					if (mv.str.len == 0)
+					{
+						self.set_error(mat_arg.line, mat_arg.col, "trim_sheet() material name cannot be empty");
+						return EVAL_ERROR~;
+					}
+					MatId? found_id = self.ev.scene.find_material(mv.str);
+					if (catch found_id)
+					{
+						self.set_errorf(mat_arg.line, mat_arg.col, "trim_sheet(): unknown material '%s'", mv.str);
+						return EVAL_ERROR~;
+					}
+					sheet.set_material(self.ev.scene.material_of(found_id));
+				default:
+					self.set_error(mat_arg.line, mat_arg.col, "trim_sheet() material must be a material, material name, Tex-Pipe expression, or none");
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (has_regions)
+	{
+		if (regions_val.kind != RECORD)
+		{
+			self.set_error(regions_line, regions_col, "trim_sheet() regions must be a record { name: strip(...)|rect(...)|cell(...) }");
+			return EVAL_ERROR~;
+		}
+		if (regions_val.fields != null)
+		{
+			foreach (&f : *regions_val.fields)
+			{
+				mesh::TrimRegion r;
+				self.decode_trim_region_entry(f.key, &f.val, &sheet, units_is_px, regions_line, regions_col, &r)!;
+				sheet.add_region(r);
+			}
+		}
+	}
+
+	moved = true;
+	return val_trim_sheet(sheet, self.ev.allocator);
+}
+
+fn MatId EvalCtx.resolve_trim_sheet_material(&self, mesh::TrimSheet* sheet)
+{
+	MaterialDef def = sheet.material;
+	if (def.name.len > 0)
+	{
+		if (try existing_id = self.ev.scene.find_material(def.name))
+		{
+			if (self.ev.tex_programs.has_key(existing_id)
+				|| material_props_equal(self.ev.scene.material_of(existing_id), def))
+			{
+				return existing_id;
+			}
+			return self.upsert_inline_material(def);
+		}
+		return self.ev.scene.upsert_material(def);
+	}
+	return self.upsert_inline_material(def);
+}
+
+fn void? apply_group_uv_trim_recursive(
+	SceneGroup* grp,
+	Mat4d parent_xform,
+	mesh::TrimMapOpts opts,
+	FaceSelector* sel,
+	bool assign_mat,
+	MatId mat_id) @local
+{
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
+	bool has_xform = !cur_xform.is_identity();
+	bool flipped = has_xform && cur_xform.det3() < 0.0;
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (assign_mat)
+				{
+					if (sel != null)
+					{
+						mesh::op_set_faces_material(&c.mesh, *sel, mat_id);
+					}
+					else
+					{
+						c.mesh.set_material(mat_id);
+					}
+				}
+				if (!has_xform)
+				{
+					mesh::op_uv_trim(&c.mesh, opts, sel)!;
+				}
+				else
+				{
+					PolyMesh tmp = c.mesh.clone(mem);
+					defer tmp.free();
+					tmp.transform(cur_xform);
+					mesh::op_uv_trim(&tmp, opts, sel)!;
+					if (tmp.has_uvs())
+					{
+						c.mesh.uvs.clear();
+						c.mesh.uvs.reserve(tmp.uvs.len());
+						c.mesh.uvs.push_all(tmp.uvs.array_view());
+						if (flipped)
+						{
+							foreach (f : c.mesh.faces)
+							{
+								for (sz i = 0; i < f.count / 2; i++)
+								{
+									sz a = f.start + i;
+									sz b = f.start + f.count - 1 - i;
+									Vec2f u = c.mesh.uvs[a];
+									c.mesh.uvs[a] = c.mesh.uvs[b];
+									c.mesh.uvs[b] = u;
+								}
+							}
+						}
+						c.mesh.uvs_auto = false;
+					}
+				}
+			case GROUP:
+				if (c.group != null)
+				{
+					apply_group_uv_trim_recursive(c.group, cur_xform, opts, sel, assign_mat, mat_id)!;
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn Value? EvalCtx.eval_op_trim(&self, Program* prog, Expr e, Value* target, CallArg[] args) => @pool()
+{
+	Value sheet_val;
+	defer sheet_val.free();
+	bool has_sheet = false;
+	String region_name = "";
+	bool has_region_name = false;
+
+	bool has_rect = false;
+	bool has_strip = false;
+	mesh::TrimRegion inline_region = {
+		.kind = mesh::TrimRegionKind.RECT,
+		.u0 = 0.0, .v0 = 0.0, .u1 = 1.0, .v1 = 1.0,
+		.pad_u = 0.0, .pad_v = 0.0, .meters = 1.0,
+	};
+	bool has_pad_override = false;
+	Vec2d pad_override = { 0.0, 0.0 };
+	bool has_meters_override = false;
+	double meters_override = 1.0;
+
+	bool has_axis_arg = false;
+	CallArg axis_arg;
+	bool has_strip_axis_override = false;
+	mesh::TrimRegionKind strip_axis_kind = mesh::TrimRegionKind.STRIP_U;
+
+	mesh::TrimProj proj = mesh::TrimProj.AUTO;
+	mesh::TrimFit fit = mesh::TrimFit.AUTO;
+	Axis proj_axis = Axis.Y;
+	double tile = 1.0;
+	double rot_deg = 0.0;
+	bool flip_u = false;
+	bool flip_v = false;
+	Vec2d offset = { 0.0, 0.0 };
+	double align = 0.5;
+	bool align_long_edge = true;
+	bool apply_mat = true;
+	bool has_faces = false;
+	FaceSelector faces_sel;
+
+	String[*] pos_names = { "sheet", "region" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "trim")!;
+		switch (key)
+		{
+			case "faces":
+			case "sel":
+				faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+				has_faces = true;
+				continue;
+			case "tag":
+				faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "trim")!;
+				has_faces = true;
+				continue;
+			case "proj":
+				proj = self.parse_trim_proj_arg(prog, arg.value, arg.line, arg.col)!;
+				continue;
+			case "fit":
+				fit = self.parse_trim_fit_arg(prog, arg.value, arg.line, arg.col)!;
+				continue;
+			case "axis":
+				has_axis_arg = true;
+				axis_arg = arg;
+				continue;
+			default:
+				break;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "sheet":
+				if (v.kind != TRIM_SHEET || v.trim_sheet == null)
+				{
+					self.set_error(arg.line, arg.col, "trim() sheet must be a trim_sheet(...) value");
+					return EVAL_ERROR~;
+				}
+				sheet_val.free();
+				sheet_val = v;
+				v = {};
+				has_sheet = true;
+			case "region":
+				if (v.kind != STRING || v.str.len == 0)
+				{
+					self.set_error(arg.line, arg.col, "trim() region name must be a non-empty string");
+					return EVAL_ERROR~;
+				}
+				region_name = v.str.tcopy();
+				has_region_name = true;
+			case "rect":
+				if (v.kind == RECORD)
+				{
+					Value* kind_v = trim_rec_find(&v, "_trim_kind");
+					if (kind_v == null || kind_v.kind != STRING || kind_v.str != "rect")
+					{
+						self.set_error(arg.line, arg.col, "trim() rect must be (u0, v0, u1, v1) or rect(...)");
+						return EVAL_ERROR~;
+					}
+					Value* px_v = trim_rec_find(&v, "px");
+					if (px_v != null && px_v.kind == BOOL && px_v.flag)
+					{
+						self.set_error(arg.line, arg.col, "trim() inline rect=... cannot use px=true without a trim_sheet size");
+						return EVAL_ERROR~;
+					}
+					Value* u0_v = trim_rec_find(&v, "u0");
+					Value* v0_v = trim_rec_find(&v, "v0");
+					Value* u1_v = trim_rec_find(&v, "u1");
+					Value* v1_v = trim_rec_find(&v, "v1");
+					if (u0_v == null || v0_v == null || u1_v == null || v1_v == null)
+					{
+						self.set_error(arg.line, arg.col, "trim() rect descriptor is missing u0/v0/u1/v1 bounds");
+						return EVAL_ERROR~;
+					}
+					inline_region.kind = mesh::TrimRegionKind.RECT;
+					inline_region.u0 = self.expect_num(u0_v, arg.line, arg.col, "trim rect u0")!;
+					inline_region.v0 = self.expect_num(v0_v, arg.line, arg.col, "trim rect v0")!;
+					inline_region.u1 = self.expect_num(u1_v, arg.line, arg.col, "trim rect u1")!;
+					inline_region.v1 = self.expect_num(v1_v, arg.line, arg.col, "trim rect v1")!;
+					Value* pu = trim_rec_find(&v, "pad_u");
+					Value* pv = trim_rec_find(&v, "pad_v");
+					Value* mv = trim_rec_find(&v, "meters");
+					if (pu != null) inline_region.pad_u = math::max(self.expect_num(pu, arg.line, arg.col, "trim rect pad")!, 0.0);
+					if (pv != null) inline_region.pad_v = math::max(self.expect_num(pv, arg.line, arg.col, "trim rect pad")!, 0.0);
+					if (mv != null)
+					{
+						double dm = self.expect_num(mv, arg.line, arg.col, "trim rect meters")!;
+						if (dm > 0.0) inline_region.meters = dm;
+					}
+				}
+				else if ((v.kind == TUPLE || v.kind == LIST) && v.elems != null && v.elems.len() == 4)
+				{
+					inline_region.kind = mesh::TrimRegionKind.RECT;
+					inline_region.u0 = self.expect_num(v.elems.get_ref(0), arg.line, arg.col, "trim rect u0")!;
+					inline_region.v0 = self.expect_num(v.elems.get_ref(1), arg.line, arg.col, "trim rect v0")!;
+					inline_region.u1 = self.expect_num(v.elems.get_ref(2), arg.line, arg.col, "trim rect u1")!;
+					inline_region.v1 = self.expect_num(v.elems.get_ref(3), arg.line, arg.col, "trim rect v1")!;
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "trim() rect must be (u0, v0, u1, v1) or rect(...)");
+					return EVAL_ERROR~;
+				}
+				has_rect = true;
+			case "strip":
+				if (v.kind == RECORD)
+				{
+					Value* kind_v = trim_rec_find(&v, "_trim_kind");
+					if (kind_v == null || kind_v.kind != STRING
+						|| (kind_v.str != "strip_u" && kind_v.str != "strip_v"))
+					{
+						self.set_error(arg.line, arg.col, "trim() strip must be (v0, v1) or strip(...)");
+						return EVAL_ERROR~;
+					}
+					Value* px_v = trim_rec_find(&v, "px");
+					if (px_v != null && px_v.kind == BOOL && px_v.flag)
+					{
+						self.set_error(arg.line, arg.col, "trim() inline strip=... cannot use px=true without a trim_sheet size");
+						return EVAL_ERROR~;
+					}
+					Value* u0_v = trim_rec_find(&v, "u0");
+					Value* v0_v = trim_rec_find(&v, "v0");
+					Value* u1_v = trim_rec_find(&v, "u1");
+					Value* v1_v = trim_rec_find(&v, "v1");
+					if (u0_v == null || v0_v == null || u1_v == null || v1_v == null)
+					{
+						self.set_error(arg.line, arg.col, "trim() strip descriptor is missing u0/v0/u1/v1 bounds");
+						return EVAL_ERROR~;
+					}
+					inline_region.kind = kind_v.str == "strip_v"
+						? mesh::TrimRegionKind.STRIP_V
+						: mesh::TrimRegionKind.STRIP_U;
+					strip_axis_kind = inline_region.kind;
+					has_strip_axis_override = true;
+					inline_region.u0 = self.expect_num(u0_v, arg.line, arg.col, "trim strip u0")!;
+					inline_region.v0 = self.expect_num(v0_v, arg.line, arg.col, "trim strip v0")!;
+					inline_region.u1 = self.expect_num(u1_v, arg.line, arg.col, "trim strip u1")!;
+					inline_region.v1 = self.expect_num(v1_v, arg.line, arg.col, "trim strip v1")!;
+					Value* pu = trim_rec_find(&v, "pad_u");
+					Value* pv = trim_rec_find(&v, "pad_v");
+					Value* mv = trim_rec_find(&v, "meters");
+					if (pu != null) inline_region.pad_u = math::max(self.expect_num(pu, arg.line, arg.col, "trim strip pad")!, 0.0);
+					if (pv != null) inline_region.pad_v = math::max(self.expect_num(pv, arg.line, arg.col, "trim strip pad")!, 0.0);
+					if (mv != null)
+					{
+						double dm = self.expect_num(mv, arg.line, arg.col, "trim strip meters")!;
+						if (dm > 0.0) inline_region.meters = dm;
+					}
+				}
+				else
+				{
+					Vec2d sp = self.expect_vec2(&v, arg.line, arg.col, "trim strip")!;
+					inline_region.kind = mesh::TrimRegionKind.STRIP_U;
+					inline_region.u0 = 0.0;
+					inline_region.u1 = 1.0;
+					inline_region.v0 = sp.x;
+					inline_region.v1 = sp.y;
+				}
+				has_strip = true;
+			case "pad":
+				pad_override = self.expect_trim_pad(&v, arg.line, arg.col, "trim pad")!;
+				if (pad_override.x < 0.0 || pad_override.y < 0.0)
+				{
+					self.set_error(arg.line, arg.col, "trim() pad must be >= 0");
+					return EVAL_ERROR~;
+				}
+				has_pad_override = true;
+			case "meters":
+				meters_override = self.expect_num(&v, arg.line, arg.col, "trim meters")!;
+				if (meters_override <= 0.0)
+				{
+					self.set_error(arg.line, arg.col, "trim() meters must be > 0");
+					return EVAL_ERROR~;
+				}
+				has_meters_override = true;
+			case "tile":
+				tile = self.expect_num(&v, arg.line, arg.col, "trim tile")!;
+			case "rot":
+			case "rot_deg":
+				rot_deg = self.expect_num(&v, arg.line, arg.col, "trim rot")!;
+			case "flip_u":
+				flip_u = self.expect_bool(&v, arg.line, arg.col, "trim flip_u")!;
+			case "flip_v":
+				flip_v = self.expect_bool(&v, arg.line, arg.col, "trim flip_v")!;
+			case "offset":
+				if (v.kind == NUMBER)
+				{
+					offset = { self.expect_num(&v, arg.line, arg.col, "trim offset")!, 0.0 };
+				}
+				else
+				{
+					offset = self.expect_vec2(&v, arg.line, arg.col, "trim offset")!;
+				}
+			case "align":
+				align = self.expect_num(&v, arg.line, arg.col, "trim align")!;
+			case "align_long_edge":
+				align_long_edge = self.expect_bool(&v, arg.line, arg.col, "trim align_long_edge")!;
+			case "apply_mat":
+				apply_mat = self.expect_bool(&v, arg.line, arg.col, "trim apply_mat")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'trim'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (has_axis_arg)
+	{
+		bool handled_strip_axis = false;
+		if (has_strip && !has_sheet)
+		{
+			Expr ax_expr = *prog.expr(axis_arg.value);
+			if (ax_expr.kind == IDENT && !self.has_bound_ident(ax_expr.name))
+			{
+				if (try sk = parse_trim_strip_axis_string(ax_expr.name))
+				{
+					strip_axis_kind = sk;
+					has_strip_axis_override = true;
+					handled_strip_axis = true;
+				}
+			}
+			else
+			{
+				Value av = self.eval_expr(prog, axis_arg.value)!;
+				defer av.free();
+				if (av.kind == STRING)
+				{
+					if (try sk = parse_trim_strip_axis_string(av.str))
+					{
+						strip_axis_kind = sk;
+						has_strip_axis_override = true;
+						handled_strip_axis = true;
+					}
+				}
+			}
+		}
+		if (!handled_strip_axis)
+		{
+			proj_axis = self.parse_axis_arg(prog, axis_arg.value, axis_arg.line, axis_arg.col)!;
+		}
+	}
+
+	int source_count = (has_sheet ? 1 : 0) + (has_rect ? 1 : 0) + (has_strip ? 1 : 0);
+	if (source_count != 1)
+	{
+		self.set_error(e.line, e.col, "trim() requires either (sheet, region), rect=..., or strip=...");
+		return EVAL_ERROR~;
+	}
+
+	mesh::TrimRegion resolved_region;
+	double sheet_aspect = 1.0;
+	bool assign_mat = false;
+	MatId mat_id = 0;
+
+	if (has_sheet)
+	{
+		if (!has_region_name)
+		{
+			self.set_error(e.line, e.col, "trim(sheet, region) requires a region name string");
+			return EVAL_ERROR~;
+		}
+		mesh::TrimSheet* sheet = sheet_val.trim_sheet;
+		mesh::TrimRegion? found = sheet.find_region(region_name);
+		if (catch found)
+		{
+			self.set_errorf(e.line, e.col, "trim(): trim sheet has no region '%s'", region_name);
+			return EVAL_ERROR~;
+		}
+		if (has_pad_override)
+		{
+			found.pad_u = pad_override.x;
+			found.pad_v = pad_override.y;
+		}
+		if (has_meters_override) found.meters = meters_override;
+		resolved_region = sheet.effective_region(found);
+		sheet_aspect = (sheet.tex_w > 0.0 && sheet.tex_h > 0.0) ? (sheet.tex_w / sheet.tex_h) : 1.0;
+		if (sheet.has_material && apply_mat)
+		{
+			mat_id = self.resolve_trim_sheet_material(sheet);
+			assign_mat = true;
+		}
+	}
+	else
+	{
+		if (has_region_name)
+		{
+			self.set_error(e.line, e.col, "trim() cannot combine a region name with inline rect= or strip=");
+			return EVAL_ERROR~;
+		}
+		if (has_strip && has_strip_axis_override && strip_axis_kind != inline_region.kind)
+		{
+			// Swap the shorthand (start, end) span onto the requested strip orientation.
+			double s0 = inline_region.v0;
+			double s1 = inline_region.v1;
+			inline_region.kind = strip_axis_kind;
+			if (strip_axis_kind == mesh::TrimRegionKind.STRIP_V)
+			{
+				inline_region.u0 = s0;
+				inline_region.u1 = s1;
+				inline_region.v0 = 0.0;
+				inline_region.v1 = 1.0;
+			}
+			else
+			{
+				inline_region.u0 = 0.0;
+				inline_region.u1 = 1.0;
+				inline_region.v0 = s0;
+				inline_region.v1 = s1;
+			}
+		}
+		if (has_pad_override)
+		{
+			inline_region.pad_u = pad_override.x;
+			inline_region.pad_v = pad_override.y;
+		}
+		if (has_meters_override) inline_region.meters = meters_override;
+		resolved_region = inline_region;
+	}
+
+	mesh::TrimMapOpts opts = mesh::default_trim_map_opts(resolved_region);
+	opts.proj = proj;
+	opts.fit = fit;
+	opts.axis = proj_axis;
+	opts.tile = tile;
+	opts.rot_deg = rot_deg;
+	opts.flip_u = flip_u;
+	opts.flip_v = flip_v;
+	opts.offset = offset;
+	opts.align = align;
+	opts.align_long_edge = align_long_edge;
+	opts.sheet_aspect = sheet_aspect;
+
+	FaceSelector* sel_ptr = has_faces ? &faces_sel : null;
+	if (target.kind == GROUP)
+	{
+		if (catch err = apply_group_uv_trim_recursive(target.group, kmath::mat4d_identity(), opts, sel_ptr, assign_mat, mat_id))
+		{
+			if (err == mesh::UV_MISSING)
+			{
+				self.set_error(e.line, e.col, "trim() with proj='existing' requires UVs; run unwrap() or uv_project() first");
+			}
+			else
+			{
+				self.set_error(e.line, e.col, "trim() requires valid region bounds in [0, 1], tile > 0, and finite arguments");
+			}
+			return EVAL_ERROR~;
+		}
+	}
+	else
+	{
+		if (assign_mat)
+		{
+			if (has_faces)
+			{
+				mesh::op_set_faces_material(target.mesh, faces_sel, mat_id);
+			}
+			else
+			{
+				target.mesh.set_material(mat_id);
+			}
+		}
+		if (catch err = mesh::op_uv_trim(target.mesh, opts, sel_ptr))
+		{
+			if (err == mesh::UV_MISSING)
+			{
+				self.set_error(e.line, e.col, "trim() with proj='existing' requires UVs; run unwrap() or uv_project() first");
+			}
+			else
+			{
+				self.set_error(e.line, e.col, "trim() requires valid region bounds in [0, 1], tile > 0, and finite arguments");
+			}
+			return EVAL_ERROR~;
+		}
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn void? apply_group_uv_transform_recursive(
+	SceneGroup* grp,
+	Vec2d scale,
+	Vec2d offset,
+	double rot_deg,
+	bool flip_u,
+	bool flip_v,
+	Vec2d pivot,
+	bool center_pivot,
+	FaceSelector* sel) @local
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				mesh::op_uv_transform(
+					&c.mesh, scale, offset, rot_deg, flip_u, flip_v, pivot, center_pivot, sel
+				)!;
+			case GROUP:
+				if (c.group != null)
+				{
+					apply_group_uv_transform_recursive(
+						c.group, scale, offset, rot_deg, flip_u, flip_v, pivot, center_pivot, sel
+					)!;
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn Value? EvalCtx.eval_op_uv_transform(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Vec2d scale = { 1.0, 1.0 };
+	Vec2d offset = { 0.0, 0.0 };
+	double rot_deg = 0.0;
+	bool flip_u = false;
+	bool flip_v = false;
+	Vec2d pivot = { 0.0, 0.0 };
+	bool center_pivot = false;
+	bool has_faces = false;
+	FaceSelector faces_sel;
+	String[*] pos_names = { "scale", "offset", "rot" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "uv_transform")!;
+		if (key == "faces" || key == "sel")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			has_faces = true;
+			continue;
+		}
+		if (key == "tag" || key == "region")
+		{
+			faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "uv_transform")!;
+			has_faces = true;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "scale":
+				if (v.kind == NUMBER)
+				{
+					double s = self.expect_num(&v, arg.line, arg.col, "uv_transform scale")!;
+					scale = { s, s };
+				}
+				else
+				{
+					scale = self.expect_vec2(&v, arg.line, arg.col, "uv_transform scale")!;
+				}
+			case "offset":
+				if (v.kind == NUMBER)
+				{
+					offset = { self.expect_num(&v, arg.line, arg.col, "uv_transform offset")!, 0.0 };
+				}
+				else
+				{
+					offset = self.expect_vec2(&v, arg.line, arg.col, "uv_transform offset")!;
+				}
+			case "rot":
+			case "rot_deg":
+				rot_deg = self.expect_num(&v, arg.line, arg.col, "uv_transform rot")!;
+			case "flip_u":
+				flip_u = self.expect_bool(&v, arg.line, arg.col, "uv_transform flip_u")!;
+			case "flip_v":
+				flip_v = self.expect_bool(&v, arg.line, arg.col, "uv_transform flip_v")!;
+			case "pivot":
+				pivot = self.expect_vec2(&v, arg.line, arg.col, "uv_transform pivot")!;
+			case "center":
+			case "center_pivot":
+				center_pivot = self.expect_bool(&v, arg.line, arg.col, "uv_transform center")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'uv_transform'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	FaceSelector* sel_ptr = has_faces ? &faces_sel : null;
+	if (target.kind == GROUP)
+	{
+		if (catch err = apply_group_uv_transform_recursive(
+			target.group, scale, offset, rot_deg, flip_u, flip_v, pivot, center_pivot, sel_ptr))
+		{
+			if (err == mesh::UV_MISSING)
+			{
+				self.set_error(e.line, e.col, "uv_transform() requires UVs; run unwrap() or uv_project() first");
+			}
+			else
+			{
+				self.set_error(e.line, e.col, "uv_transform() requires finite scale, offset, rot, and pivot");
+			}
+			return EVAL_ERROR~;
+		}
+	}
+	else if (catch err = mesh::op_uv_transform(
+		target.mesh, scale, offset, rot_deg, flip_u, flip_v, pivot, center_pivot, sel_ptr))
+	{
+		if (err == mesh::UV_MISSING)
+		{
+			self.set_error(e.line, e.col, "uv_transform() requires UVs; run unwrap() or uv_project() first");
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "uv_transform() requires finite scale, offset, rot, and pivot");
+		}
+		return EVAL_ERROR~;
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn void? apply_group_tint_recursive(
+	SceneGroup* grp,
+	Vec4f srgb_color,
+	double strength,
+	mesh::TintBlend blend,
+	bool sharp,
+	FaceSelector* sel) @local
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				mesh::op_tint(&c.mesh, srgb_color, strength, blend, sharp, sel)!;
+			case GROUP:
+				if (c.group != null)
+				{
+					apply_group_tint_recursive(c.group, srgb_color, strength, blend, sharp, sel)!;
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn Value? EvalCtx.eval_op_tint(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	bool has_color = false;
+	Vec4f srgb_color = { 1.0f, 1.0f, 1.0f, 1.0f };
+	double strength = 1.0;
+	mesh::TintBlend blend = mesh::TintBlend.MUL;
+	bool sharp = true;
+	bool has_faces = false;
+	FaceSelector faces_sel;
+	String[*] pos_names = { "color", "strength", "blend" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "tint")!;
+		switch (key)
+		{
+			case "blend":
+				blend = self.parse_tint_blend_arg(prog, arg.value, arg.line, arg.col, "tint")!;
+				continue;
+			case "faces":
+			case "sel":
+				faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+				has_faces = true;
+				continue;
+			case "tag":
+			case "region":
+				faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "tint")!;
+				has_faces = true;
+				continue;
+			default:
+				break;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "color":
+				srgb_color = self.expect_color(&v, arg.line, arg.col, "tint color")!;
+				has_color = true;
+			case "strength":
+				strength = self.expect_num(&v, arg.line, arg.col, "tint strength")!;
+			case "sharp":
+				sharp = self.expect_bool(&v, arg.line, arg.col, "tint sharp")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'tint'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_color)
+	{
+		self.set_error(e.line, e.col, "tint() requires a color argument");
+		return EVAL_ERROR~;
+	}
+
+	FaceSelector* sel_ptr = has_faces ? &faces_sel : null;
+	if (target.kind == GROUP)
+	{
+		if (catch apply_group_tint_recursive(target.group, srgb_color, strength, blend, sharp, sel_ptr))
+		{
+			self.set_error(e.line, e.col, "tint() requires finite color channels and strength >= 0");
+			return EVAL_ERROR~;
+		}
+	}
+	else if (catch mesh::op_tint(target.mesh, srgb_color, strength, blend, sharp, sel_ptr))
+	{
+		self.set_error(e.line, e.col, "tint() requires finite color channels and strength >= 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn void? apply_group_vcolor_jitter_recursive(
+	SceneGroup* grp,
+	Mat4d parent_xform,
+	double val,
+	double hue,
+	double sat,
+	uint seed,
+	mesh::VColorGroupBy by,
+	bool sharp,
+	FaceSelector* sel) @local
+{
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (by == mesh::VColorGroupBy.PART && !c.mesh.is_empty())
+				{
+					Vec3d centroid = cur_xform.mul_point(c.mesh.aabb().center());
+					mesh::op_vcolor_jitter(&c.mesh, val, hue, sat, seed, by, sharp, sel, &centroid)!;
+				}
+				else
+				{
+					mesh::op_vcolor_jitter(&c.mesh, val, hue, sat, seed, by, sharp, sel, null)!;
+				}
+			case GROUP:
+				if (c.group != null)
+				{
+					apply_group_vcolor_jitter_recursive(
+						c.group, cur_xform, val, hue, sat, seed, by, sharp, sel
+					)!;
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn Value? EvalCtx.eval_op_vcolor_jitter(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	double val = 0.12;
+	double hue = 0.0;
+	double sat = 0.0;
+	long seed_val = 0;
+	mesh::VColorGroupBy by = mesh::VColorGroupBy.ISLAND;
+	bool sharp = true;
+	bool has_faces = false;
+	FaceSelector faces_sel;
+	String[*] pos_names = { "val", "hue", "sat", "seed" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "vcolor_jitter")!;
+		switch (key)
+		{
+			case "by":
+				by = self.parse_vcolor_group_by_arg(prog, arg.value, arg.line, arg.col)!;
+				continue;
+			case "faces":
+			case "sel":
+				faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+				has_faces = true;
+				continue;
+			case "tag":
+			case "region":
+				faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "vcolor_jitter")!;
+				has_faces = true;
+				continue;
+			default:
+				break;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "val":
+				val = self.expect_num(&v, arg.line, arg.col, "vcolor_jitter val")!;
+			case "hue":
+				hue = self.expect_num(&v, arg.line, arg.col, "vcolor_jitter hue")!;
+			case "sat":
+				sat = self.expect_num(&v, arg.line, arg.col, "vcolor_jitter sat")!;
+			case "seed":
+				seed_val = self.expect_long(&v, arg.line, arg.col, "vcolor_jitter seed")!;
+			case "sharp":
+				sharp = self.expect_bool(&v, arg.line, arg.col, "vcolor_jitter sharp")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'vcolor_jitter'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	uint seed = (uint)((ulong)seed_val ^ ((ulong)seed_val >> 32));
+	FaceSelector* sel_ptr = has_faces ? &faces_sel : null;
+	if (target.kind == GROUP)
+	{
+		if (catch apply_group_vcolor_jitter_recursive(
+			target.group, kmath::mat4d_identity(), val, hue, sat, seed, by, sharp, sel_ptr))
+		{
+			self.set_error(e.line, e.col, "vcolor_jitter() requires val in [0, 1), hue in [0, 1], and sat in [0, 1]");
+			return EVAL_ERROR~;
+		}
+	}
+	else if (catch mesh::op_vcolor_jitter(target.mesh, val, hue, sat, seed, by, sharp, sel_ptr, null))
+	{
+		self.set_error(e.line, e.col, "vcolor_jitter() requires val in [0, 1), hue in [0, 1], and sat in [0, 1]");
+		return EVAL_ERROR~;
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn void? apply_group_vcolor_ao_recursive(
+	SceneGroup* grp,
+	double strength,
+	double radius,
+	int blur,
+	FaceSelector* sel) @local
+{
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				mesh::op_vcolor_ao(&c.mesh, strength, radius, blur, sel)!;
+			case GROUP:
+				if (c.group != null)
+				{
+					apply_group_vcolor_ao_recursive(c.group, strength, radius, blur, sel)!;
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn Value? EvalCtx.eval_op_vcolor_ao(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	double strength = 0.45;
+	double radius = 0.35;
+	int blur = 1;
+	bool has_faces = false;
+	FaceSelector faces_sel;
+	String[*] pos_names = { "strength", "radius", "blur" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "vcolor_ao")!;
+		if (key == "faces" || key == "sel")
+		{
+			faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+			has_faces = true;
+			continue;
+		}
+		if (key == "tag" || key == "region")
+		{
+			faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "vcolor_ao")!;
+			has_faces = true;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "strength":
+				strength = self.expect_num(&v, arg.line, arg.col, "vcolor_ao strength")!;
+			case "radius":
+				radius = self.expect_num(&v, arg.line, arg.col, "vcolor_ao radius")!;
+			case "blur":
+				blur = self.expect_int(&v, arg.line, arg.col, "vcolor_ao blur")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'vcolor_ao'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	FaceSelector* sel_ptr = has_faces ? &faces_sel : null;
+	if (target.kind == GROUP)
+	{
+		if (catch apply_group_vcolor_ao_recursive(target.group, strength, radius, blur, sel_ptr))
+		{
+			self.set_error(e.line, e.col, "vcolor_ao() requires finite strength >= 0, radius > 0, and blur >= 0");
+			return EVAL_ERROR~;
+		}
+	}
+	else if (catch mesh::op_vcolor_ao(target.mesh, strength, radius, blur, sel_ptr))
+	{
+		self.set_error(e.line, e.col, "vcolor_ao() requires finite strength >= 0, radius > 0, and blur >= 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
+}
+
+fn void collect_group_mesh_bounds(SceneGroup* grp, Mat4d parent_xform, Aabb3d* out_box) @local
+{
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.is_empty()) continue;
+				foreach (p : c.mesh.verts)
+				{
+					out_box.expand(cur_xform.mul_point(p));
+				}
+			case GROUP:
+				if (c.group != null) collect_group_mesh_bounds(c.group, cur_xform, out_box);
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn void? apply_group_vcolor_grad_recursive(
+	SceneGroup* grp,
+	Mat4d parent_xform,
+	Vec4f from_srgb,
+	Vec4f to_srgb,
+	Axis axis,
+	double lo,
+	double hi,
+	double strength,
+	mesh::TintBlend blend,
+	FaceSelector* sel,
+	Vec3d* world_min,
+	Vec3d* world_max) @local
+{
+	Mat4d cur_xform = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.is_empty()) continue;
+				mesh::op_vcolor_grad(
+					&c.mesh, from_srgb, to_srgb, axis, lo, hi, strength, blend, sel,
+					world_min, world_max, &cur_xform
+				)!;
+			case GROUP:
+				if (c.group != null)
+				{
+					apply_group_vcolor_grad_recursive(
+						c.group, cur_xform, from_srgb, to_srgb, axis, lo, hi, strength, blend, sel,
+						world_min, world_max
+					)!;
+				}
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn Value? EvalCtx.eval_op_vcolor_grad(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	bool has_from = false;
+	bool has_to = false;
+	Vec4f from_srgb = { 0.0f, 0.0f, 0.0f, 1.0f };
+	Vec4f to_srgb = { 1.0f, 1.0f, 1.0f, 1.0f };
+	Axis axis = Axis.Y;
+	double lo = 0.0;
+	double hi = 1.0;
+	double strength = 1.0;
+	mesh::TintBlend blend = mesh::TintBlend.MUL;
+	bool has_faces = false;
+	FaceSelector faces_sel;
+	String[*] pos_names = { "bottom", "top", "axis" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "vcolor_grad")!;
+		switch (key)
+		{
+			case "axis":
+				axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+				continue;
+			case "blend":
+				blend = self.parse_tint_blend_arg(prog, arg.value, arg.line, arg.col, "vcolor_grad")!;
+				continue;
+			case "faces":
+			case "sel":
+				faces_sel = self.parse_face_selector_arg(prog, arg.value, arg.line, arg.col)!;
+				has_faces = true;
+				continue;
+			case "tag":
+			case "region":
+				faces_sel = self.parse_region_selector_arg(prog, arg.value, arg.line, arg.col, "vcolor_grad")!;
+				has_faces = true;
+				continue;
+			default:
+				break;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "bottom":
+			case "from":
+				from_srgb = self.expect_color(&v, arg.line, arg.col, "vcolor_grad bottom")!;
+				has_from = true;
+			case "top":
+			case "to":
+				to_srgb = self.expect_color(&v, arg.line, arg.col, "vcolor_grad top")!;
+				has_to = true;
+			case "lo":
+				lo = self.expect_num(&v, arg.line, arg.col, "vcolor_grad lo")!;
+			case "hi":
+				hi = self.expect_num(&v, arg.line, arg.col, "vcolor_grad hi")!;
+			case "strength":
+				strength = self.expect_num(&v, arg.line, arg.col, "vcolor_grad strength")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'vcolor_grad'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_from || !has_to)
+	{
+		self.set_error(e.line, e.col, "vcolor_grad() requires bottom (from) and top (to) colors");
+		return EVAL_ERROR~;
+	}
+
+	FaceSelector* sel_ptr = has_faces ? &faces_sel : null;
+	if (target.kind == GROUP)
+	{
+		Aabb3d box;
+		collect_group_mesh_bounds(target.group, kmath::mat4d_identity(), &box);
+		if (box.valid)
+		{
+			if (catch apply_group_vcolor_grad_recursive(
+				target.group, kmath::mat4d_identity(), from_srgb, to_srgb, axis, lo, hi, strength, blend, sel_ptr,
+				&box.min, &box.max))
+			{
+				self.set_error(e.line, e.col, "vcolor_grad() requires finite colors, lo/hi, and strength >= 0");
+				return EVAL_ERROR~;
+			}
+		}
+	}
+	else if (catch mesh::op_vcolor_grad(
+		target.mesh, from_srgb, to_srgb, axis, lo, hi, strength, blend, sel_ptr, null, null, null))
+	{
+		self.set_error(e.line, e.col, "vcolor_grad() requires finite colors, lo/hi, and strength >= 0");
+		return EVAL_ERROR~;
+	}
+
+	Value out = *target;
+	*target = {};
+	return out;
 }
 
 

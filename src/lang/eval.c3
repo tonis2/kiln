@@ -63,6 +63,7 @@ enum ValueKind : char
 	LIGHT,
 	CAMERA,
 	SOCKET,
+	TRIM_SHEET,
 }
 
 <* One named entry inside a `RECORD` runtime value. *>
@@ -145,6 +146,8 @@ struct Value
 		mesh::SceneCamera* camera;
 		<* Owned attachment socket node when `kind == SOCKET`. *>
 		mesh::SceneSocket* socket;
+		<* Owned trim-sheet definition when `kind == TRIM_SHEET`. *>
+		mesh::TrimSheet* trim_sheet;
 	}
 }
 
@@ -498,6 +501,55 @@ fn Value val_socket(mesh::SceneSocket sock, Allocator allocator) @private
 	};
 }
 
+fn Value val_trim_sheet(mesh::TrimSheet sheet, Allocator allocator) @private
+{
+	mesh::TrimSheet* sp = alloc::new(allocator, mesh::TrimSheet);
+	if (sheet.allocator == allocator)
+	{
+		*sp = sheet;
+	}
+	else
+	{
+		*sp = sheet.clone(allocator);
+		sheet.free();
+	}
+	return {
+		.kind = TRIM_SHEET,
+		.allocator = allocator,
+		.trim_sheet = sp,
+	};
+}
+
+fn Value val_trim_region_record(mesh::TrimSheet* sheet, mesh::TrimRegion r, Allocator allocator) @private
+{
+	String kind_str;
+	switch (r.kind)
+	{
+		case STRIP_U: kind_str = "strip_u";
+		case STRIP_V: kind_str = "strip_v";
+		case RECT:    kind_str = "rect";
+	}
+	double eff_pad_u = r.pad_u >= 0.0
+		? r.pad_u
+		: ((sheet.tex_w > 0.0 && sheet.pad_px > 0.0) ? sheet.pad_px / sheet.tex_w : 0.0);
+	double eff_pad_v = r.pad_v >= 0.0
+		? r.pad_v
+		: ((sheet.tex_h > 0.0 && sheet.pad_px > 0.0) ? sheet.pad_px / sheet.tex_h : 0.0);
+	double eff_meters = r.meters > 0.0 ? r.meters : (sheet.meters > 0.0 ? sheet.meters : 1.0);
+
+	Value rec = val_record(allocator, 9);
+	rec.fields.push({ .key = dup_owned_str("name", allocator),   .val = val_str(r.name, allocator) });
+	rec.fields.push({ .key = dup_owned_str("kind", allocator),   .val = val_str(kind_str, allocator) });
+	rec.fields.push({ .key = dup_owned_str("u0", allocator),     .val = val_num(r.u0) });
+	rec.fields.push({ .key = dup_owned_str("v0", allocator),     .val = val_num(r.v0) });
+	rec.fields.push({ .key = dup_owned_str("u1", allocator),     .val = val_num(r.u1) });
+	rec.fields.push({ .key = dup_owned_str("v1", allocator),     .val = val_num(r.v1) });
+	rec.fields.push({ .key = dup_owned_str("pad_u", allocator),  .val = val_num(eff_pad_u) });
+	rec.fields.push({ .key = dup_owned_str("pad_v", allocator),  .val = val_num(eff_pad_v) });
+	rec.fields.push({ .key = dup_owned_str("meters", allocator), .val = val_num(eff_meters) });
+	return rec;
+}
+
 fn Value val_vec3_tuple(Vec3d v, Allocator allocator) @private
 {
 	Value tup = val_seq(TUPLE, allocator, 3);
@@ -613,6 +665,12 @@ fn void Value.free(&self)
 				self.socket.free();
 				alloc::free(self.allocator, self.socket);
 			}
+		case TRIM_SHEET:
+			if (self.trim_sheet != null)
+			{
+				self.trim_sheet.free();
+				alloc::free(self.allocator, self.trim_sheet);
+			}
 	}
 	*self = {};
 }
@@ -691,6 +749,8 @@ fn Value Value.clone(&self, Allocator allocator)
 			return val_camera(self.camera.clone(allocator), allocator);
 		case SOCKET:
 			return val_socket(self.socket.clone(allocator), allocator);
+		case TRIM_SHEET:
+			return val_trim_sheet(self.trim_sheet.clone(allocator), allocator);
 	}
 }
 
@@ -717,6 +777,7 @@ fn bool value_is_truthy(Value* v) @local
 		case LIGHT:             return true;
 		case CAMERA:            return true;
 		case SOCKET:            return true;
+		case TRIM_SHEET:        return true;
 	}
 }
 
@@ -949,6 +1010,43 @@ fn bool value_equals(Value* a, Value* b) @local
 			{
 				mesh::ExtraEntry eb = sb.extras.entries[i];
 				if (ea.key != eb.key || ea.json_val != eb.json_val) return false;
+			}
+			return true;
+		case TRIM_SHEET:
+			if (a.trim_sheet == null || b.trim_sheet == null) return a.trim_sheet == b.trim_sheet;
+			mesh::TrimSheet* ta = a.trim_sheet;
+			mesh::TrimSheet* tb = b.trim_sheet;
+			if (ta.has_material != tb.has_material
+				|| ta.tex_w != tb.tex_w
+				|| ta.tex_h != tb.tex_h
+				|| ta.meters != tb.meters
+				|| ta.pad_px != tb.pad_px
+				|| ta.grid_cols != tb.grid_cols
+				|| ta.grid_rows != tb.grid_rows
+				|| ta.regions.len() != tb.regions.len())
+			{
+				return false;
+			}
+			if (ta.has_material
+				&& (ta.material.name != tb.material.name || !material_props_equal(ta.material, tb.material)))
+			{
+				return false;
+			}
+			foreach (i, ra : ta.regions)
+			{
+				mesh::TrimRegion rb = tb.regions[i];
+				if (ra.name != rb.name
+					|| ra.kind != rb.kind
+					|| ra.u0 != rb.u0
+					|| ra.v0 != rb.v0
+					|| ra.u1 != rb.u1
+					|| ra.v1 != rb.v1
+					|| ra.pad_u != rb.pad_u
+					|| ra.pad_v != rb.pad_v
+					|| ra.meters != rb.meters)
+				{
+					return false;
+				}
 			}
 			return true;
 	}
@@ -2388,6 +2486,27 @@ fn Value? EvalCtx.eval_index(&self, Program* prog, Expr e)
 		return EVAL_ERROR~;
 	}
 
+	if (target.kind == TRIM_SHEET)
+	{
+		if (idx_val.kind != STRING)
+		{
+			self.set_error(e.line, e.col, "TrimSheet index must be a region name string");
+			return EVAL_ERROR~;
+		}
+		if (target.trim_sheet == null)
+		{
+			self.set_errorf(e.line, e.col, "TrimSheet has no region '%s'", idx_val.str);
+			return EVAL_ERROR~;
+		}
+		mesh::TrimRegion? found = target.trim_sheet.find_region(idx_val.str);
+		if (catch found)
+		{
+			self.set_errorf(e.line, e.col, "TrimSheet has no region '%s'", idx_val.str);
+			return EVAL_ERROR~;
+		}
+		return val_trim_region_record(target.trim_sheet, found, self.ev.allocator);
+	}
+
 	long idx = self.expect_long(&idx_val, e.line, e.col, "Index")!;
 
 	if (target.kind == LIST || target.kind == TUPLE)
@@ -2414,7 +2533,7 @@ fn Value? EvalCtx.eval_index(&self, Program* prog, Expr e)
 		return val_str(target.str[(sz)idx : 1], self.ev.allocator);
 	}
 
-	self.set_error(e.line, e.col, "Indexing requires a list, tuple, or string");
+	self.set_error(e.line, e.col, "Indexing requires a list, tuple, string, record, or trim sheet");
 	return EVAL_ERROR~;
 }
 
@@ -2512,6 +2631,44 @@ fn Value? EvalCtx.eval_field(&self, Program* prog, Expr e)
 		}
 		self.set_errorf(e.line, e.col, "Record has no field '%s'", field);
 		return EVAL_ERROR~;
+	}
+
+	if (target.kind == TRIM_SHEET)
+	{
+		mesh::TrimSheet* sheet = target.trim_sheet;
+		if (sheet == null)
+		{
+			self.set_errorf(e.line, e.col, "TrimSheet has no field '%s'", field);
+			return EVAL_ERROR~;
+		}
+		switch (field)
+		{
+			case "material":
+				return sheet.has_material ? val_mat(sheet.material, self.ev.allocator) : val_none();
+			case "regions":
+				Value list = val_seq(LIST, self.ev.allocator, sheet.regions.len());
+				foreach (r : sheet.regions) list.elems.push(val_str(r.name, self.ev.allocator));
+				return list;
+			case "size":
+				Value tup = val_seq(TUPLE, self.ev.allocator, 2);
+				tup.elems.push(val_num(sheet.tex_w));
+				tup.elems.push(val_num(sheet.tex_h));
+				return tup;
+			case "meters":
+				return val_num(sheet.meters);
+			case "grid":
+				Value tup = val_seq(TUPLE, self.ev.allocator, 2);
+				tup.elems.push(val_num((double)sheet.grid_cols));
+				tup.elems.push(val_num((double)sheet.grid_rows));
+				return tup;
+			default:
+				if (try r = sheet.find_region(field))
+				{
+					return val_trim_region_record(sheet, r, self.ev.allocator);
+				}
+				self.set_errorf(e.line, e.col, "TrimSheet has no field or region '%s'", field);
+				return EVAL_ERROR~;
+		}
 	}
 
 	if (target.kind == MATERIAL)
@@ -3315,8 +3472,14 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "displace":
 		case "unwrap":
 		case "uv_project":
+		case "uv_transform":
 		case "uv_jitter":
 		case "uv_weight":
+		case "trim":
+		case "tint":
+		case "vcolor_jitter":
+		case "vcolor_ao":
+		case "vcolor_grad":
 		case "crease":
 		case "carve_curve":
 		case "paint_vcolor":
@@ -3354,6 +3517,38 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "shape_ring":
 		case "ffd":
 			return self.eval_mesh_op_builtin(prog, e, args, piped);
+
+		case "trim_sheet":
+			if (piped != null)
+			{
+				self.set_error(e.line, e.col, "'trim_sheet' cannot be used as a pipe stage");
+				return EVAL_ERROR~;
+			}
+			return self.eval_trim_sheet(prog, e, args);
+
+		case "strip":
+			if (piped != null)
+			{
+				self.set_error(e.line, e.col, "'strip' cannot be used as a pipe stage");
+				return EVAL_ERROR~;
+			}
+			return self.eval_trim_region_desc(prog, e, args, mesh::TrimRegionKind.STRIP_U);
+
+		case "rect":
+			if (piped != null)
+			{
+				self.set_error(e.line, e.col, "'rect' cannot be used as a pipe stage");
+				return EVAL_ERROR~;
+			}
+			return self.eval_trim_region_desc(prog, e, args, mesh::TrimRegionKind.RECT);
+
+		case "cell":
+			if (piped != null)
+			{
+				self.set_error(e.line, e.col, "'cell' cannot be used as a pipe stage");
+				return EVAL_ERROR~;
+			}
+			return self.eval_trim_cell_desc(prog, e, args);
 
 		case "bake_from":
 		case "bake_transfer":
@@ -3794,10 +3989,11 @@ fn Value? EvalCtx.eval_len_value(&self, Value* v, sz line, sz col)
 		case LIST:
 		case TUPLE:     return val_num((double)v.elems.len());
 		case STRING:    return val_num((double)v.str.len);
-		case RECORD:    return val_num((double)(v.fields != null ? v.fields.len() : 0));
-		case INSTANCES: return val_num((double)(v.inst_set != null ? v.inst_set.transforms.len() : 0));
+		case RECORD:     return val_num((double)(v.fields != null ? v.fields.len() : 0));
+		case INSTANCES:  return val_num((double)(v.inst_set != null ? v.inst_set.transforms.len() : 0));
+		case TRIM_SHEET: return val_num((double)(v.trim_sheet != null ? v.trim_sheet.regions.len() : 0));
 		default:
-			self.set_error(line, col, "len() requires a list, tuple, string, record, or instance set");
+			self.set_error(line, col, "len() requires a list, tuple, string, record, instance set, or trim sheet");
 			return EVAL_ERROR~;
 	}
 }

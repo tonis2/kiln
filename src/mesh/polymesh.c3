@@ -317,6 +317,22 @@ fn String NodeExtras.to_json(&self, Allocator allocator)
 	return out.copy_str(allocator);
 }
 
+<* Semantics of per-vertex color data stored in `vcolors` / `colors`. *>
+enum VColorMode : char
+{
+	MASK,
+	TINT,
+}
+
+<*
+ Return the neutral identity color for `self` (`{ 0, 0, 0, 1 }` for `MASK`, `{ 1, 1, 1, 1 }` for `TINT`).
+
+ @param self : "Vertex color mode"
+
+ @return "Neutral RGBA linear vertex color"
+*>
+fn Vec4f VColorMode.neutral(self) @inline => self == TINT ? (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f } : (Vec4f){ 0.0f, 0.0f, 0.0f, 1.0f };
+
 <*
  Double-precision n-gon mesh. Owns its lists through `allocator`.
 *>
@@ -329,6 +345,8 @@ struct PolyMesh
 	List {Vec2f} uvs;            // optional per-corner UVs (empty or matches `face_verts.len()`)
 	<* Optional per-vertex RGBA linear colors (empty or matches `verts.len()`). *>
 	List {Vec4f} vcolors;
+	<* Semantics of `vcolors` (`MASK` default for `paint_vcolor`, `TINT` for albedo multipliers). *>
+	VColorMode vcolor_mode;
 	<* True when `uvs` were auto-generated (primitives/builders/backfill) rather than explicit unwrap/import. *>
 	bool uvs_auto;
 	bool smooth_shading;         // false = flat face normals, true = angle-weighted smooth normals
@@ -363,6 +381,7 @@ struct TriMesh
 	List {Vec3f} normals;        // unit vertex normals
 	List {Vec2f} uvs;            // optional vertex UVs (empty if source had no UVs)
 	List {Vec4f} colors;         // optional per-vertex RGBA linear colors (empty if source had no vcolors)
+	VColorMode color_mode;       // semantics of `colors` (`MASK` or `TINT`)
 	List {Vec4f} tangents;       // optional vertex tangents { tx, ty, tz, sign } populated by compute_tangents
 	List {uint} indices;         // triangle indices (`3 * tri_count`)
 	List {MatId} tri_materials;  // material id per triangle (`tri_count`)
@@ -439,6 +458,7 @@ fn void PolyMesh.copy_meta_from(&self, PolyMesh* src)
 {
 	if (self == src) return;
 	self.uvs_auto = src.uvs_auto;
+	self.vcolor_mode = src.vcolor_mode;
 	self.smooth_shading = src.smooth_shading;
 	self.smooth_angle_deg = src.smooth_angle_deg;
 	self.pivot = src.pivot;
@@ -520,6 +540,7 @@ fn void PolyMesh.clear(&self)
 	self.faces.clear();
 	self.uvs.clear();
 	self.vcolors.clear();
+	self.vcolor_mode = MASK;
 	self.uvs_auto = false;
 	self.edge_creases.clear();
 }
@@ -1292,18 +1313,25 @@ fn void prepare_append_vcolors(
 	if (dst_empty)
 	{
 		if (dst.vcolors.len() > 0) dst.vcolors.clear();
+		dst.vcolor_mode = src_has ? src.vcolor_mode : MASK;
 		*out_emit_vcolor = src_has;
 		*out_copy_src_vcolor = src_has;
 		return;
 	}
 	if (!dst_has && src_has)
 	{
+		dst.vcolor_mode = src.vcolor_mode;
+		Vec4f fill = src.vcolor_mode.neutral();
 		dst.vcolors.clear();
 		dst.vcolors.reserve(dst.verts.len() + src.verts.len());
-		for (sz i = 0; i < dst.verts.len(); i++) dst.vcolors.push({ 0.0f, 0.0f, 0.0f, 1.0f });
+		for (sz i = 0; i < dst.verts.len(); i++) dst.vcolors.push(fill);
 		*out_emit_vcolor = true;
 		*out_copy_src_vcolor = true;
 		return;
+	}
+	if (dst_has && src_has && (dst.vcolor_mode == TINT || src.vcolor_mode == TINT))
+	{
+		dst.vcolor_mode = TINT;
 	}
 	*out_emit_vcolor = dst_has;
 	*out_copy_src_vcolor = dst_has && src_has;
@@ -1344,7 +1372,8 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 		}
 		else
 		{
-			for (sz i = 0; i < other.verts.len(); i++) self.vcolors.push({ 0.0f, 0.0f, 0.0f, 1.0f });
+			Vec4f fill = self.vcolor_mode.neutral();
+			for (sz i = 0; i < other.verts.len(); i++) self.vcolors.push(fill);
 		}
 	}
 	foreach (f : other.faces)
@@ -1610,6 +1639,7 @@ fn TriMesh TriMesh.clone(&self, Allocator allocator)
 	copy.normals.push_all(self.normals.array_view());
 	copy.uvs.push_all(self.uvs.array_view());
 	copy.colors.push_all(self.colors.array_view());
+	copy.color_mode = self.color_mode;
 	copy.tangents.push_all(self.tangents.array_view());
 	copy.indices.push_all(self.indices.array_view());
 	copy.tri_materials.push_all(self.tri_materials.array_view());
@@ -1724,6 +1754,7 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 {
 	TriMesh out;
 	out.init(allocator);
+	out.color_mode = self.vcolor_mode;
 	if (self.faces.len() == 0 || self.verts.len() == 0) return out;
 
 	bool has_uvs = self.uvs.len() == self.face_verts.len() && self.uvs.len() > 0;

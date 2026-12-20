@@ -53,7 +53,7 @@ body = import_mesh("artist_base.obj", scale=1.0, center=true, ground=true) | tra
 | `instance(target, pos=(0,0,0), rot=(0,0,0), scale=1, color=...)` | Single GPU-instanced placement sharing `target`'s prototype mesh |
 | `merge(a, b, ...)` | Combine meshes or lists of meshes into one `PolyMesh`, preserving/backfilling metric UVs (`empty()` is the identity; rejects instanced sets) |
 
-> **Group propagation**: `mat(...)`, `color(...)`, `tag(...)`/`region(...)`, `uv_project(...)`, `uv_jitter(...)`, `collider(...)`, `paint_vcolor(...)`, and `against(...)` work directly on `group(...)` (and recursively on nested groups), letting you style, UV-project, tag, vertex-paint, collide, or wall-snap whole assemblies in one pipe stage.
+> **Group propagation**: `mat(...)`, `color(...)`, `tag(...)`/`region(...)`, `uv_project(...)`, `uv_transform(...)`, `uv_jitter(...)`, `trim(...)`, `collider(...)`, `paint_vcolor(...)`, `tint(...)`, `vcolor_jitter(...)`, `vcolor_ao(...)`, `vcolor_grad(...)`, and `against(...)` work directly on `group(...)` (and recursively on nested groups), letting you style, UV-project, trim-map, tag, vertex-paint/tint, collide, or wall-snap whole assemblies in one pipe stage.
 
 ### GPU Instancing (`EXT_mesh_gpu_instancing`)
 
@@ -132,8 +132,41 @@ branch = skin_tree([
 | `mat(name, faces=...)` / `color(hex, faces=...)` | Whole-mesh or per-face material assignment (also propagates recursively on `group`) |
 | `carve_curve(path, width=2, depth=0, falloff=1.5, flatten=true, target_y=, bank=0)` | Carve or grade a road/channel path into a `heightfield()` or terrain mesh with smooth shoulder `falloff`, optional `flatten`/`target_y`, and `bank` |
 | `paint_vcolor(channel="r\|g\|b\|a\|rgba", by="slope\|height\|curve\|noise\|tag\|ao\|constant", blend="replace\|max\|add\|mul", strength=1, invert=false, blur=0, min_deg, max_deg, min_y, max_y, path, width, falloff, curve_3d, freq, octaves, seed, lo, hi, tag, radius, value, color, faces=)` | Paint per-vertex `COLOR_0` weights or RGBA colors procedurally on meshes or groups (pairs with `overlay(..., mask="vcolor.r\|g\|b\|a")`) |
-| `uv_project(mode="box\|planar\|cylindrical\|slope", scale=1, axis=y, flip_v=false, offset=(0,0))` | Parametric UV projection; `mode="slope"` keeps `U` horizontal across sloped faces and runs `V` strictly down-slope |
-| `uv_jitter(offset=1.0, rot=0.0, seed=0, rot_step=0.0, scale=0.0, flip=false, flip_u=false, flip_v=false, faces=all)` | Deterministically offset, rotate (continuous `rot` or snapped `rot_step`), scale (`1±scale`), and flip each connected mesh island's UVs around its UV centroid so tileable materials vary organically across modular cobbles, stone blocks, or planks in one draw call |
+| `tint(color, strength=1, blend="mul\|replace\|add\|mix", sharp=true, faces=, tag=)` | Apply an sRGB tint in linear space to `TINT`-mode per-vertex `COLOR_0` (splits shared vertices along selection boundaries when `sharp=true`) |
+| `vcolor_jitter(val=0.12, hue=0, sat=0, seed=0, by="island\|face\|part", sharp=true, faces=, tag=)` | Deterministic per-island, per-face, or per-part darkening/hue variation in `TINT` mode (uses group-transformed centroids for `by="part"` inside groups) |
+| `vcolor_ao(strength=0.45, radius=0.35, blur=1, faces=, tag=)` | Multiply `TINT`-mode vertex colors by baked 2-ring concavity ambient occlusion |
+| `vcolor_grad(bottom, top, axis=y, lo=0, hi=1, strength=1, blend="mul", faces=, tag=)` | Axis-aligned linear-space gradient across `TINT`-mode vertex colors (`from=`/`to=` aliases; flows seamlessly across `group(...)` bounds) |
+| `uv_project(mode="box\|planar\|cylindrical\|slope", scale=1\|(su,sv), axis=y, rot=0, flip_u=false, flip_v=false, offset=(0,0), faces=, tag=)` | Parametric UV projection; `mode="slope"` keeps `U` horizontal across sloped faces and runs `V` strictly down-slope |
+| `uv_transform(scale=1\|(su,sv), offset=(0,0), rot=0, flip_u=false, flip_v=false, pivot=(0,0), center=false, faces=, tag=)` | Transform existing per-corner UVs in place around `pivot` (or active mean UV when `center=true`) |
+| `uv_jitter(offset=1\|(du,dv), rot=0, seed=0, rot_step=0, scale=0, flip=false, flip_u=false, flip_v=false, faces=, tag=)` | Deterministically offset (`(1, 0)` keeps horizontal strips safe from V-bleed), rotate (`rot` or snapped `rot_step`), scale (`1±scale`), and flip each connected mesh island's UVs around its UV centroid |
+| `trim_sheet(material=none, regions={}, size=(0,0), meters=1, pad=0, grid=(0,0), units="uv")` / `trim(sheet, "region", faces=, tag=, proj="auto", fit="auto", axis=y, tile=1, rot=0, flip_u=false, flip_v=false, offset=(0,0), align=0.5, align_long_edge=true, apply_mat=true)` | Declare reusable trim-sheet atlases with `strip(v0, v1, axis="u", pad=-1, meters=0, px=false)`, `rect(u0, v0, u1, v1, pad=-1, px=false)`, and `cell(col, row, w=1, h=1, mode="rect")`, then project/fit faces or groups onto named regions (or one-off `trim(rect=...)` / `trim(strip=...)`) |
+
+### Trim Sheets & Albedo Vertex Tinting
+
+Declare a sheet once (with pixel `pad` when `size=(w, h)` is set, `units="uv"|"px"`, and optional `grid=(cols, rows)` where `row=0` is at the top V=0), then map faces or groups onto named regions and layer albedo-ready vertex tint/variation/AO:
+
+```python
+sheet = trim_sheet(
+  load_mat("textures/wood_trim"),
+  size=(2048, 2048),
+  pad=2,
+  meters=2.0,
+  grid=(4, 4),
+  regions={
+    "beam":    strip(0, 256, px=true),
+    "molding": strip(0.125, 0.25, axis="u", meters=1.0),
+    "panel":   rect(0.0, 0.5, 0.5, 1.0),
+    "rivet":   cell(2, 0, w=1, h=1, mode="rect"),
+  },
+)
+
+crate = box(1.2, 0.8, 0.8)
+  | trim(sheet, "panel", faces=sides)
+  | trim(sheet, "beam", faces=top + bottom)
+  | tint("#e8d4b8", strength=0.85, blend="mul")
+  | vcolor_jitter(val=0.12, hue=0.04, by="island", seed=7)
+  | vcolor_ao(strength=0.45, radius=0.35, blur=1)
+```
 
 ### Custom Collider Proxies & Trigger Volumes
 

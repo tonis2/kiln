@@ -2144,8 +2144,191 @@ fn UvProjection? parse_uv_projection(String name) => @pool()
 }
 
 <*
- Assign parametric UVs to every face corner of `m` using box (triplanar), planar, or
- seam-corrected cylindrical projection.
+ Compute `{ cos(deg), sin(deg) }`, snapping values within `1e-14` of `0`, `1`, or `-1`
+ so axis-aligned UV rotations stay exact.
+
+ @param deg : "CCW rotation angle in degrees"
+
+ @return "`{ cos, sin }` unit pair"
+*>
+fn Vec2d uv_rot_sincos_deg(double deg)
+{
+	if (deg == 0.0) return { 1.0, 0.0 };
+	double rad = kmath::deg_to_rad(deg);
+	double ca = math::cos(rad);
+	double sa = math::sin(rad);
+	if (math::abs(ca) < 1e-14) ca = 0.0;
+	if (math::abs(sa) < 1e-14) sa = 0.0;
+	if (math::abs(ca - 1.0) < 1e-14) ca = 1.0;
+	if (math::abs(ca + 1.0) < 1e-14) ca = -1.0;
+	if (math::abs(sa - 1.0) < 1e-14) sa = 1.0;
+	if (math::abs(sa + 1.0) < 1e-14) sa = -1.0;
+	return { ca, sa };
+}
+
+<*
+ Build a boolean mask of faces with `count >= 3` matching `sel` (or all valid faces
+ when `sel == null || sel.kind == ALL`).
+
+ @param [&in] m : "Mesh to inspect"
+ @param [in] sel : "Optional face selector (`null` or `ALL` selects all valid faces)"
+ @param [&inout] allocator : "Allocator for the returned mask slice"
+ @param [&out] out_count : "Receives the number of active faces"
+
+ @return "Boolean slice of length `m.faces.len()` (empty when `m` has no faces)"
+*>
+fn bool[] uv_resolve_active_faces(PolyMesh* m, FaceSelector* sel, Allocator allocator, sz* out_count)
+{
+	sz face_count = m.faces.len();
+	*out_count = 0;
+	if (face_count == 0) return {};
+
+	bool[] active = alloc::new_array(allocator, bool, face_count);
+	sz count = 0;
+	if (sel == null || sel.kind == ALL)
+	{
+		for (sz fi = 0; fi < face_count; fi++)
+		{
+			if (m.faces[fi].count >= 3)
+			{
+				active[fi] = true;
+				count++;
+			}
+		}
+	}
+	else
+	{
+		List {sz} matched = select_faces(m, *sel, allocator);
+		defer matched.free();
+		foreach (fi : matched)
+		{
+			if (m.faces[fi].count >= 3 && !active[fi])
+			{
+				active[fi] = true;
+				count++;
+			}
+		}
+	}
+	*out_count = count;
+	return active;
+}
+
+<*
+ Collect vertex-connected islands of active faces into CSR arrays (`out_faces` and
+ `out_offsets`). Scratch arrays use `tmem`, so callers should run inside `@pool()`.
+
+ @param [&in] m : "Mesh containing faces and topology"
+ @param [in] active : "Per-face mask of length `m.faces.len()`"
+ @param [&inout] out_faces : "Initialized list receiving concatenated island face indices"
+ @param [&inout] out_offsets : "Initialized list receiving `n_islands + 1` slice offsets"
+*>
+fn void uv_collect_islands(
+	PolyMesh* m,
+	bool[] active,
+	List {sz}* out_faces,
+	List {sz}* out_offsets)
+{
+	out_faces.clear();
+	out_offsets.clear();
+	out_offsets.push(0);
+
+	sz face_count = m.faces.len();
+	sz vert_count = m.verts.len();
+	sz total_corners = m.face_verts.len();
+	if (face_count == 0 || vert_count == 0 || total_corners == 0) return;
+
+	// Build vertex-to-active-face incidence chains once for O(V + F + corners) traversal.
+	sz[] vert_head = alloc::new_array(tmem, sz, vert_count);
+	foreach (&h : vert_head) *h = -1;
+	sz[] corner_next = alloc::new_array(tmem, sz, total_corners);
+	sz[] corner_face = alloc::new_array(tmem, sz, total_corners);
+
+	for (sz fi = 0; fi < face_count; fi++)
+	{
+		if (!active[fi]) continue;
+		Face f = m.faces[fi];
+		for (sz ci = 0; ci < f.count; ci++)
+		{
+			sz slot = f.start + ci;
+			uint vi = m.face_verts[slot];
+			if ((sz)vi >= vert_count) continue;
+			corner_next[slot] = vert_head[vi];
+			corner_face[slot] = fi;
+			vert_head[vi] = slot;
+		}
+	}
+
+	bool[] visited = alloc::new_array(tmem, bool, face_count);
+	List {sz} queue;
+	queue.tinit(face_count);
+
+	for (sz start_fi = 0; start_fi < face_count; start_fi++)
+	{
+		if (!active[start_fi] || visited[start_fi]) continue;
+
+		visited[start_fi] = true;
+		queue.clear();
+		queue.push(start_fi);
+
+		for (sz qh = 0; qh < queue.len(); qh++)
+		{
+			sz cur = queue[qh];
+			uint[] loop = m.face_indices(cur);
+			foreach (vi : loop)
+			{
+				if ((sz)vi >= vert_count) continue;
+				sz head = vert_head[vi];
+				vert_head[vi] = -1;
+				for (sz c = head; c >= 0; c = corner_next[c])
+				{
+					sz nb = corner_face[c];
+					if (!visited[nb])
+					{
+						visited[nb] = true;
+						queue.push(nb);
+					}
+				}
+			}
+		}
+
+		foreach (fi : queue) out_faces.push(fi);
+		out_offsets.push(out_faces.len());
+	}
+}
+
+fn Vec2f uv_finalize_projected(
+	double u,
+	double v,
+	Vec2d cs,
+	bool do_rot,
+	double su,
+	double sv,
+	bool flip_u,
+	bool flip_v,
+	Vec2d offset) @local @inline
+{
+	if (do_rot)
+	{
+		double ru = u * cs.x - v * cs.y;
+		double rv = u * cs.y + v * cs.x;
+		u = ru;
+		v = rv;
+	}
+	u *= su;
+	v *= sv;
+	if (flip_u) u = -u;
+	if (flip_v) v = -v;
+	u += offset.x;
+	v += offset.y;
+	return { (float)u, (float)v };
+}
+
+<*
+ Assign parametric UVs to active face corners of `m` using box (triplanar), planar,
+ seam-corrected cylindrical, or slope projection.
+
+ Per-corner transform order is: project in raw coordinates -> rotate CCW by `rot_deg`
+ -> multiply by `(su, sv)` -> `flip_u` (`-u`) -> `flip_v` (`-v`) -> add `offset`.
 
  @param [&inout] m : "Mesh whose `uvs` buffer will be populated"
  @param proj : "Projection mode"
@@ -2153,30 +2336,100 @@ fn UvProjection? parse_uv_projection(String name) => @pool()
  @param axis : "Principal axis for `PLANAR` and `CYLINDRICAL` projections"
  @param flip_v : "Negate V for glTF top-down texture coordinates"
  @param offset : "Additive UV coordinate offset `(du, dv)` applied after projection"
+ @param scale_uv : "Optional per-axis UV scale `(su, sv)`; components `== 0` fall back to `scale`"
+ @param rot_deg : "CCW rotation in degrees applied after projection (finite)"
+ @param flip_u : "Negate U after scaling"
+ @param [in] sel : "Optional face selector; `null` or `ALL` projects every face"
 
  @return? INVALID_UV_ARGS
 *>
-fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis axis = Y, bool flip_v = false, Vec2d offset = { 0.0, 0.0 }) => @pool()
+fn void? op_uv_project(
+	PolyMesh* m,
+	UvProjection proj,
+	double scale = 1.0,
+	Axis axis = Y,
+	bool flip_v = false,
+	Vec2d offset = { 0.0, 0.0 },
+	Vec2d scale_uv = { 0.0, 0.0 },
+	double rot_deg = 0.0,
+	bool flip_u = false,
+	FaceSelector* sel = null) => @pool()
 {
 	if (!math::is_finite(scale) || scale <= 0.0
-		|| !math::is_finite(offset.x) || !math::is_finite(offset.y))
+		|| !math::is_finite(offset.x) || !math::is_finite(offset.y)
+		|| !math::is_finite(scale_uv.x) || !math::is_finite(scale_uv.y)
+		|| scale_uv.x < 0.0 || scale_uv.y < 0.0
+		|| !math::is_finite(rot_deg))
 	{
 		return INVALID_UV_ARGS~;
 	}
 
-	m.uvs.clear();
-	m.uvs_auto = false;
+	double su = scale_uv.x > 0.0 ? scale_uv.x : scale;
+	double sv = scale_uv.y > 0.0 ? scale_uv.y : scale;
+	if (su <= 0.0 || sv <= 0.0) return INVALID_UV_ARGS~;
+
 	sz total_corners = m.face_verts.len();
 	sz face_count = m.faces.len();
+	bool has_sel = sel != null && sel.kind != ALL;
+	if (!has_sel)
+	{
+		m.uvs.clear();
+		m.uvs_auto = false;
+	}
 	if (face_count == 0 || total_corners == 0) return;
 
-	m.uvs.reserve(total_corners);
-	for (sz i = 0; i < total_corners; i++) m.uvs.push({ 0.0f, 0.0f });
+	sz active_count = 0;
+	bool[] active = uv_resolve_active_faces(m, sel, tmem, &active_count);
+	if (active_count == 0) return;
+
+	if (has_sel)
+	{
+		if (!m.has_uvs()) m.fill_box_uvs_range(0, 1.0);
+	}
+	else
+	{
+		m.uvs.reserve(total_corners);
+		for (sz i = 0; i < total_corners; i++) m.uvs.push({ 0.0f, 0.0f });
+	}
+
+	bool do_rot = rot_deg != 0.0;
+	Vec2d cs = do_rot ? uv_rot_sincos_deg(rot_deg) : (Vec2d){ 1.0, 0.0 };
 
 	switch (proj)
 	{
 		case BOX:
-			m.fill_box_uvs_range(0, scale);
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				if (!active[fi]) continue;
+				Face f = m.faces[fi];
+				Vec3d n = m.face_normal(fi);
+				double ax = math::abs(n.x);
+				double ay = math::abs(n.y);
+				double az = math::abs(n.z);
+				for (sz ci = 0; ci < f.count; ci++)
+				{
+					sz slot = f.start + ci;
+					Vec3d p = m.verts[m.face_verts[slot]];
+					double u;
+					double v;
+					if (ax >= ay && ax >= az)
+					{
+						u = n.x >= 0.0 ? -p.z : p.z;
+						v = p.y;
+					}
+					else if (ay >= az)
+					{
+						u = p.x;
+						v = n.y >= 0.0 ? -p.z : p.z;
+					}
+					else
+					{
+						u = n.z >= 0.0 ? p.x : -p.x;
+						v = p.y;
+					}
+					m.uvs[slot] = uv_finalize_projected(u, v, cs, do_rot, su, sv, flip_u, flip_v, offset);
+				}
+			}
 
 		case PLANAR:
 			Vec3d e_u;
@@ -2195,12 +2448,13 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 			}
 			for (sz fi = 0; fi < face_count; fi++)
 			{
+				if (!active[fi]) continue;
 				Face f = m.faces[fi];
 				for (sz ci = 0; ci < f.count; ci++)
 				{
 					sz slot = f.start + ci;
 					Vec3d p = m.verts[m.face_verts[slot]];
-					m.uvs[slot] = { (float)(p.dot(e_u) * scale), (float)(p.dot(e_v) * scale) };
+					m.uvs[slot] = uv_finalize_projected(p.dot(e_u), p.dot(e_v), cs, do_rot, su, sv, flip_u, flip_v, offset);
 				}
 			}
 
@@ -2224,15 +2478,46 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 					e_ax = { 0.0, 0.0, 1.0 };
 			}
 
-			Vec3d center = m.aabb().center();
+			Vec3d center;
 			double max_r = 1e-6;
-			foreach (vp : m.verts)
+			if (has_sel)
 			{
-				Vec3d d = vp - center;
-				double rx = d.dot(e_r0);
-				double ry = d.dot(e_r1);
-				double r = math::sqrt(rx * rx + ry * ry);
-				if (r > max_r) max_r = r;
+				Aabb3d box;
+				for (sz fi = 0; fi < face_count; fi++)
+				{
+					if (!active[fi]) continue;
+					Face f = m.faces[fi];
+					for (sz ci = 0; ci < f.count; ci++)
+					{
+						box.expand(m.verts[m.face_verts[f.start + ci]]);
+					}
+				}
+				center = box.center();
+				for (sz fi = 0; fi < face_count; fi++)
+				{
+					if (!active[fi]) continue;
+					Face f = m.faces[fi];
+					for (sz ci = 0; ci < f.count; ci++)
+					{
+						Vec3d d = m.verts[m.face_verts[f.start + ci]] - center;
+						double rx = d.dot(e_r0);
+						double ry = d.dot(e_r1);
+						double r = math::sqrt(rx * rx + ry * ry);
+						if (r > max_r) max_r = r;
+					}
+				}
+			}
+			else
+			{
+				center = m.aabb().center();
+				foreach (vp : m.verts)
+				{
+					Vec3d d = vp - center;
+					double rx = d.dot(e_r0);
+					double ry = d.dot(e_r1);
+					double r = math::sqrt(rx * rx + ry * ry);
+					if (r > max_r) max_r = r;
+				}
 			}
 			double inv_circ = 1.0 / (2.0 * math::PI * max_r);
 
@@ -2249,8 +2534,8 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 
 			for (sz fi = 0; fi < face_count; fi++)
 			{
+				if (!active[fi]) continue;
 				Face f = m.faces[fi];
-				if (f.count < 3) continue;
 
 				face_u.clear();
 				face_h.clear();
@@ -2289,7 +2574,7 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 				{
 					for (sz ci = 0; ci < f.count; ci++)
 					{
-						m.uvs[f.start + ci] = { 0.0f, (float)(face_h[ci] * scale) };
+						m.uvs[f.start + ci] = uv_finalize_projected(0.0, face_h[ci], cs, do_rot, su, sv, flip_u, flip_v, offset);
 					}
 					continue;
 				}
@@ -2315,9 +2600,9 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 					double sign_v = m.face_normal(fi).dot(e_ax) >= 0.0 ? 1.0 : -1.0;
 					for (sz ci = 0; ci < f.count; ci++)
 					{
-						double u = (0.5 + face_rx[ci] * inv_circ) * scale;
-						double v = (0.5 + sign_v * face_ry[ci] * inv_circ) * scale;
-						m.uvs[f.start + ci] = { (float)u, (float)v };
+						double u = 0.5 + face_rx[ci] * inv_circ;
+						double v = 0.5 + sign_v * face_ry[ci] * inv_circ;
+						m.uvs[f.start + ci] = uv_finalize_projected(u, v, cs, do_rot, su, sv, flip_u, flip_v, offset);
 					}
 					continue;
 				}
@@ -2332,15 +2617,15 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 				for (sz ci = 0; ci < f.count; ci++)
 				{
 					double u = face_axial[ci] ? u_mean : face_u[ci];
-					m.uvs[f.start + ci] = { (float)(u * scale), (float)(face_h[ci] * scale) };
+					m.uvs[f.start + ci] = uv_finalize_projected(u, face_h[ci], cs, do_rot, su, sv, flip_u, flip_v, offset);
 				}
 			}
 
 		case SLOPE:
 			for (sz fi = 0; fi < face_count; fi++)
 			{
+				if (!active[fi]) continue;
 				Face f = m.faces[fi];
-				if (f.count < 3) continue;
 				Vec3d n = m.face_normal(fi);
 				Vec3d u_axis;
 				Vec3d v_axis;
@@ -2360,20 +2645,108 @@ fn void? op_uv_project(PolyMesh* m, UvProjection proj, double scale = 1.0, Axis 
 				{
 					sz slot = f.start + ci;
 					Vec3d p = m.verts[m.face_verts[slot]];
-					m.uvs[slot] = { (float)(p.dot(u_axis) * scale), (float)(p.dot(v_axis) * scale) };
+					m.uvs[slot] = uv_finalize_projected(p.dot(u_axis), p.dot(v_axis), cs, do_rot, su, sv, flip_u, flip_v, offset);
 				}
 			}
 	}
 
-	if (flip_v)
+	m.uvs_auto = false;
+}
+
+<*
+ Transform existing per-corner UVs on active faces of `m` in place around `pivot` (or the
+ active corners' mean UV when `center_pivot` is true).
+
+ Per-corner order is: subtract pivot -> multiply by `scale` and apply `flip_u`/`flip_v`
+ -> rotate CCW by `rot_deg` -> add `pivot + offset`.
+
+ @param [&inout] m : "Target mesh with existing per-corner UVs (`m.has_uvs()`)"
+ @param scale : "UV scale multiplier `(su, sv)` (finite)"
+ @param offset : "Additive UV translation `(du, dv)` (finite)"
+ @param rot_deg : "CCW rotation in degrees around the pivot (finite)"
+ @param flip_u : "Mirror U around the pivot"
+ @param flip_v : "Mirror V around the pivot"
+ @param pivot : "Rotation/scale/flip anchor in UV space when `center_pivot` is false (finite)"
+ @param center_pivot : "Use the mean UV of active corners as the pivot"
+ @param [in] sel : "Optional face selector; `null` or `ALL` transforms every face"
+
+ @return? INVALID_UV_ARGS, UV_MISSING
+*>
+fn void? op_uv_transform(
+	PolyMesh* m,
+	Vec2d scale = { 1.0, 1.0 },
+	Vec2d offset = { 0.0, 0.0 },
+	double rot_deg = 0.0,
+	bool flip_u = false,
+	bool flip_v = false,
+	Vec2d pivot = { 0.0, 0.0 },
+	bool center_pivot = false,
+	FaceSelector* sel = null) => @pool()
+{
+	if (!math::is_finite(scale.x) || !math::is_finite(scale.y)
+		|| !math::is_finite(offset.x) || !math::is_finite(offset.y)
+		|| !math::is_finite(rot_deg)
+		|| !math::is_finite(pivot.x) || !math::is_finite(pivot.y))
 	{
-		foreach (&uv : m.uvs) uv.y = -uv.y;
+		return INVALID_UV_ARGS~;
 	}
-	if (offset.x != 0.0 || offset.y != 0.0)
+
+	sz face_count = m.faces.len();
+	sz vert_count = m.verts.len();
+	sz total_corners = m.face_verts.len();
+	if (face_count == 0 || vert_count == 0 || total_corners == 0) return;
+
+	if (!m.has_uvs()) return UV_MISSING~;
+
+	sz active_count = 0;
+	bool[] active = uv_resolve_active_faces(m, sel, tmem, &active_count);
+	if (active_count == 0) return;
+
+	Vec2d eff_pivot = pivot;
+	if (center_pivot)
 	{
-		Vec2f off_f = { (float)offset.x, (float)offset.y };
-		foreach (&uv : m.uvs) *uv += off_f;
+		double sum_u = 0.0;
+		double sum_v = 0.0;
+		sz corners = 0;
+		for (sz fi = 0; fi < face_count; fi++)
+		{
+			if (!active[fi]) continue;
+			Face f = m.faces[fi];
+			for (sz ci = 0; ci < f.count; ci++)
+			{
+				Vec2f uv = m.uvs[f.start + ci];
+				sum_u += (double)uv.x;
+				sum_v += (double)uv.y;
+				corners++;
+			}
+		}
+		if (corners > 0)
+		{
+			eff_pivot = { sum_u / (double)corners, sum_v / (double)corners };
+		}
 	}
+
+	double sx = flip_u ? -scale.x : scale.x;
+	double sy = flip_v ? -scale.y : scale.y;
+	Vec2d cs = uv_rot_sincos_deg(rot_deg);
+
+	for (sz fi = 0; fi < face_count; fi++)
+	{
+		if (!active[fi]) continue;
+		Face f = m.faces[fi];
+		for (sz ci = 0; ci < f.count; ci++)
+		{
+			sz slot = f.start + ci;
+			Vec2f uv = m.uvs[slot];
+			double x = ((double)uv.x - eff_pivot.x) * sx;
+			double y = ((double)uv.y - eff_pivot.y) * sy;
+			double rx = x * cs.x - y * cs.y;
+			double ry = x * cs.y + y * cs.x;
+			m.uvs[slot] = { (float)(rx + eff_pivot.x + offset.x), (float)(ry + eff_pivot.y + offset.y) };
+		}
+	}
+
+	m.uvs_auto = false;
 }
 
 fn long uv_quantize_mm(double v) @local @inline
@@ -2395,6 +2768,7 @@ fn void uv_jitter_island(
 	PolyMesh* m,
 	sz[] island_faces,
 	double offset,
+	double offset_v,
 	double rot_deg,
 	double rot_step_deg,
 	double scale_var,
@@ -2454,7 +2828,7 @@ fn void uv_jitter_island(
 	ulong rng_state = kmath::splitmix64(key ^ seed_mix);
 
 	double du = offset > 0.0 ? offset * uv_hash_unit(rng_state, 0) : 0.0;
-	double dv = offset > 0.0 ? offset * uv_hash_unit(rng_state, 1) : 0.0;
+	double dv = offset_v > 0.0 ? offset_v * uv_hash_unit(rng_state, 1) : 0.0;
 
 	double ang_deg = 0.0;
 	double r_rot = uv_hash_unit(rng_state, 2);
@@ -2492,15 +2866,7 @@ fn void uv_jitter_island(
 
 	if (du == 0.0 && dv == 0.0 && ang_deg == 0.0 && sx == 1.0 && sy == 1.0) return;
 
-	double rad = kmath::deg_to_rad(ang_deg);
-	double ca = math::cos(rad);
-	double sa = math::sin(rad);
-	if (math::abs(ca) < 1e-14) ca = 0.0;
-	if (math::abs(sa) < 1e-14) sa = 0.0;
-	if (math::abs(ca - 1.0) < 1e-14) ca = 1.0;
-	if (math::abs(ca + 1.0) < 1e-14) ca = -1.0;
-	if (math::abs(sa - 1.0) < 1e-14) sa = 1.0;
-	if (math::abs(sa + 1.0) < 1e-14) sa = -1.0;
+	Vec2d cs = uv_rot_sincos_deg(ang_deg);
 
 	foreach (fi : island_faces)
 	{
@@ -2511,8 +2877,8 @@ fn void uv_jitter_island(
 			Vec2f uv = m.uvs[slot];
 			double x = ((double)uv.x - cu) * sx;
 			double y = ((double)uv.y - cv) * sy;
-			double rx = x * ca - y * sa;
-			double ry = x * sa + y * ca;
+			double rx = x * cs.x - y * cs.y;
+			double ry = x * cs.y + y * cs.x;
 			m.uvs[slot] = { (float)(rx + cu + du), (float)(ry + cv + dv) };
 		}
 	}
@@ -2526,7 +2892,7 @@ fn void uv_jitter_island(
  `sel == null`), seeded from each island's quantized 3D centroid, topology counts, and `seed`.
 
  @param [&inout] m : "Target mesh with existing per-corner UVs (`m.has_uvs()`)"
- @param offset : "Maximum UV translation in `[0, offset)` along U and V (`>= 0`, finite)"
+ @param offset : "Maximum UV translation in `[0, offset)` along U (and V when `offset_v < 0`) (`>= 0`, finite)"
  @param rot_deg : "Maximum rotation range in degrees around each island's UV centroid (`>= 0`, finite)"
  @param rot_step_deg : "Optional discrete angle snap increment in degrees (`>= 0`, finite; `0` = continuous)"
  @param scale_var : "Relative scale jitter range `[1 - scale_var, 1 + scale_var]` (`[0, 1)`, finite)"
@@ -2534,6 +2900,7 @@ fn void uv_jitter_island(
  @param flip_u : "Randomly mirror U around each island's UV centroid with 50% probability"
  @param flip_v : "Randomly mirror V around each island's UV centroid with 50% probability"
  @param [in] sel : "Optional face selector filtering which faces participate (`null` = all faces)"
+ @param offset_v : "Optional maximum V translation (`< 0` reuses `offset`; `>= 0` sets independent V range)"
 
  @return? INVALID_UV_ARGS, UV_MISSING
 *>
@@ -2546,9 +2913,11 @@ fn void? op_uv_jitter(
 	uint seed = 0,
 	bool flip_u = false,
 	bool flip_v = false,
-	FaceSelector* sel = null) => @pool()
+	FaceSelector* sel = null,
+	double offset_v = -1.0) => @pool()
 {
 	if (!math::is_finite(offset) || offset < 0.0) return INVALID_UV_ARGS~;
+	if (!math::is_finite(offset_v)) return INVALID_UV_ARGS~;
 	if (!math::is_finite(rot_deg) || rot_deg < 0.0) return INVALID_UV_ARGS~;
 	if (!math::is_finite(rot_step_deg) || rot_step_deg < 0.0) return INVALID_UV_ARGS~;
 	if (!math::is_finite(scale_var) || scale_var < 0.0 || scale_var >= 1.0) return INVALID_UV_ARGS~;
@@ -2560,97 +2929,31 @@ fn void? op_uv_jitter(
 
 	if (!m.has_uvs()) return UV_MISSING~;
 
-	bool[] active = alloc::new_array(tmem, bool, face_count);
 	sz active_count = 0;
-	if (sel == null || sel.kind == ALL)
-	{
-		for (sz fi = 0; fi < face_count; fi++)
-		{
-			if (m.faces[fi].count >= 3)
-			{
-				active[fi] = true;
-				active_count++;
-			}
-		}
-	}
-	else
-	{
-		List {sz} matched = select_faces(m, *sel, tmem);
-		foreach (fi : matched)
-		{
-			if (m.faces[fi].count >= 3 && !active[fi])
-			{
-				active[fi] = true;
-				active_count++;
-			}
-		}
-	}
+	bool[] active = uv_resolve_active_faces(m, sel, tmem, &active_count);
 	if (active_count == 0) return;
 
-	// Build vertex-to-active-face incidence chains once for O(V + F + corners) island traversal.
-	sz[] vert_head = alloc::new_array(tmem, sz, vert_count);
-	foreach (&h : vert_head) *h = -1;
-	sz[] corner_next = alloc::new_array(tmem, sz, total_corners);
-	sz[] corner_face = alloc::new_array(tmem, sz, total_corners);
+	List {sz} island_faces;
+	island_faces.tinit(active_count);
+	List {sz} island_offsets;
+	island_offsets.tinit(active_count + 1);
+	uv_collect_islands(m, active, &island_faces, &island_offsets);
 
-	for (sz fi = 0; fi < face_count; fi++)
-	{
-		if (!active[fi]) continue;
-		Face f = m.faces[fi];
-		for (sz ci = 0; ci < f.count; ci++)
-		{
-			sz slot = f.start + ci;
-			uint vi = m.face_verts[slot];
-			if ((sz)vi >= vert_count) continue;
-			corner_next[slot] = vert_head[vi];
-			corner_face[slot] = fi;
-			vert_head[vi] = slot;
-		}
-	}
-
-	bool[] visited = alloc::new_array(tmem, bool, face_count);
 	sz[] vert_stamp = alloc::new_array(tmem, sz, vert_count);
-	List {sz} queue;
-	queue.tinit(active_count);
 	HashMap {ulong, uint} key_counts;
 	key_counts.tinit(64);
-	sz stamp_id = 0;
+	sz n_islands = island_offsets.len() - 1;
 
-	for (sz start_fi = 0; start_fi < face_count; start_fi++)
+	double eff_offset_v = offset_v < 0.0 ? offset : offset_v;
+	for (sz ii = 0; ii < n_islands; ii++)
 	{
-		if (!active[start_fi] || visited[start_fi]) continue;
-
-		visited[start_fi] = true;
-		queue.clear();
-		queue.push(start_fi);
-
-		for (sz qh = 0; qh < queue.len(); qh++)
-		{
-			sz cur = queue[qh];
-			uint[] loop = m.face_indices(cur);
-			foreach (vi : loop)
-			{
-				if ((sz)vi >= vert_count) continue;
-				sz head = vert_head[vi];
-				vert_head[vi] = -1;
-				for (sz c = head; c >= 0; c = corner_next[c])
-				{
-					sz nb = corner_face[c];
-					if (!visited[nb])
-					{
-						visited[nb] = true;
-						queue.push(nb);
-					}
-				}
-			}
-		}
-
-		stamp_id++;
+		sz s = island_offsets[ii];
+		sz len = island_offsets[ii + 1] - s;
 		uv_jitter_island(
-			m, queue.array_view(),
-			offset, rot_deg, rot_step_deg, scale_var,
+			m, island_faces.array_view()[s : len],
+			offset, eff_offset_v, rot_deg, rot_step_deg, scale_var,
 			seed, flip_u, flip_v,
-			vert_stamp, stamp_id, &key_counts);
+			vert_stamp, ii + 1, &key_counts);
 	}
 
 	m.uvs_auto = false;

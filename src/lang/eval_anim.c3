@@ -2373,6 +2373,7 @@ fn void value_adopt_implicit_clip(Value* v, String clip_name) @local
 		case EDGE_SELECTOR:
 		case BOUNDARY_EDGE_SEL:
 		case ANIM_DEF:
+		case TRIM_SHEET:
 			break;
 	}
 }

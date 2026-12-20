@@ -163,7 +163,8 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
 		}
 		else
 		{
-			for (sz i = 0; i < src.verts.len(); i++) dst.vcolors.push({ 0.0f, 0.0f, 0.0f, 1.0f });
+			Vec4f fill = dst.vcolor_mode.neutral();
+			for (sz i = 0; i < src.verts.len(); i++) dst.vcolors.push(fill);
 		}
 	}
 

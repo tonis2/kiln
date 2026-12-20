@@ -213,6 +213,7 @@ struct RenderGeometry @private
 	List {int} tri_part_ids;
 	List {tex::BakedPbrTextures*} tri_textures;
 	List {Vec4f} tri_tints; // lazily initialized only when a non-white tint is appended
+	List {Vec4f} colors;    // lazily initialized only when a TINT-mode TriMesh supplies vertex colors
 	Aabb3d bounds;
 }
 
@@ -226,6 +227,7 @@ struct ProjectedVert @private
 	Vec3f normal;
 	Vec2f uv;
 	Vec4f tangent;
+	Vec4f color;
 }
 
 struct Framebuffer @private
@@ -262,6 +264,7 @@ fn void RenderGeometry.free(&self)
 	self.tri_part_ids.free();
 	self.tri_textures.free();
 	self.tri_tints.free();
+	self.colors.free();
 }
 
 <*
@@ -611,6 +614,19 @@ fn void append_trimesh_geometry(
 	uint base_vert = (uint)geom.positions.len();
 	bool has_uvs = tri.uvs.len() == tri.positions.len();
 	bool has_tans = tri.tangents.len() == tri.positions.len();
+	bool has_vcolors = tri.color_mode == TINT && tri.colors.len() == tri.positions.len() && tri.colors.len() > 0;
+	bool track_vcolors = has_vcolors || geom.colors.is_initialized();
+	if (track_vcolors)
+	{
+		if (!geom.colors.is_initialized())
+		{
+			geom.colors.init(geom.allocator, (sz)base_vert + tri.positions.len());
+		}
+		while (geom.colors.len() < (sz)base_vert)
+		{
+			geom.colors.push({ 1.0f, 1.0f, 1.0f, 1.0f });
+		}
+	}
 
 	for (sz i = 0; i < tri.positions.len(); i++)
 	{
@@ -642,6 +658,10 @@ fn void append_trimesh_geometry(
 		geom.normals.push(n);
 		geom.uvs.push(has_uvs ? tri.uvs[i] : (Vec2f){ 0.0f, 0.0f });
 		geom.tangents.push(tan);
+		if (track_vcolors)
+		{
+			geom.colors.push(has_vcolors ? tri.colors[i] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f });
+		}
 		if (kmath::is_finite_vec3f(p))
 		{
 			geom.bounds.expand(kmath::vec3f_to_d(p));
@@ -1884,7 +1904,8 @@ fn ProjectedVert project_vertex(
 	Vec3f world_pos,
 	Vec3f normal,
 	Vec2f uv,
-	Vec4f tangent) @private @inline
+	Vec4f tangent,
+	Vec4f color = { 1.0f, 1.0f, 1.0f, 1.0f }) @private @inline
 {
 	double rx = (double)world_pos.x - (double)cam.eye.x;
 	double ry = (double)world_pos.y - (double)cam.eye.y;
@@ -1927,6 +1948,7 @@ fn ProjectedVert project_vertex(
 		.normal = normal,
 		.uv = uv,
 		.tangent = tangent,
+		.color = color,
 	};
 }
 
@@ -3256,7 +3278,10 @@ fn void rasterize_triangle_impl(
 	LinearMaterial tinted_mat_buf;
 	LinearMaterial* eff_mat = mat;
 	bool has_tint = tint.x != 1.0f || tint.y != 1.0f || tint.z != 1.0f || tint.w != 1.0f;
-	if (has_tint && btex == null)
+	bool has_vcolor = v0.color.x != 1.0f || v0.color.y != 1.0f || v0.color.z != 1.0f || v0.color.w != 1.0f
+		|| v1.color.x != 1.0f || v1.color.y != 1.0f || v1.color.z != 1.0f || v1.color.w != 1.0f
+		|| v2.color.x != 1.0f || v2.color.y != 1.0f || v2.color.z != 1.0f || v2.color.w != 1.0f;
+	if (has_tint && btex == null && !has_vcolor)
 	{
 		tinted_mat_buf = tint_linear_material(mat, tint);
 		eff_mat = &tinted_mat_buf;
@@ -3338,12 +3363,25 @@ fn void rasterize_triangle_impl(
 			}
 
 			if (normal.dot(normal) < 0.5f) normal = tri_geo_n;
+			Vec4f px_tint = tint;
+			LinearMaterial* px_mat = eff_mat;
+			LinearMaterial px_tinted_mat;
+			if (has_vcolor)
+			{
+				Vec4f vc = v0.color * pw0 + v1.color * pw1 + v2.color * pw2;
+				px_tint = { tint.x * vc.x, tint.y * vc.y, tint.z * vc.z, tint.w * vc.w };
+				if (btex == null)
+				{
+					px_tinted_mat = tint_linear_material(mat, px_tint);
+					px_mat = &px_tinted_mat;
+				}
+			}
 			$if TRANSPARENT:
 				float src_alpha = 1.0f;
 				Vec3f src_emissive = { 0.0f, 0.0f, 0.0f };
 				Vec3f src_rgb = shade_fragment(
-					cam, eff_mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped,
-					ma, &src_alpha, &src_emissive, tint);
+					cam, px_mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped,
+					ma, &src_alpha, &src_emissive, px_tint);
 				if (src_alpha > 1e-4f)
 				{
 					fb.colors[idx] = blend_transparent_pixel(src_rgb, fb.colors[idx], src_alpha, src_emissive);
@@ -3352,8 +3390,8 @@ fn void rasterize_triangle_impl(
 				fb.depths[idx] = depth;
 				fb.part_ids[idx] = part_id;
 				fb.colors[idx] = shade_fragment(
-					cam, eff_mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped,
-					ma, null, null, tint);
+					cam, px_mat, btex, channel, world_pos, normal, uv, tan_xyz, tan_w, flipped,
+					ma, null, null, px_tint);
 			$endif
 		}
 	}
@@ -3678,6 +3716,7 @@ struct ClipVert @private
 	Vec3f normal;
 	Vec2f uv;
 	Vec4f tangent;
+	Vec4f color;
 	float z;
 }
 
@@ -3694,6 +3733,7 @@ fn ClipVert clip_edge_near(ClipVert a, ClipVert b, float near_z) @private @inlin
 		.normal = n,
 		.uv = lo.uv + (hi.uv - lo.uv) * t,
 		.tangent = lo.tangent + (hi.tangent - lo.tangent) * t,
+		.color = lo.color + (hi.color - lo.color) * t,
 		.z = near_z,
 	};
 }
@@ -3812,7 +3852,11 @@ fn void render_viewport(
 		Vec4f tri_tint = t < geom.tri_tints.len()
 			? geom.tri_tints[t]
 			: (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
-		bool is_trans = (btex != null && btex.has_alpha) || mat.alpha < 0.999f || tri_tint.w < 0.999f;
+		Vec4f vc0 = i0 < geom.colors.len() ? geom.colors[i0] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
+		Vec4f vc1 = i1 < geom.colors.len() ? geom.colors[i1] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
+		Vec4f vc2 = i2 < geom.colors.len() ? geom.colors[i2] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
+		bool is_trans = (btex != null && btex.has_alpha) || mat.alpha < 0.999f || tri_tint.w < 0.999f
+			|| vc0.w < 0.999f || vc1.w < 0.999f || vc2.w < 0.999f;
 
 		Vec3f p0 = geom.positions[i0];
 		Vec3f p1 = geom.positions[i1];
@@ -3823,9 +3867,9 @@ fn void render_viewport(
 
 		if (z0 > near_clip_z && z1 > near_clip_z && z2 > near_clip_z)
 		{
-			ProjectedVert v0 = project_vertex(&cam, vp, p0, geom.normals[i0], geom.uvs[i0], geom.tangents[i0]);
-			ProjectedVert v1 = project_vertex(&cam, vp, p1, geom.normals[i1], geom.uvs[i1], geom.tangents[i1]);
-			ProjectedVert v2 = project_vertex(&cam, vp, p2, geom.normals[i2], geom.uvs[i2], geom.tangents[i2]);
+			ProjectedVert v0 = project_vertex(&cam, vp, p0, geom.normals[i0], geom.uvs[i0], geom.tangents[i0], vc0);
+			ProjectedVert v1 = project_vertex(&cam, vp, p1, geom.normals[i1], geom.uvs[i1], geom.tangents[i1], vc1);
+			ProjectedVert v2 = project_vertex(&cam, vp, p2, geom.normals[i2], geom.uvs[i2], geom.tangents[i2], vc2);
 			if (is_trans)
 			{
 				emit_trans_tri_if_visible(&trans_tris, v0, v1, v2, mat, btex, ma, t);
@@ -3838,23 +3882,23 @@ fn void render_viewport(
 		else if (z0 > near_clip_z || z1 > near_clip_z || z2 > near_clip_z)
 		{
 			ClipVert[3] in_tri = {
-				{ .pos = p0, .normal = geom.normals[i0], .uv = geom.uvs[i0], .tangent = geom.tangents[i0], .z = z0 },
-				{ .pos = p1, .normal = geom.normals[i1], .uv = geom.uvs[i1], .tangent = geom.tangents[i1], .z = z1 },
-				{ .pos = p2, .normal = geom.normals[i2], .uv = geom.uvs[i2], .tangent = geom.tangents[i2], .z = z2 },
+				{ .pos = p0, .normal = geom.normals[i0], .uv = geom.uvs[i0], .tangent = geom.tangents[i0], .color = vc0, .z = z0 },
+				{ .pos = p1, .normal = geom.normals[i1], .uv = geom.uvs[i1], .tangent = geom.tangents[i1], .color = vc1, .z = z1 },
+				{ .pos = p2, .normal = geom.normals[i2], .uv = geom.uvs[i2], .tangent = geom.tangents[i2], .color = vc2, .z = z2 },
 			};
 			ClipVert[4] clipped;
 			sz cn = clip_tri_near(in_tri, near_clip_z, &clipped);
 			if (cn >= 3)
 			{
-				ProjectedVert pv0 = project_vertex(&cam, vp, clipped[0].pos, clipped[0].normal, clipped[0].uv, clipped[0].tangent);
-				ProjectedVert pv1 = project_vertex(&cam, vp, clipped[1].pos, clipped[1].normal, clipped[1].uv, clipped[1].tangent);
-				ProjectedVert pv2 = project_vertex(&cam, vp, clipped[2].pos, clipped[2].normal, clipped[2].uv, clipped[2].tangent);
+				ProjectedVert pv0 = project_vertex(&cam, vp, clipped[0].pos, clipped[0].normal, clipped[0].uv, clipped[0].tangent, clipped[0].color);
+				ProjectedVert pv1 = project_vertex(&cam, vp, clipped[1].pos, clipped[1].normal, clipped[1].uv, clipped[1].tangent, clipped[1].color);
+				ProjectedVert pv2 = project_vertex(&cam, vp, clipped[2].pos, clipped[2].normal, clipped[2].uv, clipped[2].tangent, clipped[2].color);
 				if (is_trans)
 				{
 					emit_trans_tri_if_visible(&trans_tris, pv0, pv1, pv2, mat, btex, ma, t);
 					if (cn == 4)
 					{
-						ProjectedVert pv3 = project_vertex(&cam, vp, clipped[3].pos, clipped[3].normal, clipped[3].uv, clipped[3].tangent);
+						ProjectedVert pv3 = project_vertex(&cam, vp, clipped[3].pos, clipped[3].normal, clipped[3].uv, clipped[3].tangent, clipped[3].color);
 						emit_trans_tri_if_visible(&trans_tris, pv0, pv2, pv3, mat, btex, ma, t);
 					}
 				}
@@ -3863,7 +3907,7 @@ fn void render_viewport(
 					rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, pv0, pv1, pv2, geom.tri_part_ids[t], tri_tint);
 					if (cn == 4)
 					{
-						ProjectedVert pv3 = project_vertex(&cam, vp, clipped[3].pos, clipped[3].normal, clipped[3].uv, clipped[3].tangent);
+						ProjectedVert pv3 = project_vertex(&cam, vp, clipped[3].pos, clipped[3].normal, clipped[3].uv, clipped[3].tangent, clipped[3].color);
 						rasterize_triangle(fb, vp, &cam, mat, btex, ma, channel, pv0, pv2, pv3, geom.tri_part_ids[t], tri_tint);
 					}
 				}

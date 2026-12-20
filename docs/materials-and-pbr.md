@@ -387,9 +387,49 @@ All built-in primitives and solid builders emit default metric UVs (`1.0 UV = 1.
 Parts lacking UVs are otherwise automatically unwrapped when baked: single-material parts pack into `[0, 1]^2`, while **multi-material parts (and `--merge` multi-material scenes) automatically run per-material full-atlas UV packing** so each distinct material fills 100% of its own `[0, 1]^2` UV atlas rather than competing for space in one cramped shared layout. Parts with explicit `unwrap()`, `uv_project()`, or `atlas()` UVs preserve their single-atlas layout untouched. Use explicit UV operators when you want custom seams, projection, or shared atlases:
 
 ```python
-mesh | unwrap(angle=45.0, margin=0.01)            # conformal LSCM unwrap + skyline/exact-shape pack into [0,1]^2
-mesh | uv_project(mode="box", scale=1.0, axis=y)  # "box", "planar", "cylindrical", or "slope" (U horizontal, V down-slope)
-atlas(parts=[], angle=45.0, margin=0.01)          # pack listed parts (or all visible) into a shared [0,1]^2 atlas
+mesh | unwrap(angle=45.0, margin=0.01)                           # conformal LSCM unwrap + skyline/exact-shape pack into [0,1]^2
+mesh | uv_project(mode="box", scale=1.0, axis=y, rot=0, flip_u=false, flip_v=false, offset=(0,0), faces=, tag=) # scale=(su,sv) supported
+mesh | uv_transform(scale=1, offset=(0,0), rot=0, flip_u=false, flip_v=false, pivot=(0,0), center=false, faces=, tag=)
+mesh | uv_jitter(offset=(1.0, 0.0), rot=0, seed=0, faces=, tag=) # tuple offset keeps strips from bleeding across V
+atlas(parts=[], angle=45.0, margin=0.01)                         # pack listed parts (or all visible) into a shared [0,1]^2 atlas
+```
+
+### Trim Sheets & Albedo-Ready Vertex Color Tinting
+
+Declare a trim-sheet atlas once with `trim_sheet(material=none, regions={}, size=(0,0), meters=1.0, pad=0, grid=(0,0), units="uv")`, where `pad` is in **pixels** (requiring `size=(w, h)` when `pad > 0`), `grid=(cols, rows)` places `row=0` at top (`V = 0`), and `regions` accepts:
+
+- `strip(v0, v1, axis="u", pad=-1, meters=0, px=false)` — horizontal (`axis="u"`) or vertical (`axis="v"`) tiling band (`v=(v0, v1)`, `u=(u0, u1)`, or both for partial spans; `pad=-1` inherits sheet `pad`). Full-span strips skip border padding along their tiling axis.
+- `rect(u0, v0, u1, v1, pad=-1, px=false)` — bounded rectangle (also accepts `u=(u0, u1), v=(v0, v1)` or 4-tuple shorthand `(u0, v0, u1, v1)` in `regions`).
+- `cell(col, row, w=1, h=1, mode="rect", pad=-1, meters=0)` — uniform grid sub-region (`mode` in `"rect"`, `"strip_u"`, `"strip_v"`).
+
+Inspect sheet properties with `sheet.material`, `sheet.regions`, `sheet.size`, `sheet.meters`, `sheet.grid`, `sheet.<region_name>` / `sheet["<region_name>"]`, and `len(sheet)`. Apply regions to meshes or groups with `trim(sheet, "region", faces=, tag=, proj="auto|face|box|planar|cylindrical|existing", fit="auto|stretch|contain|cover|meter", axis=y, tile=1.0, rot=0, flip_u=false, flip_v=false, offset=(0,0), align=0.5, align_long_edge=true, apply_mat=true)` (or one-off `trim(rect=(u0,v0,u1,v1), ...)` / `trim(strip=(v0,v1), axis="u", meters=1.0, ...)`). Inline `load_mat(...)`, `pbr(...)`, and `preset(...)` expressions inside `trim_sheet(...)` compile once and reuse their registered `MatId` when `apply_mat=true`.
+
+Pair neutral trim sheets with albedo-ready `TINT`-mode vertex colors (`COLOR_0` exported as linear RGBA, preserved across unbaked and baked `.glb` output and skipped by `--batch-flat`):
+
+- `tint(color, strength=1.0, blend="mul|replace|add|mix", sharp=true, faces=, tag=)`
+- `vcolor_jitter(val=0.12, hue=0.0, sat=0.0, seed=0, by="island|face|part", sharp=true, faces=, tag=)`
+- `vcolor_ao(strength=0.45, radius=0.35, blur=1, faces=, tag=)`
+- `vcolor_grad(bottom, top, axis=y, lo=0.0, hi=1.0, strength=1.0, blend="mul", faces=, tag=)` (`from=`/`to=` aliases)
+
+```python
+trim_atlas = trim_sheet(
+  load_mat("textures/stone_trim"),
+  size=(2048, 2048),
+  pad=2,
+  meters=2.0,
+  grid=(4, 4),
+  regions={
+    "course": strip(0, 256, px=true),
+    "arch":   rect(0.0, 0.5, 0.5, 1.0),
+    "boss":   cell(2, 0, w=1, h=1, mode="rect"),
+  },
+)
+
+wall = box(4.0, 2.5, 0.4)
+  | trim(trim_atlas, "course", faces=sides)
+  | tint("#dcd2c0", strength=0.9, blend="mul")
+  | vcolor_jitter(val=0.10, hue=0.03, by="island", seed=3)
+  | vcolor_ao(strength=0.45, radius=0.35, blur=1)
 ```
 
 During baking and `.glb` export, `kiln` computes per-vertex **MikkTSpace `TANGENT`** attributes (`float4` with bitangent sign) so tangent-space normal maps render consistently in `three.c3`, Blender, and glTF viewers.
@@ -406,7 +446,7 @@ The baking pipeline runs across up to 8 worker threads (`res` in `32..4096`, def
 ### Selective Baking, Material Deduplication & Standalone Maps
 
 - **Flat materials stay flat by default**: Under `--bake` (CLI) or `bake_res > 0` (MCP), non-procedural flat `pbr(...)` materials are skipped by default so they remain lightweight glTF scalar factors compatible with `--batch-flat` (`COLOR_0` primitive merging). Pass `--bake-flat` (MCP `bake_flat: true`) to explicitly bake AO/textures onto flat materials; parts using `bake_from(...)` or `--atlas`/`--preset` always bake normally.
-- **Authored vertex colors (`COLOR_0`) preserved**: Meshes painted via `paint_vcolor(...)` export `COLOR_0` (`USHORT` `VEC4` normalized) in both unbaked and baked `.glb` output, and skip `--batch-flat` primitive color merging so vertex-color masks (e.g. `overlay(..., mask="vcolor.r")`) remain intact.
+- **Authored vertex colors (`COLOR_0`) preserved**: Meshes painted via `paint_vcolor(...)` or tinted via `tint(...)` / `vcolor_jitter(...)` / `vcolor_ao(...)` / `vcolor_grad(...)` export `COLOR_0` (`USHORT` `VEC4` normalized) in both unbaked and baked `.glb` output, and skip `--batch-flat` primitive color merging so vertex-color masks and albedo tints remain intact.
 - **Shared tileable/flipbook deduplication**: Mesh-independent `tileable` and `flipbook` materials synthesize once per scene and deduplicate to a single shared glTF material across all parts (matching `load_mat(...)`), while identical embedded texture buffers are deduplicated across materials.
 - **Single-material & standalone baking (`--material NAME`)**: Repeatable `--material NAME` (MCP `bake_materials`) restricts baking to the listed material(s) while leaving other materials unbaked/passthrough. Combining `--material NAME` with `--maps-dir DIR` and no `--out` or `--preview` runs standalone tileable/material synthesis directly to `DIR` (even on material-only `.kiln` scripts with zero parts):
   ```bash

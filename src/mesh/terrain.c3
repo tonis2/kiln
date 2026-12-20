@@ -231,6 +231,111 @@ fn Vec3d[] compute_vertex_normals(PolyMesh* m) @local
 	return vnorms;
 }
 
+fn void compute_vertex_ao_with_adj(PolyMesh* m, VertAdj* adj, double radius, double[] out_ao) @local
+{
+	sz nv = m.verts.len();
+	Vec3d[] vnorms = compute_vertex_normals(m);
+	double rad = math::is_finite(radius) && radius > 1e-6 ? radius : 1.0;
+	int[] visit_stamp = alloc::new_array(tmem, int, nv);
+	uint[] ring1 = alloc::new_array(tmem, uint, nv);
+	int cur_stamp = 1;
+
+	for (sz vi = 0; vi < nv; vi++, cur_stamp++)
+	{
+		Vec3d vn = vnorms[vi];
+		if (vn.dot(vn) <= 0.5) vn = { 0.0, 1.0, 0.0 };
+		Vec3d p0 = m.verts[vi];
+		visit_stamp[vi] = cur_stamp;
+
+		double occ_sum = 0.0;
+		double w_sum = 0.0;
+		sz r1_len = 0;
+
+		for (sz ei = adj.offsets[vi]; ei < adj.offsets[vi + 1]; ei++)
+		{
+			uint u = adj.neighbors[ei];
+			if (visit_stamp[u] == cur_stamp) continue;
+			visit_stamp[u] = cur_stamp;
+			ring1[r1_len++] = u;
+
+			Vec3d delta = m.verts[u] - p0;
+			double dist = math::sqrt(delta.dot(delta));
+			if (dist <= 1e-9 || dist >= rad) continue;
+			double att = 1.0 - dist / rad;
+			double proj = (delta / dist).dot(vn);
+			if (proj > 0.0) occ_sum += proj * att;
+			w_sum += att;
+		}
+
+		for (sz ri = 0; ri < r1_len; ri++)
+		{
+			uint r1 = ring1[ri];
+			for (sz ei = adj.offsets[r1]; ei < adj.offsets[r1 + 1]; ei++)
+			{
+				uint u = adj.neighbors[ei];
+				if (visit_stamp[u] == cur_stamp) continue;
+				visit_stamp[u] = cur_stamp;
+
+				Vec3d delta = m.verts[u] - p0;
+				double dist = math::sqrt(delta.dot(delta));
+				if (dist <= 1e-9 || dist >= rad) continue;
+				double att = 1.0 - dist / rad;
+				double proj = (delta / dist).dot(vn);
+				if (proj > 0.0) occ_sum += proj * att;
+				w_sum += att;
+			}
+		}
+
+		out_ao[vi] = w_sum > 1e-12 ? math::clamp((occ_sum / w_sum) * 2.0, 0.0, 1.0) : 0.0;
+	}
+}
+
+fn void blur_vertex_weights(sz nv, VertAdj* adj, int blur_passes, double[] weights) @local
+{
+	double[] tmp = alloc::new_array(tmem, double, nv);
+	for (int pass = 0; pass < blur_passes; pass++)
+	{
+		for (sz vi = 0; vi < nv; vi++)
+		{
+			sz start = adj.offsets[vi];
+			sz end = adj.offsets[vi + 1];
+			double sum = weights[vi];
+			for (sz ei = start; ei < end; ei++) sum += weights[adj.neighbors[ei]];
+			tmp[vi] = sum / (double)(1 + end - start);
+		}
+		for (sz vi = 0; vi < nv; vi++) weights[vi] = tmp[vi];
+	}
+}
+
+<*
+ Compute per-vertex 2-ring concavity ambient occlusion in `[0, 1]` (`0` = open, `1` = occluded),
+ with optional Laplacian smoothing passes.
+
+ @param [&in] m : "Target mesh"
+ @param radius : "Occlusion falloff radius in meters (values `<= 1e-6` or non-finite default to `1.0`)"
+ @param blur : "Laplacian smoothing passes (clamped to `0..8`)"
+ @param [out] out_ao : "Output occlusion buffer (`len >= m.verts.len()`)"
+ @require out_ao.len >= m.verts.len() : "Output AO buffer too small"
+*>
+fn void compute_vertex_ao(PolyMesh* m, double radius, int blur, double[] out_ao) => @pool()
+{
+	sz nv = m.verts.len();
+	if (m.is_empty() || nv == 0)
+	{
+		for (sz vi = 0; vi < nv; vi++) out_ao[vi] = 0.0;
+		return;
+	}
+
+	VertAdj adj = build_vert_adj(m);
+	double[] weights = alloc::new_array(tmem, double, nv);
+	compute_vertex_ao_with_adj(m, &adj, radius, weights);
+
+	int blur_passes = math::clamp(blur, 0, 8);
+	if (blur_passes > 0) blur_vertex_weights(nv, &adj, blur_passes, weights);
+
+	for (sz vi = 0; vi < nv; vi++) out_ao[vi] = weights[vi];
+}
+
 fn float blend_vcolor_channel(float dst, float src, VColorBlend mode) @local @inline
 {
 	float out;
@@ -630,82 +735,14 @@ fn void op_paint_vcolor(PolyMesh* m, PaintVColorOpts opts, bool[] face_mask = {}
 			}
 
 		case AO:
-			Vec3d[] vnorms = compute_vertex_normals(m);
-			double rad = math::is_finite(opts.radius) && opts.radius > 1e-6 ? opts.radius : 1.0;
-			int[] visit_stamp = alloc::new_array(tmem, int, nv);
-			uint[] ring1 = alloc::new_array(tmem, uint, nv);
-			int cur_stamp = 1;
-
-			for (sz vi = 0; vi < nv; vi++, cur_stamp++)
-			{
-				Vec3d vn = vnorms[vi];
-				if (vn.dot(vn) <= 0.5) vn = { 0.0, 1.0, 0.0 };
-				Vec3d p0 = m.verts[vi];
-				visit_stamp[vi] = cur_stamp;
-
-				double occ_sum = 0.0;
-				double w_sum = 0.0;
-				sz r1_len = 0;
-
-				for (sz ei = adj.offsets[vi]; ei < adj.offsets[vi + 1]; ei++)
-				{
-					uint u = adj.neighbors[ei];
-					if (visit_stamp[u] == cur_stamp) continue;
-					visit_stamp[u] = cur_stamp;
-					ring1[r1_len++] = u;
-
-					Vec3d delta = m.verts[u] - p0;
-					double dist = math::sqrt(delta.dot(delta));
-					if (dist <= 1e-9 || dist >= rad) continue;
-					double att = 1.0 - dist / rad;
-					double proj = (delta / dist).dot(vn);
-					if (proj > 0.0) occ_sum += proj * att;
-					w_sum += att;
-				}
-
-				for (sz ri = 0; ri < r1_len; ri++)
-				{
-					uint r1 = ring1[ri];
-					for (sz ei = adj.offsets[r1]; ei < adj.offsets[r1 + 1]; ei++)
-					{
-						uint u = adj.neighbors[ei];
-						if (visit_stamp[u] == cur_stamp) continue;
-						visit_stamp[u] = cur_stamp;
-
-						Vec3d delta = m.verts[u] - p0;
-						double dist = math::sqrt(delta.dot(delta));
-						if (dist <= 1e-9 || dist >= rad) continue;
-						double att = 1.0 - dist / rad;
-						double proj = (delta / dist).dot(vn);
-						if (proj > 0.0) occ_sum += proj * att;
-						w_sum += att;
-					}
-				}
-
-				weights[vi] = w_sum > 1e-12 ? math::clamp((occ_sum / w_sum) * 2.0, 0.0, 1.0) : 0.0;
-			}
+			compute_vertex_ao_with_adj(m, &adj, opts.radius, weights);
 
 		case CONSTANT:
 			float v = math::clamp(opts.value, 0.0f, 1.0f);
 			for (sz vi = 0; vi < nv; vi++) weights[vi] = (double)v;
 	}
 
-	if (blur_passes > 0)
-	{
-		double[] tmp = alloc::new_array(tmem, double, nv);
-		for (int pass = 0; pass < blur_passes; pass++)
-		{
-			for (sz vi = 0; vi < nv; vi++)
-			{
-				sz start = adj.offsets[vi];
-				sz end = adj.offsets[vi + 1];
-				double sum = weights[vi];
-				for (sz ei = start; ei < end; ei++) sum += weights[adj.neighbors[ei]];
-				tmp[vi] = sum / (double)(1 + end - start);
-			}
-			for (sz vi = 0; vi < nv; vi++) weights[vi] = tmp[vi];
-		}
-	}
+	if (blur_passes > 0) blur_vertex_weights(nv, &adj, blur_passes, weights);
 
 	bool[] active = {};
 	if (has_mask)

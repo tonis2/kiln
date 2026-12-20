@@ -69,6 +69,7 @@ Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
   smooth(angle=35,faces=) / flat(faces=) / mat(name,faces=) / color(hex,faces=)
   carve_curve(path,width=2,depth=0,falloff=1.5,flatten=1,target_y=,bank=0)
   paint_vcolor(channel="r",by="slope|height|curve|noise|tag|ao|constant",blend,strength,invert,blur,faces=)
+  tint/vcolor_{jitter,ao,grad} #see "uv"
   collider("none|box|sphere|capsule|convex|mesh"|proxy,mode="convex",trigger=0,visual=1)
 
 ## Booleans & Stdlib (std/{arch,hardware}.kiln)
@@ -83,15 +84,15 @@ const String SPEC_BOOLEANS @local =
 Manifold CSG keeping materials & watertight CCW topology. Pipeable or direct.
 
 ## Operators
-  add(other,at=...,merge_coplanar=true)       # union
-  cut(other,at=...,merge_coplanar=true)       # subtract, diff
-  intersect(other,at=...,merge_coplanar=true) # common
-  simplify_coplanar(tol=0.5)                  # merge_coplanar
+add(other,at=,merge_coplanar=1) # union
+cut(other,at=,merge_coplanar=1) # subtract,diff
+intersect(other,at=,merge_coplanar=1) # common
+simplify_coplanar(tol=.5) # merge_coplanar
 
 ## Operands & Placement
-  other          Watertight mesh, empty(), or scene part name ("bolt")
-  at=(x,y,z)     Offset copy of 'other'; at=[...] batches list comps
-  merge_coplanar True merges coplanar same-mat faces so bevel(sharp) works
+other: watertight mesh, empty(), or part name ("bolt")
+at=(x,y,z): offset copy of 'other'; at=[...] batches list comps
+merge_coplanar: merges coplanar same-mat faces so bevel(sharp) works
 
 ## Examples
   flange = box(1.6,.2,1.6) | bevel(vertical,.18,segs=3) | cut(cyl(.32,.6))
@@ -297,46 +298,49 @@ const String SPEC_PRESETS @local =
 Usage: preset("name", color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0)
 3D Y-up object space driven by baked AO, edge_wear, cavity, and curvature.
 
-  rusted_steel       Brushed steel + pitted iron-oxide rust blooms
-  painted_metal      Satin paint + chipped edges over scratched steel
-  brushed_steel      Anisotropic brushed steel + micro-scratches
-  weathered_copper   Copper + matte teal verdigris patina
-  anodized_aluminum  Bead-blasted aluminum + metallic edge scuffs
-  rally_paint        Clearcoat auto paint + chipped edges + lower grime
-  cast_iron          Sand-cast pitted iron + burnished edges
-  concrete           Poured concrete + pores + moss
-  oak_wood           3D oak growth rings + fiber grain + satin varnish
-  rubber_tire        Matte rubber + pebble grain + lower dust
-  stone_brick        Triplanar dressed stone blocks + mortar + moss
-  fabric             Woven cross-hatch fibers + soft fold variation
-  stylized_paint     Painterly brushed color + rim highlights + cavity shading`;
+  rusted_steel: Brushed steel+pitted rust
+  painted_metal: Satin paint+chipped steel edges
+  brushed_steel: Anisotropic steel+micro-scratches
+  weathered_copper: Copper+teal verdigris patina
+  anodized_aluminum: Bead-blasted aluminum+edge scuffs
+  rally_paint: Clearcoat paint+chipped edges+grime
+  cast_iron: Pitted iron+burnished edges
+  concrete: Poured concrete+pores+moss
+  oak_wood: 3D oak rings+fiber grain+varnish
+  rubber_tire: Matte rubber+pebble grain+dust
+  stone_brick: Triplanar stone blocks+mortar+moss
+  fabric: Woven cross-hatch fibers+folds
+  stylized_paint: Painterly brush+rim+cavity`;
 
 const String SPEC_UV @local =
-`# .kiln UV Mapping & Procedural PBR Baking
-Primitives/builders emit 1UV=1m UVs; merge() backfills UVs; mat(...,world_uv=) projects final world UVs; unwrap() packs custom atlases.
+`# .kiln UV, Trim Sheets & PBR Baking
+Prims emit 1UV=1m; merge() backfills; mat(...,world_uv=) projects final world UVs.
 
-## UV Operators
-  mesh | unwrap(angle=45,margin=.01) # LSCM unwrap + skyline pack
-  mesh | uv_project(mode="box",scale=1,axis=y,flip_v=false,offset=(0,0)) # box|planar|cylindrical|slope
-  mesh | uv_jitter(offset=1,rot=0,seed=0,rot_step=0,scale=0,flip=false,flip_u=false,flip_v=false,faces=all) # per-island UV jitter for tileables
-  mesh | uv_weight(weight,faces=all) # per-face texel priority [0.1..8]
-  atlas(parts=[],angle=45,margin=.01) # pack parts into shared [0,1]^2
-  bake_from(high,distance=0,cage_offset=0,match_tags=true,maps="normal,ao,curvature") # bake_transfer
+## UV & Trim Ops
+unwrap(angle=45,margin=.01) # LSCM+skyline
+uv_project(mode="box",scale=1|(su,sv),axis=y,rot=0,flip_u=0,flip_v=0,offset=(0,0),faces=,tag=) # box|planar|cylindrical|slope
+uv_transform(scale=1|(su,sv),offset=(0,0),rot=0,flip_u=0,flip_v=0,pivot=(0,0),center=0,faces=,tag=)
+uv_jitter(offset=1|(du,dv),rot=0,seed=0,rot_step=0,scale=0,flip=0,flip_u=0,flip_v=0,faces=,tag=) # (1,0)=strip-safe
+uv_weight(w,faces=all) # [0.1..8] | atlas(parts=[],angle=45,margin=.01)
+bake_from(high,distance=0,cage_offset=0,match_tags=1,maps="normal,ao,curvature")
+sheet=trim_sheet(mat=none,regions={k:desc},size=(0,0),meters=1,pad=0,grid=(0,0),units="uv") # pad=px(needs size)
+strip(v0,v1,axis="u",pad=-1,meters=0,px=0)|rect(u0,v0,u1,v1,pad=-1,px=0)|cell(col,row,w=1,h=1,mode="rect")
+# sheet.{material,regions,size,meters,grid,<name>}, sheet["<name>"], len(sheet)
+trim(sheet,"r",faces=,tag=,proj="auto",fit="auto",axis=y,tile=1,rot=0,flip_u=0,flip_v=0,offset=(0,0),align=.5,align_long_edge=1,apply_mat=1)
+trim(rect=(u0,v0,u1,v1)|strip=(v0,v1),axis="u",pad=0,meters=1,...)
+tint(color,strength=1,blend="mul|replace|add|mix",sharp=1,faces=,tag=)
+vcolor_jitter(val=.12,hue=0,sat=0,seed=0,by="island|face|part",sharp=1,faces=,tag=)
+vcolor_ao(strength=.45,radius=.35,blur=1,faces=,tag=)
+vcolor_grad(bottom,top,axis=y,lo=0,hi=1,strength=1,blend="mul",faces=,tag=) # from=/to=
 
-## Baking, Views & Debug Camera (MCP & CLI bake/eval/export)
-  bake_res    Res 32..4096 (0=flat; CLI bake default 512)
-  atlas       Pack all materials & parts into 1 atlas/mat (--atlas)
-  ao_samples  Contact AO samples/texel (default 32; 0 disables)
-  ao_in_albedo Dielectric crevice AO darkening in albedo (0..1; default .30)
-  channel     shaded|clay|albedo|normal|roughness|metallic|ao|uv
-  view        quad|iso|front|back|right|left|top|ring|strip (--anim-frames N, --time T)
-  camera      cam_{yaw,pitch,zoom,dist,pos,target,perspective,fov}, focus (CLI --cam-* / --focus)
-  maps_dir    Write albedo/orm/normal/emissive maps (PNG or KTX2 matching --textures)
-  preset      Global smart material preset override
-  textures    png (default), ktx2 (ETC1S color, UASTC normal/ORM), uastc, etc1s
-  ktx_quality KTX2 quality (1..100, default 90)
-  cull_hidden Drop 100%-covered flush faces (--cull-hidden)
-  lods / lod_ratio Emit 2..8 LODs with ratio 0.05..0.95 (--lods, --lod-ratio)`;
+## Bake & Preview (CLI/MCP)
+bake_res: 32..4096 (0=flat; CLI default 512) | atlas (--atlas)
+ao_samples: default 32 (0=off) | ao_in_albedo: 0..1 (default .30)
+channel: shaded|clay|albedo|normal|roughness|metallic|ao|uv
+view: quad|iso|front|back|right|left|top|ring|strip (--anim-frames N,--time T)
+camera: cam_{yaw,pitch,zoom,dist,pos,target,perspective,fov}, focus
+maps_dir | preset | textures: png|ktx2|uastc|etc1s | ktx_quality (1..100,def 90)
+cull_hidden (--cull-hidden) | lods (2..8), lod_ratio (0.05..0.95)`;
 
 const String SPEC_EXPRESSIONS @local =
 `# .kiln Expressions & Grammar
@@ -348,12 +352,10 @@ const String SPEC_EXPRESSIONS @local =
   Records: {k: v, "key": v}, {} (access r.k or r["key"])
 
 ## Precedence (lowest to highest)
-  1. Ternary:   cond ? a : b (right, multiline '?', ':') | 2. Pipe: a | b (left, multiline '|')
-  3. OR:        ||, or                                   | 4. AND:  &&, and
-  5. Eq:        ==, !=                                   | 6. Cmp:  <, <=, >, >=
-  7. Add:       +, - (multiline '+')                     | 8. Intersect: & (selectors)
-  9. Mul:       *, /, %              | 10. Unary: -, !, not
- 11. Postfix:   f(a, k=v), xs[i], obj.field (body.max.y, body.size)
+1.Ternary: c ? a : b (right,multiline '?',':') | 2.Pipe: a | b (left,multiline '|')
+3.OR: ||,or | 4.AND: &&,and | 5.Eq: ==,!= | 6.Cmp: <,<=,>,>=
+7.Add: +,- (multiline '+') | 8.Intersect: & (selectors) | 9.Mul: *,/,%
+10.Unary: -,!,not | 11.Postfix: f(a,k=v), xs[i], obj.field
 
 ## Keywords (11)
   def, material, import, for, in, if, true, false, and, or, not
