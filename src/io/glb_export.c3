@@ -1815,6 +1815,33 @@ fn bool bucket_has_textures(GlbExportCtx* ctx, MatId mid, tex::BakedPart* baked_
 	return false;
 }
 
+fn bool bucket_uses_vcolor_mask(GlbExportCtx* ctx, MatId mid, tex::BakedPart* baked_part) @private
+{
+	if (ctx.shared_mat_override >= 0) return false;
+	if (baked_part != null)
+	{
+		if (try btex = baked_part.find_texture(mid))
+		{
+			foreach (&el : btex.export_layers)
+			{
+				if (el.mask_source == VERTEX_COLOR) return true;
+			}
+			return false;
+		}
+	}
+	if (ctx.opts.baked != null)
+	{
+		if (try sbtex = ctx.opts.baked.find_shared_texture(mid))
+		{
+			foreach (&el : sbtex.export_layers)
+			{
+				if (el.mask_source == VERTEX_COLOR) return true;
+			}
+		}
+	}
+	return false;
+}
+
 // Core glTF 2.0 linear RGBA vertex colors encoded as normalized UNSIGNED_SHORT VEC4 (16-bit precision for dark linear values).
 fn uint add_vertex_colors(GltfBuilder* builder, Vec4[] data) @private
 {
@@ -2227,6 +2254,23 @@ fn sz? emit_tri_primitives(
 		}
 	}
 
+	// When any bucket reads COLOR_0 as a vertex_color layer mask, omit COLOR_0 on unmasked
+	// buckets so glTF 2.0 consumers don't multiply unrelated albedos by the mask channels.
+	bool[] vcolor_mask_bucket = {};
+	bool any_vcolor_mask_bucket = false;
+	if (has_colors && bucket_count >= 2)
+	{
+		vcolor_mask_bucket = alloc::new_array(tmem, bool, bucket_count);
+		for (sz b = 0; b < bucket_count; b++)
+		{
+			if (bucket_uses_vcolor_mask(ctx, prim_mats[b], baked_part))
+			{
+				vcolor_mask_bucket[b] = true;
+				any_vcolor_mask_bucket = true;
+			}
+		}
+	}
+
 	sz emitted_prims = 0;
 	for (sz b = 0; b < bucket_count; b++)
 	{
@@ -2256,6 +2300,7 @@ fn sz? emit_tri_primitives(
 
 		uint gltf_mat = resolve_bucket_material(ctx, baked_part, multi_part, prim_mats[b], baked_mat_remap)!;
 		sz[] bucket_tris = ordered_tris[offsets[b]:mat_counts[b]];
+		bool prim_has_colors = has_colors && (!any_vcolor_mask_bucket || vcolor_mask_bucket[b]);
 		emit_primitive_bucket(
 			ctx,
 			gltf_mesh,
@@ -2265,7 +2310,7 @@ fn sz? emit_tri_primitives(
 			bucket_tris,
 			has_uvs,
 			has_tangents,
-			has_colors,
+			prim_has_colors,
 			remap,
 			seen,
 			(uint)(b + 1),

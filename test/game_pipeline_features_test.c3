@@ -993,3 +993,80 @@ s_pil = box(0.3, 0.4, 0.2) | against("wall/pilaster_r", side=right, embed=0.02)
 	defer bad.free();
 	test::eq(bad.ok, false);
 }
+
+fn void test_multimaterial_vcolor_mask_omits_color0_on_unmasked_primitives()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`material m_masked = pbr("#b8ae9c", rough=0.72, tileable=true)
+  | overlay(name="moss", color="#506340", rough=0.92, mask="vcolor.r")
+material m_tex_only = pbr("#9b5a3c", rough=0.68, tileable=true)
+  | overlay(name="soot", color="#3f2e24", blend="multiply", opacity=0.5, mask=fbm(4.0, 2), res=32)
+material m_plain = pbr("#6f4428", rough=0.64, tileable=true)
+
+wall = merge([
+  box(2.0, 2.0, 0.4) | tag("masked"),
+  box(1.0, 1.5, 0.2) | move(0.0, -0.25, 0.3) | tag("tex_only"),
+  box(0.8, 1.4, 0.1) | move(0.0, -0.3, 0.45) | tag("plain")
+])
+  | ground()
+  | paint_vcolor(channel="r", by="height", min_y=0.0, max_y=2.0, invert=true)
+  | mat(m_masked, faces=by_tag("masked"))
+  | mat(m_tex_only, faces=by_tag("tex_only"))
+  | mat(m_plain, faces=by_tag("plain"))
+`;
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	tex::BakedScene baked = tex::bake_scene(
+		&ev.scene,
+		&ev.tex_programs,
+		{ .bake = { .res = 32, .disable_ao = true, .gutter_px = 1 }, .skip_flat_materials = true },
+		null,
+		mem
+	)!!;
+	defer baked.free();
+
+	String glb_path = "/tmp/kiln_gp_multimat_vcolor_mask.glb";
+	defer (void)file::delete(glb_path);
+	(void)glb::export_glb(&ev.scene, glb_path, { .baked = &baked })!!;
+
+	gltf::GltfStream s = gltf::open(glb_path)!!;
+	defer s.close();
+	int wi = find_node_idx(&s.gltf, "wall");
+	assert(wi >= 0, "wall node missing");
+	gltf::Primitive[] prims = s.gltf.meshes[(uint)s.gltf.nodes[wi].mesh].primitives.array_view();
+	test::eq(prims.len, (sz)3);
+
+	sz masked_count = 0;
+	sz unmasked_count = 0;
+	foreach (prim : prims)
+	{
+		uint mi = (uint)prim.attributes["material"]!!;
+		bool has_vcolor_layer = false;
+		if (s.gltf.materials[mi].layers_ext.present)
+		{
+			foreach (el : s.gltf.materials[mi].layers_ext.layers)
+			{
+				if (el.mask.source == gltf::LayerMaskSource.VERTEX_COLOR) has_vcolor_layer = true;
+			}
+		}
+		bool has_col0 = @ok(prim.attributes["COLOR_0"]);
+		if (has_vcolor_layer)
+		{
+			test::eq(has_col0, true);
+			masked_count++;
+		}
+		else
+		{
+			test::eq(has_col0, false);
+			unmasked_count++;
+		}
+	}
+	test::eq(masked_count, (sz)1);
+	test::eq(unmasked_count, (sz)2);
+}
