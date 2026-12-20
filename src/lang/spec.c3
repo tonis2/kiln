@@ -2,7 +2,7 @@
  Progressive, token-efficient `.kiln` language documentation for AI agents.
 
  Agents request only the topic they need (`core`, `modeling`, `booleans`, `sculpt`, `selectors`,
- `curves`, `deform`, `materials`, `tex_nodes`, `presets`, `uv`, `vfx`, `expressions`, `mcp`) rather than
+ `curves`, `deform`, `materials`, `tex_nodes`, `presets`, `uv`, `trim`, `vfx`, `expressions`, `mcp`) rather than
  loading the entire reference up front.
 *>
 module kiln::lang;
@@ -29,7 +29,7 @@ Leading '|', '?', ':', '+' continue expressions across newlines (leading '-' sta
   posts   = [post() | move(x,0,0) for x in range(-2,3) if x != 0]
   flange  = plate | cut(cyl(.08,.5), at=[(cos(rad(i*60))*.5,0,sin(rad(i*60))*.5) for i in range(6)])
 
-Topics: core (default), modeling, booleans, sculpt, selectors, curves, geo, deform, materials, tex_nodes, presets, uv, vfx, expressions, mcp.`;
+Topics: core (default), modeling, booleans, sculpt, selectors, curves, geo, deform, materials, tex_nodes, presets, uv, trim, vfx, expressions, mcp.`;
 
 const String SPEC_MODELING @local =
 `# .kiln Modeling Reference
@@ -69,7 +69,7 @@ Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
   smooth(angle=35,faces=) / flat(faces=) / mat(name,faces=) / color(hex,faces=)
   carve_curve(path,width=2,depth=0,falloff=1.5,flatten=1,target_y=,bank=0)
   paint_vcolor(channel="r",by="slope|height|curve|noise|tag|ao|constant",blend,strength,invert,blur,faces=)
-  tint/vcolor_{jitter,ao,grad} #see "uv"
+  tint/vcolor_{jitter,ao,grad} #see "trim"
   collider("none|box|sphere|capsule|convex|mesh"|proxy,mode="convex",trigger=0,visual=1)
 
 ## Booleans & Stdlib (std/{arch,hardware}.kiln)
@@ -77,7 +77,7 @@ Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
   std/arch: plank,beam,column_pillar,arch_block,stair_flight,window_frame,battlement,roof_{gable,hip,pyramid},shingle_slope,dormer,chimney,porch_hood,frame_rect,half_timber_bay,fence,stone_wall,strata_slab,arc_{wall,roof},place_on_arc,cobble_path,fence_along
   std/hardware: hex_bolt,rivet,washer,hex_nut,bracket_l,handle_bar,crate_latch,wheel,gear,radial_ticks,clock_dial
 
-Also: booleans,sculpt,selectors,curves,deform,materials,presets,uv.`;
+Also: booleans,sculpt,selectors,curves,deform,materials,presets,uv,trim.`;
 
 const String SPEC_BOOLEANS @local =
 `# .kiln Booleans (CSG) Reference
@@ -187,7 +187,7 @@ Pipeable (mesh | op(...)) or direct (op(mesh,...)); preserves topology.
   deform("bend",axis=y,dir=x,angle=90,subdivs=0) / bend(...)
   deform("twist",axis=y,angle=90,subdivs=0) / twist(...)
   deform("taper",axis=y,factor=.5,subdivs=0) / taper(...)
-  deform("bulge",axis=y,amount=.25,subdivs=0) / bulge(...)
+  deform("bulge",axis=y,amount=.25,subdivs=0,origin=) / bulge(...) # origin=(x,y,z) radial center
   deform("lattice",corners=[8 3-tuples],subdivs=0) # ix|(iy<<1)|(iz<<2)
   deform("curve",path=[3-tuples],axis=y,subdivs=0)
   deform("displace",amplitude=.05,scale=2,octaves=3,seed=0,subdivs=0) / displace(...)
@@ -313,25 +313,17 @@ Usage: preset("name", color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=
   stylized_paint: Painterly brush+rim+cavity`;
 
 const String SPEC_UV @local =
-`# .kiln UV, Trim Sheets & PBR Baking
+`# .kiln UV & PBR Baking
 Prims emit 1UV=1m; merge() backfills; mat(...,world_uv=) projects final world UVs.
 
-## UV & Trim Ops
+## UV Ops
 unwrap(angle=45,margin=.01) # LSCM+skyline
 uv_project(mode="box",scale=1|(su,sv),axis=y,rot=0,flip_u=0,flip_v=0,offset=(0,0),faces=,tag=) # box|planar|cylindrical|slope
 uv_transform(scale=1|(su,sv),offset=(0,0),rot=0,flip_u=0,flip_v=0,pivot=(0,0),center=0,faces=,tag=)
 uv_jitter(offset=1|(du,dv),rot=0,seed=0,rot_step=0,scale=0,flip=0,flip_u=0,flip_v=0,faces=,tag=) # (1,0)=strip-safe
 uv_weight(w,faces=all) # [0.1..8] | atlas(parts=[],angle=45,margin=.01)
 bake_from(high,distance=0,cage_offset=0,match_tags=1,maps="normal,ao,curvature")
-sheet=trim_sheet(mat=none,regions={k:desc},size=(0,0),meters=1,pad=0,grid=(0,0),units="uv") # pad=px(needs size)
-strip(v0,v1,axis="u",pad=-1,meters=0,px=0)|rect(u0,v0,u1,v1,pad=-1,px=0)|cell(col,row,w=1,h=1,mode="rect")
-# sheet.{material,regions,size,meters,grid,<name>}, sheet["<name>"], len(sheet)
-trim(sheet,"r",faces=,tag=,proj="auto",fit="auto",axis=y,tile=1,rot=0,flip_u=0,flip_v=0,offset=(0,0),align=.5,align_long_edge=1,apply_mat=1)
-trim(rect=(u0,v0,u1,v1)|strip=(v0,v1),axis="u",pad=0,meters=1,...)
-tint(color,strength=1,blend="mul|replace|add|mix",sharp=1,faces=,tag=)
-vcolor_jitter(val=.12,hue=0,sat=0,seed=0,by="island|face|part",sharp=1,faces=,tag=)
-vcolor_ao(strength=.45,radius=.35,blur=1,faces=,tag=)
-vcolor_grad(bottom,top,axis=y,lo=0,hi=1,strength=1,blend="mul",faces=,tag=) # from=/to=
+# Trim sheets & albedo vertex colors: see "trim".
 
 ## Bake & Preview (CLI/MCP)
 bake_res: 32..4096 (0=flat; CLI default 512) | atlas (--atlas)
@@ -341,6 +333,31 @@ view: quad|iso|front|back|right|left|top|ring|strip (--anim-frames N,--time T)
 camera: cam_{yaw,pitch,zoom,dist,pos,target,perspective,fov}, focus
 maps_dir | preset | textures: png|ktx2|uastc|etc1s | ktx_quality (1..100,def 90)
 cull_hidden (--cull-hidden) | lods (2..8), lod_ratio (0.05..0.95)`;
+
+const String SPEC_TRIM @local =
+`# .kiln Trim Sheets & Albedo Vertex Colors
+Pure horizontal/vertical strips + rects shared across props, tinted via linear COLOR_0.
+
+## Declaring trim_sheet(...)
+sheet=trim_sheet(mat=none,regions={k:desc},size=(0,0),meters=1,pad_px=0,pad_uv=0,grid=(0,0),units="uv")
+strip(v0,v1,axis="u",pad=-1,pad_px=,pad_uv=,meters=0,px=0) # full-span pads cross-axis only
+rect(u0,v0,u1,v1,pad=-1,pad_px=,pad_uv=,meters=0,px=0)
+cell(col,row,w=1,h=1,mode="rect",pad=-1,pad_px=,pad_uv=,meters=0) # row=0 at V=0; needs grid=
+# pad_px= always pixels (needs size=); pad_uv= always UV; pad= keeps legacy defaults (sheet=px, region=units, trim=uv).
+# Inspect: sheet.{material,regions,size,meters,grid,<name>}, sheet["<name>"], len(sheet).
+
+## Mapping trim(...)
+trim(sheet,"r",faces=,tag=,proj="auto",fit="auto",axis=y,tile=1,rot=0,flip_u=0,flip_v=0,offset=(0,0),align=.5,align_long_edge=1,apply_mat=1,pad_px=,pad_uv=)
+trim(rect=(u0,v0,u1,v1)|strip=(v0,v1),axis="u",pad=0,meters=1,...) # one-off inline region
+proj: auto | face | box | planar | cylindrical | column (per-stave welded lathe/cyl) | existing
+fit:  auto | stretch | contain | cover | meter | square (1:1 texel aspect on strips/rects)
+
+## Albedo Vertex Colors (TINT mode, sRGB -> linear COLOR_0)
+tint(color,strength=1,blend="mul|replace|add|mix",sharp=1,faces=,tag=)
+vcolor_jitter(val=.12,hue=0,sat=0,seed=0,by="island|face|part",sharp=1,faces=,tag=)
+vcolor_ao(strength=.45,radius=.35,blur=1,faces=,tag=)
+vcolor_grad(bottom,top,axis=y,lo=0,hi=1,strength=1,blend="mul",faces=,tag=) # from=/to=
+# Neutral backfill is {1,1,1,1} in TINT mode vs {0,0,0,1} in paint_vcolor() MASK mode; keep separate meshes.`;
 
 const String SPEC_EXPRESSIONS @local =
 `# .kiln Expressions & Grammar
@@ -366,7 +383,7 @@ const String SPEC_EXPRESSIONS @local =
 const String SPEC_MCP @local =
 `# .kiln MCP Agent Workflow
 1. Discover: inspect(topic="core"), modeling, booleans, sculpt, selectors,
-   curves, deform, materials, tex_nodes, presets, uv, vfx, expressions.
+   curves, deform, materials, tex_nodes, presets, uv, trim, vfx, expressions.
 2. Build: eval .kiln scripts/statements (import "std/..."); errors roll back atomically.
 3. Verify: inspect returns bounds, UV metrics, grounded/supported, render_verts/acmr,
    budget summary; lint=true checks contacts (contact|intersecting|near_gap) & issues.
@@ -435,7 +452,7 @@ PointFrames plug straight into instances() and list comprehensions ([p for p in 
   std/organic.kiln: ivy_leaf, ivy_vine, climbing_vines, moss_scatter`;
 
 const String SPEC_UNKNOWN @local =
-`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, geo (aliases scatter, points, geo_pipe), deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, vfx (aliases anim, animation), expressions, mcp.`;
+`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, geo (aliases scatter, points, geo_pipe), deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, trim (aliases trim_sheet, trim_sheets, vcolor), vfx (aliases anim, animation), expressions, mcp.`;
 
 <*
  Return concise `.kiln` reference documentation for a progressive disclosure topic.
@@ -479,6 +496,10 @@ fn String get_spec(String topic = "")
 		case "graph":       return SPEC_TEX_NODES;
 		case "presets":     return SPEC_PRESETS;
 		case "uv":          return SPEC_UV;
+		case "trim":
+		case "trim_sheet":
+		case "trim_sheets":
+		case "vcolor":      return SPEC_TRIM;
 		case "vfx":
 		case "anim":
 		case "animation":   return SPEC_VFX;

@@ -110,7 +110,7 @@ const String SCHEMA_EVAL @local =
 const String SCHEMA_INSPECT @local =
 	`{"type":"object","properties":{`
 	`"part":{"type":"string","description":"Optional part, group, or instance set name to inspect; omit for all visible items."},`
-	`"topic":{"type":"string","enum":["core","modeling","booleans","sculpt","selectors","curves","deform","materials","tex_nodes","presets","uv","vfx","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
+	`"topic":{"type":"string","enum":["core","modeling","booleans","sculpt","selectors","curves","geo","deform","materials","tex_nodes","presets","uv","trim","vfx","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
 	`"lint":{"type":"boolean","description":"Include triangle-level assembly contacts and geometry/assembly lint checks (default false)."},`
 	`"contacts":{"type":"string","enum":["all","cross-group","summary"],"description":"Contact filtering mode when lint is enabled: 'all' (default), 'cross-group' (suppress intra-group/intra-prototype overlaps in contacts and lint), or 'summary' (omit raw contacts list, keep contacts_summary counts)."}`
 	`}}`;
@@ -165,7 +165,7 @@ fn mcp::Server new_mcp_server(ServerHost* host)
 	server.add_tool({
 		.name = "inspect",
 		.description = "Inspect scene topology, bounds, UV coverage, texel density, budget summary, materials, and optional triangle-level contacts/lint "
-			"checks — or pass `topic` (core, modeling, booleans, sculpt, selectors, curves, deform, materials, tex_nodes, presets, uv, vfx, expressions, mcp) to read concise .kiln docs.",
+			"checks — or pass `topic` (core, modeling, booleans, sculpt, selectors, curves, geo, deform, materials, tex_nodes, presets, uv, trim, vfx, expressions, mcp) to read concise .kiln docs.",
 		.input_schema = SCHEMA_INSPECT,
 		.handler = &tool_inspect,
 		.user_data = host,

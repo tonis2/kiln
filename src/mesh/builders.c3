@@ -1082,8 +1082,19 @@ fn PolyMesh? build_lathe(
 	if (count < 2) return INVALID_BUILDER_ARGS~;
 
 	bool closed_profile = count >= 3 && (cleaned[count - 1] - cleaned[0]).length_sq() <= 1e-20;
-	if (closed_profile) count--;
-	if (closed_profile && count < 3) return INVALID_BUILDER_ARGS~;
+	if (closed_profile)
+	{
+		count--;
+		if (count < 3) return INVALID_BUILDER_ARGS~;
+	}
+	else if (count >= 3
+		&& cleaned[0].x > LATHE_POLE_EPS
+		&& cleaned[count - 1].x > LATHE_POLE_EPS
+		&& math::abs(cleaned[0].y - cleaned[count - 1].y) <= LATHE_POLE_EPS)
+	{
+		// Bridge off-axis endpoints at the same Y into an annular band instead of two overlapping caps.
+		closed_profile = true;
+	}
 
 	bool full_revolve = (360.0 - angle_deg) <= 1e-9;
 	double total_angle = full_revolve ? (2.0 * math::PI) : kmath::deg_to_rad(angle_deg);

@@ -1268,3 +1268,348 @@ fn void test_glb_merge_all_tint_backfills_white()
 	test::eq(saw_mid, true);
 	test::gt(min_rgb, 13000u);
 }
+
+fn void test_preview_skips_collider_only_parts_and_groups()
+{
+	Scene base_scene;
+	base_scene.init(mem);
+	defer base_scene.free();
+	MatId mat = base_scene.upsert_material({
+		.name = "red",
+		.base_color = { 0.8f, 0.2f, 0.1f, 1.0f },
+		.roughness = 0.6f,
+	});
+	PolyMesh box = mesh::prim_box(1.0, 1.0, 1.0)!!;
+	box.set_material(mat);
+	base_scene.set_part("hero", box);
+
+	Scene with_triggers;
+	with_triggers.init(mem);
+	defer with_triggers.free();
+	MatId mat2 = with_triggers.upsert_material({
+		.name = "red",
+		.base_color = { 0.8f, 0.2f, 0.1f, 1.0f },
+		.roughness = 0.6f,
+	});
+	PolyMesh box2 = mesh::prim_box(1.0, 1.0, 1.0)!!;
+	box2.set_material(mat2);
+	with_triggers.set_part("hero", box2);
+
+	PolyMesh trig_top = mesh::prim_box(8.0, 8.0, 8.0)!!;
+	trig_top.collider = BOX;
+	trig_top.collider_is_trigger = true;
+	trig_top.collider_only = true;
+	with_triggers.set_part("trig_top", trig_top);
+
+	SceneGroup grp;
+	grp.init(mem);
+	PolyMesh trig_child = mesh::prim_box(12.0, 12.0, 12.0)!!;
+	trig_child.collider = BOX;
+	trig_child.collider_only = true;
+	grp.add_mesh("trig_child", trig_child);
+	with_triggers.set_group("grp", grp);
+
+	Image img_base = preview::render_scene_image(&base_scene, {
+		.view = FRONT, .width = 128, .height = 128, .channel = SHADED,
+	}, mem)!!;
+	defer img_base.free();
+
+	Image img_trig = preview::render_scene_image(&with_triggers, {
+		.view = FRONT, .width = 128, .height = 128, .channel = SHADED,
+	}, mem)!!;
+	defer img_trig.free();
+
+	test::eq(img_base.pixels.len, img_trig.pixels.len);
+	for (sz i = 0; i < img_base.pixels.len; i++)
+	{
+		test::eq(img_base.pixels[i], img_trig.pixels[i]);
+	}
+
+	// Explicit single-part render still shows the collider_only mesh when requested by name.
+	Image img_single = preview::render_scene_image(&with_triggers, {
+		.view = FRONT, .width = 64, .height = 64, .part_name = "trig_top", .channel = SHADED,
+	}, mem)!!;
+	defer img_single.free();
+	test::gt(img_single.pixels.len, (sz)0);
+}
+
+fn void test_trim_fit_square_and_non_square_sheet()
+{
+	// STRIP_U on 2048x1024 sheet (aspect 2.0): band v=[0.0, 0.25] (256 px tall), 0.08 m hoop.
+	TrimSheet sheet;
+	sheet.init(mem);
+	defer sheet.free();
+	sheet.tex_w = 2048.0;
+	sheet.tex_h = 1024.0;
+	sheet.meters = 1.2;
+	sheet.add_region({
+		.name = "hoop",
+		.kind = STRIP_U,
+		.u0 = 0.0, .v0 = 0.0, .u1 = 1.0, .v1 = 0.25,
+		.pad_u = 0.0, .pad_v = 0.0, .meters = 1.2,
+	});
+	sheet.add_region({
+		.name = "vert",
+		.kind = STRIP_V,
+		.u0 = 0.0, .v0 = 0.0, .u1 = 0.25, .v1 = 1.0,
+		.pad_u = 0.0, .pad_v = 0.0, .meters = 1.2,
+	});
+	sheet.add_region({
+		.name = "tile",
+		.kind = RECT,
+		.u0 = 0.0, .v0 = 0.0, .u1 = 0.5, .v1 = 0.5,
+		.pad_u = 0.0, .pad_v = 0.0, .meters = 1.0,
+	});
+
+	double aspect = sheet.tex_w / sheet.tex_h;
+	PolyMesh hoop = kiln_trim_vcolor_helpers::make_open_hoop(0.3, 0.08, 16);
+	defer hoop.free();
+	TrimMapOpts ho = mesh::default_trim_map_opts(sheet.effective_region(sheet.find_region("hoop")!!));
+	ho.proj = CYLINDRICAL;
+	ho.fit = mesh::parse_trim_fit("square")!!;
+	ho.sheet_aspect = aspect;
+	mesh::op_uv_trim(&hoop, ho)!!;
+
+	float u_min = float::max;
+	float u_max = -float::max;
+	float v_min = float::max;
+	float v_max = -float::max;
+	foreach (uv : hoop.uvs)
+	{
+		if (uv.x < u_min) u_min = uv.x;
+		if (uv.x > u_max) u_max = uv.x;
+		if (uv.y < v_min) v_min = uv.y;
+		if (uv.y > v_max) v_max = uv.y;
+	}
+	double circ = 2.0 * math::PI * 0.3;
+	double px_u = (double)(u_max - u_min) * sheet.tex_w;
+	double px_v = (double)(v_max - v_min) * sheet.tex_h;
+	// Texel density along U and V must match 1:1 (px_u / circ == px_v / 0.08).
+	test::eq_approx(px_u / circ, px_v / 0.08, delta: 1.0);
+
+	// STRIP_V with proportional alias on a vertical 0.08 m wide x 0.6 m tall strip.
+	PolyMesh vstrip = mesh::prim_plane(0.08, 0.6, 1, 1)!!;
+	defer vstrip.free();
+	mesh::op_rot(&vstrip, 90.0, 0.0, 0.0);
+	TrimMapOpts vo = mesh::default_trim_map_opts(sheet.effective_region(sheet.find_region("vert")!!));
+	vo.proj = FACE;
+	vo.fit = mesh::parse_trim_fit("proportional")!!;
+	vo.sheet_aspect = aspect;
+	mesh::op_uv_trim(&vstrip, vo)!!;
+
+	float vu_min = float::max;
+	float vu_max = -float::max;
+	float vv_min = float::max;
+	float vv_max = -float::max;
+	foreach (uv : vstrip.uvs)
+	{
+		if (uv.x < vu_min) vu_min = uv.x;
+		if (uv.x > vu_max) vu_max = uv.x;
+		if (uv.y < vv_min) vv_min = uv.y;
+		if (uv.y > vv_max) vv_max = uv.y;
+	}
+	double v_px_u = (double)(vu_max - vu_min) * sheet.tex_w;
+	double v_px_v = (double)(vv_max - vv_min) * sheet.tex_h;
+	test::eq_approx(v_px_u / 0.08, v_px_v / 0.6, delta: 1.0);
+
+	// RECT with SQUARE preserves 4:1 quad aspect inside the 0.5x0.5 (1024x512 px -> 2:1) rect.
+	PolyMesh rquad = mesh::prim_plane(4.0, 1.0, 1, 1)!!;
+	defer rquad.free();
+	TrimMapOpts ro = mesh::default_trim_map_opts(sheet.effective_region(sheet.find_region("tile")!!));
+	ro.proj = FACE;
+	ro.fit = SQUARE;
+	ro.sheet_aspect = aspect;
+	mesh::op_uv_trim(&rquad, ro)!!;
+
+	float ru_min = float::max;
+	float ru_max = -float::max;
+	float rv_min = float::max;
+	float rv_max = -float::max;
+	foreach (uv : rquad.uvs)
+	{
+		test::ge((double)uv.x, -1e-6);
+		test::le((double)uv.x, 0.5 + 1e-6);
+		test::ge((double)uv.y, -1e-6);
+		test::le((double)uv.y, 0.5 + 1e-6);
+		if (uv.x < ru_min) ru_min = uv.x;
+		if (uv.x > ru_max) ru_max = uv.x;
+		if (uv.y < rv_min) rv_min = uv.y;
+		if (uv.y > rv_max) rv_max = uv.y;
+	}
+	double r_px_u = (double)(ru_max - ru_min) * sheet.tex_w;
+	double r_px_v = (double)(rv_max - rv_min) * sheet.tex_h;
+	test::eq_approx(r_px_u / r_px_v, 4.0, delta: 0.02);
+}
+
+fn void test_trim_proj_column_welded_lathe_barrel()
+{
+	Vec2d[6] prof = {
+		{ 0.0, 0.0 },
+		{ 0.25, 0.0 },
+		{ 0.34, 0.28 },
+		{ 0.34, 0.56 },
+		{ 0.25, 0.84 },
+		{ 0.0, 0.84 },
+	};
+	int segs = 12;
+	PolyMesh barrel = mesh::build_lathe(prof[..], segs, 360.0)!!;
+	defer barrel.free();
+
+	TrimRegion plank = {
+		.name = "plank",
+		.kind = STRIP_U,
+		.u0 = 0.0, .v0 = 0.25, .u1 = 1.0, .v1 = 0.50,
+		.pad_u = 0.0, .pad_v = 2.0 / 1024.0,
+		.meters = 1.0,
+	};
+	double ev0;
+	double ev1;
+	double eu0;
+	double eu1;
+	mesh::compute_effective_trim_bounds(plank, &eu0, &ev0, &eu1, &ev1);
+
+	TrimMapOpts opts = mesh::default_trim_map_opts(plank);
+	opts.proj = mesh::parse_trim_proj("column")!!;
+	opts.fit = METER;
+	opts.axis = Y;
+	mesh::op_uv_trim(&barrel, opts)!!;
+
+	sz side_checked = 0;
+	for (sz fi = 0; fi < barrel.faces.len(); fi++)
+	{
+		Face f = barrel.faces[fi];
+		float fmin_v = float::max;
+		float fmax_v = -float::max;
+		float fmin_u = float::max;
+		float fmax_u = -float::max;
+		for (sz k = 0; k < f.count; k++)
+		{
+			Vec2f uv = barrel.uvs[f.start + k];
+			test::ge((double)uv.y, ev0 - 1e-6);
+			test::le((double)uv.y, ev1 + 1e-6);
+			if (uv.y < fmin_v) fmin_v = uv.y;
+			if (uv.y > fmax_v) fmax_v = uv.y;
+			if (uv.x < fmin_u) fmin_u = uv.x;
+			if (uv.x > fmax_u) fmax_u = uv.x;
+		}
+		if (math::abs(barrel.face_normal(fi).y) < 0.75)
+		{
+			// Every stave quad (both narrow ends and wide belly) spans full strip V [ev0, ev1].
+			test::eq_approx((double)fmin_v, ev0, delta: 1e-4);
+			test::eq_approx((double)fmax_v, ev1, delta: 1e-4);
+			test::eq_approx((double)(fmax_u - fmin_u), 0.28, delta: 0.01);
+			side_checked++;
+		}
+	}
+	test::eq(side_checked, (sz)(segs * 3));
+}
+
+fn void test_trim_pad_px_pad_uv_bulge_origin_and_trim_spec()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`s_px = trim_sheet(size=(1000, 500), pad_px=10, grid=(2, 2), regions={
+  a: strip(0.0, 0.5),
+  b: rect(0.0, 0.0, 0.5, 0.5, pad_uv=0.05),
+  c: cell(1, 0, pad_px=(20, 10))
+})
+s_uv = trim_sheet(pad_uv=(0.02, 0.04), regions={
+  p: rect(0.0, 0.0, 1.0, 1.0)
+})
+ra = s_px.a
+rb = s_px.b
+rc = s_px.c
+rp = s_uv.p
+
+m_px = box(1, 0.2, 0.2) | trim(s_px, "a", pad_px=5)
+m_uv = box(1, 0.2, 0.2) | trim(s_uv, "p", pad_uv=0.1)
+
+stave_b = box(0.2, 2.0, 0.1) | move(0, 1.0, 0.5) | bulge(axis=y, amount=0.5, subdivs=2, origin=(0, 0, 0))
+stave_d = box(0.2, 2.0, 0.1) | move(0, 1.0, 0.5) | deform("bulge", axis=y, amount=0.5, subdivs=2, center=(0, 0, 0))
+`;
+	EvalResult r = ev.eval(script);
+	defer r.free();
+	assert(r.ok, "pad/bulge DSL failed: %s", r.error);
+
+	// Sheet pad_px=10 on (1000, 500) -> pad_v=0.02; strip 'a' is full-span U so pad_u stays 0.
+	lang::Value* s_px = ev.vars.get_ref("s_px") ?? null;
+	assert(s_px != null && s_px.kind == TRIM_SHEET);
+	TrimRegion eff_a = s_px.trim_sheet.effective_region(s_px.trim_sheet.find_region("a")!!);
+	test::eq_approx(eff_a.u0, 0.0, delta: 1e-9);
+	test::eq_approx(eff_a.u1, 1.0, delta: 1e-9);
+	test::eq_approx(eff_a.v0, 0.02, delta: 1e-9);
+	test::eq_approx(eff_a.v1, 0.48, delta: 1e-9);
+
+	// Region pad_uv=0.05 overrides sheet pad_px=10 directly in UV units.
+	TrimRegion eff_b = s_px.trim_sheet.effective_region(s_px.trim_sheet.find_region("b")!!);
+	test::eq_approx(eff_b.u0, 0.05, delta: 1e-9);
+	test::eq_approx(eff_b.v0, 0.05, delta: 1e-9);
+	test::eq_approx(eff_b.u1, 0.45, delta: 1e-9);
+	test::eq_approx(eff_b.v1, 0.45, delta: 1e-9);
+
+	// Cell pad_px=(20, 10) on (1000, 500) -> pad_u=0.02, pad_v=0.02 inside [0.5, 1.0] x [0.0, 0.5].
+	TrimRegion eff_c = s_px.trim_sheet.effective_region(s_px.trim_sheet.find_region("c")!!);
+	test::eq_approx(eff_c.u0, 0.52, delta: 1e-9);
+	test::eq_approx(eff_c.u1, 0.98, delta: 1e-9);
+	test::eq_approx(eff_c.v0, 0.02, delta: 1e-9);
+	test::eq_approx(eff_c.v1, 0.48, delta: 1e-9);
+
+	// Sheet pad_uv=(0.02, 0.04) works with zero size=(0, 0).
+	lang::Value* s_uv = ev.vars.get_ref("s_uv") ?? null;
+	assert(s_uv != null && s_uv.kind == TRIM_SHEET);
+	TrimRegion eff_p = s_uv.trim_sheet.effective_region(s_uv.trim_sheet.find_region("p")!!);
+	test::eq_approx(eff_p.u0, 0.02, delta: 1e-9);
+	test::eq_approx(eff_p.u1, 0.98, delta: 1e-9);
+	test::eq_approx(eff_p.v0, 0.04, delta: 1e-9);
+	test::eq_approx(eff_p.v1, 0.96, delta: 1e-9);
+
+	// trim(..., pad_px=5) on height=500 -> v0=0.01, v1=0.49.
+	ScenePart* m_px = ev.scene.find_part("m_px")!!;
+	foreach (uv : m_px.mesh.uvs)
+	{
+		test::ge((double)uv.y, 0.01 - 1e-5);
+		test::le((double)uv.y, 0.49 + 1e-5);
+	}
+
+	// DSL bulge(..., origin=(0,0,0)) and deform("bulge", ..., center=(0,0,0)) match.
+	ScenePart* stave_b = ev.scene.find_part("stave_b")!!;
+	ScenePart* stave_d = ev.scene.find_part("stave_d")!!;
+	double max_z_b = 0.0;
+	double max_z_d = 0.0;
+	foreach (v : stave_b.mesh.verts) if (v.z > max_z_b) max_z_b = v.z;
+	foreach (v : stave_d.mesh.verts) if (v.z > max_z_d) max_z_d = v.z;
+	test::eq_approx(max_z_b, 0.825, delta: 1e-5);
+	test::eq_approx(max_z_d, 0.825, delta: 1e-5);
+
+	// Mixing pad keywords or using pad_px without size must fail cleanly.
+	String[5] bad = {
+		`bad = trim_sheet(size=(100, 100), pad=2, pad_uv=0.01)`,
+		`bad = trim_sheet(pad_px=2, regions={ a: strip(0, 0.5) })`,
+		`bad = trim_sheet(size=(100, 100), regions={ a: strip(0, 0.5, pad=0.01, pad_px=2) })`,
+		`bad = box(1) | trim(s_uv, "p", pad_px=4)`,
+		`bad = box(1) | trim(strip=strip(0, 0.5, pad_px=4))`,
+	};
+	foreach (b : bad)
+	{
+		EvalResult rb = ev.eval(b);
+		defer rb.free();
+		test::eq(rb.ok, false);
+		test::gt(rb.error.len, 0);
+	}
+
+	// Split lazy `trim` spec topic and aliases.
+	String trim_spec = lang::get_spec("trim");
+	test::gt(trim_spec.len, (sz)0);
+	test::lt(trim_spec.len, (sz)3500);
+	test::eq(trim_spec, lang::get_spec("trim_sheet"));
+	test::eq(trim_spec, lang::get_spec("trim_sheets"));
+	test::eq(trim_spec, lang::get_spec("vcolor"));
+	test::eq(trim_spec.contains(`fit:`), true);
+	test::eq(trim_spec.contains(`square`), true);
+	test::eq(trim_spec.contains(`column`), true);
+	test::eq(trim_spec.contains(`pad_px`), true);
+	test::eq(trim_spec.contains(`pad_uv`), true);
+}

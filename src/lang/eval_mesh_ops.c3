@@ -4711,14 +4711,87 @@ fn Value? EvalCtx.eval_deform_bulge(&self, Program* prog, Expr e, Value* target,
 	Axis axis = Y;
 	double amount = 0.25;
 	int subdivs = 0;
-	self.parse_axis_scalar_subdivs(
-		prog, args, "bulge", "amount", "amt", "bulge amount", "bulge subdivs",
-		"(axis=y, amount=0.25, subdivs=0)", &axis, &amount, &subdivs)!;
+	bool has_origin = false;
+	Vec3d origin = { 0.0, 0.0, 0.0 };
+	bool num_first = false;
+	sz pos = 0;
 
-	PolyMesh? out = mesh::op_deform_bulge(target.mesh, axis, amount, subdivs, self.ev.allocator);
+	foreach (arg : args)
+	{
+		if (arg.name == "axis")
+		{
+			axis = self.parse_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		if (arg.name.len == 0 && pos == 0)
+		{
+			Expr first_e = *prog.expr(arg.value);
+			if (first_e.kind == IDENT && !self.has_bound_ident(first_e.name))
+			{
+				if (try ax = parse_axis_string(first_e.name))
+				{
+					axis = ax;
+					pos++;
+					continue;
+				}
+			}
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			if (v.kind == STRING)
+			{
+				if (try ax = parse_axis_string(v.str))
+				{
+					axis = ax;
+					pos++;
+					continue;
+				}
+			}
+			amount = self.expect_num(&v, arg.line, arg.col, "bulge amount")!;
+			num_first = true;
+			pos++;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			sz slot = num_first ? pos + 1 : pos;
+			switch (slot)
+			{
+				case 1: amount = self.expect_num(&v, arg.line, arg.col, "bulge amount")!;
+				case 2: subdivs = self.expect_int(&v, arg.line, arg.col, "bulge subdivs")!;
+				default:
+					self.set_error(arg.line, arg.col, "bulge() accepts at most 3 positional arguments (axis=y, amount=0.25, subdivs=0, origin=...)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+			continue;
+		}
+
+		switch (arg.name)
+		{
+			case "amount":
+			case "amt":
+				amount = self.expect_num(&v, arg.line, arg.col, "bulge amount")!;
+			case "subdivs":
+			case "subdivisions":
+				subdivs = self.expect_int(&v, arg.line, arg.col, "bulge subdivs")!;
+			case "origin":
+			case "center":
+				origin = self.expect_vec3(&v, arg.line, arg.col, "bulge origin")!;
+				has_origin = true;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'bulge'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	PolyMesh? out = mesh::op_deform_bulge(
+		target.mesh, axis, amount, subdivs, self.ev.allocator, has_origin ? &origin : null);
 	if (catch out)
 	{
-		self.set_error(e.line, e.col, "bulge() requires amount > -0.95 and subdivs in 0..4");
+		self.set_error(e.line, e.col, "bulge() requires amount > -0.95, finite origin, and subdivs in 0..4");
 		return EVAL_ERROR~;
 	}
 	return val_mesh_from(out, target, self.ev.allocator);
@@ -6137,41 +6210,6 @@ fn Value* trim_rec_find(Value* rec, String key) @local
 	return null;
 }
 
-// Mirrors `expr_starts_with_tex_base` in `eval_materials.c3` (which is `@local`).
-fn bool trim_expr_starts_with_tex_base(
-	Program* prog,
-	ExprId id,
-	tex::TexMaterialBinding[] materials,
-	tex::TexMacroBinding[] macros) @local
-{
-	Expr* cur = prog.expr(id);
-	while (cur.kind == PIPE)
-	{
-		cur = prog.expr(cur.pipe.left);
-	}
-	if (cur.kind == BLOCK) return true;
-	if (cur.kind == CALL)
-	{
-		if (cur.call.callee == "pbr" || cur.call.callee == "preset" || cur.call.callee == "mat_blend" || cur.call.callee == "load_mat")
-		{
-			return true;
-		}
-		foreach (&m : macros)
-		{
-			if (m.name == cur.call.callee) return true;
-		}
-		return false;
-	}
-	if (cur.kind == IDENT)
-	{
-		foreach (&mat : materials)
-		{
-			if (mat.name == cur.name) return true;
-		}
-	}
-	return false;
-}
-
 fn mesh::TrimRegionKind? parse_trim_strip_axis_string(String s) @local => @pool()
 {
 	switch (s.to_lower_tcopy())
@@ -6232,10 +6270,10 @@ fn mesh::TrimProj? EvalCtx.parse_trim_proj_arg(&self, Program* prog, ExprId eid,
 	if (v.kind == STRING)
 	{
 		if (try p = mesh::parse_trim_proj(v.str)) return p;
-		self.set_errorf(line, col, "Unknown trim proj '%s' (expected auto, face, box, planar, cylindrical, or existing)", v.str);
+		self.set_errorf(line, col, "Unknown trim proj '%s' (expected auto, face, box, planar, cylindrical, column, or existing)", v.str);
 		return EVAL_ERROR~;
 	}
-	self.set_error(line, col, "trim() proj must be auto, face, box, planar, cylindrical, or existing");
+	self.set_error(line, col, "trim() proj must be auto, face, box, planar, cylindrical, column, or existing");
 	return EVAL_ERROR~;
 }
 
@@ -6251,10 +6289,10 @@ fn mesh::TrimFit? EvalCtx.parse_trim_fit_arg(&self, Program* prog, ExprId eid, s
 	if (v.kind == STRING)
 	{
 		if (try f = mesh::parse_trim_fit(v.str)) return f;
-		self.set_errorf(line, col, "Unknown trim fit '%s' (expected auto, stretch, contain, cover, or meter)", v.str);
+		self.set_errorf(line, col, "Unknown trim fit '%s' (expected auto, stretch, contain, cover, meter, or square)", v.str);
 		return EVAL_ERROR~;
 	}
-	self.set_error(line, col, "trim() fit must be auto, stretch, contain, cover, or meter");
+	self.set_error(line, col, "trim() fit must be auto, stretch, contain, cover, meter, or square");
 	return EVAL_ERROR~;
 }
 
@@ -6325,6 +6363,8 @@ fn Value? EvalCtx.eval_trim_region_desc(
 	bool has_axis = false;
 	mesh::TrimRegionKind kind = base_kind;
 	Vec2d pad = { -1.0, -1.0 };
+	String pad_unit = "auto";
+	bool has_pad_kw = false;
 	double meters = 0.0;
 	bool px = false;
 	bool px_explicit = false;
@@ -6360,7 +6400,37 @@ fn Value? EvalCtx.eval_trim_region_desc(
 				v_span = self.expect_vec2(&v, arg.line, arg.col, is_rect ? "rect v" : "strip v")!;
 				has_v = true;
 			case "pad":
+			case "pad_px":
+			case "pad_uv":
+				if (has_pad_kw)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() accepts only one of pad, pad_px, or pad_uv", op_name);
+					return EVAL_ERROR~;
+				}
 				pad = self.expect_trim_pad(&v, arg.line, arg.col, is_rect ? "rect pad" : "strip pad")!;
+				if (arg.name == "pad_px")
+				{
+					if (pad.x < 0.0 || pad.y < 0.0)
+					{
+						self.set_errorf(arg.line, arg.col, "%s() pad_px must be >= 0", op_name);
+						return EVAL_ERROR~;
+					}
+					pad_unit = "px";
+				}
+				else if (arg.name == "pad_uv")
+				{
+					if (pad.x < 0.0 || pad.y < 0.0)
+					{
+						self.set_errorf(arg.line, arg.col, "%s() pad_uv must be >= 0", op_name);
+						return EVAL_ERROR~;
+					}
+					pad_unit = "uv";
+				}
+				else
+				{
+					pad_unit = "auto";
+				}
+				has_pad_kw = true;
 			case "meters":
 				meters = self.expect_num(&v, arg.line, arg.col, is_rect ? "rect meters" : "strip meters")!;
 			case "px":
@@ -6509,7 +6579,7 @@ fn Value? EvalCtx.eval_trim_region_desc(
 	}
 
 	Allocator alloc = self.ev.allocator;
-	Value rec = val_record(alloc, 11);
+	Value rec = val_record(alloc, 12);
 	trim_rec_push(&rec, "_trim_kind", val_str(kind_str, alloc), alloc);
 	trim_rec_push(&rec, "u0", val_num(u0), alloc);
 	trim_rec_push(&rec, "v0", val_num(v0), alloc);
@@ -6517,6 +6587,7 @@ fn Value? EvalCtx.eval_trim_region_desc(
 	trim_rec_push(&rec, "v1", val_num(v1), alloc);
 	trim_rec_push(&rec, "pad_u", val_num(pad.x), alloc);
 	trim_rec_push(&rec, "pad_v", val_num(pad.y), alloc);
+	trim_rec_push(&rec, "_pad_unit", val_str(pad_unit, alloc), alloc);
 	trim_rec_push(&rec, "meters", val_num(meters), alloc);
 	trim_rec_push(&rec, "px", val_bool(px), alloc);
 	trim_rec_push(&rec, "_px_explicit", val_bool(px_explicit), alloc);
@@ -6534,6 +6605,8 @@ fn Value? EvalCtx.eval_trim_cell_desc(&self, Program* prog, Expr e, CallArg[] ar
 	int h = 1;
 	mesh::TrimRegionKind mode = mesh::TrimRegionKind.RECT;
 	Vec2d pad = { -1.0, -1.0 };
+	String pad_unit = "auto";
+	bool has_pad_kw = false;
 	double meters = 0.0;
 	String[*] pos_names = { "col", "row", "w", "h" };
 	sz pos = 0;
@@ -6561,7 +6634,37 @@ fn Value? EvalCtx.eval_trim_cell_desc(&self, Program* prog, Expr e, CallArg[] ar
 			case "h":
 				h = self.expect_int(&v, arg.line, arg.col, "cell h")!;
 			case "pad":
+			case "pad_px":
+			case "pad_uv":
+				if (has_pad_kw)
+				{
+					self.set_error(arg.line, arg.col, "cell() accepts only one of pad, pad_px, or pad_uv");
+					return EVAL_ERROR~;
+				}
 				pad = self.expect_trim_pad(&v, arg.line, arg.col, "cell pad")!;
+				if (key == "pad_px")
+				{
+					if (pad.x < 0.0 || pad.y < 0.0)
+					{
+						self.set_error(arg.line, arg.col, "cell() pad_px must be >= 0");
+						return EVAL_ERROR~;
+					}
+					pad_unit = "px";
+				}
+				else if (key == "pad_uv")
+				{
+					if (pad.x < 0.0 || pad.y < 0.0)
+					{
+						self.set_error(arg.line, arg.col, "cell() pad_uv must be >= 0");
+						return EVAL_ERROR~;
+					}
+					pad_unit = "uv";
+				}
+				else
+				{
+					pad_unit = "auto";
+				}
+				has_pad_kw = true;
 			case "meters":
 				meters = self.expect_num(&v, arg.line, arg.col, "cell meters")!;
 			default:
@@ -6595,7 +6698,7 @@ fn Value? EvalCtx.eval_trim_cell_desc(&self, Program* prog, Expr e, CallArg[] ar
 	}
 
 	Allocator alloc = self.ev.allocator;
-	Value rec = val_record(alloc, 9);
+	Value rec = val_record(alloc, 10);
 	trim_rec_push(&rec, "_trim_kind", val_str("cell", alloc), alloc);
 	trim_rec_push(&rec, "col", val_num((double)col_idx), alloc);
 	trim_rec_push(&rec, "row", val_num((double)row_idx), alloc);
@@ -6604,6 +6707,7 @@ fn Value? EvalCtx.eval_trim_cell_desc(&self, Program* prog, Expr e, CallArg[] ar
 	trim_rec_push(&rec, "mode", val_str(mode_str, alloc), alloc);
 	trim_rec_push(&rec, "pad_u", val_num(pad.x), alloc);
 	trim_rec_push(&rec, "pad_v", val_num(pad.y), alloc);
+	trim_rec_push(&rec, "_pad_unit", val_str(pad_unit, alloc), alloc);
 	trim_rec_push(&rec, "meters", val_num(meters), alloc);
 	return rec;
 }
@@ -6665,9 +6769,11 @@ fn bool? EvalCtx.decode_trim_region_entry(
 		}
 		Value* pad_u_v = trim_rec_find(entry, "pad_u");
 		Value* pad_v_v = trim_rec_find(entry, "pad_v");
+		Value* pad_unit_v = trim_rec_find(entry, "_pad_unit");
 		Value* meters_v = trim_rec_find(entry, "meters");
 		if (pad_u_v != null) r.pad_u = self.expect_num(pad_u_v, line, col, "trim region pad_u")!;
 		if (pad_v_v != null) r.pad_v = self.expect_num(pad_v_v, line, col, "trim region pad_v")!;
+		String pad_unit = (pad_unit_v != null && pad_unit_v.kind == STRING) ? pad_unit_v.str : "auto";
 		if (meters_v != null) r.meters = self.expect_num(meters_v, line, col, "trim region meters")!;
 
 		if (kind_val.str == "cell")
@@ -6712,8 +6818,14 @@ fn bool? EvalCtx.decode_trim_region_entry(
 			r.u1 = (double)(c + w) / (double)sheet.grid_cols;
 			r.v0 = (double)row / (double)sheet.grid_rows;
 			r.v1 = (double)(row + h) / (double)sheet.grid_rows;
-			if (units_is_px && sheet.tex_w > 0.0 && sheet.tex_h > 0.0)
+			bool pad_in_px = (pad_unit == "px") || (pad_unit == "auto" && units_is_px);
+			if (pad_in_px && (r.pad_u >= 0.0 || r.pad_v >= 0.0))
 			{
+				if (sheet.tex_w <= 0.0 || sheet.tex_h <= 0.0)
+				{
+					self.set_errorf(line, col, "trim_sheet() cell region '%s' pad_px requires size=(w, h)", region_name);
+					return EVAL_ERROR~;
+				}
 				if (r.pad_u >= 0.0) r.pad_u /= sheet.tex_w;
 				if (r.pad_v >= 0.0) r.pad_v /= sheet.tex_h;
 			}
@@ -6777,6 +6889,15 @@ fn bool? EvalCtx.decode_trim_region_entry(
 					v0 /= sheet.tex_h;
 					v1 /= sheet.tex_h;
 				}
+			}
+			bool pad_in_px = (pad_unit == "px") || (pad_unit == "auto" && use_px);
+			if (pad_in_px && (r.pad_u >= 0.0 || r.pad_v >= 0.0))
+			{
+				if (sheet.tex_w <= 0.0 || sheet.tex_h <= 0.0)
+				{
+					self.set_errorf(line, col, "trim_sheet() region '%s' pad_px requires size=(w, h)", region_name);
+					return EVAL_ERROR~;
+				}
 				if (r.pad_u >= 0.0) r.pad_u /= sheet.tex_w;
 				if (r.pad_v >= 0.0) r.pad_v /= sheet.tex_h;
 			}
@@ -6825,6 +6946,7 @@ fn Value? EvalCtx.eval_trim_sheet(&self, Program* prog, Expr e, CallArg[] args) 
 	sz regions_line = e.line;
 	sz regions_col = e.col;
 	bool units_is_px = false;
+	bool has_pad_kw = false;
 
 	String[*] pos_names = { "material", "regions" };
 	sz pos = 0;
@@ -6872,13 +6994,37 @@ fn Value? EvalCtx.eval_trim_sheet(&self, Program* prog, Expr e, CallArg[] args) 
 				}
 				sheet.meters = m;
 			case "pad":
-				double p = self.expect_num(&v, arg.line, arg.col, "trim_sheet pad")!;
+			case "pad_px":
+				if (has_pad_kw)
+				{
+					self.set_error(arg.line, arg.col, "trim_sheet() accepts only one of pad, pad_px, or pad_uv");
+					return EVAL_ERROR~;
+				}
+				double p = self.expect_num(&v, arg.line, arg.col, key == "pad_px" ? "trim_sheet pad_px" : "trim_sheet pad")!;
 				if (p < 0.0)
 				{
-					self.set_error(arg.line, arg.col, "trim_sheet() pad must be >= 0");
+					self.set_errorf(arg.line, arg.col, "trim_sheet() %s must be >= 0", key);
 					return EVAL_ERROR~;
 				}
 				sheet.pad_px = p;
+				sheet.has_pad_uv = false;
+				has_pad_kw = true;
+			case "pad_uv":
+				if (has_pad_kw)
+				{
+					self.set_error(arg.line, arg.col, "trim_sheet() accepts only one of pad, pad_px, or pad_uv");
+					return EVAL_ERROR~;
+				}
+				Vec2d puv = self.expect_trim_pad(&v, arg.line, arg.col, "trim_sheet pad_uv")!;
+				if (puv.x < 0.0 || puv.y < 0.0)
+				{
+					self.set_error(arg.line, arg.col, "trim_sheet() pad_uv must be >= 0");
+					return EVAL_ERROR~;
+				}
+				sheet.pad_u_uv = puv.x;
+				sheet.pad_v_uv = puv.y;
+				sheet.has_pad_uv = true;
+				has_pad_kw = true;
 			case "grid":
 				if ((v.kind != TUPLE && v.kind != LIST) || v.elems == null || v.elems.len() != 2)
 				{
@@ -6934,7 +7080,7 @@ fn Value? EvalCtx.eval_trim_sheet(&self, Program* prog, Expr e, CallArg[] args) 
 		{
 			tex::TexMacroBinding[] macros = self.collect_tex_macros(tmem);
 			tex::TexMaterialBinding[] materials = self.collect_tex_materials(tmem);
-			should_try_inline_tex = trim_expr_starts_with_tex_base(prog, mat_arg.value, materials, macros);
+			should_try_inline_tex = expr_starts_with_tex_base(prog, mat_arg.value, materials, macros);
 		}
 
 		bool compiled_tex = false;
@@ -7122,6 +7268,7 @@ fn Value? EvalCtx.eval_op_trim(&self, Program* prog, Expr e, Value* target, Call
 		.pad_u = 0.0, .pad_v = 0.0, .meters = 1.0,
 	};
 	bool has_pad_override = false;
+	bool pad_override_px = false;
 	Vec2d pad_override = { 0.0, 0.0 };
 	bool has_meters_override = false;
 	double meters_override = 1.0;
@@ -7208,9 +7355,11 @@ fn Value? EvalCtx.eval_op_trim(&self, Program* prog, Expr e, Value* target, Call
 						return EVAL_ERROR~;
 					}
 					Value* px_v = trim_rec_find(&v, "px");
-					if (px_v != null && px_v.kind == BOOL && px_v.flag)
+					Value* pad_unit_v = trim_rec_find(&v, "_pad_unit");
+					if ((px_v != null && px_v.kind == BOOL && px_v.flag)
+						|| (pad_unit_v != null && pad_unit_v.kind == STRING && pad_unit_v.str == "px"))
 					{
-						self.set_error(arg.line, arg.col, "trim() inline rect=... cannot use px=true without a trim_sheet size");
+						self.set_error(arg.line, arg.col, "trim() inline rect=... cannot use px=true or pad_px= without a trim_sheet size");
 						return EVAL_ERROR~;
 					}
 					Value* u0_v = trim_rec_find(&v, "u0");
@@ -7263,9 +7412,11 @@ fn Value? EvalCtx.eval_op_trim(&self, Program* prog, Expr e, Value* target, Call
 						return EVAL_ERROR~;
 					}
 					Value* px_v = trim_rec_find(&v, "px");
-					if (px_v != null && px_v.kind == BOOL && px_v.flag)
+					Value* pad_unit_v = trim_rec_find(&v, "_pad_unit");
+					if ((px_v != null && px_v.kind == BOOL && px_v.flag)
+						|| (pad_unit_v != null && pad_unit_v.kind == STRING && pad_unit_v.str == "px"))
 					{
-						self.set_error(arg.line, arg.col, "trim() inline strip=... cannot use px=true without a trim_sheet size");
+						self.set_error(arg.line, arg.col, "trim() inline strip=... cannot use px=true or pad_px= without a trim_sheet size");
 						return EVAL_ERROR~;
 					}
 					Value* u0_v = trim_rec_find(&v, "u0");
@@ -7308,12 +7459,20 @@ fn Value? EvalCtx.eval_op_trim(&self, Program* prog, Expr e, Value* target, Call
 				}
 				has_strip = true;
 			case "pad":
+			case "pad_uv":
+			case "pad_px":
+				if (has_pad_override)
+				{
+					self.set_error(arg.line, arg.col, "trim() accepts only one of pad, pad_px, or pad_uv");
+					return EVAL_ERROR~;
+				}
 				pad_override = self.expect_trim_pad(&v, arg.line, arg.col, "trim pad")!;
 				if (pad_override.x < 0.0 || pad_override.y < 0.0)
 				{
-					self.set_error(arg.line, arg.col, "trim() pad must be >= 0");
+					self.set_errorf(arg.line, arg.col, "trim() %s must be >= 0", key);
 					return EVAL_ERROR~;
 				}
+				pad_override_px = key == "pad_px";
 				has_pad_override = true;
 			case "meters":
 				meters_override = self.expect_num(&v, arg.line, arg.col, "trim meters")!;
@@ -7417,8 +7576,21 @@ fn Value? EvalCtx.eval_op_trim(&self, Program* prog, Expr e, Value* target, Call
 		}
 		if (has_pad_override)
 		{
-			found.pad_u = pad_override.x;
-			found.pad_v = pad_override.y;
+			if (pad_override_px)
+			{
+				if (sheet.tex_w <= 0.0 || sheet.tex_h <= 0.0)
+				{
+					self.set_error(e.line, e.col, "trim() pad_px requires a trim_sheet with size=(w, h)");
+					return EVAL_ERROR~;
+				}
+				found.pad_u = pad_override.x / sheet.tex_w;
+				found.pad_v = pad_override.y / sheet.tex_h;
+			}
+			else
+			{
+				found.pad_u = pad_override.x;
+				found.pad_v = pad_override.y;
+			}
 		}
 		if (has_meters_override) found.meters = meters_override;
 		resolved_region = sheet.effective_region(found);
@@ -7459,6 +7631,11 @@ fn Value? EvalCtx.eval_op_trim(&self, Program* prog, Expr e, Value* target, Call
 		}
 		if (has_pad_override)
 		{
+			if (pad_override_px)
+			{
+				self.set_error(e.line, e.col, "trim() pad_px requires a trim_sheet with size=(w, h)");
+				return EVAL_ERROR~;
+			}
 			inline_region.pad_u = pad_override.x;
 			inline_region.pad_v = pad_override.y;
 		}

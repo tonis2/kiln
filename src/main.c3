@@ -62,7 +62,7 @@ Usage:
   kiln presets
   kiln inspect <file.kiln> [--part NAME] [--lint] [--contacts all|cross-group|summary] [--json]
   kiln measure <front.png> [side.png] [--height M]
-  kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|deform|materials|tex_nodes|presets|uv|vfx|expressions|mcp]
+  kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|geo|deform|materials|tex_nodes|presets|uv|trim|vfx|expressions|mcp]
 
 Views:
   quad (default), iso, front, back, right, left, top, ring (turntable), strip (animation frames) (repeatable --preview [view:]out.png)

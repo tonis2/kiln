@@ -614,3 +614,52 @@ fn void test_garment_zero_leaks()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), 0);
 }
+
+fn void test_extract_preserves_vcolors_tint_and_mask()
+{
+	VColorMode[2] modes = { VColorMode.TINT, VColorMode.MASK };
+	bool[2] solids = { false, true };
+
+	foreach (mode : modes)
+	{
+		foreach (solid : solids)
+		{
+			PolyMesh body = mesh::prim_box(1.0, 2.0, 1.0)!!;
+			defer body.free();
+			body.vcolor_mode = mode;
+			body.vcolors.reserve(body.verts.len());
+			foreach (v : body.verts)
+			{
+				float r = v.x > 0.0 ? 0.9f : 0.2f;
+				float g = v.y > 0.0 ? 0.7f : 0.1f;
+				float b = v.z > 0.0 ? 0.6f : 0.3f;
+				body.vcolors.push({ r, g, b, 1.0f });
+			}
+
+			ExtractParams p = mesh::default_extract_params({ .kind = TOP });
+			p.offset = 0.0;
+			p.thickness = 0.05;
+			p.border_smooth = 0;
+			p.solid = solid;
+
+			PolyMesh ext = mesh::op_extract(&body, p, mem)!!;
+			defer ext.free();
+
+			test::eq(ext.vcolor_mode, mode);
+			test::eq(ext.vcolors.len(), ext.verts.len());
+			test::gt(ext.vcolors.len(), (sz)0);
+			foreach (vi, v : ext.verts)
+			{
+				// Every extracted vertex (both outer and inner shells) must match its source corner color.
+				float want_r = v.x > 0.0 ? 0.9f : 0.2f;
+				float want_g = v.y > 0.0 ? 0.7f : 0.1f;
+				float want_b = v.z > 0.0 ? 0.6f : 0.3f;
+				Vec4f c = ext.vcolors[vi];
+				test::eq_approx((double)c.x, (double)want_r, delta: 1e-5);
+				test::eq_approx((double)c.y, (double)want_g, delta: 1e-5);
+				test::eq_approx((double)c.z, (double)want_b, delta: 1e-5);
+				test::eq_approx((double)c.w, 1.0, delta: 1e-5);
+			}
+		}
+	}
+}

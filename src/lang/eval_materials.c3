@@ -606,7 +606,7 @@ fn bool expr_starts_with_tex_base(
 	Program* prog,
 	ExprId id,
 	tex::TexMaterialBinding[] materials = {},
-	tex::TexMacroBinding[] macros = {}) @local
+	tex::TexMacroBinding[] macros = {}) @private
 {
 	Expr* cur = prog.expr(id);
 	while (cur.kind == PIPE)

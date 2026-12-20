@@ -386,18 +386,22 @@ fn PolyMesh? op_deform_taper(PolyMesh* m, Axis axis = Y, double factor = 0.5, in
 <*
  Bulge or pinch `m` along `axis` by scaling perpendicular axes by `1.0 + amount * sin(pi * t)`.
 
+ When `origin` is provided, radial scaling is measured from `*origin` instead of the mesh AABB center.
+
  @param [&in] m : "Source mesh"
  @param axis : "Bulge progression axis"
  @param amount : "Midpoint radial swell (> -0.95)"
  @param subdivs : "Linear subdivision passes applied before bulging (0..4)"
  @param [&inout] allocator : "Allocator for the returned mesh"
+ @param [in] origin : "Optional radial scaling origin (null uses mesh AABB center)"
 
  @return "Owned bulged mesh"
  @return? INVALID_DEFORM_ARGS
 *>
-fn PolyMesh? op_deform_bulge(PolyMesh* m, Axis axis = Y, double amount = 0.25, int subdivs = 0, Allocator allocator = mem)
+fn PolyMesh? op_deform_bulge(PolyMesh* m, Axis axis = Y, double amount = 0.25, int subdivs = 0, Allocator allocator = mem, Vec3d* origin = null)
 {
 	if (!math::is_finite(amount) || amount <= -0.95) return INVALID_DEFORM_ARGS~;
+	if (origin != null && !kmath::is_finite_vec3d(*origin)) return INVALID_DEFORM_ARGS~;
 
 	PolyMesh out = op_subdivide_linear(m, subdivs, allocator)!;
 	if (out.verts.len() == 0) return out;
@@ -407,7 +411,7 @@ fn PolyMesh? op_deform_bulge(PolyMesh* m, Axis axis = Y, double amount = 0.25, i
 	double span = axis_coord(box.max, axis) - min_a;
 	if (span <= 1e-12) return out;
 
-	Vec3d center = box.center();
+	Vec3d center = origin != null ? *origin : box.center();
 	foreach (&v : out.verts)
 	{
 		double t = math::clamp((axis_coord(*v, axis) - min_a) / span, 0.0, 1.0);

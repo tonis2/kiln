@@ -786,3 +786,73 @@ fn void test_sweep_adversarial_vertical_helix_twist_and_concave()
 	defer l_sweep.free();
 	@assert_valid_solid(&l_sweep, 0);
 }
+
+fn void test_lathe_hollow_concave_and_same_y_collar()
+{
+	// Pole-terminated concave barrel profile must remain watertight (genus 0) with zero rim cap at y = 0.8.
+	Vec2d[6] hollow_barrel = {
+		{ 0.0, 0.0 },
+		{ 0.3, 0.0 },
+		{ 0.3, 0.8 },
+		{ 0.24, 0.8 },
+		{ 0.24, 0.6 },
+		{ 0.0, 0.6 },
+	};
+	int segs = 24;
+	PolyMesh barrel = mesh::build_lathe(&hollow_barrel, segs, 360.0)!!;
+	defer barrel.free();
+	@assert_valid_solid(&barrel, 0);
+
+	double expected_barrel_vol = segs * 0.5 * math::sin(2.0 * math::PI / (double)segs)
+		* (0.3 * 0.3 * 0.8 - 0.24 * 0.24 * 0.2);
+	test::eq_approx(mesh::check_invariants(&barrel).volume, expected_barrel_vol, delta: 1e-6);
+
+	for (sz fi = 0; fi < barrel.faces.len(); fi++)
+	{
+		uint[] loop = barrel.face_indices(fi);
+		Vec3d c = { 0.0, 0.0, 0.0 };
+		bool all_rim = true;
+		foreach (vi : loop)
+		{
+			Vec3d p = barrel.verts[vi];
+			c += p;
+			if (math::abs(p.y - 0.8) > 1e-6) all_rim = false;
+		}
+		c /= (double)loop.len;
+		double r = math::sqrt(c.x * c.x + c.z * c.z);
+		if (all_rim) test::ge(r, 0.23);
+	}
+
+	// Open hollow collar whose first and last points share the same Y (0.0) without repeating the first point.
+	Vec2d[4] collar_prof = {
+		{ 0.3, 0.0 },
+		{ 0.3, 0.8 },
+		{ 0.24, 0.8 },
+		{ 0.24, 0.0 },
+	};
+	double expected_collar_vol = segs * 0.5 * math::sin(2.0 * math::PI / (double)segs)
+		* (0.3 * 0.3 - 0.24 * 0.24) * 0.8;
+
+	PolyMesh collar = mesh::build_lathe(&collar_prof, segs, 360.0)!!;
+	defer collar.free();
+	@assert_valid_solid(&collar, 1);
+	test::eq_approx(mesh::check_invariants(&collar).volume, expected_collar_vol, delta: 1e-6);
+
+	double inner_apothem = 0.24 * math::cos(math::PI / (double)segs);
+	for (sz fi = 0; fi < collar.faces.len(); fi++)
+	{
+		uint[] loop = collar.face_indices(fi);
+		Vec3d c = { 0.0, 0.0, 0.0 };
+		foreach (vi : loop) c += collar.verts[vi];
+		c /= (double)loop.len;
+		double r = math::sqrt(c.x * c.x + c.z * c.z);
+		test::ge(r, inner_apothem - 1e-6);
+	}
+
+	double expected_half_collar_vol = segs * 0.5 * math::sin(math::PI / (double)segs)
+		* (0.3 * 0.3 - 0.24 * 0.24) * 0.8;
+	PolyMesh half_collar = mesh::build_lathe(&collar_prof, segs, 180.0)!!;
+	defer half_collar.free();
+	@assert_valid_solid(&half_collar, 0);
+	test::eq_approx(mesh::check_invariants(&half_collar).volume, expected_half_collar_vol, delta: 1e-6);
+}

@@ -55,7 +55,7 @@ wood_trim = trim_sheet(
   load_mat("assets/wood_trim.ktx2", mode="uv", normal_strength=1.0, tileable=true),
   size=(1024, 1024),
   meters=1.6,
-  pad=3,                    # cross-axis mip gutter in pixels (requires size=)
+  pad_px=3,                 # explicit cross-axis mip gutter in pixels (requires size=); pad_uv= always in UV units
   regions={
     oak_plank:      strip(v=(0.00, 0.25), meters=1.6),
     chestnut_plank: strip(v=(0.25, 0.50), meters=1.6),
@@ -80,7 +80,8 @@ iron_trim = trim_sheet(
 
 Key behaviors:
 - **Padding rule:** full-width `strip(v=(v0, v1))` pads **only `V`**, never `U`, so horizontal tiling stays seamless across `U = 1`.
-- **Other region constructors:** `rect(u0, v0, u1, v1, pad=-1, px=false)` for bounded sub-regions, `strip(u=(u0, u1), ...)` for vertical strips, and `cell(col, row, w=1, h=1, mode="rect")` with `grid=(cols, rows)` (`row=0` at top `V = 0`). Set `px=true` or `units="px"` to author coordinates in pixels.
+- **Other region constructors:** `rect(u0, v0, u1, v1, pad=-1, pad_px=, pad_uv=, px=false)` for bounded sub-regions, `strip(u=(u0, u1), ...)` for vertical strips, and `cell(col, row, w=1, h=1, mode="rect", pad=-1, pad_px=, pad_uv=)` with `grid=(cols, rows)` (`row=0` at top `V = 0`). Use explicit `pad_px=` (always pixels, requires `size=`) or `pad_uv=` (always UV) across `trim_sheet`, `strip`, `rect`, `cell`, and `trim` to avoid unit ambiguity; legacy `pad=` keeps existing defaults (`trim_sheet`=px, region=follows `px`/`units`, `trim`=UV). Set `px=true` or `units="px"` to author coordinates in pixels.
+- **Lazy spec topic:** run `kiln spec --topic trim` (or MCP `inspect(topic="trim")`; aliases `trim_sheet`, `trim_sheets`, `vcolor`) for the compact trim-sheet and albedo vertex-color reference.
 - **Inspection:** `sheet.material`, `sheet.regions`, `sheet.size`, `sheet.meters`, `sheet.grid`, `sheet.<name>` / `sheet["<name>"]`, and `len(sheet)`.
 - **One-off mapping:** omit the sheet with `mesh | trim(rect=(u0, v0, u1, v1), ...)` or `mesh | trim(strip=(v0, v1), axis="u", meters=1.0, ...)`.
 
@@ -92,7 +93,7 @@ To make a prop look constructed out of individual beveled boards from one sheet,
 
 ### Recipe A — Coopered Barrel (Straight Stave → Map → Bulge)
 
-A single welded `lathe(...)` barrel maps horizontally in `cylindrical` mode (putting wood grain sideways). Instead, build **one straight 3-segment trapezoidal stave**, map it straight onto one plank strip with `rot=90` so its chamfered borders hug the stave edges, duplicate it radially with per-stave U-offsets and color jitter, then run `deform("bulge", ...)` — which preserves UVs and vertex colors while curving every stave cleanly:
+A single welded `lathe(...)` barrel can map individual staves cleanly with `proj="column"` (alias `"stave"`), or you can build **one straight 3-segment trapezoidal stave**, map it straight onto one plank strip with `rot=90` so its chamfered borders hug the stave edges, duplicate it radially with per-stave U-offsets and color jitter, then run `deform("bulge", ...)` — or pass `origin=(0, 0, 0)` to bulge a single off-center stave directly around the barrel axis:
 
 ```kiln
 def wooden_barrel(r=0.31, h=0.84, wood="oak_plank", rusted=false) {
@@ -190,6 +191,7 @@ For iron straps on doors and corner brackets on crates, apply the same pattern w
 | `face` | Crate slats, door planks, braces, brackets | Each face maps independently with `U` along its longest edge (`align_long_edge=true`) |
 | `planar` | Straight staves before `bulge`, flat lids | Whole selection projects onto one plane perpendicular to `axis=` |
 | `cylindrical` | Barrel hoops, pipes, round trim rings | Wraps circumference in metric arc length around `axis=` with seam handling |
+| `column` | Welded `lathe` / cylinder barrels and fluted columns | Groups stacked side faces per vertical column, mapping height along the strip and column width across `V` (caps use `face` basis) |
 | `box` | Thick posts, small plugs/hardware | Dominant-axis projection per face in meters |
 | `existing` | Remapping already-unwrapped islands | Fits current UVs per island into the target region |
 
@@ -197,9 +199,9 @@ For iron straps on doors and corner brackets on crates, apply the same pattern w
 
 ## 5. Matching `tile=` to Band Height (Avoid Squashed Rivets)
 
-On a strip, `V` is always stretched across the geometry's cross-axis height (`geom_h`), while `U` tiles by `meters / tile`. If `tile` is left at `1.0` on a thin band like a barrel hoop or door strap, round rivets and hammered dimples squash horizontally into dashes (and hammered iron can even read like wood grain).
+On a strip, `V` is always stretched across the geometry's cross-axis height (`geom_h`), while `U` tiles by `meters / tile`. If `tile` is left at `1.0` with `fit="meter"` on a thin band like a barrel hoop or door strap, round rivets and hammered dimples squash horizontally into dashes (and hammered iron can even read like wood grain).
 
-Use:
+Prefer **`fit="square"`** (alias `"proportional"`) to compute exact 1:1 texel density automatically (respecting `sheet_aspect` and `tile=`), or compute `tile=` explicitly with `fit="meter"`:
 
 ```text
 tile = region_meters / (geom_band_height * strip_aspect)

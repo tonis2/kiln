@@ -113,6 +113,7 @@ struct GarmentPatch @local
 	List {Vec3d} base_pos;
 	List {Vec3d} norms;
 	List {bool} orig_x0;
+	List {uint} src_vert;
 	List {uint} fverts;
 	List {sz} fstart;
 	List {sz} fcount;
@@ -287,6 +288,7 @@ fn GarmentPatch garment_build_patch(PolyMesh* src, sz[] sel_faces, Vec3d[] src_n
 	patch.base_pos.tinit(src.verts.len());
 	patch.norms.tinit(src.verts.len());
 	patch.orig_x0.tinit(src.verts.len());
+	patch.src_vert.tinit(src.verts.len());
 	patch.fverts.tinit(sel_faces.len * 4);
 	patch.fstart.tinit(sel_faces.len);
 	patch.fcount.tinit(sel_faces.len);
@@ -349,6 +351,7 @@ fn GarmentPatch garment_build_patch(PolyMesh* src, sz[] sel_faces, Vec3d[] src_n
 			patch.base_pos.push(p);
 			patch.norms.push(src_norms[vi]);
 			patch.orig_x0.push(math::abs(p.x) < GARMENT_SYM_EPS);
+			patch.src_vert.push((uint)vi);
 
 			g.patch_vert[seed] = pvid;
 			fan_queue.clear();
@@ -530,12 +533,16 @@ fn PolyMesh garment_emit_open_shell(
 	out.faces.reserve(p_fcount);
 	out.face_verts.reserve(patch.fverts.len());
 
+	bool has_vcol = src.vcolors.len() == src.verts.len() && src.vcolors.len() > 0;
+	if (has_vcol) out.vcolors.reserve(p_vcount);
+
 	for (sz vi = 0; vi < p_vcount; vi++)
 	{
 		double off = params.offset + flare_w[vi] * params.flare;
 		Vec3d p = patch.base_pos[vi] + patch.norms[vi] * off;
 		if (patch.orig_x0[vi] && math::abs(p.x) < GARMENT_SYM_EPS) p.x = 0.0;
 		out.add_vert(p);
+		if (has_vcol) out.vcolors.push(src.vcolors[patch.src_vert[vi]]);
 	}
 
 	bool has_uv = src.uvs.len() == src.face_verts.len() && src.uvs.len() > 0;
@@ -572,12 +579,16 @@ fn PolyMesh garment_emit_solid_shell(
 	out.faces.reserve(p_fcount * 2 + rim_count);
 	out.face_verts.reserve(patch.fverts.len() * 2 + rim_count * 4);
 
+	bool has_vcol = src.vcolors.len() == src.verts.len() && src.vcolors.len() > 0;
+	if (has_vcol) out.vcolors.reserve(p_vcount * 2);
+
 	for (sz vi = 0; vi < p_vcount; vi++)
 	{
 		double outer_off = params.offset + params.thickness + flare_w[vi] * params.flare;
 		Vec3d p_out = patch.base_pos[vi] + patch.norms[vi] * outer_off;
 		if (patch.orig_x0[vi] && math::abs(p_out.x) < GARMENT_SYM_EPS) p_out.x = 0.0;
 		out.add_vert(p_out);
+		if (has_vcol) out.vcolors.push(src.vcolors[patch.src_vert[vi]]);
 	}
 	for (sz vi = 0; vi < p_vcount; vi++)
 	{
@@ -585,6 +596,7 @@ fn PolyMesh garment_emit_solid_shell(
 		Vec3d p_in = patch.base_pos[vi] + patch.norms[vi] * inner_off;
 		if (patch.orig_x0[vi] && math::abs(p_in.x) < GARMENT_SYM_EPS) p_in.x = 0.0;
 		out.add_vert(p_in);
+		if (has_vcol) out.vcolors.push(src.vcolors[patch.src_vert[vi]]);
 	}
 
 	List {uint} rev_loop;

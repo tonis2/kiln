@@ -139,7 +139,7 @@ branch = skin_tree([
 | `uv_project(mode="box\|planar\|cylindrical\|slope", scale=1\|(su,sv), axis=y, rot=0, flip_u=false, flip_v=false, offset=(0,0), faces=, tag=)` | Parametric UV projection; `mode="slope"` keeps `U` horizontal across sloped faces and runs `V` strictly down-slope |
 | `uv_transform(scale=1\|(su,sv), offset=(0,0), rot=0, flip_u=false, flip_v=false, pivot=(0,0), center=false, faces=, tag=)` | Transform existing per-corner UVs in place around `pivot` (or active mean UV when `center=true`) |
 | `uv_jitter(offset=1\|(du,dv), rot=0, seed=0, rot_step=0, scale=0, flip=false, flip_u=false, flip_v=false, faces=, tag=)` | Deterministically offset (`(1, 0)` keeps horizontal strips safe from V-bleed), rotate (`rot` or snapped `rot_step`), scale (`1±scale`), and flip each connected mesh island's UVs around its UV centroid |
-| `trim_sheet(material=none, regions={}, size=(0,0), meters=1, pad=0, grid=(0,0), units="uv")` / `trim(sheet, "region", faces=, tag=, proj="auto", fit="auto", axis=y, tile=1, rot=0, flip_u=false, flip_v=false, offset=(0,0), align=0.5, align_long_edge=true, apply_mat=true)` | Declare reusable trim-sheet atlases with `strip(v0, v1, axis="u", pad=-1, meters=0, px=false)`, `rect(u0, v0, u1, v1, pad=-1, px=false)`, and `cell(col, row, w=1, h=1, mode="rect")`, then project/fit faces or groups onto named regions (or one-off `trim(rect=...)` / `trim(strip=...)`) |
+| `trim_sheet(material=none, regions={}, size=(0,0), meters=1, pad_px=0, pad_uv=0, grid=(0,0), units="uv")` / `trim(sheet, "region", faces=, tag=, proj="auto", fit="auto", axis=y, tile=1, rot=0, flip_u=false, flip_v=false, offset=(0,0), align=0.5, align_long_edge=true, apply_mat=true, pad_px=, pad_uv=)` | Declare reusable trim-sheet atlases with `strip(v0, v1, axis="u", pad=-1, pad_px=, pad_uv=, meters=0, px=false)`, `rect(u0, v0, u1, v1, pad=-1, pad_px=, pad_uv=, px=false)`, and `cell(col, row, w=1, h=1, mode="rect", pad=-1, pad_px=, pad_uv=)`, then project/fit faces or groups onto named regions (`proj="column"` maps welded lathe/cylinder staves per vertical column; `fit="square"` preserves 1:1 texel aspect on strips/rects) |
 
 ### Trim Sheets & Albedo Vertex Tinting
 
@@ -204,7 +204,7 @@ All deformers preserve topology and accept `subdivs=1..4` to linearly subdivide 
   - `deform("bend", axis=y, dir=x, angle=90.0, subdivs=0)`
   - `deform("twist", axis=y, angle=90.0, subdivs=0)`
   - `deform("taper", axis=y, factor=0.5, subdivs=0)`
-  - `deform("bulge", axis=y, amount=0.25, subdivs=0)`
+  - `deform("bulge", axis=y, amount=0.25, subdivs=0, origin=)` (optional `origin=(x,y,z)` / `center=` radial scaling origin)
   - `deform("lattice", corners=[8 3-tuples], subdivs=0)` (corner index `ix | (iy << 1) | (iz << 2)`)
   - `deform("curve", path=[3-tuples], axis=y, subdivs=0)`
   - `deform("displace", amplitude=0.05, scale=2.0, octaves=3, seed=0, subdivs=0)` (`amp=` alias)

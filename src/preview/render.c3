@@ -806,7 +806,7 @@ fn void append_tri_leaf_from_polymesh(
 	Allocator allocator,
 	List {ProtoTriLeaf}* out_leaves) @private
 {
-	if (src == null || src.is_empty()) return;
+	if (src == null || src.is_empty() || src.collider_only) return;
 
 	bool need_xform = !xform.is_identity();
 	bool need_wuv = scene != null && tex::mesh_has_world_uv_material(scene, src);
@@ -986,6 +986,7 @@ fn void append_baked_instance_set_geometry(
 		{
 			if (leaf.part_idx < 0 || leaf.part_idx >= baked.parts.len()) continue;
 			tex::BakedPart* bpart = baked.parts.get_ref(leaf.part_idx);
+			if (bpart.collider_only) continue;
 			append_trimesh_geometry(
 				geom,
 				&bpart.tri,
@@ -1027,7 +1028,7 @@ fn void append_scene_group_geometry(
 		switch (c.kind)
 		{
 			case MESH:
-				if (c.mesh.is_empty()) continue;
+				if (c.mesh.is_empty() || c.mesh.collider_only) continue;
 				String child_path = string::tformat("%s/%s", grp_path, c.name);
 				append_animated_polymesh(geom, scene, child_path, c.name, &c.mesh, (*next_part_id)++, cur, clip, anim_t);
 			case GROUP:
@@ -1079,6 +1080,7 @@ fn void append_baked_group_geometry(
 			case MESH:
 				if (c.part_idx < 0 || c.part_idx >= baked.parts.len()) continue;
 				tex::BakedPart* bpart = baked.parts.get_ref(c.part_idx);
+				if (bpart.collider_only) continue;
 				if (clip != null)
 				{
 					String child_path = bpart.node_path.len > 0
@@ -1148,7 +1150,7 @@ fn RenderGeometry? build_render_geometry(
 			{
 				tex::BakedPart* bpart = baked.parts.get_ref(i);
 				// Prototype leaves are drawn exclusively through `BakedInstanceSet` transforms.
-				if (bpart.is_group_child || bpart.is_proto_leaf) continue;
+				if (bpart.is_group_child || bpart.is_proto_leaf || bpart.collider_only) continue;
 				Mat4d base_xform = bpart.has_world_xform ? bpart.world_xform : ident;
 				append_animated_baked_part(&geom, baked, bpart, (int)i, base_xform, clip, anim_t);
 			}
@@ -1191,7 +1193,7 @@ fn RenderGeometry? build_render_geometry(
 			for (sz i = 0; i < scene.parts.len(); i++)
 			{
 				ScenePart* part = scene.parts.get_ref(i);
-				if (part.hidden || part.mesh.is_empty()) continue;
+				if (part.hidden || part.mesh.collider_only || part.mesh.is_empty()) continue;
 				append_animated_polymesh(&geom, scene, part.name, part.name, &part.mesh, (int)i, ident, clip, anim_t);
 			}
 			foreach (&grp : scene.groups)
@@ -1245,9 +1247,15 @@ fn String strip_tag_prefix(String s) @private => @pool()
 	return s;
 }
 
-fn void expand_selector_in_mesh(mesh::PolyMesh* m, mesh::FaceSelector sel, Mat4d world_xform, Aabb3d* box) @private => @pool()
+fn void expand_selector_in_mesh(
+	mesh::PolyMesh* m,
+	mesh::FaceSelector sel,
+	Mat4d world_xform,
+	Aabb3d* box,
+	bool include_collider_only = false) @private => @pool()
 {
 	if (m.faces.len() == 0 || m.verts.len() == 0) return;
+	if (!include_collider_only && m.collider_only) return;
 	bool has_xform = !world_xform.is_identity();
 	List {sz} matched = mesh::select_faces(m, sel, tmem);
 	foreach (fi : matched)
@@ -1368,7 +1376,7 @@ fn bool find_group_child_aabb(
 			switch (c.kind)
 			{
 				case MESH:
-					if (c.mesh.is_empty()) return false;
+					if (c.mesh.is_empty() || c.mesh.collider_only) return false;
 					bool has_xform = !cur.is_identity();
 					foreach (v : c.mesh.verts)
 					{
@@ -1411,7 +1419,7 @@ fn Aabb3d collect_selector_aabb(Scene* scene, String part_name, mesh::FaceSelect
 	{
 		if (try idx = scene.part_map[part_name])
 		{
-			expand_selector_in_mesh(&scene.parts.get_ref(idx).mesh, sel, ident, &box);
+			expand_selector_in_mesh(&scene.parts.get_ref(idx).mesh, sel, ident, &box, include_collider_only: true);
 		}
 		else if (try gidx = scene.group_map[part_name])
 		{
@@ -1465,7 +1473,7 @@ fn FocusTarget? build_focus_target(Scene* scene, PreviewOptions opts) @private =
 		if (try idx = scene.part_map[f])
 		{
 			ScenePart* part = scene.parts.get_ref(idx);
-			if ((!part.hidden || opts.part_name == f) && !part.mesh.is_empty())
+			if ((!part.hidden || opts.part_name == f) && (!part.mesh.collider_only || opts.part_name == f) && !part.mesh.is_empty())
 			{
 				Aabb3d box = part.mesh.aabb();
 				if (box.valid) return focus_from_box(box);

@@ -322,10 +322,44 @@ fn void test_deform_bulge()
 	test::eq_approx(pinch_mid_r, 0.3, delta: 1e-5);
 
 	// Invalid arguments.
+	Vec3d bad_origin = { double::nan, 0.0, 0.0 };
 	test::@error(mesh::op_deform_bulge(&box, axis: Y, amount: -0.95), mesh::INVALID_DEFORM_ARGS);
 	test::@error(mesh::op_deform_bulge(&box, axis: Y, amount: -1.5), mesh::INVALID_DEFORM_ARGS);
 	test::@error(mesh::op_deform_bulge(&box, axis: Y, amount: double::nan), mesh::INVALID_DEFORM_ARGS);
 	test::@error(mesh::op_deform_bulge(&box, axis: Y, amount: double::inf), mesh::INVALID_DEFORM_ARGS);
+	test::@error(mesh::op_deform_bulge(&box, axis: Y, amount: 0.25, origin: &bad_origin), mesh::INVALID_DEFORM_ARGS);
+
+	// Radial origin shifts an off-center stave outward around (0, 0, 0) instead of its own AABB center.
+	PolyMesh stave = mesh::prim_box(0.2, 2.0, 0.1)!!;
+	defer stave.free();
+	mesh::op_move(&stave, 0.0, 1.0, 0.5);
+
+	PolyMesh stave_default = mesh::op_deform_bulge(&stave, axis: Y, amount: 0.5, subdivs: 2)!!;
+	defer stave_default.free();
+	Vec3d origin = { 0.0, 0.0, 0.0 };
+	PolyMesh stave_radial = mesh::op_deform_bulge(&stave, axis: Y, amount: 0.5, subdivs: 2, origin: &origin)!!;
+	defer stave_radial.free();
+
+	double def_mid_max_z = 0.0;
+	double rad_mid_min_z = double::max;
+	double rad_mid_max_z = 0.0;
+	foreach (v : stave_default.verts)
+	{
+		if (math::abs(v.y - 1.0) < 1e-6 && v.z > def_mid_max_z) def_mid_max_z = v.z;
+	}
+	foreach (v : stave_radial.verts)
+	{
+		if (math::abs(v.y - 1.0) < 1e-6)
+		{
+			if (v.z < rad_mid_min_z) rad_mid_min_z = v.z;
+			if (v.z > rad_mid_max_z) rad_mid_max_z = v.z;
+		}
+	}
+	// Around AABB center z=0.5, z in [0.45, 0.55] scales to [0.425, 0.575].
+	test::eq_approx(def_mid_max_z, 0.575, delta: 1e-5);
+	// Around origin z=0.0, z in [0.45, 0.55] scales to [0.675, 0.825].
+	test::eq_approx(rad_mid_min_z, 0.675, delta: 1e-5);
+	test::eq_approx(rad_mid_max_z, 0.825, delta: 1e-5);
 }
 
 fn void test_deform_lattice()

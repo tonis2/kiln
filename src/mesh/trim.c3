@@ -5,6 +5,7 @@
 module kiln::mesh;
 
 import std::collections::list;
+import std::collections::map;
 import std::math;
 import std::sort;
 import kiln::kmath;
@@ -31,6 +32,7 @@ enum TrimProj : char
 	BOX,
 	PLANAR,
 	CYLINDRICAL,
+	COLUMN,
 	EXISTING,
 }
 
@@ -42,6 +44,7 @@ enum TrimFit : char
 	CONTAIN,
 	COVER,
 	METER,
+	SQUARE,
 }
 
 const double TRIM_FULL_SPAN_EPS @local = 1e-6;
@@ -76,7 +79,7 @@ fn TrimRegionKind? parse_trim_region_kind(String name) => @pool()
 
 <*
  Parse a case-insensitive trim projection mode name (`auto`, `face`, `box`, `planar`,
- `cylindrical`/`cyl`/`cylinder`, or `existing`/`uv`).
+ `cylindrical`/`cyl`/`cylinder`, `column`/`columns`/`stave`/`staves`, or `existing`/`uv`).
 
  @param [in] name : "Projection mode name"
 
@@ -94,6 +97,10 @@ fn TrimProj? parse_trim_proj(String name) => @pool()
 		case "cylindrical":
 		case "cyl":
 		case "cylinder":    return CYLINDRICAL;
+		case "column":
+		case "columns":
+		case "stave":
+		case "staves":      return COLUMN;
 		case "existing":
 		case "uv":          return EXISTING;
 		default:            return INVALID_TRIM_ARGS~;
@@ -102,7 +109,7 @@ fn TrimProj? parse_trim_proj(String name) => @pool()
 
 <*
  Parse a case-insensitive trim fitting mode name (`auto`, `stretch`, `contain`, `cover`,
- or `meter`/`meters`/`tile`).
+ `meter`/`meters`/`tile`, or `square`/`proportional`/`aspect`).
 
  @param [in] name : "Fitting mode name"
 
@@ -119,8 +126,11 @@ fn TrimFit? parse_trim_fit(String name) => @pool()
 		case "cover":   return COVER;
 		case "meter":
 		case "meters":
-		case "tile":    return METER;
-		default:        return INVALID_TRIM_ARGS~;
+		case "tile":         return METER;
+		case "square":
+		case "proportional":
+		case "aspect":       return SQUARE;
+		default:             return INVALID_TRIM_ARGS~;
 	}
 }
 
@@ -148,6 +158,9 @@ struct TrimSheet
 	double tex_h;              // texture height in pixels (`> 0` for `pad_px` conversion)
 	double meters;             // default physical meters per UV tile (`> 0` when set)
 	double pad_px;             // default inset padding in pixels (`>= 0`)
+	double pad_u_uv;           // default inset padding along U in UV units (used when `has_pad_uv` is true)
+	double pad_v_uv;           // default inset padding along V in UV units (used when `has_pad_uv` is true)
+	bool has_pad_uv;           // true when `pad_u_uv`/`pad_v_uv` override `pad_px`
 	int grid_cols;             // optional uniform grid column count (`>= 0`)
 	int grid_rows;             // optional uniform grid row count (`>= 0`)
 	List {TrimRegion} regions; // named trim regions owned by `allocator`
@@ -244,6 +257,9 @@ fn TrimSheet TrimSheet.clone(&self, Allocator allocator = mem)
 	copy.tex_h = self.tex_h;
 	copy.meters = self.meters;
 	copy.pad_px = self.pad_px;
+	copy.pad_u_uv = self.pad_u_uv;
+	copy.pad_v_uv = self.pad_v_uv;
+	copy.has_pad_uv = self.has_pad_uv;
 	copy.grid_cols = self.grid_cols;
 	copy.grid_rows = self.grid_rows;
 	if (self.has_material)
@@ -405,11 +421,15 @@ fn TrimRegion TrimSheet.effective_region(&self, TrimRegion r)
 	TrimRegion out = r;
 	if (out.pad_u < 0.0)
 	{
-		out.pad_u = (self.tex_w > 0.0 && self.pad_px > 0.0) ? (self.pad_px / self.tex_w) : 0.0;
+		out.pad_u = self.has_pad_uv
+			? self.pad_u_uv
+			: ((self.tex_w > 0.0 && self.pad_px > 0.0) ? (self.pad_px / self.tex_w) : 0.0);
 	}
 	if (out.pad_v < 0.0)
 	{
-		out.pad_v = (self.tex_h > 0.0 && self.pad_px > 0.0) ? (self.pad_px / self.tex_h) : 0.0;
+		out.pad_v = self.has_pad_uv
+			? self.pad_v_uv
+			: ((self.tex_h > 0.0 && self.pad_px > 0.0) ? (self.pad_px / self.tex_h) : 0.0);
 	}
 	if (out.meters <= 0.0)
 	{
@@ -674,6 +694,7 @@ fn void trim_map_unit(
 						u = eu0 + norm_u * reg_w + opts.offset.x;
 					case CONTAIN:
 					case COVER:
+					case SQUARE:
 						u = eu0 + du * u_density + opts.offset.x;
 				}
 				double v = ev0 + norm_v * reg_h;
@@ -700,6 +721,7 @@ fn void trim_map_unit(
 						v = ev0 + norm_v * reg_h + opts.offset.y;
 					case CONTAIN:
 					case COVER:
+					case SQUARE:
 						v = ev0 + dv * v_density + opts.offset.y;
 				}
 				m.uvs[slots[i]] = { (float)u, (float)v };
@@ -723,7 +745,7 @@ fn void trim_map_unit(
 			double v0_fit = ev0;
 			double uv_w = reg_w;
 			double uv_h = reg_h;
-			if (eff_fit == CONTAIN || eff_fit == COVER)
+			if (eff_fit == CONTAIN || eff_fit == COVER || eff_fit == SQUARE)
 			{
 				// Inscribe the unit's metric aspect inside the rect so texels stay square without neighbor bleed.
 				double metric_aspect = (span_u <= 1e-9 && span_v <= 1e-9)
@@ -974,6 +996,219 @@ fn void trim_project_cyl_faces(
 			lu.push(swap_uv ? mv : mu);
 			lv.push(swap_uv ? mu : mv);
 		}
+	}
+}
+
+struct ColEdgeNode @local
+{
+	sz sf;
+	sz next;
+}
+
+fn void trim_map_columns(
+	PolyMesh* m,
+	sz[] active_faces,
+	double eu0,
+	double ev0,
+	double eu1,
+	double ev1,
+	TrimMapOpts opts,
+	double align,
+	bool swap_uv,
+	List {sz}* slots,
+	List {double}* lu,
+	List {double}* lv) @local
+{
+	if (active_faces.len == 0) return;
+
+	Vec3d e_r0;
+	Vec3d e_r1;
+	Vec3d e_ax;
+	trim_cyl_basis(opts.axis, &e_r0, &e_r1, &e_ax);
+	Vec3d center = trim_faces_aabb_center(m, active_faces);
+
+	List {sz} side_faces;
+	side_faces.tinit(active_faces.len);
+	List {sz} cap_faces;
+	cap_faces.tinit(16);
+	foreach (fi : active_faces)
+	{
+		if (math::abs(m.face_normal(fi).dot(e_ax)) >= TRIM_CYL_CAP_DOT)
+		{
+			cap_faces.push(fi);
+		}
+		else
+		{
+			side_faces.push(fi);
+		}
+	}
+
+	foreach (fi : cap_faces)
+	{
+		Vec3d n = m.face_normal(fi);
+		Vec3d cu;
+		Vec3d cv;
+		trim_face_basis(m, fi, n, opts.align_long_edge, swap_uv, &cu, &cv);
+		slots.clear();
+		lu.clear();
+		lv.clear();
+		trim_push_face_basis(m, fi, cu, cv, slots, lu, lv);
+		trim_map_unit(m, slots.array_view(), lu.array_view(), lv.array_view(), eu0, ev0, eu1, ev1, opts, align);
+	}
+
+	sz ns = side_faces.len();
+	if (ns == 0) return;
+
+	Vec3d[] r_dir = alloc::new_array(tmem, Vec3d, ns);
+	Vec3d[] n_rad = alloc::new_array(tmem, Vec3d, ns);
+	HashMap {ulong, sz} edge_head;
+	edge_head.tinit(ns * 4 + 16);
+	List {ColEdgeNode} edge_nodes;
+	edge_nodes.tinit(ns * 4 + 16);
+
+	for (sz si = 0; si < ns; si++)
+	{
+		sz fi = side_faces[si];
+		Face f = m.faces[fi];
+		Vec3d centroid = { 0.0, 0.0, 0.0 };
+		for (sz ci = 0; ci < f.count; ci++) centroid += m.verts[m.face_verts[f.start + ci]];
+		centroid /= (double)f.count;
+
+		Vec3d fn_val = m.face_normal(fi);
+		Vec3d nr_vec = fn_val - e_ax * fn_val.dot(e_ax);
+		n_rad[si] = nr_vec.dot(nr_vec) > 1e-18 ? kmath::vec3d_safe_norm(nr_vec) : (Vec3d){ 0.0, 0.0, 0.0 };
+
+		Vec3d dc = centroid - center;
+		Vec3d rv = dc - e_ax * dc.dot(e_ax);
+		if (rv.dot(rv) <= 1e-18) rv = nr_vec;
+		r_dir[si] = rv.dot(rv) > 1e-18 ? kmath::vec3d_safe_norm(rv) : (Vec3d){ 0.0, 0.0, 0.0 };
+
+		for (sz ci = 0; ci < f.count; ci++)
+		{
+			uint va = m.face_verts[f.start + ci];
+			uint vb = m.face_verts[f.start + (ci + 1) % f.count];
+			if (va == vb) continue;
+			Vec3d ev = m.verts[vb] - m.verts[va];
+			double elen = ev.length();
+			if (elen <= 1e-12 || math::abs(ev.dot(e_ax)) / elen >= 0.5) continue;
+
+			ulong key = undirected_edge_key(va, vb);
+			sz prev = -1;
+			if (try h = edge_head[key]) prev = h;
+			edge_head[key] = edge_nodes.len();
+			edge_nodes.push({ .sf = si, .next = prev });
+		}
+	}
+
+	bool[] visited = alloc::new_array(tmem, bool, ns);
+	List {sz} queue;
+	queue.tinit(16);
+	List {double} h_vals;
+	h_vals.tinit(64);
+	List {double} theta_vals;
+	theta_vals.tinit(64);
+
+	for (sz seed = 0; seed < ns; seed++)
+	{
+		if (visited[seed]) continue;
+		visited[seed] = true;
+		queue.clear();
+		queue.push(seed);
+
+		for (sz qh = 0; qh < queue.len(); qh++)
+		{
+			sz sa = queue[qh];
+			Face fa = m.faces[side_faces[sa]];
+			for (sz ci = 0; ci < fa.count; ci++)
+			{
+				uint va = m.face_verts[fa.start + ci];
+				uint vb = m.face_verts[fa.start + (ci + 1) % fa.count];
+				if (va == vb) continue;
+				Vec3d ev = m.verts[vb] - m.verts[va];
+				double elen = ev.length();
+				if (elen <= 1e-12 || math::abs(ev.dot(e_ax)) / elen >= 0.5) continue;
+
+				ulong key = undirected_edge_key(va, vb);
+				sz head = -1;
+				if (try h = edge_head[key]) head = h;
+				for (sz ni = head; ni >= 0; ni = edge_nodes[ni].next)
+				{
+					sz sb = edge_nodes[ni].sf;
+					if (visited[sb]) continue;
+					if (r_dir[sa].dot(r_dir[sb]) <= 0.5) continue;
+					// Keep outer and inner walls of hollow rims separate when normals oppose radially.
+					if (n_rad[sa].dot(n_rad[sa]) > 0.25 && n_rad[sb].dot(n_rad[sb]) > 0.25
+						&& n_rad[sa].dot(n_rad[sb]) <= 0.5)
+					{
+						continue;
+					}
+					visited[sb] = true;
+					queue.push(sb);
+				}
+			}
+		}
+
+		Vec3d r_sum = { 0.0, 0.0, 0.0 };
+		Vec3d nr_sum = { 0.0, 0.0, 0.0 };
+		foreach (si : queue)
+		{
+			r_sum += r_dir[si];
+			nr_sum += n_rad[si];
+		}
+		Vec3d r_ref = r_sum.dot(r_sum) > 1e-12
+			? kmath::vec3d_safe_norm(r_sum)
+			: (nr_sum.dot(nr_sum) > 1e-12 ? kmath::vec3d_safe_norm(nr_sum) : e_r0);
+		Vec3d t_ref = kmath::vec3d_safe_norm(e_ax.cross(r_ref));
+
+		slots.clear();
+		h_vals.clear();
+		theta_vals.clear();
+		double min_theta = double::max;
+		double max_theta = -double::max;
+		double r_acc = 0.0;
+		sz r_cnt = 0;
+
+		foreach (si : queue)
+		{
+			Face f = m.faces[side_faces[si]];
+			for (sz ci = 0; ci < f.count; ci++)
+			{
+				sz slot = f.start + ci;
+				Vec3d d = m.verts[m.face_verts[slot]] - center;
+				double h = d.dot(e_ax);
+				double rx = d.dot(r_ref);
+				double rt = d.dot(t_ref);
+				double r_perp = math::sqrt(rx * rx + rt * rt);
+				double dtheta = r_perp > 1e-12 ? math::atan2(rt, rx) : 0.0;
+				if (r_perp > 1e-12)
+				{
+					r_acc += r_perp;
+					r_cnt++;
+				}
+				if (dtheta < min_theta) min_theta = dtheta;
+				if (dtheta > max_theta) max_theta = dtheta;
+				slots.push(slot);
+				h_vals.push(h);
+				theta_vals.push(dtheta);
+			}
+		}
+
+		double theta_span = max_theta - min_theta;
+		double mean_r = r_cnt > 0 ? r_acc / (double)r_cnt : 0.0;
+		double col_width = (theta_span > 1e-9 && mean_r > 1e-9) ? (mean_r * theta_span) : 1.0;
+
+		lu.clear();
+		lv.clear();
+		for (sz i = 0; i < slots.len(); i++)
+		{
+			double w_coord = theta_span > 1e-9
+				? ((theta_vals[i] - min_theta) / theta_span) * col_width
+				: 0.0;
+			double h_coord = h_vals[i];
+			lu.push(swap_uv ? w_coord : h_coord);
+			lv.push(swap_uv ? h_coord : w_coord);
+		}
+		trim_map_unit(m, slots.array_view(), lu.array_view(), lv.array_view(), eu0, ev0, eu1, ev1, opts, align);
 	}
 }
 
@@ -1295,6 +1530,17 @@ fn void? op_uv_trim(PolyMesh* m, TrimMapOpts opts, FaceSelector* sel = null) => 
 				m, active_faces.array_view(), opts.axis, swap_uv,
 				vert_stamp, &stamp_id, &angles, &slots, &lu, &lv);
 			trim_map_unit(m, slots.array_view(), lu.array_view(), lv.array_view(), eu0, ev0, eu1, ev1, opts, align);
+
+		case COLUMN:
+			List {sz} active_faces;
+			active_faces.tinit(active_count);
+			for (sz fi = 0; fi < face_count; fi++)
+			{
+				if (active[fi]) active_faces.push(fi);
+			}
+			trim_map_columns(
+				m, active_faces.array_view(), eu0, ev0, eu1, ev1,
+				opts, align, swap_uv, &slots, &lu, &lv);
 
 		case EXISTING:
 			List {sz} island_faces;
