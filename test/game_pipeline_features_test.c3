@@ -1070,3 +1070,90 @@ wall = merge([
 	test::eq(masked_count, (sz)1);
 	test::eq(unmasked_count, (sz)2);
 }
+
+fn void test_alpha_mode_and_cutoff_export_import()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`material m_mask = pbr("#4c5d24", rough=0.62, metal=0.0, double_sided=true, alpha_mode="mask", alpha_cutoff=0.38)
+material m_zero = pbr("#88aa44", rough=0.55) | alpha_mode("mask") | alpha_cutoff(0.0)
+material m_op = pbr("#446688", alpha=0.4, alpha_mode="opaque")
+material m_bl = pbr("#4488cc", alpha=1.0) | alpha_mode("blend")
+a = box(1) | mat(m_mask)
+b = box(1) | move(2, 0, 0) | mat(m_zero)
+c = box(1) | move(4, 0, 0) | mat(m_op)
+d = box(1) | move(6, 0, 0) | mat(m_bl)
+`;
+	lang::EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "%s", res.error);
+
+	String glb_path = "/tmp/kiln_gp_alpha_mode.glb";
+	defer (void)file::delete(glb_path);
+	(void)glb::export_glb(&ev.scene, glb_path)!!;
+
+	gltf::GltfStream s = gltf::open(glb_path)!!;
+	defer s.close();
+
+	bool saw_mask = false;
+	bool saw_zero = false;
+	bool saw_op = false;
+	bool saw_bl = false;
+	foreach (m : s.gltf.materials)
+	{
+		switch (m.name)
+		{
+			case "m_mask":
+				test::eq(m.alphaMode, gltf::AlphaMode.MASK);
+				test::eq_approx(m.alphaCutOff, 0.38f, delta: 1e-4f);
+				test::eq(m.doubleSided, true);
+				saw_mask = true;
+			case "m_zero":
+				test::eq(m.alphaMode, gltf::AlphaMode.MASK);
+				test::eq_approx(m.alphaCutOff, 0.0f, delta: 1e-4f);
+				saw_zero = true;
+			case "m_op":
+				test::eq(m.alphaMode, gltf::AlphaMode.OPAQUE);
+				saw_op = true;
+			case "m_bl":
+				test::eq(m.alphaMode, gltf::AlphaMode.BLEND);
+				saw_bl = true;
+			default:
+				break;
+		}
+	}
+	test::eq(saw_mask, true);
+	test::eq(saw_zero, true);
+	test::eq(saw_op, true);
+	test::eq(saw_bl, true);
+
+	mesh::Scene imported;
+	imported.init(mem);
+	defer imported.free();
+	PolyMesh imp_mesh = glb::import_glb(glb_path, &imported)!!;
+	defer imp_mesh.free();
+	MaterialDef im_mask = imported.material_of(imported.find_material("m_mask")!!);
+	test::eq(im_mask.alpha_mode, mesh::AlphaMode.MASK);
+	test::eq(im_mask.has_alpha_cutoff, true);
+	test::eq_approx(im_mask.alpha_cutoff, 0.38f, delta: 1e-4f);
+
+	MaterialDef im_zero = imported.material_of(imported.find_material("m_zero")!!);
+	test::eq(im_zero.alpha_mode, mesh::AlphaMode.MASK);
+	test::eq_approx(im_zero.effective_alpha_cutoff(), 0.0f, delta: 1e-4f);
+
+	MaterialDef im_op = imported.material_of(imported.find_material("m_op")!!);
+	test::eq(im_op.alpha_mode, mesh::AlphaMode.AUTO);
+
+	MaterialDef im_bl = imported.material_of(imported.find_material("m_bl")!!);
+	test::eq(im_bl.alpha_mode, mesh::AlphaMode.BLEND);
+
+	lang::Evaluator ev_bad;
+	ev_bad.init(mem);
+	defer ev_bad.free();
+	lang::EvalResult bad_res = ev_bad.eval(`material m = pbr("#ffffff", alpha_mode="invalid")`);
+	defer bad_res.free();
+	test::eq(bad_res.ok, false);
+}

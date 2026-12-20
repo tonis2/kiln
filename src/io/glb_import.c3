@@ -517,6 +517,13 @@ fn MatId resolve_import_material(
 			? m.emissiveStrength
 			: 1.0f,
 		.double_sided = m.doubleSided,
+		.alpha_mode = (m.alphaMode == MASK || m.alphaMode == CUTOFF)
+			? mesh::AlphaMode.MASK
+			: (m.alphaMode == BLEND ? mesh::AlphaMode.BLEND : mesh::AlphaMode.AUTO),
+		.has_alpha_cutoff = (m.alphaMode == MASK || m.alphaMode == CUTOFF),
+		.alpha_cutoff = ((m.alphaMode == MASK || m.alphaMode == CUTOFF) && math::is_finite(m.alphaCutOff))
+			? math::clamp(m.alphaCutOff, 0.0f, 1.0f)
+			: 0.5f,
 		.ior = 1.5f,
 		.has_ior = false,
 		.unlit = m.unlit,

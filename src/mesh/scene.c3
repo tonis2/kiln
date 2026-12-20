@@ -11,7 +11,36 @@ import std::collections::map;
 import std::math;
 import kiln::kmath;
 
-excuse PART_NOT_FOUND, GROUP_NOT_FOUND, INSTANCE_NOT_FOUND, LIGHT_NOT_FOUND, CAMERA_NOT_FOUND, SOCKET_NOT_FOUND, MATERIAL_NOT_FOUND, ANIMATION_NOT_FOUND;
+excuse PART_NOT_FOUND, GROUP_NOT_FOUND, INSTANCE_NOT_FOUND, LIGHT_NOT_FOUND, CAMERA_NOT_FOUND, SOCKET_NOT_FOUND, MATERIAL_NOT_FOUND, ANIMATION_NOT_FOUND, INVALID_ALPHA_MODE;
+
+<* glTF material alpha compositing mode (`AUTO` preserves opacity/texture inference). *>
+enum AlphaMode : char (String gltf_name)
+{
+	AUTO   { "auto" },
+	OPAQUE { "opaque" },
+	MASK   { "mask" },
+	BLEND  { "blend" },
+}
+
+<*
+ Parse an alpha mode name (`"auto"`, `"opaque"`, `"mask"`, or `"blend"`), case-insensitive.
+
+ @param raw : "Raw mode string"
+ @return? INVALID_ALPHA_MODE
+
+ @return "Parsed alpha mode"
+*>
+fn AlphaMode? parse_alpha_mode(String raw) => @pool()
+{
+	switch (raw.to_lower_tcopy())
+	{
+		case "auto":   return AUTO;
+		case "opaque": return OPAQUE;
+		case "mask":   return MASK;
+		case "blend":  return BLEND;
+		default:       return INVALID_ALPHA_MODE~;
+	}
+}
 
 <* Index into `Scene.prototypes` identifying a deduplicated mesh or group prototype. *>
 typedef ProtoId @constinit = uint;
@@ -35,6 +64,9 @@ struct MaterialDef
 	Vec3f emissive;             // display sRGB emissive RGB in [0, 1]
 	float emissive_strength;    // >= 0; values > 1 represent HDR glow
 	bool double_sided;          // disable backface culling in glTF
+	AlphaMode alpha_mode;       // AUTO infers OPAQUE/BLEND from alpha; MASK uses `alpha_cutoff`
+	float alpha_cutoff;         // [0, 1] cutout threshold when `has_alpha_cutoff` (else 0.5)
+	bool has_alpha_cutoff;      // true when an explicit alpha cutoff was set
 	Vec3f sheen_color;          // display sRGB [0, 1]; {0, 0, 0} disables sheen
 	float sheen_roughness;      // [0, 1]
 	float clearcoat;            // [0, 1]; 0 disables clearcoat
@@ -55,6 +87,18 @@ struct MaterialDef
 	float dispersion;           // >= 0 (`KHR_materials_dispersion.dispersion`; 0 disables)
 	bool has_world_uv;          // true when world-space auto-UV box projection is enabled on this material
 	Vec2f world_uv;             // repeats per final world meter when `has_world_uv` (`{1, 1}` = 1 repeat/m)
+}
+
+<*
+ Return the effective glTF alpha cutout threshold (`0.5` when unset).
+
+ @param self : "Material definition to query"
+
+ @return "Alpha cutoff in [0, 1]"
+*>
+fn float MaterialDef.effective_alpha_cutoff(self)
+{
+	return self.has_alpha_cutoff ? math::clamp(self.alpha_cutoff, 0.0f, 1.0f) : 0.5f;
 }
 
 <*
@@ -1702,6 +1746,9 @@ fn MaterialDef default_material()
 		.emissive = { 0, 0, 0 },
 		.emissive_strength = 1.0f,
 		.double_sided = false,
+		.alpha_mode = AUTO,
+		.alpha_cutoff = 0.5f,
+		.has_alpha_cutoff = false,
 		.sheen_color = { 0, 0, 0 },
 		.sheen_roughness = 0.0f,
 		.clearcoat = 0.0f,

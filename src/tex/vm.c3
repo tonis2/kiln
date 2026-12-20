@@ -761,6 +761,12 @@ struct TexProgram
 	bool uses_uv_images;
 	<* True when double-sided rendering was requested on the material. *>
 	bool double_sided;
+	<* glTF alpha compositing mode (`AUTO` infers from alpha channel/factor). *>
+	mesh::AlphaMode alpha_mode;
+	<* True when an explicit `alpha_cutoff` threshold was configured. *>
+	bool has_alpha_cutoff;
+	<* Cutout threshold in `[0, 1]` when `alpha_mode` is `MASK` (default `0.5`). *>
+	float alpha_cutoff;
 	<* Direct native-resolution texture descriptor for unmodified `load_mat(...)` materials. *>
 	DirectTexDesc direct;
 	<* True when any stage assigns sheen properties, enabling sheen evaluation/packing. *>
@@ -908,6 +914,9 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.uses_normal_map = self.uses_normal_map;
 	copy.uses_uv_images = self.uses_uv_images;
 	copy.double_sided = self.double_sided;
+	copy.alpha_mode = self.alpha_mode;
+	copy.has_alpha_cutoff = self.has_alpha_cutoff;
+	copy.alpha_cutoff = self.alpha_cutoff;
 	copy.direct = self.direct;
 	copy.uses_sheen = self.uses_sheen;
 	copy.uses_clearcoat = self.uses_clearcoat;
@@ -1047,6 +1056,9 @@ fn TexProgram tex_program_from_flat(mesh::MaterialDef mat, Allocator allocator =
 	}
 	prog.unlit = mat.unlit;
 	prog.double_sided = mat.double_sided;
+	prog.alpha_mode = mat.alpha_mode;
+	prog.has_alpha_cutoff = mat.has_alpha_cutoff;
+	prog.alpha_cutoff = mat.alpha_cutoff;
 	if (mat.has_world_uv)
 	{
 		prog.has_world_uv = true;

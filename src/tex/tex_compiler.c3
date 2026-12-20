@@ -121,6 +121,8 @@ bitstruct ProgPropsSet : ushort @private
 	bool attenuation;
 	bool dispersion;
 	bool double_sided;
+	bool alpha_mode;
+	bool alpha_cutoff;
 }
 
 struct TexSym @private
@@ -706,6 +708,25 @@ fn void TexCompiler.set_prog_double_sided(&self, uint dst_mreg, bool val)
 	}
 }
 
+fn void TexCompiler.set_prog_alpha_mode(&self, uint dst_mreg, mesh::AlphaMode mode)
+{
+	if (dst_mreg == 0u || !self.props_set.alpha_mode)
+	{
+		self.prog.alpha_mode = mode;
+		if (dst_mreg == 0u) self.props_set.alpha_mode = true;
+	}
+}
+
+fn void TexCompiler.set_prog_alpha_cutoff(&self, uint dst_mreg, float val)
+{
+	if (dst_mreg == 0u || !self.props_set.alpha_cutoff)
+	{
+		self.prog.alpha_cutoff = val;
+		self.prog.has_alpha_cutoff = true;
+		if (dst_mreg == 0u) self.props_set.alpha_cutoff = true;
+	}
+}
+
 // --- Enum / string parsers & compile-time constant evaluation ---
 
 enum ConstEvalKind : char @local
@@ -1111,6 +1132,13 @@ fn KtxHint? TexCompiler.parse_ktx_hint(&self, lang::Expr* e, String raw)
 	return TEX_COMPILE_ERROR~;
 }
 
+fn mesh::AlphaMode? TexCompiler.parse_alpha_mode(&self, lang::Expr* e, String raw)
+{
+	if (try mode = mesh::parse_alpha_mode(raw)) return mode;
+	self.fail_fmt(e, "Unknown alpha_mode '%s' (expected \"auto\", \"opaque\", \"mask\", or \"blend\")", raw);
+	return TEX_COMPILE_ERROR~;
+}
+
 fn TexStripeAxis? TexCompiler.compile_stripe_axis(&self, lang::ExprId id)
 {
 	lang::Expr* e = self.ast.expr(id);
@@ -1216,6 +1244,8 @@ fn bool is_material_stage_callee(String name) @private
 		case "volume":
 		case "dispersion":
 		case "double_sided":
+		case "alpha_mode":
+		case "alpha_cutoff":
 		case "image":
 		case "tex":
 		case "mat_blend":

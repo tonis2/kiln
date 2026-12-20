@@ -8,6 +8,7 @@ module kiln::tex;
 
 import std::math;
 import kiln::kmath;
+import kiln::mesh;
 
 <* UV-space baked 3D geometry maps consumed by procedural PBR presets and Tex-Pipe shaders. *>
 struct BakedMaps
@@ -167,6 +168,9 @@ struct BakedPbrTextures
 	char[] transmission_volume_rgb; // optional shared linear RGB8 (`R`=transmission, `G`=normalized thickness, `B=0`)
 	float dispersion;           // `>= 0` (`> 1e-5` emits `KHR_materials_dispersion`)
 	bool double_sided;          // true if any baked source material requested double-sided rendering
+	mesh::AlphaMode alpha_mode; // AUTO infers OPAQUE/BLEND from `has_alpha`; MASK uses `alpha_cutoff`
+	bool has_alpha_cutoff;      // true when an explicit alpha cutoff was set
+	float alpha_cutoff;         // [0, 1] cutout threshold (default 0.5)
 	bool is_direct;             // true when sourced directly from unmodified pre-made textures (`load_mat`)
 	bool omit_normal;           // true when a direct material has no normal map (skip emitting flat purple map)
 	bool omit_orm;              // true when a direct material has no ORM/rough/metal/AO map (use scalar factors)

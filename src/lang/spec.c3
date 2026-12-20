@@ -219,29 +219,29 @@ material m=pbr("#434f3a",rough=.46,metal=.18)|layer(color="#b8c0c8",mask=edge_we
 ## Base Stages
 pbr(color,rough=,metal=,height=,bump=,detail=,normal=,normal_flip_y=,normal_strength=1,alpha=,ao=,emissive=,emissive_strength=,sheen=,sheen_rough=,
   clearcoat=,clearcoat_rough=,clearcoat_bump=,anisotropy=,anisotropy_rot=,specular=,specular_color=,
-  transmission=,thickness=,attenuation_{color,dist}=,dispersion=,ior=1.5,unlit=0,double_sided=,seed=,tileable=,flipbook=,flipbook_loop=,world_uv=,ktx=)
-preset(name,color=,rust=,wear=,grime=,scratches=,scale=,seed=,world_uv=,ktx=) # see "presets"
+  transmission=,thickness=,attenuation_{color,dist}=,dispersion=,ior=1.5,unlit=0,double_sided=,alpha_mode=,alpha_cutoff=,seed=,tileable=,flipbook=,flipbook_loop=,world_uv=,ktx=)
+preset(name,color=,rust=,wear=,grime=,scratches=,scale=,seed=,world_uv=,ktx=)#see "presets"
 load_mat(path,albedo=,normal=,orm=,rough=,metal=,ao=,height=,emissive=,tint=,layer=0,mode="uv|triplanar",
-  uv_scale=,uv_offset=,uv_rot=,world_uv=,normal_flip_y=,normal_strength=1,bump_distance=0,bump_strength=1,double_sided=,tileable=true,ktx=)
-# height= normals scale via normal_strength= (const bump= warns); paths accept vars/+/?:
+  uv_scale=,uv_offset=,uv_rot=,world_uv=,normal_flip_y=,normal_strength=1,bump_distance=0,bump_strength=1,double_sided=,alpha_mode=,alpha_cutoff=,tileable=1,ktx=)
+# height= scales via normal_strength=(const bump=warns);paths:vars/+/?:
 
 ## Stages (optional mask=expr)
 layer/coat(color=,rough=,metal=,height=,bump=,detail=,normal=,normal_flip_y=,normal_strength=,alpha=,ao=,emissive=,sheen=,clearcoat=,anisotropy=,specular=,transmission=,thickness=,mask=)
-bump(amount,mask=)|stripe(axis=by|u|v,pos=.5,width=.1,soft=.008,color=,rough=,metal=,bump=,emissive=,mask=)
+bump(amt,mask=)|stripe(axis=by|u|v,pos=.5,width=.1,soft=.008,color=,rough=,metal=,bump=,emissive=,mask=)
 weave(scale=24,color_a=,color_b=,rough_a=,rough_b=,metal=,bump=,mask=)
 checker(scale=8,color_a=,color_b=,rough=,rough_b=,metal=,bump=,mask=)
 bricks(scale=6,mortar=.08,vary=.08,color=,mortar_color=,rough=,metal=,bump=,mask=)
 hex(scale=12,gap=.08,color=,gap_color=,rough=,metal=,bump=,mask=)
 panel_lines(scale=3,width=.02,depth=.18,vary=.05,color=,rough=,metal=,mask=)
 image/tex(path,scale=1,strength=1,rough=,metal=,bump=0,mode="triplanar|uv",layer=0,mask=1)
-overlay(...,mask="vcolor.r") # vcolor.{r,g,b,a} mask
+overlay(...,mask="vcolor.r")#vcolor.{r,g,b,a} mask
 decal_proj(src,pos=,dir=,up=,size=,depth=.15,mirror_x=0,height_map=,normal_map=,border_fade=,normal_falloff=,color=,rough=,metal=,bump=,opacity=1,mask=1)
-emissive(color,strength=1,mask=)|alpha(value,mask=)
-sheen(color,rough=.5,mask=)|clearcoat(factor=1,rough=.08,bump=0,mask=)
-anisotropy(strength=.6,rot=0,mask=)|specular(factor=1,color="#fff",ior=,mask=)
-transmission(factor=1,ior=,thickness=,attenuation_color=,attenuation_dist=,dispersion=,mask=)
+emissive(c,strength=1,mask=)|alpha(v,mask=)
+sheen(c,rough=.5,mask=)|clearcoat(f=1,rough=.08,bump=0,mask=)
+anisotropy(s=.6,rot=0,mask=)|specular(f=1,color="#fff",ior=,mask=)
+transmission(f=1,ior=,thickness=,attenuation_color=,attenuation_dist=,dispersion=,mask=)
 volume(thickness=.1,attenuation_color=,attenuation_dist=,dispersion=,mask=)
-ior(val)|dispersion(val)|unlit(b=true)|double_sided(b=true)
+ior(v)|dispersion(v)|unlit(b=1)|double_sided(b=1)|alpha_mode(m)|alpha_cutoff(c)
 
 ## Context & Noises
 Vars: x,y,z,bx,by,bz,nx,ny,nz,bent_nx/ny/nz,ao,thickness,edge_wear(wear),cavity,curvature(curv),u,v,time
@@ -250,10 +250,10 @@ Noises: perlin(s),fbm(s,oct=4),ridged(s,oct=4),warped(s,warp=.65),worley(s),worl
 Masks: mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0),mask_capsule(a=,b=,r=.1,soft=.35,mirror_x=0)
 
 ## Flat & Assign
-color("#rrggbb")|metallic(m)|roughness(r)|alpha(a)|sheen(c,r)|clearcoat(f,r)|anisotropy(s,rot)|specular(f,c)|transmission(t)|volume(th)|dispersion(d)|ior(n)|unlit(b)|double_sided(b)
-mesh|mat(crate,world_uv=true|s|(su,sv))|mat(preset("weathered_copper")|hex(scale=12))|color("#c32",faces=top)#auto_uv= alias
+color(hex)|metallic(m)|roughness(r)|alpha(a)|sheen(c,r)|clearcoat(f,r)|anisotropy(s,rot)|specular(f,c)|transmission(t)|volume(th)|dispersion(d)|ior(n)|unlit(b)|double_sided(b)|alpha_mode(m)|alpha_cutoff(c)
+mesh|mat(crate,world_uv=true|s|(su,sv))|mat(preset("weathered_copper")|hex(scale=12))|color("#c32",faces=top)
 
-## Bake: -o/--out; --bake [N]/--res N skips flat pbr() (--bake-flat); tileable/flipbook share 1 mat; --material; --maps-dir.`;
+## Bake: -o;--bake[N]/--res N skips flat pbr()(--bake-flat);tileable/flipbook share 1 mat;--material;--maps-dir.`;
 
 const String SPEC_TEX_NODES @local =
 `# .kiln Tex-Graph Nodes

@@ -19,9 +19,9 @@ material crate_paint = pbr(color=olive, rough=0.44 + 0.12 * fbm(20, 3), metal=0.
 
 ### Base Stages
 
-- `pbr(color, rough=, metal=, height=, bump=, detail=, normal=, normal_flip_y=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=|sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=, transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=, unlit=, double_sided=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=, world_uv=, auto_uv=, ktx=)`
+- `pbr(color, rough=, metal=, height=, bump=, detail=, normal=, normal_flip_y=, normal_strength=, alpha=, ao=, emissive=, emissive_strength=, sheen=|sheen_color=, sheen_rough=, clearcoat=, clearcoat_rough=, clearcoat_bump=, anisotropy=, anisotropy_rot=, specular=, specular_color=, transmission=, thickness=, attenuation_color=, attenuation_dist=, dispersion=, ior=, unlit=, double_sided=, alpha_mode=, alpha_cutoff=, seed=, tileable=, uv_scale=, uv_offset=, uv_rot=, world_uv=, auto_uv=, ktx=)`
 - `preset(name, color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0, tileable=, uv_scale=, uv_offset=, uv_rot=, world_uv=, auto_uv=, ktx=)`
-- `load_mat(path, albedo=, normal=, orm=, rough=, metal=, ao=, height=, emissive=, layer=0, mode="uv|triplanar", uv_scale=, uv_offset=, uv_rot=, world_uv=, auto_uv=, normal_flip_y=false, normal_strength=1.0, emissive_strength=1.0, alpha=, double_sided=false, ior=, unlit=false, tileable=true, ktx=)` — load a pre-made PNG/JPEG/KTX2 PBR material (single texture, explicit map paths, folder auto-discovery, or multi-layer `three.layers` KTX2 pack)
+- `load_mat(path, albedo=, normal=, orm=, rough=, metal=, ao=, height=, emissive=, layer=0, mode="uv|triplanar", uv_scale=, uv_offset=, uv_rot=, world_uv=, auto_uv=, normal_flip_y=false, normal_strength=1.0, emissive_strength=1.0, alpha=, double_sided=false, alpha_mode="auto", alpha_cutoff=0.5, ior=, unlit=false, tileable=true, ktx=)` — load a pre-made PNG/JPEG/KTX2 PBR material (single texture, explicit map paths, folder auto-discovery, or multi-layer `three.layers` KTX2 pack)
 
 ### Pipeline Stages
 
@@ -53,12 +53,14 @@ Every pipeline stage accepts an optional `mask=expr` scalar expression in `[0, 1
 | `ior` | `ior(value)` (constant finite number `>= 1.0`, default `1.5`) — dielectric index of refraction (`KHR_materials_ior`) |
 | `unlit` | `unlit(value=true)` (constant boolean) — shadeless unlit shading (`KHR_materials_unlit`) |
 | `double_sided` | `double_sided(value=true)` (constant boolean) — render both front and back faces (`doubleSided: true` in glTF) |
+| `alpha_mode` | `alpha_mode(mode)` (`"auto"`, `"opaque"`, `"mask"`, or `"blend"`) — override glTF `alphaMode` (`"auto"` infers `OPAQUE`/`BLEND` from alpha) |
+| `alpha_cutoff` | `alpha_cutoff(value)` (constant float in `[0, 1]`, default `0.5`) — glTF `alphaCutoff` threshold used when `alpha_mode="mask"` |
 | `tile` | `tile(scale=, offset=, rot=, seamless=true, world_uv=, auto_uv=)` — mark a material for seamless 2D repeating tile baking (`seamless=true` by default) and configure glTF `KHR_texture_transform` UV scale, offset, and rotation (degrees) |
 | `uv_transform` | `uv_transform(scale=, offset=, rot=, tileable=, world_uv=, auto_uv=)` — configure glTF `KHR_texture_transform` UV scale (`s` or `(sx, sy)`), offset `(ox, oy)`, and rotation (degrees) without changing `tileable` unless passed explicitly |
 
 ### Legacy Flat Modifiers & Assignment
 
-Flat glTF material chains remain supported: `color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | emissive(col, strength=) | sheen(col, rough=) | clearcoat(factor, rough=) | anisotropy(strength, rot=) | specular(factor, color=) | transmission(factor, ...) | volume(thickness, ...) | dispersion(value) | ior(n) | unlit(true) | double_sided(true)`. Inline `mat(...)` overrides also accept `sheen=`/`sheen_color=`, `sheen_rough=`, `clearcoat=`, `clearcoat_rough=`, `anisotropy=`, `anisotropy_rot=`, `specular=`, `specular_color=`, `transmission=`, `thickness=`, `attenuation_color=`, `attenuation_dist=`, `dispersion=`, `ior=`, `unlit=`, and `world_uv=`/`auto_uv=`.
+Flat glTF material chains remain supported: `color("#rrggbb") | metallic(m) | roughness(r) | alpha(a) | emissive(col, strength=) | sheen(col, rough=) | clearcoat(factor, rough=) | anisotropy(strength, rot=) | specular(factor, color=) | transmission(factor, ...) | volume(thickness, ...) | dispersion(value) | ior(n) | unlit(true) | double_sided(true) | alpha_mode("mask") | alpha_cutoff(0.38)`. Inline `mat(...)` overrides also accept `sheen=`/`sheen_color=`, `sheen_rough=`, `clearcoat=`, `clearcoat_rough=`, `anisotropy=`, `anisotropy_rot=`, `specular=`, `specular_color=`, `transmission=`, `thickness=`, `attenuation_color=`, `attenuation_dist=`, `dispersion=`, `ior=`, `unlit=`, `double_sided=`, `alpha_mode=`, `alpha_cutoff=`, and `world_uv=`/`auto_uv=`.
 
 Assign materials to whole parts or selected faces, either by name or inline:
 

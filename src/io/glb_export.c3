@@ -307,7 +307,7 @@ fn uint FlatBatchCache.resolve(
 		metallic: 0.0f,
 		roughness: q_rough,
 		double_sided: false,
-		alpha_mode: AlphaMode.OPAQUE
+		alpha_mode: gltf::AlphaMode.OPAQUE
 	);
 	self.mat_by_bucket[bucket] = (int)gltf_mat;
 	stats.materials++;
@@ -531,6 +531,22 @@ fn MatId normalize_mat(mesh::Scene* scene, MatId id) @private @inline
 	return (sz)id < scene.materials.len() ? id : (MatId)0;
 }
 
+fn gltf::AlphaMode resolve_export_alpha_mode(
+	mesh::AlphaMode mode,
+	bool implicit_blend,
+	bool anim_alpha
+) @private
+{
+	if (anim_alpha) return BLEND;
+	switch (mode)
+	{
+		case AUTO:   return implicit_blend ? BLEND : OPAQUE;
+		case OPAQUE: return OPAQUE;
+		case MASK:   return MASK;
+		case BLEND:  return BLEND;
+	}
+}
+
 fn uint resolve_material(GlbExportCtx* ctx, MatId id) @private
 {
 	sz key = (sz)id;
@@ -545,7 +561,8 @@ fn uint resolve_material(GlbExportCtx* ctx, MatId id) @private
 		kmath::srgb_to_linear(def.base_color.z),
 		math::clamp(def.base_color.w, 0.0f, 1.0f),
 	};
-	AlphaMode alpha_mode = (base_color.w < 0.999f || anim_flags.anim_alpha) ? AlphaMode.BLEND : AlphaMode.OPAQUE;
+	gltf::AlphaMode alpha_mode = resolve_export_alpha_mode(def.alpha_mode, base_color.w < 0.999f, anim_flags.anim_alpha);
+	float alpha_cutoff = def.effective_alpha_cutoff();
 	float metallic = math::clamp(def.metallic, 0.0f, 1.0f);
 	float roughness = math::clamp(def.roughness, 0.0f, 1.0f);
 
@@ -555,7 +572,8 @@ fn uint resolve_material(GlbExportCtx* ctx, MatId id) @private
 		metallic: metallic,
 		roughness: roughness,
 		double_sided: def.double_sided,
-		alpha_mode: alpha_mode
+		alpha_mode: alpha_mode,
+		alpha_cutoff: alpha_cutoff
 	);
 
 	Vec3 em = {
@@ -1227,7 +1245,11 @@ fn uint? emit_baked_material(
 		emissive_factor = { 1.0f, 1.0f, 1.0f };
 	}
 
-	AlphaMode alpha_mode = (btex.has_alpha || anim_flags.anim_alpha) ? AlphaMode.BLEND : AlphaMode.OPAQUE;
+	mesh::AlphaMode eff_mode = (btex.alpha_mode != AUTO) ? btex.alpha_mode : mat_def.alpha_mode;
+	float alpha_cutoff = btex.has_alpha_cutoff
+		? math::clamp(btex.alpha_cutoff, 0.0f, 1.0f)
+		: mat_def.effective_alpha_cutoff();
+	gltf::AlphaMode alpha_mode = resolve_export_alpha_mode(eff_mode, btex.has_alpha, anim_flags.anim_alpha);
 	float metallic_factor = has_orm ? 1.0f : math::clamp(btex.direct_metallic, 0.0f, 1.0f);
 	float roughness_factor = has_orm ? 1.0f : math::clamp(btex.direct_roughness, 0.02f, 1.0f);
 	Vec4 base_color_factor = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -1247,7 +1269,8 @@ fn uint? emit_baked_material(
 		roughness: roughness_factor,
 		base_color_texture: texture_ref_transformed(albedo_tex, btex, emit_xform),
 		double_sided: mat_def.double_sided || btex.double_sided,
-		alpha_mode: alpha_mode
+		alpha_mode: alpha_mode,
+		alpha_cutoff: alpha_cutoff
 	);
 
 	// Occlusion (R) and metallic-roughness (G/B) share the single packed ORM texture when present.
@@ -1782,6 +1805,7 @@ fn uint add_quantized_uvs(GltfBuilder* builder, Vec2[] data) @private
 fn bool is_batchable_flat_material(MaterialDef def) @private
 {
 	if (def.double_sided || def.unlit) return false;
+	if (def.alpha_mode != AUTO && def.alpha_mode != OPAQUE) return false;
 	if (math::clamp(def.base_color.w, 0.0f, 1.0f) < 0.999f) return false;
 	if (math::clamp(def.metallic, 0.0f, 1.0f) >= 0.05f) return false;
 	if (math::clamp(def.roughness, 0.0f, 1.0f) < 0.45f) return false;

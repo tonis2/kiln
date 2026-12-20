@@ -2523,6 +2523,8 @@ fn Value? EvalCtx.eval_field(&self, Program* prog, Expr e)
 			case "alpha":               return val_num((double)target.mat.base_color.w);
 			case "emissive_strength":   return val_num((double)target.mat.emissive_strength);
 			case "double_sided":        return val_bool(target.mat.double_sided);
+			case "alpha_mode":          return val_str(target.mat.alpha_mode.gltf_name, self.ev.allocator);
+			case "alpha_cutoff":        return val_num((double)target.mat.effective_alpha_cutoff());
 			case "sheen_color":         return val_vec3_tuple({ (double)target.mat.sheen_color.x, (double)target.mat.sheen_color.y, (double)target.mat.sheen_color.z }, self.ev.allocator);
 			case "sheen_roughness":     return val_num((double)target.mat.sheen_roughness);
 			case "clearcoat":           return val_num((double)target.mat.clearcoat);
@@ -3133,6 +3135,8 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "metal":
 		case "alpha":
 		case "double_sided":
+		case "alpha_mode":
+		case "alpha_cutoff":
 		case "sheen":
 		case "clearcoat":
 		case "ior":

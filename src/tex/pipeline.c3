@@ -1797,6 +1797,9 @@ fn bool? synthesize_atlas_for_materials(
 
 	bool atlas_need_thickness = opts.bake.bake_thickness;
 	bool atlas_double_sided = false;
+	mesh::AlphaMode atlas_alpha_mode = AUTO;
+	bool atlas_has_alpha_cutoff = false;
+	float atlas_alpha_cutoff = 0.5f;
 	TexProgram* fallback_prog = null;
 	bool part_has_bake_source = transfer_slices.len > 0;
 	foreach (mid : distinct)
@@ -1807,7 +1810,18 @@ fn bool? synthesize_atlas_for_materials(
 		progs_by_mat[(sz)mid] = p;
 		if (fallback_prog == null) fallback_prog = p;
 		if (p.uses_thickness) atlas_need_thickness = true;
-		if (scene.material_of(mid).double_sided) atlas_double_sided = true;
+		mesh::MaterialDef mdef = scene.material_of(mid);
+		if (mdef.double_sided) atlas_double_sided = true;
+		if (mdef.alpha_mode == BLEND || (mdef.alpha_mode == MASK && atlas_alpha_mode != BLEND)
+			|| (mdef.alpha_mode == OPAQUE && atlas_alpha_mode == AUTO))
+		{
+			atlas_alpha_mode = mdef.alpha_mode;
+		}
+		if (mdef.has_alpha_cutoff && !atlas_has_alpha_cutoff)
+		{
+			atlas_has_alpha_cutoff = true;
+			atlas_alpha_cutoff = mdef.alpha_cutoff;
+		}
 	}
 	if (fallback_prog == null) return false;
 
@@ -1816,10 +1830,21 @@ fn bool? synthesize_atlas_for_materials(
 	foreach (mid : distinct)
 	{
 		if (progs_by_mat[(sz)mid] != null) continue;
-		flat_progs[(sz)mid] = tex_program_from_flat(scene.material_of(mid), allocator);
+		mesh::MaterialDef mdef = scene.material_of(mid);
+		flat_progs[(sz)mid] = tex_program_from_flat(mdef, allocator);
 		owns_flat[(sz)mid] = true;
 		progs_by_mat[(sz)mid] = &flat_progs[(sz)mid];
-		if (scene.material_of(mid).double_sided) atlas_double_sided = true;
+		if (mdef.double_sided) atlas_double_sided = true;
+		if (mdef.alpha_mode == BLEND || (mdef.alpha_mode == MASK && atlas_alpha_mode != BLEND)
+			|| (mdef.alpha_mode == OPAQUE && atlas_alpha_mode == AUTO))
+		{
+			atlas_alpha_mode = mdef.alpha_mode;
+		}
+		if (mdef.has_alpha_cutoff && !atlas_has_alpha_cutoff)
+		{
+			atlas_has_alpha_cutoff = true;
+			atlas_alpha_cutoff = mdef.alpha_cutoff;
+		}
 	}
 
 	mesh::PolyMesh* bake_mesh;
@@ -1854,6 +1879,16 @@ fn bool? synthesize_atlas_for_materials(
 	BakedPbrTextures atlas_tex = synthesize_pbr_atlas(
 		maps_ptr, progs_by_mat, fallback_prog, opts.synth, allocator, atlas_tx_ptr);
 	atlas_tex.double_sided = atlas_double_sided || atlas_tex.double_sided;
+	if (atlas_alpha_mode == BLEND || (atlas_alpha_mode == MASK && atlas_tex.alpha_mode != BLEND)
+		|| (atlas_alpha_mode == OPAQUE && atlas_tex.alpha_mode == AUTO))
+	{
+		atlas_tex.alpha_mode = atlas_alpha_mode;
+	}
+	if (atlas_has_alpha_cutoff && !atlas_tex.has_alpha_cutoff)
+	{
+		atlas_tex.has_alpha_cutoff = true;
+		atlas_tex.alpha_cutoff = math::clamp(atlas_alpha_cutoff, 0.0f, 1.0f);
+	}
 	*out_tex = atlas_tex;
 	return true;
 }

@@ -18,6 +18,7 @@ import std::math::vector;
 import image;
 import image::png;
 import kiln::kmath;
+import kiln::mesh;
 
 <* Synthesis controls for `synthesize_pbr`. *>
 struct SynthOptions
@@ -1385,6 +1386,9 @@ struct ProgramAggFlags @local
 	bool any_norm_str;
 	bool any_normal_map;
 	bool any_double_sided;
+	mesh::AlphaMode eff_alpha_mode;
+	bool has_alpha_cutoff;
+	float eff_alpha_cutoff;
 	bool may_sheen;
 	bool may_clearcoat;
 	bool may_cc_bump;
@@ -1425,6 +1429,25 @@ fn ProgramAggFlags collect_program_flags(TexProgram* prog, TexProgram*[] progs_b
 		if (p.uses_normal_strength) pf.any_norm_str = true;
 		if (p.uses_normal_map) pf.any_normal_map = true;
 		if (p.double_sided) pf.any_double_sided = true;
+		if (!is_atlas)
+		{
+			pf.eff_alpha_mode = p.alpha_mode;
+			pf.has_alpha_cutoff = p.has_alpha_cutoff;
+			pf.eff_alpha_cutoff = p.alpha_cutoff;
+		}
+		else
+		{
+			if (p.alpha_mode == BLEND || (p.alpha_mode == MASK && pf.eff_alpha_mode != BLEND)
+				|| (p.alpha_mode == OPAQUE && pf.eff_alpha_mode == AUTO))
+			{
+				pf.eff_alpha_mode = p.alpha_mode;
+			}
+			if (p.has_alpha_cutoff && !pf.has_alpha_cutoff)
+			{
+				pf.has_alpha_cutoff = true;
+				pf.eff_alpha_cutoff = p.alpha_cutoff;
+			}
+		}
 		if (p.uses_sheen || hp) pf.may_sheen = true;
 		if (p.uses_clearcoat || hp) pf.may_clearcoat = true;
 		if (p.uses_clearcoat_bump || hp) pf.may_cc_bump = true;
@@ -1703,6 +1726,9 @@ fn BakedPbrTextures synthesize_pbr_impl(
 		.ktx_hint = pf.eff_ktx_hint,
 		.unlit = pf.all_unlit,
 		.double_sided = pf.any_double_sided,
+		.alpha_mode = pf.eff_alpha_mode,
+		.has_alpha_cutoff = pf.has_alpha_cutoff,
+		.alpha_cutoff = pf.has_alpha_cutoff ? math::clamp(pf.eff_alpha_cutoff, 0.0f, 1.0f) : 0.5f,
 	};
 	apply_optical_metadata(&out, pf.has_ior, pf.eff_ior, pf.eff_dispersion, pf.any_attenuation, pf.atten_dist, pf.atten_col);
 
@@ -2598,6 +2624,9 @@ fn BakedPbrTextures synthesize_flipbook_pbr(
 		.ktx_hint = prog.ktx_hint,
 		.unlit = prog.unlit,
 		.double_sided = prog.double_sided,
+		.alpha_mode = prog.alpha_mode,
+		.has_alpha_cutoff = prog.has_alpha_cutoff,
+		.alpha_cutoff = prog.has_alpha_cutoff ? math::clamp(prog.alpha_cutoff, 0.0f, 1.0f) : 0.5f,
 	};
 	apply_optical_metadata(
 		&out,
@@ -2862,6 +2891,9 @@ fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator 
 		.ktx_hint = prog.ktx_hint,
 		.unlit = prog.unlit,
 		.double_sided = prog.double_sided,
+		.alpha_mode = prog.alpha_mode,
+		.has_alpha_cutoff = prog.has_alpha_cutoff,
+		.alpha_cutoff = prog.has_alpha_cutoff ? math::clamp(prog.alpha_cutoff, 0.0f, 1.0f) : 0.5f,
 		.is_direct = true,
 		.direct_roughness = math::clamp(d.rough_factor, 0.02f, 1.0f),
 		.direct_metallic = math::clamp(d.metal_factor, 0.0f, 1.0f),

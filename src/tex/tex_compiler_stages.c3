@@ -361,6 +361,17 @@ fn void TexCompiler.merge_ext_program_metadata(&self, TexProgram* ext, uint dst_
 		self.prog.double_sided = true;
 		if (dst_mreg == 0u) self.props_set.double_sided = true;
 	}
+	if (!self.props_set.alpha_mode && ext.alpha_mode != AUTO)
+	{
+		self.prog.alpha_mode = ext.alpha_mode;
+		if (dst_mreg == 0u) self.props_set.alpha_mode = true;
+	}
+	if (!self.props_set.alpha_cutoff && ext.has_alpha_cutoff)
+	{
+		self.prog.alpha_cutoff = ext.alpha_cutoff;
+		self.prog.has_alpha_cutoff = true;
+		if (dst_mreg == 0u) self.props_set.alpha_cutoff = true;
+	}
 	if (dst_mreg == 0u && self.prog.layers.len() == ext.layers.len() && ext.direct.enabled)
 	{
 		DirectTexDesc d = ext.direct;
@@ -577,6 +588,17 @@ fn void TexCompiler.emit_flat_material_into(&self, mesh::MaterialDef mat, uint d
 	{
 		self.prog.double_sided = true;
 		if (dst_mreg == 0u) self.props_set.double_sided = true;
+	}
+	if (!self.props_set.alpha_mode && mat.alpha_mode != AUTO)
+	{
+		self.prog.alpha_mode = mat.alpha_mode;
+		if (dst_mreg == 0u) self.props_set.alpha_mode = true;
+	}
+	if (!self.props_set.alpha_cutoff && mat.has_alpha_cutoff)
+	{
+		self.prog.alpha_cutoff = mat.alpha_cutoff;
+		self.prog.has_alpha_cutoff = true;
+		if (dst_mreg == 0u) self.props_set.alpha_cutoff = true;
 	}
 	if (!self.props_set.world_uv && mat.has_world_uv)
 	{
@@ -1050,6 +1072,13 @@ fn void? TexCompiler.compile_pbr_stage(&self, lang::Expr* e, lang::CallArg[] arg
 			case "double_sided":
 				bool ds = self.compile_const_bool_arg(arg.value, "pbr(double_sided=...)")!;
 				self.set_prog_double_sided(dst_mreg, ds);
+			case "alpha_mode":
+				String am_str = self.resolve_string_arg(arg.value, "pbr(alpha_mode=...)")!;
+				mesh::AlphaMode am = self.parse_alpha_mode(self.ast.expr(arg.value), am_str)!;
+				self.set_prog_alpha_mode(dst_mreg, am);
+			case "alpha_cutoff":
+				float ac = self.compile_const_nonneg_float_arg(arg.value, "pbr(alpha_cutoff=...)")!;
+				self.set_prog_alpha_cutoff(dst_mreg, math::clamp(ac, 0.0f, 1.0f));
 			case "ior":
 				float v = self.compile_const_ior_arg(arg.value, "pbr(ior=...)")!;
 				self.set_prog_ior(dst_mreg, v);
@@ -1972,6 +2001,23 @@ fn void? TexCompiler.compile_double_sided_stage(&self, lang::Expr* e, lang::Call
 	self.set_prog_double_sided(dst_mreg, val);
 }
 
+fn void? TexCompiler.compile_alpha_mode_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	lang::ExprId val_id = self.parse_single_stage_arg(
+		e, args, "alpha_mode", "mode", required: true, missing_msg: "alpha_mode() requires \"auto\", \"opaque\", \"mask\", or \"blend\"")!;
+	String raw = self.resolve_string_arg(val_id, "alpha_mode()")!;
+	mesh::AlphaMode mode = self.parse_alpha_mode(self.ast.expr(val_id), raw)!;
+	self.set_prog_alpha_mode(dst_mreg, mode);
+}
+
+fn void? TexCompiler.compile_alpha_cutoff_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
+{
+	lang::ExprId val_id = self.parse_single_stage_arg(
+		e, args, "alpha_cutoff", "cutoff", required: true, missing_msg: "alpha_cutoff() requires a value in 0..1")!;
+	float val = self.compile_const_nonneg_float_arg(val_id, "alpha_cutoff()")!;
+	self.set_prog_alpha_cutoff(dst_mreg, math::clamp(val, 0.0f, 1.0f));
+}
+
 fn void? TexCompiler.compile_image_stage(&self, lang::Expr* e, lang::CallArg[] args, uint dst_mreg)
 {
 	TexLayer layer = { .kind = IMAGE, .dst_mat_reg = dst_mreg };
@@ -2167,6 +2213,10 @@ struct LoadMatArgs @local
 	Vec2f world_uv;
 	bool has_double_sided;
 	bool double_sided;
+	bool has_alpha_mode;
+	mesh::AlphaMode alpha_mode;
+	bool has_alpha_cutoff;
+	float alpha_cutoff;
 	bool has_ior;
 	float ior;
 	bool has_unlit;
@@ -2323,6 +2373,14 @@ fn LoadMatArgs? TexCompiler.parse_load_mat_args(&self, lang::Expr* e, lang::Call
 			case "double_sided":
 				la.double_sided = self.compile_const_bool_arg(arg.value, "load_mat(double_sided=...)")!;
 				la.has_double_sided = true;
+			case "alpha_mode":
+				String am_str = self.resolve_string_arg(arg.value, "load_mat(alpha_mode=...)")!;
+				la.alpha_mode = self.parse_alpha_mode(self.ast.expr(arg.value), am_str)!;
+				la.has_alpha_mode = true;
+			case "alpha_cutoff":
+				float ac = self.compile_const_nonneg_float_arg(arg.value, "load_mat(alpha_cutoff=...)")!;
+				la.alpha_cutoff = math::clamp(ac, 0.0f, 1.0f);
+				la.has_alpha_cutoff = true;
 			case "ior":
 				la.ior = self.compile_const_ior_arg(arg.value, "load_mat(ior=...)")!;
 				la.has_ior = true;
@@ -2693,6 +2751,8 @@ fn void? TexCompiler.compile_load_mat_stage(&self, lang::Expr* e, lang::CallArg[
 	if (la.has_uv_rot) self.set_prog_uv_rot(dst_mreg, la.uv_rot);
 	if (la.has_world_uv_arg) self.set_prog_world_uv(dst_mreg, la.world_uv_enabled, la.world_uv);
 	if (la.has_double_sided) self.set_prog_double_sided(dst_mreg, la.double_sided);
+	if (la.has_alpha_mode) self.set_prog_alpha_mode(dst_mreg, la.alpha_mode);
+	if (la.has_alpha_cutoff) self.set_prog_alpha_cutoff(dst_mreg, la.alpha_cutoff);
 	if (la.has_ior) self.set_prog_ior(dst_mreg, la.ior);
 	if (la.has_unlit) self.set_prog_unlit(dst_mreg, la.unlit);
 	if (la.has_ktx) self.set_prog_ktx_hint(dst_mreg, la.ktx_hint);
@@ -3012,6 +3072,12 @@ fn void? TexCompiler.compile_piped_material_stage(&self, lang::ExprId stage_id, 
 			return;
 		case "double_sided":
 			self.compile_double_sided_stage(e, args, dst_mreg)!;
+			return;
+		case "alpha_mode":
+			self.compile_alpha_mode_stage(e, args, dst_mreg)!;
+			return;
+		case "alpha_cutoff":
+			self.compile_alpha_cutoff_stage(e, args, dst_mreg)!;
 			return;
 		case "tile":
 			self.compile_tile_stage(e, args, is_tile_stage: true, dst_mreg: dst_mreg)!;

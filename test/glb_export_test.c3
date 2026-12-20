@@ -1411,7 +1411,7 @@ single_flat = box(1, 1, 1) | move(0, 8, 0) | mat(wood)
 			test::eq_approx(mat.metallicFactor, 0.0f, delta: 1e-5);
 			test::eq_approx(mat.roughnessFactor, 0.90f, delta: 1e-4);
 			test::eq(mat.doubleSided, false);
-			test::eq(mat.alphaMode, AlphaMode.OPAQUE);
+			test::eq(mat.alphaMode, gltf::AlphaMode.OPAQUE);
 
 			sz col_acc_idx = pr.attributes.get("COLOR_0")!!;
 			gltf::Accessor col_acc = bstream.gltf.accessors[col_acc_idx];
@@ -1465,7 +1465,7 @@ single_flat = box(1, 1, 1) | move(0, 8, 0) | mat(wood)
 		else if (mat.name == "glass") { saw_glass = true; test::eq_approx(mat.roughnessFactor, 0.15f, delta: 1e-4); }
 		else if (mat.name == "ember") { saw_ember = true; test::gt(mat.emissiveFactor[0], 0.5f); }
 		else if (mat.name == "leaf") { saw_leaf = true; test::eq(mat.doubleSided, true); }
-		else if (mat.name == "tint") { saw_tint = true; test::eq(mat.alphaMode, AlphaMode.BLEND); }
+		else if (mat.name == "tint") { saw_tint = true; test::eq(mat.alphaMode, gltf::AlphaMode.BLEND); }
 	}
 	test::ge(batched_mat_idx, 0);
 	test::eq(saw_iron, true);

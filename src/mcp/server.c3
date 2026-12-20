@@ -1589,6 +1589,10 @@ fn String format_inspect_json(
 			append_json_num(&out, (double)mat.emissive_strength);
 			out.append_string(`,"double_sided":`);
 			out.append_string(mat.double_sided ? "true" : "false");
+			out.append_string(`,"alpha_mode":`);
+			append_json_string(&out, mat.alpha_mode.gltf_name);
+			out.append_string(`,"alpha_cutoff":`);
+			append_json_num(&out, (double)mat.effective_alpha_cutoff());
 			bool is_procedural = false;
 			if (tex_programs != null)
 			{

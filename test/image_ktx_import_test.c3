@@ -716,3 +716,72 @@ fn void test_normal_rnm_combine_explicit_maps_image_stage_and_mcp_direct()
 	defer png_json.free();
 	test::eq(kiln_image_ktx_import_helpers::json_arr_contains(png_json, "extensionsUsed", "KHR_texture_basisu"), false);
 }
+
+fn void test_load_mat_alpha_mode_mask_and_direct_passthrough()
+{
+	String dir = "/tmp/kiln_load_mat_alpha_mode_test";
+	kiln_image_ktx_import_helpers::ensure_clean_dir(dir);
+	defer kiln_image_ktx_import_helpers::remove_dir_quiet(dir);
+
+	kiln_image_ktx_import_helpers::write_solid_png("/tmp/kiln_load_mat_alpha_mode_test/leaf.png", 8, 8, 70, 130, 40, 180);
+
+	String src =
+		"material m_kw = load_mat(\"leaf.png\", double_sided=true, alpha_mode=\"mask\", alpha_cutoff=0.38)\n"
+		"material m_pipe = load_mat(\"leaf.png\", double_sided=true) | alpha_mode(\"mask\") | alpha_cutoff(0.42)\n"
+		"material m_op = load_mat(\"leaf.png\", alpha_mode=\"opaque\")\n"
+		"a = box(1) | mat(m_kw)\n"
+		"b = box(1) | move(2, 0, 0) | mat(m_pipe)\n"
+		"c = box(1) | move(4, 0, 0) | mat(m_op)\n";
+
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+	ev.set_base_dir(dir);
+	lang::EvalResult ev_res = ev.eval(src);
+	defer ev_res.free();
+	assert(ev_res.ok, "%s", ev_res.error);
+
+	BakedScene baked = tex::build_direct_scene(&ev.scene, &ev.tex_programs, {}, mem)!!;
+	defer baked.free();
+
+	MatId id_kw = ev.scene.find_material("m_kw")!!;
+	MatId id_pipe = ev.scene.find_material("m_pipe")!!;
+	MatId id_op = ev.scene.find_material("m_op")!!;
+	BakedPbrTextures* t_kw = baked.find_shared_texture(id_kw)!!;
+	BakedPbrTextures* t_pipe = baked.find_shared_texture(id_pipe)!!;
+	BakedPbrTextures* t_op = baked.find_shared_texture(id_op)!!;
+	test::eq(t_kw.alpha_mode, mesh::AlphaMode.MASK);
+	test::eq_approx(t_kw.alpha_cutoff, 0.38f, delta: 1e-4f);
+	test::eq(t_pipe.alpha_mode, mesh::AlphaMode.MASK);
+	test::eq_approx(t_pipe.alpha_cutoff, 0.42f, delta: 1e-4f);
+	test::eq(t_op.alpha_mode, mesh::AlphaMode.OPAQUE);
+
+	String glb_path = "/tmp/kiln_load_mat_alpha_mode_test/out.glb";
+	(void)glb::export_glb(&ev.scene, glb_path, { .baked = &baked })!!;
+	gltf::GltfStream s = gltf::open(glb_path)!!;
+	defer s.close();
+
+	int seen = 0;
+	foreach (m : s.gltf.materials)
+	{
+		switch (m.name)
+		{
+			case "m_kw":
+				test::eq(m.alphaMode, gltf::AlphaMode.MASK);
+				test::eq_approx(m.alphaCutOff, 0.38f, delta: 1e-4f);
+				test::eq(m.doubleSided, true);
+				seen |= 1;
+			case "m_pipe":
+				test::eq(m.alphaMode, gltf::AlphaMode.MASK);
+				test::eq_approx(m.alphaCutOff, 0.42f, delta: 1e-4f);
+				test::eq(m.doubleSided, true);
+				seen |= 2;
+			case "m_op":
+				test::eq(m.alphaMode, gltf::AlphaMode.OPAQUE);
+				seen |= 4;
+			default:
+				break;
+		}
+	}
+	test::eq(seen, 7);
+}

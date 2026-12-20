@@ -44,6 +44,8 @@ fn bool material_props_equal(MaterialDef a, MaterialDef b) @private
 		&& a.emissive == b.emissive
 		&& a.emissive_strength == b.emissive_strength
 		&& a.double_sided == b.double_sided
+		&& a.alpha_mode == b.alpha_mode
+		&& a.effective_alpha_cutoff() == b.effective_alpha_cutoff()
 		&& a.sheen_color == b.sheen_color
 		&& a.sheen_roughness == b.sheen_roughness
 		&& a.clearcoat == b.clearcoat
@@ -209,6 +211,25 @@ fn void? EvalCtx.apply_material_kwarg(&self, MaterialDef* mat, String kw, Value*
 			mat.emissive_strength = (float)s;
 		case "double_sided":
 			mat.double_sided = self.expect_bool(v, line, col, "double_sided")!;
+		case "alpha_mode":
+			if (v.kind != STRING)
+			{
+				self.set_error(line, col, "alpha_mode expects \"auto\", \"opaque\", \"mask\", or \"blend\"");
+				return EVAL_ERROR~;
+			}
+			if (try am = mesh::parse_alpha_mode(v.str))
+			{
+				mat.alpha_mode = am;
+			}
+			else
+			{
+				self.set_errorf(line, col, "Unknown alpha_mode '%s' (expected \"auto\", \"opaque\", \"mask\", or \"blend\")", v.str);
+				return EVAL_ERROR~;
+			}
+		case "alpha_cutoff":
+			double ac = self.expect_num(v, line, col, "alpha_cutoff")!;
+			mat.alpha_cutoff = (float)math::clamp(ac, 0.0, 1.0);
+			mat.has_alpha_cutoff = true;
 		case "sheen":
 		case "sheen_color":
 			Vec4f sc = self.expect_color(v, line, col, kw)!;
@@ -749,6 +770,9 @@ fn MaterialDef material_def_from_tex_program(String name, tex::TexProgram* prog)
 		.emissive = s.emissive,
 		.emissive_strength = s.emissive_strength,
 		.double_sided = prog.double_sided,
+		.alpha_mode = prog.alpha_mode,
+		.alpha_cutoff = prog.has_alpha_cutoff ? math::clamp(prog.alpha_cutoff, 0.0f, 1.0f) : 0.5f,
+		.has_alpha_cutoff = prog.has_alpha_cutoff,
 		.sheen_color = s.sheen_color,
 		.sheen_roughness = s.sheen_roughness,
 		.clearcoat = s.clearcoat,
@@ -1398,6 +1422,24 @@ fn Value? EvalCtx.eval_mat_mod_simple(&self, Program* prog, Expr e, String name,
 		defer tmp.free();
 		Value* vp = self.eval_or_first_val(prog, 0, rest[0].value, pre_first, &tmp)!;
 		mat.double_sided = self.expect_bool(vp, rest[0].line, rest[0].col, "double_sided")!;
+		return val_mat(mat, self.ev.allocator);
+	}
+	if (name == "alpha_mode")
+	{
+		if (rest.len != 1) return self.arity_err(e, name, "1");
+		Value tmp;
+		defer tmp.free();
+		Value* vp = self.eval_or_first_val(prog, 0, rest[0].value, pre_first, &tmp)!;
+		self.apply_material_kwarg(&mat, "alpha_mode", vp, rest[0].line, rest[0].col, name)!;
+		return val_mat(mat, self.ev.allocator);
+	}
+	if (name == "alpha_cutoff")
+	{
+		if (rest.len != 1) return self.arity_err(e, name, "1");
+		Value tmp;
+		defer tmp.free();
+		Value* vp = self.eval_or_first_val(prog, 0, rest[0].value, pre_first, &tmp)!;
+		self.apply_material_kwarg(&mat, "alpha_cutoff", vp, rest[0].line, rest[0].col, name)!;
 		return val_mat(mat, self.ev.allocator);
 	}
 
