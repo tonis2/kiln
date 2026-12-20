@@ -288,6 +288,7 @@ Read only the guide you need:
 - [Scene & Prop Animations](docs/animations.md) — declarative `anim` definitions, node/material presets, `group(...)` hierarchies, `clip(...)`, auto-tiling, and `CUBICSPLINE` export.
 - [VFX & Flipbook Pipeline](docs/vfx-pipeline.md) — continuous-UV VFX shells, `time`-driven procedural flipbooks, `--view strip`, `KHR_animation_pointer`, and `extras.kiln_vfx`.
 - [Materials, Presets & PBR Baking](docs/materials-and-pbr.md) — PBR model, 13 smart presets, Tex-Graph nodes, selective `--bake-flat`/`--material` baking, KTX2 compression, and preview channels.
+- [Trim Sheets & Albedo Vertex Colors](docs/trim-sheets.md) — pure-strip `.ktx2` layouts, `trim_sheet`/`trim`, coopered-barrel and slatted-crate recipes, `tile=` rivet scaling, and `COLOR_0` variation.
 - [MCP Server, Lint & Engine Integration](docs/mcp-and-engine.md) — 4-tool MCP API, `--root` sandbox, progressive `spec`, `collision.c3l` assembly lint, `EXT_mesh_gpu_instancing` export, and per-part `collider(...)` export.
 - [Standard Library Catalog (`std/`)](docs/std-library.md) — signatures, defaults, and examples for all 9 `std/` modules.
 
