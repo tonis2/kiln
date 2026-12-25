@@ -75,6 +75,7 @@ struct TopoCapLoop @local
 	TopoIndexedPt2[] pts;
 	double area2;
 	FaceStyle style;
+	uint comp;
 }
 
 struct TopoBoundaryHalfEdge @local
@@ -1228,7 +1229,9 @@ fn uint topo_get_cut_vert(
 	uint a,
 	uint b,
 	Vec3d cut_n,
-	double cut_d) @local
+	double cut_d,
+	uint comp_id = 0,
+	List {uint}* out_vert_comp = null) @local
 {
 	uint lo = a < b ? a : b;
 	uint hi = a < b ? b : a;
@@ -1244,6 +1247,7 @@ fn uint topo_get_cut_vert(
 	p -= cut_n * (p.dot(cut_n) - cut_d);
 
 	uint idx = out.add_vert(p);
+	if (out_vert_comp != null) out_vert_comp.push(comp_id);
 	(*cache)[key] = idx;
 	return idx;
 }
@@ -1295,7 +1299,8 @@ fn void topo_record_cap_loop(
 	List {TopoCapLoop}* loops,
 	uint[] verts,
 	Vec2d[] pts_2d,
-	FaceStyle style) @local
+	FaceStyle style,
+	uint[] vert_comp = {}) @local
 {
 	if (verts.len < 3) return;
 	TopoIndexedPt2[] ring = alloc::new_array(tmem, TopoIndexedPt2, verts.len);
@@ -1305,10 +1310,12 @@ fn void topo_record_cap_loop(
 	}
 	double area2 = topo_ring_signed_area_2d(ring);
 	if (math::abs(area2) <= TOPO_EAR_MIN_AREA2) return;
+	uint comp = vert_comp.len > 0 ? vert_comp[verts[0]] : 0;
 	loops.push({
 		.pts = ring,
 		.area2 = area2,
 		.style = style,
+		.comp = comp,
 	});
 }
 
@@ -1370,7 +1377,8 @@ fn void chain_cap_loops(
 	sz vert_count,
 	TopoCapEdge[] edge_slice,
 	Vec2d[] pts_2d,
-	List {TopoCapLoop}* loops) @local
+	List {TopoCapLoop}* loops,
+	uint[] vert_comp = {}) @local
 {
 	sz[] out_head = alloc::new_array(tmem, sz, vert_count);
 	foreach (&h : out_head) *h = -1;
@@ -1408,7 +1416,7 @@ fn void chain_cap_loops(
 			if (try hit_idx = pos_in_walk[cur])
 			{
 				uint[] sub = walk.array_view()[hit_idx..];
-				topo_record_cap_loop(loops, sub, pts_2d, loop_style);
+				topo_record_cap_loop(loops, sub, pts_2d, loop_style, vert_comp);
 
 				// Trim extracted vertices from `walk` and continue if open tail remains.
 				while (walk.len() > hit_idx + 1)
@@ -1433,12 +1441,23 @@ fn void chain_cap_loops(
 	}
 }
 
-// Pair CW hole loops with their smallest enclosing CCW outer loop, bridge holes, and emit cap triangles.
+fn bool aabb3d_encloses(Aabb3d outer, Aabb3d inner, double tol) @local @inline
+{
+	if (!outer.valid || !inner.valid) return false;
+	return outer.min.x <= inner.min.x + tol && outer.max.x >= inner.max.x - tol
+		&& outer.min.y <= inner.min.y + tol && outer.max.y >= inner.max.y - tol
+		&& outer.min.z <= inner.min.z + tol && outer.max.z >= inner.max.z - tol;
+}
+
+// Pair CW hole loops with their enclosing CCW outer loop, preferring matching component and
+// 3D-enclosing bounds so overlapping solids never steal a cavity hole.
 fn void triangulate_cap_loops(
 	PolyMesh* out,
 	TopoCapLoop[] loops,
 	Vec2d[] pts_2d,
-	sz cap_edge_count) @local
+	sz cap_edge_count,
+	uint[] vert_comp = {},
+	Aabb3d[] comp_bounds = {}) @local
 {
 	List {sz} outers;
 	outers.tinit(loops.len);
@@ -1468,6 +1487,7 @@ fn void triangulate_cap_loops(
 		// Midpoint of first edge stays strictly inside the enclosing outer loop even at a shared pinch vertex.
 		Vec2d sample = (hole.pts[0].p + hole.pts[1].p) * 0.5;
 		sz best_outer = -1;
+		int best_tier = -1;
 		double best_area = 0.0;
 
 		for (sz oi = 0; oi < outers.len(); oi++)
@@ -1475,9 +1495,20 @@ fn void triangulate_cap_loops(
 			TopoCapLoop outer = loops[outers[oi]];
 			if (outer.area2 <= -hole.area2) continue;
 			if (!topo_point_in_ring_2d(sample, outer.pts)) continue;
-			if (best_outer < 0 || outer.area2 < best_area)
+			int tier = 0;
+			if (vert_comp.len > 0 && outer.comp == hole.comp)
+			{
+				tier = 2;
+			}
+			else if ((sz)outer.comp < comp_bounds.len && (sz)hole.comp < comp_bounds.len
+				&& aabb3d_encloses(comp_bounds[outer.comp], comp_bounds[hole.comp], 1e-5))
+			{
+				tier = 1;
+			}
+			if (best_outer < 0 || tier > best_tier || (tier == best_tier && outer.area2 < best_area))
 			{
 				best_outer = oi;
+				best_tier = tier;
 				best_area = outer.area2;
 			}
 		}
@@ -1521,7 +1552,12 @@ fn void triangulate_cap_loops(
 
 // Find all cut-plane boundary edges of `out`, chain closed 2D loops, bridge holes, and add cap triangles.
 // Must be called inside an active `@pool()`.
-fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
+fn void topo_cap_cut_plane(
+	PolyMesh* out,
+	Vec3d cut_n,
+	double cut_d,
+	uint[] vert_comp = {},
+	Aabb3d[] comp_bounds = {}) @local
 {
 	sz vert_count = out.verts.len();
 	if (out.faces.len() == 0 || vert_count == 0) return;
@@ -1548,10 +1584,10 @@ fn void topo_cap_cut_plane(PolyMesh* out, Vec3d cut_n, double cut_d) @local
 
 	List {TopoCapLoop} loops;
 	loops.tinit(16);
-	chain_cap_loops(vert_count, cap_edges.array_view(), pts_2d, &loops);
+	chain_cap_loops(vert_count, cap_edges.array_view(), pts_2d, &loops, vert_comp);
 	if (loops.len() == 0) return;
 
-	triangulate_cap_loops(out, loops.array_view(), pts_2d, cap_edges.len());
+	triangulate_cap_loops(out, loops.array_view(), pts_2d, cap_edges.len(), vert_comp, comp_bounds);
 }
 
 <*
@@ -1635,6 +1671,44 @@ fn PolyMesh? op_bisect(
 		return out;
 	}
 
+	// Track vertex-connected input components so welding never merges touching/overlapping sub-solids before capping.
+	uint[] uf_parent = alloc::new_array(tmem, uint, vert_count);
+	for (sz vi = 0; vi < vert_count; vi++) uf_parent[vi] = (uint)vi;
+	for (sz fi = 0; fi < face_count; fi++)
+	{
+		uint[] loop = m.face_indices(fi);
+		for (sz k = 1; k < loop.len; k++)
+		{
+			uf_union(uf_parent, loop[0], loop[k]);
+		}
+	}
+	int[] root_to_comp = alloc::new_array(tmem, int, vert_count);
+	foreach (&slot : root_to_comp) *slot = -1;
+	uint[] in_vert_comp = alloc::new_array(tmem, uint, vert_count);
+	uint comp_count = 0;
+	for (sz vi = 0; vi < vert_count; vi++)
+	{
+		uint root = uf_find(uf_parent, (uint)vi);
+		int cid = root_to_comp[root];
+		if (cid < 0)
+		{
+			cid = (int)comp_count++;
+			root_to_comp[root] = cid;
+		}
+		in_vert_comp[vi] = (uint)cid;
+	}
+	Aabb3d[] comp_bounds = {};
+	List {uint} out_vert_comp;
+	if (comp_count > 1)
+	{
+		comp_bounds = alloc::new_array(tmem, Aabb3d, comp_count);
+		for (sz vi = 0; vi < vert_count; vi++)
+		{
+			comp_bounds[in_vert_comp[vi]].expand(m.verts[vi]);
+		}
+		out_vert_comp.tinit(vert_count);
+	}
+
 	int[] orig_map = alloc::new_array(tmem, int, vert_count);
 	foreach (&slot : orig_map) *slot = -1;
 
@@ -1695,6 +1769,7 @@ fn PolyMesh? op_bisect(
 					Vec3d p = m.verts[cur];
 					if (s_cur == 0) p -= cut_n * sd[cur];
 					mapped = (int)out.add_vert(p);
+					if (comp_count > 1) out_vert_comp.push(in_vert_comp[cur]);
 					orig_map[cur] = mapped;
 				}
 				uint vid = (uint)mapped;
@@ -1707,7 +1782,18 @@ fn PolyMesh? op_bisect(
 
 			if ((s_cur < 0 && s_nxt > 0) || (s_cur > 0 && s_nxt < 0))
 			{
-				uint cid = topo_get_cut_vert(m, &out, sd, &cut_cache, cur, nxt, cut_n, cut_d);
+				uint cid = topo_get_cut_vert(
+					m,
+					&out,
+					sd,
+					&cut_cache,
+					cur,
+					nxt,
+					cut_n,
+					cut_d,
+					in_vert_comp[cur],
+					comp_count > 1 ? &out_vert_comp : null
+				);
 				if (clipped.len() == 0 || clipped[^1] != cid)
 				{
 					clipped.push(cid);
@@ -1738,11 +1824,18 @@ fn PolyMesh? op_bisect(
 		}
 	}
 
-	out.weld_vertices(TOPO_WELD_EPS);
+	if (comp_count <= 1)
+	{
+		out.weld_vertices(TOPO_WELD_EPS);
+	}
+	else
+	{
+		out.weld_vertices_in_components(out_vert_comp.array_view(), &out_vert_comp, TOPO_WELD_EPS);
+	}
 
 	if (cap)
 	{
-		topo_cap_cut_plane(&out, cut_n, cut_d);
+		topo_cap_cut_plane(&out, cut_n, cut_d, comp_count > 1 ? out_vert_comp.array_view() : {}, comp_bounds);
 	}
 
 	if (out.is_empty())

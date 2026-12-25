@@ -49,7 +49,7 @@ Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
   transfer_tags(source,max_dist=0,normalize_bounds=1)
 
 ## Transforms, Assembly & Rig Nodes
-  move/rot(x,y,z) / scale(s|sx,sy,sz) / align(axis,min|center|max,val=0)
+  move/rot(x,y,z) [Rz*Ry*Rx; chain rot(0,0,rz)|rot(0,ry,0) to roll first] / scale(s|sx,sy,sz) / align(axis,min|center|max,val=0)
   on(base,gap=0) / against(target,side=front,at=,embed=0,gap=0,target_faces=) / ground(y=0) / center(x=1,y=0,z=1)
   pivot(origin|center|base|(x,y,z)) / mirror(axis=x,keep=1,weld=1)
   array(n,dx,dy,dz,instanced=0) / radial(n,r=0,axis=y,instanced=0) / merge(...)
@@ -163,7 +163,8 @@ Curves return 3-tuples (x,y,z) for sweep(), sculpt_crease(), deform("curve"). Bu
   hair_lock(target,root,tip_dir=(0,-1,.15),len=.22,width=.045,thick=.016,curl=0,flare_out=.02,taper=.88,clearance=.004,segs=10,mirror_x=false)
 
 ## Solid Builders (watertight CCW)
-  extrude2d(outer,h0,h1,holes=[],axis=y) # or (outer,height,...)
+  extrude2d(outer,h0,h1,holes=[],axis=y,wall=0,open=false) # or (outer,height,...)
+  offset2d(pts,delta,closed=true,miter_limit=4) # mitered 2D ring/polyline offset
   lathe(profile,segs=32,angle=360,axis=y) # revolve 2D (r,h) profile
   loft(sections,closed_caps=true,closed_loop=false,axis=y,align=true,cap="flat|dome|point",cap_start=,cap_end=)
   sweep(profile,path,scale_end=1,twist=0,closed=false) # Bishop frame

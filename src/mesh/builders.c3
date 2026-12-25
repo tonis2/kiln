@@ -63,6 +63,13 @@ const sz MAX_POLYGON_POINTS = 4096;
 <* Geometric zero tolerance for 2D polygon predicates in double precision. *>
 const double BUILDER_EPS = 1e-12;
 
+<* Duplicate/pinch vertex tolerance in meters for 2D ring cleanup (catches trig float drift). *>
+const double RING_DUP_EPS @local = 1e-7;
+const double RING_DUP_EPS_SQ @local = RING_DUP_EPS * RING_DUP_EPS;
+
+<* Sine tolerance for stripping 0-deg collinear and 180-deg hairpin vertices in closed 2D rings. *>
+const double RING_COLLINEAR_SIN_EPS @local = 1e-9;
+
 <* Twice the minimum triangle area (matches `MIN_FACE_AREA = 1e-12` in `invariants.c3`). *>
 const double EAR_MIN_AREA2 = 2.5e-12;
 
@@ -147,7 +154,8 @@ fn void reverse_indexed_pt2(IndexedPt2[] ring) @local
 	}
 }
 
-// Copy a closed 2D ring into `tmem`, dropping consecutive duplicates and strictly collinear midpoints.
+// Copy a closed 2D ring into `tmem`, collapsing drift-level duplicates, stripping 0/180-deg
+// collinear or hairpin vertices, and rejecting mid-ring duplicate/pinch vertices.
 fn Vec2d[]? clean_closed_ring_2d(Vec2d[] input, bool strip_collinear) @local
 {
 	if (input.len < 3) return INVALID_BUILDER_ARGS~;
@@ -160,21 +168,46 @@ fn Vec2d[]? clean_closed_ring_2d(Vec2d[] input, bool strip_collinear) @local
 	sz count = 0;
 	foreach (p : input)
 	{
-		if (count > 0 && (p - tmp[count - 1]).length_sq() <= 1e-24) continue;
+		if (count > 0 && (p - tmp[count - 1]).length_sq() <= RING_DUP_EPS_SQ) continue;
 		tmp[count++] = p;
 	}
-	while (count > 1 && (tmp[count - 1] - tmp[0]).length_sq() <= 1e-24)
+	while (count > 1 && (tmp[count - 1] - tmp[0]).length_sq() <= RING_DUP_EPS_SQ)
 	{
 		count--;
 	}
 	if (count < 3) return INVALID_BUILDER_ARGS~;
 
+	// Reject mid-ring duplicate/pinch vertices before stripping 180-deg hairpins so a repeated
+	// seam vertex (e.g. A -> B -> C -> A -> D) never silently collapses a polygon.
+	for (sz i = 0; i < count; i++)
+	{
+		for (sz j = i + 1; j < count; j++)
+		{
+			if ((tmp[i] - tmp[j]).length_sq() <= RING_DUP_EPS_SQ) return INVALID_BUILDER_ARGS~;
+		}
+	}
+
 	if (strip_collinear)
 	{
 		bool changed = true;
-		while (changed && count > 3)
+		while (changed && count >= 3)
 		{
 			changed = false;
+			for (sz i = 0; i < count; i++)
+			{
+				sz next = (i + 1) % count;
+				if ((tmp[i] - tmp[next]).length_sq() <= RING_DUP_EPS_SQ)
+				{
+					sz drop = next == 0 ? i : next;
+					for (sz k = drop; k + 1 < count; k++) tmp[k] = tmp[k + 1];
+					count--;
+					changed = true;
+					break;
+				}
+			}
+			if (changed) continue;
+			if (count <= 3) break;
+
 			for (sz i = 0; i < count; i++)
 			{
 				Vec2d a = tmp[(i + count - 1) % count];
@@ -184,8 +217,8 @@ fn Vec2d[]? clean_closed_ring_2d(Vec2d[] input, bool strip_collinear) @local
 				Vec2d e2 = c - b;
 				double l1 = e1.length();
 				double l2 = e2.length();
-				if (l1 <= BUILDER_EPS || l2 <= BUILDER_EPS) continue;
-				if (math::abs(e1.cross(e2)) <= BUILDER_EPS * l1 * l2 && e1.dot(e2) > 0.0)
+				if (l1 <= RING_DUP_EPS || l2 <= RING_DUP_EPS
+					|| math::abs(e1.cross(e2)) <= RING_COLLINEAR_SIN_EPS * l1 * l2)
 				{
 					for (sz k = i; k + 1 < count; k++) tmp[k] = tmp[k + 1];
 					count--;
@@ -197,7 +230,109 @@ fn Vec2d[]? clean_closed_ring_2d(Vec2d[] input, bool strip_collinear) @local
 	}
 
 	if (count < 3) return INVALID_BUILDER_ARGS~;
+
+	// Reject mid-ring duplicate/pinch vertices (e.g. A -> B -> C -> A -> D) before ear clipping.
+	for (sz i = 0; i < count; i++)
+	{
+		for (sz j = i + 1; j < count; j++)
+		{
+			if ((tmp[i] - tmp[j]).length_sq() <= RING_DUP_EPS_SQ) return INVALID_BUILDER_ARGS~;
+		}
+	}
 	return tmp[:count];
+}
+
+// Copy an open 2D polyline into `tmem`, dropping consecutive near-duplicate points.
+fn Vec2d[]? clean_open_polyline_2d(Vec2d[] input) @local
+{
+	if (input.len < 2) return INVALID_BUILDER_ARGS~;
+	foreach (p : input)
+	{
+		if (!is_finite_vec2d(p)) return INVALID_BUILDER_ARGS~;
+	}
+
+	Vec2d[] tmp = alloc::new_array(tmem, Vec2d, input.len);
+	sz count = 0;
+	foreach (p : input)
+	{
+		if (count > 0 && (p - tmp[count - 1]).length_sq() <= RING_DUP_EPS_SQ) continue;
+		tmp[count++] = p;
+	}
+	if (count < 2) return INVALID_BUILDER_ARGS~;
+	return tmp[:count];
+}
+
+fn bool point_on_segment_2d(Vec2d p, Vec2d a, Vec2d b) @local @inline
+{
+	return p.x >= math::min(a.x, b.x) - RING_DUP_EPS
+		&& p.x <= math::max(a.x, b.x) + RING_DUP_EPS
+		&& p.y >= math::min(a.y, b.y) - RING_DUP_EPS
+		&& p.y <= math::max(a.y, b.y) + RING_DUP_EPS;
+}
+
+fn bool segments_intersect_2d(Vec2d a0, Vec2d a1, Vec2d b0, Vec2d b1) @local
+{
+	if (math::max(a0.x, a1.x) < math::min(b0.x, b1.x) - RING_DUP_EPS
+		|| math::max(b0.x, b1.x) < math::min(a0.x, a1.x) - RING_DUP_EPS
+		|| math::max(a0.y, a1.y) < math::min(b0.y, b1.y) - RING_DUP_EPS
+		|| math::max(b0.y, b1.y) < math::min(a0.y, a1.y) - RING_DUP_EPS)
+	{
+		return false;
+	}
+
+	Vec2d da = a1 - a0;
+	Vec2d db = b1 - b0;
+	double la = da.length();
+	double lb = db.length();
+	double scale_a = la * RING_DUP_EPS;
+	double scale_b = lb * RING_DUP_EPS;
+
+	double o1 = da.cross(b0 - a0);
+	double o2 = da.cross(b1 - a0);
+	double o3 = db.cross(a0 - b0);
+	double o4 = db.cross(a1 - b0);
+
+	if ((o1 > scale_a && o2 < -scale_a) || (o1 < -scale_a && o2 > scale_a))
+	{
+		if ((o3 > scale_b && o4 < -scale_b) || (o3 < -scale_b && o4 > scale_b)) return true;
+	}
+	if (math::abs(o1) <= scale_a && point_on_segment_2d(b0, a0, a1)) return true;
+	if (math::abs(o2) <= scale_a && point_on_segment_2d(b1, a0, a1)) return true;
+	if (math::abs(o3) <= scale_b && point_on_segment_2d(a0, b0, b1)) return true;
+	if (math::abs(o4) <= scale_b && point_on_segment_2d(a1, b0, b1)) return true;
+	return false;
+}
+
+fn bool ring_has_self_intersection_2d(Vec2d[] ring) @local
+{
+	sz n = ring.len;
+	if (n < 4) return false;
+	for (sz i = 0; i < n; i++)
+	{
+		sz i1 = (i + 1) % n;
+		for (sz j = i + 1; j < n; j++)
+		{
+			sz j1 = (j + 1) % n;
+			if (j == i1 || i == j1) continue;
+			if (segments_intersect_2d(ring[i], ring[i1], ring[j], ring[j1])) return true;
+		}
+	}
+	return false;
+}
+
+fn Vec2d miter_offset_vec(Vec2d n0, Vec2d n1, double delta, double miter_limit) @local
+{
+	Vec2d bis = n0 + n1;
+	double denom = bis.dot(n0);
+	if (denom <= 1e-9) return n0 * delta;
+	Vec2d off = bis * (delta / denom);
+	double max_len = math::abs(delta) * miter_limit;
+	double len = off.length();
+	if (len > max_len && len > BUILDER_EPS)
+	{
+		off = off * (max_len / len);
+	}
+	return off;
 }
 
 // Copy a closed 3D ring into `tmem`, dropping consecutive/closing duplicate points.
@@ -912,6 +1047,7 @@ fn PolyMesh? build_extrude2d(
 	Vec2d[] clean_outer = clean_closed_ring_2d(outer, true)!;
 	double outer_area2 = ring_signed_area_2d(clean_outer);
 	if (math::abs(outer_area2) <= EAR_MIN_AREA2) return INVALID_BUILDER_ARGS~;
+	if (ring_has_self_intersection_2d(clean_outer)) return INVALID_BUILDER_ARGS~;
 	if (outer_area2 < 0.0) reverse_vec2d(clean_outer);
 
 	Vec2d[][] clean_holes = alloc::new_array(tmem, Vec2d[], holes.len);
@@ -921,6 +1057,7 @@ fn PolyMesh? build_extrude2d(
 		Vec2d[] ch = clean_closed_ring_2d(raw_hole, true)!;
 		double ha2 = ring_signed_area_2d(ch);
 		if (math::abs(ha2) <= EAR_MIN_AREA2) return INVALID_BUILDER_ARGS~;
+		if (ring_has_self_intersection_2d(ch)) return INVALID_BUILDER_ARGS~;
 		if (ha2 > 0.0) reverse_vec2d(ch);
 		clean_holes[hi_idx] = ch;
 		total_2d += ch.len;
@@ -1031,9 +1168,190 @@ fn PolyMesh? build_extrude2d(
 		}
 	}
 
-	if (out.signed_volume() <= BUILDER_EPS) return INVALID_BUILDER_ARGS~;
+	MeshInvariants inv = check_invariants(&out);
+	if (!inv.watertight || !inv.consistent_winding || inv.volume <= BUILDER_EPS)
+	{
+		return INVALID_BUILDER_ARGS~;
+	}
 	out.fill_default_box_uvs(1.0);
 	return out;
+}
+
+<*
+ Offset a closed 2D polygon or open 2D polyline using mitered perpendicular normals.
+
+ For closed rings, `delta > 0` expands outward and `delta < 0` shrinks inward regardless of input
+ winding, preserving the original winding direction. For open polylines, `delta > 0` offsets to
+ the left of the travel direction.
+
+ @param [in] pts : "Input 2D points (`>= 3` when closed, `>= 2` when open)"
+ @param delta : "Signed offset distance in meters"
+ @param closed : "True for a closed ring, false for an open polyline"
+ @param miter_limit : "Maximum miter length multiplier relative to `|delta|` (`> 0`)"
+ @param [&inout] allocator : "Allocator owning the returned point list"
+
+ @return "Owned list of offset 2D points"
+ @return? INVALID_BUILDER_ARGS
+*>
+fn List {Vec2d}? offset_ring_2d(
+	Vec2d[] pts,
+	double delta,
+	bool closed = true,
+	double miter_limit = 4.0,
+	Allocator allocator = mem) => @pool()
+{
+	if (!math::is_finite(delta) || !math::is_finite(miter_limit) || miter_limit <= 0.0)
+	{
+		return INVALID_BUILDER_ARGS~;
+	}
+
+	List {Vec2d} out;
+	out.init(allocator);
+	defer catch out.free();
+
+	if (closed)
+	{
+		Vec2d[] clean = clean_closed_ring_2d(pts, true)!;
+		double area2 = ring_signed_area_2d(clean);
+		if (math::abs(area2) <= EAR_MIN_AREA2) return INVALID_BUILDER_ARGS~;
+
+		out.reserve(clean.len);
+		if (math::abs(delta) <= BUILDER_EPS)
+		{
+			out.push_all(clean);
+			return out;
+		}
+
+		// Outward normal for CCW ring edge (dx, dy) is (dy, -dx); invert for CW rings.
+		double sign = area2 > 0.0 ? 1.0 : -1.0;
+		sz n = clean.len;
+		Vec2d[] normals = alloc::new_array(tmem, Vec2d, n);
+		for (sz i = 0; i < n; i++)
+		{
+			Vec2d e = clean[(i + 1) % n] - clean[i];
+			double len = e.length();
+			if (len <= RING_DUP_EPS) return INVALID_BUILDER_ARGS~;
+			normals[i] = { sign * e.y / len, -sign * e.x / len };
+		}
+		for (sz i = 0; i < n; i++)
+		{
+			Vec2d off = miter_offset_vec(normals[(i + n - 1) % n], normals[i], delta, miter_limit);
+			out.push(clean[i] + off);
+		}
+		return out;
+	}
+
+	Vec2d[] clean = clean_open_polyline_2d(pts)!;
+	sz n = clean.len;
+	out.reserve(n);
+	if (math::abs(delta) <= BUILDER_EPS)
+	{
+		out.push_all(clean);
+		return out;
+	}
+
+	Vec2d[] normals = alloc::new_array(tmem, Vec2d, n - 1);
+	for (sz i = 0; i < n - 1; i++)
+	{
+		Vec2d e = clean[i + 1] - clean[i];
+		double len = e.length();
+		if (len <= RING_DUP_EPS) return INVALID_BUILDER_ARGS~;
+		normals[i] = { -e.y / len, e.x / len };
+	}
+
+	out.push(clean[0] + normals[0] * delta);
+	for (sz i = 1; i + 1 < n; i++)
+	{
+		Vec2d off = miter_offset_vec(normals[i - 1], normals[i], delta, miter_limit);
+		out.push(clean[i] + off);
+	}
+	out.push(clean[n - 1] + normals[n - 2] * delta);
+	return out;
+}
+
+<*
+ Extrude a hollow 2D wall/shell from `h0` to `h1` along `axis`.
+
+ When `open` is false, offsets a closed ring inward (for `wall > 0`) or outward (for `wall < 0`)
+ to build a genus-1 hollow wall. When `open` is true, thickens an open polyline to its left
+ (`wall > 0`) or right (`wall < 0`) into a simple closed strip (e.g. a U-shaped balcony trough).
+
+ @param [in] pts : "2D boundary ring (closed) or spine polyline (open)"
+ @param h0 : "Start coordinate along `axis` in meters"
+ @param h1 : "End coordinate along `axis` in meters (must differ from `h0`)"
+ @param wall : "Non-zero signed wall thickness in meters"
+ @param open : "False for a closed hollow ring, true for an open ribbon/U-shell"
+ @param axis : "Extrusion axis (`Y`: XZ plane, `Z`: XY plane, `X`: ZY plane)"
+ @param miter_limit : "Maximum miter length multiplier relative to `|wall|` (`> 0`)"
+ @param [&inout] allocator : "Allocator for the returned mesh"
+
+ @return "Owned watertight hollow extruded solid"
+ @return? INVALID_BUILDER_ARGS
+*>
+fn PolyMesh? build_extrude2d_shell(
+	Vec2d[] pts,
+	double h0,
+	double h1,
+	double wall,
+	bool open = false,
+	Axis axis = Y,
+	double miter_limit = 4.0,
+	Allocator allocator = mem) => @pool()
+{
+	if (!math::is_finite(wall) || math::abs(wall) <= BUILDER_EPS
+		|| !math::is_finite(miter_limit) || miter_limit <= 0.0
+		|| !math::is_finite(h0) || !math::is_finite(h1) || math::abs(h1 - h0) <= BUILDER_EPS)
+	{
+		return INVALID_BUILDER_ARGS~;
+	}
+
+	if (!open)
+	{
+		Vec2d[] base = clean_closed_ring_2d(pts, true)!;
+		double base_area2 = ring_signed_area_2d(base);
+		if (math::abs(base_area2) <= EAR_MIN_AREA2) return INVALID_BUILDER_ARGS~;
+
+		List {Vec2d} shifted = offset_ring_2d(base, -wall, closed: true, miter_limit: miter_limit, allocator: tmem)!;
+		Vec2d[] sh_slice = shifted.array_view();
+		if (sh_slice.len != base.len) return INVALID_BUILDER_ARGS~;
+		for (sz i = 0; i < base.len; i++)
+		{
+			Vec2d eb = base[(i + 1) % base.len] - base[i];
+			Vec2d es = sh_slice[(i + 1) % base.len] - sh_slice[i];
+			if (es.dot(eb) <= RING_DUP_EPS * eb.length()) return INVALID_BUILDER_ARGS~;
+		}
+		double sh_area2 = ring_signed_area_2d(sh_slice);
+		if (base_area2 * sh_area2 <= 0.0 || math::abs(sh_area2) <= EAR_MIN_AREA2)
+		{
+			return INVALID_BUILDER_ARGS~;
+		}
+		if (ring_has_self_intersection_2d(sh_slice)) return INVALID_BUILDER_ARGS~;
+
+		if (wall > 0.0)
+		{
+			if (math::abs(sh_area2) >= math::abs(base_area2)) return INVALID_BUILDER_ARGS~;
+			Vec2d[][1] holes = { sh_slice };
+			return build_extrude2d(base, h0, h1, holes[..], axis, allocator);
+		}
+		if (math::abs(sh_area2) <= math::abs(base_area2)) return INVALID_BUILDER_ARGS~;
+		Vec2d[][1] holes = { base };
+		return build_extrude2d(sh_slice, h0, h1, holes[..], axis, allocator);
+	}
+
+	Vec2d[] base = clean_open_polyline_2d(pts)!;
+	List {Vec2d} shifted = offset_ring_2d(base, wall, closed: false, miter_limit: miter_limit, allocator: tmem)!;
+	sz n = base.len;
+	if (shifted.len() != n) return INVALID_BUILDER_ARGS~;
+	for (sz i = 0; i + 1 < n; i++)
+	{
+		Vec2d eb = base[i + 1] - base[i];
+		Vec2d es = shifted[i + 1] - shifted[i];
+		if (es.dot(eb) <= RING_DUP_EPS * eb.length()) return INVALID_BUILDER_ARGS~;
+	}
+	Vec2d[] poly = alloc::new_array(tmem, Vec2d, n * 2);
+	for (sz i = 0; i < n; i++) poly[i] = base[i];
+	for (sz i = 0; i < n; i++) poly[n + i] = shifted[n - 1 - i];
+	return build_extrude2d(poly, h0, h1, {}, axis, allocator);
 }
 
 <*

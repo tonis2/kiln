@@ -1979,6 +1979,88 @@ fn void? EvalCtx.parse_holes_list(&self, Value* v, sz line, sz col, List {Vec2d[
 	}
 }
 
+fn Value? EvalCtx.eval_builder_offset2d(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
+{
+	List {Vec2d} pts;
+	pts.tinit();
+	bool has_pts = false;
+	bool has_delta = false;
+	double delta = 0.0;
+	bool closed = true;
+	double miter_limit = 4.0;
+	sz pos = 0;
+
+	if (piped != null)
+	{
+		self.expect_vec2_list(piped, e.line, e.col, "offset2d pts", &pts)!;
+		has_pts = true;
+		pos = 1;
+	}
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					self.expect_vec2_list(&v, arg.line, arg.col, "offset2d pts", &pts)!;
+					has_pts = true;
+				case 1:
+					delta = self.expect_num(&v, arg.line, arg.col, "offset2d delta")!;
+					has_delta = true;
+				case 2:
+					closed = self.expect_bool(&v, arg.line, arg.col, "offset2d closed")!;
+				case 3:
+					miter_limit = self.expect_num(&v, arg.line, arg.col, "offset2d miter_limit")!;
+				default:
+					self.set_error(arg.line, arg.col, "offset2d() accepts at most 4 positional arguments (pts, delta, closed=true, miter_limit=4.0)");
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "pts": case "profile": case "outer":
+					self.expect_vec2_list(&v, arg.line, arg.col, "offset2d pts", &pts)!;
+					has_pts = true;
+				case "delta": case "dist": case "d":
+					delta = self.expect_num(&v, arg.line, arg.col, "offset2d delta")!;
+					has_delta = true;
+				case "closed":
+					closed = self.expect_bool(&v, arg.line, arg.col, "offset2d closed")!;
+				case "miter_limit":
+					miter_limit = self.expect_num(&v, arg.line, arg.col, "offset2d miter_limit")!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'offset2d'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_pts || !has_delta)
+	{
+		self.set_error(e.line, e.col, "offset2d() requires (pts, delta)");
+		return EVAL_ERROR~;
+	}
+
+	List {Vec2d}? offset_pts = mesh::offset_ring_2d(pts.array_view(), delta, closed, miter_limit, tmem);
+	if (catch offset_pts)
+	{
+		self.set_error(e.line, e.col, "offset2d() received degenerate polygon, polyline, or invalid delta/miter_limit");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_seq(LIST, self.ev.allocator, offset_pts.len());
+	foreach (p : offset_pts) out.elems.push(val_vec2_tuple(p, self.ev.allocator));
+	return out;
+}
+
 fn Value? EvalCtx.eval_builder_extrude2d(&self, Program* prog, Expr e, CallArg[] args) => @pool()
 {
 	sz n_pos = count_positional_args(args);
@@ -2000,6 +2082,10 @@ fn Value? EvalCtx.eval_builder_extrude2d(&self, Program* prog, Expr e, CallArg[]
 	bool used_height_shorthand = false;
 	double h0 = 0.0;
 	double h1 = 0.0;
+	bool has_wall = false;
+	double wall = 0.0;
+	bool open = false;
+	double miter_limit = 4.0;
 	Axis axis = Y;
 	sz pos = 0;
 
@@ -2080,6 +2166,13 @@ fn Value? EvalCtx.eval_builder_extrude2d(&self, Program* prog, Expr e, CallArg[]
 					has_h1 = true;
 				case "holes":
 					self.parse_holes_list(&v, arg.line, arg.col, &holes)!;
+				case "wall":
+					wall = self.expect_num(&v, arg.line, arg.col, "extrude2d wall")!;
+					has_wall = true;
+				case "open":
+					open = self.expect_bool(&v, arg.line, arg.col, "extrude2d open")!;
+				case "miter_limit":
+					miter_limit = self.expect_num(&v, arg.line, arg.col, "extrude2d miter_limit")!;
 				default:
 					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'extrude2d'", arg.name);
 					return EVAL_ERROR~;
@@ -2090,6 +2183,27 @@ fn Value? EvalCtx.eval_builder_extrude2d(&self, Program* prog, Expr e, CallArg[]
 	if (!has_outer || !has_h0 || !has_h1)
 	{
 		self.set_error(e.line, e.col, "extrude2d() requires (outer, height) or (outer, h0, h1)");
+		return EVAL_ERROR~;
+	}
+
+	if (has_wall && math::abs(wall) > 0.0)
+	{
+		if (holes.len() > 0)
+		{
+			self.set_error(e.line, e.col, "extrude2d() cannot combine 'wall' with 'holes'");
+			return EVAL_ERROR~;
+		}
+		PolyMesh? m = mesh::build_extrude2d_shell(outer.array_view(), h0, h1, wall, open, axis, miter_limit, self.ev.allocator);
+		if (catch m)
+		{
+			self.set_error(e.line, e.col, "extrude2d(wall=...) received degenerate, self-intersecting, or over-thick wall polygon");
+			return EVAL_ERROR~;
+		}
+		return val_mesh(m, self.ev.allocator);
+	}
+	if (open)
+	{
+		self.set_error(e.line, e.col, "extrude2d() 'open=true' requires a non-zero 'wall' thickness");
 		return EVAL_ERROR~;
 	}
 

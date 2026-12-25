@@ -1422,6 +1422,13 @@ fn ulong cell_hash_key(long ix, long iy, long iz) @private @inline
 	return kmath::splitmix64(hx ^ hy ^ hz);
 }
 
+fn ulong scoped_cell_key(long ix, long iy, long iz, bool scoped, uint comp) @local @inline
+{
+	ulong key = cell_hash_key(ix, iy, iz);
+	if (!scoped) return key;
+	return key ^ kmath::splitmix64((ulong)comp * 2654435761ul);
+}
+
 fn uint? find_weld_match(
 	Vec3d p,
 	long cx,
@@ -1430,7 +1437,10 @@ fn uint? find_weld_match(
 	double eps_sq,
 	HashMap {ulong, sz}* cell_head,
 	Vec3d[] new_verts,
-	sz[] vert_next) @local
+	sz[] vert_next,
+	bool scoped = false,
+	uint comp = 0,
+	uint[] new_comps = {}) @local
 {
 	for (long dx = -1; dx <= 1; dx++)
 	{
@@ -1438,10 +1448,11 @@ fn uint? find_weld_match(
 		{
 			for (long dz = -1; dz <= 1; dz++)
 			{
-				sz? head = cell_head.get(cell_hash_key(cx + dx, cy + dy, cz + dz));
+				sz? head = cell_head.get(scoped_cell_key(cx + dx, cy + dy, cz + dz, scoped, comp));
 				if (catch head) continue;
 				for (sz cur = head; cur >= 0; cur = vert_next[cur])
 				{
+					if (scoped && new_comps[cur] != comp) continue;
 					Vec3d diff = p - new_verts[cur];
 					if (diff.dot(diff) <= eps_sq) return (uint)cur;
 				}
@@ -1451,20 +1462,21 @@ fn uint? find_weld_match(
 	return NOT_FOUND~;
 }
 
-<*
- Weld coincident vertices within `eps` and drop faces that collapse below 3 distinct vertices.
- @param [&inout] self : "Mesh to weld in place"
- @param eps : "Distance tolerance in meters"
- @require eps > 0.0 : "Weld tolerance must be positive"
-*>
-fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
+fn void weld_vertices_scoped(PolyMesh* self, double eps, uint[] vert_comp, List {uint}* out_comp) @local => @pool()
 {
-	if (self.verts.len() == 0) return;
+	if (self.verts.len() == 0)
+	{
+		if (out_comp != null) out_comp.clear();
+		return;
+	}
 
+	bool scoped = vert_comp.len > 0;
 	double inv_eps = 1.0 / eps;
 	bool has_vcolors = self.has_vcolors();
 	List {Vec3d} new_verts;
 	new_verts.tinit(self.verts.len());
+	List {uint} new_comps;
+	new_comps.tinit(scoped ? self.verts.len() : 0);
 	List {Vec4f} new_vcolors;
 	new_vcolors.tinit(has_vcolors ? self.verts.len() : 0);
 
@@ -1482,16 +1494,18 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 		long cx = (long)std::math::floor(p.x * inv_eps);
 		long cy = (long)std::math::floor(p.y * inv_eps);
 		long cz = (long)std::math::floor(p.z * inv_eps);
+		uint comp = scoped ? vert_comp[vi] : 0;
 
-		if (try matched = find_weld_match(p, cx, cy, cz, eps_sq, &cell_head, new_verts.array_view(), vert_next.array_view()))
+		if (try matched = find_weld_match(p, cx, cy, cz, eps_sq, &cell_head, new_verts.array_view(), vert_next.array_view(), scoped, comp, new_comps.array_view()))
 		{
 			remap[vi] = matched;
 			continue;
 		}
-		ulong key = cell_hash_key(cx, cy, cz);
+		ulong key = scoped_cell_key(cx, cy, cz, scoped, comp);
 		sz prev = cell_head[key] ?? -1;
 		sz idx = new_verts.len();
 		new_verts.push(p);
+		if (scoped) new_comps.push(comp);
 		if (has_vcolors) new_vcolors.push(self.vcolors[vi]);
 		vert_next.push(prev);
 		cell_head[key] = idx;
@@ -1590,6 +1604,36 @@ fn void PolyMesh.weld_vertices(&self, double eps = 1e-7) => @pool()
 			self.edge_creases[entry.key] = entry.value;
 		};
 	}
+	if (out_comp != null)
+	{
+		out_comp.clear();
+		if (scoped) out_comp.push_all(new_comps.array_view());
+	}
+}
+
+<*
+ Weld coincident vertices within `eps` and drop faces that collapse below 3 distinct vertices.
+ @param [&inout] self : "Mesh to weld in place"
+ @param eps : "Distance tolerance in meters"
+ @require eps > 0.0 : "Weld tolerance must be positive"
+*>
+fn void PolyMesh.weld_vertices(&self, double eps = 1e-7)
+{
+	weld_vertices_scoped(self, eps, {}, null);
+}
+
+<*
+ Weld coincident vertices only within matching component ids and drop collapsed faces.
+ @param [&inout] self : "Mesh to weld in place"
+ @param [in] vert_comp : "Component id per vertex"
+ @param [out] out_comp : "Optional output list receiving remapped component ids (may alias `vert_comp`)"
+ @param eps : "Distance tolerance in meters"
+ @require vert_comp.len == self.verts.len() : "Component array must match vertex count"
+ @require eps > 0.0 : "Weld tolerance must be positive"
+*>
+fn void PolyMesh.weld_vertices_in_components(&self, uint[] vert_comp, List {uint}* out_comp, double eps = 1e-7)
+{
+	weld_vertices_scoped(self, eps, vert_comp, out_comp);
 }
 
 <*

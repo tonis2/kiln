@@ -1389,6 +1389,16 @@ fn void append_inspect_lint_and_contacts(
 			append_json_num(out, rel.distance);
 			out.append_string(`,"penetration":`);
 			append_json_num(out, rel.penetration);
+			if (rel.has_contact_pos)
+			{
+				out.append_string(`,"pos":[`);
+				append_json_num(out, rel.contact_pos.x);
+				out.append_char(',');
+				append_json_num(out, rel.contact_pos.y);
+				out.append_char(',');
+				append_json_num(out, rel.contact_pos.z);
+				out.append_char(']');
+			}
 			out.append_char('}');
 		}
 	}

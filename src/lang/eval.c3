@@ -550,6 +550,14 @@ fn Value val_trim_region_record(mesh::TrimSheet* sheet, mesh::TrimRegion r, Allo
 	return rec;
 }
 
+fn Value val_vec2_tuple(Vec2d v, Allocator allocator) @private
+{
+	Value tup = val_seq(TUPLE, allocator, 2);
+	tup.elems.push(val_num(v.x));
+	tup.elems.push(val_num(v.y));
+	return tup;
+}
+
 fn Value val_vec3_tuple(Vec3d v, Allocator allocator) @private
 {
 	Value tup = val_seq(TUPLE, allocator, 3);
@@ -3416,6 +3424,9 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "load":
 		case "import_mesh":
 			return self.eval_builder_builtin(prog, e, args, piped);
+
+		case "offset2d":
+			return self.eval_builder_offset2d(prog, e, args, piped);
 
 		case "curve_line":
 		case "curve_arc":

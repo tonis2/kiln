@@ -214,6 +214,8 @@ struct PartRelation
 	ContactKind kind;    // relationship classification
 	double distance;     // surface separation in meters (0.0 for intersecting or touching)
 	double penetration;  // estimated max penetration depth in meters for INTERSECTING, else 0.0
+	Vec3d contact_pos;   // representative world-space position of `penetration` for INTERSECTING
+	bool has_contact_pos; // true when `contact_pos` is populated
 }
 
 <* One geometry, UV, or assembly diagnostic emitted by `lint_scene`. *>
@@ -361,6 +363,7 @@ struct TriPairHit @local
 	bool touches;
 	bool pierces;
 	double pierce_depth;
+	Vec3d hit_pos;
 }
 
 struct PairResult @local
@@ -369,7 +372,21 @@ struct PairResult @local
 	ContactKind kind;
 	double distance;
 	double penetration;
+	Vec3d contact_pos;
+	bool has_contact_pos;
 	ZFightStats zfight;
+}
+
+struct SolidOccluder @local
+{
+	Aabb3d bounds;
+	collision::TriBVH* bvh;
+}
+
+struct ContainmentHit @local
+{
+	double depth;
+	Vec3d pos;
 }
 
 fn double cross2d(Vec2d a, Vec2d b) @local @inline => a.x * b.y - a.y * b.x;
@@ -579,6 +596,15 @@ fn bool zfight_uv_or_col_mismatch(
 	return false;
 }
 
+fn bool point_inside_any_occluder(Vec3d p, SolidOccluder[] occluders) @local
+{
+	foreach (&occ : occluders)
+	{
+		if (occ.bvh != null && occ.bounds.contains_point(p) && point_inside_bvh(p, occ.bvh)) return true;
+	}
+	return false;
+}
+
 // Return true when a coplanar overlap is completely hidden: either resting face-down on the y=0
 // ground plane, or with its front-side probe buried strictly inside a watertight solid mesh.
 fn bool zfight_occluded(
@@ -587,18 +613,21 @@ fn bool zfight_occluded(
 	bool both_sided,
 	double contact_eps,
 	collision::TriBVH* solid_a,
-	collision::TriBVH* solid_b
+	collision::TriBVH* solid_b,
+	SolidOccluder[] extra_occluders = {}
 ) @local
 {
 	if (!both_sided && math::abs(sample_pos.y) <= contact_eps && n_a.y < -0.99) return true;
 	double probe_eps = 3e-3;
 	Vec3d front = sample_pos + n_a * probe_eps;
 	bool front_hidden = (solid_a != null && point_inside_bvh(front, solid_a))
-		|| (solid_b != null && point_inside_bvh(front, solid_b));
+		|| (solid_b != null && point_inside_bvh(front, solid_b))
+		|| point_inside_any_occluder(front, extra_occluders);
 	if (!both_sided) return front_hidden;
 	Vec3d back = sample_pos - n_a * probe_eps;
 	bool back_hidden = (solid_a != null && point_inside_bvh(back, solid_a))
-		|| (solid_b != null && point_inside_bvh(back, solid_b));
+		|| (solid_b != null && point_inside_bvh(back, solid_b))
+		|| point_inside_any_occluder(back, extra_occluders);
 	return front_hidden && back_hidden;
 }
 
@@ -608,7 +637,8 @@ fn ZFightStats detect_self_zfighting(
 	MeshInvariants* inv,
 	double contact_eps,
 	double zfight_eps,
-	bool[] textured_mats
+	bool[] textured_mats,
+	SolidOccluder[] neighbor_occluders = {}
 ) @local
 {
 	collision::Mesh* cm = &lcm.col;
@@ -646,7 +676,7 @@ fn ZFightStats detect_self_zfighting(
 
 				ZFightHit hit = tri_tri_zfight(a, n_a, ma.double_sided, tb, mb.double_sided, zfight_eps);
 				if (hit.hit
-					&& !zfight_occluded(hit.sample_pos, n_a, ma.double_sided || mb.double_sided, contact_eps, solid_bvh, null))
+					&& !zfight_occluded(hit.sample_pos, n_a, ma.double_sided || mb.double_sided, contact_eps, solid_bvh, null, neighbor_occluders))
 				{
 					bool diff_mat = ma.mat != mb.mat;
 					bool uv_col = !diff_mat && zfight_uv_or_col_mismatch(a, &ma, tb, &mb, hit, textured_mats);
@@ -699,10 +729,20 @@ fn double tri_tri_distance(collision::TriangleVerts ta, collision::TriangleVerts
 	return math::sqrt((double)min_sq);
 }
 
-fn bool tri_plane_interval(Vec3d[3] v, double[3] d, Vec3d dir, double* lo, double* hi) @local
+fn bool tri_plane_interval(
+	Vec3d[3] v,
+	double[3] d,
+	Vec3d dir,
+	double* lo,
+	double* hi,
+	Vec3d* out_p_lo,
+	Vec3d* out_p_hi
+) @local
 {
 	double min_t = double::max;
 	double max_t = -double::max;
+	Vec3d p_lo = { 0.0, 0.0, 0.0 };
+	Vec3d p_hi = { 0.0, 0.0, 0.0 };
 	bool has_point = false;
 
 	for (sz k = 0; k < 3; k++)
@@ -710,8 +750,8 @@ fn bool tri_plane_interval(Vec3d[3] v, double[3] d, Vec3d dir, double* lo, doubl
 		if (math::abs(d[k]) <= 1e-9)
 		{
 			double s = dir.dot(v[k]);
-			if (s < min_t) min_t = s;
-			if (s > max_t) max_t = s;
+			if (s < min_t) { min_t = s; p_lo = v[k]; }
+			if (s > max_t) { max_t = s; p_hi = v[k]; }
 			has_point = true;
 		}
 
@@ -721,8 +761,8 @@ fn bool tri_plane_interval(Vec3d[3] v, double[3] d, Vec3d dir, double* lo, doubl
 			double frac = d[k] / (d[k] - d[next]);
 			Vec3d p = v[k] + (v[next] - v[k]) * frac;
 			double s = dir.dot(p);
-			if (s < min_t) min_t = s;
-			if (s > max_t) max_t = s;
+			if (s < min_t) { min_t = s; p_lo = p; }
+			if (s > max_t) { max_t = s; p_hi = p; }
 			has_point = true;
 		}
 	}
@@ -730,6 +770,8 @@ fn bool tri_plane_interval(Vec3d[3] v, double[3] d, Vec3d dir, double* lo, doubl
 	if (!has_point) return false;
 	*lo = min_t;
 	*hi = max_t;
+	*out_p_lo = p_lo;
+	*out_p_hi = p_hi;
 	return true;
 }
 
@@ -762,8 +804,12 @@ fn TriPairHit tri_tri_pierce_test(collision::TriangleVerts ta, collision::Triang
 	double t1_hi = 0.0;
 	double t2_lo = 0.0;
 	double t2_hi = 0.0;
-	if (!tri_plane_interval(a, da, dir, &t1_lo, &t1_hi)) return {};
-	if (!tri_plane_interval(b, db, dir, &t2_lo, &t2_hi)) return {};
+	Vec3d p1_lo;
+	Vec3d p1_hi;
+	Vec3d p2_lo;
+	Vec3d p2_hi;
+	if (!tri_plane_interval(a, da, dir, &t1_lo, &t1_hi, &p1_lo, &p1_hi)) return {};
+	if (!tri_plane_interval(b, db, dir, &t2_lo, &t2_hi, &p2_lo, &p2_hi)) return {};
 
 	double ov_lo = math::max(t1_lo, t2_lo);
 	double ov_hi = math::min(t1_hi, t2_hi);
@@ -782,8 +828,11 @@ fn TriPairHit tri_tri_pierce_test(collision::TriangleVerts ta, collision::Triang
 		double depth = math::min(d1, d2);
 		if (depth > pen_eps)
 		{
+			Vec3d ov_p_lo = t1_lo >= t2_lo ? p1_lo : p2_lo;
+			Vec3d ov_p_hi = t1_hi <= t2_hi ? p1_hi : p2_hi;
 			hit.pierces = true;
 			hit.pierce_depth = depth;
+			hit.hit_pos = (ov_p_lo + ov_p_hi) * 0.5;
 		}
 	}
 
@@ -879,7 +928,9 @@ fn bool ray_box_hits_d(collision::Aabb3 box, Vec3d orig, Vec3d inv_dir) @local @
 	return tmax >= 0.0;
 }
 
-fn bool ray_tri_hit_d(Vec3d orig, Vec3d dir, collision::TriangleVerts tri) @local @inline
+// Signed ray-triangle crossing: `det = -dir.dot(e1 x e2)`, so `det < 0` exits a CCW solid (+1)
+// and `det > 0` enters one (-1), letting overlapping merged solids stay strictly inside.
+fn int ray_tri_winding_d(Vec3d orig, Vec3d dir, collision::TriangleVerts tri) @local @inline
 {
 	Vec3d v0 = kmath::vec3f_to_d(tri[0]);
 	Vec3d v1 = kmath::vec3f_to_d(tri[1]);
@@ -889,22 +940,23 @@ fn bool ray_tri_hit_d(Vec3d orig, Vec3d dir, collision::TriangleVerts tri) @loca
 	Vec3d e2 = v2 - v0;
 	Vec3d h = dir.cross(e2);
 	double det = e1.dot(h);
-	if (math::abs(det) < 1e-12) return false;
+	if (math::abs(det) < 1e-12) return 0;
 
 	double inv_det = 1.0 / det;
 	Vec3d s = orig - v0;
 	double u = inv_det * s.dot(h);
-	if (u < 0.0 || u > 1.0) return false;
+	if (u < 0.0 || u > 1.0) return 0;
 
 	Vec3d q = s.cross(e1);
 	double v = inv_det * dir.dot(q);
-	if (v < 0.0 || u + v > 1.0) return false;
+	if (v < 0.0 || u + v > 1.0) return 0;
 
 	double t = inv_det * e2.dot(q);
-	return t > 1e-9;
+	if (t <= 1e-9) return 0;
+	return det < 0.0 ? 1 : -1;
 }
 
-fn sz count_ray_hits(collision::TriBVH* bvh, Vec3d orig, Vec3d dir) @local
+fn int count_ray_winding(collision::TriBVH* bvh, Vec3d orig, Vec3d dir) @local
 {
 	if (bvh == null || bvh.nodes.len() == 0) return 0;
 
@@ -915,7 +967,7 @@ fn sz count_ray_hits(collision::TriBVH* bvh, Vec3d orig, Vec3d dir) @local
 
 	stack[0] = 0;
 	sz stack_size = 1;
-	sz hits = 0;
+	int winding = 0;
 
 	while (stack_size > 0)
 	{
@@ -924,7 +976,7 @@ fn sz count_ray_hits(collision::TriBVH* bvh, Vec3d orig, Vec3d dir) @local
 		{
 			for (uint i = 0; i < node.count; i++)
 			{
-				if (ray_tri_hit_d(orig, dir, bvh.leaf_tri(node, i))) hits++;
+				winding += ray_tri_winding_d(orig, dir, bvh.leaf_tri(node, i));
 			}
 			continue;
 		}
@@ -935,10 +987,10 @@ fn sz count_ray_hits(collision::TriBVH* bvh, Vec3d orig, Vec3d dir) @local
 		if (ray_box_hits_d(nodes[left].aabb, orig, inv_dir)) stack[stack_size++] = left;
 	}
 
-	return hits;
+	return winding;
 }
 
-// 3-ray skewed majority parity avoids edge/vertex double-counting degeneracies.
+// 3-ray skewed majority winding number handles overlapping merged solids and hollow cavities.
 fn bool point_inside_bvh(Vec3d p, collision::TriBVH* bvh) @local
 {
 	Vec3d[3] dirs = {
@@ -947,16 +999,16 @@ fn bool point_inside_bvh(Vec3d p, collision::TriBVH* bvh) @local
 		kmath::vec3d_safe_norm({ 0.321947, -0.489123, -0.810622 }),
 	};
 
-	int odd_votes = 0;
+	int inside_votes = 0;
 	foreach (dir : dirs)
 	{
-		if ((count_ray_hits(bvh, p, dir) & 1) == 1) odd_votes++;
+		if (count_ray_winding(bvh, p, dir) > 0) inside_votes++;
 	}
-	return odd_votes >= 2;
+	return inside_votes >= 2;
 }
 
 // Probe sample points from `src` strictly inside watertight `dst` deeper than `pen_eps`.
-fn double check_mesh_containment(
+fn ContainmentHit check_mesh_containment(
 	collision::Mesh* src,
 	bool src_solid,
 	collision::Mesh* dst,
@@ -964,9 +1016,9 @@ fn double check_mesh_containment(
 	double pen_eps
 ) @local
 {
-	if (dst.bvh == null || src.triangles.len() == 0) return 0.0;
+	if (dst.bvh == null || src.triangles.len() == 0) return {};
 
-	double max_depth = 0.0;
+	ContainmentHit best;
 	double nudge = math::min(pen_eps * 0.25, 1e-4);
 	Vec3[] src_verts = src.vertices.array_view();
 	sz tri_count = src.triangles.len();
@@ -990,7 +1042,10 @@ fn double check_mesh_containment(
 		if (!point_inside_bvh(probe, dst.bvh)) continue;
 
 		double depth = point_to_bvh_distance(probe, dst.bvh);
-		if (depth > pen_eps && depth > max_depth) max_depth = depth;
+		if (depth > pen_eps && depth > best.depth)
+		{
+			best = { .depth = depth, .pos = probe };
+		}
 	}
 
 	// Also check vertices of `src` inside the overlap box (catches deep corner overlaps).
@@ -1003,10 +1058,13 @@ fn double check_mesh_containment(
 		if (!point_inside_bvh(vp, dst.bvh)) continue;
 
 		double depth = point_to_bvh_distance(vp, dst.bvh);
-		if (depth > pen_eps && depth > max_depth) max_depth = depth;
+		if (depth > pen_eps && depth > best.depth)
+		{
+			best = { .depth = depth, .pos = vp };
+		}
 	}
 
-	return max_depth;
+	return best;
 }
 
 fn PairResult classify_pair(
@@ -1018,7 +1076,8 @@ fn PairResult classify_pair(
 	double pen_eps,
 	double near_gap_eps,
 	double zfight_eps,
-	bool[] textured_mats
+	bool[] textured_mats,
+	SolidOccluder[] extra_occluders = {}
 ) @local
 {
 	collision::Mesh* mesh_a = &lcm_a.col;
@@ -1029,6 +1088,8 @@ fn PairResult classify_pair(
 
 	double min_dist = double::max;
 	double max_pen = 0.0;
+	Vec3d pen_pos;
+	bool has_pen_pos = false;
 	bool penetrating = false;
 	ZFightStats zfight;
 
@@ -1067,7 +1128,12 @@ fn PairResult classify_pair(
 					if (hit.pierces)
 					{
 						penetrating = true;
-						if (hit.pierce_depth > max_pen) max_pen = hit.pierce_depth;
+						if (hit.pierce_depth > max_pen)
+						{
+							max_pen = hit.pierce_depth;
+							pen_pos = hit.hit_pos;
+							has_pen_pos = true;
+						}
 					}
 				}
 				else if (min_dist > 0.0)
@@ -1082,7 +1148,7 @@ fn PairResult classify_pair(
 					TriMeta mb = metas_b[tj];
 					ZFightHit zf = tri_tri_zfight(a, n_a, ma.double_sided, tb, mb.double_sided, zfight_eps);
 					if (zf.hit
-						&& !zfight_occluded(zf.sample_pos, n_a, ma.double_sided || mb.double_sided, contact_eps, solid_bvh_a, solid_bvh_b))
+						&& !zfight_occluded(zf.sample_pos, n_a, ma.double_sided || mb.double_sided, contact_eps, solid_bvh_a, solid_bvh_b, extra_occluders))
 					{
 						bool diff_mat = ma.mat != mb.mat;
 						bool uv_col = !diff_mat && zfight_uv_or_col_mismatch(a, &ma, tb, &mb, zf, textured_mats);
@@ -1116,20 +1182,30 @@ fn PairResult classify_pair(
 
 		if (solid_b)
 		{
-			double d = check_mesh_containment(mesh_a, solid_a, mesh_b, overlap, pen_eps);
-			if (d > pen_eps)
+			ContainmentHit ch = check_mesh_containment(mesh_a, solid_a, mesh_b, overlap, pen_eps);
+			if (ch.depth > pen_eps)
 			{
 				penetrating = true;
-				if (d > max_pen) max_pen = d;
+				if (ch.depth > max_pen)
+				{
+					max_pen = ch.depth;
+					pen_pos = ch.pos;
+					has_pen_pos = true;
+				}
 			}
 		}
 		if (solid_a)
 		{
-			double d = check_mesh_containment(mesh_b, solid_b, mesh_a, overlap, pen_eps);
-			if (d > pen_eps)
+			ContainmentHit ch = check_mesh_containment(mesh_b, solid_b, mesh_a, overlap, pen_eps);
+			if (ch.depth > pen_eps)
 			{
 				penetrating = true;
-				if (d > max_pen) max_pen = d;
+				if (ch.depth > max_pen)
+				{
+					max_pen = ch.depth;
+					pen_pos = ch.pos;
+					has_pen_pos = true;
+				}
 			}
 		}
 		if (!penetrating && solid_a && solid_b)
@@ -1144,6 +1220,8 @@ fn PairResult classify_pair(
 				{
 					penetrating = true;
 					max_pen = depth;
+					pen_pos = mid;
+					has_pen_pos = true;
 				}
 			}
 		}
@@ -1151,7 +1229,15 @@ fn PairResult classify_pair(
 
 	if (penetrating)
 	{
-		return { .related = true, .kind = INTERSECTING, .distance = 0.0, .penetration = max_pen, .zfight = zfight };
+		return {
+			.related = true,
+			.kind = INTERSECTING,
+			.distance = 0.0,
+			.penetration = max_pen,
+			.contact_pos = pen_pos,
+			.has_contact_pos = has_pen_pos,
+			.zfight = zfight,
+		};
 	}
 	if (min_dist <= contact_eps)
 	{
@@ -1664,23 +1750,46 @@ fn void solve_assembly_support(
 	List {sz}[] adj = alloc::new_array(tmem, List {sz}, vis_count);
 	for (sz i = 0; i < vis_count; i++) adj[i].tinit();
 
+	List {SolidOccluder} extra_occ;
+	extra_occ.tinit();
+
 	for (sz i = 0; i < vis_count; i++)
 	{
+		MeshInvariants* inv_i = &report.parts.get_ref(i).inv;
 		for (sz j = i + 1; j < vis_count; j++)
 		{
 			// Only compare parts living in the same coordinate frame (world=0 or same GROUP prototype).
 			if (part_domains[i] != part_domains[j]) continue;
 
+			MeshInvariants* inv_j = &report.parts.get_ref(j).inv;
+			extra_occ.clear();
+			double broad_pad = math::max(near_gap_eps, zfight_eps) + 1e-5;
+			if (inv_i.bounds.overlaps_padded(inv_j.bounds, broad_pad))
+			{
+				for (sz k = 0; k < vis_count; k++)
+				{
+					if (k == i || k == j || part_domains[k] != part_domains[i]) continue;
+					MeshInvariants* inv_k = &report.parts.get_ref(k).inv;
+					collision::TriBVH* bvh_k = col_meshes.get_ref(k).col.bvh;
+					if (!inv_k.watertight || inv_k.volume <= 1e-12 || bvh_k == null) continue;
+					if (inv_k.bounds.overlaps_padded(inv_i.bounds, 0.01) && inv_k.bounds.overlaps_padded(inv_j.bounds, 0.01))
+					{
+						extra_occ.push({ .bounds = inv_k.bounds, .bvh = bvh_k });
+					}
+				}
+			}
+
 			PairResult pr = classify_pair(
 				col_meshes.get_ref(i),
-				&report.parts.get_ref(i).inv,
+				inv_i,
 				col_meshes.get_ref(j),
-				&report.parts.get_ref(j).inv,
+				inv_j,
 				contact_eps,
 				pen_eps,
 				near_gap_eps,
 				zfight_eps,
-				textured_mats
+				textured_mats,
+				extra_occ.array_view()
 			);
 			if (pr.zfight.pairs > 0)
 			{
@@ -1694,6 +1803,8 @@ fn void solve_assembly_support(
 				.kind = pr.kind,
 				.distance = pr.distance,
 				.penetration = pr.penetration,
+				.contact_pos = pr.contact_pos,
+				.has_contact_pos = pr.has_contact_pos,
 			});
 
 			if (pr.kind == CONTACT || pr.kind == INTERSECTING)
@@ -1935,7 +2046,20 @@ fn void emit_part_issues(
 				push_issue(report, info.name, "", "dense_detail", "info", msg);
 			}
 		}
-		ZFightStats self_zf = detect_self_zfighting(col_meshes.get_ref(pidx), &info.inv, contact_eps, zfight_eps, textured_mats);
+		List {SolidOccluder} neighbor_occluders;
+		neighbor_occluders.tinit();
+		for (sz j = 0; j < report.parts.len(); j++)
+		{
+			if (j == pidx || part_domains[j] != dom) continue;
+			MeshInvariants* inv_j = &report.parts.get_ref(j).inv;
+			collision::TriBVH* bvh_j = col_meshes.get_ref(j).col.bvh;
+			if (!inv_j.watertight || inv_j.volume <= 1e-12 || bvh_j == null) continue;
+			if (inv_j.bounds.overlaps_padded(info.inv.bounds, 0.01))
+			{
+				neighbor_occluders.push({ .bounds = inv_j.bounds, .bvh = bvh_j });
+			}
+		}
+		ZFightStats self_zf = detect_self_zfighting(col_meshes.get_ref(pidx), &info.inv, contact_eps, zfight_eps, textured_mats, neighbor_occluders.array_view());
 		if (self_zf.pairs > 0)
 		{
 			String subj = string::tformat("Part '%s' has", info.name);
@@ -1982,12 +2106,22 @@ fn void emit_relation_issues(
 			case CONTACT:
 				break;
 			case INTERSECTING:
-				String msg = string::tformat(
-					"Parts '%s' and '%s' intersect (penetration=%.4gm)",
-					rel.part_a,
-					rel.part_b,
-					rel.penetration
-				);
+				String msg = rel.has_contact_pos
+					? string::tformat(
+						"Parts '%s' and '%s' intersect (penetration=%.4gm, near (%.2f, %.2f, %.2f))",
+						rel.part_a,
+						rel.part_b,
+						rel.penetration,
+						rel.contact_pos.x,
+						rel.contact_pos.y,
+						rel.contact_pos.z
+					)
+					: string::tformat(
+						"Parts '%s' and '%s' intersect (penetration=%.4gm)",
+						rel.part_a,
+						rel.part_b,
+						rel.penetration
+					);
 				push_issue(report, rel.part_a, rel.part_b, "intersecting", "warning", msg);
 			case NEAR_GAP:
 				String msg = string::tformat(
