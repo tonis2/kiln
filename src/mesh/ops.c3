@@ -138,7 +138,7 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 
 // Append `src` transformed by `xform` into `dst` (which must not alias `src`),
 // preserving face materials, UVs (backfilling missing sides with metric box UVs), and outward winding.
-fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @local
+fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @private
 {
 	if (src.is_empty()) return;
 

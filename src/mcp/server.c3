@@ -599,11 +599,96 @@ fn RenderStats render_stats(mesh::PolyMesh* m) @private => @pool()
 	return stats;
 }
 
+<* Multi-part, substring, and minimum severity filters for inspect output. *>
+struct InspectFilter
+{
+	String[] parts;                  // exact part/group prefixes (OR'd; empty = unrestricted)
+	String[] match_substrs;          // case-insensitive substrings (OR'd; empty = unrestricted)
+	mesh::LintSeverity min_severity; // minimum lint diagnostic severity (default INFO)
+}
+
+fn char ascii_lower(char c) @local @inline => (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+
+fn bool str_contains_ci(String haystack, String needle) @local
+{
+	if (needle.len == 0) return true;
+	if (needle.len > haystack.len) return false;
+	sz limit = haystack.len - needle.len;
+	for (sz i = 0; i <= limit; i++)
+	{
+		bool ok = true;
+		for (sz j = 0; j < needle.len; j++)
+		{
+			if (ascii_lower(haystack[i + j]) != ascii_lower(needle[j]))
+			{
+				ok = false;
+				break;
+			}
+		}
+		if (ok) return true;
+	}
+	return false;
+}
+
 fn bool inspect_name_matches(String name, String filter) @private @inline
 {
 	if (filter.len == 0) return true;
 	if (name == filter) return true;
 	return name.len > filter.len && name.starts_with(filter) && name[filter.len] == '/';
+}
+
+fn bool inspect_filter_matches(String name, InspectFilter* f) @private
+{
+	if (f == null || (f.parts.len == 0 && f.match_substrs.len == 0)) return true;
+	if (f.parts.len > 0)
+	{
+		bool hit = false;
+		foreach (p : f.parts)
+		{
+			if (inspect_name_matches(name, p))
+			{
+				hit = true;
+				break;
+			}
+		}
+		if (!hit) return false;
+	}
+	if (f.match_substrs.len > 0)
+	{
+		bool hit = false;
+		foreach (sub : f.match_substrs)
+		{
+			if (str_contains_ci(name, sub))
+			{
+				hit = true;
+				break;
+			}
+		}
+		if (!hit) return false;
+	}
+	return true;
+}
+
+fn bool inspect_filter_matches_group_subtree(String grp_name, InspectFilter* f) @private
+{
+	if (f == null || f.parts.len == 0) return true;
+	foreach (p : f.parts)
+	{
+		if (inspect_name_matches(p, grp_name) || inspect_name_matches(grp_name, p)) return true;
+	}
+	return false;
+}
+
+fn bool inspect_filter_relation_matches(mesh::PartRelation* rel, InspectFilter* f) @local
+{
+	return inspect_filter_matches(rel.part_a, f) || inspect_filter_matches(rel.part_b, f);
+}
+
+fn bool inspect_filter_issue_matches(mesh::LintIssue* iss, InspectFilter* f) @local
+{
+	if (f != null && !mesh::lint_severity_passes(iss.severity, f.min_severity)) return false;
+	if (inspect_filter_matches(iss.part, f)) return true;
+	return iss.other_part.len > 0 && inspect_filter_matches(iss.other_part, f);
 }
 
 fn PolyMesh*? find_proto_leaf_mesh(mesh::Scene* scene, mesh::ProtoId pid, String rel_path) @local
@@ -1124,7 +1209,7 @@ fn void append_group_rig_entries_json(
 	mesh::SceneGroup* grp,
 	String prefix,
 	Mat4d parent_xform,
-	String part_name,
+	InspectFilter* filter,
 	mesh::GroupChildKind target_kind,
 	sz* written
 ) @local => @pool()
@@ -1136,10 +1221,10 @@ fn void append_group_rig_entries_json(
 		String child_path = string::tformat("%s/%s", prefix, c.name);
 		if (c.kind == GROUP && c.group != null)
 		{
-			append_group_rig_entries_json(out, c.group, child_path, cur, part_name, target_kind, written);
+			append_group_rig_entries_json(out, c.group, child_path, cur, filter, target_kind, written);
 			continue;
 		}
-		if (c.kind != target_kind || !inspect_name_matches(child_path, part_name)) continue;
+		if (c.kind != target_kind || !inspect_filter_matches(child_path, filter)) continue;
 		switch (target_kind)
 		{
 			case LIGHT:
@@ -1201,15 +1286,15 @@ fn void record_summary_instance_set(
 	stats.bounds.merge(inst.aabb(scene, parent_xform));
 }
 
-fn void collect_group_summary_stats(
+fn void collect_group_summary_stats_filtered(
 	mesh::Scene* scene,
 	String prefix,
 	mesh::SceneGroup* grp,
 	Mat4d parent_xform,
-	String part_name,
+	InspectFilter* filter,
 	InspectSummaryStats* stats,
 	List {mesh::ProtoId}* seen_protos
-) @private => @pool()
+) @local => @pool()
 {
 	if (grp == null) return;
 	Mat4d cur = parent_xform.mul(grp.local_matrix());
@@ -1219,7 +1304,7 @@ fn void collect_group_summary_stats(
 		switch (c.kind)
 		{
 			case MESH:
-				if (inspect_name_matches(child_path, part_name))
+				if (inspect_filter_matches(child_path, filter))
 				{
 					stats.non_inst_tris += c.mesh.tri_count();
 					stats.bounds.merge(mesh_xform_aabb(&c.mesh, cur));
@@ -1227,37 +1312,37 @@ fn void collect_group_summary_stats(
 			case GROUP:
 				if (c.group != null)
 				{
-					collect_group_summary_stats(
-						scene, child_path, c.group, cur, part_name, stats, seen_protos
+					collect_group_summary_stats_filtered(
+						scene, child_path, c.group, cur, filter, stats, seen_protos
 					);
 				}
 			case INSTANCES:
-				if (c.inst != null && inspect_name_matches(child_path, part_name))
+				if (c.inst != null && inspect_filter_matches(child_path, filter))
 				{
 					record_summary_instance_set(scene, c.inst, cur, stats, seen_protos);
 				}
 			case LIGHT:
-				if (c.light != null && inspect_name_matches(child_path, part_name)) stats.lights++;
+				if (c.light != null && inspect_filter_matches(child_path, filter)) stats.lights++;
 			case CAMERA:
-				if (c.camera != null && inspect_name_matches(child_path, part_name)) stats.cameras++;
+				if (c.camera != null && inspect_filter_matches(child_path, filter)) stats.cameras++;
 			case SOCKET:
-				if (c.socket != null && inspect_name_matches(child_path, part_name)) stats.sockets++;
+				if (c.socket != null && inspect_filter_matches(child_path, filter)) stats.sockets++;
 		}
 	}
 }
 
-// Collect summary triangle, instance, and expanded world-bounds stats inside an active `@pool()`.
-fn InspectSummaryStats collect_inspect_summary_stats(mesh::Scene* scene, String part_name) @private
+fn InspectSummaryStats collect_inspect_summary_stats_filtered(mesh::Scene* scene, InspectFilter* filter) @local
 {
 	InspectSummaryStats stats;
 	if (scene == null) return stats;
 
+	bool has_filter = filter != null && (filter.parts.len > 0 || filter.match_substrs.len > 0);
 	List {mesh::ProtoId} seen_protos;
 	seen_protos.tinit(scene.prototypes.len());
 
 	foreach (&p : scene.parts)
 	{
-		if (part_name.len > 0 ? (p.name != part_name) : p.hidden) continue;
+		if (has_filter ? !inspect_filter_matches(p.name, filter) : p.hidden) continue;
 		stats.non_inst_tris += p.mesh.tri_count();
 		stats.bounds.merge(p.mesh.aabb());
 	}
@@ -1265,50 +1350,55 @@ fn InspectSummaryStats collect_inspect_summary_stats(mesh::Scene* scene, String 
 	Mat4d ident = kmath::mat4d_identity();
 	foreach (&grp : scene.groups)
 	{
-		bool grp_matches = part_name.len > 0
-			? (inspect_name_matches(part_name, grp.name) || inspect_name_matches(grp.name, part_name))
+		bool grp_matches = has_filter
+			? inspect_filter_matches_group_subtree(grp.name, filter)
 			: !grp.hidden;
 		if (!grp_matches) continue;
-		collect_group_summary_stats(scene, grp.name, &grp.group, ident, part_name, &stats, &seen_protos);
+		collect_group_summary_stats_filtered(scene, grp.name, &grp.group, ident, filter, &stats, &seen_protos);
 	}
 
 	foreach (&ni : scene.instances)
 	{
-		if (part_name.len > 0 ? (ni.name != part_name) : ni.hidden) continue;
+		if (has_filter ? !inspect_filter_matches(ni.name, filter) : ni.hidden) continue;
 		record_summary_instance_set(scene, &ni.inst, ident, &stats, &seen_protos);
 	}
 
 	foreach (&nl : scene.lights)
 	{
-		if (!nl.hidden && inspect_name_matches(nl.name, part_name)) stats.lights++;
+		if (!nl.hidden && inspect_filter_matches(nl.name, filter)) stats.lights++;
 	}
 	foreach (&nc : scene.cameras)
 	{
-		if (!nc.hidden && inspect_name_matches(nc.name, part_name)) stats.cameras++;
+		if (!nc.hidden && inspect_filter_matches(nc.name, filter)) stats.cameras++;
 	}
 	foreach (&ns : scene.sockets)
 	{
-		if (!ns.hidden && inspect_name_matches(ns.name, part_name)) stats.sockets++;
+		if (!ns.hidden && inspect_filter_matches(ns.name, filter)) stats.sockets++;
 	}
 	return stats;
 }
 
-fn bool inspect_relation_matches(mesh::PartRelation* rel, String part_name) @local @inline
+// Collect summary triangle, instance, and expanded world-bounds stats inside an active `@pool()`.
+fn InspectSummaryStats collect_inspect_summary_stats(mesh::Scene* scene, String part_name) @private
 {
-	return inspect_name_matches(rel.part_a, part_name) || inspect_name_matches(rel.part_b, part_name);
+	String[1] parts = { part_name };
+	InspectFilter filter = { .parts = part_name.len > 0 ? parts[..] : {} };
+	return collect_inspect_summary_stats_filtered(scene, &filter);
 }
 
 fn void append_inspect_lint_and_contacts(
 	DString* out,
 	mesh::SceneLintReport* report,
-	String part_name,
+	InspectFilter* filter,
 	mesh::ContactsMode contacts_mode
 ) @local
 {
 	out.append_string(`,"lint":[`);
-	foreach (i, &iss : report.issues)
+	sz iss_written = 0;
+	foreach (&iss : report.issues)
 	{
-		if (i > 0) out.append_char(',');
+		if (!inspect_filter_issue_matches(iss, filter)) continue;
+		if (iss_written++ > 0) out.append_char(',');
 		out.append_string(`{"part":`);
 		append_json_string(out, iss.part);
 		if (iss.other_part.len > 0)
@@ -1335,7 +1425,7 @@ fn void append_inspect_lint_and_contacts(
 	sz cross_near_gap_cnt = 0;
 	foreach (&rel : report.relations)
 	{
-		if (!inspect_relation_matches(rel, part_name)) continue;
+		if (!inspect_filter_relation_matches(rel, filter)) continue;
 		total++;
 		bool intra = mesh::is_intra_group_pair(rel.part_a, rel.part_b);
 		if (intra)
@@ -1376,7 +1466,7 @@ fn void append_inspect_lint_and_contacts(
 		sz rel_written = 0;
 		foreach (&rel : report.relations)
 		{
-			if (!inspect_relation_matches(rel, part_name)) continue;
+			if (!inspect_filter_relation_matches(rel, filter)) continue;
 			if (contacts_mode == CROSS_GROUP && mesh::is_intra_group_pair(rel.part_a, rel.part_b)) continue;
 			if (rel_written++ > 0) out.append_char(',');
 			out.append_string(`{"a":`);
@@ -1406,14 +1496,11 @@ fn void append_inspect_lint_and_contacts(
 }
 
 <*
- Format scene geometry invariants, budget summary, materials, and optional triangle-level
+ Format filtered scene geometry invariants, budget summary, materials, and optional triangle-level
  contacts and lint diagnostics as JSON.
 
- Shared by the MCP `inspect` tool and the `kiln inspect` CLI subcommand so both
- surfaces produce identical output.
-
  @param [&in] scene : "Scene to inspect"
- @param part_name : "Optional part, group, or instance set name to filter to; empty inspects all visible items"
+ @param filter : "Part, substring, and minimum severity filters"
  @param lint : "When true, append `lint`, `contacts_summary`, and `contacts` fields"
  @param [&inout] allocator : "Allocator owning the returned JSON string"
  @param [in] tex_programs : "Optional compiled Tex-Pipe shader map used to mark procedural materials"
@@ -1421,9 +1508,9 @@ fn void append_inspect_lint_and_contacts(
 
  @return "Owned JSON string; release with `alloc::free(allocator, str)`"
 *>
-fn String format_inspect_json(
+fn String format_inspect_json_filtered(
 	mesh::Scene* scene,
-	String part_name = "",
+	InspectFilter filter,
 	bool lint = false,
 	Allocator allocator = mem,
 	HashMap {mesh::MatId, tex::TexProgram}* tex_programs = null,
@@ -1435,8 +1522,9 @@ fn String format_inspect_json(
 	out.init(mem, 2048);
 	defer out.free();
 
+	bool has_filter = filter.parts.len > 0 || filter.match_substrs.len > 0;
 	mesh::LintOptions lopts = mesh::default_lint_options();
-	lopts.part_name = part_name;
+	lopts.part_name = (filter.parts.len == 1 && filter.match_substrs.len == 0) ? filter.parts[0] : "";
 	lopts.contacts_mode = contacts_mode;
 	bool[] tex_flags = {};
 	defer if (tex_flags.len > 0) alloc::free(mem, tex_flags);
@@ -1459,7 +1547,7 @@ fn String format_inspect_json(
 		sz render_verts = 0;
 		foreach (&info : report.parts)
 		{
-			if (!inspect_name_matches(info.name, part_name)) continue;
+			if (!inspect_filter_matches(info.name, &filter)) continue;
 			if (written_parts++ > 0) out.append_char(',');
 			PolyMesh* mesh_ptr = info.scene_index >= 0
 				? &scene.parts.get_ref(info.scene_index).mesh
@@ -1481,17 +1569,17 @@ fn String format_inspect_json(
 			);
 		}
 		// Fallback when caller explicitly inspects a hidden part (excluded from `report.parts`).
-		if (part_name.len > 0 && written_parts == 0)
+		if (has_filter && written_parts == 0)
 		{
 			foreach (&part : scene.parts)
 			{
-				if (part.name != part_name) continue;
+				if (!inspect_filter_matches(part.name, &filter)) continue;
+				if (written_parts++ > 0) out.append_char(',');
 				MeshInvariants inv = mesh::check_invariants(&part.mesh);
 				bool has_uvs = part.mesh.uvs.len() > 0 && part.mesh.uvs.len() == part.mesh.face_verts.len();
 				append_part_inspect_json(
 					&out, part.name, &part.mesh, part.mesh.pivot, part.mesh.collider, inv, has_uvs, 0.0, 0.0, 0, false, false, &render_verts
 				);
-				break;
 			}
 		}
 
@@ -1502,9 +1590,9 @@ fn String format_inspect_json(
 			Mat4d ident = kmath::mat4d_identity();
 			foreach (&grp : scene.groups)
 			{
-				if (part_name.len > 0)
+				if (has_filter)
 				{
-					if (grp.name != part_name) continue;
+					if (!inspect_filter_matches(grp.name, &filter)) continue;
 				}
 				else if (grp.hidden)
 				{
@@ -1518,7 +1606,7 @@ fn String format_inspect_json(
 		bool has_root_instances = false;
 		foreach (&ni : scene.instances)
 		{
-			if (part_name.len > 0 ? (ni.name == part_name) : !ni.hidden)
+			if (has_filter ? inspect_filter_matches(ni.name, &filter) : !ni.hidden)
 			{
 				has_root_instances = true;
 				break;
@@ -1530,7 +1618,7 @@ fn String format_inspect_json(
 			sz written_instances = 0;
 			foreach (&ni : scene.instances)
 			{
-				if (part_name.len > 0 ? (ni.name != part_name) : ni.hidden) continue;
+				if (has_filter ? !inspect_filter_matches(ni.name, &filter) : ni.hidden) continue;
 				if (written_instances++ > 0) out.append_char(',');
 				append_instance_set_inspect_json(&out, scene, ni);
 			}
@@ -1541,54 +1629,54 @@ fn String format_inspect_json(
 		sz written_lights = 0;
 		foreach (&nl : scene.lights)
 		{
-			if (nl.hidden || !inspect_name_matches(nl.name, part_name)) continue;
+			if (nl.hidden || !inspect_filter_matches(nl.name, &filter)) continue;
 			if (written_lights++ > 0) out.append_char(',');
 			append_light_entry_json(&out, nl.name, &nl.light, rig_ident);
 		}
 		foreach (&grp : scene.groups)
 		{
 			if (grp.hidden) continue;
-			bool grp_matches = part_name.len > 0
-				? (inspect_name_matches(part_name, grp.name) || inspect_name_matches(grp.name, part_name))
+			bool grp_matches = has_filter
+				? inspect_filter_matches_group_subtree(grp.name, &filter)
 				: true;
 			if (!grp_matches) continue;
-			append_group_rig_entries_json(&out, &grp.group, grp.name, rig_ident, part_name, LIGHT, &written_lights);
+			append_group_rig_entries_json(&out, &grp.group, grp.name, rig_ident, &filter, LIGHT, &written_lights);
 		}
 
 		out.append_string(`],"cameras":[`);
 		sz written_cameras = 0;
 		foreach (&nc : scene.cameras)
 		{
-			if (nc.hidden || !inspect_name_matches(nc.name, part_name)) continue;
+			if (nc.hidden || !inspect_filter_matches(nc.name, &filter)) continue;
 			if (written_cameras++ > 0) out.append_char(',');
 			append_camera_entry_json(&out, nc.name, &nc.camera, rig_ident);
 		}
 		foreach (&grp : scene.groups)
 		{
 			if (grp.hidden) continue;
-			bool grp_matches = part_name.len > 0
-				? (inspect_name_matches(part_name, grp.name) || inspect_name_matches(grp.name, part_name))
+			bool grp_matches = has_filter
+				? inspect_filter_matches_group_subtree(grp.name, &filter)
 				: true;
 			if (!grp_matches) continue;
-			append_group_rig_entries_json(&out, &grp.group, grp.name, rig_ident, part_name, CAMERA, &written_cameras);
+			append_group_rig_entries_json(&out, &grp.group, grp.name, rig_ident, &filter, CAMERA, &written_cameras);
 		}
 
 		out.append_string(`],"sockets":[`);
 		sz written_sockets = 0;
 		foreach (&ns : scene.sockets)
 		{
-			if (ns.hidden || !inspect_name_matches(ns.name, part_name)) continue;
+			if (ns.hidden || !inspect_filter_matches(ns.name, &filter)) continue;
 			if (written_sockets++ > 0) out.append_char(',');
 			append_socket_entry_json(&out, ns.name, &ns.socket, rig_ident);
 		}
 		foreach (&grp : scene.groups)
 		{
 			if (grp.hidden) continue;
-			bool grp_matches = part_name.len > 0
-				? (inspect_name_matches(part_name, grp.name) || inspect_name_matches(grp.name, part_name))
+			bool grp_matches = has_filter
+				? inspect_filter_matches_group_subtree(grp.name, &filter)
 				: true;
 			if (!grp_matches) continue;
-			append_group_rig_entries_json(&out, &grp.group, grp.name, rig_ident, part_name, SOCKET, &written_sockets);
+			append_group_rig_entries_json(&out, &grp.group, grp.name, rig_ident, &filter, SOCKET, &written_sockets);
 		}
 
 		out.append_string(`],"materials":[`);
@@ -1627,7 +1715,7 @@ fn String format_inspect_json(
 			out.append_char('}');
 		}
 
-		InspectSummaryStats sum_stats = collect_inspect_summary_stats(scene, part_name);
+		InspectSummaryStats sum_stats = collect_inspect_summary_stats_filtered(scene, &filter);
 		sz summary_unique_tris = sum_stats.non_inst_tris + sum_stats.unique_proto_tris;
 		sz summary_instanced_tris = sum_stats.non_inst_tris + sum_stats.inst_expanded_tris;
 
@@ -1653,13 +1741,237 @@ fn String format_inspect_json(
 
 		if (lint)
 		{
-			append_inspect_lint_and_contacts(&out, &report, part_name, contacts_mode);
+			append_inspect_lint_and_contacts(&out, &report, &filter, contacts_mode);
 		}
 
 		out.append_char('}');
 	};
 
 	return out.copy_str(allocator);
+}
+
+<*
+ Format filtered scene inspection output as a compact, human-readable one-line-per-part summary.
+
+ @param [&in] scene : "Scene to inspect"
+ @param filter : "Part, substring, and minimum severity filters"
+ @param lint : "When true, append filtered contact totals and lint diagnostics"
+ @param [&inout] allocator : "Allocator owning the returned string"
+ @param [in] tex_programs : "Optional compiled Tex-Pipe shader map used to flag textured materials"
+ @param contacts_mode : "Filtering mode for pairwise lint issues"
+
+ @return "Owned formatted text; release with `alloc::free(allocator, str)`"
+*>
+fn String format_inspect_compact(
+	mesh::Scene* scene,
+	InspectFilter filter,
+	bool lint = false,
+	Allocator allocator = mem,
+	HashMap {mesh::MatId, tex::TexProgram}* tex_programs = null,
+	mesh::ContactsMode contacts_mode = ALL
+)
+{
+	DString out;
+	out.init(mem, 1024);
+	defer out.free();
+
+	mesh::LintOptions lopts = mesh::default_lint_options();
+	lopts.part_name = (filter.parts.len == 1 && filter.match_substrs.len == 0) ? filter.parts[0] : "";
+	lopts.contacts_mode = contacts_mode;
+	bool[] tex_flags = {};
+	defer if (tex_flags.len > 0) alloc::free(mem, tex_flags);
+	if (tex_programs != null && scene.materials.len() > 0)
+	{
+		tex_flags = alloc::new_array(mem, bool, scene.materials.len());
+		for (sz i = 0; i < scene.materials.len(); i++)
+		{
+			tex_flags[i] = tex_programs.has_key((mesh::MatId)i);
+		}
+		lopts.textured_mats = tex_flags;
+	}
+	mesh::SceneLintReport report = mesh::lint_scene(scene, lopts, mem);
+	defer report.free();
+
+	DString lines;
+	lines.init(mem, 1024);
+	defer lines.free();
+
+	sz matched = 0;
+	foreach (&info : report.parts)
+	{
+		if (!inspect_filter_matches(info.name, &filter)) continue;
+		matched++;
+		MeshInvariants inv = info.inv;
+		Vec3d bmin = inv.bounds.valid ? inv.bounds.min : (Vec3d){ 0, 0, 0 };
+		Vec3d bmax = inv.bounds.valid ? inv.bounds.max : (Vec3d){ 0, 0, 0 };
+		lines.appendf(
+			"  %s  ok=%s wt=%s bnd=%d nm=%d tris=%d bounds=[%.2f..%.2f, %.2f..%.2f, %.2f..%.2f]\n",
+			info.name,
+			inv.ok ? "true" : "false",
+			inv.watertight ? "true" : "false",
+			inv.boundary_edges,
+			inv.non_manifold_edges,
+			inv.tris,
+			bmin.x, bmax.x,
+			bmin.y, bmax.y,
+			bmin.z, bmax.z
+		);
+	}
+
+	out.appendf(
+		"scene: %d/%d parts, %d tris, %d verts, %d materials\n",
+		matched,
+		report.total_parts,
+		report.total_tris,
+		report.total_verts,
+		report.unique_materials
+	);
+	out.append_string(lines.str_view());
+
+	if (lint)
+	{
+		sz total = 0;
+		sz contact_cnt = 0;
+		sz intersecting_cnt = 0;
+		sz near_gap_cnt = 0;
+		sz cross_intersecting_cnt = 0;
+		foreach (&rel : report.relations)
+		{
+			if (!inspect_filter_relation_matches(rel, &filter)) continue;
+			total++;
+			bool intra = mesh::is_intra_group_pair(rel.part_a, rel.part_b);
+			switch (rel.kind)
+			{
+				case CONTACT: contact_cnt++;
+				case INTERSECTING:
+					intersecting_cnt++;
+					if (!intra) cross_intersecting_cnt++;
+				case NEAR_GAP: near_gap_cnt++;
+			}
+		}
+		out.appendf(
+			"contacts: total=%d contact=%d intersecting=%d near_gap=%d (cross_group_intersecting=%d)\n",
+			total,
+			contact_cnt,
+			intersecting_cnt,
+			near_gap_cnt,
+			cross_intersecting_cnt
+		);
+		sz iss_count = 0;
+		foreach (&iss : report.issues)
+		{
+			if (!inspect_filter_issue_matches(iss, &filter)) continue;
+			iss_count++;
+			String sev_tag = "INFO";
+			if (iss.severity == "error") { sev_tag = "ERROR"; }
+			else if (iss.severity == "warning") { sev_tag = "WARN"; }
+			if (iss.other_part.len > 0)
+			{
+				out.appendf("  [%s] %s %s <-> %s: %s\n", sev_tag, iss.code, iss.part, iss.other_part, iss.message);
+			}
+			else
+			{
+				out.appendf("  [%s] %s %s: %s\n", sev_tag, iss.code, iss.part, iss.message);
+			}
+		}
+		if (iss_count == 0) out.append_string("  lint: 0 issues\n");
+	}
+
+	if (out.len() > 0 && out.str_view()[^1] == '\n') out.chop(out.len() - 1);
+	return out.copy_str(allocator);
+}
+
+<*
+ Format a `MeshDistanceReport` as either JSON or concise human-readable text.
+
+ @param [in] name_a : "First target path"
+ @param [in] name_b : "Second target path"
+ @param [&in] r : "Distance report"
+ @param compact : "True for compact text output, false for JSON"
+ @param [&inout] allocator : "Allocator owning the returned string"
+
+ @return "Owned formatted string; release with `alloc::free(allocator, str)`"
+*>
+fn String format_distance_report(
+	String name_a,
+	String name_b,
+	mesh::MeshDistanceReport* r,
+	bool compact,
+	Allocator allocator = mem
+)
+{
+	Vec3d delta = r.point_b - r.point_a;
+	DString out;
+	out.init(mem, 256);
+	defer out.free();
+
+	if (compact)
+	{
+		out.appendf(
+			"distance: %s <-> %s\n  status: %s  distance=%.4gm  penetration=%.4gm\n  point_a: (%.3f, %.3f, %.3f)  point_b: (%.3f, %.3f, %.3f)  delta: (%.3f, %.3f, %.3f)",
+			name_a,
+			name_b,
+			r.status.label(),
+			r.distance,
+			r.penetration,
+			r.point_a.x, r.point_a.y, r.point_a.z,
+			r.point_b.x, r.point_b.y, r.point_b.z,
+			delta.x, delta.y, delta.z
+		);
+		return out.copy_str(allocator);
+	}
+
+	out.append_string(`{"a":`);
+	append_json_string(&out, name_a);
+	out.append_string(`,"b":`);
+	append_json_string(&out, name_b);
+	out.append_string(`,"status":`);
+	append_json_string(&out, r.status.label());
+	out.append_string(`,"distance":`);
+	append_json_num(&out, r.distance);
+	out.append_string(`,"penetration":`);
+	append_json_num(&out, r.penetration);
+	out.append_string(`,"point_a":`);
+	append_json_vec3(&out, r.point_a);
+	out.append_string(`,"point_b":`);
+	append_json_vec3(&out, r.point_b);
+	out.append_string(`,"delta":`);
+	append_json_vec3(&out, delta);
+	out.append_char('}');
+	return out.copy_str(allocator);
+}
+
+<*
+ Format scene geometry invariants, budget summary, materials, and optional triangle-level
+ contacts and lint diagnostics as JSON.
+
+ Shared by the MCP `inspect` tool and the `kiln inspect` CLI subcommand so both
+ surfaces produce identical output.
+
+ @param [&in] scene : "Scene to inspect"
+ @param part_name : "Optional part, group, or instance set name to filter to; empty inspects all visible items"
+ @param lint : "When true, append `lint`, `contacts_summary`, and `contacts` fields"
+ @param [&inout] allocator : "Allocator owning the returned JSON string"
+ @param [in] tex_programs : "Optional compiled Tex-Pipe shader map used to mark procedural materials"
+ @param contacts_mode : "Filtering mode for `contacts` and pairwise `lint` issues when `lint` is true"
+
+ @return "Owned JSON string; release with `alloc::free(allocator, str)`"
+*>
+fn String format_inspect_json(
+	mesh::Scene* scene,
+	String part_name = "",
+	bool lint = false,
+	Allocator allocator = mem,
+	HashMap {mesh::MatId, tex::TexProgram}* tex_programs = null,
+	mesh::ContactsMode contacts_mode = ALL
+)
+{
+	String[1] parts = { part_name };
+	InspectFilter filter = {
+		.parts = part_name.len > 0 ? parts[..] : {},
+		.min_severity = INFO,
+	};
+	return format_inspect_json_filtered(scene, filter, lint, allocator, tex_programs, contacts_mode);
 }
 
 // ============================================================================
@@ -2343,6 +2655,15 @@ fn String? tool_inspect(Object* args, void* user_data, DString* detail) @private
 	}
 
 	String part_name = opt_string(args, "part", "", detail)!;
+	String match_substr = opt_string(args, "match", "", detail)!;
+	bool has_severity = has_non_null_arg(args, "severity");
+	String sev_str = opt_string(args, "severity", "info", detail)!;
+	mesh::LintSeverity? parsed_sev = mesh::parse_lint_severity(sev_str);
+	if (catch parsed_sev)
+	{
+		detail.appendf("invalid severity `%s`: expected info, warning, or error", sev_str);
+		return TOOL_BAD_ARGS~;
+	}
 	bool has_contacts = has_non_null_arg(args, "contacts");
 	String contacts_str = opt_string(args, "contacts", "all", detail)!;
 	mesh::ContactsMode? parsed_contacts = mesh::parse_contacts_mode(contacts_str);
@@ -2351,20 +2672,27 @@ fn String? tool_inspect(Object* args, void* user_data, DString* detail) @private
 		detail.appendf("invalid contacts `%s`: expected all, cross-group, or summary", contacts_str);
 		return TOOL_BAD_ARGS~;
 	}
-	bool lint = opt_bool(args, "lint", has_contacts && contacts_str.len > 0, detail)!;
+	bool lint = opt_bool(args, "lint", (has_contacts && contacts_str.len > 0) || has_severity, detail)!;
 
 	if (part_name.len > 0)
 	{
-		if (!host.evaluator.scene.has_item(part_name))
+		if (!host.evaluator.scene.has_item(part_name) && !@ok(host.evaluator.scene.find_node_by_path(part_name)))
 		{
 			detail.appendf("part, group, or instance set `%s` not found in scene", part_name);
 			return TOOL_FAILED~;
 		}
 	}
 
-	return format_inspect_json(
+	String[1] parts = { part_name };
+	String[1] matches = { match_substr };
+	InspectFilter filter = {
+		.parts = part_name.len > 0 ? parts[..] : {},
+		.match_substrs = match_substr.len > 0 ? matches[..] : {},
+		.min_severity = parsed_sev,
+	};
+	return format_inspect_json_filtered(
 		&host.evaluator.scene,
-		part_name,
+		filter,
 		lint,
 		mem,
 		&host.evaluator.tex_programs,

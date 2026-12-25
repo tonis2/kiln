@@ -38,7 +38,7 @@ Usage:
             [--batch-flat] [--lods N] [--lod-ratio R] [--bake [RES]] [--res RES] [--bake-flat]
             [--material NAME]... [--atlas] [--ao-samples N] [--ao-in-albedo N]
             [--edge-width M] [--channel CH] [--maps-dir DIR] [--preset NAME]
-            [--textures FMT] [--ktx-quality N]
+            [--textures FMT] [--ktx-quality N] [--print EXPR]...
   kiln build <file.kiln> [same options as eval] [--watch] [--watch-ms N]
   kiln export <file.kiln> -o, --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--cull-hidden] [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
@@ -60,7 +60,9 @@ Usage:
             [--wireframe] [--channel CH] [--maps-dir DIR] [--merge] [--part NAME]
             [--preset NAME] [--textures FMT] [--ktx-quality N] [--watch] [--watch-ms N]
   kiln presets
-  kiln inspect <file.kiln> [--part NAME] [--lint] [--contacts all|cross-group|summary] [--json]
+  kiln inspect <file.kiln> [--part NAME]... [--match SUBSTR]... [--lint]
+               [--severity info|warning|error] [--contacts all|cross-group|summary]
+               [--compact|--summary|--json] [--distance PART_A PART_B]
   kiln measure <front.png> [side.png] [--height M]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|geo|deform|materials|tex_nodes|presets|uv|trim|vfx|expressions|mcp]
 
@@ -426,6 +428,8 @@ struct ScriptCmdOpts
 	bool bake_flat;
 	<* Material names restricted for baking (empty bakes all eligible). *>
 	List {String} bake_materials;
+	<* Optional `.kiln` expressions evaluated and printed after script execution. *>
+	List {String} print_exprs;
 	<* True to pack baked materials into one shared texture atlas. *>
 	bool single_atlas;
 	<* True when `--textures` was explicitly specified. *>
@@ -459,6 +463,7 @@ fn void ScriptCmdOpts.init(&self, ScriptCmdMode mode, Allocator allocator = mem)
 	};
 	self.previews.init(allocator);
 	self.bake_materials.init(allocator);
+	self.print_exprs.init(allocator);
 }
 
 <*
@@ -470,6 +475,7 @@ fn void ScriptCmdOpts.free(&self)
 {
 	self.previews.free();
 	self.bake_materials.free();
+	self.print_exprs.free();
 	if (self.has_override)
 	{
 		self.override_prog.free();
@@ -637,6 +643,14 @@ fn CliAction? parse_script_cmd_args(
 				)!;
 			case "--part":
 				opts.part_name = take_flag_value(sub_args, &i, "--part", err_out)!;
+			case "--print":
+				String val = take_flag_value(sub_args, &i, "--print", err_out)!;
+				if (val.len == 0)
+				{
+					cli_error(err_out, "error: --print EXPR cannot be empty");
+					return CLI_BAD_ARGS~;
+				}
+				opts.print_exprs.push(val);
 			case "--bake":
 				if (i + 1 < sub_args.len
 					&& !is_cli_flag_token(sub_args[i + 1])
@@ -1139,7 +1153,22 @@ fn bool execute_script_once(
 		if (!render_cli_previews(&ev.scene, opts, &run_preview_opts, baked_ptr, ref_img)) return false;
 	}
 
-	if (opts.out_path.len == 0 && opts.previews.len() == 0 && opts.maps_dir.len == 0)
+	if (opts.print_exprs.len() > 0)
+	{
+		foreach (expr : opts.print_exprs)
+		{
+			String? printed = ev.eval_expr_to_string(expr, mem);
+			if (catch printed)
+			{
+				io::eprintfn("error: --print '%s': %s", expr, ev.err_buf.str_view());
+				return false;
+			}
+			defer alloc::free(mem, printed);
+			io::printn(printed);
+		}
+	}
+
+	if (opts.out_path.len == 0 && opts.previews.len() == 0 && opts.maps_dir.len == 0 && opts.print_exprs.len() == 0)
 	{
 		sz visible = 0;
 		foreach (&p : ev.scene.parts)
@@ -1423,9 +1452,19 @@ fn int run_presets_cmd(String[] sub_args) @local
 fn int run_inspect_cmd(String[] sub_args, String argv0 = "") @local
 {
 	String input_path = "";
-	String part_name = "";
+	List {String} part_filters;
+	part_filters.init(mem);
+	defer part_filters.free();
+	List {String} match_filters;
+	match_filters.init(mem);
+	defer match_filters.free();
 	bool lint = false;
+	bool compact = false;
+	bool has_distance = false;
+	String dist_a = "";
+	String dist_b = "";
 	mesh::ContactsMode contacts_mode = ALL;
+	mesh::LintSeverity min_severity = INFO;
 
 	for (sz i = 0; i < sub_args.len; i++)
 	{
@@ -1439,7 +1478,50 @@ fn int run_inspect_cmd(String[] sub_args, String argv0 = "") @local
 		{
 			String? val = take_flag_value(sub_args, &i, "--part");
 			if (catch val) return 1;
-			part_name = val;
+			part_filters.push(val);
+		}
+		else if (arg == "--match")
+		{
+			String? val = take_flag_value(sub_args, &i, "--match");
+			if (catch val) return 1;
+			match_filters.push(val);
+		}
+		else if (arg == "--severity" || arg.starts_with("--severity="))
+		{
+			String raw_sev = "";
+			if (arg == "--severity")
+			{
+				String? val = take_flag_value(sub_args, &i, "--severity");
+				if (catch val) return 1;
+				raw_sev = val;
+			}
+			else
+			{
+				String prefix = "--severity=";
+				raw_sev = arg.len > prefix.len ? arg[prefix.len..] : "";
+			}
+			mesh::LintSeverity? parsed_sev = mesh::parse_lint_severity(raw_sev);
+			if (catch parsed_sev)
+			{
+				io::eprintfn("error: invalid severity '%s' (expected info, warning, or error)", raw_sev);
+				return 1;
+			}
+			min_severity = parsed_sev;
+			lint = true;
+		}
+		else if (arg == "--compact" || arg == "--summary")
+		{
+			compact = true;
+		}
+		else if (arg == "--distance")
+		{
+			String? va = take_flag_value(sub_args, &i, "--distance");
+			if (catch va) return 1;
+			String? vb = take_flag_value(sub_args, &i, "--distance");
+			if (catch vb) return 1;
+			dist_a = va;
+			dist_b = vb;
+			has_distance = true;
 		}
 		else if (arg == "--lint")
 		{
@@ -1447,7 +1529,7 @@ fn int run_inspect_cmd(String[] sub_args, String argv0 = "") @local
 		}
 		else if (arg == "--json")
 		{
-			// JSON is already the default inspect output format.
+			compact = false;
 		}
 		else if (arg == "--contacts" || arg.starts_with("--contacts="))
 		{
@@ -1500,16 +1582,37 @@ fn int run_inspect_cmd(String[] sub_args, String argv0 = "") @local
 
 	if (!eval_file_into(&ev, input_path)) return 1;
 
-	if (part_name.len > 0)
+	if (has_distance)
 	{
-		if (!ev.scene.has_item(part_name))
+		mesh::MeshDistanceReport? dist_rep = mesh::measure_scene_pair_distance(&ev.scene, dist_a, dist_b);
+		if (catch dist_rep)
 		{
-			io::eprintfn("error: part, group, or instance set '%s' not found in scene", part_name);
+			io::eprintfn("error: could not measure distance between '%s' and '%s' (check both names exist with geometry)", dist_a, dist_b);
+			return 1;
+		}
+		String out = server::format_distance_report(dist_a, dist_b, &dist_rep, compact, mem);
+		defer alloc::free(mem, out);
+		io::printn(out);
+		return 0;
+	}
+
+	foreach (p : part_filters)
+	{
+		if (!ev.scene.has_item(p) && !@ok(ev.scene.find_node_by_path(p)))
+		{
+			io::eprintfn("error: part, group, or instance set '%s' not found in scene", p);
 			return 1;
 		}
 	}
 
-	String report = server::format_inspect_json(&ev.scene, part_name, lint, mem, &ev.tex_programs, contacts_mode);
+	server::InspectFilter filter = {
+		.parts = part_filters.array_view(),
+		.match_substrs = match_filters.array_view(),
+		.min_severity = min_severity,
+	};
+	String report = compact
+		? server::format_inspect_compact(&ev.scene, filter, lint, mem, &ev.tex_programs, contacts_mode)
+		: server::format_inspect_json_filtered(&ev.scene, filter, lint, mem, &ev.tex_programs, contacts_mode);
 	defer alloc::free(mem, report);
 	io::printn(report);
 	return 0;

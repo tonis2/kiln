@@ -1654,6 +1654,137 @@ fn EvalResult Evaluator.eval(&self, String code)
 	return res;
 }
 
+fn void format_readable_num(double v, DString* out) @local
+{
+	double clean = math::abs(v) < 1e-12 ? 0.0 : v;
+	out.appendf("%.6g", clean);
+}
+
+fn void format_value_readable(Value* v, Evaluator* ev, DString* out, int depth = 0) @local
+{
+	switch (v.kind)
+	{
+		case NONE:
+			out.append_string("none");
+		case BOOL:
+			out.append_string(v.flag ? "true" : "false");
+		case NUMBER:
+			format_readable_num(v.num, out);
+		case STRING:
+			if (depth == 0)
+			{
+				out.append_string(v.str);
+			}
+			else
+			{
+				out.append_char('"');
+				out.append_string(v.str);
+				out.append_char('"');
+			}
+		case TUPLE:
+		case LIST:
+			out.append_char(v.kind == TUPLE ? '(' : '[');
+			if (v.elems != null)
+			{
+				foreach (i, &el : *v.elems)
+				{
+					if (i > 0) out.append_string(", ");
+					format_value_readable(el, ev, out, depth + 1);
+				}
+			}
+			out.append_char(v.kind == TUPLE ? ')' : ']');
+		case RECORD:
+			out.append_char('{');
+			if (v.fields != null)
+			{
+				foreach (i, &f : *v.fields)
+				{
+					if (i > 0) out.append_string(", ");
+					out.append_string(f.key);
+					out.append_string(": ");
+					format_value_readable(&f.val, ev, out, depth + 1);
+				}
+			}
+			out.append_char('}');
+		case MESH:
+			Aabb3d b = v.mesh != null ? v.mesh.aabb() : (Aabb3d){};
+			sz tris = v.mesh != null ? v.mesh.tri_count() : 0;
+			out.appendf(
+				"<mesh tris=%d bounds=[%.3f..%.3f, %.3f..%.3f, %.3f..%.3f]>",
+				tris,
+				b.valid ? b.min.x : 0.0, b.valid ? b.max.x : 0.0,
+				b.valid ? b.min.y : 0.0, b.valid ? b.max.y : 0.0,
+				b.valid ? b.min.z : 0.0, b.valid ? b.max.z : 0.0
+			);
+		case GROUP:
+			sz children = v.group != null ? v.group.children.len() : 0;
+			out.appendf("<group children=%d>", children);
+		case INSTANCES:
+			sz count = v.inst_set != null ? v.inst_set.transforms.len() : 0;
+			out.appendf("<instances count=%d>", count);
+		default:
+			out.appendf("<%s>", v.kind);
+	}
+}
+
+<*
+ Parse and evaluate a single `.kiln` expression against `self`'s current state without mutating
+ scene parts or retaining programs, returning a human-readable string representation.
+
+ @param [&inout] self : "Evaluator containing the evaluated scene and variables"
+ @param [in] expr_src : "Single `.kiln` expression string"
+ @param [&inout] allocator : "Allocator owning the returned string"
+
+ @return "Owned formatted result string"
+ @return? EVAL_ERROR
+*>
+fn String? Evaluator.eval_expr_to_string(&self, String expr_src, Allocator allocator = mem)
+{
+	self.err_buf.clear();
+	Program? parsed = parse_program(expr_src, self.allocator, &self.err_buf);
+	if (catch parsed)
+	{
+		if (self.err_buf.len() == 0) self.err_buf.append_string("1:1: Failed to parse expression");
+		return EVAL_ERROR~;
+	}
+	Program prog = parsed;
+	defer prog.free();
+
+	if (prog.top_stmts.len() != 1)
+	{
+		self.err_buf.append_string("1:1: --print expects a single expression");
+		return EVAL_ERROR~;
+	}
+	Stmt st = *prog.stmt(prog.top_stmts[0]);
+	if (st.kind != EXPR)
+	{
+		self.err_buf.append_string("1:1: --print expects an expression, not a statement");
+		return EVAL_ERROR~;
+	}
+
+	EvalResult res;
+	res.init(self.allocator);
+	defer res.free();
+
+	EvalCtx ctx = { .ev = self, .res = &res };
+	ctx.cp_undos.init(self.allocator);
+	defer ctx.cp_undos.free();
+
+	Value? val = ctx.eval_expr(&prog, st.expr.value);
+	if (catch val)
+	{
+		if (self.err_buf.len() == 0) self.err_buf.append_string("1:1: Failed to evaluate expression");
+		return EVAL_ERROR~;
+	}
+	defer val.free();
+
+	DString out;
+	out.init(mem, 128);
+	defer out.free();
+	format_value_readable(&val, self, &out);
+	return out.copy_str(allocator);
+}
+
 // --- EvalCtx error and scope helpers ---
 
 fn void EvalCtx.set_error(&self, sz line, sz col, String msg)

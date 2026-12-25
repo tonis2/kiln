@@ -102,6 +102,98 @@ fn String ContactKind.label(self) => self.label_str;
 <* Returned by `parse_contacts_mode` for an unrecognized mode name. *>
 excuse INVALID_CONTACTS_MODE;
 
+<* Returned by `parse_lint_severity` for an unrecognized severity level. *>
+excuse INVALID_LINT_SEVERITY;
+
+<* Minimum diagnostic severity filter for lint output. *>
+enum LintSeverity : char (String label_str, int rank)
+{
+	INFO    { "info", 0 },
+	WARNING { "warning", 1 },
+	ERROR   { "error", 2 },
+}
+
+<*
+ Return the canonical lowercase name of a `LintSeverity`.
+
+ @param self : "Severity threshold"
+ @return "Lowercase label (`info`, `warning`, or `error`)"
+*>
+fn String LintSeverity.label(self) => self.label_str;
+
+<*
+ Parse a lint severity threshold name (ASCII case-insensitive): `info`, `warning`/`warn`, or `error`/`err`.
+
+ @param [in] raw : "Severity name string"
+
+ @return "Parsed `LintSeverity`"
+ @return? INVALID_LINT_SEVERITY
+*>
+fn LintSeverity? parse_lint_severity(String raw) => @pool()
+{
+	switch (raw.to_lower_tcopy())
+	{
+		case "info": return INFO;
+		case "warn":
+		case "warning":
+			return WARNING;
+		case "err":
+		case "error":
+			return ERROR;
+		default: return INVALID_LINT_SEVERITY~;
+	}
+}
+
+<*
+ Return true when diagnostic severity string `sev` meets or exceeds `min_sev`.
+
+ @param [in] sev : "Diagnostic severity (`error`, `warning`, or `info`)"
+ @param min_sev : "Minimum severity threshold"
+
+ @return "True when `sev` passes `min_sev`"
+*>
+fn bool lint_severity_passes(String sev, LintSeverity min_sev)
+{
+	int rank = 0;
+	if (sev == "error")
+	{
+		rank = 2;
+	}
+	else if (sev == "warning")
+	{
+		rank = 1;
+	}
+	return rank >= min_sev.rank;
+}
+
+<* Spatial clearance classification returned by `measure_scene_pair_distance`. *>
+enum DistanceStatus : char (String label_str)
+{
+	DISJOINT     { "disjoint" },
+	CONTACT      { "contact" },
+	INTERSECTING { "intersecting" },
+}
+
+<*
+ Return the lowercase label of a `DistanceStatus`.
+
+ @param self : "Distance status"
+ @return "Lowercase label (`disjoint`, `contact`, or `intersecting`)"
+*>
+fn String DistanceStatus.label(self) => self.label_str;
+
+<* Exact pairwise clearance, penetration, and closest-point query result. *>
+struct MeshDistanceReport
+{
+	DistanceStatus status; // disjoint, contact, or intersecting
+	double distance;       // exact minimum surface distance in meters (0 when touching/intersecting)
+	double penetration;    // estimated penetration depth in meters when intersecting, else 0
+	Vec3d point_a;         // closest world point on A (or representative pierce point)
+	Vec3d point_b;         // closest world point on B (or representative pierce point)
+	Aabb3d bounds_a;       // world-space AABB of A
+	Aabb3d bounds_b;       // world-space AABB of B
+}
+
 <* Contact reporting filter mode for `lint_scene` and `inspect` output. *>
 enum ContactsMode : char (String label_str)
 {
@@ -689,16 +781,28 @@ fn ZFightStats detect_self_zfighting(
 	return stats;
 }
 
-fn double tri_tri_distance(collision::TriangleVerts ta, collision::TriangleVerts tb) @local
+fn double tri_tri_closest_points(
+	collision::TriangleVerts ta,
+	collision::TriangleVerts tb,
+	Vec3d* out_pa,
+	Vec3d* out_pb
+) @local
 {
 	float min_sq = float::max;
+	Vec3 best_a;
+	Vec3 best_b;
 
 	for (sz k = 0; k < 3; k++)
 	{
 		Vec3 cp = tb.closest_point(ta[k]);
 		Vec3 d = ta[k] - cp;
 		float dsq = d.dot(d);
-		if (dsq < min_sq) min_sq = dsq;
+		if (dsq < min_sq)
+		{
+			min_sq = dsq;
+			best_a = ta[k];
+			best_b = cp;
+		}
 	}
 
 	for (sz k = 0; k < 3; k++)
@@ -706,7 +810,12 @@ fn double tri_tri_distance(collision::TriangleVerts ta, collision::TriangleVerts
 		Vec3 cp = ta.closest_point(tb[k]);
 		Vec3 d = tb[k] - cp;
 		float dsq = d.dot(d);
-		if (dsq < min_sq) min_sq = dsq;
+		if (dsq < min_sq)
+		{
+			min_sq = dsq;
+			best_a = cp;
+			best_b = tb[k];
+		}
 	}
 
 	for (sz ea = 0; ea < 3; ea++)
@@ -722,11 +831,155 @@ fn double tri_tri_distance(collision::TriangleVerts ta, collision::TriangleVerts
 			collision::closest_points_segments(a0, a1, b0, b1, &c1, &c2);
 			Vec3 d = c1 - c2;
 			float dsq = d.dot(d);
-			if (dsq < min_sq) min_sq = dsq;
+			if (dsq < min_sq)
+			{
+				min_sq = dsq;
+				best_a = c1;
+				best_b = c2;
+			}
 		}
 	}
 
+	if (out_pa != null) *out_pa = kmath::vec3f_to_d(best_a);
+	if (out_pb != null) *out_pb = kmath::vec3f_to_d(best_b);
 	return math::sqrt((double)min_sq);
+}
+
+fn double tri_tri_distance(collision::TriangleVerts ta, collision::TriangleVerts tb) @local
+{
+	return tri_tri_closest_points(ta, tb, null, null);
+}
+
+fn double aabb_aabb_dist_sq(collision::Aabb3 a, collision::Aabb3 b) @local @inline
+{
+	double dx = 0.0;
+	if (a.max.x < b.min.x) { dx = (double)(b.min.x - a.max.x); }
+	else if (b.max.x < a.min.x) { dx = (double)(a.min.x - b.max.x); }
+	double dy = 0.0;
+	if (a.max.y < b.min.y) { dy = (double)(b.min.y - a.max.y); }
+	else if (b.max.y < a.min.y) { dy = (double)(a.min.y - b.max.y); }
+	double dz = 0.0;
+	if (a.max.z < b.min.z) { dz = (double)(b.min.z - a.max.z); }
+	else if (b.max.z < a.min.z) { dz = (double)(a.min.z - b.max.z); }
+	return dx * dx + dy * dy + dz * dz;
+}
+
+fn double aabb_diag_sq(collision::Aabb3 box) @local @inline
+{
+	double dx = (double)(box.max.x - box.min.x);
+	double dy = (double)(box.max.y - box.min.y);
+	double dz = (double)(box.max.z - box.min.z);
+	return dx * dx + dy * dy + dz * dz;
+}
+
+struct BvhNodePair @local
+{
+	uint na;
+	uint nb;
+	double bound_sq;
+}
+
+// Dual-BVH branch-and-bound closest-point search between two arbitrary meshes.
+fn double bvh_pair_closest_points(
+	collision::TriBVH* bvh_a,
+	collision::TriBVH* bvh_b,
+	Vec3d* out_pa,
+	Vec3d* out_pb
+) @local
+{
+	if (bvh_a == null || bvh_b == null || bvh_a.nodes.len() == 0 || bvh_b.nodes.len() == 0)
+	{
+		return double::max;
+	}
+
+	collision::BvhNode* nodes_a = bvh_a.nodes.entries;
+	collision::BvhNode* nodes_b = bvh_b.nodes.entries;
+
+	List {BvhNodePair} stack;
+	stack.tinit(128);
+	stack.push({ 0, 0, aabb_aabb_dist_sq(nodes_a[0].aabb, nodes_b[0].aabb) });
+
+	double best_sq = double::max;
+	Vec3d best_pa;
+	Vec3d best_pb;
+
+	while (stack.len() > 0)
+	{
+		BvhNodePair pair = stack.pop()!!;
+		if (pair.bound_sq >= best_sq) continue;
+
+		collision::BvhNode* a = &nodes_a[pair.na];
+		collision::BvhNode* b = &nodes_b[pair.nb];
+
+		if (a.is_leaf() && b.is_leaf())
+		{
+			for (uint i = 0; i < a.count; i++)
+			{
+				collision::TriangleVerts ta = bvh_a.leaf_tri(a, i);
+				for (uint j = 0; j < b.count; j++)
+				{
+					collision::TriangleVerts tb = bvh_b.leaf_tri(b, j);
+					Vec3d pa;
+					Vec3d pb;
+					double d = tri_tri_closest_points(ta, tb, &pa, &pb);
+					double dsq = d * d;
+					if (dsq < best_sq)
+					{
+						best_sq = dsq;
+						best_pa = pa;
+						best_pb = pb;
+						if (best_sq <= 1e-18)
+						{
+							*out_pa = best_pa;
+							*out_pb = best_pb;
+							return 0.0;
+						}
+					}
+				}
+			}
+			continue;
+		}
+
+		bool split_a = !a.is_leaf() && (b.is_leaf() || aabb_diag_sq(a.aabb) >= aabb_diag_sq(b.aabb));
+		if (split_a)
+		{
+			uint c0 = pair.na + 1;
+			uint c1 = a.first;
+			double d0 = aabb_aabb_dist_sq(nodes_a[c0].aabb, b.aabb);
+			double d1 = aabb_aabb_dist_sq(nodes_a[c1].aabb, b.aabb);
+			if (d0 <= d1)
+			{
+				if (d1 < best_sq) stack.push({ c1, pair.nb, d1 });
+				if (d0 < best_sq) stack.push({ c0, pair.nb, d0 });
+			}
+			else
+			{
+				if (d0 < best_sq) stack.push({ c0, pair.nb, d0 });
+				if (d1 < best_sq) stack.push({ c1, pair.nb, d1 });
+			}
+		}
+		else
+		{
+			uint c0 = pair.nb + 1;
+			uint c1 = b.first;
+			double d0 = aabb_aabb_dist_sq(a.aabb, nodes_b[c0].aabb);
+			double d1 = aabb_aabb_dist_sq(a.aabb, nodes_b[c1].aabb);
+			if (d0 <= d1)
+			{
+				if (d1 < best_sq) stack.push({ pair.na, c1, d1 });
+				if (d0 < best_sq) stack.push({ pair.na, c0, d0 });
+			}
+			else
+			{
+				if (d0 < best_sq) stack.push({ pair.na, c0, d0 });
+				if (d1 < best_sq) stack.push({ pair.na, c1, d1 });
+			}
+		}
+	}
+
+	*out_pa = best_pa;
+	*out_pb = best_pb;
+	return best_sq < double::max ? math::sqrt(best_sq) : double::max;
 }
 
 fn bool tri_plane_interval(
@@ -2365,4 +2618,111 @@ fn SceneLintReport lint_scene(
 	};
 
 	return report;
+}
+
+fn void collect_group_world_meshes(SceneGroup* grp, Mat4d parent_xform, PolyMesh* out) @local
+{
+	if (grp == null) return;
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (!c.mesh.is_empty()) append_transformed(out, &c.mesh, cur);
+			case GROUP:
+				if (c.group != null) collect_group_world_meshes(c.group, cur, out);
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn void collect_node_world_mesh(SceneNodeRef nref, PolyMesh* out) @local
+{
+	if (nref.is_group)
+	{
+		collect_group_world_meshes(nref.group, nref.parent_xform, out);
+		return;
+	}
+	if (nref.mesh != null && !nref.mesh.is_empty())
+	{
+		append_transformed(out, nref.mesh, nref.parent_xform);
+	}
+}
+
+<*
+ Measure exact minimum surface distance, penetration depth, and closest world-space points
+ between two named scene parts or groups (supports `'/'`-delimited nested group paths).
+
+ @param [&inout] scene : "Scene containing both target items"
+ @param [in] path_a : "First part, group, or nested child path"
+ @param [in] path_b : "Second part, group, or nested child path"
+
+ @return "Exact clearance, penetration, closest world points, and world bounds"
+ @return? PART_NOT_FOUND
+*>
+fn MeshDistanceReport? measure_scene_pair_distance(Scene* scene, String path_a, String path_b) => @pool()
+{
+	SceneNodeRef ref_a = scene.find_node_by_path(path_a)!;
+	SceneNodeRef ref_b = scene.find_node_by_path(path_b)!;
+
+	PolyMesh mesh_a;
+	mesh_a.init(mem);
+	defer mesh_a.free();
+	collect_node_world_mesh(ref_a, &mesh_a);
+	if (mesh_a.is_empty()) return PART_NOT_FOUND~;
+
+	PolyMesh mesh_b;
+	mesh_b.init(mem);
+	defer mesh_b.free();
+	collect_node_world_mesh(ref_b, &mesh_b);
+	if (mesh_b.is_empty()) return PART_NOT_FOUND~;
+
+	MeshInvariants inv_a = check_invariants(&mesh_a);
+	MeshInvariants inv_b = check_invariants(&mesh_b);
+
+	LintColMesh lcm_a = build_world_collision_mesh(scene, &mesh_a, mem);
+	defer lcm_a.free();
+	LintColMesh lcm_b = build_world_collision_mesh(scene, &mesh_b, mem);
+	defer lcm_b.free();
+
+	PairResult pr = classify_pair(
+		&lcm_a,
+		&inv_a,
+		&lcm_b,
+		&inv_b,
+		DEFAULT_CONTACT_EPS,
+		DEFAULT_PENETRATION_EPS,
+		DEFAULT_NEAR_GAP_EPS,
+		DEFAULT_ZFIGHT_EPS,
+		{}
+	);
+
+	MeshDistanceReport out = {
+		.bounds_a = inv_a.bounds,
+		.bounds_b = inv_b.bounds,
+	};
+
+	if (pr.related && pr.kind == INTERSECTING)
+	{
+		out.status = INTERSECTING;
+		out.distance = 0.0;
+		out.penetration = pr.penetration;
+		out.point_a = pr.contact_pos;
+		out.point_b = pr.contact_pos;
+		return out;
+	}
+
+	Vec3d pa;
+	Vec3d pb;
+	double dist = bvh_pair_closest_points(lcm_a.col.bvh, lcm_b.col.bvh, &pa, &pb);
+	out.distance = dist;
+	out.point_a = pa;
+	out.point_b = pb;
+	out.status = dist <= DEFAULT_CONTACT_EPS ? CONTACT : DISJOINT;
+	return out;
 }
