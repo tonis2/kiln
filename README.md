@@ -115,8 +115,8 @@ crystal = crystal_cluster(scale_s=0.45) | on(monolith) | mat(rune)
 ## Features
 
 ### Modeling, Characters & Sculpting
-- **Pipe-based `.kiln` DSL**: Transactional scripting with variables, `def` macros (with `axis` forwarding), record literals (`{ key: value }`), comprehensions, CWD-independent `std/` `import` modules, named checkpoints, and atomic rollback on error.
-- **Manifold mesh kernel**: Double-precision Y-up primitives (`box`, `arch`, `wedge`, `prism`, `gable`, `beam_between`, partial `torus`, `empty()`), `load()` for `.obj`/`.glb`/`.gltf`, default metric UVs (`1.0 UV = 1.0 m`) with `merge()` UV backfill, alignment/arrays (`on`, `ground`, `mirror`, `radial`), GPU instancing (`instances`, `instance`, `instanced=true` on `array`/`radial`), curve builders (`extrude2d`, `lathe`, `loft`, `sweep`, `tube`, `skin_tree`), topology ops (`bevel`, `inset`, `loop_cut`, `subsurf`, `crease`, `cull_contacts`, `cull_under`), and deformers.
+- **Pipe-based `.kiln` DSL**: Transactional scripting with variables, `def` macros (with `axis` forwarding and trailing `{ ... }` / `{ i, a => ... }` block lambdas), `assemble`/`merge { ... }` & `with <ops> { ... }` blocks, mesh `+`, `if / else` & `match`, closures, tuple arithmetic/destructuring, `linspace` & degree trig (`sind`/`cosd`/`atan2d`), record literals (`{ key: value }`), comprehensions, CWD-independent `std/` `import` modules, named checkpoints, and atomic rollback on error.
+- **Manifold mesh kernel**: Double-precision Y-up primitives (`box` with interval/bounds/`anchor=`, `box_bounds`, `arch`, `wedge`, `prism`, `gable`, `beam_between`, partial `torus`, `empty()`), `load()` for `.obj`/`.glb`/`.gltf`, default metric UVs (`1.0 UV = 1.0 m`) with `merge()` UV backfill, alignment/frames/arrays (`rx`/`ry`/`rz`, `frame`/`xform`, `on`, `against`, `trim_against`, `ground`, `mirror`/`sym`, `radial`), GPU instancing (`instances`, `instance`, `instanced=true` on `array`/`radial`), curve & 2D builders (`arc2d`, `arch2d`, `offset2d`, `extrude2d`, `lathe`, `loft`, `sweep`, `tube`, `skin_tree`), topology & multi-tag ops (`bevel`, `inset`, `loop_cut`, `subsurf`, `crease`, `add_tag`/`remove_tag`, `cull_contacts`, `cull_under`), and deformers.
 - **Exact CSG & organic sculpting**: Manifold `add`/`cut`/`intersect`, analytic SDF modeling (`sdf_mesh`), `voxel_remesh`, QEM `decimate`, and sculpt brushes/strokes (`sculpt_brush`, `sculpt_stroke`, `mesh_filter`).
 - **3D character pipeline**: All-quad `humanoid_base` / `head_base` / `hand_base` with region tags, `kiln measure` turnaround calibration, `trace_turnaround`, `shape_ring`, surface-extracted garments (`extract`, `shrinkwrap`), hair locks, and high-to-low `bake_from`.
 
@@ -205,9 +205,10 @@ kiln --mcp-http 8080 --root .
 | [`examples/diving_helmet.kiln`](examples/diving_helmet.kiln) | 614 | 22,476 | Vintage Mark V brass & copper diving helmet | Hammered copper, measured `metal_f0("brass")`, `scratches`, seamless `planks` + `cell_uv(wood_grain)` oak plinth |
 | [`examples/torii.kiln`](examples/torii.kiln) | 461 | 5,170 | Japanese Torii gate & Tōrō lantern | Lofted *sori* lintel, CSG 6-window glowing lantern, Tex-Graph vermilion lacquer, SDF boulders |
 | [`examples/airlock.kiln`](examples/airlock.kiln) | 365 | 6,188 | Sci-fi heavy airlock bay | Exact CSG octagonal doorway, chevron blast doors, hex grate, hazard stripes & console |
-| [`examples/temple.kiln`](examples/temple.kiln) | 344 | 6,858 | Classical ruined temple portico | 10-flute Doric columns, triglyph frieze, `bisect` stepped ruin collapse, `smart_stone_wall`, SDF rubble |
+| [`examples/temple.kiln`](examples/temple.kiln) | 349 | 6,812 | Classical ruined temple portico | 10-flute Doric columns, triglyph frieze, `bisect` stepped ruin collapse, `smart_stone_wall`, SDF rubble |
 | [`examples/golem.kiln`](examples/golem.kiln) | 296 | 4,618 | Ancient mossy rune golem | Analytic SDF sculpting, bilateral `mirror(x)`, QEM `decimate`, `smart_moss` & HDR rune glow |
-| [`examples/treasure_chest.kiln`](examples/treasure_chest.kiln) | 147 | 2,444 | Fantasy oak & wrought-iron treasure chest | `planks` + `cell_uv(wood_grain)`, curved straps, gold lock, ruby & hardware fasteners |
+| [`examples/arched_pavilion.kiln`](examples/arched_pavilion.kiln) | 151 | 3,312 | Classical arched garden pavilion | `assemble`/`with` blocks, trailing-block macros, `arc2d`/`arch2d`/`offset2d`, multi-tag `add_tag`/`trim_against`, `frame`/`xform`, `match` |
+| [`examples/treasure_chest.kiln`](examples/treasure_chest.kiln) | 149 | 2,444 | Fantasy oak & wrought-iron treasure chest | `planks` + `cell_uv(wood_grain)`, curved straps, gold lock, ruby & hardware fasteners |
 | [`examples/villager.kiln`](examples/villager.kiln) | 86 | 49,908 | Stylized medieval villager character | All-quad `humanoid_base`, 3D eyes/lips, 5-finger hands, extracted garments & fitted hair |
 | [`examples/pillar.kiln`](examples/pillar.kiln) | 38 | 404 | Mossy brick pillar | Procedural `bricks`, directional `+Y` moss masks, concrete & weathered copper presets |
 | [`examples/flange.kiln`](examples/flange.kiln) | 34 | 1,012 | Mechanical mounting hub | Exact manifold CSG `add` + batched `cut(..., at=[...])`, per-face materials, `hex` pattern |
@@ -273,7 +274,7 @@ Measured on AMD Ryzen 7 7800X3D with `c3c 0.8.6` release build (`--safe=no -O3 -
 | 512px PBR bake + `.glb` + 768px preview: `temple.kiln` | **3.69 s** | — | 4 parts |
 | 1024px PBR bake + PNG `.glb`: `diving_helmet.kiln` | **27.8 s** | — | 22,476 tris, 18 adaptive-filtered 1024px PNG maps (**18.0 MB** `.glb`) |
 | 1024px PBR bake + KTX2 `.glb`: `diving_helmet.kiln` | **38.0 s** | — | 22,476 tris, 18 KTX2 maps w/ 11 mip levels (**12.6 MB** `.glb`, ETC1S color + UASTC normal/ORM) |
-| Progressive MCP `spec` budget | — | — | 14 topics, `85–306` words each (**26.1 KB** total) |
+| Progressive MCP `spec` budget | — | — | 16 topics (`core`, `modeling`, `booleans`, `sculpt`, `selectors`, `curves`, `geo`, `deform`, `materials`, `tex_nodes`, `presets`, `uv`, `trim`, `vfx`, `expressions`, `mcp`) |
 
 <sub>*Note: `sword.kiln` and `crate.kiln` were removed from `examples/` after that benchmark capture.*</sub>
 

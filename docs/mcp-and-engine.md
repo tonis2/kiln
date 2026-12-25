@@ -115,9 +115,11 @@ Manage session transaction history:
 
 ## Progressive `spec` Discovery
 
-Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (or CLI `kiln spec --topic <name>`) on demand. All 14 topics total **26.1 KB** (`85–306` words per topic):
+Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (or CLI `kiln spec --topic <name>`) on demand across **16 topics**:
 
-`core` (default), `modeling`, `booleans` (alias `csg`), `sculpt` (aliases `sdf`, `decimate`), `selectors`, `curves`, `deform`, `materials`, `tex_nodes` (aliases `nodes`, `tex_graph`, `graph`), `presets`, `uv`, `vfx`, `expressions`, `mcp`.
+`core` (default), `modeling`, `booleans` (alias `csg`), `sculpt` (aliases `sdf`, `decimate`), `selectors`, `curves`, `geo` (aliases `scatter`, `points`, `geo_pipe`), `deform`, `materials`, `tex_nodes` (aliases `nodes`, `tex_graph`, `graph`), `presets`, `uv`, `trim` (aliases `trim_sheet`, `trim_sheets`, `vcolor`), `vfx` (aliases `anim`, `animation`), `expressions`, `mcp`.
+
+CLI `kiln inspect` also supports `--compact`, `--severity error|warning|info`, `--contacts cross-group`, and `--print "<expr>"` (evaluate a query like `bounds(wall)` or `face_plane(wall, tag="east_wall")` without re-exporting).
 
 ## Assembly Lint (`collision.c3l`)
 

@@ -63,17 +63,33 @@ enum ExprKind : char
 	FIELD,
 	BLOCK,
 	RECORD,
+	ASSEMBLE,
+	WITH_BLOCK,
+	LAMBDA,
+	MATCH,
 }
 
 <* Discriminant for `Stmt` AST nodes. *>
 enum StmtKind : char
 {
 	ASSIGN,
+	UNPACK_ASSIGN,
 	MATERIAL,
 	ANIM,
 	DEF,
 	IMPORT,
 	EXPR,
+}
+
+<* One pattern arm inside a `MATCH` expression. *>
+struct MatchArm
+{
+	<* Pattern expression id, or `NO_EXPR` when `is_wildcard` is true. *>
+	ExprId pattern;
+	<* Result expression evaluated when this arm matches. *>
+	ExprId body;
+	<* True for a `_` wildcard fallback arm. *>
+	bool is_wildcard;
 }
 
 <* One positional/keyword argument in a `CALL` expression or field entry in a `RECORD` literal. *>
@@ -149,6 +165,8 @@ struct Expr
 			String callee;
 			sz arg_start;
 			sz arg_count;
+			<* Optional trailing `{ ... }` block lambda, or `NO_EXPR` when absent. *>
+			ExprId trailing_block;
 		}
 		<* Payload when `kind == TUPLE` or `kind == LIST`. *>
 		struct elems
@@ -160,6 +178,10 @@ struct Expr
 		struct list_comp
 		{
 			String var_name;
+			<* Start offset in `Program.ident_names` when unpacking >= 2 variables. *>
+			sz var_start;
+			<* Number of unpacked variables (`0` when using single `var_name`). *>
+			sz var_count;
 			ExprId body;
 			ExprId iter;
 			ExprId filter;
@@ -191,6 +213,37 @@ struct Expr
 			sz field_start;
 			sz field_count;
 		}
+		<* Payload when `kind == ASSEMBLE` (all statements stored in `Program.block_stmts`). *>
+		struct assemble
+		{
+			sz stmt_start;
+			sz stmt_count;
+			<* True for `assemble`/`merge { ... }` (always returns mesh); false for `if`/`match`/trailing blocks. *>
+			bool require_mesh;
+		}
+		<* Payload when `kind == WITH_BLOCK` (stage `CALL` ids in `expr_args`, body stmts in `block_stmts`). *>
+		struct with_block
+		{
+			sz stage_start;
+			sz stage_count;
+			sz stmt_start;
+			sz stmt_count;
+		}
+		<* Payload when `kind == LAMBDA` (parameters stored in `Program.params`). *>
+		struct lambda
+		{
+			sz param_start;
+			sz param_count;
+			ExprId body;
+			bool is_trailing_block;
+		}
+		<* Payload when `kind == MATCH` (arms stored in `Program.match_arms`). *>
+		struct match_expr
+		{
+			ExprId subject;
+			sz arm_start;
+			sz arm_count;
+		}
 	}
 }
 
@@ -209,6 +262,13 @@ struct Stmt
 		struct assign
 		{
 			String name;
+			ExprId value;
+		}
+		<* Payload when `kind == UNPACK_ASSIGN` (names stored in `Program.ident_names`). *>
+		struct unpack_assign
+		{
+			sz name_start;
+			sz name_count;
 			ExprId value;
 		}
 		<* Payload when `kind == MATERIAL`. *>
@@ -267,6 +327,10 @@ struct Program
 	List {StmtId} top_stmts;
 	<* Flat backing store for `BLOCK` statement slices. *>
 	List {StmtId} block_stmts;
+	<* Flat backing store for destructuring target name slices. *>
+	List {String} ident_names;
+	<* Flat backing store for `MATCH` arm slices. *>
+	List {MatchArm} match_arms;
 	<* Unescaped string literals owned and freed by `Program.free()`. *>
 	List {String} owned_strings;
 }
@@ -290,6 +354,8 @@ fn void Program.init(&self, Allocator allocator, String source)
 	self.params.init(allocator);
 	self.top_stmts.init(allocator);
 	self.block_stmts.init(allocator);
+	self.ident_names.init(allocator);
+	self.match_arms.init(allocator);
 	self.owned_strings.init(allocator);
 }
 
@@ -303,6 +369,8 @@ fn void Program.free(&self)
 	self.source.free(self.allocator);
 	foreach (&s : self.owned_strings) s.free(self.allocator);
 	self.owned_strings.free();
+	self.match_arms.free();
+	self.ident_names.free();
 	self.block_stmts.free();
 	self.top_stmts.free();
 	self.params.free();
@@ -440,4 +508,36 @@ fn StmtId[] Program.block_stmt_slice(&self, sz start, sz count)
 {
 	if (count == 0) return {};
 	return self.block_stmts.array_view()[start : count];
+}
+
+<*
+ Borrow a slice of destructuring identifier names from `self.ident_names`.
+
+ @param [&inout] self : "Program arena"
+ @param start : "Starting offset in `ident_names`"
+ @param count : "Number of names"
+ @require start >= 0 && count >= 0 && start + count <= self.ident_names.len() : "Ident name slice out of range"
+
+ @return "Borrowed slice invalid after arena growth"
+*>
+fn String[] Program.ident_name_slice(&self, sz start, sz count)
+{
+	if (count == 0) return {};
+	return self.ident_names.array_view()[start : count];
+}
+
+<*
+ Borrow a slice of `MatchArm` entries from `self.match_arms`.
+
+ @param [&inout] self : "Program arena"
+ @param start : "Starting offset in `match_arms`"
+ @param count : "Number of match arms"
+ @require start >= 0 && count >= 0 && start + count <= self.match_arms.len() : "Match arm slice out of range"
+
+ @return "Borrowed slice invalid after arena growth"
+*>
+fn MatchArm[] Program.match_arm_slice(&self, sz start, sz count)
+{
+	if (count == 0) return {};
+	return self.match_arms.array_view()[start : count];
 }

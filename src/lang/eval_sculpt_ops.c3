@@ -410,7 +410,7 @@ fn PolyMesh*? EvalCtx.resolve_mesh_or_part_name(&self, Value* v, sz line, sz col
 }
 
 
-fn Value? EvalCtx.eval_op_tag(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+fn Value? EvalCtx.eval_op_tag_mode(&self, Program* prog, Expr e, Value* target, CallArg[] args, TagOpMode mode)
 {
 	String op_name = e.call.callee;
 	Value name_val;
@@ -438,6 +438,14 @@ fn Value? EvalCtx.eval_op_tag(&self, Program* prog, Expr e, Value* target, CallA
 					self.set_errorf(arg.line, arg.col, "%s() region tag name must be a string", op_name);
 					return EVAL_ERROR~;
 				}
+				foreach (ch : v.str)
+				{
+					if (ch == mesh::REGION_TAG_SEP)
+					{
+						self.set_errorf(arg.line, arg.col, "%s() tag name cannot contain control character 0x1f", op_name);
+						return EVAL_ERROR~;
+					}
+				}
 				name_val.free();
 				name_val = v;
 				v = {};
@@ -454,10 +462,20 @@ fn Value? EvalCtx.eval_op_tag(&self, Program* prog, Expr e, Value* target, CallA
 		return EVAL_ERROR~;
 	}
 
-	mesh::op_set_faces_tag(target.mesh, faces_sel, name_val.str);
+	switch (mode)
+	{
+		case SET:    mesh::op_set_faces_tag(target.mesh, faces_sel, name_val.str);
+		case ADD:    mesh::op_add_faces_tag(target.mesh, faces_sel, name_val.str);
+		case REMOVE: mesh::op_remove_faces_tag(target.mesh, faces_sel, name_val.str);
+	}
 	Value out = *target;
 	*target = {};
 	return out;
+}
+
+fn Value? EvalCtx.eval_op_tag(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	return self.eval_op_tag_mode(prog, e, target, args, SET);
 }
 
 fn Value? EvalCtx.eval_op_extract(&self, Program* prog, Expr e, Value* target, CallArg[] args)
@@ -1979,7 +1997,7 @@ fn FaceSelector? EvalCtx.resolve_flex_face_selector_value(
 	if (v.kind == FACE_SELECTOR) return *v.face_sel;
 	if (v.kind == STRING)
 	{
-		if (mesh_ctx != null && v.str.len > 0 && mesh_ctx.find_region(v.str) != 0)
+		if (mesh_ctx != null && v.str.len > 0 && mesh_ctx.has_region_tag(v.str))
 		{
 			if (try fs = mesh::make_tag_selector(v.str)) return fs;
 		}

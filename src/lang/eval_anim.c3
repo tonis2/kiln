@@ -631,6 +631,11 @@ fn mesh::AnimDef? EvalCtx.eval_anim_block(&self, Program* prog, Expr block_expr,
 				}
 				Value v = self.eval_expr(prog, st.assign.value)!;
 				var_map_set(self.ev.scopes.get_ref(scope_idx), st.assign.name, v);
+			case UNPACK_ASSIGN:
+				String[] names = prog.ident_name_slice(st.unpack_assign.name_start, st.unpack_assign.name_count);
+				Value v = self.eval_expr(prog, st.unpack_assign.value)!;
+				defer v.free();
+				self.unpack_into_scope(self.ev.scopes.get_ref(scope_idx), names, &v, st.line, st.col)!;
 			case EXPR:
 				Value v = self.eval_expr(prog, st.expr.value)!;
 				v.free();
@@ -2374,6 +2379,7 @@ fn void value_adopt_implicit_clip(Value* v, String clip_name) @local
 		case BOUNDARY_EDGE_SEL:
 		case ANIM_DEF:
 		case TRIM_SHEET:
+		case LAMBDA:
 			break;
 	}
 }

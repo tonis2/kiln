@@ -64,6 +64,18 @@ enum ValueKind : char
 	CAMERA,
 	SOCKET,
 	TRIM_SHEET,
+	LAMBDA,
+}
+
+struct LambdaValue @private
+{
+	sz prog_idx;             // index into `Evaluator.retained_programs`, or -1 for ephemeral `--print`
+	Program* ephemeral_prog; // non-null only when `prog_idx < 0`
+	sz param_start;
+	sz param_count;
+	ExprId body;
+	bool is_trailing_block;
+	VarMap captures;         // owned lexical snapshot of enclosing local scopes
 }
 
 <* One named entry inside a `RECORD` runtime value. *>
@@ -148,6 +160,8 @@ struct Value
 		mesh::SceneSocket* socket;
 		<* Owned trim-sheet definition when `kind == TRIM_SHEET`. *>
 		mesh::TrimSheet* trim_sheet;
+		<* Owned closure value when `kind == LAMBDA`. *>
+		LambdaValue* lambda;
 	}
 }
 
@@ -255,6 +269,7 @@ struct EvalCtx @private
 	Evaluator* ev;
 	EvalResult* res;
 	List {CheckpointUndo} cp_undos;
+	sz cur_prog_idx;
 }
 
 // --- Owned string helpers ---
@@ -520,6 +535,15 @@ fn Value val_trim_sheet(mesh::TrimSheet sheet, Allocator allocator) @private
 	};
 }
 
+fn Value val_lambda(LambdaValue* lam, Allocator allocator) @private
+{
+	return {
+		.kind = LAMBDA,
+		.allocator = allocator,
+		.lambda = lam,
+	};
+}
+
 fn Value val_trim_region_record(mesh::TrimSheet* sheet, mesh::TrimRegion r, Allocator allocator) @private
 {
 	String kind_str;
@@ -679,6 +703,12 @@ fn void Value.free(&self)
 				self.trim_sheet.free();
 				alloc::free(self.allocator, self.trim_sheet);
 			}
+		case LAMBDA:
+			if (self.lambda != null)
+			{
+				var_map_free(&self.lambda.captures);
+				alloc::free(self.allocator, self.lambda);
+			}
 	}
 	*self = {};
 }
@@ -759,6 +789,16 @@ fn Value Value.clone(&self, Allocator allocator)
 			return val_socket(self.socket.clone(allocator), allocator);
 		case TRIM_SHEET:
 			return val_trim_sheet(self.trim_sheet.clone(allocator), allocator);
+		case LAMBDA:
+			LambdaValue* copy = alloc::new(allocator, LambdaValue);
+			copy.prog_idx = self.lambda.prog_idx;
+			copy.ephemeral_prog = self.lambda.ephemeral_prog;
+			copy.param_start = self.lambda.param_start;
+			copy.param_count = self.lambda.param_count;
+			copy.body = self.lambda.body;
+			copy.is_trailing_block = self.lambda.is_trailing_block;
+			copy.captures = var_map_clone(&self.lambda.captures, allocator);
+			return val_lambda(copy, allocator);
 	}
 }
 
@@ -786,6 +826,7 @@ fn bool value_is_truthy(Value* v) @local
 		case CAMERA:            return true;
 		case SOCKET:            return true;
 		case TRIM_SHEET:        return true;
+		case LAMBDA:            return true;
 	}
 }
 
@@ -1057,6 +1098,18 @@ fn bool value_equals(Value* a, Value* b) @local
 				}
 			}
 			return true;
+		case LAMBDA:
+			if (a.lambda == null || b.lambda == null) return a.lambda == b.lambda;
+			LambdaValue* la = a.lambda;
+			LambdaValue* lb = b.lambda;
+			return la.prog_idx == lb.prog_idx
+				&& la.ephemeral_prog == lb.ephemeral_prog
+				&& la.param_start == lb.param_start
+				&& la.param_count == lb.param_count
+				&& la.body == lb.body
+				&& la.is_trailing_block == lb.is_trailing_block
+				&& la.captures.len() == 0
+				&& lb.captures.len() == 0;
 	}
 }
 
@@ -1273,23 +1326,68 @@ fn void? ev_restore_checkpoint(Evaluator* ev, String tag) @local
 	ev_restore_snapshot(ev, cp.clone(ev.allocator));
 }
 
+fn bool value_references_program(Value* v, sz prog_idx) @local
+{
+	switch (v.kind)
+	{
+		case LAMBDA:
+			if (v.lambda == null) return false;
+			if (v.lambda.prog_idx == prog_idx) return true;
+			bool found = false;
+			v.lambda.captures.@each_entry(; entry)
+			{
+				if (value_references_program(&entry.value, prog_idx)) found = true;
+			};
+			return found;
+		case LIST:
+		case TUPLE:
+			if (v.elems == null) return false;
+			foreach (&el : *v.elems)
+			{
+				if (value_references_program(el, prog_idx)) return true;
+			}
+			return false;
+		case RECORD:
+			if (v.fields == null) return false;
+			foreach (&f : *v.fields)
+			{
+				if (value_references_program(&f.val, prog_idx)) return true;
+			}
+			return false;
+		default:
+			return false;
+	}
+}
+
 fn bool ev_program_referenced_by_checkpoints(Evaluator* ev, sz prog_idx) @local
 {
+	bool found = false;
 	ev.checkpoints.@each_entry(; entry)
 	{
 		entry.value.macros.@each_entry(; m_entry)
 		{
-			if (m_entry.value.prog_idx == prog_idx) return true;
+			if (m_entry.value.prog_idx == prog_idx) found = true;
 		};
+		if (!found)
+		{
+			entry.value.vars.@each_entry(; v_entry)
+			{
+				if (value_references_program(&v_entry.value, prog_idx)) found = true;
+			};
+		}
 	};
-	return false;
+	return found;
 }
 
-fn bool prog_has_def(Program* prog) @local
+fn bool prog_needs_retention(Program* prog) @local
 {
 	foreach (sid : prog.top_stmts)
 	{
 		if (prog.stmt(sid).kind == DEF) return true;
+	}
+	foreach (&e : prog.exprs)
+	{
+		if (e.kind == LAMBDA) return true;
 	}
 	return false;
 }
@@ -1552,7 +1650,7 @@ fn EvalResult Evaluator.eval(&self, String code)
 	}
 
 	Program prog = parsed;
-	bool has_def = prog_has_def(&prog);
+	bool keep_prog = prog_needs_retention(&prog);
 
 	EvalSnapshot pre_state = ev_capture_snapshot(self);
 	sz prog_idx = self.retained_programs.len();
@@ -1562,7 +1660,7 @@ fn EvalResult Evaluator.eval(&self, String code)
 	foreach (&s : self.eval_popped_undos) s.free();
 	self.eval_popped_undos.clear();
 
-	EvalCtx ctx = { .ev = self, .res = &res };
+	EvalCtx ctx = { .ev = self, .res = &res, .cur_prog_idx = prog_idx };
 	ctx.cp_undos.init(self.allocator);
 	bool failed = false;
 	sz stmt_count = self.retained_programs[prog_idx].top_stmts.len();
@@ -1633,7 +1731,7 @@ fn EvalResult Evaluator.eval(&self, String code)
 	foreach (&s : self.eval_popped_undos) s.free();
 	self.eval_popped_undos.clear();
 
-	if (!has_def && self.retained_programs.len() == prog_idx + 1)
+	if (!keep_prog && self.retained_programs.len() == prog_idx + 1)
 	{
 		Program done = self.retained_programs.pop()!!;
 		done.free();
@@ -1722,6 +1820,8 @@ fn void format_value_readable(Value* v, Evaluator* ev, DString* out, int depth =
 		case INSTANCES:
 			sz count = v.inst_set != null ? v.inst_set.transforms.len() : 0;
 			out.appendf("<instances count=%d>", count);
+		case LAMBDA:
+			out.append_string("<lambda>");
 		default:
 			out.appendf("<%s>", v.kind);
 	}
@@ -1766,7 +1866,7 @@ fn String? Evaluator.eval_expr_to_string(&self, String expr_src, Allocator alloc
 	res.init(self.allocator);
 	defer res.free();
 
-	EvalCtx ctx = { .ev = self, .res = &res };
+	EvalCtx ctx = { .ev = self, .res = &res, .cur_prog_idx = -1 };
 	ctx.cp_undos.init(self.allocator);
 	defer ctx.cp_undos.free();
 
@@ -1925,8 +2025,201 @@ fn void EvalCtx.apply_mesh_scene_defaults(&self, PolyMesh* mesh, bool smooth_set
 	}
 }
 
+fn void? EvalCtx.bind_top_level(&self, String name, Value* val, sz line, sz col)
+{
+	if (val.kind == MESH)
+	{
+		// `_`-prefixed meshes stay temporary script variables, excluded from the scene.
+		if (name.len > 0 && name[0] == '_')
+		{
+			Value moved = *val;
+			*val = {};
+			var_map_set(&self.ev.vars, name, moved);
+			return;
+		}
+
+		PolyMesh mesh = *val.mesh;
+		alloc::free(val.allocator, val.mesh);
+		bool smooth_set = val.smooth_set;
+		bool pivot_set = val.pivot_set;
+		Allocator bs_alloc = val.allocator;
+		BakeSourceAttachment* bake_src = val.bake_src;
+		*val = {};
+		defer catch mesh.free();
+		defer catch
+		{
+			if (bake_src != null)
+			{
+				bake_src.high.free();
+				alloc::free(bs_alloc, bake_src);
+			}
+		}
+
+		bool is_empty = (mesh.verts.len() == 0 || mesh.faces.len() == 0);
+		self.apply_mesh_scene_defaults(&mesh, smooth_set, pivot_set);
+
+		if (!is_empty)
+		{
+			self.check_part_warnings(name, &mesh);
+			self.check_mesh_anim_pivot_warning(name, &mesh, pivot_set);
+		}
+		var_map_remove(&self.ev.vars, name);
+		self.ev.scene.set_part(name, mesh);
+		mesh = {}; // ownership moved into `self.ev.scene`
+		if (bake_src != null)
+		{
+			if (catch self.ev.scene.set_part_bake_source(
+				name,
+				bake_src.high,
+				bake_src.distance,
+				bake_src.cage_offset,
+				bake_src.match_tags,
+				bake_src.bake_normal,
+				bake_src.bake_ao,
+				bake_src.bake_curvature,
+				bake_src.bake_height))
+			{
+				self.set_error(line, col, "bake_from() failed: invalid bake transfer parameters");
+				return EVAL_ERROR~;
+			}
+			alloc::free(bs_alloc, bake_src);
+			bake_src = null;
+		}
+		result_add_modified_part(self.res, name);
+		return;
+	}
+
+	if (val.kind == GROUP)
+	{
+		if (name.len > 0 && name[0] == '_')
+		{
+			Value moved = *val;
+			*val = {};
+			var_map_set(&self.ev.vars, name, moved);
+			return;
+		}
+
+		SceneGroup grp = *val.group;
+		alloc::free(val.allocator, val.group);
+		*val = {};
+		var_map_remove(&self.ev.vars, name);
+		self.ev.scene.set_group(name, grp);
+		result_add_modified_part(self.res, name);
+		return;
+	}
+
+	if (val.kind == INSTANCES)
+	{
+		if (name.len > 0 && name[0] == '_')
+		{
+			Value moved = *val;
+			*val = {};
+			var_map_set(&self.ev.vars, name, moved);
+			return;
+		}
+
+		SceneInstanceSet inst = *val.inst_set;
+		alloc::free(val.allocator, val.inst_set);
+		*val = {};
+		var_map_remove(&self.ev.vars, name);
+		self.ev.scene.set_instance_set(name, inst);
+		result_add_modified_part(self.res, name);
+		return;
+	}
+
+	if (val.kind == LIGHT)
+	{
+		if (name.len > 0 && name[0] == '_')
+		{
+			Value moved = *val;
+			*val = {};
+			var_map_set(&self.ev.vars, name, moved);
+			return;
+		}
+
+		mesh::SceneLight light = *val.light;
+		alloc::free(val.allocator, val.light);
+		*val = {};
+		var_map_remove(&self.ev.vars, name);
+		self.ev.scene.set_light(name, light);
+		result_add_modified_part(self.res, name);
+		return;
+	}
+
+	if (val.kind == CAMERA)
+	{
+		if (name.len > 0 && name[0] == '_')
+		{
+			Value moved = *val;
+			*val = {};
+			var_map_set(&self.ev.vars, name, moved);
+			return;
+		}
+
+		mesh::SceneCamera cam = *val.camera;
+		alloc::free(val.allocator, val.camera);
+		*val = {};
+		var_map_remove(&self.ev.vars, name);
+		self.ev.scene.set_camera(name, cam);
+		result_add_modified_part(self.res, name);
+		return;
+	}
+
+	if (val.kind == SOCKET)
+	{
+		if (name.len > 0 && name[0] == '_')
+		{
+			Value moved = *val;
+			*val = {};
+			var_map_set(&self.ev.vars, name, moved);
+			return;
+		}
+
+		mesh::SceneSocket sock = *val.socket;
+		alloc::free(val.allocator, val.socket);
+		*val = {};
+		var_map_remove(&self.ev.vars, name);
+		self.ev.scene.set_socket(name, sock);
+		result_add_modified_part(self.res, name);
+		return;
+	}
+
+	Value moved = *val;
+	*val = {};
+	var_map_set(&self.ev.vars, name, moved);
+}
+
+fn void? EvalCtx.check_unpack_seq(&self, Value* val, sz expected_len, sz line, sz col)
+{
+	if (val.kind != TUPLE && val.kind != LIST)
+	{
+		self.set_errorf(line, col, "Cannot unpack non-sequence value (expected tuple or list of length %d)", expected_len);
+		return EVAL_ERROR~;
+	}
+	sz actual = val.elems != null ? val.elems.len() : 0;
+	if (actual != expected_len)
+	{
+		self.set_errorf(line, col, "Cannot unpack sequence of length %d into %d variables", actual, expected_len);
+		return EVAL_ERROR~;
+	}
+}
+
+fn void? EvalCtx.unpack_into_scope(&self, VarMap* scope, String[] names, Value* val, sz line, sz col)
+{
+	self.check_unpack_seq(val, names.len, line, col)!;
+	foreach (i, name : names)
+	{
+		if (name == "_") continue;
+		var_map_set(scope, name, val.elems.get_ref(i).clone(self.ev.allocator));
+	}
+}
+
 fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 {
+	sz prev_prog_idx = self.cur_prog_idx;
+	self.cur_prog_idx = prog_idx;
+	defer self.cur_prog_idx = prev_prog_idx;
+
 	Program* prog = self.ev.retained_programs.get_ref(prog_idx);
 	Stmt stmt = *prog.stmt(sid);
 
@@ -1956,173 +2249,21 @@ fn void? EvalCtx.eval_stmt(&self, sz prog_idx, StmtId sid)
 		case ASSIGN:
 			Value val = self.eval_expr(prog, stmt.assign.value)!;
 			defer val.free();
+			self.bind_top_level(stmt.assign.name, &val, stmt.line, stmt.col)!;
+			return;
 
-			if (val.kind == MESH)
+		case UNPACK_ASSIGN:
+			String[] names = prog.ident_name_slice(stmt.unpack_assign.name_start, stmt.unpack_assign.name_count);
+			Value val = self.eval_expr(prog, stmt.unpack_assign.value)!;
+			defer val.free();
+			self.check_unpack_seq(&val, names.len, stmt.line, stmt.col)!;
+			foreach (i, name : names)
 			{
-				String name = stmt.assign.name;
-				// `_`-prefixed meshes stay temporary script variables, excluded from the scene.
-				if (name.len > 0 && name[0] == '_')
-				{
-					Value moved = val;
-					val = {};
-					var_map_set(&self.ev.vars, name, moved);
-					return;
-				}
-
-				PolyMesh mesh = *val.mesh;
-				alloc::free(val.allocator, val.mesh);
-				bool smooth_set = val.smooth_set;
-				bool pivot_set = val.pivot_set;
-				Allocator bs_alloc = val.allocator;
-				BakeSourceAttachment* bake_src = val.bake_src;
-				val = {};
-				defer catch mesh.free();
-				defer catch
-				{
-					if (bake_src != null)
-					{
-						bake_src.high.free();
-						alloc::free(bs_alloc, bake_src);
-					}
-				}
-
-				bool is_empty = (mesh.verts.len() == 0 || mesh.faces.len() == 0);
-				self.apply_mesh_scene_defaults(&mesh, smooth_set, pivot_set);
-
-				if (!is_empty)
-				{
-					self.check_part_warnings(name, &mesh);
-					self.check_mesh_anim_pivot_warning(name, &mesh, pivot_set);
-				}
-				var_map_remove(&self.ev.vars, name);
-				self.ev.scene.set_part(name, mesh);
-				mesh = {}; // ownership moved into `self.ev.scene`
-				if (bake_src != null)
-				{
-					if (catch self.ev.scene.set_part_bake_source(
-						name,
-						bake_src.high,
-						bake_src.distance,
-						bake_src.cage_offset,
-						bake_src.match_tags,
-						bake_src.bake_normal,
-						bake_src.bake_ao,
-						bake_src.bake_curvature,
-						bake_src.bake_height))
-					{
-						self.set_error(stmt.line, stmt.col, "bake_from() failed: invalid bake transfer parameters");
-						return EVAL_ERROR~;
-					}
-					alloc::free(bs_alloc, bake_src);
-					bake_src = null;
-				}
-				result_add_modified_part(self.res, name);
-				return;
+				if (name == "_") continue;
+				Value item = val.elems.get_ref(i).clone(self.ev.allocator);
+				defer item.free();
+				self.bind_top_level(name, &item, stmt.line, stmt.col)!;
 			}
-
-			if (val.kind == GROUP)
-			{
-				String name = stmt.assign.name;
-				if (name.len > 0 && name[0] == '_')
-				{
-					Value moved = val;
-					val = {};
-					var_map_set(&self.ev.vars, name, moved);
-					return;
-				}
-
-				SceneGroup grp = *val.group;
-				alloc::free(val.allocator, val.group);
-				val = {};
-				var_map_remove(&self.ev.vars, name);
-				self.ev.scene.set_group(name, grp);
-				result_add_modified_part(self.res, name);
-				return;
-			}
-
-			if (val.kind == INSTANCES)
-			{
-				String name = stmt.assign.name;
-				if (name.len > 0 && name[0] == '_')
-				{
-					Value moved = val;
-					val = {};
-					var_map_set(&self.ev.vars, name, moved);
-					return;
-				}
-
-				SceneInstanceSet inst = *val.inst_set;
-				alloc::free(val.allocator, val.inst_set);
-				val = {};
-				var_map_remove(&self.ev.vars, name);
-				self.ev.scene.set_instance_set(name, inst);
-				result_add_modified_part(self.res, name);
-				return;
-			}
-
-			if (val.kind == LIGHT)
-			{
-				String name = stmt.assign.name;
-				if (name.len > 0 && name[0] == '_')
-				{
-					Value moved = val;
-					val = {};
-					var_map_set(&self.ev.vars, name, moved);
-					return;
-				}
-
-				mesh::SceneLight light = *val.light;
-				alloc::free(val.allocator, val.light);
-				val = {};
-				var_map_remove(&self.ev.vars, name);
-				self.ev.scene.set_light(name, light);
-				result_add_modified_part(self.res, name);
-				return;
-			}
-
-			if (val.kind == CAMERA)
-			{
-				String name = stmt.assign.name;
-				if (name.len > 0 && name[0] == '_')
-				{
-					Value moved = val;
-					val = {};
-					var_map_set(&self.ev.vars, name, moved);
-					return;
-				}
-
-				mesh::SceneCamera cam = *val.camera;
-				alloc::free(val.allocator, val.camera);
-				val = {};
-				var_map_remove(&self.ev.vars, name);
-				self.ev.scene.set_camera(name, cam);
-				result_add_modified_part(self.res, name);
-				return;
-			}
-
-			if (val.kind == SOCKET)
-			{
-				String name = stmt.assign.name;
-				if (name.len > 0 && name[0] == '_')
-				{
-					Value moved = val;
-					val = {};
-					var_map_set(&self.ev.vars, name, moved);
-					return;
-				}
-
-				mesh::SceneSocket sock = *val.socket;
-				alloc::free(val.allocator, val.socket);
-				val = {};
-				var_map_remove(&self.ev.vars, name);
-				self.ev.scene.set_socket(name, sock);
-				result_add_modified_part(self.res, name);
-				return;
-			}
-
-			Value moved = val;
-			val = {};
-			var_map_set(&self.ev.vars, stmt.assign.name, moved);
 			return;
 
 		case EXPR:
@@ -2240,18 +2381,22 @@ fn Value? EvalCtx.eval_expr(&self, Program* prog, ExprId eid)
 			Value cond = self.eval_expr(prog, e.ternary.cond)!;
 			bool truth = value_is_truthy(&cond);
 			cond.free();
+			if (!truth && e.ternary.else_expr == NO_EXPR) return val_none();
 			return self.eval_expr(prog, truth ? e.ternary.then_expr : e.ternary.else_expr);
 
 		case PIPE:
 			Value lhs = self.eval_expr(prog, e.pipe.left)!;
 			defer lhs.free();
 			Expr rhs = *prog.expr(e.pipe.right);
-			if (rhs.kind != CALL)
+			if (rhs.kind == CALL) return self.eval_call(prog, rhs, &lhs);
+			Value rhs_val = self.eval_expr(prog, e.pipe.right)!;
+			defer rhs_val.free();
+			if (rhs_val.kind == LAMBDA)
 			{
-				self.set_error(e.line, e.col, "Right side of '|' must be a function call");
-				return EVAL_ERROR~;
+				return self.eval_lambda_call(prog, e, rhs_val.lambda, {}, NO_EXPR, &lhs);
 			}
-			return self.eval_call(prog, rhs, &lhs);
+			self.set_error(e.line, e.col, "Right side of '|' must be a function call");
+			return EVAL_ERROR~;
 
 		case CALL:
 			return self.eval_call(prog, e, null);
@@ -2293,7 +2438,212 @@ fn Value? EvalCtx.eval_expr(&self, Program* prog, ExprId eid)
 				});
 			}
 			return out;
+
+		case ASSEMBLE:
+			return self.eval_collector_block(
+				prog,
+				e.assemble.stmt_start,
+				e.assemble.stmt_count,
+				e.line,
+				e.col,
+				require_mesh_result: e.assemble.require_mesh,
+				merge_single_list: e.assemble.require_mesh
+			);
+
+		case WITH_BLOCK:
+			Value val = self.eval_collector_block(
+				prog,
+				e.with_block.stmt_start,
+				e.with_block.stmt_count,
+				e.line,
+				e.col,
+				require_mesh_result: false,
+				merge_single_list: true
+			)!;
+			defer val.free();
+			if (val.kind == NONE)
+			{
+				PolyMesh empty_m;
+				empty_m.init(self.ev.allocator);
+				val = val_mesh(empty_m, self.ev.allocator);
+			}
+			ExprId[] stages = prog.expr_arg_slice(e.with_block.stage_start, e.with_block.stage_count);
+			foreach (stage_id : stages)
+			{
+				Expr stage = *prog.expr(stage_id);
+				Value next = self.eval_call(prog, stage, &val)!;
+				val.free();
+				val = next;
+			}
+			Value out = val;
+			val = {};
+			return out;
+
+		case LAMBDA:
+			LambdaValue* lam = alloc::new(self.ev.allocator, LambdaValue);
+			lam.prog_idx = self.cur_prog_idx;
+			lam.ephemeral_prog = self.cur_prog_idx < 0 ? prog : null;
+			lam.param_start = e.lambda.param_start;
+			lam.param_count = e.lambda.param_count;
+			lam.body = e.lambda.body;
+			lam.is_trailing_block = e.lambda.is_trailing_block;
+			lam.captures.init(self.ev.allocator);
+			for (sz i = self.ev.scope_base; i < self.ev.scopes.len(); i++)
+			{
+				self.ev.scopes.get_ref(i).@each_entry(; entry)
+				{
+					var_map_set(&lam.captures, entry.key, entry.value.clone(self.ev.allocator));
+				};
+			}
+			return val_lambda(lam, self.ev.allocator);
+
+		case MATCH:
+			Value subject = self.eval_expr(prog, e.match_expr.subject)!;
+			defer subject.free();
+			MatchArm[] arms = prog.match_arm_slice(e.match_expr.arm_start, e.match_expr.arm_count);
+			foreach (arm : arms)
+			{
+				if (arm.is_wildcard) return self.eval_expr(prog, arm.body);
+				Value pat = self.eval_expr(prog, arm.pattern)!;
+				bool eq = value_equals(&subject, &pat);
+				pat.free();
+				if (eq) return self.eval_expr(prog, arm.body);
+			}
+			self.set_error(e.line, e.col, "No matching arm in 'match' expression");
+			return EVAL_ERROR~;
 	}
+}
+
+fn Value? EvalCtx.merge_collected_values(&self, Value[] items, sz line, sz col) => @pool()
+{
+	List {PolyMesh} collected;
+	collected.init(self.ev.allocator);
+	defer
+	{
+		foreach (&m : collected) m.free();
+		collected.free();
+	}
+
+	bool first_smooth = false;
+	bool first_pivot = false;
+	bool have_first = false;
+	bool have_non_empty = false;
+
+	foreach (&v : items)
+	{
+		if (v.kind == NONE) continue;
+		self.collect_merge_meshes(v, &collected, &first_smooth, &first_pivot, &have_first, &have_non_empty, line, col)!;
+	}
+
+	foreach (&m : collected)
+	{
+		if (m.has_animations())
+		{
+			self.warn_dropped_mesh_anims();
+			break;
+		}
+	}
+
+	List {PolyMesh} non_empty;
+	non_empty.tinit(collected.len());
+	foreach (&m : collected)
+	{
+		if (!m.is_empty()) non_empty.push(*m);
+	}
+
+	PolyMesh[] merge_inputs = non_empty.len() > 0 ? non_empty.array_view() : collected.array_view();
+	PolyMesh merged = mesh::op_merge(merge_inputs, self.ev.allocator);
+	clear_mesh_anims(&merged);
+	if (merge_inputs.len > 0)
+	{
+		merged.collider = merge_inputs[0].collider;
+		if (!merge_inputs[0].extras.is_empty()) merged.extras.merge_from(&merge_inputs[0].extras);
+	}
+	return val_mesh(merged, self.ev.allocator, first_smooth, first_pivot);
+}
+
+fn Value? EvalCtx.eval_collector_block(
+	&self,
+	Program* prog,
+	sz stmt_start,
+	sz stmt_count,
+	sz line,
+	sz col,
+	bool require_mesh_result,
+	bool merge_single_list)
+{
+	self.push_scope();
+	defer self.pop_scope();
+	sz scope_idx = self.ev.scopes.len() - 1;
+
+	List {Value} collected;
+	collected.init(self.ev.allocator);
+	defer
+	{
+		foreach (&cv : collected) cv.free();
+		collected.free();
+	}
+
+	StmtId[] stmts = prog.block_stmt_slice(stmt_start, stmt_count);
+	foreach (idx, sid : stmts)
+	{
+		Stmt st = *prog.stmt(sid);
+		switch (st.kind)
+		{
+			case ASSIGN:
+				Value v = self.eval_expr(prog, st.assign.value)!;
+				if (idx + 1 == stmts.len && collected.len() == 0 && st.assign.name == "out")
+				{
+					if (v.kind != NONE) { collected.push(v); } else { v.free(); }
+				}
+				else
+				{
+					var_map_set(self.ev.scopes.get_ref(scope_idx), st.assign.name, v);
+				}
+			case UNPACK_ASSIGN:
+				String[] names = prog.ident_name_slice(st.unpack_assign.name_start, st.unpack_assign.name_count);
+				Value v = self.eval_expr(prog, st.unpack_assign.value)!;
+				defer v.free();
+				self.unpack_into_scope(self.ev.scopes.get_ref(scope_idx), names, &v, st.line, st.col)!;
+			case EXPR:
+				Value v = self.eval_expr(prog, st.expr.value)!;
+				if (v.kind == NONE)
+				{
+					v.free();
+				}
+				else
+				{
+					collected.push(v);
+				}
+			default:
+				self.set_error(st.line, st.col, "Unsupported statement inside block expression");
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (collected.len() == 0)
+	{
+		if (!require_mesh_result) return val_none();
+		PolyMesh empty_m;
+		empty_m.init(self.ev.allocator);
+		return val_mesh(empty_m, self.ev.allocator);
+	}
+
+	if (collected.len() == 1)
+	{
+		Value* only = collected.get_ref(0);
+		bool return_direct = (only.kind == MESH)
+			|| (!require_mesh_result && (only.kind != LIST && only.kind != TUPLE))
+			|| (!merge_single_list);
+		if (return_direct)
+		{
+			Value out = *only;
+			*only = {};
+			return out;
+		}
+	}
+
+	return self.merge_collected_values(collected.array_view(), line, col);
 }
 
 fn Value? EvalCtx.eval_block(&self, Program* prog, Expr e)
@@ -2311,6 +2661,11 @@ fn Value? EvalCtx.eval_block(&self, Program* prog, Expr e)
 			case ASSIGN:
 				Value v = self.eval_expr(prog, st.assign.value)!;
 				var_map_set(self.ev.scopes.get_ref(scope_idx), st.assign.name, v);
+			case UNPACK_ASSIGN:
+				String[] names = prog.ident_name_slice(st.unpack_assign.name_start, st.unpack_assign.name_count);
+				Value v = self.eval_expr(prog, st.unpack_assign.value)!;
+				defer v.free();
+				self.unpack_into_scope(self.ev.scopes.get_ref(scope_idx), names, &v, st.line, st.col)!;
 			case EXPR:
 				Value v = self.eval_expr(prog, st.expr.value)!;
 				v.free();
@@ -2370,6 +2725,53 @@ fn Value? EvalCtx.eval_face_sel_binary(&self, Value* lhs, Value* rhs, BinaryOp o
 	return val_face_sel(res, self.ev.allocator);
 }
 
+fn bool is_numeric_tuple(Value* v) @local
+{
+	if (v.kind != TUPLE || v.elems == null || v.elems.len() == 0) return false;
+	foreach (&el : *v.elems)
+	{
+		if (el.kind != NUMBER) return false;
+	}
+	return true;
+}
+
+fn Value? EvalCtx.eval_tuple_arith(&self, Value* lhs, Value* rhs, BinaryOp op, sz line, sz col)
+{
+	bool lt = is_numeric_tuple(lhs);
+	bool rt = is_numeric_tuple(rhs);
+	sz n = lt ? lhs.elems.len() : rhs.elems.len();
+	if (lt && rt && rhs.elems.len() != n)
+	{
+		self.set_errorf(line, col, "Tuple arithmetic requires equal lengths (got %d and %d)", lhs.elems.len(), rhs.elems.len());
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_seq(TUPLE, self.ev.allocator, n);
+	defer catch out.free();
+	for (sz i = 0; i < n; i++)
+	{
+		double a = lt ? lhs.elems.get_ref(i).num : lhs.num;
+		double b = rt ? rhs.elems.get_ref(i).num : rhs.num;
+		double r = 0.0;
+		switch (op)
+		{
+			case ADD: r = a + b;
+			case SUB: r = a - b;
+			case MUL: r = a * b;
+			case DIV:
+				if (b == 0.0)
+				{
+					self.set_error(line, col, "Division by zero");
+					return EVAL_ERROR~;
+				}
+				r = a / b;
+			default: unreachable();
+		}
+		out.elems.push(self.checked_num(r, line, col)!);
+	}
+	return out;
+}
+
 fn Value? EvalCtx.eval_unary(&self, Program* prog, Expr e)
 {
 	Value v = self.eval_expr(prog, e.unary.operand)!;
@@ -2378,12 +2780,16 @@ fn Value? EvalCtx.eval_unary(&self, Program* prog, Expr e)
 	switch (e.unary.op)
 	{
 		case NEG:
-			if (v.kind != NUMBER)
+			if (v.kind == NUMBER) return self.checked_num(-v.num, e.line, e.col);
+			if (is_numeric_tuple(&v))
 			{
-				self.set_error(e.line, e.col, "Unary '-' requires a number");
-				return EVAL_ERROR~;
+				Value out = val_seq(TUPLE, self.ev.allocator, v.elems.len());
+				defer catch out.free();
+				foreach (&el : *v.elems) out.elems.push(self.checked_num(-el.num, e.line, e.col)!);
+				return out;
 			}
-			return self.checked_num(-v.num, e.line, e.col);
+			self.set_error(e.line, e.col, "Unary '-' requires a number or numeric tuple");
+			return EVAL_ERROR~;
 		case NOT:
 			if (v.kind == FACE_SELECTOR)
 			{
@@ -2465,12 +2871,22 @@ fn Value? EvalCtx.eval_binary(&self, Program* prog, Expr e)
 				foreach (&el : *rhs.elems) out.elems.push(el.clone(self.ev.allocator));
 				return out;
 			}
+			if (lhs.kind == MESH && rhs.kind == MESH)
+			{
+				Value[2] pair = { lhs, rhs };
+				return self.merge_collected_values(pair[..], e.line, e.col);
+			}
+			if ((is_numeric_tuple(&lhs) && (is_numeric_tuple(&rhs) || rhs.kind == NUMBER))
+				|| (lhs.kind == NUMBER && is_numeric_tuple(&rhs)))
+			{
+				return self.eval_tuple_arith(&lhs, &rhs, ADD, e.line, e.col);
+			}
 			if (lhs.kind == ANIM_DEF && rhs.kind == ANIM_DEF)
 			{
 				Value*[2] pair = { &lhs, &rhs };
 				return self.combine_anim_values(pair[..], e.line, e.col, "+");
 			}
-			self.set_error(e.line, e.col, "'+' requires two numbers, two strings, two lists, two animations, or face selectors");
+			self.set_error(e.line, e.col, "'+' requires two numbers, numeric tuples, two strings, two lists, two meshes, two animations, or face selectors");
 			return EVAL_ERROR~;
 
 		case SUB:
@@ -2478,25 +2894,40 @@ fn Value? EvalCtx.eval_binary(&self, Program* prog, Expr e)
 			{
 				return self.eval_face_sel_binary(&lhs, &rhs, SUB, e.line, e.col);
 			}
+			if ((is_numeric_tuple(&lhs) && (is_numeric_tuple(&rhs) || rhs.kind == NUMBER))
+				|| (lhs.kind == NUMBER && is_numeric_tuple(&rhs)))
+			{
+				return self.eval_tuple_arith(&lhs, &rhs, SUB, e.line, e.col);
+			}
 			if (lhs.kind != NUMBER || rhs.kind != NUMBER)
 			{
-				self.set_error(e.line, e.col, "'-' requires two numbers or face selectors");
+				self.set_error(e.line, e.col, "'-' requires two numbers, numeric tuples, or face selectors");
 				return EVAL_ERROR~;
 			}
 			return self.checked_num(lhs.num - rhs.num, e.line, e.col);
 
 		case MUL:
+			if ((is_numeric_tuple(&lhs) && (is_numeric_tuple(&rhs) || rhs.kind == NUMBER))
+				|| (lhs.kind == NUMBER && is_numeric_tuple(&rhs)))
+			{
+				return self.eval_tuple_arith(&lhs, &rhs, MUL, e.line, e.col);
+			}
 			if (lhs.kind != NUMBER || rhs.kind != NUMBER)
 			{
-				self.set_error(e.line, e.col, "'*' requires two numbers");
+				self.set_error(e.line, e.col, "'*' requires two numbers or numeric tuples");
 				return EVAL_ERROR~;
 			}
 			return self.checked_num(lhs.num * rhs.num, e.line, e.col);
 
 		case DIV:
+			if ((is_numeric_tuple(&lhs) && (is_numeric_tuple(&rhs) || rhs.kind == NUMBER))
+				|| (lhs.kind == NUMBER && is_numeric_tuple(&rhs)))
+			{
+				return self.eval_tuple_arith(&lhs, &rhs, DIV, e.line, e.col);
+			}
 			if (lhs.kind != NUMBER || rhs.kind != NUMBER)
 			{
-				self.set_error(e.line, e.col, "'/' requires two numbers");
+				self.set_error(e.line, e.col, "'/' requires two numbers or numeric tuples");
 				return EVAL_ERROR~;
 			}
 			if (rhs.num == 0.0)
@@ -2573,7 +3004,15 @@ fn void? EvalCtx.eval_comp_clause(&self, Program* prog, Expr clause, ExprId body
 
 	foreach (&item : *iter.elems)
 	{
-		var_map_set(self.ev.scopes.get_ref(scope_idx), clause.list_comp.var_name, item.clone(self.ev.allocator));
+		if (clause.list_comp.var_count > 0)
+		{
+			String[] names = prog.ident_name_slice(clause.list_comp.var_start, clause.list_comp.var_count);
+			self.unpack_into_scope(self.ev.scopes.get_ref(scope_idx), names, item, clause.line, clause.col)!;
+		}
+		else if (clause.list_comp.var_name != "_")
+		{
+			var_map_set(self.ev.scopes.get_ref(scope_idx), clause.list_comp.var_name, item.clone(self.ev.allocator));
+		}
 
 		if (clause.list_comp.filter != NO_EXPR)
 		{
@@ -3356,15 +3795,45 @@ fn void? EvalCtx.check_no_dup_kwargs(&self, CallArg[] args, String callee)
 
 // --- Function & operator call dispatch ---
 
+fn Value? EvalCtx.try_lookup_lambda_var(&self, String name)
+{
+	for (sz i = self.ev.scopes.len() - 1; i >= self.ev.scope_base; i--)
+	{
+		if (try v = self.ev.scopes.get_ref(i).get_ref(name))
+		{
+			if (v.kind == LAMBDA) return v.clone(self.ev.allocator);
+			return val_none();
+		}
+	}
+	if (try v = self.ev.vars.get_ref(name))
+	{
+		if (v.kind == LAMBDA) return v.clone(self.ev.allocator);
+	}
+	return val_none();
+}
+
 fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 {
 	String callee = e.call.callee;
 	CallArg[] args = prog.call_arg_slice(e.call.arg_start, e.call.arg_count);
 	self.check_no_dup_kwargs(args, callee)!;
 
+	Value lam_var = self.try_lookup_lambda_var(callee)!;
+	if (lam_var.kind == LAMBDA)
+	{
+		defer lam_var.free();
+		return self.eval_lambda_call(prog, e, lam_var.lambda, args, e.call.trailing_block, piped);
+	}
+
 	if (try macro_def = self.ev.macros[callee])
 	{
 		return self.eval_user_macro(prog, e, macro_def, args, piped);
+	}
+
+	if (e.call.trailing_block != NO_EXPR)
+	{
+		self.set_errorf(e.line, e.col, "'%s' does not accept a trailing block", callee);
+		return EVAL_ERROR~;
 	}
 
 	switch (callee)
@@ -3401,6 +3870,13 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "acos":
 		case "atan":
 		case "atan2":
+		case "sind":
+		case "cosd":
+		case "tand":
+		case "asind":
+		case "acosd":
+		case "atand":
+		case "atan2d":
 		case "deg":
 		case "rad":
 		case "floor":
@@ -3418,6 +3894,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "rand_range":
 		case "pick":
 		case "range":
+		case "linspace":
 		case "len":
 			return self.eval_math_builtin(prog, e, args, piped);
 
@@ -3460,6 +3937,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 
 		case "empty":
 		case "box":
+		case "box_bounds":
 		case "sphere":
 		case "icosphere":
 		case "cyl":
@@ -3559,6 +4037,12 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "offset2d":
 			return self.eval_builder_offset2d(prog, e, args, piped);
 
+		case "arc2d":
+			return self.eval_builder_arc2d(prog, e, args, piped);
+
+		case "arch2d":
+			return self.eval_builder_arch2d(prog, e, args, piped);
+
 		case "curve_line":
 		case "curve_arc":
 		case "curve_circle":
@@ -3579,6 +4063,10 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 
 		case "move":
 		case "rot":
+		case "rx":
+		case "ry":
+		case "rz":
+		case "xform":
 		case "scale":
 		case "align":
 		case "on":
@@ -3587,6 +4075,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "center":
 		case "pivot":
 		case "mirror":
+		case "sym":
 		case "array":
 		case "pattern_linear":
 		case "radial":
@@ -3640,6 +4129,8 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "cull_under":
 		case "tag":
 		case "region":
+		case "add_tag":
+		case "remove_tag":
 		case "extract":
 		case "shrinkwrap":
 		case "displace_proj":
@@ -3790,6 +4281,195 @@ fn Value? EvalCtx.eval_macro_arg_expr(&self, Program* expr_prog, ExprId eid, Str
 	return self.eval_expr(expr_prog, eid);
 }
 
+fn sz? pick_trailing_block_param(ParamDef[] params, VarMap* frame, sz pos_idx) @local
+{
+	if (pos_idx < params.len && !frame.has_key(params[pos_idx].name)) return pos_idx;
+	String[3] preferred = { "body", "block", "fn" };
+	foreach (pname : preferred)
+	{
+		foreach (i, p : params)
+		{
+			if (p.name == pname && !frame.has_key(p.name)) return i;
+		}
+	}
+	foreach_r (i, p : params)
+	{
+		if (p.default_value == NO_EXPR && !frame.has_key(p.name)) return i;
+	}
+	foreach_r (i, p : params)
+	{
+		if (!frame.has_key(p.name)) return i;
+	}
+	return EVAL_ERROR~;
+}
+
+fn Value? EvalCtx.eval_lambda_call(
+	&self,
+	Program* caller_prog,
+	Expr call_expr,
+	LambdaValue* lam,
+	CallArg[] args,
+	ExprId trailing_block,
+	Value* piped)
+{
+	if (self.ev.call_depth >= MAX_CALL_DEPTH)
+	{
+		self.set_errorf(call_expr.line, call_expr.col, "Maximum call depth (%d) exceeded calling lambda", MAX_CALL_DEPTH);
+		return EVAL_ERROR~;
+	}
+
+	Program* lam_prog = lam.prog_idx >= 0 ? self.ev.retained_programs.get_ref(lam.prog_idx) : lam.ephemeral_prog;
+	ParamDef[] params = lam_prog.param_slice(lam.param_start, lam.param_count);
+
+	VarMap frame = var_map_clone(&lam.captures, self.ev.allocator);
+	defer var_map_free(&frame);
+
+	// Track explicitly bound parameter names separately so args can shadow captured variables.
+	@pool()
+	{
+		bool[] bound = alloc::new_array(tmem, bool, params.len);
+		sz pos_idx = 0;
+		if (piped != null)
+		{
+			if (params.len == 0)
+			{
+				if (!lam.is_trailing_block)
+				{
+					self.set_error(call_expr.line, call_expr.col, "Lambda takes 0 parameters, cannot receive piped value");
+					return EVAL_ERROR~;
+				}
+			}
+			else
+			{
+				Value moved = *piped;
+				*piped = {};
+				var_map_set(&frame, params[0].name, moved);
+				bound[0] = true;
+				pos_idx = 1;
+			}
+		}
+
+		foreach (arg : args)
+		{
+			String param_name;
+			sz param_i = -1;
+			if (arg.name.len == 0)
+			{
+				if (pos_idx >= params.len)
+				{
+					if (lam.is_trailing_block)
+					{
+						Value ignored = self.eval_macro_arg_expr(caller_prog, arg.value, "")!;
+						ignored.free();
+						continue;
+					}
+					self.set_errorf(arg.line, arg.col, "Too many positional arguments for lambda (expected at most %d)", params.len);
+					return EVAL_ERROR~;
+				}
+				param_i = pos_idx;
+				param_name = params[pos_idx].name;
+				pos_idx++;
+			}
+			else
+			{
+				bool found = false;
+				foreach (i, p : params)
+				{
+					if (p.name == arg.name) { param_i = i; found = true; break; }
+				}
+				if (!found)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for lambda", arg.name);
+					return EVAL_ERROR~;
+				}
+				param_name = arg.name;
+			}
+			if (bound[param_i])
+			{
+				self.set_errorf(arg.line, arg.col, "Multiple values passed for parameter '%s' of lambda", param_name);
+				return EVAL_ERROR~;
+			}
+			Value v = self.eval_macro_arg_expr(caller_prog, arg.value, param_name)!;
+			var_map_set(&frame, param_name, v);
+			bound[param_i] = true;
+		}
+
+		if (trailing_block != NO_EXPR)
+		{
+			Value tb = self.eval_expr(caller_prog, trailing_block)!;
+			sz chosen = -1;
+			if (pos_idx < params.len && !bound[pos_idx]) { chosen = pos_idx; }
+			else
+			{
+				String[3] preferred = { "body", "block", "fn" };
+				foreach (pname : preferred)
+				{
+					foreach (i, p : params)
+					{
+						if (p.name == pname && !bound[i]) { chosen = i; break; }
+					}
+					if (chosen >= 0) break;
+				}
+				if (chosen < 0)
+				{
+					foreach_r (i, p : params)
+					{
+						if (p.default_value == NO_EXPR && !bound[i]) { chosen = i; break; }
+					}
+				}
+				if (chosen < 0)
+				{
+					foreach_r (i, p : params)
+					{
+						if (!bound[i]) { chosen = i; break; }
+					}
+				}
+			}
+			if (chosen < 0)
+			{
+				tb.free();
+				self.set_error(call_expr.line, call_expr.col, "Too many arguments (unexpected trailing block) for lambda");
+				return EVAL_ERROR~;
+			}
+			var_map_set(&frame, params[chosen].name, tb);
+			bound[chosen] = true;
+		}
+
+		sz prev_prog_idx = self.cur_prog_idx;
+		self.cur_prog_idx = lam.prog_idx;
+		defer self.cur_prog_idx = prev_prog_idx;
+		foreach (i, p : params)
+		{
+			if (bound[i]) continue;
+			if (p.default_value == NO_EXPR)
+			{
+				self.set_errorf(call_expr.line, call_expr.col, "Missing required argument '%s' for lambda", p.name);
+				return EVAL_ERROR~;
+			}
+			Value dv = self.eval_macro_arg_expr(lam_prog, p.default_value, p.name)!;
+			var_map_set(&frame, p.name, dv);
+		}
+	};
+
+	sz prev_base = self.ev.scope_base;
+	sz prev_prog_idx = self.cur_prog_idx;
+	self.ev.scope_base = self.ev.scopes.len();
+	self.cur_prog_idx = lam.prog_idx;
+	self.ev.scopes.push(frame);
+	frame = {};
+	self.ev.call_depth++;
+	defer
+	{
+		self.ev.call_depth--;
+		self.pop_scope();
+		self.ev.scope_base = prev_base;
+		self.cur_prog_idx = prev_prog_idx;
+	}
+
+	Program* run_prog = lam.prog_idx >= 0 ? self.ev.retained_programs.get_ref(lam.prog_idx) : lam.ephemeral_prog;
+	return self.eval_expr(run_prog, lam.body);
+}
+
 fn Value? EvalCtx.eval_user_macro(&self, Program* caller_prog, Expr call_expr, MacroDef def, CallArg[] args, Value* piped)
 {
 	if (self.ev.call_depth >= MAX_CALL_DEPTH)
@@ -3850,21 +4530,40 @@ fn Value? EvalCtx.eval_user_macro(&self, Program* caller_prog, Expr call_expr, M
 		var_map_set(&frame, param_name, v);
 	}
 
-	// Evaluate missing default expressions in caller/global scope.
-	foreach (p : params)
+	if (call_expr.call.trailing_block != NO_EXPR)
 	{
-		if (frame.has_key(p.name)) continue;
-		if (p.default_value == NO_EXPR)
+		sz? chosen = pick_trailing_block_param(params, &frame, pos_idx);
+		if (catch chosen)
 		{
-			self.set_errorf(call_expr.line, call_expr.col, "Missing required argument '%s' for '%s'", p.name, call_expr.call.callee);
+			self.set_errorf(call_expr.line, call_expr.col, "Too many arguments (unexpected trailing block) for '%s'", call_expr.call.callee);
 			return EVAL_ERROR~;
 		}
-		Value dv = self.eval_macro_arg_expr(def_prog, p.default_value, p.name)!;
-		var_map_set(&frame, p.name, dv);
+		Value tb = self.eval_expr(caller_prog, call_expr.call.trailing_block)!;
+		var_map_set(&frame, params[chosen].name, tb);
+	}
+
+	// Evaluate missing default expressions in caller/global scope.
+	{
+		sz prev_prog_idx = self.cur_prog_idx;
+		self.cur_prog_idx = def.prog_idx;
+		defer self.cur_prog_idx = prev_prog_idx;
+		foreach (p : params)
+		{
+			if (frame.has_key(p.name)) continue;
+			if (p.default_value == NO_EXPR)
+			{
+				self.set_errorf(call_expr.line, call_expr.col, "Missing required argument '%s' for '%s'", p.name, call_expr.call.callee);
+				return EVAL_ERROR~;
+			}
+			Value dv = self.eval_macro_arg_expr(def_prog, p.default_value, p.name)!;
+			var_map_set(&frame, p.name, dv);
+		}
 	}
 
 	sz prev_base = self.ev.scope_base;
+	sz prev_prog_idx = self.cur_prog_idx;
 	self.ev.scope_base = self.ev.scopes.len();
+	self.cur_prog_idx = def.prog_idx;
 	self.ev.scopes.push(frame);
 	frame = {}; // moved into `self.ev.scopes`
 	self.ev.call_depth++;
@@ -3873,6 +4572,7 @@ fn Value? EvalCtx.eval_user_macro(&self, Program* caller_prog, Expr call_expr, M
 		self.ev.call_depth--;
 		self.pop_scope();
 		self.ev.scope_base = prev_base;
+		self.cur_prog_idx = prev_prog_idx;
 	}
 
 	return self.eval_expr(self.ev.retained_programs.get_ref(def.prog_idx), def.body);
@@ -4020,7 +4720,10 @@ fn Value? EvalCtx.eval_math_builtin(&self, Program* prog, Expr e, CallArg[] args
 	if (name == "rand") return self.eval_rand(prog, e, args);
 	if (name == "rand_range") return self.eval_rand_range(prog, e, args);
 	if (name == "pick") return self.eval_pick(prog, e, args, piped);
+	if (name == "linspace") return self.eval_linspace(prog, e, args);
 	self.reject_kwargs(args, name)!;
+
+	if (name == "lerp" || name == "mix") return self.eval_lerp(prog, e, args, name);
 
 	if (name == "len")
 	{
@@ -4095,6 +4798,37 @@ fn Value? EvalCtx.eval_math_builtin(&self, Program* prog, Expr e, CallArg[] args
 		case "atan2":
 			if (args.len != 2) return self.arity_err(e, name, "2");
 			return self.checked_num(math::atan2(nums[0], nums[1]), e.line, e.col);
+		case "sind":
+			if (args.len != 1) return self.arity_err(e, name, "1");
+			return self.checked_num(math::sin(kmath::deg_to_rad(nums[0])), e.line, e.col);
+		case "cosd":
+			if (args.len != 1) return self.arity_err(e, name, "1");
+			return self.checked_num(math::cos(kmath::deg_to_rad(nums[0])), e.line, e.col);
+		case "tand":
+			if (args.len != 1) return self.arity_err(e, name, "1");
+			return self.checked_num(math::tan(kmath::deg_to_rad(nums[0])), e.line, e.col);
+		case "asind":
+			if (args.len != 1) return self.arity_err(e, name, "1");
+			if (nums[0] < -1.0 || nums[0] > 1.0)
+			{
+				self.set_error(e.line, e.col, "asind() domain error: input must be in [-1, 1]");
+				return EVAL_ERROR~;
+			}
+			return self.checked_num(kmath::rad_to_deg(math::asin(nums[0])), e.line, e.col);
+		case "acosd":
+			if (args.len != 1) return self.arity_err(e, name, "1");
+			if (nums[0] < -1.0 || nums[0] > 1.0)
+			{
+				self.set_error(e.line, e.col, "acosd() domain error: input must be in [-1, 1]");
+				return EVAL_ERROR~;
+			}
+			return self.checked_num(kmath::rad_to_deg(math::acos(nums[0])), e.line, e.col);
+		case "atand":
+			if (args.len != 1) return self.arity_err(e, name, "1");
+			return self.checked_num(kmath::rad_to_deg(math::atan(nums[0])), e.line, e.col);
+		case "atan2d":
+			if (args.len != 2) return self.arity_err(e, name, "2");
+			return self.checked_num(kmath::rad_to_deg(math::atan2(nums[0], nums[1])), e.line, e.col);
 		case "deg":
 			if (args.len != 1) return self.arity_err(e, name, "1");
 			return self.checked_num(kmath::rad_to_deg(nums[0]), e.line, e.col);
@@ -4121,10 +4855,6 @@ fn Value? EvalCtx.eval_math_builtin(&self, Program* prog, Expr e, CallArg[] args
 				return EVAL_ERROR~;
 			}
 			return self.checked_num(math::clamp(nums[0], nums[1], nums[2]), e.line, e.col);
-		case "lerp":
-		case "mix":
-			if (args.len != 3) return self.arity_err(e, name, "3");
-			return self.checked_num(nums[0] + (nums[1] - nums[0]) * nums[2], e.line, e.col);
 		case "step":
 			if (args.len != 2) return self.arity_err(e, name, "2");
 			return val_num(nums[1] < nums[0] ? 0.0 : 1.0);
@@ -4773,6 +5503,159 @@ fn Value? EvalCtx.eval_op_look_at(&self, Program* prog, Expr e, CallArg[] args, 
 	return out;
 }
 
+fn Value? EvalCtx.eval_lerp(&self, Program* prog, Expr e, CallArg[] args, String name)
+{
+	if (args.len != 3) return self.arity_err(e, name, "3");
+	Value a = self.eval_expr(prog, args[0].value)!;
+	defer a.free();
+	Value b = self.eval_expr(prog, args[1].value)!;
+	defer b.free();
+	Value t = self.eval_expr(prog, args[2].value)!;
+	defer t.free();
+
+	if (is_numeric_tuple(&a) && is_numeric_tuple(&b))
+	{
+		sz n = a.elems.len();
+		if (b.elems.len() != n)
+		{
+			self.set_errorf(e.line, e.col, "%s() tuples must have equal length (got %d and %d)", name, n, b.elems.len());
+			return EVAL_ERROR~;
+		}
+		bool t_is_tuple = is_numeric_tuple(&t);
+		if (t_is_tuple && t.elems.len() != n)
+		{
+			self.set_errorf(e.line, e.col, "%s() t tuple must match endpoint length (%d)", name, n);
+			return EVAL_ERROR~;
+		}
+		if (!t_is_tuple && t.kind != NUMBER)
+		{
+			self.set_errorf(args[2].line, args[2].col, "%s() t must be a number or matching numeric tuple", name);
+			return EVAL_ERROR~;
+		}
+		Value out = val_seq(TUPLE, self.ev.allocator, n);
+		defer catch out.free();
+		for (sz i = 0; i < n; i++)
+		{
+			double av = a.elems.get_ref(i).num;
+			double bv = b.elems.get_ref(i).num;
+			double tv = t_is_tuple ? t.elems.get_ref(i).num : t.num;
+			out.elems.push(self.checked_num(av + (bv - av) * tv, e.line, e.col)!);
+		}
+		return out;
+	}
+
+	double av = self.expect_num(&a, args[0].line, args[0].col, name)!;
+	double bv = self.expect_num(&b, args[1].line, args[1].col, name)!;
+	double tv = self.expect_num(&t, args[2].line, args[2].col, name)!;
+	return self.checked_num(av + (bv - av) * tv, e.line, e.col);
+}
+
+fn Value? EvalCtx.eval_linspace(&self, Program* prog, Expr e, CallArg[] args)
+{
+	Value a;
+	defer a.free();
+	Value b;
+	defer b.free();
+	bool has_a = false;
+	bool has_b = false;
+	bool has_n = false;
+	long n = 0;
+	bool endpoint = true;
+	String[*] pos_names = { "start", "stop", "n", "endpoint" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "linspace")!;
+		switch (key)
+		{
+			case "start": case "a":
+				a.free(); a = v; v = {}; has_a = true;
+			case "stop": case "end": case "b":
+				b.free(); b = v; v = {}; has_b = true;
+			case "n": case "count":
+				n = self.expect_long(&v, arg.line, arg.col, "linspace count")!;
+				has_n = true;
+			case "endpoint":
+				endpoint = self.expect_bool(&v, arg.line, arg.col, "linspace endpoint")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'linspace'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_a || !has_b || !has_n)
+	{
+		self.set_error(e.line, e.col, "linspace() requires (start, stop, n[, endpoint=true])");
+		return EVAL_ERROR~;
+	}
+	if (n < 0 || n > (long)MAX_RANGE_LEN)
+	{
+		self.set_errorf(e.line, e.col, "linspace() count must be in 0..%d", MAX_RANGE_LEN);
+		return EVAL_ERROR~;
+	}
+
+	bool tuple_mode = is_numeric_tuple(&a) && is_numeric_tuple(&b);
+	if (tuple_mode)
+	{
+		if (a.elems.len() != b.elems.len())
+		{
+			self.set_errorf(e.line, e.col, "linspace() tuples must have equal length (got %d and %d)", a.elems.len(), b.elems.len());
+			return EVAL_ERROR~;
+		}
+	}
+	else if (a.kind != NUMBER || b.kind != NUMBER || !math::is_finite(a.num) || !math::is_finite(b.num))
+	{
+		self.set_error(e.line, e.col, "linspace() endpoints must both be finite numbers or equal-length numeric tuples");
+		return EVAL_ERROR~;
+	}
+
+	Value out = val_seq(LIST, self.ev.allocator, (sz)n);
+	defer catch out.free();
+	if (n == 0) return out;
+	if (n == 1)
+	{
+		out.elems.push(a.clone(self.ev.allocator));
+		return out;
+	}
+
+	double denom = endpoint ? (double)(n - 1) : (double)n;
+	for (long i = 0; i < n; i++)
+	{
+		if (endpoint && i == 0)
+		{
+			out.elems.push(a.clone(self.ev.allocator));
+			continue;
+		}
+		if (endpoint && i == n - 1)
+		{
+			out.elems.push(b.clone(self.ev.allocator));
+			continue;
+		}
+		double t = (double)i / denom;
+		if (tuple_mode)
+		{
+			sz len = a.elems.len();
+			Value tup = val_seq(TUPLE, self.ev.allocator, len);
+			defer catch tup.free();
+			for (sz k = 0; k < len; k++)
+			{
+				double av = a.elems.get_ref(k).num;
+				double bv = b.elems.get_ref(k).num;
+				tup.elems.push(self.checked_num(av + (bv - av) * t, e.line, e.col)!);
+			}
+			out.elems.push(tup);
+		}
+		else
+		{
+			out.elems.push(self.checked_num(a.num + (b.num - a.num) * t, e.line, e.col)!);
+		}
+	}
+	return out;
+}
+
 fn Value? EvalCtx.eval_range(&self, Program* prog, Expr e, CallArg[] args)
 {
 	if (args.len < 1 || args.len > 3)
@@ -5262,7 +6145,7 @@ fn void? EvalCtx.eval_import_stmt(&self, Stmt stmt)
 		};
 	}
 
-	bool imp_has_def = prog_has_def(&imp_prog);
+	bool imp_has_def = prog_needs_retention(&imp_prog);
 	sz imp_prog_idx = self.ev.retained_programs.len();
 	self.ev.retained_programs.push(imp_prog);
 

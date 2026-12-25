@@ -968,7 +968,15 @@ fn bool TexCompiler.try_eval_const(&self, lang::ExprId id, ConstEvalVal* out, in
 			ConstEvalVal cond_v;
 			if (!self.try_eval_const(e.ternary.cond, &cond_v, depth + 1)) return false;
 			lang::ExprId branch = const_val_is_truthy(&cond_v) ? e.ternary.then_expr : e.ternary.else_expr;
+			if (branch == lang::NO_EXPR) return false;
 			return self.try_eval_const(branch, out, depth + 1);
+
+		case ASSEMBLE:
+			lang::StmtId[] astmts = self.ast.block_stmt_slice(e.assemble.stmt_start, e.assemble.stmt_count);
+			if (astmts.len != 1) return false;
+			lang::Stmt ast0 = *self.ast.stmt(astmts[0]);
+			if (ast0.kind != EXPR) return false;
+			return self.try_eval_const(ast0.expr.value, out, depth + 1);
 
 		default:
 			return false;
@@ -1562,9 +1570,13 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 		case LIST:
 		case LIST_COMP:
 		case RECORD:
+		case WITH_BLOCK:
+		case LAMBDA:
+		case MATCH:
 			return TY_OTHER;
 
 		case TERNARY:
+			if (e.ternary.else_expr == lang::NO_EXPR) return TY_OTHER;
 			self.infer_depth++;
 			defer self.infer_depth--;
 			TexExprType then_ty = self.infer_expr_type(e.ternary.then_expr);
@@ -1644,6 +1656,49 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 				self.sym_limit = self.syms.len();
 			}
 			return self.infer_expr_type(e.block.result);
+
+		case ASSEMBLE:
+			self.infer_depth++;
+			sz saved_syms = self.syms.len();
+			sz saved_limit = self.sym_limit;
+			defer
+			{
+				while (self.syms.len() > saved_syms) (void)self.syms.pop();
+				self.sym_limit = saved_limit;
+				self.infer_depth--;
+			}
+			lang::StmtId[] stmts = self.ast.block_stmt_slice(e.assemble.stmt_start, e.assemble.stmt_count);
+			lang::ExprId res_id = lang::NO_EXPR;
+			foreach (i, sid : stmts)
+			{
+				lang::Stmt st = *self.ast.stmt(sid);
+				if (st.kind == ASSIGN)
+				{
+					sz def_floor = self.sym_floor;
+					sz def_limit = self.sym_limit;
+					TexExprType at = self.infer_expr_type(st.assign.value);
+					self.syms.push({
+						.name = st.assign.name,
+						.kind = expr_type_to_sym_kind(at),
+						.def_ast = self.ast,
+						.def_expr = st.assign.value,
+						.def_sym_floor = def_floor,
+						.def_sym_limit = def_limit,
+					});
+					self.sym_limit = self.syms.len();
+					if (i + 1 == stmts.len && st.assign.name == "out") res_id = st.assign.value;
+				}
+				else if (st.kind == EXPR)
+				{
+					if (res_id != lang::NO_EXPR) return TY_OTHER;
+					res_id = st.expr.value;
+				}
+				else
+				{
+					return TY_OTHER;
+				}
+			}
+			return res_id != lang::NO_EXPR ? self.infer_expr_type(res_id) : TY_OTHER;
 	}
 }
 

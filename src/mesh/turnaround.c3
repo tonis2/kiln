@@ -2912,7 +2912,7 @@ fn PolyMesh? op_trace_turnaround_rgba(
 		side_rgba, side_w, side_h,
 		full_box.size().y, &extra)!;
 
-	bool has_anatomy = (m.find_region("pelvis") != 0 && m.find_region("chest") != 0);
+	bool has_anatomy = (m.has_region_tag("pelvis") && m.has_region_tag("chest"));
 	if (!has_anatomy)
 	{
 		PolyMesh fitted = fit_silhouette_with_analysis(

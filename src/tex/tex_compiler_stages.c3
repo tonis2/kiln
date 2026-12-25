@@ -3181,6 +3181,45 @@ fn void? TexCompiler.compile_material_into(&self, lang::ExprId id, uint dst_mreg
 			self.compile_block_stmts(e)!;
 			self.compile_material_into(e.block.result, dst_mreg)!;
 
+		case ASSEMBLE:
+			sz saved_syms = self.syms.len();
+			sz saved_limit = self.sym_limit;
+			defer self.pop_block_syms(saved_syms, saved_limit);
+			lang::StmtId[] stmts = self.ast.block_stmt_slice(e.assemble.stmt_start, e.assemble.stmt_count);
+			lang::ExprId res_id = lang::NO_EXPR;
+			foreach (i, sid : stmts)
+			{
+				lang::Stmt st = *self.ast.stmt(sid);
+				if (st.kind == ASSIGN)
+				{
+					self.bind_local_assign(st.assign.name, st.assign.value)!;
+					if (i + 1 == stmts.len && st.assign.name == "out" && res_id == lang::NO_EXPR)
+					{
+						res_id = st.assign.value;
+					}
+				}
+				else if (st.kind == EXPR)
+				{
+					if (res_id != lang::NO_EXPR)
+					{
+						self.fail(e, "Material block must contain a single result expression");
+						return TEX_COMPILE_ERROR~;
+					}
+					res_id = st.expr.value;
+				}
+				else
+				{
+					self.fail_at(st.line, st.col, "Unsupported statement inside material block");
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (res_id == lang::NO_EXPR)
+			{
+				self.fail(e, "Material block must end with a result expression");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.compile_material_into(res_id, dst_mreg)!;
+
 		case PIPE:
 			List {lang::ExprId} stages;
 			stages.init(self.prog.allocator);

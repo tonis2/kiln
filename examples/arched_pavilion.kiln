@@ -1,0 +1,151 @@
+# Classical Arched Garden Pavilion — showcases modern .kiln language ergonomics:
+# assemble/with blocks, trailing-block macros, lambdas, arc2d/arch2d/offset2d,
+# anchored & interval boxes, multi-tag anchors, face_plane/trim_against, frames,
+# tuple arithmetic/destructuring, linspace, degree trig, if/else, and match.
+
+import "std/materials.kiln"
+
+# ---------------------------------------------------------------- materials
+
+material travertine = smart_stone_wall(scale=2.4, seed=5)
+material marble = pbr(color="#e2dac8", rough=0.46 + 0.14 * fbm(9.0, 3, seed=3), metal=0.0)
+material terracotta = pbr(color="#b6603e", rough=0.74 + 0.12 * fbm(11.0, 3, seed=7), metal=0.0)
+material aged_bronze = smart_aged_bronze(patina=0.38, wear=0.52, seed=11)
+
+# ---------------------------------------------------------------- ergonomic helpers
+
+def pairs_x(dx, body) = assemble {
+  body() | move(x=-dx)
+  body() | move(x=dx)
+}
+
+def on_arc(r, start, end, n, fn) {
+  angles = linspace(start, end, n)
+  pairs = [(i, angles[i]) for i in range(n)]
+  merge {
+    [fn(i, a) | move(cosd(a) * r, 0, sind(a) * r) for i, a in pairs]
+  }
+}
+
+def column(h=2.45, style="doric", has_cap=true) {
+  shaft_r = match style {
+    "doric" | "tuscan" => 0.18,
+    "ionic" => 0.16,
+    _ => 0.17,
+  }
+  with mat(marble) {
+    box(0.52, 0.14, 0.52, anchor=bottom) | bevel(top_rim, 0.02, segs=1)
+    cyl(shaft_r, h - 0.32, segs=16, anchor=bottom) | move(y=0.14) | smooth(45)
+    if has_cap {
+      cyl(shaft_r + 0.07, 0.08, segs=16, anchor=bottom) | move(y=h - 0.18) | smooth(45)
+      box(0.54, 0.10, 0.54, anchor=bottom) | bevel(all, 0.015, segs=1) | move(y=h - 0.10)
+    }
+  }
+}
+
+# ---------------------------------------------------------------- base terrace & steps
+
+_step_lo = cyl(4.15, 0.22, segs=32, anchor=bottom) | bevel(top_rim, 0.02, segs=1)
+_step_hi = cyl(3.65, 0.20, segs=32, anchor=bottom) | bevel(top_rim, 0.02, segs=1) | move(y=0.22)
+_front_lo = box(x=(-1.25, 1.25), y=(0.0, 0.22), z=(3.45, 4.45)) | bevel(top_rim, 0.018, segs=1)
+_front_hi = box(x=(-1.10, 1.10), y=(0.22, 0.42), z=(3.10, 3.92)) | bevel(top_rim, 0.018, segs=1)
+
+plinth = (_step_lo | add(_step_hi) | add(_front_lo) | add(_front_hi)) | mat(travertine)
+_, plinth_top, _ = bounds(plinth).max
+
+# ---------------------------------------------------------------- curved arcade colonnade
+
+_col_r = 2.72
+_parapet_h = 0.86
+_arc_pts = arc2d(3.44, 198, 342, segs=20)
+_coping_pts = offset2d(_arc_pts, 0.04, closed=false)
+
+parapet = assemble {
+  extrude2d(_arc_pts, plinth_top, plinth_top + _parapet_h, wall=0.30, open=true) | mat(travertine)
+  extrude2d(_coping_pts, plinth_top + _parapet_h, plinth_top + _parapet_h + 0.11, wall=0.38, open=true)
+    | bevel(top_rim, 0.016, segs=1)
+    | mat(terracotta)
+}
+
+colonnade = on_arc(_col_r, 204, 336, 5) { i, a =>
+  style = (i % 2 == 0) ? "doric" : "ionic"
+  column(h=2.45, style=style) | ry(-a - 90)
+} | move(y=plinth_top)
+
+# Continuous curved architrave & terracotta coping centered over the colonnade radius
+_lintel_pts = arc2d(_col_r + 0.28, 196, 344, segs=20)
+_eave_pts = arc2d(_col_r + 0.34, 196, 344, segs=20)
+canopy_rim = assemble {
+  extrude2d(_lintel_pts, plinth_top + 2.45, plinth_top + 2.73, wall=0.56, open=true) | mat(marble)
+  extrude2d(_eave_pts, plinth_top + 2.73, plinth_top + 2.88, wall=0.68, open=true)
+    | bevel(top_rim, 0.02, segs=1)
+    | mat(terracotta)
+}
+
+# ---------------------------------------------------------------- arched portal facade
+
+_portal_z = 1.15
+_portal_outer = [(-1.55, 0.0), (1.55, 0.0), (1.55, 2.72), (-1.55, 2.72)]
+_portal_arch = arch2d(1.50, 2.18, segs=14, base_y=0.06)
+
+_portal_body = extrude2d(_portal_outer, -0.22, 0.22, holes=[_portal_arch], axis=z)
+  | move(y=plinth_top, z=_portal_z)
+  | mat(travertine)
+
+_pb = bounds(_portal_body)
+_cornice_min = _pb.min + (-0.16, _pb.size.y, -0.10)
+_cornice_max = _pb.max + (0.16, 0.20, 0.10)
+
+portal = assemble {
+  _portal_body
+  box_bounds(_cornice_min, _cornice_max) | bevel(all, 0.02, segs=1) | mat(terracotta)
+  pairs_x(1.82) {
+    column(h=2.72, style="doric") | move(y=plinth_top, z=_portal_z)
+  }
+  with sym(x) | mat(aged_bronze) {
+    box(0.24, 0.10, 0.20, anchor=bottom) | move(1.82, plinth_top + 1.55, _portal_z + 0.30)
+    cyl(0.08, 0.18, segs=12, anchor=bottom) | move(1.82, plinth_top + 1.65, _portal_z + 0.30)
+  }
+}
+
+# ---------------------------------------------------------------- multi-tag piers & trimmed bench
+
+_pier_body = box(0.44, 0.72, 0.56, anchor=bottom) | mat(travertine)
+_pier_cap = box(0.52, 0.09, 0.64, anchor=bottom) | bevel(top_rim, 0.015, segs=1) | on(_pier_body) | mat(terracotta)
+
+_east_pier = (_pier_body + _pier_cap)
+  | move(1.38, plinth_top, 2.55)
+  | tag("travertine")
+  | add_tag("inner_face", faces=left)
+  | add_tag("temp_marker", faces=top)
+  | remove_tag("temp_marker")
+
+_pier_plane = face_plane(_pier_body | move(1.38, plinth_top, 2.55) | tag("inner_face", faces=left), tag="inner_face")
+
+_bench_raw = box(0.95, 0.42, 0.42, anchor=bottom)
+  | move(x=1.05, y=plinth_top, z=2.55)
+  | trim_against(_east_pier, plane=_pier_plane, embed=0.0)
+  | mat(marble)
+
+# Pair a ground-seated pier with a bench trimmed strictly flush against its tagged face
+entry_flanks = assemble {
+  _east_pier | sym(x)
+  _bench_raw | sym(x)
+}
+
+# ---------------------------------------------------------------- framed bronze sundial
+
+_altar_frame = frame(pos=(0.0, plinth_top, -0.55), rot=(0.0, 24.0, 0.0))
+_show_finial = true
+
+sundial = with xform(_altar_frame) {
+  cyl(0.48, 0.14, segs=16, anchor=bottom) | bevel(top_rim, 0.016, segs=1) | mat(travertine)
+  cyl(0.18, 0.80, segs=12, anchor=bottom) | move(y=0.14) | smooth(45) | mat(marble)
+  with mat(aged_bronze) {
+    cyl(0.36, 0.07, segs=20, anchor=bottom) | move(y=0.94) | bevel(top_rim, 0.012, segs=1)
+    if _show_finial {
+      torus(0.22, 0.024, major_segs=16, minor_segs=6, axis=z) | rx(28) | move(y=1.22)
+      cyl(0.018, 0.36, segs=8, anchor=bottom) | rx(28) | move(y=1.00)
+    }
+  }
+}

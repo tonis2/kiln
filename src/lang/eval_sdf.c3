@@ -1026,6 +1026,28 @@ fn Value? EvalCtx.eval_sdf_overloaded_op(&self, Program* prog, Expr e, Value* ta
 			*target = {};
 			return out;
 
+		case "rx":
+		case "ry":
+		case "rz":
+			double ang = self.parse_single_rot_arg(prog, rest, e.line, e.col, e.call.callee)!;
+			Vec3d r = e.call.callee == "rx" ? (Vec3d){ ang, 0.0, 0.0 }
+				: (e.call.callee == "ry" ? (Vec3d){ 0.0, ang, 0.0 } : (Vec3d){ 0.0, 0.0, ang });
+			target.sdf.root = target.sdf.graph.add_transform(target.sdf.root, kmath::mat4d_rotate_euler_deg(r));
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "xform":
+			Vec3d pos = { 0, 0, 0 };
+			Vec3d rot = { 0, 0, 0 };
+			Vec3d scale = { 1, 1, 1 };
+			bool inverse = false;
+			self.parse_xform_args(prog, rest, e.line, e.col, &pos, &rot, &scale, &inverse)!;
+			target.sdf.root = target.sdf.graph.add_transform(target.sdf.root, build_xform_mat4d(pos, rot, scale, inverse));
+			Value out = *target;
+			*target = {};
+			return out;
+
 		case "scale":
 			Vec3d s = self.parse_scale_args(prog, rest, e.line, e.col)!;
 			if (!kmath::is_finite_vec3d(s) || math::abs(s.x * s.y * s.z) <= 1e-18)
@@ -1039,6 +1061,7 @@ fn Value? EvalCtx.eval_sdf_overloaded_op(&self, Program* prog, Expr e, Value* ta
 			return out;
 
 		case "mirror":
+		case "sym":
 			return self.eval_sdf_mirror(prog, e, target, rest);
 
 		case "shell":

@@ -59,8 +59,9 @@ macro void p6_eval_example(Evaluator* ev, String script_path)
 
 fn void test_all_examples_evaluate_clean_and_manifold()
 {
-	String[10] examples = {
+	String[11] examples = {
 		"examples/airlock.kiln",
+		"examples/arched_pavilion.kiln",
 		"examples/diving_helmet.kiln",
 		"examples/flange.kiln",
 		"examples/golem.kiln",
@@ -166,7 +167,7 @@ fn void test_spec_topics_progressive_token_budgets()
 
 		total_bytes += doc.len;
 	}
-	test::lt(total_bytes, (sz)24000);
+	test::lt(total_bytes, (sz)25000);
 }
 
 fn void test_glb_merged_and_collider_export_all_examples()

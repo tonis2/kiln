@@ -6,9 +6,10 @@ All polygon modeling in `kiln` runs in double precision (`Vec3d`) and maintains 
 
 | Constructor | Description |
 |---|---|
-| `box(s)` / `box(w, h, d)` | Centered cube or box (`X`, `Y`, `Z` dimensions in meters) |
-| `cyl(r, h, segs=24, axis=y, phase=0)` | Cylinder aligned along `x`, `y`, or `z` (`phase` start angle in degrees) |
-| `cone(r, h)` / `cone(r_bot, r_top, h, segs=24, axis=y, phase=0)` | Pointed cone or truncated frustum |
+| `box(s)` / `box(w, h, d)` / `box(x=(x0, x1), y=(y0, y1), z=(z0, z1), min=, max=, anchor=)` | Box from size, axis intervals, or corner bounds (`anchor=` aligns `"center"`, `"bottom"`, `"top"`, `"left"`, `"right"`, `"front"`, `"back"`, or a `(ax, ay, az)` tuple) |
+| `box_bounds(min_pt, max_pt)` / `box_bounds(bounds_rec)` | Axis-aligned box spanning `min_pt..max_pt` or a record returned by `bounds(...)` |
+| `cyl(r, h, segs=24, axis=y, phase=0, anchor=)` | Cylinder aligned along `x`, `y`, or `z` (`phase` start angle in degrees) |
+| `cone(r, h)` / `cone(r_bot, r_top, h, segs=24, axis=y, phase=0, anchor=)` | Pointed cone or truncated frustum |
 | `sphere(r, segs=24, rings=16)` | UV sphere |
 | `icosphere(r, subdiv=2)` | Geodesic icosahedron subdivision sphere |
 | `torus(major, minor, major_segs=32, minor_segs=16, axis=y, arc=360, phase=0)` | Full or capped partial-arc torus (`arc < 360` emits watertight end caps; `phase` start angle in degrees) |
@@ -24,6 +25,8 @@ All polygon modeling in `kiln` runs in double precision (`Vec3d`) and maintains 
 | `empty()` | Empty `PolyMesh` identity element: no-ops through transforms, modifiers, and `mat()`, and acts as identity for `merge()`, `add()`, `cut()`, and `intersect()` |
 | `load(path, scale=1.0, weld=true, weld_eps=1e-6, center=false, ground=false, groups_as_tags=true, import_materials=true, node="")` | Import `.obj`, `.glb`, or `.gltf` into a `PolyMesh` preserving quads/n-gons, UVs, materials, and OBJ `g`/`o` region tags (`import_mesh` alias) |
 
+> **Eliminating half-height offsets (`anchor=`)**: Use `box(w, h, d, anchor=bottom)` (or `cyl(..., anchor=bottom)`, `cone(..., anchor=bottom)`) to seat the primitive directly on `y = 0` without manual `| move(0, h * 0.5, 0)`. Interval boxes like `box(x=(-1, 1), y=(0, 3), z=(-0.5, 0.5))` and `box_bounds(min_pt, max_pt)` place walls, plinths, and lintels directly by world coordinates.
+
 > **Default metric UVs (`1.0 UV = 1.0 m`)**: Every built-in primitive (`box`, `sphere`, `icosphere`, `cyl`, `cone`, `torus`, `capsule`, `plane`, `arch`, `wedge`, `prism`, `gable`, `beam_between`) and solid builder (`extrude2d`, `lathe`, `loft`, `sweep`, `tube`) emits default metric UVs out of the box, and `merge()` preserves UVs by backfilling metric box UVs on missing sub-meshes instead of dropping `TEXCOORD_0`. See [`materials-and-pbr.md`](materials-and-pbr.md#uv-mapping--mikktspace-tangents) for per-material `world_uv` / `auto_uv`.
 
 > **Polygon start angle (`phase`)**: `cyl` and `cone` place vertex `0` on `+X` when `axis=y` and `phase=0` (rotating CCW around `axis`), so `segs=4` places corners on `±X`/`±Z` as a 45° diamond. Pass `phase=45` to align a 4-sided prism or pyramid cap with an axis-aligned `box`, e.g., `cyl(r, h, segs=4, phase=45)` or `cone(r_bot, 0, h, segs=4, phase=45)` (`phase_deg=` alias).
@@ -37,8 +40,12 @@ body = import_mesh("artist_base.obj", scale=1.0, center=true, ground=true) | tra
 
 | Operation | Description |
 |---|---|
-| `move(x, y, z)` | Translate by `(x, y, z)` meters |
-| `rot(rx, ry, rz)` | Intrinsic XYZ Euler rotation in degrees |
+| `move(x, y, z)` / `move(x=, y=, z=)` | Translate by `(x, y, z)` meters (keyword form omits zero axes) |
+| `rot(rx, ry, rz)` / `rot(x=, y=, z=)` | Intrinsic XYZ Euler rotation in degrees (`Rz * Ry * Rx`) |
+| `rx(deg)` / `ry(deg)` / `rz(deg)` | Single-axis rotation helpers in degrees (works on meshes, groups, instances, SDFs, and rig nodes) |
+| `frame(pos=(0,0,0), rot=(0,0,0), scale=1)` | Construct a reusable local coordinate frame record `{ pos, rot, scale }` |
+| `xform(frame=, pos=, rot=, scale=, inverse=false)` | Apply a frame (or explicit TRS) transform, or its inverse when `inverse=true` |
+| `xform_point(v, frame=, inverse=false)` / `xform_dir(v, frame=, inverse=false)` | Transform a 3D point (with translation/scale) or direction vector through a `frame` |
 | `scale(s)` / `scale(sx, sy, sz)` | Uniform or per-axis scale (negative mirror scales automatically preserve CCW winding) |
 | `align(axis, min\|center\|max, val=0)` | Snap AABB bound along `x`, `y`, or `z` to `val` |
 | `on(base, gap=0)` | Stack `min.y` onto `base.max.y + gap` |
@@ -46,14 +53,17 @@ body = import_mesh("artist_base.obj", scale=1.0, center=true, ground=true) | tra
 | `ground(y=0)` | Seat `min.y` on `y` (default `y = 0`) |
 | `center(x=true, y=false, z=true)` | Center AABB on selected axes |
 | `pivot(origin\|center\|base\|(x, y, z))` | Set export origin pivot without shifting world geometry |
-| `mirror(axis=x, keep=true, weld=true)` | Mirror across an axis plane, optionally keeping original and welding seam vertices |
+| `mirror(axis=x, keep=true, weld=true)` / `sym(...)` | Mirror across an axis plane, optionally keeping original and welding seam vertices (`sym` is a concise alias) |
 | `array(n, dx, dy, dz, instanced=false)` / `array(n, step, instanced=false)` | Linear repetition of `n` copies offset by `(dx, dy, dz)` (`instanced=true` emits GPU instances for meshes or groups) |
 | `radial(n, r=0, axis=y, instanced=false)` | Circular array of `n` copies at radius `r` around `axis` (`instanced=true` emits GPU instances for meshes or groups) |
 | `instances(target, transforms)` | GPU-instance a mesh or `group(...)` across a list/tuple of `(x, y, z)` offsets or `{ pos:, rot:, scale:, color: }` records |
 | `instance(target, pos=(0,0,0), rot=(0,0,0), scale=1, color=...)` | Single GPU-instanced placement sharing `target`'s prototype mesh |
-| `merge(a, b, ...)` | Combine meshes or lists of meshes into one `PolyMesh`, preserving/backfilling metric UVs (`empty()` is the identity; rejects instanced sets) |
+| `merge(a, b, ...)` / `a + b` / `assemble { ... }` / `merge { ... }` | Combine meshes or lists of meshes into one `PolyMesh`, preserving/backfilling metric UVs (`empty()` is the identity; `with <ops> { ... }` applies modifiers to the assembled result) |
+| `bounds(x)` | Return `{ min, max, center, size }` AABB record for a mesh, group, or instanced set |
+| `face_plane(mesh, sel\|tag=)` | Compute fitted `{ normal, offset, center }` plane record for selected or tagged faces |
+| `trim_against(neighbor, side=, faces=, tag=, plane=, embed=0, gap=0, cap=1)` | Slice and cap a mesh flush against a neighbor's face, tagged plane, or explicit `plane=` record |
 
-> **Group propagation**: `mat(...)`, `color(...)`, `tag(...)`/`region(...)`, `uv_project(...)`, `uv_transform(...)`, `uv_jitter(...)`, `trim(...)`, `collider(...)`, `paint_vcolor(...)`, `tint(...)`, `vcolor_jitter(...)`, `vcolor_ao(...)`, `vcolor_grad(...)`, and `against(...)` work directly on `group(...)` (and recursively on nested groups), letting you style, UV-project, trim-map, tag, vertex-paint/tint, collide, or wall-snap whole assemblies in one pipe stage.
+> **Group propagation**: `mat(...)`, `color(...)`, `tag(...)`/`region(...)`, `add_tag(...)`, `remove_tag(...)`, `uv_project(...)`, `uv_transform(...)`, `uv_jitter(...)`, `trim(...)`, `collider(...)`, `paint_vcolor(...)`, `tint(...)`, `vcolor_jitter(...)`, `vcolor_ao(...)`, `vcolor_grad(...)`, `rx`/`ry`/`rz`, `xform(...)`, and `against(...)` work directly on `group(...)` (and recursively on nested groups), letting you style, UV-project, trim-map, tag, vertex-paint/tint, transform, collide, or wall-snap whole assemblies in one pipe stage.
 
 ### GPU Instancing (`EXT_mesh_gpu_instancing`)
 
@@ -91,7 +101,10 @@ Curve evaluators return lists of 3-tuples `(x, y, z)` directly consumable by `sw
 | `spline(pts, segs=24, closed=false)` | Centripetal Catmull-Rom spline (`segs` points when `closed=true`) |
 | `project_curve(target, pts, offset=0.004, smooth=2, closed=false, segs=0)` | Project and smooth a 3D point polyline onto a target mesh or scene part with guaranteed surface clearance (pipeable or direct) |
 | `hair_lock(target, root, tip_dir=(0,-1,0.15), len=0.22, width=0.045, thick=0.016, curl=0, flare_out=0.02, taper=0.88, clearance=0.004, segs=10, mirror_x=false)` | Build a scalp-rooted, BVH-collision-aware watertight anime hair blade over `target` tagged `"hair"` |
-| `extrude2d(outer, h0, h1, holes=[], axis=y)` | Extrude 2D polygon + optional holes from `h0` to `h1` (2-arg `extrude2d(outer, height)` uses `0..height`) |
+| `arc2d(r, start, end, segs=16, rx=, ry=, center=(0,0), closed=false)` | 2D circular or elliptical arc polyline `[(x, y), ...]` (angles in degrees) |
+| `arch2d(w, h, spring=, segs=12, center_x=0, base_y=0)` | CCW closed arch profile polygon for windows, portals, and `extrude2d` holes |
+| `offset2d(pts, delta, closed=true, miter_limit=4)` | Mitered 2D ring or polyline offset (pair with `arc2d` for curved wall footprints) |
+| `extrude2d(outer, h0, h1, holes=[], axis=y, wall=0, open=false)` | Extrude 2D polygon + optional holes from `h0` to `h1` (2-arg `extrude2d(outer, height)` uses `0..height`; `wall > 0, open=true` thickens an open polyline into a curved wall) |
 | `lathe(profile, segs=32, angle=360, axis=y)` | Revolve 2D `(radius, height)` profile list around `axis` |
 | `loft(sections, closed_caps=true, closed_loop=false, axis=y)` | Loft 2D sections `[(h0, pts2d_0), ...]` along `axis`, or 3D rings `[pts3d_0, ...]` (auto-resampled and twist-aligned) |
 | `sweep(profile, path, scale_end=1.0, twist=0.0, closed=false)` | Sweep a 2D closed profile along a 3D path using twist-free Bishop frames |
@@ -105,6 +118,15 @@ branch = skin_tree([
   ("fork_a", (0.12, 0.45, 0.0), 0.022, "mid", "twig"),
   ("fork_b", (-0.10, 0.42, 0.04), 0.020, "mid", "twig")
 ], subdivs=1, limb_segments=2)
+
+# Curved arcade wall + wall with an arched cutout (`base_y > 0` keeps hole strictly inside outer polygon)
+curved_wall = extrude2d(arc2d(4.0, 0, 120, segs=20), 0, 2.8, wall=0.35, open=true)
+arch_facade = extrude2d(
+  [(-2.0, 0.0), (2.0, 0.0), (2.0, 3.6), (-2.0, 3.6)],
+  -0.2, 0.2,
+  holes=[arch2d(1.6, 2.4, segs=12, base_y=0.35)],
+  axis=z
+)
 ```
 
 ## Topology & Surface Modifiers
@@ -116,14 +138,15 @@ branch = skin_tree([
 | `bevel(edges, width, segs=1)` | Chamfer (`segs=1`) or smooth fillet (`segs>=2`; `w=` alias) |
 | `shell(thickness, open=top, open_top=true)` | Hollow a solid into thin walls (`open=face_sel` or `open_top=false`) |
 | `solidify(thickness)` | Thicken an open surface (e.g. `plane()`) into a closed solid |
-| `bisect(normal=(0, 1, 0), offset=0, clear_inner=false, cap=true)` | Planar slice with optional watertight cap |
+| `bisect(normal=(0, 1, 0), offset=0, clear_inner=false, cap=true, plane=)` | Planar slice with optional watertight cap (pass `plane=` from `face_plane(...)` to reuse a queried plane) |
 | `loop_cut(at, dir=(0, 1, 0), cuts=1, slide=0.0, smooth=true, mirror_x=false, faces=all)` | Blender `Ctrl+R` edge-ring loop insertion across quad rings (watertight even across non-quad terminations; `smooth=true` uses Catmull-Rom curvature) |
 | `subsurf(levels=1, crease=false, angle=45.0)` | Catmull-Clark subdivision (`crease=true` keeps edges `>= angle` sharp; explicit weights from `crease()` are always honored) |
 | `crease(edges=all, weight=1.0, faces=all, boundary_of=...)` | Set explicit Catmull-Clark edge crease weights in `[0, 1]` on matching edges or perimeter edges (`boundary_of(faces)` / `boundary_of=sel`; `weight=0` clears); creases `>= 0.5` also split shading normals on bake/export |
 | `subdivide(levels=1)` | Linear midpoint/centroid quad subdivision (`0..4` levels) |
 | `cull_contacts([other], [eps=0.002])` | Drop faces 100% covered by flush opposite-facing opaque faces of `other` (mesh, part name, or list) or disconnected internal shells |
 | `cull_under(garments, max_depth=0.045, keep_rim=1)` | Strip unseen body skin faces occluded underneath opaque `garments` (mesh, part name, or list) while keeping `keep_rim` overlap rings and capping holes watertight |
-| `tag(name, faces=all)` | Assign a semantic face region tag (`region()` alias; clear with `""`) selectable via `by_tag(pattern_or_list)` (`by_region()` alias) |
+| `tag(name, faces=all)` | Assign/replace a semantic face region tag (`region()` alias; clear with `""`) selectable via `by_tag(pattern_or_list)` (`by_region()` alias) |
+| `add_tag(name, faces=all)` / `remove_tag(name, faces=all)` | Add or remove a face tag without overwriting existing tags (multi-tags coexist for material + structural anchors; also propagates on `group`) |
 | `transfer_tags(source, max_dist=0.0, normalize_bounds=true)` | Spatial nearest-triangle transfer of `RegionId` face tags from `source` mesh or part onto target faces |
 | `extract(faces=all, offset=0.006, thickness=0.004, border_smooth=2, flare=0.0, solid=true)` | Extract and solidify a surface-conforming garment/armor shell from selected faces (`region=`/`tag=` shorthand supported) |
 | `shrinkwrap(target, offset=0.004, mode="nearest\|normal", faces=all, blend=1.0, feather=0.0, max_dist=0.0, max_angle=0.0, relax=0)` | Conform vertices onto a target mesh or scene part with optional boundary `feather`, `max_dist`/`max_angle` guards against gap snapping, and tangential `relax` passes (`strength=` alias for `blend`) |
@@ -178,7 +201,7 @@ Attach physics colliders directly to meshes or groups without duplicating geomet
 
 ### Named Face Regions, Compound Selectors & Fitted Garments
 
-Use `tag()` and `by_tag()` (accepting exact names, `"a|b*"` wildcards, or lists `["chest", "abdomen"]`) to target materials, subdivision weights, or `extract()` garment shells cleanly onto any character or prop surface. Combine any face selectors with boolean algebra — intersection (`&`, `sel_and`), union (`+`, `sel_or`), difference (`-`, `sel_sub`), and complement (`!` / `not`, `sel_not`), with precedence `!` > `&` > `+`, `-` — and query bounds or landmarks via `region_min(mesh, sel)`, `region_max(mesh, sel)`, `region_size(mesh, sel)`, `region_center(mesh, sel)`, and `region_normal(mesh, sel)` (pipeable or direct; returning `(x, y, z)` tuples):
+Use `tag()` (replace) or `add_tag()` / `remove_tag()` (coexisting multi-tags) with `by_tag()` (accepting exact names, `"a|b*"` wildcards, or lists `["chest", "abdomen"]`) to target materials, subdivision weights, or `extract()` garment shells cleanly onto any character or prop surface. Multi-tags let a face carry both its material tag and a structural anchor tag (e.g. `tag("plaster") | add_tag("east_wall", faces=right)`) for `face_plane(..., tag="east_wall")` and `trim_against(..., tag="east_wall")`. Combine any face selectors with boolean algebra — intersection (`&`, `sel_and`), union (`+`, `sel_or`), difference (`-`, `sel_sub`), and complement (`!` / `not`, `sel_not`), with precedence `!` > `&` > `+`, `-` — and query bounds or landmarks via `region_min(mesh, sel)`, `region_max(mesh, sel)`, `region_size(mesh, sel)`, `region_center(mesh, sel)`, and `region_normal(mesh, sel)` (pipeable or direct; returning `(x, y, z)` tuples):
 
 ```python
 cuirass = body
@@ -230,7 +253,7 @@ Booleans use adaptive exact geometric predicates and constrained Delaunay retria
 flange = box(1.5, 0.22, 1.5)
   | bevel(vertical, 0.22, segs=3)
   | cut(cyl(0.24, 1.0))
-  | cut(cyl(0.085, 0.8), at=[(cos(rad(i * 60)) * 0.56, 0, sin(rad(i * 60)) * 0.56) for i in range(6)])
+  | cut(cyl(0.085, 0.8), at=[(cosd(i * 60) * 0.56, 0, sind(i * 60) * 0.56) for i in range(6)])
   | ground()
 ```
 

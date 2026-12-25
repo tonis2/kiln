@@ -14,16 +14,16 @@ _plate = box(1.50, 0.22, 1.50)
 
 _boss = cyl(0.46, 0.42, segs=32)
   | bevel(top_rim, 0.035, segs=2)
-  | move(0, 0.14, 0)
+  | move(y=0.14)
 
 _bolt_positions = [
-  (cos(rad(i * 60)) * 0.56, 0.0, sin(rad(i * 60)) * 0.56)
+  (cosd(i * 60) * 0.56, 0.0, sind(i * 60) * 0.56)
   for i in range(6)
 ]
 
 _center_bore = cyl(0.24, 1.20, segs=32) | mat(bore_steel)
 _bolt_hole = cyl(0.085, 0.80, segs=20) | mat(bore_steel)
-_keyway = box(0.10, 1.20, 0.20) | move(0.24, 0.0, 0.0) | mat(bore_steel)
+_keyway = box(0.10, 1.20, 0.20) | move(x=0.24) | mat(bore_steel)
 
 hub = _plate
   | mat(bronze_hub)

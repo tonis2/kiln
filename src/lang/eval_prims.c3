@@ -27,6 +27,7 @@ fn Value? EvalCtx.eval_prim_builtin(&self, Program* prog, Expr e, CallArg[] args
 	{
 		case "empty":         return self.eval_prim_empty(e, args);
 		case "box":           return self.eval_prim_box(prog, e, args);
+		case "box_bounds":    return self.eval_prim_box_bounds(prog, e, args);
 		case "sphere":        return self.eval_prim_sphere(prog, e, args);
 		case "icosphere":     return self.eval_prim_icosphere(prog, e, args);
 		case "cyl":           return self.eval_prim_cyl(prog, e, args);
@@ -56,28 +57,124 @@ fn Value? EvalCtx.eval_prim_empty(&self, Expr e, CallArg[] args)
 	return val_mesh(m, self.ev.allocator);
 }
 
-fn Value? EvalCtx.eval_prim_box(&self, Program* prog, Expr e, CallArg[] args)
+fn Vec3d? EvalCtx.parse_anchor_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	Expr ae = *prog.expr(eid);
+	if (ae.kind == IDENT && !self.has_bound_ident(ae.name))
+	{
+		switch (ae.name)
+		{
+			case "center": return { 0.0, 0.0, 0.0 };
+			case "bottom": return { 0.0, -1.0, 0.0 };
+			case "top":    return { 0.0, 1.0, 0.0 };
+			case "left":   return { -1.0, 0.0, 0.0 };
+			case "right":  return { 1.0, 0.0, 0.0 };
+			case "back":   return { 0.0, 0.0, -1.0 };
+			case "front":  return { 0.0, 0.0, 1.0 };
+			case "min":    return { -1.0, -1.0, -1.0 };
+			case "max":    return { 1.0, 1.0, 1.0 };
+			default: break;
+		}
+	}
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	if (v.kind == STRING)
+	{
+		switch (v.str)
+		{
+			case "center": return { 0.0, 0.0, 0.0 };
+			case "bottom": case "-y": return { 0.0, -1.0, 0.0 };
+			case "top":    case "+y": return { 0.0, 1.0, 0.0 };
+			case "left":   case "-x": return { -1.0, 0.0, 0.0 };
+			case "right":  case "+x": return { 1.0, 0.0, 0.0 };
+			case "back":   case "-z": return { 0.0, 0.0, -1.0 };
+			case "front":  case "+z": return { 0.0, 0.0, 1.0 };
+			case "min":    return { -1.0, -1.0, -1.0 };
+			case "max":    return { 1.0, 1.0, 1.0 };
+			default:
+				self.set_errorf(line, col, "Unknown anchor '%s' (expected bottom, top, center, left, right, front, back, min, max, or (ax, ay, az))", v.str);
+				return EVAL_ERROR~;
+		}
+	}
+	Vec3d a = self.expect_vec3(&v, line, col, "anchor")!;
+	if (a.x < -1.0 || a.x > 1.0 || a.y < -1.0 || a.y > 1.0 || a.z < -1.0 || a.z > 1.0)
+	{
+		self.set_error(line, col, "anchor tuple components must be in [-1, 1]");
+		return EVAL_ERROR~;
+	}
+	return a;
+}
+
+fn void apply_prim_anchor(PolyMesh* m, Vec3d anchor, bool lock_x = false, bool lock_y = false, bool lock_z = false) @local
+{
+	Aabb3d box = m.aabb();
+	if (!box.valid) return;
+	Vec3d half = box.size() * 0.5;
+	Vec3d center = box.center();
+	double dx = (!lock_x && anchor.x != 0.0) ? (-anchor.x * half.x - center.x) : 0.0;
+	double dy = (!lock_y && anchor.y != 0.0) ? (-anchor.y * half.y - center.y) : 0.0;
+	double dz = (!lock_z && anchor.z != 0.0) ? (-anchor.z * half.z - center.z) : 0.0;
+	if (dx != 0.0 || dy != 0.0 || dz != 0.0) mesh::op_move(m, dx, dy, dz);
+}
+
+fn void? EvalCtx.parse_axis_interval(&self, Value* v, sz line, sz col, String axis_name, double* size_out, double* center_out)
+{
+	Vec2d iv = self.expect_vec2(v, line, col, string::tformat("box %s interval", axis_name))!;
+	if (iv.y <= iv.x)
+	{
+		self.set_errorf(line, col, "box() %s interval must satisfy hi > lo (got %g..%g)", axis_name, iv.x, iv.y);
+		return EVAL_ERROR~;
+	}
+	*size_out = iv.y - iv.x;
+	*center_out = (iv.x + iv.y) * 0.5;
+}
+
+fn Value? EvalCtx.eval_prim_box(&self, Program* prog, Expr e, CallArg[] args) => @pool()
 {
 	double w = 0.0;
 	double h = 0.0;
 	double d = 0.0;
+	double cx = 0.0;
+	double cy = 0.0;
+	double cz = 0.0;
 	bool has_w = false;
 	bool has_h = false;
 	bool has_d = false;
+	bool has_ix = false;
+	bool has_iy = false;
+	bool has_iz = false;
+	bool has_min = false;
+	bool has_max = false;
+	Vec3d min_pt = { 0, 0, 0 };
+	Vec3d max_pt = { 0, 0, 0 };
+	bool has_anchor = false;
+	Vec3d anchor = { 0, 0, 0 };
 	sz pos = 0;
 
 	foreach (arg : args)
 	{
+		if (arg.name == "anchor")
+		{
+			anchor = self.parse_anchor_arg(prog, arg.value, arg.line, arg.col)!;
+			has_anchor = true;
+			continue;
+		}
 		Value v = self.eval_expr(prog, arg.value)!;
 		defer v.free();
-		double num = self.expect_num(&v, arg.line, arg.col, "box dimension")!;
 		if (arg.name.len == 0)
 		{
+			double num = self.expect_num(&v, arg.line, arg.col, "box dimension")!;
 			switch (pos)
 			{
-				case 0: w = num; has_w = true;
-				case 1: h = num; has_h = true;
-				case 2: d = num; has_d = true;
+				case 0:
+					if (has_ix) { self.set_error(arg.line, arg.col, "box() cannot specify both width and x= interval"); return EVAL_ERROR~; }
+					w = num; has_w = true;
+				case 1:
+					if (has_iy) { self.set_error(arg.line, arg.col, "box() cannot specify both height and y= interval"); return EVAL_ERROR~; }
+					h = num; has_h = true;
+				case 2:
+					if (has_iz) { self.set_error(arg.line, arg.col, "box() cannot specify both depth and z= interval"); return EVAL_ERROR~; }
+					d = num; has_d = true;
 				default:
 					self.set_error(arg.line, arg.col, "box() accepts 1 (cube) or 3 (w, h, d) arguments");
 					return EVAL_ERROR~;
@@ -88,15 +185,75 @@ fn Value? EvalCtx.eval_prim_box(&self, Program* prog, Expr e, CallArg[] args)
 		{
 			switch (arg.name)
 			{
-				case "w": case "width":  w = num; has_w = true;
-				case "h": case "height": h = num; has_h = true;
-				case "d": case "depth":  d = num; has_d = true;
-				case "s": case "size":   w = num; h = num; d = num; has_w = true; has_h = true; has_d = true;
+				case "w": case "width":
+					if (has_ix) { self.set_error(arg.line, arg.col, "box() cannot specify both w= and x= interval"); return EVAL_ERROR~; }
+					w = self.expect_num(&v, arg.line, arg.col, "box dimension")!; has_w = true;
+				case "h": case "height":
+					if (has_iy) { self.set_error(arg.line, arg.col, "box() cannot specify both h= and y= interval"); return EVAL_ERROR~; }
+					h = self.expect_num(&v, arg.line, arg.col, "box dimension")!; has_h = true;
+				case "d": case "depth":
+					if (has_iz) { self.set_error(arg.line, arg.col, "box() cannot specify both d= and z= interval"); return EVAL_ERROR~; }
+					d = self.expect_num(&v, arg.line, arg.col, "box dimension")!; has_d = true;
+				case "s": case "size":
+					if (has_ix || has_iy || has_iz) { self.set_error(arg.line, arg.col, "box() cannot combine s= with axis intervals"); return EVAL_ERROR~; }
+					double num = self.expect_num(&v, arg.line, arg.col, "box dimension")!;
+					w = num; h = num; d = num; has_w = true; has_h = true; has_d = true;
+				case "x":
+					if (has_w) { self.set_error(arg.line, arg.col, "box() cannot specify both w= and x= interval"); return EVAL_ERROR~; }
+					self.parse_axis_interval(&v, arg.line, arg.col, "x", &w, &cx)!;
+					has_w = true; has_ix = true;
+				case "y":
+					if (has_h) { self.set_error(arg.line, arg.col, "box() cannot specify both h= and y= interval"); return EVAL_ERROR~; }
+					self.parse_axis_interval(&v, arg.line, arg.col, "y", &h, &cy)!;
+					has_h = true; has_iy = true;
+				case "z":
+					if (has_d) { self.set_error(arg.line, arg.col, "box() cannot specify both d= and z= interval"); return EVAL_ERROR~; }
+					self.parse_axis_interval(&v, arg.line, arg.col, "z", &d, &cz)!;
+					has_d = true; has_iz = true;
+				case "min":
+					min_pt = self.expect_vec3(&v, arg.line, arg.col, "box min")!;
+					has_min = true;
+				case "max":
+					max_pt = self.expect_vec3(&v, arg.line, arg.col, "box max")!;
+					has_max = true;
 				default:
 					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'box'", arg.name);
 					return EVAL_ERROR~;
 			}
 		}
+	}
+
+	if (has_min || has_max)
+	{
+		if (!has_min || !has_max)
+		{
+			self.set_error(e.line, e.col, "box() requires both min= and max= when using bounds");
+			return EVAL_ERROR~;
+		}
+		if (has_w || has_h || has_d || has_ix || has_iy || has_iz)
+		{
+			self.set_error(e.line, e.col, "box() cannot combine min=/max= with dimensions or axis intervals");
+			return EVAL_ERROR~;
+		}
+		if (max_pt.x <= min_pt.x || max_pt.y <= min_pt.y || max_pt.z <= min_pt.z)
+		{
+			self.set_error(e.line, e.col, "box() requires max > min on all axes");
+			return EVAL_ERROR~;
+		}
+		w = max_pt.x - min_pt.x;
+		h = max_pt.y - min_pt.y;
+		d = max_pt.z - min_pt.z;
+		cx = (min_pt.x + max_pt.x) * 0.5;
+		cy = (min_pt.y + max_pt.y) * 0.5;
+		cz = (min_pt.z + max_pt.z) * 0.5;
+		has_w = true; has_h = true; has_d = true;
+		has_ix = true; has_iy = true; has_iz = true;
+	}
+
+	if (has_anchor && ((has_ix && anchor.x != 0.0) || (has_iy && anchor.y != 0.0) || (has_iz && anchor.z != 0.0)))
+	{
+		self.set_error(e.line, e.col, "box() anchor= cannot shift an axis already fixed by an interval or min=/max=");
+		return EVAL_ERROR~;
 	}
 
 	if (pos == 1 && !has_h && !has_d)
@@ -108,11 +265,86 @@ fn Value? EvalCtx.eval_prim_box(&self, Program* prog, Expr e, CallArg[] args)
 	}
 	if (!has_w || !has_h || !has_d)
 	{
-		self.set_error(e.line, e.col, "box() requires (s) or (w, h, d)");
+		self.set_error(e.line, e.col, "box() requires (s), (w, h, d), x=/y=/z= intervals, or min=/max=");
 		return EVAL_ERROR~;
 	}
 	PolyMesh? m = mesh::prim_box(w, h, d, self.ev.allocator);
 	if (catch m) return self.prim_err(e.line, e.col, "box");
+	if (has_ix || has_iy || has_iz) mesh::op_move(&m, cx, cy, cz);
+	if (has_anchor) apply_prim_anchor(&m, anchor, has_ix, has_iy, has_iz);
+	return val_mesh(m, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_prim_box_bounds(&self, Program* prog, Expr e, CallArg[] args)
+{
+	bool has_min = false;
+	bool has_max = false;
+	Vec3d min_pt = { 0, 0, 0 };
+	Vec3d max_pt = { 0, 0, 0 };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			if (pos == 0 && v.kind == RECORD && args.len == 1)
+			{
+				if (v.fields != null)
+				{
+					foreach (&f : *v.fields)
+					{
+						if (f.key == "min") { min_pt = self.expect_vec3(&f.val, arg.line, arg.col, "box_bounds min")!; has_min = true; }
+						else if (f.key == "max") { max_pt = self.expect_vec3(&f.val, arg.line, arg.col, "box_bounds max")!; has_max = true; }
+					}
+				}
+			}
+			else if (pos == 0)
+			{
+				min_pt = self.expect_vec3(&v, arg.line, arg.col, "box_bounds min")!;
+				has_min = true;
+			}
+			else if (pos == 1)
+			{
+				max_pt = self.expect_vec3(&v, arg.line, arg.col, "box_bounds max")!;
+				has_max = true;
+			}
+			else
+			{
+				self.set_error(arg.line, arg.col, "box_bounds() accepts (min_pt, max_pt) or (bounds_record)");
+				return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "min": min_pt = self.expect_vec3(&v, arg.line, arg.col, "box_bounds min")!; has_min = true;
+				case "max": max_pt = self.expect_vec3(&v, arg.line, arg.col, "box_bounds max")!; has_max = true;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'box_bounds'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_min || !has_max)
+	{
+		self.set_error(e.line, e.col, "box_bounds() requires (min_pt, max_pt) or a bounds record {min, max}");
+		return EVAL_ERROR~;
+	}
+	if (max_pt.x <= min_pt.x || max_pt.y <= min_pt.y || max_pt.z <= min_pt.z)
+	{
+		self.set_error(e.line, e.col, "box_bounds() requires max > min on all axes");
+		return EVAL_ERROR~;
+	}
+	Vec3d sz_v = max_pt - min_pt;
+	Vec3d mid = (min_pt + max_pt) * 0.5;
+	PolyMesh? m = mesh::prim_box(sz_v.x, sz_v.y, sz_v.z, self.ev.allocator);
+	if (catch m) return self.prim_err(e.line, e.col, "box_bounds");
+	mesh::op_move(&m, mid.x, mid.y, mid.z);
 	return val_mesh(m, self.ev.allocator);
 }
 
@@ -374,11 +606,19 @@ fn Value? EvalCtx.eval_prim_cyl(&self, Program* prog, Expr e, CallArg[] args)
 	int segs = 24;
 	Axis axis = Y;
 	double phase = 0.0;
+	bool has_anchor = false;
+	Vec3d anchor = { 0, 0, 0 };
 	String[*] pos_names = { "r", "h", "segs", "axis", "phase" };
 	sz pos = 0;
 
 	foreach (arg : args)
 	{
+		if (arg.name == "anchor")
+		{
+			anchor = self.parse_anchor_arg(prog, arg.value, arg.line, arg.col)!;
+			has_anchor = true;
+			continue;
+		}
 		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "cyl")!;
 		if (key == "axis")
 		{
@@ -405,6 +645,7 @@ fn Value? EvalCtx.eval_prim_cyl(&self, Program* prog, Expr e, CallArg[] args)
 	}
 	PolyMesh? m = mesh::prim_cyl(r, h, segs, axis, self.ev.allocator, phase_deg: phase);
 	if (catch m) return self.prim_err(e.line, e.col, "cyl");
+	if (has_anchor) apply_prim_anchor(&m, anchor);
 	return val_mesh(m, self.ev.allocator);
 }
 
@@ -426,12 +667,20 @@ fn Value? EvalCtx.eval_prim_cone(&self, Program* prog, Expr e, CallArg[] args)
 	int segs = 24;
 	Axis axis = Y;
 	double phase = 0.0;
+	bool has_anchor = false;
+	Vec3d anchor = { 0, 0, 0 };
 	String[*] pointed_pos = { "r_bottom", "h" };
 	String[*] frustum_pos = { "r_bottom", "r_top", "h", "segs", "axis", "phase" };
 	sz pos = 0;
 
 	foreach (arg : args)
 	{
+		if (arg.name == "anchor")
+		{
+			anchor = self.parse_anchor_arg(prog, arg.value, arg.line, arg.col)!;
+			has_anchor = true;
+			continue;
+		}
 		String key = self.resolve_arg_key(arg, &pos, two_arg_pointed ? pointed_pos[..] : frustum_pos[..], "cone")!;
 		if (key == "axis")
 		{
@@ -466,6 +715,7 @@ fn Value? EvalCtx.eval_prim_cone(&self, Program* prog, Expr e, CallArg[] args)
 	}
 	PolyMesh? m = mesh::prim_cone(r_bot, r_top, h, segs, axis, self.ev.allocator, phase_deg: phase);
 	if (catch m) return self.prim_err(e.line, e.col, "cone");
+	if (has_anchor) apply_prim_anchor(&m, anchor);
 	return val_mesh(m, self.ev.allocator);
 }
 
@@ -2058,6 +2308,182 @@ fn Value? EvalCtx.eval_builder_offset2d(&self, Program* prog, Expr e, CallArg[] 
 
 	Value out = val_seq(LIST, self.ev.allocator, offset_pts.len());
 	foreach (p : offset_pts) out.elems.push(val_vec2_tuple(p, self.ev.allocator));
+	return out;
+}
+
+fn Value? EvalCtx.eval_builder_arc2d(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	if (piped != null)
+	{
+		self.set_error(e.line, e.col, "'arc2d' cannot receive a piped target");
+		return EVAL_ERROR~;
+	}
+	double rx = 0.0;
+	double ry = 0.0;
+	bool has_r = false;
+	bool has_rx = false;
+	bool has_ry = false;
+	double start_deg = 0.0;
+	double end_deg = 90.0;
+	bool has_start = false;
+	bool has_end = false;
+	int segs = 16;
+	Vec2d center = { 0.0, 0.0 };
+	bool closed = false;
+	String[*] pos_names = { "r", "start", "end", "segs" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "arc2d")!;
+		switch (key)
+		{
+			case "r": case "radius":
+				double r = self.expect_num(&v, arg.line, arg.col, "arc2d r")!;
+				if (!has_rx) rx = r;
+				if (!has_ry) ry = r;
+				has_r = true;
+			case "rx":
+				rx = self.expect_num(&v, arg.line, arg.col, "arc2d rx")!;
+				has_rx = true;
+			case "ry":
+				ry = self.expect_num(&v, arg.line, arg.col, "arc2d ry")!;
+				has_ry = true;
+			case "start": case "start_deg": case "a0":
+				start_deg = self.expect_num(&v, arg.line, arg.col, "arc2d start")!;
+				has_start = true;
+			case "end": case "end_deg": case "a1":
+				end_deg = self.expect_num(&v, arg.line, arg.col, "arc2d end")!;
+				has_end = true;
+			case "segs": case "segments":
+				segs = self.expect_int(&v, arg.line, arg.col, "arc2d segs")!;
+			case "center": case "c":
+				center = self.expect_vec2(&v, arg.line, arg.col, "arc2d center")!;
+			case "closed":
+				closed = self.expect_bool(&v, arg.line, arg.col, "arc2d closed")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'arc2d'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_r && !(has_rx && has_ry))
+	{
+		self.set_error(e.line, e.col, "arc2d() requires r (or both rx and ry)");
+		return EVAL_ERROR~;
+	}
+	if (!has_start || !has_end)
+	{
+		self.set_error(e.line, e.col, "arc2d() requires start and end angles in degrees");
+		return EVAL_ERROR~;
+	}
+	if (rx <= 0.0 || ry <= 0.0)
+	{
+		self.set_error(e.line, e.col, "arc2d() radii must be > 0");
+		return EVAL_ERROR~;
+	}
+	if (segs < 1 || segs > (int)MAX_RANGE_LEN)
+	{
+		self.set_errorf(e.line, e.col, "arc2d() segs must be in 1..%d", MAX_RANGE_LEN);
+		return EVAL_ERROR~;
+	}
+
+	sz count = closed ? (sz)segs : (sz)segs + 1;
+	Value out = val_seq(LIST, self.ev.allocator, count);
+	defer catch out.free();
+	double span = end_deg - start_deg;
+	for (sz i = 0; i < count; i++)
+	{
+		double deg = (!closed && i == (sz)segs) ? end_deg : (start_deg + span * ((double)i / (double)segs));
+		double rad = kmath::deg_to_rad(deg);
+		out.elems.push(val_vec2_tuple({ center.x + rx * math::cos(rad), center.y + ry * math::sin(rad) }, self.ev.allocator));
+	}
+	return out;
+}
+
+fn Value? EvalCtx.eval_builder_arch2d(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	if (piped != null)
+	{
+		self.set_error(e.line, e.col, "'arch2d' cannot receive a piped target");
+		return EVAL_ERROR~;
+	}
+	double w = 0.0;
+	double h = 0.0;
+	bool has_w = false;
+	bool has_h = false;
+	double spring = 0.0;
+	bool has_spring = false;
+	int segs = 12;
+	double cx = 0.0;
+	double base_y = 0.0;
+	String[*] pos_names = { "w", "h", "spring", "segs", "center_x", "base_y" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "arch2d")!;
+		switch (key)
+		{
+			case "w": case "width":
+				w = self.expect_num(&v, arg.line, arg.col, "arch2d w")!;
+				has_w = true;
+			case "h": case "height":
+				h = self.expect_num(&v, arg.line, arg.col, "arch2d h")!;
+				has_h = true;
+			case "spring":
+				spring = self.expect_num(&v, arg.line, arg.col, "arch2d spring")!;
+				has_spring = true;
+			case "segs": case "segments":
+				segs = self.expect_int(&v, arg.line, arg.col, "arch2d segs")!;
+			case "center_x": case "cx":
+				cx = self.expect_num(&v, arg.line, arg.col, "arch2d center_x")!;
+			case "base_y": case "y0":
+				base_y = self.expect_num(&v, arg.line, arg.col, "arch2d base_y")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'arch2d'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_w || !has_h)
+	{
+		self.set_error(e.line, e.col, "arch2d() requires w and h");
+		return EVAL_ERROR~;
+	}
+	if (w <= 0.0 || h <= 0.0)
+	{
+		self.set_error(e.line, e.col, "arch2d() w and h must be > 0");
+		return EVAL_ERROR~;
+	}
+	if (!has_spring) spring = math::max(0.0, h - w * 0.5);
+	if (spring < 0.0 || spring >= h)
+	{
+		self.set_error(e.line, e.col, "arch2d() requires 0 <= spring < h");
+		return EVAL_ERROR~;
+	}
+	if (segs < 2 || segs > (int)MAX_RANGE_LEN)
+	{
+		self.set_errorf(e.line, e.col, "arch2d() segs must be in 2..%d", MAX_RANGE_LEN);
+		return EVAL_ERROR~;
+	}
+
+	double rx = w * 0.5;
+	double ry = h - spring;
+	bool skip_ends = (spring <= 1e-12);
+	Value out = val_seq(LIST, self.ev.allocator, (sz)segs + 3);
+	out.elems.push(val_vec2_tuple({ cx - rx, base_y }, self.ev.allocator));
+	out.elems.push(val_vec2_tuple({ cx + rx, base_y }, self.ev.allocator));
+	for (int i = 0; i <= segs; i++)
+	{
+		if (skip_ends && (i == 0 || i == segs)) continue;
+		double rad = kmath::deg_to_rad(180.0 * ((double)i / (double)segs));
+		out.elems.push(val_vec2_tuple({ cx + rx * math::cos(rad), base_y + spring + ry * math::sin(rad) }, self.ev.allocator));
+	}
 	return out;
 }
 

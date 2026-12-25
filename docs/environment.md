@@ -105,6 +105,10 @@ Tag every sub-mesh inside Stage 1 & 2 macros using stable material names:
 
 Because `apply_plaza_mats(m)` binds materials with `faces=by_tag("...")` — and `mat(...)` propagates recursively into `group(...)` assemblies — you can iterate on colors, weathering, or swap `.ktx2` texture packs in one file without touching a single modeling coordinate.
 
+### Multi-Tag Anchors
+
+Faces can carry both a material tag and one or more structural anchor tags using `add_tag(...)` / `remove_tag(...)` instead of overwriting the material tag with `tag(...)`. For example, `wall | tag("plaster") | add_tag("east_wall", faces=right)` keeps the wall plaster-shaded while exposing a clean `"east_wall"` plane for `face_plane(wall, tag="east_wall")` and `trim_against(wall, tag="east_wall")`.
+
 ---
 
 ## 4. Proven Architectural Recipes & Common Pitfalls
@@ -118,7 +122,7 @@ Always derive the slope angle from the **wall half-depth `hd = d * 0.5`**, then 
 ```python
 def ridge_roof(w=4.6, d=5.2, rise=2.35, overhang_z=0.45, overhang_x=0.10, thick=0.14) {
   hd = d * 0.5
-  pitch = deg(atan2(rise, hd))
+  pitch = atan2d(rise, hd)
   eave_drop = overhang_z * (rise / hd)
   total_run = hd + overhang_z
   total_drop = rise + eave_drop
@@ -126,29 +130,31 @@ def ridge_roof(w=4.6, d=5.2, rise=2.35, overhang_z=0.45, overhang_x=0.10, thick=
   rw = w + overhang_x * 2.0
 
   # Project UVs FLAT before tilting so parallax roof tiles run cleanly down the slope
-  front = box(rw, thick, slope_len + 0.04)
-    | move(0, thick * 0.5, slope_len * 0.5 - 0.02)
+  front = box(rw, thick, slope_len + 0.04, anchor=bottom)
+    | move(z=slope_len * 0.5 - 0.02)
     | uv_project(mode="box", scale=1.0, flip_v=true)
-    | rot(pitch, 0, 0)
-    | move(0, rise, 0)
+    | rx(pitch)
+    | move(y=rise)
 
   # Rotate to pitch FIRST, then spin 180 deg around Y for exact back-slope symmetry
-  back = box(rw - 0.012, thick, slope_len + 0.04)
-    | move(0, thick * 0.5, slope_len * 0.5 - 0.02)
+  back = box(rw - 0.012, thick, slope_len + 0.04, anchor=bottom)
+    | move(z=slope_len * 0.5 - 0.02)
     | uv_project(mode="box", scale=1.0, flip_v=true)
-    | rot(pitch, 0, 0)
-    | rot(0, 180, 0)
-    | move(0, rise, 0)
+    | rx(pitch)
+    | ry(180)
+    | move(y=rise)
 
-  ridge = box(rw + 0.06, 0.16, 0.22) | bevel(all, 0.035, segs=1) | move(0, rise + thick * 0.65, 0)
+  ridge = box(rw + 0.06, 0.16, 0.22) | bevel(all, 0.035, segs=1) | move(y=rise + thick * 0.65)
   gable_pts = [(-hd + 0.02, -0.02), (hd - 0.02, -0.02), (0.0, rise)]
   gables = extrude2d(gable_pts, -w * 0.49, w * 0.49, axis=x) | flat() | tag("plaster")
-  eaves = merge([
-    box(rw - 0.02, 0.10, 0.06) | move(0, -eave_drop - 0.02, sz * (total_run - 0.05))
-    for sz in [-1, 1]
-  ]) | tag("timber")
 
-  merge([merge([front, back, ridge]) | tag("roof_tile"), gables, eaves])
+  assemble {
+    with tag("roof_tile") { front; back; ridge }
+    gables
+    with tag("timber") {
+      [box(rw - 0.02, 0.10, 0.06) | move(y=-eave_drop - 0.02, z=sz * (total_run - 0.05)) for sz in [-1, 1]]
+    }
+  }
 }
 ```
 
@@ -164,7 +170,7 @@ For already-tilted roof slabs, call `uv_project(mode="slope", scale=1.0)` so `U`
 When connecting a straight street to a circular plaza at `y = 0.0`:
 - Avoid stacking overlapping road strips on the same `y = 0.0` plane (causes `z_fighting`).
 - Avoid boolean `box(...) | cut(cyl(..., segs=48))` across huge spans (produces skinny cap triangles).
-- Instead, sample the exact plaza outer arc in 2D and extrude one clean watertight polygon with matching world-scale UVs:
+- Instead, sample the exact plaza outer arc in 2D and extrude one clean watertight polygon with matching world-scale UVs (for curved walls, curbs, or retaining edges, pair `arc2d(...)` with `offset2d(...)` or `extrude2d(..., wall=0.35, open=true)`):
 
 ```python
 def street_ground_abutting_plaza(r_plaza=14.5) {
@@ -172,13 +178,9 @@ def street_ground_abutting_plaza(r_plaza=14.5) {
   z_min = -10.8
   z_max = 13.2
   x_end = -87.0
-  n = 24
   arc_pts = [
-    (
-      -sqrt(max(1.0, r * r - (z_max - (i / n) * (z_max - z_min)) * (z_max - (i / n) * (z_max - z_min)))),
-      z_max - (i / n) * (z_max - z_min)
-    )
-    for i in range(n + 1)
+    { x = -sqrt(max(1.0, r * r - z * z)); (x, z) }
+    for z in linspace(z_max, z_min, 25)
   ]
   extrude2d(arc_pts + [(x_end, z_min), (x_end, z_max)], -0.35, 0.0, axis=y)
     | flat()
@@ -258,15 +260,15 @@ For authored terrain, pair `heightfield(...) | carve_curve(...) | paint_vcolor(c
 Keep static architecture in static parts and isolate moving elements (windmill rotors, waterwheels, hanging signs, clock hands, flickering torches) as dedicated named nodes with explicit world `pivot((x, y, z))`:
 
 ```python
-_HUB = (-12.2 + 2.37 * sin(rad(28.0)), 13.65, -39.0 + 2.37 * cos(rad(28.0)))
+_WM_FRAME = frame(pos=(-12.2, 0, -39.0), rot=(0, 28.0, 0))
+_HUB = xform_point((0, 13.65, 2.37), frame=_WM_FRAME)
 
 wm_rotor = windmill_sails(blade_len=5.4, sail_w=1.05, tilt_deg=20.0)
   | move(0, 13.65, 2.37)
-  | rot(0, 28.0, 0)
-  | move(-12.2, 0, -39.0)
+  | xform(_WM_FRAME)
   | pivot(_HUB)
   | apply_windmill_mats()
-  | anim(spin(axis=(sin(rad(28.0)), 0.0, cos(rad(28.0))), rpm=3.0), clip="wind")
+  | anim(spin(axis=xform_dir((0, 0, 1), frame=_WM_FRAME), rpm=3.0), clip="wind")
 ```
 
 In your game engine, mark static buildings `static = true` / `collides = true` and exclude animated rotor/banner nodes from static shadow caches and collision. You can also author `point_light`/`spot_light`/`dir_light`, `camera`, `socket`/`marker` spawn nodes, simplified proxy colliders (`collider(proxy, mode="convex")`), and invisible `trigger_box(...)` volumes directly in `scene.kiln`. See [Scene & Prop Animations](animations.md) for full `anim(...)` and `clip(...)` details.
@@ -289,8 +291,9 @@ kiln eval kiln/greybox.kiln --channel clay --width 1280 --height 720 \
   --persp --fov 52 --cam-pos -57.0,2.1,1.6 --cam-target -71.5,4.2,1.0 \
   --preview front:greybox_zone3.png
 
-# Stage 4: Full geometry + cross-group contact + z-fighting audit
+# Stage 4: Full geometry + cross-group contact + z-fighting audit (use --compact / --severity warning / --print)
 kiln inspect kiln/greybox.kiln --lint --contacts cross-group
+kiln inspect kiln/greybox.kiln --lint --compact --severity warning --print "bounds(zone1_houses)"
 
 # Render directly from a named scene camera(...)
 kiln eval kiln/scene.kiln --camera hero_cam --preview iso:hero_cam.png

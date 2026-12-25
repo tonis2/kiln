@@ -209,10 +209,11 @@ material brazier_embers {
 
 # 10-flute scalloped Doric ring with crisp arris ridges and concave carved troughs.
 def fluted_ring(r, n=10, depth=0.13) = [
-  (
-    cos(rad(i * 360.0 / (n * 3))) * (i % 3 == 0 ? r : r * (1.0 - depth)),
-    sin(rad(i * 360.0 / (n * 3))) * (i % 3 == 0 ? r : r * (1.0 - depth))
-  )
+  {
+    a = i * 360.0 / (n * 3)
+    ri = (i % 3 == 0) ? r : r * (1.0 - depth)
+    (cosd(a) * ri, sind(a) * ri)
+  }
   for i in range(n * 3)
 ]
 
@@ -251,20 +252,20 @@ _col_echinus = lathe([
   (0.248, 2.350), (0.294, 2.420), (0.295, 2.450), (0.0, 2.450)
 ], segs=12) | smooth(angle=55) | mat(aged_marble)
 
-_col_full = box(0.60, 0.13, 0.60) | bevel(top_rim, 0.018, segs=1) | move(0, 0.065, 0) | mat(carved_limestone)
+_col_full = box(0.60, 0.13, 0.60, anchor=bottom) | bevel(top_rim, 0.018, segs=1) | mat(carved_limestone)
   | add(_col_attic) | add(_col_shaft) | add(_col_echinus)
-  | add(box(0.62, 0.13, 0.62) | bevel(all, 0.016, segs=1) | move(0, 2.495, 0) | mat(aged_marble))
+  | add(box(0.62, 0.13, 0.62, anchor=bottom) | bevel(all, 0.016, segs=1) | move(y=2.43) | mat(aged_marble))
 
 # Front-right column snaps at ~54% height with a two-plane faceted stone fracture.
 _col_broken = _col_full
   | bisect(normal=(0.40, 1.0, 0.26), offset=1.28, clear_inner=false, cap=true)
   | bisect(normal=(-0.48, 1.0, 0.36), offset=1.34, clear_inner=false, cap=true)
 
-columns = (
-  [_col_full | move(x, 0, 0.58) for x in [-1.60, -0.64, 0.64]]
-  + [_col_full | move(x, 0, -0.58) for x in [-1.60, 1.60]]
-  + [_col_broken | move(1.60, 0, 0.58)]
-) | merge() | on(stylobate)
+columns = assemble {
+  [_col_full | move(x, 0, 0.58) for x in [-1.60, -0.64, 0.64]] | merge()
+  [_col_full | move(x, 0, -0.58) for x in [-1.60, 1.60]] | merge()
+  _col_broken | move(1.60, 0, 0.58)
+} | on(stylobate)
 
 # --- 3. Three-Tier Stepped Ruin Entablature, Recessed Pediment & Sun Medallion ---
 
@@ -285,13 +286,13 @@ _pediment = extrude2d([(-2.06, 0.69), (-2.06, 0.76), (0.0, 1.48), (2.06, 0.76), 
   | add(_sun_medallion)
   | bisect(normal=(0.86, 0.32, 0.39), offset=1.22, clear_inner=false, cap=true)
 
-_frieze_cornice = box(3.78, 0.32, 1.76) | move(0, 0.40, 0)
+_frieze_cornice = box(3.78, 0.32, 1.76) | move(y=0.40)
   | add(triglyph(0.26), at=[(x, 0.41, 0.88) for x in [-1.60, -1.12, -0.64, 0.0, 0.64, 1.12, 1.60]])
-  | add(triglyph(0.26) | rot(0, -90, 0), at=[(-1.89, 0.41, z) for z in [-0.58, 0.0, 0.58]])
-  | add(triglyph(0.26) | rot(0, 90, 0), at=[(1.89, 0.41, z) for z in [-0.58, 0.0, 0.58]])
-  | add(box(0.10, 0.055, 0.08), at=[(-1.68 + i * 0.28, 0.575, 0.91) for i in range(13)])
-  | add(box(0.08, 0.055, 0.10), at=[(x, 0.575, -0.70 + i * 0.28) for x in [-1.92, 1.92] for i in range(6)])
-  | add(box(4.20, 0.12, 2.14) | bevel(all, 0.018, segs=1) | move(0, 0.66, 0))
+  | add(triglyph(0.26) | ry(-90), at=[(-1.89, 0.41, z) for z in [-0.58, 0.0, 0.58]])
+  | add(triglyph(0.26) | ry(90), at=[(1.89, 0.41, z) for z in [-0.58, 0.0, 0.58]])
+  | add(box(0.10, 0.055, 0.08), at=[(x, 0.575, 0.91) for x in linspace(-1.68, 1.68, 13)])
+  | add(box(0.08, 0.055, 0.10), at=[(x, 0.575, z) for x in [-1.92, 1.92] for z in linspace(-0.70, 0.70, 6)])
+  | add(box(4.20, 0.12, 2.14) | bevel(all, 0.018, segs=1) | move(y=0.66))
   | mat(aged_marble)
   | bisect(normal=(0.76, 0.18, 0.62), offset=1.32, clear_inner=false, cap=true)
   | bisect(normal=(0.62, 0.52, 0.59), offset=1.44, clear_inner=false, cap=true)
@@ -320,25 +321,29 @@ _brazier_basin = lathe([
 _embers = icosphere(0.300, subdiv=2) | scale(1.0, 0.38, 1.0)
   | displace(amp=0.026, scale=6.0, octaves=3, seed=9) | move(0, 0.892, 0) | mat(brazier_embers)
 
-_brazier = cyl(0.31, 0.09, segs=8) | rot(0, 22.5, 0) | bevel(top_rim, 0.014, segs=1) | move(0, 0.045, 0) | mat(carved_limestone)
-  | add(cyl(0.25, 0.09, segs=8) | rot(0, 22.5, 0) | bevel(top_rim, 0.012, segs=1) | move(0, 0.115, 0) | mat(aged_marble))
-  | add(_brazier_basin) | add(_tripod_legs) | add(_embers) | move(0, 0, 0.25) | on(stylobate)
+_brazier = cyl(0.31, 0.09, segs=8, anchor=bottom) | ry(22.5) | bevel(top_rim, 0.014, segs=1) | mat(carved_limestone)
+  | add(cyl(0.25, 0.09, segs=8, anchor=bottom) | ry(22.5) | bevel(top_rim, 0.012, segs=1) | move(y=0.07) | mat(aged_marble))
+  | add(_brazier_basin) | add(_tripod_legs) | add(_embers) | move(z=0.25) | on(stylobate)
 
 _fallen_drum = extrude2d(fluted_ring(0.195), -0.46, 0.46, axis=y) | smooth(angle=40)
   | bisect(normal=(0.45, 1.0, 0.15), offset=0.34, clear_inner=false, cap=true)
-  | rot(0, 0, 90) | rot(0, -34, 0) | move(0, 0.172, 0)
+  | rz(90) | ry(-34) | move(y=0.172)
   | bisect(normal=(0, 1, 0), offset=0.0, clear_inner=true, cap=true)
   | ground() | move(2.96, 0, 0.86) | mat(aged_marble)
 
 _fallen_cornice = box(0.62, 0.34, 0.44) | bevel(all, 0.018, segs=1)
-  | add(box(0.68, 0.09, 0.50) | bevel(all, 0.012, segs=1) | move(0, 0.18, 0))
+  | add(box(0.68, 0.09, 0.50) | bevel(all, 0.012, segs=1) | move(y=0.18))
   | add(triglyph(0.24) | move(0, -0.02, 0.22))
   | bisect(normal=(0.65, 0.45, 0.30), offset=0.18, clear_inner=false, cap=true)
-  | rot(0, -24, 0) | ground() | move(2.86, 0, -0.34) | mat(aged_marble)
+  | ry(-24) | ground() | move(2.86, 0, -0.34) | mat(aged_marble)
 
-ruins_and_brazier = [
-  _brazier, _fallen_drum, _fallen_cornice,
-  rock_crag(w=0.72, h=0.46, d=0.58, seed=11, res=24, target_tris=180) | rot(0, 35, 0) | move(2.86, 0, 1.56) | mat(mossy_rubble),
-  rock_boulder(r=0.25, seed=37, amp=0.070, freq=3.4, res=22, target_tris=150) | scale(1.22, 0.78, 0.92) | move(3.24, 0, 0.20) | mat(mossy_rubble),
-  rock_crag(w=0.66, h=0.42, d=0.52, seed=23, res=24, target_tris=170) | rot(0, -55, 0) | move(-2.86, 0, 1.14) | mat(mossy_rubble)
-] | merge()
+ruins_and_brazier = assemble {
+  _brazier
+  _fallen_drum
+  _fallen_cornice
+  with mat(mossy_rubble) {
+    rock_crag(w=0.72, h=0.46, d=0.58, seed=11, res=24, target_tris=180) | ry(35) | move(2.86, 0, 1.56)
+    rock_boulder(r=0.25, seed=37, amp=0.070, freq=3.4, res=22, target_tris=150) | scale(1.22, 0.78, 0.92) | move(3.24, 0, 0.20)
+    rock_crag(w=0.66, h=0.42, d=0.52, seed=23, res=24, target_tris=170) | ry(-55) | move(-2.86, 0, 1.14)
+  }
+}

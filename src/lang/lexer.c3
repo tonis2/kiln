@@ -26,6 +26,7 @@ enum TokenKind : int (String label)
 	KW_FOR      { "'for'" },
 	KW_IN       { "'in'" },
 	KW_IF       { "'if'" },
+	KW_ELSE     { "'else'" },
 	KW_TRUE     { "'true'" },
 	KW_FALSE    { "'false'" },
 	KW_AND      { "'and'" },
@@ -49,6 +50,7 @@ enum TokenKind : int (String label)
 	// Operators
 	EQ          { "'='" },
 	EQ_EQ       { "'=='" },
+	FAT_ARROW   { "'=>'" },
 	BANG_EQ     { "'!='" },
 	LT          { "'<'" },
 	LT_EQ       { "'<='" },
@@ -132,6 +134,7 @@ fn TokenKind keyword_kind(String word) @local
 		case "for":      return KW_FOR;
 		case "in":       return KW_IN;
 		case "if":       return KW_IF;
+		case "else":     return KW_ELSE;
 		case "true":     return KW_TRUE;
 		case "false":    return KW_FALSE;
 		case "and":      return KW_AND;
@@ -401,7 +404,19 @@ fn Token? Lexer.next(&self, DString* err_out = null)
 		case '*': kind = STAR;
 		case '/': kind = SLASH;
 		case '%': kind = PERCENT;
-		case '=': kind = lex_match(self, '=') ? EQ_EQ : EQ;
+		case '=':
+			if (lex_match(self, '='))
+			{
+				kind = EQ_EQ;
+			}
+			else if (lex_match(self, '>'))
+			{
+				kind = FAT_ARROW;
+			}
+			else
+			{
+				kind = EQ;
+			}
 		case '!': kind = lex_match(self, '=') ? BANG_EQ : BANG;
 		case '<': kind = lex_match(self, '=') ? LT_EQ : LT;
 		case '>': kind = lex_match(self, '=') ? GT_EQ : GT;

@@ -52,70 +52,72 @@ material ruby = pbr(color="#f0b8c0", rough=0.04, metal=0.0)
 # ---------------------------------------------------------------- body & lid
 
 # Only vertical edges are filleted so the lid and straps seat flush on the top rim
-body = box(W, H, D)
+body = box(W, H, D, anchor=bottom)
   | bevel(vertical, 0.014, segs=2)
-  | ground()
   | mat(chest_oak)
 
 # Half-cylinder barrel lid hinged on the body's top face
 lid = cyl(R, W, segs=LID_SEGS, axis=x)
   | bisect(normal=(0, -1, 0), offset=0, cap=true)
-  | move(0, H, 0)
+  | move(y=H)
   | mat(chest_oak)
 
 # ---------------------------------------------------------------- iron straps
 
-# Front/back vertical straps on the body
 _body_straps = [
-  box(0.07, H, T) | bevel(all, 0.003) | ground() | move(x, 0, R + T * 0.5) | mirror(z)
+  box(0.07, H, T, anchor=bottom) | bevel(all, 0.003) | move(x, 0, R + T * 0.5) | sym(z)
   for x in band_x
-] | merge()
+]
 
-# Arched straps wrapping over the lid
 _lid_straps = [
   cyl(R + T, 0.07, segs=LID_SEGS, axis=x)
     | cut(cyl(R, 0.10, segs=LID_SEGS, axis=x))
     | bisect(normal=(0, -1, 0), offset=0, cap=true)
-    | move(x, H, 0)
+    | move(x=x, y=H)
   for x in band_x
-] | merge()
+]
 
-# L-shaped corner guards on all four vertical edges
 _g = 0.075
-_corner_guards = box(_g, H, _g)
-  | move(W * 0.5 - _g * 0.5 + T, H * 0.5, R - _g * 0.5 + T)
-  | cut(box(W, H + 0.1, D) | move(0, H * 0.5, 0))
-  | mirror(x)
-  | mirror(z)
+_corner_guards = box(_g, H, _g, anchor=bottom)
+  | move(x=W * 0.5 - _g * 0.5 + T, z=R - _g * 0.5 + T)
+  | cut(box(W, H + 0.1, D, anchor=bottom))
+  | sym(x)
+  | sym(z)
 
 # Rivets along every front/back strap: 6 smooth-shaded sides (36 tris) read as round at prop scale
 _rivets = [
-  rivet(r=0.011, h=0.007, segs=6, rings=2) | rot(90, 0, 0) | move(x, 0.05 + row * 0.12, R + T) | mirror(z)
+  rivet(r=0.011, h=0.007, segs=6, rings=2) | rx(90) | move(x, 0.05 + row * 0.12, R + T) | sym(z)
   for x in band_x
   for row in range(4)
-] | merge()
+]
 
 _guard_rivets = [
-  rivet(r=0.010, h=0.006, segs=6, rings=2) | rot(90, 0, 0) | move(W * 0.5 - _g * 0.5 + T * 1.5, y, R + T)
+  rivet(r=0.010, h=0.006, segs=6, rings=2) | rx(90) | move(W * 0.5 - _g * 0.5 + T * 1.5, y, R + T)
   for y in [0.07, 0.37]
-] | merge() | mirror(x) | mirror(z)
+] | merge() | sym(x) | sym(z)
 
 # One ironwork part: fewer draw calls and no strap-to-rivet proximity noise in lint
 # smooth(70): 6-sided rivets shade round, while the straps' 90-degree edges stay hard
-ironwork = merge(_body_straps, _lid_straps, _corner_guards, _rivets, _guard_rivets) | smooth(70) | mat(wrought_iron)
+ironwork = with smooth(70) | mat(wrought_iron) {
+  _body_straps | merge()
+  _lid_straps | merge()
+  _corner_guards
+  _rivets | merge()
+  _guard_rivets
+}
 
 # Side carry handles (+X/-X)
 handles = handle_bar(span=0.22, stand_h=0.055, bar_r=0.013, segs=8, bend_segs=4)
-  | rot(0, 0, -90)
-  | rot(90, 0, 0)
+  | rz(-90)
+  | rx(90)
   | move(W * 0.5, H * 0.62, 0)
-  | mirror(x)
+  | sym(x)
   | mat(wrought_iron)
 
 # ---------------------------------------------------------------- gold lock & ruby
 
 _keyhole = cyl(0.012, 0.1, segs=16, axis=z)
-  | add(box(0.010, 0.026, 0.1) | move(0, -0.014, 0))
+  | add(box(0.010, 0.026, 0.1) | move(y=-0.014))
 _lock_plate = box(0.15, 0.17, 0.022)
   | bevel(all, 0.006, segs=2)
   | cut(_keyhole, at=(0, -0.025, 0))
@@ -125,7 +127,7 @@ _gem_setting = cyl(0.032, 0.012, segs=16, axis=z)
   | bevel(sharp, 0.003)
   | move(0, H + 0.035, R + 0.022 + 0.006)
 
-lock = merge(_lock_plate, _gem_setting) | mat(old_gold)
+lock = (_lock_plate + _gem_setting) | mat(old_gold)
 
 gem = icosphere(0.024, subdiv=1)
   | scale(1, 1, 0.6)
@@ -135,13 +137,13 @@ gem = icosphere(0.024, subdiv=1)
 
 # ---------------------------------------------------------------- loot
 
-coins = [
-  cyl(0.028, 0.007, segs=12)
-    | rot(0, i * 37, 0)
-    | move(0.62 + (i % 2) * 0.003, 0.0035 + i * 0.007, 0.12 - (i % 3) * 0.002)
-  for i in range(6)
-] + [
-  cyl(0.028, 0.007, segs=12) | move(0.66, 0.0035, 0.20),
-  cyl(0.028, 0.007, segs=12) | move(0.57, 0.0035, 0.21)
-]
-coin_pile = coins | merge() | mat(old_gold)
+coin_pile = with mat(old_gold) {
+  [
+    cyl(0.028, 0.007, segs=12, anchor=bottom)
+      | ry(i * 37)
+      | move(0.62 + (i % 2) * 0.003, i * 0.007, 0.12 - (i % 3) * 0.002)
+    for i in range(6)
+  ] | merge()
+  cyl(0.028, 0.007, segs=12, anchor=bottom) | move(0.66, 0, 0.20)
+  cyl(0.028, 0.007, segs=12, anchor=bottom) | move(0.57, 0, 0.21)
+}

@@ -21,6 +21,9 @@ typedef RegionId @constinit = ushort;
 <* Maximum distinct region tag names interned per `PolyMesh`. *>
 const sz MAX_REGION_TAGS = 65534;
 
+<* Internal separator joining canonical sorted multi-tag sets inside `PolyMesh.region_names`. *>
+const char REGION_TAG_SEP = '\x1f';
+
 <* Principal coordinate axis in native Y-up space. *>
 enum Axis : char
 {
@@ -1186,6 +1189,202 @@ fn RegionId PolyMesh.remap_region_from(&self, PolyMesh* src, RegionId src_id)
 }
 
 <*
+ Check whether a canonical `REGION_TAG_SEP`-delimited region entry contains exact tag `tag_name`.
+
+ @param [in] region_str : "Single tag or canonical multi-tag string"
+ @param [in] tag_name : "Exact tag atom to look for"
+
+ @return "True when `tag_name` is non-empty and present as an atom"
+*>
+fn bool region_str_has_tag(String region_str, String tag_name)
+{
+	if (region_str.len == 0 || tag_name.len == 0) return false;
+	sz start = 0;
+	while (start <= region_str.len)
+	{
+		sz end = start;
+		while (end < region_str.len && region_str[end] != REGION_TAG_SEP) end++;
+		if (region_str[start : end - start] == tag_name) return true;
+		if (end >= region_str.len) break;
+		start = end + 1;
+	}
+	return false;
+}
+
+<*
+ Check whether any tag atom in a canonical `REGION_TAG_SEP`-delimited region entry starts with `prefix`.
+
+ @param [in] region_str : "Single tag or canonical multi-tag string"
+ @param [in] prefix : "Prefix to match against each tag atom"
+
+ @return "True when at least one tag atom starts with `prefix`"
+*>
+fn bool region_str_has_prefix(String region_str, String prefix)
+{
+	if (region_str.len == 0 || prefix.len == 0) return false;
+	sz start = 0;
+	while (start <= region_str.len)
+	{
+		sz end = start;
+		while (end < region_str.len && region_str[end] != REGION_TAG_SEP) end++;
+		if (region_str[start : end - start].starts_with(prefix)) return true;
+		if (end >= region_str.len) break;
+		start = end + 1;
+	}
+	return false;
+}
+
+fn int region_lex_cmp(String a, String b) @local
+{
+	sz n = a.len < b.len ? a.len : b.len;
+	for (sz i = 0; i < n; i++)
+	{
+		if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+	}
+	if (a.len == b.len) return 0;
+	return a.len < b.len ? -1 : 1;
+}
+
+<*
+ Return true when region entry `id` contains exact tag `tag_name`.
+
+ @param [&in] self : "Mesh to query"
+ @param id : "1-based `RegionId`"
+ @param [in] tag_name : "Tag atom to match"
+
+ @return "True if `tag_name` is present in region `id`"
+*>
+fn bool PolyMesh.region_has_tag(&self, RegionId id, String tag_name)
+{
+	return region_str_has_tag(self.region_name(id), tag_name);
+}
+
+<*
+ Return true when any face on `self` carries exact tag `tag_name`.
+
+ @param [&in] self : "Mesh to query"
+ @param [in] tag_name : "Tag atom to search for"
+
+ @return "True if at least one face on `self` has `tag_name`"
+*>
+fn bool PolyMesh.has_region_tag(&self, String tag_name)
+{
+	if (tag_name.len == 0 || self.faces.len() == 0) return false;
+	bool any_interned = false;
+	foreach (entry : self.region_names)
+	{
+		if (region_str_has_tag(entry, tag_name)) { any_interned = true; break; }
+	}
+	if (!any_interned) return false;
+	foreach (f : self.faces)
+	{
+		if (f.region_id != 0 && self.region_has_tag(f.region_id, tag_name)) return true;
+	}
+	return false;
+}
+
+<*
+ Return the canonical `RegionId` obtained by adding `tag_name` to `current_id`'s tag set.
+
+ @param [&inout] self : "Target mesh"
+ @param current_id : "Existing 1-based `RegionId` (`0` if untagged)"
+ @param [in] tag_name : "Tag atom to add (empty leaves `current_id` unchanged)"
+ @require self.allocator != null : "PolyMesh not initialized"
+
+ @return "Canonical `RegionId` containing all previous tags plus `tag_name`"
+*>
+fn RegionId PolyMesh.region_with_added_tag(&self, RegionId current_id, String tag_name)
+{
+	if (tag_name.len == 0) return current_id;
+	if (current_id == 0) return self.intern_region(tag_name);
+	String cur = self.region_name(current_id);
+	if (cur.len == 0) return self.intern_region(tag_name);
+	if (region_str_has_tag(cur, tag_name)) return current_id;
+
+	RegionId out_id = current_id;
+	@pool()
+	{
+		List {String} atoms;
+		atoms.tinit();
+		sz start = 0;
+		while (start <= cur.len)
+		{
+			sz end = start;
+			while (end < cur.len && cur[end] != REGION_TAG_SEP) end++;
+			String atom = cur[start : end - start];
+			if (atom.len > 0) atoms.push(atom.tcopy());
+			if (end >= cur.len) break;
+			start = end + 1;
+		}
+		atoms.push(tag_name.tcopy());
+
+		for (sz i = 1; i < atoms.len(); i++)
+		{
+			String key = atoms[i];
+			sz j = i;
+			while (j > 0 && region_lex_cmp(atoms[j - 1], key) > 0)
+			{
+				atoms[j] = atoms[j - 1];
+				j--;
+			}
+			atoms[j] = key;
+		}
+
+		DString joined;
+		joined.tinit(cur.len + tag_name.len + 1);
+		foreach (i, atom : atoms)
+		{
+			if (i > 0) joined.append_char(REGION_TAG_SEP);
+			joined.append_string(atom);
+		}
+		out_id = self.intern_region(joined.str_view());
+	};
+	return out_id;
+}
+
+<*
+ Return the canonical `RegionId` obtained by removing `tag_name` from `current_id`'s tag set.
+
+ @param [&inout] self : "Target mesh"
+ @param current_id : "Existing 1-based `RegionId`"
+ @param [in] tag_name : "Tag atom to remove"
+ @require self.allocator != null : "PolyMesh not initialized"
+
+ @return "Canonical `RegionId` without `tag_name`, or `0` if no tags remain"
+*>
+fn RegionId PolyMesh.region_with_removed_tag(&self, RegionId current_id, String tag_name)
+{
+	if (current_id == 0 || tag_name.len == 0) return current_id;
+	String cur = self.region_name(current_id);
+	if (!region_str_has_tag(cur, tag_name)) return current_id;
+
+	RegionId out_id = 0;
+	@pool()
+	{
+		DString joined;
+		joined.tinit(cur.len);
+		sz start = 0;
+		bool first = true;
+		while (start <= cur.len)
+		{
+			sz end = start;
+			while (end < cur.len && cur[end] != REGION_TAG_SEP) end++;
+			String atom = cur[start : end - start];
+			if (atom.len > 0 && atom != tag_name)
+			{
+				if (!first) joined.append_char(REGION_TAG_SEP);
+				joined.append_string(atom);
+				first = false;
+			}
+			if (end >= cur.len) break;
+			start = end + 1;
+		}
+		if (!first) out_id = self.intern_region(joined.str_view());
+	};
+	return out_id;
+}
+
+<*
  Assign region tag `name` (`""` clears tag) to `faces`, or to every face when `faces` is empty.
  @param [&inout] self : "Target mesh"
  @param name : "Region tag name (`""` clears tags)"
@@ -1203,6 +1402,122 @@ fn void PolyMesh.set_region_tag(&self, String name, sz[] faces = {})
 	foreach (fi : faces)
 	{
 		if (fi >= 0 && fi < n) self.faces[fi].region_id = rid;
+	}
+}
+
+<*
+ Add region tag `name` to `faces` (or every face when `faces` is empty), preserving existing tags.
+
+ @param [&inout] self : "Target mesh"
+ @param [in] name : "Region tag atom to add (empty is a no-op)"
+ @param [in] faces : "Optional face indices to update; empty updates every face"
+*>
+fn void PolyMesh.add_region_tag(&self, String name, sz[] faces = {}) => @pool()
+{
+	if (name.len == 0 || self.faces.len() == 0) return;
+	sz orig_len = self.region_names.len();
+	RegionId[] remap = alloc::new_array(tmem, RegionId, orig_len + 1);
+	bool[] seen = alloc::new_array(tmem, bool, orig_len + 1);
+
+	if (faces.len == 0)
+	{
+		foreach (&f : self.faces)
+		{
+			RegionId old_id = f.region_id;
+			if ((sz)old_id <= orig_len)
+			{
+				if (!seen[(sz)old_id])
+				{
+					remap[(sz)old_id] = self.region_with_added_tag(old_id, name);
+					seen[(sz)old_id] = true;
+				}
+				f.region_id = remap[(sz)old_id];
+			}
+			else
+			{
+				f.region_id = self.region_with_added_tag(old_id, name);
+			}
+		}
+		return;
+	}
+
+	sz n = self.faces.len();
+	foreach (fi : faces)
+	{
+		if (fi < 0 || fi >= n) continue;
+		RegionId old_id = self.faces[fi].region_id;
+		if ((sz)old_id <= orig_len)
+		{
+			if (!seen[(sz)old_id])
+			{
+				remap[(sz)old_id] = self.region_with_added_tag(old_id, name);
+				seen[(sz)old_id] = true;
+			}
+			self.faces[fi].region_id = remap[(sz)old_id];
+		}
+		else
+		{
+			self.faces[fi].region_id = self.region_with_added_tag(old_id, name);
+		}
+	}
+}
+
+<*
+ Remove region tag `name` from `faces` (or every face when `faces` is empty), preserving other tags.
+
+ @param [&inout] self : "Target mesh"
+ @param [in] name : "Region tag atom to remove (empty is a no-op)"
+ @param [in] faces : "Optional face indices to update; empty updates every face"
+*>
+fn void PolyMesh.remove_region_tag(&self, String name, sz[] faces = {}) => @pool()
+{
+	if (name.len == 0 || self.faces.len() == 0 || self.region_names.len() == 0) return;
+	sz orig_len = self.region_names.len();
+	RegionId[] remap = alloc::new_array(tmem, RegionId, orig_len + 1);
+	bool[] seen = alloc::new_array(tmem, bool, orig_len + 1);
+
+	if (faces.len == 0)
+	{
+		foreach (&f : self.faces)
+		{
+			RegionId old_id = f.region_id;
+			if (old_id == 0) continue;
+			if ((sz)old_id <= orig_len)
+			{
+				if (!seen[(sz)old_id])
+				{
+					remap[(sz)old_id] = self.region_with_removed_tag(old_id, name);
+					seen[(sz)old_id] = true;
+				}
+				f.region_id = remap[(sz)old_id];
+			}
+			else
+			{
+				f.region_id = self.region_with_removed_tag(old_id, name);
+			}
+		}
+		return;
+	}
+
+	sz n = self.faces.len();
+	foreach (fi : faces)
+	{
+		if (fi < 0 || fi >= n) continue;
+		RegionId old_id = self.faces[fi].region_id;
+		if (old_id == 0) continue;
+		if ((sz)old_id <= orig_len)
+		{
+			if (!seen[(sz)old_id])
+			{
+				remap[(sz)old_id] = self.region_with_removed_tag(old_id, name);
+				seen[(sz)old_id] = true;
+			}
+			self.faces[fi].region_id = remap[(sz)old_id];
+		}
+		else
+		{
+			self.faces[fi].region_id = self.region_with_removed_tag(old_id, name);
+		}
 	}
 }
 

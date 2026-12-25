@@ -3125,6 +3125,11 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 			self.emit_scalar_binary(e)!;
 
 		case TERNARY:
+			if (e.ternary.else_expr == lang::NO_EXPR)
+			{
+				self.fail(e, "if expression in material shader requires an 'else' branch");
+				return TEX_COMPILE_ERROR~;
+			}
 			self.emit_scalar_node(e.ternary.cond)!;
 			self.cur_sstack--;
 			sz j_else = self.emit({ .op = JUMP_IF_FALSE });
@@ -3154,6 +3159,45 @@ fn void? TexCompiler.emit_scalar_node(&self, lang::ExprId id)
 			defer self.pop_block_syms(saved_syms, saved_limit);
 			self.compile_block_stmts(e)!;
 			self.emit_scalar_node(e.block.result)!;
+
+		case ASSEMBLE:
+			sz saved_syms = self.syms.len();
+			sz saved_limit = self.sym_limit;
+			defer self.pop_block_syms(saved_syms, saved_limit);
+			lang::StmtId[] stmts = self.ast.block_stmt_slice(e.assemble.stmt_start, e.assemble.stmt_count);
+			lang::ExprId res_id = lang::NO_EXPR;
+			foreach (i, sid : stmts)
+			{
+				lang::Stmt st = *self.ast.stmt(sid);
+				if (st.kind == ASSIGN)
+				{
+					self.bind_local_assign(st.assign.name, st.assign.value)!;
+					if (i + 1 == stmts.len && st.assign.name == "out" && res_id == lang::NO_EXPR)
+					{
+						res_id = st.assign.value;
+					}
+				}
+				else if (st.kind == EXPR)
+				{
+					if (res_id != lang::NO_EXPR)
+					{
+						self.fail(e, "Material shader block must contain a single result expression");
+						return TEX_COMPILE_ERROR~;
+					}
+					res_id = st.expr.value;
+				}
+				else
+				{
+					self.fail_at(st.line, st.col, "Unsupported statement inside material shader block");
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (res_id == lang::NO_EXPR)
+			{
+				self.fail(e, "Material shader block must end with a result expression");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_scalar_node(res_id)!;
 
 		default:
 			self.fail(e, "Unsupported expression inside scalar texture argument");
@@ -3695,6 +3739,11 @@ fn void? TexCompiler.emit_color_node(&self, lang::ExprId id)
 			self.emit_color_ident(e)!;
 
 		case TERNARY:
+			if (e.ternary.else_expr == lang::NO_EXPR)
+			{
+				self.fail(e, "if expression in material shader requires an 'else' branch");
+				return TEX_COMPILE_ERROR~;
+			}
 			self.emit_scalar_node(e.ternary.cond)!;
 			self.cur_sstack--;
 			sz j_else = self.emit({ .op = JUMP_IF_FALSE });
@@ -3724,6 +3773,45 @@ fn void? TexCompiler.emit_color_node(&self, lang::ExprId id)
 			defer self.pop_block_syms(saved_syms, saved_limit);
 			self.compile_block_stmts(e)!;
 			self.emit_color_node(e.block.result)!;
+
+		case ASSEMBLE:
+			sz saved_syms = self.syms.len();
+			sz saved_limit = self.sym_limit;
+			defer self.pop_block_syms(saved_syms, saved_limit);
+			lang::StmtId[] stmts = self.ast.block_stmt_slice(e.assemble.stmt_start, e.assemble.stmt_count);
+			lang::ExprId res_id = lang::NO_EXPR;
+			foreach (i, sid : stmts)
+			{
+				lang::Stmt st = *self.ast.stmt(sid);
+				if (st.kind == ASSIGN)
+				{
+					self.bind_local_assign(st.assign.name, st.assign.value)!;
+					if (i + 1 == stmts.len && st.assign.name == "out" && res_id == lang::NO_EXPR)
+					{
+						res_id = st.assign.value;
+					}
+				}
+				else if (st.kind == EXPR)
+				{
+					if (res_id != lang::NO_EXPR)
+					{
+						self.fail(e, "Material shader block must contain a single result expression");
+						return TEX_COMPILE_ERROR~;
+					}
+					res_id = st.expr.value;
+				}
+				else
+				{
+					self.fail_at(st.line, st.col, "Unsupported statement inside material shader block");
+					return TEX_COMPILE_ERROR~;
+				}
+			}
+			if (res_id == lang::NO_EXPR)
+			{
+				self.fail(e, "Material shader block must end with a result expression");
+				return TEX_COMPILE_ERROR~;
+			}
+			self.emit_color_node(res_id)!;
 
 		default:
 			self.fail(e, "Expected hex string, (r, g, b[, a]) tuple, gradient, color filter, or bound color variable");

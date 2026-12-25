@@ -81,8 +81,13 @@ fn bool is_sdf_overloaded_op(String name) @local
 	{
 		case "move":
 		case "rot":
+		case "rx":
+		case "ry":
+		case "rz":
+		case "xform":
 		case "scale":
 		case "mirror":
+		case "sym":
 		case "shell":
 		case "displace":
 		case "add":
@@ -104,6 +109,10 @@ fn bool is_group_overloaded_op(String name) @local
 	{
 		case "move":
 		case "rot":
+		case "rx":
+		case "ry":
+		case "rz":
+		case "xform":
 		case "scale":
 		case "ground":
 		case "against":
@@ -114,6 +123,8 @@ fn bool is_group_overloaded_op(String name) @local
 		case "mat":
 		case "tag":
 		case "region":
+		case "add_tag":
+		case "remove_tag":
 		case "uv_project":
 		case "uv_transform":
 		case "uv_jitter":
@@ -136,6 +147,10 @@ fn bool is_scene_node_overloaded_op(String name) @local
 	{
 		case "move":
 		case "rot":
+		case "rx":
+		case "ry":
+		case "rz":
+		case "xform":
 		case "scale":
 			return true;
 		default:
@@ -149,11 +164,120 @@ fn bool is_instances_overloaded_op(String name) @local
 	{
 		case "move":
 		case "rot":
+		case "rx":
+		case "ry":
+		case "rz":
+		case "xform":
 		case "scale":
 		case "ground":
 			return true;
 		default:
 			return false;
+	}
+}
+
+enum TagOpMode : char @private
+{
+	SET,
+	ADD,
+	REMOVE,
+}
+
+fn Mat4d mat4d_transpose_3x3(Mat4d m) @local @inline
+{
+	return { .m = {
+		m.m[0], m.m[4], m.m[8],  0.0,
+		m.m[1], m.m[5], m.m[9],  0.0,
+		m.m[2], m.m[6], m.m[10], 0.0,
+		0.0,    0.0,    0.0,     1.0,
+	}};
+}
+
+fn Vec4d quat_conj(Vec4d q) @local @inline => { -q.x, -q.y, -q.z, q.w };
+
+fn Mat4d build_xform_mat4d(Vec3d pos, Vec3d rot, Vec3d scale, bool inverse) @private
+{
+	Mat4d rot_m = kmath::mat4d_rotate_euler_deg(rot);
+	if (inverse)
+	{
+		return kmath::mat4d_scale({ 1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z })
+			.mul(mat4d_transpose_3x3(rot_m))
+			.mul(kmath::mat4d_translate(-pos));
+	}
+	return kmath::mat4d_translate(pos).mul(rot_m).mul(kmath::mat4d_scale(scale));
+}
+
+fn double? EvalCtx.parse_single_rot_arg(&self, Program* prog, CallArg[] args, sz line, sz col, String name)
+{
+	if (args.len != 1)
+	{
+		self.set_errorf(line, col, "%s() requires exactly 1 angle argument in degrees", name);
+		return EVAL_ERROR~;
+	}
+	if (args[0].name.len > 0 && args[0].name != "deg" && args[0].name != "angle")
+	{
+		self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for '%s'", args[0].name, name);
+		return EVAL_ERROR~;
+	}
+	Value v = self.eval_expr(prog, args[0].value)!;
+	defer v.free();
+	return self.expect_num(&v, args[0].line, args[0].col, name);
+}
+
+fn void? EvalCtx.parse_xform_args(
+	&self,
+	Program* prog,
+	CallArg[] args,
+	sz line,
+	sz col,
+	Vec3d* pos,
+	Vec3d* rot,
+	Vec3d* scale,
+	bool* inverse)
+{
+	*pos = { 0, 0, 0 };
+	*rot = { 0, 0, 0 };
+	*scale = { 1, 1, 1 };
+	*inverse = false;
+	String[*] pos_names = { "frame", "inverse" };
+	sz p = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &p, pos_names[..], "xform")!;
+		switch (key)
+		{
+			case "frame":
+				self.read_frame_record(&v, arg.line, arg.col, pos, rot, scale)!;
+			case "pos": case "move":
+				*pos = self.expect_vec3(&v, arg.line, arg.col, "xform pos")!;
+			case "rot":
+				*rot = self.expect_vec3(&v, arg.line, arg.col, "xform rot")!;
+			case "scale":
+				if (v.kind == NUMBER)
+				{
+					double s = self.expect_num(&v, arg.line, arg.col, "xform scale")!;
+					*scale = { s, s, s };
+				}
+				else
+				{
+					*scale = self.expect_vec3(&v, arg.line, arg.col, "xform scale")!;
+				}
+			case "inverse":
+				*inverse = self.expect_bool(&v, arg.line, arg.col, "xform inverse")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'xform'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!kmath::is_finite_vec3d(*pos) || !kmath::is_finite_vec3d(*rot) || !kmath::is_finite_vec3d(*scale)
+		|| math::abs(scale.x) <= 1e-12 || math::abs(scale.y) <= 1e-12 || math::abs(scale.z) <= 1e-12)
+	{
+		self.set_error(line, col, "xform() requires finite pos/rot and non-zero finite scale");
+		return EVAL_ERROR~;
 	}
 }
 
@@ -285,6 +409,49 @@ fn Value? EvalCtx.eval_group_overloaded_op(&self, Program* prog, Expr e, Value* 
 			*target = {};
 			return out;
 
+		case "rx":
+		case "ry":
+		case "rz":
+			double ang = self.parse_single_rot_arg(prog, rest, e.line, e.col, e.call.callee)!;
+			if (e.call.callee == "rx") { target.group.rot(ang, 0.0, 0.0); }
+			else if (e.call.callee == "ry") { target.group.rot(0.0, ang, 0.0); }
+			else { target.group.rot(0.0, 0.0, ang); }
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "xform":
+			Vec3d pos;
+			Vec3d rot;
+			Vec3d scale;
+			bool inverse;
+			self.parse_xform_args(prog, rest, e.line, e.col, &pos, &rot, &scale, &inverse)!;
+			if (inverse)
+			{
+				target.group.move(-pos.x, -pos.y, -pos.z);
+				Vec4d q_inv = quat_conj(kmath::quat_from_euler_deg(rot));
+				target.group.translation = kmath::quat_rotate_vec3d(q_inv, target.group.translation);
+				target.group.rotation = kmath::quat_norm(kmath::quat_mul(q_inv, target.group.rotation));
+				if (catch target.group.apply_scale(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z))
+				{
+					self.set_error(e.line, e.col, "xform() inverse scale factors must be finite and non-zero");
+					return EVAL_ERROR~;
+				}
+			}
+			else
+			{
+				if (catch target.group.apply_scale(scale.x, scale.y, scale.z))
+				{
+					self.set_error(e.line, e.col, "xform() scale factors must be finite and non-zero");
+					return EVAL_ERROR~;
+				}
+				target.group.rot(rot.x, rot.y, rot.z);
+				target.group.move(pos.x, pos.y, pos.z);
+			}
+			Value out = *target;
+			*target = {};
+			return out;
+
 		case "scale":
 			Vec3d s = self.parse_scale_args(prog, rest, e.line, e.col)!;
 			if (catch target.group.apply_scale(s.x, s.y, s.z))
@@ -320,7 +487,13 @@ fn Value? EvalCtx.eval_group_overloaded_op(&self, Program* prog, Expr e, Value* 
 
 		case "tag":
 		case "region":
-			return self.eval_group_tag(prog, e, target, rest);
+			return self.eval_group_tag_mode(prog, e, target, rest, SET);
+
+		case "add_tag":
+			return self.eval_group_tag_mode(prog, e, target, rest, ADD);
+
+		case "remove_tag":
+			return self.eval_group_tag_mode(prog, e, target, rest, REMOVE);
 
 		case "uv_project":
 			return self.eval_op_uv_project(prog, e, target, rest);
@@ -397,6 +570,89 @@ fn Value? EvalCtx.eval_scene_node_overloaded_op(&self, Program* prog, Expr e, Va
 			*target = {};
 			return out;
 
+		case "rx":
+		case "ry":
+		case "rz":
+			double ang = self.parse_single_rot_arg(prog, rest, e.line, e.col, e.call.callee)!;
+			Vec3d r = e.call.callee == "rx" ? (Vec3d){ ang, 0.0, 0.0 }
+				: (e.call.callee == "ry" ? (Vec3d){ 0.0, ang, 0.0 } : (Vec3d){ 0.0, 0.0, ang });
+			Vec4d q = kmath::quat_from_euler_deg(r);
+			switch (target.kind)
+			{
+				case LIGHT:
+					target.light.translation = kmath::quat_rotate_vec3d(q, target.light.translation);
+					target.light.rotation = kmath::quat_norm(kmath::quat_mul(q, target.light.rotation));
+				case CAMERA:
+					target.camera.translation = kmath::quat_rotate_vec3d(q, target.camera.translation);
+					target.camera.rotation = kmath::quat_norm(kmath::quat_mul(q, target.camera.rotation));
+				case SOCKET:
+					target.socket.translation = kmath::quat_rotate_vec3d(q, target.socket.translation);
+					target.socket.rotation = kmath::quat_norm(kmath::quat_mul(q, target.socket.rotation));
+				default:
+					unreachable();
+			}
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "xform":
+			Vec3d pos;
+			Vec3d rot;
+			Vec3d scale;
+			bool inverse;
+			self.parse_xform_args(prog, rest, e.line, e.col, &pos, &rot, &scale, &inverse)!;
+			if (target.kind != SOCKET && (scale.x != 1.0 || scale.y != 1.0 || scale.z != 1.0))
+			{
+				self.set_error(e.line, e.col, "xform() non-unit scale is only supported on sockets (not lights or cameras)");
+				return EVAL_ERROR~;
+			}
+			Vec4d q = kmath::quat_from_euler_deg(rot);
+			if (inverse)
+			{
+				Vec4d q_inv = quat_conj(q);
+				switch (target.kind)
+				{
+					case LIGHT:
+						Vec3d shifted = target.light.translation - pos;
+						target.light.translation = kmath::quat_rotate_vec3d(q_inv, shifted);
+						target.light.rotation = kmath::quat_norm(kmath::quat_mul(q_inv, target.light.rotation));
+					case CAMERA:
+						Vec3d shifted = target.camera.translation - pos;
+						target.camera.translation = kmath::quat_rotate_vec3d(q_inv, shifted);
+						target.camera.rotation = kmath::quat_norm(kmath::quat_mul(q_inv, target.camera.rotation));
+					case SOCKET:
+						Vec3d shifted = target.socket.translation - pos;
+						Vec3d unrot = kmath::quat_rotate_vec3d(q_inv, shifted);
+						target.socket.translation = { unrot.x / scale.x, unrot.y / scale.y, unrot.z / scale.z };
+						target.socket.rotation = kmath::quat_norm(kmath::quat_mul(q_inv, target.socket.rotation));
+						target.socket.scale = { target.socket.scale.x / scale.x, target.socket.scale.y / scale.y, target.socket.scale.z / scale.z };
+					default:
+						unreachable();
+				}
+			}
+			else
+			{
+				switch (target.kind)
+				{
+					case LIGHT:
+						target.light.translation = kmath::quat_rotate_vec3d(q, target.light.translation) + pos;
+						target.light.rotation = kmath::quat_norm(kmath::quat_mul(q, target.light.rotation));
+					case CAMERA:
+						target.camera.translation = kmath::quat_rotate_vec3d(q, target.camera.translation) + pos;
+						target.camera.rotation = kmath::quat_norm(kmath::quat_mul(q, target.camera.rotation));
+					case SOCKET:
+						Vec3d scaled = { target.socket.translation.x * scale.x, target.socket.translation.y * scale.y, target.socket.translation.z * scale.z };
+						target.socket.translation = kmath::quat_rotate_vec3d(q, scaled) + pos;
+						target.socket.rotation = kmath::quat_norm(kmath::quat_mul(q, target.socket.rotation));
+						target.socket.scale = { target.socket.scale.x * scale.x, target.socket.scale.y * scale.y, target.socket.scale.z * scale.z };
+					default:
+						unreachable();
+				}
+			}
+			Value out = *target;
+			*target = {};
+			return out;
+
 		case "scale":
 			if (target.kind != SOCKET)
 			{
@@ -444,6 +700,49 @@ fn Value? EvalCtx.eval_instances_overloaded_op(&self, Program* prog, Expr e, Val
 		case "rot":
 			Vec3d r = self.parse_vec3_args(prog, rest, e.line, e.col, "rot", 0.0)!;
 			target.inst_set.rot(r.x, r.y, r.z);
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "rx":
+		case "ry":
+		case "rz":
+			double ang = self.parse_single_rot_arg(prog, rest, e.line, e.col, e.call.callee)!;
+			if (e.call.callee == "rx") { target.inst_set.rot(ang, 0.0, 0.0); }
+			else if (e.call.callee == "ry") { target.inst_set.rot(0.0, ang, 0.0); }
+			else { target.inst_set.rot(0.0, 0.0, ang); }
+			Value out = *target;
+			*target = {};
+			return out;
+
+		case "xform":
+			Vec3d pos;
+			Vec3d rot;
+			Vec3d scale;
+			bool inverse;
+			self.parse_xform_args(prog, rest, e.line, e.col, &pos, &rot, &scale, &inverse)!;
+			if (inverse)
+			{
+				target.inst_set.move(-pos.x, -pos.y, -pos.z);
+				Vec4d q_inv = quat_conj(kmath::quat_from_euler_deg(rot));
+				target.inst_set.translation = kmath::quat_rotate_vec3d(q_inv, target.inst_set.translation);
+				target.inst_set.rotation = kmath::quat_norm(kmath::quat_mul(q_inv, target.inst_set.rotation));
+				if (catch target.inst_set.apply_scale(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z))
+				{
+					self.set_error(e.line, e.col, "xform() inverse scale factors must be finite and non-zero");
+					return EVAL_ERROR~;
+				}
+			}
+			else
+			{
+				if (catch target.inst_set.apply_scale(scale.x, scale.y, scale.z))
+				{
+					self.set_error(e.line, e.col, "xform() scale factors must be finite and non-zero");
+					return EVAL_ERROR~;
+				}
+				target.inst_set.rot(rot.x, rot.y, rot.z);
+				target.inst_set.move(pos.x, pos.y, pos.z);
+			}
 			Value out = *target;
 			*target = {};
 			return out;
@@ -592,6 +891,28 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 			target = {};
 			return out;
 
+		case "rx":
+		case "ry":
+		case "rz":
+			double ang = self.parse_single_rot_arg(prog, rest, e.line, e.col, e.call.callee)!;
+			if (e.call.callee == "rx") { mesh::op_rot(target.mesh, ang, 0.0, 0.0); }
+			else if (e.call.callee == "ry") { mesh::op_rot(target.mesh, 0.0, ang, 0.0); }
+			else { mesh::op_rot(target.mesh, 0.0, 0.0, ang); }
+			Value out = target;
+			target = {};
+			return out;
+
+		case "xform":
+			Vec3d pos;
+			Vec3d rot;
+			Vec3d scale;
+			bool inverse;
+			self.parse_xform_args(prog, rest, e.line, e.col, &pos, &rot, &scale, &inverse)!;
+			target.mesh.transform(build_xform_mat4d(pos, rot, scale, inverse));
+			Value out = target;
+			target = {};
+			return out;
+
 		case "scale":
 			Vec3d s = self.parse_scale_args(prog, rest, e.line, e.col)!;
 			if (catch mesh::op_scale(target.mesh, s.x, s.y, s.z))
@@ -623,6 +944,7 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 			return self.eval_op_center(prog, &target, rest);
 
 		case "mirror":
+		case "sym":
 			return self.eval_op_mirror(prog, &target, rest);
 
 		case "array":
@@ -753,6 +1075,12 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "tag":
 		case "region":
 			return self.eval_op_tag(prog, e, &target, rest);
+
+		case "add_tag":
+			return self.eval_op_tag_mode(prog, e, &target, rest, ADD);
+
+		case "remove_tag":
+			return self.eval_op_tag_mode(prog, e, &target, rest, REMOVE);
 
 		case "extract":
 		case "shrinkwrap":
@@ -1874,7 +2202,7 @@ fn void? EvalCtx.collect_merge_meshes(&self, Value* v, List {PolyMesh}* out_mesh
 	return EVAL_ERROR~;
 }
 
-fn void clear_mesh_anims(PolyMesh* m) @local
+fn void clear_mesh_anims(PolyMesh* m) @private
 {
 	foreach (&a : m.anims) a.free();
 	m.anims.clear();
@@ -2530,16 +2858,21 @@ fn Value? EvalCtx.eval_group_mat(&self, Program* prog, Expr e, Value* target, Ca
 	return out;
 }
 
-fn void apply_group_tag_recursive(SceneGroup* grp, FaceSelector faces_sel, String tag_name) @local
+fn void apply_group_tag_mode_recursive(SceneGroup* grp, FaceSelector faces_sel, String tag_name, TagOpMode mode) @local
 {
 	foreach (&c : grp.children)
 	{
 		switch (c.kind)
 		{
 			case MESH:
-				mesh::op_set_faces_tag(&c.mesh, faces_sel, tag_name);
+				switch (mode)
+				{
+					case SET:    mesh::op_set_faces_tag(&c.mesh, faces_sel, tag_name);
+					case ADD:    mesh::op_add_faces_tag(&c.mesh, faces_sel, tag_name);
+					case REMOVE: mesh::op_remove_faces_tag(&c.mesh, faces_sel, tag_name);
+				}
 			case GROUP:
-				if (c.group != null) apply_group_tag_recursive(c.group, faces_sel, tag_name);
+				if (c.group != null) apply_group_tag_mode_recursive(c.group, faces_sel, tag_name, mode);
 			case INSTANCES:
 			case LIGHT:
 			case CAMERA:
@@ -2549,7 +2882,7 @@ fn void apply_group_tag_recursive(SceneGroup* grp, FaceSelector faces_sel, Strin
 	}
 }
 
-fn Value? EvalCtx.eval_group_tag(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+fn Value? EvalCtx.eval_group_tag_mode(&self, Program* prog, Expr e, Value* target, CallArg[] args, TagOpMode mode)
 {
 	String op_name = e.call.callee;
 	Value name_val;
@@ -2577,6 +2910,14 @@ fn Value? EvalCtx.eval_group_tag(&self, Program* prog, Expr e, Value* target, Ca
 					self.set_errorf(arg.line, arg.col, "%s() region tag name must be a string", op_name);
 					return EVAL_ERROR~;
 				}
+				foreach (ch : v.str)
+				{
+					if (ch == mesh::REGION_TAG_SEP)
+					{
+						self.set_errorf(arg.line, arg.col, "%s() tag name cannot contain control character 0x1f", op_name);
+						return EVAL_ERROR~;
+					}
+				}
 				name_val.free();
 				name_val = v;
 				v = {};
@@ -2593,7 +2934,7 @@ fn Value? EvalCtx.eval_group_tag(&self, Program* prog, Expr e, Value* target, Ca
 		return EVAL_ERROR~;
 	}
 
-	apply_group_tag_recursive(target.group, faces_sel, name_val.str);
+	apply_group_tag_mode_recursive(target.group, faces_sel, name_val.str, mode);
 	Value out = *target;
 	*target = {};
 	return out;
@@ -3010,25 +3351,17 @@ fn void apply_paint_vcolor_to_mesh(
 	opts.tag_region_id = 0;
 	if (opts.source == TAG && has_tag)
 	{
-		RegionId rid = m.find_region(tag_str);
-		if (rid != 0)
+		// Always match through `make_tag_selector` so multi-tagged faces are included.
+		bool[] tag_mask = alloc::new_array(tmem, bool, m.faces.len());
+		if (try tag_sel = mesh::make_tag_selector(tag_str))
 		{
-			opts.tag_region_id = rid;
-		}
-		else
-		{
-			// Pass an explicit mask (even if all-false) so `op_paint_vcolor` never falls back to `faces`.
-			bool[] tag_mask = alloc::new_array(tmem, bool, m.faces.len());
-			if (try tag_sel = mesh::make_tag_selector(tag_str))
+			List {sz} tag_ids = mesh::select_faces(m, tag_sel, tmem);
+			foreach (fi : tag_ids)
 			{
-				List {sz} tag_ids = mesh::select_faces(m, tag_sel, tmem);
-				foreach (fi : tag_ids)
-				{
-					if (fi < tag_mask.len && (!has_faces || mask[fi])) tag_mask[fi] = true;
-				}
+				if (fi < tag_mask.len && (!has_faces || mask[fi])) tag_mask[fi] = true;
 			}
-			mask = tag_mask;
 		}
+		mask = tag_mask;
 	}
 
 	mesh::op_paint_vcolor(m, opts, mask);

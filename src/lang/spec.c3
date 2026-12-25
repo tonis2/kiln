@@ -12,22 +12,24 @@ const String SPEC_CORE @local =
 Right-handed Y-up (+Y up, +Z forward, +X right), 1.0=1m, angles in deg.
 
 ## Statements
-  name=expr              # bind var/part (_name=temp)
+  name=expr              # bind var/part (_name=temp); a,b=pair unpacks seqs
   material name=expr     # PBR material (or material name { ... } node graph)
   anim name=expr         # reusable anim (or anim name { ... } keyframes; see "vfx")
-  def fn(a,b=1,axis=y)=expr # macro ({...} block; axis/_axis forwards x|y|z|-y|"x")
+  def fn(a,b=1,axis=y)=expr # macro ({...} block; trailing {...} binds body/block/fn)
   import "std/hardware.kiln" # exe-dir/KILN_STD_DIR/cwd; std/{hardware,arch,organic,anatomy,masks,materials,characters,vfx,anim}.kiln
   expr                   # clip, del, hide, show, checkpoint, rollback, undo
 Statements end at newline/';'. Comments start with '#'.
 
-## Pipe Chains
+## Pipe Chains, Blocks & Control Flow
   crate = box(1,.6,.8) | bevel(all,.03,segs=2) | inset(top,.06,depth=-.03) | ground() | mat(wood)
+  part = assemble { a = box(1); a; box(1)|move(2,0,0) } # or merge {..}, a+b; with tag("b")|move(0,2,0) {..}
+  val = if c { a=1; a+2 } else { 0 }; m = match k { "a"|"b"=>1, _=>2 }; f = x => x*2
 Leading '|', '?', ':', '+' continue expressions across newlines (leading '-' starts a new statement). Newlines ignored inside (...) and [...].
 
 ## Lists & Comprehensions
   latches = [latch() | move(x,.58,.41) for x in [-.38,.38]] | merge()
   posts   = [post() | move(x,0,0) for x in range(-2,3) if x != 0]
-  flange  = plate | cut(cyl(.08,.5), at=[(cos(rad(i*60))*.5,0,sin(rad(i*60))*.5) for i in range(6)])
+  flange  = plate | cut(cyl(.08,.5), at=[(cosd(i*60)*.5,0,sind(i*60)*.5) for i in range(6)])
 
 Topics: core (default), modeling, booleans, sculpt, selectors, curves, geo, deform, materials, tex_nodes, presets, uv, trim, vfx, expressions, mcp.`;
 
@@ -36,9 +38,10 @@ const String SPEC_MODELING @local =
 Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
 
 ## Primitives & Import
-  box(s|w,h,d) / wedge(w,h,d) / plane(w,d,segs_x=1,segs_z=1)
-  cyl(r,h,segs=24,axis=y,phase=0) / capsule(r,h,segs=24,rings=8,axis=y)
-  cone(r,h|r_bot,r_top,h,segs=24,axis=y,phase=0) / prism(r,h,sides=3,axis=y,phase=0)
+  box(s|w,h,d|x=(a,b),y=,z=|min=,max=,anchor=) / box_bounds(min,max)
+  wedge(w,h,d) / plane(w,d,segs_x=1,segs_z=1)
+  cyl(r,h,segs=24,axis=y,phase=0,anchor=) / capsule(r,h,segs=24,rings=8,axis=y)
+  cone(r,h|r0,r1,h,segs=24,axis=y,phase=0,anchor=) / prism(r,h,sides=3,axis=y,phase=0)
   sphere(r,segs=24,rings=16) / icosphere(r,subdiv=2) / empty()
   torus(maj,min,maj_s=32,min_s=16,axis=y,arc=360,phase=0)
   arch(r,w,d,segs=16,arc=180,axis=z) / gable(span,rise,thick,axis=z)
@@ -49,11 +52,11 @@ Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
   transfer_tags(source,max_dist=0,normalize_bounds=1)
 
 ## Transforms, Assembly & Rig Nodes
-  move/rot(x,y,z) [Rz*Ry*Rx] / scale(s|sx,sy,sz) / align(axis,min|center|max,val=0)
-  frame(pos=,rot=,scale=) / xform_{point,dir}(v,rot=,move=,scale=,frame=,inverse=0)
+  move/rot(x,y,z) [Rz*Ry*Rx] / rx/ry/rz(deg) / scale(s|sx,sy,sz) / align(axis,min|center|max,val=0)
+  frame(pos=,rot=,scale=) / xform(frame=,pos=,rot=,scale=,inverse=0) / xform_{point,dir}(v,frame=,inverse=0)
   on(base,gap=0) / against(target,side=front,at=,embed=0,gap=0,target_faces=) / ground(y=0) / center(x=1,y=0,z=1)
-  pivot(origin|center|base|(x,y,z)) / mirror(axis=x,keep=1,weld=1)
-  array(n,dx,dy,dz,instanced=0) / radial(n,r=0,axis=y,instanced=0) / merge(...)
+  pivot(origin|center|base|(x,y,z)) / mirror/sym(axis=x,keep=1,weld=1)
+  array(n,dx,dy,dz,instanced=0) / radial(n,r=0,axis=y,instanced=0) / merge(...) / a+b / assemble{...}
   instances(target,transforms) / instance(target,pos=,rot=,scale=,color=)
   group(k=...) / extras(k=v,...) / look_at(target,up=(0,1,0))
   point_light/spot_light(color,intensity,range,inner,outer,pos,target) / dir_light(color,intensity,dir,target)
@@ -66,11 +69,11 @@ Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
   loop_cut(at,dir,cuts=1,slide=0,smooth=1,mirror_x=0,faces=all)
   subsurf(lvl=1,crease=0,angle=45) / subdivide(lvl=1) / crease(edges,w=1,faces,boundary_of=)
   decimate(ratio=.5,target_tris=0) / cull_contacts([other]) / cull_under(garments)
-  tag(name,faces=all) / extract(faces,offset,thickness,border_smooth,flare,solid)
+  tag(name,faces=all) / add_tag(n,faces=) / remove_tag(n,faces=) / extract(faces,offset,thickness,border_smooth,flare,solid)
   shrinkwrap(target,offset,mode,faces,blend,feather,max_dist,max_angle,relax)
   smooth(angle=35,faces=) / flat(faces=) / mat(name,faces=) / color(hex,faces=)
   carve_curve(path,width=2,depth=0,falloff=1.5,flatten=1,target_y=,bank=0)
-  paint_vcolor(channel="r",by="slope|height|curve|noise|tag|ao|constant",blend,strength,invert,blur,faces=)
+  paint_vcolor(channel="r",by="slope|height|curve|noise|tag|ao|constant",...)
   tint/vcolor_{jitter,ao,grad} #see "trim"
   collider("none|box|sphere|capsule|convex|mesh"|proxy,mode="convex",trigger=0,visual=1)
 
@@ -150,8 +153,8 @@ Selectors accept bare identifiers, strings, or calls in Y-up coordinates.
   sharp / "sharp:45" / sharp(deg=30) / boundary_of(faces) # crease() perimeter
 
 ## Per-Face Material, Tag & Region Queries
-  mesh | mat(glass,faces=front) | tag("torso",faces=by_box((-1,0,-1),(1,1,1)))
-  body | color("#ff4422",faces=by_tag(["chest","abdomen"]))
+  mesh | mat(glass,faces=front) | tag("plaster") | add_tag("east_wall",faces=right) | remove_tag("old") # tag replaces; add/remove coexist
+  body | color("#ff4422",faces=by_tag("chest") & by_tag("front_panel"))
   region_{min,max,size,center,normal}(sel) # sel=FaceSelector|tag|list -> 3-tuple
   bounds(x) # -> {min,max,center,size} | face_plane(m,sel|tag=) # -> {normal,offset,center}`;
 
@@ -162,6 +165,8 @@ Curves return 3-tuples (x,y,z) for sweep(), sculpt_crease(), deform("curve"). Bu
 ## Curve Sampling & Surface Curves
   bezier(pts,segs=24) # De Casteljau (segs+1 pts)
   spline(pts,segs=24,closed=false) # centripetal Catmull-Rom
+  arc2d(r,start,end,segs=16,rx=,ry=,center=(0,0),closed=false) # 2D [(x,y),...] (deg)
+  arch2d(w,h,spring=,segs=12,center_x=0,base_y=0) # CCW closed arch polygon
   project_curve(target,pts,offset=.004,smooth=2,closed=false,segs=0) # -> [(x,y,z),...]
   hair_lock(target,root,tip_dir=(0,-1,.15),len=.22,width=.045,thick=.016,curl=0,flare_out=.02,taper=.88,clearance=.004,segs=10,mirror_x=false)
 
@@ -369,17 +374,27 @@ const String SPEC_EXPRESSIONS @local =
   Numbers: 42, 0.08, .5, 1e-3, 2.5E+2 | Bools: true, false
   Strings: "text", 'text' (\", \', \\, \n, \t, \r)
   Tuples:  (a, b), (a, b, c), (a,) 1-tuple, () empty; (a) grouping
-  Lists:   [a, b, c], [] | Comps: [expr for x in a if c1 for y in b if c2]
+  Lists:   [a, b, c], [] | Comps: [expr for x,y in pairs if c1 for z in b if c2]
   Records: {k: v, "key": v}, {} (access r.k or r["key"])
+  Blocks:  { a = 1; a + 2 } | assemble/merge { ... } | with op() | op2() { ... }
+  Control: if cond { ... } else if c2 { ... } else { ... } | match v { p1|p2 => e, _ => e }
+  Lambdas: x => expr | (a, b=1) => { ... } | call(args) { i, a => ... }
+  Unpack:  x, y, z = pt | (a, b) = pair | _, y, _ = pt
+
+## Tuple Math, Trig & Interpolation
+  Numeric tuples support unary -, +, -, *, / (equal-length or tuple/scalar) & lerp/mix(a,b,t).
+  Degree trig: sind, cosd, tand, asind, acosd, atand, atan2d | linspace(a,b,n,endpoint=true)
+  Mesh merge: a + b (same as merge(a, b))
 
 ## Precedence (lowest to highest)
-1.Ternary: c ? a : b (right,multiline '?',':') | 2.Pipe: a | b (left,multiline '|')
+0.Lambda: x=>e | 1.Ternary: c ? a : b (right,multiline '?',':') | 2.Pipe: a | b (left,multiline '|')
 3.OR: ||,or | 4.AND: &&,and | 5.Eq: ==,!= | 6.Cmp: <,<=,>,>=
 7.Add: +,- (multiline '+') | 8.Intersect: & (selectors) | 9.Mul: *,/,%
 10.Unary: -,!,not | 11.Postfix: f(a,k=v), xs[i], obj.field
 
-## Keywords (11)
-  def, material, import, for, in, if, true, false, and, or, not
+## Keywords (12) & Operators
+  def, material, import, for, in, if, else, true, false, and, or, not | '=>'
+  (contextual: assemble, merge, with, match)
 
 ## Deterministic Random
   rand(i,seed=0) / rand_range(lo,hi,seed=0) / pick(list_or_tuple,seed=0)`;

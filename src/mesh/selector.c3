@@ -616,9 +616,9 @@ fn FaceSelector? parse_face_selector(String name) => @pool()
 	}
 }
 
-fn bool region_matches_pattern(String region_name, String pattern) @local
+fn bool region_atom_matches_pattern(String atom, String pattern) @local
 {
-	if (region_name.len == 0 || pattern.len == 0) return false;
+	if (atom.len == 0 || pattern.len == 0) return false;
 	sz start = 0;
 	while (start <= pattern.len)
 	{
@@ -631,14 +631,29 @@ fn bool region_matches_pattern(String region_name, String pattern) @local
 			if (tok[^1] == '*')
 			{
 				String prefix = tok[0:tok.len - 1];
-				if (region_name.starts_with(prefix)) return true;
+				if (atom.starts_with(prefix)) return true;
 			}
-			else if (region_name == tok)
+			else if (atom == tok)
 			{
 				return true;
 			}
 		}
 		if (end >= pattern.len) break;
+		start = end + 1;
+	}
+	return false;
+}
+
+fn bool region_matches_pattern(String region_name, String pattern) @local
+{
+	if (region_name.len == 0 || pattern.len == 0) return false;
+	sz start = 0;
+	while (start <= region_name.len)
+	{
+		sz end = start;
+		while (end < region_name.len && region_name[end] != REGION_TAG_SEP) end++;
+		if (region_atom_matches_pattern(region_name[start : end - start], pattern)) return true;
+		if (end >= region_name.len) break;
 		start = end + 1;
 	}
 	return false;
@@ -1135,6 +1150,42 @@ fn void op_set_faces_tag(PolyMesh* m, FaceSelector sel, String tag_name) => @poo
 	}
 	List {sz} matched = select_faces(m, sel, tmem);
 	if (matched.len() > 0) m.set_region_tag(tag_name, matched.array_view());
+}
+
+<*
+ Add region tag `tag_name` to all faces in `m` matched by `sel`, preserving existing tags.
+
+ @param [&inout] m : "Mesh to update in place"
+ @param sel : "Face selector criteria"
+ @param [in] tag_name : "Region tag atom to add"
+*>
+fn void op_add_faces_tag(PolyMesh* m, FaceSelector sel, String tag_name) => @pool()
+{
+	if (sel.kind == ALL)
+	{
+		m.add_region_tag(tag_name);
+		return;
+	}
+	List {sz} matched = select_faces(m, sel, tmem);
+	if (matched.len() > 0) m.add_region_tag(tag_name, matched.array_view());
+}
+
+<*
+ Remove region tag `tag_name` from all faces in `m` matched by `sel`, preserving other tags.
+
+ @param [&inout] m : "Mesh to update in place"
+ @param sel : "Face selector criteria"
+ @param [in] tag_name : "Region tag atom to remove"
+*>
+fn void op_remove_faces_tag(PolyMesh* m, FaceSelector sel, String tag_name) => @pool()
+{
+	if (sel.kind == ALL)
+	{
+		m.remove_region_tag(tag_name);
+		return;
+	}
+	List {sz} matched = select_faces(m, sel, tmem);
+	if (matched.len() > 0) m.remove_region_tag(tag_name, matched.array_view());
 }
 
 <*

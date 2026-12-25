@@ -1462,7 +1462,7 @@ fn sz cull_under_classify_faces(
 	for (sz fi = 0; fi < nf; fi++)
 	{
 		String rname = body.region_name(body.faces[fi].region_id);
-		if (rname.starts_with("eye"))
+		if (region_str_has_prefix(rname, "eye"))
 		{
 			is_eye[fi] = true;
 			visible_count++;
