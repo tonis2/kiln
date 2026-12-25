@@ -658,6 +658,9 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "bisect":
 			return self.eval_op_bisect(prog, e, &target, rest);
 
+		case "trim_against":
+			return self.eval_op_trim_against(prog, e, &target, rest);
+
 		case "subsurf":
 			return self.eval_op_subsurf(prog, e, &target, rest);
 
@@ -4248,19 +4251,168 @@ fn Vec3d? EvalCtx.parse_normal_or_axis_arg(
 	return self.expect_vec3(&v, line, col, what);
 }
 
+fn void? EvalCtx.parse_plane_record(
+	&self,
+	Value* v,
+	sz line,
+	sz col,
+	String what,
+	Vec3d* out_n,
+	double* out_d
+)
+{
+	if (v.kind != RECORD || v.fields == null)
+	{
+		self.set_errorf(line, col, "%s expects a plane record {normal, offset}", what);
+		return EVAL_ERROR~;
+	}
+	bool has_n = false;
+	bool has_d = false;
+	bool has_c = false;
+	Vec3d n;
+	double d = 0.0;
+	Vec3d c;
+	foreach (&f : *v.fields)
+	{
+		switch (f.key)
+		{
+			case "normal": case "n":
+				n = self.expect_vec3(&f.val, line, col, "plane normal")!;
+				has_n = true;
+			case "offset": case "d":
+				d = self.expect_num(&f.val, line, col, "plane offset")!;
+				has_d = true;
+			case "center":
+				c = self.expect_vec3(&f.val, line, col, "plane center")!;
+				has_c = true;
+			default: break;
+		}
+	}
+	if (!has_n || (!has_d && !has_c))
+	{
+		self.set_errorf(line, col, "%s requires a plane record with 'normal' and 'offset' (or 'center')", what);
+		return EVAL_ERROR~;
+	}
+	double len_sq = n.dot(n);
+	if (len_sq <= 1e-24 || !math::is_finite(len_sq))
+	{
+		self.set_errorf(line, col, "%s plane normal must be finite and non-zero", what);
+		return EVAL_ERROR~;
+	}
+	Vec3d unit = n / math::sqrt(len_sq);
+	*out_n = unit;
+	*out_d = has_d ? d : unit.dot(c);
+}
+
+fn FaceSelector side_to_face_selector(mesh::Side side) @local @inline
+{
+	switch (side)
+	{
+		case FRONT:  return { .kind = FRONT };
+		case BACK:   return { .kind = BACK };
+		case RIGHT:  return { .kind = RIGHT };
+		case LEFT:   return { .kind = LEFT };
+		case TOP:    return { .kind = TOP };
+		case BOTTOM: return { .kind = BOTTOM };
+	}
+}
+
+fn Vec3d side_outward_normal(mesh::Side side) @local @inline
+{
+	switch (side)
+	{
+		case FRONT:  return { 0.0, 0.0, 1.0 };
+		case BACK:   return { 0.0, 0.0, -1.0 };
+		case RIGHT:  return { 1.0, 0.0, 0.0 };
+		case LEFT:   return { -1.0, 0.0, 0.0 };
+		case TOP:    return { 0.0, 1.0, 0.0 };
+		case BOTTOM: return { 0.0, -1.0, 0.0 };
+	}
+}
+
+fn mesh::FacePlane aabb_side_plane(Aabb3d box, mesh::Side side) @local
+{
+	Vec3d n = side_outward_normal(side);
+	Vec3d c = box.center();
+	switch (side)
+	{
+		case FRONT:  c.z = box.max.z;
+		case BACK:   c.z = box.min.z;
+		case RIGHT:  c.x = box.max.x;
+		case LEFT:   c.x = box.min.x;
+		case TOP:    c.y = box.max.y;
+		case BOTTOM: c.y = box.min.y;
+	}
+	return { .normal = n, .offset = n.dot(c), .center = c };
+}
+
+fn mesh::Side dominant_side_toward(Vec3d dir) @local
+{
+	double ax = math::abs(dir.x);
+	double ay = math::abs(dir.y);
+	double az = math::abs(dir.z);
+	if (ax >= ay && ax >= az) return dir.x >= 0.0 ? RIGHT : LEFT;
+	if (ay >= ax && ay >= az) return dir.y >= 0.0 ? TOP : BOTTOM;
+	return dir.z >= 0.0 ? FRONT : BACK;
+}
+
 fn Value? EvalCtx.eval_op_bisect(&self, Program* prog, Expr e, Value* target, CallArg[] args)
 {
 	Vec3d normal = { 0.0, 1.0, 0.0 };
 	double offset = 0.0;
+	bool has_plane_rec = false;
+	bool has_explicit_offset = false;
 	bool clear_inner = false;
 	bool cap = true;
 	sz pos = 0;
 
 	foreach (arg : args)
 	{
+		if (arg.name == "plane")
+		{
+			Value pv = self.eval_expr(prog, arg.value)!;
+			defer pv.free();
+			double plane_d = 0.0;
+			self.parse_plane_record(&pv, arg.line, arg.col, "bisect plane=", &normal, &plane_d)!;
+			if (!has_explicit_offset) offset = plane_d;
+			has_plane_rec = true;
+			continue;
+		}
 		if ((arg.name.len == 0 && pos == 0) || arg.name == "normal" || arg.name == "n")
 		{
-			normal = self.parse_normal_or_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			Expr first_ex = *prog.expr(arg.value);
+			if (first_ex.kind == IDENT && !self.has_bound_ident(first_ex.name))
+			{
+				normal = self.parse_normal_or_axis_arg(prog, arg.value, arg.line, arg.col)!;
+			}
+			else
+			{
+				Value v0 = self.eval_expr(prog, arg.value)!;
+				defer v0.free();
+				if (v0.kind == RECORD && arg.name.len == 0)
+				{
+					double plane_d = 0.0;
+					self.parse_plane_record(&v0, arg.line, arg.col, "bisect()", &normal, &plane_d)!;
+					if (!has_explicit_offset) offset = plane_d;
+					has_plane_rec = true;
+				}
+				else if (v0.kind == STRING)
+				{
+					if (try ax = parse_axis_string(v0.str))
+					{
+						normal = axis_to_vec3d(ax);
+					}
+					else
+					{
+						self.set_error(arg.line, arg.col, "bisect normal must be x, y, z, or a 3-tuple (x, y, z)");
+						return EVAL_ERROR~;
+					}
+				}
+				else
+				{
+					normal = self.expect_vec3(&v0, arg.line, arg.col, "bisect normal")!;
+				}
+			}
 			if (arg.name.len == 0) pos++;
 			continue;
 		}
@@ -4270,9 +4422,32 @@ fn Value? EvalCtx.eval_op_bisect(&self, Program* prog, Expr e, Value* target, Ca
 		{
 			switch (pos)
 			{
-				case 1: offset = self.expect_num(&v, arg.line, arg.col, "bisect offset")!;
-				case 2: clear_inner = self.expect_bool(&v, arg.line, arg.col, "bisect clear_inner")!;
-				case 3: cap = self.expect_bool(&v, arg.line, arg.col, "bisect cap")!;
+				case 1:
+					if (has_plane_rec)
+					{
+						clear_inner = self.expect_bool(&v, arg.line, arg.col, "bisect clear_inner")!;
+					}
+					else
+					{
+						offset = self.expect_num(&v, arg.line, arg.col, "bisect offset")!;
+						has_explicit_offset = true;
+					}
+				case 2:
+					if (has_plane_rec)
+					{
+						cap = self.expect_bool(&v, arg.line, arg.col, "bisect cap")!;
+					}
+					else
+					{
+						clear_inner = self.expect_bool(&v, arg.line, arg.col, "bisect clear_inner")!;
+					}
+				case 3:
+					if (has_plane_rec)
+					{
+						self.set_error(arg.line, arg.col, "bisect(plane, ...) accepts at most 3 positional arguments");
+						return EVAL_ERROR~;
+					}
+					cap = self.expect_bool(&v, arg.line, arg.col, "bisect cap")!;
 				default:
 					self.set_error(arg.line, arg.col, "bisect() accepts at most 4 arguments (normal=(0,1,0), offset=0.0, clear_inner=false, cap=true)");
 					return EVAL_ERROR~;
@@ -4285,6 +4460,7 @@ fn Value? EvalCtx.eval_op_bisect(&self, Program* prog, Expr e, Value* target, Ca
 			{
 				case "offset": case "d":
 					offset = self.expect_num(&v, arg.line, arg.col, "bisect offset")!;
+					has_explicit_offset = true;
 				case "clear_inner":
 					clear_inner = self.expect_bool(&v, arg.line, arg.col, "bisect clear_inner")!;
 				case "cap":
@@ -4300,6 +4476,219 @@ fn Value? EvalCtx.eval_op_bisect(&self, Program* prog, Expr e, Value* target, Ca
 	if (catch out)
 	{
 		self.set_error(e.line, e.col, "bisect() requires a non-zero finite normal and finite offset");
+		return EVAL_ERROR~;
+	}
+	return val_mesh_from(out, target, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_op_trim_against(&self, Program* prog, Expr e, Value* target, CallArg[] args)
+{
+	Value neighbor;
+	defer neighbor.free();
+	bool has_neighbor = false;
+	bool has_plane = false;
+	Vec3d plane_n;
+	double plane_d = 0.0;
+	bool has_side = false;
+	mesh::Side side = RIGHT;
+	bool has_sel = false;
+	bool sel_is_tag = false;
+	CallArg sel_arg;
+	double embed = 0.0;
+	double gap = 0.0;
+	bool cap = true;
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		if (arg.name == "side" || (arg.name.len == 0 && pos == 1))
+		{
+			side = self.parse_side_arg(prog, arg.value, arg.line, arg.col)!;
+			has_side = true;
+			if (arg.name.len == 0) pos++;
+			continue;
+		}
+		if (arg.name == "tag" || arg.name == "region")
+		{
+			sel_arg = arg;
+			has_sel = true;
+			sel_is_tag = true;
+			continue;
+		}
+		if (arg.name == "faces" || arg.name == "sel")
+		{
+			sel_arg = arg;
+			has_sel = true;
+			sel_is_tag = false;
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0 && pos == 0)
+		{
+			if (v.kind == RECORD)
+			{
+				self.parse_plane_record(&v, arg.line, arg.col, "trim_against()", &plane_n, &plane_d)!;
+				has_plane = true;
+			}
+			else
+			{
+				neighbor.free();
+				neighbor = v;
+				v = {};
+				has_neighbor = true;
+			}
+			pos++;
+			continue;
+		}
+		switch (arg.name)
+		{
+			case "neighbor": case "other": case "target":
+				neighbor.free();
+				neighbor = v;
+				v = {};
+				has_neighbor = true;
+			case "plane":
+				self.parse_plane_record(&v, arg.line, arg.col, "trim_against plane=", &plane_n, &plane_d)!;
+				has_plane = true;
+			case "embed":
+				embed = self.expect_num(&v, arg.line, arg.col, "trim_against embed")!;
+			case "gap":
+				gap = self.expect_num(&v, arg.line, arg.col, "trim_against gap")!;
+			case "cap":
+				cap = self.expect_bool(&v, arg.line, arg.col, "trim_against cap")!;
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'trim_against'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_plane && !has_neighbor)
+	{
+		self.set_error(e.line, e.col, "trim_against() requires a neighbor mesh/group/name or plane= record");
+		return EVAL_ERROR~;
+	}
+
+	if (!has_plane)
+	{
+		PolyMesh* n_mesh = null;
+		mesh::SceneGroup* n_grp = null;
+		Mat4d n_xform = kmath::mat4d_identity();
+		Aabb3d n_box;
+
+		if (neighbor.kind == MESH)
+		{
+			n_mesh = neighbor.mesh;
+			n_box = n_mesh.aabb();
+		}
+		else if (neighbor.kind == GROUP)
+		{
+			n_grp = neighbor.group;
+			n_box = n_grp.aabb(n_xform, &self.ev.scene);
+		}
+		else if (neighbor.kind == STRING)
+		{
+			SceneNodeRef? nref = self.ev.scene.find_node_by_path(neighbor.str);
+			if (catch nref)
+			{
+				self.set_errorf(e.line, e.col, "trim_against(): neighbor '%s' not found in scene", neighbor.str);
+				return EVAL_ERROR~;
+			}
+			n_xform = nref.parent_xform;
+			if (nref.is_group)
+			{
+				n_grp = nref.group;
+				n_box = n_grp.aabb(n_xform, &self.ev.scene);
+			}
+			else
+			{
+				n_mesh = nref.mesh;
+				foreach (pt : n_mesh.verts) n_box.expand(n_xform.mul_point(pt));
+			}
+		}
+		else
+		{
+			self.set_error(e.line, e.col, "trim_against() neighbor must be a mesh, group, scene path string, or plane record");
+			return EVAL_ERROR~;
+		}
+
+		if (!n_box.valid)
+		{
+			self.set_error(e.line, e.col, "trim_against() neighbor has no geometry");
+			return EVAL_ERROR~;
+		}
+
+		if (has_sel)
+		{
+			mesh::FacePlane? pl;
+			if (n_grp != null)
+			{
+				FaceSelector sel = sel_is_tag
+					? self.parse_region_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col, "trim_against")!
+					: self.parse_face_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col)!;
+				pl = mesh::group_face_plane(n_grp, sel, n_xform);
+			}
+			else
+			{
+				FaceSelector sel = sel_is_tag
+					? self.parse_region_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col, "trim_against")!
+					: self.parse_flex_face_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col, n_mesh, "trim_against")!;
+				pl = mesh::region_face_plane(n_mesh, sel, n_xform);
+			}
+			if (catch pl)
+			{
+				self.set_error(e.line, e.col, "trim_against() selector matched zero faces on neighbor");
+				return EVAL_ERROR~;
+			}
+			plane_n = pl.normal;
+			plane_d = pl.offset;
+		}
+		else if (has_side)
+		{
+			FaceSelector sel = side_to_face_selector(side);
+			mesh::FacePlane? pl = n_grp != null
+				? mesh::group_face_plane(n_grp, sel, n_xform)
+				: mesh::region_face_plane(n_mesh, sel, n_xform);
+			if (try resolved = pl)
+			{
+				plane_n = resolved.normal;
+				plane_d = resolved.offset;
+			}
+			else
+			{
+				mesh::FacePlane fp = aabb_side_plane(n_box, side);
+				plane_n = fp.normal;
+				plane_d = fp.offset;
+			}
+		}
+		else
+		{
+			Vec3d dir = kmath::vec3d_safe_norm(target.mesh.aabb().center() - n_box.center());
+			if (dir.dot(dir) < 0.5) dir = { 1.0, 0.0, 0.0 };
+			FaceSelector sel = { .kind = BY_NORMAL, .normal = dir, .angle_deg = 35.0 };
+			mesh::FacePlane? pl = n_grp != null
+				? mesh::group_face_plane(n_grp, sel, n_xform)
+				: mesh::region_face_plane(n_mesh, sel, n_xform);
+			if (try resolved = pl)
+			{
+				plane_n = resolved.normal;
+				plane_d = resolved.offset;
+			}
+			else
+			{
+				mesh::FacePlane fp = aabb_side_plane(n_box, dominant_side_toward(dir));
+				plane_n = fp.normal;
+				plane_d = fp.offset;
+			}
+		}
+	}
+
+	double eff_offset = plane_d - embed + gap;
+	PolyMesh? out = mesh::op_bisect(target.mesh, plane_n, eff_offset, clear_inner: true, cap: cap, allocator: self.ev.allocator);
+	if (catch out)
+	{
+		self.set_error(e.line, e.col, "trim_against() failed to bisect target mesh");
 		return EVAL_ERROR~;
 	}
 	return val_mesh_from(out, target, self.ev.allocator);

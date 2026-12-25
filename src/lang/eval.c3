@@ -3604,6 +3604,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "shell":
 		case "solidify":
 		case "bisect":
+		case "trim_against":
 		case "subsurf":
 		case "subdivide":
 		case "deform":
@@ -3708,6 +3709,19 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "region_center":
 		case "region_normal":
 			return self.eval_region_query_builtin(prog, e, args, piped);
+
+		case "bounds":
+			return self.eval_bounds_builtin(prog, e, args, piped);
+
+		case "face_plane":
+			return self.eval_face_plane_builtin(prog, e, args, piped);
+
+		case "frame":
+			return self.eval_frame_builtin(prog, e, args, piped);
+
+		case "xform_point":
+		case "xform_dir":
+			return self.eval_xform_vec_builtin(prog, e, args, piped);
 
 		case "mirror_x":
 			self.set_error(e.line, e.col, "Unknown function 'mirror_x'; did you mean mirror(axis=x)?");

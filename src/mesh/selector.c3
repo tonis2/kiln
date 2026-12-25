@@ -1230,3 +1230,111 @@ fn Vec3d? region_surface_normal(PolyMesh* m, FaceSelector sel) => @pool()
 	if (unit.dot(unit) <= 0.5) return INVALID_SELECTOR~;
 	return unit;
 }
+
+<* World-space plane derived from a selected face region. *>
+struct FacePlane
+{
+	Vec3d normal;  // unit outward area-weighted normal
+	double offset; // signed plane offset `dot(normal, center)`
+	Vec3d center;  // area-weighted surface centroid
+}
+
+<*
+ Compute the world-space area-weighted plane `{normal, offset, center}` for faces of `m` matched
+ by `sel`, optionally transformed by `xform`.
+
+ @param [&in] m : "Source mesh"
+ @param sel : "Face selector criteria"
+ @param xform : "Optional transform applied to `m` before querying (default identity)"
+
+ @return "Unit-normal world plane record"
+ @return? INVALID_SELECTOR
+*>
+fn FacePlane? region_face_plane(
+	PolyMesh* m,
+	FaceSelector sel,
+	Mat4d xform = kmath::mat4d_identity()
+) => @pool()
+{
+	PolyMesh* src = m;
+	PolyMesh tmp;
+	if (!xform.is_identity())
+	{
+		tmp = m.clone(tmem);
+		tmp.transform(xform);
+		src = &tmp;
+	}
+	Vec3d n = region_surface_normal(src, sel)!;
+	Vec3d c = region_surface_centroid(src, sel)!;
+	return { .normal = n, .offset = n.dot(c), .center = c };
+}
+
+fn void accumulate_group_face_plane(
+	SceneGroup* grp,
+	FaceSelector sel,
+	Mat4d parent_xform,
+	Vec3d* normal_sum,
+	Vec3d* center_weighted,
+	double* area_total
+) @local => @pool()
+{
+	if (grp == null) return;
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		if (c.kind == GROUP && c.group != null)
+		{
+			accumulate_group_face_plane(c.group, sel, cur, normal_sum, center_weighted, area_total);
+			continue;
+		}
+		if (c.kind != MESH || c.mesh.is_empty()) continue;
+
+		PolyMesh* src = &c.mesh;
+		PolyMesh tmp;
+		if (!cur.is_identity())
+		{
+			tmp = c.mesh.clone(tmem);
+			tmp.transform(cur);
+			src = &tmp;
+		}
+		List {sz} matched = select_faces(src, sel, tmem);
+		foreach (fi : matched)
+		{
+			double area = src.face_area(fi);
+			if (area <= 1e-15) continue;
+			Vec3d n = src.face_normal(fi);
+			Vec3d fc = face_centroid(src, fi);
+			*normal_sum += n * area;
+			*center_weighted += fc * area;
+			*area_total += area;
+		}
+	}
+}
+
+<*
+ Compute the world-space area-weighted plane `{normal, offset, center}` across all mesh children
+ of `grp` matching `sel`.
+
+ @param [&in] grp : "Group hierarchy to query"
+ @param sel : "Face selector criteria evaluated in world space"
+ @param parent_xform : "Accumulated transform of enclosing parent groups (default identity)"
+
+ @return "Unit-normal world plane record"
+ @return? INVALID_SELECTOR
+*>
+fn FacePlane? group_face_plane(
+	SceneGroup* grp,
+	FaceSelector sel,
+	Mat4d parent_xform = kmath::mat4d_identity()
+)
+{
+	Vec3d normal_sum = { 0, 0, 0 };
+	Vec3d center_weighted = { 0, 0, 0 };
+	double area_total = 0.0;
+	accumulate_group_face_plane(grp, sel, parent_xform, &normal_sum, &center_weighted, &area_total);
+	if (area_total <= 1e-15) return INVALID_SELECTOR~;
+	Vec3d unit = kmath::vec3d_safe_norm(normal_sum);
+	if (unit.dot(unit) <= 0.5) return INVALID_SELECTOR~;
+	Vec3d center = center_weighted / area_total;
+	return { .normal = unit, .offset = unit.dot(center), .center = center };
+}

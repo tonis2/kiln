@@ -49,7 +49,8 @@ Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
   transfer_tags(source,max_dist=0,normalize_bounds=1)
 
 ## Transforms, Assembly & Rig Nodes
-  move/rot(x,y,z) [Rz*Ry*Rx; chain rot(0,0,rz)|rot(0,ry,0) to roll first] / scale(s|sx,sy,sz) / align(axis,min|center|max,val=0)
+  move/rot(x,y,z) [Rz*Ry*Rx] / scale(s|sx,sy,sz) / align(axis,min|center|max,val=0)
+  frame(pos=,rot=,scale=) / xform_{point,dir}(v,rot=,move=,scale=,frame=,inverse=0)
   on(base,gap=0) / against(target,side=front,at=,embed=0,gap=0,target_faces=) / ground(y=0) / center(x=1,y=0,z=1)
   pivot(origin|center|base|(x,y,z)) / mirror(axis=x,keep=1,weld=1)
   array(n,dx,dy,dz,instanced=0) / radial(n,r=0,axis=y,instanced=0) / merge(...)
@@ -60,7 +61,8 @@ Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
 
 ## Topology, Terrain & VColor
   extrude(faces,dist) / inset(faces,amt,depth=0) / bevel(edges,w,segs=1)
-  shell(t,open=top) / solidify(t) / bisect(normal,offset=0,clear_inner=0,cap=1)
+  shell(t,open=top) / solidify(t) / bisect(normal|plane=,offset=0,clear_inner=0,cap=1)
+  trim_against(neighbor,side=,faces=,tag=,plane=,embed=0,gap=0,cap=1)
   loop_cut(at,dir,cuts=1,slide=0,smooth=1,mirror_x=0,faces=all)
   subsurf(lvl=1,crease=0,angle=45) / subdivide(lvl=1) / crease(edges,w=1,faces,boundary_of=)
   decimate(ratio=.5,target_tris=0) / cull_contacts([other]) / cull_under(garments)
@@ -150,7 +152,8 @@ Selectors accept bare identifiers, strings, or calls in Y-up coordinates.
 ## Per-Face Material, Tag & Region Queries
   mesh | mat(glass,faces=front) | tag("torso",faces=by_box((-1,0,-1),(1,1,1)))
   body | color("#ff4422",faces=by_tag(["chest","abdomen"]))
-  region_{min,max,size,center,normal}(sel) # sel=FaceSelector|tag|list -> 3-tuple`;
+  region_{min,max,size,center,normal}(sel) # sel=FaceSelector|tag|list -> 3-tuple
+  bounds(x) # -> {min,max,center,size} | face_plane(m,sel|tag=) # -> {normal,offset,center}`;
 
 const String SPEC_CURVES @local =
 `# .kiln Curves & 2D/3D Builders Reference

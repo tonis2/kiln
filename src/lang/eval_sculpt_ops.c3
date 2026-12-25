@@ -3527,3 +3527,468 @@ fn Value? EvalCtx.eval_region_query_builtin(&self, Program* prog, Expr e, CallAr
 	}
 }
 
+fn Value val_bounds_record(Aabb3d box, Allocator allocator) @local
+{
+	Vec3d bmin = box.valid ? box.min : (Vec3d){ 0, 0, 0 };
+	Vec3d bmax = box.valid ? box.max : (Vec3d){ 0, 0, 0 };
+	Vec3d center = box.valid ? box.center() : (Vec3d){ 0, 0, 0 };
+	Vec3d size = box.valid ? box.size() : (Vec3d){ 0, 0, 0 };
+	Value rec = val_record(allocator, 4);
+	rec.fields.push({ .key = dup_owned_str("min", allocator),    .val = val_vec3_tuple(bmin, allocator) });
+	rec.fields.push({ .key = dup_owned_str("max", allocator),    .val = val_vec3_tuple(bmax, allocator) });
+	rec.fields.push({ .key = dup_owned_str("center", allocator), .val = val_vec3_tuple(center, allocator) });
+	rec.fields.push({ .key = dup_owned_str("size", allocator),   .val = val_vec3_tuple(size, allocator) });
+	return rec;
+}
+
+fn Value val_plane_record(mesh::FacePlane pl, Allocator allocator) @private
+{
+	Value rec = val_record(allocator, 3);
+	rec.fields.push({ .key = dup_owned_str("normal", allocator), .val = val_vec3_tuple(pl.normal, allocator) });
+	rec.fields.push({ .key = dup_owned_str("offset", allocator), .val = val_num(pl.offset) });
+	rec.fields.push({ .key = dup_owned_str("center", allocator), .val = val_vec3_tuple(pl.center, allocator) });
+	return rec;
+}
+
+fn bool? EvalCtx.accumulate_bounds_value(&self, Value* v, sz line, sz col, Aabb3d* out)
+{
+	switch (v.kind)
+	{
+		case MESH:
+			if (v.mesh != null) out.merge(v.mesh.aabb());
+			return true;
+		case GROUP:
+			if (v.group != null) out.merge(v.group.aabb(kmath::mat4d_identity(), &self.ev.scene));
+			return true;
+		case INSTANCES:
+			if (v.inst_set != null) out.merge(v.inst_set.aabb(&self.ev.scene));
+			return true;
+		case STRING:
+			if (try nref = self.ev.scene.find_node_by_path(v.str))
+			{
+				if (nref.is_group)
+				{
+					out.merge(nref.group.aabb(nref.parent_xform, &self.ev.scene));
+				}
+				else if (nref.mesh != null)
+				{
+					foreach (pt : nref.mesh.verts) out.expand(nref.parent_xform.mul_point(pt));
+				}
+				return true;
+			}
+			if (try ni = self.ev.scene.find_instance_set(v.str))
+			{
+				out.merge(ni.inst.aabb(&self.ev.scene));
+				return true;
+			}
+			self.set_errorf(line, col, "bounds(): part, group, or instance set '%s' not found in scene", v.str);
+			return EVAL_ERROR~;
+		case TUPLE:
+		case LIST:
+			if (v.elems == null || v.elems.len() == 0) return true;
+			// A 3-element numeric tuple counts as a single world point.
+			if (v.kind == TUPLE && v.elems.len() == 3
+				&& v.elems.get_ref(0).kind == NUMBER
+				&& v.elems.get_ref(1).kind == NUMBER
+				&& v.elems.get_ref(2).kind == NUMBER)
+			{
+				Vec3d pt = self.expect_vec3(v, line, col, "bounds point")!;
+				out.expand(pt);
+				return true;
+			}
+			foreach (&el : *v.elems)
+			{
+				self.accumulate_bounds_value(el, line, col, out)!;
+			}
+			return true;
+		default:
+			self.set_error(line, col, "bounds() expects a mesh, group, instances, scene path string, point, or list of them");
+			return EVAL_ERROR~;
+	}
+}
+
+fn Value? EvalCtx.eval_bounds_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	Aabb3d box;
+	if (piped != null)
+	{
+		if (args.len != 0)
+		{
+			self.set_error(e.line, e.col, "bounds() takes no arguments when piped");
+			return EVAL_ERROR~;
+		}
+		self.accumulate_bounds_value(piped, e.line, e.col, &box)!;
+		return val_bounds_record(box, self.ev.allocator);
+	}
+	if (args.len != 1)
+	{
+		self.set_error(e.line, e.col, "bounds() expects 1 target argument");
+		return EVAL_ERROR~;
+	}
+	if (args[0].name.len > 0 && args[0].name != "target")
+	{
+		self.set_errorf(args[0].line, args[0].col, "Unknown keyword argument '%s' for 'bounds'", args[0].name);
+		return EVAL_ERROR~;
+	}
+	Value v = self.eval_expr(prog, args[0].value)!;
+	defer v.free();
+	self.accumulate_bounds_value(&v, args[0].line, args[0].col, &box)!;
+	return val_bounds_record(box, self.ev.allocator);
+}
+
+fn Value? EvalCtx.eval_face_plane_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	Value target;
+	defer target.free();
+	bool has_target = false;
+	CallArg sel_arg;
+	bool has_sel = false;
+	bool sel_is_tag = false;
+	sz pos = 0;
+
+	if (piped != null)
+	{
+		target = piped.clone(self.ev.allocator);
+		has_target = true;
+		pos = 1;
+	}
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "target")
+		{
+			target.free();
+			target = self.eval_expr(prog, arg.value)!;
+			has_target = true;
+			if (arg.name.len == 0) pos++;
+		}
+		else if (arg.name == "tag" || arg.name == "region")
+		{
+			sel_arg = arg;
+			has_sel = true;
+			sel_is_tag = true;
+		}
+		else if ((arg.name.len == 0 && pos == 1) || arg.name == "sel" || arg.name == "faces")
+		{
+			sel_arg = arg;
+			has_sel = true;
+			sel_is_tag = false;
+			if (arg.name.len == 0) pos++;
+		}
+		else
+		{
+			self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'face_plane'", arg.name);
+			return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_target || !has_sel)
+	{
+		self.set_error(e.line, e.col, "face_plane() requires (target, selector) or (target, tag=...)");
+		return EVAL_ERROR~;
+	}
+
+	mesh::FacePlane? pl;
+	if (target.kind == MESH)
+	{
+		FaceSelector sel = sel_is_tag
+			? self.parse_region_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col, "face_plane")!
+			: self.parse_flex_face_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col, target.mesh, "face_plane")!;
+		pl = mesh::region_face_plane(target.mesh, sel);
+	}
+	else if (target.kind == GROUP)
+	{
+		FaceSelector sel = sel_is_tag
+			? self.parse_region_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col, "face_plane")!
+			: self.parse_face_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col)!;
+		pl = mesh::group_face_plane(target.group, sel);
+	}
+	else if (target.kind == STRING)
+	{
+		SceneNodeRef? nref = self.ev.scene.find_node_by_path(target.str);
+		if (catch nref)
+		{
+			self.set_errorf(e.line, e.col, "face_plane(): part or group '%s' not found in scene", target.str);
+			return EVAL_ERROR~;
+		}
+		if (nref.is_group)
+		{
+			FaceSelector sel = sel_is_tag
+				? self.parse_region_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col, "face_plane")!
+				: self.parse_face_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col)!;
+			pl = mesh::group_face_plane(nref.group, sel, nref.parent_xform);
+		}
+		else
+		{
+			FaceSelector sel = sel_is_tag
+				? self.parse_region_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col, "face_plane")!
+				: self.parse_flex_face_selector_arg(prog, sel_arg.value, sel_arg.line, sel_arg.col, nref.mesh, "face_plane")!;
+			pl = mesh::region_face_plane(nref.mesh, sel, nref.parent_xform);
+		}
+	}
+	else
+	{
+		self.set_error(e.line, e.col, "face_plane() target must be a mesh, group, or part/group path string");
+		return EVAL_ERROR~;
+	}
+
+	if (catch pl)
+	{
+		self.set_error(e.line, e.col, "face_plane() selector matched zero faces or normals cancel");
+		return EVAL_ERROR~;
+	}
+	return val_plane_record(pl, self.ev.allocator);
+}
+
+fn Vec3d mat4d_mul_transpose_dir(Mat4d m, Vec3d v) @local @inline
+{
+	return {
+		m.m[0] * v.x + m.m[1] * v.y + m.m[2]  * v.z,
+		m.m[4] * v.x + m.m[5] * v.y + m.m[6]  * v.z,
+		m.m[8] * v.x + m.m[9] * v.y + m.m[10] * v.z,
+	};
+}
+
+fn void? EvalCtx.read_frame_record(&self, Value* rec, sz line, sz col, Vec3d* pos, Vec3d* rot, Vec3d* scale)
+{
+	if (rec.kind != RECORD || rec.fields == null)
+	{
+		self.set_error(line, col, "frame= must be a frame record {pos, rot, scale}");
+		return EVAL_ERROR~;
+	}
+	foreach (&f : *rec.fields)
+	{
+		switch (f.key)
+		{
+			case "pos":   *pos = self.expect_vec3(&f.val, line, col, "frame pos")!;
+			case "rot":   *rot = self.expect_vec3(&f.val, line, col, "frame rot")!;
+			case "scale":
+				if (f.val.kind == NUMBER)
+				{
+					double s = self.expect_num(&f.val, line, col, "frame scale")!;
+					*scale = { s, s, s };
+				}
+				else
+				{
+					*scale = self.expect_vec3(&f.val, line, col, "frame scale")!;
+				}
+			default: break;
+		}
+	}
+}
+
+fn Value? EvalCtx.eval_frame_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	if (piped != null)
+	{
+		self.set_error(e.line, e.col, "frame() cannot receive a piped target");
+		return EVAL_ERROR~;
+	}
+
+	Vec3d pos = { 0, 0, 0 };
+	Vec3d rot = { 0, 0, 0 };
+	Vec3d scale = { 1, 1, 1 };
+	sz p = 0;
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (p)
+			{
+				case 0: pos = self.expect_vec3(&v, arg.line, arg.col, "frame pos")!;
+				case 1: rot = self.expect_vec3(&v, arg.line, arg.col, "frame rot")!;
+				case 2:
+					if (v.kind == NUMBER)
+					{
+						double s = self.expect_num(&v, arg.line, arg.col, "frame scale")!;
+						scale = { s, s, s };
+					}
+					else
+					{
+						scale = self.expect_vec3(&v, arg.line, arg.col, "frame scale")!;
+					}
+				default:
+					self.set_error(arg.line, arg.col, "frame() accepts at most 3 positional arguments (pos, rot, scale)");
+					return EVAL_ERROR~;
+			}
+			p++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "pos": case "move": case "origin":
+					pos = self.expect_vec3(&v, arg.line, arg.col, "frame pos")!;
+				case "rot":
+					rot = self.expect_vec3(&v, arg.line, arg.col, "frame rot")!;
+				case "scale":
+					if (v.kind == NUMBER)
+					{
+						double s = self.expect_num(&v, arg.line, arg.col, "frame scale")!;
+						scale = { s, s, s };
+					}
+					else
+					{
+						scale = self.expect_vec3(&v, arg.line, arg.col, "frame scale")!;
+					}
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'frame'", arg.name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	Mat4d r = kmath::mat4d_rotate_euler_deg(rot);
+	Value rec = val_record(self.ev.allocator, 6);
+	rec.fields.push({ .key = dup_owned_str("pos", self.ev.allocator),     .val = val_vec3_tuple(pos, self.ev.allocator) });
+	rec.fields.push({ .key = dup_owned_str("rot", self.ev.allocator),     .val = val_vec3_tuple(rot, self.ev.allocator) });
+	rec.fields.push({ .key = dup_owned_str("scale", self.ev.allocator),   .val = val_vec3_tuple(scale, self.ev.allocator) });
+	rec.fields.push({ .key = dup_owned_str("right", self.ev.allocator),   .val = val_vec3_tuple(r.mul_dir({ 1, 0, 0 }), self.ev.allocator) });
+	rec.fields.push({ .key = dup_owned_str("up", self.ev.allocator),      .val = val_vec3_tuple(r.mul_dir({ 0, 1, 0 }), self.ev.allocator) });
+	rec.fields.push({ .key = dup_owned_str("forward", self.ev.allocator), .val = val_vec3_tuple(r.mul_dir({ 0, 0, 1 }), self.ev.allocator) });
+	return rec;
+}
+
+fn Vec3d apply_vec_xform(Vec3d v, bool is_point, bool inverse, Mat4d rot_m, Vec3d move, Vec3d scale) @local
+{
+	if (!is_point)
+	{
+		return inverse ? mat4d_mul_transpose_dir(rot_m, v) : rot_m.mul_dir(v);
+	}
+	if (inverse)
+	{
+		Vec3d unrot = mat4d_mul_transpose_dir(rot_m, v - move);
+		return { unrot.x / scale.x, unrot.y / scale.y, unrot.z / scale.z };
+	}
+	Vec3d scaled = { v.x * scale.x, v.y * scale.y, v.z * scale.z };
+	return rot_m.mul_dir(scaled) + move;
+}
+
+fn Value? EvalCtx.eval_xform_vec_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	String name = e.call.callee;
+	bool is_point = (name == "xform_point");
+	Value input;
+	defer input.free();
+	bool has_input = false;
+	Vec3d move = { 0, 0, 0 };
+	Vec3d rot = { 0, 0, 0 };
+	Vec3d scale = { 1, 1, 1 };
+	bool inverse = false;
+	sz pos = 0;
+
+	if (piped != null)
+	{
+		input = piped.clone(self.ev.allocator);
+		has_input = true;
+		pos = 1;
+	}
+
+	foreach (arg : args)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		if (arg.name.len == 0)
+		{
+			switch (pos)
+			{
+				case 0:
+					input.free();
+					input = v;
+					v = {};
+					has_input = true;
+				case 1:
+					rot = self.expect_vec3(&v, arg.line, arg.col, name)!;
+				case 2:
+					if (is_point)
+					{
+						move = self.expect_vec3(&v, arg.line, arg.col, name)!;
+					}
+					else
+					{
+						self.set_error(arg.line, arg.col, "xform_dir() accepts at most 2 positional arguments (dir, rot)");
+						return EVAL_ERROR~;
+					}
+				default:
+					self.set_errorf(arg.line, arg.col, "Too many positional arguments for '%s'", name);
+					return EVAL_ERROR~;
+			}
+			pos++;
+		}
+		else
+		{
+			switch (arg.name)
+			{
+				case "pt": case "p": case "dir": case "v":
+					input.free();
+					input = v;
+					v = {};
+					has_input = true;
+				case "rot":
+					rot = self.expect_vec3(&v, arg.line, arg.col, name)!;
+				case "move": case "pos":
+					if (!is_point)
+					{
+						self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, name);
+						return EVAL_ERROR~;
+					}
+					move = self.expect_vec3(&v, arg.line, arg.col, name)!;
+				case "scale":
+					if (!is_point)
+					{
+						self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, name);
+						return EVAL_ERROR~;
+					}
+					if (v.kind == NUMBER)
+					{
+						double s = self.expect_num(&v, arg.line, arg.col, name)!;
+						scale = { s, s, s };
+					}
+					else
+					{
+						scale = self.expect_vec3(&v, arg.line, arg.col, name)!;
+					}
+				case "frame":
+					self.read_frame_record(&v, arg.line, arg.col, &move, &rot, &scale)!;
+				case "inverse":
+					inverse = self.expect_bool(&v, arg.line, arg.col, name)!;
+				default:
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, name);
+					return EVAL_ERROR~;
+			}
+		}
+	}
+
+	if (!has_input)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires a 3-tuple or list of 3-tuples", name);
+		return EVAL_ERROR~;
+	}
+	if (is_point && inverse && (math::abs(scale.x) <= 1e-12 || math::abs(scale.y) <= 1e-12 || math::abs(scale.z) <= 1e-12))
+	{
+		self.set_error(e.line, e.col, "xform_point(inverse=true) cannot invert a zero scale component");
+		return EVAL_ERROR~;
+	}
+
+	Mat4d rot_m = kmath::mat4d_rotate_euler_deg(rot);
+	if (input.kind == LIST)
+	{
+		sz n = input.elems != null ? input.elems.len() : 0;
+		Value out = val_seq(LIST, self.ev.allocator, n);
+		if (input.elems != null)
+		{
+			foreach (&el : *input.elems)
+			{
+				Vec3d pt = self.expect_vec3(el, e.line, e.col, name)!;
+				out.elems.push(val_vec3_tuple(apply_vec_xform(pt, is_point, inverse, rot_m, move, scale), self.ev.allocator));
+			}
+		}
+		return out;
+	}
+	Vec3d pt = self.expect_vec3(&input, e.line, e.col, name)!;
+	return val_vec3_tuple(apply_vec_xform(pt, is_point, inverse, rot_m, move, scale), self.ev.allocator);
+}
+
