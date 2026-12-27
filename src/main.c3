@@ -64,14 +64,14 @@ Usage:
                [--severity info|warning|error] [--contacts all|cross-group|summary]
                [--compact|--summary|--json] [--distance PART_A PART_B]
   kiln measure <front.png> [side.png] [--height M]
-  kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|geo|deform|materials|tex_nodes|presets|uv|trim|vfx|expressions|mcp]
+  kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|geo|rig|deform|materials|tex_nodes|presets|uv|trim|vfx|expressions|mcp]
 
 Views:
   quad (default), iso, front, back, right, left, top, ring (turntable), strip (animation frames) (repeatable --preview [view:]out.png)
 
 Channels:
   shaded (default), clay (matcap), albedo, normal, roughness, metallic, ao, uv,
-  sheen, clearcoat, anisotropy, specular, transmission, thickness
+  sheen, clearcoat, anisotropy, specular, transmission, thickness, weights
 
 Colliders:
   none (default), box, sphere, capsule, convex (quickhull), mesh

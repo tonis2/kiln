@@ -159,6 +159,23 @@ fn bool is_scene_node_overloaded_op(String name) @local
 	}
 }
 
+fn bool is_skeleton_overloaded_op(String name) @local
+{
+	switch (name)
+	{
+		case "move":
+		case "rot":
+		case "rx":
+		case "ry":
+		case "rz":
+		case "scale":
+		case "xform":
+			return true;
+		default:
+			return false;
+	}
+}
+
 fn bool is_instances_overloaded_op(String name) @local
 {
 	switch (name)
@@ -292,7 +309,8 @@ fn Value? EvalCtx.extract_mesh_sdf_or_group_target(
 	bool allow_group,
 	CallArg[]* rest_out,
 	bool allow_instances = false,
-	bool allow_scene_nodes = false
+	bool allow_scene_nodes = false,
+	bool allow_skeleton = false
 )
 {
 	if (piped != null)
@@ -302,7 +320,8 @@ fn Value? EvalCtx.extract_mesh_sdf_or_group_target(
 			|| (allow_sdf && piped.kind == SDF)
 			|| (allow_group && piped.kind == GROUP)
 			|| (allow_instances && piped.kind == INSTANCES)
-			|| (allow_scene_nodes && is_node);
+			|| (allow_scene_nodes && is_node)
+			|| (allow_skeleton && piped.kind == SKELETON);
 		if (!ok)
 		{
 			self.set_errorf(e.line, e.col, "'%s' cannot be applied to this target type", e.call.callee);
@@ -333,7 +352,8 @@ fn Value? EvalCtx.extract_mesh_sdf_or_group_target(
 		|| (allow_sdf && target.kind == SDF)
 		|| (allow_group && target.kind == GROUP)
 		|| (allow_instances && target.kind == INSTANCES)
-		|| (allow_scene_nodes && is_node);
+		|| (allow_scene_nodes && is_node)
+		|| (allow_skeleton && target.kind == SKELETON);
 	if (!ok)
 	{
 		if ((e.call.callee == "tag" || e.call.callee == "region") && target.kind == STRING)
@@ -530,6 +550,48 @@ fn Value? EvalCtx.eval_group_overloaded_op(&self, Program* prog, Expr e, Value* 
 			self.set_errorf(e.line, e.col, "'%s' does not support groups", e.call.callee);
 			return EVAL_ERROR~;
 	}
+}
+
+fn Value? EvalCtx.eval_skeleton_overloaded_op(&self, Program* prog, Expr e, Value* target, CallArg[] rest)
+{
+	switch (e.call.callee)
+	{
+		case "move":
+			Vec3d d = self.parse_vec3_args(prog, rest, e.line, e.col, "move", 0.0)!;
+			target.skeleton.move(d);
+		case "rot":
+			Vec3d r = self.parse_vec3_args(prog, rest, e.line, e.col, "rot", 0.0)!;
+			target.skeleton.transform(kmath::mat4d_rotate_euler_deg(r));
+		case "rx":
+		case "ry":
+		case "rz":
+			double ang = self.parse_single_rot_arg(prog, rest, e.line, e.col, e.call.callee)!;
+			Vec3d r = e.call.callee == "rx" ? (Vec3d){ ang, 0.0, 0.0 }
+				: (e.call.callee == "ry" ? (Vec3d){ 0.0, ang, 0.0 } : (Vec3d){ 0.0, 0.0, ang });
+			target.skeleton.transform(kmath::mat4d_rotate_euler_deg(r));
+		case "scale":
+			Vec3d s = self.parse_scale_args(prog, rest, e.line, e.col)!;
+			if (!math::is_finite(s.x) || !math::is_finite(s.y) || !math::is_finite(s.z)
+				|| s.x == 0.0 || s.y == 0.0 || s.z == 0.0)
+			{
+				self.set_error(e.line, e.col, "scale() factors must be finite and non-zero");
+				return EVAL_ERROR~;
+			}
+			target.skeleton.transform(kmath::mat4d_scale(s));
+		case "xform":
+			Vec3d pos;
+			Vec3d rot;
+			Vec3d scale;
+			bool inverse;
+			self.parse_xform_args(prog, rest, e.line, e.col, &pos, &rot, &scale, &inverse)!;
+			target.skeleton.transform(build_xform_mat4d(pos, rot, scale, inverse));
+		default:
+			self.set_errorf(e.line, e.col, "'%s' does not support skeletons", e.call.callee);
+			return EVAL_ERROR~;
+	}
+	Value out = *target;
+	*target = {};
+	return out;
 }
 
 fn Value? EvalCtx.eval_scene_node_overloaded_op(&self, Program* prog, Expr e, Value* target, CallArg[] rest)
@@ -843,15 +905,16 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 	bool allow_group = is_group_overloaded_op(name);
 	bool allow_inst = is_instances_overloaded_op(name);
 	bool allow_nodes = is_scene_node_overloaded_op(name);
+	bool allow_skel = is_skeleton_overloaded_op(name);
 	String target_hint = "";
 	if (piped == null && args.len > 0 && args[0].name.len == 0)
 	{
 		target_hint = derive_ident_hint(prog, args[0].value);
 	}
 	Value target;
-	if (allow_sdf || allow_group || allow_inst || allow_nodes)
+	if (allow_sdf || allow_group || allow_inst || allow_nodes || allow_skel)
 	{
-		target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, allow_sdf, allow_group, &rest, allow_inst, allow_nodes)!;
+		target = self.extract_mesh_sdf_or_group_target(prog, e, args, piped, allow_sdf, allow_group, &rest, allow_inst, allow_nodes, allow_skel)!;
 	}
 	else
 	{
@@ -874,6 +937,10 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 	if (target.kind == LIGHT || target.kind == CAMERA || target.kind == SOCKET)
 	{
 		return self.eval_scene_node_overloaded_op(prog, e, &target, rest);
+	}
+	if (target.kind == SKELETON)
+	{
+		return self.eval_skeleton_overloaded_op(prog, e, &target, rest);
 	}
 
 	switch (name)

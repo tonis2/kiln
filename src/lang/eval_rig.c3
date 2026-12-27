@@ -577,7 +577,7 @@ fn Value? EvalCtx.eval_op_skin(&self, Program* prog, Expr e, Value* target, Call
 	defer pin_val.free();
 	bool has_pins = false;
 
-	String[*] pos_names = { "skeleton", "mode", "voxel_res", "sharpness", "eps" };
+	String[*] pos_names = { "skeleton", "mode", "voxel_res", "sharpness", "eps", "band" };
 	sz pos = 0;
 
 	foreach (arg : args)
@@ -625,6 +625,15 @@ fn Value? EvalCtx.eval_op_skin(&self, Program* prog, Expr e, Value* target, Call
 				opts.sharpness = (float)self.expect_num(&v, arg.line, arg.col, "skin sharpness")!;
 			case "eps":
 				opts.eps = (float)self.expect_num(&v, arg.line, arg.col, "skin eps")!;
+			case "band":
+			case "window_band":
+				float band = (float)self.expect_num(&v, arg.line, arg.col, "skin band")!;
+				if (band < 0.0f)
+				{
+					self.set_error(arg.line, arg.col, "skin() band must be >= 0");
+					return EVAL_ERROR~;
+				}
+				opts.window_band = band;
 			case "rigid_shells":
 				opts.rigid_shells = self.expect_bool(&v, arg.line, arg.col, "skin rigid_shells")!;
 			case "isolate_chains":

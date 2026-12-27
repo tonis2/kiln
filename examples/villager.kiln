@@ -78,7 +78,7 @@ _hair = fitted_hair_short(_body_raw)
   | mat(villager_hair)
 
 _belt = lp_belt(
-  y=1.00, rx=0.160, rz=0.128, h=0.054, thick=0.020,
+  y=1.00, rx=0.166, rz=0.134, h=0.054, thick=0.018,
   buckle=true, pouch=true,
   strap_mat=leather, buckle_mat=brass
 )

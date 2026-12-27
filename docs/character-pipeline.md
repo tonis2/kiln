@@ -353,6 +353,8 @@ rig = rig | anim("forearm_L", sway(axis=x, angle=25, duration=1.6), clip="wave")
 ```
 
 - **Welded-seam guarantee**: `skin()` runs before `triangulate()` UV/crease splits, so split vertices always carry identical bone indices and weights with zero seam tears.
+- **Geodesic windowing & trunk volume**: By default `skin()` uses `sharpness=2.0`, scale-aware `eps=0` (`(1e-3 * size)^2`), knuckle digit banding, and geodesic windowing (`band=0.45` of bone length; `0` disables). `humanoid_skeleton()` also assigns anatomical trunk/head capsule radii (`grow`) kept inside the shoulder seam so raised arms do not pull the ribcage.
+- **Shifting/grounding a rigged asset**: Apply `move`/`rot`/`scale`/`xform` to both the mesh and skeleton (e.g. `_dy = -bounds(hero).min[1]; hero = hero | move(0, _dy, 0); rig = rig | move(0, _dy, 0)`).
 - **Shared skin & glTF safety**: All parts bound to the same skeleton share one glTF `skin` (`inverseBindMatrices`), emit identity root TRS (node-TRS quantization is automatically disabled on skinned primitives), and export `limits="auto"` / `joint_limits(...)` as `KHR_physics_rigid_bodies` joint constraints.
 - **Skinned LODs**: `--lods N` automatically transfers weights onto decimated LOD1..LOD{N-1} meshes.
 - **Visual & lint checks**:

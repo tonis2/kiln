@@ -56,6 +56,7 @@ struct SkeletonJoint
 	String name;                  // owned by `SceneSkeleton.allocator`
 	int parent;                   // parent joint index, or `-1` for a root
 	Vec3d position;               // model-space bind position in Y-up meters
+	float grow;                   // optional bone capsule radius in meters for geodesic weighting
 	bool has_limit;               // true when explicit or auto-suggested limits are set
 	rig::JointLimitSpec limit;    // bone-local swing-twist limits
 	Vec4f pose_rotation;          // preview-only local quaternion `{x, y, z, w}`
@@ -100,8 +101,9 @@ struct SkinOptions
 {
 	SkinMode mode;        // geodesic voxel flood (default) or straight-line segment fallback
 	uint voxel_res;       // longest-axis voxel resolution (`0` = automatic `rig::fitted_resolution`)
-	float sharpness;      // weight sharpening exponent (`1.0` = neutral, `> 1` tightens blends)
-	float eps;            // distance falloff softness in squared meters (`<= 0` defaults to `1e-4`)
+	float sharpness;      // weight sharpening exponent (`2.0` default, `> 1` tightens blends)
+	float eps;            // distance falloff softness in squared meters (`<= 0` = auto scale-aware `(1e-3 * size)^2`)
+	float window_band;    // per-bone geodesic window band as share of bone length (`0.45` default; `<= 0` disables)
 	bool isolate_chains;  // zero sibling-branch influence on geometric binds (geodesic always isolates)
 	bool rigid_shells;    // let `rig::bind_geodesic` bind solid/prop disconnected shells rigidly
 	SkinTagPin[] tag_pins; // optional rigid region-tag overrides applied before sparsification
@@ -113,8 +115,9 @@ fn SkinOptions default_skin_options()
 	return {
 		.mode = GEODESIC,
 		.voxel_res = 0,
-		.sharpness = 1.0f,
-		.eps = 1.0e-4f,
+		.sharpness = 2.0f,
+		.eps = 0.0f,
+		.window_band = 0.45f,
 		.isolate_chains = true,
 		.rigid_shells = true,
 	};
@@ -177,6 +180,7 @@ fn SceneSkeleton SceneSkeleton.clone(&self, Allocator allocator)
 			.name = j.name.copy(allocator),
 			.parent = j.parent,
 			.position = j.position,
+			.grow = j.grow,
 			.has_limit = j.has_limit,
 			.limit = j.limit,
 			.pose_rotation = j.pose_rotation,
@@ -353,6 +357,37 @@ fn void? SceneSkeleton.validate_and_sort(&self) => @pool()
 	self.joints = sorted;
 }
 
+<*
+ Translate every joint position in `self` by `delta`.
+
+ @param [&inout] self : "Target skeleton"
+ @param delta : "Translation offset in meters"
+*>
+fn void SceneSkeleton.move(&self, Vec3d delta)
+{
+	foreach (&j : self.joints) j.position += delta;
+}
+
+<*
+ Transform every joint position in `self` by `xform`.
+
+ @param [&inout] self : "Target skeleton"
+ @param xform : "Affine transform matrix in model space"
+*>
+fn void SceneSkeleton.transform(&self, Mat4d xform)
+{
+	double sx = ((Vec3d){ xform.m[0], xform.m[1], xform.m[2] }).length();
+	double sy = ((Vec3d){ xform.m[4], xform.m[5], xform.m[6] }).length();
+	double sz_col = ((Vec3d){ xform.m[8], xform.m[9], xform.m[10] }).length();
+	float s_avg = (float)((sx + sy + sz_col) / 3.0);
+	bool scale_grow = math::is_finite(s_avg) && s_avg > 0.0f;
+	foreach (&j : self.joints)
+	{
+		j.position = xform.mul_point(j.position);
+		if (scale_grow && j.grow > 0.0f) j.grow *= s_avg;
+	}
+}
+
 fn String mirror_joint_suffix(String name, Allocator allocator) @local
 {
 	if (name.len <= 2) return "";
@@ -439,9 +474,10 @@ fn void? SceneSkeleton.mirror_x(&self) => @pool()
 		}
 		Vec3d mirrored_pos = { -src.position.x, src.position.y, src.position.z };
 		sz added = self.add_joint(mname, mirrored_pos, new_parent);
+		SkeletonJoint* dj = self.joints.get_ref(added);
+		dj.grow = src.grow;
 		if (src.has_limit)
 		{
-			SkeletonJoint* dj = self.joints.get_ref(added);
 			dj.has_limit = true;
 			dj.limit = mirror_limit_spec(&rskel, i, src.limit);
 		}
@@ -719,13 +755,30 @@ fn void build_welded_rig_mesh(
 	*out_indices = out_idx;
 }
 
+fn float auto_bind_eps(Vec3f[] positions) @local
+{
+	if (positions.len == 0) return 1.0e-4f;
+	Vec3f low = positions[0];
+	Vec3f high = low;
+	foreach (p : positions)
+	{
+		low = { math::min(low.x, p.x), math::min(low.y, p.y), math::min(low.z, p.z) };
+		high = { math::max(high.x, p.x), math::max(high.y, p.y), math::max(high.z, p.z) };
+	}
+	Vec3f ext = high - low;
+	float size = math::max(ext.x, math::max(ext.y, ext.z));
+	if (!(size > 0.0f)) return 1.0e-4f;
+	float soft = 1.0e-3f * size;
+	return soft * soft;
+}
+
 <*
  Bind `mesh` vertices to `skel` on welded model-space vertices (before triangulation seam splits).
 
  @param [&inout] mesh : "Target polygonal mesh modified in place"
  @param [&in] skel : "Validated skeleton to bind against"
  @param skel_name : "Registered scene skeleton name recorded on `mesh`"
- @param opts : "Weight binder mode, voxel resolution, sharpness, rigid-shell, and pin options"
+ @param opts : "Weight binder mode, voxel resolution, sharpness, windowing, rigid-shell, and pin options"
 
  @return? INVALID_SKELETON, INVALID_OP_ARGS
 *>
@@ -738,8 +791,10 @@ fn void? op_skin_mesh(
 	if (mesh.is_empty()) return;
 	sz bones = skel.joints.len();
 	if (bones == 0 || skel_name.len == 0) return INVALID_SKELETON~;
-	float eps = opts.eps > 0.0f ? opts.eps : 1.0e-4f;
-	if (!math::is_finite(eps) || !math::is_finite(opts.sharpness)) return INVALID_OP_ARGS~;
+	if (!math::is_finite(opts.eps) || !math::is_finite(opts.sharpness) || !math::is_finite(opts.window_band))
+	{
+		return INVALID_OP_ARGS~;
+	}
 
 	Vec3f[] positions;
 	uint[] indices;
@@ -751,6 +806,7 @@ fn void? op_skin_mesh(
 	}
 	if (indices.len < 3) return INVALID_OP_ARGS~;
 
+	float eps = opts.eps > 0.0f ? opts.eps : auto_bind_eps(positions);
 	rig::TriMesh rmesh = { .positions = positions, .indices = indices };
 	rig::Skeleton rskel = skel.to_rig_skeleton(tmem);
 
@@ -761,7 +817,16 @@ fn void? op_skin_mesh(
 		defer shells.free(mem);
 		rig::MeshVoxels voxels = rig::build_voxels(mem, rmesh, opts.voxel_res, null, &shells);
 		defer voxels.free(mem);
+		float[] distances = alloc::new_array(mem, float, positions.len * bones);
+		defer alloc::free(mem, distances);
+		int[] riders = shells.count > 0 ? alloc::new_array(mem, int, (sz)shells.count) : {};
+		defer if (riders.len > 0) alloc::free(mem, riders);
+		foreach (&r : riders) *r = -1;
+
 		rig::MeshShells* opt_shells = opts.rigid_shells ? &shells : null;
+		int[] opt_riders = opts.rigid_shells ? riders : {};
+		float[] grow = alloc::new_array(tmem, float, bones);
+		for (sz b = 0; b < bones; b++) grow[b] = math::max(skel.joints[b].grow, 0.0f);
 		dense = rig::bind_geodesic(
 			mem,
 			voxels.usable() ? &voxels : null,
@@ -769,16 +834,42 @@ fn void? op_skin_mesh(
 			rskel.joints,
 			rskel.parents,
 			opt_shells,
-			eps: eps);
+			riders: opt_riders,
+			eps: eps,
+			grow: grow,
+			distances: distances);
+		rig::normalise_loud_rows(dense, (usz)bones);
+		if (opts.sharpness > 0.0f && opts.sharpness != 1.0f)
+		{
+			rig::sharpen_weights(dense, opts.sharpness);
+		}
+		rig::band_digits(mem, dense, positions, &rskel, 0.25f, shells.of, opt_riders, grow);
+		if (opts.window_band > 0.0f)
+		{
+			Vec3f[] tails = rskel.tails(tmem);
+			float[] widths = alloc::new_array(tmem, float, bones);
+			float band_floor = math::sqrt(eps) * 10.0f;
+			for (sz b = 0; b < bones; b++)
+			{
+				widths[b] = math::max(opts.window_band * (tails[b] - rskel.joints[b]).length(), band_floor);
+			}
+			rig::window_bind(dense, distances, (usz)bones, widths);
+		}
 	}
 	else
 	{
 		dense = rig::bind_geometric(mem, positions, rskel.joints, rskel.parents, eps: eps);
 		if (opts.isolate_chains) rig::isolate_chains(tmem, dense, rskel.parents);
+		rig::normalise_loud_rows(dense, (usz)bones);
+		if (opts.sharpness > 0.0f && opts.sharpness != 1.0f)
+		{
+			rig::sharpen_weights(dense, opts.sharpness);
+		}
 	}
 	defer alloc::free(mem, dense);
 
-	// Rigidly pin vertices touching matching region-tag faces before sharpening/sparsifying.
+	// Rigidly pin vertices touching matching region-tag faces after shaping/windowing
+	// so explicit overrides stay strictly 1.0 on their target joint.
 	if (opts.tag_pins.len > 0)
 	{
 		foreach (pin : opts.tag_pins)
@@ -798,12 +889,6 @@ fn void? op_skin_mesh(
 				}
 			}
 		}
-	}
-
-	rig::normalise_loud_rows(dense, (usz)bones);
-	if (opts.sharpness > 0.0f && opts.sharpness != 1.0f)
-	{
-		rig::sharpen_weights(dense, opts.sharpness);
 	}
 
 	gltf::SkinBinding? maybe_binding = rig::sparsify_skin(mem, dense, (usz)positions.len, (usz)bones, 4);
@@ -1178,6 +1263,87 @@ fn Vec3d stats_lerp(RegionStats st, double fx, double fy, double fz, Vec3d fallb
 	};
 }
 
+fn bool boundary_centroid(PolyMesh* mesh, String pat_a, String pat_b, int side, Vec3d* out) @local => @pool()
+{
+	sz nv = mesh.verts.len();
+	if (nv == 0) return false;
+	char[] mask = alloc::new_array(tmem, char, nv);
+	for (sz fi = 0; fi < mesh.faces.len(); fi++)
+	{
+		Face f = mesh.faces[fi];
+		if (f.region_id == 0) continue;
+		String rname = mesh.region_name(f.region_id);
+		char bit = 0;
+		if (region_matches_pattern(rname, pat_a)) bit |= 1;
+		if (region_matches_pattern(rname, pat_b)) bit |= 2;
+		if (bit == 0) continue;
+		if (side != 0)
+		{
+			Vec3d c = face_centroid(mesh, fi);
+			if (side > 0 && c.x < 1.0e-5) continue;
+			if (side < 0 && c.x > -1.0e-5) continue;
+		}
+		for (sz k = 0; k < f.count; k++)
+		{
+			uint vi = mesh.face_verts[f.start + k];
+			if ((sz)vi < nv) mask[vi] |= bit;
+		}
+	}
+
+	Vec3d sum = { 0.0, 0.0, 0.0 };
+	sz count = 0;
+	for (sz vi = 0; vi < nv; vi++)
+	{
+		if (mask[vi] != 3) continue;
+		Vec3d v = mesh.verts[vi];
+		if (side > 0 && v.x < -1.0e-5) continue;
+		if (side < 0 && v.x > 1.0e-5) continue;
+		sum += v;
+		count++;
+	}
+	if (count == 0) return false;
+	*out = sum / (double)count;
+	return true;
+}
+
+fn bool farthest_tag_vertex(PolyMesh* mesh, String pattern, int side, Vec3d origin, Vec3d* out) @local
+{
+	sz nv = mesh.verts.len();
+	bool found = false;
+	double best_sq = -1.0;
+	Vec3d best = origin;
+	for (sz fi = 0; fi < mesh.faces.len(); fi++)
+	{
+		Face f = mesh.faces[fi];
+		if (f.region_id == 0) continue;
+		if (!region_matches_pattern(mesh.region_name(f.region_id), pattern)) continue;
+		if (side != 0)
+		{
+			Vec3d c = face_centroid(mesh, fi);
+			if (side > 0 && c.x < 1.0e-5) continue;
+			if (side < 0 && c.x > -1.0e-5) continue;
+		}
+		for (sz k = 0; k < f.count; k++)
+		{
+			uint vi = mesh.face_verts[f.start + k];
+			if ((sz)vi >= nv) continue;
+			Vec3d v = mesh.verts[vi];
+			if (side > 0 && v.x < -1.0e-5) continue;
+			if (side < 0 && v.x > 1.0e-5) continue;
+			double dsq = (v - origin).length_sq();
+			if (!found || dsq > best_sq)
+			{
+				found = true;
+				best_sq = dsq;
+				best = v;
+			}
+		}
+	}
+	if (!found) return false;
+	*out = best;
+	return true;
+}
+
 <*
  Build a symmetric humanoid `SceneSkeleton` positioned from `mesh`'s region tags
  (`pelvis`, `abdomen`, `chest`, `neck`, `face`/`scalp`, `upper_arm`, `forearm`, `wrist`,
@@ -1222,29 +1388,97 @@ fn SceneSkeleton? build_humanoid_skeleton(
 	RegionStats shin_l    = measure_tag_stats(mesh, "shin", 1);
 	RegionStats foot_l    = measure_tag_stats(mesh, "foot", 1);
 
-	Vec3d p_hips  = stats_lerp(pelvis, 0.5, 0.45, 0.5, { cx, y0 + h * 0.52, cz });
-	Vec3d p_spine = stats_lerp(abdomen, 0.5, 0.45, 0.5, { cx, y0 + h * 0.61, cz });
-	Vec3d p_chest = stats_lerp(chest, 0.5, 0.45, 0.5, { cx, y0 + h * 0.72, cz });
-	Vec3d p_neck  = stats_lerp(neck, 0.5, 0.25, 0.5, { cx, y0 + h * 0.83, cz });
-	Vec3d p_head  = face.valid
-		? stats_lerp(face, 0.5, 0.50, 0.35, { cx, y0 + h * 0.90, cz })
-		: stats_lerp(scalp, 0.5, 0.30, 0.5, { cx, y0 + h * 0.90, cz });
+	Vec3d p_hips = stats_lerp(pelvis, 0.5, 0.45, 0.5, { cx, y0 + h * 0.52, cz });
+	Vec3d p_pelvis_top;
+	bool has_pelvis_top = boundary_centroid(mesh, "pelvis", "abdomen", 0, &p_pelvis_top);
+	Vec3d p_ab_top;
+	bool has_ab_top = boundary_centroid(mesh, "abdomen", "chest", 0, &p_ab_top);
+
+	Vec3d p_spine;
+	if (has_pelvis_top && has_ab_top)
+	{
+		p_spine = p_pelvis_top + (p_ab_top - p_pelvis_top) * 0.35;
+	}
+	else
+	{
+		p_spine = stats_lerp(abdomen, 0.5, 0.40, 0.5, { cx, y0 + h * 0.58, cz });
+	}
+	Vec3d p_neck;
+	if (!boundary_centroid(mesh, "chest", "neck", 0, &p_neck))
+	{
+		p_neck = stats_lerp(neck, 0.5, 0.25, 0.5, { cx, y0 + h * 0.83, cz });
+	}
+	Vec3d p_chest;
+	if (has_ab_top)
+	{
+		p_chest = p_ab_top + (p_neck - p_ab_top) * 0.25;
+	}
+	else
+	{
+		p_chest = stats_lerp(chest, 0.5, 0.35, 0.5, { cx, y0 + h * 0.69, cz });
+	}
+	Vec3d p_head;
+	Vec3d p_neck_top;
+	if (boundary_centroid(mesh, "neck", "face|scalp", 0, &p_neck_top))
+	{
+		p_head = p_neck_top + (Vec3d){ 0.0, h * 0.03, 0.0 };
+	}
+	else
+	{
+		p_head = face.valid
+			? stats_lerp(face, 0.5, 0.50, 0.35, { cx, y0 + h * 0.90, cz })
+			: stats_lerp(scalp, 0.5, 0.30, 0.5, { cx, y0 + h * 0.90, cz });
+	}
 
 	double sh_x = uarm_l.valid ? uarm_l.box.min.x : cx + math::min(half_w * 0.22, h * 0.11);
 	double sh_y = uarm_l.valid ? (uarm_l.box.min.y + uarm_l.box.max.y) * 0.5 : y0 + h * 0.79;
 	double sh_z = uarm_l.valid ? (uarm_l.box.min.z + uarm_l.box.max.z) * 0.5 : cz;
-	Vec3d p_clav  = { cx + math::max((sh_x - cx) * 0.40, 0.01), sh_y, sh_z };
-	Vec3d p_uarm  = { math::max(sh_x, cx + 0.02), sh_y, sh_z };
-	Vec3d p_farm  = stats_lerp(farm_l, 0.08, 0.50, 0.50, { cx + half_w * 0.52, y0 + h * 0.77, cz });
-	Vec3d p_hand  = wrist_l.valid
-		? stats_lerp(wrist_l, 0.50, 0.50, 0.50, { cx + half_w * 0.82, y0 + h * 0.76, cz })
-		: stats_lerp(palm_l, 0.10, 0.50, 0.50, { cx + half_w * 0.82, y0 + h * 0.76, cz });
+	Vec3d p_uarm;
+	if (!boundary_centroid(mesh, "chest", "upper_arm", 1, &p_uarm))
+	{
+		p_uarm = { math::max(sh_x, cx + 0.02), sh_y, sh_z };
+	}
+	else if (p_uarm.x < cx + 0.02)
+	{
+		p_uarm.x = cx + 0.02;
+	}
+	Vec3d p_clav = { cx + math::max((p_uarm.x - cx) * 0.38, 0.01), p_uarm.y + (p_neck.y - p_uarm.y) * 0.35, p_uarm.z };
+	Vec3d p_farm;
+	if (!boundary_centroid(mesh, "upper_arm", "forearm", 1, &p_farm))
+	{
+		p_farm = stats_lerp(farm_l, 0.08, 0.50, 0.50, { cx + half_w * 0.52, y0 + h * 0.77, cz });
+	}
+	Vec3d p_hand;
+	if (!boundary_centroid(mesh, "forearm", "wrist", 1, &p_hand)
+		&& !boundary_centroid(mesh, "forearm", "palm", 1, &p_hand))
+	{
+		p_hand = wrist_l.valid
+			? stats_lerp(wrist_l, 0.50, 0.50, 0.50, { cx + half_w * 0.82, y0 + h * 0.76, cz })
+			: stats_lerp(palm_l, 0.10, 0.50, 0.50, { cx + half_w * 0.82, y0 + h * 0.76, cz });
+	}
 
 	double hip_x = thigh_l.valid ? (thigh_l.box.min.x + thigh_l.box.max.x) * 0.5 : cx + h * 0.06;
-	Vec3d p_thigh = { math::max(hip_x, cx + 0.01), thigh_l.valid ? thigh_l.box.max.y - 0.01 : y0 + h * 0.49, thigh_l.valid ? (thigh_l.box.min.z + thigh_l.box.max.z) * 0.5 : cz };
-	Vec3d p_shin  = stats_lerp(shin_l, 0.50, 0.94, 0.50, { p_thigh.x, y0 + h * 0.27, cz });
-	Vec3d p_foot  = stats_lerp(foot_l, 0.50, 0.65, 0.25, { p_thigh.x, y0 + h * 0.06, cz });
-	Vec3d p_toe   = stats_lerp(foot_l, 0.50, 0.25, 0.82, { p_thigh.x, y0 + h * 0.02, cz + h * 0.07 });
+	Vec3d p_thigh;
+	if (!boundary_centroid(mesh, "pelvis", "thigh", 1, &p_thigh))
+	{
+		p_thigh = { math::max(hip_x, cx + 0.01), thigh_l.valid ? thigh_l.box.max.y - 0.01 : y0 + h * 0.49, thigh_l.valid ? (thigh_l.box.min.z + thigh_l.box.max.z) * 0.5 : cz };
+	}
+	else if (p_thigh.x < cx + 0.01)
+	{
+		p_thigh.x = cx + 0.01;
+	}
+	Vec3d p_shin;
+	if (!boundary_centroid(mesh, "thigh", "shin", 1, &p_shin))
+	{
+		p_shin = stats_lerp(shin_l, 0.50, 0.94, 0.50, { p_thigh.x, y0 + h * 0.27, cz });
+	}
+	Vec3d p_foot;
+	if (!boundary_centroid(mesh, "shin", "foot", 1, &p_foot))
+	{
+		p_foot = stats_lerp(foot_l, 0.50, 0.65, 0.25, { p_thigh.x, y0 + h * 0.06, cz });
+	}
+	Vec3d p_toe = stats_lerp(foot_l, 0.50, 0.25, 0.82, { p_thigh.x, y0 + h * 0.02, cz + h * 0.07 });
+	if (foot_l.valid) p_toe.x = p_foot.x;
 
 	// Enforce X=0 center line and non-zero bone separation for symmetric mirroring.
 	p_hips.x = 0.0;
@@ -1261,7 +1495,16 @@ fn SceneSkeleton? build_humanoid_skeleton(
 	sz j_spine = skel.add_joint("spine", p_spine, (int)j_hips);
 	sz j_chest = skel.add_joint("chest", p_chest, (int)j_spine);
 	sz j_neck  = skel.add_joint("neck", p_neck, (int)j_chest);
-	(void)skel.add_joint("head", p_head, (int)j_neck);
+	sz j_head  = skel.add_joint("head", p_head, (int)j_neck);
+
+	// Give torso and head joints anatomical volume radii kept inside the shoulder seam so arms stay isolated.
+	double chest_rx = chest.valid ? (chest.box.max.x - chest.box.min.x) * 0.5 : p_uarm.x;
+	double trunk_grow = math::min(chest_rx * 0.62, p_uarm.x * 0.66);
+	skel.joints[j_hips].grow  = (float)(trunk_grow * 0.78);
+	skel.joints[j_spine].grow = (float)(trunk_grow * 0.90);
+	skel.joints[j_chest].grow = (float)(trunk_grow * 1.00);
+	double head_rx = face.valid ? (face.box.max.x - face.box.min.x) * 0.5 : h * 0.045;
+	skel.joints[j_head].grow  = (float)math::min(head_rx * 0.55, h * 0.04);
 
 	sz j_clav  = skel.add_joint("shoulder_L", p_clav, (int)j_chest);
 	sz j_uarm  = skel.add_joint("upper_arm_L", p_uarm, (int)j_clav);
@@ -1274,11 +1517,20 @@ fn SceneSkeleton? build_humanoid_skeleton(
 		foreach (ftag : ftags)
 		{
 			RegionStats fs = measure_tag_stats(mesh, ftag, 1);
-			if (!fs.valid) continue;
-			Vec3d base = stats_lerp(fs, 0.15, 0.50, 0.50, p_hand);
-			Vec3d tip  = stats_lerp(fs, 0.85, 0.50, 0.50, p_hand);
+			Vec3d base;
+			if (!boundary_centroid(mesh, "palm", ftag, 1, &base))
+			{
+				if (!fs.valid) continue;
+				base = stats_lerp(fs, 0.15, 0.50, 0.50, p_hand);
+			}
+			Vec3d tip;
+			if (!farthest_tag_vertex(mesh, ftag, 1, base, &tip))
+			{
+				if (!fs.valid) continue;
+				tip = stats_lerp(fs, 0.85, 0.50, 0.50, p_hand);
+			}
 			if ((tip - base).length() < 1.0e-3) continue;
-			Vec3d mid  = (base + tip) * 0.5;
+			Vec3d mid = (base + tip) * 0.5;
 			sz jf0 = skel.add_joint(string::tformat("%s_1_L", ftag), base, (int)j_hand);
 			(void)skel.add_joint(string::tformat("%s_2_L", ftag), mid, (int)jf0);
 		}

@@ -481,8 +481,9 @@ Skeletons store model-space Y-up joints (parents-before-children after sorting).
   skel | joint_limits(joint,x=(min,max),y=,z=,lock_x=,lock_y=,lock_z=,mirror_x=false) # deg
 
 ## Skinning & Weight Transfer
-  mesh | skin(skel,mode="geodesic|geometric",voxel_res=0,sharpness=1,eps=1e-4,rigid_shells=true,isolate_chains=true,pin=[(tag,joint)])
+  mesh | skin(skel,mode="geodesic|geometric",voxel_res=0,sharpness=2,eps=0,band=.45,rigid_shells=true,isolate_chains=true,pin=[(tag,joint)])
   mesh | transfer_weights(source,max_dist=0,smooth=0) # copy skin weights onto garments/LODs
+  skel | move/rot/rx/ry/rz/scale/xform(...) # keep joints aligned when shifting a skinned mesh
 
 ## Preview Posing & Skeletal Clips
   skel | pose(joint,rot=(rx,ry,rz),pos=(0,0,0),clamp=true) # or pose([(joint,rot[,pos]),...])

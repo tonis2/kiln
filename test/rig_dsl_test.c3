@@ -457,3 +457,139 @@ fn void test_rig_spec_topic_and_budget()
 	test::@check(@contains_str(lang::get_spec("core"), "rig"));
 	test::@check(@contains_str(fallback, "rig"));
 }
+
+fn void test_humanoid_skeleton_seam_placement_poses()
+{
+	// A-pose: arm joints must descend along the arm seam rather than dropping to AABB midpoints.
+	Evaluator ev_a;
+	ev_a.init(mem);
+	defer ev_a.free();
+
+	String script_a =
+		"_body = humanoid_base(height=1.80, pose=\"apose\", subdivs=0) | ground()\n"
+		"rig = humanoid_skeleton(_body, fingers=true, limits=\"auto\")\n"
+		"hero = _body | skin(rig, mode=\"geodesic\")\n";
+	EvalResult ra = ev_a.eval(script_a);
+	defer ra.free();
+	test::@check(ra.ok, ra.error);
+
+	mesh::SceneSkeleton* skel_a = &ev_a.scene.find_skeleton("rig")!!.skeleton;
+	mesh::PolyMesh* body_a = &ev_a.scene.find_part("hero")!!.mesh;
+	Vec3d sp_a = skel_a.joints[skel_a.find_joint("spine")!!].position;
+	Vec3d ch_a = skel_a.joints[skel_a.find_joint("chest")!!].position;
+	Vec3d sh_a = skel_a.joints[skel_a.find_joint("shoulder_L")!!].position;
+	Vec3d ua_a = skel_a.joints[skel_a.find_joint("upper_arm_L")!!].position;
+	Vec3d fa_a = skel_a.joints[skel_a.find_joint("forearm_L")!!].position;
+	Vec3d ha_a = skel_a.joints[skel_a.find_joint("hand_L")!!].position;
+	test::gt(ch_a.y, sp_a.y + 0.15);
+	test::gt(ch_a.y, 1.20);
+	test::gt(sh_a.y, ua_a.y);
+	test::gt(ua_a.y, fa_a.y);
+	test::gt(fa_a.y, ha_a.y);
+
+	// Verify trunk grow + window_bind keep ribcage on chest/spine and suppress upper_arm_L bleed.
+	sz j_uarm_a = skel_a.find_joint("upper_arm_L")!!;
+	sz j_chest_a = skel_a.find_joint("chest")!!;
+	sz j_spine_a = skel_a.find_joint("spine")!!;
+	double uarm_rib_sum = 0.0;
+	double torso_rib_sum = 0.0;
+	sz uarm_rib_n = 0;
+	foreach (fi, f : body_a.faces)
+	{
+		if (f.region_id == 0 || body_a.region_name(f.region_id) != "chest") continue;
+		for (sz k = 0; k < f.count; k++)
+		{
+			uint vi = body_a.face_verts[f.start + k];
+			Vec3d v = body_a.verts[vi];
+			if (v.x < 0.06 || v.x > 0.14 || v.y < 1.20 || v.y > 1.32) continue;
+			SkinInfluence inf = body_a.skin[vi];
+			for (sz s = 0; s < 4; s++)
+			{
+				sz j = (sz)inf.joints[s];
+				if (j == j_uarm_a) uarm_rib_sum += (double)inf.weights[s];
+				if (j == j_chest_a || j == j_spine_a) torso_rib_sum += (double)inf.weights[s];
+			}
+			uarm_rib_n++;
+		}
+	}
+	test::gt(uarm_rib_n, (sz)0);
+	test::lt(uarm_rib_sum / (double)uarm_rib_n, 0.05);
+	test::gt(torso_rib_sum / (double)uarm_rib_n, 0.80);
+
+	// Verify upper_arm_L.y lands within 2 cm of the actual chest/upper_arm seam centroid.
+	Vec3d seam_sum = { 0.0, 0.0, 0.0 };
+	sz seam_n = 0;
+	foreach (vi, v : body_a.verts)
+	{
+		if (v.x <= 1.0e-5) continue;
+		bool has_chest = false;
+		bool has_uarm = false;
+		foreach (fi, f : body_a.faces)
+		{
+			if (f.region_id == 0) continue;
+			String r = body_a.region_name(f.region_id);
+			if (r != "chest" && r != "upper_arm") continue;
+			for (sz k = 0; k < f.count; k++)
+			{
+				if (body_a.face_verts[f.start + k] == (uint)vi)
+				{
+					if (r == "chest") has_chest = true;
+					if (r == "upper_arm") has_uarm = true;
+				}
+			}
+		}
+		if (has_chest && has_uarm)
+		{
+			seam_sum += v;
+			seam_n++;
+		}
+	}
+	test::gt(seam_n, (sz)0);
+	Vec3d seam_c = seam_sum / (double)seam_n;
+	test::eq_approx(ua_a.y, seam_c.y, delta: 0.02);
+
+	mesh::SceneLintReport lint_a = mesh::lint_scene(&ev_a.scene, mesh::default_lint_options(), mem);
+	defer lint_a.free();
+	foreach (&iss : lint_a.issues)
+	{
+		test::ne(iss.code, "SKIN_JOINT_OUTSIDE_BOUNDS");
+	}
+
+	// Verify skeleton transform pipe ops shift/scale/rotate joint positions accurately.
+	Vec3d ua_before = ua_a;
+	EvalResult rm = ev_a.eval("rig = rig | move(0, 0.05, 0) | scale(1.0) | ry(90)");
+	defer rm.free();
+	test::@check(rm.ok, rm.error);
+	mesh::SceneSkeleton* skel_moved = &ev_a.scene.find_skeleton("rig")!!.skeleton;
+	Vec3d ua_after = skel_moved.joints[skel_moved.find_joint("upper_arm_L")!!].position;
+	test::eq_approx(ua_after.x, ua_before.z, delta: 1e-4);
+	test::eq_approx(ua_after.y, ua_before.y + 0.05, delta: 1e-4);
+	test::eq_approx(ua_after.z, -ua_before.x, delta: 1e-4);
+
+	// T-pose: upper_arm_L, forearm_L, and hand_L stay nearly horizontal.
+	Evaluator ev_t;
+	ev_t.init(mem);
+	defer ev_t.free();
+
+	String script_t =
+		"_body = humanoid_base(height=1.80, pose=\"tpose\", subdivs=0) | ground()\n"
+		"rig = humanoid_skeleton(_body, fingers=true, limits=\"auto\")\n"
+		"hero = _body | skin(rig, mode=\"geodesic\")\n";
+	EvalResult rt = ev_t.eval(script_t);
+	defer rt.free();
+	test::@check(rt.ok, rt.error);
+
+	mesh::SceneSkeleton* skel_t = &ev_t.scene.find_skeleton("rig")!!.skeleton;
+	Vec3d ua_t = skel_t.joints[skel_t.find_joint("upper_arm_L")!!].position;
+	Vec3d fa_t = skel_t.joints[skel_t.find_joint("forearm_L")!!].position;
+	Vec3d ha_t = skel_t.joints[skel_t.find_joint("hand_L")!!].position;
+	test::eq_approx(ua_t.y, fa_t.y, delta: 0.04);
+	test::eq_approx(fa_t.y, ha_t.y, delta: 0.04);
+
+	mesh::SceneLintReport lint_t = mesh::lint_scene(&ev_t.scene, mesh::default_lint_options(), mem);
+	defer lint_t.free();
+	foreach (&iss : lint_t.issues)
+	{
+		test::ne(iss.code, "SKIN_JOINT_OUTSIDE_BOUNDS");
+	}
+}

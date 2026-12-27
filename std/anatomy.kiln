@@ -599,10 +599,10 @@ def lp_belt(y=1.00, rx=0.148, rz=0.112, h=0.056, thick=0.018, buckle=true, pouch
     _zflat6( pd * 0.50, pw * 0.36,  ph * 0.42, pw * 0.46,  0.0, pw * 0.42, -ph * 0.48)
   ], align=false, cap_start="flat", cap_end="flat")
   p_flap = loft([
-    _zflat6(-pd * 0.48, pw * 0.42,  ph * 0.52, pw * 0.48,  ph * 0.34, pw * 0.44, ph * 0.24),
+    _zflat6(-pd * 0.56, pw * 0.42,  ph * 0.52, pw * 0.48,  ph * 0.34, pw * 0.44, ph * 0.24),
     _zflat6( pd * 0.58, pw * 0.40,  ph * 0.48, pw * 0.46,  ph * 0.20, pw * 0.20, ph * 0.02)
   ], align=false, cap_start="flat", cap_end="flat")
-  p_loop = box(pw * 0.36, bh * 1.12, pd * 0.44) | move(0, ph * 0.52, -pd * 0.26)
+  p_loop = box(pw * 0.36, bh * 1.12, pd * 0.34) | move(0, ph * 0.52, -pd * 0.62)
   pouch_mesh = merge([p_body, p_flap, p_loop])
     | rot(0, 74, -8)
     | move(erx + bt * 0.36 + pd * 0.34, y - ph * 0.56, erz * 0.26)
