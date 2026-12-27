@@ -477,7 +477,8 @@ fn void scatter_tri_curvature_to_corners(
 	sz[] w_head,
 	uint[] w_deg,
 	Vec3f[] w_avg_n,
-	float cos_sharp) @local
+	float cos_sharp,
+	float[] tri_cos_sharp = {}) @local
 {
 	@pool()
 	{
@@ -511,13 +512,14 @@ fn void scatter_tri_curvature_to_corners(
 			}
 
 			float self_v = tri_val[ti];
+			float self_cos = tri_cos_sharp.len == tri_count ? tri_cos_sharp[ti] : cos_sharp;
 			for (sz k = 0; k < 3; k++)
 			{
 				sz c = ti * 3 + k;
 				uint w = c_welded[c];
 				if (w_deg[w] > 64)
 				{
-					corner_out[c] = fn_self.dot(w_avg_n[w]) >= cos_sharp ? w_avg_val[w] : self_v;
+					corner_out[c] = fn_self.dot(w_avg_n[w]) >= self_cos ? w_avg_val[w] : self_v;
 					continue;
 				}
 
@@ -527,7 +529,10 @@ fn void scatter_tri_curvature_to_corners(
 				while (cur >= 0)
 				{
 					sz adj_ti = c_tri[cur];
-					if (fn_self.dot(tri_n[adj_ti]) >= cos_sharp)
+					float pair_cos = tri_cos_sharp.len == tri_count
+						? math::max(self_cos, tri_cos_sharp[adj_ti])
+						: cos_sharp;
+					if (fn_self.dot(tri_n[adj_ti]) >= pair_cos)
 					{
 						float adj_v = tri_val[adj_ti];
 						float dh = adj_v - self_v;
@@ -552,7 +557,8 @@ fn void compute_corner_curvatures(
 	mesh::TriMesh* target_tri,
 	float avg_bbox,
 	float sharp_deg,
-	float[] corner_curv) @private => @pool()
+	float[] corner_curv,
+	float[] tri_cos_sharp = {}) @private => @pool()
 {
 	sz pos_count = target_tri.positions.len();
 	sz tri_count = target_tri.indices.len() / 3;
@@ -630,6 +636,7 @@ fn void compute_corner_curvatures(
 		Vec3f fn_self = tri_n[ti];
 		if (fn_self.dot(fn_self) < 0.5f) continue;
 
+		float self_cos = tri_cos_sharp.len == tri_count ? tri_cos_sharp[ti] : cos_sharp;
 		for (sz k = 0; k < 3; k++)
 		{
 			sz c = ti * 3 + k;
@@ -637,7 +644,7 @@ fn void compute_corner_curvatures(
 			if (w_deg[w] > 64)
 			{
 				Vec3f avg = w_avg_n[w];
-				c_norm[c] = (avg.dot(avg) > 0.5f && fn_self.dot(avg) >= cos_sharp) ? avg : fn_self;
+				c_norm[c] = (avg.dot(avg) > 0.5f && fn_self.dot(avg) >= self_cos) ? avg : fn_self;
 				continue;
 			}
 
@@ -646,7 +653,10 @@ fn void compute_corner_curvatures(
 			while (cur >= 0)
 			{
 				sz adj_ti = c_tri[cur];
-				if (fn_self.dot(tri_n[adj_ti]) >= cos_sharp)
+				float pair_cos = tri_cos_sharp.len == tri_count
+					? math::max(self_cos, tri_cos_sharp[adj_ti])
+					: cos_sharp;
+				if (fn_self.dot(tri_n[adj_ti]) >= pair_cos)
 				{
 					acc += tri_n[adj_ti] * c_weight[cur];
 				}
@@ -687,7 +697,7 @@ fn void compute_corner_curvatures(
 
 	float[] h_c_fine = alloc::new_array(tmem, float, corner_count);
 	scatter_tri_curvature_to_corners(
-		h_tri, h_c_fine, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp);
+		h_tri, h_c_fine, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp, tri_cos_sharp);
 
 	// 2 passes of crease-respecting Laplacian smoothing for smooth vertex curvature,
 	// plus 6 further passes for broad neighborhood curvature so high-pass ridge detection
@@ -701,14 +711,14 @@ fn void compute_corner_curvatures(
 		h_t_smooth[ti] = (h_c_fine[ti * 3 + 0] + h_c_fine[ti * 3 + 1] + h_c_fine[ti * 3 + 2]) * (1.0f / 3.0f);
 	}
 	scatter_tri_curvature_to_corners(
-		h_t_smooth, h_c_med, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp);
+		h_t_smooth, h_c_med, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp, tri_cos_sharp);
 
 	for (sz ti = 0; ti < tri_count; ti++)
 	{
 		h_t_smooth[ti] = (h_c_med[ti * 3 + 0] + h_c_med[ti * 3 + 1] + h_c_med[ti * 3 + 2]) * (1.0f / 3.0f);
 	}
 	scatter_tri_curvature_to_corners(
-		h_t_smooth, h_c_med, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp);
+		h_t_smooth, h_c_med, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp, tri_cos_sharp);
 
 	for (sz i = 0; i < corner_count; i++) h_c_broad[i] = h_c_med[i];
 	for (int pass = 0; pass < 6; pass++)
@@ -718,7 +728,7 @@ fn void compute_corner_curvatures(
 			h_t_smooth[ti] = (h_c_broad[ti * 3 + 0] + h_c_broad[ti * 3 + 1] + h_c_broad[ti * 3 + 2]) * (1.0f / 3.0f);
 		}
 		scatter_tri_curvature_to_corners(
-			h_t_smooth, h_c_broad, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp);
+			h_t_smooth, h_c_broad, tri_count, tri_n, c_welded, c_weight, c_tri, c_next, w_head, w_deg, w_avg_n, cos_sharp, tri_cos_sharp);
 	}
 
 	for (sz ti = 0; ti < tri_count; ti++)
@@ -1279,7 +1289,8 @@ fn void extract_sharp_edge_accels(
 	bool cap_by_feature,
 	EdgeAccel* convex_out,
 	EdgeAccel* concave_out,
-	Allocator allocator) @private
+	Allocator allocator,
+	bool respect_face_smooth = false) @private
 {
 	*convex_out = {};
 	*concave_out = {};
@@ -1303,7 +1314,13 @@ fn void extract_sharp_edge_accels(
 		foreach (e : edges)
 		{
 			if (e.is_boundary || e.face_b < 0) continue;
-			if (e.dihedral_deg < thresh_d - 1e-6) continue;
+			double eff_thresh = thresh_d;
+			if (respect_face_smooth)
+			{
+				double edge_smooth = math::min((double)m.face_smooth_angle(e.face_a), (double)m.face_smooth_angle(e.face_b));
+				if (edge_smooth > eff_thresh) eff_thresh = edge_smooth;
+			}
+			if (e.dihedral_deg < eff_thresh - 1e-6) continue;
 
 			Vec3f a = kmath::vec3d_to_f(m.verts[e.a]);
 			Vec3f b = kmath::vec3d_to_f(m.verts[e.b]);
@@ -1313,9 +1330,9 @@ fn void extract_sharp_edge_accels(
 
 			float inv_ab_sq = 1.0f / ab_sq;
 			float strength = 1.0f;
-			if (sharp_deg < 89.0f)
+			if (eff_thresh < 89.0)
 			{
-				strength = math::clamp(((float)e.dihedral_deg - sharp_deg) / (90.0f - sharp_deg), 0.25f, 1.0f);
+				strength = math::clamp(((float)e.dihedral_deg - (float)eff_thresh) / (90.0f - (float)eff_thresh), 0.25f, 1.0f);
 			}
 
 			float w0 = edge_width;
@@ -2051,13 +2068,32 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 	maps.mesh_hash = compute_mesh_bake_hash(target_mesh, opts);
 
 	double total_area_3d = 0.0;
+	bool respect_face_smooth = opts.sharp_angle_deg <= 0.0f;
 	@pool()
 	{
 		float curv_sharp_deg = (target_mesh.smooth_shading && target_mesh.smooth_angle_deg > sharp_deg)
 			? target_mesh.smooth_angle_deg
 			: sharp_deg;
+		sz tri_count = target_tri.indices.len() / 3;
+		float[] tri_cos_sharp = {};
+		if (respect_face_smooth && target_mesh.tri_count() == tri_count && tri_count > 0)
+		{
+			tri_cos_sharp = alloc::new_array(tmem, float, tri_count);
+			sz ti = 0;
+			for (sz fi = 0; fi < target_mesh.faces.len(); fi++)
+			{
+				sz fc = target_mesh.faces[fi].count;
+				if (fc < 3) continue;
+				float ang = math::max(sharp_deg, target_mesh.face_smooth_angle(fi));
+				float c = (float)math::cos(kmath::deg_to_rad((double)ang));
+				for (sz k = 0; k < fc - 2; k++)
+				{
+					tri_cos_sharp[ti++] = c;
+				}
+			}
+		}
 		float[] corner_curv = alloc::new_array(tmem, float, target_tri.indices.len());
-		compute_corner_curvatures(target_tri, avg_bbox, curv_sharp_deg, corner_curv);
+		compute_corner_curvatures(target_tri, avg_bbox, curv_sharp_deg, corner_curv, tri_cos_sharp);
 		total_area_3d = rasterize_uv_attributes(
 			target_tri,
 			src_uv_tri,
@@ -2079,7 +2115,8 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 
 	EdgeAccel convex_edges;
 	EdgeAccel concave_edges;
-	extract_sharp_edge_accels(target_mesh, sharp_deg, edge_width, cap_edge_by_feature, &convex_edges, &concave_edges, allocator);
+	extract_sharp_edge_accels(
+		target_mesh, sharp_deg, edge_width, cap_edge_by_feature, &convex_edges, &concave_edges, allocator, respect_face_smooth);
 	defer convex_edges.free();
 	defer concave_edges.free();
 

@@ -1541,3 +1541,53 @@ fn void test_narrow_strap_per_feature_edge_width_cap_and_override()
 	test::gt(bevel_wear_sum / (double)bevel_n, 0.18);
 	test::lt(flat_wear_sum / (double)flat_n, 0.05);
 }
+
+fn void test_baker_respects_per_face_smooth_angle_for_concave_fold()
+{
+	// Two 1x1 quads meeting at a 38 deg concave fold: smooth(48) stays crease-free, flat() triggers cavity.
+	double ang = 38.0 * math::PI / 180.0;
+	double dy = math::sin(ang);
+	double dz = math::cos(ang);
+
+	PolyMesh m_smooth;
+	m_smooth.init(mem);
+	defer m_smooth.free();
+	uint v0 = m_smooth.add_vert({ -0.5, 0.0, -1.0 });
+	uint v1 = m_smooth.add_vert({  0.5, 0.0, -1.0 });
+	uint v2 = m_smooth.add_vert({  0.5, 0.0,  0.0 });
+	uint v3 = m_smooth.add_vert({ -0.5, 0.0,  0.0 });
+	uint v4 = m_smooth.add_vert({  0.5, dy,   dz });
+	uint v5 = m_smooth.add_vert({ -0.5, dy,   dz });
+	m_smooth.add_face({ v0, v3, v2, v1 }, 0);
+	m_smooth.add_face({ v3, v5, v4, v2 }, 0);
+	m_smooth.set_smooth(48.0f);
+	mesh::op_uv_unwrap(&m_smooth, 66.0, 0.02)!!;
+
+	PolyMesh m_flat = m_smooth.clone(mem);
+	defer m_flat.free();
+	m_flat.set_flat();
+
+	TriMesh ts = m_smooth.triangulate(mem);
+	defer ts.free();
+	TriMesh tf = m_flat.triangulate(mem);
+	defer tf.free();
+
+	BakeOptions opts = { .res = 128, .disable_ao = true, .no_dilation = true, .threads = 2 };
+	BakedMaps ms = tex::bake_geometry_maps(&m_smooth, &ts, null, opts)!!;
+	defer ms.free();
+	BakedMaps mf = tex::bake_geometry_maps(&m_flat, &tf, null, opts)!!;
+	defer mf.free();
+
+	float max_cav_smooth = 0.0f;
+	float max_cav_flat = 0.0f;
+	sz count = (sz)ms.width * (sz)ms.height;
+	for (sz i = 0; i < count; i++)
+	{
+		if (ms.valid[i] && ms.cavity[i] > max_cav_smooth) max_cav_smooth = ms.cavity[i];
+		if (mf.valid[i] && mf.cavity[i] > max_cav_flat) max_cav_flat = mf.cavity[i];
+	}
+	// A 38 deg concave fold has strength = 0.25 under the default 35 deg sharp threshold when flat,
+	// and produces zero sharp-edge cavity when smoothed to 48 deg.
+	test::gt(max_cav_flat, 0.20f);
+	test::lt(max_cav_smooth, 0.05f);
+}

@@ -56,7 +56,7 @@ _body = _body_raw
   | mat(villager_pupil, faces=by_tag("eye_pupil"))
 
 # --- Surface-Extracted Fitted Garments & Sculpted Cloth Folds ---
-_tunic = fitted_garment(_body_raw, region="chest|abdomen|upper_arm", offset=0.0055, thickness=0.0050, border_smooth=2, flare=0.003)
+_tunic = fitted_garment(_body_raw, region="chest|abdomen|upper_arm", offset=0.0105, border_smooth=2, flare=0.003, solid=false)
   | sculpt_crease(
       spline([(0.055, 1.005, 0.108), (0.048, 1.055, 0.114), (0.036, 1.115, 0.118)], segs=8),
       depth=0.0035, radius=0.022, pinch=0.35, mirror_x=true
@@ -65,13 +65,14 @@ _tunic = fitted_garment(_body_raw, region="chest|abdomen|upper_arm", offset=0.00
       spline([(0.105, 1.010, 0.088), (0.110, 1.065, 0.086), (0.100, 1.135, 0.090)], segs=8),
       depth=0.0030, radius=0.020, pinch=0.30, mirror_x=true
     )
+  | solidify(0.0050)
   | smooth(48)
   | mat(tunic_cloth)
 
 _trousers = fitted_garment(_body_raw, region="pelvis|thigh", offset=0.0045, thickness=0.0045, border_smooth=3, flare=0.002)
   | mat(trouser_cloth)
 
-_boots = fitted_garment(_body_raw, region="shin|foot", offset=0.0070, thickness=0.0060, border_smooth=3, flare=0.006)
+_boots = fitted_boots(_body_raw)
   | mat(leather)
 
 _hair = fitted_hair_short(_body_raw)

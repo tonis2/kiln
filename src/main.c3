@@ -30,7 +30,7 @@ Usage:
   kiln --mcp [--root DIR]
   kiln --mcp-http <port> [--root DIR]
   kiln eval <file.kiln> [-o, --out out.glb] [--preview [view:]out.png]... [--view VIEW]
-            [--camera NAME] [--time SEC] [--anim-frames N]
+            [--camera NAME] [--clip NAME] [--time SEC] [--anim-frames N]
             [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
             [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG] [--focus TARGET]
             [--ref ref.png] [--width N] [--height N] [--wireframe] [--skeleton] [--merge]
@@ -42,7 +42,7 @@ Usage:
   kiln build <file.kiln> [same options as eval] [--watch] [--watch-ms N]
   kiln export <file.kiln> -o, --out <out.glb> [--merge] [--part NAME] [--collider MODE]
               [--cull-hidden] [--quantize] [--batch-flat] [--lods N] [--lod-ratio R]
-              [--preview [view:]out.png]... [--view VIEW] [--camera NAME] [--time SEC] [--anim-frames N]
+              [--preview [view:]out.png]... [--view VIEW] [--camera NAME] [--clip NAME] [--time SEC] [--anim-frames N]
               [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
               [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG]
               [--focus TARGET] [--ref ref.png] [--width N] [--height N] [--wireframe] [--skeleton]
@@ -53,7 +53,7 @@ Usage:
   kiln bake <file.kiln> [-o, --out out.glb] [--res 512] [--bake [RES]] [--bake-flat] [--material NAME]...
             [--atlas] [--ao-samples 32] [--ao-in-albedo 0.30] [--edge-width M]
             [--collider MODE] [--cull-hidden] [--quantize] [--batch-flat] [--lods N]
-            [--lod-ratio R] [--preview [view:]out.png]... [--view VIEW] [--camera NAME] [--time SEC]
+            [--lod-ratio R] [--preview [view:]out.png]... [--view VIEW] [--camera NAME] [--clip NAME] [--time SEC]
             [--anim-frames N] [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K]
             [--cam-dist M] [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp]
             [--fov DEG] [--focus TARGET] [--ref ref.png] [--width N] [--height N]
@@ -553,6 +553,9 @@ fn CliAction? parse_script_cmd_args(
 				String val = take_flag_value(sub_args, &i, "--watch-ms", err_out)!;
 				int raw_ms = parse_int_opt(val, "watch-ms", 1, int::max, "a positive integer", err_out)!;
 				opts.watch_ms = math::clamp(raw_ms, MIN_WATCH_MS, MAX_WATCH_MS);
+			case "--clip":
+				String val = take_flag_value(sub_args, &i, "--clip", err_out)!;
+				opts.preview_opts.anim_clip = val;
 			case "--time":
 				String val = take_flag_value(sub_args, &i, "--time", err_out)!;
 				opts.preview_opts.anim_time = parse_double_opt(val, "time", -double::max, double::max, "a finite number", err_out: err_out)!;
@@ -1036,6 +1039,36 @@ fn bool render_cli_previews(
 			(void)mesh::cull_scene_part_contacts(scene, i, &p.mesh);
 		}
 		preview_scene = &preview_culled;
+	}
+
+	if (base_preview_opts.anim_clip.len > 0)
+	{
+		if (catch preview_scene.find_animation(base_preview_opts.anim_clip))
+		{
+			DString avail;
+			avail.tinit(64);
+			foreach (ci, &c : preview_scene.animations)
+			{
+				if (ci > 0) avail.append_string(", ");
+				avail.append_string(c.name);
+			}
+			if (preview_scene.animations.len() > 0)
+			{
+				io::eprintfn(
+					"error: unknown animation clip '%s' (available: %s)",
+					base_preview_opts.anim_clip,
+					avail.str_view()
+				);
+			}
+			else
+			{
+				io::eprintfn(
+					"error: unknown animation clip '%s' (scene has no animations)",
+					base_preview_opts.anim_clip
+				);
+			}
+			return false;
+		}
 	}
 
 	foreach (spec : opts.previews)

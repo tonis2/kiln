@@ -60,6 +60,7 @@ fn void ServerHost.init(&self, lang::Evaluator* evaluator, String root_dir = "")
 const String SCHEMA_PREVIEW_CAMERA_PROPS @local =
 	`"view":{"type":"string","enum":["quad","iso","front","back","right","left","top","ring","strip"],"description":"Preview camera preset (default quad; 'ring' renders an 8-angle 360-deg contact sheet; 'strip' renders animation frames)."},`
 	`"camera":{"type":"string","description":"Named scene camera to render from (sets eye, target, vertical FOV, and perspective mode). Defaults view to 'iso' when view omitted."},`
+	`"anim_clip":{"type":"string","description":"Optional animation clip name to evaluate (defaults to first clip in scene)."},`
 	`"anim_time":{"type":"number","description":"Animation playback timestamp in seconds for single-frame preview evaluation."},`
 	`"anim_frames":{"type":"integer","description":"Number of animation frames in 2..16 when view='strip' (default 8)."},`
 	`"cam_yaw":{"type":"number","description":"Debug camera orbit azimuth in degrees (0=+Z front, 90=+X right). Defaults view to 'iso' when view omitted."},`
@@ -471,6 +472,7 @@ fn void? parse_preview_camera_args(
 		opts.cam_fov_deg = (float)v;
 	}
 	opts.focus = opt_string(args, "focus", "", detail)!;
+	opts.anim_clip = opt_string(args, "anim_clip", "", detail)!;
 	if (has_non_null_arg(args, "anim_time"))
 	{
 		double v = opt_float(args, "anim_time", 0.0, detail)!;

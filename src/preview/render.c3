@@ -31,7 +31,7 @@ import rig;
 
 alias TriMesh @private = mesh::TriMesh;
 
-excuse RENDER_EMPTY_SCENE, RENDER_INVALID_VIEW, RENDER_INVALID_CHANNEL, RENDER_ENCODE_FAILED, RENDER_INVALID_FOCUS;
+excuse RENDER_EMPTY_SCENE, RENDER_INVALID_VIEW, RENDER_INVALID_CHANNEL, RENDER_ENCODE_FAILED, RENDER_INVALID_FOCUS, RENDER_INVALID_CLIP;
 
 <* Default output width in pixels when `PreviewOptions.width` is zero. *>
 const uint DEFAULT_WIDTH = 512;
@@ -4856,7 +4856,7 @@ fn String format_ref_report(RefComparisonReport* r, Allocator allocator = mem)
  @param [&inout] allocator : "Allocator that owns the returned image pixel buffer"
 
  @return "Rendered 8-bit RGB image; free it with `Image.free()`"
- @return? RENDER_EMPTY_SCENE, RENDER_INVALID_FOCUS
+ @return? RENDER_EMPTY_SCENE, RENDER_INVALID_FOCUS, RENDER_INVALID_CLIP
 *>
 fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator allocator = mem)
 {
@@ -4867,6 +4867,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 
 	FocusTarget focus = build_focus_target(scene, opts)!;
 	AnimClip* clip = resolve_anim_clip(scene, &opts);
+	if (opts.anim_clip.len > 0 && clip == null) return RENDER_INVALID_CLIP~;
 
 	// Keep internal scratch buffers on `mem` so callers may safely pass `tmem` for the output image.
 	sz mat_count = math::max(scene.materials.len(), (sz)1);
@@ -4985,7 +4986,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 	}
 	else
 	{
-		bool eval_anim = opts.has_anim_time && clip != null;
+		bool eval_anim = (opts.has_anim_time || opts.anim_clip.len > 0) && clip != null;
 		float eval_t = eval_anim ? (float)opts.anim_time : 0.0f;
 		RenderGeometry geom = build_render_geometry(
 			scene, opts.baked, opts.part_name, mem, eval_anim ? clip : null, eval_t, opts.channel == WEIGHTS)!;
@@ -5077,7 +5078,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
  @param [&inout] allocator : "Allocator that owns the returned PNG byte buffer"
 
  @return "Encoded PNG file bytes; free with `alloc::free(allocator, bytes)`"
- @return? RENDER_EMPTY_SCENE, RENDER_INVALID_FOCUS, RENDER_ENCODE_FAILED
+ @return? RENDER_EMPTY_SCENE, RENDER_INVALID_FOCUS, RENDER_INVALID_CLIP, RENDER_ENCODE_FAILED
 *>
 fn char[]? render_scene_png(Scene* scene, PreviewOptions opts = {}, Allocator allocator = mem)
 {
@@ -5094,7 +5095,7 @@ fn char[]? render_scene_png(Scene* scene, PreviewOptions opts = {}, Allocator al
  @param opts : "Preview view, resolution, part filter, wireframe, baked PBR scene, and channel"
  @require out_path.len > 0 : "Output path cannot be empty"
 
- @return? RENDER_EMPTY_SCENE, RENDER_INVALID_FOCUS, RENDER_ENCODE_FAILED, path::mkdir!, file::save!
+ @return? RENDER_EMPTY_SCENE, RENDER_INVALID_FOCUS, RENDER_INVALID_CLIP, RENDER_ENCODE_FAILED, path::mkdir!, file::save!
 *>
 fn void? render_scene_to_file(Scene* scene, String out_path, PreviewOptions opts = {})
 {

@@ -1718,7 +1718,7 @@ fn sz cull_under_regularize_kept(
 }
 
 // Cap every unmatched boundary cycle on `out` with flat low-UV-weight stump caps.
-fn void cull_under_cap_loops(PolyMesh* out, bool has_uvs) @local
+fn void cull_under_cap_loops(PolyMesh* out, bool has_uvs, bool has_skin) @local
 {
 	HashMap {ulong, bool} out_he;
 	out_he.tinit(out.face_verts.len() + 16);
@@ -1814,6 +1814,7 @@ fn void cull_under_cap_loops(PolyMesh* out, bool has_uvs) @local
 			foreach (vi : cycle_verts) c_sum += out.verts[vi];
 			Vec3d c_loop = c_sum / (double)k;
 			uint apex = out.add_vert(c_loop);
+			if (has_skin) out.skin.push(out.skin[cycle_verts[0]]);
 
 			for (sz i = 0; i < k; i++)
 			{
@@ -1895,10 +1896,16 @@ fn PolyMesh? op_cull_under(
 	out.init_like(body, allocator);
 
 	bool has_uvs = body.uvs.len() == body.face_verts.len() && body.uvs.len() > 0;
+	bool has_skin = body.has_skin();
 	uint[] v_remap = alloc::new_array(tmem, uint, nv);
 	foreach (&slot : v_remap) *slot = uint::max;
 
 	out.verts.reserve(nv);
+	if (has_skin)
+	{
+		out.set_skin_skeleton(body.skin_skeleton);
+		out.skin.reserve(nv);
+	}
 	out.faces.reserve(kept_faces + 64);
 	out.face_verts.reserve(kept_faces * 4 + 192);
 	if (has_uvs) out.uvs.reserve(kept_faces * 4 + 192);
@@ -1919,6 +1926,7 @@ fn PolyMesh? op_cull_under(
 			if (mapped == uint::max)
 			{
 				mapped = out.add_vert(body.verts[old_vi]);
+				if (has_skin) out.skin.push(body.skin[old_vi]);
 				v_remap[old_vi] = mapped;
 			}
 			mapped_loop.push(mapped);
@@ -1927,7 +1935,7 @@ fn PolyMesh? op_cull_under(
 		out.add_face(mapped_loop.array_view(), f.material, f.smooth_mode, f.smooth_angle_deg, f.uv_weight, f.region_id);
 	}
 
-	cull_under_cap_loops(&out, has_uvs);
+	cull_under_cap_loops(&out, has_uvs, has_skin);
 
 	if (stats_out != null)
 	{

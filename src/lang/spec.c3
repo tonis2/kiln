@@ -338,7 +338,7 @@ bake_from(high,distance=0,cage_offset=0,match_tags=1,maps="normal,ao,curvature")
 bake_res: 32..4096 (0=flat; CLI default 512) | atlas (--atlas)
 ao_samples: default 32 (0=off) | ao_in_albedo: 0..1 (default .30)
 channel: shaded|clay|albedo|normal|roughness|metallic|ao|uv
-view: quad|iso|front|back|right|left|top|ring|strip (--anim-frames N,--time T)
+view: quad|iso|front|back|right|left|top|ring|strip (--anim-frames N,--clip NAME,--time T)
 camera: cam_{yaw,pitch,zoom,dist,pos,target,perspective,fov}, focus
 maps_dir | preset | textures: png|ktx2|uastc|etc1s | ktx_quality (1..100,def 90)
 cull_hidden (--cull-hidden) | lods (2..8), lod_ratio (0.05..0.95)`;
@@ -441,7 +441,7 @@ UV-mapped open shells, procedural flipbooks, reusable anim defs, and glTF node +
   target | anim(def, clip="", phase=0, speed=1, delay=0, pivot=..., space="relative", loop=...) # mesh, group, or material (block/expr)
   clip(name, duration=0, loop=true, adopt_default=true) # set default clip & adopt earlier implicit "default" bindings (e.g. imported kits); opt out via adopt_default=false or explicit clip="default"; clip("")/clip(none) clears
   Relative TRS is default; shorter loops auto-tile to clip duration; group hierarchy emits "group/child" paths.
-  Preview: --view strip --anim-frames 8 | --time T. Export: .glb TRS + CUBICSPLINE + KHR_animation_pointer + kiln_vfx.`;
+  Preview: --view strip --anim-frames 8 | --clip NAME --time T. Export: .glb TRS + CUBICSPLINE + KHR_animation_pointer + kiln_vfx.`;
 
 const String SPEC_GEO @local =
 `# .kiln Geo-Pipe (Curves, Point Frames, Scatter & Placement)

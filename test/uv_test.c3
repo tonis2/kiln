@@ -2062,3 +2062,68 @@ c = box(1) | uv_weight(4.0, faces=by_box((10, 10, 10), (11, 11, 11)))
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_uv_unwrap_branching_humanoid_has_no_uv_overlap()
+{
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	EvalResult res = ev.eval(
+		"import \"std/anatomy.kiln\"\n"
+		"hero = humanoid_base(height=1.80, pose=\"apose\", subdivs=0) | ground()\n"
+	);
+	defer res.free();
+	assert(res.ok, "humanoid_base eval failed: %s", res.error);
+
+	PolyMesh* hero = &ev.scene.find_part("hero")!!.mesh;
+	mesh::op_uv_unwrap(hero, 66.0, 0.004)!!;
+	TriMesh tri = hero.triangulate(mem);
+	defer tri.free();
+
+	const sz GRID = 512;
+	int[] owner = alloc::new_array(mem, int, GRID * GRID);
+	defer alloc::free(mem, owner);
+	foreach (&o : owner) *o = -1;
+
+	sz n_tris = tri.indices.len() / 3;
+	sz overlaps = 0;
+	for (sz ti = 0; ti < n_tris; ti++)
+	{
+		uint i0 = tri.indices[ti * 3 + 0];
+		uint i1 = tri.indices[ti * 3 + 1];
+		uint i2 = tri.indices[ti * 3 + 2];
+		float u0 = tri.uvs[i0].x * (float)GRID;
+		float v0 = tri.uvs[i0].y * (float)GRID;
+		float u1 = tri.uvs[i1].x * (float)GRID;
+		float v1 = tri.uvs[i1].y * (float)GRID;
+		float u2 = tri.uvs[i2].x * (float)GRID;
+		float v2 = tri.uvs[i2].y * (float)GRID;
+		float area = (u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0);
+		if (math::abs(area) < 1e-4f) continue;
+		float inv = 1.0f / area;
+
+		int x0 = math::max(0, (int)math::floor(math::min(u0, math::min(u1, u2))));
+		int x1 = math::min((int)GRID - 1, (int)math::ceil(math::max(u0, math::max(u1, u2))));
+		int y0 = math::max(0, (int)math::floor(math::min(v0, math::min(v1, v2))));
+		int y1 = math::min((int)GRID - 1, (int)math::ceil(math::max(v0, math::max(v1, v2))));
+		for (int y = y0; y <= y1; y++)
+		{
+			float py = (float)y + 0.5f;
+			for (int x = x0; x <= x1; x++)
+			{
+				float px = (float)x + 0.5f;
+				float w0 = ((u1 - px) * (v2 - py) - (u2 - px) * (v1 - py)) * inv;
+				float w1 = ((u2 - px) * (v0 - py) - (u0 - px) * (v2 - py)) * inv;
+				float w2 = 1.0f - w0 - w1;
+				if (w0 >= 1e-3f && w1 >= 1e-3f && w2 >= 1e-3f)
+				{
+					sz k = (sz)y * GRID + (sz)x;
+					if (owner[k] >= 0 && owner[k] != (int)ti) overlaps++;
+					owner[k] = (int)ti;
+				}
+			}
+		}
+	}
+	test::eq(overlaps, (sz)0);
+}

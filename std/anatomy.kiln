@@ -982,11 +982,65 @@ def fitted_gloves(body, offset=0.0025, thickness=0.0025, cuff_forearm=false, bor
   body | extract(by_tag(reg), offset=offset, thickness=thickness, border_smooth=border_smooth, flare=0.001, solid=true)
 }
 
+# Build smooth, toe-free watertight medieval leather boots fitted to `body`'s `"foot"` and `"shin"` bounds.
+def fitted_boots(body, offset=0.007, cuff=true, height_ratio=1.0) {
+  _bmin = bounds(body).min
+  _bmax = bounds(body).max
+  _pos_x = by_box((0.0, _bmin.y - 0.1, _bmin.z - 0.1), (_bmax.x + 0.1, _bmax.y + 0.1, _bmax.z + 0.1))
+
+  f_min = body | region_min(by_tag("foot") & _pos_x)
+  f_max = body | region_max(by_tag("foot") & _pos_x)
+  s_min = body | region_min(by_tag("shin") & _pos_x)
+  s_max = body | region_max(by_tag("shin") & _pos_x)
+
+  fx = (f_min.x + f_max.x) * 0.5
+  y0 = f_min.y
+  z_heel = f_min.z - offset * 0.9
+  z_toe = f_max.z + offset * 1.4
+  f_len = max(z_toe - z_heel, 0.12)
+  fw = max((f_max.x - f_min.x) * 0.5, 0.032) + offset
+  fh = max(f_max.y - f_min.y, 0.055) + offset * 1.1
+
+  sx = (s_min.x + s_max.x) * 0.5
+  sz = (s_min.z + s_max.z) * 0.5
+  y_top = s_min.y + (s_max.y - s_min.y) * clamp(height_ratio, 0.35, 1.0)
+  s_rx = max((s_max.x - s_min.x) * 0.5, 0.036) + offset
+  s_rz = max((s_max.z - s_min.z) * 0.5, 0.036) + offset
+  sh_bot = y0 + fh * 0.52
+  sh_h = max(y_top - sh_bot, 0.08)
+
+  vamp = loft([
+    _zflat6(z_heel,                 fw * 0.58, y0 + fh * 0.72, fw * 0.78, y0 + fh * 0.36, fw * 0.70, y0),
+    _zflat6(z_heel + f_len * 0.24,  fw * 0.72, y0 + fh * 1.02, fw * 0.92, y0 + fh * 0.48, fw * 0.80, y0),
+    _zflat6(z_heel + f_len * 0.50,  fw * 0.78, y0 + fh * 0.86, fw * 0.98, y0 + fh * 0.42, fw * 0.86, y0),
+    _zflat6(z_heel + f_len * 0.76,  fw * 0.80, y0 + fh * 0.58, fw * 1.00, y0 + fh * 0.30, fw * 0.88, y0),
+    _zflat6(z_heel + f_len * 0.93,  fw * 0.64, y0 + fh * 0.42, fw * 0.80, y0 + fh * 0.21, fw * 0.68, y0),
+    _zflat6(z_toe,                  fw * 0.36, y0 + fh * 0.26, fw * 0.48, y0 + fh * 0.13, fw * 0.38, y0)
+  ], align=false, cap_start="flat", cap_end="flat") | move(fx, 0, 0) | smooth(36)
+
+  shaft = loft([
+    _oval8(sh_bot,                sz, s_rx * 0.80, s_rz * 0.86, s_rz * 0.84),
+    _oval8(sh_bot + sh_h * 0.34,  sz, s_rx * 0.86, s_rz * 0.90, s_rz * 0.92),
+    _oval8(sh_bot + sh_h * 0.72,  sz, s_rx * 0.98, s_rz * 0.98, s_rz * 1.02),
+    _oval8(y_top,                 sz, s_rx * 1.02, s_rz * 1.02, s_rz * 1.04)
+  ], align=false, cap_start="flat", cap_end="flat") | move(sx, 0, 0) | smooth(36)
+
+  cuff_h = min(0.068, sh_h * 0.25)
+  cuff_mesh = loft([
+    _oval8(y_top - cuff_h,         sz, s_rx * 1.08, s_rz * 1.08, s_rz * 1.10),
+    _oval8(y_top - cuff_h * 0.42,  sz, s_rx * 1.15, s_rz * 1.15, s_rz * 1.17),
+    _oval8(y_top + 0.008,          sz, s_rx * 1.12, s_rz * 1.12, s_rz * 1.14)
+  ], align=false, cap_start="flat", cap_end="flat") | move(sx, 0, 0) | smooth(24)
+
+  boot_r = cuff ? merge([vamp, shaft, cuff_mesh]) : merge([vamp, shaft])
+  boot_r | mirror(x, weld=false) | tag("boots")
+}
+
 # Extract a scalp-hugging hair shell directly from `body`'s `"scalp"` faces, sculpt natural front bangs
 # and temple locks with `sculpt_grab`, and carve strand grooves via `sculpt_crease` so hair stays a
 # single seamless shell that fits any `head_scale` or `cranium` morph with zero clipping.
 def fitted_hair_short(body, offset=-0.001, thickness=0.015) {
-  cap_raw = body | extract(by_tag("scalp"), offset=offset, thickness=thickness, border_smooth=4, flare=-0.002, solid=true)
+  cap_raw = body | extract(by_tag("scalp"), offset=offset + thickness, border_smooth=4, flare=-0.002, solid=false)
   s = max(cap_raw.size.x / 0.180, 0.25)
   top_y = cap_raw.max.y
   bot_y = cap_raw.min.y
@@ -1039,6 +1093,7 @@ def fitted_hair_short(body, offset=-0.001, thickness=0.015) {
         depth=0.0016 * s, radius=0.022 * s, pinch=0.22, mirror_x=true
       )
     | sculpt_smooth(at=(0.0, mid_y, mid_z), radius=0.16 * s, strength=0.25, iters=1, mirror_x=true)
+    | solidify(thickness)
     | smooth(55)
 }
 
@@ -1400,7 +1455,7 @@ def character_humanoid(
   trouser_raw = trousers ? [fitted_garment(base_body, region=trouser_reg, offset=0.004, thickness=0.004, border_smooth=3, flare=0.002)] : []
   trouser_part = trousers ? (trouser_mat == "auto" ? [trouser_raw[0] | mat(painted_cloth(color=trouser_color, rough=0.90, seed=11))] : [trouser_raw[0] | mat(trouser_mat)]) : []
 
-  boot_raw = boots ? [fitted_garment(base_body, region="shin|foot", offset=0.0065, thickness=0.0055, border_smooth=3, flare=0.003)] : []
+  boot_raw = boots ? [fitted_boots(base_body, offset=0.007, cuff=true)] : []
   boot_part = boots ? (boot_mat == "auto" ? [boot_raw[0] | mat(painted_leather(color=boot_color, seed=13))] : [boot_raw[0] | mat(boot_mat)]) : []
 
   glove_raw = gloves ? [fitted_gloves(base_body, offset=0.0025, thickness=0.0025)] : []

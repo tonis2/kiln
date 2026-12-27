@@ -593,3 +593,57 @@ fn void test_humanoid_skeleton_seam_placement_poses()
 		test::ne(iss.code, "SKIN_JOINT_OUTSIDE_BOUNDS");
 	}
 }
+
+fn void test_cull_under_preserves_skin_and_preview_selects_clip()
+{
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+		"import \"std/anatomy.kiln\"\n"
+		"_body = humanoid_base(height=1.80, pose=\"apose\", subdivs=0) | ground()\n"
+		"rig = humanoid_skeleton(_body, fingers=false, limits=\"auto\")\n"
+		"  | anim(\"upper_arm_L\", keyframe(duration=1.0, loop=true, rot=[(0.0, (0, 0, 0)), (1.0, (0, 0, 0))]), clip=\"idle\")\n"
+		"  | anim(\"upper_arm_L\", keyframe(duration=1.0, loop=true, rot=[(0.0, (0, 0, 50)), (1.0, (0, 0, 50))]), clip=\"wave\")\n"
+		"_skinned = _body | skin(rig, mode=\"geodesic\")\n"
+		"full = _skinned\n"
+		"_tunic = fitted_garment(_body, region=\"chest|abdomen|upper_arm\", offset=0.008, thickness=0.005)\n"
+		"culled = _skinned | cull_under([_tunic])\n";
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	test::@check(res.ok, res.error);
+
+	PolyMesh* full = &ev.scene.find_part("full")!!.mesh;
+	PolyMesh* culled = &ev.scene.find_part("culled")!!.mesh;
+	test::eq(culled.has_skin(), true);
+	test::eq(culled.skin_skeleton, "rig");
+	test::eq(culled.skin.len(), culled.verts.len());
+	test::lt(culled.faces.len(), full.faces.len());
+	foreach (sw : culled.skin)
+	{
+		float sum = sw.weights[0] + sw.weights[1] + sw.weights[2] + sw.weights[3];
+		test::eq_approx(sum, 1.0f, delta: 1e-3f);
+	}
+
+	// Verify PreviewOptions.anim_clip picks "wave" (differs from "idle") and rejects unknown clip.
+	preview::PreviewOptions idle_opts = { .width = 96, .height = 96, .view = FRONT, .anim_clip = "idle", .anim_time = 0.5, .has_anim_time = true };
+	preview::PreviewOptions wave_opts = { .width = 96, .height = 96, .view = FRONT, .anim_clip = "wave", .anim_time = 0.5, .has_anim_time = true };
+	preview::PreviewOptions bad_opts = { .width = 96, .height = 96, .view = FRONT, .anim_clip = "missing_clip" };
+	image::Image img_idle = preview::render_scene_image(&ev.scene, idle_opts, mem)!!;
+	defer img_idle.free();
+	image::Image img_wave = preview::render_scene_image(&ev.scene, wave_opts, mem)!!;
+	defer img_wave.free();
+	sz diff_px = 0;
+	for (sz i = 0; i < img_idle.pixels.len; i += 3)
+	{
+		if (img_idle.pixels[i] != img_wave.pixels[i]
+			|| img_idle.pixels[i + 1] != img_wave.pixels[i + 1]
+			|| img_idle.pixels[i + 2] != img_wave.pixels[i + 2])
+		{
+			diff_px++;
+		}
+	}
+	test::gt(diff_px, (sz)10);
+	test::@error(preview::render_scene_image(&ev.scene, bad_opts, mem), preview::RENDER_INVALID_CLIP);
+}

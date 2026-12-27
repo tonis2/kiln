@@ -212,8 +212,8 @@ def painted_skin(base="#dda985", blush="#c86b5e", shadow="#8a5646", rough=0.82, 
   c_in = clamp(cavity, 0, 1)
   curv_pos = clamp(curvature, 0, 1)
   sky = smoothstep(-0.25, 0.85, bent_ny)
-  crev_m = clamp(max(c_in, (1.0 - a_in) * 0.88) * (0.80 + 0.35 * mottle), 0, 1) * clamp(cavity_strength, 0, 1)
-  blush_m = clamp((curv_pos * 0.65 + clamp(edge_wear, 0, 1) * 0.35) * (0.68 + 0.55 * mottle), 0, 1) * clamp(blush_strength, 0, 1)
+  crev_m = clamp(max(smoothstep(0.32, 0.88, c_in) * 0.65, (1.0 - a_in) * 0.88) * (0.80 + 0.35 * mottle), 0, 1) * clamp(cavity_strength, 0, 1)
+  blush_m = clamp((smoothstep(0.28, 0.85, curv_pos) * 0.65 + clamp(edge_wear, 0, 1) * 0.35) * (0.68 + 0.55 * mottle), 0, 1) * clamp(blush_strength, 0, 1)
   skin_col = base
     | hsl(
         hue=(mottle - 0.5) * 0.014,
@@ -338,7 +338,7 @@ def painted_leather(color="#684327", edge="#8a5e3b", shadow="#382213", rough=0.7
 def painted_hair(base="#5a3a24", root="#362113", tip="#7a5236", rough=0.82, seed=0) {
   strands = fbm_aniso(14.0, 3.5, 14.0, 3, seed=seed)
   broad = fbm(5.0, 2, seed=seed + 17)
-  crev = clamp(max(clamp(cavity, 0, 1), (1.0 - clamp(ao, 0, 1)) * 0.88), 0, 1)
+  crev = clamp(max(smoothstep(0.35, 0.92, clamp(cavity, 0, 1)) * 0.65, (1.0 - clamp(ao, 0, 1)) * 0.88), 0, 1)
   sky = smoothstep(-0.15, 0.85, bent_ny)
   tip_m = clamp((sky * 0.58 + clamp(curvature, 0, 1) * 0.30 + clamp(by, 0, 1) * 0.20) * (0.68 + 0.55 * strands), 0, 1)
   root_m = clamp(crev * (0.72 + 0.35 * (1.0 - strands)) + (1.0 - sky) * 0.18, 0, 0.88)

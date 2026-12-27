@@ -35,7 +35,7 @@ const double UV_PLANAR_COS_THRESH @local = 0.9993908270190958; // cos(2 deg)
 const double UV_MIN_SPREAD_DEG @local = 80.0;
 const double UV_MAX_SPREAD_DEG @local = 84.0;
 const double UV_WEIGHT_SPLIT_RATIO @local = 1.25;
-const int UV_MAX_SPLIT_DEPTH @local = 4;
+const int UV_MAX_SPLIT_DEPTH @local = 7;
 const int UV_PACK_BSEARCH_ITERS @local = 28;
 const int PACK_GRID_WORDS @local = 4;
 const int PACK_GRID_DIM @local = PACK_GRID_WORDS * 64;
@@ -321,8 +321,242 @@ fn double vec2d_slice_dot(Vec2d[] a, Vec2d[] b) @local @inline
 	return sum;
 }
 
+struct BndEdge2d @local
+{
+	uint a;
+	uint b;
+	double min_x;
+	double max_x;
+	double min_y;
+	double max_y;
+}
+
+struct CellEdgeEntry @local
+{
+	sz edge_idx;
+	sz next;
+}
+
+fn double uv_corner_angle(Vec2d o, Vec2d a, Vec2d b) @local @inline
+{
+	Vec2d da = a - o;
+	Vec2d db = b - o;
+	double la = math::sqrt(da.dot(da));
+	double lb = math::sqrt(db.dot(db));
+	if (la <= 1e-15 || lb <= 1e-15) return 0.0;
+	double c = math::clamp(da.dot(db) / (la * lb), -1.0, 1.0);
+	return math::acos(c);
+}
+
+fn bool uv_on_segment_2d(Vec2d a, Vec2d b, Vec2d p, double eps_cross, double eps_len) @local @inline
+{
+	if (math::abs(uv_cross2d(a, b, p)) > eps_cross) return false;
+	return p.x >= math::min(a.x, b.x) - eps_len
+		&& p.x <= math::max(a.x, b.x) + eps_len
+		&& p.y >= math::min(a.y, b.y) - eps_len
+		&& p.y <= math::max(a.y, b.y) + eps_len;
+}
+
+fn bool uv_segs_intersect_2d(Vec2d a, Vec2d b, Vec2d c, Vec2d d, double eps_cross, double eps_len) @local
+{
+	double o1 = uv_cross2d(a, b, c);
+	double o2 = uv_cross2d(a, b, d);
+	double o3 = uv_cross2d(c, d, a);
+	double o4 = uv_cross2d(c, d, b);
+
+	if (((o1 > eps_cross && o2 < -eps_cross) || (o1 < -eps_cross && o2 > eps_cross))
+		&& ((o3 > eps_cross && o4 < -eps_cross) || (o3 < -eps_cross && o4 > eps_cross)))
+	{
+		return true;
+	}
+	if (uv_on_segment_2d(a, b, c, eps_cross, eps_len)) return true;
+	if (uv_on_segment_2d(a, b, d, eps_cross, eps_len)) return true;
+	if (uv_on_segment_2d(c, d, a, eps_cross, eps_len)) return true;
+	if (uv_on_segment_2d(c, d, b, eps_cross, eps_len)) return true;
+	return false;
+}
+
+fn bool uv_point_in_tri_2d(Vec2d p, Vec2d a, Vec2d b, Vec2d c, double eps_cross) @local @inline
+{
+	double d1 = uv_cross2d(a, b, p);
+	double d2 = uv_cross2d(b, c, p);
+	double d3 = uv_cross2d(c, a, p);
+	return d1 >= -eps_cross && d2 >= -eps_cross && d3 >= -eps_cross;
+}
+
+// Detect global 2D self-overlap on a locally fold-free UV chart via interior angle sum,
+// boundary edge-edge intersection on a uniform grid, and multi-loop hole containment.
+fn bool chart_has_2d_self_overlap(Vec2d[] uvs, LocalTri[] tris) @local => @pool()
+{
+	sz n_v = uvs.len;
+	if (n_v < 4 || tris.len <= 1) return false;
+
+	Vec2d min_uv = uvs[0];
+	Vec2d max_uv = uvs[0];
+	for (sz i = 1; i < n_v; i++)
+	{
+		if (uvs[i].x < min_uv.x) min_uv.x = uvs[i].x;
+		if (uvs[i].y < min_uv.y) min_uv.y = uvs[i].y;
+		if (uvs[i].x > max_uv.x) max_uv.x = uvs[i].x;
+		if (uvs[i].y > max_uv.y) max_uv.y = uvs[i].y;
+	}
+	double span_x = max_uv.x - min_uv.x;
+	double span_y = max_uv.y - min_uv.y;
+	double diag = math::sqrt(span_x * span_x + span_y * span_y);
+	if (!math::is_finite(diag) || diag <= 1e-14) return false;
+
+	double[] angle_sum = alloc::new_array(tmem, double, n_v);
+	HashMap {ulong, bool} dir_set;
+	dir_set.tinit(tris.len * 3 + 16);
+	List {uint[2]} dir_edges;
+	dir_edges.tinit(tris.len * 3);
+
+	foreach (t : tris)
+	{
+		if (t.area_3d <= 1e-14) continue;
+		Vec2d p0 = uvs[t.i0];
+		Vec2d p1 = uvs[t.i1];
+		Vec2d p2 = uvs[t.i2];
+		angle_sum[t.i0] += uv_corner_angle(p0, p1, p2);
+		angle_sum[t.i1] += uv_corner_angle(p1, p2, p0);
+		angle_sum[t.i2] += uv_corner_angle(p2, p0, p1);
+
+		uint[2][3] es = { { t.i0, t.i1 }, { t.i1, t.i2 }, { t.i2, t.i0 } };
+		foreach (e : es)
+		{
+			ulong key = ((ulong)e[0] << 32) | (ulong)e[1];
+			if (!dir_set.has_key(key))
+			{
+				dir_set[key] = true;
+				dir_edges.push(e);
+			}
+		}
+	}
+
+	bool[] is_bnd = alloc::new_array(tmem, bool, n_v);
+	List {BndEdge2d} bnd;
+	bnd.tinit(dir_edges.len() / 2 + 8);
+	foreach (e : dir_edges)
+	{
+		ulong rev = ((ulong)e[1] << 32) | (ulong)e[0];
+		if (dir_set.has_key(rev)) continue;
+		is_bnd[e[0]] = true;
+		is_bnd[e[1]] = true;
+		Vec2d pa = uvs[e[0]];
+		Vec2d pb = uvs[e[1]];
+		bnd.push({
+			.a = e[0],
+			.b = e[1],
+			.min_x = math::min(pa.x, pb.x),
+			.max_x = math::max(pa.x, pb.x),
+			.min_y = math::min(pa.y, pb.y),
+			.max_y = math::max(pa.y, pb.y),
+		});
+	}
+
+	// Interior branch points (> 2pi angle sum) always fold over adjacent triangles globally.
+	for (sz v = 0; v < n_v; v++)
+	{
+		if (!is_bnd[v] && angle_sum[v] > 2.0 * math::PI + 0.15) return true;
+	}
+
+	if (bnd.len() == 0) return false;
+
+	double eps_cross = 1e-11 * diag * diag;
+	double eps_len = math::sqrt(eps_cross);
+	int g = math::clamp((int)math::ceil(math::sqrt((double)bnd.len())), 4, 48);
+	double inv_x = span_x > 1e-14 ? (double)g / span_x : 0.0;
+	double inv_y = span_y > 1e-14 ? (double)g / span_y : 0.0;
+
+	sz cell_count = (sz)g * (sz)g;
+	sz[] cell_head = alloc::new_array(tmem, sz, cell_count);
+	foreach (&h : cell_head) *h = -1;
+	List {CellEdgeEntry} entries;
+	entries.tinit(bnd.len() * 2 + 16);
+
+	foreach (ei, e : bnd)
+	{
+		int x0 = math::clamp((int)math::floor((e.min_x - min_uv.x) * inv_x), 0, g - 1);
+		int x1 = math::clamp((int)math::floor((e.max_x - min_uv.x) * inv_x), 0, g - 1);
+		int y0 = math::clamp((int)math::floor((e.min_y - min_uv.y) * inv_y), 0, g - 1);
+		int y1 = math::clamp((int)math::floor((e.max_y - min_uv.y) * inv_y), 0, g - 1);
+		for (int cy = y0; cy <= y1; cy++)
+		{
+			sz row = (sz)cy * (sz)g;
+			for (int cx = x0; cx <= x1; cx++)
+			{
+				sz cell = row + (sz)cx;
+				sz next = cell_head[cell];
+				cell_head[cell] = entries.len();
+				entries.push({ .edge_idx = ei, .next = next });
+			}
+		}
+	}
+
+	BndEdge2d[] bnd_arr = bnd.array_view();
+	for (sz cell = 0; cell < cell_count; cell++)
+	{
+		for (sz n1 = cell_head[cell]; n1 >= 0; n1 = entries[n1].next)
+		{
+			sz i = entries[n1].edge_idx;
+			BndEdge2d e1 = bnd_arr[i];
+			for (sz n2 = entries[n1].next; n2 >= 0; n2 = entries[n2].next)
+			{
+				sz j = entries[n2].edge_idx;
+				if (i == j) continue;
+				BndEdge2d e2 = bnd_arr[j];
+				if (e1.a == e2.a || e1.a == e2.b || e1.b == e2.a || e1.b == e2.b) continue;
+				if (e1.max_x < e2.min_x - eps_len || e2.max_x < e1.min_x - eps_len
+					|| e1.max_y < e2.min_y - eps_len || e2.max_y < e1.min_y - eps_len)
+				{
+					continue;
+				}
+				if (uv_segs_intersect_2d(uvs[e1.a], uvs[e1.b], uvs[e2.a], uvs[e2.b], eps_cross, eps_len))
+				{
+					return true;
+				}
+			}
+		}
+	}
+
+	// Safeguard multi-loop charts (e.g. planar patches with holes) against nested loop overlap.
+	uint[] uf = alloc::new_array(tmem, uint, n_v);
+	for (sz v = 0; v < n_v; v++) uf[v] = (uint)v;
+	foreach (e : bnd_arr) uf_union(uf, e.a, e.b);
+
+	HashMap {uint, bool} seen_roots;
+	seen_roots.tinit(16);
+	List {uint} loop_reps;
+	loop_reps.tinit(8);
+	for (sz v = 0; v < n_v; v++)
+	{
+		if (!is_bnd[v]) continue;
+		uint r = uf_find(uf, (uint)v);
+		if (!seen_roots.has_key(r))
+		{
+			seen_roots[r] = true;
+			loop_reps.push((uint)v);
+		}
+	}
+	if (loop_reps.len() > 1)
+	{
+		foreach (rep : loop_reps)
+		{
+			Vec2d p = uvs[rep];
+			foreach (t : tris)
+			{
+				if (t.area_3d <= 1e-14) continue;
+				if (t.i0 == rep || t.i1 == rep || t.i2 == rep) continue;
+				if (uv_point_in_tri_2d(p, uvs[t.i0], uvs[t.i1], uvs[t.i2], eps_cross)) return true;
+			}
+		}
+	}
+
+	return false;
+}
+
 // Validate that UV coordinates are finite, positively oriented (flipping V if needed),
-// and free of folded or collapsed non-degenerate triangles.
+// and free of folded, collapsed, or globally self-overlapping triangles.
 fn bool validate_and_orient_uvs(
 	Vec2d[] uvs,
 	LocalTri[] tris,
@@ -361,6 +595,8 @@ fn bool validate_and_orient_uvs(
 			if (ta < min_ratio * expected) return false;
 		}
 	}
+
+	if (tris.len > 1 && chart_has_2d_self_overlap(uvs, tris)) return false;
 
 	*out_uv_area = signed_area;
 	return true;
