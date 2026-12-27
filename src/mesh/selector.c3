@@ -644,7 +644,7 @@ fn bool region_atom_matches_pattern(String atom, String pattern) @local
 	return false;
 }
 
-fn bool region_matches_pattern(String region_name, String pattern) @local
+fn bool region_matches_pattern(String region_name, String pattern) @private
 {
 	if (region_name.len == 0 || pattern.len == 0) return false;
 	sz start = 0;

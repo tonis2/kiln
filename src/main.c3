@@ -33,7 +33,7 @@ Usage:
             [--camera NAME] [--time SEC] [--anim-frames N]
             [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
             [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG] [--focus TARGET]
-            [--ref ref.png] [--width N] [--height N] [--wireframe] [--merge]
+            [--ref ref.png] [--width N] [--height N] [--wireframe] [--skeleton] [--merge]
             [--part NAME] [--collider MODE] [--cull-hidden] [--quantize]
             [--batch-flat] [--lods N] [--lod-ratio R] [--bake [RES]] [--res RES] [--bake-flat]
             [--material NAME]... [--atlas] [--ao-samples N] [--ao-in-albedo N]
@@ -45,7 +45,7 @@ Usage:
               [--preview [view:]out.png]... [--view VIEW] [--camera NAME] [--time SEC] [--anim-frames N]
               [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K] [--cam-dist M]
               [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp] [--fov DEG]
-              [--focus TARGET] [--ref ref.png] [--width N] [--height N] [--wireframe]
+              [--focus TARGET] [--ref ref.png] [--width N] [--height N] [--wireframe] [--skeleton]
               [--bake [RES]] [--res RES] [--bake-flat] [--material NAME]... [--atlas]
               [--ao-samples N] [--ao-in-albedo N] [--edge-width M] [--channel CH]
               [--maps-dir DIR] [--preset NAME] [--textures FMT] [--ktx-quality N]
@@ -57,7 +57,7 @@ Usage:
             [--anim-frames N] [--cam-yaw DEG] [--cam-pitch DEG] [--cam-zoom K]
             [--cam-dist M] [--cam-pos X,Y,Z] [--cam-target X,Y,Z] [--ortho|--persp]
             [--fov DEG] [--focus TARGET] [--ref ref.png] [--width N] [--height N]
-            [--wireframe] [--channel CH] [--maps-dir DIR] [--merge] [--part NAME]
+            [--wireframe] [--skeleton] [--channel CH] [--maps-dir DIR] [--merge] [--part NAME]
             [--preset NAME] [--textures FMT] [--ktx-quality N] [--watch] [--watch-ms N]
   kiln presets
   kiln inspect <file.kiln> [--part NAME]... [--match SUBSTR]... [--lint]
@@ -618,6 +618,8 @@ fn CliAction? parse_script_cmd_args(
 				opts.preview_opts.height = (uint)parse_int_opt(val, "height", 1, int::max, "a positive integer", err_out)!;
 			case "--wireframe":
 				opts.preview_opts.wireframe = true;
+			case "--skeleton":
+				opts.preview_opts.show_skeleton = true;
 			case "--merge":
 				opts.merge = true;
 			case "--cull-hidden":
@@ -756,7 +758,7 @@ fn CliAction? parse_script_cmd_args(
 	PreviewChannel? channel = preview::parse_channel(opts.channel_str);
 	if (catch channel)
 	{
-		cli_error(err_out, "error: invalid channel '%s' (expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, or thickness)", opts.channel_str);
+		cli_error(err_out, "error: invalid channel '%s' (expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, thickness, or weights)", opts.channel_str);
 		return CLI_BAD_ARGS~;
 	}
 	opts.preview_opts.channel = channel;
@@ -847,7 +849,7 @@ fn CliPreparedTextures? prepare_scene_textures(
 		|| opts.has_override
 		|| (opts.bake_materials.len() > 0)
 		|| ev.scene.has_bake_sources()
-		|| (opts.previews.len() > 0 && opts.preview_opts.channel != SHADED && opts.preview_opts.channel != CLAY);
+		|| (opts.previews.len() > 0 && opts.preview_opts.channel != SHADED && opts.preview_opts.channel != CLAY && opts.preview_opts.channel != WEIGHTS);
 
 	if (need_bake)
 	{

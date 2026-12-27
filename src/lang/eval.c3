@@ -63,6 +63,7 @@ enum ValueKind : char
 	LIGHT,
 	CAMERA,
 	SOCKET,
+	SKELETON,
 	TRIM_SHEET,
 	LAMBDA,
 }
@@ -158,6 +159,8 @@ struct Value
 		mesh::SceneCamera* camera;
 		<* Owned attachment socket node when `kind == SOCKET`. *>
 		mesh::SceneSocket* socket;
+		<* Owned articulated skeleton when `kind == SKELETON`. *>
+		mesh::SceneSkeleton* skeleton;
 		<* Owned trim-sheet definition when `kind == TRIM_SHEET`. *>
 		mesh::TrimSheet* trim_sheet;
 		<* Owned closure value when `kind == LAMBDA`. *>
@@ -516,6 +519,25 @@ fn Value val_socket(mesh::SceneSocket sock, Allocator allocator) @private
 	};
 }
 
+fn Value val_skeleton(mesh::SceneSkeleton skel, Allocator allocator) @private
+{
+	mesh::SceneSkeleton* sp = alloc::new(allocator, mesh::SceneSkeleton);
+	if (skel.allocator == allocator)
+	{
+		*sp = skel;
+	}
+	else
+	{
+		*sp = skel.clone(allocator);
+		skel.free();
+	}
+	return {
+		.kind = SKELETON,
+		.allocator = allocator,
+		.skeleton = sp,
+	};
+}
+
 fn Value val_trim_sheet(mesh::TrimSheet sheet, Allocator allocator) @private
 {
 	mesh::TrimSheet* sp = alloc::new(allocator, mesh::TrimSheet);
@@ -697,6 +719,12 @@ fn void Value.free(&self)
 				self.socket.free();
 				alloc::free(self.allocator, self.socket);
 			}
+		case SKELETON:
+			if (self.skeleton != null)
+			{
+				self.skeleton.free();
+				alloc::free(self.allocator, self.skeleton);
+			}
 		case TRIM_SHEET:
 			if (self.trim_sheet != null)
 			{
@@ -787,6 +815,8 @@ fn Value Value.clone(&self, Allocator allocator)
 			return val_camera(self.camera.clone(allocator), allocator);
 		case SOCKET:
 			return val_socket(self.socket.clone(allocator), allocator);
+		case SKELETON:
+			return val_skeleton(self.skeleton.clone(allocator), allocator);
 		case TRIM_SHEET:
 			return val_trim_sheet(self.trim_sheet.clone(allocator), allocator);
 		case LAMBDA:
@@ -825,6 +855,7 @@ fn bool value_is_truthy(Value* v) @local
 		case LIGHT:             return true;
 		case CAMERA:            return true;
 		case SOCKET:            return true;
+		case SKELETON:          return true;
 		case TRIM_SHEET:        return true;
 		case LAMBDA:            return true;
 	}
@@ -1059,6 +1090,18 @@ fn bool value_equals(Value* a, Value* b) @local
 			{
 				mesh::ExtraEntry eb = sb.extras.entries[i];
 				if (ea.key != eb.key || ea.json_val != eb.json_val) return false;
+			}
+			return true;
+		case SKELETON:
+			if (a.skeleton == null || b.skeleton == null) return a.skeleton == b.skeleton;
+			if (a.skeleton.joints.len() != b.skeleton.joints.len() || a.skeleton.has_pose != b.skeleton.has_pose) return false;
+			foreach (i, &ja : a.skeleton.joints)
+			{
+				mesh::SkeletonJoint* jb = b.skeleton.joints.get_ref(i);
+				if (ja.name != jb.name || ja.parent != jb.parent || ja.position != jb.position || ja.has_limit != jb.has_limit || ja.pose_rotation != jb.pose_rotation || ja.pose_offset != jb.pose_offset)
+				{
+					return false;
+				}
 			}
 			return true;
 		case TRIM_SHEET:
@@ -1994,6 +2037,11 @@ fn Value? EvalCtx.lookup_ident(&self, String name, sz line, sz col)
 		return val_socket(ns.socket.clone(self.ev.allocator), self.ev.allocator);
 	}
 
+	if (try nsk = self.ev.scene.find_skeleton(name))
+	{
+		return val_skeleton(nsk.skeleton.clone(self.ev.allocator), self.ev.allocator);
+	}
+
 	if (try mat_id = self.ev.scene.find_material(name))
 	{
 		return val_mat(self.ev.scene.material_of(mat_id), self.ev.allocator);
@@ -2180,6 +2228,25 @@ fn void? EvalCtx.bind_top_level(&self, String name, Value* val, sz line, sz col)
 		*val = {};
 		var_map_remove(&self.ev.vars, name);
 		self.ev.scene.set_socket(name, sock);
+		result_add_modified_part(self.res, name);
+		return;
+	}
+
+	if (val.kind == SKELETON)
+	{
+		if (name.len > 0 && name[0] == '_')
+		{
+			Value moved = *val;
+			*val = {};
+			var_map_set(&self.ev.vars, name, moved);
+			return;
+		}
+
+		mesh::SceneSkeleton skel = *val.skeleton;
+		alloc::free(val.allocator, val.skeleton);
+		*val = {};
+		var_map_remove(&self.ev.vars, name);
+		self.ev.scene.set_skeleton(name, skel);
 		result_add_modified_part(self.res, name);
 		return;
 	}
@@ -3812,31 +3879,54 @@ fn Value? EvalCtx.try_lookup_lambda_var(&self, String name)
 	return val_none();
 }
 
-fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
+enum BuiltinRoute : char @local
 {
-	String callee = e.call.callee;
-	CallArg[] args = prog.call_arg_slice(e.call.arg_start, e.call.arg_count);
-	self.check_no_dup_kwargs(args, callee)!;
+	NONE,
+	SCENE_CMD,
+	GROUP,
+	INSTANCES,
+	INSTANCE,
+	EXTRAS,
+	ATLAS,
+	MATH,
+	MATERIAL,
+	COLOR,
+	SCENE_NODE,
+	LOOK_AT,
+	RIG,
+	PRIM,
+	VFX_PRIM,
+	ANIM,
+	SDF_PRIM,
+	SDF_OP,
+	SELECTOR,
+	BUILDER,
+	OFFSET2D,
+	ARC2D,
+	ARCH2D,
+	GEO_PIPE,
+	MESH_OP,
+	TRIM_SHEET,
+	STRIP,
+	RECT,
+	CELL,
+	BAKE_FROM,
+	PROJECT_CURVE,
+	HAIR_LOCK,
+	REGION_QUERY,
+	BOUNDS,
+	FACE_PLANE,
+	FRAME,
+	XFORM_VEC,
+	MIRROR_X_HINT,
+	MIRROR_Y_HINT,
+	MIRROR_Z_HINT,
+}
 
-	Value lam_var = self.try_lookup_lambda_var(callee)!;
-	if (lam_var.kind == LAMBDA)
-	{
-		defer lam_var.free();
-		return self.eval_lambda_call(prog, e, lam_var.lambda, args, e.call.trailing_block, piped);
-	}
-
-	if (try macro_def = self.ev.macros[callee])
-	{
-		return self.eval_user_macro(prog, e, macro_def, args, piped);
-	}
-
-	if (e.call.trailing_block != NO_EXPR)
-	{
-		self.set_errorf(e.line, e.col, "'%s' does not accept a trailing block", callee);
-		return EVAL_ERROR~;
-	}
-
-	switch (callee)
+// Keep each string switch well below C3's 256-scope nesting limit.
+fn BuiltinRoute classify_core_math_builtin(String name) @local
+{
+	switch (name)
 	{
 		case "del":
 		case "hide":
@@ -3844,23 +3934,12 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "checkpoint":
 		case "rollback":
 		case "undo":
-			return self.eval_scene_cmd(prog, e, args, piped);
-
-		case "group":
-			return self.eval_op_group(prog, e, args, piped);
-
-		case "instances":
-			return self.eval_op_instances(prog, e, args, piped);
-
-		case "instance":
-			return self.eval_op_instance(prog, e, args, piped);
-
-		case "extras":
-			return self.eval_op_extras(prog, e, args, piped);
-
-		case "atlas":
-			return self.eval_op_atlas(prog, e, args, piped);
-
+			return SCENE_CMD;
+		case "group":     return GROUP;
+		case "instances": return INSTANCES;
+		case "instance":  return INSTANCE;
+		case "extras":    return EXTRAS;
+		case "atlas":     return ATLAS;
 		case "abs":
 		case "sqrt":
 		case "sin":
@@ -3896,8 +3975,16 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "range":
 		case "linspace":
 		case "len":
-			return self.eval_math_builtin(prog, e, args, piped);
+			return MATH;
+		default:
+			return NONE;
+	}
+}
 
+fn BuiltinRoute classify_mat_scene_rig_builtin(String name) @local
+{
+	switch (name)
+	{
 		case "pbr":
 		case "material":
 		case "preset":
@@ -3919,11 +4006,9 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "transmission":
 		case "volume":
 		case "dispersion":
-			return self.eval_material_builtin(prog, e, args, piped);
-
+			return MATERIAL;
 		case "color":
-			return self.eval_color_dispatch(prog, e, args, piped);
-
+			return COLOR;
 		case "point_light":
 		case "spot_light":
 		case "dir_light":
@@ -3931,11 +4016,23 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "socket":
 		case "marker":
 		case "external_ref":
-			return self.eval_scene_node_builtin(prog, e, args, piped);
-
+			return SCENE_NODE;
 		case "look_at":
-			return self.eval_op_look_at(prog, e, args, piped);
+			return LOOK_AT;
+		case "skeleton":
+		case "humanoid_skeleton":
+		case "joint_limits":
+		case "pose":
+			return RIG;
+		default:
+			return NONE;
+	}
+}
 
+fn BuiltinRoute classify_prim_anim_sdf_builtin(String name) @local
+{
+	switch (name)
+	{
 		case "empty":
 		case "box":
 		case "box_bounds":
@@ -3956,16 +4053,14 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "humanoid_base":
 		case "heightfield":
 		case "trigger_box":
-			return self.eval_prim_builtin(prog, e, args, piped);
-
+			return PRIM;
 		case "vfx_ribbon":
 		case "vfx_slash":
 		case "vfx_cone":
 		case "vfx_ring":
 		case "vfx_dome":
 		case "vfx_billboard":
-			return self.eval_vfx_prim_builtin(prog, e, args, piped);
-
+			return VFX_PRIM;
 		case "anim":
 		case "clip":
 		case "spin":
@@ -3980,8 +4075,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "cycle_color":
 		case "keyframe":
 		case "combine":
-			return self.eval_anim_builtin(prog, e, args, piped);
-
+			return ANIM;
 		case "sdf_sphere":
 		case "sdf_box":
 		case "sdf_round_box":
@@ -3993,8 +4087,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "sdf_cone":
 		case "sdf_cyl":
 		case "sdf_plane":
-			return self.eval_sdf_prim_builtin(prog, e, args, piped);
-
+			return SDF_PRIM;
 		case "smin":
 		case "sdf_union":
 		case "ssub":
@@ -4008,8 +4101,16 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "sdf_mesh":
 		case "to_mesh":
 		case "sculpt":
-			return self.eval_sdf_op_builtin(prog, e, args, piped);
+			return SDF_OP;
+		default:
+			return NONE;
+	}
+}
 
+fn BuiltinRoute classify_sel_builder_geo_builtin(String name) @local
+{
+	switch (name)
+	{
 		case "by_normal":
 		case "by_box":
 		case "by_mat":
@@ -4021,8 +4122,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "sel_or":
 		case "sel_sub":
 		case "sel_not":
-			return self.eval_selector_builtin(prog, e, args, piped);
-
+			return SELECTOR;
 		case "bezier":
 		case "spline":
 		case "extrude2d":
@@ -4033,17 +4133,10 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "skin_tree":
 		case "load":
 		case "import_mesh":
-			return self.eval_builder_builtin(prog, e, args, piped);
-
-		case "offset2d":
-			return self.eval_builder_offset2d(prog, e, args, piped);
-
-		case "arc2d":
-			return self.eval_builder_arc2d(prog, e, args, piped);
-
-		case "arch2d":
-			return self.eval_builder_arch2d(prog, e, args, piped);
-
+			return BUILDER;
+		case "offset2d": return OFFSET2D;
+		case "arc2d":    return ARC2D;
+		case "arch2d":   return ARCH2D;
 		case "curve_line":
 		case "curve_arc":
 		case "curve_circle":
@@ -4060,8 +4153,37 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "filter_points":
 		case "snap_points":
 		case "place":
-			return self.eval_geo_pipe_builtin(prog, e, args, piped);
+			return GEO_PIPE;
+		case "trim_sheet":    return TRIM_SHEET;
+		case "strip":         return STRIP;
+		case "rect":          return RECT;
+		case "cell":          return CELL;
+		case "bake_from":
+		case "bake_transfer": return BAKE_FROM;
+		case "project_curve": return PROJECT_CURVE;
+		case "hair_lock":     return HAIR_LOCK;
+		case "region_min":
+		case "region_max":
+		case "region_size":
+		case "region_center":
+		case "region_normal":
+			return REGION_QUERY;
+		case "bounds":      return BOUNDS;
+		case "face_plane":  return FACE_PLANE;
+		case "frame":       return FRAME;
+		case "xform_point":
+		case "xform_dir":   return XFORM_VEC;
+		case "mirror_x":    return MIRROR_X_HINT;
+		case "mirror_y":    return MIRROR_Y_HINT;
+		case "mirror_z":    return MIRROR_Z_HINT;
+		default:            return NONE;
+	}
+}
 
+fn BuiltinRoute classify_mesh_op_edit(String name) @local
+{
+	switch (name)
+	{
 		case "move":
 		case "rot":
 		case "rx":
@@ -4116,6 +4238,16 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "crease":
 		case "carve_curve":
 		case "paint_vcolor":
+			return MESH_OP;
+		default:
+			return NONE;
+	}
+}
+
+fn BuiltinRoute classify_mesh_op_surface(String name) @local
+{
+	switch (name)
+	{
 		case "add":
 		case "union":
 		case "cut":
@@ -4151,9 +4283,81 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "loop_cut":
 		case "shape_ring":
 		case "ffd":
-			return self.eval_mesh_op_builtin(prog, e, args, piped);
+		case "skin":
+		case "transfer_weights":
+			return MESH_OP;
+		default:
+			return NONE;
+	}
+}
 
-		case "trim_sheet":
+fn BuiltinRoute classify_builtin(String name) @local
+{
+	BuiltinRoute r = classify_core_math_builtin(name);
+	if (r != NONE) return r;
+	r = classify_mat_scene_rig_builtin(name);
+	if (r != NONE) return r;
+	r = classify_prim_anim_sdf_builtin(name);
+	if (r != NONE) return r;
+	r = classify_sel_builder_geo_builtin(name);
+	if (r != NONE) return r;
+	r = classify_mesh_op_edit(name);
+	if (r != NONE) return r;
+	return classify_mesh_op_surface(name);
+}
+
+fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
+{
+	String callee = e.call.callee;
+	CallArg[] args = prog.call_arg_slice(e.call.arg_start, e.call.arg_count);
+	self.check_no_dup_kwargs(args, callee)!;
+
+	Value lam_var = self.try_lookup_lambda_var(callee)!;
+	if (lam_var.kind == LAMBDA)
+	{
+		defer lam_var.free();
+		return self.eval_lambda_call(prog, e, lam_var.lambda, args, e.call.trailing_block, piped);
+	}
+
+	if (try macro_def = self.ev.macros[callee])
+	{
+		return self.eval_user_macro(prog, e, macro_def, args, piped);
+	}
+
+	if (e.call.trailing_block != NO_EXPR)
+	{
+		self.set_errorf(e.line, e.col, "'%s' does not accept a trailing block", callee);
+		return EVAL_ERROR~;
+	}
+
+	switch (classify_builtin(callee))
+	{
+		case SCENE_CMD:  return self.eval_scene_cmd(prog, e, args, piped);
+		case GROUP:      return self.eval_op_group(prog, e, args, piped);
+		case INSTANCES:  return self.eval_op_instances(prog, e, args, piped);
+		case INSTANCE:   return self.eval_op_instance(prog, e, args, piped);
+		case EXTRAS:     return self.eval_op_extras(prog, e, args, piped);
+		case ATLAS:      return self.eval_op_atlas(prog, e, args, piped);
+		case MATH:       return self.eval_math_builtin(prog, e, args, piped);
+		case MATERIAL:   return self.eval_material_builtin(prog, e, args, piped);
+		case COLOR:      return self.eval_color_dispatch(prog, e, args, piped);
+		case SCENE_NODE: return self.eval_scene_node_builtin(prog, e, args, piped);
+		case LOOK_AT:    return self.eval_op_look_at(prog, e, args, piped);
+		case RIG:        return self.eval_rig_builtin(prog, e, args, piped);
+		case PRIM:       return self.eval_prim_builtin(prog, e, args, piped);
+		case VFX_PRIM:   return self.eval_vfx_prim_builtin(prog, e, args, piped);
+		case ANIM:       return self.eval_anim_builtin(prog, e, args, piped);
+		case SDF_PRIM:   return self.eval_sdf_prim_builtin(prog, e, args, piped);
+		case SDF_OP:     return self.eval_sdf_op_builtin(prog, e, args, piped);
+		case SELECTOR:   return self.eval_selector_builtin(prog, e, args, piped);
+		case BUILDER:    return self.eval_builder_builtin(prog, e, args, piped);
+		case OFFSET2D:   return self.eval_builder_offset2d(prog, e, args, piped);
+		case ARC2D:      return self.eval_builder_arc2d(prog, e, args, piped);
+		case ARCH2D:     return self.eval_builder_arch2d(prog, e, args, piped);
+		case GEO_PIPE:   return self.eval_geo_pipe_builtin(prog, e, args, piped);
+		case MESH_OP:    return self.eval_mesh_op_builtin(prog, e, args, piped);
+
+		case TRIM_SHEET:
 			if (piped != null)
 			{
 				self.set_error(e.line, e.col, "'trim_sheet' cannot be used as a pipe stage");
@@ -4161,7 +4365,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 			}
 			return self.eval_trim_sheet(prog, e, args);
 
-		case "strip":
+		case STRIP:
 			if (piped != null)
 			{
 				self.set_error(e.line, e.col, "'strip' cannot be used as a pipe stage");
@@ -4169,7 +4373,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 			}
 			return self.eval_trim_region_desc(prog, e, args, mesh::TrimRegionKind.STRIP_U);
 
-		case "rect":
+		case RECT:
 			if (piped != null)
 			{
 				self.set_error(e.line, e.col, "'rect' cannot be used as a pipe stage");
@@ -4177,7 +4381,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 			}
 			return self.eval_trim_region_desc(prog, e, args, mesh::TrimRegionKind.RECT);
 
-		case "cell":
+		case CELL:
 			if (piped != null)
 			{
 				self.set_error(e.line, e.col, "'cell' cannot be used as a pipe stage");
@@ -4185,47 +4389,26 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 			}
 			return self.eval_trim_cell_desc(prog, e, args);
 
-		case "bake_from":
-		case "bake_transfer":
-			return self.eval_bake_from(prog, e, args, piped);
+		case BAKE_FROM:     return self.eval_bake_from(prog, e, args, piped);
+		case PROJECT_CURVE: return self.eval_project_curve(prog, e, args, piped);
+		case HAIR_LOCK:     return self.eval_hair_lock(prog, e, args, piped);
+		case REGION_QUERY:  return self.eval_region_query_builtin(prog, e, args, piped);
+		case BOUNDS:        return self.eval_bounds_builtin(prog, e, args, piped);
+		case FACE_PLANE:    return self.eval_face_plane_builtin(prog, e, args, piped);
+		case FRAME:         return self.eval_frame_builtin(prog, e, args, piped);
+		case XFORM_VEC:     return self.eval_xform_vec_builtin(prog, e, args, piped);
 
-		case "project_curve":
-			return self.eval_project_curve(prog, e, args, piped);
-
-		case "hair_lock":
-			return self.eval_hair_lock(prog, e, args, piped);
-
-		case "region_min":
-		case "region_max":
-		case "region_size":
-		case "region_center":
-		case "region_normal":
-			return self.eval_region_query_builtin(prog, e, args, piped);
-
-		case "bounds":
-			return self.eval_bounds_builtin(prog, e, args, piped);
-
-		case "face_plane":
-			return self.eval_face_plane_builtin(prog, e, args, piped);
-
-		case "frame":
-			return self.eval_frame_builtin(prog, e, args, piped);
-
-		case "xform_point":
-		case "xform_dir":
-			return self.eval_xform_vec_builtin(prog, e, args, piped);
-
-		case "mirror_x":
+		case MIRROR_X_HINT:
 			self.set_error(e.line, e.col, "Unknown function 'mirror_x'; did you mean mirror(axis=x)?");
 			return EVAL_ERROR~;
-		case "mirror_y":
+		case MIRROR_Y_HINT:
 			self.set_error(e.line, e.col, "Unknown function 'mirror_y'; did you mean mirror(axis=y)?");
 			return EVAL_ERROR~;
-		case "mirror_z":
+		case MIRROR_Z_HINT:
 			self.set_error(e.line, e.col, "Unknown function 'mirror_z'; did you mean mirror(axis=z)?");
 			return EVAL_ERROR~;
 
-		default:
+		case NONE:
 			self.set_errorf(e.line, e.col, "Unknown function '%s'", callee);
 			return EVAL_ERROR~;
 	}
@@ -4879,6 +5062,7 @@ fn Value? EvalCtx.eval_len_value(&self, Value* v, sz line, sz col)
 		case RECORD:     return val_num((double)(v.fields != null ? v.fields.len() : 0));
 		case INSTANCES:  return val_num((double)(v.inst_set != null ? v.inst_set.transforms.len() : 0));
 		case TRIM_SHEET: return val_num((double)(v.trim_sheet != null ? v.trim_sheet.regions.len() : 0));
+		case SKELETON:   return val_num((double)(v.skeleton != null ? v.skeleton.joints.len() : 0));
 		default:
 			self.set_error(line, col, "len() requires a list, tuple, string, record, instance set, or trim sheet");
 			return EVAL_ERROR~;

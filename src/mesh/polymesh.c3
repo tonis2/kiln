@@ -371,6 +371,10 @@ struct PolyMesh
 	HashMap {ulong, double} edge_creases;
 	<* Declarative animation bindings attached to this mesh node. *>
 	List {NodeAnimBinding} anims;
+	<* Registered skeleton name when `skin` holds per-vertex weights (owned by `allocator`). *>
+	String skin_skeleton;
+	<* Optional per-vertex 4-bone skin influences (empty or matches `verts.len()`). *>
+	List {SkinInfluence} skin;
 }
 
 <*
@@ -388,6 +392,8 @@ struct TriMesh
 	List {Vec4f} tangents;       // optional vertex tangents { tx, ty, tz, sign } populated by compute_tangents
 	List {uint} indices;         // triangle indices (`3 * tri_count`)
 	List {MatId} tri_materials;  // material id per triangle (`tri_count`)
+	String skin_skeleton;        // owned skeleton name when `skin` is populated
+	List {SkinInfluence} skin;   // optional per-vertex 4-bone influences matching `positions.len()`
 }
 
 <*
@@ -408,6 +414,7 @@ fn void PolyMesh.init(&self, Allocator allocator)
 	self.region_names.init(allocator);
 	self.edge_creases.init(allocator, 4);
 	self.anims.init(allocator, 0);
+	self.skin.init(allocator, 0);
 	self.smooth_shading = true;
 	self.smooth_angle_deg = 35.0f;
 }
@@ -511,9 +518,12 @@ fn void PolyMesh.free(&self)
 			if (name.len > 0) alloc::free(self.allocator, name);
 		}
 		foreach (&a : self.anims) a.free();
+		if (self.skin_skeleton.len > 0) alloc::free(self.allocator, self.skin_skeleton);
 	}
 	self.clear_collider_proxy();
 	self.anims.free();
+	self.skin_skeleton = "";
+	self.skin.free();
 	self.region_names.free();
 	self.verts.free();
 	self.face_verts.free();
@@ -536,8 +546,11 @@ fn void PolyMesh.clear(&self)
 		{
 			if (name.len > 0) alloc::free(self.allocator, name);
 		}
+		if (self.skin_skeleton.len > 0) alloc::free(self.allocator, self.skin_skeleton);
 	}
 	self.region_names.clear();
+	self.skin_skeleton = "";
+	self.skin.clear();
 	self.verts.clear();
 	self.face_verts.clear();
 	self.faces.clear();
@@ -563,11 +576,52 @@ fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
 	copy.faces.push_all(self.faces.array_view());
 	copy.uvs.push_all(self.uvs.array_view());
 	copy.vcolors.push_all(self.vcolors.array_view());
+	if (self.skin_skeleton.len > 0) copy.skin_skeleton = self.skin_skeleton.copy(allocator);
+	copy.skin.push_all(self.skin.array_view());
 	self.edge_creases.@each_entry(; entry)
 	{
 		copy.edge_creases[entry.key] = entry.value;
 	};
 	return copy;
+}
+
+<*
+ Return true when `self` carries a complete per-vertex skin binding matching `verts`.
+
+ @param [&in] self : "Mesh to inspect"
+
+ @return "True when `skin_skeleton` is non-empty and `skin.len() == verts.len()`"
+*>
+fn bool PolyMesh.has_skin(&self) @inline
+	=> self.skin_skeleton.len > 0 && self.skin.len() > 0 && self.skin.len() == self.verts.len();
+
+<*
+ Replace `self.skin_skeleton` with an owned copy of `name`.
+
+ @param [&inout] self : "Target mesh"
+ @param name : "Registered scene skeleton name"
+ @require self.allocator != null : "PolyMesh not initialized"
+*>
+fn void PolyMesh.set_skin_skeleton(&self, String name)
+{
+	String copied = name.len > 0 ? name.copy(self.allocator) : "";
+	if (self.skin_skeleton.len > 0) alloc::free(self.allocator, self.skin_skeleton);
+	self.skin_skeleton = copied;
+}
+
+<*
+ Clear any skin binding and skeleton name stored on `self`.
+
+ @param [&inout] self : "Target mesh"
+*>
+fn void PolyMesh.clear_skin(&self)
+{
+	if (self.allocator != null && self.skin_skeleton.len > 0)
+	{
+		alloc::free(self.allocator, self.skin_skeleton);
+	}
+	self.skin_skeleton = "";
+	self.skin.clear();
 }
 
 <*
@@ -1678,7 +1732,31 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 	bool copy_src_vcolor;
 	prepare_append_vcolors(self, other, &emit_vcolor, &copy_src_vcolor);
 
+	bool dst_was_empty = self.verts.len() == 0;
+	bool keep_skin = false;
+	if (dst_was_empty)
+	{
+		if (other.has_skin())
+		{
+			self.set_skin_skeleton(other.skin_skeleton);
+			keep_skin = true;
+		}
+		else
+		{
+			self.clear_skin();
+		}
+	}
+	else if (self.has_skin() && other.has_skin() && self.skin_skeleton == other.skin_skeleton)
+	{
+		keep_skin = true;
+	}
+	else if (self.skin.len() > 0 || self.skin_skeleton.len > 0)
+	{
+		self.clear_skin();
+	}
+
 	self.verts.push_all(other.verts.array_view());
+	if (keep_skin) self.skin.push_all(other.skin.array_view());
 	if (emit_vcolor)
 	{
 		if (copy_src_vcolor)
@@ -1788,12 +1866,15 @@ fn void weld_vertices_scoped(PolyMesh* self, double eps, uint[] vert_comp, List 
 	bool scoped = vert_comp.len > 0;
 	double inv_eps = 1.0 / eps;
 	bool has_vcolors = self.has_vcolors();
+	bool has_skin = self.has_skin();
 	List {Vec3d} new_verts;
 	new_verts.tinit(self.verts.len());
 	List {uint} new_comps;
 	new_comps.tinit(scoped ? self.verts.len() : 0);
 	List {Vec4f} new_vcolors;
 	new_vcolors.tinit(has_vcolors ? self.verts.len() : 0);
+	List {SkinInfluence} new_skin;
+	new_skin.tinit(has_skin ? self.verts.len() : 0);
 
 	// Spatial hash bucket: map quantized cell -> head index in `vert_next`.
 	HashMap {ulong, sz} cell_head;
@@ -1822,6 +1903,7 @@ fn void weld_vertices_scoped(PolyMesh* self, double eps, uint[] vert_comp, List 
 		new_verts.push(p);
 		if (scoped) new_comps.push(comp);
 		if (has_vcolors) new_vcolors.push(self.vcolors[vi]);
+		if (has_skin) new_skin.push(self.skin[vi]);
 		vert_next.push(prev);
 		cell_head[key] = idx;
 		remap[vi] = (uint)idx;
@@ -1911,6 +1993,8 @@ fn void weld_vertices_scoped(PolyMesh* self, double eps, uint[] vert_comp, List 
 	if (has_uvs) self.uvs.push_all(new_uvs.array_view());
 	self.vcolors.clear();
 	if (has_vcolors) self.vcolors.push_all(new_vcolors.array_view());
+	self.skin.clear();
+	if (has_skin) self.skin.push_all(new_skin.array_view());
 	if (remapped_creases.len() > 0 || self.edge_creases.len() > 0)
 	{
 		self.edge_creases.clear();
@@ -1967,6 +2051,7 @@ fn void TriMesh.init(&self, Allocator allocator)
 	self.tangents.init(allocator);
 	self.indices.init(allocator);
 	self.tri_materials.init(allocator);
+	self.skin.init(allocator, 0);
 }
 
 <*
@@ -1975,6 +2060,12 @@ fn void TriMesh.init(&self, Allocator allocator)
 *>
 fn void TriMesh.free(&self)
 {
+	if (self.allocator != null && self.skin_skeleton.len > 0)
+	{
+		alloc::free(self.allocator, self.skin_skeleton);
+	}
+	self.skin_skeleton = "";
+	self.skin.free();
 	self.positions.free();
 	self.normals.free();
 	self.uvs.free();
@@ -2002,8 +2093,20 @@ fn TriMesh TriMesh.clone(&self, Allocator allocator)
 	copy.tangents.push_all(self.tangents.array_view());
 	copy.indices.push_all(self.indices.array_view());
 	copy.tri_materials.push_all(self.tri_materials.array_view());
+	if (self.skin_skeleton.len > 0) copy.skin_skeleton = self.skin_skeleton.copy(allocator);
+	copy.skin.push_all(self.skin.array_view());
 	return copy;
 }
+
+<*
+ Return true when `self` carries a complete per-vertex skin binding matching `positions`.
+
+ @param [&in] self : "Triangle mesh to inspect"
+
+ @return "True when `skin_skeleton` is non-empty and `skin.len() == positions.len()`"
+*>
+fn bool TriMesh.has_skin(&self) @inline
+	=> self.skin_skeleton.len > 0 && self.skin.len() > 0 && self.skin.len() == self.positions.len();
 
 struct TriangulateCreaseFan @local
 {
@@ -2118,6 +2221,8 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 
 	bool has_uvs = self.uvs.len() == self.face_verts.len() && self.uvs.len() > 0;
 	bool has_colors = self.vcolors.len() == self.verts.len() && self.vcolors.len() > 0;
+	bool has_skin = self.has_skin();
+	if (has_skin) out.skin_skeleton = self.skin_skeleton.copy(allocator);
 	sz face_count = self.faces.len();
 
 	// Precompute face normals and effective per-face shading once in scratch memory.
@@ -2277,6 +2382,7 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 				out.normals.push(nf);
 				if (has_uvs) out.uvs.push(uv);
 				if (has_colors) out.colors.push(self.vcolors[vi]);
+				if (has_skin) out.skin.push(self.skin[vi]);
 				out_mat.push(f.material);
 				out_next.push(out_head[vi]);
 				out_head[vi] = found;

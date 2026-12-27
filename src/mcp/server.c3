@@ -70,7 +70,8 @@ const String SCHEMA_PREVIEW_CAMERA_PROPS @local =
 	`"cam_target":{"type":"string","description":"Explicit world look-at target 'x,y,z' in meters."},`
 	`"cam_perspective":{"type":"boolean","description":"Override camera projection (true=perspective, false=orthographic)."},`
 	`"cam_fov":{"type":"number","description":"Perspective vertical FOV in degrees (10..120)."},`
-	`"focus":{"type":"string","description":"Auto-framing target: scene part name, region tag expression, or 'x,y,z[:r]'."},`;
+	`"focus":{"type":"string","description":"Auto-framing target: scene part name, region tag expression, or 'x,y,z[:r]'."},`
+	`"skeleton":{"type":"boolean","description":"Overlay skeleton bones and joints in X-ray mode on the preview (default false)."},`;
 
 const String SCHEMA_EXPORT_BAKE_PROPS @local =
 	`"merge":{"type":"boolean","description":"Merge visible non-instanced parts into one glTF mesh/node when exporting (preserving instanced nodes as EXT_mesh_gpu_instancing; default false)."},`
@@ -87,7 +88,7 @@ const String SCHEMA_EXPORT_BAKE_PROPS @local =
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
 	`"edge_width":{"type":"number","description":"Sharp edge_wear/cavity falloff width in meters (0 = auto 3.5% bbox diag capped per feature, > 0 = explicit width)."},`
-	`"channel":{"type":"string","enum":["shaded","clay","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness"],"description":"Preview output channel (default shaded; 'clay' renders unbaked matcap; PBR channels auto-bake)."},`
+	`"channel":{"type":"string","enum":["shaded","clay","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness","weights"],"description":"Preview output channel (default shaded; 'clay' renders unbaked matcap; 'weights' renders unbaked bone weights; PBR channels auto-bake)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG or KTX2 maps matching textures (albedo, orm, normal, emissive)."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
 	`"textures":{"type":"string","enum":["png","ktx2","uastc","etc1s"],"description":"Embedded glTF texture format when baking (default png; ktx2 uses ETC1S for color/emissive and UASTC for normal/ORM)."},`
@@ -110,7 +111,7 @@ const String SCHEMA_EVAL @local =
 const String SCHEMA_INSPECT @local =
 	`{"type":"object","properties":{`
 	`"part":{"type":"string","description":"Optional part, group, or instance set name to inspect; omit for all visible items."},`
-	`"topic":{"type":"string","enum":["core","modeling","booleans","sculpt","selectors","curves","geo","deform","materials","tex_nodes","presets","uv","trim","vfx","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
+	`"topic":{"type":"string","enum":["core","modeling","booleans","sculpt","selectors","curves","geo","rig","deform","materials","tex_nodes","presets","uv","trim","vfx","expressions","mcp"],"description":"Return concise .kiln reference docs for this topic instead of scene metrics."},`
 	`"lint":{"type":"boolean","description":"Include triangle-level assembly contacts and geometry/assembly lint checks (default false)."},`
 	`"contacts":{"type":"string","enum":["all","cross-group","summary"],"description":"Contact filtering mode when lint is enabled: 'all' (default), 'cross-group' (suppress intra-group/intra-prototype overlaps in contacts and lint), or 'summary' (omit raw contacts list, keep contacts_summary counts)."}`
 	`}}`;
@@ -865,6 +866,7 @@ fn void append_part_inspect_json(
 	bool is_trigger = mesh_ptr != null && mesh_ptr.collider_is_trigger;
 	bool collider_only = mesh_ptr != null && mesh_ptr.collider_only;
 	bool has_vcolors = mesh_ptr != null && mesh_ptr.has_vcolors();
+	bool is_skinned = mesh_ptr != null && mesh_ptr.has_skin();
 	*render_total += rs.verts;
 
 	out.append_string(`{"name":`);
@@ -905,10 +907,19 @@ fn void append_part_inspect_json(
 	out.append_string(`,"collider":`);
 	append_json_string(out, collider.label());
 	out.appendf(
-		`,"trigger":%s,"collider_only":%s,"has_vcolors":%s,"material_count":%d,"grounded":%s,"supported":%s,"render_verts":%d,"acmr":`,
+		`,"trigger":%s,"collider_only":%s,"has_vcolors":%s,"skinned":%s`,
 		is_trigger ? "true" : "false",
 		collider_only ? "true" : "false",
 		has_vcolors ? "true" : "false",
+		is_skinned ? "true" : "false"
+	);
+	if (is_skinned)
+	{
+		out.append_string(`,"skin_skeleton":`);
+		append_json_string(out, mesh_ptr.skin_skeleton);
+	}
+	out.appendf(
+		`,"material_count":%d,"grounded":%s,"supported":%s,"render_verts":%d,"acmr":`,
 		material_count,
 		grounded ? "true" : "false",
 		supported ? "true" : "false",
@@ -1685,6 +1696,40 @@ fn String format_inspect_json_filtered(
 			append_group_rig_entries_json(&out, &grp.group, grp.name, rig_ident, &filter, SOCKET, &written_sockets);
 		}
 
+		out.append_string(`],"skeletons":[`);
+		sz written_skeletons = 0;
+		foreach (&nsk : scene.skeletons)
+		{
+			if (nsk.hidden || !inspect_filter_matches(nsk.name, &filter)) continue;
+			if (written_skeletons++ > 0) out.append_char(',');
+			sz roots = 0;
+			sz constrained = 0;
+			foreach (&j : nsk.skeleton.joints)
+			{
+				if (j.parent < 0) roots++;
+				if (j.has_limit && j.limit.constrained) constrained++;
+			}
+			out.append_string(`{"name":`);
+			append_json_string(&out, nsk.name);
+			out.appendf(
+				`,"joints":%d,"roots":%d,"constrained_joints":%d,"has_pose":%s,"joint_list":[`,
+				nsk.skeleton.joints.len(),
+				roots,
+				constrained,
+				nsk.skeleton.has_pose ? "true" : "false"
+			);
+			foreach (ji, &j : nsk.skeleton.joints)
+			{
+				if (ji > 0) out.append_char(',');
+				out.append_string(`{"name":`);
+				append_json_string(&out, j.name);
+				out.appendf(`,"parent":%d,"pos":`, j.parent);
+				append_json_vec3(&out, j.position);
+				out.appendf(`,"constrained":%s}`, (j.has_limit && j.limit.constrained) ? "true" : "false");
+			}
+			out.append_string(`]}`);
+		}
+
 		out.append_string(`],"materials":[`);
 
 		foreach (i, mat : scene.materials)
@@ -1726,7 +1771,7 @@ fn String format_inspect_json_filtered(
 		sz summary_instanced_tris = sum_stats.non_inst_tris + sum_stats.inst_expanded_tris;
 
 		out.appendf(
-			`],"summary":{"parts":%d,"tris":%d,"verts":%d,"render_verts":%d,"draw_calls":%d,"materials":%d,"animations":%d,"lights":%d,"cameras":%d,"sockets":%d,"instance_sets":%d,"instances":%d,"unique_triangles":%d,"instanced_triangles":%d,"bounds":`,
+			`],"summary":{"parts":%d,"tris":%d,"verts":%d,"render_verts":%d,"draw_calls":%d,"materials":%d,"animations":%d,"lights":%d,"cameras":%d,"sockets":%d,"skeletons":%d,"instance_sets":%d,"instances":%d,"unique_triangles":%d,"instanced_triangles":%d,"bounds":`,
 			report.total_parts,
 			report.total_tris,
 			report.total_verts,
@@ -1737,6 +1782,7 @@ fn String format_inspect_json_filtered(
 			sum_stats.lights,
 			sum_stats.cameras,
 			sum_stats.sockets,
+			written_skeletons,
 			sum_stats.instance_sets,
 			sum_stats.instances,
 			summary_unique_tris,
@@ -1810,28 +1856,68 @@ fn String format_inspect_compact(
 		MeshInvariants inv = info.inv;
 		Vec3d bmin = inv.bounds.valid ? inv.bounds.min : (Vec3d){ 0, 0, 0 };
 		Vec3d bmax = inv.bounds.valid ? inv.bounds.max : (Vec3d){ 0, 0, 0 };
+		String skin_tag = "";
+		if (try pidx = scene.part_map[info.name])
+		{
+			if (scene.parts[pidx].mesh.has_skin()) skin_tag = string::tformat(" skin=%s", scene.parts[pidx].mesh.skin_skeleton);
+		}
 		lines.appendf(
-			"  %s  ok=%s wt=%s bnd=%d nm=%d tris=%d bounds=[%.2f..%.2f, %.2f..%.2f, %.2f..%.2f]\n",
+			"  %s  ok=%s wt=%s bnd=%d nm=%d tris=%d%s bounds=[%.2f..%.2f, %.2f..%.2f, %.2f..%.2f]\n",
 			info.name,
 			inv.ok ? "true" : "false",
 			inv.watertight ? "true" : "false",
 			inv.boundary_edges,
 			inv.non_manifold_edges,
 			inv.tris,
+			skin_tag,
 			bmin.x, bmax.x,
 			bmin.y, bmax.y,
 			bmin.z, bmax.z
 		);
 	}
 
-	out.appendf(
-		"scene: %d/%d parts, %d tris, %d verts, %d materials\n",
-		matched,
-		report.total_parts,
-		report.total_tris,
-		report.total_verts,
-		report.unique_materials
-	);
+	sz vis_skels = 0;
+	foreach (&nsk : scene.skeletons)
+	{
+		if (nsk.hidden || !inspect_filter_matches(nsk.name, &filter)) continue;
+		vis_skels++;
+		sz constrained = 0;
+		foreach (&j : nsk.skeleton.joints)
+		{
+			if (j.has_limit && j.limit.constrained) constrained++;
+		}
+		lines.appendf(
+			"  skel %s  joints=%d constrained=%d posed=%s\n",
+			nsk.name,
+			nsk.skeleton.joints.len(),
+			constrained,
+			nsk.skeleton.has_pose ? "true" : "false"
+		);
+	}
+
+	if (vis_skels > 0)
+	{
+		out.appendf(
+			"scene: %d/%d parts, %d skeletons, %d tris, %d verts, %d materials\n",
+			matched,
+			report.total_parts,
+			vis_skels,
+			report.total_tris,
+			report.total_verts,
+			report.unique_materials
+		);
+	}
+	else
+	{
+		out.appendf(
+			"scene: %d/%d parts, %d tris, %d verts, %d materials\n",
+			matched,
+			report.total_parts,
+			report.total_tris,
+			report.total_verts,
+			report.unique_materials
+		);
+	}
 	out.append_string(lines.str_view());
 
 	if (lint)
@@ -2066,6 +2152,7 @@ fn ExportBakeArgs? parse_export_bake_args(Object* args, DString* detail) @local
 	int ktx_quality = opt_int(args, "ktx_quality", 90, detail)!;
 
 	out.camera_name = opt_string(args, "camera", "", detail)!;
+	bool show_skeleton = opt_bool(args, "skeleton", false, detail)!;
 	bool has_explicit_cam = false;
 	parse_preview_camera_args(args, &out.preview_opts, &has_explicit_cam, detail)!;
 	if (!has_non_null_arg(args, "view") && (has_explicit_cam || out.camera_name.len > 0))
@@ -2099,7 +2186,7 @@ fn ExportBakeArgs? parse_export_bake_args(Object* args, DString* detail) @local
 	PreviewChannel? parsed_channel = preview::parse_channel(channel_str);
 	if (catch parsed_channel)
 	{
-		detail.appendf("invalid channel `%s`: expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, or thickness", channel_str);
+		detail.appendf("invalid channel `%s`: expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, thickness, or weights", channel_str);
 		return TOOL_BAD_ARGS~;
 	}
 	if (bake_res < 0)
@@ -2157,6 +2244,7 @@ fn ExportBakeArgs? parse_export_bake_args(Object* args, DString* detail) @local
 	out.edge_width = (float)edge_width;
 	out.preview_opts.view = parsed_view;
 	out.preview_opts.channel = parsed_channel;
+	out.preview_opts.show_skeleton = show_skeleton;
 	return out;
 }
 
@@ -2235,7 +2323,7 @@ fn PreparedTextures? prepare_baked_or_direct_scene(
 		|| eb.has_override
 		|| (eb.bake_materials.len() > 0)
 		|| ev.scene.has_bake_sources()
-		|| (allow_channel_auto_bake && eb.preview_opts.channel != SHADED && eb.preview_opts.channel != CLAY);
+		|| (allow_channel_auto_bake && eb.preview_opts.channel != SHADED && eb.preview_opts.channel != CLAY && eb.preview_opts.channel != WEIGHTS);
 
 	if (need_bake)
 	{

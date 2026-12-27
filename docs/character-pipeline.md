@@ -332,7 +332,38 @@ kiln bake character_5k.kiln --out character_5k_game.glb --atlas --merge --res 10
 
 ---
 
-## 8. Validation Checklist, Lint & Export
+## 8. Rigging, Auto-Skinning, Joint Limits & Skinned `.glb` Export
+
+Once the body, garments, and hair look right, bind them directly to a shared skeleton using `rig.c3l`:
+
+```python
+# 1. Build a symmetric skeleton from region tags (or hand-author with `skeleton([...], mirror_x=true)`)
+rig = humanoid_skeleton(_body, fingers=false, limits="auto")
+  | joint_limits("forearm_L", x=(-10, 130), lock_z=0, mirror_x=true)
+
+# 2. Skin the welded body (pin eyes rigidly to `head`), then copy weights onto garments & hair
+body  = _body  | skin(rig, mode="geodesic", pin=[("eye*", "head")])
+shirt = _shirt | transfer_weights(body, smooth=2)
+vest  = _vest  | transfer_weights(body, smooth=2)
+hair  = _hair  | transfer_weights(body)
+
+# 3. Preview a posed frame or attach keyframed skeletal clips (exported in bone-local frame)
+rig = rig | pose([("upper_arm_L", (0, 0, -35)), ("forearm_L", (0, -45, 0))], clamp=true)
+rig = rig | anim("forearm_L", sway(axis=x, angle=25, duration=1.6), clip="wave")
+```
+
+- **Welded-seam guarantee**: `skin()` runs before `triangulate()` UV/crease splits, so split vertices always carry identical bone indices and weights with zero seam tears.
+- **Shared skin & glTF safety**: All parts bound to the same skeleton share one glTF `skin` (`inverseBindMatrices`), emit identity root TRS (node-TRS quantization is automatically disabled on skinned primitives), and export `limits="auto"` / `joint_limits(...)` as `KHR_physics_rigid_bodies` joint constraints.
+- **Skinned LODs**: `--lods N` automatically transfers weights onto decimated LOD1..LOD{N-1} meshes.
+- **Visual & lint checks**:
+  ```bash
+  kiln eval character.kiln --channel weights --skeleton --preview char_weights.png
+  kiln inspect character.kiln --lint
+  ```
+
+---
+
+## 9. Validation Checklist, Lint & Export
 
 Always verify both geometry integrity and silhouette fidelity:
 

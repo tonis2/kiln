@@ -3144,6 +3144,7 @@ fn void split_mirrored_uv_vertices(TriMesh* tri) @local => @pool()
 	if (vert_count == 0 || idx_len == 0) return;
 	bool has_normals = tri.normals.len() == vert_count;
 	bool has_colors = tri.colors.len() == vert_count;
+	bool has_skin = tri.has_skin();
 
 	double[] pos_w = alloc::new_array(tmem, double, vert_count);
 	double[] neg_w = alloc::new_array(tmem, double, vert_count);
@@ -3194,6 +3195,7 @@ fn void split_mirrored_uv_vertices(TriMesh* tri) @local => @pool()
 			tri.positions.push(tri.positions[vi]);
 			if (has_normals) tri.normals.push(tri.normals[vi]);
 			if (has_colors) tri.colors.push(tri.colors[vi]);
+			if (has_skin) tri.skin.push(tri.skin[vi]);
 			tri.uvs.push(tri.uvs[vi]);
 		}
 		tri.indices[c] = dup[vi];

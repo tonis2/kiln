@@ -14,9 +14,12 @@
 module kiln::preview;
 
 import std::collections::list;
+import std::collections::map;
 import std::io::file;
 import std::io::path;
 import std::math;
+import std::math::matrix;
+import std::math::quaternion;
 import std::math::vector;
 import std::sort;
 import image;
@@ -24,6 +27,9 @@ import image::png;
 import kiln::kmath;
 import kiln::mesh;
 import kiln::tex;
+import rig;
+
+alias TriMesh @private = mesh::TriMesh;
 
 excuse RENDER_EMPTY_SCENE, RENDER_INVALID_VIEW, RENDER_INVALID_CHANNEL, RENDER_ENCODE_FAILED, RENDER_INVALID_FOCUS;
 
@@ -81,6 +87,7 @@ enum PreviewChannel : char
 	SPECULAR,
 	TRANSMISSION,
 	THICKNESS,
+	WEIGHTS,
 }
 
 <* Number of anatomical height bands reported by reference silhouette comparison. *>
@@ -138,6 +145,7 @@ struct PreviewOptions
 	bool has_anim_time;                  // true evaluates `anim_clip` / `scene.animations[0]` at `anim_time`
 	String anim_clip;                    // optional clip name; empty selects `scene.animations[0]`
 	uint anim_frames;                    // frame count for `STRIP` view (`0` uses `8`, clamped `2..16`)
+	bool show_skeleton;                  // overlay skeleton bones and joints in X-ray mode
 }
 
 struct Viewport @private
@@ -201,6 +209,20 @@ struct LinearMaterial @private
 	bool unlit;
 }
 
+struct RenderBoneSeg @private
+{
+	Vec3f a;
+	Vec3f b;
+	bool is_root;
+}
+
+struct SkinPaletteEntry @private
+{
+	String name;         // borrowed from `Scene`
+	Matrix4f[] palette;  // owned by `RenderGeometry.allocator`
+	bool non_rest;       // true when any joint deviates from rest pose
+}
+
 struct RenderGeometry @private
 {
 	Allocator allocator;
@@ -214,6 +236,11 @@ struct RenderGeometry @private
 	List {tex::BakedPbrTextures*} tri_textures;
 	List {Vec4f} tri_tints; // lazily initialized only when a non-white tint is appended
 	List {Vec4f} colors;    // lazily initialized only when a TINT-mode TriMesh supplies vertex colors
+	bool weight_colors;     // true when rendering `--channel weights`
+	List {SkinPaletteEntry} skin_palettes;
+	HashMap {String, sz} skin_palette_map;
+	List {RenderBoneSeg} bone_segs;
+	List {Vec3f} joint_pts;
 	Aabb3d bounds;
 }
 
@@ -251,10 +278,25 @@ fn void RenderGeometry.init(&self, Allocator allocator)
 	self.tri_materials.init(allocator);
 	self.tri_part_ids.init(allocator);
 	self.tri_textures.init(allocator);
+	self.skin_palettes.init(allocator);
+	self.skin_palette_map.init(allocator);
+	self.bone_segs.init(allocator);
+	self.joint_pts.init(allocator);
 }
 
 fn void RenderGeometry.free(&self)
 {
+	if (self.allocator != null)
+	{
+		foreach (&sp : self.skin_palettes)
+		{
+			if (sp.palette.len > 0) alloc::free(self.allocator, sp.palette);
+		}
+	}
+	self.skin_palettes.free();
+	self.skin_palette_map.free();
+	self.bone_segs.free();
+	self.joint_pts.free();
 	self.positions.free();
 	self.normals.free();
 	self.uvs.free();
@@ -354,6 +396,9 @@ fn PreviewChannel? parse_channel(String name) => @pool()
 			return TRANSMISSION;
 		case "thickness":
 			return THICKNESS;
+		case "weights":
+		case "skin":
+			return WEIGHTS;
 		default:
 			return RENDER_INVALID_CHANNEL~;
 	}
@@ -595,6 +640,125 @@ fn Vec4f instance_linear_tint(mesh::InstanceTransform* tr) @private @inline
 	};
 }
 
+fn Vec3f bone_debug_color(ushort joint) @private
+{
+	// Golden-angle HSV wheel keeps adjacent bone indices visually distinct.
+	float h = ((float)joint * 0.6180339887f);
+	h -= (float)math::floor(h);
+	float s = 0.78f;
+	float v = 0.92f;
+	float sector = h * 6.0f;
+	int idx = (int)math::floor(sector) % 6;
+	float f = sector - (float)math::floor(sector);
+	float p = v * (1.0f - s);
+	float q = v * (1.0f - s * f);
+	float t = v * (1.0f - s * (1.0f - f));
+	switch (idx)
+	{
+		case 0:  return { v, t, p };
+		case 1:  return { q, v, p };
+		case 2:  return { p, v, t };
+		case 3:  return { p, q, v };
+		case 4:  return { t, p, v };
+		default: return { v, p, q };
+	}
+}
+
+fn Vec4f skin_influence_color(mesh::SkinInfluence inf) @private
+{
+	Vec3f rgb = { 0.0f, 0.0f, 0.0f };
+	float total = 0.0f;
+	for (sz s = 0; s < 4; s++)
+	{
+		float w = inf.weights[s];
+		if (w <= 0.0f) continue;
+		rgb += bone_debug_color(inf.joints[s]) * w;
+		total += w;
+	}
+	if (total <= 1e-6f) return { 0.45f, 0.45f, 0.45f, 1.0f };
+	rgb /= total;
+	return { rgb.x, rgb.y, rgb.z, 1.0f };
+}
+
+fn void build_scene_skin_palettes(
+	RenderGeometry* geom,
+	Scene* scene,
+	AnimClip* clip,
+	float anim_t) @private => @pool()
+{
+	if (scene == null || scene.skeletons.len() == 0) return;
+
+	foreach (&nsk : scene.skeletons)
+	{
+		SceneSkeleton* skel = &nsk.skeleton;
+		sz n = skel.joints.len();
+		if (n == 0) continue;
+
+		rig::Skeleton rskel = skel.to_rig_skeleton(tmem);
+		rig::Pose pose = skel.to_rig_pose(tmem);
+		bool non_rest = skel.has_pose;
+
+		if (clip != null)
+		{
+			for (sz ji = 0; ji < n; ji++)
+			{
+				String jname = skel.joints[ji].name;
+				String jpath = string::tformat("%s/%s", nsk.name, jname);
+				SampledNodeTrs trs = clip.sample_node(jpath, anim_t, fallback_leaf: jname);
+				if (trs.has_rotation)
+				{
+					Vec4d qn = kmath::quat_norm({ (double)trs.rotation.x, (double)trs.rotation.y, (double)trs.rotation.z, (double)trs.rotation.w });
+					pose.rotations[ji] = { .v = { (float)qn.x, (float)qn.y, (float)qn.z, (float)qn.w } };
+					non_rest = true;
+				}
+				if (trs.has_translation)
+				{
+					pose.offsets[ji] = trs.translation;
+					non_rest = true;
+				}
+			}
+		}
+
+		Matrix4f[] palette = {};
+		if (try pal = rig::joint_palette(geom.allocator, &rskel, pose))
+		{
+			palette = pal;
+		}
+		sz entry_idx = geom.skin_palettes.len();
+		geom.skin_palettes.push({
+			.name = nsk.name,
+			.palette = palette,
+			.non_rest = non_rest && palette.len == n,
+		});
+		geom.skin_palette_map[nsk.name] = entry_idx;
+
+		if (!nsk.hidden)
+		{
+			Vec3f[] tails = rskel.tails(tmem);
+			Vec3f[] posed_pts = alloc::new_array(tmem, Vec3f, n);
+			for (sz ji = 0; ji < n; ji++)
+			{
+				Vec3f jpos = rskel.joints[ji];
+				posed_pts[ji] = (non_rest && palette.len == n) ? jpos.transform(palette[ji]) : jpos;
+				geom.joint_pts.push(posed_pts[ji]);
+			}
+			for (sz ji = 0; ji < n; ji++)
+			{
+				int p = rskel.parents[ji];
+				if (p >= 0 && (sz)p < n)
+				{
+					geom.bone_segs.push({ .a = posed_pts[(sz)p], .b = posed_pts[ji], .is_root = rskel.parents[(sz)p] < 0 });
+				}
+				else
+				{
+					Vec3f tail = (non_rest && palette.len == n) ? tails[ji].transform(palette[ji]) : tails[ji];
+					geom.bone_segs.push({ .a = posed_pts[ji], .b = tail, .is_root = true });
+				}
+			}
+		}
+	}
+}
+
 fn void append_trimesh_geometry(
 	RenderGeometry* geom,
 	TriMesh* tri,
@@ -614,17 +778,29 @@ fn void append_trimesh_geometry(
 	uint base_vert = (uint)geom.positions.len();
 	bool has_uvs = tri.uvs.len() == tri.positions.len();
 	bool has_tans = tri.tangents.len() == tri.positions.len();
+	bool has_skin = tri.has_skin();
+	SkinPaletteEntry* skin_pal = null;
+	if (has_skin)
+	{
+		if (try pidx = geom.skin_palette_map[tri.skin_skeleton])
+		{
+			SkinPaletteEntry* cand = geom.skin_palettes.get_ref(pidx);
+			if (cand.non_rest && cand.palette.len > 0) skin_pal = cand;
+		}
+	}
+
 	bool has_vcolors = tri.color_mode == TINT && tri.colors.len() == tri.positions.len() && tri.colors.len() > 0;
-	bool track_vcolors = has_vcolors || geom.colors.is_initialized();
+	bool track_vcolors = geom.weight_colors || has_vcolors || geom.colors.is_initialized();
 	if (track_vcolors)
 	{
 		if (!geom.colors.is_initialized())
 		{
 			geom.colors.init(geom.allocator, (sz)base_vert + tri.positions.len());
 		}
+		Vec4f fill = geom.weight_colors ? (Vec4f){ 0.45f, 0.45f, 0.45f, 1.0f } : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
 		while (geom.colors.len() < (sz)base_vert)
 		{
-			geom.colors.push({ 1.0f, 1.0f, 1.0f, 1.0f });
+			geom.colors.push(fill);
 		}
 	}
 
@@ -633,6 +809,34 @@ fn void append_trimesh_geometry(
 		Vec3f p = tri.positions[i] + pivot_f;
 		Vec3f n = tri.normals[i];
 		Vec4f tan = has_tans ? tri.tangents[i] : kmath::fallback_tangent_f(n);
+		if (skin_pal != null)
+		{
+			mesh::SkinInfluence inf = tri.skin[i];
+			Vec3f p_sum = { 0.0f, 0.0f, 0.0f };
+			Vec3f n_sum = { 0.0f, 0.0f, 0.0f };
+			Vec3f t_sum = { 0.0f, 0.0f, 0.0f };
+			float w_sum = 0.0f;
+			for (sz s = 0; s < 4; s++)
+			{
+				float w = inf.weights[s];
+				if (w <= 0.0f) continue;
+				sz j = (sz)inf.joints[s];
+				if (j >= skin_pal.palette.len) continue;
+				Matrix4f m = skin_pal.palette[j];
+				p_sum += p.transform(m) * w;
+				n_sum += (Vec3f){ m.m[0] * n.x + m.m[4] * n.y + m.m[8] * n.z, m.m[1] * n.x + m.m[5] * n.y + m.m[9] * n.z, m.m[2] * n.x + m.m[6] * n.y + m.m[10] * n.z } * w;
+				t_sum += (Vec3f){ m.m[0] * tan.x + m.m[4] * tan.y + m.m[8] * tan.z, m.m[1] * tan.x + m.m[5] * tan.y + m.m[9] * tan.z, m.m[2] * tan.x + m.m[6] * tan.y + m.m[10] * tan.z } * w;
+				w_sum += w;
+			}
+			if (w_sum > 0.0f)
+			{
+				p = p_sum;
+				Vec3f nn = kmath::vec3f_safe_norm(n_sum);
+				if (nn.dot(nn) > 0.5f) n = nn;
+				Vec3f nt = kmath::vec3f_safe_norm(t_sum);
+				tan = nt.dot(nt) > 0.5f ? (Vec4f){ nt.x, nt.y, nt.z, tan.w } : kmath::fallback_tangent_f(n);
+			}
+		}
 		if (has_xform)
 		{
 			p = kmath::vec3d_to_f(world_xform.mul_point(kmath::vec3f_to_d(p)));
@@ -660,7 +864,14 @@ fn void append_trimesh_geometry(
 		geom.tangents.push(tan);
 		if (track_vcolors)
 		{
-			geom.colors.push(has_vcolors ? tri.colors[i] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f });
+			if (geom.weight_colors)
+			{
+				geom.colors.push(has_skin ? skin_influence_color(tri.skin[i]) : (Vec4f){ 0.45f, 0.45f, 0.45f, 1.0f });
+			}
+			else
+			{
+				geom.colors.push(has_vcolors ? tri.colors[i] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f });
+			}
 		}
 		if (kmath::is_finite_vec3f(p))
 		{
@@ -1142,11 +1353,14 @@ fn RenderGeometry? build_render_geometry(
 	String part_name,
 	Allocator allocator,
 	AnimClip* clip = null,
-	float anim_t = 0.0f) @private
+	float anim_t = 0.0f,
+	bool weight_colors = false) @private
 {
 	RenderGeometry geom;
 	geom.init(allocator);
+	geom.weight_colors = weight_colors;
 	defer catch geom.free();
+	build_scene_skin_palettes(&geom, scene, clip, anim_t);
 
 	Mat4d ident = kmath::mat4d_identity();
 	if (baked != null)
@@ -3191,6 +3405,15 @@ fn Vec3f shade_fragment(
 				th = math::clamp(mat.thickness, 0.0f, 1.0f);
 			}
 			return { th, th, th };
+
+		case WEIGHTS:
+			Vec3f key_dir = kmath::vec3f_safe_norm({ 0.42f, 0.78f, 0.46f });
+			float lit = 0.38f + 0.62f * math::max(normal.dot(key_dir), 0.0f);
+			return {
+				math::clamp(tint.x * lit, 0.0f, 1.0f),
+				math::clamp(tint.y * lit, 0.0f, 1.0f),
+				math::clamp(tint.z * lit, 0.0f, 1.0f),
+			};
 	}
 }
 
@@ -4049,6 +4272,86 @@ fn void render_viewport(
 			}
 		}
 	}
+
+	if ((opts.show_skeleton || channel == WEIGHTS) && (geom.bone_segs.len() > 0 || geom.joint_pts.len() > 0))
+	{
+		draw_skeleton_overlay(fb, vp, &cam, geom, near_clip_z);
+	}
+}
+
+fn void draw_xray_line(Framebuffer* fb, Viewport vp, double x0, double y0, double x1, double y1, Vec3f rgb) @private
+{
+	double t0;
+	double t1;
+	if (!clip_line_viewport(x0, y0, x1, y1, vp, &t0, &t1)) return;
+	double sx0 = x0 + (x1 - x0) * t0;
+	double sy0 = y0 + (y1 - y0) * t0;
+	double sx1 = x0 + (x1 - x0) * t1;
+	double sy1 = y0 + (y1 - y0) * t1;
+	double dx = sx1 - sx0;
+	double dy = sy1 - sy0;
+	int steps = (int)math::ceil(math::max(math::abs(dx), math::abs(dy)));
+	if (steps <= 0) steps = 1;
+	for (int s = 0; s <= steps; s++)
+	{
+		double f = (double)s / (double)steps;
+		int px = (int)math::floor(sx0 + dx * f);
+		int py = (int)math::floor(sy0 + dy * f);
+		if (px < (int)vp.x || px >= (int)(vp.x + vp.w) || py < (int)vp.y || py >= (int)(vp.y + vp.h)) continue;
+		sz idx = (sz)py * (sz)fb.width + (sz)px;
+		fb.colors[idx] = rgb;
+	}
+}
+
+fn void draw_skeleton_overlay(Framebuffer* fb, Viewport vp, Camera* cam, RenderGeometry* geom, float near_clip_z) @private
+{
+	Vec3f bone_col = { 0.15f, 0.95f, 1.0f };
+	Vec3f root_col = { 1.0f, 0.85f, 0.25f };
+	Vec3f joint_col = { 1.0f, 0.35f, 0.10f };
+
+	foreach (seg : geom.bone_segs)
+	{
+		float za = (seg.a - cam.eye).dot(cam.forward);
+		float zb = (seg.b - cam.eye).dot(cam.forward);
+		if (za <= near_clip_z && zb <= near_clip_z) continue;
+		Vec3f pa = seg.a;
+		Vec3f pb = seg.b;
+		if (za <= near_clip_z)
+		{
+			float f = (near_clip_z - za) / (zb - za);
+			pa = seg.a + (seg.b - seg.a) * f;
+		}
+		else if (zb <= near_clip_z)
+		{
+			float f = (near_clip_z - zb) / (za - zb);
+			pb = seg.b + (seg.a - seg.b) * f;
+		}
+		ProjectedVert pva = project_vertex(cam, vp, pa, { 0, 1, 0 }, { 0, 0 }, { 1, 0, 0, 1 });
+		ProjectedVert pvb = project_vertex(cam, vp, pb, { 0, 1, 0 }, { 0, 0 }, { 1, 0, 0, 1 });
+		Vec3f col = seg.is_root ? root_col : bone_col;
+		draw_xray_line(fb, vp, pva.sx, pva.sy, pvb.sx, pvb.sy, col);
+	}
+
+	foreach (jp : geom.joint_pts)
+	{
+		float zj = (jp - cam.eye).dot(cam.forward);
+		if (zj <= near_clip_z) continue;
+		ProjectedVert pv = project_vertex(cam, vp, jp, { 0, 1, 0 }, { 0, 0 }, { 1, 0, 0, 1 });
+		int cx = (int)math::floor(pv.sx);
+		int cy = (int)math::floor(pv.sy);
+		for (int dy = -2; dy <= 2; dy++)
+		{
+			for (int dx = -2; dx <= 2; dx++)
+			{
+				if (math::abs(dx) + math::abs(dy) > 2) continue;
+				int px = cx + dx;
+				int py = cy + dy;
+				if (px < (int)vp.x || px >= (int)(vp.x + vp.w) || py < (int)vp.y || py >= (int)(vp.y + vp.h)) continue;
+				sz idx = (sz)py * (sz)fb.width + (sz)px;
+				fb.colors[idx] = (dx == 0 && dy == 0) ? (Vec3f){ 1.0f, 1.0f, 1.0f } : joint_col;
+			}
+		}
+	}
 }
 
 fn void draw_grid_dividers(Framebuffer* fb, uint[] div_x, uint[] div_y) @private
@@ -4626,7 +4929,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 					: (dur * (float)fi) / (float)(frames - 1u);
 			}
 			frame_times[fi] = t_f;
-			frame_geoms[fi] = build_render_geometry(scene, opts.baked, opts.part_name, mem, clip, t_f)!;
+			frame_geoms[fi] = build_render_geometry(scene, opts.baked, opts.part_name, mem, clip, t_f, opts.channel == WEIGHTS)!;
 			built_frames++;
 			union_bounds.merge(frame_geoms[fi].bounds);
 		}
@@ -4685,7 +4988,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 		bool eval_anim = opts.has_anim_time && clip != null;
 		float eval_t = eval_anim ? (float)opts.anim_time : 0.0f;
 		RenderGeometry geom = build_render_geometry(
-			scene, opts.baked, opts.part_name, mem, eval_anim ? clip : null, eval_t)!;
+			scene, opts.baked, opts.part_name, mem, eval_anim ? clip : null, eval_t, opts.channel == WEIGHTS)!;
 		defer geom.free();
 
 		sample_frame_materials(

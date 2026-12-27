@@ -1704,6 +1704,10 @@ fn void build_part_lods(
 				dec.free();
 			}
 		}
+		if (work_mesh.has_skin())
+		{
+			(void)mesh::op_transfer_weights(&cur_poly, work_mesh);
+		}
 		mesh::TriMesh lod_tri = cur_poly.triangulate(allocator);
 		if (with_tangents) mesh::compute_tangents(&lod_tri);
 		out_lods.push(lod_tri);

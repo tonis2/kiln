@@ -2087,9 +2087,26 @@ fn Value? EvalCtx.apply_anim_binding(&self, Program* prog, Expr e, Value* target
 	mesh::AnimSpace space_override = RELATIVE;
 	bool has_loop = false;
 	bool loop_override = true;
+	String joint_name = "";
 
 	String[*] pos_names = { "anim", "clip", "phase", "speed", "delay" };
 	sz pos = 0;
+
+	if (target.kind == SKELETON)
+	{
+		if (rest.len > 0 && rest[0].name.len == 0)
+		{
+			Value jv = self.eval_expr(prog, rest[0].value)!;
+			defer jv.free();
+			if (jv.kind != STRING || jv.str.len == 0)
+			{
+				self.set_error(rest[0].line, rest[0].col, "anim() on a skeleton requires a joint name string");
+				return EVAL_ERROR~;
+			}
+			joint_name = jv.str.tcopy();
+			rest = rest[1..];
+		}
+	}
 
 	foreach (arg : rest)
 	{
@@ -2107,6 +2124,13 @@ fn Value? EvalCtx.apply_anim_binding(&self, Program* prog, Expr e, Value* target
 				defer v.free();
 				switch (key)
 				{
+					case "joint":
+						if (v.kind != STRING || v.str.len == 0)
+						{
+							self.set_error(arg.line, arg.col, "anim() joint must be a non-empty string");
+							return EVAL_ERROR~;
+						}
+						joint_name = v.str.tcopy();
 					case "anim": case "def": case "anim_def":
 						if (v.kind != ANIM_DEF || v.anim_def == null)
 						{
@@ -2172,8 +2196,22 @@ fn Value? EvalCtx.apply_anim_binding(&self, Program* prog, Expr e, Value* target
 	bool has_node = def.has_node_tracks();
 	bool has_mat = def.has_material_tracks();
 	if (target.kind == MESH || target.kind == GROUP || target.kind == INSTANCES
-		|| target.kind == LIGHT || target.kind == CAMERA || target.kind == SOCKET)
+		|| target.kind == LIGHT || target.kind == CAMERA || target.kind == SOCKET
+		|| target.kind == SKELETON)
 	{
+		if (target.kind == SKELETON)
+		{
+			if (joint_name.len == 0)
+			{
+				self.set_error(e.line, e.col, "anim() on a skeleton requires a joint name (e.g. skel | anim('forearm_L', sway(...)))");
+				return EVAL_ERROR~;
+			}
+			if (!@ok(target.skeleton.find_joint(joint_name)))
+			{
+				self.set_errorf(e.line, e.col, "anim() unknown joint '%s'", joint_name);
+				return EVAL_ERROR~;
+			}
+		}
 		if (!has_node)
 		{
 			self.set_error(e.line, e.col, "anim(): animation has only material tracks and cannot be attached to a scene node (attach it to a material instead)");
@@ -2270,6 +2308,13 @@ fn Value? EvalCtx.apply_anim_binding(&self, Program* prog, Expr e, Value* target
 		case SOCKET:
 			target.socket.add_anim(binding);
 			binding = {};
+		case SKELETON:
+			if (catch err = target.skeleton.add_joint_anim(joint_name, binding))
+			{
+				self.set_errorf(e.line, e.col, "anim() unknown joint '%s'", joint_name);
+				return EVAL_ERROR~;
+			}
+			binding = {};
 		case MATERIAL:
 			if (target.mat.name.len > 0 && @ok(self.ev.scene.find_material(target.mat.name)))
 			{
@@ -2300,9 +2345,10 @@ fn Value? EvalCtx.eval_anim_attach(&self, Program* prog, Expr e, CallArg[] args,
 	if (piped != null)
 	{
 		if (piped.kind != MESH && piped.kind != GROUP && piped.kind != MATERIAL && piped.kind != INSTANCES
-			&& piped.kind != LIGHT && piped.kind != CAMERA && piped.kind != SOCKET)
+			&& piped.kind != LIGHT && piped.kind != CAMERA && piped.kind != SOCKET
+			&& piped.kind != SKELETON)
 		{
-			self.set_error(e.line, e.col, "anim() piped target must be a mesh, group, instance set, light, camera, socket, or material");
+			self.set_error(e.line, e.col, "anim() piped target must be a mesh, group, instance set, light, camera, socket, skeleton, or material");
 			return EVAL_ERROR~;
 		}
 		Value target = *piped;
@@ -2318,16 +2364,17 @@ fn Value? EvalCtx.eval_anim_attach(&self, Program* prog, Expr e, CallArg[] args,
 	}
 	if (args[0].name.len > 0 && args[0].name != "target")
 	{
-		self.set_error(args[0].line, args[0].col, "anim() first argument must be the target (mesh, group, instance set, or material)");
+		self.set_error(args[0].line, args[0].col, "anim() first argument must be the target (mesh, group, instance set, skeleton, or material)");
 		return EVAL_ERROR~;
 	}
 
 	Value target = self.eval_expr(prog, args[0].value)!;
 	defer target.free();
 	if (target.kind != MESH && target.kind != GROUP && target.kind != MATERIAL && target.kind != INSTANCES
-		&& target.kind != LIGHT && target.kind != CAMERA && target.kind != SOCKET)
+		&& target.kind != LIGHT && target.kind != CAMERA && target.kind != SOCKET
+		&& target.kind != SKELETON)
 	{
-		self.set_error(args[0].line, args[0].col, "anim() target must be a mesh, group, instance set, light, camera, socket, or material");
+		self.set_error(args[0].line, args[0].col, "anim() target must be a mesh, group, instance set, light, camera, socket, skeleton, or material");
 		return EVAL_ERROR~;
 	}
 	return self.apply_anim_binding(prog, e, &target, args[1..]);
@@ -2353,6 +2400,8 @@ fn void value_adopt_implicit_clip(Value* v, String clip_name) @local
 			if (v.camera != null) v.camera.adopt_implicit_clip(clip_name);
 		case SOCKET:
 			if (v.socket != null) v.socket.adopt_implicit_clip(clip_name);
+		case SKELETON:
+			if (v.skeleton != null) v.skeleton.adopt_implicit_clip(clip_name);
 		case MATERIAL:
 			if (v.pending_mat_anims != null)
 			{

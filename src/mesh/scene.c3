@@ -1738,6 +1738,8 @@ struct Scene
 	HashMap {String, sz} camera_map;        // camera name -> index in `cameras`
 	List {SceneNamedSocket} sockets;        // insertion-ordered root attachment sockets
 	HashMap {String, sz} socket_map;        // socket name -> index in `sockets`
+	List {SceneNamedSkeleton} skeletons;    // insertion-ordered named articulated skeletons
+	HashMap {String, sz} skeleton_map;      // skeleton name -> index in `skeletons`
 	List {AnimClip} animations;             // insertion-ordered animation clips
 	List {MatAnimEntry} mat_anims;          // declarative material animation bindings
 	List {SceneClipConfig} clip_configs;    // explicit per-clip duration/loop overrides
@@ -1812,6 +1814,8 @@ fn void Scene.init(&self, Allocator allocator)
 	self.camera_map.init(allocator);
 	self.sockets.init(allocator);
 	self.socket_map.init(allocator);
+	self.skeletons.init(allocator);
+	self.skeleton_map.init(allocator);
 	self.animations.init(allocator);
 	self.mat_anims.init(allocator, 0);
 	self.clip_configs.init(allocator, 0);
@@ -1880,6 +1884,14 @@ fn void Scene.free(&self)
 	self.sockets.free();
 	self.socket_map.free();
 
+	foreach (&nsk : self.skeletons)
+	{
+		alloc::free(self.allocator, nsk.name);
+		nsk.skeleton.free();
+	}
+	self.skeletons.free();
+	self.skeleton_map.free();
+
 	foreach (&pr : self.prototypes)
 	{
 		if (pr.name.len > 0) alloc::free(self.allocator, pr.name);
@@ -1941,6 +1953,8 @@ fn Scene Scene.clone(&self, Allocator allocator)
 	copy.camera_map.init(allocator);
 	copy.sockets.init(allocator, self.sockets.len());
 	copy.socket_map.init(allocator);
+	copy.skeletons.init(allocator, self.skeletons.len());
+	copy.skeleton_map.init(allocator);
 	copy.animations.init(allocator, self.animations.len());
 	copy.mat_anims.init(allocator, self.mat_anims.len());
 	copy.clip_configs.init(allocator, self.clip_configs.len());
@@ -2061,6 +2075,17 @@ fn Scene Scene.clone(&self, Allocator allocator)
 		};
 		copy.sockets.push(dns);
 		copy.socket_map[dns.name] = i;
+	}
+
+	foreach (i, &nsk : self.skeletons)
+	{
+		SceneNamedSkeleton dnsk = {
+			.name = nsk.name.copy(allocator),
+			.skeleton = nsk.skeleton.clone(allocator),
+			.hidden = nsk.hidden,
+		};
+		copy.skeletons.push(dnsk);
+		copy.skeleton_map[dnsk.name] = i;
 	}
 
 	foreach (&a : self.animations)
@@ -3511,6 +3536,79 @@ fn bool Scene.remove_socket(&self, String name)
 	return true;
 }
 
+<*
+ Insert or replace a named skeleton, moving ownership into `self`.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Skeleton name (copied)"
+ @param skel : "Owned skeleton moved into the scene"
+ @param hidden : "Mark skeleton hidden from standalone export/overlay"
+ @require self.allocator != null : "Scene not initialized"
+ @require name.len > 0 : "Skeleton name cannot be empty"
+*>
+fn void Scene.set_skeleton(&self, String name, SceneSkeleton skel, bool hidden = false)
+{
+	String owned = name.copy(self.allocator);
+	SceneSkeleton stored = skel;
+	if (skel.allocator != self.allocator)
+	{
+		stored = skel.clone(self.allocator);
+		skel.free();
+	}
+	stored.set_name(owned);
+	if (try idx = self.skeleton_map[owned])
+	{
+		self.skeletons[idx].skeleton.free();
+		self.skeletons[idx].skeleton = stored;
+		self.skeletons[idx].hidden = hidden;
+		alloc::free(self.allocator, owned);
+		return;
+	}
+	sz idx = self.skeletons.len();
+	self.skeletons.push({ .name = owned, .skeleton = stored, .hidden = hidden });
+	self.skeleton_map[owned] = idx;
+}
+
+<*
+ Look up a named skeleton, returning a borrowed pointer invalid after scene mutations.
+
+ @param [&inout] self : "Scene to search"
+ @param name : "Skeleton name"
+
+ @return "Borrowed pointer to the named skeleton"
+ @return? SKELETON_NOT_FOUND
+*>
+fn SceneNamedSkeleton*? Scene.find_skeleton(&self, String name)
+{
+	sz idx = self.skeleton_map[name] ?? SKELETON_NOT_FOUND~!;
+	return self.skeletons.get_ref(idx);
+}
+
+<*
+ Remove and free a named skeleton, preserving insertion order of remaining skeletons.
+
+ @param [&inout] self : "Target scene"
+ @param name : "Skeleton name to delete"
+
+ @return "True if the skeleton existed and was removed"
+*>
+fn bool Scene.remove_skeleton(&self, String name)
+{
+	sz? idx = self.skeleton_map[name];
+	if (catch idx) return false;
+
+	(void)self.skeleton_map.remove(name);
+	alloc::free(self.allocator, self.skeletons[idx].name);
+	self.skeletons[idx].skeleton.free();
+	self.skeletons.remove_at(idx);
+
+	for (sz i = idx; i < self.skeletons.len(); i++)
+	{
+		self.skeleton_map[self.skeletons[i].name] = i;
+	}
+	return true;
+}
+
 fn WorldCameraPose world_camera_pose_from_matrix(Mat4d world_mat, float fov_deg) @local
 {
 	Vec3d pos = world_mat.mul_point({ 0.0, 0.0, 0.0 });
@@ -3634,6 +3732,11 @@ fn bool Scene.set_hidden(&self, String name, bool hidden)
 	if (try idx = self.socket_map[name])
 	{
 		self.sockets[idx].hidden = hidden;
+		return true;
+	}
+	if (try idx = self.skeleton_map[name])
+	{
+		self.skeletons[idx].hidden = hidden;
 		return true;
 	}
 	return false;
@@ -3851,6 +3954,10 @@ fn void Scene.adopt_implicit_clip(&self, String clip_name)
 	{
 		ns.socket.adopt_implicit_clip(clip_name);
 	}
+	foreach (&nsk : self.skeletons)
+	{
+		nsk.skeleton.adopt_implicit_clip(clip_name);
+	}
 	foreach (&ma : self.mat_anims)
 	{
 		ma.binding.adopt_implicit_clip(clip_name);
@@ -3890,6 +3997,10 @@ fn bool Scene.has_any_bindings(&self)
 	foreach (&ns : self.sockets)
 	{
 		if (ns.socket.has_animations()) return true;
+	}
+	foreach (&nsk : self.skeletons)
+	{
+		if (nsk.skeleton.has_animations()) return true;
 	}
 	return false;
 }
@@ -3992,6 +4103,13 @@ fn bool Scene.has_node_animation_at(&self, String node_path, String leaf_name)
 		if (try gidx = self.group_map[root])
 		{
 			return scene_group_node_has_binding(&self.groups[gidx].group, rest);
+		}
+		if (try sidx = self.skeleton_map[root])
+		{
+			if (try jidx = self.skeletons[sidx].skeleton.find_joint(rest))
+			{
+				return self.skeletons[sidx].skeleton.joints[jidx].anims.len() > 0;
+			}
 		}
 	}
 	return false;
@@ -4415,6 +4533,23 @@ fn void Scene.materialize_animations(
 				self, b, ns.name, true, null,
 				ns.socket.translation, ns.socket.rotation, ns.socket.scale,
 				&clips, warnings_out, fb_lookup, fb_ctx);
+		}
+	}
+
+	foreach (&nsk : self.skeletons)
+	{
+		foreach (&j : nsk.skeleton.joints)
+		{
+			if (j.anims.len() == 0) continue;
+			String joint_path = string::tformat("%s/%s", nsk.name, j.name);
+			foreach (&b : j.anims)
+			{
+				// Keep joint channels in model-axis pose space; glTF export transforms them into bone-local frame.
+				scene_materialize_binding(
+					self, b, joint_path, true, null,
+					{ 0.0, 0.0, 0.0 }, ident_rot, ident_scale,
+					&clips, warnings_out, fb_lookup, fb_ctx);
+			}
 		}
 	}
 

@@ -31,6 +31,9 @@ import image::png;
 import kiln::kmath;
 import kiln::mesh;
 import kiln::tex;
+import rig;
+
+alias TriMesh @private = mesh::TriMesh;
 
 <* Export failure excuses. *>
 excuse EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_WRITE_FAILED, EXPORT_INVALID_ARGS;
@@ -128,6 +131,8 @@ struct GlbExportStats
 	sz lights;           // KHR_lights_punctual light nodes emitted
 	sz cameras;          // glTF perspective camera nodes emitted
 	sz sockets;          // empty attachment socket nodes emitted
+	sz skins;            // glTF skin definitions emitted
+	sz joints;           // glTF skeleton joint nodes emitted
 	sz animations;       // glTF animation clips emitted
 	sz bytes;            // `.glb` file size written to disk in bytes
 }
@@ -357,6 +362,34 @@ fn void EmittedProto.free(&self, Allocator allocator)
 	*self = {};
 }
 
+struct JointNodeRef @private
+{
+	sz skel_idx;
+	sz joint_idx;
+}
+
+struct EmittedSkeleton @private
+{
+	String name;              // owned by `GlbExportCtx.allocator`
+	uint skin_idx;
+	List {uint} joint_nodes;
+	List {uint} root_nodes;
+	Quaternionf[] rest_rots;  // owned by `GlbExportCtx.allocator`
+	Vec3[] local_rest_deltas; // owned by `GlbExportCtx.allocator`
+	int[] parents;            // owned by `GlbExportCtx.allocator`
+}
+
+fn void EmittedSkeleton.free(&self, Allocator allocator)
+{
+	if (self.name.len > 0) alloc::free(allocator, self.name);
+	self.joint_nodes.free();
+	self.root_nodes.free();
+	if (self.rest_rots.len > 0) alloc::free(allocator, self.rest_rots);
+	if (self.local_rest_deltas.len > 0) alloc::free(allocator, self.local_rest_deltas);
+	if (self.parents.len > 0) alloc::free(allocator, self.parents);
+	*self = {};
+}
+
 struct GlbExportCtx @private
 {
 	Allocator allocator;
@@ -372,6 +405,9 @@ struct GlbExportCtx @private
 	FlatBatchCache flat_batch;
 	GlbExportTracker tracker;
 	EmittedProto[] proto_cache;
+	List {EmittedSkeleton} emitted_skeletons;
+	HashMap {String, sz} skeleton_cache;
+	HashMap {uint, JointNodeRef} joint_node_map;
 	GlbExportStats stats;
 }
 
@@ -415,6 +451,9 @@ fn void GlbExportCtx.init(
 	self.dedup.init(allocator);
 	self.flat_batch.init();
 	self.tracker.init(allocator, mat_count);
+	self.emitted_skeletons.init(allocator);
+	self.skeleton_cache.init(allocator);
+	self.joint_node_map.init(allocator);
 }
 
 fn void GlbExportCtx.free(&self)
@@ -425,10 +464,83 @@ fn void GlbExportCtx.free(&self)
 		if (self.shared_mat_remap.len > 0) alloc::free(self.allocator, self.shared_mat_remap);
 		foreach (&ep : self.proto_cache) ep.free(self.allocator);
 		if (self.proto_cache.len > 0) alloc::free(self.allocator, self.proto_cache);
+		foreach (&es : self.emitted_skeletons) es.free(self.allocator);
+		self.emitted_skeletons.free();
+		self.skeleton_cache.free();
+		self.joint_node_map.free();
 		self.dedup.free();
 		self.tracker.free();
 	}
 	*self = {};
+}
+
+fn EmittedSkeleton*? ensure_emitted_skeleton(GlbExportCtx* ctx, String skel_name) @private => @pool()
+{
+	if (skel_name.len == 0) return mesh::SKELETON_NOT_FOUND~;
+	if (try cached = ctx.skeleton_cache[skel_name])
+	{
+		return ctx.emitted_skeletons.get_ref(cached);
+	}
+
+	mesh::SceneNamedSkeleton* ns = ctx.scene.find_skeleton(skel_name)!;
+	mesh::SceneSkeleton* skel = &ns.skeleton;
+	sz count = skel.joints.len();
+	if (count == 0) return mesh::INVALID_SKELETON~;
+
+	gltf::Bone[] bones = skel.build_gltf_bones(tmem);
+	Quaternionf[] rest_rots = gltf::bone_rotations(ctx.allocator, bones);
+	Vec3[] local_deltas = alloc::new_array(ctx.allocator, Vec3, count);
+	int[] parents = alloc::new_array(ctx.allocator, int, count);
+
+	for (sz i = 0; i < count; i++)
+	{
+		int p = skel.joints[i].parent;
+		parents[i] = p;
+		Vec3 pos = bones[i].position;
+		local_deltas[i] = p >= 0 ? pos - bones[(sz)p].position : pos;
+	}
+
+	EmittedSkeleton es = {
+		.name = ns.name.copy(ctx.allocator),
+		.rest_rots = rest_rots,
+		.local_rest_deltas = local_deltas,
+		.parents = parents,
+	};
+	es.joint_nodes.init(ctx.allocator, count);
+	es.root_nodes.init(ctx.allocator, 2);
+
+	uint ibm_acc = ctx.builder.add_skeleton(bones, &es.joint_nodes, &es.root_nodes);
+	foreach (r : es.root_nodes) ctx.builder.add_root(r);
+	int root_skel = es.root_nodes.len() == 1 ? (int)es.root_nodes[0] : -1;
+	es.skin_idx = ctx.builder.add_skin(ns.name, es.joint_nodes.array_view(), inverse_bind: (int)ibm_acc, skeleton: root_skel);
+
+	sz skel_idx = ctx.emitted_skeletons.len();
+	ctx.emitted_skeletons.push(es);
+	EmittedSkeleton* stored = ctx.emitted_skeletons.get_ref(skel_idx);
+	ctx.skeleton_cache[stored.name] = skel_idx;
+
+	for (sz ji = 0; ji < count; ji++)
+	{
+		uint node_idx = stored.joint_nodes[ji];
+		String jname = skel.joints[ji].name;
+		String jpath = string::tformat("%s/%s", ns.name, jname);
+		ctx.tracker.record_node(jpath, jname, node_idx, false);
+		ctx.joint_node_map[node_idx] = { .skel_idx = skel_idx, .joint_idx = ji };
+	}
+
+	if (skel.has_constrained_limits())
+	{
+		rig::Skeleton rskel = skel.to_rig_skeleton(tmem);
+		rig::JointLimitSpec[] specs = skel.to_limit_specs(tmem);
+		String[] names = alloc::new_array(tmem, String, count);
+		foreach (i, &j : skel.joints) names[i] = j.name;
+		(void)rig::write_limits_gltf(tmem, ctx.builder, &rskel, names, specs, stored.joint_nodes.array_view(), stored.rest_rots);
+	}
+
+	ctx.stats.skins++;
+	ctx.stats.joints += count;
+	ctx.stats.nodes += count;
+	return stored;
 }
 
 fn bool instance_has_node_binding(mesh::SceneInstanceSet* inst) @private
@@ -1944,6 +2056,7 @@ fn void emit_batched_flat_primitive(
 	sz[] ordered_tris,
 	bool[] is_batchable,
 	bool has_uvs,
+	bool emit_skin,
 	uint[] remap,
 	uint[] seen,
 	QuantizeTransform qt
@@ -1964,6 +2077,8 @@ fn void emit_batched_flat_primitive(
 	if (has_uvs) raw_uv.tinit();
 	List {Vec4} raw_col;
 	raw_col.tinit();
+	List {mesh::SkinInfluence} raw_skin;
+	if (emit_skin) raw_skin.tinit();
 	List {uint} raw_idx;
 	raw_idx.tinit(total_tris * 3);
 
@@ -2015,6 +2130,7 @@ fn void emit_batched_flat_primitive(
 					raw_norm.push(tri.normals[src]);
 					if (has_uvs) raw_uv.push(tri.uvs[src]);
 					raw_col.push(lin_color);
+					if (emit_skin) raw_skin.push(tri.skin[src]);
 				}
 				raw_idx.push(dst);
 			}
@@ -2036,6 +2152,13 @@ fn void emit_batched_flat_primitive(
 	if (has_uvs) prim_uv.tinit(raw_vert_count);
 	List {Vec4} prim_col;
 	prim_col.tinit(raw_vert_count);
+	List {ushort} prim_joints;
+	List {float} prim_weights;
+	if (emit_skin)
+	{
+		prim_joints.tinit(raw_vert_count * 4);
+		prim_weights.tinit(raw_vert_count * 4);
+	}
 	List {uint} prim_idx;
 	prim_idx.tinit(raw_idx.len());
 
@@ -2057,6 +2180,15 @@ fn void emit_batched_flat_primitive(
 			prim_norm.push(raw_norm[v]);
 			if (has_uvs) prim_uv.push(raw_uv[v]);
 			prim_col.push(raw_col[v]);
+			if (emit_skin)
+			{
+				mesh::SkinInfluence inf = raw_skin[v];
+				for (sz s = 0; s < 4; s++)
+				{
+					prim_joints.push(inf.joints[s]);
+					prim_weights.push(inf.weights[s]);
+				}
+			}
 		}
 		prim_idx.push(dst);
 	}
@@ -2066,7 +2198,7 @@ fn void emit_batched_flat_primitive(
 		: (float)(tri_rgh_sum / (double)total_tris);
 	uint gltf_mat = ctx.flat_batch.resolve(ctx.builder, avg_roughness, &ctx.stats);
 
-	WriteAttribute[4] attrs;
+	WriteAttribute[6] attrs;
 	sz attr_count = append_base_prim_attrs(
 		ctx.builder,
 		attrs[..],
@@ -2076,6 +2208,11 @@ fn void emit_batched_flat_primitive(
 		qt
 	);
 	attrs[attr_count++] = { .name = "COLOR_0", .accessor = add_vertex_colors(ctx.builder, prim_col.array_view()) };
+	if (emit_skin)
+	{
+		attrs[attr_count++] = { .name = "JOINTS_0", .accessor = ctx.builder.add_joints(prim_joints.array_view()) };
+		attrs[attr_count++] = { .name = "WEIGHTS_0", .accessor = ctx.builder.add_weights(prim_weights.array_view()) };
+	}
 
 	uint idx_acc = ctx.builder.add_indices(prim_idx.array_view());
 	ctx.builder.add_primitive(gltf_mesh, attrs[0:attr_count], indices: (int)idx_acc, material: (int)gltf_mat);
@@ -2095,6 +2232,7 @@ fn void emit_primitive_bucket(
 	bool has_uvs,
 	bool has_tangents,
 	bool has_colors,
+	bool emit_skin,
 	uint[] remap,
 	uint[] seen,
 	uint tag,
@@ -2111,6 +2249,13 @@ fn void emit_primitive_bucket(
 	if (has_tangents) prim_tan.tinit();
 	List {Vec4} prim_col;
 	if (has_colors) prim_col.tinit();
+	List {ushort} prim_joints;
+	List {float} prim_weights;
+	if (emit_skin)
+	{
+		prim_joints.tinit();
+		prim_weights.tinit();
+	}
 	List {uint} prim_idx;
 	prim_idx.tinit(bucket_tris.len * 3);
 
@@ -2138,11 +2283,20 @@ fn void emit_primitive_bucket(
 			if (has_uvs) prim_uv.push(tri.uvs[src]);
 			if (has_tangents) prim_tan.push(tri.tangents[src]);
 			if (has_colors) prim_col.push(tri.colors[src]);
+			if (emit_skin)
+			{
+				mesh::SkinInfluence inf = tri.skin[src];
+				for (sz s = 0; s < 4; s++)
+				{
+					prim_joints.push(inf.joints[s]);
+					prim_weights.push(inf.weights[s]);
+				}
+			}
 		}
 		prim_idx.push(dst);
 	}
 
-	WriteAttribute[5] attrs;
+	WriteAttribute[7] attrs;
 	sz attr_count = append_base_prim_attrs(
 		ctx.builder,
 		attrs[..],
@@ -2161,6 +2315,11 @@ fn void emit_primitive_bucket(
 	if (has_colors)
 	{
 		attrs[attr_count++] = { .name = "COLOR_0", .accessor = add_vertex_colors(ctx.builder, prim_col.array_view()) };
+	}
+	if (emit_skin)
+	{
+		attrs[attr_count++] = { .name = "JOINTS_0", .accessor = ctx.builder.add_joints(prim_joints.array_view()) };
+		attrs[attr_count++] = { .name = "WEIGHTS_0", .accessor = ctx.builder.add_weights(prim_weights.array_view()) };
 	}
 
 	uint idx_acc = ctx.builder.add_indices(prim_idx.array_view());
@@ -2222,7 +2381,8 @@ fn sz? emit_tri_primitives(
 	tex::BakedPart* baked_part,
 	bool multi_part,
 	QuantizeTransform qt,
-	int[] baked_mat_remap = {}
+	int[] baked_mat_remap = {},
+	bool emit_skin = false
 ) @private => @pool()
 {
 	sz vert_count = tri.positions.len();
@@ -2333,6 +2493,7 @@ fn sz? emit_tri_primitives(
 					ordered_tris,
 					is_batchable,
 					has_uvs,
+					emit_skin,
 					remap,
 					seen,
 					qt
@@ -2355,6 +2516,7 @@ fn sz? emit_tri_primitives(
 			has_uvs,
 			has_tangents,
 			prim_has_colors,
+			emit_skin,
 			remap,
 			seen,
 			(uint)(b + 1),
@@ -2572,7 +2734,27 @@ fn bool? emit_tri_mesh(
 	sz tri_count = math::min(tri.tri_materials.len(), tri.indices.len() / 3);
 	if (vert_count == 0 || tri_count == 0) return false;
 
-	QuantizeTransform qt = ctx.opts.quantize ? compute_tri_quantize_transform(tri, { 0, 0, 0 }) : (QuantizeTransform){};
+	int skin_idx = -1;
+	bool emit_skin = false;
+	if (tri.has_skin())
+	{
+		if (try es = ensure_emitted_skeleton(ctx, tri.skin_skeleton))
+		{
+			skin_idx = (int)es.skin_idx;
+			emit_skin = true;
+		}
+		else
+		{
+			push_export_warning(
+				ctx,
+				string::tformat("mesh '%s' references missing skeleton '%s'; exporting unskinned", name, tri.skin_skeleton)
+			);
+		}
+	}
+
+	// glTF 2.0 ignores TRS on skinned mesh nodes, so keep vertices in bind-pose model space without quantization.
+	QuantizeTransform qt = (ctx.opts.quantize && !emit_skin) ? compute_tri_quantize_transform(tri, { 0, 0, 0 }) : (QuantizeTransform){};
+	Vec3 pos_offset = emit_skin ? translation : (Vec3){ 0, 0, 0 };
 
 	GltfBuilder* builder = ctx.builder;
 	uint gltf_mesh = builder.add_mesh(name);
@@ -2580,16 +2762,22 @@ fn bool? emit_tri_mesh(
 		ctx,
 		gltf_mesh,
 		tri,
-		{ 0, 0, 0 },
+		pos_offset,
 		baked_part,
 		multi_part,
 		qt,
-		baked_mat_remap: baked_mat_remap
+		baked_mat_remap: baked_mat_remap,
+		emit_skin: emit_skin
 	)!;
 	if (emitted == 0) return false;
 
 	uint node;
-	if (qt.enabled && (collider_mode != NONE || has_external_colliders || preserve_node_trs))
+	if (emit_skin)
+	{
+		node = builder.add_node(name, mesh: (int)gltf_mesh, skin: skin_idx);
+		builder.add_root(node);
+	}
+	else if (qt.enabled && (collider_mode != NONE || has_external_colliders || preserve_node_trs))
 	{
 		// Keep the root node unscaled/unshifted so colliders and TRS animations stay in meters.
 		node = builder.add_node(name, mesh: -1, translation: translation);
@@ -2619,13 +2807,16 @@ fn bool? emit_tri_mesh(
 		node = builder.add_node(name, mesh: (int)gltf_mesh, translation: translation);
 	}
 
-	if (parent_node >= 0)
+	if (!emit_skin)
 	{
-		builder.add_child((uint)parent_node, node);
-	}
-	else
-	{
-		builder.add_root(node);
+		if (parent_node >= 0)
+		{
+			builder.add_child((uint)parent_node, node);
+		}
+		else
+		{
+			builder.add_root(node);
+		}
 	}
 	apply_node_extras(builder, node, extras);
 	if (out_node != null) *out_node = node;
@@ -2838,6 +3029,10 @@ fn void emit_unbaked_lods(
 	for (uint level = 1; level < ctx.opts.lods; level++)
 	{
 		decimate_lod_step(&cur_poly, dec_opts);
+		if (work_mesh.has_skin())
+		{
+			(void)mesh::op_transfer_weights(&cur_poly, work_mesh);
+		}
 
 		@pool()
 		{
@@ -2910,7 +3105,8 @@ fn bool has_non_empty_export(GlbExportCtx* ctx) @private @inline
 			|| ctx.stats.colliders > 0
 			|| ctx.stats.lights > 0
 			|| ctx.stats.cameras > 0
-			|| ctx.stats.sockets > 0);
+			|| ctx.stats.sockets > 0
+			|| ctx.stats.skins > 0);
 }
 
 fn gltf::LightType gltf_light_type(mesh::LightKind kind) @private @inline
@@ -3130,6 +3326,10 @@ fn void emit_root_rig_nodes(GlbExportCtx* ctx) @private
 	foreach (&ns : ctx.scene.sockets)
 	{
 		if (!ns.hidden) emit_scene_socket(ctx, ns.name, &ns.socket);
+	}
+	foreach (&nsk : ctx.scene.skeletons)
+	{
+		if (!nsk.hidden) (void)ensure_emitted_skeleton(ctx, nsk.name);
 	}
 }
 
@@ -4683,7 +4883,36 @@ fn void append_mesh_to_merged(
 	}
 
 	uint base_vert = (uint)merged.positions.len();
+	bool merged_was_empty = base_vert == 0;
+	bool keep_skin = false;
+	if (merged_was_empty)
+	{
+		if (part_tri.has_skin())
+		{
+			if (merged.skin_skeleton.len > 0) alloc::free(merged.allocator, merged.skin_skeleton);
+			merged.skin_skeleton = part_tri.skin_skeleton.copy(merged.allocator);
+			keep_skin = true;
+		}
+		else if (merged.skin_skeleton.len > 0 || merged.skin.len() > 0)
+		{
+			if (merged.skin_skeleton.len > 0) alloc::free(merged.allocator, merged.skin_skeleton);
+			merged.skin_skeleton = "";
+			merged.skin.clear();
+		}
+	}
+	else if (merged.has_skin() && part_tri.has_skin() && merged.skin_skeleton == part_tri.skin_skeleton)
+	{
+		keep_skin = true;
+	}
+	else if (merged.skin_skeleton.len > 0 || merged.skin.len() > 0)
+	{
+		if (merged.skin_skeleton.len > 0) alloc::free(merged.allocator, merged.skin_skeleton);
+		merged.skin_skeleton = "";
+		merged.skin.clear();
+	}
+
 	foreach (pos : part_tri.positions) merged.positions.push(pos + offset);
+	if (keep_skin) merged.skin.push_all(part_tri.skin.array_view());
 	merged.normals.push_all(part_tri.normals.array_view());
 	if (*keep_uvs)
 	{
@@ -4903,6 +5132,19 @@ fn bool? emit_merged_scene(GlbExportCtx* ctx) @private
 	bool has_authored_colliders = (ctx.opts.collider_mode == NONE) && scene_has_authored_colliders(ctx.scene);
 	if (has_lod0_tri && lod0_tri.tri_materials.len() > 0)
 	{
+		bool any_part_skinned = false;
+		foreach (&part : ctx.scene.parts)
+		{
+			if (!part.hidden && !part.mesh.collider_only && !part.mesh.is_empty() && part.mesh.has_skin())
+			{
+				any_part_skinned = true;
+				break;
+			}
+		}
+		if (any_part_skinned && !lod0_tri.has_skin())
+		{
+			push_export_warning(ctx, "merged scene mixes skinned and unskinned parts or different skeletons; exporting merged mesh unskinned");
+		}
 		TriMesh orig_combined;
 		bool has_orig_combined = false;
 		defer if (has_orig_combined) orig_combined.free();
@@ -5637,6 +5879,21 @@ fn bool emit_node_anim_channel(
 	uint in_acc = ctx.builder.add_times(times);
 	uint out_acc;
 	gltf::AnimationProperty prop;
+
+	bool is_joint = false;
+	Quaternionf b_self = quaternion::IDENTITY;
+	Quaternionf b_parent_inv = quaternion::IDENTITY;
+	Vec3 rest_delta = { 0.0f, 0.0f, 0.0f };
+	if (try jref = ctx.joint_node_map[node_idx])
+	{
+		EmittedSkeleton* es = ctx.emitted_skeletons.get_ref(jref.skel_idx);
+		is_joint = true;
+		b_self = es.rest_rots[jref.joint_idx];
+		int p = es.parents[jref.joint_idx];
+		b_parent_inv = p >= 0 ? es.rest_rots[(usz)p].conjugate() : (Quaternionf)quaternion::IDENTITY;
+		rest_delta = es.local_rest_deltas[jref.joint_idx];
+	}
+
 	if (ch.kind == NODE_ROTATION)
 	{
 		if (interp == gltf::Interpolation.CUBICSPLINE)
@@ -5646,10 +5903,17 @@ fn bool emit_node_anim_channel(
 			{
 				Quaternionf q_in;
 				q_in.v = k.in_tangent;
+				Quaternionf q_val = normalize_gltf_quat(k.value);
 				Quaternionf q_out;
 				q_out.v = k.out_tangent;
+				if (is_joint)
+				{
+					q_in = b_parent_inv.mul(q_in).mul(b_self);
+					q_val = b_parent_inv.mul(q_val).mul(b_self).normalize();
+					q_out = b_parent_inv.mul(q_out).mul(b_self);
+				}
 				rots[ki * 3 + 0] = q_in;
-				rots[ki * 3 + 1] = normalize_gltf_quat(k.value);
+				rots[ki * 3 + 1] = q_val;
 				rots[ki * 3 + 2] = q_out;
 			}
 			out_acc = ctx.builder.add_rotations(rots);
@@ -5657,7 +5921,11 @@ fn bool emit_node_anim_channel(
 		else
 		{
 			Quaternionf[] rots = alloc::new_array(tmem, Quaternionf, keys.len);
-			foreach (ki, k : keys) rots[ki] = normalize_gltf_quat(k.value);
+			foreach (ki, k : keys)
+			{
+				Quaternionf q_val = normalize_gltf_quat(k.value);
+				rots[ki] = is_joint ? b_parent_inv.mul(q_val).mul(b_self).normalize() : q_val;
+			}
 			out_acc = ctx.builder.add_rotations(rots);
 		}
 		prop = gltf::AnimationProperty.ROTATION;
@@ -5669,16 +5937,31 @@ fn bool emit_node_anim_channel(
 			Vec3[] vecs = alloc::new_array(tmem, Vec3, keys.len * 3);
 			foreach (ki, k : keys)
 			{
-				vecs[ki * 3 + 0] = { k.in_tangent[0], k.in_tangent[1], k.in_tangent[2] };
-				vecs[ki * 3 + 1] = { k.value[0], k.value[1], k.value[2] };
-				vecs[ki * 3 + 2] = { k.out_tangent[0], k.out_tangent[1], k.out_tangent[2] };
+				Vec3 v_in = { k.in_tangent[0], k.in_tangent[1], k.in_tangent[2] };
+				Vec3 v_val = { k.value[0], k.value[1], k.value[2] };
+				Vec3 v_out = { k.out_tangent[0], k.out_tangent[1], k.out_tangent[2] };
+				if (is_joint && ch.kind == NODE_TRANSLATION)
+				{
+					v_in = b_parent_inv * v_in;
+					v_val = b_parent_inv * (rest_delta + v_val);
+					v_out = b_parent_inv * v_out;
+				}
+				vecs[ki * 3 + 0] = v_in;
+				vecs[ki * 3 + 1] = v_val;
+				vecs[ki * 3 + 2] = v_out;
 			}
 			out_acc = ctx.builder.add_vectors(vecs);
 		}
 		else
 		{
 			Vec3[] vecs = alloc::new_array(tmem, Vec3, keys.len);
-			foreach (ki, k : keys) vecs[ki] = { k.value[0], k.value[1], k.value[2] };
+			foreach (ki, k : keys)
+			{
+				Vec3 v_val = { k.value[0], k.value[1], k.value[2] };
+				vecs[ki] = (is_joint && ch.kind == NODE_TRANSLATION)
+					? b_parent_inv * (rest_delta + v_val)
+					: v_val;
+			}
 			out_acc = ctx.builder.add_vectors(vecs);
 		}
 		prop = ch.kind == NODE_TRANSLATION

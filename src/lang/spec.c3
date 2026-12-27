@@ -2,7 +2,7 @@
  Progressive, token-efficient `.kiln` language documentation for AI agents.
 
  Agents request only the topic they need (`core`, `modeling`, `booleans`, `sculpt`, `selectors`,
- `curves`, `deform`, `materials`, `tex_nodes`, `presets`, `uv`, `trim`, `vfx`, `expressions`, `mcp`) rather than
+ `curves`, `geo`, `rig`, `deform`, `materials`, `tex_nodes`, `presets`, `uv`, `trim`, `vfx`, `expressions`, `mcp`) rather than
  loading the entire reference up front.
 *>
 module kiln::lang;
@@ -31,7 +31,7 @@ Leading '|', '?', ':', '+' continue expressions across newlines (leading '-' sta
   posts   = [post() | move(x,0,0) for x in range(-2,3) if x != 0]
   flange  = plate | cut(cyl(.08,.5), at=[(cosd(i*60)*.5,0,sind(i*60)*.5) for i in range(6)])
 
-Topics: core (default), modeling, booleans, sculpt, selectors, curves, geo, deform, materials, tex_nodes, presets, uv, trim, vfx, expressions, mcp.`;
+Topics: core (default), modeling, booleans, sculpt, selectors, curves, geo, rig, deform, materials, tex_nodes, presets, uv, trim, vfx, expressions, mcp.`;
 
 const String SPEC_MODELING @local =
 `# .kiln Modeling Reference
@@ -183,7 +183,7 @@ Curves return 3-tuples (x,y,z) for sweep(), sculpt_crease(), deform("curve"). Bu
   load(path,scale=1,weld=true,center=false,ground=false,groups_as_tags=true,node="") # import_mesh; .obj/.glb/.gltf
   transfer_tags(source,max_dist=0,normalize_bounds=true)
 
-See "geo" for curve generators/modifiers, surface scatter, point frames, vines & place().`;
+See "geo" for curve/scatter/place() and "rig" for skeletons/skinning.`;
 
 const String SPEC_DEFORM @local =
 `# .kiln Subdivision, Deformers & Sculpt Brushes
@@ -470,8 +470,31 @@ PointFrames plug straight into instances() and list comprehensions ([p for p in 
   std/arch.kiln:    arc_wall, arc_roof, place_on_arc, cobble_path, fence_along
   std/organic.kiln: ivy_leaf, ivy_vine, climbing_vines, moss_scatter`;
 
+const String SPEC_RIG @local =
+`# .kiln Rigging, Auto-Skinning & Joint Limits
+Skeletons store model-space Y-up joints (parents-before-children after sorting).
+
+## Skeletons & Limits
+  skeleton(joints,mirror_x=false,limits="none") # (name,pos[,parent]) or skin_tree 4..6-tuples
+  humanoid_skeleton(mesh_or_part,fingers=false,limits="none") # derives rig from region tags
+  skel | joint_limits("auto")
+  skel | joint_limits(joint,x=(min,max),y=,z=,lock_x=,lock_y=,lock_z=,mirror_x=false) # deg
+
+## Skinning & Weight Transfer
+  mesh | skin(skel,mode="geodesic|geometric",voxel_res=0,sharpness=1,eps=1e-4,rigid_shells=true,isolate_chains=true,pin=[(tag,joint)])
+  mesh | transfer_weights(source,max_dist=0,smooth=0) # copy skin weights onto garments/LODs
+
+## Preview Posing & Skeletal Clips
+  skel | pose(joint,rot=(rx,ry,rz),pos=(0,0,0),clamp=true) # or pose([(joint,rot[,pos]),...])
+  skel | anim(joint,anim_def,clip=,phase=0,speed=1,delay=0) # exported in bone-local frame
+
+## Preview, Validation & Export
+  --channel weights --skeleton # bone-weight colors and X-ray rig overlay (no auto-bake)
+  inspect --lint               # checks missing skeletons, bounds, weights & unskinned siblings
+  .glb export shares one skin per skeleton, disables node-TRS quantization on skinned meshes, transfers weights onto --lods, and emits KHR_physics_rigid_bodies limits.`;
+
 const String SPEC_UNKNOWN @local =
-`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, geo (aliases scatter, points, geo_pipe), deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, trim (aliases trim_sheet, trim_sheets, vcolor), vfx (aliases anim, animation), expressions, mcp.`;
+`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, geo (aliases scatter, points, geo_pipe), rig (aliases rigging, skin, skeleton), deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, trim (aliases trim_sheet, trim_sheets, vcolor), vfx (aliases anim, animation), expressions, mcp.`;
 
 <*
  Return concise `.kiln` reference documentation for a progressive disclosure topic.
@@ -507,6 +530,10 @@ fn String get_spec(String topic = "")
 		case "scatter":
 		case "points":
 		case "geo_pipe":    return SPEC_GEO;
+		case "rig":
+		case "rigging":
+		case "skin":
+		case "skeleton":    return SPEC_RIG;
 		case "deform":      return SPEC_DEFORM;
 		case "materials":   return SPEC_MATERIALS;
 		case "tex_nodes":

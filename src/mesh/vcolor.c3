@@ -253,6 +253,7 @@ fn void split_face_seam_verts(PolyMesh* m, bool[] face_mask, bool per_face = fal
 	if (nv == 0 || nf == 0) return;
 
 	bool has_vcolors = m.has_vcolors();
+	bool has_skin = m.has_skin();
 	bool has_creases = m.edge_creases.len() > 0;
 	List {PendingCrease} new_creases;
 	if (has_creases) new_creases.tinit(16);
@@ -291,6 +292,7 @@ fn void split_face_seam_verts(PolyMesh* m, bool[] face_mask, bool per_face = fal
 				}
 				uint dup_vi = m.add_vert(m.verts[vi]);
 				if (has_vcolors) m.vcolors.push(m.vcolors[vi]);
+				if (has_skin) m.skin.push(m.skin[vi]);
 				m.face_verts[slot] = dup_vi;
 				any_split = true;
 			}
@@ -331,6 +333,7 @@ fn void split_face_seam_verts(PolyMesh* m, bool[] face_mask, bool per_face = fal
 		if (!used_sel[vi] || !used_unsel[vi]) continue;
 		uint dup_vi = m.add_vert(m.verts[vi]);
 		if (has_vcolors) m.vcolors.push(m.vcolors[vi]);
+		if (has_skin) m.skin.push(m.skin[vi]);
 		dup_map[vi] = (int)dup_vi;
 		any_seam = true;
 	}

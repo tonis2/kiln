@@ -13,6 +13,7 @@ import std::math;
 import std::math::vector;
 import collision;
 import kiln::kmath;
+import rig;
 
 <* Default surface distance (meters) below which non-piercing parts count as touching. *>
 const double DEFAULT_CONTACT_EPS = 2e-3;
@@ -2617,9 +2618,187 @@ fn SceneLintReport lint_scene(
 			opts.part_name
 		);
 		emit_relation_issues(&report, pair_zfights.array_view(), opts.part_name, opts.contacts_mode);
+		lint_rigging(scene, &report, opts.part_name);
 	};
 
 	return report;
+}
+
+fn void lint_rigging(Scene* scene, SceneLintReport* report, String filter_part) @local => @pool()
+{
+	if (scene == null) return;
+
+	bool any_skinned = false;
+	foreach (&part : scene.parts)
+	{
+		if (part.hidden || part.mesh.collider_only || part.mesh.is_empty()) continue;
+		if (part.mesh.has_skin())
+		{
+			any_skinned = true;
+			break;
+		}
+	}
+	if (!any_skinned && scene.skeletons.len() == 0) return;
+
+	sz skel_count = scene.skeletons.len();
+	Aabb3d[] skel_bounds = skel_count > 0 ? alloc::new_array(tmem, Aabb3d, skel_count) : {};
+	bool[] skel_bound_used = skel_count > 0 ? alloc::new_array(tmem, bool, skel_count) : {};
+	double[][] skel_weights = skel_count > 0 ? alloc::new_array(tmem, double[], skel_count) : {};
+	double[] skel_weight_tot = skel_count > 0 ? alloc::new_array(tmem, double, skel_count) : {};
+	for (sz si = 0; si < skel_count; si++)
+	{
+		sz jc = scene.skeletons[si].skeleton.joints.len();
+		if (jc > 0) skel_weights[si] = alloc::new_array(tmem, double, jc);
+	}
+
+	foreach (&part : scene.parts)
+	{
+		if (part.hidden || part.mesh.collider_only || part.mesh.is_empty()) continue;
+		bool matches_filter = filter_part.len == 0 || part.name == filter_part;
+
+		if (!part.mesh.has_skin())
+		{
+			if (any_skinned && matches_filter)
+			{
+				push_issue(
+					report,
+					part.name,
+					"",
+					"SKIN_UNSKINNED_SIBLING",
+					"info",
+					"part is unskinned in a scene that contains skinned parts"
+				);
+			}
+			continue;
+		}
+
+		String skel_name = part.mesh.skin_skeleton;
+		sz? sidx = scene.skeleton_map[skel_name];
+		if (catch sidx)
+		{
+			if (matches_filter)
+			{
+				push_issue(
+					report,
+					part.name,
+					"",
+					"SKIN_MISSING_SKELETON",
+					"error",
+					string::tformat("references missing skeleton '%s'", skel_name)
+				);
+			}
+			continue;
+		}
+
+		SceneSkeleton* skel = &scene.skeletons[sidx].skeleton;
+		sz joint_count = skel.joints.len();
+		skel_bound_used[sidx] = true;
+		Aabb3d pb = part.mesh.aabb();
+		if (pb.valid) skel_bounds[sidx].merge(pb);
+
+		sz oob_count = 0;
+		sz unnorm_count = 0;
+		double[] w_acc = skel_weights[sidx];
+		foreach (inf : part.mesh.skin)
+		{
+			float sum = 0.0f;
+			bool bad_j = false;
+			for (sz s = 0; s < 4; s++)
+			{
+				float w = inf.weights[s];
+				if (w > 0.0f)
+				{
+					if ((sz)inf.joints[s] >= joint_count)
+					{
+						bad_j = true;
+					}
+					else if ((sz)inf.joints[s] < w_acc.len)
+					{
+						w_acc[(sz)inf.joints[s]] += (double)w;
+						skel_weight_tot[sidx] += (double)w;
+					}
+				}
+				sum += w;
+			}
+			if (bad_j) oob_count++;
+			if (math::abs(sum - 1.0f) > 1.0e-2f) unnorm_count++;
+		}
+
+		if (oob_count > 0 && matches_filter)
+		{
+			push_issue(
+				report,
+				part.name,
+				"",
+				"SKIN_JOINT_OUT_OF_RANGE",
+				"error",
+				string::tformat("%d vertex(es) reference joint index >= %d on skeleton '%s'", oob_count, joint_count, skel_name)
+			);
+		}
+		if (unnorm_count > 0 && matches_filter)
+		{
+			push_issue(
+				report,
+				part.name,
+				"",
+				"SKIN_UNNORMALIZED_WEIGHTS",
+				"warning",
+				string::tformat("%d vertex(es) have skin weights not summing to 1.0", unnorm_count)
+			);
+		}
+	}
+
+	if (filter_part.len > 0) return;
+
+	for (sz si = 0; si < skel_count; si++)
+	{
+		if (!skel_bound_used[si]) continue;
+		SceneNamedSkeleton* nsk = scene.skeletons.get_ref(si);
+		SceneSkeleton* skel = &nsk.skeleton;
+		sz jc = skel.joints.len();
+		Aabb3d box = skel_bounds[si];
+		double pad = box.valid ? box.diagonal() * 0.10 : 0.0;
+
+		bool[] has_child = jc > 0 ? alloc::new_array(tmem, bool, jc) : {};
+		foreach (&j : skel.joints)
+		{
+			if (j.parent >= 0 && (sz)j.parent < jc) has_child[(sz)j.parent] = true;
+		}
+
+		double[] w_acc = skel_weights[si];
+		double w_tot = skel_weight_tot[si];
+		foreach (ji, &j : skel.joints)
+		{
+			if (box.valid)
+			{
+				Vec3d p = j.position;
+				if (p.x < box.min.x - pad || p.x > box.max.x + pad
+					|| p.y < box.min.y - pad || p.y > box.max.y + pad
+					|| p.z < box.min.z - pad || p.z > box.max.z + pad)
+				{
+					push_issue(
+						report,
+						nsk.name,
+						"",
+						"SKIN_JOINT_OUTSIDE_BOUNDS",
+						"warning",
+						string::tformat("joint '%s' sits outside bound mesh AABB (+10%% margin)", j.name)
+					);
+				}
+			}
+			if (has_child[ji] && w_tot > 0.0 && (w_acc[ji] / w_tot) < (double)rig::DEFAULT_PRUNE_SHARE)
+			{
+				push_issue(
+					report,
+					nsk.name,
+					"",
+					"SKIN_UNUSED_JOINT",
+					"info",
+					string::tformat("non-leaf joint '%s' carries < %.1f%% of total skin weight", j.name, (double)rig::DEFAULT_PRUNE_SHARE * 100.0)
+				);
+			}
+		}
+	}
 }
 
 fn void collect_group_world_meshes(SceneGroup* grp, Mat4d parent_xform, PolyMesh* out) @local

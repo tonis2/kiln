@@ -1122,6 +1122,12 @@ fn Value? EvalCtx.eval_mesh_op_builtin(&self, Program* prog, Expr e, CallArg[] a
 		case "transfer_tags":
 			return self.eval_op_transfer_tags(prog, e, &target, rest);
 
+		case "skin":
+			return self.eval_op_skin(prog, e, &target, rest);
+
+		case "transfer_weights":
+			return self.eval_op_transfer_weights(prog, e, &target, rest);
+
 		default:
 			return EVAL_ERROR~;
 	}
