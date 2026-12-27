@@ -2959,6 +2959,56 @@ fn BakedPbrTextures synthesize_direct_pbr(TexProgram* prog, Allocator allocator 
 	return out;
 }
 
+<*
+ Build a direct `BakedPbrTextures` entry for a flat constant PBR material carrying
+ `CUSTOM_materials_layers` overlays (no base `baseColorTexture` emitted).
+
+ @param mat_def : "Source scene material factors"
+ @param [&in] prog : "Compiled material program carrying `export_layers`"
+ @param [&inout] allocator : "Owner allocator for returned buffers"
+ @param overlay_res : "Fallback synthesis resolution for dynamic procedural masks"
+
+ @return "Owned direct overlay-only `BakedPbrTextures`"
+*>
+fn BakedPbrTextures synthesize_direct_overlay_only(
+	mesh::MaterialDef mat_def,
+	TexProgram* prog,
+	Allocator allocator = mem,
+	uint overlay_res = 512)
+{
+	BakedPbrTextures out = {
+		.allocator = allocator,
+		.width = 0,
+		.height = 0,
+		.tileable = prog.tileable,
+		.uv_scale = (prog.uv_scale.x != 0.0f || prog.uv_scale.y != 0.0f) ? prog.uv_scale : (Vec2f){ 1.0f, 1.0f },
+		.uv_offset = prog.uv_offset,
+		.uv_rot = prog.uv_rot,
+		.ktx_hint = prog.ktx_hint,
+		.unlit = prog.unlit || mat_def.unlit,
+		.double_sided = mat_def.double_sided || prog.double_sided,
+		.alpha_mode = prog.alpha_mode != AUTO ? prog.alpha_mode : mat_def.alpha_mode,
+		.has_alpha_cutoff = prog.has_alpha_cutoff || mat_def.has_alpha_cutoff,
+		.alpha_cutoff = prog.has_alpha_cutoff ? math::clamp(prog.alpha_cutoff, 0.0f, 1.0f) : mat_def.effective_alpha_cutoff(),
+		.is_direct = true,
+		.omit_albedo = true,
+		.omit_normal = true,
+		.omit_orm = true,
+		.direct_roughness = math::clamp(mat_def.roughness, 0.02f, 1.0f),
+		.direct_metallic = math::clamp(mat_def.metallic, 0.0f, 1.0f),
+		.direct_normal_scale = 1.0f,
+		.has_base_color_tint = true,
+		.base_color_tint = { mat_def.base_color.x, mat_def.base_color.y, mat_def.base_color.z },
+		.bump_strength = 1.0f,
+	};
+	apply_optical_metadata(&out, prog.has_ior, prog.ior, prog.dispersion, false, 0.0f, { 1.0f, 1.0f, 1.0f });
+	if (prog.export_layers.len() > 0)
+	{
+		synthesize_export_layers(prog, null, overlay_res, 0u, &out, allocator);
+	}
+	return out;
+}
+
 fn void dilate_layer_map_u8(
 	char[] buf,
 	sz chans,
@@ -3135,10 +3185,65 @@ fn void synthesize_export_layers(
 			if (el.mask_source == TEXTURE) el.mask_source = NONE;
 		}
 
+		bool has_pack_size = false;
+		uint pack_w = 0;
+		uint pack_h = 0;
+		if (desc.has_pack)
+		{
+			TexImage[] imgs = prog.images.array_view();
+			uint pw = 0;
+			uint ph = 0;
+			if (desc.pack_albedo_img >= 0 && (sz)desc.pack_albedo_img < imgs.len)
+			{
+				TexImage* aimg = &imgs[(sz)desc.pack_albedo_img];
+				pw = aimg.width;
+				ph = aimg.height;
+				if (pw > 0 && ph > 0 && aimg.rgba.len >= (sz)pw * (sz)ph * 4)
+				{
+					sz abytes = (sz)pw * (sz)ph * 4;
+					el.albedo_rgba = alloc::new_array(allocator, char, abytes);
+					el.albedo_rgba[..] = aimg.rgba[:abytes];
+					if (desc.pack_albedo_passthrough)
+					{
+						el.raw_albedo_ktx2 = copy_ktx_passthrough(aimg.raw_ktx2, allocator);
+					}
+				}
+			}
+			if (desc.pack_normal_img >= 0 && (sz)desc.pack_normal_img < imgs.len)
+			{
+				TexImage* nimg = &imgs[(sz)desc.pack_normal_img];
+				if (pw == 0 || ph == 0)
+				{
+					pw = nimg.width;
+					ph = nimg.height;
+				}
+				if (pw > 0 && ph > 0 && nimg.rgba.len > 0)
+				{
+					el.normal_rgb = copy_resampled_rgb(nimg, pw, ph, desc.normal_flip_y, allocator);
+					if (desc.pack_normal_passthrough)
+					{
+						el.raw_normal_ktx2 = copy_ktx_passthrough(nimg.raw_ktx2, allocator);
+					}
+				}
+			}
+			el.width = pw;
+			el.height = ph;
+			pack_w = pw;
+			pack_h = ph;
+			has_pack_size = pw > 0 && ph > 0;
+			if (!dyn_mask) continue;
+			dyn_color = false;
+			dyn_orm = false;
+			dyn_normal_map = false;
+			dyn_height = false;
+			dyn_emissive = false;
+		}
+
 		bool any_dyn = dyn_color || dyn_orm || dyn_normal_map || dyn_height || dyn_emissive || dyn_mask;
 		if (!any_dyn) continue;
 
-		bool use_source = source_maps != null
+		bool use_source = !has_pack_size
+			&& source_maps != null
 			&& !source_maps.tile_mode
 			&& !desc.tileable
 			&& !desc.has_uv_transform
@@ -3150,7 +3255,9 @@ fn void synthesize_export_layers(
 		BakedMaps* emaps = source_maps;
 		if (!use_source)
 		{
-			init_tile_plane_maps(&tile_maps, res, res, allocator);
+			uint mw = has_pack_size ? pack_w : res;
+			uint mh = has_pack_size ? pack_h : res;
+			init_tile_plane_maps(&tile_maps, mw, mh, allocator);
 			emaps = &tile_maps;
 		}
 		defer if (!use_source) tile_maps.free();
@@ -3158,8 +3265,11 @@ fn void synthesize_export_layers(
 		uint w = emaps.width;
 		uint h = emaps.height;
 		sz count = (sz)w * (sz)h;
-		el.width = w;
-		el.height = h;
+		if (!desc.has_pack)
+		{
+			el.width = w;
+			el.height = h;
+		}
 
 		if (dyn_color) el.albedo_rgba = alloc::new_array(allocator, char, count * 4);
 		if (dyn_orm) el.orm_rgb = alloc::new_array(allocator, char, count * 3);

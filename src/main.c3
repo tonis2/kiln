@@ -424,6 +424,7 @@ struct ScriptCmdOpts
 	bool quantize;
 	<* True to batch flat-shaded parts sharing a material. *>
 	bool batch_flat;
+	bool inline_refs;
 	<* True to include flat `pbr()` materials when baking. *>
 	bool bake_flat;
 	<* Material names restricted for baking (empty bakes all eligible). *>
@@ -625,6 +626,8 @@ fn CliAction? parse_script_cmd_args(
 				opts.quantize = true;
 			case "--batch-flat":
 				opts.batch_flat = true;
+			case "--inline-refs":
+				opts.inline_refs = true;
 			case "--atlas":
 				opts.single_atlas = true;
 			case "--lods":
@@ -955,6 +958,7 @@ fn bool export_and_report_glb(
 			.lod_ratio = opts.lod_ratio,
 			.disable_ktx_passthrough = (opts.textures_explicit && opts.tex_format == PNG),
 			.batch_flat = opts.batch_flat,
+			.inline_external_refs = opts.inline_refs,
 			.warnings_out = &export_warnings,
 		}
 	);

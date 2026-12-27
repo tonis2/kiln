@@ -3930,6 +3930,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case "camera":
 		case "socket":
 		case "marker":
+		case "external_ref":
 			return self.eval_scene_node_builtin(prog, e, args, piped);
 
 		case "look_at":
@@ -5416,6 +5417,76 @@ fn Value? EvalCtx.eval_scene_node_builtin(&self, Program* prog, Expr e, CallArg[
 						self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, name);
 						return EVAL_ERROR~;
 				}
+			}
+			return val_socket(sock, self.ev.allocator);
+
+		case "external_ref":
+			mesh::SceneSocket sock;
+			sock.init(self.ev.allocator);
+			defer catch sock.free();
+
+			bool has_uri = false;
+			String[*] pos_names = { "uri", "pos", "rot", "scale", "preview" };
+			sz pos = 0;
+			foreach (arg : args)
+			{
+				Value v = self.eval_expr(prog, arg.value)!;
+				defer v.free();
+				String key = self.resolve_arg_key(arg, &pos, pos_names[..], "external_ref")!;
+				switch (key)
+				{
+					case "uri":
+						if (v.kind != STRING || v.str.len == 0)
+						{
+							self.set_error(arg.line, arg.col, "external_ref() uri must be a non-empty string");
+							return EVAL_ERROR~;
+						}
+						if (sock.external_uri.len > 0) alloc::free(self.ev.allocator, sock.external_uri);
+						sock.external_uri = v.str.copy(self.ev.allocator);
+						has_uri = true;
+					case "pos": case "position":
+						sock.translation = self.expect_vec3(&v, arg.line, arg.col, "external_ref pos")!;
+					case "rot": case "rotation":
+						Vec3d deg = self.expect_vec3(&v, arg.line, arg.col, "external_ref rot")!;
+						sock.rotation = kmath::quat_from_euler_deg(deg);
+					case "scale":
+						if (v.kind == NUMBER)
+						{
+							double s = self.expect_num(&v, arg.line, arg.col, "external_ref scale")!;
+							sock.scale = { s, s, s };
+						}
+						else
+						{
+							sock.scale = self.expect_vec3(&v, arg.line, arg.col, "external_ref scale")!;
+						}
+						if (sock.scale.x == 0.0 || sock.scale.y == 0.0 || sock.scale.z == 0.0)
+						{
+							self.set_error(arg.line, arg.col, "external_ref() scale factors must be non-zero");
+							return EVAL_ERROR~;
+						}
+					case "preview":
+						if (v.kind == NONE)
+						{
+							sock.preview_proto = mesh::INVALID_PROTO;
+						}
+						else if (v.kind == MESH || v.kind == GROUP)
+						{
+							sock.preview_proto = self.intern_instance_target(&v, "external_preview", arg.line, arg.col)!;
+						}
+						else
+						{
+							self.set_error(arg.line, arg.col, "external_ref() preview must be a mesh, group, or none");
+							return EVAL_ERROR~;
+						}
+					default:
+						self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'external_ref'", arg.name);
+						return EVAL_ERROR~;
+				}
+			}
+			if (!has_uri)
+			{
+				self.set_error(e.line, e.col, "external_ref() requires a non-empty uri string");
+				return EVAL_ERROR~;
 			}
 			return val_socket(sock, self.ev.allocator);
 

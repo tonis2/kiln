@@ -2537,6 +2537,8 @@ fn SceneLintReport lint_scene(
 			int dom = next_domain++;
 			switch (pr.kind)
 			{
+				case EXTERNAL:
+					continue;
 				case MESH:
 					if (pr.mesh.is_empty()) continue;
 					lint_collect_mesh(

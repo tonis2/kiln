@@ -31,6 +31,7 @@ enum VColorSource : char
 	TAG,
 	AO,
 	CONSTANT,
+	IMAGE,
 }
 
 <* Channel blending operator for `op_paint_vcolor`. *>
@@ -40,6 +41,14 @@ enum VColorBlend : char
 	MAX,
 	ADD,
 	MUL,
+}
+
+<* Top-surface cell triangulation mode for `prim_heightfield`. *>
+enum HeightfieldDiagonal : char
+{
+	QUAD,
+	POS_X_POS_Z,
+	POS_X_NEG_Z,
 }
 
 <* Parameters controlling a single `op_paint_vcolor` pass. *>
@@ -68,6 +77,12 @@ struct PaintVColorOpts
 	double radius;          // `AO`: occlusion falloff radius in meters
 	float value;            // `CONSTANT`: scalar value for single-channel / non-RGBA modes
 	Vec4f color;            // `CONSTANT` + `RGBA`: source RGBA color
+	char[] img_rgba;        // `IMAGE`: borrowed row-major linear RGBA8 buffer
+	uint img_w;             // `IMAGE`: image width in pixels
+	uint img_h;             // `IMAGE`: image height in pixels
+	Vec4d img_uv_rect;      // `IMAGE`: sub-rect `(u0, v0, u1, v1)` (defaults to full image when zero-area)
+	bool has_img_bounds;    // `IMAGE`: use `img_bounds` `(min_x, min_z, max_x, max_z)` instead of mesh AABB
+	Vec4d img_bounds;       // `IMAGE`: explicit world XZ bounds `(min_x, min_z, max_x, max_z)`
 }
 
 struct PolylineHit @local
@@ -111,6 +126,13 @@ fn void push_quad_uvs(PolyMesh* m, Vec2f u0, Vec2f u1, Vec2f u2, Vec2f u3) @loca
 	m.uvs.push(u1);
 	m.uvs.push(u2);
 	m.uvs.push(u3);
+}
+
+fn void push_tri_uvs(PolyMesh* m, Vec2f u0, Vec2f u1, Vec2f u2) @local @inline
+{
+	m.uvs.push(u0);
+	m.uvs.push(u1);
+	m.uvs.push(u2);
 }
 
 fn PolylineHit closest_on_polyline(Vec3d p, Vec3d[] path, bool use_3d) @local
@@ -349,6 +371,35 @@ fn float blend_vcolor_channel(float dst, float src, VColorBlend mode) @local @in
 	return math::clamp(out, 0.0f, 1.0f);
 }
 
+fn Vec4f sample_rgba_img_bilinear(char[] rgba, uint img_w, uint img_h, double u, double v) @local
+{
+	const float INV255 = 1.0f / 255.0f;
+	double fx = math::clamp(u, 0.0, 1.0) * (double)(img_w - 1);
+	double fz = math::clamp(v, 0.0, 1.0) * (double)(img_h - 1);
+	uint x0 = (uint)math::floor(fx);
+	uint z0 = (uint)math::floor(fz);
+	uint x1 = x0 + 1 < img_w ? x0 + 1 : x0;
+	uint z1 = z0 + 1 < img_h ? z0 + 1 : z0;
+	float tx = (float)(fx - (double)x0);
+	float tz = (float)(fz - (double)z0);
+	sz s00 = ((sz)z0 * (sz)img_w + (sz)x0) * 4;
+	sz s10 = ((sz)z0 * (sz)img_w + (sz)x1) * 4;
+	sz s01 = ((sz)z1 * (sz)img_w + (sz)x0) * 4;
+	sz s11 = ((sz)z1 * (sz)img_w + (sz)x1) * 4;
+	float[4] res;
+	for (sz c = 0; c < 4; c++)
+	{
+		float v00 = (float)rgba[s00 + c] * INV255;
+		float v10 = (float)rgba[s10 + c] * INV255;
+		float v01 = (float)rgba[s01 + c] * INV255;
+		float v11 = (float)rgba[s11 + c] * INV255;
+		float r0 = v00 + (v10 - v00) * tx;
+		float r1 = v01 + (v11 - v01) * tx;
+		res[c] = math::clamp(r0 + (r1 - r0) * tz, 0.0f, 1.0f);
+	}
+	return { res[0], res[1], res[2], res[3] };
+}
+
 <*
  Generate a centered XZ heightfield grid from either a normalized `[0, 1]` height image
  (bilinearly sampled) or procedural 2D fBM/ridged noise.
@@ -371,8 +422,14 @@ fn float blend_vcolor_channel(float dst, float src, VColorBlend mode) @local @in
  @param img_h : "Heightmap height in pixels (required when `height_img` is non-empty)"
  @param thickness : "Slab thickness below minimum terrain elevation when `solid` is true (> 0)"
  @param solid : "Emit a watertight closed slab when true, or an open top surface when false"
+ @param has_range : "Map image samples across `[min_y, max_y]` instead of `[0, amp]`"
+ @param min_y : "Lower elevation bound in meters when `has_range` is true"
+ @param max_y : "Upper elevation bound in meters when `has_range` is true"
+ @param uv_unit : "Emit normalized `[0, 1]` top UVs instead of metric `[0, w] x [0, d]`"
+ @param uv_rect : "Sub-rect `(u0, v0, u1, v1)` sampled from `height_img`"
+ @param diagonal : "Top-surface cell mode: quads, or fixed `+x+z` / `+x-z` triangles"
 
- @return "Owned heightfield mesh with metric UVs"
+ @return "Owned heightfield mesh with metric or unit UVs"
  @return? INVALID_TERRAIN_ARGS
 *>
 fn PolyMesh? prim_heightfield(
@@ -390,7 +447,13 @@ fn PolyMesh? prim_heightfield(
 	uint img_w,
 	uint img_h,
 	double thickness,
-	bool solid)
+	bool solid,
+	bool has_range = false,
+	double min_y = 0.0,
+	double max_y = 1.0,
+	bool uv_unit = false,
+	Vec4d uv_rect = { 0.0, 0.0, 1.0, 1.0 },
+	HeightfieldDiagonal diagonal = QUAD)
 {
 	if (!math::is_finite(w) || !math::is_finite(d) || w <= 0.0 || d <= 0.0)
 	{
@@ -415,10 +478,11 @@ fn PolyMesh? prim_heightfield(
 	sz nx = (sz)segs_x + 1;
 	sz nz = (sz)segs_z + 1;
 	sz top_count = nx * nz;
-	sz top_faces = (sz)segs_x * (sz)segs_z;
+	sz top_cell_faces = diagonal == QUAD ? 1 : 2;
+	sz top_faces = (sz)segs_x * (sz)segs_z * top_cell_faces;
 	sz skirt_faces = solid ? (sz)(2 * (segs_x + segs_z)) : 0;
 	sz total_verts = solid ? (top_count * 2) : top_count;
-	sz total_faces = solid ? (top_faces * 2 + skirt_faces) : top_faces;
+	sz total_faces = solid ? (top_faces + (sz)segs_x * (sz)segs_z + skirt_faces) : top_faces;
 
 	PolyMesh m;
 	m.init(allocator);
@@ -443,7 +507,10 @@ fn PolyMesh? prim_heightfield(
 			double h;
 			if (use_img)
 			{
-				h = sample_height_img_bilinear(height_img, img_w, img_h, u, v) * amp;
+				double iu = uv_rect.x + u * (uv_rect.z - uv_rect.x);
+				double iv = uv_rect.y + v * (uv_rect.w - uv_rect.y);
+				double sample = sample_height_img_bilinear(height_img, img_w, img_h, iu, iv);
+				h = has_range ? (min_y + sample * (max_y - min_y)) : (sample * amp);
 			}
 			else
 			{
@@ -471,7 +538,7 @@ fn PolyMesh? prim_heightfield(
 		}
 	}
 
-	// Top surface quads wound CCW for +Y outward normal.
+	// Top surface cells wound CCW for +Y outward normal.
 	for (sz iz = 0; iz < (sz)segs_z; iz++)
 	{
 		for (sz ix = 0; ix < (sz)segs_x; ix++)
@@ -480,18 +547,49 @@ fn PolyMesh? prim_heightfield(
 			uint b = (uint)((iz + 1) * nx + ix);
 			uint c = (uint)((iz + 1) * nx + ix + 1);
 			uint e = (uint)(iz * nx + ix + 1);
-			uint[4] q = { a, b, c, e };
-			m.add_face(q[..]);
 			Vec3d va = m.verts[a];
 			Vec3d vb = m.verts[b];
 			Vec3d vc = m.verts[c];
 			Vec3d ve = m.verts[e];
-			push_quad_uvs(
-				&m,
-				{ (float)(va.x + half_w), (float)(va.z + half_d) },
-				{ (float)(vb.x + half_w), (float)(vb.z + half_d) },
-				{ (float)(vc.x + half_w), (float)(vc.z + half_d) },
-				{ (float)(ve.x + half_w), (float)(ve.z + half_d) });
+			Vec2f uv_a;
+			Vec2f uv_b;
+			Vec2f uv_c;
+			Vec2f uv_e;
+			if (uv_unit)
+			{
+				uv_a = { (float)((va.x + half_w) / w), (float)((va.z + half_d) / d) };
+				uv_b = { (float)((vb.x + half_w) / w), (float)((vb.z + half_d) / d) };
+				uv_c = { (float)((vc.x + half_w) / w), (float)((vc.z + half_d) / d) };
+				uv_e = { (float)((ve.x + half_w) / w), (float)((ve.z + half_d) / d) };
+			}
+			else
+			{
+				uv_a = { (float)(va.x + half_w), (float)(va.z + half_d) };
+				uv_b = { (float)(vb.x + half_w), (float)(vb.z + half_d) };
+				uv_c = { (float)(vc.x + half_w), (float)(vc.z + half_d) };
+				uv_e = { (float)(ve.x + half_w), (float)(ve.z + half_d) };
+			}
+			switch (diagonal)
+			{
+				case QUAD:
+					uint[4] q = { a, b, c, e };
+					m.add_face(q[..]);
+					push_quad_uvs(&m, uv_a, uv_b, uv_c, uv_e);
+				case POS_X_POS_Z:
+					uint[3] t0 = { a, b, c };
+					uint[3] t1 = { a, c, e };
+					m.add_face(t0[..]);
+					push_tri_uvs(&m, uv_a, uv_b, uv_c);
+					m.add_face(t1[..]);
+					push_tri_uvs(&m, uv_a, uv_c, uv_e);
+				case POS_X_NEG_Z:
+					uint[3] t0 = { a, b, e };
+					uint[3] t1 = { b, c, e };
+					m.add_face(t0[..]);
+					push_tri_uvs(&m, uv_a, uv_b, uv_e);
+					m.add_face(t1[..]);
+					push_tri_uvs(&m, uv_b, uv_c, uv_e);
+			}
 		}
 	}
 
@@ -670,6 +768,8 @@ fn void op_paint_vcolor(PolyMesh* m, PaintVColorOpts opts, bool[] face_mask = {}
 
 	bool has_mask = face_mask.len > 0 && face_mask.len == m.faces.len();
 	double[] weights = alloc::new_array(tmem, double, nv);
+	Vec4f[] img_samples = {};
+	bool use_img_rgba = false;
 	int blur_passes = math::clamp(opts.blur, 0, 8);
 	bool need_adj = (opts.source == AO) || (blur_passes > 0);
 	VertAdj adj;
@@ -740,6 +840,40 @@ fn void op_paint_vcolor(PolyMesh* m, PaintVColorOpts opts, bool[] face_mask = {}
 		case CONSTANT:
 			float v = math::clamp(opts.value, 0.0f, 1.0f);
 			for (sz vi = 0; vi < nv; vi++) weights[vi] = (double)v;
+
+		case IMAGE:
+			if (opts.img_w > 0 && opts.img_h > 0 && opts.img_rgba.len >= (sz)opts.img_w * (sz)opts.img_h * 4)
+			{
+				Aabb3d bb = m.aabb();
+				double min_x = opts.has_img_bounds ? opts.img_bounds.x : bb.min.x;
+				double min_z = opts.has_img_bounds ? opts.img_bounds.y : bb.min.z;
+				double max_x = opts.has_img_bounds ? opts.img_bounds.z : bb.max.x;
+				double max_z = opts.has_img_bounds ? opts.img_bounds.w : bb.max.z;
+				double span_x = math::max(max_x - min_x, 1e-9);
+				double span_z = math::max(max_z - min_z, 1e-9);
+				Vec4d rect = opts.img_uv_rect;
+				if (rect.z == rect.x && rect.w == rect.y) rect = { 0.0, 0.0, 1.0, 1.0 };
+
+				use_img_rgba = true;
+				img_samples = alloc::new_array(tmem, Vec4f, nv);
+				for (sz vi = 0; vi < nv; vi++)
+				{
+					double u = math::clamp((m.verts[vi].x - min_x) / span_x, 0.0, 1.0);
+					double v = math::clamp((m.verts[vi].z - min_z) / span_z, 0.0, 1.0);
+					double iu = rect.x + u * (rect.z - rect.x);
+					double iv = rect.y + v * (rect.w - rect.y);
+					Vec4f s = sample_rgba_img_bilinear(opts.img_rgba, opts.img_w, opts.img_h, iu, iv);
+					img_samples[vi] = s;
+					switch (opts.channel)
+					{
+						case R:    weights[vi] = (double)s.x;
+						case G:    weights[vi] = (double)s.y;
+						case B:    weights[vi] = (double)s.z;
+						case A:    weights[vi] = (double)s.w;
+						case RGBA: weights[vi] = (double)s.x;
+					}
+				}
+			}
 	}
 
 	if (blur_passes > 0) blur_vertex_weights(nv, &adj, blur_passes, weights);
@@ -757,15 +891,16 @@ fn void op_paint_vcolor(PolyMesh* m, PaintVColorOpts opts, bool[] face_mask = {}
 
 	double strength = math::is_finite(opts.strength) ? math::max(opts.strength, 0.0) : 0.0;
 	bool const_rgba = opts.source == CONSTANT && opts.channel == RGBA;
+	bool img_rgba_mode = use_img_rgba && opts.channel == RGBA;
 
 	for (sz vi = 0; vi < nv; vi++)
 	{
 		if (has_mask && !active[vi]) continue;
 		Vec4f c = m.vcolors[vi];
 
-		if (const_rgba)
+		if (const_rgba || img_rgba_mode)
 		{
-			Vec4f src = opts.color;
+			Vec4f src = img_rgba_mode ? img_samples[vi] : opts.color;
 			if (opts.invert)
 			{
 				src = {

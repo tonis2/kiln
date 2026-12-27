@@ -123,6 +123,7 @@ struct BakedPrototype
 	mesh::ProtoId proto_id;
 	mesh::ProtoKind kind;
 	String name;                  // owned by `BakedScene.allocator`
+	String external_uri;          // owned external glTF URI when `kind == EXTERNAL`
 	List {BakedProtoLeaf} leaves; // leaves baked in prototype local space
 }
 
@@ -343,6 +344,7 @@ fn void free_baked_group(BakedGroup* self, Allocator allocator) @local
 fn void free_baked_prototype(BakedPrototype* self, Allocator allocator) @local
 {
 	if (self.name.len > 0) alloc::free(allocator, self.name);
+	if (self.external_uri.len > 0) alloc::free(allocator, self.external_uri);
 	foreach (&leaf : self.leaves)
 	{
 		if (leaf.name.len > 0) alloc::free(allocator, leaf.name);
@@ -1290,6 +1292,8 @@ fn bool proto_needs_non_tileable_bake(
 	if (catch pr) return false;
 	switch (pr.kind)
 	{
+		case EXTERNAL:
+			return false;
 		case MESH:
 			return mesh_needs_non_tileable_bake(scene, &pr.mesh, shaders, opts, false);
 		case GROUP:
@@ -2992,6 +2996,8 @@ fn void? collect_proto_group_leaves(
 						: string::tformat("%s#%d", child_rel, ti);
 					switch (sub_res.kind)
 					{
+						case EXTERNAL:
+							continue;
 						case MESH:
 							bake_transformed_proto_leaf(
 								ctx, proto_label, inst_rel, &sub_res.mesh, inst_xform, out_leaves)!;
@@ -3025,6 +3031,9 @@ fn sz? ensure_baked_prototype(ProtoBuildCtx* ctx, mesh::ProtoId proto_id) @local
 		.proto_id = proto_id,
 		.kind = src_proto.kind,
 		.name = src_proto.name.len > 0 ? src_proto.name.copy(ctx.allocator) : "",
+		.external_uri = (src_proto.kind == EXTERNAL && src_proto.external_uri.len > 0)
+			? src_proto.external_uri.copy(ctx.allocator)
+			: "",
 	};
 	bproto.leaves.init(ctx.allocator);
 	defer catch free_baked_prototype(&bproto, ctx.allocator);
@@ -3060,6 +3069,34 @@ fn sz? ensure_baked_prototype(ProtoBuildCtx* ctx, mesh::ProtoId proto_id) @local
 			{
 				free_baked_prototype(&bproto, ctx.allocator);
 				return -1;
+			}
+		case EXTERNAL:
+			if (src_proto.external_uri.len == 0)
+			{
+				free_baked_prototype(&bproto, ctx.allocator);
+				return -1;
+			}
+			if (src_proto.has_preview)
+			{
+				if (src_proto.preview_kind == GROUP)
+				{
+					collect_proto_group_leaves(
+						ctx, proto_label, &src_proto.group, kmath::mat4d_identity(), "", 0, &bproto.leaves)!;
+				}
+				else if (src_proto.mesh.verts.len() > 0 && src_proto.mesh.faces.len() > 0)
+				{
+					BakedPart? bp = build_proto_leaf_part(ctx, proto_label, proto_label, &src_proto.mesh);
+					if (catch err = bp)
+					{
+						if (err != BAKE_EMPTY_SCENE) return err~;
+					}
+					else
+					{
+						sz part_slot = ctx.baked.parts.len();
+						ctx.baked.parts.push(bp);
+						bproto.leaves.push({ .name = "", .part_idx = part_slot });
+					}
+				}
 			}
 	}
 
@@ -3823,6 +3860,11 @@ fn BakedScene? bake_materials_standalone(
 	return baked;
 }
 
+fn bool program_has_direct_export(TexProgram* sh) @local @inline
+{
+	return sh.direct.enabled || (!sh.is_procedural && sh.export_layers.len() > 0);
+}
+
 fn bool mesh_has_direct_textures(
 	mesh::Scene* scene,
 	mesh::PolyMesh* m,
@@ -3834,7 +3876,7 @@ fn bool mesh_has_direct_textures(
 		mesh::MatId mid = normalize_scene_mat(scene, f.material);
 		if (try sh = shaders.get_ref(mid))
 		{
-			if (sh.direct.enabled) return true;
+			if (program_has_direct_export(sh)) return true;
 		}
 	}
 	return false;
@@ -3855,6 +3897,11 @@ fn bool proto_has_direct_textures(
 			return mesh_has_direct_textures(scene, &pr.mesh, shaders);
 		case GROUP:
 			return group_has_direct_textures(scene, &pr.group, shaders, depth + 1);
+		case EXTERNAL:
+			if (!pr.has_preview) return false;
+			return pr.preview_kind == GROUP
+				? group_has_direct_textures(scene, &pr.group, shaders, depth + 1)
+				: mesh_has_direct_textures(scene, &pr.mesh, shaders);
 	}
 }
 
@@ -4012,13 +4059,20 @@ fn BakedPart? build_direct_part(
 		mesh::MatId mid = normalize_scene_mat(scene, f.material);
 		if (try sh = shaders.get_ref(mid))
 		{
-			if (sh.direct.enabled)
+			if (program_has_direct_export(sh))
 			{
 				has_direct_face = true;
 				if (!baked.shared_materials.has_key(mid))
 				{
 					uint ov_res = opts.bake.res >= 4 ? opts.bake.res : 512u;
-					baked.shared_materials[mid] = synthesize_direct_pbr(sh, allocator, ov_res);
+					if (sh.direct.enabled)
+					{
+						baked.shared_materials[mid] = synthesize_direct_pbr(sh, allocator, ov_res);
+					}
+					else
+					{
+						baked.shared_materials[mid] = synthesize_direct_overlay_only(scene.material_of(mid), sh, allocator, ov_res);
+					}
 				}
 			}
 		}

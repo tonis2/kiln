@@ -521,7 +521,9 @@ fn void SceneCamera.adopt_implicit_clip(&self, String clip_name)
 <* Named empty transform node used as an attachment/mount socket in exported scenes. *>
 struct SceneSocket
 {
-	Allocator allocator;         // owner of `extras` and `anims`
+	Allocator allocator;         // owner of `external_uri`, `extras`, and `anims`
+	String external_uri;         // non-empty for glTF external `files` references
+	ProtoId preview_proto;       // optional preview mesh/group prototype (`INVALID_PROTO` when unset)
 	Vec3d translation;           // local translation in meters
 	Vec4d rotation;              // local unit quaternion `{ x, y, z, w }`
 	Vec3d scale;                 // local scale factors
@@ -547,6 +549,7 @@ fn void SceneSocket.init(&self, Allocator allocator)
 {
 	*self = {};
 	self.allocator = allocator;
+	self.preview_proto = INVALID_PROTO;
 	self.rotation = kmath::quat_identity();
 	self.scale = { 1.0, 1.0, 1.0 };
 	self.extras.init(allocator);
@@ -554,7 +557,7 @@ fn void SceneSocket.init(&self, Allocator allocator)
 }
 
 <*
- Release all extras and animation bindings owned by `self`.
+ Release all strings, extras, and animation bindings owned by `self`.
 
  @param [&inout] self : "Socket to free"
 *>
@@ -562,6 +565,7 @@ fn void SceneSocket.free(&self)
 {
 	if (self.allocator != null)
 	{
+		if (self.external_uri.len > 0) alloc::free(self.allocator, self.external_uri);
 		foreach (&a : self.anims) a.free();
 		self.anims.free();
 		self.extras.free();
@@ -581,6 +585,8 @@ fn SceneSocket SceneSocket.clone(&self, Allocator allocator)
 {
 	SceneSocket copy;
 	copy.init(allocator);
+	if (self.external_uri.len > 0) copy.external_uri = self.external_uri.copy(allocator);
+	copy.preview_proto = self.preview_proto;
 	copy.translation = self.translation;
 	copy.rotation = self.rotation;
 	copy.scale = self.scale;
@@ -654,16 +660,20 @@ enum ProtoKind : char
 {
 	MESH,
 	GROUP,
+	EXTERNAL,
 }
 
 <* Deduplicated prototype asset owned by `Scene.prototypes`. *>
 struct ScenePrototype
 {
-	String name;        // optional label copied onto `Scene.allocator`
-	ProtoKind kind;     // MESH or GROUP
-	PolyMesh mesh;      // owned prototype mesh when `kind == MESH`
-	SceneGroup group;   // owned prototype group hierarchy when `kind == GROUP`
-	ulong content_hash; // structural 64-bit hash used for prototype deduplication
+	String name;            // optional label copied onto `Scene.allocator`
+	ProtoKind kind;         // MESH, GROUP, or EXTERNAL
+	PolyMesh mesh;          // owned prototype/preview mesh
+	SceneGroup group;       // owned prototype/preview group hierarchy
+	String external_uri;    // owned external glTF URI when `kind == EXTERNAL`
+	bool has_preview;       // true when an `EXTERNAL` prototype carries preview geometry
+	ProtoKind preview_kind; // `MESH` or `GROUP` when `has_preview` is true
+	ulong content_hash;     // structural 64-bit hash used for prototype deduplication
 }
 
 <* Per-instance local TRS placement and optional RGBA tint within a `SceneInstanceSet`. *>
@@ -1599,8 +1609,9 @@ fn bool SceneInstanceSet.has_geometry(&self, Scene* scene)
 	ScenePrototype* pr = scene.prototypes.get_ref((sz)self.proto_id);
 	switch (pr.kind)
 	{
-		case MESH:  return !pr.mesh.is_empty();
-		case GROUP: return pr.group.has_geometry(scene);
+		case MESH:     return !pr.mesh.is_empty();
+		case GROUP:    return pr.group.has_geometry(scene);
+		case EXTERNAL: return pr.external_uri.len > 0;
 	}
 }
 
@@ -1627,6 +1638,11 @@ fn Aabb3d SceneInstanceSet.aabb(&self, Scene* scene, Mat4d parent_xform = kmath:
 			proto_box = pr.mesh.aabb();
 		case GROUP:
 			proto_box = pr.group.aabb(kmath::mat4d_identity(), scene);
+		case EXTERNAL:
+			if (!pr.has_preview) return {};
+			proto_box = pr.preview_kind == GROUP
+				? pr.group.aabb(kmath::mat4d_identity(), scene)
+				: pr.mesh.aabb();
 	}
 	if (!proto_box.valid) return {};
 
@@ -1869,8 +1885,17 @@ fn void Scene.free(&self)
 		if (pr.name.len > 0) alloc::free(self.allocator, pr.name);
 		switch (pr.kind)
 		{
-			case MESH:  pr.mesh.free();
-			case GROUP: pr.group.free();
+			case MESH:
+				pr.mesh.free();
+			case GROUP:
+				pr.group.free();
+			case EXTERNAL:
+				if (pr.external_uri.len > 0) alloc::free(self.allocator, pr.external_uri);
+				if (pr.has_preview)
+				{
+					if (pr.preview_kind == GROUP) { pr.group.free(); }
+					else { pr.mesh.free(); }
+				}
 		}
 	}
 	self.prototypes.free();
@@ -1973,12 +1998,23 @@ fn Scene Scene.clone(&self, Allocator allocator)
 		ScenePrototype dpr = {
 			.name = pr.name.len > 0 ? pr.name.copy(allocator) : "",
 			.kind = pr.kind,
+			.has_preview = pr.has_preview,
+			.preview_kind = pr.preview_kind,
 			.content_hash = pr.content_hash,
 		};
 		switch (pr.kind)
 		{
-			case MESH:  dpr.mesh = pr.mesh.clone(allocator);
-			case GROUP: dpr.group = pr.group.clone(allocator);
+			case MESH:
+				dpr.mesh = pr.mesh.clone(allocator);
+			case GROUP:
+				dpr.group = pr.group.clone(allocator);
+			case EXTERNAL:
+				if (pr.external_uri.len > 0) dpr.external_uri = pr.external_uri.copy(allocator);
+				if (pr.has_preview)
+				{
+					if (pr.preview_kind == GROUP) { dpr.group = pr.group.clone(allocator); }
+					else { dpr.mesh = pr.mesh.clone(allocator); }
+				}
 		}
 		copy.prototypes.push(dpr);
 	}
@@ -2884,6 +2920,8 @@ fn bool camera_struct_equals(SceneCamera* a, SceneCamera* b) @local
 
 fn void proto_hash_socket(ulong* h, SceneSocket* s) @local
 {
+	proto_hash_str(h, s.external_uri);
+	proto_hash_uint(h, (uint)s.preview_proto);
 	proto_hash_vec3d(h, s.translation);
 	proto_hash_vec4d(h, s.rotation);
 	proto_hash_vec3d(h, s.scale);
@@ -2894,7 +2932,9 @@ fn void proto_hash_socket(ulong* h, SceneSocket* s) @local
 fn bool socket_struct_equals(SceneSocket* a, SceneSocket* b) @local
 {
 	if (a == b) return true;
-	return a.translation == b.translation
+	return a.external_uri == b.external_uri
+		&& a.preview_proto == b.preview_proto
+		&& a.translation == b.translation
 		&& a.rotation == b.rotation
 		&& a.scale == b.scale
 		&& proto_extras_equals(&a.extras, &b.extras)
@@ -3055,6 +3095,80 @@ fn ProtoId Scene.intern_group_prototype(&self, SceneGroup* src, String name = ""
 		.group = src.clone(self.allocator),
 		.content_hash = h,
 	});
+	return id;
+}
+
+<*
+ Intern an external glTF asset reference prototype in `self.prototypes`, deduplicating
+ by URI and optional preview geometry.
+
+ @param [&inout] self : "Target scene"
+ @param uri : "Non-empty glTF external file URI (copied)"
+ @param preview_mesh : "Optional preview mesh when no preview group is given"
+ @param preview_group : "Optional preview group (takes precedence over `preview_mesh`)"
+ @param name : "Optional prototype label stored on insertion (copied)"
+ @require self.allocator != null : "Scene not initialized"
+ @require uri.len > 0 : "External URI cannot be empty"
+ @require self.prototypes.len() < (sz)INVALID_PROTO : "Prototype table full"
+
+ @return "Prototype id in `self.prototypes`"
+*>
+fn ProtoId Scene.intern_external_prototype(
+	&self,
+	String uri,
+	PolyMesh* preview_mesh = null,
+	SceneGroup* preview_group = null,
+	String name = "")
+{
+	bool has_preview = preview_group != null || preview_mesh != null;
+	ProtoKind pkind = preview_group != null ? GROUP : MESH;
+	ulong h = PROTO_HASH_OFFSET;
+	proto_hash_uint(&h, (uint)ProtoKind.EXTERNAL.ordinal);
+	proto_hash_str(&h, uri);
+	proto_hash_bool(&h, has_preview);
+	if (has_preview)
+	{
+		proto_hash_uint(&h, (uint)pkind.ordinal);
+		proto_hash_u64(&h, pkind == GROUP ? scene_group_struct_hash(preview_group) : polymesh_struct_hash(preview_mesh));
+	}
+
+	foreach (i, &pr : self.prototypes)
+	{
+		if (pr.kind != EXTERNAL || pr.content_hash != h || pr.external_uri != uri) continue;
+		if (pr.has_preview != has_preview) continue;
+		if (!has_preview) return (ProtoId)i;
+		if (pr.preview_kind != pkind) continue;
+		if (pkind == GROUP)
+		{
+			if (scene_group_struct_equals(&pr.group, preview_group)) return (ProtoId)i;
+		}
+		else if (polymesh_struct_equals(&pr.mesh, preview_mesh))
+		{
+			return (ProtoId)i;
+		}
+	}
+
+	ProtoId id = (ProtoId)self.prototypes.len();
+	ScenePrototype entry = {
+		.name = name.len > 0 ? name.copy(self.allocator) : "",
+		.kind = EXTERNAL,
+		.external_uri = uri.copy(self.allocator),
+		.has_preview = has_preview,
+		.preview_kind = pkind,
+		.content_hash = h,
+	};
+	if (has_preview)
+	{
+		if (pkind == GROUP)
+		{
+			entry.group = preview_group.clone(self.allocator);
+		}
+		else
+		{
+			entry.mesh = preview_mesh.clone(self.allocator);
+		}
+	}
+	self.prototypes.push(entry);
 	return id;
 }
 

@@ -5,6 +5,7 @@ module kiln::lang;
 
 import std::collections::list;
 import std::collections::map;
+import std::io::file;
 import std::math;
 import std::math::vector;
 import kiln::kmath;
@@ -1531,8 +1532,31 @@ fn ProtoId? EvalCtx.intern_instance_target(&self, Value* target, String hint_nam
 			}
 			return self.ev.scene.intern_group_prototype(target.group, hint_name);
 
+		case SOCKET:
+			if (target.socket == null || target.socket.external_uri.len == 0)
+			{
+				self.set_error(line, col, "instances() target must be a mesh, group, or external_ref()");
+				return EVAL_ERROR~;
+			}
+			if (self.ev.scene.prototypes.len() >= (sz)mesh::INVALID_PROTO)
+			{
+				self.set_error(line, col, "Scene prototype table is full");
+				return EVAL_ERROR~;
+			}
+			mesh::PolyMesh* pmesh = null;
+			mesh::SceneGroup* pgroup = null;
+			if (target.socket.preview_proto != mesh::INVALID_PROTO)
+			{
+				if (try ppr = self.ev.scene.find_prototype(target.socket.preview_proto))
+				{
+					if (ppr.kind == MESH) { pmesh = &ppr.mesh; }
+					else if (ppr.kind == GROUP) { pgroup = &ppr.group; }
+				}
+			}
+			return self.ev.scene.intern_external_prototype(target.socket.external_uri, pmesh, pgroup, hint_name);
+
 		default:
-			self.set_error(line, col, "instances() target must be a mesh or group");
+			self.set_error(line, col, "instances() target must be a mesh, group, or external_ref()");
 			return EVAL_ERROR~;
 	}
 }
@@ -1711,9 +1735,10 @@ fn Value? EvalCtx.build_instance_set_from_list(
 	sz tf_line,
 	sz tf_col)
 {
-	if (target.kind != MESH && target.kind != GROUP)
+	bool is_ext_ref = target.kind == SOCKET && target.socket != null && target.socket.external_uri.len > 0;
+	if (target.kind != MESH && target.kind != GROUP && !is_ext_ref)
 	{
-		self.set_error(line, col, "instances() target must be a mesh or group");
+		self.set_error(line, col, "instances() target must be a mesh, group, or external_ref()");
 		return EVAL_ERROR~;
 	}
 	if (transforms_val.kind != LIST && transforms_val.kind != TUPLE)
@@ -1731,6 +1756,13 @@ fn Value? EvalCtx.build_instance_set_from_list(
 	SceneInstanceSet inst;
 	inst.init(self.ev.allocator);
 	defer catch inst.free();
+	if (is_ext_ref)
+	{
+		inst.translation = target.socket.translation;
+		inst.rotation = target.socket.rotation;
+		inst.scale = target.socket.scale;
+		inst.extras.merge_from(&target.socket.extras);
+	}
 	inst.transforms.reserve(n);
 	if (transforms_val.elems != null)
 	{
@@ -1881,9 +1913,10 @@ fn Value? EvalCtx.eval_op_instance(&self, Program* prog, Expr e, CallArg[] args,
 		}
 	}
 
-	if (target_ptr.kind != MESH && target_ptr.kind != GROUP)
+	bool is_ext_ref = target_ptr.kind == SOCKET && target_ptr.socket != null && target_ptr.socket.external_uri.len > 0;
+	if (target_ptr.kind != MESH && target_ptr.kind != GROUP && !is_ext_ref)
 	{
-		self.set_error(e.line, e.col, "instance() target must be a mesh or group");
+		self.set_error(e.line, e.col, "instance() target must be a mesh, group, or external_ref()");
 		return EVAL_ERROR~;
 	}
 
@@ -1946,6 +1979,13 @@ fn Value? EvalCtx.eval_op_instance(&self, Program* prog, Expr e, CallArg[] args,
 	SceneInstanceSet inst;
 	inst.init(self.ev.allocator, pid);
 	defer catch inst.free();
+	if (is_ext_ref)
+	{
+		inst.translation = target_ptr.socket.translation;
+		inst.rotation = target_ptr.socket.rotation;
+		inst.scale = target_ptr.socket.scale;
+		inst.extras.merge_from(&target_ptr.socket.extras);
+	}
 	inst.transforms.push(tr);
 	return val_instances(inst, self.ev.allocator);
 }
@@ -2398,6 +2438,18 @@ fn void? EvalCtx.add_group_child_value(
 			if (val.elems == null) return;
 			foreach (i, &el : *val.elems)
 			{
+				if (!explicit_name && (el.kind == TUPLE || el.kind == LIST) && el.elems != null && el.elems.len() == 2)
+				{
+					Value* first = el.elems.get_ref(0);
+					Value* second = el.elems.get_ref(1);
+					bool valid_child = second.kind == MESH || second.kind == GROUP || second.kind == INSTANCES
+						|| second.kind == LIGHT || second.kind == CAMERA || second.kind == SOCKET;
+					if (first.kind == STRING && first.str.len > 0 && valid_child)
+					{
+						self.add_group_child_value(grp, first.str, true, second, auto_idx, line, col)!;
+						continue;
+					}
+				}
 				String el_hint = explicit_name ? string::tformat("%s_%d", hint, i) : "";
 				self.add_group_child_value(grp, el_hint, false, el, auto_idx, line, col)!;
 			}
@@ -3304,8 +3356,9 @@ fn mesh::VColorSource? EvalCtx.parse_vcolor_source_arg(&self, Program* prog, Exp
 		case "tag":      return mesh::VColorSource.TAG;
 		case "ao":       return mesh::VColorSource.AO;
 		case "constant": return mesh::VColorSource.CONSTANT;
+		case "image":    return mesh::VColorSource.IMAGE;
 		default:
-			self.set_error(line, col, "paint_vcolor() by must be one of: slope, height, curve, noise, tag, ao, constant");
+			self.set_error(line, col, "paint_vcolor() by must be one of: slope, height, curve, noise, tag, ao, constant, image");
 			return EVAL_ERROR~;
 	}
 }
@@ -3438,7 +3491,11 @@ fn Value? EvalCtx.eval_op_paint_vcolor(&self, Program* prog, Expr e, Value* targ
 		.radius = 1.0,
 		.value = 1.0f,
 		.color = { 1.0f, 1.0f, 1.0f, 1.0f },
+		.img_uv_rect = { 0.0, 0.0, 1.0, 1.0 },
 	};
+	String img_path = "";
+	sz img_line = e.line;
+	sz img_col = e.col;
 	bool has_tag = false;
 	String tag_str = "";
 	bool has_faces = false;
@@ -3526,10 +3583,87 @@ fn Value? EvalCtx.eval_op_paint_vcolor(&self, Program* prog, Expr e, Value* targ
 				opts.value = (float)self.expect_num(&v, arg.line, arg.col, "paint_vcolor value")!;
 			case "color":
 				opts.color = self.expect_color(&v, arg.line, arg.col, "paint_vcolor color")!;
+			case "image": case "path":
+				if (v.kind != STRING || v.str.len == 0)
+				{
+					self.set_error(arg.line, arg.col, "paint_vcolor() image must be a non-empty file path string");
+					return EVAL_ERROR~;
+				}
+				img_path = v.str.tcopy();
+				img_line = arg.line;
+				img_col = arg.col;
+			case "uv_rect":
+				if ((v.kind != TUPLE && v.kind != LIST) || v.elems == null || v.elems.len() != 4)
+				{
+					self.set_error(arg.line, arg.col, "paint_vcolor() uv_rect must be a 4-tuple (u0, v0, u1, v1)");
+					return EVAL_ERROR~;
+				}
+				opts.img_uv_rect = {
+					self.expect_num(v.elems.get_ref(0), arg.line, arg.col, "paint_vcolor uv_rect.u0")!,
+					self.expect_num(v.elems.get_ref(1), arg.line, arg.col, "paint_vcolor uv_rect.v0")!,
+					self.expect_num(v.elems.get_ref(2), arg.line, arg.col, "paint_vcolor uv_rect.u1")!,
+					self.expect_num(v.elems.get_ref(3), arg.line, arg.col, "paint_vcolor uv_rect.v1")!,
+				};
+			case "bounds":
+				if ((v.kind != TUPLE && v.kind != LIST) || v.elems == null || v.elems.len() != 4)
+				{
+					self.set_error(arg.line, arg.col, "paint_vcolor() bounds must be a 4-tuple (min_x, min_z, max_x, max_z)");
+					return EVAL_ERROR~;
+				}
+				opts.img_bounds = {
+					self.expect_num(v.elems.get_ref(0), arg.line, arg.col, "paint_vcolor bounds.min_x")!,
+					self.expect_num(v.elems.get_ref(1), arg.line, arg.col, "paint_vcolor bounds.min_z")!,
+					self.expect_num(v.elems.get_ref(2), arg.line, arg.col, "paint_vcolor bounds.max_x")!,
+					self.expect_num(v.elems.get_ref(3), arg.line, arg.col, "paint_vcolor bounds.max_z")!,
+				};
+				opts.has_img_bounds = true;
 			default:
 				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'paint_vcolor'", arg.name);
 				return EVAL_ERROR~;
 		}
+	}
+
+	if (opts.source == IMAGE)
+	{
+		if (img_path.len == 0)
+		{
+			self.set_error(e.line, e.col, "paint_vcolor(by=\"image\") requires an image= file path");
+			return EVAL_ERROR~;
+		}
+		String resolved = self.resolve_asset_read_path(img_path, img_line, img_col, "paint_vcolor", "image", true)!;
+		defer free_owned_str(&resolved, self.ev.allocator);
+
+		char[]? bytes = file::load(self.ev.allocator, resolved);
+		if (catch bytes)
+		{
+			self.set_errorf(img_line, img_col, "paint_vcolor(): failed to read image '%s'", img_path);
+			return EVAL_ERROR~;
+		}
+		defer alloc::free(self.ev.allocator, bytes);
+
+		tex::TexImage? img = tex::decode_tex_image_bytes(bytes, 0, self.ev.allocator);
+		if (catch img)
+		{
+			self.set_errorf(img_line, img_col, "paint_vcolor(): failed to decode image '%s'", img_path);
+			return EVAL_ERROR~;
+		}
+		defer img.free();
+
+		opts.img_rgba = img.rgba;
+		opts.img_w = img.width;
+		opts.img_h = img.height;
+		opts.path = path_pts.array_view();
+		if (target.kind == GROUP)
+		{
+			apply_paint_vcolor_to_group(target.group, kmath::mat4d_identity(), opts, has_tag, tag_str, has_faces, faces_sel);
+		}
+		else
+		{
+			apply_paint_vcolor_to_mesh(target.mesh, opts, has_tag, tag_str, has_faces, faces_sel);
+		}
+		Value img_out = *target;
+		*target = {};
+		return img_out;
 	}
 
 	opts.path = path_pts.array_view();

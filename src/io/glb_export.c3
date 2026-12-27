@@ -109,6 +109,7 @@ struct GlbExportOptions
 	double lod_ratio;             // per-step triangle retention ratio in `[0.05, 0.95]` (`<= 0` -> `0.5`)
 	bool disable_ktx_passthrough; // when true, re-encode direct `.ktx2` maps according to `texture_format` instead of verbatim passthrough
 	bool batch_flat;              // when true, merge >= 2 matte opaque dielectric flat primitives per mesh via `COLOR_0`
+	bool inline_external_refs;    // when true, emit preview geometry instead of glTF `files` refs when preview exists
 	List {String}* warnings_out;  // optional initialized list receiving owned warning strings allocated with `warnings_out.allocator`
 }
 
@@ -343,11 +344,14 @@ struct EmittedProto @private
 {
 	bool built;
 	mesh::ProtoKind kind;
+	mesh::ProtoKind preview_kind;
+	String external_uri;
 	List {EmittedProtoLeaf} leaves;
 }
 
 fn void EmittedProto.free(&self, Allocator allocator)
 {
+	if (self.external_uri.len > 0) alloc::free(allocator, self.external_uri);
 	foreach (&leaf : self.leaves) leaf.free(allocator);
 	self.leaves.free();
 	*self = {};
@@ -1109,28 +1113,37 @@ fn WriteTextureRef? add_layer_map_texture(
 	tex::MapRole role,
 	Vec2f uv_scale,
 	Vec2f uv_offset,
-	bool emit_xform
+	bool emit_xform,
+	char[] raw_ktx2 = {}
 ) @private => @pool()
 {
 	String tex_name = string::tformat("%s_layer%d_%s", mat_label, (int)layer_idx, suffix);
-	image::Image img = {
-		.width = width,
-		.height = height,
-		.bit_depth = 8,
-		.format = fmt,
-		.pixels = pixels,
-	};
-	uint tex_idx = add_encoded_texture(
-		ctx.builder,
-		tex_name,
-		&img,
-		ktx_hint,
-		role,
-		ctx.sampler_idx,
-		ctx.enc,
-		force_opaque: false,
-		dedup: &ctx.dedup,
-		dedup_src: pixels)!;
+	uint tex_idx;
+	if (ctx.enc.preserve_ktx2 && raw_ktx2.len > 0)
+	{
+		tex_idx = add_raw_ktx2_texture(ctx.builder, tex_name, raw_ktx2, ctx.sampler_idx, &ctx.dedup);
+	}
+	else
+	{
+		image::Image img = {
+			.width = width,
+			.height = height,
+			.bit_depth = 8,
+			.format = fmt,
+			.pixels = pixels,
+		};
+		tex_idx = add_encoded_texture(
+			ctx.builder,
+			tex_name,
+			&img,
+			ktx_hint,
+			role,
+			ctx.sampler_idx,
+			ctx.enc,
+			force_opaque: false,
+			dedup: &ctx.dedup,
+			dedup_src: pixels)!;
+	}
 	Vec2 scale = (uv_scale.x != 0.0f || uv_scale.y != 0.0f)
 		? (Vec2){ uv_scale.x, uv_scale.y }
 		: (Vec2){ 1.0f, 1.0f };
@@ -1211,9 +1224,14 @@ fn uint? emit_baked_material(
 	}
 	sz pixel_count = (sz)btex.width * (sz)btex.height;
 
-	uint albedo_tex = (ctx.enc.preserve_ktx2 && btex.raw_albedo_ktx2.len > 0)
-		? add_raw_ktx2_texture(builder, string::tformat("%s_albedo", mat_label), btex.raw_albedo_ktx2, ctx.sampler_idx, active_dedup)
-		: add_albedo_texture(builder, string::tformat("%s_albedo", mat_label), btex, ctx.sampler_idx, ctx.enc, active_dedup)!;
+	WriteTextureRef base_color_ref = gltf::NO_TEXTURE_REF;
+	if (!btex.omit_albedo)
+	{
+		uint albedo_tex = (ctx.enc.preserve_ktx2 && btex.raw_albedo_ktx2.len > 0)
+			? add_raw_ktx2_texture(builder, string::tformat("%s_albedo", mat_label), btex.raw_albedo_ktx2, ctx.sampler_idx, active_dedup)
+			: add_albedo_texture(builder, string::tformat("%s_albedo", mat_label), btex, ctx.sampler_idx, ctx.enc, active_dedup)!;
+		base_color_ref = texture_ref_transformed(albedo_tex, btex, emit_xform);
+	}
 
 	bool has_orm = !btex.omit_orm && (btex.orm_rgb.len >= pixel_count * 3 || (ctx.enc.preserve_ktx2 && btex.raw_orm_ktx2.len > 0));
 	WriteTextureRef orm_ref = gltf::NO_TEXTURE_REF;
@@ -1267,7 +1285,7 @@ fn uint? emit_baked_material(
 		base_color: base_color_factor,
 		metallic: metallic_factor,
 		roughness: roughness_factor,
-		base_color_texture: texture_ref_transformed(albedo_tex, btex, emit_xform),
+		base_color_texture: base_color_ref,
 		double_sided: mat_def.double_sided || btex.double_sided,
 		alpha_mode: alpha_mode,
 		alpha_cutoff: alpha_cutoff
@@ -1299,7 +1317,7 @@ fn uint? emit_baked_material(
 		mat_label,
 		gltf_mat,
 		{ base_color_factor.x, base_color_factor.y, base_color_factor.z },
-		true,
+		!btex.omit_albedo,
 		has_emissive,
 		has_normal,
 		has_orm,
@@ -1547,7 +1565,8 @@ fn uint? emit_baked_material(
 			{
 				wl.baseColorTexture = add_layer_map_texture(
 					ctx, mat_label, li, "albedo", el.width, el.height, btex.ktx_hint,
-					el.albedo_rgba, RGBA, ALBEDO, el.uv_scale, el.uv_offset, el_xform)!;
+					el.albedo_rgba, RGBA, ALBEDO, el.uv_scale, el.uv_offset, el_xform,
+					raw_ktx2: el.raw_albedo_ktx2)!;
 			}
 			if (el.orm_rgb.len >= el_px * 3 && el_px > 0)
 			{
@@ -1559,7 +1578,8 @@ fn uint? emit_baked_material(
 			{
 				wl.normalTexture = add_layer_map_texture(
 					ctx, mat_label, li, "normal", el.width, el.height, btex.ktx_hint,
-					el.normal_rgb, RGB, NORMAL, el.uv_scale, el.uv_offset, el_xform)!;
+					el.normal_rgb, RGB, NORMAL, el.uv_scale, el.uv_offset, el_xform,
+					raw_ktx2: el.raw_normal_ktx2)!;
 			}
 			if (el.emissive_rgb.len >= el_px * 3 && el_px > 0)
 			{
@@ -2869,6 +2889,7 @@ fn bool baked_instance_set_has_geometry(tex::BakedScene* baked, tex::BakedInstan
 	if (baked == null || bi == null || bi.transforms.len() == 0) return false;
 	if (bi.proto_idx < 0 || bi.proto_idx >= baked.prototypes.len()) return false;
 	tex::BakedPrototype* bp = baked.prototypes.get_ref(bi.proto_idx);
+	if (bp.kind == EXTERNAL && bp.external_uri.len > 0) return true;
 	foreach (&leaf : bp.leaves)
 	{
 		if (leaf.part_idx < 0 || leaf.part_idx >= baked.parts.len()) continue;
@@ -2885,6 +2906,7 @@ fn bool has_non_empty_export(GlbExportCtx* ctx) @private @inline
 {
 	return ctx.stats.nodes > 0
 		&& (ctx.stats.meshes > 0
+			|| ctx.stats.instances > 0
 			|| ctx.stats.colliders > 0
 			|| ctx.stats.lights > 0
 			|| ctx.stats.cameras > 0
@@ -3011,6 +3033,25 @@ fn void emit_scene_camera(
 	emit_scene_camera_at(ctx, name, c, c.translation, c.rotation, parent_node, node_path, anim_leaf_name);
 }
 
+fn String external_ref_label(String uri) @private
+{
+	if (try hash = uri.index_of_char('#'))
+	{
+		if (hash + 1 < uri.len) return uri[hash + 1..];
+	}
+	sz start = 0;
+	foreach (i, c : uri)
+	{
+		if (c == '/' || c == '\\') start = i + 1;
+	}
+	String base = uri[start..];
+	if (try dot = base.rindex_of_char('.'))
+	{
+		if (dot > 0) return base[:dot];
+	}
+	return base;
+}
+
 fn void emit_scene_socket_at(
 	GlbExportCtx* ctx,
 	String name,
@@ -3036,6 +3077,28 @@ fn void emit_scene_socket_at(
 	apply_node_extras(ctx.builder, node, &s.extras);
 	String eff_path = node_path.len > 0 ? node_path : name;
 	String eff_leaf = anim_leaf_name.len > 0 ? anim_leaf_name : name;
+	if (s.external_uri.len > 0)
+	{
+		if (ctx.opts.inline_external_refs && s.preview_proto != mesh::INVALID_PROTO)
+		{
+			if (try ppr = ctx.scene.find_prototype(s.preview_proto))
+			{
+				if (ppr.kind == GROUP)
+				{
+					(void)emit_unbaked_group(ctx, name, &ppr.group, (int)node, parent_path: eff_path);
+				}
+				else if (ppr.kind == MESH && !ppr.mesh.is_empty())
+				{
+					emit_unbaked_mesh_node(ctx, -1, name, &ppr.mesh, parent_node: (int)node, parent_path: eff_path);
+				}
+			}
+		}
+		else
+		{
+			uint fidx = ctx.builder.add_file(s.external_uri, external_ref_label(s.external_uri));
+			ctx.builder.set_node_file(node, fidx);
+		}
+	}
 	ctx.tracker.record_node(eff_path, eff_leaf, node, is_top_level: parent_node < 0 && eff_leaf == eff_path);
 	ctx.stats.nodes++;
 	ctx.stats.sockets++;
@@ -3925,6 +3988,8 @@ fn void? collect_unbaked_proto_group_leaves(
 						: string::tformat("%s#%d", child_rel, ti);
 					switch (sub_res.kind)
 					{
+						case EXTERNAL:
+							continue;
 						case MESH:
 							if (sub_res.mesh.verts.len() == 0 || sub_res.mesh.faces.len() == 0) continue;
 							PolyMesh work = sub_res.mesh.clone(mem);
@@ -3955,6 +4020,11 @@ fn EmittedProto*? ensure_unbaked_proto(GlbExportCtx* ctx, mesh::ProtoId proto_id
 	mesh::ScenePrototype* src_proto = ctx.scene.prototypes.get_ref((sz)proto_id);
 	ep.built = true;
 	ep.kind = src_proto.kind;
+	ep.preview_kind = src_proto.preview_kind;
+	if (src_proto.kind == EXTERNAL && src_proto.external_uri.len > 0)
+	{
+		ep.external_uri = src_proto.external_uri.copy(ctx.allocator);
+	}
 	ep.leaves.init(ctx.allocator);
 
 	String proto_label = src_proto.name.len > 0
@@ -3971,6 +4041,19 @@ fn EmittedProto*? ensure_unbaked_proto(GlbExportCtx* ctx, mesh::ProtoId proto_id
 		case GROUP:
 			collect_unbaked_proto_group_leaves(
 				ctx, proto_label, &src_proto.group, kmath::mat4d_identity(), "", 0, &ep.leaves)!;
+		case EXTERNAL:
+			if (ctx.opts.inline_external_refs && src_proto.has_preview)
+			{
+				if (src_proto.preview_kind == GROUP)
+				{
+					collect_unbaked_proto_group_leaves(
+						ctx, proto_label, &src_proto.group, kmath::mat4d_identity(), "", 0, &ep.leaves)!;
+				}
+				else if (!src_proto.mesh.is_empty())
+				{
+					emit_unbaked_proto_leaf(ctx, proto_label, "", &src_proto.mesh, &ep.leaves)!;
+				}
+			}
 	}
 	return ep;
 }
@@ -3985,7 +4068,16 @@ fn EmittedProto*? ensure_baked_proto(GlbExportCtx* ctx, sz proto_idx) @private =
 	tex::BakedPrototype* bproto = baked.prototypes.get_ref(proto_idx);
 	ep.built = true;
 	ep.kind = bproto.kind;
+	if (bproto.kind == EXTERNAL && bproto.external_uri.len > 0)
+	{
+		ep.external_uri = bproto.external_uri.copy(ctx.allocator);
+		if (try src_pr = ctx.scene.find_prototype(bproto.proto_id))
+		{
+			ep.preview_kind = src_pr.preview_kind;
+		}
+	}
 	ep.leaves.init(ctx.allocator);
+	if (ep.kind == EXTERNAL && !ctx.opts.inline_external_refs) return ep;
 
 	bool multi_part = baked.parts.len() > 1;
 	foreach (&bleaf : bproto.leaves)
@@ -4069,7 +4161,10 @@ fn bool emit_instance_set_common(
 	String anim_leaf_name = ""
 ) @private => @pool()
 {
-	if (ep == null || ep.leaves.len() == 0 || transforms.len == 0) return false;
+	if (ep == null || transforms.len == 0) return false;
+	bool emit_as_external = ep.kind == EXTERNAL && ep.external_uri.len > 0
+		&& (!ctx.opts.inline_external_refs || ep.leaves.len() == 0);
+	if (!emit_as_external && ep.leaves.len() == 0) return false;
 
 	GltfBuilder* builder = ctx.builder;
 	Vec3 tr_t = kmath::vec3d_to_f(translation);
@@ -4080,11 +4175,29 @@ fn bool emit_instance_set_common(
 	String eff_leaf = anim_leaf_name.len > 0 ? anim_leaf_name : name;
 	bool is_top_level = parent_node < 0 && eff_leaf == node_path;
 
+	if (emit_as_external)
+	{
+		uint node = builder.add_node(name, mesh: -1, translation: tr_t, rotation: q_rot, scale: tr_s);
+		attach_gltf_node(builder, node, parent_node);
+		apply_node_extras(builder, node, inst_extras);
+		uint fidx = builder.add_file(ep.external_uri, external_ref_label(ep.external_uri));
+		builder.set_node_file(node, fidx);
+		EmittedInstAttrs iattrs = emit_instance_attributes(builder, transforms, { 0.0, 0.0, 0.0 }, {});
+		builder.add_instancing(node, iattrs.attrs[0:iattrs.count]);
+		ctx.tracker.record_node(node_path, eff_leaf, node, is_top_level: is_top_level);
+		ctx.stats.nodes++;
+		ctx.stats.instances += transforms.len;
+		return true;
+	}
+
 	List {CachedInstAttrKey} attr_cache;
 	attr_cache.tinit();
 
-	switch (ep.kind)
+	mesh::ProtoKind emit_kind = ep.kind == EXTERNAL ? ep.preview_kind : ep.kind;
+	switch (emit_kind)
 	{
+		case EXTERNAL:
+			return false;
 		case MESH:
 			EmittedProtoLeaf* leaf = ep.leaves.get_ref(0);
 			sz lod_count = 1 + leaf.lod_meshes.len();
@@ -4237,7 +4350,7 @@ fn bool? emit_unbaked_instance_set(
 {
 	if (inst == null || inst.transforms.len() == 0) return false;
 	EmittedProto* ep = ensure_unbaked_proto(ctx, inst.proto_id)!;
-	if (ep == null || ep.leaves.len() == 0) return false;
+	if (ep == null || (ep.leaves.len() == 0 && ep.kind != EXTERNAL)) return false;
 
 	Vec3d tr_t = inst.translation;
 	Vec4d tr_r = inst.rotation;
@@ -4275,7 +4388,7 @@ fn bool? emit_baked_instance_set_node(
 {
 	if (binst == null || binst.transforms.len() == 0) return false;
 	EmittedProto* ep = ensure_baked_proto(ctx, binst.proto_idx)!;
-	if (ep == null || ep.leaves.len() == 0) return false;
+	if (ep == null || (ep.leaves.len() == 0 && ep.kind != EXTERNAL)) return false;
 
 	String name = override_name.len > 0 ? override_name : binst.name;
 	String node_path = override_path.len > 0

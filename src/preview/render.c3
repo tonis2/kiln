@@ -874,6 +874,18 @@ fn void collect_proto_group_tri_leaves(
 					Mat4d inst_xform = set_xform.mul(tr.local_matrix());
 					switch (sub_res.kind)
 					{
+						case EXTERNAL:
+							if (sub_res.has_preview)
+							{
+								if (sub_res.preview_kind == GROUP)
+								{
+									collect_proto_group_tri_leaves(scene, &sub_res.group, inst_xform, depth + 1, allocator, out_leaves);
+								}
+								else
+								{
+									append_tri_leaf_from_polymesh(scene, &sub_res.mesh, inst_xform, true, allocator, out_leaves);
+								}
+							}
 						case MESH:
 							append_tri_leaf_from_polymesh(scene, &sub_res.mesh, inst_xform, true, allocator, out_leaves);
 						case GROUP:
@@ -931,6 +943,18 @@ fn void append_scene_instance_set_geometry(
 			append_tri_leaf_from_polymesh(scene, &proto.mesh, kmath::mat4d_identity(), false, geom.allocator, &leaves);
 		case GROUP:
 			collect_proto_group_tri_leaves(scene, &proto.group, kmath::mat4d_identity(), 0, geom.allocator, &leaves);
+		case EXTERNAL:
+			if (proto.has_preview)
+			{
+				if (proto.preview_kind == GROUP)
+				{
+					collect_proto_group_tri_leaves(scene, &proto.group, kmath::mat4d_identity(), 0, geom.allocator, &leaves);
+				}
+				else
+				{
+					append_tri_leaf_from_polymesh(scene, &proto.mesh, kmath::mat4d_identity(), false, geom.allocator, &leaves);
+				}
+			}
 	}
 	if (leaves.len() == 0) return;
 
@@ -1287,6 +1311,18 @@ fn void expand_selector_in_instance_set(
 	Mat4d ident = kmath::mat4d_identity();
 	switch (pr.kind)
 	{
+		case EXTERNAL:
+			if (pr.has_preview)
+			{
+				if (pr.preview_kind == GROUP)
+				{
+					expand_selector_in_group(scene, &pr.group, sel, ident, &proto_box, depth + 1);
+				}
+				else
+				{
+					expand_selector_in_mesh(&pr.mesh, sel, ident, &proto_box);
+				}
+			}
 		case MESH:
 			expand_selector_in_mesh(&pr.mesh, sel, ident, &proto_box);
 		case GROUP:

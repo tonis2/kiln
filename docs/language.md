@@ -263,6 +263,7 @@ Scene scripts can declare engine-ready lights, cameras, and empty attachment soc
 | `dir_light(color, intensity=3, dir=(0,-1,0), target, pos, up=(0,1,0))` | Punctual directional light aligned along `dir` or toward `target` |
 | `camera(fov=55, near=0.1, far=0, aspect=0, pos=(0,0,0), target, up=(0,1,0))` | Perspective camera (`fov` vertical degrees in `(0, 180)`, `-Z` points toward `target`) |
 | `socket(pos, rot, scale=1)` / `marker(pos, rot, scale=1)` | Empty attachment node (`mesh: -1`) preserving TRS and custom `extras` |
+| `external_ref(uri, pos=(0,0,0), rot=(0,0,0), scale=1, preview=none)` | External glTF `files` reference node (pipe into `instances([...])` / `instance(...)` for `EXT_mesh_gpu_instancing`; optional `preview=` mesh/group is inlined with `--inline-refs`) |
 | `look_at(target, up=(0, 1, 0))` | Orient a light, camera, or socket so its local `-Z` faces `target` |
 
 Rig nodes accept `move`, `rot`, `rx`/`ry`/`rz`, `xform(frame=fr, inverse=false)`, `scale` (sockets only), `extras`, `anim`, `hide`/`show`, and `del`.
@@ -288,4 +289,5 @@ lamp_rig = group(
 ## CLI Rig & Watch Flags
 
 - `--camera <name>`: Render preview frames from a named scene `camera(...)` (resolves world pose through parent `group(...)` transforms) in CLI `eval`/`export`/`bake` and MCP `eval`/`export`.
+- `--inline-refs`: Emit `external_ref(..., preview=...)` geometry inline instead of glTF `files` external references.
 - `--watch` / `--watch-ms <N>`: Re-run CLI `build`/`export`/`bake` automatically whenever the entry script or any imported `.kiln` file changes.

@@ -712,6 +712,16 @@ struct TexExportLayerDesc
 	bool explicit_tileable;
 	<* Force seamless tileable synthesis even on a non-tileable base material. *>
 	bool tileable;
+	<* True when `pack=` supplies pre-authored albedo/normal images directly. *>
+	bool has_pack;
+	<* Index into `TexProgram.images` for packed albedo (`-1` when absent). *>
+	int pack_albedo_img;
+	<* Index into `TexProgram.images` for packed tangent-space normal (`-1` when absent). *>
+	int pack_normal_img;
+	<* True when `pack_albedo_img` can pass through verbatim single-layer KTX2 bytes. *>
+	bool pack_albedo_passthrough;
+	<* True when `pack_normal_img` can pass through verbatim single-layer KTX2 bytes. *>
+	bool pack_normal_passthrough;
 }
 
 <* Compiled zero-allocation procedural PBR material graph program. *>

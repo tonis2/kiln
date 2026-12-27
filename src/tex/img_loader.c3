@@ -223,6 +223,123 @@ fn TexImage? decode_tex_image_bytes(char[] raw, uint layer = 0, Allocator alloca
 	};
 }
 
+<*
+ Decode a PNG, JPEG, or KTX2 heightmap into normalized linear `[0, 1]` floats.
+
+ Preserves full 16-bit big-endian sample precision for 16-bit PNGs; 8-bit PNG/JPEG/KTX2 inputs
+ convert via Rec.709 luminance divided by 255.
+
+ @param [in] raw : "Encoded PNG, JPEG, or KTX2 file bytes"
+ @param [&out] width_out : "Decoded width in pixels"
+ @param [&out] height_out : "Decoded height in pixels"
+ @param [&inout] allocator : "Owner allocator for returned float buffer"
+
+ @return "Owned row-major height buffer (`width * height` floats in `[0, 1]`)"
+ @return? IMG_UNSUPPORTED_FORMAT, IMG_DECODE_FAILED, IMG_EMPTY, IMG_LAYER_OUT_OF_RANGE
+*>
+fn float[]? decode_height_image_f32(char[] raw, uint* width_out, uint* height_out, Allocator allocator = mem)
+{
+	const double INV255 = 1.0 / 255.0;
+	const double INV65535 = 1.0 / 65535.0;
+
+	if (!is_ktx2_bytes(raw))
+	{
+		image::Image? decoded;
+		if (raw.len >= 8 && raw[0] == 0x89 && raw[1] == 'P' && raw[2] == 'N' && raw[3] == 'G')
+		{
+			decoded = image::png::load_bytes(raw, allocator);
+		}
+		else if (raw.len >= 2 && raw[0] == 0xFF && raw[1] == 0xD8)
+		{
+			decoded = image::jpeg::load_bytes(raw, allocator);
+		}
+		else
+		{
+			return IMG_UNSUPPORTED_FORMAT~;
+		}
+		if (catch decoded) return IMG_DECODE_FAILED~;
+		defer decoded.free();
+		if (decoded.width == 0 || decoded.height == 0) return IMG_EMPTY~;
+
+		sz px_count = (sz)decoded.width * (sz)decoded.height;
+		float[] out = alloc::new_array(allocator, float, px_count);
+		if (decoded.bit_depth == 16)
+		{
+			switch (decoded.format)
+			{
+				case GRAYSCALE:
+					for (sz p = 0; p < px_count; p++)
+					{
+						uint v = ((uint)decoded.pixels[p * 2] << 8) | (uint)decoded.pixels[p * 2 + 1];
+						out[p] = (float)((double)v * INV65535);
+					}
+				case GRAYSCALE_ALPHA:
+					for (sz p = 0; p < px_count; p++)
+					{
+						uint v = ((uint)decoded.pixels[p * 4] << 8) | (uint)decoded.pixels[p * 4 + 1];
+						out[p] = (float)((double)v * INV65535);
+					}
+				case RGB:
+					for (sz p = 0; p < px_count; p++)
+					{
+						sz o = p * 6;
+						double r = (double)(((uint)decoded.pixels[o + 0] << 8) | (uint)decoded.pixels[o + 1]);
+						double g = (double)(((uint)decoded.pixels[o + 2] << 8) | (uint)decoded.pixels[o + 3]);
+						double b = (double)(((uint)decoded.pixels[o + 4] << 8) | (uint)decoded.pixels[o + 5]);
+						out[p] = (float)((0.2126 * r + 0.7152 * g + 0.0722 * b) * INV65535);
+					}
+				case RGBA:
+					for (sz p = 0; p < px_count; p++)
+					{
+						sz o = p * 8;
+						double r = (double)(((uint)decoded.pixels[o + 0] << 8) | (uint)decoded.pixels[o + 1]);
+						double g = (double)(((uint)decoded.pixels[o + 2] << 8) | (uint)decoded.pixels[o + 3]);
+						double b = (double)(((uint)decoded.pixels[o + 4] << 8) | (uint)decoded.pixels[o + 5]);
+						out[p] = (float)((0.2126 * r + 0.7152 * g + 0.0722 * b) * INV65535);
+					}
+			}
+			*width_out = decoded.width;
+			*height_out = decoded.height;
+			return out;
+		}
+		if (decoded.bit_depth != 8)
+		{
+			alloc::free(allocator, out);
+			return IMG_DECODE_FAILED~;
+		}
+		char[]? rgba_res = image_pixels_to_rgba8(&decoded, allocator);
+		if (catch err = rgba_res)
+		{
+			alloc::free(allocator, out);
+			return err~;
+		}
+		defer alloc::free(allocator, rgba_res);
+		for (sz p = 0; p < px_count; p++)
+		{
+			sz o = p * 4;
+			out[p] = (float)((0.2126 * (double)rgba_res[o] + 0.7152 * (double)rgba_res[o + 1] + 0.0722 * (double)rgba_res[o + 2]) * INV255);
+		}
+		*width_out = decoded.width;
+		*height_out = decoded.height;
+		return out;
+	}
+
+	TexImage img = decode_tex_image_bytes(raw, 0, allocator)!;
+	defer img.free();
+	if (img.width == 0 || img.height == 0) return IMG_EMPTY~;
+	sz px_count = (sz)img.width * (sz)img.height;
+	if (img.rgba.len < px_count * 4) return IMG_DECODE_FAILED~;
+	float[] out = alloc::new_array(allocator, float, px_count);
+	for (sz p = 0; p < px_count; p++)
+	{
+		sz o = p * 4;
+		out[p] = (float)((0.2126 * (double)img.rgba[o] + 0.7152 * (double)img.rgba[o + 1] + 0.0722 * (double)img.rgba[o + 2]) * INV255);
+	}
+	*width_out = img.width;
+	*height_out = img.height;
+	return out;
+}
+
 fn TexImage? decode_ktx2_tex_image(char[] raw, uint layer, Allocator allocator) @local
 {
 	uint vk_fmt = util::rd32(raw, 12);

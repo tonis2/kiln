@@ -335,6 +335,8 @@ fn void TexCompiler.relocate_ext_descriptors(&self, TexProgram* ext, ExtRelocBas
 			relocate_color_val(&el.emissive, b.code_base);
 			relocate_expr_ref(&el.emissive_strength, b.code_base);
 			relocate_expr_ref(&el.mask, b.code_base);
+			if (el.pack_albedo_img >= 0) el.pack_albedo_img += b.img_base;
+			if (el.pack_normal_img >= 0) el.pack_normal_img += b.img_base;
 			self.prog.export_layers.push(el);
 		}
 	}
@@ -2929,6 +2931,8 @@ fn void? TexCompiler.compile_overlay_stage(&self, lang::Expr* e, lang::CallArg[]
 		.mask_channel = R,
 		.uv_scale = { 1.0f, 1.0f },
 		.mask_uv_scale = { 1.0f, 1.0f },
+		.pack_albedo_img = -1,
+		.pack_normal_img = -1,
 	};
 	defer (catch err)
 	{
@@ -3039,12 +3043,38 @@ fn void? TexCompiler.compile_overlay_stage(&self, lang::Expr* e, lang::CallArg[]
 			case "tileable":
 				desc.tileable = self.compile_const_bool_arg(arg.value, "overlay(tileable=...)")!;
 				desc.explicit_tileable = true;
+			case "pack":
+				LoadMatArgs la = {
+					.path_id = arg.value,
+					.albedo_id = lang::NO_EXPR,
+					.normal_id = lang::NO_EXPR,
+					.orm_id = lang::NO_EXPR,
+					.rough_id = lang::NO_EXPR,
+					.metal_id = lang::NO_EXPR,
+					.ao_id = lang::NO_EXPR,
+					.height_id = lang::NO_EXPR,
+					.emissive_id = lang::NO_EXPR,
+					.sample_mode = UV,
+					.normal_strength = 1.0f,
+					.emissive_strength = 1.0f,
+					.bump_strength = 1.0f,
+					.tint_srgb = { 1.0f, 1.0f, 1.0f },
+				};
+				LoadMatMaps maps = self.load_mat_resolve_maps(e, &la)!;
+				desc.has_pack = true;
+				desc.pack_albedo_img = maps.albedo_img;
+				desc.pack_normal_img = maps.normal_img;
+				desc.pack_albedo_passthrough = maps.albedo_img >= 0 && !maps.from_packed_layers
+					&& self.prog.images[(sz)maps.albedo_img].raw_ktx2.len > 0;
+				desc.pack_normal_passthrough = maps.normal_img >= 0 && !maps.from_packed_layers
+					&& self.prog.images[(sz)maps.normal_img].raw_ktx2.len > 0;
 			default:
 				self.fail_fmt(e, "Unknown overlay() argument '%s'", arg.name);
 				return TEX_COMPILE_ERROR~;
 		}
 	}
 
+	if (desc.has_pack && desc.normal_flip_y) desc.pack_normal_passthrough = false;
 	self.prog.export_layers.push(desc);
 }
 

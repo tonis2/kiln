@@ -172,6 +172,7 @@ struct BakedPbrTextures
 	bool has_alpha_cutoff;      // true when an explicit alpha cutoff was set
 	float alpha_cutoff;         // [0, 1] cutout threshold (default 0.5)
 	bool is_direct;             // true when sourced directly from unmodified pre-made textures (`load_mat`)
+	bool omit_albedo;           // true when a direct overlay-only material emits no baseColorTexture
 	bool omit_normal;           // true when a direct material has no normal map (skip emitting flat purple map)
 	bool omit_orm;              // true when a direct material has no ORM/rough/metal/AO map (use scalar factors)
 	float direct_roughness;     // glTF `roughnessFactor` when `omit_orm` is true
@@ -239,8 +240,10 @@ struct BakedExportLayer
 	uint width;                 // texture width when any dynamic map is present
 	uint height;                // texture height when any dynamic map is present
 	char[] albedo_rgba;         // optional sRGB RGBA8 (`width * height * 4`)
+	char[] raw_albedo_ktx2;     // optional verbatim single-layer KTX2 albedo blob
 	char[] orm_rgb;             // optional linear RGB8 (`R=255, G=rough, B=metal`)
 	char[] normal_rgb;          // optional linear tangent-space normal RGB8
+	char[] raw_normal_ktx2;     // optional verbatim single-layer KTX2 normal blob
 	char[] emissive_rgb;        // optional sRGB RGB8
 	char[] height_gray;         // optional linear grayscale height (`width * height`)
 	float bump_strength;        // layer bump strength (default `1.0`)
@@ -269,8 +272,10 @@ fn void BakedExportLayer.free(&self, Allocator allocator)
 	if (self.name.len > 0) self.name.free(allocator);
 	if (self.mask_attribute.len > 0) self.mask_attribute.free(allocator);
 	if (self.albedo_rgba.len > 0) alloc::free(allocator, self.albedo_rgba);
+	if (self.raw_albedo_ktx2.len > 0) alloc::free(allocator, self.raw_albedo_ktx2);
 	if (self.orm_rgb.len > 0) alloc::free(allocator, self.orm_rgb);
 	if (self.normal_rgb.len > 0) alloc::free(allocator, self.normal_rgb);
+	if (self.raw_normal_ktx2.len > 0) alloc::free(allocator, self.raw_normal_ktx2);
 	if (self.emissive_rgb.len > 0) alloc::free(allocator, self.emissive_rgb);
 	if (self.height_gray.len > 0) alloc::free(allocator, self.height_gray);
 	if (self.mask_gray.len > 0) alloc::free(allocator, self.mask_gray);

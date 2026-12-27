@@ -697,6 +697,8 @@ fn PolyMesh*? find_proto_leaf_mesh(mesh::Scene* scene, mesh::ProtoId pid, String
 	mesh::ScenePrototype* pr = scene.prototypes.get_ref((sz)pid);
 	switch (pr.kind)
 	{
+		case EXTERNAL:
+			return NOT_FOUND~;
 		case MESH:
 			return rel_path.len == 0 ? &pr.mesh : NOT_FOUND~;
 		case GROUP:
@@ -964,8 +966,11 @@ fn sz proto_tri_count(mesh::Scene* scene, mesh::ProtoId pid, int depth = 0) @pri
 	mesh::ScenePrototype* pr = scene.prototypes.get_ref((sz)pid);
 	switch (pr.kind)
 	{
-		case MESH:  return pr.mesh.tri_count();
-		case GROUP: return group_tri_count(scene, &pr.group, depth);
+		case MESH:     return pr.mesh.tri_count();
+		case GROUP:    return group_tri_count(scene, &pr.group, depth);
+		case EXTERNAL: return pr.has_preview
+			? (pr.preview_kind == GROUP ? group_tri_count(scene, &pr.group, depth) : pr.mesh.tri_count())
+			: 0;
 	}
 }
 
@@ -974,8 +979,9 @@ fn String proto_kind_label(mesh::Scene* scene, mesh::ProtoId pid) @private
 	if (scene == null || pid == mesh::INVALID_PROTO || (sz)pid >= scene.prototypes.len()) return "unknown";
 	switch (scene.prototypes.get_ref((sz)pid).kind)
 	{
-		case MESH:  return "mesh";
-		case GROUP: return "group";
+		case MESH:     return "mesh";
+		case GROUP:    return "group";
+		case EXTERNAL: return "external";
 	}
 }
 

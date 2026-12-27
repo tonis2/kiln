@@ -409,6 +409,13 @@ fn Value? EvalCtx.eval_prim_heightfield(&self, Program* prog, Expr e, CallArg[] 
 	sz img_col = e.col;
 	double thickness = 0.5;
 	bool solid = true;
+	bool has_min_y = false;
+	bool has_max_y = false;
+	double min_y = 0.0;
+	double max_y = 1.0;
+	bool uv_unit = false;
+	Vec4d uv_rect = { 0.0, 0.0, 1.0, 1.0 };
+	mesh::HeightfieldDiagonal diagonal = QUAD;
 
 	String[*] pos_names = { "w", "d", "segs_x", "segs_z", "amp", "freq", "octaves", "seed", "ridged", "image", "thickness", "solid" };
 	sz pos = 0;
@@ -454,6 +461,44 @@ fn Value? EvalCtx.eval_prim_heightfield(&self, Program* prog, Expr e, CallArg[] 
 				thickness = self.expect_num(&v, arg.line, arg.col, "heightfield thickness")!;
 			case "solid":
 				solid = self.expect_bool(&v, arg.line, arg.col, "heightfield solid")!;
+			case "min_y":
+				min_y = self.expect_num(&v, arg.line, arg.col, "heightfield min_y")!;
+				has_min_y = true;
+			case "max_y":
+				max_y = self.expect_num(&v, arg.line, arg.col, "heightfield max_y")!;
+				has_max_y = true;
+			case "uv_unit":
+				uv_unit = self.expect_bool(&v, arg.line, arg.col, "heightfield uv_unit")!;
+			case "uv_rect":
+				if ((v.kind != TUPLE && v.kind != LIST) || v.elems == null || v.elems.len() != 4)
+				{
+					self.set_error(arg.line, arg.col, "heightfield() uv_rect must be a 4-tuple (u0, v0, u1, v1)");
+					return EVAL_ERROR~;
+				}
+				uv_rect = {
+					self.expect_num(v.elems.get_ref(0), arg.line, arg.col, "heightfield uv_rect.u0")!,
+					self.expect_num(v.elems.get_ref(1), arg.line, arg.col, "heightfield uv_rect.v0")!,
+					self.expect_num(v.elems.get_ref(2), arg.line, arg.col, "heightfield uv_rect.u1")!,
+					self.expect_num(v.elems.get_ref(3), arg.line, arg.col, "heightfield uv_rect.v1")!,
+				};
+			case "diagonal": case "diag":
+				if (v.kind != STRING)
+				{
+					self.set_error(arg.line, arg.col, "heightfield() diagonal must be \"quad\", \"+x+z\", or \"+x-z\"");
+					return EVAL_ERROR~;
+				}
+				switch (v.str)
+				{
+					case "": case "quad":
+						diagonal = QUAD;
+					case "+x+z": case "main":
+						diagonal = POS_X_POS_Z;
+					case "+x-z": case "anti":
+						diagonal = POS_X_NEG_Z;
+					default:
+						self.set_errorf(arg.line, arg.col, "Unknown heightfield() diagonal '%s' (expected \"quad\", \"+x+z\", or \"+x-z\")", v.str);
+						return EVAL_ERROR~;
+				}
 			default:
 				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'heightfield'", arg.name);
 				return EVAL_ERROR~;
@@ -476,48 +521,34 @@ fn Value? EvalCtx.eval_prim_heightfield(&self, Program* prog, Expr e, CallArg[] 
 		}
 		defer alloc::free(self.ev.allocator, bytes);
 
-		tex::TexImage? img = tex::decode_tex_image_bytes(bytes, 0, self.ev.allocator);
-		if (catch img)
+		float[]? dec = tex::decode_height_image_f32(bytes, &img_w, &img_h, tmem);
+		if (catch dec)
 		{
 			self.set_errorf(img_line, img_col, "heightfield(): failed to decode image '%s'", img_path);
 			return EVAL_ERROR~;
 		}
-		defer img.free();
-
-		if (img.width == 0 || img.height == 0)
+		if (img_w == 0 || img_h == 0 || dec.len < (sz)img_w * (sz)img_h)
 		{
-			self.set_errorf(img_line, img_col, "heightfield(): image '%s' is empty", img_path);
+			self.set_errorf(img_line, img_col, "heightfield(): image '%s' is empty or truncated", img_path);
 			return EVAL_ERROR~;
 		}
-		sz px_count = (sz)img.width * (sz)img.height;
-		if (img.rgba.len < px_count * 4)
-		{
-			self.set_errorf(img_line, img_col, "heightfield(): image '%s' buffer is truncated", img_path);
-			return EVAL_ERROR~;
-		}
-
-		// Match `op_displace_proj_bytes` Rec.709 luminance conversion into normalized [0, 1] heights.
-		height_img = alloc::new_array(tmem, float, px_count);
-		const double INV255 = 1.0 / 255.0;
-		for (sz i = 0; i < px_count; i++)
-		{
-			sz o = i * 4;
-			double r = (double)img.rgba[o + 0];
-			double g = (double)img.rgba[o + 1];
-			double b = (double)img.rgba[o + 2];
-			height_img[i] = (float)((0.2126 * r + 0.7152 * g + 0.0722 * b) * INV255);
-		}
-		img_w = img.width;
-		img_h = img.height;
+		height_img = dec;
 	}
 
 	uint seed = (uint)((ulong)seed_val ^ ((ulong)seed_val >> 32));
+	bool has_range = has_min_y || has_max_y;
 	PolyMesh? m = mesh::prim_heightfield(
 		self.ev.allocator,
 		w, d, segs_x, segs_z,
 		amp, freq, octaves, seed, ridged,
 		height_img, img_w, img_h,
-		thickness, solid
+		thickness, solid,
+		has_range: has_range,
+		min_y: min_y,
+		max_y: max_y,
+		uv_unit: uv_unit,
+		uv_rect: uv_rect,
+		diagonal: diagonal
 	);
 	if (catch m)
 	{

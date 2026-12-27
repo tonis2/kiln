@@ -35,18 +35,18 @@ Topics: core (default), modeling, booleans, sculpt, selectors, curves, geo, defo
 
 const String SPEC_MODELING @local =
 `# .kiln Modeling Reference
-Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
+Y-up watertight CCW meshes (1UV=1m). Pipeable or direct.
 
 ## Primitives & Import
   box(s|w,h,d|x=(a,b),y=,z=|min=,max=,anchor=) / box_bounds(min,max)
   wedge(w,h,d) / plane(w,d,segs_x=1,segs_z=1)
-  cyl(r,h,segs=24,axis=y,phase=0,anchor=) / capsule(r,h,segs=24,rings=8,axis=y)
-  cone(r,h|r0,r1,h,segs=24,axis=y,phase=0,anchor=) / prism(r,h,sides=3,axis=y,phase=0)
+  cyl(r,h,segs=24,axis=y,phase=0,anchor=) / capsule(r,h,segs=24,rings=8)
+  cone(r,h|r0,r1,h,segs=24,axis=y,phase=0,anchor=) / prism(r,h,sides=3,axis=y)
   sphere(r,segs=24,rings=16) / icosphere(r,subdiv=2) / empty()
   torus(maj,min,maj_s=32,min_s=16,axis=y,arc=360,phase=0)
   arch(r,w,d,segs=16,arc=180,axis=z) / gable(span,rise,thick,axis=z)
   beam_between(a,b,w,h=w,extend=0,segs=0) # round=true for cyl
-  heightfield(w,d,segs_x,segs_z,amp,freq,octaves,seed,ridged,image,thickness,solid) / trigger_box(w,h=w,d=w)
+  heightfield(w,d,segs_x,segs_z,amp,freq,octaves,seed,ridged,image,min_y=,max_y=,uv_unit=,uv_rect=,thickness,solid) / trigger_box(w,h=w,d=w)
   vfx_{ribbon,slash,cone,ring,dome,billboard}(...) # "vfx"
   load(path,scale=1,weld=1,center=0,ground=0,groups_as_tags=1,node="")
   transfer_tags(source,max_dist=0,normalize_bounds=1)
@@ -60,7 +60,7 @@ Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
   instances(target,transforms) / instance(target,pos=,rot=,scale=,color=)
   group(k=...) / extras(k=v,...) / look_at(target,up=(0,1,0))
   point_light/spot_light(color,intensity,range,inner,outer,pos,target) / dir_light(color,intensity,dir,target)
-  camera(fov=55,near=.1,far=0,aspect=0,pos=,target=) / socket/marker(pos=,rot=,scale=1)
+  camera(fov=55,near=.1,far=0,aspect=0,pos=,target=) / socket/marker(pos=,rot=,scale=1) / external_ref(uri,preview=)
 
 ## Topology, Terrain & VColor
   extrude(faces,dist) / inset(faces,amt,depth=0) / bevel(edges,w,segs=1)
@@ -69,11 +69,11 @@ Y-up watertight CCW meshes (default 1UV=1m). Pipeable or direct.
   loop_cut(at,dir,cuts=1,slide=0,smooth=1,mirror_x=0,faces=all)
   subsurf(lvl=1,crease=0,angle=45) / subdivide(lvl=1) / crease(edges,w=1,faces,boundary_of=)
   decimate(ratio=.5,target_tris=0) / cull_contacts([other]) / cull_under(garments)
-  tag(name,faces=all) / add_tag(n,faces=) / remove_tag(n,faces=) / extract(faces,offset,thickness,border_smooth,flare,solid)
+  tag(n,faces=)/add_tag(n)/remove_tag(n) / extract(faces,offset,thickness,border_smooth,flare,solid)
   shrinkwrap(target,offset,mode,faces,blend,feather,max_dist,max_angle,relax)
   smooth(angle=35,faces=) / flat(faces=) / mat(name,faces=) / color(hex,faces=)
   carve_curve(path,width=2,depth=0,falloff=1.5,flatten=1,target_y=,bank=0)
-  paint_vcolor(channel="r",by="slope|height|curve|noise|tag|ao|constant",...)
+  paint_vcolor(channel="r",by="slope|height|curve|noise|tag|ao|constant|image",...)
   tint/vcolor_{jitter,ao,grad} #see "trim"
   collider("none|box|sphere|capsule|convex|mesh"|proxy,mode="convex",trigger=0,visual=1)
 
@@ -244,7 +244,7 @@ bricks(scale=6,mortar=.08,vary=.08,color=,mortar_color=,rough=,metal=,bump=,mask
 hex(scale=12,gap=.08,color=,gap_color=,rough=,metal=,bump=,mask=)
 panel_lines(scale=3,width=.02,depth=.18,vary=.05,color=,rough=,metal=,mask=)
 image/tex(path,scale=1,strength=1,rough=,metal=,bump=0,mode="triplanar|uv",layer=0,mask=1)
-overlay(...,mask="vcolor.r")#vcolor.{r,g,b,a} mask
+overlay(pack=,mask="vcolor.r")#vcolor.{r,g,b,a}
 decal_proj(src,pos=,dir=,up=,size=,depth=.15,mirror_x=0,height_map=,normal_map=,border_fade=,normal_falloff=,color=,rough=,metal=,bump=,opacity=1,mask=1)
 emissive(c,strength=1,mask=)|alpha(v,mask=)
 sheen(c,rough=.5,mask=)|clearcoat(f=1,rough=.08,bump=0,mask=)
