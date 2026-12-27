@@ -4,7 +4,7 @@
 	"authors": [],
 	"version": "0.1.0",
 	"dependency-search-paths": ["lib"],
-	"dependencies": ["gltf", "image", "collision", "mcp", "ktx"],
+	"dependencies": ["gltf", "image", "collision", "mcp", "ktx", "rig"],
 	"features": [],
 	"wincrt": "dynamic",
 	"script-dir": "./",

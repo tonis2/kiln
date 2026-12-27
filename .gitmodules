@@ -18,3 +18,7 @@
 	path = lib/ktx.c3l
 	url = https://github.com/tonis2/ktx.c3.git
 	branch = main
+[submodule "lib/rig.c3l"]
+	path = lib/rig.c3l
+	url = https://github.com/tonis2/rig.c3l.git
+	branch = main
