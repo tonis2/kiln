@@ -488,6 +488,9 @@ Skeletons store model-space Y-up joints (parents-before-children after sorting).
 ## Preview Posing & Skeletal Clips
   skel | pose(joint,rot=(rx,ry,rz),pos=(0,0,0),clamp=true) # or pose([(joint,rot[,pos]),...])
   skel | anim(joint,anim_def,clip=,phase=0,speed=1,delay=0) # exported in bone-local frame
+  skel | retarget(path,clip="",clips=[],as="",ground="auto|every|none",feet=[],floor=,every_run=false,keep_root_travel=false,clamp=false,loop=,speed=1)
+  skel | ground_clip(clip,feet=[],floor=,every_run=false,samples=0)
+  skel | pin_joint(joint,at=,clip="",from=0,to=-1,blend=.05,orient=,travel=(0,0,0),relative_to="",clamp=true,samples=0)
 
 ## Preview, Validation & Export
   --channel weights --skeleton # bone-weight colors and X-ray rig overlay (no auto-bake)

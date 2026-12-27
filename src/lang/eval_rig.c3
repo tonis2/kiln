@@ -2,15 +2,19 @@
  Declarative rigging DSL builtins for `.kiln`.
 
  Implements `skeleton(...)`, `humanoid_skeleton(...)`, `joint_limits(...)`, `pose(...)`,
- `| skin(...)`, and `| transfer_weights(...)`.
+ `retarget(...)`, `ground_clip(...)`, `pin_joint(...)`, `| skin(...)`, and
+ `| transfer_weights(...)`.
 *>
 module kiln::lang;
 
+import gltf;
 import kiln::kmath;
 import kiln::mesh;
 import rig;
 import std::collections::list;
 import std::math;
+import std::math::quaternion;
+import std::sort;
 
 fn bool? EvalCtx.parse_limits_flag(&self, Value* v, sz line, sz col, String fn_name) => @pool()
 {
@@ -52,6 +56,9 @@ fn Value? EvalCtx.eval_rig_builtin(&self, Program* prog, Expr e, CallArg[] args,
 		case "humanoid_skeleton": return self.eval_humanoid_skeleton(prog, e, args, piped);
 		case "joint_limits":      return self.eval_joint_limits(prog, e, args, piped);
 		case "pose":              return self.eval_pose(prog, e, args, piped);
+		case "retarget":          return self.eval_retarget(prog, e, args, piped);
+		case "ground_clip":       return self.eval_ground_clip(prog, e, args, piped);
+		case "pin_joint":         return self.eval_pin_joint(prog, e, args, piped);
 		default:                  return EVAL_ERROR~;
 	}
 }
@@ -805,5 +812,936 @@ fn Value? EvalCtx.eval_op_transfer_weights(&self, Program* prog, Expr e, Value* 
 
 	Value out = *target;
 	*target = {};
+	return out;
+}
+
+// --- Skeletal retargeting, grounding & pin IK builtins ---
+
+fn void? EvalCtx.extract_skeleton_arg(
+	&self,
+	Program* prog,
+	Expr e,
+	CallArg[] args,
+	Value* piped,
+	String fn_name,
+	Value* out_skel,
+	CallArg[]* out_rest)
+{
+	if (piped != null)
+	{
+		if (piped.kind != SKELETON || piped.skeleton == null)
+		{
+			self.set_errorf(e.line, e.col, "%s() piped target must be a skeleton", fn_name);
+			return EVAL_ERROR~;
+		}
+		*out_skel = *piped;
+		*piped = {};
+		*out_rest = args;
+		return;
+	}
+
+	if (args.len == 0 || args[0].name.len > 0)
+	{
+		self.set_errorf(e.line, e.col, "%s() requires a skeleton as piped input or first argument", fn_name);
+		return EVAL_ERROR~;
+	}
+	Value skel_val = self.eval_expr(prog, args[0].value)!;
+	if (skel_val.kind != SKELETON || skel_val.skeleton == null)
+	{
+		skel_val.free();
+		self.set_errorf(args[0].line, args[0].col, "%s() first argument must be a skeleton", fn_name);
+		return EVAL_ERROR~;
+	}
+	*out_skel = skel_val;
+	*out_rest = args[1..];
+}
+
+fn String[] skel_joint_names_tcopy(SceneSkeleton* skel) @local
+{
+	sz n = skel.joints.len();
+	String[] names = alloc::new_array(tmem, String, n);
+	foreach (i, &j : skel.joints) names[i] = j.name;
+	return names;
+}
+
+fn void strip_skeleton_clip(SceneSkeleton* skel, String clip_name) @local
+{
+	foreach (&j : skel.joints)
+	{
+		for (sz i = j.anims.len(); i > 0; i--)
+		{
+			sz idx = i - 1;
+			if (j.anims[idx].effective_clip_name() != clip_name) continue;
+			j.anims.get_ref(idx).free();
+			j.anims.remove_at(idx);
+		}
+	}
+}
+
+fn void attach_retargeted_poses(
+	SceneSkeleton* skel,
+	Allocator allocator,
+	String clip_name,
+	float duration,
+	bool loop,
+	float[] times,
+	rig::Pose[] poses,
+	bool replace_clip) @local
+{
+	if (replace_clip) strip_skeleton_clip(skel, clip_name);
+	sz jcount = skel.joints.len();
+	if (jcount == 0 || times.len == 0 || poses.len != times.len) return;
+
+	sz attached = 0;
+	for (sz ji = 0; ji < jcount; ji++)
+	{
+		bool rot_moved = false;
+		bool trans_moved = false;
+		for (sz s = 0; s < times.len; s++)
+		{
+			Quaternionf q = poses[s].rotations[ji].normalize();
+			float vlen = q.v.xyz.length();
+			float ang = 2.0f * (float)math::atan2((double)vlen, (double)math::abs(q.v.w));
+			if (ang > 1.0e-4f) rot_moved = true;
+			if (poses[s].offsets[ji].length() > 1.0e-5f) trans_moved = true;
+		}
+		if (!rot_moved && !trans_moved) continue;
+
+		mesh::AnimDef def;
+		def.init(allocator, clip_name, duration, loop, RELATIVE);
+		if (rot_moved)
+		{
+			mesh::AnimTrackDef rot_tr;
+			rot_tr.init(allocator, NODE_ROTATION, LINEAR, LINEAR);
+			float[4] prev = {};
+			bool has_prev = false;
+			for (sz s = 0; s < times.len; s++)
+			{
+				Quaternionf q = poses[s].rotations[ji].normalize();
+				float[4] qa = { q.v.x, q.v.y, q.v.z, q.v.w };
+				if (has_prev && (prev[0] * qa[0] + prev[1] * qa[1] + prev[2] * qa[2] + prev[3] * qa[3]) < 0.0f)
+				{
+					qa = { -qa[0], -qa[1], -qa[2], -qa[3] };
+				}
+				prev = qa;
+				has_prev = true;
+				rot_tr.add_key(times[s], qa);
+			}
+			def.add_track(rot_tr);
+		}
+		if (trans_moved)
+		{
+			mesh::AnimTrackDef pos_tr;
+			pos_tr.init(allocator, NODE_TRANSLATION, LINEAR, LINEAR);
+			for (sz s = 0; s < times.len; s++)
+			{
+				Vec3f off = poses[s].offsets[ji];
+				pos_tr.add_key(times[s], { off.x, off.y, off.z, 0.0f });
+			}
+			def.add_track(pos_tr);
+		}
+
+		mesh::NodeAnimBinding binding;
+		binding.init(allocator, def, clip_name, 0.0f, 1.0f, 0.0f);
+		binding.has_loop_override = true;
+		binding.loop_override = loop;
+		skel.joints.get_ref(ji).anims.push(binding);
+		attached++;
+	}
+
+	if (attached == 0)
+	{
+		mesh::AnimDef def;
+		def.init(allocator, clip_name, duration, loop, RELATIVE);
+		mesh::AnimTrackDef rot_tr;
+		rot_tr.init(allocator, NODE_ROTATION, LINEAR, LINEAR);
+		rot_tr.add_key(0.0f, { 0.0f, 0.0f, 0.0f, 1.0f });
+		if (duration > 0.0f) rot_tr.add_key(duration, { 0.0f, 0.0f, 0.0f, 1.0f });
+		def.add_track(rot_tr);
+		mesh::NodeAnimBinding binding;
+		binding.init(allocator, def, clip_name, 0.0f, 1.0f, 0.0f);
+		binding.has_loop_override = true;
+		binding.loop_override = loop;
+		skel.joints.get_ref(0).anims.push(binding);
+	}
+}
+
+struct SampledClipTrack @local
+{
+	sz joint_idx;
+	mesh::AnimChannel ch;
+	float track_dur;
+	bool loop;
+	float delay;
+}
+
+fn bool sample_skeleton_clip(
+	SceneSkeleton* skel,
+	Allocator allocator,
+	String clip_name,
+	int requested_samples,
+	float[]* out_times,
+	rig::Pose[]* out_poses,
+	float* out_duration,
+	bool* out_loop) @local => @pool()
+{
+	sz jcount = skel.joints.len();
+	if (jcount == 0) return false;
+
+	List {SampledClipTrack} tracks;
+	tracks.tinit(jcount);
+	List {float} gathered_times;
+	gathered_times.tinit(64);
+
+	float max_dur = 0.0f;
+	bool any_loop = false;
+	Vec3d zero_pos = { 0.0, 0.0, 0.0 };
+	Vec4d ident_rot = kmath::quat_identity();
+	Vec3d ident_scale = { 1.0, 1.0, 1.0 };
+
+	for (sz ji = 0; ji < jcount; ji++)
+	{
+		SkeletonJoint* j = skel.joints.get_ref(ji);
+		foreach (&b : j.anims)
+		{
+			if (b.effective_clip_name() != clip_name) continue;
+			bool b_loop = b.effective_loop();
+			mesh::AnimSpace b_space = b.effective_space();
+			float src_dur = b.def.effective_duration();
+			float track_dur = src_dur > 0.0f ? (src_dur / b.speed) : 0.0f;
+			float end_t = b.delay + track_dur;
+			if (b_loop) any_loop = true;
+
+			foreach (&tr : b.def.tracks)
+			{
+				if (tr.kind != NODE_ROTATION && tr.kind != NODE_TRANSLATION) continue;
+				if (tr.keys.len() == 0) continue;
+				mesh::AnimChannel ch = mesh::materialize_track_channel(
+					tr, "", src_dur, b_loop, b.phase, b.speed, b.delay,
+					b_space, zero_pos, ident_rot, ident_scale, tmem);
+				if (ch.keys.len() == 0) continue;
+				if (track_dur <= 0.0f) end_t = math::max(end_t, ch.keys[^1].time);
+				foreach (k : ch.keys) gathered_times.push(k.time);
+				tracks.push({
+					.joint_idx = ji,
+					.ch = ch,
+					.track_dur = track_dur,
+					.loop = b_loop,
+					.delay = b.delay,
+				});
+			}
+			if (end_t > max_dur) max_dur = end_t;
+		}
+	}
+
+	if (tracks.len() == 0) return false;
+	if (max_dur <= 0.0f) max_dur = 1.0f;
+
+	float[] times = {};
+	if (requested_samples > 0)
+	{
+		sz n = (sz)math::max(requested_samples, 2);
+		times = alloc::new_array(allocator, float, n);
+		for (sz i = 0; i < n; i++) times[i] = max_dur * (float)i / (float)(n - 1);
+	}
+	else
+	{
+		float[] sorted = gathered_times.array_view();
+		sort::quicksort(sorted);
+		List {float} uniq;
+		uniq.tinit(sorted.len);
+		foreach (t : sorted)
+		{
+			if (uniq.len() == 0 || t - uniq[^1] > 1.0e-5f) uniq.push(t);
+		}
+		if (uniq.len() >= 32)
+		{
+			times = alloc::new_array(allocator, float, uniq.len());
+			times[:uniq.len()] = uniq.array_view()[:uniq.len()];
+		}
+		else
+		{
+			sz n = 48;
+			times = alloc::new_array(allocator, float, n);
+			for (sz i = 0; i < n; i++) times[i] = max_dur * (float)i / (float)(n - 1);
+		}
+	}
+
+	rig::Pose[] poses = alloc::new_array(allocator, rig::Pose, times.len);
+	for (sz s = 0; s < times.len; s++)
+	{
+		poses[s] = rig::rest_pose(allocator, (usz)jcount);
+		float t = times[s];
+		foreach (&tt : tracks)
+		{
+			float st = t;
+			if (tt.loop && tt.delay == 0.0f && tt.track_dur > 1.0e-5f && st > tt.track_dur)
+			{
+				st = st - math::floor(st / tt.track_dur) * tt.track_dur;
+			}
+			float[4] val = mesh::sample_keyframes(tt.ch.keys.array_view(), tt.ch.kind, tt.ch.interp, st);
+			if (tt.ch.kind == NODE_ROTATION)
+			{
+				poses[s].rotations[tt.joint_idx] = ((Quaternionf){ .v = { val[0], val[1], val[2], val[3] } }).normalize();
+			}
+			else if (tt.ch.kind == NODE_TRANSLATION)
+			{
+				poses[s].offsets[tt.joint_idx] = { val[0], val[1], val[2] };
+			}
+		}
+	}
+
+	*out_times = times;
+	*out_poses = poses;
+	*out_duration = max_dur;
+	*out_loop = any_loop;
+	return true;
+}
+
+fn rig::GroundSpec? EvalCtx.parse_feet_arg(
+	&self,
+	Value* v,
+	Allocator allocator,
+	sz line,
+	sz col,
+	String fn_name)
+{
+	if ((v.kind != LIST && v.kind != TUPLE) || v.elems == null)
+	{
+		self.set_errorf(line, col, "%s() feet must be a list of (joint, down, up[, off_floor]) tuples", fn_name);
+		return EVAL_ERROR~;
+	}
+	sz count = v.elems.len();
+	if (count == 0) return {};
+
+	rig::FootContact[] feet = alloc::new_array(allocator, rig::FootContact, count);
+	defer catch
+	{
+		foreach (&f : feet) if (f.joint.len > 0) alloc::free(allocator, f.joint.ptr);
+		alloc::free(allocator, feet);
+	}
+
+	for (sz i = 0; i < count; i++)
+	{
+		Value* item = v.elems.get_ref(i);
+		if ((item.kind != TUPLE && item.kind != LIST) || item.elems == null || item.elems.len() < 3 || item.elems.len() > 4)
+		{
+			self.set_errorf(line, col, "%s() feet entry %d must be (joint, down, up) or (joint, down, up, off_floor)", fn_name, i);
+			return EVAL_ERROR~;
+		}
+		Value* jv = item.elems.get_ref(0);
+		if (jv.kind != STRING || jv.str.len == 0)
+		{
+			self.set_errorf(line, col, "%s() feet entry %d joint name must be a non-empty string", fn_name, i);
+			return EVAL_ERROR~;
+		}
+		double down = self.expect_num(item.elems.get_ref(1), line, col, string::tformat("%s feet down", fn_name))!;
+		double up = self.expect_num(item.elems.get_ref(2), line, col, string::tformat("%s feet up", fn_name))!;
+		if (!math::is_finite(down) || !math::is_finite(up) || down < 0.0 || down > 1.0 || up < 0.0 || up > 1.0)
+		{
+			self.set_errorf(line, col, "%s() feet entry %d down/up phases must be in [0, 1]", fn_name, i);
+			return EVAL_ERROR~;
+		}
+		bool off_floor = item.elems.len() == 4
+			? self.expect_bool(item.elems.get_ref(3), line, col, string::tformat("%s feet off_floor", fn_name))!
+			: false;
+		feet[i] = {
+			.joint = jv.str.copy(allocator),
+			.down = (float)down,
+			.up = (float)up,
+			.off_floor = off_floor,
+		};
+	}
+	return { .feet = feet };
+}
+
+fn Value? EvalCtx.eval_retarget(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
+{
+	Value skel_val;
+	defer skel_val.free();
+	CallArg[] rest;
+	self.extract_skeleton_arg(prog, e, args, piped, "retarget", &skel_val, &rest)!;
+
+	String raw_path = "";
+	sz path_line = e.line;
+	sz path_col = e.col;
+	String single_clip = "";
+	List {String} clip_list;
+	clip_list.tinit(4);
+	bool has_clips_list = false;
+	String as_name = "";
+	bool auto_ground = true;
+	bool every_run = false;
+	rig::GroundSpec feet_spec;
+	defer feet_spec.free(mem);
+	bool has_floor = false;
+	float floor_y = 0.0f;
+	bool keep_root_travel = false;
+	bool clamp = false;
+	bool has_loop = false;
+	bool loop_val = true;
+	double speed = 1.0;
+
+	String[*] pos_names = { "path", "clip", "as", "ground" };
+	sz pos = 0;
+
+	foreach (arg : rest)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "retarget")!;
+		switch (key)
+		{
+			case "path":
+				if (v.kind != STRING || v.str.len == 0)
+				{
+					self.set_error(arg.line, arg.col, "retarget() path must be a non-empty .glb/.gltf path string");
+					return EVAL_ERROR~;
+				}
+				raw_path = v.str.tcopy();
+				path_line = arg.line;
+				path_col = arg.col;
+			case "clip":
+				if (v.kind != STRING)
+				{
+					self.set_error(arg.line, arg.col, "retarget() clip must be a string");
+					return EVAL_ERROR~;
+				}
+				single_clip = v.str.tcopy();
+			case "clips":
+				if ((v.kind != LIST && v.kind != TUPLE) || v.elems == null)
+				{
+					self.set_error(arg.line, arg.col, "retarget() clips must be a list of clip name strings");
+					return EVAL_ERROR~;
+				}
+				clip_list.clear();
+				foreach (i, &cv : *v.elems)
+				{
+					if (cv.kind != STRING || cv.str.len == 0)
+					{
+						self.set_errorf(arg.line, arg.col, "retarget() clips[%d] must be a non-empty string", i);
+						return EVAL_ERROR~;
+					}
+					clip_list.push(cv.str.tcopy());
+				}
+				has_clips_list = clip_list.len() > 0;
+			case "as":
+				if (v.kind != STRING)
+				{
+					self.set_error(arg.line, arg.col, "retarget() as must be a string");
+					return EVAL_ERROR~;
+				}
+				as_name = v.str.tcopy();
+			case "ground":
+				if (v.kind == BOOL)
+				{
+					auto_ground = v.flag;
+				}
+				else if (v.kind == STRING)
+				{
+					switch (v.str.to_lower_tcopy())
+					{
+						case "auto":
+							auto_ground = true;
+						case "every":
+							auto_ground = true;
+							every_run = true;
+						case "none":
+						case "off":
+						case "":
+							auto_ground = false;
+						default:
+							self.set_error(arg.line, arg.col, "retarget() ground must be 'auto', 'every', 'none', or a boolean");
+							return EVAL_ERROR~;
+					}
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "retarget() ground must be 'auto', 'every', 'none', or a boolean");
+					return EVAL_ERROR~;
+				}
+			case "feet":
+				feet_spec.free(mem);
+				feet_spec = self.parse_feet_arg(&v, mem, arg.line, arg.col, "retarget")!;
+			case "floor":
+				floor_y = (float)self.expect_num(&v, arg.line, arg.col, "retarget floor")!;
+				has_floor = true;
+			case "every_run":
+				every_run = self.expect_bool(&v, arg.line, arg.col, "retarget every_run")!;
+			case "keep_root_travel":
+				keep_root_travel = self.expect_bool(&v, arg.line, arg.col, "retarget keep_root_travel")!;
+			case "clamp":
+				clamp = self.expect_bool(&v, arg.line, arg.col, "retarget clamp")!;
+			case "loop":
+				loop_val = self.expect_bool(&v, arg.line, arg.col, "retarget loop")!;
+				has_loop = true;
+			case "speed":
+				speed = self.expect_num(&v, arg.line, arg.col, "retarget speed")!;
+				if (!math::is_finite(speed) || speed <= 0.0)
+				{
+					self.set_error(arg.line, arg.col, "retarget() speed must be finite and > 0");
+					return EVAL_ERROR~;
+				}
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'retarget'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (raw_path.len == 0)
+	{
+		self.set_error(e.line, e.col, "retarget() requires a source .glb/.gltf path");
+		return EVAL_ERROR~;
+	}
+	if (single_clip.len > 0 && has_clips_list)
+	{
+		self.set_error(e.line, e.col, "retarget() cannot combine 'clip' and 'clips'");
+		return EVAL_ERROR~;
+	}
+	if (has_floor)
+	{
+		feet_spec.floor = floor_y;
+		feet_spec.floor_set = true;
+	}
+
+	String resolved = self.resolve_asset_read_path(raw_path, path_line, path_col, "retarget", "glTF animation file", require_exists: true)!;
+	defer alloc::free(self.ev.allocator, resolved);
+
+	gltf::GltfStream? opened = gltf::open(resolved, mem);
+	if (catch err = opened)
+	{
+		self.set_errorf(path_line, path_col, "retarget() failed to open '%s': %s", raw_path, err);
+		return EVAL_ERROR~;
+	}
+	gltf::GltfStream stream = opened;
+	defer stream.close();
+
+	sz avail = stream.gltf.animations.len();
+	if (avail == 0)
+	{
+		self.set_errorf(path_line, path_col, "retarget() file '%s' contains no animations", raw_path);
+		return EVAL_ERROR~;
+	}
+
+	List {int} picked;
+	picked.tinit(avail);
+	if (single_clip.len > 0)
+	{
+		int found = -1;
+		for (sz i = 0; i < avail; i++)
+		{
+			if (stream.gltf.animations[i].name == single_clip)
+			{
+				found = (int)i;
+				break;
+			}
+		}
+		if (found < 0)
+		{
+			self.set_errorf(e.line, e.col, "retarget() clip '%s' not found in '%s'", single_clip, raw_path);
+			return EVAL_ERROR~;
+		}
+		picked.push(found);
+	}
+	else if (has_clips_list)
+	{
+		foreach (wanted : clip_list)
+		{
+			int found = -1;
+			for (sz i = 0; i < avail; i++)
+			{
+				if (stream.gltf.animations[i].name == wanted)
+				{
+					found = (int)i;
+					break;
+				}
+			}
+			if (found < 0)
+			{
+				self.set_errorf(e.line, e.col, "retarget() clip '%s' not found in '%s'", wanted, raw_path);
+				return EVAL_ERROR~;
+			}
+			picked.push(found);
+		}
+	}
+	else
+	{
+		for (sz i = 0; i < avail; i++)
+		{
+			if (stream.gltf.animations[i].name.trim().to_lower_tcopy() == "rest") continue;
+			picked.push((int)i);
+		}
+		if (picked.len() == 0)
+		{
+			self.set_errorf(e.line, e.col, "retarget() found no non-Rest animations in '%s'", raw_path);
+			return EVAL_ERROR~;
+		}
+	}
+
+	if (as_name.len > 0 && picked.len() > 1)
+	{
+		self.set_error(e.line, e.col, "retarget() 'as' can only be used when retargeting a single clip");
+		return EVAL_ERROR~;
+	}
+
+	SceneSkeleton* skel = skel_val.skeleton;
+	rig::Skeleton rskel = skel.to_rig_skeleton(tmem);
+	String[] tnames = skel_joint_names_tcopy(skel);
+	rig::JointLimitSpec[] limits = skel.to_limit_specs(tmem);
+	bool has_limits = skel.has_constrained_limits();
+
+	foreach (anim_idx : picked)
+	{
+		rig::SourceClip? imported = rig::import_gltf_clip_stream(mem, &stream, {
+			.index = anim_idx,
+			.keep_root_travel = keep_root_travel,
+		});
+		if (catch err = imported)
+		{
+			self.set_errorf(e.line, e.col, "retarget() failed to import animation %d from '%s': %s", anim_idx, raw_path, err);
+			return EVAL_ERROR~;
+		}
+		rig::SourceClip src = imported;
+		defer src.free(mem);
+		if (has_loop) src.loop = loop_val;
+
+		rig::RetargetResult? retargeted = rig::retarget_clip(mem, &src, &rskel, tnames, {
+			.auto_ground = auto_ground,
+			.ground_every_run = every_run,
+			.ground = feet_spec,
+			.limits = limits,
+			.clamp_limits = clamp,
+		});
+		if (catch err = retargeted)
+		{
+			self.set_errorf(e.line, e.col, "retarget() failed for clip '%s': %s", src.name, err);
+			return EVAL_ERROR~;
+		}
+		rig::RetargetResult rres = retargeted;
+		defer rres.free(mem);
+
+		if (clamp && has_limits)
+		{
+			foreach (&pose : rres.poses) rig::constrain_pose(&rskel, limits, pose);
+		}
+		if (!rres.usable)
+		{
+			self.res.warnings.push(string::format(
+				self.ev.allocator,
+				"retarget() clip '%s': low skeleton match (%d/%d target joints mapped)",
+				rres.name, rres.matched_joints, skel.joints.len()
+			));
+		}
+
+		float eff_dur = rres.duration;
+		if (speed != 1.0)
+		{
+			float inv = 1.0f / (float)speed;
+			eff_dur *= inv;
+			foreach (&t : rres.times) *t *= inv;
+		}
+
+		String out_name = as_name.len > 0 ? as_name : rres.name;
+		attach_retargeted_poses(skel, self.ev.allocator, out_name, eff_dur, rres.loop, rres.times, rres.poses, replace_clip: true);
+	}
+
+	Value out = skel_val;
+	skel_val = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_ground_clip(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
+{
+	Value skel_val;
+	defer skel_val.free();
+	CallArg[] rest;
+	self.extract_skeleton_arg(prog, e, args, piped, "ground_clip", &skel_val, &rest)!;
+
+	String clip_name = "";
+	rig::GroundSpec feet_spec;
+	defer feet_spec.free(mem);
+	bool has_feet = false;
+	bool has_floor = false;
+	float floor_y = 0.0f;
+	bool every_run = false;
+	int samples = 0;
+
+	String[*] pos_names = { "clip", "feet", "floor" };
+	sz pos = 0;
+
+	foreach (arg : rest)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "ground_clip")!;
+		switch (key)
+		{
+			case "clip":
+				if (v.kind != STRING || v.str.len == 0)
+				{
+					self.set_error(arg.line, arg.col, "ground_clip() clip must be a non-empty string");
+					return EVAL_ERROR~;
+				}
+				clip_name = v.str.tcopy();
+			case "feet":
+				feet_spec.free(mem);
+				feet_spec = self.parse_feet_arg(&v, mem, arg.line, arg.col, "ground_clip")!;
+				has_feet = feet_spec.solves();
+			case "floor":
+				floor_y = (float)self.expect_num(&v, arg.line, arg.col, "ground_clip floor")!;
+				has_floor = true;
+			case "every_run":
+				every_run = self.expect_bool(&v, arg.line, arg.col, "ground_clip every_run")!;
+			case "samples":
+				samples = self.expect_int(&v, arg.line, arg.col, "ground_clip samples")!;
+				if (samples < 0 || samples > 4096)
+				{
+					self.set_error(arg.line, arg.col, "ground_clip() samples must be in 0..4096");
+					return EVAL_ERROR~;
+				}
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'ground_clip'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (clip_name.len == 0)
+	{
+		self.set_error(e.line, e.col, "ground_clip() requires a clip name");
+		return EVAL_ERROR~;
+	}
+
+	SceneSkeleton* skel = skel_val.skeleton;
+	float[] times;
+	rig::Pose[] poses;
+	float duration = 0.0f;
+	bool loop = false;
+	if (!sample_skeleton_clip(skel, mem, clip_name, samples, &times, &poses, &duration, &loop))
+	{
+		self.set_errorf(e.line, e.col, "ground_clip() clip '%s' not found on skeleton", clip_name);
+		return EVAL_ERROR~;
+	}
+	defer
+	{
+		if (times.len > 0) alloc::free(mem, times);
+		foreach (&p : poses) p.free(mem);
+		if (poses.len > 0) alloc::free(mem, poses);
+	}
+
+	rig::Skeleton rskel = skel.to_rig_skeleton(tmem);
+	String[] tnames = skel_joint_names_tcopy(skel);
+
+	if (!has_feet)
+	{
+		feet_spec.free(mem);
+		feet_spec = rig::detect_foot_contacts(mem, &rskel, tnames, poses, loop, every_run);
+	}
+	if (has_floor)
+	{
+		feet_spec.floor = floor_y;
+		feet_spec.floor_set = true;
+	}
+
+	if (feet_spec.solves())
+	{
+		for (sz s = 0; s < times.len; s++)
+		{
+			float t = times[s];
+			float phase = duration > 0.0f
+				? (!loop && t >= duration ? 1.0f : (t / duration - math::floor(t / duration)))
+				: 0.0f;
+			rig::ground_pose(mem, &rskel, tnames, feet_spec, &poses[s], phase);
+		}
+	}
+
+	attach_retargeted_poses(skel, self.ev.allocator, clip_name, duration, loop, times, poses, replace_clip: true);
+
+	Value out = skel_val;
+	skel_val = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_pin_joint(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
+{
+	Value skel_val;
+	defer skel_val.free();
+	CallArg[] rest;
+	self.extract_skeleton_arg(prog, e, args, piped, "pin_joint", &skel_val, &rest)!;
+
+	String joint_name = "";
+	bool has_at = false;
+	Vec3d at_m = { 0.0, 0.0, 0.0 };
+	String clip_name = "";
+	double from_t = 0.0;
+	double to_t = -1.0;
+	double blend = 0.05;
+	bool has_orient = false;
+	Quaternionf orient_q = quaternion::IDENTITY;
+	Vec3d travel_m = { 0.0, 0.0, 0.0 };
+	String relative_to = "";
+	bool clamp = true;
+	int samples = 0;
+
+	String[*] pos_names = { "joint", "at", "clip", "from", "to" };
+	sz pos = 0;
+
+	foreach (arg : rest)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "pin_joint")!;
+		switch (key)
+		{
+			case "joint":
+				if (v.kind != STRING || v.str.len == 0)
+				{
+					self.set_error(arg.line, arg.col, "pin_joint() joint must be a non-empty string");
+					return EVAL_ERROR~;
+				}
+				joint_name = v.str.tcopy();
+			case "at":
+				at_m = self.expect_vec3(&v, arg.line, arg.col, "pin_joint at")!;
+				has_at = true;
+			case "clip":
+				if (v.kind != STRING)
+				{
+					self.set_error(arg.line, arg.col, "pin_joint() clip must be a string");
+					return EVAL_ERROR~;
+				}
+				clip_name = v.str.tcopy();
+			case "from":
+				from_t = self.expect_num(&v, arg.line, arg.col, "pin_joint from")!;
+			case "to":
+				to_t = self.expect_num(&v, arg.line, arg.col, "pin_joint to")!;
+			case "blend":
+				blend = math::max(0.0, self.expect_num(&v, arg.line, arg.col, "pin_joint blend")!);
+			case "orient":
+				if ((v.kind == TUPLE || v.kind == LIST) && v.elems != null && v.elems.len() == 4)
+				{
+					float qx = (float)self.expect_num(v.elems.get_ref(0), arg.line, arg.col, "pin_joint orient x")!;
+					float qy = (float)self.expect_num(v.elems.get_ref(1), arg.line, arg.col, "pin_joint orient y")!;
+					float qz = (float)self.expect_num(v.elems.get_ref(2), arg.line, arg.col, "pin_joint orient z")!;
+					float qw = (float)self.expect_num(v.elems.get_ref(3), arg.line, arg.col, "pin_joint orient w")!;
+					orient_q = ((Quaternionf){ .v = { qx, qy, qz, qw } }).normalize();
+				}
+				else
+				{
+					Vec3d deg = self.expect_vec3(&v, arg.line, arg.col, "pin_joint orient")!;
+					Vec4f q = mesh::euler_deg_to_quat(kmath::vec3d_to_f(deg));
+					orient_q = ((Quaternionf){ .v = { q.x, q.y, q.z, q.w } }).normalize();
+				}
+				has_orient = true;
+			case "travel":
+				travel_m = self.expect_vec3(&v, arg.line, arg.col, "pin_joint travel")!;
+			case "relative_to":
+				if (v.kind != STRING)
+				{
+					self.set_error(arg.line, arg.col, "pin_joint() relative_to must be a string");
+					return EVAL_ERROR~;
+				}
+				relative_to = v.str.tcopy();
+			case "clamp":
+				clamp = self.expect_bool(&v, arg.line, arg.col, "pin_joint clamp")!;
+			case "samples":
+				samples = self.expect_int(&v, arg.line, arg.col, "pin_joint samples")!;
+				if (samples < 0 || samples > 4096)
+				{
+					self.set_error(arg.line, arg.col, "pin_joint() samples must be in 0..4096");
+					return EVAL_ERROR~;
+				}
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'pin_joint'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	if (joint_name.len == 0)
+	{
+		self.set_error(e.line, e.col, "pin_joint() requires a joint name");
+		return EVAL_ERROR~;
+	}
+	if (!has_at && !has_orient)
+	{
+		self.set_error(e.line, e.col, "pin_joint() requires 'at' and/or 'orient'");
+		return EVAL_ERROR~;
+	}
+
+	SceneSkeleton* skel = skel_val.skeleton;
+	if (!@ok(skel.find_joint(joint_name)))
+	{
+		self.set_errorf(e.line, e.col, "pin_joint() unknown joint '%s'", joint_name);
+		return EVAL_ERROR~;
+	}
+	if (relative_to.len > 0 && !@ok(skel.find_joint(relative_to)))
+	{
+		self.set_errorf(e.line, e.col, "pin_joint() unknown relative_to joint '%s'", relative_to);
+		return EVAL_ERROR~;
+	}
+
+	rig::Skeleton rskel = skel.to_rig_skeleton(tmem);
+	String[] tnames = skel_joint_names_tcopy(skel);
+	rig::JointLimitSpec[] limits = skel.to_limit_specs(tmem);
+	float scale = rskel.height() > 1.0e-6f ? rskel.height() : 1.0f;
+
+	rig::LimitClampCtx clamp_ctx = { .skeleton = &rskel, .limits = limits };
+	rig::JointClamp clamp_fn = (clamp && skel.has_constrained_limits()) ? &rig::clamp_with_limits : null;
+
+	rig::PinSpec pin = {
+		.joint = joint_name,
+		.position = has_at,
+		.rotation = has_orient,
+		.at = kmath::vec3d_to_f(at_m) / scale,
+		.travel = kmath::vec3d_to_f(travel_m) / scale,
+		.orient = orient_q,
+		.from = (float)from_t,
+		.to = (float)to_t,
+		.blend = (float)blend,
+		.relative_to = relative_to,
+	};
+
+	if (clip_name.len == 0)
+	{
+		rig::Pose pose = skel.to_rig_pose(mem);
+		defer pose.free(mem);
+		pin.from = 0.0f;
+		pin.to = 1.0f;
+		pin.blend = 0.0f;
+		rig::pin_pose(mem, &rskel, tnames, (&pin)[:1], 0.0f, 1.0f, false, &pose, scale, clamp_fn, &clamp_ctx);
+		for (sz ji = 0; ji < skel.joints.len(); ji++)
+		{
+			Quaternionf q = pose.rotations[ji].normalize();
+			SkeletonJoint* j = skel.joints.get_ref(ji);
+			j.pose_rotation = { q.v.x, q.v.y, q.v.z, q.v.w };
+			j.pose_offset = pose.offsets[ji];
+		}
+		skel.has_pose = true;
+	}
+	else
+	{
+		float[] times;
+		rig::Pose[] poses;
+		float duration = 0.0f;
+		bool loop = false;
+		if (!sample_skeleton_clip(skel, mem, clip_name, samples, &times, &poses, &duration, &loop))
+		{
+			self.set_errorf(e.line, e.col, "pin_joint() clip '%s' not found on skeleton", clip_name);
+			return EVAL_ERROR~;
+		}
+		defer
+		{
+			if (times.len > 0) alloc::free(mem, times);
+			foreach (&p : poses) p.free(mem);
+			if (poses.len > 0) alloc::free(mem, poses);
+		}
+		if (to_t < 0.0) pin.to = duration;
+		for (sz s = 0; s < times.len; s++)
+		{
+			rig::pin_pose(mem, &rskel, tnames, (&pin)[:1], times[s], duration, loop, &poses[s], scale, clamp_fn, &clamp_ctx);
+		}
+		attach_retargeted_poses(skel, self.ev.allocator, clip_name, duration, loop, times, poses, replace_clip: true);
+	}
+
+	Value out = skel_val;
+	skel_val = {};
 	return out;
 }

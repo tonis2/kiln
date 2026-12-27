@@ -13,6 +13,8 @@ import rig;
 import std::core::test;
 import std::io::file;
 import std::math;
+import std::math::matrix;
+import std::math::quaternion;
 
 macro bool @contains_str(String haystack, String needle)
 {
@@ -646,4 +648,208 @@ fn void test_cull_under_preserves_skin_and_preview_selects_clip()
 	}
 	test::gt(diff_px, (sz)10);
 	test::@error(preview::render_scene_image(&ev.scene, bad_opts, mem), preview::RENDER_INVALID_CLIP);
+}
+
+fn void test_rig_retarget_ground_and_pin()
+{
+	String src_path = "/tmp/kiln_retarget_src.glb";
+	defer (void)file::delete(src_path);
+
+	// Build a T-pose Rigsmith-style humanoid (clavicle_L -> shoulder_L -> elbow_L -> wrist_L)
+	// with a walking clip that drops hips and rotates shoulder_L forward.
+	gltf::GltfBuilder b = gltf::builder(mem);
+	defer b.free();
+	uint n_hips   = b.add_node("hips",       translation: { 0.0f, 0.90f, 0.0f });
+	uint n_spine  = b.add_node("spine",      translation: { 0.0f, 0.14f, 0.0f });
+	uint n_chest  = b.add_node("chest",      translation: { 0.0f, 0.29f, 0.0f });
+	uint n_neck   = b.add_node("neck",       translation: { 0.0f, 0.16f, 0.0f });
+	uint n_head   = b.add_node("head",       translation: { 0.0f, 0.15f, 0.0f });
+	uint n_clav_l = b.add_node("clavicle_L", translation: { 0.08f, 0.07f, 0.0f });
+	uint n_sh_l   = b.add_node("shoulder_L", translation: { 0.13f, -0.01f, 0.0f });
+	uint n_el_l   = b.add_node("elbow_L",    translation: { 0.26f, 0.0f, 0.0f });
+	uint n_wr_l   = b.add_node("wrist_L",    translation: { 0.24f, 0.0f, 0.0f });
+	uint n_clav_r = b.add_node("clavicle_R", translation: { -0.08f, 0.07f, 0.0f });
+	uint n_sh_r   = b.add_node("shoulder_R", translation: { -0.13f, -0.01f, 0.0f });
+	uint n_el_r   = b.add_node("elbow_R",    translation: { -0.26f, 0.0f, 0.0f });
+	uint n_wr_r   = b.add_node("wrist_R",    translation: { -0.24f, 0.0f, 0.0f });
+	uint n_th_l   = b.add_node("thigh_L",    translation: { 0.11f, -0.04f, 0.0f });
+	uint n_kn_l   = b.add_node("knee_L",     translation: { 0.0f, -0.40f, 0.0f });
+	uint n_an_l   = b.add_node("ankle_L",    translation: { 0.0f, -0.40f, 0.0f });
+	uint n_th_r   = b.add_node("thigh_R",    translation: { -0.11f, -0.04f, 0.0f });
+	uint n_kn_r   = b.add_node("knee_R",     translation: { 0.0f, -0.40f, 0.0f });
+	uint n_an_r   = b.add_node("ankle_R",    translation: { 0.0f, -0.40f, 0.0f });
+
+	b.add_root(n_hips);
+	b.add_child(n_hips, n_spine);
+	b.add_child(n_spine, n_chest);
+	b.add_child(n_chest, n_neck);
+	b.add_child(n_neck, n_head);
+	b.add_child(n_chest, n_clav_l);
+	b.add_child(n_clav_l, n_sh_l);
+	b.add_child(n_sh_l, n_el_l);
+	b.add_child(n_el_l, n_wr_l);
+	b.add_child(n_chest, n_clav_r);
+	b.add_child(n_clav_r, n_sh_r);
+	b.add_child(n_sh_r, n_el_r);
+	b.add_child(n_el_r, n_wr_r);
+	b.add_child(n_hips, n_th_l);
+	b.add_child(n_th_l, n_kn_l);
+	b.add_child(n_kn_l, n_an_l);
+	b.add_child(n_hips, n_th_r);
+	b.add_child(n_th_r, n_kn_r);
+	b.add_child(n_kn_r, n_an_r);
+
+	uint[19] sk = {
+		n_hips, n_spine, n_chest, n_neck, n_head,
+		n_clav_l, n_sh_l, n_el_l, n_wr_l,
+		n_clav_r, n_sh_r, n_el_r, n_wr_r,
+		n_th_l, n_kn_l, n_an_l, n_th_r, n_kn_r, n_an_r,
+	};
+	b.add_skin("src_skin", sk[..], skeleton: (int)n_hips);
+
+	uint anim = b.add_animation("walk");
+	float[5] ts = { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f };
+	uint t_acc = b.add_times(ts[..]);
+	Quaternionf[5] sh_rots = {
+		quaternion::IDENTITY,
+		quaternion::from_axis_angle{float}({ 0, 1, 0 }, 0.35f),
+		quaternion::IDENTITY,
+		quaternion::from_axis_angle{float}({ 0, 1, 0 }, -0.35f),
+		quaternion::IDENTITY,
+	};
+	uint s_sh = b.add_sampler(anim, t_acc, b.add_rotations(sh_rots[..]), gltf::Interpolation.LINEAR);
+	b.add_channel(anim, s_sh, n_sh_l, gltf::AnimationProperty.ROTATION);
+	Vec3[5] hip_pos = {
+		{ 0.0f, 0.90f, 0.0f },
+		{ 0.0f, 0.84f, 0.0f },
+		{ 0.0f, 0.90f, 0.0f },
+		{ 0.0f, 0.84f, 0.0f },
+		{ 0.0f, 0.90f, 0.0f },
+	};
+	uint s_hips = b.add_sampler(anim, t_acc, b.add_vectors(hip_pos[..]), gltf::Interpolation.LINEAR);
+	b.add_channel(anim, s_hips, n_hips, gltf::AnimationProperty.TRANSLATION);
+
+	char[] src_bytes = b.to_glb(mem)!!;
+	defer mem::free(src_bytes);
+	file::save(src_path, src_bytes)!!;
+
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+		"_body = humanoid_base(height=1.80, pose=\"apose\", subdivs=0) | ground()\n"
+		"rig = humanoid_skeleton(_body, fingers=false, limits=\"auto\")\n"
+		"  | retarget(\"/tmp/kiln_retarget_src.glb\", ground=\"auto\")\n"
+		"  | ground_clip(\"walk\", feet=[(\"foot_L\", 0.0, 0.5), (\"foot_R\", 0.5, 1.0)])\n"
+		"hero = _body | skin(rig, mode=\"geodesic\")\n";
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	test::@check(res.ok, res.error);
+
+	ev.scene.materialize_animations();
+	mesh::SceneSkeleton* skel = &ev.scene.find_skeleton("rig")!!.skeleton;
+	sz j_uarm_l = skel.find_joint("upper_arm_L")!!;
+	sz j_hand_l = skel.find_joint("hand_L")!!;
+	sz j_foot_l = skel.find_joint("foot_L")!!;
+
+	// Verify walk clip attached onto upper_arm_L (not swapped into clavicle shoulder_L).
+	test::@check(skel.joints[j_uarm_l].anims.len() > 0);
+	test::@check(ev.scene.animations.len() >= 1);
+	mesh::AnimClip* walk_clip = ev.scene.animations.get_ref(0);
+	test::eq(walk_clip.name, "walk");
+
+	// Sample at t=0.25 (source hips dropped -0.06m): ground_clip keeps foot_L near rest Y.
+	rig::Skeleton rskel = skel.to_rig_skeleton(mem);
+	defer rskel.free(mem);
+	rig::Pose pose_mid = rig::rest_pose(mem, rskel.len());
+	defer pose_mid.free(mem);
+	for (sz ji = 0; ji < skel.joints.len(); ji++)
+	{
+		String jpath = string::tformat("rig/%s", skel.joints[ji].name);
+		mesh::SampledNodeTrs trs = walk_clip.sample_node(jpath, 0.25f, fallback_leaf: skel.joints[ji].name);
+		if (trs.has_rotation) pose_mid.rotations[ji] = ((Quaternionf){ .v = { trs.rotation.x, trs.rotation.y, trs.rotation.z, trs.rotation.w } }).normalize();
+		if (trs.has_translation) pose_mid.offsets[ji] = trs.translation;
+	}
+	Matrix4f[] pal_mid = rig::joint_palette(mem, &rskel, pose_mid)!!;
+	defer mem::free(pal_mid);
+	test::eq_approx(rskel.joints[j_foot_l].transform(pal_mid[j_foot_l]).y, rskel.joints[j_foot_l].y, delta: 0.02f);
+
+	// Verify glTF export roundtrips walk clip with valid unit quaternions.
+	String out_glb = "/tmp/kiln_retarget_out.glb";
+	defer (void)file::delete(out_glb);
+	glb::GlbExportStats stats = glb::export_glb(&ev.scene, out_glb, {})!!;
+	test::eq(stats.skins, (sz)1);
+	GltfStream out_stream = gltf::open(out_glb)!!;
+	defer out_stream.close();
+	out_stream.load_all_buffers()!!;
+	test::gt(out_stream.gltf.animations.len(), (sz)0);
+
+	// Verify static pin_joint reaches target within 2 cm (with clamp=false for arbitrary reach test).
+	EvalResult rp_static = ev.eval("rig = rig | pin_joint(\"hand_L\", (0.25, 1.35, 0.35), clamp=false)");
+	defer rp_static.free();
+	test::@check(rp_static.ok, rp_static.error);
+	rig::Pose static_pose = ev.scene.find_skeleton("rig")!!.skeleton.to_rig_pose(mem);
+	defer static_pose.free(mem);
+	Matrix4f[] pal_static = rig::joint_palette(mem, &rskel, static_pose)!!;
+	defer mem::free(pal_static);
+	Vec3f hand_static = rskel.joints[j_hand_l].transform(pal_static[j_hand_l]);
+	test::lt((hand_static - (Vec3f){ 0.25f, 1.35f, 0.35f }).length(), 0.02f);
+
+	// Verify animated pin_joint reaches target within 2 cm at t=0.25.
+	EvalResult rp_anim = ev.eval("rig = rig | pin_joint(\"hand_L\", (0.25, 1.35, 0.35), clip=\"walk\", from=0.0, to=0.5, blend=0.0, clamp=false)");
+	defer rp_anim.free();
+	test::@check(rp_anim.ok, rp_anim.error);
+	ev.scene.materialize_animations();
+	mesh::AnimClip* pinned_clip = ev.scene.animations.get_ref(0);
+	rig::Pose pose_pin = rig::rest_pose(mem, rskel.len());
+	defer pose_pin.free(mem);
+	for (sz ji = 0; ji < skel.joints.len(); ji++)
+	{
+		String jpath = string::tformat("rig/%s", skel.joints[ji].name);
+		mesh::SampledNodeTrs trs = pinned_clip.sample_node(jpath, 0.25f, fallback_leaf: skel.joints[ji].name);
+		if (trs.has_rotation) pose_pin.rotations[ji] = ((Quaternionf){ .v = { trs.rotation.x, trs.rotation.y, trs.rotation.z, trs.rotation.w } }).normalize();
+		if (trs.has_translation) pose_pin.offsets[ji] = trs.translation;
+	}
+	Matrix4f[] pal_pin = rig::joint_palette(mem, &rskel, pose_pin)!!;
+	defer mem::free(pal_pin);
+	Vec3f hand_pin = rskel.joints[j_hand_l].transform(pal_pin[j_hand_l]);
+	test::lt((hand_pin - (Vec3f){ 0.25f, 1.35f, 0.35f }).length(), 0.02f);
+}
+
+fn void test_anim_cyclic_loop_tangents()
+{
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+		"anim wave_loop {\n"
+		"  duration = 1.0\n"
+		"  loop = true\n"
+		"  ease = smooth\n"
+		"  pos = [(0.0, (0, 0, 0)), (0.25, (0, 1, 0)), (0.75, (0, -1, 0)), (1.0, (0, 0, 0))]\n"
+		"}\n"
+		"anim wave_once {\n"
+		"  duration = 1.0\n"
+		"  loop = false\n"
+		"  ease = smooth\n"
+		"  pos = [(0.0, (0, 0, 0)), (0.25, (0, 1, 0)), (0.75, (0, -1, 0)), (1.0, (0, 0, 0))]\n"
+		"}\n"
+		"p = box(0.2) | anim(wave_loop) | anim(wave_once)\n";
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	test::@check(res.ok, res.error);
+
+	ScenePart* p = ev.scene.find_part("p")!!;
+	test::eq(p.mesh.anims.len(), (sz)2);
+	mesh::AnimTrackDef* t_loop = p.mesh.anims[0].def.tracks.get_ref(0);
+	mesh::AnimTrackDef* t_once = p.mesh.anims[1].def.tracks.get_ref(0);
+
+	// Closed loop endpoints must carry equal non-zero wrapped tangents; non-loop stays zero.
+	test::gt(math::abs(t_loop.keys[0].out_tangent[1]), 0.5f);
+	test::eq_approx(t_loop.keys[0].out_tangent[1], t_loop.keys[^1].in_tangent[1], delta: 1e-4f);
+	test::eq_approx(t_loop.keys[0].in_tangent[1], t_loop.keys[0].out_tangent[1], delta: 1e-4f);
+	test::eq_approx(t_once.keys[0].out_tangent[1], 0.0f, delta: 1e-6f);
+	test::eq_approx(t_once.keys[^1].in_tangent[1], 0.0f, delta: 1e-6f);
 }

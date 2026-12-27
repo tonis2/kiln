@@ -4023,6 +4023,9 @@ fn BuiltinRoute classify_mat_scene_rig_builtin(String name) @local
 		case "humanoid_skeleton":
 		case "joint_limits":
 		case "pose":
+		case "retarget":
+		case "ground_clip":
+		case "pin_joint":
 			return RIG;
 		default:
 			return NONE;

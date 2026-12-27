@@ -372,7 +372,8 @@ fn void? EvalCtx.populate_rot_track_from_val(
 	mesh::AnimEase eff_ease,
 	sz line,
 	sz col,
-	String fn_name) => @pool()
+	String fn_name,
+	bool cyclic = false) => @pool()
 {
 	if ((keys_val.kind != LIST && keys_val.kind != TUPLE) || keys_val.elems == null || keys_val.elems.len() == 0)
 	{
@@ -436,7 +437,7 @@ fn void? EvalCtx.populate_rot_track_from_val(
 		qkeys.push({ .time = b.time, .value = { qb.x, qb.y, qb.z, qb.w } });
 	}
 
-	mesh::build_eased_track(tr, qkeys.array_view(), eff_ease, is_rot: true);
+	mesh::build_eased_track(tr, qkeys.array_view(), eff_ease, is_rot: true, cyclic: cyclic);
 }
 
 fn void? EvalCtx.populate_scalar_or_vec_track_from_val(
@@ -448,7 +449,8 @@ fn void? EvalCtx.populate_scalar_or_vec_track_from_val(
 	mesh::AnimEase eff_ease,
 	sz line,
 	sz col,
-	String fn_name) => @pool()
+	String fn_name,
+	bool cyclic = false) => @pool()
 {
 	if ((keys_val.kind != LIST && keys_val.kind != TUPLE) || keys_val.elems == null || keys_val.elems.len() == 0)
 	{
@@ -521,7 +523,7 @@ fn void? EvalCtx.populate_scalar_or_vec_track_from_val(
 		raw.push({ .time = (float)t, .value = payload });
 	}
 
-	mesh::build_eased_track(tr, raw.array_view(), eff_ease, is_rot: false);
+	mesh::build_eased_track(tr, raw.array_view(), eff_ease, is_rot: false, cyclic: cyclic);
 }
 
 struct AnimTrackSpec @local
@@ -588,11 +590,11 @@ fn mesh::AnimDef? EvalCtx.build_anim_def_from_track_vals(
 
 		if (spec.kind == NODE_ROTATION)
 		{
-			self.populate_rot_track_from_val(&tr, tv, eff_ease, line, col, fn_name)!;
+			self.populate_rot_track_from_val(&tr, tv, eff_ease, line, col, fn_name, cyclic: loop)!;
 		}
 		else
 		{
-			self.populate_scalar_or_vec_track_from_val(&tr, spec.kind, spec.field_name, tv, eff_ease, line, col, fn_name)!;
+			self.populate_scalar_or_vec_track_from_val(&tr, spec.kind, spec.field_name, tv, eff_ease, line, col, fn_name, cyclic: loop)!;
 		}
 		def.add_track(tr);
 	}

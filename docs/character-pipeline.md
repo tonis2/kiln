@@ -347,13 +347,23 @@ shirt = _shirt | transfer_weights(body, smooth=2)
 vest  = _vest  | transfer_weights(body, smooth=2)
 hair  = _hair  | transfer_weights(body)
 
-# 3. Preview a posed frame or attach keyframed skeletal clips (exported in bone-local frame)
+# 3. Preview a posed frame, attach keyframed clips, or retarget mocap from another .glb/.gltf
 rig = rig | pose([("upper_arm_L", (0, 0, -35)), ("forearm_L", (0, -45, 0))], clamp=true)
 rig = rig | anim("forearm_L", sway(axis=x, angle=25, duration=1.6), clip="wave")
+rig = rig
+  | retarget("mocap_source.glb", clips=["idle", "walk", "run"], ground="auto", loop=true)
+  | retarget("mocap_source.glb", clips=["attack", "hit"], ground="every", loop=false)
+  | retarget("mocap_source.glb", clip="fall", ground="none", loop=false)
+  | ground_clip("walk", feet=[("foot_L", 0.05, 0.35), ("foot_R", 0.55, 0.85)])
+  | pin_joint("hand_L", (0.25, 1.35, 0.35), clip="idle", from=0.0, to=-1.0)
 ```
 
 - **Welded-seam guarantee**: `skin()` runs before `triangulate()` UV/crease splits, so split vertices always carry identical bone indices and weights with zero seam tears.
 - **Geodesic windowing & trunk volume**: By default `skin()` uses `sharpness=2.0`, scale-aware `eps=0` (`(1e-3 * size)^2`), knuckle digit banding, and geodesic windowing (`band=0.45` of bone length; `0` disables). `humanoid_skeleton()` also assigns anatomical trunk/head capsule radii (`grow`) kept inside the shoulder seam so raised arms do not pull the ribcage.
+- **Retargeting, foot grounding & pin IK (`rig.c3l`)**:
+  - `retarget(path, clip="", clips=[], as="", ground="auto|every|none", feet=[], floor=, every_run=false, keep_root_travel=false, clamp=false, loop=, speed=1)` matches arbitrary source rigs by topology/arc length (with parent-consistent exact-name refinement so cross-convention rigs like `shoulder_L` vs `clavicle_L` never collide), folds unmapped intermediate bones through world space, and carries arms cleanly across T-pose ↔ A-pose.
+  - `ground_clip(clip, feet=[], floor=, every_run=false, samples=0)` solves root Y and toe clearance against the target skeleton's own limb lengths using explicit `[(joint, down, up[, off_floor]), ...]` windows or automatic contact detection.
+  - `pin_joint(joint, at=, clip="", from=0, to=-1, blend=0.05, orient=, travel=(0,0,0), relative_to="", clamp=true, samples=0)` runs analytic 2-bone + CCD IK on either the static preview pose (`clip=""`) or a named clip.
 - **Shifting/grounding a rigged asset**: Apply `move`/`rot`/`scale`/`xform` to both the mesh and skeleton (e.g. `_dy = -bounds(hero).min[1]; hero = hero | move(0, _dy, 0); rig = rig | move(0, _dy, 0)`).
 - **Shared skin & glTF safety**: All parts bound to the same skeleton share one glTF `skin` (`inverseBindMatrices`), emit identity root TRS (node-TRS quantization is automatically disabled on skinned primitives), and export `limits="auto"` / `joint_limits(...)` as `KHR_physics_rigid_bodies` joint constraints.
 - **Skinned LODs**: `--lods N` automatically transfers weights onto decimated LOD1..LOD{N-1} meshes.

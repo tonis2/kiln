@@ -296,7 +296,7 @@ fn void align_hemisphere_keys(AnimKeyframe[] keys) @local
 	}
 }
 
-fn float[4] sample_keyframes(AnimKeyframe[] keys, AnimTargetKind kind, AnimInterp interp, float t) @local
+fn float[4] sample_keyframes(AnimKeyframe[] keys, AnimTargetKind kind, AnimInterp interp, float t)
 {
 	sz n = keys.len;
 	if (n == 0) return kind.default_value;
@@ -1088,7 +1088,7 @@ fn SceneClipConfig SceneClipConfig.clone(&self, Allocator allocator)
  @param is_rot : "True for `NODE_ROTATION` quaternion tracks"
  @require dst.allocator != null : "AnimTrackDef not initialized"
 *>
-fn void build_eased_track(AnimTrackDef* dst, AnimKeyframe[] raw_keys, AnimEase ease, bool is_rot) => @pool()
+fn void build_eased_track(AnimTrackDef* dst, AnimKeyframe[] raw_keys, AnimEase ease, bool is_rot, bool cyclic = false) => @pool()
 {
 	dst.keys.clear();
 	dst.ease = ease;
@@ -1130,7 +1130,7 @@ fn void build_eased_track(AnimTrackDef* dst, AnimKeyframe[] raw_keys, AnimEase e
 		case IN_OUT:
 		case SMOOTH:
 			// Zero endpoint tangents yield exact smoothstep for 2 keys; zero-at-extrema clamped
-			// Catmull-Rom prevents overshoot on multi-key cyclic tracks (`bob`, `sway`, `pulse`).
+			// Catmull-Rom prevents overshoot on multi-key tracks. Cyclic closed loops wrap endpoints.
 			for (sz i = 1; i + 1 < n; i++)
 			{
 				float dt_prev = sorted[i].time - sorted[i - 1].time;
@@ -1149,6 +1149,38 @@ fn void build_eased_track(AnimTrackDef* dst, AnimKeyframe[] raw_keys, AnimEase e
 					if (math::abs(cr) > max_mag) cr = cr >= 0.0f ? max_mag : -max_mag;
 					sorted[i].in_tangent[c] = cr;
 					sorted[i].out_tangent[c] = cr;
+				}
+			}
+			if (cyclic && n >= 3)
+			{
+				float end_dot = arr4_dot(sorted[0].value, sorted[n - 1].value);
+				bool closed = is_rot
+					? math::abs(end_dot) > 0.999f
+					: arr4_max_diff(sorted[0].value, sorted[n - 1].value) < 1e-3f;
+				if (closed)
+				{
+					float end_sign = (is_rot && end_dot < 0.0f) ? -1.0f : 1.0f;
+					float dt_prev = sorted[n - 1].time - sorted[n - 2].time;
+					float dt_next = sorted[1].time - sorted[0].time;
+					float dt_span = dt_prev + dt_next;
+					if (dt_prev > 1e-6f && dt_next > 1e-6f && dt_span > 1e-6f)
+					{
+						for (sz c = 0; c < 4; c++)
+						{
+							float dv_prev = end_sign * (sorted[n - 1].value[c] - sorted[n - 2].value[c]);
+							float dv_next = sorted[1].value[c] - sorted[0].value[c];
+							float s_prev = dv_prev / dt_prev;
+							float s_next = dv_next / dt_next;
+							if (s_prev * s_next <= 0.0f) continue;
+							float cr = (dv_next + dv_prev) / dt_span;
+							float max_mag = 3.0f * math::min(math::abs(s_prev), math::abs(s_next));
+							if (math::abs(cr) > max_mag) cr = cr >= 0.0f ? max_mag : -max_mag;
+							sorted[0].in_tangent[c] = cr;
+							sorted[0].out_tangent[c] = cr;
+							sorted[n - 1].in_tangent[c] = end_sign * cr;
+							sorted[n - 1].out_tangent[c] = end_sign * cr;
+						}
+					}
 				}
 			}
 		case IN:
