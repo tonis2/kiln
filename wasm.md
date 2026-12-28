@@ -37,7 +37,7 @@ Build configuration in [project.json](file:///Users/tonis/Documents/c3/kiln/proj
 - `no-entry`: `true`
 - `reloc`: `"none"`
 - `strip-unused`: `true`
-- `opt`: `"O2"`, `debug-info`: `"none"`
+- `opt`: `"O3"`, `debug-info`: `"none"`
 - `link-args`: `["-z", "stack-size=2097152"]` (2 MB linear-memory stack for recursive parser, CSG BVH, CDT, and SDF evaluation)
 - `dependencies-override`: `["gltf", "image", "collision", "rig"]`
 - Weak `@nostrip` math shims in [api.c3](file:///Users/tonis/Documents/c3/kiln/src/wasm/api.c3) bridge 5 symbols absent from C3 0.8.7's `std::math::nolibc`: `fmin`, `fmax`, `fminf`, `fmaxf`, and `tanhf`.
@@ -69,6 +69,7 @@ Call `_initialize()` **once** immediately after instantiation before calling any
 | `kiln_alloc` | `(sz size) -> void*` | Allocates `size` bytes via C3's `mem` allocator (`0` returns `null`). |
 | `kiln_free` | `(void* ptr) -> void` | Frees a pointer returned by `kiln_alloc` (`null` is a no-op). |
 | `kiln_reset` | `() -> void` | Frees module-owned result, error, and info buffers. |
+| `kiln_clear_cache` | `() -> void` | Clears cached UV-space geometry maps retained across `kiln_eval_*` calls (capped automatically at 32 entries). |
 | `kiln_eval_glb` | `(char* src, sz src_len, u32 bake_res, u32 flags) -> i32` | Evaluates `.kiln` source, optionally bakes PBR PNG maps, and writes `.glb` bytes into the result buffer. |
 | `kiln_eval_preview_png` | `(char* src, sz src_len, u32 width, u32 height, u32 view_ord, u32 channel_ord, u32 bake_res, u32 flags) -> i32` | Evaluates and renders an encoded PNG preview into the result buffer. |
 | `kiln_eval_preview_rgba` | `(char* src, sz src_len, u32 width, u32 height, u32 view_ord, u32 channel_ord, u32 bake_res, u32 flags) -> i32` | Evaluates and renders raw RGBA8 pixels (`width * height * 4` bytes) into the result buffer. |
@@ -98,6 +99,7 @@ Call `_initialize()` **once** immediately after instantiation before calling any
 | `SINGLE_ATLAS` | `1 << 5` | GLB, Preview | Pack multi-material parts into a single shared atlas. |
 | `WIREFRAME` | `1 << 6` | Preview | Overlay triangle wireframe edges. |
 | `SKELETON` | `1 << 7` | Preview | Overlay skeleton bones and joints. |
+| `FAST_BAKE` | `1 << 8` | GLB, Preview | Use faster interactive bake settings (`8` AO samples, `4` gutter dilation passes). |
 
 ### Preview Ordinals
 - `view_ord` matches `kiln::preview::PreviewView`: `0=QUAD`, `1=ISO`, `2=FRONT`, `3=BACK`, `4=RIGHT`, `5=LEFT`, `6=TOP`, `7=RING`, `8=STRIP`.

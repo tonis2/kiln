@@ -39,11 +39,28 @@ constset KilnWasmFlags : inline uint
 	SINGLE_ATLAS = 1u << 5,
 	WIREFRAME    = 1u << 6,
 	SKELETON     = 1u << 7,
+	FAST_BAKE    = 1u << 8,
 }
 
 char[] g_result;
 char[] g_error;
 char[] g_info;
+tex::BakeCache g_bake_cache;
+bool g_bake_cache_ready;
+
+fn tex::BakeCache* ensure_bake_cache() @local
+{
+	if (!g_bake_cache_ready)
+	{
+		g_bake_cache.init(mem);
+		g_bake_cache_ready = true;
+	}
+	else if (g_bake_cache.geom_maps.len() + g_bake_cache.transfer_maps.len() > 32)
+	{
+		g_bake_cache.clear();
+	}
+	return &g_bake_cache;
+}
 
 fn void clear_buf(char[]* buf) @local
 {
@@ -115,12 +132,16 @@ fn void append_warnings_json(DString* out, List {String}* warnings) @local
 fn bool build_bake_opts(uint bake_res, uint flags, tex::SceneBakeOptions* out) @local
 {
 	bool do_bake = (flags & KilnWasmFlags.BAKE) != 0;
+	bool fast = (flags & KilnWasmFlags.FAST_BAKE) != 0;
 	*out = {
 		.bake = {
 			.res = bake_res == 0 ? tex::DEFAULT_BAKE_RES : bake_res,
+			.ao_samples = fast ? 8 : 0,
+			.gutter_px = fast ? 4 : 0,
 			.threads = 1,
 		},
 		.synth = {
+			.gutter_px = fast ? 4 : 0,
 			.threads = 1,
 		},
 		.skip_flat_materials = (flags & KilnWasmFlags.SKIP_FLAT) != 0,
@@ -177,6 +198,14 @@ fn void kiln_reset() @cname("kiln_reset") @wasm
 	clear_buf(&g_result);
 	clear_buf(&g_error);
 	clear_buf(&g_info);
+}
+
+<*
+ Clear cached UV-space geometry maps retained across `kiln_eval_*` calls.
+*>
+fn void kiln_clear_cache() @cname("kiln_clear_cache") @wasm
+{
+	if (g_bake_cache_ready) g_bake_cache.clear();
 }
 
 <* Return pointer to the last binary output buffer (`.glb`, `.png`, or RGBA8). *>
@@ -238,7 +267,7 @@ fn int kiln_eval_glb(char* src, sz src_len, uint bake_res, uint flags) @cname("k
 
 		if (do_bake)
 		{
-			tex::BakedScene? bs = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, &ev.bake_cache, mem);
+			tex::BakedScene? bs = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, ensure_bake_cache(), mem);
 			if (catch err = bs)
 			{
 				set_error_str(string::tformat("Bake failed: %s", err));
@@ -342,7 +371,7 @@ fn int eval_preview_impl(
 
 		if (do_bake)
 		{
-			tex::BakedScene? bs = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, &ev.bake_cache, mem);
+			tex::BakedScene? bs = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, ensure_bake_cache(), mem);
 			if (catch err = bs)
 			{
 				set_error_str(string::tformat("Bake failed: %s", err));
