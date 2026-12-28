@@ -697,7 +697,7 @@ fn bool inspect_filter_issue_matches(mesh::LintIssue* iss, InspectFilter* f) @lo
 
 fn PolyMesh*? find_proto_leaf_mesh(mesh::Scene* scene, mesh::ProtoId pid, String rel_path) @local
 {
-	if (scene == null || pid == mesh::INVALID_PROTO || (sz)pid >= scene.prototypes.len()) return NOT_FOUND~;
+	if (scene == null || pid == mesh::INVALID_PROTO || (ulong)pid >= (ulong)scene.prototypes.len()) return NOT_FOUND~;
 	mesh::ScenePrototype* pr = scene.prototypes.get_ref((sz)pid);
 	switch (pr.kind)
 	{
@@ -976,7 +976,7 @@ fn sz group_tri_count(mesh::Scene* scene, mesh::SceneGroup* grp, int depth) @pri
 fn sz proto_tri_count(mesh::Scene* scene, mesh::ProtoId pid, int depth = 0) @private
 {
 	if (scene == null || depth >= MAX_INSPECT_PROTO_DEPTH) return 0;
-	if (pid == mesh::INVALID_PROTO || (sz)pid >= scene.prototypes.len()) return 0;
+	if (pid == mesh::INVALID_PROTO || (ulong)pid >= (ulong)scene.prototypes.len()) return 0;
 	mesh::ScenePrototype* pr = scene.prototypes.get_ref((sz)pid);
 	switch (pr.kind)
 	{
@@ -990,7 +990,7 @@ fn sz proto_tri_count(mesh::Scene* scene, mesh::ProtoId pid, int depth = 0) @pri
 
 fn String proto_kind_label(mesh::Scene* scene, mesh::ProtoId pid) @private
 {
-	if (scene == null || pid == mesh::INVALID_PROTO || (sz)pid >= scene.prototypes.len()) return "unknown";
+	if (scene == null || pid == mesh::INVALID_PROTO || (ulong)pid >= (ulong)scene.prototypes.len()) return "unknown";
 	switch (scene.prototypes.get_ref((sz)pid).kind)
 	{
 		case MESH:     return "mesh";

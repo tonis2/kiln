@@ -3738,7 +3738,7 @@ fn void? collect_proto_group_leaves(
 
 fn sz? ensure_baked_prototype(ProtoBuildCtx* ctx, mesh::ProtoId proto_id) @local => @pool()
 {
-	if (proto_id == mesh::INVALID_PROTO || (sz)proto_id >= ctx.scene.prototypes.len()) return -1;
+	if (proto_id == mesh::INVALID_PROTO || (ulong)proto_id >= (ulong)ctx.scene.prototypes.len()) return -1;
 	foreach (i, &existing : ctx.baked.prototypes)
 	{
 		if (existing.proto_id == proto_id) return (sz)i;

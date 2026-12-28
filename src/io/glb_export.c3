@@ -4269,7 +4269,7 @@ fn void? collect_unbaked_proto_group_leaves(
 
 fn EmittedProto*? ensure_unbaked_proto(GlbExportCtx* ctx, mesh::ProtoId proto_id) @private => @pool()
 {
-	if (proto_id == mesh::INVALID_PROTO || (sz)proto_id >= ctx.proto_cache.len) return null;
+	if (proto_id == mesh::INVALID_PROTO || (ulong)proto_id >= (ulong)ctx.proto_cache.len) return null;
 	EmittedProto* ep = &ctx.proto_cache[(sz)proto_id];
 	if (ep.built) return ep;
 

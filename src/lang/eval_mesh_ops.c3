@@ -1582,7 +1582,7 @@ fn ProtoId? EvalCtx.intern_instance_target(&self, Value* target, String hint_nam
 	switch (target.kind)
 	{
 		case MESH:
-			if (self.ev.scene.prototypes.len() >= (sz)mesh::INVALID_PROTO)
+			if ((ulong)self.ev.scene.prototypes.len() >= (ulong)mesh::INVALID_PROTO)
 			{
 				self.set_error(line, col, "Scene prototype table is full");
 				return EVAL_ERROR~;
@@ -1598,7 +1598,7 @@ fn ProtoId? EvalCtx.intern_instance_target(&self, Value* target, String hint_nam
 			return self.ev.scene.intern_mesh_prototype(&prepared, hint_name);
 
 		case GROUP:
-			if (self.ev.scene.prototypes.len() >= (sz)mesh::INVALID_PROTO)
+			if ((ulong)self.ev.scene.prototypes.len() >= (ulong)mesh::INVALID_PROTO)
 			{
 				self.set_error(line, col, "Scene prototype table is full");
 				return EVAL_ERROR~;
@@ -1611,7 +1611,7 @@ fn ProtoId? EvalCtx.intern_instance_target(&self, Value* target, String hint_nam
 				self.set_error(line, col, "instances() target must be a mesh, group, or external_ref()");
 				return EVAL_ERROR~;
 			}
-			if (self.ev.scene.prototypes.len() >= (sz)mesh::INVALID_PROTO)
+			if ((ulong)self.ev.scene.prototypes.len() >= (ulong)mesh::INVALID_PROTO)
 			{
 				self.set_error(line, col, "Scene prototype table is full");
 				return EVAL_ERROR~;

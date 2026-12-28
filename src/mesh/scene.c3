@@ -1605,7 +1605,7 @@ fn void SceneInstanceSet.adopt_implicit_clip(&self, String clip_name)
 fn bool SceneInstanceSet.has_geometry(&self, Scene* scene)
 {
 	if (scene == null || self.transforms.len() == 0) return false;
-	if (self.proto_id == INVALID_PROTO || (sz)self.proto_id >= scene.prototypes.len()) return false;
+	if (self.proto_id == INVALID_PROTO || (ulong)self.proto_id >= (ulong)scene.prototypes.len()) return false;
 	ScenePrototype* pr = scene.prototypes.get_ref((sz)self.proto_id);
 	switch (pr.kind)
 	{
@@ -1628,7 +1628,7 @@ fn bool SceneInstanceSet.has_geometry(&self, Scene* scene)
 fn Aabb3d SceneInstanceSet.aabb(&self, Scene* scene, Mat4d parent_xform = kmath::mat4d_identity())
 {
 	if (scene == null || self.transforms.len() == 0) return {};
-	if (self.proto_id == INVALID_PROTO || (sz)self.proto_id >= scene.prototypes.len()) return {};
+	if (self.proto_id == INVALID_PROTO || (ulong)self.proto_id >= (ulong)scene.prototypes.len()) return {};
 
 	ScenePrototype* pr = scene.prototypes.get_ref((sz)self.proto_id);
 	Aabb3d proto_box;
@@ -3067,7 +3067,7 @@ fn bool scene_group_struct_equals(SceneGroup* a, SceneGroup* b) @local
  @param [&in] src : "Source prototype mesh"
  @param name : "Optional prototype label stored on insertion (copied)"
  @require self.allocator != null : "Scene not initialized"
- @require self.prototypes.len() < (sz)INVALID_PROTO : "Prototype table full"
+ @require (ulong)self.prototypes.len() < (ulong)INVALID_PROTO : "Prototype table full"
 
  @return "Prototype id in `self.prototypes`"
 *>
@@ -3099,7 +3099,7 @@ fn ProtoId Scene.intern_mesh_prototype(&self, PolyMesh* src, String name = "")
  @param [&in] src : "Source prototype group"
  @param name : "Optional prototype label stored on insertion (copied)"
  @require self.allocator != null : "Scene not initialized"
- @require self.prototypes.len() < (sz)INVALID_PROTO : "Prototype table full"
+ @require (ulong)self.prototypes.len() < (ulong)INVALID_PROTO : "Prototype table full"
 
  @return "Prototype id in `self.prototypes`"
 *>
@@ -3134,7 +3134,7 @@ fn ProtoId Scene.intern_group_prototype(&self, SceneGroup* src, String name = ""
  @param name : "Optional prototype label stored on insertion (copied)"
  @require self.allocator != null : "Scene not initialized"
  @require uri.len > 0 : "External URI cannot be empty"
- @require self.prototypes.len() < (sz)INVALID_PROTO : "Prototype table full"
+ @require (ulong)self.prototypes.len() < (ulong)INVALID_PROTO : "Prototype table full"
 
  @return "Prototype id in `self.prototypes`"
 *>
@@ -3208,7 +3208,7 @@ fn ProtoId Scene.intern_external_prototype(
 *>
 fn ScenePrototype*? Scene.find_prototype(&self, ProtoId id)
 {
-	if (id == INVALID_PROTO || (sz)id >= self.prototypes.len()) return PART_NOT_FOUND~;
+	if (id == INVALID_PROTO || (ulong)id >= (ulong)self.prototypes.len()) return PART_NOT_FOUND~;
 	return self.prototypes.get_ref((sz)id);
 }
 

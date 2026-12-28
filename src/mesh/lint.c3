@@ -1869,7 +1869,7 @@ fn void lint_register_proto_ref(
 	String part_filter
 ) @local
 {
-	if (pid == INVALID_PROTO || (sz)pid >= targets.len) return;
+	if (pid == INVALID_PROTO || (ulong)pid >= (ulong)targets.len) return;
 	bool matches = part_filter.len > 0 && lint_name_matches_filter(set_path, part_filter);
 	ProtoLintTarget* t = &targets[(sz)pid];
 	if (!t.used)
@@ -2182,8 +2182,8 @@ fn void propagate_instanced_ground_support(
 	double pad = contact_eps + 1e-4;
 	foreach (&pl : placements)
 	{
+		if (pl.proto_id == INVALID_PROTO || (ulong)pl.proto_id >= (ulong)pcount) continue;
 		sz pi = (sz)pl.proto_id;
-		if (pl.proto_id == INVALID_PROTO || pi >= pcount) continue;
 		if (!proto_ready[pi])
 		{
 			ScenePrototype* pr = scene.prototypes.get_ref(pi);
