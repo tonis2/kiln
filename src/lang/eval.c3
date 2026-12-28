@@ -6370,6 +6370,19 @@ fn String? EvalCtx.resolve_import_path(&self, String raw_path, sz line, sz col)
 	);
 }
 
+<* Embedded `std/*.kiln` module paths bundled in WASM builds. *>
+String[*] embedded_std_modules @feat(WASM) = {
+	"std/anatomy.kiln",
+	"std/anim.kiln",
+	"std/arch.kiln",
+	"std/characters.kiln",
+	"std/hardware.kiln",
+	"std/masks.kiln",
+	"std/materials.kiln",
+	"std/organic.kiln",
+	"std/vfx.kiln",
+};
+
 fn String? lookup_embedded_std(String raw_path) @local @feat(WASM)
 {
 	switch (raw_path)
@@ -6385,6 +6398,25 @@ fn String? lookup_embedded_std(String raw_path) @local @feat(WASM)
 		case "std/vfx.kiln":        return (String)$embed("../../std/vfx.kiln");
 		default:                    return EVAL_ERROR~;
 	}
+}
+
+<*
+ Look up an embedded `std/*.kiln` module by short name (e.g. `"organic"`), filename, or `"std/..."` path.
+
+ @param [in] raw_path : "Module name or path (trimmed, ASCII case-insensitive)"
+ @return? EVAL_ERROR
+
+ @return "Borrowed static source text for the embedded std module"
+*>
+fn String? get_embedded_std(String raw_path) @feat(WASM) => @pool()
+{
+	String s = raw_path.trim();
+	if (s.len == 0) return EVAL_ERROR~;
+	if (try exact = lookup_embedded_std(s)) return exact;
+	String lower = s.to_lower_tcopy();
+	if (!lower.starts_with("std/")) lower = string::tformat("std/%s", lower);
+	if (!lower.ends_with(".kiln")) lower = string::tformat("%s.kiln", lower);
+	return lookup_embedded_std(lower);
 }
 
 fn void? EvalCtx.eval_import_stmt(&self, Stmt stmt)

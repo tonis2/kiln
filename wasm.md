@@ -76,6 +76,9 @@ Call `_initialize()` **once** immediately after instantiation before calling any
 | `kiln_decode_ktx2_rgba` | `(char* data, sz data_len) -> i32` | Decodes mip 0 of a KTX2 container (BasisU or VkFormat) to RGBA8 pixels without clearing `g_bake_cache`. |
 | `kiln_eval_preview_png` | `(char* src, sz src_len, u32 width, u32 height, u32 view_ord, u32 channel_ord, u32 bake_res, u32 flags) -> i32` | Evaluates and renders an encoded PNG preview into the result buffer. |
 | `kiln_eval_preview_rgba` | `(char* src, sz src_len, u32 width, u32 height, u32 view_ord, u32 channel_ord, u32 bake_res, u32 flags) -> i32` | Evaluates and renders raw RGBA8 pixels (`width * height * 4` bytes) into the result buffer. |
+| `kiln_get_spec` | `(char* topic, sz topic_len) -> i32` | Returns concise `.kiln` reference docs for `topic` (empty selects `core`) without clearing `g_bake_cache`. |
+| `kiln_get_std` | `(char* name, sz name_len) -> i32` | Returns an embedded `std/*.kiln` module source, or a JSON array of bundled paths when `name` is empty or `"list"`, without clearing `g_bake_cache`. |
+| `kiln_inspect_json` | `(char* src, sz src_len, char* part_filter, sz part_len, u32 flags) -> i32` | Evaluates `.kiln` source and emits JSON scene bounds, per-part metrics, and optional assembly lint contacts/issues (capped at 64 entries) without clearing `g_bake_cache`. |
 | `kiln_result_ptr` | `() -> char*` | Pointer to last binary output (`.glb`, `.png`, or RGBA8). |
 | `kiln_result_len` | `() -> sz` | Byte length of last binary output. |
 | `kiln_error_ptr` | `() -> char*` | Pointer to last UTF-8 error message. |
@@ -105,6 +108,14 @@ Call `_initialize()` **once** immediately after instantiation before calling any
 | `FAST_BAKE` | `1 << 8` | GLB, Preview | Use faster interactive bake settings (`8` AO samples, `4` gutter dilation passes). |
 | `BATCH_FLAT` | `1 << 9` | GLB | Merge matte opaque dielectric flat primitives per mesh via `COLOR_0`. |
 | `NO_AO` | `1 << 10` | GLB, Preview | Disable raytraced AO during baking. |
+
+### Inspect Flags Bitmask (`kiln_inspect_json`)
+
+| Flag | Bit | Description |
+| --- | --- | --- |
+| `LINT` | `1 << 0` | Include `contacts` and `issues` diagnostics from `mesh::lint_scene`. |
+| `CROSS_GROUP` | `1 << 1` | Exclude intra-group contact pairs sharing a top-level prefix. |
+| `NO_CONTACTS` | `1 << 2` | Omit pairwise `contacts` while keeping `issues` and part bounds. |
 
 ### Preview Ordinals
 - `view_ord` matches `kiln::preview::PreviewView`: `0=QUAD`, `1=ISO`, `2=FRONT`, `3=BACK`, `4=RIGHT`, `5=LEFT`, `6=TOP`, `7=RING`, `8=STRIP`.

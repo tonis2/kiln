@@ -15,7 +15,9 @@ import ktx::codec;
 import ktx::container;
 import ktx::util;
 import kiln::glb;
+import kiln::kmath;
 import kiln::lang;
+import kiln::mesh;
 import kiln::preview;
 import kiln::tex;
 
@@ -55,6 +57,14 @@ constset KilnWasmTexFormat : inline uint
 	KTX2       = 1,
 	KTX2_UASTC = 2,
 	KTX2_ETC1S = 3,
+}
+
+<* Feature bitmask passed via `flags` to `kiln_inspect_json`. *>
+constset KilnWasmInspectFlags : inline uint
+{
+	LINT        = 1u << 0,
+	CROSS_GROUP = 1u << 1,
+	NO_CONTACTS = 1u << 2,
 }
 
 char[] g_result;
@@ -142,6 +152,20 @@ fn void append_warnings_json(DString* out, List {String}* warnings) @local
 		}
 	}
 	out.append_char(']');
+}
+
+fn double safe_json_num(double v) @local => math::is_finite(v) ? v : 0.0;
+
+fn void append_vec3_json(DString* out, kmath::Vec3d v) @local
+{
+	out.appendf("[%.4f,%.4f,%.4f]", safe_json_num(v.x), safe_json_num(v.y), safe_json_num(v.z));
+}
+
+fn bool inspect_part_matches(String name, String filter) @local
+{
+	if (filter.len == 0) return true;
+	if (name == filter) return true;
+	return name.len > filter.len && name[:filter.len] == filter && name[filter.len] == '/';
 }
 
 fn bool build_bake_opts_ex(
@@ -732,6 +756,275 @@ fn int kiln_eval_preview_rgba(
 	uint flags) @cname("kiln_eval_preview_rgba") @wasm
 {
 	return eval_preview_impl(src, src_len, width, height, view_ord, channel_ord, bake_res, flags, encode_png: false);
+}
+
+<*
+ Fetch concise progressive `.kiln` reference documentation for `topic`.
+
+ Preserves `g_bake_cache`. Writes UTF-8 doc text into `g_result` on success, or an error
+ message into `g_error` when `topic` is unknown.
+
+ @param [in] topic : "UTF-8 topic name or alias (empty selects `core`)"
+ @param topic_len : "Byte length of `topic`"
+
+ @return "`KilnWasmStatus.OK` (`0`) on success, `KilnWasmStatus.INVALID_ARGS` (`1`) on unknown topic"
+*>
+fn int kiln_get_spec(char* topic, sz topic_len) @cname("kiln_get_spec") @wasm
+{
+	kiln_reset();
+	String t = (topic != null && topic_len > 0) ? (String)topic[:topic_len] : "";
+	if (!lang::is_known_spec_topic(t))
+	{
+		set_error_str(lang::get_spec(t));
+		return KilnWasmStatus.INVALID_ARGS;
+	}
+	String doc = lang::get_spec(t);
+	set_buf_copy(&g_result, (char[])doc);
+	return KilnWasmStatus.OK;
+}
+
+<*
+ Fetch an embedded `std/*.kiln` module source, or list available module paths as a JSON array.
+
+ Preserves `g_bake_cache`. Empty name or `"list"` returns a JSON array of bundled paths in `g_result`.
+
+ @param [in] name : "Module name, filename, 'std/...' path, or 'list'/empty"
+ @param name_len : "Byte length of `name`"
+
+ @return "`KilnWasmStatus.OK` (`0`) on success, `KilnWasmStatus.INVALID_ARGS` (`1`) on unknown module"
+*>
+fn int kiln_get_std(char* name, sz name_len) @cname("kiln_get_std") @wasm
+{
+	kiln_reset();
+	String n = (name != null && name_len > 0) ? ((String)name[:name_len]).trim() : "";
+	@pool()
+	{
+		if (n.len == 0 || n.to_lower_tcopy() == "list")
+		{
+			DString out;
+			out.tinit(256);
+			out.append_char('[');
+			foreach (i, mod_path : lang::embedded_std_modules)
+			{
+				if (i > 0) out.append_char(',');
+				append_json_escaped(&out, mod_path);
+			}
+			out.append_char(']');
+			set_buf_copy(&g_result, (char[])out.str_view());
+			return KilnWasmStatus.OK;
+		}
+		String? src = lang::get_embedded_std(n);
+		if (catch src)
+		{
+			set_error_str(string::tformat("Unknown std module '%s'. Available: anatomy, anim, arch, characters, hardware, masks, materials, organic, vfx", n));
+			return KilnWasmStatus.INVALID_ARGS;
+		}
+		set_buf_copy(&g_result, (char[])src);
+		return KilnWasmStatus.OK;
+	};
+}
+
+<*
+ Evaluate a `.kiln` script and emit scene bounds, per-part metrics, and optional assembly lint JSON.
+
+ Preserves `g_bake_cache`. Writes UTF-8 JSON into `g_result` and caps `contacts`/`issues` at 64 entries.
+
+ @param [in] src : "Pointer to UTF-8 `.kiln` source bytes"
+ @param src_len : "Length of `src` in bytes"
+ @param [in] part_filter : "Optional part or group prefix filter (null/empty includes all parts)"
+ @param part_len : "Byte length of `part_filter`"
+ @param flags : "Bitmask of `KilnWasmInspectFlags`"
+
+ @return "`KilnWasmStatus` code (`0` on success)"
+*>
+fn int kiln_inspect_json(
+	char* src,
+	sz src_len,
+	char* part_filter,
+	sz part_len,
+	uint flags) @cname("kiln_inspect_json") @wasm
+{
+	kiln_reset();
+	if (src == null || src_len <= 0)
+	{
+		set_error_str("Empty source buffer");
+		return KilnWasmStatus.INVALID_ARGS;
+	}
+
+	const sz MAX_LIST_ITEMS = 64;
+
+	@pool()
+	{
+		lang::Evaluator ev;
+		ev.init(mem);
+		defer ev.free();
+
+		lang::EvalResult er = ev.eval((String)src[:src_len]);
+		defer er.free();
+		if (!er.ok)
+		{
+			set_error_str(er.error);
+			return KilnWasmStatus.EVAL_ERROR;
+		}
+
+		String pf = (part_filter != null && part_len > 0) ? ((String)part_filter[:part_len]).trim() : "";
+		bool include_lint = (flags & KilnWasmInspectFlags.LINT) != 0;
+		bool cross_group = (flags & KilnWasmInspectFlags.CROSS_GROUP) != 0;
+		bool no_contacts = (flags & KilnWasmInspectFlags.NO_CONTACTS) != 0;
+
+		mesh::LintOptions opts = mesh::default_lint_options();
+		opts.part_name = pf;
+		if (cross_group) opts.contacts_mode = mesh::ContactsMode.CROSS_GROUP;
+
+		mesh::SceneLintReport report = mesh::lint_scene(&ev.scene, opts, mem);
+		defer report.free();
+
+		kmath::Aabb3d scene_bounds;
+		foreach (&p : report.parts)
+		{
+			if (p.inv.bounds.valid) scene_bounds.merge(p.inv.bounds);
+		}
+
+		sz err_count = 0;
+		sz warn_count = 0;
+		sz info_count = 0;
+		foreach (&iss : report.issues)
+		{
+			switch (iss.severity)
+			{
+				case "error":   err_count++;
+				case "warning": warn_count++;
+				case "info":    info_count++;
+				default:        break;
+			}
+		}
+
+		DString out;
+		out.tinit(2048);
+		out.append_string(`{"summary":{"parts":`);
+		out.appendf(
+			`%d,"tris":%d,"verts":%d,"draw_calls":%d,"materials":%d,"bounds":{"valid":%s,"min":`,
+			report.total_parts,
+			report.total_tris,
+			report.total_verts,
+			report.draw_calls,
+			report.unique_materials,
+			scene_bounds.valid ? "true" : "false"
+		);
+		append_vec3_json(&out, scene_bounds.valid ? scene_bounds.min : (kmath::Vec3d){ 0, 0, 0 });
+		out.append_string(`,"max":`);
+		append_vec3_json(&out, scene_bounds.valid ? scene_bounds.max : (kmath::Vec3d){ 0, 0, 0 });
+		out.append_string(`,"size":`);
+		append_vec3_json(&out, scene_bounds.size());
+		out.append_string(`,"center":`);
+		append_vec3_json(&out, scene_bounds.center());
+		out.appendf(
+			`},"issue_counts":{"error":%d,"warning":%d,"info":%d}},"parts":[`,
+			err_count,
+			warn_count,
+			info_count
+		);
+
+		sz emitted_parts = 0;
+		foreach (&p : report.parts)
+		{
+			if (!inspect_part_matches(p.name, pf)) continue;
+			if (emitted_parts > 0) out.append_char(',');
+			emitted_parts++;
+
+			out.append_string(`{"name":`);
+			append_json_escaped(&out, p.name);
+			out.appendf(
+				`,"verts":%d,"tris":%d,"watertight":%s,"ok":%s,"volume":%.5f,"surface_area":%.5f,"min":`,
+				p.inv.verts,
+				p.inv.tris,
+				p.inv.watertight ? "true" : "false",
+				p.inv.ok ? "true" : "false",
+				safe_json_num(p.inv.volume),
+				safe_json_num(p.inv.surface_area)
+			);
+			append_vec3_json(&out, p.inv.bounds.valid ? p.inv.bounds.min : (kmath::Vec3d){ 0, 0, 0 });
+			out.append_string(`,"max":`);
+			append_vec3_json(&out, p.inv.bounds.valid ? p.inv.bounds.max : (kmath::Vec3d){ 0, 0, 0 });
+			out.append_string(`,"size":`);
+			append_vec3_json(&out, p.inv.bounds.size());
+			out.append_string(`,"center":`);
+			append_vec3_json(&out, p.inv.bounds.center());
+			out.append_string(`,"pivot":`);
+			append_vec3_json(&out, p.pivot);
+			out.appendf(
+				`,"grounded":%s,"supported":%s,"has_uvs":%s,"uv_coverage":%.4f,"materials":%d,"collider":`,
+				p.grounded ? "true" : "false",
+				p.supported ? "true" : "false",
+				p.has_uvs ? "true" : "false",
+				safe_json_num(p.uv_coverage),
+				p.material_count
+			);
+			append_json_escaped(&out, p.collider.label());
+			out.append_char('}');
+		}
+		out.append_string(`],"contacts":[`);
+
+		sz contacts_total = 0;
+		if (include_lint && !no_contacts)
+		{
+			sz emitted_contacts = 0;
+			foreach (&r : report.relations)
+			{
+				if (pf.len > 0 && !inspect_part_matches(r.part_a, pf) && !inspect_part_matches(r.part_b, pf)) continue;
+				if (cross_group && mesh::is_intra_group_pair(r.part_a, r.part_b)) continue;
+				contacts_total++;
+				if (emitted_contacts >= MAX_LIST_ITEMS) continue;
+				if (emitted_contacts > 0) out.append_char(',');
+				emitted_contacts++;
+
+				out.append_string(`{"part_a":`);
+				append_json_escaped(&out, r.part_a);
+				out.append_string(`,"part_b":`);
+				append_json_escaped(&out, r.part_b);
+				out.append_string(`,"kind":`);
+				append_json_escaped(&out, r.kind.label());
+				out.appendf(`,"distance":%.5f,"penetration":%.5f`, safe_json_num(r.distance), safe_json_num(r.penetration));
+				if (r.has_contact_pos)
+				{
+					out.append_string(`,"contact_pos":`);
+					append_vec3_json(&out, r.contact_pos);
+				}
+				out.append_char('}');
+			}
+		}
+
+		out.appendf(`],"contacts_total":%d,"issues":[`, contacts_total);
+		if (include_lint)
+		{
+			sz emitted_issues = 0;
+			foreach (&iss : report.issues)
+			{
+				if (emitted_issues >= MAX_LIST_ITEMS) break;
+				if (emitted_issues > 0) out.append_char(',');
+				emitted_issues++;
+
+				out.append_string(`{"severity":`);
+				append_json_escaped(&out, iss.severity);
+				out.append_string(`,"code":`);
+				append_json_escaped(&out, iss.code);
+				out.append_string(`,"part":`);
+				append_json_escaped(&out, iss.part);
+				out.append_string(`,"other_part":`);
+				append_json_escaped(&out, iss.other_part);
+				out.append_string(`,"message":`);
+				append_json_escaped(&out, iss.message);
+				out.append_char('}');
+			}
+		}
+
+		out.appendf(`],"issues_total":%d,"warnings":`, include_lint ? report.issues.len() : 0);
+		append_warnings_json(&out, &er.warnings);
+		out.append_char('}');
+		set_buf_copy(&g_result, (char[])out.str_view());
+	};
+
+	return KilnWasmStatus.OK;
 }
 
 // Bridge missing C3 0.8.7 std::math::nolibc symbols required by LLVM/kiln on freestanding wasm32.
