@@ -3656,7 +3656,7 @@ fn Value? EvalCtx.eval_op_paint_vcolor(&self, Program* prog, Expr e, Value* targ
 				opts.value = (float)self.expect_num(&v, arg.line, arg.col, "paint_vcolor value")!;
 			case "color":
 				opts.color = self.expect_color(&v, arg.line, arg.col, "paint_vcolor color")!;
-			case "image": case "path":
+			case "image":
 				if (v.kind != STRING || v.str.len == 0)
 				{
 					self.set_error(arg.line, arg.col, "paint_vcolor() image must be a non-empty file path string");
