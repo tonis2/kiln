@@ -39,7 +39,7 @@ const double MIN_LOD_RATIO = 0.05;
 <* Maximum valid per-step LOD triangle retention ratio. *>
 const double MAX_LOD_RATIO = 0.95;
 
-const double DEFAULT_UNWRAP_ANGLE_DEG @local = 45.0;
+const double DEFAULT_UNWRAP_ANGLE_DEG @local = 48.0;
 const double LOD_SHARP_ANGLE_DEG @local = 35.0;
 // Auto gutter targets ~4 texels (one 4x4 KTX2 block) so seams stay bleed-free without
 // starving small charts or wasting atlas area at 1024-4096px.
@@ -167,7 +167,7 @@ struct SceneBakeOptions
 {
 	BakeOptions bake;                    // geometry map bake settings (res, AO, sharp edges, dilation)
 	SynthOptions synth;                  // PBR synthesis settings (bump strength, gutter, threads)
-	double unwrap_angle_deg;             // auto-unwrap chart angle threshold (`<= 0` -> `45.0`)
+	double unwrap_angle_deg;             // auto-unwrap chart angle threshold (`<= 0` -> `48.0`)
 	double unwrap_margin;                // auto-unwrap UV gutter margin (`<= 0` -> ~4 texels for bake res)
 	String part_name;                    // empty = bake all visible parts; non-empty = isolate that part
 	bool merge_all;                      // when true and `part_name` empty, merge visible parts into `"merged"`
@@ -2407,6 +2407,18 @@ fn BakedPart? bake_one_mesh(
 	return out;
 }
 
+fn bool material_is_textured_or_procedural(
+	mesh::MatId mid,
+	HashMap {mesh::MatId, TexProgram}* shaders) @local
+{
+	if (shaders == null) return false;
+	if (try sh = shaders.get_ref(mid))
+	{
+		return sh.is_procedural || sh.direct.enabled || sh.export_layers.len() > 0;
+	}
+	return false;
+}
+
 // Pack every visible part into one shared [0, 1]^2 UV atlas and synthesize a single shared
 // PBR texture set while preserving each part's separate glTF node, pivot, collider, and LODs.
 fn bool? bake_shared_scene_atlas(
@@ -2501,6 +2513,33 @@ fn bool? bake_shared_scene_atlas(
 		foreach (&wm : work_meshes)
 		{
 			part_src_tris.push(build_src_uv_tri(scene, wm, shaders, opts, false, ident, allocator));
+		}
+	}
+
+	bool has_textured = false;
+	foreach (&wm : work_meshes)
+	{
+		foreach (&f : wm.faces)
+		{
+			if (material_is_textured_or_procedural(f.material, shaders))
+			{
+				has_textured = true;
+				break;
+			}
+		}
+		if (has_textured) break;
+	}
+	if (has_textured)
+	{
+		foreach (&wm : work_meshes)
+		{
+			foreach (&f : wm.faces)
+			{
+				if (f.uv_weight <= 0.0f && !material_is_textured_or_procedural(f.material, shaders))
+				{
+					f.uv_weight = 0.40f;
+				}
+			}
 		}
 	}
 

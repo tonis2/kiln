@@ -211,6 +211,12 @@ fn int cmp_chart_order_area_desc(ChartOrder a, ChartOrder b) @local
 	return 0;
 }
 
+enum SkylineMetric : char
+{
+	MIN_TOP,
+	MIN_Y_LOW,
+}
+
 fn int cmp_chart_order_width_desc(ChartOrder a, ChartOrder b) @local
 {
 	if (a.width > b.width + 1e-12) return -1;
@@ -220,6 +226,24 @@ fn int cmp_chart_order_width_desc(ChartOrder a, ChartOrder b) @local
 	if (a.chart_idx < b.chart_idx) return -1;
 	if (a.chart_idx > b.chart_idx) return 1;
 	return 0;
+}
+
+fn int cmp_chart_order_max_side_desc(ChartOrder a, ChartOrder b) @local
+{
+	double max_a = math::max(a.width, a.height);
+	double max_b = math::max(b.width, b.height);
+	if (max_a > max_b + 1e-12) return -1;
+	if (max_a < max_b - 1e-12) return 1;
+	return cmp_chart_order_area_desc(a, b);
+}
+
+fn int cmp_chart_order_perim_desc(ChartOrder a, ChartOrder b) @local
+{
+	double perim_a = a.width + a.height;
+	double perim_b = b.width + b.height;
+	if (perim_a > perim_b + 1e-12) return -1;
+	if (perim_a < perim_b - 1e-12) return 1;
+	return cmp_chart_order_area_desc(a, b);
 }
 
 // Project chart vertices onto the plane perpendicular to `n_proj`, aligned to 2D PCA axes.
@@ -1576,7 +1600,8 @@ fn bool pack_skyline_try(
 	double scale,
 	double m_eff,
 	double bin_size,
-	PackPlacement[] out_placements) @local => @pool()
+	PackPlacement[] out_placements,
+	SkylineMetric metric = MIN_TOP) @local => @pool()
 {
 	List {SkylineSeg} sky;
 	sky.tinit(charts.len * 2 + 8);
@@ -1621,10 +1646,24 @@ fn bool pack_skyline_try(
 				double top = y_max + rh;
 				if (top > bin_size + 1e-12) continue;
 
-				if (!placed
-					|| top < best_top - 1e-12
-					|| (math::abs(top - best_top) <= 1e-12 && y_max < best_y - 1e-12)
-					|| (math::abs(top - best_top) <= 1e-12 && math::abs(y_max - best_y) <= 1e-12 && x < best_x))
+				bool better = false;
+				if (!placed)
+				{
+					better = true;
+				}
+				else if (metric == MIN_TOP)
+				{
+					better = top < best_top - 1e-12
+						|| (math::abs(top - best_top) <= 1e-12 && y_max < best_y - 1e-12)
+						|| (math::abs(top - best_top) <= 1e-12 && math::abs(y_max - best_y) <= 1e-12 && x < best_x);
+				}
+				else
+				{
+					better = y_max < best_y - 1e-12
+						|| (math::abs(y_max - best_y) <= 1e-12 && top < best_top - 1e-12)
+						|| (math::abs(y_max - best_y) <= 1e-12 && math::abs(top - best_top) <= 1e-12 && x < best_x);
+				}
+				if (better)
 				{
 					placed = true;
 					best_top = top;
@@ -1727,14 +1766,15 @@ fn double search_pack_scale(
 	double s_hi,
 	double m_eff,
 	double bin_size,
-	PackPlacement[] placements) @local
+	PackPlacement[] placements,
+	SkylineMetric metric = MIN_TOP) @local
 {
 	double lo = s_lo;
 	double hi = s_hi;
 	for (int iter = 0; iter < UV_PACK_BSEARCH_ITERS; iter++)
 	{
 		double mid = 0.5 * (lo + hi);
-		if (pack_skyline_try(charts, order, mid, m_eff, bin_size, placements))
+		if (pack_skyline_try(charts, order, mid, m_eff, bin_size, placements, metric))
 		{
 			lo = mid;
 		}
@@ -2097,8 +2137,11 @@ fn bool pack_shape_place_chart(
 		if (max_y < 0) continue;
 
 		int stride = 1;
-		if (chart_count >= 32 && cw > 32 && ch_cells > 32) stride = 2;
-		if (chart_count >= 64 && cw > 96 && ch_cells > 96) stride = 4;
+		if (is_rect)
+		{
+			if (chart_count >= 32 && cw > 32 && ch_cells > 32) stride = 2;
+			if (chart_count >= 64 && cw > 96 && ch_cells > 96) stride = 4;
+		}
 
 		int gx;
 		int gy;
@@ -2245,14 +2288,17 @@ fn void? pack_charts_into_unit_square(
 		s_hi = math::min(bound_dim, bound_area);
 	}
 
-	double best_s = search_pack_scale(charts, best_order, 0.0, s_hi, m_eff, bin_size, placements);
+	SkylineMetric best_metric = MIN_TOP;
+	double best_s = search_pack_scale(charts, best_order, 0.0, s_hi, m_eff, bin_size, placements, best_metric);
 
-	// Probe alternate sort orders and binary-search only if they strictly improve `best_s`.
+	// Probe alternate sort orders and placement metrics, binary-searching only if they strictly improve `best_s`.
 	if (n_charts > 2 && best_s > 0.0 && best_s < s_hi * (1.0 - 1e-5))
 	{
-		ChartOrderCmp[2] alt_cmps = {
+		ChartOrderCmp[4] alt_cmps = {
 			&cmp_chart_order_area_desc,
 			&cmp_chart_order_width_desc,
+			&cmp_chart_order_max_side_desc,
+			&cmp_chart_order_perim_desc,
 		};
 		ChartOrder[] alt_order = alloc::new_array(tmem, ChartOrder, n_charts);
 		foreach (cmp : alt_cmps)
@@ -2261,24 +2307,48 @@ fn void? pack_charts_into_unit_square(
 			sort::quicksort(alt_order, cmp);
 
 			double probe = math::min(s_hi, best_s * (1.0 + 1e-4));
-			if (!pack_skyline_try(charts, alt_order, probe, m_eff, bin_size, placements)) continue;
+			if (!pack_skyline_try(charts, alt_order, probe, m_eff, bin_size, placements, MIN_TOP)) continue;
 
-			double cand_s = search_pack_scale(charts, alt_order, probe, s_hi, m_eff, bin_size, placements);
+			double cand_s = search_pack_scale(charts, alt_order, probe, s_hi, m_eff, bin_size, placements, MIN_TOP);
 			if (cand_s > best_s)
 			{
 				best_s = cand_s;
+				best_metric = MIN_TOP;
 				for (sz i = 0; i < n_charts; i++) best_order[i] = alt_order[i];
 				if (best_s >= s_hi * (1.0 - 1e-5)) break;
+			}
+		}
+
+		if (best_s < s_hi * (1.0 - 1e-5))
+		{
+			// Probe winning order first, then area_desc and max_side_desc, under MIN_Y_LOW.
+			for (sz p = 0; p < 3; p++)
+			{
+				for (sz i = 0; i < n_charts; i++) alt_order[i] = best_order[i];
+				if (p == 1) sort::quicksort(alt_order, &cmp_chart_order_area_desc);
+				if (p == 2) sort::quicksort(alt_order, &cmp_chart_order_max_side_desc);
+
+				double probe = math::min(s_hi, best_s * (1.0 + 1e-4));
+				if (!pack_skyline_try(charts, alt_order, probe, m_eff, bin_size, placements, MIN_Y_LOW)) continue;
+
+				double cand_s = search_pack_scale(charts, alt_order, probe, s_hi, m_eff, bin_size, placements, MIN_Y_LOW);
+				if (cand_s > best_s)
+				{
+					best_s = cand_s;
+					best_metric = MIN_Y_LOW;
+					for (sz i = 0; i < n_charts; i++) best_order[i] = alt_order[i];
+					if (best_s >= s_hi * (1.0 - 1e-5)) break;
+				}
 			}
 		}
 	}
 
 	// Pull back a hair from Skyline's binary-search boundary so float32 rounding never causes contact.
 	double s_final = best_s * (1.0 - 1e-6);
-	if (!pack_skyline_try(charts, best_order, s_final, m_eff, bin_size, placements))
+	if (!pack_skyline_try(charts, best_order, s_final, m_eff, bin_size, placements, best_metric))
 	{
 		s_final = best_s;
-		if (!pack_skyline_try(charts, best_order, s_final, m_eff, bin_size, placements))
+		if (!pack_skyline_try(charts, best_order, s_final, m_eff, bin_size, placements, best_metric))
 		{
 			return UV_UNWRAP_FAILED~;
 		}
@@ -2299,9 +2369,10 @@ fn void? pack_charts_into_unit_square(
 		&& shape_hi > s_final * 1.01
 		&& (shape_fill < 0.96 || s_final < s_hi * 0.96))
 	{
-		ChartOrderCmp[2] shape_cmps = {
+		ChartOrderCmp[3] shape_cmps = {
 			&cmp_chart_order_area_desc,
 			&cmp_chart_order_width_desc,
+			&cmp_chart_order_max_side_desc,
 		};
 		ChartOrder[] shape_order = alloc::new_array(tmem, ChartOrder, n_charts);
 		PackPlacement[] cand_placements = alloc::new_array(tmem, PackPlacement, n_charts);
