@@ -157,21 +157,3 @@ Parts can author their exact collider shape directly in `.kiln` (`plinth | colli
 | `capsule` | Deduplicated Y-axis bounding capsule implicit shape |
 | `convex` (aliases `quickhull`, `hull`) | Single QuickHull convex hull written as a collision-only glTF mesh (`convexHull: true`, never drawn visually) |
 | `mesh` | Exact triangle-mesh collider referencing the visual mesh (`convexHull: false`) |
-
-### Loading in `three.c3`
-
-Export with KTX2 textures and colliders:
-
-```bash
-kiln bake examples/golem.kiln --res 512 --textures ktx2 --collider convex --out golem.glb
-```
-
-Instantiate directly in `three.c3` with physics enabled (native Y-up, meters, zero axis swizzling):
-
-```js
-const golemAsset = three.load('golem.glb');
-const golem = golemAsset.instantiate({ physics: true });
-scene.add(golem);
-```
-
-`three.c3` automatically attaches all `KHR_physics_rigid_bodies` / `KHR_implicit_shapes` shapes and collision-only convex hull proxies for physics simulation and raycasting while keeping visual draw calls separate.
