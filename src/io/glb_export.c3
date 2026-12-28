@@ -408,6 +408,7 @@ struct GlbExportCtx @private
 	List {EmittedSkeleton} emitted_skeletons;
 	HashMap {String, sz} skeleton_cache;
 	HashMap {uint, JointNodeRef} joint_node_map;
+	HashMap {ulong, uint} part_tex_mat_cache;
 	GlbExportStats stats;
 }
 
@@ -454,6 +455,7 @@ fn void GlbExportCtx.init(
 	self.emitted_skeletons.init(allocator);
 	self.skeleton_cache.init(allocator);
 	self.joint_node_map.init(allocator);
+	self.part_tex_mat_cache.init(allocator);
 }
 
 fn void GlbExportCtx.free(&self)
@@ -468,6 +470,7 @@ fn void GlbExportCtx.free(&self)
 		self.emitted_skeletons.free();
 		self.skeleton_cache.free();
 		self.joint_node_map.free();
+		self.part_tex_mat_cache.free();
 		self.dedup.free();
 		self.tracker.free();
 	}
@@ -1966,7 +1969,7 @@ fn bool is_batchable_flat_material(MaterialDef def) @private
 fn bool bucket_has_textures(GlbExportCtx* ctx, MatId mid, tex::BakedPart* baked_part) @private
 {
 	if (ctx.shared_mat_override >= 0) return true;
-	if (baked_part != null && @ok(baked_part.find_texture(mid))) return true;
+	if (baked_part != null && (@ok(baked_part.find_texture(mid)) || @ok(baked_part.find_shared_tex_ref(mid)))) return true;
 	if (ctx.opts.baked != null && @ok(ctx.opts.baked.find_shared_texture(mid))) return true;
 	return false;
 }
@@ -1983,6 +1986,22 @@ fn bool bucket_uses_vcolor_mask(GlbExportCtx* ctx, MatId mid, tex::BakedPart* ba
 				if (el.mask_source == VERTEX_COLOR) return true;
 			}
 			return false;
+		}
+		if (try pref = baked_part.find_shared_tex_ref(mid))
+		{
+			if (ctx.opts.baked != null && pref.owner_part_idx < ctx.opts.baked.parts.len())
+			{
+				tex::BakedPart* owner = ctx.opts.baked.parts.get_ref(pref.owner_part_idx);
+				if (pref.owner_tex_idx < owner.textures.len())
+				{
+					tex::BakedPbrTextures* obtex = owner.textures.get_ref(pref.owner_tex_idx);
+					foreach (&el : obtex.export_layers)
+					{
+						if (el.mask_source == VERTEX_COLOR) return true;
+					}
+					return false;
+				}
+			}
 		}
 	}
 	if (ctx.opts.baked != null)
@@ -2343,16 +2362,53 @@ fn uint? resolve_bucket_material(
 	sz mkey = (sz)mid;
 	if (baked_part != null)
 	{
-		if (try btex = baked_part.find_texture(mid))
+		foreach (ti, om : baked_part.mat_ids)
+		{
+			if (om != mid) continue;
+			if (mkey < baked_mat_remap.len && baked_mat_remap[mkey] >= 0)
+			{
+				return (uint)baked_mat_remap[mkey];
+			}
+			tex::BakedPbrTextures* btex = baked_part.textures.get_ref(ti);
+			ulong key = (ulong)(uptr)btex;
+			if (try cached = ctx.part_tex_mat_cache.get(key))
+			{
+				if (mkey < baked_mat_remap.len) baked_mat_remap[mkey] = (int)cached;
+				return cached;
+			}
+			String label = baked_part.shared_label_prefix.len > 0 ? baked_part.shared_label_prefix : baked_part.part_name;
+			uint gltf_mat = emit_baked_material(
+				ctx, label, multi_part, baked_part.single_atlas, mid, btex)!;
+			ctx.part_tex_mat_cache[key] = gltf_mat;
+			if (mkey < baked_mat_remap.len) baked_mat_remap[mkey] = (int)gltf_mat;
+			return gltf_mat;
+		}
+		if (try pref = baked_part.find_shared_tex_ref(mid))
 		{
 			if (mkey < baked_mat_remap.len && baked_mat_remap[mkey] >= 0)
 			{
 				return (uint)baked_mat_remap[mkey];
 			}
-			uint gltf_mat = emit_baked_material(
-				ctx, baked_part.part_name, multi_part, baked_part.single_atlas, mid, btex)!;
-			if (mkey < baked_mat_remap.len) baked_mat_remap[mkey] = (int)gltf_mat;
-			return gltf_mat;
+			if (ctx.opts.baked != null && pref.owner_part_idx < ctx.opts.baked.parts.len())
+			{
+				tex::BakedPart* owner = ctx.opts.baked.parts.get_ref(pref.owner_part_idx);
+				if (pref.owner_tex_idx < owner.textures.len())
+				{
+					tex::BakedPbrTextures* obtex = owner.textures.get_ref(pref.owner_tex_idx);
+					ulong key = (ulong)(uptr)obtex;
+					if (try cached = ctx.part_tex_mat_cache.get(key))
+					{
+						if (mkey < baked_mat_remap.len) baked_mat_remap[mkey] = (int)cached;
+						return cached;
+					}
+					String label = owner.shared_label_prefix.len > 0 ? owner.shared_label_prefix : owner.part_name;
+					uint gltf_mat = emit_baked_material(
+						ctx, label, multi_part, owner.single_atlas, mid, obtex)!;
+					ctx.part_tex_mat_cache[key] = gltf_mat;
+					if (mkey < baked_mat_remap.len) baked_mat_remap[mkey] = (int)gltf_mat;
+					return gltf_mat;
+				}
+			}
 		}
 	}
 

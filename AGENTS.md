@@ -1,6 +1,7 @@
 # kiln
 
 Read `https://github.com/tonis2/claude-skills/tree/main/c3` before writing or refactoring C3 code. Target C3 0.8.6+ syntax strictly.
+When authoring `.kiln` scripts, examples, or MCP guidance, read [`docs/agent-quickstart.md`](docs/agent-quickstart.md) first.
 
 ## Build & Test
 

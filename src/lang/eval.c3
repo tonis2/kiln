@@ -3916,6 +3916,7 @@ enum BuiltinRoute : char @local
 	REGION_QUERY,
 	BOUNDS,
 	FACE_PLANE,
+	SURFACE_HIT,
 	FRAME,
 	XFORM_VEC,
 	MIRROR_X_HINT,
@@ -4171,9 +4172,11 @@ fn BuiltinRoute classify_sel_builder_geo_builtin(String name) @local
 		case "region_center":
 		case "region_normal":
 			return REGION_QUERY;
-		case "bounds":      return BOUNDS;
-		case "face_plane":  return FACE_PLANE;
-		case "frame":       return FRAME;
+		case "bounds":        return BOUNDS;
+		case "face_plane":    return FACE_PLANE;
+		case "surface_hit":
+		case "surface_point": return SURFACE_HIT;
+		case "frame":         return FRAME;
 		case "xform_point":
 		case "xform_dir":   return XFORM_VEC;
 		case "mirror_x":    return MIRROR_X_HINT;
@@ -4398,6 +4401,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case REGION_QUERY:  return self.eval_region_query_builtin(prog, e, args, piped);
 		case BOUNDS:        return self.eval_bounds_builtin(prog, e, args, piped);
 		case FACE_PLANE:    return self.eval_face_plane_builtin(prog, e, args, piped);
+		case SURFACE_HIT:   return self.eval_surface_hit_builtin(prog, e, args, piped);
 		case FRAME:         return self.eval_frame_builtin(prog, e, args, piped);
 		case XFORM_VEC:     return self.eval_xform_vec_builtin(prog, e, args, piped);
 

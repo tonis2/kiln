@@ -41,12 +41,12 @@ body = import_mesh("artist_base.obj", scale=1.0, center=true, ground=true) | tra
 | Operation | Description |
 |---|---|
 | `move(x, y, z)` / `move(x=, y=, z=)` | Translate by `(x, y, z)` meters (keyword form omits zero axes) |
-| `rot(rx, ry, rz)` / `rot(x=, y=, z=)` | Intrinsic XYZ Euler rotation in degrees (`Rz * Ry * Rx`) |
+| `rot(rx, ry, rz)` / `rot(x=, y=, z=)` | Intrinsic XYZ Euler rotation in degrees (`Rz * Ry * Rx`). Right-handed signs: `+rx` rotates `+Y → +Z`, `+ry` rotates `+Z → +X`, `+rz` rotates `+X → +Y` |
 | `rx(deg)` / `ry(deg)` / `rz(deg)` | Single-axis rotation helpers in degrees (works on meshes, groups, instances, SDFs, and rig nodes) |
 | `frame(pos=(0,0,0), rot=(0,0,0), scale=1)` | Construct a reusable local coordinate frame record `{ pos, rot, scale }` |
 | `xform(frame=, pos=, rot=, scale=, inverse=false)` | Apply a frame (or explicit TRS) transform, or its inverse when `inverse=true` |
 | `xform_point(v, frame=, inverse=false)` / `xform_dir(v, frame=, inverse=false)` | Transform a 3D point (with translation/scale) or direction vector through a `frame` |
-| `scale(s)` / `scale(sx, sy, sz)` | Uniform or per-axis scale (negative mirror scales automatically preserve CCW winding) |
+| `scale(s)` / `scale(sx, sy, sz)` | Uniform or per-axis scale (negative mirror scales automatically flip triangle winding to preserve outward CCW normals; prefer `mirror(axis=x, keep=false)` or `ry(180)` for reflected parts) |
 | `align(axis, min\|center\|max, val=0)` | Snap AABB bound along `x`, `y`, or `z` to `val` |
 | `on(base, gap=0)` | Stack `min.y` onto `base.max.y + gap` |
 | `against(target, side=front, at=(0,0), embed=0, gap=0, target_faces=)` | Snap mesh or `group` against `target`'s (or `"group/child"` path's) `front`/`back`/`left`/`right`/`top`/`bottom` (or `"±x"`/`"±y"`/`"±z"`) side, optionally restricted to `target_faces=` (e.g. `by_tag("stone")`), with tangent offset `at`, `embed`, and `gap` |
@@ -61,13 +61,14 @@ body = import_mesh("artist_base.obj", scale=1.0, center=true, ground=true) | tra
 | `merge(a, b, ...)` / `a + b` / `assemble { ... }` / `merge { ... }` | Combine meshes or lists of meshes into one `PolyMesh`, preserving/backfilling metric UVs (`empty()` is the identity; `with <ops> { ... }` applies modifiers to the assembled result) |
 | `bounds(x)` | Return `{ min, max, center, size }` AABB record for a mesh, group, or instanced set |
 | `face_plane(mesh, sel\|tag=)` | Compute fitted `{ normal, offset, center }` plane record for selected or tagged faces |
+| `surface_hit(target, origin, dir=, max_dist=0, offset=0)` | Raycast (or nearest-surface query when `dir` is omitted; alias `surface_point`) returning `{ hit, pos, normal, dist }` with outward interpolated `normal` — ideal for seating headlights, lamps, badges, and mounts flush onto curved `loft`/SDF hulls |
 | `trim_against(neighbor, side=, faces=, tag=, plane=, embed=0, gap=0, cap=1)` | Slice and cap a mesh flush against a neighbor's face, tagged plane, or explicit `plane=` record |
 
 > **Group propagation**: `mat(...)`, `color(...)`, `tag(...)`/`region(...)`, `add_tag(...)`, `remove_tag(...)`, `uv_project(...)`, `uv_transform(...)`, `uv_jitter(...)`, `trim(...)`, `collider(...)`, `paint_vcolor(...)`, `tint(...)`, `vcolor_jitter(...)`, `vcolor_ao(...)`, `vcolor_grad(...)`, `rx`/`ry`/`rz`, `xform(...)`, and `against(...)` work directly on `group(...)` (and recursively on nested groups), letting you style, UV-project, trim-map, tag, vertex-paint/tint, transform, collide, or wall-snap whole assemblies in one pipe stage.
 
 ### GPU Instancing (`EXT_mesh_gpu_instancing`)
 
-Use `instances()`, `instance()`, or `instanced=true` on `array()`/`radial()` to repeat props, foliage, fasteners, or `group(...)` assemblies without duplicating vertex buffers:
+Use `instances()`, `instance()`, or `instanced=true` on `array()`/`radial()` to repeat props, foliage, fasteners, wheels, or `group(...)` assemblies without duplicating vertex buffers **or baked texture sets** (one prototype bake shared across every instance):
 
 - **`instances(target, transforms)`** (or `target | instances(transforms)`): Accepts a `MESH` or `GROUP` and a list/tuple of placements. Each placement is either:
   - A `(x, y, z)` translation tuple shorthand, or
@@ -94,6 +95,16 @@ bay_row     = group(post=_post, cap=box(0.2, 0.05, 0.2) | on(_post)) | array(4, 
 ## 2D Profiles, Curves & Solid Builders
 
 Curve evaluators return lists of 3-tuples `(x, y, z)` directly consumable by `sweep()` and `deform("curve")`. All solid builders produce watertight meshes with outward CCW winding and default metric UVs (`1.0 UV = 1.0 m`).
+
+**2D → 3D plane mapping (`extrude2d`, `loft`):**
+
+| `axis` | 2D profile `(u, v)` maps to | Extruded / lofted coordinate `h` |
+| --- | --- | --- |
+| `y` *(default)* | `(x, z)` | `y` |
+| `z` | `(x, y)` | `z` |
+| `x` | `(z, y)` | `x` |
+
+Tip: when building side-profile parts such as fender flares or wheel arches with `axis=x`, write 2D points as `(z, y)` so arcs sweep forward/back along `Z` and up/down along `Y`.
 
 | Function | Description |
 |---|---|
@@ -127,6 +138,10 @@ arch_facade = extrude2d(
   holes=[arch2d(1.6, 2.4, segs=12, base_y=0.35)],
   axis=z
 )
+
+# Seat a badge or headlamp flush onto a curved hull with surface_hit()
+hit = surface_hit(hull, (0.62, 0.65, 3.0), dir=(0, 0, -1), offset=0.01)
+lamp = box(0.28, 0.11, 0.04) | move(hit.pos[0], hit.pos[1], hit.pos[2])
 ```
 
 ## Topology & Surface Modifiers

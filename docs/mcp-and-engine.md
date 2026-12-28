@@ -45,6 +45,7 @@ Inspect scene topology, bounds, UV coverage, texel density, materials, budget `s
 | `part` | `string` | `""` | Optional part name filter; omit for all visible parts |
 | `topic` | `string` | `""` | Return concise `.kiln` spec text instead of scene metrics |
 | `lint` | `boolean` | `false` | Include triangle-level `contacts` and structured `lint` issues |
+| `contacts` | `string` | `"all"` | Contact filter mode when `lint=true`: `all`, `cross-group`, or `summary` |
 
 ### 3. `export`
 
@@ -115,26 +116,26 @@ Manage session transaction history:
 
 ## Progressive `spec` Discovery
 
-Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (or CLI `kiln spec --topic <name>`) on demand across **16 topics**:
+Start with [`agent-quickstart.md`](agent-quickstart.md) for up-front best practices. Agents avoid loading large monolithic prompts by calling `inspect(topic=...)` (or CLI `kiln spec --topic <name>`) on demand across **17 topics**:
 
-`core` (default), `modeling`, `booleans` (alias `csg`), `sculpt` (aliases `sdf`, `decimate`), `selectors`, `curves`, `geo` (aliases `scatter`, `points`, `geo_pipe`), `deform`, `materials`, `tex_nodes` (aliases `nodes`, `tex_graph`, `graph`), `presets`, `uv`, `trim` (aliases `trim_sheet`, `trim_sheets`, `vcolor`), `vfx` (aliases `anim`, `animation`), `expressions`, `mcp`.
+`core` (default), `modeling`, `booleans` (alias `csg`), `sculpt` (aliases `sdf`, `decimate`), `selectors`, `curves`, `geo` (aliases `scatter`, `points`, `geo_pipe`), `rig` (aliases `rigging`, `skin`, `skeleton`), `deform`, `materials`, `tex_nodes` (aliases `nodes`, `tex_graph`, `graph`), `presets`, `uv`, `trim` (aliases `trim_sheet`, `trim_sheets`, `vcolor`), `vfx` (aliases `anim`, `animation`), `expressions`, `mcp`.
 
-CLI `kiln inspect` also supports `--compact`, `--severity error|warning|info`, `--contacts cross-group`, and `--print "<expr>"` (evaluate a query like `bounds(wall)` or `face_plane(wall, tag="east_wall")` without re-exporting).
+CLI `kiln inspect` also supports `--compact`, `--severity error|warning|info`, `--contacts cross-group`, and `--print "<expr>"` (evaluate a query like `bounds(wall)`, `surface_hit(hull, (0,0.6,3), dir=(0,0,-1))`, or `face_plane(wall, tag="east_wall")` without re-exporting).
 
 ## Assembly Lint (`collision.c3l`)
 
 Running `kiln inspect <file.kiln> --lint` or MCP `inspect(lint=true)` builds a world-space `collision::TriBVH` per visible part and checks:
 
 - **Top-level `summary`**: `{ "parts", "tris", "verts", "render_verts", "draw_calls", "materials" }` (and `kiln inspect` reports instance counts, unique vs instanced triangles, and expanded world bounds across all instances).
-- **Per-part metrics**: vertex/face/tri/edge counts, `watertight`, `consistent_winding`, `ok`, `genus`, `volume`, `surface_area`, `min`/`max`/`size`/`center`/`pivot`, `has_uvs`, `uv_coverage`, `texel_density`, `collider`, `material_count`, `grounded`, `supported`, `render_verts` (vertices the `.glb` exporter emits after welding identical corners; bake-time auto-unwrap seams add a few more), and `acmr` (post-transform cache misses per triangle after Forsyth ordering: `3.0` = no reuse, smooth meshes reach `~0.6–0.8`, hard-surface `~1.0–1.3`).
+- **Per-part metrics**: vertex/face/tri/edge counts, `watertight`, `consistent_winding`, `ok`, `genus`, `volume`, `surface_area`, `min`/`max`/`size`/`center`/`pivot`, `has_uvs`, `uv_coverage`, `texel_density`, `collider`, `material_count`, `grounded`, `supported` (propagated transitively across contacts **and** grounded GPU instances such as instanced wheels supporting a chassis and roof lightbar), `render_verts` (vertices the `.glb` exporter emits after welding identical corners; bake-time auto-unwrap seams add a few more), and `acmr` (post-transform cache misses per triangle after Forsyth ordering: `3.0` = no reuse, smooth meshes reach `~0.6–0.8`, hard-surface `~1.0–1.3`).
 - **Pairwise `contacts`** (exact triangle-triangle distance, transverse crossing, and 3-ray parity containment):
   - `contact`: surface distance `<= 2 mm` without piercing beyond `1 mm`
   - `intersecting`: penetration depth `> 1 mm` (reports `penetration` in meters)
   - `near_gap`: separation in `(2 mm, 20 mm]` (reports `distance` in meters)
 - **Diagnostic `lint` codes**:
   - Errors: `non_watertight`, `nan_verts`, `degenerate_faces`, `zero_volume`
-  - Warnings: `floating` (above ground with no support path to a grounded part), `disjoint` (disconnected below ground), `uv_overlap`, `intersecting`, `near_gap`
-  - Info (advisory hints): `dense_detail` (small connected pieces with >= 48 tris at >= 40x the scene's triangle density), `emissive_saturation` (HDR emissive colors whose dominant channel clips under ACES tonemapping and shifts hue or washes out)
+  - Warnings: `floating` (above ground with no support path to a grounded part or grounded instance), `disjoint` (disconnected below ground), `uv_overlap`, `intersecting`, `near_gap`, `z_fighting` (reports up to 5 distinct spatial clusters plus `[matA/matB]` material pairs for cross-material overlaps)
+  - Info (advisory hints): `dense_detail` (small connected pieces with >= 48 tris at >= 40x the scene's triangle density), `emissive_saturation` (HDR emissive colors whose dominant channel clips under ACES tonemapping and shifts hue or washes out — keep `emissive_strength` in `1.5..3.5`)
 
 ## GPU Instancing (`EXT_mesh_gpu_instancing`)
 

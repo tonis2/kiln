@@ -1743,3 +1743,99 @@ fn void test_lint_z_fighting_same_material_uv_and_vcolor_mismatch()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), (sz)0);
 }
+
+fn void test_lint_zfight_multi_clusters_and_instanced_ground_support()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	mem::@scoped(&tracker)
+	{
+		// 1. Multi-cluster z_fighting reports multiple coordinates & material tags.
+		mesh::Scene s;
+		s.init(&tracker);
+		defer s.free();
+
+		MatId red_mat = s.upsert_material({ .name = "trim_red", .base_color = { 0.8f, 0.1f, 0.1f, 1.0f }, .metallic = 0.0f, .roughness = 0.5f });
+		MatId blue_mat = s.upsert_material({ .name = "trim_blue", .base_color = { 0.1f, 0.1f, 0.8f, 1.0f }, .metallic = 0.0f, .roughness = 0.5f });
+
+		PolyMesh multi;
+		multi.init(&tracker);
+		double[3] xs = { -2.5, 0.0, 2.5 };
+		foreach (x : xs)
+		{
+			PolyMesh a = mesh::prim_box(0.10, 0.10, 0.10, &tracker)!!;
+			defer a.free();
+			a.set_material(red_mat);
+			mesh::op_move(&a, x, 0.05, 0.0);
+			multi.append(&a);
+
+			PolyMesh b = mesh::prim_box(0.10, 0.10, 0.10, &tracker)!!;
+			defer b.free();
+			b.set_material(blue_mat);
+			mesh::op_move(&b, x, 0.05, 0.0005);
+			multi.append(&b);
+		}
+		s.set_part("multi_zf", multi);
+
+		mesh::SceneLintReport rep = mesh::lint_scene(&s, mesh::default_lint_options(), &tracker);
+		defer rep.free();
+		String zf_msg = "";
+		foreach (&iss : rep.issues)
+		{
+			if (iss.code == "z_fighting" && iss.part == "multi_zf") zf_msg = iss.message;
+		}
+		test::eq(zf_msg.contains("other clusters:"), true);
+		test::eq(zf_msg.contains("-2."), true);
+		test::eq(zf_msg.contains("2."), true);
+		test::eq(zf_msg.contains("[trim_red/trim_blue]"), true);
+
+		// 2. Grounded GPU instances transitively support chassis -> lightbar while a real floater still warns.
+		mesh::Scene s2;
+		s2.init(&tracker);
+		defer s2.free();
+
+		PolyMesh wheel_proto = mesh::prim_box(0.25, 0.6, 0.6, &tracker)!!;
+		defer wheel_proto.free();
+		mesh::op_move(&wheel_proto, 0.0, 0.3, 0.0); // grounded at y=0, top y=0.6
+		mesh::ProtoId wpid = s2.intern_mesh_prototype(&wheel_proto, "wheel");
+
+		mesh::SceneInstanceSet wheels;
+		wheels.init(&tracker, wpid);
+		double[2] wx = { -0.8, 0.8 };
+		double[2] wz = { -1.0, 1.0 };
+		foreach (x : wx)
+		{
+			foreach (z : wz)
+			{
+				mesh::InstanceTransform tr = mesh::instance_transform_identity();
+				tr.translation = { x, 0.0, z };
+				wheels.transforms.push(tr);
+			}
+		}
+		s2.set_instance_set("wheels", wheels);
+
+		PolyMesh chassis = mesh::prim_box(1.9, 0.5, 2.6, &tracker)!!;
+		mesh::op_move(&chassis, 0.0, 0.85, 0.0); // min.y=0.60 touches wheel tops flush
+		s2.set_part("chassis", chassis);
+
+		PolyMesh lightbar = mesh::prim_box(0.8, 0.15, 0.25, &tracker)!!;
+		mesh::op_move(&lightbar, 0.0, 1.175, 0.0); // min.y=1.10 rests on chassis max.y=1.10
+		s2.set_part("lightbar", lightbar);
+
+		PolyMesh real_floater = mesh::prim_box(0.3, 0.3, 0.3, &tracker)!!;
+		mesh::op_move(&real_floater, 0.0, 2.5, 0.0);
+		s2.set_part("floater", real_floater);
+
+		mesh::SceneLintReport rep2 = mesh::lint_scene(&s2, mesh::default_lint_options(), &tracker);
+		defer rep2.free();
+
+		test::eq(has_issue(&rep2, "chassis", "floating"), false);
+		test::eq(has_issue(&rep2, "lightbar", "floating"), false);
+		test::eq(has_issue(&rep2, "floater", "floating"), true);
+	};
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), (sz)0);
+}

@@ -3773,6 +3773,168 @@ fn Value? EvalCtx.eval_face_plane_builtin(&self, Program* prog, Expr e, CallArg[
 	return val_plane_record(pl, self.ev.allocator);
 }
 
+fn void collect_group_world_for_hit(SceneGroup* grp, Mat4d parent_xform, PolyMesh* out, Allocator allocator) @local
+{
+	if (grp == null) return;
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	bool has_xform = !cur.is_identity();
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				if (c.mesh.is_empty()) continue;
+				if (has_xform)
+				{
+					PolyMesh tmp = c.mesh.clone(allocator);
+					defer tmp.free();
+					tmp.transform(cur);
+					out.append(&tmp);
+				}
+				else
+				{
+					out.append(&c.mesh);
+				}
+			case GROUP:
+				if (c.group != null) collect_group_world_for_hit(c.group, cur, out, allocator);
+			case INSTANCES:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn Value? EvalCtx.eval_surface_hit_builtin(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
+{
+	Value target;
+	defer target.free();
+	bool has_target = false;
+	Vec3d origin = { 0.0, 0.0, 0.0 };
+	bool has_origin = false;
+	Vec3d dir = { 0.0, -1.0, 0.0 };
+	bool use_ray = false;
+	double max_dist = 0.0;
+	double offset = 0.0;
+	sz pos = 0;
+
+	if (piped != null)
+	{
+		target = piped.clone(self.ev.allocator);
+		has_target = true;
+		pos = 1;
+	}
+
+	foreach (arg : args)
+	{
+		if ((arg.name.len == 0 && pos == 0) || arg.name == "target")
+		{
+			target.free();
+			target = self.eval_expr(prog, arg.value)!;
+			has_target = true;
+			if (arg.name.len == 0) pos++;
+		}
+		else if ((arg.name.len == 0 && pos == 1) || arg.name == "origin" || arg.name == "at")
+		{
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			origin = self.expect_vec3(&v, arg.line, arg.col, "surface_hit origin")!;
+			has_origin = true;
+			if (arg.name.len == 0) pos++;
+		}
+		else if ((arg.name.len == 0 && pos == 2) || arg.name == "dir")
+		{
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			dir = self.expect_vec3(&v, arg.line, arg.col, "surface_hit dir")!;
+			use_ray = true;
+			if (arg.name.len == 0) pos++;
+		}
+		else if (arg.name == "max_dist")
+		{
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			max_dist = self.expect_num(&v, arg.line, arg.col, "surface_hit max_dist")!;
+		}
+		else if (arg.name == "offset")
+		{
+			Value v = self.eval_expr(prog, arg.value)!;
+			defer v.free();
+			offset = self.expect_num(&v, arg.line, arg.col, "surface_hit offset")!;
+		}
+		else
+		{
+			self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'surface_hit'", arg.name);
+			return EVAL_ERROR~;
+		}
+	}
+
+	if (!has_target || !has_origin)
+	{
+		self.set_error(e.line, e.col, "surface_hit() requires (target, origin[, dir=, max_dist=0, offset=0])");
+		return EVAL_ERROR~;
+	}
+
+	PolyMesh merged;
+	bool owns_merged = false;
+	defer if (owns_merged) merged.free();
+	PolyMesh* query_mesh = null;
+
+	switch (target.kind)
+	{
+		case MESH:
+			query_mesh = target.mesh;
+		case GROUP:
+			merged.init(mem);
+			owns_merged = true;
+			collect_group_world_for_hit(target.group, kmath::mat4d_identity(), &merged, mem);
+			query_mesh = &merged;
+		case STRING:
+			SceneNodeRef? nref = self.ev.scene.find_node_by_path(target.str);
+			if (catch nref)
+			{
+				self.set_errorf(e.line, e.col, "surface_hit(): part or group '%s' not found in scene", target.str);
+				return EVAL_ERROR~;
+			}
+			if (nref.is_group)
+			{
+				merged.init(mem);
+				owns_merged = true;
+				collect_group_world_for_hit(nref.group, nref.parent_xform, &merged, mem);
+				query_mesh = &merged;
+			}
+			else if (nref.mesh != null && !nref.parent_xform.is_identity())
+			{
+				merged = nref.mesh.clone(mem);
+				owns_merged = true;
+				merged.transform(nref.parent_xform);
+				query_mesh = &merged;
+			}
+			else
+			{
+				query_mesh = nref.mesh;
+			}
+		default:
+			self.set_error(e.line, e.col, "surface_hit() target must be a mesh, group, or part/group path string");
+			return EVAL_ERROR~;
+	}
+
+	mesh::SurfaceHitResult? res = mesh::query_surface_hit(query_mesh, origin, dir, use_ray, max_dist, offset);
+	if (catch res)
+	{
+		self.set_error(e.line, e.col, "surface_hit() received invalid dir, max_dist, offset, or origin");
+		return EVAL_ERROR~;
+	}
+
+	Value rec = val_record(self.ev.allocator, 4);
+	rec.fields.push({ .key = dup_owned_str("hit", self.ev.allocator), .val = val_bool(res.hit) });
+	rec.fields.push({ .key = dup_owned_str("pos", self.ev.allocator), .val = val_vec3_tuple(res.pos, self.ev.allocator) });
+	rec.fields.push({ .key = dup_owned_str("normal", self.ev.allocator), .val = val_vec3_tuple(res.normal, self.ev.allocator) });
+	rec.fields.push({ .key = dup_owned_str("dist", self.ev.allocator), .val = val_num(res.dist) });
+	return rec;
+}
+
 fn Vec3d mat4d_mul_transpose_dir(Mat4d m, Vec3d v) @local @inline
 {
 	return {

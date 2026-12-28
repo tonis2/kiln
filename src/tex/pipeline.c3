@@ -59,10 +59,20 @@ struct BakeCache
 
 const int MAX_PROTO_NESTING @local = 16;
 
+<* Reference to a baked texture set owned by an earlier rigid-equivalent `BakedPart`. *>
+struct BakedPartTexRef
+{
+	mesh::MatId mat_id;
+	sz owner_part_idx;
+	sz owner_tex_idx;
+}
+
 <* Triangulated part geometry with UVs, MikkTSpace tangents, and synthesized PBR textures per material. *>
 struct BakedPart
 {
+	sz part_index;                       // index of this part inside `BakedScene.parts`
 	String part_name;                    // owned by `BakedScene.allocator`
+	String shared_label_prefix;          // owned by `BakedScene.allocator`; non-empty when aliased by rigid copies
 	String node_path;                    // hierarchical node path (e.g. `"group/part"`), owned by `BakedScene.allocator`
 	Vec3d pivot;                         // local export origin matching `part.mesh.pivot` (or `{0,0,0}` if merged)
 	mesh::ColliderMode collider;         // authored physics collider copied from `part.mesh.collider`
@@ -79,6 +89,7 @@ struct BakedPart
 	List {mesh::TriMesh} lods;           // decimated LOD1..LOD{N-1} meshes sharing `mat_ids`/`textures` (empty when `lods <= 1`)
 	List {mesh::MatId} mat_ids;          // distinct material IDs synthesized for this part (1:1 with `textures`)
 	List {BakedPbrTextures} textures;    // synthesized PBR texture sets matching `mat_ids`
+	List {BakedPartTexRef} shared_tex_refs; // aliased texture references owned by rigid-equivalent parts
 	bool single_atlas;                   // true when multiple source materials were merged into one atlas
 }
 
@@ -255,6 +266,24 @@ fn BakedPbrTextures*? BakedPart.find_texture(&self, mesh::MatId mat_id)
 	return BAKE_TEXTURE_NOT_FOUND~;
 }
 
+<*
+ Look up an aliased baked texture reference for `mat_id` on `self`.
+
+ @param [&inout] self : "Baked part to search"
+ @param mat_id : "Material slot id"
+
+ @return "Borrowed pointer to the alias entry; invalid after `BakedScene.free()`"
+ @return? BAKE_TEXTURE_NOT_FOUND
+*>
+fn BakedPartTexRef*? BakedPart.find_shared_tex_ref(&self, mesh::MatId mat_id)
+{
+	foreach (&r : self.shared_tex_refs)
+	{
+		if (r.mat_id == mat_id) return r;
+	}
+	return BAKE_TEXTURE_NOT_FOUND~;
+}
+
 fn bool mesh_has_collider_proxy(mesh::PolyMesh* m) @local @inline
 {
 	return m != null && m.collider_proxy != null && !m.collider_proxy.is_empty();
@@ -281,6 +310,7 @@ fn void init_baked_part_collider(BakedPart* bp, mesh::PolyMesh* src_mesh, Alloca
 fn void free_baked_part(BakedPart* self, Allocator allocator) @local
 {
 	if (self.part_name.len > 0) alloc::free(allocator, self.part_name);
+	if (self.shared_label_prefix.len > 0) alloc::free(allocator, self.shared_label_prefix);
 	if (self.node_path.len > 0) alloc::free(allocator, self.node_path);
 	self.extras.free();
 	self.tri.free();
@@ -290,6 +320,7 @@ fn void free_baked_part(BakedPart* self, Allocator allocator) @local
 	self.mat_ids.free();
 	foreach (&tex : self.textures) tex.free();
 	self.textures.free();
+	self.shared_tex_refs.free();
 	*self = {};
 }
 
@@ -442,6 +473,17 @@ fn BakedPbrTextures* BakedScene.find_texture_for(&self, BakedPart* part, mesh::M
 	if (part != null)
 	{
 		if (try pt = part.find_texture(mat_id)) return pt;
+		if (try pref = part.find_shared_tex_ref(mat_id))
+		{
+			if (pref.owner_part_idx < self.parts.len())
+			{
+				BakedPart* owner = self.parts.get_ref(pref.owner_part_idx);
+				if (pref.owner_tex_idx < owner.textures.len())
+				{
+					return owner.textures.get_ref(pref.owner_tex_idx);
+				}
+			}
+		}
 	}
 	if (try st = self.shared_materials.get_ref(mat_id)) return st;
 	return null;
@@ -796,7 +838,8 @@ fn void apply_box_uvs_impl(
 	bool part_has_bake_source,
 	BoxUvMode mode,
 	bool skip_non_tileable_baked = false,
-	Mat4d world_xform = kmath::mat4d_identity()) @local
+	Mat4d world_xform = kmath::mat4d_identity(),
+	bool[] auto_shared_mats = {}) @local
 {
 	sz total_corners = m.face_verts.len();
 	if (total_corners == 0 || m.faces.len() == 0) return;
@@ -830,12 +873,12 @@ fn void apply_box_uvs_impl(
 			case ALL:
 				break;
 			case TILEABLE_ONLY:
-				if (!is_material_tileable(scene, mid, shaders, opts, part_has_bake_source)) continue;
+				if (!is_material_tileable(scene, mid, shaders, opts, part_has_bake_source, auto_shared_mats)) continue;
 			case WORLD_UV_ONLY:
 				if (!has_wuv) continue;
 				if (skip_non_tileable_baked
 					&& material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)
-					&& !is_material_tileable(scene, mid, shaders, opts, part_has_bake_source))
+					&& !is_material_tileable(scene, mid, shaders, opts, part_has_bake_source, auto_shared_mats))
 				{
 					continue;
 				}
@@ -885,9 +928,10 @@ fn void apply_tileable_box_uvs(
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts,
 	bool part_has_bake_source,
-	Mat4d world_xform = kmath::mat4d_identity()) @local
+	Mat4d world_xform = kmath::mat4d_identity(),
+	bool[] auto_shared_mats = {}) @local
 {
-	apply_box_uvs_impl(m, scene, shaders, opts, part_has_bake_source, TILEABLE_ONLY, false, world_xform);
+	apply_box_uvs_impl(m, scene, shaders, opts, part_has_bake_source, TILEABLE_ONLY, false, world_xform, auto_shared_mats);
 }
 
 fn void apply_world_uv_box_uvs(
@@ -897,10 +941,11 @@ fn void apply_world_uv_box_uvs(
 	SceneBakeOptions opts,
 	bool part_has_bake_source,
 	Mat4d world_xform,
-	bool skip_non_tileable_baked) @local
+	bool skip_non_tileable_baked,
+	bool[] auto_shared_mats = {}) @local
 {
 	apply_box_uvs_impl(
-		m, scene, shaders, opts, part_has_bake_source, WORLD_UV_ONLY, skip_non_tileable_baked, world_xform);
+		m, scene, shaders, opts, part_has_bake_source, WORLD_UV_ONLY, skip_non_tileable_baked, world_xform, auto_shared_mats);
 }
 
 fn bool mesh_needs_world_uv_pass(
@@ -910,7 +955,8 @@ fn bool mesh_needs_world_uv_pass(
 	SceneBakeOptions opts,
 	bool part_has_bake_source,
 	bool skip_non_tileable_baked,
-	bool skip_already_tiled) @local
+	bool skip_already_tiled,
+	bool[] auto_shared_mats = {}) @local
 {
 	if (scene == null || m == null || m.is_empty()) return false;
 	Vec2f dummy;
@@ -919,7 +965,7 @@ fn bool mesh_needs_world_uv_pass(
 		if (f.count < 3) continue;
 		mesh::MatId mid = normalize_scene_mat(scene, f.material);
 		if (!resolve_material_world_uv(scene, mid, shaders, &dummy, opts.override_shader)) continue;
-		bool is_tile = is_material_tileable(scene, mid, shaders, opts, part_has_bake_source);
+		bool is_tile = is_material_tileable(scene, mid, shaders, opts, part_has_bake_source, auto_shared_mats);
 		if (skip_already_tiled && is_tile) continue;
 		if (skip_non_tileable_baked
 			&& material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)
@@ -937,7 +983,8 @@ fn bool mesh_uses_uv_images(
 	mesh::PolyMesh* m,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts,
-	bool part_has_bake_source) @local
+	bool part_has_bake_source,
+	bool[] auto_shared_mats = {}) @local
 {
 	if (shaders == null && opts.override_shader == null) return false;
 	foreach (f : m.faces)
@@ -945,7 +992,7 @@ fn bool mesh_uses_uv_images(
 		if (f.count < 3) continue;
 		mesh::MatId mid = normalize_scene_mat(scene, f.material);
 		if (!material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)) continue;
-		if (!opts.single_atlas && is_material_tileable(scene, mid, shaders, opts, part_has_bake_source)) continue;
+		if (!opts.single_atlas && is_material_tileable(scene, mid, shaders, opts, part_has_bake_source, auto_shared_mats)) continue;
 		if (opts.override_shader != null)
 		{
 			if (opts.override_shader.uses_uv_images) return true;
@@ -1209,14 +1256,460 @@ fn bool material_needs_bake(
 	return !opts.skip_flat_materials;
 }
 
+fn bool is_material_auto_shared(mesh::MatId mid, bool[] auto_shared_mats) @local @inline
+{
+	return (sz)mid < auto_shared_mats.len && auto_shared_mats[(sz)mid];
+}
+
+fn bool prog_is_mesh_independent(TexProgram* prog) @local
+{
+	if (prog == null || !prog.is_procedural || prog.direct.enabled) return false;
+	if (prog.export_layers.len() > 0 || prog.decals.len() > 0) return false;
+	if (prog.uses_uv_images || prog.uses_thickness) return false;
+
+	foreach (&layer : prog.layers)
+	{
+		switch (layer.kind)
+		{
+			case BASE_PRESET:
+			case DECAL_PROJ:
+			case IMAGE:
+			case STRIPE:
+			case WEAVE:
+			case CHECKER:
+			case BRICKS:
+			case HEX:
+			case PANEL_LINES:
+				return false;
+			default:
+				break;
+		}
+	}
+
+	foreach (&ins : prog.code)
+	{
+		switch (ins.op)
+		{
+			case LOAD_X:
+			case LOAD_Y:
+			case LOAD_Z:
+			case LOAD_BX:
+			case LOAD_BY:
+			case LOAD_BZ:
+			case LOAD_NX:
+			case LOAD_NY:
+			case LOAD_NZ:
+			case LOAD_BENT_NX:
+			case LOAD_BENT_NY:
+			case LOAD_BENT_NZ:
+			case LOAD_AO:
+			case LOAD_CONTACT_AO:
+			case LOAD_THICKNESS:
+			case LOAD_EDGE_WEAR:
+			case LOAD_CAVITY:
+			case LOAD_CURVATURE:
+			case LOAD_U:
+			case LOAD_V:
+			case MASK_ELLIPSOID:
+			case MASK_CAPSULE:
+			case EVAL_DECAL:
+				return false;
+			default:
+				break;
+		}
+	}
+	return true;
+}
+
+fn bool prog_allows_rigid_reuse(TexProgram* prog, bool up_preserved) @local
+{
+	if (prog == null || prog.decals.len() > 0) return false;
+
+	foreach (&layer : prog.layers)
+	{
+		switch (layer.kind)
+		{
+			case DECAL_PROJ:
+				return false;
+			case BASE_PRESET:
+				if (!up_preserved) return false;
+			case STRIPE:
+				if (layer.stripe_axis == RAW_X || layer.stripe_axis == RAW_Y || layer.stripe_axis == RAW_Z) return false;
+				if (!up_preserved && layer.stripe_axis == BBOX_Y) return false;
+			default:
+				break;
+		}
+	}
+
+	foreach (&ins : prog.code)
+	{
+		switch (ins.op)
+		{
+			case LOAD_X:
+			case LOAD_Y:
+			case LOAD_Z:
+			case MASK_ELLIPSOID:
+			case MASK_CAPSULE:
+			case EVAL_DECAL:
+				return false;
+			case LOAD_BY:
+			case LOAD_NY:
+			case LOAD_BENT_NY:
+				if (!up_preserved) return false;
+			default:
+				break;
+		}
+	}
+	return true;
+}
+
+fn void count_mesh_mat_uses(
+	mesh::Scene* scene,
+	mesh::PolyMesh* m,
+	bool has_bake_source,
+	uint[] uses,
+	bool[] blocked) @local => @pool()
+{
+	if (m == null || m.is_empty() || m.collider_only) return;
+	bool[] seen = alloc::new_array(tmem, bool, scene.materials.len());
+	foreach (f : m.faces)
+	{
+		if (f.count < 3) continue;
+		mesh::MatId mid = normalize_scene_mat(scene, f.material);
+		sz idx = (sz)mid;
+		if (idx >= uses.len) continue;
+		if (has_bake_source) blocked[idx] = true;
+		if (!seen[idx])
+		{
+			seen[idx] = true;
+			uses[idx]++;
+		}
+	}
+}
+
+fn void count_group_mat_uses(
+	mesh::Scene* scene,
+	mesh::SceneGroup* grp,
+	uint[] uses,
+	bool[] blocked) @local
+{
+	if (grp == null) return;
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case MESH:
+				count_mesh_mat_uses(scene, &c.mesh, false, uses, blocked);
+			case GROUP:
+				if (c.group != null) count_group_mat_uses(scene, c.group, uses, blocked);
+			case INSTANCES:
+				if (c.inst != null && c.inst.transforms.len() > 0)
+				{
+					if (try pr = scene.find_prototype(c.inst.proto_id))
+					{
+						if (pr.kind == MESH)
+						{
+							count_mesh_mat_uses(scene, &pr.mesh, false, uses, blocked);
+						}
+						else if (pr.kind == GROUP)
+						{
+							count_group_mat_uses(scene, &pr.group, uses, blocked);
+						}
+					}
+				}
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn bool[] compute_auto_shared_mats(
+	mesh::Scene* scene,
+	HashMap {mesh::MatId, TexProgram}* shaders,
+	SceneBakeOptions opts,
+	Allocator allocator) @local => @pool()
+{
+	if (scene == null || shaders == null || opts.single_atlas || opts.merge_all
+		|| opts.part_name.len > 0 || opts.override_shader != null)
+	{
+		return {};
+	}
+	sz mat_count = scene.materials.len();
+	if (mat_count == 0) return {};
+
+	uint[] uses = alloc::new_array(tmem, uint, mat_count);
+	bool[] blocked = alloc::new_array(tmem, bool, mat_count);
+
+	foreach (&part : scene.parts)
+	{
+		if (part.hidden) continue;
+		count_mesh_mat_uses(scene, &part.mesh, part.has_bake_source, uses, blocked);
+	}
+	foreach (&grp : scene.groups)
+	{
+		if (grp.hidden) continue;
+		count_group_mat_uses(scene, &grp.group, uses, blocked);
+	}
+	foreach (&ni : scene.instances)
+	{
+		if (ni.hidden || ni.inst.transforms.len() == 0) continue;
+		if (try pr = scene.find_prototype(ni.inst.proto_id))
+		{
+			if (pr.kind == MESH)
+			{
+				count_mesh_mat_uses(scene, &pr.mesh, false, uses, blocked);
+			}
+			else if (pr.kind == GROUP)
+			{
+				count_group_mat_uses(scene, &pr.group, uses, blocked);
+			}
+		}
+	}
+
+	bool any_shared = false;
+	for (sz i = 0; i < mat_count; i++)
+	{
+		if (blocked[i] || uses[i] < 2) continue;
+		if (try sh = shaders.get_ref((mesh::MatId)i))
+		{
+			if (!prog_is_tileable_or_flipbook(sh) && prog_is_mesh_independent(sh))
+			{
+				any_shared = true;
+				break;
+			}
+		}
+	}
+	if (!any_shared) return {};
+
+	bool[] out = alloc::new_array(allocator, bool, mat_count);
+	for (sz i = 0; i < mat_count; i++)
+	{
+		if (blocked[i] || uses[i] < 2) continue;
+		if (try sh = shaders.get_ref((mesh::MatId)i))
+		{
+			if (!prog_is_tileable_or_flipbook(sh) && prog_is_mesh_independent(sh))
+			{
+				out[i] = true;
+			}
+		}
+	}
+	return out;
+}
+
+struct RigidBakeEntry @local
+{
+	ulong sig_hash;
+	sz part_idx;
+	bool has_explicit_uvs;
+	mesh::PolyMesh pre_mesh;
+	Vec2f[] unwrapped_uvs;
+}
+
+fn void RigidBakeEntry.free(&self, Allocator allocator)
+{
+	self.pre_mesh.free();
+	if (self.unwrapped_uvs.len > 0) alloc::free(allocator, self.unwrapped_uvs);
+	*self = {};
+}
+
+fn Vec3d mesh_centroid(mesh::PolyMesh* m) @local
+{
+	sz n = m.verts.len();
+	if (n == 0) return { 0.0, 0.0, 0.0 };
+	Vec3d sum = { 0.0, 0.0, 0.0 };
+	foreach (v : m.verts) sum += v;
+	return sum * (1.0 / (double)n);
+}
+
+fn ulong compute_rigid_mesh_sig(mesh::Scene* scene, mesh::PolyMesh* m) @local
+{
+	ulong h = 0xcbf29ce484222325;
+	bool explicit_uv = !m.uvs_auto && mesh_has_valid_uvs(m);
+	hash_u64(&h, (ulong)m.verts.len());
+	hash_u64(&h, (ulong)m.faces.len());
+	hash_u64(&h, (ulong)m.face_verts.len());
+	hash_u64(&h, explicit_uv ? 1ul : 0ul);
+
+	Vec3d c = mesh_centroid(m);
+	foreach (v : m.verts)
+	{
+		Vec3d d = v - c;
+		double d2 = d.dot(d);
+		long q = (long)math::round(d2 * 1e4);
+		hash_u64(&h, (ulong)q);
+	}
+	foreach (fi, f : m.faces)
+	{
+		hash_u64(&h, (ulong)f.count);
+		hash_u64(&h, (ulong)normalize_scene_mat(scene, f.material));
+		hash_u64(&h, (ulong)f.smooth_mode);
+		hash_f64(&h, (double)f.smooth_angle_deg);
+		double perim = 0.0;
+		for (sz k = 0; k < f.count; k++)
+		{
+			uint v0 = m.face_verts[f.start + k];
+			uint v1 = m.face_verts[f.start + ((k + 1) % f.count)];
+			hash_u64(&h, (ulong)v0);
+			perim += (m.verts[(sz)v1] - m.verts[(sz)v0]).length();
+		}
+		long qp = (long)math::round(perim * 1e4);
+		hash_u64(&h, (ulong)qp);
+	}
+	return kmath::splitmix64(h);
+}
+
+fn bool build_rh_frame(Vec3d p0, Vec3d p1, Vec3d p2, Vec3d* e0, Vec3d* e1, Vec3d* e2) @local
+{
+	Vec3d d1 = p1 - p0;
+	double l1 = d1.length();
+	if (l1 < 1e-6) return false;
+	Vec3d u = d1 * (1.0 / l1);
+	Vec3d n = u.cross(p2 - p0);
+	double ln = n.length();
+	if (ln < 1e-6) return false;
+	Vec3d w = n * (1.0 / ln);
+	Vec3d v = w.cross(u);
+	*e0 = u;
+	*e1 = v;
+	*e2 = w;
+	return true;
+}
+
+fn bool meshes_rigid_equivalent(
+	mesh::Scene* scene,
+	mesh::PolyMesh* a,
+	mesh::PolyMesh* b,
+	bool* out_up_preserved) @local
+{
+	*out_up_preserved = false;
+	sz nv = a.verts.len();
+	if (nv < 3 || nv != b.verts.len()) return false;
+	if (a.faces.len() != b.faces.len() || a.face_verts.len() != b.face_verts.len()) return false;
+
+	bool exp_a = !a.uvs_auto && mesh_has_valid_uvs(a);
+	bool exp_b = !b.uvs_auto && mesh_has_valid_uvs(b);
+	if (exp_a != exp_b) return false;
+
+	foreach (fi, fa : a.faces)
+	{
+		mesh::Face fb = b.faces[fi];
+		if (fa.start != fb.start || fa.count != fb.count) return false;
+		if (fa.smooth_mode != fb.smooth_mode || math::abs(fa.smooth_angle_deg - fb.smooth_angle_deg) > 1e-4f) return false;
+		if (normalize_scene_mat(scene, fa.material) != normalize_scene_mat(scene, fb.material)) return false;
+	}
+	for (sz i = 0; i < a.face_verts.len(); i++)
+	{
+		if (a.face_verts[i] != b.face_verts[i]) return false;
+	}
+	if (exp_a)
+	{
+		for (sz i = 0; i < a.uvs.len(); i++)
+		{
+			if (math::abs(a.uvs[i].x - b.uvs[i].x) > 1e-5f || math::abs(a.uvs[i].y - b.uvs[i].y) > 1e-5f)
+			{
+				return false;
+			}
+		}
+	}
+
+	Vec3d ca = mesh_centroid(a);
+	Vec3d cb = mesh_centroid(b);
+	const double TOL = 1e-4;
+
+	// Pick 3 well-separated non-collinear vertices on `a`.
+	sz i0 = 0;
+	double best_d1 = -1.0;
+	sz i1 = 1;
+	for (sz i = 1; i < nv; i++)
+	{
+		double d = (a.verts[i] - a.verts[i0]).length_sq();
+		if (d > best_d1)
+		{
+			best_d1 = d;
+			i1 = i;
+		}
+	}
+	double best_area = -1.0;
+	sz i2 = 0;
+	Vec3d d01 = a.verts[i1] - a.verts[i0];
+	for (sz i = 0; i < nv; i++)
+	{
+		if (i == i0 || i == i1) continue;
+		double ar = d01.cross(a.verts[i] - a.verts[i0]).length_sq();
+		if (ar > best_area)
+		{
+			best_area = ar;
+			i2 = i;
+		}
+	}
+
+	Vec3d a0, a1, a2, b0, b1, b2;
+	if (!build_rh_frame(a.verts[i0], a.verts[i1], a.verts[i2], &a0, &a1, &a2)
+		|| !build_rh_frame(b.verts[i0], b.verts[i1], b.verts[i2], &b0, &b1, &b2))
+	{
+		// Degenerate/collinear fallback: allow pure translation only.
+		for (sz i = 0; i < nv; i++)
+		{
+			Vec3d da = a.verts[i] - ca;
+			Vec3d db = b.verts[i] - cb;
+			if ((da - db).length_sq() > TOL * TOL) return false;
+		}
+		*out_up_preserved = true;
+		return true;
+	}
+
+	// Proper rotation R = Fb * Fa^T maps local offsets of `a` into `b` without mirroring.
+	double[9] rot = {
+		b0.x * a0.x + b1.x * a1.x + b2.x * a2.x,
+		b0.x * a0.y + b1.x * a1.y + b2.x * a2.y,
+		b0.x * a0.z + b1.x * a1.z + b2.x * a2.z,
+		b0.y * a0.x + b1.y * a1.x + b2.y * a2.x,
+		b0.y * a0.y + b1.y * a1.y + b2.y * a2.y,
+		b0.y * a0.z + b1.y * a1.z + b2.y * a2.z,
+		b0.z * a0.x + b1.z * a1.x + b2.z * a2.x,
+		b0.z * a0.y + b1.z * a1.y + b2.z * a2.y,
+		b0.z * a0.z + b1.z * a1.z + b2.z * a2.z,
+	};
+
+	double tol_sq = TOL * TOL;
+	for (sz i = 0; i < nv; i++)
+	{
+		Vec3d va = a.verts[i] - ca;
+		Vec3d vb = b.verts[i] - cb;
+		Vec3d mapped = {
+			rot[0] * va.x + rot[1] * va.y + rot[2] * va.z,
+			rot[3] * va.x + rot[4] * va.y + rot[5] * va.z,
+			rot[6] * va.x + rot[7] * va.y + rot[8] * va.z,
+		};
+		if ((mapped - vb).length_sq() > tol_sq) return false;
+	}
+
+	*out_up_preserved = rot[4] > 0.999;
+	return true;
+}
+
+fn String common_part_prefix(String a, String b, Allocator allocator) @local
+{
+	sz n = math::min(a.len, b.len);
+	sz k = 0;
+	while (k < n && a[k] == b[k]) k++;
+	while (k > 0 && (a[k - 1] == '_' || a[k - 1] == '-' || a[k - 1] == '/')) k--;
+	if (k < 2) return "";
+	return a[:k].copy(allocator);
+}
+
 fn bool is_material_tileable(
 	mesh::Scene* scene,
 	mesh::MatId mid,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts,
-	bool part_has_bake_source) @local
+	bool part_has_bake_source,
+	bool[] auto_shared_mats = {}) @local
 {
 	if (!material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)) return false;
+	if (is_material_auto_shared(mid, auto_shared_mats)) return true;
 	if (opts.override_shader != null) return prog_is_tileable_or_flipbook(opts.override_shader);
 	if (shaders != null)
 	{
@@ -1233,7 +1726,8 @@ fn void count_mesh_material_modes(
 	bool part_has_bake_source,
 	sz* out_tileable,
 	sz* out_non_tileable,
-	sz* out_skipped = null) @local => @pool()
+	sz* out_skipped = null,
+	bool[] auto_shared_mats = {}) @local => @pool()
 {
 	*out_tileable = 0;
 	*out_non_tileable = 0;
@@ -1251,7 +1745,7 @@ fn void count_mesh_material_modes(
 			if (out_skipped != null) (*out_skipped)++;
 			continue;
 		}
-		if (is_material_tileable(scene, mid, shaders, opts, part_has_bake_source))
+		if (is_material_tileable(scene, mid, shaders, opts, part_has_bake_source, auto_shared_mats))
 		{
 			(*out_tileable)++;
 		}
@@ -1267,7 +1761,8 @@ fn bool mesh_needs_non_tileable_bake(
 	mesh::PolyMesh* m,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	SceneBakeOptions opts,
-	bool part_has_bake_source) @local
+	bool part_has_bake_source,
+	bool[] auto_shared_mats = {}) @local
 {
 	if (m.verts.len() == 0 || m.faces.len() == 0) return false;
 	if (opts.single_atlas) return true;
@@ -1276,7 +1771,7 @@ fn bool mesh_needs_non_tileable_bake(
 		if (f.count < 3) continue;
 		mesh::MatId mid = normalize_scene_mat(scene, f.material);
 		if (!material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)) continue;
-		if (!is_material_tileable(scene, mid, shaders, opts, part_has_bake_source)) return true;
+		if (!is_material_tileable(scene, mid, shaders, opts, part_has_bake_source, auto_shared_mats)) return true;
 	}
 	return false;
 }
@@ -1918,7 +2413,8 @@ fn void? bake_one_mesh_per_material(
 	BakeCache* cache,
 	mesh::TriMesh* src_uv_tri,
 	PartTransferSlice[] transfer_slices,
-	Allocator allocator) @local
+	Allocator allocator,
+	bool[] auto_shared_mats = {}) @local
 {
 	foreach (mid : distinct)
 	{
@@ -1930,7 +2426,7 @@ fn void? bake_one_mesh_per_material(
 			scene, mid, shaders, opts, part_has_bake_source, &flat_prog, &owns_flat, allocator);
 		if (prog_ptr == null) continue;
 
-		if (prog_is_tileable_or_flipbook(prog_ptr))
+		if (prog_is_tileable_or_flipbook(prog_ptr) || is_material_auto_shared(mid, auto_shared_mats))
 		{
 			if (baked != null && opts.override_shader == null)
 			{
@@ -1998,7 +2494,8 @@ fn void? bake_one_mesh_shared_uv(
 	BakeCache* cache,
 	mesh::TriMesh* src_uv_tri,
 	PartTransferSlice[] transfer_slices,
-	Allocator allocator) @local
+	Allocator allocator,
+	bool[] auto_shared_mats = {}) @local
 {
 	bool any_material_active = false;
 	bool any_non_tileable = false;
@@ -2020,6 +2517,7 @@ fn void? bake_one_mesh_shared_uv(
 			}
 			continue;
 		}
+		if (is_material_auto_shared(mid, auto_shared_mats)) continue;
 		if (shaders != null)
 		{
 			if (try sh = shaders.get_ref(mid))
@@ -2087,7 +2585,7 @@ fn void? bake_one_mesh_shared_uv(
 			scene, mid, shaders, opts, part_has_bake_source, &flat_prog, &owns_flat, allocator);
 		if (prog_ptr == null) continue;
 
-		if (prog_is_tileable_or_flipbook(prog_ptr))
+		if (prog_is_tileable_or_flipbook(prog_ptr) || is_material_auto_shared(mid, auto_shared_mats))
 		{
 			if (baked != null && opts.override_shader == null)
 			{
@@ -2129,7 +2627,9 @@ fn BakedPart? bake_one_mesh(
 	bool is_group_child = false,
 	PartTransferSlice[] override_slices = {},
 	String node_path = "",
-	bool is_animated = false) @local
+	bool is_animated = false,
+	bool[] auto_shared_mats = {},
+	List {RigidBakeEntry}* rigid_cache = null) @local
 {
 	bool has_proxy = mesh_has_collider_proxy(src_mesh);
 	if (src_mesh == null || (src_mesh.is_empty() && !(src_mesh.collider_only && has_proxy))) return BAKE_EMPTY_SCENE~;
@@ -2150,6 +2650,7 @@ fn BakedPart? bake_one_mesh(
 		col_out.lods.init(allocator);
 		col_out.mat_ids.init(allocator);
 		col_out.textures.init(allocator);
+		col_out.shared_tex_refs.init(allocator);
 		init_baked_part_collider(&col_out, src_mesh, allocator);
 		foreach (&raw_mid : col_out.tri.tri_materials) *raw_mid = normalize_scene_mat(scene, *raw_mid);
 		if (col_out.tri.positions.len() == 0 && !col_out.has_collider_proxy)
@@ -2189,8 +2690,168 @@ fn BakedPart? bake_one_mesh(
 	sz n_skipped;
 	count_mesh_material_modes(
 		scene, work_mesh, shaders, opts, part_has_bake_source,
-		&n_tileable, &n_non_tileable, &n_skipped);
+		&n_tileable, &n_non_tileable, &n_skipped, auto_shared_mats);
 	bool any_needs_bake = n_tileable > 0 || n_non_tileable > 0;
+
+	uint tile_res = resolve_res(opts.bake.res);
+	bool has_world_xform = !world_xform.is_identity();
+	String resolved_path = node_path.len > 0 ? node_path : part_name;
+
+	// Fast path: reuse baked textures & unwrapped UVs from an earlier rigid-equivalent part.
+	bool can_rigid_dedup = rigid_cache != null && baked != null && !opts.single_atlas
+		&& opts.override_shader == null && !part_has_bake_source && n_non_tileable > 0
+		&& !is_group_child && !has_world_xform;
+	ulong rigid_sig = can_rigid_dedup ? compute_rigid_mesh_sig(scene, work_mesh) : 0;
+	if (can_rigid_dedup)
+	{
+		foreach (&entry : *rigid_cache)
+		{
+			if (entry.sig_hash != rigid_sig) continue;
+			if (entry.part_idx >= baked.parts.len()) continue;
+			if (entry.unwrapped_uvs.len != work_mesh.face_verts.len()) continue;
+			bool up_preserved = false;
+			if (!meshes_rigid_equivalent(scene, &entry.pre_mesh, work_mesh, &up_preserved)) continue;
+
+			BakedPart* owner = baked.parts.get_ref(entry.part_idx);
+			// Verify every non-tileable material needing bake on this part is owned and reusable.
+			bool mats_ok = true;
+			@pool()
+			{
+				bool[] seen = alloc::new_array(tmem, bool, scene.materials.len());
+				foreach (f : work_mesh.faces)
+				{
+					if (f.count < 3) continue;
+					mesh::MatId mid = normalize_scene_mat(scene, f.material);
+					if (seen[(sz)mid]) continue;
+					seen[(sz)mid] = true;
+					if (!material_needs_bake(scene, mid, shaders, opts, false)) continue;
+					if (is_material_tileable(scene, mid, shaders, opts, false, auto_shared_mats)) continue;
+					bool found_owned = false;
+					foreach (om : owner.mat_ids)
+					{
+						if (om == mid) { found_owned = true; break; }
+					}
+					if (!found_owned) { mats_ok = false; break; }
+					if (shaders != null)
+					{
+						if (try sh = shaders.get_ref(mid))
+						{
+							if (!prog_allows_rigid_reuse(sh, up_preserved)) { mats_ok = false; break; }
+						}
+					}
+				}
+			};
+			if (!mats_ok) continue;
+
+			if (!cloned)
+			{
+				work_copy = src_mesh.clone(allocator);
+				cloned = true;
+			}
+			work_copy.uvs.clear();
+			work_copy.uvs.reserve(entry.unwrapped_uvs.len);
+			foreach (uv : entry.unwrapped_uvs) work_copy.uvs.push(uv);
+			work_copy.uvs_auto = false;
+			if (n_tileable > 0)
+			{
+				apply_tileable_box_uvs(&work_copy, scene, shaders, opts, false, world_xform, auto_shared_mats);
+			}
+			if (mesh_needs_world_uv_pass(
+				scene, &work_copy, shaders, opts, false,
+				skip_non_tileable_baked: true,
+				skip_already_tiled: n_tileable > 0,
+				auto_shared_mats: auto_shared_mats))
+			{
+				apply_world_uv_box_uvs(
+					&work_copy, scene, shaders, opts, false, world_xform,
+					skip_non_tileable_baked: true, auto_shared_mats: auto_shared_mats);
+			}
+
+			BakedPart reused = {
+				.part_name = part_name.copy(allocator),
+				.node_path = resolved_path.copy(allocator),
+				.pivot = work_copy.pivot,
+				.extras = work_copy.extras.clone(allocator),
+				.has_world_xform = has_world_xform,
+				.world_xform = world_xform,
+				.is_group_child = is_group_child,
+				.tri = work_copy.triangulate(allocator),
+			};
+			init_baked_part_collider(&reused, &work_copy, allocator);
+			reused.lods.init(allocator);
+			reused.mat_ids.init(allocator);
+			reused.textures.init(allocator);
+			reused.shared_tex_refs.init(allocator);
+			defer catch free_baked_part(&reused, allocator);
+			if (reused.tri.positions.len() == 0 || reused.tri.indices.len() < 3) return BAKE_EMPTY_SCENE~;
+
+			mesh::compute_tangents(&reused.tri);
+			build_part_lods(&work_copy, opts, &reused.lods, allocator, with_tangents: true);
+
+			@pool()
+			{
+				bool[] seen = alloc::new_array(tmem, bool, scene.materials.len());
+				foreach (&raw_mid : reused.tri.tri_materials)
+				{
+					mesh::MatId mid = normalize_scene_mat(scene, *raw_mid);
+					*raw_mid = mid;
+					if (seen[(sz)mid]) continue;
+					seen[(sz)mid] = true;
+					if (!material_needs_bake(scene, mid, shaders, opts, false)) continue;
+					if (is_material_tileable(scene, mid, shaders, opts, false, auto_shared_mats))
+					{
+						if (!baked.shared_materials.has_key(mid))
+						{
+							TexProgram flat_prog;
+							bool owns_flat = false;
+							defer if (owns_flat) flat_prog.free();
+							if (TexProgram* pp = resolve_material_program(
+								scene, mid, shaders, opts, false, &flat_prog, &owns_flat, allocator))
+							{
+								baked.shared_materials[mid] = synthesize_tileable_or_flipbook(pp, tile_res, opts.synth, allocator);
+							}
+						}
+						continue;
+					}
+					foreach (oti, om : owner.mat_ids)
+					{
+						if (om == mid)
+						{
+							reused.shared_tex_refs.push({
+								.mat_id = mid,
+								.owner_part_idx = entry.part_idx,
+								.owner_tex_idx = oti,
+							});
+							break;
+						}
+					}
+				}
+			};
+			foreach (&lod : reused.lods)
+			{
+				foreach (&raw_mid : lod.tri_materials) *raw_mid = normalize_scene_mat(scene, *raw_mid);
+			}
+
+			String cur_prefix = owner.shared_label_prefix.len > 0 ? owner.shared_label_prefix : owner.part_name;
+			String next_prefix = common_part_prefix(cur_prefix, part_name, allocator);
+			if (next_prefix.len > 0)
+			{
+				if (owner.shared_label_prefix.len > 0) alloc::free(allocator, owner.shared_label_prefix);
+				owner.shared_label_prefix = next_prefix;
+			}
+			return reused;
+		}
+	}
+
+	// Keep a clone of the pre-unwrap geometry for registering into `rigid_cache` after baking.
+	mesh::PolyMesh pre_mesh_copy;
+	bool saved_pre_mesh = false;
+	defer if (saved_pre_mesh) pre_mesh_copy.free();
+	if (can_rigid_dedup)
+	{
+		pre_mesh_copy = work_mesh.clone(allocator);
+		saved_pre_mesh = true;
+	}
 
 	bool need_auto_unwrap = n_non_tileable > 0
 		&& (work_mesh.uvs_auto || !mesh_uvs_in_unit_square(work_mesh));
@@ -2205,7 +2866,7 @@ fn BakedPart? bake_one_mesh(
 	if (any_needs_bake && need_unwrap)
 	{
 		// Preserve authored UVs (e.g. uv_project/uv_jitter) for sampling when auto-unwrapping into [0, 1]^2.
-		bool preserve_src_uv = mesh_uses_uv_images(scene, work_mesh, shaders, opts, part_has_bake_source)
+		bool preserve_src_uv = mesh_uses_uv_images(scene, work_mesh, shaders, opts, part_has_bake_source, auto_shared_mats)
 			|| (n_non_tileable > 0 && !work_mesh.uvs_auto && mesh_has_valid_uvs(work_mesh));
 		if (preserve_src_uv)
 		{
@@ -2244,7 +2905,7 @@ fn BakedPart? bake_one_mesh(
 			}
 			if (n_tileable > 0)
 			{
-				apply_tileable_box_uvs(&work_copy, scene, shaders, opts, part_has_bake_source, world_xform);
+				apply_tileable_box_uvs(&work_copy, scene, shaders, opts, part_has_bake_source, world_xform, auto_shared_mats);
 				ran_tileable_box_uvs = true;
 			}
 		}
@@ -2255,7 +2916,8 @@ fn BakedPart? bake_one_mesh(
 		&& mesh_needs_world_uv_pass(
 			scene, work_mesh, shaders, opts, part_has_bake_source,
 			skip_non_tileable_baked: any_needs_bake,
-			skip_already_tiled: ran_tileable_box_uvs))
+			skip_already_tiled: ran_tileable_box_uvs,
+			auto_shared_mats: auto_shared_mats))
 	{
 		if (!cloned)
 		{
@@ -2264,13 +2926,10 @@ fn BakedPart? bake_one_mesh(
 		}
 		apply_world_uv_box_uvs(
 			&work_copy, scene, shaders, opts, part_has_bake_source, world_xform,
-			skip_non_tileable_baked: any_needs_bake);
+			skip_non_tileable_baked: any_needs_bake,
+			auto_shared_mats: auto_shared_mats);
 		work_mesh = &work_copy;
 	}
-
-	uint tile_res = resolve_res(opts.bake.res);
-	bool has_world_xform = !world_xform.is_identity();
-	String resolved_path = node_path.len > 0 ? node_path : part_name;
 
 	BakedPart out = {
 		.part_name = part_name.copy(allocator),
@@ -2286,6 +2945,7 @@ fn BakedPart? bake_one_mesh(
 	out.lods.init(allocator);
 	out.mat_ids.init(allocator);
 	out.textures.init(allocator);
+	out.shared_tex_refs.init(allocator);
 	defer catch free_baked_part(&out, allocator);
 
 	if (out.tri.positions.len() == 0 || out.tri.indices.len() < 3) return BAKE_EMPTY_SCENE~;
@@ -2396,14 +3056,30 @@ fn BakedPart? bake_one_mesh(
 		bake_one_mesh_per_material(
 			scene, baked, &out, distinct.array_view(), &geom_target, eff_occ,
 			eff_has_occ_hash, eff_occ_hash, shaders, opts, part_has_bake_source,
-			tile_res, cache, src_uv_ptr, transfer_slices, allocator)!;
-		return out;
+			tile_res, cache, src_uv_ptr, transfer_slices, allocator, auto_shared_mats)!;
+	}
+	else
+	{
+		bake_one_mesh_shared_uv(
+			scene, baked, &out, distinct.array_view(), &geom_target, eff_occ,
+			eff_has_occ_hash, eff_occ_hash, shaders, opts, part_has_bake_source,
+			tile_res, cache, src_uv_ptr, transfer_slices, allocator, auto_shared_mats)!;
 	}
 
-	bake_one_mesh_shared_uv(
-		scene, baked, &out, distinct.array_view(), &geom_target, eff_occ,
-		eff_has_occ_hash, eff_occ_hash, shaders, opts, part_has_bake_source,
-		tile_res, cache, src_uv_ptr, transfer_slices, allocator)!;
+	if (saved_pre_mesh && out.textures.len() > 0 && rigid_cache != null && baked != null
+		&& work_mesh.uvs.len() == pre_mesh_copy.face_verts.len())
+	{
+		Vec2f[] uv_copy = alloc::new_array(allocator, Vec2f, work_mesh.uvs.len());
+		for (sz i = 0; i < uv_copy.len; i++) uv_copy[i] = work_mesh.uvs[i];
+		saved_pre_mesh = false;
+		rigid_cache.push({
+			.sig_hash = rigid_sig,
+			.part_idx = baked.parts.len(),
+			.has_explicit_uvs = !pre_mesh_copy.uvs_auto && mesh_has_valid_uvs(&pre_mesh_copy),
+			.pre_mesh = pre_mesh_copy,
+			.unwrapped_uvs = uv_copy,
+		});
+	}
 	return out;
 }
 
@@ -2592,6 +3268,7 @@ fn bool? bake_shared_scene_atlas(
 		bp.lods.init(allocator);
 		bp.mat_ids.init(allocator);
 		bp.textures.init(allocator);
+		bp.shared_tex_refs.init(allocator);
 
 		if (bp.tri.positions.len() == 0 || bp.tri.indices.len() < 3)
 		{
@@ -2701,6 +3378,7 @@ fn bool? bake_shared_scene_atlas(
 		cbp.lods.init(allocator);
 		cbp.mat_ids.init(allocator);
 		cbp.textures.init(allocator);
+		cbp.shared_tex_refs.init(allocator);
 		init_baked_part_collider(&cbp, &sp.mesh, allocator);
 		sz slot = baked.parts.len();
 		baked.part_map[cbp.part_name] = slot;
@@ -3247,7 +3925,8 @@ fn BakedGroup? bake_group_rec(
 	BakeCache* cache,
 	Allocator allocator,
 	String parent_path = "",
-	bool ancestor_animated = false) @local => @pool()
+	bool ancestor_animated = false,
+	bool[] auto_shared_mats = {}) @local => @pool()
 {
 	String grp_path = parent_path.len > 0 ? string::tformat("%s/%s", parent_path, group_name) : group_name;
 	bool cur_animated = ancestor_animated || grp.has_animations() || scene.has_node_animation_at(grp_path, group_name);
@@ -3292,7 +3971,8 @@ fn BakedGroup? bake_group_rec(
 					world_xform: cur_xform,
 					is_group_child: true,
 					node_path: child_path,
-					is_animated: mesh_animated
+					is_animated: mesh_animated,
+					auto_shared_mats: auto_shared_mats
 				);
 				if (catch err = bp)
 				{
@@ -3300,6 +3980,7 @@ fn BakedGroup? bake_group_rec(
 					return err~;
 				}
 				sz slot = baked.parts.len();
+				bp.part_index = slot;
 				baked.parts.push(bp);
 				out.children.push({
 					.name = c.name.copy(allocator),
@@ -3327,7 +4008,8 @@ fn BakedGroup? bake_group_rec(
 					cache,
 					allocator,
 					parent_path: grp_path,
-					ancestor_animated: cur_animated)!;
+					ancestor_animated: cur_animated,
+					auto_shared_mats: auto_shared_mats)!;
 				BakedGroup* heap_sub = alloc::new(allocator, BakedGroup);
 				*heap_sub = sub;
 				out.children.push({
@@ -3769,6 +4451,17 @@ fn BakedScene? bake_scene(
 	ProtoBuildCtx pctx = make_proto_ctx(
 		scene, &baked, shaders, mat_opaque, opts, unwrap_angle, unwrap_margin, cache, allocator, direct_only: false);
 
+	bool[] auto_shared_mats = compute_auto_shared_mats(scene, shaders, opts, allocator);
+	defer if (auto_shared_mats.len > 0) alloc::free(allocator, auto_shared_mats);
+
+	List {RigidBakeEntry} rigid_cache;
+	rigid_cache.init(allocator);
+	defer
+	{
+		foreach (&re : rigid_cache) re.free(allocator);
+		rigid_cache.free();
+	}
+
 	foreach (part_idx, &part : scene.parts)
 	{
 		if (part.hidden) continue;
@@ -3792,13 +4485,16 @@ fn BakedScene? bake_scene(
 			cache,
 			allocator,
 			node_path: part.name,
-			is_animated: is_root_part_animated(scene, part));
+			is_animated: is_root_part_animated(scene, part),
+			auto_shared_mats: auto_shared_mats,
+			rigid_cache: &rigid_cache);
 		if (catch err = bp)
 		{
 			if (err == BAKE_EMPTY_SCENE) continue;
 			return err~;
 		}
 		sz slot = baked.parts.len();
+		bp.part_index = slot;
 		baked.part_map[bp.part_name] = slot;
 		baked.parts.push(bp);
 	}
@@ -3823,7 +4519,8 @@ fn BakedScene? bake_scene(
 			unwrap_angle,
 			unwrap_margin,
 			cache,
-			allocator)!;
+			allocator,
+			auto_shared_mats: auto_shared_mats)!;
 		sz gslot = baked.groups.len();
 		baked.group_map[bg.name] = gslot;
 		baked.groups.push(bg);
@@ -3842,6 +4539,7 @@ fn BakedScene? bake_scene(
 	}
 
 	if (baked.parts.len() == 0 && baked.instances.len() == 0) return BAKE_EMPTY_SCENE~;
+	for (sz i = 0; i < baked.parts.len(); i++) baked.parts.get_ref(i).part_index = i;
 	return baked;
 }
 

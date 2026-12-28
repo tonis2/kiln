@@ -1750,6 +1750,90 @@ fn List {PointFrame}? snap_points(
 	return out;
 }
 
+<* Result of a single raycast or nearest-point query against a mesh surface. *>
+struct SurfaceHitResult
+{
+	bool hit;
+	Vec3d pos;
+	Vec3d normal;
+	double dist;
+}
+
+<*
+ Query a mesh surface either by casting a ray (`use_ray=true`) or finding the nearest point (`use_ray=false`).
+
+ On ray hits, `normal` preserves the outward interpolated surface normal (even when cast from inside
+ a watertight shell) and `pos` is shifted by `normal * offset`.
+
+ @param [in] target : "Surface mesh to query (`null` or empty returns a miss)"
+ @param origin : "Ray origin or query point in world meters"
+ @param dir : "Ray direction when `use_ray` is true"
+ @param use_ray : "True for raycast mode, false for nearest-surface mode"
+ @param max_dist : "Maximum distance in meters (`0` = unlimited)"
+ @param offset : "Normal offset added to the returned `pos` in meters"
+
+ @return "Hit record with `hit`, `pos`, outward `normal`, and distance `dist`"
+ @return? INVALID_GEO_PIPE_ARGS
+*>
+fn SurfaceHitResult? query_surface_hit(
+	PolyMesh* target,
+	Vec3d origin,
+	Vec3d dir = { 0.0, -1.0, 0.0 },
+	bool use_ray = false,
+	double max_dist = 0.0,
+	double offset = 0.0) => @pool()
+{
+	if (!kmath::is_finite_vec3d(origin)
+		|| !kmath::is_finite_vec3d(dir)
+		|| !math::is_finite(max_dist) || max_dist < 0.0
+		|| !math::is_finite(offset))
+	{
+		return INVALID_GEO_PIPE_ARGS~;
+	}
+
+	Vec3d ray_dir = { 0.0, 0.0, 0.0 };
+	if (use_ray)
+	{
+		ray_dir = kmath::vec3d_safe_norm(dir);
+		if (ray_dir.dot(ray_dir) <= 0.5) return INVALID_GEO_PIPE_ARGS~;
+	}
+
+	SurfaceHitResult miss = {
+		.hit = false,
+		.pos = origin,
+		.normal = { 0.0, 1.0, 0.0 },
+		.dist = 0.0,
+	};
+	if (target == null || target.is_empty()) return miss;
+
+	ScSurface? surf = sc_build_surface(target);
+	if (catch surf) return miss;
+
+	if (use_ray)
+	{
+		double ray_limit = max_dist > 0.0 ? max_dist : double::max;
+		TriBvhRayHit? rh = tri_bvh_raycast(&surf.bvh, origin, ray_dir, ray_limit);
+		if (catch rh) return miss;
+		Vec3d n = geo_surface_hit_normal(&surf, rh.tri_idx, rh.bary);
+		return {
+			.hit = true,
+			.pos = rh.point + n * offset,
+			.normal = n,
+			.dist = rh.t,
+		};
+	}
+
+	ScSurfaceHit sh = sc_nearest_surface(&surf, origin);
+	double d = (sh.point - origin).length();
+	if (max_dist > 0.0 && d > max_dist) return miss;
+	return {
+		.hit = true,
+		.pos = sh.point + sh.normal * offset,
+		.normal = sh.normal,
+		.dist = d,
+	};
+}
+
 // --- Curve-to-Tube Builder ---
 
 <*

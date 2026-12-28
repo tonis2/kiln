@@ -358,3 +358,76 @@ fn void test_geo_spec_topic_and_aliases()
 	test::eq(lang::get_spec("uv").contains("offset=(0,0)"), true);
 	test::eq(lang::get_spec("modeling").contains("arc_{wall,roof}"), true);
 }
+
+fn void test_surface_hit_and_surface_point()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	mem::@scoped(&tracker)
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+`shell = sphere(1.0, segs=32, rings=20)
+h_out = surface_hit(shell, (0, 0, 3), dir=(0, 0, -1))
+h_in  = shell | surface_hit((0, 0, 0), dir=(0, 0, 1), offset=0.05)
+h_miss = surface_hit(shell, (5, 0, 3), dir=(0, 0, -1))
+h_short = surface_hit(shell, (0, 0, 3), dir=(0, 0, -1), max_dist=1.0)
+h_near = surface_point(shell, (0, 0, 2.5))
+h_path = surface_hit("shell", (0, 2.2, 0), dir=(0, -1, 0))
+grp = group(ball=sphere(1.0, segs=24, rings=16) | move(4, 0, 0))
+h_grp = surface_hit(grp, (4, 0, 3), dir=(0, 0, -1))
+
+assert_hit_out = box(0.1) | move(h_out.pos[0], h_out.pos[1], h_out.pos[2])
+ok_out = h_out.hit ? 1.0 : 0.0
+ok_in  = h_in.hit ? 1.0 : 0.0
+ok_miss = h_miss.hit ? 1.0 : 0.0
+ok_short = h_short.hit ? 1.0 : 0.0
+ok_near = h_near.hit ? 1.0 : 0.0
+ok_path = h_path.hit ? 1.0 : 0.0
+ok_grp = h_grp.hit ? 1.0 : 0.0
+
+marker_in = box(0.1) | move(h_in.pos[0], h_in.pos[1], h_in.pos[2])
+marker_in_n = box(0.1) | move(h_in.normal[0], h_in.normal[1], h_in.normal[2])
+marker_near = box(0.1) | move(h_near.pos[0], h_near.pos[1], h_near.pos[2])
+marker_grp = box(0.1) | move(h_grp.pos[0], h_grp.pos[1], h_grp.pos[2])
+marker_path = box(0.1) | move(h_path.pos[0], h_path.pos[1], h_path.pos[2])
+marker_miss = box(0.1) | move(ok_out, ok_in, ok_miss + ok_short * 2.0 + ok_near * 4.0 + ok_path * 8.0 + ok_grp * 16.0)
+`;
+		lang::EvalResult res = ev.eval(script);
+		assert(res.ok, "surface_hit eval failed: %s", res.error);
+		res.free();
+
+		Vec3d c_out = ev.scene.find_part("assert_hit_out")!!.mesh.aabb().center();
+		Vec3d c_in = ev.scene.find_part("marker_in")!!.mesh.aabb().center();
+		Vec3d c_in_n = ev.scene.find_part("marker_in_n")!!.mesh.aabb().center();
+		Vec3d c_near = ev.scene.find_part("marker_near")!!.mesh.aabb().center();
+		Vec3d c_grp = ev.scene.find_part("marker_grp")!!.mesh.aabb().center();
+		Vec3d c_path = ev.scene.find_part("marker_path")!!.mesh.aabb().center();
+		Vec3d c_flags = ev.scene.find_part("marker_miss")!!.mesh.aabb().center();
+
+		test::eq_approx(c_flags.x, 1.0, delta: 1e-6);   // h_out.hit == true
+		test::eq_approx(c_flags.y, 1.0, delta: 1e-6);   // h_in.hit == true
+		test::eq_approx(c_flags.z, 28.0, delta: 1e-6);  // miss=0, short=0, near=4, path=8, grp=16
+
+		test::eq_approx(c_out.z, 1.0, delta: 0.03);
+		test::eq_approx(c_in.z, 1.05, delta: 0.03);     // 1.0 + offset 0.05 along outward +Z normal
+		test::eq_approx(c_in_n.z, 1.0, delta: 0.03);    // outward normal preserved from inside
+		test::eq_approx(c_near.z, 1.0, delta: 0.03);
+		test::eq_approx(c_path.y, 1.0, delta: 0.03);
+		test::eq_approx(c_grp.x, 4.0, delta: 0.03);
+		test::eq_approx(c_grp.z, 1.0, delta: 0.03);
+
+		// Invalid zero ray dir errors cleanly.
+		lang::EvalResult bad = ev.eval(`b = surface_hit(shell, (0, 0, 2), dir=(0, 0, 0))`);
+		test::eq(bad.ok, false);
+		bad.free();
+	};
+
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}

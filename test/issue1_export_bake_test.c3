@@ -784,3 +784,119 @@ frustum_45 = cone(0.5, 0.2, 1.0, segs=4, phase_deg=45)
 		test::eq_approx(math::abs(v.z), want, delta: 1e-9);
 	}
 }
+
+fn void test_rigid_bake_dedup_and_auto_shared_materials()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	String out_glb = "/tmp/kiln_rigid_dedup_test.glb";
+	defer (void)file::delete(out_glb);
+
+	mem::@scoped(&tracker)
+	{
+		lang::Evaluator ev;
+		ev.init(&tracker);
+		defer ev.free();
+
+		String script =
+`material tire = preset("rubber_tire")
+material noisy_paint = pbr("#1a1e24", rough=0.22, metal=0.1) | bump(0.02 * fbm(36, 2))
+material world_split = pbr("#aa2222", rough=0.4) | layer(color="#2222aa", mask=x > 0 ? 1.0 : 0.0)
+
+def make_wheel() = cyl(0.35, 0.22, segs=16, axis=x) | mat(tire)
+
+wheel_fl = make_wheel() | move( 0.8, 0.35,  1.2)
+wheel_fr = make_wheel() | ry(180) | move(-0.8, 0.35,  1.2)
+wheel_rl = make_wheel() | move( 0.8, 0.35, -1.2)
+wheel_rr = make_wheel() | ry(180) | move(-0.8, 0.35, -1.2)
+
+# Sideways-tipped copy must NOT alias upright wheels when using preset()
+wheel_spare = make_wheel() | rx(90) | move(0.0, 0.2, -2.5)
+
+# Two distinct parts sharing a mesh-independent procedural shader -> auto-promoted to shared_materials
+hood = box(1.2, 0.15, 0.9) | move(0, 0.7, 1.0) | mat(noisy_paint)
+roof = box(1.1, 0.10, 1.1) | move(0, 1.3, 0.0) | mat(noisy_paint)
+
+# World-coordinate shader must NOT alias across shifted parts
+panel_a = box(0.3, 0.3, 0.3) | move(-1.5, 0.2, 0.0) | mat(world_split)
+panel_b = box(0.3, 0.3, 0.3) | move( 1.5, 0.2, 0.0) | mat(world_split)
+`;
+		lang::EvalResult ev_res = ev.eval(script);
+		assert(ev_res.ok, "Rigid dedup eval failed: %s", ev_res.error);
+		ev_res.free();
+
+		tex::BakeCache cache;
+		cache.init(&tracker);
+		defer cache.free();
+
+		tex::BakedScene baked = tex::bake_scene(&ev.scene, &ev.tex_programs, {
+			.bake = { .res = 32, .ao_samples = 4 },
+		}, &cache, &tracker)!!;
+		defer baked.free();
+
+		mesh::MatId tire_id = ev.scene.find_material("tire")!!;
+		mesh::MatId paint_id = ev.scene.find_material("noisy_paint")!!;
+		mesh::MatId world_id = ev.scene.find_material("world_split")!!;
+
+		// 1. Mesh-independent shader auto-promoted to shared_materials (0 geometry map bakes for hood/roof).
+		test::eq(baked.shared_materials.has_key(paint_id), true);
+		test::eq(baked.find_part("hood")!!.textures.len(), (sz)0);
+		test::eq(baked.find_part("roof")!!.textures.len(), (sz)0);
+
+		// 2. Upright 4 wheels share 1 owned texture set on wheel_fl with prefix "wheel".
+		tex::BakedPart* wfl = baked.find_part("wheel_fl")!!;
+		tex::BakedPart* wfr = baked.find_part("wheel_fr")!!;
+		tex::BakedPart* wrl = baked.find_part("wheel_rl")!!;
+		tex::BakedPart* wrr = baked.find_part("wheel_rr")!!;
+		tex::BakedPart* wsp = baked.find_part("wheel_spare")!!;
+		test::eq(wfl.textures.len(), (sz)1);
+		test::eq(wfr.textures.len(), (sz)0);
+		test::eq(wrl.textures.len(), (sz)0);
+		test::eq(wrr.textures.len(), (sz)0);
+		test::eq(wfl.shared_label_prefix, "wheel");
+		test::eq(@ok(wfr.find_shared_tex_ref(tire_id)), true);
+		test::eq(@ok(wrl.find_shared_tex_ref(tire_id)), true);
+		test::eq(@ok(wrr.find_shared_tex_ref(tire_id)), true);
+		// Sideways-tipped wheel_spare must bake separately (up_preserved == false).
+		test::eq(wsp.textures.len(), (sz)1);
+		// World-coord panels must NOT alias.
+		test::eq(baked.find_part("panel_a")!!.textures.len(), (sz)1);
+		test::eq(baked.find_part("panel_b")!!.textures.len(), (sz)1);
+		test::eq(@ok(baked.find_part("panel_b")!!.find_shared_tex_ref(world_id)), false);
+
+		// Total geometry-map misses = 4 (wheel_fl + wheel_spare + panel_a + panel_b), NOT 9!
+		test::eq(cache.misses, (sz)4);
+
+		GlbExportStats st = glb::export_glb(&ev.scene, out_glb, { .baked = &baked })!!;
+		test::gt(st.bytes, (sz)0);
+
+		GltfStream stream = gltf::open(out_glb, &tracker)!!;
+		defer stream.close();
+		stream.load_all_buffers()!!;
+		stream.load_all_images()!!;
+
+		test::eq(kiln_issue1_export_bake_helpers::count_gltf_materials_named(&stream.gltf, "wheel_tire"), (sz)1);
+		test::eq(kiln_issue1_export_bake_helpers::count_gltf_materials_named(&stream.gltf, "wheel_spare_tire"), (sz)1);
+		test::eq(kiln_issue1_export_bake_helpers::count_gltf_materials_named(&stream.gltf, "noisy_paint"), (sz)1);
+		test::eq(kiln_issue1_export_bake_helpers::count_gltf_materials_named(&stream.gltf, "panel_a_world_split"), (sz)1);
+		test::eq(kiln_issue1_export_bake_helpers::count_gltf_materials_named(&stream.gltf, "panel_b_world_split"), (sz)1);
+
+		String[4] wheel_names = { "wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr" };
+		int wheel_mat_idx = kiln_issue1_export_bake_helpers::find_gltf_material_index(&stream.gltf, "wheel_tire");
+		test::ge(wheel_mat_idx, 0);
+		foreach (wn : wheel_names)
+		{
+			gltf::Mesh* gm = kiln_issue1_export_bake_helpers::find_gltf_mesh(&stream.gltf, wn);
+			assert(gm != null, "Missing wheel mesh");
+			test::eq(gm.primitives.len(), (sz)1);
+			gltf::Primitive* pr = &gm.primitives[0];
+			test::eq((int)pr.attributes["material"]!!, wheel_mat_idx);
+			test::eq(@ok(pr.attributes.get("TEXCOORD_0")), true);
+			test::eq(@ok(pr.attributes.get("TANGENT")), true);
+		}
+	};
+
+	test::eq(tracker.has_leaks(), false);
+}

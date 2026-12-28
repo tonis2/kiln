@@ -12,76 +12,80 @@ const String SPEC_CORE @local =
 Right-handed Y-up (+Y up, +Z forward, +X right), 1.0=1m, angles in deg.
 
 ## Statements
-  name=expr              # bind var/part (_name=temp); a,b=pair unpacks seqs
-  material name=expr     # PBR material (or material name { ... } node graph)
-  anim name=expr         # reusable anim (or anim name { ... } keyframes; see "vfx")
-  def fn(a,b=1,axis=y)=expr # macro ({...} block; trailing {...} binds body/block/fn)
-  import "std/hardware.kiln" # exe-dir/KILN_STD_DIR/cwd; std/{hardware,arch,organic,anatomy,masks,materials,characters,vfx,anim}.kiln
-  expr                   # clip, del, hide, show, checkpoint, rollback, undo
-Statements end at newline/';'. Comments start with '#'.
+  name=expr # bind/part (_name=temp); a,b=pair unpacks
+  material name=expr # or material name{..} node graph
+  anim name=expr # or anim name{..} keyframes; see "vfx"
+  def fn(a,b=1,axis=y)=expr # macro; trailing {..} binds body/block/fn
+  import "std/hardware.kiln" # std/{hardware,arch,organic,anatomy,masks,materials,characters,vfx,anim}
+  expr # clip,del,hide,show,checkpoint,rollback,undo
+Statements end at newline/';'. Comments: '#'.
 
 ## Pipe Chains, Blocks & Control Flow
-  crate = box(1,.6,.8) | bevel(all,.03,segs=2) | inset(top,.06,depth=-.03) | ground() | mat(wood)
-  part = assemble { a = box(1); a; box(1)|move(2,0,0) } # or merge {..}, a+b; with tag("b")|move(0,2,0) {..}
-  val = if c { a=1; a+2 } else { 0 }; m = match k { "a"|"b"=>1, _=>2 }; f = x => x*2
-Leading '|', '?', ':', '+' continue expressions across newlines (leading '-' starts a new statement). Newlines ignored inside (...) and [...].
+  crate = box(1,.6,.8)|bevel(all,.03,segs=2)|inset(top,.06,depth=-.03)|ground()|mat(wood)
+  part = assemble { a=box(1); a; box(1)|move(2,0,0) } # or merge{..}, a+b; with tag("b")|move(0,2,0){..}
+  val = if c { a=1; a+2 } else { 0 }; m = match k { "a"|"b"=>1, _=>2 }; f = x=>x*2
+Leading '|','?',':','+' continue across newlines (leading '-' starts stmt). Newlines ignored in () and [].
 
 ## Lists & Comprehensions
-  latches = [latch() | move(x,.58,.41) for x in [-.38,.38]] | merge()
-  posts   = [post() | move(x,0,0) for x in range(-2,3) if x != 0]
-  flange  = plate | cut(cyl(.08,.5), at=[(cosd(i*60)*.5,0,sind(i*60)*.5) for i in range(6)])
+  latches = [latch()|move(x,.58,.41) for x in [-.38,.38]]|merge()
+  posts   = [post()|move(x,0,0) for x in range(-2,3) if x!=0]
+  flange  = plate|cut(cyl(.08,.5),at=[(cosd(i*60)*.5,0,sind(i*60)*.5) for i in range(6)])
 
-Topics: core (default), modeling, booleans, sculpt, selectors, curves, geo, rig, deform, materials, tex_nodes, presets, uv, trim, vfx, expressions, mcp.`;
+## Best Practices
+- Unbaked first (bake=false/--channel clay), inspect(lint=true), view="quad", bake last.
+- Shared mats: tileable=true; repeated parts: _proto+instance().
+- Curved shells: surface_hit()/against()/decal_proj(). Emissive: 1.5..3.5 (ACES). Docs: docs/agent-quickstart.md.
+
+Topics: core,modeling,booleans,sculpt,selectors,curves,geo,rig,deform,materials,tex_nodes,presets,uv,trim,vfx,expressions,mcp.`;
 
 const String SPEC_MODELING @local =
 `# .kiln Modeling Reference
-Y-up watertight CCW meshes (1UV=1m). Pipeable or direct.
+Y-up watertight CCW (1UV=1m). Pipe/direct.
 
 ## Primitives & Import
-  box(s|w,h,d|x=(a,b),y=,z=|min=,max=,anchor=) / box_bounds(min,max)
-  wedge(w,h,d) / plane(w,d,segs_x=1,segs_z=1)
-  cyl(r,h,segs=24,axis=y,phase=0,anchor=) / capsule(r,h,segs=24,rings=8)
-  cone(r,h|r0,r1,h,segs=24,axis=y,phase=0,anchor=) / prism(r,h,sides=3,axis=y)
-  sphere(r,segs=24,rings=16) / icosphere(r,subdiv=2) / empty()
+  box(s|w,h,d|x=(a,b),y=,z=|min=,max=,anchor=)/box_bounds(min,max)
+  wedge(w,h,d)/plane(w,d,segs_x=1,segs_z=1)
+  cyl(r,h,segs=24,axis=y,phase=0,anchor=)/capsule(r,h,segs=24,rings=8)
+  cone(r,h|r0,r1,h,segs=24,axis=y,phase=0,anchor=)/prism(r,h,sides=3,axis=y)
+  sphere(r,segs=24,rings=16)/icosphere(r,subdiv=2)/empty()
   torus(maj,min,maj_s=32,min_s=16,axis=y,arc=360,phase=0)
-  arch(r,w,d,segs=16,arc=180,axis=z) / gable(span,rise,thick,axis=z)
-  beam_between(a,b,w,h=w,extend=0,segs=0) # round=true for cyl
-  heightfield(w,d,segs_x,segs_z,amp,freq,octaves,seed,ridged,image,min_y=,max_y=,uv_unit=,uv_rect=,thickness,solid) / trigger_box(w,h=w,d=w)
-  vfx_{ribbon,slash,cone,ring,dome,billboard}(...) # "vfx"
-  load(path,scale=1,weld=1,center=0,ground=0,groups_as_tags=1,node="")
-  transfer_tags(source,max_dist=0,normalize_bounds=1)
+  arch(r,w,d,segs=16,arc=180,axis=z)/gable(span,rise,thick,axis=z)
+  beam_between(a,b,w,h=w,extend=0,segs=0)#round=true for cyl
+  heightfield(w,d,segs_x,segs_z,amp,freq,octaves,seed,ridged,image,min_y=,max_y=,uv_unit=,uv_rect=,thickness,solid)|trigger_box(w,h=w,d=w)
+  vfx_{ribbon,slash,cone,ring,dome,billboard}(...)#vfx
+  load(path,scale=1,weld=1,center=0,ground=0,groups_as_tags=1,node="")/transfer_tags(source,max_dist=0,normalize_bounds=1)
 
 ## Transforms, Assembly & Rig Nodes
-  move/rot(x,y,z) [Rz*Ry*Rx] / rx/ry/rz(deg) / scale(s|sx,sy,sz) / align(axis,min|center|max,val=0)
-  frame(pos=,rot=,scale=) / xform(frame=,pos=,rot=,scale=,inverse=0) / xform_{point,dir}(v,frame=,inverse=0)
-  on(base,gap=0) / against(target,side=front,at=,embed=0,gap=0,target_faces=) / ground(y=0) / center(x=1,y=0,z=1)
-  pivot(origin|center|base|(x,y,z)) / mirror/sym(axis=x,keep=1,weld=1)
-  array(n,dx,dy,dz,instanced=0) / radial(n,r=0,axis=y,instanced=0) / merge(...) / a+b / assemble{...}
-  instances(target,transforms) / instance(target,pos=,rot=,scale=,color=)
-  group(k=...) / extras(k=v,...) / look_at(target,up=(0,1,0))
-  point_light/spot_light(color,intensity,range,inner,outer,pos,target) / dir_light(color,intensity,dir,target)
-  camera(fov=55,near=.1,far=0,aspect=0,pos=,target=) / socket/marker(pos=,rot=,scale=1) / external_ref(uri,preview=)
+  move/rot(x,y,z) [Rz*Ry*Rx,+ry:+Z->+X]/rx/ry/rz(deg)/scale(s|sx,sy,sz)[neg=CCW]/align(axis,min|center|max,val=0)
+  frame(pos=,rot=,scale=)/xform(frame=,pos=,rot=,scale=,inverse=0)/xform_{point,dir}(v,frame=,inverse=0)
+  on(base,gap=0)/against(target,side=front,at=,embed=0,gap=0,target_faces=)/ground(y=0)/center(x=1,y=0,z=1)
+  pivot(origin|center|base|(x,y,z))/mirror|sym(axis=x,keep=1,weld=1)#keep=0 or ry(180)
+  surface_hit(target,origin,dir=,max_dist=0,offset=0)->{hit,pos,normal,dist}
+  array(n,dx,dy,dz,instanced=0)/radial(n,r=0,axis=y,instanced=0)/merge(...)/a+b/assemble{...}
+  instances(target,transforms)/instance(target,pos=,rot=,scale=,color=)#shares VBs+bakes
+  group(k=...)/extras(k=v,...)/look_at(target,up=(0,1,0))
+  point_light/spot_light(color,intensity,range,inner,outer,pos,target)/dir_light(color,intensity,dir,target)
+  camera(fov=55,near=.1,far=0,aspect=0,pos=,target=)/socket|marker(pos=,rot=,scale=1)/external_ref(uri,preview=)
 
 ## Topology, Terrain & VColor
-  extrude(faces,dist) / inset(faces,amt,depth=0) / bevel(edges,w,segs=1)
-  shell(t,open=top) / solidify(t) / bisect(normal|plane=,offset=0,clear_inner=0,cap=1)
+  extrude(faces,dist)/inset(faces,amt,depth=0)/bevel(edges,w,segs=1)
+  shell(t,open=top)/solidify(t)/bisect(normal|plane=,offset=0,clear_inner=0,cap=1)
   trim_against(neighbor,side=,faces=,tag=,plane=,embed=0,gap=0,cap=1)
   loop_cut(at,dir,cuts=1,slide=0,smooth=1,mirror_x=0,faces=all)
-  subsurf(lvl=1,crease=0,angle=45) / subdivide(lvl=1) / crease(edges,w=1,faces,boundary_of=)
-  decimate(ratio=.5,target_tris=0) / cull_contacts([other]) / cull_under(garments)
-  tag(n,faces=)/add_tag(n)/remove_tag(n) / extract(faces,offset,thickness,border_smooth,flare,solid)
+  subsurf(lvl=1,crease=0,angle=45)/subdivide(lvl=1)/crease(edges,w=1,faces,boundary_of=)
+  decimate(ratio=.5,target_tris=0)/cull_contacts([other])/cull_under(garments)
+  tag(n,faces=)/add_tag(n)/remove_tag(n)/extract(faces,offset,thickness,border_smooth,flare,solid)
   shrinkwrap(target,offset,mode,faces,blend,feather,max_dist,max_angle,relax)
-  smooth(angle=35,faces=) / flat(faces=) / mat(name,faces=) / color(hex,faces=)
+  smooth(angle=35,faces=)/flat(faces=)/mat(name,faces=)/color(hex,faces=)
   carve_curve(path,width=2,depth=0,falloff=1.5,flatten=1,target_y=,bank=0)
   paint_vcolor(channel="r",by="slope|height|curve|noise|tag|ao|constant|image",...)
   tint/vcolor_{jitter,ao,grad} #see "trim"
   collider("none|box|sphere|capsule|convex|mesh"|proxy,mode="convex",trigger=0,visual=1)
 
 ## Booleans & Stdlib (std/{arch,hardware}.kiln)
-  add/cut/intersect(other,at=,merge_coplanar=1) / simplify_coplanar(tol=.5)
-  std/arch: plank,beam,column_pillar,arch_block,stair_flight,window_frame,battlement,roof_{gable,hip,pyramid},shingle_slope,dormer,chimney,porch_hood,frame_rect,half_timber_bay,fence,stone_wall,strata_slab,arc_{wall,roof},place_on_arc,cobble_path,fence_along
-  std/hardware: hex_bolt,rivet,washer,hex_nut,bracket_l,handle_bar,crate_latch,wheel,gear,radial_ticks,clock_dial
-
+  add/cut/intersect(other,at=,merge_coplanar=1)/simplify_coplanar(tol=.5)
+  arch: plank,beam,column_pillar,arch_block,stair_flight,window_frame,battlement,roof_{gable,hip,pyramid},shingle_slope,dormer,chimney,porch_hood,frame_rect,half_timber_bay,fence,stone_wall,strata_slab,arc_{wall,roof},place_on_arc,cobble_path,fence_along
+  hardware: hex_bolt,rivet,washer,hex_nut,bracket_l,handle_bar,crate_latch,wheel,gear,radial_ticks,clock_dial
 Also: booleans,sculpt,selectors,curves,deform,materials,presets,uv,trim.`;
 
 const String SPEC_BOOLEANS @local =
@@ -171,6 +175,7 @@ Curves return 3-tuples (x,y,z) for sweep(), sculpt_crease(), deform("curve"). Bu
   hair_lock(target,root,tip_dir=(0,-1,.15),len=.22,width=.045,thick=.016,curl=0,flare_out=.02,taper=.88,clearance=.004,segs=10,mirror_x=false)
 
 ## Solid Builders (watertight CCW)
+2D->3D plane by axis (extrude2d/loft): axis=y -> (x,z), axis=z -> (x,y), axis=x -> (z,y).
   extrude2d(outer,h0,h1,holes=[],axis=y,wall=0,open=false) # or (outer,height,...)
   offset2d(pts,delta,closed=true,miter_limit=4) # mitered 2D ring/polyline offset
   lathe(profile,segs=32,angle=360,axis=y) # revolve 2D (r,h) profile
@@ -231,9 +236,8 @@ pbr(color,rough=,metal=,height=,bump=,detail=,normal=,normal_flip_y=,normal_stre
   clearcoat=,clearcoat_rough=,clearcoat_bump=,anisotropy=,anisotropy_rot=,specular=,specular_color=,
   transmission=,thickness=,attenuation_{color,dist}=,dispersion=,ior=1.5,unlit=0,double_sided=,alpha_mode=,alpha_cutoff=,seed=,tileable=,flipbook=,flipbook_loop=,world_uv=,ktx=)
 preset(name,color=,rust=,wear=,grime=,scratches=,scale=,seed=,world_uv=,ktx=)#see "presets"
-load_mat(path,albedo=,normal=,orm=,rough=,metal=,ao=,height=,emissive=,tint=,layer=0,mode="uv|triplanar",
-  uv_scale=,uv_offset=,uv_rot=,world_uv=,normal_flip_y=,normal_strength=1,bump_distance=0,bump_strength=1,double_sided=,alpha_mode=,alpha_cutoff=,tileable=1,ktx=)
-# height= scales via normal_strength=(const bump=warns);paths:vars/+/?:
+load_mat(path,albedo=,normal=,orm=,rough=,metal=,ao=,height=,emissive=,tint=,layer=0,mode="uv|triplanar",uv_scale=,uv_offset=,uv_rot=,world_uv=,normal_flip_y=,normal_strength=1,bump_distance=0,bump_strength=1,double_sided=,alpha_mode=,alpha_cutoff=,tileable=1,ktx=)
+# height= uses normal_strength=
 
 ## Stages (optional mask=expr)
 layer/coat(color=,rough=,metal=,height=,bump=,detail=,normal=,normal_flip_y=,normal_strength=,alpha=,ao=,emissive=,sheen=,clearcoat=,anisotropy=,specular=,transmission=,thickness=,mask=)
@@ -246,7 +250,7 @@ panel_lines(scale=3,width=.02,depth=.18,vary=.05,color=,rough=,metal=,mask=)
 image/tex(path,scale=1,strength=1,rough=,metal=,bump=0,mode="triplanar|uv",layer=0,mask=1)
 overlay(pack=,mask="vcolor.r")#vcolor.{r,g,b,a}
 decal_proj(src,pos=,dir=,up=,size=,depth=.15,mirror_x=0,height_map=,normal_map=,border_fade=,normal_falloff=,color=,rough=,metal=,bump=,opacity=1,mask=1)
-emissive(c,strength=1,mask=)|alpha(v,mask=)
+emissive(c,strength=1,mask=)|alpha(v,mask=)#1.5..3.5 ACES
 sheen(c,rough=.5,mask=)|clearcoat(f=1,rough=.08,bump=0,mask=)
 anisotropy(s=.6,rot=0,mask=)|specular(f=1,color="#fff",ior=,mask=)
 transmission(f=1,ior=,thickness=,attenuation_color=,attenuation_dist=,dispersion=,mask=)
@@ -263,13 +267,13 @@ Masks: mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0),mask_capsule(a=,b
 color(hex)|metallic(m)|roughness(r)|alpha(a)|sheen(c,r)|clearcoat(f,r)|anisotropy(s,rot)|specular(f,c)|transmission(t)|volume(th)|dispersion(d)|ior(n)|unlit(b)|double_sided(b)|alpha_mode(m)|alpha_cutoff(c)
 mesh|mat(crate,world_uv=true|s|(su,sv))|mat(preset("weathered_copper")|hex(scale=12))|color("#c32",faces=top)
 
-## Bake: -o;--bake[N]/--res N skips flat pbr()(--bake-flat);tileable/flipbook share 1 mat;--material;--maps-dir.`;
+## Bake: -o;--bake[N]/--res N skips flat pbr()(--bake-flat);tileable=true shares 1 mat (auto-dedup noise/rigid);--material;--maps-dir.`;
 
 const String SPEC_TEX_NODES @local =
 `# .kiln Tex-Graph Nodes
 ## Blocks & Stdlib
 material m{..} def f(a,b=1){..}#locals;out=
-std/{masks,materials,characters}.kiln: mask_{edge_wear,dirt,dust,rust,ground,light,drips}; smart_{moss,rust,edge_chip,grime,stone_wall,aged_bronze,oak_planks,woven_cloth,skin,fur,cloth}; painted_{skin,cloth,leather,hair,fur}; paint_{eye,face}
+std/{masks,materials,characters}: mask_{edge_wear,dirt,dust,rust,ground,light,drips};smart_{moss,rust,edge_chip,grime,stone_wall,aged_bronze,oak_planks,woven_cloth,skin,fur,cloth};painted_{skin,cloth,leather,hair,fur};paint_{eye,face}
 ## Patterns (.{height,mask,cell_id,edge_dist,tilt,local_u,local_v};seed=0)
 tile_grid/uneven_bricks(scale=4,ratio=2,stagger=.5,min_len=.45,max_len=1.55,gap=.05,bevel=.08,vary=.25)
 voronoi(scale=4,jitter=.9,gap=.06,bevel=.1) cracks(scale=3,width=.04,depth=.8,warp=.45,oct=3)
@@ -304,8 +308,8 @@ layer/mat_blend(..,blend="normal|height",height_{contrast,offset}=,opacity=1,{co
 
 const String SPEC_PRESETS @local =
 `# .kiln Smart Material Presets (13 Built-ins)
-Usage: preset("name", color=, rust=, wear=, grime=, scratches=, scale=1.0, seed=0)
-3D Y-up object space driven by baked AO, edge_wear, cavity, and curvature.
+Usage: preset("name",color=,rust=,wear=,grime=,scratches=,scale=1,seed=0,tileable=)
+3D Y-up space driven by AO,edge_wear,cavity,curv (tileable=true: 1 bake/scene).
 
   rusted_steel: Brushed steel+pitted rust
   painted_metal: Satin paint+chipped steel edges
@@ -404,9 +408,8 @@ const String SPEC_MCP @local =
 1. Discover: inspect(topic="core"), modeling, booleans, sculpt, selectors,
    curves, deform, materials, tex_nodes, presets, uv, trim, vfx, expressions.
 2. Build: eval .kiln scripts/statements (import "std/..."); errors roll back atomically.
-3. Verify: inspect returns bounds, UV metrics, grounded/supported, render_verts/acmr,
-   budget summary; lint=true checks contacts (contact|intersecting|near_gap) & issues.
-4. Preview & bake: clay (--channel clay) / ring (--view ring) + --cam-{yaw,pitch,zoom,dist,pos,target,fov} + --focus,
+3. Verify: inspect returns bounds,UVs,grounded/supported (incl. instances),render_verts/acmr,budget;lint=true checks contacts & issues (multi-cluster z_fighting).
+4. Preview & bake: clay/quad (--view quad)/ring + --cam-{yaw,pitch,zoom,dist,pos,target,fov} + --focus,
    or PBR bake (bake_res, bake_flat, bake_materials, ao_samples, edge_width, preset, channel, maps_dir).
 5. Export: checkpoint before edits; export .glb with bake_res, bake_flat, bake_materials, atlas, lods (2..8), lod_ratio,
    cull_hidden, quantize, batch_flat, textures (png|ktx2|uastc|etc1s), maps_dir, collider.`;

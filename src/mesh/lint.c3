@@ -415,6 +415,20 @@ struct ZFightHit @local
 	Vec3d edge_pos;
 }
 
+const sz ZFIGHT_MAX_CLUSTERS @local = 5;
+const double ZFIGHT_CLUSTER_RADIUS_SQ @local = 0.25 * 0.25;
+
+struct ZFightCluster @local
+{
+	Vec3d pos;
+	double area;
+	double peak_area;
+	sz pairs;
+	MatId mat_a;
+	MatId mat_b;
+	bool diff_mat;
+}
+
 struct ZFightStats @local
 {
 	sz pairs;
@@ -423,9 +437,11 @@ struct ZFightStats @local
 	double total_area;
 	double best_area;
 	Vec3d sample_pos;
+	ZFightCluster[ZFIGHT_MAX_CLUSTERS] clusters;
+	sz cluster_count;
 }
 
-fn void ZFightStats.record(&self, ZFightHit hit, bool diff_mat, bool uv_or_col = false)
+fn void ZFightStats.record(&self, ZFightHit hit, bool diff_mat, bool uv_or_col = false, MatId mat_a = 0, MatId mat_b = 0)
 {
 	self.pairs++;
 	if (diff_mat)
@@ -441,6 +457,69 @@ fn void ZFightStats.record(&self, ZFightHit hit, bool diff_mat, bool uv_or_col =
 	{
 		self.best_area = hit.area;
 		self.sample_pos = hit.sample_pos;
+	}
+
+	sz merge_idx = self.cluster_count;
+	double best_d2 = ZFIGHT_CLUSTER_RADIUS_SQ;
+	for (sz i = 0; i < self.cluster_count; i++)
+	{
+		double d2 = (self.clusters[i].pos - hit.sample_pos).length_sq();
+		if (d2 <= best_d2)
+		{
+			best_d2 = d2;
+			merge_idx = i;
+		}
+	}
+	if (merge_idx < self.cluster_count)
+	{
+		ZFightCluster* c = &self.clusters[merge_idx];
+		c.pairs++;
+		c.area += hit.area;
+		if (hit.area > c.peak_area)
+		{
+			c.peak_area = hit.area;
+			c.pos = hit.sample_pos;
+			c.mat_a = mat_a;
+			c.mat_b = mat_b;
+			c.diff_mat = diff_mat;
+		}
+		else if (diff_mat && !c.diff_mat)
+		{
+			c.mat_a = mat_a;
+			c.mat_b = mat_b;
+			c.diff_mat = true;
+		}
+		return;
+	}
+	if (self.cluster_count < ZFIGHT_MAX_CLUSTERS)
+	{
+		self.clusters[self.cluster_count++] = {
+			.pos = hit.sample_pos,
+			.area = hit.area,
+			.peak_area = hit.area,
+			.pairs = 1,
+			.mat_a = mat_a,
+			.mat_b = mat_b,
+			.diff_mat = diff_mat,
+		};
+		return;
+	}
+	sz min_idx = 0;
+	for (sz i = 1; i < ZFIGHT_MAX_CLUSTERS; i++)
+	{
+		if (self.clusters[i].area < self.clusters[min_idx].area) min_idx = i;
+	}
+	if (hit.area > self.clusters[min_idx].area)
+	{
+		self.clusters[min_idx] = {
+			.pos = hit.sample_pos,
+			.area = hit.area,
+			.peak_area = hit.area,
+			.pairs = 1,
+			.mat_a = mat_a,
+			.mat_b = mat_b,
+			.diff_mat = diff_mat,
+		};
 	}
 }
 
@@ -773,7 +852,7 @@ fn ZFightStats detect_self_zfighting(
 				{
 					bool diff_mat = ma.mat != mb.mat;
 					bool uv_col = !diff_mat && zfight_uv_or_col_mismatch(a, &ma, tb, &mb, hit, textured_mats);
-					stats.record(hit, diff_mat, uv_col);
+					stats.record(hit, diff_mat, uv_col, ma.mat, mb.mat);
 				}
 			}
 		};
@@ -1406,7 +1485,7 @@ fn PairResult classify_pair(
 					{
 						bool diff_mat = ma.mat != mb.mat;
 						bool uv_col = !diff_mat && zfight_uv_or_col_mismatch(a, &ma, tb, &mb, zf, textured_mats);
-						zfight.record(zf, diff_mat, uv_col);
+						zfight.record(zf, diff_mat, uv_col, ma.mat, mb.mat);
 					}
 				}
 			}
@@ -1983,9 +2062,206 @@ fn void lint_collect_group(
 	}
 }
 
+struct WorldInstancePlacement @local
+{
+	ProtoId proto_id;
+	Mat4d world_xform;
+}
+
+fn void collect_world_instance_placements_group(
+	SceneGroup* grp,
+	Mat4d parent_xform,
+	List {WorldInstancePlacement}* out) @local
+{
+	if (grp == null) return;
+	Mat4d cur = parent_xform.mul(grp.local_matrix());
+	foreach (&c : grp.children)
+	{
+		switch (c.kind)
+		{
+			case GROUP:
+				if (c.group != null) collect_world_instance_placements_group(c.group, cur, out);
+			case INSTANCES:
+				if (c.inst == null || c.inst.transforms.len() == 0) continue;
+				Mat4d set_xform = cur.mul(c.inst.local_matrix());
+				foreach (&tr : c.inst.transforms)
+				{
+					out.push({
+						.proto_id = c.inst.proto_id,
+						.world_xform = set_xform.mul(tr.local_matrix()),
+					});
+				}
+			case MESH:
+			case LIGHT:
+			case CAMERA:
+			case SOCKET:
+				break;
+		}
+	}
+}
+
+fn Aabb3d transform_aabb(Aabb3d box, Mat4d xform) @local
+{
+	if (!box.valid) return {};
+	Vec3d[8] corners = {
+		{ box.min.x, box.min.y, box.min.z },
+		{ box.max.x, box.min.y, box.min.z },
+		{ box.min.x, box.max.y, box.min.z },
+		{ box.max.x, box.max.y, box.min.z },
+		{ box.min.x, box.min.y, box.max.z },
+		{ box.max.x, box.min.y, box.max.z },
+		{ box.min.x, box.max.y, box.max.z },
+		{ box.max.x, box.max.y, box.max.z },
+	};
+	Aabb3d out;
+	foreach (c : corners) out.expand(xform.mul_point(c));
+	return out;
+}
+
+// Seed ground support on domain-0 parts that contact or seat onto grounded GPU instances
+// (e.g., chassis resting on instanced wheels), then callers run BFS to propagate upward.
+fn void propagate_instanced_ground_support(
+	Scene* scene,
+	SceneLintReport* report,
+	List {LintColMesh}* col_meshes,
+	int[] part_domains,
+	List {sz}* queue,
+	bool[] domain_any_grounded,
+	double contact_eps,
+	double pen_eps) @local
+{
+	if (scene == null || scene.prototypes.len() == 0) return;
+
+	sz vis_count = report.parts.len();
+	bool any_unsupported_dom0 = false;
+	for (sz i = 0; i < vis_count; i++)
+	{
+		if (part_domains[i] == 0 && !report.parts[i].supported && report.parts[i].inv.bounds.valid)
+		{
+			any_unsupported_dom0 = true;
+			break;
+		}
+	}
+	if (!any_unsupported_dom0) return;
+
+	List {WorldInstancePlacement} placements;
+	placements.tinit();
+	Mat4d ident = kmath::mat4d_identity();
+	foreach (&ni : scene.instances)
+	{
+		if (ni.hidden || ni.inst.transforms.len() == 0) continue;
+		Mat4d set_xform = ni.inst.local_matrix();
+		foreach (&tr : ni.inst.transforms)
+		{
+			placements.push({
+				.proto_id = ni.inst.proto_id,
+				.world_xform = set_xform.mul(tr.local_matrix()),
+			});
+		}
+	}
+	foreach (&grp : scene.groups)
+	{
+		if (grp.hidden) continue;
+		collect_world_instance_placements_group(&grp.group, ident, &placements);
+	}
+	if (placements.len() == 0) return;
+
+	sz pcount = scene.prototypes.len();
+	PolyMesh[] proto_meshes = alloc::new_array(mem, PolyMesh, pcount);
+	bool[] proto_ready = alloc::new_array(tmem, bool, pcount);
+	Aabb3d[] proto_bounds = alloc::new_array(tmem, Aabb3d, pcount);
+	defer
+	{
+		for (sz pi = 0; pi < pcount; pi++)
+		{
+			if (proto_ready[pi]) proto_meshes[pi].free();
+		}
+		alloc::free(mem, proto_meshes);
+	}
+
+	double pad = contact_eps + 1e-4;
+	foreach (&pl : placements)
+	{
+		sz pi = (sz)pl.proto_id;
+		if (pl.proto_id == INVALID_PROTO || pi >= pcount) continue;
+		if (!proto_ready[pi])
+		{
+			ScenePrototype* pr = scene.prototypes.get_ref(pi);
+			PolyMesh local_m;
+			local_m.init(mem);
+			switch (pr.kind)
+			{
+				case EXTERNAL:
+					local_m.free();
+					continue;
+				case MESH:
+					if (!pr.mesh.is_empty()) local_m.append(&pr.mesh);
+				case GROUP:
+					collect_group_world_meshes(&pr.group, ident, &local_m);
+			}
+			if (local_m.is_empty())
+			{
+				local_m.free();
+				continue;
+			}
+			proto_meshes[pi] = local_m;
+			proto_bounds[pi] = local_m.aabb();
+			proto_ready[pi] = true;
+		}
+
+		Aabb3d inst_box = transform_aabb(proto_bounds[pi], pl.world_xform);
+		if (!inst_box.valid || inst_box.min.y > contact_eps || inst_box.max.y < -contact_eps) continue;
+		domain_any_grounded[0] = true;
+
+		bool built_col = false;
+		PolyMesh world_inst;
+		LintColMesh inst_col;
+		MeshInvariants inst_inv;
+		defer if (built_col)
+		{
+			inst_col.free();
+			world_inst.free();
+		}
+
+		for (sz i = 0; i < vis_count; i++)
+		{
+			if (part_domains[i] != 0 || report.parts[i].supported) continue;
+			MeshInvariants* inv_i = &report.parts.get_ref(i).inv;
+			if (!inv_i.bounds.valid || !inv_i.bounds.overlaps_padded(inst_box, pad)) continue;
+
+			if (!built_col)
+			{
+				world_inst = proto_meshes[pi].clone(mem);
+				world_inst.transform(pl.world_xform);
+				inst_inv = check_invariants(&world_inst);
+				inst_col = build_world_collision_mesh(scene, &world_inst, mem);
+				built_col = true;
+			}
+
+			PairResult pr = classify_pair(
+				col_meshes.get_ref(i),
+				inv_i,
+				&inst_col,
+				&inst_inv,
+				contact_eps,
+				pen_eps,
+				contact_eps,
+				DEFAULT_ZFIGHT_EPS,
+				{}
+			);
+			if (pr.related && (pr.kind == CONTACT || pr.kind == INTERSECTING))
+			{
+				report.parts.get_ref(i).supported = true;
+				queue.push(i);
+			}
+		}
+	}
+}
+
 // Classify nearby visible pairs within the same coordinate domain, record relations, and
 // propagate ground support via BFS. Must run inside an active `@pool()`.
 fn void solve_assembly_support(
+	Scene* scene,
 	SceneLintReport* report,
 	List {LintColMesh}* col_meshes,
 	int[] part_domains,
@@ -2093,62 +2369,122 @@ fn void solve_assembly_support(
 			queue.push(v);
 		}
 	}
+
+	// Propagate ground support from grounded GPU instances into domain-0 assemblies (e.g., wheels -> chassis -> lightbar).
+	sz inst_head = queue.len();
+	propagate_instanced_ground_support(
+		scene, report, col_meshes, part_domains, &queue, domain_any_grounded, contact_eps, pen_eps);
+	while (inst_head < queue.len())
+	{
+		sz u = queue[inst_head++];
+		foreach (v : adj[u])
+		{
+			if (report.parts[v].supported) continue;
+			report.parts.get_ref(v).supported = true;
+			queue.push(v);
+		}
+	}
+}
+
+fn String zfight_mat_tag(Scene* scene, ZFightCluster* c) @local
+{
+	if (scene == null || !c.diff_mat) return "";
+	MatId lo = c.mat_a < c.mat_b ? c.mat_a : c.mat_b;
+	MatId hi = c.mat_a < c.mat_b ? c.mat_b : c.mat_a;
+	String a = scene.material_of(lo).name;
+	String b = scene.material_of(hi).name;
+	if (a.len == 0 && b.len == 0) return "";
+	return string::tformat(" [%s/%s]", a.len > 0 ? a : "mat", b.len > 0 ? b : "mat");
 }
 
 // Cross-material or UV/tint-mismatched coplanar overlaps flicker visibly (warning); identical flush joints are info.
 fn String zfight_severity(ZFightStats st) @local @inline => (st.diff_mat_pairs > 0 || st.uv_or_col_pairs > 0) ? "warning" : "info";
 
 // Format a concise human-readable z-fighting diagnostic. Must run inside an active `@pool()`.
-fn String format_zfight_msg(String subject, ZFightStats st) @local
+fn String format_zfight_msg(Scene* scene, String subject, ZFightStats st) @local
 {
+	ZFightCluster[ZFIGHT_MAX_CLUSTERS] sorted = st.clusters;
+	sz count = st.cluster_count;
+	for (sz i = 1; i < count; i++)
+	{
+		ZFightCluster key = sorted[i];
+		sz j = i;
+		while (j > 0 && sorted[j - 1].area < key.area)
+		{
+			sorted[j] = sorted[j - 1];
+			j--;
+		}
+		sorted[j] = key;
+	}
+
+	Vec3d primary_pos = count > 0 ? sorted[0].pos : st.sample_pos;
+	String primary_mat = count > 0 ? zfight_mat_tag(scene, &sorted[0]) : "";
+	DString extra;
+	extra.tinit(128);
+	if (count > 1)
+	{
+		extra.append_string("; other clusters: ");
+		for (sz i = 1; i < count; i++)
+		{
+			if (i > 1) extra.append_string(", ");
+			extra.appendf("(%.2f, %.2f, %.2f)%s", sorted[i].pos.x, sorted[i].pos.y, sorted[i].pos.z, zfight_mat_tag(scene, &sorted[i]));
+		}
+	}
+
 	if (st.diff_mat_pairs > 0 && st.uv_or_col_pairs > 0)
 	{
 		return string::tformat(
-			"%s %d overlapping coplanar triangle pair(s) (%d cross-material, %d mismatched UV/color, area=%.4gm^2, near (%.2f, %.2f, %.2f)) that may z-fight",
+			"%s %d overlapping coplanar triangle pair(s) (%d cross-material, %d mismatched UV/color, area=%.4gm^2, near (%.2f, %.2f, %.2f)%s%s) that may z-fight",
 			subject,
 			st.pairs,
 			st.diff_mat_pairs,
 			st.uv_or_col_pairs,
 			st.total_area,
-			st.sample_pos.x,
-			st.sample_pos.y,
-			st.sample_pos.z
+			primary_pos.x,
+			primary_pos.y,
+			primary_pos.z,
+			primary_mat,
+			extra.str_view()
 		);
 	}
 	if (st.diff_mat_pairs > 0)
 	{
 		return string::tformat(
-			"%s %d overlapping coplanar triangle pair(s) (%d cross-material, area=%.4gm^2, near (%.2f, %.2f, %.2f)) that may z-fight",
+			"%s %d overlapping coplanar triangle pair(s) (%d cross-material, area=%.4gm^2, near (%.2f, %.2f, %.2f)%s%s) that may z-fight",
 			subject,
 			st.pairs,
 			st.diff_mat_pairs,
 			st.total_area,
-			st.sample_pos.x,
-			st.sample_pos.y,
-			st.sample_pos.z
+			primary_pos.x,
+			primary_pos.y,
+			primary_pos.z,
+			primary_mat,
+			extra.str_view()
 		);
 	}
 	if (st.uv_or_col_pairs > 0)
 	{
 		return string::tformat(
-			"%s %d same-material overlapping coplanar triangle pair(s) (%d mismatched UV/color, area=%.4gm^2, near (%.2f, %.2f, %.2f)) that may z-fight",
+			"%s %d same-material overlapping coplanar triangle pair(s) (%d mismatched UV/color, area=%.4gm^2, near (%.2f, %.2f, %.2f)%s) that may z-fight",
 			subject,
 			st.pairs,
 			st.uv_or_col_pairs,
 			st.total_area,
-			st.sample_pos.x,
-			st.sample_pos.y,
-			st.sample_pos.z
+			primary_pos.x,
+			primary_pos.y,
+			primary_pos.z,
+			extra.str_view()
 		);
 	}
 	return string::tformat(
-		"%s %d same-material overlapping coplanar triangle pair(s) (area=%.4gm^2, near (%.2f, %.2f, %.2f))",
+		"%s %d same-material overlapping coplanar triangle pair(s) (area=%.4gm^2, near (%.2f, %.2f, %.2f)%s)",
 		subject,
 		st.pairs,
 		st.total_area,
-		st.sample_pos.x,
-		st.sample_pos.y,
-		st.sample_pos.z
+		primary_pos.x,
+		primary_pos.y,
+		primary_pos.z,
+		extra.str_view()
 	);
 }
 
@@ -2317,7 +2653,7 @@ fn void emit_part_issues(
 		if (self_zf.pairs > 0)
 		{
 			String subj = string::tformat("Part '%s' has", info.name);
-			push_issue(report, info.name, "", "z_fighting", zfight_severity(self_zf), format_zfight_msg(subj, self_zf));
+			push_issue(report, info.name, "", "z_fighting", zfight_severity(self_zf), format_zfight_msg(scene, subj, self_zf));
 		}
 		foreach (f : sp_mesh.faces)
 		{
@@ -2338,6 +2674,7 @@ fn void emit_part_issues(
 // in `report.relations` for summary counts and ground-support propagation.
 // Must run inside an active `@pool()`.
 fn void emit_relation_issues(
+	Scene* scene,
 	SceneLintReport* report,
 	PairZFight[] pair_zfights,
 	String part_filter,
@@ -2401,7 +2738,7 @@ fn void emit_relation_issues(
 			continue;
 		}
 		String subj = string::tformat("Parts '%s' and '%s' have", name_a, name_b);
-		push_issue(report, name_a, name_b, "z_fighting", zfight_severity(pzf.stats), format_zfight_msg(subj, pzf.stats));
+		push_issue(report, name_a, name_b, "z_fighting", zfight_severity(pzf.stats), format_zfight_msg(scene, subj, pzf.stats));
 	}
 }
 
@@ -2589,6 +2926,7 @@ fn SceneLintReport lint_scene(
 		List {PairZFight} pair_zfights;
 		pair_zfights.tinit();
 		solve_assembly_support(
+			scene,
 			&report,
 			&col_meshes,
 			part_domains.array_view(),
@@ -2617,7 +2955,7 @@ fn SceneLintReport lint_scene(
 			opts.textured_mats,
 			opts.part_name
 		);
-		emit_relation_issues(&report, pair_zfights.array_view(), opts.part_name, opts.contacts_mode);
+		emit_relation_issues(scene, &report, pair_zfights.array_view(), opts.part_name, opts.contacts_mode);
 		lint_rigging(scene, &report, opts.part_name);
 	};
 

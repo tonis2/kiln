@@ -156,8 +156,9 @@ fn mcp::Server new_mcp_server(ServerHost* host)
 	server.add_tool({
 		.name = "eval",
 		.description = "Execute a .kiln modeling script transactionally against the persistent scene "
-			"(rolls back atomically on error). Returns a JSON report with part stats and, by default, "
-			"a studio preview PNG. Optionally exports .glb in the same call.",
+			"(rolls back atomically on error). Iterate fast unbaked (bake_res=0, channel='clay', view='quad'), "
+			"pass tileable=true on shared procedural materials, and use instance()/instances() for repeated parts. "
+			"Returns a JSON report with part stats and, by default, a studio preview PNG. Optionally exports .glb in the same call.",
 		.input_schema = SCHEMA_EVAL,
 		.handler = &tool_eval,
 		.user_data = host,
@@ -167,7 +168,7 @@ fn mcp::Server new_mcp_server(ServerHost* host)
 	server.add_tool({
 		.name = "inspect",
 		.description = "Inspect scene topology, bounds, UV coverage, texel density, budget summary, materials, and optional triangle-level contacts/lint "
-			"checks — or pass `topic` (core, modeling, booleans, sculpt, selectors, curves, geo, deform, materials, tex_nodes, presets, uv, trim, vfx, expressions, mcp) to read concise .kiln docs.",
+			"checks — or pass `topic` (core [call first for best practices], modeling, booleans, sculpt, selectors, curves, geo, rig, deform, materials, tex_nodes, presets, uv, trim, vfx, expressions, mcp) to read concise .kiln docs.",
 		.input_schema = SCHEMA_INSPECT,
 		.handler = &tool_inspect,
 		.user_data = host,

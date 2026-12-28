@@ -274,7 +274,7 @@ Measured on AMD Ryzen 7 7800X3D with `c3c 0.8.6` release build (`--safe=no -O3 -
 | 512px PBR bake + `.glb` + 768px preview: `temple.kiln` | **3.69 s** | — | 4 parts |
 | 1024px PBR bake + PNG `.glb`: `diving_helmet.kiln` | **27.8 s** | — | 22,476 tris, 18 adaptive-filtered 1024px PNG maps (**18.0 MB** `.glb`) |
 | 1024px PBR bake + KTX2 `.glb`: `diving_helmet.kiln` | **38.0 s** | — | 22,476 tris, 18 KTX2 maps w/ 11 mip levels (**12.6 MB** `.glb`, ETC1S color + UASTC normal/ORM) |
-| Progressive MCP `spec` budget | — | — | 16 topics (`core`, `modeling`, `booleans`, `sculpt`, `selectors`, `curves`, `geo`, `deform`, `materials`, `tex_nodes`, `presets`, `uv`, `trim`, `vfx`, `expressions`, `mcp`) |
+| Progressive MCP `spec` budget | — | — | 17 topics (`core`, `modeling`, `booleans`, `sculpt`, `selectors`, `curves`, `geo`, `rig`, `deform`, `materials`, `tex_nodes`, `presets`, `uv`, `trim`, `vfx`, `expressions`, `mcp`) |
 
 <sub>*Note: `sword.kiln` and `crate.kiln` were removed from `examples/` after that benchmark capture.*</sub>
 
@@ -282,6 +282,7 @@ Measured on AMD Ryzen 7 7800X3D with `c3c 0.8.6` release build (`--safe=no -O3 -
 
 Read only the guide you need:
 
+- [AI Agent Quickstart & Good Practices](docs/agent-quickstart.md) — start here: coordinate/axis mapping, fast iteration loop, `tileable=true` & `instance()` rules, `surface_hit()`, ACES emissives, and progressive research index.
 - [`.kiln` Language Reference](docs/language.md) — syntax, Y-up conventions, statements, pipes, records, comprehensions, expressions, selectors, and checkpoints.
 - [Modeling, Booleans & SDF Sculpting](docs/modeling.md) — primitives, `load()`, transforms, GPU instancing (`instances`, `instance`), curve builders, topology ops, deformers, manifold CSG, SDF sculpting, `voxel_remesh`, and QEM `decimate`.
 - [Character Modeling Pipeline](docs/character-pipeline.md) — `kiln measure`, `humanoid_base` / `smooth_base`, `loop_cut`, `trace_turnaround`, `shape_ring`, garments/hair, `bake_from`, and the ~5K-tri workflow.
