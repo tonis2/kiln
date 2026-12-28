@@ -139,7 +139,7 @@ crystal = crystal_cluster(scale_s=0.45) | on(monolith) | mat(rune)
 
 Prebuilt self-contained bundles for **macOS (arm64)**, **Linux (x64)**, and **Windows (x64)** are built and published automatically on `v*` tags via [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
-Building from source requires [c3c](https://c3-lang.org/) 0.8.6+ and git submodules (`gltf.c3l`, `image.c3l`, `collision.c3l`, `mcp.c3l`, `ktx.c3l` — `ktx.c3l` bundles prebuilt static `libzstd` per target, so no system dependencies are needed):
+Building from source requires [c3c](https://c3-lang.org/) 0.8.6+ and git submodules (`gltf.c3l`, `image.c3l`, `collision.c3l`, `mcp.c3l`, `ktx.c3l` — all pure C3 with no system dependencies needed):
 
 ```bash
 git clone --recursive https://github.com/tonis2/kiln.git
@@ -250,11 +250,11 @@ kiln --mcp-http 8080 --root .
 
 ## Measured Release Benchmarks
 
-Measured on AMD Ryzen 7 7800X3D with `c3c 0.8.6` release build (`--safe=no -O3 -g0`, **3.2 MB** native Linux x86_64 binary with statically linked `ktx.c3l`/`libzstd`; reproducible via `./tools/bench.sh`):
+Measured on AMD Ryzen 7 7800X3D with `c3c 0.8.6` release build (`--safe=no -O3 -g0`, **3.2 MB** native Linux x86_64 binary with pure-C3 `ktx.c3l`; reproducible via `./tools/bench.sh`):
 
 | Metric / Workload | Measured Time | Peak RSS | Notes |
 |---|---:|---:|---|
-| Release binary size | — | — | **3.2 MB** native Linux x86_64 executable (includes `ktx.c3l` + static `libzstd`) |
+| Release binary size | — | — | **3.2 MB** native Linux x86_64 executable (includes pure-C3 `ktx.c3l`) |
 | Cold start (`kiln --version`) | **1.13 ms** | — | Avg of 10 runs |
 | Cold start (`kiln spec --topic core`) | **0.94 ms** | — | Avg of 10 runs |
 | Unbaked build: `pillar.kiln` | **3 ms** | 4.2 MB | 4 parts, 404 tris |

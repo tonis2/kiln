@@ -5,8 +5,8 @@
 #   run it by hand       build, test, and keep the zips as workflow artifacts
 #                        (check `publish` to also attach them to a release)
 #
-# Each zip is self-contained: the release binary (`kiln` / `kiln.exe`, statically
-# linked against ktx.c3l's bundled libzstd with no system runtime dependencies),
+# Each zip is self-contained: the release binary (`kiln` / `kiln.exe`, pure C3
+# with pure-C3 ktx.c3l and no system runtime dependencies),
 # `std/*.kiln`, `examples/*.kiln`, `docs/*.md`, and `README.md`.
 #
 # Because kiln is 100% pure-CPU headless, every platform runner runs the full
@@ -53,8 +53,7 @@ jobs:
             target: linux-x64
             exe: kiln
 
-          # project.json sets `"wincrt": "dynamic"`, matching ktx.c3l's
-          # bundled lib/windows-x64/zstd.lib (-MD).
+          # project.json sets `"wincrt": "dynamic"`.
           - bundle: kiln-windows-x64
             runner: windows-2022
             c3c_asset: c3-windows.zip
