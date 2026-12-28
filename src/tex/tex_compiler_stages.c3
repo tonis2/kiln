@@ -2457,87 +2457,103 @@ fn LoadMatMaps? TexCompiler.load_mat_resolve_maps(&self, lang::Expr* e, LoadMatA
 		self.resolve_image_path(pe, raw_path, &resolved, allow_dir: true)!;
 		String res_s = resolved.str_view();
 
-		$if !env::WASM:
-			if (file::is_dir(res_s))
+		bool is_dir_path = false;
+		$if env::WASM:
+			is_dir_path = vfs_is_dir(res_s);
+		$else
+			is_dir_path = file::is_dir(res_s);
+		$endif
+
+		if (is_dir_path)
+		{
+			FolderPbrMaps fmaps = discover_folder_pbr_maps(res_s, self.prog.allocator);
+			defer fmaps.free();
+			if (fmaps.albedo.len == 0 && fmaps.normal.len == 0 && fmaps.orm.len == 0
+				&& fmaps.rough.len == 0 && fmaps.metal.len == 0 && fmaps.ao.len == 0
+				&& fmaps.height.len == 0 && fmaps.emissive.len == 0)
 			{
-				FolderPbrMaps fmaps = discover_folder_pbr_maps(res_s, self.prog.allocator);
-				defer fmaps.free();
-				if (fmaps.albedo.len == 0 && fmaps.normal.len == 0 && fmaps.orm.len == 0
-					&& fmaps.rough.len == 0 && fmaps.metal.len == 0 && fmaps.ao.len == 0
-					&& fmaps.height.len == 0 && fmaps.emissive.len == 0)
+				self.fail_fmt(pe, "No PBR texture maps found in directory '%s'", raw_path);
+				return TEX_COMPILE_ERROR~;
+			}
+			if (fmaps.albedo.len > 0) m.albedo_img = self.load_tex_image_from_resolved(pe, fmaps.albedo, fmaps.albedo, 0)!;
+			if (fmaps.normal.len > 0) m.normal_img = self.load_tex_image_from_resolved(pe, fmaps.normal, fmaps.normal, 0)!;
+			if (fmaps.orm.len > 0) m.orm_img = self.load_tex_image_from_resolved(pe, fmaps.orm, fmaps.orm, 0)!;
+			if (fmaps.rough.len > 0) m.rough_img = self.load_tex_image_from_resolved(pe, fmaps.rough, fmaps.rough, 0)!;
+			if (fmaps.metal.len > 0) m.metal_img = self.load_tex_image_from_resolved(pe, fmaps.metal, fmaps.metal, 0)!;
+			if (fmaps.ao.len > 0) m.ao_img = self.load_tex_image_from_resolved(pe, fmaps.ao, fmaps.ao, 0)!;
+			if (fmaps.height.len > 0) m.height_img = self.load_tex_image_from_resolved(pe, fmaps.height, fmaps.height, 0)!;
+			if (fmaps.emissive.len > 0) m.emissive_img = self.load_tex_image_from_resolved(pe, fmaps.emissive, fmaps.emissive, 0)!;
+		}
+		else
+		{
+			char[] raw_bytes;
+			bool owns_raw = false;
+			$if env::WASM:
+				char[]? vfs_bytes = vfs_get(res_s);
+				if (catch vfs_bytes)
 				{
-					self.fail_fmt(pe, "No PBR texture maps found in directory '%s'", raw_path);
+					self.fail_fmt(pe, "Cannot read image '%s' from browser VFS", raw_path);
 					return TEX_COMPILE_ERROR~;
 				}
-				if (fmaps.albedo.len > 0) m.albedo_img = self.load_tex_image_from_resolved(pe, fmaps.albedo, fmaps.albedo, 0)!;
-				if (fmaps.normal.len > 0) m.normal_img = self.load_tex_image_from_resolved(pe, fmaps.normal, fmaps.normal, 0)!;
-				if (fmaps.orm.len > 0) m.orm_img = self.load_tex_image_from_resolved(pe, fmaps.orm, fmaps.orm, 0)!;
-				if (fmaps.rough.len > 0) m.rough_img = self.load_tex_image_from_resolved(pe, fmaps.rough, fmaps.rough, 0)!;
-				if (fmaps.metal.len > 0) m.metal_img = self.load_tex_image_from_resolved(pe, fmaps.metal, fmaps.metal, 0)!;
-				if (fmaps.ao.len > 0) m.ao_img = self.load_tex_image_from_resolved(pe, fmaps.ao, fmaps.ao, 0)!;
-				if (fmaps.height.len > 0) m.height_img = self.load_tex_image_from_resolved(pe, fmaps.height, fmaps.height, 0)!;
-				if (fmaps.emissive.len > 0) m.emissive_img = self.load_tex_image_from_resolved(pe, fmaps.emissive, fmaps.emissive, 0)!;
-			}
-			else
-			{
-				char[]? raw_bytes = file::load(self.prog.allocator, res_s);
-				if (catch raw_bytes)
+				raw_bytes = vfs_bytes;
+			$else
+				char[]? loaded_bytes = file::load(self.prog.allocator, res_s);
+				if (catch loaded_bytes)
 				{
 					self.fail_fmt(pe, "Cannot read image '%s'", raw_path);
 					return TEX_COMPILE_ERROR~;
 				}
-				defer alloc::free(self.prog.allocator, raw_bytes);
+				raw_bytes = loaded_bytes;
+				owns_raw = true;
+			$endif
+			defer if (owns_raw) alloc::free(self.prog.allocator, raw_bytes);
 
-				KtxLayerLayout klayout;
-				if (is_ktx2_bytes(raw_bytes))
+			KtxLayerLayout klayout;
+			if (is_ktx2_bytes(raw_bytes))
+			{
+				@pool()
 				{
-					@pool()
+					if (try kv = read_ktx2_kv_string(raw_bytes, "three.layers", tmem))
 					{
-						if (try kv = read_ktx2_kv_string(raw_bytes, "three.layers", tmem))
-						{
-							klayout = parse_three_layers_layout(kv);
-						}
-					};
-				}
-
-				if (klayout.valid)
-				{
-					m.from_packed_layers = true;
-					m.albedo_has_alpha = klayout.albedo_has_alpha;
-					if (klayout.albedo.valid) m.albedo_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.albedo.layer, raw_bytes)!;
-					if (klayout.normal.valid) m.normal_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.normal.layer, raw_bytes)!;
-					if (klayout.orm.valid) m.orm_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.orm.layer, raw_bytes)!;
-					if (klayout.ao.valid)
-					{
-						m.ao_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.ao.layer, raw_bytes)!;
-						m.ao_chan = klayout.ao.chan;
+						klayout = parse_three_layers_layout(kv);
 					}
-					if (klayout.rough.valid)
-					{
-						m.rough_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.rough.layer, raw_bytes)!;
-						m.rough_chan = klayout.rough.chan;
-					}
-					if (klayout.metal.valid)
-					{
-						m.metal_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.metal.layer, raw_bytes)!;
-						m.metal_chan = klayout.metal.chan;
-					}
-					if (klayout.height.valid)
-					{
-						m.height_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.height.layer, raw_bytes)!;
-						m.height_chan = klayout.height.chan;
-					}
-					if (klayout.emissive.valid) m.emissive_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.emissive.layer, raw_bytes)!;
-				}
-				else
-				{
-					m.albedo_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, la.default_layer, raw_bytes)!;
-				}
+				};
 			}
-		$else
-			(void)res_s;
-			return TEX_COMPILE_ERROR~;
-		$endif
+
+			if (klayout.valid)
+			{
+				m.from_packed_layers = true;
+				m.albedo_has_alpha = klayout.albedo_has_alpha;
+				if (klayout.albedo.valid) m.albedo_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.albedo.layer, raw_bytes)!;
+				if (klayout.normal.valid) m.normal_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.normal.layer, raw_bytes)!;
+				if (klayout.orm.valid) m.orm_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.orm.layer, raw_bytes)!;
+				if (klayout.ao.valid)
+				{
+					m.ao_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.ao.layer, raw_bytes)!;
+					m.ao_chan = klayout.ao.chan;
+				}
+				if (klayout.rough.valid)
+				{
+					m.rough_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.rough.layer, raw_bytes)!;
+					m.rough_chan = klayout.rough.chan;
+				}
+				if (klayout.metal.valid)
+				{
+					m.metal_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.metal.layer, raw_bytes)!;
+					m.metal_chan = klayout.metal.chan;
+				}
+				if (klayout.height.valid)
+				{
+					m.height_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.height.layer, raw_bytes)!;
+					m.height_chan = klayout.height.chan;
+				}
+				if (klayout.emissive.valid) m.emissive_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, klayout.emissive.layer, raw_bytes)!;
+			}
+			else
+			{
+				m.albedo_img = self.load_tex_image_from_resolved(pe, raw_path, res_s, la.default_layer, raw_bytes)!;
+			}
+		}
 	}
 
 	if (la.albedo_id != lang::NO_EXPR)

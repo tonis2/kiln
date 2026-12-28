@@ -10,18 +10,15 @@ Recommended browser usage: load and run `kiln_wasm.wasm` inside a **Web Worker**
 - Full `.kiln` language evaluator (transactional eval, macros, lambdas, comprehensions, all 9 built-in `std/*.kiln` libraries embedded at compile time via `$embed`).
 - Polygon, CSG, SDF, character/anatomy, garment, rigging/auto-skinning, terrain, and VFX modeling.
 - Procedural PBR texture synthesis & baking (single-threaded, embedded PNG output).
+- KTX2 / Basis Universal **decoding** (`lib/ktx.c3l` with pure-C3 RFC 8878 Zstd decompression, including multi-layer `three.layers` KTX2 textures).
+- In-memory virtual file system (`kiln_vfs_*`) so browser hosts can supply raw bytes for `load_mat(...)`, `image()`, `import`, `heightfield(image=...)`, `paint_vcolor(by="image")`, and `displace_proj(...)`.
 - Pure-CPU studio software preview rendering (both encoded PNG and raw RGBA8 pixels).
 - In-memory binary glTF 2.0 (`.glb`) export, including animations, skinning, instancing, colliders, and quantization.
 
 ### Disabled in WASM (compile-time guarded via `@feat(!WASM)` / `$if env::WASM`)
 - CLI entry point & MCP server (`src/main.c3`, `src/mcp/**`, `lib/mcp.c3l`).
-- KTX2 / Basis Universal encoding & decoding (`lib/ktx.c3l`, omitted because it links native `libzstd.a`).
-- External file imports & loaders (return clean runtime errors without trapping):
-  - `import_glb`, `import_obj`, `retarget` external glTF animation files
-  - `heightfield(image=...)`, `paint_vcolor(by="image")`
-  - `displace_proj`, `fit_silhouette`, `trace_turnaround`
-  - `load_mat(...)`, `image()`, `overlay(pack=...)`, `decal_proj` image inputs
-  - Non-`std/` script `import` statements
+- KTX2 / Basis Universal **encoding** (exports universal PNG textures inside `.glb` via `disable_ktx_passthrough = true`).
+- Real filesystem imports & loaders (`import_glb`, `import_obj`, `retarget`, `fit_silhouette`, `trace_turnaround`, and missing VFS paths return clean runtime errors without trapping).
 - Disk writers (`write_glb_file`, `render_scene_to_file`, `write_pbr_maps_dir`).
 - OS worker threads (texture baking and spatial passes run single-threaded).
 
@@ -39,7 +36,7 @@ Build configuration in [project.json](file:///Users/tonis/Documents/c3/kiln/proj
 - `strip-unused`: `true`
 - `opt`: `"O3"`, `debug-info`: `"none"`
 - `link-args`: `["-z", "stack-size=2097152"]` (2 MB linear-memory stack for recursive parser, CSG BVH, CDT, and SDF evaluation)
-- `dependencies-override`: `["gltf", "image", "collision", "rig"]`
+- `dependencies-override`: `["gltf", "image", "collision", "rig", "ktx"]`
 - Weak `@nostrip` math shims in [api.c3](file:///Users/tonis/Documents/c3/kiln/src/wasm/api.c3) bridge 5 symbols absent from C3 0.8.7's `std::math::nolibc`: `fmin`, `fmax`, `fminf`, `fmaxf`, and `tanhf`.
 
 Optional post-processing if `wasm-opt` (Binaryen) is installed in the consuming build pipeline:
@@ -55,6 +52,7 @@ Pure-C3 dependency submodules require `wasm32` target entries in their `manifest
 - `lib/image.c3l/manifest.json` (`"wasm32": { "linked-libraries": [] }`)
 - `lib/rig.c3l/manifest.json` (`"wasm32": {}`)
 - `lib/collision.c3l/manifest.json` (`"wasm32": {}`) and `$if $defined(os::num_cpu):` guard in `lib/collision.c3l/src/solver/worker_pool.c3`
+- `lib/ktx.c3l/manifest.json` (`"wasm32": { "linked-libraries": [] }`), `parallel::Once` / inline `parallel::run`, and pure-C3 Zstd decompressor (`src/ktx/zstd_pure.c3`)
 
 ## WASM ABI Contract (v1)
 
@@ -70,6 +68,10 @@ Call `_initialize()` **once** immediately after instantiation before calling any
 | `kiln_free` | `(void* ptr) -> void` | Frees a pointer returned by `kiln_alloc` (`null` is a no-op). |
 | `kiln_reset` | `() -> void` | Frees module-owned result, error, and info buffers. |
 | `kiln_clear_cache` | `() -> void` | Clears cached UV-space geometry maps retained across `kiln_eval_*` calls (capped automatically at 32 entries). |
+| `kiln_vfs_put` | `(char* path, sz path_len, char* data, sz data_len) -> i32` | Stores a copy of raw bytes in the in-memory VFS under normalized `path` (`0` ok, `1` invalid args). |
+| `kiln_vfs_remove` | `(char* path, sz path_len) -> i32` | Removes a VFS entry (`0` removed, `1` missing/invalid). |
+| `kiln_vfs_clear` | `() -> void` | Releases all entries in the in-memory VFS. |
+| `kiln_vfs_count` | `() -> sz` | Returns the number of files currently stored in the in-memory VFS. |
 | `kiln_eval_glb` | `(char* src, sz src_len, u32 bake_res, u32 flags) -> i32` | Evaluates `.kiln` source, optionally bakes PBR PNG maps, and writes `.glb` bytes into the result buffer. |
 | `kiln_eval_preview_png` | `(char* src, sz src_len, u32 width, u32 height, u32 view_ord, u32 channel_ord, u32 bake_res, u32 flags) -> i32` | Evaluates and renders an encoded PNG preview into the result buffer. |
 | `kiln_eval_preview_rgba` | `(char* src, sz src_len, u32 width, u32 height, u32 view_ord, u32 channel_ord, u32 bake_res, u32 flags) -> i32` | Evaluates and renders raw RGBA8 pixels (`width * height * 4` bytes) into the result buffer. |

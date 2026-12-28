@@ -1707,7 +1707,7 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 fn bool image_path_exists(String p, bool allow_dir) @local @inline
 {
 	$if env::WASM:
-		return false;
+		return allow_dir ? (vfs_exists(p) || vfs_is_dir(p)) : vfs_exists(p);
 	$else
 		return allow_dir ? (file::is_file(p) || file::is_dir(p)) : file::exists(p);
 	$endif
@@ -1736,8 +1736,21 @@ fn bool try_resolve_relative_image(
 fn void? TexCompiler.resolve_image_path(&self, lang::Expr* e, String raw_path, DString* out, bool allow_dir = false)
 {
 	$if env::WASM:
-		self.fail(e, "External image/material files are not supported in WebAssembly");
-		return TEX_COMPILE_ERROR~;
+		if (raw_path.len == 0)
+		{
+			self.fail(e, "image() path cannot be empty");
+			return TEX_COMPILE_ERROR~;
+		}
+		String norm = vfs_normalize_path(raw_path, self.prog.allocator);
+		defer if (norm.len > 0) alloc::free(self.prog.allocator, norm);
+		if (norm.len == 0 || !image_path_exists(norm, allow_dir))
+		{
+			self.fail_fmt(e, "Cannot load image '%s': not found in browser VFS", raw_path);
+			return TEX_COMPILE_ERROR~;
+		}
+		out.clear();
+		out.append_string(norm);
+		return;
 	$else
 		if (raw_path.len == 0)
 		{
@@ -1844,8 +1857,13 @@ fn int? TexCompiler.load_tex_image_from_resolved(
 	if (raw_bytes.len == 0)
 	{
 		$if env::WASM:
-			self.fail(e, "External image files are not supported in WebAssembly");
-			return TEX_COMPILE_ERROR~;
+			char[]? loaded = vfs_get(resolved_path);
+			if (catch loaded)
+			{
+				self.fail_fmt(e, "Cannot read image '%s' from browser VFS", label);
+				return TEX_COMPILE_ERROR~;
+			}
+			raw_bytes = loaded;
 		$else
 			char[]? loaded = file::load(self.prog.allocator, resolved_path);
 			if (catch loaded)

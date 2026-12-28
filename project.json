@@ -25,7 +25,7 @@
 			"reloc": "none",
 			"strip-unused": true,
 			"link-args": ["-z", "stack-size=2097152"],
-			"dependencies-override": ["gltf", "image", "collision", "rig"],
+			"dependencies-override": ["gltf", "image", "collision", "rig", "ktx"],
 			"sources": [
 				"src/math/**",
 				"src/mesh/**",

@@ -513,13 +513,27 @@ fn Value? EvalCtx.eval_prim_heightfield(&self, Program* prog, Expr e, CallArg[] 
 		String resolved = self.resolve_asset_read_path(img_path, img_line, img_col, "heightfield", "image", true)!;
 		defer free_owned_str(&resolved, self.ev.allocator);
 
-		char[]? bytes = file::load(self.ev.allocator, resolved);
-		if (catch bytes)
-		{
-			self.set_errorf(img_line, img_col, "heightfield(): failed to read image '%s'", img_path);
-			return EVAL_ERROR~;
-		}
-		defer alloc::free(self.ev.allocator, bytes);
+		char[] bytes;
+		bool owns_bytes = false;
+		$if env::WASM:
+			char[]? vfs_bytes = tex::vfs_get(resolved);
+			if (catch vfs_bytes)
+			{
+				self.set_errorf(img_line, img_col, "heightfield(): failed to read image '%s' from browser VFS", img_path);
+				return EVAL_ERROR~;
+			}
+			bytes = vfs_bytes;
+		$else
+			char[]? loaded = file::load(self.ev.allocator, resolved);
+			if (catch loaded)
+			{
+				self.set_errorf(img_line, img_col, "heightfield(): failed to read image '%s'", img_path);
+				return EVAL_ERROR~;
+			}
+			bytes = loaded;
+			owns_bytes = true;
+		$endif
+		defer if (owns_bytes) alloc::free(self.ev.allocator, bytes);
 
 		float[]? dec = tex::decode_height_image_f32(bytes, &img_w, &img_h, tmem);
 		if (catch dec)

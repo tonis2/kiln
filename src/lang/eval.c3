@@ -6186,8 +6186,14 @@ fn String? EvalCtx.resolve_file_path(
 	bool make_absolute_unsandboxed)
 {
 	$if env::WASM:
-		self.set_errorf(line, col, "%s is not supported in WebAssembly", op_name);
-		return EVAL_ERROR~;
+		String norm = tex::vfs_normalize_path(raw_path, self.ev.allocator);
+		if (norm.len == 0 || (require_exists && !tex::vfs_exists(norm)))
+		{
+			free_owned_str(&norm, self.ev.allocator);
+			self.set_errorf(line, col, "Cannot %s '%s': not found in browser VFS", action_label, raw_path);
+			return EVAL_ERROR~;
+		}
+		return norm;
 	$else
 		if (raw_path.len == 0)
 		{
@@ -6395,9 +6401,14 @@ fn void? EvalCtx.eval_import_stmt(&self, Stmt stmt)
 			resolved = dup_owned_str(raw_path, self.ev.allocator);
 			embedded_src = src;
 		}
+		else if (try vfs_bytes = tex::vfs_get(raw_path))
+		{
+			resolved = tex::vfs_normalize_path(raw_path, self.ev.allocator);
+			embedded_src = (String)vfs_bytes;
+		}
 		else
 		{
-			self.set_errorf(stmt.line, stmt.col, "Cannot import '%s': external file imports are not supported in WebAssembly", raw_path);
+			self.set_errorf(stmt.line, stmt.col, "Cannot import '%s': not found in std/ or browser VFS", raw_path);
 			return EVAL_ERROR~;
 		}
 	$else

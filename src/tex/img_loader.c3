@@ -468,7 +468,7 @@ fn String find_folder_map(String dir, String[] stems, Allocator allocator) @loca
 fn FolderPbrMaps discover_folder_pbr_maps(String dir, Allocator allocator)
 {
 	$if env::WASM:
-		return { .allocator = allocator };
+		return vfs_discover_folder_pbr_maps(dir, allocator);
 	$else
 		String[5] albedo_stems   = { "basecolor", "base_color", "albedo", "color", "diffuse" };
 		String[3] normal_stems   = { "normal", "normal_gl", "nrm" };
@@ -493,9 +493,6 @@ fn FolderPbrMaps discover_folder_pbr_maps(String dir, Allocator allocator)
 	$endif
 }
 
-module kiln::tex @feat(!WASM);
-
-import std::math;
 import ktx::basis;
 import ktx::codec;
 import ktx::container;
@@ -644,16 +641,3 @@ fn String? read_ktx2_kv_string(char[] raw, String key, Allocator allocator)
 	}
 	return IMG_KV_NOT_FOUND~;
 }
-
-module kiln::tex @feat(WASM);
-
-<* WASM stub: KTX2 decoding is disabled on freestanding WebAssembly. *>
-fn bool is_ktx2_bytes(char[] raw) @inline => false;
-
-<* WASM stub: KTX2 decoding is disabled on freestanding WebAssembly. *>
-fn bool is_passthrough_ktx2(char[] raw) => false;
-
-fn TexImage? decode_ktx2_tex_image(char[] raw, uint layer, Allocator allocator) @private => IMG_UNSUPPORTED_FORMAT~;
-
-<* WASM stub: KTX2 metadata parsing is disabled on freestanding WebAssembly. *>
-fn String? read_ktx2_kv_string(char[] raw, String key, Allocator allocator) => IMG_KV_NOT_FOUND~;

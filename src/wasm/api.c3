@@ -208,6 +208,48 @@ fn void kiln_clear_cache() @cname("kiln_clear_cache") @wasm
 	if (g_bake_cache_ready) g_bake_cache.clear();
 }
 
+<*
+ Store raw bytes in the in-memory WASM VFS under `path` (normalized POSIX relative path).
+
+ @param [in] path : "UTF-8 virtual file path"
+ @param path_len : "Byte length of `path`"
+ @param [in] data : "Raw file bytes (may be null when `data_len == 0`)"
+ @param data_len : "Byte length of `data`"
+
+ @return "`KilnWasmStatus.OK` (`0`) on success, `KilnWasmStatus.INVALID_ARGS` (`1`) on bad path/args"
+*>
+fn int kiln_vfs_put(char* path, sz path_len, char* data, sz data_len) @cname("kiln_vfs_put") @wasm
+{
+	if (path == null || path_len <= 0 || data_len < 0) return KilnWasmStatus.INVALID_ARGS;
+	if (data_len > 0 && data == null) return KilnWasmStatus.INVALID_ARGS;
+	char[] slice = data_len > 0 ? data[:data_len] : {};
+	if (!tex::vfs_put((String)path[:path_len], slice)) return KilnWasmStatus.INVALID_ARGS;
+	return KilnWasmStatus.OK;
+}
+
+<*
+ Remove a file entry from the in-memory WASM VFS.
+
+ @param [in] path : "UTF-8 virtual file path"
+ @param path_len : "Byte length of `path`"
+
+ @return "`0` if removed, `1` if missing or invalid"
+*>
+fn int kiln_vfs_remove(char* path, sz path_len) @cname("kiln_vfs_remove") @wasm
+{
+	if (path == null || path_len <= 0) return KilnWasmStatus.INVALID_ARGS;
+	return tex::vfs_remove((String)path[:path_len]) ? KilnWasmStatus.OK : KilnWasmStatus.INVALID_ARGS;
+}
+
+<* Clear all entries from the in-memory WASM VFS. *>
+fn void kiln_vfs_clear() @cname("kiln_vfs_clear") @wasm
+{
+	tex::vfs_clear();
+}
+
+<* Return the number of files currently stored in the in-memory WASM VFS. *>
+fn sz kiln_vfs_count() @cname("kiln_vfs_count") @wasm => tex::vfs_count();
+
 <* Return pointer to the last binary output buffer (`.glb`, `.png`, or RGBA8). *>
 fn char* kiln_result_ptr() @cname("kiln_result_ptr") @wasm => g_result.ptr;
 
@@ -285,6 +327,7 @@ fn int kiln_eval_glb(char* src, sz src_len, uint bake_res, uint flags) @cname("k
 			.merge_all = (flags & KilnWasmFlags.MERGE_ALL) != 0,
 			.baked = has_baked ? &baked : null,
 			.texture_format = glb::TextureFormat.PNG,
+			.disable_ktx_passthrough = true,
 			.cull_hidden = (flags & KilnWasmFlags.CULL_HIDDEN) != 0,
 			.quantize = (flags & KilnWasmFlags.QUANTIZE) != 0,
 			.warnings_out = &export_warnings,

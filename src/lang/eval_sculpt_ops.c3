@@ -8,6 +8,7 @@ import std::io::file;
 import std::math;
 import kiln::kmath;
 import kiln::mesh;
+import kiln::tex;
 
 // --- QEM Mesh Decimation ---
 
@@ -864,13 +865,27 @@ fn Value? EvalCtx.eval_op_displace_proj(&self, Program* prog, Expr e, Value* tar
 	String resolved = self.resolve_asset_read_path(path_val.str, path_line, path_col, "displace_proj", "image", true)!;
 	defer free_owned_str(&resolved, self.ev.allocator);
 
-	char[]? bytes = file::load(self.ev.allocator, resolved);
-	if (catch bytes)
-	{
-		self.set_errorf(path_line, path_col, "displace_proj(): failed to read '%s'", path_val.str);
-		return EVAL_ERROR~;
-	}
-	defer alloc::free(self.ev.allocator, bytes);
+	char[] bytes;
+	bool owns_bytes = false;
+	$if env::WASM:
+		char[]? vfs_bytes = tex::vfs_get(resolved);
+		if (catch vfs_bytes)
+		{
+			self.set_errorf(path_line, path_col, "displace_proj(): failed to read '%s' from browser VFS", path_val.str);
+			return EVAL_ERROR~;
+		}
+		bytes = vfs_bytes;
+	$else
+		char[]? loaded = file::load(self.ev.allocator, resolved);
+		if (catch loaded)
+		{
+			self.set_errorf(path_line, path_col, "displace_proj(): failed to read '%s'", path_val.str);
+			return EVAL_ERROR~;
+		}
+		bytes = loaded;
+		owns_bytes = true;
+	$endif
+	defer if (owns_bytes) alloc::free(self.ev.allocator, bytes);
 
 	PolyMesh? out = mesh::op_displace_proj_bytes(target.mesh, bytes, layer, params, self.ev.allocator);
 	if (catch err = out)
