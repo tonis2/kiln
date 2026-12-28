@@ -211,7 +211,7 @@ fn VertAdj build_vert_adj(PolyMesh* m) @local
 		{
 			uint a = m.face_verts[f.start + k];
 			uint b = m.face_verts[f.start + (k + 1) % f.count];
-			if (a == b || a >= nv || b >= nv) continue;
+			if (a == b || a >= (usz)nv || b >= (usz)nv) continue;
 			ulong key = undirected_edge_key(a, b);
 			if (seen.has_key(key)) continue;
 			seen[key] = true;
@@ -280,7 +280,7 @@ fn void compute_vertex_ao_with_adj(PolyMesh* m, VertAdj* adj, double radius, dou
 			visit_stamp[u] = cur_stamp;
 			ring1[r1_len++] = u;
 
-			Vec3d delta = m.verts[u] - p0;
+			Vec3d delta = m.verts[(sz)u] - p0;
 			double dist = math::sqrt(delta.dot(delta));
 			if (dist <= 1e-9 || dist >= rad) continue;
 			double att = 1.0 - dist / rad;
@@ -298,7 +298,7 @@ fn void compute_vertex_ao_with_adj(PolyMesh* m, VertAdj* adj, double radius, dou
 				if (visit_stamp[u] == cur_stamp) continue;
 				visit_stamp[u] = cur_stamp;
 
-				Vec3d delta = m.verts[u] - p0;
+				Vec3d delta = m.verts[(sz)u] - p0;
 				double dist = math::sqrt(delta.dot(delta));
 				if (dist <= 1e-9 || dist >= rad) continue;
 				double att = 1.0 - dist / rad;
@@ -547,10 +547,10 @@ fn PolyMesh? prim_heightfield(
 			uint b = (uint)((iz + 1) * nx + ix);
 			uint c = (uint)((iz + 1) * nx + ix + 1);
 			uint e = (uint)(iz * nx + ix + 1);
-			Vec3d va = m.verts[a];
-			Vec3d vb = m.verts[b];
-			Vec3d vc = m.verts[c];
-			Vec3d ve = m.verts[e];
+			Vec3d va = m.verts[(sz)a];
+			Vec3d vb = m.verts[(sz)b];
+			Vec3d vc = m.verts[(sz)c];
+			Vec3d ve = m.verts[(sz)e];
 			Vec2f uv_a;
 			Vec2f uv_b;
 			Vec2f uv_c;
@@ -606,10 +606,10 @@ fn PolyMesh? prim_heightfield(
 				uint e = bot_base + (uint)((iz + 1) * nx + ix);
 				uint[4] q = { a, b, c, e };
 				m.add_face(q[..]);
-				Vec3d va = m.verts[a];
-				Vec3d vb = m.verts[b];
-				Vec3d vc = m.verts[c];
-				Vec3d ve = m.verts[e];
+				Vec3d va = m.verts[(sz)a];
+				Vec3d vb = m.verts[(sz)b];
+				Vec3d vc = m.verts[(sz)c];
+				Vec3d ve = m.verts[(sz)e];
 				push_quad_uvs(
 					&m,
 					{ (float)(va.x + half_w), (float)(va.z + half_d) },
@@ -630,10 +630,10 @@ fn PolyMesh? prim_heightfield(
 			m.add_face(q_back[..]);
 			push_quad_uvs(
 				&m,
-				{ (float)(m.verts[t0].x + half_w), (float)(m.verts[t0].y - base_y) },
-				{ (float)(m.verts[t1].x + half_w), (float)(m.verts[t1].y - base_y) },
-				{ (float)(m.verts[b1].x + half_w), 0.0f },
-				{ (float)(m.verts[b0].x + half_w), 0.0f });
+				{ (float)(m.verts[(sz)t0].x + half_w), (float)(m.verts[(sz)t0].y - base_y) },
+				{ (float)(m.verts[(sz)t1].x + half_w), (float)(m.verts[(sz)t1].y - base_y) },
+				{ (float)(m.verts[(sz)b1].x + half_w), 0.0f },
+				{ (float)(m.verts[(sz)b0].x + half_w), 0.0f });
 
 			sz row = (sz)segs_z * nx;
 			uint ft0 = (uint)(row + ix);
@@ -644,10 +644,10 @@ fn PolyMesh? prim_heightfield(
 			m.add_face(q_front[..]);
 			push_quad_uvs(
 				&m,
-				{ (float)(m.verts[ft1].x + half_w), (float)(m.verts[ft1].y - base_y) },
-				{ (float)(m.verts[ft0].x + half_w), (float)(m.verts[ft0].y - base_y) },
-				{ (float)(m.verts[fb0].x + half_w), 0.0f },
-				{ (float)(m.verts[fb1].x + half_w), 0.0f });
+				{ (float)(m.verts[(sz)ft1].x + half_w), (float)(m.verts[(sz)ft1].y - base_y) },
+				{ (float)(m.verts[(sz)ft0].x + half_w), (float)(m.verts[(sz)ft0].y - base_y) },
+				{ (float)(m.verts[(sz)fb0].x + half_w), 0.0f },
+				{ (float)(m.verts[(sz)fb1].x + half_w), 0.0f });
 		}
 
 		// Left (-X) and right (+X) skirt walls.
@@ -661,10 +661,10 @@ fn PolyMesh? prim_heightfield(
 			m.add_face(q_left[..]);
 			push_quad_uvs(
 				&m,
-				{ (float)(m.verts[lt1].z + half_d), (float)(m.verts[lt1].y - base_y) },
-				{ (float)(m.verts[lt0].z + half_d), (float)(m.verts[lt0].y - base_y) },
-				{ (float)(m.verts[lb0].z + half_d), 0.0f },
-				{ (float)(m.verts[lb1].z + half_d), 0.0f });
+				{ (float)(m.verts[(sz)lt1].z + half_d), (float)(m.verts[(sz)lt1].y - base_y) },
+				{ (float)(m.verts[(sz)lt0].z + half_d), (float)(m.verts[(sz)lt0].y - base_y) },
+				{ (float)(m.verts[(sz)lb0].z + half_d), 0.0f },
+				{ (float)(m.verts[(sz)lb1].z + half_d), 0.0f });
 
 			uint rt0 = (uint)(iz * nx + (sz)segs_x);
 			uint rt1 = (uint)((iz + 1) * nx + (sz)segs_x);
@@ -674,10 +674,10 @@ fn PolyMesh? prim_heightfield(
 			m.add_face(q_right[..]);
 			push_quad_uvs(
 				&m,
-				{ (float)(m.verts[rt0].z + half_d), (float)(m.verts[rt0].y - base_y) },
-				{ (float)(m.verts[rt1].z + half_d), (float)(m.verts[rt1].y - base_y) },
-				{ (float)(m.verts[rb1].z + half_d), 0.0f },
-				{ (float)(m.verts[rb0].z + half_d), 0.0f });
+				{ (float)(m.verts[(sz)rt0].z + half_d), (float)(m.verts[(sz)rt0].y - base_y) },
+				{ (float)(m.verts[(sz)rt1].z + half_d), (float)(m.verts[(sz)rt1].y - base_y) },
+				{ (float)(m.verts[(sz)rb1].z + half_d), 0.0f },
+				{ (float)(m.verts[(sz)rb0].z + half_d), 0.0f });
 		}
 	}
 

@@ -9,6 +9,7 @@ module kiln::tex;
 
 import std::collections::list;
 import std::collections::map;
+import std::io;
 import std::io::path;
 import std::math;
 import collision;
@@ -677,8 +678,8 @@ fn Vec3d world_face_normal(mesh::PolyMesh* m, sz face_idx, Mat4d world_xform)
 	Vec3d n = { 0, 0, 0 };
 	for (sz ci = 0; ci < f.count; ci++)
 	{
-		Vec3d a = world_xform.mul_point(m.verts[loop[ci]]);
-		Vec3d b = world_xform.mul_point(m.verts[loop[(ci + 1) % f.count]]);
+		Vec3d a = world_xform.mul_point(m.verts[(sz)loop[ci]]);
+		Vec3d b = world_xform.mul_point(m.verts[(sz)loop[(ci + 1) % f.count]]);
 		n.x += (a.y - b.y) * (a.z + b.z);
 		n.y += (a.z - b.z) * (a.x + b.x);
 		n.z += (a.x - b.x) * (a.y + b.y);
@@ -740,7 +741,7 @@ fn void apply_world_uv_to_mesh(
 		for (sz ci = 0; ci < f.count; ci++)
 		{
 			sz slot = f.start + ci;
-			Vec3d p = m.verts[m.face_verts[slot]];
+			Vec3d p = m.verts[(sz)m.face_verts[slot]];
 			if (has_xform) p = world_xform.mul_point(p);
 			m.uvs[slot] = box_uv_from_pos_norm(p, n, wuv);
 		}
@@ -854,7 +855,7 @@ fn void apply_box_uvs_impl(
 		for (sz ci = 0; ci < f.count; ci++)
 		{
 			sz slot = f.start + ci;
-			Vec3d v = m.verts[m.face_verts[slot]];
+			Vec3d v = m.verts[(sz)m.face_verts[slot]];
 			if (use_world) v = world_xform.mul_point(v);
 			float u;
 			float v_coord;
@@ -4485,7 +4486,7 @@ fn String sanitize_filename_token(String raw) @local
  @param write_opts : "Output format (`PNG` or KTX2 variants), quality, and passthrough options"
  @require dir.len > 0 : "Output directory cannot be empty"
 
- @return? path::mkdir!, write_pbr_maps_dir!
+ @return? io::UNSUPPORTED_OPERATION, path::mkdir!, write_pbr_maps_dir!
 *>
 fn void? write_baked_scene_maps(
 	BakedScene* baked,
@@ -4493,54 +4494,58 @@ fn void? write_baked_scene_maps(
 	mesh::Scene* scene = null,
 	MapWriteOptions write_opts = {}) => @pool()
 {
-	path::mkdir(dir, recursive: true)!;
+	$if env::WASM:
+		return io::UNSUPPORTED_OPERATION~;
+	$else
+		path::mkdir(dir, recursive: true)!;
 
-	if (baked.has_shared_atlas)
-	{
-		write_pbr_maps_dir(&baked.shared_atlas, dir, "", write_opts)!;
-		return;
-	}
-
-	sz total_sets = baked.shared_materials.len();
-	foreach (&part : baked.parts) total_sets += part.textures.len();
-	bool bare_names = baked.parts.len() <= 1 && total_sets == 1;
-
-	baked.shared_materials.@each_entry(; entry)
-	{
-		mesh::MatId mid = entry.key;
-		String prefix = "";
-		if (!bare_names)
+		if (baked.has_shared_atlas)
 		{
-			String mat_name = (scene != null && (sz)mid < scene.materials.len())
-				? scene.material_of(mid).name
-				: string::tformat("mat%d", (uint)mid);
-			prefix = string::tformat("%s_", sanitize_filename_token(mat_name));
+			write_pbr_maps_dir(&baked.shared_atlas, dir, "", write_opts)!;
+			return;
 		}
-		write_pbr_maps_dir(&entry.value, dir, prefix, write_opts)!;
-	};
 
-	foreach (&part : baked.parts)
-	{
-		String part_tok = sanitize_filename_token(part.part_name);
-		for (sz i = 0; i < part.textures.len(); i++)
+		sz total_sets = baked.shared_materials.len();
+		foreach (&part : baked.parts) total_sets += part.textures.len();
+		bool bare_names = baked.parts.len() <= 1 && total_sets == 1;
+
+		baked.shared_materials.@each_entry(; entry)
 		{
+			mesh::MatId mid = entry.key;
 			String prefix = "";
 			if (!bare_names)
 			{
-				if (part.single_atlas)
-				{
-					prefix = string::tformat("%s_atlas_", part_tok);
-				}
-				else
-				{
-					mesh::MatId mid = part.mat_ids[i];
-					String mat_name = (scene != null && (sz)mid < scene.materials.len())
-						? scene.material_of(mid).name
-						: string::tformat("mat%d", (uint)mid);
-					prefix = string::tformat("%s_%s_", part_tok, sanitize_filename_token(mat_name));
-				}
+				String mat_name = (scene != null && (sz)mid < scene.materials.len())
+					? scene.material_of(mid).name
+					: string::tformat("mat%d", (uint)mid);
+				prefix = string::tformat("%s_", sanitize_filename_token(mat_name));
 			}
-			write_pbr_maps_dir(part.textures.get_ref(i), dir, prefix, write_opts)!;
+			write_pbr_maps_dir(&entry.value, dir, prefix, write_opts)!;
+		};
+
+		foreach (&part : baked.parts)
+		{
+			String part_tok = sanitize_filename_token(part.part_name);
+			for (sz i = 0; i < part.textures.len(); i++)
+			{
+				String prefix = "";
+				if (!bare_names)
+				{
+					if (part.single_atlas)
+					{
+						prefix = string::tformat("%s_atlas_", part_tok);
+					}
+					else
+					{
+						mesh::MatId mid = part.mat_ids[i];
+						String mat_name = (scene != null && (sz)mid < scene.materials.len())
+							? scene.material_of(mid).name
+							: string::tformat("mat%d", (uint)mid);
+						prefix = string::tformat("%s_%s_", part_tok, sanitize_filename_token(mat_name));
+					}
+				}
+				write_pbr_maps_dir(part.textures.get_ref(i), dir, prefix, write_opts)!;
+			}
 		}
-	}
+	$endif
 }

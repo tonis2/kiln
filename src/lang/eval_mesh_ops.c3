@@ -3187,7 +3187,7 @@ fn Aabb3d mesh_aabb_with_selector(PolyMesh* m, Mat4d xform, bool has_sel, FaceSe
 		Face f = m.faces[fi];
 		for (sz k = 0; k < f.count; k++)
 		{
-			box.expand(xform.mul_point(m.verts[m.face_verts[f.start + k]]));
+			box.expand(xform.mul_point(m.verts[(sz)m.face_verts[f.start + k]]));
 		}
 	}
 	return box;

@@ -132,7 +132,7 @@ fn PolyMesh subsurf_step(
 
 		uint[] loop = src.face_indices(fi);
 		Vec3d centroid = { 0, 0, 0 };
-		foreach (vi : loop) centroid += src.verts[vi];
+		foreach (vi : loop) centroid += src.verts[(sz)vi];
 		centroid /= (double)loop.len;
 		face_pts[fi] = centroid;
 
@@ -150,7 +150,7 @@ fn PolyMesh subsurf_step(
 			if (try existing = edge_map[key])
 			{
 				ei = existing;
-				SubsurfEdge* e = &edges[ei];
+				SubsurfEdge* e = &edges[(sz)ei];
 				if (e.face_count == 1) e.face_b = fi;
 				e.face_count++;
 			}
@@ -191,7 +191,7 @@ fn PolyMesh subsurf_step(
 
 		if (e.v0 != e.v1)
 		{
-			Vec3d mid = (src.verts[e.v0] + src.verts[e.v1]) * 0.5;
+			Vec3d mid = (src.verts[(sz)e.v0] + src.verts[(sz)e.v1]) * 0.5;
 			subsurf_accum_endpoint(vacc, e.v0, e.v1, mid, e.weight);
 			subsurf_accum_endpoint(vacc, e.v1, e.v0, mid, e.weight);
 		}
@@ -232,8 +232,8 @@ fn PolyMesh subsurf_step(
 				if (acc.sharp_count >= 2 && acc.sharp_w0 + acc.sharp_w1 > 0.0)
 				{
 					double wsum = acc.sharp_w0 + acc.sharp_w1;
-					Vec3d neighbor = (src.verts[acc.sharp_n0] * acc.sharp_w0
-						+ src.verts[acc.sharp_n1] * acc.sharp_w1) / wsum;
+					Vec3d neighbor = (src.verts[(sz)acc.sharp_n0] * acc.sharp_w0
+						+ src.verts[(sz)acc.sharp_n1] * acc.sharp_w1) / wsum;
 					double crease_factor = 0.25 * (2.0 * acc.sharp_w1 / wsum);
 					if (acc.sharp_count >= 3)
 					{
@@ -259,8 +259,8 @@ fn PolyMesh subsurf_step(
 
 	foreach (&e : edges)
 	{
-		Vec3d p0 = src.verts[e.v0];
-		Vec3d p1 = src.verts[e.v1];
+		Vec3d p0 = src.verts[(sz)e.v0];
+		Vec3d p1 = src.verts[(sz)e.v1];
 		Vec3d sharp = (p0 + p1) * 0.5;
 		Vec3d ep = sharp;
 		if (e.face_count == 2 && e.weight < 1.0)
@@ -305,8 +305,8 @@ fn PolyMesh subsurf_step(
 			sz prev_k = k == 0 ? f.count - 1 : k - 1;
 			sz next_k = k + 1 == f.count ? 0 : k + 1;
 			uint v_cur = loop[k];
-			uint e_next = edges[corner_next_edge[f.start + k]].edge_vert;
-			uint e_prev = edges[corner_next_edge[f.start + prev_k]].edge_vert;
+			uint e_next = edges[(sz)corner_next_edge[f.start + k]].edge_vert;
+			uint e_prev = edges[(sz)corner_next_edge[f.start + prev_k]].edge_vert;
 
 			out.add_face({ v_cur, e_next, f_vert, e_prev }, f.material, f.smooth_mode, f.smooth_angle_deg, f.uv_weight, f.region_id);
 

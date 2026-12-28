@@ -1706,7 +1706,11 @@ fn TexExprType TexCompiler.infer_expr_type(&self, lang::ExprId id)
 
 fn bool image_path_exists(String p, bool allow_dir) @local @inline
 {
-	return allow_dir ? (file::is_file(p) || file::is_dir(p)) : file::exists(p);
+	$if env::WASM:
+		return false;
+	$else
+		return allow_dir ? (file::is_file(p) || file::is_dir(p)) : file::exists(p);
+	$endif
 }
 
 fn bool try_resolve_relative_image(
@@ -1731,73 +1735,78 @@ fn bool try_resolve_relative_image(
 
 fn void? TexCompiler.resolve_image_path(&self, lang::Expr* e, String raw_path, DString* out, bool allow_dir = false)
 {
-	if (raw_path.len == 0)
-	{
-		self.fail(e, "image() path cannot be empty");
+	$if env::WASM:
+		self.fail(e, "External image/material files are not supported in WebAssembly");
 		return TEX_COMPILE_ERROR~;
-	}
-	foreach (ch : raw_path)
-	{
-		if (ch == '\0')
+	$else
+		if (raw_path.len == 0)
 		{
-			self.fail(e, "image() path cannot contain NUL bytes");
+			self.fail(e, "image() path cannot be empty");
 			return TEX_COMPILE_ERROR~;
 		}
-	}
-
-	if (self.sandbox_root.len > 0)
-	{
-		String? target = sandbox::resolve_in_sandbox(
-			raw_path,
-			self.sandbox_root,
-			self.base_dir,
-			allocator: self.prog.allocator,
-			allow_root: allow_dir,
-			allow_absolute_inside: false);
-		if (catch err = target)
+		foreach (ch : raw_path)
 		{
-			if (err == sandbox::SANDBOX_FORBIDDEN)
+			if (ch == '\0')
 			{
-				if (sandbox::has_parent_segment(raw_path))
+				self.fail(e, "image() path cannot contain NUL bytes");
+				return TEX_COMPILE_ERROR~;
+			}
+		}
+
+		if (self.sandbox_root.len > 0)
+		{
+			String? target = sandbox::resolve_in_sandbox(
+				raw_path,
+				self.sandbox_root,
+				self.base_dir,
+				allocator: self.prog.allocator,
+				allow_root: allow_dir,
+				allow_absolute_inside: false);
+			if (catch err = target)
+			{
+				if (err == sandbox::SANDBOX_FORBIDDEN)
 				{
-					self.fail_fmt(e, "Cannot load image '%s': '..' segments are not allowed under sandbox root", raw_path);
-				}
-				else if (raw_path[0] == '/' || raw_path[0] == '\\')
-				{
-					self.fail_fmt(e, "Cannot load image '%s': absolute paths are not allowed under sandbox root", raw_path);
+					if (sandbox::has_parent_segment(raw_path))
+					{
+						self.fail_fmt(e, "Cannot load image '%s': '..' segments are not allowed under sandbox root", raw_path);
+					}
+					else if (raw_path[0] == '/' || raw_path[0] == '\\')
+					{
+						self.fail_fmt(e, "Cannot load image '%s': absolute paths are not allowed under sandbox root", raw_path);
+					}
+					else
+					{
+						self.fail_fmt(e, "Cannot load image '%s': path escapes sandbox root", raw_path);
+					}
 				}
 				else
 				{
-					self.fail_fmt(e, "Cannot load image '%s': path escapes sandbox root", raw_path);
+					self.fail_fmt(e, "Invalid image path '%s'", raw_path);
 				}
+				return TEX_COMPILE_ERROR~;
 			}
-			else
+			defer alloc::free(self.prog.allocator, target);
+
+			if (!image_path_exists(target, allow_dir))
 			{
-				self.fail_fmt(e, "Invalid image path '%s'", raw_path);
+				self.fail_fmt(e, "Cannot load image '%s': file not found", raw_path);
+				return TEX_COMPILE_ERROR~;
 			}
-			return TEX_COMPILE_ERROR~;
+			out.clear();
+			out.append_string(target);
+			return;
 		}
-		defer alloc::free(self.prog.allocator, target);
 
-		if (!image_path_exists(target, allow_dir))
+		if (try_resolve_relative_image(self.base_dir, raw_path, allow_dir, out)) return;
+		if (image_path_exists(raw_path, allow_dir))
 		{
-			self.fail_fmt(e, "Cannot load image '%s': file not found", raw_path);
-			return TEX_COMPILE_ERROR~;
+			out.clear();
+			out.append_string(raw_path);
+			return;
 		}
-		out.clear();
-		out.append_string(target);
-		return;
-	}
-
-	if (try_resolve_relative_image(self.base_dir, raw_path, allow_dir, out)) return;
-	if (image_path_exists(raw_path, allow_dir))
-	{
-		out.clear();
-		out.append_string(raw_path);
-		return;
-	}
-	self.fail_fmt(e, "Cannot load image '%s': file not found", raw_path);
-	return TEX_COMPILE_ERROR~;
+		self.fail_fmt(e, "Cannot load image '%s': file not found", raw_path);
+		return TEX_COMPILE_ERROR~;
+	$endif
 }
 
 fn uint? TexCompiler.compile_const_layer_arg(&self, lang::ExprId id, String what)
@@ -1834,14 +1843,19 @@ fn int? TexCompiler.load_tex_image_from_resolved(
 	bool owns_raw = false;
 	if (raw_bytes.len == 0)
 	{
-		char[]? loaded = file::load(self.prog.allocator, resolved_path);
-		if (catch loaded)
-		{
-			self.fail_fmt(e, "Cannot read image '%s'", label);
+		$if env::WASM:
+			self.fail(e, "External image files are not supported in WebAssembly");
 			return TEX_COMPILE_ERROR~;
-		}
-		raw_bytes = loaded;
-		owns_raw = true;
+		$else
+			char[]? loaded = file::load(self.prog.allocator, resolved_path);
+			if (catch loaded)
+			{
+				self.fail_fmt(e, "Cannot read image '%s'", label);
+				return TEX_COMPILE_ERROR~;
+			}
+			raw_bytes = loaded;
+			owns_raw = true;
+		$endif
 	}
 	defer if (owns_raw) alloc::free(self.prog.allocator, raw_bytes);
 

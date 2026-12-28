@@ -475,7 +475,7 @@ fn PolyMesh sculpt_subdivide_once(PolyMesh* src, Allocator allocator) @local => 
 		{
 			uint va = src.face_verts[f.start + i];
 			uint vb = src.face_verts[f.start + (i + 1) % f.count];
-			centroid += src.verts[va];
+			centroid += src.verts[(sz)va];
 
 			ulong key = undirected_edge_key(va, vb);
 			uint mid_idx;
@@ -485,7 +485,7 @@ fn PolyMesh sculpt_subdivide_once(PolyMesh* src, Allocator allocator) @local => 
 			}
 			else
 			{
-				mid_idx = out.add_vert((src.verts[va] + src.verts[vb]) * 0.5);
+				mid_idx = out.add_vert((src.verts[(sz)va] + src.verts[(sz)vb]) * 0.5);
 				edge_mid[key] = mid_idx;
 			}
 			mids.push(mid_idx);
@@ -541,7 +541,7 @@ fn PolyMesh sculpt_subdivide_once(PolyMesh* src, Allocator allocator) @local => 
 			uint a = (uint)(entry.key >> 32);
 			uint b = (uint)entry.key;
 			double w = entry.value;
-			if (w > 0.0 && a != b && a < src_nv && b < src_nv)
+			if (w > 0.0 && a != b && a < (usz)src_nv && b < (usz)src_nv)
 			{
 				if (try mid = edge_mid[undirected_edge_key(a, b)])
 				{
@@ -991,8 +991,8 @@ fn void sculpt_mirror_face_selection(PolyMesh* m, bool[] face_sel) @local
 		Vec3d c = { 0.0, 0.0, 0.0 };
 		for (sz k = 0; k < loop.len; k++)
 		{
-			Vec3d a = m.verts[loop[k]];
-			Vec3d b = m.verts[loop[(k + 1) % loop.len]];
+			Vec3d a = m.verts[(sz)loop[k]];
+			Vec3d b = m.verts[(sz)loop[(k + 1) % loop.len]];
 			c += a;
 			edge_sum += (b - a).length();
 			edge_cnt++;
@@ -1080,7 +1080,7 @@ fn void sculpt_feather_weights_geodesic(
 			if (sel_inc[v] > 0 && sel_inc[v] < total_inc[v]) continue;
 			bool v_in = sel_inc[v] == total_inc[v];
 			if (!u_bnd && u_in != v_in) continue;
-			double nd = d_u + (m.verts[v] - m.verts[u]).length();
+			double nd = d_u + (m.verts[(sz)v] - m.verts[(sz)u]).length();
 			if (nd < dist[v] && nd < half_w)
 			{
 				dist[v] = nd;

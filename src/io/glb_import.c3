@@ -241,7 +241,7 @@ fn gltf::Accessor? validated_accessor(GltfStream* stream, sz acc_idx, sz elem_by
 	gltf::Accessor acc = stream.gltf.accessors[acc_idx];
 	if ((sz)acc.view >= stream.gltf.bufferViews.len()) return IMPORT_OPEN_FAILED~;
 
-	gltf::BufferView bv = stream.gltf.bufferViews[acc.view];
+	gltf::BufferView bv = stream.gltf.bufferViews[(sz)acc.view];
 	if ((sz)bv.buffer >= stream.buffer_slots.len) return IMPORT_OPEN_FAILED~;
 
 	gltf::BufferSlot* slot = &stream.buffer_slots[bv.buffer];
@@ -452,7 +452,7 @@ fn void? collect_target_nodes(
 			visited_nodes++;
 			if (visited_nodes > IMPORT_MAX_NODES) return IMPORT_BUDGET_EXCEEDED~;
 
-			gltf::Node* node = stream.gltf.nodes.get_ref(item.node_idx);
+			gltf::Node* node = stream.gltf.nodes.get_ref((sz)item.node_idx);
 			if (!filter_name && (!node.visible || is_helper_node_name(node.name))) continue;
 
 			bool matched = item.in_match || (filter_name && node.name == opts.node_name);
@@ -477,7 +477,7 @@ fn void? collect_target_nodes(
 		visited_nodes++;
 		if (visited_nodes > IMPORT_MAX_NODES) return IMPORT_BUDGET_EXCEEDED~;
 
-		gltf::Node* node = stream.gltf.nodes.get_ref(node_idx);
+		gltf::Node* node = stream.gltf.nodes.get_ref((sz)node_idx);
 		if (node.mesh < 0 || (sz)node.mesh >= mesh_count) continue;
 		if (!filter_name && has_helper_or_hidden_ancestor(node)) continue;
 		if (filter_name && !has_named_ancestor(node, opts.node_name)) continue;
@@ -687,7 +687,7 @@ fn void? append_primitive(
 	HashMap {uint, uint} sparse_remap;
 	if ((sz)vert_count <= IMPORT_MAX_FACES * 3)
 	{
-		flat_remap = alloc::new_array(tmem, uint, vert_count);
+		flat_remap = alloc::new_array(tmem, uint, (sz)vert_count);
 	}
 	else
 	{
@@ -748,7 +748,7 @@ fn mesh::PolyMesh? import_stream(
 
 	foreach (t : targets)
 	{
-		gltf::Mesh* m = stream.gltf.meshes.get_ref(t.mesh_index);
+		gltf::Mesh* m = stream.gltf.meshes.get_ref((sz)t.mesh_index);
 		foreach (&prim : m.primitives)
 		{
 			PrimSpec spec = inspect_primitive(stream, prim)!;
@@ -795,14 +795,14 @@ fn mesh::PolyMesh? import_stream(
 		if (entry.node_index != cached_node)
 		{
 			cached_node = entry.node_index;
-			gltf::Node* node = stream.gltf.nodes.get_ref(entry.node_index);
+			gltf::Node* node = stream.gltf.nodes.get_ref((sz)entry.node_index);
 			Mat4d node_xform = mat4f_to_d(node.global_matrix());
 			cached_xform = eff_scale != 1.0 ? scale_mat.mul(node_xform) : node_xform;
 			cached_flip = cached_xform.det3() < 0.0;
 			cached_rid = 0;
 			if (opts.groups_as_tags)
 			{
-				String tag_name = node.name.len > 0 ? node.name : stream.gltf.meshes[entry.mesh_index].name;
+				String tag_name = node.name.len > 0 ? node.name : stream.gltf.meshes[(sz)entry.mesh_index].name;
 				if (tag_name.len > 0) cached_rid = result.intern_region(tag_name);
 			}
 		}
@@ -849,12 +849,16 @@ fn mesh::PolyMesh? import_glb(
 	Allocator allocator = mem
 )
 {
-	GltfStream? maybe_stream = gltf::open(path);
-	if (catch maybe_stream) return IMPORT_OPEN_FAILED~;
-	GltfStream stream = maybe_stream;
-	defer stream.close();
+	$if env::WASM:
+		return IMPORT_OPEN_FAILED~;
+	$else
+		GltfStream? maybe_stream = gltf::open(path);
+		if (catch maybe_stream) return IMPORT_OPEN_FAILED~;
+		GltfStream stream = maybe_stream;
+		defer stream.close();
 
-	if (catch stream.load_all_buffers()) return IMPORT_OPEN_FAILED~;
+		if (catch stream.load_all_buffers()) return IMPORT_OPEN_FAILED~;
 
-	return import_stream(&stream, scene, opts, allocator);
+		return import_stream(&stream, scene, opts, allocator);
+	$endif
 }

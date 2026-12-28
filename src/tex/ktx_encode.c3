@@ -7,10 +7,7 @@
 *>
 module kiln::tex;
 
-import std::math;
 import image;
-import ktx::basis;
-import ktx::mipgen;
 
 <* Returned when KTX2 texture encoding fails or source image buffers are invalid. *>
 excuse MAP_ENCODE_FAILED;
@@ -48,6 +45,13 @@ struct MapWriteOptions
 	int ktx_quality;              // KTX2 quality 1..100 (`0` -> `90`)
 	bool disable_ktx_passthrough; // when false (default), write raw single-layer `.ktx2` passthrough blobs verbatim
 }
+
+module kiln::tex @feat(!WASM);
+
+import std::math;
+import image;
+import ktx::basis;
+import ktx::mipgen;
 
 <*
  Resolve the `ktx::basis` codec constant (`ETC1S` or `UASTC_4X4`) for a map's format, hint, and PBR role.
@@ -230,3 +234,20 @@ fn char[]? encode_map_ktx2(
 	}
 	return ktx2_mem;
 }
+
+module kiln::tex @feat(WASM);
+
+import image;
+
+<* WASM stub: KTX2/BasisU encoding is disabled on freestanding WebAssembly. *>
+fn uint resolve_ktx_codec(MapWriteFormat fmt, KtxHint hint, MapRole role) => 0u;
+
+<* WASM stub: KTX2/BasisU encoding is disabled on freestanding WebAssembly. *>
+fn char[]? encode_map_ktx2(
+	image::Image* img,
+	KtxHint hint,
+	MapRole role,
+	MapWriteFormat fmt,
+	int ktx_quality = 90,
+	bool force_opaque = false,
+	Allocator allocator = mem) => MAP_ENCODE_FAILED~;

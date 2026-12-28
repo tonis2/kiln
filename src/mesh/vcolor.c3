@@ -290,9 +290,9 @@ fn void split_face_seam_verts(PolyMesh* m, bool[] face_mask, bool per_face = fal
 					claimed[vi] = true;
 					continue;
 				}
-				uint dup_vi = m.add_vert(m.verts[vi]);
-				if (has_vcolors) m.vcolors.push(m.vcolors[vi]);
-				if (has_skin) m.skin.push(m.skin[vi]);
+				uint dup_vi = m.add_vert(m.verts[(sz)vi]);
+				if (has_vcolors) m.vcolors.push(m.vcolors[(sz)vi]);
+				if (has_skin) m.skin.push(m.skin[(sz)vi]);
 				m.face_verts[slot] = dup_vi;
 				any_split = true;
 			}
@@ -438,7 +438,7 @@ fn void apply_vcolor_jitter_group(
 			if ((sz)vi < vert_count && vert_stamp[vi] != centroid_stamp)
 			{
 				vert_stamp[vi] = centroid_stamp;
-				pos_sum += m.verts[vi];
+				pos_sum += m.verts[(sz)vi];
 				unique_verts++;
 			}
 		}
@@ -506,11 +506,11 @@ fn void apply_vcolor_jitter_group(
 			uint vi = m.face_verts[f.start + ci];
 			if ((sz)vi >= vert_count || vert_stamp[vi] == apply_stamp) continue;
 			vert_stamp[vi] = apply_stamp;
-			Vec4f c = m.vcolors[vi];
+			Vec4f c = m.vcolors[(sz)vi];
 			c.x = math::clamp(c.x * mr, 0.0f, 1.0f);
 			c.y = math::clamp(c.y * mg, 0.0f, 1.0f);
 			c.z = math::clamp(c.z * mb, 0.0f, 1.0f);
-			m.vcolors[vi] = c;
+			m.vcolors[(sz)vi] = c;
 		}
 	}
 }

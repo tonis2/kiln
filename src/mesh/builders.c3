@@ -1996,7 +1996,7 @@ fn PolyMesh? build_loft_core(
 			for (sz j = 0; j < m; j++)
 			{
 				uint[] loop = out.face_indices(face_base + j);
-				Vec3d fc = (out.verts[loop[0]] + out.verts[loop[1]] + out.verts[loop[2]] + out.verts[loop[3]]) * 0.25;
+				Vec3d fc = (out.verts[(sz)loop[0]] + out.verts[(sz)loop[1]] + out.verts[(sz)loop[2]] + out.verts[(sz)loop[3]]) * 0.25;
 				outward_dot += (fc - center).dot(out.face_normal(face_base + j));
 			}
 		}

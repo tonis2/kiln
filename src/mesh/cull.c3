@@ -149,7 +149,7 @@ fn bool cull_compute_face_info(PolyMesh* m, sz fi, sz mesh_idx, sz shell_id, Cul
 	Vec3d sum = { 0.0, 0.0, 0.0 };
 	foreach (vi : loop)
 	{
-		Vec3d p = m.verts[vi];
+		Vec3d p = m.verts[(sz)vi];
 		box.expand(p);
 		sum += p;
 	}
@@ -299,13 +299,13 @@ fn bool cull_faces_coplanar_opposite(CullFaceInfo* f, CullFaceInfo* g, double ep
 	uint[] g_loop = g.mesh.face_indices(g.face_idx);
 	foreach (vi : g_loop)
 	{
-		if (math::abs(f.normal.dot(g.mesh.verts[vi] - f.origin)) > eps) return false;
+		if (math::abs(f.normal.dot(g.mesh.verts[(sz)vi] - f.origin)) > eps) return false;
 	}
 
 	uint[] f_loop = f.mesh.face_indices(f.face_idx);
 	foreach (vi : f_loop)
 	{
-		if (math::abs(g.normal.dot(f.mesh.verts[vi] - g.origin)) > eps) return false;
+		if (math::abs(g.normal.dot(f.mesh.verts[(sz)vi] - g.origin)) > eps) return false;
 	}
 
 	return true;
@@ -384,7 +384,7 @@ fn bool cull_project_face_ccw(
 
 	foreach (vi : loop)
 	{
-		Vec3d rel = f.mesh.verts[vi] - origin;
+		Vec3d rel = f.mesh.verts[(sz)vi] - origin;
 		out_ring.push({ rel.dot(u), rel.dot(v) });
 	}
 	cull_clean_ring_2d(out_ring);
@@ -951,7 +951,7 @@ fn CullStats cull_contact_faces(
 			{
 				mapped = (uint)new_verts.len();
 				v_remap[old_vi] = mapped;
-				new_verts.push(target.verts[old_vi]);
+				new_verts.push(target.verts[(sz)old_vi]);
 			}
 			new_fverts.push(mapped);
 			if (has_uvs) new_uvs.push(target.uvs[slot]);
@@ -975,7 +975,7 @@ fn CullStats cull_contact_faces(
 		{
 			uint old_a = (uint)(entry.key >> 32);
 			uint old_b = (uint)entry.key;
-			if (old_a < old_vert_count && old_b < old_vert_count)
+			if (old_a < (usz)old_vert_count && old_b < (usz)old_vert_count)
 			{
 				uint a = v_remap[old_a];
 				uint b = v_remap[old_b];
@@ -1483,7 +1483,7 @@ fn sz cull_under_classify_faces(
 		}
 
 		Vec3d sum = { 0.0, 0.0, 0.0 };
-		foreach (vi : loop) sum += body.verts[vi];
+		foreach (vi : loop) sum += body.verts[(sz)vi];
 		Vec3d centroid = sum / (double)loop.len;
 
 		if (!cull_under_ray_hits_bvh(centroid, n, tri_slice, bvh_slice, order, CULL_UNDER_MIN_RAY_T, max_depth, &bvh_stack))
@@ -1495,7 +1495,7 @@ fn sz cull_under_classify_faces(
 		sz hits = 0;
 		foreach (vi : loop)
 		{
-			Vec3d pv = body.verts[vi] + (centroid - body.verts[vi]) * 0.05;
+			Vec3d pv = body.verts[(sz)vi] + (centroid - body.verts[(sz)vi]) * 0.05;
 			if (cull_under_ray_hits_bvh(pv, n, tri_slice, bvh_slice, order, CULL_UNDER_MIN_RAY_T, max_depth, &bvh_stack))
 			{
 				hits++;
@@ -1811,10 +1811,10 @@ fn void cull_under_cap_loops(PolyMesh* out, bool has_uvs, bool has_skin) @local
 		else
 		{
 			Vec3d c_sum = { 0.0, 0.0, 0.0 };
-			foreach (vi : cycle_verts) c_sum += out.verts[vi];
+			foreach (vi : cycle_verts) c_sum += out.verts[(sz)vi];
 			Vec3d c_loop = c_sum / (double)k;
 			uint apex = out.add_vert(c_loop);
-			if (has_skin) out.skin.push(out.skin[cycle_verts[0]]);
+			if (has_skin) out.skin.push(out.skin[(sz)cycle_verts[0]]);
 
 			for (sz i = 0; i < k; i++)
 			{
@@ -1925,8 +1925,8 @@ fn PolyMesh? op_cull_under(
 			uint mapped = v_remap[old_vi];
 			if (mapped == uint::max)
 			{
-				mapped = out.add_vert(body.verts[old_vi]);
-				if (has_skin) out.skin.push(body.skin[old_vi]);
+				mapped = out.add_vert(body.verts[(sz)old_vi]);
+				if (has_skin) out.skin.push(body.skin[(sz)old_vi]);
 				v_remap[old_vi] = mapped;
 			}
 			mapped_loop.push(mapped);

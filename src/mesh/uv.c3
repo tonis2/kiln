@@ -1223,7 +1223,7 @@ fn void flatten_and_emit_chart(
 		if (root_to_lv[root] < 0)
 		{
 			root_to_lv[root] = local_pos.len();
-			local_pos.push(m.verts[corner_mesh_v[c]]);
+			local_pos.push(m.verts[(sz)corner_mesh_v[c]]);
 		}
 		corner_lv[c] = (uint)root_to_lv[root];
 	}
@@ -1469,7 +1469,7 @@ fn void segment_and_flatten_mesh(
 				edge_map[key] = ei;
 			}
 
-			SegEdge* e = &edges[ei];
+			SegEdge* e = &edges[(sz)ei];
 			if (v0 == lo)
 			{
 				if (e.fwd_count == 0) e.face_left = fi;
@@ -2645,7 +2645,7 @@ fn void? op_uv_project(
 				for (sz ci = 0; ci < f.count; ci++)
 				{
 					sz slot = f.start + ci;
-					Vec3d p = m.verts[m.face_verts[slot]];
+					Vec3d p = m.verts[(sz)m.face_verts[slot]];
 					double u;
 					double v;
 					if (ax >= ay && ax >= az)
@@ -2689,7 +2689,7 @@ fn void? op_uv_project(
 				for (sz ci = 0; ci < f.count; ci++)
 				{
 					sz slot = f.start + ci;
-					Vec3d p = m.verts[m.face_verts[slot]];
+					Vec3d p = m.verts[(sz)m.face_verts[slot]];
 					m.uvs[slot] = uv_finalize_projected(p.dot(e_u), p.dot(e_v), cs, do_rot, su, sv, flip_u, flip_v, offset);
 				}
 			}
@@ -2725,7 +2725,7 @@ fn void? op_uv_project(
 					Face f = m.faces[fi];
 					for (sz ci = 0; ci < f.count; ci++)
 					{
-						box.expand(m.verts[m.face_verts[f.start + ci]]);
+						box.expand(m.verts[(sz)m.face_verts[f.start + ci]]);
 					}
 				}
 				center = box.center();
@@ -2735,7 +2735,7 @@ fn void? op_uv_project(
 					Face f = m.faces[fi];
 					for (sz ci = 0; ci < f.count; ci++)
 					{
-						Vec3d d = m.verts[m.face_verts[f.start + ci]] - center;
+						Vec3d d = m.verts[(sz)m.face_verts[f.start + ci]] - center;
 						double rx = d.dot(e_r0);
 						double ry = d.dot(e_r1);
 						double r = math::sqrt(rx * rx + ry * ry);
@@ -2785,7 +2785,7 @@ fn void? op_uv_project(
 
 				for (sz ci = 0; ci < f.count; ci++)
 				{
-					Vec3d d = m.verts[m.face_verts[f.start + ci]] - center;
+					Vec3d d = m.verts[(sz)m.face_verts[f.start + ci]] - center;
 					double rx = d.dot(e_r0);
 					double ry = d.dot(e_r1);
 					double h = d.dot(e_ax);
@@ -2880,7 +2880,7 @@ fn void? op_uv_project(
 				for (sz ci = 0; ci < f.count; ci++)
 				{
 					sz slot = f.start + ci;
-					Vec3d p = m.verts[m.face_verts[slot]];
+					Vec3d p = m.verts[(sz)m.face_verts[slot]];
 					m.uvs[slot] = uv_finalize_projected(p.dot(u_axis), p.dot(v_axis), cs, do_rot, su, sv, flip_u, flip_v, offset);
 				}
 			}
@@ -3032,7 +3032,7 @@ fn void uv_jitter_island(
 			if ((sz)vi < vert_count && vert_stamp[vi] != stamp_id)
 			{
 				vert_stamp[vi] = stamp_id;
-				pos_sum += m.verts[vi];
+				pos_sum += m.verts[(sz)vi];
 				unique_verts++;
 			}
 			Vec2f uv = m.uvs[slot];
@@ -3390,14 +3390,14 @@ fn void split_mirrored_uv_vertices(TriMesh* tri) @local => @pool()
 	{
 		uint[3] vids = { tri.indices[ti], tri.indices[ti + 1], tri.indices[ti + 2] };
 		if ((sz)vids[0] >= vert_count || (sz)vids[1] >= vert_count || (sz)vids[2] >= vert_count) continue;
-		Vec3d p0 = kmath::vec3f_to_d(tri.positions[vids[0]]);
-		Vec3d dp1 = kmath::vec3f_to_d(tri.positions[vids[1]]) - p0;
-		Vec3d dp2 = kmath::vec3f_to_d(tri.positions[vids[2]]) - p0;
-		Vec2f uv0 = tri.uvs[vids[0]];
-		double du1 = (double)tri.uvs[vids[1]].x - (double)uv0.x;
-		double dv1 = (double)tri.uvs[vids[1]].y - (double)uv0.y;
-		double du2 = (double)tri.uvs[vids[2]].x - (double)uv0.x;
-		double dv2 = (double)tri.uvs[vids[2]].y - (double)uv0.y;
+		Vec3d p0 = kmath::vec3f_to_d(tri.positions[(sz)vids[0]]);
+		Vec3d dp1 = kmath::vec3f_to_d(tri.positions[(sz)vids[1]]) - p0;
+		Vec3d dp2 = kmath::vec3f_to_d(tri.positions[(sz)vids[2]]) - p0;
+		Vec2f uv0 = tri.uvs[(sz)vids[0]];
+		double du1 = (double)tri.uvs[(sz)vids[1]].x - (double)uv0.x;
+		double dv1 = (double)tri.uvs[(sz)vids[1]].y - (double)uv0.y;
+		double du2 = (double)tri.uvs[(sz)vids[2]].x - (double)uv0.x;
+		double dv2 = (double)tri.uvs[(sz)vids[2]].y - (double)uv0.y;
 		double det = du1 * dv2 - du2 * dv1;
 		if (!math::is_finite(det) || math::abs(det) <= 1e-18) continue;
 
@@ -3407,7 +3407,7 @@ fn void split_mirrored_uv_vertices(TriMesh* tri) @local => @pool()
 		for (sz k = 0; k < 3; k++)
 		{
 			Vec3d nv = has_normals
-				? kmath::vec3d_safe_norm(kmath::vec3f_to_d(tri.normals[vids[k]]))
+				? kmath::vec3d_safe_norm(kmath::vec3f_to_d(tri.normals[(sz)vids[k]]))
 				: n_face;
 			if (nv.dot(nv) <= 0.5) nv = n_face;
 			bool neg = nv.cross(t_dir).dot(b_dir) < 0.0;
@@ -3428,11 +3428,11 @@ fn void split_mirrored_uv_vertices(TriMesh* tri) @local => @pool()
 		if (dup[vi] == uint::max)
 		{
 			dup[vi] = (uint)tri.positions.len();
-			tri.positions.push(tri.positions[vi]);
-			if (has_normals) tri.normals.push(tri.normals[vi]);
-			if (has_colors) tri.colors.push(tri.colors[vi]);
-			if (has_skin) tri.skin.push(tri.skin[vi]);
-			tri.uvs.push(tri.uvs[vi]);
+			tri.positions.push(tri.positions[(sz)vi]);
+			if (has_normals) tri.normals.push(tri.normals[(sz)vi]);
+			if (has_colors) tri.colors.push(tri.colors[(sz)vi]);
+			if (has_skin) tri.skin.push(tri.skin[(sz)vi]);
+			tri.uvs.push(tri.uvs[(sz)vi]);
 		}
 		tri.indices[c] = dup[vi];
 	}
@@ -3492,16 +3492,16 @@ fn void compute_tangents(TriMesh* tri) => @pool()
 		uint i2 = tri.indices[ti + 2];
 		if ((sz)i0 >= vert_count || (sz)i1 >= vert_count || (sz)i2 >= vert_count) continue;
 
-		Vec3d p0 = kmath::vec3f_to_d(tri.positions[i0]);
-		Vec3d p1 = kmath::vec3f_to_d(tri.positions[i1]);
-		Vec3d p2 = kmath::vec3f_to_d(tri.positions[i2]);
+		Vec3d p0 = kmath::vec3f_to_d(tri.positions[(sz)i0]);
+		Vec3d p1 = kmath::vec3f_to_d(tri.positions[(sz)i1]);
+		Vec3d p2 = kmath::vec3f_to_d(tri.positions[(sz)i2]);
 
 		Vec3d dp1 = p1 - p0;
 		Vec3d dp2 = p2 - p0;
 
-		Vec2f uv0 = tri.uvs[i0];
-		Vec2f uv1 = tri.uvs[i1];
-		Vec2f uv2 = tri.uvs[i2];
+		Vec2f uv0 = tri.uvs[(sz)i0];
+		Vec2f uv1 = tri.uvs[(sz)i1];
+		Vec2f uv2 = tri.uvs[(sz)i2];
 
 		double du1 = (double)uv1.x - (double)uv0.x;
 		double dv1 = (double)uv1.y - (double)uv0.y;
@@ -3537,7 +3537,7 @@ fn void compute_tangents(TriMesh* tri) => @pool()
 			uint vi = vids[k];
 
 			Vec3d nv = has_normals
-				? kmath::vec3d_safe_norm(kmath::vec3f_to_d(tri.normals[vi]))
+				? kmath::vec3d_safe_norm(kmath::vec3f_to_d(tri.normals[(sz)vi]))
 				: n_face;
 			if (nv.dot(nv) <= 0.5) nv = n_face;
 

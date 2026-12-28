@@ -352,14 +352,14 @@ fn void compute_feather_weights(
 		DistHeapNode cur = heap_pop_dist(&heap);
 		if (cur.dist > dist[cur.vert]) continue;
 
-		Vec3d vp = m.verts[cur.vert];
+		Vec3d vp = m.verts[(sz)cur.vert];
 		sz start = adj.adj_off[cur.vert];
 		sz end = adj.adj_off[cur.vert + 1];
 		for (sz j = start; j < end; j++)
 		{
 			uint nb = adj.adj[j];
 			if (is_sel_vert[nb]) continue;
-			double nd = cur.dist + (m.verts[nb] - vp).length();
+			double nd = cur.dist + (m.verts[(sz)nb] - vp).length();
 			if (nd < feather && nd < dist[nb])
 			{
 				dist[nb] = nd;
@@ -457,8 +457,8 @@ fn AxisSliceProfile measure_axis_slices(
 		if (loop.len < 2) continue;
 		for (sz i = 0; i < loop.len; i++)
 		{
-			Vec3d va = m.verts[loop[i]];
-			Vec3d vb = m.verts[loop[(i + 1) % loop.len]];
+			Vec3d va = m.verts[(sz)loop[i]];
+			Vec3d vb = m.verts[(sz)loop[(i + 1) % loop.len]];
 			double ta = (sil_axis_get(va, axis) - a_min) / span_a;
 			double tb = (sil_axis_get(vb, axis) - a_min) / span_a;
 			if (math::abs(tb - ta) <= 1e-9) continue;
@@ -718,7 +718,7 @@ fn PolyMesh? op_silhouette(
 		foreach (vi : out.face_indices(fi))
 		{
 			is_sel_vert[vi] = true;
-			reg_box.expand(out.verts[vi]);
+			reg_box.expand(out.verts[(sz)vi]);
 		}
 	}
 	if (!reg_box.valid) return INVALID_SILHOUETTE_ARGS~;
@@ -1053,8 +1053,8 @@ fn void measure_limb_target_spans(
 
 		for (sz i = 0; i < loop.len; i++)
 		{
-			Vec3d va = m.verts[loop[i]];
-			Vec3d vb = m.verts[loop[(i + 1) % loop.len]];
+			Vec3d va = m.verts[(sz)loop[i]];
+			Vec3d vb = m.verts[(sz)loop[(i + 1) % loop.len]];
 			double ta = (va.dot(c.d_limb) - c.s_min) / c.span;
 			double tb = (vb.dot(c.d_limb) - c.s_min) / c.span;
 			if (math::abs(tb - ta) <= 1e-9) continue;
@@ -1415,7 +1415,7 @@ fn PolyMesh? op_ffd(
 		foreach (vi : loop)
 		{
 			is_sel_vert[vi] = true;
-			box.expand(out.verts[vi]);
+			box.expand(out.verts[(sz)vi]);
 		}
 	}
 	if (!box.valid) return INVALID_SILHOUETTE_ARGS~;

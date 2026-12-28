@@ -468,8 +468,8 @@ fn Vec3d directed_edge_in_face(PolyMesh* m, sz face_idx, uint a, uint b) @local
 	{
 		uint u = loop[i];
 		uint v = loop[(i + 1) % loop.len];
-		if (u == a && v == b) return m.verts[b] - m.verts[a];
-		if (u == b && v == a) return m.verts[a] - m.verts[b];
+		if (u == a && v == b) return m.verts[(sz)b] - m.verts[(sz)a];
+		if (u == b && v == a) return m.verts[(sz)a] - m.verts[(sz)b];
 	}
 	return { 0, 0, 0 };
 }
@@ -548,11 +548,11 @@ fn bool edge_matches_selector(PolyMesh* m, UndirectedEdge e, Vec3d[] fnormals, E
 		case ALL:
 			return true;
 		case VERTICAL:
-			Vec3d d = m.verts[e.b] - m.verts[e.a];
+			Vec3d d = m.verts[(sz)e.b] - m.verts[(sz)e.a];
 			double len = math::sqrt(d.dot(d));
 			return len > 1e-15 && (math::abs(d.y) / len) > EDGE_VERTICAL_THRESH;
 		case HORIZONTAL:
-			Vec3d d = m.verts[e.b] - m.verts[e.a];
+			Vec3d d = m.verts[(sz)e.b] - m.verts[(sz)e.a];
 			double len = math::sqrt(d.dot(d));
 			return len > 1e-15 && (math::abs(d.y) / len) < EDGE_HORIZONTAL_THRESH;
 		case TOP_RIM:
@@ -708,7 +708,7 @@ fn Vec3d face_centroid(PolyMesh* m, sz face_idx)
 	uint[] loop = m.face_indices(face_idx);
 	if (loop.len == 0) return { 0, 0, 0 };
 	Vec3d sum = { 0, 0, 0 };
-	foreach (vi : loop) sum += m.verts[vi];
+	foreach (vi : loop) sum += m.verts[(sz)vi];
 	return sum / (double)loop.len;
 }
 
@@ -1203,7 +1203,7 @@ fn Aabb3d region_aabb(PolyMesh* m, FaceSelector sel) => @pool()
 	foreach (fi : matched)
 	{
 		uint[] loop = m.face_indices(fi);
-		foreach (vi : loop) box.expand(m.verts[vi]);
+		foreach (vi : loop) box.expand(m.verts[(sz)vi]);
 	}
 	return box;
 }
@@ -1238,11 +1238,11 @@ fn Vec3d? region_surface_centroid(PolyMesh* m, FaceSelector sel) => @pool()
 		Vec3d fn_d = m.face_normal(fi);
 		if (fn_d.dot(fn_d) <= 0.5) continue;
 
-		Vec3d origin = m.verts[loop[0]];
+		Vec3d origin = m.verts[(sz)loop[0]];
 		for (sz k = 1; k + 1 < loop.len; k++)
 		{
-			Vec3d p1 = m.verts[loop[k]];
-			Vec3d p2 = m.verts[loop[k + 1]];
+			Vec3d p1 = m.verts[(sz)loop[k]];
+			Vec3d p2 = m.verts[(sz)loop[k + 1]];
 			Vec3d cross_v = (p1 - origin).cross(p2 - origin);
 			double tri_area = 0.5 * cross_v.dot(fn_d);
 			Vec3d tri_c = (origin + p1 + p2) * (1.0 / 3.0);

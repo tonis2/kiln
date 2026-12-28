@@ -454,7 +454,7 @@ fn void topo_compute_inset_corners(
 	Vec3d centroid = face_centroid(m, fi);
 
 	Vec3d[] pts = alloc::new_array(tmem, Vec3d, k);
-	for (sz i = 0; i < k; i++) pts[i] = m.verts[loop[i]];
+	for (sz i = 0; i < k; i++) pts[i] = m.verts[(sz)loop[i]];
 
 	Vec3d[] edge_dir = alloc::new_array(tmem, Vec3d, k);
 	Vec3d[] edge_in = alloc::new_array(tmem, Vec3d, k);
@@ -1242,7 +1242,7 @@ fn uint topo_get_cut_vert(
 	double d_hi = sd[hi];
 	double denom = d_lo - d_hi;
 	double t = math::abs(denom) > 1e-24 ? math::clamp(d_lo / denom, 0.0, 1.0) : 0.5;
-	Vec3d p = m.verts[lo] + (m.verts[hi] - m.verts[lo]) * t;
+	Vec3d p = m.verts[(sz)lo] + (m.verts[(sz)hi] - m.verts[(sz)lo]) * t;
 	// Project strictly onto the cut plane to eliminate interpolation drift.
 	p -= cut_n * (p.dot(cut_n) - cut_d);
 
@@ -1701,7 +1701,7 @@ fn PolyMesh? op_bisect(
 	List {uint} out_vert_comp;
 	if (comp_count > 1)
 	{
-		comp_bounds = alloc::new_array(tmem, Aabb3d, comp_count);
+		comp_bounds = alloc::new_array(tmem, Aabb3d, (sz)comp_count);
 		for (sz vi = 0; vi < vert_count; vi++)
 		{
 			comp_bounds[in_vert_comp[vi]].expand(m.verts[vi]);
@@ -1766,7 +1766,7 @@ fn PolyMesh? op_bisect(
 				int mapped = orig_map[cur];
 				if (mapped < 0)
 				{
-					Vec3d p = m.verts[cur];
+					Vec3d p = m.verts[(sz)cur];
 					if (s_cur == 0) p -= cut_n * sd[cur];
 					mapped = (int)out.add_vert(p);
 					if (comp_count > 1) out_vert_comp.push(in_vert_comp[cur]);

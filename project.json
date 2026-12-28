@@ -14,6 +14,27 @@
 			"type": "executable",
 			"opt": "O1",
 			"sources": ["src/**"]
+		},
+		"kiln_wasm": {
+			"type": "executable",
+			"target": "wasm32",
+			"opt": "O2",
+			"debug-info": "none",
+			"link-libc": false,
+			"no-entry": true,
+			"reloc": "none",
+			"strip-unused": true,
+			"link-args": ["-z", "stack-size=2097152"],
+			"dependencies-override": ["gltf", "image", "collision", "rig"],
+			"sources": [
+				"src/math/**",
+				"src/mesh/**",
+				"src/lang/**",
+				"src/tex/**",
+				"src/io/**",
+				"src/preview/**",
+				"src/wasm/**"
+			]
 		}
 	},
 	"output": "./build"

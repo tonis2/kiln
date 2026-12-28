@@ -236,7 +236,7 @@ fn uint icosphere_midpoint(PolyMesh* out, HashMap {ulong, uint}* cache, uint a, 
 	ulong key = undirected_edge_key(a, b);
 	if (try cached = (*cache)[key]) return cached;
 
-	Vec3d mid = (out.verts[a] + out.verts[b]) * 0.5;
+	Vec3d mid = (out.verts[(sz)a] + out.verts[(sz)b]) * 0.5;
 	uint idx = out.add_vert(kmath::vec3d_safe_norm(mid) * r);
 	(*cache)[key] = idx;
 	return idx;

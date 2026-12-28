@@ -13,10 +13,6 @@ import std::math;
 import image;
 import image::png;
 import image::jpeg;
-import ktx::basis;
-import ktx::codec;
-import ktx::container;
-import ktx::util;
 
 <* Image decoding and metadata lookup failures. *>
 excuse IMG_UNSUPPORTED_FORMAT, IMG_DECODE_FAILED, IMG_EMPTY, IMG_LAYER_OUT_OF_RANGE, IMG_KV_NOT_FOUND;
@@ -85,41 +81,6 @@ fn void FolderPbrMaps.free(&self)
 	if (self.height.len > 0) alloc::free(self.allocator, self.height);
 	if (self.emissive.len > 0) alloc::free(self.allocator, self.emissive);
 	*self = {};
-}
-
-<*
- Return true if `raw` begins with the 12-byte KTX2 file identifier.
-
- @param [in] raw : "Encoded file bytes"
-
- @return "True when `raw` is a KTX2 container"
-*>
-fn bool is_ktx2_bytes(char[] raw) @inline
-{
-	return raw.len >= container::HEADER_SIZE && raw[:12] == container::IDENTIFIER[..];
-}
-
-<*
- Return true when `raw` is a single-layer 2D KTX2 file eligible for glTF `KHR_texture_basisu` passthrough.
-
- @param [in] raw : "Encoded file bytes"
-
- @return "True for a valid 2D single-layer BasisLZ/UASTC KTX2 image"
-*>
-fn bool is_passthrough_ktx2(char[] raw)
-{
-	if (!is_ktx2_bytes(raw)) return false;
-	// glTF `KHR_texture_basisu` requires vkFormat == 0 (ETC1S or UASTC), non-array 2D (depth 0, layers 0), 1 face.
-	uint vk_fmt = util::rd32(raw, 12);
-	uint depth = util::rd32(raw, 28);
-	uint layers = util::rd32(raw, 32);
-	uint faces = util::rd32(raw, 36);
-	if (vk_fmt != 0 || depth != 0 || layers != 0 || faces != 1) return false;
-	if (try bi = basis::info(raw))
-	{
-		return bi.width > 0 && bi.height > 0;
-	}
-	return false;
 }
 
 <*
@@ -340,115 +301,6 @@ fn float[]? decode_height_image_f32(char[] raw, uint* width_out, uint* height_ou
 	return out;
 }
 
-fn TexImage? decode_ktx2_tex_image(char[] raw, uint layer, Allocator allocator) @local
-{
-	uint vk_fmt = util::rd32(raw, 12);
-	uint w = 0;
-	uint h = 0;
-	char[] rgba;
-
-	if (vk_fmt == 0)
-	{
-		basis::Info? bi = basis::info(raw);
-		if (catch bi) return IMG_DECODE_FAILED~;
-		uint total_layers = math::max(bi.layers, 1u);
-		if (layer >= total_layers) return IMG_LAYER_OUT_OF_RANGE~;
-
-		// `basis::transcode` opens its own `@pool()`, so allocate directly on `allocator`.
-		basis::Transcoded? tr = basis::transcode(allocator, raw, 0, layer, 0, basis::TF_RGBA32, 4);
-		if (catch tr) return IMG_DECODE_FAILED~;
-		w = tr.width;
-		h = tr.height;
-		rgba = tr.data;
-	}
-	else
-	{
-		@pool()
-		{
-			container::Texture? tex = container::read(tmem, raw);
-			if (catch tex) return IMG_DECODE_FAILED~;
-			if (layer >= tex.layers()) return IMG_LAYER_OUT_OF_RANGE~;
-
-			char[]? img_bytes = tex.image(0, layer, 0);
-			if (catch img_bytes) return IMG_DECODE_FAILED~;
-
-			w = tex.level_width(0);
-			h = tex.level_height(0);
-			char[]? dec = codec::decode_image(allocator, tex.vk_format, img_bytes, w, h);
-			if (catch dec) return IMG_DECODE_FAILED~;
-			rgba = dec;
-		};
-	}
-
-	if (w == 0 || h == 0 || rgba.len < (sz)w * (sz)h * 4)
-	{
-		if (rgba.len > 0) alloc::free(allocator, rgba);
-		return IMG_EMPTY~;
-	}
-
-	char[] raw_copy;
-	if (layer == 0 && is_passthrough_ktx2(raw))
-	{
-		raw_copy = alloc::new_array(allocator, char, raw.len);
-		raw_copy[..] = raw[..];
-	}
-
-	return {
-		.allocator = allocator,
-		.width = w,
-		.height = h,
-		.rgba = rgba,
-		.raw_ktx2 = raw_copy,
-	};
-}
-
-<*
- Read a UTF-8 text metadata entry from a KTX2 key-value data section without decoding levels.
-
- Works uniformly for BasisLZ, Zstd, Zlib, and uncompressed KTX2 files. Trailing NUL bytes
- are stripped from the returned string.
-
- @param [in] raw : "KTX2 file bytes"
- @param key : "Exact metadata key (e.g. `three.layers`)"
- @param [&inout] allocator : "Owner allocator for returned string"
-
- @return "Owned copy of the metadata value"
- @return? IMG_KV_NOT_FOUND
-*>
-fn String? read_ktx2_kv_string(char[] raw, String key, Allocator allocator)
-{
-	if (!is_ktx2_bytes(raw)) return IMG_KV_NOT_FOUND~;
-	uint kvd_off = util::rd32(raw, 56);
-	uint kvd_len = util::rd32(raw, 60);
-	if (kvd_len == 0 || (ulong)kvd_off + (ulong)kvd_len > (ulong)raw.len) return IMG_KV_NOT_FOUND~;
-
-	char[] kvd = raw[(sz)kvd_off : (sz)kvd_len];
-	sz p = 0;
-	while (p + 4 <= kvd.len)
-	{
-		uint pair_len = util::rd32(kvd, p);
-		p += 4;
-		if (pair_len == 0 || (ulong)p + (ulong)pair_len > (ulong)kvd.len) break;
-
-		char[] pair = kvd[p : (sz)pair_len];
-		sz nul = 0;
-		while (nul < pair.len && pair[nul] != 0) nul++;
-		if (nul < pair.len)
-		{
-			String cur_key = (String)pair[:nul];
-			if (cur_key == key)
-			{
-				char[] val = pair[nul + 1..];
-				while (val.len > 0 && val[val.len - 1] == 0) val = val[:val.len - 1];
-				return ((String)val).copy(allocator);
-			}
-		}
-
-		p += (sz)pair_len + util::pad_len(4, (sz)pair_len);
-	}
-	return IMG_KV_NOT_FOUND~;
-}
-
 fn TexChannel? parse_channel_spec(String lhs) @local
 {
 	switch (lhs)
@@ -615,24 +467,193 @@ fn String find_folder_map(String dir, String[] stems, Allocator allocator) @loca
 *>
 fn FolderPbrMaps discover_folder_pbr_maps(String dir, Allocator allocator)
 {
-	String[5] albedo_stems   = { "basecolor", "base_color", "albedo", "color", "diffuse" };
-	String[3] normal_stems   = { "normal", "normal_gl", "nrm" };
-	String[4] orm_stems      = { "orm", "ORM", "metallicroughness", "occlusionroughnessmetallic" };
-	String[2] rough_stems    = { "roughness", "rough" };
-	String[3] metal_stems    = { "metallic", "metal", "metalness" };
-	String[3] ao_stems       = { "ao", "occlusion", "ambient_occlusion" };
-	String[3] height_stems   = { "height", "displacement", "disp" };
-	String[2] emissive_stems = { "emissive", "emission" };
+	$if env::WASM:
+		return { .allocator = allocator };
+	$else
+		String[5] albedo_stems   = { "basecolor", "base_color", "albedo", "color", "diffuse" };
+		String[3] normal_stems   = { "normal", "normal_gl", "nrm" };
+		String[4] orm_stems      = { "orm", "ORM", "metallicroughness", "occlusionroughnessmetallic" };
+		String[2] rough_stems    = { "roughness", "rough" };
+		String[3] metal_stems    = { "metallic", "metal", "metalness" };
+		String[3] ao_stems       = { "ao", "occlusion", "ambient_occlusion" };
+		String[3] height_stems   = { "height", "displacement", "disp" };
+		String[2] emissive_stems = { "emissive", "emission" };
+
+		return {
+			.allocator = allocator,
+			.albedo = find_folder_map(dir, albedo_stems[..], allocator),
+			.normal = find_folder_map(dir, normal_stems[..], allocator),
+			.orm = find_folder_map(dir, orm_stems[..], allocator),
+			.rough = find_folder_map(dir, rough_stems[..], allocator),
+			.metal = find_folder_map(dir, metal_stems[..], allocator),
+			.ao = find_folder_map(dir, ao_stems[..], allocator),
+			.height = find_folder_map(dir, height_stems[..], allocator),
+			.emissive = find_folder_map(dir, emissive_stems[..], allocator),
+		};
+	$endif
+}
+
+module kiln::tex @feat(!WASM);
+
+import std::math;
+import ktx::basis;
+import ktx::codec;
+import ktx::container;
+import ktx::util;
+
+<*
+ Return true if `raw` begins with the 12-byte KTX2 file identifier.
+
+ @param [in] raw : "Encoded file bytes"
+
+ @return "True when `raw` is a KTX2 container"
+*>
+fn bool is_ktx2_bytes(char[] raw) @inline
+{
+	return raw.len >= container::HEADER_SIZE && raw[:12] == container::IDENTIFIER[..];
+}
+
+<*
+ Return true when `raw` is a single-layer 2D KTX2 file eligible for glTF `KHR_texture_basisu` passthrough.
+
+ @param [in] raw : "Encoded file bytes"
+
+ @return "True for a valid 2D single-layer BasisLZ/UASTC KTX2 image"
+*>
+fn bool is_passthrough_ktx2(char[] raw)
+{
+	if (!is_ktx2_bytes(raw)) return false;
+	// glTF `KHR_texture_basisu` requires vkFormat == 0 (ETC1S or UASTC), non-array 2D (depth 0, layers 0), 1 face.
+	uint vk_fmt = util::rd32(raw, 12);
+	uint depth = util::rd32(raw, 28);
+	uint layers = util::rd32(raw, 32);
+	uint faces = util::rd32(raw, 36);
+	if (vk_fmt != 0 || depth != 0 || layers != 0 || faces != 1) return false;
+	if (try bi = basis::info(raw))
+	{
+		return bi.width > 0 && bi.height > 0;
+	}
+	return false;
+}
+
+fn TexImage? decode_ktx2_tex_image(char[] raw, uint layer, Allocator allocator) @private
+{
+	uint vk_fmt = util::rd32(raw, 12);
+	uint w = 0;
+	uint h = 0;
+	char[] rgba;
+
+	if (vk_fmt == 0)
+	{
+		basis::Info? bi = basis::info(raw);
+		if (catch bi) return IMG_DECODE_FAILED~;
+		uint total_layers = math::max(bi.layers, 1u);
+		if (layer >= total_layers) return IMG_LAYER_OUT_OF_RANGE~;
+
+		// `basis::transcode` opens its own `@pool()`, so allocate directly on `allocator`.
+		basis::Transcoded? tr = basis::transcode(allocator, raw, 0, layer, 0, basis::TF_RGBA32, 4);
+		if (catch tr) return IMG_DECODE_FAILED~;
+		w = tr.width;
+		h = tr.height;
+		rgba = tr.data;
+	}
+	else
+	{
+		@pool()
+		{
+			container::Texture? tex = container::read(tmem, raw);
+			if (catch tex) return IMG_DECODE_FAILED~;
+			if (layer >= tex.layers()) return IMG_LAYER_OUT_OF_RANGE~;
+
+			char[]? img_bytes = tex.image(0, layer, 0);
+			if (catch img_bytes) return IMG_DECODE_FAILED~;
+
+			w = tex.level_width(0);
+			h = tex.level_height(0);
+			char[]? dec = codec::decode_image(allocator, tex.vk_format, img_bytes, w, h);
+			if (catch dec) return IMG_DECODE_FAILED~;
+			rgba = dec;
+		};
+	}
+
+	if (w == 0 || h == 0 || rgba.len < (sz)w * (sz)h * 4)
+	{
+		if (rgba.len > 0) alloc::free(allocator, rgba);
+		return IMG_EMPTY~;
+	}
+
+	char[] raw_copy;
+	if (layer == 0 && is_passthrough_ktx2(raw))
+	{
+		raw_copy = alloc::new_array(allocator, char, raw.len);
+		raw_copy[..] = raw[..];
+	}
 
 	return {
 		.allocator = allocator,
-		.albedo = find_folder_map(dir, albedo_stems[..], allocator),
-		.normal = find_folder_map(dir, normal_stems[..], allocator),
-		.orm = find_folder_map(dir, orm_stems[..], allocator),
-		.rough = find_folder_map(dir, rough_stems[..], allocator),
-		.metal = find_folder_map(dir, metal_stems[..], allocator),
-		.ao = find_folder_map(dir, ao_stems[..], allocator),
-		.height = find_folder_map(dir, height_stems[..], allocator),
-		.emissive = find_folder_map(dir, emissive_stems[..], allocator),
+		.width = w,
+		.height = h,
+		.rgba = rgba,
+		.raw_ktx2 = raw_copy,
 	};
 }
+
+<*
+ Read a UTF-8 text metadata entry from a KTX2 key-value data section without decoding levels.
+
+ Works uniformly for BasisLZ, Zstd, Zlib, and uncompressed KTX2 files. Trailing NUL bytes
+ are stripped from the returned string.
+
+ @param [in] raw : "KTX2 file bytes"
+ @param key : "Exact metadata key (e.g. `three.layers`)"
+ @param [&inout] allocator : "Owner allocator for returned string"
+
+ @return "Owned copy of the metadata value"
+ @return? IMG_KV_NOT_FOUND
+*>
+fn String? read_ktx2_kv_string(char[] raw, String key, Allocator allocator)
+{
+	if (!is_ktx2_bytes(raw)) return IMG_KV_NOT_FOUND~;
+	uint kvd_off = util::rd32(raw, 56);
+	uint kvd_len = util::rd32(raw, 60);
+	if (kvd_len == 0 || (ulong)kvd_off + (ulong)kvd_len > (ulong)raw.len) return IMG_KV_NOT_FOUND~;
+
+	char[] kvd = raw[(sz)kvd_off : (sz)kvd_len];
+	sz p = 0;
+	while (p + 4 <= kvd.len)
+	{
+		uint pair_len = util::rd32(kvd, p);
+		p += 4;
+		if (pair_len == 0 || (ulong)p + (ulong)pair_len > (ulong)kvd.len) break;
+
+		char[] pair = kvd[p : (sz)pair_len];
+		sz nul = 0;
+		while (nul < pair.len && pair[nul] != 0) nul++;
+		if (nul < pair.len)
+		{
+			String cur_key = (String)pair[:nul];
+			if (cur_key == key)
+			{
+				char[] val = pair[nul + 1..];
+				while (val.len > 0 && val[val.len - 1] == 0) val = val[:val.len - 1];
+				return ((String)val).copy(allocator);
+			}
+		}
+
+		p += (sz)pair_len + util::pad_len(4, (sz)pair_len);
+	}
+	return IMG_KV_NOT_FOUND~;
+}
+
+module kiln::tex @feat(WASM);
+
+<* WASM stub: KTX2 decoding is disabled on freestanding WebAssembly. *>
+fn bool is_ktx2_bytes(char[] raw) @inline => false;
+
+<* WASM stub: KTX2 decoding is disabled on freestanding WebAssembly. *>
+fn bool is_passthrough_ktx2(char[] raw) => false;
+
+fn TexImage? decode_ktx2_tex_image(char[] raw, uint layer, Allocator allocator) @private => IMG_UNSUPPORTED_FORMAT~;
+
+<* WASM stub: KTX2 metadata parsing is disabled on freestanding WebAssembly. *>
+fn String? read_ktx2_kv_string(char[] raw, String key, Allocator allocator) => IMG_KV_NOT_FOUND~;

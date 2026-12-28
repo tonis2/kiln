@@ -160,7 +160,7 @@ fn bool copl_face_on_plane(PolyMesh* m, sz fi, Vec3d plane_n, Vec3d plane_origin
 	uint[] loop = m.face_indices(fi);
 	foreach (vi : loop)
 	{
-		if (math::abs(plane_n.dot(m.verts[vi] - plane_origin)) > tol) return false;
+		if (math::abs(plane_n.dot(m.verts[(sz)vi] - plane_origin)) > tol) return false;
 	}
 	return true;
 }
@@ -184,8 +184,8 @@ fn void copl_simplify_open_chain(
 		sz hi = seg.count;
 		if (hi - lo < 2) continue;
 
-		Vec3d pa = m.verts[chain[lo]];
-		Vec3d pb = m.verts[chain[hi]];
+		Vec3d pa = m.verts[(sz)chain[lo]];
+		Vec3d pb = m.verts[(sz)chain[hi]];
 		Vec3d ab = pb - pa;
 		double seg_len = ab.length();
 
@@ -206,7 +206,7 @@ fn void copl_simplify_open_chain(
 
 		for (sz k = lo + 1; k < hi; k++)
 		{
-			Vec3d d = m.verts[chain[k]] - pa;
+			Vec3d d = m.verts[(sz)chain[k]] - pa;
 			double t = d.dot(dir);
 			if (t <= prev_t || t >= seg_len)
 			{
@@ -225,7 +225,7 @@ fn void copl_simplify_open_chain(
 			}
 			else if (t > seg_len)
 			{
-				dist = (m.verts[chain[k]] - pb).length();
+				dist = (m.verts[(sz)chain[k]] - pb).length();
 			}
 			else
 			{
@@ -284,14 +284,14 @@ fn void copl_ensure_min_cycle_verts(PolyMesh* m, uint[] cycle, sz a_idx, sz b_id
 	}
 	if (kept >= 3) return;
 
-	Vec3d pa = m.verts[cycle[a_idx]];
-	Vec3d pb = m.verts[cycle[b_idx]];
+	Vec3d pa = m.verts[(sz)cycle[a_idx]];
+	Vec3d pb = m.verts[(sz)cycle[b_idx]];
 	sz best = cycle.len;
 	double best_d = -1.0;
 	for (sz i = 0; i < cycle.len; i++)
 	{
 		if (!drop_vert[cycle[i]]) continue;
-		double d = copl_point_seg_dist_sq_3d(m.verts[cycle[i]], pa, pb);
+		double d = copl_point_seg_dist_sq_3d(m.verts[(sz)cycle[i]], pa, pb);
 		if (d > best_d)
 		{
 			best_d = d;
@@ -390,12 +390,12 @@ fn void copl_mark_collinear_verts(
 			// Teardrop loop anchored at one vertex: split at the farthest vertex from the anchor.
 			sz n_ring = chain.len() - 1;
 			if (n_ring <= 3) continue;
-			Vec3d p0 = m.verts[chain[0]];
+			Vec3d p0 = m.verts[(sz)chain[0]];
 			sz far = 1;
 			double best_d = -1.0;
 			for (sz i = 1; i < n_ring; i++)
 			{
-				double d = (m.verts[chain[i]] - p0).length_sq();
+				double d = (m.verts[(sz)chain[i]] - p0).length_sq();
 				if (d > best_d)
 				{
 					best_d = d;
@@ -443,10 +443,10 @@ fn void copl_mark_collinear_verts(
 		// Two-step diameter heuristic always lands on true non-collinear corners.
 		sz i1 = 0;
 		double best1 = -1.0;
-		Vec3d p0 = m.verts[chain[0]];
+		Vec3d p0 = m.verts[(sz)chain[0]];
 		for (sz i = 1; i < m_len; i++)
 		{
-			double d = (m.verts[chain[i]] - p0).length_sq();
+			double d = (m.verts[(sz)chain[i]] - p0).length_sq();
 			if (d > best1)
 			{
 				best1 = d;
@@ -456,10 +456,10 @@ fn void copl_mark_collinear_verts(
 
 		sz i0 = i1;
 		double best0 = -1.0;
-		Vec3d p1 = m.verts[chain[i1]];
+		Vec3d p1 = m.verts[(sz)chain[i1]];
 		for (sz i = 0; i < m_len; i++)
 		{
-			double d = (m.verts[chain[i]] - p1).length_sq();
+			double d = (m.verts[(sz)chain[i]] - p1).length_sq();
 			if (d > best0)
 			{
 				best0 = d;
@@ -1052,9 +1052,9 @@ fn void copl_delaunay_flip(uint[3][] tris, CoplPt2[] outer_ring, CoplPt2[][] hol
 		ulong cd_key = undirected_edge_key(c, d);
 		if ((edge_use[cd_key] ?? 0) > 0) continue;
 
-		if (kmath::orient2d(lpos[c], lpos[a], lpos[d]) <= COPL_EAR_MIN_AREA2) continue;
-		if (kmath::orient2d(lpos[d], lpos[b], lpos[c]) <= COPL_EAR_MIN_AREA2) continue;
-		if (kmath::incircle2d(lpos[a], lpos[b], lpos[c], lpos[d]) <= 0.0) continue;
+		if (kmath::orient2d(lpos[(sz)c], lpos[(sz)a], lpos[(sz)d]) <= COPL_EAR_MIN_AREA2) continue;
+		if (kmath::orient2d(lpos[(sz)d], lpos[(sz)b], lpos[(sz)c]) <= COPL_EAR_MIN_AREA2) continue;
+		if (kmath::incircle2d(lpos[(sz)a], lpos[(sz)b], lpos[(sz)c], lpos[(sz)d]) <= 0.0) continue;
 
 		int adj_bc = adj[t][(e + 1) % 3];
 		int adj_ca = adj[t][(e + 2) % 3];
@@ -1081,7 +1081,7 @@ fn void copl_delaunay_flip(uint[3][] tris, CoplPt2[] outer_ring, CoplPt2[][] hol
 
 	for (sz t = 0; t < n_tris; t++)
 	{
-		tris[t] = { lglobal[tv[t][0]], lglobal[tv[t][1]], lglobal[tv[t][2]] };
+		tris[t] = { lglobal[(sz)tv[t][0]], lglobal[(sz)tv[t][1]], lglobal[(sz)tv[t][2]] };
 	}
 }
 
@@ -1185,7 +1185,7 @@ fn sz copl_find_convex_fan_apex(PolyMesh* m, uint[] loop, Vec2d[] pts, double ar
 	{
 		double fan_area2 = 0.0;
 		Vec2d p0 = pts[apex];
-		Vec3d v0 = m.verts[loop[apex]];
+		Vec3d v0 = m.verts[(sz)loop[apex]];
 
 		for (sz k = 1; k + 1 < n; k++)
 		{
@@ -1193,8 +1193,8 @@ fn sz copl_find_convex_fan_apex(PolyMesh* m, uint[] loop, Vec2d[] pts, double ar
 			sz i2 = (apex + k + 1) % n;
 			double tri2 = kmath::orient2d(p0, pts[i1], pts[i2]);
 			if (tri2 <= COPL_EAR_MIN_AREA2) continue APEX;
-			Vec3d e1 = m.verts[loop[i1]] - v0;
-			Vec3d e2 = m.verts[loop[i2]] - v0;
+			Vec3d e1 = m.verts[(sz)loop[i1]] - v0;
+			Vec3d e2 = m.verts[(sz)loop[i2]] - v0;
 			if (0.5 * e1.cross(e2).length() < MIN_FACE_AREA) continue APEX;
 			fan_area2 += tri2;
 		}
@@ -1269,7 +1269,7 @@ fn bool copl_chain_boundary_loops(
 
 	sz[] he_next = alloc::new_array(tmem, sz, n_he);
 	Vec2d[] lv_pos = alloc::new_array(tmem, Vec2d, n_lv);
-	for (sz i = 0; i < n_lv; i++) lv_pos[i] = copl_project(frame, m.verts[local_verts[i]]);
+	for (sz i = 0; i < n_lv; i++) lv_pos[i] = copl_project(frame, m.verts[(sz)local_verts[i]]);
 
 	for (sz i = 0; i < n_he; i++)
 	{
@@ -1391,11 +1391,11 @@ fn bool copl_verify_region_faces(
 		if (cf.count < 3) return false;
 		uint[] loop = cand_fverts[cf.start:cf.count];
 
-		Vec3d v0 = m.verts[loop[0]];
+		Vec3d v0 = m.verts[(sz)loop[0]];
 		Vec3d area_vec = { 0, 0, 0 };
 		for (sz k = 1; k + 1 < loop.len; k++)
 		{
-			area_vec += (m.verts[loop[k]] - v0).cross(m.verts[loop[k + 1]] - v0);
+			area_vec += (m.verts[(sz)loop[k]] - v0).cross(m.verts[(sz)loop[k + 1]] - v0);
 		}
 		double area = 0.5 * area_vec.length();
 		if (!math::is_finite(area) || area < MIN_FACE_AREA) return false;
@@ -1521,7 +1521,7 @@ fn bool copl_simplify_region(
 			if (drop_vert[vi]) continue;
 			if (filt_verts.len() > lstart && filt_verts[^1] == vi) continue;
 			filt_verts.push(vi);
-			filt_pts.push(copl_project(frame, m.verts[vi]));
+			filt_pts.push(copl_project(frame, m.verts[(sz)vi]));
 		}
 		while (filt_verts.len() > lstart + 1 && filt_verts[^1] == filt_verts[lstart])
 		{
@@ -2056,7 +2056,7 @@ fn void copl_emit_remapped_face(
 	{
 		if (vert_remap[old_v] == uint::max)
 		{
-			vert_remap[old_v] = out.add_vert(m.verts[old_v]);
+			vert_remap[old_v] = out.add_vert(m.verts[(sz)old_v]);
 		}
 		scratch_loop.push(vert_remap[old_v]);
 	}

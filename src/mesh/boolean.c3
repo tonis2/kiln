@@ -236,7 +236,7 @@ fn double csg_min_input_edge(PolyMesh* m) @local
 		uint[] loop = m.face_indices(fi);
 		for (sz k = 0; k < loop.len; k++)
 		{
-			Vec3d d = m.verts[loop[(k + 1) % loop.len]] - m.verts[loop[k]];
+			Vec3d d = m.verts[(sz)loop[(k + 1) % loop.len]] - m.verts[(sz)loop[k]];
 			double len = math::sqrt(d.dot(d));
 			if (len > 1e-12 && len < best) best = len;
 		}
@@ -257,9 +257,9 @@ fn void csg_push_tri(
 	RegionId region_id) @local
 {
 	if (v0 == v1 || v1 == v2 || v2 == v0) return;
-	Vec3d p0 = pool.verts[v0];
-	Vec3d p1 = pool.verts[v1];
-	Vec3d p2 = pool.verts[v2];
+	Vec3d p0 = pool.verts[(sz)v0];
+	Vec3d p1 = pool.verts[(sz)v1];
+	Vec3d p2 = pool.verts[(sz)v2];
 	Vec3d cross = (p1 - p0).cross(p2 - p0);
 	double area2 = math::sqrt(cross.dot(cross));
 	if (area2 <= 1e-18) return;
@@ -439,7 +439,7 @@ fn CsgBvh csg_bvh_build(CsgVertPool* pool, CsgTri[] tris) @local
 	{
 		bvh.order[i] = i;
 		CsgTri t = tris[i];
-		centroids[i] = (pool.verts[t.v[0]] + pool.verts[t.v[1]] + pool.verts[t.v[2]]) * (1.0 / 3.0);
+		centroids[i] = (pool.verts[(sz)t.v[0]] + pool.verts[(sz)t.v[1]] + pool.verts[(sz)t.v[2]]) * (1.0 / 3.0);
 	}
 	csg_bvh_build_node(&bvh, tris, centroids, 0, tris.len, 0);
 	return bvh;
@@ -582,7 +582,7 @@ fn bool CsgEdgeSplits.add(&self, uint a, uint b, uint vid)
 fn double csg_tri_signed_dist(CsgVertPool* pool, CsgTri t, Vec3d p) @local @inline
 {
 	// `orient3d(a, b, c, p) = -dot(cross(b - a, c - a), p - a) = -area2 * signed_dist`.
-	double o = kmath::orient3d(pool.verts[t.v[0]], pool.verts[t.v[1]], pool.verts[t.v[2]], p);
+	double o = kmath::orient3d(pool.verts[(sz)t.v[0]], pool.verts[(sz)t.v[1]], pool.verts[(sz)t.v[2]], p);
 	return -o / t.area2;
 }
 
@@ -647,12 +647,12 @@ fn uint csg_intern_on_edge(CsgVertPool* pool, uint u, uint v, double t) @local @
 	// Order endpoints canonically so adjacent triangles compute bit-identical edge points.
 	if (u < v)
 	{
-		Vec3d pu = pool.verts[u];
-		Vec3d pv = pool.verts[v];
+		Vec3d pu = pool.verts[(sz)u];
+		Vec3d pv = pool.verts[(sz)v];
 		return pool.intern(pu + (pv - pu) * t);
 	}
-	Vec3d pv = pool.verts[v];
-	Vec3d pu = pool.verts[u];
+	Vec3d pv = pool.verts[(sz)v];
+	Vec3d pu = pool.verts[(sz)u];
 	return pool.intern(pv + (pu - pv) * (1.0 - t));
 }
 
@@ -664,11 +664,11 @@ fn void csg_clip_coplanar_onto(
 	CsgTri source,
 	CsgTriAcc* acc_target) @local
 {
-	CsgFrame f = csg_make_frame(pool.verts[target.v[0]], pool.verts[target.v[1]], target.normal);
+	CsgFrame f = csg_make_frame(pool.verts[(sz)target.v[0]], pool.verts[(sz)target.v[1]], target.normal);
 	Vec2d[3] tri2d = {
-		csg_project(f, pool.verts[target.v[0]]),
-		csg_project(f, pool.verts[target.v[1]]),
-		csg_project(f, pool.verts[target.v[2]]),
+		csg_project(f, pool.verts[(sz)target.v[0]]),
+		csg_project(f, pool.verts[(sz)target.v[1]]),
+		csg_project(f, pool.verts[(sz)target.v[2]]),
 	};
 	if (kmath::orient2d(tri2d[0], tri2d[1], tri2d[2]) <= 0.0) return;
 
@@ -677,8 +677,8 @@ fn void csg_clip_coplanar_onto(
 	{
 		uint su = source.v[e];
 		uint sv = source.v[(e + 1) % 3];
-		Vec2d qa = csg_project(f, pool.verts[su]);
-		Vec2d qb = csg_project(f, pool.verts[sv]);
+		Vec2d qa = csg_project(f, pool.verts[(sz)su]);
+		Vec2d qb = csg_project(f, pool.verts[(sz)sv]);
 		double t0 = 0.0;
 		double t1 = 1.0;
 		if (!csg_clip_seg_tri_2d(qa, qb, tri2d, tol, &t0, &t1)) continue;
@@ -701,7 +701,7 @@ fn sz csg_tri_plane_interval(
 	{
 		if (signs[k] == 0 && count < 2)
 		{
-			(*out)[count++] = { .pos = pool.verts[t.v[k]], .vid = t.v[k] };
+			(*out)[count++] = { .pos = pool.verts[(sz)t.v[k]], .vid = t.v[k] };
 		}
 	}
 
@@ -716,8 +716,8 @@ fn sz csg_tri_plane_interval(
 			double d_lo = sds[lo];
 			double d_hi = sds[hi];
 			double frac = math::clamp(d_lo / (d_lo - d_hi), 0.0, 1.0);
-			Vec3d p_lo = pool.verts[t.v[lo]];
-			Vec3d p_hi = pool.verts[t.v[hi]];
+			Vec3d p_lo = pool.verts[(sz)t.v[lo]];
+			Vec3d p_hi = pool.verts[(sz)t.v[hi]];
 			(*out)[count++] = { .pos = p_lo + (p_hi - p_lo) * frac, .vid = uint::max };
 		}
 	}
@@ -751,7 +751,7 @@ fn bool csg_classify_verts_vs_plane(
 		}
 		else
 		{
-			double sd = csg_tri_signed_dist(pool, plane_tri, pool.verts[vid]);
+			double sd = csg_tri_signed_dist(pool, plane_tri, pool.verts[(sz)vid]);
 			(*out_sds)[k] = sd;
 			(*out_signs)[k] = sd > plane_eps ? 1 : (sd < -plane_eps ? -1 : 0);
 		}
@@ -916,7 +916,7 @@ fn bool csg_cleanup_tri_pslg(
 {
 	if (!acc.touched[ti] || acc.seg_head[ti] < 0) return false;
 
-	CsgFrame f = csg_make_frame(pool.verts[t.v[0]], pool.verts[t.v[1]], t.normal);
+	CsgFrame f = csg_make_frame(pool.verts[(sz)t.v[0]], pool.verts[(sz)t.v[1]], t.normal);
 	work_pts.clear();
 	work_segs.clear();
 
@@ -984,8 +984,8 @@ fn bool csg_cleanup_tri_pslg(
 		for (sz i = 0; i < work_segs.len(); i++)
 		{
 			CsgWorkSeg seg = (*work_segs)[i];
-			Vec2d qa = csg_project(f, pool.verts[seg.a]);
-			Vec2d qb = csg_project(f, pool.verts[seg.b]);
+			Vec2d qa = csg_project(f, pool.verts[(sz)seg.a]);
+			Vec2d qb = csg_project(f, pool.verts[(sz)seg.b]);
 			Vec2d ab = qb - qa;
 			double len_sq = ab.dot(ab);
 			if (len_sq <= 1e-24) continue;
@@ -998,7 +998,7 @@ fn bool csg_cleanup_tri_pslg(
 			foreach (w : work_pts)
 			{
 				if (w == seg.a || w == seg.b) continue;
-				Vec2d qw = csg_project(f, pool.verts[w]);
+				Vec2d qw = csg_project(f, pool.verts[(sz)w]);
 				double s = (qw - qa).dot(ab) / len_sq;
 				if (s <= 1e-9 || s >= 1.0 - 1e-9) continue;
 				double perp = math::abs(kmath::orient2d(qa, qb, qw)) / len;
@@ -1030,16 +1030,16 @@ fn bool csg_cleanup_tri_pslg(
 		for (sz i = 0; i < work_segs.len() && !changed; i++)
 		{
 			CsgWorkSeg s1 = (*work_segs)[i];
-			Vec2d a = csg_project(f, pool.verts[s1.a]);
-			Vec2d b = csg_project(f, pool.verts[s1.b]);
+			Vec2d a = csg_project(f, pool.verts[(sz)s1.a]);
+			Vec2d b = csg_project(f, pool.verts[(sz)s1.b]);
 
 			for (sz j = i + 1; j < work_segs.len(); j++)
 			{
 				CsgWorkSeg s2 = (*work_segs)[j];
 				if (s1.a == s2.a || s1.a == s2.b || s1.b == s2.a || s1.b == s2.b) continue;
 
-				Vec2d c = csg_project(f, pool.verts[s2.a]);
-				Vec2d d = csg_project(f, pool.verts[s2.b]);
+				Vec2d c = csg_project(f, pool.verts[(sz)s2.a]);
+				Vec2d d = csg_project(f, pool.verts[(sz)s2.b]);
 
 				double o1 = kmath::orient2d(a, b, c);
 				double o2 = kmath::orient2d(a, b, d);
@@ -1123,15 +1123,15 @@ fn bool csg_record_edge_splits_for_pt(
 
 	bool added = false;
 	bool matched_3d = false;
-	Vec3d pw = pool.verts[wid];
+	Vec3d pw = pool.verts[(sz)wid];
 	for (int e = 0; e < 3; e++)
 	{
 		uint a = t.v[e];
 		uint b = t.v[(e + 1) % 3];
 		if (wid == a || wid == b) continue;
-		double len = (pool.verts[b] - pool.verts[a]).length();
+		double len = (pool.verts[(sz)b] - pool.verts[(sz)a]).length();
 		double tol = math::max(math::max(pool.eps * 1.75, 1e-9 * len), snap_tol);
-		if (csg_point_on_seg_3d(pw, pool.verts[a], pool.verts[b], tol))
+		if (csg_point_on_seg_3d(pw, pool.verts[(sz)a], pool.verts[(sz)b], tol))
 		{
 			matched_3d = true;
 			if (splits.add(a, b, wid)) added = true;
@@ -1180,11 +1180,11 @@ fn bool csg_collect_edge_splits(
 	{
 		if (!acc.touched[ti]) continue;
 		CsgTri t = tris[ti];
-		CsgFrame f = csg_make_frame(pool.verts[t.v[0]], pool.verts[t.v[1]], t.normal);
+		CsgFrame f = csg_make_frame(pool.verts[(sz)t.v[0]], pool.verts[(sz)t.v[1]], t.normal);
 		Vec2d[3] q = {
-			csg_project(f, pool.verts[t.v[0]]),
-			csg_project(f, pool.verts[t.v[1]]),
-			csg_project(f, pool.verts[t.v[2]]),
+			csg_project(f, pool.verts[(sz)t.v[0]]),
+			csg_project(f, pool.verts[(sz)t.v[1]]),
+			csg_project(f, pool.verts[(sz)t.v[2]]),
 		};
 		double[3] edge_len = {
 			math::sqrt((q[1] - q[0]).dot(q[1] - q[0])),
@@ -1278,11 +1278,11 @@ fn void? csg_retriangulate_mesh(
 			continue;
 		}
 
-		CsgFrame f = csg_make_frame(pool.verts[t.v[0]], pool.verts[t.v[1]], t.normal);
+		CsgFrame f = csg_make_frame(pool.verts[(sz)t.v[0]], pool.verts[(sz)t.v[1]], t.normal);
 		Vec2d[3] q = {
-			csg_project(f, pool.verts[t.v[0]]),
-			csg_project(f, pool.verts[t.v[1]]),
-			csg_project(f, pool.verts[t.v[2]]),
+			csg_project(f, pool.verts[(sz)t.v[0]]),
+			csg_project(f, pool.verts[(sz)t.v[1]]),
+			csg_project(f, pool.verts[(sz)t.v[2]]),
 		};
 		if (kmath::orient2d(q[0], q[1], q[2]) <= 0.0)
 		{
@@ -1314,8 +1314,8 @@ fn void? csg_retriangulate_mesh(
 			ulong key = undirected_edge_key(a, b);
 			if (try head = splits.head[key])
 			{
-				Vec3d pa3 = pool.verts[a];
-				Vec3d ab3 = pool.verts[b] - pa3;
+				Vec3d pa3 = pool.verts[(sz)a];
+				Vec3d ab3 = pool.verts[(sz)b] - pa3;
 				double ab_len_sq = ab3.dot(ab3);
 				Vec2d qa = q[e];
 				Vec2d qb = q[(e + 1) % 3];
@@ -1326,7 +1326,7 @@ fn void? csg_retriangulate_mesh(
 				{
 					uint wid = splits.nodes[cur].vid;
 					if (gid_to_local.has_key(wid)) continue;
-					double s = ab_len_sq > 1e-24 ? ((pool.verts[wid] - pa3).dot(ab3) / ab_len_sq) : 0.5;
+					double s = ab_len_sq > 1e-24 ? ((pool.verts[(sz)wid] - pa3).dot(ab3) / ab_len_sq) : 0.5;
 					s = math::clamp(s, 1e-9, 1.0 - 1e-9);
 					Vec2d pos2d = qa + (qb - qa) * s;
 
@@ -1357,7 +1357,7 @@ fn void? csg_retriangulate_mesh(
 		{
 			uint wid = acc.pts[cur].vid;
 			if (gid_to_local.has_key(wid)) continue;
-			Vec2d p2 = csg_project(f, pool.verts[wid]);
+			Vec2d p2 = csg_project(f, pool.verts[(sz)wid]);
 
 			double sd0 = kmath::orient2d(q[0], q[1], p2) / edge_len[0];
 			double sd1 = kmath::orient2d(q[1], q[2], p2) / edge_len[1];
@@ -1447,9 +1447,9 @@ fn bool csg_gwn_inside(CsgVertPool* pool, CsgTri[] tris, Vec3d query) @local
 	double total_omega = 0.0;
 	foreach (t : tris)
 	{
-		Vec3d a = pool.verts[t.v[0]] - query;
-		Vec3d b = pool.verts[t.v[1]] - query;
-		Vec3d c = pool.verts[t.v[2]] - query;
+		Vec3d a = pool.verts[(sz)t.v[0]] - query;
+		Vec3d b = pool.verts[(sz)t.v[1]] - query;
+		Vec3d c = pool.verts[(sz)t.v[2]] - query;
 
 		double la = math::sqrt(a.dot(a));
 		double lb = math::sqrt(b.dot(b));
@@ -1474,7 +1474,7 @@ fn CsgTriClass csg_classify_subtri(
 {
 	if (other_tris.len == 0 || other_bvh.nodes.len() == 0) return OUTSIDE;
 
-	Vec3d c = (pool.verts[st.v[0]] + pool.verts[st.v[1]] + pool.verts[st.v[2]]) * (1.0 / 3.0);
+	Vec3d c = (pool.verts[(sz)st.v[0]] + pool.verts[(sz)st.v[1]] + pool.verts[(sz)st.v[2]]) * (1.0 / 3.0);
 	double scale = math::max(1.0, diag);
 	double copl_tol = math::min(1e-7 * scale, math::max(1e-10, 1e-6 * diag));
 
@@ -1506,9 +1506,9 @@ fn CsgTriClass csg_classify_subtri(
 
 				// Project `c` onto `tb`'s plane and verify containment inside `tb`.
 				Vec3d cp = c - tb.normal * pdist;
-				Vec3d q0 = pool.verts[tb.v[0]];
-				Vec3d q1 = pool.verts[tb.v[1]];
-				Vec3d q2 = pool.verts[tb.v[2]];
+				Vec3d q0 = pool.verts[(sz)tb.v[0]];
+				Vec3d q1 = pool.verts[(sz)tb.v[1]];
+				Vec3d q2 = pool.verts[(sz)tb.v[2]];
 				Vec3d[3] q = { q0, q1, q2 };
 
 				double min_margin = double::max;
@@ -1575,9 +1575,9 @@ fn CsgTriClass csg_classify_subtri(
 				CsgTri tb = other_tris[other_bvh.order[i]];
 				if (!csg_ray_hits_aabb(c, inv_dir, tb.box, ray_pad)) continue;
 
-				Vec3d q0 = pool.verts[tb.v[0]];
-				Vec3d e1 = pool.verts[tb.v[1]] - q0;
-				Vec3d e2 = pool.verts[tb.v[2]] - q0;
+				Vec3d q0 = pool.verts[(sz)tb.v[0]];
+				Vec3d e1 = pool.verts[(sz)tb.v[1]] - q0;
+				Vec3d e2 = pool.verts[(sz)tb.v[2]] - q0;
 				Vec3d pvec = ray_dir.cross(e2);
 				double det = e1.dot(pvec);
 				double det_scale = math::sqrt(e1.dot(e1) * e2.dot(e2));
@@ -1763,7 +1763,7 @@ fn PolyMesh? csg_boolean_attempt(
 		for (int k = 0; k < 3; k++)
 		{
 			uint gid = st.v[k];
-			if (remap[gid] == uint::max) remap[gid] = out.add_vert(pool.verts[gid]);
+			if (remap[gid] == uint::max) remap[gid] = out.add_vert(pool.verts[(sz)gid]);
 			tri[k] = remap[gid];
 		}
 		out.add_face(tri[..], st.mat, st.smooth_mode, st.smooth_angle_deg, st.uv_weight, st.region_id);
@@ -1778,7 +1778,7 @@ fn PolyMesh? csg_boolean_attempt(
 		for (int k = 0; k < 3; k++)
 		{
 			uint gid = st.v[k];
-			if (remap[gid] == uint::max) remap[gid] = out.add_vert(pool.verts[gid]);
+			if (remap[gid] == uint::max) remap[gid] = out.add_vert(pool.verts[(sz)gid]);
 			tri[k] = remap[gid];
 		}
 		RegionId mapped_rid = out.remap_region_from(b, st.region_id);

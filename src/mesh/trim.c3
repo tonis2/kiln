@@ -504,8 +504,8 @@ fn void trim_face_basis(
 		Vec3d best_dir = { 0.0, 0.0, 0.0 };
 		for (sz ci = 0; ci < f.count; ci++)
 		{
-			Vec3d p0 = m.verts[m.face_verts[f.start + ci]];
-			Vec3d p1 = m.verts[m.face_verts[f.start + (ci + 1) % f.count]];
+			Vec3d p0 = m.verts[(sz)m.face_verts[f.start + ci]];
+			Vec3d p1 = m.verts[(sz)m.face_verts[f.start + (ci + 1) % f.count]];
 			Vec3d e = p1 - p0;
 			Vec3d e_tan = e - n * e.dot(n);
 			double len_sq = e_tan.dot(e_tan);
@@ -574,7 +574,7 @@ fn void trim_angle_gap_stats(
 			uint vi = m.face_verts[f.start + ci];
 			if ((sz)vi >= vert_count || vert_stamp[vi] == stamp_id) continue;
 			vert_stamp[vi] = stamp_id;
-			Vec3d d = m.verts[vi] - center;
+			Vec3d d = m.verts[(sz)vi] - center;
 			double rx = d.dot(e_r0);
 			double ry = d.dot(e_r1);
 			if (rx * rx + ry * ry <= 1e-20) continue;
@@ -621,7 +621,7 @@ fn Vec3d trim_faces_aabb_center(PolyMesh* m, sz[] faces) @local
 		Face f = m.faces[fi];
 		for (sz ci = 0; ci < f.count; ci++)
 		{
-			box.expand(m.verts[m.face_verts[f.start + ci]]);
+			box.expand(m.verts[(sz)m.face_verts[f.start + ci]]);
 		}
 	}
 	return box.center();
@@ -792,7 +792,7 @@ fn void trim_push_face_basis(
 	for (sz ci = 0; ci < f.count; ci++)
 	{
 		sz slot = f.start + ci;
-		Vec3d p = m.verts[m.face_verts[slot]];
+		Vec3d p = m.verts[(sz)m.face_verts[slot]];
 		slots.push(slot);
 		lu.push(p.dot(t_u));
 		lv.push(p.dot(t_v));
@@ -814,7 +814,7 @@ fn void trim_push_face_box(
 	for (sz ci = 0; ci < f.count; ci++)
 	{
 		sz slot = f.start + ci;
-		Vec3d p = m.verts[m.face_verts[slot]];
+		Vec3d p = m.verts[(sz)m.face_verts[slot]];
 		double u;
 		double v;
 		if (ax >= ay && ax >= az)
@@ -869,7 +869,7 @@ fn void trim_project_cyl_faces(
 		Face f = m.faces[fi];
 		for (sz ci = 0; ci < f.count; ci++)
 		{
-			Vec3d d = m.verts[m.face_verts[f.start + ci]] - center;
+			Vec3d d = m.verts[(sz)m.face_verts[f.start + ci]] - center;
 			double rx = d.dot(e_r0);
 			double ry = d.dot(e_r1);
 			double h = d.dot(e_ax);
@@ -911,7 +911,7 @@ fn void trim_project_cyl_faces(
 
 		for (sz ci = 0; ci < f.count; ci++)
 		{
-			Vec3d d = m.verts[m.face_verts[f.start + ci]] - center;
+			Vec3d d = m.verts[(sz)m.face_verts[f.start + ci]] - center;
 			double rx = d.dot(e_r0);
 			double ry = d.dot(e_r1);
 			double h = d.dot(e_ax);
@@ -1071,7 +1071,7 @@ fn void trim_map_columns(
 		sz fi = side_faces[si];
 		Face f = m.faces[fi];
 		Vec3d centroid = { 0.0, 0.0, 0.0 };
-		for (sz ci = 0; ci < f.count; ci++) centroid += m.verts[m.face_verts[f.start + ci]];
+		for (sz ci = 0; ci < f.count; ci++) centroid += m.verts[(sz)m.face_verts[f.start + ci]];
 		centroid /= (double)f.count;
 
 		Vec3d fn_val = m.face_normal(fi);
@@ -1088,7 +1088,7 @@ fn void trim_map_columns(
 			uint va = m.face_verts[f.start + ci];
 			uint vb = m.face_verts[f.start + (ci + 1) % f.count];
 			if (va == vb) continue;
-			Vec3d ev = m.verts[vb] - m.verts[va];
+			Vec3d ev = m.verts[(sz)vb] - m.verts[(sz)va];
 			double elen = ev.length();
 			if (elen <= 1e-12 || math::abs(ev.dot(e_ax)) / elen >= 0.5) continue;
 
@@ -1124,7 +1124,7 @@ fn void trim_map_columns(
 				uint va = m.face_verts[fa.start + ci];
 				uint vb = m.face_verts[fa.start + (ci + 1) % fa.count];
 				if (va == vb) continue;
-				Vec3d ev = m.verts[vb] - m.verts[va];
+				Vec3d ev = m.verts[(sz)vb] - m.verts[(sz)va];
 				double elen = ev.length();
 				if (elen <= 1e-12 || math::abs(ev.dot(e_ax)) / elen >= 0.5) continue;
 
@@ -1174,7 +1174,7 @@ fn void trim_map_columns(
 			for (sz ci = 0; ci < f.count; ci++)
 			{
 				sz slot = f.start + ci;
-				Vec3d d = m.verts[m.face_verts[slot]] - center;
+				Vec3d d = m.verts[(sz)m.face_verts[slot]] - center;
 				double h = d.dot(e_ax);
 				double rx = d.dot(r_ref);
 				double rt = d.dot(t_ref);
@@ -1259,7 +1259,7 @@ fn bool trim_try_planar_pca(
 				uint vi = m.face_verts[f.start + ci];
 				if ((sz)vi >= vert_count || vert_stamp[vi] == stamp_pos) continue;
 				vert_stamp[vi] = stamp_pos;
-				pos_sum += m.verts[vi];
+				pos_sum += m.verts[(sz)vi];
 				unique_verts++;
 			}
 		}
@@ -1280,7 +1280,7 @@ fn bool trim_try_planar_pca(
 					uint vi = m.face_verts[f.start + ci];
 					if ((sz)vi >= vert_count || vert_stamp[vi] == stamp_cov) continue;
 					vert_stamp[vi] = stamp_cov;
-					Vec3d d = m.verts[vi] - center;
+					Vec3d d = m.verts[(sz)vi] - center;
 					double x = d.dot(b0);
 					double y = d.dot(b1);
 					cxx += x * x;

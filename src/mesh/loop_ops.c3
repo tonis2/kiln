@@ -341,8 +341,8 @@ fn Vec3d? loop_find_continuation(
 	}
 
 	if (n_cands == 0) return NOT_FOUND~;
-	if (n_cands == 1 || cands[0] == cands[1]) return m.verts[cands[0]];
-	return (m.verts[cands[0]] + m.verts[cands[1]]) * 0.5;
+	if (n_cands == 1 || cands[0] == cands[1]) return m.verts[(sz)cands[0]];
+	return (m.verts[(sz)cands[0]] + m.verts[(sz)cands[1]]) * 0.5;
 }
 
 fn void loop_get_edge_splits(
@@ -540,8 +540,8 @@ fn sz? loop_pick_seed_edge(
 			|| (e.face_b >= 0 && is_sel_quad[e.face_b]);
 		if (!touches_sel_quad) continue;
 
-		Vec3d pa = src.verts[e.v0];
-		Vec3d pb = src.verts[e.v1];
+		Vec3d pa = src.verts[(sz)e.v0];
+		Vec3d pb = src.verts[(sz)e.v1];
 		Vec3d seg = pb - pa;
 		double seg_len2 = seg.dot(seg);
 		if (seg_len2 <= 1e-24) continue;
@@ -593,8 +593,8 @@ fn void loop_emit_cut_vertices(
 		LoopEdge* e = &edges[cs.edge_idx];
 		if (e.split) continue;
 
-		Vec3d pa = src.verts[cs.a];
-		Vec3d pb = src.verts[cs.b];
+		Vec3d pa = src.verts[(sz)cs.a];
+		Vec3d pb = src.verts[(sz)cs.b];
 		Vec3d p_prev = { 0, 0, 0 };
 		Vec3d p_next = { 0, 0, 0 };
 		bool use_catmull = false;
@@ -766,7 +766,7 @@ fn void loop_propagate_one_crease(
 {
 	uint a = (uint)(raw_key >> 32);
 	uint b = (uint)raw_key;
-	if (w <= 0.0 || a == b || a >= vert_count || b >= vert_count) return;
+	if (w <= 0.0 || a == b || a >= (usz)vert_count || b >= (usz)vert_count) return;
 
 	if (try ei = (*edge_map)[undirected_edge_key(a, b)])
 	{
@@ -849,7 +849,7 @@ fn PolyMesh? loop_cut_single_pass(
 	LoopEdge seed_e = edge_slice[seed_ei];
 	uint a0 = seed_e.v0;
 	uint b0 = seed_e.v1;
-	if ((src.verts[b0] - src.verts[a0]).dot(d_unit) < 0.0)
+	if ((src.verts[(sz)b0] - src.verts[(sz)a0]).dot(d_unit) < 0.0)
 	{
 		a0 = seed_e.v1;
 		b0 = seed_e.v0;
@@ -1108,11 +1108,11 @@ fn void loop_trace_ring_seeds(
 
 	uint best_first = uint::max;
 	double best_first_dot = 0.45;
-	Vec3d p_seed = m.verts[v_seed];
+	Vec3d p_seed = m.verts[(sz)v_seed];
 	for (sz j = adj_off[v_seed]; j < adj_off[v_seed + 1]; j++)
 	{
 		uint nb = adj_to[j];
-		Vec3d dir = kmath::vec3d_safe_norm(m.verts[nb] - p_seed);
+		Vec3d dir = kmath::vec3d_safe_norm(m.verts[(sz)nb] - p_seed);
 		if (dir.dot(dir) <= 0.5) continue;
 		double ad = math::abs(dir.dot(e_axis));
 		if (ad < best_first_dot)
@@ -1133,7 +1133,7 @@ fn void loop_trace_ring_seeds(
 	visited[best_first] = true;
 
 	double max_ring_r = math::max(radius * 2.5, 0.36);
-	double first_len = math::sqrt((m.verts[best_first] - p_seed).dot(m.verts[best_first] - p_seed));
+	double first_len = math::sqrt((m.verts[(sz)best_first] - p_seed).dot(m.verts[(sz)best_first] - p_seed));
 	double slice_tol = math::min(radius * 0.75, math::max(0.005, first_len * 0.9));
 	bool closed = false;
 
@@ -1141,8 +1141,8 @@ fn void loop_trace_ring_seeds(
 	{
 		uint cur = ring[^1];
 		uint prev = ring[^2];
-		Vec3d p_cur = m.verts[cur];
-		Vec3d prev_dir = kmath::vec3d_safe_norm(p_cur - m.verts[prev]);
+		Vec3d p_cur = m.verts[(sz)cur];
+		Vec3d prev_dir = kmath::vec3d_safe_norm(p_cur - m.verts[(sz)prev]);
 
 		uint best_nxt = uint::max;
 		double best_score = double::max;
@@ -1153,7 +1153,7 @@ fn void loop_trace_ring_seeds(
 			if (nb != v_seed && visited[nb]) continue;
 			if (nb == v_seed && ring.len() < 3) continue;
 
-			Vec3d p_nb = m.verts[nb];
+			Vec3d p_nb = m.verts[(sz)nb];
 			if (math::abs((p_nb - p_seed).dot(e_axis)) > slice_tol) continue;
 
 			Vec3d step_dir = kmath::vec3d_safe_norm(p_nb - p_cur);
@@ -1175,7 +1175,7 @@ fn void loop_trace_ring_seeds(
 		if (best_nxt == v_seed)
 		{
 			Vec3d close_dir = kmath::vec3d_safe_norm(p_seed - p_cur);
-			Vec3d start_dir = kmath::vec3d_safe_norm(m.verts[best_first] - p_seed);
+			Vec3d start_dir = kmath::vec3d_safe_norm(m.verts[(sz)best_first] - p_seed);
 			if (close_dir.dot(start_dir) > -0.60) closed = true;
 			break;
 		}
@@ -1186,13 +1186,13 @@ fn void loop_trace_ring_seeds(
 	if (!closed || ring.len() < 3) return;
 
 	Vec3d cen = { 0, 0, 0 };
-	foreach (vi : ring) cen += m.verts[vi];
+	foreach (vi : ring) cen += m.verts[(sz)vi];
 	cen /= (double)ring.len();
 
 	double r_max = 0.0;
 	foreach (vi : ring)
 	{
-		Vec3d d = m.verts[vi] - cen;
+		Vec3d d = m.verts[(sz)vi] - cen;
 		double r = math::sqrt(d.dot(d));
 		if (r > r_max) r_max = r;
 	}
@@ -1383,7 +1383,7 @@ fn void loop_prepare_side_frame(
 	}
 	if (auto_axis && e_axis.dot(axis_fallback) < 0.0) e_axis = -e_axis;
 
-	loop_build_axis_frame(src, out_dist, radius, e_axis, src.verts[v_seed], center_sym, out_frame);
+	loop_build_axis_frame(src, out_dist, radius, e_axis, src.verts[(sz)v_seed], center_sym, out_frame);
 }
 
 fn double[] loop_build_adj_lengths(PolyMesh* src, SculptAdjacency* adj) @local
@@ -1395,7 +1395,7 @@ fn double[] loop_build_adj_lengths(PolyMesh* src, SculptAdjacency* adj) @local
 		Vec3d pv = src.verts[vi];
 		for (sz j = adj.adj_off[vi]; j < adj.adj_off[vi + 1]; j++)
 		{
-			adj_len[j] = (src.verts[adj.adj[j]] - pv).length();
+			adj_len[j] = (src.verts[(sz)adj.adj[j]] - pv).length();
 		}
 	}
 	return adj_len;

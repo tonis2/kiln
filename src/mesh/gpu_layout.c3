@@ -41,7 +41,7 @@ fn float forsyth_vertex_score(int cache_pos, int remaining) @local
  @param [inout] indices : "Triangle list indices"
  @param vertex_count : "Number of vertices the indices refer to"
  @require indices.len % 3 == 0 : "Indices must form whole triangles"
- @require vertex_count >= 0 && vertex_count <= (sz)uint::max : "Vertex count out of range"
+ @require vertex_count >= 0 && (ulong)vertex_count <= (ulong)uint::max : "Vertex count out of range"
 *>
 fn void optimize_vertex_cache(uint[] indices, sz vertex_count) => @pool()
 {
@@ -171,7 +171,7 @@ fn void optimize_vertex_cache(uint[] indices, sz vertex_count) => @pool()
  @param vertex_count : "Number of vertices the indices refer to"
  @param cache_size : "Simulated FIFO cache entries"
  @require indices.len % 3 == 0 : "Indices must form whole triangles"
- @require vertex_count >= 0 && vertex_count <= (sz)uint::max : "Vertex count out of range"
+ @require vertex_count >= 0 && (ulong)vertex_count <= (ulong)uint::max : "Vertex count out of range"
  @require cache_size > 0 : "Cache size must be positive"
 
  @return "Misses per triangle, or 0 for an empty list"

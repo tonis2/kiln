@@ -1625,10 +1625,14 @@ fn void build_full_body_width_profile(
 
 fn tex::TexImage? load_turnaround_image(String path, Allocator allocator) @local => @pool()
 {
-	if (path.len == 0) return INVALID_TURNAROUND_IMAGE~;
-	char[]? raw = file::load(tmem, path);
-	if (catch raw) return INVALID_TURNAROUND_IMAGE~;
-	return tex::decode_tex_image_bytes(raw, 0, allocator) ?? INVALID_TURNAROUND_IMAGE~!;
+	$if env::WASM:
+		return INVALID_TURNAROUND_IMAGE~;
+	$else
+		if (path.len == 0) return INVALID_TURNAROUND_IMAGE~;
+		char[]? raw = file::load(tmem, path);
+		if (catch raw) return INVALID_TURNAROUND_IMAGE~;
+		return tex::decode_tex_image_bytes(raw, 0, allocator) ?? INVALID_TURNAROUND_IMAGE~!;
+	$endif
 }
 
 fn JointLandmark make_joint_landmark(
@@ -2143,7 +2147,7 @@ fn void measure_mesh_y_slices(
 		foreach (vi : m.face_indices(fi))
 		{
 			is_sel_vert[vi] = true;
-			reg_box.expand(m.verts[vi]);
+			reg_box.expand(m.verts[(sz)vi]);
 		}
 	}
 

@@ -1090,7 +1090,7 @@ fn void smooth_skin_weights(PolyMesh* mesh, int iters) @local => @pool()
 		{
 			uint a = mesh.face_verts[f.start + k];
 			uint b = mesh.face_verts[f.start + (k + 1) % f.count];
-			if (a == b || a >= nv || b >= nv) continue;
+			if (a == b || a >= (usz)nv || b >= (usz)nv) continue;
 			adj_to.push(b);
 			adj_next.push(head[a]);
 			head[a] = adj_to.len() - 1;
@@ -1126,7 +1126,7 @@ fn void smooth_skin_weights(PolyMesh* mesh, int iters) @local => @pool()
 			float nb_scale = 0.5f / (float)deg;
 			for (sz e = head[vi]; e >= 0; e = adj_next[e])
 			{
-				SkinInfluence nb = mesh.skin[adj_to[e]];
+				SkinInfluence nb = mesh.skin[(sz)adj_to[e]];
 				for (sz slot = 0; slot < 4; slot++)
 				{
 					accum_joint_weight(&jlist, &wlist, nb.joints[slot], nb.weights[slot] * nb_scale);
@@ -1207,9 +1207,9 @@ fn void? op_transfer_weights(
 
 		jlist.clear();
 		wlist.clear();
-		SkinInfluence s0 = src.skin[i0];
-		SkinInfluence s1 = src.skin[i1];
-		SkinInfluence s2 = src.skin[i2];
+		SkinInfluence s0 = src.skin[(sz)i0];
+		SkinInfluence s1 = src.skin[(sz)i1];
+		SkinInfluence s2 = src.skin[(sz)i2];
 		for (sz slot = 0; slot < 4; slot++)
 		{
 			accum_joint_weight(&jlist, &wlist, s0.joints[slot], s0.weights[slot] * bary.x);
@@ -1246,7 +1246,7 @@ fn RegionStats measure_tag_stats(PolyMesh* mesh, String pattern, int side = 0) @
 		if (side < 0 && c.x > -1.0e-5) continue;
 		for (sz k = 0; k < f.count; k++)
 		{
-			st.box.expand(mesh.verts[mesh.face_verts[f.start + k]]);
+			st.box.expand(mesh.verts[(sz)mesh.face_verts[f.start + k]]);
 		}
 	}
 	st.valid = st.box.valid;
@@ -1327,7 +1327,7 @@ fn bool farthest_tag_vertex(PolyMesh* mesh, String pattern, int side, Vec3d orig
 		{
 			uint vi = mesh.face_verts[f.start + k];
 			if ((sz)vi >= nv) continue;
-			Vec3d v = mesh.verts[vi];
+			Vec3d v = mesh.verts[(sz)vi];
 			if (side > 0 && v.x < -1.0e-5) continue;
 			if (side < 0 && v.x > 1.0e-5) continue;
 			double dsq = (v - origin).length_sq();

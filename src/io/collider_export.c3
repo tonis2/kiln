@@ -195,9 +195,9 @@ fn uint? emit_collision_mesh(
 			&positions,
 			&normals,
 			&indices,
-			hull.vertices[tri.x],
-			hull.vertices[tri.y],
-			hull.vertices[tri.z]
+			hull.vertices[(sz)tri.x],
+			hull.vertices[(sz)tri.y],
+			hull.vertices[(sz)tri.z]
 		);
 	}
 
@@ -240,9 +240,9 @@ fn uint? emit_collision_trimesh(
 			&positions,
 			&normals,
 			&indices,
-			tri.positions[i0],
-			tri.positions[i1],
-			tri.positions[i2]
+			tri.positions[(sz)i0],
+			tri.positions[(sz)i1],
+			tri.positions[(sz)i2]
 		);
 	}
 

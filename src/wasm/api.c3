@@ -1,0 +1,514 @@
+<*
+ Freestanding WebAssembly (`wasm32`) C-ABI for evaluating `.kiln` scripts in a browser or Worker.
+
+ Compiles only when the `WASM` feature is active (`c3c build kiln_wasm`). Callers must invoke
+ `_initialize()` once after instantiation before calling any export below.
+*>
+module kiln::wasm @feat(WASM);
+
+import std::collections::list;
+import std::core::mem;
+import std::math;
+import image;
+import kiln::glb;
+import kiln::lang;
+import kiln::preview;
+import kiln::tex;
+
+<* ABI version returned by `kiln_abi_version()`. *>
+const uint ABI_VERSION = 1;
+
+<* Return codes shared by `kiln_eval_glb`, `kiln_eval_preview_png`, and `kiln_eval_preview_rgba`. *>
+constset KilnWasmStatus : inline int
+{
+	OK           = 0,
+	INVALID_ARGS = 1,
+	EVAL_ERROR   = 2,
+	BAKE_ERROR   = 3,
+	OUTPUT_ERROR = 4,
+}
+
+<* Feature bitmask passed via `flags` to `kiln_eval_*`. *>
+constset KilnWasmFlags : inline uint
+{
+	BAKE         = 1u << 0,
+	SKIP_FLAT    = 1u << 1,
+	MERGE_ALL    = 1u << 2,
+	QUANTIZE     = 1u << 3,
+	CULL_HIDDEN  = 1u << 4,
+	SINGLE_ATLAS = 1u << 5,
+	WIREFRAME    = 1u << 6,
+	SKELETON     = 1u << 7,
+}
+
+char[] g_result;
+char[] g_error;
+char[] g_info;
+
+fn void clear_buf(char[]* buf) @local
+{
+	if (buf.len > 0) alloc::free(mem, *buf);
+	*buf = {};
+}
+
+fn void set_buf_copy(char[]* dst, char[] src) @local
+{
+	clear_buf(dst);
+	if (src.len == 0) return;
+	char[] out = alloc::new_array(mem, char, src.len);
+	out[..] = src[..];
+	*dst = out;
+}
+
+fn void set_error_str(String msg) @local
+{
+	set_buf_copy(&g_error, (char[])msg);
+}
+
+fn void set_info_str(String msg) @local
+{
+	set_buf_copy(&g_info, (char[])msg);
+}
+
+fn void append_json_escaped(DString* out, String s) @local
+{
+	out.append_char('"');
+	foreach (c : s)
+	{
+		switch (c)
+		{
+			case '"':  out.append_string("\\\"");
+			case '\\': out.append_string("\\\\");
+			case '\b': out.append_string("\\b");
+			case '\f': out.append_string("\\f");
+			case '\n': out.append_string("\\n");
+			case '\r': out.append_string("\\r");
+			case '\t': out.append_string("\\t");
+			default:
+				if (c < 0x20)
+				{
+					out.appendf("\\u%04x", (uint)c);
+				}
+				else
+				{
+					out.append_char(c);
+				}
+		}
+	}
+	out.append_char('"');
+}
+
+fn void append_warnings_json(DString* out, List {String}* warnings) @local
+{
+	out.append_char('[');
+	if (warnings != null)
+	{
+		foreach (i, w : *warnings)
+		{
+			if (i > 0) out.append_char(',');
+			append_json_escaped(out, w);
+		}
+	}
+	out.append_char(']');
+}
+
+fn bool build_bake_opts(uint bake_res, uint flags, tex::SceneBakeOptions* out) @local
+{
+	bool do_bake = (flags & KilnWasmFlags.BAKE) != 0;
+	*out = {
+		.bake = {
+			.res = bake_res == 0 ? tex::DEFAULT_BAKE_RES : bake_res,
+			.threads = 1,
+		},
+		.synth = {
+			.threads = 1,
+		},
+		.skip_flat_materials = (flags & KilnWasmFlags.SKIP_FLAT) != 0,
+		.cull_hidden = (flags & KilnWasmFlags.CULL_HIDDEN) != 0,
+		.single_atlas = (flags & KilnWasmFlags.SINGLE_ATLAS) != 0,
+	};
+	return do_bake;
+}
+
+fn void free_warning_list(List {String}* warnings) @local
+{
+	foreach (w : *warnings)
+	{
+		if (w.len > 0) alloc::free(mem, w);
+	}
+	warnings.free();
+}
+
+<*
+ Return the `kiln_wasm` ABI version (`1`).
+
+ @return "Numeric ABI version constant"
+*>
+fn uint kiln_abi_version() @cname("kiln_abi_version") @wasm => ABI_VERSION;
+
+<*
+ Allocate `size` bytes from C3's freestanding WASM `mem` allocator for host-to-WASM inputs.
+
+ @param size : "Number of bytes to allocate"
+
+ @return "Pointer into linear memory, or `null` when `size <= 0`"
+*>
+fn void* kiln_alloc(sz size) @cname("kiln_alloc") @wasm
+{
+	if (size <= 0) return null;
+	return mem::malloc(size);
+}
+
+<*
+ Release a pointer previously returned by `kiln_alloc`.
+
+ @param ptr : "Pointer to release (`null` is ignored)"
+*>
+fn void kiln_free(void* ptr) @cname("kiln_free") @wasm
+{
+	if (ptr != null) mem::free(ptr);
+}
+
+<*
+ Release module-owned result, error, and info buffers.
+*>
+fn void kiln_reset() @cname("kiln_reset") @wasm
+{
+	clear_buf(&g_result);
+	clear_buf(&g_error);
+	clear_buf(&g_info);
+}
+
+<* Return pointer to the last binary output buffer (`.glb`, `.png`, or RGBA8). *>
+fn char* kiln_result_ptr() @cname("kiln_result_ptr") @wasm => g_result.ptr;
+
+<* Return byte length of the last binary output buffer. *>
+fn sz kiln_result_len() @cname("kiln_result_len") @wasm => g_result.len;
+
+<* Return pointer to the last UTF-8 error message buffer. *>
+fn char* kiln_error_ptr() @cname("kiln_error_ptr") @wasm => g_error.ptr;
+
+<* Return byte length of the last UTF-8 error message buffer. *>
+fn sz kiln_error_len() @cname("kiln_error_len") @wasm => g_error.len;
+
+<* Return pointer to the last UTF-8 JSON metadata buffer. *>
+fn char* kiln_info_ptr() @cname("kiln_info_ptr") @wasm => g_info.ptr;
+
+<* Return byte length of the last UTF-8 JSON metadata buffer. *>
+fn sz kiln_info_len() @cname("kiln_info_len") @wasm => g_info.len;
+
+<*
+ Evaluate a `.kiln` script in memory and export the scene as a binary glTF 2.0 (`.glb`) buffer.
+
+ @param [in] src : "Pointer to UTF-8 `.kiln` source bytes"
+ @param src_len : "Length of `src` in bytes"
+ @param bake_res : "Bake resolution in texels (`0` defaults to `512` when `BAKE` is set)"
+ @param flags : "Bitmask of `KilnWasmFlags`"
+
+ @return "`KilnWasmStatus` code (`0` on success)"
+*>
+fn int kiln_eval_glb(char* src, sz src_len, uint bake_res, uint flags) @cname("kiln_eval_glb") @wasm
+{
+	kiln_reset();
+	if (src == null || src_len <= 0)
+	{
+		set_error_str("Empty source buffer");
+		return KilnWasmStatus.INVALID_ARGS;
+	}
+
+	@pool()
+	{
+		lang::Evaluator ev;
+		ev.init(mem);
+		defer ev.free();
+
+		lang::EvalResult er = ev.eval((String)src[:src_len]);
+		defer er.free();
+		if (!er.ok)
+		{
+			set_error_str(er.error);
+			return KilnWasmStatus.EVAL_ERROR;
+		}
+
+		tex::SceneBakeOptions bake_opts;
+		bool do_bake = build_bake_opts(bake_res, flags, &bake_opts);
+		tex::BakedScene baked;
+		bool has_baked = false;
+		defer if (has_baked) baked.free();
+
+		if (do_bake)
+		{
+			tex::BakedScene? bs = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, &ev.bake_cache, mem);
+			if (catch err = bs)
+			{
+				set_error_str(string::tformat("Bake failed: %s", err));
+				return KilnWasmStatus.BAKE_ERROR;
+			}
+			baked = bs;
+			has_baked = true;
+		}
+
+		List {String} export_warnings;
+		export_warnings.init(mem);
+		defer free_warning_list(&export_warnings);
+
+		glb::GlbExportOptions exp_opts = {
+			.merge_all = (flags & KilnWasmFlags.MERGE_ALL) != 0,
+			.baked = has_baked ? &baked : null,
+			.texture_format = glb::TextureFormat.PNG,
+			.cull_hidden = (flags & KilnWasmFlags.CULL_HIDDEN) != 0,
+			.quantize = (flags & KilnWasmFlags.QUANTIZE) != 0,
+			.warnings_out = &export_warnings,
+		};
+
+		glb::GlbExportStats stats;
+		char[]? glb_bytes = glb::export_glb_bytes(&ev.scene, exp_opts, &stats, mem);
+		if (catch err = glb_bytes)
+		{
+			set_error_str(string::tformat("GLB export failed: %s", err));
+			return KilnWasmStatus.OUTPUT_ERROR;
+		}
+		g_result = glb_bytes;
+
+		List {String} all_warnings;
+		all_warnings.tinit(er.warnings.len() + export_warnings.len());
+		foreach (w : er.warnings) all_warnings.push(w);
+		foreach (w : export_warnings) all_warnings.push(w);
+
+		DString info;
+		info.tinit(256);
+		info.appendf(
+			`{"nodes":%d,"meshes":%d,"primitives":%d,"materials":%d,"vertices":%d,"triangles":%d,"instances":%d,"colliders":%d,"lights":%d,"cameras":%d,"sockets":%d,"skins":%d,"joints":%d,"animations":%d,"bytes":%d,"warnings":`,
+			stats.nodes, stats.meshes, stats.primitives, stats.materials,
+			stats.vertices, stats.triangles, stats.instances, stats.colliders,
+			stats.lights, stats.cameras, stats.sockets, stats.skins,
+			stats.joints, stats.animations, stats.bytes
+		);
+		append_warnings_json(&info, &all_warnings);
+		info.append_char('}');
+		set_info_str(info.str_view());
+	};
+
+	return KilnWasmStatus.OK;
+}
+
+fn int eval_preview_impl(
+	char* src,
+	sz src_len,
+	uint width,
+	uint height,
+	uint view_ord,
+	uint channel_ord,
+	uint bake_res,
+	uint flags,
+	bool encode_png) @local
+{
+	kiln_reset();
+	if (src == null || src_len <= 0)
+	{
+		set_error_str("Empty source buffer");
+		return KilnWasmStatus.INVALID_ARGS;
+	}
+	if ((sz)view_ord >= preview::PreviewView::len)
+	{
+		set_error_str("Invalid preview view ordinal");
+		return KilnWasmStatus.INVALID_ARGS;
+	}
+	if ((sz)channel_ord >= preview::PreviewChannel::len)
+	{
+		set_error_str("Invalid preview channel ordinal");
+		return KilnWasmStatus.INVALID_ARGS;
+	}
+
+	@pool()
+	{
+		lang::Evaluator ev;
+		ev.init(mem);
+		defer ev.free();
+
+		lang::EvalResult er = ev.eval((String)src[:src_len]);
+		defer er.free();
+		if (!er.ok)
+		{
+			set_error_str(er.error);
+			return KilnWasmStatus.EVAL_ERROR;
+		}
+
+		tex::SceneBakeOptions bake_opts;
+		bool do_bake = build_bake_opts(bake_res, flags, &bake_opts);
+		tex::BakedScene baked;
+		bool has_baked = false;
+		defer if (has_baked) baked.free();
+
+		if (do_bake)
+		{
+			tex::BakedScene? bs = tex::bake_scene(&ev.scene, &ev.tex_programs, bake_opts, &ev.bake_cache, mem);
+			if (catch err = bs)
+			{
+				set_error_str(string::tformat("Bake failed: %s", err));
+				return KilnWasmStatus.BAKE_ERROR;
+			}
+			baked = bs;
+			has_baked = true;
+		}
+
+		preview::PreviewOptions opts = {
+			.view = preview::PreviewView::from_ordinal((sz)view_ord),
+			.width = width,
+			.height = height,
+			.wireframe = (flags & KilnWasmFlags.WIREFRAME) != 0,
+			.baked = has_baked ? &baked : null,
+			.channel = preview::PreviewChannel::from_ordinal((sz)channel_ord),
+			.show_skeleton = (flags & KilnWasmFlags.SKELETON) != 0,
+		};
+
+		uint out_w = width == 0 ? preview::DEFAULT_WIDTH : width;
+		uint out_h = height == 0 ? preview::DEFAULT_HEIGHT : height;
+		if (out_w < preview::MIN_DIMENSION) out_w = preview::MIN_DIMENSION;
+		if (out_w > preview::MAX_DIMENSION) out_w = preview::MAX_DIMENSION;
+		if (out_h < preview::MIN_DIMENSION) out_h = preview::MIN_DIMENSION;
+		if (out_h > preview::MAX_DIMENSION) out_h = preview::MAX_DIMENSION;
+
+		if (encode_png)
+		{
+			char[]? png_bytes = preview::render_scene_png(&ev.scene, opts, mem);
+			if (catch err = png_bytes)
+			{
+				set_error_str(string::tformat("Preview render failed: %s", err));
+				return KilnWasmStatus.OUTPUT_ERROR;
+			}
+			g_result = png_bytes;
+		}
+		else
+		{
+			image::Image? img = preview::render_scene_image(&ev.scene, opts, mem);
+			if (catch err = img)
+			{
+				set_error_str(string::tformat("Preview render failed: %s", err));
+				return KilnWasmStatus.OUTPUT_ERROR;
+			}
+			defer img.free();
+			out_w = img.width;
+			out_h = img.height;
+			sz px_count = (sz)out_w * (sz)out_h;
+			if (img.format == RGBA)
+			{
+				set_buf_copy(&g_result, img.pixels[:px_count * 4]);
+			}
+			else
+			{
+				clear_buf(&g_result);
+				char[] rgba = alloc::new_array(mem, char, px_count * 4);
+				for (sz i = 0; i < px_count; i++)
+				{
+					rgba[i * 4 + 0] = img.pixels[i * 3 + 0];
+					rgba[i * 4 + 1] = img.pixels[i * 3 + 1];
+					rgba[i * 4 + 2] = img.pixels[i * 3 + 2];
+					rgba[i * 4 + 3] = 255;
+				}
+				g_result = rgba;
+			}
+		}
+
+		DString info;
+		info.tinit(128);
+		info.appendf(`{"width":%d,"height":%d,"bytes":%d,"warnings":`, out_w, out_h, g_result.len);
+		append_warnings_json(&info, &er.warnings);
+		info.append_char('}');
+		set_info_str(info.str_view());
+	};
+
+	return KilnWasmStatus.OK;
+}
+
+<*
+ Evaluate a `.kiln` script in memory and render an encoded PNG studio preview.
+
+ @param [in] src : "Pointer to UTF-8 `.kiln` source bytes"
+ @param src_len : "Length of `src` in bytes"
+ @param width : "Output width in pixels (`0` defaults to `512`)"
+ @param height : "Output height in pixels (`0` defaults to `512`)"
+ @param view_ord : "`PreviewView` ordinal (`0=QUAD` .. `8=STRIP`)"
+ @param channel_ord : "`PreviewChannel` ordinal (`0=SHADED` .. `14=WEIGHTS`)"
+ @param bake_res : "Bake resolution in texels (`0` defaults to `512` when `BAKE` is set)"
+ @param flags : "Bitmask of `KilnWasmFlags`"
+
+ @return "`KilnWasmStatus` code (`0` on success)"
+*>
+fn int kiln_eval_preview_png(
+	char* src,
+	sz src_len,
+	uint width,
+	uint height,
+	uint view_ord,
+	uint channel_ord,
+	uint bake_res,
+	uint flags) @cname("kiln_eval_preview_png") @wasm
+{
+	return eval_preview_impl(src, src_len, width, height, view_ord, channel_ord, bake_res, flags, encode_png: true);
+}
+
+<*
+ Evaluate a `.kiln` script in memory and render raw RGBA8 studio preview pixels.
+
+ @param [in] src : "Pointer to UTF-8 `.kiln` source bytes"
+ @param src_len : "Length of `src` in bytes"
+ @param width : "Output width in pixels (`0` defaults to `512`)"
+ @param height : "Output height in pixels (`0` defaults to `512`)"
+ @param view_ord : "`PreviewView` ordinal (`0=QUAD` .. `8=STRIP`)"
+ @param channel_ord : "`PreviewChannel` ordinal (`0=SHADED` .. `14=WEIGHTS`)"
+ @param bake_res : "Bake resolution in texels (`0` defaults to `512` when `BAKE` is set)"
+ @param flags : "Bitmask of `KilnWasmFlags`"
+
+ @return "`KilnWasmStatus` code (`0` on success)"
+*>
+fn int kiln_eval_preview_rgba(
+	char* src,
+	sz src_len,
+	uint width,
+	uint height,
+	uint view_ord,
+	uint channel_ord,
+	uint bake_res,
+	uint flags) @cname("kiln_eval_preview_rgba") @wasm
+{
+	return eval_preview_impl(src, src_len, width, height, view_ord, channel_ord, bake_res, flags, encode_png: false);
+}
+
+// Bridge missing C3 0.8.7 std::math::nolibc symbols required by LLVM/kiln on freestanding wasm32.
+fn double wasm_fmin(double a, double b) @cname("fmin") @weak @nostrip
+{
+	if (a != a) return b;
+	if (b != b) return a;
+	return a < b ? a : b;
+}
+
+fn double wasm_fmax(double a, double b) @cname("fmax") @weak @nostrip
+{
+	if (a != a) return b;
+	if (b != b) return a;
+	return a > b ? a : b;
+}
+
+fn float wasm_fminf(float a, float b) @cname("fminf") @weak @nostrip
+{
+	if (a != a) return b;
+	if (b != b) return a;
+	return a < b ? a : b;
+}
+
+fn float wasm_fmaxf(float a, float b) @cname("fmaxf") @weak @nostrip
+{
+	if (a != a) return b;
+	if (b != b) return a;
+	return a > b ? a : b;
+}
+
+fn float wasm_tanhf(float x) @cname("tanhf") @weak @nostrip
+{
+	if (x != x) return x;
+	if (x > 20.0f) return 1.0f;
+	if (x < -20.0f) return -1.0f;
+	double e = math::exp(2.0 * (double)x);
+	return (float)((e - 1.0) / (e + 1.0));
+}

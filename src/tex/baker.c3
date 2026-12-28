@@ -160,17 +160,21 @@ fn uint resolve_gutter(BakeOptions opts) @private @inline
 
 fn uint resolve_threads(uint requested, uint res) @private
 {
-	uint count = requested;
-	if (count == 0)
-	{
-		if (res <= 64) return 1;
-		int cpus = 4;
-		$if $defined(os::num_cpu):
-			cpus = os::num_cpu();
-		$endif
-		count = (uint)math::clamp(cpus, 1, 8);
-	}
-	return math::clamp(count, 1u, res);
+	$if env::WASM:
+		return 1;
+	$else
+		uint count = requested;
+		if (count == 0)
+		{
+			if (res <= 64) return 1;
+			int cpus = 4;
+			$if $defined(os::num_cpu):
+				cpus = os::num_cpu();
+			$endif
+			count = (uint)math::clamp(cpus, 1, 8);
+		}
+		return math::clamp(count, 1u, res);
+	$endif
 }
 
 fn void hash_u64(ulong* h, ulong v) @private @inline
@@ -306,36 +310,45 @@ fn void run_worker_bands(void* items_base, sz item_stride, sz count, BandWorkerF
 		return;
 	}
 
-	@pool()
-	{
-		sz spawned_count = count - 1;
-		Thread[] threads = alloc::new_array(tmem, Thread, spawned_count);
-		bool[] started = alloc::new_array(tmem, bool, spawned_count);
-		BandTask[] tasks = alloc::new_array(tmem, BandTask, spawned_count);
+	$if env::WASM:
 		char* base = (char*)items_base;
-
-		for (sz i = 1; i < count; i++)
+		for (sz i = 0; i < count; i++)
 		{
-			tasks[i - 1] = { .work = work, .arg = base + i * item_stride };
-			if (try threads[i - 1].create(&band_worker_trampoline, &tasks[i - 1]))
-			{
-				started[i - 1] = true;
-			}
-			else
-			{
-				// Fall back to inline execution if thread creation is constrained.
-				work(tasks[i - 1].arg);
-			}
+			work(base + i * item_stride);
 		}
-
-		// Run band 0 on the caller thread while workers execute bands 1..N-1.
-		work(base);
-
-		for (sz i = 0; i < spawned_count; i++)
+		return;
+	$else
+		@pool()
 		{
-			if (started[i]) (void)threads[i].join();
-		}
-	};
+			sz spawned_count = count - 1;
+			Thread[] threads = alloc::new_array(tmem, Thread, spawned_count);
+			bool[] started = alloc::new_array(tmem, bool, spawned_count);
+			BandTask[] tasks = alloc::new_array(tmem, BandTask, spawned_count);
+			char* base = (char*)items_base;
+
+			for (sz i = 1; i < count; i++)
+			{
+				tasks[i - 1] = { .work = work, .arg = base + i * item_stride };
+				if (try threads[i - 1].create(&band_worker_trampoline, &tasks[i - 1]))
+				{
+					started[i - 1] = true;
+				}
+				else
+				{
+					// Fall back to inline execution if thread creation is constrained.
+					work(tasks[i - 1].arg);
+				}
+			}
+
+			// Run band 0 on the caller thread while workers execute bands 1..N-1.
+			work(base);
+
+			for (sz i = 0; i < spawned_count; i++)
+			{
+				if (started[i]) (void)threads[i].join();
+			}
+		};
+	$endif
 }
 
 fn void blend_texel_curvature_and_cavity(
@@ -592,9 +605,9 @@ fn void compute_corner_curvatures(
 		c_welded[ti * 3 + 2] = w2;
 		if (w0 == w1 || w1 == w2 || w2 == w0) continue;
 
-		Vec3f p0 = welded_pos[w0];
-		Vec3f p1 = welded_pos[w1];
-		Vec3f p2 = welded_pos[w2];
+		Vec3f p0 = welded_pos[(sz)w0];
+		Vec3f p1 = welded_pos[(sz)w1];
+		Vec3f p2 = welded_pos[(sz)w2];
 		Vec3f cross_v = (p1 - p0).cross(p2 - p0);
 		float cross_len = math::sqrt(cross_v.dot(cross_v));
 		if (cross_len <= 1e-12f) continue;
@@ -676,9 +689,9 @@ fn void compute_corner_curvatures(
 	for (sz ti = 0; ti < tri_count; ti++)
 	{
 		if (tri_n[ti].dot(tri_n[ti]) < 0.5f) continue;
-		Vec3f p0 = welded_pos[c_welded[ti * 3 + 0]];
-		Vec3f p1 = welded_pos[c_welded[ti * 3 + 1]];
-		Vec3f p2 = welded_pos[c_welded[ti * 3 + 2]];
+		Vec3f p0 = welded_pos[(sz)c_welded[ti * 3 + 0]];
+		Vec3f p1 = welded_pos[(sz)c_welded[ti * 3 + 1]];
+		Vec3f p2 = welded_pos[(sz)c_welded[ti * 3 + 2]];
 
 		Vec3f e1 = p1 - p0;
 		Vec3f e2 = p2 - p0;
@@ -850,9 +863,9 @@ fn double rasterize_uv_attributes(
 		uint i1 = target_tri.indices[ti * 3 + 1];
 		uint i2 = target_tri.indices[ti * 3 + 2];
 
-		Vec2f uv0 = target_tri.uvs[i0];
-		Vec2f uv1 = target_tri.uvs[i1];
-		Vec2f uv2 = target_tri.uvs[i2];
+		Vec2f uv0 = target_tri.uvs[(sz)i0];
+		Vec2f uv1 = target_tri.uvs[(sz)i1];
+		Vec2f uv2 = target_tri.uvs[(sz)i2];
 
 		Vec2f p0 = uv0 * f_res;
 		Vec2f p1 = uv1 * f_res;
@@ -868,13 +881,13 @@ fn double rasterize_uv_attributes(
 		int max_y = math::min((int)res - 1, (int)math::ceil(math::max(p0.y, math::max(p1.y, p2.y))));
 		if (min_x > max_x || min_y > max_y) continue;
 
-		Vec3f v0 = target_tri.positions[i0] + pivot_f;
-		Vec3f v1 = target_tri.positions[i1] + pivot_f;
-		Vec3f v2 = target_tri.positions[i2] + pivot_f;
+		Vec3f v0 = target_tri.positions[(sz)i0] + pivot_f;
+		Vec3f v1 = target_tri.positions[(sz)i1] + pivot_f;
+		Vec3f v2 = target_tri.positions[(sz)i2] + pivot_f;
 
-		Vec3f n0 = target_tri.normals[i0];
-		Vec3f n1 = target_tri.normals[i1];
-		Vec3f n2 = target_tri.normals[i2];
+		Vec3f n0 = target_tri.normals[(sz)i0];
+		Vec3f n1 = target_tri.normals[(sz)i1];
+		Vec3f n2 = target_tri.normals[(sz)i2];
 
 		float cv0 = corner_curv[ti * 3 + 0];
 		float cv1 = corner_curv[ti * 3 + 1];
@@ -890,9 +903,9 @@ fn double rasterize_uv_attributes(
 		Vec4f t2 = {};
 		if (has_tangents)
 		{
-			t0 = target_tri.tangents[i0];
-			t1 = target_tri.tangents[i1];
-			t2 = target_tri.tangents[i2];
+			t0 = target_tri.tangents[(sz)i0];
+			t1 = target_tri.tangents[(sz)i1];
+			t2 = target_tri.tangents[(sz)i2];
 		}
 
 		// Derive a UV-aligned triangle tangent basis when MikkTSpace tangents are absent.
@@ -930,14 +943,14 @@ fn double rasterize_uv_attributes(
 			uint si0 = src_uv_tri.indices[ti * 3 + 0];
 			uint si1 = src_uv_tri.indices[ti * 3 + 1];
 			uint si2 = src_uv_tri.indices[ti * 3 + 2];
-			suv0 = src_uv_tri.uvs[si0];
-			suv1 = src_uv_tri.uvs[si1];
-			suv2 = src_uv_tri.uvs[si2];
+			suv0 = src_uv_tri.uvs[(sz)si0];
+			suv1 = src_uv_tri.uvs[(sz)si1];
+			suv2 = src_uv_tri.uvs[(sz)si2];
 			if (has_src_tan)
 			{
-				st0 = src_uv_tri.tangents[si0];
-				st1 = src_uv_tri.tangents[si1];
-				st2 = src_uv_tri.tangents[si2];
+				st0 = src_uv_tri.tangents[(sz)si0];
+				st1 = src_uv_tri.tangents[(sz)si1];
+				st2 = src_uv_tri.tangents[(sz)si2];
 			}
 			else
 			{
@@ -1037,8 +1050,8 @@ fn Vec3d baker_directed_edge(mesh::PolyMesh* m, sz face_idx, uint a, uint b) @lo
 	{
 		uint u = loop[i];
 		uint v = loop[(i + 1) % loop.len];
-		if (u == a && v == b) return m.verts[b] - m.verts[a];
-		if (u == b && v == a) return m.verts[a] - m.verts[b];
+		if (u == a && v == b) return m.verts[(sz)b] - m.verts[(sz)a];
+		if (u == b && v == a) return m.verts[(sz)a] - m.verts[(sz)b];
 	}
 	return { 0, 0, 0 };
 }
@@ -1186,7 +1199,7 @@ fn float baker_face_perp_extent(mesh::PolyMesh* m, sz face_idx, Vec3f a, Vec3f a
 	float max_d2 = 0.0f;
 	foreach (vi : loop)
 	{
-		Vec3f p = kmath::vec3d_to_f(m.verts[vi]);
+		Vec3f p = kmath::vec3d_to_f(m.verts[(sz)vi]);
 		Vec3f ap = p - a;
 		Vec3f perp = ap - ab * (ap.dot(ab) * inv_ab_sq);
 		float d2 = perp.dot(perp);
@@ -1322,8 +1335,8 @@ fn void extract_sharp_edge_accels(
 			}
 			if (e.dihedral_deg < eff_thresh - 1e-6) continue;
 
-			Vec3f a = kmath::vec3d_to_f(m.verts[e.a]);
-			Vec3f b = kmath::vec3d_to_f(m.verts[e.b]);
+			Vec3f a = kmath::vec3d_to_f(m.verts[(sz)e.a]);
+			Vec3f b = kmath::vec3d_to_f(m.verts[(sz)e.b]);
 			Vec3f ab = b - a;
 			float ab_sq = ab.dot(ab);
 			if (ab_sq <= 1e-12f) continue;

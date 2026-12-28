@@ -1803,7 +1803,7 @@ fn void extend_tri_bounds(
 	if (vert_count == 0 || tri_count == 0) return;
 	for (sz i = 0; i < tri_count * 3; i++)
 	{
-		Vec3 p = tri.positions[tri.indices[i]] + pos_offset;
+		Vec3 p = tri.positions[(sz)tri.indices[i]] + pos_offset;
 		if (!*has_bounds)
 		{
 			*pmin = p;
@@ -1862,7 +1862,7 @@ fn uint add_quantized_positions(GltfBuilder* builder, Vec3[] data, QuantizeTrans
 	}
 	uint view = builder.end_view(offset, gltf::ARRAY_BUFFER_TARGET, stride: 8);
 	uint acc_idx = builder.add_accessor(view, DataType.SHORT, AccessorType.VEC3, (uint)data.len, normalized: true);
-	WriteAccessor* acc = builder.accessors.get_ref(acc_idx);
+	WriteAccessor* acc = builder.accessors.get_ref((sz)acc_idx);
 	acc.has_bounds = true;
 	if (data.len > 0)
 	{
@@ -2107,8 +2107,8 @@ fn void emit_batched_flat_primitive(
 			uint i0 = tri.indices[ti * 3 + 0];
 			uint i1 = tri.indices[ti * 3 + 1];
 			uint i2 = tri.indices[ti * 3 + 2];
-			Vec3 e1 = tri.positions[i1] - tri.positions[i0];
-			Vec3 e2 = tri.positions[i2] - tri.positions[i0];
+			Vec3 e1 = tri.positions[(sz)i1] - tri.positions[(sz)i0];
+			Vec3 e2 = tri.positions[(sz)i2] - tri.positions[(sz)i0];
 			Vec3 cr = e1.cross(e2);
 			double area = 0.5 * math::sqrt((double)cr.dot(cr));
 			if (math::is_finite(area) && area > 0.0) bucket_area += area;
@@ -2126,11 +2126,11 @@ fn void emit_batched_flat_primitive(
 					dst = (uint)raw_pos.len();
 					seen[src] = tag;
 					remap[src] = dst;
-					raw_pos.push(tri.positions[src] + pos_offset);
-					raw_norm.push(tri.normals[src]);
-					if (has_uvs) raw_uv.push(tri.uvs[src]);
+					raw_pos.push(tri.positions[(sz)src] + pos_offset);
+					raw_norm.push(tri.normals[(sz)src]);
+					if (has_uvs) raw_uv.push(tri.uvs[(sz)src]);
 					raw_col.push(lin_color);
-					if (emit_skin) raw_skin.push(tri.skin[src]);
+					if (emit_skin) raw_skin.push(tri.skin[(sz)src]);
 				}
 				raw_idx.push(dst);
 			}
@@ -2176,13 +2176,13 @@ fn void emit_batched_flat_primitive(
 			dst = (uint)prim_pos.len();
 			compact_seen[v] = true;
 			compact_remap[v] = dst;
-			prim_pos.push(raw_pos[v]);
-			prim_norm.push(raw_norm[v]);
-			if (has_uvs) prim_uv.push(raw_uv[v]);
-			prim_col.push(raw_col[v]);
+			prim_pos.push(raw_pos[(sz)v]);
+			prim_norm.push(raw_norm[(sz)v]);
+			if (has_uvs) prim_uv.push(raw_uv[(sz)v]);
+			prim_col.push(raw_col[(sz)v]);
 			if (emit_skin)
 			{
-				mesh::SkinInfluence inf = raw_skin[v];
+				mesh::SkinInfluence inf = raw_skin[(sz)v];
 				for (sz s = 0; s < 4; s++)
 				{
 					prim_joints.push(inf.joints[s]);
@@ -2278,14 +2278,14 @@ fn void emit_primitive_bucket(
 			dst = (uint)prim_pos.len();
 			seen[src] = tag;
 			remap[src] = dst;
-			prim_pos.push(tri.positions[src] + pos_offset);
-			prim_norm.push(tri.normals[src]);
-			if (has_uvs) prim_uv.push(tri.uvs[src]);
-			if (has_tangents) prim_tan.push(tri.tangents[src]);
-			if (has_colors) prim_col.push(tri.colors[src]);
+			prim_pos.push(tri.positions[(sz)src] + pos_offset);
+			prim_norm.push(tri.normals[(sz)src]);
+			if (has_uvs) prim_uv.push(tri.uvs[(sz)src]);
+			if (has_tangents) prim_tan.push(tri.tangents[(sz)src]);
+			if (has_colors) prim_col.push(tri.colors[(sz)src]);
 			if (emit_skin)
 			{
-				mesh::SkinInfluence inf = tri.skin[src];
+				mesh::SkinInfluence inf = tri.skin[(sz)src];
 				for (sz s = 0; s < 4; s++)
 				{
 					prim_joints.push(inf.joints[s]);
@@ -6373,48 +6373,50 @@ fn void emit_animations_and_vfx_extras(GlbExportCtx* ctx) @private => @pool()
 
 fn void? write_glb_file(String out_path, char[] data) @private
 {
-	@pool()
-	{
-		if (try dir = out_path.path_tdirname())
-		{
-			if (dir.len > 0 && dir != "." && !file::is_dir(dir))
-			{
-				if (catch path::mkdir(dir, recursive: true)) return EXPORT_WRITE_FAILED~;
-			}
-		}
-	};
-
-	File? handle = file::open(out_path, "wb");
-	if (catch handle) return EXPORT_WRITE_FAILED~;
-
-	if (catch io::write_all(&handle, data))
-	{
-		(void)handle.close();
+	$if env::WASM:
 		return EXPORT_WRITE_FAILED~;
-	}
+	$else
+		@pool()
+		{
+			if (try dir = out_path.path_tdirname())
+			{
+				if (dir.len > 0 && dir != "." && !file::is_dir(dir))
+				{
+					if (catch path::mkdir(dir, recursive: true)) return EXPORT_WRITE_FAILED~;
+				}
+			}
+		};
 
-	if (catch handle.close()) return EXPORT_WRITE_FAILED~;
+		File? handle = file::open(out_path, "wb");
+		if (catch handle) return EXPORT_WRITE_FAILED~;
+
+		if (catch io::write_all(&handle, data))
+		{
+			(void)handle.close();
+			return EXPORT_WRITE_FAILED~;
+		}
+
+		if (catch handle.close()) return EXPORT_WRITE_FAILED~;
+	$endif
 }
 
 <*
- Export visible scene geometry (or one named part) to a binary glTF 2.0 `.glb` file.
-
- When `opts.baked` is non-null, exports baked triangulated meshes with `TEXCOORD_0` and
- MikkTSpace `TANGENT` attributes plus embedded PNG or KTX2 (`KHR_texture_basisu`) PBR textures
- (albedo, packed ORM, OpenGL tangent-space normal, and optional emissive, sheen, clearcoat,
- clearcoat-normal, anisotropy, specular, and shared transmission/thickness maps) and Khronos
- PBR material extensions.
+ Export visible scene geometry (or one named part) to an in-memory binary glTF 2.0 `.glb` buffer.
 
  @param [&in] scene : "Scene to export"
- @param path : "Destination `.glb` file path"
  @param opts : "Part filter, merge flag, optional baked PBR scene, texture format, and collider mode"
- @require path.len > 0 : "Export path cannot be empty"
+ @param [out] stats_out : "Optional output statistics populated on success"
+ @param [&inout] allocator : "Owner allocator for returned `.glb` bytes"
  @require scene.materials.len() > 0 : "Scene must be initialized"
 
- @return "Exported node, mesh, primitive, material, vertex, triangle, collider, and byte counts"
- @return? EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_WRITE_FAILED, EXPORT_INVALID_ARGS
+ @return "Owned `.glb` byte slice allocated from `allocator`"
+ @return? EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_INVALID_ARGS
 *>
-fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions opts = {})
+fn char[]? export_glb_bytes(
+	mesh::Scene* scene,
+	GlbExportOptions opts = {},
+	GlbExportStats* stats_out = null,
+	Allocator allocator = mem)
 {
 	if (opts.lods > tex::MAX_LOD_LEVELS) return EXPORT_INVALID_ARGS~;
 	if (!math::is_finite(opts.lod_ratio)
@@ -6494,11 +6496,38 @@ fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions 
 
 	emit_animations_and_vfx_extras(&ctx);
 
-	char[]? glb_bytes = builder.to_glb(mem);
+	char[]? glb_bytes = builder.to_glb(allocator);
 	if (catch glb_bytes) return EXPORT_EMPTY_SCENE~;
+
+	ctx.stats.bytes = glb_bytes.len;
+	if (stats_out != null) *stats_out = ctx.stats;
+	return glb_bytes;
+}
+
+<*
+ Export visible scene geometry (or one named part) to a binary glTF 2.0 `.glb` file.
+
+ When `opts.baked` is non-null, exports baked triangulated meshes with `TEXCOORD_0` and
+ MikkTSpace `TANGENT` attributes plus embedded PNG or KTX2 (`KHR_texture_basisu`) PBR textures
+ (albedo, packed ORM, OpenGL tangent-space normal, and optional emissive, sheen, clearcoat,
+ clearcoat-normal, anisotropy, specular, and shared transmission/thickness maps) and Khronos
+ PBR material extensions.
+
+ @param [&in] scene : "Scene to export"
+ @param path : "Destination `.glb` file path"
+ @param opts : "Part filter, merge flag, optional baked PBR scene, texture format, and collider mode"
+ @require path.len > 0 : "Export path cannot be empty"
+ @require scene.materials.len() > 0 : "Scene must be initialized"
+
+ @return "Exported node, mesh, primitive, material, vertex, triangle, collider, and byte counts"
+ @return? EXPORT_EMPTY_SCENE, EXPORT_PART_NOT_FOUND, EXPORT_WRITE_FAILED, EXPORT_INVALID_ARGS
+*>
+fn GlbExportStats? export_glb(mesh::Scene* scene, String path, GlbExportOptions opts = {})
+{
+	GlbExportStats stats;
+	char[] glb_bytes = export_glb_bytes(scene, opts, &stats, mem)!;
 	defer alloc::free(mem, glb_bytes);
 
 	write_glb_file(path, glb_bytes)!;
-	ctx.stats.bytes = glb_bytes.len;
-	return ctx.stats;
+	return stats;
 }

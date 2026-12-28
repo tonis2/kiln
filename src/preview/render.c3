@@ -1501,7 +1501,7 @@ fn void expand_selector_in_mesh(
 		uint[] loop = m.face_indices(fi);
 		foreach (vi : loop)
 		{
-			Vec3d p = m.verts[vi];
+			Vec3d p = m.verts[(sz)vi];
 			if (has_xform) p = world_xform.mul_point(p);
 			if (kmath::is_finite_vec3d(p)) box.expand(p);
 		}
@@ -4119,24 +4119,24 @@ fn void render_viewport(
 		Vec4f tri_tint = t < geom.tri_tints.len()
 			? geom.tri_tints[t]
 			: (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
-		Vec4f vc0 = i0 < geom.colors.len() ? geom.colors[i0] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
-		Vec4f vc1 = i1 < geom.colors.len() ? geom.colors[i1] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
-		Vec4f vc2 = i2 < geom.colors.len() ? geom.colors[i2] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
+		Vec4f vc0 = i0 < (usz)geom.colors.len() ? geom.colors[(sz)i0] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
+		Vec4f vc1 = i1 < (usz)geom.colors.len() ? geom.colors[(sz)i1] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
+		Vec4f vc2 = i2 < (usz)geom.colors.len() ? geom.colors[(sz)i2] : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
 		bool is_trans = (btex != null && btex.has_alpha) || mat.alpha < 0.999f || tri_tint.w < 0.999f
 			|| vc0.w < 0.999f || vc1.w < 0.999f || vc2.w < 0.999f;
 
-		Vec3f p0 = geom.positions[i0];
-		Vec3f p1 = geom.positions[i1];
-		Vec3f p2 = geom.positions[i2];
+		Vec3f p0 = geom.positions[(sz)i0];
+		Vec3f p1 = geom.positions[(sz)i1];
+		Vec3f p2 = geom.positions[(sz)i2];
 		float z0 = (p0 - cam.eye).dot(cam.forward);
 		float z1 = (p1 - cam.eye).dot(cam.forward);
 		float z2 = (p2 - cam.eye).dot(cam.forward);
 
 		if (z0 > near_clip_z && z1 > near_clip_z && z2 > near_clip_z)
 		{
-			ProjectedVert v0 = project_vertex(&cam, vp, p0, geom.normals[i0], geom.uvs[i0], geom.tangents[i0], vc0);
-			ProjectedVert v1 = project_vertex(&cam, vp, p1, geom.normals[i1], geom.uvs[i1], geom.tangents[i1], vc1);
-			ProjectedVert v2 = project_vertex(&cam, vp, p2, geom.normals[i2], geom.uvs[i2], geom.tangents[i2], vc2);
+			ProjectedVert v0 = project_vertex(&cam, vp, p0, geom.normals[(sz)i0], geom.uvs[(sz)i0], geom.tangents[(sz)i0], vc0);
+			ProjectedVert v1 = project_vertex(&cam, vp, p1, geom.normals[(sz)i1], geom.uvs[(sz)i1], geom.tangents[(sz)i1], vc1);
+			ProjectedVert v2 = project_vertex(&cam, vp, p2, geom.normals[(sz)i2], geom.uvs[(sz)i2], geom.tangents[(sz)i2], vc2);
 			if (is_trans)
 			{
 				emit_trans_tri_if_visible(&trans_tris, v0, v1, v2, mat, btex, ma, t);
@@ -4149,9 +4149,9 @@ fn void render_viewport(
 		else if (z0 > near_clip_z || z1 > near_clip_z || z2 > near_clip_z)
 		{
 			ClipVert[3] in_tri = {
-				{ .pos = p0, .normal = geom.normals[i0], .uv = geom.uvs[i0], .tangent = geom.tangents[i0], .color = vc0, .z = z0 },
-				{ .pos = p1, .normal = geom.normals[i1], .uv = geom.uvs[i1], .tangent = geom.tangents[i1], .color = vc1, .z = z1 },
-				{ .pos = p2, .normal = geom.normals[i2], .uv = geom.uvs[i2], .tangent = geom.tangents[i2], .color = vc2, .z = z2 },
+				{ .pos = p0, .normal = geom.normals[(sz)i0], .uv = geom.uvs[(sz)i0], .tangent = geom.tangents[(sz)i0], .color = vc0, .z = z0 },
+				{ .pos = p1, .normal = geom.normals[(sz)i1], .uv = geom.uvs[(sz)i1], .tangent = geom.tangents[(sz)i1], .color = vc1, .z = z1 },
+				{ .pos = p2, .normal = geom.normals[(sz)i2], .uv = geom.uvs[(sz)i2], .tangent = geom.tangents[(sz)i2], .color = vc2, .z = z2 },
 			};
 			ClipVert[4] clipped;
 			sz cn = clip_tri_near(in_tri, near_clip_z, &clipped);
@@ -4218,18 +4218,18 @@ fn void render_viewport(
 			tex::BakedPbrTextures* btex = geom.tri_textures[t];
 			bool dbl = mat.double_sided || (btex != null && btex.double_sided);
 
-			Vec3f p0 = geom.positions[i0];
-			Vec3f p1 = geom.positions[i1];
-			Vec3f p2 = geom.positions[i2];
+			Vec3f p0 = geom.positions[(sz)i0];
+			Vec3f p1 = geom.positions[(sz)i1];
+			Vec3f p2 = geom.positions[(sz)i2];
 			float z0 = (p0 - cam.eye).dot(cam.forward);
 			float z1 = (p1 - cam.eye).dot(cam.forward);
 			float z2 = (p2 - cam.eye).dot(cam.forward);
 
 			if (z0 > near_clip_z && z1 > near_clip_z && z2 > near_clip_z)
 			{
-				ProjectedVert v0 = project_vertex(&cam, vp, p0, geom.normals[i0], geom.uvs[i0], geom.tangents[i0]);
-				ProjectedVert v1 = project_vertex(&cam, vp, p1, geom.normals[i1], geom.uvs[i1], geom.tangents[i1]);
-				ProjectedVert v2 = project_vertex(&cam, vp, p2, geom.normals[i2], geom.uvs[i2], geom.tangents[i2]);
+				ProjectedVert v0 = project_vertex(&cam, vp, p0, geom.normals[(sz)i0], geom.uvs[(sz)i0], geom.tangents[(sz)i0]);
+				ProjectedVert v1 = project_vertex(&cam, vp, p1, geom.normals[(sz)i1], geom.uvs[(sz)i1], geom.tangents[(sz)i1]);
+				ProjectedVert v2 = project_vertex(&cam, vp, p2, geom.normals[(sz)i2], geom.uvs[(sz)i2], geom.tangents[(sz)i2]);
 
 				double area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
 				if (!dbl && area <= 0.0) continue;
@@ -4241,9 +4241,9 @@ fn void render_viewport(
 			else if (z0 > near_clip_z || z1 > near_clip_z || z2 > near_clip_z)
 			{
 				ClipVert[3] in_tri = {
-					{ .pos = p0, .normal = geom.normals[i0], .uv = geom.uvs[i0], .tangent = geom.tangents[i0], .z = z0 },
-					{ .pos = p1, .normal = geom.normals[i1], .uv = geom.uvs[i1], .tangent = geom.tangents[i1], .z = z1 },
-					{ .pos = p2, .normal = geom.normals[i2], .uv = geom.uvs[i2], .tangent = geom.tangents[i2], .z = z2 },
+					{ .pos = p0, .normal = geom.normals[(sz)i0], .uv = geom.uvs[(sz)i0], .tangent = geom.tangents[(sz)i0], .z = z0 },
+					{ .pos = p1, .normal = geom.normals[(sz)i1], .uv = geom.uvs[(sz)i1], .tangent = geom.tangents[(sz)i1], .z = z1 },
+					{ .pos = p2, .normal = geom.normals[(sz)i2], .uv = geom.uvs[(sz)i2], .tangent = geom.tangents[(sz)i2], .z = z2 },
 				};
 				ClipVert[4] clipped;
 				sz cn = clip_tri_near(in_tri, near_clip_z, &clipped);
@@ -4910,7 +4910,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 		uint cols = rows == 1 ? frames : (frames + 1u) / 2u;
 
 		float dur = clip != null ? clip.effective_duration() : 0.0f;
-		RenderGeometry[] frame_geoms = alloc::new_array(mem, RenderGeometry, frames);
+		RenderGeometry[] frame_geoms = alloc::new_array(mem, RenderGeometry, (sz)frames);
 		sz built_frames = 0;
 		defer
 		{
@@ -5099,17 +5099,21 @@ fn char[]? render_scene_png(Scene* scene, PreviewOptions opts = {}, Allocator al
 *>
 fn void? render_scene_to_file(Scene* scene, String out_path, PreviewOptions opts = {})
 {
-	char[] png_bytes = render_scene_png(scene, opts, mem)!;
-	defer alloc::free(mem, png_bytes);
-	@pool()
-	{
-		if (try dir = out_path.path_tdirname())
+	$if env::WASM:
+		return RENDER_ENCODE_FAILED~;
+	$else
+		char[] png_bytes = render_scene_png(scene, opts, mem)!;
+		defer alloc::free(mem, png_bytes);
+		@pool()
 		{
-			if (dir.len > 0 && dir != "." && !file::is_dir(dir))
+			if (try dir = out_path.path_tdirname())
 			{
-				path::mkdir(dir, recursive: true)!;
+				if (dir.len > 0 && dir != "." && !file::is_dir(dir))
+				{
+					path::mkdir(dir, recursive: true)!;
+				}
 			}
-		}
-	};
-	file::save(out_path, png_bytes)!;
+		};
+		file::save(out_path, png_bytes)!;
+	$endif
 }

@@ -280,8 +280,8 @@ fn uint get_or_add_split_vert(
 	// Order endpoints consistently (INSIDE -> OUTSIDE) for symmetric floating-point evaluation.
 	uint va = sa < 0 ? a : b;
 	uint vb = sa < 0 ? b : a;
-	double t = (*dist)[va] / ((*dist)[va] - (*dist)[vb]);
-	Vec3d p_cut = cell.pts[va] + (cell.pts[vb] - cell.pts[va]) * t;
+	double t = (*dist)[(sz)va] / ((*dist)[(sz)va] - (*dist)[(sz)vb]);
+	Vec3d p_cut = cell.pts[(sz)va] + (cell.pts[(sz)vb] - cell.pts[(sz)va]) * t;
 	uint mid_v = (uint)cell.pts.len();
 	cell.pts.push(p_cut);
 	dist.push(0.0);
@@ -305,8 +305,8 @@ fn bool clip_cell_face(
 	sz n_out = 0;
 	foreach (vi : f.loop)
 	{
-		if ((*side)[vi] < 0) n_in++;
-		if ((*side)[vi] > 0) n_out++;
+		if ((*side)[(sz)vi] < 0) n_in++;
+		if ((*side)[(sz)vi] > 0) n_out++;
 	}
 
 	if (n_in == 0)
@@ -333,8 +333,8 @@ fn bool clip_cell_face(
 		{
 			uint a = f.loop[i];
 			uint b = f.loop[(i + 1) % cnt];
-			int sa = (*side)[a];
-			int sb = (*side)[b];
+			int sa = (*side)[(sz)a];
+			int sb = (*side)[(sz)b];
 
 			if (sa <= 0) clipped.push(a);
 			if ((sa < 0 && sb > 0) || (sa > 0 && sb < 0))
@@ -359,7 +359,7 @@ fn bool clip_cell_face(
 	{
 		uint a = clean[i];
 		uint b = clean[(i + 1) % clean.len()];
-		if ((*side)[a] == 0 && (*side)[b] == 0) (*cap_next)[b] = a;
+		if ((*side)[(sz)a] == 0 && (*side)[(sz)b] == 0) (*cap_next)[b] = a;
 	}
 
 	PolyCellFace nf;
@@ -544,7 +544,7 @@ fn uint[2]? find_shortest_collapsible_edge(
 			uint a = f.loop[i];
 			uint b = f.loop[(i + 1) % n];
 			if (a == b) continue;
-			Vec3d d = cell.pts[a] - cell.pts[b];
+			Vec3d d = cell.pts[(sz)a] - cell.pts[(sz)b];
 			double d2 = d.dot(d);
 			if (d2 < best_sq && cell_edge_safe_to_collapse(cell, a, b, nbrs_a, nbrs_b))
 			{
@@ -587,11 +587,11 @@ fn void collapse_tiny_cell_edges(PolyCell* cell, double min_len) @local
 
 		if (branches_b > branches_a)
 		{
-			cell.pts[best_a] = cell.pts[best_b];
+			cell.pts[(sz)best_a] = cell.pts[(sz)best_b];
 		}
 		else if (branches_a == branches_b)
 		{
-			cell.pts[best_a] = (cell.pts[best_a] + cell.pts[best_b]) * 0.5;
+			cell.pts[(sz)best_a] = (cell.pts[(sz)best_a] + cell.pts[(sz)best_b]) * 0.5;
 		}
 
 		List {PolyCellFace} next_faces;
@@ -1072,7 +1072,7 @@ fn void emit_bone_tube(
 		double sum = 0.0;
 		for (sz i = 0; i < 4; i++)
 		{
-			Vec3d d = out.verts[start_ring[i]] - out.verts[end_ring[(i + shift) % 4]];
+			Vec3d d = out.verts[(sz)start_ring[i]] - out.verts[(sz)end_ring[(i + shift) % 4]];
 			sum += d.dot(d);
 		}
 		if (sum < best_dist)
@@ -1107,7 +1107,7 @@ fn void emit_bone_tube(
 		uint[4] mid;
 		for (sz i = 0; i < 4; i++)
 		{
-			Vec3d p = out.verts[start_ring[i]] + (out.verts[aligned_end[i]] - out.verts[start_ring[i]]) * t;
+			Vec3d p = out.verts[(sz)start_ring[i]] + (out.verts[(sz)aligned_end[i]] - out.verts[(sz)start_ring[i]]) * t;
 			mid[i] = out.add_vert(p);
 		}
 		for (sz i = 0; i < 4; i++)

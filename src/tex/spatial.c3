@@ -844,28 +844,33 @@ fn void dispatch_spatial_jobs(SpatialDispatch* d) @local
 		return;
 	}
 
-	sz spawned = d.jobs.len - 1;
-	for (sz i = 0; i < spawned; i++) d.started[i] = false;
+	$if env::WASM:
+		for (sz i = 0; i < d.jobs.len; i++) run_spatial_job(&d.jobs[i]);
+		return;
+	$else
+		sz spawned = d.jobs.len - 1;
+		for (sz i = 0; i < spawned; i++) d.started[i] = false;
 
-	for (sz i = 1; i < d.jobs.len; i++)
-	{
-		if (try d.threads[i - 1].create(&spatial_worker_entry, &d.jobs[i]))
+		for (sz i = 1; i < d.jobs.len; i++)
 		{
-			d.started[i - 1] = true;
+			if (try d.threads[i - 1].create(&spatial_worker_entry, &d.jobs[i]))
+			{
+				d.started[i - 1] = true;
+			}
+			else
+			{
+				run_spatial_job(&d.jobs[i]);
+			}
 		}
-		else
+
+		// Calling thread processes slice 0 while workers run slices 1..N-1.
+		run_spatial_job(&d.jobs[0]);
+
+		for (sz i = 0; i < spawned; i++)
 		{
-			run_spatial_job(&d.jobs[i]);
+			if (d.started[i]) (void)d.threads[i].join();
 		}
-	}
-
-	// Calling thread processes slice 0 while workers run slices 1..N-1.
-	run_spatial_job(&d.jobs[0]);
-
-	for (sz i = 0; i < spawned; i++)
-	{
-		if (d.started[i]) (void)d.threads[i].join();
-	}
+	$endif
 }
 
 fn void fill_gaussian_weights(float[] weights, int r_px) @local
@@ -978,6 +983,9 @@ fn SpatialBuffers eval_spatial_passes(
 	sz count = (sz)w * (sz)h;
 
 	uint workers = num_workers < 1 ? 1u : num_workers;
+	$if env::WASM:
+		workers = 1;
+	$endif
 	if (workers > h) workers = h;
 
 	SpatialBuffers out = {

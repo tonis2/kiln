@@ -439,7 +439,7 @@ fn void garment_smooth_patch_border(GarmentPatch* patch, int border_smooth) @loc
 			uint b1 = patch.bnd_next[vi];
 			if (b0 == b1 || b0 == (uint)vi || b1 == (uint)vi) continue;
 
-			Vec3d mid = (patch.base_pos[b0] + patch.base_pos[b1]) * 0.5;
+			Vec3d mid = (patch.base_pos[(sz)b0] + patch.base_pos[(sz)b1]) * 0.5;
 			Vec3d delta = mid - patch.base_pos[vi];
 			Vec3d n = patch.norms[vi];
 			Vec3d tangent_delta = delta - n * delta.dot(n);
@@ -548,8 +548,8 @@ fn PolyMesh garment_emit_open_shell(
 		Vec3d p = patch.base_pos[vi] + patch.norms[vi] * off;
 		if (patch.orig_x0[vi] && math::abs(p.x) < GARMENT_SYM_EPS) p.x = 0.0;
 		out.add_vert(p);
-		if (has_vcol) out.vcolors.push(src.vcolors[patch.src_vert[vi]]);
-		if (has_skin) out.skin.push(src.skin[patch.src_vert[vi]]);
+		if (has_vcol) out.vcolors.push(src.vcolors[(sz)patch.src_vert[vi]]);
+		if (has_skin) out.skin.push(src.skin[(sz)patch.src_vert[vi]]);
 	}
 
 	bool has_uv = src.uvs.len() == src.face_verts.len() && src.uvs.len() > 0;
@@ -601,8 +601,8 @@ fn PolyMesh garment_emit_solid_shell(
 		Vec3d p_out = patch.base_pos[vi] + patch.norms[vi] * outer_off;
 		if (patch.orig_x0[vi] && math::abs(p_out.x) < GARMENT_SYM_EPS) p_out.x = 0.0;
 		out.add_vert(p_out);
-		if (has_vcol) out.vcolors.push(src.vcolors[patch.src_vert[vi]]);
-		if (has_skin) out.skin.push(src.skin[patch.src_vert[vi]]);
+		if (has_vcol) out.vcolors.push(src.vcolors[(sz)patch.src_vert[vi]]);
+		if (has_skin) out.skin.push(src.skin[(sz)patch.src_vert[vi]]);
 	}
 	for (sz vi = 0; vi < p_vcount; vi++)
 	{
@@ -610,8 +610,8 @@ fn PolyMesh garment_emit_solid_shell(
 		Vec3d p_in = patch.base_pos[vi] + patch.norms[vi] * inner_off;
 		if (patch.orig_x0[vi] && math::abs(p_in.x) < GARMENT_SYM_EPS) p_in.x = 0.0;
 		out.add_vert(p_in);
-		if (has_vcol) out.vcolors.push(src.vcolors[patch.src_vert[vi]]);
-		if (has_skin) out.skin.push(src.skin[patch.src_vert[vi]]);
+		if (has_vcol) out.vcolors.push(src.vcolors[(sz)patch.src_vert[vi]]);
+		if (has_skin) out.skin.push(src.skin[(sz)patch.src_vert[vi]]);
 	}
 
 	List {uint} rev_loop;

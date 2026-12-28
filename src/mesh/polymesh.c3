@@ -692,7 +692,7 @@ fn void PolyMesh.fill_box_uvs_range(&self, sz face_start, double scale = 1.0)
 		for (sz ci = 0; ci < f.count; ci++)
 		{
 			sz slot = f.start + ci;
-			Vec3d p = self.verts[self.face_verts[slot]];
+			Vec3d p = self.verts[(sz)self.face_verts[slot]];
 			double u;
 			double v;
 			if (ax >= ay && ax >= az)
@@ -781,7 +781,7 @@ fn ulong directed_edge_key(uint a, uint b) @private @inline => ((ulong)a << 32) 
 *>
 fn void PolyMesh.set_edge_crease(&self, uint a, uint b, double weight)
 {
-	if (a == b || a >= self.verts.len() || b >= self.verts.len()) return;
+	if (a == b || a >= (usz)self.verts.len() || b >= (usz)self.verts.len()) return;
 	double w = math::is_nan(weight) ? 0.0 : math::clamp(weight, 0.0, 1.0);
 	ulong key = undirected_edge_key(a, b);
 	if (w <= 0.0)
@@ -803,7 +803,7 @@ fn void PolyMesh.set_edge_crease(&self, uint a, uint b, double weight)
 *>
 fn double PolyMesh.edge_crease(&self, uint a, uint b)
 {
-	if (a == b || a >= self.verts.len() || b >= self.verts.len()) return 0.0;
+	if (a == b || a >= (usz)self.verts.len() || b >= (usz)self.verts.len()) return 0.0;
 	if (self.edge_creases.len() == 0) return 0.0;
 	if (try found = self.edge_creases.get_ref(undirected_edge_key(a, b))) return *found;
 	return 0.0;
@@ -897,8 +897,8 @@ fn Vec3d PolyMesh.face_normal(&self, sz face_idx)
 	sz count = loop.len;
 	for (sz i = 0; i < count; i++)
 	{
-		Vec3d a = self.verts[loop[i]];
-		Vec3d b = self.verts[loop[(i + 1) % count]];
+		Vec3d a = self.verts[(sz)loop[i]];
+		Vec3d b = self.verts[(sz)loop[(i + 1) % count]];
 		n.x += (a.y - b.y) * (a.z + b.z);
 		n.y += (a.z - b.z) * (a.x + b.x);
 		n.z += (a.x - b.x) * (a.y + b.y);
@@ -918,11 +918,11 @@ fn double PolyMesh.face_area(&self, sz face_idx)
 	uint[] loop = self.face_indices(face_idx);
 	if (loop.len < 3) return 0.0;
 	Vec3d sum = { 0, 0, 0 };
-	Vec3d origin = self.verts[loop[0]];
+	Vec3d origin = self.verts[(sz)loop[0]];
 	for (sz i = 1; i + 1 < loop.len; i++)
 	{
-		Vec3d e1 = self.verts[loop[i]] - origin;
-		Vec3d e2 = self.verts[loop[i + 1]] - origin;
+		Vec3d e1 = self.verts[(sz)loop[i]] - origin;
+		Vec3d e2 = self.verts[(sz)loop[i + 1]] - origin;
 		sum += e1.cross(e2);
 	}
 	return 0.5 * std::math::sqrt(sum.dot(sum));
@@ -943,11 +943,11 @@ fn double PolyMesh.signed_volume(&self)
 	{
 		uint[] loop = self.face_indices(fi);
 		if (loop.len < 3) continue;
-		Vec3d v0 = self.verts[loop[0]];
+		Vec3d v0 = self.verts[(sz)loop[0]];
 		for (sz k = 1; k + 1 < loop.len; k++)
 		{
-			Vec3d v1 = self.verts[loop[k]];
-			Vec3d v2 = self.verts[loop[k + 1]];
+			Vec3d v1 = self.verts[(sz)loop[k]];
+			Vec3d v2 = self.verts[(sz)loop[k + 1]];
 			vol6 += v0.dot(v1.cross(v2));
 		}
 	}
@@ -1918,7 +1918,7 @@ fn void weld_vertices_scoped(PolyMesh* self, double eps, uint[] vert_comp, List 
 		{
 			uint old_a = (uint)(entry.key >> 32);
 			uint old_b = (uint)entry.key;
-			if (old_a < old_vert_count && old_b < old_vert_count)
+			if (old_a < (usz)old_vert_count && old_b < (usz)old_vert_count)
 			{
 				uint a = remap[old_a];
 				uint b = remap[old_b];
@@ -2283,7 +2283,7 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 		{
 			uint ea = (uint)(entry.key >> 32);
 			uint eb = (uint)entry.key;
-			if (entry.value >= hard_thresh && ea != eb && ea < nv && eb < nv)
+			if (entry.value >= hard_thresh && ea != eb && ea < (usz)nv && eb < (usz)nv)
 			{
 				if (!has_hard_creases)
 				{
@@ -2368,21 +2368,21 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 			Vec3f nf = kmath::vec3d_to_f(n);
 			Vec2f uv = has_uvs ? self.uvs[slot] : (Vec2f){};
 			uint found = uint::max;
-			for (uint cur = out_head[vi]; cur != uint::max; cur = out_next[cur])
+			for (uint cur = out_head[vi]; cur != uint::max; cur = out_next[(sz)cur])
 			{
-				if (out_mat[cur] != f.material || out.normals[cur] != nf) continue;
-				if (has_uvs && out.uvs[cur] != uv) continue;
+				if (out_mat[(sz)cur] != f.material || out.normals[(sz)cur] != nf) continue;
+				if (has_uvs && out.uvs[(sz)cur] != uv) continue;
 				found = cur;
 				break;
 			}
 			if (found == uint::max)
 			{
 				found = (uint)out.positions.len();
-				out.positions.push(kmath::vec3d_to_f(self.verts[vi] - self.pivot));
+				out.positions.push(kmath::vec3d_to_f(self.verts[(sz)vi] - self.pivot));
 				out.normals.push(nf);
 				if (has_uvs) out.uvs.push(uv);
-				if (has_colors) out.colors.push(self.vcolors[vi]);
-				if (has_skin) out.skin.push(self.skin[vi]);
+				if (has_colors) out.colors.push(self.vcolors[(sz)vi]);
+				if (has_skin) out.skin.push(self.skin[(sz)vi]);
 				out_mat.push(f.material);
 				out_next.push(out_head[vi]);
 				out_head[vi] = found;

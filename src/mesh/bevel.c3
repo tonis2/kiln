@@ -92,7 +92,7 @@ fn Vec3d bevel_quad_bezier(Vec3d p0, Vec3d ctrl, Vec3d p1, double t) @local @inl
 
 fn Vec3d bevel_edge_unit_dir(PolyMesh* m, uint v, uint nb, double* out_len = null) @local @inline
 {
-	Vec3d d = m.verts[nb] - m.verts[v];
+	Vec3d d = m.verts[(sz)nb] - m.verts[(sz)v];
 	double len = math::sqrt(d.dot(d));
 	if (out_len != null) *out_len = len;
 	if (len <= 1e-15) return { 0, 0, 0 };
@@ -187,7 +187,7 @@ fn Vec3d bevel_two_edge_disp(
 	}
 
 	// Extremely acute spike (< ~18 deg): push toward face centroid with bounded length.
-	Vec3d to_centroid = kmath::vec3d_safe_norm(face_centroid(m, face_idx) - m.verts[v]);
+	Vec3d to_centroid = kmath::vec3d_safe_norm(face_centroid(m, face_idx) - m.verts[(sz)v]);
 	if (to_centroid.dot(to_centroid) > 0.5)
 	{
 		return to_centroid * (1.0 / math::sqrt(BEVEL_MIN_MITER_DENOM));
@@ -285,9 +285,9 @@ fn void bevel_emit_corner_tri_patch(
 	//   arc0: C -> A (i == 0, j = segs..0)
 	uint[MAX_BEVEL_SEGS + 1][MAX_BEVEL_SEGS + 1] grid;
 
-	Vec3d pa = out.verts[arc1[0]];
-	Vec3d pb = out.verts[arc1[segs]];
-	Vec3d pc = out.verts[arc2[segs]];
+	Vec3d pa = out.verts[(sz)arc1[0]];
+	Vec3d pb = out.verts[(sz)arc1[segs]];
+	Vec3d pc = out.verts[(sz)arc2[segs]];
 	double inv_s = 1.0 / (double)segs;
 
 	for (int i = 0; i <= segs; i++)
@@ -378,7 +378,7 @@ fn void bevel_emit_corner_ngon_patch(
 		double alpha = (double)r / (double)ring_count;
 		for (sz i = 0; i < n; i++)
 		{
-			Vec3d p_outer = out.verts[ring0[i]];
+			Vec3d p_outer = out.verts[(sz)ring0[i]];
 			Vec3d mid_ctrl = (p_outer + c_v) * 0.5;
 			Vec3d p = bevel_quad_bezier(p_outer, mid_ctrl, c_corner, alpha);
 			cur_ring[i] = out.add_vert(p);
@@ -464,7 +464,7 @@ fn bool bevel_build_topology(BevelPlan* plan, List {UndirectedEdge}* sel_edges) 
 				edge_map[key] = ei;
 			}
 
-			BevelEdge* e = &plan.edges[ei];
+			BevelEdge* e = &plan.edges[(sz)ei];
 			if (a == lo)
 			{
 				if (e.fwd_count == 0) e.face_left = fi;
@@ -494,7 +494,7 @@ fn bool bevel_build_topology(BevelPlan* plan, List {UndirectedEdge}* sel_edges) 
 		ulong key = undirected_edge_key(se.a, se.b);
 		if (try ei = edge_map[key])
 		{
-			if (plan.edges[ei].manifold) plan.edges[ei].selected = true;
+			if (plan.edges[(sz)ei].manifold) plan.edges[(sz)ei].selected = true;
 		}
 	}
 	return true;
@@ -548,8 +548,8 @@ fn bool bevel_build_vertex_fans(BevelPlan* plan) @local
 				ok = false;
 				break;
 			}
-			BevelEdge out_e = plan.edges[out_ei];
-			BevelEdge in_e = plan.edges[in_ei];
+			BevelEdge out_e = plan.edges[(sz)out_ei];
+			BevelEdge in_e = plan.edges[(sz)in_ei];
 			if (!out_e.manifold || !in_e.manifold)
 			{
 				ok = false;
@@ -637,7 +637,7 @@ fn bool bevel_plan_and_clamp(BevelPlan* plan, double width) @local
 		vp.sel_start = plan.vert_sel_spokes.len();
 		for (sz i = 0; i < vp.fan_deg; i++)
 		{
-			if (plan.edges[fan[i].edge_idx].selected) plan.vert_sel_spokes.push(i);
+			if (plan.edges[(sz)fan[i].edge_idx].selected) plan.vert_sel_spokes.push(i);
 		}
 		sz k = plan.vert_sel_spokes.len() - vp.sel_start;
 		vp.sel_count = k;
@@ -727,7 +727,7 @@ fn bool bevel_plan_and_clamp(BevelPlan* plan, double width) @local
 					Vec3d u_mid = (w_slice[(wi + k - 1) % k] + w_slice[wi]) * 0.5;
 					Vec3d e_dir = bevel_edge_unit_dir(m, (uint)vi, sp.nb);
 					double proj_rate = u_mid.dot(e_dir);
-					BevelEdge* e = &plan.edges[sp.edge_idx];
+					BevelEdge* e = &plan.edges[(sz)sp.edge_idx];
 					if (e.v0 == (uint)vi)
 					{
 						e.proj0_rate = proj_rate;
@@ -750,7 +750,7 @@ fn bool bevel_plan_and_clamp(BevelPlan* plan, double width) @local
 		{
 			sz s0 = f.start + ci;
 			sz s1 = f.start + (ci + 1) % f.count;
-			Vec3d ev = m.verts[m.face_verts[s1]] - m.verts[m.face_verts[s0]];
+			Vec3d ev = m.verts[(sz)m.face_verts[s1]] - m.verts[(sz)m.face_verts[s0]];
 			double len = math::sqrt(ev.dot(ev));
 			if (len <= 1e-15) continue;
 			Vec3d dir = ev / len;
@@ -768,7 +768,7 @@ fn bool bevel_plan_and_clamp(BevelPlan* plan, double width) @local
 		if (!e.selected) continue;
 		double total_proj = math::max(e.proj0_rate, 0.0) + math::max(e.proj1_rate, 0.0);
 		if (total_proj <= 1e-12) continue;
-		Vec3d ev = m.verts[e.v1] - m.verts[e.v0];
+		Vec3d ev = m.verts[(sz)e.v1] - m.verts[(sz)e.v0];
 		double len = math::sqrt(ev.dot(ev));
 		if (len <= 1e-15) continue;
 		double lim = (BEVEL_EDGE_SHRINK_MAX * len) / total_proj;
@@ -842,7 +842,7 @@ fn void bevel_emit_vertices(BevelPlan* plan, PolyMesh* out) @local
 			}
 			tmp_arc[segs] = out.add_vert(p_ccw);
 
-			bevel_store_edge_arc(&plan.edges[fan[s0].edge_idx], (uint)vi, &plan.arc_verts, tmp_arc[:segs + 1]);
+			bevel_store_edge_arc(&plan.edges[(sz)fan[s0].edge_idx], (uint)vi, &plan.arc_verts, tmp_arc[:segs + 1]);
 			bevel_set_corner_single(fan[s_prev].corner_ccw, tmp_arc[0], plan.repl_start, plan.repl_len, &plan.repl_verts);
 			bevel_set_corner_single(fan[s0].corner_ccw, tmp_arc[segs], plan.repl_start, plan.repl_len, &plan.repl_verts);
 
@@ -869,8 +869,8 @@ fn void bevel_emit_vertices(BevelPlan* plan, PolyMesh* out) @local
 			tmp_arc[segs] = out.add_vert(p0);
 			for (int s = 0; s <= segs; s++) tmp_arc_rev[s] = tmp_arc[segs - s];
 
-			bevel_store_edge_arc(&plan.edges[fan[sel_idx[0]].edge_idx], (uint)vi, &plan.arc_verts, tmp_arc[:segs + 1]);
-			bevel_store_edge_arc(&plan.edges[fan[sel_idx[1]].edge_idx], (uint)vi, &plan.arc_verts, tmp_arc_rev[:segs + 1]);
+			bevel_store_edge_arc(&plan.edges[(sz)fan[sel_idx[0]].edge_idx], (uint)vi, &plan.arc_verts, tmp_arc[:segs + 1]);
+			bevel_store_edge_arc(&plan.edges[(sz)fan[sel_idx[1]].edge_idx], (uint)vi, &plan.arc_verts, tmp_arc_rev[:segs + 1]);
 
 			sz deg = vp.fan_deg;
 			sz count0 = (sel_idx[1] - sel_idx[0] + deg) % deg;
@@ -932,7 +932,7 @@ fn void bevel_emit_vertices(BevelPlan* plan, PolyMesh* out) @local
 				tmp_arc[segs] = id1;
 
 				sz arc_off = plan.arc_verts.len();
-				bevel_store_edge_arc(&plan.edges[sp.edge_idx], (uint)vi, &plan.arc_verts, tmp_arc[:segs + 1]);
+				bevel_store_edge_arc(&plan.edges[(sz)sp.edge_idx], (uint)vi, &plan.arc_verts, tmp_arc[:segs + 1]);
 				corner_arc_offsets.push(arc_off);
 			}
 

@@ -338,9 +338,9 @@ fn HighTriData? build_high_tri_data(
 			uint i2 = loop[t[2]];
 			if (i0 == i1 || i1 == i2 || i2 == i0) continue;
 
-			Vec3f p0 = out.verts[i0];
-			Vec3f p1 = out.verts[i1];
-			Vec3f p2 = out.verts[i2];
+			Vec3f p0 = out.verts[(sz)i0];
+			Vec3f p1 = out.verts[(sz)i1];
+			Vec3f p2 = out.verts[(sz)i2];
 			Vec3f cross_v = (p1 - p0).cross(p2 - p0);
 			float cross_len = math::sqrt(cross_v.dot(cross_v));
 			if (cross_len <= 1e-12f) continue;
@@ -386,9 +386,9 @@ fn HighTriData? build_high_tri_data(
 	{
 		collision::Triangle tri = out.tris[ti];
 		uint[3] wv = { vert_to_welded[tri.x], vert_to_welded[tri.y], vert_to_welded[tri.z] };
-		Vec3f p0 = welded_pos[wv[0]];
-		Vec3f p1 = welded_pos[wv[1]];
-		Vec3f p2 = welded_pos[wv[2]];
+		Vec3f p0 = welded_pos[(sz)wv[0]];
+		Vec3f p1 = welded_pos[(sz)wv[1]];
+		Vec3f p2 = welded_pos[(sz)wv[2]];
 		float[3] angs = {
 			corner_angle_rad(p0, p1, p2),
 			corner_angle_rad(p1, p2, p0),
@@ -558,9 +558,9 @@ fn void rasterize_tri_range_regions(
 		uint i0 = low_tri.indices[ti * 3 + 0];
 		uint i1 = low_tri.indices[ti * 3 + 1];
 		uint i2 = low_tri.indices[ti * 3 + 2];
-		Vec2f uv0 = low_tri.uvs[i0];
-		Vec2f uv1 = low_tri.uvs[i1];
-		Vec2f uv2 = low_tri.uvs[i2];
+		Vec2f uv0 = low_tri.uvs[(sz)i0];
+		Vec2f uv1 = low_tri.uvs[(sz)i1];
+		Vec2f uv2 = low_tri.uvs[(sz)i2];
 		Vec2f p0 = { uv0.x * f_w, uv0.y * f_h };
 		Vec2f p1 = { uv1.x * f_w, uv1.y * f_h };
 		Vec2f p2 = { uv2.x * f_w, uv2.y * f_h };

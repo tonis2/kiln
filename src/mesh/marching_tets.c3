@@ -590,7 +590,7 @@ fn bool mt_vertex_move_is_safe(PolyMesh* mesh, uint vi, Vec3d cand, MtTriFan* fa
 {
 	if (!kmath::is_finite_vec3d(cand)) return false;
 
-	Vec3d old_pos = mesh.verts[vi];
+	Vec3d old_pos = mesh.verts[(sz)vi];
 	sz cur = fan.vert_tri_head[vi];
 	while (cur >= 0)
 	{
@@ -600,18 +600,18 @@ fn bool mt_vertex_move_is_safe(PolyMesh* mesh, uint vi, Vec3d cand, MtTriFan* fa
 		uint i1 = mesh.face_verts[base + 1];
 		uint i2 = mesh.face_verts[base + 2];
 
-		Vec3d o0 = i0 == vi ? old_pos : mesh.verts[i0];
-		Vec3d o1 = i1 == vi ? old_pos : mesh.verts[i1];
-		Vec3d o2 = i2 == vi ? old_pos : mesh.verts[i2];
+		Vec3d o0 = i0 == vi ? old_pos : mesh.verts[(sz)i0];
+		Vec3d o1 = i1 == vi ? old_pos : mesh.verts[(sz)i1];
+		Vec3d o2 = i2 == vi ? old_pos : mesh.verts[(sz)i2];
 		Vec3d old_cross = (o1 - o0).cross(o2 - o0);
 		double old_len_sq = old_cross.dot(old_cross);
 		if (old_len_sq <= 0.0) return false;
 		double old_len = math::sqrt(old_len_sq);
 		double old_area = 0.5 * old_len;
 
-		Vec3d n0 = i0 == vi ? cand : mesh.verts[i0];
-		Vec3d n1 = i1 == vi ? cand : mesh.verts[i1];
-		Vec3d n2 = i2 == vi ? cand : mesh.verts[i2];
+		Vec3d n0 = i0 == vi ? cand : mesh.verts[(sz)i0];
+		Vec3d n1 = i1 == vi ? cand : mesh.verts[(sz)i1];
+		Vec3d n2 = i2 == vi ? cand : mesh.verts[(sz)i2];
 		Vec3d new_cross = (n1 - n0).cross(n2 - n0);
 		double new_len_sq = new_cross.dot(new_cross);
 		if (new_len_sq <= 0.0) return false;
@@ -683,13 +683,13 @@ fn void mt_relax_project_verts(
 				uint i0 = mesh.face_verts[base];
 				uint i1 = mesh.face_verts[base + 1];
 				uint i2 = mesh.face_verts[base + 2];
-				norm_acc += (mesh.verts[i1] - mesh.verts[i0]).cross(mesh.verts[i2] - mesh.verts[i0]);
+				norm_acc += (mesh.verts[(sz)i1] - mesh.verts[(sz)i0]).cross(mesh.verts[(sz)i2] - mesh.verts[(sz)i0]);
 				for (sz k = 0; k < 3; k++)
 				{
 					uint u = mesh.face_verts[base + k];
 					if (u != (uint)vi)
 					{
-						sum += mesh.verts[u];
+						sum += mesh.verts[(sz)u];
 						count++;
 					}
 				}

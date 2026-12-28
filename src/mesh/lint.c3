@@ -1566,9 +1566,9 @@ fn LintColMesh build_world_collision_mesh(Scene* scene, PolyMesh* mesh, Allocato
 					if (mesh_has_tint)
 					{
 						tm.has_vcol = true;
-						Vec4f c0 = mesh.vcolors[v0];
-						Vec4f c1 = mesh.vcolors[v1];
-						Vec4f c2 = mesh.vcolors[v2];
+						Vec4f c0 = mesh.vcolors[(sz)v0];
+						Vec4f c1 = mesh.vcolors[(sz)v1];
+						Vec4f c2 = mesh.vcolors[(sz)v2];
 						tm.vcol = { { c0.x, c0.y, c0.z }, { c1.x, c1.y, c1.z }, { c2.x, c2.y, c2.z } };
 					}
 					out.col.triangles.push({ v0, v1, v2 });
@@ -1595,9 +1595,9 @@ fn LintColMesh build_world_collision_mesh(Scene* scene, PolyMesh* mesh, Allocato
 				if (mesh_has_tint)
 				{
 					tm.has_vcol = true;
-					Vec4f c0 = mesh.vcolors[v0];
-					Vec4f c1 = mesh.vcolors[v1];
-					Vec4f c2 = mesh.vcolors[v2];
+					Vec4f c0 = mesh.vcolors[(sz)v0];
+					Vec4f c1 = mesh.vcolors[(sz)v1];
+					Vec4f c2 = mesh.vcolors[(sz)v2];
 					tm.vcol = { { c0.x, c0.y, c0.z }, { c1.x, c1.y, c1.z }, { c2.x, c2.y, c2.z } };
 				}
 				out.col.triangles.push({ v0, v1, v2 });

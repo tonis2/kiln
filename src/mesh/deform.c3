@@ -143,7 +143,7 @@ fn PolyMesh subdivide_linear_once(PolyMesh* src, Allocator allocator) @local => 
 		{
 			uint va = src.face_verts[f.start + i];
 			uint vb = src.face_verts[f.start + (i + 1) % f.count];
-			centroid += src.verts[va];
+			centroid += src.verts[(sz)va];
 
 			ulong key = undirected_edge_key(va, vb);
 			uint mid_idx;
@@ -153,7 +153,7 @@ fn PolyMesh subdivide_linear_once(PolyMesh* src, Allocator allocator) @local => 
 			}
 			else
 			{
-				mid_idx = out.add_vert((src.verts[va] + src.verts[vb]) * 0.5);
+				mid_idx = out.add_vert((src.verts[(sz)va] + src.verts[(sz)vb]) * 0.5);
 				edge_mid[key] = mid_idx;
 			}
 			mids.push(mid_idx);
@@ -209,7 +209,7 @@ fn PolyMesh subdivide_linear_once(PolyMesh* src, Allocator allocator) @local => 
 			uint a = (uint)(entry.key >> 32);
 			uint b = (uint)entry.key;
 			double w = entry.value;
-			if (w > 0.0 && a != b && a < src_nv && b < src_nv)
+			if (w > 0.0 && a != b && a < (usz)src_nv && b < (usz)src_nv)
 			{
 				if (try mid = edge_mid[undirected_edge_key(a, b)])
 				{
@@ -822,8 +822,8 @@ fn PolyMesh? op_deform_displace(PolyMesh* m, double amplitude = 0.05, double sca
 				uint v_prev = loop[(i + count - 1) % count];
 				uint v_next = loop[(i + 1) % count];
 
-				Vec3d e1 = kmath::vec3d_safe_norm(out.verts[v_prev] - out.verts[vi]);
-				Vec3d e2 = kmath::vec3d_safe_norm(out.verts[v_next] - out.verts[vi]);
+				Vec3d e1 = kmath::vec3d_safe_norm(out.verts[(sz)v_prev] - out.verts[(sz)vi]);
+				Vec3d e2 = kmath::vec3d_safe_norm(out.verts[(sz)v_next] - out.verts[(sz)vi]);
 				if (e1.dot(e1) <= 1e-20 || e2.dot(e2) <= 1e-20) continue;
 				double angle = math::acos(math::clamp(e1.dot(e2), -1.0, 1.0));
 				vnormals[vi] += fn_d * angle;

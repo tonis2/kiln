@@ -263,96 +263,100 @@ fn bool parse_mtl_rgb(String rest, Vec3f* out) @local
 
 fn void parse_mtl_file(String mtl_path, HashMap {String, MaterialDef}* mtls) @local => @pool()
 {
-	char[]? raw = file::load(mem, mtl_path);
-	if (catch raw) return;
-	defer alloc::free(mem, raw);
+	$if env::WASM:
+		return;
+	$else
+		char[]? raw = file::load(mem, mtl_path);
+		if (catch raw) return;
+		defer alloc::free(mem, raw);
 
-	String text = (String)raw;
-	sz pos = 0;
-	DString scratch;
-	scratch.tinit(256);
+		String text = (String)raw;
+		sz pos = 0;
+		DString scratch;
+		scratch.tinit(256);
 
-	MtlEntry cur = { .def = mesh::default_material() };
-	cur.def.name = "";
-	String line;
+		MtlEntry cur = { .def = mesh::default_material() };
+		cur.def.name = "";
+		String line;
 
-	while (read_logical_line(text, &pos, &scratch, &line))
-	{
-		String clean = strip_obj_comment(line);
-		if (clean.len == 0) continue;
-
-		String rest = clean;
-		String cmd = next_obj_token(&rest);
-		rest = rest.trim();
-
-		if (cmd == "newmtl")
+		while (read_logical_line(text, &pos, &scratch, &line))
 		{
-			commit_mtl_entry(mtls, &cur);
-			cur = { .def = mesh::default_material() };
-			cur.def.name = rest.len > 0 ? rest.copy(tmem) : "";
-			continue;
-		}
-		if (cur.def.name.len == 0) continue;
+			String clean = strip_obj_comment(line);
+			if (clean.len == 0) continue;
 
-		switch (cmd)
-		{
-			case "Kd":
-				Vec3f col;
-				if (parse_mtl_rgb(rest, &col))
-				{
-					cur.def.base_color.x = col.x;
-					cur.def.base_color.y = col.y;
-					cur.def.base_color.z = col.z;
-				}
-			case "Ks":
-				Vec3f spec;
-				if (parse_mtl_rgb(rest, &spec))
-				{
-					cur.def.has_specular = true;
-					cur.def.specular = 1.0f;
-					cur.def.specular_color = spec;
-				}
-			case "Ke":
-				Vec3f em;
-				if (parse_mtl_rgb(rest, &em))
-				{
-					cur.def.emissive = em;
-					if (em.x > 0.0f || em.y > 0.0f || em.z > 0.0f) cur.def.emissive_strength = 1.0f;
-				}
-			case "Ns":
-				if (cur.has_pr) continue;
-				if (try ns = parse_obj_double(next_obj_token(&rest)))
-				{
-					float rough = math::sqrt(2.0f / (math::max((float)ns, 0.0f) + 2.0f));
-					cur.def.roughness = math::clamp(rough, 0.04f, 1.0f);
-				}
-			case "d":
-				if (try alpha = parse_obj_double(next_obj_token(&rest)))
-				{
-					cur.def.base_color.w = math::clamp((float)alpha, 0.0f, 1.0f);
-				}
-			case "Tr":
-				if (try tr = parse_obj_double(next_obj_token(&rest)))
-				{
-					cur.def.base_color.w = math::clamp(1.0f - (float)tr, 0.0f, 1.0f);
-				}
-			case "Pm":
-				if (try pm = parse_obj_double(next_obj_token(&rest)))
-				{
-					cur.def.metallic = math::clamp((float)pm, 0.0f, 1.0f);
-				}
-			case "Pr":
-				if (try pr = parse_obj_double(next_obj_token(&rest)))
-				{
-					cur.def.roughness = math::clamp((float)pr, 0.0f, 1.0f);
-					cur.has_pr = true;
-				}
-			default:
+			String rest = clean;
+			String cmd = next_obj_token(&rest);
+			rest = rest.trim();
+
+			if (cmd == "newmtl")
+			{
+				commit_mtl_entry(mtls, &cur);
+				cur = { .def = mesh::default_material() };
+				cur.def.name = rest.len > 0 ? rest.copy(tmem) : "";
 				continue;
-		}
-	}
+			}
+			if (cur.def.name.len == 0) continue;
 
-	commit_mtl_entry(mtls, &cur);
+			switch (cmd)
+			{
+				case "Kd":
+					Vec3f col;
+					if (parse_mtl_rgb(rest, &col))
+					{
+						cur.def.base_color.x = col.x;
+						cur.def.base_color.y = col.y;
+						cur.def.base_color.z = col.z;
+					}
+				case "Ks":
+					Vec3f spec;
+					if (parse_mtl_rgb(rest, &spec))
+					{
+						cur.def.has_specular = true;
+						cur.def.specular = 1.0f;
+						cur.def.specular_color = spec;
+					}
+				case "Ke":
+					Vec3f em;
+					if (parse_mtl_rgb(rest, &em))
+					{
+						cur.def.emissive = em;
+						if (em.x > 0.0f || em.y > 0.0f || em.z > 0.0f) cur.def.emissive_strength = 1.0f;
+					}
+				case "Ns":
+					if (cur.has_pr) continue;
+					if (try ns = parse_obj_double(next_obj_token(&rest)))
+					{
+						float rough = math::sqrt(2.0f / (math::max((float)ns, 0.0f) + 2.0f));
+						cur.def.roughness = math::clamp(rough, 0.04f, 1.0f);
+					}
+				case "d":
+					if (try alpha = parse_obj_double(next_obj_token(&rest)))
+					{
+						cur.def.base_color.w = math::clamp((float)alpha, 0.0f, 1.0f);
+					}
+				case "Tr":
+					if (try tr = parse_obj_double(next_obj_token(&rest)))
+					{
+						cur.def.base_color.w = math::clamp(1.0f - (float)tr, 0.0f, 1.0f);
+					}
+				case "Pm":
+					if (try pm = parse_obj_double(next_obj_token(&rest)))
+					{
+						cur.def.metallic = math::clamp((float)pm, 0.0f, 1.0f);
+					}
+				case "Pr":
+					if (try pr = parse_obj_double(next_obj_token(&rest)))
+					{
+						cur.def.roughness = math::clamp((float)pr, 0.0f, 1.0f);
+						cur.has_pr = true;
+					}
+				default:
+					continue;
+			}
+		}
+
+		commit_mtl_entry(mtls, &cur);
+	$endif
 }
 
 fn void update_active_obj_region(
@@ -410,220 +414,224 @@ fn mesh::PolyMesh? import_obj(
 	ObjImportOptions opts = default_obj_import_options(),
 	Allocator allocator = mem) => @pool()
 {
-	char[]? raw_bytes = file::load(mem, path);
-	if (catch raw_bytes) return IMPORT_OPEN_FAILED~;
-	defer alloc::free(mem, raw_bytes);
-	if (raw_bytes.len == 0) return IMPORT_EMPTY_MESH~;
+	$if env::WASM:
+		return IMPORT_OPEN_FAILED~;
+	$else
+		char[]? raw_bytes = file::load(mem, path);
+		if (catch raw_bytes) return IMPORT_OPEN_FAILED~;
+		defer alloc::free(mem, raw_bytes);
+		if (raw_bytes.len == 0) return IMPORT_EMPTY_MESH~;
 
-	double eff_scale = (math::is_finite(opts.scale) && opts.scale > 0.0) ? opts.scale : 1.0;
+		double eff_scale = (math::is_finite(opts.scale) && opts.scale > 0.0) ? opts.scale : 1.0;
 
-	List {Vec3d} raw_verts;
-	raw_verts.init(mem, 1024);
-	defer raw_verts.free();
+		List {Vec3d} raw_verts;
+		raw_verts.init(mem, 1024);
+		defer raw_verts.free();
 
-	List {uint} vert_remap;
-	vert_remap.init(mem, 1024);
-	defer vert_remap.free();
+		List {uint} vert_remap;
+		vert_remap.init(mem, 1024);
+		defer vert_remap.free();
 
-	List {Vec2f} raw_uvs;
-	raw_uvs.init(mem, 1024);
-	defer raw_uvs.free();
+		List {Vec2f} raw_uvs;
+		raw_uvs.init(mem, 1024);
+		defer raw_uvs.free();
 
-	HashMap {String, MaterialDef} mtl_defs;
-	mtl_defs.init(mem, 16);
-	defer
-	{
-		mtl_defs.@each_entry(; entry)
+		HashMap {String, MaterialDef} mtl_defs;
+		mtl_defs.init(mem, 16);
+		defer
 		{
-			if (entry.value.name.len > 0) alloc::free(mem, entry.value.name);
-		};
-		mtl_defs.free();
-	}
-
-	HashMap {String, MatId} used_mats;
-	used_mats.tinit(16);
-
-	mesh::PolyMesh result;
-	result.init(allocator);
-	defer catch result.free();
-
-	List {ObjCornerRef} corner_buf;
-	corner_buf.tinit(16);
-	List {uint} loop_verts;
-	loop_verts.tinit(16);
-	List {Vec2f} loop_uvs;
-	loop_uvs.tinit(16);
-
-	String cur_object = "";
-	String cur_group = "";
-	String cached_tag_name = "";
-	RegionId cur_rid = 0;
-	MatId cur_mat = 0;
-	FaceSmoothMode cur_smooth = INHERIT;
-	bool all_have_uvs = true;
-
-	String text = (String)raw_bytes;
-	sz pos = 0;
-	DString scratch;
-	scratch.tinit(256);
-	String line;
-
-	while (read_logical_line(text, &pos, &scratch, &line))
-	{
-		String clean = strip_obj_comment(line);
-		if (clean.len == 0) continue;
-
-		String rest = clean;
-		String cmd = next_obj_token(&rest);
-		rest = rest.trim();
-
-		switch (cmd)
-		{
-			case "v":
-				double x = parse_obj_double(next_obj_token(&rest))! * eff_scale;
-				double y = parse_obj_double(next_obj_token(&rest))! * eff_scale;
-				double z = parse_obj_double(next_obj_token(&rest))! * eff_scale;
-				Vec3d p = { x, y, z };
-				if (!kmath::is_finite_vec3d(p)) return IMPORT_OPEN_FAILED~;
-				raw_verts.push(p);
-				vert_remap.push(uint::max);
-
-			case "vt":
-				double u = parse_obj_double(next_obj_token(&rest))!;
-				String v_tok = next_obj_token(&rest);
-				double v = v_tok.len > 0 ? parse_obj_double(v_tok)! : 0.0;
-				Vec2f uv = { (float)u, 1.0f - (float)v };
-				if (!math::is_finite(uv.x) || !math::is_finite(uv.y)) return IMPORT_OPEN_FAILED~;
-				raw_uvs.push(uv);
-
-			case "vn":
-				continue;
-
-			case "s":
-				String s_tok = next_obj_token(&rest);
-				if (s_tok == "0" || s_tok == "off" || s_tok == "OFF")
-				{
-					cur_smooth = FLAT;
-				}
-				else if (s_tok.len > 0)
-				{
-					cur_smooth = INHERIT;
-				}
-
-			case "o":
-				cur_object = rest.len > 0 ? rest.tcopy() : "";
-				cur_group = "";
-				if (opts.groups_as_tags)
-				{
-					update_active_obj_region(&result, cur_group, cur_object, &cached_tag_name, &cur_rid);
-				}
-
-			case "g":
-				String g_tok = next_obj_token(&rest);
-				cur_group = is_clear_group_token(g_tok) ? "" : g_tok.tcopy();
-				if (opts.groups_as_tags)
-				{
-					update_active_obj_region(&result, cur_group, cur_object, &cached_tag_name, &cur_rid);
-				}
-
-			case "mtllib":
-				if (opts.import_materials && scene != null && rest.len > 0)
-				{
-					String mtl_path = resolve_sibling_path(path, rest);
-					if (mtl_path.len > 0) parse_mtl_file(mtl_path, &mtl_defs);
-				}
-
-			case "usemtl":
-				if (opts.import_materials && scene != null && rest.len > 0)
-				{
-					if (try cached_id = used_mats[rest])
-					{
-						cur_mat = cached_id;
-					}
-					else if (try mtl_def = mtl_defs[rest])
-					{
-						cur_mat = scene.upsert_material(mtl_def);
-						used_mats[rest] = cur_mat;
-					}
-					else if (try existing_id = scene.find_material(rest))
-					{
-						cur_mat = existing_id;
-						used_mats[rest] = cur_mat;
-					}
-					else
-					{
-						MaterialDef def = mesh::default_material();
-						def.name = rest;
-						cur_mat = scene.upsert_material(def);
-						used_mats[rest] = cur_mat;
-					}
-				}
-
-			case "f":
-				if (result.faces.len() >= IMPORT_MAX_FACES) return IMPORT_BUDGET_EXCEEDED~;
-				corner_buf.clear();
-				sz v_cnt = raw_verts.len();
-				sz uv_cnt = raw_uvs.len();
-				bool face_has_uvs = true;
-				while (true)
-				{
-					String c_tok = next_obj_token(&rest);
-					if (c_tok.len == 0) break;
-					ObjCornerRef cref = parse_obj_corner(c_tok, v_cnt, uv_cnt)!;
-					if (!cref.has_uv) face_has_uvs = false;
-					corner_buf.push(cref);
-				}
-				if (corner_buf.len() < 3) continue;
-
-				loop_verts.clear();
-				loop_uvs.clear();
-				foreach (c : corner_buf)
-				{
-					uint dst_vi = vert_remap[c.vert_idx];
-					if (dst_vi == uint::max)
-					{
-						dst_vi = result.add_vert(raw_verts[c.vert_idx]);
-						vert_remap[c.vert_idx] = dst_vi;
-					}
-					if (loop_verts.len() > 0 && loop_verts[^1] == dst_vi) continue;
-					loop_verts.push(dst_vi);
-					if (all_have_uvs && face_has_uvs) loop_uvs.push(raw_uvs[c.uv_idx]);
-				}
-				while (loop_verts.len() > 1 && loop_verts[^1] == loop_verts[0])
-				{
-					(void)loop_verts.pop();
-					if (loop_uvs.len() > 0) (void)loop_uvs.pop();
-				}
-				if (loop_verts.len() < 3) continue;
-
-				if (!face_has_uvs && all_have_uvs)
-				{
-					all_have_uvs = false;
-					result.uvs.clear();
-				}
-				if (all_have_uvs)
-				{
-					result.uvs.push_all(loop_uvs.array_view());
-				}
-				result.add_face(loop_verts.array_view(), cur_mat, cur_smooth, 0.0f, 0.0f, cur_rid);
-
-			default:
-				continue;
+			mtl_defs.@each_entry(; entry)
+			{
+				if (entry.value.name.len > 0) alloc::free(mem, entry.value.name);
+			};
+			mtl_defs.free();
 		}
-	}
 
-	if (result.faces.len() == 0) return IMPORT_EMPTY_MESH~;
+		HashMap {String, MatId} used_mats;
+		used_mats.tinit(16);
 
-	if (opts.weld)
-	{
-		double eps = (math::is_finite(opts.weld_eps) && opts.weld_eps > 0.0) ? opts.weld_eps : 1e-6;
-		result.weld_vertices(eps);
+		mesh::PolyMesh result;
+		result.init(allocator);
+		defer catch result.free();
+
+		List {ObjCornerRef} corner_buf;
+		corner_buf.tinit(16);
+		List {uint} loop_verts;
+		loop_verts.tinit(16);
+		List {Vec2f} loop_uvs;
+		loop_uvs.tinit(16);
+
+		String cur_object = "";
+		String cur_group = "";
+		String cached_tag_name = "";
+		RegionId cur_rid = 0;
+		MatId cur_mat = 0;
+		FaceSmoothMode cur_smooth = INHERIT;
+		bool all_have_uvs = true;
+
+		String text = (String)raw_bytes;
+		sz pos = 0;
+		DString scratch;
+		scratch.tinit(256);
+		String line;
+
+		while (read_logical_line(text, &pos, &scratch, &line))
+		{
+			String clean = strip_obj_comment(line);
+			if (clean.len == 0) continue;
+
+			String rest = clean;
+			String cmd = next_obj_token(&rest);
+			rest = rest.trim();
+
+			switch (cmd)
+			{
+				case "v":
+					double x = parse_obj_double(next_obj_token(&rest))! * eff_scale;
+					double y = parse_obj_double(next_obj_token(&rest))! * eff_scale;
+					double z = parse_obj_double(next_obj_token(&rest))! * eff_scale;
+					Vec3d p = { x, y, z };
+					if (!kmath::is_finite_vec3d(p)) return IMPORT_OPEN_FAILED~;
+					raw_verts.push(p);
+					vert_remap.push(uint::max);
+
+				case "vt":
+					double u = parse_obj_double(next_obj_token(&rest))!;
+					String v_tok = next_obj_token(&rest);
+					double v = v_tok.len > 0 ? parse_obj_double(v_tok)! : 0.0;
+					Vec2f uv = { (float)u, 1.0f - (float)v };
+					if (!math::is_finite(uv.x) || !math::is_finite(uv.y)) return IMPORT_OPEN_FAILED~;
+					raw_uvs.push(uv);
+
+				case "vn":
+					continue;
+
+				case "s":
+					String s_tok = next_obj_token(&rest);
+					if (s_tok == "0" || s_tok == "off" || s_tok == "OFF")
+					{
+						cur_smooth = FLAT;
+					}
+					else if (s_tok.len > 0)
+					{
+						cur_smooth = INHERIT;
+					}
+
+				case "o":
+					cur_object = rest.len > 0 ? rest.tcopy() : "";
+					cur_group = "";
+					if (opts.groups_as_tags)
+					{
+						update_active_obj_region(&result, cur_group, cur_object, &cached_tag_name, &cur_rid);
+					}
+
+				case "g":
+					String g_tok = next_obj_token(&rest);
+					cur_group = is_clear_group_token(g_tok) ? "" : g_tok.tcopy();
+					if (opts.groups_as_tags)
+					{
+						update_active_obj_region(&result, cur_group, cur_object, &cached_tag_name, &cur_rid);
+					}
+
+				case "mtllib":
+					if (opts.import_materials && scene != null && rest.len > 0)
+					{
+						String mtl_path = resolve_sibling_path(path, rest);
+						if (mtl_path.len > 0) parse_mtl_file(mtl_path, &mtl_defs);
+					}
+
+				case "usemtl":
+					if (opts.import_materials && scene != null && rest.len > 0)
+					{
+						if (try cached_id = used_mats[rest])
+						{
+							cur_mat = cached_id;
+						}
+						else if (try mtl_def = mtl_defs[rest])
+						{
+							cur_mat = scene.upsert_material(mtl_def);
+							used_mats[rest] = cur_mat;
+						}
+						else if (try existing_id = scene.find_material(rest))
+						{
+							cur_mat = existing_id;
+							used_mats[rest] = cur_mat;
+						}
+						else
+						{
+							MaterialDef def = mesh::default_material();
+							def.name = rest;
+							cur_mat = scene.upsert_material(def);
+							used_mats[rest] = cur_mat;
+						}
+					}
+
+				case "f":
+					if (result.faces.len() >= IMPORT_MAX_FACES) return IMPORT_BUDGET_EXCEEDED~;
+					corner_buf.clear();
+					sz v_cnt = raw_verts.len();
+					sz uv_cnt = raw_uvs.len();
+					bool face_has_uvs = true;
+					while (true)
+					{
+						String c_tok = next_obj_token(&rest);
+						if (c_tok.len == 0) break;
+						ObjCornerRef cref = parse_obj_corner(c_tok, v_cnt, uv_cnt)!;
+						if (!cref.has_uv) face_has_uvs = false;
+						corner_buf.push(cref);
+					}
+					if (corner_buf.len() < 3) continue;
+
+					loop_verts.clear();
+					loop_uvs.clear();
+					foreach (c : corner_buf)
+					{
+						uint dst_vi = vert_remap[c.vert_idx];
+						if (dst_vi == uint::max)
+						{
+							dst_vi = result.add_vert(raw_verts[c.vert_idx]);
+							vert_remap[c.vert_idx] = dst_vi;
+						}
+						if (loop_verts.len() > 0 && loop_verts[^1] == dst_vi) continue;
+						loop_verts.push(dst_vi);
+						if (all_have_uvs && face_has_uvs) loop_uvs.push(raw_uvs[c.uv_idx]);
+					}
+					while (loop_verts.len() > 1 && loop_verts[^1] == loop_verts[0])
+					{
+						(void)loop_verts.pop();
+						if (loop_uvs.len() > 0) (void)loop_uvs.pop();
+					}
+					if (loop_verts.len() < 3) continue;
+
+					if (!face_has_uvs && all_have_uvs)
+					{
+						all_have_uvs = false;
+						result.uvs.clear();
+					}
+					if (all_have_uvs)
+					{
+						result.uvs.push_all(loop_uvs.array_view());
+					}
+					result.add_face(loop_verts.array_view(), cur_mat, cur_smooth, 0.0f, 0.0f, cur_rid);
+
+				default:
+					continue;
+			}
+		}
+
 		if (result.faces.len() == 0) return IMPORT_EMPTY_MESH~;
-	}
 
-	finalize_imported_placement(&result, opts.center, opts.ground);
+		if (opts.weld)
+		{
+			double eps = (math::is_finite(opts.weld_eps) && opts.weld_eps > 0.0) ? opts.weld_eps : 1e-6;
+			result.weld_vertices(eps);
+			if (result.faces.len() == 0) return IMPORT_EMPTY_MESH~;
+		}
 
-	return result;
+		finalize_imported_placement(&result, opts.center, opts.ground);
+
+		return result;
+	$endif
 }
 
 <*

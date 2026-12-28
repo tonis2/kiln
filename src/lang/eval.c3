@@ -6030,87 +6030,91 @@ extern fn char* posix_realpath(ZString path, char* resolved_path) @cname("realpa
 *>
 fn String? resolve_current_exe_dir(Allocator allocator)
 {
-	String out_heap = "";
-	bool caller_passed_tmem = (allocator == tmem);
-	@pool()
-	{
-		String exe_path = "";
+	$if env::WASM:
+		return EVAL_ERROR~;
+	$else
+		String out_heap = "";
+		bool caller_passed_tmem = (allocator == tmem);
+		@pool()
+		{
+			String exe_path = "";
 
-		$switch:
-			$case env::DARWIN:
-				char[4096] buf;
-				uint size = buf.len;
-				if (darwin::darwin_NSGetExecutablePath(&buf, &size) == 0)
-				{
-					exe_path = ((ZString)&buf).str_view();
-				}
-				else if (size > buf.len)
-				{
-					char[] dyn_buf = alloc::new_array(tmem, char, (sz)size + 1);
-					if (darwin::darwin_NSGetExecutablePath(dyn_buf.ptr, &size) == 0)
+			$switch:
+				$case env::DARWIN:
+					char[4096] buf;
+					uint size = buf.len;
+					if (darwin::darwin_NSGetExecutablePath(&buf, &size) == 0)
 					{
-						exe_path = ((ZString)dyn_buf.ptr).str_view();
+						exe_path = ((ZString)&buf).str_view();
+					}
+					else if (size > buf.len)
+					{
+						char[] dyn_buf = alloc::new_array(tmem, char, (sz)size + 1);
+						if (darwin::darwin_NSGetExecutablePath(dyn_buf.ptr, &size) == 0)
+						{
+							exe_path = ((ZString)dyn_buf.ptr).str_view();
+						}
+					}
+				$case env::LINUX:
+					char[4096] buf;
+					sz n = libc::readlink("/proc/self/exe", &buf, (int)(buf.len - 1));
+					if (n > 0 && n < buf.len)
+					{
+						buf[n] = '\0';
+						exe_path = ((ZString)&buf).str_view();
+					}
+				$case env::WIN32:
+					Char16[4096] wbuf;
+					Win32_DWORD n = win32::getModuleFileNameW(null, (Win32_LPWSTR)&wbuf, wbuf.len);
+					if (n > 0 && n < wbuf.len)
+					{
+						if (try s = string::tfrom_wstring((WString)&wbuf))
+						{
+							exe_path = s;
+						}
+					}
+			$endswitch
+
+			if (exe_path.len == 0) return EVAL_ERROR~;
+
+			String resolved_exe = "";
+			$if env::POSIX:
+				char* resolved = posix_realpath(exe_path.zstr_tcopy(), null);
+				if (resolved != null)
+				{
+					defer libc::free(resolved);
+					String canon = ((ZString)resolved).str_view();
+					if (canon.len > 0)
+					{
+						resolved_exe = canon.tcopy();
 					}
 				}
-			$case env::LINUX:
-				char[4096] buf;
-				sz n = libc::readlink("/proc/self/exe", &buf, (int)(buf.len - 1));
-				if (n > 0 && n < buf.len)
-				{
-					buf[n] = '\0';
-					exe_path = ((ZString)&buf).str_view();
-				}
-			$case env::WIN32:
-				Char16[4096] wbuf;
-				Win32_DWORD n = win32::getModuleFileNameW(null, (Win32_LPWSTR)&wbuf, wbuf.len);
-				if (n > 0 && n < wbuf.len)
-				{
-					if (try s = string::tfrom_wstring((WString)&wbuf))
-					{
-						exe_path = s;
-					}
-				}
-		$endswitch
+			$endif
 
-		if (exe_path.len == 0) return EVAL_ERROR~;
-
-		String resolved_exe = "";
-		$if env::POSIX:
-			char* resolved = posix_realpath(exe_path.zstr_tcopy(), null);
-			if (resolved != null)
+			if (resolved_exe.len == 0)
 			{
-				defer libc::free(resolved);
-				String canon = ((ZString)resolved).str_view();
-				if (canon.len > 0)
+				if (try abs = exe_path.to_absolute_path(tmem))
 				{
-					resolved_exe = canon.tcopy();
+					resolved_exe = (String)abs;
+				}
+				else
+				{
+					resolved_exe = exe_path;
 				}
 			}
-		$endif
 
-		if (resolved_exe.len == 0)
-		{
-			if (try abs = exe_path.to_absolute_path(tmem))
+			Path exe_p = path::tnew(resolved_exe) ?? EVAL_ERROR~!;
+			String dir = exe_p.dirname();
+			if (dir.len == 0) return EVAL_ERROR~;
+			if (!caller_passed_tmem)
 			{
-				resolved_exe = (String)abs;
+				return dir.copy(allocator);
 			}
-			else
-			{
-				resolved_exe = exe_path;
-			}
-		}
-
-		Path exe_p = path::tnew(resolved_exe) ?? EVAL_ERROR~!;
-		String dir = exe_p.dirname();
-		if (dir.len == 0) return EVAL_ERROR~;
-		if (!caller_passed_tmem)
-		{
-			return dir.copy(allocator);
-		}
-		out_heap = dir.copy(mem);
-	};
-	defer out_heap.free(mem);
-	return out_heap.copy(allocator);
+			out_heap = dir.copy(mem);
+		};
+		defer out_heap.free(mem);
+		return out_heap.copy(allocator);
+	$endif
 }
 
 fn String? try_resolve_std_from_exe_dir(String exe_dir, String tail, Allocator allocator) @local => @pool()
@@ -6181,82 +6185,87 @@ fn String? EvalCtx.resolve_file_path(
 	bool fallback_raw_if_missing,
 	bool make_absolute_unsandboxed)
 {
-	if (raw_path.len == 0)
-	{
-		self.set_errorf(line, col, "%s path cannot be empty", op_name);
+	$if env::WASM:
+		self.set_errorf(line, col, "%s is not supported in WebAssembly", op_name);
 		return EVAL_ERROR~;
-	}
-	foreach (ch : raw_path)
-	{
-		if (ch == '\0')
+	$else
+		if (raw_path.len == 0)
 		{
-			self.set_errorf(line, col, "%s path cannot contain NUL bytes", op_name);
+			self.set_errorf(line, col, "%s path cannot be empty", op_name);
 			return EVAL_ERROR~;
 		}
-	}
-
-	if (self.ev.sandbox_root.len > 0)
-	{
-		String? target = sandbox::resolve_in_sandbox(
-			raw_path,
-			self.ev.sandbox_root,
-			self.ev.base_dir,
-			self.ev.allocator,
-			allow_root: false,
-			allow_absolute_inside: allow_absolute_in_sandbox
-		);
-		if (catch err = target)
+		foreach (ch : raw_path)
 		{
-			if (err == sandbox::SANDBOX_FORBIDDEN)
+			if (ch == '\0')
 			{
-				self.set_errorf(line, col, "Cannot %s '%s': path is not allowed under sandbox root", action_label, raw_path);
+				self.set_errorf(line, col, "%s path cannot contain NUL bytes", op_name);
+				return EVAL_ERROR~;
 			}
-			else
-			{
-				self.set_errorf(line, col, "Invalid %s path '%s'", kind_label, raw_path);
-			}
-			return EVAL_ERROR~;
 		}
-		if (require_exists && !file::is_file(target))
-		{
-			free_owned_str(&target, self.ev.allocator);
-			self.set_errorf(line, col, "Cannot %s '%s': file not found", action_label, raw_path);
-			return EVAL_ERROR~;
-		}
-		return target;
-	}
 
-	// Unsandboxed lookup: try `base_dir` for relative paths first, then CWD.
-	@pool()
-	{
-		Path? raw_norm = path::tnew(raw_path);
-		bool is_abs = @ok(raw_norm) ? (raw_norm.is_absolute() ?? false) : false;
-		if (!is_abs && self.ev.base_dir.len > 0)
+		if (self.ev.sandbox_root.len > 0)
 		{
-			if (try bp = path::tnew(self.ev.base_dir))
+			String? target = sandbox::resolve_in_sandbox(
+				raw_path,
+				self.ev.sandbox_root,
+				self.ev.base_dir,
+				self.ev.allocator,
+				allow_root: false,
+				allow_absolute_inside: allow_absolute_in_sandbox
+			);
+			if (catch err = target)
 			{
-				if (try full = bp.tappend(raw_path))
+				if (err == sandbox::SANDBOX_FORBIDDEN)
 				{
-					String fs = (String)full;
-					if (file::is_file(fs))
+					self.set_errorf(line, col, "Cannot %s '%s': path is not allowed under sandbox root", action_label, raw_path);
+				}
+				else
+				{
+					self.set_errorf(line, col, "Invalid %s path '%s'", kind_label, raw_path);
+				}
+				return EVAL_ERROR~;
+			}
+			if (require_exists && !file::is_file(target))
+			{
+				free_owned_str(&target, self.ev.allocator);
+				self.set_errorf(line, col, "Cannot %s '%s': file not found", action_label, raw_path);
+				return EVAL_ERROR~;
+			}
+			return target;
+		}
+
+		// Unsandboxed lookup: try `base_dir` for relative paths first, then CWD.
+		@pool()
+		{
+			Path? raw_norm = path::tnew(raw_path);
+			bool is_abs = @ok(raw_norm) ? (raw_norm.is_absolute() ?? false) : false;
+			if (!is_abs && self.ev.base_dir.len > 0)
+			{
+				if (try bp = path::tnew(self.ev.base_dir))
+				{
+					if (try full = bp.tappend(raw_path))
 					{
-						return copy_resolved_path(fs, make_absolute_unsandboxed, self.ev.allocator);
+						String fs = (String)full;
+						if (file::is_file(fs))
+						{
+							return copy_resolved_path(fs, make_absolute_unsandboxed, self.ev.allocator);
+						}
 					}
 				}
 			}
-		}
-		if (file::is_file(raw_path))
-		{
-			return copy_resolved_path(raw_path, make_absolute_unsandboxed, self.ev.allocator);
-		}
-	};
+			if (file::is_file(raw_path))
+			{
+				return copy_resolved_path(raw_path, make_absolute_unsandboxed, self.ev.allocator);
+			}
+		};
 
-	if (fallback_raw_if_missing)
-	{
-		return dup_owned_str(raw_path, self.ev.allocator);
-	}
-	self.set_errorf(line, col, "Cannot %s '%s': file not found", action_label, raw_path);
-	return EVAL_ERROR~;
+		if (fallback_raw_if_missing)
+		{
+			return dup_owned_str(raw_path, self.ev.allocator);
+		}
+		self.set_errorf(line, col, "Cannot %s '%s': file not found", action_label, raw_path);
+		return EVAL_ERROR~;
+	$endif
 }
 
 fn String? EvalCtx.resolve_asset_read_path(
@@ -6355,13 +6364,45 @@ fn String? EvalCtx.resolve_import_path(&self, String raw_path, sz line, sz col)
 	);
 }
 
+fn String? lookup_embedded_std(String raw_path) @local @feat(WASM)
+{
+	switch (raw_path)
+	{
+		case "std/anatomy.kiln":    return (String)$embed("../../std/anatomy.kiln");
+		case "std/anim.kiln":       return (String)$embed("../../std/anim.kiln");
+		case "std/arch.kiln":       return (String)$embed("../../std/arch.kiln");
+		case "std/characters.kiln": return (String)$embed("../../std/characters.kiln");
+		case "std/hardware.kiln":   return (String)$embed("../../std/hardware.kiln");
+		case "std/masks.kiln":      return (String)$embed("../../std/masks.kiln");
+		case "std/materials.kiln":  return (String)$embed("../../std/materials.kiln");
+		case "std/organic.kiln":    return (String)$embed("../../std/organic.kiln");
+		case "std/vfx.kiln":        return (String)$embed("../../std/vfx.kiln");
+		default:                    return EVAL_ERROR~;
+	}
+}
+
 fn void? EvalCtx.eval_import_stmt(&self, Stmt stmt)
 {
 	// Copy raw path before pushing any programs to `retained_programs` (which could reallocate it).
 	String raw_path = dup_owned_str(stmt.import_stmt.path, self.ev.allocator);
 	defer free_owned_str(&raw_path, self.ev.allocator);
 
-	String resolved = self.resolve_import_path(raw_path, stmt.line, stmt.col)!;
+	String resolved;
+	String embedded_src = "";
+	$if env::WASM:
+		if (try src = lookup_embedded_std(raw_path))
+		{
+			resolved = dup_owned_str(raw_path, self.ev.allocator);
+			embedded_src = src;
+		}
+		else
+		{
+			self.set_errorf(stmt.line, stmt.col, "Cannot import '%s': external file imports are not supported in WebAssembly", raw_path);
+			return EVAL_ERROR~;
+		}
+	$else
+		resolved = self.resolve_import_path(raw_path, stmt.line, stmt.col)!;
+	$endif
 	defer free_owned_str(&resolved, self.ev.allocator);
 
 	foreach (active : self.ev.import_stack)
@@ -6375,19 +6416,25 @@ fn void? EvalCtx.eval_import_stmt(&self, Stmt stmt)
 
 	Program imp_prog;
 	{
-		char[]? bytes = file::load(self.ev.allocator, resolved);
-		if (catch bytes)
-		{
-			self.set_errorf(stmt.line, stmt.col, "Cannot import '%s': file not found", raw_path);
-			return EVAL_ERROR~;
-		}
-		defer alloc::free(self.ev.allocator, bytes);
+		String imp_src = embedded_src;
+		char[] loaded_bytes;
+		$if !env::WASM:
+			char[]? bytes = file::load(self.ev.allocator, resolved);
+			if (catch bytes)
+			{
+				self.set_errorf(stmt.line, stmt.col, "Cannot import '%s': file not found", raw_path);
+				return EVAL_ERROR~;
+			}
+			loaded_bytes = bytes;
+			imp_src = (String)loaded_bytes;
+		$endif
+		defer if (loaded_bytes.len > 0) alloc::free(self.ev.allocator, loaded_bytes);
 
 		@pool()
 		{
 			DString imp_err;
 			imp_err.tinit();
-			Program? imp_parsed = parse_program((String)bytes, self.ev.allocator, &imp_err);
+			Program? imp_parsed = parse_program(imp_src, self.ev.allocator, &imp_err);
 			if (catch imp_parsed)
 			{
 				self.set_errorf(

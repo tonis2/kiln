@@ -63,7 +63,7 @@ fn bool face_lies_on_mirror_plane(PolyMesh* m, Face f, Axis axis, double eps) @l
 {
 	for (sz i = 0; i < f.count; i++)
 	{
-		Vec3d p = m.verts[m.face_verts[f.start + i]];
+		Vec3d p = m.verts[(sz)m.face_verts[f.start + i]];
 		if (math::abs(axis_coord(p, axis)) > eps) return false;
 	}
 	return true;
@@ -96,10 +96,10 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 			int mapped = vmap[old_vi];
 			if (mapped < 0)
 			{
-				Vec3d p = axis_snap_zero(m.verts[old_vi], axis, eps);
+				Vec3d p = axis_snap_zero(m.verts[(sz)old_vi], axis, eps);
 				mapped = (int)out.add_vert(p);
-				if (has_vcolor) out.vcolors.push(m.vcolors[old_vi]);
-				if (has_skin) out.skin.push(m.skin[old_vi]);
+				if (has_vcolor) out.vcolors.push(m.vcolors[(sz)old_vi]);
+				if (has_skin) out.skin.push(m.skin[(sz)old_vi]);
 				vmap[old_vi] = mapped;
 			}
 			out.face_verts.push((uint)mapped);
@@ -123,7 +123,7 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 		{
 			uint old_a = (uint)(entry.key >> 32);
 			uint old_b = (uint)entry.key;
-			if (old_a < nv && old_b < nv)
+			if (old_a < (usz)nv && old_b < (usz)nv)
 			{
 				int na = vmap[old_a];
 				int nb = vmap[old_b];
@@ -250,7 +250,7 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @private
 		{
 			uint a = (uint)(entry.key >> 32);
 			uint b = (uint)entry.key;
-			if (a < src_nv && b < src_nv && a != b)
+			if (a < (usz)src_nv && b < (usz)src_nv && a != b)
 			{
 				dst.set_edge_crease(a + base_vert, b + base_vert, entry.value);
 			}
