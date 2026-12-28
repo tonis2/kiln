@@ -10,6 +10,10 @@ import std::collections::list;
 import std::core::mem;
 import std::math;
 import image;
+import ktx::basis;
+import ktx::codec;
+import ktx::container;
+import ktx::util;
 import kiln::glb;
 import kiln::lang;
 import kiln::preview;
@@ -40,6 +44,17 @@ constset KilnWasmFlags : inline uint
 	WIREFRAME    = 1u << 6,
 	SKELETON     = 1u << 7,
 	FAST_BAKE    = 1u << 8,
+	BATCH_FLAT   = 1u << 9,
+	NO_AO        = 1u << 10,
+}
+
+<* Embedded glTF texture format codes accepted by `kiln_eval_glb_ex`. *>
+constset KilnWasmTexFormat : inline uint
+{
+	PNG        = 0,
+	KTX2       = 1,
+	KTX2_UASTC = 2,
+	KTX2_ETC1S = 3,
 }
 
 char[] g_result;
@@ -129,14 +144,23 @@ fn void append_warnings_json(DString* out, List {String}* warnings) @local
 	out.append_char(']');
 }
 
-fn bool build_bake_opts(uint bake_res, uint flags, tex::SceneBakeOptions* out) @local
+fn bool build_bake_opts_ex(
+	uint bake_res,
+	uint flags,
+	uint ao_samples,
+	uint lods,
+	float lod_ratio,
+	tex::SceneBakeOptions* out) @local
 {
 	bool do_bake = (flags & KilnWasmFlags.BAKE) != 0;
 	bool fast = (flags & KilnWasmFlags.FAST_BAKE) != 0;
+	bool disable_ao = (flags & KilnWasmFlags.NO_AO) != 0;
+	uint eff_ao = disable_ao ? 0 : (ao_samples > 0 ? math::clamp(ao_samples, 1u, 256u) : (fast ? 8u : 0u));
 	*out = {
 		.bake = {
 			.res = bake_res == 0 ? tex::DEFAULT_BAKE_RES : bake_res,
-			.ao_samples = fast ? 8 : 0,
+			.ao_samples = eff_ao,
+			.disable_ao = disable_ao,
 			.gutter_px = fast ? 4 : 0,
 			.threads = 1,
 		},
@@ -144,11 +168,19 @@ fn bool build_bake_opts(uint bake_res, uint flags, tex::SceneBakeOptions* out) @
 			.gutter_px = fast ? 4 : 0,
 			.threads = 1,
 		},
+		.merge_all = (flags & KilnWasmFlags.MERGE_ALL) != 0,
 		.skip_flat_materials = (flags & KilnWasmFlags.SKIP_FLAT) != 0,
 		.cull_hidden = (flags & KilnWasmFlags.CULL_HIDDEN) != 0,
 		.single_atlas = (flags & KilnWasmFlags.SINGLE_ATLAS) != 0,
+		.lods = lods,
+		.lod_ratio = lod_ratio > 0.0f ? (double)lod_ratio : 0.0,
 	};
 	return do_bake;
+}
+
+fn bool build_bake_opts(uint bake_res, uint flags, tex::SceneBakeOptions* out) @local
+{
+	return build_bake_opts_ex(bake_res, flags, 0, 0, 0.0f, out);
 }
 
 fn void free_warning_list(List {String}* warnings) @local
@@ -269,7 +301,8 @@ fn char* kiln_info_ptr() @cname("kiln_info_ptr") @wasm => g_info.ptr;
 fn sz kiln_info_len() @cname("kiln_info_len") @wasm => g_info.len;
 
 <*
- Evaluate a `.kiln` script in memory and export the scene as a binary glTF 2.0 (`.glb`) buffer.
+ Evaluate a `.kiln` script in memory and export the scene as a binary glTF 2.0 (`.glb`) buffer
+ with embedded PNG textures.
 
  @param [in] src : "Pointer to UTF-8 `.kiln` source bytes"
  @param src_len : "Length of `src` in bytes"
@@ -280,10 +313,63 @@ fn sz kiln_info_len() @cname("kiln_info_len") @wasm => g_info.len;
 *>
 fn int kiln_eval_glb(char* src, sz src_len, uint bake_res, uint flags) @cname("kiln_eval_glb") @wasm
 {
+	return kiln_eval_glb_ex(src, src_len, bake_res, flags, KilnWasmTexFormat.PNG, 0, 0, 0, 0.0f);
+}
+
+<*
+ Evaluate a `.kiln` script in memory and export a binary glTF 2.0 (`.glb`) buffer with optional
+ KTX2 texture compression (`KHR_texture_basisu`), custom AO samples, flat batching, and LODs.
+
+ @param [in] src : "Pointer to UTF-8 `.kiln` source bytes"
+ @param src_len : "Length of `src` in bytes"
+ @param bake_res : "Bake resolution in texels (`0` defaults to `512` when `BAKE` is set)"
+ @param flags : "Bitmask of `KilnWasmFlags`"
+ @param tex_format : "`KilnWasmTexFormat` code (`0=PNG`, `1=KTX2`, `2=UASTC`, `3=ETC1S`)"
+ @param ktx_quality : "KTX2 encoding quality in `1..100` (`0` uses default `90`)"
+ @param ao_samples : "AO sample count override (`0` uses flag default; ignored when `NO_AO` is set)"
+ @param lods : "Number of LOD levels (`0` or `1` = LOD0 only; `2..8` emits `_LOD0.._LOD{N-1}`)"
+ @param lod_ratio : "Per-step LOD triangle retention ratio (`0` uses default `0.5`)"
+
+ @return "`KilnWasmStatus` code (`0` on success)"
+*>
+fn int kiln_eval_glb_ex(
+	char* src,
+	sz src_len,
+	uint bake_res,
+	uint flags,
+	uint tex_format,
+	uint ktx_quality,
+	uint ao_samples,
+	uint lods,
+	float lod_ratio) @cname("kiln_eval_glb_ex") @wasm
+{
 	kiln_reset();
 	if (src == null || src_len <= 0)
 	{
 		set_error_str("Empty source buffer");
+		return KilnWasmStatus.INVALID_ARGS;
+	}
+
+	glb::TextureFormat fmt;
+	switch ((KilnWasmTexFormat)tex_format)
+	{
+		case PNG:        fmt = glb::TextureFormat.PNG;
+		case KTX2:       fmt = glb::TextureFormat.KTX2;
+		case KTX2_UASTC: fmt = glb::TextureFormat.KTX2_UASTC;
+		case KTX2_ETC1S: fmt = glb::TextureFormat.KTX2_ETC1S;
+		default:
+			set_error_str("Invalid texture format");
+			return KilnWasmStatus.INVALID_ARGS;
+	}
+
+	if (lods > tex::MAX_LOD_LEVELS)
+	{
+		set_error_str("Invalid LOD count");
+		return KilnWasmStatus.INVALID_ARGS;
+	}
+	if (lod_ratio != 0.0f && (!math::is_finite(lod_ratio) || (double)lod_ratio < tex::MIN_LOD_RATIO || (double)lod_ratio > tex::MAX_LOD_RATIO))
+	{
+		set_error_str("Invalid LOD ratio");
 		return KilnWasmStatus.INVALID_ARGS;
 	}
 
@@ -302,7 +388,7 @@ fn int kiln_eval_glb(char* src, sz src_len, uint bake_res, uint flags) @cname("k
 		}
 
 		tex::SceneBakeOptions bake_opts;
-		bool do_bake = build_bake_opts(bake_res, flags, &bake_opts);
+		bool do_bake = build_bake_opts_ex(bake_res, flags, ao_samples, lods, lod_ratio, &bake_opts);
 		tex::BakedScene baked;
 		bool has_baked = false;
 		defer if (has_baked) baked.free();
@@ -326,10 +412,14 @@ fn int kiln_eval_glb(char* src, sz src_len, uint bake_res, uint flags) @cname("k
 		glb::GlbExportOptions exp_opts = {
 			.merge_all = (flags & KilnWasmFlags.MERGE_ALL) != 0,
 			.baked = has_baked ? &baked : null,
-			.texture_format = glb::TextureFormat.PNG,
-			.disable_ktx_passthrough = true,
+			.texture_format = fmt,
+			.ktx_quality = ktx_quality > 0 ? (int)math::clamp(ktx_quality, 1u, 100u) : 0,
+			.disable_ktx_passthrough = (fmt == glb::TextureFormat.PNG),
 			.cull_hidden = (flags & KilnWasmFlags.CULL_HIDDEN) != 0,
 			.quantize = (flags & KilnWasmFlags.QUANTIZE) != 0,
+			.batch_flat = (flags & KilnWasmFlags.BATCH_FLAT) != 0,
+			.lods = lods,
+			.lod_ratio = lod_ratio > 0.0f ? (double)lod_ratio : 0.0,
 			.warnings_out = &export_warnings,
 		};
 
@@ -361,6 +451,103 @@ fn int kiln_eval_glb(char* src, sz src_len, uint bake_res, uint flags) @cname("k
 		set_info_str(info.str_view());
 	};
 
+	return KilnWasmStatus.OK;
+}
+
+<*
+ Decode mip level 0 of a KTX2 container (BasisU ETC1S/UASTC or plain VkFormat) to RGBA8 pixels.
+
+ Does not clear `g_bake_cache`. Writes RGBA8 bytes to `g_result` and `{"width":W,"height":H,"bytes":N}`
+ to `g_info`.
+
+ @param [in] data : "Pointer to raw KTX2 container bytes"
+ @param data_len : "Byte length of `data`"
+
+ @return "`KilnWasmStatus` code (`0` on success)"
+*>
+fn int kiln_decode_ktx2_rgba(char* data, sz data_len) @cname("kiln_decode_ktx2_rgba") @wasm
+{
+	kiln_reset();
+	if (data == null || data_len < ktx::container::HEADER_SIZE)
+	{
+		set_error_str("Invalid KTX2 buffer");
+		return KilnWasmStatus.INVALID_ARGS;
+	}
+	char[] bytes = (char[])data[:data_len];
+	if (bytes[:12] != ktx::container::IDENTIFIER[..])
+	{
+		set_error_str("Missing KTX2 header magic");
+		return KilnWasmStatus.INVALID_ARGS;
+	}
+
+	uint vk_fmt = ktx::util::rd32(bytes, 12);
+	uint out_w = 0;
+	uint out_h = 0;
+	char[] out_rgba;
+
+	if (vk_fmt == 0)
+	{
+		ktx::basis::Transcoded? tr = ktx::basis::transcode(mem, bytes, 0, 0, 0, ktx::basis::TF_RGBA32, 1);
+		if (catch err = tr)
+		{
+			set_error_str(string::tformat("KTX2 transcode failed: %s", err));
+			return KilnWasmStatus.OUTPUT_ERROR;
+		}
+		if (tr.width == 0 || tr.height == 0 || tr.data.len < (sz)tr.width * (sz)tr.height * 4)
+		{
+			if (tr.data.len > 0) alloc::free(mem, tr.data);
+			set_error_str("KTX2 transcode returned invalid dimensions");
+			return KilnWasmStatus.OUTPUT_ERROR;
+		}
+		out_w = tr.width;
+		out_h = tr.height;
+		out_rgba = tr.data;
+	}
+	else
+	{
+		@pool()
+		{
+			ktx::container::Texture? tex = ktx::container::read(tmem, bytes);
+			if (catch err = tex)
+			{
+				set_error_str(string::tformat("KTX2 read failed: %s", err));
+				return KilnWasmStatus.OUTPUT_ERROR;
+			}
+			char[]? img_bytes = tex.image(0, 0, 0);
+			if (catch err = img_bytes)
+			{
+				set_error_str(string::tformat("KTX2 image lookup failed: %s", err));
+				return KilnWasmStatus.OUTPUT_ERROR;
+			}
+			uint w = tex.level_width(0);
+			uint h = tex.level_height(0);
+			char[]? dec = ktx::codec::decode_image(mem, tex.vk_format, img_bytes, w, h);
+			if (catch err = dec)
+			{
+				set_error_str(string::tformat("KTX2 decode failed: %s", err));
+				return KilnWasmStatus.OUTPUT_ERROR;
+			}
+			if (w == 0 || h == 0 || dec.len < (sz)w * (sz)h * 4)
+			{
+				if (dec.len > 0) alloc::free(mem, dec);
+				set_error_str("KTX2 decode returned invalid dimensions");
+				return KilnWasmStatus.OUTPUT_ERROR;
+			}
+			out_w = w;
+			out_h = h;
+			out_rgba = dec;
+		};
+		if (out_rgba.len == 0) return KilnWasmStatus.OUTPUT_ERROR;
+	}
+
+	g_result = out_rgba;
+	@pool()
+	{
+		DString info;
+		info.tinit(96);
+		info.appendf(`{"width":%d,"height":%d,"bytes":%d}`, out_w, out_h, out_rgba.len);
+		set_info_str(info.str_view());
+	};
 	return KilnWasmStatus.OK;
 }
 

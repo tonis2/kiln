@@ -9,15 +9,14 @@ Recommended browser usage: load and run `kiln_wasm.wasm` inside a **Web Worker**
 ### Supported in WASM
 - Full `.kiln` language evaluator (transactional eval, macros, lambdas, comprehensions, all 9 built-in `std/*.kiln` libraries embedded at compile time via `$embed`).
 - Polygon, CSG, SDF, character/anatomy, garment, rigging/auto-skinning, terrain, and VFX modeling.
-- Procedural PBR texture synthesis & baking (single-threaded, embedded PNG output).
-- KTX2 / Basis Universal **decoding** (`lib/ktx.c3l` with pure-C3 RFC 8878 Zstd decompression, including multi-layer `three.layers` KTX2 textures).
+- Procedural PBR texture synthesis & baking (single-threaded, embedded PNG or KTX2 `KHR_texture_basisu` output via `kiln_eval_glb_ex`).
+- Pure-C3 KTX2 / Basis Universal **encoding & decoding** (`lib/ktx.c3l` with pure-C3 RFC 8878 Zstd, including `kiln_decode_ktx2_rgba` and multi-layer `three.layers` KTX2 textures).
 - In-memory virtual file system (`kiln_vfs_*`) so browser hosts can supply raw bytes for `load_mat(...)`, `image()`, `import`, `heightfield(image=...)`, `paint_vcolor(by="image")`, and `displace_proj(...)`.
 - Pure-CPU studio software preview rendering (both encoded PNG and raw RGBA8 pixels).
 - In-memory binary glTF 2.0 (`.glb`) export, including animations, skinning, instancing, colliders, and quantization.
 
 ### Disabled in WASM (compile-time guarded via `@feat(!WASM)` / `$if env::WASM`)
 - CLI entry point & MCP server (`src/main.c3`, `src/mcp/**`, `lib/mcp.c3l`).
-- KTX2 / Basis Universal **encoding** (exports universal PNG textures inside `.glb` via `disable_ktx_passthrough = true`).
 - Real filesystem imports & loaders (`import_glb`, `import_obj`, `retarget`, `fit_silhouette`, `trace_turnaround`, and missing VFS paths return clean runtime errors without trapping).
 - Disk writers (`write_glb_file`, `render_scene_to_file`, `write_pbr_maps_dir`).
 - OS worker threads (texture baking and spatial passes run single-threaded).
@@ -73,6 +72,8 @@ Call `_initialize()` **once** immediately after instantiation before calling any
 | `kiln_vfs_clear` | `() -> void` | Releases all entries in the in-memory VFS. |
 | `kiln_vfs_count` | `() -> sz` | Returns the number of files currently stored in the in-memory VFS. |
 | `kiln_eval_glb` | `(char* src, sz src_len, u32 bake_res, u32 flags) -> i32` | Evaluates `.kiln` source, optionally bakes PBR PNG maps, and writes `.glb` bytes into the result buffer. |
+| `kiln_eval_glb_ex` | `(char* src, sz src_len, u32 bake_res, u32 flags, u32 tex_format, u32 ktx_quality, u32 ao_samples, u32 lods, f32 lod_ratio) -> i32` | Extended GLB export supporting KTX2 (`0=PNG`, `1=KTX2`, `2=UASTC`, `3=ETC1S`), KTX2 quality, AO samples, flat batching, and LODs. |
+| `kiln_decode_ktx2_rgba` | `(char* data, sz data_len) -> i32` | Decodes mip 0 of a KTX2 container (BasisU or VkFormat) to RGBA8 pixels without clearing `g_bake_cache`. |
 | `kiln_eval_preview_png` | `(char* src, sz src_len, u32 width, u32 height, u32 view_ord, u32 channel_ord, u32 bake_res, u32 flags) -> i32` | Evaluates and renders an encoded PNG preview into the result buffer. |
 | `kiln_eval_preview_rgba` | `(char* src, sz src_len, u32 width, u32 height, u32 view_ord, u32 channel_ord, u32 bake_res, u32 flags) -> i32` | Evaluates and renders raw RGBA8 pixels (`width * height * 4` bytes) into the result buffer. |
 | `kiln_result_ptr` | `() -> char*` | Pointer to last binary output (`.glb`, `.png`, or RGBA8). |
@@ -102,6 +103,8 @@ Call `_initialize()` **once** immediately after instantiation before calling any
 | `WIREFRAME` | `1 << 6` | Preview | Overlay triangle wireframe edges. |
 | `SKELETON` | `1 << 7` | Preview | Overlay skeleton bones and joints. |
 | `FAST_BAKE` | `1 << 8` | GLB, Preview | Use faster interactive bake settings (`8` AO samples, `4` gutter dilation passes). |
+| `BATCH_FLAT` | `1 << 9` | GLB | Merge matte opaque dielectric flat primitives per mesh via `COLOR_0`. |
+| `NO_AO` | `1 << 10` | GLB, Preview | Disable raytraced AO during baking. |
 
 ### Preview Ordinals
 - `view_ord` matches `kiln::preview::PreviewView`: `0=QUAD`, `1=ISO`, `2=FRONT`, `3=BACK`, `4=RIGHT`, `5=LEFT`, `6=TOP`, `7=RING`, `8=STRIP`.
