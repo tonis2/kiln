@@ -478,7 +478,7 @@ const String SPEC_RIG @local =
 Skeletons store model-space Y-up joints (parents-before-children after sorting).
 
 ## Skeletons & Limits
-  skeleton(joints,mirror_x=false,limits="none") # (name,pos[,parent]) or skin_tree 4..6-tuples
+  skeleton(joints|from="base.glb",skin=0,mirror_x=false,limits="none") # joints list or glTF skin
   humanoid_skeleton(mesh_or_part,fingers=false,limits="none") # derives rig from region tags
   skel | joint_limits("auto")
   skel | joint_limits(joint,x=(min,max),y=,z=,lock_x=,lock_y=,lock_z=,mirror_x=false) # deg
@@ -491,13 +491,14 @@ Skeletons store model-space Y-up joints (parents-before-children after sorting).
 ## Preview Posing & Skeletal Clips
   skel | pose(joint,rot=(rx,ry,rz),pos=(0,0,0),clamp=true) # or pose([(joint,rot[,pos]),...])
   skel | anim(joint,anim_def,clip=,phase=0,speed=1,delay=0) # exported in bone-local frame
-  skel | retarget(path,clip="",clips=[],as="",ground="auto|every|none",feet=[],floor=,every_run=false,keep_root_travel=false,clamp=false,loop=,speed=1)
+  skel | retarget(path,clip="",clips=[],as="",ground="auto|every|none",feet=[],floor=,every_run=false,keep_root_travel=false,clamp=false,loop=,close_loop=false,aim=,speed=1)
   skel | ground_clip(clip,feet=[],floor=,every_run=false,samples=0)
   skel | pin_joint(joint,at=,clip="",from=0,to=-1,blend=.05,orient=,travel=(0,0,0),relative_to="",clamp=true,samples=0)
 
 ## Preview, Validation & Export
   --channel weights --skeleton # bone-weight colors and X-ray rig overlay (no auto-bake)
   inspect --lint               # checks missing skeletons, bounds, weights & unskinned siblings
+  kiln patch-anims f.kiln --target base.glb [-o out.glb] [--skeleton name] # atomic lossless clip patch
   .glb export shares one skin per skeleton, disables node-TRS quantization on skinned meshes, transfers weights onto --lods, and emits KHR_physics_rigid_bodies limits.`;
 
 const String SPEC_UNKNOWN @local =

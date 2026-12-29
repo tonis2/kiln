@@ -74,6 +74,10 @@ fn Value? EvalCtx.eval_skeleton_builder(&self, Program* prog, Expr e, CallArg[] 
 	Value joints_val;
 	defer joints_val.free();
 	bool has_joints = false;
+	String from_path = "";
+	sz from_line = e.line;
+	sz from_col = e.col;
+	int skin_idx = 0;
 	bool mirror_x = false;
 	bool auto_limits = false;
 
@@ -84,9 +88,34 @@ fn Value? EvalCtx.eval_skeleton_builder(&self, Program* prog, Expr e, CallArg[] 
 	{
 		Value v = self.eval_expr(prog, arg.value)!;
 		defer v.free();
-		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "skeleton")!;
+		String key;
+		if (arg.name.len == 0 && pos == 0 && v.kind == STRING)
+		{
+			key = "from";
+			pos = 1;
+		}
+		else
+		{
+			key = self.resolve_arg_key(arg, &pos, pos_names[..], "skeleton")!;
+		}
 		switch (key)
 		{
+			case "from":
+				if (v.kind != STRING || v.str.len == 0)
+				{
+					self.set_error(arg.line, arg.col, "skeleton() from must be a non-empty .glb/.gltf path string");
+					return EVAL_ERROR~;
+				}
+				from_path = v.str.tcopy();
+				from_line = arg.line;
+				from_col = arg.col;
+			case "skin":
+				skin_idx = self.expect_int(&v, arg.line, arg.col, "skeleton skin")!;
+				if (skin_idx < 0)
+				{
+					self.set_error(arg.line, arg.col, "skeleton() skin index must be >= 0");
+					return EVAL_ERROR~;
+				}
 			case "joints":
 				if (v.kind != LIST && v.kind != TUPLE)
 				{
@@ -107,9 +136,28 @@ fn Value? EvalCtx.eval_skeleton_builder(&self, Program* prog, Expr e, CallArg[] 
 		}
 	}
 
+	if (from_path.len > 0)
+	{
+		if (has_joints)
+		{
+			self.set_error(e.line, e.col, "skeleton() cannot combine 'from' and 'joints'");
+			return EVAL_ERROR~;
+		}
+		if (mirror_x)
+		{
+			self.set_error(e.line, e.col, "skeleton() cannot combine 'from' and 'mirror_x'");
+			return EVAL_ERROR~;
+		}
+		SceneSkeleton skel;
+		skel.init(self.ev.allocator);
+		defer catch skel.free();
+		self.load_skeleton_from_gltf(&skel, from_path, from_line, from_col, skin_idx, auto_limits)!;
+		return val_skeleton(skel, self.ev.allocator);
+	}
+
 	if (!has_joints || joints_val.elems == null || joints_val.elems.len() == 0)
 	{
-		self.set_error(e.line, e.col, "skeleton() requires a non-empty list of joint tuples");
+		self.set_error(e.line, e.col, "skeleton() requires a non-empty list of joint tuples or from=\"base.glb\"");
 		return EVAL_ERROR~;
 	}
 
@@ -213,6 +261,198 @@ fn Value? EvalCtx.eval_skeleton_builder(&self, Program* prog, Expr e, CallArg[] 
 	if (auto_limits) skel.apply_auto_limits();
 
 	return val_skeleton(skel, self.ev.allocator);
+}
+
+fn void? EvalCtx.load_skeleton_from_gltf(
+	&self,
+	SceneSkeleton* skel,
+	String raw_path,
+	sz path_line,
+	sz path_col,
+	int skin_idx,
+	bool auto_limits) => @pool()
+{
+	String resolved = self.resolve_asset_read_path(raw_path, path_line, path_col, "skeleton", "glTF skeleton file", require_exists: true)!;
+	defer alloc::free(self.ev.allocator, resolved);
+
+	gltf::GltfStream? opened = gltf::open(resolved, mem);
+	if (catch err = opened)
+	{
+		self.set_errorf(path_line, path_col, "skeleton() failed to open '%s': %s", raw_path, err);
+		return EVAL_ERROR~;
+	}
+	gltf::GltfStream stream = opened;
+	defer stream.close();
+
+	sz skin_count = stream.gltf.skins.len();
+	if (skin_count == 0)
+	{
+		self.set_errorf(path_line, path_col, "skeleton() file '%s' contains no skins", raw_path);
+		return EVAL_ERROR~;
+	}
+	if (skin_idx >= (int)skin_count)
+	{
+		self.set_errorf(path_line, path_col, "skeleton() skin index %d out of range (%d skins in '%s')", skin_idx, skin_count, raw_path);
+		return EVAL_ERROR~;
+	}
+
+	gltf::Skin skin = stream.gltf.skins[(sz)skin_idx];
+	sz jcount = skin.joints.len();
+	if (jcount == 0)
+	{
+		self.set_errorf(path_line, path_col, "skeleton() skin %d in '%s' has no joints", skin_idx, raw_path);
+		return EVAL_ERROR~;
+	}
+
+	sz ncount = stream.gltf.nodes.len();
+	int[] node_to_j = alloc::new_array(tmem, int, ncount);
+	foreach (&m : node_to_j) *m = -1;
+	for (sz ji = 0; ji < jcount; ji++)
+	{
+		uint ni = skin.joints[ji];
+		if ((sz)ni >= ncount)
+		{
+			self.set_errorf(path_line, path_col, "skeleton() skin joint node %d out of range", ni);
+			return EVAL_ERROR~;
+		}
+		node_to_j[(sz)ni] = (int)ji;
+	}
+
+	Vec3[] world_rest = alloc::new_array(tmem, Vec3, jcount);
+	bool used_ibm = false;
+	if ((sz)skin.inverseBindAccessor < stream.gltf.accessors.len())
+	{
+		gltf::Accessor ibm_acc = stream.gltf.accessors[(sz)skin.inverseBindAccessor];
+		if (ibm_acc.type == gltf::AccessorType.MAT4
+			&& ibm_acc.data_type == gltf::DataType.FLOAT
+			&& (sz)ibm_acc.count == jcount
+			&& (sz)ibm_acc.view < stream.gltf.bufferViews.len())
+		{
+			uint buf_idx = stream.gltf.bufferViews[(sz)ibm_acc.view].buffer;
+			if (@ok(stream.load_buffer(buf_idx)))
+			{
+				bool all_ok = true;
+				for (sz ji = 0; ji < jcount; ji++)
+				{
+					float[16] raw_m = stream.@cast_buffer(ibm_acc, ji, float[16]);
+					Matrix4f m = { .m = raw_m };
+					Matrix4f? inv = m.inverse();
+					if (catch inv) { all_ok = false; break; }
+					Vec3 p = { inv.m[12], inv.m[13], inv.m[14] };
+					if (!math::is_finite(p.x) || !math::is_finite(p.y) || !math::is_finite(p.z)) { all_ok = false; break; }
+					world_rest[ji] = p;
+				}
+				used_ibm = all_ok;
+			}
+		}
+	}
+
+	if (!used_ibm)
+	{
+		// Fall back to node-hierarchy rest FK when inverseBindMatrices are absent or singular.
+		bool[] visited = alloc::new_array(tmem, bool, ncount);
+		Vec3[] node_pos = alloc::new_array(tmem, Vec3, ncount);
+		Quaternionf[] node_rot = alloc::new_array(tmem, Quaternionf, ncount);
+		Vec3[] node_scl = alloc::new_array(tmem, Vec3, ncount);
+		for (sz ni = 0; ni < ncount; ni++)
+		{
+			if (stream.gltf.nodes.get_ref(ni).parent == null)
+			{
+				compute_gltf_node_rest_fk(&stream, (uint)ni, { 0, 0, 0 }, quaternion::IDENTITY, { 1, 1, 1 }, node_pos, node_rot, node_scl, visited);
+			}
+		}
+		for (sz ji = 0; ji < jcount; ji++)
+		{
+			world_rest[ji] = node_pos[(sz)skin.joints[ji]];
+		}
+	}
+
+	for (sz ji = 0; ji < jcount; ji++)
+	{
+		gltf::Node* node = stream.gltf.nodes.get_ref((sz)skin.joints[ji]);
+		if (node.name.len == 0)
+		{
+			self.set_errorf(path_line, path_col, "skeleton() joint %d in '%s' has an empty name", ji, raw_path);
+			return EVAL_ERROR~;
+		}
+		if (skel.joint_map.has_key(node.name))
+		{
+			self.set_errorf(path_line, path_col, "skeleton() duplicate joint name '%s' in '%s'", node.name, raw_path);
+			return EVAL_ERROR~;
+		}
+		int p_ji = -1;
+		gltf::Node* cur = node.parent;
+		while (cur != null)
+		{
+			if ((sz)cur.index < ncount && node_to_j[(sz)cur.index] >= 0)
+			{
+				p_ji = node_to_j[(sz)cur.index];
+				break;
+			}
+			cur = cur.parent;
+		}
+		Vec3d jpos = { (double)world_rest[ji].x, (double)world_rest[ji].y, (double)world_rest[ji].z };
+		(void)skel.add_joint(node.name, jpos, p_ji);
+	}
+
+	if (catch err = skel.validate_and_sort())
+	{
+		self.set_errorf(path_line, path_col, "skeleton() from '%s' is invalid: %s", raw_path, err);
+		return EVAL_ERROR~;
+	}
+	if (auto_limits) skel.apply_auto_limits();
+}
+
+fn void compute_gltf_node_rest_fk(
+	gltf::GltfStream* stream,
+	uint ni,
+	Vec3 p_pos,
+	Quaternionf p_rot,
+	Vec3 p_scl,
+	Vec3[] out_pos,
+	Quaternionf[] out_rot,
+	Vec3[] out_scl,
+	bool[] visited) @local
+{
+	if (visited[ni]) return;
+	visited[ni] = true;
+	gltf::Node* node = stream.gltf.nodes.get_ref((sz)ni);
+
+	Vec3 t = node.translation;
+	Quaternionf r = node.rotation.normalize();
+	Vec3 s = node.scale;
+
+	Matrix4f ident = matrix::IDENTITY4;
+	bool is_id = true;
+	for (usz i = 0; i < 16; i++)
+	{
+		if (node.matrix.m[i] != ident.m[i]) { is_id = false; break; }
+	}
+	if (!is_id)
+	{
+		Matrix4f m = node.matrix;
+		Vec3 x = { m.m[0], m.m[1], m.m[2] };
+		Vec3 y = { m.m[4], m.m[5], m.m[6] };
+		Vec3 z = { m.m[8], m.m[9], m.m[10] };
+		s = { x.length(), y.length(), z.length() };
+		if (x.dot(y.cross(z)) < 0) s.x = -s.x;
+		x = math::abs(s.x) > 1.0e-9f ? x / s.x : (Vec3){ 1, 0, 0 };
+		y = s.y > 1.0e-9f ? y / s.y : (Vec3){ 0, 1, 0 };
+		z = s.z > 1.0e-9f ? z / s.z : (Vec3){ 0, 0, 1 };
+		r = rig::quat_from_basis(x, y, z);
+		t = { m.m[12], m.m[13], m.m[14] };
+	}
+
+	Vec3 w_pos = p_pos + p_rot.rotate_vec3(p_scl * t);
+	Quaternionf w_rot = p_rot.mul(r).normalize();
+	Vec3 w_scl = p_scl * s;
+	out_pos[ni] = w_pos;
+	out_rot[ni] = w_rot;
+	out_scl[ni] = w_scl;
+	foreach (uint ch : node.children)
+	{
+		compute_gltf_node_rest_fk(stream, ch, w_pos, w_rot, w_scl, out_pos, out_rot, out_scl, visited);
+	}
 }
 
 fn Value? EvalCtx.eval_humanoid_skeleton(&self, Program* prog, Expr e, CallArg[] args, Value* piped)
@@ -1180,6 +1420,9 @@ fn Value? EvalCtx.eval_retarget(&self, Program* prog, Expr e, CallArg[] args, Va
 	bool clamp = false;
 	bool has_loop = false;
 	bool loop_val = true;
+	bool close_loop = false;
+	String aim_from = "";
+	String aim_to = "";
 	double speed = 1.0;
 
 	String[*] pos_names = { "path", "clip", "as", "ground" };
@@ -1275,6 +1518,23 @@ fn Value? EvalCtx.eval_retarget(&self, Program* prog, Expr e, CallArg[] args, Va
 			case "loop":
 				loop_val = self.expect_bool(&v, arg.line, arg.col, "retarget loop")!;
 				has_loop = true;
+			case "close_loop":
+				close_loop = self.expect_bool(&v, arg.line, arg.col, "retarget close_loop")!;
+			case "aim":
+				if ((v.kind != TUPLE && v.kind != LIST) || v.elems == null || v.elems.len() != 2)
+				{
+					self.set_error(arg.line, arg.col, "retarget() aim must be a 2-tuple of joint names (from, to)");
+					return EVAL_ERROR~;
+				}
+				Value* af = v.elems.get_ref(0);
+				Value* at = v.elems.get_ref(1);
+				if (af.kind != STRING || at.kind != STRING || af.str.len == 0 || at.str.len == 0)
+				{
+					self.set_error(arg.line, arg.col, "retarget() aim entries must be non-empty joint name strings");
+					return EVAL_ERROR~;
+				}
+				aim_from = af.str.tcopy();
+				aim_to = at.str.tcopy();
 			case "speed":
 				speed = self.expect_num(&v, arg.line, arg.col, "retarget speed")!;
 				if (!math::is_finite(speed) || speed <= 0.0)
@@ -1411,6 +1671,9 @@ fn Value? EvalCtx.eval_retarget(&self, Program* prog, Expr e, CallArg[] args, Va
 			.ground = feet_spec,
 			.limits = limits,
 			.clamp_limits = clamp,
+			.close_loop = close_loop,
+			.aim_from = aim_from,
+			.aim_to = aim_to,
 		});
 		if (catch err = retargeted)
 		{

@@ -853,3 +853,78 @@ fn void test_anim_cyclic_loop_tangents()
 	test::eq_approx(t_once.keys[0].out_tangent[1], 0.0f, delta: 1e-6f);
 	test::eq_approx(t_once.keys[^1].in_tangent[1], 0.0f, delta: 1e-6f);
 }
+
+fn void test_skeleton_from_glb_and_patch_anims_roundtrip()
+{
+	// 1. Export a minimal skinned GLB with an existing clip ("keep_me").
+	Evaluator ev_src;
+	ev_src.init(mem);
+	defer ev_src.free();
+	String src_script =
+		"body = box(0.4, 1.4, 0.25) | move(0, 0.7, 0)\n"
+		"rig = skeleton([(\"hips\", (0, 0.7, 0), \"\"), (\"spine\", (0, 1.0, 0), \"hips\"), (\"head\", (0, 1.35, 0), \"spine\")], limits=\"auto\")\n"
+		"body = body | skin(rig)\n"
+		"anim keep_me { duration = 0.5; loop = true; rot = [(0, (0, 0, 0)), (0.5, (0, 10, 0))] }\n"
+		"rig = rig | anim(\"spine\", keep_me)\n";
+	EvalResult r_src = ev_src.eval(src_script);
+	defer r_src.free();
+	test::@check(r_src.ok, r_src.error);
+	ev_src.scene.materialize_animations();
+	char[] base_glb = glb::export_glb_bytes(&ev_src.scene, allocator: mem)!!;
+	defer mem::free(base_glb);
+
+	String tmp_base = "/tmp/kiln_test_patch_base.glb";
+	String tmp_out = "/tmp/kiln_test_patch_out.glb";
+	file::save(tmp_base, base_glb)!!;
+	defer (void)file::delete(tmp_base);
+	defer (void)file::delete(tmp_out);
+
+	// 2. Load the skeleton back from disk via skeleton(from=...), attach a new clip, and patch.
+	Evaluator ev_patch;
+	ev_patch.init(mem);
+	defer ev_patch.free();
+	String patch_script =
+		"rig = skeleton(from=\"/tmp/kiln_test_patch_base.glb\", limits=\"auto\")\n"
+		"anim nod { duration = 0.4; loop = false; rot = [(0, (0, 0, 0)), (0.2, (20, 0, 0)), (0.4, (0, 0, 0))] }\n"
+		"rig = rig | anim(\"head\", nod)\n";
+	EvalResult r_patch = ev_patch.eval(patch_script);
+	defer r_patch.free();
+	test::@check(r_patch.ok, r_patch.error);
+
+	SceneNamedSkeleton* loaded_ns = ev_patch.scene.find_skeleton("rig")!!;
+	test::eq(loaded_ns.skeleton.joints.len(), (sz)3);
+	test::eq(loaded_ns.skeleton.joints[0].name, "hips");
+	test::eq(loaded_ns.skeleton.joints[1].name, "spine");
+	test::eq(loaded_ns.skeleton.joints[2].name, "head");
+	test::eq_approx(loaded_ns.skeleton.joints[2].position.y, 1.35, delta: 1e-4);
+
+	glb::GlbPatchAnimsStats stats = glb::patch_glb_animations(&ev_patch.scene, tmp_base, tmp_out, mem)!!;
+	test::eq(stats.clips_patched, (sz)1);
+	test::eq(stats.joints_matched, (sz)3);
+	test::eq(stats.total_joints, (sz)3);
+	test::eq(stats.channels_written, (sz)6);
+
+	// 3. Re-open patched GLB and verify untouched clip + new clip + skin joint order.
+	gltf::GltfStream check = gltf::open(tmp_out, mem)!!;
+	defer check.close();
+	test::eq(check.gltf.skins.len(), (sz)1);
+	test::eq(check.gltf.skins[0].joints.len(), (sz)3);
+	test::eq(check.gltf.animations.len(), (sz)2);
+	bool saw_keep = false;
+	bool saw_nod = false;
+	foreach (a : check.gltf.animations)
+	{
+		if (a.name == "keep_me")
+		{
+			saw_keep = true;
+			test::gt(a.channels.len(), (sz)0);
+			test::gt(a.samplers.len(), (sz)0);
+		}
+		if (a.name == "nod") { saw_nod = true; test::eq(a.channels.len(), (sz)6); }
+	}
+	test::@check(saw_keep, "untouched clip 'keep_me' missing after patch");
+	test::@check(saw_nod, "patched clip 'nod' missing after patch");
+	check.load_mesh_buffers(0)!!;
+	check.load_animation_buffers(0)!!;
+	check.load_animation_buffers(1)!!;
+}

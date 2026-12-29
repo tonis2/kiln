@@ -64,6 +64,7 @@ Usage:
                [--severity info|warning|error] [--contacts all|cross-group|summary]
                [--compact|--summary|--json] [--distance PART_A PART_B]
   kiln measure <front.png> [side.png] [--height M]
+  kiln patch-anims <file.kiln> --target <target.glb> [-o, --out <out.glb>] [--skeleton <name>]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|geo|rig|deform|materials|tex_nodes|presets|uv|trim|vfx|expressions|mcp]
 
 Views:
@@ -1729,6 +1730,87 @@ fn int run_measure_cmd(String[] sub_args) @local
 	return 0;
 }
 
+fn int run_patch_anims_cmd(String[] sub_args, String argv0 = "") @local
+{
+	String script_path = "";
+	String target_path = "";
+	String out_path = "";
+	String skel_name = "";
+
+	for (sz i = 0; i < sub_args.len; i++)
+	{
+		String arg = sub_args[i];
+		if (arg == "-h" || arg == "--help")
+		{
+			print_usage();
+			return 0;
+		}
+		if (arg == "--target")
+		{
+			String? val = take_flag_value(sub_args, &i, "--target");
+			if (catch val) return 1;
+			target_path = val;
+			continue;
+		}
+		if (arg == "-o" || arg == "--out")
+		{
+			String? val = take_flag_value(sub_args, &i, arg);
+			if (catch val) return 1;
+			out_path = val;
+			continue;
+		}
+		if (arg == "--skeleton")
+		{
+			String? val = take_flag_value(sub_args, &i, "--skeleton");
+			if (catch val) return 1;
+			skel_name = val;
+			continue;
+		}
+		if (is_cli_flag_token(arg))
+		{
+			io::eprintfn("error: unknown option for patch-anims: '%s'", arg);
+			return 1;
+		}
+		if (script_path.len == 0)
+		{
+			script_path = arg;
+			continue;
+		}
+		io::eprintfn("error: unexpected extra argument for patch-anims: '%s'", arg);
+		return 1;
+	}
+
+	if (script_path.len == 0 || target_path.len == 0)
+	{
+		io::eprintfn("error: patch-anims requires <file.kiln> --target <target.glb> [-o <out.glb>] [--skeleton <name>]");
+		return 1;
+	}
+	if (out_path.len == 0) out_path = target_path;
+
+	lang::Evaluator ev;
+	init_evaluator_with_exe_fallback(&ev, argv0);
+	defer ev.free();
+
+	if (!eval_file_into(&ev, script_path)) return 1;
+
+	glb::GlbPatchAnimsStats? stats = glb::patch_glb_animations(&ev.scene, target_path, out_path, mem, skel_name);
+	if (catch err = stats)
+	{
+		io::eprintfn("error: patch-anims failed on '%s': %s", target_path, err);
+		return 1;
+	}
+	io::printfn(
+		"patched %s: %d clips, %d/%d joints, %d channels (%d bytes)",
+		out_path,
+		stats.clips_patched,
+		stats.joints_matched,
+		stats.total_joints,
+		stats.channels_written,
+		stats.bytes_written
+	);
+	return 0;
+}
+
 fn int run_spec_cmd(String[] sub_args) @local
 {
 	String topic = "";
@@ -1825,6 +1907,8 @@ fn int main(String[] args)
 			return run_inspect_cmd(rest, argv0);
 		case "measure":
 			return run_measure_cmd(rest);
+		case "patch-anims":
+			return run_patch_anims_cmd(rest, argv0);
 		case "spec":
 			return run_spec_cmd(rest);
 		default:
