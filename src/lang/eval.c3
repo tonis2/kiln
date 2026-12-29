@@ -4027,6 +4027,7 @@ fn BuiltinRoute classify_mat_scene_rig_builtin(String name) @local
 		case "retarget":
 		case "ground_clip":
 		case "pin_joint":
+		case "optimize_clip":
 			return RIG;
 		default:
 			return NONE;

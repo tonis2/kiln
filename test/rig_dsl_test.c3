@@ -928,3 +928,96 @@ fn void test_skeleton_from_glb_and_patch_anims_roundtrip()
 	check.load_animation_buffers(0)!!;
 	check.load_animation_buffers(1)!!;
 }
+
+fn void test_retarget_optimize_and_optimize_clip()
+{
+	String src_path = "/tmp/kiln_opt_src.glb";
+	defer (void)file::delete(src_path);
+
+	// Minimal humanoid source with sideways roll bias, frame jitter, and horizontal XZ surge.
+	gltf::GltfBuilder b = gltf::builder(mem);
+	defer b.free();
+	uint n_hips = b.add_node("hips", translation: { 0.0f, 0.90f, 0.0f });
+	uint n_head = b.add_node("head", translation: { 0.0f, 0.75f, 0.0f });
+	uint n_fl = b.add_node("foot_L", translation: { 0.12f, -0.85f, 0.0f });
+	uint n_fr = b.add_node("foot_R", translation: { -0.12f, -0.85f, 0.0f });
+	b.add_root(n_hips);
+	b.add_child(n_hips, n_head);
+	b.add_child(n_hips, n_fl);
+	b.add_child(n_hips, n_fr);
+	uint[4] sk = { n_hips, n_head, n_fl, n_fr };
+	b.add_skin("s", sk[..], skeleton: (int)n_hips);
+
+	const usz N = 25;
+	float[N] ts;
+	Quaternionf[N] rots;
+	Vec3[N] poss;
+	for (usz s = 0; s < N; s++)
+	{
+		float u = (float)s / (float)(N - 1);
+		ts[s] = u;
+		float jitter = (s % 2 == 0) ? 0.05f : -0.05f;
+		rots[s] = quaternion::from_axis_angle{float}({ 0, 0, 1 }, 0.14f + jitter);
+		poss[s] = { 0.06f * (float)math::sin(u * (float)math::PI), 0.90f, 0.10f * (float)math::sin(u * 2.0f * (float)math::PI) };
+	}
+	uint anim = b.add_animation("walk");
+	uint t_acc = b.add_times(ts[..]);
+	uint s_r = b.add_sampler(anim, t_acc, b.add_rotations(rots[..]), gltf::Interpolation.LINEAR);
+	uint s_t = b.add_sampler(anim, t_acc, b.add_vectors(poss[..]), gltf::Interpolation.LINEAR);
+	b.add_channel(anim, s_r, n_hips, gltf::AnimationProperty.ROTATION);
+	b.add_channel(anim, s_t, n_hips, gltf::AnimationProperty.TRANSLATION);
+	char[] glb_bytes = b.to_glb(mem)!!;
+	defer mem::free(glb_bytes);
+	file::save(src_path, glb_bytes)!!;
+
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+	String script =
+		"rig = skeleton(from=\"/tmp/kiln_opt_src.glb\")\n"
+		"  | retarget(\"/tmp/kiln_opt_src.glb\", as=\"walk_opt\", loop=true, optimize=true, ground=\"auto\")\n"
+		"  | retarget(\"/tmp/kiln_opt_src.glb\", as=\"walk_raw\", loop=true, optimize=false, ground=\"none\")\n"
+		"  | optimize_clip(clip=\"walk_raw\", translation=true, rotation=true, jitter=true, level=\"roll\", ground=\"auto\")\n";
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	test::@check(res.ok, res.error);
+	ev.scene.materialize_animations();
+	test::eq(ev.scene.animations.len(), (sz)2);
+
+	foreach (&clip : ev.scene.animations)
+	{
+		float x0 = 0.0f;
+		float z0 = 0.0f;
+		float sum_x = 0.0f;
+		float sum_y = 0.0f;
+		Quaternionf prev = quaternion::IDENTITY;
+		float max_step = 0.0f;
+		for (usz s = 0; s < N; s++)
+		{
+			float t = (float)s / (float)(N - 1);
+			mesh::SampledNodeTrs trs = clip.sample_node("rig/hips", t, fallback_leaf: "hips");
+			if (s == 0)
+			{
+				x0 = trs.translation.x;
+				z0 = trs.translation.z;
+			}
+			else
+			{
+				test::eq_approx(trs.translation.x, x0, delta: 1.0e-3f);
+				test::eq_approx(trs.translation.z, z0, delta: 1.0e-3f);
+			}
+			Quaternionf q = ((Quaternionf){ .v = { trs.rotation.x, trs.rotation.y, trs.rotation.z, trs.rotation.w } }).normalize();
+			Vec3 up = q.rotate_vec3({ 0, 1, 0 });
+			sum_x += up.x;
+			sum_y += up.y;
+			if (s > 0)
+			{
+				float dot = math::clamp(math::abs(q.v.dot(prev.v)), 0.0f, 1.0f);
+				max_step = math::max(max_step, 2.0f * (float)math::acos(dot));
+			}
+			prev = q;
+		}
+		test::lt(math::abs(math::atan2(sum_x, sum_y)), 0.02f);
+		test::lt(max_step, 0.04f);
+	}
+}

@@ -59,6 +59,7 @@ fn Value? EvalCtx.eval_rig_builtin(&self, Program* prog, Expr e, CallArg[] args,
 		case "retarget":          return self.eval_retarget(prog, e, args, piped);
 		case "ground_clip":       return self.eval_ground_clip(prog, e, args, piped);
 		case "pin_joint":         return self.eval_pin_joint(prog, e, args, piped);
+		case "optimize_clip":     return self.eval_optimize_clip(prog, e, args, piped);
 		default:                  return EVAL_ERROR~;
 	}
 }
@@ -1395,6 +1396,32 @@ fn rig::GroundSpec? EvalCtx.parse_feet_arg(
 	return { .feet = feet };
 }
 
+fn rig::LevelMode? EvalCtx.parse_level_mode(&self, Value* v, sz line, sz col, String fn_name) => @pool()
+{
+	if (v.kind == BOOL) return v.flag ? rig::LevelMode.ROLL : rig::LevelMode.NONE;
+	if (v.kind == STRING)
+	{
+		switch (v.str.to_lower_tcopy())
+		{
+			case "none":
+			case "off":
+			case "":
+				return NONE;
+			case "roll":
+			case "side":
+				return ROLL;
+			case "upright":
+			case "both":
+				return UPRIGHT;
+			default:
+				self.set_errorf(line, col, "%s() level must be 'none', 'roll', 'upright', or a boolean", fn_name);
+				return EVAL_ERROR~;
+		}
+	}
+	self.set_errorf(line, col, "%s() level must be 'none', 'roll', 'upright', or a boolean", fn_name);
+	return EVAL_ERROR~;
+}
+
 fn Value? EvalCtx.eval_retarget(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
 {
 	Value skel_val;
@@ -1424,6 +1451,18 @@ fn Value? EvalCtx.eval_retarget(&self, Program* prog, Expr e, CallArg[] args, Va
 	String aim_from = "";
 	String aim_to = "";
 	double speed = 1.0;
+	bool optimize = false;
+	bool has_remove_translation = false;
+	bool remove_translation = false;
+	bool has_remove_rotation = false;
+	bool remove_rotation = false;
+	bool has_remove_jitter = false;
+	bool remove_jitter = false;
+	double smooth_window = 0.0;
+	bool has_level = false;
+	rig::LevelMode level_mode = NONE;
+	bool on_root = false;
+	bool vertical = false;
 
 	String[*] pos_names = { "path", "clip", "as", "ground" };
 	sz pos = 0;
@@ -1542,6 +1581,31 @@ fn Value? EvalCtx.eval_retarget(&self, Program* prog, Expr e, CallArg[] args, Va
 					self.set_error(arg.line, arg.col, "retarget() speed must be finite and > 0");
 					return EVAL_ERROR~;
 				}
+			case "optimize":
+				optimize = self.expect_bool(&v, arg.line, arg.col, "retarget optimize")!;
+			case "remove_translation":
+				remove_translation = self.expect_bool(&v, arg.line, arg.col, "retarget remove_translation")!;
+				has_remove_translation = true;
+			case "remove_rotation":
+				remove_rotation = self.expect_bool(&v, arg.line, arg.col, "retarget remove_rotation")!;
+				has_remove_rotation = true;
+			case "remove_jitter":
+				remove_jitter = self.expect_bool(&v, arg.line, arg.col, "retarget remove_jitter")!;
+				has_remove_jitter = true;
+			case "smooth_window":
+				smooth_window = self.expect_num(&v, arg.line, arg.col, "retarget smooth_window")!;
+				if (!math::is_finite(smooth_window) || smooth_window < 0.0)
+				{
+					self.set_error(arg.line, arg.col, "retarget() smooth_window must be finite and >= 0");
+					return EVAL_ERROR~;
+				}
+			case "level":
+				level_mode = self.parse_level_mode(&v, arg.line, arg.col, "retarget")!;
+				has_level = true;
+			case "on_root":
+				on_root = self.expect_bool(&v, arg.line, arg.col, "retarget on_root")!;
+			case "vertical":
+				vertical = self.expect_bool(&v, arg.line, arg.col, "retarget vertical")!;
 			default:
 				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'retarget'", arg.name);
 				return EVAL_ERROR~;
@@ -1664,6 +1728,24 @@ fn Value? EvalCtx.eval_retarget(&self, Program* prog, Expr e, CallArg[] args, Va
 		rig::SourceClip src = imported;
 		defer src.free(mem);
 		if (has_loop) src.loop = loop_val;
+		// Scale source timeline before retargeting so smooth_window uses real playback seconds.
+		if (speed != 1.0)
+		{
+			float inv = 1.0f / (float)speed;
+			src.duration *= inv;
+			foreach (&t : src.times) *t *= inv;
+		}
+
+		rig::OptimizeOptions opt_opts = {
+			.remove_jitter = has_remove_jitter ? remove_jitter : (optimize || smooth_window > 0.0),
+			.remove_translation = has_remove_translation ? remove_translation : (optimize && !keep_root_travel),
+			.remove_rotation = has_remove_rotation ? remove_rotation : (optimize && src.loop),
+			.level = has_level ? level_mode : ((optimize && src.loop) ? rig::LevelMode.ROLL : rig::LevelMode.NONE),
+			.smooth_window = (float)smooth_window,
+			.hold_contacts = true,
+			.on_root = on_root,
+			.vertical = vertical,
+		};
 
 		rig::RetargetResult? retargeted = rig::retarget_clip(mem, &src, &rskel, tnames, {
 			.auto_ground = auto_ground,
@@ -1674,6 +1756,7 @@ fn Value? EvalCtx.eval_retarget(&self, Program* prog, Expr e, CallArg[] args, Va
 			.close_loop = close_loop,
 			.aim_from = aim_from,
 			.aim_to = aim_to,
+			.optimize = opt_opts,
 		});
 		if (catch err = retargeted)
 		{
@@ -1696,16 +1779,8 @@ fn Value? EvalCtx.eval_retarget(&self, Program* prog, Expr e, CallArg[] args, Va
 			));
 		}
 
-		float eff_dur = rres.duration;
-		if (speed != 1.0)
-		{
-			float inv = 1.0f / (float)speed;
-			eff_dur *= inv;
-			foreach (&t : rres.times) *t *= inv;
-		}
-
 		String out_name = as_name.len > 0 ? as_name : rres.name;
-		attach_retargeted_poses(skel, self.ev.allocator, out_name, eff_dur, rres.loop, rres.times, rres.poses, replace_clip: true);
+		attach_retargeted_poses(skel, self.ev.allocator, out_name, rres.duration, rres.loop, rres.times, rres.poses, replace_clip: true);
 	}
 
 	Value out = skel_val;
@@ -1807,14 +1882,7 @@ fn Value? EvalCtx.eval_ground_clip(&self, Program* prog, Expr e, CallArg[] args,
 
 	if (feet_spec.solves())
 	{
-		for (sz s = 0; s < times.len; s++)
-		{
-			float t = times[s];
-			float phase = duration > 0.0f
-				? (!loop && t >= duration ? 1.0f : (t / duration - math::floor(t / duration)))
-				: 0.0f;
-			rig::ground_pose(mem, &rskel, tnames, feet_spec, &poses[s], phase);
-		}
+		rig::ground_poses(mem, &rskel, tnames, feet_spec, times, poses, duration, loop);
 	}
 
 	attach_retargeted_poses(skel, self.ev.allocator, clip_name, duration, loop, times, poses, replace_clip: true);
@@ -2002,6 +2070,217 @@ fn Value? EvalCtx.eval_pin_joint(&self, Program* prog, Expr e, CallArg[] args, V
 			rig::pin_pose(mem, &rskel, tnames, (&pin)[:1], times[s], duration, loop, &poses[s], scale, clamp_fn, &clamp_ctx);
 		}
 		attach_retargeted_poses(skel, self.ev.allocator, clip_name, duration, loop, times, poses, replace_clip: true);
+	}
+
+	Value out = skel_val;
+	skel_val = {};
+	return out;
+}
+
+fn Value? EvalCtx.eval_optimize_clip(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
+{
+	Value skel_val;
+	defer skel_val.free();
+	CallArg[] rest;
+	self.extract_skeleton_arg(prog, e, args, piped, "optimize_clip", &skel_val, &rest)!;
+
+	String clip_name = "";
+	bool translation = true;
+	bool rotation = true;
+	bool jitter = true;
+	double window = (double)rig::SMOOTH_DEFAULT_WINDOW;
+	rig::LevelMode level_mode = NONE;
+	bool on_root = false;
+	bool vertical = false;
+	bool linear_travel = false;
+	bool hold_contacts = true;
+	bool auto_ground = true;
+	bool every_run = false;
+	rig::GroundSpec feet_spec;
+	defer feet_spec.free(mem);
+	bool has_feet = false;
+	bool has_floor = false;
+	float floor_y = 0.0f;
+	int samples = 0;
+
+	String[*] pos_names = { "clip" };
+	sz pos = 0;
+
+	foreach (arg : rest)
+	{
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "optimize_clip")!;
+		switch (key)
+		{
+			case "clip":
+				if (v.kind != STRING)
+				{
+					self.set_error(arg.line, arg.col, "optimize_clip() clip must be a string");
+					return EVAL_ERROR~;
+				}
+				clip_name = v.str.tcopy();
+			case "translation":
+				translation = self.expect_bool(&v, arg.line, arg.col, "optimize_clip translation")!;
+			case "rotation":
+				rotation = self.expect_bool(&v, arg.line, arg.col, "optimize_clip rotation")!;
+			case "jitter":
+				jitter = self.expect_bool(&v, arg.line, arg.col, "optimize_clip jitter")!;
+			case "window":
+				window = self.expect_num(&v, arg.line, arg.col, "optimize_clip window")!;
+				if (!math::is_finite(window) || window <= 0.0)
+				{
+					self.set_error(arg.line, arg.col, "optimize_clip() window must be finite and > 0");
+					return EVAL_ERROR~;
+				}
+			case "level":
+				level_mode = self.parse_level_mode(&v, arg.line, arg.col, "optimize_clip")!;
+			case "on_root":
+				on_root = self.expect_bool(&v, arg.line, arg.col, "optimize_clip on_root")!;
+			case "vertical":
+				vertical = self.expect_bool(&v, arg.line, arg.col, "optimize_clip vertical")!;
+			case "linear_travel":
+				linear_travel = self.expect_bool(&v, arg.line, arg.col, "optimize_clip linear_travel")!;
+			case "hold_contacts":
+				hold_contacts = self.expect_bool(&v, arg.line, arg.col, "optimize_clip hold_contacts")!;
+			case "ground":
+				if (v.kind == BOOL)
+				{
+					auto_ground = v.flag;
+				}
+				else if (v.kind == STRING)
+				{
+					switch (v.str.to_lower_tcopy())
+					{
+						case "auto":
+							auto_ground = true;
+						case "every":
+							auto_ground = true;
+							every_run = true;
+						case "none":
+						case "off":
+						case "":
+							auto_ground = false;
+						default:
+							self.set_error(arg.line, arg.col, "optimize_clip() ground must be 'auto', 'every', 'none', or a boolean");
+							return EVAL_ERROR~;
+					}
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "optimize_clip() ground must be 'auto', 'every', 'none', or a boolean");
+					return EVAL_ERROR~;
+				}
+			case "feet":
+				feet_spec.free(mem);
+				feet_spec = self.parse_feet_arg(&v, mem, arg.line, arg.col, "optimize_clip")!;
+				has_feet = feet_spec.solves();
+			case "floor":
+				floor_y = (float)self.expect_num(&v, arg.line, arg.col, "optimize_clip floor")!;
+				has_floor = true;
+			case "every_run":
+				every_run = self.expect_bool(&v, arg.line, arg.col, "optimize_clip every_run")!;
+			case "samples":
+				samples = self.expect_int(&v, arg.line, arg.col, "optimize_clip samples")!;
+				if (samples < 0 || samples > 4096)
+				{
+					self.set_error(arg.line, arg.col, "optimize_clip() samples must be in 0..4096");
+					return EVAL_ERROR~;
+				}
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'optimize_clip'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	SceneSkeleton* skel = skel_val.skeleton;
+	List {String} clip_names;
+	clip_names.tinit(4);
+	if (clip_name.len > 0)
+	{
+		clip_names.push(clip_name);
+	}
+	else
+	{
+		foreach (&j : skel.joints)
+		{
+			foreach (&b : j.anims)
+			{
+				String cn = b.effective_clip_name();
+				if (cn.len == 0) continue;
+				bool seen = false;
+				foreach (existing : clip_names.array_view())
+				{
+					if (existing == cn) { seen = true; break; }
+				}
+				if (!seen) clip_names.push(cn.tcopy());
+			}
+		}
+		if (clip_names.len() == 0)
+		{
+			self.set_error(e.line, e.col, "optimize_clip() found no clips on skeleton");
+			return EVAL_ERROR~;
+		}
+	}
+
+	rig::Skeleton rskel = skel.to_rig_skeleton(tmem);
+	String[] tnames = skel_joint_names_tcopy(skel);
+	rig::OptimizeOptions opt_opts = {
+		.remove_translation = translation,
+		.remove_rotation = rotation,
+		.remove_jitter = jitter,
+		.on_root = on_root,
+		.vertical = vertical,
+		.linear_travel = linear_travel,
+		.smooth_window = (float)window,
+		.hold_contacts = hold_contacts,
+		.level = level_mode,
+	};
+
+	foreach (cname : clip_names)
+	{
+		float[] times;
+		rig::Pose[] poses;
+		float duration = 0.0f;
+		bool loop = false;
+		if (!sample_skeleton_clip(skel, mem, cname, samples, &times, &poses, &duration, &loop))
+		{
+			self.set_errorf(e.line, e.col, "optimize_clip() clip '%s' not found on skeleton", cname);
+			return EVAL_ERROR~;
+		}
+		defer
+		{
+			if (times.len > 0) alloc::free(mem, times);
+			foreach (&p : poses) p.free(mem);
+			if (poses.len > 0) alloc::free(mem, poses);
+		}
+
+		rig::GroundSpec detected;
+		defer detected.free(mem);
+		rig::GroundSpec eff_feet;
+		if (has_feet)
+		{
+			eff_feet = feet_spec;
+		}
+		else if (auto_ground)
+		{
+			detected = rig::detect_foot_contacts(mem, &rskel, tnames, poses, loop, every_run);
+			eff_feet = detected;
+		}
+		if (has_floor)
+		{
+			eff_feet.floor = floor_y;
+			eff_feet.floor_set = true;
+		}
+
+		rig::optimize_poses(mem, &rskel, tnames, times, poses, duration, loop, opt_opts, eff_feet);
+
+		if (level_mode != NONE && eff_feet.solves())
+		{
+			rig::ground_poses(mem, &rskel, tnames, eff_feet, times, poses, duration, loop);
+		}
+
+		attach_retargeted_poses(skel, self.ev.allocator, cname, duration, loop, times, poses, replace_clip: true);
 	}
 
 	Value out = skel_val;
