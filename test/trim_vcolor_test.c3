@@ -205,11 +205,13 @@ import std::io::file;
 import std::math;
 import std::math::vector;
 import image;
+import image::png;
 import kiln::glb;
 import kiln::kmath;
 import kiln::lang;
 import kiln::mesh;
 import kiln::preview;
+import kiln::tex;
 import kiln_trim_vcolor_helpers;
 
 fn void test_trim_strip_u_rotated_plank_and_slender_beam()
@@ -1612,4 +1614,84 @@ stave_d = box(0.2, 2.0, 0.1) | move(0, 1.0, 0.5) | deform("bulge", axis=y, amoun
 	test::eq(trim_spec.contains(`column`), true);
 	test::eq(trim_spec.contains(`pad_px`), true);
 	test::eq(trim_spec.contains(`pad_uv`), true);
+}
+
+fn void test_trim_sheet_inline_load_mat_dedupes_across_sibling_imports()
+{
+	String tex_path    = "/tmp/kiln_test_trim_dedup_tex.png";
+	String shared_path = "/tmp/kiln_test_trim_dedup_shared.kiln";
+	String sib_a_path  = "/tmp/kiln_test_trim_dedup_a.kiln";
+	String sib_b_path  = "/tmp/kiln_test_trim_dedup_b.kiln";
+	defer
+	{
+		(void)file::delete(tex_path);
+		(void)file::delete(shared_path);
+		(void)file::delete(sib_a_path);
+		(void)file::delete(sib_b_path);
+	}
+
+	{
+		char[4 * 4 * 3] px;
+		foreach (i, &b : px) *b = (char)(70 + (i % 140));
+		image::Image img = { .width = 4, .height = 4, .bit_depth = 8, .format = RGB, .pixels = px[..] };
+		char[] png_bytes = image::png::save_bytes(&img, mem)!!;
+		defer alloc::free(mem, png_bytes);
+		file::save(tex_path, png_bytes)!!;
+	}
+
+	file::save(shared_path, `sheet = trim_sheet(
+  load_mat("kiln_test_trim_dedup_tex.png", mode="uv", tileable=true),
+  size=(4, 4),
+  regions={
+    a: strip(v=(0.0, 0.5)),
+    b: strip(v=(0.5, 1.0)),
+  }
+)
+`)!!;
+	file::save(sib_a_path, `import "kiln_test_trim_dedup_shared.kiln"
+part_a = box(1, 1, 1) | trim(sheet, "a", apply_mat=true)
+`)!!;
+	file::save(sib_b_path, `import "kiln_test_trim_dedup_shared.kiln"
+part_b = box(1, 1, 1) | move(x=2) | trim(sheet, "b", apply_mat=true)
+`)!!;
+
+	lang::Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+	ev.set_base_dir("/tmp");
+
+	EvalResult res = ev.eval("import \"kiln_test_trim_dedup_a.kiln\"\nimport \"kiln_test_trim_dedup_b.kiln\"\n");
+	defer res.free();
+	assert(res.ok, "Sibling import trim dedup script failed: %s", res.error);
+
+	sz tex_mat_count = 0;
+	foreach (m : ev.scene.materials)
+	{
+		if (m.name.starts_with("__tex_mat_")) tex_mat_count++;
+	}
+	test::eq(tex_mat_count, (sz)1);
+	test::eq(ev.tex_programs.len(), (sz)1);
+
+	tex::BakedScene direct = tex::build_direct_scene(&ev.scene, &ev.tex_programs, {}, mem)!!;
+	defer direct.free();
+
+	String glb_path = "/tmp/kiln_test_trim_dedup.glb";
+	defer (void)file::delete(glb_path);
+	(void)glb::export_glb(&ev.scene, glb_path, { .baked = &direct })!!;
+
+	Object* doc = kiln_trim_vcolor_helpers::parse_glb_json(glb_path, mem);
+	defer doc.free();
+	Object* mats = doc.get("materials")!!;
+	test::eq(mats.get_len(), (sz)1);
+	Object* imgs = doc.get("images")!!;
+	test::eq(imgs.get_len(), (sz)1);
+	Object* meshes = doc.get("meshes")!!;
+	String[2] part_names = { "part_a", "part_b" };
+	foreach (pn : part_names)
+	{
+		Object* m = kiln_trim_vcolor_helpers::find_json_named(meshes, pn)!!;
+		Object* prims = m.get("primitives")!!;
+		test::eq(prims.get_len(), (sz)1);
+		test::eq(prims.get_at(0).get_int("material")!!, 0);
+	}
 }

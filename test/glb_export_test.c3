@@ -1586,3 +1586,198 @@ house = merge(
 	test::eq(textured_prims, (sz)1);
 	test::eq(batched_prims, (sz)1);
 }
+
+fn void test_batch_flat_with_vcolor_tint_and_mask()
+{
+	String tex_path = "/tmp/kiln_test_batch_vcol_albedo.png";
+	defer (void)file::delete(tex_path);
+	{
+		char[4 * 4 * 3] px;
+		foreach (i, &b : px) *b = (char)(90 + (i % 100));
+		image::Image img = { .width = 4, .height = 4, .bit_depth = 8, .format = RGB, .pixels = px[..] };
+		char[] png_bytes = image::png::save_bytes(&img, mem)!!;
+		defer alloc::free(mem, png_bytes);
+		file::save(tex_path, png_bytes)!!;
+	}
+
+	// Case A (TINT mode): textured box + untinted flat + tinted flat.
+	{
+		String src = `
+material mat_a = pbr("#c08040", rough=0.90, metal=0.0)
+material mat_b = pbr("#60a0e0", rough=0.88, metal=0.0)
+material mat_tex = load_mat("/tmp/kiln_test_batch_vcol_albedo.png", mode="uv", tileable=true)
+
+tinted = merge(
+	box(1, 1, 1) | move(0, 0, 0) | mat(mat_tex) | tint("#808080"),
+	box(1, 1, 1) | move(2, 0, 0) | mat(mat_a),
+	box(1, 1, 1) | move(4, 0, 0) | mat(mat_b) | tint("#808080")
+)
+`;
+		lang::Evaluator ev;
+		ev.init(mem);
+		defer ev.free();
+		EvalResult res = ev.eval(src);
+		defer res.free();
+		assert(res.ok, "TINT batch-flat script failed: %s", res.error);
+
+		tex::BakedScene direct = tex::build_direct_scene(&ev.scene, &ev.tex_programs, {}, mem)!!;
+		defer direct.free();
+
+		String path = "/tmp/kiln_test_batch_flat_tint.glb";
+		defer (void)file::delete(path);
+		GlbExportStats stats = glb::export_glb(&ev.scene, path, { .baked = &direct, .batch_flat = true })!!;
+		test::eq(stats.primitives, (sz)2);
+
+		GltfStream s = gltf::open(path)!!;
+		defer s.close();
+		s.load_all_buffers()!!;
+		gltf::Mesh* gm = kiln_glb_test_helpers::find_gltf_mesh(&s.gltf, "tinted");
+		assert(gm != null, "Missing tinted mesh");
+		test::eq(gm.primitives.len(), (sz)2);
+
+		float lin_gray = kmath::srgb_to_linear(0x80 / 255.0f);
+		Vec3 expect_a = {
+			kmath::srgb_to_linear(0xc0 / 255.0f),
+			kmath::srgb_to_linear(0x80 / 255.0f),
+			kmath::srgb_to_linear(0x40 / 255.0f),
+		};
+		Vec3 expect_b = {
+			kmath::srgb_to_linear(0x60 / 255.0f) * lin_gray,
+			kmath::srgb_to_linear(0xa0 / 255.0f) * lin_gray,
+			kmath::srgb_to_linear(0xe0 / 255.0f) * lin_gray,
+		};
+
+		sz tex_count = 0;
+		sz batch_count = 0;
+		foreach (&pr : gm.primitives)
+		{
+			gltf::Material mat = s.gltf.materials[pr.attributes["material"]!!];
+			gltf::Accessor col_acc = s.gltf.accessors[pr.attributes["COLOR_0"]!!];
+			if (mat.baseColorTexture.source >= 0)
+			{
+				tex_count++;
+				for (sz vi = 0; vi < col_acc.count; vi++)
+				{
+					ushort[<4>] c = s.@cast_buffer(col_acc, vi, ushort[<4>]);
+					float r = c[0] / 65535.0f;
+					float g = c[1] / 65535.0f;
+					float b = c[2] / 65535.0f;
+					test::eq_approx(r, lin_gray, delta: 5e-4);
+					test::eq_approx(g, lin_gray, delta: 5e-4);
+					test::eq_approx(b, lin_gray, delta: 5e-4);
+				}
+			}
+			else
+			{
+				batch_count++;
+				sz n_a = 0;
+				sz n_b = 0;
+				for (sz vi = 0; vi < col_acc.count; vi++)
+				{
+					ushort[<4>] raw = s.@cast_buffer(col_acc, vi, ushort[<4>]);
+					float r = raw[0] / 65535.0f;
+					float g = raw[1] / 65535.0f;
+					float b = raw[2] / 65535.0f;
+					bool is_a = math::abs(r - expect_a.x) < 5e-4f && math::abs(g - expect_a.y) < 5e-4f && math::abs(b - expect_a.z) < 5e-4f;
+					bool is_b = math::abs(r - expect_b.x) < 5e-4f && math::abs(g - expect_b.y) < 5e-4f && math::abs(b - expect_b.z) < 5e-4f;
+					assert(is_a || is_b, "Unexpected tinted COLOR_0 value (%f, %f, %f)", r, g, b);
+					if (is_a) n_a++;
+					if (is_b) n_b++;
+				}
+				test::gt(n_a, (sz)0);
+				test::gt(n_b, (sz)0);
+			}
+		}
+		test::eq(tex_count, (sz)1);
+		test::eq(batch_count, (sz)1);
+	}
+
+	// Cases B (baked MASK) and C (unbaked MASK): overlay(..., mask="vcolor.r") + 2 flat materials.
+	{
+		String src = `
+material mat_a = pbr("#c08040", rough=0.90, metal=0.0)
+material mat_b = pbr("#60a0e0", rough=0.88, metal=0.0)
+material mat_mask = load_mat("/tmp/kiln_test_batch_vcol_albedo.png", mode="uv", tileable=true)
+  | overlay(name="damp", color="#302820", blend="multiply", opacity=0.5, mask="vcolor.r")
+
+masked = merge(
+	box(1, 1, 1) | move(0, 0, 0) | mat(mat_mask) | paint_vcolor(channel="r", by="constant", value=1.0),
+	box(1, 1, 1) | move(2, 0, 0) | mat(mat_a),
+	box(1, 1, 1) | move(4, 0, 0) | mat(mat_b)
+)
+`;
+		lang::Evaluator ev;
+		ev.init(mem);
+		defer ev.free();
+		EvalResult res = ev.eval(src);
+		defer res.free();
+		assert(res.ok, "MASK batch-flat script failed: %s", res.error);
+
+		// Case B: baked MASK -> flat buckets batch cleanly with unmasked linear colors.
+		tex::BakedScene baked = tex::bake_scene(
+			&ev.scene,
+			&ev.tex_programs,
+			{ .bake = { .res = 16, .disable_ao = true, .gutter_px = 1 }, .skip_flat_materials = true },
+			null,
+			mem
+		)!!;
+		defer baked.free();
+
+		String baked_path = "/tmp/kiln_test_batch_flat_mask_baked.glb";
+		defer (void)file::delete(baked_path);
+		GlbExportStats baked_stats = glb::export_glb(&ev.scene, baked_path, { .baked = &baked, .batch_flat = true })!!;
+		test::eq(baked_stats.primitives, (sz)2);
+
+		{
+			GltfStream s = gltf::open(baked_path)!!;
+			defer s.close();
+			s.load_all_buffers()!!;
+			gltf::Mesh* gm = kiln_glb_test_helpers::find_gltf_mesh(&s.gltf, "masked");
+			assert(gm != null, "Missing masked mesh");
+			test::eq(gm.primitives.len(), (sz)2);
+
+			Vec3 expect_a = {
+				kmath::srgb_to_linear(0xc0 / 255.0f),
+				kmath::srgb_to_linear(0x80 / 255.0f),
+				kmath::srgb_to_linear(0x40 / 255.0f),
+			};
+			Vec3 expect_b = {
+				kmath::srgb_to_linear(0x60 / 255.0f),
+				kmath::srgb_to_linear(0xa0 / 255.0f),
+				kmath::srgb_to_linear(0xe0 / 255.0f),
+			};
+
+			sz batch_count = 0;
+			foreach (&pr : gm.primitives)
+			{
+				gltf::Material mat = s.gltf.materials[pr.attributes["material"]!!];
+				if (mat.baseColorTexture.source >= 0) continue;
+				batch_count++;
+				gltf::Accessor col_acc = s.gltf.accessors[pr.attributes["COLOR_0"]!!];
+				sz n_a = 0;
+				sz n_b = 0;
+				for (sz vi = 0; vi < col_acc.count; vi++)
+				{
+					ushort[<4>] raw = s.@cast_buffer(col_acc, vi, ushort[<4>]);
+					float r = raw[0] / 65535.0f;
+					float g = raw[1] / 65535.0f;
+					float b = raw[2] / 65535.0f;
+					bool is_a = math::abs(r - expect_a.x) < 5e-4f && math::abs(g - expect_a.y) < 5e-4f && math::abs(b - expect_a.z) < 5e-4f;
+					bool is_b = math::abs(r - expect_b.x) < 5e-4f && math::abs(g - expect_b.y) < 5e-4f && math::abs(b - expect_b.z) < 5e-4f;
+					assert(is_a || is_b, "Masked flat batch got unexpected COLOR_0 (%f, %f, %f)", r, g, b);
+					if (is_a) n_a++;
+					if (is_b) n_b++;
+				}
+				test::gt(n_a, (sz)0);
+				test::gt(n_b, (sz)0);
+			}
+			test::eq(batch_count, (sz)1);
+		}
+
+		// Case C: unbaked MASK -> flat buckets stay unbatched so raw COLOR_0 mask channels remain intact.
+		String unbaked_path = "/tmp/kiln_test_batch_flat_mask_unbaked.glb";
+		defer (void)file::delete(unbaked_path);
+		GlbExportStats unbaked_stats = glb::export_glb(&ev.scene, unbaked_path, { .batch_flat = true })!!;
+		test::eq(unbaked_stats.primitives, (sz)3);
+	}
+}

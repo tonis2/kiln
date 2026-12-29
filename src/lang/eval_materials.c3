@@ -821,6 +821,21 @@ fn MaterialDef material_def_from_tex_program(String name, tex::TexProgram* prog)
 
 fn MatId EvalCtx.upsert_inline_tex_material(&self, tex::TexProgram tp) => @pool()
 {
+	// Reuse identical inline `__tex_mat_*` entries created across repeated imports or helper calls.
+	// Named user materials are skipped because they can be redefined or animated by name.
+	foreach (i, m : self.ev.scene.materials)
+	{
+		if (!m.name.starts_with("__tex_mat_")) continue;
+		if (try existing = self.ev.tex_programs.get_ref((MatId)i))
+		{
+			if (existing.equals(&tp))
+			{
+				tp.free();
+				return (MatId)i;
+			}
+		}
+	}
+
 	sz n = self.ev.scene.materials.len();
 	String cname = string::tformat("__tex_mat_%d", n);
 	while (self.ev.scene.mat_map.has_key(cname))

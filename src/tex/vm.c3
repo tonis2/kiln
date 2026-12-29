@@ -975,6 +975,386 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	return copy;
 }
 
+fn bool tex_vec2_eq(Vec2f a, Vec2f b) @local @inline => a.x == b.x && a.y == b.y;
+fn bool tex_vec3_eq(Vec3f a, Vec3f b) @local @inline => a.x == b.x && a.y == b.y && a.z == b.z;
+fn bool tex_vec4_eq(Vec4f a, Vec4f b) @local @inline => a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+
+fn bool tex_expr_op_eq(TexExprOp* a, TexExprOp* b) @local @inline
+{
+	return a.op == b.op && a.imm == b.imm && a.target == b.target && a.aux == b.aux;
+}
+
+fn bool tex_expr_ref_eq(TexExprRef* a, TexExprRef* b) @local @inline
+{
+	return a.valid == b.valid
+		&& a.is_const == b.is_const
+		&& a.const_val == b.const_val
+		&& a.start == b.start
+		&& a.len == b.len;
+}
+
+fn bool tex_color_val_eq(TexColorVal* a, TexColorVal* b) @local @inline
+{
+	return a.valid == b.valid
+		&& a.has_alpha == b.has_alpha
+		&& a.is_dynamic == b.is_dynamic
+		&& tex_vec4_eq(a.const_color, b.const_color)
+		&& tex_expr_ref_eq(&a.expr, &b.expr);
+}
+
+fn bool tex_preset_eq(PresetParams* a, PresetParams* b) @local @inline
+{
+	return a.kind == b.kind
+		&& a.has_color == b.has_color
+		&& tex_vec3_eq(a.color, b.color)
+		&& a.rust == b.rust
+		&& a.wear == b.wear
+		&& a.grime == b.grime
+		&& a.scratches == b.scratches
+		&& a.scale == b.scale
+		&& a.seed == b.seed;
+}
+
+fn bool tex_direct_eq(DirectTexDesc* a, DirectTexDesc* b) @local
+{
+	return a.enabled == b.enabled
+		&& a.albedo_img == b.albedo_img
+		&& a.albedo_has_alpha == b.albedo_has_alpha
+		&& a.normal_img == b.normal_img
+		&& a.normal_flip_y == b.normal_flip_y
+		&& a.normal_strength == b.normal_strength
+		&& a.orm_img == b.orm_img
+		&& a.ao_img == b.ao_img
+		&& a.ao_chan == b.ao_chan
+		&& a.rough_img == b.rough_img
+		&& a.rough_chan == b.rough_chan
+		&& a.metal_img == b.metal_img
+		&& a.metal_chan == b.metal_chan
+		&& a.height_img == b.height_img
+		&& a.height_chan == b.height_chan
+		&& a.bump_distance == b.bump_distance
+		&& a.bump_strength == b.bump_strength
+		&& a.emissive_img == b.emissive_img
+		&& a.emissive_strength == b.emissive_strength
+		&& a.rough_factor == b.rough_factor
+		&& a.metal_factor == b.metal_factor
+		&& a.ao_factor == b.ao_factor
+		&& a.alpha_override == b.alpha_override
+		&& a.has_alpha_override == b.has_alpha_override
+		&& a.has_tint == b.has_tint
+		&& tex_vec3_eq(a.tint_srgb, b.tint_srgb)
+		&& a.albedo_passthrough == b.albedo_passthrough
+		&& a.normal_passthrough == b.normal_passthrough
+		&& a.orm_passthrough == b.orm_passthrough
+		&& a.emissive_passthrough == b.emissive_passthrough
+		&& a.height_passthrough == b.height_passthrough;
+}
+
+fn bool tex_warp_eq(TexWarpDesc* a, TexWarpDesc* b) @local
+{
+	return a.kind == b.kind
+		&& tex_expr_ref_eq(&a.target, &b.target)
+		&& tex_expr_ref_eq(&a.field_a, &b.field_a)
+		&& tex_expr_ref_eq(&a.field_b, &b.field_b)
+		&& tex_expr_ref_eq(&a.field_c, &b.field_c)
+		&& tex_expr_ref_eq(&a.intensity, &b.intensity)
+		&& tex_vec3_eq(a.dir, b.dir)
+		&& a.samples == b.samples
+		&& a.mode == b.mode
+		&& a.pat_reg == b.pat_reg
+		&& tex_expr_ref_eq(&a.rot_deg, &b.rot_deg)
+		&& tex_expr_ref_eq(&a.jitter_rot, &b.jitter_rot)
+		&& tex_expr_ref_eq(&a.jitter_offset, &b.jitter_offset)
+		&& tex_expr_ref_eq(&a.jitter_scale, &b.jitter_scale)
+		&& tex_expr_ref_eq(&a.uv_scale, &b.uv_scale)
+		&& a.seed_bias == b.seed_bias;
+}
+
+fn bool tex_scatter_eq(TexScatterDesc* a, TexScatterDesc* b) @local
+{
+	return a.is_splatter == b.is_splatter
+		&& tex_expr_ref_eq(&a.stamp_expr, &b.stamp_expr)
+		&& tex_expr_ref_eq(&a.cols, &b.cols)
+		&& tex_expr_ref_eq(&a.rows, &b.rows)
+		&& tex_expr_ref_eq(&a.layers, &b.layers)
+		&& tex_expr_ref_eq(&a.density, &b.density)
+		&& tex_expr_ref_eq(&a.scale, &b.scale)
+		&& tex_expr_ref_eq(&a.pos_jitter, &b.pos_jitter)
+		&& tex_expr_ref_eq(&a.rot_deg, &b.rot_deg)
+		&& tex_expr_ref_eq(&a.rot_jitter, &b.rot_jitter)
+		&& tex_expr_ref_eq(&a.scale_jitter, &b.scale_jitter)
+		&& tex_expr_ref_eq(&a.vary, &b.vary)
+		&& tex_expr_ref_eq(&a.seed_off, &b.seed_off)
+		&& a.seed_bias == b.seed_bias;
+}
+
+fn bool tex_decal_eq(TexDecalDesc* a, TexDecalDesc* b) @local
+{
+	return a.kind == b.kind
+		&& a.target_has_alpha == b.target_has_alpha
+		&& tex_expr_ref_eq(&a.target, &b.target)
+		&& a.image_idx == b.image_idx
+		&& tex_expr_ref_eq(&a.pos_x, &b.pos_x)
+		&& tex_expr_ref_eq(&a.pos_y, &b.pos_y)
+		&& tex_expr_ref_eq(&a.pos_z, &b.pos_z)
+		&& tex_expr_ref_eq(&a.dir_x, &b.dir_x)
+		&& tex_expr_ref_eq(&a.dir_y, &b.dir_y)
+		&& tex_expr_ref_eq(&a.dir_z, &b.dir_z)
+		&& tex_expr_ref_eq(&a.up_x, &b.up_x)
+		&& tex_expr_ref_eq(&a.up_y, &b.up_y)
+		&& tex_expr_ref_eq(&a.up_z, &b.up_z)
+		&& tex_expr_ref_eq(&a.size_x, &b.size_x)
+		&& tex_expr_ref_eq(&a.size_y, &b.size_y)
+		&& tex_expr_ref_eq(&a.depth, &b.depth)
+		&& tex_expr_ref_eq(&a.mirror_x, &b.mirror_x)
+		&& tex_expr_ref_eq(&a.border_fade, &b.border_fade)
+		&& tex_expr_ref_eq(&a.normal_falloff, &b.normal_falloff)
+		&& a.height_img == b.height_img
+		&& a.normal_img == b.normal_img;
+}
+
+fn bool tex_spatial_pass_eq(TexSpatialPass* a, TexSpatialPass* b) @local
+{
+	return a.op == b.op
+		&& tex_expr_ref_eq(&a.input_expr, &b.input_expr)
+		&& tex_expr_ref_eq(&a.fallback_expr, &b.fallback_expr)
+		&& a.setup_count == b.setup_count
+		&& a.radius == b.radius
+		&& a.strength == b.strength
+		&& a.angle == b.angle
+		&& a.threshold == b.threshold;
+}
+
+fn bool tex_layer_eq(TexLayer* a, TexLayer* b) @local
+{
+	return a.kind == b.kind
+		&& a.dst_mat_reg == b.dst_mat_reg
+		&& a.src_mat_reg == b.src_mat_reg
+		&& tex_preset_eq(&a.preset, &b.preset)
+		&& a.stripe_axis == b.stripe_axis
+		&& a.use_height_blend == b.use_height_blend
+		&& a.color_blend == b.color_blend
+		&& a.rough_blend == b.rough_blend
+		&& a.height_blend == b.height_blend
+		&& tex_color_val_eq(&a.color_a, &b.color_a)
+		&& tex_color_val_eq(&a.color_b, &b.color_b)
+		&& tex_expr_ref_eq(&a.mask, &b.mask)
+		&& tex_expr_ref_eq(&a.opacity, &b.opacity)
+		&& tex_expr_ref_eq(&a.height_contrast, &b.height_contrast)
+		&& tex_expr_ref_eq(&a.height_offset, &b.height_offset)
+		&& tex_expr_ref_eq(&a.rough_a, &b.rough_a)
+		&& tex_expr_ref_eq(&a.rough_b, &b.rough_b)
+		&& tex_expr_ref_eq(&a.metal, &b.metal)
+		&& tex_expr_ref_eq(&a.height, &b.height)
+		&& tex_expr_ref_eq(&a.bump, &b.bump)
+		&& tex_expr_ref_eq(&a.detail_bump, &b.detail_bump)
+		&& tex_expr_ref_eq(&a.normal_strength, &b.normal_strength)
+		&& tex_color_val_eq(&a.normal_map, &b.normal_map)
+		&& a.normal_flip_y == b.normal_flip_y
+		&& tex_expr_ref_eq(&a.alpha, &b.alpha)
+		&& tex_expr_ref_eq(&a.ao, &b.ao)
+		&& tex_expr_ref_eq(&a.emissive_strength, &b.emissive_strength)
+		&& tex_color_val_eq(&a.sheen_color, &b.sheen_color)
+		&& tex_expr_ref_eq(&a.sheen_rough, &b.sheen_rough)
+		&& tex_expr_ref_eq(&a.clearcoat, &b.clearcoat)
+		&& tex_expr_ref_eq(&a.clearcoat_rough, &b.clearcoat_rough)
+		&& tex_expr_ref_eq(&a.clearcoat_bump, &b.clearcoat_bump)
+		&& tex_expr_ref_eq(&a.anisotropy, &b.anisotropy)
+		&& tex_expr_ref_eq(&a.anisotropy_rot, &b.anisotropy_rot)
+		&& tex_expr_ref_eq(&a.specular, &b.specular)
+		&& tex_color_val_eq(&a.specular_color, &b.specular_color)
+		&& tex_expr_ref_eq(&a.transmission, &b.transmission)
+		&& tex_expr_ref_eq(&a.thickness, &b.thickness)
+		&& tex_expr_ref_eq(&a.scale, &b.scale)
+		&& tex_expr_ref_eq(&a.param_a, &b.param_a)
+		&& tex_expr_ref_eq(&a.param_b, &b.param_b)
+		&& tex_expr_ref_eq(&a.param_c, &b.param_c)
+		&& tex_expr_ref_eq(&a.param_d, &b.param_d)
+		&& tex_expr_ref_eq(&a.param_e, &b.param_e)
+		&& tex_expr_ref_eq(&a.vary, &b.vary)
+		&& tex_expr_ref_eq(&a.strength, &b.strength)
+		&& a.image_idx == b.image_idx
+		&& a.image_mode == b.image_mode
+		&& a.decal_idx == b.decal_idx
+		&& tex_expr_ref_eq(&a.height_mid, &b.height_mid)
+		&& tex_expr_ref_eq(&a.height_strength, &b.height_strength)
+		&& tex_expr_ref_eq(&a.cavity_strength, &b.cavity_strength);
+}
+
+fn bool tex_export_layer_eq(TexExportLayerDesc* a, TexExportLayerDesc* b) @local
+{
+	return a.name == b.name
+		&& a.enabled == b.enabled
+		&& a.blend_mode == b.blend_mode
+		&& a.opacity == b.opacity
+		&& tex_color_val_eq(&a.color, &b.color)
+		&& a.has_tint == b.has_tint
+		&& tex_vec3_eq(a.tint_srgb, b.tint_srgb)
+		&& tex_expr_ref_eq(&a.rough, &b.rough)
+		&& tex_expr_ref_eq(&a.metal, &b.metal)
+		&& tex_expr_ref_eq(&a.height, &b.height)
+		&& tex_color_val_eq(&a.normal_map, &b.normal_map)
+		&& a.normal_flip_y == b.normal_flip_y
+		&& tex_expr_ref_eq(&a.normal_strength, &b.normal_strength)
+		&& a.bump_distance == b.bump_distance
+		&& a.bump_strength == b.bump_strength
+		&& tex_color_val_eq(&a.emissive, &b.emissive)
+		&& tex_expr_ref_eq(&a.emissive_strength, &b.emissive_strength)
+		&& tex_expr_ref_eq(&a.mask, &b.mask)
+		&& a.mask_source == b.mask_source
+		&& a.mask_channel == b.mask_channel
+		&& a.mask_invert == b.mask_invert
+		&& a.mask_attribute == b.mask_attribute
+		&& tex_vec2_eq(a.uv_scale, b.uv_scale)
+		&& tex_vec2_eq(a.uv_offset, b.uv_offset)
+		&& a.has_uv_transform == b.has_uv_transform
+		&& tex_vec2_eq(a.mask_uv_scale, b.mask_uv_scale)
+		&& tex_vec2_eq(a.mask_uv_offset, b.mask_uv_offset)
+		&& a.has_mask_uv_transform == b.has_mask_uv_transform
+		&& a.res_override == b.res_override
+		&& a.explicit_tileable == b.explicit_tileable
+		&& a.tileable == b.tileable
+		&& a.has_pack == b.has_pack
+		&& a.pack_albedo_img == b.pack_albedo_img
+		&& a.pack_normal_img == b.pack_normal_img
+		&& a.pack_albedo_passthrough == b.pack_albedo_passthrough
+		&& a.pack_normal_passthrough == b.pack_normal_passthrough;
+}
+
+fn bool tex_image_eq(TexImage* a, TexImage* b) @local
+{
+	return a.width == b.width
+		&& a.height == b.height
+		&& a.rgba.len == b.rgba.len
+		&& a.raw_ktx2.len == b.raw_ktx2.len
+		&& a.raw_ktx2 == b.raw_ktx2
+		&& a.rgba == b.rgba;
+}
+
+<*
+ Return true when `self` and `other` encode identical compiled texture programs and embedded images.
+
+ @param [&in] self : "First texture program"
+ @param [&in] other : "Second texture program to compare"
+
+ @return "True when all program stages, descriptors, parameters, and embedded image payloads match"
+*>
+fn bool TexProgram.equals(&self, TexProgram* other)
+{
+	if (self.output_mat_reg != other.output_mat_reg
+		|| self.seed != other.seed
+		|| self.is_procedural != other.is_procedural
+		|| self.uses_thickness != other.uses_thickness
+		|| self.uses_detail_bump != other.uses_detail_bump
+		|| self.uses_normal_strength != other.uses_normal_strength
+		|| self.uses_normal_map != other.uses_normal_map
+		|| self.uses_uv_images != other.uses_uv_images
+		|| self.double_sided != other.double_sided
+		|| self.alpha_mode != other.alpha_mode
+		|| self.has_alpha_cutoff != other.has_alpha_cutoff
+		|| self.alpha_cutoff != other.alpha_cutoff
+		|| self.uses_sheen != other.uses_sheen
+		|| self.uses_clearcoat != other.uses_clearcoat
+		|| self.uses_clearcoat_bump != other.uses_clearcoat_bump
+		|| self.uses_anisotropy != other.uses_anisotropy
+		|| self.uses_specular != other.uses_specular
+		|| self.uses_transmission != other.uses_transmission
+		|| self.uses_volume != other.uses_volume
+		|| self.has_attenuation != other.has_attenuation
+		|| self.attenuation_distance != other.attenuation_distance
+		|| !tex_vec3_eq(self.attenuation_color, other.attenuation_color)
+		|| self.dispersion != other.dispersion
+		|| self.has_ior != other.has_ior
+		|| self.ior != other.ior
+		|| self.unlit != other.unlit
+		|| self.tileable != other.tileable
+		|| self.flipbook_cols != other.flipbook_cols
+		|| self.flipbook_rows != other.flipbook_rows
+		|| self.flipbook_loop != other.flipbook_loop
+		|| self.has_uv_scale != other.has_uv_scale
+		|| !tex_vec2_eq(self.uv_scale, other.uv_scale)
+		|| !tex_vec2_eq(self.uv_offset, other.uv_offset)
+		|| self.uv_rot != other.uv_rot
+		|| self.has_world_uv != other.has_world_uv
+		|| !tex_vec2_eq(self.world_uv, other.world_uv)
+		|| self.ktx_hint != other.ktx_hint)
+	{
+		return false;
+	}
+
+	if (self.code.len() != other.code.len()
+		|| self.layers.len() != other.layers.len()
+		|| self.export_layers.len() != other.export_layers.len()
+		|| self.images.len() != other.images.len()
+		|| self.const_colors.len() != other.const_colors.len()
+		|| self.gradients.len() != other.gradients.len()
+		|| self.curves.len() != other.curves.len()
+		|| self.warps.len() != other.warps.len()
+		|| self.scatters.len() != other.scatters.len()
+		|| self.decals.len() != other.decals.len()
+		|| self.spatial_passes.len() != other.spatial_passes.len()
+		|| self.setup_ops.len() != other.setup_ops.len())
+	{
+		return false;
+	}
+
+	if (!tex_direct_eq(&self.direct, &other.direct)) return false;
+
+	for (sz i = 0; i < self.code.len(); i++)
+	{
+		if (!tex_expr_op_eq(self.code.get_ref(i), other.code.get_ref(i))) return false;
+	}
+	for (sz i = 0; i < self.setup_ops.len(); i++)
+	{
+		if (!tex_expr_ref_eq(self.setup_ops.get_ref(i), other.setup_ops.get_ref(i))) return false;
+	}
+	for (sz i = 0; i < self.const_colors.len(); i++)
+	{
+		if (!tex_vec4_eq(self.const_colors[i], other.const_colors[i])) return false;
+	}
+	for (sz i = 0; i < self.gradients.len(); i++)
+	{
+		if (self.gradients[i].pos != other.gradients[i].pos
+			|| !tex_vec4_eq(self.gradients[i].color, other.gradients[i].color))
+		{
+			return false;
+		}
+	}
+	for (sz i = 0; i < self.curves.len(); i++)
+	{
+		if (self.curves[i].x != other.curves[i].x || self.curves[i].y != other.curves[i].y) return false;
+	}
+	for (sz i = 0; i < self.warps.len(); i++)
+	{
+		if (!tex_warp_eq(self.warps.get_ref(i), other.warps.get_ref(i))) return false;
+	}
+	for (sz i = 0; i < self.scatters.len(); i++)
+	{
+		if (!tex_scatter_eq(self.scatters.get_ref(i), other.scatters.get_ref(i))) return false;
+	}
+	for (sz i = 0; i < self.decals.len(); i++)
+	{
+		if (!tex_decal_eq(self.decals.get_ref(i), other.decals.get_ref(i))) return false;
+	}
+	for (sz i = 0; i < self.spatial_passes.len(); i++)
+	{
+		if (!tex_spatial_pass_eq(self.spatial_passes.get_ref(i), other.spatial_passes.get_ref(i))) return false;
+	}
+	for (sz i = 0; i < self.layers.len(); i++)
+	{
+		if (!tex_layer_eq(self.layers.get_ref(i), other.layers.get_ref(i))) return false;
+	}
+	for (sz i = 0; i < self.export_layers.len(); i++)
+	{
+		if (!tex_export_layer_eq(self.export_layers.get_ref(i), other.export_layers.get_ref(i))) return false;
+	}
+	for (sz i = 0; i < self.images.len(); i++)
+	{
+		if (!tex_image_eq(self.images.get_ref(i), other.images.get_ref(i))) return false;
+	}
+	return true;
+}
+
 <*
  Wrap a `PresetParams` configuration as a ready-to-evaluate `TexProgram`.
 

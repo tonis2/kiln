@@ -2075,6 +2075,7 @@ fn void emit_batched_flat_primitive(
 	sz[] ordered_tris,
 	bool[] is_batchable,
 	bool has_uvs,
+	bool multiply_vcolor_tint,
 	bool emit_skin,
 	uint[] remap,
 	uint[] seen,
@@ -2148,7 +2149,18 @@ fn void emit_batched_flat_primitive(
 					raw_pos.push(tri.positions[(sz)src] + pos_offset);
 					raw_norm.push(tri.normals[(sz)src]);
 					if (has_uvs) raw_uv.push(tri.uvs[(sz)src]);
-					raw_col.push(lin_color);
+					Vec4 out_col = lin_color;
+					if (multiply_vcolor_tint)
+					{
+						Vec4 tint = tri.colors[(sz)src];
+						out_col = {
+							math::clamp(lin_color.x * tint.x, 0.0f, 1.0f),
+							math::clamp(lin_color.y * tint.y, 0.0f, 1.0f),
+							math::clamp(lin_color.z * tint.z, 0.0f, 1.0f),
+							lin_color.w,
+						};
+					}
+					raw_col.push(out_col);
 					if (emit_skin) raw_skin.push(tri.skin[(sz)src]);
 				}
 				raw_idx.push(dst);
@@ -2494,26 +2506,6 @@ fn sz? emit_tri_primitives(
 	uint[] remap = alloc::new_array(tmem, uint, vert_count);
 	uint[] seen = alloc::new_array(tmem, uint, vert_count);
 
-	bool[] is_batchable = {};
-	sz batchable_count = 0;
-	sz first_batchable = -1;
-	if (ctx.opts.batch_flat && bucket_count >= 2 && tri.colors.len() == 0)
-	{
-		is_batchable = alloc::new_array(tmem, bool, bucket_count);
-		for (sz b = 0; b < bucket_count; b++)
-		{
-			MatId mid = prim_mats[b];
-			if (!bucket_has_textures(ctx, mid, baked_part)
-				&& !ctx.tracker.flags_for(mid).any_mat_anim
-				&& is_batchable_flat_material(ctx.scene.material_of(mid)))
-			{
-				is_batchable[b] = true;
-				if (first_batchable < 0) first_batchable = b;
-				batchable_count++;
-			}
-		}
-	}
-
 	// When any bucket reads COLOR_0 as a vertex_color layer mask, omit COLOR_0 on unmasked
 	// buckets so glTF 2.0 consumers don't multiply unrelated albedos by the mask channels.
 	bool[] vcolor_mask_bucket = {};
@@ -2527,6 +2519,30 @@ fn sz? emit_tri_primitives(
 			{
 				vcolor_mask_bucket[b] = true;
 				any_vcolor_mask_bucket = true;
+			}
+		}
+	}
+
+	bool allow_batch_flat = ctx.opts.batch_flat && bucket_count >= 2
+		&& (!has_colors || any_vcolor_mask_bucket || tri.color_mode == TINT);
+	bool multiply_vcolor_tint = has_colors && !any_vcolor_mask_bucket && tri.color_mode == TINT;
+
+	bool[] is_batchable = {};
+	sz batchable_count = 0;
+	sz first_batchable = -1;
+	if (allow_batch_flat)
+	{
+		is_batchable = alloc::new_array(tmem, bool, bucket_count);
+		for (sz b = 0; b < bucket_count; b++)
+		{
+			MatId mid = prim_mats[b];
+			if (!bucket_has_textures(ctx, mid, baked_part)
+				&& !ctx.tracker.flags_for(mid).any_mat_anim
+				&& is_batchable_flat_material(ctx.scene.material_of(mid)))
+			{
+				is_batchable[b] = true;
+				if (first_batchable < 0) first_batchable = b;
+				batchable_count++;
 			}
 		}
 	}
@@ -2549,6 +2565,7 @@ fn sz? emit_tri_primitives(
 					ordered_tris,
 					is_batchable,
 					has_uvs,
+					multiply_vcolor_tint,
 					emit_skin,
 					remap,
 					seen,
