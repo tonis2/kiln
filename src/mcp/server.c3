@@ -21,7 +21,7 @@ import kiln::lang;
 import kiln::sandbox;
 
 <* Semantic version reported by the CLI and MCP `initialize` handshake. *>
-const String KILN_VERSION = "0.1.0";
+const String KILN_VERSION = env::PROJECT_VERSION.len > 0 ? env::PROJECT_VERSION : "0.1.6";
 
 <* MCP tool handler error excuses. *>
 excuse TOOL_BAD_ARGS, TOOL_FAILED, TOOL_PATH_FORBIDDEN;

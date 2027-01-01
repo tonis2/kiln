@@ -17,6 +17,7 @@ import kiln::glb;
 import kiln::preview;
 import kiln::lang;
 import kiln::server;
+import kiln::update;
 
 <* Returned by CLI flag parsers on missing or invalid arguments. *>
 excuse CLI_BAD_ARGS;
@@ -66,6 +67,7 @@ Usage:
   kiln measure <front.png> [side.png] [--height M]
   kiln patch-anims <file.kiln> --target <target.glb> [-o, --out <out.glb>] [--skeleton <name>]
   kiln spec [--topic core|modeling|booleans|sculpt|selectors|curves|geo|rig|deform|materials|tex_nodes|presets|uv|trim|vfx|expressions|mcp]
+  kiln update [--check] [--force] [--version TAG] [--repo OWNER/REPO]
 
 Views:
   quad (default), iso, front, back, right, left, top, ring (turntable), strip (animation frames) (repeatable --preview [view:]out.png)
@@ -1911,6 +1913,8 @@ fn int main(String[] args)
 			return run_patch_anims_cmd(rest, argv0);
 		case "spec":
 			return run_spec_cmd(rest);
+		case "update":
+			return update::run_update_cmd(rest, argv0);
 		default:
 			io::eprintfn("error: unknown command '%s' (run `kiln --help` for usage)", cmd);
 			return 1;

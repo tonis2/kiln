@@ -28,7 +28,7 @@ permissions:
   contents: write
 
 env:
-  C3C_VERSION: v0.8.6
+  C3C_VERSION: v0.8.7
 
 jobs:
   build:
@@ -107,7 +107,14 @@ jobs:
 
       # --------------------------------------------------------------- build --
       - name: Build release binary
-        run: c3c build --safe=no -O3 -g0
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          case "$version" in
+            v*) version="${version#v}" ;;
+            *)  version="0.0.0-dev+$(git rev-parse --short HEAD)" ;;
+          esac
+          c3c build kiln --safe=no -O3 -g0 --override-project-version "$version"
 
       # ------------------------------------------------------------ assemble --
       - name: Assemble bundle
