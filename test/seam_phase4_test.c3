@@ -7,6 +7,7 @@ module kiln::seam_phase4_test @test;
 
 import std::collections::list;
 import std::collections::map;
+import std::io::file;
 import std::math;
 import kiln::kmath;
 import kiln::lang;
@@ -729,4 +730,92 @@ fn void test_seam_join_preserves_materials_and_blends_seam()
 	test::eq(has_sm, true);
 	test::eq(far_kept, true);
 	test::eq(far_green, true);
+}
+
+fn void test_softseam_shrine_example()
+{
+	char[] raw = file::load(mem, "examples/softseam_shrine.kiln")!!;
+	defer alloc::free(mem, raw);
+
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+	ev.set_base_dir("examples");
+
+	EvalResult res = ev.eval((String)raw);
+	defer res.free();
+	assert(res.ok, "examples/softseam_shrine.kiln failed: %s", res.error);
+	test::eq(res.warnings.len(), (sz)0);
+
+	foreach (&part : ev.scene.parts)
+	{
+		if (part.hidden || part.mesh.is_seam_deposit) continue;
+		MeshInvariants inv = mesh::check_invariants(&part.mesh);
+		assert(inv.ok, "part '%s' failed mesh invariants", part.name);
+		test::eq(inv.watertight, true);
+		test::gt(inv.volume, 0.0);
+		test::eq(inv.degenerate_faces, (sz)0);
+	}
+
+	ScenePart* drift = ev.scene.find_part("seam_drift_0")!!;
+	test::eq(drift.mesh.is_seam_deposit, true);
+	MeshInvariants dinv = mesh::check_invariants(&drift.mesh);
+	assert(dinv.ok, "seam_drift_0 failed mesh invariants");
+	test::eq(dinv.watertight, true);
+	test::eq(dinv.non_manifold_edges, (sz)0);
+	test::eq(dinv.degenerate_faces, (sz)0);
+
+	ScenePart* cap = ev.scene.find_part("seam_cap_0")!!;
+	test::eq(cap.mesh.is_seam_deposit, true);
+	test::gt(cap.mesh.faces.len(), (sz)0);
+	MeshInvariants cinv = mesh::check_invariants(&cap.mesh);
+	test::eq(cinv.nan_verts, (sz)0);
+	test::eq(cinv.degenerate_faces, (sz)0);
+
+	ScenePart* welded = ev.scene.find_part("outcrop_welded")!!;
+	test::eq(welded.hidden, false);
+	MeshInvariants winv = mesh::check_invariants(&welded.mesh);
+	test::eq(winv.watertight, true);
+	test::eq(welded.mesh.has_vmasks(), true);
+	HashMap {MatId, bool} welded_mats;
+	welded_mats.tinit(4);
+	foreach (f : welded.mesh.faces) welded_mats[f.material] = true;
+	test::ge(welded_mats.len(), (sz)2);
+
+	ScenePart* ground = ev.scene.find_part("courtyard_ground")!!;
+	test::eq(ground.mesh.has_vcolors(), true);
+	test::eq(ground.mesh.vcolor_mode, mesh::VColorMode.TINT);
+	test::eq(ground.mesh.has_vmasks(), true);
+	sz rim_hits = 0;
+	for (sz vi = 0; vi < ground.mesh.verts.len(); vi++)
+	{
+		Vec3d v = ground.mesh.verts[vi];
+		if ((math::abs(v.x) > 4.05 || math::abs(v.z) > 3.25) && v.y > -0.05)
+		{
+			rim_hits++;
+			test::lt(ground.mesh.vmasks[vi].x, 0.001f);
+		}
+	}
+	assert(rim_hits >= 4, "expected top slab perimeter vertices on courtyard_ground (got %d)", rim_hits);
+
+	test::gt(ev.scene.instances.len(), (sz)0);
+
+	MatId stone_mid = ev.scene.find_material("m_ruin_stone")!!;
+	TexProgram* stone_prog = ev.tex_programs.get_ref(stone_mid)!!;
+	test::eq(stone_prog.uses_seams, true);
+
+	SceneLintReport lint = mesh::lint_scene(&ev.scene, {}, mem);
+	defer lint.free();
+	foreach (&iss : lint.issues)
+	{
+		assert(
+			iss.severity != "error" && iss.severity != "warning",
+			"unexpected lint %s '%s' on '%s' / '%s': %s",
+			iss.severity,
+			iss.code,
+			iss.part,
+			iss.other_part,
+			iss.message
+		);
+	}
 }

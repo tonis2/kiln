@@ -201,6 +201,15 @@ fn PolyMesh build_seam_drift_mesh(
 		if (out.faces.len() + ring_sz * 4 >= cap) break;
 		ResampledContour loop;
 		if (!resample_seam_contour(raw_loop, step, max_pts_per_loop, &loop)) continue;
+		sz raw_n = loop.pts.len();
+		double arc_len = 0.0;
+		sz arc_spans = loop.closed ? raw_n : raw_n - 1;
+		for (sz ai = 0; ai < arc_spans; ai++)
+		{
+			Vec3d d = loop.pts[(ai + 1) % raw_n] - loop.pts[ai];
+			arc_len += math::sqrt(d.dot(d));
+		}
+		if (arc_len < math::max(step * 0.5, 0.05)) continue;
 		if (loop_is_duplicate(&loop, &seen_pts, step * 0.35)) continue;
 		foreach (p : loop.pts) seen_pts.push(p);
 
@@ -212,7 +221,6 @@ fn PolyMesh build_seam_drift_mesh(
 		Vec3d[] u_walls = alloc::new_array(tmem, Vec3d, n);
 		Vec3d[] nbs = alloc::new_array(tmem, Vec3d, n);
 
-		int orient_votes = 0;
 		for (sz i = 0; i < n; i++)
 		{
 			Vec3d nb = kmath::vec3d_safe_norm(loop.normals_b[i]);
@@ -242,12 +250,57 @@ fn PolyMesh build_seam_drift_mesh(
 				g_out = dp >= dm ? cand : -cand;
 			}
 			g_outs[i] = g_out;
+		}
 
-			Vec3d u_wall = kmath::vec3d_safe_norm(nb - g_out * nb.dot(g_out));
+		// Smooth frames along the contour so sharp triangles or curved rock creases cannot twist ribs.
+		Vec3d[] tmp_nb = alloc::new_array(tmem, Vec3d, n);
+		Vec3d[] tmp_go = alloc::new_array(tmem, Vec3d, n);
+		for (int sm = 0; sm < 2; sm++)
+		{
+			for (sz i = 0; i < n; i++)
+			{
+				sz ip = loop.closed ? (i + n - 1) % n : (i > 0 ? i - 1 : i);
+				sz inx = loop.closed ? (i + 1) % n : (i + 1 < n ? i + 1 : i);
+				Vec3d snb = kmath::vec3d_safe_norm(nbs[ip] + nbs[i] * 2.0 + nbs[inx]);
+				tmp_nb[i] = snb.dot(snb) > 0.5 ? snb : nbs[i];
+				Vec3d sgo = kmath::vec3d_safe_norm(g_outs[ip] + g_outs[i] * 2.0 + g_outs[inx]);
+				tmp_go[i] = sgo.dot(sgo) > 0.5 ? sgo : g_outs[i];
+			}
+			for (sz i = 0; i < n; i++)
+			{
+				nbs[i] = tmp_nb[i];
+				g_outs[i] = tmp_go[i];
+			}
+		}
+
+		int orient_votes = 0;
+		for (sz i = 0; i < n; i++)
+		{
+			Vec3d nb = nbs[i];
+			Vec3d prev_p = loop.closed ? loop.pts[(i + n - 1) % n] : (i > 0 ? loop.pts[i - 1] : loop.pts[i]);
+			Vec3d next_p = loop.closed ? loop.pts[(i + 1) % n] : (i + 1 < n ? loop.pts[i + 1] : loop.pts[i]);
+			Vec3d t_raw = next_p - prev_p;
+			Vec3d t_proj = t_raw - nb * t_raw.dot(nb);
+			Vec3d t_dir = kmath::vec3d_safe_norm(t_proj);
+			if (t_dir.dot(t_dir) <= 0.5) t_dir = tangents[i];
+			tangents[i] = t_dir;
+
+			Vec3d cand = kmath::vec3d_safe_norm(t_dir.cross(nb));
+			if (cand.dot(cand) > 0.5)
+			{
+				g_outs[i] = cand.dot(g_outs[i]) >= 0.0 ? cand : -cand;
+			}
+			else
+			{
+				Vec3d gp = kmath::vec3d_safe_norm(g_outs[i] - nb * g_outs[i].dot(nb));
+				if (gp.dot(gp) > 0.5) g_outs[i] = gp;
+			}
+
+			Vec3d u_wall = kmath::vec3d_safe_norm(nb - g_outs[i] * nb.dot(g_outs[i]));
 			if (u_wall.dot(u_wall) <= 0.5) u_wall = { 0.0, 1.0, 0.0 };
 			u_walls[i] = u_wall;
 
-			orient_votes += t_dir.cross(u_wall).dot(g_out) >= 0.0 ? 1 : -1;
+			orient_votes += t_dir.cross(u_wall).dot(g_outs[i]) >= 0.0 ? 1 : -1;
 		}
 		bool flip_winding = orient_votes < 0;
 
@@ -271,8 +324,9 @@ fn PolyMesh build_seam_drift_mesh(
 			double n_mod = 1.0 + (n_val * 2.0 - 1.0) * n_amp;
 			double end_fade = 1.0;
 			if (!loop.closed && (i == 0 || i + 1 == n)) end_fade = 0.35;
-			double r_i = math::max(eff_r * n_mod * end_fade, 0.015);
-			double h_i = math::max(rule.height * (eff_r / math::max(rule.reach, 1e-6)) * n_mod * end_fade, 0.010);
+			double r_i = math::max(eff_r * n_mod * end_fade, 0.020);
+			double h_i = math::max(rule.height * (eff_r / math::max(rule.reach, 1e-6)) * n_mod * end_fade, 0.015);
+			double eff_tuck = math::min(tuck, math::min(r_i, h_i) * 0.30);
 
 			ring_base[i] = (uint)out.verts.len();
 			for (int s = 0; s <= segs; s++)
@@ -288,17 +342,20 @@ fn PolyMesh build_seam_drift_mesh(
 				Vec3d q = p + g_out * (u_out * r_i) + u_wall * (u_up * h_i);
 				if (s == 0)
 				{
-					q -= g_out * tuck;
+					q -= g_out * eff_tuck;
 				}
 				else if (s == segs)
 				{
-					SeamContactHit gh = field.nearest_other(q, -1, rule.other_tag, r_i * 1.5);
-					if (gh.hit) q = gh.closest;
-					q -= nb * tuck;
+					SeamContactHit gh = field.nearest_other(q, -1, rule.other_tag, r_i * 0.45);
+					if (gh.hit && gh.dist <= r_i * 0.45 && math::abs((gh.closest - q).dot(nb)) <= h_i * 1.5)
+					{
+						q = gh.closest;
+					}
+					q -= nb * eff_tuck;
 				}
 				(void)out.add_vert(q);
 			}
-			(void)out.add_vert(p - g_out * tuck - u_wall * tuck);
+			(void)out.add_vert(p - g_out * eff_tuck - u_wall * eff_tuck);
 		}
 
 		sz span_count = loop.closed ? n : n - 1;
@@ -335,13 +392,13 @@ fn PolyMesh build_seam_drift_mesh(
 			{
 				if (!flip_winding)
 				{
-					emit_drift_tri(&out, c_start, b_start + (uint)s, b_start + (uint)s + 1, rule.material);
-					emit_drift_tri(&out, c_end, b_end + (uint)s + 1, b_end + (uint)s, rule.material);
+					emit_drift_tri(&out, c_start, b_start + (uint)s + 1, b_start + (uint)s, rule.material);
+					emit_drift_tri(&out, c_end, b_end + (uint)s, b_end + (uint)s + 1, rule.material);
 				}
 				else
 				{
-					emit_drift_tri(&out, c_start, b_start + (uint)s + 1, b_start + (uint)s, rule.material);
-					emit_drift_tri(&out, c_end, b_end + (uint)s, b_end + (uint)s + 1, rule.material);
+					emit_drift_tri(&out, c_start, b_start + (uint)s, b_start + (uint)s + 1, rule.material);
+					emit_drift_tri(&out, c_end, b_end + (uint)s + 1, b_end + (uint)s, rule.material);
 				}
 			}
 		}
@@ -500,7 +557,7 @@ fn PolyMesh build_seam_cap_mesh(
 	}
 	if (base_cap.is_empty()) return out;
 
-	double target_edge = math::clamp(rule.edge_len > 0.0 ? rule.edge_len : clump * 0.45, 0.025, 0.25);
+	double target_edge = math::clamp(rule.edge_len > 0.0 ? rule.edge_len : clump * 0.65, 0.04, 0.28);
 	(void)op_seam_subdivide(&base_cap, kmath::mat4d_identity(), null, -1, "", "", opts.area, clump, target_edge, cap);
 
 	// Fan-triangulate any leftover n-gons produced on inactive neighbors of subdiv edges.
@@ -568,7 +625,8 @@ fn PolyMesh build_seam_cap_mesh(
 		Vec3f sp = kmath::vec3d_to_f(p) / (float)math::max(clump * 0.32, 0.01);
 		double big_n = (double)kmath::fbm3(bp, 3, rule.seed);
 		double small_n = (double)kmath::fbm3(sp, 2, rule.seed + 37);
-		double noise_shift = ((big_n * 0.65 + small_n * 0.35) * 2.0 - 1.0) * (0.15 + fray * 0.55);
+		double raw_n = big_n * 0.65 + small_n * 0.35;
+		double noise_shift = (kmath::smoothstep_d(0.24, 0.76, raw_n) * 2.0 - 1.0) * (0.20 + fray * 0.65);
 		clim[vi] = c + noise_shift - rule.threshold;
 	}
 
@@ -795,7 +853,8 @@ fn void op_seam_conform_mesh(
 	if (blur_passes > 0)
 	{
 		VertAdj adj = build_vert_adj(m);
-		blur_vertex_weights(nv, &adj, blur_passes, dy);
+		double max_blur_edge = math::max(rule.edge_len * 2.5, rule.reach * 0.65);
+		blur_seam_weights(nv, wverts, &adj, blur_passes, max_blur_edge, dy);
 	}
 
 	double strength = math::max(rule.strength, 0.0);
@@ -819,6 +878,7 @@ fn void op_seam_conform_mesh(
 		moved++;
 	}
 
+	if (moved > 0) m.is_seam_conformed = true;
 	if (stats != null && moved > 0)
 	{
 		stats.meshes_touched++;

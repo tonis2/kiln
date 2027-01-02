@@ -790,6 +790,41 @@ fn sz op_seam_subdivide(
 	return end_faces > start_faces ? end_faces - start_faces : 0;
 }
 
+fn void blur_seam_weights(
+	sz nv,
+	Vec3d[] wverts,
+	VertAdj* adj,
+	int blur_passes,
+	double max_edge,
+	double[] weights) @private
+{
+	if (blur_passes <= 0 || max_edge <= 1e-6) return;
+	double[] tmp = alloc::new_array(tmem, double, nv);
+	for (int pass = 0; pass < blur_passes; pass++)
+	{
+		for (sz vi = 0; vi < nv; vi++)
+		{
+			Vec3d p = wverts[vi];
+			sz start = adj.offsets[vi];
+			sz end = adj.offsets[vi + 1];
+			double sum = weights[vi];
+			double w_sum = 1.0;
+			for (sz ei = start; ei < end; ei++)
+			{
+				sz ni = (sz)adj.neighbors[ei];
+				Vec3d d = wverts[ni] - p;
+				double dist = math::sqrt(d.dot(d));
+				if (dist > max_edge) continue;
+				double wt = 1.0 - dist / max_edge;
+				sum += weights[ni] * wt;
+				w_sum += wt;
+			}
+			tmp[vi] = sum / w_sum;
+		}
+		for (sz vi = 0; vi < nv; vi++) weights[vi] = tmp[vi];
+	}
+}
+
 fn Vec3d[] compute_world_vertex_normals(PolyMesh* m, Mat4d world_xform) @local
 {
 	sz nv = m.verts.len();
@@ -862,7 +897,8 @@ fn void op_apply_seam_rule_to_mesh(
 
 	double max_reach = math::max(rule.reach, 0.0) * (1.0 + math::max(rule.climb, 0.0));
 	double pad = math::max(max_reach, 0.05);
-	double subdiv_reach = math::max(max_reach * math::max(rule.lee, 1.0), max_reach);
+	double wind_max = math::max(math::max(rule.lee, rule.windward), 1.0);
+	double subdiv_reach = math::max(max_reach * wind_max * (1.0 + math::clamp(rule.noise_amp, 0.0, 1.0)), max_reach);
 
 	if (rule.edge_len > 0.0 && field != null && field.tris.len() > 0)
 	{
@@ -893,6 +929,11 @@ fn void op_apply_seam_rule_to_mesh(
 	}
 
 	bool has_xform = !world_xform.is_identity();
+	Vec3d[] wverts = alloc::new_array(tmem, Vec3d, nv);
+	for (sz i = 0; i < nv; i++)
+	{
+		wverts[i] = has_xform ? world_xform.mul_point(m.verts[i]) : m.verts[i];
+	}
 	Vec3d[] vnorms = compute_world_vertex_normals(m, world_xform);
 	double[] weights = alloc::new_array(tmem, double, nv);
 	bool use_up = rule.min_up > -1.5;
@@ -902,7 +943,7 @@ fn void op_apply_seam_rule_to_mesh(
 	for (sz vi = 0; vi < nv; vi++)
 	{
 		if (!active[vi]) continue;
-		Vec3d wp = has_xform ? world_xform.mul_point(m.verts[vi]) : m.verts[vi];
+		Vec3d wp = wverts[vi];
 		if (!opts.area.contains(wp, pad)) continue;
 
 		Vec3d vn = vnorms[vi];
@@ -912,22 +953,26 @@ fn void op_apply_seam_rule_to_mesh(
 		double w_contact = 0.0;
 		if (use_contact)
 		{
-			double query_r = max_reach * math::max(1.0 + math::max(rule.angle_scale, 0.0), 1.0)
-				* math::max(math::max(rule.lee, rule.windward), 1.0);
+			double query_r = subdiv_reach;
 			SeamContactHit hit = field.nearest_other(wp, excl_mid, rule.other_tag, query_r, excl_tag);
 			if (hit.hit)
 			{
+				double wall_f = 1.0 - math::clamp(math::abs(vn.y), 0.0, 1.0);
+				double base_r = rule.reach * (1.0 + math::max(rule.climb, 0.0) * wall_f);
+				double near_t = 1.0 - kmath::smoothstep_d(0.0, math::max(rule.reach, 1e-4), hit.dist);
+				double eff_ang = math::max(rule.angle_scale, 0.0) * near_t;
 				double eff_w = seam_effective_width(
-					rule.reach * (1.0 + math::max(rule.climb, 0.0)),
+					base_r,
 					vn,
 					hit.normal,
 					opts.wind,
 					rule.lee,
 					rule.windward,
 					rule.overhang,
-					rule.angle_scale);
+					eff_ang,
+					wp - hit.closest);
 				double noise_mod = 1.0 + (noise_n * 2.0 - 1.0) * math::clamp(rule.noise_amp, 0.0, 1.0);
-				double final_w = math::max(eff_w * noise_mod, 1e-4);
+				double final_w = math::clamp(eff_w * noise_mod, 1e-4, subdiv_reach);
 				w_contact = 1.0 - kmath::smoothstep_d(0.0, final_w, hit.dist);
 				if (rule.wet > 0.0)
 				{
@@ -953,7 +998,8 @@ fn void op_apply_seam_rule_to_mesh(
 	if (blur_passes > 0)
 	{
 		VertAdj adj = build_vert_adj(m);
-		blur_vertex_weights(nv, &adj, blur_passes, weights);
+		double max_blur_edge = math::max(rule.edge_len * 2.5, rule.reach * 0.65);
+		blur_seam_weights(nv, wverts, &adj, blur_passes, max_blur_edge, weights);
 	}
 
 	double strength = math::max(rule.strength, 0.0);

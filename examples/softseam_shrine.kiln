@@ -1,0 +1,366 @@
+# Wind-Swept Desert Oasis Shrine — SoftSeam Showcase Scene
+# Native Y-up, meters. Demonstrates the full offline SoftSeam pipeline in one diorama:
+#   - seam_join: multi-material rock outcrop welding with COLOR_0 blend + COLOR_1 join-collar mask
+#   - seam_conform: localized sandy ground pull-up with windward scour and leeward tail
+#   - seams_sand_edges (seam_drift): watertight wind-biased 3D sand drifts banked along contacts
+#   - seams_moss_top (seam_cap): area-scoped sky-exposed 3D moss cushions on oasis ledges
+#   - seam_blend: conformal local subdivision + COLOR_1 contact grime alongside COLOR_0 TINT
+#   - seams_contact_shade: ambient contact darkening multiplied into TINT vertex colors
+#   - seams_litter: contact-hugging GPU-instanced pebbles, limestone shards, and grass tufts
+#   - Tex-Pipe seam_sand / seam_moss / seam_damp / seam_contact_ao (lazy baked seam channels)
+
+import "std/seams.kiln"
+import "std/materials.kiln"
+import "std/organic.kiln"
+
+# Prevailing desert wind blowing back-left (-X/-Z) toward front-right (+X/+Z)
+_WIND = (0.88, 0.0, 0.48)
+
+# --- Materials ---
+
+# Tiled courtyard ground: COLOR_0 TINT coexists with COLOR_1 height-blended contact grime.
+material m_courtyard {
+  pavers = tile_grid(scale=2.4, ratio=1.5, stagger=0.5, gap=0.04, bevel=0.06, vary=0.20, seed=3)
+  grit = fbm(12.0, 4, seed=5)
+  h = clamp(pavers.height * 0.72 + 0.18 + (grit - 0.5) * 0.06, 0.08, 0.96)
+  p_ao = height_ao(h, radius=4, strength=0.85)
+  col = clamp(grit * 0.55 + pavers.height * 0.25 + pavers.cell_id * 0.20, 0, 1)
+    | gradient([
+        (0.00, "#9b8362"),
+        (0.45, "#bfa57e"),
+        (0.82, "#d2bc97"),
+        (1.00, "#dfd0b2")
+      ])
+  pbr(
+    color=col,
+    rough=clamp(0.80 + (0.5 - grit) * 0.16, 0.65, 0.96),
+    metal=0.0,
+    ao=p_ao,
+    height=h * 0.08,
+    tileable=true,
+    seed=3
+  )
+    | overlay(
+        name="contact_dirt",
+        color="#3a2f22",
+        rough=0.93,
+        mask="vcolor1.r",
+        height=fbm(6.0, 3, seed=41),
+        height_blend=0.72,
+        height_offset=-0.04,
+        detail=fbm(11.0, 3, seed=43),
+        detail_strength=0.45,
+        detail_uv_scale=0.35,
+        res=128
+      )
+}
+
+# Ruin stonework: lazy baked Tex-Pipe seam channels drive height-blended weathering.
+material m_ruin_stone {
+  blocks = tile_grid(scale=2.2, ratio=2.0, stagger=0.5, gap=0.032, bevel=0.065, vary=0.18, seed=7)
+  crk = cracks(scale=2.6, width=0.025, depth=0.45, warp=0.55, oct=3, seed=11)
+  erode = fbm(11.0, 4, seed=13)
+  h_base = (blocks.height * 0.72 + crk.height * 0.28)
+    | slope_blur(erode, intensity=0.022, samples=4, mode="min")
+  h = clamp(h_base * 0.78 + 0.14 + (erode - 0.5) * 0.04, 0.08, 0.96)
+  b_ao = height_ao(h, radius=4, strength=0.90)
+  col = clamp(erode * 0.48 + h_base * 0.30 + blocks.cell_id * 0.22, 0, 1)
+    | gradient([
+        (0.00, "#7c6b54"),
+        (0.38, "#aa9679"),
+        (0.76, "#cab898"),
+        (1.00, "#ded1b7")
+      ])
+  pbr(
+    color=col,
+    rough=clamp(0.78 + (0.5 - erode) * 0.18, 0.62, 0.96),
+    metal=0.0,
+    ao=b_ao,
+    height=h * 0.10,
+    seed=7
+  )
+    | seam_sand(reach=0.48, wind=_WIND, lee=1.7, windward=0.5, overhang=0.30, color="#d8bc8a", blend="height", contrast=0.78, seed=11)
+    | seam_moss(amount=0.46, shelter=0.72, reach=0.28, min_up=0.48, seed=17)
+    | seam_damp(height=0.20, reach=0.16, darken=0.30, rough=0.34, seed=23)
+    | seam_contact_ao(reach=0.20, strength=0.48, crack=0.025, seed=29)
+}
+
+# Wind-rippled desert sand for 3D seam_drift banks.
+material m_drift_sand {
+  ripples = warped(5.5, warp=0.65, seed=19)
+  grain = fbm(24.0, 3, seed=23)
+  h = clamp(ripples * 0.68 + grain * 0.32, 0, 1)
+  col = h | gradient([
+    (0.00, "#ba9a68"),
+    (0.45, "#d2b483"),
+    (0.85, "#e2caa0"),
+    (1.00, "#ebd7b3")
+  ])
+  pbr(
+    color=col,
+    rough=clamp(0.88 + (0.5 - grain) * 0.10, 0.78, 0.97),
+    metal=0.0,
+    height=h * 0.06,
+    tileable=true,
+    seed=19
+  )
+}
+
+# Velvety cushion moss for sky-exposed 3D seam_cap domes.
+material m_moss_cap {
+  clumps = fbm(9.0, 4, seed=31)
+  tufts = ridged(18.0, 3, seed=37)
+  h = clamp(clumps * 0.60 + tufts * 0.40, 0, 1)
+  col = h | gradient([
+    (0.00, "#263c17"),
+    (0.48, "#4a6b29"),
+    (0.84, "#6d8a39"),
+    (1.00, "#839f49")
+  ])
+  pbr(
+    color=col,
+    rough=clamp(0.86 + (1.0 - tufts) * 0.10, 0.80, 0.97),
+    metal=0.0,
+    sheen_color="#6e8540",
+    sheen_rough=0.70,
+    height=h * 0.07,
+    tileable=true,
+    seed=31
+  )
+}
+
+# Contrasting ochre sandstone & dark volcanic basalt for seam_join outcrop welding.
+material m_ochre_rock {
+  n = fbm(7.5, 4, seed=47)
+  cr = cracks(scale=3.2, width=0.032, depth=0.45, warp=0.5, oct=3, seed=53)
+  h = clamp(n * 0.55 + cr.height * 0.45, 0, 1)
+  col = h | gradient([
+    (0.00, "#7c5b3a"),
+    (0.50, "#b58d60"),
+    (1.00, "#d4b082")
+  ])
+  pbr(color=col, rough=0.86, metal=0.0, height=h * 0.08, tileable=true, seed=47)
+    | overlay(
+        name="join_dust",
+        color="#c9ae7e",
+        rough=0.94,
+        mask="vcolor1.r",
+        height_blend=0.65,
+        res=128
+      )
+}
+
+material m_basalt_rock {
+  n = fbm(8.5, 4, seed=59)
+  cr = ridged(4.2, 3, seed=61)
+  h = clamp(n * 0.52 + cr * 0.48, 0, 1)
+  col = h | gradient([
+    (0.00, "#24282e"),
+    (0.50, "#42474e"),
+    (1.00, "#5e656f")
+  ])
+  pbr(color=col, rough=0.80, metal=0.04, height=h * 0.08, tileable=true, seed=59)
+    | overlay(
+        name="join_dust",
+        color="#c9ae7e",
+        rough=0.94,
+        mask="vcolor1.r",
+        height_blend=0.65,
+        res=128
+      )
+}
+
+material m_timber = preset("oak_wood", color="#684a30", wear=0.38, grime=0.32, seed=9)
+material m_bronze = smart_aged_bronze(patina=0.45, wear=0.52, seed=14)
+material m_water = pbr(color="#1d4f58", rough=0.14, metal=0.05, tileable=true)
+material m_relic_glow = pbr(color="#1a5862", rough=0.18, metal=0.10) | emissive(color="#30e8d8", strength=2.6)
+material m_pebble = pbr(color="#9c8a72", rough=0.88, metal=0.0, tileable=true)
+material m_tuft = pbr(color="#556b2e", rough=0.86, metal=0.0, sheen_color="#788e46", sheen_rough=0.68, tileable=true)
+
+# --- Litter Prototypes (prefixed with _ so they never spawn at origin) ---
+
+_pebble_a = icosphere(0.052, subdiv=1) | scale(1.25, 0.58, 0.92) | ground() | tag("pebble") | mat(m_pebble)
+_pebble_b = box(0.075, 0.040, 0.060) | bevel(all, 0.015, segs=1) | ry(22) | ground() | tag("pebble") | mat(m_pebble)
+_stone_shard = box(0.11, 0.030, 0.065) | taper(x, factor=0.55) | bevel(all, 0.008, segs=1) | ry(-18) | ground() | tag("shard") | mat(m_ochre_rock)
+_dry_tuft = merge(
+  cone(0.020, 0.003, 0.17, segs=4) | rz(-14) | move(-0.024, 0.082, 0.0),
+  cone(0.022, 0.003, 0.22, segs=4) | rx(10)  | rz(6)   | move(0.006, 0.108, 0.014),
+  cone(0.019, 0.003, 0.15, segs=4) | rx(-14) | rz(18)  | move(0.028, 0.072, -0.016)
+) | ground() | tag("tuft") | mat(m_tuft)
+
+# --- Scene Architecture & Props ---
+
+# 1. Courtyard sandstone slab (COLOR_0 TINT + COLOR_1 contact grime mask)
+courtyard_ground = box(8.2, 0.36, 6.6)
+  | move(0.0, -0.18, 0.0)
+  | uv_project(mode="box", scale=0.65)
+  | tag("ground")
+  | mat(m_courtyard)
+  | tint("#efe5d3")
+
+# 2. Ruined Shrine Archway with projecting cornice overhang (clear sky-exposure contrast)
+_arch_cut = extrude2d(arch2d(1.36, 2.02, segs=14, base_y=-0.06), -0.45, 0.45, axis=z)
+
+shrine_archway = (
+  box(2.90, 2.55, 0.68, anchor=bottom)
+    | cut(_arch_cut)
+    | add(box(0.84, 0.28, 0.88, anchor=bottom) | bevel(top_rim, 0.02, segs=1) | move(-1.08, -0.015, 0.0))
+    | add(box(0.84, 0.28, 0.88, anchor=bottom) | bevel(top_rim, 0.02, segs=1) | move(1.08, -0.015, 0.0))
+    | add(box(0.76, 0.14, 0.80, anchor=bottom) | bevel(top_rim, 0.015, segs=1) | move(-1.08, 0.26, 0.0))
+    | add(box(0.76, 0.14, 0.80, anchor=bottom) | bevel(top_rim, 0.015, segs=1) | move(1.08, 0.26, 0.0))
+    # Forward-projecting cornice shelters the arch face below while catching moss on top
+    | add(box(3.36, 0.22, 1.12, anchor=bottom) | bevel(all, 0.024, segs=1) | move(0.0, 2.53, 0.16))
+    # Stepped ruined parapet blocks crowning the cornice
+    | add(box(1.18, 0.38, 0.62, anchor=bottom) | bevel(all, 0.02, segs=1) | move(-0.88, 2.73, -0.02))
+    | add(box(0.72, 0.24, 0.58, anchor=bottom) | bevel(all, 0.018, segs=1) | move(0.16, 2.73, -0.04))
+    | add(box(0.56, 0.50, 0.64, anchor=bottom) | bevel(all, 0.02, segs=1) | move(1.02, 2.73, -0.02))
+    | bisect(normal=(0, 1, 0), offset=0.0, clear_inner=true, cap=true)
+)
+  | move(-0.4, 0.0, -1.2)
+  | tag("stone")
+  | mat(m_ruin_stone)
+
+# 3. Shaded stepped ruin wall with broad horizontal ledges for 3D moss cushions
+ruin_wall = (
+  box(0.68, 1.16, 1.85, anchor=bottom) | bevel(all, 0.022, segs=1) | move(-2.82, 0.0, 0.52)
+    | add(box(0.92, 0.672, 0.82, anchor=bottom) | bevel(all, 0.020, segs=1) | move(-2.12, -0.012, -0.04))
+    | add(box(0.76, 0.12, 1.94, anchor=bottom) | bevel(top_rim, 0.018, segs=1) | move(-2.82, 1.14, 0.52))
+    | add(box(0.98, 0.11, 0.90, anchor=bottom) | bevel(top_rim, 0.016, segs=1) | move(-2.12, 0.64, -0.04))
+    | bisect(normal=(0, 1, 0), offset=0.0, clear_inner=true, cap=true)
+)
+  | tag("stone")
+  | mat(m_ruin_stone)
+
+# 4. Octagonal oasis basin nestled beside the shaded ruin wall
+oasis_basin = (
+  cyl(0.76, 0.42, segs=8, anchor=bottom) | bevel(top_rim, 0.025, segs=1)
+    | cut(cyl(0.58, 0.34, segs=8, anchor=bottom) | move(y=0.14))
+    | move(-1.55, 0.0, 1.32)
+)
+  | tag("stone")
+  | mat(m_ruin_stone)
+
+oasis_water = cyl(0.580, 0.04, segs=8, anchor=bottom)
+  | move(-1.55, 0.25, 1.32)
+  | tag("water")
+  | mat(m_water)
+
+# 5. Broken foreground column drum (oblique bisect fracture + strong leeward sand drift)
+broken_column = (
+  box(0.78, 0.18, 0.78, anchor=bottom) | bevel(top_rim, 0.02, segs=1)
+    | add(cyl(0.30, 1.48, segs=12, anchor=bottom) | move(y=0.16) | smooth(45))
+    | bisect(normal=(0.38, 1.0, 0.26), offset=1.18, clear_inner=false, cap=true)
+    | move(1.75, 0.0, 1.35)
+)
+  | tag("stone")
+  | mat(m_ruin_stone)
+
+# 6. Weathered timber shrine post with cross-arm and suspended glowing relic lantern
+shrine_post = (
+  box(0.18, 2.15, 0.18, anchor=bottom) | bevel(vertical, 0.014, segs=1) | bevel(top_rim, 0.014, segs=1)
+    | add(box(0.78, 0.13, 0.13, anchor=bottom) | bevel(all, 0.010, segs=1) | move(0.28, 1.72, 0.0))
+    | add(box(0.08, 0.44, 0.08, anchor=bottom) | rz(-45) | move(0.06, 1.45, 0.0))
+    | move(0.95, 0.0, -0.25)
+)
+  | tag("wood")
+  | mat(m_timber)
+
+_lantern_pos = (1.50, 1.24, -0.25)
+shrine_lantern = assemble {
+  cyl(0.016, 0.22, segs=6, anchor=bottom) | move(0.0, 0.26, 0.0) | mat(m_bronze)
+  cyl(0.13, 0.05, segs=6, anchor=bottom) | bevel(all, 0.008, segs=1) | move(0.0, 0.21, 0.0) | mat(m_bronze)
+  cyl(0.095, 0.18, segs=6, anchor=bottom) | move(0.0, 0.04, 0.0) | mat(m_relic_glow)
+  cyl(0.12, 0.045, segs=6, anchor=bottom) | bevel(all, 0.008, segs=1) | move(0.0, 0.0, 0.0) | mat(m_bronze)
+} | move(_lantern_pos[0], _lantern_pos[1], _lantern_pos[2]) | tag("relic")
+
+# 7. Multi-material rock outcrop cluster (welded by seam_join) + isolated boulder (left alone)
+rock_a = rock_boulder(r=0.58, seed=11, amp=0.10, freq=2.2, res=24, target_tris=220)
+  | scale(1.22, 0.88, 1.05)
+  | move(1.92, -0.02, -1.18)
+  | tag("rock")
+  | mat(m_ochre_rock)
+  | tint("#d9b486")
+
+rock_b = rock_boulder(r=0.54, seed=23, amp=0.11, freq=2.5, res=24, target_tris=220)
+  | scale(1.10, 1.18, 0.96)
+  | move(2.42, -0.02, -1.48)
+  | tag("rock")
+  | mat(m_basalt_rock)
+  | tint("#6f7884")
+
+rock_c = rock_boulder(r=0.46, seed=37, amp=0.09, freq=2.6, res=22, target_tris=190)
+  | scale(1.26, 0.72, 1.04)
+  | move(2.74, -0.02, -0.92)
+  | tag("rock")
+  | mat(m_ochre_rock)
+  | tint("#d9b486")
+
+rock_d = rock_boulder(r=0.42, seed=43, amp=0.09, freq=2.4, res=22, target_tris=180)
+  | scale(1.08, 0.80, 1.18)
+  | move(1.94, -0.02, -0.78)
+  | tag("rock")
+  | mat(m_basalt_rock)
+  | tint("#6f7884")
+
+# Standalone boulder far from the cluster stays untouched by seam_join
+rock_solo = rock_boulder(r=0.38, seed=67, amp=0.08, freq=2.4, res=22, target_tris=180)
+  | scale(1.18, 0.72, 0.95)
+  | move(-2.75, -0.02, 2.05)
+  | tag("rock")
+  | mat(m_ochre_rock)
+  | tint("#d9b486")
+
+# --- Named Showcase Cameras ---
+
+hero_cam = camera(fov=48, pos=(4.8, 3.4, 6.2), target=(-0.2, 1.0, -0.1))
+detail_cam = camera(fov=44, pos=(0.35, 1.50, 2.75), target=(1.25, 0.52, -0.85))
+
+# --- SoftSeam Passes ---
+
+# Pass 1: Whole-courtyard welding, ground conforming, wind-biased drifts, masks, shading & litter
+apply_seams(
+  area = all,
+  wind = _WIND,
+  rules = [
+    seam_join(
+      on="rock", k=0.14, round=0.95, res=28, smooth_iters=2,
+      channel="r", attr="auto", tag="rock", name="outcrop_welded"
+    ),
+    seam_conform(
+      between=("ground", "rock"), reach=0.55, height=0.065,
+      scour=0.35, tail=1.5, edge_len=0.30, blur=2, seed=5
+    ),
+    seams_sand_edges(
+      between=("stone|wood|rock", "ground"), reach=0.42, height=0.14, round=0.92,
+      lee=1.8, windward=0.45, overhang=0.35, noise=0.42,
+      material=m_drift_sand, tag="sand", seed=12
+    ),
+    seam_blend(
+      between=("ground", "stone|wood|rock"), reach=0.38, climb=0.20, wet=0.15,
+      channel="r", attr="auto", edge_len=0.20, blur=1, lee=1.45, windward=0.65, noise=0.30, seed=19
+    ),
+    seams_contact_shade(
+      between=("stone|wood|rock", "ground"), reach=0.28, climb=0.40,
+      shade=0.36, color="#231c15", edge_len=0.22, seed=27
+    ),
+    seams_litter(
+      between=("stone|wood|rock", "ground"),
+      items=[_pebble_a, _pebble_b, _stone_shard, _dry_tuft],
+      reach=0.48, density=16.0, min_dist=0.11, lean=0.45, lee_bias=0.65,
+      scale=(0.75, 1.35), seed=42
+    ),
+  ]
+)
+
+# Pass 2: Area-scoped sky-exposed moss cushions on the shaded oasis side
+apply_seams(
+  area = by_box((-3.8, 0.0, -2.5), (1.18, 4.2, 2.4)),
+  wind = _WIND,
+  rules = [
+    seams_moss_top(
+      on="stone", min_up=0.55, shelter=0.60, thick=0.042,
+      clump=0.22, fray=0.58, threshold=0.62,
+      material=m_moss_cap, tag="moss", seed=33
+    ),
+  ]
+)

@@ -275,3 +275,113 @@ apply_seams(
 		assert(iss.code != "non_watertight", "deposit must not trigger non_watertight lint");
 	}
 }
+
+fn void test_seam_drift_open_loop_and_boulder_watertight()
+{
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`
+import "std/organic.kiln"
+material sand = pbr("#d4b483", rough=0.92)
+ground = box(4.0, 0.4, 4.0) | move(0, -0.2, 0) | tag("ground")
+edge_wall = box(2.4, 1.4, 0.5) | move(1.7, 0.65, 0.0) | tag("stone")
+boulder = rock_boulder(r=0.55, seed=11, amp=0.10, freq=2.3, res=22, target_tris=200) | move(-0.7, -0.02, 0.2) | tag("stone")
+apply_seams(
+  area = all,
+  wind = (0.9, 0.0, 0.4),
+  rules = [seam_drift(between=("stone", "ground"), reach=0.35, height=0.12, edge_len=0.14, material=sand, name="mixed_drift")]
+)
+`;
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "eval failed: %s", res.error);
+
+	ScenePart* drift = ev.scene.find_part("mixed_drift")!!;
+	assert(!drift.mesh.is_empty() && drift.mesh.is_seam_deposit, "expected deposit mesh");
+	MeshInvariants inv = mesh::check_invariants(&drift.mesh);
+	test::eq(inv.watertight, true);
+	test::eq(inv.non_manifold_edges, (sz)0);
+	test::eq(inv.degenerate_faces, (sz)0);
+}
+
+fn void test_seam_blend_blur_does_not_bleed_to_far_corners()
+{
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`
+ground = box(8.0, 0.4, 8.0) | move(0, -0.2, 0) | tag("ground") | tint("#dfd2be")
+pillar = box(1.0, 2.0, 1.0) | move(0, 0.98, 0) | tag("stone")
+apply_seams(
+  area = all,
+  rules = [seam_blend(between=("ground", "stone"), channel="r", reach=0.4, edge_len=0.2, blur=2)]
+)
+`;
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "eval failed: %s", res.error);
+
+	ScenePart* gp = ev.scene.find_part("ground")!!;
+	assert(gp.mesh.has_vmasks(), "expected COLOR_1 vmasks on tinted ground");
+	sz corner_hits = 0;
+	for (sz vi = 0; vi < gp.mesh.verts.len(); vi++)
+	{
+		Vec3d v = gp.mesh.verts[vi];
+		if (math::abs(v.x) > 3.9 && math::abs(v.z) > 3.9 && v.y > -0.05)
+		{
+			corner_hits++;
+			test::lt(gp.mesh.vmasks[vi].x, 0.001f);
+		}
+	}
+	assert(corner_hits == 4, "expected 4 top slab corners (got %d)", corner_hits);
+}
+
+fn void test_seam_conform_lint_allows_shallow_mound_and_catches_deep_embed()
+{
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`
+ground = box(8.0, 0.4, 8.0) | move(0, -0.2, 0) | tag("ground")
+shallow_rock = box(0.8, 0.8, 0.8) | move(-0.6, 0.4, -0.6) | tag("rock")
+deep_box = box(0.8, 1.0, 0.8) | move(2.0, 0.2, 0.0) | tag("brick")
+apply_seams(
+  area = all,
+  rules = [seam_conform(between=("ground", "rock"), reach=0.5, height=0.06, scour=0.2, edge_len=0.25)]
+)
+`;
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "eval failed: %s", res.error);
+
+	ScenePart* gp = ev.scene.find_part("ground")!!;
+	test::eq(gp.mesh.is_seam_conformed, true);
+
+	SceneLintReport rep = mesh::lint_scene(&ev.scene, {}, mem);
+	defer rep.free();
+
+	bool saw_deep_intersect = false;
+	foreach (&iss : rep.issues)
+	{
+		bool touches_shallow = (iss.part == "ground" && iss.other_part == "shallow_rock")
+			|| (iss.part == "shallow_rock" && iss.other_part == "ground");
+		if (touches_shallow)
+		{
+			test::ne(iss.code, "intersecting");
+		}
+		bool touches_deep = (iss.part == "ground" && iss.other_part == "deep_box")
+			|| (iss.part == "deep_box" && iss.other_part == "ground");
+		if (touches_deep && iss.code == "intersecting")
+		{
+			saw_deep_intersect = true;
+		}
+	}
+	test::eq(saw_deep_intersect, true);
+}

@@ -704,7 +704,8 @@ fn void SceneContactField.add_group_impl(
 	SeamArea area,
 	double pad,
 	int depth,
-	HashMap {usz, int}* mesh_ids)
+	HashMap {usz, int}* mesh_ids,
+	bool include_deposits = true)
 {
 	if (grp == null || depth >= SEAM_MAX_PROTO_DEPTH) return;
 	Mat4d cur = parent_xform.mul(grp.local_matrix());
@@ -713,10 +714,11 @@ fn void SceneContactField.add_group_impl(
 		switch (c.kind)
 		{
 			case MESH:
+				if (!include_deposits && c.mesh.is_seam_deposit) continue;
 				int mid = self.add_polymesh(&c.mesh, cur, area, pad);
 				if (mesh_ids != null) (*mesh_ids)[(usz)&c.mesh] = mid;
 			case GROUP:
-				self.add_group_impl(c.group, cur, proto_scene, area, pad, depth + 1, mesh_ids);
+				self.add_group_impl(c.group, cur, proto_scene, area, pad, depth + 1, mesh_ids, include_deposits);
 			case INSTANCES:
 				self.add_proto_instances(c.inst, cur, proto_scene, area, pad, depth + 1);
 			case LIGHT:
@@ -737,6 +739,7 @@ fn void SceneContactField.add_group_impl(
  @param area : "Spatial culling volume"
  @param pad : "Outward padding added to `area` in meters"
  @param mesh_ids : "Optional temp map recording `PolyMesh*` address -> assigned `mesh_id`"
+ @param include_deposits : "When false, skip generated seam deposit meshes"
 *>
 fn void SceneContactField.add_group(
 	&self,
@@ -745,9 +748,10 @@ fn void SceneContactField.add_group(
 	Scene* proto_scene = null,
 	SeamArea area = {},
 	double pad = 0.0,
-	HashMap {usz, int}* mesh_ids = null)
+	HashMap {usz, int}* mesh_ids = null,
+	bool include_deposits = true)
 {
-	self.add_group_impl(grp, parent_xform, proto_scene, area, pad, 0, mesh_ids);
+	self.add_group_impl(grp, parent_xform, proto_scene, area, pad, 0, mesh_ids, include_deposits);
 }
 
 <*
@@ -758,26 +762,29 @@ fn void SceneContactField.add_group(
  @param area : "Spatial culling volume"
  @param pad : "Outward padding added to `area` in meters"
  @param mesh_ids : "Optional temp map recording `PolyMesh*` address -> assigned `mesh_id`"
+ @param include_deposits : "When false, skip generated seam deposit meshes"
 *>
 fn void SceneContactField.add_scene(
 	&self,
 	Scene* scene,
 	SeamArea area = {},
 	double pad = 0.0,
-	HashMap {usz, int}* mesh_ids = null)
+	HashMap {usz, int}* mesh_ids = null,
+	bool include_deposits = true)
 {
 	if (scene == null) return;
 	Mat4d ident = kmath::mat4d_identity();
 	foreach (&part : scene.parts)
 	{
 		if (part.hidden || part.mesh.collider_only) continue;
+		if (!include_deposits && part.mesh.is_seam_deposit) continue;
 		int mid = self.add_polymesh(&part.mesh, ident, area, pad);
 		if (mesh_ids != null) (*mesh_ids)[(usz)&part.mesh] = mid;
 	}
 	foreach (&grp : scene.groups)
 	{
 		if (grp.hidden) continue;
-		self.add_group_impl(&grp.group, ident, scene, area, pad, 0, mesh_ids);
+		self.add_group_impl(&grp.group, ident, scene, area, pad, 0, mesh_ids, include_deposits);
 	}
 	foreach (&named_inst : scene.instances)
 	{
@@ -1190,6 +1197,7 @@ fn double SceneContactField.sky_exposure(
  @param windward : "Multiplier on exposed windward faces (`dot(n.xz, wind.xz) < 0`)"
  @param overhang : "Multiplier on downward-facing overhangs (`n.y < 0`)"
  @param angle_scale : "Grazing-angle widening factor (`1 + angle_scale * sat(dot)^4`)"
+ @param away_dir : "Optional vector from neighbor contact to blended point for horizontal wind bias on flat faces"
 
  @return "Effective seam width in meters (`>= 0`)"
 *>
@@ -1201,7 +1209,8 @@ fn double seam_effective_width(
 	double lee = 1.0,
 	double windward = 1.0,
 	double overhang = 1.0,
-	double angle_scale = 1.5)
+	double angle_scale = 1.5,
+	Vec3d away_dir = { 0.0, 0.0, 0.0 })
 {
 	double dot_ab = math::clamp(n_self.dot(n_other), 0.0, 1.0);
 	double d2 = dot_ab * dot_ab;
@@ -1213,7 +1222,15 @@ fn double seam_effective_width(
 	{
 		double inv_w = 1.0 / math::sqrt(wxz_sq);
 		Vec3d w_xz = { wind_dir.x * inv_w, 0.0, wind_dir.z * inv_w };
-		Vec3d g_xz = kmath::vec3d_safe_norm({ n_self.x, 0.0, n_self.z });
+		Vec3d g_xz = { 0.0, 0.0, 0.0 };
+		if (n_self.x * n_self.x + n_self.z * n_self.z > 0.25)
+		{
+			g_xz = kmath::vec3d_safe_norm({ n_self.x, 0.0, n_self.z });
+		}
+		else if (away_dir.x * away_dir.x + away_dir.z * away_dir.z > 1e-6)
+		{
+			g_xz = kmath::vec3d_safe_norm({ away_dir.x, 0.0, away_dir.z });
+		}
 		if (g_xz.dot(g_xz) > 0.25)
 		{
 			double u = g_xz.dot(w_xz);
@@ -1496,6 +1513,9 @@ fn List {SeamContourLoop} SceneContactField.extract_seam_contours(
 	bool a_any = tag_a.len == 0 || tag_a == "*";
 	bool b_any = tag_b.len == 0 || tag_b == "*";
 
+	// Pass A: true triangle-triangle intersections (record intersecting mesh pairs).
+	HashMap {ulong, bool} pair_has_isect;
+	pair_has_isect.tinit(64);
 	for (sz ia = 0; ia < self.tris.len(); ia++)
 	{
 		SeamTri* ta = self.tris.get_ref(ia);
@@ -1529,12 +1549,40 @@ fn List {SeamContourLoop} SceneContactField.extract_seam_contours(
 						.mesh_a = ta.mesh_id,
 						.mesh_b = tb.mesh_id,
 					});
+					int lo_m = ta.mesh_id < tb.mesh_id ? ta.mesh_id : tb.mesh_id;
+					int hi_m = ta.mesh_id < tb.mesh_id ? tb.mesh_id : ta.mesh_id;
+					pair_has_isect[((ulong)(uint)lo_m << 32) | (ulong)(uint)hi_m] = true;
 				}
 			}
-			else if (tol > 0.0)
+		}
+	}
+
+	// Pass B: near-edge fallback only for mesh pairs with no true intersection (e.g. flush contacts).
+	if (tol > 0.0)
+	{
+		for (sz ia = 0; ia < self.tris.len(); ia++)
+		{
+			SeamTri* ta = self.tris.get_ref(ia);
+			if (!area.overlaps_aabb(ta.box, tol)) continue;
+			if (!a_any && !seam_tag_matches(ta.region, tag_a)) continue;
+
+			hits.clear();
+			collect_bvh_overlaps(self, ta.box, tol, &hits);
+			foreach (ib : hits)
 			{
+				SeamTri* tb = self.tris.get_ref(ib);
+				if (!b_any && !seam_tag_matches(tb.region, tag_b)) continue;
+				if (ta.mesh_id == tb.mesh_id)
+				{
+					if (ia >= ib || ta.region == tb.region || seam_tag_matches(ta.region, tag_b)) continue;
+				}
+				int lo_m = ta.mesh_id < tb.mesh_id ? ta.mesh_id : tb.mesh_id;
+				int hi_m = ta.mesh_id < tb.mesh_id ? tb.mesh_id : ta.mesh_id;
+				if (pair_has_isect.has_key(((ulong)(uint)lo_m << 32) | (ulong)(uint)hi_m)) continue;
+				// Skip coplanar or nearly parallel faces so flat undersides never emit interior diagonals.
+				if (math::abs(ta.face_n.dot(tb.face_n)) >= 0.75) continue;
+
 				collect_near_edge_segs(ta, tb, tol_sq, ta.face_n, tb.face_n, ta.mesh_id, tb.mesh_id, &segs);
-				collect_near_edge_segs(tb, ta, tol_sq, ta.face_n, tb.face_n, ta.mesh_id, tb.mesh_id, &segs);
 			}
 		}
 	}
@@ -1555,6 +1603,8 @@ fn List {SeamContourLoop} SceneContactField.extract_seam_contours(
 	sz[] seg_va = alloc::new_array(tmem, sz, segs.len());
 	sz[] seg_vb = alloc::new_array(tmem, sz, segs.len());
 	bool[] seg_used = alloc::new_array(tmem, bool, segs.len());
+	HashMap {ulong, bool} seen_edges;
+	seen_edges.tinit(segs.len() * 2 + 8);
 
 	foreach (si, &seg : segs)
 	{
@@ -1562,7 +1612,20 @@ fn List {SeamContourLoop} SceneContactField.extract_seam_contours(
 		sz vb = intern_contour_vert(seg.b, seg.normal_a, seg.normal_b, &verts, &vna, &vnb, &vcounts, &buckets);
 		seg_va[si] = va;
 		seg_vb[si] = vb;
-		if (va == vb) seg_used[si] = true;
+		if (va == vb)
+		{
+			seg_used[si] = true;
+			continue;
+		}
+		sz lo_v = va < vb ? va : vb;
+		sz hi_v = va < vb ? vb : va;
+		ulong ekey = ((ulong)lo_v << 32) | (ulong)hi_v;
+		if (seen_edges.has_key(ekey))
+		{
+			seg_used[si] = true;
+			continue;
+		}
+		seen_edges[ekey] = true;
 	}
 
 	sz nv = verts.len();
@@ -1593,25 +1656,43 @@ fn List {SeamContourLoop} SceneContactField.extract_seam_contours(
 			SeamContourLoop loop;
 			loop.init(out_alloc);
 			sz cur_v = start_v;
+			bool has_prev_dir = false;
+			Vec3d prev_dir = { 0.0, 0.0, 0.0 };
 			loop.pts.push(verts[cur_v]);
 			loop.normals_a.push(kmath::vec3d_safe_norm(vna[cur_v]));
 			loop.normals_b.push(kmath::vec3d_safe_norm(vnb[cur_v]));
 
 			while (true)
 			{
-				bool stepped = false;
-				foreach (a : adj[cur_v])
+				sz best_idx = 0;
+				bool found = false;
+				double best_dot = -2.0;
+				Vec3d best_dir = { 0.0, 0.0, 0.0 };
+				foreach (ai, a : adj[cur_v])
 				{
 					if (seg_used[a.seg_idx]) continue;
-					seg_used[a.seg_idx] = true;
-					cur_v = a.other_v;
-					loop.pts.push(verts[cur_v]);
-					loop.normals_a.push(kmath::vec3d_safe_norm(vna[cur_v]));
-					loop.normals_b.push(kmath::vec3d_safe_norm(vnb[cur_v]));
-					stepped = true;
-					break;
+					Vec3d next_dir = kmath::vec3d_safe_norm(verts[a.other_v] - verts[cur_v]);
+					double score = has_prev_dir ? prev_dir.dot(next_dir) : 0.0;
+					if (!found || score > best_dot)
+					{
+						found = true;
+						best_idx = ai;
+						best_dot = score;
+						best_dir = next_dir;
+					}
 				}
-				if (!stepped) break;
+				if (!found) break;
+				SeamVertAdj chosen = adj[cur_v][best_idx];
+				seg_used[chosen.seg_idx] = true;
+				cur_v = chosen.other_v;
+				if (best_dir.dot(best_dir) > 0.5)
+				{
+					prev_dir = best_dir;
+					has_prev_dir = true;
+				}
+				loop.pts.push(verts[cur_v]);
+				loop.normals_a.push(kmath::vec3d_safe_norm(vna[cur_v]));
+				loop.normals_b.push(kmath::vec3d_safe_norm(vnb[cur_v]));
 			}
 
 			if (loop.pts.len() >= 2)

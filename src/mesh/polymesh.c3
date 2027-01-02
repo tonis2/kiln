@@ -365,6 +365,8 @@ struct PolyMesh
 	bool collider_only;
 	<* True for generated SoftSeam deposit geometry exempted from overlap/z-fight lint warnings. *>
 	bool is_seam_deposit;
+	<* True for ground/terrain deformed by `seam_conform` (allows shallow contact mounds in lint). *>
+	bool is_seam_conformed;
 	<* Optional owned proxy mesh used to generate the exported collider; null when unused. *>
 	PolyMesh* collider_proxy;
 	<* Optional glTF node `extras` metadata serialized on export. *>
@@ -482,6 +484,7 @@ fn void PolyMesh.copy_meta_from(&self, PolyMesh* src)
 	self.collider_is_trigger = src.collider_is_trigger;
 	self.collider_only = src.collider_only;
 	self.is_seam_deposit = src.is_seam_deposit;
+	self.is_seam_conformed = src.is_seam_conformed;
 	self.set_collider_proxy(src.collider_proxy);
 	self.extras.clear();
 	self.extras.merge_from(&src.extras);

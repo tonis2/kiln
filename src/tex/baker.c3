@@ -1620,7 +1620,7 @@ fn void BakeOccluder.ensure_seam_field(
 	self.seam_mesh_ids.init(a);
 	if (occluder_scene != null)
 	{
-		self.seam_field.add_scene(occluder_scene, {}, 0.0, &self.seam_mesh_ids);
+		self.seam_field.add_scene(occluder_scene, {}, 0.0, &self.seam_mesh_ids, include_deposits: false);
 	}
 	else if (fallback_mesh != null)
 	{

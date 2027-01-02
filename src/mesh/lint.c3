@@ -2689,11 +2689,14 @@ fn void emit_relation_issues(
 {
 	HashMap {String, bool} seam_deposit_names;
 	seam_deposit_names.tinit(part_meshes.len + 4);
+	HashMap {String, bool} seam_conformed_names;
+	seam_conformed_names.tinit(part_meshes.len + 4);
 	foreach (i, pm : part_meshes)
 	{
-		if (pm != null && pm.is_seam_deposit && i < report.parts.len())
+		if (pm != null && i < report.parts.len())
 		{
-			seam_deposit_names[report.parts[i].name] = true;
+			if (pm.is_seam_deposit) seam_deposit_names[report.parts[i].name] = true;
+			if (pm.is_seam_conformed) seam_conformed_names[report.parts[i].name] = true;
 		}
 	}
 
@@ -2717,6 +2720,11 @@ fn void emit_relation_issues(
 				{
 					break;
 				}
+				if ((seam_conformed_names.has_key(rel.part_a) || seam_conformed_names.has_key(rel.part_b))
+					&& rel.penetration <= 0.12)
+				{
+					break;
+				}
 				String msg = rel.has_contact_pos
 					? string::tformat(
 						"Parts '%s' and '%s' intersect (penetration=%.4gm, near (%.2f, %.2f, %.2f))",
@@ -2735,6 +2743,10 @@ fn void emit_relation_issues(
 					);
 				push_issue(report, rel.part_a, rel.part_b, "intersecting", "warning", msg);
 			case NEAR_GAP:
+				if (seam_deposit_names.has_key(rel.part_a) || seam_deposit_names.has_key(rel.part_b))
+				{
+					break;
+				}
 				String msg = string::tformat(
 					"Parts '%s' and '%s' have a small gap (distance=%.4gm)",
 					rel.part_a,
