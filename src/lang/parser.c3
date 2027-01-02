@@ -105,11 +105,26 @@ fn void Parser.fail_expected(&self, Token got, String expected)
 	self.err_out.appendf("%d:%d: %s, got %s", got.line, got.col, expected, got.kind.label);
 }
 
+fn bool token_is_ident_name(TokenKind kind) @local @inline =>
+	kind == IDENT || kind == KW_MATERIAL;
+
 fn Token? Parser.expect(&self, TokenKind kind, String msg)
 {
 	if (self.current().kind == kind) return self.advance();
 	self.fail_expected(self.current(), msg);
 	return PARSE_ERROR~;
+}
+
+fn Token? Parser.expect_ident_name(&self, String msg)
+{
+	if (token_is_ident_name(self.current().kind)) return self.advance();
+	self.fail_expected(self.current(), msg);
+	return PARSE_ERROR~;
+}
+
+fn bool Parser.is_material_decl(&self)
+{
+	return self.current().kind == KW_MATERIAL && self.peek_at(1).kind == IDENT;
 }
 
 fn String Parser.decode_string_token(&self, Token tok)
@@ -165,7 +180,7 @@ fn bool Parser.is_unpack_assign(&self)
 		i++;
 		while (i < last && self.tokens[i].kind == NEWLINE) i++;
 		sz count = 0;
-		while (i < last && self.tokens[i].kind == IDENT)
+		while (i < last && token_is_ident_name(self.tokens[i].kind))
 		{
 			count++;
 			i++;
@@ -184,9 +199,9 @@ fn bool Parser.is_unpack_assign(&self)
 		return i <= last && self.tokens[i].kind == EQ;
 	}
 
-	if (first.kind != IDENT) return false;
+	if (!token_is_ident_name(first.kind)) return false;
 	sz count = 0;
-	while (i < last && self.tokens[i].kind == IDENT)
+	while (i < last && token_is_ident_name(self.tokens[i].kind))
 	{
 		count++;
 		i++;
@@ -228,7 +243,7 @@ fn StmtId? Parser.parse_unpack_assign_stmt(&self)
 
 	while (true)
 	{
-		Token name_tok = self.expect(IDENT, "Expected identifier in destructuring assignment")!;
+		Token name_tok = self.expect_ident_name("Expected identifier in destructuring assignment")!;
 		names.push(name_tok.lexeme);
 		if (self.current().kind != COMMA) break;
 		self.advance();
@@ -258,7 +273,7 @@ fn StmtId? Parser.parse_unpack_assign_stmt(&self)
 fn StmtId? Parser.parse_assign_or_expr_stmt(&self)
 {
 	Token tok = self.current();
-	if (tok.kind == IDENT && self.peek_at(1).kind == EQ)
+	if (token_is_ident_name(tok.kind) && self.peek_at(1).kind == EQ)
 	{
 		self.advance(); // ident
 		self.advance(); // '='
@@ -303,7 +318,7 @@ fn StmtId? Parser.parse_stmt(&self)
 	Token tok = self.current();
 	if (tok.kind == KW_DEF) return self.parse_def_stmt();
 	if (tok.kind == KW_IMPORT) return self.parse_import_stmt();
-	if (tok.kind == KW_MATERIAL && self.peek_at(1).kind != LPAREN) return self.parse_material_stmt();
+	if (self.is_material_decl()) return self.parse_material_stmt();
 	if (self.is_anim_decl()) return self.parse_anim_stmt();
 	return self.parse_assign_or_expr_stmt();
 }
@@ -364,7 +379,7 @@ fn StmtId? Parser.parse_def_stmt(&self)
 	bool seen_default = false;
 	while (self.current().kind != RPAREN)
 	{
-		Token p_tok = self.expect(IDENT, "Expected parameter name")!;
+		Token p_tok = self.expect_ident_name("Expected parameter name")!;
 		ExprId def_val = NO_EXPR;
 		if (self.current().kind == EQ)
 		{
@@ -442,7 +457,7 @@ fn bool Parser.is_paren_lambda_head(&self)
 
 	while (i < last)
 	{
-		if (self.tokens[i].kind != IDENT) return false;
+		if (!token_is_ident_name(self.tokens[i].kind)) return false;
 		i++;
 		while (i < last && self.tokens[i].kind == NEWLINE) i++;
 		if (i > last) return false;
@@ -489,7 +504,7 @@ fn bool Parser.is_paren_lambda_head(&self)
 fn ExprId? Parser.parse_lambda(&self)
 {
 	Token tok = self.current();
-	if (tok.kind == IDENT && self.peek_at(1).kind == FAT_ARROW)
+	if (token_is_ident_name(tok.kind) && self.peek_at(1).kind == FAT_ARROW)
 	{
 		self.advance(); // param
 		self.advance(); // '=>'
@@ -524,7 +539,7 @@ fn ExprId? Parser.parse_lambda(&self)
 		bool seen_default = false;
 		while (self.current().kind != RPAREN)
 		{
-			Token p_tok = self.expect(IDENT, "Expected lambda parameter name")!;
+			Token p_tok = self.expect_ident_name("Expected lambda parameter name")!;
 			foreach (existing : tmp_params)
 			{
 				if (existing.name == p_tok.lexeme)
@@ -821,7 +836,7 @@ fn ExprId? Parser.parse_postfix(&self)
 		{
 			self.advance();
 			Token field = self.current();
-			if (field.kind != IDENT && field.kind != KW_MATERIAL)
+			if (!token_is_ident_name(field.kind))
 			{
 				self.fail_expected(field, "Expected field name after '.'");
 				return PARSE_ERROR~;
@@ -861,7 +876,7 @@ fn ExprId? Parser.parse_call(&self, Token callee)
 	{
 		Token arg_tok = self.current();
 		String kw_name = "";
-		if ((arg_tok.kind == IDENT || arg_tok.kind == KW_MATERIAL) && self.peek_at(1).kind == EQ)
+		if (token_is_ident_name(arg_tok.kind) && self.peek_at(1).kind == EQ)
 		{
 			kw_name = arg_tok.lexeme;
 			self.advance(); // name
@@ -1025,7 +1040,7 @@ fn ExprId? Parser.parse_list_comp(&self, Token open, ExprId body)
 
 		while (true)
 		{
-			Token var_tok = self.expect(IDENT, "Expected loop variable after 'for'")!;
+			Token var_tok = self.expect_ident_name("Expected loop variable after 'for'")!;
 			tmp_vars.push(var_tok.lexeme);
 			if (self.current().kind != COMMA) break;
 			self.advance();
@@ -1104,7 +1119,7 @@ fn StmtId? Parser.parse_block_stmt(&self)
 		self.fail_at(tok, "Nested 'import' statements are not allowed inside a block");
 		return PARSE_ERROR~;
 	}
-	if (tok.kind == KW_MATERIAL && self.peek_at(1).kind != LPAREN)
+	if (self.is_material_decl())
 	{
 		self.fail_at(tok, "Nested 'material' statements are not allowed inside a block");
 		return PARSE_ERROR~;
@@ -1159,7 +1174,7 @@ fn bool Parser.is_block_lambda_params(&self)
 	sz last = self.tokens.len - 1;
 	while (i < last && self.tokens[i].kind == NEWLINE) i++;
 	sz count = 0;
-	while (i < last && self.tokens[i].kind == IDENT)
+	while (i < last && token_is_ident_name(self.tokens[i].kind))
 	{
 		count++;
 		i++;
@@ -1239,7 +1254,7 @@ fn ExprId? Parser.parse_trailing_block_lambda(&self)
 		while (self.current().kind == NEWLINE) self.advance();
 		while (true)
 		{
-			Token p_tok = self.expect(IDENT, "Expected block parameter name")!;
+			Token p_tok = self.expect_ident_name("Expected block parameter name")!;
 			if (p_tok.lexeme != "_")
 			{
 				foreach (existing : tmp_params)
@@ -1314,7 +1329,7 @@ fn ExprId? Parser.parse_with_expr(&self)
 	while (true)
 	{
 		Token stage_tok = self.current();
-		if ((stage_tok.kind != IDENT && stage_tok.kind != KW_MATERIAL) || self.peek_at(1).kind != LPAREN)
+		if (!token_is_ident_name(stage_tok.kind) || self.peek_at(1).kind != LPAREN)
 		{
 			self.no_trailing_block = saved_ntb;
 			self.fail_expected(stage_tok, "Expected function call stage in 'with'");
@@ -1422,6 +1437,7 @@ fn bool Parser.is_match_expr(&self)
 	switch (next.kind)
 	{
 		case IDENT:
+		case KW_MATERIAL:
 		case NUMBER:
 		case STRING:
 		case KW_TRUE:
@@ -1671,7 +1687,7 @@ fn bool Parser.is_record_literal(&self)
 
 	Token first = self.peek_at(offset);
 	if (first.kind == RBRACE) return true;
-	if (first.kind != IDENT && first.kind != KW_MATERIAL && first.kind != STRING) return false;
+	if (!token_is_ident_name(first.kind) && first.kind != STRING) return false;
 
 	offset++;
 	while (self.peek_at(offset).kind == NEWLINE) offset++;
@@ -1696,7 +1712,7 @@ fn ExprId? Parser.parse_record_expr(&self)
 	{
 		Token key_tok = self.current();
 		String key;
-		if (key_tok.kind == IDENT || key_tok.kind == KW_MATERIAL)
+		if (token_is_ident_name(key_tok.kind))
 		{
 			key = key_tok.lexeme;
 			self.advance();
@@ -1805,7 +1821,7 @@ fn ExprId? Parser.parse_primary(&self)
 			return self.parse_if_expr();
 		case IDENT:
 			if (tok.lexeme == "with"
-				&& (self.peek_at(1).kind == IDENT || self.peek_at(1).kind == KW_MATERIAL)
+				&& token_is_ident_name(self.peek_at(1).kind)
 				&& self.peek_at(2).kind == LPAREN)
 			{
 				return self.parse_with_expr();
@@ -1827,13 +1843,14 @@ fn ExprId? Parser.parse_primary(&self)
 				.name = tok.lexeme,
 			});
 		case KW_MATERIAL:
-			if (self.peek_at(1).kind == LPAREN)
-			{
-				self.advance();
-				return self.parse_call(tok);
-			}
-			self.fail_expected(tok, "Expected expression");
-			return PARSE_ERROR~;
+			self.advance();
+			if (self.current().kind == LPAREN) return self.parse_call(tok);
+			return self.prog.add_expr({
+				.kind = IDENT,
+				.line = tok.line,
+				.col = tok.col,
+				.name = tok.lexeme,
+			});
 		case LPAREN:
 			return self.parse_paren_or_tuple();
 		case LBRACKET:

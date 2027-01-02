@@ -518,7 +518,7 @@ Offline area-scoped contact blending, 3D drifts/caps, litter, rock welding & laz
   seam_cap(on="*", min_up=.55, shelter=.65, thick=.032, clump=.09, fray=.35, threshold=.45, foot=.25, tuck=.003, material=, tag=, name=, seed=0)
   seam_conform(between=(a,b), reach=.35, height=.12, scour=.12, tail=1.5, blur=2, seed=0)
   seam_litter(between=(a,b), items=[...], reach=.38, density=12, min_dist=.08, lean=.4, lee_bias=.6, patch=.5, scale=(.75,1.25), lift=.008, max_count=2048, seed=0)
-  seam_join(on="rock", k=.12, round=1, res=48, voxel_size=0, smooth_iters=2, material=, tag=, name=, max_tris=)
+  seam_join(on="rock", k=.12, round=1, res=48, voxel_size=0, smooth_iters=2, material=, channel=, attr=, tag=, name=, max_tris=)
 
 ## Stdlib Presets & Tex-Pipe Modifiers (std/seams.kiln)
   Zone rules: seams_{sand_edges,moss_top,snow_blanket,contact_dirt,contact_shade,litter,rock_join}

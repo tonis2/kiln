@@ -1326,3 +1326,77 @@ fn void test_record_literal_errors_and_no_leaks()
 	test::eq(tracker.has_leaks(), false);
 	test::eq(tracker.allocated(), 0);
 }
+
+fn void test_material_keyword_as_identifier()
+{
+	TrackingAllocator tracker;
+	tracker.init(mem);
+	defer tracker.free();
+
+	DString err;
+	err.init(mem);
+	defer err.free();
+
+	String src =
+`def wrap(material=0) = seam_drift(material=material)
+def pick(material=0) {
+  material = material != 0 ? material : 1
+  material
+}
+l1 = material => material
+l2 = (a, material=0) => material
+comp = [material for material in mats]
+a, material = pair
+matched = match material { 0 => 1, _ => material }
+`;
+	Program prog = lang::parse_program(src, &tracker, &err)!!;
+	test::eq(err.len(), 0);
+	test::eq(prog.top_stmts.len(), 7);
+
+	Stmt* s0 = prog.stmt(prog.top_stmts[0]);
+	test::eq(s0.kind, StmtKind.DEF);
+	ParamDef[] p0 = prog.param_slice(s0.fn_def.param_start, s0.fn_def.param_count);
+	test::eq(p0.len, 1);
+	test::eq(p0[0].name, "material");
+	Expr* call0 = prog.expr(s0.fn_def.body);
+	CallArg[] a0 = prog.call_arg_slice(call0.call.arg_start, call0.call.arg_count);
+	test::eq(a0[0].name, "material");
+	test::eq(prog.expr(a0[0].value).kind, ExprKind.IDENT);
+	test::eq(prog.expr(a0[0].value).name, "material");
+
+	Stmt* s1 = prog.stmt(prog.top_stmts[1]);
+	test::eq(s1.kind, StmtKind.DEF);
+	Expr* b1 = prog.expr(s1.fn_def.body);
+	test::eq(b1.kind, ExprKind.BLOCK);
+	StmtId[] b1_stmts = prog.block_stmt_slice(b1.block.stmt_start, b1.block.stmt_count);
+	test::eq(b1_stmts.len, 1);
+	test::eq(prog.stmt(b1_stmts[0]).kind, StmtKind.ASSIGN);
+	test::eq(prog.stmt(b1_stmts[0]).assign.name, "material");
+	test::eq(prog.expr(b1.block.result).kind, ExprKind.IDENT);
+	test::eq(prog.expr(b1.block.result).name, "material");
+
+	Expr* l1 = prog.expr(prog.stmt(prog.top_stmts[2]).assign.value);
+	test::eq(l1.kind, ExprKind.LAMBDA);
+	test::eq(prog.param_slice(l1.lambda.param_start, l1.lambda.param_count)[0].name, "material");
+
+	Expr* l2 = prog.expr(prog.stmt(prog.top_stmts[3]).assign.value);
+	test::eq(l2.kind, ExprKind.LAMBDA);
+	test::eq(prog.param_slice(l2.lambda.param_start, l2.lambda.param_count)[1].name, "material");
+
+	Expr* comp = prog.expr(prog.stmt(prog.top_stmts[4]).assign.value);
+	test::eq(comp.kind, ExprKind.LIST_COMP);
+	test::eq(comp.list_comp.var_name, "material");
+
+	Stmt* unpack = prog.stmt(prog.top_stmts[5]);
+	test::eq(unpack.kind, StmtKind.UNPACK_ASSIGN);
+	test::eq(prog.ident_name_slice(unpack.unpack_assign.name_start, unpack.unpack_assign.name_count)[1], "material");
+
+	Expr* mexpr = prog.expr(prog.stmt(prog.top_stmts[6]).assign.value);
+	test::eq(mexpr.kind, ExprKind.MATCH);
+	test::eq(prog.expr(mexpr.match_expr.subject).kind, ExprKind.IDENT);
+	test::eq(prog.expr(mexpr.match_expr.subject).name, "material");
+
+	prog.free();
+	test::eq(tracker.has_leaks(), false);
+	test::eq(tracker.allocated(), 0);
+}

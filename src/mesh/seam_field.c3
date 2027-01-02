@@ -229,6 +229,8 @@ struct SceneContactField
 	List {SeamTri} tris;
 	List {SeamBvhNode} nodes;
 	List {sz} order;
+	List {Aabb3d} mesh_bounds;       // world AABB indexed by `mesh_id` (`0..next_mesh_id - 1`)
+	HashMap {ulong, int} geom_hashes;// world-space triangle-set hash -> unique `mesh_id` (`-2` if ambiguous)
 	List {String} owned_tags;        // keeps heap char buffers alive across HashMap lookups
 	HashMap {String, sz} tag_map;
 	Aabb3d bounds;
@@ -249,6 +251,8 @@ fn void SceneContactField.init(&self, Allocator allocator)
 	self.tris.init(allocator);
 	self.nodes.init(allocator);
 	self.order.init(allocator);
+	self.mesh_bounds.init(allocator);
+	self.geom_hashes.init(allocator);
 	self.owned_tags.init(allocator);
 	self.tag_map.init(allocator);
 }
@@ -268,11 +272,152 @@ fn void SceneContactField.free(&self)
 		}
 		self.owned_tags.free();
 		self.tag_map.free();
+		self.geom_hashes.free();
+		self.mesh_bounds.free();
 		self.order.free();
 		self.nodes.free();
 		self.tris.free();
 	}
 	*self = {};
+}
+
+fn ulong seam_quantize_pt_hash(Vec3d p) @local @inline
+{
+	long qx = (long)math::round(p.x * 10_000.0);
+	long qy = (long)math::round(p.y * 10_000.0);
+	long qz = (long)math::round(p.z * 10_000.0);
+	ulong h = kmath::splitmix64((ulong)qx ^ 0x9e3779b97f4a7c15);
+	h = kmath::splitmix64(h ^ (ulong)qy);
+	h = kmath::splitmix64(h ^ (ulong)qz);
+	return h;
+}
+
+fn ulong seam_quantize_tri_hash(Vec3d p0, Vec3d p1, Vec3d p2) @local @inline
+{
+	ulong h0 = seam_quantize_pt_hash(p0);
+	ulong h1 = seam_quantize_pt_hash(p1);
+	ulong h2 = seam_quantize_pt_hash(p2);
+	// Rotate cyclically so the smallest vertex hash leads while preserving winding order.
+	ulong a = h0;
+	ulong b = h1;
+	ulong c = h2;
+	if (h1 < a && h1 <= h2)
+	{
+		a = h1;
+		b = h2;
+		c = h0;
+	}
+	else if (h2 < a && h2 < h1)
+	{
+		a = h2;
+		b = h0;
+		c = h1;
+	}
+	ulong h = kmath::splitmix64(a ^ 0x517cc1b727220a95);
+	h = kmath::splitmix64(h ^ (b * 0xbf58476d1ce4e5b9));
+	h = kmath::splitmix64(h ^ (c * 0x94d049bb133111eb));
+	return h;
+}
+
+struct SeamCoincSample @local
+{
+	Vec3d point;
+	Vec3d normal;
+}
+
+fn bool seam_aabb_matches(Aabb3d a, Aabb3d b, double tol) @local @inline
+{
+	if (!a.valid || !b.valid) return false;
+	for (int k = 0; k < 3; k++)
+	{
+		if (math::abs(a.min[k] - b.min[k]) > tol) return false;
+		if (math::abs(a.max[k] - b.max[k]) > tol) return false;
+	}
+	return true;
+}
+
+fn bool seam_bvh_has_coinc_tri(
+	SceneContactField* field,
+	int target_mid,
+	SeamCoincSample sample,
+	double tol_sq,
+	double min_dot) @local
+{
+	if (field.nodes.len() == 0) return false;
+	if (field.nodes[0].box.point_dist_sq(sample.point) > tol_sq) return false;
+	sz[SEAM_BVH_STACK_CAP] stack;
+	sz sp = 0;
+	stack[sp++] = 0;
+	while (sp > 0)
+	{
+		SeamBvhNode node = field.nodes[stack[--sp]];
+		if (node.box.point_dist_sq(sample.point) > tol_sq) continue;
+		if (node.left < 0)
+		{
+			for (sz i = 0; i < node.count; i++)
+			{
+				SeamTri* t = field.tris.get_ref(field.order[node.start + i]);
+				if (t.mesh_id != target_mid) continue;
+				if (t.face_n.dot(sample.normal) < min_dot) continue;
+				if (t.box.point_dist_sq(sample.point) > tol_sq) continue;
+				ClosestTriHit hit = kmath::closest_point_tri(sample.point, t.p0, t.p1, t.p2);
+				if (hit.dist_sq <= tol_sq) return true;
+			}
+			continue;
+		}
+		if (sp + 2 <= SEAM_BVH_STACK_CAP)
+		{
+			stack[sp++] = node.right;
+			stack[sp++] = node.left;
+		}
+	}
+	return false;
+}
+
+fn void seam_bvh_collect_coinc_candidates(
+	SceneContactField* field,
+	SeamCoincSample sample,
+	Aabb3d m_bb,
+	double bb_tol,
+	double tol_sq,
+	double min_dot,
+	List {int}* out_cands) @local
+{
+	if (field.nodes.len() == 0) return;
+	if (field.nodes[0].box.point_dist_sq(sample.point) > tol_sq) return;
+	sz[SEAM_BVH_STACK_CAP] stack;
+	sz sp = 0;
+	stack[sp++] = 0;
+	while (sp > 0)
+	{
+		SeamBvhNode node = field.nodes[stack[--sp]];
+		if (node.box.point_dist_sq(sample.point) > tol_sq) continue;
+		if (node.left < 0)
+		{
+			for (sz i = 0; i < node.count; i++)
+			{
+				SeamTri* t = field.tris.get_ref(field.order[node.start + i]);
+				if (t.mesh_id < 0 || (sz)t.mesh_id >= field.mesh_bounds.len()) continue;
+				if (t.face_n.dot(sample.normal) < min_dot) continue;
+				if (t.box.point_dist_sq(sample.point) > tol_sq) continue;
+				if (!seam_aabb_matches(field.mesh_bounds[(sz)t.mesh_id], m_bb, bb_tol)) continue;
+				ClosestTriHit hit = kmath::closest_point_tri(sample.point, t.p0, t.p1, t.p2);
+				if (hit.dist_sq > tol_sq) continue;
+				bool seen = false;
+				foreach (cid : *out_cands)
+				{
+					if (cid == t.mesh_id) { seen = true; break; }
+				}
+				if (!seen) out_cands.push(t.mesh_id);
+			}
+			continue;
+		}
+		if (sp + 2 <= SEAM_BVH_STACK_CAP)
+		{
+			stack[sp++] = node.right;
+			stack[sp++] = node.left;
+		}
+	}
 }
 
 fn String SceneContactField.intern_tag(&self, String s)
@@ -305,6 +450,7 @@ fn int SceneContactField.add_polymesh(
 	double pad = 0.0) => @pool()
 {
 	int mid = self.next_mesh_id++;
+	self.mesh_bounds.push({});
 	self.built = false;
 	if (m == null || m.is_empty()) return mid;
 
@@ -320,6 +466,11 @@ fn int SceneContactField.add_polymesh(
 		mesh_bb.expand(p);
 	}
 	if (!area.overlaps_aabb(mesh_bb, pad)) return mid;
+
+	Aabb3d added_bb;
+	ulong xor_acc = 0;
+	ulong sum_acc = 0;
+	sz added_tris = 0;
 
 	foreach (fi, f : m.faces)
 	{
@@ -359,9 +510,151 @@ fn int SceneContactField.add_polymesh(
 				.region = reg,
 			});
 			self.bounds.merge(tbox);
+			added_bb.merge(tbox);
+			ulong th = seam_quantize_tri_hash(p0, p1, p2);
+			xor_acc ^= th;
+			sum_acc += th;
+			added_tris++;
+		}
+	}
+	if (added_tris > 0)
+	{
+		self.mesh_bounds[(sz)mid] = added_bb;
+		if (area.kind == ALL)
+		{
+			ulong gh = kmath::splitmix64(xor_acc ^ kmath::splitmix64(sum_acc) ^ ((ulong)added_tris * 0x9e3779b97f4a7c15));
+			if (try existing = self.geom_hashes[gh])
+			{
+				if (existing != mid) self.geom_hashes[gh] = -2;
+			}
+			else
+			{
+				self.geom_hashes[gh] = mid;
+			}
 		}
 	}
 	return mid;
+}
+
+<*
+ Find the `mesh_id` in `self` whose world-space geometry matches `m`, first via exact
+ quantized triangle-set hash and then via BVH surface coincidence (handles cloned,
+ subdivided, culled, or re-triangulated meshes).
+
+ @param [&in] self : "Contact field to search"
+ @param [in] m : "Target mesh (nullable)"
+ @param world_xform : "Mesh-to-world transform"
+
+ @return "Unique matching `mesh_id`, or `-1` when absent or ambiguous"
+*>
+fn int SceneContactField.find_matching_mesh_id(
+	&self,
+	PolyMesh* m,
+	Mat4d world_xform = kmath::mat4d_identity()) => @pool()
+{
+	if (m == null || m.is_empty() || self.tris.len() == 0) return -1;
+
+	bool has_xform = !world_xform.is_identity();
+	bool flip = has_xform && world_xform.det3() < 0.0;
+	sz nv = m.verts.len();
+	Vec3d[] wverts = alloc::new_array(tmem, Vec3d, nv);
+	for (sz i = 0; i < nv; i++)
+	{
+		wverts[i] = has_xform ? world_xform.mul_point(m.verts[i]) : m.verts[i];
+	}
+
+	Aabb3d m_bb;
+	ulong xor_acc = 0;
+	ulong sum_acc = 0;
+	sz tri_count = 0;
+	List {SeamCoincSample} all_tris;
+	bool need_samples = self.built && self.nodes.len() > 0;
+	if (need_samples) all_tris.tinit(m.faces.len());
+
+	foreach (f : m.faces)
+	{
+		if (f.count < 3) continue;
+		uint i0 = m.face_verts[f.start];
+		if ((sz)i0 >= nv) continue;
+		Vec3d p0 = wverts[(sz)i0];
+		for (sz k = 1; k + 1 < f.count; k++)
+		{
+			uint i1 = m.face_verts[f.start + (flip ? k + 1 : k)];
+			uint i2 = m.face_verts[f.start + (flip ? k : k + 1)];
+			if ((sz)i1 >= nv || (sz)i2 >= nv) continue;
+			Vec3d p1 = wverts[(sz)i1];
+			Vec3d p2 = wverts[(sz)i2];
+			Vec3d cross = (p1 - p0).cross(p2 - p0);
+			double len_sq = cross.dot(cross);
+			if (!math::is_finite(len_sq) || len_sq <= 1e-22) continue;
+
+			m_bb.expand(p0);
+			m_bb.expand(p1);
+			m_bb.expand(p2);
+			ulong th = seam_quantize_tri_hash(p0, p1, p2);
+			xor_acc ^= th;
+			sum_acc += th;
+			if (need_samples)
+			{
+				all_tris.push({
+					.point = (p0 + p1 + p2) * (1.0 / 3.0),
+					.normal = cross / math::sqrt(len_sq),
+				});
+			}
+			tri_count++;
+		}
+	}
+	if (tri_count == 0 || !m_bb.valid) return -1;
+
+	ulong gh = kmath::splitmix64(xor_acc ^ kmath::splitmix64(sum_acc) ^ ((ulong)tri_count * 0x9e3779b97f4a7c15));
+	if (try id = self.geom_hashes[gh])
+	{
+		if (id >= 0) return id;
+	}
+
+	if (!need_samples) return -1;
+	sz n_samples = math::min(tri_count, (sz)16);
+	SeamCoincSample[16] samples;
+	for (sz s = 0; s < n_samples; s++)
+	{
+		samples[s] = all_tris[(s * tri_count) / n_samples];
+	}
+
+	Vec3d ext = m_bb.size();
+	double diag = math::sqrt(ext.dot(ext));
+	double bb_tol = math::max(2e-3, 0.02 * diag);
+	const double TOL_SQ = 2e-4 * 2e-4;
+	const double MIN_DOT = 0.99;
+
+	List {int} cands;
+	cands.tinit(8);
+	seam_bvh_collect_coinc_candidates(self, samples[0], m_bb, bb_tol, TOL_SQ, MIN_DOT, &cands);
+	if (cands.len() == 0) return -1;
+
+	sz required = n_samples <= 8 ? n_samples : (n_samples * 9 + 9) / 10;
+	int best_mid = -1;
+	sz best_hits = 0;
+	bool tied = false;
+	foreach (mid : cands)
+	{
+		sz hits = 1;
+		for (sz s = 1; s < n_samples; s++)
+		{
+			if (seam_bvh_has_coinc_tri(self, mid, samples[s], TOL_SQ, MIN_DOT)) hits++;
+		}
+		if (hits < required) continue;
+		if (hits > best_hits)
+		{
+			best_hits = hits;
+			best_mid = mid;
+			tied = false;
+		}
+		else if (hits == best_hits)
+		{
+			tied = true;
+		}
+	}
+	return tied ? -1 : best_mid;
 }
 
 fn void SceneContactField.add_proto_instances(

@@ -77,6 +77,7 @@ struct TriBvhTri @private
 	Vec3d centroid;
 	Aabb3d box;
 	uint[3] verts;
+	sz face_idx;
 }
 
 <* Node in a midpoint-split triangle BVH; leaf iff `left < 0`, while `start..start+count` always spans the subtree. *>
@@ -252,6 +253,7 @@ fn TriBvh? tri_bvh_build_mesh(
 				.centroid = (p0 + p1 + p2) * (1.0 / 3.0),
 				.box = box,
 				.verts = { i0, i1, i2 },
+				.face_idx = fi,
 			});
 		}
 	}

@@ -1632,17 +1632,19 @@ fn void BakeOccluder.ensure_seam_field(
 }
 
 <*
- Look up the `mesh_id` assigned to `m` inside `self.seam_field`.
+ Look up the `mesh_id` assigned to `m` inside `self.seam_field`, checking pointer
+ identity first and then falling back to world-space geometry/surface matching for clones.
 
  @param [&in] self : "Occluder container to query"
- @param [in] m : "Mesh pointer originally indexed into `self.seam_field`"
+ @param [in] m : "Target mesh to locate inside `self.seam_field`"
 
- @return "Assigned `mesh_id`, or `-1` when absent or unbuilt"
+ @return "Assigned `mesh_id`, or `-1` when absent, ambiguous, or unbuilt"
 *>
 fn int BakeOccluder.find_seam_mesh_id(&self, mesh::PolyMesh* m)
 {
 	if (!self.has_seam_field || m == null) return -1;
-	return self.seam_mesh_ids[(usz)m] ?? -1;
+	if (try id = self.seam_mesh_ids[(usz)m]) return id;
+	return self.seam_field.find_matching_mesh_id(m);
 }
 
 <*

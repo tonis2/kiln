@@ -297,7 +297,7 @@ fn void test_seam_std_zone_presets()
 		"  area = all,\n"
 		"  wind = (1.0, 0.0, 0.0),\n"
 		"  rules = [\n"
-		"    seams_sand_edges(between=(\"stone\", \"ground\"), reach=0.32, height=0.10, mat=m_sand),\n"
+		"    seams_sand_edges(between=(\"stone\", \"ground\"), reach=0.32, height=0.10, material=m_sand),\n"
 		"    seams_moss_top(on=\"stone\", thick=0.03, mat=m_moss),\n"
 		"    seams_contact_dirt(between=(\"stone\", \"ground\"), reach=0.25, channel=\"r\", edge_len=0.15),\n"
 		"    seams_litter(between=(\"stone\", \"ground\"), items=[pebble], reach=0.35, density=10.0, min_dist=0.10, seed=7),\n"
@@ -393,4 +393,340 @@ fn void test_seam_spec_topic()
 	sz words = p4_count_words(s1);
 	test::gt(words, (sz)50);
 	test::lt(words, (sz)450);
+}
+
+fn void test_seam_bake_cloned_and_subdivided_mesh_self_id()
+{
+	Scene scene;
+	scene.init(mem);
+	defer scene.free();
+
+	PolyMesh floor = mesh::prim_box(6.0, 0.2, 6.0, mem)!!;
+	mesh::op_move(&floor, 0.0, -0.1, 0.0);
+	floor.set_region_tag("ground");
+	scene.set_part("floor", floor);
+
+	PolyMesh wall = mesh::prim_box(2.0, 2.0, 0.4, mem)!!;
+	mesh::op_move(&wall, 0.0, 1.0, 0.0);
+	wall.set_region_tag("wall");
+	(void)mesh::op_uv_unwrap(&wall, 45.0, 0.02);
+	scene.set_part("wall", wall);
+
+	PolyMesh box_a = mesh::prim_box(0.6, 0.6, 0.6, mem)!!;
+	mesh::op_move(&box_a, -2.0, 0.3, 1.5);
+	scene.set_part("box_a", box_a);
+
+	PolyMesh box_b = mesh::prim_box(0.6, 0.6, 0.6, mem)!!;
+	mesh::op_move(&box_b, 2.0, 0.3, 1.5);
+	scene.set_part("box_b", box_b);
+
+	// 1. Cloned mesh (different PolyMesh* pointer) still excludes self via exact geometry hash.
+	ScenePart* wall_part = scene.find_part("wall")!!;
+	PolyMesh wall_clone = wall_part.mesh.clone(mem);
+	defer wall_clone.free();
+	(void)mesh::op_uv_unwrap(&wall_clone, 45.0, 0.02);
+	TriMesh clone_tri = wall_clone.triangulate(mem);
+	defer clone_tri.free();
+
+	BakedMaps cmaps = tex::bake_geometry_maps(
+		&wall_clone,
+		&clone_tri,
+		&scene,
+		{ .res = 64, .disable_ao = true, .bake_seams = true, .seam_radius = 2.0 },
+		mem)!!;
+	defer cmaps.free();
+
+	sz count = (sz)cmaps.width * (sz)cmaps.height;
+	double base_sum = 0.0;
+	sz base_hits = 0;
+	double mid_seam_sum = 0.0;
+	double mid_ground_sum = 0.0;
+	sz mid_hits = 0;
+	for (sz i = 0; i < count; i++)
+	{
+		if (!cmaps.valid[i] || cmaps.normal[i].z < 0.7f) continue;
+		float py = cmaps.position[i].y;
+		if (py >= 0.01f && py <= 0.12f)
+		{
+			base_sum += (double)cmaps.seam_dist[i];
+			base_hits++;
+		}
+		else if (py >= 0.85f && py <= 1.25f)
+		{
+			mid_seam_sum += (double)cmaps.seam_dist[i];
+			mid_ground_sum += (double)cmaps.ground_dist[i];
+			mid_hits++;
+		}
+	}
+	assert(base_hits > 0 && mid_hits > 0, "expected cloned wall base and mid texels");
+	test::lt(base_sum / (double)base_hits, 0.15);
+	test::gt(mid_seam_sum / (double)mid_hits, 0.50);
+	test::gt(mid_ground_sum / (double)mid_hits, 0.50);
+
+	// 2. Subdivided clone falls through hash check to Layer 3 BVH surface coincidence.
+	PolyMesh wall_sub = wall_part.mesh.clone(mem);
+	defer wall_sub.free();
+	SeamArea all_area = { .kind = ALL };
+	sz added = mesh::op_seam_subdivide(&wall_sub, kmath::mat4d_identity(), null, -1, "", "", all_area, 1.0, 0.45);
+	test::gt(added, (sz)0);
+	(void)mesh::op_uv_unwrap(&wall_sub, 45.0, 0.02);
+	TriMesh sub_tri = wall_sub.triangulate(mem);
+	defer sub_tri.free();
+
+	BakedMaps smaps = tex::bake_geometry_maps(
+		&wall_sub,
+		&sub_tri,
+		&scene,
+		{ .res = 64, .disable_ao = true, .bake_seams = true, .seam_radius = 2.0 },
+		mem)!!;
+	defer smaps.free();
+
+	double sub_mid_sum = 0.0;
+	sz sub_mid_hits = 0;
+	for (sz i = 0; i < count; i++)
+	{
+		if (!smaps.valid[i] || smaps.normal[i].z < 0.7f) continue;
+		float py = smaps.position[i].y;
+		if (py >= 0.85f && py <= 1.25f)
+		{
+			sub_mid_sum += (double)smaps.seam_dist[i];
+			sub_mid_hits++;
+		}
+	}
+	assert(sub_mid_hits > 0, "expected subdivided wall mid texels");
+	test::gt(sub_mid_sum / (double)sub_mid_hits, 0.50);
+
+	// 3. External mesh NOT in scene gets seam_self_id = -1 (hits both floor and wall).
+	SceneContactField field;
+	field.init(mem);
+	defer field.free();
+	HashMap {usz, int} ids;
+	ids.init(mem);
+	defer ids.free();
+	field.add_scene(&scene, {}, 0.0, &ids);
+	field.build();
+
+	PolyMesh ext = mesh::prim_box(0.5, 0.5, 0.5, mem)!!;
+	defer ext.free();
+	mesh::op_move(&ext, 0.0, 0.25, 0.45); // flush on floor y=0 and wall z=0.2
+	test::eq(field.find_matching_mesh_id(&ext), -1);
+
+	(void)mesh::op_uv_unwrap(&ext, 45.0, 0.02);
+	TriMesh ext_tri = ext.triangulate(mem);
+	defer ext_tri.free();
+	BakedMaps emaps = tex::bake_geometry_maps(
+		&ext,
+		&ext_tri,
+		&scene,
+		{ .res = 64, .disable_ao = true, .bake_seams = true, .seam_radius = 2.0 },
+		mem)!!;
+	defer emaps.free();
+
+	double near_wall_sum = 0.0;
+	sz near_wall_hits = 0;
+	double near_floor_sum = 0.0;
+	sz near_floor_hits = 0;
+	for (sz i = 0; i < count; i++)
+	{
+		if (!emaps.valid[i]) continue;
+		Vec3f p = emaps.position[i];
+		Vec3f n = emaps.normal[i];
+		if (n.y > 0.7f && p.z < 0.25f)
+		{
+			near_wall_sum += (double)emaps.seam_dist[i];
+			near_wall_hits++;
+		}
+		if (n.z > 0.7f && p.y < 0.05f)
+		{
+			near_floor_sum += (double)emaps.ground_dist[i];
+			near_floor_hits++;
+		}
+	}
+	assert(near_wall_hits > 0 && near_floor_hits > 0, "expected external box contact texels");
+	test::lt(near_wall_sum / (double)near_wall_hits, 0.12);
+	test::lt(near_floor_sum / (double)near_floor_hits, 0.12);
+
+	// 4. Two identical boxes at different positions resolve to their own distinct mesh_ids.
+	ScenePart* pa = scene.find_part("box_a")!!;
+	ScenePart* pb = scene.find_part("box_b")!!;
+	PolyMesh clone_a = pa.mesh.clone(mem);
+	defer clone_a.free();
+	PolyMesh clone_b = pb.mesh.clone(mem);
+	defer clone_b.free();
+	int mid_a = field.find_matching_mesh_id(&clone_a);
+	int mid_b = field.find_matching_mesh_id(&clone_b);
+	test::eq(mid_a, ids[(usz)&pa.mesh]!!);
+	test::eq(mid_b, ids[(usz)&pb.mesh]!!);
+	test::ne(mid_a, mid_b);
+}
+
+fn void test_seam_join_preserves_materials_and_blends_seam()
+{
+	// 1. Distinct materials preserved across smooth-union seam; explicit material overrides all.
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+		"import \"std/seams.kiln\"\n"
+		"material m_granite = pbr(color=\"#807c76\", rough=0.85)\n"
+		"material m_slate = pbr(color=\"#3e4652\", rough=0.70)\n"
+		"rock_a = icosphere(0.5, subdiv=2) | move(-0.35, 0.4, 0.0) | tag(\"rock\") | mat(m_granite)\n"
+		"rock_b = icosphere(0.5, subdiv=2) | move(0.35, 0.4, 0.0) | tag(\"rock\") | mat(m_slate)\n"
+		"apply_seams(area=all, rules=[seams_rock_join(on=\"rock\", k=0.14, res=24, smooth_iters=1, tag=\"rock\")])\n";
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "eval failed: %s", res.error);
+
+	MatId granite_id = ev.scene.find_material("m_granite")!!;
+	MatId slate_id = ev.scene.find_material("m_slate")!!;
+	ScenePart* joined = ev.scene.find_part("seam_join_0")!!;
+	p4_assert_watertight(&joined.mesh, "seam_join_mats");
+
+	sz left_granite = 0;
+	sz right_slate = 0;
+	foreach (fi, f : joined.mesh.faces)
+	{
+		Vec3d c = { 0, 0, 0 };
+		for (sz k = 0; k < f.count; k++) c += joined.mesh.verts[(sz)joined.mesh.face_verts[f.start + k]];
+		c /= (double)f.count;
+		if (c.x < -0.15 && f.material == granite_id) left_granite++;
+		if (c.x > 0.15 && f.material == slate_id) right_slate++;
+	}
+	test::gt(left_granite, (sz)0);
+	test::gt(right_slate, (sz)0);
+
+	SceneLintReport lint = mesh::lint_scene(&ev.scene, {}, mem);
+	defer lint.free();
+	foreach (&iss : lint.issues)
+	{
+		if (iss.part == "seam_join_0") test::ne(iss.code, "non_watertight");
+	}
+
+	// Explicit material override forces every face to m_override.
+	Evaluator ev_ov;
+	ev_ov.init(mem);
+	defer ev_ov.free();
+	String script_ov =
+		"import \"std/seams.kiln\"\n"
+		"material m_granite = pbr(color=\"#807c76\", rough=0.85)\n"
+		"material m_slate = pbr(color=\"#3e4652\", rough=0.70)\n"
+		"material m_override = pbr(color=\"#aa5533\", rough=0.90)\n"
+		"rock_a = icosphere(0.5, subdiv=2) | move(-0.35, 0.4, 0.0) | tag(\"rock\") | mat(m_granite)\n"
+		"rock_b = icosphere(0.5, subdiv=2) | move(0.35, 0.4, 0.0) | tag(\"rock\") | mat(m_slate)\n"
+		"apply_seams(area=all, rules=[seams_rock_join(on=\"rock\", k=0.14, res=24, smooth_iters=1, material=m_override, tag=\"rock\")])\n";
+	EvalResult res_ov = ev_ov.eval(script_ov);
+	defer res_ov.free();
+	assert(res_ov.ok, "override eval failed: %s", res_ov.error);
+	MatId ov_id = ev_ov.scene.find_material("m_override")!!;
+	ScenePart* joined_ov = ev_ov.scene.find_part("seam_join_0")!!;
+	foreach (f : joined_ov.mesh.faces) test::eq(f.material, ov_id);
+
+	// 2. Tinted rocks blend COLOR_0 smoothly and paint COLOR_1 join-collar mask.
+	Evaluator ev_tint;
+	ev_tint.init(mem);
+	defer ev_tint.free();
+	String script_tint =
+		"import \"std/seams.kiln\"\n"
+		"rock_a = icosphere(0.5, subdiv=2) | move(-0.35, 0.4, 0.0) | tag(\"rock\") | tint(\"#cc3333\")\n"
+		"rock_b = icosphere(0.5, subdiv=2) | move(0.35, 0.4, 0.0) | tag(\"rock\") | tint(\"#3333cc\")\n"
+		"apply_seams(area=all, rules=[seam_join(on=\"rock\", k=0.14, res=24, smooth_iters=1, channel=\"r\", attr=\"auto\", tag=\"rock\")])\n";
+	EvalResult res_tint = ev_tint.eval(script_tint);
+	defer res_tint.free();
+	assert(res_tint.ok, "tint join eval failed: %s", res_tint.error);
+	ScenePart* jt = ev_tint.scene.find_part("seam_join_0")!!;
+	test::eq(jt.mesh.has_vcolors(), true);
+	test::eq(jt.mesh.vcolor_mode, mesh::VColorMode.TINT);
+	test::eq(jt.mesh.has_vmasks(), true);
+	p4_assert_watertight(&jt.mesh, "seam_join_tint");
+
+	double left_r = 0.0;
+	double left_b = 0.0;
+	double left_m = 0.0;
+	sz left_cnt = 0;
+	double mid_r = 0.0;
+	double mid_b = 0.0;
+	double mid_m_max = 0.0;
+	sz mid_cnt = 0;
+	double right_r = 0.0;
+	double right_b = 0.0;
+	double right_m = 0.0;
+	sz right_cnt = 0;
+	for (sz vi = 0; vi < jt.mesh.verts.len(); vi++)
+	{
+		double x = jt.mesh.verts[vi].x;
+		Vec4f vc = jt.mesh.vcolors[vi];
+		float mk = jt.mesh.vmasks[vi].x;
+		if (x < -0.55)
+		{
+			left_r += (double)vc.x;
+			left_b += (double)vc.z;
+			left_m += (double)mk;
+			left_cnt++;
+		}
+		else if (x > 0.55)
+		{
+			right_r += (double)vc.x;
+			right_b += (double)vc.z;
+			right_m += (double)mk;
+			right_cnt++;
+		}
+		else if (math::abs(x) < 0.06)
+		{
+			mid_r += (double)vc.x;
+			mid_b += (double)vc.z;
+			if ((double)mk > mid_m_max) mid_m_max = (double)mk;
+			mid_cnt++;
+		}
+	}
+	assert(left_cnt > 0 && mid_cnt > 0 && right_cnt > 0, "expected left, midline, and right verts");
+	test::gt(left_r / (double)left_cnt, left_b / (double)left_cnt + 0.3);
+	test::gt(right_b / (double)right_cnt, right_r / (double)right_cnt + 0.3);
+	test::lt(math::abs(mid_r / (double)mid_cnt - mid_b / (double)mid_cnt), 0.25);
+	test::gt(mid_m_max, 0.70);
+	test::lt(left_m / (double)left_cnt, 0.15);
+	test::lt(right_m / (double)right_cnt, 0.15);
+
+	// 3. Single merged mesh with two overlapping multi-material tinted rocks + one distant rock.
+	Evaluator ev_m;
+	ev_m.init(mem);
+	defer ev_m.free();
+	String script_m =
+		"import \"std/seams.kiln\"\n"
+		"material m_granite = pbr(color=\"#807c76\", rough=0.85)\n"
+		"material m_slate = pbr(color=\"#3e4652\", rough=0.70)\n"
+		"r1 = icosphere(0.5, subdiv=2) | move(-0.35, 0.4, 0.0) | tag(\"rock\") | mat(m_granite) | tint(\"#cc3333\")\n"
+		"r2 = icosphere(0.5, subdiv=2) | move(0.35, 0.4, 0.0) | tag(\"rock\") | mat(m_slate) | tint(\"#3333cc\")\n"
+		"r3 = icosphere(0.4, subdiv=2) | move(4.0, 0.4, 0.0) | tag(\"rock\") | mat(m_granite) | tint(\"#33cc33\")\n"
+		"outcrop = merge(r1, r2, r3) | apply_seams(rules=[seam_join(on=\"rock\", k=0.14, res=24, smooth_iters=1, tag=\"rock\")])\n";
+	EvalResult res_m = ev_m.eval(script_m);
+	defer res_m.free();
+	assert(res_m.ok, "merged join eval failed: %s", res_m.error);
+	MatId gm = ev_m.scene.find_material("m_granite")!!;
+	MatId sm = ev_m.scene.find_material("m_slate")!!;
+	ScenePart* om = ev_m.scene.find_part("outcrop")!!;
+	test::eq(om.mesh.has_vcolors(), true);
+	test::eq(om.mesh.vcolor_mode, mesh::VColorMode.TINT);
+	bool has_gm = false;
+	bool has_sm = false;
+	bool far_kept = false;
+	bool far_green = false;
+	foreach (f : om.mesh.faces)
+	{
+		Vec3d c = { 0, 0, 0 };
+		for (sz k = 0; k < f.count; k++) c += om.mesh.verts[(sz)om.mesh.face_verts[f.start + k]];
+		c /= (double)f.count;
+		if (c.x < -0.15 && f.material == gm) has_gm = true;
+		if (c.x > 0.15 && c.x < 1.5 && f.material == sm) has_sm = true;
+		if (c.x > 3.5)
+		{
+			far_kept = true;
+			Vec4f vc = om.mesh.vcolors[(sz)om.mesh.face_verts[f.start]];
+			if (vc.y > vc.x + 0.2f && vc.y > vc.z + 0.2f) far_green = true;
+		}
+	}
+	test::eq(has_gm, true);
+	test::eq(has_sm, true);
+	test::eq(far_kept, true);
+	test::eq(far_green, true);
 }

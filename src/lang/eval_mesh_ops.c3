@@ -9460,10 +9460,11 @@ fn Value? EvalCtx.eval_seam_rule_ctor(
 			self.set_errorf(arg.line, arg.col, "%s() expects keyword arguments", fn_name);
 			return EVAL_ERROR~;
 		}
-		if (kind == BLEND && arg.name == "channel")
+		if ((kind == BLEND || kind == JOIN) && arg.name == "channel")
 		{
 			mesh::VColorChannel ch = self.parse_vcolor_channel_arg(prog, arg.value, arg.line, arg.col)!;
 			seam_record_set(&rec, "channel", val_str(vcolor_channel_name(ch), a), a);
+			if (kind == JOIN) seam_record_set(&rec, "join_paint_seam", val_bool(true), a);
 			continue;
 		}
 		if (kind == BLEND && arg.name == "blend")
@@ -9472,7 +9473,7 @@ fn Value? EvalCtx.eval_seam_rule_ctor(
 			seam_record_set(&rec, "blend", val_str(vcolor_blend_name(bl), a), a);
 			continue;
 		}
-		if (kind == BLEND && arg.name == "attr")
+		if ((kind == BLEND || kind == JOIN) && arg.name == "attr")
 		{
 			Value av = self.eval_expr(prog, arg.value)!;
 			defer av.free();
@@ -9488,6 +9489,7 @@ fn Value? EvalCtx.eval_seam_rule_ctor(
 				return EVAL_ERROR~;
 			}
 			seam_record_set(&rec, "attr", val_str(lower, a), a);
+			if (kind == JOIN) seam_record_set(&rec, "join_paint_seam", val_bool(true), a);
 			continue;
 		}
 
@@ -10132,6 +10134,7 @@ fn mesh::SeamRule? EvalCtx.decode_seam_rule(&self, Value* rec, sz line, sz col)
 	if ((v = seam_record_find(rec, "join_res")) != null && v.kind == NUMBER) rule.join_res = (int)v.num;
 	if ((v = seam_record_find(rec, "join_voxel_size")) != null && v.kind == NUMBER) rule.join_voxel_size = v.num;
 	if ((v = seam_record_find(rec, "join_smooth_iters")) != null && v.kind == NUMBER) rule.join_smooth_iters = (int)v.num;
+	if ((v = seam_record_find(rec, "join_paint_seam")) != null && v.kind == BOOL) rule.join_paint_seam = v.flag;
 	if ((v = seam_record_find(rec, "proto_ids")) != null && v.kind == LIST && v.elems != null && v.elems.len() > 0)
 	{
 		mesh::ProtoId[] pids = alloc::new_array(tmem, mesh::ProtoId, v.elems.len());

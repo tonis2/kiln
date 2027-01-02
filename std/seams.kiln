@@ -9,11 +9,11 @@ def seams_sand_edges(
   between=("stone|plaster|wood", "cobble_ground|ground"),
   reach=0.35, height=0.12, round=0.9,
   lee=1.7, windward=0.5, overhang=0.35,
-  noise=0.45, mat=0, tag="sand", seed=0
+  noise=0.45, material=0, mat=0, tag="sand", seed=0
 ) = seam_drift(
   between=between, reach=reach, height=height, round=round,
   lee=lee, windward=windward, overhang=overhang,
-  noise=noise, mat=mat, tag=tag, seed=seed
+  noise=noise, material=(material ? material : mat), tag=tag, seed=seed
 )
 
 # Real 3D moss cushions hugging sky-exposed upward stone, roof, and rock ledges.
@@ -21,11 +21,11 @@ def seams_moss_top(
   on="stone|roof_tile|rock",
   min_up=0.55, shelter=0.65, thick=0.032,
   clump=0.09, fray=0.35, threshold=0.42,
-  mat=0, tag="moss", seed=0
+  material=0, mat=0, tag="moss", seed=0
 ) = seam_cap(
   on=on, min_up=min_up, shelter=shelter, thick=thick,
   clump=clump, fray=fray, threshold=threshold,
-  mat=mat, tag=tag, seed=seed
+  material=(material ? material : mat), tag=tag, seed=seed
 )
 
 # Real 3D snow blanket accumulated on upward-facing exposed surfaces.
@@ -33,11 +33,11 @@ def seams_snow_blanket(
   on="*",
   min_up=0.45, shelter=0.15, thick=0.055,
   clump=0.14, fray=0.22, threshold=0.35, foot=0.35,
-  mat=0, tag="snow", seed=0
+  material=0, mat=0, tag="snow", seed=0
 ) = seam_cap(
   on=on, min_up=min_up, shelter=shelter, thick=thick,
   clump=clump, fray=fray, threshold=threshold, foot=foot,
-  mat=mat, tag=tag, seed=seed
+  material=(material ? material : mat), tag=tag, seed=seed
 )
 
 # Contact dirt and dampness vertex-mask blend (subdivides locally within `reach`).
@@ -73,10 +73,10 @@ def seams_litter(
 # Narrow-band smooth/chamfer rock-outcrop welding for overlapping tagged solids.
 def seams_rock_join(
   on="rock", k=0.12, round=1.0, res=48, smooth_iters=2,
-  mat=0, tag="rock"
+  material=0, mat=0, tag="rock"
 ) = seam_join(
   on=on, k=k, round=round, res=res, smooth_iters=smooth_iters,
-  mat=mat, tag=tag
+  material=(material ? material : mat), tag=tag
 )
 
 # --- Tex-Pipe Height-Blended Weathering Modifiers (lazy baked seam channels) ---

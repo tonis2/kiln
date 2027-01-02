@@ -830,6 +830,13 @@ struct SeamJoinPiece @local
 {
 	TriBvh bvh;
 	RemeshDipole[] dipoles;
+	MatId[] face_mats;
+	String[] face_tags;
+	bool has_vcolors;
+	VColorMode vcolor_mode;
+	Vec4f[] vcolors;
+	bool has_vmasks;
+	Vec4f[] vmasks;
 }
 
 struct SeamJoinMtField (MtField) @local
@@ -888,13 +895,122 @@ fn bool SeamJoinMtField.can_cull_sphere(&self, Vec3d center, double half_diag) @
 	return !any_near;
 }
 
+fn double seam_join_eval_piece(SeamJoinPiece* p, Vec3d pt, TriBvhHit* out_hit) @local
+{
+	TriBvhHit hit;
+	if (try found = tri_bvh_nearest(&p.bvh, pt))
+	{
+		hit = found;
+		if (out_hit != null) *out_hit = hit;
+	}
+	else
+	{
+		if (out_hit != null) *out_hit = {};
+		return double::max;
+	}
+	double d2 = hit.closest.dist_sq;
+	if (d2 <= 1e-20) return 0.0;
+	double u = math::sqrt(d2);
+	if (!p.bvh.bounds.contains_point(pt, 0.0)) return u;
+	if (u > 1e-7) return remesh_point_is_inside(pt, &p.bvh, p.dipoles) ? -u : u;
+	double w = remesh_winding_number(pt, &p.bvh, p.dipoles, 2.2);
+	if (w > 0.35 && w < 0.65) w = remesh_winding_number(pt, &p.bvh, p.dipoles, 1e6);
+	return w >= 0.5 ? -u : u;
+}
+
+fn Vec4f sample_piece_vattr(TriBvhTri* tri, Vec3d bary, Vec4f[] attrs, Vec4f fallback) @local @inline
+{
+	if (attrs.len == 0) return fallback;
+	sz i0 = (sz)tri.verts[0];
+	sz i1 = (sz)tri.verts[1];
+	sz i2 = (sz)tri.verts[2];
+	if (i0 >= attrs.len || i1 >= attrs.len || i2 >= attrs.len) return fallback;
+	return attrs[i0] * (float)bary.x + attrs[i1] * (float)bary.y + attrs[i2] * (float)bary.z;
+}
+
+fn void emit_join_tri(
+	PolyMesh* out,
+	List {Face}* new_faces,
+	List {uint}* new_fv,
+	uint a,
+	uint b,
+	uint c,
+	MatId mat,
+	String tag,
+	bool preserve_tags) @local
+{
+	if (a == b || b == c || c == a) return;
+	RegionId reg_id = (preserve_tags && tag.len > 0) ? out.intern_region(tag) : 0;
+	new_faces.push({
+		.start = new_fv.len(),
+		.count = 3,
+		.material = mat,
+		.region_id = reg_id,
+	});
+	new_fv.push(a);
+	new_fv.push(b);
+	new_fv.push(c);
+}
+
+fn uint get_join_seam_split_vert(
+	PolyMesh* out,
+	SeamJoinPiece[] pieces,
+	sz[] v_best_piece,
+	sz[] v_second_piece,
+	double[] v_best_d,
+	double[] v_second_d,
+	HashMap {ulong, uint}* edge_cache,
+	bool has_vc,
+	bool has_vm,
+	uint a,
+	uint b) @local
+{
+	ulong key = undirected_edge_key(a, b);
+	if (try cached = (*edge_cache)[key]) return cached;
+
+	uint lo = a < b ? a : b;
+	uint hi = a < b ? b : a;
+	double t = 0.5;
+	sz pa = v_best_piece[(sz)lo];
+	sz pb = v_best_piece[(sz)hi];
+	if (pa != pb && pa < pieces.len && pb < pieces.len)
+	{
+		double da_lo = v_best_d[(sz)lo];
+		double db_lo = v_second_piece[(sz)lo] == pb
+			? v_second_d[(sz)lo]
+			: seam_join_eval_piece(&pieces[pb], out.verts[(sz)lo], null);
+		double db_hi = v_best_d[(sz)hi];
+		double da_hi = v_second_piece[(sz)hi] == pa
+			? v_second_d[(sz)hi]
+			: seam_join_eval_piece(&pieces[pa], out.verts[(sz)hi], null);
+		double f0 = da_lo - db_lo;
+		double f1 = da_hi - db_hi;
+		double denom = f1 - f0;
+		if (denom > 1e-12) t = math::clamp(-f0 / denom, 0.1, 0.9);
+	}
+
+	uint id = (uint)out.verts.len();
+	out.verts.push(out.verts[(sz)lo] + (out.verts[(sz)hi] - out.verts[(sz)lo]) * t);
+	if (has_vc)
+	{
+		out.vcolors.push(out.vcolors[(sz)lo] + (out.vcolors[(sz)hi] - out.vcolors[(sz)lo]) * (float)t);
+	}
+	if (has_vm)
+	{
+		out.vmasks.push(out.vmasks[(sz)lo] + (out.vmasks[(sz)hi] - out.vmasks[(sz)lo]) * (float)t);
+	}
+	(*edge_cache)[key] = id;
+	return id;
+}
+
 <*
  Weld a cluster of overlapping solid meshes via narrow-band pairwise quadratic smooth-union /
- chamfer Marching Tetrahedra with dipole winding and world-scale box UVs.
+ chamfer Marching Tetrahedra with dipole winding, per-source material/tag preservation,
+ blended vertex attributes, optional join-collar mask painting, and world-scale box UVs.
 
  @param [in] meshes : "Cluster meshes (at least 2)"
  @param [in] xforms : "Per-mesh world transforms matching `meshes`"
- @param rule : "`JOIN` rule parameters (`join_k`, `round`, `join_res`, `join_voxel_size`, `join_smooth_iters`, `material`, `deposit_tag`, `max_tris`)"
+ @param rule : "`JOIN` rule parameters (`join_k`, `round`, `join_res`, `join_voxel_size`, `join_smooth_iters`, `material`, `deposit_tag`, `join_paint_seam`, `channel`, `mask_attr`, `strength`, `max_tris`)"
  @param [&inout] allocator : "Owner allocator for the returned welded mesh"
 
  @return "Owned watertight welded `PolyMesh` (empty if inputs fail or exceed safety caps)"
@@ -915,6 +1031,14 @@ fn PolyMesh build_seam_join_cluster_mesh(
 	HashMap {MatId, double} mat_areas;
 	mat_areas.tinit(8);
 	String inherited_tag = "";
+	bool has_first_mat = false;
+	MatId first_mat = 0;
+	bool multi_mat = false;
+	String first_tag = "";
+	bool multi_tag = false;
+	bool any_vcolors = false;
+	bool any_tint = false;
+	bool any_vmasks = false;
 
 	for (sz i = 0; i < meshes.len; i++)
 	{
@@ -926,21 +1050,72 @@ fn PolyMesh build_seam_join_cluster_mesh(
 		TriBvh? bvh_res = tri_bvh_build_mesh(&wmesh, 1e-18, true);
 		if (catch bvh_res) continue;
 
-		TriBvh bvh = bvh_res;
-		RemeshDipole[] dipoles = remesh_build_dipoles(&bvh);
-		pieces.push({ .bvh = bvh, .dipoles = dipoles });
-		combined_bb.merge(bvh.bounds);
-
-		for (sz fi = 0; fi < wmesh.faces.len(); fi++)
+		sz nf = wmesh.faces.len();
+		MatId[] face_mats = alloc::new_array(tmem, MatId, nf);
+		String[] face_tags = alloc::new_array(tmem, String, nf);
+		for (sz fi = 0; fi < nf; fi++)
 		{
 			Face f = wmesh.faces[fi];
 			double a = math::max(wmesh.face_area(fi), 1e-12);
 			mat_areas[f.material] = (mat_areas[f.material] ?? 0.0) + a;
-			if (inherited_tag.len == 0 && f.region_id != 0)
+			if (!has_first_mat)
 			{
-				inherited_tag = wmesh.region_name(f.region_id).tcopy();
+				first_mat = f.material;
+				has_first_mat = true;
+			}
+			else if (f.material != first_mat)
+			{
+				multi_mat = true;
+			}
+			String rname = f.region_id != 0 ? wmesh.region_name(f.region_id).tcopy() : "";
+			face_mats[fi] = f.material;
+			face_tags[fi] = rname;
+			if (rname.len > 0)
+			{
+				if (inherited_tag.len == 0) inherited_tag = rname;
+				if (first_tag.len == 0)
+				{
+					first_tag = rname;
+				}
+				else if (rname != first_tag)
+				{
+					multi_tag = true;
+				}
 			}
 		}
+
+		bool has_vc = wmesh.has_vcolors();
+		Vec4f[] vc_copy = {};
+		if (has_vc)
+		{
+			vc_copy = alloc::new_array(tmem, Vec4f, wmesh.vcolors.len());
+			vc_copy[..] = wmesh.vcolors.array_view()[..];
+			any_vcolors = true;
+			if (wmesh.vcolor_mode == TINT) any_tint = true;
+		}
+		bool has_vm = wmesh.has_vmasks();
+		Vec4f[] vm_copy = {};
+		if (has_vm)
+		{
+			vm_copy = alloc::new_array(tmem, Vec4f, wmesh.vmasks.len());
+			vm_copy[..] = wmesh.vmasks.array_view()[..];
+			any_vmasks = true;
+		}
+
+		TriBvh bvh = bvh_res;
+		RemeshDipole[] dipoles = remesh_build_dipoles(&bvh);
+		pieces.push({
+			.bvh = bvh,
+			.dipoles = dipoles,
+			.face_mats = face_mats,
+			.face_tags = face_tags,
+			.has_vcolors = has_vc,
+			.vcolor_mode = wmesh.vcolor_mode,
+			.vcolors = vc_copy,
+			.has_vmasks = has_vm,
+			.vmasks = vm_copy,
+		});
+		combined_bb.merge(bvh.bounds);
 	}
 
 	if (pieces.len() < 2 || !combined_bb.valid) return out;
@@ -1028,8 +1203,302 @@ fn PolyMesh build_seam_join_cluster_mesh(
 		sculpt_taubin_passes(out.verts.array_view(), &adj_data, {}, 0.5, smooth_iters, false, {});
 	}
 
-	String out_tag = rule.deposit_tag.len > 0 ? rule.deposit_tag : inherited_tag;
-	if (out_tag.len > 0) out.set_region_tag(out_tag);
+	bool preserve_mats = (rule.material == 0 && multi_mat);
+	bool preserve_tags = (rule.deposit_tag.len == 0 && multi_tag);
+	bool need_vertex_eval = preserve_mats || preserve_tags || any_vcolors || any_vmasks || rule.join_paint_seam;
+
+	if (need_vertex_eval)
+	{
+		sz orig_nv = out.verts.len();
+		sz np = pieces.len();
+		sz[] v_best_piece = alloc::new_array(tmem, sz, orig_nv);
+		sz[] v_second_piece = alloc::new_array(tmem, sz, orig_nv);
+		double[] v_best_d = alloc::new_array(tmem, double, orig_nv);
+		double[] v_second_d = alloc::new_array(tmem, double, orig_nv);
+		MatId[] v_mat = alloc::new_array(tmem, MatId, orig_nv);
+		String[] v_tag = alloc::new_array(tmem, String, orig_nv);
+		double[] d_vals = alloc::new_array(tmem, double, np);
+		Vec4f[] vc_vals = alloc::new_array(tmem, Vec4f, np);
+		Vec4f[] vm_vals = alloc::new_array(tmem, Vec4f, np);
+
+		VColorMode vc_mode = any_tint ? VColorMode.TINT : VColorMode.MASK;
+		Vec4f vc_fallback = vc_mode.neutral();
+		Vec4f vm_fallback = { 0.0f, 0.0f, 0.0f, 1.0f };
+		if (any_vcolors)
+		{
+			out.vcolor_mode = vc_mode;
+			out.vcolors.reserve(orig_nv);
+		}
+		if (any_vmasks)
+		{
+			out.vmasks.reserve(orig_nv);
+		}
+
+		for (sz vi = 0; vi < orig_nv; vi++)
+		{
+			Vec3d pt = out.verts[vi];
+			sz best_p = 0;
+			sz second_p = 0;
+			double best_d = double::max;
+			double second_d = double::max;
+			TriBvhHit best_hit;
+
+			for (sz pi = 0; pi < np; pi++)
+			{
+				SeamJoinPiece* p = pieces.get_ref(pi);
+				TriBvhHit hit;
+				double d = seam_join_eval_piece(p, pt, &hit);
+				d_vals[pi] = d;
+				if (any_vcolors)
+				{
+					vc_vals[pi] = (p.has_vcolors && hit.tri_idx < p.bvh.tris.len)
+						? sample_piece_vattr(&p.bvh.tris[hit.tri_idx], hit.closest.bary, p.vcolors, vc_fallback)
+						: vc_fallback;
+				}
+				if (any_vmasks)
+				{
+					vm_vals[pi] = (p.has_vmasks && hit.tri_idx < p.bvh.tris.len)
+						? sample_piece_vattr(&p.bvh.tris[hit.tri_idx], hit.closest.bary, p.vmasks, vm_fallback)
+						: vm_fallback;
+				}
+
+				if (d < best_d)
+				{
+					second_d = best_d;
+					second_p = best_p;
+					best_d = d;
+					best_p = pi;
+					best_hit = hit;
+				}
+				else if (d < second_d)
+				{
+					second_d = d;
+					second_p = pi;
+				}
+			}
+
+			v_best_piece[vi] = best_p;
+			v_second_piece[vi] = second_p;
+			v_best_d[vi] = best_d;
+			v_second_d[vi] = second_d;
+
+			SeamJoinPiece* bp = pieces.get_ref(best_p);
+			sz bfi = best_hit.tri_idx < bp.bvh.tris.len ? bp.bvh.tris[best_hit.tri_idx].face_idx : 0;
+			v_mat[vi] = bfi < bp.face_mats.len ? bp.face_mats[bfi] : out_mat;
+			v_tag[vi] = bfi < bp.face_tags.len ? bp.face_tags[bfi] : "";
+
+			if (any_vcolors || any_vmasks)
+			{
+				Vec4f vc_sum = { 0.0f, 0.0f, 0.0f, 0.0f };
+				Vec4f vm_sum = { 0.0f, 0.0f, 0.0f, 0.0f };
+				if (k > 1e-6)
+				{
+					double sum_w = 0.0;
+					for (sz pi = 0; pi < np; pi++)
+					{
+						double u = math::max(0.0, 1.0 - (d_vals[pi] - best_d) / k);
+						double w = u * u;
+						sum_w += w;
+						if (any_vcolors) vc_sum += vc_vals[pi] * (float)w;
+						if (any_vmasks) vm_sum += vm_vals[pi] * (float)w;
+					}
+					if (sum_w > 1e-12)
+					{
+						float inv_w = (float)(1.0 / sum_w);
+						if (any_vcolors) vc_sum *= inv_w;
+						if (any_vmasks) vm_sum *= inv_w;
+					}
+					else
+					{
+						if (any_vcolors) vc_sum = vc_vals[best_p];
+						if (any_vmasks) vm_sum = vm_vals[best_p];
+					}
+				}
+				else
+				{
+					if (any_vcolors) vc_sum = vc_vals[best_p];
+					if (any_vmasks) vm_sum = vm_vals[best_p];
+				}
+				if (any_vcolors) out.vcolors.push(vc_sum);
+				if (any_vmasks) out.vmasks.push(vm_sum);
+			}
+		}
+
+		if (rule.join_paint_seam)
+		{
+			bool use_color1 = rule.mask_attr == COLOR_1
+				|| (rule.mask_attr == AUTO && out.has_vcolors() && out.vcolor_mode == TINT);
+			List {Vec4f}* dst = use_color1 ? &out.vmasks : &out.vcolors;
+			if (use_color1)
+			{
+				if (!out.has_vmasks())
+				{
+					dst.clear();
+					dst.reserve(orig_nv);
+					for (sz i = 0; i < orig_nv; i++) dst.push(vm_fallback);
+				}
+			}
+			else
+			{
+				if (!out.has_vcolors())
+				{
+					dst.clear();
+					dst.reserve(orig_nv);
+					for (sz i = 0; i < orig_nv; i++) dst.push(vm_fallback);
+				}
+				out.vcolor_mode = MASK;
+			}
+
+			double band = math::max(k, h * 1.5);
+			double strength = math::max(rule.strength, 0.0);
+			for (sz vi = 0; vi < orig_nv; vi++)
+			{
+				double u = 1.0 - math::clamp((v_second_d[vi] - v_best_d[vi]) / band, 0.0, 1.0);
+				float sv = (float)math::clamp(u * u * strength, 0.0, 1.0);
+				Vec4f c = (*dst)[vi];
+				switch (rule.channel)
+				{
+					case R:    c.x = blend_vcolor_channel(c.x, sv, MAX);
+					case G:    c.y = blend_vcolor_channel(c.y, sv, MAX);
+					case B:    c.z = blend_vcolor_channel(c.z, sv, MAX);
+					case A:    c.w = blend_vcolor_channel(c.w, sv, MAX);
+					case RGBA:
+						c.x = blend_vcolor_channel(c.x, sv, MAX);
+						c.y = blend_vcolor_channel(c.y, sv, MAX);
+						c.z = blend_vcolor_channel(c.z, sv, MAX);
+						c.w = blend_vcolor_channel(c.w, sv, MAX);
+				}
+				(*dst)[vi] = c;
+			}
+		}
+
+		if (preserve_mats)
+		{
+			bool has_vc = out.has_vcolors();
+			bool has_vm = out.has_vmasks();
+			sz nf_old = out.faces.len();
+			List {Face} new_faces;
+			new_faces.init(allocator, nf_old + 64);
+			List {uint} new_fv;
+			new_fv.init(allocator, nf_old * 3 + 192);
+			HashMap {ulong, uint} edge_cache;
+			edge_cache.tinit(nf_old / 2 + 16);
+
+			for (sz fi = 0; fi < nf_old; fi++)
+			{
+				Face f = out.faces[fi];
+				if (f.count != 3) continue;
+				uint v0 = out.face_verts[f.start];
+				uint v1 = out.face_verts[f.start + 1];
+				uint v2 = out.face_verts[f.start + 2];
+				MatId m0 = v_mat[(sz)v0];
+				MatId m1 = v_mat[(sz)v1];
+				MatId m2 = v_mat[(sz)v2];
+
+				if (m0 == m1 && m1 == m2)
+				{
+					sz best_v = (sz)v0;
+					if (v_best_d[(sz)v1] < v_best_d[best_v]) best_v = (sz)v1;
+					if (v_best_d[(sz)v2] < v_best_d[best_v]) best_v = (sz)v2;
+					emit_join_tri(&out, &new_faces, &new_fv, v0, v1, v2, m0, v_tag[best_v], preserve_tags);
+				}
+				else if (m0 == m1 || m1 == m2 || m2 == m0)
+				{
+					uint a = v0;
+					uint b = v1;
+					uint c = v2;
+					if (m0 == m2)
+					{
+						a = v1;
+						b = v2;
+						c = v0;
+					}
+					else if (m0 == m1)
+					{
+						a = v2;
+						b = v0;
+						c = v1;
+					}
+					MatId mat_a = v_mat[(sz)a];
+					MatId mat_b = v_mat[(sz)b];
+					String tag_a = v_tag[(sz)a];
+					String tag_b = v_best_d[(sz)b] <= v_best_d[(sz)c] ? v_tag[(sz)b] : v_tag[(sz)c];
+					uint mab = get_join_seam_split_vert(
+						&out, pieces.array_view(), v_best_piece, v_second_piece, v_best_d, v_second_d, &edge_cache, has_vc, has_vm, a, b);
+					uint mca = get_join_seam_split_vert(
+						&out, pieces.array_view(), v_best_piece, v_second_piece, v_best_d, v_second_d, &edge_cache, has_vc, has_vm, c, a);
+					emit_join_tri(&out, &new_faces, &new_fv, a, mab, mca, mat_a, tag_a, preserve_tags);
+
+					Vec3d d0 = out.verts[(sz)mab] - out.verts[(sz)c];
+					Vec3d d1 = out.verts[(sz)b] - out.verts[(sz)mca];
+					if (d0.dot(d0) <= d1.dot(d1))
+					{
+						emit_join_tri(&out, &new_faces, &new_fv, mab, b, c, mat_b, tag_b, preserve_tags);
+						emit_join_tri(&out, &new_faces, &new_fv, mab, c, mca, mat_b, tag_b, preserve_tags);
+					}
+					else
+					{
+						emit_join_tri(&out, &new_faces, &new_fv, mab, b, mca, mat_b, tag_b, preserve_tags);
+						emit_join_tri(&out, &new_faces, &new_fv, b, c, mca, mat_b, tag_b, preserve_tags);
+					}
+				}
+				else
+				{
+					uint m01 = get_join_seam_split_vert(
+						&out, pieces.array_view(), v_best_piece, v_second_piece, v_best_d, v_second_d, &edge_cache, has_vc, has_vm, v0, v1);
+					uint m12 = get_join_seam_split_vert(
+						&out, pieces.array_view(), v_best_piece, v_second_piece, v_best_d, v_second_d, &edge_cache, has_vc, has_vm, v1, v2);
+					uint m20 = get_join_seam_split_vert(
+						&out, pieces.array_view(), v_best_piece, v_second_piece, v_best_d, v_second_d, &edge_cache, has_vc, has_vm, v2, v0);
+					uint cid = (uint)out.verts.len();
+					out.verts.push((out.verts[(sz)v0] + out.verts[(sz)v1] + out.verts[(sz)v2]) * (1.0 / 3.0));
+					if (has_vc)
+					{
+						out.vcolors.push((out.vcolors[(sz)v0] + out.vcolors[(sz)v1] + out.vcolors[(sz)v2]) * (1.0f / 3.0f));
+					}
+					if (has_vm)
+					{
+						out.vmasks.push((out.vmasks[(sz)v0] + out.vmasks[(sz)v1] + out.vmasks[(sz)v2]) * (1.0f / 3.0f));
+					}
+					emit_join_tri(&out, &new_faces, &new_fv, v0, m01, cid, m0, v_tag[(sz)v0], preserve_tags);
+					emit_join_tri(&out, &new_faces, &new_fv, cid, m20, v0, m0, v_tag[(sz)v0], preserve_tags);
+					emit_join_tri(&out, &new_faces, &new_fv, v1, m12, cid, m1, v_tag[(sz)v1], preserve_tags);
+					emit_join_tri(&out, &new_faces, &new_fv, cid, m01, v1, m1, v_tag[(sz)v1], preserve_tags);
+					emit_join_tri(&out, &new_faces, &new_fv, v2, m20, cid, m2, v_tag[(sz)v2], preserve_tags);
+					emit_join_tri(&out, &new_faces, &new_fv, cid, m12, v2, m2, v_tag[(sz)v2], preserve_tags);
+				}
+			}
+
+			out.faces.free();
+			out.face_verts.free();
+			out.faces = new_faces;
+			out.face_verts = new_fv;
+		}
+		else if (preserve_tags)
+		{
+			foreach (&f : out.faces)
+			{
+				if (f.count < 3) continue;
+				uint v0 = out.face_verts[f.start];
+				uint v1 = out.face_verts[f.start + 1];
+				uint v2 = out.face_verts[f.start + 2];
+				sz best_v = (sz)v0;
+				if (v_best_d[(sz)v1] < v_best_d[best_v]) best_v = (sz)v1;
+				if (v_best_d[(sz)v2] < v_best_d[best_v]) best_v = (sz)v2;
+				String tag = v_tag[best_v];
+				if (tag.len > 0) f.region_id = out.intern_region(tag);
+			}
+		}
+	}
+
+	if (rule.deposit_tag.len > 0)
+	{
+		out.set_region_tag(rule.deposit_tag);
+	}
+	else if (!preserve_tags && inherited_tag.len > 0)
+	{
+		out.set_region_tag(inherited_tag);
+	}
 	out.smooth_shading = true;
 	out.smooth_angle_deg = 60.0f;
 	out.is_seam_deposit = false;

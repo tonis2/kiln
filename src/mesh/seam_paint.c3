@@ -86,6 +86,7 @@ struct SeamRule
 	int join_res;          // voxel grid resolution along longest axis for `JOIN`
 	double join_voxel_size;// explicit voxel size in meters for `JOIN` (`<= 0` uses `join_res`)
 	int join_smooth_iters; // post-extraction Taubin smooth passes for `JOIN`
+	bool join_paint_seam;  // when true, paint a join-collar mask into `channel` / `mask_attr` for `JOIN`
 }
 
 <* Spatial scope, wind vector, and ordered rule list passed to `apply_seams`. *>
@@ -1203,6 +1204,8 @@ fn bool apply_join_rule_to_mesh(PolyMesh* m, SeamApplyOpts opts, SeamRule rule, 
 	if (!any_match) return false;
 
 	sz nv = m.verts.len();
+	bool has_vc = m.has_vcolors();
+	bool has_vm = m.has_vmasks();
 	sz[] v_parent = alloc::new_array(tmem, sz, nv);
 	for (sz i = 0; i < nv; i++) v_parent[i] = i;
 	for (sz fi = 0; fi < nf; fi++)
@@ -1241,6 +1244,7 @@ fn bool apply_join_rule_to_mesh(PolyMesh* m, SeamApplyOpts opts, SeamRule rule, 
 			root_to_comp[root] = cidx;
 			PolyMesh cm;
 			cm.init(tmem);
+			if (has_vc) cm.vcolor_mode = m.vcolor_mode;
 			comp_meshes.push(cm);
 			comp_bbs.push({});
 		}
@@ -1251,8 +1255,11 @@ fn bool apply_join_rule_to_mesh(PolyMesh* m, SeamApplyOpts opts, SeamRule rule, 
 		if (f.count > 64) continue;
 		for (sz k = 0; k < f.count; k++)
 		{
-			Vec3d vp = m.verts[(sz)m.face_verts[f.start + k]];
+			uint orig_vi = m.face_verts[f.start + k];
+			Vec3d vp = m.verts[(sz)orig_vi];
 			local_idx[k] = cm.add_vert(vp);
+			if (has_vc) cm.vcolors.push(m.vcolors[(sz)orig_vi]);
+			if (has_vm) cm.vmasks.push(m.vmasks[(sz)orig_vi]);
 			cbb.expand(vp);
 		}
 		sz nfi = cm.faces.len();
@@ -1322,6 +1329,7 @@ fn bool apply_join_rule_to_mesh(PolyMesh* m, SeamApplyOpts opts, SeamRule rule, 
 	PolyMesh rebuilt;
 	rebuilt.init(m.allocator);
 	rebuilt.copy_meta_from(m);
+	if (has_vc) rebuilt.vcolor_mode = m.vcolor_mode;
 	bool has_uvs = m.uvs.len() == m.face_verts.len() && m.uvs.len() > 0;
 	for (sz fi = 0; fi < nf; fi++)
 	{
@@ -1336,6 +1344,8 @@ fn bool apply_join_rule_to_mesh(PolyMesh* m, SeamApplyOpts opts, SeamRule rule, 
 			uint vi = m.face_verts[f.start + k];
 			loop.push(rebuilt.add_vert(m.verts[(sz)vi]));
 			if (has_uvs) rebuilt.uvs.push(m.uvs[f.start + k]);
+			if (has_vc) rebuilt.vcolors.push(m.vcolors[(sz)vi]);
+			if (has_vm) rebuilt.vmasks.push(m.vmasks[(sz)vi]);
 		}
 		sz nfi = rebuilt.faces.len();
 		rebuilt.add_face(loop.array_view());

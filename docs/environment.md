@@ -258,8 +258,8 @@ alley_dressed = alley_raw | apply_seams(
   area = by_box((-45, -1, -12), (-20, 12, 12)),
   wind = (0.8, 0.0, 0.4),
   rules = [
-    seams_sand_edges(mat=m_sand),
-    seams_moss_top(on="stone|roof_tile", mat=m_moss),
+    seams_sand_edges(material=m_sand),
+    seams_moss_top(on="stone|roof_tile", material=m_moss),
     seams_contact_dirt(between=("plaster|stone|wood", "cobble_ground"), channel="r", edge_len=0.08),
     seams_litter(items=[pebble_a, weed_tuft], density=14.0, seed=42),
     seams_rock_join(on="rock", k=0.12, res=48),
@@ -267,7 +267,7 @@ alley_dressed = alley_raw | apply_seams(
 )
 ```
 
-Available rule constructors: `seam_blend` (local conformal subdivision + `MASK` vertex-color blend; `attr="auto"` writes `COLOR_1` automatically when `COLOR_0` holds `TINT`), `seam_shade` (darkening into `TINT` vertex colors), `seam_drift` (watertight tucked 3D fillet/chamfer banks), `seam_cap` (marching-triangles sky-exposed moss/snow cushions), `seam_conform` (windward scour + leeward drift ground pull-up), `seam_litter` (contact-hugging deduplicated `instances(...)`), and `seam_join` (narrow-band smooth/chamfer rock outcrop welding). Generated deposit meshes set `is_seam_deposit = true` so `kiln inspect --lint` skips false-positive `z_fighting` / `intersecting` warnings on tucked skirts. Preview painted masks with `--channel vcolor` (alias `mask`; prefers `COLOR_1` when `COLOR_0` holds `TINT`). Pair `COLOR_1` seam masks with `overlay(mask="vcolor1.r", height=..., height_blend=0.75, detail=..., detail_strength=0.5)` for height-blended weathering in `three.c3`.
+Available rule constructors: `seam_blend` (local conformal subdivision + `MASK` vertex-color blend; `attr="auto"` writes `COLOR_1` automatically when `COLOR_0` holds `TINT`), `seam_shade` (darkening into `TINT` vertex colors), `seam_drift` (watertight tucked 3D fillet/chamfer banks), `seam_cap` (marching-triangles sky-exposed moss/snow cushions), `seam_conform` (windward scour + leeward drift ground pull-up), `seam_litter` (contact-hugging deduplicated `instances(...)`), and `seam_join` (narrow-band smooth/chamfer rock outcrop welding; preserves per-source materials across seams, blends vertex colors/masks, and supports optional `channel=`/`attr=` join-collar masks). Generated deposit meshes set `is_seam_deposit = true` so `kiln inspect --lint` skips false-positive `z_fighting` / `intersecting` warnings on tucked skirts. Preview painted masks with `--channel vcolor` (alias `mask`; prefers `COLOR_1` when `COLOR_0` holds `TINT`). Pair `COLOR_1` seam masks with `overlay(mask="vcolor1.r", height=..., height_blend=0.75, detail=..., detail_strength=0.5)` for height-blended weathering in `three.c3`.
 
 ### Practical Procedural Shading Guidelines
 

@@ -159,7 +159,7 @@ fn double remesh_winding_number(
 	Vec3d p,
 	TriBvh* bvh,
 	RemeshDipole[] dipoles,
-	double beta) @local
+	double beta) @private
 {
 	double beta_sq = beta * beta;
 	double sum_omega = 0.0;
