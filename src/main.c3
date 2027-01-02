@@ -16,6 +16,7 @@ import kiln::tex;
 import kiln::glb;
 import kiln::preview;
 import kiln::lang;
+import kiln::sandbox;
 import kiln::server;
 import kiln::update;
 
@@ -226,10 +227,7 @@ fn void init_evaluator_with_exe_fallback(lang::Evaluator* ev, String argv0) @loc
 		{
 			if (try abs = argv0.to_absolute_path(tmem))
 			{
-				if (try dir = ((String)abs).path_tdirname())
-				{
-					ev.set_exe_dir(dir);
-				}
+				ev.set_exe_dir(sandbox::path_dirname((String)abs));
 			}
 		};
 	}
@@ -296,13 +294,7 @@ fn bool eval_file_into(lang::Evaluator* ev, String path) @local
 	}
 	defer alloc::free(mem, raw);
 
-	@pool()
-	{
-		if (try dir = path.path_tdirname())
-		{
-			ev.set_base_dir(dir);
-		}
-	};
+	ev.set_base_dir(sandbox::path_dirname(path));
 
 	EvalResult res = ev.eval((String)raw);
 	defer res.free();

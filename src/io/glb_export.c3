@@ -30,6 +30,7 @@ import image;
 import image::png;
 import kiln::kmath;
 import kiln::mesh;
+import kiln::sandbox;
 import kiln::tex;
 import rig;
 
@@ -6451,12 +6452,10 @@ fn void? write_glb_file(String out_path, char[] data) @private
 	$else
 		@pool()
 		{
-			if (try dir = out_path.path_tdirname())
+			String dir = sandbox::path_dirname(out_path);
+			if (dir.len > 0 && dir != "." && !file::is_dir(dir))
 			{
-				if (dir.len > 0 && dir != "." && !file::is_dir(dir))
-				{
-					if (catch path::mkdir(dir, recursive: true)) return EXPORT_WRITE_FAILED~;
-				}
+				if (catch path::mkdir(dir, recursive: true)) return EXPORT_WRITE_FAILED~;
 			}
 		};
 

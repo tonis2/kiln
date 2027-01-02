@@ -6108,8 +6108,7 @@ fn String? resolve_current_exe_dir(Allocator allocator)
 				}
 			}
 
-			Path exe_p = path::tnew(resolved_exe) ?? EVAL_ERROR~!;
-			String dir = exe_p.dirname();
+			String dir = sandbox::path_dirname(resolved_exe);
 			if (dir.len == 0) return EVAL_ERROR~;
 			if (!caller_passed_tmem)
 			{
@@ -6510,11 +6509,7 @@ fn void? EvalCtx.eval_import_stmt(&self, Stmt stmt)
 	}
 
 	String prev_base = self.ev.base_dir;
-	String next_base = {};
-	if (try dir = resolved.path_dirname(self.ev.allocator))
-	{
-		next_base = dir;
-	}
+	String next_base = dup_owned_str(sandbox::path_dirname(resolved), self.ev.allocator);
 	self.ev.base_dir = next_base;
 	defer
 	{

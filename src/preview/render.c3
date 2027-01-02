@@ -26,6 +26,7 @@ import image;
 import image::png;
 import kiln::kmath;
 import kiln::mesh;
+import kiln::sandbox;
 import kiln::tex;
 import rig;
 
@@ -5106,12 +5107,10 @@ fn void? render_scene_to_file(Scene* scene, String out_path, PreviewOptions opts
 		defer alloc::free(mem, png_bytes);
 		@pool()
 		{
-			if (try dir = out_path.path_tdirname())
+			String dir = sandbox::path_dirname(out_path);
+			if (dir.len > 0 && dir != "." && !file::is_dir(dir))
 			{
-				if (dir.len > 0 && dir != "." && !file::is_dir(dir))
-				{
-					path::mkdir(dir, recursive: true)!;
-				}
+				path::mkdir(dir, recursive: true)!;
 			}
 		};
 		file::save(out_path, png_bytes)!;

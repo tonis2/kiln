@@ -6,6 +6,7 @@ import std::math;
 import kiln::kmath;
 import kiln::mesh;
 import kiln::lang;
+import kiln::sandbox;
 
 fn void test_full_multipart_prop_script()
 {
@@ -881,4 +882,44 @@ fn void test_mirror_axis_typo_error_hints()
 		test::eq(r.error.contains(want_hints[i]), true);
 		r.free();
 	}
+}
+
+fn void test_sandbox_path_dirname_posix_and_windows()
+{
+	test::eq(sandbox::path_dirname("/tmp/kiln_test_trim_dedup_a.kiln"), "/tmp");
+	test::eq(sandbox::path_dirname("/a.kiln"), "/");
+	test::eq(sandbox::path_dirname("/"), "/");
+	test::eq(sandbox::path_dirname("/tmp/"), "/");
+	test::eq(sandbox::path_dirname("/tmp/sub/a.kiln"), "/tmp/sub");
+	test::eq(sandbox::path_dirname("//a.kiln"), "/");
+	test::eq(sandbox::path_dirname("///a.kiln"), "/");
+
+	test::eq(sandbox::path_dirname(`\tmp\kiln_test_trim_dedup_a.kiln`), `\tmp`);
+	test::eq(sandbox::path_dirname(`\a.kiln`), `\`);
+	test::eq(sandbox::path_dirname(`\`), `\`);
+	test::eq(sandbox::path_dirname(`\tmp\`), `\`);
+	test::eq(sandbox::path_dirname(`\tmp\sub\a.kiln`), `\tmp\sub`);
+
+	test::eq(sandbox::path_dirname(`C:\tmp\a.kiln`), `C:\tmp`);
+	test::eq(sandbox::path_dirname("C:/tmp/a.kiln"), "C:/tmp");
+	test::eq(sandbox::path_dirname(`C:\a.kiln`), `C:\`);
+	test::eq(sandbox::path_dirname("C:/a.kiln"), "C:/");
+	test::eq(sandbox::path_dirname(`C:\`), `C:\`);
+	test::eq(sandbox::path_dirname("C:"), "C:");
+	test::eq(sandbox::path_dirname("C:a.kiln"), "C:");
+	test::eq(sandbox::path_dirname(`C:dir\a.kiln`), `C:dir`);
+	test::eq(sandbox::path_dirname(`C:\\a.kiln`), `C:\`);
+
+	test::eq(sandbox::path_dirname(`\\server\share\a.kiln`), `\\server\share`);
+	test::eq(sandbox::path_dirname(`\\server\share\dir\a.kiln`), `\\server\share\dir`);
+	test::eq(sandbox::path_dirname(`\\server\share\`), `\\server\share`);
+	test::eq(sandbox::path_dirname(`\\server\share`), `\\server\share`);
+
+	test::eq(sandbox::path_dirname("a.kiln"), ".");
+	test::eq(sandbox::path_dirname(""), ".");
+	test::eq(sandbox::path_dirname("dir/a.kiln"), "dir");
+	test::eq(sandbox::path_dirname(`dir\a.kiln`), "dir");
+	test::eq(sandbox::path_dirname("dir/"), ".");
+	test::eq(sandbox::path_dirname("a/b/"), "a");
+	test::eq(sandbox::path_dirname("a/b///c.kiln"), "a/b");
 }

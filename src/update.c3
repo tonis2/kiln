@@ -18,6 +18,7 @@ import std::os::env;
 import std::os::process;
 import std::time;
 import libc;
+import kiln::sandbox;
 import kiln::server;
 
 <* Default GitHub `owner/repo` queried when `--repo` and `KILN_REPO` are unset. *>
@@ -770,7 +771,7 @@ fn bool? refresh_launcher_in_dir(String bin_dir, String exe_path) => @pool()
 {
 	if (bin_dir.len == 0 || !file::is_dir(bin_dir)) return false;
 
-	String exe_dir = exe_path.path_tdirname() ?? INSTALL_FAILED~!;
+	String exe_dir = sandbox::path_dirname(exe_path);
 	String std_dir = join_path_t(exe_dir, "std");
 	bool refreshed = false;
 
@@ -1099,7 +1100,7 @@ fn void? install_from_archive(
 	bool* updated_bundle_out = null
 ) => @pool()
 {
-	String work_dir = archive_path.path_tdirname() ?? INSTALL_FAILED~!;
+	String work_dir = sandbox::path_dirname(archive_path);
 	String extract_dir = join_path_t(work_dir, "extract");
 	Path extract_p = path::tnew(extract_dir) ?? INSTALL_FAILED~!;
 	if (file::exists(extract_dir)) (void)path::rmtree(extract_p);
@@ -1114,7 +1115,7 @@ fn void? install_from_archive(
 	long src_size = file::get_size(src_exe) ?? 0;
 	if (src_size <= 0) return INVALID_ARCHIVE~;
 
-	String exe_dir = exe_path.path_tdirname() ?? INSTALL_FAILED~!;
+	String exe_dir = sandbox::path_dirname(exe_path);
 	bool is_bundle = file::is_dir(join_path_t(exe_dir, "std"))
 		&& !file::exists(join_path_t(exe_dir, ".git"))
 		&& !file::exists(join_path_t(exe_dir, "project.json"));
@@ -1550,7 +1551,7 @@ fn int run_update_cmd(String[] sub_args, String argv0 = "") => @pool()
 	io::printfn("updated kiln %s -> %s (%s)", current_ver, rel.version, exe_path);
 	if (updated_bundle)
 	{
-		String exe_dir = exe_path.path_tdirname() ?? exe_path;
+		String exe_dir = sandbox::path_dirname(exe_path);
 		io::printfn("  bundle updated: %s (std/, examples/, docs/)", exe_dir);
 
 		String bin_dir = "";

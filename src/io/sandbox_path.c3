@@ -12,6 +12,57 @@ import std::io::path;
 excuse SANDBOX_FORBIDDEN, SANDBOX_INVALID_PATH;
 
 fn bool is_sep(char ch) @local @inline => ch == '/' || ch == '\\';
+fn bool is_ascii_alpha(char ch) @local @inline => (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+
+<*
+ Return the parent directory portion of `p` as a borrowed slice (or `"."`).
+
+ Pure string slicing across POSIX (`/`), Windows drive-letter (`C:\...`), drive-relative (`\tmp\...`),
+ and UNC (`\\server\share\...`) paths without relying on `std::io::path`'s broken Windows `dirname`.
+
+ @param [in] p : "Path string to split"
+
+ @return "Borrowed slice of `p` naming its parent directory, or '.' when none is present"
+*>
+fn String path_dirname(String p)
+{
+	if (p.len == 0) return ".";
+
+	sz root_end = 0;
+	if (p.len >= 2 && p[0] == '\\' && p[1] == '\\' && (p.len == 2 || p[2] != '\\'))
+	{
+		// Preserve \\server\share as an indivisible UNC root.
+		sz idx = 2;
+		while (idx < p.len && !is_sep(p[idx])) idx++;
+		if (idx == p.len) return p;
+		while (idx < p.len && is_sep(p[idx])) idx++;
+		if (idx == p.len) return p;
+		while (idx < p.len && !is_sep(p[idx])) idx++;
+		root_end = idx;
+	}
+	else if (p.len >= 2 && is_ascii_alpha(p[0]) && p[1] == ':')
+	{
+		root_end = (p.len >= 3 && is_sep(p[2])) ? 3 : 2;
+	}
+	else if (is_sep(p[0]))
+	{
+		root_end = 1;
+	}
+
+	sz end = p.len;
+	while (end > root_end && is_sep(p[end - 1])) end--;
+	if (end == root_end) return root_end > 0 ? p[:root_end] : ".";
+
+	for (sz i = end - 1; i >= root_end; i--)
+	{
+		if (is_sep(p[i]))
+		{
+			while (i > root_end && is_sep(p[i - 1])) i--;
+			return p[:i];
+		}
+	}
+	return root_end > 0 ? p[:root_end] : ".";
+}
 
 <*
  Check whether string `s` contains an embedded NUL byte.

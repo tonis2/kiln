@@ -10,6 +10,7 @@ module kiln::glb;
 import gltf;
 import kiln::kmath;
 import kiln::mesh;
+import kiln::sandbox;
 import libc;
 import std::collections::list;
 import std::collections::map;
@@ -33,6 +34,8 @@ excuse
 	PATCH_IO_FAILED;
 
 const uint GLB_PATCH_MAGIC @local = 0x46546C67;      // "glTF"
+const uint GLB_PATCH_MOVEFILE_REPLACE_EXISTING @feat(WIN32) @local = 0x1;
+extern fn int glb_patch_move_file_ex_w(WString existing_file, WString new_file, uint flags) @cname("MoveFileExW") @feat(WIN32) @local;
 const uint GLB_PATCH_CHUNK_JSON @local = 0x4E4F534A; // "JSON"
 const uint GLB_PATCH_CHUNK_BIN @local = 0x004E4942;  // "BIN\0"
 
@@ -1133,12 +1136,10 @@ fn GlbPatchAnimsStats? patch_glb_animations(
 
 		@pool()
 		{
-			if (try dir = out_path.path_tdirname())
+			String dir = sandbox::path_dirname(out_path);
+			if (dir.len > 0 && dir != "." && !file::is_dir(dir))
 			{
-				if (dir.len > 0 && dir != "." && !file::is_dir(dir))
-				{
-					if (catch path::mkdir(dir, recursive: true)) return PATCH_IO_FAILED~;
-				}
+				if (catch path::mkdir(dir, recursive: true)) return PATCH_IO_FAILED~;
 			}
 			String tmp_path = string::tformat("%s.kiln_tmp", out_path);
 			File? handle = file::open(tmp_path, "wb");
@@ -1154,11 +1155,32 @@ fn GlbPatchAnimsStats? patch_glb_animations(
 				(void)file::delete(tmp_path);
 				return PATCH_IO_FAILED~;
 			}
-			if (libc::rename(tmp_path.zstr_tcopy(), out_path.zstr_tcopy()) != 0)
-			{
-				(void)file::delete(tmp_path);
-				return PATCH_IO_FAILED~;
-			}
+			$if env::WIN32:
+				WString? wsrc = tmp_path.to_temp_wstring();
+				WString? wdst = out_path.to_temp_wstring();
+				if (catch wsrc)
+				{
+					(void)file::delete(tmp_path);
+					return PATCH_IO_FAILED~;
+				}
+				if (catch wdst)
+				{
+					(void)file::delete(tmp_path);
+					return PATCH_IO_FAILED~;
+				}
+				// Windows libc::rename fails when destination exists; MoveFileExW replaces atomically.
+				if (!glb_patch_move_file_ex_w(wsrc, wdst, GLB_PATCH_MOVEFILE_REPLACE_EXISTING))
+				{
+					(void)file::delete(tmp_path);
+					return PATCH_IO_FAILED~;
+				}
+			$else
+				if (libc::rename(tmp_path.zstr_tcopy(), out_path.zstr_tcopy()) != 0)
+				{
+					(void)file::delete(tmp_path);
+					return PATCH_IO_FAILED~;
+				}
+			$endif
 		};
 		return stats;
 	$endif
