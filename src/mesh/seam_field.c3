@@ -962,6 +962,164 @@ fn SeamContactHit SceneContactField.nearest_other(
 	return res;
 }
 
+fn double seam_seg_seg_dist_sq(Vec3d p1, Vec3d q1, Vec3d p2, Vec3d q2) @local
+{
+	Vec3d d1 = q1 - p1;
+	Vec3d d2 = q2 - p2;
+	Vec3d r = p1 - p2;
+	double a = d1.dot(d1);
+	double e = d2.dot(d2);
+	double f = d2.dot(r);
+	const double EPS = 1e-12;
+	double s = 0.0;
+	double t = 0.0;
+
+	if (a <= EPS && e <= EPS) return r.dot(r);
+	if (a <= EPS)
+	{
+		t = math::clamp(f / e, 0.0, 1.0);
+	}
+	else
+	{
+		double c = d1.dot(r);
+		if (e <= EPS)
+		{
+			s = math::clamp(-c / a, 0.0, 1.0);
+		}
+		else
+		{
+			double b = d1.dot(d2);
+			double denom = a * e - b * b;
+			if (denom > EPS)
+			{
+				s = math::clamp((b * f - c * e) / denom, 0.0, 1.0);
+			}
+			t = (b * s + f) / e;
+			if (t < 0.0)
+			{
+				t = 0.0;
+				s = math::clamp(-c / a, 0.0, 1.0);
+			}
+			else if (t > 1.0)
+			{
+				t = 1.0;
+				s = math::clamp((b - c) / a, 0.0, 1.0);
+			}
+		}
+	}
+
+	Vec3d diff = (p1 + d1 * s) - (p2 + d2 * t);
+	return diff.dot(diff);
+}
+
+fn bool seam_tri_within_dist_sq(Vec3d a0, Vec3d a1, Vec3d a2, Vec3d na, SeamTri* tb, double max_d2) @local
+{
+	if (kmath::closest_point_tri(tb.p0, a0, a1, a2).dist_sq <= max_d2) return true;
+	if (kmath::closest_point_tri(tb.p1, a0, a1, a2).dist_sq <= max_d2) return true;
+	if (kmath::closest_point_tri(tb.p2, a0, a1, a2).dist_sq <= max_d2) return true;
+
+	if (kmath::closest_point_tri(a0, tb.p0, tb.p1, tb.p2).dist_sq <= max_d2) return true;
+	if (kmath::closest_point_tri(a1, tb.p0, tb.p1, tb.p2).dist_sq <= max_d2) return true;
+	if (kmath::closest_point_tri(a2, tb.p0, tb.p1, tb.p2).dist_sq <= max_d2) return true;
+
+	if (na.dot(na) > 0.5 && tb.face_n.dot(tb.face_n) > 0.5)
+	{
+		SeamTri ta = { .p0 = a0, .p1 = a1, .p2 = a2, .face_n = na };
+		Vec3d sa;
+		Vec3d sb;
+		if (tri_tri_intersect_segment(&ta, tb, &sa, &sb)) return true;
+	}
+
+	Vec3d[3] ea0 = { a0, a1, a2 };
+	Vec3d[3] ea1 = { a1, a2, a0 };
+	Vec3d[3] eb0 = { tb.p0, tb.p1, tb.p2 };
+	Vec3d[3] eb1 = { tb.p1, tb.p2, tb.p0 };
+	for (int i = 0; i < 3; i++)
+	{
+		for (int j = 0; j < 3; j++)
+		{
+			if (seam_seg_seg_dist_sq(ea0[i], ea1[i], eb0[j], eb1[j]) <= max_d2) return true;
+		}
+	}
+	return false;
+}
+
+<*
+ Test whether any other-mesh triangle matching `tag_filter` (and not `exclude_tag`) inside
+ `area` lies within `max_dist` of the polygon `poly_verts` (catching props resting on or
+ piercing strictly inside large unsubdivided faces).
+
+ @param [&in] self : "Built contact field"
+ @param [in] poly_verts : "World-space polygon vertices in loop order"
+ @param exclude_mesh_id : "Mesh id to skip (`-1` checks all meshes)"
+ @param tag_filter : "Tag pattern filter (empty or '*' matches all)"
+ @param max_dist : "Maximum proximity distance in meters (`>= 0`)"
+ @param exclude_tag : "Optional tag pattern to skip (for single-mesh multi-tag queries)"
+ @param area : "Spatial volume limiting candidate neighbor triangles"
+ @require self.built || self.tris.len() == 0 : "Build contact field before querying"
+
+ @return "True when at least one qualifying triangle lies within `max_dist` of the polygon"
+*>
+fn bool SceneContactField.has_other_near_polygon(
+	&self,
+	Vec3d[] poly_verts,
+	int exclude_mesh_id,
+	String tag_filter,
+	double max_dist,
+	String exclude_tag = "",
+	SeamArea area = {})
+{
+	if (poly_verts.len < 3 || self.nodes.len() == 0) return false;
+
+	double r = math::max(max_dist, 0.0);
+	double max_d2 = r * r;
+	Aabb3d pbb;
+	foreach (p : poly_verts) pbb.expand(p);
+	if (!self.nodes[0].box.overlaps_padded(pbb, r)) return false;
+
+	bool has_filter = tag_filter.len > 0 && tag_filter != "*";
+	bool has_excl_tag = exclude_tag.len > 0;
+	sz[SEAM_BVH_STACK_CAP] stack;
+	sz sp = 0;
+	stack[sp++] = 0;
+
+	while (sp > 0)
+	{
+		SeamBvhNode node = self.nodes[stack[--sp]];
+		if (!node.box.overlaps_padded(pbb, r)) continue;
+
+		if (node.left < 0)
+		{
+			for (sz i = 0; i < node.count; i++)
+			{
+				SeamTri* t = self.tris.get_ref(self.order[node.start + i]);
+				if (exclude_mesh_id >= 0 && t.mesh_id == exclude_mesh_id) continue;
+				if (has_excl_tag && seam_tag_matches(t.region, exclude_tag)) continue;
+				if (has_filter && !seam_tag_matches(t.region, tag_filter)) continue;
+				if (!t.box.overlaps_padded(pbb, r)) continue;
+				if (!area.overlaps_aabb(t.box, r)) continue;
+
+				Vec3d a0 = poly_verts[0];
+				for (sz k = 1; k + 1 < poly_verts.len; k++)
+				{
+					Vec3d a1 = poly_verts[k];
+					Vec3d a2 = poly_verts[k + 1];
+					Vec3d na = kmath::vec3d_safe_norm((a1 - a0).cross(a2 - a0));
+					if (seam_tri_within_dist_sq(a0, a1, a2, na, t, max_d2)) return true;
+				}
+			}
+			continue;
+		}
+
+		if (sp + 2 <= SEAM_BVH_STACK_CAP)
+		{
+			stack[sp++] = node.right;
+			stack[sp++] = node.left;
+		}
+	}
+	return false;
+}
+
 <* Default semantic tags identifying explicit ground or support surfaces for `nearest_ground`. *>
 const String SEAM_DEFAULT_GROUND_TAGS = "ground|cobble_ground|floor|terrain|road|street|plaza|soil|sand";
 

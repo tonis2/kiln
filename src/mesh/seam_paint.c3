@@ -427,40 +427,22 @@ fn bool face_is_near_seam(
 	SeamArea area,
 	double reach) @local
 {
+	if (loop.len < 3) return false;
 	Aabb3d fbb;
-	Vec3d cent = { 0, 0, 0 };
-	foreach (vi : loop)
+	Vec3d[16] stack_pts;
+	Vec3d[] poly_pts = loop.len <= stack_pts.len
+		? stack_pts[:loop.len]
+		: alloc::new_array(tmem, Vec3d, loop.len);
+	foreach (i, vi : loop)
 	{
 		Vec3d p = wverts[(sz)vi];
+		poly_pts[i] = p;
 		fbb.expand(p);
-		cent += p;
 	}
 	if (!area.overlaps_aabb(fbb, reach)) return false;
 	if (field == null || field.tris.len() == 0) return true;
 
-	double query_r = reach * 1.25;
-	cent /= (double)loop.len;
-	if (field.nearest_other(cent, exclude_mesh_id, other_tag, query_r, exclude_tag).hit) return true;
-
-	foreach (vi : loop)
-	{
-		if (field.nearest_other(wverts[(sz)vi], exclude_mesh_id, other_tag, query_r, exclude_tag).hit) return true;
-	}
-	for (sz k = 0; k < loop.len; k++)
-	{
-		Vec3d a = wverts[(sz)loop[k]];
-		Vec3d b = wverts[(sz)loop[(k + 1) % loop.len]];
-		Vec3d d = b - a;
-		double elen = math::sqrt(d.dot(d));
-		if (elen <= 1e-9) continue;
-		int samples = elen > reach * 1.5 ? 3 : 1;
-		for (int s = 1; s <= samples; s++)
-		{
-			double t = (double)s / (double)(samples + 1);
-			if (field.nearest_other(a + d * t, exclude_mesh_id, other_tag, query_r, exclude_tag).hit) return true;
-		}
-	}
-	return false;
+	return field.has_other_near_polygon(poly_pts, exclude_mesh_id, other_tag, reach * 1.25, exclude_tag, area);
 }
 
 <*

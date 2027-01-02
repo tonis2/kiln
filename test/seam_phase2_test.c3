@@ -350,7 +350,7 @@ fn void test_seam_conform_lint_allows_shallow_mound_and_catches_deep_embed()
 	String script =
 `
 ground = box(8.0, 0.4, 8.0) | move(0, -0.2, 0) | tag("ground")
-shallow_rock = box(0.8, 0.8, 0.8) | move(-0.6, 0.4, -0.6) | tag("rock")
+shallow_rock = box(0.8, 0.8, 0.8) | move(-1.5, 0.4, 0.0) | tag("rock")
 deep_box = box(0.8, 1.0, 0.8) | move(2.0, 0.2, 0.0) | tag("brick")
 apply_seams(
   area = all,
@@ -384,4 +384,66 @@ apply_seams(
 		}
 	}
 	test::eq(saw_deep_intersect, true);
+}
+
+fn void test_seam_subdivide_catches_prop_and_piercing_pole_inside_large_ground_quad()
+{
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`
+ground = box(12.0, 0.4, 12.0) | move(0, -0.2, 0) | tag("ground") | tint("#e0d6c2")
+quad_rock = box(0.6, 0.6, 0.6) | move(-2.5, 0.3, 1.5) | tag("rock")
+pole = box(0.16, 4.0, 0.16) | move(2.7, 0.0, -1.8) | tag("wood")
+apply_seams(
+  area = all,
+  rules = [
+    seam_conform(between=("ground", "rock"), reach=0.45, height=0.06, edge_len=0.25),
+    seam_blend(between=("ground", "rock|wood"), channel="r", reach=0.4, edge_len=0.22, blur=1),
+  ]
+)
+`;
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "eval failed: %s", res.error);
+
+	ScenePart* gp = ev.scene.find_part("ground")!!;
+	test::eq(gp.mesh.is_seam_conformed, true);
+	test::eq(gp.mesh.has_vmasks(), true);
+
+	double rock_max_y = -1.0;
+	float rock_max_m = 0.0f;
+	float pole_max_m = 0.0f;
+	sz rim_hits = 0;
+	for (sz vi = 0; vi < gp.mesh.verts.len(); vi++)
+	{
+		Vec3d v = gp.mesh.verts[vi];
+		float mk = gp.mesh.vmasks[vi].x;
+		if ((math::abs(v.x) > 5.95 || math::abs(v.z) > 5.95) && v.y > -0.05)
+		{
+			rim_hits++;
+			test::lt(mk, 0.001f);
+			test::lt(math::abs(v.y), 1e-4);
+		}
+		if (v.y > -0.05)
+		{
+			double dr = math::sqrt((v.x + 2.5) * (v.x + 2.5) + (v.z - 1.5) * (v.z - 1.5));
+			if (dr < 0.85)
+			{
+				if (v.y > rock_max_y) rock_max_y = v.y;
+				if (mk > rock_max_m) rock_max_m = mk;
+			}
+			double dp = math::sqrt((v.x - 2.7) * (v.x - 2.7) + (v.z + 1.8) * (v.z + 1.8));
+			if (dp < 0.6)
+			{
+				if (mk > pole_max_m) pole_max_m = mk;
+			}
+		}
+	}
+	assert(rim_hits >= 4, "expected ground slab perimeter verts (got %d)", rim_hits);
+	test::gt(rock_max_y, 0.015);
+	test::gt(rock_max_m, 0.35f);
+	test::gt(pole_max_m, 0.35f);
 }
