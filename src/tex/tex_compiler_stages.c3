@@ -334,6 +334,7 @@ fn void TexCompiler.relocate_ext_descriptors(&self, TexProgram* ext, ExtRelocBas
 			relocate_expr_ref(&el.normal_strength, b.code_base);
 			relocate_color_val(&el.emissive, b.code_base);
 			relocate_expr_ref(&el.emissive_strength, b.code_base);
+			relocate_expr_ref(&el.detail, b.code_base);
 			relocate_expr_ref(&el.mask, b.code_base);
 			if (el.pack_albedo_img >= 0) el.pack_albedo_img += b.img_base;
 			if (el.pack_normal_img >= 0) el.pack_normal_img += b.img_base;
@@ -346,6 +347,7 @@ fn void TexCompiler.merge_ext_program_metadata(&self, TexProgram* ext, uint dst_
 {
 	if (ext.is_procedural) self.prog.is_procedural = true;
 	if (ext.uses_thickness) self.prog.uses_thickness = true;
+	if (ext.uses_seams) self.prog.uses_seams = true;
 	if (ext.uses_detail_bump) self.prog.uses_detail_bump = true;
 	if (ext.uses_normal_strength) self.prog.uses_normal_strength = true;
 	if (ext.uses_normal_map) self.prog.uses_normal_map = true;
@@ -813,6 +815,17 @@ fn float? TexCompiler.compile_const_nonneg_float_arg(&self, lang::ExprId id, Str
 	if (!r.is_const || !math::is_finite(r.const_val) || r.const_val < 0.0f)
 	{
 		self.fail_fmt(self.ast.expr(id), "%s must be a constant finite number >= 0", what);
+		return TEX_COMPILE_ERROR~;
+	}
+	return r.const_val;
+}
+
+fn float? TexCompiler.compile_const_float_arg(&self, lang::ExprId id, String what)
+{
+	TexExprRef r = self.compile_scalar(id)!;
+	if (!r.is_const || !math::is_finite(r.const_val))
+	{
+		self.fail_fmt(self.ast.expr(id), "%s must be a constant finite number", what);
 		return TEX_COMPILE_ERROR~;
 	}
 	return r.const_val;
@@ -2902,10 +2915,29 @@ fn ExportLayerMaskSource? TexCompiler.parse_export_mask_source_arg(&self, lang::
 	}
 }
 
-fn bool parse_vcolor_mask_shorthand(String raw, ExportLayerMaskChannel* out_ch) @local
+fn bool parse_vcolor_mask_shorthand(String raw, ExportLayerMaskChannel* out_ch, String* out_attr) @local
 {
-	if (raw.len != 8 || raw[:7] != "vcolor.") return false;
-	switch (raw[7])
+	char ch;
+	if (raw.len == 8 && raw[:7] == "vcolor.")
+	{
+		*out_attr = "";
+		ch = raw[7];
+	}
+	else if (raw.len == 9 && raw[:8] == "vcolor0.")
+	{
+		*out_attr = "COLOR_0";
+		ch = raw[8];
+	}
+	else if (raw.len == 9 && raw[:8] == "vcolor1.")
+	{
+		*out_attr = "COLOR_1";
+		ch = raw[8];
+	}
+	else
+	{
+		return false;
+	}
+	switch (ch)
 	{
 		case 'r': case 'R': *out_ch = R; return true;
 		case 'g': case 'G': *out_ch = G; return true;
@@ -2952,6 +2984,7 @@ fn void? TexCompiler.compile_overlay_stage(&self, lang::Expr* e, lang::CallArg[]
 		.mask_channel = R,
 		.uv_scale = { 1.0f, 1.0f },
 		.mask_uv_scale = { 1.0f, 1.0f },
+		.detail_uv_scale = { 1.0f, 1.0f },
 		.pack_albedo_img = -1,
 		.pack_normal_img = -1,
 	};
@@ -2961,6 +2994,7 @@ fn void? TexCompiler.compile_overlay_stage(&self, lang::Expr* e, lang::CallArg[]
 		if (desc.mask_attribute.len > 0) desc.mask_attribute.free(self.prog.allocator);
 	}
 	bool explicit_mask_source = false;
+	bool explicit_detail_strength = false;
 
 	foreach (arg : args)
 	{
@@ -3006,6 +3040,25 @@ fn void? TexCompiler.compile_overlay_stage(&self, lang::Expr* e, lang::CallArg[]
 				desc.bump_distance = self.compile_const_nonneg_float_arg(arg.value, "overlay(bump_distance=...)")!;
 			case "bump_strength":
 				desc.bump_strength = self.compile_const_nonneg_float_arg(arg.value, "overlay(bump_strength=...)")!;
+			case "height_blend":
+				float hb = self.compile_const_nonneg_float_arg(arg.value, "overlay(height_blend=...)")!;
+				desc.height_blend = math::clamp(hb, 0.0f, 1.0f);
+			case "height_offset":
+				desc.height_offset = self.compile_const_float_arg(arg.value, "overlay(height_offset=...)")!;
+			case "detail":
+				desc.detail = self.compile_scalar(arg.value)!;
+			case "detail_strength":
+				float ds = self.compile_const_nonneg_float_arg(arg.value, "overlay(detail_strength=...)")!;
+				desc.detail_strength = math::clamp(ds, 0.0f, 1.0f);
+				explicit_detail_strength = true;
+			case "detail_scale":
+			case "detail_uv_scale":
+				desc.detail_uv_scale = self.compile_const_vec2_arg(arg.value, "overlay(detail_uv_scale=...)", allow_scalar: true, reject_zero: true)!;
+				desc.has_detail_uv_transform = true;
+			case "detail_offset":
+			case "detail_uv_offset":
+				desc.detail_uv_offset = self.compile_const_vec2_arg(arg.value, "overlay(detail_uv_offset=...)", allow_scalar: false, reject_zero: false)!;
+				desc.has_detail_uv_transform = true;
 			case "emissive":
 				desc.emissive = self.compile_color(arg.value)!;
 			case "emissive_strength":
@@ -3013,11 +3066,17 @@ fn void? TexCompiler.compile_overlay_stage(&self, lang::Expr* e, lang::CallArg[]
 			case "mask":
 				String mask_str;
 				ExportLayerMaskChannel vcol_ch;
+				String vcol_attr;
 				if (self.try_resolve_string_arg(arg.value, &mask_str)
-					&& parse_vcolor_mask_shorthand(mask_str, &vcol_ch))
+					&& parse_vcolor_mask_shorthand(mask_str, &vcol_ch, &vcol_attr))
 				{
 					desc.mask_source = VERTEX_COLOR;
 					desc.mask_channel = vcol_ch;
+					if (vcol_attr.len > 0)
+					{
+						if (desc.mask_attribute.len > 0) desc.mask_attribute.free(self.prog.allocator);
+						desc.mask_attribute = vcol_attr.copy(self.prog.allocator);
+					}
 					explicit_mask_source = true;
 				}
 				else
@@ -3095,6 +3154,7 @@ fn void? TexCompiler.compile_overlay_stage(&self, lang::Expr* e, lang::CallArg[]
 		}
 	}
 
+	if (desc.detail.valid && !explicit_detail_strength) desc.detail_strength = 0.5f;
 	if (desc.has_pack && desc.normal_flip_y) desc.pack_normal_passthrough = false;
 	self.prog.export_layers.push(desc);
 }

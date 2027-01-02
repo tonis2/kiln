@@ -89,6 +89,7 @@ enum PreviewChannel : char
 	TRANSMISSION,
 	THICKNESS,
 	WEIGHTS,
+	VCOLOR,
 }
 
 <* Number of anatomical height bands reported by reference silhouette comparison. *>
@@ -238,6 +239,7 @@ struct RenderGeometry @private
 	List {Vec4f} tri_tints; // lazily initialized only when a non-white tint is appended
 	List {Vec4f} colors;    // lazily initialized only when a TINT-mode TriMesh supplies vertex colors
 	bool weight_colors;     // true when rendering `--channel weights`
+	bool vcolor_debug;      // true when rendering `--channel vcolor` / `mask`
 	List {SkinPaletteEntry} skin_palettes;
 	HashMap {String, sz} skin_palette_map;
 	List {RenderBoneSeg} bone_segs;
@@ -400,6 +402,10 @@ fn PreviewChannel? parse_channel(String name) => @pool()
 		case "weights":
 		case "skin":
 			return WEIGHTS;
+		case "vcolor":
+		case "vcolors":
+		case "mask":
+			return VCOLOR;
 		default:
 			return RENDER_INVALID_CHANNEL~;
 	}
@@ -791,14 +797,18 @@ fn void append_trimesh_geometry(
 	}
 
 	bool has_vcolors = tri.color_mode == TINT && tri.colors.len() == tri.positions.len() && tri.colors.len() > 0;
-	bool track_vcolors = geom.weight_colors || has_vcolors || geom.colors.is_initialized();
+	bool has_any_vcolors = tri.colors.len() == tri.positions.len() && tri.colors.len() > 0;
+	bool has_vmasks = tri.masks.len() == tri.positions.len() && tri.masks.len() > 0;
+	bool track_vcolors = geom.weight_colors || geom.vcolor_debug || has_vcolors || geom.colors.is_initialized();
 	if (track_vcolors)
 	{
 		if (!geom.colors.is_initialized())
 		{
 			geom.colors.init(geom.allocator, (sz)base_vert + tri.positions.len());
 		}
-		Vec4f fill = geom.weight_colors ? (Vec4f){ 0.45f, 0.45f, 0.45f, 1.0f } : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f };
+		Vec4f fill = geom.weight_colors
+			? (Vec4f){ 0.45f, 0.45f, 0.45f, 1.0f }
+			: (geom.vcolor_debug ? (Vec4f){ 0.12f, 0.12f, 0.14f, 1.0f } : (Vec4f){ 1.0f, 1.0f, 1.0f, 1.0f });
 		while (geom.colors.len() < (sz)base_vert)
 		{
 			geom.colors.push(fill);
@@ -868,6 +878,19 @@ fn void append_trimesh_geometry(
 			if (geom.weight_colors)
 			{
 				geom.colors.push(has_skin ? skin_influence_color(tri.skin[i]) : (Vec4f){ 0.45f, 0.45f, 0.45f, 1.0f });
+			}
+			else if (geom.vcolor_debug)
+			{
+				Vec4f dbg = (Vec4f){ 0.12f, 0.12f, 0.14f, 1.0f };
+				if (has_vmasks && tri.color_mode == TINT)
+				{
+					dbg = tri.masks[i];
+				}
+				else if (has_any_vcolors)
+				{
+					dbg = tri.colors[i];
+				}
+				geom.colors.push(dbg);
 			}
 			else
 			{
@@ -1355,11 +1378,13 @@ fn RenderGeometry? build_render_geometry(
 	Allocator allocator,
 	AnimClip* clip = null,
 	float anim_t = 0.0f,
-	bool weight_colors = false) @private
+	bool weight_colors = false,
+	bool vcolor_debug = false) @private
 {
 	RenderGeometry geom;
 	geom.init(allocator);
 	geom.weight_colors = weight_colors;
+	geom.vcolor_debug = vcolor_debug;
 	defer catch geom.free();
 	build_scene_skin_palettes(&geom, scene, clip, anim_t);
 
@@ -3415,6 +3440,15 @@ fn Vec3f shade_fragment(
 				math::clamp(tint.y * lit, 0.0f, 1.0f),
 				math::clamp(tint.z * lit, 0.0f, 1.0f),
 			};
+
+		case VCOLOR:
+			Vec3f key_dir = kmath::vec3f_safe_norm({ 0.42f, 0.78f, 0.46f });
+			float lit = 0.45f + 0.55f * math::max(normal.dot(key_dir), 0.0f);
+			return {
+				math::clamp(tint.x * lit, 0.0f, 1.0f),
+				math::clamp(tint.y * lit, 0.0f, 1.0f),
+				math::clamp(tint.z * lit, 0.0f, 1.0f),
+			};
 	}
 }
 
@@ -4931,7 +4965,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 					: (dur * (float)fi) / (float)(frames - 1u);
 			}
 			frame_times[fi] = t_f;
-			frame_geoms[fi] = build_render_geometry(scene, opts.baked, opts.part_name, mem, clip, t_f, opts.channel == WEIGHTS)!;
+			frame_geoms[fi] = build_render_geometry(scene, opts.baked, opts.part_name, mem, clip, t_f, opts.channel == WEIGHTS, opts.channel == VCOLOR)!;
 			built_frames++;
 			union_bounds.merge(frame_geoms[fi].bounds);
 		}
@@ -4990,7 +5024,7 @@ fn Image? render_scene_image(Scene* scene, PreviewOptions opts = {}, Allocator a
 		bool eval_anim = (opts.has_anim_time || opts.anim_clip.len > 0) && clip != null;
 		float eval_t = eval_anim ? (float)opts.anim_time : 0.0f;
 		RenderGeometry geom = build_render_geometry(
-			scene, opts.baked, opts.part_name, mem, eval_anim ? clip : null, eval_t, opts.channel == WEIGHTS)!;
+			scene, opts.baked, opts.part_name, mem, eval_anim ? clip : null, eval_t, opts.channel == WEIGHTS, opts.channel == VCOLOR)!;
 		defer geom.free();
 
 		sample_frame_materials(

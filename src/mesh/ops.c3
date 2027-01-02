@@ -79,6 +79,7 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 
 	bool has_uv = m.uvs.len() == m.face_verts.len() && m.uvs.len() > 0;
 	bool has_vcolor = m.has_vcolors();
+	bool has_vmask = m.has_vmasks();
 	bool has_skin = m.has_skin();
 	if (has_skin) out.set_skin_skeleton(m.skin_skeleton);
 	int[] vmap = alloc::new_array(allocator, int, m.verts.len());
@@ -99,6 +100,7 @@ fn PolyMesh clone_without_plane_faces(PolyMesh* m, Axis axis, double eps, Alloca
 				Vec3d p = axis_snap_zero(m.verts[(sz)old_vi], axis, eps);
 				mapped = (int)out.add_vert(p);
 				if (has_vcolor) out.vcolors.push(m.vcolors[(sz)old_vi]);
+				if (has_vmask) out.vmasks.push(m.vmasks[(sz)old_vi]);
 				if (has_skin) out.skin.push(m.skin[(sz)old_vi]);
 				vmap[old_vi] = mapped;
 			}
@@ -154,6 +156,10 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @private
 	bool copy_src_vcolor;
 	prepare_append_vcolors(dst, src, &emit_vcolor, &copy_src_vcolor);
 
+	bool emit_vmask;
+	bool copy_src_vmask;
+	prepare_append_vmasks(dst, src, &emit_vmask, &copy_src_vmask);
+
 	bool dst_was_empty = dst.verts.len() == 0;
 	bool keep_skin = false;
 	if (dst_was_empty)
@@ -196,6 +202,19 @@ fn void append_transformed(PolyMesh* dst, PolyMesh* src, Mat4d xform) @private
 		{
 			Vec4f fill = dst.vcolor_mode.neutral();
 			for (sz i = 0; i < src.verts.len(); i++) dst.vcolors.push(fill);
+		}
+	}
+	if (emit_vmask)
+	{
+		dst.vmasks.reserve(src.verts.len());
+		if (copy_src_vmask)
+		{
+			dst.vmasks.push_all(src.vmasks.array_view());
+		}
+		else
+		{
+			Vec4f fill = { 0.0f, 0.0f, 0.0f, 1.0f };
+			for (sz i = 0; i < src.verts.len(); i++) dst.vmasks.push(fill);
 		}
 	}
 

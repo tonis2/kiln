@@ -86,7 +86,7 @@ fn VoxelRemeshOptions default_voxel_remesh_options() => DEFAULT_VOXEL_REMESH_OPT
 
 const sz REMESH_BVH_STACK_CAP @local = 256;
 
-struct RemeshDipole @local
+struct RemeshDipole @private
 {
 	Vec3d center;
 	Vec3d area_normal;
@@ -108,7 +108,7 @@ struct RemeshFieldData @local
 	bool mirror_x;
 }
 
-fn RemeshDipole[] remesh_build_dipoles(TriBvh* bvh) @local
+fn RemeshDipole[] remesh_build_dipoles(TriBvh* bvh) @private
 {
 	sz n_nodes = bvh.nodes.len;
 	RemeshDipole[] dipoles = alloc::new_array(tmem, RemeshDipole, n_nodes);
@@ -288,7 +288,7 @@ fn int remesh_ray_net_crossings(Vec3d orig, Vec3d dir, TriBvh* bvh) @local
 	return net;
 }
 
-fn bool remesh_point_is_inside(Vec3d q, TriBvh* bvh, RemeshDipole[] dipoles) @local
+fn bool remesh_point_is_inside(Vec3d q, TriBvh* bvh, RemeshDipole[] dipoles) @private
 {
 	Vec3d[3] dirs = {
 		{  0.8191520442889918,  0.4321174819201431,  0.3771933910421872 },
@@ -368,25 +368,30 @@ fn RemeshExposedHit? remesh_nearest_exposed_tri(
 	return best;
 }
 
-fn double remesh_eval_sdf(RemeshFieldData* data, Vec3d pt) @local
+fn double remesh_eval_sdf_raw(TriBvh* bvh, RemeshDipole[] dipoles, Vec3d q) @private
 {
-	Vec3d q = data.mirror_x ? (Vec3d){ math::abs(pt.x), pt.y, pt.z } : pt;
 	double d2 = double::max;
-	if (try hit = tri_bvh_nearest(&data.bvh, q)) d2 = hit.closest.dist_sq;
+	if (try hit = tri_bvh_nearest(bvh, q)) d2 = hit.closest.dist_sq;
 	if (d2 <= 1e-20) return 0.0;
 	double u = math::sqrt(d2);
 
 	if (u > 1e-7)
 	{
-		return remesh_point_is_inside(q, &data.bvh, data.dipoles) ? -u : u;
+		return remesh_point_is_inside(q, bvh, dipoles) ? -u : u;
 	}
 
-	double w = remesh_winding_number(q, &data.bvh, data.dipoles, 2.2);
+	double w = remesh_winding_number(q, bvh, dipoles, 2.2);
 	if (w > 0.35 && w < 0.65)
 	{
-		w = remesh_winding_number(q, &data.bvh, data.dipoles, 1e6);
+		w = remesh_winding_number(q, bvh, dipoles, 1e6);
 	}
 	return w >= 0.5 ? -u : u;
+}
+
+fn double remesh_eval_sdf(RemeshFieldData* data, Vec3d pt) @local
+{
+	Vec3d q = data.mirror_x ? (Vec3d){ math::abs(pt.x), pt.y, pt.z } : pt;
+	return remesh_eval_sdf_raw(&data.bvh, data.dipoles, q);
 }
 
 fn Vec3d? remesh_target_point_for(RemeshFieldData* data, Vec3d p, Vec3d mesh_n) @local

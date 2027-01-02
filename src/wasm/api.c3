@@ -712,7 +712,7 @@ fn int eval_preview_impl(
  @param width : "Output width in pixels (`0` defaults to `512`)"
  @param height : "Output height in pixels (`0` defaults to `512`)"
  @param view_ord : "`PreviewView` ordinal (`0=QUAD` .. `8=STRIP`)"
- @param channel_ord : "`PreviewChannel` ordinal (`0=SHADED` .. `14=WEIGHTS`)"
+ @param channel_ord : "`PreviewChannel` ordinal (`0=SHADED` .. `15=VCOLOR`)"
  @param bake_res : "Bake resolution in texels (`0` defaults to `512` when `BAKE` is set)"
  @param flags : "Bitmask of `KilnWasmFlags`"
 
@@ -739,7 +739,7 @@ fn int kiln_eval_preview_png(
  @param width : "Output width in pixels (`0` defaults to `512`)"
  @param height : "Output height in pixels (`0` defaults to `512`)"
  @param view_ord : "`PreviewView` ordinal (`0=QUAD` .. `8=STRIP`)"
- @param channel_ord : "`PreviewChannel` ordinal (`0=SHADED` .. `14=WEIGHTS`)"
+ @param channel_ord : "`PreviewChannel` ordinal (`0=SHADED` .. `15=VCOLOR`)"
  @param bake_res : "Bake resolution in texels (`0` defaults to `512` when `BAKE` is set)"
  @param flags : "Bitmask of `KilnWasmFlags`"
 

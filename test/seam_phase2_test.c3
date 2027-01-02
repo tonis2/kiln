@@ -1,0 +1,277 @@
+module kiln::seam_phase2_test @test;
+
+import std::collections::list;
+import std::collections::map;
+import std::math;
+import kiln::kmath;
+import kiln::lang;
+import kiln::mesh;
+
+fn void test_seam_drift_box_on_ground_watertight_and_lee_asymmetry() => @pool()
+{
+	PolyMesh ground = mesh::prim_box(8.0, 0.4, 8.0, mem)!!;
+	defer ground.free();
+	mesh::op_move(&ground, 0.0, -0.2, 0.0);
+	ground.set_region_tag("ground");
+
+	PolyMesh pillar = mesh::prim_box(1.0, 2.0, 1.0, mem)!!;
+	defer pillar.free();
+	mesh::op_move(&pillar, 0.0, 0.9, 0.0); // slight embed gives clean intersection contour at y = 0
+	pillar.set_region_tag("stone");
+
+	SceneContactField field;
+	field.init(mem);
+	defer field.free();
+	(void)field.add_polymesh(&ground, kmath::mat4d_identity());
+	(void)field.add_polymesh(&pillar, kmath::mat4d_identity());
+	field.build();
+
+	SeamRule rule = mesh::default_seam_drift_rule();
+	rule.target_tag = "stone";
+	rule.other_tag = "ground";
+	rule.reach = 0.35;
+	rule.height = 0.14;
+	rule.lee = 1.8;
+	rule.windward = 0.4;
+	rule.noise_amp = 0.0;
+	rule.edge_len = 0.12;
+	SeamApplyOpts opts = {
+		.area = { .kind = ALL },
+		.wind = { 1.0, 0.0, 0.0 },
+		.rules = (&rule)[0:1],
+	};
+
+	PolyMesh drift = mesh::build_seam_drift_mesh(&field, opts, rule, mem);
+	defer drift.free();
+
+	assert(!drift.is_empty(), "drift mesh should be generated around pillar base");
+	assert(drift.is_seam_deposit, "drift mesh must be marked is_seam_deposit");
+	assert(drift.has_uvs(), "drift mesh must have world-scale UVs");
+
+	Aabb3d bb = drift.aabb();
+	double lee_ext = bb.max.x - 0.5;
+	double wind_ext = -0.5 - bb.min.x;
+	assert(lee_ext > wind_ext * 2.0, "lee (+X) drift must extend much farther than windward (-X)");
+
+	HashMap {ulong, int} edge_counts;
+	edge_counts.tinit(drift.faces.len() * 2 + 16);
+	foreach (f : drift.faces)
+	{
+		for (sz k = 0; k < f.count; k++)
+		{
+			uint a = drift.face_verts[f.start + k];
+			uint b = drift.face_verts[f.start + (k + 1) % f.count];
+			ulong key = a < b ? (((ulong)a << 32) | (ulong)b) : (((ulong)b << 32) | (ulong)a);
+			edge_counts[key] = (edge_counts[key] ?? 0) + 1;
+		}
+	}
+	edge_counts.@each_entry(; entry)
+	{
+		assert(entry.value == 2, "drift mesh must be watertight 2-manifold");
+	};
+}
+
+fn void test_seam_cap_ledge_and_overhang_shelter()
+{
+	PolyMesh block = mesh::prim_box(2.0, 1.0, 2.0, mem)!!;
+	defer block.free();
+	mesh::op_move(&block, 0.0, 0.5, 0.0);
+	block.set_region_tag("stone");
+
+	PolyMesh overhang = mesh::prim_box(1.5, 0.2, 2.5, mem)!!;
+	defer overhang.free();
+	mesh::op_move(&overhang, -0.8, 1.35, 0.0); // shadows left half (-X) closely
+	overhang.set_region_tag("roof");
+
+	SceneContactField field;
+	field.init(mem);
+	defer field.free();
+	(void)field.add_polymesh(&block, kmath::mat4d_identity());
+	(void)field.add_polymesh(&overhang, kmath::mat4d_identity());
+	field.build();
+
+	SeamRule rule = mesh::default_seam_cap_rule();
+	rule.target_tag = "stone";
+	rule.min_up = 0.55;
+	rule.shelter = 0.0;
+	rule.foot = 0.0;
+	rule.thick = 0.04;
+	rule.clump = 0.20;
+	rule.fray = 0.15;
+	rule.threshold = 0.45;
+	rule.tuck = 0.004;
+	SeamApplyOpts opts = {
+		.area = { .kind = ALL },
+		.rules = (&rule)[0:1],
+	};
+
+	PolyMesh cap = mesh::build_seam_cap_mesh(&field, opts, rule, mem);
+	defer cap.free();
+
+	assert(!cap.is_empty(), "exposed stone ledge should generate a cap mesh");
+	assert(cap.is_seam_deposit, "cap mesh must be marked is_seam_deposit");
+	assert(cap.has_uvs(), "cap mesh must have world-scale UVs");
+
+	Aabb3d bb = cap.aabb();
+	assert(bb.max.y > 1.01, "cap interior must dome above the stone top y=1.0");
+	assert(bb.min.y < 1.0 && bb.min.y > 0.98, "cap outer rim must tuck slightly below y=1.0");
+}
+
+fn void test_seam_conform_ground_pullup_scour_and_tail()
+{
+	PolyMesh ground = mesh::prim_box(6.0, 0.4, 6.0, mem)!!;
+	defer ground.free();
+	mesh::op_move(&ground, 0.0, -0.2, 0.0);
+	ground.set_region_tag("ground");
+
+	PolyMesh pillar = mesh::prim_box(1.0, 2.0, 1.0, mem)!!;
+	defer pillar.free();
+	mesh::op_move(&pillar, 0.0, 1.0, 0.0);
+	pillar.set_region_tag("stone");
+
+	SceneContactField field;
+	field.init(mem);
+	defer field.free();
+	int gid = field.add_polymesh(&ground, kmath::mat4d_identity());
+	(void)field.add_polymesh(&pillar, kmath::mat4d_identity());
+	field.build();
+
+	SeamRule rule = mesh::default_seam_conform_rule();
+	rule.target_tag = "ground";
+	rule.other_tag = "stone";
+	rule.reach = 0.6;
+	rule.height = 0.10;
+	rule.scour = 0.8;
+	rule.tail = 1.6;
+	rule.noise_amp = 0.0;
+	rule.edge_len = 0.25;
+	rule.blur = 0;
+	SeamApplyOpts opts = {
+		.area = { .kind = ALL },
+		.wind = { 1.0, 0.0, 0.0 },
+		.rules = (&rule)[0:1],
+	};
+
+	SeamApplyStats stats;
+	mesh::op_seam_conform_mesh(&ground, kmath::mat4d_identity(), &field, gid, opts, rule, &stats);
+	assert(stats.verts_conformed > 0, "ground vertices near pillar must conform");
+
+	double max_lee_y = -1.0;
+	double max_wind_y = -1.0;
+	double min_bot_y = 0.0;
+	foreach (v : ground.verts)
+	{
+		if (v.y < -0.35) min_bot_y = math::min(min_bot_y, v.y);
+		if (v.y < -0.2) continue;
+		if (v.x > 0.65 && v.x < 1.25 && math::abs(v.z) < 0.4)
+		{
+			if (v.y > max_lee_y) max_lee_y = v.y;
+		}
+		if (v.x < -0.65 && v.x > -1.25 && math::abs(v.z) < 0.4)
+		{
+			if (v.y > max_wind_y) max_wind_y = v.y;
+		}
+	}
+	assert(max_lee_y > max_wind_y + 0.01, "lee tail (+X) should rise higher than windward scour (-X)");
+	test::eq_approx(min_bot_y, -0.4, delta: 1e-6);
+}
+
+fn void test_seam_dsl_drift_cap_conform_and_instances()
+{
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`
+material sand = pbr("#d4b483", rough=0.92)
+material moss = pbr("#4d6b2b", rough=0.95)
+
+ground = box(8, 0.4, 8) | move(0, -0.2, 0) | tag("ground")
+_pillar_proto = box(0.8, 1.6, 0.8) | move(0, 0.72, 0) | tag("stone")
+pillars = instances(_pillar_proto, [(-1.5, 0, 0), (1.5, 0, 0)])
+
+apply_seams(
+  area = all,
+  wind = (1, 0, 0),
+  rules = [
+    seam_conform(between=("ground", "stone"), reach=0.5, height=0.06, scour=0.3, edge_len=0.35),
+    seam_drift(between=("stone", "ground"), reach=0.30, height=0.10, edge_len=0.15, material=sand, name="sand_drifts"),
+    seam_cap(on="stone", min_up=0.6, thick=0.03, clump=0.2, threshold=0.35, material=moss, name="moss_caps"),
+  ]
+)
+
+blk_g = box(3, 0.2, 3) | move(0, -0.1, 0) | tag("ground")
+blk_w = box(0.8, 1.2, 0.8) | move(0, 0.5, 0) | tag("brick")
+dressed_grp = group(g=blk_g, w=blk_w)
+  | apply_seams(
+      area = all,
+      rules = [seam_drift(between=("brick", "ground"), reach=0.25, height=0.09, edge_len=0.15, material=sand, name="grp_drift")]
+    )
+`;
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "eval failed: %s", res.error);
+
+	ScenePart* drifts = ev.scene.find_part("sand_drifts")!!;
+	assert(!drifts.mesh.is_empty() && drifts.mesh.is_seam_deposit, "scene sand_drifts part must exist");
+	MatId sand_id = ev.scene.find_material("sand")!!;
+	assert(drifts.mesh.faces[0].material == sand_id, "sand_drifts must use sand material");
+
+	ScenePart* caps = ev.scene.find_part("moss_caps")!!;
+	assert(!caps.mesh.is_empty() && caps.mesh.is_seam_deposit, "scene moss_caps part must exist");
+	MatId moss_id = ev.scene.find_material("moss")!!;
+	assert(caps.mesh.faces[0].material == moss_id, "moss_caps must use moss material");
+
+	SceneNamedGroup* ng = ev.scene.find_group("dressed_grp")!!;
+	bool found_grp_drift = false;
+	foreach (&c : ng.group.children)
+	{
+		if (c.name == "grp_drift" && c.kind == MESH && !c.mesh.is_empty() && c.mesh.is_seam_deposit)
+		{
+			found_grp_drift = true;
+		}
+	}
+	assert(found_grp_drift, "piped group must contain generated grp_drift child");
+}
+
+fn void test_seam_deposit_lint_no_false_zfight_or_intersect()
+{
+	Evaluator ev;
+	ev.init(mem);
+	defer ev.free();
+
+	String script =
+`
+material sand = pbr("#d4b483", rough=0.92)
+material moss = pbr("#4d6b2b", rough=0.95)
+
+ground = box(6, 0.4, 6) | move(0, -0.2, 0) | tag("ground")
+wall = box(2.0, 1.5, 0.6) | move(0, 0.75, 0) | tag("stone")
+
+apply_seams(
+  area = all,
+  rules = [
+    seam_drift(between=("stone", "ground"), reach=0.30, height=0.10, edge_len=0.15, material=sand, name="wall_drift"),
+    seam_cap(on="stone", min_up=0.6, thick=0.03, clump=0.2, threshold=0.3, material=moss, name="wall_cap"),
+  ]
+)
+`;
+	EvalResult res = ev.eval(script);
+	defer res.free();
+	assert(res.ok, "eval failed: %s", res.error);
+
+	SceneLintReport rep = mesh::lint_scene(&ev.scene, {}, mem);
+	defer rep.free();
+
+	foreach (&iss : rep.issues)
+	{
+		bool touches_deposit = iss.part == "wall_drift" || iss.other_part == "wall_drift"
+			|| iss.part == "wall_cap" || iss.other_part == "wall_cap";
+		if (!touches_deposit) continue;
+		assert(iss.code != "z_fighting", "deposit must not trigger z_fighting lint");
+		assert(iss.code != "intersecting", "deposit must not trigger intersecting lint");
+		assert(iss.code != "floating", "deposit must not trigger floating lint");
+		assert(iss.code != "non_watertight", "deposit must not trigger non_watertight lint");
+	}
+}

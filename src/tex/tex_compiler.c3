@@ -1197,6 +1197,7 @@ fn bool is_shader_builtin_scalar_ident(String name) @private
 		case "nx": case "ny": case "nz":
 		case "bent_nx": case "bent_ny": case "bent_nz":
 		case "ao": case "contact_ao": case "thickness":
+		case "seam_dist": case "seam_dot": case "ground_dist": case "sky_exposure":
 		case "edge_wear": case "wear":
 		case "cavity": case "curvature": case "curv":
 		case "u": case "v":

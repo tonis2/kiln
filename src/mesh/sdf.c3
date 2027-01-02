@@ -208,7 +208,7 @@ fn double sdf_smax(double a, double b, double k) @local @inline
 }
 
 // Analytic inverse of an affine 4x4 column-major matrix (bottom row `[0, 0, 0, 1]`).
-fn Mat4d mat4d_invert_affine(Mat4d fwd) @local
+fn Mat4d mat4d_invert_affine(Mat4d fwd) @private
 {
 	double a = fwd.m[0];
 	double b = fwd.m[4];

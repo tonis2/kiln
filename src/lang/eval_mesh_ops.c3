@@ -3430,8 +3430,10 @@ fn mesh::VColorSource? EvalCtx.parse_vcolor_source_arg(&self, Program* prog, Exp
 		case "ao":       return mesh::VColorSource.AO;
 		case "constant": return mesh::VColorSource.CONSTANT;
 		case "image":    return mesh::VColorSource.IMAGE;
+		case "contact":  return mesh::VColorSource.CONTACT;
+		case "sky":      return mesh::VColorSource.SKY;
 		default:
-			self.set_error(line, col, "paint_vcolor() by must be one of: slope, height, curve, noise, tag, ao, constant, image");
+			self.set_error(line, col, "paint_vcolor() by must be one of: slope, height, curve, noise, tag, ao, constant, image, contact, sky");
 			return EVAL_ERROR~;
 	}
 }
@@ -3497,6 +3499,7 @@ fn void apply_paint_vcolor_to_group(
 	SceneGroup* grp,
 	Mat4d parent_xform,
 	mesh::PaintVColorOpts opts,
+	HashMap {usz, int}* mesh_ids,
 	bool has_tag,
 	String tag_str,
 	bool has_faces,
@@ -3509,25 +3512,31 @@ fn void apply_paint_vcolor_to_group(
 		switch (c.kind)
 		{
 			case MESH:
+				mesh::PaintVColorOpts mesh_opts = opts;
+				if (mesh_ids != null)
+				{
+					if (try id = (*mesh_ids)[(usz)&c.mesh]) mesh_opts.contact_exclude_mesh_id = id;
+				}
 				if (!has_xform)
 				{
-					apply_paint_vcolor_to_mesh(&c.mesh, opts, has_tag, tag_str, has_faces, faces_sel);
+					apply_paint_vcolor_to_mesh(&c.mesh, mesh_opts, has_tag, tag_str, has_faces, faces_sel);
 				}
 				else
 				{
-					// Sample height/slope/curve/noise in assembled group space without mutating local verts.
+					// Sample height/slope/curve/noise/contact in assembled group space without mutating local verts.
 					PolyMesh tmp = c.mesh.clone(mem);
 					defer tmp.free();
 					tmp.transform(cur_xform);
-					apply_paint_vcolor_to_mesh(&tmp, opts, has_tag, tag_str, has_faces, faces_sel);
+					apply_paint_vcolor_to_mesh(&tmp, mesh_opts, has_tag, tag_str, has_faces, faces_sel);
 					c.mesh.vcolors.clear();
 					c.mesh.vcolors.reserve(tmp.vcolors.len());
 					c.mesh.vcolors.push_all(tmp.vcolors.array_view());
+					c.mesh.vcolor_mode = tmp.vcolor_mode;
 				}
 			case GROUP:
 				if (c.group != null)
 				{
-					apply_paint_vcolor_to_group(c.group, cur_xform, opts, has_tag, tag_str, has_faces, faces_sel);
+					apply_paint_vcolor_to_group(c.group, cur_xform, opts, mesh_ids, has_tag, tag_str, has_faces, faces_sel);
 				}
 			case INSTANCES:
 			case LIGHT:
@@ -3565,7 +3574,15 @@ fn Value? EvalCtx.eval_op_paint_vcolor(&self, Program* prog, Expr e, Value* targ
 		.value = 1.0f,
 		.color = { 1.0f, 1.0f, 1.0f, 1.0f },
 		.img_uv_rect = { 0.0, 0.0, 1.0, 1.0 },
+		.contact_exclude_mesh_id = -1,
+		.lee = 1.0,
+		.windward = 1.0,
+		.overhang = 1.0,
+		.sky_rays = mesh::SEAM_DEFAULT_SKY_RAYS,
 	};
+	Value contact_target;
+	bool has_contact_target = false;
+	defer if (has_contact_target) contact_target.free();
 	String img_path = "";
 	sz img_line = e.line;
 	sz img_col = e.col;
@@ -3690,6 +3707,32 @@ fn Value? EvalCtx.eval_op_paint_vcolor(&self, Program* prog, Expr e, Value* targ
 					self.expect_num(v.elems.get_ref(3), arg.line, arg.col, "paint_vcolor bounds.max_z")!,
 				};
 				opts.has_img_bounds = true;
+			case "target":
+				if (has_contact_target) contact_target.free();
+				contact_target = v;
+				v = {};
+				has_contact_target = true;
+			case "other_tag":
+				if (v.kind != STRING)
+				{
+					self.set_error(arg.line, arg.col, "paint_vcolor() other_tag must be a string");
+					return EVAL_ERROR~;
+				}
+				opts.contact_tag = v.str.tcopy();
+			case "reach":
+				opts.reach = self.expect_num(&v, arg.line, arg.col, "paint_vcolor reach")!;
+			case "climb":
+				opts.climb = self.expect_num(&v, arg.line, arg.col, "paint_vcolor climb")!;
+			case "wind":
+				opts.wind = self.expect_vec3(&v, arg.line, arg.col, "paint_vcolor wind")!;
+			case "lee":
+				opts.lee = self.expect_num(&v, arg.line, arg.col, "paint_vcolor lee")!;
+			case "windward":
+				opts.windward = self.expect_num(&v, arg.line, arg.col, "paint_vcolor windward")!;
+			case "overhang":
+				opts.overhang = self.expect_num(&v, arg.line, arg.col, "paint_vcolor overhang")!;
+			case "sky_rays":
+				opts.sky_rays = self.expect_int(&v, arg.line, arg.col, "paint_vcolor sky_rays")!;
 			default:
 				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'paint_vcolor'", arg.name);
 				return EVAL_ERROR~;
@@ -3742,7 +3785,7 @@ fn Value? EvalCtx.eval_op_paint_vcolor(&self, Program* prog, Expr e, Value* targ
 		opts.path = path_pts.array_view();
 		if (target.kind == GROUP)
 		{
-			apply_paint_vcolor_to_group(target.group, kmath::mat4d_identity(), opts, has_tag, tag_str, has_faces, faces_sel);
+			apply_paint_vcolor_to_group(target.group, kmath::mat4d_identity(), opts, null, has_tag, tag_str, has_faces, faces_sel);
 		}
 		else
 		{
@@ -3754,9 +3797,73 @@ fn Value? EvalCtx.eval_op_paint_vcolor(&self, Program* prog, Expr e, Value* targ
 	}
 
 	opts.path = path_pts.array_view();
+	mesh::SceneContactField local_field;
+	HashMap {usz, int} mesh_ids;
+	bool owns_field = false;
+	if (opts.source == CONTACT || opts.source == SKY)
+	{
+		local_field.init(tmem);
+		mesh_ids.tinit(32);
+		owns_field = true;
+		Mat4d ident = kmath::mat4d_identity();
+		if (has_contact_target)
+		{
+			switch (contact_target.kind)
+			{
+				case MESH:
+					(void)local_field.add_polymesh(contact_target.mesh, ident);
+				case GROUP:
+					local_field.add_group(contact_target.group, ident, &self.ev.scene, {}, 0.0, &mesh_ids);
+				case STRING:
+					if (try sp = self.ev.scene.find_part(contact_target.str))
+					{
+						(void)local_field.add_polymesh(&sp.mesh, ident);
+					}
+					else if (try sg = self.ev.scene.find_group(contact_target.str))
+					{
+						local_field.add_group(&sg.group, ident, &self.ev.scene, {}, 0.0, &mesh_ids);
+					}
+					else
+					{
+						self.set_errorf(e.line, e.col, "paint_vcolor(): target '%s' not found in scene", contact_target.str);
+						local_field.free();
+						return EVAL_ERROR~;
+					}
+				default:
+					self.set_error(e.line, e.col, "paint_vcolor() target must be a mesh, group, or part/group name string");
+					local_field.free();
+					return EVAL_ERROR~;
+			}
+			// Include target group/mesh self for SKY occlusion against own overhangs.
+			if (opts.source == SKY)
+			{
+				if (target.kind == GROUP)
+				{
+					local_field.add_group(target.group, ident, &self.ev.scene);
+				}
+				else
+				{
+					(void)local_field.add_polymesh(target.mesh, ident);
+				}
+			}
+		}
+		else if (target.kind == GROUP)
+		{
+			local_field.add_group(target.group, ident, &self.ev.scene, {}, 0.0, &mesh_ids);
+		}
+		else
+		{
+			local_field.add_scene(&self.ev.scene, {}, 0.0, &mesh_ids);
+			if (opts.source == SKY) (void)local_field.add_polymesh(target.mesh, ident);
+		}
+		local_field.build();
+		opts.contact_field = &local_field;
+	}
+	defer if (owns_field) local_field.free();
+
 	if (target.kind == GROUP)
 	{
-		apply_paint_vcolor_to_group(target.group, kmath::mat4d_identity(), opts, has_tag, tag_str, has_faces, faces_sel);
+		apply_paint_vcolor_to_group(target.group, kmath::mat4d_identity(), opts, owns_field ? &mesh_ids : null, has_tag, tag_str, has_faces, faces_sel);
 	}
 	else
 	{
@@ -9260,6 +9367,962 @@ fn Value? EvalCtx.eval_op_vcolor_grad(&self, Program* prog, Expr e, Value* targe
 	Value out = *target;
 	*target = {};
 	return out;
+}
+
+// --- Offline SoftSeam Rules (`seam_blend`, `seam_shade`, `apply_seams`) ---
+
+fn Value* seam_record_find(Value* rec, String key) @local
+{
+	if (rec == null || rec.kind != RECORD || rec.fields == null) return null;
+	foreach (&f : *rec.fields)
+	{
+		if (f.key == key) return &f.val;
+	}
+	return null;
+}
+
+fn void seam_record_set(Value* rec, String key, Value val, Allocator allocator) @local
+{
+	foreach (&f : *rec.fields)
+	{
+		if (f.key == key)
+		{
+			f.val.free();
+			f.val = val;
+			return;
+		}
+	}
+	rec.fields.push({ .key = dup_owned_str(key, allocator), .val = val });
+}
+
+fn String vcolor_channel_name(mesh::VColorChannel ch) @local
+{
+	switch (ch)
+	{
+		case R:    return "r";
+		case G:    return "g";
+		case B:    return "b";
+		case A:    return "a";
+		case RGBA: return "rgba";
+	}
+}
+
+fn String vcolor_blend_name(mesh::VColorBlend bl) @local
+{
+	switch (bl)
+	{
+		case REPLACE: return "replace";
+		case MAX:     return "max";
+		case ADD:     return "add";
+		case MUL:     return "mul";
+	}
+}
+
+fn String seam_rule_kind_name(mesh::SeamRuleKind kind) @local
+{
+	switch (kind)
+	{
+		case BLEND:   return "blend";
+		case SHADE:   return "shade";
+		case DRIFT:   return "drift";
+		case CAP:     return "cap";
+		case CONFORM: return "conform";
+		case LITTER:  return "litter";
+		case JOIN:    return "join";
+	}
+}
+
+fn Value? EvalCtx.eval_seam_rule_ctor(
+	&self,
+	Program* prog,
+	Expr e,
+	String fn_name,
+	mesh::SeamRuleKind kind,
+	CallArg[] args,
+	Value* piped) => @pool()
+{
+	if (piped != null)
+	{
+		self.set_errorf(e.line, e.col, "'%s' cannot be used as a pipe stage", fn_name);
+		return EVAL_ERROR~;
+	}
+
+	Allocator a = self.ev.allocator;
+	Value rec = val_record(a, 28);
+	defer catch rec.free();
+	seam_record_set(&rec, "_seam_rule", val_bool(true), a);
+	seam_record_set(&rec, "kind", val_str(seam_rule_kind_name(kind), a), a);
+
+	foreach (arg : args)
+	{
+		if (arg.name.len == 0)
+		{
+			self.set_errorf(arg.line, arg.col, "%s() expects keyword arguments", fn_name);
+			return EVAL_ERROR~;
+		}
+		if (kind == BLEND && arg.name == "channel")
+		{
+			mesh::VColorChannel ch = self.parse_vcolor_channel_arg(prog, arg.value, arg.line, arg.col)!;
+			seam_record_set(&rec, "channel", val_str(vcolor_channel_name(ch), a), a);
+			continue;
+		}
+		if (kind == BLEND && arg.name == "blend")
+		{
+			mesh::VColorBlend bl = self.parse_vcolor_blend_arg(prog, arg.value, arg.line, arg.col)!;
+			seam_record_set(&rec, "blend", val_str(vcolor_blend_name(bl), a), a);
+			continue;
+		}
+		if (kind == BLEND && arg.name == "attr")
+		{
+			Value av = self.eval_expr(prog, arg.value)!;
+			defer av.free();
+			if (av.kind != STRING)
+			{
+				self.set_errorf(arg.line, arg.col, "%s() attr must be 'auto', 'COLOR_0', or 'COLOR_1'", fn_name);
+				return EVAL_ERROR~;
+			}
+			String lower = av.str.to_lower_tcopy();
+			if (lower != "auto" && lower != "color_0" && lower != "color_1")
+			{
+				self.set_errorf(arg.line, arg.col, "%s() attr must be 'auto', 'COLOR_0', or 'COLOR_1' (got '%s')", fn_name, av.str);
+				return EVAL_ERROR~;
+			}
+			seam_record_set(&rec, "attr", val_str(lower, a), a);
+			continue;
+		}
+
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (arg.name)
+		{
+			case "between":
+				if (kind == CAP)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'between' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				if ((v.kind != TUPLE && v.kind != LIST) || v.elems == null || v.elems.len() != 2)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() between must be a 2-tuple (target_tag, other_tag)", fn_name);
+					return EVAL_ERROR~;
+				}
+				Value* e0 = v.elems.get_ref(0);
+				Value* e1 = v.elems.get_ref(1);
+				if (e0.kind != STRING || e1.kind != STRING)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() between elements must be tag strings", fn_name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "target_tag", val_str(e0.str, a), a);
+				seam_record_set(&rec, "other_tag", val_str(e1.str, a), a);
+			case "on":
+			case "target_tag":
+				if (v.kind != STRING)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() %s must be a tag string", fn_name, arg.name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "target_tag", val_str(v.str, a), a);
+			case "other":
+			case "other_tag":
+				if (v.kind != STRING)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() %s must be a tag string", fn_name, arg.name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "other_tag", val_str(v.str, a), a);
+			case "both_sides":
+				if (kind != BLEND && kind != SHADE)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'both_sides' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "both_sides", val_bool(self.expect_bool(&v, arg.line, arg.col, fn_name)!), a);
+			case "reach":
+			case "climb":
+			case "angle_scale":
+			case "lee":
+			case "windward":
+			case "overhang":
+			case "noise_freq":
+			case "strength":
+			case "min_up":
+			case "shelter":
+			case "edge_len":
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				if (!math::is_finite(n))
+				{
+					self.set_errorf(arg.line, arg.col, "%s() %s must be finite", fn_name, arg.name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, arg.name, val_num(n), a);
+			case "noise":
+			case "noise_amp":
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				seam_record_set(&rec, "noise_amp", val_num(math::clamp(n, 0.0, 1.0)), a);
+			case "wet":
+				if (kind != BLEND)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'wet' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				seam_record_set(&rec, "wet", val_num(math::clamp(n, 0.0, 1.0)), a);
+			case "shade":
+				if (kind != SHADE)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'shade' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				seam_record_set(&rec, "shade", val_num(math::clamp(n, 0.0, 1.0)), a);
+			case "color":
+				if (kind != SHADE)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'color' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				Vec4f col = self.expect_color(&v, arg.line, arg.col, "seam_shade color")!;
+				Value tup = val_seq(TUPLE, a, 4);
+				tup.elems.push(val_num((double)col.x));
+				tup.elems.push(val_num((double)col.y));
+				tup.elems.push(val_num((double)col.z));
+				tup.elems.push(val_num((double)col.w));
+				seam_record_set(&rec, "color", tup, a);
+			case "height":
+				if (kind != DRIFT && kind != CONFORM)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'height' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				if (!math::is_finite(n) || n < 0.0)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() height must be finite and >= 0", fn_name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "height", val_num(n), a);
+			case "round":
+				if (kind != DRIFT && kind != JOIN)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'round' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				seam_record_set(&rec, "round", val_num(math::clamp(n, 0.0, 1.0)), a);
+			case "tuck":
+				if (kind != DRIFT && kind != CAP)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'tuck' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				if (!math::is_finite(n) || n < 0.0)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() tuck must be finite and >= 0", fn_name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "tuck", val_num(n), a);
+			case "profile_segs":
+				if (kind != DRIFT)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'profile_segs' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				int ps = self.expect_int(&v, arg.line, arg.col, "profile_segs")!;
+				seam_record_set(&rec, "profile_segs", val_num((double)math::clamp(ps, 1, 12)), a);
+			case "thick":
+				if (kind != CAP)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'thick' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				if (!math::is_finite(n) || n < 0.0)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() thick must be finite and >= 0", fn_name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "thick", val_num(n), a);
+			case "clump":
+				if (kind != CAP)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'clump' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				if (!math::is_finite(n) || n <= 0.0)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() clump must be > 0", fn_name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "clump", val_num(n), a);
+			case "fray":
+			case "threshold":
+			case "foot":
+				if (kind != CAP)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				seam_record_set(&rec, arg.name, val_num(math::clamp(n, 0.0, 1.0)), a);
+			case "scour":
+				if (kind != CONFORM)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'scour' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				seam_record_set(&rec, "scour", val_num(math::clamp(n, 0.0, 1.0)), a);
+			case "tail":
+				if (kind != CONFORM)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'tail' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				if (!math::is_finite(n) || n <= 0.0)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() tail must be > 0", fn_name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "tail", val_num(n), a);
+			case "items":
+				if (kind != LITTER)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'items' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				Value plist = val_seq(LIST, a, 4);
+				defer catch plist.free();
+				if (v.kind == LIST || v.kind == TUPLE)
+				{
+					if (v.elems == null || v.elems.len() == 0)
+					{
+						self.set_error(arg.line, arg.col, "seam_litter() items must not be empty");
+						return EVAL_ERROR~;
+					}
+					foreach (&el : *v.elems)
+					{
+						mesh::ProtoId pid = self.intern_seam_litter_item(el, arg.line, arg.col)!;
+						plist.elems.push(val_num((double)pid));
+					}
+				}
+				else
+				{
+					mesh::ProtoId pid = self.intern_seam_litter_item(&v, arg.line, arg.col)!;
+					plist.elems.push(val_num((double)pid));
+				}
+				seam_record_set(&rec, "proto_ids", plist, a);
+			case "density":
+			case "min_dist":
+			case "lean":
+			case "lee_bias":
+			case "patch":
+			case "lift":
+				if (kind != LITTER)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, arg.name)!;
+				if (!math::is_finite(n) || n < 0.0)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() %s must be finite and >= 0", fn_name, arg.name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, arg.name, val_num(n), a);
+			case "scale":
+				if (kind != LITTER)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'scale' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				if (v.kind == NUMBER)
+				{
+					double s = self.expect_num(&v, arg.line, arg.col, "seam_litter scale")!;
+					if (s <= 0.0)
+					{
+						self.set_error(arg.line, arg.col, "seam_litter() scale must be > 0");
+						return EVAL_ERROR~;
+					}
+					seam_record_set(&rec, "scale_min", val_num(s), a);
+					seam_record_set(&rec, "scale_max", val_num(s), a);
+				}
+				else if ((v.kind == TUPLE || v.kind == LIST) && v.elems != null && v.elems.len() == 2)
+				{
+					double s0 = self.expect_num(v.elems.get_ref(0), arg.line, arg.col, "seam_litter scale_min")!;
+					double s1 = self.expect_num(v.elems.get_ref(1), arg.line, arg.col, "seam_litter scale_max")!;
+					if (s0 <= 0.0 || s1 < s0)
+					{
+						self.set_error(arg.line, arg.col, "seam_litter() scale range requires 0 < min <= max");
+						return EVAL_ERROR~;
+					}
+					seam_record_set(&rec, "scale_min", val_num(s0), a);
+					seam_record_set(&rec, "scale_max", val_num(s1), a);
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "seam_litter() scale must be a positive number or (min, max) tuple");
+					return EVAL_ERROR~;
+				}
+			case "max_count":
+				if (kind != LITTER)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'max_count' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				int mc = self.expect_int(&v, arg.line, arg.col, "max_count")!;
+				if (mc < 0)
+				{
+					self.set_error(arg.line, arg.col, "seam_litter() max_count must be >= 0");
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "max_count", val_num((double)mc), a);
+			case "k":
+				if (kind != JOIN)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'k' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				double n = self.expect_num(&v, arg.line, arg.col, "k")!;
+				if (!math::is_finite(n) || n < 0.0)
+				{
+					self.set_error(arg.line, arg.col, "seam_join() k must be finite and >= 0");
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "join_k", val_num(n), a);
+			case "res":
+				if (kind != JOIN)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'res' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				int r = self.expect_int(&v, arg.line, arg.col, "res")!;
+				if (r < 12 || r > 128)
+				{
+					self.set_error(arg.line, arg.col, "seam_join() res must be in 12..128");
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "join_res", val_num((double)r), a);
+			case "voxel_size":
+				if (kind != JOIN)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'voxel_size' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				double vs = self.expect_num(&v, arg.line, arg.col, "voxel_size")!;
+				if (!math::is_finite(vs) || vs < 0.0)
+				{
+					self.set_error(arg.line, arg.col, "seam_join() voxel_size must be finite and >= 0");
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "join_voxel_size", val_num(vs), a);
+			case "smooth_iters":
+				if (kind != JOIN)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument 'smooth_iters' for '%s'", fn_name);
+					return EVAL_ERROR~;
+				}
+				int si = self.expect_int(&v, arg.line, arg.col, "smooth_iters")!;
+				if (si < 0 || si > mesh::MAX_REMESH_SMOOTH_ITERS)
+				{
+					self.set_errorf(arg.line, arg.col, "seam_join() smooth_iters must be in 0..%d", mesh::MAX_REMESH_SMOOTH_ITERS);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "join_smooth_iters", val_num((double)si), a);
+			case "material":
+			case "mat":
+				if (kind != DRIFT && kind != CAP && kind != JOIN)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, fn_name);
+					return EVAL_ERROR~;
+				}
+				MatId mid = self.resolve_material_slot_arg(&v, arg.line, arg.col, fn_name)!;
+				seam_record_set(&rec, "material", val_num((double)mid), a);
+			case "tag":
+			case "deposit_tag":
+				if (kind != DRIFT && kind != CAP && kind != JOIN)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, fn_name);
+					return EVAL_ERROR~;
+				}
+				if (v.kind != STRING || v.str.len == 0)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() %s must be a non-empty string", fn_name, arg.name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "deposit_tag", val_str(v.str, a), a);
+			case "name":
+			case "deposit_name":
+				if (kind != DRIFT && kind != CAP && kind != LITTER && kind != JOIN)
+				{
+					self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, fn_name);
+					return EVAL_ERROR~;
+				}
+				if (v.kind != STRING || v.str.len == 0)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() %s must be a non-empty string", fn_name, arg.name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "deposit_name", val_str(v.str, a), a);
+			case "seed":
+				long sv = self.expect_long(&v, arg.line, arg.col, "seed")!;
+				seam_record_set(&rec, "seed", val_num((double)sv), a);
+			case "max_tris":
+				int mt = self.expect_int(&v, arg.line, arg.col, "max_tris")!;
+				if (mt < 0)
+				{
+					self.set_errorf(arg.line, arg.col, "%s() max_tris must be >= 0", fn_name);
+					return EVAL_ERROR~;
+				}
+				seam_record_set(&rec, "max_tris", val_num((double)mt), a);
+			case "blur":
+				int bl = self.expect_int(&v, arg.line, arg.col, "blur")!;
+				seam_record_set(&rec, "blur", val_num((double)bl), a);
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for '%s'", arg.name, fn_name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	Value out = rec;
+	rec = {};
+	return out;
+}
+
+fn mesh::SeamArea? EvalCtx.parse_seam_area_arg(&self, Program* prog, ExprId eid, sz line, sz col)
+{
+	Expr* ae = prog.expr(eid);
+	if (ae.kind == IDENT && ae.text == "all")
+	{
+		return { .kind = mesh::SeamAreaKind.ALL };
+	}
+
+	Value v = self.eval_expr(prog, eid)!;
+	defer v.free();
+	switch (v.kind)
+	{
+		case STRING:
+			if (v.str.to_lower_tcopy() == "all") return { .kind = mesh::SeamAreaKind.ALL };
+			self.set_error(line, col, "apply_seams() area string must be 'all'");
+			return EVAL_ERROR~;
+		case FACE_SELECTOR:
+			if (v.face_sel.kind == ALL) return { .kind = mesh::SeamAreaKind.ALL };
+			if (v.face_sel.kind == BY_BOX) return { .kind = mesh::SeamAreaKind.BOX, .box = v.face_sel.box };
+			self.set_error(line, col, "apply_seams() area selector must be 'all' or by_box(...)");
+			return EVAL_ERROR~;
+		case TUPLE:
+		case LIST:
+			if (v.elems == null || v.elems.len() != 2)
+			{
+				self.set_error(line, col, "apply_seams() box area tuple must be ((min_x, min_y, min_z), (max_x, max_y, max_z))");
+				return EVAL_ERROR~;
+			}
+			Vec3d bmin = self.expect_vec3(v.elems.get_ref(0), line, col, "area.min")!;
+			Vec3d bmax = self.expect_vec3(v.elems.get_ref(1), line, col, "area.max")!;
+			Aabb3d box;
+			box.expand(bmin);
+			box.expand(bmax);
+			return { .kind = mesh::SeamAreaKind.BOX, .box = box };
+		case RECORD:
+			Value* kv = seam_record_find(&v, "kind");
+			String kind = (kv != null && kv.kind == STRING) ? kv.str.to_lower_tcopy() : "box";
+			switch (kind)
+			{
+				case "all":
+					return { .kind = mesh::SeamAreaKind.ALL };
+				case "box":
+					Value* mn = seam_record_find(&v, "min");
+					Value* mx = seam_record_find(&v, "max");
+					if (mn == null || mx == null)
+					{
+						self.set_error(line, col, "apply_seams() box area record requires 'min' and 'max'");
+						return EVAL_ERROR~;
+					}
+					Aabb3d box;
+					box.expand(self.expect_vec3(mn, line, col, "area.min")!);
+					box.expand(self.expect_vec3(mx, line, col, "area.max")!);
+					return { .kind = mesh::SeamAreaKind.BOX, .box = box };
+				case "sphere":
+					Value* cv = seam_record_find(&v, "center");
+					Value* rv = seam_record_find(&v, "radius");
+					if (cv == null || rv == null)
+					{
+						self.set_error(line, col, "apply_seams() sphere area record requires 'center' and 'radius'");
+						return EVAL_ERROR~;
+					}
+					double r = self.expect_num(rv, line, col, "area.radius")!;
+					if (r < 0.0)
+					{
+						self.set_error(line, col, "apply_seams() sphere radius must be >= 0");
+						return EVAL_ERROR~;
+					}
+					return {
+						.kind = mesh::SeamAreaKind.SPHERE,
+						.center = self.expect_vec3(cv, line, col, "area.center")!,
+						.radius = r,
+					};
+				case "cylinder":
+					Value* cv = seam_record_find(&v, "center");
+					Value* rv = seam_record_find(&v, "radius");
+					if (cv == null || rv == null)
+					{
+						self.set_error(line, col, "apply_seams() cylinder area record requires 'center' and 'radius'");
+						return EVAL_ERROR~;
+					}
+					double r = self.expect_num(rv, line, col, "area.radius")!;
+					if (r < 0.0)
+					{
+						self.set_error(line, col, "apply_seams() cylinder radius must be >= 0");
+						return EVAL_ERROR~;
+					}
+					Value* miny = seam_record_find(&v, "min_y");
+					Value* maxy = seam_record_find(&v, "max_y");
+					double lo = miny != null ? self.expect_num(miny, line, col, "area.min_y")! : 0.0;
+					double hi = maxy != null ? self.expect_num(maxy, line, col, "area.max_y")! : 0.0;
+					return {
+						.kind = mesh::SeamAreaKind.CYLINDER,
+						.center = self.expect_vec3(cv, line, col, "area.center")!,
+						.radius = r,
+						.min_y = lo,
+						.max_y = hi,
+					};
+				default:
+					self.set_errorf(line, col, "apply_seams() unknown area kind '%s'", kind);
+					return EVAL_ERROR~;
+			}
+		default:
+			self.set_error(line, col, "apply_seams() area must be all, by_box(...), a (min, max) tuple, or an area record");
+			return EVAL_ERROR~;
+	}
+}
+
+fn mesh::ProtoId? EvalCtx.intern_seam_litter_item(&self, Value* item, sz line, sz col)
+{
+	switch (item.kind)
+	{
+		case MESH:
+			if (item.mesh == null || item.mesh.is_empty())
+			{
+				self.set_error(line, col, "seam_litter() mesh item must be non-empty");
+				return EVAL_ERROR~;
+			}
+			return self.ev.scene.intern_mesh_prototype(item.mesh);
+		case GROUP:
+			if (item.group == null)
+			{
+				self.set_error(line, col, "seam_litter() group item must be non-null");
+				return EVAL_ERROR~;
+			}
+			return self.ev.scene.intern_group_prototype(item.group);
+		case STRING:
+			if (try sp = self.ev.scene.find_part(item.str))
+			{
+				return self.ev.scene.intern_mesh_prototype(&sp.mesh, sp.name);
+			}
+			if (try sg = self.ev.scene.find_group(item.str))
+			{
+				return self.ev.scene.intern_group_prototype(&sg.group, sg.name);
+			}
+			self.set_errorf(line, col, "seam_litter(): item '%s' not found in scene", item.str);
+			return EVAL_ERROR~;
+		default:
+			self.set_error(line, col, "seam_litter() items must be meshes, groups, or part/group name strings");
+			return EVAL_ERROR~;
+	}
+}
+
+fn mesh::SeamRule? EvalCtx.decode_seam_rule(&self, Value* rec, sz line, sz col)
+{
+	Value* marker = seam_record_find(rec, "_seam_rule");
+	Value* kind_v = seam_record_find(rec, "kind");
+	if (marker == null || marker.kind != BOOL || !marker.flag || kind_v == null || kind_v.kind != STRING)
+	{
+		self.set_error(line, col, "apply_seams() rules must be created by seam_blend, seam_shade, seam_drift, seam_cap, seam_conform, seam_litter, or seam_join");
+		return EVAL_ERROR~;
+	}
+
+	String kind_s = kind_v.str.to_lower_tcopy();
+	mesh::SeamRule rule;
+	if (kind_s == "blend")
+	{
+		rule = mesh::default_seam_blend_rule();
+	}
+	else if (kind_s == "shade")
+	{
+		rule = mesh::default_seam_shade_rule();
+	}
+	else if (kind_s == "drift")
+	{
+		rule = mesh::default_seam_drift_rule();
+	}
+	else if (kind_s == "cap")
+	{
+		rule = mesh::default_seam_cap_rule();
+	}
+	else if (kind_s == "conform")
+	{
+		rule = mesh::default_seam_conform_rule();
+	}
+	else if (kind_s == "litter")
+	{
+		rule = mesh::default_seam_litter_rule();
+	}
+	else if (kind_s == "join")
+	{
+		rule = mesh::default_seam_join_rule();
+	}
+	else
+	{
+		self.set_errorf(line, col, "apply_seams() unsupported seam rule kind '%s'", kind_s);
+		return EVAL_ERROR~;
+	}
+
+	Value* v;
+	if ((v = seam_record_find(rec, "target_tag")) != null && v.kind == STRING) rule.target_tag = v.str.tcopy();
+	if ((v = seam_record_find(rec, "other_tag")) != null && v.kind == STRING) rule.other_tag = v.str.tcopy();
+	if ((v = seam_record_find(rec, "both_sides")) != null && v.kind == BOOL) rule.both_sides = v.flag;
+	if ((v = seam_record_find(rec, "reach")) != null && v.kind == NUMBER) rule.reach = v.num;
+	if ((v = seam_record_find(rec, "climb")) != null && v.kind == NUMBER) rule.climb = v.num;
+	if ((v = seam_record_find(rec, "angle_scale")) != null && v.kind == NUMBER) rule.angle_scale = v.num;
+	if ((v = seam_record_find(rec, "lee")) != null && v.kind == NUMBER) rule.lee = v.num;
+	if ((v = seam_record_find(rec, "windward")) != null && v.kind == NUMBER) rule.windward = v.num;
+	if ((v = seam_record_find(rec, "overhang")) != null && v.kind == NUMBER) rule.overhang = v.num;
+	if ((v = seam_record_find(rec, "noise_amp")) != null && v.kind == NUMBER) rule.noise_amp = v.num;
+	if ((v = seam_record_find(rec, "noise_freq")) != null && v.kind == NUMBER) rule.noise_freq = v.num;
+	if ((v = seam_record_find(rec, "seed")) != null && v.kind == NUMBER)
+	{
+		long sv = (long)v.num;
+		rule.seed = (uint)((ulong)sv ^ ((ulong)sv >> 32));
+	}
+	if ((v = seam_record_find(rec, "strength")) != null && v.kind == NUMBER) rule.strength = v.num;
+	if ((v = seam_record_find(rec, "wet")) != null && v.kind == NUMBER) rule.wet = v.num;
+	if ((v = seam_record_find(rec, "shade")) != null && v.kind == NUMBER) rule.shade = v.num;
+	if ((v = seam_record_find(rec, "min_up")) != null && v.kind == NUMBER) rule.min_up = v.num;
+	if ((v = seam_record_find(rec, "shelter")) != null && v.kind == NUMBER) rule.shelter = v.num;
+	if ((v = seam_record_find(rec, "edge_len")) != null && v.kind == NUMBER) rule.edge_len = v.num;
+	if ((v = seam_record_find(rec, "max_tris")) != null && v.kind == NUMBER) rule.max_tris = (sz)math::max(v.num, 0.0);
+	if ((v = seam_record_find(rec, "blur")) != null && v.kind == NUMBER) rule.blur = (int)v.num;
+	if ((v = seam_record_find(rec, "height")) != null && v.kind == NUMBER) rule.height = v.num;
+	if ((v = seam_record_find(rec, "round")) != null && v.kind == NUMBER) rule.round = v.num;
+	if ((v = seam_record_find(rec, "tuck")) != null && v.kind == NUMBER) rule.tuck = v.num;
+	if ((v = seam_record_find(rec, "profile_segs")) != null && v.kind == NUMBER) rule.profile_segs = (int)v.num;
+	if ((v = seam_record_find(rec, "thick")) != null && v.kind == NUMBER) rule.thick = v.num;
+	if ((v = seam_record_find(rec, "clump")) != null && v.kind == NUMBER) rule.clump = v.num;
+	if ((v = seam_record_find(rec, "fray")) != null && v.kind == NUMBER) rule.fray = v.num;
+	if ((v = seam_record_find(rec, "threshold")) != null && v.kind == NUMBER) rule.threshold = v.num;
+	if ((v = seam_record_find(rec, "foot")) != null && v.kind == NUMBER) rule.foot = v.num;
+	if ((v = seam_record_find(rec, "scour")) != null && v.kind == NUMBER) rule.scour = v.num;
+	if ((v = seam_record_find(rec, "tail")) != null && v.kind == NUMBER) rule.tail = v.num;
+	if ((v = seam_record_find(rec, "material")) != null && v.kind == NUMBER) rule.material = (MatId)(long)v.num;
+	if ((v = seam_record_find(rec, "deposit_tag")) != null && v.kind == STRING) rule.deposit_tag = v.str.tcopy();
+	if ((v = seam_record_find(rec, "deposit_name")) != null && v.kind == STRING) rule.deposit_name = v.str.tcopy();
+	if ((v = seam_record_find(rec, "density")) != null && v.kind == NUMBER) rule.density = v.num;
+	if ((v = seam_record_find(rec, "min_dist")) != null && v.kind == NUMBER) rule.min_dist = v.num;
+	if ((v = seam_record_find(rec, "lean")) != null && v.kind == NUMBER) rule.lean = v.num;
+	if ((v = seam_record_find(rec, "lee_bias")) != null && v.kind == NUMBER) rule.lee_bias = v.num;
+	if ((v = seam_record_find(rec, "patch")) != null && v.kind == NUMBER) rule.patch = v.num;
+	if ((v = seam_record_find(rec, "scale_min")) != null && v.kind == NUMBER) rule.scale_min = v.num;
+	if ((v = seam_record_find(rec, "scale_max")) != null && v.kind == NUMBER) rule.scale_max = v.num;
+	if ((v = seam_record_find(rec, "lift")) != null && v.kind == NUMBER) rule.lift = v.num;
+	if ((v = seam_record_find(rec, "max_count")) != null && v.kind == NUMBER) rule.max_count = (sz)math::max(v.num, 0.0);
+	if ((v = seam_record_find(rec, "join_k")) != null && v.kind == NUMBER) rule.join_k = v.num;
+	if ((v = seam_record_find(rec, "join_res")) != null && v.kind == NUMBER) rule.join_res = (int)v.num;
+	if ((v = seam_record_find(rec, "join_voxel_size")) != null && v.kind == NUMBER) rule.join_voxel_size = v.num;
+	if ((v = seam_record_find(rec, "join_smooth_iters")) != null && v.kind == NUMBER) rule.join_smooth_iters = (int)v.num;
+	if ((v = seam_record_find(rec, "proto_ids")) != null && v.kind == LIST && v.elems != null && v.elems.len() > 0)
+	{
+		mesh::ProtoId[] pids = alloc::new_array(tmem, mesh::ProtoId, v.elems.len());
+		foreach (i, &el : *v.elems) pids[i] = (mesh::ProtoId)(long)el.num;
+		rule.litter_protos = pids;
+	}
+	if ((v = seam_record_find(rec, "channel")) != null && v.kind == STRING)
+	{
+		switch (v.str.to_lower_tcopy())
+		{
+			case "r":    rule.channel = mesh::VColorChannel.R;
+			case "g":    rule.channel = mesh::VColorChannel.G;
+			case "b":    rule.channel = mesh::VColorChannel.B;
+			case "a":    rule.channel = mesh::VColorChannel.A;
+			case "rgba": rule.channel = mesh::VColorChannel.RGBA;
+			default: break;
+		}
+	}
+	if ((v = seam_record_find(rec, "blend")) != null && v.kind == STRING)
+	{
+		switch (v.str.to_lower_tcopy())
+		{
+			case "replace": rule.blend = mesh::VColorBlend.REPLACE;
+			case "max":     rule.blend = mesh::VColorBlend.MAX;
+			case "add":     rule.blend = mesh::VColorBlend.ADD;
+			case "mul":     rule.blend = mesh::VColorBlend.MUL;
+			default: break;
+		}
+	}
+	if ((v = seam_record_find(rec, "attr")) != null && v.kind == STRING)
+	{
+		switch (v.str.to_lower_tcopy())
+		{
+			case "auto":    rule.mask_attr = mesh::SeamMaskAttr.AUTO;
+			case "color_0": rule.mask_attr = mesh::SeamMaskAttr.COLOR_0;
+			case "color_1": rule.mask_attr = mesh::SeamMaskAttr.COLOR_1;
+			default: break;
+		}
+	}
+	if ((v = seam_record_find(rec, "color")) != null && (v.kind == TUPLE || v.kind == LIST) && v.elems != null && v.elems.len() == 4)
+	{
+		rule.color = {
+			(float)v.elems.get_ref(0).num,
+			(float)v.elems.get_ref(1).num,
+			(float)v.elems.get_ref(2).num,
+			(float)v.elems.get_ref(3).num,
+		};
+	}
+	return rule;
+}
+
+fn Value? EvalCtx.eval_op_apply_seams(&self, Program* prog, Expr e, CallArg[] args, Value* piped) => @pool()
+{
+	mesh::SeamApplyOpts opts;
+	List {mesh::SeamRule} rules;
+	rules.tinit();
+	List {String} explicit_parts;
+	explicit_parts.tinit();
+	String[*] pos_names = { "rules" };
+	sz pos = 0;
+
+	foreach (arg : args)
+	{
+		String key = self.resolve_arg_key(arg, &pos, pos_names[..], "apply_seams")!;
+		if (key == "area")
+		{
+			opts.area = self.parse_seam_area_arg(prog, arg.value, arg.line, arg.col)!;
+			continue;
+		}
+		Value v = self.eval_expr(prog, arg.value)!;
+		defer v.free();
+		switch (key)
+		{
+			case "rules":
+				if (v.kind == RECORD)
+				{
+					rules.push(self.decode_seam_rule(&v, arg.line, arg.col)!);
+				}
+				else if ((v.kind == LIST || v.kind == TUPLE) && v.elems != null)
+				{
+					foreach (&el : *v.elems)
+					{
+						if ((el.kind == LIST || el.kind == TUPLE) && el.elems != null)
+						{
+							foreach (&sub : *el.elems)
+							{
+								rules.push(self.decode_seam_rule(sub, arg.line, arg.col)!);
+							}
+						}
+						else
+						{
+							rules.push(self.decode_seam_rule(el, arg.line, arg.col)!);
+						}
+					}
+				}
+				else
+				{
+					self.set_error(arg.line, arg.col, "apply_seams() rules must be a seam rule or list of seam rules");
+					return EVAL_ERROR~;
+				}
+			case "wind":
+				Vec3d w = self.expect_vec3(&v, arg.line, arg.col, "apply_seams wind")!;
+				double xz_sq = w.x * w.x + w.z * w.z;
+				opts.wind = xz_sq > 1e-12 ? (Vec3d){ w.x / math::sqrt(xz_sq), 0.0, w.z / math::sqrt(xz_sq) } : (Vec3d){ 0.0, 0.0, 0.0 };
+			case "parts":
+				if (piped != null)
+				{
+					self.set_error(arg.line, arg.col, "apply_seams() 'parts' is only valid for scene-level calls");
+					return EVAL_ERROR~;
+				}
+				if ((v.kind != LIST && v.kind != TUPLE) || v.elems == null)
+				{
+					self.set_error(arg.line, arg.col, "apply_seams() parts must be a list of part or group name strings");
+					return EVAL_ERROR~;
+				}
+				foreach (&el : *v.elems)
+				{
+					if (el.kind != STRING || el.str.len == 0)
+					{
+						self.set_error(arg.line, arg.col, "apply_seams() parts elements must be non-empty strings");
+						return EVAL_ERROR~;
+					}
+					explicit_parts.push(el.str.tcopy());
+				}
+			default:
+				self.set_errorf(arg.line, arg.col, "Unknown keyword argument '%s' for 'apply_seams'", arg.name);
+				return EVAL_ERROR~;
+		}
+	}
+
+	opts.rules = rules.array_view();
+	if (piped != null)
+	{
+		if (piped.kind != MESH && piped.kind != GROUP)
+		{
+			self.set_error(e.line, e.col, "apply_seams() pipe target must be a mesh or group");
+			return EVAL_ERROR~;
+		}
+		Value target = *piped;
+		*piped = {};
+		defer target.free();
+
+		if (target.kind == GROUP)
+		{
+			(void)mesh::apply_seams_to_group(target.group, kmath::mat4d_identity(), &self.ev.scene, null, opts);
+		}
+		else
+		{
+			mesh::SceneContactField field;
+			field.init(tmem);
+			defer field.free();
+			double pad = 1.0;
+			foreach (&r : opts.rules)
+			{
+				double rp = math::max(r.reach, 0.0) * (1.0 + math::max(r.climb, 0.0)) * 2.5;
+				if (rp > pad) pad = rp;
+			}
+			int self_id = field.add_polymesh(target.mesh, kmath::mat4d_identity(), opts.area, pad);
+			field.add_scene(&self.ev.scene, opts.area, pad);
+			field.build();
+			(void)mesh::apply_seams_to_mesh(target.mesh, &field, opts, self_id);
+		}
+
+		Value out = target;
+		target = {};
+		return out;
+	}
+
+	List {String} mod_parts;
+	mod_parts.tinit();
+	(void)mesh::apply_seams_to_scene(&self.ev.scene, opts, explicit_parts.array_view(), &mod_parts);
+	foreach (pname : mod_parts) result_add_modified_part(self.res, pname);
+	return val_none();
+}
+
+fn Value? EvalCtx.eval_seam_builtin(&self, Program* prog, Expr e, String callee, CallArg[] args, Value* piped)
+{
+	switch (callee)
+	{
+		case "seam_blend":   return self.eval_seam_rule_ctor(prog, e, callee, mesh::SeamRuleKind.BLEND, args, piped);
+		case "seam_shade":   return self.eval_seam_rule_ctor(prog, e, callee, mesh::SeamRuleKind.SHADE, args, piped);
+		case "seam_drift":   return self.eval_seam_rule_ctor(prog, e, callee, mesh::SeamRuleKind.DRIFT, args, piped);
+		case "seam_cap":     return self.eval_seam_rule_ctor(prog, e, callee, mesh::SeamRuleKind.CAP, args, piped);
+		case "seam_conform": return self.eval_seam_rule_ctor(prog, e, callee, mesh::SeamRuleKind.CONFORM, args, piped);
+		case "seam_litter":  return self.eval_seam_rule_ctor(prog, e, callee, mesh::SeamRuleKind.LITTER, args, piped);
+		case "seam_join":    return self.eval_seam_rule_ctor(prog, e, callee, mesh::SeamRuleKind.JOIN, args, piped);
+		case "apply_seams":  return self.eval_op_apply_seams(prog, e, args, piped);
+		default:
+			self.set_errorf(e.line, e.col, "Unknown seam builtin '%s'", callee);
+			return EVAL_ERROR~;
+	}
 }
 
 

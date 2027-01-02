@@ -1157,21 +1157,50 @@ fn void init_static_scene_occluder(BakeOccluder* occ, mesh::Scene* scene, Alloca
 	}
 }
 
+struct SeamTriSpan @local
+{
+	mesh::PolyMesh* src_mesh;
+	sz tri_start;
+	sz tri_end;
+}
+
 struct SharedOccluder @local
 {
 	mesh::Scene* scene;
 	bool ao_enabled;
 	bool include_animated;
 	bool initialized;
+	bool bvh_initialized;
 	BakeOccluder occ;
 	Allocator allocator;
 }
 
-fn BakeOccluder* SharedOccluder.acquire(&self, mesh::TriMesh* fallback_tri, Vec3f pivot, bool need_bvh = false)
+fn BakeOccluder* SharedOccluder.acquire(
+	&self,
+	mesh::TriMesh* fallback_tri,
+	Vec3f pivot,
+	bool need_bvh = false,
+	bool need_seams = false,
+	mesh::PolyMesh* fallback_mesh = null)
 {
-	if (!self.ao_enabled && !need_bvh) return null;
+	bool want_bvh = self.ao_enabled || need_bvh;
+	if (!want_bvh && !need_seams) return null;
 	if (!self.initialized)
 	{
+		self.occ = {};
+		self.occ.allocator = self.allocator;
+		self.occ.verts.init(self.allocator);
+		self.occ.tris.init(self.allocator);
+		self.initialized = true;
+	}
+	if (want_bvh && !self.bvh_initialized)
+	{
+		// Preserve an already-built lazy seam field because `init*` resets `*occ`.
+		mesh::SceneContactField saved_field = self.occ.seam_field;
+		HashMap {usz, int} saved_ids = self.occ.seam_mesh_ids;
+		bool saved_has = self.occ.has_seam_field;
+		self.occ.verts.free();
+		self.occ.tris.free();
 		if (self.scene != null && !self.include_animated)
 		{
 			init_static_scene_occluder(&self.occ, self.scene, self.allocator);
@@ -1180,7 +1209,14 @@ fn BakeOccluder* SharedOccluder.acquire(&self, mesh::TriMesh* fallback_tri, Vec3
 		{
 			self.occ.init(self.scene, fallback_tri, pivot, self.allocator);
 		}
-		self.initialized = true;
+		self.occ.seam_field = saved_field;
+		self.occ.seam_mesh_ids = saved_ids;
+		self.occ.has_seam_field = saved_has;
+		self.bvh_initialized = true;
+	}
+	if (need_seams && !self.occ.has_seam_field)
+	{
+		self.occ.ensure_seam_field(self.scene, fallback_mesh);
 	}
 	return &self.occ;
 }
@@ -1191,6 +1227,7 @@ fn void SharedOccluder.free(&self)
 	{
 		self.occ.free();
 		self.initialized = false;
+		self.bvh_initialized = false;
 	}
 }
 
@@ -1265,7 +1302,7 @@ fn bool prog_is_mesh_independent(TexProgram* prog) @local
 {
 	if (prog == null || !prog.is_procedural || prog.direct.enabled) return false;
 	if (prog.export_layers.len() > 0 || prog.decals.len() > 0) return false;
-	if (prog.uses_uv_images || prog.uses_thickness) return false;
+	if (prog.uses_uv_images || prog.uses_thickness || prog.uses_seams) return false;
 
 	foreach (&layer : prog.layers)
 	{
@@ -1305,6 +1342,10 @@ fn bool prog_is_mesh_independent(TexProgram* prog) @local
 			case LOAD_AO:
 			case LOAD_CONTACT_AO:
 			case LOAD_THICKNESS:
+			case LOAD_SEAM_DIST:
+			case LOAD_SEAM_DOT:
+			case LOAD_GROUND_DIST:
+			case LOAD_SKY_EXPOSURE:
 			case LOAD_EDGE_WEAR:
 			case LOAD_CAVITY:
 			case LOAD_CURVATURE:
@@ -1323,7 +1364,7 @@ fn bool prog_is_mesh_independent(TexProgram* prog) @local
 
 fn bool prog_allows_rigid_reuse(TexProgram* prog, bool up_preserved) @local
 {
-	if (prog == null || prog.decals.len() > 0) return false;
+	if (prog == null || prog.decals.len() > 0 || prog.uses_seams) return false;
 
 	foreach (&layer : prog.layers)
 	{
@@ -2000,11 +2041,78 @@ fn BakedMaps*? lookup_or_bake_maps(
 	PartTransferSlice[] transfer_slices = {},
 	TransferredMaps* local_transfer = null,
 	TransferredMaps** out_transfer = null,
-	Mat4d world_xform = kmath::mat4d_identity()) @local
+	Mat4d world_xform = kmath::mat4d_identity(),
+	mesh::PolyMesh* seam_source_mesh = null,
+	SeamTriSpan[] seam_spans = {}) @local
 {
 	if (out_transfer != null) *out_transfer = null;
 
-	ulong cache_key = compute_mesh_bake_hash(work_mesh, bake_opts);
+	bool has_transfer = false;
+	bool full_ao_override = true;
+	sz total_tris = tri.indices.len() / 3;
+	sz covered_tris = 0;
+	foreach (s : transfer_slices)
+	{
+		if (s.part == null || !s.part.has_bake_source) continue;
+		has_transfer = true;
+		BakeTransferOptions tx_opts = build_part_transfer_opts(s.part, bake_opts);
+		if (!tx_opts.bake_ao) full_ao_override = false;
+		covered_tris += s.tri_end > s.tri_start ? s.tri_end - s.tri_start : 0;
+	}
+	if (!has_transfer || covered_tris < total_tris) full_ao_override = false;
+
+	BakeOptions base_opts = bake_opts;
+	if (has_transfer)
+	{
+		base_opts.no_dilation = true;
+		if (full_ao_override) base_opts.disable_ao = true;
+	}
+
+	BakeOccluder* seam_occ = null;
+	int[] tri_seam_ids = {};
+	defer if (tri_seam_ids.len > 0) alloc::free(allocator, tri_seam_ids);
+	ulong seam_span_hash = 0;
+	bool has_seam_span_hash = false;
+	if (base_opts.bake_seams && occluder != null)
+	{
+		seam_occ = occluder.acquire(tri, kmath::vec3d_to_f(work_mesh.pivot), need_bvh: false, need_seams: true, fallback_mesh: work_mesh);
+		if (seam_occ != null)
+		{
+			if (seam_spans.len > 0)
+			{
+				tri_seam_ids = alloc::new_array(allocator, int, total_tris);
+				foreach (&sid : tri_seam_ids) *sid = -1;
+				seam_span_hash = 0xcbf29ce484222325;
+				has_seam_span_hash = true;
+				foreach (sp : seam_spans)
+				{
+					int mid = seam_occ.find_seam_mesh_id(sp.src_mesh);
+					hash_u64(&seam_span_hash, (ulong)(uint)mid);
+					hash_u64(&seam_span_hash, (ulong)sp.tri_start);
+					hash_u64(&seam_span_hash, (ulong)sp.tri_end);
+					sz s0 = math::min(sp.tri_start, total_tris);
+					sz s1 = math::min(sp.tri_end, total_tris);
+					for (sz ti = s0; ti < s1; ti++) tri_seam_ids[ti] = mid;
+				}
+			}
+			else if (!base_opts.has_seam_self_id)
+			{
+				int sid = seam_occ.find_seam_mesh_id(seam_source_mesh != null ? seam_source_mesh : work_mesh);
+				if (sid < 0) sid = seam_occ.find_seam_mesh_id(work_mesh);
+				if (sid >= 0)
+				{
+					base_opts.has_seam_self_id = true;
+					base_opts.seam_self_id = sid;
+				}
+			}
+		}
+	}
+
+	ulong cache_key = compute_mesh_bake_hash(work_mesh, base_opts);
+	if (has_seam_span_hash)
+	{
+		cache_key = kmath::splitmix64(cache_key ^ seam_span_hash);
+	}
 	if (!world_xform.is_identity())
 	{
 		ulong xh = 0x6c62272e07bb0142;
@@ -2026,29 +2134,14 @@ fn BakedMaps*? lookup_or_bake_maps(
 		cache_key = kmath::splitmix64(cache_key ^ sh);
 	}
 
-	bool has_transfer = false;
-	bool full_ao_override = true;
-	sz total_tris = tri.indices.len() / 3;
-	sz covered_tris = 0;
 	foreach (s : transfer_slices)
 	{
 		if (s.part == null || !s.part.has_bake_source) continue;
-		has_transfer = true;
 		BakeTransferOptions tx_opts = build_part_transfer_opts(s.part, bake_opts);
-		if (!tx_opts.bake_ao) full_ao_override = false;
-		covered_tris += s.tri_end > s.tri_start ? s.tri_end - s.tri_start : 0;
 		ulong th = compute_transfer_hash(&s.part.bake_source, tx_opts, s.work_mesh);
 		hash_u64(&th, (ulong)s.tri_start);
 		hash_u64(&th, (ulong)s.tri_end);
 		cache_key = kmath::splitmix64(cache_key ^ th);
-	}
-	if (!has_transfer || covered_tris < total_tris) full_ao_override = false;
-
-	BakeOptions base_opts = bake_opts;
-	if (has_transfer)
-	{
-		base_opts.no_dilation = true;
-		if (full_ao_override) base_opts.disable_ao = true;
 	}
 
 	bool need_bvh = !base_opts.disable_ao || base_opts.bake_thickness;
@@ -2072,8 +2165,10 @@ fn BakedMaps*? lookup_or_bake_maps(
 			return cached;
 		}
 
-		BakeOccluder* occ = occluder.acquire(tri, kmath::vec3d_to_f(work_mesh.pivot), need_bvh);
-		BakedMaps fresh = bake_geometry_maps_with_occluder(work_mesh, tri, occ, base_opts, cache.allocator, src_uv_tri)!;
+		BakeOccluder* occ = occluder.acquire(
+			tri, kmath::vec3d_to_f(work_mesh.pivot), need_bvh, base_opts.bake_seams, work_mesh);
+		BakedMaps fresh = bake_geometry_maps_with_occluder(
+			work_mesh, tri, occ, base_opts, cache.allocator, src_uv_tri, tri_seam_ids)!;
 		bool fresh_owned = true;
 		defer if (fresh_owned) fresh.free();
 
@@ -2101,8 +2196,10 @@ fn BakedMaps*? lookup_or_bake_maps(
 		return cached_geom_ptr;
 	}
 
-	BakeOccluder* occ = occluder.acquire(tri, kmath::vec3d_to_f(work_mesh.pivot), need_bvh);
-	*local_maps = bake_geometry_maps_with_occluder(work_mesh, tri, occ, base_opts, allocator, src_uv_tri)!;
+	BakeOccluder* occ = occluder.acquire(
+		tri, kmath::vec3d_to_f(work_mesh.pivot), need_bvh, base_opts.bake_seams, work_mesh);
+	*local_maps = bake_geometry_maps_with_occluder(
+		work_mesh, tri, occ, base_opts, allocator, src_uv_tri, tri_seam_ids)!;
 	if (has_transfer && local_transfer != null)
 	{
 		sz count = (sz)local_maps.width * (sz)local_maps.height;
@@ -2220,6 +2317,8 @@ struct BakeGeomTarget @local
 	bool ready;
 	mesh::PolyMesh world_mesh;
 	mesh::TriMesh world_tri;
+	mesh::PolyMesh* seam_source_mesh;
+	SeamTriSpan[] seam_spans;
 	Allocator allocator;
 }
 
@@ -2300,6 +2399,7 @@ fn bool? synthesize_atlas_for_materials(
 	}
 
 	bool atlas_need_thickness = opts.bake.bake_thickness;
+	bool atlas_need_seams = opts.bake.bake_seams;
 	bool atlas_double_sided = false;
 	mesh::AlphaMode atlas_alpha_mode = AUTO;
 	bool atlas_has_alpha_cutoff = false;
@@ -2314,6 +2414,7 @@ fn bool? synthesize_atlas_for_materials(
 		progs_by_mat[(sz)mid] = p;
 		if (fallback_prog == null) fallback_prog = p;
 		if (p.uses_thickness) atlas_need_thickness = true;
+		if (p.uses_seams) atlas_need_seams = true;
 		mesh::MaterialDef mdef = scene.material_of(mid);
 		if (mdef.double_sided) atlas_double_sided = true;
 		if (mdef.alpha_mode == BLEND || (mdef.alpha_mode == MASK && atlas_alpha_mode != BLEND)
@@ -2358,6 +2459,7 @@ fn bool? synthesize_atlas_for_materials(
 	BakeOptions atlas_bake = opts.bake;
 	atlas_bake.filter_material = false;
 	atlas_bake.bake_thickness = atlas_need_thickness;
+	atlas_bake.bake_seams = atlas_need_seams;
 
 	BakedMaps atlas_local_maps;
 	defer atlas_local_maps.free();
@@ -2378,7 +2480,9 @@ fn bool? synthesize_atlas_for_materials(
 		transfer_slices,
 		&atlas_local_transfer,
 		&atlas_tx_ptr,
-		geom_target.world_xform)!;
+		geom_target.world_xform,
+		geom_target.seam_source_mesh,
+		geom_target.seam_spans)!;
 
 	BakedPbrTextures atlas_tex = synthesize_pbr_atlas(
 		maps_ptr, progs_by_mat, fallback_prog, opts.synth, allocator, atlas_tx_ptr);
@@ -2450,6 +2554,7 @@ fn void? bake_one_mesh_per_material(
 		mat_bake.filter_material = true;
 		mat_bake.material_filter = mid;
 		if (prog_ptr.uses_thickness) mat_bake.bake_thickness = true;
+		if (prog_ptr.uses_seams) mat_bake.bake_seams = true;
 
 		BakedMaps mat_local_maps;
 		defer mat_local_maps.free();
@@ -2470,7 +2575,9 @@ fn void? bake_one_mesh_per_material(
 			transfer_slices,
 			&mat_local_transfer,
 			&mat_tx_ptr,
-			geom_target.world_xform)!;
+			geom_target.world_xform,
+			geom_target.seam_source_mesh,
+			geom_target.seam_spans)!;
 
 		BakedPbrTextures textures = synthesize_pbr(maps_ptr, prog_ptr, opts.synth, allocator, mat_tx_ptr);
 		out.mat_ids.push(mid);
@@ -2502,6 +2609,7 @@ fn void? bake_one_mesh_shared_uv(
 	sz non_tileable_count = 0;
 	mesh::MatId single_non_tileable_mid = 0;
 	bool need_thickness = opts.bake.bake_thickness;
+	bool need_seams = opts.bake.bake_seams;
 	foreach (mid : distinct)
 	{
 		if (!material_needs_bake(scene, mid, shaders, opts, part_has_bake_source)) continue;
@@ -2514,6 +2622,7 @@ fn void? bake_one_mesh_shared_uv(
 				non_tileable_count++;
 				single_non_tileable_mid = mid;
 				if (opts.override_shader.uses_thickness) need_thickness = true;
+				if (opts.override_shader.uses_seams) need_seams = true;
 			}
 			continue;
 		}
@@ -2528,6 +2637,7 @@ fn void? bake_one_mesh_shared_uv(
 					non_tileable_count++;
 					single_non_tileable_mid = mid;
 					if (sh.uses_thickness) need_thickness = true;
+					if (sh.uses_seams) need_seams = true;
 				}
 				continue;
 			}
@@ -2552,6 +2662,7 @@ fn void? bake_one_mesh_shared_uv(
 
 		BakeOptions shared_bake = opts.bake;
 		shared_bake.bake_thickness = need_thickness;
+		shared_bake.bake_seams = need_seams;
 		if (non_tileable_count == 1 && distinct.len > 1)
 		{
 			// Avoid wasting AO raycasts or overwriting gutters with skipped flat or tileable faces.
@@ -2572,7 +2683,9 @@ fn void? bake_one_mesh_shared_uv(
 			transfer_slices,
 			&local_transfer,
 			&tx_ptr,
-			geom_target.world_xform)!;
+			geom_target.world_xform,
+			geom_target.seam_source_mesh,
+			geom_target.seam_spans)!;
 	}
 
 	foreach (mid : distinct)
@@ -2629,7 +2742,8 @@ fn BakedPart? bake_one_mesh(
 	String node_path = "",
 	bool is_animated = false,
 	bool[] auto_shared_mats = {},
-	List {RigidBakeEntry}* rigid_cache = null) @local
+	List {RigidBakeEntry}* rigid_cache = null,
+	SeamTriSpan[] override_seam_spans = {}) @local
 {
 	bool has_proxy = mesh_has_collider_proxy(src_mesh);
 	if (src_mesh == null || (src_mesh.is_empty() && !(src_mesh.collider_only && has_proxy))) return BAKE_EMPTY_SCENE~;
@@ -3011,6 +3125,8 @@ fn BakedPart? bake_one_mesh(
 		.local_tri = &out.tri,
 		.world_xform = world_xform,
 		.has_world_xform = has_world_xform,
+		.seam_source_mesh = src_mesh,
+		.seam_spans = override_seam_spans,
 		.allocator = allocator,
 	};
 	defer geom_target.free();
@@ -3251,6 +3367,10 @@ fn bool? bake_shared_scene_atlas(
 	transfer_slices.init(allocator);
 	defer transfer_slices.free();
 
+	List {SeamTriSpan} seam_spans;
+	seam_spans.init(allocator);
+	defer seam_spans.free();
+
 	for (sz i = 0; i < work_meshes.len(); i++)
 	{
 		mesh::ScenePart* src_part = scene.parts.get_ref(part_indices[i]);
@@ -3292,6 +3412,11 @@ fn bool? bake_shared_scene_atlas(
 		}
 		foreach (idx : bp.tri.indices) combined_tri.indices.push(idx + base_v);
 		sz tri_end = combined_tri.indices.len() / 3;
+		seam_spans.push({
+			.src_mesh = &src_part.mesh,
+			.tri_start = tri_start,
+			.tri_end = tri_end,
+		});
 		if (src_part.has_bake_source)
 		{
 			transfer_slices.push({
@@ -3340,6 +3465,7 @@ fn bool? bake_shared_scene_atlas(
 		.local_mesh = &combined_poly,
 		.local_tri = &combined_tri,
 		.world_xform = kmath::mat4d_identity(),
+		.seam_spans = seam_spans.array_view(),
 		.allocator = allocator,
 	};
 	BakedPbrTextures atlas_tex;
@@ -3431,7 +3557,9 @@ fn void append_group_meshes_world(
 	mesh::SceneGroup* grp,
 	Mat4d parent_xform,
 	sz* merged_count,
-	Allocator allocator) @local
+	Allocator allocator,
+	sz* tri_cursor = null,
+	List {SeamTriSpan}* seam_spans = null) @local
 {
 	Mat4d cur = parent_xform.mul(grp.local_matrix());
 	bool has_xform = !cur.is_identity();
@@ -3452,11 +3580,24 @@ fn void append_group_meshes_world(
 				{
 					merged.append(&c.mesh);
 				}
+				if (tri_cursor != null)
+				{
+					sz tcount = c.mesh.tri_count();
+					if (seam_spans != null)
+					{
+						seam_spans.push({
+							.src_mesh = &c.mesh,
+							.tri_start = *tri_cursor,
+							.tri_end = *tri_cursor + tcount,
+						});
+					}
+					*tri_cursor += tcount;
+				}
 				(*merged_count)++;
 			case GROUP:
 				if (c.group != null)
 				{
-					append_group_meshes_world(merged, c.group, cur, merged_count, allocator);
+					append_group_meshes_world(merged, c.group, cur, merged_count, allocator, tri_cursor, seam_spans);
 				}
 			case INSTANCES:
 				// Instanced children are preserved separately or flattened by `merge_all`, not merged into one PolyMesh.
@@ -4166,6 +4307,7 @@ fn void? bake_scene_merged(
 	mesh::Scene* scene,
 	BakedScene* baked,
 	bool any_uses_thickness,
+	bool any_uses_seams,
 	ulong occluder_hash,
 	HashMap {mesh::MatId, TexProgram}* shaders,
 	bool[] mat_opaque,
@@ -4193,6 +4335,9 @@ fn void? bake_scene_merged(
 	List {PartTransferSlice} merge_slices;
 	merge_slices.init(allocator);
 	defer merge_slices.free();
+	List {SeamTriSpan} merge_seam_spans;
+	merge_seam_spans.init(allocator);
+	defer merge_seam_spans.free();
 	List {sz} merge_work_idxs;
 	merge_work_idxs.init(allocator);
 	defer merge_work_idxs.free();
@@ -4223,6 +4368,14 @@ fn void? bake_scene_merged(
 			}
 			merged.append(&wm);
 			sz part_tris = wm.tri_count();
+			if (any_uses_seams)
+			{
+				merge_seam_spans.push({
+					.src_mesh = &part.mesh,
+					.tri_start = tri_cursor,
+					.tri_end = tri_cursor + part_tris,
+				});
+			}
 			sz wm_slot = merge_work_meshes.len();
 			merge_work_meshes.push(wm);
 			if (part.has_bake_source)
@@ -4241,6 +4394,16 @@ fn void? bake_scene_merged(
 		else
 		{
 			merged.append(&part.mesh);
+			if (any_uses_seams)
+			{
+				sz part_tris = part.mesh.tri_count();
+				merge_seam_spans.push({
+					.src_mesh = &part.mesh,
+					.tri_start = tri_cursor,
+					.tri_end = tri_cursor + part_tris,
+				});
+				tri_cursor += part_tris;
+			}
 		}
 		merged_count++;
 	}
@@ -4252,14 +4415,21 @@ fn void? bake_scene_merged(
 	foreach (&grp : scene.groups)
 	{
 		if (grp.hidden) continue;
-		append_group_meshes_world(&merged, &grp.group, ident, &merged_count, allocator);
+		append_group_meshes_world(
+			&merged,
+			&grp.group,
+			ident,
+			&merged_count,
+			allocator,
+			any_uses_seams ? &tri_cursor : null,
+			any_uses_seams ? &merge_seam_spans : null);
 	}
 
 	if (merged_count > 0 && merged.faces.len() > 0)
 	{
-		// Keep the original unculled scene as AO/thickness occluder when `cull_hidden` removes contact faces.
+		// Keep the original unculled scene as AO/thickness/seam occluder when `cull_hidden` or seams need per-part identity.
 		SharedOccluder occ = {
-			.scene = opts.cull_hidden ? scene : null,
+			.scene = (opts.cull_hidden || any_uses_seams) ? scene : null,
 			.ao_enabled = !opts.bake.disable_ao,
 			.include_animated = true,
 			.allocator = allocator,
@@ -4268,7 +4438,7 @@ fn void? bake_scene_merged(
 
 		SceneBakeOptions merge_opts = opts;
 		if (any_merge_transfer && opts.cull_hidden) merge_opts.cull_hidden = false;
-		bool merge_occ_hash = opts.cull_hidden && (!opts.bake.disable_ao || any_uses_thickness);
+		bool merge_occ_hash = opts.cull_hidden && (!opts.bake.disable_ao || any_uses_thickness || any_uses_seams);
 		ulong merge_hash = merge_occ_hash ? compute_occluder_scene_hash(scene, include_animated: true) : 0;
 		BakedPart? bp = bake_one_mesh(
 			scene,
@@ -4287,7 +4457,8 @@ fn void? bake_scene_merged(
 			cache,
 			allocator,
 			override_slices: merge_slices.array_view(),
-			node_path: "merged");
+			node_path: "merged",
+			override_seam_spans: merge_seam_spans.array_view());
 		if (catch err = bp)
 		{
 			if (err != BAKE_EMPTY_SCENE) return err~;
@@ -4391,18 +4562,21 @@ fn BakedScene? bake_scene(
 
 	bool any_uses_thickness = opts.bake.bake_thickness
 		|| (opts.override_shader != null && opts.override_shader.uses_thickness);
-	if (!any_uses_thickness && shaders != null)
+	bool any_uses_seams = opts.bake.bake_seams
+		|| (opts.override_shader != null && opts.override_shader.uses_seams);
+	if ((!any_uses_thickness || !any_uses_seams) && shaders != null)
 	{
 		shaders.@each_entry(; entry)
 		{
 			if (entry.value.uses_thickness) any_uses_thickness = true;
+			if (entry.value.uses_seams) any_uses_seams = true;
 		};
 	}
 
 	bool any_non_tileable_bake = scene_needs_non_tileable_bake(scene, shaders, opts);
 	bool has_occluder_hash = any_non_tileable_bake
 		&& (static_visible_non_empty > 1 || opts.cull_hidden)
-		&& (!opts.bake.disable_ao || any_uses_thickness);
+		&& (!opts.bake.disable_ao || any_uses_thickness || any_uses_seams);
 	ulong occluder_hash = has_occluder_hash ? compute_occluder_scene_hash(scene) : 0;
 
 	if (opts.part_name.len > 0)
@@ -4416,7 +4590,7 @@ fn BakedScene? bake_scene(
 	if (opts.merge_all)
 	{
 		bake_scene_merged(
-			scene, &baked, any_uses_thickness, occluder_hash, shaders, mat_opaque,
+			scene, &baked, any_uses_thickness, any_uses_seams, occluder_hash, shaders, mat_opaque,
 			opts, unwrap_angle, unwrap_margin, cache, allocator)!;
 		return baked;
 	}

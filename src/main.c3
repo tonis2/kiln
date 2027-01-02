@@ -75,7 +75,7 @@ Views:
 
 Channels:
   shaded (default), clay (matcap), albedo, normal, roughness, metallic, ao, uv,
-  sheen, clearcoat, anisotropy, specular, transmission, thickness, weights
+  sheen, clearcoat, anisotropy, specular, transmission, thickness, weights, vcolor
 
 Colliders:
   none (default), box, sphere, capsule, convex (quickhull), mesh
@@ -756,7 +756,7 @@ fn CliAction? parse_script_cmd_args(
 	PreviewChannel? channel = preview::parse_channel(opts.channel_str);
 	if (catch channel)
 	{
-		cli_error(err_out, "error: invalid channel '%s' (expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, thickness, or weights)", opts.channel_str);
+		cli_error(err_out, "error: invalid channel '%s' (expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, thickness, weights, or vcolor)", opts.channel_str);
 		return CLI_BAD_ARGS~;
 	}
 	opts.preview_opts.channel = channel;
@@ -847,7 +847,7 @@ fn CliPreparedTextures? prepare_scene_textures(
 		|| opts.has_override
 		|| (opts.bake_materials.len() > 0)
 		|| ev.scene.has_bake_sources()
-		|| (opts.previews.len() > 0 && opts.preview_opts.channel != SHADED && opts.preview_opts.channel != CLAY && opts.preview_opts.channel != WEIGHTS);
+		|| (opts.previews.len() > 0 && opts.preview_opts.channel != SHADED && opts.preview_opts.channel != CLAY && opts.preview_opts.channel != WEIGHTS && opts.preview_opts.channel != VCOLOR);
 
 	if (need_bake)
 	{

@@ -3888,6 +3888,7 @@ enum BuiltinRoute : char @local
 	INSTANCE,
 	EXTRAS,
 	ATLAS,
+	SEAM,
 	MATH,
 	MATERIAL,
 	COLOR,
@@ -3941,6 +3942,15 @@ fn BuiltinRoute classify_core_math_builtin(String name) @local
 		case "instance":  return INSTANCE;
 		case "extras":    return EXTRAS;
 		case "atlas":     return ATLAS;
+		case "seam_blend":
+		case "seam_shade":
+		case "seam_drift":
+		case "seam_cap":
+		case "seam_conform":
+		case "seam_litter":
+		case "seam_join":
+		case "apply_seams":
+			return SEAM;
 		case "abs":
 		case "sqrt":
 		case "sin":
@@ -4345,6 +4355,7 @@ fn Value? EvalCtx.eval_call(&self, Program* prog, Expr e, Value* piped)
 		case INSTANCE:   return self.eval_op_instance(prog, e, args, piped);
 		case EXTRAS:     return self.eval_op_extras(prog, e, args, piped);
 		case ATLAS:      return self.eval_op_atlas(prog, e, args, piped);
+		case SEAM:       return self.eval_seam_builtin(prog, e, callee, args, piped);
 		case MATH:       return self.eval_math_builtin(prog, e, args, piped);
 		case MATERIAL:   return self.eval_material_builtin(prog, e, args, piped);
 		case COLOR:      return self.eval_color_dispatch(prog, e, args, piped);
@@ -6384,6 +6395,7 @@ String[*] embedded_std_modules @feat(WASM) = {
 	"std/masks.kiln",
 	"std/materials.kiln",
 	"std/organic.kiln",
+	"std/seams.kiln",
 	"std/vfx.kiln",
 };
 
@@ -6399,6 +6411,7 @@ fn String? lookup_embedded_std(String raw_path) @local @feat(WASM)
 		case "std/masks.kiln":      return (String)$embed("../../std/masks.kiln");
 		case "std/materials.kiln":  return (String)$embed("../../std/materials.kiln");
 		case "std/organic.kiln":    return (String)$embed("../../std/organic.kiln");
+		case "std/seams.kiln":      return (String)$embed("../../std/seams.kiln");
 		case "std/vfx.kiln":        return (String)$embed("../../std/vfx.kiln");
 		default:                    return EVAL_ERROR~;
 	}

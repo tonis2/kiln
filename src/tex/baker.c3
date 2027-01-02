@@ -65,6 +65,10 @@ struct BakeOptions
 	float ao_radius;             // <= 0 -> auto 0.35 * bbox_diag
 	bool bake_thickness;         // true raytraces inverted-normal hemisphere thickness
 	float thickness_radius;      // <= 0 -> auto 0.35 * bbox_diag
+	bool bake_seams;             // true lazily builds/queries SceneContactField for seam_dist/seam_dot/ground_dist/sky_exposure
+	float seam_radius;           // <= 0 -> auto max(0.5 * bbox_diag, 2.0) meters
+	bool has_seam_self_id;       // true when `seam_self_id` specifies the target mesh id to exclude
+	int seam_self_id;            // target mesh_id inside `BakeOccluder.seam_field` when `has_seam_self_id`
 	float sharp_angle_deg;       // <= 0 -> 35.0 degrees
 	float edge_width;            // <= 0 -> auto 0.035 * bbox_diag capped per feature; > 0 -> explicit meters
 	uint gutter_px;              // 0 -> 8 passes (set `no_dilation = true` to disable)
@@ -81,6 +85,9 @@ struct BakeOccluder
 	List {Vec3f} verts;              // world-space occluder vertices
 	List {collision::Triangle} tris; // occluder triangle index triples
 	collision::TriBVH* bvh;          // ray-query BVH (null if geometry is empty)
+	mesh::SceneContactField seam_field;
+	HashMap {usz, int} seam_mesh_ids;
+	bool has_seam_field;
 }
 
 struct EdgeSegment @private
@@ -132,6 +139,11 @@ struct BakeWorkerCtx @local
 	float ao_bias;
 	bool bake_thickness;
 	float thickness_radius;
+	bool bake_seams;
+	mesh::SceneContactField* seam_field;
+	int seam_self_id;
+	int[] texel_seam_ids;
+	float seam_radius;
 }
 
 fn uint resolve_res(uint res) @private @inline
@@ -267,6 +279,10 @@ fn ulong compute_mesh_bake_hash(mesh::PolyMesh* m, BakeOptions opts = {})
 	hash_f32(&h, opts.ao_radius <= 0.0f ? 0.0f : opts.ao_radius);
 	hash_u64(&h, opts.bake_thickness ? 1 : 0);
 	hash_f32(&h, opts.thickness_radius <= 0.0f ? 0.0f : opts.thickness_radius);
+	hash_u64(&h, opts.bake_seams ? 1 : 0);
+	hash_f32(&h, opts.seam_radius <= 0.0f ? 0.0f : opts.seam_radius);
+	hash_u64(&h, opts.has_seam_self_id ? 1 : 0);
+	hash_u64(&h, opts.has_seam_self_id ? (ulong)(uint)opts.seam_self_id : 0);
 	hash_f32(&h, resolve_sharp_deg(opts.sharp_angle_deg));
 	hash_f32(&h, opts.edge_width <= 0.0f ? 0.0f : opts.edge_width);
 	hash_u64(&h, (ulong)resolve_gutter(opts));
@@ -834,12 +850,15 @@ fn double rasterize_uv_attributes(
 	Vec3f bbox_size,
 	bool filter_material,
 	mesh::MatId material_filter,
-	BakedMaps* maps) @local
+	BakedMaps* maps,
+	int[] tri_seam_ids = {},
+	int[] texel_seam_ids = {}) @local
 {
 	uint res = maps.width;
 	float f_res = (float)res;
 	bool has_tangents = target_tri.tangents.len() == target_tri.positions.len();
 	sz tri_count = target_tri.indices.len() / 3;
+	bool has_seam_ids = tri_seam_ids.len == tri_count && texel_seam_ids.len >= (sz)res * (sz)res;
 	bool has_tri_mats = target_tri.tri_materials.len() == tri_count;
 	bool has_src = src_uv_tri != null
 		&& src_uv_tri.indices.len() == target_tri.indices.len()
@@ -1001,6 +1020,7 @@ fn double rasterize_uv_attributes(
 				float curv = math::clamp(cv0 * w0 + cv1 * w1 + cv2 * w2, -1.0f, 1.0f);
 				sz dst_idx = row_off + (sz)x;
 				write_raster_texel(maps, dst_idx, wp, n, tan, curv, (uint)tri_mat, bbox_min, bbox_size);
+				if (has_seam_ids) texel_seam_ids[dst_idx] = tri_seam_ids[ti];
 				if (has_src)
 				{
 					maps.src_uv[dst_idx] = suv0 * w0 + suv1 * w1 + suv2 * w2;
@@ -1029,6 +1049,7 @@ fn double rasterize_uv_attributes(
 						n, has_tangents, t0, t1, t2, w, w, w, has_tri_uv_tb, tri_t, tri_b);
 					float curv = math::clamp((cv0 + cv1 + cv2) * w, -1.0f, 1.0f);
 					write_raster_texel(maps, c_idx, wp, n, tan, curv, (uint)tri_mat, bbox_min, bbox_size);
+					if (has_seam_ids) texel_seam_ids[c_idx] = tri_seam_ids[ti];
 					if (has_src)
 					{
 						maps.src_uv[c_idx] = (suv0 + suv1 + suv2) * w;
@@ -1581,6 +1602,50 @@ fn void BakeOccluder.init_excluding_part(
 }
 
 <*
+ Lazily build the tagged `SceneContactField` on `self` for seam baking queries.
+
+ @param [&inout] self : "Occluder container owning the lazy seam field"
+ @param [in] occluder_scene : "Optional scene providing tagged cross-part geometry"
+ @param [in] fallback_mesh : "Fallback mesh when `occluder_scene` is null"
+*>
+fn void BakeOccluder.ensure_seam_field(
+	&self,
+	mesh::Scene* occluder_scene,
+	mesh::PolyMesh* fallback_mesh = null)
+{
+	if (self.has_seam_field) return;
+	Allocator a = self.allocator != null ? self.allocator : mem;
+	self.allocator = a;
+	self.seam_field.init(a);
+	self.seam_mesh_ids.init(a);
+	if (occluder_scene != null)
+	{
+		self.seam_field.add_scene(occluder_scene, {}, 0.0, &self.seam_mesh_ids);
+	}
+	else if (fallback_mesh != null)
+	{
+		int id = self.seam_field.add_polymesh(fallback_mesh, kmath::mat4d_identity());
+		self.seam_mesh_ids[(usz)fallback_mesh] = id;
+	}
+	self.seam_field.build();
+	self.has_seam_field = true;
+}
+
+<*
+ Look up the `mesh_id` assigned to `m` inside `self.seam_field`.
+
+ @param [&in] self : "Occluder container to query"
+ @param [in] m : "Mesh pointer originally indexed into `self.seam_field`"
+
+ @return "Assigned `mesh_id`, or `-1` when absent or unbuilt"
+*>
+fn int BakeOccluder.find_seam_mesh_id(&self, mesh::PolyMesh* m)
+{
+	if (!self.has_seam_field || m == null) return -1;
+	return self.seam_mesh_ids[(usz)m] ?? -1;
+}
+
+<*
  Release all geometry buffers and BVH nodes owned by `self`.
 
  @param [&inout] self : "Occluder container to free"
@@ -1588,6 +1653,11 @@ fn void BakeOccluder.init_excluding_part(
 fn void BakeOccluder.free(&self)
 {
 	if (self.bvh != null) self.bvh.free();
+	if (self.has_seam_field)
+	{
+		self.seam_field.free();
+		self.seam_mesh_ids.free();
+	}
 	self.verts.free();
 	self.tris.free();
 	*self = {};
@@ -1837,6 +1907,22 @@ fn void bake_scanline_band(BakeWorkerCtx* ctx) @local
 					ctx.bvh, pos, n, x, y, thick_samples, ctx.thickness_radius, ctx.ao_bias);
 			}
 
+			if (ctx.bake_seams && ctx.seam_field != null)
+			{
+				int self_id = (ctx.texel_seam_ids.len > 0 && idx < ctx.texel_seam_ids.len)
+					? ctx.texel_seam_ids[idx]
+					: ctx.seam_self_id;
+				Vec3d wp = { (double)pos.x, (double)pos.y, (double)pos.z };
+				Vec3d wn = { (double)n.x, (double)n.y, (double)n.z };
+				mesh::SeamContactHit hit = ctx.seam_field.nearest_other(wp, self_id, "", (double)ctx.seam_radius);
+				maps.seam_dist[idx] = hit.hit ? (float)hit.dist : ctx.seam_radius;
+				maps.seam_dot[idx] = hit.hit ? (float)math::clamp(wn.dot(hit.normal), -1.0, 1.0) : 0.0f;
+				mesh::SeamContactHit ghit = ctx.seam_field.nearest_ground(wp, self_id, (double)ctx.seam_radius);
+				maps.ground_dist[idx] = ghit.hit ? (float)ghit.dist : ctx.seam_radius;
+				maps.sky_exposure[idx] = (float)ctx.seam_field.sky_exposure(
+					wp, wn, -1, 16, math::max(10.0, (double)ctx.seam_radius * 4.0));
+			}
+
 			float sharp_convex = ctx.convex_edges.eval_proximity(pos, n);
 			float concave = ctx.concave_edges.eval_proximity(pos, n);
 			blend_texel_curvature_and_cavity(maps, idx, maps.curvature[idx], sharp_convex, concave, ao);
@@ -1852,6 +1938,7 @@ fn bool dilate_uv_texel(
 	uint x,
 	uint y,
 	bool has_thickness,
+	bool has_seams,
 	bool has_src_uv,
 	bool has_src_tan) @local
 {
@@ -1874,6 +1961,10 @@ fn bool dilate_uv_texel(
 	float ao_sum = 0.0f;
 	float contact_ao_sum = 0.0f;
 	float thick_sum = 0.0f;
+	float seam_dist_sum = 0.0f;
+	float seam_dot_sum = 0.0f;
+	float ground_dist_sum = 0.0f;
+	float sky_exp_sum = 0.0f;
 	float wear_sum = 0.0f;
 	float cav_sum = 0.0f;
 	float curv_sum = 0.0f;
@@ -1921,6 +2012,13 @@ fn bool dilate_uv_texel(
 			ao_sum += maps.ao[n_idx];
 			contact_ao_sum += maps.contact_ao[n_idx];
 			if (has_thickness) thick_sum += maps.thickness[n_idx];
+			if (has_seams)
+			{
+				seam_dist_sum += maps.seam_dist[n_idx];
+				seam_dot_sum += maps.seam_dot[n_idx];
+				ground_dist_sum += maps.ground_dist[n_idx];
+				sky_exp_sum += maps.sky_exposure[n_idx];
+			}
 			wear_sum += maps.edge_wear[n_idx];
 			cav_sum += maps.cavity[n_idx];
 			curv_sum += maps.curvature[n_idx];
@@ -1951,6 +2049,13 @@ fn bool dilate_uv_texel(
 	maps.ao[idx] = ao_sum * inv;
 	maps.contact_ao[idx] = contact_ao_sum * inv;
 	if (has_thickness) maps.thickness[idx] = thick_sum * inv;
+	if (has_seams)
+	{
+		maps.seam_dist[idx] = seam_dist_sum * inv;
+		maps.seam_dot[idx] = seam_dot_sum * inv;
+		maps.ground_dist[idx] = ground_dist_sum * inv;
+		maps.sky_exposure[idx] = sky_exp_sum * inv;
+	}
 	maps.edge_wear[idx] = wear_sum * inv;
 	maps.cavity[idx] = cav_sum * inv;
 	maps.curvature[idx] = curv_sum * inv;
@@ -1975,6 +2080,7 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @pr
 	uint h = maps.height;
 	sz count = (sz)w * (sz)h;
 	bool has_thickness = maps.has_thickness;
+	bool has_seams = maps.has_seams && maps.seam_dist.len >= count;
 	bool has_src_uv = maps.src_uv.len >= count;
 	bool has_src_tan = maps.src_tangent.len >= count;
 	bool[] cur_valid = alloc::new_array(allocator, bool, count);
@@ -1991,7 +2097,7 @@ fn void dilate_uv_gutters(BakedMaps* maps, uint passes, Allocator allocator) @pr
 			for (uint x = 0; x < w; x++)
 			{
 				if (cur_valid[row + (sz)x]) continue;
-				if (dilate_uv_texel(maps, cur_valid, x, y, has_thickness, has_src_uv, has_src_tan))
+				if (dilate_uv_texel(maps, cur_valid, x, y, has_thickness, has_seams, has_src_uv, has_src_tan))
 				{
 					any_filled = true;
 				}
@@ -2006,6 +2112,7 @@ fn void? validate_bake_inputs(mesh::TriMesh* target_tri, BakeOptions opts) @priv
 {
 	if (!math::is_finite(opts.ao_radius)
 		|| !math::is_finite(opts.thickness_radius)
+		|| !math::is_finite(opts.seam_radius)
 		|| !math::is_finite(opts.sharp_angle_deg)
 		|| !math::is_finite(opts.edge_width))
 	{
@@ -2046,7 +2153,8 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 	BakeOccluder* occluder,
 	BakeOptions opts = {},
 	Allocator allocator = mem,
-	mesh::TriMesh* src_uv_tri = null)
+	mesh::TriMesh* src_uv_tri = null,
+	int[] tri_seam_ids = {})
 {
 	validate_bake_inputs(target_tri, opts)!;
 
@@ -2068,6 +2176,7 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 	uint ao_samples = resolve_ao_samples(opts);
 	float ao_radius = opts.ao_radius > 0.0f ? opts.ao_radius : math::max(0.35f * bbox_diag, 1e-3f);
 	float thickness_radius = opts.thickness_radius > 0.0f ? opts.thickness_radius : math::max(0.35f * bbox_diag, 1e-3f);
+	float seam_radius = opts.seam_radius > 0.0f ? opts.seam_radius : math::max(0.5f * bbox_diag, 2.0f);
 	float ao_bias = math::max(1e-4f, 0.0015f * bbox_diag);
 	float sharp_deg = resolve_sharp_deg(opts.sharp_angle_deg);
 	float edge_width = opts.edge_width > 0.0f ? opts.edge_width : math::max(0.035f * bbox_diag, 1e-4f);
@@ -2079,6 +2188,17 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 	maps.init(res, res, allocator);
 	maps.bbox_size = bbox_size;
 	maps.mesh_hash = compute_mesh_bake_hash(target_mesh, opts);
+
+	bool do_seams = opts.bake_seams && occluder != null && occluder.has_seam_field;
+	if (do_seams) maps.alloc_seam_maps(seam_radius);
+	sz total_tris = target_tri.indices.len() / 3;
+	int[] texel_seam_ids = {};
+	if (do_seams && tri_seam_ids.len == total_tris && total_tris > 0)
+	{
+		texel_seam_ids = alloc::new_array(allocator, int, (sz)res * (sz)res);
+		foreach (&sid : texel_seam_ids) *sid = -1;
+	}
+	defer if (texel_seam_ids.len > 0) alloc::free(allocator, texel_seam_ids);
 
 	double total_area_3d = 0.0;
 	bool respect_face_smooth = opts.sharp_angle_deg <= 0.0f;
@@ -2116,7 +2236,9 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 			bbox_size,
 			opts.filter_material,
 			opts.material_filter,
-			&maps);
+			&maps,
+			tri_seam_ids,
+			texel_seam_ids);
 	};
 
 	sz valid_texels = 0;
@@ -2137,6 +2259,9 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 	collision::TriBVH* bvh = (need_bvh && occluder != null) ? occluder.bvh : null;
 	bool do_thickness = opts.bake_thickness && bvh != null;
 	maps.has_thickness = do_thickness;
+	int eff_self_id = opts.has_seam_self_id
+		? opts.seam_self_id
+		: (occluder != null ? occluder.find_seam_mesh_id(target_mesh) : -1);
 
 	@pool()
 	{
@@ -2158,6 +2283,11 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 				.ao_bias = ao_bias,
 				.bake_thickness = do_thickness,
 				.thickness_radius = thickness_radius,
+				.bake_seams = do_seams,
+				.seam_field = do_seams ? &occluder.seam_field : null,
+				.seam_self_id = eff_self_id,
+				.texel_seam_ids = texel_seam_ids,
+				.seam_radius = seam_radius,
 			};
 		}
 		run_worker_bands(ctxs.ptr, BakeWorkerCtx::size, ctxs.len, &bake_worker_run);
@@ -2170,12 +2300,13 @@ fn BakedMaps? bake_geometry_maps_with_occluder(
 <*
  Bake UV-space 3D geometry maps (world position, smooth unit normal, bent normal, tangent,
  normalized Y-up bounding-box coordinates, multi-scale signed geometric curvature, cross-part
- `TriBVH` ambient occlusion, optional thickness, convex edge wear, and concave cavity) for `target_mesh`.
+ `TriBVH` ambient occlusion, optional thickness, optional seam channels, convex edge wear,
+ and concave cavity) for `target_mesh`.
 
  @param [&in] target_mesh : "Source polygonal mesh (provides sharp feature edges and world pivot)"
  @param [&in] target_tri : "Triangulated target mesh carrying per-vertex UVs"
- @param [in] occluder_scene : "Optional scene for cross-part AO and thickness; defaults to `target_tri` when null"
- @param opts : "Resolution, AO, thickness, sharp edge, material filter, dilation, and threading options"
+ @param [in] occluder_scene : "Optional scene for cross-part AO, thickness, and seam channels; defaults to `target_tri` when null"
+ @param opts : "Resolution, AO, thickness, seams, sharp edge, material filter, dilation, and threading options"
  @param [&inout] allocator : "Owner allocator for the returned `BakedMaps`"
 
  @return "Owned `BakedMaps`; caller must call `free()`"
@@ -2192,11 +2323,34 @@ fn BakedMaps? bake_geometry_maps(
 
 	BakeOccluder local_occ;
 	bool has_occ = false;
-	if (resolve_ao_samples(opts) > 0 || opts.bake_thickness)
+	bool need_bvh = resolve_ao_samples(opts) > 0 || opts.bake_thickness;
+	if (need_bvh || opts.bake_seams)
 	{
-		Vec3f pivot_f = kmath::vec3d_to_f(target_mesh.pivot);
-		local_occ.init(occluder_scene, target_tri, pivot_f, allocator);
+		if (need_bvh)
+		{
+			Vec3f pivot_f = kmath::vec3d_to_f(target_mesh.pivot);
+			local_occ.init(occluder_scene, target_tri, pivot_f, allocator);
+		}
+		else
+		{
+			local_occ.allocator = allocator;
+			local_occ.verts.init(allocator);
+			local_occ.tris.init(allocator);
+		}
 		has_occ = true;
+		if (opts.bake_seams)
+		{
+			local_occ.ensure_seam_field(occluder_scene, target_mesh);
+			if (!opts.has_seam_self_id)
+			{
+				int sid = local_occ.find_seam_mesh_id(target_mesh);
+				if (sid >= 0)
+				{
+					opts.has_seam_self_id = true;
+					opts.seam_self_id = sid;
+				}
+			}
+		}
 	}
 	defer if (has_occ) local_occ.free();
 

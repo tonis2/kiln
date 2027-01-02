@@ -32,6 +32,8 @@ enum VColorSource : char
 	AO,
 	CONSTANT,
 	IMAGE,
+	CONTACT,
+	SKY,
 }
 
 <* Channel blending operator for `op_paint_vcolor`. *>
@@ -83,6 +85,16 @@ struct PaintVColorOpts
 	Vec4d img_uv_rect;      // `IMAGE`: sub-rect `(u0, v0, u1, v1)` (defaults to full image when zero-area)
 	bool has_img_bounds;    // `IMAGE`: use `img_bounds` `(min_x, min_z, max_x, max_z)` instead of mesh AABB
 	Vec4d img_bounds;       // `IMAGE`: explicit world XZ bounds `(min_x, min_z, max_x, max_z)`
+	SceneContactField* contact_field; // `CONTACT`/`SKY`: borrowed world-space contact field
+	int contact_exclude_mesh_id;      // `CONTACT`: mesh id to ignore (`-1` skips none)
+	String contact_tag;     // `CONTACT`: optional neighbor tag filter
+	double reach;           // `CONTACT`: reach distance in meters (falls back to `radius` when `<= 0`)
+	double climb;           // `CONTACT`: additional distance/climb fraction
+	Vec3d wind;             // `CONTACT`: horizontal wind travel direction
+	double lee;             // `CONTACT`: leeward multiplier (`<= 0` defaults to `1.0`)
+	double windward;        // `CONTACT`: windward multiplier (`<= 0` defaults to `1.0`)
+	double overhang;        // `CONTACT`: overhang multiplier (`< 0` defaults to `1.0`)
+	int sky_rays;           // `SKY`: upper-hemisphere sample count (`<= 0` defaults to `SEAM_DEFAULT_SKY_RAYS`)
 }
 
 struct PolylineHit @local
@@ -92,7 +104,7 @@ struct PolylineHit @local
 	double side_d;
 }
 
-struct VertAdj @local
+struct VertAdj @private
 {
 	sz[] offsets;
 	uint[] neighbors;
@@ -194,7 +206,7 @@ fn PolylineHit closest_on_polyline(Vec3d p, Vec3d[] path, bool use_3d) @local
 	return { .closest = best_q, .dist = math::sqrt(best_d2), .side_d = best_side_d };
 }
 
-fn VertAdj build_vert_adj(PolyMesh* m) @local
+fn VertAdj build_vert_adj(PolyMesh* m) @private
 {
 	sz nv = m.verts.len();
 	sz[] offsets = alloc::new_array(tmem, sz, nv + 1);
@@ -235,7 +247,7 @@ fn VertAdj build_vert_adj(PolyMesh* m) @local
 	return { .offsets = offsets, .neighbors = neighbors };
 }
 
-fn Vec3d[] compute_vertex_normals(PolyMesh* m) @local
+fn Vec3d[] compute_vertex_normals(PolyMesh* m) @private
 {
 	sz nv = m.verts.len();
 	Vec3d[] vnorms = alloc::new_array(tmem, Vec3d, nv);
@@ -312,7 +324,7 @@ fn void compute_vertex_ao_with_adj(PolyMesh* m, VertAdj* adj, double radius, dou
 	}
 }
 
-fn void blur_vertex_weights(sz nv, VertAdj* adj, int blur_passes, double[] weights) @local
+fn void blur_vertex_weights(sz nv, VertAdj* adj, int blur_passes, double[] weights) @private
 {
 	double[] tmp = alloc::new_array(tmem, double, nv);
 	for (int pass = 0; pass < blur_passes; pass++)
@@ -358,7 +370,7 @@ fn void compute_vertex_ao(PolyMesh* m, double radius, int blur, double[] out_ao)
 	for (sz vi = 0; vi < nv; vi++) out_ao[vi] = weights[vi];
 }
 
-fn float blend_vcolor_channel(float dst, float src, VColorBlend mode) @local @inline
+fn float blend_vcolor_channel(float dst, float src, VColorBlend mode) @private @inline
 {
 	float out;
 	switch (mode)
@@ -777,6 +789,48 @@ fn void op_paint_vcolor(PolyMesh* m, PaintVColorOpts opts, bool[] face_mask = {}
 
 	switch (opts.source)
 	{
+		case CONTACT:
+			if (opts.contact_field != null && opts.contact_field.tris.len() > 0)
+			{
+				Vec3d[] vnorms = compute_vertex_normals(m);
+				double base_w = opts.reach > 0.0 ? opts.reach : (opts.radius > 0.0 ? opts.radius : 0.3);
+				double ext_w = base_w * (1.0 + math::max(opts.climb, 0.0));
+				double lee_f = opts.lee > 0.0 ? opts.lee : 1.0;
+				double wind_f = opts.windward > 0.0 ? opts.windward : 1.0;
+				double over_f = opts.overhang >= 0.0 ? opts.overhang : 1.0;
+				double query_r = ext_w * 2.5 * math::max(math::max(lee_f, wind_f), 1.0);
+				for (sz vi = 0; vi < nv; vi++)
+				{
+					SeamContactHit hit = opts.contact_field.nearest_other(
+						m.verts[vi], opts.contact_exclude_mesh_id, opts.contact_tag, query_r);
+					if (!hit.hit) continue;
+					Vec3d vn = vnorms[vi].dot(vnorms[vi]) > 0.5 ? vnorms[vi] : (Vec3d){ 0.0, 1.0, 0.0 };
+					double eff_w = seam_effective_width(ext_w, vn, hit.normal, opts.wind, lee_f, wind_f, over_f);
+					if (eff_w > 1e-6) weights[vi] = 1.0 - kmath::smoothstep_d(0.0, eff_w, hit.dist);
+				}
+			}
+
+		case SKY:
+			Vec3d[] vnorms = compute_vertex_normals(m);
+			int rays = opts.sky_rays > 0 ? opts.sky_rays : SEAM_DEFAULT_SKY_RAYS;
+			SceneContactField* field = opts.contact_field;
+			SceneContactField local_field;
+			bool owns_field = false;
+			if (field == null)
+			{
+				local_field.init(tmem);
+				owns_field = true;
+				(void)local_field.add_polymesh(m, kmath::mat4d_identity());
+				local_field.build();
+				field = &local_field;
+			}
+			defer if (owns_field) local_field.free();
+			for (sz vi = 0; vi < nv; vi++)
+			{
+				Vec3d vn = vnorms[vi].dot(vnorms[vi]) > 0.5 ? vnorms[vi] : (Vec3d){ 0.0, 1.0, 0.0 };
+				weights[vi] = field.sky_exposure(m.verts[vi], vn, -1, rays, 10.0);
+			}
+
 		case SLOPE:
 			Vec3d[] vnorms = compute_vertex_normals(m);
 			for (sz vi = 0; vi < nv; vi++)

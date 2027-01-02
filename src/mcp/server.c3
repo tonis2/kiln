@@ -89,7 +89,7 @@ const String SCHEMA_EXPORT_BAKE_PROPS @local =
 	`"ao_samples":{"type":"integer","description":"Hemisphere raytraced AO samples per texel when baking (default 32; 0 disables AO)."},`
 	`"ao_in_albedo":{"type":"number","description":"Linear-space crevice AO grounding folded into albedo (0..1, default 0.30; 0 disables)."},`
 	`"edge_width":{"type":"number","description":"Sharp edge_wear/cavity falloff width in meters (0 = auto 3.5% bbox diag capped per feature, > 0 = explicit width)."},`
-	`"channel":{"type":"string","enum":["shaded","clay","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness","weights"],"description":"Preview output channel (default shaded; 'clay' renders unbaked matcap; 'weights' renders unbaked bone weights; PBR channels auto-bake)."},`
+	`"channel":{"type":"string","enum":["shaded","clay","albedo","normal","roughness","metallic","ao","uv","sheen","clearcoat","anisotropy","specular","transmission","thickness","weights","vcolor"],"description":"Preview output channel (default shaded; 'clay' renders unbaked matcap; 'weights' renders unbaked bone weights; 'vcolor' renders unbaked vertex colors/masks; PBR channels auto-bake)."},`
 	`"maps_dir":{"type":"string","description":"Optional directory to write baked PBR PNG or KTX2 maps matching textures (albedo, orm, normal, emissive)."},`
 	`"preset":{"type":"string","description":"Optional global smart material preset override applied to every baked material."},`
 	`"textures":{"type":"string","enum":["png","ktx2","uastc","etc1s"],"description":"Embedded glTF texture format when baking (default png; ktx2 uses ETC1S for color/emissive and UASTC for normal/ORM)."},`
@@ -2189,7 +2189,7 @@ fn ExportBakeArgs? parse_export_bake_args(Object* args, DString* detail) @local
 	PreviewChannel? parsed_channel = preview::parse_channel(channel_str);
 	if (catch parsed_channel)
 	{
-		detail.appendf("invalid channel `%s`: expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, thickness, or weights", channel_str);
+		detail.appendf("invalid channel `%s`: expected shaded, clay, albedo, normal, roughness, metallic, ao, uv, sheen, clearcoat, anisotropy, specular, transmission, thickness, weights, or vcolor", channel_str);
 		return TOOL_BAD_ARGS~;
 	}
 	if (bake_res < 0)
@@ -2326,7 +2326,7 @@ fn PreparedTextures? prepare_baked_or_direct_scene(
 		|| eb.has_override
 		|| (eb.bake_materials.len() > 0)
 		|| ev.scene.has_bake_sources()
-		|| (allow_channel_auto_bake && eb.preview_opts.channel != SHADED && eb.preview_opts.channel != CLAY && eb.preview_opts.channel != WEIGHTS);
+		|| (allow_channel_auto_bake && eb.preview_opts.channel != SHADED && eb.preview_opts.channel != CLAY && eb.preview_opts.channel != WEIGHTS && eb.preview_opts.channel != VCOLOR);
 
 	if (need_bake)
 	{

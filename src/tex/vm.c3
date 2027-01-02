@@ -80,6 +80,10 @@ enum TexOpKind : char
 	LOAD_AO,
 	LOAD_CONTACT_AO,
 	LOAD_THICKNESS,
+	LOAD_SEAM_DIST,
+	LOAD_SEAM_DOT,
+	LOAD_GROUND_DIST,
+	LOAD_SKY_EXPOSURE,
 	LOAD_EDGE_WEAR,
 	LOAD_CAVITY,
 	LOAD_CURVATURE,
@@ -680,6 +684,20 @@ struct TexExportLayerDesc
 	float bump_distance;
 	<* Layer parallax/bump strength multiplier (default `1.0`). *>
 	float bump_strength;
+	<* Mishkinis height-blending sharpness in `[0, 1]` (`0` = linear blend). *>
+	float height_blend;
+	<* Additive height offset for height-blending (default `0.0`). *>
+	float height_offset;
+	<* Optional grayscale detail noise expression breaking up mid-weight transitions. *>
+	TexExprRef detail;
+	<* Detail breakup amplitude in `[0, 1]` (`0` = disabled; defaults to `0.5` when `detail` is set). *>
+	float detail_strength;
+	<* UV transform scale for `detailTexture` (`{ 1, 1 }` default). *>
+	Vec2f detail_uv_scale;
+	<* UV transform offset for `detailTexture` (`{ 0, 0 }` default). *>
+	Vec2f detail_uv_offset;
+	<* True when `detail_uv_scale` or `detail_uv_offset` was explicitly authored. *>
+	bool has_detail_uv_transform;
 	<* Layer emissive color (constant factor or dynamic emissive map). *>
 	TexColorVal emissive;
 	<* Emissive intensity multiplier (default `1.0`). *>
@@ -761,6 +779,8 @@ struct TexProgram
 	bool is_procedural;
 	<* True when any instruction reads `LOAD_THICKNESS`, enabling lazy thickness baking. *>
 	bool uses_thickness;
+	<* True when any instruction reads a seam context opcode, enabling lazy seam baking. *>
+	bool uses_seams;
 	<* True when any stage assigns `detail` / `detail_bump`, enabling Pass 2 RNM micro-normal synthesis. *>
 	bool uses_detail_bump;
 	<* True when any stage assigns `normal_strength`, enabling per-texel normal scaling. *>
@@ -919,6 +939,7 @@ fn TexProgram TexProgram.clone(&self, Allocator allocator)
 	copy.seed = self.seed;
 	copy.is_procedural = self.is_procedural;
 	copy.uses_thickness = self.uses_thickness;
+	copy.uses_seams = self.uses_seams;
 	copy.uses_detail_bump = self.uses_detail_bump;
 	copy.uses_normal_strength = self.uses_normal_strength;
 	copy.uses_normal_map = self.uses_normal_map;
@@ -1198,6 +1219,13 @@ fn bool tex_export_layer_eq(TexExportLayerDesc* a, TexExportLayerDesc* b) @local
 		&& tex_expr_ref_eq(&a.normal_strength, &b.normal_strength)
 		&& a.bump_distance == b.bump_distance
 		&& a.bump_strength == b.bump_strength
+		&& a.height_blend == b.height_blend
+		&& a.height_offset == b.height_offset
+		&& tex_expr_ref_eq(&a.detail, &b.detail)
+		&& a.detail_strength == b.detail_strength
+		&& tex_vec2_eq(a.detail_uv_scale, b.detail_uv_scale)
+		&& tex_vec2_eq(a.detail_uv_offset, b.detail_uv_offset)
+		&& a.has_detail_uv_transform == b.has_detail_uv_transform
 		&& tex_color_val_eq(&a.emissive, &b.emissive)
 		&& tex_expr_ref_eq(&a.emissive_strength, &b.emissive_strength)
 		&& tex_expr_ref_eq(&a.mask, &b.mask)
@@ -1245,6 +1273,7 @@ fn bool TexProgram.equals(&self, TexProgram* other)
 		|| self.seed != other.seed
 		|| self.is_procedural != other.is_procedural
 		|| self.uses_thickness != other.uses_thickness
+		|| self.uses_seams != other.uses_seams
 		|| self.uses_detail_bump != other.uses_detail_bump
 		|| self.uses_normal_strength != other.uses_normal_strength
 		|| self.uses_normal_map != other.uses_normal_map
@@ -2860,6 +2889,14 @@ fn void exec_code_slice(
 				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.contact_ao;
 			case LOAD_THICKNESS:
 				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.thickness;
+			case LOAD_SEAM_DIST:
+				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.seam_dist;
+			case LOAD_SEAM_DOT:
+				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.seam_dot;
+			case LOAD_GROUND_DIST:
+				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.ground_dist;
+			case LOAD_SKY_EXPOSURE:
+				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.sky_exposure;
 			case LOAD_EDGE_WEAR:
 				if (vm.sp < (int)TEX_VM_STACK_CAP) vm.sstack[vm.sp++] = ctx.edge_wear;
 			case LOAD_CAVITY:

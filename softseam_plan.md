@@ -1,7 +1,7 @@
 # kiln — SoftSeam Offline Contact Blending & Scene Dressing Plan
 
 ## Status
-- **Proposed / Future Work** (not yet implemented).
+- **Implemented (Phases 1–5)** across `kiln`, `gltf.c3` (`CUSTOM_materials_layers` optional `heightBlend`, `heightOffset`, `detailTexture`, `detailStrength`), and `three.c3` (`COLOR_1` `mask_colors` stream + Mishkinis height-blending and detail breakup in `LayeredMaterial`).
 - **Reference project:** [`impossible-things-studio/softseam`](https://github.com/impossible-things-studio/softseam) (MIT, Impossible Things Studio) — live WebGPU mesh-to-mesh seam blending, covers, drifts, and litter for three.js.
 - **Goal:** Provide a declarative, area-scoped, deterministic offline system in `kiln` that grounds meshes into their environment (sand/snow drifts along wall edges, moss/snow cushions on upward ledges, contact dirt/dampness climbing edges, contact-hugging pebbles/leaves/tufts, and optional terrain conforming or rock-outcrop joining). Designed to work cleanly for **both** shared-texture tiled game scenes (like `kiln_plaza_game`) and uniquely baked PBR hero assets, paired with a small companion upgrade in `three.c3`.
 

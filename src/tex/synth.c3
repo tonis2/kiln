@@ -299,6 +299,15 @@ fn EvalCtx build_eval_ctx(
 	if (bn.dot(bn) < 0.5f) bn = n;
 	float thick = maps.thickness.len >= count ? math::clamp(maps.thickness[idx], 0.0f, 1.0f) : 1.0f;
 	float cao = maps.contact_ao.len >= count ? math::clamp(maps.contact_ao[idx], 0.0f, 1.0f) : math::clamp(maps.ao[idx], 0.0f, 1.0f);
+	bool has_seam_data = maps.has_seams
+		&& maps.seam_dist.len >= count
+		&& maps.seam_dot.len >= count
+		&& maps.ground_dist.len >= count
+		&& maps.sky_exposure.len >= count;
+	float seam_dist = has_seam_data ? math::max(maps.seam_dist[idx], 0.0f) : 10.0f;
+	float seam_dot = has_seam_data ? math::clamp(maps.seam_dot[idx], -1.0f, 1.0f) : 0.0f;
+	float ground_dist = has_seam_data ? math::max(maps.ground_dist[idx], 0.0f) : 10.0f;
+	float sky_exp = has_seam_data ? math::clamp(maps.sky_exposure[idx], 0.0f, 1.0f) : kmath::smoothstep_f(-0.35f, 0.15f, n.y);
 	Vec4f tan = idx < maps.tangent.len ? maps.tangent[idx] : (Vec4f){ 0, 0, 0, 0 };
 	return {
 		.pos = maps.position[idx],
@@ -312,6 +321,10 @@ fn EvalCtx build_eval_ctx(
 		.cavity = math::clamp(maps.cavity[idx], 0.0f, 1.0f),
 		.curvature = curv,
 		.thickness = thick,
+		.seam_dist = seam_dist,
+		.seam_dot = seam_dot,
+		.ground_dist = ground_dist,
+		.sky_exposure = sky_exp,
 		.u = u,
 		.v = v,
 		.time = maps.time,
@@ -3093,6 +3106,12 @@ fn void synthesize_export_layers(
 			.metal_factor = 1.0f,
 			.bump_strength = desc.bump_strength,
 			.bump_distance = desc.bump_distance,
+			.height_blend = desc.height_blend,
+			.height_offset = desc.height_offset,
+			.detail_strength = desc.detail_strength,
+			.detail_uv_scale = desc.detail_uv_scale,
+			.detail_uv_offset = desc.detail_uv_offset,
+			.has_detail_uv_transform = desc.has_detail_uv_transform,
 			.uv_scale = desc.uv_scale,
 			.uv_offset = desc.uv_offset,
 			.has_uv_transform = desc.has_uv_transform,
@@ -3112,6 +3131,7 @@ fn void synthesize_export_layers(
 		bool dyn_normal_map = desc.normal_map.valid;
 		bool dyn_height = desc.height.valid && !desc.height.is_const;
 		bool dyn_emissive = desc.emissive.valid && desc.emissive.is_dynamic;
+		bool dyn_detail = desc.detail.valid && !desc.detail.is_const;
 		bool dyn_mask = desc.mask.valid && !desc.mask.is_const;
 
 		if (dyn_color)
@@ -3232,7 +3252,7 @@ fn void synthesize_export_layers(
 			pack_w = pw;
 			pack_h = ph;
 			has_pack_size = pw > 0 && ph > 0;
-			if (!dyn_mask) continue;
+			if (!dyn_mask && !dyn_detail) continue;
 			dyn_color = false;
 			dyn_orm = false;
 			dyn_normal_map = false;
@@ -3240,7 +3260,7 @@ fn void synthesize_export_layers(
 			dyn_emissive = false;
 		}
 
-		bool any_dyn = dyn_color || dyn_orm || dyn_normal_map || dyn_height || dyn_emissive || dyn_mask;
+		bool any_dyn = dyn_color || dyn_orm || dyn_normal_map || dyn_height || dyn_emissive || dyn_detail || dyn_mask;
 		if (!any_dyn) continue;
 
 		bool use_source = !has_pack_size
@@ -3276,7 +3296,8 @@ fn void synthesize_export_layers(
 		if (dyn_orm) el.orm_rgb = alloc::new_array(allocator, char, count * 3);
 		if (dyn_normal_map || dyn_height) el.normal_rgb = alloc::new_array(allocator, char, count * 3);
 		if (dyn_emissive) el.emissive_rgb = alloc::new_array(allocator, char, count * 3);
-		if (dyn_height && desc.bump_distance > 0.0f) el.height_gray = alloc::new_array(allocator, char, count);
+		if (dyn_height && (desc.bump_distance > 0.0f || desc.height_blend > 0.0f)) el.height_gray = alloc::new_array(allocator, char, count);
+		if (dyn_detail) el.detail_gray = alloc::new_array(allocator, char, count);
 		if (dyn_mask) el.mask_gray = alloc::new_array(allocator, char, count);
 
 		float[] h_buf;
@@ -3326,6 +3347,7 @@ fn void synthesize_export_layers(
 						el.normal_rgb[idx * 3 + 2] = 255;
 					}
 					if (el.height_gray.len > 0) el.height_gray[idx] = 128;
+					if (el.detail_gray.len > 0) el.detail_gray[idx] = 128;
 					continue;
 				}
 
@@ -3383,6 +3405,12 @@ fn void synthesize_export_layers(
 					el.emissive_rgb[idx * 3 + 2] = float_to_u8(ec.z);
 				}
 
+				if (dyn_detail)
+				{
+					float dv = math::clamp(eval_scalar_ref(prog, desc.detail, &ctx, &vm, 0.5f), 0.0f, 1.0f);
+					el.detail_gray[idx] = float_to_u8(dv);
+				}
+
 				if (dyn_mask)
 				{
 					float mv = math::clamp(eval_scalar_ref(prog, desc.mask, &ctx, &vm, 0.0f), 0.0f, 1.0f);
@@ -3421,6 +3449,7 @@ fn void synthesize_export_layers(
 			if (el.normal_rgb.len > 0) dilate_layer_map_u8(el.normal_rgb, 3, w, h, emaps.valid, gutter_px, allocator);
 			if (el.emissive_rgb.len > 0) dilate_layer_map_u8(el.emissive_rgb, 3, w, h, emaps.valid, gutter_px, allocator);
 			if (el.height_gray.len > 0) dilate_layer_map_u8(el.height_gray, 1, w, h, emaps.valid, gutter_px, allocator);
+			if (el.detail_gray.len > 0) dilate_layer_map_u8(el.detail_gray, 1, w, h, emaps.valid, gutter_px, allocator);
 			if (el.mask_gray.len > 0) dilate_layer_map_u8(el.mask_gray, 1, w, h, emaps.valid, gutter_px, allocator);
 		}
 	}

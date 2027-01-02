@@ -535,6 +535,8 @@ fn PolyMesh garment_emit_open_shell(
 
 	bool has_vcol = src.vcolors.len() == src.verts.len() && src.vcolors.len() > 0;
 	if (has_vcol) out.vcolors.reserve(p_vcount);
+	bool has_vmask = src.has_vmasks();
+	if (has_vmask) out.vmasks.reserve(p_vcount);
 	bool has_skin = src.has_skin();
 	if (has_skin)
 	{
@@ -549,6 +551,7 @@ fn PolyMesh garment_emit_open_shell(
 		if (patch.orig_x0[vi] && math::abs(p.x) < GARMENT_SYM_EPS) p.x = 0.0;
 		out.add_vert(p);
 		if (has_vcol) out.vcolors.push(src.vcolors[(sz)patch.src_vert[vi]]);
+		if (has_vmask) out.vmasks.push(src.vmasks[(sz)patch.src_vert[vi]]);
 		if (has_skin) out.skin.push(src.skin[(sz)patch.src_vert[vi]]);
 	}
 
@@ -588,6 +591,8 @@ fn PolyMesh garment_emit_solid_shell(
 
 	bool has_vcol = src.vcolors.len() == src.verts.len() && src.vcolors.len() > 0;
 	if (has_vcol) out.vcolors.reserve(p_vcount * 2);
+	bool has_vmask = src.has_vmasks();
+	if (has_vmask) out.vmasks.reserve(p_vcount * 2);
 	bool has_skin = src.has_skin();
 	if (has_skin)
 	{
@@ -602,6 +607,7 @@ fn PolyMesh garment_emit_solid_shell(
 		if (patch.orig_x0[vi] && math::abs(p_out.x) < GARMENT_SYM_EPS) p_out.x = 0.0;
 		out.add_vert(p_out);
 		if (has_vcol) out.vcolors.push(src.vcolors[(sz)patch.src_vert[vi]]);
+		if (has_vmask) out.vmasks.push(src.vmasks[(sz)patch.src_vert[vi]]);
 		if (has_skin) out.skin.push(src.skin[(sz)patch.src_vert[vi]]);
 	}
 	for (sz vi = 0; vi < p_vcount; vi++)
@@ -611,6 +617,7 @@ fn PolyMesh garment_emit_solid_shell(
 		if (patch.orig_x0[vi] && math::abs(p_in.x) < GARMENT_SYM_EPS) p_in.x = 0.0;
 		out.add_vert(p_in);
 		if (has_vcol) out.vcolors.push(src.vcolors[(sz)patch.src_vert[vi]]);
+		if (has_vmask) out.vmasks.push(src.vmasks[(sz)patch.src_vert[vi]]);
 		if (has_skin) out.skin.push(src.skin[(sz)patch.src_vert[vi]]);
 	}
 

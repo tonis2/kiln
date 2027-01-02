@@ -247,6 +247,28 @@ Notice how `mask_uv_scale=0.11..0.14` runs at a much lower frequency than the ba
 
 For authored terrain, pair `heightfield(...) | carve_curve(...) | paint_vcolor(channel="r", by="curve", ...)` with `overlay(..., mask="vcolor.r")` to drive dirt roads or cliff rock directly from exported `COLOR_0` vertex colors (preserved in both unbaked and baked `.glb` output).
 
+### Offline SoftSeam Contact Dressing (`std/seams.kiln`)
+
+Ground buildings, props, and outcrops into terrain with area-scoped, deterministic offline seam passes via `apply_seams(...)` (pipeable on a `group`/`PolyMesh` or called at scene level with optional `parts=[...]`):
+
+```python
+import "std/seams.kiln"
+
+alley_dressed = alley_raw | apply_seams(
+  area = by_box((-45, -1, -12), (-20, 12, 12)),
+  wind = (0.8, 0.0, 0.4),
+  rules = [
+    seams_sand_edges(mat=m_sand),
+    seams_moss_top(on="stone|roof_tile", mat=m_moss),
+    seams_contact_dirt(between=("plaster|stone|wood", "cobble_ground"), channel="r", edge_len=0.08),
+    seams_litter(items=[pebble_a, weed_tuft], density=14.0, seed=42),
+    seams_rock_join(on="rock", k=0.12, res=48),
+  ]
+)
+```
+
+Available rule constructors: `seam_blend` (local conformal subdivision + `MASK` vertex-color blend; `attr="auto"` writes `COLOR_1` automatically when `COLOR_0` holds `TINT`), `seam_shade` (darkening into `TINT` vertex colors), `seam_drift` (watertight tucked 3D fillet/chamfer banks), `seam_cap` (marching-triangles sky-exposed moss/snow cushions), `seam_conform` (windward scour + leeward drift ground pull-up), `seam_litter` (contact-hugging deduplicated `instances(...)`), and `seam_join` (narrow-band smooth/chamfer rock outcrop welding). Generated deposit meshes set `is_seam_deposit = true` so `kiln inspect --lint` skips false-positive `z_fighting` / `intersecting` warnings on tucked skirts. Preview painted masks with `--channel vcolor` (alias `mask`; prefers `COLOR_1` when `COLOR_0` holds `TINT`). Pair `COLOR_1` seam masks with `overlay(mask="vcolor1.r", height=..., height_blend=0.75, detail=..., detail_strength=0.5)` for height-blended weathering in `three.c3`.
+
 ### Practical Procedural Shading Guidelines
 
 - **Timber vs. doors:** Use smooth broad-grain noise (`fbm` + `warped`, no plank seams) for beams, frames, and window mullions so strips never clash across corners; reserve vertical grain (`fbm_aniso`) for doors and gates where 3D plank geometry already defines seams.

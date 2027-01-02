@@ -16,7 +16,7 @@ Right-handed Y-up (+Y up, +Z forward, +X right), 1.0=1m, angles in deg.
   material name=expr # or material name{..} node graph
   anim name=expr # or anim name{..} keyframes; see "vfx"
   def fn(a,b=1,axis=y)=expr # macro; trailing {..} binds body/block/fn
-  import "std/hardware.kiln" # std/{hardware,arch,organic,anatomy,masks,materials,characters,vfx,anim}
+  import "std/hardware.kiln" # std/{hardware,arch,organic,anatomy,masks,materials,characters,seams,vfx,anim}
   expr # clip,del,hide,show,checkpoint,rollback,undo
 Statements end at newline/';'. Comments: '#'.
 
@@ -36,7 +36,7 @@ Leading '|','?',':','+' continue across newlines (leading '-' starts stmt). Newl
 - Shared mats: tileable=true; repeated parts: _proto+instance().
 - Curved shells: surface_hit()/against()/decal_proj(). Emissive: 1.5..3.5 (ACES). Docs: docs/agent-quickstart.md.
 
-Topics: core,modeling,booleans,sculpt,selectors,curves,geo,rig,deform,materials,tex_nodes,presets,uv,trim,vfx,expressions,mcp.`;
+Topics: core,modeling,booleans,sculpt,selectors,curves,geo,rig,deform,materials,tex_nodes,presets,uv,trim,seams,vfx,expressions,mcp.`;
 
 const String SPEC_MODELING @local =
 `# .kiln Modeling Reference
@@ -55,7 +55,7 @@ Y-up watertight CCW (1UV=1m). Pipe/direct.
   vfx_{ribbon,slash,cone,ring,dome,billboard}(...)#vfx
   load(path,scale=1,weld=1,center=0,ground=0,groups_as_tags=1,node="")/transfer_tags(source,max_dist=0,normalize_bounds=1)
 
-## Transforms, Assembly & Rig Nodes
+## Transforms,Assembly,Rig
   move/rot(x,y,z) [Rz*Ry*Rx,+ry:+Z->+X]/rx/ry/rz(deg)/scale(s|sx,sy,sz)[neg=CCW]/align(axis,min|center|max,val=0)
   frame(pos=,rot=,scale=)/xform(frame=,pos=,rot=,scale=,inverse=0)/xform_{point,dir}(v,frame=,inverse=0)
   on(base,gap=0)/against(target,side=front,at=,embed=0,gap=0,target_faces=)/ground(y=0)/center(x=1,y=0,z=1)
@@ -67,7 +67,7 @@ Y-up watertight CCW (1UV=1m). Pipe/direct.
   point_light/spot_light(color,intensity,range,inner,outer,pos,target)/dir_light(color,intensity,dir,target)
   camera(fov=55,near=.1,far=0,aspect=0,pos=,target=)/socket|marker(pos=,rot=,scale=1)/external_ref(uri,preview=)
 
-## Topology, Terrain & VColor
+## Topology,Terrain,VColor
   extrude(faces,dist)/inset(faces,amt,depth=0)/bevel(edges,w,segs=1)
   shell(t,open=top)/solidify(t)/bisect(normal|plane=,offset=0,clear_inner=0,cap=1)
   trim_against(neighbor,side=,faces=,tag=,plane=,embed=0,gap=0,cap=1)
@@ -78,15 +78,15 @@ Y-up watertight CCW (1UV=1m). Pipe/direct.
   shrinkwrap(target,offset,mode,faces,blend,feather,max_dist,max_angle,relax)
   smooth(angle=35,faces=)/flat(faces=)/mat(name,faces=)/color(hex,faces=)
   carve_curve(path,width=2,depth=0,falloff=1.5,flatten=1,target_y=,bank=0)
-  paint_vcolor(channel="r",by="slope|height|curve|noise|tag|ao|constant|image",...)
-  tint/vcolor_{jitter,ao,grad} #see "trim"
+  paint_vcolor(channel="r",by="slope|height|curve|noise|tag|ao|contact|sky|image",...)
+  tint/vcolor_{jitter,ao,grad}#trim
   collider("none|box|sphere|capsule|convex|mesh"|proxy,mode="convex",trigger=0,visual=1)
 
-## Booleans & Stdlib (std/{arch,hardware}.kiln)
+## Booleans,Stdlib
   add/cut/intersect(other,at=,merge_coplanar=1)/simplify_coplanar(tol=.5)
   arch: plank,beam,column_pillar,arch_block,stair_flight,window_frame,battlement,roof_{gable,hip,pyramid},shingle_slope,dormer,chimney,porch_hood,frame_rect,half_timber_bay,fence,stone_wall,strata_slab,arc_{wall,roof},place_on_arc,cobble_path,fence_along
   hardware: hex_bolt,rivet,washer,hex_nut,bracket_l,handle_bar,crate_latch,wheel,gear,radial_ticks,clock_dial
-Also: booleans,sculpt,selectors,curves,deform,materials,presets,uv,trim.`;
+Also: booleans,sculpt,selectors,curves,deform,materials,presets,uv,trim,seams.`;
 
 const String SPEC_BOOLEANS @local =
 `# .kiln Booleans (CSG) Reference
@@ -258,7 +258,7 @@ volume(thickness=.1,attenuation_color=,attenuation_dist=,dispersion=,mask=)
 ior(v)|dispersion(v)|unlit(b=1)|double_sided(b=1)|alpha_mode(m)|alpha_cutoff(c)
 
 ## Context & Noises
-Vars: x,y,z,bx,by,bz,nx,ny,nz,bent_nx/ny/nz,ao,thickness,edge_wear(wear),cavity,curvature(curv),u,v,time
+Vars: x,y,z,bx,by,bz,nx,ny,nz,bent_nx/ny/nz,ao,thickness,seam_{dist,dot},ground_dist,sky_exposure,edge_wear(wear),cavity,curvature(curv),u,v,time
 Math: sin,cos,abs,sqrt,floor,ceil,fract,pow,min,max,step,clamp,lerp/mix,smoothstep
 Noises: perlin(s),fbm(s,oct=4),ridged(s,oct=4),warped(s,warp=.65),worley(s),worley_edge(s),cell_id(s=4),drips(s=4,length=1),brushed(sx,sy,sz),scratches(s,..),fibers(s,..)
 Masks: mask_ellipsoid(center=,radii=,rot=,soft=.35,mirror_x=0),mask_capsule(a=,b=,r=.1,soft=.35,mirror_x=0)
@@ -273,7 +273,7 @@ const String SPEC_TEX_NODES @local =
 `# .kiln Tex-Graph Nodes
 ## Blocks & Stdlib
 material m{..} def f(a,b=1){..}#locals;out=
-std/{masks,materials,characters}: mask_{edge_wear,dirt,dust,rust,ground,light,drips};smart_{moss,rust,edge_chip,grime,stone_wall,aged_bronze,oak_planks,woven_cloth,skin,fur,cloth};painted_{skin,cloth,leather,hair,fur};paint_{eye,face}
+std/{masks,materials,characters,seams}: mask_{edge_wear,dirt,dust,rust,ground,light,drips};smart_{moss,rust,edge_chip,grime,stone_wall,aged_bronze,oak_planks,woven_cloth,skin,fur,cloth};painted_{skin,cloth,leather,hair,fur};paint_{eye,face}
 ## Patterns (.{height,mask,cell_id,edge_dist,tilt,local_u,local_v};seed=0)
 tile_grid/uneven_bricks(scale=4,ratio=2,stagger=.5,min_len=.45,max_len=1.55,gap=.05,bevel=.08,vary=.25)
 voronoi(scale=4,jitter=.9,gap=.06,bevel=.1) cracks(scale=3,width=.04,depth=.8,warp=.45,oct=3)
@@ -303,7 +303,7 @@ dir_blur(x,angle=0,radius=6) edge_detect(x,width=2,threshold=.15,strength=1) dil
 ## Tile/Blend
 pbr/preset/load_mat(..,tileable=,uv_{scale,offset,rot}=,world_uv=,ktx=)|tile(scale=,offset=,rot=,seamless=)|uv_transform(..)
 image_{gray(p,s=1,channel=),color(p,s=1),normal(p,s=1,flip_y=0)}(..,mode="triplanar|uv",layer=0)
-Vars: contact_ao,bent_{nx,ny,nz},thickness; normal=,normal_flip_y=
+Vars: contact_ao,bent_*,thickness,seam_*; normal=,normal_flip_y=
 layer/mat_blend(..,blend="normal|height",height_{contrast,offset}=,opacity=1,{color,rough,height}_blend=)`;
 
 const String SPEC_PRESETS @local =
@@ -341,7 +341,7 @@ bake_from(high,distance=0,cage_offset=0,match_tags=1,maps="normal,ao,curvature")
 ## Bake & Preview (CLI/MCP)
 bake_res: 32..4096 (0=flat; CLI default 512) | atlas (--atlas)
 ao_samples: default 32 (0=off) | ao_in_albedo: 0..1 (default .30)
-channel: shaded|clay|albedo|normal|roughness|metallic|ao|uv
+channel: shaded|clay|albedo|normal|roughness|metallic|ao|uv|vcolor
 view: quad|iso|front|back|right|left|top|ring|strip (--anim-frames N,--clip NAME,--time T)
 camera: cam_{yaw,pitch,zoom,dist,pos,target,perspective,fov}, focus
 maps_dir | preset | textures: png|ktx2|uastc|etc1s | ktx_quality (1..100,def 90)
@@ -406,7 +406,7 @@ const String SPEC_EXPRESSIONS @local =
 const String SPEC_MCP @local =
 `# .kiln MCP Agent Workflow
 1. Discover: inspect(topic="core"), modeling, booleans, sculpt, selectors,
-   curves, deform, materials, tex_nodes, presets, uv, trim, vfx, expressions.
+   curves, deform, materials, tex_nodes, presets, uv, trim, seams, vfx, expressions.
 2. Build: eval .kiln scripts/statements (import "std/..."); errors roll back atomically.
 3. Verify: inspect returns bounds,UVs,grounded/supported (incl. instances),render_verts/acmr,budget;lint=true checks contacts & issues (multi-cluster z_fighting).
 4. Preview & bake: clay/quad (--view quad)/ring + --cam-{yaw,pitch,zoom,dist,pos,target,fov} + --focus,
@@ -502,8 +502,32 @@ Skeletons store model-space Y-up joints (parents-before-children after sorting).
   kiln patch-anims f.kiln --target base.glb [-o out.glb] [--skeleton name] # atomic lossless clip patch
   .glb export shares one skin per skeleton, disables node-TRS quantization on skinned meshes, transfers weights onto --lods, and emits KHR_physics_rigid_bodies limits.`;
 
+const String SPEC_SEAMS @local =
+`# .kiln SoftSeam Contact Dressing & Weathering
+Offline area-scoped contact blending, 3D drifts/caps, litter, rock welding & lazy Tex-Pipe channels.
+
+## Calling apply_seams(...) (pipeable or scene-level)
+  zone | apply_seams(area=all, wind=(0,0,0), rules=[...])
+  apply_seams(area=all, wind=(0,0,0), rules=[...], parts=[]) # mutates scene parts/groups
+  area: all | by_box((x0,y0,z0),(x1,y1,z1)) | ((x0,y0,z0),(x1,y1,z1)) | {kind:"sphere"|"cylinder",center:,radius:,min_y:,max_y:}
+
+## Rule Constructors (import "std/seams.kiln")
+  seam_blend(between=(a,b)|on=, reach=.28, climb=.5, wet=0, channel="r", attr="auto"|"COLOR_0"|"COLOR_1", blend="max", edge_len=.08, max_tris=, blur=1, lee=1, windward=1, overhang=.4, noise=.35, seed=0)
+  seam_shade(between=(a,b)|on=, reach=.28, climb=.5, shade=.45, color="#261f1a", edge_len=.08, blur=1, seed=0)
+  seam_drift(between=(a,b), reach=.35, height=.12, round=.9, tuck=.003, profile_segs=4, lee=1.5, windward=.5, overhang=.35, noise=.4, material=, tag=, name=, seed=0)
+  seam_cap(on="*", min_up=.55, shelter=.65, thick=.032, clump=.09, fray=.35, threshold=.45, foot=.25, tuck=.003, material=, tag=, name=, seed=0)
+  seam_conform(between=(a,b), reach=.35, height=.12, scour=.12, tail=1.5, blur=2, seed=0)
+  seam_litter(between=(a,b), items=[...], reach=.38, density=12, min_dist=.08, lean=.4, lee_bias=.6, patch=.5, scale=(.75,1.25), lift=.008, max_count=2048, seed=0)
+  seam_join(on="rock", k=.12, round=1, res=48, voxel_size=0, smooth_iters=2, material=, tag=, name=, max_tris=)
+
+## Stdlib Presets & Tex-Pipe Modifiers (std/seams.kiln)
+  Zone rules: seams_{sand_edges,moss_top,snow_blanket,contact_dirt,contact_shade,litter,rock_join}
+  Tex-Pipe (lazy BakedMaps seam_{dist,dot}, ground_dist, sky_exposure): seam_{sand,moss,snow,dirt,damp,contact_ao}
+  overlay() Phase 5: mask="vcolor1.r"|"vcolor0.r"|"vcolor.r", height_blend=[0,1], height_offset=, detail=, detail_strength=, detail_uv_scale=, detail_uv_offset=
+  Preview: --channel vcolor (alias mask). Deposits set is_seam_deposit (exempt from lint z_fighting).`;
+
 const String SPEC_UNKNOWN @local =
-`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, geo (aliases scatter, points, geo_pipe), rig (aliases rigging, skin, skeleton), deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, trim (aliases trim_sheet, trim_sheets, vcolor), vfx (aliases anim, animation), expressions, mcp.`;
+`Unknown spec topic. Valid topics: core (default), modeling, booleans (alias csg), sculpt (aliases sdf, decimate), selectors, curves, geo (aliases scatter, points, geo_pipe), rig (aliases rigging, skin, skeleton), deform, materials, tex_nodes (aliases nodes, tex_graph, graph), presets, uv, trim (aliases trim_sheet, trim_sheets, vcolor), seams (alias softseam), vfx (aliases anim, animation), expressions, mcp.`;
 
 <*
  Return concise `.kiln` reference documentation for a progressive disclosure topic.
@@ -555,6 +579,8 @@ fn String get_spec(String topic = "")
 		case "trim_sheet":
 		case "trim_sheets":
 		case "vcolor":      return SPEC_TRIM;
+		case "seams":
+		case "softseam":    return SPEC_SEAMS;
 		case "vfx":
 		case "anim":
 		case "animation":   return SPEC_VFX;

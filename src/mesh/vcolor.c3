@@ -115,7 +115,7 @@ fn bool vcolor_is_finite_vec4f(Vec4f c) @local @inline
 	return math::is_finite(c.x) && math::is_finite(c.y) && math::is_finite(c.z) && math::is_finite(c.w);
 }
 
-fn Vec4f vcolor_srgb_to_linear(Vec4f srgb) @local @inline
+fn Vec4f vcolor_srgb_to_linear(Vec4f srgb) @private @inline
 {
 	return {
 		kmath::srgb_to_linear(srgb.x),
@@ -169,7 +169,7 @@ fn Vec3d hsv_to_rgb_norm(double h, double s) @local
 	}
 }
 
-fn Vec4f blend_tint_color(Vec4f dst, Vec4f lin_src, double strength, TintBlend blend) @local @inline
+fn Vec4f blend_tint_color(Vec4f dst, Vec4f lin_src, double strength, TintBlend blend) @private @inline
 {
 	Vec4f out;
 	switch (blend)
@@ -253,6 +253,7 @@ fn void split_face_seam_verts(PolyMesh* m, bool[] face_mask, bool per_face = fal
 	if (nv == 0 || nf == 0) return;
 
 	bool has_vcolors = m.has_vcolors();
+	bool has_vmasks = m.has_vmasks();
 	bool has_skin = m.has_skin();
 	bool has_creases = m.edge_creases.len() > 0;
 	List {PendingCrease} new_creases;
@@ -292,6 +293,7 @@ fn void split_face_seam_verts(PolyMesh* m, bool[] face_mask, bool per_face = fal
 				}
 				uint dup_vi = m.add_vert(m.verts[(sz)vi]);
 				if (has_vcolors) m.vcolors.push(m.vcolors[(sz)vi]);
+				if (has_vmasks) m.vmasks.push(m.vmasks[(sz)vi]);
 				if (has_skin) m.skin.push(m.skin[(sz)vi]);
 				m.face_verts[slot] = dup_vi;
 				any_split = true;
@@ -333,6 +335,7 @@ fn void split_face_seam_verts(PolyMesh* m, bool[] face_mask, bool per_face = fal
 		if (!used_sel[vi] || !used_unsel[vi]) continue;
 		uint dup_vi = m.add_vert(m.verts[vi]);
 		if (has_vcolors) m.vcolors.push(m.vcolors[vi]);
+		if (has_vmasks) m.vmasks.push(m.vmasks[vi]);
 		if (has_skin) m.skin.push(m.skin[vi]);
 		dup_map[vi] = (int)dup_vi;
 		any_seam = true;

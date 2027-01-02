@@ -350,6 +350,8 @@ struct PolyMesh
 	List {Vec4f} vcolors;
 	<* Semantics of `vcolors` (`MASK` default for `paint_vcolor`, `TINT` for albedo multipliers). *>
 	VColorMode vcolor_mode;
+	<* Optional per-vertex RGBA linear mask stream exported as `COLOR_1` (empty or matches `verts.len()`). *>
+	List {Vec4f} vmasks;
 	<* True when `uvs` were auto-generated (primitives/builders/backfill) rather than explicit unwrap/import. *>
 	bool uvs_auto;
 	bool smooth_shading;         // false = flat face normals, true = angle-weighted smooth normals
@@ -361,6 +363,8 @@ struct PolyMesh
 	bool collider_is_trigger;
 	<* Emit collider/trigger only during glTF export (`mesh: -1`). *>
 	bool collider_only;
+	<* True for generated SoftSeam deposit geometry exempted from overlap/z-fight lint warnings. *>
+	bool is_seam_deposit;
 	<* Optional owned proxy mesh used to generate the exported collider; null when unused. *>
 	PolyMesh* collider_proxy;
 	<* Optional glTF node `extras` metadata serialized on export. *>
@@ -389,6 +393,7 @@ struct TriMesh
 	List {Vec2f} uvs;            // optional vertex UVs (empty if source had no UVs)
 	List {Vec4f} colors;         // optional per-vertex RGBA linear colors (empty if source had no vcolors)
 	VColorMode color_mode;       // semantics of `colors` (`MASK` or `TINT`)
+	List {Vec4f} masks;          // optional per-vertex RGBA linear masks for COLOR_1 (empty if source had no vmasks)
 	List {Vec4f} tangents;       // optional vertex tangents { tx, ty, tz, sign } populated by compute_tangents
 	List {uint} indices;         // triangle indices (`3 * tri_count`)
 	List {MatId} tri_materials;  // material id per triangle (`tri_count`)
@@ -410,6 +415,7 @@ fn void PolyMesh.init(&self, Allocator allocator)
 	self.faces.init(allocator);
 	self.uvs.init(allocator);
 	self.vcolors.init(allocator);
+	self.vmasks.init(allocator);
 	self.extras.init(allocator);
 	self.region_names.init(allocator);
 	self.edge_creases.init(allocator, 4);
@@ -475,6 +481,7 @@ fn void PolyMesh.copy_meta_from(&self, PolyMesh* src)
 	self.collider = src.collider;
 	self.collider_is_trigger = src.collider_is_trigger;
 	self.collider_only = src.collider_only;
+	self.is_seam_deposit = src.is_seam_deposit;
 	self.set_collider_proxy(src.collider_proxy);
 	self.extras.clear();
 	self.extras.merge_from(&src.extras);
@@ -530,6 +537,7 @@ fn void PolyMesh.free(&self)
 	self.faces.free();
 	self.uvs.free();
 	self.vcolors.free();
+	self.vmasks.free();
 	self.extras.free();
 	self.edge_creases.free();
 }
@@ -557,6 +565,7 @@ fn void PolyMesh.clear(&self)
 	self.uvs.clear();
 	self.vcolors.clear();
 	self.vcolor_mode = MASK;
+	self.vmasks.clear();
 	self.uvs_auto = false;
 	self.edge_creases.clear();
 }
@@ -576,6 +585,7 @@ fn PolyMesh PolyMesh.clone(&self, Allocator allocator)
 	copy.faces.push_all(self.faces.array_view());
 	copy.uvs.push_all(self.uvs.array_view());
 	copy.vcolors.push_all(self.vcolors.array_view());
+	copy.vmasks.push_all(self.vmasks.array_view());
 	if (self.skin_skeleton.len > 0) copy.skin_skeleton = self.skin_skeleton.copy(allocator);
 	copy.skin.push_all(self.skin.array_view());
 	self.edge_creases.@each_entry(; entry)
@@ -650,6 +660,13 @@ fn bool PolyMesh.has_uvs(&self) @inline => self.uvs.len() > 0 && self.uvs.len() 
  @return "True when `vcolors` is non-empty and matches `verts.len()`"
 *>
 fn bool PolyMesh.has_vcolors(&self) @inline => self.vcolors.len() > 0 && self.vcolors.len() == self.verts.len();
+
+<*
+ Return true when `self` holds one `COLOR_1` vertex mask per vertex.
+ @param [&in] self : "Mesh to inspect"
+ @return "True when `vmasks` is non-empty and matches `verts.len()`"
+*>
+fn bool PolyMesh.has_vmasks(&self) @inline => self.vmasks.len() > 0 && self.vmasks.len() == self.verts.len();
 
 <*
  Populate metric triplanar box UVs (`1 UV = 1m * scale`, matching `op_uv_project(BOX)`)
@@ -1707,6 +1724,44 @@ fn void prepare_append_vcolors(
 }
 
 <*
+ Harmonize `COLOR_1` `vmasks` streams before appending `src` into `dst`.
+ @param [&inout] dst : "Destination mesh"
+ @param [&in] src : "Source mesh being appended"
+ @param [&out] out_emit_vmask : "Set true when `dst.vmasks` must receive one mask per appended `src` vertex"
+ @param [&out] out_copy_src_vmask : "Set true when `src` provides valid `vmasks` to copy directly"
+*>
+fn void prepare_append_vmasks(
+	PolyMesh* dst,
+	PolyMesh* src,
+	bool* out_emit_vmask,
+	bool* out_copy_src_vmask) @private
+{
+	bool dst_empty = dst.verts.len() == 0;
+	bool dst_has = !dst_empty && dst.has_vmasks();
+	bool src_has = src.has_vmasks();
+
+	if (dst_empty)
+	{
+		if (dst.vmasks.len() > 0) dst.vmasks.clear();
+		*out_emit_vmask = src_has;
+		*out_copy_src_vmask = src_has;
+		return;
+	}
+	if (!dst_has && src_has)
+	{
+		Vec4f fill = { 0.0f, 0.0f, 0.0f, 1.0f };
+		dst.vmasks.clear();
+		dst.vmasks.reserve(dst.verts.len() + src.verts.len());
+		for (sz i = 0; i < dst.verts.len(); i++) dst.vmasks.push(fill);
+		*out_emit_vmask = true;
+		*out_copy_src_vmask = true;
+		return;
+	}
+	*out_emit_vmask = dst_has;
+	*out_copy_src_vmask = dst_has && src_has;
+}
+
+<*
  Append another mesh's vertices and faces into `self`.
  @param [&inout] self : "Destination mesh"
  @param [&in] other : "Source mesh to append"
@@ -1731,6 +1786,10 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 	bool emit_vcolor;
 	bool copy_src_vcolor;
 	prepare_append_vcolors(self, other, &emit_vcolor, &copy_src_vcolor);
+
+	bool emit_vmask;
+	bool copy_src_vmask;
+	prepare_append_vmasks(self, other, &emit_vmask, &copy_src_vmask);
 
 	bool dst_was_empty = self.verts.len() == 0;
 	bool keep_skin = false;
@@ -1767,6 +1826,18 @@ fn void PolyMesh.append(&self, PolyMesh* other)
 		{
 			Vec4f fill = self.vcolor_mode.neutral();
 			for (sz i = 0; i < other.verts.len(); i++) self.vcolors.push(fill);
+		}
+	}
+	if (emit_vmask)
+	{
+		if (copy_src_vmask)
+		{
+			self.vmasks.push_all(other.vmasks.array_view());
+		}
+		else
+		{
+			Vec4f fill = { 0.0f, 0.0f, 0.0f, 1.0f };
+			for (sz i = 0; i < other.verts.len(); i++) self.vmasks.push(fill);
 		}
 	}
 	foreach (f : other.faces)
@@ -1866,6 +1937,7 @@ fn void weld_vertices_scoped(PolyMesh* self, double eps, uint[] vert_comp, List 
 	bool scoped = vert_comp.len > 0;
 	double inv_eps = 1.0 / eps;
 	bool has_vcolors = self.has_vcolors();
+	bool has_vmasks = self.has_vmasks();
 	bool has_skin = self.has_skin();
 	List {Vec3d} new_verts;
 	new_verts.tinit(self.verts.len());
@@ -1873,6 +1945,8 @@ fn void weld_vertices_scoped(PolyMesh* self, double eps, uint[] vert_comp, List 
 	new_comps.tinit(scoped ? self.verts.len() : 0);
 	List {Vec4f} new_vcolors;
 	new_vcolors.tinit(has_vcolors ? self.verts.len() : 0);
+	List {Vec4f} new_vmasks;
+	new_vmasks.tinit(has_vmasks ? self.verts.len() : 0);
 	List {SkinInfluence} new_skin;
 	new_skin.tinit(has_skin ? self.verts.len() : 0);
 
@@ -1903,6 +1977,7 @@ fn void weld_vertices_scoped(PolyMesh* self, double eps, uint[] vert_comp, List 
 		new_verts.push(p);
 		if (scoped) new_comps.push(comp);
 		if (has_vcolors) new_vcolors.push(self.vcolors[vi]);
+		if (has_vmasks) new_vmasks.push(self.vmasks[vi]);
 		if (has_skin) new_skin.push(self.skin[vi]);
 		vert_next.push(prev);
 		cell_head[key] = idx;
@@ -1993,6 +2068,8 @@ fn void weld_vertices_scoped(PolyMesh* self, double eps, uint[] vert_comp, List 
 	if (has_uvs) self.uvs.push_all(new_uvs.array_view());
 	self.vcolors.clear();
 	if (has_vcolors) self.vcolors.push_all(new_vcolors.array_view());
+	self.vmasks.clear();
+	if (has_vmasks) self.vmasks.push_all(new_vmasks.array_view());
 	self.skin.clear();
 	if (has_skin) self.skin.push_all(new_skin.array_view());
 	if (remapped_creases.len() > 0 || self.edge_creases.len() > 0)
@@ -2048,6 +2125,7 @@ fn void TriMesh.init(&self, Allocator allocator)
 	self.normals.init(allocator);
 	self.uvs.init(allocator);
 	self.colors.init(allocator);
+	self.masks.init(allocator);
 	self.tangents.init(allocator);
 	self.indices.init(allocator);
 	self.tri_materials.init(allocator);
@@ -2070,6 +2148,7 @@ fn void TriMesh.free(&self)
 	self.normals.free();
 	self.uvs.free();
 	self.colors.free();
+	self.masks.free();
 	self.tangents.free();
 	self.indices.free();
 	self.tri_materials.free();
@@ -2090,6 +2169,7 @@ fn TriMesh TriMesh.clone(&self, Allocator allocator)
 	copy.uvs.push_all(self.uvs.array_view());
 	copy.colors.push_all(self.colors.array_view());
 	copy.color_mode = self.color_mode;
+	copy.masks.push_all(self.masks.array_view());
 	copy.tangents.push_all(self.tangents.array_view());
 	copy.indices.push_all(self.indices.array_view());
 	copy.tri_materials.push_all(self.tri_materials.array_view());
@@ -2221,6 +2301,7 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 
 	bool has_uvs = self.uvs.len() == self.face_verts.len() && self.uvs.len() > 0;
 	bool has_colors = self.vcolors.len() == self.verts.len() && self.vcolors.len() > 0;
+	bool has_masks = self.vmasks.len() == self.verts.len() && self.vmasks.len() > 0;
 	bool has_skin = self.has_skin();
 	if (has_skin) out.skin_skeleton = self.skin_skeleton.copy(allocator);
 	sz face_count = self.faces.len();
@@ -2382,6 +2463,7 @@ fn TriMesh PolyMesh.triangulate(&self, Allocator allocator) => @pool()
 				out.normals.push(nf);
 				if (has_uvs) out.uvs.push(uv);
 				if (has_colors) out.colors.push(self.vcolors[(sz)vi]);
+				if (has_masks) out.masks.push(self.vmasks[(sz)vi]);
 				if (has_skin) out.skin.push(self.skin[(sz)vi]);
 				out_mat.push(f.material);
 				out_next.push(out_head[vi]);

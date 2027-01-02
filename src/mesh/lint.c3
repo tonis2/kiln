@@ -9,6 +9,7 @@
 module kiln::mesh;
 
 import std::collections::list;
+import std::collections::map;
 import std::math;
 import std::math::vector;
 import collision;
@@ -2512,7 +2513,9 @@ fn void emit_part_issues(
 		if (!lint_name_matches_filter(info.name, part_filter)) continue;
 
 		MeshInvariants inv = info.inv;
-		if (!inv.watertight)
+		PolyMesh* sp_mesh = part_meshes[pidx];
+		bool is_deposit = sp_mesh != null && sp_mesh.is_seam_deposit;
+		if (!is_deposit && !inv.watertight)
 		{
 			String msg = string::tformat(
 				"Part '%s' is not watertight (boundary_edges=%d, non_manifold_edges=%d)",
@@ -2532,13 +2535,13 @@ fn void emit_part_issues(
 			String msg = string::tformat("Part '%s' has %d degenerate face(s)", info.name, inv.degenerate_faces);
 			push_issue(report, info.name, "", "degenerate_faces", "error", msg);
 		}
-		if (inv.volume <= 1e-12)
+		if (!is_deposit && inv.volume <= 1e-12)
 		{
 			String msg = string::tformat("Part '%s' has zero or non-positive volume (%.6g)", info.name, inv.volume);
 			push_issue(report, info.name, "", "zero_volume", "error", msg);
 		}
 		int dom = part_domains[pidx];
-		bool check_ground = (dom == 0) || (domain_vis_count[dom] > 1 && domain_any_grounded[dom]);
+		bool check_ground = !is_deposit && ((dom == 0) || (domain_vis_count[dom] > 1 && domain_any_grounded[dom]));
 		if (check_ground && inv.bounds.valid && !info.supported)
 		{
 			if (inv.bounds.min.y > contact_eps)
@@ -2556,7 +2559,6 @@ fn void emit_part_issues(
 				push_issue(report, info.name, "", "disjoint", "warning", msg);
 			}
 		}
-		PolyMesh* sp_mesh = part_meshes[pidx];
 		if (sp_mesh.is_empty()) continue;
 		if (info.has_uvs && !sp_mesh.uvs_auto && info.uv_coverage > 1.05)
 		{
@@ -2649,11 +2651,14 @@ fn void emit_part_issues(
 				neighbor_occluders.push({ .bounds = inv_j.bounds, .bvh = bvh_j });
 			}
 		}
-		ZFightStats self_zf = detect_self_zfighting(col_meshes.get_ref(pidx), &info.inv, contact_eps, zfight_eps, textured_mats, neighbor_occluders.array_view());
-		if (self_zf.pairs > 0)
+		if (!is_deposit)
 		{
-			String subj = string::tformat("Part '%s' has", info.name);
-			push_issue(report, info.name, "", "z_fighting", zfight_severity(self_zf), format_zfight_msg(scene, subj, self_zf));
+			ZFightStats self_zf = detect_self_zfighting(col_meshes.get_ref(pidx), &info.inv, contact_eps, zfight_eps, textured_mats, neighbor_occluders.array_view());
+			if (self_zf.pairs > 0)
+			{
+				String subj = string::tformat("Part '%s' has", info.name);
+				push_issue(report, info.name, "", "z_fighting", zfight_severity(self_zf), format_zfight_msg(scene, subj, self_zf));
+			}
 		}
 		foreach (f : sp_mesh.faces)
 		{
@@ -2676,11 +2681,22 @@ fn void emit_part_issues(
 fn void emit_relation_issues(
 	Scene* scene,
 	SceneLintReport* report,
+	PolyMesh*[] part_meshes,
 	PairZFight[] pair_zfights,
 	String part_filter,
 	ContactsMode contacts_mode
 ) @local
 {
+	HashMap {String, bool} seam_deposit_names;
+	seam_deposit_names.tinit(part_meshes.len + 4);
+	foreach (i, pm : part_meshes)
+	{
+		if (pm != null && pm.is_seam_deposit && i < report.parts.len())
+		{
+			seam_deposit_names[report.parts[i].name] = true;
+		}
+	}
+
 	foreach (&rel : report.relations)
 	{
 		if (!lint_name_matches_filter(rel.part_a, part_filter)
@@ -2697,6 +2713,10 @@ fn void emit_relation_issues(
 			case CONTACT:
 				break;
 			case INTERSECTING:
+				if (seam_deposit_names.has_key(rel.part_a) || seam_deposit_names.has_key(rel.part_b))
+				{
+					break;
+				}
 				String msg = rel.has_contact_pos
 					? string::tformat(
 						"Parts '%s' and '%s' intersect (penetration=%.4gm, near (%.2f, %.2f, %.2f))",
@@ -2726,6 +2746,11 @@ fn void emit_relation_issues(
 	}
 	foreach (&pzf : pair_zfights)
 	{
+		if ((pzf.part_a_idx < part_meshes.len && part_meshes[pzf.part_a_idx] != null && part_meshes[pzf.part_a_idx].is_seam_deposit)
+			|| (pzf.part_b_idx < part_meshes.len && part_meshes[pzf.part_b_idx] != null && part_meshes[pzf.part_b_idx].is_seam_deposit))
+		{
+			continue;
+		}
 		String name_a = report.parts[pzf.part_a_idx].name;
 		String name_b = report.parts[pzf.part_b_idx].name;
 		if (!lint_name_matches_filter(name_a, part_filter)
@@ -2955,7 +2980,7 @@ fn SceneLintReport lint_scene(
 			opts.textured_mats,
 			opts.part_name
 		);
-		emit_relation_issues(scene, &report, pair_zfights.array_view(), opts.part_name, opts.contacts_mode);
+		emit_relation_issues(scene, &report, part_meshes.array_view(), pair_zfights.array_view(), opts.part_name, opts.contacts_mode);
 		lint_rigging(scene, &report, opts.part_name);
 	};
 

@@ -2939,6 +2939,26 @@ fn void? TexCompiler.emit_scalar_ident(&self, lang::Expr* e)
 			self.prog.uses_thickness = true;
 			self.push_sstack(e, 1)!;
 			self.emit({ .op = LOAD_THICKNESS });
+		case "seam_dist":
+			self.uses_ctx = true;
+			self.prog.uses_seams = true;
+			self.push_sstack(e, 1)!;
+			self.emit({ .op = LOAD_SEAM_DIST });
+		case "seam_dot":
+			self.uses_ctx = true;
+			self.prog.uses_seams = true;
+			self.push_sstack(e, 1)!;
+			self.emit({ .op = LOAD_SEAM_DOT });
+		case "ground_dist":
+			self.uses_ctx = true;
+			self.prog.uses_seams = true;
+			self.push_sstack(e, 1)!;
+			self.emit({ .op = LOAD_GROUND_DIST });
+		case "sky_exposure":
+			self.uses_ctx = true;
+			self.prog.uses_seams = true;
+			self.push_sstack(e, 1)!;
+			self.emit({ .op = LOAD_SKY_EXPOSURE });
 		case "edge_wear":
 		case "wear":     self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_EDGE_WEAR });
 		case "cavity":   self.uses_ctx = true; self.push_sstack(e, 1)!; self.emit({ .op = LOAD_CAVITY });

@@ -1703,15 +1703,37 @@ fn uint? emit_baked_material(
 					ctx, mat_label, li, "emissive", el.width, el.height, btex.ktx_hint,
 					el.emissive_rgb, RGB, EMISSIVE, el.uv_scale, el.uv_offset, el_xform)!;
 			}
-			if (el.height_gray.len >= el_px && el_px > 0 && el.bump_distance > 0.0f)
+			if (el.height_gray.len >= el_px && el_px > 0 && (el.bump_distance > 0.0f || el.height_blend > 0.0f))
 			{
 				wl.heightTexture = add_layer_map_texture(
 					ctx, mat_label, li, "height", el.width, el.height, btex.ktx_hint,
 					el.height_gray, GRAYSCALE, HEIGHT, el.uv_scale, el.uv_offset, el_xform)!;
-				wl.bump = {
-					.strength = math::is_finite(el.bump_strength) ? math::max(el.bump_strength, 0.0f) : 1.0f,
-					.distance = el.bump_distance,
-				};
+				if (el.bump_distance > 0.0f)
+				{
+					wl.bump = {
+						.strength = math::is_finite(el.bump_strength) ? math::max(el.bump_strength, 0.0f) : 1.0f,
+						.distance = el.bump_distance,
+					};
+				}
+				else
+				{
+					// Explicitly zero bump so viewers don't apply glTF's default 1m parallax relief.
+					wl.bump = { .strength = 0.0f, .distance = 0.0f };
+				}
+			}
+			wl.height_blend = el.height_blend;
+			wl.height_offset = el.height_offset;
+			wl.detail_strength = el.detail_strength;
+			if (el.detail_gray.len >= el_px && el_px > 0)
+			{
+				bool detail_xform = el.has_detail_uv_transform
+					|| math::abs(el.detail_uv_scale.x - 1.0f) > 1e-5f
+					|| math::abs(el.detail_uv_scale.y - 1.0f) > 1e-5f
+					|| math::abs(el.detail_uv_offset.x) > 1e-5f
+					|| math::abs(el.detail_uv_offset.y) > 1e-5f;
+				wl.detailTexture = add_layer_map_texture(
+					ctx, mat_label, li, "detail", el.width, el.height, btex.ktx_hint,
+					el.detail_gray, GRAYSCALE, MASK, el.detail_uv_scale, el.detail_uv_offset, detail_xform)!;
 			}
 
 			wl.mask.source = map_export_mask_source(el.mask_source);
@@ -1984,7 +2006,7 @@ fn bool bucket_uses_vcolor_mask(GlbExportCtx* ctx, MatId mid, tex::BakedPart* ba
 		{
 			foreach (&el : btex.export_layers)
 			{
-				if (el.mask_source == VERTEX_COLOR) return true;
+				if (el.mask_source == VERTEX_COLOR && (el.mask_attribute.len == 0 || el.mask_attribute == "COLOR_0")) return true;
 			}
 			return false;
 		}
@@ -1998,7 +2020,7 @@ fn bool bucket_uses_vcolor_mask(GlbExportCtx* ctx, MatId mid, tex::BakedPart* ba
 					tex::BakedPbrTextures* obtex = owner.textures.get_ref(pref.owner_tex_idx);
 					foreach (&el : obtex.export_layers)
 					{
-						if (el.mask_source == VERTEX_COLOR) return true;
+						if (el.mask_source == VERTEX_COLOR && (el.mask_attribute.len == 0 || el.mask_attribute == "COLOR_0")) return true;
 					}
 					return false;
 				}
@@ -2011,7 +2033,7 @@ fn bool bucket_uses_vcolor_mask(GlbExportCtx* ctx, MatId mid, tex::BakedPart* ba
 		{
 			foreach (&el : sbtex.export_layers)
 			{
-				if (el.mask_source == VERTEX_COLOR) return true;
+				if (el.mask_source == VERTEX_COLOR && (el.mask_attribute.len == 0 || el.mask_attribute == "COLOR_0")) return true;
 			}
 		}
 	}
@@ -2264,6 +2286,7 @@ fn void emit_primitive_bucket(
 	bool has_uvs,
 	bool has_tangents,
 	bool has_colors,
+	bool has_masks,
 	bool emit_skin,
 	uint[] remap,
 	uint[] seen,
@@ -2281,6 +2304,8 @@ fn void emit_primitive_bucket(
 	if (has_tangents) prim_tan.tinit();
 	List {Vec4} prim_col;
 	if (has_colors) prim_col.tinit();
+	List {Vec4} prim_mask;
+	if (has_masks) prim_mask.tinit();
 	List {ushort} prim_joints;
 	List {float} prim_weights;
 	if (emit_skin)
@@ -2315,6 +2340,7 @@ fn void emit_primitive_bucket(
 			if (has_uvs) prim_uv.push(tri.uvs[(sz)src]);
 			if (has_tangents) prim_tan.push(tri.tangents[(sz)src]);
 			if (has_colors) prim_col.push(tri.colors[(sz)src]);
+			if (has_masks) prim_mask.push(tri.masks[(sz)src]);
 			if (emit_skin)
 			{
 				mesh::SkinInfluence inf = tri.skin[(sz)src];
@@ -2328,7 +2354,7 @@ fn void emit_primitive_bucket(
 		prim_idx.push(dst);
 	}
 
-	WriteAttribute[7] attrs;
+	WriteAttribute[8] attrs;
 	sz attr_count = append_base_prim_attrs(
 		ctx.builder,
 		attrs[..],
@@ -2347,6 +2373,10 @@ fn void emit_primitive_bucket(
 	if (has_colors)
 	{
 		attrs[attr_count++] = { .name = "COLOR_0", .accessor = add_vertex_colors(ctx.builder, prim_col.array_view()) };
+	}
+	if (has_masks)
+	{
+		attrs[attr_count++] = { .name = "COLOR_1", .accessor = add_vertex_colors(ctx.builder, prim_mask.array_view()) };
 	}
 	if (emit_skin)
 	{
@@ -2461,6 +2491,7 @@ fn sz? emit_tri_primitives(
 	bool has_uvs = tri.uvs.len() == vert_count;
 	bool has_tangents = tri.tangents.len() == vert_count;
 	bool has_colors = tri.colors.len() == vert_count && vert_count > 0;
+	bool has_masks = tri.masks.len() == vert_count && vert_count > 0;
 
 	// Discover material buckets in first-seen order and count triangles per bucket.
 	List {MatId} prim_mats;
@@ -2590,6 +2621,7 @@ fn sz? emit_tri_primitives(
 			has_uvs,
 			has_tangents,
 			prim_has_colors,
+			has_masks,
 			emit_skin,
 			remap,
 			seen,
@@ -4913,6 +4945,7 @@ fn void append_mesh_to_merged(
 	bool has_uvs = part_tri.uvs.len() == vert_count;
 	bool has_tangents = part_tri.tangents.len() == vert_count;
 	bool has_colors = part_tri.colors.len() == vert_count;
+	bool has_masks = part_tri.masks.len() == vert_count;
 	Vec3f offset = kmath::vec3d_to_f(eff_mesh.pivot);
 
 	if (merged.positions.len() == 0)
@@ -4954,6 +4987,16 @@ fn void append_mesh_to_merged(
 	else if (merged_has_colors && has_colors && part_tri.color_mode == TINT)
 	{
 		merged.color_mode = TINT;
+	}
+
+	bool merged_has_masks = merged.masks.len() > 0;
+	if (!merged_has_masks && has_masks)
+	{
+		Vec4f fill = { 0.0f, 0.0f, 0.0f, 1.0f };
+		sz existing = merged.positions.len();
+		merged.masks.reserve(existing);
+		for (sz i = 0; i < existing; i++) merged.masks.push(fill);
+		merged_has_masks = true;
 	}
 
 	uint base_vert = (uint)merged.positions.len();
@@ -5016,6 +5059,19 @@ fn void append_mesh_to_merged(
 			Vec4f fill = merged.color_mode.neutral();
 			merged.colors.reserve(vert_count);
 			for (sz i = 0; i < vert_count; i++) merged.colors.push(fill);
+		}
+	}
+	if (merged_has_masks)
+	{
+		if (has_masks)
+		{
+			merged.masks.push_all(part_tri.masks.array_view());
+		}
+		else
+		{
+			Vec4f fill = { 0.0f, 0.0f, 0.0f, 1.0f };
+			merged.masks.reserve(vert_count);
+			for (sz i = 0; i < vert_count; i++) merged.masks.push(fill);
 		}
 	}
 	foreach (idx : part_tri.indices) merged.indices.push(idx + base_vert);

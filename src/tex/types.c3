@@ -24,6 +24,10 @@ struct BakedMaps
 	float[] ao;             // hemisphere-raytraced ambient occlusion in `[0, 1]` (1 = lit)
 	float[] contact_ao;     // tight micro-crevice contact ambient occlusion in `[0, 1]` (1 = unoccluded)
 	float[] thickness;      // inverted-normal raytraced thickness in `[0, 1]` (0 = thin, 1 = deep solid)
+	float[] seam_dist;      // world-space distance in meters to nearest other mesh (allocated lazily when `has_seams`)
+	float[] seam_dot;       // `dot(n_self, n_other)` at nearest other mesh in `[-1, 1]` (allocated lazily when `has_seams`)
+	float[] ground_dist;    // world-space distance in meters to nearest other ground/support mesh (allocated lazily when `has_seams`)
+	float[] sky_exposure;   // upper-hemisphere sky visibility in `[0, 1]` (allocated lazily when `has_seams`)
 	float[] edge_wear;      // convex edge wear + positive curvature mask in `[0, 1]`
 	float[] cavity;         // concave crease + negative curvature + tight crevice mask in `[0, 1]`
 	float[] curvature;      // signed multi-scale geometric mean curvature in `[-1, 1]` (+ convex, - concave)
@@ -32,6 +36,7 @@ struct BakedMaps
 	Vec4f[] src_tangent;    // optional pre-atlas source tangent basis for normal-map reprojection
 	bool[] valid;           // true where at least one UV triangle covered the texel
 	bool has_thickness;     // true when `thickness` was raytraced during bake
+	bool has_seams;         // true when seam maps were allocated and baked
 	Vec3f bbox_size;        // world AABB extent (used to calibrate fallback bump step)
 	float texel_world_size; // average world-space meters per valid texel (`> 0` when baked)
 	ulong mesh_hash;        // topology + UV hash for cache reuse across shader tweaks
@@ -51,6 +56,10 @@ struct EvalCtx
 	float ao;               // baked ambient occlusion `[0, 1]`
 	float contact_ao;       // tight micro-crevice contact AO `[0, 1]` (`1.0` when unbaked)
 	float thickness;        // baked thickness `[0, 1]` (`1.0` when not baked)
+	float seam_dist;        // distance in meters to nearest other mesh (`10.0` when unbaked)
+	float seam_dot;         // `dot(n_self, n_other)` at nearest other mesh (`0.0` when unbaked)
+	float ground_dist;      // distance in meters to nearest ground/support (`10.0` when unbaked)
+	float sky_exposure;     // upper-hemisphere sky visibility `[0, 1]`
 	float edge_wear;        // baked convex edge wear `[0, 1]`
 	float cavity;           // baked crevice/cavity mask `[0, 1]`
 	float curvature;        // baked signed geometric mean curvature `[-1, 1]`
@@ -248,6 +257,13 @@ struct BakedExportLayer
 	char[] height_gray;         // optional linear grayscale height (`width * height`)
 	float bump_strength;        // layer bump strength (default `1.0`)
 	float bump_distance;        // layer bump distance in meters (`> 0` emits layer height/bump)
+	float height_blend;         // Mishkinis height-blending sharpness in `[0, 1]`
+	float height_offset;        // additive height offset for height-blending
+	char[] detail_gray;         // optional linear grayscale detail breakup map (`width * height`)
+	float detail_strength;      // detail breakup amplitude in `[0, 1]`
+	Vec2f detail_uv_scale;      // `KHR_texture_transform` scale on `detailTexture`
+	Vec2f detail_uv_offset;     // `KHR_texture_transform` offset on `detailTexture`
+	bool has_detail_uv_transform; // true when `detail_uv_scale` or `detail_uv_offset` is non-identity
 	Vec2f uv_scale;             // `KHR_texture_transform` scale for surface maps
 	Vec2f uv_offset;            // `KHR_texture_transform` offset for surface maps
 	bool has_uv_transform;      // true when `uv_scale` or `uv_offset` is non-identity
@@ -278,6 +294,7 @@ fn void BakedExportLayer.free(&self, Allocator allocator)
 	if (self.raw_normal_ktx2.len > 0) alloc::free(allocator, self.raw_normal_ktx2);
 	if (self.emissive_rgb.len > 0) alloc::free(allocator, self.emissive_rgb);
 	if (self.height_gray.len > 0) alloc::free(allocator, self.height_gray);
+	if (self.detail_gray.len > 0) alloc::free(allocator, self.detail_gray);
 	if (self.mask_gray.len > 0) alloc::free(allocator, self.mask_gray);
 	*self = {};
 }
@@ -323,6 +340,46 @@ fn void BakedMaps.init(&self, uint width, uint height, Allocator allocator)
 }
 
 <*
+ Lazily allocate and initialize seam-contact texel maps owned by `self`.
+
+ @param [&inout] self : "Maps container receiving seam buffers"
+ @param default_radius : "Fallback distance stored in `seam_dist` and `ground_dist`"
+ @require self.allocator != null && self.width > 0 && self.height > 0 : "Maps must be initialized"
+*>
+fn void BakedMaps.alloc_seam_maps(&self, float default_radius)
+{
+	sz count = (sz)self.width * (sz)self.height;
+	if (self.seam_dist.len < count)
+	{
+		if (self.seam_dist.len > 0) alloc::free(self.allocator, self.seam_dist);
+		self.seam_dist = alloc::new_array(self.allocator, float, count);
+	}
+	if (self.seam_dot.len < count)
+	{
+		if (self.seam_dot.len > 0) alloc::free(self.allocator, self.seam_dot);
+		self.seam_dot = alloc::new_array(self.allocator, float, count);
+	}
+	if (self.ground_dist.len < count)
+	{
+		if (self.ground_dist.len > 0) alloc::free(self.allocator, self.ground_dist);
+		self.ground_dist = alloc::new_array(self.allocator, float, count);
+	}
+	if (self.sky_exposure.len < count)
+	{
+		if (self.sky_exposure.len > 0) alloc::free(self.allocator, self.sky_exposure);
+		self.sky_exposure = alloc::new_array(self.allocator, float, count);
+	}
+	for (sz i = 0; i < count; i++)
+	{
+		self.seam_dist[i] = default_radius;
+		self.seam_dot[i] = 0.0f;
+		self.ground_dist[i] = default_radius;
+		self.sky_exposure[i] = 1.0f;
+	}
+	self.has_seams = true;
+}
+
+<*
  Release all texel arrays owned by `self`.
 
  @param [&inout] self : "Maps container to free"
@@ -338,6 +395,10 @@ fn void BakedMaps.free(&self)
 	if (self.ao.len > 0) alloc::free(self.allocator, self.ao);
 	if (self.contact_ao.len > 0) alloc::free(self.allocator, self.contact_ao);
 	if (self.thickness.len > 0) alloc::free(self.allocator, self.thickness);
+	if (self.seam_dist.len > 0) alloc::free(self.allocator, self.seam_dist);
+	if (self.seam_dot.len > 0) alloc::free(self.allocator, self.seam_dot);
+	if (self.ground_dist.len > 0) alloc::free(self.allocator, self.ground_dist);
+	if (self.sky_exposure.len > 0) alloc::free(self.allocator, self.sky_exposure);
 	if (self.edge_wear.len > 0) alloc::free(self.allocator, self.edge_wear);
 	if (self.cavity.len > 0) alloc::free(self.allocator, self.cavity);
 	if (self.curvature.len > 0) alloc::free(self.allocator, self.curvature);
